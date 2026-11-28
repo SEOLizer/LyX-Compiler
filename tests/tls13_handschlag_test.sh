@@ -108,10 +108,21 @@ fn ladeDer(pfad: pchar, label: pchar, derOut: int64): int64 {
   return PemDekodiere(pem, n, label as int64, StrLen(label), derOut, 4096);
 }
 
+// #2647: bewusst OHNE PrintChar. Das Builtin steht in keinem
+// Builtin-ID-Verzeichnis und ist auf dem IR-Weg unbekannt — gemessen:
+// `--target=arm64` brach mit "unbekannter Name im Aufruf: PrintChar" ab,
+// und damit liess sich dieses Programm auf den IR-Zielen gar nicht bauen.
+// Genau dort muss es laufen: lyxos teilt den IR-Weg mit arm64 und riscv64,
+// und der gemeldete Befund aus #2647 war lyxos-eigen. Die Ausgabe ist
+// zeichengleich: eine nullterminierte Kopie, einmal ausgegeben.
 fn roh(b: int64, n: int64): void {
+  var t: int64 := alloc(n + 1);
   var i: int64 := 0;
-  while (i < n) { PrintChar(peek8(b + i)); i := i + 1; }
+  while (i < n) { poke8(t + i, peek8(b + i)); i := i + 1; }
+  poke8(t + n, 0);
+  Print(t as pchar);
   PrintLn("");
+  free(t, n + 1);
 }
 
 // Ein Handschlag zwischen zwei Zustaenden im selben Programm.
@@ -378,7 +389,57 @@ while IFS= read -r soll && IFS= read -r ist <&3; do
   else FAIL=$((FAIL+1)); echo "FAIL Zeile $N"; echo "  ist:  $ist"; echo "  soll: $soll"; fi
 done < "$TMP/soll.txt" 3< "$TMP/ist.txt"
 
-echo "PASS $PASS / FAIL $FAIL (TLS 1.3 Handschlag, mTLS, Exporter, Ablehnungen)"
+# ── #2647: dieselben Ablehnungen auf dem IR-WEG ───────────────────────────
+#
+# Warum das hier dazugehoert: der gemeldete Befund aus #2647 war
+# lyxos-eigen — auf x86 wies der Client leeren Trust-Store und falschen
+# Hostnamen korrekt ab, auf lyxos lief der Handschlag durch. lyxos laesst
+# sich hier nicht fahren (der Kernel fehlt, und der lokale LBF-Lader
+# segfaultet auf diesem Programm), aber es teilt den IR-Weg mit arm64 und
+# riscv64 — und die laufen unter qemu. Dreimal war ein gemeldeter
+# „lyxos-Bug" in Wahrheit der gemeinsame IR-Weg (#1786, #1787, #1798);
+# diese Dimension war fuer den TLS-Handschlag bisher von keinem Test
+# abgedeckt.
+#
+# Gemessen wird NUR das Urteil, nicht die ganze Ausgabe: Zahlenformate und
+# Speicherbedarf duerfen sich je Ziel unterscheiden, die Ablehnung nicht.
+. "$(dirname "$0")/lib/qemu.sh"
+
+IR_PASS=0; IR_FAIL=0
+ir_pruefe() {   # ziel, emulator
+  local ziel="$1" emu="$2"
+  if [ -z "$emu" ]; then
+    echo "    SKIP $ziel: kein Emulator im Pfad (tests/lib/qemu.sh)"
+    return 0
+  fi
+  if ! ( cd "$ROOT" && timeout 900 "$LYXC" --target="$ziel" --std-path="$ROOT" \
+           "$TMP/s.lyx" -o "$TMP/s_$ziel" ) > "$TMP/log_$ziel" 2>&1; then
+    echo "FAIL $ziel uebersetzt nicht: $(grep -m1 -iE 'error|unbekannter Name' "$TMP/log_$ziel")"
+    IR_FAIL=$((IR_FAIL+1)); return 0
+  fi
+  if ! ( ulimit -v 8000000; timeout 600 "$emu" "$TMP/s_$ziel" > "$TMP/ist_$ziel.txt" 2>&1 ); then
+    echo "FAIL $ziel Lauf gescheitert: $(tail -1 "$TMP/ist_$ziel.txt")"
+    IR_FAIL=$((IR_FAIL+1)); return 0
+  fi
+  local z
+  for z in "handschlag 0" "falscher-hostname -6" "unbekannte-wurzel -6" \
+           "keine-wurzel -11" "mtls-ohne-client-zertifikat -6" \
+           "gekipptes-byte -5" "verfaelschter-record -5"; do
+    if grep -qxF "$z" "$TMP/ist_$ziel.txt"; then
+      IR_PASS=$((IR_PASS+1))
+    else
+      echo "FAIL $ziel: '$z' fehlt — ist: '$(grep -m1 "${z%% *}" "$TMP/ist_$ziel.txt")'"
+      IR_FAIL=$((IR_FAIL+1))
+    fi
+  done
+}
+
+echo "--- #2647: Ablehnungen auf dem IR-Weg (arm64, riscv64) ---"
+ir_pruefe arm64   "$QEMU_ARM64"
+ir_pruefe riscv64 "$QEMU_RISCV64"
+PASS=$((PASS + IR_PASS)); FAIL=$((FAIL + IR_FAIL))
+
+echo "PASS $PASS / FAIL $FAIL (TLS 1.3 Handschlag, mTLS, Exporter, Ablehnungen, IR-Weg)"
 if [ "$FAIL" != 0 ]; then exit 1; fi
 echo "ALL PASS"
 exit 0

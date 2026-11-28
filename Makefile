@@ -984,6 +984,8 @@ test: lyxc
 	@bash tests/crypto_kette_rsa_ed25519_test.sh
 	@bash tests/x509_nameconstraints_test.sh
 	@bash tests/tls13_handschlag_test.sh
+	@echo "--- #2649: SNI im ClientHello, am Erzeugnis und gegen OpenSSL ---"
+	@bash tests/tls13_sni_2649_test.sh
 	@bash tests/tls13_schluesselarten_test.sh
 	@bash tests/tls13_hrr_gruppen_test.sh
 	@bash tests/tls12_handschlag_test.sh
@@ -1015,6 +1017,8 @@ test: lyxc
 	@bash tests/dtls13_record_2580_test.sh
 	@bash tests/dtls13_cookie_ack_2580_test.sh
 	@bash tests/dtls13_handschlag_2580_test.sh
+	@echo "--- #2630: DTLS-Sequenznummern je Epoche (RFC 9147 4.2.2) ---"
+	@bash tests/dtls13_seq_epoche_2630_test.sh
 	@bash tests/ir_datei_builtins_test.sh
 	@bash tests/unit_private_globals_test.sh
 	@bash tests/ir_kein_stiller_ausdruck_test.sh
