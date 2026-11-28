@@ -345,6 +345,8 @@ test: lyxc
 	@bash tests/erreichbarkeit_test.sh
 	@bash tests/lyxos_posix_syscalls_test.sh
 	@bash tests/lyxos_nummernraum_test.sh
+	@echo "--- #2626: std.time auf lyxos, beide Bauwege am Erzeugnis ---"
+	@bash tests/lyxos_std_time_2626_test.sh
 	@bash tests/lyxos_syscall_ist_test.sh
 	@bash tests/lyxos_alloc_groesse_test.sh
 	@bash tests/asm_listing_datei_test.sh
@@ -1125,6 +1127,8 @@ test: lyxc
 	@echo "OK"
 	@echo "--- Ressourcengrenze um jeden lyxc-Aufruf (7 Pruefungen) ---"
 	@bash tests/lyxc_guard_coverage_test.sh
+	@echo "--- #2686/#2687/#2681/#2683: Builtin- und Syscalloberflaeche auf jedem Ziel ---"
+	@bash tests/ir_syscall_oberflaeche_2686_test.sh
 	@echo "OK"
 	@echo "--- Lastwache: Zeitmessungen urteilen nur ruhig (#2666) ---"
 	@bash tests/lastwache_abdeckung_2666_test.sh
