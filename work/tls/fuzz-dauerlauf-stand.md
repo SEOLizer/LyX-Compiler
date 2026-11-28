@@ -40,9 +40,35 @@ gemacht und gemessen.
 
 ## Stand des 24-Stunden-Laufs
 
-<!-- Nach dem Lauf hier eintragen: Start, Ende, Saaten, Faelle, rc, und dass
-     `fertig-ohne-handschlag` durchgehend 0 war. Solange die Zeilen fehlen,
-     ist das Kriterium NICHT belegt -- die Eigenschaft ist gut belegt (165 Mio
-     Faelle in #2614, 3,9 Mio in der Probe oben), die Zeitangabe nicht. -->
+**Gelaufen und belegt.** Protokoll: `work/tls/fuzz-dauerlauf.log` (568 KB,
+5262 Zeilen Einzelbefunde, eine je Saat).
 
-noch nicht gelaufen.
+| | |
+|---|---|
+| Start | 2026-11-27T17:39:02+01:00 |
+| Ende | 2026-11-28T17:39:02+01:00 |
+| Dauer | **exakt 24 h** |
+| Compiler | lyxc 1.2.51C |
+| Maschine | Linux 7.0.0-44-generic x86_64, 8 Kerne (i5-8250U) |
+| Saaten | 5262 (Folge 1…5262 lueckenlos) |
+| Faelle | **7 893 000 000** |
+| `rc != 0` | **0** |
+| `fertig-ohne-handschlag != 0` | **0** |
+| `ueberlebt != 1` | **0** |
+
+Damit ist Abnahmekriterium 6 aus #2096 belegt: 24 h ohne Absturz, und keine
+Verbindung galt als fertig, ohne dass ein Handschlag lief. Die Zahl der Faelle
+liegt beim 47-fachen des vorigen Stands (165 Mio).
+
+Jede Saat steht im Protokoll; ein Fund waere damit genau nachstellbar
+gewesen:
+
+```sh
+./lyxc --std-path=. tools/fuzz_tls.lyx -o /tmp/fuzz_tls
+/tmp/fuzz_tls alle 500000 <saat> <zert.pem>
+```
+
+Was dieser Lauf NICHT sagt: er belegt die Eigenschaft fuer den Stand 1.2.51C
+und fuer diese Saatfolge, nicht fuer jeden kuenftigen. `tests/tls_fuzz_test.sh`
+haelt die Eigenschaft im `test`-Ziel mit wenigen Tausend Faellen am Leben; der
+lange Lauf ist der Beleg zum Kriterium, nicht der Dauerwaechter.
