@@ -616,6 +616,18 @@ arbeiten auf 16-Byte-Bloecken im Speicher, weil Lyx keinen 128-Bit-Werttyp hat.
 | 572 | zwei Bloecke entschluesseln (`VAESDEC`/`VAESDECLAST`) | `aes_dec2_block(dst, src, drk, rounds)` | wie 571 | #2393 |
 | 573 | VIER Bloecke verschluesseln, zwei ymm-Zustaende | `aes_enc4_block(dst, src, rk, rounds)` | wie 571 | #2393 |
 | 574 | vier Bloecke entschluesseln | `aes_dec4_block(dst, src, drk, rounds)` | wie 571 | #2393 |
+| 575 | Linux-Syscall socket (Nr. 198) | `sys_socket(domain, typ, proto)` | arm64/riscv ueber linux_syscalls; x86-64 im codegen direkt; auf lyxos ID 48 | #2686 |
+| 576 | Linux-Syscall socketpair (Nr. 199) | `sys_socketpair(domain, typ, proto, sv)` | wie 575 | #2686 |
+| 577 | Linux-Syscall bind (Nr. 200) | `sys_bind(fd, addr, len)` | wie 575 | #2686 |
+| 578 | Linux-Syscall listen (Nr. 201) | `sys_listen(fd, backlog)` | wie 575 | #2686 |
+| 579 | Linux-Syscall connect (Nr. 203) | `sys_connect(fd, addr, len)` | wie 575 | #2686 |
+| 580 | Linux-Syscall setsockopt (Nr. 208) | `sys_setsockopt(fd, lvl, opt, val, len)` | wie 575 | #2686 |
+| 581 | Linux-Syscall getsockopt (Nr. 209) | `sys_getsockopt(fd, lvl, opt, val, len)` | wie 575 | #2686 |
+| 582 | Linux-Syscall shutdown (Nr. 210) | `sys_shutdown(fd, how)` | wie 575 | #2686 |
+| 583 | Linux-Syscall sendmsg (Nr. 211) | `sys_sendmsg(fd, msg, flags)` | wie 575 | #2686 |
+| 584 | Linux-Syscall recvmsg (Nr. 212) | `sys_recvmsg(fd, msg, flags)` | wie 575 | #2686 |
+| 585 | Linux-Syscall umask (Nr. 166 generisch, 95 auf x86-64) | `sys_umask(maske)`, `Umask()` in std.process_ext | x86-64 (codegen_x86, 95), arm64/riscv (166 ueber linux_syscalls); auf lyxos nicht vorhanden | #2681; die Rueckgabe ist die VORHERIGE Maske, der Aufruf kann nicht fehlschlagen |
+| 586 | Linux-Syscall write (Nr. 64) | `PrintChar` | arm64/riscv ueber linux_syscalls | #2687; `write(1, &byte, 1)` statt einer neuen allgemeinen ID — der allgemeine Bereich ist ausgeschoepft. Das Byte liegt maskiert in einem Local, Adresse ueber IRO_LOAD_LOCAL_ADDR; setzt little-endian voraus (AArch64/RISC-V unter Linux) |
 
 **Vier und nicht acht.** AESENC hat auf dieser Familie Latenz vier bei Durchsatz
 eins; vier unabhaengige Bloecke fuellen die Pipeline. Acht brauchen vier weitere
