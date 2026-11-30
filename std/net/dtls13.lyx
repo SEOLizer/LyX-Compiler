@@ -82,6 +82,7 @@ con DE_SCHLUESSEL: int64 := 0 - 8;    // Richtung ohne Schluessel benutzt
 con DE_UEBERLANG:  int64 := 0 - 9;    // Nachricht ueber der Obergrenze
 con DE_WIDERSPRUCH: int64 := 0 - 10;  // zwei Fragmente, zwei Angaben
 con DE_UNTERSTUETZT: int64 := 0 - 11; // Verfahren nicht umgesetzt
+con DE_ZERTIFIKAT:  int64 := 0 - 12;  // Kette, Name, Zeit oder Zweck falsch
 
 pub fn DtlsFehlerText(rc: int64): pchar {
     if (rc == 0)  { return "ok"c; }
@@ -95,7 +96,8 @@ pub fn DtlsFehlerText(rc: int64): pchar {
     if (rc == 0 - 8) { return "fuer diese Richtung ist kein Schluessel gesetzt"c; }
     if (rc == 0 - 9) { return "Handschlagnachricht ueber der Obergrenze"c; }
     if (rc == 0 - 10) { return "Fragmente widersprechen sich in Typ oder Laenge"c; }
-    if (rc == 0 - 11) { return "Verfahren nicht umgesetzt (diese Stufe: X25519 und Ed25519)"c; }
+    if (rc == 0 - 11) { return "Verfahren nicht umgesetzt oder nicht gemeinsam angeboten"c; }
+    if (rc == 0 - 12) { return "Zertifikatskette, Name, Zeit oder Zweck nicht in Ordnung"c; }
     return "unbekannter Fehler"c;
 }
 
@@ -1513,9 +1515,11 @@ con SG_SIZE:     int64 := 4720;
 // — der Fehlerwert war DE_UNTERSTUETZT und sah damit aus wie "RSA nicht
 // umgesetzt". Mit Ed25519 ging es, weil die 32 Schluesselbyte dort
 // zufaellig noch unveraendert dastanden; das war Glueck und kein Entwurf.
-con DH_CERTDER:  int64 := D_SIZE + 33304;   // 4096 Byte Kopie
-con DH_CERTLEN:  int64 := D_SIZE + 37400;
-con DH_SIZE2:    int64 := D_SIZE + 37408;
+con DH_CERTDER:  int64 := D_SIZE + 33304;   // 8192 Byte Kopie der KETTE
+con DH_CERTTAB:  int64 := D_SIZE + 41496;   // 4 Paare Zeiger/Laenge
+con DH_CERTN:    int64 := D_SIZE + 41560;   // Zahl der Eintraege
+con DH_CERTMAX:  int64 := 4;
+con DH_SIZE2:    int64 := D_SIZE + 41568;
 con DH_RANDOM: int64 := D_SIZE + 752;
 con DH_PEERRAND: int64 := D_SIZE + 784;
 con DH_SID: int64 := D_SIZE + 816;   // bis 32 Byte session_id der Gegenseite
@@ -2580,20 +2584,66 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
             var p2: int64 := 1 + ctxLen;
             var gesamt: int64 := TkR24(rumpf, p2);
             if (p2 + 3 + gesamt > len) { return DE_FORMAT; }
-            var cLen2: int64 := TkR24(rumpf, p2 + 3);
-            if (cLen2 <= 0 || p2 + 6 + cLen2 > len) { return DE_FORMAT; }
-            // Erst kopieren, dann lesen: der Satz behaelt einen Zeiger
-            // auf diesen Puffer, und der Nachrichtenpuffer wird
-            // wiederverwendet. Siehe DH_CERTDER.
-            if (cLen2 <= 0 || cLen2 > 4096) { return DE_UEBERLANG; }
-            var ci2: int64 := 0;
-            while (ci2 < cLen2) {
-                poke8(z + DH_CERTDER + ci2, peek8(rumpf + p2 + 6 + ci2));
-                ci2 := ci2 + 1;
+
+            // ALLE Eintraege lesen, nicht nur den ersten: eine Kette mit
+            // Zwischenzertifikat ist der Normalfall, und ohne die
+            // Zwischenstufen kann die Pruefung unten nicht bis zum Anker
+            // laufen. Kopiert wird dabei, weil der Satz einen Zeiger
+            // behaelt und der Nachrichtenpuffer wiederverwendet wird
+            // (siehe DH_CERTDER).
+            var kn: int64 := 0;
+            var pos2: int64 := p2 + 3;
+            var kopf2: int64 := 0;
+            var ende2: int64 := p2 + 3 + gesamt;
+            while (pos2 + 3 <= ende2 && kn < DH_CERTMAX) {
+                var cLen2: int64 := TkR24(rumpf, pos2);
+                if (cLen2 <= 0 || pos2 + 3 + cLen2 > ende2) { return DE_FORMAT; }
+                if (kopf2 + cLen2 > 8192) { return DE_UEBERLANG; }
+                var ci2: int64 := 0;
+                while (ci2 < cLen2) {
+                    poke8(z + DH_CERTDER + kopf2 + ci2, peek8(rumpf + pos2 + 3 + ci2));
+                    ci2 := ci2 + 1;
+                }
+                poke64(z + DH_CERTTAB + kn * 16, z + DH_CERTDER + kopf2);
+                poke64(z + DH_CERTTAB + kn * 16 + 8, cLen2);
+                kopf2 := kopf2 + cLen2;
+                kn := kn + 1;
+                // Die Erweiterungen je Eintrag ueberspringen (§4.4.2).
+                pos2 := pos2 + 3 + cLen2;
+                if (pos2 + 2 > ende2) { pos2 := ende2; }
+                else { pos2 := pos2 + 2 + TkR16(rumpf, pos2); }
             }
-            poke64(z + DH_CERTLEN, cLen2);
-            if (!X509Lies(z + DH_CERTDER, cLen2, peek64(z + DH_PEERCERT))) {
+            if (kn == 0) { return DE_FORMAT; }
+            poke64(z + DH_CERTN, kn);
+            if (!X509Lies(peek64(z + DH_CERTTAB), peek64(z + DH_CERTTAB + 8),
+                          peek64(z + DH_PEERCERT))) {
                 return DE_FORMAT;
+            }
+
+            // DIE KETTE PRUEFEN.
+            //
+            // Hier stand bis 1.2.53A nur der Kommentar "Blatt herauslesen
+            // und die Kette pruefen" — die Pruefung selbst fehlte. Gemessen:
+            // ein Client, dessen Vertrauensspeicher eine voellig fremde CA
+            // enthielt, vollendete den Handschlag mit rc 0, sowohl mit einem
+            // P-256- als auch mit einem Ed25519-Zertifikat. Geprueft wurde
+            // nur die SIGNATUR im CertificateVerify, und die leistet jeder,
+            // der einen eigenen Schluessel hat — also jeder. Ohne diese
+            // Stelle beweist der Handschlag nichts ueber die Gegenstelle.
+            //
+            // Die Pruefung ist dieselbe wie in std.net.tls13 (um Zeile
+            // 3178): Kette, Anker, Name, Zeit, Zweck. Der Name wird
+            // mitgeprueft (serverAuth), sonst waere ein gueltiges
+            // Zertifikat fuer eine FREMDE Adresse hier gut genug.
+            var cfgP: int64 := peek64(z + DH_CFG);
+            if (TlsCfgPruefen(cfgP) != 0) {
+                var rcK: int64 := X509PruefeKette(z + DH_CERTTAB, kn,
+                                                  TlsCfgTrust(cfgP),
+                                                  TlsCfgTrustN(cfgP),
+                                                  TlsCfgHost(cfgP),
+                                                  TlsCfgHostLen(cfgP),
+                                                  TlsCfgJetzt(cfgP), 1);
+                if (rcK != 0) { return DE_ZERTIFIKAT; }
             }
             dhHashNachricht(z, typ, rumpf, len);
             return 0;
