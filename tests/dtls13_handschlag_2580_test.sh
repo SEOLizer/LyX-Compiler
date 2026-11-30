@@ -271,6 +271,103 @@ fn main(): int64 {
   Print("gekippt "); PrintInt(fahren(peek64(svp), peek64(clp), 0, 0, 1, whp)); PrintLn("");
   Print("gekippt-fertig "); PrintInt(DtlsFertig(peek64(svp)) + DtlsFertig(peek64(clp))); PrintLn("");
   Print("gekippt-wiederholungen-positiv "); PrintInt(peek64(whp) > 0); PrintLn("");
+
+  // ── Fall 5 (#2691): ein ACK streicht genau die bestaetigten Nachrichten ──
+  //
+  // Geprueft wird der WEG, nicht das Ergebnis: dass nach einem ACK ueber EINE
+  // Nachricht genau diese nicht mehr hinausgeht, die anderen aber schon. Ein
+  // Test auf "Handschlag kommt zustande" waere auch von einer Fassung erfuellt,
+  // die das ACK wegwirft -- so war der Zustand vor diesem Stand.
+  //
+  // Die Recordspanne eines Flugeintrags wird direkt aus dem Zustand gelesen.
+  // Der Offset ist unitintern; er steht hier, weil es keinen oeffentlichen
+  // Leser dafuer gibt und eine Messung ohne ihn nur das Ja/Nein von
+  // DtlsFlugOffen saehe -- und damit nicht, WELCHE Nachricht gestrichen wurde.
+  // Wandert das Feld, meldet dieser Test es laut; das ist der gewollte Preis.
+  if (!aufbauen(cfgS, cfgC, svp, clp)) { PrintLn("AUFBAUFEHLER"); return 1; }
+  var sv5: int64 := peek64(svp);
+  var cl5: int64 := peek64(clp);
+  var a5: int64 := alloc(32768);
+  var b5: int64 := alloc(32768);
+  // ClientHello -> Server; der Server antwortet mit seinem Flug.
+  var n5: int64 := DtlsSchritt(cl5, a5, 32768, 1200, 1000);
+  var m5: int64 := DtlsPaketLesen(sv5, a5, n5, b5, 32768, 1200, 1000);
+  // Mit Cookie: der erste Serverflug ist ein HelloRetryRequest, der zweite
+  // der echte. Darum einmal durchreichen, bis der Server Nachrichten merkt.
+  if (DtlsFlugNachrichten(sv5) == 0) {
+    var r5: int64 := DtlsPaketLesen(cl5, b5, m5, a5, 32768, 1200, 1000);
+    m5 := DtlsPaketLesen(sv5, a5, r5, b5, 32768, 1200, 1000);
+  }
+  var fn5: int64 := DtlsFlugNachrichten(sv5);
+  Print("ack-flug-nachrichten-positiv "); PrintInt(fn5 > 1); PrintLn("");
+  Print("ack-offen-vorher "); PrintInt(DtlsFlugOffen(sv5)); PrintLn("");
+
+  // 5a: ACK ueber eine Nummer, die dieser Flug NICHT gesendet hat.
+  // Zulaessig und ohne Wirkung -- die Gegenseite bestaetigt, was sie hat.
+  var ack5: int64 := alloc(512);
+  poke8(ack5, 0); poke8(ack5 + 1, 16);
+  var q: int64 := 0;
+  while (q < 8) { poke8(ack5 + 2 + q, 0); q := q + 1; }           // Epoche 0
+  while (q < 16) { poke8(ack5 + 2 + q, 0); q := q + 1; }
+  poke8(ack5 + 17, 0xFF);                                         // Nummer 255
+  Print("ack-fremde-nummer "); PrintInt(DtlsAckLesen(sv5, ack5, 18)); PrintLn("");
+  Print("ack-offen-unveraendert "); PrintInt(DtlsFlugOffen(sv5)); PrintLn("");
+
+  // 5c: die Wiederholung laesst die bestaetigte Nachricht aus.
+  //
+  // Gemessen wird ueber DtlsSchritt mit abgelaufener Frist -- NICHT ueber
+  // DtlsFlugWiederholen: das ist die Record-Ebene (Byte-Flug), die nur die
+  // Frist fortschreibt. Den NACHRICHTEN-Flug sendet dhFlugNeuSenden, und
+  // dorthin kommt man von aussen nur ueber DtlsSchritt. Die erste Fassung
+  // dieses Falls griff die falsche Funktion und meldete 0 Byte.
+  //
+  // Verglichen werden ZWEI Wiederholungen desselben Flugs: eine mit allen
+  // Nachrichten, eine nach dem ACK. Ein absoluter Wert waere keine Aussage —
+  // die Laenge haengt an der Zertifikatsgroesse.
+  var w5a: int64 := alloc(32768);
+  var lang1: int64 := DtlsSchritt(sv5, w5a, 32768, 1200, 9000);
+  Print("wiederholung-voll-positiv "); PrintInt(lang1 > 0); PrintLn("");
+
+  // 5b: ACK ueber die ERSTE Recordnummer der zweiten Nachricht.
+  // (Die volle Wiederholung von 5c ist davor gemessen, sonst waere der
+  //  Vergleich gegen einen Flug ohne das ACK nicht moeglich.)
+  var e2: int64 := sv5 + 81144 + 1 * 64;
+  var ep2: int64 := peek64(e2 + 32);
+  var sq2: int64 := peek64(e2 + 40);
+  poke8(ack5, 0); poke8(ack5 + 1, 16);
+  q := 0;
+  while (q < 8) { poke8(ack5 + 2 + q, ((ep2 as uint64) >> ((7 - q) * 8)) & 0xFF); q := q + 1; }
+  q := 0;
+  while (q < 8) { poke8(ack5 + 10 + q, ((sq2 as uint64) >> ((7 - q) * 8)) & 0xFF); q := q + 1; }
+  Print("ack-eine-gestrichen "); PrintInt(DtlsAckLesen(sv5, ack5, 18)); PrintLn("");
+  Print("ack-offen-nachher "); PrintInt(fn5 - DtlsFlugOffen(sv5)); PrintLn("");
+  Print("ack-nochmal-zaehlt-nicht "); PrintInt(DtlsAckLesen(sv5, ack5, 18)); PrintLn("");
+  var lang2: int64 := DtlsSchritt(sv5, w5a, 32768, 1200, 20000);
+  Print("wiederholung-nach-ack-kuerzer "); PrintInt(lang2 > 0 && lang2 < lang1); PrintLn("");
+
+
+  // 5d: ACK ueber ALLE Nummern des Flugs -> nichts mehr offen.
+  var alle: int64 := 0;
+  var j5: int64 := 0;
+  while (j5 < fn5) {
+    var ej: int64 := sv5 + 81144 + j5 * 64;
+    var epj: int64 := peek64(ej + 32);
+    var sj: int64 := peek64(ej + 40);
+    poke8(ack5, 0); poke8(ack5 + 1, 16);
+    q := 0;
+    while (q < 8) { poke8(ack5 + 2 + q, ((epj as uint64) >> ((7 - q) * 8)) & 0xFF); q := q + 1; }
+    q := 0;
+    while (q < 8) { poke8(ack5 + 10 + q, ((sj as uint64) >> ((7 - q) * 8)) & 0xFF); q := q + 1; }
+    alle := alle + DtlsAckLesen(sv5, ack5, 18);
+    j5 := j5 + 1;
+  }
+  Print("ack-alle-offen "); PrintInt(DtlsFlugOffen(sv5)); PrintLn("");
+  Print("ack-alle-bestaetigt "); PrintInt(DtlsFlugAlleBestaetigt(sv5)); PrintLn("");
+
+  // 5e: ein unlesbarer Rumpf ist ein BEFUND, kein Handschlagfehler.
+  poke8(ack5, 0); poke8(ack5 + 1, 15);          // 15 ist kein Vielfaches von 16
+  Print("ack-schiefe-laenge-abgewiesen "); PrintInt(DtlsAckLesen(sv5, ack5, 18) < 0); PrintLn("");
+  Print("ack-zu-kurz-abgewiesen "); PrintInt(DtlsAckLesen(sv5, ack5, 1) < 0); PrintLn("");
   return 0;
 }
 LYXEOF
@@ -316,6 +413,19 @@ zeile doppelt-abgewiesen-positiv 1
 zeile gekippt 0
 zeile gekippt-fertig 2
 zeile gekippt-wiederholungen-positiv 1
+
+# ── #2691 ───────────────────────────────────────────────────────────────────
+zeile ack-flug-nachrichten-positiv 1
+zeile ack-fremde-nummer 0
+zeile ack-eine-gestrichen 1
+zeile ack-offen-nachher 1
+zeile ack-nochmal-zaehlt-nicht 0
+zeile wiederholung-voll-positiv 1
+zeile wiederholung-nach-ack-kuerzer 1
+zeile ack-alle-offen 0
+zeile ack-alle-bestaetigt 1
+zeile ack-schiefe-laenge-abgewiesen 1
+zeile ack-zu-kurz-abgewiesen 1
 
 echo "--- $P PASS, $F FAIL"
 [ "$F" -eq 0 ] || exit 1

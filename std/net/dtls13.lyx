@@ -1093,6 +1093,90 @@ pub fn DtlsFlugWiederholen(z: int64, jetztMs: int64, out: int64, outCap: int64):
     return len;
 }
 
+// #2691: Ein eingehendes ACK AUSWERTEN (§7).
+//
+// Der Rumpf ist `uint16 laenge` und danach `laenge/16` Paare aus je acht Byte
+// Epoche und acht Byte RECORDnummer, beide gross-endian — dieselbe Gestalt,
+// die DtlsAckBauen schreibt.
+//
+// Bestaetigt wird damit ein RECORD, nicht eine Nachricht. Die Zuordnung
+// kommt aus der Flugtabelle: jeder Eintrag traegt seit diesem Stand die
+// Spanne der Recordnummern, mit denen er hinausging (Felder +40/+48). Liegt
+// eine bestaetigte Nummer in der Spanne und stimmt die Epoche, ist die
+// NACHRICHT bestaetigt und geht bei der naechsten Wiederholung nicht mehr
+// hinaus.
+//
+// Rueckgabe: die Zahl der dadurch neu bestaetigten Nachrichten, oder
+// DE_FORMAT, wenn der Rumpf nicht aufgeht. 0 ist kein Fehler — ein ACK
+// ueber Nummern, die dieser Flug nicht gesendet hat, ist zulaessig (die
+// Gegenseite bestaetigt, was sie bekommen hat, nicht was wir erwarten).
+//
+// Was hier NICHT passiert: der Flug wird nicht geleert, auch wenn alle
+// Nachrichten bestaetigt sind. Das entscheidet der Aufrufer ueber
+// DtlsFlugAlleBestaetigt und DtlsFlugBestaetigt — eine Funktion, die beim
+// Lesen eines Pakets den Wiederholungszustand wegwirft, waere schwer zu
+// pruefen und noch schwerer zu lesen.
+pub fn DtlsAckLesen(z: int64, rumpf: int64, len: int64): int64 {
+    if (z == 0 || rumpf == 0) { return DE_FORMAT; }
+    if (len < 2) { return DE_FORMAT; }
+    var laenge: int64 := peek8(rumpf) * 256 + peek8(rumpf + 1);
+    if (laenge % 16 != 0) { return DE_FORMAT; }
+    if (2 + laenge > len) { return DE_FORMAT; }
+    var paare: int64 := laenge / 16;
+    var anz: int64 := peek64(z + DH_FL_ANZ);
+    var neu: int64 := 0;
+    var i: int64 := 0;
+    while (i < paare) {
+        var p: int64 := rumpf + 2 + i * 16;
+        var ep: int64 := 0;
+        var k: int64 := 0;
+        while (k < 8) { ep := ep * 256 + peek8(p + k); k := k + 1; }
+        var sq: int64 := 0;
+        k := 0;
+        while (k < 8) { sq := sq * 256 + peek8(p + 8 + k); k := k + 1; }
+        var j: int64 := 0;
+        while (j < anz) {
+            var e: int64 := z + DH_FL_TAB + j * DH_FL_EINTRAG;
+            if (peek64(e + 56) == 0 && peek64(e + 32) == ep) {
+                if (sq >= peek64(e + 40) && sq < peek64(e + 48)) {
+                    poke64(e + 56, 1);
+                    neu := neu + 1;
+                }
+            }
+            j := j + 1;
+        }
+        i := i + 1;
+    }
+    return neu;
+}
+
+// Sind ALLE Nachrichten des Flugs bestaetigt? Ein leerer Flug gilt als
+// bestaetigt — es gibt nichts zu wiederholen.
+pub fn DtlsFlugAlleBestaetigt(z: int64): bool {
+    if (z == 0) { return true; }
+    var anz: int64 := peek64(z + DH_FL_ANZ);
+    var i: int64 := 0;
+    while (i < anz) {
+        if (peek64(z + DH_FL_TAB + i * DH_FL_EINTRAG + 56) == 0) { return false; }
+        i := i + 1;
+    }
+    return true;
+}
+
+// Wie viele Nachrichten des Flugs stehen noch aus? Fuer Tests und
+// Diagnose — eine Zahl sagt mehr als ein Ja/Nein, wenn etwas nicht stimmt.
+pub fn DtlsFlugOffen(z: int64): int64 {
+    if (z == 0) { return 0; }
+    var anz: int64 := peek64(z + DH_FL_ANZ);
+    var offen: int64 := 0;
+    var i: int64 := 0;
+    while (i < anz) {
+        if (peek64(z + DH_FL_TAB + i * DH_FL_EINTRAG + 56) == 0) { offen := offen + 1; }
+        i := i + 1;
+    }
+    return offen;
+}
+
 // Der Flug ist bestaetigt: nichts mehr zu wiederholen.
 pub fn DtlsFlugBestaetigt(z: int64): void {
     poke64(z + D_FL_LEN, 0);
@@ -1125,16 +1209,21 @@ pub fn DtlsFlugFrist(z: int64): int64             { return peek64(z + D_FL_FRIST
 //     Schemaauswahl aus tls13.lyx.
 //   * KEINE Wiederaufnahme, kein 0-RTT, kein Client-Zertifikat, keine
 //     Connection ID.
-//   * ACK wird noch nicht AUSGEWERTET: wiederholt wird nach Frist (§5.8),
-//     und ein eingehendes ACK beendet die Wiederholung noch nicht. Die
-//     Bausteine dafuer stehen (DtlsAckBauen, DtlsFlugBestaetigt); was fehlt,
-//     ist das Lesen.
-//   * EINE Sequenznummernfolge fuer alle Epochen. Richtig waere je Epoche
-//     eine eigene (§4.2.2). Praktisch faellt es hier nicht auf, weil die
-//     Nummern monoton bleiben und die Klartextform kein Fenster hat -- aber
-//     eine Gegenstelle, die je Epoche zaehlt, sieht bei der Wiederholung des
-//     ServerHello eine Nummer, die ihr hoch vorkommt. Benannt statt
-//     verschwiegen; der Fix ist ein zweiter Zaehler im Record-Schreiber.
+//
+// ── Zwei Punkte, die hier ERLEDIGT sind (standen bis 1.2.53A als Grenze) ──
+//
+//   * ACK WIRD ausgewertet (#2691). DtlsAckLesen nimmt die (Epoche,
+//     Recordnummer)-Paare, streicht die bestaetigten Nachrichten aus dem
+//     Flug, und die Wiederholung laesst sie aus. Moeglich wurde das durch die
+//     Spanne der Recordnummern je Flugeintrag: ein ACK bestaetigt RECORDS,
+//     der Flug kennt NACHRICHTEN -- ohne diese Zuordnung ist nicht
+//     entscheidbar, was bestaetigt ist.
+//   * Die Sequenznummern zaehlen JE EPOCHE, nicht in einer Folge. Hier stand
+//     das Gegenteil, und es war schon damals nicht wahr:
+//     DtlsSchluesselSetzen nullt D_W_SEQ im Schreibzweig, und
+//     DtlsFlugWiederholen gibt die gemerkten Bytes unveraendert heraus --
+//     eine Wiederholung zieht also gar keine neue Nummer. Nachgemessen und
+//     festgenagelt in tests/dtls13_seq_epoche_2630_test.sh (#2630).
 //
 // Diese Liste ist absichtlich hier und nicht im Issue: wer die Unit liest,
 // soll nicht erst anderswo nachsehen muessen, was sie kann.
@@ -1182,13 +1271,38 @@ con DH_PEERCERT: int64 := 81128;   // Zeiger auf den X509-Satz der Gegenseite
 // Handschlag nie zustande, obwohl die Frist ablief und wiederholt wurde.
 // Gemerkt wird deshalb, WAS gesendet wurde (Typ, message_seq, Rumpf), und
 // die Records entstehen bei der Wiederholung neu.
+// #2691: Der Eintrag ist 64 Byte und traegt ACHT Felder — Typ, message_seq,
+// Laenge, Abstand im Rumpfpuffer, Epoche, und neu die Spanne der
+// RECORDnummern (von, bis) samt Bestaetigungsmerker. Die Spanne braucht das
+// ACK-Lesen: ein ACK bestaetigt RECORDnummern (§7), der Flug kennt aber
+// Nachrichten. Ohne die Zuordnung ist nicht entscheidbar, welche Nachricht
+// bestaetigt ist.
+//
+// DIE ALTE AUSLEGUNG WAR ZU KLEIN, und zwar gemessen: der Kommentar nannte
+// "8 Eintraege je 40 Byte" = 320 Byte, zwischen DH_FL_TAB (81144) und
+// DH_FL_PUF (81400) lagen aber nur 256. Eintrag 6 begann bei 81384 und
+// reichte bis 81424 — die letzten 24 Byte lagen IM Rumpfpuffer. Erreichbar
+// war das nie, weil ein echter Flug hoechstens fuenf Nachrichten hat
+// (ServerHello, EncryptedExtensions, Certificate, CertificateVerify,
+// Finished), aber die Schranke in dhFlugMerken erlaubt acht und haette
+// damit den Rumpf der ERSTEN Nachricht ueberschrieben. Jetzt ist der Platz
+// ausgerechnet und nicht geschaetzt: 8 * 64 = 512.
 con DH_FL_ANZ:   int64 := 81136;
-con DH_FL_TAB:   int64 := 81144;   // 8 Eintraege je 40 Byte: Typ, Seq,
-                                   // Laenge, Abstand, EPOCHE
-con DH_FL_PUF:   int64 := 81400;   // 8192 Byte Rumpfe
-con DH_FL_PUFPOS: int64 := 89592;
-con DH_ERWARTET: int64 := 89600;   // naechste erwartete message_seq
-con DH_SIZE2:    int64 := 89608;
+con DH_FL_TAB:   int64 := 81144;   // 8 Eintraege je 64 Byte:
+                                   //   +0  Typ
+                                   //   +8  message_seq
+                                   //   +16 Laenge
+                                   //   +24 Abstand im Rumpfpuffer
+                                   //   +32 Epoche
+                                   //   +40 erste benutzte Recordnummer
+                                   //   +48 erste NICHT mehr benutzte
+                                   //   +56 bestaetigt (0/1)
+con DH_FL_EINTRAG: int64 := 64;
+con DH_FL_MAX:   int64 := 8;
+con DH_FL_PUF:   int64 := 81656;   // 81144 + 8 * 64; 8192 Byte Rumpfe
+con DH_FL_PUFPOS: int64 := 89848;
+con DH_ERWARTET: int64 := 89856;   // naechste erwartete message_seq
+con DH_SIZE2:    int64 := 89864;
 
 // Zustaende
 con DZ_START:    int64 := 0;
@@ -1436,9 +1550,9 @@ fn dhFlugLeeren(z: int64): void {
 fn dhFlugMerken(z: int64, typ: int64, seq: int64, rumpf: int64, len: int64): bool {
     var anz: int64 := peek64(z + DH_FL_ANZ);
     var pufPos: int64 := peek64(z + DH_FL_PUFPOS);
-    if (anz >= 8) { return false; }
+    if (anz >= DH_FL_MAX) { return false; }
     if (pufPos + len > 8192) { return false; }
-    var e: int64 := z + DH_FL_TAB + anz * 40;
+    var e: int64 := z + DH_FL_TAB + anz * DH_FL_EINTRAG;
     poke64(e, typ);
     poke64(e + 8, seq);
     poke64(e + 16, len);
@@ -1470,7 +1584,21 @@ fn dhSenden(z: int64, typ: int64, rumpf: int64, len: int64,
     dhHashNachricht(z, typ, rumpf, len);
     var seq: int64 := peek64(z + D_HS_SEQ_SCHR);
     dhFlugMerken(z, typ, seq, rumpf, len);
-    return DtlsHsSenden(z, typ, rumpf, len, mtu, out, outCap);
+    // #2691: die Spanne der RECORDnummern, die diese Nachricht getragen hat.
+    // Ein ACK bestaetigt Recordnummern (§7), der Flug kennt Nachrichten —
+    // ohne diese Zuordnung ist nicht entscheidbar, was bestaetigt ist. Eine
+    // Nachricht kann mehrere Records belegen (Fragmentierung), darum eine
+    // Spanne und keine einzelne Nummer.
+    var von: int64 := peek64(z + D_W_SEQ);
+    var rc: int64 := DtlsHsSenden(z, typ, rumpf, len, mtu, out, outCap);
+    var anz: int64 := peek64(z + DH_FL_ANZ);
+    if (anz > 0) {
+        var e: int64 := z + DH_FL_TAB + (anz - 1) * DH_FL_EINTRAG;
+        poke64(e + 40, von);
+        poke64(e + 48, peek64(z + D_W_SEQ));
+        poke64(e + 56, 0);
+    }
+    return rc;
 }
 
 // Den gemerkten Flug NEU bauen: dieselben Nachrichten mit denselben
@@ -1494,7 +1622,14 @@ fn dhFlugNeuSenden(z: int64, out: int64, outCap: int64, mtu: int64): int64 {
     var altEp: int64 := peek64(z + D_W_EPOCHE);
     var i: int64 := 0;
     while (i < anz) {
-        var e: int64 := z + DH_FL_TAB + i * 40;
+        var e: int64 := z + DH_FL_TAB + i * DH_FL_EINTRAG;
+        // #2691: bestaetigte Nachrichten gehen nicht mehr hinaus. Der Eintrag
+        // BLEIBT stehen -- der Flug ist eine Reihenfolge, und ein Loch darin
+        // waere schlimmer als ein uebersprungener Eintrag: die message_seq
+        // der folgenden Nachrichten haengt nicht an ihrer Position in dieser
+        // Tabelle, aber die Lesbarkeit der Tabelle schon.
+        if (peek64(e + 56) == 1) { i := i + 1; }
+        else {
         var ep: int64 := peek64(e + 32);
         if (ep == 0) {
             // Klartext: der Schluessel wird ABGESCHALTET, nicht umgangen --
@@ -1505,6 +1640,11 @@ fn dhFlugNeuSenden(z: int64, out: int64, outCap: int64, mtu: int64): int64 {
             poke64(z + D_W_DA, 1);
             poke64(z + D_W_EPOCHE, ep);
         }
+        // #2691: die Wiederholung benutzt NEUE Recordnummern (§4.2.1), also
+        // wird die Spanne erneuert — BEIDE Grenzen. Wer nur das Ende
+        // nachzieht, laesst die alte Anfangsnummer stehen und bestaetigt die
+        // Nachricht ueber eine Nummer, die niemand mehr gesendet hat.
+        var vonW: int64 := peek64(z + D_W_SEQ);
         var rc: int64 := DtlsHsSendenMitSeq(z, peek64(e), z + DH_FL_PUF + peek64(e + 24),
                                             peek64(e + 16), peek64(e + 8), mtu,
                                             out + geschrieben, outCap - geschrieben);
@@ -1514,7 +1654,10 @@ fn dhFlugNeuSenden(z: int64, out: int64, outCap: int64, mtu: int64): int64 {
             return rc;
         }
         geschrieben := geschrieben + rc;
+        poke64(e + 40, vonW);
+        poke64(e + 48, peek64(z + D_W_SEQ));
         i := i + 1;
+        }
     }
     poke64(z + D_W_DA, altDa);
     poke64(z + D_W_EPOCHE, altEp);
@@ -1902,6 +2045,25 @@ pub fn DtlsPaketLesen(z: int64, paket: int64, len: int64,
         // etwas da war.
         if (peek64(typOut) == 23) {
             poke64(z + D_Z_NACHRICHTEN, peek64(z + D_Z_NACHRICHTEN));
+        }
+        // #2691: ein eingehendes ACK (Typ 26, §7) streicht die bestaetigten
+        // Nachrichten aus dem Flug. Ist danach keine mehr offen, wird die
+        // Wiederholung EINGESTELLT -- das ist der ganze Zweck: ohne diese
+        // Stelle wiederholt der Sender bis zur Frist, obwohl die Gegenseite
+        // laengst bestaetigt hat, und jeder Verlust kostet eine volle Frist
+        // statt einer Rundreise.
+        //
+        // Ein unlesbarer ACK-Rumpf ist KEIN Handschlagfehler: er wird
+        // gezaehlt und verworfen, wie ein abgewiesener Record (§4.5.1). Wer
+        // hier abbricht, macht aus einem fremden Formatfehler das Ende einer
+        // gueltigen Verbindung.
+        if (peek64(typOut) == 26) {
+            var al: int64 := DtlsAckLesen(z, rumpf, gl);
+            if (al < 0) {
+                poke64(z + D_Z_DOPPELT, peek64(z + D_Z_DOPPELT) + 1);
+            } else {
+                if (DtlsFlugAlleBestaetigt(z)) { DtlsFlugBestaetigt(z); }
+            }
         }
     }
     return geschrieben;
