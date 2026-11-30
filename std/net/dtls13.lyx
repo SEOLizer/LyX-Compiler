@@ -60,6 +60,8 @@ import std.crypto.ed25519;
 import std.crypto.sha256;
 import std.crypto.sha512;
 import std.crypto.ec;
+import std.crypto.pkey;
+import std.crypto.rsa_native;
 import std.crypto.rand;
 import std.string;
 
@@ -1471,6 +1473,49 @@ con DH_PEERPK: int64 := D_SIZE + 28424;  // bis 97 Byte Anteil der Gegenseite
 con DH_SHARED: int64 := D_SIZE + 28528;  // bis 48 Byte Geheimnis
 con DH_GRUPPE: int64 := D_SIZE + 28264;  // die gewaehlte Gruppe
 con DH_NURGRP: int64 := D_SIZE + 28568;  // Beschraenkung auf eine Gruppe
+con DH_SIGALG: int64 := D_SIZE + 28576;  // gewaehltes Signaturverfahren
+
+// #2690 Teil 3: EIGENER Bereich fuer die Signaturarbeit, mit einer Rolle je
+// Platz — nicht der Kratzbereich pHScr.
+//
+// Der erste Entwurf legte diese Puffer in pHScr ab, und das war zweimal
+// falsch: pHScr ist 2048 Byte lang, die Offsets reichten bis 2224 (also in
+// DH_REC hinein), und derselbe Offset trug den Ed25519-Seed UND den
+// RSA-Schluessel. Letzterer ist allein 3376 Byte gross
+// (RsaSchluesselGroesse), hat dort also nie gepasst. Gemessen hat sich das
+// als DE_UNTERSTUETZT im RSA-Fall gezeigt — ein Fehlerwert, der nach
+// "Verfahren fehlt" aussieht und in Wahrheit ein ueberschriebener Puffer
+// war. Darum: ein Bereich, feste Plaetze, Groessen danebengeschrieben.
+con DH_SG:       int64 := D_SIZE + 28584;
+con SG_PRIV:     int64 := 0;      // 48  EC-Privatskalar
+con SG_X:        int64 := 64;     // 48  Punkt X
+con SG_Y:        int64 := 128;    // 48  Punkt Y
+con SG_HASH:     int64 := 192;    // 64  Vorhash (bis SHA-512)
+con SG_R:        int64 := 256;    // 48  ECDSA r
+con SG_S:        int64 := 320;    // 48  ECDSA s
+con SG_DER:      int64 := 384;    // 256 DER-kodierte ECDSA-Signatur
+con SG_SIG:      int64 := 640;    // 512 Signatur (RSA bis 4096 Bit)
+con SG_KAND:     int64 := 1152;   // 64  eigene Schemata (8 * 8)
+con SG_ALLE:     int64 := 1216;   // 64  pruefbare Schemata
+con SG_SEED:     int64 := 1280;   // 64  Ed25519-Seed
+con SG_RSA:      int64 := 1344;   // 3376 RSA-Schluessel
+con SG_SIZE:     int64 := 4720;
+// #2690: Das Zertifikat der Gegenseite wird KOPIERT, nicht nur beschaut.
+//
+// X509Lies legt im Satz einen ZEIGER auf den DER-Puffer ab (x509.lyx:444,
+// kein Kopieren). Bisher zeigte der in den Nachrichtenpuffer der
+// Reassemblierung — und der wird fuer die naechste Nachricht
+// wiederverwendet. Die gelesenen FELDER im Satz bleiben dabei richtig
+// (es sind Zahlen), nur der Puffer, in den sie verweisen, ist weg.
+//
+// Gemessen beim Bauen: mit einem RSA-Zertifikat gab X509RsaPubLesen false,
+// obwohl der Satz KeyAlg 3 und eine Schluessellaenge von 270 Byte meldete
+// — der Fehlerwert war DE_UNTERSTUETZT und sah damit aus wie "RSA nicht
+// umgesetzt". Mit Ed25519 ging es, weil die 32 Schluesselbyte dort
+// zufaellig noch unveraendert dastanden; das war Glueck und kein Entwurf.
+con DH_CERTDER:  int64 := D_SIZE + 33304;   // 4096 Byte Kopie
+con DH_CERTLEN:  int64 := D_SIZE + 37400;
+con DH_SIZE2:    int64 := D_SIZE + 37408;
 con DH_RANDOM: int64 := D_SIZE + 752;
 con DH_PEERRAND: int64 := D_SIZE + 784;
 con DH_SID: int64 := D_SIZE + 816;   // bis 32 Byte session_id der Gegenseite
@@ -1557,7 +1602,6 @@ con DH_AEAD:     int64 := D_SIZE + 28040;
 // #2690: auf EINE Suite festlegen (0 = alle anbieten/zulassen). Fuer
 // Pruefstaende und fuer Betreiber, die eine Suite ausschliessen wollen.
 con DH_NUR:      int64 := D_SIZE + 28256;
-con DH_SIZE2:    int64 := D_SIZE + 28576;
 
 // Zustaende
 con DZ_START:    int64 := 0;
@@ -1837,6 +1881,7 @@ fn dhEpocheAnwendung(z: int64, lesen: bool): bool {
 // hinzufuegt, muss sie in BEIDE eintragen, und beide lesen dieselben
 // tls_kern-Kennzahlen, damit die Laengen nicht auseinanderlaufen.
 pub fn DtlsGruppe(z: int64): int64 { return peek64(z + DH_GRUPPE); }
+pub fn DtlsSigAlg(z: int64): int64 { return peek64(z + DH_SIGALG); }
 
 // Rohlaenge des eigenen Anteils in der gewaehlten Gruppe.
 fn dhRohLen(z: int64): int64 { return TkGruppenRohLen(peek64(z + DH_GRUPPE)); }
@@ -1847,8 +1892,8 @@ fn dhGruppenPaar(z: int64): bool {
     var kurve: int64 := TkGruppenKurve(grp);
     if (kurve >= 0) {
         var fb: int64 := EcFieldBytes(kurve);
-        var x: int64 := pHScr(z) + 1200;
-        var y: int64 := pHScr(z) + 1264;
+        var x: int64 := z + DH_SG + SG_X;
+        var y: int64 := z + DH_SG + SG_Y;
         if (!EcGenerateKey(kurve, z + DH_SK, x, y)) { return false; }
         // Unkomprimierter Punkt: 0x04 || X || Y (SEC 1, 2.3.3).
         poke8(z + DH_PK, 4);
@@ -1945,9 +1990,13 @@ fn dhChBauen(z: int64, out: int64): int64 {
     // ein Anteil da ist.
     p := TkExtSupportedGroups(out, p, TkGruppenAnzahl());
     p := TkExtKeyShareCh(out, p, peek64(z + DH_GRUPPE), z + DH_PK, dhRohLen(z));
+    // #2690: ALLE Verfahren nennen, die wir pruefen koennen — nicht nur
+    // das, das wir selbst leisten. Der Client prueft die Signatur des
+    // Servers; was er selbst signieren koennte, steht hier nicht zur
+    // Debatte (Client-Zertifikate sind #2692).
     var sl: int64 := pHScr(z) + 640;
-    poke64(sl, 0x0807);                          // ed25519
-    p := TkExtSigAlgs(out, p, sl, 1);
+    var slN: int64 := dhAlleSchemata(sl);
+    p := TkExtSigAlgs(out, p, sl, slN);
     var hostLen: int64 := TlsCfgHostLen(cfg);
     if (TlsCfgHost(cfg) != 0 && hostLen > 0) {
         p := TkExtSni(out, p, TlsCfgHost(cfg), hostLen);
@@ -1970,6 +2019,122 @@ fn dhShBauen(z: int64, out: int64): int64 {
     p := TkExtKeyShareSh(out, p, peek64(z + DH_GRUPPE), z + DH_PK, dhRohLen(z));
     TkW16(out, extLenPos, p - extStart);
     return p;
+}
+
+// ── Signaturverfahren (#2690 Teil 3) ─────────────────────────────────────
+//
+// ECDSA (P-256, P-384), RSA-PSS und Ed25519. Auch hier sind die Rechnungen
+// fertig und oeffentlich (EcdsaSign/EcdsaVerify aus std.crypto.ec,
+// RsaSignPss/RsaVerifyPss aus std.crypto.rsa_native, Ed25519 aus
+// std.crypto.ed25519); offen war die AUSWAHL.
+//
+// Dasselbe Muster steht in std/net/tls13.lyx (eigeneSchluesselart,
+// eigeneSchemata, schemaWaehlen, um Zeile 2503). Die beiden muessen
+// uebereinstimmen: eine neue Schluesselart gehoert in BEIDE.
+//
+// Die Kurve gehoert in die ART und nicht in eine zweite Abfrage am
+// Erzeugungsort — ein P-384-Schluessel unter ecdsa_secp256r1_sha256 waere
+// eine Signatur, die niemand pruefen kann, und der Fehler faellt erst an
+// der Gegenstelle auf. Darum ist Art 5 "EC mit secp384r1".
+con DH_ART_EC256: int64 := 1;
+con DH_ART_RSA:   int64 := 3;
+con DH_ART_ED:    int64 := 4;
+con DH_ART_EC384: int64 := 5;
+
+fn dhSchluesselart(z: int64): int64 {
+    var cfg: int64 := peek64(z + DH_CFG);
+    var der: int64 := TlsCfgKey(cfg);
+    var len: int64 := TlsCfgKeyLen(cfg);
+    if (der == 0 || len <= 0) { return 0; }
+    var priv: int64 := z + DH_SG + SG_PRIV;
+    var eck: int64 := PkeyLiesEcPrivat(der, len, priv);
+    if (eck == 1) { return DH_ART_EC256; }
+    if (eck == 2) { return DH_ART_EC384; }
+    if (RsaPrivAusPkcs8(der, len, z + DH_SG + SG_RSA)) { return DH_ART_RSA; }
+    if (RsaPrivAusPkcs1(der, len, z + DH_SG + SG_RSA)) { return DH_ART_RSA; }
+    if (Ed25519PrivAusPkcs8(der, len, z + DH_SG + SG_SEED)) { return DH_ART_ED; }
+    // Ein ROHER Ed25519-Seed, 32 Byte ohne Huelle. Diese Unit hat ihn von
+    // Anfang an so genommen (dhCvBauen gab TlsCfgKey direkt an
+    // Ed25519Sign), und Pruefstaende im Bestand uebergeben ihn so. Die
+    // Laenge ist eindeutig: kein DER-kodierter Schluessel ist 32 Byte lang.
+    // Ohne diesen Zweig meldete der Server "kein gemeinsames Verfahren"
+    // (DE_UNTERSTUETZT) fuer einen Schluessel, mit dem er vorher signiert
+    // hat — gemessen beim Bauen an tests/dtls13_handschlag_2580_test.sh.
+    if (len == 32) { return DH_ART_ED; }
+    return 0;
+}
+
+// Welche Verfahren koennen wir mit unserem Schluessel leisten, in unserer
+// Vorliebe? Ein Verfahren, das hier nicht steht, wird auch nicht gesendet.
+fn dhEigeneSchemata(art: int64, out: int64): int64 {
+    if (art == DH_ART_EC256) { poke64(out, 0x0403); return 1; }
+    if (art == DH_ART_EC384) { poke64(out, 0x0503); return 1; }
+    if (art == DH_ART_RSA) {
+        poke64(out, 0x0804); poke64(out + 8, 0x0805); poke64(out + 16, 0x0806);
+        return 3;
+    }
+    if (art == DH_ART_ED) { poke64(out, 0x0807); return 1; }
+    return 0;
+}
+
+// Alle Verfahren, die wir PRUEFEN koennen — das ist die Liste, die der
+// Client anbietet. Sie ist laenger als die, die er selbst leisten kann.
+fn dhAlleSchemata(out: int64): int64 {
+    poke64(out, 0x0807);          // ed25519
+    poke64(out + 8, 0x0403);      // ecdsa_secp256r1_sha256
+    poke64(out + 16, 0x0503);     // ecdsa_secp384r1_sha384
+    poke64(out + 24, 0x0804);     // rsa_pss_rsae_sha256
+    poke64(out + 32, 0x0805);     // rsa_pss_rsae_sha384
+    poke64(out + 40, 0x0806);     // rsa_pss_rsae_sha512
+    return 6;
+}
+
+fn dhBietetSchema(liste: int64, listeLen: int64, schema: int64): bool {
+    var i: int64 := 0;
+    while (i + 1 < listeLen) {
+        if (TkR16(liste, i) == schema) { return true; }
+        i := i + 2;
+    }
+    return false;
+}
+
+// Das Verfahren fuer CertificateVerify waehlen. Bietet die Gegenseite
+// keines an, das wir mit unserem Schluessel leisten koennen, wird
+// ABGEBROCHEN: ein Verfahren zu senden, das sie nicht genannt hat, ist ein
+// Protokollfehler. Genau den hat tlsfuzzer an std.net.tls13 gefunden — mit
+// einem EC-Schluessel und einem Client, der nur RSA-PSS anbot, signierte
+// die Unit trotzdem mit ecdsa_secp256r1_sha256.
+fn dhSchemaWaehlen(z: int64, liste: int64, listeLen: int64): int64 {
+    var art: int64 := dhSchluesselart(z);
+    if (art == 0) { return 0; }
+    var kand: int64 := z + DH_SG + SG_KAND;
+    var n: int64 := dhEigeneSchemata(art, kand);
+    if (listeLen <= 0) { return 0; }
+    var i: int64 := 0;
+    while (i < n) {
+        var sch: int64 := peek64(kand + i * 8);
+        if (dhBietetSchema(liste, listeLen, sch)) { return sch; }
+        i := i + 1;
+    }
+    return 0;
+}
+
+// Die Hashlaenge, mit der ein Verfahren vorhasht. 0 = kein Vorhash
+// (Ed25519 signiert den Inhalt selbst).
+fn dhSchemaHashLen(schema: int64): int64 {
+    if (schema == 0x0403) { return 32; }
+    if (schema == 0x0503) { return 48; }
+    if (schema == 0x0804) { return 32; }
+    if (schema == 0x0805) { return 48; }
+    if (schema == 0x0806) { return 64; }
+    return 0;
+}
+
+fn dhHashNach(schema: int64, daten: int64, len: int64, out: int64): void {
+    var hl: int64 := dhSchemaHashLen(schema);
+    if (hl == 32) { SHA256(daten, len, out); }
+    if (hl == 48) { Sha384(daten, len, out); }
+    if (hl == 64) { Sha512(daten, len, out); }
 }
 
 // Certificate (§4.4.2): Kontext leer, EIN Eintrag, keine Erweiterungen.
@@ -1999,8 +2164,57 @@ fn dhCvBauen(z: int64, out: int64): int64 {
     var iLen: int64 := TkSignaturInhalt(peek64(z + DH_ROLLE) == 1, th,
                                               peek64(z + DH_HASHLEN), inhalt);
     var sig: int64 := pHScr(z) + 896;
-    Ed25519Sign(key, inhalt, iLen, sig);
-    return TkCvRumpf(out, 0, 0x0807, sig, 64);   // ed25519
+    // #2690: nach dem GEWAEHLTEN Verfahren signieren. Das Verfahren steht
+    // in DH_SIGALG (Server: aus der Liste der Gegenseite gewaehlt); ist es
+    // 0, ist keines gemeinsam — dann wird abgebrochen und nicht mit dem
+    // erstbesten signiert.
+    var schema: int64 := peek64(z + DH_SIGALG);
+    if (schema == 0) { return 0 - 1; }
+    var art: int64 := dhSchluesselart(z);
+    if (art == 0) { return 0 - 1; }
+
+    if (art == DH_ART_ED) {
+        // Entweder PKCS#8 oder ein roher Seed — siehe dhSchluesselart.
+        var seed: int64 := z + DH_SG + SG_SEED;
+        if (TlsCfgKeyLen(cfg) == 32) { seed := key; }
+        else {
+            if (!Ed25519PrivAusPkcs8(key, TlsCfgKeyLen(cfg), seed)) { return 0 - 1; }
+        }
+        Ed25519Sign(seed, inhalt, iLen, sig);
+        return TkCvRumpf(out, 0, 0x0807, sig, 64);
+    }
+
+    var hash: int64 := z + DH_SG + SG_HASH;
+    dhHashNach(schema, inhalt, iLen, hash);
+
+    if (art == DH_ART_EC256 || art == DH_ART_EC384) {
+        var kurve: int64 := EC_P256;
+        var fb: int64 := 32;
+        if (art == DH_ART_EC384) { kurve := EC_P384; fb := 48; }
+        var priv: int64 := z + DH_SG + SG_PRIV;
+        if (PkeyLiesEcPrivat(key, TlsCfgKeyLen(cfg), priv) <= 0) { return 0 - 1; }
+        var r: int64 := z + DH_SG + SG_R;
+        var sv: int64 := z + DH_SG + SG_S;
+        if (!EcdsaSign(kurve, hash, priv, r, sv)) { return 0 - 1; }
+        var der2: int64 := z + DH_SG + SG_DER;
+        var dLen: int64 := EcdsaSigToDer(r, sv, fb, der2);
+        if (dLen <= 0) { return 0 - 1; }
+        return TkCvRumpf(out, 0, schema, der2, dLen);
+    }
+
+    if (art == DH_ART_RSA) {
+        var rsa: int64 := z + DH_SG + SG_RSA;
+        if (!RsaPrivAusPkcs8(key, TlsCfgKeyLen(cfg), rsa)) {
+            if (!RsaPrivAusPkcs1(key, TlsCfgKeyLen(cfg), rsa)) { return 0 - 1; }
+        }
+        // EIGENER Puffer: eine RSA-2048-Signatur ist 256 Byte, der alte
+        // sig-Platz im Kratzbereich hatte 112 bis zum naechsten Nutzer.
+        var sigR: int64 := z + DH_SG + SG_SIG;
+        var sl2: int64 := RsaSignPss(rsa, dhSchemaHashLen(schema), hash, sigR);
+        if (sl2 <= 0) { return 0 - 1; }
+        return TkCvRumpf(out, 0, schema, sigR, sl2);
+    }
+    return 0 - 1;
 }
 
 fn dhFinBauen(z: int64, out: int64): int64 {
@@ -2237,6 +2451,17 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
         }
         if (gefunden == 0) { return DE_FORMAT; }
 
+        // #2690: das Signaturverfahren aus signature_algorithms waehlen.
+        // Ohne die Erweiterung gibt es in TLS 1.3 keinen Handschlag, wenn
+        // der Server ein Zertifikat sendet (RFC 8446 §9.2) — darum wird
+        // hier abgebrochen und nicht ein Verfahren geraten.
+        var sa: int64 := TkExtSuchen(rumpf, TkRahmenExtPos(rh), TkRahmenExtLen(rh), 13, el);
+        if (sa < 0) { return DE_UNTERSTUETZT; }
+        var saLen: int64 := TkR16(sa, 0);
+        var schemaW: int64 := dhSchemaWaehlen(z, sa + 2, saLen);
+        if (schemaW == 0) { return DE_UNTERSTUETZT; }
+        poke64(z + DH_SIGALG, schemaW);
+
         // Eigenes Paar in DIESER Gruppe, eigener Zufall.
         if (!dhGruppenPaar(z)) { return DE_SCHLUESSEL; }
         if (RandBytesExact(z + DH_RANDOM, 32) != 32) { return DE_SCHLUESSEL; }
@@ -2357,7 +2582,17 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
             if (p2 + 3 + gesamt > len) { return DE_FORMAT; }
             var cLen2: int64 := TkR24(rumpf, p2 + 3);
             if (cLen2 <= 0 || p2 + 6 + cLen2 > len) { return DE_FORMAT; }
-            if (!X509Lies(rumpf + p2 + 6, cLen2, peek64(z + DH_PEERCERT))) {
+            // Erst kopieren, dann lesen: der Satz behaelt einen Zeiger
+            // auf diesen Puffer, und der Nachrichtenpuffer wird
+            // wiederverwendet. Siehe DH_CERTDER.
+            if (cLen2 <= 0 || cLen2 > 4096) { return DE_UEBERLANG; }
+            var ci2: int64 := 0;
+            while (ci2 < cLen2) {
+                poke8(z + DH_CERTDER + ci2, peek8(rumpf + p2 + 6 + ci2));
+                ci2 := ci2 + 1;
+            }
+            poke64(z + DH_CERTLEN, cLen2);
+            if (!X509Lies(z + DH_CERTDER, cLen2, peek64(z + DH_PEERCERT))) {
                 return DE_FORMAT;
             }
             dhHashNachricht(z, typ, rumpf, len);
@@ -2365,9 +2600,22 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
         }
         if (typ == DH_CV) {
             if (len < 4) { return DE_FORMAT; }
-            if (TkR16(rumpf, 0) != 0x0807) { return DE_UNTERSTUETZT; }
+            // #2690: das Verfahren kommt aus der Nachricht — aber nur
+            // eines, das wir ANGEBOTEN haben. Ein Server, der ein anderes
+            // nimmt, wird abgewiesen: sonst waere die Liste in unserem
+            // ClientHello eine Behauptung ohne Wirkung.
+            var cvSchema: int64 := TkR16(rumpf, 0);
+            var alle: int64 := z + DH_SG + SG_ALLE;
+            var alleN: int64 := dhAlleSchemata(alle);
+            var erlaubt: bool := false;
+            var ai: int64 := 0;
+            while (ai < alleN) {
+                if (peek64(alle + ai * 8) == cvSchema) { erlaubt := true; }
+                ai := ai + 1;
+            }
+            if (!erlaubt) { return DE_UNTERSTUETZT; }
             var sLen: int64 := TkR16(rumpf, 2);
-            if (sLen != 64 || len < 4 + sLen) { return DE_FORMAT; }
+            if (sLen <= 0 || len < 4 + sLen) { return DE_FORMAT; }
             // Der Signaturinhalt haengt am Transkript VOR dieser Nachricht
             // -- darum wird sie erst danach gehasht.
             var th2: int64 := pHScr(z) + 384;
@@ -2380,8 +2628,48 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
             // DER-Puffer des Satzes. Bei Ed25519 sind es 32 rohe Byte.
             var satz: int64 := peek64(z + DH_PEERCERT);
             var kPos: int64 := X509DerPuffer(satz) + X509PubKeyPos(satz);
-            if (X509PubKeyLen(satz) != 32) { return DE_UNTERSTUETZT; }
-            if (!Ed25519Verify(rumpf + 4, inhalt2, iLen2, kPos)) { return DE_TAG; }
+            var kLen: int64 := X509PubKeyLen(satz);
+
+            if (cvSchema == 0x0807) {
+                // Ed25519: 32 rohe Byte, und die Signatur ist 64 lang.
+                if (kLen != 32) { return DE_UNTERSTUETZT; }
+                if (sLen != 64) { return DE_FORMAT; }
+                if (!Ed25519Verify(rumpf + 4, inhalt2, iLen2, kPos)) { return DE_TAG; }
+            } else {
+                var hashV: int64 := z + DH_SG + SG_HASH;
+                dhHashNach(cvSchema, inhalt2, iLen2, hashV);
+                if (cvSchema == 0x0403 || cvSchema == 0x0503) {
+                    // ECDSA: der Punkt im Zertifikat ist unkomprimiert
+                    // (0x04 || X || Y), die Signatur DER-kodiert.
+                    var kurveV: int64 := EC_P256;
+                    var fbV: int64 := 32;
+                    if (cvSchema == 0x0503) { kurveV := EC_P384; fbV := 48; }
+                    if (kLen != 1 + 2 * fbV) { return DE_UNTERSTUETZT; }
+                    if ((peek8(kPos) & 0xFF) != 4) { return DE_FORMAT; }
+                    var rV: int64 := z + DH_SG + SG_R;
+                    var sV: int64 := z + DH_SG + SG_S;
+                    if (!EcdsaSigFromDer(rumpf + 4, sLen, rV, sV, fbV)) { return DE_FORMAT; }
+                    if (!EcdsaVerify(kurveV, hashV, kPos + 1, kPos + 1 + fbV, rV, sV)) {
+                        return DE_TAG;
+                    }
+                } else {
+                    // RSA-PSS. Der oeffentliche Schluessel steht als
+                    // SubjectPublicKeyInfo-Inhalt im Zertifikat.
+                    // X509RsaPubLesen und NICHT RsaPubAusDer auf
+                    // X509PubKeyPos: der RSA-Leser will den Inhalt des
+                    // BIT STRING (X509PubKeyBitsPos/Len), waehrend
+                    // PubKeyPos/Len bei EC den rohen Punkt liefert. Der
+                    // erste Entwurf nahm das falsche Paar, und das Ergebnis
+                    // war DE_UNTERSTUETZT — ein Fehlerwert, der nach
+                    // "Verfahren fehlt" aussieht. x509.lyx:205 fuehrt die
+                    // Paarung ausdruecklich und nennt die beiden anderen
+                    // Stellen, die damit uebereinstimmen muessen.
+                    var rsaV: int64 := z + DH_SG + SG_RSA;
+                    if (!X509RsaPubLesen(satz, rsaV)) { return DE_UNTERSTUETZT; }
+                    if (!RsaVerifyPss(rsaV, dhSchemaHashLen(cvSchema), hashV,
+                                      rumpf + 4, sLen)) { return DE_TAG; }
+                }
+            }
             dhHashNachricht(z, typ, rumpf, len);
             return 0;
         }
