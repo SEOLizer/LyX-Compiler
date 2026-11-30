@@ -1023,6 +1023,8 @@ test: lyxc
 	@bash tests/dtls13_handschlag_2580_test.sh
 	@echo "--- #2630: DTLS-Sequenznummern je Epoche (RFC 9147 4.2.2) ---"
 	@bash tests/dtls13_seq_epoche_2630_test.sh
+	@echo "--- #2693: DTLS Connection ID (RFC 9146) und Mehrfach-Reassemblierung ---"
+	@bash tests/dtls13_cid_reassemblierung_2693_test.sh
 	@bash tests/ir_datei_builtins_test.sh
 	@bash tests/unit_private_globals_test.sh
 	@bash tests/ir_kein_stiller_ausdruck_test.sh
