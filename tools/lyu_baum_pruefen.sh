@@ -42,4 +42,74 @@ while IFS= read -r q; do
 done < <( cd "$ROOT" && find std data -name '*.lyx' 2>/dev/null | sort )
 
 echo "$ARCH: $da .lyu, $ausgenommen ausgenommen, $fehlt ohne Erklaerung, $ueberholt ueberholt"
+
+# ── #2696: der INHALT, nicht nur die Anzahl ────────────────────────────────
+#
+# Bis hierher zaehlte diese Pruefung Dateien. Genau daran ist ein Paket
+# vorbeigekommen: `lyxc 1.2.53A` lieferte `std/process_ext.lyu` und
+# `std/signals.lyu` OHNE die Funktionen aus, die die Quellen seit PR #2694
+# haben — gemessen am installierten Paket:
+#
+#     $ lyxc --std-path=/usr/include/lyx/units/x86_64 probe.lyx -o probe
+#     sema error (line 7): undefined function 'Umask'
+#
+# Die Meldung des Paketbaus war dabei gruen ("513 .lyu, 0 ohne Erklaerung"),
+# denn die Dateien WAREN da. Sie waren nur alt: neuer als Quelle und `lyxc`
+# (Zeitstempel 07:32 gegen 20:36 des Vortags), also hielt `make` sie fuer
+# aktuell und packte sie ein. Fuer den Nutzer ist das unsichtbar — Compiler
+# und Paketversion stimmen, nur der Inhalt nicht. Dieselbe Klasse wie
+# #2626/#2647/#2649, nur auf der Auslieferungsseite.
+#
+# Geprueft wird deshalb, dass JEDER exportierte Name der Quelle im Vorkompilat
+# vorkommt. Das ist grob und absichtlich nicht am Dateiformat gebaut: die
+# Namen stehen als Text im `.lyu`, und das genuegt fuer die Frage "stammt
+# diese Datei von dieser Quelle".
+#
+# BEIDE SEITEN, denn eine Erhebung, die nichts findet, bestuende sonst
+# stillschweigend:
+#   * Quelle exportiert Namen, im .lyu fehlt einer   -> FEHLER (stale)
+#   * Quelle exportiert nichts                       -> gezaehlt und genannt
+#   * die Erhebung findet NIRGENDS einen Namen       -> FEHLER (Werkzeug tot)
+#
+# Gemessen am Stand 1.2.53A (x86_64): 487 Units mit allen Namen, 12 nur mit
+# `pub con`/`pub type` (alle vorhanden), 3 ohne jeden Export (pdf, svg,
+# system). Die stale Fassung von process_ext waere "ein Name fehlt" gewesen.
+python3 -I - "$ROOT" "$BAUM" <<'PYEOF' || exit 1
+import re, sys, pathlib
+root = pathlib.Path(sys.argv[1])
+baum = pathlib.Path(sys.argv[2])
+muster = re.compile(r'^\s*pub (?:fn|con|type)\s+([A-Za-z_][A-Za-z0-9_]*)', re.M)
+stale = []; ohne_export = []; mit_namen = 0; gefunden_gesamt = 0
+for q in sorted(list((root / 'std').rglob('*.lyx')) + list((root / 'data').rglob('*.lyx'))):
+    rel = q.relative_to(root)
+    lyu = baum / rel.with_suffix('.lyu')
+    if not lyu.exists():
+        continue                      # Luecken beurteilt der Teil oben
+    namen = muster.findall(q.read_text(errors='replace'))
+    if not namen:
+        ohne_export.append(str(rel)); continue
+    mit_namen += 1
+    blob = lyu.read_bytes()
+    fehlend = [n for n in namen if n.encode() not in blob]
+    gefunden_gesamt += len(namen) - len(fehlend)
+    if fehlend:
+        stale.append((str(rel), fehlend[:4], len(fehlend), len(namen)))
+
+if mit_namen and gefunden_gesamt == 0:
+    print("FEHLER: die Namenserhebung findet in KEINEM Vorkompilat einen Namen —")
+    print("        das Werkzeug misst nichts. Format geaendert? Erst das klaeren.")
+    sys.exit(1)
+
+print(f"  Inhalt: {mit_namen - len(stale)} Units tragen jeden exportierten Namen, "
+      f"{len(ohne_export)} ohne Export")
+if stale:
+    print(f"FEHLER: {len(stale)} Vorkompilat(e) passen NICHT zu ihrer Quelle:")
+    for rel, bsp, nf, ng in stale:
+        print(f"    {rel}: {nf} von {ng} Namen fehlen, u. a. {', '.join(bsp)}")
+    print("    Die Datei ist alt. `make` sieht sie als aktuell an, wenn ihr")
+    print("    Zeitstempel neuer ist als Quelle und lyxc — loeschen und neu")
+    print("    erzeugen, nicht auf den Zeitstempel verlassen (#2696).")
+    sys.exit(1)
+PYEOF
+
 [ "$fehlt" -eq 0 ] && [ "$ueberholt" -eq 0 ]
