@@ -272,6 +272,55 @@ fn main(): int64 {
   Print("gekippt-fertig "); PrintInt(DtlsFertig(peek64(svp)) + DtlsFertig(peek64(clp))); PrintLn("");
   Print("gekippt-wiederholungen-positiv "); PrintInt(peek64(whp) > 0); PrintLn("");
 
+  // ── Fall 6 (#2690): jede Suite einzeln, und beide Seiten gemessen ───────
+  //
+  // Geprueft wird nicht nur, DASS der Handschlag mit jeder Suite zustande
+  // kommt, sondern dass die AUSGEHANDELTE Suite die erzwungene ist und dass
+  // die Geheimnisse die Laenge dieser Suite haben. Ein Test, der nur
+  // "fertig" prueft, waere auch von einer Fassung erfuellt, die jede
+  // Beschraenkung ignoriert und immer 0x1301 nimmt.
+  var suiten: int64 := alloc(32);
+  poke64(suiten, DtlsSuiteAes128Gcm());
+  poke64(suiten + 8, DtlsSuiteAes256Gcm());
+  poke64(suiten + 16, DtlsSuiteChaCha());
+  var si: int64 := 0;
+  while (si < 3) {
+    var w: int64 := peek64(suiten + si * 8);
+    if (!aufbauen(cfgS, cfgC, svp, clp)) { PrintLn("AUFBAUFEHLER"); return 1; }
+    DtlsNurSuite(peek64(svp), w);
+    DtlsNurSuite(peek64(clp), w);
+    poke64(whp, 0);
+    var rcS: int64 := fahren(peek64(svp), peek64(clp), 0, 0, 0, whp);
+    Print("suite "); PrintInt(w);
+    Print(" rc "); PrintInt(rcS);
+    Print(" fertig "); PrintInt(DtlsFertig(peek64(svp)) + DtlsFertig(peek64(clp)));
+    Print(" ausgehandelt "); PrintInt(DtlsSuite(peek64(svp)) == w && DtlsSuite(peek64(clp)) == w);
+    Print(" geheimnis-gleich ");
+    var la: int64 := DtlsAnwendungsgeheimnis(peek64(svp), true, g1, 64);
+    var lb: int64 := DtlsAnwendungsgeheimnis(peek64(clp), false, g2, 64);
+    PrintInt(la == DtlsSuiteHashLen(w) && lb == la && gleich(g1, g2, la));
+    PrintLn("");
+    si := si + 1;
+  }
+
+  // Gegenprobe: der Server laesst NUR ChaCha zu, der Client bietet NUR
+  // AES-128. Dann gibt es keine gemeinsame Suite, und der Handschlag muss
+  // scheitern — nicht auf eine beliebige Suite zurueckfallen.
+  if (!aufbauen(cfgS, cfgC, svp, clp)) { PrintLn("AUFBAUFEHLER"); return 1; }
+  DtlsNurSuite(peek64(svp), DtlsSuiteChaCha());
+  DtlsNurSuite(peek64(clp), DtlsSuiteAes128Gcm());
+  poke64(whp, 0);
+  Print("keine-gemeinsame-suite-scheitert ");
+  PrintInt(fahren(peek64(svp), peek64(clp), 0, 0, 0, whp) != 0);
+  Print(" nicht-fertig ");
+  PrintInt(DtlsFertig(peek64(svp)) + DtlsFertig(peek64(clp)));
+  PrintLn("");
+  // Und eine unbekannte Suite laesst sich nicht erzwingen: eine
+  // Beschraenkung auf etwas Nichtexistierendes darf nicht still zu
+  // "keine Beschraenkung" werden.
+  Print("unbekannte-suite-abgelehnt ");
+  PrintInt(DtlsNurSuite(peek64(svp), 0x1399) == false); PrintLn("");
+
   // ── Fall 5 (#2691): ein ACK streicht genau die bestaetigten Nachrichten ──
   //
   // Geprueft wird der WEG, nicht das Ergebnis: dass nach einem ACK ueber EINE
@@ -412,6 +461,20 @@ zeile gekippt-fertig 2
 zeile gekippt-wiederholungen-positiv 1
 
 # ── #2691 ───────────────────────────────────────────────────────────────────
+# ── #2690 ───────────────────────────────────────────────────────────────────
+zeile_roh() {
+  ist="$(grep -m1 "^$1 " "$TMP/aus.txt")"
+  if [ "$ist" = "$2" ]; then ok "$1"; else bad "$1" "ist '${ist:-fehlt}', soll '$2'"; fi
+}
+zeile_roh suite "suite 4865 rc 0 fertig 2 ausgehandelt 1 geheimnis-gleich 1"
+[ "$(grep -c '^suite ' "$TMP/aus.txt")" = 3 ] && ok "drei Suiten gemessen" || bad "drei Suiten gemessen"
+grep -q '^suite 4866 rc 0 fertig 2 ausgehandelt 1 geheimnis-gleich 1$' "$TMP/aus.txt" \
+  && ok "AES-256-GCM-SHA384 (4866)" || bad "AES-256-GCM-SHA384 (4866)" "$(grep -m1 '^suite 4866' "$TMP/aus.txt")"
+grep -q '^suite 4867 rc 0 fertig 2 ausgehandelt 1 geheimnis-gleich 1$' "$TMP/aus.txt" \
+  && ok "ChaCha20-Poly1305 (4867)" || bad "ChaCha20-Poly1305 (4867)" "$(grep -m1 '^suite 4867' "$TMP/aus.txt")"
+zeile keine-gemeinsame-suite-scheitert "1 nicht-fertig 0"
+zeile unbekannte-suite-abgelehnt 1
+
 zeile ack-flug-nachrichten-positiv 1
 zeile ack-fremde-nummer 0
 zeile ack-eine-gestrichen 1

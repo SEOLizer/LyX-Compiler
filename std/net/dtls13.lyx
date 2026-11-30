@@ -1515,7 +1515,35 @@ con DH_FL_MAX:   int64 := 8;
 con DH_FL_PUF: int64 := D_SIZE + 19816;   // 81144 + 8 * 64; 8192 Byte Rumpfe
 con DH_FL_PUFPOS: int64 := D_SIZE + 28008;
 con DH_ERWARTET: int64 := D_SIZE + 28016;   // naechste erwartete message_seq
-con DH_SIZE2:    int64 := D_SIZE + 28024;
+// #2690: die gewaehlte Suite und was aus ihr folgt. Drei Werte und nicht
+// einer, weil sie unabhaengig gebraucht werden: die Hashlaenge im
+// Transkript und im Schluesselplan, die Schluessellaenge und das Verfahren
+// in der Record-Schicht.
+// #2690: ZWEI Transkriptzustaende, SHA-256 und SHA-384, und beide laufen
+// vom ersten Byte an mit.
+//
+// Das ist nicht Verschwendung, sondern die Auflösung eines echten Problems:
+// die Hashlaenge des Transkripts haengt an der Suite, und der CLIENT hasht
+// sein ClientHello, BEVOR er die Suite kennt — die steht erst im
+// ServerHello. Wer erst dann anfaengt, hat das ClientHello nicht im
+// Transkript; wer den Zustand nachtraeglich umstellt, muss alle bisherigen
+// Nachrichten gespeichert haben und erneut einspeisen, und die
+// Empfangsseite (HelloRetryRequest) liegt dafuer nicht im Flug.
+//
+// std/net/tls13.lyx loest es anders: dort wird das ClientHello GEPUFFERT
+// und der Hash einmal darueber gebildet (um Zeile 949). Das geht hier
+// nicht, weil diese Unit das Transkript fortlaufend fuehrt. Zwei Zustaende
+// kosten 208 Byte und eine zweite Hashrunde je Nachricht — bei einem
+// Handschlag mit fuenf Nachrichten ist das nicht messbar, und es gibt
+// keinen zustandsabhaengigen Zweig, in dem man sich vertun kann.
+con DH_HSCTX384: int64 := D_SIZE + 28048;   // 208 Byte, parallel zu DH_HSCTX
+con DH_SUITE:    int64 := D_SIZE + 28024;
+con DH_KEYLEN:   int64 := D_SIZE + 28032;
+con DH_AEAD:     int64 := D_SIZE + 28040;
+// #2690: auf EINE Suite festlegen (0 = alle anbieten/zulassen). Fuer
+// Pruefstaende und fuer Betreiber, die eine Suite ausschliessen wollen.
+con DH_NUR:      int64 := D_SIZE + 28256;
+con DH_SIZE2:    int64 := D_SIZE + 28264;
 
 // Zustaende
 con DZ_START:    int64 := 0;
@@ -1554,7 +1582,10 @@ pub fn DtlsHandschlagNeu(cfg: int64, rolle: int64): int64 {
     poke64(z + D_HASHLEN, 32);
     poke64(z + DH_ROLLE, rolle);
     poke64(z + DH_CFG, cfg);
-    poke64(z + DH_HASHLEN, 32);
+    // #2690: Vorgabe bis zur Aushandlung. Sie bestimmt nur, welcher der
+    // beiden mitlaufenden Transkriptzustaende GELESEN wird; geschrieben
+    // werden immer beide.
+    dhSuiteSetzen(z, DtlsSuiteAes128Gcm());
     poke64(z + DH_PEERCERT, z + DH_SIZE2);
     if (rolle == 1) { poke64(z + DH_ZUSTAND, DZ_WARTE_CH); }
     else { poke64(z + DH_ZUSTAND, DZ_START); }
@@ -1579,7 +1610,13 @@ pub fn DtlsFertig(z: int64): int64 {
 //
 // Darum wird hier AUSDRUECKLICH der Vierbytekopf aus TLS gebildet
 // (Typ + 24-Bit-Laenge) und davor gehasht, nicht der DTLS-Kopf.
-fn dhHashInit(z: int64): void { Sha256Init(z + DH_HSCTX); }
+// #2690: SHA-256 oder SHA-384, je nach Suite. Dasselbe Muster steht in
+// std/net/tls13.lyx (um Zeile 857) — die beiden muessen uebereinstimmen,
+// weil beide dasselbe Transkript ueber dieselben Nachrichten bilden.
+fn dhHashInit(z: int64): void {
+    Sha256Init(z + DH_HSCTX);
+    Sha384Init(z + DH_HSCTX384);
+}
 
 fn dhHashNachricht(z: int64, typ: int64, rumpf: int64, len: int64): void {
     var kopf: int64 := pHScr(z) + 512;
@@ -1587,20 +1624,123 @@ fn dhHashNachricht(z: int64, typ: int64, rumpf: int64, len: int64): void {
     poke8(kopf + 1, (len >> 16) & 0xFF);
     poke8(kopf + 2, (len >> 8) & 0xFF);
     poke8(kopf + 3, len & 0xFF);
+    // Beide Zustaende, immer. Siehe die Begruendung an DH_HSCTX384.
     Sha256Update(z + DH_HSCTX, kopf, 4);
     Sha256Update(z + DH_HSCTX, rumpf, len);
+    Sha512Update(z + DH_HSCTX384, kopf, 4);
+    Sha512Update(z + DH_HSCTX384, rumpf, len);
 }
 
 fn dhHashJetzt(z: int64, out: int64): void {
+    // Der laufende Zustand wird KOPIERT und die Kopie abgeschlossen: das
+    // Transkript geht weiter. Sha256- und Sha512-Zustand sind flache
+    // Bloecke, darum reicht ein Bytekopieren ueber die groessere Groesse.
+    // Der laufende Zustand wird KOPIERT und die Kopie abgeschlossen: das
+    // Transkript geht weiter. Gelesen wird der Zustand, den die gewaehlte
+    // Suite verlangt; der andere laeuft weiter mit und wird nicht gelesen.
     var k: int64 := pHScr(z) + 256;
+    // Genau die Groesse des gelesenen Zustands kopieren und nicht pauschal
+    // die groessere: ein SHA-256-Zustand ist 112 Byte, und 208 zu kopieren
+    // liest 96 Byte Nachbarzustand mit. Harmlos, solange Sha256Final sie
+    // nicht ansieht — aber eine Kopie, die ueber ihren Gegenstand
+    // hinausgreift, ist genau die Art Stelle, die spaeter jemand als
+    // Fehler liest.
+    var gr: int64 := Sha256CtxSize();
+    var q: int64 := z + DH_HSCTX;
+    if (peek64(z + DH_HASHLEN) == 48) { q := z + DH_HSCTX384; gr := Sha512CtxSize(); }
     var i: int64 := 0;
-    while (i < 208) { poke8(k + i, peek8(z + DH_HSCTX + i)); i := i + 1; }
-    Sha256Final(k, out);
+    while (i < gr) { poke8(k + i, peek8(q + i)); i := i + 1; }
+    if (peek64(z + DH_HASHLEN) == 48) { Sha384Final(k, out); }
+    else { Sha256Final(k, out); }
+}
+
+// ── Suiten (#2690) ───────────────────────────────────────────────────────
+//
+// Drei Suiten, EINE Mechanik. Was sich unterscheidet, sind drei Zahlen: die
+// Hashlaenge (Transkript und Schluesselplan), die Schluessellaenge und das
+// AEAD-Verfahren. Die Rechnung selbst steht in tls_kern und in der
+// Record-Schicht und ist fuer alle drei dieselbe — deshalb war hier nie die
+// Rechnung offen, sondern die Auswahl.
+//
+// DtlsSuiteNachRang ist die VORZUGSREIHENFOLGE und steht einmal: der Client
+// bietet in dieser Reihenfolge an, der Server waehlt in dieser Reihenfolge
+// aus. Zwei Aufzaehlungen derselben Sache sind in diesem Repo eine eigene
+// Ursachenrubrik.
+pub fn DtlsSuiteAes128Gcm(): int64 { return 0x1301; }   // SHA-256
+pub fn DtlsSuiteAes256Gcm(): int64 { return 0x1302; }   // SHA-384
+pub fn DtlsSuiteChaCha(): int64    { return 0x1303; }   // SHA-256
+pub fn DtlsSuitenAnzahl(): int64   { return 3; }
+// Die Reihenfolge laesst 0x1301 VORN, obwohl AES-256 und ChaCha20
+// staerker sind. Grund: bis zu diesem Stand war 0x1301 die einzige Suite,
+// und wer die Reihenfolge dreht, verschiebt die Vorgabe JEDES Aufrufers,
+// ohne dass es verlangt war. Die anderen beiden sind ab jetzt erreichbar —
+// ueber die Vorliebe der Gegenseite oder ueber DtlsNurSuite. Eine andere
+// Vorliebe ist eine Entscheidung des Betreibers, nicht dieser Unit.
+pub fn DtlsSuiteNachRang(r: int64): int64 {
+    if (r == 0) { return 0x1301; }
+    if (r == 1) { return 0x1303; }
+    if (r == 2) { return 0x1302; }
+    return 0;
+}
+// Hashlaenge, Schluessellaenge und AEAD-Nummer der Suite; 0, wenn unbekannt.
+pub fn DtlsSuiteHashLen(suite: int64): int64 {
+    if (suite == 0x1301) { return 32; }
+    if (suite == 0x1302) { return 48; }
+    if (suite == 0x1303) { return 32; }
+    return 0;
+}
+pub fn DtlsSuiteKeyLen(suite: int64): int64 {
+    if (suite == 0x1301) { return 16; }
+    if (suite == 0x1302) { return 32; }
+    if (suite == 0x1303) { return 32; }
+    return 0;
+}
+pub fn DtlsSuiteAead(suite: int64): int64 {
+    if (suite == 0x1301) { return 1; }            // AES-GCM
+    if (suite == 0x1302) { return 1; }
+    if (suite == 0x1303) { return 2; }            // ChaCha20-Poly1305
+    return 0;
+}
+
+// Die Suite im Zustand festlegen. Eine unbekannte Suite wird ABGEWIESEN und
+// nicht auf einen Vorgabewert gebogen: ein stiller Default waere hier eine
+// Verbindung, die mit anderen Schluesseln rechnet als die Gegenseite, und
+// das faellt erst am falschen Finished auf — also an einer Stelle, die wie
+// ein Krypto-Fehler aussieht.
+fn dhSuiteSetzen(z: int64, suite: int64): bool {
+    var hl: int64 := DtlsSuiteHashLen(suite);
+    if (hl == 0) { return false; }
+    poke64(z + DH_SUITE, suite);
+    poke64(z + DH_HASHLEN, hl);
+    poke64(z + DH_KEYLEN, DtlsSuiteKeyLen(suite));
+    poke64(z + DH_AEAD, DtlsSuiteAead(suite));
+    return true;
+}
+
+pub fn DtlsSuite(z: int64): int64 { return peek64(z + DH_SUITE); }
+
+// Nur diese eine Suite anbieten (Client) beziehungsweise zulassen (Server).
+// 0 setzt die Beschraenkung zurueck. Eine unbekannte Suite wird abgewiesen,
+// damit eine Beschraenkung auf etwas Nichtexistierendes nicht still zu
+// "keine Beschraenkung" wird — das waere das Gegenteil des Gewollten.
+pub fn DtlsNurSuite(z: int64, suite: int64): bool {
+    if (z == 0) { return false; }
+    if (suite != 0 && DtlsSuiteHashLen(suite) == 0) { return false; }
+    poke64(z + DH_NUR, suite);
+    return true;
+}
+
+// Bietet/erlaubt dieser Zustand die Suite? Eine Stelle fuer beide Rollen.
+fn dhSuiteErlaubt(z: int64, suite: int64): bool {
+    if (DtlsSuiteHashLen(suite) == 0) { return false; }
+    var nur: int64 := peek64(z + DH_NUR);
+    if (nur != 0) { return suite == nur; }
+    return true;
 }
 
 // ── Schluesselplan, aus tls_kern ─────────────────────────────────────────
 fn dhPlanHandschlag(z: int64): bool {
-    var hl: int64 := 32;
+    var hl: int64 := peek64(z + DH_HASHLEN);
     var scr: int64 := pHScr(z);
     var leer: int64 := scr;
     var null0: int64 := scr + 64;
@@ -1631,7 +1771,7 @@ fn dhPlanHandschlag(z: int64): bool {
 }
 
 fn dhPlanAnwendung(z: int64): bool {
-    var hl: int64 := 32;
+    var hl: int64 := peek64(z + DH_HASHLEN);
     var th: int64 := pHScr(z) + 384;
     dhHashJetzt(z, th);
     if (!HkdfExpandLabel(hl, z + DH_SEC_MAST, hl, "c ap traffic"c as int64, 12,
@@ -1648,16 +1788,22 @@ fn dhEpocheHandschlag(z: int64, lesen: bool): bool {
     var eigen: int64 := z + DH_SEC_SHS;
     var fremd: int64 := z + DH_SEC_CHS;
     if (peek64(z + DH_ROLLE) == 2) { eigen := z + DH_SEC_CHS; fremd := z + DH_SEC_SHS; }
-    if (lesen) { return DtlsSchluesselSetzen(z, DtlsLesen(), 2, fremd, 32, 16, 1); }
-    return DtlsSchluesselSetzen(z, DtlsSchreiben(), 2, eigen, 32, 16, 1);
+    var hl: int64 := peek64(z + DH_HASHLEN);
+    var kl: int64 := peek64(z + DH_KEYLEN);
+    var ae: int64 := peek64(z + DH_AEAD);
+    if (lesen) { return DtlsSchluesselSetzen(z, DtlsLesen(), 2, fremd, hl, kl, ae); }
+    return DtlsSchluesselSetzen(z, DtlsSchreiben(), 2, eigen, hl, kl, ae);
 }
 
 fn dhEpocheAnwendung(z: int64, lesen: bool): bool {
     var eigen: int64 := z + DH_SEC_SAP;
     var fremd: int64 := z + DH_SEC_CAP;
     if (peek64(z + DH_ROLLE) == 2) { eigen := z + DH_SEC_CAP; fremd := z + DH_SEC_SAP; }
-    if (lesen) { return DtlsSchluesselSetzen(z, DtlsLesen(), 3, fremd, 32, 16, 1); }
-    return DtlsSchluesselSetzen(z, DtlsSchreiben(), 3, eigen, 32, 16, 1);
+    var hl3: int64 := peek64(z + DH_HASHLEN);
+    var kl3: int64 := peek64(z + DH_KEYLEN);
+    var ae3: int64 := peek64(z + DH_AEAD);
+    if (lesen) { return DtlsSchluesselSetzen(z, DtlsLesen(), 3, fremd, hl3, kl3, ae3); }
+    return DtlsSchluesselSetzen(z, DtlsSchreiben(), 3, eigen, hl3, kl3, ae3);
 }
 
 // ── Nachrichten bauen ────────────────────────────────────────────────────
@@ -1673,8 +1819,23 @@ fn dhChBauen(z: int64, out: int64): int64 {
     p := TkBytes(out, p, z + DH_RANDOM, 32);
     p := TkByte(out, p, 32);
     p := TkBytes(out, p, z + DH_SID, 32);
-    p := TkW16(out, p, 2);
-    p := TkW16(out, p, 0x1301);                  // TLS_AES_128_GCM_SHA256
+    // #2690: ALLE Suiten anbieten, in der Vorzugsreihenfolge aus
+    // DtlsSuiteNachRang. Die Liste wird nicht hier aufgezaehlt, sondern
+    // dort gelesen — sonst gibt es zwei Aufzaehlungen, und eine neue Suite
+    // kommt in die eine und nicht in die andere.
+    var anzB: int64 := 0;
+    var sr0: int64 := 0;
+    while (sr0 < DtlsSuitenAnzahl()) {
+        if (dhSuiteErlaubt(z, DtlsSuiteNachRang(sr0))) { anzB := anzB + 1; }
+        sr0 := sr0 + 1;
+    }
+    p := TkW16(out, p, anzB * 2);
+    var sr: int64 := 0;
+    while (sr < DtlsSuitenAnzahl()) {
+        var kd: int64 := DtlsSuiteNachRang(sr);
+        if (dhSuiteErlaubt(z, kd)) { p := TkW16(out, p, kd); }
+        sr := sr + 1;
+    }
     p := TkByte(out, p, 1); p := TkByte(out, p, 0);
     var extLenPos: int64 := p;
     p := p + 2;
@@ -1698,7 +1859,7 @@ fn dhShBauen(z: int64, out: int64): int64 {
     p := TkBytes(out, p, z + DH_RANDOM, 32);
     p := TkByte(out, p, peek64(z + DH_SIDLEN));
     p := TkBytes(out, p, z + DH_SID, peek64(z + DH_SIDLEN));
-    p := TkW16(out, p, 0x1301);
+    p := TkW16(out, p, peek64(z + DH_SUITE));
     p := TkByte(out, p, 0);
     var extLenPos: int64 := p;
     p := p + 2;
@@ -1733,7 +1894,8 @@ fn dhCvBauen(z: int64, out: int64): int64 {
     var th: int64 := pHScr(z) + 384;
     dhHashJetzt(z, th);
     var inhalt: int64 := pHScr(z) + 704;
-    var iLen: int64 := TkSignaturInhalt(peek64(z + DH_ROLLE) == 1, th, 32, inhalt);
+    var iLen: int64 := TkSignaturInhalt(peek64(z + DH_ROLLE) == 1, th,
+                                              peek64(z + DH_HASHLEN), inhalt);
     var sig: int64 := pHScr(z) + 896;
     Ed25519Sign(key, inhalt, iLen, sig);
     return TkCvRumpf(out, 0, 0x0807, sig, 64);   // ed25519
@@ -1744,8 +1906,13 @@ fn dhFinBauen(z: int64, out: int64): int64 {
     if (peek64(z + DH_ROLLE) == 2) { eigen := z + DH_SEC_CHS; }
     var th: int64 := pHScr(z) + 384;
     dhHashJetzt(z, th);
-    if (!TkFinishedWert(32, eigen, th, pHScr(z) + 448, out)) { return 0 - 1; }
-    return 32;
+    // #2690: die Laenge des Finished IST die Hashlaenge der Suite (RFC 8446
+    // §4.4.4: "Hash.length"). Eine feste 32 waere bei SHA-384 ein zu
+    // kurzer Wert, und die Gegenseite verwirft ihn — sichtbar als falsches
+    // Finished, nicht als Laengenfehler.
+    var hlF: int64 := peek64(z + DH_HASHLEN);
+    if (!TkFinishedWert(hlF, eigen, th, pHScr(z) + 448, out)) { return 0 - 1; }
+    return hlF;
 }
 
 // Den Flugspeicher leeren -- ein neuer Flug ersetzt den vorigen (§5.8.1:
@@ -1897,6 +2064,30 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
             poke8(z + DH_PEERRAND + i, peek8(TkRahmenRandom(rh) + i));
             i := i + 1;
         }
+        // #2690: die Suite waehlen, BEVOR irgendetwas gehasht oder
+        // abgeleitet wird — die Hashlaenge des Transkripts haengt daran.
+        // Gewaehlt wird die erste aus der eigenen Vorzugsreihenfolge, die
+        // der Client anbietet. Bietet er keine davon, wird ABGEBROCHEN und
+        // nicht auf 0x1301 zurueckgefallen: ein stiller Default waere eine
+        // Suite, die der Client nicht angeboten hat.
+        var slPos: int64 := TkRahmenSuitePos(rh);
+        var slLen: int64 := TkRahmenSuiteLen(rh);
+        var gewaehlt: int64 := 0;
+        var rang: int64 := 0;
+        while (rang < DtlsSuitenAnzahl() && gewaehlt == 0) {
+            var kand: int64 := DtlsSuiteNachRang(rang);
+            var q0: int64 := 0;
+            if (!dhSuiteErlaubt(z, kand)) { q0 := slLen + 2; }
+            while (q0 + 2 <= slLen) {
+                if (TkR16(slPos, q0) == kand) { gewaehlt := kand; }
+                q0 := q0 + 2;
+            }
+            rang := rang + 1;
+        }
+        if (gewaehlt == 0) { return DE_UNTERSTUETZT; }
+        if (!dhSuiteSetzen(z, gewaehlt)) { return DE_UNTERSTUETZT; }
+        dhHashInit(z);
+
         var sidLen: int64 := TkRahmenSidLen(rh);
         poke64(z + DH_SIDLEN, sidLen);
         i := 0;
@@ -1995,6 +2186,22 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
             poke8(z + DH_PEERRAND + i3, peek8(TkRahmenRandom(rh) + i3));
             i3 := i3 + 1;
         }
+        // #2690: die Suite des Servers uebernehmen — aber nur eine, die wir
+        // ANGEBOTEN haben. Ein Server, der eine andere nennt, wird
+        // abgewiesen (RFC 8446 §4.1.3: "a client ... MUST abort"): sonst
+        // waere eine Herabsetzung auf eine ungewollte Suite moeglich.
+        var shSuite: int64 := TkR16(TkRahmenSuitePos(rh), 0);
+        var geboten: bool := false;
+        var rg: int64 := 0;
+        while (rg < DtlsSuitenAnzahl()) {
+            if (DtlsSuiteNachRang(rg) == shSuite && dhSuiteErlaubt(z, shSuite)) {
+                geboten := true;
+            }
+            rg := rg + 1;
+        }
+        if (!geboten) { return DE_UNTERSTUETZT; }
+        if (!dhSuiteSetzen(z, shSuite)) { return DE_UNTERSTUETZT; }
+
         var ks2: int64 := TkExtSuchen(rumpf, TkRahmenExtPos(rh), TkRahmenExtLen(rh), 51, el);
         if (ks2 < 0) { return DE_FORMAT; }
         if (TkR16(ks2, 0) != TkGrpX25519()) { return DE_FORMAT; }
@@ -2042,7 +2249,8 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
             var th2: int64 := pHScr(z) + 384;
             dhHashJetzt(z, th2);
             var inhalt2: int64 := pHScr(z) + 704;
-            var iLen2: int64 := TkSignaturInhalt(true, th2, 32, inhalt2);
+            var iLen2: int64 := TkSignaturInhalt(true, th2,
+                                                   peek64(z + DH_HASHLEN), inhalt2);
             // Der oeffentliche Schluessel kommt aus dem Zertifikat, nicht
             // aus dem Signaturverfahren: X509PubKeyPos zeigt in den
             // DER-Puffer des Satzes. Bei Ed25519 sind es 32 rohe Byte.
@@ -2057,11 +2265,12 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
             var th3: int64 := pHScr(z) + 384;
             dhHashJetzt(z, th3);
             var soll: int64 := pHScr(z) + 512;
-            if (!TkFinishedWert(32, z + DH_SEC_SHS, th3, pHScr(z) + 448, soll)) {
+            var hl3: int64 := peek64(z + DH_HASHLEN);
+            if (!TkFinishedWert(hl3, z + DH_SEC_SHS, th3, pHScr(z) + 448, soll)) {
                 return DE_SCHLUESSEL;
             }
-            if (len != 32) { return DE_FORMAT; }
-            if (CTMemEqual(soll, rumpf, 32) == 0) { return DE_TAG; }
+            if (len != hl3) { return DE_FORMAT; }
+            if (CTMemEqual(soll, rumpf, hl3) == 0) { return DE_TAG; }
             dhHashNachricht(z, typ, rumpf, len);
 
             // Eigenes Finished in Epoche 2, danach beide Richtungen auf
@@ -2096,11 +2305,12 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
         var th4: int64 := pHScr(z) + 384;
         dhHashJetzt(z, th4);
         var soll2: int64 := pHScr(z) + 512;
-        if (!TkFinishedWert(32, z + DH_SEC_CHS, th4, pHScr(z) + 448, soll2)) {
+        var hl4: int64 := peek64(z + DH_HASHLEN);
+        if (!TkFinishedWert(hl4, z + DH_SEC_CHS, th4, pHScr(z) + 448, soll2)) {
             return DE_SCHLUESSEL;
         }
-        if (len != 32) { return DE_FORMAT; }
-        if (CTMemEqual(soll2, rumpf, 32) == 0) { return DE_TAG; }
+        if (len != hl4) { return DE_FORMAT; }
+        if (CTMemEqual(soll2, rumpf, hl4) == 0) { return DE_TAG; }
         dhHashNachricht(z, typ, rumpf, len);
         if (!dhEpocheAnwendung(z, false)) { return DE_SCHLUESSEL; }
         if (!dhEpocheAnwendung(z, true)) { return DE_SCHLUESSEL; }
@@ -2294,8 +2504,14 @@ pub fn DtlsPaketLesen(z: int64, paket: int64, len: int64,
 // Das Verkehrsgeheimnis der Anwendungsrichtung nach aussen -- nur fuer
 // Pruefstaende. Beide Seiten muessen dasselbe haben; genau daran ist ein
 // Handschlag messbar, ohne eine Anwendung zu brauchen.
+// #2690: die Laenge ist die der SUITE und nicht fest 32. Mit AES-256-GCM
+// (SHA-384) gab dieser Leser 32 Byte eines 48 Byte langen Geheimnisses
+// heraus — beide Seiten dasselbe, also waere ein Vergleichstest gruen
+// gewesen, und der Fehler haette erst dort aufgefallen, wo die Laenge
+// gebraucht wird.
 pub fn DtlsAnwendungsgeheimnis(z: int64, eigen: bool, out: int64, cap: int64): int64 {
-    if (cap < 32) { return 0; }
+    var hlA: int64 := peek64(z + DH_HASHLEN);
+    if (cap < hlA) { return 0; }
     if (peek64(z + DH_ZUSTAND) != DZ_FERTIG) { return 0; }
     var q: int64 := z + DH_SEC_SAP;
     if (peek64(z + DH_ROLLE) == 2) {
@@ -2304,6 +2520,6 @@ pub fn DtlsAnwendungsgeheimnis(z: int64, eigen: bool, out: int64, cap: int64): i
         if (!eigen) { q := z + DH_SEC_CAP; }
     }
     var i: int64 := 0;
-    while (i < 32) { poke8(out + i, peek8(q + i)); i := i + 1; }
-    return 32;
+    while (i < hlA) { poke8(out + i, peek8(q + i)); i := i + 1; }
+    return hlA;
 }
