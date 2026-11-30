@@ -271,6 +271,211 @@ fn main(): int64 {
   Print("gekippt "); PrintInt(fahren(peek64(svp), peek64(clp), 0, 0, 1, whp)); PrintLn("");
   Print("gekippt-fertig "); PrintInt(DtlsFertig(peek64(svp)) + DtlsFertig(peek64(clp))); PrintLn("");
   Print("gekippt-wiederholungen-positiv "); PrintInt(peek64(whp) > 0); PrintLn("");
+
+  // ── Fall 6 (#2690): jede Suite einzeln, und beide Seiten gemessen ───────
+  //
+  // Geprueft wird nicht nur, DASS der Handschlag mit jeder Suite zustande
+  // kommt, sondern dass die AUSGEHANDELTE Suite die erzwungene ist und dass
+  // die Geheimnisse die Laenge dieser Suite haben. Ein Test, der nur
+  // "fertig" prueft, waere auch von einer Fassung erfuellt, die jede
+  // Beschraenkung ignoriert und immer 0x1301 nimmt.
+  var suiten: int64 := alloc(32);
+  poke64(suiten, DtlsSuiteAes128Gcm());
+  poke64(suiten + 8, DtlsSuiteAes256Gcm());
+  poke64(suiten + 16, DtlsSuiteChaCha());
+  var si: int64 := 0;
+  while (si < 3) {
+    var w: int64 := peek64(suiten + si * 8);
+    if (!aufbauen(cfgS, cfgC, svp, clp)) { PrintLn("AUFBAUFEHLER"); return 1; }
+    DtlsNurSuite(peek64(svp), w);
+    DtlsNurSuite(peek64(clp), w);
+    poke64(whp, 0);
+    var rcS: int64 := fahren(peek64(svp), peek64(clp), 0, 0, 0, whp);
+    Print("suite "); PrintInt(w);
+    Print(" rc "); PrintInt(rcS);
+    Print(" fertig "); PrintInt(DtlsFertig(peek64(svp)) + DtlsFertig(peek64(clp)));
+    Print(" ausgehandelt "); PrintInt(DtlsSuite(peek64(svp)) == w && DtlsSuite(peek64(clp)) == w);
+    Print(" geheimnis-gleich ");
+    var la: int64 := DtlsAnwendungsgeheimnis(peek64(svp), true, g1, 64);
+    var lb: int64 := DtlsAnwendungsgeheimnis(peek64(clp), false, g2, 64);
+    PrintInt(la == DtlsSuiteHashLen(w) && lb == la && gleich(g1, g2, la));
+    PrintLn("");
+    si := si + 1;
+  }
+
+  // Gegenprobe: der Server laesst NUR ChaCha zu, der Client bietet NUR
+  // AES-128. Dann gibt es keine gemeinsame Suite, und der Handschlag muss
+  // scheitern — nicht auf eine beliebige Suite zurueckfallen.
+  if (!aufbauen(cfgS, cfgC, svp, clp)) { PrintLn("AUFBAUFEHLER"); return 1; }
+  DtlsNurSuite(peek64(svp), DtlsSuiteChaCha());
+  DtlsNurSuite(peek64(clp), DtlsSuiteAes128Gcm());
+  poke64(whp, 0);
+  Print("keine-gemeinsame-suite-scheitert ");
+  PrintInt(fahren(peek64(svp), peek64(clp), 0, 0, 0, whp) != 0);
+  Print(" nicht-fertig ");
+  PrintInt(DtlsFertig(peek64(svp)) + DtlsFertig(peek64(clp)));
+  PrintLn("");
+  // Und eine unbekannte Suite laesst sich nicht erzwingen: eine
+  // Beschraenkung auf etwas Nichtexistierendes darf nicht still zu
+  // "keine Beschraenkung" werden.
+  Print("unbekannte-suite-abgelehnt ");
+  PrintInt(DtlsNurSuite(peek64(svp), 0x1399) == false); PrintLn("");
+
+  // ── Fall 7 (#2690 Teil 2): jede Gruppe einzeln ──────────────────────────
+  //
+  // Gemessen wird die AUSGEHANDELTE Gruppe und die Laenge des Geheimnisses,
+  // nicht nur "fertig": bei P-384 ist das gemeinsame Geheimnis 48 Byte, und
+  // eine Fassung, die ueberall 32 annimmt, kaeme mit X25519 durch und erst
+  // hier nicht. Dass der Handschlag ueberhaupt zustande kommt, ist dabei
+  // schon der Nachweis fuer die Punktpruefung und die Laengenrechnung —
+  // ein falscher Punkt oder ein gekapptes Geheimnis ergibt ein falsches
+  // Finished.
+  var gruppen: int64 := alloc(32);
+  poke64(gruppen, 0x001d);        // X25519
+  poke64(gruppen + 8, 0x0017);    // secp256r1
+  poke64(gruppen + 16, 0x0018);   // secp384r1
+  var gi: int64 := 0;
+  while (gi < 3) {
+    var gw: int64 := peek64(gruppen + gi * 8);
+    if (!aufbauen(cfgS, cfgC, svp, clp)) { PrintLn("AUFBAUFEHLER"); return 1; }
+    DtlsNurGruppe(peek64(svp), gw);
+    DtlsNurGruppe(peek64(clp), gw);
+    poke64(whp, 0);
+    Print("gruppe "); PrintInt(gw);
+    Print(" rc "); PrintInt(fahren(peek64(svp), peek64(clp), 0, 0, 0, whp));
+    Print(" fertig "); PrintInt(DtlsFertig(peek64(svp)) + DtlsFertig(peek64(clp)));
+    Print(" ausgehandelt ");
+    PrintInt(DtlsGruppe(peek64(svp)) == gw && DtlsGruppe(peek64(clp)) == gw);
+    Print(" geheimnis-gleich ");
+    var ga: int64 := DtlsAnwendungsgeheimnis(peek64(svp), true, g1, 64);
+    var gb: int64 := DtlsAnwendungsgeheimnis(peek64(clp), false, g2, 64);
+    PrintInt(ga > 0 && gb == ga && gleich(g1, g2, ga));
+    PrintLn("");
+    gi := gi + 1;
+  }
+
+  // Gegenprobe: keine gemeinsame Gruppe -> der Handschlag scheitert, statt
+  // auf X25519 zurueckzufallen.
+  if (!aufbauen(cfgS, cfgC, svp, clp)) { PrintLn("AUFBAUFEHLER"); return 1; }
+  DtlsNurGruppe(peek64(svp), 0x0018);
+  DtlsNurGruppe(peek64(clp), 0x001d);
+  poke64(whp, 0);
+  Print("keine-gemeinsame-gruppe-scheitert ");
+  PrintInt(fahren(peek64(svp), peek64(clp), 0, 0, 0, whp) != 0);
+  Print(" nicht-fertig ");
+  PrintInt(DtlsFertig(peek64(svp)) + DtlsFertig(peek64(clp)));
+  PrintLn("");
+  Print("unbekannte-gruppe-abgelehnt ");
+  PrintInt(DtlsNurGruppe(peek64(svp), 0x0099) == false); PrintLn("");
+
+  // Und die Kombination: P-384 mit AES-256-GCM-SHA384. Zwei Laengen, die
+  // beide nicht 32 sind — wer eine davon fest annimmt, scheitert hier.
+  if (!aufbauen(cfgS, cfgC, svp, clp)) { PrintLn("AUFBAUFEHLER"); return 1; }
+  DtlsNurGruppe(peek64(svp), 0x0018);
+  DtlsNurGruppe(peek64(clp), 0x0018);
+  DtlsNurSuite(peek64(svp), DtlsSuiteAes256Gcm());
+  DtlsNurSuite(peek64(clp), DtlsSuiteAes256Gcm());
+  poke64(whp, 0);
+  Print("p384-mit-aes256 ");
+  PrintInt(fahren(peek64(svp), peek64(clp), 0, 0, 0, whp));
+  Print(" fertig "); PrintInt(DtlsFertig(peek64(svp)) + DtlsFertig(peek64(clp)));
+  Print(" geheimnislaenge ");
+  PrintInt(DtlsAnwendungsgeheimnis(peek64(svp), true, g1, 64));
+  PrintLn("");
+
+  // ── Fall 5 (#2691): ein ACK streicht genau die bestaetigten Nachrichten ──
+  //
+  // Geprueft wird der WEG, nicht das Ergebnis: dass nach einem ACK ueber EINE
+  // Nachricht genau diese nicht mehr hinausgeht, die anderen aber schon. Ein
+  // Test auf "Handschlag kommt zustande" waere auch von einer Fassung erfuellt,
+  // die das ACK wegwirft -- so war der Zustand vor diesem Stand.
+  //
+  // Die Recordspanne eines Flugeintrags kommt aus DtlsFlugEintrag* und nicht
+  // aus nachgebauten Offsets: die erste Fassung dieses Falls rechnete
+  // `z + 81144 + i * 64` selbst aus, und jede Verschiebung des Zustands
+  // haette daraus einen stillen Fehlgriff gemacht statt einer Meldung.
+  if (!aufbauen(cfgS, cfgC, svp, clp)) { PrintLn("AUFBAUFEHLER"); return 1; }
+  var sv5: int64 := peek64(svp);
+  var cl5: int64 := peek64(clp);
+  var a5: int64 := alloc(32768);
+  var b5: int64 := alloc(32768);
+  // ClientHello -> Server; der Server antwortet mit seinem Flug.
+  var n5: int64 := DtlsSchritt(cl5, a5, 32768, 1200, 1000);
+  var m5: int64 := DtlsPaketLesen(sv5, a5, n5, b5, 32768, 1200, 1000);
+  // Mit Cookie: der erste Serverflug ist ein HelloRetryRequest, der zweite
+  // der echte. Darum einmal durchreichen, bis der Server Nachrichten merkt.
+  if (DtlsFlugNachrichten(sv5) == 0) {
+    var r5: int64 := DtlsPaketLesen(cl5, b5, m5, a5, 32768, 1200, 1000);
+    m5 := DtlsPaketLesen(sv5, a5, r5, b5, 32768, 1200, 1000);
+  }
+  var fn5: int64 := DtlsFlugNachrichten(sv5);
+  Print("ack-flug-nachrichten-positiv "); PrintInt(fn5 > 1); PrintLn("");
+  Print("ack-offen-vorher "); PrintInt(DtlsFlugOffen(sv5)); PrintLn("");
+
+  // 5a: ACK ueber eine Nummer, die dieser Flug NICHT gesendet hat.
+  // Zulaessig und ohne Wirkung -- die Gegenseite bestaetigt, was sie hat.
+  var ack5: int64 := alloc(512);
+  poke8(ack5, 0); poke8(ack5 + 1, 16);
+  var q: int64 := 0;
+  while (q < 8) { poke8(ack5 + 2 + q, 0); q := q + 1; }           // Epoche 0
+  while (q < 16) { poke8(ack5 + 2 + q, 0); q := q + 1; }
+  poke8(ack5 + 17, 0xFF);                                         // Nummer 255
+  Print("ack-fremde-nummer "); PrintInt(DtlsAckLesen(sv5, ack5, 18)); PrintLn("");
+  Print("ack-offen-unveraendert "); PrintInt(DtlsFlugOffen(sv5)); PrintLn("");
+
+  // 5c: die Wiederholung laesst die bestaetigte Nachricht aus.
+  //
+  // Gemessen wird ueber DtlsSchritt mit abgelaufener Frist -- NICHT ueber
+  // DtlsFlugWiederholen: das ist die Record-Ebene (Byte-Flug), die nur die
+  // Frist fortschreibt. Den NACHRICHTEN-Flug sendet dhFlugNeuSenden, und
+  // dorthin kommt man von aussen nur ueber DtlsSchritt. Die erste Fassung
+  // dieses Falls griff die falsche Funktion und meldete 0 Byte.
+  //
+  // Verglichen werden ZWEI Wiederholungen desselben Flugs: eine mit allen
+  // Nachrichten, eine nach dem ACK. Ein absoluter Wert waere keine Aussage —
+  // die Laenge haengt an der Zertifikatsgroesse.
+  var w5a: int64 := alloc(32768);
+  var lang1: int64 := DtlsSchritt(sv5, w5a, 32768, 1200, 9000);
+  Print("wiederholung-voll-positiv "); PrintInt(lang1 > 0); PrintLn("");
+
+  // 5b: ACK ueber die ERSTE Recordnummer der zweiten Nachricht.
+  // (Die volle Wiederholung von 5c ist davor gemessen, sonst waere der
+  //  Vergleich gegen einen Flug ohne das ACK nicht moeglich.)
+  var ep2: int64 := DtlsFlugEintragEpoche(sv5, 1);
+  var sq2: int64 := DtlsFlugEintragSeqVon(sv5, 1);
+  poke8(ack5, 0); poke8(ack5 + 1, 16);
+  q := 0;
+  while (q < 8) { poke8(ack5 + 2 + q, ((ep2 as uint64) >> ((7 - q) * 8)) & 0xFF); q := q + 1; }
+  q := 0;
+  while (q < 8) { poke8(ack5 + 10 + q, ((sq2 as uint64) >> ((7 - q) * 8)) & 0xFF); q := q + 1; }
+  Print("ack-eine-gestrichen "); PrintInt(DtlsAckLesen(sv5, ack5, 18)); PrintLn("");
+  Print("ack-offen-nachher "); PrintInt(fn5 - DtlsFlugOffen(sv5)); PrintLn("");
+  Print("ack-nochmal-zaehlt-nicht "); PrintInt(DtlsAckLesen(sv5, ack5, 18)); PrintLn("");
+  var lang2: int64 := DtlsSchritt(sv5, w5a, 32768, 1200, 20000);
+  Print("wiederholung-nach-ack-kuerzer "); PrintInt(lang2 > 0 && lang2 < lang1); PrintLn("");
+
+
+  // 5d: ACK ueber ALLE Nummern des Flugs -> nichts mehr offen.
+  var alle: int64 := 0;
+  var j5: int64 := 0;
+  while (j5 < fn5) {
+    var epj: int64 := DtlsFlugEintragEpoche(sv5, j5);
+    var sj: int64 := DtlsFlugEintragSeqVon(sv5, j5);
+    poke8(ack5, 0); poke8(ack5 + 1, 16);
+    q := 0;
+    while (q < 8) { poke8(ack5 + 2 + q, ((epj as uint64) >> ((7 - q) * 8)) & 0xFF); q := q + 1; }
+    q := 0;
+    while (q < 8) { poke8(ack5 + 10 + q, ((sj as uint64) >> ((7 - q) * 8)) & 0xFF); q := q + 1; }
+    alle := alle + DtlsAckLesen(sv5, ack5, 18);
+    j5 := j5 + 1;
+  }
+  Print("ack-alle-offen "); PrintInt(DtlsFlugOffen(sv5)); PrintLn("");
+  Print("ack-alle-bestaetigt "); PrintInt(DtlsFlugAlleBestaetigt(sv5)); PrintLn("");
+
+  // 5e: ein unlesbarer Rumpf ist ein BEFUND, kein Handschlagfehler.
+  poke8(ack5, 0); poke8(ack5 + 1, 15);          // 15 ist kein Vielfaches von 16
+  Print("ack-schiefe-laenge-abgewiesen "); PrintInt(DtlsAckLesen(sv5, ack5, 18) < 0); PrintLn("");
+  Print("ack-zu-kurz-abgewiesen "); PrintInt(DtlsAckLesen(sv5, ack5, 1) < 0); PrintLn("");
   return 0;
 }
 LYXEOF
@@ -316,6 +521,45 @@ zeile doppelt-abgewiesen-positiv 1
 zeile gekippt 0
 zeile gekippt-fertig 2
 zeile gekippt-wiederholungen-positiv 1
+
+# ── #2691 ───────────────────────────────────────────────────────────────────
+# ── #2690 ───────────────────────────────────────────────────────────────────
+zeile_roh() {
+  ist="$(grep -m1 "^$1 " "$TMP/aus.txt")"
+  if [ "$ist" = "$2" ]; then ok "$1"; else bad "$1" "ist '${ist:-fehlt}', soll '$2'"; fi
+}
+zeile_roh suite "suite 4865 rc 0 fertig 2 ausgehandelt 1 geheimnis-gleich 1"
+[ "$(grep -c '^suite ' "$TMP/aus.txt")" = 3 ] && ok "drei Suiten gemessen" || bad "drei Suiten gemessen"
+grep -q '^suite 4866 rc 0 fertig 2 ausgehandelt 1 geheimnis-gleich 1$' "$TMP/aus.txt" \
+  && ok "AES-256-GCM-SHA384 (4866)" || bad "AES-256-GCM-SHA384 (4866)" "$(grep -m1 '^suite 4866' "$TMP/aus.txt")"
+grep -q '^suite 4867 rc 0 fertig 2 ausgehandelt 1 geheimnis-gleich 1$' "$TMP/aus.txt" \
+  && ok "ChaCha20-Poly1305 (4867)" || bad "ChaCha20-Poly1305 (4867)" "$(grep -m1 '^suite 4867' "$TMP/aus.txt")"
+zeile keine-gemeinsame-suite-scheitert "1 nicht-fertig 0"
+zeile unbekannte-suite-abgelehnt 1
+
+# ── #2690 Teil 2: Gruppen ───────────────────────────────────────────────────
+for g in 29 23 24; do
+  if grep -q "^gruppe $g rc 0 fertig 2 ausgehandelt 1 geheimnis-gleich 1$" "$TMP/aus.txt"; then
+    ok "Gruppe $g traegt"
+  else
+    bad "Gruppe $g traegt" "$(grep -m1 "^gruppe $g " "$TMP/aus.txt")"
+  fi
+done
+zeile keine-gemeinsame-gruppe-scheitert "1 nicht-fertig 0"
+zeile unbekannte-gruppe-abgelehnt 1
+zeile p384-mit-aes256 "0 fertig 2 geheimnislaenge 48"
+
+zeile ack-flug-nachrichten-positiv 1
+zeile ack-fremde-nummer 0
+zeile ack-eine-gestrichen 1
+zeile ack-offen-nachher 1
+zeile ack-nochmal-zaehlt-nicht 0
+zeile wiederholung-voll-positiv 1
+zeile wiederholung-nach-ack-kuerzer 1
+zeile ack-alle-offen 0
+zeile ack-alle-bestaetigt 1
+zeile ack-schiefe-laenge-abgewiesen 1
+zeile ack-zu-kurz-abgewiesen 1
 
 echo "--- $P PASS, $F FAIL"
 [ "$F" -eq 0 ] || exit 1
