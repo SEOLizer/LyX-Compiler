@@ -279,11 +279,10 @@ fn main(): int64 {
   // Test auf "Handschlag kommt zustande" waere auch von einer Fassung erfuellt,
   // die das ACK wegwirft -- so war der Zustand vor diesem Stand.
   //
-  // Die Recordspanne eines Flugeintrags wird direkt aus dem Zustand gelesen.
-  // Der Offset ist unitintern; er steht hier, weil es keinen oeffentlichen
-  // Leser dafuer gibt und eine Messung ohne ihn nur das Ja/Nein von
-  // DtlsFlugOffen saehe -- und damit nicht, WELCHE Nachricht gestrichen wurde.
-  // Wandert das Feld, meldet dieser Test es laut; das ist der gewollte Preis.
+  // Die Recordspanne eines Flugeintrags kommt aus DtlsFlugEintrag* und nicht
+  // aus nachgebauten Offsets: die erste Fassung dieses Falls rechnete
+  // `z + 81144 + i * 64` selbst aus, und jede Verschiebung des Zustands
+  // haette daraus einen stillen Fehlgriff gemacht statt einer Meldung.
   if (!aufbauen(cfgS, cfgC, svp, clp)) { PrintLn("AUFBAUFEHLER"); return 1; }
   var sv5: int64 := peek64(svp);
   var cl5: int64 := peek64(clp);
@@ -331,9 +330,8 @@ fn main(): int64 {
   // 5b: ACK ueber die ERSTE Recordnummer der zweiten Nachricht.
   // (Die volle Wiederholung von 5c ist davor gemessen, sonst waere der
   //  Vergleich gegen einen Flug ohne das ACK nicht moeglich.)
-  var e2: int64 := sv5 + 81144 + 1 * 64;
-  var ep2: int64 := peek64(e2 + 32);
-  var sq2: int64 := peek64(e2 + 40);
+  var ep2: int64 := DtlsFlugEintragEpoche(sv5, 1);
+  var sq2: int64 := DtlsFlugEintragSeqVon(sv5, 1);
   poke8(ack5, 0); poke8(ack5 + 1, 16);
   q := 0;
   while (q < 8) { poke8(ack5 + 2 + q, ((ep2 as uint64) >> ((7 - q) * 8)) & 0xFF); q := q + 1; }
@@ -350,9 +348,8 @@ fn main(): int64 {
   var alle: int64 := 0;
   var j5: int64 := 0;
   while (j5 < fn5) {
-    var ej: int64 := sv5 + 81144 + j5 * 64;
-    var epj: int64 := peek64(ej + 32);
-    var sj: int64 := peek64(ej + 40);
+    var epj: int64 := DtlsFlugEintragEpoche(sv5, j5);
+    var sj: int64 := DtlsFlugEintragSeqVon(sv5, j5);
     poke8(ack5, 0); poke8(ack5 + 1, 16);
     q := 0;
     while (q < 8) { poke8(ack5 + 2 + q, ((epj as uint64) >> ((7 - q) * 8)) & 0xFF); q := q + 1; }

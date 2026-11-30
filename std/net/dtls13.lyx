@@ -145,11 +145,22 @@ con D_Z_NACHRICHTEN:  int64 := 768;
 con D_Z_DOPPELT:      int64 := 776;   // Fragmentbyte, die schon lagen
 // Zusammensetzung (§5.5)
 con D_HS_SEQ_SCHR:    int64 := 784;   // naechste eigene message_seq
-con D_HS_AKTIV:       int64 := 792;   // 1 = eine Nachricht in Arbeit
-con D_HS_TYP:         int64 := 800;
-con D_HS_LEN:         int64 := 808;
-con D_HS_SEQ:         int64 := 816;   // message_seq der Nachricht in Arbeit
-con D_HS_DA:          int64 := 824;   // beisammen liegende Byte
+// #2693: Fragmente, die verworfen wurden, weil KEIN Platz frei war. Eigener
+// Zaehler und nicht D_Z_AUSSERFENSTER: das ist die Abweisung der
+// Record-Schicht, und zwei Ursachen in einem Zaehler sind bei der Diagnose
+// nicht mehr auseinanderzuhalten. (Offset 832, die Luecke bis 1040.)
+con D_Z_PLATZVOLL:    int64 := 832;
+// #2693: Connection ID (RFC 9146). Der Record TRAEGT die Laenge nicht — sie
+// kommt aus der Aushandlung, und ohne sie ist der Kopf nicht zerlegbar. Zwei
+// Richtungen, zwei Laengen: jede Seite kuendigt die CID an, die sie
+// EMPFANGEN will. Wer das zusammenlegt, liest mit der falschen Laenge und
+// bekommt die Sequenznummer an der falschen Stelle — und das sieht wie ein
+// Krypto-Fehler aus, nicht wie ein Formatfehler.
+con D_CID_EIGEN_LEN: int64 := 840;    // was WIR empfangen wollen
+con D_CID_EIGEN:     int64 := 848;    // bis D_CID_MAX Byte
+con D_CID_PEER_LEN:  int64 := 880;    // was die Gegenseite empfangen will
+con D_CID_PEER:      int64 := 888;
+con D_CID_MAX:       int64 := 32;
 // Stufe 3 und 4 (#2580): Cookie, ACK-Liste und der gemerkte Flug. Sie
 // liegen HINTER den Feldern der Stufen 1 und 2, damit kein Offset davor
 // verschoben werden musste -- dieselbe Vorsicht wie in std.net.tls13, wo
@@ -164,18 +175,97 @@ con B_HSM:   int64 := 16384;
 con B_BM:    int64 := 2048;           // B_HSM / 8
 con B_SCR:   int64 := 1024;
 
+// #2693: Zusammengesetzt werden MEHRERE Nachrichten gleichzeitig.
+//
+// Bis 1.2.53A gab es genau EINEN Platz: ein Fragment mit anderer message_seq
+// wurde verworfen und gezaehlt. Das ist in DTLS der falsche Umgang — ein
+// Flug besteht aus mehreren Nachrichten, die Fragmente kommen verschraenkt
+// an, und wessen zweites Fragment zuerst eintrifft, verliert die erste
+// Nachricht. Praktisch fiel es nicht auf, weil DtlsHsSenden je Nachricht
+// einen eigenen Record schreibt und ein Record je Datagramm ankam; sobald
+// eine Gegenstelle anders fragmentiert (oder eine MTU unter der
+// Zertifikatslaenge liegt), ist es ein Datenverlust.
+//
+// Jeder Platz traegt seinen eigenen Rumpf (B_HSM) und seine eigene Bitmaske
+// (B_BM); die Verwaltungsfelder stehen in einer Tabelle mit D_PL_EINTRAG
+// Byte je Platz. Vier Plaetze, weil der laengste Flug dieser Stufe fuenf
+// Nachrichten hat und davon hoechstens vier gleichzeitig unvollstaendig
+// sein koennen — die fuenfte macht einen Platz frei, sobald sie abgenommen
+// ist. Mehr Plaetze kosten je 18432 Byte und loesen kein gemessenes Problem.
+con D_PL_ANZ:   int64 := 4;
+con D_PL_EINTRAG: int64 := 48;        // aktiv, Typ, Laenge, Seq, da, Reserve
+
 con D_O_OUT:  int64 := 1424;
-con D_O_HSM:  int64 := 21904;         // 1424 + 20480
-con D_O_BM:   int64 := 38288;         // 21904 + 16384
-con D_O_SCR:  int64 := 40336;         // 38288 + 2048
-con D_O_FLUG: int64 := 41360;         // 40336 + 1024
-con D_SIZE:   int64 := 61840;         // 41360 + 20480
+con D_O_PLTAB: int64 := 21904;        // 1424 + 20480; D_PL_ANZ * 48 = 192
+con D_O_HSM:  int64 := 22096;         // 21904 + 192; D_PL_ANZ * B_HSM
+con D_O_BM:   int64 := 87632;         // 22096 + 4 * 16384; D_PL_ANZ * B_BM
+con D_O_SCR:  int64 := 95824;         // 87632 + 4 * 2048
+con D_O_FLUG: int64 := 96848;         // 95824 + 1024
+con D_SIZE:   int64 := 117328;        // 96848 + 20480
 
 pub fn DtlsSpeicherBedarf(): int64 { return D_SIZE; }
 
 fn pOut(z: int64): int64 { return z + D_O_OUT; }
-fn pHsm(z: int64): int64 { return z + D_O_HSM; }
-fn pBm(z: int64): int64  { return z + D_O_BM; }
+
+// Zeiger auf Platz k: Verwaltungseintrag, Rumpf, Bitmaske.
+fn pPl(z: int64, k: int64): int64  { return z + D_O_PLTAB + k * D_PL_EINTRAG; }
+fn pHsmK(z: int64, k: int64): int64 { return z + D_O_HSM + k * B_HSM; }
+fn pBmK(z: int64, k: int64): int64  { return z + D_O_BM + k * B_BM; }
+
+// Felder im Platzeintrag.
+con PL_AKTIV: int64 := 0;
+con PL_TYP:   int64 := 8;
+con PL_LEN:   int64 := 16;
+con PL_SEQ:   int64 := 24;
+con PL_DA:    int64 := 32;
+
+// Der Platz, dessen fertige Nachricht als naechste abgegeben wird: der
+// vollstaendige mit der KLEINSTEN message_seq. Die Reihenfolge ist nicht
+// Kosmetik — der Handschlag verlangt die Nachrichten in der Folge ihrer
+// message_seq, und eine Nachricht, die zu frueh fertig wird, soll warten
+// und nicht verworfen werden. -1, wenn keiner fertig ist.
+fn plFertig(z: int64): int64 {
+    var best: int64 := -1;
+    var bestSeq: int64 := 0;
+    var k: int64 := 0;
+    while (k < D_PL_ANZ) {
+        var e: int64 := pPl(z, k);
+        if (peek64(e + PL_AKTIV) == 1) {
+            if (peek64(e + PL_DA) == peek64(e + PL_LEN)) {
+                if (bmVollstaendigK(z, k, peek64(e + PL_LEN))) {
+                    var sq: int64 := peek64(e + PL_SEQ);
+                    if (best < 0 || sq < bestSeq) { best := k; bestSeq := sq; }
+                }
+            }
+        }
+        k := k + 1;
+    }
+    return best;
+}
+
+// Der Platz, der diese message_seq fuehrt, oder -1.
+fn plFuerSeq(z: int64, seq: int64): int64 {
+    var k: int64 := 0;
+    while (k < D_PL_ANZ) {
+        var e: int64 := pPl(z, k);
+        if (peek64(e + PL_AKTIV) == 1 && peek64(e + PL_SEQ) == seq) { return k; }
+        k := k + 1;
+    }
+    return -1;
+}
+
+// Ein freier Platz, oder -1. KEIN Verdraengen des aeltesten: wer einen
+// halben Flug wegwirft, um einen neuen anzufangen, macht aus einem
+// Engpass einen stillen Datenverlust. Voll heisst voll, und der Aufrufer
+// bekommt es gezaehlt.
+fn plFrei(z: int64): int64 {
+    var k: int64 := 0;
+    while (k < D_PL_ANZ) {
+        if (peek64(pPl(z, k) + PL_AKTIV) != 1) { return k; }
+        k := k + 1;
+    }
+    return -1;
+}
 fn pScr(z: int64): int64 { return z + D_O_SCR; }
 
 pub fn DtlsNeu(cfg: int64): int64 {
@@ -511,40 +601,50 @@ pub fn DtlsRecordSchreiben(z: int64, typ: int64, daten: int64, len: int64,
 
     // Verschluesselt: Klartext ist Inhalt + Typbyte (§4.1, wie TLS 1.3 §5.2).
     var ctLen: int64 := len + 1 + 16;
-    if (outCap < 5 + ctLen) { return DE_PUFFER; }
+    if (outCap < 5 + peek64(z + D_CID_PEER_LEN) + ctLen) { return DE_PUFFER; }
     if (len + 1 > 16384) { return DE_PUFFER; }
 
     var seq: int64 := peek64(z + D_W_SEQ);
     var epoche: int64 := peek64(z + D_W_EPOCHE);
-    poke8(out, 0x2C | (epoche & 3));                    // 001 0 1 1 EE
+    // #2693: Ist eine CID der Gegenseite vereinbart, wird sie geschrieben
+    // und das C-Bit gesetzt. Die CID liegt ZWISCHEN Typbyte und
+    // Sequenznummer (RFC 9146 §3), verschiebt also alles danach — und sie
+    // steht damit im AAD, weil der der Kopf ist.
+    var cidLenW: int64 := peek64(z + D_CID_PEER_LEN);
+    var b0W: int64 := 0x2C;
+    if (cidLenW > 0) { b0W := b0W | 0x10; }
+    poke8(out, b0W | (epoche & 3));                     // 001 C 1 1 EE
+    var cw: int64 := 0;
+    while (cw < cidLenW) { poke8(out + 1 + cw, peek8(z + D_CID_PEER + cw)); cw := cw + 1; }
     // Die Sequenznummer steht zunaechst im KLARTEXT im Kopf, weil sie Teil
     // der AAD ist (§4.2.3: "the AAD is the header as it appears on the
     // wire"). Verschluesselt wird sie erst, nachdem das Chiffrat vorliegt --
     // die Maske haengt daran. Diese Reihenfolge ist der ganze Trick, und
     // wer sie dreht, bekommt einen Record, den die Gegenseite nicht oeffnet.
-    poke8(out + 1, (seq >> 8) & 0xFF);
-    poke8(out + 2, seq & 0xFF);
-    poke8(out + 3, (ctLen >> 8) & 0xFF);
-    poke8(out + 4, ctLen & 0xFF);
+    poke8(out + 1 + cidLenW, (seq >> 8) & 0xFF);
+    poke8(out + 2 + cidLenW, seq & 0xFF);
+    poke8(out + 3 + cidLenW, (ctLen >> 8) & 0xFF);
+    poke8(out + 4 + cidLenW, ctLen & 0xFF);
 
-    var innen: int64 := out + 5;
+    var kopfW: int64 := 5 + cidLenW;
+    var innen: int64 := out + kopfW;
     var j: int64 := 0;
     while (j < len) { poke8(innen + j, peek8(daten + j)); j := j + 1; }
     poke8(innen + len, typ);
 
     var nonce: int64 := pScr(z) + 256;
     nonceBauen(z + D_W_IV, seq, nonce);
-    if (!aeadSiegeln(z, nonce, out, 5, innen, len + 1, innen, innen + len + 1)) {
+    if (!aeadSiegeln(z, nonce, out, kopfW, innen, len + 1, innen, innen + len + 1)) {
         return DE_FORMAT;
     }
 
     var maske: int64 := pScr(z) + 512;
     if (!snMaske(z, 1, innen, ctLen, maske)) { return DE_FORMAT; }
-    poke8(out + 1, peek8(out + 1) ^ peek8(maske));
-    poke8(out + 2, peek8(out + 2) ^ peek8(maske + 1));
+    poke8(out + 1 + cidLenW, peek8(out + 1 + cidLenW) ^ peek8(maske));
+    poke8(out + 2 + cidLenW, peek8(out + 2 + cidLenW) ^ peek8(maske + 1));
 
     poke64(z + D_W_SEQ, seq + 1);
-    return 5 + ctLen;
+    return kopfW + ctLen;
 }
 
 // ── Record lesen ─────────────────────────────────────────────────────────
@@ -589,22 +689,42 @@ pub fn DtlsRecordLesen(z: int64, paket: int64, len: int64,
     var seq16: bool := (b0 & 0x08) != 0;
     var hatLen: bool := (b0 & 0x04) != 0;
     var eeBits: int64 := b0 & 3;
-    // Connection IDs sind nicht umgesetzt (sie brauchen eine Zuordnung
-    // ausserhalb dieser Unit). Ein Record mit CID wird darum ABGEWIESEN und
-    // nicht "irgendwie" gelesen: wo die CID steht, stuende sonst die
-    // Sequenznummer.
-    if (hatCid) { return DE_FORMAT; }
+    // #2693: Ein Record mit CID wird GELESEN, wenn eine eigene CID
+    // vereinbart ist — und laut abgewiesen, wenn nicht. Die Laenge steht
+    // NICHT im Record (RFC 9146 §3: "the length ... is not carried"), sie
+    // kommt aus der Aushandlung. Ohne vereinbarte Laenge waere jede Annahme
+    // geraten, und geraten hiesse hier: die Sequenznummer an der falschen
+    // Stelle lesen und das als Krypto-Fehler melden.
+    var cidLen: int64 := 0;
+    if (hatCid) {
+        cidLen := peek64(z + D_CID_EIGEN_LEN);
+        if (cidLen <= 0) { return DE_FORMAT; }
+    }
 
     var snLen: int64 := 1;
     if (seq16) { snLen := 2; }
-    var kopfLen: int64 := 1 + snLen;
+    var kopfLen: int64 := 1 + cidLen + snLen;
     if (hatLen) { kopfLen := kopfLen + 2; }
     if (len < kopfLen) { return DE_KURZ; }
 
+    // Die CID MUSS die vereinbarte sein. Ein Record mit fremder CID gehoert
+    // zu einer anderen Verbindung; ihn trotzdem zu oeffnen waere eine
+    // Verwechslung, die das Tag nicht abfaengt, weil die CID im AAD steht
+    // und beide Seiten dasselbe daraus machen wuerden.
+    if (hatCid) {
+        var ci: int64 := 0;
+        while (ci < cidLen) {
+            if ((peek8(paket + 1 + ci) & 0xFF) != (peek8(z + D_CID_EIGEN + ci) & 0xFF)) {
+                return DE_FORMAT;
+            }
+            ci := ci + 1;
+        }
+    }
+
     var ctLen: int64 := len - kopfLen;
     if (hatLen) {
-        ctLen := ((peek8(paket + 1 + snLen) & 0xFF) << 8)
-              | (peek8(paket + 1 + snLen + 1) & 0xFF);
+        ctLen := ((peek8(paket + 1 + cidLen + snLen) & 0xFF) << 8)
+              | (peek8(paket + 1 + cidLen + snLen + 1) & 0xFF);
         if (kopfLen + ctLen > len) { return DE_KURZ; }
     }
     if (ctLen < 17) { return DE_KURZ; }             // Tag + mindestens ein Byte
@@ -624,7 +744,7 @@ pub fn DtlsRecordLesen(z: int64, paket: int64, len: int64,
     var teil: int64 := 0;
     var s: int64 := 0;
     while (s < snLen) {
-        teil := (teil << 8) | ((peek8(paket + 1 + s) & 0xFF) ^ (peek8(maske + s) & 0xFF));
+        teil := (teil << 8) | ((peek8(paket + 1 + cidLen + s) & 0xFF) ^ (peek8(maske + s) & 0xFF));
         s := s + 1;
     }
     var breite: int64 := snLen * 8;
@@ -665,7 +785,7 @@ pub fn DtlsRecordLesen(z: int64, paket: int64, len: int64,
     while (ak < kopfLen) { poke8(aad + ak, peek8(paket + ak)); ak := ak + 1; }
     var sx: int64 := 0;
     while (sx < snLen) {
-        poke8(aad + 1 + sx, ((teil as uint64) >> ((snLen - 1 - sx) * 8)) & 0xFF);
+        poke8(aad + 1 + cidLen + sx, ((teil as uint64) >> ((snLen - 1 - sx) * 8)) & 0xFF);
         sx := sx + 1;
     }
 
@@ -690,6 +810,32 @@ pub fn DtlsRecordLesen(z: int64, paket: int64, len: int64,
     ackVermerken(z, peek64(z + D_R_EPOCHE), voll);
     return p;
 }
+
+// ── Connection ID (#2693, RFC 9146) ─────────────────────────────────────
+//
+// `eigen` ist die CID, die diese Seite in ANKOMMENDEN Records erwartet;
+// `peer` die, die sie in AUSGEHENDE schreibt. Laenge 0 schaltet die CID ab.
+// Eine Laenge ueber D_CID_MAX wird ABGEWIESEN und nicht gekappt: eine
+// stillschweigend verkuerzte CID traefe jeden Record mit demselben Praefix.
+pub fn DtlsCidEigenSetzen(z: int64, cid: int64, len: int64): bool {
+    if (z == 0 || len < 0 || len > D_CID_MAX) { return false; }
+    if (len > 0 && cid == 0) { return false; }
+    poke64(z + D_CID_EIGEN_LEN, len);
+    var i: int64 := 0;
+    while (i < len) { poke8(z + D_CID_EIGEN + i, peek8(cid + i)); i := i + 1; }
+    return true;
+}
+pub fn DtlsCidPeerSetzen(z: int64, cid: int64, len: int64): bool {
+    if (z == 0 || len < 0 || len > D_CID_MAX) { return false; }
+    if (len > 0 && cid == 0) { return false; }
+    poke64(z + D_CID_PEER_LEN, len);
+    var i: int64 := 0;
+    while (i < len) { poke8(z + D_CID_PEER + i, peek8(cid + i)); i := i + 1; }
+    return true;
+}
+pub fn DtlsCidEigenLaenge(z: int64): int64 { return peek64(z + D_CID_EIGEN_LEN); }
+pub fn DtlsCidPeerLaenge(z: int64): int64  { return peek64(z + D_CID_PEER_LEN); }
+pub fn DtlsCidMax(): int64 { return D_CID_MAX; }
 
 pub fn DtlsZaehlerWiederholt(z: int64): int64    { return peek64(z + D_Z_WIEDERHOLT); }
 pub fn DtlsZaehlerAusserFenster(z: int64): int64 { return peek64(z + D_Z_AUSSERFENSTER); }
@@ -796,8 +942,8 @@ pub fn DtlsHsSeqSchreiben(z: int64): int64 { return peek64(z + D_HS_SEQ_SCHR); }
 // kommen. Eine Intervallliste waere kleiner, aber sie muesste
 // Ueberlappungen verschmelzen, und genau dort liegt der Fehler, den man erst
 // unter Paketverlust sieht.
-fn bmSetzen(z: int64, von: int64, laenge: int64): int64 {
-    var bm: int64 := pBm(z);
+fn bmSetzenK(z: int64, k: int64, von: int64, laenge: int64): int64 {
+    var bm: int64 := pBmK(z, k);
     var doppelt: int64 := 0;
     var i: int64 := 0;
     while (i < laenge) {
@@ -811,8 +957,8 @@ fn bmSetzen(z: int64, von: int64, laenge: int64): int64 {
     return doppelt;
 }
 
-fn bmVollstaendig(z: int64, laenge: int64): bool {
-    var bm: int64 := pBm(z);
+fn bmVollstaendigK(z: int64, k: int64, laenge: int64): bool {
+    var bm: int64 := pBmK(z, k);
     var i: int64 := 0;
     while (i < laenge) {
         var byte: int64 := i >> 3;
@@ -827,13 +973,14 @@ fn bmVollstaendig(z: int64, laenge: int64): bool {
     return true;
 }
 
-fn hsNeuBeginnen(z: int64, typ: int64, len: int64, seq: int64): void {
-    poke64(z + D_HS_AKTIV, 1);
-    poke64(z + D_HS_TYP, typ);
-    poke64(z + D_HS_LEN, len);
-    poke64(z + D_HS_SEQ, seq);
-    poke64(z + D_HS_DA, 0);
-    var bm: int64 := pBm(z);
+fn hsNeuBeginnenK(z: int64, k: int64, typ: int64, len: int64, seq: int64): void {
+    var e: int64 := pPl(z, k);
+    poke64(e + PL_AKTIV, 1);
+    poke64(e + PL_TYP, typ);
+    poke64(e + PL_LEN, len);
+    poke64(e + PL_SEQ, seq);
+    poke64(e + PL_DA, 0);
+    var bm: int64 := pBmK(z, k);
     var i: int64 := 0;
     while (i < B_BM) { poke8(bm + i, 0); i := i + 1; }
 }
@@ -858,28 +1005,37 @@ pub fn DtlsHsFragmentEinspeisen(z: int64, daten: int64, len: int64): int64 {
         if (gLen > B_HSM) { return DE_UEBERLANG; }
         if (off + fLen > gLen) { return DE_FORMAT; }
 
-        if (peek64(z + D_HS_AKTIV) != 1) {
-            hsNeuBeginnen(z, typ, gLen, mseq);
-        } else {
-            if (peek64(z + D_HS_SEQ) != mseq) {
-                // Fragment einer anderen Nachricht: verworfen, gezaehlt.
+        // #2693: der Platz wird ueber die message_seq GESUCHT, nicht
+        // vorausgesetzt. Fuehrt noch keiner diese Nummer, wird ein freier
+        // genommen; ist keiner frei, wird das Fragment verworfen und
+        // GEZAEHLT — ein stilles Verdraengen eines halben Flugs waere der
+        // schlimmere Umgang.
+        var k: int64 := plFuerSeq(z, mseq);
+        if (k < 0) {
+            k := plFrei(z);
+            if (k < 0) {
                 poke64(z + D_Z_FRAGMENTE, peek64(z + D_Z_FRAGMENTE) + 1);
+                poke64(z + D_Z_PLATZVOLL, peek64(z + D_Z_PLATZVOLL) + 1);
                 p := p + HS_KOPF + fLen;
                 continue;
             }
+            hsNeuBeginnenK(z, k, typ, gLen, mseq);
+        } else {
             // Dieselbe Nachricht MUSS dieselbe Laenge und denselben Typ
             // nennen. Weicht das ab, ist eines der beiden Pakete gefaelscht
             // oder verstuemmelt -- und dann wird nicht zusammengesetzt.
-            if (peek64(z + D_HS_TYP) != typ) { return DE_WIDERSPRUCH; }
-            if (peek64(z + D_HS_LEN) != gLen) { return DE_WIDERSPRUCH; }
+            var ek: int64 := pPl(z, k);
+            if (peek64(ek + PL_TYP) != typ) { return DE_WIDERSPRUCH; }
+            if (peek64(ek + PL_LEN) != gLen) { return DE_WIDERSPRUCH; }
         }
 
-        var ziel: int64 := pHsm(z);
+        var ziel: int64 := pHsmK(z, k);
         var i: int64 := 0;
         while (i < fLen) { poke8(ziel + off + i, peek8(daten + p + HS_KOPF + i)); i := i + 1; }
-        var doppelt: int64 := bmSetzen(z, off, fLen);
+        var doppelt: int64 := bmSetzenK(z, k, off, fLen);
+        var ek2: int64 := pPl(z, k);
         poke64(z + D_Z_DOPPELT, peek64(z + D_Z_DOPPELT) + doppelt);
-        poke64(z + D_HS_DA, peek64(z + D_HS_DA) + (fLen - doppelt));
+        poke64(ek2 + PL_DA, peek64(ek2 + PL_DA) + (fLen - doppelt));
         poke64(z + D_Z_FRAGMENTE, peek64(z + D_Z_FRAGMENTE) + 1);
 
         p := p + HS_KOPF + fLen;
@@ -892,24 +1048,58 @@ pub fn DtlsHsFragmentEinspeisen(z: int64, daten: int64, len: int64): int64 {
 // die Summe der Fragmentlaengen: mit Ueberlappungen zaehlt die Summe zu
 // hoch, und eine Luecke faellt dann nicht auf.
 pub fn DtlsHsFertig(z: int64): int64 {
-    if (peek64(z + D_HS_AKTIV) != 1) { return 0; }
-    if (peek64(z + D_HS_DA) != peek64(z + D_HS_LEN)) { return 0; }
-    if (!bmVollstaendig(z, peek64(z + D_HS_LEN))) { return 0; }
+    if (plFertig(z) < 0) { return 0; }
     return 1;
 }
 
-pub fn DtlsHsTyp(z: int64): int64     { return peek64(z + D_HS_TYP); }
-pub fn DtlsHsLen(z: int64): int64     { return peek64(z + D_HS_LEN); }
-pub fn DtlsHsSeq(z: int64): int64     { return peek64(z + D_HS_SEQ); }
-pub fn DtlsHsRumpf(z: int64): int64   { return pHsm(z); }
+// #2693: alle vier beziehen sich auf DENSELBEN Platz, naemlich den, den
+// plFertig waehlt — den vollstaendigen mit der kleinsten message_seq. Ohne
+// fertige Nachricht geben sie -1 beziehungsweise 0 und nicht den Inhalt
+// eines halben Platzes.
+pub fn DtlsHsTyp(z: int64): int64 {
+    var k: int64 := plFertig(z);
+    if (k < 0) { return -1; }
+    return peek64(pPl(z, k) + PL_TYP);
+}
+pub fn DtlsHsLen(z: int64): int64 {
+    var k: int64 := plFertig(z);
+    if (k < 0) { return -1; }
+    return peek64(pPl(z, k) + PL_LEN);
+}
+pub fn DtlsHsSeq(z: int64): int64 {
+    var k: int64 := plFertig(z);
+    if (k < 0) { return -1; }
+    return peek64(pPl(z, k) + PL_SEQ);
+}
+pub fn DtlsHsRumpf(z: int64): int64 {
+    var k: int64 := plFertig(z);
+    if (k < 0) { return 0; }
+    return pHsmK(z, k);
+}
+
+// Wie viele Plaetze fuehren gerade eine unvollstaendige Nachricht? Fuer
+// Pruefstaende: ohne diese Zahl ist "verschraenkt zusammengesetzt" nicht von
+// "nacheinander zusammengesetzt" zu unterscheiden.
+pub fn DtlsHsPlaetzeAktiv(z: int64): int64 {
+    var n: int64 := 0;
+    var k: int64 := 0;
+    while (k < D_PL_ANZ) {
+        if (peek64(pPl(z, k) + PL_AKTIV) == 1) { n := n + 1; }
+        k := k + 1;
+    }
+    return n;
+}
+pub fn DtlsHsPlaetze(): int64 { return D_PL_ANZ; }
+pub fn DtlsZaehlerPlatzVoll(z: int64): int64 { return peek64(z + D_Z_PLATZVOLL); }
 
 // Die fertige Nachricht abnehmen. Danach ist der Platz frei fuer die
 // naechste; der Zaehler der fertigen Nachrichten steigt genau hier.
 pub fn DtlsHsVerbrauchen(z: int64): int64 {
     if (DtlsHsFertig(z) != 1) { return DE_FORMAT; }
     poke64(z + D_Z_NACHRICHTEN, peek64(z + D_Z_NACHRICHTEN) + 1);
-    poke64(z + D_HS_AKTIV, 0);
-    poke64(z + D_HS_DA, 0);
+    var k: int64 := plFertig(z);
+    poke64(pPl(z, k) + PL_AKTIV, 0);
+    poke64(pPl(z, k) + PL_DA, 0);
     return 0;
 }
 
@@ -1150,6 +1340,29 @@ pub fn DtlsAckLesen(z: int64, rumpf: int64, len: int64): int64 {
     return neu;
 }
 
+// Leser auf einen Flugeintrag. Sie stehen hier, damit ein Pruefstand die
+// Zuordnung Nachricht -> Recordnummer nachsehen kann, OHNE die Offsets der
+// Unit nachzubauen: die erste Fassung des Nachweises zu #2691 schrieb
+// `z + 81144 + i * 64` in den Test, und damit haette jede Verschiebung des
+// Zustands einen stillen Fehlgriff ergeben statt einer Fehlermeldung.
+// Rueckgabe -1, wenn der Eintrag nicht existiert.
+pub fn DtlsFlugEintragEpoche(z: int64, i: int64): int64 {
+    if (z == 0 || i < 0 || i >= peek64(z + DH_FL_ANZ)) { return -1; }
+    return peek64(z + DH_FL_TAB + i * DH_FL_EINTRAG + 32);
+}
+pub fn DtlsFlugEintragSeqVon(z: int64, i: int64): int64 {
+    if (z == 0 || i < 0 || i >= peek64(z + DH_FL_ANZ)) { return -1; }
+    return peek64(z + DH_FL_TAB + i * DH_FL_EINTRAG + 40);
+}
+pub fn DtlsFlugEintragSeqBis(z: int64, i: int64): int64 {
+    if (z == 0 || i < 0 || i >= peek64(z + DH_FL_ANZ)) { return -1; }
+    return peek64(z + DH_FL_TAB + i * DH_FL_EINTRAG + 48);
+}
+pub fn DtlsFlugEintragBestaetigt(z: int64, i: int64): int64 {
+    if (z == 0 || i < 0 || i >= peek64(z + DH_FL_ANZ)) { return -1; }
+    return peek64(z + DH_FL_TAB + i * DH_FL_EINTRAG + 56);
+}
+
 // Sind ALLE Nachrichten des Flugs bestaetigt? Ein leerer Flug gilt als
 // bestaetigt — es gibt nichts zu wiederholen.
 pub fn DtlsFlugAlleBestaetigt(z: int64): bool {
@@ -1229,37 +1442,37 @@ pub fn DtlsFlugFrist(z: int64): int64             { return peek64(z + D_FL_FRIST
 // soll nicht erst anderswo nachsehen muessen, was sie kann.
 // ═══════════════════════════════════════════════════════════════════════════
 
-con DH_ROLLE:    int64 := 61840;
-con DH_CFG:      int64 := 61848;
-con DH_ZUSTAND:  int64 := 61856;
-con DH_HASHLEN:  int64 := 61864;
-con DH_HSCTX:    int64 := 61872;   // 208 Byte Transkript-Hashzustand
-con DH_SEC_HS:   int64 := 62080;
-con DH_SEC_CHS:  int64 := 62144;
-con DH_SEC_SHS:  int64 := 62208;
-con DH_SEC_MAST: int64 := 62272;
-con DH_SEC_CAP:  int64 := 62336;
-con DH_SEC_SAP:  int64 := 62400;
-con DH_SK:       int64 := 62464;   // 32 Byte eigener X25519-Skalar
-con DH_PK:       int64 := 62496;   // 32 Byte eigener Anteil
-con DH_PEERPK:   int64 := 62528;
-con DH_SHARED:   int64 := 62560;
-con DH_RANDOM:   int64 := 62592;
-con DH_PEERRAND: int64 := 62624;
-con DH_SID:      int64 := 62656;   // bis 32 Byte session_id der Gegenseite
-con DH_SIDLEN:   int64 := 62688;
+con DH_ROLLE: int64 := D_SIZE + 0;
+con DH_CFG: int64 := D_SIZE + 8;
+con DH_ZUSTAND: int64 := D_SIZE + 16;
+con DH_HASHLEN: int64 := D_SIZE + 24;
+con DH_HSCTX: int64 := D_SIZE + 32;   // 208 Byte Transkript-Hashzustand
+con DH_SEC_HS: int64 := D_SIZE + 240;
+con DH_SEC_CHS: int64 := D_SIZE + 304;
+con DH_SEC_SHS: int64 := D_SIZE + 368;
+con DH_SEC_MAST: int64 := D_SIZE + 432;
+con DH_SEC_CAP: int64 := D_SIZE + 496;
+con DH_SEC_SAP: int64 := D_SIZE + 560;
+con DH_SK: int64 := D_SIZE + 624;   // 32 Byte eigener X25519-Skalar
+con DH_PK: int64 := D_SIZE + 656;   // 32 Byte eigener Anteil
+con DH_PEERPK: int64 := D_SIZE + 688;
+con DH_SHARED: int64 := D_SIZE + 720;
+con DH_RANDOM: int64 := D_SIZE + 752;
+con DH_PEERRAND: int64 := D_SIZE + 784;
+con DH_SID: int64 := D_SIZE + 816;   // bis 32 Byte session_id der Gegenseite
+con DH_SIDLEN: int64 := D_SIZE + 848;
 // Kratzbereich des Handschlags: 2048 Byte. Die Plaetze darin sind unten an
 // den Aufrufstellen benannt; der hoechste ist der Certificate-Rumpf bei
 // 1424. Beim Bauen stand hier 1024, und ein Record-Klartext bei +2048
 // ueberschrieb den Zertifikatssatz -- der Lauf endete mit
 // Speicherzugriffsfehler. Lehre: der Kratzbereich wird nach dem HOECHSTEN
 // benutzten Platz bemessen, nicht nach dem Gefuehl.
-con DH_SCR:      int64 := 62696;   // 2048 Byte
+con DH_SCR: int64 := D_SIZE + 856;   // 2048 Byte
 // Der Klartext eines Records braucht seinen EIGENEN Platz und nicht einen
 // Abstand im Kratzbereich: ein Record traegt bis 2^14 Byte, und ein Bereich
 // gehoert genau einer Rolle.
-con DH_REC:      int64 := 64744;   // 16384 Byte
-con DH_PEERCERT: int64 := 81128;   // Zeiger auf den X509-Satz der Gegenseite
+con DH_REC: int64 := D_SIZE + 2904;   // 16384 Byte
+con DH_PEERCERT: int64 := D_SIZE + 19288;   // Zeiger auf den X509-Satz der Gegenseite
 // ── Flug als NACHRICHTENLISTE (#2580 Stufe 5) ───────────────────────────
 //
 // RFC 9147 §4.2.1: jeder Record traegt eine NEUE Sequenznummer -- auch die
@@ -1287,8 +1500,8 @@ con DH_PEERCERT: int64 := 81128;   // Zeiger auf den X509-Satz der Gegenseite
 // Finished), aber die Schranke in dhFlugMerken erlaubt acht und haette
 // damit den Rumpf der ERSTEN Nachricht ueberschrieben. Jetzt ist der Platz
 // ausgerechnet und nicht geschaetzt: 8 * 64 = 512.
-con DH_FL_ANZ:   int64 := 81136;
-con DH_FL_TAB:   int64 := 81144;   // 8 Eintraege je 64 Byte:
+con DH_FL_ANZ: int64 := D_SIZE + 19296;
+con DH_FL_TAB: int64 := D_SIZE + 19304;   // 8 Eintraege je 64 Byte:
                                    //   +0  Typ
                                    //   +8  message_seq
                                    //   +16 Laenge
@@ -1299,10 +1512,10 @@ con DH_FL_TAB:   int64 := 81144;   // 8 Eintraege je 64 Byte:
                                    //   +56 bestaetigt (0/1)
 con DH_FL_EINTRAG: int64 := 64;
 con DH_FL_MAX:   int64 := 8;
-con DH_FL_PUF:   int64 := 81656;   // 81144 + 8 * 64; 8192 Byte Rumpfe
-con DH_FL_PUFPOS: int64 := 89848;
-con DH_ERWARTET: int64 := 89856;   // naechste erwartete message_seq
-con DH_SIZE2:    int64 := 89864;
+con DH_FL_PUF: int64 := D_SIZE + 19816;   // 81144 + 8 * 64; 8192 Byte Rumpfe
+con DH_FL_PUFPOS: int64 := D_SIZE + 28008;
+con DH_ERWARTET: int64 := D_SIZE + 28016;   // naechste erwartete message_seq
+con DH_SIZE2:    int64 := D_SIZE + 28024;
 
 // Zustaende
 con DZ_START:    int64 := 0;
@@ -1990,6 +2203,15 @@ pub fn DtlsPaketLesen(z: int64, paket: int64, len: int64,
                 var mrumpf: int64 := DtlsHsRumpf(z);
                 var mseq: int64 := DtlsHsSeq(z);
                 var erwartet: int64 := peek64(z + DH_ERWARTET);
+                // #2693: eine Nachricht, die ZU FRUEH fertig ist, wird
+                // nicht mehr verworfen, sondern bleibt liegen, bis sie an
+                // der Reihe ist. Seit es mehrere Plaetze gibt, kann das
+                // vorkommen: zwei Nachrichten werden gleichzeitig
+                // zusammengesetzt, und die mit der hoeheren message_seq wird
+                // zuerst vollstaendig. Die Schleife bricht dann ab, statt
+                // die Nachricht wegzuwerfen — plFertig gibt sie beim
+                // naechsten Durchlauf wieder heraus.
+                if (mseq > erwartet) { break; }
                 if (mseq != erwartet) {
                     // Eine Nachricht, die nicht die naechste ist: entweder
                     // schon verarbeitet (Wiederholung des Gegenuebers oder
