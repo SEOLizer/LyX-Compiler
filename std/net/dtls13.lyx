@@ -1519,7 +1519,18 @@ con DH_CERTDER:  int64 := D_SIZE + 33304;   // 8192 Byte Kopie der KETTE
 con DH_CERTTAB:  int64 := D_SIZE + 41496;   // 4 Paare Zeiger/Laenge
 con DH_CERTN:    int64 := D_SIZE + 41560;   // Zahl der Eintraege
 con DH_CERTMAX:  int64 := 4;
-con DH_SIZE2:    int64 := D_SIZE + 41568;
+// #2692: Client-Zertifikat. `DH_CRDA` haelt fest, dass der Server eines
+// VERLANGT hat (der Client erfaehrt es nur aus der Nachricht);
+// `DH_CRSIG` die Verfahren, die er dabei genannt hat, samt Laenge — der
+// Client darf nur eines davon benutzen, und ohne die Liste waere seine
+// Wahl geraten. `DH_PEERCERTDA` sagt, ob ueberhaupt ein Zertifikat der
+// Gegenseite gelesen wurde: ein Client, der im optionalen Modus KEINES
+// schickt, ist etwas anderes als einer mit einem unlesbaren.
+con DH_CRDA:     int64 := D_SIZE + 41568;
+con DH_CRSIG:    int64 := D_SIZE + 41576;   // bis 64 Byte Schemaliste
+con DH_CRSIGLEN: int64 := D_SIZE + 41640;
+con DH_PEERCERTDA: int64 := D_SIZE + 41648;
+con DH_SIZE2:    int64 := D_SIZE + 41656;
 con DH_RANDOM: int64 := D_SIZE + 752;
 con DH_PEERRAND: int64 := D_SIZE + 784;
 con DH_SID: int64 := D_SIZE + 816;   // bis 32 Byte session_id der Gegenseite
@@ -1621,6 +1632,7 @@ con DH_CH:    int64 := 1;
 con DH_SH:    int64 := 2;
 con DH_EE:    int64 := 8;
 con DH_CERT:  int64 := 11;
+con DH_CR:    int64 := 13;   // CertificateRequest (#2692)
 con DH_CV:    int64 := 15;
 con DH_FIN:   int64 := 20;
 
@@ -1887,6 +1899,14 @@ fn dhEpocheAnwendung(z: int64, lesen: bool): bool {
 pub fn DtlsGruppe(z: int64): int64 { return peek64(z + DH_GRUPPE); }
 pub fn DtlsSigAlg(z: int64): int64 { return peek64(z + DH_SIGALG); }
 
+// #2692: Liegt ein geprueftes Zertifikat der Gegenseite vor? Fuer den
+// Server im optionalen Modus die einzige Moeglichkeit, "hat sich
+// ausgewiesen" von "wollte nicht" zu unterscheiden — beide Handschlaege
+// gelingen.
+pub fn DtlsPeerZertifikatDa(z: int64): int64 { return peek64(z + DH_PEERCERTDA); }
+// Hat der Server ein Zertifikat verlangt? (Clientseite.)
+pub fn DtlsZertifikatVerlangt(z: int64): int64 { return peek64(z + DH_CRDA); }
+
 // Rohlaenge des eigenen Anteils in der gewaehlten Gruppe.
 fn dhRohLen(z: int64): int64 { return TkGruppenRohLen(peek64(z + DH_GRUPPE)); }
 
@@ -2021,6 +2041,22 @@ fn dhShBauen(z: int64, out: int64): int64 {
     var extStart: int64 := p;
     p := TkExtSupportedVersionsSh(out, p);
     p := TkExtKeyShareSh(out, p, peek64(z + DH_GRUPPE), z + DH_PK, dhRohLen(z));
+    TkW16(out, extLenPos, p - extStart);
+    return p;
+}
+
+// CertificateRequest (§4.3.2, #2692). Der Kontext ist leer, und
+// signature_algorithms ist PFLICHT — ohne die Erweiterung weiss der Client
+// nicht, womit er signieren darf. Genannt werden die Verfahren, die wir
+// PRUEFEN koennen; das ist dieselbe Liste wie im ClientHello.
+fn dhCrBauen(z: int64, out: int64): int64 {
+    var p: int64 := TkByte(out, 0, 0);          // leerer Kontext
+    var extLenPos: int64 := p;
+    p := p + 2;
+    var extStart: int64 := p;
+    var sl: int64 := z + DH_SG + SG_ALLE;
+    var n: int64 := dhAlleSchemata(sl);
+    p := TkExtSigAlgs(out, p, sl, n);
     TkW16(out, extLenPos, p - extStart);
     return p;
 }
@@ -2494,6 +2530,18 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
         if (rc < 0) { return rc; }
         geschrieben := geschrieben + rc;
 
+        // #2692: CertificateRequest VOR dem eigenen Certificate (§4.4.2:
+        // die Reihenfolge des Flugs ist EE, CR, Cert, CV, Fin).
+        if (TlsCfgClientAuth(peek64(z + DH_CFG)) != 0) {
+            var crRumpf: int64 := pHScr(z) + 1040;
+            var crLen: int64 := dhCrBauen(z, crRumpf);
+            if (crLen < 0) { return DE_SCHLUESSEL; }
+            rc := dhSenden(z, DH_CR, crRumpf, crLen,
+                           out + geschrieben, outCap - geschrieben, mtu);
+            if (rc < 0) { return rc; }
+            geschrieben := geschrieben + rc;
+        }
+
         var certRumpf: int64 := pHScr(z) + 1424;
         var cLen: int64 := dhCertBauen(z, certRumpf);
         if (cLen < 0) { return DE_SCHLUESSEL; }
@@ -2573,6 +2621,37 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
     // ── Client: der Serverflug ───────────────────────────────────────────
     if (rolle == 2 && zustand == DZ_WARTE_HS) {
         if (typ == DH_EE) {
+            dhHashNachricht(z, typ, rumpf, len);
+            return 0;
+        }
+        // #2692: CertificateRequest. Gemerkt wird, DASS eines verlangt ist,
+        // und WELCHE Verfahren der Server dabei genannt hat — der Client
+        // darf nur eines davon benutzen. Ohne die Liste waere seine Wahl
+        // geraten, und ein Verfahren zu senden, das die Gegenseite nicht
+        // genannt hat, ist derselbe Protokollfehler wie umgekehrt.
+        if (typ == DH_CR) {
+            if (len < 3) { return DE_FORMAT; }
+            var ctxL: int64 := peek8(rumpf) & 0xFF;
+            var pe: int64 := 1 + ctxL;
+            if (pe + 2 > len) { return DE_FORMAT; }
+            var extL: int64 := TkR16(rumpf, pe);
+            if (pe + 2 + extL > len) { return DE_FORMAT; }
+            // TkExtSuchen erwartet `pos` AUF dem Zweibytefeld mit der
+            // Gesamtlaenge, nicht dahinter, und `len` als Restlaenge ab
+            // dort. Mit pe+2/extL findet es nichts und meldet das als
+            // "Erweiterung fehlt" — gemessen beim Bauen als DE_FORMAT im
+            // ganzen mTLS-Fall.
+            var saPos: int64 := TkExtSuchen(rumpf, pe, len - pe, 13, el);
+            // signature_algorithms ist in CertificateRequest PFLICHT
+            // (§4.3.2). Fehlt sie, wird abgewiesen und nicht mit einer
+            // Vorgabeliste weitergemacht.
+            if (saPos < 0) { return DE_FORMAT; }
+            var saL: int64 := TkR16(saPos, 0);
+            if (saL <= 0 || saL > 64) { return DE_FORMAT; }
+            var sq: int64 := 0;
+            while (sq < saL) { poke8(z + DH_CRSIG + sq, peek8(saPos + 2 + sq)); sq := sq + 1; }
+            poke64(z + DH_CRSIGLEN, saL);
+            poke64(z + DH_CRDA, 1);
             dhHashNachricht(z, typ, rumpf, len);
             return 0;
         }
@@ -2748,11 +2827,59 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
             // trotzdem -- das Finished stimmte ja --, und nur der Vergleich
             // der Geheimnisse im Test hat es gezeigt. Genau dafuer ist er da.
             if (!dhPlanAnwendung(z)) { return DE_SCHLUESSEL; }
+
+            // #2692: Hat der Server ein Zertifikat verlangt, geht die
+            // Antwort VOR dem eigenen Finished hinaus (§4.4: Certificate,
+            // CertificateVerify, Finished).
+            //
+            // Ohne eigene Kette wird ein LEERES Certificate gesendet und
+            // KEIN CertificateVerify — das ist die vorgeschriebene Form der
+            // Ablehnung (§4.4.2: "If the client does not have a suitable
+            // certificate, it MUST send a Certificate message containing no
+            // certificates"). Die Nachricht ganz weglassen waere ein
+            // Protokollfehler, und der Server kann dann nicht zwischen
+            // "will nicht" und "Paket verloren" unterscheiden.
+            var gesch2: int64 := 0;
+            if (peek64(z + DH_CRDA) == 1) {
+                var cfgC2: int64 := peek64(z + DH_CFG);
+                var hatKette: bool := TlsCfgCert(cfgC2) != 0 && TlsCfgCertN(cfgC2) > 0;
+                var schemaC: int64 := 0;
+                if (hatKette) {
+                    schemaC := dhSchemaWaehlen(z, z + DH_CRSIG, peek64(z + DH_CRSIGLEN));
+                }
+                var ccRumpf: int64 := pHScr(z) + 1424;
+                var ccLen: int64 := 0;
+                if (hatKette && schemaC != 0) {
+                    ccLen := dhCertBauen(z, ccRumpf);
+                    if (ccLen < 0) { return DE_SCHLUESSEL; }
+                } else {
+                    // Leeres Certificate: leerer Kontext, Listenlaenge 0.
+                    poke8(ccRumpf, 0);
+                    ccLen := TkW24(ccRumpf, 1, 0);
+                }
+                var rcc: int64 := dhSenden(z, DH_CERT, ccRumpf, ccLen,
+                                           out, outCap, mtu);
+                if (rcc < 0) { return rcc; }
+                gesch2 := rcc;
+                if (hatKette && schemaC != 0) {
+                    poke64(z + DH_SIGALG, schemaC);
+                    var ccvRumpf: int64 := pHScr(z) + 1040;
+                    var ccvLen: int64 := dhCvBauen(z, ccvRumpf);
+                    if (ccvLen < 0) { return DE_SCHLUESSEL; }
+                    var rcv: int64 := dhSenden(z, DH_CV, ccvRumpf, ccvLen,
+                                               out + gesch2, outCap - gesch2, mtu);
+                    if (rcv < 0) { return rcv; }
+                    gesch2 := gesch2 + rcv;
+                }
+            }
+
             var finRumpf2: int64 := pHScr(z) + 1040;
             var fl2: int64 := dhFinBauen(z, finRumpf2);
             if (fl2 < 0) { return DE_SCHLUESSEL; }
-            var rc2: int64 := dhSenden(z, DH_FIN, finRumpf2, fl2, out, outCap, mtu);
+            var rc2: int64 := dhSenden(z, DH_FIN, finRumpf2, fl2,
+                                       out + gesch2, outCap - gesch2, mtu);
             if (rc2 < 0) { return rc2; }
+            rc2 := rc2 + gesch2;
             if (!dhEpocheAnwendung(z, false)) { return DE_SCHLUESSEL; }
             if (!dhEpocheAnwendung(z, true)) { return DE_SCHLUESSEL; }
             DtlsFlugMerken(z, out, rc2, jetztMs);
@@ -2762,8 +2889,140 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
         return DE_FORMAT;
     }
 
+    // ── Server: Zertifikat und Signatur des Clients (#2692) ──────────────
+    //
+    // Dieselben beiden Nachrichten wie beim Client, mit zwei Unterschieden:
+    // der Zweck der Kettenpruefung ist clientAuth, und es gibt KEINEN
+    // Namensabgleich — ein Clientzertifikat traegt keinen Hostnamen.
+    if (rolle == 1 && zustand == DZ_WARTE_CF && typ == DH_CERT) {
+        if (len < 4) { return DE_FORMAT; }
+        var ctxL2: int64 := peek8(rumpf) & 0xFF;
+        var pc: int64 := 1 + ctxL2;
+        if (pc + 3 > len) { return DE_FORMAT; }
+        var ges2: int64 := TkR24(rumpf, pc);
+        if (pc + 3 + ges2 > len) { return DE_FORMAT; }
+
+        // LEERES Certificate: der Client lehnt ab (§4.4.2). Im optionalen
+        // Modus (1) ist das zulaessig, im verlangten (2) nicht. Die
+        // Unterscheidung steht HIER und nicht beim Finished: wer sie
+        // verschiebt, laesst einen Handschlag ohne Zertifikat durchlaufen
+        // und merkt es erst, wenn niemand mehr fragt.
+        if (ges2 == 0) {
+            if (TlsCfgClientAuth(peek64(z + DH_CFG)) == 2) { return DE_ZERTIFIKAT; }
+            poke64(z + DH_PEERCERTDA, 0);
+            dhHashNachricht(z, typ, rumpf, len);
+            return 0;
+        }
+
+        var kn2: int64 := 0;
+        var pos3: int64 := pc + 3;
+        var kopf3: int64 := 0;
+        var ende3: int64 := pc + 3 + ges2;
+        while (pos3 + 3 <= ende3 && kn2 < DH_CERTMAX) {
+            var cl3: int64 := TkR24(rumpf, pos3);
+            if (cl3 <= 0 || pos3 + 3 + cl3 > ende3) { return DE_FORMAT; }
+            if (kopf3 + cl3 > 8192) { return DE_UEBERLANG; }
+            var cj: int64 := 0;
+            while (cj < cl3) {
+                poke8(z + DH_CERTDER + kopf3 + cj, peek8(rumpf + pos3 + 3 + cj));
+                cj := cj + 1;
+            }
+            poke64(z + DH_CERTTAB + kn2 * 16, z + DH_CERTDER + kopf3);
+            poke64(z + DH_CERTTAB + kn2 * 16 + 8, cl3);
+            kopf3 := kopf3 + cl3;
+            kn2 := kn2 + 1;
+            pos3 := pos3 + 3 + cl3;
+            if (pos3 + 2 > ende3) { pos3 := ende3; }
+            else { pos3 := pos3 + 2 + TkR16(rumpf, pos3); }
+        }
+        if (kn2 == 0) { return DE_FORMAT; }
+        poke64(z + DH_CERTN, kn2);
+        if (!X509Lies(peek64(z + DH_CERTTAB), peek64(z + DH_CERTTAB + 8),
+                      peek64(z + DH_PEERCERT))) {
+            return DE_FORMAT;
+        }
+        var cfgS2: int64 := peek64(z + DH_CFG);
+        if (TlsCfgPruefen(cfgS2) != 0) {
+            // Zweck 2 = clientAuth, und kein Host: ein Clientzertifikat
+            // traegt keinen Namen, gegen den hier zu pruefen waere.
+            var rcK2: int64 := X509PruefeKette(z + DH_CERTTAB, kn2,
+                                               TlsCfgTrust(cfgS2),
+                                               TlsCfgTrustN(cfgS2), 0, 0,
+                                               TlsCfgJetzt(cfgS2), 2);
+            if (rcK2 != 0) { return DE_ZERTIFIKAT; }
+        }
+        poke64(z + DH_PEERCERTDA, 1);
+        dhHashNachricht(z, typ, rumpf, len);
+        return 0;
+    }
+
+    if (rolle == 1 && zustand == DZ_WARTE_CF && typ == DH_CV) {
+        if (peek64(z + DH_PEERCERTDA) != 1) { return DE_FORMAT; }
+        if (len < 4) { return DE_FORMAT; }
+        var cvS: int64 := TkR16(rumpf, 0);
+        var alleS: int64 := z + DH_SG + SG_ALLE;
+        var alleSN: int64 := dhAlleSchemata(alleS);
+        var erlS: bool := false;
+        var aj: int64 := 0;
+        while (aj < alleSN) {
+            if (peek64(alleS + aj * 8) == cvS) { erlS := true; }
+            aj := aj + 1;
+        }
+        if (!erlS) { return DE_UNTERSTUETZT; }
+        var sLenS: int64 := TkR16(rumpf, 2);
+        if (sLenS <= 0 || len < 4 + sLenS) { return DE_FORMAT; }
+
+        var thS: int64 := pHScr(z) + 384;
+        dhHashJetzt(z, thS);
+        var inhS: int64 := pHScr(z) + 704;
+        // `false` = die Signatur stammt vom CLIENT: der Kontextstring
+        // unterscheidet die Richtungen (RFC 8446 §4.4.3). Wer hier die
+        // Serverseite einsetzt, prueft gegen einen anderen Inhalt und
+        // bekommt eine Abweisung, die wie ein falscher Schluessel aussieht.
+        var iLenS: int64 := TkSignaturInhalt(false, thS,
+                                             peek64(z + DH_HASHLEN), inhS);
+        var satzS: int64 := peek64(z + DH_PEERCERT);
+        var kPosS: int64 := X509DerPuffer(satzS) + X509PubKeyPos(satzS);
+        var kLenS: int64 := X509PubKeyLen(satzS);
+        if (cvS == 0x0807) {
+            if (kLenS != 32) { return DE_UNTERSTUETZT; }
+            if (sLenS != 64) { return DE_FORMAT; }
+            if (!Ed25519Verify(rumpf + 4, inhS, iLenS, kPosS)) { return DE_TAG; }
+        } else {
+            var hS: int64 := z + DH_SG + SG_HASH;
+            dhHashNach(cvS, inhS, iLenS, hS);
+            if (cvS == 0x0403 || cvS == 0x0503) {
+                var kuS: int64 := EC_P256;
+                var fbS: int64 := 32;
+                if (cvS == 0x0503) { kuS := EC_P384; fbS := 48; }
+                if (kLenS != 1 + 2 * fbS) { return DE_UNTERSTUETZT; }
+                if ((peek8(kPosS) & 0xFF) != 4) { return DE_FORMAT; }
+                var rS: int64 := z + DH_SG + SG_R;
+                var sS: int64 := z + DH_SG + SG_S;
+                if (!EcdsaSigFromDer(rumpf + 4, sLenS, rS, sS, fbS)) { return DE_FORMAT; }
+                if (!EcdsaVerify(kuS, hS, kPosS + 1, kPosS + 1 + fbS, rS, sS)) {
+                    return DE_TAG;
+                }
+            } else {
+                var rsaS: int64 := z + DH_SG + SG_RSA;
+                if (!X509RsaPubLesen(satzS, rsaS)) { return DE_UNTERSTUETZT; }
+                if (!RsaVerifyPss(rsaS, dhSchemaHashLen(cvS), hS,
+                                  rumpf + 4, sLenS)) { return DE_TAG; }
+            }
+        }
+        dhHashNachricht(z, typ, rumpf, len);
+        return 0;
+    }
+
     // ── Server: Finished des Clients ─────────────────────────────────────
     if (rolle == 1 && zustand == DZ_WARTE_CF && typ == DH_FIN) {
+        // #2692: im VERLANGTEN Modus muss zu diesem Zeitpunkt ein
+        // Zertifikat der Gegenseite vorliegen. Ohne diese Pruefung koennte
+        // ein Client die beiden Nachrichten einfach weglassen und waere
+        // trotzdem fertig — die Aufforderung waere dann eine Bitte.
+        if (TlsCfgClientAuth(peek64(z + DH_CFG)) == 2) {
+            if (peek64(z + DH_PEERCERTDA) != 1) { return DE_ZERTIFIKAT; }
+        }
         var th4: int64 := pHScr(z) + 384;
         dhHashJetzt(z, th4);
         var soll2: int64 := pHScr(z) + 512;

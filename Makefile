@@ -1029,6 +1029,8 @@ test: lyxc
 	@bash tests/dtls13_schemata_2690_test.sh
 	@echo "--- #2698: DTLS-Client prueft die Zertifikatskette ---"
 	@bash tests/dtls13_kette_2698_test.sh
+	@echo "--- #2692: DTLS-Client-Zertifikat (mTLS) ---"
+	@bash tests/dtls13_mtls_2692_test.sh
 	@bash tests/ir_datei_builtins_test.sh
 	@bash tests/unit_private_globals_test.sh
 	@bash tests/ir_kein_stiller_ausdruck_test.sh
