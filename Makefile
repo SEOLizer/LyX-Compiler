@@ -1031,6 +1031,8 @@ test: lyxc
 	@bash tests/dtls13_kette_2698_test.sh
 	@echo "--- #2692: DTLS-Client-Zertifikat (mTLS) ---"
 	@bash tests/dtls13_mtls_2692_test.sh
+	@echo "--- #2689: DTLS-Nachrichtengestalt gegen RFC 9147 ---"
+	@bash tests/dtls13_rfc_gestalt_2689_test.sh
 	@bash tests/ir_datei_builtins_test.sh
 	@bash tests/unit_private_globals_test.sh
 	@bash tests/ir_kein_stiller_ausdruck_test.sh

@@ -1008,6 +1008,11 @@ fn planHandschlag(c: int64): bool {
 // demselben Ticketschluessel und je einem Zaehler bei 0 benutzten sonst
 // dieselbe Nonce zweimal, und eine wiederholte GCM-Nonce gibt den
 // Authentifizierungsschluessel her.
+// #2699: Diese Zahlen stehen AUCH in std.net.tls_kern (TkTicketFassung,
+// TkTicketKopf, TkTicketTag, TkTicketRumpfFest, TkTicketMax) — dort, weil
+// die Siegelrechnung dorthin umgezogen ist, und hier, weil ein `con` in Lyx
+// keinen Funktionsaufruf auswerten kann. Die beiden MUESSEN uebereinstimmen;
+// tests/tls13_ticket_2577_test.sh prueft es am Wert.
 con TK_FASSUNG:   int64 := 1;
 con TK_KOPF:      int64 := 14;    // Fassung + Generation + Nonce
 con TK_TAG:       int64 := 16;
@@ -1039,52 +1044,15 @@ con TK_MAX:       int64 := 128;   // 14 + 16 + 64 + 16 = 110, aufgerundet
 // Lauf meldete E_SIGNATUR am Binder. Dieselbe Falle wie bei `n` gegen die
 // Kurvenordnung in std/crypto/ec.lyx — darum hier Namen, die sich nicht
 // verwechseln lassen.
+// #2699: Die Rechnung steht jetzt in std.net.tls_kern (TkTicketSiegeln) —
+// dieselbe Fassung, die DTLS benutzt. Hier bleibt nur das Herauslesen aus
+// dem Verbindungsblock; das Format hat damit EINE Umsetzung.
 fn ticketSiegeln(c: int64, jetzt: int64, tnonce: int64, tnonceLen: int64,
                  out: int64): int64 {
-    var cfg: int64 := peek64(c + V_CFG);
-    var gen: int64 := TlsCfgTicketGen(cfg);
-    if (gen == 0) { return 0; }                  // kein Schluessel: keine Tickets
-    var key: int64 := TlsCfgTicketKey(cfg, gen);
-    if (key == 0) { return 0; }
     if (peek64(c + V_RESDA) != 1) { return 0; }  // ohne Geheimnis kein Ticket
-    var hl: int64 := peek64(c + V_HASHLEN);
-    var leben: int64 := TlsCfgTicketLeben(cfg);
-
-    poke8(out, TK_FASSUNG);
-    poke8(out + 1, gen);
-    var gnonce: int64 := out + 2;
-    if (RandBytesExact(gnonce, 12) != 12) { return 0; }
-
-    // Klartext zusammenstellen
-    // Eigener Kratzplatz: der Rumpf braucht 16 + hl, also bis 64 Byte, und
-    // S_K1 und die anderen 64-Byte-Plaetze sind beim Schluesselplan belegt.
-    var scr: int64 := pScr(c);
-    var pt: int64 := scr + S_TKPT;
-    var sw: int64 := peek64(c + V_SUITE);
-    poke8(pt, (sw >> 8) & 0xFF);
-    poke8(pt + 1, sw & 0xFF);
-    poke8(pt + 2, hl);
-    var i: int64 := 0;
-    while (i < 8) { poke8(pt + 3 + i, (jetzt >> (56 - i * 8)) & 0xFF); i := i + 1; }
-    i := 0;
-    while (i < 4) { poke8(pt + 11 + i, (leben >> (24 - i * 8)) & 0xFF); i := i + 1; }
-    poke8(pt + 15, hl);
-    // Der ABGELEITETE PSK, nicht das res_master.
-    if (!HkdfExpandLabel(hl, c + V_SEC_RES, hl, "resumption"c as int64, 10,
-                         tnonce, tnonceLen, pt + 16, hl)) {
-        SecureZero(pt, TK_RUMPF_FEST + hl);
-        return 0;
-    }
-    var ptLen: int64 := TK_RUMPF_FEST + hl;
-
-    var ct: int64 := out + TK_KOPF;
-    var tag: int64 := ct + ptLen;
-    if (!AesGcmSeal(key, 32, gnonce, 12, out, 2, pt, ptLen, ct, tag, TK_TAG)) {
-        SecureZero(pt, ptLen);
-        return 0;
-    }
-    SecureZero(pt, ptLen);
-    return TK_KOPF + ptLen + TK_TAG;
+    return TkTicketSiegeln(peek64(c + V_CFG), peek64(c + V_SUITE),
+                           peek64(c + V_HASHLEN), c + V_SEC_RES, jetzt,
+                           tnonce, tnonceLen, pScr(c) + S_TKPT, out);
 }
 
 // Liest ein Ticket. Schreibt Suite nach `suiteOut`, Hashlaenge nach
@@ -1094,60 +1062,14 @@ fn ticketSiegeln(c: int64, jetzt: int64, tnonce: int64, tnonceLen: int64,
 // NICHT brauchbar ist KEIN Fehler: RFC 8446 §4.2.11 erlaubt dem Server, ein
 // Ticket zu ignorieren und einen vollen Handschlag zu fuehren. Ein Abbruch
 // waere hier falsch — ein abgelaufenes Ticket ist Alltag, kein Angriff.
+// #2699: wie oben — die Rechnung in tls_kern, hier nur der Verbindungsblock.
+// Die Ausstellzeit landet in V_TKTAUSZEIT, weil der Wiederholungsschutz
+// (#2578) genau die aus dem GESIEGELTEN Ticket braucht.
 fn ticketOeffnen(c: int64, tkt: int64, tktLen: int64, jetzt: int64,
                  suiteOut: int64, hlOut: int64, secOut: int64): int64 {
-    if (tktLen < TK_KOPF + TK_RUMPF_FEST + TK_TAG) { return 0; }
-    if (tktLen > TK_MAX) { return 0; }
-    if ((peek8(tkt) & 0xFF) != TK_FASSUNG) { return 0; }
-    var gen: int64 := peek8(tkt + 1) & 0xFF;
-    var cfg: int64 := peek64(c + V_CFG);
-    // BEIDE Generationen sind annehmbar, solange sie gesetzt sind — die
-    // vorige deshalb, damit ein Schluesselwechsel nicht alle ausgegebenen
-    // Tickets im selben Augenblick wertlos macht.
-    var key: int64 := TlsCfgTicketKey(cfg, gen);
-    if (key == 0) { return 0; }
-
-    var ctLen: int64 := tktLen - TK_KOPF - TK_TAG;
-    if (ctLen < TK_RUMPF_FEST) { return 0; }
-    var scr: int64 := pScr(c);
-    var pt: int64 := scr + S_TKPT;
-    var ct: int64 := tkt + TK_KOPF;
-    if (!AesGcmOpen(key, 32, tkt + 2, 12, tkt, 2, ct, ctLen,
-                    ct + ctLen, TK_TAG, pt)) {
-        // Tag falsch: verfaelscht, fremder Schluessel oder Muell. Kein
-        // Klartext verlassen diese Funktion.
-        SecureZero(pt, ctLen);
-        return 0;
-    }
-
-    var hl: int64 := peek8(pt + 2) & 0xFF;
-    if (hl != 32 && hl != 48) { SecureZero(pt, ctLen); return 0; }
-    if (ctLen != TK_RUMPF_FEST + hl) { SecureZero(pt, ctLen); return 0; }
-    if ((peek8(pt + 15) & 0xFF) != hl) { SecureZero(pt, ctLen); return 0; }
-
-    var aus: int64 := 0;
-    var i: int64 := 0;
-    while (i < 8) { aus := (aus << 8) | (peek8(pt + 3 + i) & 0xFF); i := i + 1; }
-    var leben: int64 := 0;
-    i := 0;
-    while (i < 4) { leben := (leben << 8) | (peek8(pt + 11 + i) & 0xFF); i := i + 1; }
-
-    // Zu alt oder aus der Zukunft: beides ist unbrauchbar. Die Uhr des
-    // SERVERS entscheidet, nicht die Altersangabe des Clients — die ist
-    // dessen Behauptung.
-    if (jetzt < aus) { SecureZero(pt, ctLen); return 0; }
-    if (jetzt - aus > leben) { SecureZero(pt, ctLen); return 0; }
-
-    poke64(suiteOut, ((peek8(pt) & 0xFF) << 8) | (peek8(pt + 1) & 0xFF));
-    poke64(hlOut, hl);
-    // #2578: Die Ausstellzeit wird aufbewahrt. Der Wiederholungsschutz
-    // braucht sie, und zwar DIESE aus dem gesiegelten Ticket — das vom
-    // Client gemeldete Alter ist seine Behauptung.
-    poke64(c + V_TKTAUSZEIT, aus);
-    i := 0;
-    while (i < hl) { poke8(secOut + i, peek8(pt + 16 + i)); i := i + 1; }
-    SecureZero(pt, ctLen);
-    return hl;
+    return TkTicketOeffnen(peek64(c + V_CFG), tkt, tktLen, jetzt,
+                           suiteOut, hlOut, secOut, c + V_TKTAUSZEIT,
+                           pScr(c) + S_TKPT);
 }
 
 // NewSessionTicket senden (§4.6.1). 0 = gesendet oder bewusst nicht

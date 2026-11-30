@@ -1474,7 +1474,12 @@ con DH_PK: int64 := D_SIZE + 28320;      // bis 97 Byte eigener Anteil
 con DH_PEERPK: int64 := D_SIZE + 28424;  // bis 97 Byte Anteil der Gegenseite
 con DH_SHARED: int64 := D_SIZE + 28528;  // bis 48 Byte Geheimnis
 con DH_GRUPPE: int64 := D_SIZE + 28264;  // die gewaehlte Gruppe
-con DH_NURGRP: int64 := D_SIZE + 28568;  // Beschraenkung auf eine Gruppe
+// #2689: DH_NURGRP lag bei D_SIZE+28568 und damit MITTEN IN DH_SHARED
+// (28528 + bis 48 Byte = 28576). Mit P-384 schreibt das gemeinsame
+// Geheimnis die Gruppenbeschraenkung zu, und mit X25519 (32 Byte) fiel es
+// nicht auf — gefunden beim Nachrechnen der Belegung, nicht durch einen
+// Fehlschlag. Jetzt hinter DH_SIGALG, mit nachgerechnetem Abstand.
+con DH_NURGRP: int64 := D_SIZE + 42064;
 con DH_SIGALG: int64 := D_SIZE + 28576;  // gewaehltes Signaturverfahren
 
 // #2690 Teil 3: EIGENER Bereich fuer die Signaturarbeit, mit einer Rolle je
@@ -1530,7 +1535,30 @@ con DH_CRDA:     int64 := D_SIZE + 41568;
 con DH_CRSIG:    int64 := D_SIZE + 41576;   // bis 64 Byte Schemaliste
 con DH_CRSIGLEN: int64 := D_SIZE + 41640;
 con DH_PEERCERTDA: int64 := D_SIZE + 41648;
-con DH_SIZE2:    int64 := D_SIZE + 41656;
+// #2689: Der Rahmenblock bekommt einen EIGENEN Platz und nicht mehr den
+// Kratzbereich.
+//
+// Er lag bei pHScr+976 mit 56 Byte und reichte damit bis 1032 — der
+// X25519-Seed steht aber bei pHScr+1008. TR_EXTPOS (+40 → 1016) und
+// TR_EXTLEN (+48 → 1024) wurden also ueberschrieben, sobald dhGruppenPaar
+// lief. Dass es trug, lag allein an der Lesereihenfolge: der Server liest
+// signature_algorithms VOR dem Schluesselpaar. Eine Umstellung dort haette
+// einen Fehler erzeugt, der nach einem Parserfehler aussieht.
+//
+// Ein Bereich, eine Rolle — dieselbe Lehre wie bei DH_SG (#2690).
+con DH_RH:       int64 := D_SIZE + 41656;   // TkRahmenGroesseDtls() = 72 Byte
+// #2689: HelloRetryRequest. Ein echter DTLS-Server verlangt die Cookierunde
+// zur Abwehr von Verstaerkungsangriffen — wolfSSL 5.7.6 tut es immer. Ohne
+// HRR kommt gegen so einen Server kein Handschlag zustande, und das war der
+// Grund, warum die Unit bis 1.2.53A nur gegen sich selbst sprach.
+// #2689: der Transkripthash im Augenblick der Schluesselableitung — nur
+// fuer Pruefstaende. Spaeter gelesen ist er ein anderer (der Flug laeuft
+// weiter), und genau daran ist eine erste Messung gescheitert.
+con DH_THSNAP:   int64 := D_SIZE + 42000;   // 64 Byte
+con DH_HRRDA:    int64 := D_SIZE + 41728;   // 1 = HRR gesehen
+con DH_CKLEN:    int64 := D_SIZE + 41736;
+con DH_CK:       int64 := D_SIZE + 41744;   // bis 256 Byte Cookie
+con DH_SIZE2:    int64 := D_SIZE + 42072;
 con DH_RANDOM: int64 := D_SIZE + 752;
 con DH_PEERRAND: int64 := D_SIZE + 784;
 con DH_SID: int64 := D_SIZE + 816;   // bis 32 Byte session_id der Gegenseite
@@ -1729,6 +1757,58 @@ fn dhHashJetzt(z: int64, out: int64): void {
     else { Sha256Final(k, out); }
 }
 
+// #2689: Das Transkript nach einem HelloRetryRequest (RFC 8446 §4.4.1).
+//
+// Das erste ClientHello wird darin durch eine KUENSTLICHE Nachricht ersetzt:
+// Typ 254 (message_hash), Laenge = Hashlaenge, Rumpf = Hash(ClientHello1).
+// Wer stattdessen das ClientHello1 selbst stehen laesst, bekommt ein
+// Transkript, das die Gegenseite nicht teilt — und das fiele erst am
+// Finished auf, also an einer Stelle, die wie ein Schluesselfehler aussieht.
+//
+// BEIDE Zustaende werden neu begonnen, und jeder mit SEINEM eigenen
+// message_hash: der Rumpf IST der Hash, und der ist je Laenge ein anderer.
+// Das ist der Preis der zwei mitlaufenden Zustaende (siehe DH_HSCTX384) und
+// hier sogar der Vorteil — die Suite steht beim HRR schon fest, aber das
+// Transkript muss fuer beide stimmen, solange die Unit beide fuehrt.
+con DH_MESSAGE_HASH: int64 := 254;
+
+// `ch`/`chLen` ist der RUMPF des ersten ClientHello. Gehasht wird die GANZE
+// Nachricht, also mit ihrem Vierbytekopf (Typ 1 + 24-Bit-Laenge) — so wie
+// dhHashNachricht jede andere Nachricht einspeist. Der erste Entwurf hashte
+// nur den Rumpf; die Folge war ein Transkript, das die Gegenstelle nicht
+// teilt, und das zeigte sich als TAGFEHLER am ersten verschluesselten Record
+// — also als Krypto-Problem, nicht als Transkriptproblem.
+fn dhMessageHash(z: int64, ch: int64, chLen: int64): void {
+    var mh: int64 := z + DH_SG + SG_HASH;      // 64 Byte, siehe SG_HASH
+    var kopf: int64 := pHScr(z) + 512;
+    var chKopf: int64 := pHScr(z) + 576;
+    poke8(chKopf, DH_CH);
+    poke8(chKopf + 1, (chLen >> 16) & 0xFF);
+    poke8(chKopf + 2, (chLen >> 8) & 0xFF);
+    poke8(chKopf + 3, chLen & 0xFF);
+
+    Sha256Init(z + DH_HSCTX);
+    Sha256Update(z + DH_HSCTX, chKopf, 4);
+    Sha256Update(z + DH_HSCTX, ch, chLen);
+    Sha256Final(z + DH_HSCTX, mh);
+    Sha256Init(z + DH_HSCTX);
+    poke8(kopf, DH_MESSAGE_HASH);
+    poke8(kopf + 1, 0); poke8(kopf + 2, 0); poke8(kopf + 3, 32);
+    Sha256Update(z + DH_HSCTX, kopf, 4);
+    Sha256Update(z + DH_HSCTX, mh, 32);
+
+    // Dasselbe fuer den SHA-384-Zustand: eigener Hash, eigene Laenge.
+    Sha384Init(z + DH_HSCTX384);
+    Sha512Update(z + DH_HSCTX384, chKopf, 4);
+    Sha512Update(z + DH_HSCTX384, ch, chLen);
+    Sha384Final(z + DH_HSCTX384, mh);
+    Sha384Init(z + DH_HSCTX384);
+    poke8(kopf, DH_MESSAGE_HASH);
+    poke8(kopf + 1, 0); poke8(kopf + 2, 0); poke8(kopf + 3, 48);
+    Sha512Update(z + DH_HSCTX384, kopf, 4);
+    Sha512Update(z + DH_HSCTX384, mh, 48);
+}
+
 // ── Suiten (#2690) ───────────────────────────────────────────────────────
 //
 // Drei Suiten, EINE Mechanik. Was sich unterscheidet, sind drei Zahlen: die
@@ -1835,6 +1915,9 @@ fn dhPlanHandschlag(z: int64): bool {
     HkdfExtract(hl, derived, hl, z + DH_SHARED,
                 TkGruppenGeheimLen(peek64(z + DH_GRUPPE)), z + DH_SEC_HS);
     dhHashJetzt(z, th);
+    // Schnappschuss fuer Pruefstaende, siehe DH_THSNAP.
+    var sq: int64 := 0;
+    while (sq < hl) { poke8(z + DH_THSNAP + sq, peek8(th + sq)); sq := sq + 1; }
     if (!HkdfExpandLabel(hl, z + DH_SEC_HS, hl, "c hs traffic"c as int64, 12,
                          th, hl, z + DH_SEC_CHS, hl)) { return false; }
     if (!HkdfExpandLabel(hl, z + DH_SEC_HS, hl, "s hs traffic"c as int64, 12,
@@ -1981,10 +2064,21 @@ pub fn DtlsNurGruppe(z: int64, grp: int64): bool {
 
 fn dhChBauen(z: int64, out: int64): int64 {
     var cfg: int64 := peek64(z + DH_CFG);
-    var p: int64 := TkW16(out, 0, 0x0303);
+    // #2689: legacy_version ist in DTLS 0xFEFD (DTLS 1.2), NICHT 0x0303 —
+    // das ist der TLS-Wert (RFC 9147 §5.1; wolfSSL schreibt hier ebenfalls
+    // fe fd, nachgemessen an dessen eigenem ClientHello). Zwei eigene Seiten
+    // merken den Unterschied nicht; eine echte Gegenstelle antwortet mit
+    // Alert 50 (decode_error).
+    var p: int64 := TkW16(out, 0, TkDtlsLegacyFassung());
     p := TkBytes(out, p, z + DH_RANDOM, 32);
-    p := TkByte(out, p, 32);
-    p := TkBytes(out, p, z + DH_SID, 32);
+    // Laenge AUS DEM ZUSTAND, nicht fest 32 — siehe oben.
+    p := TkByte(out, p, peek64(z + DH_SIDLEN));
+    p := TkBytes(out, p, z + DH_SID, peek64(z + DH_SIDLEN));
+    // #2689: legacy_cookie (RFC 9147 §5.3). TLS 1.3 hat dieses Feld NICHT,
+    // DTLS 1.3 behaelt es; ohne es verschiebt sich alles danach, und die
+    // Gegenseite antwortet mit decode_error. Leer, weil diese Stufe keinen
+    // HelloRetryRequest fuehrt — die Laenge gehoert aber hin.
+    p := TkByte(out, p, 0);
     // #2690: ALLE Suiten anbieten, in der Vorzugsreihenfolge aus
     // DtlsSuiteNachRang. Die Liste wird nicht hier aufgezaehlt, sondern
     // dort gelesen — sonst gibt es zwei Aufzaehlungen, und eine neue Suite
@@ -2006,7 +2100,10 @@ fn dhChBauen(z: int64, out: int64): int64 {
     var extLenPos: int64 := p;
     p := p + 2;
     var extStart: int64 := p;
-    p := TkExtSupportedVersionsCh(out, p, false);
+    // #2689: DTLS 1.3 ist 0xFEFC, nicht 0x0304 (RFC 9147 §5.1). Bis 1.2.53A
+    // stand hier die TLS-Fassung; zwei eigene Seiten merken das nicht, eine
+    // echte Gegenstelle antwortet mit decode_error.
+    p := TkExtSupportedVersionsChDtls(out, p);
     // #2690: ALLE erlaubten Gruppen nennen. Ein key_share liegt nur fuer
     // die gewaehlte bei — mehr waere erlaubt, kostet aber einen zweiten
     // Schluessel je Gruppe, und diese Stufe kann keinen
@@ -2021,6 +2118,11 @@ fn dhChBauen(z: int64, out: int64): int64 {
     var sl: int64 := pHScr(z) + 640;
     var slN: int64 := dhAlleSchemata(sl);
     p := TkExtSigAlgs(out, p, sl, slN);
+    // #2689: das Cookie aus einem HelloRetryRequest MUSS zurueckgegeben
+    // werden (§4.2.2) — daran erkennt der Server die Adresse wieder.
+    if (peek64(z + DH_CKLEN) > 0) {
+        p := TkExtCookie(out, p, z + DH_CK, peek64(z + DH_CKLEN));
+    }
     var hostLen: int64 := TlsCfgHostLen(cfg);
     if (TlsCfgHost(cfg) != 0 && hostLen > 0) {
         p := TkExtSni(out, p, TlsCfgHost(cfg), hostLen);
@@ -2030,16 +2132,20 @@ fn dhChBauen(z: int64, out: int64): int64 {
 }
 
 fn dhShBauen(z: int64, out: int64): int64 {
-    var p: int64 := TkW16(out, 0, 0x0303);
+    // legacy_version wie im ClientHello: 0xFEFD.
+    var p: int64 := TkW16(out, 0, TkDtlsLegacyFassung());
     p := TkBytes(out, p, z + DH_RANDOM, 32);
-    p := TkByte(out, p, peek64(z + DH_SIDLEN));
-    p := TkBytes(out, p, z + DH_SID, peek64(z + DH_SIDLEN));
+    // #2689: Der Server spiegelt die session_id NICHT zurueck — RFC 9147
+    // §5: "DTLS servers MUST NOT echo the 'legacy_session_id' value from
+    // the client". Bis 1.2.53A tat er es, und das ist aus Sicht einer
+    // echten Gegenstelle ein Verstoss im ServerHello.
+    p := TkByte(out, p, 0);
     p := TkW16(out, p, peek64(z + DH_SUITE));
     p := TkByte(out, p, 0);
     var extLenPos: int64 := p;
     p := p + 2;
     var extStart: int64 := p;
-    p := TkExtSupportedVersionsSh(out, p);
+    p := TkExtSupportedVersionsShDtls(out, p);
     p := TkExtKeyShareSh(out, p, peek64(z + DH_GRUPPE), z + DH_PK, dhRohLen(z));
     TkW16(out, extLenPos, p - extStart);
     return p;
@@ -2410,11 +2516,12 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
     var zustand: int64 := peek64(z + DH_ZUSTAND);
     var rolle: int64 := peek64(z + DH_ROLLE);
     var el: int64 := pHScr(z) + 960;
-    var rh: int64 := pHScr(z) + 976;          // 56 Byte Rahmenblock
+    var rh: int64 := z + DH_RH;               // eigener Platz, siehe DH_RH
 
     // ── Server: ClientHello ──────────────────────────────────────────────
     if (rolle == 1 && zustand == DZ_WARTE_CH && typ == DH_CH) {
-        if (TkChRahmen(rumpf, len, rh) != TkRahmenOk()) { return DE_FORMAT; }
+        // #2689: die DTLS-Gestalt lesen — mit legacy_cookie (§5.3).
+        if (TkChRahmenDtls(rumpf, len, rh) != TkRahmenOk()) { return DE_FORMAT; }
         var i: int64 := 0;
         while (i < 32) {
             poke8(z + DH_PEERRAND + i, peek8(TkRahmenRandom(rh) + i));
@@ -2426,6 +2533,25 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
         // der Client anbietet. Bietet er keine davon, wird ABGEBROCHEN und
         // nicht auf 0x1301 zurueckgefallen: ein stiller Default waere eine
         // Suite, die der Client nicht angeboten hat.
+        // #2689: Der Client MUSS DTLS 1.3 anbieten. Ohne diese Pruefung
+        // antwortet der Server auch einem DTLS-1.2-Client mit einem
+        // DTLS-1.3-Flug — der kann ihn nicht lesen, und der Fehler sieht
+        // nach einem Krypto-Problem aus.
+        var cvPos: int64 := TkExtSuchen(rumpf, TkRahmenExtPos(rh),
+                                        TkRahmenExtLen(rh), 43, el);
+        if (cvPos < 0) { return DE_UNTERSTUETZT; }
+        var cvLen2: int64 := peek64(el);
+        if (cvLen2 < 3) { return DE_FORMAT; }
+        var listeLen2: int64 := peek8(cvPos) & 0xFF;
+        if (listeLen2 + 1 > cvLen2 || listeLen2 % 2 != 0) { return DE_FORMAT; }
+        var hatDtls13: bool := false;
+        var vq: int64 := 0;
+        while (vq < listeLen2) {
+            if (TkR16(cvPos + 1, vq) == TkDtlsFassung()) { hatDtls13 := true; }
+            vq := vq + 2;
+        }
+        if (!hatDtls13) { return DE_UNTERSTUETZT; }
+
         var slPos: int64 := TkRahmenSuitePos(rh);
         var slLen: int64 := TkRahmenSuiteLen(rh);
         var gewaehlt: int64 := 0;
@@ -2576,6 +2702,95 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
     // ── Client: ServerHello ──────────────────────────────────────────────
     if (rolle == 2 && zustand == DZ_WARTE_SH && typ == DH_SH) {
         if (TkShRahmen(rumpf, len, rh) != TkRahmenOk()) { return DE_FORMAT; }
+
+        // #2689: Ist das ein HelloRetryRequest? Er hat die Gestalt eines
+        // ServerHello und einen FESTEN Zufallswert (§4.1.4). Ein echter
+        // DTLS-Server verlangt damit die Cookierunde; wolfSSL 5.7.6 tut es
+        // immer, und ohne diese Stelle kam gegen eine fremde Gegenstelle
+        // ueberhaupt kein Handschlag zustande.
+        if (TkIstHrr(TkRahmenRandom(rh), pHScr(z) + 832)) {
+            // Ein ZWEITES HRR ist unzulaessig (§4.1.4) — sonst koennte ein
+            // Angreifer den Client beliebig oft rechnen lassen.
+            if (peek64(z + DH_HRRDA) == 1) { return DE_FORMAT; }
+            poke64(z + DH_HRRDA, 1);
+
+            // Fassung und Suite stehen im HRR; die Suite gilt ab jetzt.
+            var hsv: int64 := TkExtSuchen(rumpf, TkRahmenExtPos(rh),
+                                          TkRahmenExtLen(rh), 43, el);
+            if (hsv < 0) { return DE_UNTERSTUETZT; }
+            if (peek64(el) != 2) { return DE_FORMAT; }
+            if (TkR16(hsv, 0) != TkDtlsFassung()) { return DE_UNTERSTUETZT; }
+            var hsu: int64 := TkR16(TkRahmenSuitePos(rh), 0);
+            var hgeb: bool := false;
+            var hr: int64 := 0;
+            while (hr < DtlsSuitenAnzahl()) {
+                if (DtlsSuiteNachRang(hr) == hsu && dhSuiteErlaubt(z, hsu)) { hgeb := true; }
+                hr := hr + 1;
+            }
+            if (!hgeb) { return DE_UNTERSTUETZT; }
+            if (!dhSuiteSetzen(z, hsu)) { return DE_UNTERSTUETZT; }
+
+            // Das Cookie MUSS da sein — ein HRR ohne Cookie und ohne
+            // key_share verlangt nichts und waere nur eine Rundreise.
+            var hck: int64 := TkExtSuchen(rumpf, TkRahmenExtPos(rh),
+                                          TkRahmenExtLen(rh), 44, el);
+            if (hck < 0) { return DE_FORMAT; }
+            var ckGes: int64 := peek64(el);
+            if (ckGes < 2) { return DE_FORMAT; }
+            var ckL: int64 := TkR16(hck, 0);
+            if (ckL <= 0 || ckL > 256 || ckL + 2 > ckGes) { return DE_FORMAT; }
+            var cq: int64 := 0;
+            while (cq < ckL) { poke8(z + DH_CK + cq, peek8(hck + 2 + cq)); cq := cq + 1; }
+            poke64(z + DH_CKLEN, ckL);
+
+            // Verlangt der HRR eine ANDERE Gruppe, braucht er ein
+            // key_share mit nur der Gruppennummer (§4.1.4). wolfSSL schickt
+            // keines — dann bleibt unsere Gruppe. Eine Gruppe, die wir nicht
+            // anbieten, wird abgewiesen statt gerechnet.
+            var hks: int64 := TkExtSuchen(rumpf, TkRahmenExtPos(rh),
+                                          TkRahmenExtLen(rh), 51, el);
+            if (hks >= 0) {
+                if (peek64(el) != 2) { return DE_FORMAT; }
+                var ngrp: int64 := TkR16(hks, 0);
+                if (!dhGruppeErlaubt(z, ngrp)) { return DE_UNTERSTUETZT; }
+                if (ngrp != peek64(z + DH_GRUPPE)) {
+                    poke64(z + DH_GRUPPE, ngrp);
+                    if (!dhGruppenPaar(z)) { return DE_SCHLUESSEL; }
+                }
+            }
+
+            // Das Transkript: ClientHello1 wird durch message_hash ersetzt
+            // (§4.4.1), dann folgt der HRR. Die Byte des ersten ClientHello
+            // liegen im Flugspeicher — der einzige Ort, an dem sie noch
+            // stehen.
+            var ch1: int64 := 0;
+            var ch1Len: int64 := 0;
+            var fa: int64 := peek64(z + DH_FL_ANZ);
+            var fi: int64 := 0;
+            while (fi < fa) {
+                var fe: int64 := z + DH_FL_TAB + fi * DH_FL_EINTRAG;
+                if (peek64(fe) == DH_CH) {
+                    ch1 := z + DH_FL_PUF + peek64(fe + 24);
+                    ch1Len := peek64(fe + 16);
+                }
+                fi := fi + 1;
+            }
+            if (ch1Len <= 0) { return DE_FORMAT; }
+            dhMessageHash(z, ch1, ch1Len);
+            dhHashNachricht(z, DH_SH, rumpf, len);
+
+            // ClientHello2, jetzt mit Cookie. Der Flug wird ersetzt; die
+            // message_seq zaehlt weiter (der Zaehler steht in D_HS_SEQ_SCHR).
+            dhFlugLeeren(z);
+            var ch2: int64 := pHScr(z) + 1040;
+            var ch2Len: int64 := dhChBauen(z, ch2);
+            if (ch2Len < 0) { return DE_SCHLUESSEL; }
+            var rc2b: int64 := dhSenden(z, DH_CH, ch2, ch2Len, out, outCap, mtu);
+            if (rc2b < 0) { return rc2b; }
+            DtlsFlugMerken(z, out, rc2b, jetztMs);
+            return rc2b;
+        }
+
         var i3: int64 := 0;
         while (i3 < 32) {
             poke8(z + DH_PEERRAND + i3, peek8(TkRahmenRandom(rh) + i3));
@@ -2585,6 +2800,17 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
         // ANGEBOTEN haben. Ein Server, der eine andere nennt, wird
         // abgewiesen (RFC 8446 §4.1.3: "a client ... MUST abort"): sonst
         // waere eine Herabsetzung auf eine ungewollte Suite moeglich.
+        // #2689: die ausgehandelte Fassung PRUEFEN. Bis 1.2.53A sah der
+        // Client supported_versions im ServerHello gar nicht an — er haette
+        // also auch eine Gegenstelle angenommen, die TLS 1.3 oder DTLS 1.2
+        // nennt. Fehlt die Erweiterung, ist es kein DTLS 1.3 (RFC 9147 §5.1
+        // verlangt sie); dann wird abgewiesen und nicht geraten.
+        var svPos: int64 := TkExtSuchen(rumpf, TkRahmenExtPos(rh),
+                                        TkRahmenExtLen(rh), 43, el);
+        if (svPos < 0) { return DE_UNTERSTUETZT; }
+        if (peek64(el) != 2) { return DE_FORMAT; }
+        if (TkR16(svPos, 0) != TkDtlsFassung()) { return DE_UNTERSTUETZT; }
+
         var shSuite: int64 := TkR16(TkRahmenSuitePos(rh), 0);
         var geboten: bool := false;
         var rg: int64 := 0;
@@ -3072,10 +3298,26 @@ pub fn DtlsSchritt(z: int64, out: int64, outCap: int64, mtu: int64,
         poke64(z + DH_GRUPPE, grpC);
         if (!dhGruppenPaar(z)) { return DE_SCHLUESSEL; }
         if (RandBytesExact(z + DH_RANDOM, 32) != 32) { return DE_SCHLUESSEL; }
-        // session_id: 32 Byte, wie es die Kompatibilitaetsregel will
-        // (Anhang D.4 in RFC 8446 -- DTLS erbt sie).
-        if (RandBytesExact(z + DH_SID, 32) != 32) { return DE_SCHLUESSEL; }
-        poke64(z + DH_SIDLEN, 32);
+        // #2689: legacy_session_id ist LEER.
+        //
+        // Hier stand "32 Byte, wie es die Kompatibilitaetsregel will (Anhang
+        // D.4 in RFC 8446 -- DTLS erbt sie)". Das ist falsch, und RFC 9147
+        // sagt es zweimal ausdruecklich:
+        //
+        //   §5:   "DTLS implementations do not use the TLS 1.3
+        //          'compatibility mode' described in Appendix D.4 of
+        //          [TLS13]." — dazu: "endpoints MUST NOT send
+        //          ChangeCipherSpec messages."
+        //   §5.3: "Otherwise, it MUST be set as a zero-length vector (i.e.,
+        //          a zero-valued single byte length field)."
+        //
+        // Der Kompatibilitaetsmodus existiert, um Mittelsgeraete zu
+        // beruhigen, die TLS-1.2-Verkehr erwarten. In DTLS gibt es die
+        // nicht, und darum gilt die Regel dort nicht. Eine nicht leere
+        // session_id ist ein Protokollverstoss, den eine echte Gegenstelle
+        // sehen darf — gemessen gegen wolfSSL 5.7.6, dessen eigener Client
+        // das Feld leer sendet.
+        poke64(z + DH_SIDLEN, 0);
         dhHashInit(z);
         dhFlugLeeren(z);
         var rumpf: int64 := pHScr(z) + 1040;
@@ -3239,6 +3481,77 @@ pub fn DtlsPaketLesen(z: int64, paket: int64, len: int64,
 // heraus — beide Seiten dasselbe, also waere ein Vergleichstest gruen
 // gewesen, und der Fehler haette erst dort aufgefallen, wo die Laenge
 // gebraucht wird.
+// #2689: die Schluesselaustauschgroessen — nur fuer Pruefstaende.
+// Sie trennen "unser ECDH rechnet anders" von "unser Transkript weicht ab";
+// ohne sie bleibt bei einem Tagfehler gegen eine fremde Gegenstelle nur
+// Raten. Rueckgabe ist die Zahl der geschriebenen Byte.
+pub fn DtlsEigenerSkalar(z: int64, out: int64, cap: int64): int64 {
+    var n: int64 := TkGruppenGeheimLen(peek64(z + DH_GRUPPE));
+    if (n <= 0 || cap < n) { return 0; }
+    var i: int64 := 0;
+    while (i < n) { poke8(out + i, peek8(z + DH_SK + i)); i := i + 1; }
+    return n;
+}
+pub fn DtlsPeerAnteil(z: int64, out: int64, cap: int64): int64 {
+    var n: int64 := TkGruppenRohLen(peek64(z + DH_GRUPPE));
+    if (n <= 0 || cap < n) { return 0; }
+    var i: int64 := 0;
+    while (i < n) { poke8(out + i, peek8(z + DH_PEERPK + i)); i := i + 1; }
+    return n;
+}
+pub fn DtlsGemeinsamesGeheimnis(z: int64, out: int64, cap: int64): int64 {
+    var n: int64 := TkGruppenGeheimLen(peek64(z + DH_GRUPPE));
+    if (n <= 0 || cap < n) { return 0; }
+    var i: int64 := 0;
+    while (i < n) { poke8(out + i, peek8(z + DH_SHARED + i)); i := i + 1; }
+    return n;
+}
+
+// #2689: der TRANSKRIPTHASH zum jetzigen Stand — nur fuer Pruefstaende.
+//
+// Er ist die einzige Groesse, mit der sich "unser Transkript weicht ab" von
+// "unsere Ableitung weicht ab" trennen laesst: die Ableitung ist gegen eine
+// unabhaengige Rechnung pruefbar, das Transkript nur gegen die Nachrichten,
+// die hineingingen. Ohne diesen Leser bleibt bei einem Tagfehler gegen eine
+// fremde Gegenstelle nur Raten.
+pub fn DtlsTranskriptHash(z: int64, out: int64, cap: int64): int64 {
+    var hlT: int64 := peek64(z + DH_HASHLEN);
+    if (cap < hlT) { return 0; }
+    dhHashJetzt(z, out);
+    return hlT;
+}
+
+// Der Stand im Augenblick der Handschlagableitung.
+pub fn DtlsTranskriptSchnappschuss(z: int64, out: int64, cap: int64): int64 {
+    var hlS: int64 := peek64(z + DH_HASHLEN);
+    if (cap < hlS) { return 0; }
+    var i: int64 := 0;
+    while (i < hlS) { poke8(out + i, peek8(z + DH_THSNAP + i)); i := i + 1; }
+    return hlS;
+}
+
+// #2689: die HANDSCHLAGgeheimnisse — nur fuer Pruefstaende.
+//
+// Sie sind der einzige Weg, "unsere Schluessel sind falsch" von "unsere
+// Record-Schicht ist falsch" zu unterscheiden, wenn eine fremde Gegenstelle
+// unsere Records nicht oeffnet (oder wir ihre nicht). Beides zeigt sich als
+// Tagfehler, und ohne diesen Leser bleibt nur Raten. Gegen den
+// Schluesselprotokoll-Auszug der Gegenstelle (SSLKEYLOGFILE:
+// SERVER_HANDSHAKE_TRAFFIC_SECRET) ist der Vergleich eindeutig.
+pub fn DtlsHandschlaggeheimnis(z: int64, eigen: bool, out: int64, cap: int64): int64 {
+    var hlH: int64 := peek64(z + DH_HASHLEN);
+    if (cap < hlH) { return 0; }
+    var q: int64 := z + DH_SEC_SHS;
+    if (peek64(z + DH_ROLLE) == 2) {
+        if (eigen) { q := z + DH_SEC_CHS; }
+    } else {
+        if (!eigen) { q := z + DH_SEC_CHS; }
+    }
+    var i: int64 := 0;
+    while (i < hlH) { poke8(out + i, peek8(q + i)); i := i + 1; }
+    return hlH;
+}
+
 pub fn DtlsAnwendungsgeheimnis(z: int64, eigen: bool, out: int64, cap: int64): int64 {
     var hlA: int64 := peek64(z + DH_HASHLEN);
     if (cap < hlA) { return 0; }
