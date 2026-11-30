@@ -1480,6 +1480,28 @@ con DH_GRUPPE: int64 := D_SIZE + 28264;  // die gewaehlte Gruppe
 // nicht auf — gefunden beim Nachrechnen der Belegung, nicht durch einen
 // Fehlschlag. Jetzt hinter DH_SIGALG, mit nachgerechnetem Abstand.
 con DH_NURGRP: int64 := D_SIZE + 42064;
+// #2699: Wiederaufnahme. `DH_SEC_RES` ist das res_master-Geheimnis, aus dem
+// der PSK eines Tickets abgeleitet wird; es haengt am Transkript BIS ZUM
+// Finished des Clients (§7.1), also an einem spaeteren Stand als die
+// Anwendungsgeheimnisse. `DH_TKT` haelt beim Client das rohe Ticket,
+// `DH_TKTPSK` den daraus gewonnenen PSK samt Suite und Hashlaenge — die
+// Hashlaenge kommt aus dem TICKET und nicht aus dem Zustand, weil beim
+// Client die Suite noch nicht feststeht, wenn er den Binder rechnet
+// (§4.2.11.2).
+con DH_SEC_RES:   int64 := D_SIZE + 42072;   // 64 Byte
+con DH_TKT:       int64 := D_SIZE + 42136;   // bis TkTicketMax() = 128 Byte
+con DH_TKTLEN:    int64 := D_SIZE + 42264;
+con DH_TKTPSK:    int64 := D_SIZE + 42272;   // 64 Byte
+con DH_TKTHL:     int64 := D_SIZE + 42336;
+con DH_TKTSUITE:  int64 := D_SIZE + 42344;
+con DH_TKTADD:    int64 := D_SIZE + 42352;   // ticket_age_add
+con DH_TKTZEIT:   int64 := D_SIZE + 42360;   // Ausstellzeit aus dem Siegel
+con DH_WIEDERDA:  int64 := D_SIZE + 42368;   // 1 = Wiederaufnahme gelungen
+con DH_PSKDA:     int64 := D_SIZE + 42376;   // 1 = PSK im Schluesselplan
+// #2699: Abstand im ClientHello, an dem der Binder-Hash endet. Er entsteht
+// beim Bauen und wird gleich danach gebraucht — der Binder kann erst
+// gerechnet werden, wenn alles davor steht.
+con DH_BINDERPOS: int64 := D_SIZE + 42384;
 con DH_SIGALG: int64 := D_SIZE + 28576;  // gewaehltes Signaturverfahren
 
 // #2690 Teil 3: EIGENER Bereich fuer die Signaturarbeit, mit einer Rolle je
@@ -1558,7 +1580,7 @@ con DH_THSNAP:   int64 := D_SIZE + 42000;   // 64 Byte
 con DH_HRRDA:    int64 := D_SIZE + 41728;   // 1 = HRR gesehen
 con DH_CKLEN:    int64 := D_SIZE + 41736;
 con DH_CK:       int64 := D_SIZE + 41744;   // bis 256 Byte Cookie
-con DH_SIZE2:    int64 := D_SIZE + 42072;
+con DH_SIZE2:    int64 := D_SIZE + 42392;
 con DH_RANDOM: int64 := D_SIZE + 752;
 con DH_PEERRAND: int64 := D_SIZE + 784;
 con DH_SID: int64 := D_SIZE + 816;   // bis 32 Byte session_id der Gegenseite
@@ -1660,6 +1682,7 @@ con DH_CH:    int64 := 1;
 con DH_SH:    int64 := 2;
 con DH_EE:    int64 := 8;
 con DH_CERT:  int64 := 11;
+con DH_NST:   int64 := 4;    // NewSessionTicket (#2699)
 con DH_CR:    int64 := 13;   // CertificateRequest (#2692)
 con DH_CV:    int64 := 15;
 con DH_FIN:   int64 := 20;
@@ -1905,7 +1928,14 @@ fn dhPlanHandschlag(z: int64): bool {
     var i: int64 := 0;
     while (i < 64) { poke8(null0 + i, 0); i := i + 1; }
     TkHashLeer(hl, leer);
-    TkPlanEarly(hl, 0, 0, null0, early);
+    // #2699: mit angenommener Wiederaufnahme geht der PSK ins
+    // early_secret, sonst Nullen (§7.1). Das ist der EINZIGE Unterschied
+    // zwischen vollem Handschlag und Wiederaufnahme im Schluesselplan.
+    if (peek64(z + DH_PSKDA) == 1) {
+        TkPlanEarly(hl, z + DH_TKTPSK, peek64(z + DH_TKTHL), null0, early);
+    } else {
+        TkPlanEarly(hl, 0, 0, null0, early);
+    }
     if (!HkdfExpandLabel(hl, early, hl, "derived"c as int64, 7, leer, hl, derived, hl)) {
         return false;
     }
@@ -1930,6 +1960,19 @@ fn dhPlanHandschlag(z: int64): bool {
     SecureZero(early, 64);
     SecureZero(derived, 64);
     return true;
+}
+
+// #2699: das res_master-Geheimnis (§7.1). Es haengt am Transkript BIS ZUM
+// Finished des Clients — also an einem SPAETEREN Stand als die
+// Anwendungsgeheimnisse, die bis zum Finished des Servers reichen. Wer es
+// zu frueh bildet, bekommt einen PSK, den die Gegenseite nicht kennt, und
+// das faellt erst bei der Wiederaufnahme auf.
+fn dhPlanWiederaufnahme(z: int64): bool {
+    var hl: int64 := peek64(z + DH_HASHLEN);
+    var th: int64 := pHScr(z) + 384;
+    dhHashJetzt(z, th);
+    return HkdfExpandLabel(hl, z + DH_SEC_MAST, hl, "res master"c as int64, 10,
+                           th, hl, z + DH_SEC_RES, hl);
 }
 
 fn dhPlanAnwendung(z: int64): bool {
@@ -2127,8 +2170,176 @@ fn dhChBauen(z: int64, out: int64): int64 {
     if (TlsCfgHost(cfg) != 0 && hostLen > 0) {
         p := TkExtSni(out, p, TlsCfgHost(cfg), hostLen);
     }
+
+    // #2699: pre_shared_key ist die LETZTE Erweiterung (§4.2.11) — der
+    // Binder-Hash endet an ihrem Ende, und was danach kaeme, koennte die
+    // Gegenseite nicht nachbilden. psk_key_exchange_modes muss dabei sein,
+    // sonst darf der Server den PSK nicht benutzen.
+    poke64(z + DH_BINDERPOS, 0);
+    var tl: int64 := peek64(z + DH_TKTLEN);
+    if (tl > 0) {
+        var bl: int64 := peek64(z + DH_TKTHL);
+        p := TkExtPskModes(out, p);
+        // obfuscated_ticket_age: diese Stufe fuehrt keine Uhr in
+        // Millisekunden ueber Verbindungen hinweg, darum 0 + age_add. Der
+        // Server prueft das Alter am SIEGEL (seine eigene Uhr), nicht an
+        // dieser Angabe — sie ist die Behauptung des Clients.
+        p := TkExtPskVorspann(out, p, z + DH_TKT, tl,
+                              peek64(z + DH_TKTADD) & 0xFFFFFFFF, bl);
+        poke64(z + DH_BINDERPOS, p);
+        poke8(out + p, bl);
+        var bz: int64 := 0;
+        while (bz < bl) { poke8(out + p + 1 + bz, 0); bz := bz + 1; }
+        p := p + 1 + bl;
+    }
     TkW16(out, extLenPos, p - extStart);
     return p;
+}
+
+// #2699: ein pre_shared_key aus dem ClientHello annehmen (Serverseite).
+//
+// Rueckgabe:
+//    1  angenommen — der PSK steht in DH_TKTPSK, die Hashlaenge in DH_TKTHL
+//    0  nicht brauchbar: VOLLER Handschlag, kein Fehler (ein abgelaufenes
+//       oder fremdes Ticket ist Alltag)
+//   <0  Abbruch
+//
+// Dieselbe Mechanik wie std/net/tls13.lyx (pskAnnehmen, um Zeile 1200); die
+// beiden muessen uebereinstimmen, weil sie dasselbe Format lesen.
+fn dhPskAnnehmen(z: int64, chRumpf: int64, chLen: int64,
+                 pskPos: int64, pskLen: int64): int64 {
+    if (pskLen < 2) { return 0; }
+    var identGesamt: int64 := TkR16(pskPos, 0);
+    if (identGesamt + 2 > pskLen) { return 0; }
+    // Nur die ERSTE Identitaet. Mehrere anzunehmen hiesse, eine Auswahlregel
+    // zu erfinden; die erste zu nehmen ist vorhersagbar und genuegt.
+    if (identGesamt < 6) { return 0; }
+    var tLen: int64 := TkR16(pskPos, 2);
+    if (tLen <= 0 || tLen > TkTicketMax()) { return 0; }
+    if (2 + 2 + tLen + 4 > 2 + identGesamt) { return 0; }
+    var tPos: int64 := pskPos + 4;
+
+    var bListPos: int64 := pskPos + 2 + identGesamt;
+    if (bListPos + 2 > pskPos + pskLen) { return 0; }
+    var bGesamt: int64 := TkR16(bListPos, 0);
+    if (bListPos + 2 + bGesamt > pskPos + pskLen) { return 0; }
+    if (bGesamt < 2) { return 0; }
+    var bLen: int64 := peek8(bListPos + 2) & 0xFF;
+    if (bLen < 32 || bLen > 64) { return 0; }
+    if (1 + bLen > bGesamt) { return 0; }
+    var bPos: int64 := bListPos + 3;
+
+    var cfg: int64 := peek64(z + DH_CFG);
+    var jetzt: int64 := TlsCfgJetzt(cfg);
+    var suiteBuf: int64 := pHScr(z) + 1920;
+    var hlBuf: int64 := pHScr(z) + 1928;
+    var ausBuf: int64 := pHScr(z) + 1936;
+    var sec: int64 := z + DH_TKTPSK;
+    var sl: int64 := TkTicketOeffnen(cfg, tPos, tLen, jetzt, suiteBuf, hlBuf,
+                                     sec, ausBuf, z + DH_SG + SG_HASH);
+    if (sl <= 0) { return 0; }
+    var hlT: int64 := peek64(hlBuf);
+    if (hlT != bLen) { SecureZero(sec, 64); return 0; }
+
+    // Die Suite des Tickets MUSS zur gewaehlten passen: der Schluesselplan
+    // haengt an der Hashlaenge, und ein PSK aus einer SHA-384-Sitzung in
+    // einer SHA-256-Verbindung waere eine andere Rechnung.
+    if (peek64(suiteBuf) != peek64(z + DH_SUITE)) { SecureZero(sec, 64); return 0; }
+
+    // Binder nachrechnen, ueber das ClientHello bis zum Laengenfeld der
+    // Binderliste — mit dem TLS-Vierbytekopf davor, wie im Transkript.
+    var fk: int64 := pHScr(z) + 1728;
+    var leer: int64 := pHScr(z) + 1600;
+    var early: int64 := pHScr(z) + 1664;
+    var bk: int64 := pHScr(z) + 1856;
+    if (!TkBinderKey(hlT, sec, hlT, leer, early, bk, fk)) {
+        SecureZero(sec, 64); return DE_SCHLUESSEL;
+    }
+    var vorLen: int64 := bListPos + 2 - chRumpf;
+    var kopf: int64 := pHScr(z) + 1792;
+    poke8(kopf, DH_CH);
+    poke8(kopf + 1, (chLen >> 16) & 0xFF);
+    poke8(kopf + 2, (chLen >> 8) & 0xFF);
+    poke8(kopf + 3, chLen & 0xFF);
+    var th: int64 := pHScr(z) + 1952;
+    var ctx: int64 := pHScr(z) + 256;
+    if (hlT == 48) {
+        Sha384Init(ctx);
+        Sha512Update(ctx, kopf, 4);
+        Sha512Update(ctx, chRumpf, vorLen);
+        Sha384Final(ctx, th);
+    } else {
+        Sha256Init(ctx);
+        Sha256Update(ctx, kopf, 4);
+        Sha256Update(ctx, chRumpf, vorLen);
+        Sha256Final(ctx, th);
+    }
+    var soll: int64 := pHScr(z) + 2016;
+    HmacHash(hlT, fk, hlT, th, hlT, soll);
+    SecureZero(fk, 64);
+
+    // KONSTANTZEITIG vergleichen — der Binder ist ein
+    // Authentifizierungswert. CTMemEqual liefert eine MASKE (-1 bei
+    // Gleichheit), keinen Wahrheitswert; darum der Vergleich mit 0.
+    if (CTMemEqual(soll, bPos, hlT) == 0) {
+        SecureZero(sec, 64);
+        SecureZero(soll, 64);
+        // §4.2.11.2: "the server MUST abort". Ein gueltiges Ticket mit
+        // falschem Binder heisst, dass jemand das Ticket hat und den PSK
+        // nicht kennt — das ist kein Alltag, das ist ein Angriff.
+        return DE_TAG;
+    }
+    SecureZero(soll, 64);
+    poke64(z + DH_TKTHL, hlT);
+    poke64(z + DH_TKTZEIT, peek64(ausBuf));
+    return 1;
+}
+
+// #2699: den Binder in ein fertig gebautes ClientHello eintragen.
+//
+// Er ist ein Finished ueber das HALBE ClientHello: HMAC(finished_key(
+// binder_key(PSK)), Hash(Typ || Laenge || Rumpf bis DH_BINDERPOS)). Die
+// Laenge im Kopf ist die ENDGUELTIGE — der Binder gehoert zur Nachricht,
+// nur nicht zum Hash.
+//
+// Die Hashlaenge kommt aus dem TICKET und nicht aus dem Zustand: beim
+// Client steht die Suite hier noch nicht fest (§4.2.11.2).
+fn dhBinderEintragen(z: int64, ch: int64, chLen: int64): bool {
+    var grenze: int64 := peek64(z + DH_BINDERPOS);
+    if (grenze <= 0) { return true; }                 // kein PSK: nichts zu tun
+    var hl: int64 := peek64(z + DH_TKTHL);
+    if (hl != 32 && hl != 48) { return false; }
+
+    var fk: int64 := z + DH_SG + SG_HASH;             // 64 Byte
+    var leer: int64 := pHScr(z) + 1600;
+    var early: int64 := pHScr(z) + 1664;
+    var bk: int64 := pHScr(z) + 1728;
+    if (!TkBinderKey(hl, z + DH_TKTPSK, hl, leer, early, bk, fk)) { return false; }
+
+    // Hash ueber Kopf + Rumpf bis zur Grenze. Der Kopf ist der TLS-Kopf
+    // (Typ + 24-Bit-Laenge), wie im ganzen Transkript (RFC 9147 §5.2).
+    var kopf: int64 := pHScr(z) + 1792;
+    poke8(kopf, DH_CH);
+    poke8(kopf + 1, (chLen >> 16) & 0xFF);
+    poke8(kopf + 2, (chLen >> 8) & 0xFF);
+    poke8(kopf + 3, chLen & 0xFF);
+    var th: int64 := pHScr(z) + 1856;
+    if (hl == 48) {
+        var c2: int64 := pHScr(z) + 256;
+        Sha384Init(c2);
+        Sha512Update(c2, kopf, 4);
+        Sha512Update(c2, ch, grenze);
+        Sha384Final(c2, th);
+    } else {
+        var c1: int64 := pHScr(z) + 256;
+        Sha256Init(c1);
+        Sha256Update(c1, kopf, 4);
+        Sha256Update(c1, ch, grenze);
+        Sha256Final(c1, th);
+    }
+    HmacHash(hl, fk, hl, th, hl, ch + grenze + 1);
+    SecureZero(fk, 64);
+    return true;
 }
 
 fn dhShBauen(z: int64, out: int64): int64 {
@@ -2147,6 +2358,14 @@ fn dhShBauen(z: int64, out: int64): int64 {
     var extStart: int64 := p;
     p := TkExtSupportedVersionsShDtls(out, p);
     p := TkExtKeyShareSh(out, p, peek64(z + DH_GRUPPE), z + DH_PK, dhRohLen(z));
+    // #2699: angenommene Wiederaufnahme wird im ServerHello GENANNT
+    // (§4.2.11, selected_identity) — sonst weiss der Client nicht, dass er
+    // den PSK einrechnen soll, und beide bekommen andere Schluessel.
+    if (peek64(z + DH_PSKDA) == 1) {
+        p := TkW16(out, p, 41);
+        p := TkW16(out, p, 2);
+        p := TkW16(out, p, 0);                 // erste (einzige) Identitaet
+    }
     TkW16(out, extLenPos, p - extStart);
     return p;
 }
@@ -2165,6 +2384,157 @@ fn dhCrBauen(z: int64, out: int64): int64 {
     p := TkExtSigAlgs(out, p, sl, n);
     TkW16(out, extLenPos, p - extStart);
     return p;
+}
+
+// ── Wiederaufnahme (#2699) ───────────────────────────────────────────────
+//
+// Ein NewSessionTicket (§4.6.1) baut sich aus Lebensdauer, age_add, einem
+// nonce, dem gesiegelten Ticket und Erweiterungen. Gesiegelt wird mit
+// TkTicketSiegeln aus std.net.tls_kern — DERSELBEN Rechnung, die auch TLS
+// benutzt, damit ein Server, der beides spricht, sein eigenes Ticket
+// wiederlesen kann.
+//
+// Das `nonce` geht in die PSK-Ableitung ein (§4.6.1: "The PSK associated
+// with the ticket is computed as HKDF-Expand-Label(resumption_master_secret,
+// 'resumption', ticket_nonce, Hash.length)") und steckt darum IM Siegel,
+// nicht nur daneben: der Server bewahrt zwischen zwei Verbindungen nichts
+// auf, und ohne das nonce im Siegel koennte er den PSK nicht rekonstruieren.
+fn dhNstBauen(z: int64, out: int64, outCap: int64): int64 {
+    var cfg: int64 := peek64(z + DH_CFG);
+    if (TlsCfgTicketGen(cfg) == 0) { return 0; }        // keine Tickets
+    var hl: int64 := peek64(z + DH_HASHLEN);
+    if (outCap < 16 + TkTicketMax()) { return DE_PUFFER; }
+
+    var nonce: int64 := pHScr(z) + 1952;
+    if (RandBytesExact(nonce, 8) != 8) { return 0; }
+    var jetzt: int64 := TlsCfgJetzt(cfg);
+    var tkt: int64 := pHScr(z) + 1968;
+    var tl: int64 := TkTicketSiegeln(cfg, peek64(z + DH_SUITE), hl,
+                                     z + DH_SEC_RES, jetzt, nonce, 8,
+                                     z + DH_SG + SG_HASH, tkt);
+    if (tl <= 0) { return 0; }
+
+    var ageAdd: int64 := 0;
+    var ab: int64 := pHScr(z) + 1944;
+    if (RandBytesExact(ab, 4) != 4) { return 0; }
+    ageAdd := ((peek8(ab) & 0xFF) << 24) | ((peek8(ab + 1) & 0xFF) << 16)
+           | ((peek8(ab + 2) & 0xFF) << 8) | (peek8(ab + 3) & 0xFF);
+
+    var p: int64 := 0;
+    var leben: int64 := TlsCfgTicketLeben(cfg);
+    poke8(out, (leben >> 24) & 0xFF); poke8(out + 1, (leben >> 16) & 0xFF);
+    poke8(out + 2, (leben >> 8) & 0xFF); poke8(out + 3, leben & 0xFF);
+    poke8(out + 4, (ageAdd >> 24) & 0xFF); poke8(out + 5, (ageAdd >> 16) & 0xFF);
+    poke8(out + 6, (ageAdd >> 8) & 0xFF); poke8(out + 7, ageAdd & 0xFF);
+    p := 8;
+    poke8(out + p, 8); p := p + 1;                      // nonce-Laenge
+    var i: int64 := 0;
+    while (i < 8) { poke8(out + p + i, peek8(nonce + i)); i := i + 1; }
+    p := p + 8;
+    poke8(out + p, (tl >> 8) & 0xFF); poke8(out + p + 1, tl & 0xFF);
+    p := p + 2;
+    i := 0;
+    while (i < tl) { poke8(out + p + i, peek8(tkt + i)); i := i + 1; }
+    p := p + tl;
+    poke8(out + p, 0); poke8(out + p + 1, 0);           // keine Erweiterungen
+    return p + 2;
+}
+
+// Das Ticket beim Client ablegen. Rueckgabe false, wenn es nicht passt —
+// ein zu langes Ticket wird ABGEWIESEN und nicht gekappt.
+fn dhNstLesen(z: int64, rumpf: int64, len: int64): bool {
+    if (len < 15) { return false; }
+    var leben: int64 := ((peek8(rumpf) & 0xFF) << 24) | ((peek8(rumpf + 1) & 0xFF) << 16)
+                      | ((peek8(rumpf + 2) & 0xFF) << 8) | (peek8(rumpf + 3) & 0xFF);
+    var ageAdd: int64 := ((peek8(rumpf + 4) & 0xFF) << 24) | ((peek8(rumpf + 5) & 0xFF) << 16)
+                       | ((peek8(rumpf + 6) & 0xFF) << 8) | (peek8(rumpf + 7) & 0xFF);
+    var p: int64 := 8;
+    var nl: int64 := peek8(rumpf + p) & 0xFF;
+    var nPos: int64 := rumpf + p + 1;
+    if (p + 1 + nl > len) { return false; }
+    p := p + 1 + nl;
+    if (p + 2 > len) { return false; }
+    var tl: int64 := ((peek8(rumpf + p) & 0xFF) << 8) | (peek8(rumpf + p + 1) & 0xFF);
+    p := p + 2;
+    if (tl <= 0 || tl > TkTicketMax() || p + tl > len) { return false; }
+    var i: int64 := 0;
+    while (i < tl) { poke8(z + DH_TKT + i, peek8(rumpf + p + i)); i := i + 1; }
+    poke64(z + DH_TKTLEN, tl);
+    poke64(z + DH_TKTADD, ageAdd);
+    // Die Suite und die Hashlaenge der AUSGESTELLTEN Sitzung: der PSK gilt
+    // nur mit derselben Rechnung wieder.
+    poke64(z + DH_TKTSUITE, peek64(z + DH_SUITE));
+    var hl: int64 := peek64(z + DH_HASHLEN);
+    poke64(z + DH_TKTHL, hl);
+
+    // #2699: Der PSK wird HIER abgeleitet, auf der Clientseite.
+    //
+    // §4.6.1: "The PSK associated with the ticket is computed as
+    // HKDF-Expand-Label(resumption_master_secret, 'resumption',
+    // ticket_nonce, Hash.length)". Der Client bekommt den PSK NICHT
+    // geschickt — das Ticket ist ein Siegel, das nur der Server lesen kann.
+    // Wer das uebersieht, baut den Binder mit einem leeren Schluessel; beim
+    // Bauen hat das genau einen Tagfehler (-4) am zweiten Handschlag
+    // ergeben, und der sah nach einem Record-Problem aus.
+    return HkdfExpandLabel(hl, z + DH_SEC_RES, hl, "resumption"c as int64, 10,
+                           nPos, nl, z + DH_TKTPSK, hl);
+}
+
+// Liegt ein Ticket? Und die Einzelheiten — fuer Aufrufer und Pruefstaende.
+pub fn DtlsTicketDa(z: int64): int64    { return peek64(z + DH_TKTLEN) > 0; }
+pub fn DtlsTicketLaenge(z: int64): int64 { return peek64(z + DH_TKTLEN); }
+pub fn DtlsTicketSuite(z: int64): int64 { return peek64(z + DH_TKTSUITE); }
+pub fn DtlsWiederaufgenommen(z: int64): int64 { return peek64(z + DH_WIEDERDA); }
+
+// Das rohe Ticket herausgeben, damit ein Aufrufer es ueber das Ende der
+// Verbindung hinaus aufbewahren kann.
+pub fn DtlsTicketRoh(z: int64, out: int64, cap: int64): int64 {
+    var n: int64 := peek64(z + DH_TKTLEN);
+    if (n <= 0 || cap < n) { return 0; }
+    var i: int64 := 0;
+    while (i < n) { poke8(out + i, peek8(z + DH_TKT + i)); i := i + 1; }
+    return n;
+}
+
+// Den PSK des Tickets herausgeben. Er gehoert ZUM TICKET: das Ticket ist
+// ein Siegel, das nur der Server lesen kann, und der Client leitet seinen
+// PSK selbst ab (§4.6.1). Wer das Ticket ueber das Ende der Verbindung
+// hinaus aufbewahrt, muss den PSK mit aufbewahren — sonst baut er beim
+// naechsten Mal einen Binder mit einem leeren Schluessel. Genau so ist es
+// beim Bauen passiert: Abschneidepunkt, Laenge und Transkripthash stimmten
+// auf beiden Seiten, nur der PSK war beim Client null, und der Server
+// meldete einen Tagfehler.
+//
+// Dieselbe Aufteilung hat std.net.tls13 (TlsTicketPsk).
+pub fn DtlsTicketPsk(z: int64, out: int64, cap: int64): int64 {
+    var n: int64 := peek64(z + DH_TKTHL);
+    if (peek64(z + DH_TKTLEN) <= 0 || n <= 0 || cap < n) { return 0; }
+    var i: int64 := 0;
+    while (i < n) { poke8(out + i, peek8(z + DH_TKTPSK + i)); i := i + 1; }
+    return n;
+}
+
+// Ein aufbewahrtes Ticket wieder einsetzen. `suite` und `hashLen` gehoeren
+// dazu: der PSK gilt nur mit derselben Rechnung, und der Client muss den
+// Binder MIT DIESER Hashlaenge bilden, bevor eine Suite ausgehandelt ist.
+// `psk`/`pskLen` ist der aufbewahrte PSK — ohne ihn ist das Ticket wertlos.
+pub fn DtlsTicketEinsetzen(z: int64, tkt: int64, tktLen: int64,
+                           suite: int64, hashLen: int64, ageAdd: int64,
+                           psk: int64, pskLen: int64): bool {
+    if (z == 0 || tkt == 0 || psk == 0) { return false; }
+    if (tktLen <= 0 || tktLen > TkTicketMax()) { return false; }
+    if (hashLen != 32 && hashLen != 48) { return false; }
+    if (pskLen != hashLen) { return false; }
+    if (DtlsSuiteHashLen(suite) != hashLen) { return false; }
+    var i: int64 := 0;
+    while (i < tktLen) { poke8(z + DH_TKT + i, peek8(tkt + i)); i := i + 1; }
+    poke64(z + DH_TKTLEN, tktLen);
+    poke64(z + DH_TKTSUITE, suite);
+    poke64(z + DH_TKTHL, hashLen);
+    poke64(z + DH_TKTADD, ageAdd);
+    i := 0;
+    while (i < pskLen) { poke8(z + DH_TKTPSK + i, peek8(psk + i)); i := i + 1; }
+    return true;
 }
 
 // ── Signaturverfahren (#2690 Teil 3) ─────────────────────────────────────
@@ -2516,6 +2886,7 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
     var zustand: int64 := peek64(z + DH_ZUSTAND);
     var rolle: int64 := peek64(z + DH_ROLLE);
     var el: int64 := pHScr(z) + 960;
+    var el2: int64 := pHScr(z) + 968;         // zweite Laengenrueckgabe
     var rh: int64 := z + DH_RH;               // eigener Platz, siehe DH_RH
 
     // ── Server: ClientHello ──────────────────────────────────────────────
@@ -2627,6 +2998,29 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
         var schemaW: int64 := dhSchemaWaehlen(z, sa + 2, saLen);
         if (schemaW == 0) { return DE_UNTERSTUETZT; }
         poke64(z + DH_SIGALG, schemaW);
+
+        // #2699: pre_shared_key auswerten — NACH der Suitenwahl, weil die
+        // Suite des Tickets zur gewaehlten passen muss, und VOR dem
+        // Schluesselplan, weil der PSK dort eingeht.
+        poke64(z + DH_PSKDA, 0);
+        var pskP: int64 := TkExtSuchen(rumpf, TkRahmenExtPos(rh),
+                                       TkRahmenExtLen(rh), 41, el);
+        if (pskP >= 0) {
+            // psk_key_exchange_modes ist Pflicht, wenn ein PSK angeboten
+            // wird (§4.2.9). Ohne die Erweiterung wird der PSK NICHT
+            // benutzt — und das ist kein Fehler, sondern ein voller
+            // Handschlag.
+            var modP: int64 := TkExtSuchen(rumpf, TkRahmenExtPos(rh),
+                                           TkRahmenExtLen(rh), 45, el2);
+            if (modP >= 0) {
+                var pa: int64 := dhPskAnnehmen(z, rumpf, len, pskP, peek64(el));
+                if (pa < 0) { return pa; }
+                if (pa == 1) {
+                    poke64(z + DH_PSKDA, 1);
+                    poke64(z + DH_WIEDERDA, 1);
+                }
+            }
+        }
 
         // Eigenes Paar in DIESER Gruppe, eigener Zufall.
         if (!dhGruppenPaar(z)) { return DE_SCHLUESSEL; }
@@ -2785,6 +3179,9 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
             var ch2: int64 := pHScr(z) + 1040;
             var ch2Len: int64 := dhChBauen(z, ch2);
             if (ch2Len < 0) { return DE_SCHLUESSEL; }
+            // Der Binder wird NEU gerechnet: das zweite ClientHello ist
+            // eine andere Nachricht, und der Hash geht ueber sie.
+            if (!dhBinderEintragen(z, ch2, ch2Len)) { return DE_SCHLUESSEL; }
             var rc2b: int64 := dhSenden(z, DH_CH, ch2, ch2Len, out, outCap, mtu);
             if (rc2b < 0) { return rc2b; }
             DtlsFlugMerken(z, out, rc2b, jetztMs);
@@ -2822,6 +3219,19 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
         }
         if (!geboten) { return DE_UNTERSTUETZT; }
         if (!dhSuiteSetzen(z, shSuite)) { return DE_UNTERSTUETZT; }
+
+        // #2699: hat der Server den PSK angenommen? Dann rechnet der Client
+        // ihn ein. Eine andere Identitaet als 0 haben wir nicht angeboten.
+        poke64(z + DH_PSKDA, 0);
+        var pskSh: int64 := TkExtSuchen(rumpf, TkRahmenExtPos(rh),
+                                        TkRahmenExtLen(rh), 41, el);
+        if (pskSh >= 0) {
+            if (peek64(el) != 2) { return DE_FORMAT; }
+            if (TkR16(pskSh, 0) != 0) { return DE_FORMAT; }
+            if (peek64(z + DH_TKTLEN) <= 0) { return DE_FORMAT; }
+            poke64(z + DH_PSKDA, 1);
+            poke64(z + DH_WIEDERDA, 1);
+        }
 
         var ks2: int64 := TkExtSuchen(rumpf, TkRahmenExtPos(rh), TkRahmenExtLen(rh), 51, el);
         if (ks2 < 0) { return DE_FORMAT; }
@@ -3106,6 +3516,9 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
                                        out + gesch2, outCap - gesch2, mtu);
             if (rc2 < 0) { return rc2; }
             rc2 := rc2 + gesch2;
+            // #2699: res_master wie beim Server am Transkript BIS ZUM
+            // eigenen Finished — dhSenden hat es gerade gehasht.
+            if (!dhPlanWiederaufnahme(z)) { return DE_SCHLUESSEL; }
             if (!dhEpocheAnwendung(z, false)) { return DE_SCHLUESSEL; }
             if (!dhEpocheAnwendung(z, true)) { return DE_SCHLUESSEL; }
             DtlsFlugMerken(z, out, rc2, jetztMs);
@@ -3240,6 +3653,21 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
         return 0;
     }
 
+    // ── Client: NewSessionTicket nach dem Handschlag (#2699) ─────────────
+    //
+    // Es kommt in Epoche 3, nach DZ_FERTIG, und gehoert NICHT ins
+    // Transkript (§4.6.1) — wer es hineinhasht, bekommt bei der naechsten
+    // Nachricht ein Transkript, das die Gegenseite nicht teilt.
+    //
+    // Diese Verzweigung muss HIER stehen und nicht neben dem Verteiler:
+    // der allgemeine Weg erreicht im Zustand DZ_FERTIG keinen Zweig und
+    // meldet DE_FORMAT. Genau das ist beim Bauen passiert — der Handschlag
+    // gelang, und der Lauf meldete trotzdem -1.
+    if (rolle == 2 && zustand == DZ_FERTIG && typ == DH_NST) {
+        if (!dhNstLesen(z, rumpf, len)) { return DE_FORMAT; }
+        return 0;
+    }
+
     // ── Server: Finished des Clients ─────────────────────────────────────
     if (rolle == 1 && zustand == DZ_WARTE_CF && typ == DH_FIN) {
         // #2692: im VERLANGTEN Modus muss zu diesem Zeitpunkt ein
@@ -3259,10 +3687,24 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
         if (len != hl4) { return DE_FORMAT; }
         if (CTMemEqual(soll2, rumpf, hl4) == 0) { return DE_TAG; }
         dhHashNachricht(z, typ, rumpf, len);
+        // #2699: res_master haengt am Transkript BIS HIERHER (§7.1) — also
+        // einschliesslich des Client-Finished, und darum erst jetzt.
+        if (!dhPlanWiederaufnahme(z)) { return DE_SCHLUESSEL; }
         if (!dhEpocheAnwendung(z, false)) { return DE_SCHLUESSEL; }
         if (!dhEpocheAnwendung(z, true)) { return DE_SCHLUESSEL; }
         DtlsFlugBestaetigt(z);
         poke64(z + DH_ZUSTAND, DZ_FERTIG);
+
+        // Ein NewSessionTicket, wenn ein Ticketschluessel gesetzt ist. Es
+        // geht in Epoche 3 hinaus, also nach dem Schluesselwechsel oben.
+        var nstR: int64 := pHScr(z) + 1040;
+        var nstL: int64 := dhNstBauen(z, nstR, 2048);
+        if (nstL < 0) { return nstL; }
+        if (nstL > 0) {
+            var rcN: int64 := dhSenden(z, DH_NST, nstR, nstL, out, outCap, mtu);
+            if (rcN < 0) { return rcN; }
+            return rcN;
+        }
         return 0;
     }
 
@@ -3322,6 +3764,10 @@ pub fn DtlsSchritt(z: int64, out: int64, outCap: int64, mtu: int64,
         dhFlugLeeren(z);
         var rumpf: int64 := pHScr(z) + 1040;
         var chLen: int64 := dhChBauen(z, rumpf);
+        // #2699: der Binder kann erst eingetragen werden, wenn alles davor
+        // steht — und MUSS vor dem Senden drin sein, weil dhSenden die
+        // Nachricht hasht.
+        if (!dhBinderEintragen(z, rumpf, chLen)) { return DE_SCHLUESSEL; }
         var rc: int64 := dhSenden(z, DH_CH, rumpf, chLen, out, outCap, mtu);
         if (rc < 0) { return rc; }
         DtlsFlugMerken(z, out, rc, jetztMs);
@@ -3443,6 +3889,7 @@ pub fn DtlsPaketLesen(z: int64, paket: int64, len: int64,
                 }
             }
         }
+
         // Anwendungsdaten nach dem Handschlag liegen in `rumpf`; diese Stufe
         // gibt sie nicht nach aussen (DtlsLese kommt mit dem naechsten
         // Schritt). Verworfen werden sie NICHT still: der Zaehler sagt, dass
