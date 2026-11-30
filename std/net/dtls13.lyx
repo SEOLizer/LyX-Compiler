@@ -58,6 +58,8 @@ import std.crypto.x509;
 import std.crypto.x25519;
 import std.crypto.ed25519;
 import std.crypto.sha256;
+import std.crypto.sha512;
+import std.crypto.ec;
 import std.crypto.rand;
 import std.string;
 
@@ -1453,10 +1455,22 @@ con DH_SEC_SHS: int64 := D_SIZE + 368;
 con DH_SEC_MAST: int64 := D_SIZE + 432;
 con DH_SEC_CAP: int64 := D_SIZE + 496;
 con DH_SEC_SAP: int64 := D_SIZE + 560;
-con DH_SK: int64 := D_SIZE + 624;   // 32 Byte eigener X25519-Skalar
-con DH_PK: int64 := D_SIZE + 656;   // 32 Byte eigener Anteil
-con DH_PEERPK: int64 := D_SIZE + 688;
-con DH_SHARED: int64 := D_SIZE + 720;
+// #2690 Teil 2: die Schluesselanteile sind NICHT mehr 32 Byte.
+//
+// P-256 traegt einen unkomprimierten Punkt von 65 Byte, P-384 einen von 97,
+// und das gemeinsame Geheimnis ist bei P-384 48 Byte lang (TkGruppenRohLen,
+// TkGruppenGeheimLen). Die Felder liegen darum am ENDE des Zustands und
+// nicht mehr im alten, dicht gepackten Bereich — dort waere kein Platz
+// gewesen, ohne alles danach zu verschieben. Der Bereich D_SIZE+624..752
+// ist seither unbenutzt; er wird NICHT nachbelegt, weil eine zweite
+// Bedeutung fuer denselben Offset genau die Art Stelle ist, an der sich
+// spaeter jemand vertut.
+con DH_SK: int64 := D_SIZE + 28272;      // bis 48 Byte eigener Skalar
+con DH_PK: int64 := D_SIZE + 28320;      // bis 97 Byte eigener Anteil
+con DH_PEERPK: int64 := D_SIZE + 28424;  // bis 97 Byte Anteil der Gegenseite
+con DH_SHARED: int64 := D_SIZE + 28528;  // bis 48 Byte Geheimnis
+con DH_GRUPPE: int64 := D_SIZE + 28264;  // die gewaehlte Gruppe
+con DH_NURGRP: int64 := D_SIZE + 28568;  // Beschraenkung auf eine Gruppe
 con DH_RANDOM: int64 := D_SIZE + 752;
 con DH_PEERRAND: int64 := D_SIZE + 784;
 con DH_SID: int64 := D_SIZE + 816;   // bis 32 Byte session_id der Gegenseite
@@ -1543,7 +1557,7 @@ con DH_AEAD:     int64 := D_SIZE + 28040;
 // #2690: auf EINE Suite festlegen (0 = alle anbieten/zulassen). Fuer
 // Pruefstaende und fuer Betreiber, die eine Suite ausschliessen wollen.
 con DH_NUR:      int64 := D_SIZE + 28256;
-con DH_SIZE2:    int64 := D_SIZE + 28264;
+con DH_SIZE2:    int64 := D_SIZE + 28576;
 
 // Zustaende
 con DZ_START:    int64 := 0;
@@ -1586,6 +1600,7 @@ pub fn DtlsHandschlagNeu(cfg: int64, rolle: int64): int64 {
     // beiden mitlaufenden Transkriptzustaende GELESEN wird; geschrieben
     // werden immer beide.
     dhSuiteSetzen(z, DtlsSuiteAes128Gcm());
+    poke64(z + DH_GRUPPE, TkGrpX25519());
     poke64(z + DH_PEERCERT, z + DH_SIZE2);
     if (rolle == 1) { poke64(z + DH_ZUSTAND, DZ_WARTE_CH); }
     else { poke64(z + DH_ZUSTAND, DZ_START); }
@@ -1754,7 +1769,11 @@ fn dhPlanHandschlag(z: int64): bool {
     if (!HkdfExpandLabel(hl, early, hl, "derived"c as int64, 7, leer, hl, derived, hl)) {
         return false;
     }
-    HkdfExtract(hl, derived, hl, z + DH_SHARED, 32, z + DH_SEC_HS);
+    // Die Laenge des Geheimnisses ist die der GRUPPE und nicht 32: bei
+    // P-384 sind es 48. Wer hier 32 annimmt, rechnet mit zwei Dritteln des
+    // Geheimnisses und bekommt ein falsches Finished.
+    HkdfExtract(hl, derived, hl, z + DH_SHARED,
+                TkGruppenGeheimLen(peek64(z + DH_GRUPPE)), z + DH_SEC_HS);
     dhHashJetzt(z, th);
     if (!HkdfExpandLabel(hl, z + DH_SEC_HS, hl, "c hs traffic"c as int64, 12,
                          th, hl, z + DH_SEC_CHS, hl)) { return false; }
@@ -1806,6 +1825,84 @@ fn dhEpocheAnwendung(z: int64, lesen: bool): bool {
     return DtlsSchluesselSetzen(z, DtlsSchreiben(), 3, eigen, hl3, kl3, ae3);
 }
 
+// ── Gruppen (#2690 Teil 2) ───────────────────────────────────────────────
+//
+// X25519, P-256 und P-384. Die Rechnungen stehen in std.crypto.ec und
+// std.crypto.x25519, die Kennzahlen in tls_kern (TkGruppenRohLen,
+// TkGruppenGeheimLen, TkGruppenKurve) — hier steht nur, welche gewaehlt
+// wird und wie der Anteil kodiert ist.
+//
+// Dasselbe Muster steht in std/net/tls13.lyx (gruppenPaar/gruppenGeheimnis,
+// um Zeile 1887). Die beiden muessen uebereinstimmen; wer eine Gruppe
+// hinzufuegt, muss sie in BEIDE eintragen, und beide lesen dieselben
+// tls_kern-Kennzahlen, damit die Laengen nicht auseinanderlaufen.
+pub fn DtlsGruppe(z: int64): int64 { return peek64(z + DH_GRUPPE); }
+
+// Rohlaenge des eigenen Anteils in der gewaehlten Gruppe.
+fn dhRohLen(z: int64): int64 { return TkGruppenRohLen(peek64(z + DH_GRUPPE)); }
+
+// Eigenes Schluesselpaar in der gewaehlten Gruppe nach DH_PK/DH_SK.
+fn dhGruppenPaar(z: int64): bool {
+    var grp: int64 := peek64(z + DH_GRUPPE);
+    var kurve: int64 := TkGruppenKurve(grp);
+    if (kurve >= 0) {
+        var fb: int64 := EcFieldBytes(kurve);
+        var x: int64 := pHScr(z) + 1200;
+        var y: int64 := pHScr(z) + 1264;
+        if (!EcGenerateKey(kurve, z + DH_SK, x, y)) { return false; }
+        // Unkomprimierter Punkt: 0x04 || X || Y (SEC 1, 2.3.3).
+        poke8(z + DH_PK, 4);
+        var i: int64 := 0;
+        while (i < fb) {
+            poke8(z + DH_PK + 1 + i, peek8(x + i));
+            poke8(z + DH_PK + 1 + fb + i, peek8(y + i));
+            i := i + 1;
+        }
+        return true;
+    }
+    if (grp != TkGrpX25519()) { return false; }
+    var seed: int64 := pHScr(z) + 1008;
+    if (RandBytesExact(seed, 32) != 32) { return false; }
+    X25519KeyGen(seed, z + DH_PK, z + DH_SK);
+    return true;
+}
+
+// Gemeinsames Geheimnis nach DH_SHARED. Der Punkt der Gegenseite wird
+// GEPRUEFT, nicht geglaubt: ein Punkt ausserhalb der Kurve ist ein
+// Angriffsversuch (Invalid-Curve), kein Formatfehler, und EcdhSharedSecret
+// darauf anzuwenden gaebe ein Geheimnis, das der Angreifer kennt.
+fn dhGruppenGeheimnis(z: int64): bool {
+    var grp: int64 := peek64(z + DH_GRUPPE);
+    var kurve: int64 := TkGruppenKurve(grp);
+    if (kurve >= 0) {
+        if ((peek8(z + DH_PEERPK) & 0xFF) != 4) { return false; }
+        var fb: int64 := EcFieldBytes(kurve);
+        var px: int64 := z + DH_PEERPK + 1;
+        var py: int64 := z + DH_PEERPK + 1 + fb;
+        if (!EcValidatePublicKey(kurve, px, py)) { return false; }
+        return EcdhSharedSecret(kurve, z + DH_SK, px, py, z + DH_SHARED);
+    }
+    if (grp != TkGrpX25519()) { return false; }
+    X25519SharedSecret(z + DH_SK, z + DH_PEERPK, z + DH_SHARED);
+    return true;
+}
+
+// Bietet/erlaubt dieser Zustand die Gruppe?
+fn dhGruppeErlaubt(z: int64, grp: int64): bool {
+    if (TkGruppenRohLen(grp) == 0) { return false; }
+    var nur: int64 := peek64(z + DH_NURGRP);
+    if (nur != 0) { return grp == nur; }
+    return true;
+}
+
+// Nur diese eine Gruppe anbieten/zulassen; 0 setzt zurueck.
+pub fn DtlsNurGruppe(z: int64, grp: int64): bool {
+    if (z == 0) { return false; }
+    if (grp != 0 && TkGruppenRohLen(grp) == 0) { return false; }
+    poke64(z + DH_NURGRP, grp);
+    return true;
+}
+
 // ── Nachrichten bauen ────────────────────────────────────────────────────
 //
 // Die Rumpfe entstehen im Kratzbereich und gehen dann durch DtlsHsSenden --
@@ -1841,8 +1938,13 @@ fn dhChBauen(z: int64, out: int64): int64 {
     p := p + 2;
     var extStart: int64 := p;
     p := TkExtSupportedVersionsCh(out, p, false);
-    p := TkExtSupportedGroups(out, p, 1);        // nur Rang 0 = X25519
-    p := TkExtKeyShareCh(out, p, TkGrpX25519(), z + DH_PK, 32);
+    // #2690: ALLE erlaubten Gruppen nennen. Ein key_share liegt nur fuer
+    // die gewaehlte bei — mehr waere erlaubt, kostet aber einen zweiten
+    // Schluessel je Gruppe, und diese Stufe kann keinen
+    // HelloRetryRequest, also naehme der Server ohnehin nur die, fuer die
+    // ein Anteil da ist.
+    p := TkExtSupportedGroups(out, p, TkGruppenAnzahl());
+    p := TkExtKeyShareCh(out, p, peek64(z + DH_GRUPPE), z + DH_PK, dhRohLen(z));
     var sl: int64 := pHScr(z) + 640;
     poke64(sl, 0x0807);                          // ed25519
     p := TkExtSigAlgs(out, p, sl, 1);
@@ -1865,7 +1967,7 @@ fn dhShBauen(z: int64, out: int64): int64 {
     p := p + 2;
     var extStart: int64 := p;
     p := TkExtSupportedVersionsSh(out, p);
-    p := TkExtKeyShareSh(out, p, TkGrpX25519(), z + DH_PK, 32);
+    p := TkExtKeyShareSh(out, p, peek64(z + DH_GRUPPE), z + DH_PK, dhRohLen(z));
     TkW16(out, extLenPos, p - extStart);
     return p;
 }
@@ -2103,26 +2205,42 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
         if (ks < 0) { return DE_FORMAT; }
         var listLen: int64 := TkR16(ks, 0);
         if (listLen < 4) { return DE_FORMAT; }
+        // #2690: die Gruppe wird GEWAEHLT, nicht vorausgesetzt. Genommen
+        // wird die erste aus der eigenen Vorzugsreihenfolge, fuer die der
+        // Client einen Anteil mitgeschickt hat — und nur, wenn seine Laenge
+        // zur Gruppe passt (TkGruppenRohLen). Eine Laenge, die nicht passt,
+        // wird uebergangen und nicht gekappt: ein gekappter Punkt waere ein
+        // anderer Punkt.
         var gefunden: int64 := 0;
-        var q: int64 := 2;
-        while (q + 4 <= 2 + listLen) {
-            var grp: int64 := TkR16(ks, q);
-            var kl: int64 := TkR16(ks, q + 2);
-            if (grp == TkGrpX25519() && kl == 32) {
-                var k2: int64 := 0;
-                while (k2 < 32) { poke8(z + DH_PEERPK + k2, peek8(ks + q + 4 + k2)); k2 := k2 + 1; }
-                gefunden := 1;
+        var rangG: int64 := 0;
+        while (rangG < TkGruppenAnzahl() && gefunden == 0) {
+            var kandG: int64 := TkGruppeNachRang(rangG);
+            if (dhGruppeErlaubt(z, kandG)) {
+                var soll: int64 := TkGruppenRohLen(kandG);
+                var q: int64 := 2;
+                while (q + 4 <= 2 + listLen && gefunden == 0) {
+                    var grp: int64 := TkR16(ks, q);
+                    var kl: int64 := TkR16(ks, q + 2);
+                    if (grp == kandG && kl == soll) {
+                        var k2: int64 := 0;
+                        while (k2 < kl) {
+                            poke8(z + DH_PEERPK + k2, peek8(ks + q + 4 + k2));
+                            k2 := k2 + 1;
+                        }
+                        poke64(z + DH_GRUPPE, kandG);
+                        gefunden := 1;
+                    }
+                    q := q + 4 + kl;
+                }
             }
-            q := q + 4 + kl;
+            rangG := rangG + 1;
         }
         if (gefunden == 0) { return DE_FORMAT; }
 
-        // Eigenes Paar, eigener Zufall.
-        var seed: int64 := pHScr(z) + 1008;
-        if (RandBytesExact(seed, 32) != 32) { return DE_SCHLUESSEL; }
-        X25519KeyGen(seed, z + DH_PK, z + DH_SK);
+        // Eigenes Paar in DIESER Gruppe, eigener Zufall.
+        if (!dhGruppenPaar(z)) { return DE_SCHLUESSEL; }
         if (RandBytesExact(z + DH_RANDOM, 32) != 32) { return DE_SCHLUESSEL; }
-        X25519SharedSecret(z + DH_SK, z + DH_PEERPK, z + DH_SHARED);
+        if (!dhGruppenGeheimnis(z)) { return DE_SCHLUESSEL; }
 
         dhHashInit(z);
         dhHashNachricht(z, DH_CH, rumpf, len);
@@ -2204,11 +2322,17 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
 
         var ks2: int64 := TkExtSuchen(rumpf, TkRahmenExtPos(rh), TkRahmenExtLen(rh), 51, el);
         if (ks2 < 0) { return DE_FORMAT; }
-        if (TkR16(ks2, 0) != TkGrpX25519()) { return DE_FORMAT; }
-        if (TkR16(ks2, 2) != 32) { return DE_FORMAT; }
+        // #2690: der Server MUSS die Gruppe nennen, fuer die wir einen
+        // Anteil geschickt haben — fuer eine andere haetten wir keinen
+        // privaten Schluessel, und diese Stufe kann keinen
+        // HelloRetryRequest. Darum wird abgewiesen statt neu zu rechnen.
+        var shGrp: int64 := TkR16(ks2, 0);
+        if (shGrp != peek64(z + DH_GRUPPE)) { return DE_FORMAT; }
+        var sollG: int64 := TkGruppenRohLen(shGrp);
+        if (TkR16(ks2, 2) != sollG) { return DE_FORMAT; }
         var k3: int64 := 0;
-        while (k3 < 32) { poke8(z + DH_PEERPK + k3, peek8(ks2 + 4 + k3)); k3 := k3 + 1; }
-        X25519SharedSecret(z + DH_SK, z + DH_PEERPK, z + DH_SHARED);
+        while (k3 < sollG) { poke8(z + DH_PEERPK + k3, peek8(ks2 + 4 + k3)); k3 := k3 + 1; }
+        if (!dhGruppenGeheimnis(z)) { return DE_SCHLUESSEL; }
 
         dhHashNachricht(z, DH_SH, rumpf, len);
         if (!dhPlanHandschlag(z)) { return DE_SCHLUESSEL; }
@@ -2338,9 +2462,18 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
 pub fn DtlsSchritt(z: int64, out: int64, outCap: int64, mtu: int64,
                    jetztMs: int64): int64 {
     if (peek64(z + DH_ZUSTAND) == DZ_START && peek64(z + DH_ROLLE) == 2) {
-        var seed: int64 := pHScr(z) + 1008;
-        if (RandBytesExact(seed, 32) != 32) { return DE_SCHLUESSEL; }
-        X25519KeyGen(seed, z + DH_PK, z + DH_SK);
+        // #2690: der Client waehlt seine Gruppe VOR dem Paar — die erste
+        // erlaubte aus der Vorzugsreihenfolge. Fuer genau die geht ein
+        // key_share hinaus, und nur die akzeptiert er im ServerHello.
+        var rgC: int64 := 0;
+        var grpC: int64 := 0;
+        while (rgC < TkGruppenAnzahl() && grpC == 0) {
+            if (dhGruppeErlaubt(z, TkGruppeNachRang(rgC))) { grpC := TkGruppeNachRang(rgC); }
+            rgC := rgC + 1;
+        }
+        if (grpC == 0) { return DE_UNTERSTUETZT; }
+        poke64(z + DH_GRUPPE, grpC);
+        if (!dhGruppenPaar(z)) { return DE_SCHLUESSEL; }
         if (RandBytesExact(z + DH_RANDOM, 32) != 32) { return DE_SCHLUESSEL; }
         // session_id: 32 Byte, wie es die Kompatibilitaetsregel will
         // (Anhang D.4 in RFC 8446 -- DTLS erbt sie).

@@ -321,6 +321,68 @@ fn main(): int64 {
   Print("unbekannte-suite-abgelehnt ");
   PrintInt(DtlsNurSuite(peek64(svp), 0x1399) == false); PrintLn("");
 
+  // ── Fall 7 (#2690 Teil 2): jede Gruppe einzeln ──────────────────────────
+  //
+  // Gemessen wird die AUSGEHANDELTE Gruppe und die Laenge des Geheimnisses,
+  // nicht nur "fertig": bei P-384 ist das gemeinsame Geheimnis 48 Byte, und
+  // eine Fassung, die ueberall 32 annimmt, kaeme mit X25519 durch und erst
+  // hier nicht. Dass der Handschlag ueberhaupt zustande kommt, ist dabei
+  // schon der Nachweis fuer die Punktpruefung und die Laengenrechnung —
+  // ein falscher Punkt oder ein gekapptes Geheimnis ergibt ein falsches
+  // Finished.
+  var gruppen: int64 := alloc(32);
+  poke64(gruppen, 0x001d);        // X25519
+  poke64(gruppen + 8, 0x0017);    // secp256r1
+  poke64(gruppen + 16, 0x0018);   // secp384r1
+  var gi: int64 := 0;
+  while (gi < 3) {
+    var gw: int64 := peek64(gruppen + gi * 8);
+    if (!aufbauen(cfgS, cfgC, svp, clp)) { PrintLn("AUFBAUFEHLER"); return 1; }
+    DtlsNurGruppe(peek64(svp), gw);
+    DtlsNurGruppe(peek64(clp), gw);
+    poke64(whp, 0);
+    Print("gruppe "); PrintInt(gw);
+    Print(" rc "); PrintInt(fahren(peek64(svp), peek64(clp), 0, 0, 0, whp));
+    Print(" fertig "); PrintInt(DtlsFertig(peek64(svp)) + DtlsFertig(peek64(clp)));
+    Print(" ausgehandelt ");
+    PrintInt(DtlsGruppe(peek64(svp)) == gw && DtlsGruppe(peek64(clp)) == gw);
+    Print(" geheimnis-gleich ");
+    var ga: int64 := DtlsAnwendungsgeheimnis(peek64(svp), true, g1, 64);
+    var gb: int64 := DtlsAnwendungsgeheimnis(peek64(clp), false, g2, 64);
+    PrintInt(ga > 0 && gb == ga && gleich(g1, g2, ga));
+    PrintLn("");
+    gi := gi + 1;
+  }
+
+  // Gegenprobe: keine gemeinsame Gruppe -> der Handschlag scheitert, statt
+  // auf X25519 zurueckzufallen.
+  if (!aufbauen(cfgS, cfgC, svp, clp)) { PrintLn("AUFBAUFEHLER"); return 1; }
+  DtlsNurGruppe(peek64(svp), 0x0018);
+  DtlsNurGruppe(peek64(clp), 0x001d);
+  poke64(whp, 0);
+  Print("keine-gemeinsame-gruppe-scheitert ");
+  PrintInt(fahren(peek64(svp), peek64(clp), 0, 0, 0, whp) != 0);
+  Print(" nicht-fertig ");
+  PrintInt(DtlsFertig(peek64(svp)) + DtlsFertig(peek64(clp)));
+  PrintLn("");
+  Print("unbekannte-gruppe-abgelehnt ");
+  PrintInt(DtlsNurGruppe(peek64(svp), 0x0099) == false); PrintLn("");
+
+  // Und die Kombination: P-384 mit AES-256-GCM-SHA384. Zwei Laengen, die
+  // beide nicht 32 sind — wer eine davon fest annimmt, scheitert hier.
+  if (!aufbauen(cfgS, cfgC, svp, clp)) { PrintLn("AUFBAUFEHLER"); return 1; }
+  DtlsNurGruppe(peek64(svp), 0x0018);
+  DtlsNurGruppe(peek64(clp), 0x0018);
+  DtlsNurSuite(peek64(svp), DtlsSuiteAes256Gcm());
+  DtlsNurSuite(peek64(clp), DtlsSuiteAes256Gcm());
+  poke64(whp, 0);
+  Print("p384-mit-aes256 ");
+  PrintInt(fahren(peek64(svp), peek64(clp), 0, 0, 0, whp));
+  Print(" fertig "); PrintInt(DtlsFertig(peek64(svp)) + DtlsFertig(peek64(clp)));
+  Print(" geheimnislaenge ");
+  PrintInt(DtlsAnwendungsgeheimnis(peek64(svp), true, g1, 64));
+  PrintLn("");
+
   // ── Fall 5 (#2691): ein ACK streicht genau die bestaetigten Nachrichten ──
   //
   // Geprueft wird der WEG, nicht das Ergebnis: dass nach einem ACK ueber EINE
@@ -474,6 +536,18 @@ grep -q '^suite 4867 rc 0 fertig 2 ausgehandelt 1 geheimnis-gleich 1$' "$TMP/aus
   && ok "ChaCha20-Poly1305 (4867)" || bad "ChaCha20-Poly1305 (4867)" "$(grep -m1 '^suite 4867' "$TMP/aus.txt")"
 zeile keine-gemeinsame-suite-scheitert "1 nicht-fertig 0"
 zeile unbekannte-suite-abgelehnt 1
+
+# ── #2690 Teil 2: Gruppen ───────────────────────────────────────────────────
+for g in 29 23 24; do
+  if grep -q "^gruppe $g rc 0 fertig 2 ausgehandelt 1 geheimnis-gleich 1$" "$TMP/aus.txt"; then
+    ok "Gruppe $g traegt"
+  else
+    bad "Gruppe $g traegt" "$(grep -m1 "^gruppe $g " "$TMP/aus.txt")"
+  fi
+done
+zeile keine-gemeinsame-gruppe-scheitert "1 nicht-fertig 0"
+zeile unbekannte-gruppe-abgelehnt 1
+zeile p384-mit-aes256 "0 fertig 2 geheimnislaenge 48"
 
 zeile ack-flug-nachrichten-positiv 1
 zeile ack-fremde-nummer 0
