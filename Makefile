@@ -350,6 +350,8 @@ test: lyxc
 	@bash tests/lyxos_syscall_ist_test.sh
 	@echo "--- #2121: wasm32-Ziel, Differenztest gegen x86-64 unter Node ---"
 	@bash tests/wasm32_2121_test.sh
+	@echo "--- #2121: Abnahme des Melders -- Vektordateien unter Node/Chrome/Firefox, Konstantzeit ---"
+	@bash tests/wasm32_vektoren_2121_test.sh
 	@bash tests/lyxos_alloc_groesse_test.sh
 	@bash tests/asm_listing_datei_test.sh
 	@bash tests/feld_endian_test.sh

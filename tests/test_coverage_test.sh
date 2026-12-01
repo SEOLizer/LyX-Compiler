@@ -40,6 +40,14 @@ is_exempt() {
     run_snapshot_tests.sh)   return 0 ;;  # Runner fuer tests/snapshot/
     run_external_compile.sh) return 0 ;;  # Runner der externen Suite
     test_coverage_test.sh)   return 0 ;;  # dieses Skript
+    wasm/vektorprobe.lyx)    return 0 ;;  # #2121: das wasm-PRUEFMODUL der
+                                          # Vektorabnahme, kein Test. Es traegt
+                                          # nur exportierte Funktionen fuer den
+                                          # Wirt; allein ausgefuehrt hat sein
+                                          # main nichts zu melden. Uebersetzt
+                                          # und ausgefuehrt wird es von
+                                          # tests/wasm32_vektoren_2121_test.sh,
+                                          # das im test-Ziel haengt.
     data/ns/eins.lyx)        return 0 ;;  # #1262: Pruefdaten, kein Test. Zwei
     data/ns/zwei.lyx)        return 0 ;;  # Units mit gleichnamigen Funktionen,
                                           # die import_namensraum_test.sh
