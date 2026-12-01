@@ -91,6 +91,7 @@ import std.fs;
 import std.crypto.der;
 import std.crypto.x509;
 import std.crypto.ed25519;
+import std.crypto.hkdf;
 import std.net.dtls13;
 import std.net.tls_kern;
 import std.net.tls_config;
@@ -193,6 +194,46 @@ fn aufbauen(cfgS: int64, cfgC: int64, svOut: int64, clOut: int64): bool {
   poke64(svOut, sv);
   poke64(clOut, cl);
   return true;
+}
+
+// ── #2689: der Label-Praefix ───────────────────────────────────────────────
+//
+// DTLS 1.3 setzt vor jedes HKDF-Label "dtls13", TLS 1.3 dagegen "tls13 "
+// (RFC 9147 §5.9). Beide sind SECHS Byte -- die Verwechslung aendert kein
+// Laengenfeld, nur jedes abgeleitete Geheimnis, und zwar auf beiden Seiten
+// gleich. Darum war jeder Test dieser Suite gruen, waehrend keine fremde
+// Gegenstelle den Handschlag verstand (#2689).
+//
+// Diese Funktion rechnet das Verkehrsgeheimnis aus gemeinsamem Geheimnis und
+// Transkript NEU -- mit dem Praefix als LITERAL hier in der Testquelle, nicht
+// aus der Unit. Fiele dtls13.lyx auf "tls13 " zurueck, stimmte das Ergebnis
+// nicht mehr.
+fn praefixNachrechnen(z: int64, praefix: int64, out: int64): int64 {
+  var hlP: int64 := DtlsSuiteHashLen(DtlsSuite(z));
+  var shared: int64 := alloc(64);
+  var th: int64 := alloc(64);
+  var leer: int64 := alloc(64);
+  var early: int64 := alloc(64);
+  var derived: int64 := alloc(64);
+  var hsec: int64 := alloc(64);
+  var nullP: int64 := alloc(64);
+  var i: int64 := 0;
+  while (i < 64) { poke8(nullP + i, 0); i := i + 1; }
+  var sl: int64 := DtlsGemeinsamesGeheimnis(z, shared, 64);
+  if (sl <= 0) { return 0; }
+  if (DtlsTranskriptSchnappschuss(z, th, 64) <= 0) { return 0; }
+  TkHashLeer(hlP, leer);
+  HkdfExtract(hlP, 0, 0, nullP, hlP, early);
+  if (!HkdfExpandLabelP(hlP, early, hlP, praefix, 6,
+                        "derived"c as int64, 7, leer, hlP, derived, hlP)) {
+    return 0;
+  }
+  HkdfExtract(hlP, derived, hlP, shared, sl, hsec);
+  if (!HkdfExpandLabelP(hlP, hsec, hlP, praefix, 6,
+                        "s hs traffic"c as int64, 12, th, hlP, out, hlP)) {
+    return 0;
+  }
+  return hlP;
 }
 
 fn main(): int64 {
@@ -551,6 +592,40 @@ fn main(): int64 {
   poke8(ack5, 0); poke8(ack5 + 1, 15);          // 15 ist kein Vielfaches von 16
   Print("ack-schiefe-laenge-abgewiesen "); PrintInt(DtlsAckLesen(sv5, ack5, 18) < 0); PrintLn("");
   Print("ack-zu-kurz-abgewiesen "); PrintInt(DtlsAckLesen(sv5, ack5, 1) < 0); PrintLn("");
+
+  // ── Fall 10 (#2689): der Label-Praefix ist "dtls13" ──────────────────
+  //
+  // Zwei Hashlaengen, weil der Praefix in BEIDEN Plaenen sitzt und eine
+  // Unit, die 32 fest annimmt, hier auffaellt.
+  var pr10: int64 := alloc(64);
+  var prD: int64 := alloc(64);
+  var prT: int64 := alloc(64);
+  var rang10: int64 := 0;
+  while (rang10 < 2) {
+    if (!aufbauen(cfgS, cfgC, svp, clp)) { PrintLn("AUFBAUFEHLER"); return 1; }
+    var su10: int64 := DtlsSuiteAes128Gcm();
+    if (rang10 == 1) { su10 := DtlsSuiteAes256Gcm(); }
+    DtlsNurSuite(peek64(svp), su10);
+    DtlsNurSuite(peek64(clp), su10);
+    poke64(whp, 0);
+    var rc10: int64 := fahren(peek64(svp), peek64(clp), 0, 0, 0, whp);
+    var cl10: int64 := peek64(clp);
+    var hl10: int64 := DtlsSuiteHashLen(DtlsSuite(cl10));
+    var hat10: int64 := DtlsHandschlaggeheimnis(cl10, false, pr10, 64);
+    var nd10: int64 := praefixNachrechnen(cl10, "dtls13"c as int64, prD);
+    var nt10: int64 := praefixNachrechnen(cl10, "tls13 "c as int64, prT);
+    Print("praefix hashlen "); PrintInt(hl10);
+    Print(" rc "); PrintInt(rc10);
+    Print(" geheimnis "); PrintInt(hat10 == hl10);
+    Print(" nachgerechnet "); PrintInt(nd10 == hl10);
+    Print(" ist-dtls13 "); PrintInt(gleich(pr10, prD, hl10));
+    // GEGENPROBE: mit dem TLS-Praefix kommt etwas ANDERES heraus. Ohne sie
+    // waere die Zeile auch von einer Unit erfuellt, die beide Praefixe
+    // gleich behandelt -- und genau das WAR der Defekt.
+    Print(" nicht-tls13 "); PrintInt(gleich(pr10, prT, hl10) == 0);
+    PrintLn("");
+    rang10 := rang10 + 1;
+  }
   return 0;
 }
 LYXEOF
@@ -646,6 +721,17 @@ zeile ack-alle-offen 0
 zeile ack-alle-bestaetigt 1
 zeile ack-schiefe-laenge-abgewiesen 1
 zeile ack-zu-kurz-abgewiesen 1
+
+# ── #2689: Label-Praefix "dtls13" ───────────────────────────────────────────
+# Zwei Zeilen, je eine Hashlaenge. "ist-dtls13 1" belegt die Ableitung,
+# "nicht-tls13 1" ist die Gegenprobe: ohne sie waere die Zeile auch von einer
+# Unit erfuellt, die beide Praefixe gleich behandelt.
+zeile_roh praefix "praefix hashlen 32 rc 0 geheimnis 1 nachgerechnet 1 ist-dtls13 1 nicht-tls13 1"
+[ "$(grep -c '^praefix ' "$TMP/aus.txt")" = 2 ] \
+  && ok "beide Hashlaengen gemessen" || bad "beide Hashlaengen gemessen"
+grep -q '^praefix hashlen 48 rc 0 geheimnis 1 nachgerechnet 1 ist-dtls13 1 nicht-tls13 1$' \
+  "$TMP/aus.txt" && ok "Praefix bei SHA-384" \
+  || bad "Praefix bei SHA-384" "$(grep -m1 '^praefix hashlen 48' "$TMP/aus.txt")"
 
 echo "--- $P PASS, $F FAIL"
 [ "$F" -eq 0 ] || exit 1

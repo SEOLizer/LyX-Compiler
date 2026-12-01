@@ -123,7 +123,14 @@ pub fn TkTicketMax(): int64     { return 128; }  // 14 + 16 + 64 + 16 = 110
 // Ein Ticket siegeln. `scr` braucht mindestens 80 Byte (16 + hl).
 // Rueckgabe: Laenge in `out`, oder 0 — und 0 heisst immer "kein Ticket",
 // nie "halbes Ticket".
+// Der PRAEFIX gilt nur fuer die PSK-Ableitung im Rumpf, nicht fuer das
+// Siegel: das Siegel ist unser Format und protokollfrei, der PSK dagegen
+// eine Protokollrechnung, die die GEGENSEITE nachbildet (RFC 9147 §5.9 fuer
+// DTLS, RFC 8446 §4.6.1 fuer TLS). Wer hier den falschen nimmt, siegelt
+// einen PSK, den der eigene Client nicht trifft -- der Binder scheitert dann
+// als Tagfehler, also meilenweit von der Ursache entfernt.
 pub fn TkTicketSiegeln(cfg: int64, suite: int64, hashLen: int64,
+                       praefix: int64,
                        resSecret: int64, jetzt: int64,
                        tnonce: int64, tnonceLen: int64,
                        scr: int64, out: int64): int64 {
@@ -150,8 +157,9 @@ pub fn TkTicketSiegeln(cfg: int64, suite: int64, hashLen: int64,
     while (i < 4) { poke8(pt + 11 + i, (leben >> (24 - i * 8)) & 0xFF); i := i + 1; }
     poke8(pt + 15, hashLen);
     // Der ABGELEITETE PSK, nicht das res_master.
-    if (!HkdfExpandLabel(hashLen, resSecret, hashLen, "resumption"c as int64, 10,
-                         tnonce, tnonceLen, pt + 16, hashLen)) {
+    if (!HkdfExpandLabelP(hashLen, resSecret, hashLen, praefix, 6,
+                          "resumption"c as int64, 10,
+                          tnonce, tnonceLen, pt + 16, hashLen)) {
         SecureZero(pt, TkTicketRumpfFest() + hashLen);
         return 0;
     }
@@ -338,9 +346,20 @@ pub fn TkPlanEarly(hashLen: int64, psk: int64, pskLen: int64,
 // finished_key aus einem Geheimnis (§4.4.4). Dieselbe Rechnung braucht das
 // Finished und der PSK-Binder -- der Binder IST ein Finished ueber das halbe
 // ClientHello, darum EINE Funktion fuer beide.
-pub fn TkFinishedKey(hashLen: int64, secret: int64, out: int64): bool {
-    return HkdfExpandLabel(hashLen, secret, hashLen, "finished"c as int64, 8,
-                           0, 0, out, hashLen);
+// Die zwei Label-Praefixe. Sie stehen HIER und nicht an den Aufrufstellen,
+// damit es je Protokoll genau EINE Quelle gibt: "tls13 " fuer TLS 1.3
+// (RFC 8446 §7.1), "dtls13" fuer DTLS 1.3 (RFC 9147 §5.9). Beide sind sechs
+// Byte; HkdfExpandLabelP in std.crypto.hkdf erklaert, warum das gefaehrlich
+// ist und was es gekostet hat (#2689).
+pub fn TkPraefixTls(): int64 { return "tls13 "c as int64; }
+pub fn TkPraefixDtls(): int64 { return "dtls13"c as int64; }
+
+// Der PRAEFIX wird uebergeben, weil TLS "tls13 " und DTLS "dtls13" setzt
+// (RFC 9147 §5.9). TkPraefixTls()/TkPraefixDtls() liefern ihn.
+pub fn TkFinishedKey(hashLen: int64, praefix: int64, secret: int64,
+                     out: int64): bool {
+    return HkdfExpandLabelP(hashLen, secret, hashLen, praefix, 6,
+                            "finished"c as int64, 8, 0, 0, out, hashLen);
 }
 
 // binder_key = Derive-Secret(early_secret, "res binder", "") (§7.1), danach
@@ -357,17 +376,18 @@ pub fn TkFinishedKey(hashLen: int64, secret: int64, out: int64): bool {
 // beim ClientHello steht die Suite noch nicht fest (§4.2.11.2). Genau das
 // hat beim Bauen von #2577 einen Panic aus HKDF gegeben ("unbekannte
 // Digestlaenge") -- also laut gescheitert statt still falsch gerechnet.
-pub fn TkBinderKey(hashLen: int64, psk: int64, pskLen: int64,
+pub fn TkBinderKey(hashLen: int64, praefix: int64, psk: int64, pskLen: int64,
                    leer64: int64, early64: int64, bk64: int64,
                    out: int64): bool {
     TkHashLeer(hashLen, leer64);
     TkPlanEarly(hashLen, psk, pskLen, bk64, early64);   // bk64 zuerst als Null64
-    if (!HkdfExpandLabel(hashLen, early64, hashLen, "res binder"c as int64, 10,
-                         leer64, hashLen, bk64, hashLen)) {
+    if (!HkdfExpandLabelP(hashLen, early64, hashLen, praefix, 6,
+                          "res binder"c as int64, 10,
+                          leer64, hashLen, bk64, hashLen)) {
         SecureZero(early64, 64);
         return false;
     }
-    var ok: bool := TkFinishedKey(hashLen, bk64, out);
+    var ok: bool := TkFinishedKey(hashLen, praefix, bk64, out);
     SecureZero(early64, 64);
     SecureZero(bk64, 64);
     return ok;
@@ -884,10 +904,11 @@ pub fn TkSignaturInhalt(serverRolle: bool, transkript: int64, hashLen: int64,
 // `fk64` sind 64 Byte Kratzspeicher des Aufrufers fuer den finished_key; er
 // wird vor der Rueckkehr geloescht. Ein eigener Platz und keine
 // Grundadresse: ein Bereich gehoert genau einer Rolle.
-pub fn TkFinishedWert(hashLen: int64, secret: int64, transkript: int64,
-                      fk64: int64, out: int64): bool {
-    if (!HkdfExpandLabel(hashLen, secret, hashLen, "finished"c as int64, 8,
-                         0, 0, fk64, hashLen)) {
+pub fn TkFinishedWert(hashLen: int64, praefix: int64, secret: int64,
+                      transkript: int64, fk64: int64, out: int64): bool {
+    // Praefix: "tls13 " oder "dtls13" (RFC 9147 §5.9) -- siehe TkFinishedKey.
+    if (!HkdfExpandLabelP(hashLen, secret, hashLen, praefix, 6,
+                          "finished"c as int64, 8, 0, 0, fk64, hashLen)) {
         return false;
     }
     HmacHash(hashLen, fk64, hashLen, transkript, hashLen, out);
