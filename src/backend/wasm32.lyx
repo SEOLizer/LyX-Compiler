@@ -1,0 +1,1909 @@
+// src/backend/wasm32.lyx — #2121: WebAssembly-Ziel (wasm32), freistehend.
+//
+// WOZU. lyx-nexuschat setzt die Kryptografie in Lyx um (ADR-0001) und will
+// denselben, bereits geprueften Code im Browser ausfuehren statt eine ZWEITE
+// Umsetzung in JavaScript zu pflegen. Dieses Backend erzeugt aus demselben IR,
+// das arm64, riscv und lyxos gehen, ein `.wasm`-Modul.
+//
+// WAS DAS ERZEUGNIS IST. Ein Modul nach WebAssembly 1.0 (MVP) plus zwei
+// Erweiterungen, die jede heutige Laufzeit traegt (Node >= 16, Chrome, Firefox):
+// `i64.extend*_s` wird NICHT benutzt, wohl aber `i64.trunc_sat_f64_s`
+// (0xFC 0x06, non-trapping float-to-int). Es gibt KEIN WASI: nur linearer
+// Speicher, Exporte und zwei Importe (siehe unten). Damit erfuellt es Punkt 5
+// des Wunschs aus #2121.
+//
+// IMPORTE (das ganze Wirtsgespraech):
+//   env.write(fd: i32, ptr: i32, len: i32)        — Print*/EPrint*
+//   env.random(ptr: i32, len: i32) -> i32         — sys_getrandom; im Browser
+//                                                   crypto.getRandomValues
+// Mehr braucht ein Modul nicht. Wer `env.write` nicht stellen will, bekommt
+// einen Instanziierungsfehler — besser als ein Modul, das still nichts ausgibt.
+//
+// EXPORTE: `memory` und JEDE Funktion des Moduls unter ihrem Lyx-Namen.
+// Alle Funktionen haben die Signatur (i64 x paramCount) -> i64, auch die ohne
+// Rueckgabewert; der Aufrufer liest den Wert dann einfach nicht. Punkt 1 des
+// Wunschs (int64 -> i64) ist damit woertlich erfuellt.
+//
+// DATENMODELL. wasm32 bezieht sich auf die ADRESSBREITE des linearen
+// Speichers, nicht auf die Wortbreite der Sprache: ZielWortBytes bleibt 8,
+// jeder IR-Slot ist 8 Byte, jede Rechnung laeuft auf `i64.*`. Ein Zeiger ist
+// ein i64, dessen untere 32 Bit die Adresse sind (`i32.wrap_i64` am Zugriff).
+// Das ist bewusst NICHT das ILP32-Modell der 32-Bit-Linux-Ziele (#2552): dort
+// braucht int64 ein Registerpaar, hier gibt es i64 in der Hardware. Folge:
+// dasselbe Struktur-Layout wie auf x86-64, dieselben Feldversaetze, und
+// Krypto-Code, der 64-Bit-Woerter mischt, rechnet bitgleich.
+//
+// SPEICHERKARTE (linearer Speicher, Seiten von 64 KiB):
+//   0      .. 255   unbenutzt (Nullzeiger faengt sich nicht von selbst, aber
+//                   ein Schreibzugriff dorthin faellt im Test auf)
+//   256    .. 511   Kratzbereich des Backends (Dezimalumwandlung)
+//   512    .. 519   Zustand des Pseudozufallsgenerators (Random/RandomSeed)
+//   1024   ..       Daten: erst die globalen Variablen (8 Byte je Stueck,
+//                   mit ihren Anfangswerten), dann die Zeichenkettenliterale
+//   danach          Kellerbereich (WASM_STACK_BYTES), waechst nach UNTEN
+//   danach          Haufen, waechst nach OBEN (Bump), `memory.grow` holt Seiten
+//
+// Die drei Grenzen stehen in wasm-GLOBALEN, nicht als Direktwerte im Code:
+// ihre Werte stehen erst fest, wenn der ganze Code erzeugt ist (die Zahl der
+// Zeichenketten ergibt sich beim Erzeugen), die Globalen-Sektion wird aber
+// DANACH geschrieben. Ein Direktwert haette hier eine Reihenfolge verlangt,
+// die es nicht gibt.
+//
+// KELLER. Wasm-Locals haben keine Adresse, `@x` (IRO_LOAD_LOCAL_ADDR) braucht
+// aber eine. Deshalb liegen ALLE IR-Slots im linearen Speicher, in einem
+// Rahmen genau wie bei arm64/xtensa: slot(i) = [fp + i*8]. Die Wasm-Locals
+// halten nur fp und den Blockzaehler. Das kostet Ladebefehle, macht aber
+// `@x`, `&feld` und die Parameteruebergabe mit EINER Regel richtig statt mit
+// einer Ausnahme je Fall. `_physSlot`/`_rahmenSlots` sind woertlich dieselbe
+// Rechnung wie in src/backend/arm64/emit_arm64.lyx (#2270) — die beiden
+// muessen uebereinstimmen.
+//
+// STEUERFLUSS. Wasm hat keinen Sprung an eine beliebige Stelle; das IR hat
+// genau das (IRO_JMP/IRO_LABEL auf Marken). Statt eines Relooper-Verfahrens,
+// dessen Richtigkeit schwer zu belegen ist, steht hier der VERTEILER:
+//
+//     block $ende
+//      loop $oben
+//       block $default
+//        block $B(n) ... block $B(0)
+//          local.get $pc ; br_table 0 1 ... n  (default = n+1)
+//        end                 <- Ziel von br 0: Grundblock 0
+//        CODE 0
+//       end                  <- Ziel von br 1: Grundblock 1
+//        CODE 1 ...
+//       CODE n ; br $ende
+//       end                  <- default: pc ausserhalb
+//       unreachable          -- faellt NICHT still durch
+//      end
+//     end
+//
+// Ein Sprung auf Marke L setzt `pc` auf ihren Grundblock und springt nach
+// $oben; das Durchfallen von einem Grundblock in den naechsten entsteht von
+// selbst, weil CODE i unmittelbar vor dem `end` von B(i+1) steht. Der
+// default-Zweig ist `unreachable`, kein plausibler Sprung: ein pc, den es
+// nicht gibt, ist ein Compilerfehler und soll laut sein.
+//
+// WAS DIESES BACKEND NICHT KANN, und zwar LAUT (exit 1, mit Opcode bzw.
+// Builtin-Nummer in der Meldung): Dateien, Sockel, Prozesse, Signale, alles
+// aus dem Syscall-Bereich — ein Browsermodul hat davon nichts. Dazu SIMD,
+// Maps/Sets, Ausnahmen (PUSH_HANDLER/THROW), Profiling, CALL_EXTERN (FFI),
+// indirekte Aufrufe und Gleitkomma-TEXT (PrintFloat/FloatToStr). Die Grenze
+// ist benannt, nicht verschwiegen; Folgeausbau siehe #2121.
+//
+// ------------------------------------------------------------------------
+// Konstanten des Formats
+// ------------------------------------------------------------------------
+
+import src.emit_write;
+import src.std.alloc;
+
+// Werttypen
+con WT_I32: int64 := 0x7F;
+con WT_I64: int64 := 0x7E;
+con WT_F64: int64 := 0x7C;
+
+// Speicherkarte
+con WASM_SCRATCH:     int64 := 256;    // 256 Byte Kratzbereich
+con WASM_RNDSTATE:    int64 := 512;    // 8 Byte Zustand xorshift64
+con WASM_NL:          int64 := 240;    // ein Byte 0x0A fuer die Umbruch-IDs
+con WASM_DATA_BASE:   int64 := 1024;
+con WASM_STACK_BYTES: int64 := 1048576; // 1 MiB Keller
+con WASM_PAGE:        int64 := 65536;
+
+// Wasm-Funktionsnummern: erst die drei Importe, dann die Helfer, dann das IR.
+con WF_WRITE:    int64 := 0;   // import env.write(fd, ptr, len)
+con WF_RANDOM:   int64 := 1;   // import env.random(ptr, len) -> i32
+con WF_EXIT:     int64 := 2;   // import env.exit(code)
+con WF_ALLOC:    int64 := 3;   // (groesse) -> Zeiger (Bump auf dem Haufen)
+con WF_STRLEN:   int64 := 4;
+con WF_UMULHI:   int64 := 5;
+con WF_MULHI:    int64 := 6;
+con WF_PUTS:     int64 := 7;   // (fd, ptr, len); len < 0 = bis zum Nullbyte
+con WF_INTSTR:   int64 := 8;   // (wert) -> Zeiger auf Dezimaltext
+con WF_PRINTINT: int64 := 9;   // (fd, wert)
+con WF_MEMCPY:   int64 := 10;
+con WF_MEMSET:   int64 := 11;
+con WF_STRCOPY:  int64 := 12;
+con WF_STRCONCAT:int64 := 13;
+con WF_STRSUB:   int64 := 14;  // (s, start, len)
+con WF_RANDOM64: int64 := 15;  // xorshift64, Zustand bei WASM_RNDSTATE
+con WF_BSWAP:    int64 := 16;  // bswap64 -- wasm hat keinen Bytetausch-Befehl
+con WASM_HELFER_ANZ: int64 := 14;  // WF_ALLOC .. WF_BSWAP
+con WASM_FUNC_BASE: int64 := 17;   // erste IR-Funktion
+
+// wasm-Globale
+con WG_SP:       int64 := 0;   // Kellerzeiger, waechst nach unten (mut i32)
+con WG_HEAP:     int64 := 1;   // Bump-Zeiger des Haufens (mut i32)
+con WG_STACKLOW: int64 := 2;   // untere Kellergrenze (fest)
+con WG_GLOBBASE: int64 := 3;   // Anfang der Modulvariablen (fest)
+con WG_STRBASE:  int64 := 4;   // Anfang der Zeichenkettenliterale (fest)
+con WASM_GLOB_ANZ: int64 := 5;
+
+pub type EmitWasm32 = class {
+  ir:        int64;
+
+  // Modulpuffer
+  out:       int64;
+  outCap:    int64;
+  outLen:    int64;
+
+  // Sektionspuffer (Inhalt EINER Sektion)
+  sec:       int64;
+  secCap:    int64;
+  secLen:    int64;
+
+  // Rumpfpuffer (Code EINER Funktion)
+  cb:        int64;
+  cbCap:     int64;
+  cbLen:     int64;
+
+  // Alle Rumpfbytes hintereinander, dazu je Funktion Versatz und Laenge
+  bodies:    int64;
+  bodiesCap: int64;
+  bodiesLen: int64;
+  bodyIdx:   int64;   // 2 * funcCount Woerter: Versatz, Laenge
+
+  // Zeichenkettenliterale: Bytes und je Literal der Versatz im Datenblock
+  strDat:    int64;
+  strDatCap: int64;
+  strDatLen: int64;
+
+  // Grundbloecke der aktuellen Funktion
+  blkOfInstr: int64;   // je Befehl der Grundblock
+  lblBlk:     int64;   // je Marke der Grundblock
+  lblCap:     int64;
+  blkCount:   int64;
+
+  slotRecCur: int64;   // #2270
+  frameBytes: int64;
+  paramCount: int64;
+  fpLocal:    int64;
+  pcLocal:    int64;
+  maxArity:   int64;
+  globBase:   int64;
+  strBase:    int64;
+  curOp:      int64;   // nur fuer Meldungen: welcher Befehl gerade entsteht
+  curIdx:     int64;
+
+  // ------------------------------------------------------------------------
+  // Puffer
+  // ------------------------------------------------------------------------
+
+  fn oB(b: int64) {
+    if self.outLen + 1 > self.outCap {
+      var nc: int64 := self.outCap * 2;
+      var nb: int64 := alloc(nc);
+      memcpy(nb, self.out, self.outLen);
+      self.out := nb;
+      self.outCap := nc;
+    }
+    poke8(self.out + self.outLen, b & 0xFF);
+    self.outLen := self.outLen + 1;
+  }
+
+  fn sB(b: int64) {
+    if self.secLen + 1 > self.secCap {
+      var nc: int64 := self.secCap * 2;
+      var nb: int64 := alloc(nc);
+      memcpy(nb, self.sec, self.secLen);
+      self.sec := nb;
+      self.secCap := nc;
+    }
+    poke8(self.sec + self.secLen, b & 0xFF);
+    self.secLen := self.secLen + 1;
+  }
+
+  fn cB(b: int64) {
+    if self.cbLen + 1 > self.cbCap {
+      var nc: int64 := self.cbCap * 2;
+      var nb: int64 := alloc(nc);
+      memcpy(nb, self.cb, self.cbLen);
+      self.cb := nb;
+      self.cbCap := nc;
+    }
+    poke8(self.cb + self.cbLen, b & 0xFF);
+    self.cbLen := self.cbLen + 1;
+  }
+
+  // LEB128, vorzeichenlos
+  fn sLeb(v: int64) {
+    var x: int64 := v;
+    var w: int64 := 1;
+    while w != 0 {
+      var byte: int64 := x & 0x7F;
+      x := (x >> 7) & 0x01FFFFFFFFFFFFFF;   // logisch, nicht arithmetisch
+      if x != 0 { self.sB(byte | 0x80); } else { self.sB(byte); w := 0; }
+    }
+  }
+
+  fn cLeb(v: int64) {
+    var x: int64 := v;
+    var w: int64 := 1;
+    while w != 0 {
+      var byte: int64 := x & 0x7F;
+      x := (x >> 7) & 0x01FFFFFFFFFFFFFF;
+      if x != 0 { self.cB(byte | 0x80); } else { self.cB(byte); w := 0; }
+    }
+  }
+
+  // LEB128, vorzeichenbehaftet (i32.const/i64.const). Abbruch erst, wenn das
+  // Vorzeichenbit des letzten Bytes den Rest richtig fortsetzt — der
+  // Standardalgorithmus; eine gekuerzte Fassung liefert fuer -1 ein falsches
+  // Byte und das Modul ist unlesbar.
+  fn cSleb(v: int64) {
+    var x: int64 := v;
+    var w: int64 := 1;
+    while w != 0 {
+      var byte: int64 := x & 0x7F;
+      x := x >> 7;                        // #2121: Lyx-`>>` IST arithmetisch
+      var vz: int64 := byte & 0x40;
+      if (x == 0 && vz == 0) || (x == -1 && vz != 0) {
+        self.cB(byte);
+        w := 0;
+      } else {
+        self.cB(byte | 0x80);
+      }
+    }
+  }
+
+  fn sSleb(v: int64) {
+    var x: int64 := v;
+    var w: int64 := 1;
+    while w != 0 {
+      var byte: int64 := x & 0x7F;
+      x := x >> 7;
+      var vz: int64 := byte & 0x40;
+      if (x == 0 && vz == 0) || (x == -1 && vz != 0) {
+        self.sB(byte);
+        w := 0;
+      } else {
+        self.sB(byte | 0x80);
+      }
+    }
+  }
+
+  fn sName(p: pchar) {
+    var n: int64 := StrLen(p);
+    self.sLeb(n);
+    var i: int64 := 0;
+    while i < n { self.sB(peek8(p as int64 + i)); i := i + 1; }
+  }
+
+  fn sNameLen(p: int64, n: int64) {
+    self.sLeb(n);
+    var i: int64 := 0;
+    while i < n { self.sB(peek8(p + i)); i := i + 1; }
+  }
+
+  // Sektion abschliessen: id, Laenge, Inhalt
+  fn sektionSchreiben(id: int64) {
+    self.oB(id);
+    // Laenge als LEB in den Ausgabepuffer
+    var x: int64 := self.secLen;
+    var w: int64 := 1;
+    while w != 0 {
+      var byte: int64 := x & 0x7F;
+      x := (x >> 7) & 0x01FFFFFFFFFFFFFF;
+      if x != 0 { self.oB(byte | 0x80); } else { self.oB(byte); w := 0; }
+    }
+    var i: int64 := 0;
+    while i < self.secLen { self.oB(peek8(self.sec + i)); i := i + 1; }
+    self.secLen := 0;
+  }
+
+  // ------------------------------------------------------------------------
+  // Befehle in den Rumpfpuffer
+  // ------------------------------------------------------------------------
+
+  fn cI32(v: int64)      { self.cB(0x41); self.cSleb(v); }
+  fn cI64(v: int64)      { self.cB(0x42); self.cSleb(v); }
+  fn cLocalGet(i: int64) { self.cB(0x20); self.cLeb(i); }
+  fn cLocalSet(i: int64) { self.cB(0x21); self.cLeb(i); }
+  fn cLocalTee(i: int64) { self.cB(0x22); self.cLeb(i); }
+  fn cGlobalGet(i: int64){ self.cB(0x23); self.cLeb(i); }
+  fn cGlobalSet(i: int64){ self.cB(0x24); self.cLeb(i); }
+  fn cCall(f: int64)     { self.cB(0x10); self.cLeb(f); }
+  fn cBr(d: int64)       { self.cB(0x0C); self.cLeb(d); }
+  fn cBrIf(d: int64)     { self.cB(0x0D); self.cLeb(d); }
+  // Speicherbefehl mit memarg. `align` ist die Zweierpotenz des Versatzes und
+  // ist ein HINWEIS, aber die Pruefung verlangt align <= natuerliche Breite.
+  // Fuer freie Zeiger (peek/poke) steht hier 0 = ein Byte: in wasm ist ein
+  // unausgerichteter Zugriff erlaubt und faellt nicht aus (anders als die
+  // Ausrichtungsfrage auf echter Hardware, #2372).
+  fn cMem(op: int64, align: int64, off: int64) {
+    self.cB(op); self.cLeb(align); self.cLeb(off);
+  }
+
+  // ------------------------------------------------------------------------
+  // IR-Zugriffe (gleiche Versaetze wie arm64/xtensa)
+  // ------------------------------------------------------------------------
+
+  fn getInstrField(absIdx: int64, off: int64): int64 {
+    var ib: int64 := peek64(self.ir + IR_MOD_OFF_INSTRBUF);
+    return peek64(ib + absIdx * IR_INSTR_SIZE + off);
+  }
+  fn getInstrOp(i: int64): int64     { return self.getInstrField(i, 0); }
+  fn getInstrDest(i: int64): int64   { return self.getInstrField(i, IR_INSTR_OFF_DEST); }
+  fn getInstrSrc1(i: int64): int64   { return self.getInstrField(i, IR_INSTR_OFF_SRC1); }
+  fn getInstrSrc2(i: int64): int64   { return self.getInstrField(i, IR_INSTR_OFF_SRC2); }
+  fn getInstrImmInt(i: int64): int64 { return self.getInstrField(i, IR_INSTR_OFF_IMMINT); }
+
+  fn getFuncCount(): int64 { return peek64(self.ir + IR_MOD_OFF_FUNCLEN); }
+  fn funcRec(fid: int64): int64 {
+    return peek64(self.ir + IR_MOD_OFF_FUNCBUF) + fid * IR_FUNC_SIZE;
+  }
+  fn getFuncNamePtr(fid: int64): int64 {
+    return peek64(self.ir + IR_MOD_OFF_STRBUF) + peek64(self.funcRec(fid) + 0);
+  }
+  fn getFuncNameLen(fid: int64): int64 { return peek64(self.funcRec(fid) + IR_FUNC_OFF_NAMELEN); }
+  fn getFuncInstrStart(fid: int64): int64 { return peek64(self.funcRec(fid) + IR_FUNC_OFF_INSTRSOFF); }
+  fn getFuncInstrCount(fid: int64): int64 { return peek64(self.funcRec(fid) + IR_FUNC_OFF_INSTRCOUNT); }
+  fn getFuncLocalCount(fid: int64): int64 { return peek64(self.funcRec(fid) + IR_FUNC_OFF_LOCALCOUNT); }
+  fn getFuncParamCount(fid: int64): int64 { return peek64(self.funcRec(fid) + IR_FUNC_OFF_PARAMCOUNT); }
+
+  // #2270: virtueller Slot -> physischer. Woertlich dieselbe Rechnung wie
+  // emit_arm64.lyx:_physSlot — die beiden muessen uebereinstimmen.
+  fn _slotRecVon(fid: int64): int64 {
+    var pc: int64 := peek64(self.ir + IR_MOD_OFF_PHYSCAP);
+    if fid < 0 || fid >= pc { return 0; }
+    return peek64(peek64(self.ir + IR_MOD_OFF_PHYSBUF) + fid * 8);
+  }
+  fn _physSlot(slot: int64): int64 {
+    var r: int64 := self.slotRecCur;
+    if r == 0 || slot < 0 { return slot; }
+    var n: int64 := peek64(r + IR_SLOT_OFF_VIRT);
+    if slot < n { return peek64(peek64(r + IR_SLOT_OFF_MAP) + slot * 8); }
+    return peek64(r + IR_SLOT_OFF_ANZ) + (slot - n);
+  }
+  fn _rahmenSlots(fid: int64): int64 {
+    var locals: int64 := self.getFuncLocalCount(fid);
+    var r: int64 := self.slotRecCur;
+    if r == 0 { return locals; }
+    var n: int64 := peek64(r + IR_SLOT_OFF_VIRT);
+    var mehr: int64 := 0;
+    if locals > n { mehr := locals - n; }
+    return peek64(r + IR_SLOT_OFF_ANZ) + mehr;
+  }
+
+  // Slotzugriff: [fp + slot*8]
+  fn slotOff(slot: int64): int64 {
+    var p: int64 := self._physSlot(slot);
+    if p < 0 {
+      EPrintStr("error: wasm32: Zugriff auf Slot "c); EPrintInt(slot);
+      EPrintStr(" bei Opcode "c); EPrintInt(self.curOp);
+      EPrintStr(" (Befehl "c); EPrintInt(self.curIdx);
+      EPrintStrLn(") -- ir_lower hat diese Quelle nicht gesetzt."c);
+      exit(1);
+    }
+    if (p + 1) * 8 > self.frameBytes {
+      EPrintStr("error: wasm32: Slot "c); EPrintInt(p);
+      EPrintStr(" liegt ausserhalb des Rahmens von "c); EPrintInt(self.frameBytes);
+      EPrintStrLn(" Byte."c);
+      exit(1);
+    }
+    return p * 8;
+  }
+  // Versatz einer Modulvariablen im Datenblock, mit Schranke. Die Literale
+  // liegen unmittelbar HINTER den Modulvariablen: ein Index jenseits der
+  // Tabelle wuerde sie ueberschreiben, und zwar lautlos und erst zur
+  // Laufzeit sichtbar.
+  fn globVersatz(idx: int64): int64 {
+    var n: int64 := peek64(self.ir + IR_MOD_OFF_GLOBALLEN);
+    if idx < 0 || idx >= n {
+      EPrintStr("error: wasm32: Modulvariable "c); EPrintInt(idx);
+      EPrintStr(" liegt ausserhalb der Tabelle ("c); EPrintInt(n);
+      EPrintStr(" Eintraege), Opcode "c); EPrintInt(self.curOp);
+      EPrintStrLn("."c);
+      exit(1);
+    }
+    return idx * 8;
+  }
+
+  fn cSlotLoad(slot: int64) {
+    self.cLocalGet(self.fpLocal);
+    self.cMem(0x29, 3, self.slotOff(slot));      // i64.load
+  }
+  fn cSlotAddr(slot: int64) {
+    self.cLocalGet(self.fpLocal);
+  }
+  fn cSlotStore(slot: int64) {
+    self.cMem(0x37, 3, self.slotOff(slot));      // i64.store
+  }
+  // Adresse eines Slots als WERT (fuer @x): fp + slot*8, auf i64 geweitet.
+  fn cSlotAddrWert(slot: int64) {
+    self.cLocalGet(self.fpLocal);
+    self.cI32(self.slotOff(slot));
+    self.cB(0x6A);                               // i32.add
+    self.cB(0xAD);                               // i64.extend_i32_u
+  }
+  // Zeigerwert aus einem Slot als i32-Adresse auf den Stapel
+  fn cAdrAusSlot(slot: int64) {
+    self.cSlotLoad(slot);
+    self.cB(0xA7);                               // i32.wrap_i64
+  }
+
+  fn cBinop(opc: int64, src1: int64, src2: int64, dest: int64) {
+    self.cSlotAddr(dest);
+    self.cSlotLoad(src1);
+    self.cSlotLoad(src2);
+    self.cB(opc);
+    self.cSlotStore(dest);
+  }
+  fn cCmpop(opc: int64, src1: int64, src2: int64, dest: int64) {
+    self.cSlotAddr(dest);
+    self.cSlotLoad(src1);
+    self.cSlotLoad(src2);
+    self.cB(opc);
+    self.cB(0xAD);                               // i64.extend_i32_u: 0 oder 1
+    self.cSlotStore(dest);
+  }
+  // f64: die Slots halten das BITMUSTER, gerechnet wird als f64.
+  fn cFBinop(opc: int64, src1: int64, src2: int64, dest: int64) {
+    self.cSlotAddr(dest);
+    self.cSlotLoad(src1); self.cB(0xBF);         // f64.reinterpret_i64
+    self.cSlotLoad(src2); self.cB(0xBF);
+    self.cB(opc);
+    self.cB(0xBD);                               // i64.reinterpret_f64
+    self.cSlotStore(dest);
+  }
+  fn cFCmpop(opc: int64, src1: int64, src2: int64, dest: int64) {
+    self.cSlotAddr(dest);
+    self.cSlotLoad(src1); self.cB(0xBF);
+    self.cSlotLoad(src2); self.cB(0xBF);
+    self.cB(opc);
+    self.cB(0xAD);
+    self.cSlotStore(dest);
+  }
+
+  // ------------------------------------------------------------------------
+  // Zeichenkettenliterale
+  // ------------------------------------------------------------------------
+
+  // Legt die Bytes eines Literals im Datenblock ab und liefert seinen Versatz
+  // RELATIV zu strBase. Die Laenge kommt aus dem Vorspann (#1968), nicht aus
+  // StrLen: eine eingebettete Datei enthaelt Nullbytes.
+  fn strNeu(strOff: int64): int64 {
+    var strBuf: int64 := peek64(self.ir + IR_MOD_OFF_STRBUF);
+    var len: int64 := _irStrLenVorspann(strBuf, strOff);
+    var p: int64 := strBuf + strOff;
+    while (self.strDatLen + len + 1) > self.strDatCap {
+      var nc: int64 := self.strDatCap * 2;
+      var nb: int64 := alloc(nc);
+      memcpy(nb, self.strDat, self.strDatLen);
+      self.strDat := nb;
+      self.strDatCap := nc;
+    }
+    var versatz: int64 := self.strDatLen;
+    var i: int64 := 0;
+    while i < len { poke8(self.strDat + versatz + i, peek8(p + i)); i := i + 1; }
+    poke8(self.strDat + versatz + len, 0);
+    self.strDatLen := versatz + len + 1;
+    return versatz;
+  }
+
+  // ------------------------------------------------------------------------
+  // Grundbloecke einer Funktion
+  //
+  // Ein Grundblock beginnt beim ersten Befehl, bei jeder Marke und nach jedem
+  // Befehl, der den Fluss verlaesst. Mehr Bloecke als noetig sind harmlos
+  // (ein Durchfallen kostet nur den Verteiler nicht), zu wenige waeren ein
+  // Sprung ins Nichts — deshalb die weite Seite.
+  // ------------------------------------------------------------------------
+
+  fn _istEndeBefehl(op: int64): int64 {
+    if op == IRO_JMP || op == IRO_BR_TRUE || op == IRO_BR_FALSE { return 1; }
+    if op == IRO_FUNC_EXIT || op == IRO_PANIC || op == IRO_THROW { return 1; }
+    return 0;
+  }
+
+  fn bloeckeSuchen(fid: int64) {
+    var start: int64 := self.getFuncInstrStart(fid);
+    var anz:   int64 := self.getFuncInstrCount(fid);
+    if self.blkOfInstr != 0 { self.blkOfInstr := 0; }
+    self.blkOfInstr := alloc((anz + 1) * 8);
+    // Marken: die hoechste Markennummer bestimmt die Tabellengroesse.
+    var maxLbl: int64 := 0;
+    var i: int64 := 0;
+    while i < anz {
+      if self.getInstrOp(start + i) == IRO_LABEL {
+        var l: int64 := self.getInstrImmInt(start + i);
+        if l > maxLbl { maxLbl := l; }
+      }
+      i := i + 1;
+    }
+    self.lblCap := maxLbl + 2;
+    self.lblBlk := alloc(self.lblCap * 8);
+    var li: int64 := 0;
+    while li < self.lblCap { poke64(self.lblBlk + li * 8, -1); li := li + 1; }
+
+    var blk: int64 := 0;
+    var neu: int64 := 1;             // der erste Befehl beginnt Block 0
+    i := 0;
+    while i < anz {
+      var op: int64 := self.getInstrOp(start + i);
+      if op == IRO_LABEL { neu := 1; }
+      if neu != 0 && i > 0 { blk := blk + 1; }
+      neu := 0;
+      poke64(self.blkOfInstr + i * 8, blk);
+      if op == IRO_LABEL {
+        var lb: int64 := self.getInstrImmInt(start + i);
+        if lb >= 0 && lb < self.lblCap { poke64(self.lblBlk + lb * 8, blk); }
+      }
+      if self._istEndeBefehl(op) != 0 { neu := 1; }
+      i := i + 1;
+    }
+    self.blkCount := blk + 1;
+    // Die Schachtelungstiefe des Verteilers waechst mit der Blockzahl. Eine
+    // Grenze steht hier, damit ein zu tiefes Modul BEIM UEBERSETZEN auffaellt
+    // und nicht erst als Lesefehler in der Laufzeit des Wirts.
+    if self.blkCount > 6000 {
+      EPrintStr("error: wasm32: Funktion mit "c); EPrintInt(self.blkCount);
+      EPrintStrLn(" Grundbloecken. Der br_table-Verteiler schachtelt je Block"c);
+      EPrintStrLn("  einen wasm-Block, und tiefe Schachtelung ist der Laufzeit teuer:"c);
+      EPrintStrLn("  GEMESSEN (Node 22.23.1, x86-64) laeuft ein Modul mit 6002 Bloecken in"c);
+      EPrintStrLn("  einer Funktion anstandslos, bei 12002 kam die Laufzeit in zwei Minuten"c);
+      EPrintStrLn("  nicht zum Ende. Die Grenze steht deshalb bei 6000 -- Funktion teilen."c);
+      exit(1);
+    }
+  }
+
+  fn blockVonMarke(lbl: int64): int64 {
+    if lbl < 0 || lbl >= self.lblCap {
+      EPrintStr("error: wasm32: Sprung auf Marke "c); EPrintInt(lbl);
+      EPrintStrLn(", die in dieser Funktion nicht vorkommt."c);
+      exit(1);
+    }
+    var b: int64 := peek64(self.lblBlk + lbl * 8);
+    if b < 0 {
+      EPrintStr("error: wasm32: Marke "c); EPrintInt(lbl);
+      EPrintStrLn(" ist nicht definiert -- der Sprung haette kein Ziel (#2112)."c);
+      exit(1);
+    }
+    return b;
+  }
+
+  // Tiefe bis zur Schleife $oben bzw. bis $ende, von Grundblock `blk` aus.
+  // Siehe die Zeichnung im Kopf: ueber CODE(i) liegen die Bloecke B(i+1) bis
+  // B(n), dann $default, dann loop, dann $ende.
+  fn tiefeOben(blk: int64): int64 { return (self.blkCount - 1 - blk) + 1; }
+  fn tiefeEnde(blk: int64): int64 { return (self.blkCount - 1 - blk) + 2; }
+
+  // ------------------------------------------------------------------------
+  // Rahmen und Rueckkehr
+  // ------------------------------------------------------------------------
+
+  fn cEpilog() {
+    // Keller zuruecksetzen und Slot 0 als Ergebnis liefern
+    self.cLocalGet(self.fpLocal);
+    self.cI32(self.frameBytes);
+    self.cB(0x6A);                     // i32.add
+    self.cGlobalSet(WG_SP);
+    self.cLocalGet(self.fpLocal);
+    self.cMem(0x29, 3, 0);             // i64.load [fp+0] = Slot 0
+    self.cB(0x0F);                     // return
+  }
+
+  // if (bedingung i32) { unreachable }
+  fn cFalleWenn() {
+    self.cB(0x04); self.cB(0x40);      // if (ohne Ergebnis)
+    self.cB(0x00);                     // unreachable
+    self.cB(0x0B);                     // end
+  }
+
+  // ------------------------------------------------------------------------
+  // Helferaufrufe
+  //
+  // Jeder Helfer nimmt i64 und gibt i64 zurueck. Hat der Aufruf kein Ziel
+  // (dest < 0), wird das Ergebnis verworfen (`drop`) — der Wasm-Pruefer
+  // verlangt einen leeren Stapel am Blockende, ein liegengelassener Wert
+  // macht das Modul unlesbar.
+  // ------------------------------------------------------------------------
+
+  fn cRufSlots(fnum: int64, nargs: int64, s0: int64, s1: int64, s2: int64, dest: int64) {
+    if dest >= 0 { self.cSlotAddr(dest); }
+    if nargs > 0 { self.cSlotLoad(s0); }
+    if nargs > 1 { self.cSlotLoad(s1); }
+    if nargs > 2 { self.cSlotLoad(s2); }
+    self.cCall(fnum);
+    if dest >= 0 { self.cSlotStore(dest); } else { self.cB(0x1A); }
+  }
+
+  // Wie cRufSlots, aber das erste Argument ist ein Direktwert (fd).
+  fn cRufFd(fnum: int64, fd: int64, nargs: int64, s0: int64, s1: int64, dest: int64) {
+    if dest >= 0 { self.cSlotAddr(dest); }
+    self.cI64(fd);
+    if nargs > 0 { self.cSlotLoad(s0); }
+    if nargs > 1 { self.cSlotLoad(s1); }
+    self.cCall(fnum);
+    if dest >= 0 { self.cSlotStore(dest); } else { self.cB(0x1A); }
+  }
+
+  // ------------------------------------------------------------------------
+  // Builtins
+  //
+  // Die Aufrufkonvention ist NICHT einheitlich und wird deshalb je Nummer aus
+  // src/backend/_builtin_ids.md und emit_arm64.lyx uebernommen: ein Teil liest
+  // die FESTEN Slots 0..2 (1, 2, 3, 5, 13, 15, 16, 70), der Rest einen Block
+  // ab argBase. Wer das vertauscht, bekommt einen fremden Wert, keinen Fehler.
+  // ------------------------------------------------------------------------
+
+  fn emitBuiltinCall(id: int64, argBase: int64, dest: int64) {
+    var b: int64 := argBase;
+    if b < 0 { b := 0; }
+
+    // --- Ausgabe -----------------------------------------------------------
+    if id == 1 {
+      // PrintStr/Print/PrintLn: Slot 0 = Zeiger, Slot 1 = Laenge.
+      // Eine NEGATIVE Laenge heisst "bis zum Nullbyte zaehlen" (#1769); der
+      // Helfer WF_PUTS wertet den Sentinel aus, wie lyxos und riscv.
+      self.cRufFd(WF_PUTS, 1, 2, 0, 1, dest);
+      return;
+    }
+    if id == 2 { self.cRufFd(WF_PRINTINT, 1, 1, 0, -1, dest); return; }
+    if id == 13 {
+      // EPrintStr: Slot 0, Laenge rechnet der Helfer (Sentinel -1).
+      if dest >= 0 { self.cSlotAddr(dest); }
+      self.cI64(2); self.cSlotLoad(0); self.cI64(-1);
+      self.cCall(WF_PUTS);
+      if dest >= 0 { self.cSlotStore(dest); } else { self.cB(0x1A); }
+      return;
+    }
+    if id == 14 {
+      // Zeilenumbruch nach stderr. Das Byte liegt an WASM_NL im Datenblock.
+      if dest >= 0 { self.cSlotAddr(dest); }
+      self.cI64(2); self.cI64(WASM_NL); self.cI64(1);
+      self.cCall(WF_PUTS);
+      if dest >= 0 { self.cSlotStore(dest); } else { self.cB(0x1A); }
+      return;
+    }
+    if id == 3 {
+      // Exit(code): der Wirt entscheidet, was das heisst (Node: Ausnahme
+      // werfen, Browser: Fehler melden). Danach darf es NICHT weiterlaufen,
+      // deshalb `unreachable` — ein Rueckkehren aus Exit waere stille
+      // Fortsetzung nach einem Abbruch.
+      self.cSlotLoad(0);
+      self.cB(0xA7);                      // i32.wrap_i64
+      self.cCall(WF_EXIT);
+      self.cB(0x00);                      // unreachable
+      return;
+    }
+
+    // --- Zufall ------------------------------------------------------------
+    if id == 4 { self.cRufSlots(WF_RANDOM64, 0, 0, 0, 0, dest); return; }
+    if id == 5 {
+      // RandomSeed(n): Zustand setzen. 0 ist bei xorshift ein Fixpunkt,
+      // deshalb wie ueberall auf einen festen Wert ausweichen.
+      self.cI32(WASM_RNDSTATE);
+      self.cSlotLoad(0);
+      self.cMem(0x37, 3, 0);              // i64.store
+      if dest >= 0 { self.cSlotAddr(dest); self.cI64(0); self.cSlotStore(dest); }
+      return;
+    }
+    if id == 70 {
+      // sys_getrandom(buf, len, flags) in den festen Slots 0..2 (#2651).
+      // flags wird nicht gelesen: der Wirt hat kein GRND_NONBLOCK, und
+      // `env.random` liefert entweder alles oder scheitert.
+      if dest >= 0 { self.cSlotAddr(dest); }
+      self.cAdrAusSlot(0);
+      self.cSlotLoad(1); self.cB(0xA7);
+      self.cCall(WF_RANDOM);
+      self.cB(0xAC);                      // i64.extend_i32_s (Fehler < 0)
+      if dest >= 0 { self.cSlotStore(dest); } else { self.cB(0x1A); }
+      return;
+    }
+
+    // --- Zeichenketten -----------------------------------------------------
+    if id == 15 { self.cRufSlots(WF_STRLEN, 1, 0, 0, 0, dest); return; }
+    if id == 16 { self.cRufSlots(WF_INTSTR, 1, 0, 0, 0, dest); return; }
+    if id == 6 { self.cRufSlots(WF_STRSUB, 3, b, b + 1, b + 2, dest); return; }
+    if id == 7 { self.cRufSlots(WF_STRCONCAT, 2, b, b + 1, 0, dest); return; }
+    if id == 8 { self.cRufSlots(WF_STRCOPY, 1, b, 0, 0, dest); return; }
+    if id == 206 {
+      // StrCharAt(s, i): ein Byte ohne Vorzeichen.
+      if dest >= 0 { self.cSlotAddr(dest); }
+      self.cSlotLoad(b); self.cSlotLoad(b + 1); self.cB(0x7C);   // i64.add
+      self.cB(0xA7);
+      self.cMem(0x31, 0, 0);              // i64.load8_u
+      if dest >= 0 { self.cSlotStore(dest); } else { self.cB(0x1A); }
+      return;
+    }
+    if id == 207 {
+      // StrSetChar(s, i, c)
+      self.cSlotLoad(b); self.cSlotLoad(b + 1); self.cB(0x7C);
+      self.cB(0xA7);
+      self.cSlotLoad(b + 2);
+      self.cMem(0x3C, 0, 0);              // i64.store8
+      if dest >= 0 { self.cSlotAddr(dest); self.cI64(0); self.cSlotStore(dest); }
+      return;
+    }
+
+    if id == 223 {
+      // write(fd, buf, len) — derselbe Dienst wie env.write, nur mit
+      // Rueckgabewert. ir_lower erzeugt die ID auch fuer EPrintInt
+      // (ir_lower.lyx:8376). Rueckgabe ist die Zahl geschriebener Bytes;
+      // env.write schreibt entweder alles oder der Wirt wirft.
+      self.cSlotLoad(b); self.cSlotLoad(b + 1); self.cSlotLoad(b + 2);
+      self.cCall(WF_PUTS);
+      self.cB(0x1A);
+      if dest >= 0 {
+        self.cSlotAddr(dest); self.cSlotLoad(b + 2); self.cSlotStore(dest);
+      }
+      return;
+    }
+
+    // --- Speicher ----------------------------------------------------------
+    if id == 200 || id == 201 || id == 202 || id == 208 {
+      if dest >= 0 { self.cSlotAddr(dest); }
+      self.cAdrAusSlot(b);
+      // #2286: peek32 erweitert VORZEICHENBEHAFTET, peek8/peek16 nicht.
+      if id == 200 { self.cMem(0x31, 0, 0); }        // i64.load8_u
+      if id == 208 { self.cMem(0x33, 0, 0); }        // i64.load16_u
+      if id == 201 { self.cMem(0x34, 0, 0); }        // i64.load32_s
+      if id == 202 { self.cMem(0x29, 0, 0); }        // i64.load
+      if dest >= 0 { self.cSlotStore(dest); } else { self.cB(0x1A); }
+      return;
+    }
+    if id == 203 || id == 204 || id == 205 || id == 209 {
+      self.cAdrAusSlot(b);
+      self.cSlotLoad(b + 1);
+      if id == 203 { self.cMem(0x3C, 0, 0); }        // i64.store8
+      if id == 209 { self.cMem(0x3D, 0, 0); }        // i64.store16
+      if id == 204 { self.cMem(0x3E, 0, 0); }        // i64.store32
+      if id == 205 { self.cMem(0x37, 0, 0); }        // i64.store
+      if dest >= 0 { self.cSlotAddr(dest); self.cI64(0); self.cSlotStore(dest); }
+      return;
+    }
+    if id == 210 { self.cRufSlots(WF_MEMCPY, 3, b, b + 1, b + 2, dest); return; }
+    if id == 216 { self.cRufSlots(WF_MEMSET, 3, b, b + 1, b + 2, dest); return; }
+
+    // --- Bitbefehle (#2190, #2177) -----------------------------------------
+    if id == 255 || id == 256 || id == 257 {
+      if dest >= 0 { self.cSlotAddr(dest); }
+      self.cSlotLoad(b);
+      if id == 255 { self.cB(0x7B); }                // i64.popcnt
+      if id == 256 { self.cB(0x79); }                // i64.clz  (clz(0) = 64)
+      if id == 257 { self.cB(0x7A); }                // i64.ctz  (ctz(0) = 64)
+      if dest >= 0 { self.cSlotStore(dest); } else { self.cB(0x1A); }
+      return;
+    }
+    if id == 258 { self.cRufSlots(WF_BSWAP, 1, b, 0, 0, dest); return; }
+    if id == 259 || id == 260 {
+      if dest >= 0 { self.cSlotAddr(dest); }
+      self.cSlotLoad(b); self.cSlotLoad(b + 1);
+      // i64.rotl/rotr nehmen die Weite modulo 64 — genau die Zusage von
+      // rotl/rotr in _builtin_ids.md.
+      if id == 259 { self.cB(0x89); } else { self.cB(0x8A); }
+      if dest >= 0 { self.cSlotStore(dest); } else { self.cB(0x1A); }
+      return;
+    }
+    if id == 261 || id == 262 {
+      // rotl32/rotr32: untere 32 Bit, Weite modulo 32, Ergebnis
+      // null-erweitert. i32.rotl/rotr rechnen genau so.
+      if dest >= 0 { self.cSlotAddr(dest); }
+      self.cSlotLoad(b); self.cB(0xA7);
+      self.cSlotLoad(b + 1); self.cB(0xA7);
+      if id == 261 { self.cB(0x77); } else { self.cB(0x78); }
+      self.cB(0xAD);                                 // i64.extend_i32_u
+      if dest >= 0 { self.cSlotStore(dest); } else { self.cB(0x1A); }
+      return;
+    }
+    if id == 569 { self.cRufSlots(WF_MULHI, 2, b, b + 1, 0, dest); return; }
+    if id == 570 { self.cRufSlots(WF_UMULHI, 2, b, b + 1, 0, dest); return; }
+
+    // --- Barrieren ---------------------------------------------------------
+    if id == 10 || id == 11 {
+      // mem_barrier/inst_barrier. Ein Wasm-Modul ohne das Threads-Merkmal
+      // laeuft in EINEM Faden und hat keinen Befehlscache, den eine Barriere
+      // leeren koennte: hier ist das No-op die richtige Umsetzung, nicht ein
+      // verschwiegener Fall. Wer Threads ergaenzt, braucht `atomic.fence`.
+      return;
+    }
+
+    // --- Programmumgebung --------------------------------------------------
+    if id == 17 || id == 18 || id == 19 {
+      // GetArgC/GetArgV/GetEnvBlock. Ein Browsermodul hat keine
+      // Kommandozeile und keinen Umgebungsblock. 0 heisst hier "keiner",
+      // nicht "leerer" — dieselbe Antwort, die arm64 bei ID 19 gibt.
+      if dest >= 0 { self.cSlotAddr(dest); self.cI64(0); self.cSlotStore(dest); }
+      return;
+    }
+
+    EPrintStr("error: wasm32: Builtin "c); EPrintInt(id);
+    EPrintStrLn(" gibt es auf diesem Ziel nicht."c);
+    EPrintStrLn("  Ein wasm32-Modul ist freistehend: keine Dateien, keine Sockel, keine"c);
+    EPrintStrLn("  Prozesse, kein Betriebssystem. Die Nummern stehen in"c);
+    EPrintStrLn("  src/backend/_builtin_ids.md; was hier fehlt und sinnvoll ist, gehoert"c);
+    EPrintStrLn("  als Ausbau an #2121 -- nicht als stiller Default (#839, #867)."c);
+    exit(1);
+  }
+
+  // ------------------------------------------------------------------------
+  // Welche Opcodes dieses Backend behandelt.
+  //
+  // #1339: Der Dispatcher darunter ist eine Liste aus `if op == X`. Ein
+  // Opcode, den keine Zeile trifft, wuerde GAR NICHTS erzeugen und lautlos
+  // aus dem Programm verschwinden. Diese Liste ist aus dem Dispatcher erhoben
+  // und wird gegen ihn geprueft; was hier fehlt, scheitert LAUT beim
+  // Uebersetzen statt im Browser.
+  // ------------------------------------------------------------------------
+
+  fn w32_opBehandelt(op: int64): int64 {
+    if (op == IRO_ASSERT_NOT_NULL || op == IRO_ASSERT_NOT_ZERO) { return 1; }
+    if (op == IRO_ASSERT_TRUE || op == IRO_ASSERT_BOUNDS) { return 1; }
+    if (op == IRO_ADD || op == IRO_SUB || op == IRO_MUL || op == IRO_DIV) { return 1; }
+    if (op == IRO_MOD || op == IRO_NEG) { return 1; }
+    if (op == IRO_AND || op == IRO_OR || op == IRO_XOR || op == IRO_NOT) { return 1; }
+    if (op == IRO_BITAND || op == IRO_BITOR || op == IRO_BITXOR || op == IRO_BITNOT) { return 1; }
+    if (op == IRO_SHL || op == IRO_SHR || op == IRO_SAR) { return 1; }
+    if (op == IRO_FADD || op == IRO_FSUB || op == IRO_FMUL || op == IRO_FDIV) { return 1; }
+    if (op == IRO_FNEG || op == IRO_FSQRT) { return 1; }
+    if (op == IRO_CMP_EQ || op == IRO_CMP_NEQ || op == IRO_CMP_LT || op == IRO_CMP_LE) { return 1; }
+    if (op == IRO_CMP_GT || op == IRO_CMP_GE) { return 1; }
+    if (op == IRO_CMP_ULT || op == IRO_CMP_ULE || op == IRO_CMP_UGT || op == IRO_CMP_UGE) { return 1; }
+    if (op == IRO_FCMP_EQ || op == IRO_FCMP_NEQ || op == IRO_FCMP_LT) { return 1; }
+    if (op == IRO_FCMP_LE || op == IRO_FCMP_GT || op == IRO_FCMP_GE) { return 1; }
+    if (op == IRO_CONST_INT || op == IRO_CONST_FLOAT || op == IRO_CONST_STR) { return 1; }
+    if (op == IRO_LOAD_LOCAL || op == IRO_STORE_LOCAL || op == IRO_LOAD_LOCAL_ADDR) { return 1; }
+    if (op == IRO_LOAD_GLOBAL || op == IRO_STORE_GLOBAL || op == IRO_LOAD_GLOBAL_ADDR) { return 1; }
+    if (op == IRO_LOAD_FIELD || op == IRO_STORE_FIELD) { return 1; }
+    if (op == IRO_LOAD_FIELD_HEAP || op == IRO_STORE_FIELD_HEAP) { return 1; }
+    if (op == IRO_LOAD_IDX || op == IRO_STORE_IDX) { return 1; }
+    if (op == IRO_CALL || op == IRO_CALL_BUILTIN) { return 1; }
+    if (op == IRO_JMP || op == IRO_BR_TRUE || op == IRO_BR_FALSE || op == IRO_LABEL) { return 1; }
+    if (op == IRO_FUNC_EXIT) { return 1; }
+    if (op == IRO_ALLOC || op == IRO_FREE) { return 1; }
+    if (op == IRO_CAST || op == IRO_SEXT || op == IRO_ZEXT || op == IRO_TRUNC) { return 1; }
+    if (op == IRO_ITOF || op == IRO_FTOI || op == IRO_ITOP || op == IRO_MOVE) { return 1; }
+    if (op == IRO_F64_ZU_F32 || op == IRO_F32_ZU_F64) { return 1; }
+    if (op == IRO_PANIC || op == IRO_THROW) { return 1; }
+    return 0;
+  }
+
+  // Reiner Wert: der Befehl berechnet etwas und hat sonst keine Wirkung. Ohne
+  // Ziel (dest == -1) ist er wirkungslos und entfaellt.
+  //
+  // Die anderen Backends rechnen slotOff(-1) stillschweigend auf den Rahmen
+  // (arm64: -(-1+1)*8 = 0) und schreiben den Wert auf einen Platz, den
+  // niemand liest. Das geht hier nicht: ein Store auf fp+0 wuerde den
+  // Rueckgabewert ueberschreiben. Also wird der Befehl weggelassen -- und
+  // zwar nur, wenn er NICHTS AUSSER dem Wert bewirkt; Aufrufe, Speicher-
+  // schreibzugriffe, Zusicherungen und Spruenge stehen nicht in dieser Liste.
+  fn _reinerWert(op: int64): int64 {
+    if (op == IRO_CONST_INT || op == IRO_CONST_FLOAT || op == IRO_CONST_STR) { return 1; }
+    if (op == IRO_ADD || op == IRO_SUB || op == IRO_MUL) { return 1; }
+    if (op == IRO_NEG || op == IRO_NOT || op == IRO_BITNOT) { return 1; }
+    if (op == IRO_AND || op == IRO_OR || op == IRO_XOR) { return 1; }
+    if (op == IRO_BITAND || op == IRO_BITOR || op == IRO_BITXOR) { return 1; }
+    if (op == IRO_SHL || op == IRO_SHR || op == IRO_SAR) { return 1; }
+    if (op == IRO_FADD || op == IRO_FSUB || op == IRO_FMUL || op == IRO_FDIV) { return 1; }
+    if (op == IRO_FNEG || op == IRO_FSQRT) { return 1; }
+    if (op == IRO_CMP_EQ || op == IRO_CMP_NEQ || op == IRO_CMP_LT || op == IRO_CMP_LE) { return 1; }
+    if (op == IRO_CMP_GT || op == IRO_CMP_GE) { return 1; }
+    if (op == IRO_CMP_ULT || op == IRO_CMP_ULE || op == IRO_CMP_UGT || op == IRO_CMP_UGE) { return 1; }
+    if (op == IRO_FCMP_EQ || op == IRO_FCMP_NEQ || op == IRO_FCMP_LT) { return 1; }
+    if (op == IRO_FCMP_LE || op == IRO_FCMP_GT || op == IRO_FCMP_GE) { return 1; }
+    if (op == IRO_LOAD_LOCAL || op == IRO_LOAD_LOCAL_ADDR || op == IRO_MOVE || op == IRO_ITOP) { return 1; }
+    if (op == IRO_LOAD_GLOBAL || op == IRO_LOAD_GLOBAL_ADDR) { return 1; }
+    if (op == IRO_LOAD_FIELD || op == IRO_LOAD_FIELD_HEAP || op == IRO_LOAD_IDX) { return 1; }
+    if (op == IRO_CAST || op == IRO_SEXT || op == IRO_ZEXT || op == IRO_TRUNC) { return 1; }
+    if (op == IRO_ITOF || op == IRO_FTOI || op == IRO_F64_ZU_F32 || op == IRO_F32_ZU_F64) { return 1; }
+    return 0;
+  }
+
+  fn emitInstr(fid: int64, idx: int64, blk: int64) {
+    var op: int64 := self.getInstrOp(idx);
+    if self.w32_opBehandelt(op) == 0 {
+      EPrintStr("error: wasm32-Backend kennt Opcode "c);
+      EPrintInt(op);
+      EPrintStrLn(" nicht -- er wuerde stillschweigend verschwinden (#1339)."c);
+      EPrintStrLn("  SIMD, Maps/Sets, Ausnahmen, FFI (CALL_EXTERN), indirekte Aufrufe und"c);
+      EPrintStrLn("  asm{} sind auf wasm32 bewusst nicht umgesetzt; der Ausbau haengt an"c);
+      EPrintStrLn("  #2121. Entweder hier umsetzen oder in ir_lower fuer dieses Ziel"c);
+      EPrintStrLn("  abweisen -- nicht stillschweigend fallen lassen."c);
+      exit(1);
+    }
+
+    self.curOp := op;
+    self.curIdx := idx;
+    var dest: int64 := self.getInstrDest(idx);
+    if dest < 0 && self._reinerWert(op) != 0 { return; }
+    var src1: int64 := self.getInstrSrc1(idx);
+    var src2: int64 := self.getInstrSrc2(idx);
+    var imm:  int64 := self.getInstrImmInt(idx);
+
+    // --- Konstanten --------------------------------------------------------
+    if op == IRO_CONST_INT {
+      self.cSlotAddr(dest); self.cI64(imm); self.cSlotStore(dest);
+    }
+    if op == IRO_CONST_FLOAT {
+      // imm traegt das IEEE-754-Bitmuster (wie arm64: MOV x0,imm + FMOV d0,x0).
+      // Die Slots halten f64 als Bitmuster, hier ist also nichts zu wandeln.
+      self.cSlotAddr(dest); self.cI64(imm); self.cSlotStore(dest);
+    }
+    if op == IRO_CONST_STR {
+      var versatz: int64 := self.strNeu(imm);
+      self.cSlotAddr(dest);
+      // strBase steht erst nach dem Erzeugen fest; die Adresse wird deshalb
+      // zur Laufzeit aus der Globalen WG_STRBASE gerechnet.
+      self.cGlobalGet(WG_STRBASE);
+      self.cI32(versatz);
+      self.cB(0x6A);                                   // i32.add
+      self.cB(0xAD);                                   // i64.extend_i32_u
+      self.cSlotStore(dest);
+    }
+
+    // --- Ganzzahlrechnung --------------------------------------------------
+    // i64.div_s/rem_s FANGEN die Division durch 0 und den Ueberlauf
+    // INT64_MIN / -1 als Trap ab. Auf x86 ist beides #DE, also derselbe laute
+    // Abbruch; ir_lower setzt davor ohnehin IRO_ASSERT_NOT_ZERO.
+    if op == IRO_ADD { self.cBinop(0x7C, src1, src2, dest); }
+    if op == IRO_SUB { self.cBinop(0x7D, src1, src2, dest); }
+    if op == IRO_MUL { self.cBinop(0x7E, src1, src2, dest); }
+    if op == IRO_DIV { self.cBinop(0x7F, src1, src2, dest); }
+    if op == IRO_MOD { self.cBinop(0x81, src1, src2, dest); }
+    if op == IRO_NEG {
+      self.cSlotAddr(dest);
+      self.cI64(0); self.cSlotLoad(src1); self.cB(0x7D);   // 0 - x
+      self.cSlotStore(dest);
+    }
+
+    // --- Bitweise ----------------------------------------------------------
+    if op == IRO_AND || op == IRO_BITAND { self.cBinop(0x83, src1, src2, dest); }
+    if op == IRO_OR  || op == IRO_BITOR  { self.cBinop(0x84, src1, src2, dest); }
+    if op == IRO_XOR || op == IRO_BITXOR { self.cBinop(0x85, src1, src2, dest); }
+    if op == IRO_NOT || op == IRO_BITNOT {
+      // Bitweises Komplement, dieselbe Lesart wie arm64 (MVN) und riscv.
+      self.cSlotAddr(dest);
+      self.cSlotLoad(src1); self.cI64(-1); self.cB(0x85);  // x XOR -1
+      self.cSlotStore(dest);
+    }
+    // Die Weite wird in wasm wie auf x86 und arm64 modulo 64 genommen.
+    if op == IRO_SHL { self.cBinop(0x86, src1, src2, dest); }
+    if op == IRO_SHR { self.cBinop(0x88, src1, src2, dest); }   // #2236: logisch
+    if op == IRO_SAR { self.cBinop(0x87, src1, src2, dest); }   // arithmetisch
+
+    // --- Gleitkomma --------------------------------------------------------
+    if op == IRO_FADD { self.cFBinop(0xA0, src1, src2, dest); }
+    if op == IRO_FSUB { self.cFBinop(0xA1, src1, src2, dest); }
+    if op == IRO_FMUL { self.cFBinop(0xA2, src1, src2, dest); }
+    if op == IRO_FDIV { self.cFBinop(0xA3, src1, src2, dest); }
+    if op == IRO_FNEG {
+      self.cSlotAddr(dest);
+      self.cSlotLoad(src1); self.cB(0xBF); self.cB(0x9A); self.cB(0xBD);
+      self.cSlotStore(dest);
+    }
+    if op == IRO_FSQRT {
+      self.cSlotAddr(dest);
+      self.cSlotLoad(src1); self.cB(0xBF); self.cB(0x9F); self.cB(0xBD);
+      self.cSlotStore(dest);
+    }
+
+    // --- Vergleiche --------------------------------------------------------
+    if op == IRO_CMP_EQ  { self.cCmpop(0x51, src1, src2, dest); }
+    if op == IRO_CMP_NEQ { self.cCmpop(0x52, src1, src2, dest); }
+    if op == IRO_CMP_LT  { self.cCmpop(0x53, src1, src2, dest); }
+    if op == IRO_CMP_GT  { self.cCmpop(0x55, src1, src2, dest); }
+    if op == IRO_CMP_LE  { self.cCmpop(0x57, src1, src2, dest); }
+    if op == IRO_CMP_GE  { self.cCmpop(0x59, src1, src2, dest); }
+    // #2655: vorzeichenlos. Dieselbe Bedeutung wie SLTU auf riscv.
+    if op == IRO_CMP_ULT { self.cCmpop(0x54, src1, src2, dest); }
+    if op == IRO_CMP_UGT { self.cCmpop(0x56, src1, src2, dest); }
+    if op == IRO_CMP_ULE { self.cCmpop(0x58, src1, src2, dest); }
+    if op == IRO_CMP_UGE { self.cCmpop(0x5A, src1, src2, dest); }
+    if op == IRO_FCMP_EQ  { self.cFCmpop(0x61, src1, src2, dest); }
+    if op == IRO_FCMP_NEQ { self.cFCmpop(0x62, src1, src2, dest); }
+    if op == IRO_FCMP_LT  { self.cFCmpop(0x63, src1, src2, dest); }
+    if op == IRO_FCMP_GT  { self.cFCmpop(0x64, src1, src2, dest); }
+    if op == IRO_FCMP_LE  { self.cFCmpop(0x65, src1, src2, dest); }
+    if op == IRO_FCMP_GE  { self.cFCmpop(0x66, src1, src2, dest); }
+
+    // --- Slots -------------------------------------------------------------
+    if op == IRO_LOAD_LOCAL || op == IRO_STORE_LOCAL || op == IRO_MOVE || op == IRO_ITOP {
+      // Alle vier sind dieselbe Kopie: Quelle src1, Ziel dest (so lesen es
+      // arm64 und riscv auch; STORE_LOCAL traegt das Ziel im DEST-Feld).
+      self.cSlotAddr(dest); self.cSlotLoad(src1); self.cSlotStore(dest);
+    }
+    if op == IRO_CAST || op == IRO_SEXT || op == IRO_ZEXT || op == IRO_TRUNC {
+      // Die Slots sind 64 Bit breit, also genuegt die Kopie — dieselbe
+      // Entscheidung wie in emit_arm64.lyx (#1769) und riscv_linux.lyx.
+      self.cSlotAddr(dest); self.cSlotLoad(src1); self.cSlotStore(dest);
+    }
+    if op == IRO_LOAD_LOCAL_ADDR {
+      // #2116: @x. Nur moeglich, weil die Slots im linearen Speicher liegen
+      // und nicht in Wasm-Locals (die haben keine Adresse) — siehe Kopf.
+      self.cSlotAddr(dest); self.cSlotAddrWert(src1); self.cSlotStore(dest);
+    }
+
+    // --- Modulvariablen ----------------------------------------------------
+    if op == IRO_LOAD_GLOBAL {
+      self.cSlotAddr(dest);
+      self.cGlobalGet(WG_GLOBBASE);
+      self.cMem(0x29, 3, self.globVersatz(src1));
+      self.cSlotStore(dest);
+    }
+    if op == IRO_STORE_GLOBAL {
+      // ir_lower legt den globalIdx ins DEST-Feld, den Wert nach src1 — so
+      // lesen es lyxos, arm64, riscv und xtensa.
+      self.cGlobalGet(WG_GLOBBASE);
+      self.cSlotLoad(src1);
+      self.cMem(0x37, 3, self.globVersatz(dest));
+    }
+    if op == IRO_LOAD_GLOBAL_ADDR {
+      self.cSlotAddr(dest);
+      self.cGlobalGet(WG_GLOBBASE);
+      self.cI32(self.globVersatz(src1));
+      self.cB(0x6A);
+      self.cB(0xAD);
+      self.cSlotStore(dest);
+    }
+
+    // --- Felder ------------------------------------------------------------
+    // imm traegt die Art: untere acht Bit die Breite (0/8 = Wort, 1, 2, 4),
+    // Bit 8 das Vorzeichen. Dieselbe Kodierung wie emitLoadFieldArt (arm64).
+    if op == IRO_LOAD_FIELD || op == IRO_LOAD_FIELD_HEAP {
+      var w: int64 := imm & 255;
+      var vz: int64 := (imm >> 8) & 1;
+      self.cSlotAddr(dest);
+      self.cAdrAusSlot(src1);
+      self.cI32(src2);
+      self.cB(0x6A);
+      if w == 1 { if vz != 0 { self.cMem(0x30, 0, 0); } else { self.cMem(0x31, 0, 0); } }
+      else { if w == 2 { if vz != 0 { self.cMem(0x32, 0, 0); } else { self.cMem(0x33, 0, 0); } }
+      else { if w == 4 { if vz != 0 { self.cMem(0x34, 0, 0); } else { self.cMem(0x35, 0, 0); } }
+      else { self.cMem(0x29, 0, 0); } } }
+      self.cSlotStore(dest);
+    }
+    if op == IRO_STORE_FIELD || op == IRO_STORE_FIELD_HEAP {
+      // (src1 = Wert, src2 = Basis, dest = Feldversatz) — wie arm64.
+      var ws: int64 := imm & 255;
+      self.cAdrAusSlot(src2);
+      self.cI32(dest);
+      self.cB(0x6A);
+      self.cSlotLoad(src1);
+      if ws == 1 { self.cMem(0x3C, 0, 0); }
+      else { if ws == 2 { self.cMem(0x3D, 0, 0); }
+      else { if ws == 4 { self.cMem(0x3E, 0, 0); }
+      else { self.cMem(0x37, 0, 0); } } }
+    }
+    if op == IRO_LOAD_IDX {
+      // dest = [basis + index*8]
+      self.cSlotAddr(dest);
+      self.cSlotLoad(src1);
+      self.cSlotLoad(src2); self.cI64(8); self.cB(0x7E);
+      self.cB(0x7C);
+      self.cB(0xA7);
+      self.cMem(0x29, 0, 0);
+      self.cSlotStore(dest);
+    }
+    if op == IRO_STORE_IDX {
+      // (src1 = Wert, src2 = Basis, dest = Index) — emitStoreIdx(src1, src2, dest)
+      self.cSlotLoad(src2);
+      self.cSlotLoad(dest); self.cI64(8); self.cB(0x7E);
+      self.cB(0x7C);
+      self.cB(0xA7);
+      self.cSlotLoad(src1);
+      self.cMem(0x37, 0, 0);
+    }
+
+    // --- Aufrufe -----------------------------------------------------------
+    if op == IRO_CALL {
+      var ziel: int64 := src1;
+      var argBase: int64 := src2;
+      if argBase < 0 { argBase := 0; }
+      var argCount: int64 := imm;
+      if ziel < 0 || ziel >= self.getFuncCount() {
+        EPrintStr("error: wasm32: Aufruf der Funktion "c); EPrintInt(ziel);
+        EPrintStrLn(", die es im Modul nicht gibt."c);
+        exit(1);
+      }
+      var pz: int64 := self.getFuncParamCount(ziel);
+      if pz != argCount {
+        // In wasm ist die Signatur Teil des Moduls: ein Aufruf mit falscher
+        // Argumentzahl macht das MODUL unlesbar, nicht nur den Aufruf falsch.
+        // Deshalb hier laut, mit Namen — ein Auffuellen mit Nullen waere
+        // genau der stille Default, der #1761 gekostet hat.
+        EPrintStr("error: wasm32: Aufruf von '"c);
+        EPrintStr(self.getFuncNamePtr(ziel) as pchar);
+        EPrintStr("' mit "c); EPrintInt(argCount);
+        EPrintStr(" Argumenten, die Funktion nimmt "c); EPrintInt(pz);
+        EPrintStrLn("."c);
+        exit(1);
+      }
+      if dest >= 0 { self.cSlotAddr(dest); }
+      var ai: int64 := 0;
+      while ai < argCount { self.cSlotLoad(argBase + ai); ai := ai + 1; }
+      self.cCall(WASM_FUNC_BASE + ziel);
+      if dest >= 0 { self.cSlotStore(dest); } else { self.cB(0x1A); }
+    }
+    if op == IRO_CALL_BUILTIN { self.emitBuiltinCall(imm, src1, dest); }
+
+    // --- Speicher vom Haufen -----------------------------------------------
+    if op == IRO_ALLOC { self.cRufSlots(WF_ALLOC, 1, src1, 0, 0, dest); }
+    if op == IRO_FREE {
+      // Der Haufen ist ein Bump-Block im linearen Speicher: `free` ist hier
+      // richtig ein No-op, genau wie in src/std/alloc.lyx (Arena). Das ist
+      // KEIN verschwiegener Fall — es gibt nichts zurueckzugeben, und
+      // `memory.grow` kann nicht schrumpfen.
+      if dest >= 0 { self.cSlotAddr(dest); self.cI64(0); self.cSlotStore(dest); }
+    }
+
+    // --- Wandlungen --------------------------------------------------------
+    if op == IRO_ITOF {
+      self.cSlotAddr(dest);
+      self.cSlotLoad(src1); self.cB(0xB9); self.cB(0xBD);   // f64.convert_i64_s
+      self.cSlotStore(dest);
+    }
+    if op == IRO_FTOI {
+      // Nicht-fangende Wandlung (i64.trunc_sat_f64_s, 0xFC 0x06): NaN ergibt
+      // 0, Werte jenseits des Bereichs saettigen. x86 liefert dort
+      // INT64_MIN — der Unterschied betrifft nur Eingaben, die auf jeder
+      // Plattform ein Programmfehler sind, und die fangende Fassung haette
+      // daraus einen Abbruch gemacht.
+      self.cSlotAddr(dest);
+      self.cSlotLoad(src1); self.cB(0xBF);
+      self.cB(0xFC); self.cB(0x06);
+      self.cSlotStore(dest);
+    }
+    if op == IRO_F64_ZU_F32 {
+      self.cSlotAddr(dest);
+      self.cSlotLoad(src1); self.cB(0xBF);
+      self.cB(0xB6);                                       // f32.demote_f64
+      self.cB(0xBC);                                       // i32.reinterpret_f32
+      self.cB(0xAD);                                       // i64.extend_i32_u
+      self.cSlotStore(dest);
+    }
+    if op == IRO_F32_ZU_F64 {
+      self.cSlotAddr(dest);
+      self.cSlotLoad(src1); self.cB(0xA7);
+      self.cB(0xBE);                                       // f32.reinterpret_i32
+      self.cB(0xBB);                                       // f64.promote_f32
+      self.cB(0xBD);
+      self.cSlotStore(dest);
+    }
+
+    // --- Zusicherungen -----------------------------------------------------
+    if op == IRO_ASSERT_NOT_NULL || op == IRO_ASSERT_NOT_ZERO || op == IRO_ASSERT_TRUE {
+      self.cSlotLoad(src1);
+      self.cB(0x50);                     // i64.eqz
+      self.cFalleWenn();
+    }
+    if op == IRO_ASSERT_BOUNDS {
+      // src1 = Index, src2 = Laenge; VORZEICHENLOS verglichen, damit ein
+      // negativer Index als sehr grosse Zahl auffaellt (wie arm64 mit B.LO).
+      self.cSlotLoad(src1);
+      self.cSlotLoad(src2);
+      self.cB(0x5A);                     // i64.ge_u  → ausserhalb
+      self.cFalleWenn();
+    }
+
+    // --- Abbruch -----------------------------------------------------------
+    if op == IRO_PANIC || op == IRO_THROW {
+      // Wie auf arm64/riscv ein Abbruch. In wasm ist das `unreachable`: die
+      // Laufzeit wirft, der Aufrufer im Wirt sieht es. Bis hier gab es keine
+      // Stelle, die weiterlaufen koennte.
+      self.cB(0x00);
+    }
+
+    // --- Steuerfluss -------------------------------------------------------
+    if op == IRO_JMP {
+      self.cI32(self.blockVonMarke(imm));
+      self.cLocalSet(self.pcLocal);
+      self.cBr(self.tiefeOben(blk));
+    }
+    if op == IRO_BR_TRUE || op == IRO_BR_FALSE {
+      self.cSlotLoad(src1);
+      self.cB(0x50);                     // i64.eqz
+      if op == IRO_BR_TRUE { self.cB(0x45); }   // i32.eqz → "war nicht 0"
+      self.cB(0x04); self.cB(0x40);      // if
+      self.cI32(self.blockVonMarke(imm));
+      self.cLocalSet(self.pcLocal);
+      self.cBr(self.tiefeOben(blk) + 1); // +1: das `if` liegt dazwischen
+      self.cB(0x0B);                     // end
+    }
+    if op == IRO_LABEL { }               // die Marke ist der Blockanfang
+    if op == IRO_FUNC_EXIT { self.cEpilog(); }
+  }
+
+  // ------------------------------------------------------------------------
+  // Rumpfverwaltung
+  //
+  // Ein Eintrag der Code-Sektion ist: Groesse, Locals-Vektor, Befehle, `end`.
+  // Die Groesse steht erst fest, wenn der Rumpf fertig ist, deshalb sammelt
+  // `bodies` die fertigen Eintraege OHNE Groessenangabe und `bodyIdx` je
+  // Funktion Versatz und Laenge; die Sektion schreibt die Groesse davor.
+  // ------------------------------------------------------------------------
+
+  fn bAdd(b: int64) {
+    if self.bodiesLen + 1 > self.bodiesCap {
+      var nc: int64 := self.bodiesCap * 2;
+      var nb: int64 := alloc(nc);
+      memcpy(nb, self.bodies, self.bodiesLen);
+      self.bodies := nb;
+      self.bodiesCap := nc;
+    }
+    poke8(self.bodies + self.bodiesLen, b & 0xFF);
+    self.bodiesLen := self.bodiesLen + 1;
+  }
+  fn bLeb(v: int64) {
+    var x: int64 := v;
+    var w: int64 := 1;
+    while w != 0 {
+      var byte: int64 := x & 0x7F;
+      x := (x >> 7) & 0x01FFFFFFFFFFFFFF;
+      if x != 0 { self.bAdd(byte | 0x80); } else { self.bAdd(byte); w := 0; }
+    }
+  }
+
+  fn bodyNeu() { self.cbLen := 0; }
+
+  // Schliesst den Rumpf ab: Locals-Vektor (nI32 Stueck i32, nI64 Stueck i64),
+  // dann die gesammelten Befehle, dann `end`.
+  fn bodyFertig(nr: int64, nI32: int64, nI64: int64) {
+    var off: int64 := self.bodiesLen;
+    var gruppen: int64 := 0;
+    if nI32 > 0 { gruppen := gruppen + 1; }
+    if nI64 > 0 { gruppen := gruppen + 1; }
+    self.bLeb(gruppen);
+    if nI32 > 0 { self.bLeb(nI32); self.bAdd(WT_I32); }
+    if nI64 > 0 { self.bLeb(nI64); self.bAdd(WT_I64); }
+    var i: int64 := 0;
+    while i < self.cbLen { self.bAdd(peek8(self.cb + i)); i := i + 1; }
+    self.bAdd(0x0B);
+    poke64(self.bodyIdx + nr * 16 + 0, off);
+    poke64(self.bodyIdx + nr * 16 + 8, self.bodiesLen - off);
+  }
+
+  // ------------------------------------------------------------------------
+  // Die Helfer. Sie sind von Hand geschrieben, weil es sie im IR nicht gibt:
+  // wasm hat keinen Bytetausch, keine 128-Bit-Multiplikation, keine Ausgabe
+  // und keinen Allokator. Jeder Helfer nimmt i64 und gibt i64 zurueck.
+  // Lokale Nummern: erst die Parameter, dann die Locals.
+  // ------------------------------------------------------------------------
+
+  // alloc(n): Bump auf dem Haufen, 16-Byte-ausgerichtet.
+  //
+  // Der Block ist IMMER frischer Speicher: `free` gibt nichts zurueck und der
+  // Zeiger wandert nur nach oben. Neue Wasm-Seiten sind nullgefuellt, ein
+  // alloc liefert also genullten Speicher — dieselbe Zusage wie mmap auf
+  // Linux, auf die Lyx-Code sich stuetzt. Reicht der Speicher nicht, ist das
+  // ein Trap und kein Nullzeiger (#1848: der stille Nullzeiger faultet erst
+  // viel spaeter).
+  fn helferAlloc() {
+    self.bodyNeu();
+    // l1 = (heap + 15) & -16
+    self.cGlobalGet(WG_HEAP);
+    self.cI32(15); self.cB(0x6A);
+    self.cI32(-16); self.cB(0x71);              // i32.and
+    self.cLocalSet(1);
+    // l2 = l1 + n
+    self.cLocalGet(1);
+    self.cLocalGet(0); self.cB(0xA7);
+    self.cB(0x6A);
+    self.cLocalSet(2);
+    // Seiten nachholen, solange l2 ueber der Groesse liegt
+    self.cB(0x02); self.cB(0x40);               // block
+    self.cB(0x03); self.cB(0x40);               // loop
+    self.cLocalGet(2);
+    self.cB(0x3F); self.cB(0x00);               // memory.size (Seiten)
+    self.cI32(WASM_PAGE); self.cB(0x6C);        // i32.mul
+    self.cB(0x4D);                              // i32.le_u
+    self.cBrIf(1);                              // passt → fertig
+    self.cI32(1);
+    self.cB(0x40); self.cB(0x00);               // memory.grow
+    self.cI32(-1); self.cB(0x46);               // i32.eq → fehlgeschlagen
+    self.cFalleWenn();
+    self.cBr(0);
+    self.cB(0x0B);                              // end loop
+    self.cB(0x0B);                              // end block
+    self.cLocalGet(2); self.cGlobalSet(WG_HEAP);
+    self.cLocalGet(1); self.cB(0xAD);
+    self.bodyFertig(0, 2, 0);
+  }
+
+  // strlen(p)
+  fn helferStrlen() {
+    self.bodyNeu();
+    self.cLocalGet(0); self.cB(0xA7); self.cLocalSet(1);   // Basis
+    self.cI32(0); self.cLocalSet(2);                       // Zaehler
+    self.cB(0x02); self.cB(0x40);
+    self.cB(0x03); self.cB(0x40);
+    self.cLocalGet(1); self.cLocalGet(2); self.cB(0x6A);
+    self.cMem(0x2D, 0, 0);                                 // i32.load8_u
+    self.cB(0x45);                                         // i32.eqz
+    self.cBrIf(1);
+    self.cLocalGet(2); self.cI32(1); self.cB(0x6A); self.cLocalSet(2);
+    self.cBr(0);
+    self.cB(0x0B); self.cB(0x0B);
+    self.cLocalGet(2); self.cB(0xAD);
+    self.bodyFertig(1, 2, 0);
+  }
+
+  // umulhi(a, b): obere 64 Bit des vorzeichenlosen Produkts, aus vier
+  // 32-Bit-Teilprodukten. Dieselbe Bedeutung wie `mul rcx` (x86) und UMULH
+  // (arm64) — die drei muessen uebereinstimmen (#2460).
+  fn helferUmulhi() {
+    self.bodyNeu();
+    // l2=a0, l3=a1, l4=b0, l5=b1, l6=p00, l7=p01, l8=p10, l9=mid
+    self.cLocalGet(0); self.cI64(0xFFFFFFFF); self.cB(0x83); self.cLocalSet(2);
+    self.cLocalGet(0); self.cI64(32); self.cB(0x88); self.cLocalSet(3);   // shr_u
+    self.cLocalGet(1); self.cI64(0xFFFFFFFF); self.cB(0x83); self.cLocalSet(4);
+    self.cLocalGet(1); self.cI64(32); self.cB(0x88); self.cLocalSet(5);
+    self.cLocalGet(2); self.cLocalGet(4); self.cB(0x7E); self.cLocalSet(6); // a0*b0
+    self.cLocalGet(2); self.cLocalGet(5); self.cB(0x7E); self.cLocalSet(7); // a0*b1
+    self.cLocalGet(3); self.cLocalGet(4); self.cB(0x7E); self.cLocalSet(8); // a1*b0
+    // mid = (p00 >>> 32) + (p01 & 0xFFFFFFFF) + (p10 & 0xFFFFFFFF)
+    self.cLocalGet(6); self.cI64(32); self.cB(0x88);
+    self.cLocalGet(7); self.cI64(0xFFFFFFFF); self.cB(0x83); self.cB(0x7C);
+    self.cLocalGet(8); self.cI64(0xFFFFFFFF); self.cB(0x83); self.cB(0x7C);
+    self.cLocalSet(9);
+    // hoch = a1*b1 + (p01 >>> 32) + (p10 >>> 32) + (mid >>> 32)
+    self.cLocalGet(3); self.cLocalGet(5); self.cB(0x7E);
+    self.cLocalGet(7); self.cI64(32); self.cB(0x88); self.cB(0x7C);
+    self.cLocalGet(8); self.cI64(32); self.cB(0x88); self.cB(0x7C);
+    self.cLocalGet(9); self.cI64(32); self.cB(0x88); self.cB(0x7C);
+    self.bodyFertig(2, 0, 8);
+  }
+
+  // mulhi(a, b) = umulhi(a, b) - (a < 0 ? b : 0) - (b < 0 ? a : 0)
+  // Die Korrektur ist die Standardbeziehung zwischen vorzeichenlosem und
+  // vorzeichenbehaftetem Hochprodukt.
+  fn helferMulhi() {
+    self.bodyNeu();
+    self.cLocalGet(0); self.cLocalGet(1); self.cCall(WF_UMULHI); self.cLocalSet(2);
+    self.cLocalGet(0); self.cI64(0); self.cB(0x53);          // a < 0
+    self.cB(0x04); self.cB(0x40);
+    self.cLocalGet(2); self.cLocalGet(1); self.cB(0x7D); self.cLocalSet(2);
+    self.cB(0x0B);
+    self.cLocalGet(1); self.cI64(0); self.cB(0x53);          // b < 0
+    self.cB(0x04); self.cB(0x40);
+    self.cLocalGet(2); self.cLocalGet(0); self.cB(0x7D); self.cLocalSet(2);
+    self.cB(0x0B);
+    self.cLocalGet(2);
+    self.bodyFertig(3, 0, 1);
+  }
+
+  // puts(fd, ptr, len): len < 0 heisst "bis zum Nullbyte" (#1769).
+  fn helferPuts() {
+    self.bodyNeu();
+    self.cLocalGet(2); self.cLocalSet(3);
+    self.cLocalGet(2); self.cI64(0); self.cB(0x53);          // len < 0
+    self.cB(0x04); self.cB(0x40);
+    self.cLocalGet(1); self.cCall(WF_STRLEN); self.cLocalSet(3);
+    self.cB(0x0B);
+    self.cLocalGet(0); self.cB(0xA7);
+    self.cLocalGet(1); self.cB(0xA7);
+    self.cLocalGet(3); self.cB(0xA7);
+    self.cCall(WF_WRITE);
+    self.cI64(0);
+    self.bodyFertig(4, 0, 1);
+  }
+
+  // intToStr(v): Dezimaltext in frischem Speicher, Zeiger zurueck (#2227:
+  // der Puffer muss den Aufruf ueberleben, also vom Haufen und nicht aus dem
+  // Kratzbereich).
+  //
+  // Der Betrag wird VORZEICHENLOS gerechnet: `0 - INT64_MIN` ist wieder
+  // INT64_MIN (project: `0 - n` ist keine Betragsfunktion), als vorzeichenlose
+  // Zahl aber genau 2^63 — div_u/rem_u liefern damit die richtigen Ziffern.
+  fn helferIntStr() {
+    self.bodyNeu();
+    // Locals: die i32-Gruppe steht VOR der i64-Gruppe, daher
+    // l1 = Puffer (i32), l2 = Schreibzeiger (i32), l3 = negativ (i32),
+    // l4 = Betrag (i64). Wer die Gruppen vertauscht, bekommt einen
+    // Typfehler im Modul und nicht einfach ein falsches Ergebnis.
+    self.cI64(24); self.cCall(WF_ALLOC); self.cB(0xA7); self.cLocalSet(1);
+    self.cLocalGet(1); self.cI32(23); self.cB(0x6A); self.cLocalSet(2);
+    self.cLocalGet(2); self.cI32(0); self.cMem(0x3A, 0, 0);   // i32.store8: NUL
+    self.cLocalGet(0); self.cLocalSet(4);
+    self.cI32(0); self.cLocalSet(3);
+    self.cLocalGet(0); self.cI64(0); self.cB(0x53);
+    self.cB(0x04); self.cB(0x40);
+    self.cI64(0); self.cLocalGet(0); self.cB(0x7D); self.cLocalSet(4);
+    self.cI32(1); self.cLocalSet(3);
+    self.cB(0x0B);
+    // Ziffern von hinten
+    self.cB(0x03); self.cB(0x40);                             // loop
+    self.cLocalGet(2); self.cI32(1); self.cB(0x6B); self.cLocalSet(2);
+    self.cLocalGet(2);
+    self.cLocalGet(4); self.cI64(10); self.cB(0x82);          // i64.rem_u
+    self.cB(0xA7); self.cI32(48); self.cB(0x6A);
+    self.cMem(0x3A, 0, 0);
+    self.cLocalGet(4); self.cI64(10); self.cB(0x80); self.cLocalSet(4);  // div_u
+    self.cLocalGet(4); self.cI64(0); self.cB(0x52);           // != 0
+    self.cBrIf(0);
+    self.cB(0x0B);                                            // end loop
+    self.cLocalGet(3);
+    self.cB(0x04); self.cB(0x40);
+    self.cLocalGet(2); self.cI32(1); self.cB(0x6B); self.cLocalSet(2);
+    self.cLocalGet(2); self.cI32(45); self.cMem(0x3A, 0, 0);  // '-'
+    self.cB(0x0B);
+    self.cLocalGet(2); self.cB(0xAD);
+    self.bodyFertig(5, 3, 1);
+  }
+
+  // printInt(fd, v)
+  fn helferPrintInt() {
+    self.bodyNeu();
+    self.cLocalGet(0);
+    self.cLocalGet(1); self.cCall(WF_INTSTR);
+    self.cI64(-1);
+    self.cCall(WF_PUTS);
+    self.bodyFertig(6, 0, 0);
+  }
+
+  // memcpy(dst, src, n) -> dst. `memory.copy` (0xFC 0x0A, bulk-memory) deckt
+  // auch Ueberlappung ab — also memmove-Semantik, die strenger ist als die
+  // von memcpy und nie falscher.
+  fn helferMemcpy() {
+    self.bodyNeu();
+    self.cLocalGet(0); self.cB(0xA7);
+    self.cLocalGet(1); self.cB(0xA7);
+    self.cLocalGet(2); self.cB(0xA7);
+    self.cB(0xFC); self.cB(0x0A); self.cB(0x00); self.cB(0x00);
+    self.cLocalGet(0);
+    self.bodyFertig(7, 0, 0);
+  }
+
+  // memset(dst, byte, n) -> dst
+  fn helferMemset() {
+    self.bodyNeu();
+    self.cLocalGet(0); self.cB(0xA7);
+    self.cLocalGet(1); self.cB(0xA7);
+    self.cLocalGet(2); self.cB(0xA7);
+    self.cB(0xFC); self.cB(0x0B); self.cB(0x00);
+    self.cLocalGet(0);
+    self.bodyFertig(8, 0, 0);
+  }
+
+  // strCopy(s)
+  fn helferStrCopy() {
+    self.bodyNeu();
+    self.cLocalGet(0); self.cCall(WF_STRLEN); self.cLocalSet(1);
+    self.cLocalGet(1); self.cI64(1); self.cB(0x7C); self.cCall(WF_ALLOC); self.cLocalSet(2);
+    self.cLocalGet(2); self.cLocalGet(0);
+    self.cLocalGet(1); self.cI64(1); self.cB(0x7C);
+    self.cCall(WF_MEMCPY); self.cB(0x1A);
+    self.cLocalGet(2);
+    self.bodyFertig(9, 0, 2);
+  }
+
+  // strConcat(a, b)
+  fn helferStrConcat() {
+    self.bodyNeu();
+    self.cLocalGet(0); self.cCall(WF_STRLEN); self.cLocalSet(2);
+    self.cLocalGet(1); self.cCall(WF_STRLEN); self.cLocalSet(3);
+    self.cLocalGet(2); self.cLocalGet(3); self.cB(0x7C); self.cI64(1); self.cB(0x7C);
+    self.cCall(WF_ALLOC); self.cLocalSet(4);
+    self.cLocalGet(4); self.cLocalGet(0); self.cLocalGet(2);
+    self.cCall(WF_MEMCPY); self.cB(0x1A);
+    self.cLocalGet(4); self.cLocalGet(2); self.cB(0x7C);
+    self.cLocalGet(1);
+    self.cLocalGet(3); self.cI64(1); self.cB(0x7C);
+    self.cCall(WF_MEMCPY); self.cB(0x1A);
+    self.cLocalGet(4);
+    self.bodyFertig(10, 0, 3);
+  }
+
+  // strSub(s, start, len): Teilkette in frischem Speicher. Grenzen werden
+  // GEKAPPT, nicht geraten: ein Start hinter dem Ende ergibt die leere
+  // Zeichenkette, eine zu grosse Laenge reicht bis zum Ende.
+  fn helferStrSub() {
+    self.bodyNeu();
+    // l3 = sl, l4 = st, l5 = ln, l6 = p
+    self.cLocalGet(0); self.cCall(WF_STRLEN); self.cLocalSet(3);
+    self.cLocalGet(1); self.cLocalSet(4);
+    self.cLocalGet(4); self.cI64(0); self.cB(0x53);
+    self.cB(0x04); self.cB(0x40); self.cI64(0); self.cLocalSet(4); self.cB(0x0B);
+    self.cLocalGet(4); self.cLocalGet(3); self.cB(0x55);          // st > sl
+    self.cB(0x04); self.cB(0x40); self.cLocalGet(3); self.cLocalSet(4); self.cB(0x0B);
+    self.cLocalGet(2); self.cLocalSet(5);
+    self.cLocalGet(5); self.cI64(0); self.cB(0x53);
+    self.cB(0x04); self.cB(0x40); self.cI64(0); self.cLocalSet(5); self.cB(0x0B);
+    self.cLocalGet(4); self.cLocalGet(5); self.cB(0x7C);
+    self.cLocalGet(3); self.cB(0x55);                             // st+ln > sl
+    self.cB(0x04); self.cB(0x40);
+    self.cLocalGet(3); self.cLocalGet(4); self.cB(0x7D); self.cLocalSet(5);
+    self.cB(0x0B);
+    self.cLocalGet(5); self.cI64(1); self.cB(0x7C); self.cCall(WF_ALLOC); self.cLocalSet(6);
+    self.cLocalGet(6);
+    self.cLocalGet(0); self.cLocalGet(4); self.cB(0x7C);
+    self.cLocalGet(5);
+    self.cCall(WF_MEMCPY); self.cB(0x1A);
+    self.cLocalGet(6); self.cB(0xA7);
+    self.cLocalGet(5); self.cB(0xA7); self.cB(0x6A);
+    self.cI32(0); self.cMem(0x3A, 0, 0);
+    self.cLocalGet(6);
+    self.bodyFertig(11, 0, 4);
+  }
+
+  // Random(): xorshift64 mit dem Zustand bei WASM_RNDSTATE. Dieselben
+  // Schiebeweiten (13, 7, 17) wie der x86-Weg (#1728); 0 ist ein Fixpunkt und
+  // wird deshalb durch den ueblichen Startwert ersetzt.
+  fn helferRandom64() {
+    self.bodyNeu();
+    self.cI32(WASM_RNDSTATE); self.cMem(0x29, 3, 0); self.cLocalSet(0);
+    self.cLocalGet(0); self.cB(0x50);                 // i64.eqz
+    self.cB(0x04); self.cB(0x40);
+    self.cI64(0x2545F4914F6CDD1D); self.cLocalSet(0);
+    self.cB(0x0B);
+    self.cLocalGet(0); self.cLocalGet(0); self.cI64(13); self.cB(0x86); self.cB(0x85); self.cLocalSet(0);
+    self.cLocalGet(0); self.cLocalGet(0); self.cI64(7);  self.cB(0x88); self.cB(0x85); self.cLocalSet(0);
+    self.cLocalGet(0); self.cLocalGet(0); self.cI64(17); self.cB(0x86); self.cB(0x85); self.cLocalSet(0);
+    self.cI32(WASM_RNDSTATE); self.cLocalGet(0); self.cMem(0x37, 3, 0);
+    self.cLocalGet(0);
+    self.bodyFertig(12, 0, 1);
+  }
+
+  // bswap64(x): wasm hat keinen Bytetausch. Drei Stufen (8/16/32) sind die
+  // uebliche Form und kommen ohne Schleife aus.
+  fn helferBswap() {
+    self.bodyNeu();
+    // x = ((x & 0x00FF00FF00FF00FF) << 8) | ((x >>> 8) & 0x00FF00FF00FF00FF)
+    self.cLocalGet(0); self.cI64(0x00FF00FF00FF00FF); self.cB(0x83);
+    self.cI64(8); self.cB(0x86);
+    self.cLocalGet(0); self.cI64(8); self.cB(0x88);
+    self.cI64(0x00FF00FF00FF00FF); self.cB(0x83);
+    self.cB(0x84); self.cLocalSet(1);
+    // x = ((x & 0x0000FFFF0000FFFF) << 16) | ((x >>> 16) & 0x0000FFFF0000FFFF)
+    self.cLocalGet(1); self.cI64(0x0000FFFF0000FFFF); self.cB(0x83);
+    self.cI64(16); self.cB(0x86);
+    self.cLocalGet(1); self.cI64(16); self.cB(0x88);
+    self.cI64(0x0000FFFF0000FFFF); self.cB(0x83);
+    self.cB(0x84); self.cLocalSet(1);
+    // x = rotl(x, 32) — tauscht die beiden Haelften
+    self.cLocalGet(1); self.cI64(32); self.cB(0x89);
+    self.bodyFertig(13, 0, 1);
+  }
+
+  // ------------------------------------------------------------------------
+  // Eine Funktion
+  // ------------------------------------------------------------------------
+
+  fn emitFunc(fid: int64) {
+    self.slotRecCur := self._slotRecVon(fid);        // #2270
+    self.paramCount := self.getFuncParamCount(fid);
+    var slots: int64 := self._rahmenSlots(fid);
+    if slots < IR_BARG_SLOTS + self.paramCount { slots := IR_BARG_SLOTS + self.paramCount; }
+    if slots < 1 { slots := 1; }
+    self.frameBytes := slots * 8;
+    if (self.frameBytes & 15) != 0 { self.frameBytes := (self.frameBytes + 16) & -16; }
+    self.fpLocal := self.paramCount;
+    self.pcLocal := self.paramCount + 1;
+    self.bloeckeSuchen(fid);
+    self.bodyNeu();
+
+    // --- Prolog: Rahmen vom Keller nehmen
+    self.cGlobalGet(WG_SP);
+    self.cI32(self.frameBytes);
+    self.cB(0x6B);                                   // i32.sub
+    self.cLocalTee(self.fpLocal);
+    self.cGlobalSet(WG_SP);
+    // Kellerueberlauf faellt SOFORT auf und nicht als ueberschriebene Daten.
+    self.cLocalGet(self.fpLocal);
+    self.cGlobalGet(WG_STACKLOW);
+    self.cB(0x49);                                   // i32.lt_u
+    self.cFalleWenn();
+    // Parameter in ihre Slots (IR_BARG_SLOTS + k) — dasselbe Gegenstueck wie
+    // der Spill in emitFunc von arm64/xtensa (#1388, #1782).
+    var k: int64 := 0;
+    while k < self.paramCount {
+      self.cLocalGet(self.fpLocal);
+      self.cLocalGet(k);
+      self.cMem(0x37, 3, self.slotOff(IR_BARG_SLOTS + k));
+      k := k + 1;
+    }
+    self.cI32(0);
+    self.cLocalSet(self.pcLocal);
+
+    // --- Verteiler (siehe Zeichnung im Kopf)
+    var n: int64 := self.blkCount - 1;
+    self.cB(0x02); self.cB(0x40);                    // block $ende
+    self.cB(0x03); self.cB(0x40);                    // loop  $oben
+    self.cB(0x02); self.cB(0x40);                    // block $default
+    var j: int64 := 0;
+    while j <= n { self.cB(0x02); self.cB(0x40); j := j + 1; }   // B(n) .. B(0)
+    self.cLocalGet(self.pcLocal);
+    self.cB(0x0E);                                   // br_table
+    self.cLeb(n + 1);
+    var t: int64 := 0;
+    while t <= n { self.cLeb(t); t := t + 1; }
+    self.cLeb(n + 1);                                // default → $default
+
+    // Die Befehle werden EINMAL durchlaufen, nicht je Grundblock neu: ein
+    // Durchlauf je Block waere Bloecke x Befehle, und bei 12000 Bloecken
+    // (gemessen an einer erzeugten Funktion mit 6000 `if`) stand der
+    // Uebersetzer damit minutenlang. Der Blockwechsel schliesst stattdessen
+    // genau so viele Bloecke, wie die Blocknummer gestiegen ist -- auch leere
+    // Bloecke brauchen ihr `end`, sonst verschiebt sich die ganze
+    // Schachtelung.
+    var start: int64 := self.getFuncInstrStart(fid);
+    var anz:   int64 := self.getFuncInstrCount(fid);
+    var blk: int64 := 0;
+    self.cB(0x0B);                                   // end B(0)
+    var i: int64 := 0;
+    while i < anz {
+      var bi: int64 := peek64(self.blkOfInstr + i * 8);
+      while bi > blk { blk := blk + 1; self.cB(0x0B); }
+      self.emitInstr(fid, start + i, blk);
+      i := i + 1;
+    }
+    while blk < n { blk := blk + 1; self.cB(0x0B); }
+    self.cBr(self.tiefeEnde(n));                     // letzter Block faellt heraus
+    self.cB(0x0B);                                   // end $default
+    self.cB(0x00);                                   // unreachable: pc gibt es nicht
+    self.cB(0x0B);                                   // end loop
+    self.cB(0x0B);                                   // end $ende
+    self.cEpilog();
+
+    self.bodyFertig(WASM_HELFER_ANZ + fid, 2, 0);    // fp und pc
+    self.slotRecCur := 0;
+  }
+
+  // ------------------------------------------------------------------------
+  // Modul zusammensetzen
+  // ------------------------------------------------------------------------
+
+  fn helferArity(nr: int64): int64 {
+    if nr == 0  { return 1; }   // alloc
+    if nr == 1  { return 1; }   // strlen
+    if nr == 2  { return 2; }   // umulhi
+    if nr == 3  { return 2; }   // mulhi
+    if nr == 4  { return 3; }   // puts
+    if nr == 5  { return 1; }   // intToStr
+    if nr == 6  { return 2; }   // printInt
+    if nr == 7  { return 3; }   // memcpy
+    if nr == 8  { return 3; }   // memset
+    if nr == 9  { return 1; }   // strCopy
+    if nr == 10 { return 2; }   // strConcat
+    if nr == 11 { return 3; }   // strSub
+    if nr == 12 { return 0; }   // Random
+    if nr == 13 { return 1; }   // bswap64
+    EPrintStrLn("error: wasm32: unbekannter Helfer -- helferArity und die Rumpfliste sind auseinandergelaufen."c);
+    exit(1);
+    return 0;
+  }
+
+  fn typFuerArity(k: int64): int64 { return 3 + k; }
+
+  pub fn emit(): int64 {
+    var fc: int64 := self.getFuncCount();
+    var gCount: int64 := peek64(self.ir + IR_MOD_OFF_GLOBALLEN);
+    self.globBase := WASM_DATA_BASE;
+    self.strBase  := WASM_DATA_BASE + gCount * 8;
+    self.bodyIdx  := alloc((WASM_HELFER_ANZ + fc + 1) * 16);
+
+    // hoechste Argumentzahl: Helfer bringen 3 mit
+    self.maxArity := 3;
+    var i: int64 := 0;
+    while i < fc {
+      var pz: int64 := self.getFuncParamCount(i);
+      if pz > self.maxArity { self.maxArity := pz; }
+      i := i + 1;
+    }
+
+    // --- Rumpfe
+    self.helferAlloc();
+    self.helferStrlen();
+    self.helferUmulhi();
+    self.helferMulhi();
+    self.helferPuts();
+    self.helferIntStr();
+    self.helferPrintInt();
+    self.helferMemcpy();
+    self.helferMemset();
+    self.helferStrCopy();
+    self.helferStrConcat();
+    self.helferStrSub();
+    self.helferRandom64();
+    self.helferBswap();
+    i := 0;
+    while i < fc { self.emitFunc(i); i := i + 1; }
+
+    // --- Speicherkarte steht erst jetzt fest
+    var datEnde:  int64 := self.strBase + self.strDatLen;
+    var stackLow: int64 := (datEnde + 15) & -16;
+    var stackTop: int64 := stackLow + WASM_STACK_BYTES;
+    var heapBase: int64 := stackTop;
+    var seiten:   int64 := (heapBase + WASM_PAGE - 1) / WASM_PAGE + 1;
+
+    // --- Kopf
+    self.oB(0x00); self.oB(0x61); self.oB(0x73); self.oB(0x6D);
+    self.oB(0x01); self.oB(0x00); self.oB(0x00); self.oB(0x00);
+
+    // --- Sektion 1: Typen
+    self.secLen := 0;
+    self.sLeb(3 + self.maxArity + 1);
+    self.sB(0x60); self.sLeb(3); self.sB(WT_I32); self.sB(WT_I32); self.sB(WT_I32); self.sLeb(0);           // write
+    self.sB(0x60); self.sLeb(2); self.sB(WT_I32); self.sB(WT_I32); self.sLeb(1); self.sB(WT_I32);           // random
+    self.sB(0x60); self.sLeb(1); self.sB(WT_I32); self.sLeb(0);                                            // exit
+    var a: int64 := 0;
+    while a <= self.maxArity {
+      self.sB(0x60);
+      self.sLeb(a);
+      var q: int64 := 0;
+      while q < a { self.sB(WT_I64); q := q + 1; }
+      self.sLeb(1); self.sB(WT_I64);
+      a := a + 1;
+    }
+    self.sektionSchreiben(1);
+
+    // --- Sektion 2: Importe
+    self.secLen := 0;
+    self.sLeb(3);
+    self.sName("env"c); self.sName("write"c);  self.sB(0x00); self.sLeb(0);
+    self.sName("env"c); self.sName("random"c); self.sB(0x00); self.sLeb(1);
+    self.sName("env"c); self.sName("exit"c);   self.sB(0x00); self.sLeb(2);
+    self.sektionSchreiben(2);
+
+    // --- Sektion 3: Funktionen
+    self.secLen := 0;
+    self.sLeb(WASM_HELFER_ANZ + fc);
+    var h: int64 := 0;
+    while h < WASM_HELFER_ANZ { self.sLeb(self.typFuerArity(self.helferArity(h))); h := h + 1; }
+    i := 0;
+    while i < fc { self.sLeb(self.typFuerArity(self.getFuncParamCount(i))); i := i + 1; }
+    self.sektionSchreiben(3);
+
+    // --- Sektion 5: Speicher (ohne Obergrenze, damit alloc wachsen kann)
+    self.secLen := 0;
+    self.sLeb(1); self.sB(0x00); self.sLeb(seiten);
+    self.sektionSchreiben(5);
+
+    // --- Sektion 6: Globale
+    self.secLen := 0;
+    self.sLeb(WASM_GLOB_ANZ);
+    self.sB(WT_I32); self.sB(0x01); self.sB(0x41); self.sSleb(stackTop);      self.sB(0x0B);
+    self.sB(WT_I32); self.sB(0x01); self.sB(0x41); self.sSleb(heapBase);      self.sB(0x0B);
+    self.sB(WT_I32); self.sB(0x00); self.sB(0x41); self.sSleb(stackLow);      self.sB(0x0B);
+    self.sB(WT_I32); self.sB(0x00); self.sB(0x41); self.sSleb(self.globBase); self.sB(0x0B);
+    self.sB(WT_I32); self.sB(0x00); self.sB(0x41); self.sSleb(self.strBase);  self.sB(0x0B);
+    self.sektionSchreiben(6);
+
+    // --- Sektion 7: Exporte (Speicher und jede Funktion unter ihrem Namen)
+    self.secLen := 0;
+    self.sLeb(fc + 1);
+    self.sName("memory"c); self.sB(0x02); self.sLeb(0);
+    i := 0;
+    while i < fc {
+      // Lyx erlaubt mehrere Funktionen gleichen Namens (Ueberladung nach
+      // Argumentzahl, und die doppelt liegende stdlib bringt denselben Namen
+      // zweimal). Ein wasm-Modul kann denselben Export aber nur EINMAL
+      // tragen. Die erste behaelt ihren Namen, jede weitere bekommt "$<id>"
+      // angehaengt. Abgewiesen wird hier nichts: aufgerufen wird im Modul
+      // ueber die Nummer, der Name betrifft nur den Wirt. `--verbose` nennt
+      // die umbenannten.
+      var ni: int64 := self.getFuncNamePtr(i);
+      var nl: int64 := self.getFuncNameLen(i);
+      var dupl: int64 := 0;
+      var j2: int64 := 0;
+      while j2 < i {
+        if self.getFuncNameLen(j2) == nl {
+          var gleich: int64 := 1;
+          var c2: int64 := 0;
+          while c2 < nl {
+            if peek8(ni + c2) != peek8(self.getFuncNamePtr(j2) + c2) { gleich := 0; }
+            c2 := c2 + 1;
+          }
+          if gleich != 0 { dupl := dupl + 1; }
+        }
+        j2 := j2 + 1;
+      }
+      if dupl == 0 {
+        self.sNameLen(ni, nl);
+      } else {
+        var zi: int64 := i;
+        var stellen: int64 := 1;
+        var teil: int64 := zi;
+        while teil >= 10 { stellen := stellen + 1; teil := teil / 10; }
+        self.sLeb(nl + 1 + stellen);
+        var c4: int64 := 0;
+        while c4 < nl { self.sB(peek8(ni + c4)); c4 := c4 + 1; }
+        self.sB(36);                              // '$'
+        var pot: int64 := 1;
+        var p2: int64 := 1;
+        while p2 < stellen { pot := pot * 10; p2 := p2 + 1; }
+        while pot > 0 {
+          self.sB(48 + ((zi / pot) % 10));
+          pot := pot / 10;
+        }
+      }
+      self.sB(0x00);
+      self.sLeb(WASM_FUNC_BASE + i);
+      i := i + 1;
+    }
+    self.sektionSchreiben(7);
+
+    // --- Sektion 10: Code
+    self.secLen := 0;
+    self.sLeb(WASM_HELFER_ANZ + fc);
+    var fn2: int64 := 0;
+    while fn2 < (WASM_HELFER_ANZ + fc) {
+      var off: int64 := peek64(self.bodyIdx + fn2 * 16 + 0);
+      var len: int64 := peek64(self.bodyIdx + fn2 * 16 + 8);
+      self.sLeb(len);
+      var c3: int64 := 0;
+      while c3 < len { self.sB(peek8(self.bodies + off + c3)); c3 := c3 + 1; }
+      fn2 := fn2 + 1;
+    }
+    self.sektionSchreiben(10);
+
+    // --- Sektion 11: Daten
+    //   1. das Umbruchbyte
+    //   2. die Modulvariablen mit ihren Anfangswerten, dahinter die Literale
+    self.secLen := 0;
+    self.sLeb(2);
+    self.sB(0x00); self.sB(0x41); self.sSleb(WASM_NL); self.sB(0x0B);
+    self.sLeb(1); self.sB(0x0A);
+    self.sB(0x00); self.sB(0x41); self.sSleb(WASM_DATA_BASE); self.sB(0x0B);
+    self.sLeb(gCount * 8 + self.strDatLen);
+    var gBuf: int64 := peek64(self.ir + IR_MOD_OFF_GLOBALBUF);
+    var gi: int64 := 0;
+    while gi < gCount {
+      var gv: int64 := 0;
+      if gBuf != 0 { gv := peek64(gBuf + gi * 8); }
+      var bz: int64 := 0;
+      while bz < 8 { self.sB((gv >> (bz * 8)) & 0xFF); bz := bz + 1; }
+      gi := gi + 1;
+    }
+    var si: int64 := 0;
+    while si < self.strDatLen { self.sB(peek8(self.strDat + si)); si := si + 1; }
+    self.sektionSchreiben(11);
+
+    return self.outLen;
+  }
+
+  // ------------------------------------------------------------------------
+  // Oeffentliche Schnittstelle
+  // ------------------------------------------------------------------------
+
+  pub fn init(irMod: int64) {
+    self.ir := irMod;
+    self.out := alloc(262144);    self.outCap := 262144;    self.outLen := 0;
+    self.sec := alloc(262144);    self.secCap := 262144;    self.secLen := 0;
+    self.cb  := alloc(65536);     self.cbCap  := 65536;     self.cbLen  := 0;
+    self.bodies := alloc(262144); self.bodiesCap := 262144; self.bodiesLen := 0;
+    self.strDat := alloc(8192);   self.strDatCap := 8192;   self.strDatLen := 0;
+    self.bodyIdx    := 0;
+    self.blkOfInstr := 0;
+    self.lblBlk     := 0;
+    self.lblCap     := 0;
+    self.blkCount   := 0;
+    self.slotRecCur := 0;
+    self.frameBytes := 0;
+    self.paramCount := 0;
+    self.fpLocal    := 0;
+    self.pcLocal    := 1;
+    self.maxArity   := 3;
+    self.globBase   := WASM_DATA_BASE;
+    self.strBase    := WASM_DATA_BASE;
+    self.curOp      := -1;
+    self.curIdx     := -1;
+  }
+
+  pub fn getModulBuf(): int64 { return self.out; }
+  pub fn getModulLen(): int64 { return self.outLen; }
+
+  pub fn WriteModule(path: pchar) {
+    EmitWriteFile(path, self.out, self.outLen);
+  }
+}

@@ -21,7 +21,7 @@ LYXC_LICENSE_REQUIRED ?= 0
 UNITS_SRC := $(shell find std  -name "*.lyx" | sort)
 DATA_SRC  := $(shell find data -name "*.lyx" | sort)
 
-VERSION   := 1.2.54A
+VERSION   := 1.2.54B
 VERSION_DATE := 2026-12-01
 DEB_NAME  := lyxc-$(VERSION).deb
 PKG_DIR   := lyx-compiler
@@ -348,6 +348,8 @@ test: lyxc
 	@echo "--- #2626: std.time auf lyxos, beide Bauwege am Erzeugnis ---"
 	@bash tests/lyxos_std_time_2626_test.sh
 	@bash tests/lyxos_syscall_ist_test.sh
+	@echo "--- #2121: wasm32-Ziel, Differenztest gegen x86-64 unter Node ---"
+	@bash tests/wasm32_2121_test.sh
 	@bash tests/lyxos_alloc_groesse_test.sh
 	@bash tests/asm_listing_datei_test.sh
 	@bash tests/feld_endian_test.sh
