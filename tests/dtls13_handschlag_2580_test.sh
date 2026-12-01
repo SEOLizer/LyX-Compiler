@@ -92,6 +92,7 @@ import std.crypto.der;
 import std.crypto.x509;
 import std.crypto.ed25519;
 import std.net.dtls13;
+import std.net.tls_kern;
 import std.net.tls_config;
 
 fn ladeDer(pfad: pchar, label: pchar, derOut: int64): int64 {
@@ -271,6 +272,80 @@ fn main(): int64 {
   Print("gekippt "); PrintInt(fahren(peek64(svp), peek64(clp), 0, 0, 1, whp)); PrintLn("");
   Print("gekippt-fertig "); PrintInt(DtlsFertig(peek64(svp)) + DtlsFertig(peek64(clp))); PrintLn("");
   Print("gekippt-wiederholungen-positiv "); PrintInt(peek64(whp) > 0); PrintLn("");
+
+  // ── Fall 8 (#2699): der Server stellt ein Ticket aus ────────────────────
+  //
+  // Erst die Voraussetzung: ohne Ticketschluessel darf KEIN Ticket
+  // entstehen. Danach mit Schluessel — und der Client muss es haben.
+  // Gemessen wird am Ticket, nicht am Handschlag: der gelingt auch ohne.
+  if (!aufbauen(cfgS, cfgC, svp, clp)) { PrintLn("AUFBAUFEHLER"); return 1; }
+  poke64(whp, 0);
+  fahren(peek64(svp), peek64(clp), 0, 0, 0, whp);
+  Print("ohne-schluessel-kein-ticket "); PrintInt(DtlsTicketDa(peek64(clp))); PrintLn("");
+
+  var tkk: int64 := alloc(32);
+  var ti: int64 := 0;
+  while (ti < 32) { poke8(tkk + ti, 0x30 + ti); ti := ti + 1; }
+  TlsConfigTicketSchluessel(cfgS, 1, tkk, 7200);
+  if (!aufbauen(cfgS, cfgC, svp, clp)) { PrintLn("AUFBAUFEHLER"); return 1; }
+  poke64(whp, 0);
+  Print("mit-schluessel-rc "); PrintInt(fahren(peek64(svp), peek64(clp), 0, 0, 0, whp));
+  Print(" ticket "); PrintInt(DtlsTicketDa(peek64(clp)));
+  Print(" laenge-plausibel ");
+  PrintInt(DtlsTicketLaenge(peek64(clp)) > 40 && DtlsTicketLaenge(peek64(clp)) <= 128);
+  Print(" suite ");
+  PrintInt(DtlsTicketSuite(peek64(clp)) == DtlsSuite(peek64(clp)));
+  PrintLn("");
+
+  // ── Fall 9 (#2699): Wiederaufnahme mit dem Ticket ───────────────────────
+  //
+  // Der Ticketschluessel steht seit Fall 8. Jetzt das Ticket aus der ersten
+  // Verbindung in eine ZWEITE einsetzen und messen, dass BEIDE Seiten die
+  // Wiederaufnahme sehen — ein Handschlag gelingt auch ohne sie.
+  var troh: int64 := alloc(256);
+  var tn: int64 := DtlsTicketRoh(peek64(clp), troh, 256);
+  var tsuite: int64 := DtlsTicketSuite(peek64(clp));
+  var tpsk: int64 := alloc(64);
+  var tpl: int64 := DtlsTicketPsk(peek64(clp), tpsk, 64);
+  Print("ticket-ausgelesen "); PrintInt(tn > 0 && tpl > 0); PrintLn("");
+
+  if (!aufbauen(cfgS, cfgC, svp, clp)) { PrintLn("AUFBAUFEHLER"); return 1; }
+  Print("einsetzen ");
+  PrintInt(DtlsTicketEinsetzen(peek64(clp), troh, tn, tsuite,
+                               DtlsSuiteHashLen(tsuite), 0, tpsk, tpl));
+  PrintLn("");
+  poke64(whp, 0);
+  Print("wiederaufnahme-rc "); PrintInt(fahren(peek64(svp), peek64(clp), 0, 0, 0, whp));
+  Print(" fertig "); PrintInt(DtlsFertig(peek64(svp)) + DtlsFertig(peek64(clp)));
+  Print(" beide-sehen-es ");
+  PrintInt(DtlsWiederaufgenommen(peek64(svp)) + DtlsWiederaufgenommen(peek64(clp)));
+  Print(" geheimnis-gleich ");
+  var wa: int64 := DtlsAnwendungsgeheimnis(peek64(svp), true, g1, 64);
+  var wb: int64 := DtlsAnwendungsgeheimnis(peek64(clp), false, g2, 64);
+  PrintInt(wa > 0 && wb == wa && gleich(g1, g2, wa));
+  PrintLn("");
+
+  // Gegenprobe 1: ein VERFAELSCHTES Ticket. Der Binder stimmt dann nicht
+  // mehr zum Siegel — der Server muss voll verhandeln oder abbrechen, auf
+  // keinen Fall wiederaufnehmen.
+  if (!aufbauen(cfgS, cfgC, svp, clp)) { PrintLn("AUFBAUFEHLER"); return 1; }
+  poke8(troh + tn / 2, peek8(troh + tn / 2) ^ 0x40);
+  DtlsTicketEinsetzen(peek64(clp), troh, tn, tsuite, DtlsSuiteHashLen(tsuite), 0, tpsk, tpl);
+  poke64(whp, 0);
+  var rcv: int64 := fahren(peek64(svp), peek64(clp), 0, 0, 0, whp);
+  Print("verfaelscht-keine-wiederaufnahme ");
+  PrintInt(DtlsWiederaufgenommen(peek64(svp)));
+  Print(" fertig-oder-abbruch "); PrintInt(rcv == 0 || rcv < 0);
+  PrintLn("");
+  poke8(troh + tn / 2, peek8(troh + tn / 2) ^ 0x40);   // zurueckdrehen
+
+  // Gegenprobe 2: ohne eingesetztes Ticket gibt es keine Wiederaufnahme,
+  // obwohl der Server Tickets ausstellt.
+  if (!aufbauen(cfgS, cfgC, svp, clp)) { PrintLn("AUFBAUFEHLER"); return 1; }
+  poke64(whp, 0);
+  Print("ohne-ticket-rc "); PrintInt(fahren(peek64(svp), peek64(clp), 0, 0, 0, whp));
+  Print(" wiederaufnahme "); PrintInt(DtlsWiederaufgenommen(peek64(svp)));
+  PrintLn("");
 
   // ── Fall 6 (#2690): jede Suite einzeln, und beide Seiten gemessen ───────
   //
@@ -523,6 +598,17 @@ zeile gekippt-fertig 2
 zeile gekippt-wiederholungen-positiv 1
 
 # ── #2691 ───────────────────────────────────────────────────────────────────
+# ── #2699: Ticketausstellung ────────────────────────────────────────────────
+zeile ohne-schluessel-kein-ticket 0
+zeile mit-schluessel-rc "0 ticket 1 laenge-plausibel 1 suite 1"
+
+# ── #2699: Wiederaufnahme ───────────────────────────────────────────────────
+zeile ticket-ausgelesen 1
+zeile einsetzen 1
+zeile wiederaufnahme-rc "0 fertig 2 beide-sehen-es 2 geheimnis-gleich 1"
+zeile verfaelscht-keine-wiederaufnahme "0 fertig-oder-abbruch 1"
+zeile ohne-ticket-rc "0 wiederaufnahme 0"
+
 # ── #2690 ───────────────────────────────────────────────────────────────────
 zeile_roh() {
   ist="$(grep -m1 "^$1 " "$TMP/aus.txt")"

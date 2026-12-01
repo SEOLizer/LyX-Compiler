@@ -44,6 +44,13 @@ import std.crypto.sha512;
 import std.crypto.ec;
 import std.crypto.ct;
 import std.string;
+// #2699: fuer das Ticketsiegel. Der Umzug von tls13.lyx hierher war die
+// Voraussetzung dafuer, dass DTLS Tickets AUSGEBEN und LESEN kann, ohne eine
+// zweite Fassung des Formats zu bekommen — und das Format MUSS dasselbe sein,
+// weil es dasselbe Protokoll ist.
+import std.crypto.aesgcm;
+import std.crypto.rand;
+import std.net.tls_config;
 
 // ── Schluesselgruppen ────────────────────────────────────────────────────
 //
@@ -88,6 +95,132 @@ pub fn TkGruppenKurve(grp: int64): int64 {
     if (grp == 0x0017) { return EC_P256; }
     if (grp == 0x0018) { return EC_P384; }
     return 0 - 1;
+}
+
+// ── Sitzungstickets (#2699, Format aus #2577) ────────────────────────────
+//
+// Umgezogen aus std/net/tls13.lyx, wo es privat war und am Verbindungsblock
+// hing (fuenf Felder plus dessen Kratzraum). DTLS braucht dasselbe Format:
+// ein Ticket ist ein gesiegelter Blob, den NUR der Server liest, und ein
+// Server, der beides spricht, muss sein eigenes Ticket auch dann wiederlesen
+// koennen, wenn es ueber die andere Fassung ausgegeben wurde. Zwei Fassungen
+// desselben Formats waeren genau die "zweite Stelle" aus dem Kopf dieser
+// Unit.
+//
+// Die Parameter sind jetzt ausdruecklich statt aus einem Verbindungsblock
+// gelesen: Konfiguration (traegt Schluessel, Generation, Lebensdauer),
+// Suite, Hashlaenge, das res_master-Geheimnis, die Uhr und ein Kratzplatz
+// des Aufrufers. Ein Bereich, eine Rolle.
+//
+// Gestalt: Fassung | Generation | Nonce(12) | AES-GCM(Suite, hl, Auszeit,
+// Lebensdauer, hl, PSK) | Tag(16). Der Kopf ist die AAD der ersten zwei Byte.
+pub fn TkTicketFassung(): int64 { return 1; }
+pub fn TkTicketKopf(): int64    { return 14; }   // Fassung + Generation + Nonce
+pub fn TkTicketTag(): int64     { return 16; }
+pub fn TkTicketRumpfFest(): int64 { return 16; }
+pub fn TkTicketMax(): int64     { return 128; }  // 14 + 16 + 64 + 16 = 110
+
+// Ein Ticket siegeln. `scr` braucht mindestens 80 Byte (16 + hl).
+// Rueckgabe: Laenge in `out`, oder 0 — und 0 heisst immer "kein Ticket",
+// nie "halbes Ticket".
+pub fn TkTicketSiegeln(cfg: int64, suite: int64, hashLen: int64,
+                       resSecret: int64, jetzt: int64,
+                       tnonce: int64, tnonceLen: int64,
+                       scr: int64, out: int64): int64 {
+    if (cfg == 0 || resSecret == 0 || out == 0 || scr == 0) { return 0; }
+    if (hashLen != 32 && hashLen != 48) { return 0; }
+    var gen: int64 := TlsCfgTicketGen(cfg);
+    if (gen == 0) { return 0; }                  // kein Schluessel: keine Tickets
+    var key: int64 := TlsCfgTicketKey(cfg, gen);
+    if (key == 0) { return 0; }
+    var leben: int64 := TlsCfgTicketLeben(cfg);
+
+    poke8(out, TkTicketFassung());
+    poke8(out + 1, gen);
+    var gnonce: int64 := out + 2;
+    if (RandBytesExact(gnonce, 12) != 12) { return 0; }
+
+    var pt: int64 := scr;
+    poke8(pt, (suite >> 8) & 0xFF);
+    poke8(pt + 1, suite & 0xFF);
+    poke8(pt + 2, hashLen);
+    var i: int64 := 0;
+    while (i < 8) { poke8(pt + 3 + i, (jetzt >> (56 - i * 8)) & 0xFF); i := i + 1; }
+    i := 0;
+    while (i < 4) { poke8(pt + 11 + i, (leben >> (24 - i * 8)) & 0xFF); i := i + 1; }
+    poke8(pt + 15, hashLen);
+    // Der ABGELEITETE PSK, nicht das res_master.
+    if (!HkdfExpandLabel(hashLen, resSecret, hashLen, "resumption"c as int64, 10,
+                         tnonce, tnonceLen, pt + 16, hashLen)) {
+        SecureZero(pt, TkTicketRumpfFest() + hashLen);
+        return 0;
+    }
+    var ptLen: int64 := TkTicketRumpfFest() + hashLen;
+
+    var ct: int64 := out + TkTicketKopf();
+    var tag: int64 := ct + ptLen;
+    if (!AesGcmSeal(key, 32, gnonce, 12, out, 2, pt, ptLen, ct, tag, TkTicketTag())) {
+        SecureZero(pt, ptLen);
+        return 0;
+    }
+    SecureZero(pt, ptLen);
+    return TkTicketKopf() + ptLen + TkTicketTag();
+}
+
+// Ein Ticket oeffnen. `auszeitOut` nimmt die AUSSTELLZEIT aus dem gesiegelten
+// Ticket auf — der Wiederholungsschutz braucht genau die, denn das vom
+// Client gemeldete Alter ist seine Behauptung. `scr` wie oben.
+// Rueckgabe: die Hashlaenge, oder 0. Bei 0 verlaesst KEIN Klartext die
+// Funktion.
+pub fn TkTicketOeffnen(cfg: int64, tkt: int64, tktLen: int64, jetzt: int64,
+                       suiteOut: int64, hlOut: int64, secOut: int64,
+                       auszeitOut: int64, scr: int64): int64 {
+    if (cfg == 0 || tkt == 0 || scr == 0) { return 0; }
+    if (tktLen < TkTicketKopf() + TkTicketRumpfFest() + TkTicketTag()) { return 0; }
+    if (tktLen > TkTicketMax()) { return 0; }
+    if ((peek8(tkt) & 0xFF) != TkTicketFassung()) { return 0; }
+    var gen: int64 := peek8(tkt + 1) & 0xFF;
+    // BEIDE Generationen sind annehmbar, solange sie gesetzt sind — die
+    // vorige deshalb, damit ein Schluesselwechsel nicht alle ausgegebenen
+    // Tickets im selben Augenblick wertlos macht.
+    var key: int64 := TlsCfgTicketKey(cfg, gen);
+    if (key == 0) { return 0; }
+
+    var ctLen: int64 := tktLen - TkTicketKopf() - TkTicketTag();
+    if (ctLen < TkTicketRumpfFest()) { return 0; }
+    var pt: int64 := scr;
+    var ct: int64 := tkt + TkTicketKopf();
+    if (!AesGcmOpen(key, 32, tkt + 2, 12, tkt, 2, ct, ctLen,
+                    ct + ctLen, TkTicketTag(), pt)) {
+        // Tag falsch: verfaelscht, fremder Schluessel oder Muell.
+        SecureZero(pt, ctLen);
+        return 0;
+    }
+
+    var hl: int64 := peek8(pt + 2) & 0xFF;
+    if (hl != 32 && hl != 48) { SecureZero(pt, ctLen); return 0; }
+    if (ctLen != TkTicketRumpfFest() + hl) { SecureZero(pt, ctLen); return 0; }
+    if ((peek8(pt + 15) & 0xFF) != hl) { SecureZero(pt, ctLen); return 0; }
+
+    var aus: int64 := 0;
+    var i: int64 := 0;
+    while (i < 8) { aus := (aus << 8) | (peek8(pt + 3 + i) & 0xFF); i := i + 1; }
+    var leben: int64 := 0;
+    i := 0;
+    while (i < 4) { leben := (leben << 8) | (peek8(pt + 11 + i) & 0xFF); i := i + 1; }
+
+    // Zu alt oder aus der Zukunft: beides ist unbrauchbar. Die Uhr des
+    // SERVERS entscheidet.
+    if (jetzt < aus) { SecureZero(pt, ctLen); return 0; }
+    if (jetzt - aus > leben) { SecureZero(pt, ctLen); return 0; }
+
+    poke64(suiteOut, ((peek8(pt) & 0xFF) << 8) | (peek8(pt + 1) & 0xFF));
+    poke64(hlOut, hl);
+    if (auszeitOut != 0) { poke64(auszeitOut, aus); }
+    i := 0;
+    while (i < hl) { poke8(secOut + i, peek8(pt + 16 + i)); i := i + 1; }
+    SecureZero(pt, ctLen);
+    return hl;
 }
 
 // ── Kodierung von Feldern ────────────────────────────────────────────────
@@ -285,9 +418,19 @@ con TR_EXTPOS:   int64 := 40;    // Abstand des Erweiterungs-Laengenfeldes
                                  // VOM NACHRICHTENANFANG (nicht Adresse:
                                  // TkExtSuchen nimmt Puffer und Abstand)
 con TR_EXTLEN:   int64 := 48;    // noch verfuegbare Byte ab TR_EXTPOS
-con TR_GROESSE:  int64 := 56;
+// #2689: nur DTLS. Das ClientHello in DTLS traegt nach der session_id ein
+// `legacy_cookie<0..255>` (RFC 9147 §5.3), das TLS nicht hat.
+con TR_CKPOS:    int64 := 56;
+con TR_CKLEN:    int64 := 64;
+con TR_GROESSE:  int64 := 56;        // TLS: das gemeinsame Vorderteil
+con TR_GROESSE_DTLS: int64 := 72;    // DTLS: dazu die zwei Cookie-Felder
 
 pub fn TkRahmenGroesse(): int64 { return TR_GROESSE; }
+// #2689: Der DTLS-Rahmen ist GROESSER, weil er die Cookie-Felder mitfuehrt.
+// Zwei Angaben und nicht eine: so kann der TLS-Aufrufer seinen 56-Byte-Platz
+// behalten, und der DTLS-Aufrufer bekommt nicht still zu wenig.
+// TkChRahmenDtls schreibt bis TR_GROESSE_DTLS, TkChRahmen nur bis TR_GROESSE.
+pub fn TkRahmenGroesseDtls(): int64 { return TR_GROESSE_DTLS; }
 pub fn TkRahmenRandom(r: int64): int64   { return peek64(r + TR_RANDOM); }
 pub fn TkRahmenSidPos(r: int64): int64   { return peek64(r + TR_SIDPOS); }
 pub fn TkRahmenSidLen(r: int64): int64   { return peek64(r + TR_SIDLEN); }
@@ -339,6 +482,54 @@ pub fn TkChRahmen(pos: int64, len: int64, r: int64): int64 {
     poke64(r + TR_EXTLEN, len - p);
     return 0;
 }
+
+// #2689: ClientHello-Rahmen in der DTLS-Gestalt.
+//
+// Der Unterschied zu TkChRahmen ist EIN Feld: nach der legacy_session_id
+// folgt ein `legacy_cookie<0..255>` (RFC 9147 §5.3). TLS 1.3 hat es nicht,
+// DTLS 1.3 behaelt es aus Vereinbarkeitsgruenden — und ohne es verschiebt
+// sich alles danach, was auf der Gegenseite als `decode_error` ankommt.
+//
+// Eine EIGENE Funktion und kein Schalter an TkChRahmen: der TLS-Weg soll von
+// dieser Unterscheidung nichts wissen muessen, und ein Schalter waere die
+// Stelle, an der man ihn vergisst. Die beiden muessen uebereinstimmen, wenn
+// sich das gemeinsame Vorderteil aendert.
+pub fn TkChRahmenDtls(pos: int64, len: int64, r: int64): int64 {
+    if (len < 39) { return 0 - 1; }
+    poke64(r + TR_RANDOM, pos + 2);
+    var sidLen: int64 := peek8(pos + 34) & 0xFF;
+    if (sidLen > 32) { return 0 - 2; }
+    poke64(r + TR_SIDPOS, pos + 35);
+    poke64(r + TR_SIDLEN, sidLen);
+
+    var p: int64 := 35 + sidLen;
+    if (len < p + 1) { return 0 - 1; }
+    var ckLen: int64 := peek8(pos + p) & 0xFF;
+    p := p + 1;
+    if (p + ckLen > len) { return 0 - 1; }
+    poke64(r + TR_CKPOS, pos + p);
+    poke64(r + TR_CKLEN, ckLen);
+    p := p + ckLen;
+
+    if (len < p + 2) { return 0 - 1; }
+    var csLen: int64 := TkR16(pos, p);
+    p := p + 2;
+    if (p + csLen > len) { return 0 - 1; }
+    poke64(r + TR_SUITEPOS, pos + p);
+    poke64(r + TR_SUITELEN, csLen);
+    p := p + csLen;
+
+    if (p + 1 > len) { return 0 - 1; }
+    var kLen: int64 := peek8(pos + p) & 0xFF;
+    p := p + 1 + kLen;
+    if (p + 2 > len) { return 0 - 1; }
+    poke64(r + TR_EXTPOS, p);
+    poke64(r + TR_EXTLEN, len - p);
+    return 0;
+}
+
+pub fn TkRahmenCookiePos(r: int64): int64 { return peek64(r + TR_CKPOS); }
+pub fn TkRahmenCookieLen(r: int64): int64 { return peek64(r + TR_CKLEN); }
 
 // ServerHello-Rahmen lesen. Hier WIRD legacy_version geprueft: §4.1.3 legt
 // 0x0303 fest, und die Verhandlung laeuft ueber supported_versions, das der
@@ -438,6 +629,35 @@ pub fn TkExtSupportedVersionsSh(buf: int64, pos: int64): int64 {
     var p: int64 := TkW16(buf, pos, 43);
     p := TkW16(buf, p, 2);
     return TkW16(buf, p, 0x0304);
+}
+
+// #2689: DTLS 1.3 hat eine EIGENE Fassungsnummer: 0xFEFC (RFC 9147 §5.1),
+// nicht 0x0304. Die beiden Werte sind nicht austauschbar, und der Fehler
+// faellt bei zwei eigenen Seiten NICHT auf — beide rechnen dann mit derselben
+// falschen Zahl. Gemessen hat es erst wolfSSL 5.7.6: auf ein ClientHello mit
+// 0x0304 antwortet es mit Alert 50 (decode_error), und zwar richtig.
+//
+// Die Zahl ist absichtlich eine eigene Funktion und keine Konstante im
+// Aufrufer: sie gehoert zu dieser Kodierungsschicht, und wer sie sucht,
+// findet sie neben den anderen Fassungsnummern.
+pub fn TkDtlsFassung(): int64 { return 0xFEFC; }
+
+// Das `legacy_version`-Feld im Rumpf von ClientHello und ServerHello. In TLS
+// 1.3 steht dort 0x0303, in DTLS 0xFEFD (DTLS 1.2) — zwei verschiedene
+// Zahlen fuer dieselbe Rolle, und die Verwechslung ist nicht an den eigenen
+// Seiten messbar.
+pub fn TkDtlsLegacyFassung(): int64 { return 0xFEFD; }
+
+pub fn TkExtSupportedVersionsChDtls(buf: int64, pos: int64): int64 {
+    var p: int64 := TkW16(buf, pos, 43); p := TkW16(buf, p, 3);
+    p := TkByte(buf, p, 2);
+    return TkW16(buf, p, TkDtlsFassung());
+}
+
+pub fn TkExtSupportedVersionsShDtls(buf: int64, pos: int64): int64 {
+    var p: int64 := TkW16(buf, pos, 43);
+    p := TkW16(buf, p, 2);
+    return TkW16(buf, p, TkDtlsFassung());
 }
 
 // supported_groups (§4.2.7). `maske` ist die Bitmaske der erlaubten Gruppen
@@ -557,6 +777,39 @@ pub fn TkExtPskModes(buf: int64, pos: int64): int64 {
     p := TkW16(buf, p, 2);
     p := TkByte(buf, p, 1);
     return TkByte(buf, p, 1);
+}
+
+// pre_shared_key (§4.2.11), und zwar nur der VORSPANN: alles bis
+// einschliesslich des Laengenfeldes der Binderliste. Der Binder selbst
+// folgt danach und bleibt aus dem Hash heraus (§4.2.11.2: der Binder ist
+// ein HMAC ueber das ClientHello bis zu genau dieser Stelle).
+//
+// Die Erweiterung MUSS die letzte im ClientHello sein — eben weil der Hash
+// an ihrem Ende abgeschnitten wird. Wer danach noch eine schreibt, hasht
+// einen Stand, den die Gegenseite nicht nachbilden kann.
+//
+// Rueckgabe: die Position, an der der Hash ENDET. Dort steht danach das
+// Laengenbyte des Binders, dahinter der Binder selbst.
+pub fn TkExtPskVorspann(buf: int64, pos: int64, tkt: int64, tktLen: int64,
+                        alter: int64, binderLen: int64): int64 {
+    var identLen: int64 := 2 + tktLen + 4;
+    var binderGesamt: int64 := 1 + binderLen;
+    var p: int64 := TkW16(buf, pos, 41);
+    p := TkW16(buf, p, 2 + identLen + 2 + binderGesamt);
+    p := TkW16(buf, p, identLen);
+    p := TkW16(buf, p, tktLen);
+    p := TkBytes(buf, p, tkt, tktLen);
+    // obfuscated_ticket_age: Alter in ms plus ticket_age_add, modulo 2^32.
+    p := TkW16(buf, p, (alter >> 16) & 0xFFFF);
+    p := TkW16(buf, p, alter & 0xFFFF);
+    p := TkW16(buf, p, binderGesamt);
+    return p;                       // hier endet der Hash
+}
+
+// Die Laenge, die TkExtPskVorspann samt Binder im Puffer belegt — fuer
+// Aufrufer, die vorher Platz pruefen.
+pub fn TkExtPskLaenge(tktLen: int64, binderLen: int64): int64 {
+    return 4 + 2 + (2 + tktLen + 4) + 2 + 1 + binderLen;
 }
 
 // cookie (§4.2.2). Im ClientHello2 unveraendert zurueck, im
