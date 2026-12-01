@@ -593,6 +593,152 @@ fn main(): int64 {
   Print("ack-schiefe-laenge-abgewiesen "); PrintInt(DtlsAckLesen(sv5, ack5, 18) < 0); PrintLn("");
   Print("ack-zu-kurz-abgewiesen "); PrintInt(DtlsAckLesen(sv5, ack5, 1) < 0); PrintLn("");
 
+  // ── Fall 11 (#2700): 0-RTT, fruehe Daten in Epoche 1 ────────────────
+  //
+  // Der Nachweis muss DREI Dinge zeigen, und keines davon folgt aus
+  // "der Handschlag kommt zustande":
+  //   a) angenommene fruehe Daten kommen GENAU EINMAL an und sind lesbar
+  //   b) abgelehnte fruehe Daten fuehren beim Client zu Zustand 3, damit er
+  //      sie normal nachsendet -- und der Server liest KEINE
+  //   c) ein zweites Mal eingespieltes fruehes Datagramm wird abgewiesen
+  //      und GEZAEHLT ("abgewiesen" allein waere von "kam nie an" nicht zu
+  //      unterscheiden)
+  //
+  // Serverseitig gehoert dazu ein Wiederholungsschutz: ohne ihn nimmt
+  // TlsCfgFruehAn 0-RTT gar nicht an (RFC 8446 §8).
+  var arSp: int64 := alloc(64 * 24);
+  TlsConfigFrueheDaten(cfgS, 4096);
+  TlsConfigWiederholungsschutz(cfgS, arSp, 64, 600);
+  TlsConfigFrueheDaten(cfgC, 4096);
+
+  // Erst ein Ticket holen -- mit 0-RTT-Konfiguration, damit das Ticket die
+  // Grenze max_early_data_size traegt (§4.2.10, dritte Form). Ohne sie
+  // bietet der Client nichts an, und das ist richtig so.
+  if (!aufbauen(cfgS, cfgC, svp, clp)) { PrintLn("AUFBAUFEHLER"); return 1; }
+  poke64(whp, 0);
+  var rcE0: int64 := fahren(peek64(svp), peek64(clp), 0, 0, 0, whp);
+  var eroh: int64 := alloc(256);
+  var en: int64 := DtlsTicketRoh(peek64(clp), eroh, 256);
+  var esuite: int64 := DtlsTicketSuite(peek64(clp));
+  var epsk: int64 := alloc(64);
+  var epl: int64 := DtlsTicketPsk(peek64(clp), epsk, 64);
+  // Die Grenze gehoert ZUM TICKET und muss mitgenommen werden -- sonst
+  // bietet der Client in der zweiten Verbindung still nichts an.
+  var eedm: int64 := DtlsTicketFruehMax(peek64(clp));
+  Print("frueh-ticket "); PrintInt(rcE0 == 0 && en > 0 && epl > 0);
+  Print(" grenze "); PrintInt(eedm); PrintLn("");
+
+  // a) Angenommen.
+  var fdText: int64 := alloc(64);
+  var fdLen: int64 := 11;
+  var fz: int64 := 0;
+  while (fz < fdLen) { poke8(fdText + fz, 65 + fz); fz := fz + 1; }
+
+  if (!aufbauen(cfgS, cfgC, svp, clp)) { PrintLn("AUFBAUFEHLER"); return 1; }
+  DtlsTicketEinsetzen(peek64(clp), eroh, en, esuite,
+                      DtlsSuiteHashLen(esuite), 0, epsk, epl);
+  DtlsTicketFruehMaxEinsetzen(peek64(clp), eedm);
+  var chP: int64 := alloc(32768);
+  var edP: int64 := alloc(32768);
+  var svOut: int64 := alloc(32768);
+  var nCh: int64 := DtlsSchritt(peek64(clp), chP, 32768, 1200, 1000);
+  var zu1: int64 := DtlsFruehZustand(peek64(clp));
+  var nEd: int64 := DtlsSchreibeFrueh(peek64(clp), fdText, fdLen, edP, 32768);
+  Print("frueh-angeboten ");
+  PrintInt(zu1 == 1);
+  Print(" geschrieben "); PrintInt(nEd > 0);
+  Print(" gezaehlt "); PrintInt(DtlsFruehGesendet(peek64(clp)) == fdLen);
+  PrintLn("");
+
+  // Der Server liest das ClientHello und danach das fruehe Datagramm. Die
+  // Reihenfolge ist die der Leitung: ohne den Leseschluessel aus dem
+  // ClientHello kann er das fruehe Datagramm nicht oeffnen.
+  var mE: int64 := DtlsPaketLesen(peek64(svp), chP, nCh, svOut, 32768, 1200, 1000);
+  var typO: int64 := alloc(8);
+  var verbO: int64 := alloc(8);
+  var rumO: int64 := alloc(32768);
+  var rE1: int64 := DtlsRecordLesen(peek64(svp), edP, nEd, typO, rumO, 32768, verbO);
+  Print("frueh-server-zustand "); PrintInt(DtlsFruehZustand(peek64(svp)));
+  Print(" rc "); PrintInt(rE1);
+  Print(" typ "); PrintInt(peek64(typO));
+  Print(" inhalt "); PrintInt(rE1 == fdLen && gleich(rumO, fdText, fdLen));
+  Print(" als-frueh "); PrintInt(DtlsLetzteLeseFrueh(peek64(svp)));
+  Print(" gelesen "); PrintInt(DtlsFruehGelesen(peek64(svp)));
+  PrintLn("");
+
+  // c) Wiederholung DESSELBEN Datagramms. Das Fenster gehoert zur Epoche,
+  // also muss der zweite Versuch an Satz 1 scheitern -- und der Zaehler
+  // belegt, dass er ueberhaupt angekommen ist.
+  // Beide Saetze gleichzeitig belegt -- das ist der Kern von #2700: ohne
+  // zwei Lesezustaende kann der Server nicht Epoche 1 UND 2 lesen, und in
+  // DTLS gibt es kein end_of_early_data, das das Umschalten erlauben wuerde.
+  Print("frueh-zwei-saetze ");
+  PrintInt(DtlsLeseSatzEpoche(peek64(svp), 0));
+  Print(" und "); PrintInt(DtlsLeseSatzEpoche(peek64(svp), 1));
+  Print(" fenster-ep1 "); PrintInt(DtlsFensterHochEpoche(peek64(svp), 1));
+  PrintLn("");
+  var vorW: int64 := DtlsZaehlerWiederholt(peek64(svp));
+  var rE2: int64 := DtlsRecordLesen(peek64(svp), edP, nEd, typO, rumO, 32768, verbO);
+  Print("frueh-wiederholung-rc "); PrintInt(rE2);
+  Print(" gezaehlt "); PrintInt(DtlsZaehlerWiederholt(peek64(svp)) == vorW + 1);
+  Print(" nicht-doppelt-gezaehlt ");
+  PrintInt(DtlsFruehGelesen(peek64(svp)) == fdLen);
+  PrintLn("");
+
+  // Und der Handschlag muss trotz allem fertig werden.
+  var nC2: int64 := DtlsPaketLesen(peek64(clp), svOut, mE, chP, 32768, 1200, 1400);
+  var runde11: int64 := 0;
+  var durch: int64 := nC2;
+  while (runde11 < 8 && (DtlsFertig(peek64(svp)) + DtlsFertig(peek64(clp))) < 2) {
+    if (durch <= 0) { runde11 := 99; }
+    else {
+      var m11: int64 := DtlsPaketLesen(peek64(svp), chP, durch, svOut, 32768, 1200, 1800);
+      if (m11 < 0) { runde11 := 99; }
+      else {
+        if (m11 == 0) { runde11 := 99; }
+        else {
+          durch := DtlsPaketLesen(peek64(clp), svOut, m11, chP, 32768, 1200, 2200);
+          if (durch < 0) { runde11 := 99; }
+        }
+      }
+    }
+    runde11 := runde11 + 1;
+  }
+  Print("frueh-angenommen-fertig ");
+  PrintInt(DtlsFertig(peek64(svp)) + DtlsFertig(peek64(clp)));
+  Print(" client-sieht-annahme "); PrintInt(DtlsFruehAngenommen(peek64(clp)));
+  PrintLn("");
+
+  // b) Abgelehnt: ein Server OHNE 0-RTT. Der Client bietet an (sein Ticket
+  // traegt die Grenze), der Server lehnt ab, und der Client muss das
+  // ERFAHREN -- sonst sendet er seine Daten nie.
+  var cfgS2: int64 := alloc(TlsConfigGroesse());
+  TlsConfigNeu(cfgS2, 1);
+  TlsConfigKette(cfgS2, kette, 1, seed, 32);
+  TlsConfigZeit(cfgS2, 1800000000);
+  TlsConfigTicketSchluessel(cfgS2, 1, tkk, 7200);
+  if (!aufbauen(cfgS2, cfgC, svp, clp)) { PrintLn("AUFBAUFEHLER"); return 1; }
+  DtlsTicketEinsetzen(peek64(clp), eroh, en, esuite,
+                      DtlsSuiteHashLen(esuite), 0, epsk, epl);
+  DtlsTicketFruehMaxEinsetzen(peek64(clp), eedm);
+  poke64(whp, 0);
+  var rcAb: int64 := fahren(peek64(svp), peek64(clp), 0, 0, 0, whp);
+  Print("frueh-abgelehnt-rc "); PrintInt(rcAb);
+  Print(" fertig "); PrintInt(DtlsFertig(peek64(svp)) + DtlsFertig(peek64(clp)));
+  Print(" client-zustand "); PrintInt(DtlsFruehZustand(peek64(clp)));
+  Print(" server-sah-angebot "); PrintInt(DtlsFruehAngeboten(peek64(svp)));
+  Print(" server-las-keine "); PrintInt(DtlsFruehGelesen(peek64(svp)) == 0);
+  PrintLn("");
+
+  // Gegenprobe: OHNE Ticket wird gar nichts angeboten, und DtlsSchreibeFrueh
+  // scheitert LAUT statt still Klartext zu senden.
+  if (!aufbauen(cfgS, cfgC, svp, clp)) { PrintLn("AUFBAUFEHLER"); return 1; }
+  var nCh3: int64 := DtlsSchritt(peek64(clp), chP, 32768, 1200, 1000);
+  Print("ohne-ticket-kein-angebot "); PrintInt(DtlsFruehZustand(peek64(clp)));
+  Print(" schreiben-abgewiesen ");
+  PrintInt(DtlsSchreibeFrueh(peek64(clp), fdText, fdLen, edP, 32768) < 0);
+  PrintLn("");
+
   // ── Fall 10 (#2689): der Label-Praefix ist "dtls13" ──────────────────
   //
   // Zwei Hashlaengen, weil der Praefix in BEIDEN Plaenen sitzt und eine
@@ -721,6 +867,25 @@ zeile ack-alle-offen 0
 zeile ack-alle-bestaetigt 1
 zeile ack-schiefe-laenge-abgewiesen 1
 zeile ack-zu-kurz-abgewiesen 1
+
+# ── #2700: 0-RTT, fruehe Daten in Epoche 1 ──────────────────────────────────
+# Drei Aussagen, und keine folgt aus "der Handschlag kommt zustande":
+#   angenommen  -> genau einmal angekommen, lesbar, als frueh gekennzeichnet
+#   wiederholt  -> abgewiesen UND gezaehlt, und NICHT doppelt verbucht
+#   abgelehnt   -> Client erfaehrt es (Zustand 3), Server liest keine
+zeile_roh frueh-ticket "frueh-ticket 1 grenze 4096"
+zeile frueh-angeboten "1 geschrieben 1 gezaehlt 1"
+zeile frueh-server-zustand "2 rc 11 typ 23 inhalt 1 als-frueh 1 gelesen 11"
+zeile frueh-zwei-saetze "2 und 1 fenster-ep1 0"
+# -5 ist DE_WIEDERHOLT. Ein anderer negativer Wert (etwa -4, Tagfehler) waere
+# NICHT gleichwertig: er hiesse, dass das Fenster den Record durchgelassen hat
+# und erst die Krypto gescheitert ist. Genau so hat sich hier eine
+# Speicherueberlappung gezeigt -- der zweite Satz lag auf der ACK-Liste, und
+# ackVermerken hat den Schluessel der fruehen Epoche selbst zerstoert.
+zeile frueh-wiederholung-rc "-5 gezaehlt 1 nicht-doppelt-gezaehlt 1"
+zeile frueh-angenommen-fertig "2 client-sieht-annahme 1"
+zeile frueh-abgelehnt-rc "0 fertig 2 client-zustand 3 server-sah-angebot 1 server-las-keine 1"
+zeile ohne-ticket-kein-angebot "0 schreiben-abgewiesen 1"
 
 # ── #2689: Label-Praefix "dtls13" ───────────────────────────────────────────
 # Zwei Zeilen, je eine Hashlaenge. "ist-dtls13 1" belegt die Ableitung,
