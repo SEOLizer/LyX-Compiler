@@ -1,3 +1,29 @@
+# STAND 2026-12-01: umgesetzt, aber ANDERS als dieses Konzept (#2121)
+
+`lyxc --target=wasm32` gibt es seit 1.2.53A. Umgesetzt ist der Kern des
+Wunschs aus #2121 — derselbe gepruefte Lyx-Code im Browser, ohne zweite
+Umsetzung in JavaScript. Drei Festlegungen weichen bewusst von diesem Papier ab:
+
+* **Kein LLVM.** Das Backend (`src/backend/wasm32.lyx`) erzeugt das
+  Binaerformat direkt aus demselben IR, das arm64, riscv und lyxos gehen.
+  Eine LLVM-Abhaengigkeit haette den Selbstbau des Compilers aufgegeben.
+* **Kein WASI und kein Component Model.** Ein Browsermodul braucht Speicher,
+  Exporte und wenige Importe; es sind genau drei: `env.write`, `env.random`,
+  `env.exit`. Das WIT-Interface unten ist damit NICHT umgesetzt.
+* **Kein `std:edge`-Modul, kein Fetch-Interface, kein `export fn`.** Exportiert
+  wird jede Funktion unter ihrem Lyx-Namen mit der Signatur `(i64, ...) -> i64`;
+  Request/Response gehoeren in eine Bibliothek darueber und sind offen.
+
+Vertrag, Speicherkarte, Grenzen und ein Wirt in Node und im Browser stehen in
+`examples/wasm/README.md`. Der Differenztest gegen das x86-64-Erzeugnis liegt
+in `tests/wasm32_2121_test.sh`.
+
+Offen aus diesem Papier: AoT-Vorkompilierung und Request-Pooling (Sache der
+Edge-Plattform, nicht des Compilers), SIMD, Threads, und das
+Fetch-/WIT-Interface.
+
+---
+
 Konzept: Lyx Edge-Runtime & Wasm-Kompilierung (edge-runtime.md)
 1. Vision & Core Value Proposition
 Klassische Edge-Runtimes (wie Node.js-basierte Lambdas) leiden unter Cold Starts und hohem Speicherverbrauch. Lyx nutzt WebAssembly als primäres Kompilierungsziel für die Cloud.
