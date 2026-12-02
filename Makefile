@@ -21,7 +21,7 @@ LYXC_LICENSE_REQUIRED ?= 0
 UNITS_SRC := $(shell find std  -name "*.lyx" | sort)
 DATA_SRC  := $(shell find data -name "*.lyx" | sort)
 
-VERSION   := 1.2.55F
+VERSION   := 1.2.55G
 VERSION_DATE := 2026-12-02
 DEB_NAME  := lyxc-$(VERSION).deb
 PKG_DIR   := lyx-compiler
@@ -365,6 +365,7 @@ test: lyxc
 	@bash tests/lyxvision_treiber_2736_2738_test.sh
 	@bash tests/lyxvision_widgetdaten_2741_2742_test.sh
 	@bash tests/lyxvision_zellpuffer_2746_test.sh
+	@bash tests/lyxvision_flaeche_2733_2734_test.sh
 	@bash tests/capability_io_tty_test.sh
 	@bash tests/capability_signalfd_test.sh
 	@bash tests/seccomp_sendto_test.sh
