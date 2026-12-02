@@ -36,7 +36,16 @@ fn main(): int64 {
   while (i < 16) {
     var e: TEvent := GetKeyEvent();
     if (e.what == 0) { Print("ENDE\n"); return 0; }
-    Print("K ", e.keyCode, "\n");
+    // #2714: seit der Mausauswertung liefert GetKeyEvent auch Mausereignisse.
+    // Hier interessieren nur TASTEN -- darum evKeyDown abfragen, statt jedes
+    // Ereignis als Taste zu melden. Vorher stand hier ein unbedingtes Print;
+    // damit setzte diese Suite voraus, dass die Luecke aus #2714 offen bleibt,
+    // und wurde rot, sobald sie zuging.
+    if (e.what == evKeyDown) {
+      Print("K ", e.keyCode, "\n");
+    } else {
+      Print("M ", e.what, "\n");
+    }
     i += 1;
   }
   return 0;
@@ -110,9 +119,11 @@ else
   pr no "ASCII: erwartet '65 9 120', gemessen '$got'"
 fi
 
-# 4) Gegenprobe: eine SGR-Mausmeldung ergibt KEINE Taste. Die Auswertung kommt
-#    mit #2714; bis dahin ist "nichts" richtig -- vorher waren es zehn
-#    Pseudotasten, die erste davon ein Abbruch.
+# 4) Gegenprobe: eine SGR-Mausmeldung ergibt KEINE Taste. Vor #2713 waren es
+#    zehn Pseudotasten, die erste davon ein Abbruch. Seit #2714 entsteht daraus
+#    ein Mausereignis -- geprueft wird deshalb, dass keine TASTE entsteht, nicht
+#    dass gar nichts entsteht. Die Werte des Mausereignisses selbst prueft
+#    tests/lyxvision_maus_2714_test.sh.
 got=$(codes '\033[<0;10;5M')
 if [ -z "$got" ]; then
   pr ok "SGR-Mausmeldung ergibt keine Taste"
