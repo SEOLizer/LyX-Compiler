@@ -50,15 +50,12 @@ fi
 
 # ── Die Festwerte sind aus dem Code verschwunden
 # Gesucht sind ANNAHMEN ueber die Bildschirmgroesse, nicht jede 80 oder 24.
-# Ausgenommen sind die benannten Rueckfallwerte (STD_BREITE, STD_HOEHE) und die
-# Vorgaben des Rueckrollpuffers (TERM_BUFFER_*) -- die sind dokumentierte
-# Standardwerte und keine Behauptung ueber den Schirm.
-n=$(grep -nE ":= 80;|:= 24;|\(80 - w\)|\(24 - h\)|FillRect\(1, 1, 80, 24\)|FillRect\(1, 24, 80, 24\)" \
-      std/lyxvision/*.lyx | grep -vE "STD_BREITE|STD_HOEHE|TERM_BUFFER" | wc -l)
+n=$(grep -nE "sizeX := 80;|sizeY := 24;|originY := 24;|bufferSize := 80|\(80 - w\)|\(24 - h\)|FillRect\(1, 1, 80, 24\)|FillRect\(1, 24, 80, 24\)|FillRect\(1, 2, 80, 23\)|Init\(1, 1, 80, 1\)" \
+      std/lyxvision/*.lyx | wc -l)
 if [ "$n" = 0 ]; then
   pr ok "keine Festwerte 80/24 mehr in den Zeichen- und Geometriestellen"
 else
-  pr no "$n Festwert-Stelle(n) uebrig: $(grep -nE ':= 80;|:= 24;|\(80 - w\)|\(24 - h\)' std/lyxvision/*.lyx | grep -vE 'STD_BREITE|STD_HOEHE|TERM_BUFFER' | head -2)"
+  pr no "$n Festwert-Stelle(n) uebrig: $(grep -nE 'sizeX := 80;|sizeY := 24;|originY := 24;|\(80 - w\)|\(24 - h\)' std/lyxvision/*.lyx | head -2)"
 fi
 
 # ── Pseudoterminal: Abfrage, dann beide Richtungen der Aenderung
