@@ -48,7 +48,14 @@ con LY_PROT_WRITE:    int64 := 2;
 con LY_MAP_PRIVATE:   int64 := 2;
 con LY_MAP_ANONYMOUS: int64 := 32;
 con LY_START_CAP:     int64 := 8;
-con LY_SATZ:          int64 := 64;  // acht int64 je Bereich
+// #2756: Hier stand 64, also acht int64 -- aber LY_BY lag bei 64 und damit auf
+// dem ERSTEN Feld des naechsten Satzes (LY_ART). Jeder Schreibzugriff fuer
+// Bereich i ueberschrieb die Art von Bereich i+1, beim letzten Bereich hinter
+// die angeforderte Flaeche. Der erste Durchlauf stimmte zufaellig, weil art in
+// den Durchgaengen 1 und 2 gelesen und LY_BY erst in Durchgang 3 geschrieben
+// wird; der ZWEITE Aufruf gab falsche Grenzen -- und genau den macht der
+// Resize-Pfad aus #2734.
+con LY_SATZ:          int64 := 72;  // neun int64 je Bereich
 
 // Felder eines Bereichs in der Flaeche, als Versatz in Byte:
 con LY_ART:      int64 := 0;        // laFest / laAnteil
@@ -74,9 +81,11 @@ pub type TLayout = class {
   eintraegePtr: int64;    // mmap, cap * LY_SATZ
   eintraegeCap: int64;
   gerechnet: int64;       // 1 = Grenzen stehen
-  // Die untere Kante der gerechneten Bereiche liegt im neunten Feld, das
-  // ueber LY_SATZ hinaus adressiert wird -- darum sind es acht int64 je
-  // Bereich und LY_BY steht als Konstante unten.
+  rand: int64;            // #2755: Rand rings um die Flaeche, vor der Teilung
+  zwischenraum: int64;    // #2755: Luecke zwischen aufeinanderfolgenden Bereichen
+  // Ein Bereich belegt neun int64 (LY_SATZ = 72): Art, Wert, Mindestmaß,
+  // zwei Ausrichtungen und die vier gerechneten Grenzen. LY_BY steht als
+  // Konstante unten, weil die uebrigen Versaetze oberhalb der Klasse liegen.
   fn Init(r: int64, x: int64, y: int64, w: int64, h: int64) {
     self.richtung := r;
     self.ax := x;
@@ -87,10 +96,12 @@ pub type TLayout = class {
     self.eintraegePtr := 0;
     self.eintraegeCap := 0;
     self.gerechnet := 0;
+    self.rand := 0;
+    self.zwischenraum := 0;
   }
 };
 
-con LY_BY: int64 := 48 + 8 + 8;     // 64 waere LY_SATZ; das Feld liegt bei 56+8
+con LY_BY: int64 := 64;             // #2756: neuntes Feld, innerhalb von LY_SATZ (72)
 
 fn LayoutEnsureCap(l: TLayout, n: int64): int64 {
   if (n <= l.eintraegeCap) {
@@ -186,6 +197,35 @@ pub fn LayoutSetMindest(l: TLayout, index: int64, m: int64) {
   l.gerechnet := 0;
 }
 
+// #2755: Rand rings um die Flaeche. Wird VOR der Teilung abgezogen, gilt also
+// fuer alle Bereiche gemeinsam. Vor LayoutRechnen zu setzen; danach ohne
+// Wirkung, bis neu gerechnet wird -- wie LayoutSetMindest.
+pub fn LayoutSetRand(l: TLayout, r: int64) {
+  var v: int64 := r;
+  if (v < 0) {
+    v := 0;
+  }
+  l.rand := v;
+  l.gerechnet := 0;
+}
+
+// #2755: Luecke zwischen aufeinanderfolgenden Bereichen. EINE Zahl je Layout,
+// nicht je Bereich -- sonst waere nicht festgelegt, wessen Zwischenraum
+// zwischen zwei Bereichen gilt.
+//
+// Bei n Bereichen sind es n-1 Zwischenraeume. Ihre Summe wird wie eine feste
+// Groesse behandelt, BEVOR Anteile gerechnet werden; sonst stimmte die
+// Invariante nicht mehr, dass Bereiche plus Zwischenraeume genau die Flaeche
+// ergeben.
+pub fn LayoutSetZwischenraum(l: TLayout, z: int64) {
+  var v: int64 := z;
+  if (v < 0) {
+    v := 0;
+  }
+  l.zwischenraum := v;
+  l.gerechnet := 0;
+}
+
 pub fn LayoutSetAusrichtung(l: TLayout, index: int64, waagerecht: int64, senkrecht: int64) {
   if (index < 0) { return; }
   if (index >= l.anzahl) { return; }
@@ -213,10 +253,32 @@ pub fn LayoutRechnen(l: TLayout): int64 {
     return -1;
   }
 
-  var gesamt: int64 := l.by - l.ay + 1;
-  if (l.richtung == ltHorizontal) {
-    gesamt := l.bx - l.ax + 1;
+  // #2755: Der Rand wird vor der Teilung abgezogen -- innerhalb dieser Grenzen
+  // wird gerechnet, und alle Bereiche liegen darin.
+  var iax: int64 := l.ax + l.rand;
+  var iay: int64 := l.ay + l.rand;
+  var ibx: int64 := l.bx - l.rand;
+  var iby: int64 := l.by - l.rand;
+  if (ibx < iax) {
+    return -2;                             // Rand frisst die Breite
   }
+  if (iby < iay) {
+    return -2;                             // Rand frisst die Hoehe
+  }
+
+  var gesamt: int64 := iby - iay + 1;
+  if (l.richtung == ltHorizontal) {
+    gesamt := ibx - iax + 1;
+  }
+
+  // #2755: Bei n Bereichen liegen n-1 Zwischenraeume dazwischen. Sie gehen vom
+  // verteilbaren Platz ab wie eine feste Groesse -- erst danach werden Anteile
+  // gerechnet, sonst stimmte die Invariante nicht mehr.
+  var luecken: int64 := (l.anzahl - 1) * l.zwischenraum;
+  if (luecken > gesamt) {
+    return -2;                             // Zwischenraeume allein passen nicht
+  }
+  gesamt -= luecken;
 
   // Erster Durchgang: feste Groessen abziehen, Gewichte summieren,
   // Mindestmaße der Anteilbereiche merken.
@@ -300,9 +362,11 @@ pub fn LayoutRechnen(l: TLayout): int64 {
   }
 
   // Dritter Durchgang: aus den Groessen die Grenzen machen.
-  var lauf: int64 := l.ay;
+  // #2755: Der Lauf beginnt INNERHALB des Randes, und nach jedem Bereich ausser
+  // dem letzten kommt der Zwischenraum dazu.
+  var lauf: int64 := iay;
   if (l.richtung == ltHorizontal) {
-    lauf := l.ax;
+    lauf := iax;
   }
   i := 0;
   while (i < l.anzahl) {
@@ -310,16 +374,19 @@ pub fn LayoutRechnen(l: TLayout): int64 {
     var g4: int64 := peek64(p4 + LY_AX);
     if (l.richtung == ltHorizontal) {
       poke64(p4 + LY_AX, lauf);
-      poke64(p4 + LY_AY, l.ay);
+      poke64(p4 + LY_AY, iay);
       poke64(p4 + LY_BX, lauf + g4 - 1);
-      poke64(p4 + LY_BY, l.by);
+      poke64(p4 + LY_BY, iby);
     } else {
-      poke64(p4 + LY_AX, l.ax);
+      poke64(p4 + LY_AX, iax);
       poke64(p4 + LY_AY, lauf);
-      poke64(p4 + LY_BX, l.bx);
+      poke64(p4 + LY_BX, ibx);
       poke64(p4 + LY_BY, lauf + g4 - 1);
     }
     lauf += g4;
+    if (i + 1 < l.anzahl) {
+      lauf += l.zwischenraum;
+    }
     i += 1;
   }
 
