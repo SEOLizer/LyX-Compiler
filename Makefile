@@ -21,7 +21,7 @@ LYXC_LICENSE_REQUIRED ?= 0
 UNITS_SRC := $(shell find std  -name "*.lyx" | sort)
 DATA_SRC  := $(shell find data -name "*.lyx" | sort)
 
-VERSION   := 1.2.55H
+VERSION   := 1.2.55I
 VERSION_DATE := 2026-12-02
 DEB_NAME  := lyxc-$(VERSION).deb
 PKG_DIR   := lyx-compiler
