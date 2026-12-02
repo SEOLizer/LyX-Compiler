@@ -405,6 +405,17 @@ pub fn DrawDoubleBox(x1: int64, y1: int64, x2: int64, y2: int64) {
 // damit kein gueltiges Byte mit einem Fehlerwert zusammenfaellt.
 pub con KEY_NONE: int64 := -1;   // nichts verfuegbar (Zeitgrenze, EAGAIN)
 pub con KEY_EOF:  int64 := -2;   // Eingabestrom zu Ende
+pub con KEY_MOUSE: int64 := -3;  // #2714: eine Mausmeldung liegt in mouseEvt*
+
+// #2714: Ergebnis der letzten zerlegten Mausmeldung. Der Zerleger gibt einen
+// int64 zurueck, eine Mausmeldung traegt aber vier Werte -- sie stehen hier und
+// werden von GetKeyEvent unmittelbar nach KEY_MOUSE ausgelesen. Modulweite
+// Variablen statt eines Rueckgabe-Structs, weil der Zerleger aus mehreren
+// Stellen heraus einen einzigen Wert melden muss.
+var mouseEvtWhat: int64;    // evMouseDown / evMouseUp / evMouseMove
+var mouseEvtBtn:  int64;    // 1 = links, 2 = mitte, 4 = rechts, 0 = keiner
+var mouseEvtX:    int64;    // Spalte, 1-basiert wie das Terminal meldet
+var mouseEvtY:    int64;    // Zeile, 1-basiert
 
 // Rueckstellpuffer. Ein Sequenzanfang, der sich als etwas anderes entpuppt
 // (ESC gefolgt von 'a'), muss die schon gelesenen Bytes zurueckgeben koennen --
@@ -545,6 +556,44 @@ fn MapSequence(final: int64, p1: int64): int64 {
   return KEY_NONE;
 }
 
+// #2714: Legt eine SGR-Mausmeldung in mouseEvt* ab und meldet KEY_MOUSE.
+//
+// Form: `ESC [ < knopf ; spalte ; zeile M` fuer Druck und Bewegung, `... m`
+// fuer Loslassen. Im Knopfwert stecken die Knopfnummer in den unteren zwei
+// Bits und Zusatzbits darueber: 32 = Bewegung mit gedrueckter Taste, 64 =
+// Rad. Beim Loslassen meldet das Terminal die Knopfnummer mit, der Endbyte
+// entscheidet -- `m` ist IMMER ein Loslassen, auch mit Knopfnummer 0.
+//
+// Radereignisse (Bit 64) sind nicht zugeordnet: dafuer gibt es in TEvent
+// bisher kein Feld. Sie ergeben KEY_NONE, statt als Knopfdruck zu gelten --
+// ein erfundener Knopf waere genau der stille Default, der aus einer Luecke
+// eine Fehlfunktion macht.
+fn DecodeMouse(final: int64, knopf: int64, spalte: int64, zeile: int64): int64 {
+  if ((knopf & 64) != 0) {
+    return KEY_NONE;                       // Rad, (noch) nicht zugeordnet
+  }
+
+  var nr: int64 := knopf & 3;
+  // 0 = links, 1 = mitte, 2 = rechts; 3 heisst "kein Knopf" (reine Bewegung).
+  var btn: int64 := 0;
+  if (nr == 0) { btn := 1; }
+  if (nr == 1) { btn := 2; }
+  if (nr == 2) { btn := 4; }
+
+  if (final == 109) {                      // 'm' -- Loslassen
+    mouseEvtWhat := evMouseUp;
+  } else if ((knopf & 32) != 0) {          // Bewegung
+    mouseEvtWhat := evMouseMove;
+  } else {
+    mouseEvtWhat := evMouseDown;
+  }
+
+  mouseEvtBtn := btn;
+  mouseEvtX   := spalte;
+  mouseEvtY   := zeile;
+  return KEY_MOUSE;
+}
+
 // Zerlegt eine Escape-Sequenz; das ESC ist bereits gelesen.
 // Rueckgabe: kb*-Code, kbEsc fuer ein einzelnes ESC, KEY_NONE fuer eine
 // vollstaendig gelesene, aber nicht zugeordnete Sequenz (z. B. Mausmeldung).
@@ -571,8 +620,12 @@ fn DecodeEscape(): int64 {
   // CSI. Parameter sammeln, bis ein Endbyte 0x40..0x7E kommt. Nur der erste
   // Parameter wird gebraucht; nach dem ersten ';' nicht weiter aufaddieren,
   // sonst ergibt `ESC[1;5A` einen Parameter 15.
+  // CSI. Drei Parameter sammeln -- Tasten brauchen nur den ersten, eine
+  // SGR-Mausmeldung (`ESC [ < Knopf ; Spalte ; Zeile M/m`) alle drei.
   var p1: int64 := 0;
-  var paramDone: int64 := 0;
+  var p2: int64 := 0;
+  var p3: int64 := 0;
+  var pIdx: int64 := 0;
   var isMouse: int64 := 0;
   var guard: int64 := 0;
   while (guard < 32) {
@@ -583,17 +636,15 @@ fn DecodeEscape(): int64 {
     if (b == 60) {
       isMouse := 1;                        // '<' -- SGR-Mausmeldung (#2714)
     } else if (b >= 48 && b <= 57) {
-      if (paramDone == 0) {
-        p1 := p1 * 10 + (b - 48);
-      }
+      var d: int64 := b - 48;
+      if (pIdx == 0) { p1 := p1 * 10 + d; }
+      if (pIdx == 1) { p2 := p2 * 10 + d; }
+      if (pIdx == 2) { p3 := p3 * 10 + d; }
     } else if (b == 59) {
-      paramDone := 1;                      // ';'
+      pIdx += 1;                           // ';'
     } else if (b >= 64 && b <= 126) {
       if (isMouse == 1) {
-        // Vollstaendig gelesen und verworfen. Die Auswertung kommt mit #2714;
-        // bis dahin ist "nichts" die richtige Antwort -- aus einem Klick
-        // Tastendruecke zu machen war der Defekt.
-        return KEY_NONE;
+        return DecodeMouse(b, p1, p2, p3);
       }
       return MapSequence(b, p1);
     }
@@ -646,6 +697,13 @@ pub fn GetKeyEvent(): TEvent {
     var k: int64 := DecodeEscape();
     if (k == KEY_NONE) {
       return e;                            // Sequenz gelesen, keine Taste
+    }
+    if (k == KEY_MOUSE) {                   // #2714
+      e.what    := mouseEvtWhat;
+      e.buttons := mouseEvtBtn;
+      e.whereX  := mouseEvtX;
+      e.whereY  := mouseEvtY;
+      return e;
     }
     e.what := evKeyDown;
     e.keyCode := k;
