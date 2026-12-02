@@ -26,7 +26,8 @@ pub con MAX_INPUT_LENGTH: int64 := 256;
 // ============================================================================
 
 pub type TInputLine = class extends TView {
-  dataPtr:     int64;
+  dataPtr:     int64;      // #2741: mmap-Flaeche, bufferSize + 1 Byte
+  textLen:     int64;      // #2741: belegte Bytes, ohne Nullabschluss
   bufferSize:  int64;
   curPos:      int64;
   firstPos:    int64;
@@ -52,7 +53,8 @@ pub type TInputLine = class extends TView {
     self.viewType    := vtInputLine;
     self.dirtyLevel  := dfClean;
     self.parentDirty := dfClean;
-    self.dataPtr     := 0;
+    self.dataPtr     := 0;   // wird in InputLineCreate belegt (#2741)
+    self.textLen     := 0;
     self.bufferSize  := maxLen;
     if (maxLen > MAX_INPUT_LENGTH) {
       self.bufferSize := MAX_INPUT_LENGTH;
@@ -80,9 +82,17 @@ pub type TInputLine = class extends TView {
     PrintCh(91);
     var sx: int64 := self.sizeX;
     var visWidth: int64 := sx - 2;
+    // #2741: Hier wurden nur Leerzeichen gezeichnet -- der Inhalt war nicht zu
+    // sehen, weil es keinen gab. Jetzt ab firstPos, auf die sichtbare Breite
+    // begrenzt, der Rest mit Leerzeichen aufgefuellt.
     var i: int64 := 0;
     while (i < visWidth) {
-      PrintCh(32);
+      var q: int64 := self.firstPos + i;
+      if (self.dataPtr != 0 && q < self.textLen) {
+        PrintCh(buf_get_byte(self.dataPtr, q));
+      } else {
+        PrintCh(32);
+      }
       i += 1;
     }
     PrintCh(93);
@@ -112,6 +122,152 @@ pub type TInputLine = class extends TView {
 // ============================================================================
 // TInputLine Funktionen
 // ============================================================================
+
+// #2741: TInputLine hatte kein Textfeld. dataPtr wurde in Init auf 0 gesetzt
+// und danach nirgends belegt, beschrieben oder gelesen; ProcessKey verschob nur
+// curPos und gab Magiezahlen zurueck, das getippte Zeichen ging verloren.
+// Eine Eingabezeile, die nichts speichert, ist keine.
+//
+// Der Puffer kommt per mmap. Ein String-Literal waere kein Schreibpuffer, und
+// die PROT_*/MAP_*-Konstanten in drivers.lyx sind nicht pub -- deshalb hier
+// noch einmal, mit Verweis.
+con IL_PROT_READ:     int64 := 1;
+con IL_PROT_WRITE:    int64 := 2;
+con IL_MAP_PRIVATE:   int64 := 2;
+con IL_MAP_ANONYMOUS: int64 := 32;
+
+// Belegt den Textpuffer, falls noch nicht vorhanden. Rueckgabe < 0 heisst,
+// dass kein Speicher da ist -- dann bleibt dataPtr 0 und jede Textfunktion
+// arbeitet nicht, statt in die Null zu schreiben.
+fn InputLineEnsureBuf(il: TInputLine): int64 {
+  if (il.dataPtr != 0) {
+    return 0;
+  }
+  var prot: int64 := IL_PROT_READ + IL_PROT_WRITE;
+  var flags: int64 := IL_MAP_PRIVATE + IL_MAP_ANONYMOUS;
+  var n: int64 := il.bufferSize + 1;
+  var pz: int64 := mmap(0, n, prot, flags, -1, 0);
+  // #2594: Der Fehlerwert von mmap ist auf LyxOS 0, nicht -1. `<= 0` traegt
+  // beide Konventionen; `< 0` traf auf dem Geraet nie zu.
+  if (pz <= 0) {
+    return -1;
+  }
+  il.dataPtr := pz;
+  buf_put_byte(il.dataPtr, 0, 0);
+  il.textLen := 0;
+  return 0;
+}
+
+// Setzt den Inhalt. Laenger als bufferSize wird abgeschnitten -- der Puffer
+// hat eine feste Groesse, und darueber hinaus zu schreiben waere die
+// Speicherkorruption, die eine stille Kuerzung vermeidet.
+pub fn InputLineSetText(il: TInputLine, s: pchar): TInputLine {
+  if (InputLineEnsureBuf(il) < 0) {
+    return il;
+  }
+  var n: int64 := StrLen(s);
+  if (n > il.bufferSize) {
+    n := il.bufferSize;
+  }
+  var i: int64 := 0;
+  while (i < n) {
+    buf_put_byte(il.dataPtr, i, StrCharAt(s, i));
+    i += 1;
+  }
+  buf_put_byte(il.dataPtr, n, 0);
+  il.textLen := n;
+  il.curPos := n;
+  il.dirtyLevel := dfVisual;
+  return il;
+}
+
+// Gibt den Inhalt zurueck. Ohne Puffer der leere String -- nicht 0, denn ein
+// Nullzeiger als pchar faultet beim ersten Lesen.
+pub fn InputLineGetText(il: TInputLine): pchar {
+  if (il.dataPtr == 0) {
+    return "";
+  }
+  return il.dataPtr as pchar;
+}
+
+pub fn InputLineGetLength(il: TInputLine): int64 {
+  return il.textLen;
+}
+
+pub fn InputLineClear(il: TInputLine): TInputLine {
+  if (InputLineEnsureBuf(il) < 0) {
+    return il;
+  }
+  buf_put_byte(il.dataPtr, 0, 0);
+  il.textLen := 0;
+  il.curPos := 0;
+  il.dirtyLevel := dfVisual;
+  return il;
+}
+
+// Fuegt ein Zeichen an der Einfuegemarke ein. Rueckgabe 1 = eingefuegt,
+// 0 = nicht (kein Platz, kein Puffer).
+pub fn InputLineInsertChar(il: TInputLine, ch: int64): int64 {
+  if (InputLineEnsureBuf(il) < 0) {
+    return 0;
+  }
+  if (il.textLen >= il.bufferSize) {
+    return 0;                              // voll, laut gemeldet statt still
+  }
+  var i: int64 := il.textLen;
+  while (i > il.curPos) {
+    var vor: int64 := i - 1;
+    buf_put_byte(il.dataPtr, i, buf_get_byte(il.dataPtr, vor));
+    i -= 1;
+  }
+  buf_put_byte(il.dataPtr, il.curPos, ch);
+  il.textLen += 1;
+  buf_put_byte(il.dataPtr, il.textLen, 0);
+  il.curPos += 1;
+  il.dirtyLevel := dfVisual;
+  return 1;
+}
+
+// Loescht das Zeichen VOR der Einfuegemarke (Backspace). Rueckgabe 1 = geloescht.
+pub fn InputLineDeleteBack(il: TInputLine): int64 {
+  if (il.dataPtr == 0) {
+    return 0;
+  }
+  if (il.curPos <= 0) {
+    return 0;
+  }
+  var i: int64 := il.curPos - 1;
+  while (i < il.textLen) {
+    var nach: int64 := i + 1;
+    buf_put_byte(il.dataPtr, i, buf_get_byte(il.dataPtr, nach));
+    i += 1;
+  }
+  il.textLen -= 1;
+  il.curPos -= 1;
+  buf_put_byte(il.dataPtr, il.textLen, 0);
+  il.dirtyLevel := dfVisual;
+  return 1;
+}
+
+// Loescht das Zeichen AN der Einfuegemarke (Entfernen). Rueckgabe 1 = geloescht.
+pub fn InputLineDeleteAt(il: TInputLine): int64 {
+  if (il.dataPtr == 0) {
+    return 0;
+  }
+  if (il.curPos >= il.textLen) {
+    return 0;
+  }
+  var i: int64 := il.curPos;
+  while (i < il.textLen) {
+    var nach: int64 := i + 1;
+    buf_put_byte(il.dataPtr, i, buf_get_byte(il.dataPtr, nach));
+    i += 1;
+  }
+  il.textLen -= 1;
+  buf_put_byte(il.dataPtr, il.textLen, 0);
+  il.dirtyLevel := dfVisual;
+  return 1;
+}
 
 pub fn InputLineCreate(x: int64, y: int64, maxLen: int64): TInputLine {
   var il: TInputLine := new TInputLine();
@@ -151,10 +307,15 @@ pub fn InputLineSetCurPos(il: TInputLine, pos: int64): TInputLine {
   if (p < 0) {
     p := 0;
   }
-  var bs: int64 := il.bufferSize;
-  var bsm1: int64 := bs - 1;
-  if (p >= bs) {
-    p := bsm1;
+  // #2741: Hier wurde auf bufferSize - 1 geklemmt, also auf das Ende des
+  // PUFFERS. Bei leerem Text durfte die Einfuegemarke damit auf Position 255
+  // stehen -- weit hinter dem Text. Richtig ist textLen: eine Stelle HINTER
+  // dem letzten Zeichen ist zum Einfuegen gueltig, weiter nicht.
+  if (p > il.textLen) {
+    p := il.textLen;
+  }
+  if (p >= il.bufferSize) {
+    p := il.bufferSize;
   }
   il.curPos := p;
   if (il.curPos < il.firstPos) {
@@ -182,47 +343,66 @@ pub fn InputLineDraw(il: TInputLine): TInputLine {
   return il;
 }
 
+// #2741: Hier stand eine Verzweigung, die nur curPos verschob und
+// Magiezahlen zurueckgab (1 = "loeschen"?, 2 = "einfuegen"?) -- das getippte
+// Zeichen ging verloren, und niemand wertete die Zahlen aus. Jetzt wirkt jede
+// Taste auf den Puffer.
+//
+// Rueckgabe: cmOK / cmCancel bei Enter und Esc, cmBehandelt wenn die Taste
+// verbraucht wurde, cmValid wenn nicht -- dieselbe Konvention wie in der
+// Verteilstelle aus #2716.
 pub fn InputLineProcessKey(il: TInputLine, key: int64): int64 {
-  var cmd: int64 := 0;
   if (key == kbLeft) {
     if (il.curPos > 0) {
       var cp: int64 := il.curPos;
       var np: int64 := cp - 1;
       InputLineSetCurPos(il, np);
     }
-  } else if (key == kbRight) {
-    var bs: int64 := il.bufferSize;
-    var bsm1: int64 := bs - 1;
-    if (il.curPos < bsm1) {
-      var cp: int64 := il.curPos;
-      var np: int64 := cp + 1;
-      InputLineSetCurPos(il, np);
+    return cmBehandelt;
+  }
+  if (key == kbRight) {
+    if (il.curPos < il.textLen) {
+      var cp2: int64 := il.curPos;
+      var np2: int64 := cp2 + 1;
+      InputLineSetCurPos(il, np2);
     }
-  } else if (key == kbHome) {
+    return cmBehandelt;
+  }
+  if (key == kbHome) {
     InputLineSetCurPos(il, 0);
-  } else if (key == kbEnd) {
-    var bs: int64 := il.bufferSize;
-    var bsm1: int64 := bs - 1;
-    InputLineSetCurPos(il, bsm1);
-  } else if (key == kbBackSp) {
-    if (il.curPos > 0) {
-      var cp: int64 := il.curPos;
-      var np: int64 := cp - 1;
-      InputLineSetCurPos(il, np);
-      cmd := 1;
-    }
-  } else if (key == kbDel) {
-    cmd := 1;
-  } else if (key == kbEnter) {
-    cmd := cmOK;
-  } else if (key == kbEsc) {
-    cmd := cmCancel;
-  } else if (key >= 32) {
+    return cmBehandelt;
+  }
+  if (key == kbEnd) {
+    // #2741: hier stand bufferSize - 1, also das Ende des PUFFERS statt das
+    // Ende des TEXTES. Bei leerer Eingabe sprang die Marke damit hinter das
+    // Nichts.
+    InputLineSetCurPos(il, il.textLen);
+    return cmBehandelt;
+  }
+  if (key == kbBackSp) {                   // #2743: 127, nicht 8
+    InputLineDeleteBack(il);
+    return cmBehandelt;
+  }
+  if (key == kbDel) {                      // #2743: Sequenz ESC [ 3 ~
+    InputLineDeleteAt(il);
+    return cmBehandelt;
+  }
+  if (key == kbEnter) {
+    return cmOK;
+  }
+  if (key == kbEsc) {
+    return cmCancel;
+  }
+  // Druckbare Zeichen. 127 ist Backspace und oben behandelt, faellt hier also
+  // nicht mehr herein.
+  if (key >= 32) {
     if (key < 127) {
-      cmd := 2;
+      InputLineInsertChar(il, key);
+      return cmBehandelt;
     }
   }
-  return cmd;
+  return cmValid;
 }
+
 
 // End of std/lyxvision/inputline.lyx

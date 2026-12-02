@@ -58,6 +58,10 @@ if [ ! -x "$T/sonde" ]; then
   echo "--- 0 PASS, 1 FAIL"; exit 1
 fi
 
+# #2743 hat kbDel von 127 auf 339 verschoben: 127 ist Backspace, was jedes
+# heutige Terminal so sendet. Die Erwartung fuer `ESC [ 3 ~` steht deshalb auf
+# 339 -- die 127 hier war der Wert, den #2743 als falsch nachgewiesen hat.
+#
 # Die Sonden benutzen absichtlich KEINE der mit #2713 neu eingefuehrten
 # Konstanten (KEY_EOF, kbIns, kbShiftTab) und die Erwartungswerte stehen als
 # Zahl in der Tabelle. Sonst scheiterte der Test gegen den Vorstand schon am
@@ -93,7 +97,7 @@ done <<'FAELLE'
 \033[5~ 329 PgUp_kbPgUp
 \033[6~ 337 PgDn_kbPgDn
 \033[2~ 338 Einfuegen_kbIns
-\033[3~ 127 Entfernen_kbDel
+\033[3~ 339 Entfernen_kbDel
 \033OP 315 F1_SS3
 \033[11~ 315 F1_Tilde
 \033[15~ 319 F5

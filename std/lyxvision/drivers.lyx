@@ -26,6 +26,11 @@ pub var cursorY: int64;
 pub var currentFg: int64;
 pub var currentBg: int64;
 pub var rawModeActive: int64;
+// #2737/#2738: Steht auf 1, wenn fd 0 wirklich ein Terminal ist (TCGETS hat
+// geklappt). Ohne diese Unterscheidung landen Einschaltsequenzen fuer die Maus
+// in einer Pipe und verfaelschen die Ausgabe -- und ein Programm, das seine
+// Ausgabe umleitet, bekaeme Steuerzeichen in die Datei.
+pub var terminalErkannt: int64;
 
 // Termios-Konstanten (Linux x86_64)
 con TCGETS: int64 := 0x5401;
@@ -55,7 +60,11 @@ fn AllocTermiosBuffers(): int64 {
   var prot_rw: int64 := PROT_READ + PROT_WRITE;
   var map_flags: int64 := MAP_PRIVATE + MAP_ANONYMOUS;
   termiosBufPtr := mmap(0, 256, prot_rw, map_flags, -1, 0);
-  if (termiosBufPtr < 0) {
+  // #2594: Der Fehlerwert von mmap ist auf LyxOS 0, nicht -1. Diese Stelle
+  // schreibt in eine bereits deklarierte Globale und faellt deshalb durch das
+  // Raster des Waechters aus #2594 -- gefunden beim Beheben der vier neuen
+  // Stellen in dieser Aenderung.
+  if (termiosBufPtr <= 0) {
     return -1;
   }
   origTermiosPtr := termiosBufPtr + 128;
@@ -87,11 +96,15 @@ pub fn SetRawMode(enabled: int64): int64 {
     // Aktuelle Terminal-Einstellungen sichern
     ret := ioctl(0, TCGETS, origTermiosPtr);
     if (ret < 0) {
-      // Kein TTY (z.B. Pipe oder nicht-interaktives Terminal)
-      // Trotzdem rawModeActive setzen für Event-Polling
+      // Kein TTY (z.B. Pipe oder nicht-interaktives Terminal).
+      // rawModeActive bleibt gesetzt, damit die Ereignisabfrage weiterlaeuft;
+      // terminalErkannt NICHT -- daran haengen die Sequenzen, die nur an einem
+      // Terminal sinnvoll sind (#2737).
       rawModeActive := 1;
+      terminalErkannt := 0;
       return 0;
     }
+    terminalErkannt := 1;
     
     // Kopiere Original nach Arbeitspuffer
     var i: int64 := 0;
@@ -108,9 +121,28 @@ pub fn SetRawMode(enabled: int64): int64 {
     lflag := lflag + buf_get_byte(termiosBufPtr, 14) * 65536;
     lflag := lflag + buf_get_byte(termiosBufPtr, 15) * 16777216;
     
-    // Clear ICANON (0x02) and ECHO (0x08) -> ~0x0A = ~10
-    var lmask: int64 := 4294967285;
+    // #2738: Hier wurden nur ICANON (0x02) und ECHO (0x08) geloescht. ISIG
+    // (0x01) blieb stehen -- Ctrl-C starb an SIGINT, DoneDriver lief nicht, und
+    // der Nutzer sass vor einer Shell ohne Echo und ohne Cursor. Jetzt auch
+    // ISIG: Ctrl-C kommt als Byte 3 an (kbCtrlC), die Schleife beendet
+    // regulaer und Done() stellt das Terminal wieder her. Dasselbe gilt fuer
+    // Ctrl-Z (SIGTSTP) und Ctrl-\ (SIGQUIT).
+    //
+    // ~(ISIG | ICANON | ECHO) = ~0x0B, auf 32 Bit also 0xFFFFFFF4.
+    var lmask: int64 := 4294967284;
     lflag := lflag & lmask;
+
+    // c_iflag (Offset 0): IXON (0x400) und ICRNL (0x100) loeschen.
+    // IXON macht Ctrl-S zum Einfrieren der Oberflaeche; ICRNL wandelt CR in
+    // LF, womit die Eingabetaste als 10 statt als 13 ankaeme -- kbEnter ist
+    // auf 13 festgelegt.
+    var iflag: int64 := buf_get_byte(termiosBufPtr, 0);
+    iflag := iflag + buf_get_byte(termiosBufPtr, 1) * 256;
+    iflag := iflag + buf_get_byte(termiosBufPtr, 2) * 65536;
+    iflag := iflag + buf_get_byte(termiosBufPtr, 3) * 16777216;
+    var imask: int64 := 4294966271;        // ~(IXON | ICRNL) = ~0x500
+    iflag := iflag & imask;
+    WriteU32ToPtr(termiosBufPtr, 0, iflag);
     
     WriteU32ToPtr(termiosBufPtr, 12, lflag);
     
@@ -153,13 +185,33 @@ pub fn InitDriver() {
   currentFg := 7;
   currentBg := 0;
   rawModeActive := 0;
-  
+  terminalErkannt := 0;
+
   HideCursor();
   ClearScreen();
   SetRawMode(1);
+
+  // #2737: Hier fehlte der Aufruf. EnableMouse war definiert und hatte
+  // repoweit keinen einzigen Aufrufer -- die gesamte Mausauswertung aus #2714
+  // war damit zur Laufzeit wirkungslos, weil das Terminal nie aufgefordert
+  // wurde, Mausmeldungen zu senden.
+  //
+  // Nur an einem echten Terminal: in eine Pipe geschrieben waeren die
+  // Einschaltsequenzen Steuerzeichen in der Ausgabedatei.
+  if (terminalErkannt == 1) {
+    EnableMouse();
+  }
 }
 
 pub fn DoneDriver() {
+  // #2737: zweite Haelfte desselben Befunds -- DisableMouse hatte ebenfalls
+  // keinen Aufrufer. Ohne das bleibt die Mausmeldung nach dem Programmende
+  // eingeschaltet und die Shell bekommt bei jeder Bewegung Steuerfolgen.
+  // Reihenfolge: erst die Maus aus, dann der Raw-Modus -- die Sequenz muss
+  // noch hinausgehen koennen.
+  if (terminalErkannt == 1) {
+    DisableMouse();
+  }
   SetRawMode(0);
   ShowCursor();
   ResetColors();
@@ -406,6 +458,13 @@ pub fn DrawDoubleBox(x1: int64, y1: int64, x2: int64, y2: int64) {
 pub con KEY_NONE: int64 := -1;   // nichts verfuegbar (Zeitgrenze, EAGAIN)
 pub con KEY_EOF:  int64 := -2;   // Eingabestrom zu Ende
 pub con KEY_MOUSE: int64 := -3;  // #2714: eine Mausmeldung liegt in mouseEvt*
+// #2736: Ein Lesefehler ist NICHT dasselbe wie "gerade nichts da". KEY_NONE
+// entsteht am Terminal, wenn die VTIME-Frist ablaeuft -- dort muss die Schleife
+// weiterdrehen. Ein dauerhafter Lesefehler liefert aber bei jedem Durchlauf
+// wieder < 0, und mit KEY_NONE als Antwort drehte die Schleife genau in den
+// Zustand, den #2715 beheben sollte. Eigener Wert, damit beide Faelle
+// unterscheidbar bleiben.
+pub con KEY_ERR:  int64 := -4;   // Lesefehler, nicht behebbar
 
 // #2714: Ergebnis der letzten zerlegten Mausmeldung. Der Zerleger gibt einen
 // int64 zurueck, eine Mausmeldung traegt aber vier Werte -- sie stehen hier und
@@ -431,14 +490,14 @@ fn EnsureInputBuffers(): int64 {
   var flags: int64 := MAP_PRIVATE + MAP_ANONYMOUS;
   if (keyInputBufPtr == 0) {
     keyInputBufPtr := mmap(0, 64, prot, flags, -1, 0);
-    if (keyInputBufPtr < 0) {
+    if (keyInputBufPtr <= 0) {            // #2594: auf LyxOS ist 0 der Fehlerwert
       keyInputBufPtr := 0;
       return -1;
     }
   }
   if (pendingBufPtr == 0) {
     pendingBufPtr := mmap(0, PENDING_MAX, prot, flags, -1, 0);
-    if (pendingBufPtr < 0) {
+    if (pendingBufPtr <= 0) {             // #2594: auf LyxOS ist 0 der Fehlerwert
       pendingBufPtr := 0;
       return -1;
     }
@@ -495,10 +554,13 @@ fn ReadByteBlocking(): int64 {
   }
   var r: int64 := read(0, keyInputBufPtr, 1);
   if (r == 0) {
+    // Null Bytes: Stromende im blockierenden Modus, abgelaufene Frist im
+    // Modus VMIN=0/VTIME>0. Welcher Fall vorliegt, entscheidet der Aufrufer --
+    // ReadByteTimed deutet es als "nichts folgte", die Schleifen als Ende.
     return KEY_EOF;
   }
   if (r < 0) {
-    return KEY_NONE;
+    return KEY_ERR;                        // #2736
   }
   return buf_get_byte(keyInputBufPtr, 0);
 }
@@ -551,6 +613,8 @@ fn MapSequence(final: int64, p1: int64): int64 {
     if (p1 == 19) { return kbF8; }
     if (p1 == 20) { return kbF9; }
     if (p1 == 21) { return kbF10; }
+    if (p1 == 23) { return kbF11; }        // #2744
+    if (p1 == 24) { return kbF12; }        // #2744
     return KEY_NONE;
   }
   return KEY_NONE;
