@@ -1041,6 +1041,55 @@ fn TextDeviceGetHeight(td: TTextDevice): int64
 
 ---
 
+## Beispiel: Anwendung mit Menue und Hardwarefenstern
+
+`examples/lyxvision/lyxvision_hwinfo.lyx` zeigt den vorgesehenen Aufbau einer
+vollstaendigen Anwendung:
+
+| Baustein | Was das Beispiel tut |
+|----------|----------------------|
+| `TApplication` ableiten | `InitMenuBar`, `InitStatusLine` und `HandleEvent` ueberschreiben; `AppInit` ruft sie auf |
+| Menue | `MenuNew("Datei")`, `MenuAddItem(..., cmdAktualisieren, kbF5, 0)`, `MenuAddSeparator`, `MenuAddItem("Beenden", cmQuit, 0, 0)`, dann `MenuBarAddMenu` |
+| Fenster | `TWindow`-Ableitungen mit eigenem `virtual fn Draw()`, eingehaengt mit `GroupInsert(app.deskTop, ...)` — gezeichnet werden sie von `AppDraw` (#2758, #2759) |
+| Aufteilung | `TLayout` teilt den Desktopbereich: oben zwei Spalten, unten eine feste Zeile; `LayoutPlatziere` setzt die Fenster |
+| Abschneiden | `ScreenSetClip` auf den Innenbereich, damit lange Werte den Rahmen nicht ueberschreiben |
+| Inhalt | `std.cpu` (Kennung, Aufbau, Cache, Befehlssaetze, Takt) und `std.systeminfo` (Kerne, Speicher) |
+
+Fehlt ein Messwert, zeigt das Beispiel den Status (`CpuStatusName`) statt einer
+erfundenen Zahl — `CpuWert` gibt einen fehlenden Wert nicht heraus.
+
+Bedienung: `F10` Menue, Pfeiltasten, `Enter`; `F5` zeichnet mit frischen
+Werten; `F1` Info; `ESC` beendet.
+
+```
+ Datei   Hilfe
+┌───────────── Prozessor ──────────────┐ ┌──────── Speicher und System ────────┐
+│ Kennung                              │ │ Speicher                            │
+│ Hersteller    GenuineIntel           │ │ RAM gesamt    31980 MiB             │
+│ Marke         Intel(R) Core(TM) i5-82│ │ RAM nutzbar   15349 MiB             │
+│ Mikroarch.    Kaby Lake / Coffee Lake│ │ Cachezeile    64 Byte               │
+│ Fam/Mod/St    6/142/10               │ │ Cacheebenen                         │
+│                                      │ │ L1 Daten      32 KiB, 8-fach        │
+│ Aufbau                               │ │ L1 Befehle    32 KiB, 8-fach        │
+│ Kerne log.    8                      │ │ L2 gemischt   256 KiB, 4-fach       │
+│ Kerne phys.   4                      │ │ L3 gemischt   6144 KiB, 12-fach     │
+│ Kerne/Paket   4                      │ │ Takt und Betrieb                    │
+│ Threads/Kern  2                      │ │ nominal MHz   1600                  │
+│ SMT-Breite    2                      │ │ max MHz       3400                  │
+│ hybrid        nein                   │ │ Treiber       intel_pstate          │
+└──────────────────────────────────────┘ └─────────────────────────────────────┘
+┌─────────────────────────────── Befehlssaetze ────────────────────────────────┐
+│ SSE2       ja     AVX        ja     FMA        ja     AES-NI     ja          │
+│ SSE4.1     ja     AVX2       ja     BMI1       ja     PCLMUL     ja          │
+│ SSE4.2     ja     AVX-512F   nein   BMI2       ja     SHA-NI     nein        │
+└──────────────────────────────────────────────────────────────────────────────┘
+  F10 Menue  F5 Neu        F1 Info                  ESC Ende
+```
+
+Gedeckt von `tests/lyxvision_fensterzeichnen_2758_2759_test.sh`.
+
+---
+
 ## Version
 
 Aktuelle Version: **0.2.0**
