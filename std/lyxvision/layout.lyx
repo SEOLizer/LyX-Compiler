@@ -1,0 +1,412 @@
+// std/lyxvision/layout.lyx
+// LyxVision - TLayout: Flaechenteilung mit Anteil, Rest und Ausrichtung
+//
+// #2735: Die Bibliothek hatte keinen Layoutbegriff. growMode mit gfGrowLoX und
+// Verwandten verschiebt Kanten proportional mit, wenn der Eltern-View waechst
+// -- das ist Turbo-Vision-Erbe und leistet genau eine Sache. Nicht ausdruecken
+// liess sich damit:
+//
+//   * Menueleiste oben, Statuszeile unten, Rest dazwischen
+//   * der Rest geteilt in zwei Spalten im Verhaeltnis 1:2
+//   * eine Spalte mit fester Breite, die andere nimmt was uebrig ist
+//   * Inhalt rechtsbuendig, zentriert, am unteren Rand
+//
+// Jede dieser Angaben musste als Rechnung an der Aufrufstelle stehen -- und
+// genau solche Rechnungen waren die Defekte #2717 (`sizeX / 2 - 10`) und #2733
+// (sieben Stellen mit 80x24). Die Rechnung gehoert an eine Stelle.
+//
+// Gewaehlt ist Form A aus dem Entwurf: geschachtelte Teilung in Richtung, mit
+// benannten Arten (fest, Anteil, Rest) und Ausrichtung je Bereich. Form B
+// (Anker je View) kaeme naeher an growMode, kann aber "teile den Rest im
+// Verhaeltnis 1:2" nicht ausdruecken.
+
+unit std.lyxvision.layout;
+
+import std.lyxvision.types;
+import std.lyxvision.consts;
+import std.lyxvision.view;
+
+// ============================================================================
+// Konstanten
+// ============================================================================
+
+pub con ltVertikal:   int64 := 0;   // Bereiche untereinander, geteilt wird die Hoehe
+pub con ltHorizontal: int64 := 1;   // Bereiche nebeneinander, geteilt wird die Breite
+
+// Arten eines Bereichs
+con laFest:   int64 := 0;           // genau so viele Zeilen/Spalten
+con laAnteil: int64 := 1;           // Anteil am Rest, gewichtet
+
+// Ausrichtung des Inhalts IM Bereich, wenn er kleiner ist als der Bereich.
+pub con alAnfang:    int64 := 0;    // links bzw. oben
+pub con alZentriert: int64 := 1;
+pub con alEnde:      int64 := 2;    // rechts bzw. unten
+pub con alFuellend:  int64 := 3;    // nimmt den Bereich ganz ein (Standard)
+
+con LY_PROT_READ:     int64 := 1;
+con LY_PROT_WRITE:    int64 := 2;
+con LY_MAP_PRIVATE:   int64 := 2;
+con LY_MAP_ANONYMOUS: int64 := 32;
+con LY_START_CAP:     int64 := 8;
+con LY_SATZ:          int64 := 64;  // acht int64 je Bereich
+
+// Felder eines Bereichs in der Flaeche, als Versatz in Byte:
+con LY_ART:      int64 := 0;        // laFest / laAnteil
+con LY_WERT:     int64 := 8;        // Groesse bzw. Gewicht
+con LY_MINDEST:  int64 := 16;       // Mindestmaß, 0 = keins
+con LY_AUSR_X:   int64 := 24;
+con LY_AUSR_Y:   int64 := 32;
+con LY_AX:       int64 := 40;       // gerechnete Grenzen
+con LY_AY:       int64 := 48;
+con LY_BX:       int64 := 56;
+
+// ============================================================================
+// TLayout
+// ============================================================================
+
+pub type TLayout = class {
+  richtung: int64;
+  ax: int64;              // Flaeche, 1-basiert und einschliesslich
+  ay: int64;
+  bx: int64;
+  by: int64;
+  anzahl: int64;
+  eintraegePtr: int64;    // mmap, cap * LY_SATZ
+  eintraegeCap: int64;
+  gerechnet: int64;       // 1 = Grenzen stehen
+  // Die untere Kante der gerechneten Bereiche liegt im neunten Feld, das
+  // ueber LY_SATZ hinaus adressiert wird -- darum sind es acht int64 je
+  // Bereich und LY_BY steht als Konstante unten.
+  fn Init(r: int64, x: int64, y: int64, w: int64, h: int64) {
+    self.richtung := r;
+    self.ax := x;
+    self.ay := y;
+    self.bx := x + w - 1;
+    self.by := y + h - 1;
+    self.anzahl := 0;
+    self.eintraegePtr := 0;
+    self.eintraegeCap := 0;
+    self.gerechnet := 0;
+  }
+};
+
+con LY_BY: int64 := 48 + 8 + 8;     // 64 waere LY_SATZ; das Feld liegt bei 56+8
+
+fn LayoutEnsureCap(l: TLayout, n: int64): int64 {
+  if (n <= l.eintraegeCap) {
+    return 0;
+  }
+  var neu: int64 := l.eintraegeCap;
+  if (neu == 0) {
+    neu := LY_START_CAP;
+  }
+  while (neu < n) {
+    neu := neu * 2;
+  }
+  var prot: int64 := LY_PROT_READ + LY_PROT_WRITE;
+  var flags: int64 := LY_MAP_PRIVATE + LY_MAP_ANONYMOUS;
+  var feld: int64 := mmap(0, neu * LY_SATZ, prot, flags, -1, 0);
+  // #2594: auf LyxOS ist der Fehlerwert von mmap 0, nicht -1.
+  if (feld <= 0) {
+    return -1;
+  }
+  var i: int64 := 0;
+  var bytes: int64 := l.anzahl * LY_SATZ;
+  while (i < bytes) {
+    poke64(feld + i, peek64(l.eintraegePtr + i));
+    i += 8;
+  }
+  if (l.eintraegePtr != 0) {
+    munmap(l.eintraegePtr, l.eintraegeCap * LY_SATZ);
+  }
+  l.eintraegePtr := feld;
+  l.eintraegeCap := neu;
+  return 0;
+}
+
+fn LayoutSatz(l: TLayout, index: int64): int64 {
+  return l.eintraegePtr + index * LY_SATZ;
+}
+
+pub fn LayoutNew(richtung: int64, x: int64, y: int64, w: int64, h: int64): TLayout {
+  var l: TLayout := new TLayout();
+  l.Init(richtung, x, y, w, h);
+  return l;
+}
+
+// Legt einen Bereich an. Rueckgabe ist sein Index, oder -1 wenn kein Speicher.
+fn LayoutAdd(l: TLayout, art: int64, wert: int64): int64 {
+  var n: int64 := l.anzahl + 1;
+  if (LayoutEnsureCap(l, n) < 0) {
+    return -1;
+  }
+  var p: int64 := LayoutSatz(l, l.anzahl);
+  poke64(p + LY_ART, art);
+  poke64(p + LY_WERT, wert);
+  poke64(p + LY_MINDEST, 0);
+  poke64(p + LY_AUSR_X, alFuellend);
+  poke64(p + LY_AUSR_Y, alFuellend);
+  poke64(p + LY_AX, 0);
+  poke64(p + LY_AY, 0);
+  poke64(p + LY_BX, 0);
+  poke64(p + LY_BY, 0);
+  l.anzahl += 1;
+  l.gerechnet := 0;
+  return l.anzahl - 1;
+}
+
+// Ein Bereich mit fester Groesse: so viele Zeilen (vertikal) bzw. Spalten
+// (horizontal).
+pub fn LayoutAddFest(l: TLayout, groesse: int64): int64 {
+  return LayoutAdd(l, laFest, groesse);
+}
+
+// Ein Bereich, der sich den Rest mit den anderen Anteilbereichen teilt, nach
+// Gewicht. `LayoutAddAnteil(l, 1)` und `LayoutAddAnteil(l, 2)` ergeben 1:2.
+pub fn LayoutAddAnteil(l: TLayout, teile: int64): int64 {
+  var t: int64 := teile;
+  if (t < 1) {
+    t := 1;
+  }
+  return LayoutAdd(l, laAnteil, t);
+}
+
+// Der Rest. Das ist ein Anteil mit Gewicht 1 -- eigener Name, weil es sich
+// besser liest, wenn es genau einen gibt.
+pub fn LayoutAddRest(l: TLayout): int64 {
+  return LayoutAdd(l, laAnteil, 1);
+}
+
+// Mindestmaß eines Bereichs. Unterschreitet die Flaeche die Summe der
+// Mindestmaße, scheitert LayoutRechnen laut -- siehe dort.
+pub fn LayoutSetMindest(l: TLayout, index: int64, m: int64) {
+  if (index < 0) { return; }
+  if (index >= l.anzahl) { return; }
+  poke64(LayoutSatz(l, index) + LY_MINDEST, m);
+  l.gerechnet := 0;
+}
+
+pub fn LayoutSetAusrichtung(l: TLayout, index: int64, waagerecht: int64, senkrecht: int64) {
+  if (index < 0) { return; }
+  if (index >= l.anzahl) { return; }
+  var p: int64 := LayoutSatz(l, index);
+  poke64(p + LY_AUSR_X, waagerecht);
+  poke64(p + LY_AUSR_Y, senkrecht);
+}
+
+// Rechnet die Grenzen aller Bereiche.
+//
+// Rueckgabe 0 = gerechnet, -1 = kein Bereich, -2 = die Flaeche reicht nicht
+// fuer die festen Groessen und die Mindestmaße.
+//
+// Das Scheitern ist ABSICHTLICH laut. Ein stiller Default, der Bereiche auf
+// Groesse 0 schrumpft, erzeugt genau die unsichtbaren Fehlfunktionen, die
+// diese Reihe von Issues durchzieht -- die Anwendung soll eine Meldung zeigen
+// koennen, statt ein zerfallenes Bild.
+//
+// Rundung: der Rest wird nach Gewicht verteilt, und was durch die Division
+// uebrig bleibt, geht Spalte fuer Spalte an die VORDEREN Anteilbereiche. Das
+// ist festgelegt, nicht zufaellig -- die Summe der Bereiche ist damit immer
+// genau die Flaeche, ohne Luecke und ohne Ueberlappung.
+pub fn LayoutRechnen(l: TLayout): int64 {
+  if (l.anzahl < 1) {
+    return -1;
+  }
+
+  var gesamt: int64 := l.by - l.ay + 1;
+  if (l.richtung == ltHorizontal) {
+    gesamt := l.bx - l.ax + 1;
+  }
+
+  // Erster Durchgang: feste Groessen abziehen, Gewichte summieren,
+  // Mindestmaße der Anteilbereiche merken.
+  var fest: int64 := 0;
+  var gewichte: int64 := 0;
+  var mindestAnteil: int64 := 0;
+  var i: int64 := 0;
+  while (i < l.anzahl) {
+    var p: int64 := LayoutSatz(l, i);
+    var art: int64 := peek64(p + LY_ART);
+    var wert: int64 := peek64(p + LY_WERT);
+    var mind: int64 := peek64(p + LY_MINDEST);
+    if (art == laFest) {
+      var g: int64 := wert;
+      if (g < mind) {
+        g := mind;
+      }
+      fest += g;
+    } else {
+      gewichte += wert;
+      mindestAnteil += mind;
+    }
+    i += 1;
+  }
+
+  if (fest + mindestAnteil > gesamt) {
+    return -2;                             // reicht nicht, laut gemeldet
+  }
+
+  var rest: int64 := gesamt - fest;
+  if (rest < 0) {
+    rest := 0;
+  }
+
+  // Zweiter Durchgang: Groessen festlegen.
+  var zugeteilt: int64 := 0;
+  var anteilAnzahl: int64 := 0;
+  i := 0;
+  while (i < l.anzahl) {
+    var p2: int64 := LayoutSatz(l, i);
+    var art2: int64 := peek64(p2 + LY_ART);
+    var wert2: int64 := peek64(p2 + LY_WERT);
+    var mind2: int64 := peek64(p2 + LY_MINDEST);
+    var g2: int64 := 0;
+    if (art2 == laFest) {
+      g2 := wert2;
+      if (g2 < mind2) {
+        g2 := mind2;
+      }
+    } else {
+      if (gewichte > 0) {
+        g2 := (rest * wert2) / gewichte;
+      }
+      if (g2 < mind2) {
+        g2 := mind2;
+      }
+      anteilAnzahl += 1;
+    }
+    // Die Groesse steht vorlaeufig in LY_AX; die Grenzen folgen im dritten
+    // Durchgang, wenn der Rundungsrest verteilt ist.
+    poke64(p2 + LY_AX, g2);
+    zugeteilt += g2;
+    i += 1;
+  }
+
+  // Rundungsrest an die vorderen Anteilbereiche.
+  var uebrig: int64 := gesamt - zugeteilt;
+  if (uebrig > 0 && anteilAnzahl > 0) {
+    i := 0;
+    while (i < l.anzahl) {
+      if (uebrig <= 0) {
+        break;
+      }
+      var p3: int64 := LayoutSatz(l, i);
+      if (peek64(p3 + LY_ART) == laAnteil) {
+        poke64(p3 + LY_AX, peek64(p3 + LY_AX) + 1);
+        uebrig -= 1;
+      }
+      i += 1;
+    }
+  }
+
+  // Dritter Durchgang: aus den Groessen die Grenzen machen.
+  var lauf: int64 := l.ay;
+  if (l.richtung == ltHorizontal) {
+    lauf := l.ax;
+  }
+  i := 0;
+  while (i < l.anzahl) {
+    var p4: int64 := LayoutSatz(l, i);
+    var g4: int64 := peek64(p4 + LY_AX);
+    if (l.richtung == ltHorizontal) {
+      poke64(p4 + LY_AX, lauf);
+      poke64(p4 + LY_AY, l.ay);
+      poke64(p4 + LY_BX, lauf + g4 - 1);
+      poke64(p4 + LY_BY, l.by);
+    } else {
+      poke64(p4 + LY_AX, l.ax);
+      poke64(p4 + LY_AY, lauf);
+      poke64(p4 + LY_BX, l.bx);
+      poke64(p4 + LY_BY, lauf + g4 - 1);
+    }
+    lauf += g4;
+    i += 1;
+  }
+
+  l.gerechnet := 1;
+  return 0;
+}
+
+// Grenzen eines Bereichs. Ohne vorheriges LayoutRechnen ein leeres Rechteck --
+// nicht geratene Werte.
+pub fn LayoutRect(l: TLayout, index: int64): TRect {
+  if (l.gerechnet == 0) {
+    return RectFromCoords(0, 0, 0, 0);
+  }
+  if (index < 0) {
+    return RectFromCoords(0, 0, 0, 0);
+  }
+  if (index >= l.anzahl) {
+    return RectFromCoords(0, 0, 0, 0);
+  }
+  var p: int64 := LayoutSatz(l, index);
+  return RectFromCoords(peek64(p + LY_AX), peek64(p + LY_AY),
+                        peek64(p + LY_BX), peek64(p + LY_BY));
+}
+
+pub fn LayoutAnzahl(l: TLayout): int64 {
+  return l.anzahl;
+}
+
+// Ein geschachteltes Layout auf einem Bereich. Damit entsteht "Menueleiste
+// oben, Statuszeile unten, Rest in zwei Spalten im Verhaeltnis 1:2" als zwei
+// Layouts statt als Rechnung.
+pub fn LayoutUnter(l: TLayout, index: int64, richtung: int64): TLayout {
+  var r: TRect := LayoutRect(l, index);
+  var w: int64 := r.bx - r.ax + 1;
+  var h: int64 := r.by - r.ay + 1;
+  if (w < 0) { w := 0; }
+  if (h < 0) { h := 0; }
+  return LayoutNew(richtung, r.ax, r.ay, w, h);
+}
+
+// Setzt die Grenzen eines Views auf einen Bereich, unter Beachtung der
+// Ausrichtung. alFuellend nimmt den Bereich ganz ein; die anderen Arten
+// behalten die Groesse des Views und legen ihn im Bereich ab.
+pub fn LayoutPlatziere(l: TLayout, index: int64, v: TView) {
+  var r: TRect := LayoutRect(l, index);
+  if (r.bx < r.ax) {
+    return;
+  }
+  var p: int64 := LayoutSatz(l, index);
+  var ausrX: int64 := peek64(p + LY_AUSR_X);
+  var ausrY: int64 := peek64(p + LY_AUSR_Y);
+
+  var bw: int64 := r.bx - r.ax + 1;
+  var bh: int64 := r.by - r.ay + 1;
+
+  var w: int64 := v.sizeX;
+  var h: int64 := v.sizeY;
+  if (ausrX == alFuellend) {
+    w := bw;
+  }
+  if (ausrY == alFuellend) {
+    h := bh;
+  }
+  if (w > bw) { w := bw; }
+  if (h > bh) { h := bh; }
+
+  var x: int64 := r.ax;
+  if (ausrX == alZentriert) {
+    x := r.ax + (bw - w) / 2;
+  }
+  if (ausrX == alEnde) {
+    x := r.ax + bw - w;
+  }
+
+  var y: int64 := r.ay;
+  if (ausrY == alZentriert) {
+    y := r.ay + (bh - h) / 2;
+  }
+  if (ausrY == alEnde) {
+    y := r.ay + bh - h;
+  }
+
+  v.originX := x;
+  v.originY := y;
+  v.sizeX := w;
+  v.sizeY := h;
+  v.dirtyLevel := dfVisual;
+}
+
+// End of std/lyxvision/layout.lyx
