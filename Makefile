@@ -1028,8 +1028,9 @@ test: lyxc
 	@bash tests/dtls13_handschlag_2580_test.sh
 	@echo "--- #2630: DTLS-Sequenznummern je Epoche (RFC 9147 4.2.2) ---"
 	@bash tests/dtls13_seq_epoche_2630_test.sh
-# #2726: dtls13_cid_reassemblierung_2693_test stand hier. Auf dem CI-Laeufer
-# faultet der arm64-Zweig unter qemu (signal 11) und brach damit JEDEN Lauf ab,
+# #2726: dtls13_cid_reassemblierung_2693_test stand hier. Der Test ist
+# nicht-deterministisch rot (7 von 12 Laeufen; arm64 SIGSEGV unter qemu,
+# riscv64 falscher CID-Inhalt, x86_64 nie) und brach damit JEDEN Lauf ab,
 # auch auf Zweigen, die DTLS nicht beruehren. Der Test laeuft weiter mit --
 # ueber tests/known-red.txt und das Ziel `test-known-red`; er ist nicht
 # entfernt, sondern umgehaengt. Kommt er zurueck, gehoert die Zeile hierher und
