@@ -4097,6 +4097,27 @@ pub type IRLower = class {
           }
           var baseIdx: int64 := vBaseIdxVor;
           if baseIdx >= 0 { self.irAddInstrDirect(IRO_CALL, mcDest, baseIdx, mcArgBase, mcCnt); }
+          else {
+            // #2709: Hier stand KEIN else, und das war die eigentliche
+            // Gefahr. Loest die Basis nicht auf und trifft kein
+            // Vergleichszweig, wurde gar kein Befehl emittiert: der Aufruf
+            // verschwand, `mcDest` behielt den Inhalt eines fremden
+            // Registers, und das Programm lief weiter. Genau so sind #2709
+            // (Kinder werden nicht gemalt) und #2603 (jeder Backendaufruf
+            // liefert still 1) entstanden -- zwei Fehlersuchen ueber Wochen
+            // fuer einen fehlenden Zweig.
+            //
+            // Jetzt bricht es zur LAUFZEIT ab, und zwar nur, wenn wirklich
+            // nichts aufrufbar ist. Zur Uebersetzungszeit abzubrechen waere
+            // falsch: eine abstrakte Methode, die nie gerufen wird, ist
+            // zulaessig -- erst der AUFRUF ist der Fehler.
+            var vmMsg: pchar := "lyxc: virtueller Aufruf ohne aufloesbares Ziel (#2709)\n"c;
+            var vmOff: int64 := self.irAddString(vmMsg, StrLen(vmMsg));
+            var vmT: int64 := self.allocTemp();
+            self.irAddInstrDirect(IRO_CONST_STR, vmT, -1, -1, vmOff);
+            self.irAddInstrDirect(IRO_PANIC, -1, vmT, -1, 0);
+            if mcDest >= 0 { self.irAddInstrDirect(IRO_CONST_INT, mcDest, -1, -1, 0); }
+          }
           self.irEmitLabel(vEnd);
         }
       }
@@ -9665,7 +9686,34 @@ pub type IRLower = class {
           //
           // Zu VIEL zu markieren waere hoechstens ein groesseres Erzeugnis, zu
           // wenig dagegen ein fehlender Rumpf. Das ist die sichere Richtung.
-          if i < self.wantCap { poke8(self.wantBuf + i, 1); }
+          //
+          // #2709: Und genau darum MUSS der Puffer hier wachsen. Bis 1.2.54D
+          // stand an dieser Stelle `if i < self.wantCap { ... }` — lag der
+          // Index darueber, fiel die Markierung STILL aus. wantCap beginnt
+          // bei 1024; nur der Zweig fuer freie Funktionen (oben, bei
+          // IRO_CALL) liess den Puffer wachsen, dieser nicht. Die beiden
+          // Buchfuehrungen muessen uebereinstimmen.
+          //
+          // Gemessen an vega 0.7.1: `TControl_PaintChildren` bekam Index 1281,
+          // die Markierung wurde verworfen, der Rumpf nie gelowert — und der
+          // Aufruf lief in eine leere Funktion. Folge: eine Form malte ihren
+          // Hintergrund, aber KEINE Kinder, ohne Absturz und ohne Meldung
+          // (#2709, #2603). Im Erzeugnis fehlten 194 KB.
+          //
+          // Dass ein beliebiges zusaetzliches `new T()` im Hauptmodul den
+          // Fehler verschwinden liess, lag allein daran: es lief ueber den
+          // wachsenden Zweig und hob wantCap auf 2048, womit die naechste
+          // Markierung bei 1281 ankam.
+          if i >= self.wantCap {
+            var nwc2: int64 := self.wantCap * 2;
+            while nwc2 <= i { nwc2 := nwc2 * 2; }
+            var nwb2: int64 := alloc(nwc2);
+            var cp2: int64 := 0;
+            while cp2 < self.wantCap { poke8(nwb2 + cp2, peek8(self.wantBuf + cp2)); cp2 := cp2 + 1; }
+            while cp2 < nwc2 { poke8(nwb2 + cp2, 0); cp2 := cp2 + 1; }
+            self.wantBuf := nwb2; self.wantCap := nwc2;
+          }
+          poke8(self.wantBuf + i, 1);
           return i;
         }
       }
@@ -17333,6 +17381,75 @@ pub type IRLower = class {
   // _instanceFieldOffset (#2147).
   //
   // Setzt _ekP/_ekL wie _exprKlasse und liefert 1 oder 0.
+  // #2706: Der Typname eines Feldes (fp,fl) in `typeDecl`, GEERBTE Felder
+  // eingeschlossen — auch wenn die deklarierende Basis in einer ANDEREN Unit
+  // steht. box[0] = Namenszeiger, box[1] = Laenge; Rueckgabe 0 heisst
+  // unbekannt.
+  //
+  // Warum nicht einfach _fieldTypeNodeIn einen Register-Rueckfall geben: die
+  // Funktion liefert einen KNOTENINDEX, und der gilt nur in der Tabelle, in
+  // der er gefunden wurde. Ein Index aus einer fremden Unit, an den eigenen
+  // Aufrufer zurueckgegeben, zeigt dort auf einen beliebigen anderen Knoten —
+  // das waere ein stilles falsches Ergebnis. Darum gibt DIESE Funktion den
+  // NAMEN heraus, der ueber Modulgrenzen hinweg gilt, und liest ihn noch im
+  // richtigen Kontext.
+  //
+  // Die Grenzueberschreitung ist dieselbe wie in _layoutKern (#1985),
+  // _hasVmt (#1998) und _resolveMethodIdx (#1976): Elternname -> _tregFind ->
+  // Kontext tauschen -> rekursiv -> zurueck tauschen. Die vier muessen
+  // uebereinstimmen; wer eine aendert, zieht die anderen nach.
+  //
+  // REIHENFOLGE: Basis zuerst, dann die eigenen Felder — genau wie
+  // _fieldTypeNodeIn (siehe #2151). Wer das vertauscht, aendert die
+  // Verdeckungsregel.
+  fn _feldTypNameIn(typeDecl: int64, fp: pchar, fl: int64,
+                    alsElement: int64, box: int64): int64 {
+    if typeDecl < 0 { return 0; }
+    var pn: int64 := self.nodeC2(typeDecl);
+    if pn >= 0 {
+      var base: int64 := self._findTypeDecl(self.nodeSVal(pn), self.nodeSLen(pn));
+      if base >= 0 {
+        if self._feldTypNameIn(base, fp, fl, alsElement, box) != 0 { return 1; }
+      } else {
+        // Die Basis steht in einer anderen Unit. GENAU DAS war #2706: ohne
+        // diesen Zweig galt ein geerbtes Feld als nicht vorhanden, und der
+        // Zugriff auf ein Feld SEINES Typs brach mit #2134 ab.
+        var pg: int64 := self._tregFind(self.nodeSVal(pn), self.nodeSLen(pn));
+        if pg >= 0 {
+          var sS: pchar := self.src; var sN: int64 := self.nodes;
+          var sC: int64 := self.nodeCount;
+          self.src       := peek64(self._tregSrc + pg * 8) as pchar;
+          self.nodes     := peek64(self._tregNodes + pg * 8);
+          self.nodeCount := peek64(self._tregCnt + pg * 8);
+          var gTreffer: int64 := self._feldTypNameIn(peek64(self._tregIdx + pg * 8),
+                                                    fp, fl, alsElement, box);
+          self.src := sS; self.nodes := sN; self.nodeCount := sC;
+          if gTreffer != 0 { return 1; }
+        }
+      }
+    }
+    var fd: int64 := self.nodeC0(typeDecl);
+    while fd >= 0 {
+      if self.seq(self.nodeSVal(fd), self.nodeSLen(fd), fp, fl) {
+        var tn: int64 := self.nodeC0(fd);
+        if alsElement != 0 { tn := self._arrElemTyp(tn); }
+        if tn < 0 { return 0; }
+        var tk: int64 := self.nodeKind(tn);
+        if tk != NK_TYPE_NAME && tk != NK_TYPE_DECL { return 0; }
+        if self.nodeSLen(tn) <= 0 { return 0; }
+        // Der Zeiger ist absolut und zeigt in die Quelle der Unit, in der
+        // der Knoten liegt; die Quelle bleibt die ganze Uebersetzung ueber
+        // gueltig (siehe den Schluessel von _tdSlot). Darum darf der Name
+        // den Kontextwechsel ueberleben.
+        poke64(box, self.nodeSVal(tn) as int64);
+        poke64(box + 8, self.nodeSLen(tn));
+        return 1;
+      }
+      fd := self.nodeNext(fd);
+    }
+    return 0;
+  }
+
   fn _fremdFeldKlasse(basis: int64, fp: pchar, fl: int64, alsElement: int64): int64 {
     self._ekL := 0;
     if basis < 0 || fl <= 0 { return 0; }
@@ -17344,17 +17461,18 @@ pub type IRLower = class {
     self.src       := peek64(self._tregSrc + g * 8) as pchar;
     self.nodes     := peek64(self._tregNodes + g * 8);
     self.nodeCount := peek64(self._tregCnt + g * 8);
-    var tn: int64 := self._fieldTypeNodeIn(peek64(self._tregIdx + g * 8), fp, fl);
-    if alsElement != 0 { tn := self._arrElemTyp(tn); }
+    // #2706: ueber _feldTypNameIn statt _fieldTypeNodeIn — die Funktion
+    // laeuft die extends-Kette AUCH ueber Modulgrenzen und gibt den Namen
+    // heraus. Vorher endete die Kette an der ersten importierten Basis, und
+    // ein GEERBTES Feld galt als nicht vorhanden.
+    var fnBox: int64 := alloc(16);
+    poke64(fnBox, 0); poke64(fnBox + 8, 0);
+    var gefunden: int64 := self._feldTypNameIn(peek64(self._tregIdx + g * 8),
+                                               fp, fl, alsElement, fnBox);
     var np: int64 := 0;
     var nl: int64 := 0;
-    if tn >= 0 {
-      var tk: int64 := self.nodeKind(tn);
-      if tk == NK_TYPE_NAME || tk == NK_TYPE_DECL {
-        np := self.nodeSVal(tn) as int64;
-        nl := self.nodeSLen(tn);
-      }
-    }
+    if gefunden != 0 { np := peek64(fnBox); nl := peek64(fnBox + 8); }
+    free(fnBox, 16);
     self.src := svS; self.nodes := svN; self.nodeCount := svC;
     if nl <= 0 { return 0; }
     self._ekP := np as pchar;

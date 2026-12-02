@@ -21,7 +21,7 @@ LYXC_LICENSE_REQUIRED ?= 0
 UNITS_SRC := $(shell find std  -name "*.lyx" | sort)
 DATA_SRC  := $(shell find data -name "*.lyx" | sort)
 
-VERSION   := 1.2.55B
+VERSION   := 1.2.55C
 VERSION_DATE := 2026-12-02
 DEB_NAME  := lyxc-$(VERSION).deb
 PKG_DIR   := lyx-compiler
@@ -612,6 +612,8 @@ test: lyxc
 	@bash tests/alsa_format_test.sh
 	@echo "--- #2451: der IR-Import nimmt nur das Benutzte ---"
 	@bash tests/dce_ir_import_test.sh
+	@echo "--- #2706: geerbtes Feld mit importiertem Klassentyp auf den IR-Zielen ---"
+	@bash tests/ir_geerbtes_feld_importiert_2706_test.sh
 	@echo "--- #2441: std.audio + std.fs gemeinsam importierbar ---"
 	@bash tests/audio_fs_symbolkollision_test.sh
 	@echo "--- #2444: jede Unit hat ein .lyu im Paketbaum ---"
