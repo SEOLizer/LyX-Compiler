@@ -114,9 +114,14 @@ pub fn SetRawMode(enabled: int64): int64 {
     
     WriteU32ToPtr(termiosBufPtr, 12, lflag);
     
-    // c_cc[VMIN] = 1, c_cc[VTIME] = 0 (offsets 23, 24 auf Linux)
+    // c_cc[VMIN] = 1, c_cc[VTIME] = 0. #2713: hier stand VTIME auf Offset 24;
+    // c_cc beginnt bei 17, VTIME ist c_cc[5] und VMIN c_cc[6], also 22 und 23 --
+    // 24 ist c_cc[7] (VSWTC). Der Wert landete an der falschen Stelle und fiel
+    // nur deshalb nicht auf, weil VTIME aus der Originaleinstellung ohnehin 0
+    // war. Dieselbe Rechnung wie in SetMinTime -- die beiden muessen
+    // uebereinstimmen.
+    buf_put_byte(termiosBufPtr, 22, 0);
     buf_put_byte(termiosBufPtr, 23, 1);
-    buf_put_byte(termiosBufPtr, 24, 0);
     
     // Neue Einstellungen setzen
     ret := ioctl(0, TCSETS, termiosBufPtr);
@@ -393,64 +398,270 @@ pub fn DrawDoubleBox(x1: int64, y1: int64, x2: int64, y2: int64) {
 // Event-Eingabe
 // ============================================================================
 
-pub fn ReadKeyRaw(): int64 {
-  // Liest ein einzelnes Zeichen
-  // Im Raw-Modus wird sofort nach einem Tastendruck zurückgekehrt
-  
-  // Alloziere Key-Input-Buffer falls nötig (mmap für write-Zugriff)
+// #2713: Rueckgabewerte der Lesefunktionen. Vorher stand fuer jeden Fall -1;
+// damit war "gerade nichts da" nicht von "Strom zu Ende" unterscheidbar -- und
+// genau diese Unterscheidung braucht der Escape-Zerleger, um ein einzelnes ESC
+// von einem Sequenzanfang zu trennen. Sentinel ausserhalb des Bytewertebereichs,
+// damit kein gueltiges Byte mit einem Fehlerwert zusammenfaellt.
+pub con KEY_NONE: int64 := -1;   // nichts verfuegbar (Zeitgrenze, EAGAIN)
+pub con KEY_EOF:  int64 := -2;   // Eingabestrom zu Ende
+
+// Rueckstellpuffer. Ein Sequenzanfang, der sich als etwas anderes entpuppt
+// (ESC gefolgt von 'a'), muss die schon gelesenen Bytes zurueckgeben koennen --
+// sonst verschluckt der Zerleger Eingaben. Ringpuffer, weil die Reihenfolge
+// erhalten bleiben muss.
+con PENDING_MAX: int64 := 16;
+var pendingBufPtr: int64;
+var pendingCount: int64;
+var pendingHead: int64;
+
+fn EnsureInputBuffers(): int64 {
+  var prot: int64 := PROT_READ + PROT_WRITE;
+  var flags: int64 := MAP_PRIVATE + MAP_ANONYMOUS;
   if (keyInputBufPtr == 0) {
-    var prot2: int64 := PROT_READ + PROT_WRITE;
-    var map2: int64 := MAP_PRIVATE + MAP_ANONYMOUS;
-    keyInputBufPtr := mmap(0, 64, prot2, map2, -1, 0);
+    keyInputBufPtr := mmap(0, 64, prot, flags, -1, 0);
     if (keyInputBufPtr < 0) {
       keyInputBufPtr := 0;
       return -1;
     }
   }
-  
-  // Lese mit read_raw in den mmap-Buffer
-  var r: int64 := read(0, keyInputBufPtr, 1);
-  if (r <= 0) {
+  if (pendingBufPtr == 0) {
+    pendingBufPtr := mmap(0, PENDING_MAX, prot, flags, -1, 0);
+    if (pendingBufPtr < 0) {
+      pendingBufPtr := 0;
+      return -1;
+    }
+    pendingCount := 0;
+    pendingHead := 0;
+  }
+  return 0;
+}
+
+// Legt ein Byte zurueck, das als naechstes wieder gelesen wird.
+fn PushBackByte(ch: int64) {
+  if (EnsureInputBuffers() < 0) {
+    return;
+  }
+  if (pendingCount >= PENDING_MAX) {
+    // Unerreichbar: die laengste hier zerlegte Sequenz ist kuerzer als
+    // PENDING_MAX, und zurueckgelegt werden nur Bytes aus genau einer Sequenz.
+    // Trifft es doch zu, ist die Annahme falsch -- dann laut scheitern, statt
+    // still ein Byte zu verlieren.
+    panic("lyxvision: Rueckstellpuffer voll");
+  }
+  var idx: int64 := pendingHead + pendingCount;
+  if (idx >= PENDING_MAX) {
+    idx := idx - PENDING_MAX;
+  }
+  buf_put_byte(pendingBufPtr, idx, ch & 0xFF);
+  pendingCount += 1;
+}
+
+// Setzt c_cc[VMIN] und c_cc[VTIME] am laufenden Terminal.
+// Linux-Layout von struct termios: c_iflag 0, c_oflag 4, c_cflag 8, c_lflag 12,
+// c_line 16, c_cc ab 17. VTIME ist c_cc[5], VMIN ist c_cc[6] -- also Offset 22
+// und 23. #2713: SetRawMode schrieb VTIME auf Offset 24, das ist c_cc[7]
+// (VSWTC); der Wert landete an der falschen Stelle. Dieselbe Rechnung steht in
+// SetRawMode -- die beiden muessen uebereinstimmen.
+// Rueckgabe < 0 heisst "kein Terminal" (Pipe, Umleitung) -- dann bleibt es beim
+// blockierenden Lesen, was fuer eine Pipe das richtige Verhalten ist.
+fn SetMinTime(vmin: int64, vtime: int64): int64 {
+  if (termiosBufPtr == 0) {
     return -1;
   }
-  
-  // Lese das Byte aus dem Buffer
+  if (rawModeActive == 0) {
+    return -1;
+  }
+  buf_put_byte(termiosBufPtr, 22, vtime);
+  buf_put_byte(termiosBufPtr, 23, vmin);
+  return ioctl(0, TCSETS, termiosBufPtr);
+}
+
+// Liest ein Byte, blockierend.
+fn ReadByteBlocking(): int64 {
+  if (EnsureInputBuffers() < 0) {
+    return KEY_NONE;
+  }
+  var r: int64 := read(0, keyInputBufPtr, 1);
+  if (r == 0) {
+    return KEY_EOF;
+  }
+  if (r < 0) {
+    return KEY_NONE;
+  }
   return buf_get_byte(keyInputBufPtr, 0);
 }
 
-// Prüft, ob eine Taste gedrückt wurde, ohne zu blockieren
+// Liest ein Byte mit Frist. Am Terminal ueber VMIN=0/VTIME=1 (100 ms): kommt
+// in der Frist nichts, liefert read 0 Bytes und wir melden KEY_NONE. An einer
+// Pipe gibt es keine Frist -- dort liefert read entweder sofort das naechste
+// Byte oder 0 am Ende des Stroms, was fuer die Zerlegung gleichwertig ist.
+fn ReadByteTimed(): int64 {
+  var armed: int64 := SetMinTime(0, 1);
+  var ch: int64 := ReadByteBlocking();
+  if (armed >= 0) {
+    SetMinTime(1, 0);
+  }
+  return ch;
+}
 
+// Ordnet das Endbyte einer Sequenz samt erstem Parameter einer Taste zu.
+// Rueckgabe KEY_NONE heisst "erkannte, aber nicht zugeordnete Sequenz" --
+// absichtlich kein Ersatzwert, denn eine Taste zu erfinden macht aus jeder
+// Luecke eine stille Fehlfunktion.
+fn MapSequence(final: int64, p1: int64): int64 {
+  if (final == 65) { return kbUp; }        // 'A'
+  if (final == 66) { return kbDown; }      // 'B'
+  if (final == 67) { return kbRight; }     // 'C'
+  if (final == 68) { return kbLeft; }      // 'D'
+  if (final == 70) { return kbEnd; }       // 'F'
+  if (final == 72) { return kbHome; }      // 'H'
+  if (final == 80) { return kbF1; }        // 'P', SS3
+  if (final == 81) { return kbF2; }        // 'Q'
+  if (final == 82) { return kbF3; }        // 'R'
+  if (final == 83) { return kbF4; }        // 'S'
+  if (final == 90) { return kbShiftTab; }  // 'Z', CSI Z
+  if (final == 126) {                      // '~', der Parameter entscheidet
+    if (p1 == 1)  { return kbHome; }
+    if (p1 == 2)  { return kbIns; }
+    if (p1 == 3)  { return kbDel; }
+    if (p1 == 4)  { return kbEnd; }
+    if (p1 == 5)  { return kbPgUp; }
+    if (p1 == 6)  { return kbPgDn; }
+    if (p1 == 7)  { return kbHome; }       // rxvt
+    if (p1 == 8)  { return kbEnd; }        // rxvt
+    if (p1 == 11) { return kbF1; }
+    if (p1 == 12) { return kbF2; }
+    if (p1 == 13) { return kbF3; }
+    if (p1 == 14) { return kbF4; }
+    if (p1 == 15) { return kbF5; }
+    if (p1 == 17) { return kbF6; }
+    if (p1 == 18) { return kbF7; }
+    if (p1 == 19) { return kbF8; }
+    if (p1 == 20) { return kbF9; }
+    if (p1 == 21) { return kbF10; }
+    return KEY_NONE;
+  }
+  return KEY_NONE;
+}
 
+// Zerlegt eine Escape-Sequenz; das ESC ist bereits gelesen.
+// Rueckgabe: kb*-Code, kbEsc fuer ein einzelnes ESC, KEY_NONE fuer eine
+// vollstaendig gelesene, aber nicht zugeordnete Sequenz (z. B. Mausmeldung).
+fn DecodeEscape(): int64 {
+  var b1: int64 := ReadByteTimed();
+  if (b1 < 0) {
+    return kbEsc;                          // nichts folgte -> einzelnes ESC
+  }
+
+  if (b1 == 79) {                          // 'O' -- SS3, Ziffernblock und F1..F4
+    var b2: int64 := ReadByteTimed();
+    if (b2 < 0) {
+      PushBackByte(b1);
+      return kbEsc;
+    }
+    return MapSequence(b2, 0);
+  }
+
+  if (b1 != 91) {                          // kein '[' -> Alt+Taste oder unbekannt
+    PushBackByte(b1);
+    return kbEsc;
+  }
+
+  // CSI. Parameter sammeln, bis ein Endbyte 0x40..0x7E kommt. Nur der erste
+  // Parameter wird gebraucht; nach dem ersten ';' nicht weiter aufaddieren,
+  // sonst ergibt `ESC[1;5A` einen Parameter 15.
+  var p1: int64 := 0;
+  var paramDone: int64 := 0;
+  var isMouse: int64 := 0;
+  var guard: int64 := 0;
+  while (guard < 32) {
+    var b: int64 := ReadByteTimed();
+    if (b < 0) {
+      return KEY_NONE;                     // abgebrochene Sequenz
+    }
+    if (b == 60) {
+      isMouse := 1;                        // '<' -- SGR-Mausmeldung (#2714)
+    } else if (b >= 48 && b <= 57) {
+      if (paramDone == 0) {
+        p1 := p1 * 10 + (b - 48);
+      }
+    } else if (b == 59) {
+      paramDone := 1;                      // ';'
+    } else if (b >= 64 && b <= 126) {
+      if (isMouse == 1) {
+        // Vollstaendig gelesen und verworfen. Die Auswertung kommt mit #2714;
+        // bis dahin ist "nichts" die richtige Antwort -- aus einem Klick
+        // Tastendruecke zu machen war der Defekt.
+        return KEY_NONE;
+      }
+      return MapSequence(b, p1);
+    }
+    guard += 1;
+  }
+  return KEY_NONE;                         // ueberlange Sequenz, verworfen
+}
+
+// Liest ein einzelnes Byte der Eingabe.
+// #2713: beruecksichtigt den Rueckstellpuffer -- ohne das verschluckt der
+// Zerleger Bytes, die er probehalber gelesen hat.
+// #2713: unterscheidet jetzt KEY_EOF von KEY_NONE (vorher beides -1).
+pub fn ReadKeyRaw(): int64 {
+  if (pendingCount > 0) {
+    var ch: int64 := buf_get_byte(pendingBufPtr, pendingHead);
+    pendingHead += 1;
+    if (pendingHead >= PENDING_MAX) {
+      pendingHead := 0;
+    }
+    pendingCount -= 1;
+    return ch;
+  }
+  return ReadByteBlocking();
+}
+
+// Liest das naechste Tastenereignis.
+// #2713: Sondertasten kommen als Escape-Sequenz und werden hier zerlegt; vorher
+// wurde das fuehrende ESC als Abbruchwunsch gedeutet und der Rest der Sequenz
+// als einzelne Zeichen gemeldet.
+//
+// Die frueher hier eingebaute Zuordnung ESC/'q' -> cmQuit ist entfallen: ob eine
+// Taste das Programm beendet, entscheidet die Ereignisschleife, nicht der
+// Treiber. Sonst kann keine Anwendung ESC fuer etwas anderes benutzen -- und
+// jede Sequenz, die mit ESC beginnt, waere weiter ein Abbruch.
+// Gegenbeleg: im Bestand ruft niemand GetKeyEvent auf (geprueft in std/,
+// examples/, tests/, src/), die Aenderung zieht also keine Aufrufstelle nach.
+//
+// Bei erschoepfter Eingabe steht KEY_EOF in e.infoInt, damit eine Schleife das
+// Ende erkennen kann, ohne ReadKeyRaw selbst zu rufen.
 pub fn GetKeyEvent(): TEvent {
   var e: TEvent := EventEmpty();
-  
-  // Lese ein Zeichen
+
   var ch: int64 := ReadKeyRaw();
-  
-  // Wenn kein Zeichen verfügbar, gebe leeres Event zurück
   if (ch < 0) {
+    e.infoInt := ch;                       // KEY_NONE oder KEY_EOF
     return e;
   }
-  
-  // Event-Typ setzen
+
+  if (ch == 27) {
+    var k: int64 := DecodeEscape();
+    if (k == KEY_NONE) {
+      return e;                            // Sequenz gelesen, keine Taste
+    }
+    e.what := evKeyDown;
+    e.keyCode := k;
+    if (k < 256) {
+      e.charCode := k;                     // Sondertasten haben kein Zeichen
+    }
+    return e;
+  }
+
   e.what := evKeyDown;
   e.keyCode := ch;
   e.charCode := ch;
-  
-  // Prüfe auf Beenden-Tasten: ESC (27) oder 'q' (113)
-  if (ch == 27) {
-    // Sende cmQuit Kommando
-    e.what := evCommand;
-    e.command := cmQuit;
-  }
-  if (ch == 113) {
-    // Sende cmQuit Kommando
-    e.what := evCommand;
-    e.command := cmQuit;
-  }
-  
   return e;
 }
+
+// ============================================================================
 
 // ============================================================================
 // Maus-Unterstützung
