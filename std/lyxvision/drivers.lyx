@@ -6,6 +6,7 @@ unit std.lyxvision.drivers;
 
 import std.lyxvision.types;
 import std.lyxvision.consts;
+import std.signals;             // #2734: SIGWINCH ueber signalfd
 
 // Externe Funktionen
 // #1179: ohne link-Klausel nie gebunden — der Aufruf lieferte still 0, also
@@ -32,9 +33,25 @@ pub var rawModeActive: int64;
 // Ausgabe umleitet, bekaeme Steuerzeichen in die Datei.
 pub var terminalErkannt: int64;
 
+// #2733: Rueckfallgroesse, wenn das Terminal nicht antwortet.
+pub con STD_BREITE: int64 := 80;
+pub con STD_HOEHE:  int64 := 24;
+
+// #2734: Dateideskriptor fuer SIGWINCH, -1 = keiner. Ueber einen signalfd und
+// nicht ueber einen Handler: ein Handler muesste in einer Signalunterbrechung
+// zeichnen, ein Deskriptor laesst sich neben stdin lesen -- und die
+// Ereignisschleifen aus #2716 sind genau die Stelle dafuer.
+pub var winchFd: int64;
+var winchBufPtr: int64;
+var pollBufPtr: int64;
+
 // Termios-Konstanten (Linux x86_64)
 con TCGETS: int64 := 0x5401;
 con TCSETS: int64 := 0x5402;
+// #2733: Terminalgroesse erfragen. struct winsize ist ws_row, ws_col,
+// ws_xpixel, ws_ypixel -- vier uint16, die Zeilenzahl steht also in den
+// ersten zwei Bytes.
+con TIOCGWINSZ: int64 := 0x5413;
 
 // mmap-Konstanten
 con PROT_READ: int64 := 1;
@@ -178,8 +195,12 @@ pub fn SetRawMode(enabled: int64): int64 {
 
 pub fn InitDriver() {
   // Initialisiere globale Variablen explizit (Compiler-Bug Workaround)
-  screenWidth := 80;
-  screenHeight := 25;
+  // #2733: Rueckfall, falls das Terminal nicht antwortet (Pipe, Umleitung).
+  // Benannte Werte statt verstreuter Zahlen; 24 statt 25, weil der Treiber
+  // vorher 25 sagte, waehrend die Zentrierung in window.lyx und dialog.lyx
+  // mit 24 rechnete -- die Abweichung ist damit aufgeloest.
+  screenWidth := STD_BREITE;
+  screenHeight := STD_HOEHE;
   cursorX := 1;
   cursorY := 1;
   currentFg := 7;
@@ -197,10 +218,24 @@ pub fn InitDriver() {
   // heute 80 und 25 melden, statt das Terminal zu fragen, ist #2733 und
   // gehoert nicht hierher; sobald sie den echten Wert liefern, legt diese
   // Stelle die richtige Flaeche an.
+  // #2733: erst die echte Groesse erfragen, dann die Flaeche danach anlegen.
+  // Scheitert das ioctl, bleiben STD_BREITE und STD_HOEHE stehen.
+  QueryScreenSize();
   ScreenInit(GetScreenWidth(), GetScreenHeight());
 
   ClearScreen();
   SetRawMode(1);
+
+  // #2734: NACH SetRawMode -- erst dort wird terminalErkannt gesetzt (TCGETS
+  // geklappt). Die Abfrage davor war immer falsch, und zwar still: InitWinch
+  // lief nie, die Groessenaenderung kam nie an, und gemessen blieb die Flaeche
+  // bei 80x24, obwohl das Pseudoterminal auf 120x40 stand.
+  //
+  // Nur an einem erkannten Terminal: eine Pipe aendert ihre Groesse nicht, und
+  // ein blockiertes Signal ohne Leser waere nur Ballast.
+  if (terminalErkannt == 1) {
+    InitWinch();
+  }
 
   // #2737: Hier fehlte der Aufruf. EnableMouse war definiert und hatte
   // repoweit keinen einzigen Aufrufer -- die gesamte Mausauswertung aus #2714
@@ -225,6 +260,7 @@ pub fn DoneDriver() {
   }
   // #2746: Flaeche freigeben. Davor ein letzter Flush waere falsch -- gleich
   // darunter wird der Bildschirm ohnehin geloescht.
+  DoneWinch();                             // #2734
   ScreenDone();
   SetRawMode(0);
   ShowCursor();
@@ -577,6 +613,154 @@ pub fn ScreenFillRect(x1: int64, y1: int64, x2: int64, y2: int64, bytes: int64) 
 }
 
 // ============================================================================
+// Groessenaenderung (#2734)
+// ============================================================================
+
+// Legt den signalfd fuer SIGWINCH an. SIGWINCH wird dafuer blockiert -- sonst
+// kaeme es zusaetzlich als Signal an und die Standardbehandlung (ignorieren)
+// wuerde es verschlucken, bevor der Deskriptor es sieht.
+//
+// Rueckgabe 0 = bereit, < 0 = nicht verfuegbar. Auf LyxOS melden die
+// signalfd-Huellen _SIG_ENOSYS; dort gibt es diese Benachrichtigung nicht, und
+// die Anwendung laeuft ohne Groessenanpassung weiter statt zu scheitern.
+pub fn InitWinch(): int64 {
+  if (winchFd > 0) {
+    return 0;
+  }
+  SignalMaskBlock(SIGWINCH);
+  var flags: int64 := SFD_CLOEXEC | SFD_NONBLOCK;
+  var fd: int64 := SignalFdFlags(SIGWINCH, flags);
+  if (fd < 0) {
+    winchFd := -1;
+    return -1;
+  }
+  if (winchBufPtr == 0) {
+    var prot: int64 := PROT_READ + PROT_WRITE;
+    var mf: int64 := MAP_PRIVATE + MAP_ANONYMOUS;
+    var b: int64 := mmap(0, 256, prot, mf, -1, 0);
+    // #2594: auf LyxOS ist der Fehlerwert 0, nicht -1.
+    if (b <= 0) {
+      winchFd := -1;
+      return -1;
+    }
+    winchBufPtr := b;
+  }
+  winchFd := fd;
+  return 0;
+}
+
+pub fn DoneWinch() {
+  if (winchFd > 0) {
+    close(winchFd);
+    winchFd := -1;
+  }
+  if (winchBufPtr != 0) {
+    munmap(winchBufPtr, 256);
+    winchBufPtr := 0;
+  }
+  SignalMaskUnblock(SIGWINCH);
+}
+
+// Legt die Zellflaeche in neuer Groesse an. Der Inhalt ist danach leer --
+// nach einer Groessenaenderung ist Teilzeichnen sinnlos, weil sich jede
+// Koordinate verschoben haben kann; der Aufrufer zeichnet vollstaendig neu.
+pub fn ScreenResize(w: int64, h: int64): int64 {
+  if (zellAktiv == 1) {
+    ScreenDone();
+  }
+  return ScreenInit(w, h);
+}
+
+// #2734: Wartet, bis auf stdin etwas liegt ODER eine Groessenaenderung
+// gemeldet wurde. Rueckgabe 1 = Eingabe liegt an, 0 = nur die
+// Groessenaenderung (der Aufrufer soll neu zeichnen und erneut warten).
+//
+// Das ist der Grund, warum es den signalfd braucht: ein blockierendes `read`
+// auf stdin bemerkt SIGWINCH NICHT, solange das Signal blockiert ist -- und
+// unblockiert wuerde es den read mit EINTR abbrechen, was der Schleife als
+// Lesefehler erschiene (#2736). Gemessen: ohne poll blieb die Groesse bei
+// 80x24, obwohl das Pseudoterminal auf 120x40 und dann 40x12 stand.
+//
+// Ohne signalfd (Pipe, Umleitung, LyxOS) gibt die Funktion sofort 1 zurueck
+// und es bleibt beim einfachen blockierenden Lesen -- genau das Verhalten,
+// das die Suiten ueber Pipes messen.
+pub fn WarteAufEingabe(): int64 {
+  if (winchFd <= 0) {
+    return 1;
+  }
+  if (pollBufPtr == 0) {
+    var prot: int64 := PROT_READ + PROT_WRITE;
+    var mf: int64 := MAP_PRIVATE + MAP_ANONYMOUS;
+    var b: int64 := mmap(0, 64, prot, mf, -1, 0);
+    // #2594: auf LyxOS ist der Fehlerwert 0, nicht -1.
+    if (b <= 0) {
+      return 1;                            // ohne Puffer: einfach lesen
+    }
+    pollBufPtr := b;
+  }
+
+  // struct pollfd ist { int32 fd; int16 events; int16 revents } -- acht Byte.
+  // POLLIN ist 1.
+  WriteU32ToPtr(pollBufPtr, 0, 0);         // fd 0 = stdin
+  buf_put_byte(pollBufPtr, 4, 1);          // events = POLLIN
+  buf_put_byte(pollBufPtr, 5, 0);
+  buf_put_byte(pollBufPtr, 6, 0);          // revents
+  buf_put_byte(pollBufPtr, 7, 0);
+
+  WriteU32ToPtr(pollBufPtr, 8, winchFd);
+  buf_put_byte(pollBufPtr, 12, 1);
+  buf_put_byte(pollBufPtr, 13, 0);
+  buf_put_byte(pollBufPtr, 14, 0);
+  buf_put_byte(pollBufPtr, 15, 0);
+
+  var r: int64 := sys_poll(pollBufPtr, 2, -1);
+  if (r < 0) {
+    return 1;                              // poll scheitert: einfach lesen
+  }
+  var stdinBereit: int64 := buf_get_byte(pollBufPtr, 6) & 1;
+  if (stdinBereit == 1) {
+    return 1;
+  }
+  return 0;                                // nur die Groessenaenderung
+}
+
+// Fragt nicht blockierend, ob sich die Terminalgroesse geaendert hat. Bei true
+// ist die Groesse neu erfragt und die Flaeche neu angelegt -- der Aufrufer
+// muss vollstaendig neu zeichnen.
+//
+// Mehrere Meldungen werden zusammengefasst: wer am Fensterrand zieht, erzeugt
+// viele SIGWINCH, und jede einzeln zu beantworten hiesse vielfach neu
+// aufbauen. Darum wird der Deskriptor leergelesen und danach EINMAL gehandelt.
+pub fn ScreenGroesseGeaendert(): bool {
+  if (winchFd <= 0) {
+    return false;
+  }
+  var gab: int64 := 0;
+  var schutz: int64 := 0;
+  while (schutz < 64) {
+    var r: int64 := SignalFdRead(winchFd, winchBufPtr);
+    if (r <= 0) {
+      break;                               // nichts mehr da (EAGAIN)
+    }
+    gab := 1;
+    schutz += 1;
+  }
+  if (gab == 0) {
+    return false;
+  }
+  if (QueryScreenSize() < 0) {
+    // Groesse nicht feststellbar: die Flaeche bleibt, wie sie ist. Ein
+    // Neuaufbau auf geratene Maße waere schlechter als keiner.
+    return false;
+  }
+  if (zellW == GetScreenWidth() && zellH == GetScreenHeight()) {
+    return false;                          // Meldung ohne echte Aenderung
+  }
+  ScreenResize(GetScreenWidth(), GetScreenHeight());
+  return true;
+}
+
+// ============================================================================
 // Bildschirm-Steuerung
 // ============================================================================
 
@@ -743,6 +927,47 @@ pub fn SetReverse(enable: int64) {
 // ============================================================================
 // Bildschirmgröße
 // ============================================================================
+
+// #2733: Fragt die Groesse beim Terminal nach und uebernimmt sie. Rueckgabe 0
+// = uebernommen, < 0 = nicht feststellbar (keine tty, Pipe, Umleitung); dann
+// bleiben die Werte, die schon standen.
+//
+// Hier standen vorher die Festwerte 80 und 25, und GetScreenWidth/
+// GetScreenHeight hatten im ganzen Paket NULL Aufrufer -- stattdessen stand
+// 80x24 an sieben Stellen in fuenf Units im Code. Die Ausgabe war bei 40x12
+// und 120x40 buchstaeblich dieselbe.
+pub fn QueryScreenSize(): int64 {
+  if (termiosBufPtr == 0) {
+    if (AllocTermiosBuffers() < 0) {
+      return -1;
+    }
+  }
+  // Die winsize-Struktur passt in den freien Teil des termios-Puffers; 256
+  // Bytes sind belegt, origTermios liegt bei +128, acht Bytes bei +192 sind
+  // frei.
+  var wsz: int64 := termiosBufPtr + 192;
+  buf_put_byte(wsz, 0, 0);
+  buf_put_byte(wsz, 1, 0);
+  buf_put_byte(wsz, 2, 0);
+  buf_put_byte(wsz, 3, 0);
+
+  var ret: int64 := ioctl(0, TIOCGWINSZ, wsz);
+  if (ret < 0) {
+    return -1;
+  }
+  var zeilen: int64 := buf_get_byte(wsz, 0) + buf_get_byte(wsz, 1) * 256;
+  var spalten: int64 := buf_get_byte(wsz, 2) + buf_get_byte(wsz, 3) * 256;
+
+  // Ein Terminal, das 0 meldet, ist kein brauchbares Ergebnis -- das kommt
+  // vor, wenn die Groesse noch nicht gesetzt ist. Lieber die alten Werte
+  // behalten als mit einer Flaeche von 0 rechnen.
+  if (zeilen < 1) { return -1; }
+  if (spalten < 1) { return -1; }
+
+  screenWidth := spalten;
+  screenHeight := zeilen;
+  return 0;
+}
 
 pub fn GetScreenWidth(): int64 {
   return screenWidth;
