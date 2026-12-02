@@ -80,13 +80,21 @@ for rel in ziele:
     except OSError:
         continue
     for i, l in enumerate(z):
-        m = re.search(r'(\w+)\s*:\s*int64\s*:=\s*mmap\(', l)
+        # #2748: Das Muster erkannte nur DEKLARATIONEN (name: int64 := mmap().
+        # Eine Zuweisung an eine bereits deklarierte Variable oder an ein Feld
+        # fiel durch -- so blieben elf echte Stellen unbemerkt, darunter drei in
+        # std/lyxvision/drivers.lyx und drei in std/io_uring.lyx. Die Typangabe
+        # ist jetzt wahlfrei und der Name darf einen Punkt enthalten.
+        m = re.search(r'([\w.]+)\s*(?::\s*int64\s*)?:=\s*mmap\(', l)
         if not m:
             continue
         name = m.group(1)
         for j in range(i + 1, min(i + 4, len(z))):
-            if re.search(r'\b' + re.escape(name) + r'\s*<\s*0\b', z[j]):
+            # Wortgrenze reicht bei Feldzugriffen nicht: \bdata\b wuerde in
+            # self.data treffen und den falschen Namen bestaetigen.
+            if re.search(r'(?<![\w.])' + re.escape(name) + r'\s*<\s*0\b', z[j]):
                 treffer.append(f"{rel}:{j+1} ({name})")
+                break
 print(" ".join(treffer))
 PY
 )
@@ -99,34 +107,52 @@ fi
 # Gegenprobe zum Waechter: findet er ueberhaupt etwas? Ein Waechter, der nie
 # anspricht, ist kein Waechter. Hier wird die FEHLERHAFTE Form in einer
 # Wegwerfdatei im Suchraum erzeugt und danach wieder entfernt.
+#
+# #2748: Es sind DREI Formen, nicht eine. Die Probe traegt alle drei, denn an
+# der zweiten und dritten ist der Waechter vorbeigelaufen:
+#   1. Deklaration    var base: int64 := mmap(...)
+#   2. Zuweisung      g := mmap(...)          (bereits deklariert)
+#   3. Feldzuweisung  self.data := mmap(...)
 mkdir -p std/zz_2594_probe_tmp
 cat > std/zz_2594_probe_tmp/probe.lyx <<'LYXP'
 unit std.zz_2594_probe_tmp.probe;
+var g: int64;
+pub type P = class {
+  data: int64;
+  fn Init() {
+    self.data := mmap(0, 4096, 3, 34, -1, 0);
+    if self.data < 0 { self.data := 0; }
+  }
+};
 pub fn p(): int64 {
   var base: int64 := mmap(0, 4096, 3, 34, -1, 0);
   if base < 0 { return -1; }
+  g := mmap(0, 4096, 3, 34, -1, 0);
+  if g < 0 { return -2; }
   return base;
 }
 LYXP
-gefunden=$(python3 -I - <<'PY'
+gefunden=$(python3 -I - <<'PRB'
 import re
 z = open("std/zz_2594_probe_tmp/probe.lyx", encoding="utf-8").read().split("\n")
 n = 0
 for i, l in enumerate(z):
-    m = re.search(r'(\w+)\s*:\s*int64\s*:=\s*mmap\(', l)
+    m = re.search(r'([\w.]+)\s*(?::\s*int64\s*)?:=\s*mmap\(', l)
     if not m:
         continue
+    name = m.group(1)
     for j in range(i + 1, min(i + 4, len(z))):
-        if re.search(r'\b' + re.escape(m.group(1)) + r'\s*<\s*0\b', z[j]):
+        if re.search(r'(?<![\w.])' + re.escape(name) + r'\s*<\s*0\b', z[j]):
             n += 1
+            break
 print(n)
-PY
+PRB
 )
 rm -rf std/zz_2594_probe_tmp
-if [ "$gefunden" = "1" ]; then
-  ok "der Waechter erkennt die fehlerhafte Form (an einer eingesetzten Probe)"
+if [ "$gefunden" = "3" ]; then
+  ok "der Waechter erkennt alle DREI fehlerhaften Formen (Deklaration, Zuweisung, Feld)"
 else
-  no "Waechter" "erkennt die eingesetzte fehlerhafte Form nicht ($gefunden Treffer)"
+  no "Waechter" "erkennt nicht alle drei Formen ($gefunden von 3)"
 fi
 
 # --- 2. Wirkung: '<= 0' erkennt den POSIX-Fehlerwert weiter -----------------
