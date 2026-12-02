@@ -21,7 +21,7 @@ LYXC_LICENSE_REQUIRED ?= 0
 UNITS_SRC := $(shell find std  -name "*.lyx" | sort)
 DATA_SRC  := $(shell find data -name "*.lyx" | sort)
 
-VERSION   := 1.2.55J
+VERSION   := 1.2.55K
 VERSION_DATE := 2026-12-02
 DEB_NAME  := lyxc-$(VERSION).deb
 PKG_DIR   := lyx-compiler
@@ -453,6 +453,7 @@ test: lyxc
 	@bash tests/oop_laufzeit_test.sh
 	@echo "--- arm64: Erzeugnisse ausfuehren, nicht nur uebersetzen (#1769) ---"
 	@bash tests/arm64_laufzeit_test.sh
+	@bash tests/abstrakter_aufruf_2728_test.sh
 	@echo "--- Ausgabe-Strings bleiben ASCII (#2475) ---"
 	@bash tests/ausgabe_ascii_2475_test.sh
 	@echo "--- zielgebundene Builtins nennen die Ursache, Liste weder zu weit noch zu eng (#2427) ---"

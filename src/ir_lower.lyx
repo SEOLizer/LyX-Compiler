@@ -1270,6 +1270,15 @@ pub type IRLower = class {
   _tregNameL: int64;    // [] Namenslänge
   _tregN:     int64;    // Anzahl Einträge
   _tregCap:   int64;    // Kapazität
+  // #2728: Nebenauskunft von _resolveMethodIdx -- hat die Kette eine ABSTRAKTE
+  // Deklaration gefunden? Als Feld und nicht als zweite Kettenlauf-Funktion,
+  // weil zwei getrennte Aufzaehlungen derselben Sache in diesem Compiler
+  // schon dreimal auseinandergelaufen sind (#1787, #1806, #1812). Wer den
+  // Wert braucht, liest ihn DIREKT nach der Auflösung: der naechste Aufruf
+  // ueberschreibt ihn.
+  _resAbstrakt:  int64;  // 1 = gefundene Deklaration ist abstrakt
+  _resAbstrKlP:  int64;  // Zeiger auf den Namen der deklarierenden Klasse
+  _resAbstrKlL:  int64;  // dessen Laenge
   // WP-VOLATILE: Slot-Nummern volatiler Locals der AKTUELLEN Funktion (rare → kleine Liste,
   // Reset O(1) pro Funktion). Volatile LOAD_LOCAL werden mit callmode-Sentinel markiert,
   // damit DCE sie nicht entfernt (MMIO/Hardware-Register-Reads müssen erhalten bleiben).
@@ -1656,6 +1665,9 @@ pub type IRLower = class {
     while wbI < self.wantCap { poke8(self.wantBuf + wbI, 0); poke8(self.doneBuf + wbI, 0); wbI := wbI + 1; }
     self._tregCap := 1024;
     self._tregN := 0;
+    self._resAbstrakt := 0;      // #2728
+    self._resAbstrKlP := 0;
+    self._resAbstrKlL := 0;
     self._tregSrc   := alloc(self._tregCap * 8);
     self._tregNodes := alloc(self._tregCap * 8);
     self._tregCnt   := alloc(self._tregCap * 8);
@@ -4075,6 +4087,11 @@ pub type IRLower = class {
           // ist dafuer keine Vorbedingung, sondern bloss der Sonderfall, in
           // dem die Antwort die Klasse selbst ist.
           var vBaseIdxVor: int64 := self._tregResolveMethodIdxG(baseG, mNameP, mNameL);
+          // #2728: DIREKT hier ablesen. Die Schleife unten loest fuer jede
+          // Unterklasse erneut auf und ueberschreibt die Nebenauskunft.
+          var vBaseAbstrakt: int64 := self._resAbstrakt;
+          var vBaseAbstrKlP: int64 := self._resAbstrKlP;
+          var vBaseAbstrKlL: int64 := self._resAbstrKlL;
           var gi: int64 := 0;
           while gi < self._tregN {
             if self._extendsClassG(gi, baseG) != 0 {
@@ -4096,7 +4113,53 @@ pub type IRLower = class {
             gi += 1;
           }
           var baseIdx: int64 := vBaseIdxVor;
-          if baseIdx >= 0 { self.irAddInstrDirect(IRO_CALL, mcDest, baseIdx, mcArgBase, mcCnt); }
+          if baseIdx >= 0 && vBaseAbstrakt != 0 {
+            // #2728: Die Basisfassung ist ABSTRAKT, hat also keinen Rumpf.
+            // Vorher wurde der Aufruf trotzdem emittiert: er sprang in einen
+            // leeren Eintrag, und `mcDest` behielt den alten Registerinhalt --
+            // auf arm64 Muell, auf riscv64 eine plausible 0. x86 bricht seit
+            // #1643 mit genau dieser Meldung ab; hier war die zweite Stelle
+            // nicht nachgezogen.
+            //
+            // Der Abbruch steht ZUR LAUFZEIT und nur in diesem Zweig: die
+            // Vergleichszweige der Unterklassen oben rufen weiterhin ihre
+            // Ueberschreibung. Eine abstrakte Methode, die nie ueber die
+            // Basis gerufen wird, bleibt also zulaessig -- erst der AUFRUF
+            // ist der Fehler. Die Meldung nennt dieselben Namen wie x86,
+            // damit ein Test beide Wege mit einem Muster prueft.
+            var abKlP: int64 := vBaseAbstrKlP;
+            var abKlL: int64 := vBaseAbstrKlL;
+            if abKlL == 0 { abKlP := mcCName as int64; abKlL := mcCNameL; }
+            var vorsp: pchar := "lyxc: abstrakte Methode "c;
+            var nachsp: pchar := " ohne Implementierung aufgerufen"c;
+            var vorspL: int64 := StrLen(vorsp);
+            var nachspL: int64 := StrLen(nachsp);
+            var amLen: int64 := vorspL + abKlL + 1 + mNameL + nachspL;
+            var amBuf: int64 := alloc(amLen + 2);
+            var aI: int64 := 0;
+            while aI < vorspL { poke8(amBuf + aI, StrCharAt(vorsp, aI)); aI := aI + 1; }
+            var aK: int64 := 0;
+            while aK < abKlL { poke8(amBuf + vorspL + aK, peek8(abKlP + aK)); aK := aK + 1; }
+            poke8(amBuf + vorspL + abKlL, 46);                       // '.'
+            var aM: int64 := 0;
+            while aM < mNameL {
+              poke8(amBuf + vorspL + abKlL + 1 + aM, peek8((mNameP as int64) + aM));
+              aM := aM + 1;
+            }
+            var aN: int64 := 0;
+            while aN < nachspL {
+              poke8(amBuf + vorspL + abKlL + 1 + mNameL + aN, StrCharAt(nachsp, aN));
+              aN := aN + 1;
+            }
+            poke8(amBuf + amLen, 10);                                // '\n'
+            poke8(amBuf + amLen + 1, 0);
+            var amOff: int64 := self.irAddString(amBuf as pchar, amLen + 1);
+            var amT: int64 := self.allocTemp();
+            self.irAddInstrDirect(IRO_CONST_STR, amT, -1, -1, amOff);
+            self.irAddInstrDirect(IRO_PANIC, -1, amT, -1, 0);
+            if mcDest >= 0 { self.irAddInstrDirect(IRO_CONST_INT, mcDest, -1, -1, 0); }
+          }
+          else if baseIdx >= 0 { self.irAddInstrDirect(IRO_CALL, mcDest, baseIdx, mcArgBase, mcCnt); }
           else {
             // #2709: Hier stand KEIN else, und das war die eigentliche
             // Gefahr. Loest die Basis nicht auf und trifft kein
@@ -9736,14 +9799,22 @@ pub type IRLower = class {
   }
 
   // WP-VMT-lyxos: hat typeDecl SELBST (eigene c1-Chain) eine Methode namens (mNameP,mNameL)?
-  fn _classOwnHasMethod(typeDecl: int64, mNameP: pchar, mNameL: int64): int64 {
+  // #2728: Die eigentliche Suche. _classOwnHasMethod beantwortet darueber nur
+  // noch die Ja/Nein-Frage, damit es nicht zwei Durchlaeufe derselben Liste
+  // gibt, die auseinanderlaufen koennen.
+  fn _classOwnMethodNode(typeDecl: int64, mNameP: pchar, mNameL: int64): int64 {
     var m: int64 := self.nodeC1(typeDecl);
     while m >= 0 {
       if self.nodeKind(m) == NK_FUNC_DECL {
-        if self.seq(self.nodeSVal(m), self.nodeSLen(m), mNameP, mNameL) { return 1; }
+        if self.seq(self.nodeSVal(m), self.nodeSLen(m), mNameP, mNameL) { return m; }
       }
       m := self.nodeNext(m);
     }
+    return 0 - 1;
+  }
+
+  fn _classOwnHasMethod(typeDecl: int64, mNameP: pchar, mNameL: int64): int64 {
+    if self._classOwnMethodNode(typeDecl, mNameP, mNameL) >= 0 { return 1; }
     return 0;
   }
 
@@ -9781,9 +9852,24 @@ pub type IRLower = class {
   // WP-VMT-lyxos: funcBuffer-Index der Methode (mNameP,mNameL), aufgelöst ab typeDecl nach oben
   // (nächste eigene Definition; override gewinnt). -1 falls keine.
   fn _resolveMethodIdx(typeDecl: int64, mNameP: pchar, mNameL: int64): int64 {
+    self._resAbstrakt := 0;        // #2728: gilt fuer DIESE Auflösung
+    self._resAbstrKlP := 0;
+    self._resAbstrKlL := 0;
     var tc: int64 := typeDecl;
     while tc >= 0 {
-      if self._classOwnHasMethod(tc, mNameP, mNameL) != 0 {
+      var ownNode: int64 := self._classOwnMethodNode(tc, mNameP, mNameL);
+      if ownNode >= 0 {
+        // #2728: Bit 3 von iVal heisst abstrakt. Vorher wurde nur gefragt, ob
+        // die Methode DEKLARIERT ist -- eine abstrakte Deklaration loeste
+        // damit auf, der Aufruf sprang in einen leeren Rumpf, und das
+        // Ergebnisregister behielt seinen alten Inhalt. Auf arm64 war das
+        // Registermuell, auf riscv64 eine plausible 0; x86 brach laut ab
+        // (#1643), die IR-Ziele nicht.
+        if (self.nodeIVal(ownNode) & 8) != 0 {
+          self._resAbstrakt := 1;
+          self._resAbstrKlP := self.nodeSVal(tc) as int64;
+          self._resAbstrKlL := self.nodeSLen(tc);
+        }
         var mang: int64 := self._methodMangle(self.nodeSVal(tc), self.nodeSLen(tc), mNameP, mNameL);
         var mlen: int64 := self.nodeSLen(tc) + 1 + mNameL;
         return self._findFuncByName(mang as pchar, mlen);
