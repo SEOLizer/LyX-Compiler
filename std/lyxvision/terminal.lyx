@@ -44,17 +44,85 @@ pub type TTerminal = struct {
   parentDirty: int64;
   
   // TTerminal spezifisch
-  bufferLines: int64;    // Anzahl Puffer-Zeilen
-  bufferCols: int64;     // Spalten im Buffer
-  curRow: int64;         // Aktuelle Cursor-Zeile
-  curCol: int64;         // Aktuelle Cursor-Spalte
-  startLine: int64;      // Erste angezeigte Zeile
-  canScroll: int64;      // 1 = Scrollen erlaubt
+  //
+  // #2720: Hier stand Buchhaltung ueber einen Puffer, den es nicht gab --
+  // bufferLines, bufferCols und startLine ohne ein Feld fuer Zeichen.
+  // TerminalDraw loeschte die Flaeche und setzte den Cursor; ein Neuzeichnen
+  // warf den Inhalt also weg, weil es nichts gab, woraus er herzustellen war.
+  // ScrollUp erhoehte nur startLine, sichtbar passierte nichts.
+  //
+  // curRow und curCol sind entfallen: sie wurden nur in TerminalCreate und
+  // TerminalHome geschrieben und NIRGENDS gelesen -- der echte Cursor liegt in
+  // den geerbten cursorX/cursorY. Wer die Felder las, bekam stets 0.
+  bufferLines: int64;    // Zeilen im Puffer (>= sizeY, fuer Rueckrollen)
+  bufferCols: int64;     // Spalten im Puffer
+  datenPtr: int64;       // bufferCols * bufferLines Bytes, ein Byte je Zelle
+  zeilenBelegt: int64;   // wie viele Pufferzeilen beschrieben wurden
+  startLine: int64;      // erste angezeigte Zeile
+  canScroll: int64;      // 1 = Rollen erlaubt
 }
 
 // ============================================================================
 // TTerminal Funktionen
 // ============================================================================
+
+con TM_PROT_READ:     int64 := 1;
+con TM_PROT_WRITE:    int64 := 2;
+con TM_MAP_PRIVATE:   int64 := 2;
+con TM_MAP_ANONYMOUS: int64 := 32;
+
+// #2720: Belegt die Zeichenflaeche. Rueckgabe < 0 = kein Speicher; dann
+// bleibt datenPtr 0 und nichts wird gespeichert, statt in die Null zu
+// schreiben.
+fn TerminalEnsureBuf(ref term: TTerminal): int64 {
+  if (term.datenPtr != 0) {
+    return 0;
+  }
+  if (term.bufferCols < 1) { return -1; }
+  if (term.bufferLines < 1) { return -1; }
+  var prot: int64 := TM_PROT_READ + TM_PROT_WRITE;
+  var flags: int64 := TM_MAP_PRIVATE + TM_MAP_ANONYMOUS;
+  var n: int64 := term.bufferCols * term.bufferLines;
+  var p: int64 := mmap(0, n, prot, flags, -1, 0);
+  // #2594: auf LyxOS ist der Fehlerwert 0, nicht -1.
+  if (p <= 0) {
+    return -1;
+  }
+  term.datenPtr := p;
+  var i: int64 := 0;
+  while (i < n) {
+    buf_put_byte(term.datenPtr, i, 32);
+    i += 1;
+  }
+  return 0;
+}
+
+// Schreibt ein Zeichen in die Pufferzeile. Die Zeile ist die ANGEZEIGTE
+// Zeile plus startLine -- so bleibt beim Rueckrollen erhalten, was war.
+fn TerminalSetCell(ref term: TTerminal, col: int64, row: int64, ch: int64) {
+  if (TerminalEnsureBuf(term) < 0) {
+    return;
+  }
+  var pz: int64 := term.startLine + row;
+  if (col < 0) { return; }
+  if (pz < 0) { return; }
+  if (col >= term.bufferCols) { return; }
+  if (pz >= term.bufferLines) { return; }
+  buf_put_byte(term.datenPtr, pz * term.bufferCols + col, ch);
+  if (pz + 1 > term.zeilenBelegt) {
+    term.zeilenBelegt := pz + 1;
+  }
+}
+
+fn TerminalGetCell(term: TTerminal, col: int64, row: int64): int64 {
+  if (term.datenPtr == 0) { return 32; }
+  var pz: int64 := term.startLine + row;
+  if (col < 0) { return 32; }
+  if (pz < 0) { return 32; }
+  if (col >= term.bufferCols) { return 32; }
+  if (pz >= term.bufferLines) { return 32; }
+  return buf_get_byte(term.datenPtr, pz * term.bufferCols + col);
+}
 
 // Erstellt ein neues Terminal
 pub fn TerminalCreate(x: int64, y: int64, w: int64, h: int64): TTerminal {
@@ -77,8 +145,8 @@ pub fn TerminalCreate(x: int64, y: int64, w: int64, h: int64): TTerminal {
   term.parentDirty := dfClean;
   term.bufferLines := TERM_BUFFER_LINES;
   term.bufferCols := TERM_BUFFER_COLS;
-  term.curRow := 0;
-  term.curCol := 0;
+  term.datenPtr := 0;    // #2720: wird bei der ersten Nutzung belegt
+  term.zeilenBelegt := 0;
   term.startLine := 0;
   term.canScroll := 1;
   return term;
@@ -102,24 +170,28 @@ pub fn TerminalSetCursor(ref term: TTerminal, row: int64, col: int64): TTerminal
 
 // Setzt Cursor auf Anfang
 pub fn TerminalHome(ref term: TTerminal): TTerminal {
-  term.curRow := 0;
-  term.curCol := 0;
   TerminalSetCursor(term, 0, 0);
   return term;
 }
 
 // Löscht den Bildschirm
+// #2720: leert den Puffer, nicht nur die Flaeche.
 pub fn TerminalClear(ref term: TTerminal): TTerminal {
+  if (TerminalEnsureBuf(term) < 0) {
+    return term;
+  }
+  var n: int64 := term.bufferCols * term.bufferLines;
+  var i: int64 := 0;
+  while (i < n) {
+    buf_put_byte(term.datenPtr, i, 32);
+    i += 1;
+  }
+  term.startLine := 0;
+  term.zeilenBelegt := 0;
   SetColors(colorLightGray, colorBlack);
-  var tox: int64 := term.originX;
-  var toy: int64 := term.originY;
-  var tsx: int64 := term.sizeX;
-  var tsy: int64 := term.sizeY;
-  var tsx1: int64 := tsx - 1;
-  var tsy1: int64 := tsy - 1;
-  var tx2: int64 := tox + tsx1;
-  var ty2: int64 := toy + tsy1;
-  FillRect(tox, toy, tx2, ty2);
+  FillRect(term.originX, term.originY,
+           term.originX + term.sizeX - 1,
+           term.originY + term.sizeY - 1);
   TerminalHome(term);
   term.dirtyLevel := dfClean;
   return term;
@@ -158,49 +230,45 @@ pub fn TerminalNewLine(ref term: TTerminal): TTerminal {
 }
 
 // Fügt Text ein
-pub fn TerminalWriteStr(term: TTerminal, s: pchar): TTerminal {
+// #2720: geht jetzt ueber PutChar, damit die Zeichen im Puffer landen und
+// Umbruch wie Rollen greifen. Vorher ging der String unmittelbar hinaus.
+pub fn TerminalWriteStr(ref term: TTerminal, s: pchar): TTerminal {
+  var n: int64 := StrLen(s);
   var i: int64 := 0;
-  var ch: int64 := peek8(s);
-  while (ch != 0) {
-    TerminalPutChar(term, ch);
+  while (i < n) {
+    TerminalPutChar(term, StrCharAt(s, i));
     i += 1;
-    ch := peek8(s + i);
   }
   return term;
 }
 
 // Fügt ein Zeichen ein
+// #2720: schreibt das Zeichen in den Puffer UND auf den Schirm. Vorher ging
+// es nur hinaus, und ein Neuzeichnen war damit unmoeglich.
 pub fn TerminalPutChar(ref term: TTerminal, ch: int64): TTerminal {
-  if (ch == 10) {  // \n
-    return TerminalNewLine(term);
+  if (ch == 10) {
+    TerminalNewLine(term);
+    return term;
   }
-  
-  if (ch == 13) {  // \r
+  if (ch == 13) {
     term.cursorX := 0;
     TerminalSetCursor(term, term.cursorY, 0);
     return term;
   }
-  
-  if (ch == 8) {  // Backspace
+  if (ch == 8) {
     if (term.cursorX > 0) {
       term.cursorX -= 1;
       TerminalSetCursor(term, term.cursorY, term.cursorX);
     }
     return term;
   }
-  
-  // Normales Zeichen
-  if (term.cursorX < term.sizeX) {
-    MoveCursor(term.originX + term.cursorX, term.originY + term.cursorY);
-    PrintCh(ch);
-    term.cursorX += 1;
-  } else {
+
+  if (term.cursorX >= term.sizeX) {
     TerminalNewLine(term);
-    MoveCursor(term.originX + term.cursorX, term.originY + term.cursorY);
-    PrintCh(ch);
-    term.cursorX += 1;
   }
-  
+  TerminalSetCell(term, term.cursorX, term.cursorY, ch);
+  WriteCh(term.originX + term.cursorX, term.originY + term.cursorY, ch);
+  term.cursorX += 1;
   return term;
 }
 
@@ -251,10 +319,37 @@ pub fn TerminalWriteAnsi(term: TTerminal, s: pchar): TTerminal {
 }
 
 // Scrollt den Bildschirm nach oben
+// #2720: rollt wirklich. startLine wandert, und weil der Puffer mehr Zeilen
+// hat als die Anzeige, bleibt das Fortgerollte erhalten -- erst damit ist
+// TerminalScrollDown mehr als eine Zahl.
 pub fn TerminalScrollUp(ref term: TTerminal): TTerminal {
-  // Eine Zeile oben raus, neue unten rein
-  // Verschiebt Fenster nach oben
-  term.startLine += 1;
+  if (term.canScroll == 0) {
+    return term;
+  }
+  if (term.startLine + term.sizeY >= term.bufferLines) {
+    // Puffer am Ende: Inhalt um eine Zeile verschieben, letzte Zeile leeren.
+    if (TerminalEnsureBuf(term) < 0) {
+      return term;
+    }
+    var breite: int64 := term.bufferCols;
+    var y: int64 := 1;
+    while (y < term.bufferLines) {
+      var x: int64 := 0;
+      while (x < breite) {
+        var q: int64 := buf_get_byte(term.datenPtr, y * breite + x);
+        buf_put_byte(term.datenPtr, (y - 1) * breite + x, q);
+        x += 1;
+      }
+      y += 1;
+    }
+    var k: int64 := 0;
+    while (k < breite) {
+      buf_put_byte(term.datenPtr, (term.bufferLines - 1) * breite + k, 32);
+      k += 1;
+    }
+  } else {
+    term.startLine += 1;
+  }
   term.dirtyLevel := dfVisual;
   return term;
 }
@@ -293,11 +388,20 @@ pub fn TerminalResetColor(term: TTerminal): TTerminal {
 }
 
 // Zeichnet das Terminal (refresh)
+// #2720: zeichnet den Inhalt aus dem Puffer. Vorher fuellte diese Funktion
+// die Flaeche mit Leerzeichen und setzte den Cursor -- ein Neuzeichnen
+// LOESCHTE also, weil es nichts gab, woraus herzustellen war.
 pub fn TerminalDraw(ref term: TTerminal): TTerminal {
   SetColors(colorLightGray, colorBlack);
-  FillRect(term.originX, term.originY,
-           term.originX + term.sizeX - 1,
-           term.originY + term.sizeY - 1);
+  var y: int64 := 0;
+  while (y < term.sizeY) {
+    var x: int64 := 0;
+    while (x < term.sizeX) {
+      WriteCh(term.originX + x, term.originY + y, TerminalGetCell(term, x, y));
+      x += 1;
+    }
+    y += 1;
+  }
   TerminalSetCursor(term, term.cursorY, term.cursorX);
   term.dirtyLevel := dfClean;
   return term;

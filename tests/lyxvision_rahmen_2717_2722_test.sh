@@ -120,20 +120,52 @@ else
   pr no "ASCII-Stil enthaelt fremde Zeichen: '$rest'"
 fi
 
-# 4) Der Titel steht zentriert. Breite 10, Titel "Titel" plus zwei
-#    Leerzeichen = 7 Spalten -> 1 + (10-7)/2 = Spalte 2.
-if printf '%s' "$thin" | grep -q $'\033\\[1;2H Titel '; then
-  pr ok "Titel steht an der gerechneten Spalte 2 (Breite 10)"
-else
-  pr no "Titel nicht an Spalte 2: $(printf '%s' "$thin" | grep -oE $'\033\\[1;[0-9-]+H Titel ' | head -1)"
-fi
+# 4) Der Titel steht zentriert. Gemessen am GERENDERTEN BILD, nicht an der
+#    Bytefolge: seit #2746 geht jedes Zeichen einzeln in die Zellflaeche, eine
+#    zusammenhaengende `ESC[1;2H Titel `-Sequenz gibt es nicht mehr. Was
+#    zaehlt, ist was auf dem Schirm steht -- und das ist die bessere Messung.
+cat > "$T/bild.lyx" <<'LYX'
+import std.lyxvision.drivers;
+import std.lyxvision.consts;
+import std.lyxvision.frame;
+import std.lyxvision.window;
 
-# Fensterrahmen: "Win" plus zwei Leerzeichen = 5 -> 1 + (10-5)/2 = Spalte 3.
-win=$(sed -n 's/.*\[WIN\]\(.*\)\[ENDE\].*/\1/p' "$T/out.bin")
-if printf '%s' "$win" | grep -q $'\033\\[1;3H Win '; then
-  pr ok "Fenstertitel steht an der gerechneten Spalte 3"
+fn main(): int64 {
+  if (ScreenInit(40, 6) < 0) { PrintStr("KEINPUFFER\n"); return 1; }
+  var f: TFrame := FrameCreate(1, 1, 10, 4);
+  FrameDrawTitle(f, "Titel", colorWhite);
+  ScreenFlush();
+  PrintStr("\nZEILE2\n");
+  ScreenClear();
+  var w: TWindow := WindowNew(1, 1, 10, 4, "Win");
+  WindowDraw(w);
+  ScreenFlush();
+  PrintStr("\nENDE\n");
+  return 0;
+}
+LYX
+if "$LYXC" --std-path="$REPO" "$T/bild.lyx" -o "$T/bild" > "$T/bild.log" 2>&1 && [ -x "$T/bild" ]; then
+  ( ulimit -v 2000000; timeout 10 "$T/bild" ) 2>/dev/null \
+    | sed 's/\x1b\[[0-9;]*[A-Za-z]//g' > "$T/bild.out"
+  # Erste Zeile des ersten Bildes: Rahmen mit Titel. Spalte 2 bis 8 traegt
+  # " Titel " (Breite 10, sichtbarer Block 7 Spalten, 1 + (10-7)/2 = 2).
+  z1=$(head -1 "$T/bild.out")
+  if [ "$(printf '%s' "$z1" | cut -c2-8)" = " Titel " ]; then
+    pr ok "Titel steht im Bild auf Spalte 2..8 (Breite 10)"
+  else
+    pr no "Titel nicht auf Spalte 2..8: '$(printf '%s' "$z1" | cut -c1-12)'"
+  fi
+  # Fenstertitel: "Win" plus zwei Leerzeichen = 5 -> Spalte 3..7.
+  zw=$(grep -n ZEILE2 "$T/bild.out" | head -1 | cut -d: -f1)
+  zw=$((zw + 1))
+  z2=$(sed -n "${zw}p" "$T/bild.out")
+  if [ "$(printf '%s' "$z2" | cut -c3-7)" = " Win " ]; then
+    pr ok "Fenstertitel steht im Bild auf Spalte 3..7"
+  else
+    pr no "Fenstertitel nicht auf Spalte 3..7: '$(printf '%s' "$z2" | cut -c1-12)'"
+  fi
 else
-  pr no "Fenstertitel nicht an Spalte 3: $(printf '%s' "$win" | grep -oE $'\033\\[1;[0-9-]+H Win ' | head -1)"
+  pr no "Bild-Sonde uebersetzt nicht: $(grep -iE 'error' "$T/bild.log" | head -1)"
 fi
 
 # 5) Zu lange Titel werden mit "..." gekuerzt, nicht abgeschnitten und nicht

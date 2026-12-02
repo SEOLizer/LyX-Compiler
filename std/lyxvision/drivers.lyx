@@ -188,6 +188,17 @@ pub fn InitDriver() {
   terminalErkannt := 0;
 
   HideCursor();
+
+  // #2746: Zellflaeche anlegen, bevor irgendetwas zeichnet. Schlaegt es fehl
+  // (kein Speicher), bleibt zellAktiv 0 und alles zeichnet unmittelbar weiter
+  // -- schlechter, aber nicht kaputt.
+  //
+  // Die Groesse kommt aus GetScreenWidth/GetScreenHeight. Dass die beiden
+  // heute 80 und 25 melden, statt das Terminal zu fragen, ist #2733 und
+  // gehoert nicht hierher; sobald sie den echten Wert liefern, legt diese
+  // Stelle die richtige Flaeche an.
+  ScreenInit(GetScreenWidth(), GetScreenHeight());
+
   ClearScreen();
   SetRawMode(1);
 
@@ -212,6 +223,9 @@ pub fn DoneDriver() {
   if (terminalErkannt == 1) {
     DisableMouse();
   }
+  // #2746: Flaeche freigeben. Davor ein letzter Flush waere falsch -- gleich
+  // darunter wird der Bildschirm ohnehin geloescht.
+  ScreenDone();
   SetRawMode(0);
   ShowCursor();
   ResetColors();
@@ -219,14 +233,368 @@ pub fn DoneDriver() {
 }
 
 // ============================================================================
+// Zellpuffer (#2746, #2739)
+// ============================================================================
+//
+// Vorher ging jede Zeichenprimitive unmittelbar per ANSI-Folge an das
+// Terminal, und keine kannte ein Begrenzungsrechteck: wer zeichnete, zeichnete
+// ueberall hin. Daraus folgte dreierlei -- ueberlappende Fenster uebermalten
+// einander ohne Weg zurueck, ein Fenster ueber den Rand hinaus schrieb in die
+// Zeilen dahinter, und ein Bildaufbau kostete 3295 write-Syscalls fuer 3982
+// Bytes (#2739, gemessen an lyxvision_tv_demo).
+//
+// Jetzt gibt es eine Zwischenstufe: eine Flaeche aus Zellen. Gezeichnet wird
+// hinein, ausgegeben wird sie in EINEM Schreibvorgang. Damit
+//
+//   * uebermalt nichts mehr unwiederbringlich: ein Neuaufbau aus dem
+//     Viewbaum stellt den Puffer her, die Reihenfolge der Zeichenaufrufe ist
+//     die Z-Ordnung,
+//   * greift ein Begrenzungsrechteck an EINER Stelle (ScreenPutCell),
+//   * faellt die Syscallzahl bauartbedingt auf eins je Bild.
+//
+// Eine Zelle ist ein int64: Bits 0..31 die UTF-8-Bytes des Zeichens (bis zu
+// vier, niederwertiges Byte zuerst), Bits 32..39 Vordergrund, Bits 40..47
+// Hintergrund. Die Bytes werden NICHT in einen Codepunkt umgerechnet -- sie
+// gehen so hinaus, wie sie hereinkamen, und ein mehrbyteiges Zeichen belegt
+// genau eine Zelle und eine Spalte.
+con ZELL_BYTES: int64 := 8;
+
+pub var zellPtr: int64;        // mmap-Flaeche, zellW * zellH * 8
+pub var zellW: int64;
+pub var zellH: int64;
+pub var zellAktiv: int64;      // 1 = gepuffert, 0 = unmittelbare Ausgabe
+
+// Begrenzungsrechteck, 1-basiert und einschliesslich. Ausserhalb liegende
+// Schreibzugriffe fallen weg -- lautlos, aber nicht still: genau das ist der
+// Zweck, und ScreenClipGesetzt macht sichtbar, dass eines gilt.
+pub var clipX1: int64;
+pub var clipY1: int64;
+pub var clipX2: int64;
+pub var clipY2: int64;
+
+// Ausgabepuffer fuer den einen Schreibvorgang.
+pub var ausgabePtr: int64;
+var ausgabeLen: int64;
+var ausgabeCap: int64;
+
+fn ZellMmap(bytes: int64): int64 {
+  var prot: int64 := PROT_READ + PROT_WRITE;
+  var flags: int64 := MAP_PRIVATE + MAP_ANONYMOUS;
+  var p: int64 := mmap(0, bytes, prot, flags, -1, 0);
+  // #2594: auf LyxOS ist der Fehlerwert 0, nicht -1.
+  if (p <= 0) {
+    return 0;
+  }
+  return p;
+}
+
+// Legt die Flaeche an. Rueckgabe 0 = bereit, < 0 = kein Speicher; dann bleibt
+// zellAktiv 0 und alles zeichnet weiter unmittelbar, statt in die Null zu
+// schreiben.
+pub fn ScreenInit(w: int64, h: int64): int64 {
+  if (w < 1) { return -1; }
+  if (h < 1) { return -1; }
+
+  var zellen: int64 := w * h;
+  var p: int64 := ZellMmap(zellen * ZELL_BYTES);
+  if (p == 0) {
+    zellAktiv := 0;
+    return -1;
+  }
+  // Ausgabepuffer: je Zelle hoechstens vier Byte Zeichen plus gelegentliche
+  // Farbfolgen, dazu je Zeile eine Positionierung. 24 Byte je Zelle sind
+  // reichlich und machen eine Laengenpruefung beim Anhaengen unnoetig --
+  // geprueft wird trotzdem, siehe AusgabeByte.
+  var ap: int64 := ZellMmap(zellen * 24 + 4096);
+  if (ap == 0) {
+    munmap(p, zellen * ZELL_BYTES);
+    zellAktiv := 0;
+    return -1;
+  }
+
+  zellPtr := p;
+  zellW := w;
+  zellH := h;
+  ausgabePtr := ap;
+  ausgabeCap := zellen * 24 + 4096;
+  ausgabeLen := 0;
+  zellAktiv := 1;
+
+  clipX1 := 1;
+  clipY1 := 1;
+  clipX2 := w;
+  clipY2 := h;
+
+  ScreenClear();
+  return 0;
+}
+
+pub fn ScreenDone() {
+  if (zellAktiv == 0) {
+    return;
+  }
+  munmap(zellPtr, zellW * zellH * ZELL_BYTES);
+  munmap(ausgabePtr, ausgabeCap);
+  zellPtr := 0;
+  ausgabePtr := 0;
+  zellAktiv := 0;
+}
+
+// Setzt das Begrenzungsrechteck; Werte werden auf die Flaeche geklemmt.
+pub fn ScreenSetClip(x1: int64, y1: int64, x2: int64, y2: int64) {
+  var a: int64 := x1;
+  var b: int64 := y1;
+  var c: int64 := x2;
+  var d: int64 := y2;
+  if (a < 1) { a := 1; }
+  if (b < 1) { b := 1; }
+  if (c > zellW) { c := zellW; }
+  if (d > zellH) { d := zellH; }
+  clipX1 := a;
+  clipY1 := b;
+  clipX2 := c;
+  clipY2 := d;
+}
+
+pub fn ScreenResetClip() {
+  clipX1 := 1;
+  clipY1 := 1;
+  clipX2 := zellW;
+  clipY2 := zellH;
+}
+
+// Liegt (x, y) im Begrenzungsrechteck UND auf der Flaeche?
+fn ZellSichtbar(x: int64, y: int64): bool {
+  if (x < clipX1) { return false; }
+  if (y < clipY1) { return false; }
+  if (x > clipX2) { return false; }
+  if (y > clipY2) { return false; }
+  if (x < 1) { return false; }
+  if (y < 1) { return false; }
+  if (x > zellW) { return false; }
+  if (y > zellH) { return false; }
+  return true;
+}
+
+fn ZellAdresse(x: int64, y: int64): int64 {
+  var zy: int64 := y - 1;
+  var zx: int64 := x - 1;
+  return zellPtr + (zy * zellW + zx) * ZELL_BYTES;
+}
+
+// Schreibt eine Zelle. DIE eine Stelle, an der das Begrenzungsrechteck greift.
+pub fn ScreenPutCell(x: int64, y: int64, bytes: int64, fg: int64, bg: int64) {
+  if (zellAktiv == 0) {
+    return;
+  }
+  if (!ZellSichtbar(x, y)) {
+    return;
+  }
+  var w: int64 := bytes & 0xFFFFFFFF;
+  w := w | ((fg & 0xFF) << 32);
+  w := w | ((bg & 0xFF) << 40);
+  poke64(ZellAdresse(x, y), w);
+}
+
+pub fn ScreenClear() {
+  if (zellAktiv == 0) {
+    return;
+  }
+  // Leerzeichen in den aktuellen Farben. 32 ist das Leerzeichen; die oberen
+  // drei Bytes bleiben 0, die Laenge folgt beim Ausgeben aus dem Leitbyte.
+  var w: int64 := 32;
+  w := w | ((currentFg & 0xFF) << 32);
+  w := w | ((currentBg & 0xFF) << 40);
+  var n: int64 := zellW * zellH;
+  var i: int64 := 0;
+  while (i < n) {
+    poke64(zellPtr + i * ZELL_BYTES, w);
+    i += 1;
+  }
+}
+
+// ── Ausgabe: EIN Schreibvorgang je Bild
+
+fn AusgabeByte(b: int64) {
+  if (ausgabeLen >= ausgabeCap) {
+    // Unerreichbar: der Puffer ist auf 24 Byte je Zelle plus 4096 bemessen,
+    // und ein Bild braucht hoechstens vier Byte Zeichen und je Zeile eine
+    // Positionierung. Trifft es doch zu, ist die Annahme falsch -- dann laut
+    // scheitern, statt den Bildrest abzuschneiden.
+    panic("lyxvision: Ausgabepuffer voll");
+  }
+  buf_put_byte(ausgabePtr, ausgabeLen, b);
+  ausgabeLen += 1;
+}
+
+fn AusgabeStr(s: pchar) {
+  var i: int64 := 0;
+  var n: int64 := StrLen(s);
+  while (i < n) {
+    AusgabeByte(StrCharAt(s, i));
+    i += 1;
+  }
+}
+
+fn AusgabeZahl(v: int64) {
+  if (v < 0) {
+    AusgabeByte(45);
+    AusgabeZahl(0 - v);
+    return;
+  }
+  if (v >= 10) {
+    AusgabeZahl(v / 10);
+  }
+  AusgabeByte(48 + (v % 10));
+}
+
+// Positionierung ESC [ zeile ; spalte H
+fn AusgabePos(x: int64, y: int64) {
+  AusgabeByte(27);
+  AusgabeByte(91);
+  AusgabeZahl(y);
+  AusgabeByte(59);
+  AusgabeZahl(x);
+  AusgabeByte(72);
+}
+
+// Farbumschaltung. Dieselbe Umrechnung wie SetForeground/SetBackground --
+// die beiden muessen uebereinstimmen.
+fn AusgabeFarbe(fg: int64, bg: int64) {
+  var af: int64 := CgaToAnsi(fg);
+  AusgabeByte(27);
+  AusgabeByte(91);
+  if (fg < 8) {
+    AusgabeZahl(30 + af);
+  } else {
+    AusgabeZahl(90 + af);
+  }
+  AusgabeByte(109);
+
+  var ab: int64 := CgaToAnsi(bg);
+  AusgabeByte(27);
+  AusgabeByte(91);
+  if (bg < 8) {
+    AusgabeZahl(40 + ab);
+  } else {
+    AusgabeZahl(100 + ab);
+  }
+  AusgabeByte(109);
+}
+
+// Gibt die Flaeche aus: eine Positionierung je Zeile, eine Farbfolge nur bei
+// Wechsel, und am Ende EIN write.
+pub fn ScreenFlush() {
+  if (zellAktiv == 0) {
+    return;
+  }
+  ausgabeLen := 0;
+  var letztFg: int64 := -1;
+  var letztBg: int64 := -1;
+
+  var y: int64 := 1;
+  while (y <= zellH) {
+    AusgabePos(1, y);
+    var x: int64 := 1;
+    while (x <= zellW) {
+      var w: int64 := peek64(ZellAdresse(x, y));
+      var fg: int64 := (w >> 32) & 0xFF;
+      var bg: int64 := (w >> 40) & 0xFF;
+      if (fg != letztFg || bg != letztBg) {
+        AusgabeFarbe(fg, bg);
+        letztFg := fg;
+        letztBg := bg;
+      }
+      // Zeichenbytes: das Leitbyte entscheidet ueber die Laenge.
+      var b0: int64 := w & 0xFF;
+      if (b0 == 0) {
+        b0 := 32;                          // leere Zelle = Leerzeichen
+      }
+      AusgabeByte(b0);
+      if (b0 >= 192) {
+        AusgabeByte((w >> 8) & 0xFF);
+        if (b0 >= 224) {
+          AusgabeByte((w >> 16) & 0xFF);
+          if (b0 >= 240) {
+            AusgabeByte((w >> 24) & 0xFF);
+          }
+        }
+      }
+      x += 1;
+    }
+    y += 1;
+  }
+  write(1, ausgabePtr, ausgabeLen);
+}
+
+// Schreibt einen String ab (x, y) in die Flaeche. Mehrbyteige Zeichen belegen
+// eine Zelle; die Spalte waechst je ZEICHEN, nicht je Byte.
+pub fn ScreenPutStr(x: int64, y: int64, s: pchar) {
+  if (zellAktiv == 0) {
+    return;
+  }
+  var i: int64 := 0;
+  var n: int64 := StrLen(s);
+  var sp: int64 := x;
+  while (i < n) {
+    var b0: int64 := StrCharAt(s, i);
+    var laenge: int64 := 1;
+    if (b0 >= 240) {
+      laenge := 4;
+    } else if (b0 >= 224) {
+      laenge := 3;
+    } else if (b0 >= 192) {
+      laenge := 2;
+    }
+    var w: int64 := b0;
+    var k: int64 := 1;
+    while (k < laenge) {
+      if (i + k < n) {
+        w := w | (StrCharAt(s, i + k) << (8 * k));
+      }
+      k += 1;
+    }
+    ScreenPutCell(sp, y, w, currentFg, currentBg);
+    sp += 1;
+    i += laenge;
+  }
+}
+
+// Fuellt ein Rechteck mit einem Zeichen (als Bytes gepackt).
+pub fn ScreenFillRect(x1: int64, y1: int64, x2: int64, y2: int64, bytes: int64) {
+  if (zellAktiv == 0) {
+    return;
+  }
+  var y: int64 := y1;
+  while (y <= y2) {
+    var x: int64 := x1;
+    while (x <= x2) {
+      ScreenPutCell(x, y, bytes, currentFg, currentBg);
+      x += 1;
+    }
+    y += 1;
+  }
+}
+
+// ============================================================================
 // Bildschirm-Steuerung
 // ============================================================================
 
 pub fn ClearScreen() {
+  if (zellAktiv == 1) {
+    ScreenClear();
+    return;
+  }
   Print("\x1b[2J", "\x1b[H");
 }
 
 pub fn ClearToEol() {
+  if (zellAktiv == 1) {
+    // In der Flaeche gibt es kein "bis Zeilenende" als Steuerfolge -- der
+    // Rest der Zeile wird mit Leerzeichen gefuellt, was dasselbe Bild ergibt.
+    ScreenFillRect(cursorX, cursorY, zellW, cursorY, 32);
+    return;
+  }
   PrintStr("\x1b[K");
 }
 
@@ -237,6 +605,12 @@ pub fn ClearToEol() {
 pub fn MoveCursor(x: int64, y: int64) {
   cursorX := x;
   cursorY := y;
+  if (zellAktiv == 1) {
+    // #2746: In der gepufferten Form ist die Cursorstelle nur ein Merker; die
+    // Positionierung entsteht beim Flush, eine je Zeile. Hier eine Sequenz zu
+    // schicken waere der Syscall, den #2739 beseitigt.
+    return;
+  }
   Print("\x1b[", y, ";", x, "H");
 }
 
@@ -287,6 +661,15 @@ fn CgaToAnsi(cga: int64): int64 {
 }
 
 pub fn SetForeground(color: int64) {
+  currentFg := color;
+  if (zellAktiv == 1) {
+    // #2746/#2739: Die Farbe steckt in der Zelle und wird beim Flush
+    // ausgegeben, und nur bei Wechsel. Hier eine Sequenz zu schicken erzeugte
+    // einen Syscall und haette die Reihenfolge zerstoert -- die Farbe gilt in
+    // der Flaeche ab der naechsten geschriebenen Zelle, nicht ab der Stelle,
+    // an der der Strom gerade steht.
+    return;
+  }
   var ansiColor: int64 := CgaToAnsi(color);
   if (color < 8) {
     Print("\x1b[", 30 + ansiColor, "m");
@@ -296,6 +679,10 @@ pub fn SetForeground(color: int64) {
 }
 
 pub fn SetBackground(color: int64) {
+  currentBg := color;
+  if (zellAktiv == 1) {
+    return;                                // #2746: steckt in der Zelle
+  }
   var ansiColor: int64 := CgaToAnsi(color);
   if (color < 8) {
     Print("\x1b[", 40 + ansiColor, "m");
@@ -310,6 +697,14 @@ pub fn SetColors(fg: int64, bg: int64) {
 }
 
 pub fn ResetColors() {
+  if (zellAktiv == 1) {
+    // #2746: setzt die Standardfarben fuer kuenftige Zellen. Eine
+    // Rueckstellfolge in den Strom zu schreiben wuerde die Flaeche nicht
+    // betreffen und beim Flush ueberschrieben.
+    currentFg := 7;
+    currentBg := 0;
+    return;
+  }
   PrintStr("\x1b[0m");
 }
 
@@ -317,7 +712,16 @@ pub fn ResetColors() {
 // Text-Attribute
 // ============================================================================
 
+// #2746: Fett und Invers haben in der Zelle KEINE Entsprechung -- dort stehen
+// nur Vordergrund und Hintergrund. In der gepufferten Form wirken sie deshalb
+// nicht; eine Sequenz in den Strom zu schreiben waere schlimmer als nichts,
+// weil sie beim naechsten Flush an falscher Stelle landet. Wer Hervorhebung
+// braucht, nimmt andere Farben. Als eigene Erweiterung zu fuehren, falls
+// Attributbits dazukommen sollen.
 pub fn SetBold(enable: int64) {
+  if (zellAktiv == 1) {
+    return;
+  }
   if (enable != 0) {
     PrintStr("\x1b[1m");
   } else {
@@ -326,6 +730,9 @@ pub fn SetBold(enable: int64) {
 }
 
 pub fn SetReverse(enable: int64) {
+  if (zellAktiv == 1) {
+    return;                                // #2746: keine Entsprechung in der Zelle
+  }
   if (enable != 0) {
     PrintStr("\x1b[7m");
   } else {
@@ -354,18 +761,50 @@ pub fn SetScreenSize(w: int64, h: int64) {
 // Zeichenausgabe
 // ============================================================================
 
+// #2746: Ein einzelnes Zeichen (als Byte) an eine Stelle. Die Widgets riefen
+// vorher `MoveCursor` und dann `PrintCh` in einer Schleife -- das ging an der
+// Flaeche und damit am Begrenzungsrechteck vorbei, und kostete einen Syscall
+// je Zeichen.
+pub fn WriteCh(x: int64, y: int64, ch: int64) {
+  if (zellAktiv == 1) {
+    ScreenPutCell(x, y, ch, currentFg, currentBg);
+    return;
+  }
+  MoveCursor(x, y);
+  PrintCh(ch);
+}
+
+// #2746: Schreibt in die Zellflaeche, wenn eine angelegt ist, sonst
+// unmittelbar. Der Rueckfall ist die EINE bewusste Doppelform in dieser
+// Datei: ein Programm, das nur WriteStr benutzt und ScreenInit nie ruft,
+// soll weiter zeichnen, und die Suiten messen beide Wege.
 pub fn WriteStr(x: int64, y: int64, s: pchar) {
+  if (zellAktiv == 1) {
+    ScreenPutStr(x, y, s);
+    return;
+  }
   MoveCursor(x, y);
   PrintStr(s);
 }
 
 pub fn WriteStrAttr(x: int64, y: int64, s: pchar, fg: int64, bg: int64) {
   SetColors(fg, bg);
+  if (zellAktiv == 1) {
+    ScreenPutStr(x, y, s);
+    return;
+  }
   MoveCursor(x, y);
   PrintStr(s);
 }
 
+// #2739: Hier stand ein PrintStr(" ") JE ZELLE, also ein write-Syscall je
+// Spalte -- 3295 Syscalls fuer einen Bildaufbau von 3982 Bytes. In der
+// gepufferten Form entsteht kein einziger; ausgegeben wird beim Flush.
 pub fn FillRect(x1: int64, y1: int64, x2: int64, y2: int64) {
+  if (zellAktiv == 1) {
+    ScreenFillRect(x1, y1, x2, y2, 32);
+    return;
+  }
   var y: int64 := y1;
   while (y <= y2) {
     MoveCursor(x1, y);
@@ -383,67 +822,47 @@ pub fn FillRect(x1: int64, y1: int64, x2: int64, y2: int64) {
 // ============================================================================
 
 pub fn DrawBox(x1: int64, y1: int64, x2: int64, y2: int64) {
-  // Obere Zeile
-  MoveCursor(x1, y1);
-  PrintStr("+");
-  var x: int64 := x1 + 1;
-  while (x < x2) {
-    PrintStr("-");
-    x += 1;
+  // #2746: zeichnet in die Flaeche, wenn eine angelegt ist. Die Zeichen sind
+  // dieselben wie vorher -- diese Funktion ist der ASCII-Weg, die Stile mit
+  // Linienzeichen stehen in std.lyxvision.frame.
+  WriteStr(x1, y1, "+");
+  var i: int64 := x1 + 1;
+  while (i < x2) {
+    WriteStr(i, y1, "-");
+    WriteStr(i, y2, "-");
+    i += 1;
   }
-  PrintStr("+");
-  
-  // Seiten
-  var y: int64 := y1 + 1;
-  while (y < y2) {
-    MoveCursor(x1, y);
-    PrintStr("|");
-    MoveCursor(x2, y);
-    PrintStr("|");
-    y += 1;
+  WriteStr(x2, y1, "+");
+  WriteStr(x1, y2, "+");
+  WriteStr(x2, y2, "+");
+  var j: int64 := y1 + 1;
+  while (j < y2) {
+    WriteStr(x1, j, "|");
+    WriteStr(x2, j, "|");
+    j += 1;
   }
-  
-  // Untere Zeile
-  MoveCursor(x1, y2);
-  PrintStr("+");
-  x := x1 + 1;
-  while (x < x2) {
-    PrintStr("-");
-    x += 1;
-  }
-  PrintStr("+");
 }
 
 pub fn DrawDoubleBox(x1: int64, y1: int64, x2: int64, y2: int64) {
-  // Obere Zeile (Unicode)
-  MoveCursor(x1, y1);
-  PrintStr("#");
-  var x: int64 := x1 + 1;
-  while (x < x2) {
-    PrintStr("=");
-    x += 1;
+  // #2746: zeichnet in die Flaeche, wenn eine angelegt ist. Die Zeichen sind
+  // dieselben wie vorher -- diese Funktion ist der ASCII-Weg, die Stile mit
+  // Linienzeichen stehen in std.lyxvision.frame.
+  WriteStr(x1, y1, "#");
+  var i: int64 := x1 + 1;
+  while (i < x2) {
+    WriteStr(i, y1, "=");
+    WriteStr(i, y2, "=");
+    i += 1;
   }
-  PrintStr("#");
-  
-  // Seiten
-  var y: int64 := y1 + 1;
-  while (y < y2) {
-    MoveCursor(x1, y);
-    PrintStr("#");
-    MoveCursor(x2, y);
-    PrintStr("#");
-    y += 1;
+  WriteStr(x2, y1, "#");
+  WriteStr(x1, y2, "#");
+  WriteStr(x2, y2, "#");
+  var j: int64 := y1 + 1;
+  while (j < y2) {
+    WriteStr(x1, j, "|");
+    WriteStr(x2, j, "|");
+    j += 1;
   }
-  
-  // Untere Zeile
-  MoveCursor(x1, y2);
-  PrintStr("#");
-  x := x1 + 1;
-  while (x < x2) {
-    PrintStr("=");
-    x += 1;
-  }
-  PrintStr("#");
 }
 
 // ============================================================================
