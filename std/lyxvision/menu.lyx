@@ -26,6 +26,14 @@ pub type TMenuItem = struct {
   command: int64;       // Kommando-ID (z.B. cmOpen, cmSave)
   shortcut: int64;      // Shortcut-Taste (z.B. kbF3)
   disabled: int64;       // 1 = deaktiviert, 0 = aktiviert
+  // #2762: Trenner als eigenes Merkmal. Vorher war ein Trenner ein
+  // gewoehnlicher Eintrag mit dem NAMEN "-" -- die Auswahl blieb auf ihm
+  // stehen, und gezeichnet wurde ein einzelner Strich am linken Rand. Ein
+  // Merkmal ueber `disabled != 0` haette nicht gereicht: ein gesperrter
+  // echter Eintrag soll weiter als Text erscheinen. Die drei Stellen, die
+  // ihn unterscheiden muessen (zeichnen, auswaehlen, Enter), lesen dieses
+  // eine Feld.
+  trenner: int64;       // 1 = Trennlinie, 0 = Eintrag
   nextPtr: int64;       // Nächster Menüeintrag (verkettete Liste)
 };
 
@@ -37,6 +45,21 @@ pub fn MenuItemNew(name: pchar, cmd: int64, key: int64, disabled: int64): TMenuI
   mi.command  := cmd;
   mi.shortcut := key;
   mi.disabled := disabled;
+  mi.trenner  := 0;
+  mi.nextPtr  := 0;
+  return mi;
+}
+
+// #2762: ein Trenner. Der Name bleibt besetzt, damit niemand auf eine leere
+// Zeichenkette laeuft; gezeichnet wird er nicht -- MenuBarDraw zieht eine
+// Linie ueber die Dropdownbreite.
+fn MenuTrennerNew(): TMenuItem {
+  var mi: TMenuItem;
+  mi.name     := "-";
+  mi.command  := 0;
+  mi.shortcut := 0;
+  mi.disabled := 0;
+  mi.trenner  := 1;
   mi.nextPtr  := 0;
   return mi;
 }
@@ -50,10 +73,11 @@ pub type TMenu = class {
   items: int64;           // Anzahl der Einträge
   // #2742: Hier standen 8 feste TMenuItem-Felder, und MenuAddItem nahm ab dem
   // 9. Eintrag stillschweigend nichts mehr an -- ebenso MenuAddSeparator, der
-  // gegen dieselbe 8 zaehlt. Jetzt eine wachsende Flaeche mit vier int64 je
-  // Eintrag (Name, Kommando, Kuerzel, gesperrt); nextPtr der Struktur war fuer
-  // eine verkettete Liste gedacht, die nie gebaut wurde, und entfaellt damit.
-  itemsPtr: int64;        // mmap-Flaeche, itemsCap * 32 Byte
+  // gegen dieselbe 8 zaehlt. Jetzt eine wachsende Flaeche mit fuenf int64 je
+  // Eintrag (Name, Kommando, Kuerzel, gesperrt, Trenner -- #2762); nextPtr der
+  // Struktur war fuer eine verkettete Liste gedacht, die nie gebaut wurde,
+  // und entfaellt damit.
+  itemsPtr: int64;        // mmap-Flaeche, itemsCap * MN_SATZ Byte
   itemsCap: int64;        // Platz in Eintraegen
   nextPtr: int64;         // Nächstes Menü (für Menüleiste)
   
@@ -72,7 +96,7 @@ con MN_PROT_WRITE:    int64 := 2;
 con MN_MAP_PRIVATE:   int64 := 2;
 con MN_MAP_ANONYMOUS: int64 := 32;
 con MN_START_CAP:     int64 := 8;
-con MN_SATZ:          int64 := 32;   // vier int64 je Eintrag
+con MN_SATZ:          int64 := 40;   // fuenf int64 je Eintrag (#2762)
 
 // Sorgt fuer Platz fuer mindestens `n` Eintraege. Rueckgabe < 0 = kein Speicher.
 fn MenuEnsureCap(m: TMenu, n: int64): int64 {
@@ -116,6 +140,7 @@ fn MenuGetItem(m: TMenu, index: int64): TMenuItem {
   leer.command := 0;
   leer.shortcut := 0;
   leer.disabled := 0;
+  leer.trenner := 0;
   leer.nextPtr := 0;
   if (m.itemsPtr == 0) {
     return leer;
@@ -132,6 +157,7 @@ fn MenuGetItem(m: TMenu, index: int64): TMenuItem {
   it.command  := peek64(p + 8);
   it.shortcut := peek64(p + 16);
   it.disabled := peek64(p + 24);
+  it.trenner  := peek64(p + 32);   // #2762
   it.nextPtr  := 0;
   return it;
 }
@@ -149,6 +175,27 @@ fn MenuSetItem(m: TMenu, index: int64, value: TMenuItem) {
   poke64(p + 8,  value.command);
   poke64(p + 16, value.shortcut);
   poke64(p + 24, value.disabled);
+  poke64(p + 32, value.trenner);   // #2762
+}
+
+// #2762: Der naechste waehlbare Eintrag ab `von` (einschliesslich) in
+// Richtung `schritt` (+1 oder -1). -1 = keiner. Die Schleife laeuft ueber den
+// Index und nicht ueber "bis ein waehlbarer kommt": ein Menue aus lauter
+// Trennern liefert damit -1, statt zu haengen. Alle Stellen, die eine Auswahl
+// setzen (Oeffnen, Auf, Ab, Menuewechsel), gehen durch diese eine Rechnung.
+fn MenuWaehlbar(m: TMenu, von: int64, schritt: int64): int64 {
+  if (m == 0 as TMenu) {
+    return -1;
+  }
+  var i: int64 := von;
+  while (i >= 0 && i < m.items) {
+    var mi: TMenuItem := MenuGetItem(m, i);
+    if (mi.trenner == 0) {
+      return i;
+    }
+    i += schritt;
+  }
+  return -1;
 }
 
 // Erstellt ein neues Menü
@@ -174,12 +221,13 @@ pub fn MenuAddItem(m: TMenu, name: pchar, cmd: int64, key: int64, disabled: int6
 
 // Fügt einen Separator hinzu
 // #2742: zaehlte gegen dieselbe 8.
+// #2762: legt einen Trenner an, keinen Eintrag mit dem Namen "-".
 pub fn MenuAddSeparator(m: TMenu): TMenu {
   var n: int64 := m.items + 1;
   if (MenuEnsureCap(m, n) < 0) {
     return m;
   }
-  var mi: TMenuItem := MenuItemNew("-", 0, 0, 0);
+  var mi: TMenuItem := MenuTrennerNew();
   MenuSetItem(m, m.items, mi);
   m.items += 1;
   return m;
@@ -329,7 +377,10 @@ pub fn MenuBarAddMenu(mb: TMenuBar, m: TMenu): TMenuBar {
 pub fn MenuBarOpenMenu(mb: TMenuBar, menuIndex: int64): TMenuBar {
   if (menuIndex >= 0 && menuIndex < mb.menus) {
     mb.activeMenu := menuIndex;
-    mb.activeItem := 0;
+    // #2762: auf den ersten WAEHLBAREN Eintrag, nicht auf den ersten. Stand
+    // ein Trenner oben, lag die Hervorhebung auf etwas, das kein Kommando
+    // tragen kann.
+    mb.activeItem := MenuWaehlbar(MenuBarGetMenu(mb, menuIndex), 0, 1);
     mb.dirtyLevel := dfVisual;
   }
   return mb;
@@ -344,15 +395,14 @@ pub fn MenuBarCloseMenu(mb: TMenuBar): TMenuBar {
 }
 
 // Wählt den nächsten Menüeintrag aus
+// #2762: ueberspringt Trenner -- auch mehrere hintereinander. Findet sich
+// keiner mehr, bleibt die Auswahl stehen (kein Umlauf, wie vorher).
 pub fn MenuBarSelectNext(mb: TMenuBar): TMenuBar {
   if (mb.activeMenu >= 0 && mb.activeItem >= 0) {
     var m: TMenu := MenuBarGetMenu(mb, mb.activeMenu);
-    var mitems: int64 := m.items;
-    var mitems1: int64 := mitems - 1;
-    var mbai: int64 := mb.activeItem;
-    if (mbai < mitems1) {
-      var mbai1: int64 := mbai + 1;
-      mb.activeItem := mbai1;
+    var k: int64 := MenuWaehlbar(m, mb.activeItem + 1, 1);
+    if (k >= 0) {
+      mb.activeItem := k;
     }
     mb.dirtyLevel := dfVisual;
   }
@@ -360,11 +410,15 @@ pub fn MenuBarSelectNext(mb: TMenuBar): TMenuBar {
 }
 
 // Wählt den vorherigen Menüeintrag aus
+// #2762: dieselbe Rechnung wie MenuBarSelectNext, nur rueckwaerts -- die
+// beiden muessen uebereinstimmen.
 pub fn MenuBarSelectPrev(mb: TMenuBar): TMenuBar {
   if (mb.activeMenu >= 0 && mb.activeItem > 0) {
-    var mbaisp: int64 := mb.activeItem;
-    var mbaisp1: int64 := mbaisp - 1;
-    mb.activeItem := mbaisp1;
+    var m: TMenu := MenuBarGetMenu(mb, mb.activeMenu);
+    var k: int64 := MenuWaehlbar(m, mb.activeItem - 1, -1);
+    if (k >= 0) {
+      mb.activeItem := k;
+    }
     mb.dirtyLevel := dfVisual;
   }
   return mb;
@@ -378,11 +432,11 @@ pub fn MenuBarNextMenu(mb: TMenuBar): TMenuBar {
   if (mbam >= 0 && mbam < mbmenus1) {
     var mbam1: int64 := mbam + 1;
     mb.activeMenu := mbam1;
-    mb.activeItem := 0;
   } else {
     mb.activeMenu := 0;
-    mb.activeItem := 0;
   }
+  // #2762: erster waehlbarer Eintrag des neuen Menues.
+  mb.activeItem := MenuWaehlbar(MenuBarGetMenu(mb, mb.activeMenu), 0, 1);
   mb.dirtyLevel := dfVisual;
   return mb;
 }
@@ -395,13 +449,57 @@ pub fn MenuBarPrevMenu(mb: TMenuBar): TMenuBar {
   if (mbampp > 0) {
     var mbampp1: int64 := mbampp - 1;
     mb.activeMenu := mbampp1;
-    mb.activeItem := 0;
   } else {
     mb.activeMenu := mbmenuspp1;
-    mb.activeItem := 0;
   }
+  // #2762: erster waehlbarer Eintrag des neuen Menues.
+  mb.activeItem := MenuWaehlbar(MenuBarGetMenu(mb, mb.activeMenu), 0, 1);
   mb.dirtyLevel := dfVisual;
   return mb;
+}
+
+// #2764: Abstand zwischen zwei Titeln. Eine Spalte Luft links, eine rechts --
+// zwei Titel kleben damit nie aneinander.
+con MN_TITEL_ABSTAND: int64 := 2;
+con MN_DROP_MIN:      int64 := 12;   // Mindestbreite eines Dropdowns
+
+// #2764: Die Startspalte des Titels `index`. Hier stand nichts -- MenuBarDraw
+// rechnete `xPos += 8` und setzte das Dropdown unabhaengig davon auf
+// mb.originX. Titel ueber 7 Zeichen wurden vom naechsten ueberschrieben
+// (derselbe Fehler, der in AppDrawMenuBar mit #2718 schon beseitigt wurde,
+// dort mit 10), und das Dropdown ging nie unter dem aktiven Titel auf.
+// Titelausgabe und Dropdownposition holen die Spalte jetzt BEIDE hier --
+// eine Rechnung, nicht zwei (#2754).
+fn MenuBarTitelSpalte(mb: TMenuBar, index: int64): int64 {
+  var x: int64 := mb.originX + 1;
+  var i: int64 := 0;
+  while (i < index && i < mb.menus) {
+    var m: TMenu := MenuBarGetMenu(mb, i);
+    x += StrLen(m.title) + MN_TITEL_ABSTAND;
+    i += 1;
+  }
+  return x;
+}
+
+// #2764: Die Breite des Dropdowns aus dem laengsten Eintrag statt der festen
+// 20. Zwei Spalten Rahmen, eine Spalte Luft links und rechts.
+fn MenuDropBreite(m: TMenu): int64 {
+  var b: int64 := MN_DROP_MIN;
+  if (m == 0 as TMenu) {
+    return b;
+  }
+  var i: int64 := 0;
+  while (i < m.items) {
+    var mi: TMenuItem := MenuGetItem(m, i);
+    if (mi.trenner == 0) {
+      var n: int64 := StrLen(mi.name) + 4;
+      if (n > b) {
+        b := n;
+      }
+    }
+    i += 1;
+  }
+  return b;
 }
 
 // Zeichnet die Menüleiste
@@ -437,11 +535,10 @@ pub fn MenuBarDraw(mb: TMenuBar): TMenuBar {
       SetColors(colorLightGray, colorBlack);
     }
     
-    WriteStr(xPos + 1, mb.originY, m.title);   // #2746
-    
-    // Position für nächsten Menütitel
-    xPos += 8;  // ~8 Zeichen pro Menütitel
-    
+    // #2764: Spalte aus derselben Rechnung, die das Dropdown benutzt.
+    xPos := MenuBarTitelSpalte(mb, i);
+    WriteStr(xPos, mb.originY, m.title);   // #2746
+
     i += 1;
   }
   
@@ -450,12 +547,23 @@ pub fn MenuBarDraw(mb: TMenuBar): TMenuBar {
     var m: TMenu := MenuBarGetMenu(mb, mb.activeMenu);
     
     // Position des Dropdowns (unter dem aktiven Menü)
-    var mbddox: int64 := mb.originX;
+    // #2764: unter dem AKTIVEN Titel, Breite aus dem laengsten Eintrag, und
+    // nach links geschoben, wenn es sonst rechts hinauslaeuft.
     var mbddoy: int64 := mb.originY;
     var mbddsy: int64 := mb.sizeY;
-    var dropX: int64 := mbddox;
+    var dropX: int64 := MenuBarTitelSpalte(mb, mb.activeMenu) - 1;
     var dropY: int64 := mbddoy + mbddsy;
-    var dropW: int64 := 20;
+    var dropW: int64 := MenuDropBreite(m);
+    var schirm: int64 := GetScreenWidth();
+    if (dropW > schirm) {
+      dropW := schirm;
+    }
+    if (dropX + dropW - 1 > schirm) {
+      dropX := schirm - dropW + 1;
+    }
+    if (dropX < 1) {
+      dropX := 1;
+    }
     var mits: int64 := m.items;
     var mits2: int64 := mits + 2;
     var dropH: int64 := mits2;
@@ -477,6 +585,22 @@ pub fn MenuBarDraw(mb: TMenuBar): TMenuBar {
     while (j < mits) {
       var mi: TMenuItem := MenuGetItem(m, j);
       
+      // #2762: Trenner ist eine Linie ueber die ganze Dropdownbreite, kein
+      // Text. Die Zeichen sind dieselben wie in DrawBox -- diese Datei ist
+      // der ASCII-Weg (Linienzeichen stehen in std.lyxvision.frame).
+      if (mi.trenner != 0) {
+        SetColors(colorWhite, colorBlack);
+        WriteCh(dropX, dropY + 1 + j, 43);                // '+'
+        var t: int64 := dropX + 1;
+        while (t < dropX + dropW - 1) {
+          WriteCh(t, dropY + 1 + j, 45);                  // '-'
+          t += 1;
+        }
+        WriteCh(dropX + dropW - 1, dropY + 1 + j, 43);    // '+'
+        j += 1;
+        continue;
+      }
+
       // Hervorhebung wenn ausgewählt
       if (j == mb.activeItem) {
         SetColors(colorBlack, colorCyan);
@@ -487,9 +611,9 @@ pub fn MenuBarDraw(mb: TMenuBar): TMenuBar {
           SetColors(colorLightGray, colorBlack);
         }
       }
-      
+
       WriteStr(dropX + 1, dropY + 1 + j, mi.name);   // #2746
-      
+
       j += 1;
     }
   }
@@ -546,7 +670,9 @@ pub fn MenuBarHandleKey(mb: TMenuBar, key: int64): int64 {
     var m: TMenu := MenuBarGetMenu(mb, mb.activeMenu);
     if (mb.activeItem >= 0 && mb.activeItem < m.items) {
       var mi: TMenuItem := MenuGetItem(m, mb.activeItem);
-      if (mi.disabled == 0 && mi.command > 0) {
+      // #2762: ein Trenner traegt kein Kommando; die Auswahl kommt seit
+      // MenuWaehlbar nie auf ihm zu stehen, die Pruefung bleibt als Zusage.
+      if (mi.trenner == 0 && mi.disabled == 0 && mi.command > 0) {
         var cmd: int64 := mi.command;
         MenuBarCloseMenu(mb);
         return cmd;

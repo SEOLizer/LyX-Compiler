@@ -156,9 +156,12 @@ PY
   # nach dem Abbruch kosten nichts, vor dem Abbruch je ein ganzes Bild.
   printf '\033[21~\033[B\033[B\r' > "$T/ende.keys"
   i=0; while [ $i -lt 20 ]; do printf '\033[19~' >> "$T/ende.keys"; i=$((i+1)); done
-  # Dieselbe Tastenfolge, aber Enter auf dem Trenner (ein Schritt weniger):
-  # die Anwendung laeuft weiter, die zwanzig F5 zeichnen zwanzig Bilder.
-  printf '\033[21~\033[B\r' > "$T/weiter.keys"
+  # Dieselbe Folge ohne die Auswahl: nur das Menue oeffnen. Die Anwendung
+  # laeuft weiter, die zwanzig F5 zeichnen zwanzig Bilder.
+  # #2762: hier stand 'F10, Ab, Enter' -- also Enter auf dem TRENNER, der
+  # damals ein waehlbarer Eintrag war und 0 zurueckgab. Seit der Trenner
+  # uebersprungen wird, trifft dieselbe Folge 'Beenden'.
+  printf '\033[21~' > "$T/weiter.keys"
   i=0; while [ $i -lt 20 ]; do printf '\033[19~' >> "$T/weiter.keys"; i=$((i+1)); done
   ( ulimit -v 2000000; timeout 20 "$T/hwinfo" < "$T/ende.keys" ) > "$T/ende.raw" 2>&1
   ( ulimit -v 2000000; timeout 20 "$T/hwinfo" < "$T/weiter.keys" ) > "$T/weiter.raw" 2>&1

@@ -995,6 +995,26 @@ fn MenuBarDraw(mb: TMenuBar): TMenuBar
 fn MenuBarHandleKey(mb: TMenuBar, key: int64): int64  // Gibt Kommando zurück
 ```
 
+### Trenner, Titelbreiten und Dropdownlage
+
+- `MenuAddSeparator` legt einen **Trenner** an, keinen Eintrag mit dem Namen
+  `"-"` (#2762). Er wird als Linie ueber die ganze Dropdownbreite gezeichnet,
+  die Auswahl ueberspringt ihn (auch mehrere hintereinander), und `Enter`
+  erreicht ihn nie. Ein Menue aus lauter Trennern waehlt nichts aus
+  (`activeItem == -1`) statt zu haengen.
+- Die Titel stehen **nach ihrer Laenge** nebeneinander, nicht in festen
+  Abstaenden (#2764): `StrLen(title) + 2`. Dieselbe Rechnung liefert die
+  Startspalte, unter der das Dropdown aufgeht.
+- Die Dropdownbreite kommt aus dem **laengsten Eintrag** (Mindestbreite 12),
+  begrenzt auf die Bildschirmbreite; laeuft es rechts hinaus, rutscht es nach
+  links.
+- `ESC` bei offenem Dropdown **schliesst das Menue** und beendet nicht die
+  Anwendung (#2763): `AppRun` verteilt die Taste erst an die Menueleiste und
+  die Kinder und prueft den Abbruch danach. `Ctrl-C` bricht weiter in jeder
+  Lage ab (#2738). `AppRun` bedient die Menueleiste selbst -- sie ist kein
+  Kind der Anwendungsgruppe -- und ruft `HandleEvent` mit dem **Kommando** des
+  gewaehlten Eintrags.
+
 ---
 
 ## 32. TTextDevice - Text-Gerät
@@ -1059,7 +1079,12 @@ Fehlt ein Messwert, zeigt das Beispiel den Status (`CpuStatusName`) statt einer
 erfundenen Zahl — `CpuWert` gibt einen fehlenden Wert nicht heraus.
 
 Bedienung: `F10` Menue, Pfeiltasten, `Enter`; `F5` zeichnet mit frischen
-Werten; `F1` Info; `ESC` beendet.
+Werten; `F1` Info; `ESC` schliesst ein offenes Menue und beendet sonst
+(#2763); `Ctrl-C` beendet immer.
+
+Eigene Kommandonummern liegen im Beispiel bei 1000 und darueber: `HandleEvent`
+bekommt Kommandos und Tastencodes durch denselben Kanal, bei 100 waere jedes
+getippte `d` eine Aktualisierung gewesen.
 
 ```
  Datei   Hilfe
@@ -1086,7 +1111,8 @@ Werten; `F1` Info; `ESC` beendet.
   F10 Menue  F5 Neu        F1 Info                  ESC Ende
 ```
 
-Gedeckt von `tests/lyxvision_fensterzeichnen_2758_2759_test.sh`.
+Gedeckt von `tests/lyxvision_fensterzeichnen_2758_2759_test.sh` und
+`tests/lyxvision_menue_2762_2763_2764_test.sh`.
 
 ---
 
