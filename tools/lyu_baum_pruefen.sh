@@ -112,4 +112,109 @@ if stale:
     sys.exit(1)
 PYEOF
 
-[ "$fehlt" -eq 0 ] && [ "$ueberholt" -eq 0 ]
+# ── #2765/#2766: den Baum BENUTZEN, nicht nur zaehlen.
+#
+# Bis hierher zaehlt dieses Skript Dateien und prueft, dass jede Unit ihre
+# exportierten NAMEN traegt. Beides war fuer zwei kaputte Baeume gruen:
+#
+#   * #2765: der win64-Baum meldete "513 .lyu, 0 ohne Erklaerung" und war
+#     nicht konsumierbar -- schon `import std.io;` scheiterte am
+#     StringBuilder-Layout (Datei 24/0 gegen Ziel 32/1).
+#   * #2766: der x86_64-Baum meldete "511 Units tragen jeden exportierten
+#     Namen", und gegen ihn liess sich keine LyxVision-Anwendung bauen: die
+#     Methoden von TApplication hatten im Erzeugnis keinen Rumpf. Der NAME war
+#     da, der Code dahinter nicht.
+#
+# Die Aussage "der Baum ist in Ordnung" kann nur eine Uebersetzung GEGEN den
+# Baum tragen. Zwei Stufen, weil die beiden Faelle verschieden auffallen:
+#
+#   Stufe 1 (jeder Baum): uebersetzen. Faengt #2765.
+#   Stufe 2 (nur x86_64): AUSFUEHREN. #2766 uebersetzte fehlerfrei und brach
+#           erst zur Laufzeit ab -- eine Uebersetzung allein haette ihn nicht
+#           gefunden. Ausfuehren geht nur auf dem eigenen Ziel.
+#
+# Das Ziel kommt als $2 vom Makefile (`--target=...`), das die Zuordnung
+# Baum->Ziel schon hat; ohne $2 wird diese Pruefung uebersprungen, damit ein
+# Aufruf von Hand weiter funktioniert.
+ZIEL="${2-}"
+BENUTZT_OK=1
+if [ -z "$ZIEL" ] && [ "$ARCH" != "x86_64" ]; then
+  echo "$ARCH: HINWEIS kein Ziel uebergeben -- Benutzungspruefung uebersprungen"
+else
+  # Ueber LYXC austauschbar, damit die Gegenprobe moeglich ist: mit dem
+  # Compiler VOR dem Fix muss diese Pruefung rot werden, sonst messe ich nicht,
+  # was ich zu messen glaube.
+  LYXC_BIN="${LYXC:-$ROOT/lyxc}"
+  if [ ! -x "$LYXC_BIN" ]; then
+    echo "$ARCH: FEHLER $LYXC_BIN fehlt -- die Benutzungspruefung braucht den Compiler"
+    BENUTZT_OK=0
+  else
+    BT="$(mktemp -d)"
+    # GEBAUT WIRD IM TEMP-VERZEICHNIS: der Import-Resolver bevorzugt .lyx aus
+    # dem CWD vor .lyu aus --std-path. Im Repo gebaut wuerde die Pruefung die
+    # QUELLEN nehmen und waere wertlos -- auf genau diesen Fehler bin ich beim
+    # Messen von #2765 zweimal gelaufen.
+    cat > "$BT/nutz.lyx" <<'LYXEOF'
+import std.io;
+import std.text;
+fn main(): int64 {
+  var s: pchar := "Baum"c;
+  Print("NUTZ "); PrintInt(StrLen(s)); PrintLn("");
+  return 0;
+}
+LYXEOF
+    # #1294: auch hier mit Deckel. Eine Uebersetzung, die nicht zurueckkehrt
+    # oder unbegrenzt alloziert, trifft sonst die ganze Maschine -- und dieser
+    # Pruefer laeuft im Paketbau, nicht nur im Test.
+    if ( ulimit -v "${LYXC_VM_KB:-4194304}"; cd "$BT" && timeout 300 "$LYXC_BIN" --std-path="$BAUM" $ZIEL nutz.lyx -o nutz.bin ) \
+         > "$BT/nutz.log" 2>&1; then
+      echo "$ARCH: Benutzung -- eine Uebersetzung gegen den Baum gelingt"
+    else
+      echo "$ARCH: FEHLER eine Uebersetzung GEGEN den Baum scheitert (#2765):"
+      sed -n '1,4p' "$BT/nutz.log" | sed 's/^/    /'
+      echo "    Der Baum ist vollstaendig und trotzdem unbrauchbar. Gebaut wurde"
+      echo "    in $BT, also OHNE std/ im CWD -- es sind die .lyu, nicht die Quellen."
+      BENUTZT_OK=0
+    fi
+
+    # Stufe 2: ausfuehren. Nur auf dem eigenen Ziel moeglich.
+    if [ "$ARCH" = "x86_64" ] && [ "$BENUTZT_OK" = "1" ]; then
+      # Eine Klasse mit virtuellen Methoden, im WIRT mit `new` gebaut -- genau
+      # die Form aus #2766. Objekte, die eine Fabrikfunktion der Unit selbst
+      # erzeugt, tragen die VMT des eingebundenen Abbilds und liefen auch mit
+      # dem Defekt richtig; nur `new` im Wirt faellt auf.
+      cat > "$BT/lauf.lyx" <<'LYXEOF'
+import std.lyxvision.tapplication;
+import std.io;
+fn main(): int64 {
+  var a: TApplication := new TApplication();
+  AppInit(a);
+  AppDone(a);
+  PrintLn("LAUF ok");
+  return 0;
+}
+LYXEOF
+      if ( ulimit -v "${LYXC_VM_KB:-4194304}"; cd "$BT" && timeout 300 "$LYXC_BIN" --std-path="$BAUM" lauf.lyx -o lauf.bin ) \
+           > "$BT/lauf.log" 2>&1; then
+        ( ulimit -v 2000000; cd "$BT" && timeout 60 ./lauf.bin ) > "$BT/lauf.out" 2>&1
+        rc=$?
+        if [ "$rc" -eq 0 ] && grep -q "LAUF ok" "$BT/lauf.out"; then
+          echo "$ARCH: Benutzung -- ein Programm aus dem Baum LAEUFT"
+        else
+          echo "$ARCH: FEHLER ein Programm aus dem Baum uebersetzt, laeuft aber nicht (rc=$rc, #2766):"
+          sed 's/\x1b\[[0-9;?]*[A-Za-z]//g' "$BT/lauf.out" | tr -d '\r\000' \
+            | grep -E 'lyxc:|Methode' | sed 's/^/    /' | head -3
+          echo "    Die Namen stehen in der .lyu, der Code dahinter fehlt."
+          BENUTZT_OK=0
+        fi
+      else
+        echo "$ARCH: FEHLER die Laufprobe uebersetzt nicht:"
+        sed -n '1,3p' "$BT/lauf.log" | sed 's/^/    /'
+        BENUTZT_OK=0
+      fi
+    fi
+    rm -rf "$BT"
+  fi
+fi
+
+[ "$fehlt" -eq 0 ] && [ "$ueberholt" -eq 0 ] && [ "$BENUTZT_OK" -eq 1 ]
