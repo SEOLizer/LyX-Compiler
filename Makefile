@@ -21,7 +21,7 @@ LYXC_LICENSE_REQUIRED ?= 0
 UNITS_SRC := $(shell find std  -name "*.lyx" | sort)
 DATA_SRC  := $(shell find data -name "*.lyx" | sort)
 
-VERSION   := 1.2.56B
+VERSION   := 1.2.56C
 VERSION_DATE := 2026-12-03
 DEB_NAME  := lyxc-$(VERSION).deb
 PKG_DIR   := lyx-compiler
@@ -1404,6 +1404,7 @@ test: lyxc
 	@echo "OK"
 	@echo "--- Funktions- und Methodenzeiger (9 Suiten) ---"
 	@bash tests/arity_check_test.sh
+	@bash tests/methoden_stelligkeit_2673_test.sh
 	@bash tests/asm_block_test.sh
 	@bash tests/elf_reloc_test.sh
 	@bash tests/fnptr_field_test.sh
