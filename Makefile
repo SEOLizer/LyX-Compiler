@@ -21,8 +21,8 @@ LYXC_LICENSE_REQUIRED ?= 0
 UNITS_SRC := $(shell find std  -name "*.lyx" | sort)
 DATA_SRC  := $(shell find data -name "*.lyx" | sort)
 
-VERSION   := 1.2.55K
-VERSION_DATE := 2026-12-02
+VERSION   := 1.2.56A
+VERSION_DATE := 2026-12-03
 DEB_NAME  := lyxc-$(VERSION).deb
 PKG_DIR   := lyx-compiler
 # #2499: Die Vorkompilate liegen je Architektur. Sobald eine .lyu Maschinencode
@@ -934,6 +934,7 @@ test: lyxc
 	@bash tests/paket_bau_2499_test.sh
 	@echo "--- #2696: Paketpruefung sieht alten Vorkompilatinhalt ---"
 	@bash tests/paket_lyu_inhalt_2696_test.sh
+	@bash tests/lyu_vmt_objcode_2766_test.sh
 	@echo "--- die Unit-Herkunft steht je Backend in der Tabelle (#2472) ---"
 	@bash tests/dist_units_ziel_2472_test.sh
 	@echo "--- der Fehlerwortschatz ist Teil der Schnittstelle (#2509, #2515) ---"
