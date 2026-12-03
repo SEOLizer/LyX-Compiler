@@ -138,6 +138,21 @@ EINZELN übersetzen und das Bit am Erzeugnis lesen, statt der Tabelle zu glauben
   (`[1-9][0-9]* FAIL`), sonst meldet jede „0 FAIL"-Zeile.
 - **Während eines Laufs NICHT bauen.** `make bootstrap` tauscht `./lyxc` mitten
   in der Messung aus; genau so ist einmal ein ganzer Nachweis wertlos geworden.
+- **`make test` fährt seit 1.2.56C parallel** (`tests/run_parallel.sh`, zwei
+  eingecheckte Listen) und **bricht nicht mehr beim ersten roten Test ab** — die
+  vollständige FAIL-Liste steht am Ende, je Test ein Protokoll unter
+  `build/test-logs/`. Stellschrauben: `TEST_JOBS`, `TEST_FILTER`,
+  `TEST_FAILFAST=1` für das alte Verhalten. Für den Arbeitszyklus
+  `make test-schnell FILTER=<bereich>`; der **Nachweis vor dem PR bleibt der
+  vollständige Lauf**. Wer einen Test hinzufügt, trägt ihn in
+  `tests/liste-parallel.txt` ein — oder, mit Grund, in `tests/liste-seriell.txt`
+  (Zeiturteil, Selbstbau, fester Port). `tests/test_coverage_test.sh` wacht.
+- **Die Rangliste steht in `build/testzeiten.tsv`**, nicht im Bauchgefühl:
+  `make test TESTRUNNER="bash tools/testzeit.sh"` protokolliert ms und rc je
+  Test (mit `TESTZEIT_WEITER=1` läuft der Messlauf über rote Tests hinweg).
+  Eine `sleep`- oder `timeout`-Summe aus `grep` ist eine **Obergrenze über alle
+  Zweige**, keine Laufzeit: `tls12_interop` trägt 89 s `sleep` im Text und
+  braucht 2,1 s.
 - **Codegen-Änderung heißt Seed neu verankern.** `make singularity` (S3 == S4)
   wird sonst rot: S3 trägt die Bytes des alten Seeds. Fixpunkt nach
   `src/lyxc_bootstrap` kopieren, `make singularity` muss SINGULAR melden.

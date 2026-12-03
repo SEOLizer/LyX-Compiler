@@ -28,6 +28,13 @@
 #      und dieser Runner hängt an einem Make-Ziel. Beides wird hier geprüft:
 #      ein Runner, der aus dem Makefile verschwindet, macht sein Verzeichnis
 #      wieder unzugeordnet — sonst wäre genau die Lücke zurück, die #1112 war.
+#   5. Sie steht in einer der Läuferlisten `tests/liste-*.txt`, und
+#      `tests/run_parallel.sh` hängt an einem Make-Ziel. Seit 1.2.56C steht das
+#      Ziel `test` nicht mehr als 1328-zeiliges Rezept im Makefile, sondern als
+#      zwei eingecheckte Listen — die 668 Testnamen sind damit aus dem Makefile
+#      verschwunden, ohne dass ein Test aufgehört hätte zu laufen. Geprüft wird
+#      hier dasselbe wie bei Aussage 4: fällt der Läufer aus dem Makefile, sind
+#      alle 668 wieder unzugeordnet.
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
@@ -176,7 +183,40 @@ semarti/attr|tests/semarti_attribut_test.sh
 record_2421|tests/record_2421_test.sh"
 
 covered_dirs=""
+# Aussage 5: die Laeuferlisten zaehlen nur, solange ihr Laeufer gefahren wird.
+# Ohne diese Pruefung waere die Lagerung in einer Liste ein Freibrief: 668 Tests
+# gaelten als zugeordnet, auch wenn das Ziel `test` sie nicht mehr aufruft.
+LISTEN_RUNNER="tests/run_parallel.sh"
+listen_ok=0
+if [ -f "$ROOT/$LISTEN_RUNNER" ] && grep -q "$LISTEN_RUNNER" "$ROOT/Makefile"; then
+  listen_ok=1
+fi
+
+# Der Heuhaufen, in dem "wird beim Namen genannt" gesucht wird: das Makefile
+# und -- solange der Laeufer am Ziel haengt -- jedes Skript, das in einer
+# Laeuferliste steht. Grund: die 26 Pruefungen, die bis 1.2.56C als
+# `./lyxc tests/X.lyx -o /tmp/...` IM REZEPT standen, stehen jetzt in
+# tests/inline_pruefungen_test.sh. Ihre .lyx-Quellen laufen also weiter, nur
+# nennt sie nicht mehr das Makefile, sondern ein Skript, das selbst zugeordnet
+# ist. Dasselbe gilt fuer die Verzeichnis-Runner aus DIR_RUNNERS.
+HEUHAUFEN="$(mktemp "${TMPDIR:-/tmp}/abdeckung-XXXXXX")"
+trap 'rm -f "$HEUHAUFEN"' EXIT
+cat "$ROOT/Makefile" > "$HEUHAUFEN"
+if [ "$listen_ok" -eq 1 ]; then
+  cat "$ROOT"/tests/liste-*.txt >> "$HEUHAUFEN"
+  while IFS= read -r eintrag; do
+    case "$eintrag" in ''|\#*) continue ;; esac
+    skript="${eintrag%%	*}"; skript="${skript%% *}"
+    [ -f "$ROOT/$skript" ] && cat "$ROOT/$skript" >> "$HEUHAUFEN"
+  done < <(cat "$ROOT"/tests/liste-*.txt)
+fi
+
 runner_problems=""
+if [ "$listen_ok" -eq 0 ]; then
+  runner_problems="$runner_problems
+    $LISTEN_RUNNER haengt an keinem Make-Ziel (oder fehlt) — die Tests aus
+    tests/liste-*.txt laufen damit nirgends"
+fi
 while IFS='|' read -r dir runner; do
   [ -z "$dir" ] && continue
   if [ ! -f "$ROOT/$runner" ]; then
@@ -189,9 +229,10 @@ while IFS='|' read -r dir runner; do
     $runner nennt tests/$dir nicht mehr — laeuft er das Verzeichnis noch ab?"
     continue
   fi
-  if ! grep -q "$runner" "$ROOT/Makefile"; then
+  if ! grep -q "$runner" "$HEUHAUFEN"; then
     runner_problems="$runner_problems
-    $runner haengt an keinem Make-Ziel — tests/$dir/ laeuft damit nirgends"
+    $runner haengt an keinem Make-Ziel und steht in keiner gefahrenen Liste —
+    tests/$dir/ laeuft damit nirgends"
     continue
   fi
   covered_dirs="$covered_dirs $dir"
@@ -243,11 +284,16 @@ while IFS= read -r f; do
   is_known_red "tests/$rel" && continue
 
   b="$(basename "$rel")"
-  grep -q "$b" "$ROOT/Makefile" && continue
+  grep -q "$b" "$HEUHAUFEN" && continue
   # Suite-Listen: Pfad relativ zu tests/ ohne Endung, am Zeilenanfang,
   # evtl. mit Optionen oder Kommentar dahinter.
   stem="${rel%.*}"
   grep -qE "^$stem([[:space:]]|$)" "$ROOT"/tests/suite-*.txt 2>/dev/null && continue
+  # Laeuferlisten: voller Pfad ab tests/, am Zeilenanfang, dahinter ein
+  # Tabulator mit Beschriftung bzw. Grund oder das Zeilenende.
+  if [ "$listen_ok" -eq 1 ]; then
+    grep -qE "^tests/$rel([[:space:]]|$)" "$ROOT"/tests/liste-*.txt 2>/dev/null && continue
+  fi
 
   missing="$missing $rel"
 done <<EOF
