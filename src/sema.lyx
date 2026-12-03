@@ -5753,6 +5753,14 @@ pub type Sema = class {
           if (rsi >= 0 && self.SymKind(rsi) == SYM_VAR) {
             self._checkInstanceMethodArity(ni, rsi);
           }
+          // #2673: `self.M(...)`. Der Empfaenger ist weder Variable noch
+          // Parameter, also griff die Pruefung darueber nicht -- die
+          // Aufzaehlung der Empfaengerformen war unvollstaendig. Gemessen bei
+          // 1.2.56A: `self.drei(1, 2)` auf drei Parametern uebersetzte still
+          // und gab 4194611, eine Codeadresse aus dem Register.
+          if (self._strNEq(rnm, rnl, "self"c, 4) != 0) {
+            self._checkSelfMethodArity(ni);
+          }
         }
         self._checkExpr(recv);
         var arg: int64 := self.sn_c1(ni);
@@ -8245,7 +8253,11 @@ pub type Sema = class {
   fn _resolveGenericCall(fnName: pchar, fnLen: int64, typeArgsNi: int64) {
     // WP-2.1: recursion guard — prevents infinite instantiation loops
     if (self.instDepth > 8) {
-      self._error("recursive generic instantiation detected"c);
+      // #2673: Hier stand `self._error("..."c)` mit EINEM Argument -- _error
+      // nimmt (msg, line), die Zeilennummer kam also aus dem Register. Von der
+      // neuen Stelligkeitspruefung gefunden, beim Selbstbau des Compilers.
+      // _errorNode holt die Zeile aus dem Knoten, wie jede andere Meldung.
+      self._errorNode("recursive generic instantiation detected"c, typeArgsNi);
       return;
     }
     self.instDepth += 1;
@@ -8866,6 +8878,62 @@ pub type Sema = class {
     self.errorCount += 1;
   }
 
+  // #2673: Die Stelligkeitsrechnung gegen eine Klassendeklaration, EINMAL.
+  //
+  // Sie stand bis 1.2.56A nur in _checkInstanceMethodArity und war damit an
+  // eine einzige Empfaengerform gebunden: einen Bezeichner, dessen Symbol eine
+  // Variable oder ein Parameter ist. Gemessen fiel damit `self.M(...)` durch,
+  // und der fehlende Wert kam aus dem Register (im Repro des Issues eine
+  // Codeadresse, 4194611). Herausgezogen, damit eine weitere Empfaengerform
+  // ein weiterer AUFRUFER ist und keine zweite Rechnung -- genau der Fehler,
+  // der in diesem Compiler schon dreimal auseinandergelaufen ist (#1787,
+  // #1806, #1812).
+  //
+  // Rueckgabe: 1 = Methode gefunden und geurteilt, 0 = nicht gefunden.
+  fn _methodArityGegenKlasse(callNi: int64, cDecl: int64, mname: pchar, mlen: int64, ac: int64): int64 {
+    if (cDecl < 0) { return 0; }
+    if (self.sn_kind(cDecl) != SNK_TYPE_DECL) { return 0; }
+    var mth: int64 := self.sn_c1(cDecl);
+    while (mth >= 0) {
+      if (self.sn_kind(mth) == SNK_FUNC_DECL
+          && self._strNEq(self.sn_sVal(mth), self.sn_sLen(mth), mname, mlen)) {
+        if (((self.sn_iVal(mth) >> 24) & 1) != 0) { return 1; }   // variadisch
+        var pc: int64 := 0;
+        var pcMin: int64 := 0;
+        var sawDefault: int64 := 0;
+        var pp: int64 := self.sn_c0(mth);
+        while (pp >= 0) {
+          pc := pc + 1;
+          if (self.sn_c1(pp) >= 0) { sawDefault := 1; }
+          else { if (sawDefault == 0) { pcMin := pcMin + 1; } else { pcMin := pc; } }
+          pp := self.sn_next(pp);
+        }
+        if (ac < pcMin || ac > pc) {
+          self._errorNodeName("falsche Argument-Anzahl im Methodenaufruf von", callNi, mname, mlen);
+        }
+        return 1;
+      }
+      mth := self.sn_next(mth);
+    }
+    return 0;
+  }
+
+  // #2673: Stelligkeit eines Aufrufs ueber `self`. Der Empfaenger ist weder
+  // Variable noch Parameter, deshalb griff _checkInstanceMethodArity hier
+  // nicht. Die Klasse steht in curClassNi; welche Fassung gilt, weiss
+  // _methodOwnerNi, das die Erbkette laeuft -- gefragt werden muss es nur.
+  fn _checkSelfMethodArity(callNi: int64): void {
+    if (self.curClassNi < 0) { return; }
+    var mname: pchar := self.sn_sVal(callNi);
+    var mlen:  int64 := self.sn_sLen(callNi);
+    var ac: int64 := 0;
+    var aa: int64 := self.sn_c1(callNi);
+    while (aa >= 0) { ac := ac + 1; aa := self.sn_next(aa); }
+    var owner: int64 := self._methodOwnerNi(self.curClassNi, mname, mlen);
+    if (owner < 0) { owner := self.curClassNi; }
+    self._methodArityGegenKlasse(callNi, owner, mname, mlen, ac);
+  }
+
   fn _checkInstanceMethodArity(callNi: int64, recvSi: int64): void {
     var vDecl: int64 := self.SymNodeIdx(recvSi);
     if (vDecl < 0) { return; }
@@ -8885,31 +8953,10 @@ pub type Sema = class {
     // vor und ist die genauere Auskunft (Vorgabewerte, variadisch).
     var tsi: int64 := self.Lookup(self.sn_sVal(tNode), self.sn_sLen(tNode));
     if (tsi >= 0) {
+      // #2673: dieselbe Rechnung wie _checkSelfMethodArity -- die beiden
+      // muessen uebereinstimmen, deshalb steht sie nur einmal da.
       var cDecl: int64 := self.SymNodeIdx(tsi);
-      if (cDecl >= 0 && self.sn_kind(cDecl) == SNK_TYPE_DECL) {
-        var mth: int64 := self.sn_c1(cDecl);
-        while (mth >= 0) {
-          if (self.sn_kind(mth) == SNK_FUNC_DECL
-              && self._strNEq(self.sn_sVal(mth), self.sn_sLen(mth), mname, mlen)) {
-            if (((self.sn_iVal(mth) >> 24) & 1) != 0) { return; }   // variadisch
-            var pc: int64 := 0;
-            var pcMin: int64 := 0;
-            var sawDefault: int64 := 0;
-            var pp: int64 := self.sn_c0(mth);
-            while (pp >= 0) {
-              pc := pc + 1;
-              if (self.sn_c1(pp) >= 0) { sawDefault := 1; }
-              else { if (sawDefault == 0) { pcMin := pcMin + 1; } else { pcMin := pc; } }
-              pp := self.sn_next(pp);
-            }
-            if (ac < pcMin || ac > pc) {
-              self._errorNodeName("falsche Argument-Anzahl im Methodenaufruf von", callNi, mname, mlen);
-            }
-            return;
-          }
-          mth := self.sn_next(mth);
-        }
-      }
+      if (self._methodArityGegenKlasse(callNi, cDecl, mname, mlen, ac) != 0) { return; }
     }
 
     // #2429: kein Methodeneintrag gefunden — steht statt dessen ein FELD
