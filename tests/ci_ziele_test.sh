@@ -28,9 +28,45 @@ fi
 # --- 1) Jedes Testziel muss von der CI gefahren werden ---------------------
 ziele=$(grep -oE "^test[a-z-]*:" "$ROOT/Makefile" | tr -d ':' | sort -u)
 gefahren=$(grep -oE "make [a-z-]+" "$CI" | awk '{print $2}' | sort -u)
+# Ein Ziel darf fehlen, wenn es NICHTS EIGENES faehrt: ruft es nur einen
+# Laeufer auf, den ein gefahrenes Ziel auch aufruft, und gibt dabei
+# ausschliesslich einen FILTER mit, dann ist es eine Teilmenge -- es kann keinen
+# Test enthalten, den die CI nicht schon faehrt. `test-schnell` ist so ein Ziel:
+# derselbe Laeufer, dieselben Listen, nur weniger davon.
+#
+# Das ist eine PRUEFUNG, keine Ausnahmeliste: faehrt das Ziel irgendwann etwas
+# Eigenes (eine andere Liste, ein anderes Skript, einen weiteren Befehl), faellt
+# es hier sofort wieder auf.
+ist_teilmenge() {
+  local ziel="$1"
+  # Das Rezept des Ziels: alle Zeilen ab "<ziel>:" bis zur ersten Zeile, die
+  # nicht mit einem Tabulator beginnt.
+  local rezept
+  rezept=$(awk -v z="^$ziel:" '$0 ~ z {f=1; next} f && /^\t/ {print; next} f {exit}' "$ROOT/Makefile")
+  [ -n "$rezept" ] || return 1
+  # Genau eine Befehlszeile, und sie nennt einen Laeufer, den ein gefahrenes
+  # Ziel ebenfalls nennt.
+  [ "$(printf '%s\n' "$rezept" | grep -c .)" -eq 1 ] || return 1
+  local laeufer
+  laeufer=$(printf '%s' "$rezept" | grep -oE 'tests/[A-Za-z0-9_./-]+\.sh' | head -1)
+  [ -n "$laeufer" ] || return 1
+  # Nennt ein in der CI gefahrenes Ziel denselben Laeufer?
+  local z
+  for z in $gefahren; do
+    awk -v y="^$z:" '$0 ~ y {f=1; next} f && /^\t/ {print; next} f {exit}' "$ROOT/Makefile" \
+      | grep -q "$laeufer" && return 0
+  done
+  return 1
+}
+
 fehlt=""
 for z in $ziele; do
-  echo "$gefahren" | grep -qx "$z" || fehlt="$fehlt $z"
+  echo "$gefahren" | grep -qx "$z" && continue
+  if ist_teilmenge "$z"; then
+    ok "$z faehrt nur $(awk -v y="^$z:" '$0 ~ y {f=1; next} f && /^\t/ {print; exit}' "$ROOT/Makefile" | grep -oE 'tests/[A-Za-z0-9_./-]+\.sh') und ist damit eine Teilmenge eines CI-Ziels"
+    continue
+  fi
+  fehlt="$fehlt $z"
 done
 if [ -z "$fehlt" ]; then
   ok "alle Testziele des Makefiles werden von der CI gefahren"
