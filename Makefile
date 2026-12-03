@@ -935,6 +935,7 @@ test: lyxc
 	@bash tests/paket_bau_2499_test.sh
 	@echo "--- #2696: Paketpruefung sieht alten Vorkompilatinhalt ---"
 	@bash tests/paket_lyu_inhalt_2696_test.sh
+	@bash tests/lyu_baum_benutzung_2765_test.sh
 	@bash tests/lyu_vmt_objcode_2766_test.sh
 	@echo "--- die Unit-Herkunft steht je Backend in der Tabelle (#2472) ---"
 	@bash tests/dist_units_ziel_2472_test.sh
@@ -1646,7 +1647,7 @@ units-baeume: lyxc
 	  echo "== Unit-Baum $$a ($${z:-Standardziel}) =="; \
 	  $(MAKE) --no-print-directory -k LYU_ARCH=$$a LYU_TARGET="$$z" precompile-units \
 	    > .lyu_bau_$$a.log 2>&1 || true; \
-	  if ! bash tools/lyu_baum_pruefen.sh $$a; then \
+	  if ! bash tools/lyu_baum_pruefen.sh $$a "$$z"; then \
 	    echo "  Der Bau des Baums steht in .lyu_bau_$$a.log -- dort steht der"; \
 	    echo "  GRUND, warum eine Unit fehlt oder alt ist. #2696: bis dahin ging"; \
 	    echo "  die Ausgabe nach /dev/null, und die Pruefung zaehlte nur Dateien."; \
