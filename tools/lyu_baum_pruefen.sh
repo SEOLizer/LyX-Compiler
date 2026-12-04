@@ -177,6 +177,43 @@ LYXEOF
       BENUTZT_OK=0
     fi
 
+    # Stufe 1b: #2765 -- ein METHODENaufruf aus dem Baum. Nur fuer die Baeume,
+    # deren Code der x86-Codegen erzeugt (x86_64, x86_64_win, macosx64): dort
+    # traegt die .lyu ein ELF-Objektabbild, und ohne das scheitert jeder
+    # Methodenaufruf an "stammt aus einer .lyu ohne Objektcode" -- waehrend
+    # Stufe 1 oben gruen bleibt, weil sie nur Builtins benutzt. Genau diese
+    # Luecke hatte der win64-Baum: `import std.io;` ging, `sb.Init(64)` nicht.
+    #
+    # Fuer die IR-Ziele (lyxos, arm64, riscv64) ist der Weg ein anderer -- dort
+    # traegt die .lyu einen IR-Abschnitt und kein ELF. Ob ein Methodenaufruf
+    # daraus traegt, ist NICHT gemessen, deshalb wird es hier auch nicht
+    # behauptet: die Pruefung gilt nur fuer die drei x86-Baeume.
+    case "$ARCH" in
+      x86_64|x86_64_win|macosx64)
+        cat > "$BT/meth.lyx" <<'LYXEOF'
+import std.io;
+import std.string;
+fn main(): int64 {
+  var sb: StringBuilder := new StringBuilder();
+  sb.Init(64);
+  sb.Append("ab"c);
+  Print("L "); PrintInt(sb.Length()); PrintLn("");
+  return 0;
+}
+LYXEOF
+        if ( ulimit -v "${LYXC_VM_KB:-4194304}"; cd "$BT" && timeout 300 "$LYXC_BIN" --std-path="$BAUM" $ZIEL meth.lyx -o meth.bin ) \
+             > "$BT/meth.log" 2>&1; then
+          echo "$ARCH: Benutzung -- ein Methodenaufruf aus dem Baum uebersetzt"
+        else
+          echo "$ARCH: FEHLER ein Methodenaufruf gegen den Baum scheitert (#2765):"
+          sed -n '1,3p' "$BT/meth.log" | sed 's/^/    /'
+          echo "    Stufe 1 war gruen, weil sie nur Builtins benutzt. Fehlt das"
+          echo "    Objektabbild, traegt der Baum keine Rumpfe -- siehe #2766."
+          BENUTZT_OK=0
+        fi
+        ;;
+    esac
+
     # Stufe 2: ausfuehren. Nur auf dem eigenen Ziel moeglich.
     if [ "$ARCH" = "x86_64" ] && [ "$BENUTZT_OK" = "1" ]; then
       # Eine Klasse mit virtuellen Methoden, im WIRT mit `new` gebaut -- genau
