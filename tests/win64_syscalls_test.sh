@@ -59,27 +59,25 @@ pos = [i for i in range(len(d) - 1) if d[i] == 0x0F and d[i+1] == 0x05]
 # nachweislich in der Verschiebung eines unmittelbar davorstehenden Ruf- oder
 # Sprungbefehls liegen (E8/E9 rel32, 0F 8x rel32). Die Weite ist vier Byte
 # lang, `0F 05` kann darin an drei Stellen beginnen.
-def in_verschiebung(p):
-    # Steht `0F 05` als k-tes Byte der vier Byte langen Weite (k = 1..3), dann
-    # liegt das Opcode-Byte bei p-k: `E8`/`E9` beim Ruf- bzw. Sprungbefehl,
-    # `0F 8x` beim bedingten Sprung (dort ist p-k das zweite Opcode-Byte).
-    for k in (1, 2, 3):
-        a = p - k
-        if a >= 0 and d[a] in (0xE8, 0xE9):
-            return True
-        if a >= 1 and d[a-1] == 0x0F and 0x80 <= d[a] <= 0x8F:
-            return True
-    return False
+# #2682: `in_verschiebung` ist weg. Sie entschaerfte nur EINEN Sonderfall --
+# `0F 05` in der Weite eines Ruf- oder Sprungbefehls -- und liess alles andere
+# als Syscall durchgehen. Gemessen bei 1.2.56C: `var x: int64 := 0x050F;`
+# machte das win64-Ziel unbaubar, bei NULL `syscall` im PE.
+#
+# Gezaehlt wird jetzt nur die VOLLSTAENDIGE Folge, genauso wie
+# wxb_replaceSyscallNr sie verlangt und wie wxb_pruefeSyscalls sie seit #2682
+# verlangt. Die drei muessen denselben Begriff von "Syscall" haben: einen, den
+# der Ersetzer nicht sieht, kann niemand zuordnen.
 
 c = collections.Counter()
 for p in pos:
     nr = None
-    if p >= 10 and d[p-10] == 0x48 and d[p-9] == 0xB8:
-        nr = int.from_bytes(d[p-8:p], 'little')       # movabs rax, imm64
+    if p >= 10 and d[p-10] == 0x48 and d[p-9] == 0xB8 and d[p-4:p] == b'\x00\x00\x00\x00':
+        nr = int.from_bytes(d[p-8:p-4], 'little')     # movabs rax, imm64 (obere vier Byte 0)
     elif p >= 5 and d[p-5] == 0xB8:
         nr = int.from_bytes(d[p-4:p], 'little')       # mov eax, imm32
-    elif in_verschiebung(p):
-        continue                                      # kein Befehl, nur Bytes
+    else:
+        continue                                      # kein Befehl, nur Bytes (#2682)
     c[nr] += 1
 print("%d|%s" % (sum(c.values()), ",".join("%s:%d" % (k, v) for k, v in sorted(c.items(), key=lambda x: (x[0] is None, x[0])))))
 PY

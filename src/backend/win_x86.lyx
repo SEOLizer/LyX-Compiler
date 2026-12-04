@@ -1710,7 +1710,10 @@ pub type WinX86Backend = class {
     var nrBuf: int64 := alloc(64 * 16);
     var nrAnz: int64 := 0;
     var n: int64 := 0;
-    var ohneNr: int64 := 0;
+    // #2682: `ohneNr` ist weg. Es zaehlte Bytepaare, die KEIN Befehl sind, in
+    // dieselbe Zahl, die den Bau abweist. Was davon uebrig bleibt, steht in
+    // datenPaare und wird getrennt genannt.
+    var datenPaare: int64 := 0;
     var i: int64 := WIN_USER_OFF;
     while (i + 2 <= endOff) {
       if (peek8(self.code + i) == 0x0F && peek8(self.code + i + 1) == 0x05) {
@@ -1718,46 +1721,45 @@ pub type WinX86Backend = class {
         // Nummer rueckwaerts lesen: die zwei Formen, die der Codegen erzeugt --
         // `48 B8 imm64` (movabs rax) und `B8 imm32` (mov eax). Dieselben zwei
         // Formen kennen die Ersetzer darueber; eine dritte gibt es nicht.
+        //
+        // #2682: Verlangt wird die VOLLSTAENDIGE Folge, genauso wie
+        // wxb_replaceSyscallNr sie verlangt (dort: 48 B8 nr 00x7 0F 05 bzw.
+        // B8 nr 00 00 00 0F 05). Das ist das tragende Argument: einen Syscall,
+        // den der Ersetzer nicht sieht, kann auch dieser Zaehler nicht
+        // zuordnen -- die beiden muessen denselben Begriff von "Syscall" haben.
         var nr: int64 := 0 - 1;
         if (i >= WIN_USER_OFF + 10 && peek8(self.code + i - 10) == 0x48
-            && peek8(self.code + i - 9) == 0xB8) {
+            && peek8(self.code + i - 9) == 0xB8
+            && (peek32(self.code + i - 4) & 0xFFFFFFFF) == 0) {
           nr := peek32(self.code + i - 8) & 0xFFFFFFFF;
         } else if (i >= WIN_USER_OFF + 5 && peek8(self.code + i - 5) == 0xB8) {
           nr := peek32(self.code + i - 4) & 0xFFFFFFFF;
         }
         if (nr < 0) {
-          // #2324: `0F 05` im Bytestrom ist nicht zwingend ein BEFEHL -- es
-          // kann in der vier Byte langen Weite eines unmittelbar davor
-          // stehenden Ruf- oder Sprungbefehls liegen (E8/E9 rel32, 0F 8x
-          // rel32). Gesehen bei einer Verschiebung 0xFFFF050F. Ein solcher
-          // Treffer wandert mit dem Code-Layout und taucht auf, sobald sich
-          // irgendwo eine Laenge aendert.
+          // #2682: KEIN Befehl, sondern zwei Bytes, die wie einer aussehen.
           //
-          // DIESELBE PRUEFUNG steht in tests/win64_syscalls_test.sh
-          // (Funktion `in_verschiebung`) -- dort ist sie entstanden, hier ist
-          // sie nachgezogen, weil diese Stelle seit #2519 ABWEIST und ein
-          // Fehlalarm damit einen Bau grundlos bricht. Die beiden muessen
-          // uebereinstimmen.
-          var istWeite: int64 := 0;
-          var k: int64 := 1;
-          while (k <= 3) {
-            var a: int64 := i - k;
-            if (a >= WIN_USER_OFF) {
-              var ob: int64 := peek8(self.code + a) & 255;
-              if (ob == 0xE8 || ob == 0xE9) { istWeite := 1; }
-              if (a >= WIN_USER_OFF + 1) {
-                if ((peek8(self.code + a - 1) & 255) == 0x0F && ob >= 0x80 && ob <= 0x8F) {
-                  istWeite := 1;
-                }
-              }
-            }
-            k := k + 1;
-          }
-          if (istWeite != 0) {
-            n := n - 1;        // kein Befehl, also auch kein Syscall
-          } else {
-            ohneNr := ohneNr + 1;
-          }
+          // Hier wurde bis 1.2.56C mitgezaehlt ("ohne erkennbare Nummer"), und
+          // zwar in eine Zahl, die den Bau ABWEIST. Gemessen bei 1.2.56C:
+          // `var x: int64 := 0x050F;` macht das win64-Ziel unbaubar --
+          // "error: win64: 1 rohe Linux-Syscalls bleiben im PE stehen", kein
+          // Erzeugnis, waehrend dasselbe Programm ohne die Konstante 80.896
+          // Byte liefert. Im PE steht dabei NULL `syscall` (objdump).
+          //
+          // #2324 hatte nur den Sonderfall entschaerft, in dem die Bytes in
+          // der Weite eines Ruf- oder Sprungbefehls liegen (E8/E9, 0F 8x).
+          // Das trifft die Lage nicht: `0F 05` kann in JEDEM Unmittelbarwert,
+          // in jeder Verschiebung und in jeder Tabelle im Codebereich stehen.
+          // Ein Bytescan kann Befehlsgrenzen nicht entscheiden (#1370) -- also
+          // wird hier gar nicht mehr geraten, sondern nur die vollstaendige
+          // Folge als Syscall gewertet.
+          //
+          // Gezaehlt wird der Rest weiter, aber getrennt und ohne Abweisung.
+          // Genannt wird er nur NEBEN einem echten Fund: gibt es keinen
+          // Syscall, schweigt diese Stelle ganz (die Meldung beginnt erst bei
+          // n > 0). Eine Warnung auf jedem Bau, der irgendwo diese zwei Bytes
+          // als Daten traegt, waere Laerm ohne Befund.
+          n := n - 1;
+          datenPaare := datenPaare + 1;
         } else {
           var k: int64 := 0;
           var gefunden: int64 := 0;
@@ -1795,8 +1797,15 @@ pub type WinX86Backend = class {
       if (cnt > 1) { EPrintStr("x"c); EPrintInt(cnt); }
       m := m + 1;
     }
-    if (ohneNr > 0) { EPrintStr("  (dazu "c); EPrintInt(ohneNr); EPrintStr(" ohne erkennbare Nummer)"c); }
     EPrintStrLn(""c);
+    // #2682: Die Bytepaare, die KEINE Folge waren, stehen hier -- benannt,
+    // aber ohne Einfluss auf die Zahl oben und damit ohne Abweisung. Wer eine
+    // ueberraschend hohe Zahl sieht, hat damit einen Anfang; vorher waren sie
+    // Teil der Gesamtzahl und machten sie unbrauchbar.
+    if (datenPaare > 0) {
+      EPrintStr("  (dazu "c); EPrintInt(datenPaare);
+      EPrintStrLn(" Bytepaare 0F 05 ohne vorangehende Nummernladung -- als Daten gewertet, #2682)"c);
+    }
     EPrintStrLn("  Eine Win32-Entsprechung haben bisher: mmap, munmap, read,"c);
     EPrintStrLn("  write, open, close, lseek, exit_group."c);
     if (self.syscallsNurWarnen == 0) {
