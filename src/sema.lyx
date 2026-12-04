@@ -1243,6 +1243,41 @@ pub type Sema = class {
   // Sucht ein Feld in einer Struct-/Klassendeklaration und laeuft dabei die
   // Vererbungskette hoch (c2 = Elterntyp). 1 = gefunden bzw. nicht entscheidbar,
   // 0 = sicher nicht vorhanden. Iterativ statt rekursiv gehalten.
+  // #2769: TYPKNOTEN eines Feldes in einer Struct-/Klassendeklaration.
+  //
+  // DIESELBE KETTE wie _fieldExistsInDecl darunter (c0 = Felder der Art 7,
+  // c2 = Elterntyp) -- die beiden muessen uebereinstimmen. Der Unterschied ist
+  // die Antwort: dort "gibt es das Feld", hier "welchen Typ hat es".
+  //
+  // -1 heisst NICHT ENTSCHEIDBAR und nicht "gibt es nicht": ueber eine
+  // Unitgrenze zeigt SymNodeIdx auf einen fremden Baum, und eine Kette, die
+  // dort endet, laesst keine Aussage zu. Der Aufrufer urteilt dann nicht --
+  // dieselbe Ruecksicht, die die Projektregeln fuer sema-Pruefungen verlangen.
+  fn _feldTypNodeInDecl(startNi: int64, fldName: pchar, fldLen: int64): int64 {
+    var declNi: int64 := startNi;
+    var depth:  int64 := 0;
+    while (declNi >= 0) {
+      if (depth > 16) { return 0 - 1; }       // Zyklus: nichts behaupten
+      var f: int64 := self.sn_c0(declNi);
+      while (f >= 0) {
+        if (self.sn_kind(f) == 7) {
+          if (self._strNEq(fldName, fldLen, self.sn_sVal(f), self.sn_sLen(f)) != 0) {
+            return self.sn_c0(f);             // Typknoten des Feldes
+          }
+        }
+        f := self.sn_next(f);
+      }
+      var pn: int64 := self.sn_c2(declNi);
+      if (pn < 0) { return 0 - 1; }
+      if (self.sn_kind(pn) != SNK_TYPE_NAME) { return 0 - 1; }
+      var psi: int64 := self.Lookup(self.sn_sVal(pn), self.sn_sLen(pn));
+      if (psi < 0) { return 0 - 1; }
+      declNi := self.SymNodeIdx(psi);
+      depth := depth + 1;
+    }
+    return 0 - 1;
+  }
+
   fn _fieldExistsInDecl(startNi: int64, fldName: pchar, fldLen: int64): int64 {
     var declNi: int64 := startNi;
     var depth:  int64 := 0;
@@ -5650,6 +5685,35 @@ pub type Sema = class {
   // Pass 2: type-check expressions and statements
   // ------------------------------------------------------------------
 
+  // #2770: Nennt ein `import` dieser Datei einen Pfad, dessen erstes Segment
+  // genau dieser Name ist -- oder dessen ganzer Name es ist?
+  //
+  // Gefragt wird am AST und nicht an einer Tabelle: sema merkt sich nur
+  // ALIASSE (aliasTab), nicht die Unitnamen selbst. Die Importknoten tragen
+  // den punktierten Pfad als ihren Namen, und dieser Lauf findet nur statt,
+  // wenn ein Bezeichner ohnehin unbekannt ist -- es ist der Fehlerpfad.
+  fn _istUnitPfadSegment(nm: pchar, nl: int64): int64 {
+    if (nl <= 0) { return 0; }
+    var i: int64 := 0;
+    while (i < self.pNodeCount) {
+      if (self.sn_kind(i) == SNK_IMPORT) {
+        var pn: pchar := self.sn_sVal(i);
+        var pl: int64 := self.sn_sLen(i);
+        if (pl == nl) {
+          if (self._strNEq(pn, pl, nm, nl) != 0) { return 1; }
+        }
+        if (pl > nl) {
+          // Erstes Segment: der Pfad beginnt mit dem Namen und dann einem Punkt.
+          if (StrCharAt(pn, nl) == 46) {
+            if (self._strNEq(pn, nl, nm, nl) != 0) { return 1; }
+          }
+        }
+      }
+      i := i + 1;
+    }
+    return 0;
+  }
+
   fn _checkExpr(ni: int64) {
     // #2276: Obergrenze wie in _hasReturnChain — c3 einer `extern fn` ist kein Index.
     if (ni < 0 || ni >= self.pNodeCount) { return; }
@@ -5666,7 +5730,24 @@ pub type Sema = class {
       }
       var si: int64 := self.Lookup(nm, nl);
       if (si < 0) {
-        self._errorNodeName("undefined symbol", ni, nm, nl);
+        // #2770: Ist der Name das ERSTE SEGMENT eines importierten Unitpfades,
+        // dann ist er kein unbekanntes Symbol, sondern ein Unitname -- und
+        // `pak.kon.hol()` sieht aus wie ein qualifizierter Zugriff, den es
+        // nicht gibt. Die Meldung "undefined symbol 'pak'" schickt jeden, der
+        // sie liest, auf die Suche nach einem Tippfehler.
+        //
+        // Ein Unitname QUALIFIZIERT NICHT. Der Weg dazu ist der Alias
+        // (`import pak.kon as k;` + `k.hol()`), und der funktioniert; die
+        // Meldung nennt ihn jetzt, statt den Namen abzutun.
+        if (self._istUnitPfadSegment(nm, nl) != 0) {
+          self._errorNodeName("kein Qualifizierer, sondern ein importierter Unitname:", ni, nm, nl);
+          self._errorNode("  Ein importierter Unitname kann nicht vorangestellt werden."c, ni);
+          self._errorNode("  Entweder unqualifiziert schreiben (die Namen der Unit sind nach"c, ni);
+          self._errorNode("  dem Import direkt da) oder mit Alias importieren:"c, ni);
+          self._errorNode("    import <unit> as k;   dann k.name"c, ni);
+        } else {
+          self._errorNodeName("undefined symbol", ni, nm, nl);
+        }
       } else if (self.nestedBarrier >= 0) {
         // Verschachtelte Funktionen haben keinen Zugriff auf die Locals der
         // umgebenden Funktion: sie werden als gewöhnliche Funktionen emittiert
@@ -5760,6 +5841,29 @@ pub type Sema = class {
           // und gab 4194611, eine Codeadresse aus dem Register.
           if (self._strNEq(rnm, rnl, "self"c, 4) != 0) {
             self._checkSelfMethodArity(ni);
+          }
+        } else if (recv >= 0) {
+          // #2769: Empfaenger, der KEIN Bezeichner ist -- ein Feld
+          // (`h.k.M(1)`) oder ein Aufrufergebnis (`mach().M(1)`). Beide
+          // fielen durch: die Aufzaehlung der Empfaengerformen kannte nur
+          // Bezeichner (#1264) und `self` (#2673). Gemessen gab `h.k.drei(1,2)`
+          // auf drei Parametern still ein Erzeugnis.
+          //
+          // Die Zaehlung selbst steht seit #2673 EINMAL in
+          // _methodArityGegenKlasse -- das hier ist ein AUFRUFER mehr und
+          // keine zweite Rechnung. Den Typ des Empfaengers bestimmt
+          // _exprUserSym, das seit #2769 Feld und Aufrufergebnis kennt.
+          var eSym: int64 := self._exprUserSym(recv);
+          if (eSym >= 0) {
+            var eDecl: int64 := self.SymNodeIdx(eSym);
+            if (eDecl >= 0 && self.sn_kind(eDecl) == SNK_TYPE_DECL) {
+              var eMname: pchar := self.sn_sVal(ni);
+              var eMlen:  int64 := self.sn_sLen(ni);
+              var eAc: int64 := 0;
+              var eA: int64 := self.sn_c1(ni);
+              while (eA >= 0) { eAc := eAc + 1; eA := self.sn_next(eA); }
+              self._methodArityGegenKlasse(ni, eDecl, eMname, eMlen, eAc);
+            }
           }
         }
         self._checkExpr(recv);
@@ -10891,11 +10995,35 @@ pub type Sema = class {
     if (k == SNK_FIELD) {
       var recv: int64 := self.sn_c0(ni);
       if (recv < 0) { return -1; }
-      if (self.sn_kind(recv) != SNK_IDENT) { return -1; }
-      var rsym: int64 := self.Lookup(self.sn_sVal(recv), self.sn_sLen(recv));
-      if (rsym < 0) { return -1; }
-      if (self.SymKind(rsym) == SYM_ENUM) { return rsym; }
-      return -1;
+      if (self.sn_kind(recv) == SNK_IDENT) {
+        var rsym: int64 := self.Lookup(self.sn_sVal(recv), self.sn_sLen(recv));
+        if (rsym >= 0 && self.SymKind(rsym) == SYM_ENUM) { return rsym; }
+      }
+      // #2769: ein FELD. Sein Typ steht in der Klasse des Empfaengers -- und
+      // der Empfaenger kann selbst ein Feld oder ein Aufrufergebnis sein,
+      // deshalb rekursiv ueber dieselbe Funktion. Vorher gab dieser Zweig
+      // ausser fuer Enums immer -1, und jede Pruefung, die daran haengt,
+      // urteilte bei `h.k` nicht.
+      var basisSym: int64 := self._exprUserSym(recv);
+      if (basisSym < 0) { return -1; }
+      var bDecl: int64 := self.SymNodeIdx(basisSym);
+      if (bDecl < 0) { return -1; }                      // importiert: unentscheidbar
+      if (self.sn_kind(bDecl) != SNK_TYPE_DECL) { return -1; }
+      return self.UserTypeSym(self._feldTypNodeInDecl(bDecl, self.sn_sVal(ni), self.sn_sLen(ni)));
+    }
+    // #2769: ein AUFRUFERGEBNIS. Der Rueckgabetyp steht am
+    // Deklarationsknoten der Funktion (c1). Nur fuer den Aufruf einer FREIEN
+    // Funktion ueber ihren Namen: ein Methodenaufruf braeuchte erst den Typ
+    // seines Empfaengers, und den bestimmt dieselbe Funktion -- das waere
+    // moeglich, ist aber nicht gemessen und wird deshalb nicht behauptet.
+    if (k == SNK_CALL) {
+      if (self.sn_c0(ni) >= 0) { return -1; }            // Empfaenger da = Methodenaufruf
+      var fsi: int64 := self.Lookup(self.sn_sVal(ni), self.sn_sLen(ni));
+      if (fsi < 0) { return -1; }
+      if (self.SymKind(fsi) != SYM_FUNC) { return -1; }
+      var fDecl: int64 := self.SymNodeIdx(fsi);
+      if (fDecl < 0) { return -1; }                      // importiert: unentscheidbar
+      return self.UserTypeSym(self.sn_c1(fDecl));
     }
     return -1;
   }
