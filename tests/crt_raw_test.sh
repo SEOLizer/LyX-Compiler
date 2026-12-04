@@ -75,7 +75,13 @@ else
   if echo "$AUS" | grep -q "taste=nein"; then
     ok "KeyPressed meldet ohne Eingabe nichts"
   else
-    no "KeyPressed meldet ohne Eingabe eine Taste"
+    # #2774: Der Fehlerzweig nannte die erhaltene Ausgabe NICHT, die
+    # Nachbarpruefung darueber tut es. Ein roter Lauf in `make test`
+    # (1.2.56D) war deshalb nicht auswertbar: aus dem Protokoll ging nicht
+    # hervor, ob `taste=ja` kam, eine leere Ausgabe oder ein Abbruch von
+    # `script`. Einzeln war die Suite danach 6/0, zwoelf Pty-Sonden gruen --
+    # der eine Fall blieb unerklaert und kostete die Zeit zweimal.
+    no "KeyPressed meldet ohne Eingabe eine Taste (erhalten: $(echo "$AUS" | tr -d '\r' | tr '\n' ' ' | head -c 120))"
   fi
 
   # Die Wirkung: ein Zeichen OHNE Eingabetaste kommt an. Zeilengepuffert

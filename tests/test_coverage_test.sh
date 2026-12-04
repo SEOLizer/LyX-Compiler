@@ -204,6 +204,13 @@ trap 'rm -f "$HEUHAUFEN"' EXIT
 cat "$ROOT/Makefile" > "$HEUHAUFEN"
 if [ "$listen_ok" -eq 1 ]; then
   cat "$ROOT"/tests/liste-*.txt >> "$HEUHAUFEN"
+  # #2779: Die Zeit- und Taktmessungen stehen in tests/messung-tests.txt und
+  # werden von `make test-messung` gefahren -- seit #2779 NUR von dort, weil
+  # sie vorher zusaetzlich in tests/liste-seriell.txt standen und damit zweimal
+  # beurteilt wurden. Die Datei heisst absichtlich nicht liste-*.txt (dieses
+  # Schema gehoert dem parallelen Laeufer), muss hier also eigens genannt
+  # werden -- sonst gelten neun Messungen als "in keinem Ziel".
+  [ -f "$ROOT/tests/messung-tests.txt" ] && cat "$ROOT/tests/messung-tests.txt" >> "$HEUHAUFEN"
   while IFS= read -r eintrag; do
     case "$eintrag" in ''|\#*) continue ;; esac
     skript="${eintrag%%	*}"; skript="${skript%% *}"
