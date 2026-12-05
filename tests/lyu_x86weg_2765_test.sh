@@ -108,19 +108,22 @@ else
   echo "HINWEIS wine fehlt -- die Laufpruefung wurde uebersprungen"
 fi
 
-# ── 4) Eine VIRTUELLE Methode aus dem Abbild muss LAUT scheitern, nicht
-#      abstuerzen.
+# ── 4) Eine VIRTUELLE Methode aus dem Abbild muss LAUFEN
 #
-# Gemessen: der VMT-Platz traegt eine Adresse in Codegen-Koordinaten, und das
-# PE-Backend verschiebt den Nutzcode um WIN_USER_OFF ohne diesen Eintrag zu
-# kennen. Ohne Riegel gab es
+# #2777: Hier stand die umgekehrte Pruefung -- "bricht laut ab, statt
+# abzustuerzen". Der Grund war ein Riegel in cg_lyuVmtNachziehen, und der ist
+# weg, weil die Ursache gefunden ist: fuer denselben VMT-Platz meldeten zwei
+# Aufrufer einen Patch an (Melderumpf und echter Rumpf), und die
+# Basisrelokation wurde je Patch registriert. Das PE-Backend addierte sein
+# Delta damit ZWEIMAL -- der Platz trug 0x27FC02FB0 statt der Methodenadresse,
+# und der Aufruf lief in einen Seitenfehler.
 #
-#   wine: Unhandled page fault on execute access to 000000027FC02FB0
+# Nicht eine FEHLENDE Verschiebung also, sondern eine doppelte. Seit #2777
+# schreibt und registriert nur der letzte Patch je Platz.
 #
-# also einen Absturz ohne Auskunft. Eine falsche Adresse im VMT-Platz ist
-# SCHLECHTER als der Melde-Stub aus #2014 -- deshalb bleibt der Stub stehen,
-# wo die Adresse nicht gilt. Was fehlt, ist die Verschiebung des Eintrags;
-# das ist ein eigener Befund und kein Grund, hier etwas Kaputtes einzutragen.
+# Der Absturzfall bleibt als eigene Pruefung stehen: wer die Entdoppelung
+# entfernt, bekommt ihn wieder, und dann soll es hier stehen und nicht in
+# einem Protokoll von wine.
 cat > "$T/nur/v.lyx" <<'LYX'
 import vb;
 import std.io;
@@ -135,18 +138,20 @@ if ( cd "$T/nur" && timeout 300 "$LYXC" --std-path="$ROOT" -I. --target=win64 --
        v.lyx -o v.exe ) > "$T/v.log" 2>&1 && [ -s "$T/nur/v.exe" ]; then
   if command -v wine >/dev/null 2>&1; then
     vaus="$( cd "$T/nur" && WINEDEBUG=-all timeout 120 wine v.exe 2>&1 | tr -d '\r' )"
-    if printf '%s' "$vaus" | grep -q "liegt nur als .lyu vor"; then
-      pr ok "#2765 ein virtueller Aufruf bricht LAUT ab, statt abzustuerzen"
+    if printf '%s' "$vaus" | grep -q "V 42"; then
+      pr ok "#2777 ein virtueller Aufruf aus dem Abbild LAEUFT (V 42)"
     elif printf '%s' "$vaus" | grep -qiE "page fault|Unhandled"; then
-      pr no "#2765 ein virtueller Aufruf STUERZT AB -- genau das soll der Riegel verhindern"
+      pr no "#2777 ein virtueller Aufruf STUERZT AB -- die Entdoppelung der Basisrelokation fehlt"
+    elif printf '%s' "$vaus" | grep -q "liegt nur als .lyu vor"; then
+      pr no "#2777 der Melde-Stub steht noch im VMT-Platz -- cg_lyuVmtNachziehen zieht nicht nach"
     else
-      pr no "#2765 virtueller Aufruf: unerwartete Ausgabe '$(printf '%s' "$vaus" | head -c 80)'"
+      pr no "#2777 virtueller Aufruf: unerwartete Ausgabe '$(printf '%s' "$vaus" | head -c 80)'"
     fi
   else
     echo "HINWEIS wine fehlt -- der virtuelle Fall wurde nicht ausgefuehrt"
   fi
 else
-  pr no "#2765 das Programm mit virtuellem Aufruf uebersetzt nicht: $(grep -iE 'error' "$T/v.log" | head -1)"
+  pr no "#2777 das Programm mit virtuellem Aufruf uebersetzt nicht: $(grep -iE 'error' "$T/v.log" | head -1)"
 fi
 
 # ── 5) Gegenprobe: OHNE Abbild traegt die .lyu keines, und das Erzeugnis
