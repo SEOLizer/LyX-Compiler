@@ -342,6 +342,326 @@ pub type EmitARM64 = class {
   // Emulator fuer ARM64-PE). Geprueft wird am ERZEUGNIS: Importe vorhanden,
   // IAT-Plaetze getroffen, kein SVC im .text, Befehlsfolge gegen as(1)
   // assembliert. Die Wirkung auf dem Geraet bleibt offen und steht im Issue.
+
+  // -------------------------------------------------------------------------
+  // #2800: die vier LSC-Ids, die ir_lower fuer Pfad- und Speicheroperationen
+  // vergibt (546 mmap, 547 newfstatat, 548 readlinkat, 549 symlinkat).
+  //
+  // Alle vier sind auf Windows eine ANDERE Schnittstelle, nicht dieselbe mit
+  // anderer Nummer. Wo die Bedeutung nicht deckungsgleich ist, steht das im
+  // Kommentar und der Fall scheitert laut -- raten waere hier der stille
+  // Default, der jede Groessen- und Typabfrage falsch beantwortet.
+  // -------------------------------------------------------------------------
+
+  // Zeitstempel: FILETIME (100-ns-Schritte seit 1601-01-01) -> Unix-Sekunden.
+  // ft steht in x9, das Ergebnis auch. x12 ist Rechenregister.
+  fn _winFiletimeNachUnix() {
+    self.emitMovImmReg(ARM64_X12, 116444736000000000);
+    self.emit32(0xCB0C0129);   // SUB x9, x9, x12
+    self.emitMovImmReg(ARM64_X12, 10000000);
+    self.emit32(0x9ACC0929);   // UDIV x9, x9, x12
+  }
+
+  // Fuellt den Linux-`struct stat` (Layout aus std/fs.lyx:937ff, dort an einer
+  // Datei nachgemessen) aus einer Windows-Struktur. x1 = Windows-Struktur,
+  // x2 = statBuf. Die Versatzangaben unterscheiden die beiden Quellen:
+  //   BY_HANDLE_FILE_INFORMATION: attrs 0, crea 4, atime 12, mtime 20,
+  //                               sizeHigh 32, sizeLow 36
+  //   WIN32_FILE_ATTRIBUTE_DATA:  attrs 0, crea 4, atime 12, mtime 20,
+  //                               sizeHigh 28, sizeLow 32
+  // Nur die Felder, die std/fs.lyx liest, werden gefuellt (+24 st_mode,
+  // +48 st_size, +72 st_atime, +88 st_mtime, +104 st_ctime); der Rest bleibt
+  // 0. Das ist KEIN stiller Default, sondern der Unterschied zwischen "kein
+  // Gegenstueck auf Windows" (st_dev, st_ino, st_uid) und einer erfundenen
+  // Zahl: eine 0 in st_uid ist auf Linux "root" und waere eine Behauptung,
+  // aber jede andere Zahl waere es auch. Die Felder sind in std/fs.lyx nicht
+  // benutzt; wer sie braucht, braucht erst eine Festlegung (#2800).
+  fn _winStatFuellen(sizeHighOff: int64, sizeLowOff: int64) {
+    // Ab +48 (st_size) sind die Layouts von x86-64 und aarch64 gleich,
+    // davor nicht -- siehe die Messung am st_mode-Feld weiter unten.
+    // st_mode: Typ aus den Attributbits, Rechte als feste Muster. Windows
+    // hat kein Dreiergespann aus Besitzer/Gruppe/Andere; 0755 fuer
+    // Verzeichnisse und 0644/0444 fuer Dateien ist dieselbe Abbildung, die
+    // der win64-Weg in std/fs_win.lyx benutzt -- die beiden muessen
+    // uebereinstimmen.
+    self.emit32(0xB9400029);   // LDR w9, [x1]        dwFileAttributes
+    self._movReg(ARM64_X13, ARM64_X9);
+    self.emit32(0xD280000A);   // MOVZ x10, #0
+    // FILE_ATTRIBUTE_REPARSE_POINT (0x400) -> S_IFLNK | 0777
+    self.emit32(0x7216013F);   // TST w9, #0x400
+    var pRp: int64 := self.codeLen;
+    self.emit32(0x54000000);   // B.EQ (nachgetragen) -> kein Link
+    self.emitMovImmReg(ARM64_X11, 41471);          // 0xA1FF = S_IFLNK | 0777
+    self._movReg(ARM64_X10, ARM64_X11);
+    var pFertig1: int64 := self.codeLen;
+    self.emit32(0x14000000);   // B fertig (nachgetragen)
+    self._winZielNach(pRp, 1, 0x54000000);
+    // FILE_ATTRIBUTE_DIRECTORY (0x10) -> S_IFDIR | 0755
+    self._movReg(ARM64_X9, ARM64_X13);
+    self.emit32(0x721C013F);   // TST w9, #0x10
+    var pDir: int64 := self.codeLen;
+    self.emit32(0x54000000);   // B.EQ (nachgetragen) -> Datei
+    self.emitMovImmReg(ARM64_X11, 16877);          // 0x41ED = S_IFDIR | 0755
+    self._movReg(ARM64_X10, ARM64_X11);
+    var pFertig2: int64 := self.codeLen;
+    self.emit32(0x14000000);   // B fertig (nachgetragen)
+    self._winZielNach(pDir, 1, 0x54000000);
+    // sonst regulaere Datei; FILE_ATTRIBUTE_READONLY (0x1) nimmt das
+    // Schreibbit weg, wie `chmod 444`.
+    self.emitMovImmReg(ARM64_X11, 33188);          // 0x81A4 = S_IFREG | 0644
+    self._movReg(ARM64_X10, ARM64_X11);
+    self._movReg(ARM64_X9, ARM64_X13);
+    self.emit32(0x7200013F);   // TST w9, #0x1
+    var pRo: int64 := self.codeLen;
+    self.emit32(0x54000000);   // B.EQ (nachgetragen) -> beschreibbar
+    self.emitMovImmReg(ARM64_X11, 33060);          // 0x8124 = S_IFREG | 0444
+    self._movReg(ARM64_X10, ARM64_X11);
+    self._winZielNach(pRo, 1, 0x54000000);
+    self._winZielNach(pFertig1, 0, 0x14000000);
+    self._winZielNach(pFertig2, 0, 0x14000000);
+    self._movReg(ARM64_X9, ARM64_X10);
+    // st_mode liegt auf AARCH64 bei +16, nicht bei +24 wie auf x86-64, und
+    // ist dort 4 Byte (st_nlink folgt bei +20). GEMESSEN an `/tmp` (Modus
+    // 01777 = 17407) mit demselben Programm fuer beide Ziele:
+    //   arm64:  +16 = 17407   +20 = 65538(nlink)
+    //   x86_64: +16 = 65538   +24 = 17407
+    // Die Tabelle in std/fs.lyx:937ff. nennt ausdruecklich "x86_64 Linux"
+    // und wird von FileMode/FilePermissions auf ALLEN Zielen benutzt -- das
+    // ist dort ein eigener Defekt (#2802) und keiner, den dieses Backend
+    // nachbauen darf: windows-arm64 fuellt die ABI SEINES Ziels, damit
+    // dasselbe Programm auf linux-arm64 und hier dasselbe liest.
+    self.emit32(0xB9001049);   // STR w9, [x2, #16]   st_mode
+
+    // st_size: zwei 32-Bit-Haelften. Hoch zuerst, dann schieben und
+    // verodern -- die Reihenfolge im Speicher ist High VOR Low.
+    self.emit32(0xB8400029 | ((sizeHighOff & 0x1FF) << 12));   // LDUR w9,[x1,#High]
+    self.emit32(0xD3607D2A);   // LSL x10, x9, #32
+    self.emit32(0xB8400029 | ((sizeLowOff & 0x1FF) << 12));    // LDUR w9,[x1,#Low]
+    self.emit32(0xAA0A0129);   // ORR x9, x9, x10
+    self.emit32(0xF9001849);   // STR x9, [x2, #48]   st_size
+
+    // Zeitstempel. ctime traegt auf Windows die ERZEUGUNG, nicht die letzte
+    // Statusaenderung -- die naechste Verwandte, und std/fs.lyx liest das
+    // Feld nur als "irgendwann angelegt oder geaendert".
+    self.emit32(0xF840C029);   // LDUR x9, [x1, #12]  ftLastAccessTime
+    self._winFiletimeNachUnix();
+    self.emit32(0xF9002449);   // STR x9, [x2, #72]   st_atime
+    self.emit32(0xF8414029);   // LDUR x9, [x1, #20]  ftLastWriteTime
+    self._winFiletimeNachUnix();
+    self.emit32(0xF9002C49);   // STR x9, [x2, #88]   st_mtime
+    self.emit32(0xF8404029);   // LDUR x9, [x1, #4]   ftCreationTime
+    self._winFiletimeNachUnix();
+    self.emit32(0xF9003449);   // STR x9, [x2, #104]  st_ctime
+  }
+
+  fn _winPfadBuiltin(id: int64, argBase: int64): int64 {
+    var b: int64 := argBase;
+    if (b < 0) { b := 0; }
+
+    if id == 546 {
+      // mmap(addr, len, prot, flags, fd, off) -> VirtualAlloc.
+      // Nur der ANONYME Fall; dateigestuetzt braucht CreateFileMappingA und
+      // MapViewOfFile und eine Buchfuehrung ueber beide Handles, damit
+      // munmap sie wieder schliesst. Dieser Fall scheitert deshalb laut --
+      // ein Zeiger auf neuen, leeren Speicher statt auf den Dateiinhalt
+      // waere genau der stille Default, der erst weit entfernt auffaellt.
+      self._winRahmen();
+      self.emitLdur(ARM64_X10, ARM64_X29, self.slotOff(b + 4));   // fd
+      self.emit32(0xB100055F);   // CMN x10, #1   (fd == -1 ?)
+      var pAnon: int64 := self.codeLen;
+      self.emit32(0x54000000);   // B.EQ (nachgetragen) -> anonym, weiter
+      self._winSyscallAbbruch(546);
+      self._winZielNach(pAnon, 1, 0x54000000);
+      self.emitLdur(ARM64_X1, ARM64_X29, self.slotOff(b + 1));    // len
+      self.emitLdur(ARM64_X9, ARM64_X29, self.slotOff(b + 2));    // prot
+      self.emit32(0xD2800000);   // MOVZ x0, #0   lpAddress (die Lage waehlt
+                                 //               Windows; MAP_FIXED gibt es
+                                 //               so nicht)
+      self.emitMovImmReg(ARM64_X2, 12288);                        // 0x3000
+                                 //               MEM_COMMIT|MEM_RESERVE
+      // PROT_EXEC (4) -> PAGE_EXECUTE_READWRITE (0x40), sonst PAGE_READWRITE.
+      self.emit32(0xD2800083);   // MOVZ x3, #4   PAGE_READWRITE
+      var pX: int64 := self.codeLen;
+      self.emit32(0x36100029);   // TBZ w9, #2 (nachgetragen) -> ohne EXEC
+      self.emit32(0xD2800803);   // MOVZ x3, #64  PAGE_EXECUTE_READWRITE
+      self._winZielNach(pX, 1, 0x36100029);
+      self._winApiRuf(WAB_API_VIRTUALALLOC);
+      // VirtualAlloc gibt 0 im Fehlerfall, mmap gibt MAP_FAILED (-1).
+      var pOk: int64 := self.codeLen;
+      self.emit32(0xB5000000);   // CBNZ x0 (nachgetragen) -> hat geklappt
+      self.emit32(0x92800000);   // MOVN x0, #0   -> -1
+      self._winZielNach(pOk, 1, 0xB5000000);   // CBNZ x0
+      self._winRahmenAus();
+      return 1;
+    }
+
+    if id == 547 {
+      // newfstatat(dirfd, path, statBuf, flags). dirfd ist immer AT_FDCWD
+      // (ir_lower setzt -100), flags traegt AT_SYMLINK_NOFOLLOW (0x100) fuer
+      // lstat. Der Unterschied ist echt und wird eingehalten:
+      //   stat  -> CreateFileA folgt dem Reparse-Punkt, danach
+      //            GetFileInformationByHandle: die Angaben des ZIELS.
+      //   lstat -> GetFileAttributesExA: die Angaben des LINKS selbst.
+      // Eine Umsetzung, die beide gleich behandelt, waere von jedem Test
+      // erfuellt, der keinen Link anlegt.
+      self._winRahmen();
+      self.emit32(0xD10183FF);   // SUB sp, sp, #96   (Platz fuer die Struktur)
+      self.emitLdur(ARM64_X9, ARM64_X29, self.slotOff(b + 2));    // statBuf
+      self.emit32(0xF9002BE9);   // STR x9, [sp, #80]
+      self.emitLdur(ARM64_X9, ARM64_X29, self.slotOff(b + 3));    // flags
+      self.emit32(0xF90027E9);   // STR x9, [sp, #72]
+      self.emitLdur(ARM64_X0, ARM64_X29, self.slotOff(b + 1));    // path
+      self.emit32(0x7218013F);   // TST w9, #0x100  (AT_SYMLINK_NOFOLLOW)
+      var pL: int64 := self.codeLen;
+      self.emit32(0x54000000);   // B.EQ (nachgetragen) -> stat, dem Link folgen
+
+      // ---- lstat: GetFileAttributesExA(path, GetFileExInfoStandard=0, buf)
+      self.emit32(0xD2800001);   // MOVZ x1, #0
+      self.emit32(0x910003E2);   // MOV x2, sp
+      self._winApiRuf(WAB_API_GETFILEATTREXA);
+      var pLFehler: int64 := self.codeLen;
+      self.emit32(0xB4000000);   // CBZ x0 (nachgetragen) -> Fehler
+      self.emit32(0x910003E1);   // MOV x1, sp
+      self.emit32(0xF9402BE2);   // LDR x2, [sp, #80]  statBuf
+      self._winStatFuellen(28, 32);
+      self.emit32(0xD2800000);   // MOVZ x0, #0   Erfolg
+      var pLFertig: int64 := self.codeLen;
+      self.emit32(0x14000000);   // B fertig (nachgetragen)
+
+      // ---- stat: CreateFileA, dann GetFileInformationByHandle
+      self._winZielNach(pL, 1, 0x54000000);
+      self.emit32(0xD2800001);   // MOVZ x1, #0   dwDesiredAccess (nur Abfrage)
+      self.emit32(0xD28000E2);   // MOVZ x2, #7   FILE_SHARE_READ|WRITE|DELETE
+      self.emit32(0xD2800003);   // MOVZ x3, #0   lpSecurityAttributes
+      self.emit32(0xD2800064);   // MOVZ x4, #3   OPEN_EXISTING
+      self.emitMovImmReg(ARM64_X5, 33554432);                     // 0x02000000
+                                 //   FILE_FLAG_BACKUP_SEMANTICS: ohne dieses
+                                 //   Bit laesst sich ein VERZEICHNIS nicht
+                                 //   oeffnen, und `stat` auf ein Verzeichnis
+                                 //   ist der haeufigste Fall ueberhaupt.
+      self.emit32(0xD2800006);   // MOVZ x6, #0   hTemplateFile
+      self._winApiRuf(WAB_API_CREATEFILEA);
+      self.emit32(0xF90023E0);   // STR x0, [sp, #64]   Handle merken
+      var pSFehler: int64 := self.codeLen;
+      self.emit32(0xB7F80000);   // TBNZ x0, #63 (nachgetragen) -> Fehler (-1)
+      self.emit32(0x910003E1);   // MOV x1, sp
+      self._winApiRuf(WAB_API_GETFILEINFOBYH);
+      self._movReg(ARM64_X13, ARM64_X0);          // Ergebnis ueber CloseHandle retten
+      self.emit32(0xF94023E0);   // LDR x0, [sp, #64]
+      self._winApiRuf(WAB_API_CLOSEHANDLE);
+      var pSFehler2: int64 := self.codeLen;
+      self.emit32(0xB400002D);   // CBZ x13 (nachgetragen) -> Abfrage misslang
+      self.emit32(0x910003E1);   // MOV x1, sp
+      self.emit32(0xF9402BE2);   // LDR x2, [sp, #80]
+      self._winStatFuellen(32, 36);
+      self.emit32(0xD2800000);   // MOVZ x0, #0
+      var pSFertig: int64 := self.codeLen;
+      self.emit32(0x14000000);   // B fertig (nachgetragen)
+
+      // ---- Fehlerausgang: -1 wie der Syscall
+      self._winZielNach(pLFehler, 1, 0xB4000000);
+      self._winZielNach(pSFehler, 1, 0xB7F80000);
+      self._winZielNach(pSFehler2, 1, 0xB400002D);
+      self.emit32(0x92800000);   // MOVN x0, #0   -> -1
+      self._winZielNach(pLFertig, 0, 0x14000000);
+      self._winZielNach(pSFertig, 0, 0x14000000);
+      self.emit32(0x910183FF);   // ADD sp, sp, #96
+      self._winRahmenAus();
+      return 1;
+    }
+
+    if id == 548 {
+      // readlinkat(dirfd, path, buf, bufsiz) -> GetFinalPathNameByHandleA.
+      //
+      // Das ist NICHT dasselbe: readlink gibt den Text, der im Link steht
+      // (oft relativ), Windows gibt den aufgeloesten Pfad in der Form
+      // \\?\C:\... . Den rohen Zielpfad liefert nur DeviceIoControl mit
+      // FSCTL_GET_REPARSE_POINT, und das braucht eine Reparse-Struktur mit
+      // UTF-16-Namen -- das steht in #2800, nicht hier. Der aufgeloeste Pfad
+      // ist die naechste Entsprechung und wird im Kommentar benannt, damit
+      // niemand den Unterschied erst am Verhalten merkt.
+      self._winRahmen();
+      self.emitLdur(ARM64_X0, ARM64_X29, self.slotOff(b + 1));    // path
+      self.emit32(0xD2800001);   // MOVZ x1, #0   dwDesiredAccess
+      self.emit32(0xD28000E2);   // MOVZ x2, #7   FILE_SHARE_*
+      self.emit32(0xD2800003);   // MOVZ x3, #0
+      self.emit32(0xD2800064);   // MOVZ x4, #3   OPEN_EXISTING
+      self.emitMovImmReg(ARM64_X5, 33554432);                     // BACKUP_SEMANTICS
+      self.emit32(0xD2800006);   // MOVZ x6, #0
+      self._winApiRuf(WAB_API_CREATEFILEA);
+      self._movReg(ARM64_X13, ARM64_X0);
+      var pRFehler: int64 := self.codeLen;
+      self.emit32(0xB7F80000);   // TBNZ x0, #63 (nachgetragen) -> Fehler
+      self.emitLdur(ARM64_X1, ARM64_X29, self.slotOff(b + 2));    // buf
+      self.emitLdur(ARM64_X2, ARM64_X29, self.slotOff(b + 3));    // bufsiz
+      self.emit32(0xD2800003);   // MOVZ x3, #0   VOLUME_NAME_DOS
+      self._winApiRuf(WAB_API_GETFINALPATHA);
+      self._movReg(ARM64_X14, ARM64_X0);          // Laenge retten
+      self._movReg(ARM64_X0, ARM64_X13);
+      self._winApiRuf(WAB_API_CLOSEHANDLE);
+      self._movReg(ARM64_X0, ARM64_X14);
+      // GetFinalPathNameByHandleA gibt die BENOETIGTE Laenge, wenn der Puffer
+      // zu klein ist; readlink schneidet ab und meldet das Geschriebene.
+      self.emitLdur(ARM64_X2, ARM64_X29, self.slotOff(b + 3));
+      self.emit32(0xEB02001F);   // CMP x0, x2
+      var pKlein: int64 := self.codeLen;
+      self.emit32(0x54000000);   // B.LS (nachgetragen) -> passt
+      self._movReg(ARM64_X0, ARM64_X2);
+      self._winZielNach(pKlein, 1, 0x54000009);
+      var pRFertig: int64 := self.codeLen;
+      self.emit32(0x14000000);   // B fertig (nachgetragen)
+      self._winZielNach(pRFehler, 1, 0xB7F80000);
+      self.emit32(0x92800000);   // MOVN x0, #0   -> -1
+      self._winZielNach(pRFertig, 0, 0x14000000);
+      self._winRahmenAus();
+      return 1;
+    }
+
+    if id == 549 {
+      // symlinkat(target, newdirfd, linkpath) -> CreateSymbolicLinkA.
+      // Die Argumentfolge ist GEDREHT (Windows nennt zuerst den Link), und
+      // Windows braucht vorab die Angabe, ob das Ziel ein Verzeichnis ist --
+      // POSIX braucht das nicht. Darum erst GetFileAttributesExA auf das
+      // Ziel; ist es keines (oder gibt es es noch nicht), gilt Datei.
+      self._winRahmen();
+      self.emit32(0xD10183FF);   // SUB sp, sp, #96
+      self.emitLdur(ARM64_X0, ARM64_X29, self.slotOff(b));        // target
+      self.emit32(0xD2800001);   // MOVZ x1, #0   GetFileExInfoStandard
+      self.emit32(0x910003E2);   // MOV x2, sp
+      self._winApiRuf(WAB_API_GETFILEATTREXA);
+      self.emit32(0xD280000E);   // MOVZ x14, #0   dwFlags = Datei
+      var pKeinDir: int64 := self.codeLen;
+      self.emit32(0xB4000000);   // CBZ x0 (nachgetragen) -> unbekannt, Datei
+      self.emit32(0xB94003E9);   // LDR w9, [sp]
+      self.emit32(0x721C013F);   // TST w9, #0x10   FILE_ATTRIBUTE_DIRECTORY
+      var pNd2: int64 := self.codeLen;
+      self.emit32(0x54000000);   // B.EQ (nachgetragen) -> Datei
+      self.emit32(0xD280002E);   // MOVZ x14, #1   SYMBOLIC_LINK_FLAG_DIRECTORY
+      self._winZielNach(pKeinDir, 1, 0xB4000000);
+      self._winZielNach(pNd2, 1, 0x54000000);
+      self.emitLdur(ARM64_X0, ARM64_X29, self.slotOff(b + 2));    // linkpath
+      self.emitLdur(ARM64_X1, ARM64_X29, self.slotOff(b));        // target
+      self._movReg(ARM64_X2, ARM64_X14);
+      self._winApiRuf(WAB_API_CREATESYMLINKA);
+      // CreateSymbolicLinkA gibt ungleich 0 bei Erfolg; ohne
+      // SeCreateSymbolicLinkPrivilege (oder Entwicklermodus) gibt es 0 --
+      // dann -1 wie der Syscall, kein stiller Erfolg.
+      var pSOk: int64 := self.codeLen;
+      self.emit32(0xB4000000);   // CBZ x0 (nachgetragen) -> Fehler
+      self.emit32(0xD2800000);   // MOVZ x0, #0
+      var pSFert: int64 := self.codeLen;
+      self.emit32(0x14000000);   // B (nachgetragen)
+      self._winZielNach(pSOk, 1, 0xB4000000);
+      self.emit32(0x92800000);   // MOVN x0, #0
+      self._winZielNach(pSFert, 0, 0x14000000);
+      self.emit32(0x910183FF);   // ADD sp, sp, #96
+      self._winRahmenAus();
+      return 1;
+    }
+
+    return 0;
+  }
+
   fn _winDateiBuiltin(id: int64, argBase: int64): int64 {
     var b: int64 := argBase;
     if (b < 0) { b := 0; }
@@ -627,6 +947,11 @@ pub type EmitARM64 = class {
       self._winZielNach(pRe, 0, 0x14000000);
       self._winRahmenAus();
       return 1;
+    }
+
+    if id == 546 || id == 547 || id == 548 || id == 549 {
+      // #2800: Pfad- und Speicheroperationen des IR-Wegs.
+      if self._winPfadBuiltin(id, argBase) != 0 { return 1; }
     }
 
     if id == 65 {

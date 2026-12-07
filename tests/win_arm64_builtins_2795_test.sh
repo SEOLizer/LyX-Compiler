@@ -75,6 +75,44 @@ EOF
 cat > "$TMP/sock.lyx" <<'EOF'
 fn main(): int64 { return sys_socket(2, 1, 0); }
 EOF
+# #2800: je Pfad-Id ein eigenes Programm. Getrennt, weil die Zuordnung sonst
+# nicht messbar ist: liefen alle vier in einem Programm, waere jeder Import
+# vorhanden und die Probe koennte nicht zeigen, WELCHER Fall ihn ruft.
+cat > "$TMP/p546.lyx" <<'EOF'
+import src.std.io
+fn main(): int64 {
+  var m: int64 := mmap(0, 4096, 3, 34, 0 - 1, 0);
+  if m > 0 { PrintStrLn("ok"); }
+  return 0;
+}
+EOF
+cat > "$TMP/p547.lyx" <<'EOF'
+import src.std.io
+fn main(): int64 {
+  var st: int64 := alloc(144);
+  PrintInt(stat("/tmp"c, st)); PrintStrLn("");
+  return 0;
+}
+EOF
+cat > "$TMP/p547l.lyx" <<'EOF'
+import src.std.io
+fn main(): int64 {
+  var st: int64 := alloc(144);
+  PrintInt(lstat("/tmp"c, st)); PrintStrLn("");
+  return 0;
+}
+EOF
+cat > "$TMP/p548.lyx" <<'EOF'
+import src.std.io
+fn main(): int64 {
+  var b: int64 := alloc(256);
+  PrintInt(readlink("/proc/self/exe"c, b, 256)); PrintStrLn("");
+  return 0;
+}
+EOF
+cat > "$TMP/p549.lyx" <<'EOF'
+fn main(): int64 { return symlink("/tmp"c, "/tmp/lyx-probe"c); }
+EOF
 
 # ------------------------------------------------------- 1. PE-Pruefstueck
 if ! "$LYXC" --std-path=. --target=windows-arm64 "$TMP/voll.lyx" -o "$TMP/voll.exe" > "$TMP/voll.log" 2>&1; then
@@ -221,6 +259,68 @@ else
   else
     ok "die Abbruchmeldung entsteht nur fuer den betroffenen Aufruf"
   fi
+fi
+
+# ------------------------- 2b. Pfad- und Speicher-Ids auf Win32 (#2800)
+#
+# Zwei Seiten je Fall: der erwartete Import MUSS vorkommen, und der Import des
+# NACHBARFALLS darf es nicht. Ohne die zweite Haelfte waere die Probe auch von
+# einer Umsetzung erfuellt, die fuer jeden Pfadaufruf dasselbe tut -- und genau
+# das ist der Unterschied zwischen stat und lstat.
+imports_von() {
+  "$LYXC" --std-path=. --target=windows-arm64 "$1" -o "$2" > "$TMP/p.log" 2>&1 || {
+    echo "BAUFEHLER"; grep -iE "^error|interner" "$TMP/p.log" | head -1; return 0; }
+  python3 "$TMP/pe.py" "$2" | sed -n 's/^getroffen=//p'
+}
+I546=$(imports_von "$TMP/p546.lyx"  "$TMP/p546.exe")
+I547=$(imports_von "$TMP/p547.lyx"  "$TMP/p547.exe")
+I547L=$(imports_von "$TMP/p547l.lyx" "$TMP/p547l.exe")
+I548=$(imports_von "$TMP/p548.lyx"  "$TMP/p548.exe")
+I549=$(imports_von "$TMP/p549.lyx"  "$TMP/p549.exe")
+
+hat() { case ",$2," in *",$1,"*) return 0 ;; *) return 1 ;; esac }
+soll()     { if hat "$2" "$3"; then ok "$1"; else bad "$1 (Importe: $3)"; fi }
+sollnicht(){ if hat "$2" "$3"; then bad "$1 (Importe: $3)"; else ok "$1"; fi }
+
+soll      "mmap ruft VirtualAlloc"                     VirtualAlloc              "$I546"
+sollnicht "mmap ruft kein CreateFileMapping-Umfeld"    CreateFileA               "$I546"
+soll      "stat folgt dem Link: CreateFileA"           CreateFileA               "$I547"
+soll      "stat liest GetFileInformationByHandle"      GetFileInformationByHandle "$I547"
+soll      "lstat folgt nicht: GetFileAttributesExA"    GetFileAttributesExA      "$I547L"
+# stat und lstat tragen BEIDE Wege im Rumpf -- `flags` ist ein Laufzeitwert,
+# die Entscheidung kann also nicht am Import haengen. (Diese Probe stand erst
+# auf "stat ruft GetFileAttributesExA nicht" und war damit eine Aussage ueber
+# den Uebersetzer, nicht ueber das Programm.) Geprueft wird deshalb, dass das
+# GATTER da ist: TST w9,#0x100 auf AT_SYMLINK_NOFOLLOW, und beide Aufrufe.
+# Ohne dieses Gatter waeren stat und lstat dasselbe -- und kein Test, der
+# keinen Link anlegt, wuerde es merken.
+soll      "stat traegt auch den lstat-Weg (Laufzeitgatter)" GetFileAttributesExA "$I547"
+# TST w9,#0x100 = 7218013f (little endian: 3f 01 18 72)
+if python3 -c "
+import sys
+d=open('$TMP/p547.exe','rb').read()
+sys.exit(0 if b'\x3f\x01\x18\x72' in d else 1)"; then
+  ok "AT_SYMLINK_NOFOLLOW wird geprueft -- stat und lstat sind nicht dasselbe"
+else
+  bad "kein Gatter auf AT_SYMLINK_NOFOLLOW: stat und lstat waeren gleich"
+fi
+soll      "readlink: CreateFileA"                      CreateFileA               "$I548"
+soll      "readlink: GetFinalPathNameByHandleA"        GetFinalPathNameByHandleA "$I548"
+sollnicht "readlink liest keine Dateiangaben"          GetFileInformationByHandle "$I548"
+soll      "symlink prueft das Ziel auf Verzeichnis"    GetFileAttributesExA      "$I549"
+soll      "symlink ruft CreateSymbolicLinkA"           CreateSymbolicLinkA       "$I549"
+
+# Die Feldlage von struct stat ist GEMESSEN (#2802): st_mode liegt auf aarch64
+# bei +16 und ist 4 Byte, auf x86-64 bei +24. Das Erzeugnis muss den
+# aarch64-Platz schreiben -- sonst liest FileIsDir hier st_uid.
+# STR w9,[x2,#16] = b9001049 (little endian: 49 10 00 b9)
+if python3 -c "
+import sys
+d=open('$TMP/p547.exe','rb').read()
+sys.exit(0 if b'\x49\x10\x00\xb9' in d else 1)"; then
+  ok "st_mode wird auf den aarch64-Platz +16 geschrieben (#2802)"
+else
+  bad "st_mode landet nicht auf +16 -- das waere die x86-64-Feldlage"
 fi
 
 # ------------------------------------- 3. Werte auf linux-arm64 unter qemu
