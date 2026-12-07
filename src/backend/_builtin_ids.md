@@ -22,7 +22,7 @@ gegen genau diese Liste, ein nicht eingetragener Aufrufer gilt als Kollision.
 
 | ID | Operation | Lowering von | Anmerkung |
 |---:|---|---|---|
-| 1 | `write(1, ptr, len)` | `PrintStr`, `PrintLn`, `Print` | Länge −1 = „strlen zur Laufzeit"; **nur das lyxos-Backend wertet den Sentinel aus** |
+| 1 | `write(1, ptr, len)` | `PrintStr`, `PrintLn`, `Print`, `PrintF64`, `PrintBool` | Länge −1 = „strlen zur Laufzeit"; **nur das lyxos-Backend wertet den Sentinel aus** |
 | 2 | Ganzzahl nach stdout | `PrintInt`, `PrintLn`, `Print` | ohne Zeilenumbruch; `Print`/`PrintLn` seit #1716 auch mit Zahl-Argument, `PrintLn` haengt den Umbruch als eigenen ID-1-Aufruf an |
 | 3 | Prozessende | `Exit`, `panic` | `panic` beendet mit 1 (#1720) |
 | 4 | Pseudozufallszahl (xorshift64) | `Random` | #1728; der Zustand liegt im Wort hinter den Programm-Globalen |
