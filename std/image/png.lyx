@@ -216,6 +216,66 @@ pub fn PngDecodeFile(path: int64, plen: int64, img: int64): int64 {
 // Returns bytes written, or 0 on error.
 // ============================================================================
 
+// #2794: CRC-32 ueber Typ UND Daten eines Blocks.
+//
+// Bis 1.2.60C schrieb PngEncode alle drei CRC-Felder als 0. Jede so erzeugte
+// Datei war damit fuer fremde Leser UNGUELTIG -- gemessen an einem 4x3-Bild:
+//
+//     identify: IHDR: CRC error `a.png'
+//     PIL:      UnidentifiedImageError: cannot identify image file
+//
+// Unentdeckt blieb das, weil der eigene Decoder keine CRC prueft: ein Rundlauf
+// Encode -> Decode ueber diese Bibliothek ist gruen, obwohl die Datei draussen
+// unbrauchbar ist. Der Nachweis gehoert deshalb NACH AUSSEN.
+//
+// DIESELBE RECHNUNG wie PartCrc32 in std/fs/part.lyx:110 (reflektierte
+// IEEE-802.3-CRC-32, Polynom 0xEDB88320) -- die beiden muessen uebereinstimmen.
+// Hier eigenstaendig und nicht importiert, weil std.image sonst von
+// std.fs.part abhinge, also von der Partitionstabelle.
+//
+// Das Polynom steht als `0 - 306674912`: 0xEDB88320 passt nicht als
+// positives Literal in die Rechnung, und `>> 1` ist in Lyx arithmetisch --
+// darum die Maske 0x7FFFFFFF nach jedem Schub.
+fn pngCrc32(typ0: int64, typ1: int64, typ2: int64, typ3: int64,
+            daten: int64, len: int64): int64 {
+  var crc: int64 := 0xFFFFFFFF;
+  var t: int64 := 0;
+  while (t < 4) {
+    var tb: int64 := typ0;
+    if (t == 1) { tb := typ1; }
+    if (t == 2) { tb := typ2; }
+    if (t == 3) { tb := typ3; }
+    crc := crc ^ (tb & 0xFF);
+    var b0: int64 := 0;
+    while (b0 < 8) {
+      if ((crc & 1) != 0) { crc := ((crc >> 1) & 0x7FFFFFFF) ^ (0 - 306674912); }
+      else { crc := (crc >> 1) & 0x7FFFFFFF; }
+      b0 := b0 + 1;
+    }
+    t := t + 1;
+  }
+  var i: int64 := 0;
+  while (i < len) {
+    crc := crc ^ (peek8(daten + i) & 0xFF);
+    var b: int64 := 0;
+    while (b < 8) {
+      if ((crc & 1) != 0) { crc := ((crc >> 1) & 0x7FFFFFFF) ^ (0 - 306674912); }
+      else { crc := (crc >> 1) & 0x7FFFFFFF; }
+      b := b + 1;
+    }
+    i := i + 1;
+  }
+  return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF;
+}
+
+// #2794: ein CRC-Feld big-endian ablegen.
+fn pngPutCrc(p: int64, crc: int64): void {
+  poke8(p,     (crc >> 24) & 255);
+  poke8(p + 1, (crc >> 16) & 255);
+  poke8(p + 2, (crc >> 8)  & 255);
+  poke8(p + 3, crc & 255);
+}
+
 pub fn PngEncode(img: int64, outBuf: int64, maxLen: int64): int64 {
     var w:      int64 := peek64(img + GRF_OFF_WIDTH);
     var h:      int64 := peek64(img + GRF_OFF_HEIGHT);
@@ -271,12 +331,14 @@ pub fn PngEncode(img: int64, outBuf: int64, maxLen: int64): int64 {
     poke8(p,(w>>24)&255);poke8(p+1,(w>>16)&255);poke8(p+2,(w>>8)&255);poke8(p+3,w&255); p:=p+4;
     poke8(p,(h>>24)&255);poke8(p+1,(h>>16)&255);poke8(p+2,(h>>8)&255);poke8(p+3,h&255); p:=p+4;
     poke8(p,8);poke8(p+1,6);poke8(p+2,0);poke8(p+3,0);poke8(p+4,0); p:=p+5;
-    poke8(p,0);poke8(p+1,0);poke8(p+2,0);poke8(p+3,0); p:=p+4;  // CRC=0
+    // #2794: CRC ueber Typ + 13 Datenbyte. Die Daten beginnen 13 Byte vor p.
+    pngPutCrc(p, pngCrc32(0x49, 0x48, 0x44, 0x52, p - 13, 13)); p:=p+4;
 
     // IDAT chunk
     poke8(p,(idatSz>>24)&255);poke8(p+1,(idatSz>>16)&255);
     poke8(p+2,(idatSz>>8)&255);poke8(p+3,idatSz&255); p:=p+4;
     poke8(p,0x49);poke8(p+1,0x44);poke8(p+2,0x41);poke8(p+3,0x54); p:=p+4;
+    var idatStart: int64 := p;   // #2794: Anfang der IDAT-Daten fuer den CRC
 
     // zlib header: CMF=0x78, FLG=0x01  (0x78*256+0x01=30721, 30721%31=0)
     poke8(p,0x78);poke8(p+1,0x01); p:=p+2;
@@ -308,13 +370,16 @@ pub fn PngEncode(img: int64, outBuf: int64, maxLen: int64): int64 {
     poke8(p+2,(adlerA>>8)&255);poke8(p+3,adlerA&255);
     p += 4;
 
-    // IDAT CRC = 0
-    poke8(p,0);poke8(p+1,0);poke8(p+2,0);poke8(p+3,0); p:=p+4;
+    // #2794: CRC ueber Typ + den GANZEN zlib-Strom (idatSz Byte), der bei
+    // idatStart beginnt.
+    pngPutCrc(p, pngCrc32(0x49, 0x44, 0x41, 0x54, idatStart, p - idatStart)); p:=p+4;
 
     // IEND chunk
     poke8(p,0);poke8(p+1,0);poke8(p+2,0);poke8(p+3,0); p:=p+4;
     poke8(p,0x49);poke8(p+1,0x45);poke8(p+2,0x4E);poke8(p+3,0x44); p:=p+4;
-    poke8(p,0);poke8(p+1,0);poke8(p+2,0);poke8(p+3,0); p:=p+4;
+    // #2794: IEND hat keine Daten, der CRC steht also fest (0xAE426082) --
+    // gerechnet wird er trotzdem, damit nur EINE Rechnung im Spiel ist.
+    pngPutCrc(p, pngCrc32(0x49, 0x45, 0x4E, 0x44, 0, 0)); p:=p+4;
 
     free(filtBuf, filtSize);
     return p - outBuf;
