@@ -370,12 +370,55 @@ fn jpgDecodeBlock(ctx: int64, buf: int64, bufLen: int64, pBitPos: int64, compIdx
 // JpegMeta — parse header only (width, height, channels, format)
 // ============================================================================
 
+// #2787: Die JFIF-Dichte aus einem APP0-Abschnitt.
+//
+// Aufbau nach der Laenge (JFIF 1.02, Abschnitt 5): "JFIF\0" (5 Byte), Fassung
+// (2), EINHEIT (1), Xdensity (2), Ydensity (2). Die Einheit ist 0 = keine (nur
+// Seitenverhaeltnis), 1 = Punkte je Zoll, 2 = je Zentimeter.
+//
+// Geprueft wird die Kennung "JFIF": APP0 tragen auch andere Erzeuger, und deren
+// Daten an diesen Stellen zu lesen hiesse, eine fremde Zahl als Aufloesung
+// auszugeben. Gelesen wird in Boxen, weil Lyx keine Mehrfachrueckgabe hat.
+fn jpgJfifDichte(buf: int64, pos: int64, segLen: int64, len: int64,
+                 boxX: int64, boxY: int64, boxE: int64): int64 {
+    poke64(boxX, 0); poke64(boxY, 0); poke64(boxE, 0);
+    if (segLen < 16) { return 0; }
+    if (pos + 14 > len) { return 0; }
+    if (peek8(buf + pos + 2) != 0x4A) { return 0; }
+    if (peek8(buf + pos + 3) != 0x46) { return 0; }
+    if (peek8(buf + pos + 4) != 0x49) { return 0; }
+    if (peek8(buf + pos + 5) != 0x46) { return 0; }
+    if (peek8(buf + pos + 6) != 0x00) { return 0; }
+    poke64(boxE, peek8(buf + pos + 9));
+    poke64(boxX, jpgGet16BE(buf, pos + 10));
+    poke64(boxY, jpgGet16BE(buf, pos + 12));
+    return 1;
+}
+
+// #2787: Dichte und Einheit ablegen. Einheit 0 heisst "nur Seitenverhaeltnis"
+// -- der Zaehler wird dann mit GRF_RESUNIT_NONE abgelegt und nicht als Zoll
+// ausgegeben. BEIDE Lesewege rufen diese Funktion: JpegMeta und JpegDecode
+// haben je eine eigene Markenschleife, und zwei Ablagen waeren zwei Stellen,
+// die uebereinstimmen muessten.
+fn jpgSetzeDichte(img: int64, x: int64, y: int64, e: int64): void {
+    if (x <= 0 || y <= 0) { return; }
+    poke64(img + GRF_OFF_RES_X, x);
+    poke64(img + GRF_OFF_RES_Y, y);
+    if (e == 1)      { poke64(img + GRF_OFF_RESUNIT, GRF_RESUNIT_INCH); }
+    else if (e == 2) { poke64(img + GRF_OFF_RESUNIT, GRF_RESUNIT_CM); }
+    else             { poke64(img + GRF_OFF_RESUNIT, GRF_RESUNIT_NONE); }
+}
+
 pub fn JpegMeta(buf: int64, len: int64, img: int64): int64 {
     if (len < 4) { return 0; }
     if (peek8(buf) != 0xFF || peek8(buf + 1) != 0xD8) { return 0; }
 
     var pos: int64 := 2;
     var done: int64 := 0;
+    // #2787: Boxen fuer die JFIF-Dichte. APP0 steht in einer JFIF-Datei VOR
+    // dem SOF0, ist also beim Ablegen schon gelesen.
+    var jbX: int64 := alloc(8); var jbY: int64 := alloc(8); var jbE: int64 := alloc(8);
+    poke64(jbX, 0); poke64(jbY, 0); poke64(jbE, 0);
     while (done == 0 && pos + 3 < len) {
         if (peek8(buf + pos) != 0xFF) { return 0; }
         var mtype: int64 := peek8(buf + pos + 1);
@@ -386,6 +429,7 @@ pub fn JpegMeta(buf: int64, len: int64, img: int64): int64 {
             // No length field
         } else {
             var segLen: int64 := jpgGet16BE(buf, pos);
+            if (mtype == 0xE0) { jpgJfifDichte(buf, pos, segLen, len, jbX, jbY, jbE); }   // #2787
             if (mtype == 0xC0) {
                 // SOF0: Baseline DCT
                 var h: int64 := jpgGet16BE(buf, pos + 3);
@@ -396,8 +440,10 @@ pub fn JpegMeta(buf: int64, len: int64, img: int64): int64 {
                 poke64(img + GRF_OFF_CHANNELS, ncomp);
                 poke64(img + GRF_OFF_DEPTH,    8);
                 poke64(img + GRF_OFF_FORMAT,   GRF_FMT_JPEG);
+    GrfResetResolution(img);   // #2787
                 poke64(img + GRF_OFF_PIXELS,   0);
                 poke64(img + GRF_OFF_PIXLEN,   0);
+                jpgSetzeDichte(img, peek64(jbX), peek64(jbY), peek64(jbE));   // #2787
                 return 1;
             } else if (mtype == 0xC2) {
                 // Progressive JPEG — not supported
@@ -432,6 +478,13 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
     var done:   int64 := 0;
     var mtype:  int64 := 0;
 
+    // #2787: dieselben Boxen wie in JpegMeta. JpegDecode hat eine EIGENE
+    // Markenschleife; die Dichte muss hier also eigens gelesen werden, sonst
+    // traegt ein dekodiertes Bild die Angabe nicht, ein nur gelesenes aber
+    // schon -- zwei Wege, zwei Antworten.
+    var dbX: int64 := alloc(8); var dbY: int64 := alloc(8); var dbE: int64 := alloc(8);
+    poke64(dbX, 0); poke64(dbY, 0); poke64(dbE, 0);
+
     // Parse markers until SOS
     while (done == 0 && pos + 3 < len) {
         if (peek8(buf + pos) != 0xFF) { free(ctx, JCX_SIZE); return 0; }
@@ -445,6 +498,7 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
             // No segment length
         } else {
             var segLen: int64 := jpgGet16BE(buf, pos);
+            if (mtype == 0xE0) { jpgJfifDichte(buf, pos, segLen, len, dbX, dbY, dbE); }   // #2787
             if (mtype == 0xC0) {
                 // SOF0
                 h := jpgGet16BE(buf, pos + 3);
@@ -707,8 +761,10 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
     poke64(img + GRF_OFF_CHANNELS, 4);
     poke64(img + GRF_OFF_DEPTH,    8);
     poke64(img + GRF_OFF_FORMAT,   GRF_FMT_JPEG);
+    GrfResetResolution(img);   // #2787
     poke64(img + GRF_OFF_PIXELS,   pixels);
     poke64(img + GRF_OFF_PIXLEN,   pixLen);
+    jpgSetzeDichte(img, peek64(dbX), peek64(dbY), peek64(dbE));   // #2787
     return 1;
 }
 

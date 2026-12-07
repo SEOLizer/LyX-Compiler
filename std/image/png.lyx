@@ -81,6 +81,10 @@ pub fn PngDecode(buf: int64, len: int64, img: int64): int64 {
     var ct1:   int64 := 0;
     var ct2:   int64 := 0;
     var ct3:   int64 := 0;
+    // #2787: was ein pHYs-Block hergibt. 0/0/0 heisst "keiner da".
+    var physX: int64 := 0;
+    var physY: int64 := 0;
+    var physE: int64 := 0;
 
     while (running != 0 && pos + 8 <= len) {
         cLen := pngGet32(buf, pos);
@@ -91,6 +95,14 @@ pub fn PngDecode(buf: int64, len: int64, img: int64): int64 {
         // IDAT = 0x49 0x44 0x41 0x54
         if (ct0 == 0x49 && ct1 == 0x44 && ct2 == 0x41 && ct3 == 0x54) {
             idatTotal += cLen;
+        }
+        // #2787: pHYs = 'p','H','Y','s'. Gelesen wird er im ERSTEN Durchgang,
+        // der ohnehin ueber alle Bloecke laeuft -- ein zweiter Durchlauf waere
+        // eine zweite Stelle, die mit der ersten uebereinstimmen muesste.
+        if (ct0 == 0x70 && ct1 == 0x48 && ct2 == 0x59 && ct3 == 0x73 && cLen == 9) {
+            physX := pngGet32(buf, pos + 8);
+            physY := pngGet32(buf, pos + 12);
+            physE := peek8(buf + pos + 16);
         }
         // IEND = 0x49 0x45 0x4E 0x44
         if (ct0 == 0x49 && ct1 == 0x45 && ct2 == 0x4E && ct3 == 0x44) {
@@ -189,6 +201,16 @@ pub fn PngDecode(buf: int64, len: int64, img: int64): int64 {
     poke64(img + GRF_OFF_CHANNELS, 4);
     poke64(img + GRF_OFF_DEPTH,    8);
     poke64(img + GRF_OFF_FORMAT,   GRF_FMT_PNG);
+    GrfResetResolution(img);   // #2787: erst unbekannt, dann was dasteht
+    // #2787: Einheit 1 ist Meter, 0 heisst "unbekannt" -- dann traegt der Block
+    // nur ein Seitenverhaeltnis, und eine Laengenangabe daraus zu machen waere
+    // erfunden. Der Zaehler wird trotzdem uebernommen, mit Einheit NONE.
+    if (physX > 0 && physY > 0) {
+        poke64(img + GRF_OFF_RES_X, physX);
+        poke64(img + GRF_OFF_RES_Y, physY);
+        if (physE == 1) { poke64(img + GRF_OFF_RESUNIT, GRF_RESUNIT_METER); }
+        else            { poke64(img + GRF_OFF_RESUNIT, GRF_RESUNIT_NONE); }
+    }
     poke64(img + GRF_OFF_PIXELS,   pixels);
     poke64(img + GRF_OFF_PIXLEN,   pixLen);
     return 1;
@@ -314,7 +336,28 @@ pub fn PngEncode(img: int64, outBuf: int64, maxLen: int64): int64 {
     var nBlocks: int64 := (filtSize + 65534) / 65535;
     var deflSz:  int64 := nBlocks * 5 + filtSize;
     var idatSz:  int64 := 2 + deflSz + 4;             // zlib header + deflate + adler32
-    var totalSz: int64 := 8 + 25 + 4 + 4 + idatSz + 4 + 12;
+    // #2787: pHYs ist 21 Byte (4 Laenge + 4 Typ + 9 Daten + 4 CRC) und steht
+    // nur da, wenn das Bild eine Aufloesung TRAEGT. Ohne Angabe bleibt die
+    // Datei byte-identisch zu vorher -- eine erfundene Vorgabe waere eine
+    // Falschaussage ueber das Bild.
+    var resE: int64 := peek64(img + GRF_OFF_RESUNIT);
+    var resX: int64 := peek64(img + GRF_OFF_RES_X);
+    var resY: int64 := peek64(img + GRF_OFF_RES_Y);
+    var phys: int64 := 0;
+    var ppmX: int64 := 0;
+    var ppmY: int64 := 0;
+    if (resE != GRF_RESUNIT_NONE && resX > 0 && resY > 0) {
+        // PNG kennt nur "unbekannt" und "Pixel je Meter" (IEC 61966-2-1,
+        // Abschnitt 11.3.5.3). Zoll und Zentimeter werden deshalb UMGERECHNET
+        // und nicht als eigene Einheit geschrieben; die Rundung in
+        // GrfDpiNachMeter ist so gewaehlt, dass 300 dpi auf 11811 fuehrt --
+        // derselbe Wert, den PIL und ImageMagick schreiben.
+        if (resE == GRF_RESUNIT_METER) { ppmX := resX; ppmY := resY; }
+        if (resE == GRF_RESUNIT_INCH)  { ppmX := GrfDpiNachMeter(resX); ppmY := GrfDpiNachMeter(resY); }
+        if (resE == GRF_RESUNIT_CM)    { ppmX := resX * 100; ppmY := resY * 100; }
+        if (ppmX > 0 && ppmY > 0) { phys := 21; }
+    }
+    var totalSz: int64 := 8 + 25 + 4 + 4 + idatSz + 4 + 12 + phys;
 
     if (maxLen < totalSz) { free(filtBuf, filtSize); return 0; }
 
@@ -333,6 +376,22 @@ pub fn PngEncode(img: int64, outBuf: int64, maxLen: int64): int64 {
     poke8(p,8);poke8(p+1,6);poke8(p+2,0);poke8(p+3,0);poke8(p+4,0); p:=p+5;
     // #2794: CRC ueber Typ + 13 Datenbyte. Die Daten beginnen 13 Byte vor p.
     pngPutCrc(p, pngCrc32(0x49, 0x48, 0x44, 0x52, p - 13, 13)); p:=p+4;
+
+    // #2787: pHYs MUSS vor dem ersten IDAT stehen (IEC 61966-2-1, Abschnitt
+    // 5.6: "before the first IDAT chunk"). Hinter IDAT wuerden strenge Leser
+    // ihn verwerfen, und nachsichtige wuerden ihn verschieden behandeln --
+    // dann haette dieselbe Datei je Leser eine andere Aufloesung.
+    if (phys != 0) {
+        poke8(p,0);poke8(p+1,0);poke8(p+2,0);poke8(p+3,9); p:=p+4;
+        poke8(p,0x70);poke8(p+1,0x48);poke8(p+2,0x59);poke8(p+3,0x73); p:=p+4;  // 'pHYs'
+        var pd: int64 := p;
+        poke8(p,(ppmX>>24)&255);poke8(p+1,(ppmX>>16)&255);
+        poke8(p+2,(ppmX>>8)&255);poke8(p+3,ppmX&255); p:=p+4;
+        poke8(p,(ppmY>>24)&255);poke8(p+1,(ppmY>>16)&255);
+        poke8(p+2,(ppmY>>8)&255);poke8(p+3,ppmY&255); p:=p+4;
+        poke8(p, 1); p:=p+1;                                   // Einheit 1 = Meter
+        pngPutCrc(p, pngCrc32(0x70, 0x48, 0x59, 0x73, pd, 9)); p:=p+4;
+    }
 
     // IDAT chunk
     poke8(p,(idatSz>>24)&255);poke8(p+1,(idatSz>>16)&255);

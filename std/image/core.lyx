@@ -11,7 +11,7 @@ import std.alloc;
 import std.fs;
 
 // ============================================================================
-// GrfImage Struct Offsets (all fields are int64, total 56 bytes)
+// GrfImage Struct Offsets (all fields are int64, total 80 bytes; 56 bis #2787)
 // ============================================================================
 
 pub con GRF_OFF_WIDTH:    int64 := 0;
@@ -21,7 +21,31 @@ pub con GRF_OFF_DEPTH:    int64 := 24;
 pub con GRF_OFF_FORMAT:   int64 := 32;
 pub con GRF_OFF_PIXELS:   int64 := 40;
 pub con GRF_OFF_PIXLEN:   int64 := 48;
-pub con GRF_SIZE:         int64 := 56;
+
+// #2787: Die Aufloesung. Ohne sie sind ein 300-dpi-Scan und ein
+// 72-dpi-Schnappschuss derselben Pixelzahl nach dem Laden nicht mehr zu
+// unterscheiden, und wer ein Bild fuer den Druck erzeugt, kann die Angabe
+// nicht hineinschreiben -- jedes Programm nimmt dann seine Vorgabe an und
+// skaliert falsch.
+//
+// Die EINHEIT wird mitgefuehrt und nicht auf dpi gerechnet: PNG und BMP zaehlen
+// in Pixel je METER, TIFF und JFIF kennen Zoll und Zentimeter, und TIFF
+// zusaetzlich "ohne Einheit" (Tag 296 = 1), was ein reines Seitenverhaeltnis
+// bedeutet. Wer beim Lesen auf dpi rundet, verliert diesen Fall und macht aus
+// 2835 px/m die 71,9 dpi, die beim Zurueckschreiben nicht mehr 2835 ergeben.
+//
+// 0 heisst UNBEKANNT, nicht 0 dpi. Ein Decoder, der nichts gefunden hat, laesst
+// die Felder auf 0, und ein Encoder schreibt dann keine Angabe -- eine
+// erfundene Vorgabe waere eine Falschaussage ueber die Datei.
+pub con GRF_OFF_RES_X:    int64 := 56;
+pub con GRF_OFF_RES_Y:    int64 := 64;
+pub con GRF_OFF_RESUNIT:  int64 := 72;
+pub con GRF_SIZE:         int64 := 80;
+
+pub con GRF_RESUNIT_NONE:  int64 := 0;   // unbekannt / nur Seitenverhaeltnis
+pub con GRF_RESUNIT_METER: int64 := 1;   // Pixel je Meter (PNG pHYs, BMP)
+pub con GRF_RESUNIT_INCH:  int64 := 2;   // Pixel je Zoll (TIFF 296=2, JFIF 1)
+pub con GRF_RESUNIT_CM:    int64 := 3;   // Pixel je Zentimeter (TIFF 296=3, JFIF 2)
 
 // ============================================================================
 // Format Constants
@@ -43,6 +67,61 @@ pub con GRF_FMT_AVIF:    int64 := 7;
 // Allocates GrfImage struct + RGBA8 pixel buffer (w*h*4 bytes).
 // Canonical format: 4 channels, 8 bits/channel, RGBA row-major top-down.
 // Returns img pointer (int64), or 0 on invalid dimensions.
+// #2787: Die Aufloesung setzen und lesen. Ueber Funktionen und nicht ueber die
+// Offsets, weil der Zaehler ohne seine EINHEIT keine Aussage ist -- die beiden
+// gehoeren zusammen gesetzt, sonst steht im Bild eine Zahl ohne Bedeutung.
+// #2787: Die Aufloesung auf "unbekannt" setzen.
+//
+// JEDER Decoder ruft das, BEVOR er etwas sucht -- und nicht nur, wenn er etwas
+// findet. Der Grund steht in std/pdf/imagefile.lyx:36: dort wird die Struktur
+// mit `alloc(GRF_SIZE)` selbst angelegt, ohne sie zu nullen. Ein Decoder, der
+// die Felder nur im Fundfall schreibt, liesse dort stehen, was der Allokator
+// gerade hergab -- und std/alloc.lyx gibt kleine Bloecke aus einem Pool wieder
+// aus. Ein Bild ohne Angabe truege dann die Aufloesung des vorigen.
+pub fn GrfResetResolution(img: int64): void {
+    if (img == 0) { return; }
+    poke64(img + GRF_OFF_RES_X,   0);
+    poke64(img + GRF_OFF_RES_Y,   0);
+    poke64(img + GRF_OFF_RESUNIT, GRF_RESUNIT_NONE);
+}
+
+pub fn GrfSetResolution(img: int64, x: int64, y: int64, einheit: int64): bool {
+    if (img == 0) { return false; }
+    if (einheit < GRF_RESUNIT_NONE || einheit > GRF_RESUNIT_CM) { return false; }
+    // Ein Zaehler ohne Einheit und eine Einheit ohne Zaehler werden ABGEWIESEN
+    // und nicht halb uebernommen: beides waere eine Datei, die etwas behauptet,
+    // was sie nicht sagt.
+    if (einheit == GRF_RESUNIT_NONE) {
+        if (x != 0 || y != 0) { return false; }
+    } else {
+        if (x <= 0 || y <= 0) { return false; }
+    }
+    poke64(img + GRF_OFF_RES_X,   x);
+    poke64(img + GRF_OFF_RES_Y,   y);
+    poke64(img + GRF_OFF_RESUNIT, einheit);
+    return true;
+}
+
+pub fn GrfResX(img: int64): int64    { if (img == 0) { return 0; } return peek64(img + GRF_OFF_RES_X); }
+pub fn GrfResY(img: int64): int64    { if (img == 0) { return 0; } return peek64(img + GRF_OFF_RES_Y); }
+pub fn GrfResUnit(img: int64): int64 { if (img == 0) { return GRF_RESUNIT_NONE; } return peek64(img + GRF_OFF_RESUNIT); }
+
+// #2787: Zoll nach Pixel je Meter. 1 Zoll = 2,54 cm, also dpi * 10000 / 254.
+// Gerundet wird auf die naechste Ganzzahl (daher + 127), damit 300 dpi auf
+// 11811 fuehrt -- derselbe Wert, den PIL und ImageMagick schreiben. Abgeschnitten
+// waeren es 11810, und ein Rundlauf durch PNG gaebe dann 299 dpi zurueck.
+pub fn GrfDpiNachMeter(dpi: int64): int64 {
+    if (dpi <= 0) { return 0; }
+    return (dpi * 10000 + 127) / 254;
+}
+
+// Und zurueck. Dieselbe Rundung in die andere Richtung, damit
+// GrfMeterNachDpi(GrfDpiNachMeter(d)) == d gilt.
+pub fn GrfMeterNachDpi(ppm: int64): int64 {
+    if (ppm <= 0) { return 0; }
+    return (ppm * 254 + 5000) / 10000;
+}
+
 pub fn GrfImageAlloc(w: int64, h: int64): int64 {
     if (w <= 0 || h <= 0) { return 0; }
     var img: int64 := alloc(GRF_SIZE);
@@ -57,6 +136,9 @@ pub fn GrfImageAlloc(w: int64, h: int64): int64 {
     poke64(img + GRF_OFF_FORMAT,   GRF_FMT_UNKNOWN);
     poke64(img + GRF_OFF_PIXELS,   pixels);
     poke64(img + GRF_OFF_PIXLEN,   pixLen);
+    poke64(img + GRF_OFF_RES_X,    0);          // #2787: 0 = unbekannt
+    poke64(img + GRF_OFF_RES_Y,    0);
+    poke64(img + GRF_OFF_RESUNIT,  GRF_RESUNIT_NONE);
     return img;
 }
 
