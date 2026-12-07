@@ -131,7 +131,21 @@ if [ -d "$TMP/exp" ]; then
   # dieselbe Form und machten aus 130 Units 136 Eintraege.
   units_zeilen() { awk '/^\[build\.units\]/{s=1;next} /^\[/{s=0} s&&/=/{print $1}' "$1"; }
   n_key="$(units_zeilen "$TMP/exp/lyx.toml" | wc -l)"
-  n_eins="$(find std -maxdepth 1 -name '*.lyx' | wc -l)"
+  # #2665: Sondendateien zaehlen auf KEINER Seite mit.
+  #
+  # Seit `make test` parallel faehrt (#2773) laufen daneben
+  # tests/ffi_herkunft_2202_test.sh und tests/ffi_unit_trust_test.sh, und die
+  # legen ihre Sonde AUSDRUECKLICH in $ROOT/std/ ab -- anders koennen sie nicht
+  # pruefen, dass das FFI-Vertrauen am Pfad im std-Baum haengt. Beide heissen
+  # `_...lyx`. Der toml-Erzeuger liest die Platte und nimmt so eine Sonde mit,
+  # der Vergleich kippte dadurch je nach Zeitpunkt: gemessen einmal
+  # "131 erwartet 132" und einmal "132 erwartet 133", beides ohne eine einzige
+  # Codeaenderung.
+  #
+  # Verglichen wird deshalb weiter Platte gegen toml -- aber auf beiden Seiten
+  # ohne die Sonden. Nur eine Seite zu filtern verschiebt den Fehler bloss.
+  n_key="$(units_zeilen "$TMP/exp/lyx.toml" | grep -cv '^_')"
+  n_eins="$(find std -maxdepth 1 -name '*.lyx' ! -name '_*' | wc -l)"
   if [ "$n_key" -eq "$n_eins" ]; then
     ok "[build.units] traegt alle $n_eins einstufigen std-Units"
   else
