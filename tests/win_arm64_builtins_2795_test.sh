@@ -1,0 +1,222 @@
+#!/usr/bin/env bash
+# tests/win_arm64_builtins_2795_test.sh — #2795: windows-arm64 auf den Stand
+# von win64 nachgezogen.
+#
+# BEFUND, der zu diesem Test fuehrte (gemessen am Erzeugnis, 1.2.60B):
+#   * Das PE hatte KEINE beschreibbare Sektion. EmitARM64 legt fuer jeden
+#     Zugriff auf eine Modulvariable einen Literal-Pool-Platz an
+#     (LDR x9,[pc+8]; B +12; .quad 0) und merkt {Platz, gIdx}; die Adresse
+#     backt der SCHREIBER. Der ELF-Weg tat das, der PE-Weg nicht — die .quad
+#     blieb 0, jeder Zugriff las Adresse 0. Nichts meldete es.
+#   * Der Windows-Zweig von emitBuiltinCall wies reine Rechnungen ab
+#     (StrLen, IntToStr, Bitwerke): von 60 Testprogrammen uebersetzten
+#     windows-arm64 acht, arm64-Linux 28 — bei identischem Rumpf.
+#   * Vier Abbruchwege (throw, Zusicherung, Bereich, panic) und die
+#     SIMD-Anlage emittierten `MOVZ x8,#93; SVC` bzw. mmap, also rohe
+#     Linux-Syscalls im PE. Auf dem Geraet trifft die Nummer einen fremden
+#     NT-Dienst: der Abbruch bricht nicht ab.
+#
+# WARUM AM ERZEUGNIS GEMESSEN WIRD: ein ARM64-PE laeuft hier nicht (kein
+# Geraet, und wine bringt keinen ARM64-Emulator mit). Geprueft wird deshalb
+# zweierlei, und beides deterministisch:
+#   1. am PE: gebackene Adressen, Basisrelocations, Importtabelle, KEIN SVC,
+#      kein unpatchter BL-Platzhalter, 8-Ausrichtung des Thunk-Feldes;
+#   2. die WERTE derselben Builtin-Ruempfe auf linux-arm64 unter qemu — sie
+#      gehen denselben IR-Weg und sind bis auf die Speicheranforderung
+#      byteweise derselbe Code.
+# Punkt 1 ist der Teil, der die Windows-Luecke bewacht.
+set -u
+cd "$(dirname "$0")/.."
+LYXC=${LYXC:-./lyxc}
+_g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] && . "$_g"
+TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
+PASS=0; FAIL=0
+ok()  { echo "PASS: $1"; PASS=$((PASS+1)); }
+bad() { echo "FAIL: $1"; FAIL=$((FAIL+1)); }
+pruefe() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (erwartet '$3', erhalten '$2')"; fi; }
+
+# ---------------------------------------------------------------- Programme
+cat > "$TMP/voll.lyx" <<'EOF'
+import src.std.io
+var zaehler: int64 := 41;
+fn main(): int64 {
+  zaehler := zaehler + 1;
+  PrintInt(zaehler); PrintLn("");
+  PrintLn(IntToStr(StrLen("abcdef")));
+  PrintInt(rotl32(1, 31)); PrintLn("");
+  PrintInt(popcount(255)); PrintLn("");
+  PrintBool(true);
+  PrintLn(FloatToStr(2.5, 6));
+  PrintF64(1.5);
+  var fd: int64 := sys_open("a.txt"c, 577, 420);
+  var n: int64 := sys_write(fd, "hallo\n"c as int64, 6);
+  var p: int64 := sys_seek(fd, 0, 0);
+  sys_close(fd);
+  var puffer: int64 := alloc(64);
+  var fd2: int64 := sys_open("a.txt"c, 0, 0);
+  var m: int64 := sys_read(fd2, puffer, 64);
+  sys_close(fd2);
+  sys_unlink("a.txt"c);
+  var ts: int64 := alloc(16);
+  clock_gettime(0, ts);
+  var r: int64 := alloc(8);
+  sys_getrandom(r, 8, 0);
+  PrintInt(GetArgC() + n + p + m); PrintLn("");
+  return 0;
+}
+EOF
+# Ohne Datei-, Zeit- und Zufallsaufrufe: die Gegenprobe zur Zuordnung.
+cat > "$TMP/schmal.lyx" <<'EOF'
+import src.std.io
+fn main(): int64 { PrintLn("nur Ausgabe"); return 0; }
+EOF
+cat > "$TMP/sock.lyx" <<'EOF'
+fn main(): int64 { return sys_socket(2, 1, 0); }
+EOF
+
+# ------------------------------------------------------- 1. PE-Pruefstueck
+if ! "$LYXC" --std-path=. --target=windows-arm64 "$TMP/voll.lyx" -o "$TMP/voll.exe" > "$TMP/voll.log" 2>&1; then
+  bad "windows-arm64 uebersetzt das Pruefprogramm"
+  sed -n '1,8p' "$TMP/voll.log"
+else
+  ok "windows-arm64 uebersetzt das Pruefprogramm"
+fi
+"$LYXC" --std-path=. --target=windows-arm64 "$TMP/schmal.lyx" -o "$TMP/schmal.exe" > /dev/null 2>&1
+
+cat > "$TMP/pe.py" <<'PY'
+import sys, struct
+d = open(sys.argv[1], 'rb').read()
+pe = struct.unpack_from('<I', d, 0x3c)[0]
+nsec = struct.unpack_from('<H', d, pe + 6)[0]
+optsz = struct.unpack_from('<H', d, pe + 20)[0]
+base = struct.unpack_from('<Q', d, pe + 24 + 24)[0]
+sec = {}
+for i in range(nsec):
+    o = pe + 24 + optsz + i * 40
+    nm = d[o:o+8].rstrip(b'\0').decode()
+    vs, rva, raw, ptr = struct.unpack_from('<IIII', d, o + 8)
+    ch = struct.unpack_from('<I', d, o + 36)[0]
+    sec[nm] = (vs, rva, raw, ptr, ch)
+out = {}
+out['sektionen'] = " ".join(sorted(sec))
+out['data_schreibbar'] = "ja" if ('.data' in sec and (sec['.data'][4] & 0x80000000)) else "nein"
+tvs, trva, traw, tptr, _ = sec['.text']
+txt = d[tptr:tptr+traw]
+out['svc'] = sum(1 for k in range(0, len(txt)-3, 4) if txt[k:k+4] == b'\x01\x00\x00\xd4')
+out['blnull'] = sum(1 for k in range(0, len(txt)-3, 4) if txt[k:k+4] == b'\x00\x00\x00\x94')
+# Basisrelocations: jeder DIR64-Eintrag muss in .data zeigen
+dvs, drva, draw, dptr, _ = sec['.data']
+rvs, rrva, rraw, rptr, _ = sec['.reloc']
+rdir, rdirsz = struct.unpack_from('<II', d, pe + 24 + 112 + 5 * 8)
+o, ende, n_ok, n_bad = rptr, rptr + rvs, 0, 0
+while o < ende:
+    page, size = struct.unpack_from('<II', d, o)
+    if size < 8: break
+    for k in range((size - 8) // 2):
+        e = struct.unpack_from('<H', d, o + 8 + k * 2)[0]
+        if e == 0: continue
+        if (e >> 12) != 10: n_bad += 1; continue
+        fo = tptr + (page + (e & 0xFFF) - trva)
+        val = struct.unpack_from('<Q', d, fo)[0]
+        if base + drva <= val < base + drva + dvs: n_ok += 1
+        else: n_bad += 1
+    o += size
+out['reloc_dir_groesse'] = "passt" if rdirsz == rvs else f"{rdirsz}!={rvs}"
+out['reloc_in_data'] = n_ok
+out['reloc_falsch'] = n_bad
+# Importtabelle
+iatrva, iatsz = struct.unpack_from('<II', d, pe + 24 + 112 + 12 * 8)
+out['iat_ausgerichtet'] = "ja" if (base + iatrva) % 8 == 0 else "nein"
+def fo(rva):
+    for nm,(vs,r,raw,ptr,ch) in sec.items():
+        if r <= rva < r + max(vs, raw): return ptr + (rva - r)
+imp, impsz = struct.unpack_from('<II', d, pe + 24 + 112 + 1 * 8)
+o = fo(imp); dlls = []; namen = {}; slot = {}
+while True:
+    oft, ts, fc, nmr, ft = struct.unpack_from('<IIIII', d, o)
+    if oft == 0 and nmr == 0: break
+    p = fo(nmr); dlls.append(d[p:d.index(b'\0', p)].decode().lower())
+    k = fo(oft); s = (base + ft - (base + iatrva)) // 8
+    while True:
+        v = struct.unpack_from('<Q', d, k)[0]
+        if v == 0: break
+        q = fo(v) + 2
+        nm = d[q:d.index(b'\0', q)].decode()
+        namen[nm] = True; slot[s] = nm
+        k += 8; s += 1
+    o += 20
+out['dlls'] = " ".join(sorted(dlls))
+out['importe'] = len(namen)
+# ADRP x9 + LDR x9,[x9,#imm] -> getroffene Importe
+getroffen = {}; krumm = 0
+for k in range(0, len(txt)-7, 4):
+    w, w2 = struct.unpack_from('<II', txt, k)
+    if (w & 0x9F00001F) == 0x90000009 and (w2 & 0xFFC003FF) == 0xF9400129:
+        immlo = (w >> 29) & 3; immhi = (w >> 5) & 0x7FFFF
+        if immhi >= (1 << 18): immhi -= (1 << 19)
+        tgt = ((((base + trva + k) >> 12) + ((immhi << 2) | immlo)) << 12) + ((w2 >> 10 & 0xFFF) * 8)
+        off = tgt - (base + iatrva)
+        if off < 0 or off % 8 or (off // 8) not in slot: krumm += 1
+        else: getroffen[slot[off // 8]] = getroffen.get(slot[off // 8], 0) + 1
+out['iat_ziele_krumm'] = krumm
+out['getroffen'] = ",".join(sorted(getroffen))
+for k, v in out.items(): print(f"{k}={v}")
+PY
+
+eval "$(python3 "$TMP/pe.py" "$TMP/voll.exe" | sed 's/^/V_/;s/=/="/;s/$/"/')"
+eval "$(python3 "$TMP/pe.py" "$TMP/schmal.exe" | sed 's/^/S_/;s/=/="/;s/$/"/')"
+
+pruefe "PE hat vier Sektionen, .data darunter" "$V_sektionen" ".data .rdata .reloc .text"
+pruefe ".data ist beschreibbar (MEM_WRITE)"   "$V_data_schreibbar" "ja"
+pruefe "kein roher Linux-Syscall (SVC) im .text" "$V_svc" "0"
+pruefe "kein unpatchter BL-Platzhalter (BL +0)"  "$V_blnull" "0"
+pruefe "Thunk-Feld der Importtabelle 8-ausgerichtet" "$V_iat_ausgerichtet" "ja"
+pruefe "kein ADRP/LDR-Ziel neben einem IAT-Platz"    "$V_iat_ziele_krumm" "0"
+pruefe "Groesse im BaseReloc-Verzeichnis passt"      "$V_reloc_dir_groesse" "passt"
+pruefe "keine Basisreloc ausserhalb von .data"       "$V_reloc_falsch" "0"
+if [ "$V_reloc_in_data" -ge 1 ]; then ok "Modulvariablen-Adressen gebacken und per DIR64 verschiebbar ($V_reloc_in_data)"
+else bad "keine DIR64-Reloc auf .data — die Adressplaetze blieben 0 (der Befund von #2795)"; fi
+pruefe "drei DLLs plus System-CRT im Import"         "$V_dlls" "bcrypt.dll kernel32.dll msvcrt.dll user32.dll"
+
+# Zuordnung ist nicht pauschal: beide Seiten messen.
+for f in CreateFileA ReadFile WriteFile CloseHandle SetFilePointerEx DeleteFileA \
+         GetSystemTimePreciseAsFileTime BCryptGenRandom __getmainargs GetStdHandle; do
+  case ",$V_getroffen," in *",$f,"*) ok "$f wird aufgerufen" ;; *) bad "$f fehlt im Erzeugnis" ;; esac
+done
+for f in CreateFileA BCryptGenRandom __getmainargs GetSystemTimePreciseAsFileTime CreatePipe; do
+  case ",$S_getroffen," in
+    *",$f,"*) bad "$f wird auch ohne den zugehoerigen Aufruf gerufen (zu weite Zuordnung)" ;;
+    *) ok "$f bleibt ungerufen, solange das Programm es nicht braucht" ;;
+  esac
+done
+
+# ------------------------------------------- 2. roher Socket-Syscall: laut
+if "$LYXC" --std-path=. --target=windows-arm64 "$TMP/sock.lyx" -o "$TMP/sock.exe" > "$TMP/sock.log" 2>&1; then
+  bad "sys_socket uebersetzt fuer windows-arm64 (stiller Durchfall)"
+else
+  if grep -q "roher Linux-Syscall" "$TMP/sock.log" && grep -qi "winsock" "$TMP/sock.log"; then
+    ok "sys_socket laut abgewiesen, Winsock genannt"
+  else
+    bad "sys_socket abgewiesen, aber ohne Begruendung"
+  fi
+fi
+
+# ------------------------------------- 3. Werte auf linux-arm64 unter qemu
+if command -v qemu-aarch64 > /dev/null 2>&1 && [ -d /usr/aarch64-linux-gnu ]; then
+  if "$LYXC" --std-path=. --target=arm64 "$TMP/voll.lyx" -o "$TMP/voll.arm" > /dev/null 2>&1; then
+    ( cd "$TMP" && qemu-aarch64 -L /usr/aarch64-linux-gnu ./voll.arm > "$TMP/arm.out" 2>&1 )
+    erw=$(printf '42\n6\n2147483648\n8\ntrue\n2.500000\n1.500000\n13\n')   # 1 (argc) + 6 (geschrieben) + 0 (Lage) + 6 (gelesen)
+    if [ "$(cat "$TMP/arm.out")" = "$erw" ]; then
+      ok "gemeinsamer IR-Weg liefert auf linux-arm64 die richtigen WERTE"
+    else
+      bad "Werte auf linux-arm64 falsch: $(tr '\n' '|' < "$TMP/arm.out")"
+    fi
+  else
+    bad "arm64 uebersetzt das Pruefprogramm nicht"
+  fi
+else
+  echo "HINWEIS: qemu-aarch64 fehlt — Wertpruefung uebersprungen"
+fi
+
+echo "$PASS PASS, $FAIL FAIL"
+[ "$FAIL" -eq 0 ]

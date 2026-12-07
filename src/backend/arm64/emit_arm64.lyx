@@ -23,6 +23,7 @@
 
 import src.std.alloc;
 import src.emit_write;   // #1968: _irStrLenVorspann
+import src.backend.win_arm64;   // #2795: WAB_API_* -- EINE Tabelle fuer die Importe
 import src.backend.linux_syscalls;   // #2021
 pub con ARM64_X0:  int64 := 0;
 pub con ARM64_X1:  int64 := 1;
@@ -36,6 +37,12 @@ pub con ARM64_X8:  int64 := 8;   // indirect result / syscall number
 pub con ARM64_X9:  int64 := 9;   // scratch
 pub con ARM64_X10: int64 := 10;  // scratch
 pub con ARM64_X11: int64 := 11;  // #1776: scratch
+// #2795: die Win32-Schicht rechnet in x12..x15 (fluechtig nach AAPCS64, und
+// von den Builtin-Ruempfen hier nicht ueber einen Aufruf hinweg gehalten).
+pub con ARM64_X12: int64 := 12;
+pub con ARM64_X13: int64 := 13;
+pub con ARM64_X14: int64 := 14;
+pub con ARM64_X15: int64 := 15;
 // #1776: x19..x24 sind nach AAPCS64 callee-saved. Der erzeugte Code benutzt
 // sonst nur x0..x11. Der Formatierer (a64FloatToStr) benutzt sie und rettet
 // sie seit #2149 selbst — vorher verlor ein C-Aufrufer einer Lyx-.so dort
@@ -160,6 +167,13 @@ pub type EmitARM64 = class {
   // ruft, und ein ET_REL-Objekt erst recht.
   lebendBuf:     int64;
   winPatchBuf:   int64;
+  // #2795: Aufrufe von Win32-Funktionen stehen AM AUFRUFORT (ADRP x9 + LDR x9
+  // + BLR x9) statt in je einem eigenen Helfer-Stub im PE. Gemerkt wird
+  // {Code-Versatz des ADRP, API-Index}; den Platz im IAT rechnet der
+  // PE-Schreiber (wab_apiSlotOff), denn nur er kennt das Layout.
+  winIatBuf:     int64;
+  winIatCount:   int64;
+  winIatCap:     int64;
   winPatchCount: int64;
   winPatchCap:   int64;
   bumpGIdx:        int64;   // #2227: erstes der zwei Bump-Globals (Zeiger, Ende), -1 = noch keins
@@ -228,6 +242,9 @@ pub type EmitARM64 = class {
     self.winPatchCap   := 64;
     self.winPatchBuf   := alloc(self.winPatchCap * 16);
     self.winPatchCount := 0;
+    self.winIatCap     := 64;
+    self.winIatBuf     := alloc(self.winIatCap * 16);
+    self.winIatCount   := 0;
   }
 
   fn getGlobalRelocBuf(): int64   { return self.globalRelocBuf; }
@@ -243,6 +260,473 @@ pub type EmitARM64 = class {
   pub fn setLebend(buf: int64) { self.lebendBuf := buf; }
   pub fn getWinPatchBuf(): int64 { return self.winPatchBuf; }
   pub fn getWinPatchCount(): int64 { return self.winPatchCount; }
+
+  pub fn getWinIatBuf(): int64   { return self.winIatBuf; }
+  pub fn getWinIatCount(): int64 { return self.winIatCount; }
+
+  // #2795: ADRP+LDR+BLR auf den IAT-Platz der Funktion. Der Aufruf verwirft
+  // nach AAPCS64/Windows-ARM64 x0..x18; x19..x28 bleiben stehen, x30 rettet
+  // der Aufrufer (_winRahmen). x18 ist auf Windows das Plattformregister und
+  // wird hier nirgends benutzt.
+  fn _winApiRuf(apiIdx: int64) {
+    if self.winIatCount >= self.winIatCap {
+      var nc: int64 := self.winIatCap * 2;
+      var nb: int64 := alloc(nc * 16);
+      var i: int64 := 0;
+      while i < self.winIatCount * 16 { poke8(nb + i, peek8(self.winIatBuf + i)); i := i + 1; }
+      self.winIatBuf := nb;
+      self.winIatCap := nc;
+    }
+    poke64(self.winIatBuf + self.winIatCount * 16,     self.codeLen);
+    poke64(self.winIatBuf + self.winIatCount * 16 + 8, apiIdx);
+    self.winIatCount := self.winIatCount + 1;
+    self.emit32(0x90000009);   // ADRP x9, <IAT>   (nachgetragen)
+    self.emit32(0xF9400129);   // LDR  x9, [x9]    (nachgetragen)
+    self.emit32(0xD63F0120);   // BLR  x9
+  }
+
+  fn _winRahmen()    { self.emit32(0xF81F0FFE); }   // STR x30, [sp,#-16]!
+  fn _winRahmenAus() { self.emit32(0xF84107FE); }   // LDR x30, [sp],#16
+
+  // #2795: POSIX-Deskriptor -> Windows-HANDLE. 0/1/2 sind die Standardkanaele
+  // und kommen von GetStdHandle(-10/-11/-12); alles darueber IST schon ein
+  // HANDLE, denn open (220) gibt den Rueckgabewert von CreateFileA zurueck.
+  // Dass das geht, haengt daran, dass Windows nur die unteren 32 Bit eines
+  // HANDLE als bedeutsam zusichert und INVALID_HANDLE_VALUE = -1 ist -- also
+  // negativ, wie der Fehlerwert von open. Erwartet und liefert x10.
+  fn _winFdZuHandle() {
+    self.emit32(0xF1000D5F);   // CMP x10, #3
+    self.emit32(0x5400008A);   // B.GE +4  (echter HANDLE: nichts zu tun)
+    self.emit32(0x92800120);   // MOVN x0, #9   -> -10
+    self.emit32(0xCB0A0000);   // SUB x0, x0, x10   (fd 0/1/2 -> -10/-11/-12)
+    self._winApiRuf(WAB_API_GETSTDHANDLE);
+    self.emit32(0xAA0003EA);   // MOV x10, x0
+  }
+
+  // #2795: BOOL-Ergebnis in x0 -> POSIX. Null heisst Fehler (-1), sonst
+  // kommt der Wert aus `wort` (0 = Erfolg 0, 1 = 32-Bit-Wert bei [sp], 2 =
+  // 64-Bit-Wert bei [sp]).
+  fn _winBoolZuPosix(wort: int64) {
+    self.emit32(0xB5000060);   // CBNZ x0, +3  (Erfolg)
+    self.emit32(0x92800000);   // MOVN x0, #0  -> -1
+    self.emit32(0x14000002);   // B +2
+    if wort == 1      { self.emit32(0xB94003E0); }   // LDR w0, [sp]
+    else if wort == 2 { self.emit32(0xF94003E0); }   // LDR x0, [sp]
+    else              { self.emit32(0xD2800000); }   // MOVZ x0, #0
+  }
+
+  // #2795: MOV xd, xs (ORR xd, xzr, xs). Eine Stelle statt eines getippten
+  // Wortes je Registerpaar -- mit as(1) gegengerechnet (mov x0,x10 = aa0a03e0).
+  fn _movReg(d: int64, sq: int64) { self.emit32(0xAA0003E0 | (sq << 16) | d); }
+
+  // #2795: Sprungziel nachtragen. `pos` ist der Versatz des Platzhalters;
+  // das Ziel ist die AKTUELLE Stelle. Die Weite steckt in der Befehlsart:
+  // art 0 = B (imm26 ab Bit 0), 1 = TBZ/TBNZ und B.cond (imm14/imm19 ab Bit 5).
+  fn _winZielNach(pos: int64, art: int64, roh: int64) {
+    var rel: int64 := (self.codeLen - pos) / 4;
+    if art == 0 { self.poke32at(pos, roh | (rel & 0x3FFFFFF)); }
+    else        { self.poke32at(pos, roh | ((rel & 0x3FFF) << 5)); }
+  }
+
+  // #2795: Die Win32-Schicht der Datei-, Zeit- und Zufallsbuiltins. Sie
+  // entsteht AM AUFRUFORT, nicht als Helfer-Stub: die Umrechnung
+  // POSIX -> Win32 ist je Builtin verschieden, und ein Stub je Builtin waere
+  // ein zweiter Ort mit eigener Argumentreihenfolge.
+  //
+  // FEHLERWERTE: POSIX meldet -1. CreateFileA liefert dafuer schon
+  // INVALID_HANDLE_VALUE (-1); die BOOL-Funktionen liefern 0, das rechnet
+  // _winBoolZuPosix um. Ein stilles 0 statt -1 waere hier der schlimmste
+  // Ausgang -- "Datei geschrieben" ohne Datei.
+  //
+  // Nachweis: windows-arm64 ist hier nicht ausfuehrbar (kein Geraet, kein
+  // Emulator fuer ARM64-PE). Geprueft wird am ERZEUGNIS: Importe vorhanden,
+  // IAT-Plaetze getroffen, kein SVC im .text, Befehlsfolge gegen as(1)
+  // assembliert. Die Wirkung auf dem Geraet bleibt offen und steht im Issue.
+  fn _winDateiBuiltin(id: int64, argBase: int64): int64 {
+    var b: int64 := argBase;
+    if (b < 0) { b := 0; }
+
+    if id == 220 {
+      // open(path, flags, mode) -> CreateFileA
+      self._winRahmen();
+      self.emitLdur(ARM64_X11, ARM64_X29, self.slotOff(b));       // path
+      self.emitLdur(ARM64_X2,  ARM64_X29, self.slotOff(b + 1));   // flags
+      // Zugriffsrechte aus den unteren zwei Bit (O_RDONLY/WRONLY/RDWR).
+      // x11 haelt den Pfad, die Maske geht darum nach x13.
+      self.emit32(0x9240044D);   // AND x13, x2, #3
+      self.emit32(0xD280000C);   // MOVZ x12, #0
+      self.emit32(0xF10005BF);   // CMP x13, #1
+      var p1: int64 := self.codeLen;
+      self.emit32(0x54000000);   // B.EQ (nachgetragen) -> kein GENERIC_READ
+      self.emit32(0xB261018C);   // ORR x12, x12, #0x80000000  (GENERIC_READ)
+      self._winZielNach(p1, 1, 0x54000000);
+      var p2: int64 := self.codeLen;
+      self.emit32(0xB400000D);   // CBZ x13 (nachgetragen) -> kein GENERIC_WRITE
+      self.emit32(0xB262018C);   // ORR x12, x12, #0x40000000  (GENERIC_WRITE)
+      self._winZielNach(p2, 1, 0xB400000D);
+      // Erzeugungsart aus O_CREAT (Bit 6) und O_TRUNC (Bit 9).
+      self.emit32(0xD280006E);   // MOVZ x14, #3   OPEN_EXISTING
+      var pNc: int64 := self.codeLen;
+      self.emit32(0x36300002);   // TBZ w2, #6 (nachgetragen) -> ohne O_CREAT
+      self.emit32(0xD280008E);   // MOVZ x14, #4   OPEN_ALWAYS
+      var pE1: int64 := self.codeLen;
+      self.emit32(0x36480002);   // TBZ w2, #9 (nachgetragen) -> fertig
+      self.emit32(0xD280004E);   // MOVZ x14, #2   CREATE_ALWAYS
+      var pE2: int64 := self.codeLen;
+      self.emit32(0x14000000);   // B fertig (nachgetragen)
+      self._winZielNach(pNc, 1, 0x36300002);
+      var pE3: int64 := self.codeLen;
+      self.emit32(0x36480002);   // TBZ w2, #9 (nachgetragen) -> fertig
+      self.emit32(0xD28000AE);   // MOVZ x14, #5   TRUNCATE_EXISTING
+      self._winZielNach(pE1, 1, 0x36480002);
+      self._winZielNach(pE2, 0, 0x14000000);
+      self._winZielNach(pE3, 1, 0x36480002);
+      self._movReg(ARM64_X0, ARM64_X11);          // lpFileName
+      self._movReg(ARM64_X1, ARM64_X12);          // dwDesiredAccess
+      self.emit32(0xD2800062);   // MOVZ x2, #3   FILE_SHARE_READ|WRITE
+      self.emit32(0xD2800003);   // MOVZ x3, #0   lpSecurityAttributes
+      self._movReg(ARM64_X4, ARM64_X14);          // dwCreationDisposition
+      self.emit32(0xD2801005);   // MOVZ x5, #128 FILE_ATTRIBUTE_NORMAL
+      self.emit32(0xD2800006);   // MOVZ x6, #0   hTemplateFile
+      self._winApiRuf(WAB_API_CREATEFILEA);
+      // O_APPEND (Bit 10): an das Ende setzen. flags erneut aus dem Slot --
+      // der Aufruf hat x2 verworfen (x29 steht, die Slots stehen also).
+      self._movReg(ARM64_X10, ARM64_X0);
+      self.emitLdur(ARM64_X2, ARM64_X29, self.slotOff(b + 1));
+      var pA1: int64 := self.codeLen;
+      self.emit32(0x36500002);   // TBZ w2, #10 (nachgetragen) -> kein Anhaengen
+      var pA2: int64 := self.codeLen;
+      self.emit32(0xB7F8000A);   // TBNZ x10, #63 (nachgetragen) -> Fehler, nichts tun
+      self._movReg(ARM64_X0, ARM64_X10);
+      self.emit32(0xD2800001);   // MOVZ x1, #0   liDistanceToMove
+      self.emit32(0xD2800002);   // MOVZ x2, #0   lpNewFilePointer
+      self.emit32(0xD2800043);   // MOVZ x3, #2   FILE_END
+      self._winApiRuf(WAB_API_SETFILEPOINTEREX);
+      self._winZielNach(pA1, 1, 0x36500002);
+      self._winZielNach(pA2, 1, 0xB7F8000A);
+      self._movReg(ARM64_X0, ARM64_X10);
+      self._winRahmenAus();
+      return 1;
+    }
+
+    if id == 221 {
+      // close(fd). Die Standardkanaele bleiben offen -- sie gehoeren dem
+      // Prozess, nicht dem Aufrufer; CloseHandle darauf wuerde die Ausgabe
+      // des restlichen Programms mitnehmen.
+      self._winRahmen();
+      self.emitLdur(ARM64_X10, ARM64_X29, self.slotOff(b));
+      self.emit32(0xF1000D5F);   // CMP x10, #3
+      var pStd: int64 := self.codeLen;
+      self.emit32(0x5400000B);   // B.LT (nachgetragen) -> Standardkanal
+      self._movReg(ARM64_X0, ARM64_X10);
+      self._winApiRuf(WAB_API_CLOSEHANDLE);
+      self._winBoolZuPosix(0);
+      var pFertig: int64 := self.codeLen;
+      self.emit32(0x14000000);   // B fertig
+      self._winZielNach(pStd, 1, 0x5400000B);
+      self.emit32(0xD2800000);   // MOVZ x0, #0
+      self._winZielNach(pFertig, 0, 0x14000000);
+      self._winRahmenAus();
+      return 1;
+    }
+
+    if id == 222 || id == 223 {
+      // read/write(fd, buf, len) -> ReadFile/WriteFile. Die Zahl der
+      // uebertragenen Byte kommt als DWORD ueber einen Zeiger zurueck, nicht
+      // als Rueckgabewert: deshalb der Stapelplatz und `LDR w0`.
+      self._winRahmen();
+      self.emitLdur(ARM64_X10, ARM64_X29, self.slotOff(b));
+      self._winFdZuHandle();
+      self.emitLdur(ARM64_X11, ARM64_X29, self.slotOff(b + 1));   // buf
+      self.emitLdur(ARM64_X12, ARM64_X29, self.slotOff(b + 2));   // len
+      self.emit32(0xD10083FF);   // SUB sp, sp, #32
+      self.emit32(0xF90003FF);   // STR xzr, [sp]
+      self._movReg(ARM64_X0, ARM64_X10);
+      self._movReg(ARM64_X1, ARM64_X11);
+      self._movReg(ARM64_X2, ARM64_X12);
+      self.emit32(0x910003E3);   // MOV x3, sp   (&uebertragen)
+      self.emit32(0xD2800004);   // MOVZ x4, #0  (lpOverlapped)
+      if id == 222 { self._winApiRuf(WAB_API_READFILE); }
+      else         { self._winApiRuf(WAB_API_WRITEFILE); }
+      self._winBoolZuPosix(1);
+      self.emit32(0x910083FF);   // ADD sp, sp, #32
+      self._winRahmenAus();
+      return 1;
+    }
+
+    if id == 224 {
+      // rename(alt, neu) -> MoveFileExA(..., MOVEFILE_REPLACE_EXISTING)
+      self._winRahmen();
+      self.emitLdur(ARM64_X0, ARM64_X29, self.slotOff(b));
+      self.emitLdur(ARM64_X1, ARM64_X29, self.slotOff(b + 1));
+      self.emit32(0xD2800022);   // MOVZ x2, #1
+      self._winApiRuf(WAB_API_MOVEFILEEXA);
+      self._winBoolZuPosix(0);
+      self._winRahmenAus();
+      return 1;
+    }
+
+    if id == 225 {
+      self._winRahmen();
+      self.emitLdur(ARM64_X0, ARM64_X29, self.slotOff(b));
+      self._winApiRuf(WAB_API_DELETEFILEA);
+      self._winBoolZuPosix(0);
+      self._winRahmenAus();
+      return 1;
+    }
+
+    if id == 226 {
+      // mkdir(path, mode): die Rechtemaske hat auf Windows keine Entsprechung
+      // und wird verworfen -- NICHT still: sie steht hier als Kommentar, und
+      // CreateDirectoryA erzeugt mit den Vorgaberechten des Verzeichnisses.
+      self._winRahmen();
+      self.emitLdur(ARM64_X0, ARM64_X29, self.slotOff(b));
+      self.emit32(0xD2800001);   // MOVZ x1, #0   lpSecurityAttributes
+      self._winApiRuf(WAB_API_CREATEDIRECTORYA);
+      self._winBoolZuPosix(0);
+      self._winRahmenAus();
+      return 1;
+    }
+
+    if id == 228 {
+      // lseek(fd, off, whence) -> SetFilePointerEx. POSIX SEEK_SET/CUR/END
+      // (0/1/2) sind dieselben Zahlen wie FILE_BEGIN/CURRENT/END.
+      self._winRahmen();
+      self.emitLdur(ARM64_X10, ARM64_X29, self.slotOff(b));
+      self._winFdZuHandle();
+      self.emitLdur(ARM64_X11, ARM64_X29, self.slotOff(b + 1));   // off
+      self.emitLdur(ARM64_X12, ARM64_X29, self.slotOff(b + 2));   // whence
+      self.emit32(0xD10083FF);   // SUB sp, sp, #32
+      self.emit32(0xF90003FF);   // STR xzr, [sp]
+      self._movReg(ARM64_X0, ARM64_X10);
+      self._movReg(ARM64_X1, ARM64_X11);
+      self.emit32(0x910003E2);   // MOV x2, sp   (&neue Lage)
+      self._movReg(ARM64_X3, ARM64_X12);
+      self._winApiRuf(WAB_API_SETFILEPOINTEREX);
+      self._winBoolZuPosix(2);
+      self.emit32(0x910083FF);   // ADD sp, sp, #32
+      self._winRahmenAus();
+      return 1;
+    }
+
+    if id == 231 {
+      // pipe(fds): CreatePipe liefert zwei HANDLE; abgelegt werden sie als
+      // 32-Bit-Werte, wie es die POSIX-Form verlangt. Das ist zulaessig, weil
+      // Windows nur die unteren 32 Bit eines HANDLE als bedeutsam zusichert.
+      self._winRahmen();
+      self.emitLdur(ARM64_X11, ARM64_X29, self.slotOff(b));   // int[2]
+      self.emit32(0xD10083FF);   // SUB sp, sp, #32
+      self.emit32(0xF90003FF);   // STR xzr, [sp]
+      self.emit32(0xF90007FF);   // STR xzr, [sp,#8]
+      self.emit32(0x910003E0);   // MOV x0, sp        (&Lesen)
+      self.emit32(0x910023E1);   // ADD x1, sp, #8    (&Schreiben)
+      self.emit32(0xD2800002);   // MOVZ x2, #0       lpPipeAttributes
+      self.emit32(0xD2800003);   // MOVZ x3, #0       nSize = Vorgabe
+      self._winApiRuf(WAB_API_CREATEPIPE);
+      var pPf: int64 := self.codeLen;
+      self.emit32(0xB4000000);   // CBZ x0 (nachgetragen) -> Fehler
+      self.emit32(0xB94003E0);   // LDR w0, [sp]
+      self.emit32(0xB9000160);   // STR w0, [x11]
+      self.emit32(0xB9400BE1);   // LDR w1, [sp,#8]  (untere 32 Bit des 2. HANDLE)
+      self.emit32(0xB9000561);   // STR w1, [x11,#4]
+      self.emit32(0xD2800000);   // MOVZ x0, #0
+      var pPe: int64 := self.codeLen;
+      self.emit32(0x14000000);   // B fertig
+      self._winZielNach(pPf, 1, 0xB4000000);
+      self.emit32(0x92800000);   // MOVN x0, #0 -> -1
+      self._winZielNach(pPe, 0, 0x14000000);
+      self.emit32(0x910083FF);   // ADD sp, sp, #32
+      self._winRahmenAus();
+      return 1;
+    }
+
+    if id == 232 {
+      // truncate(pfad, laenge): oeffnen, Marke setzen, abschneiden, schliessen.
+      // Der HANDLE liegt dabei auf dem Stapel, nicht in x19..x28 -- die sind
+      // nach der Windows-ABI dem Aufrufer zugesichert.
+      self._winRahmen();
+      self.emit32(0xD10083FF);   // SUB sp, sp, #32
+      self.emitLdur(ARM64_X0, ARM64_X29, self.slotOff(b));        // pfad
+      self.emitMovImmReg(ARM64_X1, 1073741824);   // dwDesiredAccess = GENERIC_WRITE
+      self.emit32(0xD2800002);   // MOVZ x2, #0   kein Teilen
+      self.emit32(0xD2800003);   // MOVZ x3, #0   Sicherheit
+      self.emit32(0xD2800064);   // MOVZ x4, #3   OPEN_EXISTING
+      self.emit32(0xD2801005);   // MOVZ x5, #128 FILE_ATTRIBUTE_NORMAL
+      self.emit32(0xD2800006);   // MOVZ x6, #0
+      self._winApiRuf(WAB_API_CREATEFILEA);
+      self.emit32(0xF9000BE0);   // STR x0, [sp,#16]   (HANDLE parken)
+      var pTf: int64 := self.codeLen;
+      self.emit32(0xB7F80000);   // TBNZ x0, #63 (nachgetragen) -> Fehler
+      self.emitLdur(ARM64_X1, ARM64_X29, self.slotOff(b + 1));    // laenge
+      self.emit32(0xD2800002);   // MOVZ x2, #0   lpNewFilePointer
+      self.emit32(0xD2800003);   // MOVZ x3, #0   FILE_BEGIN
+      self._winApiRuf(WAB_API_SETFILEPOINTEREX);
+      self.emit32(0xF9400BE0);   // LDR x0, [sp,#16]
+      self._winApiRuf(WAB_API_SETENDOFFILE);
+      self.emit32(0xF9400BE0);   // LDR x0, [sp,#16]
+      self._winApiRuf(WAB_API_CLOSEHANDLE);
+      self.emit32(0xD2800000);   // MOVZ x0, #0
+      var pTe: int64 := self.codeLen;
+      self.emit32(0x14000000);   // B fertig
+      self._winZielNach(pTf, 1, 0xB7F80000);
+      self.emit32(0x92800000);   // MOVN x0, #0 -> -1
+      self._winZielNach(pTe, 0, 0x14000000);
+      self.emit32(0x910083FF);   // ADD sp, sp, #32
+      self._winRahmenAus();
+      return 1;
+    }
+
+    if id == 544 {
+      // clock_gettime(clk_id, ts): Windows zaehlt 100-ns-Schritte ab
+      // 1601-01-01, POSIX Sekunden ab 1970-01-01. Der Abstand ist
+      // 116444736000000000 Schritte (11644473600 s) -- dieselbe Zahl wie im
+      // win64-Weg. Die Uhrenkennung wird nicht unterschieden: Windows hat
+      // keine getrennte MONOTONIC-Uhr an dieser Stelle; das steht im Issue.
+      self._winRahmen();
+      self.emitLdur(ARM64_X11, ARM64_X29, self.slotOff(b + 1));   // ts
+      self.emit32(0xD10083FF);   // SUB sp, sp, #32
+      self.emit32(0xF90003FF);   // STR xzr, [sp]
+      self.emit32(0x910003E0);   // MOV x0, sp
+      self._winApiRuf(WAB_API_GETSYSTEMTIMEPF);
+      self.emit32(0xF94003EA);   // LDR x10, [sp]
+      self.emitMovImmReg(ARM64_X12, 116444736000000000);
+      self.emit32(0xCB0C014A);   // SUB x10, x10, x12   (Abstand abziehen)
+      self.emitMovImmReg(ARM64_X12, 10000000);
+      self.emit32(0x9ACC094D);   // UDIV x13, x10, x12   (Sekunden)
+      self.emit32(0x9B0CA9AE);   // MSUB x14, x13, x12, x10  (Rest in 100 ns)
+      self.emitMovImmReg(ARM64_X15, 100);
+      self.emit32(0x9B0F7DCE);   // MUL x14, x14, x15    (Nanosekunden)
+      self.emit32(0xF900016D);   // STR x13, [x11]
+      self.emit32(0xF900056E);   // STR x14, [x11, #8]
+      self.emit32(0xD2800000);   // MOVZ x0, #0
+      self.emit32(0x910083FF);   // ADD sp, sp, #32
+      self._winRahmenAus();
+      return 1;
+    }
+
+    if id == 70 {
+      // getrandom(buf, len, flags) -> BCryptGenRandom mit
+      // BCRYPT_USE_SYSTEM_PREFERRED_RNG (2): kein Algorithmus-Handle noetig.
+      // NTSTATUS 0 heisst Erfolg; POSIX getrandom gibt die Bytezahl zurueck.
+      // `flags` hat keine Entsprechung und bleibt unbenutzt.
+      self._winRahmen();
+      self.emitLdur(ARM64_X11, ARM64_X29, self.slotOff(0));       // buf
+      self.emitLdur(ARM64_X12, ARM64_X29, self.slotOff(1));       // len
+      self.emit32(0xD2800000);   // MOVZ x0, #0   hAlgorithm
+      self._movReg(ARM64_X1, ARM64_X11);
+      self._movReg(ARM64_X2, ARM64_X12);
+      self.emit32(0xD2800043);   // MOVZ x3, #2   BCRYPT_USE_SYSTEM_PREFERRED_RNG
+      self._winApiRuf(WAB_API_BCRYPTGENRANDOM);
+      var pRf: int64 := self.codeLen;
+      self.emit32(0xB4000000);   // CBZ x0 (nachgetragen) -> Erfolg
+      self.emit32(0x92800000);   // MOVN x0, #0 -> -1
+      var pRe: int64 := self.codeLen;
+      self.emit32(0x14000000);   // B fertig
+      self._winZielNach(pRf, 1, 0xB4000000);
+      self._movReg(ARM64_X0, ARM64_X12);   // Bytezahl
+      self._winZielNach(pRe, 0, 0x14000000);
+      self._winRahmenAus();
+      return 1;
+    }
+
+    if id == 233 {
+      // sys_sleep_ns(ts, rem) -> Sleep(ms). Windows schlaeft in Millisekunden;
+      // die Aufloesung der timespec geht dabei verloren, was Sleep selbst
+      // ohnehin nicht einhaelt (Zeitscheibe ~15,6 ms). Aufgerundet wird
+      // NICHT: `Sleep(0)` gibt die Zeitscheibe ab, und genau das ist die
+      // Bedeutung von nanosleep(0).
+      //   ms = ts.tv_sec * 1000 + ts.tv_nsec / 1000000
+      self._winRahmen();
+      self.emitLdur(ARM64_X11, ARM64_X29, self.slotOff(b));       // ts
+      self.emit32(0xF9400160);   // LDR x0, [x11]        tv_sec
+      self.emit32(0xF9400561);   // LDR x1, [x11, #8]    tv_nsec
+      self.emitMovImmReg(ARM64_X12, 1000);
+      self.emit32(0x9B0C7C00);   // MUL x0, x0, x12
+      self.emitMovImmReg(ARM64_X12, 1000000);
+      self.emit32(0x9ACC0821);   // UDIV x1, x1, x12
+      self.emit32(0x8B010000);   // ADD x0, x0, x1
+      self._winApiRuf(WAB_API_SLEEP);
+      self.emit32(0xD2800000);   // MOVZ x0, #0   (Sleep hat keinen Rueckgabewert)
+      self._winRahmenAus();
+      return 1;
+    }
+
+    if id == 17 || id == 18 {
+      // GetArgC/GetArgV. Unter Linux stehen argc/argv ab x28, den der
+      // Startrumpf setzt; auf Windows gibt es diesen Vektor nicht. Statt die
+      // Befehlszeile selbst zu zerlegen (Anfuehrungszeichen-Regeln, und auf
+      // diesem Ziel nicht ausfuehrbar pruefbar) fragt der Code die
+      // System-CRT: __getmainargs fuellt argc, argv und envp.
+      self._winRahmen();
+      self.emit32(0xD10103FF);   // SUB sp, sp, #64
+      self.emit32(0xF90003FF);   // STR xzr, [sp]       argc
+      self.emit32(0xF90007FF);   // STR xzr, [sp,#8]    argv
+      self.emit32(0xF9000BFF);   // STR xzr, [sp,#16]   envp
+      self.emit32(0xF9000FFF);   // STR xzr, [sp,#24]   _startupinfo.newmode
+      self.emit32(0x910003E0);   // MOV x0, sp
+      self.emit32(0x910023E1);   // ADD x1, sp, #8
+      self.emit32(0x910043E2);   // ADD x2, sp, #16
+      self.emit32(0xD2800003);   // MOVZ x3, #0         doWildCard
+      self.emit32(0x910063E4);   // ADD x4, sp, #24
+      self._winApiRuf(WAB_API_GETMAINARGS);
+      if id == 17 { self.emit32(0xB94003E0); }   // LDR w0, [sp]     argc
+      else        { self.emit32(0xF94007E0); }   // LDR x0, [sp,#8]  argv
+      self.emit32(0x910103FF);   // ADD sp, sp, #64
+      self._winRahmenAus();
+      return 1;
+    }
+
+    if id == 19 {
+      // GetEnvBlock: 0 heisst "kein zusammenhaengender Block", wie im
+      // Linux-Zweig (#2264) und auf lyxos. std.env geht dann den
+      // Zeigervektor-Weg.
+      self.emit32(0xD2800000);   // MOVZ x0, #0
+      return 1;
+    }
+
+    return 0;
+  }
+
+  // #2795: Abbruch mit rc 1. Unter Windows gibt es kein exit_group; der
+  // Helfer wab_exit (ExitProcess) liegt da. Bis 1.2.60B stand an VIER Stellen
+  // (IRO_THROW, Zusicherung, Bereichspruefung, IRO_PANIC) die Linux-Folge
+  // `MOVZ x8,#93; SVC` -- gemessen als uebrig gebliebenes SVC im .text eines
+  // windows-arm64-Erzeugnisses. Auf dem Geraet trifft diese Nummer einen
+  // fremden NT-Dienst, der Abbruch bricht also nicht ab.
+  fn _emitAbbruchEins() {
+    self.emitMovImmReg(ARM64_X0, 1);
+    if self.winMode != 0 {
+      self.addWinPatch(self.codeLen, 3);   // wab_exit -> ExitProcess
+      self.emit32(0x94000000);
+      return;
+    }
+    self.emitMovImmReg(ARM64_X8, SYS_EXIT);
+    self.emit32(0xD4000001);   // SVC #0
+  }
+
+  // #2795: Rohspeicher ueber x1 Byte, Ergebnis in x0. Unter Windows
+  // VirtualAlloc (ueber wab_alloc), sonst mmap -- beide mit Pruefung. Die
+  // SIMD-Wege (emitSimdNew, emitNeonBinOp) hatten die mmap-Folge je selbst
+  // im Rumpf und waren damit unter Windows zwei weitere rohe Syscalls.
+  fn _emitRohAllocX1() {
+    if self.winMode != 0 {
+      self.emit32(0xF81F0FFE);   // STR x30, [sp,#-16]!
+      self._movReg(ARM64_X0, ARM64_X1);
+      self.addWinPatch(self.codeLen, 4);   // wab_alloc
+      self.emit32(0x94000000);
+      self.emit32(0xF84107FE);   // LDR x30, [sp],#16
+      self.emitVirtualAllocGeprueft();
+      return;
+    }
+    self.emitMovImmReg(ARM64_X0, 0);    // addr = 0 (die Laenge steht in x1)
+    self.emitMovImmReg(ARM64_X2, 3);    // PROT_READ|PROT_WRITE
+    self.emitMovImmReg(ARM64_X3, 34);   // MAP_PRIVATE|MAP_ANON
+    self.emitMovImmReg(ARM64_X4, -1);   // fd
+    self.emitMovImmReg(ARM64_X5, 0);    // offset
+    self.emitMovImmReg(ARM64_X8, SYS_MMAP);
+    self.emit32(0xD4000001);            // SVC #0
+    self.emitMmapGeprueft();            // #2144
+  }
 
   fn addWinPatch(codeOff: int64, helperId: int64) {
     if self.winPatchCount >= self.winPatchCap {
@@ -769,9 +1253,7 @@ pub type EmitARM64 = class {
     // Programm mit 1, wie im x86-Pfad ohne installierten Handler. Bis 1.0.16G
     // erzeugte `throw` fuer dieses Backend gar nichts und war ein No-op.
     if op == IRO_THROW {
-      self.emitMovImmReg(ARM64_X0, 1);
-      self.emitMovImmReg(ARM64_X8, SYS_EXIT);
-      self.emit32(0xD4000001);  // SVC #0
+      self._emitAbbruchEins();   // #2795
     }
 
     // --- WSP-05: Inline-Assembly (imm = arch-Mnemonic-Id aus ir_lower ARM64-Tabelle) ---
@@ -783,10 +1265,10 @@ pub type EmitARM64 = class {
     // CBNZ springt ueber die drei Abbruchbefehle (3 * 4 Byte = 12 → imm19 = 4).
     if op == IRO_ASSERT_NOT_NULL || op == IRO_ASSERT_NOT_ZERO || op == IRO_ASSERT_TRUE {
       self.emitLdur(ARM64_X0, ARM64_X29, self.slotOff(src1));
-      self.emit32(0xB5000080);                 // CBNZ x0, +16
-      self.emitMovImmReg(ARM64_X0, 1);
-      self.emitMovImmReg(ARM64_X8, SYS_EXIT);
-      self.emit32(0xD4000001);                 // SVC #0
+      var zuPos: int64 := self.codeLen;
+      self.emit32(0xB5000080);                 // CBNZ x0 (nachgetragen)
+      self._emitAbbruchEins();                 // #2795
+      self._winZielNach(zuPos, 1, 0xB5000000);
     }
 
     // ASSERT_BOUNDS: src1 = Index, src2 = Laenge. Vorzeichenlos verglichen
@@ -795,10 +1277,10 @@ pub type EmitARM64 = class {
       self.emitLdur(ARM64_X0, ARM64_X29, self.slotOff(src1));
       self.emitLdur(ARM64_X1, ARM64_X29, self.slotOff(src2));
       self.emit32(0xEB01001F);                 // CMP x0, x1
-      self.emit32(0x54000083);                 // B.LO +16 (Index < Laenge)
-      self.emitMovImmReg(ARM64_X0, 1);
-      self.emitMovImmReg(ARM64_X8, SYS_EXIT);
-      self.emit32(0xD4000001);                 // SVC #0
+      var brPos: int64 := self.codeLen;
+      self.emit32(0x54000003);                 // B.LO (nachgetragen; Index < Laenge)
+      self._emitAbbruchEins();                 // #2795
+      self._winZielNach(brPos, 1, 0x54000003);
     }
 
     // #1339: IRO_PANIC (121) fehlte — `panic("...")` war ein No-op, das Programm
@@ -810,6 +1292,19 @@ pub type EmitARM64 = class {
     // Nullbyte und OHNE angehaengtes Zeilenende nach stderr. Ein Nullzeiger
     // (ir_lower erzeugt ihn fuer Abbrueche ohne Text) schreibt nichts — wie
     // die Nullpruefung in _lyx_strlen.
+    // #2795: unter Windows derselbe Text ueber wab_inspect_str (stderr).
+    // Bis 1.2.60B war `panic("kaputt")` dort stumm -- genau der Befund, den
+    // #2141 fuer Linux behoben hat.
+    if op == IRO_PANIC && src1 >= 0 && self.winMode != 0 {
+      self.emitLdur(ARM64_X0, ARM64_X29, self.slotOff(src1));   // x0 = Text
+      var pnPos: int64 := self.codeLen;
+      self.emit32(0xB4000000);   // CBZ x0 (nachgetragen) -> ohne Ausgabe
+      self.emit32(0x92800001);   // MOVN x1, #0  -> Sentinel
+      self._winLaengeZaehlen();
+      self.addWinPatch(self.codeLen, 11);
+      self.emit32(0x94000000);
+      self._winZielNach(pnPos, 1, 0xB4000000);
+    }
     if op == IRO_PANIC && src1 >= 0 && self.winMode == 0 {
       self.emitLdur(ARM64_X1, ARM64_X29, self.slotOff(src1));   // x1 = Text
       self.emit32(0xB4000121);  // CBZ x1, +9 Befehle (→ Abbruch, ohne Ausgabe)
@@ -823,9 +1318,7 @@ pub type EmitARM64 = class {
       self.emit32(0xD4000001);  // SVC #0
     }
     if op == IRO_PANIC {
-      self.emitMovImmReg(ARM64_X0, 1);
-      self.emitMovImmReg(ARM64_X8, SYS_EXIT);
-      self.emit32(0xD4000001);  // SVC #0
+      self._emitAbbruchEins();   // #2795
     }
 
     if op == 167 {
@@ -1499,8 +1992,8 @@ pub type EmitARM64 = class {
     self.emitStur(ARM64_X0, ARM64_X29, self.slotOff(dest));
   }
 
-  // #2790: Builtins, die KEIN Betriebssystem brauchen. Sie rechnen nur (oder
-  // holen Speicher aus dem Bump-Block, der seit #2790 auch unter Windows
+  // #2795: Builtins, die KEIN Betriebssystem brauchen. Sie rechnen nur (oder
+  // holen Speicher aus dem Bump-Block, der seit #2795 auch unter Windows
   // laeuft), und ihre Umsetzung steht im gemeinsamen Zweig unten.
   //
   // Bis 1.2.60B lief der Windows-Zweig fuer sie in _builtinUnsupported: von
@@ -1525,11 +2018,14 @@ pub type EmitARM64 = class {
     if id == 407 { return 1; }   // StrTrim
     if id == 569 { return 1; }   // mulhi
     if id == 570 { return 1; }   // umulhi
+    if id == 210 { return 1; }   // memcpy  (#1842: byteweise Schleife)
+    if id == 216 { return 1; }   // memset
+    if id == 235 { return 1; }   // ArgvGet (#2110: nur ein Lesezugriff)
     if id >= 255 && id <= 262 { return 1; }   // popcount..rotr32
     return 0;
   }
 
-  // #2790: Laengen-Sentinel im Windows-Zweig. Die Aufrufkonvention der
+  // #2795: Laengen-Sentinel im Windows-Zweig. Die Aufrufkonvention der
   // Builtins reicht fuer eine pchar-VARIABLE -1 als Laenge durch ("bis zum
   // Nullbyte zaehlen", #1769); der Linux-Zweig kennt den Sentinel seit #1769,
   // der Windows-Zweig gab ihn roh an WriteFile weiter -- nNumberOfBytesToWrite
@@ -1553,11 +2049,11 @@ pub type EmitARM64 = class {
         // PrintStr: x0=str, x1=len → wab_printstr helper
         self.emitLdur(ARM64_X0, ARM64_X29, self.slotOff(0));
         self.emitLdur(ARM64_X1, ARM64_X29, self.slotOff(1));
-        self._winLaengeZaehlen();   // #2790: Sentinel -1
+        self._winLaengeZaehlen();   // #2795: Sentinel -1
         self.addWinPatch(self.codeLen, 1);
         self.emit32(0x94000000);  // BL placeholder
       } else if id == 13 {
-        // #2790: EPrintStr/EPrintStrLn/EPrint/panic — write(2, ptr, strlen).
+        // #2795: EPrintStr/EPrintStrLn/EPrint/panic — write(2, ptr, strlen).
         // Der Weg nach stderr liegt schon da: wab_inspect_str (Helfer 11,
         // WP-13) ist genau dieser Schreibzugriff. Die Laenge rechnet dieser
         // Zweig wie der Linux-Zweig daneben selbst aus.
@@ -1571,7 +2067,7 @@ pub type EmitARM64 = class {
         self.addWinPatch(self.codeLen, 11);
         self.emit32(0x94000000);
       } else if id == 14 {
-        // #2790: Zeilenumbruch auf stderr (EPrintStrLn/EPrintLn). Das Byte
+        // #2795: Zeilenumbruch auf stderr (EPrintStrLn/EPrintLn). Das Byte
         // steht im Befehlsstrom; ADR adressiert es, B springt darueber
         // hinweg (dieselbe Ablage wie die Meldung in emitMmapGeprueft).
         self.emit32(0x10000080);   // ADR x0, +16  (auf das Datenwort)
@@ -1581,7 +2077,7 @@ pub type EmitARM64 = class {
         self.emit32(0x14000002);   // B +2 (ueber das Datenwort)
         self.emit8(10); self.emit8(0); self.emit8(0); self.emit8(0);
       } else if id == 545 {
-        // #2790: EPrintFloat — derselbe Formatierer wie FloatToStr (403),
+        // #2795: EPrintFloat — derselbe Formatierer wie FloatToStr (403),
         // danach der stderr-Schreibzugriff. Bewusst KEIN zweiter Formatierer,
         // wie #2042 im Linux-Zweig daneben begruendet.
         var ep64: int64 := argBase;
@@ -1592,7 +2088,7 @@ pub type EmitARM64 = class {
         self.addWinPatch(self.codeLen, 11);
         self.emit32(0x94000000);
       } else if id == 586 {
-        // #2790: PrintChar — write(1, &byte, 1) (#2687). Das Byte kommt aus
+        // #2795: PrintChar — write(1, &byte, 1) (#2687). Das Byte kommt aus
         // Slot 0 und braucht eine Adresse; der Stapelplatz darunter reicht,
         // der Zeiger muss den Aufruf nicht ueberleben.
         self.emitLdur(ARM64_X2, ARM64_X29, self.slotOff(0));
@@ -1651,6 +2147,16 @@ pub type EmitARM64 = class {
         // WP-GPIO-1: mem_barrier()/inst_barrier(). Auf Windows-ARM64 gibt es
         // keine Barrieren-Emission; ausdruecklich als No-op fuehren, statt in
         // den Fehlerzweig zu fallen.
+      } else if id == 227 {
+        // #2795: exit(code) -- der Helfer dafuer liegt schon da (wab_exit
+        // ruft ExitProcess). Bis 1.2.60B kannte der Windows-Zweig nur ID 3,
+        // nicht die zweite Nummer derselben Sache (#2104 vergibt 227 fuer
+        // ALLE IR-Ziele).
+        self.emitLdur(ARM64_X0, ARM64_X29, self.slotOff(0));
+        self.addWinPatch(self.codeLen, 3);
+        self.emit32(0x94000000);
+      } else if self._winDateiBuiltin(id, argBase) != 0 {
+        // #2795: Datei-, Zeit-, Zufalls- und argv-Builtins ueber Win32.
       } else if id == 200 || id == 208 || id == 201 || id == 202
              || id == 203 || id == 209 || id == 204 || id == 205 {
         // #1388: Speicherzugriffe brauchen kein Betriebssystem und gelten
@@ -1661,6 +2167,20 @@ pub type EmitARM64 = class {
         // und das steht hier genauso bereit: beide stehen in emitBuiltinCall.
         // Von der neuen Stelligkeitspruefung gefunden, beim Selbstbau.
         self._emitPeekPoke(id, argBase);
+      } else if IstLinuxSys(id) != 0 {
+        // #2795: ein roher Linux-Syscall ohne Win32-Entsprechung. Dieselbe
+        // Haltung wie der win64-Weg (#2519): laut abweisen und sagen, WAS
+        // fehlt -- nicht die Nummer still ins PE schreiben, wo sie einen
+        // fremden NT-Dienst trifft. Die Socketfamilie geht auf Windows ueber
+        // Winsock (ws2_32.dll), also ueber `extern fn`; den Weg dorthin gibt
+        // es fuer dieses Ziel noch nicht (#2170).
+        EPrintStr("error: windows-arm64: Builtin-ID "c);
+        EPrintInt(id);
+        EPrintStrLn(" ist ein roher Linux-Syscall und hat keine Win32-Entsprechung."c);
+        EPrintStrLn("  Datei-, Zeit- und Zufallsaufrufe sind umgesetzt (#2795); Sockets brauchen"c);
+        EPrintStrLn("  Winsock ueber `extern fn`, und FFI gibt es fuer dieses Ziel noch nicht (#2170)."c);
+        EPrintStrLn("  Die Belegung der IDs steht in src/backend/_builtin_ids.md."c);
+        exit(1);
       } else {
         self._builtinUnsupported(id, 1);
       }
@@ -2564,7 +3084,7 @@ pub type EmitARM64 = class {
     self.emit8(0); self.emit8(0);
   }
 
-  // #2790: dasselbe fuer den Windows-Weg: VirtualAlloc meldet den Fehlschlag
+  // #2795: dasselbe fuer den Windows-Weg: VirtualAlloc meldet den Fehlschlag
   // mit NULL (nicht mit einem Fehlerbereich wie mmap). Erwartet x0 direkt
   // nach dem Aufruf von wab_alloc; Meldung ueber wab_printstr, Ende ueber
   // wab_exit. Dieselbe Entscheidung wie emitMmapGeprueft daneben -- die
@@ -2635,7 +3155,7 @@ pub type EmitARM64 = class {
     self.emit32(0x9A828231);   // CSEL x17, x17, x2, HI
     self.emit32(0xAA0103E6);   // MOV x6, x1   (Groesse; SVC laesst x1..x17 stehen)
     if self.winMode != 0 {
-      // #2790: Auf Windows gibt es kein mmap. Der Block kommt von
+      // #2795: Auf Windows gibt es kein mmap. Der Block kommt von
       // wab_alloc (VirtualAlloc); damit lief dieser Zweig bis 1.2.60B gar
       // nicht, denn im Windows-Zweig von emitBuiltinCall war kein Builtin
       // erreichbar, das einen Puffer braucht.
@@ -2685,16 +3205,9 @@ pub type EmitARM64 = class {
       self.emitStur(ARM64_X0, ARM64_X29, self.slotOff(dest));
       return;
     }
-    // Linux: mmap(0, size, PROT_RW=3, MAP_PRIVATE|MAP_ANON=34, -1, 0)
-    self.emitMovImmReg(ARM64_X0, 0);   // addr=0
+    // #2795: dieselbe Anforderung wie in den SIMD-Wegen -- eine Stelle.
     self.emitLdur(ARM64_X1, ARM64_X29, self.slotOff(sizeSlot));
-    self.emitMovImmReg(ARM64_X2, 3);   // PROT_READ|PROT_WRITE
-    self.emitMovImmReg(ARM64_X3, 34);  // MAP_PRIVATE|MAP_ANON
-    self.emitMovImmReg(ARM64_X4, -1);  // fd=-1
-    self.emitMovImmReg(ARM64_X5, 0);   // offset=0
-    self.emitMovImmReg(ARM64_X8, SYS_MMAP);
-    self.emit32(0xD4000001);           // SVC #0
-    self.emitMmapGeprueft();   // #2144
+    self._emitRohAllocX1();
     self.emitStur(ARM64_X0, ARM64_X29, self.slotOff(dest));
   }
 
@@ -2894,15 +3407,8 @@ pub type EmitARM64 = class {
     else if breite == 4 { self.emit32(0xD37EF442); }   // LSL x2, x2, #2
     else if breite == 2 { self.emit32(0xD37FF842); }   // LSL x2, x2, #1
     self.emit32(0x91006042);   // ADD x2, x2, #24
-    self.emitMovImmReg(ARM64_X0, 0);    // addr = 0
     self.emit32(0xAA0203E1);            // MOV x1, x2  (Laenge)
-    self.emitMovImmReg(ARM64_X2, 3);    // PROT_READ|PROT_WRITE
-    self.emitMovImmReg(ARM64_X3, 34);   // MAP_PRIVATE|MAP_ANON
-    self.emitMovImmReg(ARM64_X4, -1);   // fd
-    self.emitMovImmReg(ARM64_X5, 0);    // offset
-    self.emitMovImmReg(ARM64_X8, SYS_MMAP);
-    self.emit32(0xD4000001);            // SVC #0
-    self.emitMmapGeprueft();            // #2144
+    self._emitRohAllocX1();             // #2795: mmap bzw. VirtualAlloc
     self.emit32(0x91005C00);   // ADD x0, x0, #23
     self.emit32(0x927CEC00);   // AND x0, x0, #0xfffffffffffffff0
     // Elementzahl zurueckholen und bei ptr-8 ablegen
@@ -3070,15 +3576,8 @@ pub type EmitARM64 = class {
     else if breite == 4 { self.emit32(0xD37EF442); }   // LSL x2, x2, #2
     else if breite == 2 { self.emit32(0xD37FF842); }   // LSL x2, x2, #1
     self.emit32(0x91006042);   // ADD x2, x2, #24
-    self.emitMovImmReg(ARM64_X0, 0);
-    self.emit32(0xAA0203E1);            // MOV x1, x2
-    self.emitMovImmReg(ARM64_X2, 3);
-    self.emitMovImmReg(ARM64_X3, 34);
-    self.emitMovImmReg(ARM64_X4, -1);
-    self.emitMovImmReg(ARM64_X5, 0);
-    self.emitMovImmReg(ARM64_X8, SYS_MMAP);
-    self.emit32(0xD4000001);            // SVC #0
-    self.emitMmapGeprueft();
+    self.emit32(0xAA0203E1);            // MOV x1, x2  (Laenge)
+    self._emitRohAllocX1();             // #2795: mmap bzw. VirtualAlloc
     self.emit32(0x91005C00);   // ADD x0, x0, #23
     self.emit32(0x927CEC00);   // AND x0, x0, #0xfffffffffffffff0
     self.emitLdur(ARM64_X2, ARM64_X29, self.slotOff(dest));
