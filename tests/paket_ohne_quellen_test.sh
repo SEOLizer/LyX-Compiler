@@ -82,10 +82,15 @@ for f in $STICH; do
     continue
   fi
   geprueft=$((geprueft+1))
-  cmp -s "$TMP/p.lyu" "$lyu" || abw="$abw $f"
+  # #2783/#2665: ohne den Erzeugervermerk. Er steht seit #2783 in jeder .lyu,
+  # byteweise waere also nach jedem Versionsbump jedes Vorkompilat "abweichend"
+  # -- ohne dass sich eine Quelle geaendert hat.
+  python3 "$ROOT/tools/lyu_kanonisch.py" "$TMP/p.lyu" "$TMP/p.kan" 2>/dev/null || cp -f "$TMP/p.lyu" "$TMP/p.kan"
+  python3 "$ROOT/tools/lyu_kanonisch.py" "$lyu" "$TMP/b.kan" 2>/dev/null || cp -f "$lyu" "$TMP/b.kan"
+  cmp -s "$TMP/p.kan" "$TMP/b.kan" || abw="$abw $f"
 done
 if [ -z "$abw" ] && [ "$geprueft" -gt 0 ]; then
-  ok "$geprueft Vorkompilate stimmen byteweise mit ihrer Quelle ueberein"
+  ok "$geprueft Vorkompilate stimmen mit ihrer Quelle ueberein (ohne Erzeugervermerk)"
 elif [ -n "$abw" ]; then
   no "Vorkompilat weicht von der Quelle ab:$abw" "make precompile-units"
 fi

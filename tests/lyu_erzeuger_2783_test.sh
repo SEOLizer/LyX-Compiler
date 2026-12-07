@@ -157,6 +157,47 @@ if [ -n "${QEMU_ARM64:-}" ] && [ -s "$T/nur/k.lyu" ]; then
   fi
 fi
 
+# ── 6) Ein ANDERER Erzeuger macht das Vorkompilat nicht veraltet
+#
+# Die Folge von #2783 fiel erst beim naechsten Versionsbump auf: der Vermerk
+# ist Teil der Bytes, also galten danach ALLE 514 eingecheckten Vorkompilate
+# als veraltet -- tools/make_deb.sh wies den Paketbau ab, obwohl sich an keiner
+# Quelle etwas geaendert hatte. Jeder PR haette 514 geaenderte Binaerdateien
+# getragen.
+#
+# tools/lyu_kanonisch.py stellt deshalb eine Form ohne den Vermerk her, und die
+# drei Vergleichsstellen benutzen sie. Geprueft wird hier mit ABSICHTLICH
+# anderer Textlaenge: genau die verschiebt die Laengenfelder, und ein naiver
+# Austausch scheitert daran.
+cp "$T/nur/k.lyu" "$T/nur/k_fremd.lyu" 2>/dev/null
+umschrift="$( python3 "$ROOT/tests/lib/lyu_stempel_setzen.py" "$T/nur/k_fremd.lyu" 9.9.1ZZ 2>/dev/null )"
+if [ "$umschrift" != "UMGESCHRIEBEN" ]; then
+  bad "der Vermerk liess sich nicht auf einen anderen Stand setzen ($umschrift)"
+else
+  if "$LYXC" --unit-info "$T/nur/k_fremd.lyu" 2>&1 | grep -q "Erzeuger: lyxc 9.9.1ZZ"; then
+    ok "ein anderer Erzeugerstand wird als solcher gelesen (9.9.1ZZ)"
+  else
+    bad "der umgeschriebene Stand wird nicht gelesen"
+  fi
+  python3 "$ROOT/tools/lyu_kanonisch.py" "$T/nur/k.lyu"       "$T/nur/a.kan" 2>/dev/null
+  python3 "$ROOT/tools/lyu_kanonisch.py" "$T/nur/k_fremd.lyu" "$T/nur/b.kan" 2>/dev/null
+  if cmp -s "$T/nur/a.kan" "$T/nur/b.kan"; then
+    ok "zwei .lyu, die sich NUR im Erzeuger unterscheiden, sind kanonisch gleich"
+  else
+    bad "der Vermerk macht die Dateien kanonisch verschieden -- jeder Versionsbump wuerde alle Vorkompilate veralten"
+  fi
+  # Gegenprobe: die kanonische Form darf nicht ALLES gleichmachen, sonst
+  # findet die Pruefung in make_deb.sh nichts mehr.
+  if [ -s "$T/leer.lyu" ]; then
+    python3 "$ROOT/tools/lyu_kanonisch.py" "$T/leer.lyu" "$T/leer.kan" 2>/dev/null
+    if cmp -s "$T/nur/a.kan" "$T/leer.kan"; then
+      bad "kanonisch sind sogar verschiedene Units gleich -- der Vergleich wuerde nichts mehr finden"
+    else
+      ok "Gegenprobe: verschiedene Units bleiben kanonisch verschieden"
+    fi
+  fi
+fi
+
 echo "--- $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ] || exit 1
 echo "OK: die .lyu nennt ihren Erzeuger, ihr Fehlen wird benannt, unbekannte Arten bleiben ueberspringbar (#2783)"

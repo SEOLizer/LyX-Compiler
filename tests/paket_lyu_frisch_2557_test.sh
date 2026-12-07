@@ -74,8 +74,15 @@ for q in $STICHPROBE; do
   fi
   [ -s "$neu" ] || { echo "    (kein Erzeugnis: $q)"; continue; }
   geprueft=$((geprueft+1))
-  a="$(sha256sum "$lyu" | cut -c1-16)"
-  b="$(sha256sum "$neu" | cut -c1-16)"
+  # #2783/#2665: ohne den Erzeugervermerk vergleichen. Er steht seit #2783 in
+  # jeder .lyu; byteweise waere nach JEDEM Versionsbump jedes der 514
+  # Vorkompilate "veraltet", ohne dass sich eine Quelle geaendert hat. Beide
+  # Seiten werden gleich behandelt, der Vergleich bleibt also tragfaehig --
+  # und eine echte Quellaenderung faellt weiter auf.
+  python3 "$ROOT/tools/lyu_kanonisch.py" "$lyu" "$lyu.kan" 2>/dev/null || cp -f "$lyu" "$lyu.kan"
+  python3 "$ROOT/tools/lyu_kanonisch.py" "$neu" "$neu.kan" 2>/dev/null || cp -f "$neu" "$neu.kan"
+  a="$(sha256sum "$lyu.kan" | cut -c1-16)"
+  b="$(sha256sum "$neu.kan" | cut -c1-16)"
   if [ "$a" != "$b" ]; then
     alt=$((alt+1))
     echo "    VERALTET $q  eingecheckt $a, neu gebaut $b"

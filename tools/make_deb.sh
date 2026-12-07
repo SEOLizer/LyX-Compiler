@@ -244,7 +244,15 @@ for f in $stich; do
   if ! ./lyxc "$f" $LYU_OBJCODE --compile-unit -o "$tmpv/p.lyu" --std-path=. >"$tmpv/log" 2>&1; then
     rm -rf "$tmpv"; fehler "$f lässt sich nicht vorkompilieren: $(grep -m1 -i error "$tmpv/log")"
   fi
-  cmp -s "$tmpv/p.lyu" "$UNITS_DST/${f%.lyx}.lyu" || abweichung="$abweichung $f"
+  # #2783/#2665: NICHT byteweise, sondern ohne den Erzeugervermerk. Der steht
+  # seit #2783 in jeder .lyu, und damit wuerde jeder Versionsbump alle 514
+  # eingecheckten Vorkompilate "veraltet" machen -- obwohl sich an den Quellen
+  # nichts geaendert hat. Die Frage hier lautet "gehoert das Vorkompilat zu
+  # dieser Quelle", und ihre Antwort darf nicht davon abhaengen, WER es gebaut
+  # hat. tools/lyu_kanonisch.py entfernt den Vermerk auf beiden Seiten gleich.
+  python3 tools/lyu_kanonisch.py "$tmpv/p.lyu" "$tmpv/p.kan" 2>/dev/null \
+    && python3 tools/lyu_kanonisch.py "$UNITS_DST/${f%.lyx}.lyu" "$tmpv/b.kan" 2>/dev/null \
+    && cmp -s "$tmpv/p.kan" "$tmpv/b.kan" || abweichung="$abweichung $f"
 done
 rm -rf "$tmpv"
 if [ -n "$abweichung" ]; then
