@@ -66,7 +66,26 @@ if ! command -v script > /dev/null 2>&1; then
   echo "UEBERSPRUNGEN: 'script' fehlt — der Rohmodus braucht ein Terminal."
   echo "  Die Pruefungen ohne Terminal liefen."
 else
-  AUS=$(script -qec "$TMP/r" /dev/null < /dev/null 2>&1)
+  # #2774: stdin bleibt OFFEN, statt sofort auf EOF zu laufen.
+  #
+  # Mit `< /dev/null` sieht `script` sofort das Dateiende und baut den Master
+  # des Pseudoterminals ab, waehrend das Programm noch laeuft. Der Slave
+  # liefert dann im ROHMODUS ein NUL-Byte -- die Break-Anzeige. Damit wartet
+  # wirklich ein Byte, KeyPressed meldet zu Recht "ja", und die Pruefung
+  # "ohne Eingabe wartet nichts" ist verletzt, ohne dass jemand etwas getippt
+  # hat.
+  #
+  # GEMESSEN unter `nproc`-facher Dauerlast, mit einer Sonde, die das wartende
+  # Byte ausgibt:
+  #
+  #     taste=ja byte=0        in 1 von ~70 Laeufen
+  #     < /dev/null            4 von 60 Laeufen rot
+  #     stdin offen gehalten   0 von 120 Laeufen
+  #
+  # Einzeln war der Test in 25 von 25 Laeufen gruen -- deshalb galt der Fall
+  # zweimal als nicht reproduzierbar. Die Last ist die Bedingung, nicht der
+  # Zufall.
+  AUS=$(script -qec "$TMP/r" /dev/null < <(sleep 2) 2>&1)
   if echo "$AUS" | grep -q "raw=0"; then
     ok "im Terminal schaltet SetRawMode um"
   else
