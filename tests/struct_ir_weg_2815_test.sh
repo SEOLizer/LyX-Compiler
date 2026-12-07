@@ -85,31 +85,72 @@ if [ ! -x "$T/p1_x86" ]; then nok "x86 uebersetzt das Pruefprogramm"; else
   done
 fi
 
-# --- Programm 2: @big_endian wird LAUT abgewiesen, nicht still falsch ------
-# Der Bytetausch ist auf dem IR-Weg nicht umgesetzt (kein bswap-Opcode). Ohne
-# die Sperre uebersetzte das Programm seit der Tabellenaenderung und schrieb
-# die Bytes in der falschen Ordnung -- gemessen 0x34 statt 0x12 im ersten Byte.
+# --- Programm 2: @big_endian dreht die Bytes, auf JEDEM Ziel gleich ------
+# Frueher Stand dieses Tests verlangte hier eine ABLEHNUNG (#2815 nannte den
+# Bytetausch als eigenes Vorhaben). Dann wurde die Luecke geschlossen, und der
+# Test waere rot geworden, obwohl die Sache besser wurde -- die Arbeitsregeln
+# nennen genau das: ein Test darf nicht voraussetzen, dass eine Luecke offen
+# bleibt. Jetzt wird die WIRKUNG geprueft, und die bleibt richtig, egal wie
+# der Tausch erzeugt wird.
+#
+# Geprueft wird in beide Richtungen: die rohen Bytes im Speicher (Ordnung) UND
+# der Ruecklauf durch das Feld (schreiben, lesen, Ausgangswert). Nur die rohen
+# Bytes sehen die Ordnung; nur der Ruecklauf sieht, dass Lese- und Schreibseite
+# zueinander passen. Ein doppelt gedrehter Wert waere im Ruecklauf richtig und
+# im Speicher falsch.
 cat > "$T/p2.lyx" <<'EOF'
 unit p2;
+import std.alloc;
 @packed
-struct Kopf { @big_endian laenge: uint16; }
-fn main(): int64 { var k: Kopf; k.laenge := 0x1234; return 0; }
+struct Kopf {
+  @big_endian laenge:   uint16;
+  @big_endian kennung:  uint32;
+}
+fn main(): int64 {
+  var p: int64 := alloc(32);
+  var i: int64 := 0;
+  while (i < 32) { poke8(p + i, 0); i := i + 1; }
+  var k: Kopf := p as Kopf;
+  k.laenge  := 0x1234;
+  k.kennung := 0xDEADBEEF;
+  PrintInt(peek8(p + 0) as int64); PrintStr(" "c); PrintInt(peek8(p + 1) as int64); PrintStr(" | "c);
+  PrintInt(peek8(p + 2) as int64); PrintStr(" "c); PrintInt(peek8(p + 3) as int64); PrintStr(" "c);
+  PrintInt(peek8(p + 4) as int64); PrintStr(" "c); PrintInt(peek8(p + 5) as int64); PrintStr(" | "c);
+  PrintInt(k.laenge as int64); PrintStr(" "c); PrintInt(k.kennung as int64); PrintLn("");
+  return 0;
+}
 EOF
+# 0x1234 big-endian = 18 52; 0xDEADBEEF = 222 173 190 239; Ruecklauf 4660 / 3735928559
+BE_SOLL="18 52 | 222 173 190 239 | 4660 3735928559"
+if "$LYXC" --std-path=. "$T/p2.lyx" -o "$T/p2_x86" > /dev/null 2>&1; then
+  BE_X86="$("$T/p2_x86" 2>&1)"
+  if [ "$BE_X86" = "$BE_SOLL" ]; then ok "x86: @big_endian-Bytes und Ruecklauf"
+  else nok "x86 weicht ab: $BE_X86"; fi
+else
+  nok "x86 uebersetzt @big_endian nicht"
+  BE_X86=""
+fi
 for Z in arm64 riscv; do
-  AUS="$("$LYXC" --std-path=. --target=$Z "$T/p2.lyx" -o "$T/p2_$Z" 2>&1)"
-  RC=$?
-  if [ $RC -ne 0 ] && echo "$AUS" | grep -q "#2815"; then
-    ok "$Z weist @big_endian laut ab (#2815 genannt)"
+  Q=$QEMU_ARM64; [ "$Z" = riscv ] && Q=$QEMU_RISCV64
+  if [ -z "$Q" ]; then echo "SKIP $Z (kein qemu)"; continue; fi
+  if ! "$LYXC" --std-path=. --target=$Z "$T/p2.lyx" -o "$T/p2_$Z" > /dev/null 2>&1; then
+    nok "$Z uebersetzt @big_endian"; continue
+  fi
+  IST="$($Q "$T/p2_$Z" 2>&1)"
+  if [ "$IST" = "$BE_SOLL" ]; then ok "$Z: @big_endian-Bytes und Ruecklauf wie x86"
+  else nok "$Z weicht ab: $IST"; fi
+done
+# Die Suite im Baum, die es als Ganzes prueft (Rundlauf, Breiten, Mischstruct).
+for Z in arm64 riscv; do
+  Q=$QEMU_ARM64; [ "$Z" = riscv ] && Q=$QEMU_RISCV64
+  if [ -z "$Q" ]; then continue; fi
+  if "$LYXC" --std-path=. --target=$Z tests/big_endian_test.lyx -o "$T/bg_$Z" > /dev/null 2>&1 \
+     && [ "$($Q "$T/bg_$Z" 2>&1 | tail -1)" = "ALL PASSED" ]; then
+    ok "$Z: tests/big_endian_test.lyx ALL PASSED"
   else
-    nok "$Z nimmt @big_endian an (rc=$RC) — die Bytes waeren still falsch"
+    nok "$Z: tests/big_endian_test.lyx nicht gruen"
   fi
 done
-# x86 kann es und MUSS es weiter koennen: die Sperre darf nicht dorthin lecken.
-if "$LYXC" --std-path=. "$T/p2.lyx" -o "$T/p2_x86" > /dev/null 2>&1; then
-  ok "x86 uebersetzt @big_endian weiterhin"
-else
-  nok "x86 uebersetzt @big_endian NICHT mehr — Sperre ist zu weit"
-fi
 
 # --- Programm 3: windows-arm64 geht denselben IR-Weg -----------------------
 # Kein Laeufer vorhanden, darum am Erzeugnis: es entsteht ueberhaupt eines,

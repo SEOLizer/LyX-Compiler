@@ -1478,6 +1478,10 @@ pub type IRLower = class {
   // #2147: Zugriffsart (Breite | Vorzeichen << 8) des zuletzt ueber
   // _instanceFieldOffset aufgeloesten Feldes; 0 = acht Byte.
   letzteFeldArt: int64;
+  // #2815: traegt das zuletzt aufgeloeste Feld @big_endian? Neben der
+  // Zugriffsart (#2147) und dem f32-Merker (#2160) die dritte Eigenschaft, die
+  // die Feldauflösung an die Zugriffsstelle melden muss.
+  letzteFeldBE: int64;
   letzteFeldF32: int64;   // #2160: das zuletzt aufgeloeste Feld ist f32 (vier Byte im Speicher)
   // #2174: Zeitlinie (--time-trace): Aufrufe und Vergleiche der linearen Suchen
   zlAktiv: int64;
@@ -9484,39 +9488,103 @@ pub type IRLower = class {
   // WP-INH-lyxos: geerbte Basis-Felder zuerst (flach vorangestellt, wie ELF cg_buildClassLayout).
   // Basis via extends (c2=NK_TYPE_NAME) inline aufgelöst (keine neue IRLower-Methode — Seed-vtable).
   fn _fieldOffsetIn(typeDecl: int64, fp: pchar, fl: int64): int64 {
-    self._beSperre(typeDecl, fp, fl);   // #2815
     return self._layoutKern(typeDecl, fp, fl, 0);   // #2147
   }
 
-  // #2815: @big_endian ist auf dem IR-Weg NICHT umgesetzt -- FIELD_FLAG_BIG_ENDIAN
-  // kam in dieser Datei vor dieser Aenderung kein einziges Mal vor, waehrend x86
-  // den Tausch bei Laden und Speichern emittiert (codegen_x86.lyx:12879/12895).
-  //
-  // Seit der Typdeklarationstabelle oben uebersetzt ein solches Programm, und
-  // genau das ist die Gefahr: ohne diese Sperre schriebe `a.x := 0x1234` die
-  // Bytes in der falschen Ordnung und das Erzeugnis liefe DURCH. Gemessen:
-  // peek8(buf) gab 0x34 statt 0x12. Ein Protokollkopf waere damit still falsch
-  // -- auf dem Draht, nicht im Test.
-  //
-  // Darum laut ablehnen, bis der Tausch da ist: arm64 hat REV16/REV32/REV,
-  // riscv ohne Zbb braucht die Folge aus Schieben und Verodern, windows-arm64
-  // geht denselben Weg wie arm64. Wer das nachtraegt, loescht diese Funktion
-  // und prueft am WERT (peek8 an jedem Byte), nicht am Uebersetzen.
-  fn _beSperre(typeDecl: int64, fp: pchar, fl: int64) {
-    if typeDecl < 0 || fl <= 0 { return; }
+  // #2815: Traegt das Feld `fp` in `typeDecl` die Angabe @big_endian
+  // (FIELD_FLAG_BIG_ENDIAN, parser.lyx Bit 1)? Der IR-Weg hat die Angabe lange
+  // gar nicht gekannt -- sie kam in dieser Datei kein einziges Mal vor,
+  // waehrend x86 den Bytetausch bei Laden und Speichern emittiert. Ein
+  // Protokollkopf war damit auf arm64, riscv und windows-arm64 still in der
+  // falschen Ordnung, sobald die Uebersetzung ueberhaupt durchlief.
+  fn _feldIstBE(typeDecl: int64, fp: pchar, fl: int64): int64 {
+    if typeDecl < 0 || fl <= 0 { return 0; }
+    var pn: int64 := self.nodeC2(typeDecl);
+    if pn >= 0 {
+      var base: int64 := self._findTypeDecl(self.nodeSVal(pn), self.nodeSLen(pn));
+      if base >= 0 {
+        var r: int64 := self._feldIstBE(base, fp, fl);
+        if r != 0 { return r; }
+      }
+    }
     var fd: int64 := self.nodeC0(typeDecl);
     while fd >= 0 {
       if self.seq(self.nodeSVal(fd), self.nodeSLen(fd), fp, fl) {
-        if (self.nodeIVal(fd) & FIELD_FLAG_BIG_ENDIAN) != 0 {
-          EPrintStr("error: #2815 [IR]: @big_endian ist auf diesem Ziel nicht umgesetzt (Feld "c);
-          sys_write(2, self.nodeSVal(fd) as int64, self.nodeSLen(fd));
-          EPrintStrLn("). Nur x86 emittiert den Bytetausch; arm64, riscv und windows-arm64 wuerden die Bytes in der falschen Ordnung schreiben."c);
-          exit(1);
-        }
-        return;
+        if (self.nodeIVal(fd) & FIELD_FLAG_BIG_ENDIAN) != 0 { return 1; }
+        return 0;
       }
       fd := self.nodeNext(fd);
     }
+    return 0;
+  }
+
+  // #2815: Bytefolge eines Wertes umdrehen, GANZ IM IR -- aus AND, SHL, SHR
+  // und OR. Kein neuer Opcode, und deshalb keine Zeile in irgendeinem
+  // Backend: arm64, riscv, Cortex-M, lyxos und windows-arm64 bekommen den
+  // Tausch in derselben Minute. Ein IRO_BSWAP haette vier Lowerings
+  // gebraucht, davon eines (riscv ohne Zbb) ohnehin als genau diese Folge.
+  //
+  // Gerechnet wird mit der BREITE des Feldes, nicht mit 64 Bit: ein
+  // uint16-Feld dreht zwei Byte, ein uint32-Feld vier. Mit 64 Bit zu drehen
+  // waere der naheliegende Fehler -- der Wert landete am oberen Ende und das
+  // Feld bekaeme Nullen.
+  //
+  // byte i des Ergebnisses ist byte (n-1-i) der Quelle:
+  //   erg |= ((src >> (8*i)) & 0xFF) << (8*(n-1-i))
+  // `ziel` ist der Temp, der das Ergebnis traegt (>= 0). Es wird KEIN
+  // Kopierbefehl benutzt: der letzte Teilschritt schreibt unmittelbar nach
+  // `ziel`. IRO_MOVE gilt im IR als Hilfe fuer den Optimierer, nicht als
+  // garantiert gesenkter Befehl -- darauf zu bauen hiesse, sich auf etwas zu
+  // stuetzen, was kein Backend zusichert.
+  fn _byteTauschNach(ziel: int64, src: int64, bytes: int64) {
+    var erg: int64 := 0 - 1;
+    var i: int64 := 0;
+    while i < bytes {
+      var schT: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_CONST_INT, schT, -1, -1, 8 * i);
+      var rechts: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_SHR, rechts, src, schT, 0);
+      var maskT: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_CONST_INT, maskT, -1, -1, 255);
+      var byteT: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_AND, byteT, rechts, maskT, 0);
+      var zielT: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_CONST_INT, zielT, -1, -1, 8 * (bytes - 1 - i));
+      var linksT: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_SHL, linksT, byteT, zielT, 0);
+      if erg < 0 {
+        erg := linksT;
+      } else {
+        var letzter: int64 := 0;
+        if i == bytes - 1 { letzter := 1; }
+        if letzter != 0 {
+          self.irAddInstrDirect(IRO_OR, ziel, erg, linksT, 0);
+          erg := ziel;
+        } else {
+          var summe: int64 := self.allocTemp();
+          self.irAddInstrDirect(IRO_OR, summe, erg, linksT, 0);
+          erg := summe;
+        }
+      }
+      i := i + 1;
+    }
+  }
+
+  // Dieselbe Rechnung mit eigenem Temp als Ergebnis -- fuer die Schreibseite,
+  // die den Wert weiterreicht statt ihn in ein vorgegebenes Ziel zu legen.
+  // Die beiden muessen uebereinstimmen; wer eine aendert, aendert beide.
+  fn _byteTausch(src: int64, bytes: int64): int64 {
+    if bytes <= 1 { return src; }
+    var z: int64 := self.allocTemp();
+    self._byteTauschNach(z, src, bytes);
+    return z;
+  }
+
+  // #2815: Breite aus der Zugriffsart (#2147) -- unteres Byte, 0 heisst acht.
+  fn _beBytes(art: int64): int64 {
+    var w: int64 := art & 0xFF;
+    if w <= 0 { return 8; }
+    return w;
   }
 
   // ARM64-OOP: Gesamtgröße (Summe Feld-Größen inkl. geerbter Basis-Felder) eines NK_TYPE_DECL.
@@ -9694,6 +9762,7 @@ pub type IRLower = class {
   fn _instanceFieldOffset(baseNode: int64, fp: pchar, fl: int64): int64 {
     self.letzteFeldArt := 0;   // #2147
     self.letzteFeldF32 := 0;   // #2160
+    self.letzteFeldBE  := 0;   // #2815
     // Fast-Path same-module/self: lokales decl direkt (kein Registry-Scan/ctx-Swap) — der
     // häufigste Fall (self.field). _baseClassDecl löst self→curMethodClassType O(1).
     var decl: int64 := self._baseClassDecl(baseNode);
@@ -9703,6 +9772,7 @@ pub type IRLower = class {
         if self._hasVmt(decl) != 0 { off := off + 8; }
         self.letzteFeldArt := self._feldArtVon(self._fieldTypeNodeIn(decl, fp, fl));
         self.letzteFeldF32 := self._tnIstF32(self._fieldTypeNodeIn(decl, fp, fl));
+        self.letzteFeldBE  := self._feldIstBE(decl, fp, fl);   // #2815
       }
       return off;
     }
@@ -9726,9 +9796,11 @@ pub type IRLower = class {
       self.src := peek64(self._tregSrc + g * 8) as pchar; self.nodes := peek64(self._tregNodes + g * 8); self.nodeCount := peek64(self._tregCnt + g * 8);
       var ga: int64 := self._feldArtVon(self._fieldTypeNodeIn(peek64(self._tregIdx + g * 8), fp, fl));
       var gf: int64 := self._tnIstF32(self._fieldTypeNodeIn(peek64(self._tregIdx + g * 8), fp, fl));
+      var gbe: int64 := self._feldIstBE(peek64(self._tregIdx + g * 8), fp, fl);   // #2815
       self.src := sS; self.nodes := sN; self.nodeCount := sC;
       self.letzteFeldArt := ga;
       self.letzteFeldF32 := gf;
+      self.letzteFeldBE  := gbe;   // #2815
     }
     return offg;
   }
@@ -10350,6 +10422,7 @@ pub type IRLower = class {
     }
     var ifArt: int64 := self.letzteFeldArt;   // #2147 — vor lowerExpr, das sie ueberschreiben kann
     var ifF32: int64 := self.letzteFeldF32;   // #2160
+    var ifBE: int64  := self.letzteFeldBE;    // #2815 — ebenso vor lowerExpr
     var base: int64 := self.lowerExpr(baseNode);
     // #2542: Ein INLINE liegendes Aggregatfeld (`[N]T`, Wert-Struct) hat
     // keinen Zeiger, den man laden koennte — der Feldname bezeichnet die
@@ -10376,6 +10449,15 @@ pub type IRLower = class {
         var ifRoh: int64 := self.allocTemp();
         self.irAddInstrDirect(IRO_LOAD_FIELD, ifRoh, base, ifOff, ifArt);
         self.irAddInstrDirect(IRO_F32_ZU_F64, dest, ifRoh, -1, 0);   // #2160
+      } else if ifBE != 0 {
+        // #2815: @big_endian-Feld LESEN -- roh laden, dann die Bytes drehen.
+        // Die Reihenfolge ist die umgekehrte des Schreibens darunter, und
+        // beide muessen uebereinstimmen: ein Rundlauf (schreiben, lesen) muss
+        // den Ausgangswert ergeben, sonst ist eine der Seiten falsch und der
+        // Fehler faellt erst am Draht auf.
+        var beRoh: int64 := self.allocTemp();
+        self.irAddInstrDirect(IRO_LOAD_FIELD, beRoh, base, ifOff, ifArt);
+        self._byteTauschNach(dest, beRoh, self._beBytes(ifArt));
       } else {
         self.irAddInstrDirect(IRO_LOAD_FIELD, dest, base, ifOff, ifArt);
       }
@@ -11822,6 +11904,7 @@ pub type IRLower = class {
         } else if (afOff >= 0) {
           var afArt: int64 := self.letzteFeldArt;   // _isF64Expr kann sie ueberschreiben
           var afF32: int64 := self.letzteFeldF32;
+          var afBE: int64 := self.letzteFeldBE;     // #2815, ebenso vorher sichern
           valTemp := self._nachGleit(valTemp, val, self._isF64Expr(target));   // #2160
           if afF32 != 0 {
             var afS: int64 := self.allocTemp();
@@ -11829,6 +11912,9 @@ pub type IRLower = class {
             valTemp := afS;
           }
           self.letzteFeldArt := afArt;
+          // #2815: @big_endian-Feld SCHREIBEN -- Bytes vor dem Speichern
+          // drehen. Gedreht wird mit der Feldbreite (afArt), nicht mit 64 Bit.
+          if afBE != 0 { valTemp := self._byteTausch(valTemp, self._beBytes(afArt)); }
           // #2147: mit der Breite des Feldes — ein int8-Feld bekommt ein Byte,
           // nicht acht (das ueberschrieb die Nachbarfelder).
           self.irAddInstrDirect(IRO_STORE_FIELD, afOff, valTemp, afBase, self.letzteFeldArt);
