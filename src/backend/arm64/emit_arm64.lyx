@@ -629,6 +629,19 @@ pub type EmitARM64 = class {
       return 1;
     }
 
+    if id == 65 {
+      // getpid -> GetCurrentProcessId(). Kein Argument, Ergebnis in x0.
+      // Die Win32-Funktion gibt DWORD (32 Bit) und ist nie negativ; das
+      // Ergebnis bleibt also in w0 und braucht keine Vorzeichenerweiterung.
+      // Aufgefallen beim Selbstbau: lyxc selbst benutzt getpid (#2343), also
+      // war ohne diesen Fall `lyxc --target=windows-arm64 src/lyxc.lyx`
+      // unmoeglich.
+      self._winRahmen();
+      self._winApiRuf(WAB_API_GETPID);
+      self._winRahmenAus();
+      return 1;
+    }
+
     if id == 233 {
       // sys_sleep_ns(ts, rem) -> Sleep(ms). Windows schlaeft in Millisekunden;
       // die Aufloesung der timespec geht dabei verloren, was Sleep selbst
@@ -726,6 +739,39 @@ pub type EmitARM64 = class {
     self.emitMovImmReg(ARM64_X8, SYS_MMAP);
     self.emit32(0xD4000001);            // SVC #0
     self.emitMmapGeprueft();            // #2144
+  }
+
+  // #2795: Rumpf fuer einen rohen Linux-Syscall, den dieses Ziel nicht hat.
+  // Laut, mit Nummer, und mit rc 1 -- siehe die Begruendung an der Aufrufstelle
+  // in emitBuiltinCall. Die Nummer steht als TEXT im Erzeugnis, damit die
+  // Meldung auf dem Geraet ohne Werkzeug lesbar ist.
+  fn _winSyscallAbbruch(id: int64) {
+    var sb: int64 := alloc(160);
+    var l: int64 := 0;
+    l := self._wsAnhaengen(sb, l, "lyx: Aufruf ohne Win32-Entsprechung (Builtin "c);
+    var zi: int64 := IntToStr(id);
+    l := self._wsAnhaengen(sb, l, zi as pchar);
+    l := self._wsAnhaengen(sb, l, ") -- windows-arm64, siehe #2795/#2800."c);
+    poke8(sb + l, 10);
+    l := l + 1;
+    // ADR x0, +8 (die Bytes stehen hinter dem Sprung), Laenge, stderr, Abbruch
+    self.emit32(0x10000040);                    // ADR x0, +8
+    var ueber: int64 := (l + 3) / 4;
+    self.emit32(0x14000000 | (ueber + 1));      // B ueber die Bytes
+    var k: int64 := 0;
+    while k < l { self.emit8(peek8(sb + k)); k := k + 1; }
+    while (self.codeLen & 3) != 0 { self.emit8(0); }
+    self.emitMovImmReg(ARM64_X1, l);
+    self.addWinPatch(self.codeLen, 11);         // wab_inspect_str -> stderr
+    self.emit32(0x94000000);
+    self._emitAbbruchEins();
+  }
+
+  fn _wsAnhaengen(puffer: int64, pos: int64, t: pchar): int64 {
+    var i: int64 := 0;
+    var n: int64 := StrLen(t);
+    while i < n { poke8(puffer + pos + i, StrCharAt(t, i)); i := i + 1; }
+    return pos + n;
   }
 
   fn addWinPatch(codeOff: int64, helperId: int64) {
@@ -2168,19 +2214,26 @@ pub type EmitARM64 = class {
         // Von der neuen Stelligkeitspruefung gefunden, beim Selbstbau.
         self._emitPeekPoke(id, argBase);
       } else if IstLinuxSys(id) != 0 {
-        // #2795: ein roher Linux-Syscall ohne Win32-Entsprechung. Dieselbe
-        // Haltung wie der win64-Weg (#2519): laut abweisen und sagen, WAS
-        // fehlt -- nicht die Nummer still ins PE schreiben, wo sie einen
-        // fremden NT-Dienst trifft. Die Socketfamilie geht auf Windows ueber
-        // Winsock (ws2_32.dll), also ueber `extern fn`; den Weg dorthin gibt
-        // es fuer dieses Ziel noch nicht (#2170).
-        EPrintStr("error: windows-arm64: Builtin-ID "c);
-        EPrintInt(id);
-        EPrintStrLn(" ist ein roher Linux-Syscall und hat keine Win32-Entsprechung."c);
-        EPrintStrLn("  Datei-, Zeit- und Zufallsaufrufe sind umgesetzt (#2795); Sockets brauchen"c);
-        EPrintStrLn("  Winsock ueber `extern fn`, und FFI gibt es fuer dieses Ziel noch nicht (#2170)."c);
-        EPrintStrLn("  Die Belegung der IDs steht in src/backend/_builtin_ids.md."c);
-        exit(1);
+        // #2795: ein roher Linux-Syscall ohne Win32-Entsprechung.
+        //
+        // Die Nummer still ins PE zu schreiben waere das Schlimmste: auf dem
+        // Geraet trifft sie einen fremden NT-Dienst. Den BAU abzuweisen ist
+        // aber eine Ebene zu hoch, und das ist gemessen: der win64-Weg
+        // (#2519) prueft am ERZEUGNIS und laesst Code durch, der nie laeuft.
+        // src/std/fs.lyx traegt `readlink`, `stat` und `symlink`; keine davon
+        // wird vom Compiler aufgerufen, aber alle werden uebersetzt. Eine
+        // Abweisung am Emit machte damit `lyxc --target=windows-arm64
+        // src/lyxc.lyx` unmoeglich, obwohl das Erzeugnis keinen dieser Wege
+        // nimmt.
+        //
+        // Darum: der RUMPF wird ein lauter Abbruch. Wer den Weg wirklich
+        // geht, bekommt die ID genannt und rc 1; wer ihn nicht geht, baut.
+        // Die Socketfamilie geht auf Windows ueber Winsock (ws2_32.dll),
+        // also ueber `extern fn` -- den Weg dorthin gibt es fuer dieses Ziel
+        // noch nicht (#2170). Fuer die Pfad- und Speicher-Ids 546..549
+        // (mmap, newfstatat, readlinkat, symlinkat) ist die Win32-Strecke
+        // #2800.
+        self._winSyscallAbbruch(id);
       } else {
         self._builtinUnsupported(id, 1);
       }

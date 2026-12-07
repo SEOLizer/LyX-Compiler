@@ -25,12 +25,30 @@ python3 - <<'PY'
 import re, sys
 
 def zweige(pfad):
-    """IDs je Zweig: alles innerhalb des winMode-Blocks zaehlt als Windows."""
+    """IDs je Zweig: der winMode-Block UND jede Funktion `_win*` zaehlen als
+    Windows. Die zweite Herkunft kam mit #2795 dazu: die Datei-, Zeit- und
+    Zufallsfaelle stehen jetzt in `_winDateiBuiltin`, nicht mehr im Block --
+    ohne diese Zeile zaehlte 544 (clock_gettime) als Linux-Fall von arm64 und
+    galt als Luecke von riscv."""
     L = open(pfad, encoding='utf-8', errors='replace').read().split('\n')
     win, lin = set(), set()
     i, n = 0, len(L)
     while i < n:
-        if re.match(r'\s*if self\.winMode != 0 \{', L[i]):
+        mf = re.match(r'  (?:pub )?fn (_win\w+)\(', L[i])
+        if mf:
+            j = i + 1
+            while j < n and not re.match(r'  (?:pub )?fn ', L[j]):
+                for m in re.findall(r'id == (\d+)', L[j]):
+                    win.add(int(m))
+                j += 1
+            i = j
+            continue
+        # #2795: der Kopf traegt jetzt eine Bedingung mehr
+        # (`&& self._builtinOhneOS(id) == 0` -- reine Rechnungen gehen in den
+        # gemeinsamen Zweig). Ohne das `(&& ...)?` traf die Zeile nicht mehr,
+        # der Waechter zaehlte den GANZEN Windows-Block als Linux und meldete
+        # drei Windows-Ids (12, 544, 586) als "kann arm64, riscv nicht".
+        if re.match(r'\s*if self\.winMode != 0( &&[^{]*)? \{', L[i]):
             # bis zur schliessenden Klammer auf derselben Einrueckung
             tiefe = len(L[i]) - len(L[i].lstrip())
             j = i + 1
@@ -53,7 +71,12 @@ print(f"riscv: {len(r_lin)} IDs")
 
 # Absichtlich einseitig — hier eintragen, sonst meldet der Waechter sie ewig.
 # Jede Zeile braucht einen Grund; "geht schon" ist keiner.
-erlaubt_nur_arm64 = set()   # noch keine
+erlaubt_nur_arm64 = {
+    # 233 (nanosleep/sys_sleep_ns): im arm64-Zweig seit #2795 ein Durchreichen
+    # auf Nr. 101. riscv64 hat dieselbe generische Nummer, die Umsetzung fehlt
+    # dort aber noch -- #2796, mit Repro und Loesungsweg.
+    233,
+}
 erlaubt_nur_riscv = set()   # noch keine
 
 fehlt_arm64 = sorted((r_lin - a_lin) - erlaubt_nur_riscv)

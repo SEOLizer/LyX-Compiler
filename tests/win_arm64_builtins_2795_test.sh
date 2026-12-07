@@ -29,6 +29,8 @@ set -u
 cd "$(dirname "$0")/.."
 LYXC=${LYXC:-./lyxc}
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] && . "$_g"
+# #2048: den Emulator nur ueber lib/qemu.sh suchen -- beide Namen, eine Stelle.
+. "$(dirname "$0")/lib/qemu.sh"
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 PASS=0; FAIL=0
 ok()  { echo "PASS: $1"; PASS=$((PASS+1)); }
@@ -190,21 +192,41 @@ for f in CreateFileA BCryptGenRandom __getmainargs GetSystemTimePreciseAsFileTim
   esac
 done
 
-# ------------------------------------------- 2. roher Socket-Syscall: laut
-if "$LYXC" --std-path=. --target=windows-arm64 "$TMP/sock.lyx" -o "$TMP/sock.exe" > "$TMP/sock.log" 2>&1; then
-  bad "sys_socket uebersetzt fuer windows-arm64 (stiller Durchfall)"
+# ----------------------- 2. roher Syscall ohne Win32-Weg: lauter LAUFZEIT-Abbruch
+#
+# Die Ebene ist mit Absicht die Laufzeit und nicht der Bau. Gemessen: std/fs.lyx
+# traegt readlink, stat und symlink; der Compiler ruft keine davon, uebersetzt
+# sie aber alle. Eine Abweisung am Emit machte `lyxc --target=windows-arm64
+# src/lyxc.lyx` unmoeglich, obwohl das Erzeugnis diese Wege nie nimmt -- der
+# win64-Weg prueft deshalb am Erzeugnis (#2519). Geprueft wird hier BEIDES:
+# dass gebaut wird UND dass im Erzeugnis der laute Abbruch steht statt einer
+# Syscall-Nummer, die auf dem Geraet einen fremden NT-Dienst trifft.
+if ! "$LYXC" --std-path=. --target=windows-arm64 "$TMP/sock.lyx" -o "$TMP/sock.exe" > "$TMP/sock.log" 2>&1; then
+  bad "sys_socket baut nicht (die Abweisung gehoert in die Laufzeit, nicht in den Bau)"
+  grep -iE "error|interner" "$TMP/sock.log" | head -2
 else
-  if grep -q "roher Linux-Syscall" "$TMP/sock.log" && grep -qi "winsock" "$TMP/sock.log"; then
-    ok "sys_socket laut abgewiesen, Winsock genannt"
+  ok "sys_socket baut -- die Abweisung steht im Rumpf, nicht im Bau"
+  svc_sock=$(python3 "$TMP/pe.py" "$TMP/sock.exe" | sed -n 's/^svc=//p')
+  pruefe "kein roher Syscall im sys_socket-Erzeugnis" "$svc_sock" "0"
+  # Der Text steht als Bytes im Code: die Meldung muss auf dem Geraet ohne
+  # Werkzeug lesbar sein, und sie muss die ID nennen (575 = socket).
+  if grep -aq "ohne Win32-Entsprechung (Builtin 575)" "$TMP/sock.exe"; then
+    ok "das Erzeugnis traegt die Abbruchmeldung samt Builtin-ID"
   else
-    bad "sys_socket abgewiesen, aber ohne Begruendung"
+    bad "keine Abbruchmeldung mit ID im Erzeugnis -- der Rumpf ist stumm"
+  fi
+  # Gegenseite: ein Programm OHNE solchen Aufruf traegt den Text nicht.
+  if grep -aq "ohne Win32-Entsprechung" "$TMP/schmal.exe"; then
+    bad "die Abbruchmeldung steht auch in einem Programm ohne solchen Aufruf"
+  else
+    ok "die Abbruchmeldung entsteht nur fuer den betroffenen Aufruf"
   fi
 fi
 
 # ------------------------------------- 3. Werte auf linux-arm64 unter qemu
-if command -v qemu-aarch64 > /dev/null 2>&1 && [ -d /usr/aarch64-linux-gnu ]; then
+if [ -n "${QEMU_ARM64:-}" ] && [ -d /usr/aarch64-linux-gnu ]; then
   if "$LYXC" --std-path=. --target=arm64 "$TMP/voll.lyx" -o "$TMP/voll.arm" > /dev/null 2>&1; then
-    ( cd "$TMP" && qemu-aarch64 -L /usr/aarch64-linux-gnu ./voll.arm > "$TMP/arm.out" 2>&1 )
+    ( cd "$TMP" && "$QEMU_ARM64" -L /usr/aarch64-linux-gnu ./voll.arm > "$TMP/arm.out" 2>&1 )
     erw=$(printf '42\n6\n2147483648\n8\ntrue\n2.500000\n1.500000\n13\n')   # 1 (argc) + 6 (geschrieben) + 0 (Lage) + 6 (gelesen)
     if [ "$(cat "$TMP/arm.out")" = "$erw" ]; then
       ok "gemeinsamer IR-Weg liefert auf linux-arm64 die richtigen WERTE"
@@ -215,7 +237,7 @@ if command -v qemu-aarch64 > /dev/null 2>&1 && [ -d /usr/aarch64-linux-gnu ]; th
     bad "arm64 uebersetzt das Pruefprogramm nicht"
   fi
 else
-  echo "HINWEIS: qemu-aarch64 fehlt — Wertpruefung uebersprungen"
+  echo "HINWEIS: QEMU fuer arm64 fehlt — Wertpruefung uebersprungen"
 fi
 
 echo "$PASS PASS, $FAIL FAIL"

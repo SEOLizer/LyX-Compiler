@@ -197,6 +197,21 @@ BACKEND_TABELLE=(
   "linux-riscv64|riscv|elf|lyxc|ja|ziel"
   "macos-x86_64|macosx64|macho|lyxc|ja|host"
   "macos-arm64|macos-arm64|macho|lyxc|ja|ziel"
+  # #2795: windows-arm64 ist seit 1.2.60D auf dem Stand von win64 -- reine
+  # Builtins, Win32-Schicht fuer Datei/Zeit/Zufall/Argumente, Modulvariablen
+  # ueber .data samt DIR64-Relocs. Wie linux-arm64 und macos-arm64 steht es
+  # NICHT in der Vorgabe: ein ARM64-PE laeuft hier nicht, der Zustand ist am
+  # Erzeugnis belegt (tests/win_arm64_builtins_2795_test.sh) und nicht im Lauf.
+  # Der Baumname win_arm64 ist der aus LyuArchName (src/lyu_reader.lyx).
+  #
+  # selbstbaubar=ja ist GEMESSEN: `lyxc --std-path=. --target=windows-arm64
+  # src/lyxc.lyx` liefert 10.326.528 Byte, Machine 0xAA64, vier Sektionen,
+  # NULL rohe Syscalls und jedes ADRP/LDR-Paar auf einem benannten IAT-Platz
+  # (tests/win_arm64_selbstbau_2795_test.sh, gemessen 2026-12-07 mit 1.2.60D).
+  # Die Pfad-Ids 546..549 (mmap, newfstatat, readlinkat, symlinkat) haben
+  # weiter keine Win32-Strecke -- #2800; ihr Rumpf ist ein lauter Abbruch,
+  # kein Bauabbruch, genau wie der win64-Weg Code durchlaesst, der nie laeuft.
+  "windows-arm64|win_arm64|pe|lyxc.exe|ja|ziel"
   "lyxos|lyxos|elf|lyxc|nein|ziel"
 )
 # Vorgabe: nur die zwei Ziele, die hier gemessen laufen. Die uebrigen baut man
