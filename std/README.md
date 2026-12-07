@@ -13,6 +13,8 @@ This directory contains standardized units serving as a comprehensive library fo
 | `std/rect` | Rect bounding box, area calculation |
 | `std/circle` | Circle/Range for circumference searches |
 | `std/color` | RGBA colors, HSL, hex conversion |
+| `std/units` | Dimensional unit types: SI, imperial, pressure, typographic |
+| `std/display` | Pixels, points, inches, mm, dpi — display and print measures |
 | `std/list` | Dynamic lists, RingBuffer, Stack, Queue |
 | `std/result` | Result/Option pattern for error handling |
 | `std/conv` | Integer formatting, bit manipulation, endianness |
@@ -503,6 +505,93 @@ struct Color {
 - `ColorToHSL(c: Color): array[3]int64` - To HSL [h, s, l]
 
 ---
+
+## std/units.lyx
+
+Dimensional unit types. Conversion is carried by the `utype` factor relative to
+the SI base unit; the compiler checks dimensions at compile time, so assigning a
+volume to an area is a translation error, not a wrong number.
+
+**Dimensions:** `Length` `Time` `Mass` `Temperature` `Angle` `Data`
+`ElectricCurrent` `Voltage` `Power` — derived: `Speed` `Acceleration` `Area`
+`Volume` `Force` `Energy` `Frequency` `Resistance` `Pressure`
+
+**Length:** `m` `km` `cm` `mm` `nmi` `mi` `yd` `ft` `inch` `mil` — typographic:
+`pt` (1/72 in) `pc` (12 pt) `twip` (1/1440 in)
+
+**Mass:** `kg` `g` `mg` `t` `lb` `oz` `st` `tonUS` `tonUK` `gr`
+
+**Area:** `m2` `ha` `km2` `sqin` `sqft` `sqyd` `acre` `sqmi`
+
+**Volume:** `m3` `l` `ml` `cuin` `cuft` `galUS` `qtUS` `ptUS` `flozUS` `galUK`
+`flozUK` `bbl` — note US and imperial gallons differ by 20 %, hence the country
+in every name
+
+**Force / Energy:** `N` `kN` `lbf` `kip` — `J` `kJ` `MJ` `Wh` `kWh` `cal` `kcal`
+`BTU` `ftlbf`
+
+**Pressure:** `Pa` `hPa` `kPa` `MPa` `bar` `mbar` `psi` `atm` `Torr` `inHg` `mmHg`
+
+**Temperature:** `K` and `Ra` (Rankine) as unit types — both absolute scales.
+Celsius and Fahrenheit are **affine** and therefore functions, not unit types
+(`CelsiusToKelvin`, `FahrenheitToCelsius`, `CelsiusToFahrenheit`, …): a bare
+factor cannot carry an offset. For Fahrenheit *differences* use `Ra`.
+
+The factor is held as an int64 fraction with at most 14 decimal places; periodic
+factors (`pt`, `pc`, `twip`, `deg`, `kmh`) are truncated there, with a relative
+error below 1e-10.
+
+```lyx
+import std.units;
+var a: acre := 1;
+var q: sqyd := a;        // 4840.0
+var p: psi := 1;
+var pa: Pa := p;         // 6894.7573
+var f: N := 12;
+var ar: m2 := 3;
+var pr: Pa := f / ar;    // 4.0 — Force / Area is a Pressure
+```
+
+## std/display.lyx
+
+Display and print measures: pixels, points, inches, millimetres, dpi.
+
+A **pixel is not a length** until a resolution is known, so every conversion
+between pixels and a physical measure takes `dpi` as a parameter. A fixed factor
+there would be the same defect as Celsius as a unit type (#1953). The 96 dpi of
+the CSS world is a *reference*, not a device resolution: a CSS pixel is 1/96 inch
+regardless of how fine the screen is.
+
+Error value is NaN, checked with `DspIstFehler` — 0 would be indistinguishable
+from a valid length.
+
+- **Pixel ↔ physical (dpi required):** `DspPxZuIn` `DspInZuPx` `DspPxZuMm`
+  `DspMmZuPx` `DspPxZuCm` `DspCmZuPx` `DspPxZuM` `DspMZuPx` `DspPxZuPt`
+  `DspPtZuPx` `DspPxZuTwip` `DspTwipZuPx`
+- **Fixed factors (no dpi):** `DspPtZuIn` `DspInZuPt` `DspPtZuMm` `DspMmZuPt`
+  `DspPtZuM` `DspMZuPt` `DspPtZuPc` `DspPcZuPt` `DspPtZuTwip` `DspTwipZuPt`
+  `DspTwipZuIn` `DspInZuTwip` `DspTwipZuMm` `DspMmZuTwip` `DspInZuMm` `DspMmZuIn`
+- **CSS and device pixels:** `DspCssPxZuIn` `DspInZuCssPx` `DspCssPxZuMm`
+  `DspMmZuCssPx` `DspCssPxZuPt` `DspPtZuCssPx` `DspCssPxZuGeraetePx`
+  `DspGeraetePxZuCssPx` `DspVerhaeltnisAusDpi` `DspDpiAusVerhaeltnis`
+- **Resolution:** `DspDpiZuDpcm` `DspDpcmZuDpi` `DspDpiZuPxPerM` `DspPxPerMZuDpi`
+  `DspPxPerMGerundet` (header value for PNG `pHYs` / BMP `biXPelsPerMeter`)
+  `DspPunktabstandMm` `DspDpiAusPunktabstandMm` `DspDpiAusPhysischMm`
+  (X11 `DisplayWidth`/`DisplayWidthMM`) `DspPpiAusDiagonale` `DspDiagonaleZoll`
+- **Whole pixels:** `DspPxFuerMm` `DspPxFuerIn` (rounded **up** — a print master
+  must not end up narrower than the paper) `DspPxGerundet` (rounded)
+- **Paper in PDF points:** `DspA4BreitePt` `DspA4HoehePt` `DspA3*` `DspA5*`
+  `DspLetter*` `DspLegal*`
+
+```lyx
+import std.display;
+DspPxZuMm(300.0, 300.0)                  // 25.4
+DspPxFuerMm(210.0, 300.0)                // 2481 — A4 width at 300 dpi
+DspPxPerMGerundet(72.0)                  // 2835 — BMP/PNG header value
+DspPpiAusDiagonale(2560.0, 1600.0, 13.3) // 227.0
+DspCssPxZuPt(16.0)                       // 12.0
+DspIstFehler(DspPxZuMm(300.0, 0.0))      // true — 0 dpi is not a resolution
+```
 
 ## std/list.lyx
 
