@@ -21,11 +21,22 @@ con TIFF_TAG_STRIPS:    int64 := 273;  // StripOffsets
 con TIFF_TAG_RPS:       int64 := 278;  // RowsPerStrip
 con TIFF_TAG_COUNTS:    int64 := 279;  // StripByteCounts
 con TIFF_TAG_SAMPLESPIX: int64 := 277; // SamplesPerPixel
+// #2787: Die Aufloesung. XResolution und YResolution sind RATIONAL (Typ 5,
+// zwei LONG: Zaehler und Nenner), ResolutionUnit ist SHORT mit 1 = keine
+// Einheit, 2 = Zoll, 3 = Zentimeter (TIFF 6.0, Abschnitt 8).
+//
+// "Keine Einheit" ist kein Sonderfall, den man wegrunden darf: dann traegt die
+// Datei nur ein SEITENVERHAELTNIS, und daraus eine Laengenangabe zu machen
+// waere erfunden.
+con TIFF_TAG_XRES:      int64 := 282;
+con TIFF_TAG_YRES:      int64 := 283;
+con TIFF_TAG_RESUNIT:   int64 := 296;
 
 // TIFF Types
 con TIFF_T_BYTE:  int64 := 1;
 con TIFF_T_SHORT: int64 := 3;
 con TIFF_T_LONG:  int64 := 4;
+con TIFF_T_RATIONAL: int64 := 5;   // #2787: zwei LONG, immer ueber einen Offset
 
 // Compression
 con TIFF_COMP_NONE:     int64 := 1;
@@ -51,6 +62,33 @@ fn tiffGet32(buf: int64, off: int64, bigEndian: int64): int64 {
         return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
     }
     return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+// #2787: Ein RATIONAL-Tag als gerundete Ganzzahl.
+//
+// RATIONAL ist 8 Byte und passt damit NIE in das 4-Byte-Wertfeld -- der Wert
+// steht also immer ueber einen Offset, anders als bei SHORT und LONG. Wer
+// tiffTagValue darauf anwendet, liest den OFFSET als Wert und bekommt eine
+// plausible grosse Zahl.
+//
+// Der Nenner wird geprueft: 0 ist in Dateien aus der Praxis anzutreffen und
+// waere eine Division durch null. Dann gilt die Angabe als nicht vorhanden.
+fn tiffRational(buf: int64, bufLen: int64, tagOff: int64, bigEndian: int64): int64 {
+    var ttype: int64 := tiffGet16(buf, tagOff + 2, bigEndian);
+    if (ttype != TIFF_T_RATIONAL) {
+        // Manche Schreiber legen die Aufloesung als LONG oder SHORT ab. Das ist
+        // formal falsch, kommt aber vor; gelesen wird es trotzdem, statt die
+        // Angabe zu verwerfen.
+        return tiffTagValue(buf, bufLen, tagOff, bigEndian);
+    }
+    var off: int64 := tiffGet32(buf, tagOff + 8, bigEndian);
+    if (off <= 0 || off + 8 > bufLen) { return 0; }
+    var zaehler: int64 := tiffGet32(buf, off, bigEndian);
+    var nenner:  int64 := tiffGet32(buf, off + 4, bigEndian);
+    if (nenner <= 0) { return 0; }
+    // Auf die naechste Ganzzahl, nicht abgeschnitten: 300/1 bleibt 300, und
+    // 2997/10 wird 300 statt 299.
+    return (zaehler * 2 + nenner) / (nenner * 2);
 }
 
 // Get tag value (handles SHORT and LONG, value-or-offset field).
@@ -166,6 +204,11 @@ pub fn TiffDecode(buf: int64, len: int64, img: int64): int64 {
     var photom:   int64 := 1;  // default: BlackIsZero
     var rps:      int64 := 0;  // RowsPerStrip (0 = not set)
     var nsamples: int64 := 1;
+    // #2787: 0 heisst "Tag nicht gefunden". ResolutionUnit hat laut TIFF 6.0
+    // die Vorgabe 2 (Zoll) -- die gilt aber nur, WENN eine Aufloesung dasteht.
+    var tRX: int64 := 0;
+    var tRY: int64 := 0;
+    var tRE: int64 := 0;
 
     // Tag offsets for array types
     var stripOffsTag: int64 := 0;
@@ -188,6 +231,9 @@ pub fn TiffDecode(buf: int64, len: int64, img: int64): int64 {
         if (tagId == TIFF_TAG_PHOTOM)     { photom   := tiffTagValue(buf, len, tagOff, bigEndian); }
         if (tagId == TIFF_TAG_RPS)        { rps      := tiffTagValue(buf, len, tagOff, bigEndian); }
         if (tagId == TIFF_TAG_SAMPLESPIX) { nsamples := tiffTagValue(buf, len, tagOff, bigEndian); }
+        if (tagId == TIFF_TAG_XRES)       { tRX      := tiffRational(buf, len, tagOff, bigEndian); }
+        if (tagId == TIFF_TAG_YRES)       { tRY      := tiffRational(buf, len, tagOff, bigEndian); }
+        if (tagId == TIFF_TAG_RESUNIT)    { tRE      := tiffTagValue(buf, len, tagOff, bigEndian); }
         if (tagId == TIFF_TAG_STRIPS) {
             stripOffsTag  := tagOff;
             stripOffsType := ttype;
@@ -297,6 +343,17 @@ pub fn TiffDecode(buf: int64, len: int64, img: int64): int64 {
     poke64(img + GRF_OFF_CHANNELS, 4);
     poke64(img + GRF_OFF_DEPTH,    8);
     poke64(img + GRF_OFF_FORMAT,   GRF_FMT_TIFF);
+    GrfResetResolution(img);   // #2787: erst unbekannt, dann was dasteht
+    // #2787: TIFF 296: 1 = keine Einheit, 2 = Zoll, 3 = Zentimeter. Fehlt das
+    // Tag, gilt laut Norm 2 (Zoll) -- aber nur, wenn ueberhaupt eine
+    // Aufloesung dasteht, sonst waere die Einheit eine Angabe ohne Zahl.
+    if (tRX > 0 && tRY > 0) {
+        poke64(img + GRF_OFF_RES_X, tRX);
+        poke64(img + GRF_OFF_RES_Y, tRY);
+        if (tRE == 1)      { poke64(img + GRF_OFF_RESUNIT, GRF_RESUNIT_NONE); }
+        else if (tRE == 3) { poke64(img + GRF_OFF_RESUNIT, GRF_RESUNIT_CM); }
+        else               { poke64(img + GRF_OFF_RESUNIT, GRF_RESUNIT_INCH); }
+    }
     poke64(img + GRF_OFF_PIXELS,   pixels);
     poke64(img + GRF_OFF_PIXLEN,   pixLen);
     return 1;
