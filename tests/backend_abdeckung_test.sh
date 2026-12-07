@@ -71,12 +71,11 @@ print(f"riscv: {len(r_lin)} IDs")
 
 # Absichtlich einseitig — hier eintragen, sonst meldet der Waechter sie ewig.
 # Jede Zeile braucht einen Grund; "geht schon" ist keiner.
-erlaubt_nur_arm64 = {
-    # 233 (nanosleep/sys_sleep_ns): im arm64-Zweig seit #2795 ein Durchreichen
-    # auf Nr. 101. riscv64 hat dieselbe generische Nummer, die Umsetzung fehlt
-    # dort aber noch -- #2796, mit Repro und Loesungsweg.
-    233,
-}
+# 233 (nanosleep) stand hier kurz als Ausnahme: der arm64-Zweig hatte sie aus
+# #2795, riscv nicht. PR #2803 hat riscv nachgezogen, die Ausnahme ist damit
+# erledigt -- ein Eintrag, der nicht mehr zutrifft, deckt die naechste Luecke
+# zu.
+erlaubt_nur_arm64 = set()   # noch keine
 erlaubt_nur_riscv = set()   # noch keine
 
 fehlt_arm64 = sorted((r_lin - a_lin) - erlaubt_nur_riscv)
