@@ -237,6 +237,25 @@ pub con NK_RESOURCE:     int64 := 135;
 // in iVal, weil dort kein Platz mehr ist (siehe ANNO-Block oben).
 pub con NK_AT_CPU:       int64 := 136;
 pub con NK_EMBED:        int64 := 134;
+// #2791: Tensortyp mit STATISCHER Form -- `Tensor[128,256,bf16]`. iVal = Code
+// des Elementtyps (TEN_ELEM_*), c0 = Kette von NK_LIT_INT, eine je Dimension,
+// in Reihenfolge der Achsen. Rang 0 gibt es nicht: `Tensor[]` wird gemeldet.
+//
+// WARUM NUR STATISCH. Eine unbeschraenkte dynamische Dimension laesst libtpu
+// nicht nur scheitern, sie ruft abort() und nimmt den Prozess mit; das
+// CPU-PJRT-Plugin weist sie bloss ab. Eine Form, die erst zur Laufzeit
+// feststeht, waere damit ein Fehler ohne Meldung auf dem Geraet. Also traegt
+// der TYP die Form, und der Parser nimmt nichts anderes an als Zahlen.
+pub con NK_TYPE_TENSOR:  int64 := 137;
+
+// #2791: Elementtypen eines Tensors. Genau diese vier, weil genau sie der
+// StableHLO-Weg auf TPU traegt; bf16-Multiplikation mit f32-Akkumulation ist
+// dort der native Hochleistungspfad. Jeder andere Name wird gemeldet -- ein
+// stiller Ersatz durch f32 waere eine Falschaussage ueber die Rechnung.
+pub con TEN_ELEM_BF16: int64 := 1;
+pub con TEN_ELEM_F32:  int64 := 2;
+pub con TEN_ELEM_I8:   int64 := 3;
+pub con TEN_ELEM_I32:  int64 := 4;
 pub con NK_EXTERN_DATA:  int64 := 75;  // WSP-07: extern "asm" name: Type; — externes Daten-Symbol (Linker-aufgelöst); sVal=name, c0=Typ
 
 // Type nodes
@@ -1405,6 +1424,66 @@ pub type Parser = class {
     }
   }
 
+  // #2791: Elementtyp eines Tensors aus dem aktuellen Token. 0 = keiner.
+  // `f32`, `i8` und `i32` sind Schluesselwoerter des Lexers, `bf16` ist ein
+  // gewoehnlicher Bezeichner -- beide Wege muessen hier stehen.
+  fn _tensorElemCode(t: int64): int64 {
+    var k: int64 := self.TokKind(t);
+    if (k == TK_F32)   { return TEN_ELEM_F32; }
+    if (k == TK_INT8)  { return TEN_ELEM_I8; }
+    if (k == TK_INT32) { return TEN_ELEM_I32; }
+    if (k == TK_IDENT && self._tokTextEq(t, "bf16"c) != 0) { return TEN_ELEM_BF16; }
+    return 0;
+  }
+
+  // #2791: `Tensor[128, 256, bf16]` -> NK_TYPE_TENSOR.
+  fn _parseTensorType(): int64 {
+    var ti: int64 := self.cur;
+    self.Advance();               // "Tensor"
+    self.Expect(TK_LBRACK);
+    var n: int64 := self._alloc(NK_TYPE_TENSOR, ti);
+    var head: int64 := -1;
+    var tail: int64 := -1;
+    var elem: int64 := 0;
+    while (self.Check(TK_RBRACK) == 0 && self.Check(TK_EOF) == 0 && elem == 0) {
+      if (self.Check(TK_INT) != 0) {
+        var dv: int64 := self.TokIVal(self.cur);
+        var dn: int64 := self._alloc(NK_LIT_INT, self.cur);
+        self._siv(dn, dv);
+        self.Advance();
+        if (dv <= 0) {
+          self._err("Tensor-Dimension muss groesser als 0 sein"c);
+          self._err("  eine Form, die erst zur Laufzeit feststeht, gibt es nicht: libtpu ruft"c);
+          self._err("  bei einer unbeschraenkten Dimension abort() und nimmt den Prozess mit"c);
+        }
+        if (head == -1) { head := dn; tail := dn; }
+        else { self._sn(tail, dn); tail := dn; }
+      } else {
+        elem := self._tensorElemCode(self.cur);
+        if (elem == 0) {
+          self._err("Tensor-Elementtyp erwartet: bf16, f32, i8 oder i32"c);
+          // Bis zur schliessenden Klammer weiter, damit nicht jede folgende
+          // Zeile eine Folgemeldung erzeugt.
+          while (self.Check(TK_RBRACK) == 0 && self.Check(TK_EOF) == 0) { self.Advance(); }
+          self.Match(TK_RBRACK);
+          return n;
+        }
+        self.Advance();
+      }
+      if (self.Check(TK_COMMA) != 0) { self.Advance(); }
+    }
+    self.Expect(TK_RBRACK);
+    if (elem == 0) {
+      self._err("Tensor braucht einen Elementtyp: Tensor[128,256,bf16]"c);
+    }
+    if (head == -1) {
+      self._err("Tensor braucht mindestens eine Dimension: Tensor[128,bf16]"c);
+    }
+    self._siv(n, elem);
+    self._sc0(n, head);
+    return n;
+  }
+
   fn ParseType(): int64 {
     var ti: int64 := self.cur;
     // #1088: Tupeltyp `(T, T, ...)` nach ebnf.md §7 (TupleType). Die eckige
@@ -1547,6 +1626,16 @@ pub type Parser = class {
         }
       }
       return n;
+    }
+    // #2791: `Tensor[d0, d1, ..., elem]`. Muss VOR dem Bezeichnerzweig stehen:
+    // dort haengt `_parseArrayTypeSuffix` an und wuerde `[128,256,bf16]` als
+    // Arraygroesse lesen -- der Ausdruck `128,256,...` endet dann in
+    // "expected ]". `Tensor` ist kein Schluesselwort, nur ein Name mit
+    // Sonderbedeutung UNMITTELBAR vor einer eckigen Klammer; eine Variable
+    // namens Tensor bleibt uebersetzbar.
+    if (self.Check(TK_IDENT) != 0 && self._tokTextEq(ti, "Tensor"c) != 0
+        && self.TokKind(self.cur + 1) == TK_LBRACK) {
+      return self._parseTensorType();
     }
     // WP-14: Generic type instantiation: Name<T, U>
     // Check if we have an identifier followed by '<' - this is a generic instantiation

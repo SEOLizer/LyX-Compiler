@@ -1,6 +1,6 @@
-# Lyx 1.2.60F — Canonical EBNF Grammar
+# Lyx 1.2.60G — Canonical EBNF Grammar
 
-> Stand 2026-12-07, gegen lyxc 1.2.60F geprueft. Die Keyword-Liste in
+> Stand 2026-12-07, gegen lyxc 1.2.60G geprueft. Die Keyword-Liste in
 > Abschnitt 2.1 wurde Wort fuer Wort gegen den Compiler verifiziert; die
 > Typgrammatik in Abschnitt 7 ist um Funktions- und Methodenzeiger ergaenzt,
 > und die match-Produktion in Abschnitt 12 entspricht jetzt dem Parser.
@@ -484,6 +484,7 @@ PrimaryType         = BuiltinType
                     | Ident
                     | ArrayType
                     | ParallelArrayType
+                    | TensorType
                     | TupleType
                     | MapType
                     | FnPtrType
@@ -550,6 +551,27 @@ FixedArrayType      = "[" ConstExpr "]" Type
    Lesepfad kennt genau eine Zeilenlaenge. Bis 1.0.16G wurde `[N][M]T`
    abgewiesen, davor belegte es nur N Slots und stuerzte bei JEDEM Zugriff ab
    (#1230). *)
+
+TensorType          = "Tensor" "[" IntLiteral { "," IntLiteral } "," TensorElemType "]" ;
+
+TensorElemType      = "bf16" | "f32" | "i8" | "i32" ;
+
+(* #2791: Tensortyp mit STATISCHER Form, nur mit `--target=stablehlo`. Die
+   Dimensionen sind Zahlliterale, der letzte Eintrag ist der Elementtyp:
+   `Tensor[128,256,bf16]`. Rang 0 gibt es nicht, und eine Dimension <= 0 wird
+   gemeldet.
+
+   WARUM NUR LITERALE. Das Erzeugnis dieses Ziels ist StableHLO-Text; eine
+   unbeschraenkte dynamische Dimension laesst libtpu abort() rufen und nimmt
+   den Prozess mit, waehrend das CPU-PJRT-Plugin sie bloss ablehnt. Die Form
+   gehoert damit in den Typ und nicht in die Laufzeit.
+
+   `Tensor` ist KEIN Schluesselwort: der Name hat diese Bedeutung nur
+   unmittelbar vor einer eckigen Klammer in Typposition. Eine Variable namens
+   Tensor bleibt uebersetzbar.
+
+   Auf jedem anderen Ziel wird der Typ abgewiesen, und die Meldung nennt das
+   ZIEL -- die CPU-Ziele haben fuer ihn keine Entsprechung. *)
 
 ParallelArrayType   = "ParallelArray" "<" Type ">" ;
 

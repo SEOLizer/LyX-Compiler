@@ -48,6 +48,7 @@ import src.backend.arm_cm_backend;
 import src.emit_write;   // #2179: EmitWriteFile fuer die arm64-ELF-Schreiber
 import src.backend.xtensa;
 import src.backend.wasm32;   // #2121
+import src.backend.stablehlo;  // #2791
 import src.lfd_codegen;
 import src.lyu_writer;
 import src.lbf_writer;
@@ -1258,6 +1259,12 @@ pub type CompilerConfig = class {
         // (ZielSchreibtDateiSelbst). `--format` bleibt daher unberuehrt — ein
         // FORMAT_ELF hier waere eine Falschaussage ueber das Erzeugnis.
         self.target := LYX_TC_WASM32;
+      } else if StrCmp(val, "stablehlo"c) == 0 || StrCmp(val, "mlir"c) == 0 {
+        // #2791: StableHLO-Text fuer Graph-Beschleuniger (TPU ueber PJRT,
+        // Gaudi, Trainium, Cerebras, Graphcore, Groq, SambaNova). Das
+        // Erzeugnis ist MLIR-TEXT, kein Binaerformat; `--format` bleibt
+        // deshalb unberuehrt, so wie bei wasm32.
+        self.target := LYX_TC_STABLEHLO;
       } else if StrCmp(val, "android-arm64"c) == 0 || StrCmp(val, "android"c) == 0 {
         // Default Android architecture: ARM64 (Android 5.0+ requires 64-bit ARM)
         self.target := LYX_TC_ANDROID_ARM64;
@@ -1936,7 +1943,7 @@ pub type CompilerConfig = class {
     if StrCmp(arg, "--version"c) == 0 {
       PrintStr("lyxc"c);
       PrintStr(" "c);
-      PrintStrLn("1.2.60F"c);
+      PrintStrLn("1.2.60G"c);
       PrintStr("Build: "c);
       PrintStrLn("bootstrap"c);
       self.exitCode := 0;
@@ -1958,7 +1965,7 @@ pub type CompilerConfig = class {
       PrintStr("  Name: "c);
       PrintStrLn("lyxc"c);
       PrintStr("  Version: "c);
-      PrintStrLn("1.2.60F"c);
+      PrintStrLn("1.2.60G"c);
       PrintStr("  Build: "c);
       PrintStrLn("bootstrap"c);
       PrintStr("  Target: "c);
@@ -2003,6 +2010,7 @@ pub type CompilerConfig = class {
       PrintStrLn("    Android:  android, android-arm64, android-x86_64"c);
       PrintStrLn("    Embedded: arm_cm, arm-cm4, arm-cm33, esp32, esp32s3"c);
       PrintStrLn("    Wasm:     wasm32, wasm (freistehendes WebAssembly-Modul, #2121)"c);
+    PrintStrLn("    Graph:    stablehlo, mlir (StableHLO-Text fuer TPU/PJRT u. a., #2791)"c);
       PrintStrLn("    LyxOS:    lyxos (LBF-Container), lyxos-kernel (freistehendes ELF)"c);
       PrintStrLn("  Formats (--format=): elf, pe, macho"c);
       PrintStrLn("  Optimization: -O0, -O1, -O2 (Standard), -O3, -Osafe, --no-opt"c);
@@ -2215,7 +2223,7 @@ pub type CompilerConfig = class {
   }
 
   fn printHelp(): void {
-    PrintStrLn("lyxc 1.2.60F (bootstrap)");
+    PrintStrLn("lyxc 1.2.60G (bootstrap)");
     PrintStrLn("Copyright (c) 2026 Andreas Roene. All rights reserved.");
     PrintStrLn("");
     PrintStrLn("Verwendung: lyxc <datei.lyx> [-o <ausgabe>] [--target=TARGET] [--arch=ARCH]");
@@ -2395,6 +2403,65 @@ pub type CompilerConfig = class {
     if parser.hadError != 0 {
       self.exitCode := 1;
       return self.exitCode;
+    }
+
+    // #2791: StableHLO. HIER, unmittelbar nach dem Parser und VOR sema/IR:
+    // das Erzeugnis ist Text in einer Sprache mit anderem Typsystem (SSA,
+    // Form im Typ, keine Mutation an Ort und Stelle). Durch sema und IR
+    // geschleift waere jeder Tensorausdruck zuerst in Lyx-Semantik gezwungen
+    // worden, die er nicht hat -- und die Tensortypen haetten dort still
+    // nichts bedeutet. Die Namens- und Formpruefung bringt das Backend
+    // deshalb selbst mit (src/backend/stablehlo.lyx).
+    if self.target == LYX_TC_STABLEHLO {
+      // Schalter, die auf diesem Ziel nichts bewirken KOENNEN, werden
+      // gemeldet statt stillschweigend uebergangen: das Erzeugnis ist
+      // MLIR-Text, es gibt kein Objekt, keine Bibliothek, kein LBF und
+      // keinen Assemblertext. Ein uebergangener Schalter ist genau die
+      // Klasse "stiller Default" -- der Aufrufer bekaeme eine .mlir und
+      // glaubte, ein Objekt in der Hand zu haben.
+      if self.emitObj || self.emitLBF || self.emitASM || self.compileUnit
+         || self.outputType == OUTPUT_TYPE_SHARED_LIB {
+        EPrintStrLn("error: --target=stablehlo erzeugt MLIR-Text; --emit=obj, --emit=lbf,"c);
+        EPrintStrLn("  --emit-asm, --compile-unit und --shared haben darauf keine Wirkung"c);
+        self.exitCode := 1;
+        return self.exitCode;
+      }
+      var shOut: pchar := self.outputFile;
+      if shOut == 0 as pchar { shOut := "a.mlir"c; }
+      var she: EmitStableHLO := new EmitStableHLO();
+      she.Init(parser.nodes, parser.src as int64, parser.nodeCount);
+      var shRc: int64 := she.Emit(astRoot);
+      if shRc != 0 {
+        // Keine Datei. Eine halb erzeugte .mlir waere schlimmer als keine:
+        // sie sieht wie ein Erzeugnis aus.
+        self.exitCode := 1;
+        return self.exitCode;
+      }
+      she.WriteModule(shOut);
+      if self.enableVerbose {
+        PrintStr("stablehlo: "c); PrintInt(she.TextLen()); PrintStrLn(" Byte MLIR geschrieben."c);
+      }
+      self.exitCode := 0;
+      return self.exitCode;
+    }
+
+    // #2791: Tensortyp auf einem Ziel, das ihn nicht hat. Ohne diese Stelle
+    // meldete sema "unknown return type ''" (der Typknoten hat keinen Namen)
+    // -- eine Meldung, die auf einen Tippfehler im Typnamen zeigt statt auf
+    // das falsche Ziel. Der Typ selbst ist nicht die Ursache, das Ziel ist es.
+    if self.target != LYX_TC_STABLEHLO {
+      var tsScan: int64 := 0;
+      while tsScan < parser.nodeCount {
+        if peek64(parser.nodes + tsScan * PARSER_NODE_SIZE) == NK_TYPE_TENSOR {
+          EPrintStrLn("error: Tensor[...] gibt es nur mit --target=stablehlo"c);
+          EPrintStrLn("  ein Tensortyp wird zu MLIR-Text fuer einen Graph-Beschleuniger"c);
+          EPrintStrLn("  (TPU ueber PJRT, Gaudi, Trainium u. a.); die CPU-Ziele haben dafuer"c);
+          EPrintStrLn("  keine Entsprechung -- siehe #2791."c);
+          self.exitCode := 1;
+          return self.exitCode;
+        }
+        tsScan += 1;
+      }
     }
 
     // #2419: Deskriptoren ausgeben, wenn verlangt. Vor allem Weiteren, damit
@@ -2872,7 +2939,7 @@ pub type CompilerConfig = class {
       // #2783: den eigenen Stand in die .lyu schreiben. Das Literal wird von
       // tools/next_version.sh mitgepflegt (dessen sed ersetzt JEDES "<ver>"c
       // in dieser Datei), steht also nicht als fuenfte lebende Stelle daneben.
-      lyw.LywErzeuger("1.2.60F"c, StrLen("1.2.60F"c));
+      lyw.LywErzeuger("1.2.60G"c, StrLen("1.2.60G"c));
       lyw.Serialize(inputFile, sema, self._lyuArchFuerZiel());
       var lyuPath: pchar;
       if outputFile != 0 as pchar {
@@ -6986,7 +7053,7 @@ pub type CompilerConfig = class {
     j := StrConcat(j, ",\"compiler\":{"c);
     // tools/next_version.sh ersetzt jedes Literal "x.y.zS"c in dieser Datei
     // global; diese Stelle wird also mitgezogen und driftet nicht weg.
-    j := StrConcat(j, self._cpTxt("version"c, "1.2.60F"c));
+    j := StrConcat(j, self._cpTxt("version"c, "1.2.60G"c));
     j := StrConcat(j, ","c);
     j := StrConcat(j, self._cpFehlt("commit"c, "NO_COMMIT_IN_BINARY"c));
     j := StrConcat(j, ","c);
@@ -8035,7 +8102,7 @@ pub fn main(argc: int64, argv: pchar): int64 {
 
   // Print version banner unless suppressed with --quiet
   if not cfg.quiet {
-    PrintStr("lyxc 1.2.60F -- Copyright (c) 2026 Andreas Roene. All rights reserved.\n"c);
+    PrintStr("lyxc 1.2.60G -- Copyright (c) 2026 Andreas Roene. All rights reserved.\n"c);
   }
 
   // WP-BC-50: --unit-info <file> — read .lyu file, print metadata, exit
