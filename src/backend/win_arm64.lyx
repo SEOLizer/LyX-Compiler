@@ -136,6 +136,13 @@ con WAB_HO_INSPECT_STR: int64 := 1160;  // 820 + 340
 con WAB_HO_INSPECT_INT: int64 := 1248;  // 1160 + 88
 con WAB_HELPERS_SIZE:   int64 := 1396;  // 1248 + 148 (was 1160)
 
+// #2790: Groesse des Kopfbereichs. Mit vier Sektionen stehen dort
+// 64 (DOS) + 64 (Stub) + 4 (Signatur) + 20 (COFF) + 240 (Optional)
+// + 4*40 (Sektionskoepfe) = 552 Byte; SizeOfHeaders muss ein Vielfaches von
+// FileAlignment sein, also 1024. Mit drei Sektionen waren es genau 512 --
+// deshalb stand hier bis 1.2.60B WAB_FILE_ALIGN.
+con WAB_HDR_SIZE:       int64 := 1024;
+
 // ============================================================================
 // WinARM64Backend
 // ============================================================================
@@ -148,6 +155,18 @@ pub type WinARM64Backend = class {
   outLen:      int64;
   outCap:      int64;
   helperStart: int64;   // code buffer offset where helper section begins
+  // #2790: Modulvariablen. Bis 1.2.60B hatte dieses PE keine beschreibbare
+  // Sektion: EmitARM64 legt fuer jeden Zugriff auf eine Modulvariable einen
+  // Literal-Pool-Platz an (LDR x9,[pc+8]; B +12; .quad 0) und merkt sich
+  // {Platz, gIdx} in globalRelocBuf -- gebacken wird die absolute Adresse
+  // erst vom SCHREIBER. Der ELF-Weg tut das (lyxc.lyx, "ARM64-FIX"), der
+  // PE-Weg tat es nicht: die .quad blieb 0, jeder Zugriff las Adresse 0.
+  // Gemessen am Erzeugnis, nicht vermutet (Bytefolge 49000058 03000014
+  // 0000000000000000). Stiller Default -- nichts meldete es.
+  gRelocBuf:   int64;   // {Platz-Offset im Emitter-Code, gIdx} je 16 Byte
+  gRelocCount: int64;
+  gInitBuf:    int64;   // IR_MOD_OFF_GLOBALBUF: Anfangswerte, 8 Byte je Variable
+  gCount:      int64;
 
   // -------------------------------------------------------------------------
   // Output buffer helpers
@@ -197,6 +216,13 @@ pub type WinARM64Backend = class {
   // -------------------------------------------------------------------------
 
   fn wab_ce8(v: int64) {
+    // #2790: Bis 1.2.60B ohne Pruefung. Reichte der Codepuffer nicht, schrieb
+    // der Zusammenbau still in fremden Speicher -- der haeufigste Weg zu
+    // einem Erzeugnis, das irgendwo anders falsch ist.
+    if self.codeLen >= self.codeCap {
+      EPrintStrLn("error: windows-arm64: Codepuffer erschoepft (#2790) -- das Programm ist fuer dieses Ziel zu gross."c);
+      exit(1);
+    }
     poke8(self.code + self.codeLen, v & 0xFF);
     self.codeLen := self.codeLen + 1;
   }
@@ -958,6 +984,16 @@ pub type WinARM64Backend = class {
       var codeOff:  int64 := peek64(rec);          // offset within EmitARM64 buffer
       var helperId: int64 := peek64(rec + 8);
 
+      // #2790: Bis 1.2.60B fiel eine unbekannte Helfernummer STILL durch --
+      // der Platzhalter 0x94000000 blieb stehen, und das ist `BL +0`, also
+      // ein Sprung auf sich selbst: eine Endlosschleife im Erzeugnis, die
+      // kein Bauschritt meldet. Jetzt laut.
+      if helperId < 1 || helperId > 12 {
+        EPrintStr("interner fehler (#2790): windows-arm64 kennt die Helfernummer "c);
+        EPrintInt(helperId);
+        EPrintStrLn(" nicht -- der BL-Platzhalter waere als `BL +0` stehen geblieben."c);
+        exit(1);
+      }
       if helperId >= 1 && helperId <= 12 {
         var hOff: int64 := peek64(helperOffsets + helperId * 8);
         var delta_bytes:  int64 := (userLen + hOff) - codeOff;
@@ -1139,15 +1175,110 @@ pub type WinARM64Backend = class {
   // Full PE64-ARM64 writer
   // -------------------------------------------------------------------------
 
+  // #2790: Adressplaetze der Modulvariablen auf die absolute VA backen.
+  // Dieselbe Rechnung wie der ELF-Weg (lyxc.lyx, "ARM64-FIX: globals-.data
+  // init + literal-pool-Slots auf absolute VA backen") -- die beiden muessen
+  // uebereinstimmen: Platz liegt im fertigen Code bei WAB_START_SIZE +
+  // slotCodeOff, Wert ist Basis + dataRVA + gIdx*8.
+  fn wab_bakeGlobals(dataRVA: int64) {
+    var gi: int64 := 0;
+    while gi < self.gRelocCount {
+      var rec: int64 := self.gRelocBuf + gi * 16;
+      var at:  int64 := WAB_START_SIZE + peek64(rec + 0);
+      var idx: int64 := peek64(rec + 8);
+      var va:  int64 := WAB_IMAGE_BASE + dataRVA + idx * 8;
+      poke64(self.code + at, va);
+      gi := gi + 1;
+    }
+  }
+
+  // #2790: Basisrelocations fuer genau diese Plaetze. Die absolute VA im Code
+  // ueberlebt eine Verschiebung des Abbildes (DYNAMIC_BASE steht in
+  // DllCharacteristics) nur, wenn der Lader sie mitzieht -- also je Platz ein
+  // IMAGE_REL_BASED_DIR64. Ohne sie waere die Wahl zwischen einer falschen
+  // Adresse nach ASLR und dem Abschalten von ASLR; beides ist schlechter.
+  //
+  // EINE Funktion fuer Groesse und Inhalt (emit == 0 zaehlt nur): der Kopf
+  // braucht die Groesse, bevor der Abschnitt geschrieben wird, und zwei
+  // getrennte Rechnungen derselben Sache laufen auseinander.
+  fn wab_relocBlocks(emit: int64): int64 {
+    if self.gRelocCount <= 0 {
+      // Leerer Block wie bisher: ein Verzeichnis, das der Lader liest und
+      // ohne Eintraege wieder verlaesst.
+      if emit != 0 { self.wab_oe32(0); self.wab_oe32(8); }
+      return 8;
+    }
+    var bytes: int64 := 0;
+    // Seitenweise. Die Plaetze stehen in Emissionsreihenfolge im Puffer;
+    // hier wird je Seite der ganze Puffer durchgesehen, damit die Reihenfolge
+    // keine Rolle spielt.
+    var page: int64 := 0;
+    var textEnde: int64 := WAB_TEXT_RVA + self.codeLen;
+    while page < textEnde + WAB_SEC_ALIGN {
+      var n: int64 := 0;
+      var gi: int64 := 0;
+      while gi < self.gRelocCount {
+        var rva: int64 := WAB_TEXT_RVA + WAB_START_SIZE + peek64(self.gRelocBuf + gi * 16);
+        if (rva & 0xFFFFFFFFFFFFF000) == page { n := n + 1; }
+        gi := gi + 1;
+      }
+      if n > 0 {
+        var roh: int64 := 8 + n * 2;
+        var blk: int64 := self.wab_alignUp(roh, 4);
+        if emit != 0 {
+          self.wab_oe32(page);
+          self.wab_oe32(blk);
+          gi := 0;
+          while gi < self.gRelocCount {
+            var rva2: int64 := WAB_TEXT_RVA + WAB_START_SIZE + peek64(self.gRelocBuf + gi * 16);
+            if (rva2 & 0xFFFFFFFFFFFFF000) == page {
+              self.wab_oe16((10 << 12) | (rva2 & 0xFFF));   // IMAGE_REL_BASED_DIR64
+            }
+            gi := gi + 1;
+          }
+          if blk > roh { self.wab_oe16(0); }   // Fuellung auf 4 Byte
+        }
+        bytes := bytes + blk;
+      }
+      page := page + WAB_SEC_ALIGN;
+    }
+    return bytes;
+  }
+
   fn wab_writePE64(path: pchar) {
     var codeLen:      int64 := self.codeLen;
     var textRawSize:  int64 := self.wab_alignUp(codeLen, WAB_FILE_ALIGN);
     var rdataRVA:     int64 := self.wab_alignUp(WAB_TEXT_RVA + codeLen, WAB_SEC_ALIGN);
-    var rdataFileOff: int64 := WAB_FILE_ALIGN + textRawSize;
-    var relocRVA:     int64 := rdataRVA + WAB_SEC_ALIGN;
-    var relocFileOff: int64 := rdataFileOff + WAB_FILE_ALIGN;
-    var imageSize:    int64 := relocRVA + WAB_SEC_ALIGN;
+    var rdataFileOff: int64 := WAB_HDR_SIZE + textRawSize;
+    // #2790: .data zwischen .rdata und .reloc. Sie entsteht IMMER -- auch ohne
+    // Modulvariable, dann mit einem Platzhalterwort. Zwei Abbildgestalten,
+    // eine mit und eine ohne Sektion, waeren zwei Wege mit je eigenen
+    // Dateiversaetzen; gemessen wird dann immer nur einer.
+    var dataBytes:    int64 := self.gCount * 8;
+    if dataBytes < 8 { dataBytes := 8; }
+    var dataRVA:      int64 := rdataRVA + WAB_SEC_ALIGN;
+    var dataFileOff:  int64 := rdataFileOff + WAB_FILE_ALIGN;
+    var dataRawSize:  int64 := self.wab_alignUp(dataBytes, WAB_FILE_ALIGN);
+    var relocRVA:     int64 := dataRVA + self.wab_alignUp(dataBytes, WAB_SEC_ALIGN);
+    var relocFileOff: int64 := dataFileOff + dataRawSize;
+    self.wab_bakeGlobals(dataRVA);
+    var relocBytes:   int64 := self.wab_relocBlocks(0);
+    var relocRawSize: int64 := self.wab_alignUp(relocBytes, WAB_FILE_ALIGN);
+    var imageSize:    int64 := relocRVA + self.wab_alignUp(relocBytes, WAB_SEC_ALIGN);
     var entryRVA:     int64 := WAB_TEXT_RVA + WAB_ENTRY_OFF;  // 0x1000
+
+    // #2790: Der Ausgabepuffer stand fest auf 128 KiB, der Codepuffer auf
+    // 512 KiB, und wab_oe8 prueft nichts -- ein Programm mit mehr als rund
+    // 128 KiB Code schrieb beim Zusammenbau des Abbildes still hinter den
+    // Puffer. Hier wird die GENAUE Groesse gerechnet und notfalls neu
+    // angefordert; der alte Puffer bleibt stehen (Arena, free ist No-op).
+    var noetig: int64 := WAB_HDR_SIZE + textRawSize + WAB_FILE_ALIGN
+                       + dataRawSize + relocRawSize;
+    if noetig > self.outCap {
+      self.outCap := noetig;
+      self.out    := alloc(self.outCap);
+    }
+    self.outLen := 0;
 
     // ---- DOS Header (64 bytes) ----
     self.wab_writeDosHeader(128);
@@ -1160,7 +1291,7 @@ pub type WinARM64Backend = class {
 
     // ---- COFF Header (20 bytes) ----
     self.wab_oe16(0xAA64);   // Machine = ARM64
-    self.wab_oe16(3);        // NumberOfSections
+    self.wab_oe16(4);        // NumberOfSections (#2790: .data dazu)
     self.wab_oe32(0);        // TimeDateStamp
     self.wab_oe32(0);        // PointerToSymbolTable
     self.wab_oe32(0);        // NumberOfSymbols
@@ -1172,7 +1303,7 @@ pub type WinARM64Backend = class {
     self.wab_oe8(14);        // MajorLinkerVersion
     self.wab_oe8(0);
     self.wab_oe32(textRawSize);
-    self.wab_oe32(WAB_FILE_ALIGN);    // SizeOfInitializedData
+    self.wab_oe32(WAB_FILE_ALIGN + dataRawSize);   // SizeOfInitializedData
     self.wab_oe32(0);
     self.wab_oe32(entryRVA);
     self.wab_oe32(WAB_TEXT_RVA);
@@ -1184,7 +1315,7 @@ pub type WinARM64Backend = class {
     self.wab_oe16(10); self.wab_oe16(0);   // Subsystem Version
     self.wab_oe32(0);                       // Win32VersionValue
     self.wab_oe32(imageSize);
-    self.wab_oe32(WAB_FILE_ALIGN);          // SizeOfHeaders
+    self.wab_oe32(WAB_HDR_SIZE);            // SizeOfHeaders (#2790)
     self.wab_oe32(0);                       // CheckSum
     self.wab_oe16(3);                       // Subsystem = CUI
     self.wab_oe16(0x0160);                  // DllCharacteristics
@@ -1201,7 +1332,7 @@ pub type WinARM64Backend = class {
     self.wab_oe32(0); self.wab_oe32(0);                                   // [2] Resource
     self.wab_oe32(0); self.wab_oe32(0);                                   // [3] Exception
     self.wab_oe32(0); self.wab_oe32(0);                                   // [4] Security
-    self.wab_oe32(relocRVA); self.wab_oe32(8);                            // [5] BaseReloc (empty block → ASLR-safe)
+    self.wab_oe32(relocRVA); self.wab_oe32(relocBytes);                   // [5] BaseReloc (#2790: DIR64 je Globals-Platz)
     self.wab_oe32(0); self.wab_oe32(0);                                   // [6] Debug
     self.wab_oe32(0); self.wab_oe32(0);                                   // [7] Architecture
     self.wab_oe32(0); self.wab_oe32(0);                                   // [8] GlobalPtr
@@ -1218,7 +1349,7 @@ pub type WinARM64Backend = class {
     self.wab_oe32(codeLen);
     self.wab_oe32(WAB_TEXT_RVA);
     self.wab_oe32(textRawSize);
-    self.wab_oe32(WAB_FILE_ALIGN);
+    self.wab_oe32(WAB_HDR_SIZE);   // PointerToRawData (#2790: Kopf ist 1024 gross)
     self.wab_oe32(0);
     self.wab_oe32(0);
     self.wab_oe16(0);
@@ -1237,11 +1368,23 @@ pub type WinARM64Backend = class {
     self.wab_oe16(0);
     self.wab_oe32(0x40000040);   // INITIALIZED_DATA | MEM_READ
 
-    // ---- Section Header .reloc (40 bytes) — 3×40=120; total headers=512, no pad needed ----
+    // ---- Section Header .data (#2790) ----
+    self.wab_oName8(".data"c, 5);
+    self.wab_oe32(dataBytes);
+    self.wab_oe32(dataRVA);
+    self.wab_oe32(dataRawSize);
+    self.wab_oe32(dataFileOff);
+    self.wab_oe32(0);
+    self.wab_oe32(0);
+    self.wab_oe16(0);
+    self.wab_oe16(0);
+    self.wab_oe32(0xC0000040);   // INITIALIZED_DATA | MEM_READ | MEM_WRITE
+
+    // ---- Section Header .reloc (40 bytes) ----
     self.wab_oName8(".reloc"c, 6);
-    self.wab_oe32(8);              // VirtualSize = 8 (one empty IMAGE_BASE_RELOCATION block)
+    self.wab_oe32(relocBytes);     // VirtualSize (#2790)
     self.wab_oe32(relocRVA);       // VirtualAddress
-    self.wab_oe32(WAB_FILE_ALIGN); // SizeOfRawData = 512
+    self.wab_oe32(relocRawSize);   // SizeOfRawData
     self.wab_oe32(relocFileOff);   // PointerToRawData
     self.wab_oe32(0);              // PointerToRelocations
     self.wab_oe32(0);              // PointerToLinenumbers
@@ -1249,8 +1392,8 @@ pub type WinARM64Backend = class {
     self.wab_oe16(0);              // NumberOfLinenumbers
     self.wab_oe32(0x42000040);     // INITIALIZED_DATA|MEM_READ|MEM_DISCARDABLE
 
-    // ---- Pad headers to FILE_ALIGNMENT; with 3 sections outLen=512 → oZeros(0) ----
-    self.wab_oZeros(WAB_FILE_ALIGN - self.outLen);
+    // ---- Kopfbereich auf WAB_HDR_SIZE auffuellen (#2790: 552 → 1024) ----
+    self.wab_oZeros(WAB_HDR_SIZE - self.outLen);
 
     // ---- .text section ----
     var i: int64 := 0;
@@ -1263,10 +1406,23 @@ pub type WinARM64Backend = class {
     // ---- .rdata section ----
     self.wab_writeRdata(rdataRVA);
 
-    // ---- .reloc section (8 bytes + pad): empty IMAGE_BASE_RELOCATION block ----
-    self.wab_oe32(0);                         // VirtualAddress = 0 (page 0)
-    self.wab_oe32(8);                         // SizeOfBlock = 8 (header only, no entries)
-    self.wab_oZeros(WAB_FILE_ALIGN - 8);      // pad to FILE_ALIGNMENT
+    // ---- .data section (#2790): Anfangswerte der Modulvariablen ----
+    var dgi: int64 := 0;
+    while dgi < self.gCount {
+      var wert: int64 := 0;
+      if self.gInitBuf != 0 { wert := peek64(self.gInitBuf + dgi * 8); }
+      self.wab_oe64(wert);
+      dgi := dgi + 1;
+    }
+    self.wab_oZeros(dataRawSize - self.gCount * 8);
+
+    // ---- .reloc section (#2790) ----
+    var relGeschrieben: int64 := self.wab_relocBlocks(1);
+    if relGeschrieben != relocBytes {
+      EPrintStrLn("interner fehler (#2790): .reloc-Groesse im Kopf weicht vom Abschnitt ab."c);
+      exit(1);
+    }
+    self.wab_oZeros(relocRawSize - relocBytes);
 
     // ---- Write to file ----
     EmitWriteFile(path, self.out, self.outLen);   // #1682
@@ -1328,6 +1484,21 @@ pub type WinARM64Backend = class {
     self.out     := alloc(self.outCap);
     self.outLen  := 0;
     self.helperStart := 0;
+    self.gRelocBuf   := 0;
+    self.gRelocCount := 0;
+    self.gInitBuf    := 0;
+    self.gCount      := 0;
+  }
+
+  // #2790: Modulvariablen aus dem IR und die Adressplaetze aus EmitARM64.
+  // Ohne diesen Aufruf bleibt gCount 0, und dann entsteht eine .data mit
+  // einem Platzhalterwort -- das Abbild hat dieselbe Gestalt, nur ohne
+  // Inhalt. Dieselben Angaben, die der ELF-Weg in lyxc.lyx verwendet.
+  pub fn SetGlobals(relocBuf: int64, relocCount: int64, initBuf: int64, count: int64) {
+    self.gRelocBuf   := relocBuf;
+    self.gRelocCount := relocCount;
+    self.gInitBuf    := initBuf;
+    self.gCount      := count;
   }
 
 };

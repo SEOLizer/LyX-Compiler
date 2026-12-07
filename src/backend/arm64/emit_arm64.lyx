@@ -1499,15 +1499,110 @@ pub type EmitARM64 = class {
     self.emitStur(ARM64_X0, ARM64_X29, self.slotOff(dest));
   }
 
+  // #2790: Builtins, die KEIN Betriebssystem brauchen. Sie rechnen nur (oder
+  // holen Speicher aus dem Bump-Block, der seit #2790 auch unter Windows
+  // laeuft), und ihre Umsetzung steht im gemeinsamen Zweig unten.
+  //
+  // Bis 1.2.60B lief der Windows-Zweig fuer sie in _builtinUnsupported: von
+  // 60 Testprogrammen uebersetzte windows-arm64 acht, arm64-Linux 28 -- bei
+  // identischem Rumpf, denn 15 (StrLen), 16 (IntToStr), 255..262 (Bitwerke)
+  // und 569/570 (SMULH/UMULH) sind reine Rechnungen. Das ist die Klasse
+  // "die zweite Stelle wurde nicht nachgezogen", nur dass hier gar keine
+  // zweite Stelle gebraucht wird: EINE Umsetzung, zwei Ziele.
+  //
+  // Wer eine ID hinzufuegt, prueft ZUERST, ob ihr Rumpf im gemeinsamen Zweig
+  // ein SVC absetzt. Mit SVC gehoert sie nicht hierher, sondern braucht einen
+  // Win32-Helfer (win_arm64.lyx).
+  fn _builtinOhneOS(id: int64): int64 {
+    if id == 15  { return 1; }   // StrLen
+    if id == 16  { return 1; }   // IntToStr (Bump-Block)
+    if id == 206 { return 1; }   // StrCharAt
+    if id == 207 { return 1; }   // StrSetChar
+    if id == 400 { return 1; }   // floor
+    if id == 401 { return 1; }   // ceil
+    if id == 402 { return 1; }   // round
+    if id == 403 { return 1; }   // FloatToStr (Bump-Block)
+    if id == 407 { return 1; }   // StrTrim
+    if id == 569 { return 1; }   // mulhi
+    if id == 570 { return 1; }   // umulhi
+    if id >= 255 && id <= 262 { return 1; }   // popcount..rotr32
+    return 0;
+  }
+
+  // #2790: Laengen-Sentinel im Windows-Zweig. Die Aufrufkonvention der
+  // Builtins reicht fuer eine pchar-VARIABLE -1 als Laenge durch ("bis zum
+  // Nullbyte zaehlen", #1769); der Linux-Zweig kennt den Sentinel seit #1769,
+  // der Windows-Zweig gab ihn roh an WriteFile weiter -- nNumberOfBytesToWrite
+  // = 0xFFFFFFFF. `PrintLn(s)` mit einer Variablen schrieb damit Muell oder
+  // nichts, waehrend `PrintLn("literal")` richtig lief. Erwartet x0 = Zeiger,
+  // x1 = Laenge; danach steht in x1 eine nicht-negative Laenge.
+  // Mit as(1) gegengerechnet, nicht getippt.
+  fn _winLaengeZaehlen() {
+    self.emit32(0xB6F800C1);   // TBZ x1, #63, +6   (Laenge >= 0: fertig)
+    self.emit32(0xD2800001);   // MOVZ x1, #0
+    self.emit32(0x38616803);   // [L] LDRB w3, [x0, x1]
+    self.emit32(0x34000063);   // CBZ w3, +3        (Nullbyte: fertig)
+    self.emit32(0x91000421);   // ADD x1, x1, #1
+    self.emit32(0x17FFFFFD);   // B -3              (-> L)
+  }
+
   fn emitBuiltinCall(id: int64, argBase: int64, dest: int64) {
     // WP-D2: Windows mode — emit BL placeholder to helper stubs instead of syscalls
-    if self.winMode != 0 {
+    if self.winMode != 0 && self._builtinOhneOS(id) == 0 {
       if id == 1 {
         // PrintStr: x0=str, x1=len → wab_printstr helper
         self.emitLdur(ARM64_X0, ARM64_X29, self.slotOff(0));
         self.emitLdur(ARM64_X1, ARM64_X29, self.slotOff(1));
+        self._winLaengeZaehlen();   // #2790: Sentinel -1
         self.addWinPatch(self.codeLen, 1);
         self.emit32(0x94000000);  // BL placeholder
+      } else if id == 13 {
+        // #2790: EPrintStr/EPrintStrLn/EPrint/panic — write(2, ptr, strlen).
+        // Der Weg nach stderr liegt schon da: wab_inspect_str (Helfer 11,
+        // WP-13) ist genau dieser Schreibzugriff. Die Laenge rechnet dieser
+        // Zweig wie der Linux-Zweig daneben selbst aus.
+        //
+        // Ohne die ID scheiterte JEDES Programm, das std.alloc importiert
+        // (malloc_orpanic meldet dort auf stderr) — derselbe Befund, der im
+        // Linux-Zweig zu #1388 fuehrte.
+        self.emitLdur(ARM64_X0, ARM64_X29, self.slotOff(0));
+        self.emit32(0x92800001);   // MOVN x1, #0  -> -1 (Sentinel)
+        self._winLaengeZaehlen();
+        self.addWinPatch(self.codeLen, 11);
+        self.emit32(0x94000000);
+      } else if id == 14 {
+        // #2790: Zeilenumbruch auf stderr (EPrintStrLn/EPrintLn). Das Byte
+        // steht im Befehlsstrom; ADR adressiert es, B springt darueber
+        // hinweg (dieselbe Ablage wie die Meldung in emitMmapGeprueft).
+        self.emit32(0x10000080);   // ADR x0, +16  (auf das Datenwort)
+        self.emit32(0xD2800021);   // MOVZ x1, #1
+        self.addWinPatch(self.codeLen, 11);
+        self.emit32(0x94000000);   // BL wab_inspect_str
+        self.emit32(0x14000002);   // B +2 (ueber das Datenwort)
+        self.emit8(10); self.emit8(0); self.emit8(0); self.emit8(0);
+      } else if id == 545 {
+        // #2790: EPrintFloat — derselbe Formatierer wie FloatToStr (403),
+        // danach der stderr-Schreibzugriff. Bewusst KEIN zweiter Formatierer,
+        // wie #2042 im Linux-Zweig daneben begruendet.
+        var ep64: int64 := argBase;
+        if (ep64 < 0) { ep64 := 0; }
+        self.a64FloatToStr(ep64);   // x0 = Zeiger auf den Text
+        self.emit32(0x92800001);    // MOVN x1, #0 -> Sentinel
+        self._winLaengeZaehlen();
+        self.addWinPatch(self.codeLen, 11);
+        self.emit32(0x94000000);
+      } else if id == 586 {
+        // #2790: PrintChar — write(1, &byte, 1) (#2687). Das Byte kommt aus
+        // Slot 0 und braucht eine Adresse; der Stapelplatz darunter reicht,
+        // der Zeiger muss den Aufruf nicht ueberleben.
+        self.emitLdur(ARM64_X2, ARM64_X29, self.slotOff(0));
+        self.emit32(0xD10043FF);   // SUB sp, sp, #16
+        self.emit32(0x390003E2);   // STRB w2, [sp]
+        self.emit32(0x910003E0);   // MOV x0, sp
+        self.emit32(0xD2800021);   // MOVZ x1, #1
+        self.addWinPatch(self.codeLen, 1);
+        self.emit32(0x94000000);   // BL wab_printstr
+        self.emit32(0x910043FF);   // ADD sp, sp, #16
       } else if id == 2 {
         // PrintInt: x0=int64 → wab_printint helper
         self.emitLdur(ARM64_X0, ARM64_X29, self.slotOff(0));
@@ -2469,6 +2564,37 @@ pub type EmitARM64 = class {
     self.emit8(0); self.emit8(0);
   }
 
+  // #2790: dasselbe fuer den Windows-Weg: VirtualAlloc meldet den Fehlschlag
+  // mit NULL (nicht mit einem Fehlerbereich wie mmap). Erwartet x0 direkt
+  // nach dem Aufruf von wab_alloc; Meldung ueber wab_printstr, Ende ueber
+  // wab_exit. Dieselbe Entscheidung wie emitMmapGeprueft daneben -- die
+  // beiden muessen uebereinstimmen: eine fehlgeschlagene Anforderung darf
+  // nicht als Adresse weiterlaufen.
+  fn emitVirtualAllocGeprueft() {
+    var m: pchar := "Speicheranforderung fehlgeschlagen (VirtualAlloc)\n";
+    var mLen: int64 := StrLen(m);
+    var mBytes: int64 := mLen + 1;
+    var mPad: int64 := 0;
+    while ((mBytes + mPad) & 3) != 0 { mPad := mPad + 1; }
+    var mWorte: int64 := (mBytes + mPad) / 4;
+    // CBNZ x0, hinter die Meldung (1 + 5 Befehle + Meldungsworte)
+    self.emit32(0xB5000000 | (((6 + mWorte) & 0x7FFFF) << 5) | ARM64_X0);
+    // ADR x0, +20 (Meldung). immlo = Bit 0..1 in Bit 29..30, immhi = Rest in
+    // Bit 5..23 -- mit llvm-mc/as gegengerechnet: +20 ist 0x100000A0.
+    self.emit32(0x10000000 | ((20 & 3) << 29) | ((20 >> 2) << 5) | ARM64_X0);
+    self.emitMovImmReg(ARM64_X1, mLen);
+    self.addWinPatch(self.codeLen, 1);                 // wab_printstr
+    self.emit32(0x94000000);
+    self.emitMovImmReg(ARM64_X0, 1);
+    self.addWinPatch(self.codeLen, 3);                 // wab_exit
+    self.emit32(0x94000000);
+    var i: int64 := 0;
+    while i < mLen { self.emit8(StrCharAt(m, i)); i := i + 1; }
+    self.emit8(0);
+    var pz: int64 := 0;
+    while pz < mPad { self.emit8(0); pz := pz + 1; }
+  }
+
   // #2227: x0 := Puffer mit x1 Byte aus dem Bump-Block. Dieselbe Rechnung wie
   // cg_emitBumpAtomarIn im x86-Weg (src/codegen_x86.lyx): Zeiger und Ende im
   // Datenbereich, Bloecke von 64 KiB oder der Anforderung selbst auf ganze
@@ -2508,6 +2634,30 @@ pub type EmitARM64 = class {
     self.emit32(0xEB02023F);   // CMP x17, x2
     self.emit32(0x9A828231);   // CSEL x17, x17, x2, HI
     self.emit32(0xAA0103E6);   // MOV x6, x1   (Groesse; SVC laesst x1..x17 stehen)
+    if self.winMode != 0 {
+      // #2790: Auf Windows gibt es kein mmap. Der Block kommt von
+      // wab_alloc (VirtualAlloc); damit lief dieser Zweig bis 1.2.60B gar
+      // nicht, denn im Windows-Zweig von emitBuiltinCall war kein Builtin
+      // erreichbar, das einen Puffer braucht.
+      //
+      // Ein Win32-Aufruf ist nach AAPCS64 in x0..x17 FREI -- anders als SVC,
+      // hinter dem x1..x17 stehen bleiben. Genau darauf baut der Code hier
+      // (x16 = Globals, x17 = Blockgroesse, x6 = Anforderung) und die
+      // Aufrufer bauen auf x9..x12. Also werden sie um den Aufruf herum
+      // gesichert; x0 kommt als Ergebnis zurueck und wird NICHT geholt.
+      self.emit32(0xA9BA2BE9);   // STP x9, x10, [sp,#-96]!
+      self.emit32(0xA90133EB);   // STP x11, x12, [sp,#16]
+      self.emit32(0xA90247F0);   // STP x16, x17, [sp,#32]
+      self.emit32(0xA9031FE6);   // STP x6, x7, [sp,#48]
+      self.emit32(0xAA1103E0);   // MOV x0, x17   (Blockgroesse)
+      self.addWinPatch(self.codeLen, 4);   // wab_alloc
+      self.emit32(0x94000000);
+      self.emit32(0xA9431FE6);   // LDP x6, x7, [sp,#48]
+      self.emit32(0xA94247F0);   // LDP x16, x17, [sp,#32]
+      self.emit32(0xA94133EB);   // LDP x11, x12, [sp,#16]
+      self.emit32(0xA8C62BE9);   // LDP x9, x10, [sp],#96
+      self.emitVirtualAllocGeprueft();
+    } else {
     self.emit32(0xD2800000);   // MOVZ x0, #0
     self.emit32(0xAA1103E1);   // MOV x1, x17
     self.emit32(0xD2800062);   // MOVZ x2, #3      PROT_READ|PROT_WRITE
@@ -2517,6 +2667,7 @@ pub type EmitARM64 = class {
     self.emitMovImmReg(ARM64_X8, SYS_MMAP);
     self.emit32(0xD4000001);   // SVC #0 -> x0 = Blockanfang
     self.emitMmapGeprueft();
+    }
     self.emit32(0x8B110002);   // ADD x2, x0, x17
     self.emit32(0xF9000602);   // STR x2, [x16, #8]  (Ende)
     self.emit32(0x8B060003);   // ADD x3, x0, x6
