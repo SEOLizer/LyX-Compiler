@@ -634,6 +634,9 @@ arbeiten auf 16-Byte-Bloecken im Speicher, weil Lyx keinen 128-Bit-Werttyp hat.
 | 590 | CRC32-Schritt ueber acht Byte, Polynom 0x04C11DB7 | `crc32x(rest, wort)` | wie 589 (`crc32x w0,w0,x1`) | #2872; setzt little-endian voraus, wie 586 |
 | 591 | CRC32-Schritt ueber ein Byte, Polynom 0x1EDC6F41 (Castagnoli) | `crc32cb(rest, byte)` | wie 589 (`crc32cb w0,w0,w1`) | #2872; auf x86 rechnet der SSE4.2-Befehl NUR diese Variante -- dort offen als #2866 |
 | 592 | CRC32-Schritt ueber acht Byte, Polynom 0x1EDC6F41 | `crc32cx(rest, wort)` | wie 589 (`crc32cx w0,w0,x1`) | #2872 |
+| 593 | Mehrwortaddition mit PSTATE-Uebertrag | `mp_add(dst, a, b, n)` -> Uebertrag 0/1 | NUR arm64-Familie (`ADDS` + `ADCS`-Schleife, geschlossene Folge); x86 ist derselbe Schnitt vorgesehen (#2862, offen), jedes andere Ziel lauter IRO_PANIC | #2874; Schnitt ist das ARRAY, nicht das Wort -- der Uebertrag ist Zustand zwischen zwei Operationen |
+| 594 | Mehrwortsubtraktion | `mp_sub(dst, a, b, n)` -> Unterlauf 0/1 | wie 593 (`SUBS` + `SBCS`); C ist bei der Subtraktion umgekehrt belegt, darum `CSET cc` | #2874 |
+| 595 | Schulmultiplikation, innere Schleife | `mp_mul_add(dst, a, n, w)` -> Uebertrag | wie 593 (`MUL`/`UMULH` + `ADDS`/`ADCS`); UMULH ist flagneutral, darum laesst es sich mit der Kette verschraenken | #2874 |
 
 **Vier und nicht acht.** AESENC hat auf dieser Familie Latenz vier bei Durchsatz
 eins; vier unabhaengige Bloecke fuellen die Pipeline. Acht brauchen vier weitere
