@@ -21,6 +21,21 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+# #2814 -- Lastwache. Dieser Test urteilt auf das VERHAELTNIS zweier Laufzeiten,
+# und ein Verhaeltnis ist gegen fremde Last nicht unempfindlich: beide Wege
+# werden langsamer, aber nicht um denselben Faktor. Gemessen am Beispiel:
+# unter Vollsuite Faktor 1,7 (FAIL), einzeln 3,5-3,6 (PASS), bei bytegleichen
+# Binaries. Darum laeuft der Test nur noch aus tests/messung-tests.txt und
+# urteilt nur auf ruhiger Maschine -- ausgelassen wird MIT Grund, nicht
+# stillschweigend.
+_lw="$(dirname "$0")/lib/lastwache.sh"; [ -f "$_lw" ] || _lw="$(dirname "$0")/../lib/lastwache.sh"; . "$_lw"
+if ! lastwache_ruhig; then
+  echo "SKIP: $LASTWACHE_GRUND"
+  echo "=== PASS=0 FAIL=0"
+  exit 0
+fi
+lastwache_bericht
+
 
 if ! command -v openssl >/dev/null 2>&1; then
   echo "SKIP openssl nicht im Pfad (Schluesselerzeugung)"; exit 0

@@ -79,10 +79,16 @@ for q in $STICHPROBE; do
   # Vorkompilate "veraltet", ohne dass sich eine Quelle geaendert hat. Beide
   # Seiten werden gleich behandelt, der Vergleich bleibt also tragfaehig --
   # und eine echte Quellaenderung faellt weiter auf.
-  python3 "$ROOT/tools/lyu_kanonisch.py" "$lyu" "$lyu.kan" 2>/dev/null || cp -f "$lyu" "$lyu.kan"
-  python3 "$ROOT/tools/lyu_kanonisch.py" "$neu" "$neu.kan" 2>/dev/null || cp -f "$neu" "$neu.kan"
-  a="$(sha256sum "$lyu.kan" | cut -c1-16)"
-  b="$(sha256sum "$neu.kan" | cut -c1-16)"
+  # Die kanonischen Fassungen gehoeren in den TEMPORAEREN Bereich, nicht neben
+  # die .lyu im PAKETBAUM. Bis 1.2.61B schrieb dieser Test "$lyu.kan" dorthin:
+  # zehn solche Dateien sind dadurch mitcommittet worden und waeren mit dem
+  # .deb an Benutzer ausgeliefert worden -- Zwischenstaende eines Tests in
+  # einem Auslieferungsverzeichnis. Ein Test darf den Baum, den er prueft,
+  # nicht veraendern.
+  python3 "$ROOT/tools/lyu_kanonisch.py" "$lyu" "$TMP/alt.kan" 2>/dev/null || cp -f "$lyu" "$TMP/alt.kan"
+  python3 "$ROOT/tools/lyu_kanonisch.py" "$neu" "$TMP/neu.kan" 2>/dev/null || cp -f "$neu" "$TMP/neu.kan"
+  a="$(sha256sum "$TMP/alt.kan" | cut -c1-16)"
+  b="$(sha256sum "$TMP/neu.kan" | cut -c1-16)"
   if [ "$a" != "$b" ]; then
     alt=$((alt+1))
     echo "    VERALTET $q  eingecheckt $a, neu gebaut $b"

@@ -63,7 +63,56 @@ con SYS_EXIT: int64 := 60;
 // ============================================================================
 
 // Directory open flag
-pub con O_DIRECTORY: int64 := 65536;  // 0200000 octal — open must be a directory
+// #2828 -- O_DIRECTORY ist ARCHITEKTURABHAENGIG, darum eine Funktion und keine
+// `con`. Die Zahl 65536 (0200000) stammt aus asm-generic/fcntl.h und gilt fuer
+// x86-64 und riscv64; auf aarch64 ist O_DIRECTORY 040000 = 16384, und 0200000
+// bedeutet dort O_DIRECT. Bis 1.2.61A stand hier die x86-Zahl fuer ALLE Ziele:
+// auf arm64 fragte damit jeder Aufruf nach ungepuffertem I/O statt nach "muss
+// ein Verzeichnis sein", und IsDirectory/IsFile waren vertauscht, DirList,
+// DirWalk und MkDirAll arbeiteten gar nicht.
+//
+// Gemessen am Verhalten, beide Richtungen (2026-12-08, lyxc 1.2.61A):
+//              Verzeichnis mit 65536 | Verzeichnis mit 16384 | Datei mit 16384
+//   x86_64              fd 3         |        -22 EINVAL     |      fd 3
+//   arm64            -22 EINVAL      |          fd 3         |   -20 ENOTDIR
+//   riscv64             fd 3         |        -22 EINVAL     |      fd 3
+// Auf arm64 oeffnet 16384 Verzeichnisse UND weist eine Datei mit ENOTDIR ab --
+// genau die Semantik von O_DIRECTORY.
+//
+// Der alte Name `O_DIRECTORY` ist absichtlich WEG und nicht auf den x86-Wert
+// gesetzt: wer ihn noch benutzt, bekommt einen Uebersetzungsfehler. Das ist
+// lauter als ein Programm, das auf einem Ziel still das Falsche tut.
+//
+// Dieselbe Rechnung steht in src/std/fs.lyx (_oDirectoryFlag) und in
+// std/hardware/usb_syscalls.lyx -- die drei MUESSEN uebereinstimmen;
+// tests/zielabi_fs_2802_2828_test.sh haelt sie zusammen.
+pub fn ODirectoryFlag(): int64 {
+  if (TARGET_IS_ARM64 != 0 && TARGET_LINUX != 0) { return 16384; }   // 040000
+  // Gewollter Durchfall: x86-64 und riscv64 unter Linux nehmen den
+  // asm-generic-Wert, und das ist gemessen richtig. Fuer macOS, Windows, bare
+  // und lyxos ist er NICHT nachgemessen -- dort gilt ohnehin eine andere
+  // Dateischnittstelle, und ein lauter Abbruch hier wuerde Ziele brechen, die
+  // ich nicht messen kann. Wer eines davon anfaesst, messe am Geraet nach.
+  return 65536;                                                      // 0200000
+}
+
+// #2802 -- Versatz von st_mode in `struct stat`, ebenfalls je Architektur.
+// GEMESSEN an /tmp (Modus 01777 = 17407) mit demselben Programm fuer drei
+// Ziele (2026-12-08, lyxc 1.2.61A):
+//              +16     +20     +24
+//   x86_64    76496      0    17407
+//   arm64     17407  76496        0
+//   riscv64   17407  76496        0
+// Auf aarch64 und riscv64 liegt st_mode bei +16 und ist 4 Byte breit (st_nlink
+// folgt bei +20); auf x86-64 liegt es bei +24. Ab +48 (st_size) sind die
+// Layouts gleich -- darum waren FileSize, FileModTime und FileAccessTime immer
+// richtig und nur FilePerm und IsLink falsch.
+pub fn StatOffMode(): int64 {
+  if (TARGET_IS_ARM64 != 0 || TARGET_IS_RISCV64 != 0) { return 16; }
+  // Gewollter Durchfall wie oben: x86-64 ist gemessen, macOS hat ein voellig
+  // anderes stat-Layout und ist hier nicht abgedeckt.
+  return 24;
+}
 
 // Directory entry types (d_type field from getdents64)
 pub con DT_UNKNOWN: int64 := 0;
@@ -108,7 +157,7 @@ pub fn FileExists(path: pchar): bool {
 
 // Prüft ob ein Pfad ein Verzeichnis ist.
 pub fn IsDirectory(path: pchar): bool {
-  var f: fd := open(path, O_RDONLY | O_DIRECTORY, 0);
+  var f: fd := open(path, O_RDONLY | ODirectoryFlag(), 0);
   if (f < 0) {
     return false;
   }
@@ -124,7 +173,7 @@ pub fn IsFile(path: pchar): bool {
     return false;
   }
   close(f);
-  var d: fd := open(path, O_RDONLY | O_DIRECTORY, 0);
+  var d: fd := open(path, O_RDONLY | ODirectoryFlag(), 0);
   if (d >= 0) {
     close(d);
     return false;
@@ -670,7 +719,7 @@ con DIR_BUF_CAPACITY: int64 := 524288;   // 512 KB — max total result buffer
 con DIR_RAW_BUF_SIZE: int64 := 32768;    // 32 KB — getdents64 read chunk
 
 pub fn DirList(path: pchar): int64 {
-  var dirfd: int64 := open(path, O_RDONLY | O_DIRECTORY, 0);
+  var dirfd: int64 := open(path, O_RDONLY | ODirectoryFlag(), 0);
   if (dirfd < 0) {
     return 0;
   }
@@ -934,7 +983,10 @@ pub fn IsAbsolutePath(path: pchar): bool {
 // ============================================================================
 // WP-FS-05: Stat — Datei-Metadaten
 // ============================================================================
-// struct stat Layout (x86_64 Linux, 144 Bytes):
+// struct stat Layout (x86_64 Linux, 144 Bytes) -- die Versaetze +16..+47 gelten
+// NUR fuer x86-64. Auf aarch64 und riscv64 liegt st_mode bei +16, st_nlink bei
+// +20; ab +48 sind die Layouts gleich. Zugriff darum ueber StatOffMode()
+// (#2802), nicht ueber die Zahlen dieser Tabelle.
 //   +0:  st_dev    (8)
 //   +8:  st_ino    (8)
 //   +16: st_nlink  (8)
@@ -1026,7 +1078,9 @@ pub fn FilePerm(path: pchar): int64 {
     free(buf, STAT_BUF_SIZE);
     return -1;
   }
-  var mode: int64 := peek64(buf + 24);  // liest 8 Bytes ab +24 (mode in unteren 32 Bit)
+  // #2802: Versatz je Architektur, siehe StatOffMode(). Gelesen werden 8 Byte
+  // ab dem Versatz; st_mode steckt in den unteren 32 Bit.
+  var mode: int64 := peek64(buf + StatOffMode());
   free(buf, STAT_BUF_SIZE);
   return mode & 511;  // 511 = 0x1FF = alle 9 Berechtigungsbits
 }
@@ -1038,7 +1092,7 @@ pub fn IsLink(path: pchar): bool {
     free(buf, STAT_BUF_SIZE);
     return false;
   }
-  var mode: int64 := peek64(buf + 24);
+  var mode: int64 := peek64(buf + StatOffMode());   // #2802, wie in FilePerm
   free(buf, STAT_BUF_SIZE);
   return (mode & S_IFMT) == S_IFLNK;
 }
