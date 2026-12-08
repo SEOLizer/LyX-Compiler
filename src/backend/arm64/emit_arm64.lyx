@@ -2476,6 +2476,7 @@ pub type EmitARM64 = class {
     if id == 570 { return 1; }   // umulhi
     if id == 567 { return 1; }   // fma (#2871: FMADD, Grundbestand)
     if id >= 589 && id <= 592 { return 1; }   // crc32b/x/cb/cx (#2872)
+    if id >= 560 && id <= 563 { return 1; }   // AES-Block (#2873)
     if id == 210 { return 1; }   // memcpy  (#1842: byteweise Schleife)
     if id == 216 { return 1; }   // memset
     if id == 235 { return 1; }   // ArgvGet (#2110: nur ein Lesezugriff)
@@ -3058,6 +3059,102 @@ pub type EmitARM64 = class {
     // zusammen sind sie das 128-Bit-Produkt. Dieselbe Bedeutung wie
     // `imul rsi`/`mul rsi` auf x86 (codegen_x86.lyx:21171 ff.) — die beiden
     // muessen uebereinstimmen.
+    } else if id >= 560 && id <= 563 {
+      // #2873, Teil 1: AES-Block in Hardware. Vorher senkte ir_lower diese
+      // vier IDs auf arm64 zu IRO_PANIC, also nahm std/crypto/aes.lyx dort den
+      // Rueckfall -- und der ist die T-Table aus aescore.lyx. Auf x86 ist das
+      // seit #2383 nur noch der Rueckfall, auf ARM war es der NORMALFALL: fuer
+      // jedes Programm mit AES-GCM, einschliesslich TLS 1.3 (#2096). Ein
+      // Tabellenzugriff haengt am Datum, die Zugriffsfolge ist also ueber den
+      // Cache beobachtbar. Dieser Zweig schliesst damit nicht nur eine
+      // Durchsatzluecke, sondern einen Seitenkanal.
+      //
+      // DER SCHNITT IST ANDERS ALS AUF x86, und das ist die Falle des Issues:
+      //
+      //   x86: AESENC   = ShiftRows, SubBytes, MixColumns, DANN AddRoundKey
+      //   ARM: AESE     = AddRoundKey ZUERST, dann SubBytes, dann ShiftRows
+      //        AESMC    = MixColumns, als EIGENER Befehl danach
+      //
+      // Wer die x86-Folge 1:1 uebertraegt, verschluesselt mit verschobenem
+      // Rundenschluessel. Richtig ist, mit demselben rk-Feld (rounds+1
+      // Schluessel, wie x86 es erwartet):
+      //
+      //   v0 := src
+      //   (rounds-1) x { AESE v0, rk[i] ; AESMC v0 }
+      //   AESE v0, rk[rounds-1]          -- letzte Runde OHNE AESMC
+      //   EOR  v0, v0, rk[rounds]        -- der abschliessende AddRoundKey
+      //
+      // Die Zahl der Runden steht erst zur Laufzeit fest (128/192/256), darum
+      // eine echte Schleife mit SUBS/B.NE und nicht entrollter Code.
+      //
+      // Alle Worte mit aarch64-linux-gnu-as -march=armv8-a+crypto
+      // gegengerechnet, nicht aus einer Tabelle getippt.
+      // ZUSAGE ENTSCHEIDET DIE EMISSION, sie bricht hier aber NICHT die
+      // Uebersetzung ab -- anders als bei CRC32 (#2872). Der Unterschied ist
+      // nicht Geschmack: std/cpu/crc32_arm.lyx wird eigens importiert, wer sie
+      // nennt, will die Befehle. std/crypto/aes.lyx dagegen haengt an halb der
+      // stdlib (TLS, QUIC, zip); ein Abbruch ohne --target-cpu=+aes haette
+      // jedes arm64-Programm mit AES unuebersetzbar gemacht.
+      //
+      // Ohne Zusage steht hier derselbe LAUTE Abbruch, den ir_lower bisher als
+      // IRO_PANIC erzeugt hat: das Programm uebersetzt, und falls der Aufruf
+      // doch erreicht wird, endet es mit rc 1 statt still falsch zu
+      // verschluesseln. Die Weiche davor fragt CpuArmHasAES() (#2869).
+      if (self.a64CpuKann(CPUM_ARM_AES) == 0) {
+        self._emitAbbruchEins();
+      } else {
+      var aeB: int64 := argBase;
+      if (aeB < 0) { aeB := 0; }
+      self.emitLdur(ARM64_X0, ARM64_X29, self.slotOff(aeB));       // dst
+      self.emitLdur(ARM64_X1, ARM64_X29, self.slotOff(aeB + 1));   // src
+      if id == 562 || id == 563 {
+        // aes_imc(dst, src) und aes_subword(dst, src): ein Befehl, kein Plan.
+        self.emit32(0x3DC00020);          // LDR q0, [x1]
+        if id == 562 {
+          self.emit32(0x4E287800);        // AESIMC v0.16b, v0.16b
+        } else {
+          // aes_subword ist auf x86 AESENCLAST gegen einen Nullschluessel, also
+          // SubBytes UND ShiftRows. AESE gegen einen Nullschluessel rechnet
+          // AddRoundKey(0) und dann dasselbe -- gleiche Wirkung, gleicher Name.
+          self.emit32(0x4F00E401);        // MOVI v1.16b, #0
+          self.emit32(0x4E284820);        // AESE v0.16b, v1.16b
+        }
+        self.emit32(0x3D800000);          // STR q0, [x0]
+      } else {
+        self.emitLdur(ARM64_X2, ARM64_X29, self.slotOff(aeB + 2));   // rk bzw. drk
+        self.emitLdur(ARM64_X3, ARM64_X29, self.slotOff(aeB + 3));   // rounds
+        self.emit32(0x3DC00020);          // LDR q0, [x1]            Block laden
+        self.emit32(0xAA0203E4);          // MOV x4, x2              Schluesselzeiger
+        self.emit32(0xD1000465);          // SUB x5, x3, #1          rounds-1 Durchlaeufe
+        var aeSchleife: int64 := self.codeLen;
+        self.emit32(0x3CC10481);          // LDR q1, [x4], #16
+        if id == 560 {
+          self.emit32(0x4E284820);        // AESE  v0.16b, v1.16b
+          self.emit32(0x4E286800);        // AESMC v0.16b, v0.16b
+        } else {
+          // Die Entschluesselung ist dazu spiegelbildlich: AESD nimmt den
+          // Schluessel genauso zuerst, AESIMC ist der eigene Befehl danach.
+          // drk ist derselbe aequivalente inverse Plan, den x86 erwartet.
+          self.emit32(0x4E285820);        // AESD   v0.16b, v1.16b
+          self.emit32(0x4E287800);        // AESIMC v0.16b, v0.16b
+        }
+        self.emit32(0xF10004A5);          // SUBS x5, x5, #1
+        // B.NE zurueck zum Schleifenanfang. imm19 zaehlt WORTE und ist
+        // vorzeichenbehaftet; der Abstand ist hier klein und konstant, aber er
+        // wird gerechnet und nicht gezaehlt.
+        var aeZiel: int64 := (aeSchleife - self.codeLen) / 4;
+        self.emit32(0x54000001 | ((aeZiel & 524287) << 5));
+        self.emit32(0x3CC10481);          // LDR q1, [x4], #16
+        if id == 560 {
+          self.emit32(0x4E284820);        // AESE v0.16b, v1.16b    letzte Runde,
+        } else {
+          self.emit32(0x4E285820);        // AESD v0.16b, v1.16b    ohne MC/IMC
+        }
+        self.emit32(0x3DC00081);          // LDR q1, [x4]
+        self.emit32(0x6E211C00);          // EOR v0.16b, v0.16b, v1.16b
+        self.emit32(0x3D800000);          // STR q0, [x0]
+      }
+      }
     } else if id >= 589 && id <= 592 {
       // #2872: EIN SCHRITT der CRC-Restklassenrechnung, nicht "CRC ueber einen
       // Puffer". CRC32X verrechnet acht Byte, CRC32B eines; Vorbelegung

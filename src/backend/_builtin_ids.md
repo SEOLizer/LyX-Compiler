@@ -590,10 +590,10 @@ arbeiten auf 16-Byte-Bloecken im Speicher, weil Lyx keinen 128-Bit-Werttyp hat.
 
 | ID | Bedeutung | Lyx-Name | Ziele | Herkunft |
 |----|-----------|----------|-------|----------|
-| 560 | ganze Blockverschluesselung (`PXOR`, `AESENC`-Kette, `AESENCLAST`) | `aes_enc_block(dst, src, rk, rounds)` | x86-Familie (codegen_x86 direkt, lyxos ueber die ID); auf arm64/riscv/arm-cm/esp32 senkt ir_lower auf `IRO_PANIC` | #2383 |
-| 561 | ganze Blockentschluesselung (`AESDEC`/`AESDECLAST`, aequivalenter inverser Plan) | `aes_dec_block(dst, src, drk, rounds)` | wie 560 | #2383 |
-| 562 | `AESIMC` auf einem Block | `aes_imc(dst, src)` | wie 560 | #2383 |
-| 563 | `AESENCLAST` gegen einen Nullschluessel = tabellenfreies SubBytes | `aes_subword(dst, src)` | wie 560 | #2383 |
+| 560 | ganze Blockverschluesselung (`PXOR`, `AESENC`-Kette, `AESENCLAST`) | `aes_enc_block(dst, src, rk, rounds)` | x86-Familie (codegen_x86 direkt, lyxos ueber die ID); **arm64 seit #2873 in Hardware** (`AESE`+`AESMC`-Schleife, Gate `+aes`, ohne Zusage lauter Abbruch statt Befehl); riscv/arm-cm/esp32 weiter `IRO_PANIC` | #2383, #2873 |
+| 561 | ganze Blockentschluesselung (`AESDEC`/`AESDECLAST`, aequivalenter inverser Plan) | `aes_dec_block(dst, src, drk, rounds)` | wie 560; arm64 `AESD`+`AESIMC` | #2383, #2873 |
+| 562 | `AESIMC` auf einem Block | `aes_imc(dst, src)` | wie 560; arm64 `AESIMC` | #2383, #2873 |
+| 563 | `AESENCLAST` gegen einen Nullschluessel = tabellenfreies SubBytes | `aes_subword(dst, src)` | wie 560; arm64 `MOVI v1,#0` + `AESE` (gleiche Wirkung: SubBytes und ShiftRows) | #2383, #2873 |
 | 564 | GHASH ueber ganze Bloecke (`PCLMULQDQ`-Kette) | `ghash_blocks(z, h, data, blocks)` | wie 560 | #2390 |
 | 565 | Hardware-Zufall aus dem Rauschgenerator (`RDRAND`) | `rdrand64()` | wie 560 | #2390 |
 | 566 | Hardware-Saat (`RDSEED`) | `rdseed64()` | wie 560 | #2390 |
