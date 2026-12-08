@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # tests/ffi_ohne_import_2169_test.sh — #2169: extern fn auf Zielen ohne FFI-Weg.
 #
+# ACHTUNG, Stand 1.2.60H: windows-arm64 ist NICHT mehr Teil dieses Tests --
+# dort gibt es den Weg jetzt (#2170, PE-Importe), und der Nachweis steht in
+# tests/ffi_pe_import_2170_test.sh. Hier bleibt macos-arm64, wo die
+# Mach-O-Haelfte (dyld-Bindungen, ad-hoc-Signatur) weiter offen ist.
+# Wer sie schliesst, nimmt macos-arm64 hier heraus und belegt es dort --
+# dieser Test darf nicht voraussetzen, dass die Luecke offen bleibt.
+#
 # Bis 1.2.17C uebersetzten macos-arm64 und windows-arm64 einen Aufruf einer
 # `extern fn` mit rc 0: Mach-O mit NOUNDEFS, PE ohne Importverzeichnis, der
 # Name stand nicht einmal im Erzeugnis. Am Aufrufort lag die Linux-Folge
@@ -31,7 +38,7 @@ fn main(): int64 { var r: f64 := pow(2.0, 5.0); return r as int64; }
 LYX
 printf 'fn main(): int64 { var r: f64 := 2.0 * 16.0; return r as int64; }\n' > "$TMP/ohne.lyx"
 
-for t in macos-arm64 windows-arm64; do
+for t in macos-arm64; do
   rm -f "$TMP/f.$t"
   if baue $t "$TMP/ffi.lyx" "$TMP/f.$t"; then
     nok "$t: extern fn uebersetzt (Erzeugnis ohne Import)"
@@ -44,9 +51,18 @@ for t in macos-arm64 windows-arm64; do
   else nok "$t: ohne extern fn: $(grep -m1 -iE 'error' "$TMP/o.$t.log")"; fi
 done
 
-if baue arm64 "$TMP/ffi.lyx" "$TMP/f.arm64" && grep -q "pow" "$TMP/f.arm64"; then
+# grep OHNE -a sieht in einer Binaerdatei nichts: GNU grep behandelt sie als
+# binaer und meldet nur "Binary file matches". Mit -q und ohne -a war das
+# Ergebnis hier schon einmal zufaellig richtig.
+if baue arm64 "$TMP/ffi.lyx" "$TMP/f.arm64" && grep -qa "pow" "$TMP/f.arm64"; then
   ok "arm64-Linux: extern fn weiterhin gebunden"
 else nok "arm64-Linux: extern fn: $(grep -m1 -iE 'error' "$TMP/f.arm64.log")"; fi
+
+# #2170: windows-arm64 bindet jetzt. Nur die Gegenprobe zur Abweisung oben --
+# was im Erzeugnis steht, prueft ffi_pe_import_2170_test.sh.
+if baue windows-arm64 "$TMP/ffi.lyx" "$TMP/f.win" && grep -qa "pow" "$TMP/f.win"; then
+  ok "windows-arm64: extern fn gebunden (#2170)"
+else nok "windows-arm64: extern fn: $(grep -m1 -iE 'error' "$TMP/f.win.log")"; fi
 
 echo
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"

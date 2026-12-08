@@ -175,6 +175,26 @@ pub type WinARM64Backend = class {
   codeCap:     int64;
   out:         int64;   // PE output buffer
   outLen:      int64;
+  // #2170: Benutzer-Importe aus `extern fn`. Die statische Tabelle (25
+  // Eintraege, WAB_API_N) beschreibt, was der Compiler SELBST braucht;
+  // hierueber kommt, was das uebersetzte Programm braucht. Beide liegen in
+  // EINER Aufzaehlung, damit das ganze Layoutgeruest -- apiSlotOff,
+  // dllNameOff, apiNameOff, rdataSize, IDT, INT, IAT -- unveraendert gilt.
+  // Eine zweite, danebengelegte Importtabelle waere die typische zweite
+  // Aufzaehlung, die irgendwann auseinanderlaeuft.
+  uiBuf:       int64;   // je Eintrag 16 Byte: {Name als pchar, DLL-Index}
+  uiCount:     int64;
+  uiCap:       int64;
+  uiDllBuf:    int64;   // je Eintrag 8 Byte: DLL-Name als pchar
+  uiDllCount:  int64;
+  uiDllCap:    int64;
+  // Flickstellen der `extern fn`-Aufrufe: {Versatz im Code, Platz in der
+  // gemeinsamen Importaufzaehlung}. Getrennt von iatPatchBuf gehalten, weil
+  // die Puffer verschiedenen Eigentuemern gehoeren -- dieser hier wird beim
+  // Anmelden gebaut, jener kommt aus EmitARM64.
+  ffiPatchBuf:   int64;
+  ffiPatchCount: int64;
+  ffiPatchCap:   int64;
   outCap:      int64;
   helperStart: int64;   // code buffer offset where helper section begins
   // #2795: Modulvariablen. Bis 1.2.60B hatte dieses PE keine beschreibbare
@@ -1104,6 +1124,169 @@ pub type WinARM64Backend = class {
   // #2795: Die API-Tabelle. Name und DLL je Index; alles andere wird gerechnet.
   // -------------------------------------------------------------------------
 
+  // -------------------------------------------------------------------------
+  // #2170: Benutzer-Importe (`extern fn`) in derselben Aufzaehlung
+  // -------------------------------------------------------------------------
+
+  // Zahl ALLER Importe: die feste Tabelle des Compilers plus die des
+  // Programms. Jede Layoutrechnung unten fragt hier, nicht WAB_API_N.
+  fn wab_apiN(): int64   { return WAB_API_N + self.uiCount; }
+  fn wab_dllN(): int64   { return WAB_DLL_N + self.uiDllCount; }
+  fn wab_thunkN(): int64 { return self.wab_apiN() + self.wab_dllN(); }
+
+  // Nullterminierte Kopie, weil das Layoutgeruest mit StrLen und StrCharAt
+  // auf pchar arbeitet. Die Namen im Zeichenpuffer des IR sind es nicht:
+  // sie liegen als Versatz/Laenge-Paar vor.
+  fn wab_dupZ(p: int64, l: int64): int64 {
+    var z: int64 := alloc(l + 1);
+    var i: int64 := 0;
+    while i < l { poke8(z + i, peek8(p + i)); i := i + 1; }
+    poke8(z + l, 0);
+    return z;
+  }
+
+  fn wab_nameGleich(ap: int64, al: int64, bp: int64, bl: int64): int64 {
+    if al != bl { return 0; }
+    var i: int64 := 0;
+    while i < al {
+      if peek8(ap + i) != peek8(bp + i) { return 0; }
+      i := i + 1;
+    }
+    return 1;
+  }
+
+  // Die link-Klausel nennt eine UNIX-Bibliothek; auf Windows muss daraus
+  // eine DLL werden. Dieselbe Zuordnung wie wxb_mapLib in win_x86.lyx, und
+  // sie muss mit ihr uebereinstimmen -- derselbe Quelltext darf nicht je
+  // nach Wortbreite in einer anderen DLL landen. Unbekanntes scheitert
+  // LAUT: eine erfundene DLL ist ein Programm, das auf dem Gerät nicht
+  // startet, mit einer Meldung des Laders statt einer des Compilers.
+  fn wab_dllFuerLib(lp: int64, ll: int64, np: int64, nl: int64): int64 {
+    if self.wab_istWinsockName(np, nl) != 0 { return self.wab_dllPlatz("WS2_32.DLL"c, 10); }
+    if self.wab_libPraefix(lp, ll, "libm"c, 4)       != 0 { return self.wab_dllPlatz("msvcrt.dll"c, 10); }
+    if self.wab_libPraefix(lp, ll, "m"c, 1)          != 0 { return self.wab_dllPlatz("msvcrt.dll"c, 10); }
+    if self.wab_libPraefix(lp, ll, "libc"c, 4)       != 0 { return self.wab_dllPlatz("msvcrt.dll"c, 10); }
+    if self.wab_libPraefix(lp, ll, "c"c, 1)          != 0 { return self.wab_dllPlatz("msvcrt.dll"c, 10); }
+    if self.wab_libPraefix(lp, ll, "libdl"c, 5)      != 0 { return self.wab_dllPlatz("KERNEL32.DLL"c, 12); }
+    if self.wab_libPraefix(lp, ll, "dl"c, 2)         != 0 { return self.wab_dllPlatz("KERNEL32.DLL"c, 12); }
+    if self.wab_libPraefix(lp, ll, "libpthread"c, 10)!= 0 { return self.wab_dllPlatz("KERNEL32.DLL"c, 12); }
+    if self.wab_libPraefix(lp, ll, "pthread"c, 7)    != 0 { return self.wab_dllPlatz("KERNEL32.DLL"c, 12); }
+    if self.wab_libPraefix(lp, ll, "libcrypto"c, 9)  != 0 { return self.wab_dllPlatz("libcrypto-3-arm64.dll"c, 21); }
+    if self.wab_libPraefix(lp, ll, "crypto"c, 6)     != 0 { return self.wab_dllPlatz("libcrypto-3-arm64.dll"c, 21); }
+    if self.wab_libPraefix(lp, ll, "libssl"c, 6)     != 0 { return self.wab_dllPlatz("libssl-3-arm64.dll"c, 18); }
+    if self.wab_libPraefix(lp, ll, "ssl"c, 3)        != 0 { return self.wab_dllPlatz("libssl-3-arm64.dll"c, 18); }
+    EPrintStr("error: windows-arm64: link \""c);
+    sys_write(2, lp, ll);
+    EPrintStrLn("\" hat keine DLL-Entsprechung (#2170). Bekannt sind m, c, dl, pthread, crypto, ssl."c);
+    EPrintStrLn("  Eine geratene DLL waere ein Erzeugnis, das erst der Windows-Lader abweist."c);
+    exit(1);
+    return 0;
+  }
+
+  // Praefixvergleich auf dem BIBLIOTHEKSNAMEN, nicht auf einem Funktionsnamen:
+  // `link "m"` und `link "libm.so.6"` meinen dasselbe. Geprueft wird gegen
+  // den Namen MIT Begrenzer -- "m" darf nicht "mylib" treffen. Genau die
+  // Falle aus #1823/#1826, nur eine Ebene hoeher.
+  fn wab_libPraefix(lp: int64, ll: int64, pre: pchar, pl: int64): int64 {
+    if ll < pl { return 0; }
+    var i: int64 := 0;
+    while i < pl {
+      if peek8(lp + i) != StrCharAt(pre, i) { return 0; }
+      i := i + 1;
+    }
+    if ll == pl { return 1; }
+    var c: int64 := peek8(lp + pl);
+    if c == 46 { return 1; }     // '.' -> libm.so.6
+    return 0;
+  }
+
+  // Winsock: socket, connect, send und ihresgleichen stehen unter Windows
+  // nicht in msvcrt, sondern in ws2_32.dll -- derselbe Grund wie
+  // wxb_istWinsock in win_x86.lyx. Entschieden wird am FUNKTIONSNAMEN, weil
+  // die link-Klausel auf UNIX "c" lautet.
+  fn wab_istWinsockName(np: int64, nl: int64): int64 {
+    if self.wab_nameGleich(np, nl, "socket"c as int64, 6) != 0 { return 1; }
+    if self.wab_nameGleich(np, nl, "connect"c as int64, 7) != 0 { return 1; }
+    if self.wab_nameGleich(np, nl, "bind"c as int64, 4) != 0 { return 1; }
+    if self.wab_nameGleich(np, nl, "listen"c as int64, 6) != 0 { return 1; }
+    if self.wab_nameGleich(np, nl, "accept"c as int64, 6) != 0 { return 1; }
+    if self.wab_nameGleich(np, nl, "send"c as int64, 4) != 0 { return 1; }
+    if self.wab_nameGleich(np, nl, "recv"c as int64, 4) != 0 { return 1; }
+    if self.wab_nameGleich(np, nl, "sendto"c as int64, 6) != 0 { return 1; }
+    if self.wab_nameGleich(np, nl, "recvfrom"c as int64, 8) != 0 { return 1; }
+    if self.wab_nameGleich(np, nl, "setsockopt"c as int64, 10) != 0 { return 1; }
+    if self.wab_nameGleich(np, nl, "getsockopt"c as int64, 10) != 0 { return 1; }
+    if self.wab_nameGleich(np, nl, "getaddrinfo"c as int64, 11) != 0 { return 1; }
+    if self.wab_nameGleich(np, nl, "freeaddrinfo"c as int64, 12) != 0 { return 1; }
+    if self.wab_nameGleich(np, nl, "closesocket"c as int64, 11) != 0 { return 1; }
+    if self.wab_nameGleich(np, nl, "ioctlsocket"c as int64, 11) != 0 { return 1; }
+    if self.wab_nameGleich(np, nl, "WSAStartup"c as int64, 10) != 0 { return 1; }
+    if self.wab_nameGleich(np, nl, "WSACleanup"c as int64, 10) != 0 { return 1; }
+    if self.wab_nameGleich(np, nl, "WSAGetLastError"c as int64, 15) != 0 { return 1; }
+    if self.wab_nameGleich(np, nl, "htons"c as int64, 5) != 0 { return 1; }
+    if self.wab_nameGleich(np, nl, "htonl"c as int64, 5) != 0 { return 1; }
+    if self.wab_nameGleich(np, nl, "ntohs"c as int64, 5) != 0 { return 1; }
+    if self.wab_nameGleich(np, nl, "ntohl"c as int64, 5) != 0 { return 1; }
+    if self.wab_nameGleich(np, nl, "inet_addr"c as int64, 9) != 0 { return 1; }
+    if self.wab_nameGleich(np, nl, "inet_ntoa"c as int64, 9) != 0 { return 1; }
+    if self.wab_nameGleich(np, nl, "select"c as int64, 6) != 0 { return 1; }
+    if self.wab_nameGleich(np, nl, "shutdown"c as int64, 8) != 0 { return 1; }
+    if self.wab_nameGleich(np, nl, "gethostname"c as int64, 11) != 0 { return 1; }
+    return 0;
+  }
+
+  // DLL-Index fuer einen DLL-Namen: fest, wenn es ihn in der Compilertabelle
+  // schon gibt, sonst angelegt. Doppelte Eintraege waeren zwei
+  // Importdeskriptoren fuer dieselbe DLL -- der Lader nimmt das hin, aber
+  // wab_apiSlotOff rechnet dann mit Platz, den die IAT nicht hat.
+  fn wab_dllPlatz(name: pchar, len: int64): int64 {
+    var np: int64 := name as int64;
+    if self.wab_nameGleich(np, len, "KERNEL32.DLL"c as int64, 12) != 0 { return WAB_DLL_KERNEL32; }
+    if self.wab_nameGleich(np, len, "USER32.DLL"c as int64, 10) != 0   { return WAB_DLL_USER32; }
+    if self.wab_nameGleich(np, len, "BCRYPT.DLL"c as int64, 10) != 0   { return WAB_DLL_BCRYPT; }
+    if self.wab_nameGleich(np, len, "msvcrt.dll"c as int64, 10) != 0   { return WAB_DLL_MSVCRT; }
+    var k: int64 := 0;
+    while k < self.uiDllCount {
+      var vp: int64 := peek64(self.uiDllBuf + k * 8);
+      if self.wab_nameGleich(vp, StrLen(vp as pchar), np, len) != 0 { return WAB_DLL_N + k; }
+      k := k + 1;
+    }
+    if self.uiDllCount >= self.uiDllCap {
+      var nc: int64 := self.uiDllCap * 2;
+      var nb: int64 := alloc(nc * 8);
+      var c: int64 := 0;
+      while c < self.uiDllCount * 8 { poke8(nb + c, peek8(self.uiDllBuf + c)); c := c + 1; }
+      self.uiDllBuf := nb;
+      self.uiDllCap := nc;
+    }
+    poke64(self.uiDllBuf + self.uiDllCount * 8, self.wab_dupZ(np, len));
+    self.uiDllCount := self.uiDllCount + 1;
+    return WAB_DLL_N + self.uiDllCount - 1;
+  }
+
+  // Einen `extern fn` als Import anmelden. Rueckgabe ist sein Platz in der
+  // GEMEINSAMEN Aufzaehlung, also schon der Wert, den wab_apiSlotOff will.
+  pub fn ImportAnmelden(np: int64, nl: int64, lp: int64, ll: int64): int64 {
+    var dll: int64 := self.wab_dllFuerLib(lp, ll, np, nl);
+    if self.uiCount >= self.uiCap {
+      var nc: int64 := self.uiCap * 2;
+      var nb: int64 := alloc(nc * 16);
+      var c: int64 := 0;
+      while c < self.uiCount * 16 { poke8(nb + c, peek8(self.uiBuf + c)); c := c + 1; }
+      self.uiBuf := nb;
+      self.uiCap := nc;
+    }
+    poke64(self.uiBuf + self.uiCount * 16,     self.wab_dupZ(np, nl));
+    poke64(self.uiBuf + self.uiCount * 16 + 8, dll);
+    self.uiCount := self.uiCount + 1;
+    return WAB_API_N + self.uiCount - 1;
+  }
+
+  pub fn ImportSlotOff(apiIdx: int64): int64 { return self.wab_apiSlotOff(apiIdx); }
+  pub fn ImportPatch(coff: int64, apiIdx: int64) {
+    self.wab_patchADRPLDR(coff, self.wab_apiSlotOff(apiIdx));
+  }
+
   fn wab_apiName(i: int64): pchar {
     if i == 0  { return "WriteFile"c; }
     if i == 1  { return "ExitProcess"c; }
@@ -1134,6 +1317,10 @@ pub type WinARM64Backend = class {
     // Regeln, den auf diesem Ziel nichts ausfuehren kann; __getmainargs
     // liefert argc/argv/envp fertig und ist auf jedem Windows vorhanden.
     if i == 24 { return "__getmainargs"c; }
+    // #2170: dahinter die Importe des Programms, in Anmeldereihenfolge.
+    if i >= WAB_API_N && i < self.wab_apiN() {
+      return peek64(self.uiBuf + (i - WAB_API_N) * 16) as pchar;
+    }
     EPrintStrLn("interner fehler (#2795): wab_apiName ohne Eintrag -- WAB_API_N und die Tabelle stimmen nicht ueberein."c);
     exit(1);
     return ""c;
@@ -1143,6 +1330,9 @@ pub type WinARM64Backend = class {
     if i == WAB_API_WSPRINTFA       { return WAB_DLL_USER32; }
     if i == WAB_API_BCRYPTGENRANDOM { return WAB_DLL_BCRYPT; }
     if i == WAB_API_GETMAINARGS     { return WAB_DLL_MSVCRT; }
+    if i >= WAB_API_N && i < self.wab_apiN() {   // #2170
+      return peek64(self.uiBuf + (i - WAB_API_N) * 16 + 8);
+    }
     return WAB_DLL_KERNEL32;
   }
 
@@ -1151,6 +1341,9 @@ pub type WinARM64Backend = class {
     if d == WAB_DLL_USER32   { return "USER32.DLL"c; }
     if d == WAB_DLL_BCRYPT   { return "BCRYPT.DLL"c; }
     if d == WAB_DLL_MSVCRT   { return "msvcrt.dll"c; }
+    if d >= WAB_DLL_N && d < self.wab_dllN() {   // #2170
+      return peek64(self.uiDllBuf + (d - WAB_DLL_N) * 8) as pchar;
+    }
     EPrintStrLn("interner fehler (#2795): wab_dllName ohne Eintrag."c);
     exit(1);
     return ""c;
@@ -1160,7 +1353,7 @@ pub type WinARM64Backend = class {
   fn wab_dllApiAnzahl(d: int64): int64 {
     var n: int64 := 0;
     var i: int64 := 0;
-    while i < WAB_API_N {
+    while i < self.wab_apiN() {
       if self.wab_apiDll(i) == d { n := n + 1; }
       i := i + 1;
     }
@@ -1189,7 +1382,7 @@ pub type WinARM64Backend = class {
 
   // ---- Layout der .rdata ----
   fn wab_idtOff(): int64  { return 0; }
-  fn wab_idtSize(): int64 { return (WAB_DLL_N + 1) * 20; }
+  fn wab_idtSize(): int64 { return (self.wab_dllN() + 1) * 20; }
   // #2795: Die Thunk-Felder halten 64-Bit-Werte, und der Zugriff im Code ist
   // ein LDR mit SKALIERTEM Versatz (imm12 * 8) -- eine ungerade Lage waere
   // nicht adressierbar. Das IDT ist (DLLs+1)*20 Byte lang und damit bei
@@ -1197,8 +1390,8 @@ pub type WinARM64Backend = class {
   // auf 284 (0x11C), und JEDER Platz traf eine halbe Stelle (gemessen am
   // Erzeugnis: idx 4.5, 7.5, ...).
   fn wab_intOff(): int64  { return self.wab_alignUp(self.wab_idtSize(), 8); }
-  fn wab_iatOff(): int64  { return self.wab_intOff() + WAB_THUNK_N * 8; }
-  fn wab_dllNamesOff(): int64 { return self.wab_iatOff() + WAB_THUNK_N * 8; }
+  fn wab_iatOff(): int64  { return self.wab_intOff() + self.wab_thunkN() * 8; }
+  fn wab_dllNamesOff(): int64 { return self.wab_iatOff() + self.wab_thunkN() * 8; }
 
   fn wab_dllNameOff(d: int64): int64 {
     var o: int64 := self.wab_dllNamesOff();
@@ -1211,7 +1404,7 @@ pub type WinARM64Backend = class {
     return o;
   }
 
-  fn wab_hintsOff(): int64 { return self.wab_dllNameOff(WAB_DLL_N); }
+  fn wab_hintsOff(): int64 { return self.wab_dllNameOff(self.wab_dllN()); }
 
   // Versatz des Hint/Name-Eintrags der Funktion i. Jeder Eintrag ist
   // 2 Byte Hint + Name + Nullbyte, auf gerade Laenge gebracht (PE/COFF
@@ -1228,7 +1421,7 @@ pub type WinARM64Backend = class {
     return o;
   }
 
-  fn wab_rdataSize(): int64 { return self.wab_apiNameOff(WAB_API_N); }
+  fn wab_rdataSize(): int64 { return self.wab_apiNameOff(self.wab_apiN()); }
 
   // #2795: Die Probe zu der Falle darueber. rdataRVA ist ein Vielfaches von
   // WAB_SEC_ALIGN, die Ausrichtung haengt also allein an wab_iatOff().
@@ -1248,12 +1441,12 @@ pub type WinARM64Backend = class {
 
     // ---- IDT: je DLL ein Eintrag, dann ein Nulleintrag ----
     var d: int64 := 0;
-    while d < WAB_DLL_N {
+    while d < self.wab_dllN() {
       // Der erste Thunk-Platz dieser DLL: der Platz ihrer ersten Funktion.
       var ersterSlot: int64 := 0;
       var i: int64 := 0;
       var gefunden: int64 := 0;
-      while i < WAB_API_N {
+      while i < self.wab_apiN() {
         if gefunden == 0 && self.wab_apiDll(i) == d {
           ersterSlot := self.wab_apiSlotOff(i);
           gefunden := 1;
@@ -1280,9 +1473,9 @@ pub type WinARM64Backend = class {
     var durchgang: int64 := 0;
     while durchgang < 2 {
       d := 0;
-      while d < WAB_DLL_N {
+      while d < self.wab_dllN() {
         var i2: int64 := 0;
-        while i2 < WAB_API_N {
+        while i2 < self.wab_apiN() {
           if self.wab_apiDll(i2) == d {
             self.wab_oe64(rdataRVA + self.wab_apiNameOff(i2));
           }
@@ -1296,7 +1489,7 @@ pub type WinARM64Backend = class {
 
     // ---- DLL-Namen ----
     d := 0;
-    while d < WAB_DLL_N {
+    while d < self.wab_dllN() {
       var dn: pchar := self.wab_dllName(d);
       var dl: int64 := StrLen(dn);
       var k: int64 := 0;
@@ -1308,7 +1501,7 @@ pub type WinARM64Backend = class {
 
     // ---- Hint/Name je Funktion ----
     var i3: int64 := 0;
-    while i3 < WAB_API_N {
+    while i3 < self.wab_apiN() {
       self.wab_oe16(0);   // Hint
       var fn2: pchar := self.wab_apiName(i3);
       var fl: int64 := StrLen(fn2);
@@ -1430,6 +1623,7 @@ pub type WinARM64Backend = class {
     self.wab_layoutPruefen();   // #2795
     self.wab_bakeGlobals(dataRVA);
     self.wab_patchUserIat();   // #2795
+    self.wab_patchFfi();       // #2170
     var relocBytes:   int64 := self.wab_relocBlocks(0);
     var relocRawSize: int64 := self.wab_alignUp(relocBytes, WAB_FILE_ALIGN);
     var imageSize:    int64 := relocRVA + self.wab_alignUp(relocBytes, WAB_SEC_ALIGN);
@@ -1507,7 +1701,7 @@ pub type WinARM64Backend = class {
     self.wab_oe32(0); self.wab_oe32(0);                                   // [9] TLS
     self.wab_oe32(0); self.wab_oe32(0);                                   // [10] LoadConfig
     self.wab_oe32(0); self.wab_oe32(0);                                   // [11] BoundImport
-    self.wab_oe32(rdataRVA + self.wab_iatOff()); self.wab_oe32(WAB_THUNK_N * 8);   // [12] IAT
+    self.wab_oe32(rdataRVA + self.wab_iatOff()); self.wab_oe32(self.wab_thunkN() * 8);   // [12] IAT
     self.wab_oe32(0); self.wab_oe32(0);                                   // [13] DelayImport
     self.wab_oe32(0); self.wab_oe32(0);                                   // [14] CLR
     self.wab_oe32(0); self.wab_oe32(0);                                   // [15] Reserved
@@ -1659,6 +1853,15 @@ pub type WinARM64Backend = class {
     self.gCount      := 0;
     self.iatPatchBuf   := 0;
     self.iatPatchCount := 0;
+    self.uiBuf         := alloc(16 * 64);   // #2170
+    self.uiCount       := 0;
+    self.uiCap         := 64;
+    self.uiDllBuf      := alloc(8 * 16);
+    self.uiDllCount    := 0;
+    self.uiDllCap      := 16;
+    self.ffiPatchBuf   := alloc(16 * 64);   // #2170
+    self.ffiPatchCount := 0;
+    self.ffiPatchCap   := 64;
   }
 
   // #2795: Die Win32-Aufrufe im BENUTZERCODE (ADRP x9 + LDR x9 auf einen
@@ -1669,13 +1872,70 @@ pub type WinARM64Backend = class {
     self.iatPatchCount := count;
   }
 
+  // #2170: Die `extern fn`-Aufrufe. Zwei Dinge in EINEM Durchgang, weil sie
+  // zusammengehoeren: der Import wird angemeldet (und bekommt damit seinen
+  // Platz in der gemeinsamen Aufzaehlung) und die Aufrufstelle wird fuer das
+  // Nachtragen vermerkt. Angemeldet wird in der Reihenfolge von externBuf,
+  // nicht in der der Aufrufe -- derselbe Name kann mehrfach aufgerufen werden
+  // und darf nur EINEN Importplatz bekommen.
+  pub fn SetUserFfi(ffiBuf: int64, ffiCount: int64, extBuf: int64, extCount: int64, strBuf: int64) {
+    if extCount <= 0 { return; }
+    var abb: int64 := alloc(extCount * 8);     // externIdx -> apiIdx
+    var e: int64 := 0;
+    while e < extCount {
+      var rec: int64 := extBuf + e * 32;
+      var np: int64 := strBuf + peek64(rec + 0);
+      var nl: int64 := peek64(rec + 8);
+      var lp: int64 := strBuf + peek64(rec + 16);
+      var ll: int64 := peek64(rec + 24);
+      poke64(abb + e * 8, self.ImportAnmelden(np, nl, lp, ll));
+      e := e + 1;
+    }
+    var i: int64 := 0;
+    while i < ffiCount {
+      var fr: int64 := ffiBuf + i * 16;
+      var eidx: int64 := peek64(fr + 8);
+      if eidx < 0 || eidx >= extCount {
+        EPrintStrLn("interner fehler (#2170): extern-Index ausserhalb der Symboltabelle."c);
+        exit(1);
+      }
+      if self.ffiPatchCount >= self.ffiPatchCap {
+        var nc: int64 := self.ffiPatchCap * 2;
+        var nb: int64 := alloc(nc * 16);
+        var c: int64 := 0;
+        while c < self.ffiPatchCount * 16 { poke8(nb + c, peek8(self.ffiPatchBuf + c)); c := c + 1; }
+        self.ffiPatchBuf := nb;
+        self.ffiPatchCap := nc;
+      }
+      poke64(self.ffiPatchBuf + self.ffiPatchCount * 16,     peek64(fr + 0));
+      poke64(self.ffiPatchBuf + self.ffiPatchCount * 16 + 8, peek64(abb + eidx * 8));
+      self.ffiPatchCount := self.ffiPatchCount + 1;
+      i := i + 1;
+    }
+  }
+
+  fn wab_patchFfi() {
+    var i: int64 := 0;
+    while i < self.ffiPatchCount {
+      var rec: int64 := self.ffiPatchBuf + i * 16;
+      var at:  int64 := WAB_START_SIZE + peek64(rec + 0);
+      var idx: int64 := peek64(rec + 8);
+      if idx < WAB_API_N || idx >= self.wab_apiN() {
+        EPrintStrLn("interner fehler (#2170): FFI-Importplatz ausserhalb der Benutzereintraege."c);
+        exit(1);
+      }
+      self.wab_patchADRPLDR(at, self.wab_apiSlotOff(idx));
+      i := i + 1;
+    }
+  }
+
   fn wab_patchUserIat() {
     var i: int64 := 0;
     while i < self.iatPatchCount {
       var rec: int64 := self.iatPatchBuf + i * 16;
       var at:  int64 := WAB_START_SIZE + peek64(rec + 0);
       var idx: int64 := peek64(rec + 8);
-      if idx < 0 || idx >= WAB_API_N {
+      if idx < 0 || idx >= self.wab_apiN() {
         EPrintStrLn("interner fehler (#2795): API-Index ausserhalb der Importtabelle."c);
         exit(1);
       }
