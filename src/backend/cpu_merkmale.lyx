@@ -1,0 +1,240 @@
+// src/backend/cpu_merkmale.lyx
+//
+// #2868: EINE Tabelle fuer die CPU-Merkmalsachse von --target-cpu und @cpu().
+//
+// Warum eine eigene Einheit: die Namen werden an DREI Stellen gebraucht --
+// src/lyxc.lyx (Kommandozeile), src/parser.lyx (@cpu-Attribut) und den
+// Backends (Zusage pruefen). Drei Abschriften derselben Liste sind genau die
+// Lage, aus der in diesem Baum schon mehrfach stille Fehler entstanden sind:
+// eine Stelle wird nachgezogen, die andere nicht (#1799, #1803, #1806).
+//
+// Warum eine MASKE und keine Stufe: auf x86 sind die Namen aufsteigend
+// gedacht (avx2 kann alles, was sse4 kann), und cg_cpuHat vergleicht deshalb
+// mit >=. Auf AArch64 ist das FALSCH. Dort sind die Merkmale ein Satz
+// unabhaengiger Bits:
+//
+//   * FEAT_CRC32 ist ab Armv8.1 Pflicht, FEAT_AES ist OPTIONAL -- eine CPU
+//     kann CRC32 ohne AES haben. [SPEC: Arm ARM DDI 0487, A2.2]
+//   * FEAT_SVE und FEAT_DotProd sind voneinander unabhaengig.
+//   * FEAT_SHA512 setzt FEAT_SHA256 voraus, FEAT_SHA256 aber nicht FEAT_AES --
+//     die Teilordnung ist ein Graph, keine Linie.
+//
+// Eine Stufe fuer ARM waere damit derselbe Fehler wie die Praefixpruefung aus
+// #1823: eine Zusage, die AUCH Merkmale mitdeckt, die niemand verlangt hat und
+// die die CPU nicht hat. Dort wurde aus "darf sich beenden" ein PLEDGE_EXEC;
+// hier wuerde aus @cpu(+crc) ein emittiertes AESE -- und das faellt erst am
+// Geraet auf, mit SIGILL.
+//
+// Die Implikation wandert deshalb von der ABFRAGE in die AUFLOESUNG DES
+// NAMENS: wer avx512 zusagt, setzt auch avx2/sse4/baseline; wer +sve2 zusagt,
+// setzt auch +sve. Beides sind BENANNTE Regeln an einer Stelle (unten
+// CpuMerkmalImpliziert), kein Zahlenvergleich.
+
+unit src.backend.cpu_merkmale;
+
+// ── Bitnummern ──────────────────────────────────────────────────────────────
+//
+// 0..3 bleiben die x86-Stufen. Die Zahlen sind NICHT frei waehlbar: @cpu
+// liefert seit #2198 eine Maske mit Bit n = Stufe n (parser.lyx), und die
+// Erzeugnisse des Bestands haengen daran. Wer hier umnummeriert, aendert
+// stillschweigend jede @cpu-Auszeichnung im Baum.
+pub con CPUM_BASELINE:   int64 := 0;
+pub con CPUM_SSE4:       int64 := 1;
+pub con CPUM_AVX2:       int64 := 2;
+pub con CPUM_AVX512:     int64 := 3;
+
+// 8.. sind die AArch64-Merkmale. Ab 8 und nicht ab 4, damit in einem Dump
+// sofort sichtbar ist, welche Haelfte gemeint ist -- und damit spaetere
+// x86-Namen (#2862..#2866 bringen welche) nicht in die ARM-Haelfte wachsen.
+pub con CPUM_ARM_CRC:     int64 := 8;
+pub con CPUM_ARM_AES:     int64 := 9;
+pub con CPUM_ARM_PMULL:   int64 := 10;
+pub con CPUM_ARM_SHA2:    int64 := 11;
+pub con CPUM_ARM_SHA512:  int64 := 12;
+pub con CPUM_ARM_DOTPROD: int64 := 13;
+pub con CPUM_ARM_I8MM:    int64 := 14;
+pub con CPUM_ARM_BF16:    int64 := 15;
+pub con CPUM_ARM_FP16:    int64 := 16;
+pub con CPUM_ARM_RNG:     int64 := 17;
+pub con CPUM_ARM_SVE:     int64 := 18;
+pub con CPUM_ARM_SVE2:    int64 := 19;
+pub con CPUM_ARM_LSE:     int64 := 20;
+
+pub con CPUM_BIT_UNBEKANNT: int64 := 0 - 1;
+
+// Familien. Ein Name gehoert zu genau einer -- und ein Name der falschen
+// Familie muss LAUT scheitern (--target=arm64 --target-cpu=avx2), nicht still
+// als baseline durchgehen.
+pub con CPUM_FAM_X86: int64 := 1;
+pub con CPUM_FAM_ARM: int64 := 2;
+
+fn _nameGleich(np: pchar, nl: int64, lit: pchar, ll: int64): int64 {
+  if (nl != ll) { return 0; }
+  var i: int64 := 0;
+  while (i < nl) {
+    if (peek8((np as int64) + i) != peek8((lit as int64) + i)) { return 0; }
+    i := i + 1;
+  }
+  return 1;
+}
+
+// ── Name -> Bit ─────────────────────────────────────────────────────────────
+//
+// EXAKTE Namen, kein Praefix. `+sve` darf `+sve2` nicht mitdecken und
+// umgekehrt: die Implikation sve2 -> sve steht unten als benannte Regel, nicht
+// als Zeichenkettenvergleich. Eine Praefixpruefung traefe auch jeden Namen,
+// den es noch gar nicht gibt (#1823, #1826).
+//
+// ZWEI Eingaenge, EINE Tabelle: auf der Kommandozeile steht der ARM-Name mit
+// '+' (`--target-cpu=+crc`), im Quelltext sieht der Parser `@cpu(+crc)` als
+// zwei Token (TK_PLUS, dann der Bezeichner "crc"). Die Tabelle steht deshalb
+// in der KURZEN Form; die lange Form schneidet das '+' ab und fragt dieselbe
+// Funktion. Zwei Tabellen waeren die zweite Aufzaehlung, an der in diesem Baum
+// schon dreimal ein Fall gefehlt hat (#1787, #1806, #1812).
+pub fn CpuMerkmalBitAusArmKurz(np: pchar, nl: int64): int64 {
+  if (_nameGleich(np, nl, "crc"c, 3) != 0)     { return CPUM_ARM_CRC; }
+  if (_nameGleich(np, nl, "aes"c, 3) != 0)     { return CPUM_ARM_AES; }
+  if (_nameGleich(np, nl, "pmull"c, 5) != 0)   { return CPUM_ARM_PMULL; }
+  if (_nameGleich(np, nl, "sha2"c, 4) != 0)    { return CPUM_ARM_SHA2; }
+  if (_nameGleich(np, nl, "sha512"c, 6) != 0)  { return CPUM_ARM_SHA512; }
+  if (_nameGleich(np, nl, "dotprod"c, 7) != 0) { return CPUM_ARM_DOTPROD; }
+  if (_nameGleich(np, nl, "i8mm"c, 4) != 0)    { return CPUM_ARM_I8MM; }
+  if (_nameGleich(np, nl, "bf16"c, 4) != 0)    { return CPUM_ARM_BF16; }
+  if (_nameGleich(np, nl, "fp16"c, 4) != 0)    { return CPUM_ARM_FP16; }
+  if (_nameGleich(np, nl, "rng"c, 3) != 0)     { return CPUM_ARM_RNG; }
+  if (_nameGleich(np, nl, "sve"c, 3) != 0)     { return CPUM_ARM_SVE; }
+  if (_nameGleich(np, nl, "sve2"c, 4) != 0)    { return CPUM_ARM_SVE2; }
+  if (_nameGleich(np, nl, "lse"c, 3) != 0)     { return CPUM_ARM_LSE; }
+  return CPUM_BIT_UNBEKANNT;
+}
+
+pub fn CpuMerkmalBitAusName(np: pchar, nl: int64): int64 {
+  if (_nameGleich(np, nl, "baseline"c, 8) != 0) { return CPUM_BASELINE; }
+  if (_nameGleich(np, nl, "sse4"c, 4) != 0)     { return CPUM_SSE4; }
+  if (_nameGleich(np, nl, "avx2"c, 4) != 0)     { return CPUM_AVX2; }
+  if (_nameGleich(np, nl, "avx512"c, 6) != 0)   { return CPUM_AVX512; }
+  if (nl > 1) {
+    if (peek8(np as int64) == 43) {   // '+'
+      return CpuMerkmalBitAusArmKurz(((np as int64) + 1) as pchar, nl - 1);
+    }
+  }
+  return CPUM_BIT_UNBEKANNT;
+}
+
+// ── Sammelname ──────────────────────────────────────────────────────────────
+//
+// `+crypto` ist KEIN eigenes Bit, sondern ein Sammelname. Er steht getrennt,
+// weil er eine Maske liefert und kein Bit -- wer ihn als Bit fuehrte,
+// braeuchte danach eine Sonderregel bei jeder Abfrage.
+//
+// Umfang: AES, PMULL und SHA2. So benennt es die Toolchain-Tradition
+// (gcc -march=armv8-a+crypto) und so liest es sich am Erzeugnis. SHA512 ist
+// NICHT enthalten: es ist Armv8.2 und auf verbreiteten Kernen abwesend --
+// mitzudecken waere die zu weite Zusage aus #1823.
+pub fn CpuMerkmalSammelnameArmKurz(np: pchar, nl: int64): int64 {
+  if (_nameGleich(np, nl, "crypto"c, 6) != 0) {
+    return (1 << CPUM_ARM_AES) | (1 << CPUM_ARM_PMULL) | (1 << CPUM_ARM_SHA2);
+  }
+  return 0;
+}
+
+pub fn CpuMerkmalSammelname(np: pchar, nl: int64): int64 {
+  if (nl > 1) {
+    if (peek8(np as int64) == 43) {   // '+'
+      return CpuMerkmalSammelnameArmKurz(((np as int64) + 1) as pchar, nl - 1);
+    }
+  }
+  return 0;
+}
+
+// ── Implikation ─────────────────────────────────────────────────────────────
+//
+// Die Maske, die ein Name MITSETZT -- das eigene Bit eingeschlossen.
+//
+// x86: die Stufen sind eine Kette, avx512 deckt avx2/sse4/baseline mit. Genau
+// dieses Verhalten hatte cg_cpuHat bisher ueber `>=`; es wandert hierher,
+// damit die ABFRAGE fuer alle Architekturen dieselbe Bitpruefung ist.
+//
+// ARM: nur zwei Implikationen, und beide stehen so in der Architektur:
+//   * FEAT_SVE2 setzt FEAT_SVE voraus. [SPEC: Arm ARM DDI 0487, A2.2]
+//   * FEAT_SHA512 setzt FEAT_SHA256 voraus. [SPEC: ebenda]
+// Insbesondere impliziert +aes NICHT +pmull: HWCAP fuehrt beide Bits getrennt
+// (HWCAP_AES, HWCAP_PMULL), und wo die Architektur nichts zusagt, gilt die
+// sichere Antwort -- Merkmal abwesend.
+pub fn CpuMerkmalImpliziert(bit: int64): int64 {
+  var m: int64 := 1 << bit;
+  if (bit == CPUM_AVX512) { m := m | (1 << CPUM_AVX2); }
+  if (bit == CPUM_AVX512 || bit == CPUM_AVX2) { m := m | (1 << CPUM_SSE4); }
+  if (bit == CPUM_AVX512 || bit == CPUM_AVX2 || bit == CPUM_SSE4) { m := m | (1 << CPUM_BASELINE); }
+  if (bit == CPUM_ARM_SVE2)   { m := m | (1 << CPUM_ARM_SVE); }
+  if (bit == CPUM_ARM_SHA512) { m := m | (1 << CPUM_ARM_SHA2); }
+  return m;
+}
+
+// ── Familie eines Bits ──────────────────────────────────────────────────────
+pub fn CpuMerkmalFamilie(bit: int64): int64 {
+  if (bit >= CPUM_ARM_CRC) { return CPUM_FAM_ARM; }
+  if (bit >= CPUM_BASELINE && bit <= CPUM_AVX512) { return CPUM_FAM_X86; }
+  return 0;
+}
+
+// Die Maske aller Bits einer Familie. Gebraucht, um einen Namen der FALSCHEN
+// Familie zu erkennen, statt ihn still zu ignorieren.
+pub fn CpuMerkmalFamilienMaske(fam: int64): int64 {
+  if (fam == CPUM_FAM_X86) {
+    return (1 << CPUM_BASELINE) | (1 << CPUM_SSE4) | (1 << CPUM_AVX2) | (1 << CPUM_AVX512);
+  }
+  if (fam == CPUM_FAM_ARM) {
+    var m: int64 := 0;
+    var b: int64 := CPUM_ARM_CRC;
+    while (b <= CPUM_ARM_LSE) { m := m | (1 << b); b := b + 1; }
+    return m;
+  }
+  return 0;
+}
+
+// ── Bit -> Name ─────────────────────────────────────────────────────────────
+//
+// Die Meldung nennt den Namen so, wie er auf der Kommandozeile heisst. Das war
+// auf x86 richtig (cg_cpuVerlange) und bleibt es.
+pub fn CpuMerkmalName(bit: int64): pchar {
+  if (bit == CPUM_BASELINE)   { return "baseline"c; }
+  if (bit == CPUM_SSE4)       { return "sse4"c; }
+  if (bit == CPUM_AVX2)       { return "avx2"c; }
+  if (bit == CPUM_AVX512)     { return "avx512"c; }
+  if (bit == CPUM_ARM_CRC)    { return "+crc"c; }
+  if (bit == CPUM_ARM_AES)    { return "+aes"c; }
+  if (bit == CPUM_ARM_PMULL)  { return "+pmull"c; }
+  if (bit == CPUM_ARM_SHA2)   { return "+sha2"c; }
+  if (bit == CPUM_ARM_SHA512) { return "+sha512"c; }
+  if (bit == CPUM_ARM_DOTPROD){ return "+dotprod"c; }
+  if (bit == CPUM_ARM_I8MM)   { return "+i8mm"c; }
+  if (bit == CPUM_ARM_BF16)   { return "+bf16"c; }
+  if (bit == CPUM_ARM_FP16)   { return "+fp16"c; }
+  if (bit == CPUM_ARM_RNG)    { return "+rng"c; }
+  if (bit == CPUM_ARM_SVE)    { return "+sve"c; }
+  if (bit == CPUM_ARM_SVE2)   { return "+sve2"c; }
+  if (bit == CPUM_ARM_LSE)    { return "+lse"c; }
+  return "?"c;
+}
+
+// Alle Namen, fuer Hilfetext und Fehlermeldung -- eine Quelle, damit die
+// Meldung nicht hinter der Tabelle zurueckbleibt.
+pub fn CpuMerkmalListeX86(): pchar { return "baseline, sse4, avx2, avx512"c; }
+pub fn CpuMerkmalListeArm(): pchar {
+  return "+crc, +aes, +pmull, +sha2, +sha512, +dotprod, +i8mm, +bf16, +fp16, +rng, +sve, +sve2, +lse, +crypto"c;
+}
+
+// ── Zielfamilie ─────────────────────────────────────────────────────────────
+//
+// Welche Merkmalsfamilie gehoert zu einem Ziel (LYX_TC_*)? Die Zahlen stehen
+// in src/backend/ziel_modell.lyx; hier wird NICHT importiert, damit diese
+// Einheit von Parser und Backends gleichermassen benutzbar bleibt.
+//   1 x86_64, 5 macos-x86_64, 6 windows-x86_64, 13 android-x86_64, 14 lyxos,
+//   0 (noch nicht gesetzt) -> x86, weil der Default-Codegen x86 ist
+//   2 arm64, 7 macos-arm64, 8 windows-arm64, 12 android-arm64 -> ARM
+pub fn CpuMerkmalFamilieFuerZiel(ziel: int64): int64 {
+  if (ziel == 2 || ziel == 7 || ziel == 8 || ziel == 12) { return CPUM_FAM_ARM; }
+  if (ziel == 0 || ziel == 1 || ziel == 5 || ziel == 6 || ziel == 13 || ziel == 14) { return CPUM_FAM_X86; }
+  return 0;   // riscv, arm-cm, xtensa, wasm, stablehlo: keine Achse (noch nicht)
+}
