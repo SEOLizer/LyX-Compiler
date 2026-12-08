@@ -75,7 +75,20 @@ print(f"riscv: {len(r_lin)} IDs")
 # #2795, riscv nicht. PR #2803 hat riscv nachgezogen, die Ausnahme ist damit
 # erledigt -- ein Eintrag, der nicht mehr zutrifft, deckt die naechste Luecke
 # zu.
-erlaubt_nur_arm64 = set()   # noch keine
+# #2868..#2874: zehn IDs stehen absichtlich nur im arm64-Zweig, und der Grund
+# ist jeweils die ARCHITEKTUR, nicht ein offener Nachtrag:
+#   560/562/563  AES-Block ueber AESE/AESMC/AESD/AESIMC (FEAT_AES). Im
+#                RISC-V-Grundbestand gibt es nichts dergleichen; der Weg dorthin
+#                waere Zkn/Zknd, ein eigenes Issue.
+#   567          FMADD. Im A-Profil ist FP Pflicht, auf riscv ist F/D optional.
+#   589..592     CRC32B/X/CB/CX (FEAT_CRC32, ab Armv8.1 Pflicht). Auf riscv
+#                waere das Zbc/Zbkc.
+#   593/595      Mehrwortuebertrag ueber ADCS. RISC-V hat UEBERHAUPT KEIN
+#                Flagregister -- die Kette ist dort nicht nachbaubar, sie wird
+#                gerechnet (SLTU), und genau das tut std/i128.lyx schon.
+# Auf allen diesen Zielen bleibt der Aufruf der laute Panikzweig in ir_lower,
+# nicht ein stiller Ersatzwert.
+erlaubt_nur_arm64 = {560, 562, 563, 567, 589, 590, 591, 592, 593, 595}
 erlaubt_nur_riscv = set()   # noch keine
 
 fehlt_arm64 = sorted((r_lin - a_lin) - erlaubt_nur_riscv)

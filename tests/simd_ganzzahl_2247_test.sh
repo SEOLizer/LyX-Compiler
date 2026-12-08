@@ -61,9 +61,13 @@ fall() { # name erwartet [zusatzschalter]   (Quelle auf stdin)
   cat > "$TMP/$name.lyx"
   local z
   for z in $ZIELE; do
-    local opt="" q=""
-    [ "$z" = arm64 ] && { opt="--target=arm64"; q="$QEMU_ARM64"; }
-    if ! (cd "$ROOT" && timeout 200 "$LYXC" --std-path="$ROOT" $opt $extra "$TMP/$name.lyx" -o "$TMP/$name.$z" >"$TMP/$name.$z.log" 2>&1); then
+    local opt="" q="" zextra="$extra"
+    # #2868: --target-cpu kennt jetzt zwei Namensfamilien, und ein Name der
+    # falschen Architektur wird LAUT abgewiesen. Die x86-Zusagen (sse4/avx2)
+    # gehoeren deshalb nicht an den arm64-Lauf -- vorher gingen sie dort als
+    # wirkungslose Angabe durch.
+    [ "$z" = arm64 ] && { opt="--target=arm64"; q="$QEMU_ARM64"; zextra=""; }
+    if ! (cd "$ROOT" && timeout 200 "$LYXC" --std-path="$ROOT" $opt $zextra "$TMP/$name.lyx" -o "$TMP/$name.$z" >"$TMP/$name.$z.log" 2>&1); then
       no "$name $z" "uebersetzt nicht: $(grep -m1 -iE 'error|lyxc:' "$TMP/$name.$z.log")"; continue
     fi
     local got

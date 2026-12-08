@@ -18,11 +18,13 @@
 # Test ist eine Zeitaussage.
 cd "$(dirname "$0")/.." || exit 1
 LYXC="${LYXC:-./lyxc}"
+# #2048: Emulatorname EINMAL ueber den Helfer, nicht selbst gesucht
+. "$(dirname "$0")/lib/qemu.sh"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
 PASS=0; FAIL=0
 pr() { if [ "$1" = ok ]; then PASS=$((PASS+1)); echo "PASS $2"; else FAIL=$((FAIL+1)); echo "FAIL $2"; fi; }
 
-if ! command -v qemu-aarch64 >/dev/null 2>&1; then
+if [ -z "$QEMU_ARM64" ]; then
   echo "SKIP: qemu-aarch64 fehlt"; exit 0
 fi
 REPO=$(pwd)
@@ -53,7 +55,7 @@ LYX
 if ! "$LYXC" --std-path="$REPO" --target=arm64 "$T/hw.lyx" -o "$T/hw_a64" > "$T/l.log" 2>&1; then
   echo "FAIL: arm64-Uebersetzung scheitert: $(grep -m1 -i error "$T/l.log")"; exit 1
 fi
-lauf() { ( ulimit -v 4000000; timeout 60 qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu "$1" "$T/hw_a64" ) 2>/dev/null; }
+lauf() { ( ulimit -v 4000000; timeout 60 "$QEMU_ARM64" -L /usr/aarch64-linux-gnu -cpu "$1" "$T/hw_a64" ) 2>/dev/null; }
 wert() { printf '%s\n' "$2" | awk -v k="$1" '$1==k{print $2}'; }
 
 MAX=$(lauf max)
@@ -101,7 +103,7 @@ int main(void){ printf("HWCAP %lu\nHWCAP2 %lu\n",(unsigned long)getauxval(16),(u
 EOF
   if aarch64-linux-gnu-gcc -O2 -static -o "$T/hw_c" "$T/hw.c" > "$T/cc.log" 2>&1; then
     for c in max cortex-a53 cortex-a72; do
-      cc_out=$( ( ulimit -v 4000000; timeout 60 qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu $c "$T/hw_c" ) 2>/dev/null )
+      cc_out=$( ( ulimit -v 4000000; timeout 60 "$QEMU_ARM64" -L /usr/aarch64-linux-gnu -cpu $c "$T/hw_c" ) 2>/dev/null )
       lyx_out=$(lauf $c)
       c1=$(wert HWCAP "$cc_out");  c2=$(wert HWCAP2 "$cc_out")
       l1=$(wert HWCAP "$lyx_out"); l2=$(wert HWCAP2 "$lyx_out")

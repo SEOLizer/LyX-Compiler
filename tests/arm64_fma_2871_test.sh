@@ -16,6 +16,8 @@
 # Zahl in diesem Test ist eine Zeitaussage (env:aurum:cross_toolchains).
 cd "$(dirname "$0")/.." || exit 1
 LYXC="${LYXC:-./lyxc}"
+# #2048: Emulatorname EINMAL ueber den Helfer, nicht selbst gesucht
+. "$(dirname "$0")/lib/qemu.sh"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
 PASS=0; FAIL=0
 pr() { if [ "$1" = ok ]; then PASS=$((PASS+1)); echo "PASS $2"; else FAIL=$((FAIL+1)); echo "FAIL $2"; fi; }
@@ -23,7 +25,7 @@ pr() { if [ "$1" = ok ]; then PASS=$((PASS+1)); echo "PASS $2"; else FAIL=$((FAI
 REPO=$(pwd)
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 
-if ! command -v qemu-aarch64 >/dev/null 2>&1; then
+if [ -z "$QEMU_ARM64" ]; then
   echo "SKIP qemu-aarch64 fehlt"; echo "--- 0 PASS, 0 FAIL"; exit 0
 fi
 
@@ -69,7 +71,7 @@ if [ ! -x "$T/probe_arm" ]; then
   echo "--- $PASS PASS, $((FAIL+1)) FAIL"; exit 1
 fi
 
-out=$( ( ulimit -v 4000000; timeout 120 qemu-aarch64 -L /usr/aarch64-linux-gnu "$T/probe_arm" ) 2>/dev/null )
+out=$( ( ulimit -v 4000000; timeout 120 "$QEMU_ARM64" -L /usr/aarch64-linux-gnu "$T/probe_arm" ) 2>/dev/null )
 
 # 1) Bitgleichheit Hardware gegen Software, Fall fuer Fall.
 n=0
@@ -115,7 +117,7 @@ fi
 # 4) Der direkte Aufruf rechnet richtig: 3*7 + 11 = 32.
 "$LYXC" --std-path="$REPO" --target=arm64 "$T/direkt.lyx" -o "$T/d_arm" >> "$T/b1.log" 2>&1
 if [ -x "$T/d_arm" ]; then
-  d=$( ( ulimit -v 4000000; timeout 120 qemu-aarch64 -L /usr/aarch64-linux-gnu "$T/d_arm" ) 2>/dev/null )
+  d=$( ( ulimit -v 4000000; timeout 120 "$QEMU_ARM64" -L /usr/aarch64-linux-gnu "$T/d_arm" ) 2>/dev/null )
   case "$d" in
     *"ERGEBNIS 32"*) pr ok "direkter Aufruf: fma(3,7,11) = 32" ;;
     *) pr no "direkter Aufruf lieferte '$d', erwartet 32" ;;
@@ -130,8 +132,8 @@ fi
 "$LYXC" --std-path="$REPO" --target=riscv64 "$T/direkt.lyx" -o "$T/d_rv" >> "$T/b1.log" 2>&1
 if [ ! -x "$T/d_rv" ]; then
   pr no "riscv64 uebersetzt die Einheit nicht mehr -- der Panikzweig muss UEBERSETZEN, nur der Aufruf scheitern"
-elif command -v qemu-riscv64 >/dev/null 2>&1; then
-  ( ulimit -v 4000000; timeout 120 qemu-riscv64 -L /usr/riscv64-linux-gnu "$T/d_rv" ) > "$T/rv.out" 2>/dev/null
+elif [ -n "$QEMU_RISCV64" ]; then
+  ( ulimit -v 4000000; timeout 120 "$QEMU_RISCV64" -L /usr/riscv64-linux-gnu "$T/d_rv" ) > "$T/rv.out" 2>/dev/null
   rc=$?
   if [ "$rc" -ne 0 ] && ! grep -q "ERGEBNIS" "$T/rv.out"; then
     pr ok "riscv64: der Aufruf scheitert laut (rc $rc), kein Ergebnis"
@@ -139,7 +141,7 @@ elif command -v qemu-riscv64 >/dev/null 2>&1; then
     pr no "riscv64 lieferte rc $rc und '$(cat "$T/rv.out")' -- die Weiche ist zu weit offen"
   fi
 else
-  echo "SKIP riscv-Gegenprobe: qemu-riscv64 fehlt"
+  echo "SKIP riscv-Gegenprobe: "$QEMU_RISCV64" fehlt"
 fi
 
 # 6) windows-arm64 teilt den Rumpf (_builtinOhneOS). Wer nur den Linux-Zweig

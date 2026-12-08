@@ -17,11 +17,13 @@
 # Zeitaussage.
 cd "$(dirname "$0")/.." || exit 1
 LYXC="${LYXC:-./lyxc}"
+# #2048: Emulatorname EINMAL ueber den Helfer, nicht selbst gesucht
+. "$(dirname "$0")/lib/qemu.sh"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
 PASS=0; FAIL=0
 pr() { if [ "$1" = ok ]; then PASS=$((PASS+1)); echo "PASS $2"; else FAIL=$((FAIL+1)); echo "FAIL $2"; fi; }
 
-if ! command -v qemu-aarch64 >/dev/null 2>&1; then echo "SKIP: qemu-aarch64 fehlt"; exit 0; fi
+if [ -z "$QEMU_ARM64" ]; then echo "SKIP: qemu-aarch64 fehlt"; exit 0; fi
 REPO=$(pwd)
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 
@@ -109,7 +111,7 @@ LYX
 if ! "$LYXC" --std-path="$REPO" --target=arm64 --target-cpu=+aes "$T/aes.lyx" -o "$T/aes_a64" > "$T/l.log" 2>&1; then
   echo "FAIL: Uebersetzung mit +aes scheitert: $(grep -m1 -i error "$T/l.log")"; exit 1
 fi
-out=$( ( ulimit -v 4000000; timeout 120 qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu max "$T/aes_a64" ) 2>/dev/null )
+out=$( ( ulimit -v 4000000; timeout 120 "$QEMU_ARM64" -L /usr/aarch64-linux-gnu -cpu max "$T/aes_a64" ) 2>/dev/null )
 w() { printf '%s\n' "$out" | awk -v k="$1" '$1==k{print $2}'; }
 
 # FIPS 197 C.1 bzw. C.3 -- der WERT, nicht eine Invariante.
@@ -164,7 +166,7 @@ if command -v aarch64-linux-gnu-objdump >/dev/null 2>&1; then
       pr no "ohne Zusage stehen $treffer der vier Befehle drin -- SIGILL auf einer CPU ohne FEAT_AES"
     fi
     rc=0
-    ( ulimit -v 4000000; timeout 60 qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu max "$T/aes_nogate" ) > /dev/null 2>&1 || rc=$?
+    ( ulimit -v 4000000; timeout 60 "$QEMU_ARM64" -L /usr/aarch64-linux-gnu -cpu max "$T/aes_nogate" ) > /dev/null 2>&1 || rc=$?
     if [ "$rc" -ne 0 ]; then
       pr ok "ohne Zusage endet der Aufruf laut (rc $rc), nicht mit falschem Geheimtext"
     else
@@ -216,7 +218,7 @@ for zusage in mit ohne; do
   fi
   if [ ! -s "$T/w_$zusage" ]; then pr no "Weichenprogramm ($zusage Zusage) uebersetzt nicht"; continue; fi
   wrc=0
-  wout=$( ( ulimit -v 4000000; timeout 60 qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu max "$T/w_$zusage" ) 2>/dev/null ) || wrc=$?
+  wout=$( ( ulimit -v 4000000; timeout 60 "$QEMU_ARM64" -L /usr/aarch64-linux-gnu -cpu max "$T/w_$zusage" ) 2>/dev/null ) || wrc=$?
   wv=$(printf '%s\n' "$wout" | awk '$1=="W"{print $2}')
   wh=$(printf '%s\n' "$wout" | awk '$1=="W"{print $4}')
   if [ "$wrc" = "0" ] && [ "$wv" = "69c4e0d86a7b0430d8cdb78070b4c55a" ]; then

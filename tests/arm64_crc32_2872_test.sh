@@ -24,11 +24,13 @@
 # Zeitaussage.
 cd "$(dirname "$0")/.." || exit 1
 LYXC="${LYXC:-./lyxc}"
+# #2048: Emulatorname EINMAL ueber den Helfer, nicht selbst gesucht
+. "$(dirname "$0")/lib/qemu.sh"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
 PASS=0; FAIL=0
 pr() { if [ "$1" = ok ]; then PASS=$((PASS+1)); echo "PASS $2"; else FAIL=$((FAIL+1)); echo "FAIL $2"; fi; }
 
-if ! command -v qemu-aarch64 >/dev/null 2>&1; then echo "SKIP: qemu-aarch64 fehlt"; exit 0; fi
+if [ -z "$QEMU_ARM64" ]; then echo "SKIP: qemu-aarch64 fehlt"; exit 0; fi
 REPO=$(pwd)
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 
@@ -116,7 +118,7 @@ fi
 if [ -s "$T/crc_nogate" ]; then pr no "ohne Zusage entstand trotzdem ein Erzeugnis"; else pr ok "ohne Zusage entsteht kein Erzeugnis"; fi
 
 # ── Werte ───────────────────────────────────────────────────────────────────
-out=$( ( ulimit -v 4000000; timeout 60 qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu max "$T/crc_a64" ) 2>/dev/null )
+out=$( ( ulimit -v 4000000; timeout 60 "$QEMU_ARM64" -L /usr/aarch64-linux-gnu -cpu max "$T/crc_a64" ) 2>/dev/null )
 pz=$(printf '%s\n' "$out" | awk '$1=="PRUEF"{print $2, $3}')
 # 0xCBF43926 = 3421780262 (802.3), 0xE3069283 = 3808858755 (CRC-32C).
 # Beide nebeneinander, damit kein Test "einen davon" bestaetigt.
@@ -142,7 +144,7 @@ fi
 # ── Gegenrichtung: CPU ohne FEAT_CRC32 ──────────────────────────────────────
 # qemu trennt das ueber -cpu cortex-a53 nicht (HWCAP_CRC32 ist dort gesetzt),
 # der Rueckfallnachweis ist deshalb die Erkennung selbst, nicht die Ausfuehrung.
-a53=$( ( ulimit -v 4000000; timeout 60 qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu cortex-a53 "$T/crc_a64" ) 2>/dev/null | awk '$1=="PRUEF"{print $2, $3}')
+a53=$( ( ulimit -v 4000000; timeout 60 "$QEMU_ARM64" -L /usr/aarch64-linux-gnu -cpu cortex-a53 "$T/crc_a64" ) 2>/dev/null | awk '$1=="PRUEF"{print $2, $3}')
 if [ "$a53" = "3421780262 3808858755" ]; then
   pr ok "cortex-a53 rechnet dieselben Werte (FEAT_CRC32 ist ab Armv8.1 Pflicht)"
 else

@@ -17,6 +17,8 @@
 # Bitgleichheit des x86-Bestands.
 cd "$(dirname "$0")/.." || exit 1
 LYXC="${LYXC:-./lyxc}"
+# #2048: Emulatorname EINMAL ueber den Helfer, nicht selbst gesucht
+. "$(dirname "$0")/lib/qemu.sh"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
 PASS=0; FAIL=0
 pr() { if [ "$1" = ok ]; then PASS=$((PASS+1)); echo "PASS $2"; else FAIL=$((FAIL+1)); echo "FAIL $2"; fi; }
