@@ -18,6 +18,17 @@ LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"
 . "$(dirname "$0")/lib/qemu.sh"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+# #2814 -- Lastwache. Dieser Test urteilt auf `faktor = g * 10 / k`, also auf
+# das Verhaeltnis zweier gemessener Laufzeiten, und das kippt unter Fremdlast,
+# weil beide Wege langsamer werden, aber nicht um denselben Faktor. Er lief bis
+# 1.2.61A im `test`-Ziel neben hunderten anderen Tests mit.
+_lw="$(dirname "$0")/lib/lastwache.sh"; [ -f "$_lw" ] || _lw="$(dirname "$0")/../lib/lastwache.sh"; . "$_lw"
+if ! lastwache_ruhig; then
+  echo "SKIP: $LASTWACHE_GRUND"
+  echo "=== PASS=0 FAIL=0"
+  exit 0
+fi
+lastwache_bericht
 PASS=0; FAIL=0
 ok()  { echo "PASS $1"; PASS=$((PASS+1)); }
 nok() { echo "FAIL $1"; FAIL=$((FAIL+1)); }

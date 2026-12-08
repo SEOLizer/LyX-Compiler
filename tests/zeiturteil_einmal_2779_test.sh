@@ -93,6 +93,55 @@ else
   ok "tests/liste-seriell.txt traegt keinen Eintrag mehr mit Grund 'zeiturteil'"
 fi
 
+# ── 5) Die GEGENRICHTUNG (#2814)
+#
+# Die Pruefungen 1 bis 4 sehen nur in eine Richtung: kein Eintrag der Messliste
+# darf zusaetzlich in einer Laeuferliste stehen. Was sie NICHT sehen, ist ein
+# Test, der auf Zeit urteilt und in KEINER Messliste steht -- genau so fuhr
+# crypto_rsa_crt_test.sh weiter im `test`-Ziel neben 676 anderen Tests (#2814).
+# Ein Waechter ueber einer Zuordnung braucht beide Richtungen.
+#
+# Erkannt wird die VERHAELTNIS-Form, und das ist eine gemessene Entscheidung,
+# keine Vorsicht: ein Verhaeltnis zweier Laufzeiten kippt unter Fremdlast, weil
+# beide Wege langsamer werden, aber nicht um denselben Faktor (crypto_rsa_crt:
+# 1,7 unter Vollsuite gegen 3,5 einzeln, bei bytegleichen Binaries). Eine
+# UNTERGRENZE kippt dagegen nicht -- Last macht laenger, nicht kuerzer.
+#
+# Was diese Pruefung bewusst NICHT meldet, damit sie keine Lärmquelle wird:
+#   * Untergrenzen ("mindestens 250 ms geschlafen") -- riscv_nanosleep_2796.
+#   * weite Fenster mit Obergrenze (200..3000 ms) -- tcp_timeout_2294. Die
+#     Spanne ist gross genug, dass Last sie nicht sprengt; wird sie je enger,
+#     gehoert der Test in die Messliste.
+#   * Tests, die bloss die Zeichenfolge "ms" tragen. Ein erster Versuch ohne
+#     Dauer-Idiom klagte shani_lyxos_2438 an, weil dort msg1/msg2 steht.
+# Gelesen wird nur CODE, nicht Kommentar: der erste Versuch klagte sechs Tests
+# an, darunter diese Datei selbst -- weil das Wort "Faktor" in ihrer eigenen
+# Begruendung steht. Kommentarzeilen werden darum vorher entfernt, und der
+# Waechter laesst sich selbst aus.
+selbst="tests/$(basename "$0")"
+verd=""
+while read -r t _; do
+  case "$t" in \#*|"") continue;; esac
+  [ -f "$t" ] || continue
+  [ "$t" = "$selbst" ] && continue
+  code="$(sed -e 's/#.*$//' "$t")"
+  # (a) wird ueberhaupt eine Dauer genommen?
+  echo "$code" | grep -qE 'date \+%s%N|\$SECONDS|/usr/bin/time' || continue
+  # (b) und wird daraus im URTEIL ein Verhaeltnis gebildet? Entweder eine
+  #     Division zweier Zeitgroessen, oder eine Schwelle auf einer Groesse,
+  #     die "faktor" heisst.
+  if echo "$code" | grep -qE '\$\(\([^)]*(ms|t_|dauer|zeit)[a-zA-Z_]* *\/ ' \
+     || echo "$code" | grep -qiE '\$\{?faktor\}?" *-(lt|gt|le|ge)'; then
+    stem="${t#tests/}"
+    grep -qE "^$stem([[:space:]]|$)" "$MESS" || verd="$verd $t"
+  fi
+done < <(cat tests/liste-parallel.txt tests/liste-seriell.txt)
+if [ -n "$verd" ]; then
+  bad "urteilt auf ein Laufzeit-VERHAELTNIS, steht aber nicht in $MESS:$verd"
+else
+  ok "kein Verhaeltnis-Zeiturteil mehr in den Laeuferlisten"
+fi
+
 echo "--- $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ] || exit 1
 echo "OK: jedes Zeiturteil faellt an genau einer Stelle (#2779)"
