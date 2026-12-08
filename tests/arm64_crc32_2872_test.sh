@@ -154,10 +154,22 @@ fi
 # ── x86: der Name scheitert LAUT, statt still etwas anderes zu rechnen ──────
 # Eine falsch gerechnete Pruefsumme faellt nicht beim Rechnen auf, sondern wenn
 # ein fremdes Programm die Datei liest.
+# Auf x86 UEBERSETZT die Unit (sonst waere sie nicht importierbar, #1272), aber
+# der Aufruf endet LAUT: Meldung nach stderr und rc 1, wie der Panikzweig in
+# ir_lower auf riscv/arm-cm/xtensa. Keine ausgerechnete Ersatzfassung -- eine
+# still falsch gerechnete Pruefsumme faellt erst auf, wenn ein fremdes Programm
+# die Datei liest.
 if "$LYXC" --std-path="$REPO" "$T/crc.lyx" -o "$T/crc_x86" > "$T/l3.log" 2>&1; then
-  pr no "x86-64 uebersetzte die arm64-Unit -- welcher Befehl rechnet dort?"
+  pr ok "x86-64 uebersetzt die Unit (importierbar, #1272)"
+  xrc=0
+  xout=$( ( ulimit -v 2000000; timeout 60 "$T/crc_x86" ) 2>&1 ) || xrc=$?
+  if [ "$xrc" -ne 0 ] && printf '%s' "$xout" | grep -q "nur auf AArch64"; then
+    pr ok "x86-64: der Aufruf bricht laut ab (rc $xrc, Meldung nennt die Ursache)"
+  else
+    pr no "x86-64: rc $xrc, Ausgabe '$(printf '%s' "$xout" | head -1)' -- womit wurde dort gerechnet?"
+  fi
 else
-  pr ok "x86-64 weist die Builtins laut ab (802.3 gibt es dort nicht, #2866)"
+  pr no "x86-64 uebersetzt die Unit nicht: $(grep -m1 -i error "$T/l3.log")"
 fi
 
 echo "--- $PASS PASS, $FAIL FAIL"
