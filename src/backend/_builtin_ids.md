@@ -628,6 +628,8 @@ arbeiten auf 16-Byte-Bloecken im Speicher, weil Lyx keinen 128-Bit-Werttyp hat.
 | 584 | Linux-Syscall recvmsg (Nr. 212) | `sys_recvmsg(fd, msg, flags)` | wie 575 | #2686 |
 | 585 | Linux-Syscall umask (Nr. 166 generisch, 95 auf x86-64) | `sys_umask(maske)`, `Umask()` in std.process_ext | x86-64 (codegen_x86, 95), arm64/riscv (166 ueber linux_syscalls); auf lyxos nicht vorhanden | #2681; die Rueckgabe ist die VORHERIGE Maske, der Aufruf kann nicht fehlschlagen |
 | 586 | Linux-Syscall write (Nr. 64) | `PrintChar` | arm64/riscv ueber linux_syscalls | #2687; `write(1, &byte, 1)` statt einer neuen allgemeinen ID — der allgemeine Bereich ist ausgeschoepft. Das Byte liegt maskiert in einem Local, Adresse ueber IRO_LOAD_LOCAL_ADDR; setzt little-endian voraus (AArch64/RISC-V unter Linux) |
+| 587 | #2669 gesaettigte Byteaddition, 16 Bahnen | `v_add_u8s(a, b, ziel)` | x86 ueber den AST-Weg (codegen_x86, `paddusb`), lyxos ueber emit_lyxos mit denselben Bytes; arm64/riscv/arm-cm/xtensa sehen die ID NIE, weil ir_lower sie dort in peek8/poke8 + ADD/SUB/AND/SAR entfaltet | #2669 |
+| 588 | #2669 gesaettigte Bytesubtraktion, 16 Bahnen | `v_sub_u8s(a, b, ziel)` | wie 587, Mnemonic `psubusb` | #2669 |
 
 **Vier und nicht acht.** AESENC hat auf dieser Familie Latenz vier bei Durchsatz
 eins; vier unabhaengige Bloecke fuellen die Pipeline. Acht brauchen vier weitere
