@@ -630,6 +630,10 @@ arbeiten auf 16-Byte-Bloecken im Speicher, weil Lyx keinen 128-Bit-Werttyp hat.
 | 586 | Linux-Syscall write (Nr. 64) | `PrintChar` | arm64/riscv ueber linux_syscalls | #2687; `write(1, &byte, 1)` statt einer neuen allgemeinen ID — der allgemeine Bereich ist ausgeschoepft. Das Byte liegt maskiert in einem Local, Adresse ueber IRO_LOAD_LOCAL_ADDR; setzt little-endian voraus (AArch64/RISC-V unter Linux) |
 | 587 | #2669 gesaettigte Byteaddition, 16 Bahnen | `v_add_u8s(a, b, ziel)` | x86 ueber den AST-Weg (codegen_x86, `paddusb`), lyxos ueber emit_lyxos mit denselben Bytes; arm64/riscv/arm-cm/xtensa sehen die ID NIE, weil ir_lower sie dort in peek8/poke8 + ADD/SUB/AND/SAR entfaltet | #2669 |
 | 588 | #2669 gesaettigte Bytesubtraktion, 16 Bahnen | `v_sub_u8s(a, b, ziel)` | wie 587, Mnemonic `psubusb` | #2669 |
+| 589 | CRC32-Schritt ueber ein Byte, Polynom 0x04C11DB7 (IEEE 802.3) | `crc32b(rest, byte)` | NUR arm64/macos-arm64/windows-arm64/android-arm64 (`crc32b w0,w0,w1`); jedes andere Ziel: lauter IRO_PANIC in ir_lower | #2872; Gate `+crc` (#2868). EIN SCHRITT, nicht CRC ueber einen Puffer -- Vorbelegung/Endkomplement stehen in std/cpu/crc32_arm.lyx |
+| 590 | CRC32-Schritt ueber acht Byte, Polynom 0x04C11DB7 | `crc32x(rest, wort)` | wie 589 (`crc32x w0,w0,x1`) | #2872; setzt little-endian voraus, wie 586 |
+| 591 | CRC32-Schritt ueber ein Byte, Polynom 0x1EDC6F41 (Castagnoli) | `crc32cb(rest, byte)` | wie 589 (`crc32cb w0,w0,w1`) | #2872; auf x86 rechnet der SSE4.2-Befehl NUR diese Variante -- dort offen als #2866 |
+| 592 | CRC32-Schritt ueber acht Byte, Polynom 0x1EDC6F41 | `crc32cx(rest, wort)` | wie 589 (`crc32cx w0,w0,x1`) | #2872 |
 
 **Vier und nicht acht.** AESENC hat auf dieser Familie Latenz vier bei Durchsatz
 eins; vier unabhaengige Bloecke fuellen die Pipeline. Acht brauchen vier weitere
