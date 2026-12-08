@@ -597,7 +597,7 @@ arbeiten auf 16-Byte-Bloecken im Speicher, weil Lyx keinen 128-Bit-Werttyp hat.
 | 564 | GHASH ueber ganze Bloecke (`PCLMULQDQ`-Kette) | `ghash_blocks(z, h, data, blocks)` | wie 560 | #2390 |
 | 565 | Hardware-Zufall aus dem Rauschgenerator (`RDRAND`) | `rdrand64()` | wie 560 | #2390 |
 | 566 | Hardware-Saat (`RDSEED`) | `rdseed64()` | wie 560 | #2390 |
-| 567 | verschmolzene Multiplikation und Addition (`VFMADD213SD`) | `fma(a, b, c)` | x86-Familie; lyxos ueber die ID (`emit_lyxos` 2500) | #2403 |
+| 567 | verschmolzene Multiplikation und Addition (`VFMADD213SD`, auf AArch64 `FMADD`) | `fma(a, b, c)` | x86-Familie; lyxos ueber die ID (`emit_lyxos` 2500); **arm64/macos-arm64/windows-arm64/android-arm64 seit #2871** (`FMADD Dd,Dn,Dm,Da` rechnet `Da + Dn*Dm` -- der Addend ist der VIERTE Operand, anders als bei `VFMADD213SD`). riscv/arm-cm/xtensa bleiben beim lauten PANIC: dort gibt es den Befehl nicht | #2403, #2871 |
 
 | 568 | ganze SHA-256-Kompression (`SHA256RNDS2`/`MSG1`/`MSG2`) | `sha256_compress(state, data, blocks)` | #2391; ELF-x86 (0/1/5/6/13) **und lyxos (14) seit #2438**. Beide Backends rendern die Folge aus `src/backend/sha_ni.lyx` — eine Beschreibung, zwei Emitter; der Nachweis ist Byte-Gleichheit der Erzeugnisse. Zielabhaengig ist nur die Adresse der K-Tabelle (x86 Datensegment, lyxos hinter einem Sprung im Codestrom, RIP-relativ). arm64/riscv/arm-cm bleiben bei `IRO_PANIC`: die Befehle gibt es dort nicht, und `cpu_id` liefert 0 |
 
