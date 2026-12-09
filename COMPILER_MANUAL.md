@@ -797,6 +797,7 @@ compiler/
 - **ebnf.md**: Lyx Grammar (v0.2.0+)
 - **CLAUDE.md**: Compiler development guide (Arbeitsregeln, Nachweis vor dem PR)
 - **README.md**: Selbstbau und Fixpunkt (`make bootstrap`, `make singularity`)
+- **BOOTSTRAP.md**: Herkunft des Seeds und die Bootstrap-Kette
 
 <!-- #2957: Hier standen `AGENTS.md` und `selfhosted.md`. Beide Dateien gibt es
      nicht und gab es in diesem Baum nie; von zwei geprueften Verweisen waren
