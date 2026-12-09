@@ -8,6 +8,15 @@
 
 unit std.db.postgres;
 
+// #2978: std.db.postgres loest KEINE Namen auf. `host` muss eine literale
+// IPv4-Adresse sein ("127.0.0.1"); ein Hostname ("localhost", "db.intern")
+// ergibt den Rueckgabewert 0 von PGConnect -- und zwar sofort, nicht nach
+// unbegrenztem Warten wie bis 1.2.62C. std.db.mysql und std.db.redis loesen
+// ueber GetHostByName auf; hier steht dem die Doppeldeklaration von
+// HashSHA256Bytes in std.hash und std.crypto.sha256 im Weg (#3005: std.net.dns
+// zieht std.net.tls und damit sha256 herein, std.hash braucht diese Unit
+// fuer SCRAM-SHA-256). Siehe pgParseIPv4Strikt.
+
 import std.alloc;
 import std.string;
 import std.crypto.md5;
@@ -244,6 +253,48 @@ fn pgSkipIPv4Part(host: pchar, off: int64): int64 {
 }
 
 // Öffnet TCP-Socket zu host:port, gibt fd zurück oder -1 bei Fehler
+// #2978: Strenge Zerlegung einer literalen IPv4-Adresse.
+// Rueckgabe: die Adresse als 32-Bit-Wert (Byte 0 oben), oder -1, wenn die
+// Zeichenkette keine vier Zahlen 0..255 mit genau drei Punkten ist. Damit
+// ist "keine Adresse" von der gueltigen Eingabe "0.0.0.0" unterscheidbar --
+// genau das konnte pgParseIPv4Byte nicht, und darum verband PGConnect sich
+// bei einem Hostnamen gegen 0.0.0.0 und hing dort.
+//
+// std.db.mysql und std.db.redis loesen stattdessen ueber GetHostByName auf.
+// Hier geht das nicht: std.net.dns zieht std.net.tls und damit
+// std.crypto.sha256 herein, dessen HashSHA256Bytes mit dem gleichnamigen
+// aus std.hash kollidiert, das diese Unit fuer SCRAM-SHA-256 braucht
+// (sema: "mehrdeutiges Symbol 'HashSHA256Bytes'"). Die Doppeldeklaration
+// ist als #3005 geführt; danach gehoert auch hier GetHostByName hin.
+fn pgParseIPv4Strikt(host: pchar): int64 {
+  var teil: int64 := 0;      // Wert des laufenden Teils
+  var ziffern: int64 := 0;   // Ziffern im laufenden Teil
+  var teile: int64 := 0;     // fertige Teile
+  var erg: int64 := 0;
+  var i: int64 := 0;
+  while (true) {
+    var c: int64 := peek8(host as int64 + i) & 0xFF;
+    if (c == 0 || c == 46) {              // Ende oder '.'
+      if (ziffern == 0 || ziffern > 3) { return 0 - 1; }
+      if (teil > 255) { return 0 - 1; }
+      erg := (erg << 8) | teil;
+      teile += 1;
+      teil := 0;
+      ziffern := 0;
+      if (c == 0) { break; }
+      if (teile >= 4) { return 0 - 1; }   // mehr als drei Punkte
+    } else if (c >= 48 && c <= 57) {
+      teil := teil * 10 + (c - 48);
+      ziffern += 1;
+    } else {
+      return 0 - 1;                        // Buchstabe, '-', ':' ...
+    }
+    i += 1;
+  }
+  if (teile != 4) { return 0 - 1; }
+  return erg;
+}
+
 pub fn pgTCPConnect(host: pchar, port: int64): int64 {
   var fd: int64 := sys_socket(2, 1, 0);
   if (fd < 0) { return -1; }
@@ -254,19 +305,21 @@ pub fn pgTCPConnect(host: pchar, port: int64): int64 {
   // Port big-endian
   poke8(addr + 2, (port >> 8) & 0xFF);
   poke8(addr + 3, port & 0xFF);
-  // IPv4-Adresse
-  var o0: int64 := 0;
-  var b0: int64 := pgParseIPv4Byte(host, o0);
-  var o1: int64 := pgSkipIPv4Part(host, o0);
-  var b1: int64 := pgParseIPv4Byte(host, o1);
-  var o2: int64 := pgSkipIPv4Part(host, o1);
-  var b2: int64 := pgParseIPv4Byte(host, o2);
-  var o3: int64 := pgSkipIPv4Part(host, o2);
-  var b3: int64 := pgParseIPv4Byte(host, o3);
-  poke8(addr + 4, b0);
-  poke8(addr + 5, b1);
-  poke8(addr + 6, b2);
-  poke8(addr + 7, b3);
+  // #2978: Die Zerlegung muss ihren MISSERFOLG melden koennen. Vorher gab
+  // pgParseIPv4Byte fuer "localhost" einfach 0 -- von der gueltigen Eingabe
+  // "0.0.0.0" nicht unterscheidbar -- und sys_connect wartete auf 0.0.0.0
+  // unbegrenzt: kein Rueckgabewert, keine Meldung, kein Abbruch. Gemessen
+  // beendete erst `timeout 25` das Programm.
+  var ipv4: int64 := pgParseIPv4Strikt(host);
+  if (ipv4 < 0) {
+    free(addr, 16);
+    sys_close(fd);
+    return 0 - 2;        // -2: Hostname, keine literale IPv4-Adresse
+  }
+  poke8(addr + 4, (ipv4 >> 24) & 0xFF);
+  poke8(addr + 5, (ipv4 >> 16) & 0xFF);
+  poke8(addr + 6, (ipv4 >> 8) & 0xFF);
+  poke8(addr + 7, ipv4 & 0xFF);
   var k: int64 := 0;
   while (k < 8) { poke8(addr + 8 + k, 0); k := k + 1; }
 
@@ -1211,7 +1264,14 @@ pub fn PGConnect(host: pchar, port: int64, user: pchar, password: pchar, databas
 
   var fd: int64 := pgTCPConnect(host, port);
   if (fd < 0) {
-    // TCP-Fehler: conn freigeben, 0 zurückgeben (laut Spec)
+    // #2978: Wichtig ist, dass dieser Aufruf ZURUECKKOMMT. Vorher ergab ein
+    // Hostname die Adresse 0.0.0.0, und sys_connect wartete darauf
+    // unbegrenzt -- kein Rueckgabewert, keine Meldung, kein Abbruch.
+    //
+    // Der Grund (fd == -2: Hostname statt literaler Adresse) laesst sich
+    // hier nicht weitergeben: die Schnittstelle gibt im Fehlerfall 0
+    // zurueck, und ohne conn-Zeiger ist PGError nicht aufrufbar. Er steht
+    // darum im Kopfkommentar der Unit und in der Doku.
     PGClose(conn);
     return 0;
   }
