@@ -13,12 +13,24 @@ import std.lyxvision.drivers;
 // TCluster - Basisklasse für RadioButtons und Checkboxes
 // ============================================================================
 
+// #2860: Die beiden Betriebsarten. Vorher gab es sie nicht: valueMask und sel
+// lagen nebeneinander, ohne dass eine Stelle entschied, ob genau einer oder
+// beliebig viele Knoepfe gesetzt sein duerfen.
+pub con cbRadio: int64 := 0;   // genau einer (Radiogruppe)
+pub con cbCheck: int64 := 1;   // beliebig viele (Mehrfachauswahl)
+
 pub type TCluster = class extends TView {
   // Erweiterte Felder fuer Cluster-Funktionalitaet
   buttons: int64;         // Anzahl Buttons
   sel: int64;            // Aktuell ausgewaehlter Index
   enableMask: int64;     // Bitmaske fuer enabled/disabled
   valueMask: int64;       // Bitmaske fuer Werte
+  // #2860: Beschriftungen und Betriebsart. Beides fehlte -- ClusterDraw malte
+  // nur eine gefuellte Flaeche, der Cluster war also auch gezeichnet unsichtbar,
+  // und kein Beispiel und kein Test fuehrte ihn (genau der Befund von #2860).
+  clusterMode: int64;     // cbRadio oder cbCheck
+  labelsPtr: int64;       // mmap-Flaeche, labelsCap * 8 Byte (pchar-Zeiger)
+  labelsCap: int64;
   
   // Konstruktor
   fn Init(cx: int64, cy: int64, cw: int64, ch: int64, numButtons: int64) {
@@ -43,8 +55,16 @@ pub type TCluster = class extends TView {
     // TCluster spezifisch
     self.buttons := numButtons;
     self.sel := 0;
-    self.enableMask := 0;
+    // #2860: ALLE Knoepfe freigegeben. Hier stand 0 -- damit war
+    // ClusterIsButtonEnabled fuer jeden Index falsch und ClusterPressButton
+    // tat nie etwas: eine Radiogruppe, die sich grundsaetzlich nicht bedienen
+    // liess, und zwar ohne Meldung. Wer einen Knopf sperren will, ruft
+    // ClusterDisableButton.
+    self.enableMask := -1;
     self.valueMask := 0;
+    self.clusterMode := cbRadio;
+    self.labelsPtr := 0;
+    self.labelsCap := 0;
   }
 
   // #2716: Auf- und Abwaerts waehlen, Leertaste bestaetigt die Auswahl.
@@ -68,6 +88,23 @@ pub type TCluster = class extends TView {
     return cmValid;
   }
 
+
+  // #2860: Klick waehlt den getroffenen Knopf. Es gab kein HandleMouse auf
+  // TCluster -- eine Radiogruppe war nur mit der Tastatur bedienbar, und das
+  // fiel nicht auf, weil kein Beispiel und kein Test den Cluster fuehrte.
+  //
+  // Die Knoepfe stehen untereinander, einer je Zeile, so wie ClusterDraw sie
+  // zeichnet: Knopf i auf originY + i.
+  override fn HandleMouse(what: int64, btn: int64, mx: int64, my: int64): int64 {
+    if (what != evMouseDown) { return cmValid; }
+    var i: int64 := my - self.originY;
+    if (i < 0 || i >= self.buttons) { return cmValid; }
+    // Ein gesperrter Knopf wird NICHT ausgewaehlt -- und die Sperre gilt fuer
+    // Maus und Taste gleich (ClusterPressButton prueft sie).
+    if (!ClusterIsButtonEnabled(self, i)) { return cmValid; }
+    ClusterPressButton(self, i);
+    return cmBehandelt;
+  }
 
   // #2716: TCluster hatte kein Draw-Override, GroupDraw rief also die leere
   // Standardfassung aus TView -- ein TCluster in einer Gruppe wurde nie
@@ -159,30 +196,161 @@ pub fn ClusterIsButtonEnabled(c: TCluster, index: int64): bool {
   return (cem6 & shiftVal6) != 0;
 }
 
+// #2860: Platz fuer mindestens `n` Beschriftungen. Dieselbe Bauart wie in
+// listview.lyx und menu.lyx -- eine wachsende Flaeche, keine stille Grenze.
+con CL_PROT_READ:     int64 := 1;
+con CL_PROT_WRITE:    int64 := 2;
+con CL_MAP_PRIVATE:   int64 := 2;
+con CL_MAP_ANONYMOUS: int64 := 32;
+con CL_START_CAP:     int64 := 8;
+
+fn ClusterEnsureCap(c: TCluster, n: int64): int64 {
+  if (n <= c.labelsCap) {
+    return 0;
+  }
+  var neu: int64 := c.labelsCap;
+  if (neu == 0) {
+    neu := CL_START_CAP;
+  }
+  while (neu < n) {
+    neu := neu * 2;
+  }
+  var prot: int64 := CL_PROT_READ + CL_PROT_WRITE;
+  var flags: int64 := CL_MAP_PRIVATE + CL_MAP_ANONYMOUS;
+  var feld: int64 := mmap(0, neu * 8, prot, flags, -1, 0);
+  // #2594: auf LyxOS ist der Fehlerwert 0, nicht -1.
+  if (feld <= 0) {
+    return -1;
+  }
+  var i: int64 := 0;
+  while (i < c.buttons && i < c.labelsCap) {
+    poke64(feld + i * 8, peek64(c.labelsPtr + i * 8));
+    i += 1;
+  }
+  if (c.labelsPtr != 0 && c.labelsCap > 0) {
+    munmap(c.labelsPtr, c.labelsCap * 8);
+  }
+  c.labelsPtr := feld;
+  c.labelsCap := neu;
+  return 0;
+}
+
+// #2860: Beschriftung des Knopfes `i`; "" wenn keine gesetzt ist.
+pub fn ClusterGetLabel(c: TCluster, i: int64): pchar {
+  if (i < 0 || i >= c.buttons || c.labelsPtr == 0) {
+    return "";
+  }
+  var z: int64 := peek64(c.labelsPtr + i * 8);
+  if (z == 0) {
+    return "";
+  }
+  return z as pchar;
+}
+
+pub fn ClusterSetLabel(c: TCluster, i: int64, text: pchar): TCluster {
+  if (i < 0) {
+    return c;
+  }
+  if (i >= c.buttons) {
+    c.buttons := i + 1;                    // wachsende Gruppe
+  }
+  if (ClusterEnsureCap(c, c.buttons) < 0) {
+    return c;                              // kein Speicher: Beschriftung bleibt leer
+  }
+  poke64(c.labelsPtr + i * 8, text as int64);
+  c.dirtyLevel := dfVisual;
+  return c;
+}
+
+// #2860: Haengt einen Knopf mit Beschriftung an und gibt seinen Index zurueck.
+pub fn ClusterAddButton(c: TCluster, text: pchar): int64 {
+  var i: int64 := c.buttons;
+  ClusterSetLabel(c, i, text);
+  return i;
+}
+
+pub fn ClusterSetMode(c: TCluster, mode: int64): TCluster {
+  // Kein stiller Default: ein unbekannter Wert wird nicht uebernommen.
+  if (mode == cbRadio || mode == cbCheck) {
+    c.clusterMode := mode;
+    c.dirtyLevel := dfVisual;
+  }
+  return c;
+}
+
+pub fn ClusterGetMode(c: TCluster): int64 {
+  return c.clusterMode;
+}
+
+// #2860: Zeichnet die Knoepfe UNTEREINANDER, einer je Zeile -- dieselbe
+// Zuordnung, die HandleMouse fuer den Treffertest benutzt (Knopf i auf
+// originY + i). Vorher fuellte diese Funktion nur die Flaeche: der Cluster
+// war gezeichnet so leer wie ungezeichnet.
 pub fn ClusterDraw(c: TCluster): TCluster {
   if (!FlagSet(c.state, sfVisible)) {
     return c;
   }
-  
-  // Hintergrund zeichnen
+
   SetColors(colorLightGray, colorBlack);
   var cox: int64 := c.originX;
   var coy: int64 := c.originY;
   var csx: int64 := c.sizeX;
   var csy: int64 := c.sizeY;
-  var csx1: int64 := csx - 1;
-  var csy1: int64 := csy - 1;
-  var cx2: int64 := cox + csx1;
-  var cy2: int64 := coy + csy1;
+  var cx2: int64 := cox + csx - 1;
+  var cy2: int64 := coy + csy - 1;
   FillRect(cox, coy, cx2, cy2);
-  
+
+  var i: int64 := 0;
+  while (i < c.buttons && i < csy) {
+    // Der ausgewaehlte Knopf wird hervorgehoben, ein gesperrter abgedunkelt.
+    if (i == c.sel) {
+      SetColors(colorBlack, colorCyan);
+    } else if (!ClusterIsButtonEnabled(c, i)) {
+      SetColors(colorDarkGray, colorBlack);
+    } else {
+      SetColors(colorLightGray, colorBlack);
+    }
+
+    // Radio: ( ) und (*), Mehrfachauswahl: [ ] und [x]. Gesetzt ist, was in
+    // valueMask steht -- bei cbRadio haelt ClusterPressButton dort genau ein Bit.
+    var markiert: bool := ClusterIsButtonMarked(c, i);
+    if (c.clusterMode == cbCheck) {
+      WriteStr(cox, coy + i, "[");
+      if (markiert) { WriteStr(cox + 1, coy + i, "x"); }
+      else          { WriteStr(cox + 1, coy + i, " "); }
+      WriteStr(cox + 2, coy + i, "]");
+    } else {
+      WriteStr(cox, coy + i, "(");
+      if (markiert) { WriteStr(cox + 1, coy + i, "*"); }
+      else          { WriteStr(cox + 1, coy + i, " "); }
+      WriteStr(cox + 2, coy + i, ")");
+    }
+    // #2858: am View abschneiden -- drei Spalten Marke und eine Spalte Luft.
+    WriteStrSpalten(cox + 4, coy + i, ClusterGetLabel(c, i), csx - 4);
+    i += 1;
+  }
+
   c.dirtyLevel := dfClean;
   return c;
 }
 
+// #2860: Druecken setzt jetzt auch den WERT, nicht nur den Fokus. Vorher
+// bewegte sich sel, und valueMask blieb leer -- ClusterIsButtonMarked meldete
+// also fuer jeden Knopf "nicht gesetzt", egal was der Benutzer tat.
+//
+// cbRadio: genau ein Bit. cbCheck: das Bit kippt.
 pub fn ClusterPressButton(c: TCluster, index: int64): TCluster {
   if (index >= 0 && index < c.buttons && ClusterIsButtonEnabled(c, index)) {
     c.sel := index;
+    if (c.clusterMode == cbCheck) {
+      if (ClusterIsButtonMarked(c, index)) {
+        ClusterUnmarkButton(c, index);
+      } else {
+        ClusterMarkButton(c, index);
+      }
+    } else {
+      c.valueMask := 1 << index;
+    }
     c.dirtyLevel := dfVisual;
   }
   return c;
