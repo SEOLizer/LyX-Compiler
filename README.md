@@ -2,7 +2,7 @@
 
 > A self-hosting systems programming language focused on native code generation, predictable performance, minimal runtime dependencies, and built-in capability-based security.
 
-![Version](https://img.shields.io/badge/version-v1.2.62A-blue)
+![Version](https://img.shields.io/badge/version-v1.2.62B-blue)
 ![Status](https://img.shields.io/badge/status-self--hosting-success)
 ![Platform](https://img.shields.io/badge/linux-x86__64-success)
 ![Platform](https://img.shields.io/badge/linux-arm64-success)
@@ -208,9 +208,10 @@ lyxc --capabilities=compat  old_program.lyx  # disable sandbox (transition perio
 lyxc --self-test                             # run LCBS integration tests
 ```
 
-**Security audit output on every build:**
+**Security audit output on every build** (informational — see the Security
+section below; the score does not block the build, #2936):
 ```
-Sicherheits-Score: 40/40  (+10 FFI, +5 W^X, +5 RELRO, +10 grant, +5 seccomp, +5 landlock)
+Sicherheits-Score: 35/45  (PIE +0)   # /45 since PIE and canaries joined the tally
 ```
 
 ---
@@ -598,36 +599,70 @@ lbf_run prog.lbf
 
 ## Safety-Critical Extensions
 
-Lyx includes optional features for aerospace, embedded, industrial, and mission-critical environments:
+Lyx includes optional features for aerospace, embedded, industrial, and mission-critical
+environments. Each entry below states what the compiler actually does — an annotation that
+the compiler accepts but does not prove says so (#2936):
 
-- `@dal(A)` — DO-178C Design Assurance Level annotations
-- `@critical` — marks functions for additional verification
-- `@wcet(cycles)` — worst-case execution time annotations
-- Triple Modular Redundancy support
-- Deterministic floating-point execution
-- Hardware register mapping via `packed struct`
-- Memory scrubbing support
-- Stack integrity via hardware-seeded canaries
+- `@dal(A)` — DO-178C Design Assurance Level annotation. **Recorded, not proven**: the
+  compiler emits `@dal: die Zusicherung wird vom Compiler NICHT nachgewiesen` and does not
+  propagate the level along the call graph (#2918).
+- `@critical` — accepted and parsed. **No additional verification is performed**; there is
+  no consumer for it beyond the two parser sites that recognise the name.
+- `@wcet(iterations)` — an upper bound on **loop iterations**, not on cycles. A cycle count
+  would need a microarchitecture model, and any number in such a cost table would be
+  invented — see `ebnf.md` §20.1. WCET in cycles has to be established externally.
+- Triple Modular Redundancy — **x86-64 only**. On arm64/riscv/lyxos `@redundant` currently
+  yields an ordinary variable without a voter and `--verify-tmr` stays silent (#2913); the
+  voter has no error state for a three-way disagreement (#2912).
+- Deterministic floating-point execution — holds for the **arithmetic**: x86-64, arm64 and
+  riscv produce bit-identical results, there is no FMA contraction and no reassociation.
+  It does **not** extend to the math library, whose two families differ in accuracy and
+  carry no documented ULP bounds (#2899, #2900).
+- Hardware register mapping via `packed struct` — field layout is exact (no padding,
+  `at(N)` is a byte offset). Mind the address: for a struct-typed local, `@r` is the
+  address of the **slot**, and the slot holds a **pointer**. The block itself starts at
+  `peek64(@r)` (#2939):
+
+  ```lyx
+  var mmio: Reg;
+  var basis: int64 := peek64(@mmio);   // base address of the register block
+  poke32(basis + 4, wert);             // `@mmio` here would hit the pointer, not the register
+  ```
+
+- Code integrity scrubbing — `@integrity(mode: scrubbed)` installs a periodic CRC32 sweep
+  over the **loaded text segment**. This is *code* scrubbing; scrubbing of the **data**
+  memory, which is what "memory scrubbing" means in SEU work, does not exist yet (#2923).
+- Stack integrity via **kernel-seeded** canaries — the seed comes from `sys_getrandom`,
+  i.e. the kernel CSPRNG, not from RDRAND or a TRNG. A detected overwrite aborts with
+  `stack smashing detected`.
 
 These features are entirely optional and do not affect ordinary application development.
+None of them constitutes a qualification: lyxc is **not** a qualified tool. For the
+classification: lyxc **generates code**, so it falls under DO-330 Criterion 1 — at DAL A that would be TQL-1, not TQL-5. The tool requirements such a qualification would be assessed against do not exist (#2921).
 
 ---
 
 ## Security
 
-Before shipping a binary, lyxc runs a full security audit:
+Before shipping a binary, lyxc runs a security audit and **reports** a score:
 
 ```
-Sicherheits-Score: 40/40
-  +10  FFI validation (no unchecked OS-class extern fns)
-  + 5  W^X enforcement
-  + 5  RELRO
-  +10  capability grant/restrict chain verified
-  + 5  seccomp-BPF installed
-  + 5  Landlock filesystem isolation installed
+Sicherheits-Score: 35/45  (PIE +0)
+  +10: Kein Klasse-3-Extern ohne system.unsafe.format_string
+  + 5: W^X aktiv (zwei PT_LOAD: RX + RW)
+  + 5: RELRO (kein GOT/PLT-Angriffsziel -- statisch)
+  + 0: PIE  (nicht implementiert)
+  +10: Grant-Modell -- alle Imports mit grant, gegen die Modul-Deklaration geprueft
+  + 0: seccomp fehlt
+  + 0: landlock fehlt
+  + 5: Stack Canaries
 ```
 
-Security is non-negotiable: binaries that fail the audit do not compile without explicit opt-out.
+The score is informational: **it does not block the build** (#2936). A program scoring
+`25/45` compiles with rc 0 and runs, and there is no opt-out switch because there is
+nothing to opt out of. What *does* block the build are the individual checks — an
+unchecked class-3 `extern fn` without `system.unsafe.format_string`, or an import without
+a `grant` matching the module declaration.
 
 ---
 

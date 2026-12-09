@@ -21,7 +21,7 @@ LYXC_LICENSE_REQUIRED ?= 0
 UNITS_SRC := $(shell find std  -name "*.lyx" | sort)
 DATA_SRC  := $(shell find data -name "*.lyx" | sort)
 
-VERSION   := 1.2.62A
+VERSION   := 1.2.62B
 VERSION_DATE := 2026-12-09
 # Laeufer der Testskripte. Vorgabe `bash`, also der Normalbetrieb. Ein Vorsatz
 # laesst sich darueber einhaengen, ohne eine der 674 Aufrufzeilen anzufassen:
@@ -113,7 +113,7 @@ $(UNIT_DEPS): tools/unit_deps.sh $(UNITS_SRC) $(DATA_SRC)
 # frischen Checkout raeumt statt an der fehlenden Datei zu scheitern.
 -include $(UNIT_DEPS)
 
-.PHONY: build bootstrap singularity test test-messung test-external test-lyxos test-lyx-integration test-known-red snapshot snapshot-update clean package precompile-units install-bin install-data lic_build_flags keygen deb dist dist-win64 dist-linux
+.PHONY: build bootstrap singularity lint test test-messung test-external test-lyxos test-lyx-integration test-known-red snapshot snapshot-update clean package precompile-units install-bin install-data lic_build_flags keygen deb dist dist-win64 dist-linux
 
 # ── Compiler bauen ────────────────────────────────────────────────────────────
 
@@ -439,6 +439,15 @@ test-lyx-integration: lyxc
 .PHONY: test-schnell
 test-schnell: lyxc
 	@TEST_FILTER="$(or $(FILTER),core)" bash tests/run_parallel.sh
+
+# #2946: Der Linter lief nirgends -- standardmaessig aus, kein Ziel, kein CI.
+# Dieses Ziel macht die Zahlen sichtbar und haengt BEWUSST nicht an `test`
+# (Schritt 1 von 4 im Issue): 106 Warnungen allein in src/lyxc.lyx, davon 77
+# aus einer Stilregel, waeren als Ziel sofort weggeschaltet und damit
+# schlimmer als nichts. Mit WARN_ALL=1 kommen Stil und Mass dazu.
+.PHONY: lint
+lint: lyxc
+	@WARN_ALL=$(or $(WARN_ALL),0) bash tools/lint_bestand.sh
 
 .PHONY: test-known-red
 test-known-red: lyxc

@@ -307,7 +307,16 @@ fi
 pr ok "Messprogramm uebersetzt und laeuft ($(grep -c '^probe' "$TMP/mess.txt") Proben)"
 echo "    $(grep -m1 '^gewicht' "$TMP/mess.txt")"
 
-# Fenster nachziehen, bis der Median zehnmal ueber dem Rauschboden liegt.
+# Fenster nachziehen, bis der Median zehnmal ueber dem Rauschboden liegt --
+# und zwar fuer BEIDE Arme. Bis 1.2.62B zaehlte nur die Leiter: auf dem
+# GitHub-Laeufer war ihr Boden 155 us (Verhaeltnis 141), der der Gegenprobe
+# 7146 us (Verhaeltnis 3). Das Fenster galt damit als breit genug, geurteilt
+# wurde danach am LAUTEN Arm, und die Schwelle 3*7146 = 21438 us lief dem
+# eingebauten Leck von 21247 us um 0,9 % davon -- die ABSICHTLICH undichte
+# Routine fiel nicht auf, der Test belegte nichts und war rot. Lokal auf einer
+# ruhigen Maschine lag dasselbe Verhaeltnis bei 30, darum fiel es hier nie auf.
+# Wer die Breite an einem Arm beurteilt und am anderen urteilt, misst das
+# Rauschen des einen gegen das Signal des anderen.
 versuch=1
 while [ "$versuch" -le 3 ]; do
   MV="$(spalte leiter_voll  "$TMP/mess.txt" | median)"
@@ -317,9 +326,16 @@ while [ "$versuch" -le 3 ]; do
   SV="$(spalte leiter_voll "$TMP/mess.txt" | streuung)"
   [ "${SV:-0}" -gt "$BODEN" ] && BODEN="$SV"
   [ "$BODEN" -eq 0 ] && BODEN=1
-  if [ $(( MV / BODEN )) -ge 10 ]; then break; fi
+  # Derselbe Boden fuer die Gegenprobe, aus IHREN Spalten.
+  GV="$(spalte leck_voll  "$TMP/mess.txt" | median)"
+  GV2="$(spalte leck_voll2 "$TMP/mess.txt" | median)"
+  GBODEN=$(( GV > GV2 ? GV - GV2 : GV2 - GV ))
+  GSV="$(spalte leck_voll "$TMP/mess.txt" | streuung)"
+  [ "${GSV:-0}" -gt "$GBODEN" ] && GBODEN="$GSV"
+  [ "$GBODEN" -eq 0 ] && GBODEN=1
+  if [ $(( MV / BODEN )) -ge 10 ] && [ $(( GV / GBODEN )) -ge 10 ]; then break; fi
   WDH=$(( WDH * 4 )); versuch=$(( versuch + 1 ))
-  echo "    Rauschboden $BODEN us gegen Median $MV us -- Fenster auf WDH=$WDH"
+  echo "    Rauschboden Leiter $BODEN us gegen $MV us, Gegenprobe $GBODEN us gegen $GV us -- Fenster auf WDH=$WDH"
   lauf "$WDH" || { pr fail "Lauf mit WDH=$WDH scheitert"; break; }
 done
 

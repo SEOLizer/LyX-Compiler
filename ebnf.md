@@ -1,6 +1,6 @@
-# Lyx 1.2.62A — Canonical EBNF Grammar
+# Lyx 1.2.62B — Canonical EBNF Grammar
 
-> Stand 2026-12-09, gegen lyxc 1.2.62A geprueft. Die Keyword-Liste in
+> Stand 2026-12-09, gegen lyxc 1.2.62B geprueft. Die Keyword-Liste in
 > Abschnitt 2.1 wurde Wort fuer Wort gegen den Compiler verifiziert; die
 > Typgrammatik in Abschnitt 7 ist um Funktions- und Methodenzeiger ergaenzt,
 > und die match-Produktion in Abschnitt 12 entspricht jetzt dem Parser.
@@ -352,7 +352,21 @@ TupleVarDecl        = VarKind ( Ident | "_" ) "," ( Ident | "_" )
    Aufrufkonvention traegt zwei Rueckgabewerte (rax, rdx), siehe Abschnitt 7.
    An jeder der beiden Stellen darf `_` stehen und verwirft den Wert; beide
    zugleich sind erlaubt, aber sinnlos. Ein Typ wird nicht angegeben, er
-   kommt aus dem Rueckgabetyp des Aufgerufenen. *)
+   kommt aus dem Rueckgabetyp des Aufgerufenen.
+
+   `Expr` muss NACHWEISLICH zwei Werte liefern (#2941, seit 1.2.62A): der
+   Aufruf einer Funktion mit Tupelrueckgabe, oder ein Tupelausdruck `(a, b)`.
+   Jede andere Form -- Literal, Rechnung, Bezeichner, Funktionsname als Wert,
+   Aufruf einer einwertigen Funktion -- wird abgewiesen; bis 1.2.61F
+   uebersetzte sie und der zweite Name wurde still 0. Was sema nicht
+   entscheiden kann, wird durchgelassen: ein Builtin (`sys_open` liefert fd
+   und err), ein Methodenaufruf und alles ueber eine Unitgrenze tragen ihre
+   Rueckgabeform nicht im Baum -- unentscheidbar heisst hier nicht
+   "einwertig".
+
+   TupleVarDecl ist nur in `Statement` eingehaengt, nicht in `TopDecl`: auf
+   Modulebene wird die Zerlegung abgewiesen (#2940, Begruendung in
+   Abschnitt 12). *)
 
 (* `let` und `co` binden einmal: eine Zuweisung nach der Initialisierung
    wird abgewiesen. `var` bleibt beschreibbar. Bis 1.0.11D trug `let` den
@@ -868,12 +882,17 @@ Statement           = Block
    viele Namen. Gemessen mit 1.2.61F: `var`, `let` und `co` gehen alle, `_` ist
    an jeder der beiden Stellen erlaubt, und drei Namen melden
    `Parse error: expected :=, got ','` -- es sind GENAU ZWEI, so wie
-   TupleVarDecl es sagt. Die Zerlegung gibt es nur im Rumpf: auf Modulebene
-   nimmt der Parser sie an und verwirft sie ersatzlos, es entsteht KEINER der
-   beiden Namen (#2940). Die rechte Seite wird ausserdem nicht auf "liefert
-   ein Paar" geprueft -- `var a, b := 7;` uebersetzt, `b` wird still 0
-   (#2941). Beides ist hier bewusst NICHT in die Grammatik geschrieben: die
-   Regel nennt die gewollte Form. *)
+   TupleVarDecl es sagt. Die Zerlegung gibt es nur im Rumpf -- bis 1.2.62A
+   nahm der Parser sie auf Modulebene an und verwarf sie ersatzlos, es entstand
+   KEINER der beiden Namen und gemeldet wurde nichts (#2940); seither weist
+   sema sie dort mit eigener Meldung an der Deklaration ab. Umgesetzt wurde sie
+   auf Modulebene bewusst NICHT: eine globale Variable mit berechneter
+   Initialisierung bleibt still 0 (Abschnitt 20.1, #1164), die Zerlegung dort
+   haette einen zweiten stillen Default erzeugt. Ebenfalls bis 1.2.62A wurde
+   die rechte Seite nicht auf "liefert ein Paar" geprueft -- `var a, b := 7;`
+   uebersetzte und `b` wurde still 0 (#2941); seither muss sie nachweislich
+   zwei Werte liefern (siehe Abschnitt 5). Beides steht hier nicht in der
+   Grammatik: die Regel nennt die gewollte Form. *)
 
 AssignStmt          = LValue ":=" Expr ";" ;
 
@@ -1309,7 +1328,33 @@ MultiplicativeExpr  = UnaryExpr
 UnaryExpr           = ( "+" | "-" | "!" | "not" | "~" | "@" ) UnaryExpr
                     | CastExpr ;
 (* "@" Ident  = Adresse-von (address-of) eines Locals/Params → Slot-Adresse.
-   Codegen: ELF lea rax,[rbp+off]; LyxOS IRO_LOAD_LOCAL_ADDR (PR #872). *)
+   Codegen: ELF lea rax,[rbp+off]; LyxOS IRO_LOAD_LOCAL_ADDR (PR #872).
+
+   "Slot-Adresse" bedeutet je nach TYP des Locals zwei verschiedene Dinge,
+   und die Schreibweise unterscheidet sie nicht (#2939):
+
+   - bei einem SKALAREN Local ist der Slot der Speicherort des Wertes, `@x`
+     also die Adresse des Wertes;
+   - bei einem Local vom STRUCT- oder KLASSENtyp haelt der Slot einen ZEIGER.
+     `@r` ist dann die Adresse DES ZEIGERS; der Wert liegt bei `peek64(@r)`.
+
+   Gemessen mit lyxc 1.2.62A an `type Reg = packed struct { status: int8;
+   ctrl: int16; }` mit `r.status := 65` und `var skalar: int64 := 67`:
+
+     peek8(@skalar)        = 67    <- beim Skalar IST der Slot der Wert
+     peek8(peek64(@r))     = 65    <- status, richtig
+     peek8(@r)             = 208   <- ein Byte des gespeicherten ZEIGERS
+
+   Wer `@r` als Basisadresse eines Registerblocks nimmt -- die naheliegende
+   Schreibweise bei `packed struct` --, greift also still daneben. Die
+   Basisadresse ist `peek64(@r)`. Die FELDzugriffe (`r.status`) sind davon
+   unberuehrt.
+
+   `@r.status` (Adresse eines FELDES) gibt es nicht: die Regel sieht `@` nur
+   vor `Ident`. Ob `@` bei Struct-Locals direkt auf den Speicherort zeigen
+   soll oder eine eigene Form fuer "Basisadresse dieses Werts" dazukommt, ist
+   offen und in #2939 geführt -- eine Semantikaenderung braucht den Gegenbeleg,
+   dass sich der Bestand nicht auf die heutige Bedeutung stuetzt. *)
 
 CastExpr            = PostfixExpr [ ( "as" | "as" "?" | "is" ) Type ] ;
 
