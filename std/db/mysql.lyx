@@ -10,6 +10,7 @@ import std.net.types;
 import std.net.syscalls;
 import std.string;
 import std.crypto.sha1;
+import std.net.dns;       // #2978: GetHostByName -- ein Hostname ergab 0.0.0.0
 
 // ============================================================================
 // Constants - Capability Flags
@@ -471,19 +472,27 @@ pub fn MySQLConnect(host: pchar, port: int64, user: pchar, pass: pchar, db: pcha
     poke8(addr + 2, (port >> 8) & 0xFF);
     poke8(addr + 3, port & 0xFF);
 
-    var o0: int64 := 0;
-    var b0: int64 := parseIPv4Byte(host, o0);
-    var o1: int64 := skipIPv4Part(host, o0);
-    var b1: int64 := parseIPv4Byte(host, o1);
-    var o2: int64 := skipIPv4Part(host, o1);
-    var b2: int64 := parseIPv4Byte(host, o2);
-    var o3: int64 := skipIPv4Part(host, o2);
-    var b3: int64 := parseIPv4Byte(host, o3);
+    // #2978: Adresse ueber GetHostByName (literale IPv4 -> /etc/hosts ->
+    // Nameserver aus /etc/resolv.conf), wie es std.db.redis seit WP-11.1
+    // tut. Vorher zerlegte parseIPv4Byte/skipIPv4Part die Zeichenkette
+    // selbst und konnte Misserfolg nicht melden: "localhost" ergab 0.0.0.0
+    // -- von der gueltigen Eingabe "0.0.0.0" nicht unterscheidbar -- und
+    // sys_connect wartete darauf unbegrenzt. Kein Rueckgabewert, keine
+    // Meldung, kein Abbruch; gemessen beendete erst `timeout 20` das
+    // Programm. Scheitert die Auflösung, ist conn.fd -1 und error_num 2005.
+    var ip: int64 := GetHostByName(host as int64);
+    if (ip == 0) {
+        free(addr, 16);
+        sys_close(fd);
+        conn.fd := -1;
+        conn.error_num := 2005;
+        return conn;
+    }
 
-    poke8(addr + 4, b0);
-    poke8(addr + 5, b1);
-    poke8(addr + 6, b2);
-    poke8(addr + 7, b3);
+    poke8(addr + 4, (ip >> 24) & 0xFF);
+    poke8(addr + 5, (ip >> 16) & 0xFF);
+    poke8(addr + 6, (ip >> 8) & 0xFF);
+    poke8(addr + 7, ip & 0xFF);
 
     var k: int64 := 0;
     while (k < 8) {
@@ -1794,7 +1803,19 @@ pub fn MySQLStmtClose(stmt: MySQLStmt): void {
     poke8(closeBuf + 4, (sid >> 24) & 0xFF);
 
     conn.packet_num := 0;
-    MySQLSendPacket(conn, closeBuf + 1, 4);
+    // #2977: Hier stand `MySQLSendPacket(conn, closeBuf + 1, 4)` -- das
+    // KOMMANDOBYTE fiel vorn heraus. Der Server las das erste stmt_id-Byte
+    // als Kommando; die Verbindung war danach unbrauchbar, ohne dass ein
+    // Fehler gemeldet wurde: dieselbe Abfrage gab vor MySQLStmtClose eine
+    // Zeile, danach null Zeilen und "#42000 Incorrect database name ''".
+    // Genau diesen Fehler hat #1332 fuer COM_STMT_PREPARE und
+    // COM_STMT_EXECUTE behoben und an der dritten Stelle nicht nachgezogen;
+    // MySQLStmtReset zwanzig Zeilen darunter sendet seit je alle fuenf
+    // Bytes -- die funktionierende Umsetzung stand im selben Modul.
+    //
+    // COM_STMT_CLOSE bekommt vom Server KEINE Antwort. Hier darf also kein
+    // MySQLReadPacket folgen (MySQLStmtReset liest eine, wie es muss).
+    MySQLSendPacket(conn, closeBuf, 5);
     free(closeBuf, 5);
 
     freeMySQLStmt(stmt);
