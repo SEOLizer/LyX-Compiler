@@ -53,11 +53,25 @@ fn main(): int64 {
 EOF
 err="$(cd "$TMP" && "$LYXC" --std-path="$ROOT" --lint a.lyx -o "$TMP/a" 2>&1 >/dev/null)"
 out="$(cd "$TMP" && "$LYXC" --std-path="$ROOT" --lint a.lyx -o "$TMP/a" 2>/dev/null)"
+# #2947: W004 ist eine STILREGEL und steht seit 1.2.62A hinter --warn-all.
+# Darum eine zweite Messung mit dem Schalter -- und unten die Gegenprobe,
+# dass sie ohne ihn SCHWEIGT. Ein Test, der nur die eine Seite misst, waere
+# auch von einer Gruppierung erfuellt, die gar nicht greift.
+errW="$(cd "$TMP" && "$LYXC" --std-path="$ROOT" --lint --warn-all a.lyx -o "$TMP/a" 2>&1 >/dev/null)"
 
 # W001 (unused u) und W004 (alpha) stehen in Zeile 5, W006 in Zeile 8.
+case "$errW" in
+  *":5: W004"*) ok "W004 nennt Zeile 5 (mit --warn-all)" ;;
+  *) no "W004 nennt Zeile 5 (mit --warn-all)" "$(printf '%s' "$errW" | grep W004 || echo 'keine W004-Meldung')" ;;
+esac
 case "$err" in
-  *":5: W004"*) ok "W004 nennt Zeile 5" ;;
-  *) no "W004 nennt Zeile 5" "$(printf '%s' "$err" | grep W004 || echo 'keine W004-Meldung')" ;;
+  *W004*) no "W004 schweigt ohne --warn-all" "meldet trotzdem: $(printf '%s' "$err" | grep W004)" ;;
+  *) ok "W004 schweigt ohne --warn-all (#2947 Stilgruppe)" ;;
+esac
+# Gegenprobe zur Gruppierung: der Defektkandidat W001 kommt OHNE Schalter.
+case "$err" in
+  *W001*) ok "W001 kommt ohne --warn-all (Defektkandidat)" ;;
+  *) no "W001 kommt ohne --warn-all" "fehlt -- dann unterdrueckt die Gruppierung zu viel" ;;
 esac
 case "$err" in
   *":5: W001"*) ok "W001 nennt Zeile 5" ;;
@@ -118,7 +132,9 @@ import src.std.io;
 fn Alpha(): int64 { return 1; }
 fn main(): int64 { PrintLn(Alpha()); return 0; }
 EOF
-errB="$(cd "$TMP" && "$LYXC" --std-path="$ROOT" --lint b.lyx -o "$TMP/b" 2>&1 >/dev/null)"
+# #2947: mit --warn-all, sonst prueft die main-Ausnahme eine Regel, die
+# ohnehin unterdrueckt ist -- der Test waere gruen, ohne zu messen.
+errB="$(cd "$TMP" && "$LYXC" --std-path="$ROOT" --lint --warn-all b.lyx -o "$TMP/b" 2>&1 >/dev/null)"
 
 # `main` MUSS klein geschrieben sein — der Codegen sucht genau diesen Namen.
 case "$errB" in
