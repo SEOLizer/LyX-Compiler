@@ -5,6 +5,23 @@
 >
 > Version: 1.0.0 | Status: gültig | Maßgeblich: der Parser
 
+**Welcher Parser (#2950):** Es gibt **zwei** LFD-Leser, und sie lesen
+verschiedene Sprachen. Diese Grammatik gilt für `std/lfd_parser.lyx`, den
+Laufzeitleser für LFD-**Dateien**. Die im Quelltext einer `.lyx`-Datei
+eingebettete `form`-Deklaration liest dagegen `src/parser.lyx`; ihre Form steht
+als `LfdFormDecl` in `ebnf.md`, Abschnitt 3, und weicht hier ab:
+
+| | `std/lfd_parser.lyx` (diese Datei) | `src/parser.lyx` (`ebnf.md` §3) |
+|---|---|---|
+| Form-Kopf | `form` Titel? Block | `form` Name Titel Block — der **Name** ist Pflicht |
+| Element | Typ + Text, **kein** Bezeichner | `widget Typ name { … }` — Bezeichner Pflicht |
+| `signal` | kommt **nullmal** vor (gemessen) | `[ "signal" ] Name ":" Wert` im Eigenschaftsrumpf |
+
+Die `signal`-Zeile ist eine echte Abweichung zwischen den beiden Lesern, keine
+Lücke dieser Datei: der Dateileser kennt die Form nicht. Wer sie hier aufnimmt,
+muss sie zuerst in `std/lfd_parser.lyx` umsetzen. Ob die beiden Leser
+zusammengelegt werden, ist eine eigene Frage.
+
 **Zur Fassung 0.1.0 (#1397):** Die vorherige Grammatik beschrieb eine andere
 Sprache als der Parser — großgeschriebene Schlüsselwörter (`Form`, `Layout`,
 `Button`), einen Bezeichner je Element (`Button btnOk { … }`), eine

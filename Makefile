@@ -21,7 +21,7 @@ LYXC_LICENSE_REQUIRED ?= 0
 UNITS_SRC := $(shell find std  -name "*.lyx" | sort)
 DATA_SRC  := $(shell find data -name "*.lyx" | sort)
 
-VERSION   := 1.2.62D
+VERSION   := 1.2.62E
 VERSION_DATE := 2026-12-09
 # Laeufer der Testskripte. Vorgabe `bash`, also der Normalbetrieb. Ein Vorsatz
 # laesst sich darueber einhaengen, ohne eine der 674 Aufrufzeilen anzufassen:
@@ -247,7 +247,7 @@ dist-linux: lyxc
 	@bash tools/build_dist.sh linux-x86_64
 
 # Fertiges .deb mit Version und Architektur im Namen. Das Skript füllt den
-# Paketbaum (std, data, KassenSichV), räumt verwaiste Dateien weg, stempelt
+# Paketbaum (std, data), räumt verwaiste Dateien weg, stempelt
 # DEBIAN/control und prüft anschließend, was tatsächlich im Paket liegt.
 # `package` (darunter) baut ohne diese Prüfungen und ohne Architektur im Namen.
 deb: units-baeume install-data

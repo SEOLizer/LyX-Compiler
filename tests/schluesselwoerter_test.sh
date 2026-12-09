@@ -26,8 +26,18 @@ else
   ok "Keyword-Produktion in ebnf.md gefunden ($anzahl Woerter)"
 fi
 
-# Die weichen aus dem Absatz darunter.
-weich=$(awk '/WEICHE Schluesselwoerter/,/\*\)/' ebnf.md | grep -E "^     [a-z]" | tr -s ' ' '\n' | grep -E "^[a-z]+$" | sort -u)
+# Die weichen aus der Tabelle in Abschnitt 2.2. #2951: bis 1.2.62D stand die
+# Liste doppelt -- sechs Woerter unter der Ueberschrift, zwanzig in einem
+# Kommentar in Abschnitt 22. Gelesen wurde hier der Kommentar, also die Liste
+# ohne Ueberschrift; seither gibt es nur die Tabelle in 2.2, und sie nennt je
+# Wort auch die Bedingung. Dazu `char`, das als einziges in der Lexertabelle
+# steht und dennoch Bezeichner sein darf (eigener Fall unter der Tabelle).
+# Die Endmarke darf NICHT '^## ' sein: die Startzeile passt selbst darauf, der
+# Bereich endet dann sofort und die Tabelle bleibt ungelesen (gemessen: 1 Wort
+# statt 8).
+weich=$( (awk '/^## 2.2 Soft Keywords/,/^# 3\. Program Structure/' ebnf.md \
+            | grep -oE '^\| `[a-z]+`' | grep -oE '[a-z]+'
+          echo char) | sort -u)
 weichN=$(echo "$weich" | wc -w)
 if [ "$weichN" -lt 5 ]; then
   bad "Liste der weichen Schluesselwoerter gefunden (nur $weichN)"

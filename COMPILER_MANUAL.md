@@ -795,5 +795,11 @@ compiler/
 - **DO-333**: Formal Methods Supplement to DO-178C and DO-278A
 - **SPEC.md**: Complete Lyx Language Specification
 - **ebnf.md**: Lyx Grammar (v0.2.0+)
-- **AGENTS.md**: Compiler development guide
-- **selfhosted.md**: Self-hosting bootstrap roadmap
+- **CLAUDE.md**: Compiler development guide (Arbeitsregeln, Nachweis vor dem PR)
+- **README.md**: Selbstbau und Fixpunkt (`make bootstrap`, `make singularity`)
+
+<!-- #2957: Hier standen `AGENTS.md` und `selfhosted.md`. Beide Dateien gibt es
+     nicht und gab es in diesem Baum nie; von zwei geprueften Verweisen waren
+     zwei tot (der zweite Fall nach #2937). `tests/doku_verweise_test.sh`
+     prueft seither alle in `*.md` genannten Dateinamen -- vor dieser Korrektur
+     war er rot, sonst waere er blind. -->

@@ -1,5 +1,12 @@
 # Architektur-Konzept: KassenSichV.TseCore
 
+> Standvermerk. Der Quellcode zu diesem Konzept lag bis 1.2.62D unter
+> `KassenSichV/` in diesem Repo und ist mit #2957 in ein eigenes Repo
+> ausgegliedert — hier baute ihn kein Ziel und pruefte ihn kein Test, und mit
+> Free Pascal 3.2.2 ist er nicht uebersetzbar (Delphi-Unit-Namen mit Punkt).
+> Der Stand steht weiter in der Geschichte dieses Repos; siehe
+> `doc/sprachen-und-toolchain.md`.
+
 ## Ziel
 
 `KassenSichV.TseCore` ist eine herstellerunabhängige Delphi-Bibliothek, die Kassensoftware-Entwickler von der Komplexität der KassenSichV-konformen TSE-Anbindung befreit. Die Bibliothek nimmt die Rohdaten eines Bons entgegen, kapselt die gesamte Kommunikation mit der TSE (Cloud, Hardware, File-Interface) und liefert alle gesetzlich geforderten Pflichtangaben für den Belegdruck gebrauchsfertig zurück.
