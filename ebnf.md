@@ -352,7 +352,21 @@ TupleVarDecl        = VarKind ( Ident | "_" ) "," ( Ident | "_" )
    Aufrufkonvention traegt zwei Rueckgabewerte (rax, rdx), siehe Abschnitt 7.
    An jeder der beiden Stellen darf `_` stehen und verwirft den Wert; beide
    zugleich sind erlaubt, aber sinnlos. Ein Typ wird nicht angegeben, er
-   kommt aus dem Rueckgabetyp des Aufgerufenen. *)
+   kommt aus dem Rueckgabetyp des Aufgerufenen.
+
+   `Expr` muss NACHWEISLICH zwei Werte liefern (#2941, seit 1.2.62A): der
+   Aufruf einer Funktion mit Tupelrueckgabe, oder ein Tupelausdruck `(a, b)`.
+   Jede andere Form -- Literal, Rechnung, Bezeichner, Funktionsname als Wert,
+   Aufruf einer einwertigen Funktion -- wird abgewiesen; bis 1.2.61F
+   uebersetzte sie und der zweite Name wurde still 0. Was sema nicht
+   entscheiden kann, wird durchgelassen: ein Builtin (`sys_open` liefert fd
+   und err), ein Methodenaufruf und alles ueber eine Unitgrenze tragen ihre
+   Rueckgabeform nicht im Baum -- unentscheidbar heisst hier nicht
+   "einwertig".
+
+   TupleVarDecl ist nur in `Statement` eingehaengt, nicht in `TopDecl`: auf
+   Modulebene wird die Zerlegung abgewiesen (#2940, Begruendung in
+   Abschnitt 12). *)
 
 (* `let` und `co` binden einmal: eine Zuweisung nach der Initialisierung
    wird abgewiesen. `var` bleibt beschreibbar. Bis 1.0.11D trug `let` den
@@ -868,12 +882,17 @@ Statement           = Block
    viele Namen. Gemessen mit 1.2.61F: `var`, `let` und `co` gehen alle, `_` ist
    an jeder der beiden Stellen erlaubt, und drei Namen melden
    `Parse error: expected :=, got ','` -- es sind GENAU ZWEI, so wie
-   TupleVarDecl es sagt. Die Zerlegung gibt es nur im Rumpf: auf Modulebene
-   nimmt der Parser sie an und verwirft sie ersatzlos, es entsteht KEINER der
-   beiden Namen (#2940). Die rechte Seite wird ausserdem nicht auf "liefert
-   ein Paar" geprueft -- `var a, b := 7;` uebersetzt, `b` wird still 0
-   (#2941). Beides ist hier bewusst NICHT in die Grammatik geschrieben: die
-   Regel nennt die gewollte Form. *)
+   TupleVarDecl es sagt. Die Zerlegung gibt es nur im Rumpf -- bis 1.2.62A
+   nahm der Parser sie auf Modulebene an und verwarf sie ersatzlos, es entstand
+   KEINER der beiden Namen und gemeldet wurde nichts (#2940); seither weist
+   sema sie dort mit eigener Meldung an der Deklaration ab. Umgesetzt wurde sie
+   auf Modulebene bewusst NICHT: eine globale Variable mit berechneter
+   Initialisierung bleibt still 0 (Abschnitt 20.1, #1164), die Zerlegung dort
+   haette einen zweiten stillen Default erzeugt. Ebenfalls bis 1.2.62A wurde
+   die rechte Seite nicht auf "liefert ein Paar" geprueft -- `var a, b := 7;`
+   uebersetzte und `b` wurde still 0 (#2941); seither muss sie nachweislich
+   zwei Werte liefern (siehe Abschnitt 5). Beides steht hier nicht in der
+   Grammatik: die Regel nennt die gewollte Form. *)
 
 AssignStmt          = LValue ":=" Expr ";" ;
 
