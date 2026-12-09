@@ -400,15 +400,27 @@ statt in einer Datei: `std.nn_store` (SQLite) und `std.nn_store_pg`
 
 ## 4. Safety Features
 
-### 4.1 MC/DC Coverage
+### 4.1 MC/DC structure analysis
 
 ```bash
-# Compile with MC/DC instrumentation
-./lyxc program.lyx -o program --mcdc
+# Count decisions and conditions, report the minimum number of test cases
+./lyxc program.lyx -o program --mcdc-struktur
 
-# Generate coverage report
-./lyxc program.lyx -o program --mcdc --mcdc-report
+# Same, with the per-decision listing (--mcdc is an alias of --mcdc-struktur)
+./lyxc program.lyx -o program --mcdc-struktur --mcdc-report
 ```
+
+**What this is, and what it is not (#2917).** The switch performs a *static*
+analysis at compile time: it counts decisions and their conditions and derives
+the lower bound `n + 1` for the number of test cases. Nothing is instrumented,
+nothing is recorded at run time, and the report cannot name an uncovered
+condition pair — there is no measurement to name it from.
+
+MC/DC as required by DO-178C for DAL A is the coverage *achieved* by the
+requirements-based tests on the target code, plus an analysis of the code left
+uncovered. The number produced here is the bookkeeping for that activity, not
+the evidence for it. Run-time coverage is tracked separately and does not exist
+yet.
 
 ### 4.2 Static Analysis
 

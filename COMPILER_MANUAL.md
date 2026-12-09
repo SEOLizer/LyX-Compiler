@@ -318,8 +318,9 @@ fn hotLoop(data: pchar, len: int64): void { ... }
 | `--lint-only` | Lint only, don't compile |
 | `--no-lint` | Disable linter warnings |
 | `--no-opt` | Disable IR optimizations |
-| `--mcdc` | MC/DC instrumentation (DO-178C DAL A) |
-| `--mcdc-report` | Generate MC/DC coverage report |
+| `--mcdc-struktur` | MC/DC structure analysis at compile time: counts decisions and conditions, reports the minimum test-case count `n+1`. No instrumentation, no run-time measurement — not the achieved coverage DO-178C DAL A asks for (#2917) |
+| `--mcdc` | Alias for `--mcdc-struktur` |
+| `--mcdc-report` | Per-decision listing of that structure analysis |
 | `--static-analysis` | Run static analysis (7 passes) |
 | `--version` | Show version (TOR-001) |
 | `--build-info` | Show build identification (TOR-002) |
@@ -586,12 +587,35 @@ The Lyx compiler is qualified as a **TQL-5 Development Tool** per DO-178C Sectio
 ./lyxc --config         # TOR-003: Configuration
 ```
 
-### 6.2 MC/DC Coverage (DAL A)
+### 6.2 MC/DC structure analysis
 
 ```bash
-./lyxc program.lyx -o program --mcdc
-./lyxc program.lyx -o program --mcdc --mcdc-report
+./lyxc program.lyx -o program --mcdc-struktur
+./lyxc program.lyx -o program --mcdc-struktur --mcdc-report
 ```
+
+Counts decisions and conditions and reports the minimum test-case number. It is
+**not** the achieved MC/DC coverage DAL A requires, and nothing is instrumented
+(#2917).
+
+### 6.2a What these features do NOT provide
+
+Read `ebnf.md` section 20.2 before building a certification argument on this
+tool chain. In short (#2920):
+
+- **No partitioning.** No partition concept, no MPU/MMU support, no time
+  partitioning — "Freedom from Interference" (DO-178C §2.4) cannot be shown
+  with the means of this tool chain.
+- **`@wcet` counts iterations, not cycles.** It is not a run-time bound; a WCET
+  analysis has to come from outside. The TMR voter alone costs about 64 bytes of
+  code and three memory accesses *per read*, inline at every read site, and
+  `@wcet` does not see that cost.
+- **`.meta_safe` answers SEU detection, not authenticity.** Its page hashes are
+  CRC32 (IEEE 802.3): appropriate for random bit flips (2^-32 miss probability
+  per corrupted page), worthless against tampering. SHA-256 is available in the
+  tree and is what an authenticity argument needs, plus a signature.
+- **No independence of verification** between development and verification
+  activities, as DO-178C requires from DAL C upwards.
 
 ### 6.3 Static Analysis
 
@@ -660,7 +684,7 @@ compiler/
 │   ├── lower_ast_to_ir.pas  #   AST → IR lowering
 │   ├── ir_inlining.pas      #   Function inlining
 │   ├── ir_optimize.pas      #   Constant folding, CSE, DCE
-│   ├── ir_mcdc.pas          #   MC/DC instrumentation
+│   ├── ir_mcdc.pas          #   MC/DC structure analysis (counts, no instrumentation)
 │   └── ir_static_analysis.pas # Static analysis (7 passes)
 ├── util/                    # Utilities (bytes, diag)
 └── tests/                   # Test suite
@@ -674,7 +698,8 @@ compiler/
 
 **New Features:**
 - DO-178C TQL-5 Tool Qualification (TOR-001, TOR-002, TOR-003)
-- MC/DC Instrumentation for DAL A coverage
+- MC/DC structure analysis: decision/condition counts and the minimum test-case
+  number. DAL A requires the ACHIEVED coverage; this is not it (#2917)
 - Static Analysis: 7 passes (Data-Flow, Live-Vars, Const-Prop, Null-Ptr, Array-Bounds, Termination, Stack)
 - Test Generation: Fuzzing, Boundary-Value, Mutation Testing, Symbolic Execution
 - RISC-V RV64GC Backend with PMP, CSR access, ecall/ebreak
