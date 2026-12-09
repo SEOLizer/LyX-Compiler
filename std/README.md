@@ -1404,7 +1404,7 @@ XML parser and generator with full bidirectionality.
 
 ### Parsing
 - `ParseString(input, output: pchar): int64` - Parse XML
-- `XMLToArray(xml, output: pchar): int64` - Convert XML to array
+- `XMLToArray(xml, output: pchar, outMax: int64): int64` - XML in eine flache Folge von Name/Text-Paaren; Zahl der Eintraege, 0 ungueltig, -1 Puffer zu klein (#2971)
 
 ### Generation
 - `WriteDeclaration(output, version, encoding: pchar): int64` - XML declaration
@@ -1417,9 +1417,10 @@ XML parser and generator with full bidirectionality.
 
 ### Array <-> XML
 - `ArrayToXML(arr, output: pchar): int64` - Array to XML
-- `CreateArrayEntry(name, text, output: pchar): int64` - Create array entry
-- `GetArrayEntryName(arr, output: pchar): int64` - Name from entry
-- `GetArrayEntryText(arr, output: pchar): int64` - Text from entry
+- `CreateArrayEntry(name, text, output: pchar, outMax: int64): int64` - Create array entry; -1 wenn der Puffer nicht reicht
+- `GetArrayEntryName(arr, output: pchar, outMax: int64): int64` - Name from entry; -1 wenn der Puffer nicht reicht
+- `GetArrayEntryText(arr, output: pchar, outMax: int64): int64` - Text from entry; -1 wenn der Puffer nicht reicht
+- `XMLArrayEntrySize(arr: pchar): int64` - Laenge eines Eintrags, fuer den Schritt zum naechsten
 
 ### Validation
 - `IsValid(xml: pchar): bool` - Valid XML?
@@ -1433,7 +1434,7 @@ XML parser and generator with full bidirectionality.
 YAML parser and generator for configuration files.
 
 ### Types
-- `YAML_NULL`, `YAML_BOOL`, `YAML_INT`, `YAML_FLOAT`, `YAML_STRING`, `YAML_SEQ`, `YAML_MAP`
+- `YAML_NULL` (0), `YAML_BOOL` (1), `YAML_INT` (2), `YAML_FLOAT` (3), `YAML_STRING` (4), `YAML_SEQ` (5), `YAML_MAP` (6) — seit #2972 `pub`, und `GetType` liefert fuer einen Knoten `YAML_MAP` bzw. `YAML_SEQ` statt `YAML_NULL`
 
 ### Parsing
 - `ParseString(input: pchar): int64` - Parse YAML

@@ -16,13 +16,17 @@ import std.string;
 // ============================================================================
 
 // YAML node types
-con YAML_NULL: int64 := 0;
-con YAML_BOOL: int64 := 1;
-con YAML_INT: int64 := 2;
-con YAML_FLOAT: int64 := 3;
-con YAML_STRING: int64 := 4;
-con YAML_SEQ: int64 := 5;      // sequence (array)
-con YAML_MAP: int64 := 6;      // mapping (object)
+// #2972: pub -- GetType liefert jetzt auch YAML_MAP und YAML_SEQ, und ein
+// Aufrufer muss die Zahlen benennen koennen. Vorher waren die Konstanten
+// unit-intern, und GetType gab fuer einen Knoten YAML_NULL (0): von aussen
+// war nicht feststellbar, ob ein Pfad ein Knoten ist.
+pub con YAML_NULL: int64 := 0;
+pub con YAML_BOOL: int64 := 1;
+pub con YAML_INT: int64 := 2;
+pub con YAML_FLOAT: int64 := 3;
+pub con YAML_STRING: int64 := 4;
+pub con YAML_SEQ: int64 := 5;      // sequence (array)
+pub con YAML_MAP: int64 := 6;      // mapping (object)
 
 // Error codes
 con ERR_YAML_OK: int64 := 0;
@@ -418,6 +422,63 @@ pub fn WriteFile(doc: int64, path: pchar): bool {
 // Modification
 // ============================================================================
 
+// #2972: Ende des Blocks, der zur Zeile `line` (Einrueckung `ind`) gehoert:
+// der Anfang der ersten folgenden Zeile mit Einrueckung <= ind, die nicht
+// leer und kein Kommentar ist. Leerzeilen und Kommentare am Blockende
+// gehoeren noch zum Block -- sonst landet eine Einfuegung davor.
+fn _yamlBlockEnd(content: pchar, clen: int64, line: int64, ind: int64): int64 {
+    var pos: int64 := _yamlNextLine(content, line, clen);
+    var ende: int64 := pos;
+    while (pos < clen) {
+        var si: int64 := _yamlIndentAt(content, pos, clen);
+        var sc: int64 := StrCharAt(content, pos + si);
+        if (sc == 10 || sc == 13 || sc == 0 || sc == 35) {
+            pos := _yamlNextLine(content, pos, clen);   // leer/Kommentar
+        } else if (si > ind) {
+            pos := _yamlNextLine(content, pos, clen);
+            ende := pos;
+        } else {
+            return ende;
+        }
+    }
+    return ende;
+}
+
+// #2972: Laengstes Praefix des Pfades (in Abschnitten), das im Dokument
+// schon steht. Schreibt den Zeilenanfang nach outLine und die Zahl der
+// gefundenen Abschnitte zurueck; 0 heisst "nicht einmal der erste".
+fn _yamlTiefstesPraefix(content: pchar, clen: int64, path: pchar, plen: int64,
+                        outLine: int64): int64 {
+    var puffer: int64 := alloc(plen + 1);
+    if (puffer == 0) { return 0; }
+    var lineBox: int64 := alloc(8);
+    if (lineBox == 0) { free(puffer, plen + 1); return 0; }
+    var gefunden: int64 := 0;
+    var abschnitte: int64 := 0;
+    var i: int64 := 0;
+    // Praefixe von links nach rechts durchprobieren: "server", "server.name", ...
+    while (i <= plen) {
+        if (i == plen || StrCharAt(path, i) == 46) {
+            var k: int64 := 0;
+            while (k < i) { poke8(puffer + k, StrCharAt(path, k)); k := k + 1; }
+            poke8(puffer + i, 0);
+            poke64(lineBox, 0 - 1);
+            var v: int64 := _yamlFindPath(content, clen, puffer as pchar, i, lineBox);
+            abschnitte := abschnitte + 1;
+            if (v >= 0) {
+                gefunden := abschnitte;
+                if (outLine != 0) { poke64(outLine, peek64(lineBox)); }
+            } else {
+                i := plen;          // ab hier kann kein laengeres Praefix stehen
+            }
+        }
+        i := i + 1;
+    }
+    free(lineBox, 8);
+    free(puffer, plen + 1);
+    return gefunden;
+}
+
 // #1312: Schreibt einen verschachtelten Pfad. Liefert 1, wenn zustaendig und
 // erledigt, sonst 0 (dann uebernimmt der flache Weg).
 //
@@ -467,6 +528,79 @@ fn _yamlSetNested(doc: int64, path: pchar, value_str: pchar): int64 {
         var rest: int64 := _yamlNextLine(content, line, clen);
         while (rest < clen && out < BUF - 1) { poke8(tmp + out, StrCharAt(content, rest)); out := out + 1; rest := rest + 1; }
     } else {
+        // #2972: Hier wurden die fehlenden Ebenen IMMER an das Dokumentende
+        // gehaengt -- auch dann, wenn der Elternknoten schon stand. Aus
+        //
+        //   server:
+        //     host: localhost
+        //
+        // wurde mit SetString(doc, "server.name", "prod") ein zweiter Block:
+        //
+        //   server:
+        //     host: localhost
+        //   server:
+        //     name: prod
+        //
+        // YAML mit zwei gleichnamigen Schluesseln auf derselben Ebene ist
+        // kein wohlgeformtes Dokument, und der Leseweg findet nur den ersten:
+        // ein anschliessendes GetString("server.name") gab still die Vorgabe
+        // zurueck. Wer schreibt und zur Sicherheit zurueckliest, bekam keinen
+        // Fehler, sondern seinen eigenen Vorgabewert.
+        //
+        // Jetzt wird das tiefste vorhandene Praefix gesucht und der Rest IN
+        // dessen Block eingefuegt -- hinter seine letzte Zeile, auf der
+        // passenden Einrueckung. Nur wenn nicht einmal der erste Abschnitt
+        // existiert, wird am Ende angelegt (der alte Weg, dann richtig).
+        var lineBox2: int64 := alloc(8);
+        var vorhanden: int64 := 0;
+        var elternZeile: int64 := 0 - 1;
+        if (lineBox2 != 0) {
+            poke64(lineBox2, 0 - 1);
+            vorhanden := _yamlTiefstesPraefix(content, clen, path, plen, lineBox2);
+            elternZeile := peek64(lineBox2);
+            free(lineBox2, 8);
+        }
+
+        if (vorhanden > 0 && elternZeile >= 0) {
+            var eInd: int64 := _yamlIndentAt(content, elternZeile, clen);
+            var einfuegen: int64 := _yamlBlockEnd(content, clen, elternZeile, eInd);
+            // alles bis zum Blockende uebernehmen
+            var a1: int64 := 0;
+            while (a1 < einfuegen && out < BUF - 1) { poke8(tmp + out, StrCharAt(content, a1)); out := out + 1; a1 := a1 + 1; }
+            if (out > 0 && peek8(tmp + out - 1) != 10 && out < BUF - 1) { poke8(tmp + out, 10); out := out + 1; }
+            // die fehlenden Abschnitte, je Ebene zwei Leerzeichen tiefer
+            var segA: int64 := 0;
+            var nr: int64 := 0;
+            while (segA <= plen) {
+                var segB: int64 := segA;
+                while (segB < plen && StrCharAt(path, segB) != 46) { segB := segB + 1; }
+                if (nr >= vorhanden) {
+                    var sp2: int64 := 0;
+                    var soll: int64 := eInd + 2 * (nr - vorhanden + 1);
+                    while (sp2 < soll && out < BUF - 1) { poke8(tmp + out, 32); out := out + 1; sp2 := sp2 + 1; }
+                    var cj: int64 := segA;
+                    while (cj < segB && out < BUF - 1) { poke8(tmp + out, StrCharAt(path, cj)); out := out + 1; cj := cj + 1; }
+                    if (out < BUF - 1) { poke8(tmp + out, 58); out := out + 1; }
+                    if (segB >= plen) {
+                        if (out < BUF - 1) { poke8(tmp + out, 32); out := out + 1; }
+                        var vk: int64 := 0;
+                        while (vk < vlen && out < BUF - 1) { poke8(tmp + out, StrCharAt(value_str, vk)); out := out + 1; vk := vk + 1; }
+                    }
+                    if (out < BUF - 1) { poke8(tmp + out, 10); out := out + 1; }
+                }
+                nr := nr + 1;
+                if (segB >= plen) { segA := plen + 1; } else { segA := segB + 1; }
+            }
+            // und der Rest des Dokuments
+            var a2: int64 := einfuegen;
+            while (a2 < clen && out < BUF - 1) { poke8(tmp + out, StrCharAt(content, a2)); out := out + 1; a2 := a2 + 1; }
+            poke8(tmp + out, 0);
+            var w2: int64 := 0;
+            while (w2 <= out) { poke8(doc + w2, peek8(tmp + w2)); w2 := w2 + 1; }
+            free(tmp, BUF);
+            return 1;
+        }
+
         var j2: int64 := 0;
         while (j2 < clen && out < BUF - 1) { poke8(tmp + out, StrCharAt(content, j2)); out := out + 1; j2 := j2 + 1; }
         if (out > 0 && peek8(tmp + out - 1) != 10 && out < BUF - 1) { poke8(tmp + out, 10); out := out + 1; }
@@ -746,10 +880,47 @@ pub fn GetType(doc: int64, path: pchar): int64 {
     var content: pchar := doc as pchar;
     var clen: int64 := StrLen(content);
     var plen: int64 := StrLen(path);
-    var vstart: int64 := _yamlFindKey(content, clen, path, plen);
+    // #2972: Die Fundzeile mitnehmen -- fuer einen KNOTEN steht der Typ nicht
+    // auf seiner Zeile, sondern in der naechsten.
+    var zeileBox: int64 := alloc(8);
+    var vstart: int64 := 0 - 1;
+    var zeile: int64 := 0 - 1;
+    if (zeileBox != 0) {
+        poke64(zeileBox, 0 - 1);
+        vstart := _yamlFindPath(content, clen, path, plen, zeileBox);
+        zeile := peek64(zeileBox);
+        free(zeileBox, 8);
+    } else {
+        vstart := _yamlFindKey(content, clen, path, plen);
+    }
     if (vstart < 0) { return YAML_NULL; }
     var first: int64 := StrCharAt(content, vstart);
-    if (first == 0 || first == 10 || first == 13) { return YAML_NULL; }
+    if (first == 0 || first == 10 || first == 13) {
+        // #2972: Hier wurde YAML_NULL gemeldet. Ein Pfad ohne Wert auf der
+        // eigenen Zeile ist aber in der Regel ein KNOTEN -- von aussen war
+        // damit nicht feststellbar, ob ein Pfad eine Abbildung oder eine
+        // Folge ist, also auch nicht, ob ein Set darunter sinnvoll ist.
+        // Entschieden wird an der naechsten inhaltlichen Zeile mit groesserer
+        // Einrueckung: "- " heisst Folge, "name:" heisst Abbildung. Steht
+        // dort nichts, ist der Wert wirklich leer (YAML_NULL).
+        if (zeile < 0) { return YAML_NULL; }
+        var eInd: int64 := _yamlIndentAt(content, zeile, clen);
+        var nz: int64 := _yamlNextLine(content, zeile, clen);
+        while (nz < clen) {
+            var ind2: int64 := _yamlIndentAt(content, nz, clen);
+            var c2: int64 := StrCharAt(content, nz + ind2);
+            if (c2 == 10 || c2 == 13 || c2 == 0 || c2 == 35) {
+                nz := _yamlNextLine(content, nz, clen);      // leer/Kommentar
+            } else if (ind2 <= eInd) {
+                return YAML_NULL;                            // Block ist leer
+            } else if (c2 == 45) {
+                return YAML_SEQ;                             // "- eintrag"
+            } else {
+                return YAML_MAP;
+            }
+        }
+        return YAML_NULL;
+    }
     if (first == 116 || first == 84 || first == 102 || first == 70 ||
         first == 121 || first == 89 || first == 110 || first == 78) {
         return YAML_BOOL;
