@@ -9,12 +9,18 @@
 # AUSDRUECKLICH NOCH NICHTS ROT (#2946 Schritt 1 von 4) -- wer Schritt 4 vor
 # Schritt 3 macht, bekommt ein Ziel, das ab Tag eins auf eine Stilregel zeigt.
 #
-# GRENZE DER MESSUNG, und sie ist gross: der Linter betritt keine
-# Klassenmethode (#2958 -- `Lint()` steigt nicht in Mitglieder ab, und
-# LNK_CLASS_DECL ist 7, waehrend der Parser 69 baut). Gezaehlt ueber src/:
-# 3545 Methoden gegen 780 freie Funktionen. Die Zahlen unten decken also rund
-# 18 % der Funktionen. Solange #2958 offen ist, ist dieses Ziel eine
-# Sichtbarmachung und KEIN Abdeckungsnachweis.
+# #2958 hat die grosse Grenze dieser Messung aufgehoben: bis 1.2.62B betrat
+# der Linter keine Klassenmethode, die Zahlen deckten rund 18 % der Funktionen
+# in src/ (780 freie gegen 3545 Methoden) und src/parser.lyx meldete 0, weil
+# dort gar nichts geprueft wurde. Seither steigt `Lint()` in die
+# Mitgliedskette ab; dazu kamen fuenf falsche Knotennummern und die
+# Methoden-Aufrufform heraus. Gemessen am selben Bestand: 95 -> 236
+# Warnungen, und in beide Richtungen -- der Abstieg bringt Fundstellen dazu,
+# die berichtigten Nummern nehmen Falschmeldungen weg (src/std/map.lyx fiel
+# von 20 auf 0). `tests/linter_klassenmethoden_2958_test.sh` haelt die
+# Knotentabelle mit der des Parsers zusammen.
+#
+# Dieses Ziel macht AUSDRUECKLICH NICHTS ROT (#2946 Schritt 1 von 4).
 #
 # Mit WARN_ALL=1 kommen Stil- und Massregeln dazu (--warn-all, #2947).
 
@@ -49,5 +55,5 @@ if [ "$GESAMT" -gt 0 ]; then
   cut -d: -f1 "$ALLE" | sort | uniq -c | sort -rn | head -12 \
     | while read -r n d; do printf 'lint:   %5s  %s\n' "$n" "$d"; done
 fi
-echo "lint: Grenze -- Klassenmethoden werden NICHT geprueft (#2958), das sind 3545 von 4325 Funktionen in src/"
+echo "lint: Umfang -- freie Funktionen UND Klassenmethoden (#2958; bis 1.2.62B nur die freien, 780 von 4325)"
 exit 0

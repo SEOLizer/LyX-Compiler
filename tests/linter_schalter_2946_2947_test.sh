@@ -22,8 +22,10 @@
 # Stilregeln schweigen, waere auch von einem ganz abgeschalteten Linter
 # erfuellt.
 #
-# NICHT geprueft, weil offen: der Linter betritt keine Klassenmethode
-# (#2958). Dieser Test benutzt deshalb ausschliesslich freie Funktionen.
+# Dieser Test benutzt ausschliesslich freie Funktionen -- urspruenglich, weil
+# der Linter keine Klassenmethode betrat (#2958, seit 1.2.62C behoben), heute,
+# weil die Schalterwirkung von der Knotenart unabhaengig ist. Der Abstieg hat
+# seinen eigenen Test: tests/linter_klassenmethoden_2958_test.sh.
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
