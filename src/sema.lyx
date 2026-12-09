@@ -325,6 +325,10 @@ pub type Sema = class {
   pNodes:     int64;   // Parser.nodes buffer
   pNodeCount: int64;
   lyuDeklTiefe: int64;   // #2014/#1971: >0 = Importe einer .lyu-Deklaration werden verarbeitet
+  // #2948: >0, waehrend Pass1 ueber eine IMPORTIERTE Unit laeuft. Dieselbe
+  // Sema-Instanz fuehrt beide Laeufe; ohne die Unterscheidung meldete der
+  // Verdeckungshinweis auch dort, wo die Verdeckung gar nicht eintritt.
+  istImportPass1: int64;
   pToks:      int64;   // Parser.toks buffer
   pTokCount:  int64;
 
@@ -1200,6 +1204,38 @@ pub type Sema = class {
       PrintStr("warning(line "c);
       PrintInt(line);
       PrintStr("): "c);
+      PrintStrLn(msg);
+    }
+  }
+
+  // #2948: Hinweis mit einem Namen aus der Quelle. Dieselbe Zusammensetzung
+  // wie _errorNodeName darunter -- die beiden muessen uebereinstimmen; der
+  // Unterschied ist allein die Schwere (Hinweis statt Fehler, errorCount
+  // bleibt unberuehrt).
+  fn _warnNodeName(msg: pchar, ni: int64, name: pchar, nameLen: int64) {
+    var tokIdx: int64 := self.sn_tokIdx(ni);
+    var line: int64 := 0;
+    if (tokIdx >= 0 && tokIdx < self.pTokCount) {
+      line := self.sn_tokLine(tokIdx);
+    }
+    if self.errColl != 0 {
+      var mlen: int64 := StrLen(msg);
+      var tbuf: int64 := alloc(mlen + nameLen + 5);
+      memcpy(tbuf, msg as int64, mlen);
+      poke8(tbuf + mlen,     32);  // space
+      poke8(tbuf + mlen + 1, 39);  // '
+      memcpy(tbuf + mlen + 2, name as int64, nameLen);
+      poke8(tbuf + mlen + 2 + nameLen,     39);  // '
+      poke8(tbuf + mlen + 2 + nameLen + 1, 0);   // NUL
+      var ec: ErrorCollector := self.errColl as ErrorCollector;
+      ec.EcAdd(1, 1, self.curFile, line, tbuf as pchar);
+      free(tbuf, mlen + nameLen + 5);
+    } else {
+      PrintStr("hinweis(line "c);
+      PrintInt(line);
+      PrintStr("): '"c);
+      sys_write(1, name as int64, nameLen);
+      PrintStr("' "c);
       PrintStrLn(msg);
     }
   }
@@ -3101,7 +3137,13 @@ pub type Sema = class {
     // prueft ihre eigenen Importe wieder streng (Tiefe fuer sie auf 0).
     var lyuTiefeVor: int64 := self.lyuDeklTiefe;
     if (semaAusLyu != 0) { self.lyuDeklTiefe := 1; } else { self.lyuDeklTiefe := 0; }
+    // #2948: Dieser Pass1 laeuft ueber eine IMPORTIERTE Unit. Eine Funktion
+    // dort verdeckt kein Builtin (#2103) -- der Hinweis gehoert also nur an
+    // den Lauf der Wurzel-Unit.
+    var impVor: int64 := self.istImportPass1;
+    self.istImportPass1 := 1;
     self.Pass1(head);
+    self.istImportPass1 := impVor;
     self.lyuDeklTiefe := lyuTiefeVor;
 
     // #1567: Dieselbe Pruefung wie fuer das Wurzelmodul (#1135) — sie lief
@@ -5622,6 +5664,29 @@ pub type Sema = class {
     var name: pchar := self.sn_sVal(ni);
     var nlen: int64 := self.sn_sLen(ni);
     if (k == SNK_FUNC_DECL) {
+      // #2948: Eine eigene Funktion MIT RUMPF verdeckt ein Builtin gleichen
+      // Namens vollstaendig (ebnf.md 15.4, #2082) -- das ist festgelegt und
+      // gewollt. Gemeldet wird es trotzdem, wegen der Asymmetrie zwei Absaetze
+      // weiter in derselben Festlegung: eine Funktion einer IMPORTIERTEN Unit
+      // verdeckt den Builtin NICHT (#2103), der Aufruf geht dort an das
+      // Builtin. Gemessen mit 1.2.62A: `fn StrLen` in der Hauptdatei liefert
+      // 42, dieselbe Funktion in einer importierten Unit liefert 3.
+      //
+      // Derselbe Quelltext bedeutet also etwas anderes, je nachdem wo er
+      // steht. Wer eine Funktion in eine Unit verschiebt, aendert damit still
+      // die Bedeutung jedes Aufrufs -- genau dafuer ist ein Hinweis da.
+      //
+      // Hinweis, nicht Fehler: die Sprache erlaubt es ausdruecklich. Nur bei
+      // einem Rumpf, denn ohne Rumpf (extern fn, Vorwaertsdeklaration) tritt
+      // die Verdeckung nicht ein. Kosten im Bestand: null -- in src/ und std/
+      // traegt keine freie Funktion den Namen eines der 509 Builtins.
+      if (self.sn_c2(ni) >= 0 && self.istImportPass1 == 0) {
+        var vdSi: int64 := self.Lookup(name, nlen);
+        if (vdSi >= 0 && self.SymKind(vdSi) == SYM_BUILTIN) {
+          self._warnNodeName("verdeckt das Builtin gleichen Namens vollstaendig (ebnf.md 15.4); in einer importierten Unit ginge derselbe Aufruf an das Builtin (#2948)"c,
+                             ni, name, nlen);
+        }
+      }
       self._pushSym(name, nlen, SYM_FUNC, TY_VOID, ni);
       self._fnRecordSig(name, nlen, ni);   // #1264
     } else if (k == SNK_STRUCT_DECL) {
@@ -10699,6 +10764,7 @@ pub type Sema = class {
     // setzt unitTrusted erst DANACH (er kennt den Pfad), deshalb wird es hier
     // übernommen und nicht in Init().
     self.ffiTrusted := self.unitTrusted;
+    self.istImportPass1 := 0;   // #2948: die Wurzel-Unit ist kein Import
 
     // WP-L6: C(root) VOR Pass1 extrahieren — wird für Pruning-Entscheidungen benötigt
     self._collectParentCaps(head);
