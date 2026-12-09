@@ -1328,7 +1328,33 @@ MultiplicativeExpr  = UnaryExpr
 UnaryExpr           = ( "+" | "-" | "!" | "not" | "~" | "@" ) UnaryExpr
                     | CastExpr ;
 (* "@" Ident  = Adresse-von (address-of) eines Locals/Params → Slot-Adresse.
-   Codegen: ELF lea rax,[rbp+off]; LyxOS IRO_LOAD_LOCAL_ADDR (PR #872). *)
+   Codegen: ELF lea rax,[rbp+off]; LyxOS IRO_LOAD_LOCAL_ADDR (PR #872).
+
+   "Slot-Adresse" bedeutet je nach TYP des Locals zwei verschiedene Dinge,
+   und die Schreibweise unterscheidet sie nicht (#2939):
+
+   - bei einem SKALAREN Local ist der Slot der Speicherort des Wertes, `@x`
+     also die Adresse des Wertes;
+   - bei einem Local vom STRUCT- oder KLASSENtyp haelt der Slot einen ZEIGER.
+     `@r` ist dann die Adresse DES ZEIGERS; der Wert liegt bei `peek64(@r)`.
+
+   Gemessen mit lyxc 1.2.62A an `type Reg = packed struct { status: int8;
+   ctrl: int16; }` mit `r.status := 65` und `var skalar: int64 := 67`:
+
+     peek8(@skalar)        = 67    <- beim Skalar IST der Slot der Wert
+     peek8(peek64(@r))     = 65    <- status, richtig
+     peek8(@r)             = 208   <- ein Byte des gespeicherten ZEIGERS
+
+   Wer `@r` als Basisadresse eines Registerblocks nimmt -- die naheliegende
+   Schreibweise bei `packed struct` --, greift also still daneben. Die
+   Basisadresse ist `peek64(@r)`. Die FELDzugriffe (`r.status`) sind davon
+   unberuehrt.
+
+   `@r.status` (Adresse eines FELDES) gibt es nicht: die Regel sieht `@` nur
+   vor `Ident`. Ob `@` bei Struct-Locals direkt auf den Speicherort zeigen
+   soll oder eine eigene Form fuer "Basisadresse dieses Werts" dazukommt, ist
+   offen und in #2939 geführt -- eine Semantikaenderung braucht den Gegenbeleg,
+   dass sich der Bestand nicht auf die heutige Bedeutung stuetzt. *)
 
 CastExpr            = PostfixExpr [ ( "as" | "as" "?" | "is" ) Type ] ;
 

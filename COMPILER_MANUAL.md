@@ -7,9 +7,32 @@
 | **Document** | COMPILER-MANUAL-001 |
 | **Version** | 0.7.0-aerospace |
 | **Date** | 2026-04-03 |
-| **Status** | Released |
+| **Status** | historisch -- Momentaufnahme, siehe Hinweis unter dieser Tabelle |
 | **Compiler** | Lyx Compiler (lyxc) v0.7.0-aerospace |
-| **DO-178C** | TQL-5 Qualified |
+| **DO-178C** | nicht qualifiziert; Einordnung siehe den Hinweis unter dieser Tabelle (DO-330 Criterion 1, bei DAL A also TQL-1) |
+
+
+> **Stand und Geltung (#2937).** Version, Datum und Zahlen dieses Dokuments
+> beziehen sich auf `0.7.0-aerospace` vom 2026-04-03 und bleiben als
+> Zeitpunkt stehen. Der Compiler ist seither bei **1.2.62A**; die Zahlen
+> gelten für ein Erzeugnis, das es nicht mehr gibt, und sind nicht
+> nachfahrbar — das Dokument nennt keinen Befehl, keine Testdatei und kein
+> Make-Ziel. Es wird deshalb **nicht weitergepflegt** und ist kein Nachweis.
+>
+> Vor allem: **lyxc ist nicht qualifiziert.** Eine Qualifizierung nach DO-330
+> ist keine Eigenschaft, die ein Werkzeug von sich aus hat, und keine, die
+> der Hersteller sich selbst bescheinigt — sie entsteht in einem
+> Zertifizierungsvorhaben, gegen Werkzeuganforderungen, mit einem von der
+> Zulassungsbehörde akzeptierten Qualifizierungspaket, und gilt nur für
+> dessen Kontext. Die frühere Kopfzeile „TQL-5 Qualified" war zudem sachlich
+> die falsche Stufe: lyxc **erzeugt Code** und kann damit einen Fehler ins
+> Erzeugnis einbringen (DO-330 Criterion 1, bei DAL A also TQL-1). TQL-5 wäre
+> die Einstufung für ein Werkzeug, das Verifikation automatisiert, ohne Code
+> zu erzeugen. Die Werkzeuganforderungen, gegen die geprüft würde, existieren
+> nicht (#2921).
+>
+> Der offene Stand steht in den Issues #2912–#2929 (Redundanz, Heap-Verbot,
+> Aufrufgraph) und #2921 (Werkzeuganforderungen).
 
 ---
 

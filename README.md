@@ -208,9 +208,10 @@ lyxc --capabilities=compat  old_program.lyx  # disable sandbox (transition perio
 lyxc --self-test                             # run LCBS integration tests
 ```
 
-**Security audit output on every build:**
+**Security audit output on every build** (informational — see the Security
+section below; the score does not block the build, #2936):
 ```
-Sicherheits-Score: 40/40  (+10 FFI, +5 W^X, +5 RELRO, +10 grant, +5 seccomp, +5 landlock)
+Sicherheits-Score: 35/45  (PIE +0)   # /45 since PIE and canaries joined the tally
 ```
 
 ---
@@ -637,7 +638,7 @@ the compiler accepts but does not prove says so (#2936):
 
 These features are entirely optional and do not affect ordinary application development.
 None of them constitutes a qualification: lyxc is **not** a qualified tool. For the
-classification under DO-330 see `work/do178c-audit.md` §4.
+classification: lyxc **generates code**, so it falls under DO-330 Criterion 1 — at DAL A that would be TQL-1, not TQL-5. The tool requirements such a qualification would be assessed against do not exist (#2921).
 
 ---
 
