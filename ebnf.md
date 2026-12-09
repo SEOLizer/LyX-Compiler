@@ -1,6 +1,6 @@
-# Lyx 1.2.61F — Canonical EBNF Grammar
+# Lyx 1.2.62A — Canonical EBNF Grammar
 
-> Stand 2026-12-08, gegen lyxc 1.2.61F geprueft. Die Keyword-Liste in
+> Stand 2026-12-09, gegen lyxc 1.2.62A geprueft. Die Keyword-Liste in
 > Abschnitt 2.1 wurde Wort fuer Wort gegen den Compiler verifiziert; die
 > Typgrammatik in Abschnitt 7 ist um Funktions- und Methodenzeiger ergaenzt,
 > und die match-Produktion in Abschnitt 12 entspricht jetzt dem Parser.
@@ -73,7 +73,12 @@ StringChar          = ? any Unicode scalar value except '"', '\', CR, LF ? ;
 
 EscapeSequence      = "\\" ( "n" | "r" | "t" | "\\" | '"' | "'" | "0"
                              | "x" HexDigit HexDigit ) ;
-HexDigit            = "0".."9" | "a".."f" | "A".."F" ;
+(* HexDigit ist in Abschnitt 1 definiert (Zeile 29). Hier stand bis 1.2.61F
+   eine zweite, gleichbedeutende Fassung in der Schreibweise `"0".."9"` --
+   ein fremder Dialekt: die Legende dieses Dokuments nennt `…` als
+   Bereichszeichen, und `..` ist der Bereichsoperator der SPRACHE
+   (Abschnitt 7, Abschnitt 14). Eine Erweiterung haette nur eine der beiden
+   Stellen getroffen (#2933). *)
 
 BoolLiteral         = "true" | "false" ;
 NullLiteral         = "null" ;
@@ -182,7 +187,7 @@ Otherwise, "defer" remains a normal identifier.
 # 3. Program Structure
 
 ```ebnf
-Program             = [ UnitDecl ] { TopDecl } EOF ;
+Program             = { ModuleDocAttr } [ UnitDecl ] { TopDecl } EOF ;
 
 UnitDecl            = [ IntegrityAttr ] "unit" [ DotPath ] ";" ;
 
@@ -198,6 +203,7 @@ TopDecl             = ImportDecl
                     | EnumDecl
                     | DimDecl
                     | UtypeDecl
+                    | ModuleDocAttr
                     | Directive ;
 
 ImportDecl          = "import" ImportItem { "," ImportItem } ";" ;
@@ -224,7 +230,19 @@ Directive           = IoCheckDirective
                     | OverflowCheckDirective
                     | BoundsCheckDirective
                     | DebugInfoDirective
-                    | OptimizationLevelDirective ;
+                    | OptimizationLevelDirective
+                    | CpuDirective ;
+
+(* #2935: CpuDirective stand bis 1.2.61F in keiner Aufzaehlung -- definiert,
+   aber nirgends eingehaengt. `Directive` ist die richtige Stelle, weil sie
+   sowohl in TopDecl als auch in Statement vorkommt, und genau das nimmt der
+   Uebersetzer an (gemessen mit 1.2.61F: `@cpu(avx2)` auf Modulebene und im
+   Funktionsrumpf uebersetzen beide, beide ueber _parseAtCpu). Was die
+   Direktive im RUMPF bedeuten soll, ist damit noch nicht entschieden: heute
+   hebt sie die Stufe programmweit und bis zum Ende der Uebersetzung an, auch
+   fuer Funktionen, die nichts zusagen (#2942, am Erzeugnis gemessen). Faellt
+   die Entscheidung auf "im Rumpf unzulaessig", ist diese Einhaengung auf
+   TopDecl einzuengen. *)
 
 IoCheckDirective            = "@io_check" "(" BoolLiteral ")" ";" ;
 OverflowCheckDirective      = "@overflow_check" "(" BoolLiteral ")" ";" ;
@@ -366,7 +384,7 @@ NestedFnDecl        = "fn"
                       Block ;
 
 ExternFnDecl        = [ "@cap" "(" CapabilityPath ")"
-                      | CapabilitiesAttr ]
+                      | CapabilityAttr ]
                       "extern"
                       "fn"
                       Ident
@@ -612,21 +630,27 @@ TupleType           = "(" Type "," Type ")" ;
    Typalias verwendet:
 
        type Cb = fn(int64): int64;
-       var f: Cb := dbl;          (* Funktionsname als Wert *)
+       var f: Cb := dbl;          // Funktionsname als Wert
        f(21)
 
    Ein Methodenzeiger fuehrt den Empfaenger als ersten Parameter und bindet
    beim Zuweisen die Instanz; intern ist er ein 16-Byte-Paar {Code, Daten}:
 
        type TM = method(TC): int64;
-       btn.on_click := form.Handle;   (* bindet form als self *)
+       btn.on_click := form.Handle;   // bindet form als self
        btn.on_click(rcv)
 
    Der Typ darf inline geschrieben werden (`var f: fn(int64): int64 := g;`) --
    als lokale Variable, als Parameter und als Feld. Bis 1.0.11B stuerzte der
    AUFRUF eines inline geschriebenen fn-Zeigers ab, weil der Aufrufpfad ihn nur
    am Namen eines Typalias erkannte (#1003); der Typalias war deshalb die
-   einzige verlaessliche Form. *)
+   einzige verlaessliche Form.
+
+   Die beiden Anmerkungen im Beispiel stehen als Doppelschraegstrich, nicht
+   als ISO-Kommentar: ISO-EBNF-Kommentare schachteln NICHT. Ein eingebetteter
+   Kommentar beendet mit seiner Schlussklammer den aeusseren, und der Rest
+   dieses Blocks waere danach formal Grammatik -- dieselbe Falle wie in
+   Abschnitt 16 (#2932), hier zweimal. *)
 
 FnPtrType           = "fn" "(" [ FnPtrParams ] ")" [ ":" Type ] ;
 
@@ -817,7 +841,7 @@ Statement           = Block
                     | Directive
                     | ConstDecl
                     | VarDecl
-                    | TupleUnpackStmt
+                    | TupleVarDecl
                     | NestedFnDecl
                     | AssignStmt
                     | IncDecStmt
@@ -837,14 +861,19 @@ Statement           = Block
                     | AsmStmt
                     | ExprStmt ;
 
-TupleUnpackStmt     = "var"
-                      Ident
-                      ","
-                      Ident
-                      { "," Ident }
-                      ":="
-                      Expr
-                      ";" ;
+(* #2935: Die Zerlegung ist in Abschnitt 5 als TupleVarDecl definiert und
+   dort oben in dieser Aufzaehlung eingehaengt. Bis 1.2.61F stand hier eine
+   zweite Regel `TupleUnpackStmt`, die dieselbe Sache zweimal und beide Male
+   falsch beschrieb: nur `var` statt VarKind, und `{ "," Ident }` fuer beliebig
+   viele Namen. Gemessen mit 1.2.61F: `var`, `let` und `co` gehen alle, `_` ist
+   an jeder der beiden Stellen erlaubt, und drei Namen melden
+   `Parse error: expected :=, got ','` -- es sind GENAU ZWEI, so wie
+   TupleVarDecl es sagt. Die Zerlegung gibt es nur im Rumpf: auf Modulebene
+   nimmt der Parser sie an und verwirft sie ersatzlos, es entsteht KEINER der
+   beiden Namen (#2940). Die rechte Seite wird ausserdem nicht auf "liefert
+   ein Paar" geprueft -- `var a, b := 7;` uebersetzt, `b` wird still 0
+   (#2941). Beides ist hier bewusst NICHT in die Grammatik geschrieben: die
+   Regel nennt die gewollte Form. *)
 
 AssignStmt          = LValue ":=" Expr ";" ;
 
@@ -1120,7 +1149,9 @@ LiteralPattern      = Literal ;
 
 RangePattern        = RangeBound ".." [ RangeBound ] ;
 
-RangeBound          = [ "-" ] IntLiteral ;
+(* RangeBound ist in Abschnitt 7 definiert (bei RangeClause) und gilt hier
+   unveraendert. Bis 1.2.61F stand die Regel hier ein zweites Mal, wortgleich
+   (#2933). *)
 
 (* #1113: Grenzen sind EINSCHLIESSLICH, wie beim Bereichstyp in Abschnitt 7.
    Die obere Grenze darf fehlen (`case 13001.. =>`), die untere nicht. Bei
@@ -1522,7 +1553,7 @@ NewExpr             = "new" Type "(" [ ArgList ] ")"
    vergessene Feld die Pruefung auf 0. #1848 macht die Zusicherung
    verbindlich; der lyxos-Zweig nullt seither selbst.
 
-   Auf freistehenden Zielen (arm-cm*, esp32*) gibt es `new` NICHT: kein
+   Auf freistehenden Zielen (arm-cm…, esp32…) gibt es `new` NICHT: kein
    Betriebssystem, kein Allokator, keine Quelle fuer Speicher, der den Aufruf
    ueberlebt. Der Uebersetzer meldet das (#1783 fuer arm-cm, #1848 fuer
    xtensa); bis dahin lieferte er dort still einen Nullzeiger. *)
@@ -1772,6 +1803,22 @@ Abgedeckt durch `tests/inline_fnptr_test.sh`. (#1003)
 
 ---
 
+## 20.2 Nicht-Eigenschaften der Safety-Mittel
+
+Was ein Werkzeug mit `@dal`, `@flight_crit` und `@redundant` NICHT zusagt,
+gehoert aufgeschrieben: Schweigen liest sich an dieser Stelle wie eine Zusage
+(#2920).
+
+| Nicht-Eigenschaft | Lage |
+|---|---|
+| **Partitionierung** | Es gibt keinen Partitionsbegriff, keine MPU-/MMU-Unterstuetzung und keine Zeitpartitionierung. Funktionen verschiedener Kritikalitaet auf demselben Prozessor sind damit **nicht** nachweisbar voneinander entkoppelt; "Freedom from Interference" (DO-178C §2.4) ist mit den Mitteln dieser Werkzeugkette nicht zu zeigen. Ein ARINC-653-artiges Modell existiert nicht, auch nicht teilweise. |
+| **WCET in Zyklen** | `@wcet` zaehlt ITERATIONEN (siehe 20.1) und ist **keine Laufzeitschranke**. Eine Zyklenzahl braeuchte ein Mikroarchitekturmodell; jede Zahl in einer Kostentabelle waere erfunden und damit ein Beweisanschein. Eine WCET-Analyse muss extern kommen und `@wcet` als Iterationsschranke, nicht als Zeit, verwenden. Dazu gehoert ein Posten, den `@wcet` nicht sieht: der TMR-Voter kostet rund 64 Byte Code und drei Speicherzugriffe **je Lesezugriff**, inline an jeder Lesestelle. |
+| **`.meta_safe` beantwortet SEU-Erkennung, nicht Authentizitaet** | Die Seitenhashes in `.meta_safe` (Datei und Speicher) und der Sweep von `@integrity(mode: scrubbed)` rechnen **CRC32 (IEEE 802.3, `0xEDB88320`)**. Fuer die Erkennung zufaelliger Bitkipper ist das angemessen: alle 1- und 2-Bit-Fehler sowie Bursts bis 32 Bit werden zuverlaessig erkannt, die Nichterkennungswahrscheinlichkeit je verfaelschter Seite liegt bei 2^-32 — eine Zahl fuer die Sicherheitsargumentation, keine Null. Gegen **Manipulation** ist CRC32 wertlos (trivial faelschbar); dafuer braeuchte es SHA-256 (im Baum vorhanden) samt Signatur. Zum Vergleich die uebrigen Verfahren im Sicherheitspfad: LBF-Container und -Volumes CRC32C (Castagnoli), LBF-Quellhash im Genesis-Block SHA-256, Selbstbau-Fixpunkt (gen2 == gen3) SHA-256. |
+| **Unabhaengigkeit der Verifikation** | DO-178C fordert ab DAL C punktuell und ab DAL B/A breit Unabhaengigkeit zwischen Erstellung und Verifikation (Tabellen A-3..A-7, Spalte "with independence"). Im heutigen Arbeitsablauf dieses Baums ist sie nicht gegeben. Das ist keine Code-Frage, aber der Punkt, der eine Zertifizierung zuerst stoppt. |
+
+Die Anforderungen, gegen die sich die Safety-Mittel einzeln pruefen lassen,
+stehen in `doc/anforderungen-safety.md` (#2921).
+
 # 21. Grammar Completeness Checklist
 
 ```text
@@ -1917,19 +1964,22 @@ Effective capabilities rule:
 
 ## 22.1b ExternFnDecl mit @cap (WP-L5)
 
-```ebnf
-ExternFnDecl = [ "@cap" "(" CapabilityPath ")" ]
-               "extern" "fn" Ident "(" [ ParamList ] ")" [ ":" Type ]
-               "link" StringLiteral ";" ;
-```
+`ExternFnDecl` ist in **Abschnitt 6** definiert und traegt dort beide
+Attributkoepfe: `@cap("pfad")` fuer eine einzelne Capability und
+`CapabilityAttr` (`@capabilities([...])`) fuer eine Liste. Hier stand bis
+1.2.61F eine zweite Fassung, die nur `@cap` kannte -- zwei Definitionen
+derselben Regel, die sich im erlaubten Kopf unterschieden (#2934). Die
+Grammatik steht also nur an einer Stelle; dieser Abschnitt beschreibt allein
+die Bedeutung:
+
+`@cap(p)` verlangt vom Aufrufer die Capability `p`; ohne Attributkopf erbt die
+externe Funktion die Capabilities ihres Moduls.
 
 ## 22.1c UsesCallerCap (WP-L7)
 
-Vor einer Funktionsdeklaration (verkettet über `next`-Zeiger im AST):
-
-```ebnf
-UsesCallerCap = "@uses_caller_cap" "(" "[" CapabilityList "]" ")" ;
-```
+`UsesCallerCap` ist oben in diesem Abschnitt definiert (bei `CapabilityAttr`);
+bis 1.2.61F stand die Regel hier wortgleich ein zweites Mal (#2934). Sie steht
+vor einer Funktionsdeklaration (verkettet über `next`-Zeiger im AST).
 
 Der Compiler prüft an jedem Aufruf-Site, ob `C(Aufrufer) ⊇ uses_caller_cap_set`.
 

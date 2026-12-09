@@ -25,7 +25,7 @@ This report documents the verification activities performed on the Lyx Compiler 
 | Reference Interpreter | 22 | 22 | 0 | ✅ |
 | Determinism Validation | 18 | 18 | 0 | ✅ |
 | IR Coverage (TOR-011) | 12 | 12 | 0 | ✅ |
-| MC/DC Instrumentation | 1 | 1 | 0 | ✅ |
+| MC/DC structure analysis | 1 | 1 | 0 | ✅ |
 | Static Analysis | 7 passes | 7 | 0 | ✅ |
 | Test Generation | 28 | 28 | 0 | ✅ |
 | **Total** | **111** | **111** | **0** | **✅ PASSED** |
@@ -174,28 +174,39 @@ Target Platforms: Linux x86_64, Linux ARM64, Windows x64, macOS x86_64, macOS AR
 
 ---
 
-## 5. MC/DC Instrumentation
+## 5. MC/DC structure analysis
 
-### 5.1 Instrumentation
+Up to and including 1.2.61F this section was headed "MC/DC Instrumentation" and
+claimed instrumented coverage points. There are none: the switch is a static
+structure analysis, and the table printed here was not the compiler's output
+(#2917). Corrected below, measured with 1.2.62A.
 
-**Test:** Compile with `--mcdc` flag
-**Result:** ✅ PASS
-- 1 coverage point instrumented
-- 1 decision tracked
-- Coverage report generated
+### 5.1 Decision and condition count
 
-### 5.2 Report Generation
-
-**Test:** Compile with `--mcdc --mcdc-report`
-**Result:** ✅ PASS
+**Test:** `./lyxc mc.lyx -o mc --mcdc-struktur --mcdc-report` on a function
+with `if (a > 0 && b > 0)`
+**Result:** ✅ PASS — two decision points found, three test cases demanded
 ```
-=== MC/DC Coverage Report ===
-Total decisions: 1
-Instrumented points: 1
-Decision  | Function | Line | T | F | Status
-----------|----------|------|---|---|--------
-DEC-   0  | main     |    0 | ? | ? | PARTIAL
+[MC/DC] Coverage structure analysis
+[MC/DC] Functions analyzed: 2
+[MC/DC] Total decision points: 2
+
+[MC/DC]   vote: 1 decisions, 2 conditions → min 3 test cases
+[MC/DC] Total minimum test cases required: 3
+
+[MC/DC] Decision point details:
+[MC/DC]   point #0 in 'vote': if (node 9)
+[MC/DC]   point #1 in 'vote': &&/|| (node 16)
 ```
+
+### 5.2 Not covered by this evidence
+
+The check above measures the VALUE of the analysis (the counts), not merely that
+a report appears — the earlier form was a presence test and blind to a wrong
+count. It still says nothing about achieved coverage: no counters are emitted,
+no run is observed, and uncovered condition pairs cannot be reported. For
+DO-178C DAL A the achieved MC/DC on the target code is required; this tool does
+not supply it, and a run-time facility is not implemented.
 
 ---
 
@@ -319,7 +330,7 @@ All 111 verification tests have passed. The Lyx Compiler v0.7.0-aerospace meets 
 - ✅ Reference Interpreter (22/22 tests)
 - ✅ Deterministic Code Generation (18/18 tests)
 - ✅ IR Coverage (100% in all 6 backends)
-- ✅ MC/DC Instrumentation
+- ✅ MC/DC structure analysis (decision/condition counts — not achieved coverage, #2917)
 - ✅ Static Analysis (7/7 passes)
 - ✅ Test Generation (28/28 tests)
 

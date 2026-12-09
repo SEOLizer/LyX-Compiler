@@ -1,0 +1,122 @@
+# Anforderungen an die Safety-Mittel
+
+Stand: 1.2.62A · Issue: #2921
+
+Diese Datei ist **kein** DOORS-Ersatz und beschreibt nicht die Sprache. Sie
+fuehrt allein fuer die Safety-Mittel (`@redundant`, `@integrity`,
+`@flight_crit`, `@wcet`, `@stack_limit`, `@dal`, `--verify-tmr`,
+`--mcdc-struktur`, `.meta_safe`) nummerierte, **einzeln verifizierbare**
+Anforderungen auf.
+
+## Warum es diese Ebene gibt
+
+Nach DO-330 sind `@wcet`, `@stack_limit`, `@flight_crit` und `--verify-tmr`
+**Criterion-2**-Werkzeuge (sie wuerden eine Verifikation ersetzen und koennten
+einen Fehler uebersehen), also TQL-4. Die Qualifizierung verlangt
+Tool-Anforderungen und Tests **gegen diese Anforderungen**. Vorhanden waren
+bisher Sprachspezifikation (`ebnf.md`) und Arbeitsplaene (`work/*.md`), aber
+keine Ebene dazwischen: jeder Test prueft damit das aktuelle Verhalten, nicht
+eine Zusage — und ist als Nachweis nicht verwertbar.
+
+## Gebrauch
+
+- Jede Anforderung hat eine Nummer, die sich nicht aendert. Wird eine
+  Anforderung falsch, wird sie **ersetzt** (neue Nummer) und die alte als
+  `ZURUECKGEZOGEN` mit Grund stehen gelassen — wer eine Nummer in einem Test
+  liest, muss sie wiederfinden.
+- Die Spalte **Nachweis** nennt die Datei, die sie prueft. Steht dort `—`, ist
+  die Anforderung **nicht** nachgewiesen; das ist eine Aussage, kein Versehen.
+- Ein neuer Test zu einem Safety-Mittel traegt die Nummer im Namen der Pruefung
+  oder im Kommentar. Umgekehrt verweist der Attributkommentar im Codegen auf
+  die Nummer. Dann ist die Kette in **beide** Richtungen pruefbar.
+- Was die Mittel ausdruecklich NICHT zusagen, steht in `ebnf.md` 20.2 — eine
+  Anforderung, die dort als Nicht-Eigenschaft steht, gehoert hier nicht hin.
+
+## SR-TMR — `@redundant` (TMR)
+
+| Nr | Anforderung | Nachweis |
+|---|---|---|
+| SR-TMR-01 | Eine `@redundant`-Variable wird dreifach abgelegt. | — nicht nachgewiesen: `tests/tmr_test.lyx` prueft den Wert-Rundlauf (Initialisierung, Zuweisung, mehrere Variablen), nicht die Ablage. Ein Wert, der einfach abgelegt waere, erfuellte jede dieser Pruefungen |
+| SR-TMR-02 | Ein Lesezugriff liefert den Mehrheitswert aus den drei Kopien. | — nicht nachgewiesen: eine Kopie gezielt zu verfaelschen braucht einen Adress-Operator, den es nicht gibt (Vermerk im Kopf von `tests/tmr_test.lyx`). Nachweisbar waere es am ERZEUGNIS (drei Lesezugriffe und ein Vergleichspaar je Lesestelle) |
+| SR-TMR-03 | Bei 2:1 wird die Minderheit auf den Mehrheitswert geheilt. | — nicht nachgewiesen, derselbe Grund wie SR-TMR-02 |
+| SR-TMR-04 | Bei drei verschiedenen Werten (1/1/1) wird **kein** Wert geliefert, sondern ein Fehlerzustand hergestellt. | — offen, #2912 (heute wird still Kopie B genommen und der Doppelfehler geloescht) |
+| SR-TMR-05 | Jede Umgehung des Voters wird gemeldet; unter `--verify-tmr` als Fehler. | `tests/verify_tmr_test.sh` |
+| SR-TMR-06 | Die drei Kopien liegen nicht unmittelbar hintereinander, damit ein gemeinsamer Ausfallmodus (benachbarte Zellen, eine Cachezeile) ausgeschlossen ist. | — offen, #2916 |
+| SR-TMR-07 | Korrigierte 2:1-Faelle und erkannte Doppelfehler sind zur Laufzeit abfragbar. | — offen, #2914 |
+| SR-TMR-08 | `@redundant` ist auf **jedem** Ziel entweder umgesetzt oder ein harter Fehler, nie eine stille Nicht-Operation. | — offen, #2913 (arm64/riscv/lyxos schweigen) |
+
+## SR-FC — `@flight_crit`
+
+| Nr | Anforderung | Nachweis |
+|---|---|---|
+| SR-FC-01 | Der Prolog loescht die MXCSR-Masken fuer *invalid* und *divide-by-zero*, der Epilog stellt den alten Wert wieder her. | `tests/flight_crit_test.sh` |
+| SR-FC-02 | Eine entstehende NaN loest SIGFPE aus; der Handler nennt das Attribut und den Funktionsnamen und endet mit 134. | `tests/flight_crit_test.sh` |
+| SR-FC-03 | Die Zusage gilt dynamisch, also auch fuer alles, was die annotierte Funktion ruft. | `tests/flight_crit_transitiv_test.sh` |
+| SR-FC-04 | Eine Allokation im Geltungsbereich wird gemeldet — **jede**, unabhaengig vom Namen des Builtins und ueber Unit- und Methodengrenzen hinweg. | teilweise `tests/flight_crit_heap_test.sh`; offen #2925, #2926, #2928 |
+| SR-FC-05 | Die Pruefung bricht nicht ab, auch nicht bei grossen Aufrufgraphen; eine Grenze wird gemeldet, nicht stillschweigend ueberschritten. | — offen, #2927 (ab 511 Funktionen plus Rekursion SIGSEGV) |
+| SR-FC-06 | Die Panikmeldung nennt den Namen der Funktion, in der die Ausnahme entstand, und nur dort. | — offen, #2929 (Meldung nennt `@flight_crit` auch ausserhalb, mit leerem Namen) |
+| SR-FC-07 | Zugesagt sind NaN und Division durch 0. Ueberlauf, Unterlauf und Ungenauigkeit bleiben maskiert (`ebnf.md` 20.1). Was `ebnf.md` zusagt und was trappt, muss uebereinstimmen. | — offen, #2929 (Ueberlauf-Inf trappt nicht, `ebnf.md` nennt "NaN oder Inf") |
+
+## SR-WCET — `@wcet`
+
+| Nr | Anforderung | Nachweis |
+|---|---|---|
+| SR-WCET-01 | Die Schranke zaehlt ITERATIONEN, kumulativ ueber geschachtelte Schleifen; sie ist keine Zeit- und keine Zyklenschranke (`ebnf.md` 20.2). | `tests/wcet_test.sh` |
+| SR-WCET-02 | Nicht abzaehlbare Konstrukte (berechnete Grenzen, `repeat/until`, C-artiges `for`, Rekursion, Aufruf ohne eigene Schranke) sind ein **harter Fehler**, kein stiller Durchlass. | `tests/wcet_test.sh` |
+| SR-WCET-03 | Traegt der Gerufene selbst `@wcet`, geht dessen Schranke in die Summe ein. | `tests/wcet_test.sh` |
+
+## SR-SL — `@stack_limit`
+
+| Nr | Anforderung | Nachweis |
+|---|---|---|
+| SR-SL-01 | Die Rahmengroesse der annotierten Funktion wird gegen die Schranke in Bytes geprueft. | `tests/stack_limit_test.sh` |
+| SR-SL-02 | Eine annotierte Funktion darf nicht rekursiv sein, auch nicht indirekt ueber den Aufrufgraphen. | `tests/stack_limit_test.sh` |
+| SR-SL-03 | Die Summe entlang der Aufrufkette wird geprueft, nicht nur der Einzelrahmen. | — offen, #2919 |
+
+## SR-INT — `@integrity` und `.meta_safe`
+
+| Nr | Anforderung | Nachweis |
+|---|---|---|
+| SR-INT-01 | `.meta_safe` traegt die Seitenhashes des Codes; `MetaSafeVerify` rechnet ueber die DATEI, `MetaSafeVerifyMemory` ueber die geladenen Seiten. | `tests/meta_safe_test.lyx` (unversehrtes Erzeugnis, CRC-Testvektoren). Der verfaelschte Fall ist nicht geprueft |
+| SR-INT-02 | Die Hashtabelle liegt im Format v2 dreifach vor; gelesen wird per Mehrheitsentscheid, und drei verschiedene Kopien sind ein EIGENER Fall (-3), kein Rueckfall auf die erste. | — nicht nachgewiesen: `tests/meta_safe_test.lyx` prueft CRC-Testvektoren, `MetaSafeVerify() == 0` am unversehrten Erzeugnis und `GetPageHash`; der Fall dreier verschiedener Kopien kommt darin nicht vor |
+| SR-INT-03 | Schreiber und Leser bestimmen den Codeoffset auf **demselben** Weg; eine feste Zahl ist unzulaessig. | — offen, #2915 (Leser liest 176 fest, Schreiber bekommt ihn seit #2144 dynamisch) |
+| SR-INT-04 | Das Verfahren ist CRC32 (IEEE 802.3) und beantwortet SEU-Erkennung, nicht Authentizitaet (`ebnf.md` 20.2). | `ebnf.md` 20.2, `COMPILER_MANUAL.md` 6.2a |
+| SR-INT-05 | `@integrity` ist auf jedem Ziel entweder umgesetzt oder ein harter Fehler (#1917). | `tests/integrity_test.sh` |
+
+## SR-DAL — `@dal`
+
+| Nr | Anforderung | Nachweis |
+|---|---|---|
+| SR-DAL-01 | Die Stufe wird auf ihre Argumentform geprueft; unbekannte Stufen werden abgewiesen. | `tests/attribute_test.sh` (`@dal(Z)` abgewiesen, `@dal(A)` angenommen) |
+| SR-DAL-02 | Die Stufe erbt entlang des Aufrufgraphen: eine von DAL A gerufene Funktion ist mindestens DAL A. | — offen, #2918 |
+| SR-DAL-03 | `@dal` weist **nichts** nach und wird als Vermerk gemeldet (`ebnf.md` 20.1). | `tests/wcet_test.sh` (Meldung "NICHT nachgewiesen" bleibt) |
+
+## SR-MCDC — `--mcdc-struktur`
+
+| Nr | Anforderung | Nachweis |
+|---|---|---|
+| SR-MCDC-01 | Gezaehlt werden Entscheidungen und ihre Bedingungen; `&&`/`\|\|` zaehlen je Bedingung, nicht als eine. | `tests/cli_schalter_z6_test.sh` (#1524) |
+| SR-MCDC-02 | Gemeldet wird die untere Schranke n+1 fuer die Zahl der Testfaelle. | `tests/cli_schalter_z6_test.sh` |
+| SR-MCDC-03 | Es wird **nichts** instrumentiert und nichts zur Laufzeit gemessen; die erreichte Abdeckung liefert das Werkzeug nicht (#2917). | `USER_GUIDE.md` 4.1, `COMPILER_MANUAL.md` 6.2 
+| SR-MCDCL-00 | Die erreichte MC/DC-Abdeckung (Zaehler, Zusammenfuehrung ueber Laeufe, Bericht der nicht abgedeckten Paare) ist als eigenes Mittel zu erbringen; die Anforderungen SR-MCDCL-* entstehen mit ihm. | — offen, #2943 |
+
+## Stellenliste `.meta_safe`-Format
+
+Drei Stellen muessen uebereinstimmen; eine Formataenderung ist erst
+vollstaendig, wenn alle drei und die Tests nachgezogen sind. Der Wechsel
+v1 -> v2 steht als #1877 im Kommentar, eine Liste der betroffenen Artefakte
+gab es bis #2921 nicht — und genau dort sitzt #2915.
+
+| Rolle | Stelle |
+|---|---|
+| Schreiber | `src/lyxc.lyx` (`ms_appendMetaSafe`, `ms_crc32`, `LYU_META_OFF_CODELEN`) |
+| Leser | `std/meta_safe.lyx` (`MetaSafeVerify`, `MetaSafeVerifyMemory`, `_ms_crc32`) |
+| Codegen-Tabelle fuer `@integrity(mode: scrubbed)` | `src/codegen_x86.lyx` (eigene Tabelle im Datenbereich, siehe Kommentar bei `ms_crc32`) |
+| Tests | `tests/meta_safe_test.lyx`, `tests/integrity_test.sh` |
+
+## Nicht in dieser Datei
+
+- Was die Mittel nicht zusagen: `ebnf.md` 20.2 (Partitionierung, WCET in
+  Zyklen, Authentizitaet, Unabhaengigkeit der Verifikation).
+- Die Sprachgrammatik: `ebnf.md`.
+- Arbeitsplaene und Rueckblicke: `work/*.md`.
