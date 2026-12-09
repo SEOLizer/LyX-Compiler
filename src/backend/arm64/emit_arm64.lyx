@@ -25,6 +25,7 @@ import src.std.alloc;
 import src.emit_write;   // #1968: _irStrLenVorspann
 import src.backend.win_arm64;   // #2795: WAB_API_* -- EINE Tabelle fuer die Importe
 import src.backend.linux_syscalls;   // #2021
+import src.backend.cpu_merkmale;   // #2868: Merkmalsmaske aus --target-cpu/@cpu
 pub con ARM64_X0:  int64 := 0;
 pub con ARM64_X1:  int64 := 1;
 pub con ARM64_X2:  int64 := 2;
@@ -174,6 +175,12 @@ pub type EmitARM64 = class {
   // winPatchBuf holds 16-byte records: {codeOffset:i64, helperId:i64}.
   // Helper IDs: 1=PrintStr, 2=PrintInt, 3=Exit, 4=Alloc, 5=Free.
   winMode:       int64;
+  // #2868: die zugesagten CPU-Merkmale als MASKE (Bits aus cpu_merkmale).
+  // AArch64-Merkmale sind kein aufsteigender Satz von Stufen wie auf x86 --
+  // FEAT_CRC32 ist ab Armv8.1 Pflicht, FEAT_AES optional, FEAT_SVE und
+  // FEAT_DotProd unabhaengig. Ein Stufenvergleich wie cg_cpuHat waere hier
+  // eine Zusage, die mehr mitdeckt als genannt wurde (#1823).
+  cpuMaske:      int64;
   // #2451: Puffer mit einem Byte je Funktion (1 = erreichbar), 0 = kein
   // Weglassen. Gesetzt wird er nur fuer ein PROGRAMM: eine Shared Library
   // haelt ihre Exporte bereit, auch wenn sie niemand im eigenen Erzeugnis
@@ -254,6 +261,7 @@ pub type EmitARM64 = class {
 
     // WP-D2: Windows mode — off by default
     self.winMode       := 0;
+    self.cpuMaske      := 1 << CPUM_BASELINE;   // #2868: nur der Grundbestand
     self.lebendBuf     := 0;   // #2451: ohne Angabe wird nichts weggelassen
     self.winPatchCap   := 64;
     self.winPatchBuf   := alloc(self.winPatchCap * 16);
@@ -274,6 +282,35 @@ pub type EmitARM64 = class {
 
   // WP-D2: Windows mode helpers
   pub fn setWinMode(m: int64) { self.winMode := m; }
+
+  // #2868: Zusage setzen. Ohne Aufruf bleibt es beim Grundbestand -- also
+  // genau bei dem, was jedes AArch64 hat.
+  pub fn setCpuMaske(m: int64) { self.cpuMaske := m | (1 << CPUM_BASELINE); }
+
+  // Deckt die Zusage dieses Merkmal? EINE Bitpruefung, kein Vergleich: die
+  // Implikationen (+sve2 setzt +sve, +sha512 setzt +sha2) stehen in
+  // CpuMerkmalImpliziert und sind beim AUFLOESEN DES NAMENS schon angewandt.
+  fn a64CpuKann(bit: int64): int64 {
+    if ((self.cpuMaske & (1 << bit)) != 0) { return 1; }
+    return 0;
+  }
+
+  // Wie a64CpuKann, aber mit Abbruch und Begruendung -- dieselbe Disziplin wie
+  // cg_cpuVerlange auf x86 (codegen_x86.lyx). Ein Default, der stattdessen
+  // etwas Plausibles emittiert, waere hier eine stille Fehlfunktion am Geraet:
+  // der Befehl fehlt und das Programm stirbt mit SIGILL.
+  fn a64CpuVerlange(bit: int64) {
+    if (self.a64CpuKann(bit) != 0) { return; }
+    EPrintStr("error: emit_arm64: diese Stelle braucht "c);
+    EPrintStr(CpuMerkmalName(bit));
+    EPrintStrLn(", die Ziel-CPU deckt es nicht (#2868)."c);
+    EPrintStr("  Entweder mit --target-cpu="c);
+    EPrintStr(CpuMerkmalName(bit));
+    EPrintStrLn(" uebersetzen oder die Funktion mit @cpu(...) auszeichnen."c);
+    EPrintStrLn("  Ohne Zusage darf hier nichts emittiert werden: auf einer CPU ohne das"c);
+    EPrintStrLn("  Merkmal endet der Befehl in SIGILL."c);
+    exit(1);
+  }
   // #2451: siehe IrErreichbare in src/ir.lyx.
   pub fn setLebend(buf: int64) { self.lebendBuf := buf; }
   pub fn getWinPatchBuf(): int64 { return self.winPatchBuf; }
@@ -2437,6 +2474,10 @@ pub type EmitARM64 = class {
     if id == 407 { return 1; }   // StrTrim
     if id == 569 { return 1; }   // mulhi
     if id == 570 { return 1; }   // umulhi
+    if id == 567 { return 1; }   // fma (#2871: FMADD, Grundbestand)
+    if id >= 589 && id <= 592 { return 1; }   // crc32b/x/cb/cx (#2872)
+    if id >= 560 && id <= 563 { return 1; }   // AES-Block (#2873)
+    if id >= 593 && id <= 595 { return 1; }   // Mehrwortaddition (#2874)
     if id == 210 { return 1; }   // memcpy  (#1842: byteweise Schleife)
     if id == 216 { return 1; }   // memset
     if id == 235 { return 1; }   // ArgvGet (#2110: nur ein Lesezugriff)
@@ -3019,6 +3060,275 @@ pub type EmitARM64 = class {
     // zusammen sind sie das 128-Bit-Produkt. Dieselbe Bedeutung wie
     // `imul rsi`/`mul rsi` auf x86 (codegen_x86.lyx:21171 ff.) — die beiden
     // muessen uebereinstimmen.
+    } else if id >= 593 && id <= 595 {
+      // #2874: Mehrwortarithmetik mit PSTATE-Uebertrag.
+      //
+      // Der Uebertrag ist ZUSTAND ZWISCHEN ZWEI OPERATIONEN, kein Wert. Darum
+      // ist der Schnitt das ARRAY und nicht das Wort: ein Builtin je
+      // Wortschritt muesste den Uebertrag ueber den Speicher fuehren, und
+      // genau das rechnet std/i128.lyx heute schon in Lyx (I128AddCarry gibt
+      // ihn ueber einen Zeiger zurueck). Dieselbe Begruendung wie bei
+      // aes_enc_block (#2383) und ghash_blocks (#2390).
+      //
+      // DIE KETTE MUSS GESCHLOSSEN BLEIBEN. ADCS liest und schreibt das
+      // C-Flag von PSTATE, und AArch64 hat keine Variante, die es unangetastet
+      // laesst -- jeder Befehl mit S-Suffix dazwischen zerstoert die Kette.
+      // Der Codegen emittiert CMP/SUBS an Stellen, die man nicht erwartet
+      // (Schleifengrenzen, Bereichspruefungen), und ein Spill kaeme noch dazu.
+      // Deshalb steht die Schleife HIER als geschlossene Folge, und deshalb
+      // zaehlt sie mit SUB + CBNZ herunter und nicht mit SUBS: SUB ohne
+      // S-Suffix laesst die Flags in Ruhe. Laden und Speichern tun das
+      // ohnehin.
+      //
+      // Derselbe Schnitt gilt fuer die x86-Seite (#2862) -- zwei Modelle fuer
+      // dieselbe Rechnung im Baum waeren die Lage, aus der hier schon mehrfach
+      // stille Fehler entstanden sind (#1799, #1803, #1806).
+      //
+      // ADCS/SBCS und MUL/UMULH sind AArch64-GRUNDBESTAND: keine
+      // Merkmalsfrage, kein Gate, kein Rueckfall. Und UMULH fasst die Flags
+      // NICHT an -- auf x86 ist genau das der Grund, warum eine
+      // Schulmultiplikation ohne MULX die Uebertragskette bricht.
+      var mpB: int64 := argBase;
+      if (mpB < 0) { mpB := 0; }
+      self.emitLdur(ARM64_X0, ARM64_X29, self.slotOff(mpB));       // dst
+      self.emitLdur(ARM64_X1, ARM64_X29, self.slotOff(mpB + 1));   // a
+      self.emitLdur(ARM64_X2, ARM64_X29, self.slotOff(mpB + 2));   // b bzw. n
+      self.emitLdur(ARM64_X3, ARM64_X29, self.slotOff(mpB + 3));   // n bzw. Wort
+      if id == 595 {
+        // mp_mul_add(dst, a, n, w): dst[0..n-1] += a[0..n-1] * w, Rueckgabe
+        // ist der Uebertrag aus dem hoechsten Wort. Das ist die innere
+        // Schleife der Schulmultiplikation.
+        //
+        // Die Argumentfolge ist (dst, a, n, w), also liegt n in x2 und w in
+        // x3. Fuer MUL/UMULH wird w nach x4 geholt, weil x2/x3 die Zaehlung
+        // tragen.
+        self.emit32(0xAA0303E4);          // MOV x4, x3            w
+        self.emit32(0xAA0203E3);          // MOV x3, x2            n
+        self.emit32(0xAA1F03E5);          // MOV x5, xzr           Uebertrag
+        var mmEnde: int64 := self.codeLen;
+        self.emit32(0xB4000003);          // CBZ x3, <ende>        (nachgetragen)
+        var mmSchleife: int64 := self.codeLen;
+        self.emit32(0xF8408426);          // LDR x6, [x1], #8      a[i]
+        self.emit32(0x9B047CC7);          // MUL  x7, x6, x4       untere 64 Bit
+        self.emit32(0x9BC47CC8);          // UMULH x8, x6, x4      obere 64 Bit
+        self.emit32(0xF9400009);          // LDR x9, [x0]          dst[i]
+        self.emit32(0xAB0900E7);          // ADDS x7, x7, x9
+        self.emit32(0xBA1F0108);          // ADCS x8, x8, xzr      Uebertrag hoch
+        self.emit32(0xAB0500E7);          // ADDS x7, x7, x5       alter Uebertrag
+        self.emit32(0x9A1F0105);          // ADC  x5, x8, xzr      neuer Uebertrag
+        self.emit32(0xF8008407);          // STR x7, [x0], #8
+        self.emit32(0xD1000463);          // SUB x3, x3, #1        (flagfrei!)
+        var mmZiel: int64 := (mmSchleife - self.codeLen) / 4;
+        self.emit32(0xB5000003 | ((mmZiel & 524287) << 5));   // CBNZ x3, <schleife>
+        // CBZ-Ziel nachtragen: hinter die Schleife.
+        var mmSprung: int64 := (self.codeLen - mmEnde) / 4;
+        poke32(self.codeBuf + mmEnde, 0xB4000003 | ((mmSprung & 524287) << 5));
+        self.emit32(0xAA0503E0);          // MOV x0, x5            Uebertrag zurueck
+      } else {
+        // mp_add(dst, a, b, n) bzw. mp_sub(dst, a, b, n). Rueckgabe ist der
+        // Uebertrag bzw. der Unterlauf als 0/1.
+        //
+        // Das erste Wort rechnet ADDS/SUBS (Uebertrag herein ist 0), alle
+        // weiteren ADCS/SBCS. Das ist nicht Geschmack: das C-Flag vorzubelegen
+        // braeuchte wieder einen flagsetzenden Befehl.
+        //
+        // Drei Ausgaenge, und der Unterschied ist wichtig: bei n == 0 ist der
+        // Uebertrag 0, aber das C-Flag traegt dann noch das Ergebnis einer
+        // FREMDEN Rechnung. Ein CSET an dieser Stelle haette daraus einen
+        // zufaelligen Uebertrag gemacht -- deshalb springt der Nullfall auf ein
+        // eigenes MOV x0, xzr und nicht auf das CSET.
+        var mpNull: int64 := self.codeLen;
+        self.emit32(0xB4000003);          // CBZ x3, <null>        (nachgetragen)
+        self.emit32(0xF8408425);          // LDR x5, [x1], #8
+        self.emit32(0xF8408446);          // LDR x6, [x2], #8
+        if id == 593 {
+          self.emit32(0xAB0600A5);        // ADDS x5, x5, x6
+        } else {
+          self.emit32(0xEB0600A5);        // SUBS x5, x5, x6
+        }
+        self.emit32(0xF8008405);          // STR x5, [x0], #8
+        self.emit32(0xD1000463);          // SUB x3, x3, #1
+        var mpFertigSpr: int64 := self.codeLen;
+        self.emit32(0xB4000003);          // CBZ x3, <fertig>      (nachgetragen)
+        var mpSchleife: int64 := self.codeLen;
+        self.emit32(0xF8408425);          // LDR x5, [x1], #8
+        self.emit32(0xF8408446);          // LDR x6, [x2], #8
+        if id == 593 {
+          self.emit32(0xBA0600A5);        // ADCS x5, x5, x6
+        } else {
+          self.emit32(0xFA0600A5);        // SBCS x5, x5, x6
+        }
+        self.emit32(0xF8008405);          // STR x5, [x0], #8
+        self.emit32(0xD1000463);          // SUB x3, x3, #1        (flagfrei!)
+        var mpZiel: int64 := (mpSchleife - self.codeLen) / 4;
+        self.emit32(0xB5000003 | ((mpZiel & 524287) << 5));   // CBNZ x3, <schleife>
+        // <fertig>: der Uebertrag aus dem letzten Wort. Bei der Subtraktion ist
+        // das C-Flag UMGEKEHRT belegt -- gesetzt heisst "kein Unterlauf",
+        // darum CC statt CS.
+        var mpFertig: int64 := self.codeLen;
+        if id == 593 {
+          self.emit32(0x9A9F37E0);        // CSET x0, cs
+        } else {
+          self.emit32(0x9A9F27E0);        // CSET x0, cc
+        }
+        var mpUeber: int64 := self.codeLen;
+        self.emit32(0x14000000);          // B <ende>              (nachgetragen)
+        var mpNullZiel: int64 := self.codeLen;
+        self.emit32(0xAA1F03E0);          // MOV x0, xzr
+        var mpEnde: int64 := self.codeLen;
+        poke32(self.codeBuf + mpNull,
+               0xB4000003 | ((((mpNullZiel - mpNull) / 4) & 524287) << 5));
+        poke32(self.codeBuf + mpFertigSpr,
+               0xB4000003 | ((((mpFertig - mpFertigSpr) / 4) & 524287) << 5));
+        poke32(self.codeBuf + mpUeber,
+               0x14000000 | (((mpEnde - mpUeber) / 4) & 67108863));
+      }
+    } else if id >= 560 && id <= 563 {
+      // #2873, Teil 1: AES-Block in Hardware. Vorher senkte ir_lower diese
+      // vier IDs auf arm64 zu IRO_PANIC, also nahm std/crypto/aes.lyx dort den
+      // Rueckfall -- und der ist die T-Table aus aescore.lyx. Auf x86 ist das
+      // seit #2383 nur noch der Rueckfall, auf ARM war es der NORMALFALL: fuer
+      // jedes Programm mit AES-GCM, einschliesslich TLS 1.3 (#2096). Ein
+      // Tabellenzugriff haengt am Datum, die Zugriffsfolge ist also ueber den
+      // Cache beobachtbar. Dieser Zweig schliesst damit nicht nur eine
+      // Durchsatzluecke, sondern einen Seitenkanal.
+      //
+      // DER SCHNITT IST ANDERS ALS AUF x86, und das ist die Falle des Issues:
+      //
+      //   x86: AESENC   = ShiftRows, SubBytes, MixColumns, DANN AddRoundKey
+      //   ARM: AESE     = AddRoundKey ZUERST, dann SubBytes, dann ShiftRows
+      //        AESMC    = MixColumns, als EIGENER Befehl danach
+      //
+      // Wer die x86-Folge 1:1 uebertraegt, verschluesselt mit verschobenem
+      // Rundenschluessel. Richtig ist, mit demselben rk-Feld (rounds+1
+      // Schluessel, wie x86 es erwartet):
+      //
+      //   v0 := src
+      //   (rounds-1) x { AESE v0, rk[i] ; AESMC v0 }
+      //   AESE v0, rk[rounds-1]          -- letzte Runde OHNE AESMC
+      //   EOR  v0, v0, rk[rounds]        -- der abschliessende AddRoundKey
+      //
+      // Die Zahl der Runden steht erst zur Laufzeit fest (128/192/256), darum
+      // eine echte Schleife mit SUBS/B.NE und nicht entrollter Code.
+      //
+      // Alle Worte mit aarch64-linux-gnu-as -march=armv8-a+crypto
+      // gegengerechnet, nicht aus einer Tabelle getippt.
+      // ZUSAGE ENTSCHEIDET DIE EMISSION, sie bricht hier aber NICHT die
+      // Uebersetzung ab -- anders als bei CRC32 (#2872). Der Unterschied ist
+      // nicht Geschmack: std/cpu/crc32_arm.lyx wird eigens importiert, wer sie
+      // nennt, will die Befehle. std/crypto/aes.lyx dagegen haengt an halb der
+      // stdlib (TLS, QUIC, zip); ein Abbruch ohne --target-cpu=+aes haette
+      // jedes arm64-Programm mit AES unuebersetzbar gemacht.
+      //
+      // Ohne Zusage steht hier derselbe LAUTE Abbruch, den ir_lower bisher als
+      // IRO_PANIC erzeugt hat: das Programm uebersetzt, und falls der Aufruf
+      // doch erreicht wird, endet es mit rc 1 statt still falsch zu
+      // verschluesseln. Die Weiche davor fragt CpuArmHasAES() (#2869).
+      if (self.a64CpuKann(CPUM_ARM_AES) == 0) {
+        self._emitAbbruchEins();
+      } else {
+      var aeB: int64 := argBase;
+      if (aeB < 0) { aeB := 0; }
+      self.emitLdur(ARM64_X0, ARM64_X29, self.slotOff(aeB));       // dst
+      self.emitLdur(ARM64_X1, ARM64_X29, self.slotOff(aeB + 1));   // src
+      if id == 562 || id == 563 {
+        // aes_imc(dst, src) und aes_subword(dst, src): ein Befehl, kein Plan.
+        self.emit32(0x3DC00020);          // LDR q0, [x1]
+        if id == 562 {
+          self.emit32(0x4E287800);        // AESIMC v0.16b, v0.16b
+        } else {
+          // aes_subword ist auf x86 AESENCLAST gegen einen Nullschluessel, also
+          // SubBytes UND ShiftRows. AESE gegen einen Nullschluessel rechnet
+          // AddRoundKey(0) und dann dasselbe -- gleiche Wirkung, gleicher Name.
+          self.emit32(0x4F00E401);        // MOVI v1.16b, #0
+          self.emit32(0x4E284820);        // AESE v0.16b, v1.16b
+        }
+        self.emit32(0x3D800000);          // STR q0, [x0]
+      } else {
+        self.emitLdur(ARM64_X2, ARM64_X29, self.slotOff(aeB + 2));   // rk bzw. drk
+        self.emitLdur(ARM64_X3, ARM64_X29, self.slotOff(aeB + 3));   // rounds
+        self.emit32(0x3DC00020);          // LDR q0, [x1]            Block laden
+        self.emit32(0xAA0203E4);          // MOV x4, x2              Schluesselzeiger
+        self.emit32(0xD1000465);          // SUB x5, x3, #1          rounds-1 Durchlaeufe
+        var aeSchleife: int64 := self.codeLen;
+        self.emit32(0x3CC10481);          // LDR q1, [x4], #16
+        if id == 560 {
+          self.emit32(0x4E284820);        // AESE  v0.16b, v1.16b
+          self.emit32(0x4E286800);        // AESMC v0.16b, v0.16b
+        } else {
+          // Die Entschluesselung ist dazu spiegelbildlich: AESD nimmt den
+          // Schluessel genauso zuerst, AESIMC ist der eigene Befehl danach.
+          // drk ist derselbe aequivalente inverse Plan, den x86 erwartet.
+          self.emit32(0x4E285820);        // AESD   v0.16b, v1.16b
+          self.emit32(0x4E287800);        // AESIMC v0.16b, v0.16b
+        }
+        self.emit32(0xF10004A5);          // SUBS x5, x5, #1
+        // B.NE zurueck zum Schleifenanfang. imm19 zaehlt WORTE und ist
+        // vorzeichenbehaftet; der Abstand ist hier klein und konstant, aber er
+        // wird gerechnet und nicht gezaehlt.
+        var aeZiel: int64 := (aeSchleife - self.codeLen) / 4;
+        self.emit32(0x54000001 | ((aeZiel & 524287) << 5));
+        self.emit32(0x3CC10481);          // LDR q1, [x4], #16
+        if id == 560 {
+          self.emit32(0x4E284820);        // AESE v0.16b, v1.16b    letzte Runde,
+        } else {
+          self.emit32(0x4E285820);        // AESD v0.16b, v1.16b    ohne MC/IMC
+        }
+        self.emit32(0x3DC00081);          // LDR q1, [x4]
+        self.emit32(0x6E211C00);          // EOR v0.16b, v0.16b, v1.16b
+        self.emit32(0x3D800000);          // STR q0, [x0]
+      }
+      }
+    } else if id >= 589 && id <= 592 {
+      // #2872: EIN SCHRITT der CRC-Restklassenrechnung, nicht "CRC ueber einen
+      // Puffer". CRC32X verrechnet acht Byte, CRC32B eines; Vorbelegung
+      // (0xFFFFFFFF), Endkomplement und die Restbytes stehen im Aufrufer
+      // (std/cpu/crc32_arm.lyx) -- genau die Stellen, an denen
+      // Implementierungen auseinanderlaufen.
+      //
+      // AArch64 hat BEIDE Varianten, und das ist der Unterschied zu x86:
+      //   CRC32B/H/W/X   Polynom 0x04C11DB7 -- IEEE 802.3 (zlib, gzip)
+      //   CRC32CB/CH/CW/CX  Polynom 0x1EDC6F41 -- Castagnoli
+      // Der SSE4.2-Befehl auf x86 rechnet nur Castagnoli. Vier getrennte
+      // Namen, weil eine Variantenverwechslung in diesem Baum schon ein Bug
+      // war (PR #799, falsche CRC-Variante in std/zlib.lyx).
+      //
+      // Kodierung gegen aarch64-linux-gnu-as gegengerechnet:
+      //   sf 0011010110 Rm 0100 sz Rn Rd   (0101 sz fuer die C-Variante)
+      // sz: 00=B 01=H 10=W 11=X; sf=1 nur bei X, weil dort Rm ein X-Register
+      // ist. Rd/Rn sind immer W -- das Ergebnis ist damit in x0 nullerweitert,
+      // und der Rest bleibt ohne Zutun 32-bittig.
+      self.a64CpuVerlange(CPUM_ARM_CRC);
+      var crcB: int64 := argBase;
+      if (crcB < 0) { crcB := 0; }
+      self.emitLdur(ARM64_X0, ARM64_X29, self.slotOff(crcB));       // laufender Rest
+      self.emitLdur(ARM64_X1, ARM64_X29, self.slotOff(crcB + 1));   // Datum
+      if id == 589 { self.emit32(0x1AC14000); }        // crc32b  w0, w0, w1
+      if id == 590 { self.emit32(0x9AC14C00); }        // crc32x  w0, w0, x1
+      if id == 591 { self.emit32(0x1AC15000); }        // crc32cb w0, w0, w1
+      if id == 592 { self.emit32(0x9AC15C00); }        // crc32cx w0, w0, x1
+    } else if id == 567 {
+      // #2871: fma(a, b, c) = a*b + c mit GENAU EINER Rundung. FMADD gehoert
+      // zum AArch64-Grundbestand, es gibt also nichts zu erfragen und keinen
+      // Rueckfall -- derselbe Fall wie SMULH/UMULH darunter.
+      //
+      // Operandenreihenfolge gegengelesen, nicht getippt: FMADD Dd, Dn, Dm, Da
+      // rechnet Da + Dn*Dm, der ADDEND ist der VIERTE Operand. Auf x86 ist es
+      // VFMADD213SD mit dem Addenden vorn; eine Verwechslung liefert a + b*c
+      // statt a*b + c und faellt bei a == b == c nicht auf.
+      //
+      // Die drei f64-Argumente liegen als IEEE-Bitmuster in Slots, wie bei
+      // fAdd & Co. Worte mit aarch64-linux-gnu-as gegengerechnet.
+      var fmaB: int64 := argBase;
+      if (fmaB < 0) { fmaB := 0; }
+      self.emitLdur(ARM64_X0, ARM64_X29, self.slotOff(fmaB));       // a
+      self.emitLdur(ARM64_X1, ARM64_X29, self.slotOff(fmaB + 1));   // b
+      self.emitLdur(ARM64_X2, ARM64_X29, self.slotOff(fmaB + 2));   // c
+      self.emit32(0x9E670000);   // FMOV d0, x0
+      self.emit32(0x9E670021);   // FMOV d1, x1
+      self.emit32(0x9E670042);   // FMOV d2, x2
+      self.emit32(0x1F410800);   // FMADD d0, d0, d1, d2   (= d2 + d0*d1)
+      self.emit32(0x9E660000);   // FMOV x0, d0
     } else if id == 569 || id == 570 {
       var mhB: int64 := argBase;
       if (mhB < 0) { mhB := 0; }

@@ -6,6 +6,7 @@
 import src.lexer;
 import src.std.alloc;
 import src.std.io;
+import src.backend.cpu_merkmale;   // #2868: EINE Tabelle fuer @cpu/--target-cpu
 
 // ============================================================================
 // AST Node Kind Constants
@@ -402,6 +403,9 @@ pub con CAP_FLAG_FASTPATH:   int64 := 1;   // WP-L1: NK_CAPABILITY_DECL.iVal bit
 
 pub type Parser = class {
   src:    pchar;   // source text pointer
+  // #2868: Maske eines Sammelnamens (+crypto) aus _cpuStufeAusName. Als Feld
+  // und nicht als zweiter Rueckgabewert, weil Lyx nur einen hat.
+  cpuSammelMaske: int64;
   srcLen: int64;
 
   // Token array (raw int64 buffer allocated via mmap)
@@ -5313,13 +5317,42 @@ pub type Parser = class {
   // Stellen aufgezaehlt wird (vor und nach `pub`, geschachtelt, Methode,
   // freie Funktion). Fuenf Kopien derselben Auswertung waeren fuenf Orte, an
   // denen der naechste Name fehlen kann.
+  // #2868: Die Namen stehen in src/backend/cpu_merkmale.lyx -- dieselbe
+  // Tabelle, die --target-cpu benutzt. Hier stand sie als vierfaches
+  // _tokTextEq; das war die zweite Abschrift, und als die ARM-Namen dazukamen,
+  // haette genau eine der beiden sie bekommen.
+  //
+  // Die ARM-Namen tragen ein '+'. Der Lexer macht daraus ZWEI Token (TK_PLUS,
+  // dann den Bezeichner), darum hier der Vorgriff auf das Plus und danach die
+  // KURZE Form der Tabelle.
+  //
+  // Rueckgabe ist weiter eine BITNUMMER (0..3 sind die x86-Stufen wie bisher,
+  // 8.. die ARM-Merkmale), -1 fuer unbekannt.
   fn _cpuStufeAusName(): int64 {
     var stufe: int64 := -1;
+    if (self.Check(TK_PLUS) != 0) {
+      self.Advance();
+      if (self.Check(TK_IDENT) != 0) {
+        var pOff: int64 := self._tokOff(self.cur);
+        var pLen: int64 := self._tokLen(self.cur);
+        stufe := CpuMerkmalBitAusArmKurz((self.src + pOff) as pchar, pLen);
+        if (stufe == CPUM_BIT_UNBEKANNT) {
+          // `+crypto` ist ein Sammelname und damit eine MASKE, kein Bit. Er
+          // wird hier abgelegt und vom Aufrufer verodert; -2 heisst "keine
+          // Bitnummer, aber kein Fehler".
+          var pSam: int64 := CpuMerkmalSammelnameArmKurz((self.src + pOff) as pchar, pLen);
+          if (pSam != 0) { self.cpuSammelMaske := pSam; stufe := 0 - 2; }
+          else { stufe := -1; }
+        }
+        self.Advance();
+      }
+      return stufe;
+    }
     if (self.Check(TK_IDENT) != 0) {
-      if      (self._tokTextEq(self.cur, "baseline"c) != 0) { stufe := 0; }
-      else if (self._tokTextEq(self.cur, "sse4"c)     != 0) { stufe := 1; }
-      else if (self._tokTextEq(self.cur, "avx2"c)     != 0) { stufe := 2; }
-      else if (self._tokTextEq(self.cur, "avx512"c)   != 0) { stufe := 3; }
+      var xOff: int64 := self._tokOff(self.cur);
+      var xLen: int64 := self._tokLen(self.cur);
+      stufe := CpuMerkmalBitAusName((self.src + xOff) as pchar, xLen);
+      if (stufe == CPUM_BIT_UNBEKANNT) { stufe := -1; }
       self.Advance();
     }
     return stufe;
@@ -5336,21 +5369,46 @@ pub type Parser = class {
   fn _parseCpuAttrArg(): int64 {
     self.Advance();   // (
     var maske: int64 := 0;
+    // Die AUSDRUECKLICH genannten Bits, getrennt von den implizierten.
+    var genannt: int64 := 0;
     var weiter: int64 := 1;
     while (weiter != 0) {
+      self.cpuSammelMaske := 0;
       var stufe: int64 := self._cpuStufeAusName();
-      if (stufe < 0) {
-        self._err("@cpu kennt nur baseline, sse4, avx2, avx512"c);
+      if (stufe == 0 - 2) {
+        maske := maske | self.cpuSammelMaske;
+        if (self.Check(TK_COMMA) != 0) { self.Advance(); }
+        else { weiter := 0; }
+      } else if (stufe < 0) {
+        self._err("@cpu kennt auf x86 baseline/sse4/avx2/avx512, auf AArch64 +crc/+aes/+pmull/+sha2/+sha512/+dotprod/+i8mm/+bf16/+fp16/+rng/+sve/+sve2/+lse/+crypto (#2868)"c);
         maske := 1;
         weiter := 0;
       } else {
-        if ((maske & (1 << stufe)) != 0) {
+        // #2868: Geprueft wird, ob dieser NAME schon dastand -- nicht, ob sein
+        // Bit schon gesetzt ist. Seit die Implikation in der Namensaufloesung
+        // sitzt, setzt `avx2` auch baseline/sse4 mit; `@cpu(baseline, avx2)`
+        // waere damit als Doppelnennung gemeldet worden. Gemessen an
+        // tests/cpu_verteiler_2198_test.sh, das genau diese Auszeichnung
+        // uebersetzt.
+        if ((genannt & (1 << stufe)) != 0) {
           // Dieselbe Stufe zweimal ist keine zweite Fassung, sondern ein
           // Schreibfehler -- und einer, der sonst still eine Fassung doppelt
           // erzeugt haette.
           self._err("@cpu: dieselbe Stufe zweimal genannt"c);
           weiter := 0;
         } else {
+          // KEINE Implikation an dieser Stelle, und darin liegt der
+          // Unterschied zwischen den beiden Masken: @cpu zaehlt die FASSUNGEN
+          // auf, die der Compiler erzeugen soll, nicht die Faehigkeiten, die er
+          // zusagt. Haette `@cpu(avx2)` hier baseline und sse4 mitgesetzt,
+          // waeren aus einer angeforderten Fassung drei geworden -- gemessen an
+          // tests/cpu_verteiler_2198_test.sh, das den Verteiler am Erzeugnis
+          // byteweise liest und je Fassung genau einen Sprung erwartet.
+          //
+          // Die Implikation gehoert zur ZUSAGE (--target-cpu, aufgeloest ueber
+          // CpuMerkmalImpliziert in lyxc.lyx): wer avx512 zusagt, verspricht
+          // damit auch avx2.
+          genannt := genannt | (1 << stufe);
           maske := maske | (1 << stufe);
           if (self.Check(TK_COMMA) != 0) { self.Advance(); }
           else { weiter := 0; }

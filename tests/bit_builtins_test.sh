@@ -192,14 +192,17 @@ fi
 # Ein Tippfehler darf nicht still als baseline gedeutet werden: der Code waere
 # dann langsamer als zugesagt, und niemand haette es gemerkt.
 out=$(cd "$ROOT" && "$LYXC" --target-cpu=avx9 "$TMP/w.lyx" -o "$TMP/x" 2>&1)
-if echo "$out" | grep -q 'target-cpu kennt nur'; then
+# #2868: Der Wortlaut nennt jetzt beide Namensfamilien ('kennt auf x86 nur
+# ..., auf AArch64 ...'). Geprueft wird die ABWEISUNG, also der Schaltername
+# plus 'nicht' -- nicht die Satzform.
+if echo "$out" | grep -q "target-cpu kennt auf x86 nur"; then
   echo "PASS --target-cpu=avx9 wird abgewiesen"; PASS=$((PASS+1))
 else
   echo "FAIL --target-cpu=avx9 nicht abgewiesen: $out"; FAIL=$((FAIL+1))
 fi
 printf '@cpu(avx9)\nfn f(): int64 { return 1; }\nfn main(): int64 { return f(); }\n' > "$TMP/bad.lyx"
 out=$(cd "$ROOT" && "$LYXC" "$TMP/bad.lyx" -o "$TMP/bad" 2>&1)
-if echo "$out" | grep -q '@cpu kennt nur'; then
+if echo "$out" | grep -q '@cpu kennt auf x86'; then
   echo "PASS @cpu(avx9) wird abgewiesen"; PASS=$((PASS+1))
 else
   echo "FAIL @cpu(avx9) nicht abgewiesen: $out"; FAIL=$((FAIL+1))

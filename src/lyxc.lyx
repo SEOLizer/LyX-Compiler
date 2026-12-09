@@ -31,6 +31,7 @@ import src.backend.arm64.emit_arm64;
 import src.backend.riscv.emit_riscv;
 import src.backend.arm_cm.emit_arm_cm;
 import src.backend.ziel_modell;   // #2552: LYX_TC_* + Zieleigenschaften (eine Quelle)
+import src.backend.cpu_merkmale;   // #2868: EINE Tabelle fuer --target-cpu/@cpu
 import src.backend.elf.write_elf;
 import src.backend.pe.write_pe;
 import src.backend.macho.write_macho;
@@ -461,6 +462,14 @@ pub type CompilerConfig = class {
   dumpList: bool;
   targetEnergy: int64;
   targetCpu: int64;   // #2191
+  // #2868: dieselbe Angabe als MASKE. Auf x86 traegt die Stufe (avx2 kann
+  // alles, was sse4 kann); auf AArch64 sind die Merkmale unabhaengig, dort ist
+  // nur die Maske richtig. Beide werden gesetzt, damit der x86-Pfad
+  // unveraendert bleibt.
+  targetCpuMaske: int64;
+  // Der genannte Name, fuer die Meldung bei falscher Familie. Die Pruefung
+  // kann nicht beim Parsen stattfinden: --target-cpu darf VOR --target stehen.
+  targetCpuName: pchar;
   dumpRelocs: bool;
   traceImports: bool;
   asmListing: bool;
@@ -737,6 +746,8 @@ pub type CompilerConfig = class {
     self.dumpList := false;
     self.targetEnergy := 0;
     self.targetCpu := 0;   // #2191: baseline, bis jemand etwas anderes verlangt
+    self.targetCpuMaske := 1 << CPUM_BASELINE;   // #2868
+    self.targetCpuName := 0 as pchar;
     self.dumpRelocs := false;
     self.traceImports := false;
     self.seccompTrap := false;
@@ -1005,6 +1016,41 @@ pub type CompilerConfig = class {
     // Set defaults
     if self.target == 0 {
       self.target := LYX_TC_X86_64;
+    }
+    // #2868: Gehoert der genannte Merkmalsname ueberhaupt zu diesem Ziel?
+    // `--target=arm64 --target-cpu=avx2` muss LAUT scheitern. Still als
+    // baseline durchzugehen waere der Fall, in dem der Nutzer eine Zusage
+    // gegeben zu haben glaubt, die nirgends ankommt -- und das faellt erst am
+    // Geraet auf. Hier und nicht beim Parsen, weil --target-cpu VOR --target
+    // stehen darf.
+    if self.targetCpuName != 0 as pchar {
+      var tcFam: int64 := CpuMerkmalFamilieFuerZiel(self.target);
+      if tcFam == 0 {
+        EPrintStr("lyxc: --target-cpu gibt es fuer dieses Ziel nicht ("c);
+        EPrintStr(ZielName(self.target));
+        EPrintStrLn("): die Merkmalsachse ist bisher nur fuer x86-64 und AArch64 definiert (#2868)."c);
+        self.exitCode := 2;
+        return false;
+      }
+      var tcEigen: int64 := CpuMerkmalFamilienMaske(tcFam) | (1 << CPUM_BASELINE);
+      var tcFremd: int64 := self.targetCpuMaske & (0 - 1 - tcEigen);
+      if tcFremd != 0 {
+        EPrintStr("lyxc: --target-cpu="c);
+        EPrintStr(self.targetCpuName);
+        EPrintStr(" nennt ein Merkmal der falschen Architektur fuer --target="c);
+        EPrintStrLn(ZielName(self.target));
+        if tcFam == CPUM_FAM_ARM {
+          EPrintStr("  Fuer AArch64 gibt es: "c);
+          EPrintStrLn(CpuMerkmalListeArm());
+        } else {
+          EPrintStr("  Fuer x86-64 gibt es: "c);
+          EPrintStrLn(CpuMerkmalListeX86());
+        }
+        EPrintStrLn("  Ohne passende Zusage darf nichts emittiert werden: auf einer CPU ohne das"c);
+        EPrintStrLn("  Merkmal endet der Befehl in SIGILL (#2868)."c);
+        self.exitCode := 2;
+        return false;
+      }
     }
     if self.format == 0 {
       self.format := FORMAT_ELF;
@@ -1674,14 +1720,61 @@ pub type CompilerConfig = class {
     if StrStartsWith(arg, "--target-cpu=") {
       var cval: pchar := ((arg as int64) + 13) as pchar;
       var clen: int64 := StrLen(cval);
-      if      StrCmp(cval, "baseline"c) == 0 { self.targetCpu := 0; return; }
-      else if StrCmp(cval, "sse4"c)     == 0 { self.targetCpu := 1; return; }
-      else if StrCmp(cval, "avx2"c)     == 0 { self.targetCpu := 2; return; }
-      else if StrCmp(cval, "avx512"c)   == 0 { self.targetCpu := 3; return; }
-      EPrintStr("lyxc: --target-cpu kennt nur baseline, sse4, avx2, avx512 -- nicht '"c);
-      sys_write(2, cval, clen);
-      EPrintStrLn("'"c);
-      self.badArg := true;
+      // #2868: Die Namen stehen in src/backend/cpu_merkmale.lyx -- EINE
+      // Tabelle fuer Kommandozeile, @cpu-Attribut und Backends. Hier stand die
+      // Liste als vierfaches StrCmp, eine zweite Abschrift daneben in
+      // parser.lyx; genau das Muster, das in diesem Baum schon mehrfach
+      // auseinander gelaufen ist (#1799, #1803, #1806).
+      //
+      // Mehrere Namen durch Komma getrennt: --target-cpu=+crc,+aes. Auf x86
+      // bleibt ein einzelner Name der Normalfall.
+      var cmMaske: int64 := 0;
+      var cmAnf: int64 := cval as int64;
+      var cmI: int64 := 0;
+      var cmFehler: int64 := 0;
+      while (cmI <= clen) {
+        var cmEnde: int64 := 0;
+        if (cmI == clen) { cmEnde := 1; }
+        else { if (peek8((cval as int64) + cmI) == 44) { cmEnde := 1; } }
+        if (cmEnde != 0) {
+          var cmLen: int64 := ((cval as int64) + cmI) - cmAnf;
+          if (cmLen <= 0) {
+            cmFehler := 1;
+          } else {
+            var cmBit: int64 := CpuMerkmalBitAusName(cmAnf as pchar, cmLen);
+            if (cmBit == CPUM_BIT_UNBEKANNT) {
+              var cmSam: int64 := CpuMerkmalSammelname(cmAnf as pchar, cmLen);
+              if (cmSam == 0) { cmFehler := 1; }
+              else { cmMaske := cmMaske | cmSam; }
+            } else {
+              cmMaske := cmMaske | CpuMerkmalImpliziert(cmBit);
+            }
+          }
+          cmAnf := (cval as int64) + cmI + 1;
+        }
+        cmI := cmI + 1;
+      }
+      if (cmFehler != 0) {
+        EPrintStr("lyxc: --target-cpu kennt auf x86 nur "c);
+        EPrintStr(CpuMerkmalListeX86());
+        EPrintStr(", auf AArch64 "c);
+        EPrintStr(CpuMerkmalListeArm());
+        EPrintStr(" -- nicht '"c);
+        sys_write(2, cval, clen);
+        EPrintStrLn("'"c);
+        self.badArg := true;
+        return;
+      }
+      self.targetCpuMaske := cmMaske | (1 << CPUM_BASELINE);
+      self.targetCpuName := cval;
+      // Die x86-Stufe bleibt, was sie war: die hoechste gesetzte x86-Stufe.
+      // Der ganze x86-Pfad haengt daran (cgCpuStufe) und soll sich durch #2868
+      // NICHT aendern -- der Nachweis dazu ist Bitgleichheit der Erzeugnisse
+      // gegen den Vorstand.
+      self.targetCpu := 0;
+      if ((cmMaske & (1 << CPUM_SSE4)) != 0)   { self.targetCpu := 1; }
+      if ((cmMaske & (1 << CPUM_AVX2)) != 0)   { self.targetCpu := 2; }
+      if ((cmMaske & (1 << CPUM_AVX512)) != 0) { self.targetCpu := 3; }
       return;
     }
 
@@ -1943,7 +2036,7 @@ pub type CompilerConfig = class {
     if StrCmp(arg, "--version"c) == 0 {
       PrintStr("lyxc"c);
       PrintStr(" "c);
-      PrintStrLn("1.2.61E"c);
+      PrintStrLn("1.2.61F"c);
       PrintStr("Build: "c);
       PrintStrLn("bootstrap"c);
       self.exitCode := 0;
@@ -1965,7 +2058,7 @@ pub type CompilerConfig = class {
       PrintStr("  Name: "c);
       PrintStrLn("lyxc"c);
       PrintStr("  Version: "c);
-      PrintStrLn("1.2.61E"c);
+      PrintStrLn("1.2.61F"c);
       PrintStr("  Build: "c);
       PrintStrLn("bootstrap"c);
       PrintStr("  Target: "c);
@@ -2223,7 +2316,7 @@ pub type CompilerConfig = class {
   }
 
   fn printHelp(): void {
-    PrintStrLn("lyxc 1.2.61E (bootstrap)");
+    PrintStrLn("lyxc 1.2.61F (bootstrap)");
     PrintStrLn("Copyright (c) 2026 Andreas Roene. All rights reserved.");
     PrintStrLn("");
     PrintStrLn("Verwendung: lyxc <datei.lyx> [-o <ausgabe>] [--target=TARGET] [--arch=ARCH]");
@@ -2243,7 +2336,11 @@ pub type CompilerConfig = class {
     PrintStrLn("  --shared               Kurzform fuer --output-type=shared-lib (ELF .so)");
     PrintStrLn("  --android-api=N        Android API-Level (21..34+, Default 26)");
     PrintStrLn("  --target-energy=<1-5>  Energy-Ziel (1=Minimal, 5=Extreme)");
-    PrintStrLn("  --target-cpu=<stufe>   Mindest-CPU: baseline (Vorgabe), sse4, avx2, avx512");
+    PrintStrLn("  --target-cpu=<namen>   Mindest-CPU, mehrere durch Komma (#2868).");
+    PrintStrLn("                         x86-64:  baseline (Vorgabe), sse4, avx2, avx512");
+    PrintStrLn("                         AArch64: +crc, +aes, +pmull, +sha2, +sha512, +dotprod,");
+    PrintStrLn("                                  +i8mm, +bf16, +fp16, +rng, +sve, +sve2, +lse, +crypto");
+    PrintStrLn("                         Ein Name der falschen Architektur wird abgewiesen.");
     PrintStrLn("  --code-offset=N        N Fuellbytes vor dem Nutzercode (0..4096, nur Messung, #2339)");
     PrintStrLn("  --vex-selftest         VEX-Kodierungen ausgeben und beenden (#2192)");
     PrintStrLn("  --dump-asm             Disassemblat nach stdout");
@@ -2720,7 +2817,7 @@ pub type CompilerConfig = class {
       if self.target == LYX_TC_LYXOS {
         if self.kernelMode == 0 { cuDiagOs := 1; }   // OS_LINUX
       }
-      injectCgSystemConstants(cuCg, cfg_archCode(self), cuDiagOs);
+      injectCgSystemConstants(cuCg, cfg_archCode(self), cuDiagOs, self.targetCpuMaske);
       cuCg.ioCheckEnabled       := sema.ioCheckEnabled;
       cuCg.overflowCheckEnabled := sema.overflowCheckEnabled;
       if self.idxGegenprobe { cuCg.idxGegenprobe := 1; }   // #2316
@@ -2787,6 +2884,7 @@ pub type CompilerConfig = class {
         var cuLower: IRLower := new IRLower();
         cuLower.init(cuIr as int64, parser.nodes, parser.nodeCount, source, cuIr);
         cuLower.target        := self.target;
+        IrSetCpuMaske(self.targetCpuMaske);   // #2873
         cuLower.irIncludePath := self.includePath;
         cuLower.irStdPath     := self.stdPath;
         cuLower.irInsWurzel     := self.insWurzel as pchar;   // #2518
@@ -2939,7 +3037,7 @@ pub type CompilerConfig = class {
       // #2783: den eigenen Stand in die .lyu schreiben. Das Literal wird von
       // tools/next_version.sh mitgepflegt (dessen sed ersetzt JEDES "<ver>"c
       // in dieser Datei), steht also nicht als fuenfte lebende Stelle daneben.
-      lyw.LywErzeuger("1.2.61E"c, StrLen("1.2.61E"c));
+      lyw.LywErzeuger("1.2.61F"c, StrLen("1.2.61F"c));
       lyw.Serialize(inputFile, sema, self._lyuArchFuerZiel());
       var lyuPath: pchar;
       if outputFile != 0 as pchar {
@@ -3147,6 +3245,7 @@ pub type CompilerConfig = class {
       var dLower: IRLower := new IRLower();
       dLower.init(dMod as int64, parser.nodes, parser.nodeCount, source, dMod);
       dLower.target := self.target;
+      IrSetCpuMaske(self.targetCpuMaske);   // #2873: TARGET_HAS_* zur Uebersetzungszeit
       dLower.irIncludePath := self.includePath;   // #1693
       dLower.irSrcPath     := inputFile;          // #1961
       dLower.irSrcLen      := StrLen(inputFile);
@@ -3226,7 +3325,7 @@ pub type CompilerConfig = class {
       }
       cg.licenseKey    := self.licenseKey;
       cg.licenseKeyLen := self.licenseKeyLen;
-      injectCgSystemConstants(cg, cfg_archCode(self), cfg_osCode(self));  // WP-CS-05
+      injectCgSystemConstants(cg, cfg_archCode(self), cfg_osCode(self), self.targetCpuMaske);  // WP-CS-05
       cg.ioCheckEnabled       := sema.ioCheckEnabled;        // WP-CS-07
       if self.profileEnabled { cg.profileAll := 1; }         // #1370
       cg.overflowCheckEnabled := sema.overflowCheckEnabled;  // WP-CS-07
@@ -3381,7 +3480,7 @@ pub type CompilerConfig = class {
       cg.cgLyuArchDir := self.lyuArchDir;   // #2499: Architekturebene der .lyu
       cg.stdPath     := self.stdPath;
       cg.insWurzel     := self.insWurzel;   // #2518
-      injectCgSystemConstants(cg, cfg_archCode(self), cfg_osCode(self));  // WP-CS-05
+      injectCgSystemConstants(cg, cfg_archCode(self), cfg_osCode(self), self.targetCpuMaske);  // WP-CS-05
       cg.ioCheckEnabled       := sema.ioCheckEnabled;        // WP-CS-07
       if self.profileEnabled { cg.profileAll := 1; }         // #1370
       cg.overflowCheckEnabled := sema.overflowCheckEnabled;  // WP-CS-07
@@ -3438,7 +3537,7 @@ pub type CompilerConfig = class {
       cg.cgLyuArchDir := self.lyuArchDir;   // #2499: Architekturebene der .lyu
       cg.stdPath     := self.stdPath;
       cg.insWurzel     := self.insWurzel;   // #2518
-      injectCgSystemConstants(cg, cfg_archCode(self), cfg_osCode(self));  // WP-CS-05
+      injectCgSystemConstants(cg, cfg_archCode(self), cfg_osCode(self), self.targetCpuMaske);  // WP-CS-05
       cg.ioCheckEnabled       := sema.ioCheckEnabled;        // WP-CS-07
       if self.profileEnabled { cg.profileAll := 1; }         // #1370
       cg.overflowCheckEnabled := sema.overflowCheckEnabled;  // WP-CS-07
@@ -3497,6 +3596,7 @@ pub type CompilerConfig = class {
     var irPtr: int64 := irMod as int64;
     lower.init(irPtr, parser.nodes, parser.nodeCount, source, irMod);
     lower.target := self.target;  // WSP-05: steuert arch-spezifische asm-Mnemonic-Tabelle
+    IrSetCpuMaske(self.targetCpuMaske);   // #2873: TARGET_HAS_* zur Uebersetzungszeit
     // #1693: Ohne diese beiden las die IR-Strecke jeden Import stur relativ zum
     // Arbeitsverzeichnis — mit `-I` uebersetzte dieselbe Datei fuer Linux
     // fehlerfrei und fuer lyxos gar nicht.
@@ -3810,6 +3910,7 @@ pub type CompilerConfig = class {
     if funcCount > 0 {
       var emitter: EmitARM64 := new EmitARM64();
       emitter.init(irMod);
+      emitter.setCpuMaske(self.targetCpuMaske);   // #2868
       // WP-AND-02 Phase C: enable PIC global access + relocation recording.
       if self.outputType == OUTPUT_TYPE_SHARED_LIB {
         emitter.setSharedLib(1);
@@ -4068,6 +4169,7 @@ pub type CompilerConfig = class {
     if funcCount > 0 {
       var emitter: EmitARM64 := new EmitARM64();
       emitter.init(irMod);
+      emitter.setCpuMaske(self.targetCpuMaske);   // #2868
       emitter.emit();
       self._ffiOhneImportAbweisen(irMod, emitter.getExternBuf(), emitter.getExternCount(), "macos-arm64"c);   // #2169
       var irCodeLen: int64 := emitter.getCodeLen();
@@ -4175,6 +4277,7 @@ pub type CompilerConfig = class {
     if funcCount > 0 {
       var emitter: EmitARM64 := new EmitARM64();
       emitter.init(irMod);
+      emitter.setCpuMaske(self.targetCpuMaske);   // #2868
       // WP-D2: Windows mode — replace Linux syscalls with Windows API helper calls
       emitter.setWinMode(1);
       emitter.emit();
@@ -7062,7 +7165,7 @@ pub type CompilerConfig = class {
     j := StrConcat(j, ",\"compiler\":{"c);
     // tools/next_version.sh ersetzt jedes Literal "x.y.zS"c in dieser Datei
     // global; diese Stelle wird also mitgezogen und driftet nicht weg.
-    j := StrConcat(j, self._cpTxt("version"c, "1.2.61E"c));
+    j := StrConcat(j, self._cpTxt("version"c, "1.2.61F"c));
     j := StrConcat(j, ","c);
     j := StrConcat(j, self._cpFehlt("commit"c, "NO_COMMIT_IN_BINARY"c));
     j := StrConcat(j, ","c);
@@ -7557,6 +7660,16 @@ pub type CompilerConfig = class {
 // ============================================================================
 
 // WP-CS-05: map CompilerConfig.target → ARCH_* code (1=x86_64, 2=arm64, 3=riscv64, 4=arm_cm)
+// #2873: die Zusage aus --target-cpu als Maske, fuer die Konstanten
+// TARGET_HAS_*. Sie muessen zur UEBERSETZUNGSZEIT bekannt sein: die
+// Laufzeiterkennung (#2869) sagt, was die CPU kann, die Zusage sagt, was im
+// Erzeugnis STEHT. Wer nur die erste fragt, waehlt einen Weg, dessen Befehle
+// nicht emittiert wurden -- gemessen am Beispiel aus
+// tests/beispiel_aes_vector_test.sh, das damit auf rc 1 lief.
+fn cfg_cpuMaske(cfg: CompilerConfig): int64 {
+  return cfg.targetCpuMaske;
+}
+
 fn cfg_archCode(cfg: CompilerConfig): int64 {
   if cfg.target == LYX_TC_X86_64         { return 1; }
   if cfg.target == LYX_TC_MACOS_X86_64   { return 1; }
@@ -7616,7 +7729,7 @@ fn cfg_osCode(cfg: CompilerConfig): int64 {
 }
 
 // WP-CS-05: inject system constants into a Codegen conTable (for runtime usage).
-fn injectCgSystemConstants(cg: Codegen, arch: int64, os: int64): void {
+fn injectCgSystemConstants(cg: Codegen, arch: int64, os: int64, cpuM: int64): void {
   cg.AddBuiltinCon("ARCH_X86_64"c,  1);
   cg.AddBuiltinCon("ARCH_ARM64"c,   2);
   cg.AddBuiltinCon("ARCH_RISCV64"c, 3);
@@ -7645,6 +7758,16 @@ fn injectCgSystemConstants(cg: Codegen, arch: int64, os: int64): void {
   if os == 3   { b := 1; } else { b := 0; }  cg.AddBuiltinCon("TARGET_WINDOWS"c, b);
   if os == 4   { b := 1; } else { b := 0; }  cg.AddBuiltinCon("TARGET_BARE"c,    b);
   if os == 5   { b := 1; } else { b := 0; }  cg.AddBuiltinCon("TARGET_LYXOS"c,   b);
+  // #2868/#2873: dieselbe Liste wie in injectSystemConstants -- zwei
+  // Aufzaehlungen derselben Sache, und das ist hier Bestand (siehe den
+  // Kommentar zu _irEingebauteKonst). Wer eine erweitert, erweitert beide.
+  cg.AddBuiltinCon("TARGET_CPU_MASKE"c, cpuM);
+  if (cpuM & (1 << CPUM_ARM_CRC)) != 0     { b := 1; } else { b := 0; }  cg.AddBuiltinCon("TARGET_HAS_CRC"c, b);
+  if (cpuM & (1 << CPUM_ARM_AES)) != 0     { b := 1; } else { b := 0; }  cg.AddBuiltinCon("TARGET_HAS_AES"c, b);
+  if (cpuM & (1 << CPUM_ARM_PMULL)) != 0   { b := 1; } else { b := 0; }  cg.AddBuiltinCon("TARGET_HAS_PMULL"c, b);
+  if (cpuM & (1 << CPUM_ARM_SHA2)) != 0    { b := 1; } else { b := 0; }  cg.AddBuiltinCon("TARGET_HAS_SHA2"c, b);
+  if (cpuM & (1 << CPUM_ARM_DOTPROD)) != 0 { b := 1; } else { b := 0; }  cg.AddBuiltinCon("TARGET_HAS_DOTPROD"c, b);
+  if (cpuM & (1 << CPUM_ARM_SVE)) != 0     { b := 1; } else { b := 0; }  cg.AddBuiltinCon("TARGET_HAS_SVE"c, b);
 }
 
 // WP-CS-05: inject compile-time system constants into sema before Pass1/Pass2.
@@ -7678,6 +7801,18 @@ fn injectSystemConstants(sema: Sema, cfg: CompilerConfig): void {
   sema.InjectConBool("TARGET_WINDOWS"c, os == 3);
   sema.InjectConBool("TARGET_BARE"c,    os == 4);
   sema.InjectConBool("TARGET_LYXOS"c,   os == 5);
+  // #2868/#2873: die Zusage, nicht die Faehigkeit. TARGET_HAS_* ist wahr, wenn
+  // --target-cpu (bzw. @cpu) das Merkmal zugesagt hat, der Befehl also im
+  // Erzeugnis stehen DARF. Was die CPU zur Laufzeit kann, sagt
+  // std/cpu/features_arm.lyx (#2869) -- eine Weiche braucht BEIDES.
+  var cpuM: int64 := cfg_cpuMaske(cfg);
+  sema.InjectConInt("TARGET_CPU_MASKE"c, cpuM);
+  sema.InjectConBool("TARGET_HAS_CRC"c,     (cpuM & (1 << CPUM_ARM_CRC)) != 0);
+  sema.InjectConBool("TARGET_HAS_AES"c,     (cpuM & (1 << CPUM_ARM_AES)) != 0);
+  sema.InjectConBool("TARGET_HAS_PMULL"c,   (cpuM & (1 << CPUM_ARM_PMULL)) != 0);
+  sema.InjectConBool("TARGET_HAS_SHA2"c,    (cpuM & (1 << CPUM_ARM_SHA2)) != 0);
+  sema.InjectConBool("TARGET_HAS_DOTPROD"c, (cpuM & (1 << CPUM_ARM_DOTPROD)) != 0);
+  sema.InjectConBool("TARGET_HAS_SVE"c,     (cpuM & (1 << CPUM_ARM_SVE)) != 0);
   sema.InjectConBool("TARGET_IS_XTENSA"c, arch == 5);
 }
 
@@ -8111,7 +8246,7 @@ pub fn main(argc: int64, argv: pchar): int64 {
 
   // Print version banner unless suppressed with --quiet
   if not cfg.quiet {
-    PrintStr("lyxc 1.2.61E -- Copyright (c) 2026 Andreas Roene. All rights reserved.\n"c);
+    PrintStr("lyxc 1.2.61F -- Copyright (c) 2026 Andreas Roene. All rights reserved.\n"c);
   }
 
   // WP-BC-50: --unit-info <file> — read .lyu file, print metadata, exit

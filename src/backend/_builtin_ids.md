@@ -590,14 +590,14 @@ arbeiten auf 16-Byte-Bloecken im Speicher, weil Lyx keinen 128-Bit-Werttyp hat.
 
 | ID | Bedeutung | Lyx-Name | Ziele | Herkunft |
 |----|-----------|----------|-------|----------|
-| 560 | ganze Blockverschluesselung (`PXOR`, `AESENC`-Kette, `AESENCLAST`) | `aes_enc_block(dst, src, rk, rounds)` | x86-Familie (codegen_x86 direkt, lyxos ueber die ID); auf arm64/riscv/arm-cm/esp32 senkt ir_lower auf `IRO_PANIC` | #2383 |
-| 561 | ganze Blockentschluesselung (`AESDEC`/`AESDECLAST`, aequivalenter inverser Plan) | `aes_dec_block(dst, src, drk, rounds)` | wie 560 | #2383 |
-| 562 | `AESIMC` auf einem Block | `aes_imc(dst, src)` | wie 560 | #2383 |
-| 563 | `AESENCLAST` gegen einen Nullschluessel = tabellenfreies SubBytes | `aes_subword(dst, src)` | wie 560 | #2383 |
+| 560 | ganze Blockverschluesselung (`PXOR`, `AESENC`-Kette, `AESENCLAST`) | `aes_enc_block(dst, src, rk, rounds)` | x86-Familie (codegen_x86 direkt, lyxos ueber die ID); **arm64 seit #2873 in Hardware** (`AESE`+`AESMC`-Schleife, Gate `+aes`, ohne Zusage lauter Abbruch statt Befehl); riscv/arm-cm/esp32 weiter `IRO_PANIC` | #2383, #2873 |
+| 561 | ganze Blockentschluesselung (`AESDEC`/`AESDECLAST`, aequivalenter inverser Plan) | `aes_dec_block(dst, src, drk, rounds)` | wie 560; arm64 `AESD`+`AESIMC` | #2383, #2873 |
+| 562 | `AESIMC` auf einem Block | `aes_imc(dst, src)` | wie 560; arm64 `AESIMC` | #2383, #2873 |
+| 563 | `AESENCLAST` gegen einen Nullschluessel = tabellenfreies SubBytes | `aes_subword(dst, src)` | wie 560; arm64 `MOVI v1,#0` + `AESE` (gleiche Wirkung: SubBytes und ShiftRows) | #2383, #2873 |
 | 564 | GHASH ueber ganze Bloecke (`PCLMULQDQ`-Kette) | `ghash_blocks(z, h, data, blocks)` | wie 560 | #2390 |
 | 565 | Hardware-Zufall aus dem Rauschgenerator (`RDRAND`) | `rdrand64()` | wie 560 | #2390 |
 | 566 | Hardware-Saat (`RDSEED`) | `rdseed64()` | wie 560 | #2390 |
-| 567 | verschmolzene Multiplikation und Addition (`VFMADD213SD`) | `fma(a, b, c)` | x86-Familie; lyxos ueber die ID (`emit_lyxos` 2500) | #2403 |
+| 567 | verschmolzene Multiplikation und Addition (`VFMADD213SD`, auf AArch64 `FMADD`) | `fma(a, b, c)` | x86-Familie; lyxos ueber die ID (`emit_lyxos` 2500); **arm64/macos-arm64/windows-arm64/android-arm64 seit #2871** (`FMADD Dd,Dn,Dm,Da` rechnet `Da + Dn*Dm` -- der Addend ist der VIERTE Operand, anders als bei `VFMADD213SD`). riscv/arm-cm/xtensa bleiben beim lauten PANIC: dort gibt es den Befehl nicht | #2403, #2871 |
 
 | 568 | ganze SHA-256-Kompression (`SHA256RNDS2`/`MSG1`/`MSG2`) | `sha256_compress(state, data, blocks)` | #2391; ELF-x86 (0/1/5/6/13) **und lyxos (14) seit #2438**. Beide Backends rendern die Folge aus `src/backend/sha_ni.lyx` — eine Beschreibung, zwei Emitter; der Nachweis ist Byte-Gleichheit der Erzeugnisse. Zielabhaengig ist nur die Adresse der K-Tabelle (x86 Datensegment, lyxos hinter einem Sprung im Codestrom, RIP-relativ). arm64/riscv/arm-cm bleiben bei `IRO_PANIC`: die Befehle gibt es dort nicht, und `cpu_id` liefert 0 |
 
@@ -630,6 +630,13 @@ arbeiten auf 16-Byte-Bloecken im Speicher, weil Lyx keinen 128-Bit-Werttyp hat.
 | 586 | Linux-Syscall write (Nr. 64) | `PrintChar` | arm64/riscv ueber linux_syscalls | #2687; `write(1, &byte, 1)` statt einer neuen allgemeinen ID — der allgemeine Bereich ist ausgeschoepft. Das Byte liegt maskiert in einem Local, Adresse ueber IRO_LOAD_LOCAL_ADDR; setzt little-endian voraus (AArch64/RISC-V unter Linux) |
 | 587 | #2669 gesaettigte Byteaddition, 16 Bahnen | `v_add_u8s(a, b, ziel)` | x86 ueber den AST-Weg (codegen_x86, `paddusb`), lyxos ueber emit_lyxos mit denselben Bytes; arm64/riscv/arm-cm/xtensa sehen die ID NIE, weil ir_lower sie dort in peek8/poke8 + ADD/SUB/AND/SAR entfaltet | #2669 |
 | 588 | #2669 gesaettigte Bytesubtraktion, 16 Bahnen | `v_sub_u8s(a, b, ziel)` | wie 587, Mnemonic `psubusb` | #2669 |
+| 589 | CRC32-Schritt ueber ein Byte, Polynom 0x04C11DB7 (IEEE 802.3) | `crc32b(rest, byte)` | NUR arm64/macos-arm64/windows-arm64/android-arm64 (`crc32b w0,w0,w1`); jedes andere Ziel: lauter IRO_PANIC in ir_lower | #2872; Gate `+crc` (#2868). EIN SCHRITT, nicht CRC ueber einen Puffer -- Vorbelegung/Endkomplement stehen in std/cpu/crc32_arm.lyx |
+| 590 | CRC32-Schritt ueber acht Byte, Polynom 0x04C11DB7 | `crc32x(rest, wort)` | wie 589 (`crc32x w0,w0,x1`) | #2872; setzt little-endian voraus, wie 586 |
+| 591 | CRC32-Schritt ueber ein Byte, Polynom 0x1EDC6F41 (Castagnoli) | `crc32cb(rest, byte)` | wie 589 (`crc32cb w0,w0,w1`) | #2872; auf x86 rechnet der SSE4.2-Befehl NUR diese Variante -- dort offen als #2866 |
+| 592 | CRC32-Schritt ueber acht Byte, Polynom 0x1EDC6F41 | `crc32cx(rest, wort)` | wie 589 (`crc32cx w0,w0,x1`) | #2872 |
+| 593 | Mehrwortaddition mit PSTATE-Uebertrag | `mp_add(dst, a, b, n)` -> Uebertrag 0/1 | NUR arm64-Familie (`ADDS` + `ADCS`-Schleife, geschlossene Folge); x86 ist derselbe Schnitt vorgesehen (#2862, offen), jedes andere Ziel lauter IRO_PANIC | #2874; Schnitt ist das ARRAY, nicht das Wort -- der Uebertrag ist Zustand zwischen zwei Operationen |
+| 594 | Mehrwortsubtraktion | `mp_sub(dst, a, b, n)` -> Unterlauf 0/1 | wie 593 (`SUBS` + `SBCS`); C ist bei der Subtraktion umgekehrt belegt, darum `CSET cc` | #2874 |
+| 595 | Schulmultiplikation, innere Schleife | `mp_mul_add(dst, a, n, w)` -> Uebertrag | wie 593 (`MUL`/`UMULH` + `ADDS`/`ADCS`); UMULH ist flagneutral, darum laesst es sich mit der Kette verschraenken | #2874 |
 
 **Vier und nicht acht.** AESENC hat auf dieser Familie Latenz vier bei Durchsatz
 eins; vier unabhaengige Bloecke fuellen die Pipeline. Acht brauchen vier weitere
