@@ -660,93 +660,220 @@ pub fn WriteDocument(output: pchar, rootName: pchar, rootText: pchar, version: p
 // Output format: [type][nameLen][name][valueLen][value][childCount][childOffset...]
 // This is a simplified representation
 
-pub fn XMLToArray(xml: pchar, output: pchar): int64 {
-    if (xml == 0 || output == 0) { return 0; }
-    
-    var pos: int64 := 0;
-    
-    // Skip whitespace
-    pos := skipXmlSpace(xml, pos);
-    
-    // Check for XML declaration
+// ============================================================================
+// XMLToArray — flache Folge von Name/Text-Paaren (#2971)
+// ============================================================================
+//
+// Ergebnisformat, Eintraege unmittelbar hintereinander:
+//
+//   [nameLen lo][nameLen hi][name][textLen lo][textLen hi][text]
+//
+// Rueckgabe: Zahl der Eintraege (>= 1), 0 bei ungueltiger Eingabe,
+// -1 wenn `output` zu klein ist. XMLArrayEntrySize(eintrag) nennt die Laenge
+// eines Eintrags, damit der Aufrufer zum naechsten weitergehen kann.
+//
+// Bis 1.2.62D lieferte diese Funktion EINEN Eintrag: den Wurzelnamen und
+// alles von `>` bis zum ERSTEN `</`. Fuer
+//
+//   <config><name>server</name><port>8080</port></config>
+//
+// kam `config` / `<name>server` heraus -- abgeschnittenes Markup als "Text",
+// mit Erfolgsmeldung rc=1. Dazu drei weitere Stellen:
+//
+//   * eine stille Laengengrenze `outPos < 1024`, unabhaengig von der
+//     Puffergroesse des Aufrufers;
+//   * drei verschiedene Obergrenzen auf derselben Bytefolge (Name ungekappt
+//     geschrieben, 64 beim Lesen, 256 beim Text);
+//   * eine fehlende Wurzel wurde als Erfolg gemeldet: aus
+//     `<b>eins</b><c>zwei</c>` wurde `b`/`eins`, `<c>` verschwand still.
+//     `ParseString` meldet fuer dieselbe Lage seit #1423 korrekt 0.
+//
+// Jetzt gilt: ein Eintrag je KINDelement der Wurzel (Text bis zum eigenen
+// schliessenden Tag), oder ein Eintrag mit dem Wurzelnamen, wenn die Wurzel
+// keine Kinder hat. Attribute werden verworfen -- hier ausdruecklich und
+// nicht beilaeufig. Was diese Form nicht tragen kann, wird ABGEWIESEN statt
+// halb geliefert: Enkelelemente (Text eines Kindes enthaelt `<`), Text neben
+// Kindelementen, mehr als eine Wurzel, ein nicht passendes Schlusstag.
+// Die Obergrenze ist `outMax` und steht damit an EINER Stelle.
+
+// Laenge eines Eintrags in Byte -- fuer den Schritt zum naechsten.
+pub fn XMLArrayEntrySize(arr: pchar): int64 {
+    if (arr == 0) { return 0; }
+    var nameLen: int64 := StrCharAt(arr, 0) | (StrCharAt(arr, 1) << 8);
+    var textOff: int64 := 2 + nameLen;
+    var textLen: int64 := StrCharAt(arr, textOff) | (StrCharAt(arr, textOff + 1) << 8);
+    return textOff + 2 + textLen;
+}
+
+// Schreibt einen Eintrag nach output+outPos. Rueckgabe: neuer outPos, oder -1
+// wenn der Puffer nicht reicht.
+fn xmlPutEntry(output: pchar, outPos: int64, outMax: int64,
+               src: pchar, nameStart: int64, nameLen: int64,
+               textStart: int64, textLen: int64): int64 {
+    if (outPos < 0) { return 0 - 1; }
+    if (nameLen > 65535 || textLen > 65535) { return 0 - 1; }
+    var braucht: int64 := 2 + nameLen + 2 + textLen;
+    if (outPos + braucht > outMax) { return 0 - 1; }
+    StrSetChar(output, outPos, nameLen & 255); outPos := outPos + 1;
+    StrSetChar(output, outPos, (nameLen >> 8) & 255); outPos := outPos + 1;
+    var i: int64 := 0;
+    while (i < nameLen) {
+        StrSetChar(output, outPos, StrCharAt(src, nameStart + i));
+        outPos := outPos + 1;
+        i := i + 1;
+    }
+    StrSetChar(output, outPos, textLen & 255); outPos := outPos + 1;
+    StrSetChar(output, outPos, (textLen >> 8) & 255); outPos := outPos + 1;
+    i := 0;
+    while (i < textLen) {
+        StrSetChar(output, outPos, StrCharAt(src, textStart + i));
+        outPos := outPos + 1;
+        i := i + 1;
+    }
+    return outPos;
+}
+
+// Ueberspringt Attribute bis '>' oder '/'. Liefert die neue Position, oder -1
+// bei unvollstaendigem Tag.
+fn xmlSkipAttrs(xml: pchar, pos: int64): int64 {
+    while (true) {
+        var c: int64 := StrCharAt(xml, pos);
+        if (c == 0) { return 0 - 1; }
+        if (c == 62 || c == 47) { return pos; }
+        pos := skipXmlSpace(xml, pos);
+        c := StrCharAt(xml, pos);
+        if (c == 0) { return 0 - 1; }
+        if (c == 62 || c == 47) { return pos; }
+        var attrEnd: int64 := findAttrNameEnd(xml, pos);
+        if (attrEnd == pos) { return 0 - 1; }       // kein Fortschritt
+        pos := skipXmlSpace(xml, attrEnd);
+        if (StrCharAt(xml, pos) == 61) {
+            pos := skipXmlSpace(xml, pos + 1);
+            var valEnd: int64 := findAttrValueEnd(xml, pos);
+            if (valEnd == pos) { return 0 - 1; }    // unmaskierter Wert
+            pos := valEnd;
+        }
+    }
+    return 0 - 1;
+}
+
+pub fn XMLToArray(xml: pchar, output: pchar, outMax: int64): int64 {
+    if (xml == 0 || output == 0 || outMax <= 0) { return 0; }
+
+    var pos: int64 := skipXmlSpace(xml, 0);
+
+    // XML-Deklaration ueberspringen
     if (StrCharAt(xml, pos) == 60 && StrCharAt(xml, pos + 1) == 63) {
         while (StrCharAt(xml, pos) != 62 && StrCharAt(xml, pos) != 0) { pos := pos + 1; }
         if (StrCharAt(xml, pos) == 62) { pos := pos + 1; }
     }
-    
     pos := skipXmlSpace(xml, pos);
-    
-    // Parse root element
+
+    // Wurzel
     if (StrCharAt(xml, pos) != 60) { return 0; }
-    pos += 1;
-    
-    // Skip '/' for closing tag
-    if (StrCharAt(xml, pos) == 47) { pos := pos + 1; }
-    
-    // Get root tag name
-    var nameEnd: int64 := findTagNameEnd(xml, pos);
-    var nameLen: int64 := nameEnd - pos;
-    
-    // Store root name length at position 0
+    if (StrCharAt(xml, pos + 1) == 47) { return 0; }    // Schlusstag ohne Anfang
+    pos := pos + 1;
+    var rootStart: int64 := pos;
+    var rootEnd: int64 := findTagNameEnd(xml, pos);
+    var rootLen: int64 := rootEnd - rootStart;
+    if (rootLen <= 0) { return 0; }
+    pos := skipXmlSpace(xml, rootEnd);
+    pos := xmlSkipAttrs(xml, pos);
+    if (pos < 0) { return 0; }
+
     var outPos: int64 := 0;
-    StrSetChar(output, outPos, nameLen & 255); outPos := outPos + 1;
-    StrSetChar(output, outPos, (nameLen >> 8) & 255); outPos := outPos + 1;
-    
-    // Copy root name
-    var i: int64 := 0;
-    while (i < nameLen) {
-        StrSetChar(output, outPos, StrCharAt(xml, pos + i));
-        outPos += 1;
-        i += 1;
-    }
-    
-    pos := nameEnd;
-    pos := skipXmlSpace(xml, pos);
-    
-    // Skip attributes
-    while (StrCharAt(xml, pos) != 62 && StrCharAt(xml, pos) != 47) {
-        pos := skipXmlSpace(xml, pos);
-        var attrEnd: int64 := findAttrNameEnd(xml, pos);
-        pos := attrEnd;
-        pos := skipXmlSpace(xml, pos);
-        if (StrCharAt(xml, pos) == 61) {
-            pos += 1;
-            var valEnd: int64 := findAttrValueEnd(xml, pos);
-            pos := valEnd;
-        }
-    }
-    
-    if (StrCharAt(xml, pos) == 47) {  // Self-closing
-        StrSetChar(output, outPos, 0);  // No text content
+
+    if (StrCharAt(xml, pos) == 47) {                    // <root/>
+        if (StrCharAt(xml, pos + 1) != 62) { return 0; }
+        outPos := xmlPutEntry(output, 0, outMax, xml, rootStart, rootLen, 0, 0);
+        if (outPos < 0) { return 0 - 1; }
+        pos := skipXmlSpace(xml, pos + 2);
+        if (StrCharAt(xml, pos) != 0) { return 0; }     // mehr als eine Wurzel
         return 1;
     }
-    
-    pos += 1;  // Skip '>'
-    
-    // Find closing tag
-    var textStart: int64 := pos;
-    var closePos: int64 := pos;
-    
-    while (StrCharAt(xml, closePos) != 0) {
-        if (StrCharAt(xml, closePos) == 60 && StrCharAt(xml, closePos + 1) == 47) {
-            break;
+    pos := pos + 1;                                     // hinter '>'
+
+    var anzahl: int64 := 0;
+    var rootTextStart: int64 := pos;
+    var rootTextLen: int64 := 0;
+    var rootTextGesehen: int64 := 0;
+
+    while (true) {
+        // Text bis zum naechsten '<' einsammeln
+        var tStart: int64 := pos;
+        while (StrCharAt(xml, pos) != 60 && StrCharAt(xml, pos) != 0) { pos := pos + 1; }
+        if (StrCharAt(xml, pos) == 0) { return 0; }     // Wurzel nie geschlossen
+        var tLen: int64 := pos - tStart;
+        var nurLeerraum: int64 := 1;
+        var ti: int64 := 0;
+        while (ti < tLen) {
+            if (!isXmlSpace(StrCharAt(xml, tStart + ti))) { nurLeerraum := 0; }
+            ti := ti + 1;
         }
-        closePos += 1;
+        if (nurLeerraum == 0) {
+            rootTextStart := tStart;
+            rootTextLen := tLen;
+            rootTextGesehen := 1;
+        }
+
+        if (StrCharAt(xml, pos + 1) == 47) {
+            // Schlusstag -- muss die Wurzel schliessen
+            var cp: int64 := pos + 2;
+            var ci: int64 := 0;
+            while (ci < rootLen && StrCharAt(xml, cp + ci) == StrCharAt(xml, rootStart + ci)) { ci := ci + 1; }
+            if (ci != rootLen) { return 0; }
+            var nach: int64 := skipXmlSpace(xml, cp + rootLen);
+            if (StrCharAt(xml, nach) != 62) { return 0; }
+            nach := skipXmlSpace(xml, nach + 1);
+            if (StrCharAt(xml, nach) != 0) { return 0; }   // zweite Wurzel
+            if (anzahl == 0) {
+                // Blattwurzel: ein Eintrag mit dem Wurzelnamen und ihrem Text
+                outPos := xmlPutEntry(output, 0, outMax, xml, rootStart, rootLen,
+                                      rootTextStart, rootTextLen);
+                if (outPos < 0) { return 0 - 1; }
+                return 1;
+            }
+            // Text NEBEN Kindelementen traegt diese Form nicht
+            if (rootTextGesehen == 1) { return 0; }
+            return anzahl;
+        }
+
+        // Kindelement
+        if (anzahl > 0 && rootTextGesehen == 1) { return 0; }
+        var kStart: int64 := pos + 1;
+        var kEnd: int64 := findTagNameEnd(xml, kStart);
+        var kLen: int64 := kEnd - kStart;
+        if (kLen <= 0) { return 0; }
+        var p2: int64 := skipXmlSpace(xml, kEnd);
+        p2 := xmlSkipAttrs(xml, p2);
+        if (p2 < 0) { return 0; }
+        if (StrCharAt(xml, p2) == 47) {                 // <kind/>
+            if (StrCharAt(xml, p2 + 1) != 62) { return 0; }
+            outPos := xmlPutEntry(output, outPos, outMax, xml, kStart, kLen, 0, 0);
+            if (outPos < 0) { return 0 - 1; }
+            anzahl := anzahl + 1;
+            pos := p2 + 2;
+        } else {
+            p2 := p2 + 1;                               // hinter '>'
+            var textStart: int64 := p2;
+            while (StrCharAt(xml, p2) != 60 && StrCharAt(xml, p2) != 0) { p2 := p2 + 1; }
+            if (StrCharAt(xml, p2) == 0) { return 0; }
+            if (StrCharAt(xml, p2 + 1) != 47) { return 0; }   // Enkelelement
+            var textLen: int64 := p2 - textStart;
+            // Schlusstag muss zum Kind passen
+            var q: int64 := p2 + 2;
+            var qi: int64 := 0;
+            while (qi < kLen && StrCharAt(xml, q + qi) == StrCharAt(xml, kStart + qi)) { qi := qi + 1; }
+            if (qi != kLen) { return 0; }
+            var q2: int64 := skipXmlSpace(xml, q + kLen);
+            if (StrCharAt(xml, q2) != 62) { return 0; }
+            outPos := xmlPutEntry(output, outPos, outMax, xml, kStart, kLen, textStart, textLen);
+            if (outPos < 0) { return 0 - 1; }
+            anzahl := anzahl + 1;
+            pos := q2 + 1;
+        }
     }
-    
-    // Copy text content
-    var textLen: int64 := closePos - textStart;
-    StrSetChar(output, outPos, textLen & 255); outPos := outPos + 1;
-    StrSetChar(output, outPos, (textLen >> 8) & 255); outPos := outPos + 1;
-    
-    i := 0;
-    while (i < textLen && outPos < 1024) {
-        StrSetChar(output, outPos, StrCharAt(xml, textStart + i));
-        outPos += 1;
-        i += 1;
-    }
-    
-    return 1;
+    return 0;
 }
 
 // Array to XML conversion
@@ -807,80 +934,79 @@ pub fn ArrayToXML(arr: pchar, output: pchar): int64 {
 // XML Array Helper Functions
 // ============================================================================
 
-// Create XML array entry
-pub fn CreateArrayEntry(name: pchar, text: pchar, output: pchar): int64 {
-    if (output == 0) { return 0; }
-    
-    var outPos: int64 := 0;
-    var i: int64 := 0;
-    
-    // Name length (2 bytes)
+// Baut einen Eintrag im Ergebnisformat von XMLToArray.
+// Rueckgabe: geschriebene Bytes, 0 bei fehlenden Zeigern, -1 wenn `output`
+// nicht reicht.
+//
+// #2971: Hier standen die Obergrenzen 64 (Name) und 256 (Text) -- und das
+// waren zwei von DREI verschiedenen Zahlen auf derselben Bytefolge:
+// XMLToArray schrieb den Namen ungekappt, GetArrayEntryName las hoechstens
+// 64 und gab trotzdem die VOLLE Laenge zurueck (ein Aufrufer, der auf den
+// Rueckgabewert hin kopiert, liest ueber das Ergebnis hinaus), und
+// GetArrayEntryText kappte bei 256. Jetzt sagt der Aufrufer, wie viel Platz
+// er hat, und bekommt es gesagt, wenn es nicht reicht.
+pub fn CreateArrayEntry(name: pchar, text: pchar, output: pchar, outMax: int64): int64 {
+    if (output == 0 || name == 0) { return 0; }
+
     var nameLen: int64 := 0;
     while (StrCharAt(name, nameLen) != 0) { nameLen := nameLen + 1; }
-    
-    StrSetChar(output, outPos, nameLen & 255); outPos := outPos + 1;
-    StrSetChar(output, outPos, (nameLen >> 8) & 255); outPos := outPos + 1;
-    
-    // Name
-    i := 0;
-    while (i < nameLen && i < 64) {
-        StrSetChar(output, outPos, StrCharAt(name, i));
-        outPos += 1;
-        i += 1;
-    }
-    
-    // Text length (2 bytes)
     var textLen: int64 := 0;
     if (text != 0) {
         while (StrCharAt(text, textLen) != 0) { textLen := textLen + 1; }
     }
-    
+    if (nameLen > 65535 || textLen > 65535) { return 0 - 1; }
+    if (2 + nameLen + 2 + textLen > outMax) { return 0 - 1; }
+
+    var outPos: int64 := 0;
+    StrSetChar(output, outPos, nameLen & 255); outPos := outPos + 1;
+    StrSetChar(output, outPos, (nameLen >> 8) & 255); outPos := outPos + 1;
+    var i: int64 := 0;
+    while (i < nameLen) {
+        StrSetChar(output, outPos, StrCharAt(name, i));
+        outPos += 1;
+        i += 1;
+    }
     StrSetChar(output, outPos, textLen & 255); outPos := outPos + 1;
     StrSetChar(output, outPos, (textLen >> 8) & 255); outPos := outPos + 1;
-    
-    // Text
     i := 0;
-    while (i < textLen && i < 256) {
+    while (i < textLen) {
         StrSetChar(output, outPos, StrCharAt(text, i));
         outPos += 1;
         i += 1;
     }
-    
     return outPos;
 }
 
-// Get name from array entry
-pub fn GetArrayEntryName(arr: pchar, output: pchar): int64 {
+// Name eines Eintrags, nullterminiert nach `output`.
+// Rueckgabe: Laenge des Namens, oder -1 wenn `outMax` nicht reicht
+// (Nullbyte eingeschlossen). `output` ist dann unveraendert.
+pub fn GetArrayEntryName(arr: pchar, output: pchar, outMax: int64): int64 {
     if (arr == 0 || output == 0) { return 0; }
-    
     var nameLen: int64 := StrCharAt(arr, 0) | (StrCharAt(arr, 1) << 8);
-    
+    if (nameLen + 1 > outMax) { return 0 - 1; }
     var i: int64 := 0;
-    while (i < nameLen && i < 64) {
+    while (i < nameLen) {
         StrSetChar(output, i, StrCharAt(arr, 2 + i));
         i += 1;
     }
     StrSetChar(output, i, 0);
-    
     return nameLen;
 }
 
-// Get text from array entry
-pub fn GetArrayEntryText(arr: pchar, output: pchar): int64 {
+// Text eines Eintrags, nullterminiert nach `output`.
+// Rueckgabe: Laenge des Textes, oder -1 wenn `outMax` nicht reicht.
+pub fn GetArrayEntryText(arr: pchar, output: pchar, outMax: int64): int64 {
     if (arr == 0 || output == 0) { return 0; }
-    
     var nameLen: int64 := StrCharAt(arr, 0) | (StrCharAt(arr, 1) << 8);
     var textOff: int64 := 2 + nameLen;
-    
     var textLen: int64 := StrCharAt(arr, textOff) | (StrCharAt(arr, textOff + 1) << 8);
-    
+    if (textLen + 1 > outMax) { return 0 - 1; }
     var i: int64 := 0;
-    while (i < textLen && i < 256) {
+    while (i < textLen) {
         StrSetChar(output, i, StrCharAt(arr, textOff + 2 + i));
         i += 1;
     }
     StrSetChar(output, i, 0);
-    
     return textLen;
 }
 
