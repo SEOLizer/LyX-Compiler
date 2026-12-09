@@ -237,6 +237,16 @@ Suffix auf `A`. Der **Suffix** zählt die Kompilate innerhalb des Tages —
 - `gh` kann keine Dateien unter `/tmp` oder dem Scratchpad lesen → Text inline
   statt `--body-file`.
 
+## Sprachen und Toolchain
+
+Welche Sprachen und Werkzeuge in diesem Baum vorkommen duerfen und woran jeder
+Bestand haengt, steht in `doc/sprachen-und-toolchain.md` (#2957). Kurz: Lyx und
+Shell sind Kernbestand und laufen in der CI; jeder andere Bestand ist
+**gebaut und getestet**, **nur Quelle ohne Bau** (dann auch nicht ausgeliefert)
+oder **archiviert** — „ausgeliefert, aber ungeprueft" ist kein zulaessiger
+Zustand. Fremdbestandteile tragen Herkunft und Lizenz in einer Datei daneben,
+wie `share/pci.ids.LICENSE` es vormacht.
+
 ## Umfang
 
 Vollständig implementieren — **keine Stubs**. Was den Rahmen sprengt, wird

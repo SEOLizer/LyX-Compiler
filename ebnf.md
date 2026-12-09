@@ -1,6 +1,6 @@
-# Lyx 1.2.62D — Canonical EBNF Grammar
+# Lyx 1.2.62E — Canonical EBNF Grammar
 
-> Stand 2026-12-09, gegen lyxc 1.2.62D geprueft. Die Keyword-Liste in
+> Stand 2026-12-09, gegen lyxc 1.2.62E geprueft. Die Keyword-Liste in
 > Abschnitt 2.1 wurde Wort fuer Wort gegen den Compiler verifiziert; die
 > Typgrammatik in Abschnitt 7 ist um Funktions- und Methodenzeiger ergaenzt,
 > und die match-Produktion in Abschnitt 12 entspricht jetzt dem Parser.
@@ -16,6 +16,12 @@ Projekten sind Abschriften und veralten. Wer eine Abweichung zwischen
 Grammatik und Compiler meldet, nennt bitte die Versionszeile der Datei, gegen
 die er gemessen hat — fuenf Meldungen einer einzigen Runde (#1350, #1353,
 #1354, #1356, #1357) stammten aus einer Abschrift des Standes v0.9.3A.
+Begleitgrammatik: `lfd-ebnf.md` beschreibt das LFD-DATEIformat, so wie
+`std/lfd_parser.lyx` es liest. Das ist ein anderer Leser als der hier
+beschriebene: die im Quelltext eingebettete `form`-Deklaration liest
+`src/parser.lyx`, und ihre Form steht in Abschnitt 3 als `LfdFormDecl`. Bei
+einer Abweichung gilt fuer die SPRACHE diese Datei (#2950).
+
 Target parser: Recursive Descent + Pratt Expression Parser
 Scope: Concrete syntax only.
 
@@ -121,9 +127,11 @@ Examples:
 
 ## 2.1 Reserved Keywords
 
-Diese 70 Woerter sind reserviert und koennen nicht als Bezeichner
+Diese 67 Woerter sind reserviert und koennen nicht als Bezeichner
 verwendet werden. Die Liste ist gegen den Compiler geprueft: jedes Wort wurde
-als Variablenname eingesetzt und muss einen Fehler ausloesen.
+als Parametername eingesetzt und muss einen Fehler ausloesen
+(`tests/ebnf_schluesselwoerter_2950_2952_test.sh` fuehrt die Messung bei jedem
+Lauf aus, in beide Richtungen).
 
 ```text
 abstract and array as assert
@@ -139,7 +147,7 @@ pub public repeat return RingBuffer
 self Set signal static struct
 super switch throw to true
 try type unit until utype
-var virtual where while
+var virtual while
 ```
 
 Zwei Sonderfaelle:
@@ -153,27 +161,67 @@ Fruehere Fassungen dieses Dokuments fuehrten ausserdem `Self`, `flat`, `packed`,
 `check` und `limit` als reserviert. Das trifft nicht zu; alle fuenf sind als
 Bezeichner verwendbar.
 
+`where` stand bis 1.2.62D hier und ist mit #2952 zurueckgebaut: reserviertes
+Wort, Parserzweig, Knoten und sema-Behandlung waren vorhanden, Codegen nicht,
+und von sieben gemessenen Typpositionen war keine erreichbar. Ein reserviertes
+Wort mit halber Umsetzung kostet den Bezeichner und sieht wie eine Eigenschaft
+aus. `where` und `value` sind jetzt gewoehnliche Bezeichner (gemessen:
+`fn pruef(where: int64, value: int64)` uebersetzt und rechnet). Wer
+Verfeinerungstypen bauen will, findet in #2952 die sieben gemessenen Positionen
+und die Nachweisbedingung.
+
+Die Zahl in der Einleitung lautete bis dahin 70 und stimmte auch vorher nicht
+mit der Liste (68 Woerter) ueberein; sie wird jetzt mitgemessen.
+
 ## 2.2 Soft Keywords
 
-```text
-range wraps defer limit layout widget
-```
+Weiche Schluesselwoerter sind **Bezeichner**, die der Parser an einer
+bestimmten Stelle im Satzbau am TEXT erkennt. Ueberall sonst sind sie
+gewoehnliche Namen. Dies ist die einzige Liste; sie nennt je Wort die
+Bedingung, unter der es Syntax ist — ohne die Bedingung ist eine solche Liste
+nicht benutzbar.
 
-`layout` und `widget` bedeuten nur innerhalb eines LFD-Formulars etwas und
-werden dort am Text erkannt, wie `form` es immer schon wurde. Bis 1.1.6C waren
-sie harte Schluesselwoerter und sperrten damit zwei Bezeichner, die in einer
-Oberflaechenbibliothek naheliegen (#1745).
+| Wort | wird Syntax, wenn | Stelle im Parser |
+|---|---|---|
+| `asm` | in Anweisungsposition und das naechste Token ist `{` | `ParseStmt`, `_isSoftKw(… "asm") && Peek2() == TK_LBRACE` |
+| `defer` | in Anweisungsposition, gefolgt von etwas, das eine Anweisung beginnen kann | `ParseStmt` |
+| `limit` | unmittelbar hinter der Bedingung eines `while` und gefolgt von `(` | `_isSoftKw(… "limit") && TokKind(cur+1) == TK_LPAREN` |
+| `range` | hinter `in` in einem `for`, sowie in `dim`/`utype` vor `LO..HI` | `Check(TK_IN) && _isSoftKw(cur+1, "range")` |
+| `wraps` | wie `range`, in `dim`/`utype` vor `LO..HI`; setzt zusaetzlich Umlauf | `_isSoftKw(… "wraps")` |
+| `form` | als **erstes** Token einer Top-Level-Deklaration | `parseDecl`, `k == TK_IDENT && _tokTextEq(… "form")` |
+| `widget` | als erstes Token eines Elements im Rumpf von `form` oder `layout` | `_parseLfdForm` / `_parseLfdLayout` |
+| `layout` | ebenso | ebenso |
 
-Soft keywords are tokenized as identifiers and interpreted contextually by the parser.
+`char` ist ein **eigener Fall** und gehoert nicht in diese Tabelle: es steht in
+der Keyword-Tabelle des Lexers (`_lexLookupKw`), kommt also als eigenes Token
+an und ist trotzdem an Bezeichnerstellen zulaessig — es ist ein Typname, kein
+reserviertes Wort (gemessen: `fn f(char: int64)` uebersetzt). Es ist damit das
+einzige Wort, das im Lexer steht und dennoch Bezeichner sein darf.
 
-`limit` wird nur unmittelbar hinter der Bedingung eines `while` und vor dem
-Block erkannt, gefolgt von "(" -- ueberall sonst bleibt es ein gewoehnlicher
-Bezeichner (#1103). Damit stimmen die WhileStmt-Produktion in Abschnitt 12 und
-die Feststellung oben, `limit` sei nicht reserviert, wieder ueberein.
+Alle uebrigen weichen Woerter stehen **nicht** in der Lexertabelle; sie kommen
+als `Ident` an und werden erst im Parser am Text erkannt (`_isSoftKw` bzw.
+`_tokTextEq`). Wer ein neues weiches Wort aufnehmen will, aendert also den
+**Parser** an der Stelle, an der es wirken soll, nicht die Lexertabelle.
 
-Hinweis zur Geschichte: `defer` lief in einem inneren Block lange am
-Funktionsende statt am Blockende (#1006, samt Argument-Zeitpunkt #1030), und
-`range(N)` erzeugte gar keinen Code (#1007). Beides ist behoben.
+Ein Kommentar in Abschnitt 22 fuehrte bis 1.2.62D eine zweite, laengere Liste
+mit zwanzig Woertern und der Begruendung „der Lexer kennt sie". Beides war
+falsch: von den zwanzig steht genau eines (`char`) in der Lexertabelle, und
+zehn (`end`, `from`, `key`, `loop`, `next`, `of`, `start`, `step`, `then`,
+`value`) kommen im ganzen Compilerquellbaum an keiner Stelle vor — sie sind
+gewoehnliche Bezeichner ohne jede syntaktische Rolle und waren nie weiche
+Schluesselwoerter. `exit` ist der Name eines Builtins, keine Syntax. Dieselbe
+Lage wie bei zwei Aufzaehlungen derselben Sache: die prominentere war die
+schlechtere (#2951).
+
+Soft keywords are tokenized as identifiers and interpreted contextually by the
+parser.
+
+Hinweis zur Geschichte: `layout` und `widget` waren bis 1.1.6C harte
+Schluesselwoerter und sperrten damit zwei Bezeichner, die in einer
+Oberflaechenbibliothek naheliegen (#1745). `limit` wurde vor #1103 ueberall
+erkannt. `defer` lief in einem inneren Block lange am Funktionsende statt am
+Blockende (#1006, samt Argument-Zeitpunkt #1030), und `range(N)` erzeugte gar
+keinen Code (#1007). Alles behoben.
 
 ```text
 "defer" is recognized as DeferStmt only when an identifier token with text "defer"
@@ -181,6 +229,11 @@ appears in statement position and is followed by a token sequence that can start
 
 Otherwise, "defer" remains a normal identifier.
 ```
+
+Ein weiches Wort kann mit einem Bezeichner desselben Namens zusammentreffen.
+Der Parser entscheidet dann nach der Bedingung oben, nicht nach der
+Deklaration: in einem Rumpf mit `var defer: int64` ist `defer { … }` weiter
+eine DeferStmt, und `defer;` ist ein Lesezugriff auf die Variable.
 
 ---
 
@@ -203,6 +256,7 @@ TopDecl             = ImportDecl
                     | EnumDecl
                     | DimDecl
                     | UtypeDecl
+                    | LfdFormDecl
                     | ModuleDocAttr
                     | Directive ;
 
@@ -212,6 +266,41 @@ ImportItem          = DotPath
                       [ "as" Ident ]
                       [ "grant"    "[" CapabilityList "]" ]
                       [ "restrict" "[" CapabilityList "]" ] ;
+
+(* WP-BC-41 / #2950: Eine form-Deklaration steht am Programmanfang einer
+   gewoehnlichen .lyx-Datei und uebersetzt; bis 1.2.62D kam "form" in keiner
+   Produktion dieser Datei vor, nur zweimal in Prosa. "form" ist ein weiches
+   Schluesselwort (Abschnitt 2.2) und wird nur als erstes Token einer
+   Top-Level-Deklaration erkannt. *)
+
+LfdFormDecl         = "form" Ident ( StringLiteral | Ident ) "{" { LfdElement } "}" ;
+
+LfdElement          = LfdWidget | LfdLayout ;
+
+LfdWidget           = "widget" Ident Ident "{" { LfdMember } "}" ;
+
+LfdLayout           = "layout" Ident "{" { LfdElement } "}" ;
+
+LfdMember           = [ "signal" ] LfdMemberName ":" LfdValue [ ";" ] ;
+
+LfdMemberName       = Ident | Keyword ;
+
+LfdValue            = StringLiteral | IntLiteral | Ident ;
+
+(* Der Layoutname wird auf vier Arten abgebildet: "Horizontal", "Grid",
+   "Form", alles andere "Vertical" (_parseLfdLayout). Der Titel darf auch ein
+   Bezeichner sein, nicht nur eine Zeichenkette.
+
+   #2950: Das ist NICHT die Grammatik aus `lfd-ebnf.md`. Es gibt zwei
+   LFD-Leser, und sie lesen verschiedene Sprachen: `std/lfd_parser.lyx` liest
+   LFD-DATEIEN (kein Bezeichner je Element, Titel direkt hinter "form",
+   kein "signal" — gemessen: "signal" kommt in `std/lfd_parser.lyx` und in
+   `lfd-ebnf.md` nullmal vor), waehrend die Produktion hier die im Quelltext
+   eingebettete Form beschreibt, die `src/parser.lyx` liest (benannte Widgets,
+   "layout V", "signal OnClick: handler"). `lfd-ebnf.md` ist Begleitgrammatik
+   fuer das DATEIformat und beschreibt den anderen Leser; normativ fuer die
+   Sprache ist diese Datei. Ob die beiden Leser zusammengelegt werden, ist eine
+   eigene Frage und nicht Teil von #2950. *)
 ```
 
 ---
@@ -873,6 +962,7 @@ Statement           = Block
                     | ContinueStmt
                     | DeferStmt
                     | AsmStmt
+                    | PoolStmt
                     | ExprStmt ;
 
 (* #2935: Die Zerlegung ist in Abschnitt 5 als TupleVarDecl definiert und
@@ -893,6 +983,23 @@ Statement           = Block
    uebersetzte und `b` wurde still 0 (#2941); seither muss sie nachweislich
    zwei Werte liefern (siehe Abschnitt 5). Beides steht hier nicht in der
    Grammatik: die Regel nennt die gewollte Form. *)
+
+(* WP-BC-09 / #2952: pool { … } uebersetzt und laeuft, stand aber bis 1.2.62D
+   in keiner Produktion. Gelesen wird ein gewoehnlicher Block (ParseBlock);
+   sema prueft den Rumpf wie einen Block, und ir_lower senkt ihn ueber
+   lowerPool als IRO_POOL_ALLOC / Rumpf / IRO_POOL_FREE.
+
+   Semantisch unterscheidet ihn heute NICHTS von einem Block, und das ist
+   gemessen: x86 erzeugt zu CGN_POOL nur den Rumpf ("in bootstrap, pool is a
+   no-op", `codegen_x86.lyx`), lyxos behandelt die beiden Opcodes ausdruecklich
+   als no-op (`emit_lyxos.lyx`), und sonst verbraucht sie kein Backend. Es gibt
+   also keine eigene Speicherverwaltung, keinen Freigabepunkt am Blockende und
+   keine Diagnose. Die Form ist lesbar, aber ohne eigene Zusage — wer sie
+   benutzt, darf von ihr nichts anderes erwarten als von `{ … }`. Deshalb nennt
+   diese Produktion sie, ohne ihr eine Bedeutung zuzuschreiben, die der
+   Uebersetzer nicht einhaelt. *)
+
+PoolStmt            = "pool" Block ;
 
 AssignStmt          = LValue ":=" Expr ";" ;
 
@@ -1946,20 +2053,13 @@ Keyword           = "abstract" | "and" | "array" | "as" | "assert" | "break"
                   | "private" | "protected" | "pub" | "public" | "repeat" | "return"
                   | "signal" | "static" | "struct" | "super" | "switch" | "throw"
                   | "to" | "true" | "try" | "type" | "unit" | "until"
-                  | "utype" | "var" | "virtual" | "where" | "while" ;
+                  | "utype" | "var" | "virtual" | "while" ;
 
-(* WEICHE Schluesselwoerter: der Lexer kennt sie, sie sind aber als Bezeichner
-   zulaessig — sie wirken nur an ihrer Stelle im Satzbau. Nachgemessen:
-   `fn f(defer: int64, range: int64, limit: int64, char: int64)` uebersetzt,
-   und ein `defer { … }` im selben Programm laeuft weiterhin.
-
-     asm char defer end exit form from key layout limit loop next of range
-     start step then value widget wraps
-
-   `asm` ist in 12.2 bereits so beschrieben. Fuer die uebrigen galt bisher
-   nichts Schriftliches; sie sind hier festgehalten, damit die Unterscheidung
-   zwischen hartem Schluesselwort, weichem und gewoehnlichem Bezeichner
-   nachlesbar ist. *)
+(* WEICHE Schluesselwoerter stehen vollstaendig und mit ihrer Bedingung in
+   Abschnitt 2.2 — eine Liste, nicht zwei. Hier stand bis 1.2.62D eine zweite
+   mit zwanzig Woertern und der Begruendung "der Lexer kennt sie"; von den
+   zwanzig stand genau eines in der Lexertabelle und zehn kommen im Quellbaum
+   gar nicht vor (#2951). *)
 
 CapabilityArgList = CapabilityArg { "," CapabilityArg } ;
 

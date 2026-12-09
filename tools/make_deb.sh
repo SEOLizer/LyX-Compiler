@@ -51,9 +51,11 @@ BIN_DST="$PKG_DIR/usr/local/bin"
 CONTROL="$PKG_DIR/DEBIAN/control"
 MAN_DST="$PKG_DIR/usr/share/man/man1"
 DOC_DST="$PKG_DIR/usr/share/doc/lyx-compiler"
-# #2447: KassenSichV stand hier mit. Es sind neun Delphi-.pas und ein README —
-# gar keine Lyx-Units, und mit der Entscheidung "kein Quellcode im Paket" wird
-# es als eigenes Artefakt ausgeliefert.
+# #2447: KassenSichV stand hier mit. Es waren neun Delphi-.pas und ein README —
+# gar keine Lyx-Units, und mit der Entscheidung "kein Quellcode im Paket" fiel
+# es aus dem Paket. #2957: der Bestand ist seit 1.2.62E ganz ausgegliedert
+# (eigenes Repo mit eigener CI), weil ihn hier kein Ziel baute und kein Test
+# prüfte; siehe doc/sprachen-und-toolchain.md.
 QUELLEN=(std data)
 
 ARCH=""
