@@ -31,7 +31,9 @@
 //   EDI_GENRAL_SUBJECT : int64 — ptr to BGM/C002 text
 //   EDI_GENRAL_SUBJLEN : int64
 //   EDI_GENRAL_BODY    : int64 — ptr to concatenated FTX body (alloc'd, caller must free)
-//   EDI_GENRAL_BODYLEN : int64
+//   EDI_GENRAL_BODYLEN : int64 — Laenge des TEXTES
+//   EDI_GENRAL_BODYCAP : int64 — Groesse des PUFFERS (#2982), fuer free
+//   EDI_GENRAL_TRUNC   : int64 — 1, wenn der Text nicht vollstaendig ist
 //   EDI_GENRAL_REFMSG  : int64 — ptr to reference message ID
 //   EDI_GENRAL_REFLEN  : int64
 
@@ -74,7 +76,20 @@ pub con EDI_GENRAL_BODY:     int64 := 16;
 pub con EDI_GENRAL_BODYLEN:  int64 := 24;
 pub con EDI_GENRAL_REFMSG:   int64 := 32;
 pub con EDI_GENRAL_REFLEN:   int64 := 40;
-pub con EDI_GENRAL_SIZE:     int64 := 48;
+// #2982: EdiGenralRead ist die einzige Stelle in std.edi, an der die
+// Bibliothek Speicher FUER DEN AUFRUFER anfordert -- und sie nannte ihm nur
+// die Textlaenge. Der Guide empfahl darum
+// `free(peek64(result + EDI_GENRAL_BODY), peek64(result + EDI_GENRAL_BODYLEN))`,
+// und das gab bei 20 Zeichen Text 20 statt 16384 Byte frei: mit
+// std/alloc.lyx (ein mmap je Allokation) ein falsch bemessenes munmap, bei
+// jedem Aufruf erneut. Mit dem Arena-Allokator aus src/std/alloc.lyx faellt
+// es nicht auf, weil free dort ein No-op ist -- der Fehler haengt also davon
+// ab, welcher Allokator eingebunden ist, und faellt im Compiler-Selbstbau
+// nie auf. Jetzt steht die Puffergroesse im Ergebnis; EdiGenralFree nimmt
+// sie von dort, und niemand muss die Zahl selbst kennen.
+pub con EDI_GENRAL_BODYCAP:  int64 := 48;
+pub con EDI_GENRAL_TRUNC:    int64 := 56;
+pub con EDI_GENRAL_SIZE:     int64 := 64;
 
 // FTX segment text limit per EDIFACT standard
 pub con EDI_FTX_MAX:         int64 := 512;
@@ -542,7 +557,9 @@ pub fn EdiGenralWrite(subject: int64, body: int64, refMsgId: int64, out: int64, 
     return pos;
 }
 
-// Parse GENRAL message. result.BODY is alloc'd — caller must free(result.BODY, result.BODYLEN).
+// Parse GENRAL message. result.BODY is alloc'd -- Freigabe mit
+// EdiGenralFree(result) oder free(BODY, BODYCAP). #2982: NICHT mit BODYLEN,
+// das ist die Textlaenge.
 pub fn EdiGenralRead(buf: int64, bufLen: int64, result: int64): int64 {
     var i: int64 := 0;
     while (i < EDI_GENRAL_SIZE) { poke8(result + i, 0); i := i + 1; }
@@ -556,8 +573,10 @@ pub fn EdiGenralRead(buf: int64, bufLen: int64, result: int64): int64 {
     var seg: int64 := alloc(EDI_SEG_SIZE);
     var elems: int64 := alloc(8 * EDI_ELEM_SIZE);
 
-    // Pre-allocate body buffer (generous: 32 FTX × 512 = 16384 bytes)
-    var bodyBuf: int64 := alloc(16384);
+    // #2982: Startgroesse, nicht Grenze. Der Puffer verdoppelt sich, wenn der
+    // Freitext mehr braucht -- vorher war bei 16384 Byte still Schluss.
+    var bodyCap: int64 := 16384;
+    var bodyBuf: int64 := alloc(bodyCap);
     var bodyOff: int64 := 0;
     var done: int64 := 0;
 
@@ -588,8 +607,23 @@ pub fn EdiGenralRead(buf: int64, bufLen: int64, result: int64): int64 {
                 if (n > 2) {
                     var txtp: int64 := msgElemPtr(elems, 2);
                     var txtl: int64 := msgElemLen(elems, 2);
+                    // #2982: Platz schaffen statt abschneiden.
+                    while (bodyOff + txtl > bodyCap && bodyBuf != 0) {
+                        var neuCap: int64 := bodyCap * 2;
+                        var neu: int64 := alloc(neuCap);
+                        if (neu == 0) {
+                            poke64(result + EDI_GENRAL_TRUNC, 1);
+                            bodyBuf := 0;       // nichts mehr anhaengen
+                        } else {
+                            var ci: int64 := 0;
+                            while (ci < bodyOff) { poke8(neu + ci, peek8(bodyBuf + ci)); ci += 1; }
+                            free(bodyBuf, bodyCap);
+                            bodyBuf := neu;
+                            bodyCap := neuCap;
+                        }
+                    }
                     var j: int64 := 0;
-                    while (j < txtl && bodyOff < 16384) {
+                    while (j < txtl && bodyBuf != 0) {
                         poke8(bodyBuf + bodyOff, peek8(txtp + j));
                         bodyOff += 1;
                         j += 1;
@@ -601,10 +635,32 @@ pub fn EdiGenralRead(buf: int64, bufLen: int64, result: int64): int64 {
 
     poke64(result + EDI_GENRAL_BODY,    bodyBuf);
     poke64(result + EDI_GENRAL_BODYLEN, bodyOff);
+    poke64(result + EDI_GENRAL_BODYCAP, bodyCap);   // #2982
 
     free(elems, 8 * EDI_ELEM_SIZE);
     free(seg, EDI_SEG_SIZE);
     free(sctx, EDI_SEGCTX_SIZE);
     free(una, EDI_UNA_SIZE);
     return EDI_OK;
+}
+
+// #2982: Gibt den von EdiGenralRead belegten Body-Puffer frei -- mit der
+// GROESSE DES PUFFERS, die im Ergebnis steht, nicht mit der Textlaenge.
+// Danach ist BODY 0, ein zweiter Aufruf ist also harmlos.
+pub fn EdiGenralFree(result: int64): void {
+    if (result == 0) { return; }
+    var buf: int64 := peek64(result + EDI_GENRAL_BODY);
+    var cap: int64 := peek64(result + EDI_GENRAL_BODYCAP);
+    if (buf != 0 && cap > 0) { free(buf, cap); }
+    poke64(result + EDI_GENRAL_BODY,    0);
+    poke64(result + EDI_GENRAL_BODYCAP, 0);
+    poke64(result + EDI_GENRAL_BODYLEN, 0);
+}
+
+// #2982: 1, wenn der Freitext nicht vollstaendig im Puffer steht (die
+// Vergroesserung scheiterte). Bis 1.2.62D wurde in diesem Fall still
+// abgeschnitten.
+pub fn EdiGenralTruncated(result: int64): int64 {
+    if (result == 0) { return 0; }
+    return peek64(result + EDI_GENRAL_TRUNC);
 }

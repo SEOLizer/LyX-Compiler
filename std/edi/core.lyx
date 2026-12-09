@@ -23,7 +23,8 @@
 //   EdiUnhWrite(ictx, msgRef, msgType, out, outMax) → int64
 //   EdiUntWrite(ictx, segCount, msgRef, out, outMax)→ int64
 //   EdiSeqNext(state, partnerKey)                   → int64 (next seq no)
-//   EdiDuplicateCheck(state, partnerKey, icRef)     → int64 (1=dup, 0=new)
+//   EdiDuplicateCheck(state, partnerKey, icRef)     → int64 (1=dup, 0=new,
+//                                                     -1=nicht entscheidbar)
 
 unit std.edi.core;
 
@@ -97,12 +98,19 @@ pub con EDI_ELEM_LEN:  int64 := 8;
 pub con EDI_ELEM_SIZE: int64 := 16;
 
 // ── Partner state (sequence + duplicate detection) ────────────────────────────
-pub con EDI_MAX_PARTNERS: int64 := 16;
+// #2981: 16 Partner waren fuer eine EDI-Anbindung knapp, und das Erreichen
+// der Grenze schaltete die Duplikatspruefung still ab (jetzt: -1, siehe
+// EdiDuplicateCheck). 64 Partner kosten 67 KB Zustand statt 17 KB -- der
+// Zustand wird mit alloc(EDI_STATE_SIZE) geholt, nicht auf dem Stapel.
+// Verdraengt wird NICHT: ein verdraengter Partner verliert seine
+// Referenzen, und dann waere die Sperre wieder lautlos aus.
+pub con EDI_MAX_PARTNERS: int64 := 64;
 pub con EDI_DUP_RING:     int64 := 128;
 // Per slot: keyHash(8)+seqno(8)+ring[128×8=1024]+ringPos(8) = 1048
 pub con EDI_PARTNER_SLOT: int64 := 1048;
 // State total: count(8) + 16×1048 = 16776
-pub con EDI_STATE_SIZE:   int64 := 16776;
+// 8 (Zaehler) + EDI_MAX_PARTNERS * EDI_PARTNER_SLOT (1048) = 8 + 64 * 1048
+pub con EDI_STATE_SIZE:   int64 := 67080;
 pub con EDI_STATE_COUNT:  int64 := 0;
 pub con EDI_STATE_SLOTS:  int64 := 8;
 // Offsets within each partner slot
@@ -564,16 +572,34 @@ pub fn EdiUnbWrite(ictx: int64, out: int64, outMax: int64): int64 {
     pos := ediPutChar(out, pos, outMax, data);
 
     // S004: date:time
+    //
+    // #2979: Die LAENGE der Zeichenkette messen, nicht annehmen. Hier stand
+    // `ediPutStr(out, pos, outMax, datePtr, 8)` -- feste acht Zeichen,
+    // obwohl der Kommentar an EDI_CTX_DATE beide EDIFACT-Formen erlaubt.
+    // Bei einem sechsstelligen Datum (YYMMDD) landeten damit das Nullbyte
+    // und ein Byte HINTER der Zeichenkette im UNB:
+    //
+    //   UNB+UNOA:1+4098765000004+4012345000009+261209<NUL>Y:0930+IC000042'
+    //
+    // Das Erzeugnis war kein gueltiges EDIFACT mehr und trug fremde Bytes an
+    // den Geschaeftspartner. Jetzt sind genau 6 und 8 erlaubt; jede andere
+    // Laenge ist ein Fehler (-1), nicht eine stille Kuerzung oder Verlaengerung.
     var datePtr: int64 := peek64(ictx + EDI_CTX_DATE);
     if (datePtr != 0) {
-        pos := ediPutStr(out, pos, outMax, datePtr, 8);
+        var dateLen: int64 := ediStrLen(datePtr);
+        if (dateLen != 6 && dateLen != 8) { return 0 - 1; }
+        pos := ediPutStr(out, pos, outMax, datePtr, dateLen);
     } else {
         pos := ediPutStr(out, pos, outMax, "20000101"c as int64, 8);
     }
     pos := ediPutChar(out, pos, outMax, comp);
+    // Dieselbe Rechnung wie beim Datum -- die beiden muessen uebereinstimmen.
+    // HHMM und HHMMSS sind die zulaessigen Formen von S004/0019.
     var timePtr: int64 := peek64(ictx + EDI_CTX_TIME);
     if (timePtr != 0) {
-        pos := ediPutStr(out, pos, outMax, timePtr, 4);
+        var timeLen: int64 := ediStrLen(timePtr);
+        if (timeLen != 4 && timeLen != 6) { return 0 - 1; }
+        pos := ediPutStr(out, pos, outMax, timePtr, timeLen);
     } else {
         pos := ediPutStr(out, pos, outMax, "0000"c as int64, 4);
     }
@@ -744,9 +770,24 @@ pub fn EdiSeqNext(state: int64, partnerKey: pchar): int64 {
 // Check if icRef was already seen for this partner (duplicate detection).
 // Returns 1 if duplicate, 0 if new. Side effect: registers icRef as seen.
 // Detection window: EDI_DUP_RING = 128 most recent ICRs per partner (hash-based).
+// #2981: Rueckgabe -1 heisst "nicht entscheidbar" (kein Partnerplatz frei) --
+// NICHT "neu". Der Ring speichert nur ediHash(icRef), nicht die Referenz: eine
+// Hash-Kollision wuerde eine neue Nachricht als Duplikat verwerfen. Mit kurzen
+// Referenzen ist das bei 64-Bit-Hash praktisch nicht erreichbar, es ist aber
+// der Grund, warum eine PERSISTENTE Sperre die Referenz selbst fuehren sollte.
 pub fn EdiDuplicateCheck(state: int64, partnerKey: int64, icRef: int64): int64 {
     var slot: int64 := ediPartnerSlot(state, partnerKey);
-    if (slot == 0 - 1) { return 0; }
+    // #2981: Hier stand `return 0` -- "noch nie gesehen". Ist der Platz fuer
+    // Partner belegt, war die Duplikatsperre damit LAUTLOS aus: eine
+    // wiederholt zugestellte Bestellung galt jedes Mal als neu. EdiSeqNext
+    // benutzt dasselbe ediPartnerSlot und meldete die Grenze seit je mit -1;
+    // die zweite Stelle war nicht nachgezogen -- und sie ist die, bei der das
+    // Verschweigen weh tut: eine fehlende Sequenznummer faellt beim Schreiben
+    // sofort auf, eine ausgefallene Duplikatspruefung erst in der Buchhaltung.
+    //
+    // -1 heisst "nicht entscheidbar". Ein Empfaenger, der nicht weiss, ob
+    // eine Nachricht neu ist, darf sie nicht verarbeiten.
+    if (slot == 0 - 1) { return 0 - 1; }
     var icLen:    int64 := ediStrLen(icRef);
     var icHash:   int64 := ediHash(icRef, icLen);
     var ringBase: int64 := slot + EDI_SLOT_RING;
