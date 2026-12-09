@@ -199,16 +199,21 @@ if "$LYXC" --std-path="$REPO" "$T/linie.lyx" -o "$T/linie" > "$T/linie.log" 2>&1
   # Zeile 2 = obere Rahmenkante, 3 = 'Aktualisieren', 4 = Trenner, 5 = 'Beenden'
   tr_z=$(zeile "$T/linie.out" 4)
   be_z=$(zeile "$T/linie.out" 5)
-  # 'Aktualisieren' (13) + 4 = 17 Spalten breit, Trennerlinie also
-  # '+' + 15 '-' + '+'.
-  if printf '%s' "$tr_z" | grep -q '^ *+---------------+$'; then
+  # 'Aktualisieren' (13) + 4 = 17 Spalten breit, Trennerlinie also ein linkes
+  # T-Stueck, 15 waagerechte Linien und ein rechtes T-Stueck.
+  # #2861: Die Zeichen kommen jetzt aus derselben Tabelle wie der Rahmen
+  # (RahmenZeichen in std.lyxvision.drivers) -- vorher standen hier '+' und
+  # '-' fest, also ASCII im Dropdown neben einem Unicode-Rahmen im selben
+  # Bild. Die T-Stuecke sind der Unterschied zu einer Linie, die stumpf an der
+  # Rahmenkante endet.
+  if printf '%s' "$tr_z" | grep -q '^ *├───────────────┤$'; then
     pr ok "#2762 der Trenner ist eine Linie ueber die ganze Dropdownbreite: '$(printf '%s' "$tr_z" | tr -d ' ')'"
   else
     pr no "#2762 Trennerzeile '$tr_z'"
   fi
   # Gegenprobe: in dieser Zeile darf KEIN einzelner Strich am linken Rand mit
   # Leerraum danach stehen -- genau das Bild vor dem Fix.
-  if printf '%s' "$tr_z" | grep -q '|- *|'; then
+  if printf '%s' "$tr_z" | grep -qE '[│|]- *[│|]'; then
     pr no "#2762 der Trenner steht weiter als Text '-' in einer Eintragszeile"
   else
     pr ok "#2762 kein einzelner Strich als Eintragstext"

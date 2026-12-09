@@ -62,11 +62,22 @@ d=$(ev '\033[<0;1;1M'); u=$(ev '\033[<0;1;1m')
 if [ "$d" != "$u" ]; then pr ok "Druck und Loslassen sind unterscheidbar ($d vs $u)"
 else pr no "Druck und Loslassen melden dasselbe: $d"; fi
 
-# 3) Gegenprobe: ein Rad-Ereignis (Bit 64) ergibt KEINE Taste und KEINEN Knopf.
-#    TEvent hat kein Feld dafuer; ein erfundener Knopf waere ein stiller Default.
+# 3) Das Rad (Bit 64). Bis #2860 ergab es absichtlich KEIN Ereignis, weil es
+#    keinen Ereignistyp dafuer gab; seit #2860 kommt es als evMouseWheel (8)
+#    mit der Richtung in buttons (mwUp 16, mwDown 32) durch. Die Richtung ist
+#    das, was gemessen wird -- "irgendein Ereignis" waere hier blind.
 got=$(ev '\033[<64;5;5M')
-if [ -z "$got" ]; then pr ok "Rad ergibt kein Ereignis (kein erfundener Knopf)"
-else pr no "Rad ergibt ein Ereignis: '$got'"; fi
+if [ "$got" = "8_16_5_5_0" ]; then pr ok "Rad nach oben: evMouseWheel mit mwUp ($got)"
+else pr no "Rad nach oben: erwartet '8_16_5_5_0', gemessen '$got'"; fi
+got=$(ev '\033[<65;5;5M')
+if [ "$got" = "8_32_5_5_0" ]; then pr ok "Rad nach unten: evMouseWheel mit mwDown ($got)"
+else pr no "Rad nach unten: erwartet '8_32_5_5_0', gemessen '$got'"; fi
+# Beide Seiten: waagerechtes Rollen (Knopfnummer 2 und 3) hat die Bibliothek
+# nicht -- es darf NICHT auf eine Richtung geraten werden, sonst rollt eine
+# Liste bei jeder Wischbewegung.
+got=$(ev '\033[<66;5;5M')
+if [ -z "$got" ]; then pr ok "waagerechtes Rollen ergibt kein Ereignis (keine geratene Richtung)"
+else pr no "waagerechtes Rollen ergibt '$got'"; fi
 
 # 4) Gegenprobe: eine Mausmeldung darf keine Taste erzeugen. Vor dem Fix waren
 #    es zehn, die erste mit cmQuit. keyCode steht im fuenften Feld.

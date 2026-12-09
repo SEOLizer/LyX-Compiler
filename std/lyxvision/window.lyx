@@ -12,6 +12,29 @@ import std.lyxvision.frame;
 import std.lyxvision.drivers;
 
 // ============================================================================
+// Fensterbedienung (#2859)
+// ============================================================================
+
+// Welche Bedienelemente das Fenster hat. Ein Fenster ohne das Bit hat das
+// Element NICHT -- und zwar sichtbar nicht: WindowDraw zeichnet das Feld dann
+// auch nicht, statt es zu zeichnen und den Klick zu verschlucken.
+pub con wfVerschieben: int64 := 1;
+pub con wfGroesse:     int64 := 2;
+pub con wfSchliessen:  int64 := 4;
+pub con wfZoom:        int64 := 8;
+
+// Laufender Vorgang.
+pub con wmKein:    int64 := 0;
+pub con wmZieht:   int64 := 1;
+pub con wmGroesse: int64 := 2;
+
+// Kleinste Fenstergroesse: Rahmen plus eine Zeile Inhalt. Darunter hat das
+// Fenster keine Innenflaeche mehr, und die Bedienfelder im Rahmen ueberdecken
+// einander.
+pub con wMinBreite: int64 := 12;
+pub con wMinHoehe:  int64 := 3;
+
+// ============================================================================
 // TWindow - Fenster mit Rahmen (erweitert TGroup)
 // ============================================================================
 
@@ -26,6 +49,14 @@ pub type TWindow = class extends TGroup {
   prevY: int64;
   prevW: int64;
   prevH: int64;
+  // #2859: Zustand der Bedienung. Hier fehlte die ganze Ebene -- es gab
+  // WindowZoom und WindowIsZoomed und sonst nichts: kein Verschieben, keine
+  // Groessenaenderung, kein Schliessen, kein Ziehen am Rahmen.
+  ziehModus: int64;    // wmKein / wmZieht / wmGroesse
+  ziehAnkerX: int64;   // Abstand Zeiger -> Fensterursprung beim Fassen
+  ziehAnkerY: int64;
+  tastModus: int64;    // #2859: Strg-F5-Modus; wmKein, wmZieht oder wmGroesse
+  geschlossen: int64;  // 1 = ueber das Schliessfeld beendet
 
   // Konstruktor
   fn Init(wx: int64, wy: int64, ww: int64, wh: int64, wtitle: pchar) {
@@ -60,11 +91,17 @@ pub type TWindow = class extends TGroup {
     self.frameHandle := 0;
     self.zoomed := 0;
     self.number := 0;
-    self.flags := 0;
     self.prevX := wx;
     self.prevY := wy;
     self.prevW := ww;
     self.prevH := wh;
+    // #2859: Ohne Bewegung, mit allen Bedienelementen.
+    self.ziehModus := wmKein;
+    self.ziehAnkerX := 0;
+    self.ziehAnkerY := 0;
+    self.tastModus := wmKein;
+    self.geschlossen := 0;
+    self.flags := wfVerschieben | wfGroesse | wfSchliessen | wfZoom;
   }
 
   // #2758: Zeichnen. Hier stand NICHTS -- die Klasse erbte das leere TView.Draw,
@@ -87,6 +124,118 @@ pub type TWindow = class extends TGroup {
       child := child.nextPtr;
     }
     self.dirtyLevel := dfClean;
+  }
+
+  // #2859: Zieht dieses Fenster gerade? Solange es zieht, bekommt es die
+  // Folgeereignisse, auch wenn der Zeiger seine Flaeche verlaesst
+  // (GroupHandleMouse fragt ueber diesen Haken).
+  override fn ZiehtGerade(): bool {
+    return self.ziehModus != wmKein;
+  }
+
+  // #2859: Maus am Rahmen. Die Bedienelemente zuerst, dann die Titelzeile
+  // (Ziehen), dann die untere rechte Ecke (Groesse) -- und erst wenn der Klick
+  // keines davon trifft, geht er an den Inhalt. Umgekehrt haette ein Kind, das
+  // bis an den Rahmen reicht, das Ziehen unmoeglich gemacht.
+  override fn HandleMouse(what: int64, btn: int64, mx: int64, my: int64): int64 {
+    // Laufender Vorgang: Bewegung verschiebt oder aendert die Groesse,
+    // Loslassen beendet ihn. Das gilt VOR allem anderen -- der Zeiger kann
+    // waehrend des Ziehens ueberall stehen.
+    if (self.ziehModus != wmKein) {
+      if (what == evMouseUp) {
+        self.ziehModus := wmKein;
+        return cmBehandelt;
+      }
+      if (what == evMouseMove) {
+        if (self.ziehModus == wmZieht) {
+          WindowMoveTo(self, mx - self.ziehAnkerX, my - self.ziehAnkerY);
+        } else {
+          WindowResizeTo(self, mx - self.originX + 1, my - self.originY + 1);
+        }
+        return cmBehandelt;
+      }
+      return cmBehandelt;
+    }
+
+    if (what != evMouseDown) {
+      // Bewegung ohne gefasstes Fenster geht an den Inhalt, nicht an den Rahmen.
+      return GroupHandleMouse(self, what, btn, mx, my);
+    }
+
+    var oy: int64 := self.originY;
+    var ox: int64 := self.originX;
+    var x2: int64 := ox + self.sizeX - 1;
+    var y2: int64 := oy + self.sizeY - 1;
+
+    if (my == oy) {
+      // Obere Rahmenzeile: Schliessfeld, Zoomfeld, sonst Ziehen.
+      if (FlagSet(self.flags, wfSchliessen) && mx == WindowSchliessSpalte(self)) {
+        self.geschlossen := 1;
+        return cmClose;
+      }
+      if (FlagSet(self.flags, wfZoom) && mx == WindowZoomSpalte(self)) {
+        WindowZoom(self);
+        return cmZoom;
+      }
+      if (FlagSet(self.flags, wfVerschieben)) {
+        self.ziehModus := wmZieht;
+        self.ziehAnkerX := mx - ox;
+        self.ziehAnkerY := my - oy;
+        return cmBehandelt;
+      }
+      return cmBehandelt;
+    }
+
+    if (FlagSet(self.flags, wfGroesse) && mx == x2 && my == y2) {
+      self.ziehModus := wmGroesse;
+      self.ziehAnkerX := 0;
+      self.ziehAnkerY := 0;
+      return cmBehandelt;
+    }
+
+    // Alles andere an den Inhalt -- das ist die Weitergabe aus #2856.
+    var ri: int64 := GroupHandleMouse(self, what, btn, mx, my);
+    if (ri != cmValid) {
+      return ri;
+    }
+    // #2856: Der Klick traf das Fenster, nur kein Kind darin. Er ist damit
+    // VERBRAUCHT -- cmValid zurueckzugeben hiesse "niemand wollte ihn", und die
+    // Anwendung bekaeme ihn als unbehandeltes Ereignis, obwohl er nur auf eine
+    // freie Stelle des Fensters fiel.
+    return cmBehandelt;
+  }
+
+  // #2859: Tastatur. Strg-F5 schaltet den Modus ein (wie Turbo Vision); darin
+  // verschieben die Pfeiltasten, Shift+Pfeil aendert die Groesse, Enter und
+  // ESC verlassen ihn. Ausserhalb des Modus geht alles an den Inhalt, damit
+  // kein Steuerelement seine Pfeiltasten verliert.
+  override fn HandleKey(key: int64): int64 {
+    if (key == kbCtrlF5) {
+      if (self.tastModus == wmKein) {
+        self.tastModus := wmZieht;
+      } else {
+        self.tastModus := wmKein;
+      }
+      return cmBehandelt;
+    }
+    if (self.tastModus == wmKein) {
+      return GroupHandleKey(self, key);
+    }
+    if (key == kbEnter || key == kbEsc) {
+      self.tastModus := wmKein;
+      return cmBehandelt;
+    }
+    if (key == kbUp)    { WindowMoveBy(self, 0, -1); return cmBehandelt; }
+    if (key == kbDown)  { WindowMoveBy(self, 0, 1);  return cmBehandelt; }
+    if (key == kbLeft)  { WindowMoveBy(self, -1, 0); return cmBehandelt; }
+    if (key == kbRight) { WindowMoveBy(self, 1, 0);  return cmBehandelt; }
+    if (key == kbShiftUp)    { WindowResizeTo(self, self.sizeX, self.sizeY - 1); return cmBehandelt; }
+    if (key == kbShiftDown)  { WindowResizeTo(self, self.sizeX, self.sizeY + 1); return cmBehandelt; }
+    if (key == kbShiftLeft)  { WindowResizeTo(self, self.sizeX - 1, self.sizeY); return cmBehandelt; }
+    if (key == kbShiftRight) { WindowResizeTo(self, self.sizeX + 1, self.sizeY); return cmBehandelt; }
+    // Im Modus bleibt eine fremde Taste unbehandelt und geht an den Inhalt --
+    // der Modus verschluckt also nicht alles.
+    return GroupHandleKey(self, key);
   }
 };
 
@@ -119,6 +268,10 @@ pub fn WindowGetTitle(win: TWindow): pchar {
   return win.title;
 }
 
+// #2859: Zoom ueber dieselben beiden Funktionen wie jede andere Aenderung --
+// vorher setzte diese Stelle originX/sizeX unmittelbar, nahm die KINDER nicht
+// mit (sie blieben an der alten Stelle liegen) und rechnete mit den Festwerten
+// 78 und 22 statt mit der erfragten Flaeche.
 pub fn WindowZoom(win: TWindow): TWindow {
   if (win.zoomed == 0) {
     win.prevX := win.originX;
@@ -126,18 +279,112 @@ pub fn WindowZoom(win: TWindow): TWindow {
     win.prevW := win.sizeX;
     win.prevH := win.sizeY;
     win.zoomed := 1;
-    win.originX := 1;
-    win.originY := 1;
-    win.sizeX := 78;
-    win.sizeY := 22;
+    WindowMoveTo(win, 1, 1);
+    WindowResizeTo(win, GetScreenWidth(), GetScreenHeight());
   } else {
     win.zoomed := 0;
-    win.originX := win.prevX;
-    win.originY := win.prevY;
-    win.sizeX := win.prevW;
-    win.sizeY := win.prevH;
+    WindowMoveTo(win, win.prevX, win.prevY);
+    WindowResizeTo(win, win.prevW, win.prevH);
   }
   win.dirtyLevel := dfLayout;
+  return win;
+}
+
+// #2859: Verschiebt das Fenster SAMT INHALT an (x, y). Die Kinder tragen
+// absolute Koordinaten -- ueber den virtuellen Haken MoveBy aus #2859 wandern
+// sie mit, rekursiv auch der Inhalt eines Fensters im Fenster.
+pub fn WindowMoveTo(win: TWindow, x: int64, y: int64): TWindow {
+  var dx: int64 := x - win.originX;
+  var dy: int64 := y - win.originY;
+  return WindowMoveBy(win, dx, dy);
+}
+
+// Verschiebt um (dx, dy) und haelt das Fenster auf der Flaeche: mindestens eine
+// Spalte und eine Zeile bleiben sichtbar, sonst ist es nicht mehr zu fassen.
+pub fn WindowMoveBy(win: TWindow, dx: int64, dy: int64): TWindow {
+  if (dx == 0 && dy == 0) {
+    return win;
+  }
+  var nx: int64 := win.originX + dx;
+  var ny: int64 := win.originY + dy;
+  var maxX: int64 := GetScreenWidth();
+  var maxY: int64 := GetScreenHeight();
+  if (nx < 1) { nx := 1; }
+  if (ny < 1) { ny := 1; }
+  if (nx > maxX) { nx := maxX; }
+  if (ny > maxY) { ny := maxY; }
+  win.MoveBy(nx - win.originX, ny - win.originY);
+  win.dirtyLevel := dfLayout;
+  return win;
+}
+
+// #2859: Setzt die Groesse. Unter wMinBreite/wMinHoehe wird geklemmt -- ein
+// Fenster ohne Innenflaeche waere nicht mehr bedienbar, und ein negatives
+// sizeX liesse FrameDraw ueber den Bildschirm hinaus zeichnen.
+pub fn WindowResizeTo(win: TWindow, w: int64, h: int64): TWindow {
+  var nw: int64 := w;
+  var nh: int64 := h;
+  if (nw < wMinBreite) { nw := wMinBreite; }
+  if (nh < wMinHoehe)  { nh := wMinHoehe; }
+  var maxW: int64 := GetScreenWidth() - win.originX + 1;
+  var maxH: int64 := GetScreenHeight() - win.originY + 1;
+  if (nw > maxW && maxW >= wMinBreite) { nw := maxW; }
+  if (nh > maxH && maxH >= wMinHoehe)  { nh := maxH; }
+  win.sizeX := nw;
+  win.sizeY := nh;
+  win.bufferSize := nw * nh;
+  win.dirtyLevel := dfLayout;
+  return win;
+}
+
+// #2859: Die Spalte des Schliessfeldes. EINE Rechnung -- WindowDraw zeichnet
+// dort, HandleMouse prueft dort. Zwei Rechnungen waeren genau die Stelle, an
+// der das Feld sichtbar woanders liegt als es wirkt.
+pub fn WindowSchliessSpalte(win: TWindow): int64 {
+  return win.originX + 2;
+}
+
+// Die Spalte des Zoomfeldes, am rechten Ende derselben Rahmenzeile.
+pub fn WindowZoomSpalte(win: TWindow): int64 {
+  return win.originX + win.sizeX - 3;
+}
+
+// #2859: Zeichnet die Bedienelemente in die obere Rahmenzeile. Gezeichnet wird
+// nur, was das Fenster laut flags auch HAT -- ein gezeichnetes Feld ohne
+// Wirkung waere schlimmer als keines.
+pub fn WindowDrawBedienung(win: TWindow): TWindow {
+  if (win.sizeX < wMinBreite) {
+    return win;                            // kein Platz zwischen den Ecken
+  }
+  SetColors(colorBlack, colorLightGray);
+  if (FlagSet(win.flags, wfSchliessen)) {
+    var xs: int64 := WindowSchliessSpalte(win);
+    WriteStr(xs - 1, win.originY, "[");
+    WriteStr(xs,     win.originY, "x");
+    WriteStr(xs + 1, win.originY, "]");
+  }
+  if (FlagSet(win.flags, wfZoom)) {
+    var xz: int64 := WindowZoomSpalte(win);
+    WriteStr(xz - 1, win.originY, "[");
+    if (win.zoomed == 1) {
+      WriteStr(xz, win.originY, "-");       // zurueck zur alten Groesse
+    } else {
+      WriteStr(xz, win.originY, "+");       // auf die ganze Flaeche
+    }
+    WriteStr(xz + 1, win.originY, "]");
+  }
+  return win;
+}
+
+// #2859: Wurde das Fenster ueber sein Schliessfeld beendet?
+pub fn WindowIstGeschlossen(win: TWindow): bool {
+  return win.geschlossen == 1;
+}
+
+// #2859: Welche Bedienelemente das Fenster haben soll.
+pub fn WindowSetFlags(win: TWindow, flags: int64): TWindow {
+  win.flags := flags;
+  win.dirtyLevel := dfVisual;
   return win;
 }
 
@@ -163,7 +410,11 @@ pub fn WindowDraw(win: TWindow): TWindow {
   var wx2: int64 := wox + wsx2;
   var wy2: int64 := woy + wsy2;
   FillRect(wx1, wy1, wx2, wy2);
-  
+
+  // #2859: Bedienelemente NACH Rahmen und Titel -- sie liegen in der
+  // Rahmenzeile und wuerden sonst vom Titel ueberschrieben.
+  WindowDrawBedienung(win);
+
   win.dirtyLevel := dfClean;
   return win;
 }
