@@ -13,9 +13,9 @@
 #   #3033  der Stimmzettel hatte zehn Plaetze ohne Pruefung der Beschriftung
 #   #3046  DTGiniImpurity zaehlte ohne Init in ein Feld der Laenge null
 #
-# Nicht gemessen: der Entscheidungsbaum. Er ist in beiden Fassungen kaputt und
-# als #3031/#3056 gefuehrt; ein Test, der den heutigen Zustand festhaelt,
-# wuerde rot, sobald jemand den Baum baut.
+# Der Entscheidungsbaum ist seit #3031/#3056 gebaut und wird hier gemessen:
+# Abstieg auf beiden Seiten des Schnitts, Tiefe, Blattzahl und die Verteilung
+# im Blatt -- Groessen, die eine nicht gebaute Struktur nicht liefern kann.
 
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -110,6 +110,50 @@ fn main(): int64 {
     poke64(rein,0); poke64(rein+8,0); poke64(rein+16,0); poke64(rein+24,0);
     f("gini-rein"c, DTGiniImpurity(rein, 4));
 
+    var dtq: int64 := alloc(2*8);
+    // #3031/#3056: Baum -- Aufbau, Abstieg, Tiefe, Blaetter, Verteilung
+    DecisionTreeInit(5, DT_GINI);
+    DecisionTreeFit(feat, lab, 4, 2, 2);
+    pokef64(dtq, 0.0); pokef64(dtq+8, 0.0);
+    z("dt-pred0"c, DecisionTreePredict(dtq));
+    pokef64(dtq, 10.0); pokef64(dtq+8, 9.0);
+    z("dt-pred1"c, DecisionTreePredict(dtq));
+    pokef64(dtq, 0.5); pokef64(dtq+8, 0.0);
+    z("dt-zwischen"c, DecisionTreePredict(dtq));
+    pokef64(dtq, 100.0); pokef64(dtq+8, 100.0);
+    z("dt-weit"c, DecisionTreePredict(dtq));
+    f("dt-score"c, DecisionTreeScore(feat, lab, 4));
+    z("dt-tiefe"c, DecisionTreeGetDepth());
+    z("dt-blaetter"c, DecisionTreeGetNLeafs());
+    pokef64(dtq, 0.0); pokef64(dtq+8, 0.0);
+    var prb: int64 := DecisionTreePredictProba(dtq, 2);
+    f("dt-proba0"c, peekf64(prb));
+    f("dt-proba1"c, peekf64(prb+8));
+    // drei Klassen auf einem Merkmal: zwei Schnitte, drei Blaetter
+    var f3: int64 := alloc(6*8);
+    pokef64(f3, 0.0); pokef64(f3+8, 5.0); pokef64(f3+16, 10.0);
+    pokef64(f3+24, 0.0); pokef64(f3+32, 5.0); pokef64(f3+40, 10.0);
+    var l3: int64 := alloc(6*8);
+    poke64(l3,0); poke64(l3+8,1); poke64(l3+16,2);
+    poke64(l3+24,0); poke64(l3+32,1); poke64(l3+40,2);
+    DecisionTreeInit(8, DT_ENTROPY);
+    DecisionTreeFit(f3, l3, 6, 1, 3);
+    f("dt3-score"c, DecisionTreeScore(f3, l3, 6));
+    z("dt3-tiefe"c, DecisionTreeGetDepth());
+    z("dt3-blaetter"c, DecisionTreeGetNLeafs());
+    var q1: int64 := alloc(8);
+    pokef64(q1, 5.0);
+    z("dt3-mitte"c, DecisionTreePredict(q1));
+    pokef64(q1, 10.0);
+    z("dt3-oben"c, DecisionTreePredict(q1));
+    // unteilbare Daten: alle Merkmalswerte gleich -> ein Blatt
+    var dtgl: int64 := alloc(4*8);
+    pokef64(dtgl,5.0); pokef64(dtgl+8,5.0); pokef64(dtgl+16,5.0); pokef64(dtgl+24,5.0);
+    DecisionTreeInit(5, DT_GINI);
+    DecisionTreeFit(dtgl, lab, 4, 1, 2);
+    z("dt-un-tiefe"c, DecisionTreeGetDepth());
+    z("dt-un-blaetter"c, DecisionTreeGetNLeafs());
+    f("dt-un-score"c, DecisionTreeScore(dtgl, lab, 4));
     // Naive-Bayes-Trefferquote als Metrik dieser Unit
     f("nb-score"c, NaiveBayesScore(docs, dlen, dlab, 4));
     return 0;
@@ -166,6 +210,30 @@ pruef nb-score   "1.0000" "std.ml_full NaiveBayesScore trifft alle vier Dokument
 # ── Unreinheit OHNE vorangehenden Init -- genau die Lage aus #3046 ───────
 pruef gini-halb "0.5000" "std.ml_full Gini bei 2:2 = 0,5, auch ohne DecisionTreeInit"
 pruef gini-rein "0.0000" "std.ml_full Gini bei 4:0 = 0 -- vorher gab beide Faelle 1,0, der reine eingeschlossen"
+
+# ── Entscheidungsbaum (#3031, #3056) ────────────────────────────────────
+# Vorher: std.ml_full baute keinen Baum und sagte immer Klasse 0 (fuer eine der
+# beiden Klassen zufaellig richtig), std.ml_full gab ein f64-Bitmuster als
+# int64 zurueck (4662219572839972864). Gemessen wird jetzt der ABSTIEG, nicht
+# nur ein Ergebnis: ein Vektor je Seite des Schnitts, dazu Tiefe und
+# Blattzahl, die eine nicht gebaute Struktur nicht liefern kann.
+pruef dt-pred0   "0" "std.ml_full Baum fuehrt (0|0) in das Blatt der Klasse 0"
+pruef dt-pred1   "1" "std.ml_full Baum fuehrt (10|9) in das Blatt der Klasse 1 -- die andere Seite des Schnitts"
+pruef dt-zwischen "0" "std.ml_full Baum fuehrt (0,5|0) nach links, also auf Klasse 0"
+pruef dt-weit    "1" "std.ml_full Baum fuehrt (100|100) nach rechts, auch weit ausserhalb der Trainingsdaten"
+pruef dt-score   "1.0000" "std.ml_full Baum trifft alle vier Trainingspunkte (vorher 0,5)"
+pruef dt-tiefe   "2" "std.ml_full Baum ist zwei Ebenen tief: ein Schnitt, zwei Blaetter (vorher gab die Funktion den eingestellten Deckel zurueck)"
+pruef dt-blaetter "2" "std.ml_full Baum hat zwei Blaetter (vorher ein festes 1)"
+pruef dt-proba0  "1.0000" "std.ml_full Verteilung im Blatt von (0|0): Klasse 0 mit 1,0 (vorher ein Stub mit 0)"
+pruef dt-proba1  "0.0000" "std.ml_full dasselbe Blatt gibt Klasse 1 die Wahrscheinlichkeit 0 -- die Gegenseite"
+pruef dt3-score  "1.0000" "std.ml_full drei Klassen auf einem Merkmal werden alle getroffen"
+pruef dt3-tiefe  "3" "std.ml_full drei Klassen brauchen zwei Schnitte, also drei Ebenen"
+pruef dt3-blaetter "3" "std.ml_full drei Klassen ergeben drei Blaetter"
+pruef dt3-mitte  "1" "std.ml_full der Vektor 5,0 landet in der mittleren Klasse -- ein Baum ohne Abstieg kann das nicht treffen"
+pruef dt3-oben   "2" "std.ml_full der Vektor 10,0 landet in der oberen Klasse"
+pruef dt-un-tiefe "1" "std.ml_full unteilbare Daten (alle Werte gleich) ergeben EIN Blatt, keinen Schnitt"
+pruef dt-un-blaetter "1" "std.ml_full unteilbare Daten ergeben ein Blatt"
+pruef dt-un-score "0.5000" "std.ml_full auf unteilbaren Daten trifft die Mehrheitsklasse die Haelfte -- der Baum erfindet keine Trennung"
 
 echo
 echo "--- $PASS PASS, $FAIL FAIL"
