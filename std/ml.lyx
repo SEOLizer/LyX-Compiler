@@ -29,13 +29,26 @@ pub fn AbsF64(x: f64): f64 {
   return x;
 }
 
+// #3046: Newton, aber mit Abbruch an der AENDERUNG statt am Vergleich zweier
+// Schaetzungen. Die Fassung bis 1.2.63A lief `while (z < y)` mit y = x und
+// z = (x+1)/2 -- fuer x < 1 ist z GROESSER als y, die Schleife lief also
+// keinen einzigen Schritt und die Funktion gab x zurueck. Gemessen:
+// SqrtF64(0.25) = 0.25, SqrtF64(0.5) = 0.5. Fuer x >= 1 war das Ergebnis
+// richtig, darum fiel es nicht auf -- aber alles, was Abstaende unter eins
+// rechnet, rechnete still falsch: KMeansGetInertia meldete 0,25 statt 1,0,
+// weil jeder Abstand 0,5 als 0,25 einging (#3046).
 pub fn SqrtF64(x: f64): f64 {
   if (x <= 0.0) { return 0.0; }
   var y: f64 := x;
-  var z: f64 := (y + 1.0) / 2.0;
-  while (z < y) {
-    y := z;
-    z := (y + x / y) / 2.0;
+  if (y < 1.0) { y := 1.0; }            // Startwert oberhalb der Wurzel
+  var i: int64 := 0;
+  while (i < 60) {
+    var naechst: f64 := (y + x / y) / 2.0;
+    var d: f64 := naechst - y;
+    if (d < 0.0) { d := 0.0 - d; }
+    y := naechst;
+    if (d <= 0.000000000000001 * y) { return y; }   // relative Schranke
+    i += 1;
   }
   return y;
 }
@@ -740,20 +753,41 @@ pub fn KNNFindNeighbors(query: int64, k: int64): int64 {
 
 pub fn KNNMajorityVote(neighborIndices: int64, k: int64): int64 {
   if (knn_labels == 0 || neighborIndices == 0) { return 0; }
-  var votes: int64 := alloc(10 * 8);
+  // #3033: Der Stimmzettel hatte zehn Plaetze und die Beschriftung wurde
+  // NICHT geprueft -- die Beschriftung 42 schrieb 256 Byte hinter die
+  // Allokation, still. Die Zahl der Klassen ist hier nicht bekannt (KNNFit
+  // nimmt sie nicht), darum wird die groesste Beschriftung der Nachbarn
+  // ERMITTELT und der Zettel danach bemessen. Dieselbe Rechnung steht in
+  // std/ml_full.lyx -- die beiden muessen uebereinstimmen.
+  var maxLabel0: int64 := 0;
+  var i0: int64 := 0;
+  while (i0 < k) {
+    var idx0: int64 := peek64(neighborIndices + i0 * 8);
+    var lab0: int64 := peek64(knn_labels + idx0 * 8);
+    if (lab0 > maxLabel0) { maxLabel0 := lab0; }
+    i0 += 1;
+  }
+  var plaetze: int64 := maxLabel0 + 1;
+  var votes: int64 := alloc(plaetze * 8);
+  var nz: int64 := 0;
+  while (nz < plaetze) { poke64(votes + nz * 8, 0); nz += 1; }
   var maxVote: int64 := 0;
   var maxLabel: int64 := 0;
   var i: int64 := 0;
   while (i < k) {
     var idx: int64 := peek64(neighborIndices + i * 8);
     var label: int64 := peek64(knn_labels + idx * 8);
-    var count: int64 := peek64(votes + label * 8);
-    count += 1;
-    poke64(votes + label * 8, count);
-    if (count > maxVote) { maxVote := count; maxLabel := label; }
+    // Eine Beschriftung unter 0 zaehlt nicht mit: sie hat keinen Platz, den
+    // es geben koennte.
+    if (label >= 0 && label < plaetze) {
+      var count: int64 := peek64(votes + label * 8);
+      count += 1;
+      poke64(votes + label * 8, count);
+      if (count > maxVote) { maxVote := count; maxLabel := label; }
+    }
     i += 1;
   }
-  free(votes, 10 * 8);
+  free(votes, plaetze * 8);
   return maxLabel;
 }
 
@@ -1171,7 +1205,13 @@ pub fn DecisionTreeInit(maxDepth: int64, criterion: int64): void {
   dt_maxDepth := maxDepth;
   if (dt_maxDepth < 1) { dt_maxDepth := 10; }
   dt_minSamplesSplit := 2;
-  dt_nClasses := 0;
+  // #3046: Vorgabe ZWEI, nicht null. Mit 0 belegten DTGiniImpurity und
+  // DTEntropyImpurity ein Feld der Laenge null, zaehlten nichts und gaben
+  // damit ohne vorangehendes DecisionTreeFit still 1,0 bzw. 0,0 zurueck --
+  // plausible Zahlen ohne Grundlage, auch fuer eine reine Menge. Zwei Klassen
+  // sind der kleinste sinnvolle Fall; DecisionTreeFit ueberschreibt den Wert
+  // mit der wirklichen Zahl.
+  dt_nClasses := 2;
   dt_nFeatures := 0;
   dt_criterion := criterion;
   if (dt_criterion < 0 || dt_criterion > 2) { dt_criterion := DT_GINI; }
@@ -1179,40 +1219,56 @@ pub fn DecisionTreeInit(maxDepth: int64, criterion: int64): void {
 
 pub fn DTGiniImpurity(labels: int64, n: int64): f64 {
   if (n == 0) { return 0.0; }
-  var classCounts: int64 := alloc(dt_nClasses * 8);
+  // #3046: Die Klassenzahl wird HIER abgesichert, nicht nur in
+  // DecisionTreeInit: ohne jeden Init ist dt_nClasses null, und dann zaehlte
+  // diese Funktion in ein Feld der Laenge null, zaehlte nichts und gab still
+  // 1,0 (Gini) bzw. 0,0 (Entropie) zurueck -- plausible Zahlen ohne
+  // Grundlage, auch fuer eine reine Menge. Zwei ist der kleinste sinnvolle
+  // Fall.
+  var kcls: int64 := dt_nClasses;
+  if (kcls < 2) { kcls := 2; }
+  var classCounts: int64 := alloc(kcls * 8);
   var i: int64 := 0;
   while (i < n) {
     var label: int64 := peek64(labels + i * 8);
-    if (label >= 0 && label < dt_nClasses) {
+    if (label >= 0 && label < kcls) {
       poke64(classCounts + label * 8, peek64(classCounts + label * 8) + 1);
     }
     i += 1;
   }
   var gini: f64 := 1.0;
   i := 0;
-  while (i < dt_nClasses) {
+  while (i < kcls) {
     var p: f64 := (peek64(classCounts + i * 8) as f64) / (n as f64);
     gini := gini - (p * p);
     i += 1;
   }
-  free(classCounts, dt_nClasses * 8);
+  free(classCounts, kcls * 8);
   return gini;
 }
 
 pub fn DTEntropyImpurity(labels: int64, n: int64): f64 {
   if (n == 0) { return 0.0; }
-  var classCounts: int64 := alloc(dt_nClasses * 8);
+  // #3046: Die Klassenzahl wird HIER abgesichert, nicht nur in
+  // DecisionTreeInit: ohne jeden Init ist dt_nClasses null, und dann zaehlte
+  // diese Funktion in ein Feld der Laenge null, zaehlte nichts und gab still
+  // 1,0 (Gini) bzw. 0,0 (Entropie) zurueck -- plausible Zahlen ohne
+  // Grundlage, auch fuer eine reine Menge. Zwei ist der kleinste sinnvolle
+  // Fall.
+  var kcls: int64 := dt_nClasses;
+  if (kcls < 2) { kcls := 2; }
+  var classCounts: int64 := alloc(kcls * 8);
   var i: int64 := 0;
   while (i < n) {
     var label: int64 := peek64(labels + i * 8);
-    if (label >= 0 && label < dt_nClasses) {
+    if (label >= 0 && label < kcls) {
       poke64(classCounts + label * 8, peek64(classCounts + label * 8) + 1);
     }
     i += 1;
   }
   var entropy: f64 := 0.0;
   i := 0;
-  while (i < dt_nClasses) {
+  while (i < kcls) {
     var count: int64 := peek64(classCounts + i * 8);
     if (count > 0) {
       var p: f64 := (count as f64) / (n as f64);
@@ -1224,7 +1280,7 @@ pub fn DTEntropyImpurity(labels: int64, n: int64): f64 {
     }
     i += 1;
   }
-  free(classCounts, dt_nClasses * 8);
+  free(classCounts, kcls * 8);
   return entropy;
 }
 
