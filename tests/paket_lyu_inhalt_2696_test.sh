@@ -53,8 +53,8 @@ trap 'rm -rf "$TMP"' EXIT
 # legte sie danach zurueck -- im PARALLELEN Lauf sah waehrenddessen jeder
 # andere Test, der gegen den Baum uebersetzt, einen kaputten Baum:
 # `make test` meldete tests/lyu_baum_benutzung_2765 rot ("Modul nicht gefunden
-# 'std.io'"), einzeln war derselbe Test gruen, und auf einer Maschine mit
-# installiertem /usr/include/lyx fiel es ueberhaupt nicht auf. Die Diagnose
+# 'std.io'"), waehrend derselbe Test EINZELN gruen war -- einzeln
+# liess sich der Befund gar nicht nachstellen. Die Diagnose
 # hat zwei CI-Laeufe gekostet.
 #
 # Der Pruefer nimmt den Baum jetzt aus LYU_BAUM. 28 MB kopieren kostet

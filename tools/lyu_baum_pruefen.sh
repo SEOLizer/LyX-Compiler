@@ -23,8 +23,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # und tat das bis #2960 an der echten, eingecheckten Datei. Im parallelen Lauf
 # sah jeder andere Test, der gegen den Baum uebersetzt, waehrenddessen einen
 # kaputten Baum: `make test` meldete lyu_baum_benutzung rot ("Modul nicht
-# gefunden 'std.io'"), einzeln war derselbe Test gruen, und auf einer Maschine
-# mit installiertem /usr/include/lyx fiel es gar nicht auf. Mit Override
+# gefunden 'std.io'"), waehrend derselbe Test EINZELN gruen war -- der
+# Befund hing an der Reihenfolge im parallelen Lauf. Mit Override
 # arbeitet der Hersteller des Falls auf einer Kopie.
 BAUM="${LYU_BAUM:-$ROOT/lyx-compiler/usr/include/lyx/units/$ARCH}"
 # Auch die Ausnahmeliste ist austauschbar (LYU_AUSNAHMEN), aus demselben Grund

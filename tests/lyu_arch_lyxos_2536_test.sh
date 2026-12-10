@@ -144,8 +144,8 @@ if [ -x "$P" ]; then
   # Am ECHTEN Baum ist das im parallelen Lauf ein Eingriff in die Arbeit der
   # anderen: tests/lyu_baum_benutzung_2765 und tests/paket_lyu_inhalt_2696
   # sahen waehrenddessen einen Baum ohne std/io.lyu und wurden rot ("Modul
-  # nicht gefunden 'std.io'"). Einzeln war jeder der drei gruen, und auf einer
-  # Maschine mit installiertem /usr/include/lyx fiel gar nichts auf -- die
+  # nicht gefunden 'std.io'"). Einzeln war jeder der drei gruen, der Befund hing
+  # an der Reihenfolge im parallelen Lauf -- die
   # Diagnose hat zwei CI-Laeufe gekostet.
   BAUM_KOPIE="$TMP/baum_x86"
   mkdir -p "$BAUM_KOPIE"
