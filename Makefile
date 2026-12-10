@@ -21,7 +21,7 @@ LYXC_LICENSE_REQUIRED ?= 0
 UNITS_SRC := $(shell find std  -name "*.lyx" | sort)
 DATA_SRC  := $(shell find data -name "*.lyx" | sort)
 
-VERSION   := 1.2.62E
+VERSION   := 1.2.62F
 VERSION_DATE := 2026-12-09
 # Laeufer der Testskripte. Vorgabe `bash`, also der Normalbetrieb. Ein Vorsatz
 # laesst sich darueber einhaengen, ohne eine der 674 Aufrufzeilen anzufassen:
@@ -174,7 +174,19 @@ bootstrap: lyxc lic_build_flags lic_secret
 # Singularitätsprüfung: S3 (Seed→Quelle) == S4 (S3→Quelle)
 # Hinweis: Der Seed kompiliert die große Quelle in bis zu 5 Versuchen
 # (ASLR-bedingte non-deterministische Crashes bei großem Adressraum).
-singularity: lic_build_flags lic_secret
+# #2955: Die Pruefsumme des Seeds steht als Datei im Repo und wird hier
+# gegengeprueft. Vorher stand der verankerte Stand nur im Commit-Text, es gab
+# also nichts, wogegen man pruefen konnte: ein versehentlicher oder stiller
+# Austausch des Seeds waere nicht aufgefallen, und `singularity` waere mit dem
+# ausgetauschten Seed weiter gruen gewesen (es belegt Selbstkonsistenz, nicht
+# Herkunft). Die Herkunft der Kette steht in BOOTSTRAP.md.
+seed-pruefen:
+	@sha256sum -c src/lyxc_bootstrap.sha256 \
+		|| (echo "Seed weicht von src/lyxc_bootstrap.sha256 ab." && \
+		    echo "Nach einem gewollten Neuverankern: sha256sum src/lyxc_bootstrap > src/lyxc_bootstrap.sha256" && \
+		    exit 1)
+
+singularity: lic_build_flags lic_secret seed-pruefen
 	@echo "=== Singularitätsprüfung ==="
 	@for i in 1 2 3 4 5; do \
 		$(ULIMIT_VM) $(SEED) $(SRC) -o /tmp/lyxc_s3 2>/dev/null && break; \
@@ -189,6 +201,14 @@ singularity: lic_build_flags lic_secret
 		&& echo "SINGULAR: S3 == S4" \
 		|| (echo "NICHT SINGULAR: S3 != S4" && exit 1)
 	@rm -f /tmp/lyxc_s3 /tmp/lyxc_s4
+
+# #2954: SBOM der Fremdbestandteile und der CI-Eingaben. Sie wird ERZEUGT,
+# nicht gepflegt -- eine handgepflegte Liste waere nach dem zweiten Commit
+# falsch. tests/sbom_test.sh erzeugt sie neu und vergleicht; ein neu
+# hinzugekommener Fremdbestandteil macht den Test damit rot.
+sbom:
+	@bash tools/sbom.sh > sbom.json
+	@echo "sbom.json geschrieben ($$(python3 -c 'import json;print(len(json.load(open("sbom.json"))["components"]))') Komponenten)"
 
 # ── Tests ─────────────────────────────────────────────────────────────────────
 

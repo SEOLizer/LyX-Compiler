@@ -2,7 +2,7 @@
 
 > A self-hosting systems programming language focused on native code generation, predictable performance, minimal runtime dependencies, and built-in capability-based security.
 
-![Version](https://img.shields.io/badge/version-v1.2.62E-blue)
+![Version](https://img.shields.io/badge/version-v1.2.62F-blue)
 ![Status](https://img.shields.io/badge/status-self--hosting-success)
 ![Platform](https://img.shields.io/badge/linux-x86__64-success)
 ![Platform](https://img.shields.io/badge/linux-arm64-success)
@@ -65,13 +65,21 @@ Lyx combines native control with modern safety features:
 ### Bootstrap Chain
 
 ```text
-Stage 1: FreePascal → lyxc (bootstrap binary)
-Stage 2: lyxc       → lyxc (first self-compiled)
-Stage 3: lyxc       → lyxc
-Stage 4: lyxc       → lyxc
+Stage 1: FreePascal → lyxc            (getrennter Bestand lyx-pascal)
+         ───────────────────────────── ausserhalb dieses Repos
+Stage 2: src/lyxc_bootstrap → lyxc    (make build)
+Stage 3: lyxc → lyxc
+Stage 4: lyxc → lyxc
 
 SHA-256(Stage 3) == SHA-256(Stage 4)  →  fixed point reached
 ```
+
+Im Checkout beginnt die Kette bei **Stage 2**: der Seed `src/lyxc_bootstrap`
+ist eingecheckt, Stage 1 liegt im getrennten Bestand `lyx-pascal`.
+`make singularity` belegt damit **Selbstkonsistenz**, nicht Herkunft.
+`make seed-pruefen` haelt den Seed gegen `src/lyxc_bootstrap.sha256`.
+Was nachpruefbar ist und was zur vollstaendigen Kette fehlt, steht in
+[BOOTSTRAP.md](BOOTSTRAP.md) (#2955).
 
 ---
 

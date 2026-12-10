@@ -21,6 +21,7 @@
 #   TEST_FILTER=<text> Nur Tests, deren Pfad <text> enthaelt
 #   TEST_FAILFAST=1    Beim ersten roten Test abbrechen
 #   TEST_LOGDIR=<pfad> Wohin die Einzelprotokolle (Vorgabe build/test-logs)
+#   TEST_TIMEOUT=<s>   Deckel je Test (Vorgabe 900); rc 124 heisst "haengt"
 
 set -u
 
@@ -80,14 +81,27 @@ if [ "${1:-}" = "--einer" ]; then
   # tragen ueberwiegend kein Ausfuehrungsrecht. Ohne das Praefix endeten 101 von
   # 668 mit rc=126 ("Keine Berechtigung") -- sie waren rot, ohne gelaufen zu
   # sein, und der Lauf sah nach 101 Regressionen aus.
+  # Deckel je Test. Ohne ihn frisst ein EINZIGER haengender Test den ganzen
+  # Lauf: auf dem CI-Laeufer lief `test` zweimal in die 90-Minuten-Grenze und
+  # wurde abgebrochen ("The operation was canceled", Waise `srv`), ohne dass
+  # das Protokoll den Namen des haengenden Tests nannte -- genau die Lage, die
+  # CLAUDE.md als "zweimal 40 Minuten verloren" fuehrt. Mit Deckel ist der
+  # Haenger ein roter Test MIT NAMEN, und der Rest des Laufs wird fertig.
+  # rc 124 = Deckel gerissen; die Meldung sagt es ausdruecklich, damit es
+  # niemand fuer einen gewoehnlichen Fehlschlag haelt.
   TMPDIR="$(mktemp -d "${TMPDIR:-/tmp}/lyxtest-$name-XXXXXX")" \
-    bash -c "bash $aufruf" > "$log" 2>&1
+    timeout --kill-after=30 "${TEST_TIMEOUT:-900}" bash -c "bash $aufruf" > "$log" 2>&1
   rc=$?
   ende=$(date +%s%N)
   ms=$(( (ende - anfang) / 1000000 ))
   printf '%d\t%d\t%s\t%s\n' "$ms" "$rc" "$skript" "$log" >> "$ERGEBNIS"
   if [ "$rc" -ne 0 ]; then
-    printf 'FAIL  %-58s rc=%-3d %s\n' "$skript" "$rc" "$log"
+    if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+      printf 'FAIL  %-58s rc=%-3d %s  (HAENGT: ueber %ss, abgebrochen)\n' \
+        "$skript" "$rc" "$log" "${TEST_TIMEOUT:-900}"
+    else
+      printf 'FAIL  %-58s rc=%-3d %s\n' "$skript" "$rc" "$log"
+    fi
     [ "${TEST_FAILFAST:-0}" = "1" ] && touch "$LOGDIR/.abbruch"
   fi
   exit 0
