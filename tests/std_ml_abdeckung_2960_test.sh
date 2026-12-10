@@ -118,6 +118,39 @@ fn main(): int64 {
     z("dt-pred0"c, DecisionTreePredict(q));
     pokef64(q, 10.0); pokef64(q+8, 9.0);
     z("dt-pred1"c, DecisionTreePredict(q));
+    // #3046: Wurzel unter eins -- die Fassung bis 1.2.63A gab x zurueck
+    f("sq025"c, SqrtF64(0.25));
+    f("sq05"c, SqrtF64(0.5));
+    f("sq1e-6"c, SqrtF64(0.000001));
+    f("eucl-klein"c, EuclideanDistance(0.0, 0.0, 0.3, 0.4));
+    f("sd2-klein"c, StdDev2(0.0, 1.0));
+    // #3046: Inertia gegen die eigenen Cluster gegengerechnet
+    var kf: int64 := alloc(4*2*8);
+    pokef64(kf,0.0);   pokef64(kf+8,0.0);
+    pokef64(kf+16,1.0); pokef64(kf+24,0.0);
+    pokef64(kf+32,9.0); pokef64(kf+40,9.0);
+    pokef64(kf+48,10.0); pokef64(kf+56,9.0);
+    KMeansInit(2);
+    KMeansFit(kf, 4, 2, 2);
+    f("km-inertia"c, KMeansGetInertia());
+    z("km-size-summe"c, KMeansGetClusterSize(0) + KMeansGetClusterSize(1));
+    f("km-c0x"c, KMeansGetCentroid(0,0));
+    f("km-c1x"c, KMeansGetCentroid(1,0));
+    // #3033: Stimmzettel mit einer Beschriftung jenseits der zehn alten Plaetze
+    var gf: int64 := alloc(3*8);
+    pokef64(gf, 0.0); pokef64(gf+8, 1.0); pokef64(gf+16, 100.0);
+    var gl: int64 := alloc(3*8);
+    poke64(gl, 42); poke64(gl+8, 42); poke64(gl+16, 7);
+    KNNInit(3);
+    KNNFit(gf, gl, 3, 1);
+    var gq: int64 := alloc(8);
+    pokef64(gq, 0.5);
+    z("knn-label42"c, KNNPredict(gq));
+    var kl: int64 := alloc(3*8);
+    poke64(kl, 1); poke64(kl+8, 1); poke64(kl+16, 0);
+    KNNFit(gf, kl, 3, 1);
+    z("knn-label1"c, KNNPredict(gq));
+
     var yt: int64 := alloc(4*8); var yp: int64 := alloc(4*8);
     poke64(yt,1); poke64(yt+8,0); poke64(yt+16,1); poke64(yt+24,1);
     poke64(yp,1); poke64(yp+8,0); poke64(yp+16,0); poke64(yp+24,1);
@@ -208,6 +241,23 @@ pruef gini-halb "0.5000" "std.ml Gini bei 2:2 = 1 - 0,25 - 0,25 = 0,5"
 pruef entr-halb "0.9998" "std.ml Entropie bei 2:2 = 1 Bit (0,9998 bei dieser Logarithmusnaeherung)"
 pruef gini-rein "0.0000" "std.ml Gini bei 4:0 = 0 -- reine Menge"
 pruef entr-rein "0.0000" "std.ml Entropie bei 4:0 = 0"
+
+# ── Wurzel: der Bereich UNTER eins, wo die alte Fassung x zurueckgab ────
+pruef sq025      "0.5000" "std.ml sqrt(0,25) = 0,5 (die Fassung bis 1.2.63A gab 0,25 zurueck)"
+pruef sq05       "0.7071" "std.ml sqrt(0,5) = 0,7071 (vorher 0,5)"
+pruef sq1e-6     "0.0010" "std.ml sqrt(1e-6) = 0,001 (vorher 1e-6)"
+pruef eucl-klein "0.5000" "std.ml EuclideanDistance (0,0)->(0,3|0,4) = 0,5 -- die Wirkung der Wurzel auf eine Nutzfunktion"
+pruef sd2-klein  "0.5000" "std.ml StdDev2(0,1) = 0,5 -- zweite Nutzfunktion, derselbe Weg"
+
+# ── K-Means: Inertia gegen die eigenen Cluster ──────────────────────────
+pruef km-inertia    "1.0000" "std.ml Inertia = 4 * 0,5^2 = 1,0 (vorher 0,25, weil jeder Abstand 0,5 als 0,25 einging)"
+pruef km-size-summe "4"      "std.ml die beiden Cluster decken alle vier Punkte"
+pruef km-c0x        "9.5000" "std.ml Zentroid 0 liegt bei x = 9,5"
+pruef km-c1x        "0.5000" "std.ml Zentroid 1 liegt bei x = 0,5 -- die Cluster sind wirklich getrennt, die Inertia bezieht sich darauf"
+
+# ── Stimmzettel: #3033 ──────────────────────────────────────────────────
+pruef knn-label42 "42" "std.ml KNNMajorityVote zaehlt die Beschriftung 42 -- vorher schrieb sie 256 Byte hinter die Allokation"
+pruef knn-label1  "1"  "std.ml dieselbe Lage mit kleinen Beschriftungen trifft weiter die Mehrheit"
 
 # ── Metriken ─────────────────────────────────────────────────────────────
 pruef acc       "0.7500"  "std.ml AccuracyScore: 3 von 4 richtig"
