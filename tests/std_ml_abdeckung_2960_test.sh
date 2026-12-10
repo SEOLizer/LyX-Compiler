@@ -58,6 +58,7 @@ fn main(): int64 {
     f("loge"c, LogF64(2.718281828459045));
     f("log10"c, LogF64(10.0));
     f("log0"c, LogF64(0.0));
+    f("log0368"c, LogF64(0.36787944117144233));
     f("sqrt9"c, SqrtF64(9.0));
     f("sqrt2"c, SqrtF64(2.0));
     f("sqrtm1"c, SqrtF64(0.0-1.0));
@@ -118,6 +119,45 @@ fn main(): int64 {
     z("dt-pred0"c, DecisionTreePredict(q));
     pokef64(q, 10.0); pokef64(q+8, 9.0);
     z("dt-pred1"c, DecisionTreePredict(q));
+    // #3031/#3056: Baum -- Aufbau, Abstieg, Tiefe, Blaetter, Verteilung
+    DecisionTreeInit(5, DT_GINI);
+    DecisionTreeFit(feat, dl, 4, 2, 2);
+    pokef64(q, 0.5); pokef64(q+8, 0.0);
+    z("dt-zwischen"c, DecisionTreePredict(q));
+    pokef64(q, 100.0); pokef64(q+8, 100.0);
+    z("dt-weit"c, DecisionTreePredict(q));
+    f("dt-score"c, DecisionTreeScore(feat, dl, 4));
+    z("dt-tiefe"c, DecisionTreeGetDepth());
+    z("dt-blaetter"c, DecisionTreeGetNLeafs());
+    pokef64(q, 0.0); pokef64(q+8, 0.0);
+    var prb: int64 := DecisionTreePredictProba(q, 2);
+    f("dt-proba0"c, peekf64(prb));
+    f("dt-proba1"c, peekf64(prb+8));
+    // drei Klassen auf einem Merkmal: zwei Schnitte, drei Blaetter
+    var f3: int64 := alloc(6*8);
+    pokef64(f3, 0.0); pokef64(f3+8, 5.0); pokef64(f3+16, 10.0);
+    pokef64(f3+24, 0.0); pokef64(f3+32, 5.0); pokef64(f3+40, 10.0);
+    var l3: int64 := alloc(6*8);
+    poke64(l3,0); poke64(l3+8,1); poke64(l3+16,2);
+    poke64(l3+24,0); poke64(l3+32,1); poke64(l3+40,2);
+    DecisionTreeInit(8, DT_ENTROPY);
+    DecisionTreeFit(f3, l3, 6, 1, 3);
+    f("dt3-score"c, DecisionTreeScore(f3, l3, 6));
+    z("dt3-tiefe"c, DecisionTreeGetDepth());
+    z("dt3-blaetter"c, DecisionTreeGetNLeafs());
+    var q1: int64 := alloc(8);
+    pokef64(q1, 5.0);
+    z("dt3-mitte"c, DecisionTreePredict(q1));
+    pokef64(q1, 10.0);
+    z("dt3-oben"c, DecisionTreePredict(q1));
+    // unteilbare Daten: alle Merkmalswerte gleich -> ein Blatt
+    var dtgl: int64 := alloc(4*8);
+    pokef64(dtgl,5.0); pokef64(dtgl+8,5.0); pokef64(dtgl+16,5.0); pokef64(dtgl+24,5.0);
+    DecisionTreeInit(5, DT_GINI);
+    DecisionTreeFit(dtgl, dl, 4, 1, 2);
+    z("dt-un-tiefe"c, DecisionTreeGetDepth());
+    z("dt-un-blaetter"c, DecisionTreeGetNLeafs());
+    f("dt-un-score"c, DecisionTreeScore(dtgl, dl, 4));
     // #3046: Wurzel unter eins -- die Fassung bis 1.2.63A gab x zurueck
     f("sq025"c, SqrtF64(0.25));
     f("sq05"c, SqrtF64(0.5));
@@ -217,10 +257,17 @@ done
 pruef log1   "0.000000"    "std.ml ln(1) = 0"
 pruef loge   "1.000000"    "std.ml ln(e) = 1"
 pruef log10  "2.302585"    "std.ml ln(10) = 2,302585"
-pruef log0   "-100.000000" "std.ml ln(0) liefert den Sentinel -100 (dokumentiert), nicht NaN"
+# #3067: Seit std.ml die Kopien aus std.math nicht mehr mitbringt, gilt das
+# Verhalten von std.math -- und das ist ein eigener Mangel: -1 liegt im
+# Wertebereich (ln 0,3679 = -1), ist also vom Ergebnis nicht unterscheidbar.
+# Als #3069 gefuehrt. Hier steht der GEMESSENE Stand, damit die Aenderung
+# sichtbar wird, wenn #3069 zugeht; die Zeile darunter zeigt, warum er
+# untauglich ist.
+pruef log0     "-1.000000" "std.ml ln(0) liefert heute -1 (std.math-Sentinel, #3069)"
+pruef log0368  "-1.000000" "std.ml ln(0,36787944) liefert denselben Wert -- genau deshalb ist der Sentinel aus #3069 nicht unterscheidbar"
 pruef sqrt9  "3.000000"    "std.ml sqrt(9) = 3"
 pruef sqrt2  "1.414214"    "std.ml sqrt(2) = 1,414214"
-pruef sqrtm1 "0.000000"    "std.ml sqrt(-1) = 0 (dokumentierter Sentinel)"
+pruef sqrtm1 "nan"         "std.ml sqrt(-1) = NaN (std.math, seit #3067) -- unterscheidbar, anders als der Log-Sentinel aus #3069"
 pruef abs    "3.500000"    "std.ml AbsF64(-3,5) = 3,5"
 pruef sq     "9.000000"    "std.ml SquareF64(3) = 9"
 pruef nblog  "0.000000"    "std.ml NBLog ist auf (0,1] zugeschnitten und liefert 0 fuer Werte >= 1 -- die dokumentierte Grenze"
@@ -266,10 +313,30 @@ pruef mae       "0.6667"  "std.ml MAE derselben Paare = 2/3"
 pruef r2-gleich "1.0000"  "std.ml R2 einer Vorhersage, die genau trifft, ist 1"
 pruef r2-ab     "-1.0000" "std.ml R2 wird NEGATIV, wenn die Vorhersage schlechter ist als der Mittelwert (SSres 4, SStot 2)"
 
-# #2960: DecisionTreeFit setzt nur zwei Felder und baut keinen Baum,
-# DecisionTreePredict gibt darum immer 0 zurueck. Das ist hier NICHT als
-# Erwartung festgeschrieben -- ein Test, der den Stub festhaelt, wuerde rot,
-# sobald jemand den Baum baut. Gefuehrt als eigenes Issue (siehe PR-Text).
+# ── Entscheidungsbaum (#3031, #3056) ────────────────────────────────────
+# Vorher: std.ml baute keinen Baum und sagte immer Klasse 0 (fuer eine der
+# beiden Klassen zufaellig richtig), std.ml_full gab ein f64-Bitmuster als
+# int64 zurueck (4662219572839972864). Gemessen wird jetzt der ABSTIEG, nicht
+# nur ein Ergebnis: ein Vektor je Seite des Schnitts, dazu Tiefe und
+# Blattzahl, die eine nicht gebaute Struktur nicht liefern kann.
+pruef dt-pred0   "0" "std.ml Baum fuehrt (0|0) in das Blatt der Klasse 0"
+pruef dt-pred1   "1" "std.ml Baum fuehrt (10|9) in das Blatt der Klasse 1 -- die andere Seite des Schnitts"
+pruef dt-zwischen "0" "std.ml Baum fuehrt (0,5|0) nach links, also auf Klasse 0"
+pruef dt-weit    "1" "std.ml Baum fuehrt (100|100) nach rechts, auch weit ausserhalb der Trainingsdaten"
+pruef dt-score   "1.0000" "std.ml Baum trifft alle vier Trainingspunkte (vorher 0,5)"
+pruef dt-tiefe   "2" "std.ml Baum ist zwei Ebenen tief: ein Schnitt, zwei Blaetter (vorher gab die Funktion den eingestellten Deckel zurueck)"
+pruef dt-blaetter "2" "std.ml Baum hat zwei Blaetter (vorher ein festes 1)"
+pruef dt-proba0  "1.0000" "std.ml Verteilung im Blatt von (0|0): Klasse 0 mit 1,0 (vorher ein Stub mit 0)"
+pruef dt-proba1  "0.0000" "std.ml dasselbe Blatt gibt Klasse 1 die Wahrscheinlichkeit 0 -- die Gegenseite"
+pruef dt3-score  "1.0000" "std.ml drei Klassen auf einem Merkmal werden alle getroffen"
+pruef dt3-tiefe  "3" "std.ml drei Klassen brauchen zwei Schnitte, also drei Ebenen"
+pruef dt3-blaetter "3" "std.ml drei Klassen ergeben drei Blaetter"
+pruef dt3-mitte  "1" "std.ml der Vektor 5,0 landet in der mittleren Klasse -- ein Baum ohne Abstieg kann das nicht treffen"
+pruef dt3-oben   "2" "std.ml der Vektor 10,0 landet in der oberen Klasse"
+pruef dt-un-tiefe "1" "std.ml unteilbare Daten (alle Werte gleich) ergeben EIN Blatt, keinen Schnitt"
+pruef dt-un-blaetter "1" "std.ml unteilbare Daten ergeben ein Blatt"
+pruef dt-un-score "0.5000" "std.ml auf unteilbaren Daten trifft die Mehrheitsklasse die Haelfte -- der Baum erfindet keine Trennung"
+
 
 echo
 echo "--- $PASS PASS, $FAIL FAIL"
