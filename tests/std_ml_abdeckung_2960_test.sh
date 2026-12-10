@@ -1,0 +1,226 @@
+#!/usr/bin/env bash
+# tests/std_ml_abdeckung_2960_test.sh — #2960.
+#
+# std/ml.lyx ist mit 84 exportierten Funktionen die groesste Unit, die nie eine
+# Testreferenz hatte. Der erste Griff hinein hat vier Defekte gefunden, alle
+# still:
+#
+#   1. ExpF64 rechnete eine Taylorreihe vierter Ordnung auf dem ROHEN
+#      Argument. exp(5) = 65,37 statt 148,41; exp(-4) = 5,0 statt 0,0183.
+#   2. SigmoidF64 fiel darum ab z >= 2 WIEDER AB (0,75 bei 2, 0,167 bei 4,
+#      0,009 bei 8) -- die Werte lagen brav in [0,1].
+#   3. KNNFindNeighbors schrieb beim Tausch nur den kleineren Abstand nach
+#      vorn, nicht den groesseren nach hinten: falsche Nachbarn, KNNScore 0,75
+#      statt 1,0.
+#   4. 39 Zugriffe lasen und schrieben 8 statt 64 Bit auf einem 8-Byte-Raster.
+#      Unter 256 kam zufaellig das Richtige heraus; wo der Wert ein ZEIGER war,
+#      faultete NaiveBayesFit (rc 139).
+#
+# Darum messen die Pruefungen hier WERTE gegen von Hand gerechnete
+# Erwartungen, und bei jeder Abbildung mehrere Stellen: Monotonie und
+# Zahlenwert, nicht "liegt im Bereich". Genau diese Invariantentests waren bei
+# allen vier Defekten gruen.
+
+set -u
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+LYXC="${LYXC:-$ROOT/lyxc}"
+_g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+PASS=0; FAIL=0
+ok() { echo "PASS $1"; PASS=$((PASS+1)); }
+no() { echo "FAIL $1"; FAIL=$((FAIL+1)); }
+
+cat > "$TMP/mathe.lyx" <<'LYX'
+unit main;
+import std.io;
+import std.string;
+import std.ml;
+
+fn f(name: pchar, v: f64): void { Print(name); Print("="); PrintLn(FloatToStr(v, 6)); }
+
+fn main(): int64 {
+    f("exp0"c, ExpF64(0.0));
+    f("exp1"c, ExpF64(1.0));
+    f("exp2"c, ExpF64(2.0));
+    f("exp5"c, ExpF64(5.0));
+    f("expm1"c, ExpF64(0.0-1.0));
+    f("expm4"c, ExpF64(0.0-4.0));
+    f("expm8"c, ExpF64(0.0-8.0));
+    f("sig0"c, SigmoidF64(0.0));
+    f("sig1"c, SigmoidF64(1.0));
+    f("sig2"c, SigmoidF64(2.0));
+    f("sig4"c, SigmoidF64(4.0));
+    f("sig6"c, SigmoidF64(6.0));
+    f("sig8"c, SigmoidF64(8.0));
+    f("sigm1"c, SigmoidF64(0.0-1.0));
+    f("sigm4"c, SigmoidF64(0.0-4.0));
+    f("log1"c, LogF64(1.0));
+    f("loge"c, LogF64(2.718281828459045));
+    f("log10"c, LogF64(10.0));
+    f("log0"c, LogF64(0.0));
+    f("sqrt9"c, SqrtF64(9.0));
+    f("sqrt2"c, SqrtF64(2.0));
+    f("sqrtm1"c, SqrtF64(0.0-1.0));
+    f("abs"c, AbsF64(0.0-3.5));
+    f("sq"c, SquareF64(3.0));
+    f("nblog"c, NBLog(2.718281828459045));
+    return 0;
+}
+LYX
+
+cat > "$TMP/modelle.lyx" <<'LYX'
+unit main;
+import std.io;
+import std.string;
+import std.ml;
+fn f(n: pchar, v: f64): void { Print(n); Print("="); PrintLn(FloatToStr(v, 4)); }
+fn z(n: pchar, v: int64): void { Print(n); Print("="); PrintLn(IntToStr(v)); }
+fn main(): int64 {
+    // Dokumente: je ein Feld von Wortindizes, plus ein Feld von ZEIGERN darauf
+    var d0: int64 := alloc(3*8); poke64(d0,0); poke64(d0+8,1); poke64(d0+16,0);
+    var d1: int64 := alloc(3*8); poke64(d1,1); poke64(d1+8,0); poke64(d1+16,1);
+    var d2: int64 := alloc(3*8); poke64(d2,2); poke64(d2+8,3); poke64(d2+16,2);
+    var d3: int64 := alloc(3*8); poke64(d3,3); poke64(d3+8,2); poke64(d3+16,3);
+    var docs: int64 := alloc(4*8);
+    poke64(docs, d0); poke64(docs+8, d1); poke64(docs+16, d2); poke64(docs+24, d3);
+    var dlen: int64 := alloc(4*8);
+    poke64(dlen,3); poke64(dlen+8,3); poke64(dlen+16,3); poke64(dlen+24,3);
+    var lab: int64 := alloc(4*8);
+    poke64(lab,0); poke64(lab+8,0); poke64(lab+16,1); poke64(lab+24,1);
+    NaiveBayesInit(2, 4);
+    NaiveBayesFit(docs, dlen, lab, 4);
+    z("nb-cc0"c, NaiveBayesGetClassCount(0));
+    z("nb-cc1"c, NaiveBayesGetClassCount(1));
+    f("nb-w00"c, NaiveBayesGetWordCount(0, 0));
+    f("nb-w10"c, NaiveBayesGetWordCount(1, 0));
+    f("nb-w12"c, NaiveBayesGetWordCount(1, 2));
+    z("nb-pred-a"c, NaiveBayesPredict(d0, 3));
+    z("nb-pred-b"c, NaiveBayesPredict(d2, 3));
+    f("nb-score"c, NaiveBayesScore(docs, dlen, lab, 4));
+    // Entscheidungsbaum: Unreinheit nach Fit
+    var feat: int64 := alloc(4*2*8);
+    pokef64(feat,0.0); pokef64(feat+8,0.0);
+    pokef64(feat+16,1.0); pokef64(feat+24,0.0);
+    pokef64(feat+32,9.0); pokef64(feat+40,9.0);
+    pokef64(feat+48,10.0); pokef64(feat+56,9.0);
+    var dl: int64 := alloc(4*8);
+    poke64(dl,0); poke64(dl+8,0); poke64(dl+16,1); poke64(dl+24,1);
+    DecisionTreeInit(3, 0);
+    DecisionTreeFit(feat, dl, 4, 2, 2);
+    f("gini-halb"c, DTGiniImpurity(dl, 4));
+    f("entr-halb"c, DTEntropyImpurity(dl, 4));
+    poke64(dl+16,0); poke64(dl+24,0);
+    f("gini-rein"c, DTGiniImpurity(dl, 4));
+    f("entr-rein"c, DTEntropyImpurity(dl, 4));
+    poke64(dl+16,1); poke64(dl+24,1);
+    var q: int64 := alloc(2*8);
+    pokef64(q, 0.0); pokef64(q+8, 0.0);
+    z("dt-pred0"c, DecisionTreePredict(q));
+    pokef64(q, 10.0); pokef64(q+8, 9.0);
+    z("dt-pred1"c, DecisionTreePredict(q));
+    var yt: int64 := alloc(4*8); var yp: int64 := alloc(4*8);
+    poke64(yt,1); poke64(yt+8,0); poke64(yt+16,1); poke64(yt+24,1);
+    poke64(yp,1); poke64(yp+8,0); poke64(yp+16,0); poke64(yp+24,1);
+    f("acc"c, AccuracyScore(yt, yp, 4));
+    var ft: int64 := alloc(3*8); var fp: int64 := alloc(3*8);
+    pokef64(ft,1.0); pokef64(ft+8,2.0); pokef64(ft+16,3.0);
+    pokef64(fp,1.0); pokef64(fp+8,4.0); pokef64(fp+16,3.0);
+    f("mse"c, MeanSquaredError(ft, fp, 3));
+    f("mae"c, MeanAbsoluteError(ft, fp, 3));
+    f("r2-gleich"c, R2Score(ft, ft, 3));
+    f("r2-ab"c, R2Score(ft, fp, 3));
+    return 0;
+}
+LYX
+
+for teil in mathe modelle; do
+  ( cd "$ROOT" && "$LYXC" "$TMP/$teil.lyx" --std-path=. -o "$TMP/$teil" ) >"$TMP/build.$teil.log" 2>&1
+  if [ ! -x "$TMP/$teil" ]; then
+    no "$teil.lyx uebersetzt nicht: $(grep -iE 'error' "$TMP/build.$teil.log" | head -2 | tr '\n' ' ')"
+    echo; echo "--- $PASS PASS, $FAIL FAIL"; exit 1
+  fi
+  ( ulimit -v 4000000; timeout 120 "$TMP/$teil" ) >> "$TMP/p.out" 2>&1
+  rc=$?
+  # rc 139 war der Zustand VOR dem Breitenfix -- ausdruecklich gepruefter Pfad.
+  if [ $rc -ne 0 ]; then
+    no "$teil endet mit rc=$rc: $(tail -2 "$TMP/p.out" | tr '\n' ' ')"
+    echo; echo "--- $PASS PASS, $FAIL FAIL"; exit 1
+  fi
+done
+ok "beide Testprogramme laufen durch (rc 0) -- NaiveBayesFit faultete vor dem Breitenfix mit rc 139"
+
+h() { awk -F= -v k="$1" '$1==k {sub(/^[^=]*=/,""); print}' "$TMP/p.out"; }
+pruef() { if [ "$(h "$1")" = "$2" ]; then ok "$3"; else no "$3: '$(h "$1")', erwartet '$2'"; fi; }
+
+# ── Exponentialfunktion: Werte gegen die Referenz, sechs Stellen ─────────
+pruef exp0  "1.000000"   "std.ml exp(0) = 1"
+pruef exp1  "2.718282"   "std.ml exp(1) = 2,718282 (Referenz 2,718281828)"
+pruef exp2  "7.389056"   "std.ml exp(2) = 7,389056 (vorher 6,999984)"
+pruef exp5  "148.413159" "std.ml exp(5) = 148,413159 (vorher 65,374500 -- 56 % zu klein)"
+pruef expm1 "0.367879"   "std.ml exp(-1) = 0,367879"
+pruef expm4 "0.018316"   "std.ml exp(-4) = 0,018316 (vorher 4,999872 -- 273-fach)"
+pruef expm8 "0.000335"   "std.ml exp(-8) = 0,000335 (vorher 110,330944)"
+
+# ── Sigmoid: Wert UND Monotonie ──────────────────────────────────────────
+pruef sig0  "0.500000" "std.ml sigmoid(0) = 0,5"
+pruef sig1  "0.731059" "std.ml sigmoid(1) = 0,731059"
+pruef sig2  "0.880797" "std.ml sigmoid(2) = 0,880797 (vorher 0,750003)"
+pruef sig4  "0.982014" "std.ml sigmoid(4) = 0,982014 (vorher 0,166670 -- der Wert FIEL)"
+pruef sig6  "0.997527" "std.ml sigmoid(6) = 0,997527 (vorher 0,031251)"
+pruef sig8  "0.999665" "std.ml sigmoid(8) = 0,999665 (vorher 0,008982)"
+pruef sigm1 "0.268941" "std.ml sigmoid(-1) = 0,268941 = 1 - sigmoid(1)"
+pruef sigm4 "0.017986" "std.ml sigmoid(-4) = 0,017986 = 1 - sigmoid(4)"
+# Die Eigenschaft, die der alte Code brach, ausdruecklich als Reihe geprueft.
+mono=1; vor="-1"
+for k in sigm4 sigm1 sig0 sig1 sig2 sig4 sig6 sig8; do
+  w="$(h "$k")"
+  if ! awk -v a="$vor" -v b="$w" 'BEGIN{exit !(b>a)}'; then mono=0; echo "    nicht monoton bei $k: $w <= $vor"; fi
+  vor="$w"
+done
+[ "$mono" = "1" ] && ok "std.ml sigmoid steigt ueber -4,-1,0,1,2,4,6,8 STRENG monoton -- die Eigenschaft, die vorher ab z=2 brach" \
+                  || no "std.ml sigmoid steigt nicht monoton"
+
+# ── Logarithmus und Wurzel ───────────────────────────────────────────────
+pruef log1   "0.000000"    "std.ml ln(1) = 0"
+pruef loge   "1.000000"    "std.ml ln(e) = 1"
+pruef log10  "2.302585"    "std.ml ln(10) = 2,302585"
+pruef log0   "-100.000000" "std.ml ln(0) liefert den Sentinel -100 (dokumentiert), nicht NaN"
+pruef sqrt9  "3.000000"    "std.ml sqrt(9) = 3"
+pruef sqrt2  "1.414214"    "std.ml sqrt(2) = 1,414214"
+pruef sqrtm1 "0.000000"    "std.ml sqrt(-1) = 0 (dokumentierter Sentinel)"
+pruef abs    "3.500000"    "std.ml AbsF64(-3,5) = 3,5"
+pruef sq     "9.000000"    "std.ml SquareF64(3) = 9"
+pruef nblog  "0.000000"    "std.ml NBLog ist auf (0,1] zugeschnitten und liefert 0 fuer Werte >= 1 -- die dokumentierte Grenze"
+
+# ── Naive Bayes: Zaehler, Vorhersage, Trefferquote ───────────────────────
+# Zwei Klassen mit disjunktem Wortschatz: Klasse 0 = Woerter 0,1; Klasse 1 = 2,3.
+pruef nb-cc0 "2" "std.ml NaiveBayes zaehlt zwei Dokumente in Klasse 0"
+pruef nb-cc1 "2" "std.ml NaiveBayes zaehlt zwei Dokumente in Klasse 1"
+pruef nb-w00 "3.0000" "std.ml Wort 0 kommt in Klasse 0 dreimal vor"
+pruef nb-w10 "0.0000" "std.ml Wort 0 kommt in Klasse 1 NIE vor -- die Gegenseite der Zeile darueber"
+pruef nb-w12 "3.0000" "std.ml Wort 2 kommt in Klasse 1 dreimal vor"
+pruef nb-pred-a "0" "std.ml NaiveBayesPredict ordnet ein Dokument aus Woertern 0,1 der Klasse 0 zu"
+pruef nb-pred-b "1" "std.ml NaiveBayesPredict ordnet ein Dokument aus Woertern 2,3 der Klasse 1 zu"
+pruef nb-score "1.0000" "std.ml NaiveBayesScore trifft alle vier Dokumente"
+
+# ── Unreinheit: Wert, nicht Bereich ──────────────────────────────────────
+pruef gini-halb "0.5000" "std.ml Gini bei 2:2 = 1 - 0,25 - 0,25 = 0,5"
+pruef entr-halb "0.9998" "std.ml Entropie bei 2:2 = 1 Bit (0,9998 bei dieser Logarithmusnaeherung)"
+pruef gini-rein "0.0000" "std.ml Gini bei 4:0 = 0 -- reine Menge"
+pruef entr-rein "0.0000" "std.ml Entropie bei 4:0 = 0"
+
+# ── Metriken ─────────────────────────────────────────────────────────────
+pruef acc       "0.7500"  "std.ml AccuracyScore: 3 von 4 richtig"
+pruef mse       "1.3333"  "std.ml MSE von (1,2,3) gegen (1,4,3) = 4/3"
+pruef mae       "0.6667"  "std.ml MAE derselben Paare = 2/3"
+pruef r2-gleich "1.0000"  "std.ml R2 einer Vorhersage, die genau trifft, ist 1"
+pruef r2-ab     "-1.0000" "std.ml R2 wird NEGATIV, wenn die Vorhersage schlechter ist als der Mittelwert (SSres 4, SStot 2)"
+
+# #2960: DecisionTreeFit setzt nur zwei Felder und baut keinen Baum,
+# DecisionTreePredict gibt darum immer 0 zurueck. Das ist hier NICHT als
+# Erwartung festgeschrieben -- ein Test, der den Stub festhaelt, wuerde rot,
+# sobald jemand den Baum baut. Gefuehrt als eigenes Issue (siehe PR-Text).
+
+echo
+echo "--- $PASS PASS, $FAIL FAIL"
+[ "$FAIL" -eq 0 ]
