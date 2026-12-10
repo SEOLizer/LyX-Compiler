@@ -61,6 +61,10 @@ UNGEPINNT="$(grep -cE 'uses: [^@]+@(v[0-9]|main|master)' "$CI" || true)"
 grep -qE 'uses: [^@]+@[0-9a-f]{40}' "$CI" \
   && ok "mindestens eine Action ist auf Commit-SHA gepinnt" \
   || no "keine Action ist auf Commit-SHA gepinnt"
+# Gepinnt heisst: eine Fassung, keine bewegliche Marke. `ubuntu-latest` ist
+# beweglich -- und der Pin muss das Bild nennen, auf dem der Bestand gruen ist
+# (erster Versuch: ubuntu-24.04, waehrend latest schon 26.04 war -- fuenf rote
+# Tests, siehe den Kommentar in ci.yml).
 grep -q 'runs-on: ubuntu-latest' "$CI" \
   && no "runs-on steht auf ubuntu-latest -- das Bild wechselt ohne Aenderung im Repo" \
   || ok "das Laeuferbild ist benannt ($(grep -oE 'runs-on: \S+' "$CI" | head -1 | awk '{print $2}'))"
