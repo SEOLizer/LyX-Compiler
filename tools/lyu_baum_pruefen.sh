@@ -18,8 +18,20 @@
 set -u
 ARCH="${1:?Aufruf: lyu_baum_pruefen.sh <arch>}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BAUM="$ROOT/lyx-compiler/usr/include/lyx/units/$ARCH"
-AUSN="$ROOT/tools/dist_units_ausnahmen_$ARCH.txt"
+# Der Baum ist ueber LYU_BAUM austauschbar. Grund: tests/paket_lyu_inhalt_2696
+# stellt den Fall "stale Vorkompilat" her, indem es eine Datei VERAENDERT --
+# und tat das bis #2960 an der echten, eingecheckten Datei. Im parallelen Lauf
+# sah jeder andere Test, der gegen den Baum uebersetzt, waehrenddessen einen
+# kaputten Baum: `make test` meldete lyu_baum_benutzung rot ("Modul nicht
+# gefunden 'std.io'"), waehrend derselbe Test EINZELN gruen war -- der
+# Befund hing an der Reihenfolge im parallelen Lauf. Mit Override
+# arbeitet der Hersteller des Falls auf einer Kopie.
+BAUM="${LYU_BAUM:-$ROOT/lyx-compiler/usr/include/lyx/units/$ARCH}"
+# Auch die Ausnahmeliste ist austauschbar (LYU_AUSNAHMEN), aus demselben Grund
+# wie LYU_BAUM: tests/lyu_arch_lyxos_2536 haengt zum Messen einen falschen
+# Eintrag an die echte Liste im Repo. Parallel dazu sah jeder andere
+# Baum-Test diesen Eintrag.
+AUSN="${LYU_AUSNAHMEN:-$ROOT/tools/dist_units_ausnahmen_$ARCH.txt}"
 [ -f "$AUSN" ] || AUSN=/dev/null
 
 fehlt=0; ausgenommen=0; ueberholt=0; da=0

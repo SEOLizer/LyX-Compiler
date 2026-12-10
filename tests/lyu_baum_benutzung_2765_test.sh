@@ -45,6 +45,14 @@ if [ "$rc" -eq 0 ]; then
   pr ok "der versionierte x86_64-Baum besteht den Pruefer (rc=0)"
 else
   pr no "der x86_64-Baum besteht den Pruefer NICHT (rc=$rc): $(grep -E 'FEHLER' "$T/x86.out" | head -1)"
+  # Die URSACHE mitgeben, nicht nur die Schlagzeile. Der Pruefer rueckt die
+  # ersten Zeilen des lyxc-Protokolls ein; ohne sie stand im CI-Lauf nur
+  # "eine Uebersetzung GEGEN den Baum scheitert", und die Meldung des
+  # Compilers -- also das einzige, was weiterhilft -- blieb im Temp-Verzeichnis
+  # des Pruefers liegen und war nach dem Lauf fort.
+  echo "    --- Ausgabe des Pruefers ---"
+  sed 's/^/    /' "$T/x86.out"
+  echo "    --- Ende ---"
 fi
 
 # Die beiden Stufen muessen GELAUFEN sein. Ohne diese Pruefung waere der Test

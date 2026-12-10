@@ -138,13 +138,31 @@ echo "--- 6. Der Baumpruefer urteilt in BEIDE Richtungen ---"
 # nicht behauptet: ein Versuchsaufbau, der den Fall nicht herstellt, misst nichts.
 P="$ROOT/tools/lyu_baum_pruefen.sh"
 if [ -x "$P" ]; then
+  # #2960: Gearbeitet wird auf einer KOPIE des Baums und einer Kopie der
+  # Ausnahmeliste. Dieser Test stellt zwei Faelle her, indem er den Bestand
+  # veraendert -- eine .lyu beiseitelegen und einen falschen Eintrag anhaengen.
+  # Am ECHTEN Baum ist das im parallelen Lauf ein Eingriff in die Arbeit der
+  # anderen: tests/lyu_baum_benutzung_2765 und tests/paket_lyu_inhalt_2696
+  # sahen waehrenddessen einen Baum ohne std/io.lyu und wurden rot ("Modul
+  # nicht gefunden 'std.io'"). Einzeln war jeder der drei gruen, der Befund hing
+  # an der Reihenfolge im parallelen Lauf -- die
+  # Diagnose hat zwei CI-Laeufe gekostet.
+  BAUM_KOPIE="$TMP/baum_x86"
+  mkdir -p "$BAUM_KOPIE"
+  if ! cp -r "$ROOT/lyx-compiler/usr/include/lyx/units/x86_64/." "$BAUM_KOPIE/" 2>/dev/null; then
+    pr no "Vorbereitung: Baum nicht kopierbar"
+  fi
+  LISTE_KOPIE="$TMP/ausnahmen_x86_64.txt"
+  cp -f "$ROOT/tools/dist_units_ausnahmen_x86_64.txt" "$LISTE_KOPIE" 2>/dev/null || : > "$LISTE_KOPIE"
+  export LYU_BAUM="$BAUM_KOPIE"
+  export LYU_AUSNAHMEN="$LISTE_KOPIE"
   if bash "$P" x86_64 >"$TMP/p1.log" 2>&1; then
     pr ok "der vorhandene x86_64-Baum gilt als vollstaendig"
   else
     pr no "x86_64-Baum gilt als unvollstaendig: $(tail -1 "$TMP/p1.log" | cut -c1-70)"
   fi
   # Luecke herstellen: eine .lyu beiseite, die in KEINER Liste steht.
-  opfer="$ROOT/lyx-compiler/usr/include/lyx/units/x86_64/std/io.lyu"
+  opfer="$BAUM_KOPIE/std/io.lyu"
   if [ -s "$opfer" ]; then
     mv "$opfer" "$TMP/io.lyu.weg"
     bash "$P" x86_64 >"$TMP/p2.log" 2>&1 && pr no "unerklaerte Luecke blieb unbemerkt" \
@@ -154,13 +172,19 @@ if [ -x "$P" ]; then
     pr no "Vorbereitung: $opfer fehlt"
   fi
   # Ueberholter Eintrag: eine Unit, die SEHR WOHL uebersetzt, in die Liste.
-  liste="$ROOT/tools/dist_units_ausnahmen_x86_64.txt"
-  hatte=0; [ -f "$liste" ] && hatte=1
-  cp -f "$liste" "$TMP/liste.bak" 2>/dev/null
+  liste="$LISTE_KOPIE"
   echo 'std/io.lyx   # absichtlich falscher Eintrag fuer den Test' >> "$liste"
   bash "$P" x86_64 >"$TMP/p3.log" 2>&1 && pr no "ueberholter Eintrag blieb unbemerkt" \
     || pr ok "ueberholter Eintrag wird gemeldet"
-  if [ "$hatte" = 1 ]; then cp -f "$TMP/liste.bak" "$liste"; else rm -f "$liste"; fi
+  # Und die Zusicherung, um die es bei den Kopien geht: der eingecheckte
+  # Bestand ist unberuehrt. Ohne sie koennte der Test wieder auf das Original
+  # rutschen, ohne dass es auffaellt.
+  if [ -s "$ROOT/lyx-compiler/usr/include/lyx/units/x86_64/std/io.lyu" ] \
+     && ! grep -q 'absichtlich falscher Eintrag' "$ROOT/tools/dist_units_ausnahmen_x86_64.txt" 2>/dev/null; then
+    pr ok "der eingecheckte Baum und die echte Ausnahmeliste wurden nie veraendert"
+  else
+    pr no "dieser Test hat den Bestand angefasst -- er darf nur auf den Kopien arbeiten"
+  fi
 else
   pr no "tools/lyu_baum_pruefen.sh fehlt oder ist nicht ausfuehrbar"
   pr no "beide Richtungen nicht pruefbar"; pr no "ueberholter Eintrag nicht pruefbar"
