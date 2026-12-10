@@ -44,16 +44,39 @@ if [ ! -f "$PRUEF" ] || [ ! -f "$ZIEL" ] || [ ! -f "$QUELLE" ]; then
 fi
 
 TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+# #2960: Gearbeitet wird auf einer KOPIE des Baums, nicht auf dem Original.
+#
+# Dieser Test stellt den Fall "stale Vorkompilat" her, indem er eine Datei
+# veraendert. Bis hierher tat er das an der echten, eingecheckten Datei und
+# legte sie danach zurueck -- im PARALLELEN Lauf sah waehrenddessen jeder
+# andere Test, der gegen den Baum uebersetzt, einen kaputten Baum:
+# `make test` meldete tests/lyu_baum_benutzung_2765 rot ("Modul nicht gefunden
+# 'std.io'"), einzeln war derselbe Test gruen, und auf einer Maschine mit
+# installiertem /usr/include/lyx fiel es ueberhaupt nicht auf. Die Diagnose
+# hat zwei CI-Laeufe gekostet.
+#
+# Der Pruefer nimmt den Baum jetzt aus LYU_BAUM. 28 MB kopieren kostet
+# weniger als eine Stunde Suche nach einem Test, der einem anderen unter den
+# Fuessen aufraeumt.
+BAUM_ORIG="$ROOT/lyx-compiler/usr/include/lyx/units/x86_64"
+BAUM_KOPIE="$TMP/baum"
+mkdir -p "$BAUM_KOPIE"
+cp -r "$BAUM_ORIG/." "$BAUM_KOPIE/" || { echo "SKIP: Baum nicht kopierbar"; echo "Ergebnis: 0 PASS, 0 FAIL"; exit 0; }
+export LYU_BAUM="$BAUM_KOPIE"
+ZIEL="$BAUM_KOPIE/std/process_ext.lyu"
 SICHER="$TMP/original.lyu"
 cp "$ZIEL" "$SICHER"
-# Der Baum MUSS hinterher stehen wie vorher -- auch wenn der Test abbricht.
-trap 'cp "$SICHER" "$ZIEL" 2>/dev/null; rm -rf "$TMP"' EXIT
 
 # --- 1. der unveraenderte Baum besteht -----------------------------------
 if bash "$PRUEF" x86_64 > "$TMP/sauber.txt" 2>&1; then
   ok "unveraenderter Baum besteht (rc=0)"
 else
-  no "unveraenderter Baum" "rc != 0: $(tail -2 "$TMP/sauber.txt" | tr '\n' ' ')"
+  no "unveraenderter Baum" "rc != 0"
+  # Die ganze Ausgabe, nicht zwei Zeilen: der Grund stand im parallelen Lauf
+  # in der Mitte und war mit `tail -2` nicht zu sehen.
+  sed 's/^/    /' "$TMP/sauber.txt"
 fi
 if grep -q 'Inhalt:.*tragen jeden exportierten Namen' "$TMP/sauber.txt"; then
   ok "die Pruefung berichtet ueber den INHALT, nicht nur die Anzahl"
@@ -96,12 +119,20 @@ open(p, "wb").write(d)
   fi
 fi
 
-# --- 3. der Baum steht hinterher wie vorher ------------------------------
+# --- 3. die Kopie steht hinterher wie vorher, das ORIGINAL war nie beruehrt --
 cp "$SICHER" "$ZIEL"
 if cmp -s "$SICHER" "$ZIEL" && bash "$PRUEF" x86_64 > /dev/null 2>&1; then
-  ok "der Baum steht hinterher unveraendert"
+  ok "die wiederhergestellte Kopie besteht den Pruefer"
 else
-  no "Aufraeumen" "der Baum ist nach dem Test nicht wie vorher"
+  no "Aufraeumen" "die Kopie ist nach dem Test nicht wie vorher"
+fi
+# Und die Zusicherung, um die es bei der Kopie geht: das eingecheckte Original
+# hat sich nicht geaendert. Ohne diese Pruefung koennte der Test wieder auf das
+# Original rutschen, ohne dass es auffaellt.
+if cmp -s "$BAUM_ORIG/std/process_ext.lyu" "$SICHER"; then
+  ok "das eingecheckte Original wurde nie veraendert -- kein paralleler Test sieht einen kaputten Baum"
+else
+  no "das Original wurde angefasst" "dieser Test darf nur auf der Kopie arbeiten"
 fi
 
 echo
