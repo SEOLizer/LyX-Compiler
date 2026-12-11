@@ -4212,9 +4212,29 @@ pub type EmitLyxOS = class {
     //
     // Der fd wird ueber r12 gerettet: der zweite Syscall clobbert rcx und
     // r11, und rdx traegt jeweils das neue Ergebnis.
+    // #2966: open + sys_fstat + TYPPRUEFUNG, nicht open + lseek(SEEK_END).
+    // `open` auf ein Verzeichnis gelingt, und was `lseek` darauf antwortet,
+    // ist weder eine Groesse noch ein Fehler -- auf Linux gemessen
+    // 9223372036854775807 bzw. -22 je Dateisystem, und als Puffermass
+    // (`alloc(FileSize(p))`) damit unbrauchbar.
+    //
+    // sys_fstat ist Nummer 135 (LyxOS-ABI; lyxos_abi.lyx fuehrt sie mit zwei
+    // Argumenten) und schreibt +0 = Groesse, +8 = Typ (0 = Datei, 1 =
+    // Verzeichnis), +16 = Cluster. Nur der Typ 0 hat eine Groesse, die als
+    // Puffermass taugt; fuer alles andere ist die Antwort -1.
+    //
+    // Dieselbe Rechnung wie _fileSizeIR in ir_lower.lyx, der FileSize-Block
+    // in codegen_x86.lyx und FileSize in std/fs.lyx -- die vier muessen
+    // uebereinstimmen. Hier stand sie vierfach als open+lseek, und die
+    // Fassung in der stdlib, die seit #2966 `stat` nimmt, wird nie gerufen:
+    // FileSize ist ein Builtin (sema._regBuiltin).
+    //
+    // Alle Spruenge rel32 und nachgetragen -- von Hand gerechnete Weiten
+    // waren im Bestand dreimal falsch.
     fn emitFileSize(dest: int64): void {
         self.emit8(0x41); self.emit8(0x54);                    // PUSH r12
         self.emit8(0x41); self.emit8(0x55);                    // PUSH r13
+        self.emit8(0x48); self.emit8(0x83); self.emit8(0xEC); self.emit8(0x20);  // SUB rsp, 32 (stat-Puffer)
         // open(path, O_RDONLY=0, 0)
         self.emitMovRaxImm(2);
         self.emitMovRdiFromSlot(0);                            // rdi = path
@@ -4223,15 +4243,22 @@ pub type EmitLyxOS = class {
         self.emitSyscall();
         self.emit8(0x49); self.emit8(0x89); self.emit8(0xD4);  // MOV r12, rdx  (fd)
         self.emit8(0x4D); self.emit8(0x85); self.emit8(0xE4);  // TEST r12, r12
-        self.emit8(0x0F); self.emit8(0x88);                    // JS rel32 -> fehler
+        self.emit8(0x0F); self.emit8(0x88);                    // JS rel32 -> fehler (ohne offenen fd)
         var jFehler: int64 := self.codeLen; self.emit32(0);
-        // seek(fd, 0, SEEK_END=2) — §10.4 sys_lseek = 8, nicht 0x0204 (#1734)
-        self.emitMovRaxImm(8);
+        // sys_fstat(fd, puffer) -- Nummer 135, Ergebnis in rdx
+        self.emitMovRaxImm(135);
         self.emit8(0x4C); self.emit8(0x89); self.emit8(0xE7);  // MOV rdi, r12
-        self.emit8(0x31); self.emit8(0xF6);                    // XOR esi, esi
-        self.emit8(0xBA); self.emit32(2);                      // MOV edx, 2 (SEEK_END)
+        self.emit8(0x48); self.emit8(0x89); self.emit8(0xE6);  // MOV rsi, rsp (Puffer)
         self.emitSyscall();
-        self.emit8(0x49); self.emit8(0x89); self.emit8(0xD5);  // MOV r13, rdx  (Groesse)
+        self.emit8(0x48); self.emit8(0x85); self.emit8(0xD2);  // TEST rdx, rdx
+        self.emit8(0x0F); self.emit8(0x88);                    // JS rel32 -> fehlerZu
+        var jStatFehler: int64 := self.codeLen; self.emit32(0);
+        // Typ (+8) muss 0 sein, sonst keine Auskunft
+        self.emit8(0x48); self.emit8(0x8B); self.emit8(0x44); self.emit8(0x24); self.emit8(0x08);  // MOV rax, [rsp+8]
+        self.emit8(0x48); self.emit8(0x85); self.emit8(0xC0);  // TEST rax, rax
+        self.emit8(0x0F); self.emit8(0x85);                    // JNZ rel32 -> fehlerZu
+        var jTyp: int64 := self.codeLen; self.emit32(0);
+        self.emit8(0x4C); self.emit8(0x8B); self.emit8(0x2C); self.emit8(0x24);  // MOV r13, [rsp] (Groesse)
         // close(fd)
         self.emitMovRaxImm(3);
         self.emit8(0x4C); self.emit8(0x89); self.emit8(0xE7);  // MOV rdi, r12
@@ -4239,14 +4266,26 @@ pub type EmitLyxOS = class {
         self.emit8(0x4C); self.emit8(0x89); self.emit8(0xE8);  // MOV rax, r13
         self.emit8(0xE9);                                      // JMP rel32 -> ende
         var jEnde: int64 := self.codeLen; self.emit32(0);
-        // fehler: -1
+        // fehlerZu: Deskriptor ist offen und wird geschlossen, dann -1
+        var lStatFehler: int64 := self.codeLen;
+        self.emitMovRaxImm(3);
+        self.emit8(0x4C); self.emit8(0x89); self.emit8(0xE7);  // MOV rdi, r12
+        self.emitSyscall();
+        self.emitMovRaxImm(0 - 1);
+        self.emit8(0xE9);                                      // JMP rel32 -> ende
+        var jEnde2: int64 := self.codeLen; self.emit32(0);
+        // fehler: kein Deskriptor, nur -1
         var lFehler: int64 := self.codeLen;
         self.emitMovRaxImm(0 - 1);
         var lEnde: int64 := self.codeLen;
+        self.emit8(0x48); self.emit8(0x83); self.emit8(0xC4); self.emit8(0x20);  // ADD rsp, 32
         self.emit8(0x41); self.emit8(0x5D);                    // POP r13
         self.emit8(0x41); self.emit8(0x5C);                    // POP r12
-        self.patch32(jFehler, lFehler - (jFehler + 4));
-        self.patch32(jEnde,   lEnde   - (jEnde + 4));
+        self.patch32(jFehler,     lFehler     - (jFehler + 4));
+        self.patch32(jStatFehler, lStatFehler - (jStatFehler + 4));
+        self.patch32(jTyp,        lStatFehler - (jTyp + 4));
+        self.patch32(jEnde,       lEnde       - (jEnde + 4));
+        self.patch32(jEnde2,      lEnde       - (jEnde2 + 4));
         self.emitMovSlotFromRax(dest);
     }
 

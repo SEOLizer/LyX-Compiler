@@ -17692,18 +17692,77 @@ pub type IRLower = class {
   // waeren es zwei handgeschriebene Assemblerfolgen mit Sprung, die
   // uebereinstimmen muessen — genau die Klasse "zweite Stelle laeuft
   // auseinander". lyxos behaelt seine eigene ID 406 (ein Kernelaufruf).
+  // #2966: `stat`, nicht `open` + `lseek(SEEK_END)`. `open` auf ein
+  // VERZEICHNIS gelingt mit O_RDONLY, und was `lseek` darauf antwortet, ist
+  // weder eine Groesse noch ein Fehler: gemessen 9223372036854775807
+  // (INT64_MAX) fuer /etc auf ext4 und -22 (EINVAL) fuer /tmp auf tmpfs --
+  // derselbe Aufruf, zwei Antworten, beide als Puffermass unbrauchbar
+  // (`alloc(FileSize(p))` fordert damit den ganzen Adressraum an).
+  //
+  // Dass `FileSize` ein BUILTIN ist, war dabei die eigentliche Falle: die
+  // Fassung in std/fs.lyx wurde in #2966 auf `stat` umgestellt und ist
+  // seitdem richtig -- sie wird aber nie aufgerufen, weil sema den Namen als
+  // Builtin registriert (`_regBuiltin("FileSize")`) und das Lowering hier
+  // zuschlaegt. Eine Markierung in der Unit-Fassung blieb in der Messung
+  // unsichtbar. Beide muessen uebereinstimmen; dieselbe Rechnung wie
+  // FileSize/FileSizeFast in std/fs.lyx.
+  //
+  // Nur regulaere Dateien haben eine Groesse, die als Puffermass taugt; fuer
+  // alles andere (Verzeichnis, Geraet, FIFO, Socket) ist die Antwort -1, also
+  // "keine Auskunft", und nicht eine Zahl.
   fn _fileSizeIR(pfad: int64): int64 {
     // LOWERING: FileSize
     var res: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_STORE_LOCAL, res, self._konst(0 - 1), -1, 0);
     var lEnde: int64 := self.genLabel();
-    var fd: int64 := self._rufArg(220, pfad, self._konst(0), self._konst(0));   // O_RDONLY
-    var fdNeg: int64 := self.allocTemp();
-    self.irAddInstrDirect(IRO_CMP_LT, fdNeg, fd, self._konst(0), 0);
-    self.irAddInstrDirect(IRO_BR_TRUE, -1, fdNeg, -1, lEnde);
-    var gr: int64 := self._rufArg(228, fd, self._konst(0), self._konst(2));     // SEEK_END
+
+    // Puffer fuer struct stat (144 Byte auf Linux; 160 gibt Luft).
+    var buf: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_ALLOC, buf, self._konst(160), -1, 0);
+
+    // stat(path, buf) == newfstatat(AT_FDCWD, path, buf, 0). Die Id ist
+    // LSC_NEWFSTATAT (547), NICHT die LyxOS-Id 229: ausserhalb von lyxos
+    // senkt lowerCall `stat` ueber _lscAt(LSC_NEWFSTATAT, ...) (#2156), und
+    // nur diese Id kennen die Linux-Backends und der Windows-Zweig von
+    // arm64. Mit 229 brach der Selbstbau nach windows-arm64 ab ("Builtin-ID
+    // 229 wird im Windows-Zweig nicht behandelt") -- gemessen, nicht
+    // erraten.
+    var sb: int64 := self.tempCount;
+    var sr: int64 := 0;
+    while sr < 4 { self.allocTemp(); sr := sr + 1; }
+    self.irAddInstrDirect(IRO_STORE_LOCAL, sb, self._konst(0 - 100), -1, 0);   // AT_FDCWD
+    self.irAddInstrDirect(IRO_STORE_LOCAL, sb + 1, pfad, -1, 0);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, sb + 2, buf, -1, 0);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, sb + 3, self._konst(0), -1, 0);
+    var rc: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_CALL_BUILTIN, rc, sb, -1, LSC_NEWFSTATAT);
+    var rcNeg: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_CMP_LT, rcNeg, rc, self._konst(0), 0);
+    self.irAddInstrDirect(IRO_BR_TRUE, -1, rcNeg, -1, lEnde);
+
+    // st_mode: Versatz 24 auf x86-64, 16 auf arm64 und riscv64 -- dieselbe
+    // Unterscheidung wie StatOffMode in std/fs.lyx.
+    var modeOff: int64 := 24;
+    if self.target == LYX_TC_ARM64 || self.target == LYX_TC_MACOS_ARM64
+       || self.target == LYX_TC_ANDROID_ARM64 || self.target == LYX_TC_WINDOWS_ARM64
+       || self.target == LYX_TC_RISCV64 || self.target == LYX_TC_LINUX_RISCV64 {
+      modeOff := 16;
+    }
+    var adrMode: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_ADD, adrMode, buf, self._konst(modeOff), 0);
+    var mode: int64 := self._rufArg(202, adrMode, 0 - 1, 0 - 1);        // peek64
+    var typ: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_AND, typ, mode, self._konst(61440), 0);   // S_IFMT
+    var nichtReg: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_CMP_NEQ, nichtReg, typ, self._konst(32768), 0);  // S_IFREG
+    self.irAddInstrDirect(IRO_BR_TRUE, -1, nichtReg, -1, lEnde);
+
+    // st_size: Versatz 48 auf allen hier bedienten Zielen.
+    var adrSize: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_ADD, adrSize, buf, self._konst(48), 0);
+    var gr: int64 := self._rufArg(202, adrSize, 0 - 1, 0 - 1);          // peek64
     self.irAddInstrDirect(IRO_STORE_LOCAL, res, gr, -1, 0);
-    self._rufArg(221, fd, 0 - 1, 0 - 1);
+
     self.irEmitLabel(lEnde);
     return res;
   }
