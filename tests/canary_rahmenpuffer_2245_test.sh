@@ -99,6 +99,17 @@ HAUPT='fn main(): int64 {
   return 0;
 }'
 
+# Grundlinie: dasselbe Programmgeruest OHNE die acht Pruefunktionen. Die
+# Zaehlung liest das ganze Erzeugnis, also auch den importierten Bestand --
+# und seit #3008 traegt std/alloc.lyx selbst Canaries, weil dort `@_apoolLock`
+# steht. Eine Erwartung "0 Pruefungen im Erzeugnis" misst damit nicht mehr die
+# Regel, sondern den Bestand der stdlib; sie war bis 1.3.1A nur deshalb
+# erfuellt, weil keine importierte Funktion eine Adresse nahm. Gemessen wird
+# deshalb der ZUWACHS durch die acht Funktionen.
+{ echo 'unit main;'; echo 'import std.io;'
+  echo 'fn main(): int64 { PrintStr("\n"c); return 0; }'; } > "$TMP/basis.src"
+baue basis < "$TMP/basis.src"
+
 { echo 'unit main;'; echo 'import std.io;'
   for i in 0 1 2 3 4 5 6 7; do echo "fn f$i(a: int64): int64 { var x: int64 := a + $i; return x * 2; }"; done
   echo "$HAUPT"; } > "$TMP/skalar.src"
@@ -115,7 +126,7 @@ baue feld < "$TMP/feld.src"
   echo "$HAUPT"; } > "$TMP/adresse.src"
 baue adresse < "$TMP/adresse.src"
 
-if [ -f "$TMP/skalar.bin" ] && [ -f "$TMP/feld.bin" ] && [ -f "$TMP/adresse.bin" ]; then
+if [ -f "$TMP/skalar.bin" ] && [ -f "$TMP/feld.bin" ] && [ -f "$TMP/adresse.bin" ] && [ -f "$TMP/basis.bin" ]; then
   ns=$(zaehle skalar); nf=$(zaehle feld); na=$(zaehle adresse)
   # Gleiche Wirkung auf allen drei: die Programme rechnen dasselbe.
   for v in skalar feld adresse; do
@@ -123,8 +134,11 @@ if [ -f "$TMP/skalar.bin" ] && [ -f "$TMP/feld.bin" ] && [ -f "$TMP/adresse.bin"
     if [ "$g" = "246810121416" ]; then ok "$v laeuft und rechnet richtig ($g)"
     else no "$v" "'$g' erwartet '246810121416'"; fi
   done
-  if [ "$ns" -eq 0 ]; then ok "nur Skalare: keine Canary-Pruefung im Erzeugnis"
-  else no "nur Skalare" "$ns Pruefung(en) — die Regel greift nicht"; fi
+  nb=$(zaehle basis)
+  if [ "$ns" -eq "$nb" ]; then ok "nur Skalare: kein Zuwachs gegenueber der Grundlinie ($ns == $nb)"
+  else no "nur Skalare" "$ns Pruefung(en) gegen Grundlinie $nb — die acht Skalarfunktionen tragen Canaries, die Regel greift nicht"; fi
+  if [ "$nf" -ge $((nb + 8)) ]; then ok "Gegenprobe: die Feld-Fassung legt mindestens acht drauf ($nf >= $((nb + 8)))"
+  else no "Feld-Zuwachs" "$nf gegen Grundlinie $nb — erwartet mindestens $((nb + 8))"; fi
   if [ "$nf" -ge 8 ]; then ok "je Funktion ein Feld: $nf Pruefungen"
   else no "Feld" "nur $nf Pruefungen, erwartet mindestens 8 (eine je Funktion)"; fi
   if [ "$na" -ge 8 ]; then ok "je Funktion @x auf einem Skalar: $na Pruefungen"

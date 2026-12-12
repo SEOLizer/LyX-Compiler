@@ -58,6 +58,117 @@ var _apoolNext:  int64 := 0;   // naechste freie Adresse im laufenden Block
 var _apoolEnd:   int64 := 0;   // Ende des laufenden Blocks
 var _apoolHeads: int64 := 0;   // Tabelle der Freilisten-Koepfe, APOOL_CLASSES Eintraege
 
+// ── Schloss (#3008) ─────────────────────────────────────────────────────────
+//
+// Der Kleinspeicher-Pool war nicht nebenlaeufigkeitssicher, und zwar an jeder
+// seiner drei Stellen: `_apoolNext := _apoolNext + csz` ist ein
+// read-modify-write, der Freilisten-Pop sind drei getrennte Zugriffe, und der
+// Blockwechsel setzt zwei Variablen. Gemessen mit vier Threads und je 300
+// Anforderungen: von 1200 Zeigern waren rund 1100 DOPPELT vergeben, also fast
+// jeder. Das ist keine Leistungsfrage, sondern stille Speicherkorruption in
+// jeder Mehrkern-Anwendung.
+//
+// Die Pruefung, die das verdeckt hat: `grep -c lock std/alloc.lyx` liefert 13
+// Treffer -- alle aus dem deutschen Wort "Block". Bei deutschsprachigem Code
+// nie auf englische Teilwoerter greppen.
+//
+// Hier steht ein Spinschloss auf einer Modulvariablen (`@_apoolLock` liefert
+// deren Adresse, atomic_cas/atomic_store arbeiten darauf). Es deckt NUR den
+// Kleinpfad: grosse Anforderungen gehen unveraendert in ein eigenes mmap, und
+// der Kernel serialisiert selbst. Das Nullen eines wiederverwendeten Blocks
+// liegt bewusst AUSSERHALB des Schlosses -- der Block ist zu dem Zeitpunkt
+// schon aus der Liste genommen und gehoert dem Aufrufer allein.
+//
+// Was hier NICHT steht: threadlokale Magazine. Sie sind die Antwort auf die
+// Frage "wie wird das schnell", nicht auf "wie wird das richtig", und sie
+// gehoeren zu #3015 (Speicherseite von std.rt).
+var _apoolLock: int64 := 0;
+
+// Gemessen kostet ein IMMER genommenes Schloss im einzelthreadigen Fall das
+// Doppelte (56,8 -> 115,7 ms fuer 2 Mio alloc(64)+free-Paare). Vier atomare
+// Operationen je Paar sind gegen einen Bump-Zeiger eben viel.
+//
+// Darum nimmt der Pool das Schloss erst, wenn es ueberhaupt einen zweiten
+// Thread geben kann. `ThreadCreate` meldet das VOR dem clone an (eine Zeile in
+// std/thread.lyx); ab da bleibt der Pool fuer die Lebenszeit des Prozesses im
+// gesperrten Betrieb -- zurueckgezaehlt wird nicht, weil "wieder einfaedig"
+// eine Zusage waere, die keiner halten kann, solange ein anderer Thread noch
+// im Allokator steht.
+//
+// Warum das sicher ist: wer schlossfrei allokiert, tut das in einem Prozess,
+// in dem noch kein clone passiert ist. Die Anmeldung steht VOR dem clone, also
+// sieht jeder spaeter gestartete Thread den gesperrten Betrieb. Und ein
+// bereits laufender zweiter Thread kann nicht schlossfrei allokieren: dann
+// waere die Anmeldung schon erfolgt. Ein Thread ruft nicht gleichzeitig
+// ThreadCreate und alloc.
+var _apoolThreads: int64 := 0;
+
+// Von std/thread.lyx gerufen, bevor der erste clone laeuft. Mehrfachaufruf ist
+// unschaedlich.
+pub fn AllocNebenlaeufigAnmelden(): void {
+  @if (TARGET_IS_X86_64 == 1) {
+    var vorher: int64 := atomic_fetch_add(@_apoolThreads, 1);
+  } @else {
+    // Siehe die Weiche unten: ohne Atomics gibt es auf diesem Ziel keine
+    // Threads, also auch nichts anzumelden.
+    _apoolThreads := 1;
+  }
+}
+
+// Fuer Tests und Diagnose: 0 = schlossfreier Betrieb.
+pub fn AllocNebenlaeufigZahl(): int64 {
+  @if (TARGET_IS_X86_64 == 1) {
+    return atomic_load(@_apoolThreads);
+  } @else {
+    return _apoolThreads;
+  }
+}
+
+// Gemessen (2 Mio alloc(64)+free, taskset -c 3, Median aus sieben Laeufen):
+//   ohne Schloss                        56,8 ms
+//   Schloss bedingt (dieser Stand)      72,7 ms   (+28 %)
+//   Schloss immer, atomic_store-Freigabe 115,7 ms (+104 %)
+// Der Aufschlag des bedingten Stands steckt nicht im Lesen des Zaehlers --
+// eine Fassung mit gewoehnlichem peek64 statt atomic_load lag bei 72,7 ms,
+// also gleich --, sondern in den beiden zusaetzlichen Aufrufen je Paar. Darum
+// bleibt hier das ehrlichere atomic_load stehen.
+// ── Weiche nach Ziel ────────────────────────────────────────────────────────
+//
+// Die atomaren Builtins (atomic_load 249, atomic_store 250, atomic_cas 251,
+// atomic_fetch_add 252) werden NUR vom x86-Codegen und von emit_lyxos
+// emittiert; arm64, riscv64, arm_cm, xtensa und wasm32 kennen sie nicht
+// (gemessener Stand in tests/builtin-backend-allow.txt). Diese Unit wird aber
+// von praktisch jedem Programm importiert -- ohne Weiche brach JEDE
+// arm64-Uebersetzung mit "Builtin-ID 249 wird im Linux-Zweig nicht behandelt"
+// ab, 151 Meldungen in einem Lauf.
+//
+// Auf den Zielen ohne Atomics gibt es keine Threads: std/thread.lyx benutzt
+// atomic_cas und sys_clone und ist dort selbst nicht uebersetzbar. Kein
+// Thread, kein Rennen -- der schlossfreie Zweig ist also keine stille
+// Abschwaechung, sondern die Aussage "hier kann es nicht zwei Benutzer geben".
+// Sobald die Atomics dort emittiert werden, faellt die Weiche weg; das ist der
+// Gegenstand von #3090.
+//
+// Ohne cpu_pause in der Schleife: das Builtin (240) steht fuer arm64 und riscv
+// ebenfalls als bewusste Luecke in der Liste.
+fn _apoolSperren(): void {
+  @if (TARGET_IS_X86_64 == 1) {
+    if (atomic_load(@_apoolThreads) == 0) { return; }
+    while (atomic_cas(@_apoolLock, 0, 1) != 0) { }
+  } @else {
+    _apoolLock := 0;
+  }
+}
+
+fn _apoolFreigeben(): void {
+  @if (TARGET_IS_X86_64 == 1) {
+    if (atomic_load(@_apoolThreads) == 0) { return; }
+    var altWert: int64 := atomic_store(@_apoolLock, 0);
+  } @else {
+    _apoolLock := 0;
+  }
+}
+
 // Groessenklasse zu einer Anforderung: die kleinste Zweierpotenz >= size,
 // mindestens 8 (ein freier Block traegt den Zeiger auf den naechsten in seinen
 // ersten acht Bytes, muss also mindestens acht Byte gross sein).
@@ -77,6 +188,10 @@ fn _apoolClassIndex(csz: int64): int64 {
 // Die Kopftabelle liegt selbst in einer eigenen Seite. Sie wird von alloc UND
 // free gebraucht — ein free vor dem ersten alloc ist zulaessig, deshalb legen
 // beide sie an.
+//
+// #3008: NUR unter dem Schloss aufrufen. Ohne das legten zwei Threads zwei
+// Tabellen an, und die Freilisten des einen waren fuer den anderen
+// unsichtbar -- ein verlorener Block je Rennen.
 fn _apoolEnsureHeads(): int64 {
   if (_apoolHeads != 0) { return _apoolHeads; }
   var t: int64 := mmap(0, 4096, MMAP_PROT_RW, MMAP_ANON, -1, 0);
@@ -107,14 +222,22 @@ pub fn alloc(size: int64): int64 {
   }
 
   var csz: int64 := _apoolClassSize(size);
+
+  // #3008: ab hier unter dem Schloss. Jeder Rueckweg gibt es wieder frei --
+  // auch die Fehlerwege, sonst steht der naechste Aufrufer fuer immer in der
+  // Spinschleife.
+  _apoolSperren();
   var heads: int64 := _apoolEnsureHeads();
-  if (heads == 0) { return 0; }
+  if (heads == 0) { _apoolFreigeben(); return 0; }
   var idx: int64 := _apoolClassIndex(csz);
 
   // Zuerst die Freiliste der Klasse.
   var h: int64 := peek64(heads + idx * 8);
   if (h != 0) {
     poke64(heads + idx * 8, peek64(h));
+    _apoolFreigeben();
+    // Erst jetzt nullen: der Block ist aus der Liste genommen und gehoert
+    // diesem Aufrufer allein, das Schloss muss dafuer nicht gehalten werden.
     _apoolZero(h, csz);
     return h;
   }
@@ -122,12 +245,13 @@ pub fn alloc(size: int64): int64 {
   // Sonst aus dem laufenden Block schneiden; reicht er nicht, ein neuer.
   if (_apoolNext + csz > _apoolEnd) {
     var chunk: int64 := mmap(0, APOOL_CHUNK, MMAP_PROT_RW, MMAP_ANON, -1, 0);
-    if (chunk <= 0) { return 0; }
+    if (chunk <= 0) { _apoolFreigeben(); return 0; }
     _apoolNext := chunk;
     _apoolEnd  := chunk + APOOL_CHUNK;
   }
   var p: int64 := _apoolNext;
   _apoolNext := _apoolNext + csz;
+  _apoolFreigeben();
   return p;   // frisch aus MAP_ANONYMOUS: bereits genullt
 }
 
@@ -147,11 +271,15 @@ pub fn free(ptr: int64, size: int64): void {
     munmap(ptr, size);
     return;
   }
+  // #3008: das Einhaengen in die Freiliste sind zwei Zugriffe und damit
+  // dasselbe Rennen wie im Pop-Zweig von alloc -- dasselbe Schloss.
+  _apoolSperren();
   var heads: int64 := _apoolEnsureHeads();
-  if (heads == 0) { return; }
+  if (heads == 0) { _apoolFreigeben(); return; }
   var idx: int64 := _apoolClassIndex(_apoolClassSize(size));
   poke64(ptr, peek64(heads + idx * 8));
   poke64(heads + idx * 8, ptr);
+  _apoolFreigeben();
 }
 
 // #1179: Hier standen drei `extern fn libc_*` OHNE link-Klausel. Keines wurde

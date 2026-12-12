@@ -41,21 +41,58 @@ con CLONE_PARENT_SETTID:  int64 := 1048576;
 // PARENT_SETTID schreibt die TID synchron, bevor clone zurueckkehrt.
 con THREAD_FLAGS: int64 := 3477248;
 
-con THREAD_STACK_SIZE: int64 := 2097152;  // 2 MB per thread
+// Vorgabe fuer die Stackgroesse eines Threads. #3009: bis 1.3.1A war das die
+// einzige Moeglichkeit -- 2 MiB, nicht verhandelbar. Jetzt ist es nur noch die
+// Vorgabe von ThreadCreate; ThreadCreateMitStack nimmt eine eigene Groesse,
+// und unter JEDEM Threadstack liegt eine Waechterseite (PROT_NONE), damit ein
+// Ueberlauf laut scheitert statt die Nachbarabbildung zu treffen.
+pub con THREAD_STACK_SIZE: int64 := 2097152;  // 2 MiB je Thread (Vorgabe)
+
+// Kleinste zulaessige Stackgroesse: eine Nutzseite plus die Waechterseite.
+pub con THREAD_STACK_MIN: int64 := 8192;
+
+// Groesse der Waechterseite unter dem Stack.
+con THREAD_GUARD_SIZE: int64 := 4096;
+
+// mmap-Flags fuer das Umwidmen der Waechterseite: MAP_PRIVATE | MAP_ANONYMOUS
+// | MAP_FIXED. MAP_FIXED ist hier sicher, weil die Stelle zur eigenen, gerade
+// angelegten Abbildung gehoert -- es wird nichts Fremdes ersetzt. mprotect
+// gibt es als Builtin nicht, deshalb dieser Weg.
+con THREAD_MMAP_FIXED: int64 := 50;
+con THREAD_PROT_NONE:  int64 := 0;
 
 // ============================================================================
 // TLS constants
 // ============================================================================
-con MAX_TLS_THREADS: int64 := 64;   // max concurrent threads tracked
-con MAX_TLS_KEYS:    int64 := 32;   // max TLS keys per thread
-// slot layout: 8 bytes tid + 32*8 bytes values = 264 bytes
-con TLS_SLOT_SIZE:   int64 := 264;
-con TLS_TABLE_SIZE:  int64 := 16896; // 64 * 264
+// #3009: MAX_TLS_THREADS war ein FESTER Deckel von 64 -- und zwar nicht fuer
+// gleichzeitige, sondern fuer insgesamt gestartete Threads: der Slot wurde beim
+// Threadende nie freigegeben. Gemessen mit 100 Threads, jeder einzeln
+// erzeugt und sofort verbunden, jeder setzt und liest einen TLS-Wert:
+// ab dem 65. Thread lieferte TLSSetValue -1 und TLSGetValue still 0 -- 36 von
+// 100 Threads sahen ihren eigenen Wert nicht.
+//
+// Jetzt: die Tabelle WAECHST (Verdoppeln), und ThreadJoin gibt den Slot des
+// verbundenen Threads frei. Der Anfangswert bleibt 64, damit der haeufige Fall
+// genau eine Seite braucht.
+con TLS_THREADS_START: int64 := 64;   // Anfangsgroesse, waechst bei Bedarf
+con MAX_TLS_KEYS:      int64 := 32;   // Schluessel je Thread
+// Slotaufbau: 8 Byte tid + 32*8 Byte Werte (Schluessel 1..31 bei 16..256)
+// + 8 Byte Maske "Schluessel wurde gesetzt" = 272 Byte.
+// #3009: die Maske ist neu. Ohne sie war ein abgelegtes 0 von "nie etwas
+// abgelegt" nicht zu unterscheiden, und genau daran scheiterte die Erkennung
+// einer erschoepften Tabelle (TLSGetValue lieferte in beiden Faellen 0).
+con TLS_SLOT_SIZE:     int64 := 272;
+con TLS_SLOT_MASKE:    int64 := 264;
 
-// Global TLS table (mmap pointer, 0 = not yet initialised).
-// Initialised lazily by TLSKeyCreate(); must be called before TLSSetValue/Get.
+// Globale TLS-Tabelle (mmap-Zeiger, 0 = noch nicht angelegt).
 var g_tls_table:     int64 := 0;
+var g_tls_slots:     int64 := 0;   // #3009: aktuelle Zahl der Slots
 var g_tls_key_count: int64 := 0;
+// #3009: die Slotvergabe war ein Rennen -- zwei Threads fanden denselben
+// freien Slot und schrieben beide ihre tid hinein, einer verlor seine Werte.
+// Jetzt wird der Slot per atomic_cas beansprucht, und Anlegen bzw. Wachsen der
+// Tabelle laeuft unter diesem Schloss.
+var g_tls_lock:      int64 := 0;
 
 // ============================================================================
 // futex(2) operations
@@ -72,9 +109,10 @@ con FUTEX_WAKE_ALL: int64 := 2147483647;  // INT_MAX
 // Kernel writes TID here at start (CLONE_CHILD_SETTID) and zeroes it at exit
 // (CLONE_CHILD_CLEARTID) with a futex wake — used by ThreadJoin.
 pub type Thread = struct {
-  handle: int64;   // ptr to mmap'd 32-bit TID slot; 0 = invalid
-  tid:    int64;   // TID as returned by clone() in parent
-  stack:  int64;   // Basis des Kind-Stacks; von ThreadJoin freigegeben
+  handle: int64;   // Zeiger auf den 32-Bit-TID-Slot; 0 = ungueltig
+  tid:    int64;   // TID, wie clone() sie im Elternteil liefert
+  stack:  int64;   // Basis des Kind-Stacks (Waechterseite); Join gibt sie frei
+  stackBytes: int64;   // #3009: Gesamtgroesse inkl. Waechterseite
 };
 
 // Mutex: futex on a mmap'd 32-bit word.
@@ -176,13 +214,33 @@ fn _thrCloneSplit(r: int64): int64 {
   return r;
 }
 
-// ThreadCreate: spawns a new thread that calls func(arg).
-// Returns a Thread; handle == 0 on allocation failure.
+// ThreadCreate: startet einen Thread, der func(arg) ausfuehrt.
+// Liefert einen Thread; handle == 0 heisst "nicht gestartet".
+// Die Stackgroesse ist THREAD_STACK_SIZE; wer eine andere braucht, nimmt
+// ThreadCreateMitStack (#3009).
 pub fn ThreadCreate(func: int64, arg: int64): Thread {
+  return ThreadCreateMitStack(func, arg, THREAD_STACK_SIZE);
+}
+
+// #3009: Thread mit eigener Stackgroesse. `stackBytes` wird auf ein Vielfaches
+// von 4096 aufgerundet und auf mindestens THREAD_STACK_MIN gehoben; unterhalb
+// davon bliebe nach der Waechterseite keine nutzbare Seite uebrig.
+//
+// Unter JEDEM Stack liegt eine Waechterseite mit PROT_NONE. Ohne sie lief ein
+// Stackueberlauf in die Nachbarabbildung, wenn der Kernel eine danebenlegte --
+// gemessen endete tiefe Rekursion in einem Thread mit SIGSEGV, das war aber
+// Zufall der Platzierung und keine Zusage. Mit der Waechterseite ist es eine.
+pub fn ThreadCreateMitStack(func: int64, arg: int64, stackBytes: int64): Thread {
   var t: Thread;
   t.handle := 0;
   t.tid    := 0;
   t.stack  := 0;
+
+  // #3008: dem Allokator sagen, dass es ab jetzt mehr als einen Thread geben
+  // kann -- VOR dem clone, damit jeder spaeter gestartete Thread den
+  // gesperrten Betrieb sieht. Ohne das vergab der Kleinspeicher-Pool denselben
+  // Zeiger an zwei Threads (gemessen: 1100 Dubletten bei 1200 Anforderungen).
+  AllocNebenlaeufigAnmelden();
 
   var ctl: int64 := _thrCtlEnsure();
   if (ctl == 0) { return t; }
@@ -193,22 +251,42 @@ pub fn ThreadCreate(func: int64, arg: int64): Thread {
   poke64(ctl + 8, arg);
   var resetTaken: int64 := atomic_store(ctl + 16, 0);
 
-  var childStack: int64 := alloc(THREAD_STACK_SIZE);
-  if (childStack == 0) {
+  // Groesse normieren: aufrunden, Untergrenze, dann Waechterseite dazu.
+  var nutz: int64 := stackBytes;
+  if (nutz < THREAD_STACK_MIN) { nutz := THREAD_STACK_MIN; }
+  var rest: int64 := nutz % 4096;
+  if (rest != 0) { nutz := nutz + (4096 - rest); }
+  var gesamt: int64 := nutz + THREAD_GUARD_SIZE;
+
+  // Eigenes mmap, nicht alloc: der Stack ist gross, und die unterste Seite
+  // wird gleich auf PROT_NONE umgewidmet -- das darf kein Block sein, den der
+  // Kleinspeicher-Pool mit anderen teilt.
+  var childStack: int64 := mmap(0, gesamt, MMAP_PROT_RW, MMAP_ANON, -1, 0);
+  if (childStack <= 0) {
     var ul1: int64 := atomic_store(ctl + 24, 0);
+    return t;
+  }
+  // Waechterseite: dieselbe Stelle mit PROT_NONE neu abbilden. MAP_FIXED ist
+  // hier sicher -- der Bereich gehoert zu der Abbildung, die gerade entstand.
+  var w: int64 := mmap(childStack, THREAD_GUARD_SIZE, THREAD_PROT_NONE, THREAD_MMAP_FIXED, -1, 0);
+  if (w <= 0) {
+    // Ohne Waechter wird NICHT weitergemacht: eine Zusage, die manchmal gilt,
+    // ist keine. Lieber kein Thread als stille Korruption bei Ueberlauf.
+    munmap(childStack, gesamt);
+    var ulw: int64 := atomic_store(ctl + 24, 0);
     return t;
   }
 
   // TID slot: kernel writes the TID here on start and zeroes it on exit.
   var tidSlot: int64 := alloc(8);
   if (tidSlot == 0) {
-    free(childStack, THREAD_STACK_SIZE);
+    munmap(childStack, gesamt);
     var ul2: int64 := atomic_store(ctl + 24, 0);
     return t;
   }
   poke32(tidSlot, 0);
 
-  var stackTop: int64 := childStack + THREAD_STACK_SIZE;
+  var stackTop: int64 := childStack + gesamt;
 
   // sys_clone(flags, stack_top, parent_tidptr, child_tidptr, tls=0)
   // tidSlot dient beidem: PARENT_SETTID schreibt die TID synchron hinein,
@@ -221,7 +299,7 @@ pub fn ThreadCreate(func: int64, arg: int64): Thread {
 
   if (tid < 0) {
     free(tidSlot, 8);
-    free(childStack, THREAD_STACK_SIZE);
+    munmap(childStack, gesamt);
     var ul3: int64 := atomic_store(ctl + 24, 0);
     return t;
   }
@@ -234,6 +312,7 @@ pub fn ThreadCreate(func: int64, arg: int64): Thread {
   t.handle := tidSlot;
   t.tid    := tid;
   t.stack  := childStack;
+  t.stackBytes := gesamt;   // #3009: Join gibt genau diese Groesse zurueck
   return t;
 }
 
@@ -242,10 +321,25 @@ pub fn ThreadSelf(): int64 {
   return sys_gettid();
 }
 
-// ThreadIsRunning: 1 while the thread is still alive.
+// ThreadIsRunning: 1, solange der Thread laeuft.
+//
+// #3006: Hier stand `if (peek32(t.handle) != 0) { return 1; }`. ThreadJoin gibt
+// den TID-Slot frei, nimmt den Thread aber als WERT -- der Thread des Aufrufers
+// zeigt danach weiter auf freigegebenen Speicher. Sobald die naechste
+// Allokation denselben Block bekam, las diese Funktion fremde Daten als TID:
+// gemessen meldete sie 1 fuer einen laengst beendeten Thread, nachdem ein
+// MutexNew() denselben 8-Byte-Block erhielt und MutexLock dort 1 hineinschrieb.
+//
+// Zwei Sicherungen, die beide noetig sind:
+//   1. Join nullt den Slot, bevor er ihn freigibt (unten).
+//   2. Hier wird nicht auf "ungleich 0" geprueft, sondern auf GENAU DIESE tid.
+//      Ein fremder Inhalt -- Mutexwort 1 oder 2, die TID eines anderen Threads
+//      -- ist damit kein "laeuft noch". Der Kernel schreibt in den Slot per
+//      PARENT_SETTID genau t.tid und nullt ihn beim Ende.
 pub fn ThreadIsRunning(t: Thread): int64 {
   if (t.handle == 0) { return 0; }
-  if (peek32(t.handle) != 0) { return 1; }
+  if (t.tid <= 0) { return 0; }
+  if (peek32(t.handle) == t.tid) { return 1; }
   return 0;
 }
 
@@ -259,7 +353,17 @@ pub fn ThreadJoin(t: Thread): void {
     sys_futex(t.handle, FUTEX_WAIT, cur, 0, 0, 0);
     cur := peek32(t.handle);
   }
+  // #3006: Slot nullen, BEVOR er freigegeben wird. Danach ist der Speicher
+  // wieder vergebbar, und ein ThreadIsRunning auf denselben (kopierten) Thread
+  // soll "laeuft nicht" sagen -- nicht den Inhalt des naechsten Benutzers.
+  poke32(t.handle, 0);
   free(t.handle, 8);
+
+  // #3009: TLS-Slot dieses Threads freigeben. Ohne das war der Deckel von 64
+  // Slots nicht "64 gleichzeitig", sondern "64 im ganzen Prozessleben" --
+  // gemessen sah ab dem 65. seriell erzeugten Thread keiner mehr seinen
+  // eigenen TLS-Wert.
+  _tlsSlotFreigeben(t.tid);
 
   // Kind-Stack freigeben. Sicher genau ab hier: den TID-Slot nullt und den
   // futex weckt der Kernel in mm_release() waehrend do_exit() -- zu diesem
@@ -279,7 +383,13 @@ pub fn ThreadJoin(t: Thread): void {
   // also liegen. Gemessen: 1000x alloc(2 MB)+free(2 MB) scheitert unter
   // `ulimit -v 262144` beim 127. Durchlauf, dieselbe Schleife mit munmap
   // laeuft durch.
-  if (t.stack != 0) { munmap(t.stack, THREAD_STACK_SIZE); }
+  if (t.stack != 0) {
+    var gr: int64 := t.stackBytes;
+    // Aeltere Thread-Werte (vor #3009) tragen hier 0; dann gilt die Vorgabe
+    // plus Waechterseite, wie ThreadCreateMitStack sie anlegt.
+    if (gr <= 0) { gr := THREAD_STACK_SIZE + THREAD_GUARD_SIZE; }
+    munmap(t.stack, gr);
+  }
 }
 
 // ============================================================================
@@ -451,61 +561,160 @@ pub fn CAS(a: Atomic, expected: int64, newVal: int64): int64 {
 // call TLSKeyCreate() during single-threaded startup only.
 // ============================================================================
 
-// Internal: initialise the TLS table on first call.
-fn _tlsInit(): void {
-    if (g_tls_table != 0) { return; }
-    // MAP_ANONYMOUS pages are zero-initialised, so tid fields start at 0 (unused).
-    g_tls_table     := alloc(TLS_TABLE_SIZE);
-    g_tls_key_count := 1;  // key 0 reserved; valid keys start at 1
+fn _tlsSperren(): void {
+    while (atomic_cas(@g_tls_lock, 0, 1) != 0) { }   // cpu_pause fehlt ausser x86/lyxos: #3090
 }
 
-// Internal: find (or allocate) the TLS slot for `tid`.
-// Returns slot base address, or 0 if the table is full.
-fn _tlsFindSlot(tid: int64): int64 {
-    if (g_tls_table == 0) { return 0; }
+fn _tlsFreigeben(): void {
+    var altWert: int64 := atomic_store(@g_tls_lock, 0);
+}
+
+// Legt die Tabelle an, falls noch keine da ist. Laeuft unter dem Schloss.
+fn _tlsAnlegen(): void {
+    if (g_tls_table != 0) { return; }
+    // MAP_ANONYMOUS liefert genullte Seiten, die tid-Felder stehen also auf 0.
+    var t: int64 := mmap(0, TLS_THREADS_START * TLS_SLOT_SIZE, MMAP_PROT_RW, MMAP_ANON, -1, 0);
+    if (t <= 0) { return; }
+    g_tls_table := t;
+    g_tls_slots := TLS_THREADS_START;
+    if (g_tls_key_count == 0) { g_tls_key_count := 1; }   // Schluessel 0 reserviert
+}
+
+// #3009: Tabelle verdoppeln. Laeuft unter dem Schloss, also kann kein anderer
+// Thread gerade Slots lesen oder beanspruchen. Die alte Tabelle wird NICHT
+// freigegeben: ein anderer Thread kann noch eine Slotadresse aus ihr halten
+// (TLSSetValue liest sie nach dem Suchen). Das kostet einmalig die halbe
+// Tabellengroesse und ist der Preis dafuer, dass Slotadressen gueltig bleiben.
+fn _tlsWachsen(): int64 {
+    var neuZahl: int64 := g_tls_slots * 2;
+    if (neuZahl <= 0) { neuZahl := TLS_THREADS_START; }
+    var neuT: int64 := mmap(0, neuZahl * TLS_SLOT_SIZE, MMAP_PROT_RW, MMAP_ANON, -1, 0);
+    if (neuT <= 0) { return 0; }
     var i: int64 := 0;
-    var firstEmpty: int64 := -1;
-    while (i < MAX_TLS_THREADS) {
+    var bytes: int64 := g_tls_slots * TLS_SLOT_SIZE;
+    while (i < bytes) { poke64(neuT + i, peek64(g_tls_table + i)); i := i + 8; }
+    g_tls_table := neuT;
+    g_tls_slots := neuZahl;
+    return 1;
+}
+
+// Slot fuer `tid` finden oder beanspruchen. Liefert die Slotadresse oder 0,
+// wenn kein Speicher mehr da ist (Fehlerwert, kein stiller Fehlgriff auf einen
+// fremden Slot).
+fn _tlsFindSlot(tid: int64): int64 {
+    _tlsSperren();
+    _tlsAnlegen();
+    if (g_tls_table == 0) { _tlsFreigeben(); return 0; }
+    var i: int64 := 0;
+    var frei: int64 := 0 - 1;
+    while (i < g_tls_slots) {
         var slotBase: int64 := g_tls_table + i * TLS_SLOT_SIZE;
         var slotTid: int64 := peek64(slotBase);
-        if (slotTid == tid) { return slotBase; }
-        if (slotTid == 0 && firstEmpty < 0) { firstEmpty := i; }
+        if (slotTid == tid) { _tlsFreigeben(); return slotBase; }
+        if (slotTid == 0 && frei < 0) { frei := i; }
         i += 1;
     }
-    if (firstEmpty < 0) { return 0; }  // table full
-    var newBase: int64 := g_tls_table + firstEmpty * TLS_SLOT_SIZE;
-    poke64(newBase, tid);  // claim slot
+    if (frei < 0) {
+        // Tabelle voll: wachsen statt melden. Der erste neue Slot ist frei.
+        var altZahl: int64 := g_tls_slots;
+        if (_tlsWachsen() == 0) { _tlsFreigeben(); return 0; }
+        frei := altZahl;
+    }
+    var newBase: int64 := g_tls_table + frei * TLS_SLOT_SIZE;
+    poke64(newBase, tid);
+    _tlsFreigeben();
     return newBase;
+}
+
+// #3009: Slot eines beendeten Threads freigeben. ThreadJoin ruft das -- ohne
+// das war der Deckel von 64 nicht "64 gleichzeitig", sondern "64 im ganzen
+// Prozessleben".
+fn _tlsSlotFreigeben(tid: int64): void {
+    if (tid <= 0) { return; }
+    _tlsSperren();
+    if (g_tls_table == 0) { _tlsFreigeben(); return; }
+    var i: int64 := 0;
+    while (i < g_tls_slots) {
+        var slotBase: int64 := g_tls_table + i * TLS_SLOT_SIZE;
+        if (peek64(slotBase) == tid) {
+            // Werte mitnullen: der naechste Thread, der diesen Slot bekommt,
+            // darf keine fremden Werte sehen.
+            var j: int64 := 0;
+            while (j < TLS_SLOT_SIZE) { poke64(slotBase + j, 0); j := j + 8; }
+            _tlsFreigeben();
+            return;
+        }
+        i += 1;
+    }
+    _tlsFreigeben();
+}
+
+// Legt die Tabelle an (von TLSKeyCreate gerufen).
+fn _tlsInit(): void {
+    _tlsSperren();
+    _tlsAnlegen();
+    _tlsFreigeben();
+}
+
+// Zahl der heute vorhandenen Slots -- fuer Tests und fuer den Pool aus #3011,
+// damit er die Grenze lesen kann statt sie zu erraten.
+pub fn TLSSlotZahl(): int64 {
+    return g_tls_slots;
 }
 
 // TLSKeyCreate: allocate a new TLS key. Returns the key (≥ 1), or 0 on error.
 pub fn TLSKeyCreate(): TLSKey {
     _tlsInit();
-    if (g_tls_key_count >= MAX_TLS_KEYS) { return 0; }
+    // #3009: auch die Schluesselvergabe lief ohne Schloss -- zwei Threads
+    // bekamen denselben Schluessel und ueberschrieben gegenseitig ihre Werte.
+    _tlsSperren();
+    if (g_tls_key_count >= MAX_TLS_KEYS) { _tlsFreigeben(); return 0; }
     var key: int64 := g_tls_key_count;
     g_tls_key_count += 1;
+    _tlsFreigeben();
     return key;
 }
 
 // TLSSetValue: store `value` under `key` for the calling thread.
 // Returns 0 on success, -1 on error.
 pub fn TLSSetValue(key: TLSKey, value: int64): int64 {
-    if (g_tls_table == 0 || key <= 0 || key >= MAX_TLS_KEYS) { return -1; }
+    if (key <= 0 || key >= MAX_TLS_KEYS) { return -1; }
     var tid: int64 := sys_gettid();
     var slot: int64 := _tlsFindSlot(tid);
     if (slot == 0) { return -1; }
     poke64(slot + 8 + key * 8, value);
+    // #3009: im selben Zug vermerken, DASS gesetzt wurde -- siehe TLSHatWert.
+    var maske: int64 := peek64(slot + TLS_SLOT_MASKE);
+    poke64(slot + TLS_SLOT_MASKE, maske | (1 << key));
     return 0;
 }
 
 // TLSGetValue: retrieve the value stored under `key` for the calling thread.
 // Returns 0 if the key is unset or invalid.
+// Liefert 0, wenn der Schluessel ungesetzt ist -- 0 ist dabei ein zulaessiger
+// WERT, "ungesetzt" und "ist 0" sind also nicht unterscheidbar. Wer das
+// braucht, nimmt TLSHatWert() daneben.
 pub fn TLSGetValue(key: TLSKey): int64 {
-    if (g_tls_table == 0 || key <= 0 || key >= MAX_TLS_KEYS) { return 0; }
+    if (key <= 0 || key >= MAX_TLS_KEYS) { return 0; }
     var tid: int64 := sys_gettid();
     var slot: int64 := _tlsFindSlot(tid);
     if (slot == 0) { return 0; }
     return peek64(slot + 8 + key * 8);
+}
+
+// #3009: "ungesetzt" von "Wert 0" unterscheidbar machen. 1 = fuer diesen
+// Thread wurde unter diesem Schluessel schon etwas abgelegt (auch 0), 0 =
+// nicht, -1 = der Schluessel selbst ist unzulaessig oder es gibt keinen Slot.
+// Ohne das war ein erschoepftes TLS von einem abgelegten 0 nicht zu trennen.
+pub fn TLSHatWert(key: TLSKey): int64 {
+    if (key <= 0 || key >= MAX_TLS_KEYS) { return 0 - 1; }
+    var tid: int64 := sys_gettid();
+    var slot: int64 := _tlsFindSlot(tid);
+    if (slot == 0) { return 0 - 1; }
+    var maske: int64 := peek64(slot + TLS_SLOT_MASKE);
+    var bit: int64 := 1 << key;
+    if ((maske & bit) != 0) { return 1; }
+    return 0;
 }
 
 // ============================================================================
