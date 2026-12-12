@@ -1,6 +1,6 @@
-# Lyx 1.3.0A — Canonical EBNF Grammar
+# Lyx 1.3.1A — Canonical EBNF Grammar
 
-> Stand 2026-12-10, gegen lyxc 1.3.0A geprueft. Die Keyword-Liste in
+> Stand 2026-12-12, gegen lyxc 1.3.1A geprueft. Die Keyword-Liste in
 > Abschnitt 2.1 wurde Wort fuer Wort gegen den Compiler verifiziert; die
 > Typgrammatik in Abschnitt 7 ist um Funktions- und Methodenzeiger ergaenzt,
 > und die match-Produktion in Abschnitt 12 entspricht jetzt dem Parser.
