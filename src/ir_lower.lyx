@@ -1686,7 +1686,16 @@ pub type IRLower = class {
     self.zlAktiv := 0; self.zlTfA := 0; self.zlTfV := 0; self.zlTdA := 0; self.zlTdV := 0;   // #2174
     self.arenaGlob := 0 - 1;
     var wbI: int64 := 0;
-    while wbI < self.wantCap { poke8(self.wantBuf + wbI, 0); poke8(self.doneBuf + wbI, 0); wbI := wbI + 1; }
+    // #3087: JE EIGENE Grenze. Die beiden Puffer wachsen getrennt, ihre
+    // Groessen laufen also auseinander; eine Schleife bis wantCap schrieb mit
+    // gewachsenem wantBuf ueber das Ende von doneBuf hinaus (Arena: in das
+    // naechste Objekt) und liess mit gewachsenem doneBuf dessen Rest ungenullt
+    // stehen -- ein stehengebliebenes "schon gelowert" laesst einen Rumpf
+    // ausfallen. init laeuft je Uebersetzungseinheit erneut (cuLower, dLower,
+    // lower in lyxc.lyx), die Puffer sind dann schon gewachsen.
+    while wbI < self.wantCap { poke8(self.wantBuf + wbI, 0); wbI := wbI + 1; }
+    var dbI: int64 := 0;
+    while dbI < self.doneCap { poke8(self.doneBuf + dbI, 0); dbI := dbI + 1; }
     self._tregCap := 1024;
     self._tregN := 0;
     self._resAbstrakt := 0;      // #2728
@@ -3617,18 +3626,7 @@ pub type IRLower = class {
     // src2 = argBase (Slot-Basis des Arg-Blocks) für emitCall
     // #1727: dieser Aufruf braucht die Funktion — Index vormerken. Die
     // Markierung entscheidet spaeter, ob ihr Rumpf ueberhaupt entsteht.
-    if fbUserIdx >= 0 {
-      if fbUserIdx >= self.wantCap {
-        var nwc: int64 := self.wantCap * 2;
-        while nwc <= fbUserIdx { nwc := nwc * 2; }
-        var nwb: int64 := alloc(nwc);
-        var cpI: int64 := 0;
-        while cpI < self.wantCap { poke8(nwb + cpI, peek8(self.wantBuf + cpI)); cpI := cpI + 1; }
-        while cpI < nwc { poke8(nwb + cpI, 0); cpI := cpI + 1; }
-        self.wantBuf := nwb; self.wantCap := nwc;
-      }
-      poke8(self.wantBuf + fbUserIdx, 1);
-    }
+    self._wantMarkieren(fbUserIdx);   // #2729: eine Stelle, siehe dort
     self.irAddInstrDirect(IRO_CALL, dest, fbUserIdx, fbArgBase, fbArgCnt);
     return dest;
   }
@@ -10169,6 +10167,74 @@ pub type IRLower = class {
     return 0 - 1;
   }
 
+  // #2729: EINE Stelle je Buchfuehrung. Davor stand das Wachstum an zwei
+  // Stellen und fehlte an zwei weiteren -- genau daran ist #2709 entstanden:
+  // `_findFuncByName` markierte "wird gebraucht" nur unterhalb von wantCap,
+  // oberhalb fiel die Markierung STILL aus, der Rumpf entstand nie und der
+  // Aufruf lief in eine leere Funktion (an vega 0.7.1: Index 1281, 194 KB
+  // fehlten im Erzeugnis, eine Form malte keine Kinder). Dieselbe Form stand
+  // bis heute noch in der Markierung fuer verschachtelte Funktionen
+  // (`nsIdx < self.doneCap`, unten) -- zweite Stelle, dieselbe Luecke.
+  //
+  // Ein Waechter am Grenzfall war nicht herstellbar: acht Versuche, den Fall
+  // synthetisch zu erzeugen, waren auch mit dem kaputten Compiler gruen (die
+  // Gruende stehen in #2729). Darum ist die Lehre hier nicht ein Test, sondern
+  // dass es die zweite Stelle nicht mehr GEBEN kann: wer markiert, ruft eine
+  // dieser vier Funktionen, und `tests/ir_bedarf_eine_stelle_2729_test.sh`
+  // haelt das fest.
+  //
+  // _wantMarkieren/_doneMarkieren sind absichtlich zwei gleichlautende
+  // Funktionen fuer zwei getrennte Puffer -- die beiden muessen
+  // uebereinstimmen, wie cg_parseFloat/_parseFloatBits es vormachen. Ein
+  // negativer Index heisst "unbekannt" und wird nicht gebucht; ein Index
+  // oberhalb der Kapazitaet laesst den Puffer WACHSEN, nie ausfallen.
+  fn _wantMarkieren(i: int64) {
+    if i < 0 { return; }
+    if i >= self.wantCap {
+      var nwc: int64 := self.wantCap * 2;
+      while nwc <= i { nwc := nwc * 2; }
+      var nwb: int64 := alloc(nwc);
+      var cpI: int64 := 0;
+      while cpI < self.wantCap { poke8(nwb + cpI, peek8(self.wantBuf + cpI)); cpI := cpI + 1; }
+      while cpI < nwc { poke8(nwb + cpI, 0); cpI := cpI + 1; }
+      self.wantBuf := nwb; self.wantCap := nwc;
+    }
+    poke8(self.wantBuf + i, 1);
+  }
+
+  // Gebraucht? Ein Index oberhalb der Kapazitaet kann nie markiert worden
+  // sein -- wantCap waechst beim Markieren immer ueber den markierten Index
+  // hinaus -- also ist 0 hier die richtige Antwort, kein verschluckter Bedarf.
+  fn _wantGewollt(i: int64): int64 {
+    if i < 0 { return 0; }
+    if i >= self.wantCap { return 0; }
+    if peek8(self.wantBuf + i) != 0 { return 1; }
+    return 0;
+  }
+
+  // Dieselbe Rechnung wie _wantMarkieren, fuer die zweite Buchfuehrung
+  // ("Rumpf schon erzeugt") -- die beiden muessen uebereinstimmen.
+  fn _doneMarkieren(i: int64) {
+    if i < 0 { return; }
+    if i >= self.doneCap {
+      var ndc: int64 := self.doneCap * 2;
+      while ndc <= i { ndc := ndc * 2; }
+      var ndb: int64 := alloc(ndc);
+      var dcI: int64 := 0;
+      while dcI < self.doneCap { poke8(ndb + dcI, peek8(self.doneBuf + dcI)); dcI := dcI + 1; }
+      while dcI < ndc { poke8(ndb + dcI, 0); dcI := dcI + 1; }
+      self.doneBuf := ndb; self.doneCap := ndc;
+    }
+    poke8(self.doneBuf + i, 1);
+  }
+
+  fn _doneSchon(i: int64): int64 {
+    if i < 0 { return 0; }
+    if i >= self.doneCap { return 0; }
+    if peek8(self.doneBuf + i) != 0 { return 1; }
+    return 0;
+  }
+
   // ARM64-OOP: funcBuffer-Index für einen (mangled) Funktionsnamen (-1 falls keiner).
   fn _findFuncByName(np: pchar, nl: int64): int64 {
     var fb: int64 := peek64(self.ir + IR_MOD_OFF_FUNCBUF);
@@ -10210,16 +10276,7 @@ pub type IRLower = class {
           // Fehler verschwinden liess, lag allein daran: es lief ueber den
           // wachsenden Zweig und hob wantCap auf 2048, womit die naechste
           // Markierung bei 1281 ankam.
-          if i >= self.wantCap {
-            var nwc2: int64 := self.wantCap * 2;
-            while nwc2 <= i { nwc2 := nwc2 * 2; }
-            var nwb2: int64 := alloc(nwc2);
-            var cp2: int64 := 0;
-            while cp2 < self.wantCap { poke8(nwb2 + cp2, peek8(self.wantBuf + cp2)); cp2 := cp2 + 1; }
-            while cp2 < nwc2 { poke8(nwb2 + cp2, 0); cp2 := cp2 + 1; }
-            self.wantBuf := nwb2; self.wantCap := nwc2;
-          }
-          poke8(self.wantBuf + i, 1);
+          self._wantMarkieren(i);   // #2709/#2729: waechst, faellt nie aus
           return i;
         }
       }
@@ -13238,27 +13295,16 @@ pub type IRLower = class {
             fdLowern := 1;                       // Hauptmodul: immer
           } else if fdIdx < 0 {
             fdLowern := 1;                       // unbekannter Index: nicht raten, erzeugen
-          } else if fdIdx < self.wantCap {
-            if peek8(self.wantBuf + fdIdx) != 0 { fdLowern := 1; }
+          } else if self._wantGewollt(fdIdx) != 0 {
+            fdLowern := 1;
           }
           // schon erzeugt? dann nicht noch einmal
-          if fdLowern != 0 && fdIdx >= 0 && fdIdx < self.doneCap {
-            if peek8(self.doneBuf + fdIdx) != 0 { fdLowern := 0; }
+          if fdLowern != 0 {
+            if self._doneSchon(fdIdx) != 0 { fdLowern := 0; }
           }
         }
         if fdLowern != 0 {
-          if fdIdx >= 0 {
-            if fdIdx >= self.doneCap {
-              var ndc: int64 := self.doneCap * 2;
-              while ndc <= fdIdx { ndc := ndc * 2; }
-              var ndb: int64 := alloc(ndc);
-              var dcI: int64 := 0;
-              while dcI < self.doneCap { poke8(ndb + dcI, peek8(self.doneBuf + dcI)); dcI := dcI + 1; }
-              while dcI < ndc { poke8(ndb + dcI, 0); dcI := dcI + 1; }
-              self.doneBuf := ndb; self.doneCap := ndc;
-            }
-            poke8(self.doneBuf + fdIdx, 1);
-          }
+          self._doneMarkieren(fdIdx);   // #2729
           // #2076: unter demselben Namen erzeugen (_addFunc liest
           // overrideFuncName). Bei einer oeffentlichen ist fdNP der Knotenname.
           if fdNP != (self.nodeSVal(cur) as int64) {
@@ -13294,9 +13340,7 @@ pub type IRLower = class {
                 mtIdx := self._findFuncIdxStill(mtMang as pchar, mtLen);   // #1783
                 mtLowern := 0;
                 if mtIdx < 0 { mtLowern := 1; }            // unbekannt: nicht raten
-                else if mtIdx < self.wantCap {
-                  if peek8(self.wantBuf + mtIdx) != 0 { mtLowern := 1; }
-                }
+                else if self._wantGewollt(mtIdx) != 0 { mtLowern := 1; }
                 // #2063: schon erzeugt? dann nicht noch einmal. Dieselbe
                 // Buchfuehrung wie im Zweig fuer freie Funktionen weiter oben
                 // — die beiden muessen uebereinstimmen. Als #1783 den Filter
@@ -13312,22 +13356,13 @@ pub type IRLower = class {
                 // im Quelltext VOR der Klasse steht, bekam nie einen Rumpf.
                 // Der Aufruf lief ins Leere: uebersetzt fehlerfrei, Ergebnis 0
                 // oder der Inhalt eines Registers.
-                if mtLowern != 0 && mtIdx >= 0 && mtIdx < self.doneCap {
-                  if peek8(self.doneBuf + mtIdx) != 0 { mtLowern := 0; }
+                if mtLowern != 0 {
+                  if self._doneSchon(mtIdx) != 0 { mtLowern := 0; }
                 }
               }
               if mtLowern != 0 {
               if mtIdx >= 0 {
-                if mtIdx >= self.doneCap {
-                  var mdc: int64 := self.doneCap * 2;
-                  while mdc <= mtIdx { mdc := mdc * 2; }
-                  var mdb: int64 := alloc(mdc);
-                  var mdI: int64 := 0;
-                  while mdI < self.doneCap { poke8(mdb + mdI, peek8(self.doneBuf + mdI)); mdI := mdI + 1; }
-                  while mdI < mdc { poke8(mdb + mdI, 0); mdI := mdI + 1; }
-                  self.doneBuf := mdb; self.doneCap := mdc;
-                }
-                poke8(self.doneBuf + mtIdx, 1);
+                self._doneMarkieren(mtIdx);   // #2729
                 // Fortschritt nur melden, wenn er verbucht ist — sonst liefe
                 // der Nachlauf seine sechzehn Runden jedes Mal voll aus.
                 self._nochGelowert := 1;
@@ -13456,14 +13491,17 @@ pub type IRLower = class {
         nsTun := 1;
       } else if nsIdx < 0 {
         nsTun := 1;
-      } else if nsIdx < self.wantCap {
-        if peek8(self.wantBuf + nsIdx) != 0 { nsTun := 1; }
-      }
-      if nsTun != 0 && nsIdx >= 0 && nsIdx < self.doneCap {
-        if peek8(self.doneBuf + nsIdx) != 0 { nsTun := 0; }
+      } else if self._wantGewollt(nsIdx) != 0 {
+        nsTun := 1;
       }
       if nsTun != 0 {
-        if nsIdx >= 0 && nsIdx < self.doneCap { poke8(self.doneBuf + nsIdx, 1); }
+        if self._doneSchon(nsIdx) != 0 { nsTun := 0; }
+      }
+      if nsTun != 0 {
+        // #2729: hier stand `nsIdx < self.doneCap` -- oberhalb der Kapazitaet
+        // fiel die Buchung "Rumpf erzeugt" STILL aus, dieselbe Form wie der
+        // Defekt aus #2709 eine Buchfuehrung weiter. _doneMarkieren waechst.
+        self._doneMarkieren(nsIdx);
         // Unter dem eindeutigen Namen erzeugen. overrideFuncName ist der
         // Weg, den schon die Generika nehmen (_addFunc liest ihn aus).
         var nsSaveN: pchar := self.overrideFuncName;
