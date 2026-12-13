@@ -91,11 +91,14 @@ pr ok "die x86-64-Ziele stehen auf host"
 #    Beispielen. Gemessen wird gegen `lyxc --config`, nicht gegen eine zweite
 #    Liste hier im Test -- sonst waere das wieder eine Aufzaehlung, die mit dem
 #    Compiler auseinanderlaeuft.
-if [ -x "$ROOT/lyxc" ]; then
-  GUELTIG="$("$ROOT/lyxc" --config 2>/dev/null | sed -n '/Targets (--target=)/,/Formats (--format=)/p' \
+# Der Compiler kommt aus der Umgebung (#1707): ein Lauf mit LYXC=/pfad/neu
+# soll DIESEN Compiler befragen und nicht still ./lyxc aus dem Repo.
+LYXC="${LYXC:-$ROOT/lyxc}"
+if [ -x "$LYXC" ]; then
+  GUELTIG="$("$LYXC" --config 2>/dev/null | sed -n '/Targets (--target=)/,/Formats (--format=)/p' \
              | tr ',' '\n' | sed -e 's/^[^:]*://' -e 's/(.*//' -e 's/[^A-Za-z0-9_.-]//g' | grep -v '^$')"
   if [ -z "$GUELTIG" ]; then
-    pr no "lyxc --config nennt keine Ziele -- Pruefung nicht durchfuehrbar"
+    pr no "$LYXC --config nennt keine Ziele -- Pruefung nicht durchfuehrbar"
   else
     unbekannt=""
     while IFS= read -r z; do
@@ -109,7 +112,7 @@ if [ -x "$ROOT/lyxc" ]; then
     fi
   fi
 else
-  echo "HINWEIS: ./lyxc fehlt -- Zielnamen nicht gegen --config geprueft."
+  echo "HINWEIS: $LYXC fehlt -- Zielnamen nicht gegen --config geprueft."
 fi
 
 echo "--- $PASS PASS, $FAIL FAIL"
