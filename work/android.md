@@ -12,6 +12,7 @@ WP-AND-Verifikation aufdeckte.
 Ziel-Architektur:  ARM64 (aarch64-linux-android)  ← Primär
                    x86_64 (x86_64-linux-android)  ← Emulator/Testing
 Branch:            feat/android-backend           (22 commits, S3==S4)
+Letzte Messung:    2026-12-13, lyxc 1.3.2D        ← Abschnitte 2 und 4
 ```
 
 ---
@@ -34,9 +35,15 @@ Branch:            feat/android-backend           (22 commits, S3==S4)
 | Android-Stdlib: `std/android/{log, jni, asset, sensor, input, native_window, looper, native_activity, app_glue, gles2, manifest_gen, random, restrictions, ioctl, zip_writer, apk_builder}` | ✅ |
 | AndroidManifest.xml-Generator + Pure-Lyx ZIP-Writer + APK-Builder | ✅ |
 | `make singularity` (S3 == S4 bit-identisch) | ✅ über alle 22 Commits |
-| Externe Library-Calls via PLT (libandroid, libGLESv2, libEGL, …) | ❌ |
-| String-Literals in `.rodata` der `.so` | ❌ |
-| NDK / Emulator End-to-End-Loadtest | ❌ (Tooling nicht lokal) |
+| Externe Library-Calls via PLT (libandroid, libGLESv2, libEGL, …) | ❌ [#3110](https://github.com/SEOLizer/LyX-Compiler/issues/3110) — **einziger verbliebener Blocker** |
+| String-Literals in eigener `.rodata`-Section | ❌ [#3113](https://github.com/SEOLizer/LyX-Compiler/issues/3113) — aber **kein Blocker**: die Literale liegen in `.text` und funktionieren (unter `qemu-aarch64` nachgewiesen) |
+| NDK / Emulator End-to-End-Loadtest | ❌ [#3115](https://github.com/SEOLizer/LyX-Compiler/issues/3115) — **Werkzeuge sind lokal vorhanden**, es fehlt der Testaufbau |
+| `@jni` prüft seine Argumente nicht | ❌ [#3116](https://github.com/SEOLizer/LyX-Compiler/issues/3116) — unquotiert (`class=com.example.X`) wird kommentarlos angenommen und das Mangling verworfen |
+
+> **Nachgemessen am 2026-12-13 mit lyxc 1.3.2D.** Die Statuszeilen darüber sind
+> stichprobenartig gegengeprüft; die vier offenen Punkte tragen jetzt
+> Issue-Nummern. Abschnitt 4 ist dabei deutlich kürzer geworden — fünf der dort
+> gelisteten Work-Packages waren längst erledigt.
 
 ---
 
@@ -80,7 +87,22 @@ Branch:            feat/android-backend           (22 commits, S3==S4)
 
 ### 🔴 Echte Blocker für "läuft auf Android-Gerät"
 
-#### WP-AND-09: PLT-Infrastruktur für externes Library-Linking
+Nach der Messung vom 2026-12-13 ist davon **einer** übrig: WP-AND-09. WP-AND-10
+ist erledigt (nur noch Hygiene), bei WP-AND-11 fehlt der Testaufbau, nicht die
+Werkzeuge.
+
+> **Nicht blockiert, entgegen erstem Anschein: der Symbol-Export.** Ein blosses
+> `pub fn` landet nicht in `.dynsym` — das ist Absicht. Mit `@export` bzw.
+> `@jni(class="com.example.MyClass", method="nativeAdd")` stehen die Symbole als
+> `FUNC GLOBAL` drin, beim Beispiel `examples/android/jni_native_add.lyx` korrekt
+> als `Java_com_example_MyClass_*` gemangelt (nachgemessen mit dem NDK-eigenen
+> `llvm-readelf`). Ich bin darauf selbst hereingefallen und hatte dafür ein Issue
+> angelegt, das sich als gegenstandslos erwies (#3114, geschlossen). Was bleibt,
+> ist eng: die **unquotierte** Schreibweise `@jni(class=com.example.X, method=y)`
+> wird kommentarlos angenommen und verwirft das Mangling
+> ([#3116](https://github.com/SEOLizer/LyX-Compiler/issues/3116)).
+
+#### WP-AND-09: PLT-Infrastruktur für externes Library-Linking → [#3110](https://github.com/SEOLizer/LyX-Compiler/issues/3110)
 
 **Aufwand:** 8–15h. **Blockiert:** alle libandroid/libGLESv2/libEGL/liblog-Calls.
 
@@ -93,74 +115,90 @@ Branch:            feat/android-backend           (22 commits, S3==S4)
   ein Symbol als unresolved zu markieren statt es zu lowern
 - `_indirect_call_N` als Fallback bleibt; PLT ist nur die transparente Lösung
 
-Mit PLT würden die TODO-Function-Wrapper in `std/android/asset.lyx`,
-`std/android/sensor.lyx`, `std/android/input.lyx` und
-`std/android/native_window.lyx` aktiviert werden — alle Konstanten + Struct-
-Layouts dafür sind schon da.
+Mit PLT würden die auskommentierten Function-Wrapper in den Android-Units
+aktiviert — alle Konstanten und Struct-Layouts dafür sind schon da. Gezählt am
+2026-12-13 sind das **101 Signaturen in 8 Units**, die heute **null Funktionen**
+exportieren:
 
-#### WP-AND-10: String-Literals landen tatsächlich in der `.so`
+| Unit | auskommentierte Signaturen |
+|---|---|
+| `std/android/gles2.lyx` | 23 |
+| `std/android/input.lyx` | 18 |
+| `std/android/sensor.lyx` | 17 |
+| `std/android/asset.lyx` | 12 |
+| `std/android/native_window.lyx` | 11 |
+| `std/android/looper.lyx` | 9 |
+| `std/android/app_glue.lyx` | 6 |
+| `std/android/native_activity.lyx` | 5 |
 
-**Aufwand:** 2–3h. **Blockiert:** `LogI("tag", "msg")`, `PrintStrLn("…")`,
-jeden String-Output.
+Zum Vergleich die Units, die tragen: `jni` 18 Funktionen, `log` 7,
+`manifest_gen` 2, `random` 2, dazu `zip_writer` und `apk_builder` mit 4 bzw. 7
+**Klassenmethoden** (in `pub type … = class`, deshalb bei einem `grep '^pub fn'`
+unsichtbar).
 
-`PrintStrLn("Hello from Lyx")` produziert aktuell keine `Hello`-Bytes in der
-`.so` (im IR-Modus). `NK_LIT_STR` emittiert zwar `IRO_CONST_STR` mit strOff
-ins IR-String-Buffer, aber `emit_arm64` materialisiert daraus keine `.rodata`-
-Section, und kein Codepfad gibt dem `IRO_CONST_STR` einen runtime-erreichbaren
-Pointer.
+Reihenfolge für den Nachweis: erst PLT, dann **eine** Unit freischalten —
+`asset` bietet sich an (12 Signaturen, kein Grafikstack, mit `adb` prüfbar) —,
+danach die übrigen entlang ihrer Abhängigkeit
+(`looper` → `input` → `native_window` → `native_activity` → `app_glue` → `gles2`).
 
-- `writeELFSharedLib` schreibt eine `.rodata`-Section mit allen IR-strings
-- `emit_arm64.emitConstStr` (neu) emittiert Literal-Pool-Sequenz analog zu
-  `_emitLoadGlobalPIC`, slot = strOff + .rodata base, mit R_AARCH64_RELATIVE
-- Wahrscheinlich auch Codegen-Eingriff: aktuell scheint NK_LIT_STR-Lowering
-  unvollständig (nodeIVal(expr) für `strOff` ist möglicherweise nicht gesetzt
-  weil Parser/Sema-Pipeline String-Pool-Konstruktion nicht vollständig macht)
+#### ~~WP-AND-10: String-Literals landen tatsächlich in der `.so`~~ → erledigt, Rest umgewidmet
+
+**Nachgemessen 2026-12-13 (lyxc 1.3.2D): die Bytes sind drin und funktionieren.**
+`PrintLn("HalloVonLyx"c)` für `--target=android-arm64 --shared` legt das Literal
+bei Offset 4124 ab, und ein arm64-Erzeugnis gibt es korrekt aus:
+
+```
+$ lyxc --std-path=. --target=linux-arm64 s1.lyx -o s1_arm && qemu-aarch64 ./s1_arm
+HalloVonLyx
+```
+
+Der im alten Text vorgeschlagene Weg (`.rodata` + `R_AARCH64_RELATIVE`) ist dafür
+**nicht nötig**: die `.so` enthält gar keine Relozierung (`readelf -r`), die
+Adressierung ist also PC-relativ und damit schon positionsunabhängig.
+
+Was offen bleibt, ist kein Funktionsmangel, sondern Hygiene — **eigene
+`.rodata`-Section** ([#3113](https://github.com/SEOLizer/LyX-Compiler/issues/3113)):
+Literale liegen heute in `.text` (0x1000–0x2110), also in einer ausführbaren
+Section; das widerspricht W^X, macht Disassemblate an diesen Stellen unlesbar und
+verhindert Deduplizierung gleicher Literale.
 
 #### WP-AND-11: NDK/Emulator End-to-End-Test
 
-**Aufwand:** 1–2h (Setup) + Iteration. **Out-of-scope** für reine Compiler-Arbeit
-ohne installierte Tooling — der Test-Loop selbst braucht Android-SDK/NDK auf
-dem Build-Host.
+**Aufwand:** 1–2h + Iteration. **Der Vorbehalt „Tooling nicht lokal" ist
+hinfällig** — nachgesehen am 2026-12-13
+([#3115](https://github.com/SEOLizer/LyX-Compiler/issues/3115)):
 
-- Android-NDK r25+ Toolchain installieren
-- `lyxc --target=android-arm64 --shared` Output via
-  `aarch64-linux-android-readelf` validieren (nicht nur system readelf)
-- Emulator (`emulator -avd Pixel_API_34`) starten
-- Minimal-Kotlin-App mit JNI-Bindings bauen, `.so` einbetten via APK-Build
-- `adb install` + Logcat-Inspektion
-- Bestätigt: `Java_com_example_MyClass_nativeAdd(3, 4) == 7`
+```
+~/Android/Sdk/ndk/30.0.16248370     NDK r30 (llvm-readelf unter toolchains/llvm/prebuilt/linux-x86_64/bin/)
+~/Android/Sdk/platform-tools/adb    adb 1.0.31
+~/Android/Sdk/emulator              AVD: nexus_api36
+/usr/bin/qemu-aarch64               arm64-Binaries ohne Gerät startbar
+```
+
+Was fehlt, ist der Testaufbau, nicht die Werkzeuge. Sinnvoll in drei Stufen, die
+ersten beiden sofort lieferbar und unabhängig voneinander:
+
+1. **qemu-Stufe** — statisches arm64-Erzeugnis bauen, laufen lassen, Ausgabe
+   vergleichen. Gehört als Datei nach `tests/`, damit es bei jedem Lauf mitgeht.
+   (Hier bereits manuell durchgeführt, siehe WP-AND-10.)
+2. **readelf-Stufe** — `.so` mit dem **NDK-eigenen** `llvm-readelf` gegen eine
+   Erwartungsliste prüfen (Sections, `DT_NEEDED`, `.dynsym`). Fällt heute an
+   genau einer Stelle durch, nämlich `DT_NEEDED` → damit ist sie zugleich der
+   Fortschrittsanzeiger für WP-AND-09.
+3. **Emulator-Stufe** — Minimal-App, `.so` einbetten, `adb install`, Logcat,
+   Nachweis `Java_com_example_MyClass_nativeAdd(3, 4) == 7`. Hängt an
+   WP-AND-09, sonst an nichts: der Symbol-Export funktioniert (siehe unten).
 
 ### 🟡 Substantielle TODOs (jeder isoliert lieferbar)
 
-#### WP-AND-12: `&x` Address-Of in `NK_UNOP`
+#### ~~WP-AND-12 bis WP-AND-15~~ → alle vier erledigt (nachgemessen 2026-12-13, lyxc 1.3.2D)
 
-**Aufwand:** 1–2h. Aktuell `&x` fällt durch zum `loaded value`-Stub.
-Braucht `IRO_LOAD_LOCAL_ADDR`-Pfad in `ir_lower` + entsprechende
-`emit_arm64`-Dispatch.
-
-#### WP-AND-13: Non-literal Initializer für globale Variablen
-
-**Aufwand:** 1–2h. `var x: int64 := compute()` defaultet aktuell auf 0,
-weil die Pre-Pass-Init-Extraktion nur `NK_LIT_INT` erkennt. Optionen:
-- Constructor-Code im `_init`-Block bei Loader-Time (braucht `DT_INIT`)
-- Compile-Time-Constant-Evaluation für mehr Ausdrücke (Addition zweier Literals etc.)
-
-#### WP-AND-14: `sys_getrandom` nativer Syscall
-
-**Aufwand:** 1h. Aktuell macht `std/android/random.AndroidRandomBytes`
-`/dev/urandom`-Fallback. Mit `sys_getrandom` (ARM64: 278, x86_64: 318)
-als Builtin spart das einen FD-Roundtrip.
-
-- `sys_getrandom` als Builtin-Name in `codegen_x86.lyx` und
-  `src/backend/arm64/emit_arm64.lyx` erkennen, entsprechender Syscall emittieren
-- Sema registriert den Namen
-- `random.lyx` AndroidRandomBytes ruft `sys_getrandom` mit Fallback-Pfad
-
-#### WP-AND-15: Section-Headers in `.so`
-
-**Aufwand:** 2h. `readelf --debug-dump=frames` braucht Section-Headers um
-`.eh_frame` zu finden. Aktuell `.so` hat `e_shnum=0`. Mit Section-Headers
-funktionieren Standard-Debug-Tools direkt (GNU `addr2line`, `objdump -W`).
+| WP | Alte Beschreibung | Messung |
+|---|---|---|
+| **WP-AND-12** | `&x` fällt durch zum `loaded value`-Stub | Die Adresse eines Locals schreibt man in Lyx als `@x`. `var p: int64 := @x; return peek64(p);` übersetzt für `--target=android-arm64` und liefert unter `qemu-aarch64` den erwarteten Wert (rc 7 bei `x := 7`). Vgl. #2116, geschlossen |
+| **WP-AND-13** | `var x: int64 := compute()` defaultet auf 0 | Ein globaler Initialisierer aus einem Funktionsaufruf trägt: `var g: int64 := rechne();` mit `rechne()` = `6 * 7` gibt `42` aus |
+| **WP-AND-14** | `sys_getrandom` fehlt als Builtin | Der Name ist registriert und übersetzt für x86-64 **und** `android-arm64`. Ob `random.lyx` ihn schon statt des `/dev/urandom`-Umwegs nutzt, ist damit noch nicht gesagt — das wäre der verbliebene Rest, falls jemand den FD-Roundtrip sparen will |
+| **WP-AND-15** | `.so` hat `e_shnum=0` | `readelf -h` meldet **13 Section-Header** (`Number of section headers: 13`), darunter `.text`, `.dynsym`, `.dynstr`, `.hash`, `.rela.dyn`, `.eh_frame_hdr`, `.eh_frame`, `.dynamic`, `.got`, `.data`. Vgl. #2117, geschlossen |
 
 #### WP-AND-16: Pure-Lyx AXML-Encoder
 
@@ -199,6 +237,10 @@ String-Pool, Type-IDs, Method-IDs, Class-Defs. Modul `std/android/dex_gen.lyx`.
 - `std/android/binder.lyx` Modul; zusätzliche `BINDER_*` Konstanten in
   `std/android/ioctl.lyx` schon vorbereitet
 
+> **Stand 2026-12-13:** WP-AND-16 bis WP-AND-20 sind unverändert offen —
+> `std/android/{axml_encoder,dex_gen,adb,binder}.lyx` existieren nicht, und
+> `lyxc --help` kennt kein `--install`. WP-AND-21 hängt weiterhin an WP-AND-09.
+
 #### WP-AND-21: Vulkan-Bindings
 
 **Aufwand:** 5h. Hunderte Konstanten + Struct-Layouts.
@@ -221,14 +263,18 @@ Wartet auf WP-AND-09 (PLT) damit `libvulkan.so` callbar wird.
 Für native Tests auf dem Entwicklungsrechner (nicht auf Gerät):
 
 ```bash
-# Android NDK r25+
-export ANDROID_NDK=~/Android/Sdk/ndk/25.2.9519653
+# Android NDK — auf diesem Rechner installiert ist r30 (Stand 2026-12-13)
+export ANDROID_NDK=~/Android/Sdk/ndk/30.0.16248370
 export TOOLCHAIN=$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64
 
 # Lyx kompiliert für Android ARM64
 ./lyxc hello.lyx --target=android-arm64 --shared --android-api=26 -o libhello.so
 
-# Prüfen mit NDK-readelf (bisher unsererseits noch nicht getestet)
+# arm64-Erzeugnis ohne Gerät laufen lassen — schnellster Prüfweg
+./lyxc hello.lyx --target=linux-arm64 -o hello_arm && qemu-aarch64 ./hello_arm
+
+# Prüfen mit NDK-readelf (2026-12-13 benutzt: bestätigt dieselben Befunde wie
+# das System-readelf, taugt also als Gegenprobe)
 $TOOLCHAIN/bin/llvm-readelf -d libhello.so
 $TOOLCHAIN/bin/llvm-readelf -r --use-dynamic libhello.so
 $TOOLCHAIN/bin/llvm-readelf -W --syms libhello.so
@@ -265,11 +311,26 @@ adb install -r myapp.apk
 - `src/lyxc.lyx` — zentraler ELF-Header-Writer + `writeELFSharedLib`
 - `src/backend/arm64/emit_arm64.lyx` — ARM64-Codegen mit Bionic-ABI-Audit-Kommentaren
 - `src/ir_lower.lyx` — IR-Pipeline (NK_IDENT/BINOP/UNOP/VAR_DECL/CALL/LOAD_GLOBAL nach den Upstream-Fixes funktional)
-- `std/android/` — 16 Lyx-Module: JNI-Typen, Logger, Asset/Sensor/Input/Window-Konstanten, NativeActivity-Scaffolding, Looper, GLES2, Manifest-Generator, ZIP/APK-Writer
+- `std/android/` — 16 Lyx-Module: JNI-Typen, Logger, Asset/Sensor/Input/Window-Konstanten, NativeActivity-Scaffolding, Looper, GLES2, Manifest-Generator, ZIP/APK-Writer.
+  **Achtung beim Lesen:** acht davon tragen heute nur Konstanten und Struct-Layouts
+  und exportieren keine Funktion (siehe Tabelle unter WP-AND-09); `zip_writer` und
+  `apk_builder` dagegen arbeiten, ihre API steckt in Klassenmethoden
+- `examples/android/jni_native_add.lyx` — **die Vorlage für `@jni`**, inklusive der
+  quotierten Schreibweise; wer Symbol-Export sucht, fängt hier an, nicht bei `pub fn`
 - `std/net/internal/syscalls_android.lyx` — Android-Netzwerk-Syscall-Wrapper + Restriction-Stubs
 - `examples/android/` — `jni_native_add.lyx`, `jni_callback_inline.lyx`,
   `jni_callback_local.lyx`, `manifest_demo.lyx`, `build_apk_demo.lyx`
 
+> **Nachtrag 2026-12-13 (lyxc 1.3.2D).** Abschnitte 2, 4 und 5 sind gegen den
+> Baum nachgemessen. Ergebnis in Kurzform: von den drei „echten Blockern" blieb
+> einer (WP-AND-09, PLT → #3110); WP-AND-10 ist erledigt und als `.rodata`-Hygiene
+> umgewidmet (#3113); bei WP-AND-11 sind die Werkzeuge längst da, es fehlt der
+> Testaufbau (#3115); WP-AND-12 bis WP-AND-15 waren bereits erledigt und standen
+> nur noch als offen in der Liste. Neu dazugekommen ist eine kleine Sache am
+> `@jni`-Attribut (#3116). Wer die Datei das nächste Mal anfasst: die Statuszeilen
+> sind Behauptungen, bis sie jemand misst — die vier Messbefehle stehen in
+> Abschnitt 5.
+>
 > **Hinweis:** Seit Singularität (2026-03-30) ist der FPC-Bootstrap
 > (`compiler/`, `bootstrap/`) Geschichte. Sämtlicher Compilercode liegt in
 > `src/` als Lyx-Quellen; gebaut wird durch `src/lyxc_bootstrap` (das
