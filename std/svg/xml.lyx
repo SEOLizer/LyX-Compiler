@@ -93,6 +93,13 @@ pub con SVG_ANIM_REPEAT: int64 := 3212;  // int64: animation repeat count (0=ind
 // Definition blieb leer und die Form erschien sichtbar im Bild. Symbole,
 // Clip-Pfade und Marker waren damit ueberhaupt nicht befuellbar.
 pub con SVG_DEFS_MODE:   int64 := 3220;  // int64: 1 = Ausgabe geht in <defs>
+// #3062: Schachteltiefe INNERHALB von <defs>. Die Einrueckung wurde dort bis
+// 1.3.2E gar nicht gezaehlt -- _defsIndent schrieb vier Leerzeichen fest, und
+// die Formfunktionen im defs-Modus liefen ueber _svgIndent, das SVG_DEPTH
+// liest (im Rumpf 1, also zwei Leerzeichen). Kinder eines <symbol> oder
+// <clipPath> standen deshalb ZWEI Ebenen zu weit links, naemlich links von
+// ihrem eigenen Elterntag.
+pub con SVG_DEFS_DEPTH:  int64 := 3228;  // int64: Schachteltiefe in <defs>
 pub con SVG_DOC_SIZE:    int64 := 4096;
 
 // ============================================================================
@@ -408,9 +415,23 @@ pub fn _svgPf(doc: int64, v: f64): void {
 // Indentation / newline helpers
 // ============================================================================
 
+// #3062: Die eine Stelle, die beantwortet, wie tief eingerueckt wird. Vorher
+// gab es zwei Rechnungen nebeneinander -- SVG_DEPTH hier, vier feste
+// Leerzeichen in _defsIndent -- und die beiden wussten nichts voneinander.
+//
+// Im Rumpf zaehlt SVG_DEPTH (Start 1, also zwei Leerzeichen fuer ein Kind von
+// <svg>). Im defs-Modus liegt die Grundtiefe bei 2, weil <defs> selbst auf
+// Ebene 1 steht; dazu kommt die Schachtelung innerhalb der Definition.
+fn _svgTiefe(doc: int64): int64 {
+  if (peek64(doc + SVG_DEFS_MODE) != 0) {
+    return 2 + peek64(doc + SVG_DEFS_DEPTH);
+  }
+  return peek64(doc + SVG_DEPTH);
+}
+
 pub fn _svgIndent(doc: int64): void {
   if (peek64(doc + SVG_PRETTY) == 0) { return; }
-  var d: int64 := peek64(doc + SVG_DEPTH);
+  var d: int64 := _svgTiefe(doc);
   var i: int64 := 0;
   while (i < d * 2) { _svgWc(doc, 32); i := i + 1; }
 }
@@ -419,8 +440,26 @@ pub fn _svgNL(doc: int64): void {
   if (peek64(doc + SVG_PRETTY) != 0) { _svgWc(doc, 10); }
 }
 
+// #3062: schrieb vier Leerzeichen fest und kannte damit keine Schachtelung.
+// Die Begin/End-Paare rufen sie fuer ihr EIGENES Tag, also vor dem Erhoehen
+// beziehungsweise nach dem Senken von SVG_DEFS_DEPTH; der Wert steht deshalb
+// immer schon richtig.
 pub fn _defsIndent(doc: int64): void {
-  if (peek64(doc + SVG_PRETTY) != 0) { _svgD(doc, "    "); }
+  if (peek64(doc + SVG_PRETTY) == 0) { return; }
+  var d: int64 := 2 + peek64(doc + SVG_DEFS_DEPTH);
+  var i: int64 := 0;
+  while (i < d * 2) { _svgDc(doc, 32); i := i + 1; }
+}
+
+// Schachtelung in <defs> oeffnen und schliessen. Getrennte Funktionen, damit
+// die Begin/End-Paare nicht jeweils selbst rechnen.
+pub fn _defsTiefeAuf(doc: int64): void {
+  poke64(doc + SVG_DEFS_DEPTH, peek64(doc + SVG_DEFS_DEPTH) + 1);
+}
+
+pub fn _defsTiefeAb(doc: int64): void {
+  var d: int64 := peek64(doc + SVG_DEFS_DEPTH);
+  if (d > 0) { poke64(doc + SVG_DEFS_DEPTH, d - 1); }
 }
 
 pub fn _defsNL(doc: int64): void {
@@ -430,6 +469,19 @@ pub fn _defsNL(doc: int64): void {
 // ============================================================================
 // Inline string helpers
 // ============================================================================
+
+// #3062: Einen Inline-String an Ort und Stelle kleinschreiben. Nur fuer die
+// Hex-Farben gedacht; der Aufrufer entscheidet vorher, ob der Inhalt dafuer in
+// Frage kommt (siehe _svgIstHexFarbe in std.svg.style).
+pub fn _svgInlineKlein(doc: int64, offset: int64): void {
+  var i: int64 := 0;
+  while (true) {
+    var c: int64 := peek8(doc + offset + i);
+    if (c == 0) { break; }
+    if (c >= 65 && c <= 90) { poke8(doc + offset + i, c + 32); }
+    i += 1;
+  }
+}
 
 pub fn _svgSetInline(doc: int64, offset: int64, s: pchar): void {
   var i: int64 := 0;
@@ -461,12 +513,35 @@ pub fn _svgCopyInline(out: int64, pos: int64, doc: int64, offset: int64): int64 
 }
 
 // Append s to inline transform buffer (SVG_TRANSFORM, 512 bytes)
+//
+// #3062: Das Attribut endete mit einem ueberzaehligen Leerzeichen
+// (`transform="translate(100 50) rotate(45) scale(2 2) "`), weil jeder der
+// sieben Aufrufer sein Trennzeichen HINTER seinen Teil haengte -- beim letzten
+// bleibt es stehen. Die Trennung passiert jetzt HIER, an der einen Senke, und
+// zwar VOR dem neuen Teil statt dahinter; nachlaufende Leerzeichen des
+// Uebergebenen werden dabei verworfen. Dieselbe Bauweise wie bei _svgWc
+// (#1685): eine Stelle, der alle Aufrufer von selbst folgen.
 pub fn _svgTransformAppend(doc: int64, s: pchar): void {
-  var len: int64 := _svgInlineLen(doc, SVG_TRANSFORM);
-  var i: int64 := 0;
+  // Nutzlaenge des neuen Teils ohne nachlaufende Leerzeichen.
+  var ende: int64 := 0;
+  var j: int64 := 0;
   while (true) {
+    var cj: int64 := StrCharAt(s, j);
+    if (cj == 0) { break; }
+    if (cj != 32) { ende := j + 1; }
+    j += 1;
+  }
+  if (ende == 0) { return; }          // nur Leerraum: nichts anzuhaengen
+
+  var len: int64 := _svgInlineLen(doc, SVG_TRANSFORM);
+  // Trennzeichen nur ZWISCHEN zwei Teilen.
+  if (len > 0 && len < 510) {
+    poke8(doc + SVG_TRANSFORM + len, 32);
+    len := len + 1;
+  }
+  var i: int64 := 0;
+  while (i < ende) {
     var c: int64 := StrCharAt(s, i);
-    if (c == 0) { break; }
     if (len < 510) { poke8(doc + SVG_TRANSFORM + len, c); len := len + 1; }
     i += 1;
   }

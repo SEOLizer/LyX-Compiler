@@ -12,6 +12,12 @@
 #         +pi statt -pi. Still, denn das Ergebnis ist eine plausible Zahl.
 #   #1591 std.svg schrieb ausschliesslich Nullen — svgF64x100 erwartete von
 #         `as int64` ein Bitmuster, bekommt aber den umgewandelten Wert.
+#         Die Erwartung nennt seit #3062 `fill="#ff0000"` KLEIN: eine
+#         durchgereichte Hex-Farbe wird dort auf Kleinschreibung vereinheitlicht,
+#         weil in einer Datei sonst beide Formen nebeneinanderstanden (der selbst
+#         formatierende Weg schreibt seit jeher klein). Gemessen wird hier
+#         weiterhin, dass MASSE UND KOORDINATEN im Erzeugnis stehen statt
+#         Nullen — die Schreibweise der Farbe ist Beiwerk dieses Snapshots.
 #   #1547 Bignum: der Bericht sagt "existiert nirgends". Nachgemessen.
 #
 # GEMESSEN WIRD GEGEN PYTHON, nicht gegen die eigene Bibliothek: bei den
@@ -118,7 +124,7 @@ fn main(): int64 {
   return 0;
 }' '<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="800" height="600">
-  <circle cx="200" cy="150.5" r="50" fill="#FF0000"/>
+  <circle cx="200" cy="150.5" r="50" fill="#ff0000"/>
   <rect x="10.25" y="20" width="30" height="40"/>
 </svg>'
 
