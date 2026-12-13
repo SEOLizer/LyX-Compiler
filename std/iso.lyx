@@ -35,6 +35,11 @@ import std.fs;
 
 pub con ISO_SECTOR:          int64 := 2048;
 pub con ISO_MAX_ENTRIES:     int64 := 4096;
+// #2992: Die Zahl gilt INKLUSIVE Wurzelverzeichnis und fuer beide Seiten --
+// den BFS-Lauf des Readers und die Verzeichnistabelle des Writers. Anlegbar
+// sind also 255 Unterverzeichnisse; der erste Fehlschlag (ISO_ERR_FULL) trat
+// gemessen bei Verzeichnis 255 auf, und das ist richtig so, nicht um eins
+// daneben: Index 0 ist die Wurzel, die ohne Zutun des Aufrufers entsteht.
 pub con ISO_MAX_DIRS:        int64 := 256;
 pub con ISO_MAX_PATH:        int64 := 512;
 
@@ -49,6 +54,10 @@ pub con ISO_ERR_NAMETOOLONG: int64 := 5;
 // aus "unterordner/a.txt" wurde "UNTERORDNER_A.TXT" im Wurzelverzeichnis,
 // ohne Hinweis. Wer eine Verzeichnisstruktur anlegen wollte, bekam
 // umbenannte Dateien.
+// Seit #1413 legt der Writer Verzeichnisse an, der Fall gibt es also nicht
+// mehr. Die Nummer bleibt vergeben und wird NICHT neu belegt, damit ein
+// alter Vergleich auf 6 nicht stillschweigend eine andere Bedeutung bekommt;
+// zurueckgegeben wird sie nirgends (#2992).
 pub con ISO_ERR_NODIRS:      int64 := 6;
 // #1413: Die Hierarchie ist nach ECMA-119 6.8.2.1 auf acht Ebenen begrenzt.
 // Das ist etwas anderes als "voll" und bekommt deshalb eine eigene Nummer —
@@ -278,22 +287,52 @@ fn isoScanDir(ctx: int64, dirLBA: int64, dirLen: int64, dirPath: int64): void {
 // ISO 9660 Reader
 // ============================================================================
 
-pub fn IsoOpen(path: pchar): int64 {
+// Schreibt den Grund, wenn der Aufrufer eine Stelle dafuer angegeben hat.
+fn isoSetErr(errOut: int64, code: int64): void {
+    if (errOut != 0) { poke64(errOut, code); }
+}
+
+// #2992: IsoOpen meldete jeden Fehlschlag mit 0 -- "Datei fehlt", "kein
+// ISO 9660" und "Image abgeschnitten" waren nicht zu unterscheiden, und
+// ISO_ERR_NOTISO wie ISO_ERR_CORRUPT wurden nirgends zurueckgegeben. Der
+// Rueckgabewert ist ein Handle und hat keinen Platz fuer einen Grund, deshalb
+// die Variante mit Ausgabestelle. Kein Fehlerspeicher an der Unit: der waere
+// bei nebenlaeufigen Oeffnungen nicht zuzuordnen.
+//
+// errOut darf 0 sein -- dann wird nichts geschrieben; genau so ruft IsoOpen.
+pub fn IsoOpenEx(path: pchar, errOut: int64): int64 {
     var fsize: int64 := FileSize(path);
-    if (fsize < (17 * ISO_SECTOR)) { return 0; }
+    // Keine lesbare Datei (fehlt, Verzeichnis, keine Rechte): FileSize meldet
+    // einen negativen Wert oder 0. Ein zu kurzes, aber vorhandenes Image ist
+    // etwas anderes -- das ist CORRUPT, nicht IO.
+    if (fsize <= 0) { isoSetErr(errOut, ISO_ERR_IO); return 0; }
+    // Unter 17 Sektoren kann der Primary Volume Descriptor (Sektor 16) gar
+    // nicht vorhanden sein. Ob die Datei nie ein Abbild war oder ein
+    // abgeschnittenes ist, laesst sich an dieser Stelle NICHT entscheiden --
+    // beides heisst "nicht mein Format". CORRUPT ist dem Fall vorbehalten, in
+    // dem der Deskriptor steht und erst der Verzeichnisbaum nicht aufgeht.
+    if (fsize < (17 * ISO_SECTOR)) { isoSetErr(errOut, ISO_ERR_NOTISO); return 0; }
     var raw: int64 := alloc(fsize + 1);
     var n:   int64 := ReadFile(path, raw as pchar, fsize);   // #1264: Puffer als Zeiger
-    if (n < (17 * ISO_SECTOR)) { free(raw, fsize + 1); return 0; }
+    if (n < 0) { free(raw, fsize + 1); isoSetErr(errOut, ISO_ERR_IO); return 0; }
+    if (n < (17 * ISO_SECTOR)) {
+        // FileSize meldete genug, gelesen wurde weniger: das ist ein Lesefehler
+        // und keine Formatfrage.
+        free(raw, fsize + 1); isoSetErr(errOut, ISO_ERR_IO); return 0;
+    }
     poke8(raw + n, 0);
 
     var pvd: int64 := raw + 16 * ISO_SECTOR;
-    if (peek8(pvd) != 1) { free(raw, fsize + 1); return 0; }
+    // Deskriptortyp 1 = Primary Volume Descriptor. Steht dort etwas anderes,
+    // ist es kein ISO-9660-Abbild (oder eines, dessen Deskriptorfolge kaputt
+    // ist) -- in beiden Faellen die Aussage "nicht mein Format".
+    if (peek8(pvd) != 1) { free(raw, fsize + 1); isoSetErr(errOut, ISO_ERR_NOTISO); return 0; }
     if ((peek8(pvd + 1) != 0x43) |
         (peek8(pvd + 2) != 0x44) |
         (peek8(pvd + 3) != 0x30) |
         (peek8(pvd + 4) != 0x30) |
         (peek8(pvd + 5) != 0x31)) {
-        free(raw, fsize + 1); return 0;
+        free(raw, fsize + 1); isoSetErr(errOut, ISO_ERR_NOTISO); return 0;
     }
 
     var handle:  int64 := alloc(40);
@@ -306,6 +345,20 @@ pub fn IsoOpen(path: pchar): int64 {
     var rootRec:    int64 := pvd + 156;
     var rootLBA:    int64 := isoReadU32LE(rootRec, 2);
     var rootDirLen: int64 := isoReadU32LE(rootRec, 10);
+
+    // #2992: Hier faellt die echte Beschaedigung auf -- der Deskriptor steht,
+    // aber sein Wurzelverzeichnis liegt ganz oder teilweise ausserhalb der
+    // Datei. Bis 1.3.2A lief der BFS-Lauf trotzdem an und las ueber das Ende
+    // des Puffers hinaus, was im guenstigen Fall ein leeres Verzeichnis ergab
+    // und im ungueenstigen den Prozess beendete.
+    if (rootDirLen <= 0) {
+        free(entries, ISO_MAX_ENTRIES * 40); free(handle, 40);
+        free(raw, fsize + 1); isoSetErr(errOut, ISO_ERR_CORRUPT); return 0;
+    }
+    if ((rootLBA * ISO_SECTOR + rootDirLen) > n) {
+        free(entries, ISO_MAX_ENTRIES * 40); free(handle, 40);
+        free(raw, fsize + 1); isoSetErr(errOut, ISO_ERR_CORRUPT); return 0;
+    }
 
     var queue:    int64 := alloc(ISO_MAX_DIRS * 24);
     var rootPath: int64 := alloc(1);
@@ -362,7 +415,14 @@ pub fn IsoOpen(path: pchar): int64 {
     free(queue, ISO_MAX_DIRS * 24);
 
     poke64(handle + 24, finalCount);
+    isoSetErr(errOut, ISO_ERR_OK);
     return handle;
+}
+
+// Duenner Mantel ueber IsoOpenEx. Wer den Grund nicht braucht, ruft weiter so
+// wie bisher -- Verhalten und Rueckgabe sind unveraendert (0 = Fehlschlag).
+pub fn IsoOpen(path: pchar): int64 {
+    return IsoOpenEx(path, 0);
 }
 
 pub fn IsoClose(handle: int64): void {
