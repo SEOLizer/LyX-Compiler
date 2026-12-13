@@ -49,10 +49,14 @@ UNITS=(std/process_ext.lyx std/fs_ext.lyx std/inotify.lyx std/ipc_sysv.lyx
 # ── 1. Die 14 Units uebersetzen fuer BEIDE Ziele ───────────────────────────
 rotLyxos=""; rotLinux=""
 for u in "${UNITS[@]}"; do
+  # #3058: --compile-unit verlangt -o. Ohne Ziel schrieb es die Unit frueher
+  # unter dem Programmnamen a.out ins Arbeitsverzeichnis; seit 1.3.2E meldet
+  # der Aufruf das. Das Ziel ist hier nebensaechlich -- gemessen wird, DASS
+  # die Unit uebersetzt --, es muss nur genannt sein.
   (cd "$ROOT" && "$LYXC" --std-path="$ROOT" --target=lyxos \
-      --compile-unit "$u" >"$TMP/u.log" 2>&1) || rotLyxos="$rotLyxos $u"
+      --compile-unit "$u" -o "$TMP/u.lyu" >"$TMP/u.log" 2>&1) || rotLyxos="$rotLyxos $u"
   (cd "$ROOT" && "$LYXC" --std-path="$ROOT" \
-      --compile-unit "$u" >"$TMP/l.log" 2>&1) || rotLinux="$rotLinux $u"
+      --compile-unit "$u" -o "$TMP/l.lyu" >"$TMP/l.log" 2>&1) || rotLinux="$rotLinux $u"
 done
 [ -z "$rotLyxos" ] && ok "alle ${#UNITS[@]} Units vorkompilieren fuer --target=lyxos" \
                    || no "lyxos-Vorkompilierung" "rot:$rotLyxos"
