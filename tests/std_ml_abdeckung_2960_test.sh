@@ -258,13 +258,14 @@ pruef log1   "0.000000"    "std.ml ln(1) = 0"
 pruef loge   "1.000000"    "std.ml ln(e) = 1"
 pruef log10  "2.302585"    "std.ml ln(10) = 2,302585"
 # #3067: Seit std.ml die Kopien aus std.math nicht mehr mitbringt, gilt das
-# Verhalten von std.math -- und das ist ein eigener Mangel: -1 liegt im
-# Wertebereich (ln 0,3679 = -1), ist also vom Ergebnis nicht unterscheidbar.
-# Als #3069 gefuehrt. Hier steht der GEMESSENE Stand, damit die Aenderung
-# sichtbar wird, wenn #3069 zugeht; die Zeile darunter zeigt, warum er
-# untauglich ist.
-pruef log0     "-1.000000" "std.ml ln(0) liefert heute -1 (std.math-Sentinel, #3069)"
-pruef log0368  "-1.000000" "std.ml ln(0,36787944) liefert denselben Wert -- genau deshalb ist der Sentinel aus #3069 nicht unterscheidbar"
+# Verhalten von std.math. Bis 1.3.2A war das ein eigener Mangel -- ln(0) kam als
+# -1 heraus, und -1 liegt im Wertebereich (ln 0,3679 = -1), war also vom
+# Ergebnis nicht unterscheidbar. Mit #3069 ist der Sentinel weg: ln(0) ist
+# -unendlich. Die zweite Zeile bleibt stehen und misst weiter -1 -- sie ist
+# jetzt der Gegenbeleg, dass nur die MELDUNG umgestellt wurde und nicht die
+# Rechnung.
+pruef log0     "-inf"      "std.ml ln(0) = -inf (#3069: vorher der nicht unterscheidbare Sentinel -1)"
+pruef log0368  "-1.000000" "std.ml ln(0,36787944) = -1 -- derselbe Wert wie der alte Sentinel, jetzt nur noch als Ergebnis"
 pruef sqrt9  "3.000000"    "std.ml sqrt(9) = 3"
 pruef sqrt2  "1.414214"    "std.ml sqrt(2) = 1,414214"
 pruef sqrtm1 "nan"         "std.ml sqrt(-1) = NaN (std.math, seit #3067) -- unterscheidbar, anders als der Log-Sentinel aus #3069"

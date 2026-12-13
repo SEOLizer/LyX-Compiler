@@ -214,11 +214,21 @@ cat > "$TMP/run.lyx" <<'EOF'
 import std.io;
 import std.alloc;
 import std.thread;
-fn nix(a: int64): int64 { return a; }
+// Der Faden wartet, bis der Hauptfaden ihn freigibt. Ohne diese Schranke war
+// die Messung "laeuft vor dem Join" zeitabhaengig: unter Last war der Faden
+// fertig, bevor der Hauptfaden ThreadIsRunning erreichte, und der Test wurde
+// sporadisch rot, ohne dass am Pruefling etwas falsch war.
+fn wartet(tor: int64): int64 {
+  while (peek64(tor) == 0) { cpu_pause(); }
+  return 0;
+}
 fn main(): int64 {
-  var t: Thread := ThreadCreate(nix as int64, 0);
+  var tor: int64 := alloc(8);
+  poke64(tor, 0);
+  var t: Thread := ThreadCreate(wartet as int64, tor);
   if (t.handle == 0) { PrintLn("keinThread"); return 1; }
   PrintLn("vorJoin=" + IntToStr(ThreadIsRunning(t)));
+  poke64(tor, 1);                  // Faden darf jetzt enden
   ThreadJoin(t);
   PrintLn("nachJoin=" + IntToStr(ThreadIsRunning(t)));
   var m: Mutex := MutexNew();
@@ -226,8 +236,11 @@ fn main(): int64 {
   if (m.ptr == t.handle) { gleich := 1; }
   MutexLock(m);
   PrintLn("gleicheAdresse=" + IntToStr(gleich) + " nachMutexLock=" + IntToStr(ThreadIsRunning(t)));
-  var t2: Thread := ThreadCreate(nix as int64, 0);
+  var tor2: int64 := alloc(8);
+  poke64(tor2, 0);
+  var t2: Thread := ThreadCreate(wartet as int64, tor2);
   PrintLn("nachZweitemThread=" + IntToStr(ThreadIsRunning(t)) + " zweiterLaeuftOderNicht=" + IntToStr(ThreadIsRunning(t2)));
+  poke64(tor2, 1);
   ThreadJoin(t2);
   return 0;
 }

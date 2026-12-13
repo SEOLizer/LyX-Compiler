@@ -18,13 +18,43 @@ import std.alloc;
 pub con USB_BUS_PATH_LEN: int64 := 256;   // Max. Pfadlänge für Bus/Device-Pfade
 
 // dirent d_type-Werte (andere als USB_DT_* Descriptor-Typen!)
-con USBD_DIRENT_DIR: int64 := 4;
-con USBD_DIRENT_REG: int64 := 8;
+con USBD_DIRENT_UNBEKANNT: int64 := 0;   // DT_UNKNOWN -- Dateisystem fuellt d_type nicht
+con USBD_DIRENT_CHR: int64 := 2;         // DT_CHR  -- Zeichengeraet: so liegen USB-Geraete vor
+con USBD_DIRENT_DIR: int64 := 4;         // DT_DIR  -- Bus-Verzeichnisse
+con USBD_DIRENT_REG: int64 := 8;         // DT_REG  -- regulaere Datei (hier NICHT zutreffend)
 
 // Ergebnis-Codes von UsbFindDevice / UsbFindDevicePath
 pub con USB_FIND_OK:       int64 := 0;   // Gerät gefunden
 pub con USB_FIND_NOTFOUND: int64 := -1;  // Gerät nicht gefunden
 pub con USB_FIND_NOPERM:   int64 := -2;  // Keine Berechtigung (kein einziges Gerät öffenbar)
+
+// Linux gibt den Fehler des Syscalls als negative errno zurueck; -13 ist
+// EACCES. Gemessen an /dev/bus/usb/001/001 (crw-rw-r--, root:root): O_RDWR
+// liefert -13, O_RDONLY gelingt.
+con USB_EACCES: int64 := 0 - 13;
+
+// ============================================================
+// UsbFindErgebnis — die Entscheidung, welcher Code herauskommt
+//
+// #3064: USB_FIND_NOPERM war deklariert, wurde aber nirgends zurueckgegeben --
+// jeder Fehlschlag endete als NOTFOUND, und ein angeschlossenes Geraet ohne
+// Zugriffsrechte war von einem nicht vorhandenen nicht zu unterscheiden.
+//
+// NOPERM gilt genau dann, wenn JEDE gesehene Geraetedatei an den Rechten
+// gescheitert ist: dann ist die Aussage "nicht gefunden" nicht belegt, weil
+// der Scan in keine einzige Datei hineinsehen konnte. Wurde auch nur eine
+// geoeffnet und ihr Deskriptor gelesen, bleibt es bei NOTFOUND -- dann ist das
+// gesuchte Geraet tatsaechlich nicht dabei.
+//
+// Die Regel steht als eigene Funktion da, damit sie ohne root pruefbar ist:
+// ein Geraet, das nur root lesen darf, laesst sich auf einer Maschine mit
+// `crw-rw-r--` nicht herstellen, die Entscheidung aber schon messen.
+// ============================================================
+pub fn UsbFindErgebnis(gefunden: int64, gesehen: int64, abgewiesen: int64): int64 {
+  if (gefunden == 1) { return USB_FIND_OK; }
+  if (gesehen > 0 && abgewiesen == gesehen) { return USB_FIND_NOPERM; }
+  return USB_FIND_NOTFOUND;
+}
 
 // ============================================================
 // Interner Helfer: Scannt ein Bus-Verzeichnis (z.B. /dev/bus/usb/001/)
@@ -40,9 +70,14 @@ pub con USB_FIND_NOPERM:   int64 := -2;  // Keine Berechtigung (kein einziges Ge
 // Der Aufrufer ist für das Schließen des fd NICHT zuständig —
 // er verbleibt in device.handle.
 // ============================================================
+// #3064: statPtr zaehlt mit, was der Scan gesehen hat -- [0] Zahl der
+// Geraetedateien, [8] davon wegen fehlender Rechte nicht zu oeffnen. Ohne
+// diese beiden Zahlen ist "kein Geraet vorhanden" von "vorhanden, aber kein
+// Zugriff" nicht zu unterscheiden, und bei USB ist die Rechtefrage der
+// haeufigste Grund fuer einen Fehlschlag.
 fn usbScanBusDir(busPath: int64, busNum: int64,
                  vendor: int64, product: int64,
-                 devicePtr: int64): int64 {
+                 devicePtr: int64, statPtr: int64): int64 {
   var dirFd: int64 := usb_open(busPath as pchar, USB_O_RDONLY | UsbODirectoryFlag());
   if (dirFd < 0) { return -1; }
 
@@ -65,14 +100,37 @@ fn usbScanBusDir(busPath: int64, busNum: int64,
       var dtype:   int64 := Dirent64Type(entry);
       var namePtr: int64 := Dirent64Name(entry);
 
-      // Nur reguläre Dateien mit numerischem Namen sind Gerätedateien
-      if (dtype == USBD_DIRENT_REG && UsbIsNumeric(namePtr) == 1) {
+      // #3098: Hier stand `dtype == USBD_DIRENT_REG` ALLEIN. USB-Geraetedateien
+      // sind aber ZEICHENGERAETE (`crw-rw-r-- 189, 0 /dev/bus/usb/001/001`),
+      // nicht regulaere Dateien -- der Filter traf am echten Geraet nie, kein
+      // Geraet wurde je geoeffnet, und UsbFindDevice meldete fuer JEDES Geraet
+      // NOTFOUND.
+      //
+      // Jetzt faellt der Typ als Vorfilter weitgehend aus, und das ist Absicht:
+      //   CHR     das echte Geraet unter /dev/bus/usb,
+      //   UNKNOWN Dateisysteme, die d_type nicht fuellen (duerfen sie),
+      //   REG     nachgebaute Baeume -- usb_wp3_test prueft die Suchlogik mit
+      //           gewoehnlichen Dateien, weil ein Zeichengeraet ohne root nicht
+      //           anzulegen ist (mknod braucht CAP_MKNOD, und ein eigener
+      //           Benutzer-Namensraum steht hier nicht zur Verfuegung).
+      // Entschieden wird ohnehin erst am Inhalt: geoeffnet wird die Datei, und
+      // genommen wird sie nur, wenn 18 Byte Geraetedeskriptor mit passender
+      // VID/PID herauskommen. Ein Typvergleich kann das nicht leisten, er kann
+      // nur -- wie hier geschehen -- den richtigen Fall ausschliessen.
+      if ((dtype == USBD_DIRENT_CHR || dtype == USBD_DIRENT_UNBEKANNT
+           || dtype == USBD_DIRENT_REG)
+          && UsbIsNumeric(namePtr) == 1) {
         UsbBuildPath(busPath, namePtr, emptyStr as int64, devPath, USB_BUS_PATH_LEN);
+
+        poke64(statPtr, peek64(statPtr) + 1);   // Geraetedatei gesehen
 
         // O_RDWR versuchen (für Control-Transfers notwendig), Fallback O_RDONLY
         var devFd: int64 := usb_open(devPath as pchar, USB_O_RDWR);
         if (devFd < 0) {
           devFd := usb_open(devPath as pchar, USB_O_RDONLY);
+        }
+        if (devFd == USB_EACCES) {
+          poke64(statPtr + 8, peek64(statPtr + 8) + 1);   // vorhanden, kein Zugriff
         }
 
         if (devFd >= 0) {
@@ -118,7 +176,8 @@ fn usbScanBusDir(busPath: int64, busNum: int64,
 // product:   gesuchte Product-ID (16 Bit)
 // devicePtr: Zeiger auf eine per UsbAllocDevice() allokierte UsbDevice-Struktur
 //
-// Rückgabe: USB_FIND_OK (0) wenn gefunden, USB_FIND_NOTFOUND (-1) sonst.
+// Rückgabe: USB_FIND_OK (0) wenn gefunden, USB_FIND_NOPERM (-2) wenn jede
+// gesehene Gerätedatei an den Rechten scheiterte, USB_FIND_NOTFOUND (-1) sonst.
 //
 // Alle Geräte ohne Zugriff werden übersprungen — der Scan wird
 // für alle verbleibenden Busse fortgesetzt (kein vorzeitiger Abbruch).
@@ -130,8 +189,11 @@ pub fn UsbFindDevicePath(busRoot: int64, vendor: int64, product: int64,
 
   var entBuf:   int64 := alloc(2048);
   var busPath:  int64 := alloc(USB_BUS_PATH_LEN);
+  var statBuf:  int64 := alloc(16);
   var slashStr: pchar := "/"c;
   var found:    int64 := 0;
+  poke64(statBuf, 0);
+  poke64(statBuf + 8, 0);
 
   while (found == 0) {
     var nRead: int64 := usb_getdents64(rootFd, entBuf, 2048);
@@ -151,7 +213,8 @@ pub fn UsbFindDevicePath(busRoot: int64, vendor: int64, product: int64,
         var busNum: int64 := UsbParseNum(namePtr);
         UsbBuildPath(busRoot, namePtr, slashStr as int64, busPath, USB_BUS_PATH_LEN);
 
-        var fd: int64 := usbScanBusDir(busPath, busNum, vendor, product, devicePtr);
+        var fd: int64 := usbScanBusDir(busPath, busNum, vendor, product,
+                                       devicePtr, statBuf);
         if (fd >= 0) {
           found := 1;
           break;
@@ -163,11 +226,13 @@ pub fn UsbFindDevicePath(busRoot: int64, vendor: int64, product: int64,
   }
 
   usb_close(rootFd);
+  var gesehen:   int64 := peek64(statBuf);
+  var abgewiesen: int64 := peek64(statBuf + 8);
   free(entBuf,  2048);
   free(busPath, USB_BUS_PATH_LEN);
+  free(statBuf, 16);
 
-  if (found == 1) { return USB_FIND_OK; }
-  return USB_FIND_NOTFOUND;
+  return UsbFindErgebnis(found, gesehen, abgewiesen);
 }
 
 // ============================================================
