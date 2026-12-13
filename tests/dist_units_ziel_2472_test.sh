@@ -84,6 +84,38 @@ for b in linux-x86_64 win64 macos-x86_64; do
 done
 pr ok "die x86-64-Ziele stehen auf host"
 
+# 5) Jeder Zielname in Spalte 2 muss ein Ziel sein, das DER COMPILER kennt.
+#    Hier stand fuer windows-arm64 `win_arm64` -- der Baumname aus LyuArchName,
+#    kein --target-Wert. lyxc brach mit "--target: unbekanntes Ziel
+#    'win_arm64'" ab: Compiler FEHLGESCHLAGEN, 0 von 517 Units, 0 von 91
+#    Beispielen. Gemessen wird gegen `lyxc --config`, nicht gegen eine zweite
+#    Liste hier im Test -- sonst waere das wieder eine Aufzaehlung, die mit dem
+#    Compiler auseinanderlaeuft.
+# Der Compiler kommt aus der Umgebung (#1707): ein Lauf mit LYXC=/pfad/neu
+# soll DIESEN Compiler befragen und nicht still ./lyxc aus dem Repo.
+LYXC="${LYXC:-$ROOT/lyxc}"
+. "$ROOT/tests/lib/lyxc_guard.sh"   # #1294: jeder lyxc-Aufruf unter Grenze
+if [ -x "$LYXC" ]; then
+  GUELTIG="$("$LYXC" --config 2>/dev/null | sed -n '/Targets (--target=)/,/Formats (--format=)/p' \
+             | tr ',' '\n' | sed -e 's/^[^:]*://' -e 's/(.*//' -e 's/[^A-Za-z0-9_.-]//g' | grep -v '^$')"
+  if [ -z "$GUELTIG" ]; then
+    pr no "$LYXC --config nennt keine Ziele -- Pruefung nicht durchfuehrbar"
+  else
+    unbekannt=""
+    while IFS= read -r z; do
+      ziel="$(printf '%s' "$z" | awk -F'|' '{print $2}')"
+      grep -qxF "$ziel" <<<"$GUELTIG" || unbekannt="$unbekannt ${z%%|*}(--target=$ziel)"
+    done <<< "$ZEILEN"
+    if [ -z "$unbekannt" ]; then
+      pr ok "jeder Zielname der Tabelle steht in 'lyxc --config'"
+    else
+      pr no "Zielnamen, die lyxc nicht kennt:$unbekannt"
+    fi
+  fi
+else
+  echo "HINWEIS: $LYXC fehlt -- Zielnamen nicht gegen --config geprueft."
+fi
+
 echo "--- $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ] || exit 1
 echo "OK: Unit-Herkunft je Backend, Ausnahmen mit Ursache (#2472)"
