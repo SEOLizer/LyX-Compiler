@@ -113,7 +113,7 @@ $(UNIT_DEPS): tools/unit_deps.sh $(UNITS_SRC) $(DATA_SRC)
 # frischen Checkout raeumt statt an der fehlenden Datei zu scheitern.
 -include $(UNIT_DEPS)
 
-.PHONY: build bootstrap singularity lint test test-messung test-external test-lyxos test-lyx-integration test-known-red snapshot snapshot-update clean package precompile-units install-bin install-data lic_build_flags keygen deb dist dist-win64 dist-linux
+.PHONY: build bootstrap singularity lint test test-messung test-external test-lyxos test-lyx-integration test-known-red snapshot snapshot-update clean package precompile-units install-bin install-data lic_build_flags keygen deb dist dist-win64 dist-linux zip-win64 zip-win-arm64 zip-windows
 
 # ── Compiler bauen ────────────────────────────────────────────────────────────
 
@@ -265,6 +265,23 @@ dist-win64: lyxc
 
 dist-linux: lyxc
 	@bash tools/build_dist.sh linux-x86_64
+
+# Portables ZIP fuer Windows, ohne Installer: der Auslieferbaum plus Starter
+# (lyxc.cmd/lyxc.ps1) und PORTABEL.txt, in EINEM obersten Ordner
+# lyxc-<version>-<backend>. Das Skript prueft anschliessend AM ARCHIV, nicht am
+# Baum daneben: unzip -t, MZ-Signatur der entpackten Binary, Starter mit den
+# Schaltern --target/--format/--std-path, Zahl der .lyu.
+#
+# `zip-win64` baut den Baum mit. Wer ihn schon hat (`make dist-win64`), packt
+# ihn mit ZIP_NUR_PACKEN=1 in Sekunden, statt ihn neu zu uebersetzen.
+zip-win64: lyxc
+	@bash tools/build_zip.sh win64
+
+zip-win-arm64: lyxc
+	@bash tools/build_zip.sh windows-arm64
+
+zip-windows: lyxc
+	@bash tools/build_zip.sh win64 windows-arm64
 
 # Fertiges .deb mit Version und Architektur im Namen. Das Skript füllt den
 # Paketbaum (std, data), räumt verwaiste Dateien weg, stempelt
