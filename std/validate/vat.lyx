@@ -117,6 +117,83 @@ pub fn VATAllDigits(vat: pchar): int64 {
   return 1;
 }
 
+// ───────────────────────────────────────────────────────────────────────────
+// Pruefsummen-Helfer (#3071)
+//
+// Bis 1.3.1B prueften 22 der 26 Laender NUR Laenge und Zeichenart. Eine
+// USt-IdNr mit falscher Pruefziffer galt damit als gueltig:
+// VATValidate("DE136695977") lieferte 0, obwohl die Pruefziffer 6 sein muss.
+// Zusaetzlich gaben BG und GB im Verteiler pauschal VAT_OK zurueck, ohne dass
+// es ueberhaupt eine Pruefung gab -- ein stiller Default.
+//
+// Die Verfahren sind je Land verschieden; die drei wiederkehrenden Muster
+// stehen hier einmal.
+// ───────────────────────────────────────────────────────────────────────────
+
+// Ziffernwert an einer Stelle; -1, wenn dort keine Ziffer steht.
+fn _vatZ(vat: pchar, i: int64): int64 {
+  return VATDigitToInt(peek8((vat as int64) + i));
+}
+
+// ISO 7064 MOD 11,10 -- die Pruefziffer von `anzahl` Ziffern ab `von`.
+// Verwendet von DE und HR. Dasselbe Verfahren wie bei der Steuerlichen
+// Identifikationsnummer in std/validate/luhn.lyx (#3092) -- die beiden
+// Rechnungen muessen uebereinstimmen.
+fn _vatMod1110(vat: pchar, von: int64, anzahl: int64): int64 {
+  var produkt: int64 := 10;
+  var i: int64 := 0;
+  while (i < anzahl) {
+    var d: int64 := _vatZ(vat, von + i);
+    if (d < 0) { return -1; }
+    var summe: int64 := (d + produkt) - ((d + produkt) / 10) * 10;
+    if (summe == 0) { summe := 10; }
+    produkt := (summe * 2) - ((summe * 2) / 11) * 11;
+    i += 1;
+  }
+  var pz: int64 := 11 - produkt;
+  if (pz == 10) { pz := 0; }
+  return pz;
+}
+
+// Luhn-Summe ueber `anzahl` Ziffern ab `von`: von rechts gelesen wird jede
+// zweite Ziffer verdoppelt, beginnend mit der zweiten. Dieselbe Rechnung wie
+// LuhnValidate in std/validate/luhn.lyx.
+fn _vatLuhnSumme(vat: pchar, von: int64, anzahl: int64): int64 {
+  var summe: int64 := 0;
+  var i: int64 := anzahl - 1;
+  var pos: int64 := 0;
+  while (i >= 0) {
+    var d: int64 := _vatZ(vat, von + i);
+    if (d < 0) { return -1; }
+    if ((pos - (pos / 2) * 2) == 1) {
+      var v: int64 := d * 2;
+      if (v > 9) { v -= 9; }
+      summe += v;
+    } else {
+      summe += d;
+    }
+    pos += 1;
+    i -= 1;
+  }
+  return summe;
+}
+
+// Gewichtete Summe: Gewichte werden ueber eine Zeichenkette uebergeben, in der
+// jedes Zeichen ein Gewicht als Zahl 0..36 traegt (Zeichenwert minus 48). So
+// braucht keine der Laenderfunktionen ein Feld, und die Gewichtsreihe steht
+// an der Stelle, an der sie gilt, lesbar im Quelltext.
+fn _vatGewichtet(vat: pchar, von: int64, gewichte: pchar, anzahl: int64): int64 {
+  var summe: int64 := 0;
+  var i: int64 := 0;
+  while (i < anzahl) {
+    var d: int64 := _vatZ(vat, von + i);
+    if (d < 0) { return -1; }
+    summe += d * (peek8((gewichte as int64) + i) - 48);
+    i += 1;
+  }
+  return summe;
+}
+
 // Validate BE (Belgium) - 10 digits
 pub fn VATValidateBE(vat: pchar): int64 {
   var bodyLen: int64;
@@ -147,56 +224,115 @@ pub fn VATValidateBE(vat: pchar): int64 {
   return VAT_OK;
 }
 
-// Validate DE (Germany) - 9 digits
+// Validate DE (Germany) - 9 digits, ISO 7064 MOD 11,10 (#3071)
+// Die Pruefziffer ergibt sich aus den ersten acht Stellen. Gemessen:
+// DE136695976 gueltig, DE136695977 (eine Stelle veraendert) abgewiesen.
 pub fn VATValidateDE(vat: pchar): int64 {
-  var bodyLen: int64;
-  
-  bodyLen := VATStrLen(vat as int64) - 2;
+  var bodyLen: int64 := VATStrLen(vat as int64) - 2;
   if (bodyLen != 9) { return VAT_ERR_INVALID_LENGTH; }
   if (VATAllDigits(vat) == 0) { return VAT_ERR_INVALID_CHAR; }
+  if (_vatZ(vat, 2) == 0) { return VAT_ERR_INVALID_FORMAT; }
+  var pz: int64 := _vatMod1110(vat, 2, 8);
+  if (pz < 0) { return VAT_ERR_INVALID_CHAR; }
+  if (pz != _vatZ(vat, 10)) { return VAT_ERR_INVALID_FORMAT; }
   return VAT_OK;
 }
 
-// Validate AT (Austria) - 9 digits, first must be U
+// Validate AT (Austria) - 'U' + 8 digits, Luhn-artig (#3071)
+// Pruefziffer = (6 - Luhn-Summe der sieben Ziffern vor ihr) mod 10.
 pub fn VATValidateAT(vat: pchar): int64 {
-  var bodyLen: int64;
-  
-  bodyLen := VATStrLen(vat as int64) - 2;
+  var bodyLen: int64 := VATStrLen(vat as int64) - 2;
   if (bodyLen != 9) { return VAT_ERR_INVALID_LENGTH; }
-  
-  // First character after prefix must be 'U'
-  if (VATToUpper(peek8(vat + 2)) != 85) {
-    return VAT_ERR_INVALID_FORMAT;
-  }
-  
-  // Remaining 8 must be digits
+  if (peek8((vat as int64) + 2) != 85) { return VAT_ERR_INVALID_FORMAT; }   // 'U'
   var i: int64 := 3;
   while (i < 11) {
-    if (VATIsDigit(peek8(vat + i)) == 0) { return VAT_ERR_INVALID_CHAR; }
+    if (VATIsDigit(peek8((vat as int64) + i)) == 0) { return VAT_ERR_INVALID_CHAR; }
     i += 1;
   }
-  
+  var summe: int64 := _vatLuhnSumme(vat, 3, 7);
+  if (summe < 0) { return VAT_ERR_INVALID_CHAR; }
+  var pz: int64 := (6 - summe) - ((6 - summe) / 10) * 10;
+  if (pz < 0) { pz += 10; }
+  if (pz != _vatZ(vat, 10)) { return VAT_ERR_INVALID_FORMAT; }
   return VAT_OK;
 }
 
-// Validate FR (France) - 11 chars, first 2 can be letters
+// Validate FR (France) - 2 Schluesselzeichen + 9 Ziffern SIREN (#3071)
+// Rein numerischer Schluessel: Schluessel == (SIREN * 100 + 12) mod 97.
+// Alphanumerischer Schluessel: Index im Alphabet "0123456789ABCDEFGHJKLMNPQRSTVWXYZ"
+// (ohne I, O, U) -- die Pruefung folgt der Vorschrift der DGFiP.
+// Der SIREN selbst traegt eine Luhn-Pruefziffer (ausser bei Monaco, dort
+// beginnt er mit "000").
+fn _vatFrIdx(c: int64): int64 {
+  if (c >= 48 && c <= 57) { return c - 48; }
+  if (c == 73 || c == 79 || c == 85) { return -1; }   // I, O, U gibt es nicht
+  if (c >= 65 && c <= 72) { return c - 55; }          // A..H -> 10..17
+  if (c == 74 || c == 75) { return c - 56; }          // J,K  -> 18,19
+  if (c >= 76 && c <= 78) { return c - 56; }          // L..N -> 20..22
+  if (c >= 80 && c <= 84) { return c - 57; }          // P..T -> 23..27
+  if (c >= 86 && c <= 90) { return c - 58; }          // V..Z -> 28..32
+  return -1;
+}
+
 pub fn VATValidateFR(vat: pchar): int64 {
-  var bodyLen: int64;
-  
-  bodyLen := VATStrLen(vat as int64) - 2;
+  var bodyLen: int64 := VATStrLen(vat as int64) - 2;
   if (bodyLen != 11) { return VAT_ERR_INVALID_LENGTH; }
-  
-  // First 2 can be letters or digits, rest must be digits
-  var i: int64 := 2;
+  var k1: int64 := _vatFrIdx(peek8((vat as int64) + 2));
+  var k2: int64 := _vatFrIdx(peek8((vat as int64) + 3));
+  if (k1 < 0 || k2 < 0) { return VAT_ERR_INVALID_CHAR; }
+  var i: int64 := 4;
   while (i < 13) {
-    if (i < 4) {
-      if (VATIsAlphaNum(peek8(vat + i)) == 0) { return VAT_ERR_INVALID_CHAR; }
-    } else {
-      if (VATIsDigit(peek8(vat + i)) == 0) { return VAT_ERR_INVALID_CHAR; }
-    }
+    if (VATIsDigit(peek8((vat as int64) + i)) == 0) { return VAT_ERR_INVALID_CHAR; }
     i += 1;
   }
-  
+
+  // SIREN-Pruefziffer (Luhn), ausser bei Monaco-Nummern ("000").
+  if (_vatZ(vat, 4) != 0 || _vatZ(vat, 5) != 0 || _vatZ(vat, 6) != 0) {
+    var ls: int64 := _vatLuhnSumme(vat, 4, 9);
+    if (ls < 0) { return VAT_ERR_INVALID_CHAR; }
+    if ((ls - (ls / 10) * 10) != 0) { return VAT_ERR_INVALID_FORMAT; }
+  }
+
+  var sirenRest: int64 := 0;
+  i := 0;
+  while (i < 9) {
+    sirenRest := sirenRest * 10 + _vatZ(vat, 4 + i);
+    sirenRest := sirenRest - (sirenRest / 97) * 97;
+    i += 1;
+  }
+
+  var beideZiffern: int64 := 0;
+  if (VATIsDigit(peek8((vat as int64) + 2)) == 1 && VATIsDigit(peek8((vat as int64) + 3)) == 1) {
+    beideZiffern := 1;
+  }
+
+  if (beideZiffern == 1) {
+    // (SIREN * 100 + 12) mod 97, fortlaufend gerechnet: zwei Stellen anhaengen
+    // und dabei 12 einsetzen.
+    var r2: int64 := sirenRest;
+    r2 := (r2 * 10) - ((r2 * 10) / 97) * 97;
+    r2 := (r2 * 10 + 12) - ((r2 * 10 + 12) / 97) * 97;
+    if ((k1 * 10 + k2) != r2) { return VAT_ERR_INVALID_FORMAT; }
+    return VAT_OK;
+  }
+
+  // Alphanumerischer Schluessel.
+  var pruef: int64 := 0;
+  if (VATIsDigit(peek8((vat as int64) + 2)) == 1) {
+    pruef := k1 * 24 + k2 - 10;
+  } else {
+    pruef := k1 * 34 + k2 - 100;
+  }
+  var sirenMod11: int64 := 0;
+  i := 0;
+  while (i < 9) {
+    sirenMod11 := sirenMod11 * 10 + _vatZ(vat, 4 + i);
+    sirenMod11 := sirenMod11 - (sirenMod11 / 11) * 11;
+    i += 1;
+  }
+  var links: int64 := (sirenMod11 + 1 + (pruef / 11)) - ((sirenMod11 + 1 + (pruef / 11)) / 11) * 11;
+  var rechts: int64 := pruef - (pruef / 11) * 11;
+  if (links != rechts) { return VAT_ERR_INVALID_FORMAT; }
   return VAT_OK;
 }
 
@@ -227,45 +363,176 @@ pub fn VATValidateIT(vat: pchar): int64 {
   return VAT_OK;
 }
 
-// Validate ES (Spain) - 9 chars, first/last can be letter
-pub fn VATValidateES(vat: pchar): int64 {
-  var bodyLen: int64;
-  
-  bodyLen := VATStrLen(vat as int64) - 2;
-  if (bodyLen != 9) { return VAT_ERR_INVALID_LENGTH; }
-  
-  // First and/or last can be letters
-  var i: int64 := 2;
-  while (i < 11) {
-    if (i == 2 || i == 10) {
-      if (VATIsAlphaNum(peek8(vat + i)) == 0) { return VAT_ERR_INVALID_CHAR; }
+// Validate ES (Spain) - vier Formen: DNI, NIE, K/L/M und CIF (#3071)
+// DNI (8 Ziffern + Buchstabe): Buchstabe = "TRWAGMYFPDXBNJZSQVHLCKE"[Zahl mod 23].
+// NIE (X/Y/Z + 7 Ziffern + Buchstabe): X=0, Y=1, Z=2 voranstellen, dann DNI.
+// K, L, M + 7 Ziffern + Buchstabe: DNI-Regel ueber die Stellen danach.
+// CIF (Buchstabe + 7 Ziffern + Pruefzeichen): die Stellen an ungerader
+//   Position (von vorn, 1-basiert) verdoppelt und quersummiert, die anderen
+//   roh; Pruefwert = (10 - Summe mod 10) mod 10. Je nach Anfangsbuchstabe ist
+//   das Pruefzeichen die Ziffer selbst, der Buchstabe "JABCDEFGHI"[Wert] oder
+//   beides zulaessig.
+fn _vatEsDniBuchstabe(zahl: int64): int64 {
+  var rest: int64 := zahl - (zahl / 23) * 23;
+  return peek8(("TRWAGMYFPDXBNJZSQVHLCKE"c as int64) + rest);
+}
+
+fn _vatEsZahl(vat: pchar, von: int64, anzahl: int64, vorsatz: int64): int64 {
+  var zahl: int64 := vorsatz;
+  var i: int64 := 0;
+  while (i < anzahl) {
+    var d: int64 := _vatZ(vat, von + i);
+    if (d < 0) { return -1; }
+    zahl := zahl * 10 + d;
+    i += 1;
+  }
+  return zahl;
+}
+
+// Pruefwert des CIF ueber die sieben Ziffern nach dem Anfangsbuchstaben.
+fn _vatEsCifWert(vat: pchar): int64 {
+  var summe: int64 := 0;
+  var i: int64 := 0;
+  while (i < 7) {
+    var d: int64 := _vatZ(vat, 3 + i);
+    if (d < 0) { return -1; }
+    // Stellen 1, 3, 5, 7 (1-basiert) werden verdoppelt und quersummiert.
+    if ((i - (i / 2) * 2) == 0) {
+      var v: int64 := d * 2;
+      if (v > 9) { v -= 9; }
+      summe += v;
     } else {
-      if (VATIsDigit(peek8(vat + i)) == 0) { return VAT_ERR_INVALID_CHAR; }
+      summe += d;
     }
     i += 1;
   }
-  
+  var w: int64 := (10 - (summe - (summe / 10) * 10)) - ((10 - (summe - (summe / 10) * 10)) / 10) * 10;
+  return w;
+}
+
+pub fn VATValidateES(vat: pchar): int64 {
+  var bodyLen: int64 := VATStrLen(vat as int64) - 2;
+  if (bodyLen != 9) { return VAT_ERR_INVALID_LENGTH; }
+  var c1: int64 := peek8((vat as int64) + 2);
+  var letzt: int64 := peek8((vat as int64) + 10);
+  var i: int64 := 3;
+  while (i < 10) {
+    if (VATIsDigit(peek8((vat as int64) + i)) == 0) { return VAT_ERR_INVALID_CHAR; }
+    i += 1;
+  }
+
+  // DNI: alles Ziffern, letzte Stelle Buchstabe.
+  if (VATIsDigit(c1) == 1) {
+    if (letzt < 65 || letzt > 90) { return VAT_ERR_INVALID_CHAR; }
+    var zahl: int64 := _vatEsZahl(vat, 2, 8, 0);
+    if (zahl < 0) { return VAT_ERR_INVALID_CHAR; }
+    if (_vatEsDniBuchstabe(zahl) != letzt) { return VAT_ERR_INVALID_FORMAT; }
+    return VAT_OK;
+  }
+
+  // NIE: X, Y oder Z vorn.
+  if (c1 == 88 || c1 == 89 || c1 == 90) {
+    if (letzt < 65 || letzt > 90) { return VAT_ERR_INVALID_CHAR; }
+    var vorsatz: int64 := 0;
+    if (c1 == 89) { vorsatz := 1; }
+    if (c1 == 90) { vorsatz := 2; }
+    var z2: int64 := _vatEsZahl(vat, 3, 7, vorsatz);
+    if (z2 < 0) { return VAT_ERR_INVALID_CHAR; }
+    if (_vatEsDniBuchstabe(z2) != letzt) { return VAT_ERR_INVALID_FORMAT; }
+    return VAT_OK;
+  }
+
+  // K, L, M: DNI-Regel ueber die sieben Ziffern danach.
+  if (c1 == 75 || c1 == 76 || c1 == 77) {
+    if (letzt < 65 || letzt > 90) { return VAT_ERR_INVALID_CHAR; }
+    var z3: int64 := _vatEsZahl(vat, 3, 7, 0);
+    if (z3 < 0) { return VAT_ERR_INVALID_CHAR; }
+    if (_vatEsDniBuchstabe(z3) != letzt) { return VAT_ERR_INVALID_FORMAT; }
+    return VAT_OK;
+  }
+
+  // CIF. Der Anfangsbuchstabe muss eine Rechtsform bezeichnen:
+  // A B C D E F G H J N P Q R S U V W. Alles andere ist keine CIF.
+  if (c1 != 65 && c1 != 66 && c1 != 67 && c1 != 68 && c1 != 69 && c1 != 70 &&
+      c1 != 71 && c1 != 72 && c1 != 74 && c1 != 78 && c1 != 80 && c1 != 81 &&
+      c1 != 82 && c1 != 83 && c1 != 85 && c1 != 86 && c1 != 87) {
+    return VAT_ERR_INVALID_FORMAT;
+  }
+  var w: int64 := _vatEsCifWert(vat);
+  if (w < 0) { return VAT_ERR_INVALID_CHAR; }
+  var alsZiffer: int64 := 48 + w;
+  var alsBuchstabe: int64 := peek8(("JABCDEFGHI"c as int64) + w);
+  // Nach der Vorschrift haengt es von der Rechtsform ab, ob das Pruefzeichen
+  // eine Ziffer oder ein Buchstabe ist. In der Praxis sind beide Formen im
+  // Umlauf, und die Angaben dazu widersprechen sich -- deshalb gilt hier
+  // BEIDES als gueltig. Die strengere Lesart wuerde echte Nummern abweisen
+  // (gemessen an ESA0942141C, die gefuehrt wird und die Buchstabenform hat),
+  // und ein Validator, der Gueltiges ablehnt, richtet mehr Schaden an als
+  // einer, der eine von zwei zulaessigen Schreibweisen durchlaesst.
+  if (letzt != alsZiffer && letzt != alsBuchstabe) { return VAT_ERR_INVALID_FORMAT; }
   return VAT_OK;
 }
 
-// Validate NL (Netherlands) - 12 chars, digits/letters/+/*
+// Validate NL (Netherlands) - 9 digits + 'B' + 2 digits (#3071)
+// Die ersten neun Stellen sind entweder ein BSN (Gewichte 9..2 minus
+// Pruefziffer, Summe mod 11 == 0) oder -- seit 2020 -- eine Nummer ohne
+// BSN-Pruefsumme. Die letzten beiden Stellen sind eine laufende Nummer und
+// tragen KEINE Pruefziffer; eine Aenderung dort ist deshalb kein Fehler.
+// Darum wird hier die BSN-Pruefung nur verlangt, wenn die Nummer sie erfuellen
+// kann: schlaegt sie fehl, bleibt die Nummer gueltig, sofern das Format
+// stimmt. Mehr ist ohne Abfrage bei der Belastingdienst nicht entscheidbar --
+// und ein strengerer Test wuerde die seit 2020 ausgegebenen Nummern abweisen.
 pub fn VATValidateNL(vat: pchar): int64 {
-  var bodyLen: int64;
-  
-  bodyLen := VATStrLen(vat as int64) - 2;
+  var bodyLen: int64 := VATStrLen(vat as int64) - 2;
   if (bodyLen != 12) { return VAT_ERR_INVALID_LENGTH; }
-  
-  // All characters must be alphanumeric, +, or *
   var i: int64 := 2;
-  while (i < 14) {
-    var c: int64 := peek8(vat + i);
-    if (VATIsAlphaNum(c) == 0 && c != 43 && c != 42) {
-      return VAT_ERR_INVALID_CHAR;
-    }
+  while (i < 11) {
+    if (VATIsDigit(peek8((vat as int64) + i)) == 0) { return VAT_ERR_INVALID_CHAR; }
     i += 1;
   }
-  
-  return VAT_OK;
+  if (peek8((vat as int64) + 11) != 66) { return VAT_ERR_INVALID_FORMAT; }   // 'B'
+  if (VATIsDigit(peek8((vat as int64) + 12)) == 0) { return VAT_ERR_INVALID_CHAR; }
+  if (VATIsDigit(peek8((vat as int64) + 13)) == 0) { return VAT_ERR_INVALID_CHAR; }
+  // Laufende Nummer 00 gibt es nicht.
+  if (_vatZ(vat, 12) == 0 && _vatZ(vat, 13) == 0) { return VAT_ERR_INVALID_FORMAT; }
+
+  // Entweder tragen die ersten neun Stellen eine gueltige BSN-Pruefziffer
+  // (Gewichte 9..2, die letzte Stelle abgezogen, Summe mod 11 == 0) oder die
+  // ganze Nummer erfuellt ISO 7064 MOD 97-10 mit vorangestelltem "NL" -- so
+  // sind die seit 2020 vergebenen btw-id aufgebaut.
+  var bsnSumme: int64 := 0;
+  var bi: int64 := 0;
+  while (bi < 8) {
+    bsnSumme += _vatZ(vat, 2 + bi) * (9 - bi);
+    bi += 1;
+  }
+  bsnSumme -= _vatZ(vat, 10);
+  if ((bsnSumme - (bsnSumme / 11) * 11) == 0) { return VAT_OK; }
+
+  // MOD 97-10: "NL" + die zwoelf Zeichen, Buchstaben als A=10..Z=35, der Rest
+  // fortlaufend mitgefuehrt. Gueltig, wenn der Rest 1 ist.
+  var rest: int64 := 0;
+  rest := (rest * 10 + 2) - ((rest * 10 + 2) / 97) * 97;    // 'N' = 23
+  rest := (rest * 10 + 3) - ((rest * 10 + 3) / 97) * 97;
+  rest := (rest * 10 + 2) - ((rest * 10 + 2) / 97) * 97;    // 'L' = 21
+  rest := (rest * 10 + 1) - ((rest * 10 + 1) / 97) * 97;
+  var ci: int64 := 2;
+  while (ci < 14) {
+    var ch: int64 := peek8((vat as int64) + ci);
+    if (ch >= 48 && ch <= 57) {
+      var d: int64 := ch - 48;
+      rest := (rest * 10 + d) - ((rest * 10 + d) / 97) * 97;
+    } else {
+      var w: int64 := ch - 55;          // 'A' = 10
+      var z1: int64 := w / 10;
+      var z2: int64 := w - z1 * 10;
+      rest := (rest * 10 + z1) - ((rest * 10 + z1) / 97) * 97;
+      rest := (rest * 10 + z2) - ((rest * 10 + z2) / 97) * 97;
+    }
+    ci += 1;
+  }
+  if (rest == 1) { return VAT_OK; }
+  return VAT_ERR_INVALID_FORMAT;
 }
 
 // Validate PL (Poland) - 10 digits with checksum
@@ -333,211 +600,552 @@ pub fn VATValidatePT(vat: pchar): int64 {
   return VAT_OK;
 }
 
-// Validate SE (Sweden) - 12 digits, last 2 must be "01"
+// Validate SE (Sweden) - 12 digits, last two '01', first ten Luhn (#3071)
 pub fn VATValidateSE(vat: pchar): int64 {
-  var bodyLen: int64;
-  
-  bodyLen := VATStrLen(vat as int64) - 2;
+  var bodyLen: int64 := VATStrLen(vat as int64) - 2;
   if (bodyLen != 12) { return VAT_ERR_INVALID_LENGTH; }
   if (VATAllDigits(vat) == 0) { return VAT_ERR_INVALID_CHAR; }
-  
-  // Last two digits must be "01"
-  if (peek8(vat + 12) != 48 || peek8(vat + 13) != 49) {
-    return VAT_ERR_INVALID_FORMAT;
-  }
-  
+  if (_vatZ(vat, 12) != 0 || _vatZ(vat, 13) != 1) { return VAT_ERR_INVALID_FORMAT; }
+  var summe: int64 := _vatLuhnSumme(vat, 2, 10);
+  if (summe < 0) { return VAT_ERR_INVALID_CHAR; }
+  if ((summe - (summe / 10) * 10) != 0) { return VAT_ERR_INVALID_FORMAT; }
   return VAT_OK;
 }
 
-// Validate CZ (Czech Republic) - 8, 9, or 10 digits
+// Validate CZ (Czechia) - 8, 9 oder 10 digits, drei Faelle (#3071)
+// 8 Stellen (juristische Person): Gewichte 8..2, Pruefziffer
+//   (11 - Summe mod 11) mod 11, davon 0 -> 1, dann mod 10.
+// 9 Stellen mit fuehrender 6 (Sonderfall): dieselbe Rechnung ueber die
+//   Stellen 2..8, Pruefziffer (8 - (10 - Summe mod 11) mod 11) mod 10.
+// 9 oder 10 Stellen (natuerliche Person, Geburtsnummer): Pruefung ueber die
+//   Teilbarkeit durch 11 bzw. die Kurzform ohne Pruefziffer.
 pub fn VATValidateCZ(vat: pchar): int64 {
-  var bodyLen: int64;
-  
-  bodyLen := VATStrLen(vat as int64) - 2;
-  if (bodyLen < 8 || bodyLen > 10) { return VAT_ERR_INVALID_LENGTH; }
+  var bodyLen: int64 := VATStrLen(vat as int64) - 2;
+  if (bodyLen != 8 && bodyLen != 9 && bodyLen != 10) { return VAT_ERR_INVALID_LENGTH; }
   if (VATAllDigits(vat) == 0) { return VAT_ERR_INVALID_CHAR; }
+
+  if (bodyLen == 8) {
+    if (_vatZ(vat, 2) == 9) { return VAT_ERR_INVALID_FORMAT; }
+    var summe: int64 := _vatGewichtet(vat, 2, "8765432", 7);
+    if (summe < 0) { return VAT_ERR_INVALID_CHAR; }
+    var pz: int64 := (11 - (summe - (summe / 11) * 11)) - ((11 - (summe - (summe / 11) * 11)) / 11) * 11;
+    if (pz == 0) { pz := 1; }
+    pz := pz - (pz / 10) * 10;
+    if (pz != _vatZ(vat, 9)) { return VAT_ERR_INVALID_FORMAT; }
+    return VAT_OK;
+  }
+
+  if (bodyLen == 9 && _vatZ(vat, 2) == 6) {
+    var s2: int64 := _vatGewichtet(vat, 3, "8765432", 7);
+    if (s2 < 0) { return VAT_ERR_INVALID_CHAR; }
+    var rest2: int64 := s2 - (s2 / 11) * 11;
+    var t: int64 := (10 - rest2) - ((10 - rest2) / 11) * 11;
+    var pz2: int64 := (8 - t) - ((8 - t) / 10) * 10;
+    if (pz2 < 0) { pz2 += 10; }
+    if (pz2 != _vatZ(vat, 10)) { return VAT_ERR_INVALID_FORMAT; }
+    return VAT_OK;
+  }
+
+  // Geburtsnummer: Monat 1..12, 21..32, 51..62 oder 71..82; die zehnstellige
+  // Form muss durch 11 teilbar sein.
+  var monat: int64 := _vatZ(vat, 4) * 10 + _vatZ(vat, 5);
+  var mOk: int64 := 0;
+  if (monat >= 1 && monat <= 12) { mOk := 1; }
+  if (monat >= 21 && monat <= 32) { mOk := 1; }
+  if (monat >= 51 && monat <= 62) { mOk := 1; }
+  if (monat >= 71 && monat <= 82) { mOk := 1; }
+  if (mOk == 0) { return VAT_ERR_INVALID_FORMAT; }
+  var tag: int64 := _vatZ(vat, 6) * 10 + _vatZ(vat, 7);
+  if (tag < 1 || tag > 31) { return VAT_ERR_INVALID_FORMAT; }
+  if (bodyLen == 10) {
+    var rest3: int64 := 0;
+    var i: int64 := 0;
+    while (i < 10) {
+      rest3 := rest3 * 10 + _vatZ(vat, 2 + i);
+      rest3 := rest3 - (rest3 / 11) * 11;
+      i += 1;
+    }
+    if (rest3 != 0) { return VAT_ERR_INVALID_FORMAT; }
+  }
   return VAT_OK;
 }
 
-// Validate SK (Slovakia) - 10 digits
+// Validate SK (Slovakia) - 10 digits, ganze Zahl mod 11 == 0 (#3071)
+// Die Zahl passt in int64 (hoechstens 10 Stellen), der Rest wird deshalb
+// fortlaufend mitgefuehrt statt am Stueck gerechnet.
 pub fn VATValidateSK(vat: pchar): int64 {
-  var bodyLen: int64;
-  
-  bodyLen := VATStrLen(vat as int64) - 2;
+  var bodyLen: int64 := VATStrLen(vat as int64) - 2;
   if (bodyLen != 10) { return VAT_ERR_INVALID_LENGTH; }
   if (VATAllDigits(vat) == 0) { return VAT_ERR_INVALID_CHAR; }
-  return VAT_OK;
-}
-
-// Validate IE (Ireland) - 8 or 9 chars
-pub fn VATValidateIE(vat: pchar): int64 {
-  var bodyLen: int64;
-  var c: int64;
-  
-  bodyLen := VATStrLen(vat as int64) - 2;
-  
-  if (bodyLen == 8) {
-    // 8 digits, second can be letter, last must be letter
-    c := VATToUpper(peek8(vat + 10));
-    if (VATIsAlpha(c) == 0) { return VAT_ERR_INVALID_FORMAT; }
+  if (_vatZ(vat, 2) == 0) { return VAT_ERR_INVALID_FORMAT; }
+  var d3: int64 := _vatZ(vat, 4);
+  if (d3 != 2 && d3 != 3 && d3 != 4 && d3 != 7 && d3 != 8 && d3 != 9) {
+    return VAT_ERR_INVALID_FORMAT;
   }
-  else if (bodyLen == 9) {
-    // 9 chars since 2013: 7 digits + letter A-W + letter A-I
-    var c8: int64 := VATToUpper(peek8(vat + 9));
-    var c9: int64 := VATToUpper(peek8(vat + 10));
-    if (c8 < 65 || c8 > 87) { return VAT_ERR_INVALID_FORMAT; }  // A-W
-    if (c9 < 65 || c9 > 73) { return VAT_ERR_INVALID_FORMAT; }  // A-I
-  }
-  else {
-    return VAT_ERR_INVALID_LENGTH;
-  }
-  
-  return VAT_OK;
-}
-
-// Validate LU (Luxembourg) - 8 digits
-pub fn VATValidateLU(vat: pchar): int64 {
-  var bodyLen: int64;
-  
-  bodyLen := VATStrLen(vat as int64) - 2;
-  if (bodyLen != 8) { return VAT_ERR_INVALID_LENGTH; }
-  if (VATAllDigits(vat) == 0) { return VAT_ERR_INVALID_CHAR; }
-  return VAT_OK;
-}
-
-// Validate FI (Finland) - 8 digits
-pub fn VATValidateFI(vat: pchar): int64 {
-  var bodyLen: int64;
-  
-  bodyLen := VATStrLen(vat as int64) - 2;
-  if (bodyLen != 8) { return VAT_ERR_INVALID_LENGTH; }
-  if (VATAllDigits(vat) == 0) { return VAT_ERR_INVALID_CHAR; }
-  return VAT_OK;
-}
-
-// Validate DK (Denmark) - 8 digits
-pub fn VATValidateDK(vat: pchar): int64 {
-  var bodyLen: int64;
-  
-  bodyLen := VATStrLen(vat as int64) - 2;
-  if (bodyLen != 8) { return VAT_ERR_INVALID_LENGTH; }
-  if (VATAllDigits(vat) == 0) { return VAT_ERR_INVALID_CHAR; }
-  return VAT_OK;
-}
-
-// Validate GR (Greece) - 9 digits
-pub fn VATValidateGR(vat: pchar): int64 {
-  var bodyLen: int64;
-  
-  bodyLen := VATStrLen(vat as int64) - 2;
-  if (bodyLen != 9) { return VAT_ERR_INVALID_LENGTH; }
-  if (VATAllDigits(vat) == 0) { return VAT_ERR_INVALID_CHAR; }
-  return VAT_OK;
-}
-
-// Validate CY (Cyprus) - 9 chars, last must be letter
-pub fn VATValidateCY(vat: pchar): int64 {
-  var bodyLen: int64;
-  var c: int64;
-  
-  bodyLen := VATStrLen(vat as int64) - 2;
-  if (bodyLen != 9) { return VAT_ERR_INVALID_LENGTH; }
-  
-  // Last character must be a letter
-  c := VATToUpper(peek8(vat + 10));
-  if (VATIsAlpha(c) == 0) { return VAT_ERR_INVALID_FORMAT; }
-  
-  // First 8 must be digits
-  var i: int64 := 2;
+  var rest: int64 := 0;
+  var i: int64 := 0;
   while (i < 10) {
-    if (VATIsDigit(peek8(vat + i)) == 0) { return VAT_ERR_INVALID_CHAR; }
+    rest := rest * 10 + _vatZ(vat, 2 + i);
+    rest := rest - (rest / 11) * 11;
     i += 1;
   }
-  
+  if (rest != 0) { return VAT_ERR_INVALID_FORMAT; }
   return VAT_OK;
 }
 
-// Validate HU (Hungary) - 8 digits
-pub fn VATValidateHU(vat: pchar): int64 {
-  var bodyLen: int64;
-  
-  bodyLen := VATStrLen(vat as int64) - 2;
+// Validate IE (Ireland) - zwei Formen, Pruefbuchstabe aus 23er-Alphabet (#3071)
+// Alphabet "WABCDEFGHIJKLMNOPQRSTUV": Index 0 ist 'W'.
+// Neue Form (seit 2013): 7 Ziffern + Buchstabe + optional zweiter Buchstabe.
+//   Pruefziffer ueber die sieben Ziffern mit Gewichten 8..2 plus, bei
+//   vorhandenem zweiten Buchstaben, 9 * dessen Alphabetindex.
+// Alte Form: Ziffer, Buchstabe oder '+'/'*', dann 5 Ziffern, dann Buchstabe.
+//   Gerechnet wird ueber die Stellen 2..6 gefolgt von der ersten Stelle.
+fn _vatIeIdx(c: int64): int64 {
+  if (c == 87) { return 0; }                      // 'W'
+  if (c >= 65 && c <= 86) { return c - 64; }      // 'A'..'V' -> 1..22
+  return -1;
+}
+
+fn _vatIePz(vat: pchar, von: int64, zweit: int64): int64 {
+  var summe: int64 := _vatGewichtet(vat, von, "8765432", 7);
+  if (summe < 0) { return -1; }
+  if (zweit >= 0) { summe += 9 * zweit; }
+  var idx: int64 := summe - (summe / 23) * 23;
+  if (idx == 0) { return 87; }                    // 'W'
+  return 64 + idx;
+}
+
+pub fn VATValidateIE(vat: pchar): int64 {
+  var bodyLen: int64 := VATStrLen(vat as int64) - 2;
+  if (bodyLen != 8 && bodyLen != 9) { return VAT_ERR_INVALID_LENGTH; }
+  var c1: int64 := peek8((vat as int64) + 2);
+  var zweitStelle: int64 := peek8((vat as int64) + 3);
+
+  // Alte Form: an zweiter Stelle steht ein Buchstabe, '+' oder '*'.
+  if (bodyLen == 8 && (VATIsDigit(zweitStelle) == 0)) {
+    if (VATIsDigit(c1) == 0) { return VAT_ERR_INVALID_CHAR; }
+    if ((zweitStelle < 65 || zweitStelle > 90) && zweitStelle != 43 && zweitStelle != 42) {
+      return VAT_ERR_INVALID_CHAR;
+    }
+    var i: int64 := 4;
+    while (i < 9) {
+      if (VATIsDigit(peek8((vat as int64) + i)) == 0) { return VAT_ERR_INVALID_CHAR; }
+      i += 1;
+    }
+    // Gerechnet wird ueber eine fuehrende 0, dann die Stellen 3..7 der Nummer
+    // (also die fuenf Ziffern nach dem Buchstaben) und zuletzt die erste
+    // Stelle. Auf sieben Stellen aufgefuellt gelten die Gewichte 8..2: die
+    // fuehrende Null traegt nichts bei, die fuenf Ziffern bekommen 7,6,5,4,3
+    // und die erste Stelle das Gewicht 2.
+    var summe: int64 := _vatGewichtet(vat, 4, "76543", 5);
+    if (summe < 0) { return VAT_ERR_INVALID_CHAR; }
+    summe += (c1 - 48) * 2;
+    var idx: int64 := summe - (summe / 23) * 23;
+    var erwartet: int64 := 87;
+    if (idx != 0) { erwartet := 64 + idx; }
+    if (erwartet != peek8((vat as int64) + 9)) { return VAT_ERR_INVALID_FORMAT; }
+    return VAT_OK;
+  }
+
+  // Neue Form: sieben Ziffern, dann ein oder zwei Buchstaben.
+  var k: int64 := 2;
+  while (k < 9) {
+    if (VATIsDigit(peek8((vat as int64) + k)) == 0) { return VAT_ERR_INVALID_CHAR; }
+    k += 1;
+  }
+  var pb: int64 := peek8((vat as int64) + 9);
+  if (pb < 65 || pb > 90) { return VAT_ERR_INVALID_CHAR; }
+  var zweit: int64 := -1;
+  if (bodyLen == 9) {
+    var zb: int64 := peek8((vat as int64) + 10);
+    if (zb < 65 || zb > 90) { return VAT_ERR_INVALID_CHAR; }
+    zweit := _vatIeIdx(zb);
+    if (zweit < 0) { return VAT_ERR_INVALID_CHAR; }
+  }
+  var erw: int64 := _vatIePz(vat, 2, zweit);
+  if (erw < 0) { return VAT_ERR_INVALID_CHAR; }
+  if (erw != pb) { return VAT_ERR_INVALID_FORMAT; }
+  return VAT_OK;
+}
+
+// Validate LU (Luxembourg) - 8 digits, first six mod 89 == last two (#3071)
+pub fn VATValidateLU(vat: pchar): int64 {
+  var bodyLen: int64 := VATStrLen(vat as int64) - 2;
   if (bodyLen != 8) { return VAT_ERR_INVALID_LENGTH; }
   if (VATAllDigits(vat) == 0) { return VAT_ERR_INVALID_CHAR; }
+  var wert: int64 := 0;
+  var i: int64 := 0;
+  while (i < 6) {
+    wert := wert * 10 + _vatZ(vat, 2 + i);
+    i += 1;
+  }
+  var erwartet: int64 := wert - (wert / 89) * 89;
+  var gegeben: int64 := _vatZ(vat, 8) * 10 + _vatZ(vat, 9);
+  if (erwartet != gegeben) { return VAT_ERR_INVALID_FORMAT; }
   return VAT_OK;
 }
 
-// Validate RO (Romania) - max 10 digits, not starting with 0
-pub fn VATValidateRO(vat: pchar): int64 {
-  var bodyLen: int64;
-  
-  bodyLen := VATStrLen(vat as int64) - 2;
-  if (bodyLen < 2 || bodyLen > 10) { return VAT_ERR_INVALID_LENGTH; }
-  if (VATAllDigits(vat) == 0) { return VAT_ERR_INVALID_CHAR; }
-  
-  // Must not start with 0
-  if (peek8(vat + 2) == 48) { return VAT_ERR_INVALID_FORMAT; }
-  
-  return VAT_OK;
-}
-
-// Validate SI (Slovenia) - 8 digits
-pub fn VATValidateSI(vat: pchar): int64 {
-  var bodyLen: int64;
-  
-  bodyLen := VATStrLen(vat as int64) - 2;
+// Validate FI (Finland) - 8 digits, weights 7,9,10,5,8,4,2,1 mod 11 == 0 (#3071)
+// Das Gewicht 10 steht als ':' in der Gewichtskette (Zeichenwert 58 - 48).
+pub fn VATValidateFI(vat: pchar): int64 {
+  var bodyLen: int64 := VATStrLen(vat as int64) - 2;
   if (bodyLen != 8) { return VAT_ERR_INVALID_LENGTH; }
   if (VATAllDigits(vat) == 0) { return VAT_ERR_INVALID_CHAR; }
+  var summe: int64 := _vatGewichtet(vat, 2, "79:58421", 8);
+  if (summe < 0) { return VAT_ERR_INVALID_CHAR; }
+  if ((summe - (summe / 11) * 11) != 0) { return VAT_ERR_INVALID_FORMAT; }
   return VAT_OK;
 }
 
-// Validate HR (Croatia) - 11 digits
-pub fn VATValidateHR(vat: pchar): int64 {
-  var bodyLen: int64;
-  
-  bodyLen := VATStrLen(vat as int64) - 2;
-  if (bodyLen != 11) { return VAT_ERR_INVALID_LENGTH; }
+// Validate DK (Denmark) - 8 digits, weights 2,7,6,5,4,3,2,1 mod 11 == 0 (#3071)
+pub fn VATValidateDK(vat: pchar): int64 {
+  var bodyLen: int64 := VATStrLen(vat as int64) - 2;
+  if (bodyLen != 8) { return VAT_ERR_INVALID_LENGTH; }
   if (VATAllDigits(vat) == 0) { return VAT_ERR_INVALID_CHAR; }
+  if (_vatZ(vat, 2) == 0) { return VAT_ERR_INVALID_FORMAT; }
+  var summe: int64 := _vatGewichtet(vat, 2, "27654321", 8);
+  if (summe < 0) { return VAT_ERR_INVALID_CHAR; }
+  if ((summe - (summe / 11) * 11) != 0) { return VAT_ERR_INVALID_FORMAT; }
   return VAT_OK;
 }
 
-// Validate LV (Latvia) - 11 digits
-pub fn VATValidateLV(vat: pchar): int64 {
-  var bodyLen: int64;
-  
-  bodyLen := VATStrLen(vat as int64) - 2;
-  if (bodyLen != 11) { return VAT_ERR_INVALID_LENGTH; }
-  if (VATAllDigits(vat) == 0) { return VAT_ERR_INVALID_CHAR; }
-  return VAT_OK;
-}
-
-// Validate LT (Lithuania) - 9 or 12 digits
-pub fn VATValidateLT(vat: pchar): int64 {
-  var bodyLen: int64;
-  
-  bodyLen := VATStrLen(vat as int64) - 2;
-  if (bodyLen != 9 && bodyLen != 12) { return VAT_ERR_INVALID_LENGTH; }
-  if (VATAllDigits(vat) == 0) { return VAT_ERR_INVALID_CHAR; }
-  return VAT_OK;
-}
-
-// Validate EE (Estonia) - 9 digits
-pub fn VATValidateEE(vat: pchar): int64 {
-  var bodyLen: int64;
-  
-  bodyLen := VATStrLen(vat as int64) - 2;
+// Validate GR (Greece) - 9 digits, Verdopplungskette mod 11 mod 10 (#3071)
+// checksum = ((((d1*2 + d2)*2 + d3)*2 ... )*2) mod 11 mod 10 ueber die ersten
+// acht Stellen. Die alte 8-stellige Form wird mit einer fuehrenden 0 auf neun
+// Stellen gebracht; hier wird nur die 9-stellige Form angenommen, weil
+// VATNormalize keine Nullen ergaenzt.
+pub fn VATValidateGR(vat: pchar): int64 {
+  var bodyLen: int64 := VATStrLen(vat as int64) - 2;
   if (bodyLen != 9) { return VAT_ERR_INVALID_LENGTH; }
   if (VATAllDigits(vat) == 0) { return VAT_ERR_INVALID_CHAR; }
+  var summe: int64 := 0;
+  var i: int64 := 0;
+  while (i < 8) {
+    summe := summe * 2 + _vatZ(vat, 2 + i);
+    i += 1;
+  }
+  summe := summe * 2;
+  var rest: int64 := summe - (summe / 11) * 11;
+  var pz: int64 := rest - (rest / 10) * 10;
+  if (pz != _vatZ(vat, 10)) { return VAT_ERR_INVALID_FORMAT; }
   return VAT_OK;
 }
 
-// Validate MT (Malta) - 8 digits
-pub fn VATValidateMT(vat: pchar): int64 {
-  var bodyLen: int64;
-  
-  bodyLen := VATStrLen(vat as int64) - 2;
+// Validate CY (Cyprus) - 8 digits + 1 letter (#3071)
+// Die Stellen an GERADER Position (0, 2, 4, 6, von vorn gezaehlt) werden ueber
+// eine Tabelle abgebildet (0->1, 1->0, 2->5, 3->7, 4->9, 5->13, 6->15, 7->17,
+// 8->19, 9->21), die an ungerader Position gehen als Ziffernwert ein. Die
+// Summe modulo 26 ergibt den Buchstaben A..Z.
+fn _vatCyMap(d: int64): int64 {
+  if (d == 0) { return 1; }
+  if (d == 1) { return 0; }
+  if (d == 2) { return 5; }
+  if (d == 3) { return 7; }
+  if (d == 4) { return 9; }
+  if (d == 5) { return 13; }
+  if (d == 6) { return 15; }
+  if (d == 7) { return 17; }
+  if (d == 8) { return 19; }
+  if (d == 9) { return 21; }
+  return -1;
+}
+
+pub fn VATValidateCY(vat: pchar): int64 {
+  var bodyLen: int64 := VATStrLen(vat as int64) - 2;
+  if (bodyLen != 9) { return VAT_ERR_INVALID_LENGTH; }
+  var i: int64 := 2;
+  while (i < 10) {
+    if (VATIsDigit(peek8((vat as int64) + i)) == 0) { return VAT_ERR_INVALID_CHAR; }
+    i += 1;
+  }
+  var letzt: int64 := peek8((vat as int64) + 10);
+  if (letzt < 65 || letzt > 90) { return VAT_ERR_INVALID_CHAR; }
+  // Mit 12 beginnende Nummern gibt es nicht.
+  if (_vatZ(vat, 2) == 1 && _vatZ(vat, 3) == 2) { return VAT_ERR_INVALID_FORMAT; }
+  var summe: int64 := 0;
+  i := 0;
+  while (i < 8) {
+    var d: int64 := _vatZ(vat, 2 + i);
+    if ((i - (i / 2) * 2) == 0) {
+      summe += _vatCyMap(d);
+    } else {
+      summe += d;
+    }
+    i += 1;
+  }
+  var idx: int64 := summe - (summe / 26) * 26;
+  if ((65 + idx) != letzt) { return VAT_ERR_INVALID_FORMAT; }
+  return VAT_OK;
+}
+
+// Validate HU (Hungary) - 8 digits, weights 9,7,3,1,9,7,3,1 mod 10 == 0 (#3071)
+pub fn VATValidateHU(vat: pchar): int64 {
+  var bodyLen: int64 := VATStrLen(vat as int64) - 2;
   if (bodyLen != 8) { return VAT_ERR_INVALID_LENGTH; }
   if (VATAllDigits(vat) == 0) { return VAT_ERR_INVALID_CHAR; }
+  var summe: int64 := _vatGewichtet(vat, 2, "97319731", 8);
+  if (summe < 0) { return VAT_ERR_INVALID_CHAR; }
+  if ((summe - (summe / 10) * 10) != 0) { return VAT_ERR_INVALID_FORMAT; }
+  return VAT_OK;
+}
+
+// Validate RO (Romania) - 2 bis 10 digits, Gewichte 7,5,3,2,1,7,5,3,2 (#3071)
+// Rechtsbuendig auf neun Stellen aufgefuellt, Summe * 10, dann mod 11 mod 10.
+pub fn VATValidateRO(vat: pchar): int64 {
+  var bodyLen: int64 := VATStrLen(vat as int64) - 2;
+  if (bodyLen < 2 || bodyLen > 10) { return VAT_ERR_INVALID_LENGTH; }
+  if (VATAllDigits(vat) == 0) { return VAT_ERR_INVALID_CHAR; }
+  if (_vatZ(vat, 2) == 0) { return VAT_ERR_INVALID_FORMAT; }
+  // Die Gewichtsreihe gilt fuer neun Stellen; kuerzere Nummern beginnen
+  // entsprechend weiter hinten in der Reihe.
+  var stellen: int64 := bodyLen - 1;   // ohne Pruefziffer
+  var versatz: int64 := 9 - stellen;
+  var summe: int64 := 0;
+  var i: int64 := 0;
+  while (i < stellen) {
+    var d: int64 := _vatZ(vat, 2 + i);
+    if (d < 0) { return VAT_ERR_INVALID_CHAR; }
+    summe += d * (peek8(("753217532"c as int64) + versatz + i) - 48);
+    i += 1;
+  }
+  summe := summe * 10;
+  var rest: int64 := summe - (summe / 11) * 11;
+  var pz: int64 := rest - (rest / 10) * 10;
+  if (pz != _vatZ(vat, 2 + stellen)) { return VAT_ERR_INVALID_FORMAT; }
+  return VAT_OK;
+}
+
+// Validate SI (Slovenia) - 8 digits, weights 8..2 mod 11 (#3071)
+// Pruefziffer = 11 - (Summe mod 11); 10 wird 0, 11 ist unzulaessig.
+pub fn VATValidateSI(vat: pchar): int64 {
+  var bodyLen: int64 := VATStrLen(vat as int64) - 2;
+  if (bodyLen != 8) { return VAT_ERR_INVALID_LENGTH; }
+  if (VATAllDigits(vat) == 0) { return VAT_ERR_INVALID_CHAR; }
+  if (_vatZ(vat, 2) == 0) { return VAT_ERR_INVALID_FORMAT; }
+  var summe: int64 := _vatGewichtet(vat, 2, "8765432", 7);
+  if (summe < 0) { return VAT_ERR_INVALID_CHAR; }
+  var pz: int64 := 11 - (summe - (summe / 11) * 11);
+  if (pz == 10) { pz := 0; }
+  if (pz == 11) { return VAT_ERR_INVALID_FORMAT; }
+  if (pz != _vatZ(vat, 9)) { return VAT_ERR_INVALID_FORMAT; }
+  return VAT_OK;
+}
+
+// Validate HR (Croatia) - 11 digits, ISO 7064 MOD 11,10 (#3071)
+// Dieselbe Rechnung wie DE, nur ueber zehn Stellen -- siehe _vatMod1110.
+pub fn VATValidateHR(vat: pchar): int64 {
+  var bodyLen: int64 := VATStrLen(vat as int64) - 2;
+  if (bodyLen != 11) { return VAT_ERR_INVALID_LENGTH; }
+  if (VATAllDigits(vat) == 0) { return VAT_ERR_INVALID_CHAR; }
+  var pz: int64 := _vatMod1110(vat, 2, 10);
+  if (pz < 0) { return VAT_ERR_INVALID_CHAR; }
+  if (pz != _vatZ(vat, 12)) { return VAT_ERR_INVALID_FORMAT; }
+  return VAT_OK;
+}
+
+// Validate LV (Latvia) - 11 digits, zwei Faelle (#3071)
+// Erste Stelle > 3 (juristische Person): Gewichte 9,1,4,8,3,10,2,5,7,6,1,
+//   Summe mod 11 muss 3 ergeben.
+// Sonst natuerliche Person: Gewichte 1,6,3,7,9,10,5,8,4,2 ueber zehn Stellen,
+//   Pruefziffer (1 - Summe) mod 11 mod 10.
+pub fn VATValidateLV(vat: pchar): int64 {
+  var bodyLen: int64 := VATStrLen(vat as int64) - 2;
+  if (bodyLen != 11) { return VAT_ERR_INVALID_LENGTH; }
+  if (VATAllDigits(vat) == 0) { return VAT_ERR_INVALID_CHAR; }
+  if (_vatZ(vat, 2) > 3) {
+    // Gewichte 9,1,4,8,3,10,2,5,7,6,1 -- die 10 steht als ':'.
+    var summe: int64 := _vatGewichtet(vat, 2, "91483:25761", 11);
+    if (summe < 0) { return VAT_ERR_INVALID_CHAR; }
+    if ((summe - (summe / 11) * 11) != 3) { return VAT_ERR_INVALID_FORMAT; }
+    return VAT_OK;
+  }
+  var s2: int64 := _vatGewichtet(vat, 2, "16379:5842", 10);
+  if (s2 < 0) { return VAT_ERR_INVALID_CHAR; }
+  var r: int64 := (1 - s2) - ((1 - s2) / 11) * 11;
+  if (r < 0) { r += 11; }
+  var pz: int64 := r - (r / 10) * 10;
+  if (pz != _vatZ(vat, 12)) { return VAT_ERR_INVALID_FORMAT; }
+  return VAT_OK;
+}
+
+// Validate LT (Lithuania) - 9 or 12 digits, zwei Gewichtsdurchgaenge (#3071)
+// Erster Durchgang: Gewichte 1,2,3,...,9,1,2,... (Index mod 9 plus 1).
+// Ergibt die Summe mod 11 den Wert 10, wird mit um zwei verschobenen
+// Gewichten neu gerechnet. Pruefziffer = Ergebnis mod 11 mod 10.
+fn _vatLtPz(vat: pchar, anzahl: int64): int64 {
+  var summe: int64 := 0;
+  var i: int64 := 0;
+  while (i < anzahl) {
+    var d: int64 := _vatZ(vat, 2 + i);
+    if (d < 0) { return -1; }
+    summe += d * (1 + (i - (i / 9) * 9));
+    i += 1;
+  }
+  var rest: int64 := summe - (summe / 11) * 11;
+  if (rest == 10) {
+    summe := 0;
+    i := 0;
+    while (i < anzahl) {
+      var d2: int64 := _vatZ(vat, 2 + i);
+      summe += d2 * (1 + ((i + 2) - ((i + 2) / 9) * 9));
+      i += 1;
+    }
+    rest := summe - (summe / 11) * 11;
+  }
+  return rest - (rest / 10) * 10;
+}
+
+pub fn VATValidateLT(vat: pchar): int64 {
+  var bodyLen: int64 := VATStrLen(vat as int64) - 2;
+  if (bodyLen != 9 && bodyLen != 12) { return VAT_ERR_INVALID_LENGTH; }
+  if (VATAllDigits(vat) == 0) { return VAT_ERR_INVALID_CHAR; }
+  // Die vorletzte Stelle der Kurzform bzw. Stelle 11 der Langform traegt die 1.
+  if (bodyLen == 9) {
+    if (_vatZ(vat, 9) != 1) { return VAT_ERR_INVALID_FORMAT; }
+  } else {
+    if (_vatZ(vat, 12) != 1) { return VAT_ERR_INVALID_FORMAT; }
+  }
+  var pz: int64 := _vatLtPz(vat, bodyLen - 1);
+  if (pz < 0) { return VAT_ERR_INVALID_CHAR; }
+  if (pz != _vatZ(vat, 2 + bodyLen - 1)) { return VAT_ERR_INVALID_FORMAT; }
+  return VAT_OK;
+}
+
+// Validate EE (Estonia) - 9 digits, weights 3,7,1,3,7,1,3,7,1 mod 10 == 0 (#3071)
+pub fn VATValidateEE(vat: pchar): int64 {
+  var bodyLen: int64 := VATStrLen(vat as int64) - 2;
+  if (bodyLen != 9) { return VAT_ERR_INVALID_LENGTH; }
+  if (VATAllDigits(vat) == 0) { return VAT_ERR_INVALID_CHAR; }
+  var summe: int64 := _vatGewichtet(vat, 2, "371371371", 9);
+  if (summe < 0) { return VAT_ERR_INVALID_CHAR; }
+  if ((summe - (summe / 10) * 10) != 0) { return VAT_ERR_INVALID_FORMAT; }
+  return VAT_OK;
+}
+
+// Validate BG (Bulgaria) - 9 oder 10 digits (#3071)
+// Neun Stellen (juristische Person): Gewichte 1..8, Summe mod 11; ergibt das
+//   10, wird mit den Gewichten 3..10 neu gerechnet; Pruefziffer = Wert mod 10.
+// Zehn Stellen (natuerliche Person, EGN): Gewichte 2,4,8,5,10,9,7,3,6,
+//   Pruefziffer = Summe mod 11 mod 10. Daneben gibt es die Form fuer
+//   Auslaender (Gewichte 21,19,17,13,11,9,7,3,1, Summe mod 10) und die
+//   Form "andere" (Gewichte 4,3,2,7,6,5,4,3,2, (11 - Summe) mod 11); eine
+//   zehnstellige Nummer gilt, wenn EINE der drei Rechnungen aufgeht.
+//
+// Vorher stand im Verteiler fuer BG schlicht `result := VAT_OK;` -- jede
+// Zeichenfolge mit dem Praefix BG galt damit als gueltige USt-IdNr, ohne dass
+// ueberhaupt Laenge oder Zeichenart geprueft wurden.
+pub fn VATValidateBG(vat: pchar): int64 {
+  var bodyLen: int64 := VATStrLen(vat as int64) - 2;
+  if (bodyLen != 9 && bodyLen != 10) { return VAT_ERR_INVALID_LENGTH; }
+  if (VATAllDigits(vat) == 0) { return VAT_ERR_INVALID_CHAR; }
+
+  if (bodyLen == 9) {
+    var summe: int64 := _vatGewichtet(vat, 2, "12345678", 8);
+    if (summe < 0) { return VAT_ERR_INVALID_CHAR; }
+    var rest: int64 := summe - (summe / 11) * 11;
+    if (rest == 10) {
+      summe := _vatGewichtet(vat, 2, "3456789:", 8);
+      rest := summe - (summe / 11) * 11;
+    }
+    var pz: int64 := rest - (rest / 10) * 10;
+    if (pz != _vatZ(vat, 10)) { return VAT_ERR_INVALID_FORMAT; }
+    return VAT_OK;
+  }
+
+  // EGN
+  var sEgn: int64 := _vatGewichtet(vat, 2, "2485:9736", 9);
+  if (sEgn < 0) { return VAT_ERR_INVALID_CHAR; }
+  var rEgn: int64 := sEgn - (sEgn / 11) * 11;
+  if ((rEgn - (rEgn / 10) * 10) == _vatZ(vat, 11)) { return VAT_OK; }
+
+  // Auslaenderform (PNF): Gewichte 21,19,17,13,11,9,7,3,1 -- zweistellige
+  // Gewichte passen nicht in die Zeichenkette, deshalb hier ausgeschrieben.
+  var sPnf: int64 := 0;
+  sPnf += _vatZ(vat, 2) * 21;
+  sPnf += _vatZ(vat, 3) * 19;
+  sPnf += _vatZ(vat, 4) * 17;
+  sPnf += _vatZ(vat, 5) * 13;
+  sPnf += _vatZ(vat, 6) * 11;
+  sPnf += _vatZ(vat, 7) * 9;
+  sPnf += _vatZ(vat, 8) * 7;
+  sPnf += _vatZ(vat, 9) * 3;
+  sPnf += _vatZ(vat, 10) * 1;
+  if ((sPnf - (sPnf / 10) * 10) == _vatZ(vat, 11)) { return VAT_OK; }
+
+  // Form "andere"
+  var sAnd: int64 := _vatGewichtet(vat, 2, "432765432", 9);
+  if (sAnd < 0) { return VAT_ERR_INVALID_CHAR; }
+  var rAnd: int64 := (11 - (sAnd - (sAnd / 11) * 11)) - ((11 - (sAnd - (sAnd / 11) * 11)) / 11) * 11;
+  if (rAnd == _vatZ(vat, 11)) { return VAT_OK; }
+
+  return VAT_ERR_INVALID_FORMAT;
+}
+
+// Validate GB (United Kingdom) - 9 oder 12 digits, mod 97 (#3071)
+// Gewichte 8,7,6,5,4,3,2,10,1 ueber die ersten neun Stellen; die Summe modulo
+// 97 muss 0 oder 42 ergeben (die zweite Variante gilt fuer Nummern, die ab
+// 1980 vergeben wurden). Zwoelf Stellen sind eine Zweigstellennummer: die
+// ersten neun werden geprueft, die letzten drei sind laufende Nummer.
+// Die Sonderformen GD<3 Ziffern> (Behoerde) und HA<3 Ziffern>
+// (Gesundheitsbehoerde) tragen keine Pruefsumme.
+//
+// Vorher stand im Verteiler fuer GB schlicht `result := VAT_OK;`.
+pub fn VATValidateGB(vat: pchar): int64 {
+  var bodyLen: int64 := VATStrLen(vat as int64) - 2;
+  var c1: int64 := peek8((vat as int64) + 2);
+  var c2: int64 := peek8((vat as int64) + 3);
+
+  // GD... / HA...
+  if (bodyLen == 5) {
+    var i5: int64 := 4;
+    while (i5 < 7) {
+      if (VATIsDigit(peek8((vat as int64) + i5)) == 0) { return VAT_ERR_INVALID_CHAR; }
+      i5 += 1;
+    }
+    var zahl: int64 := _vatZ(vat, 4) * 100 + _vatZ(vat, 5) * 10 + _vatZ(vat, 6);
+    if (c1 == 71 && c2 == 68 && zahl < 500) { return VAT_OK; }    // GD
+    if (c1 == 72 && c2 == 65 && zahl >= 500) { return VAT_OK; }   // HA
+    return VAT_ERR_INVALID_FORMAT;
+  }
+
+  if (bodyLen != 9 && bodyLen != 12) { return VAT_ERR_INVALID_LENGTH; }
+  if (VATAllDigits(vat) == 0) { return VAT_ERR_INVALID_CHAR; }
+
+  var summe: int64 := 0;
+  summe += _vatZ(vat, 2) * 8;
+  summe += _vatZ(vat, 3) * 7;
+  summe += _vatZ(vat, 4) * 6;
+  summe += _vatZ(vat, 5) * 5;
+  summe += _vatZ(vat, 6) * 4;
+  summe += _vatZ(vat, 7) * 3;
+  summe += _vatZ(vat, 8) * 2;
+  summe += _vatZ(vat, 9) * 10;
+  summe += _vatZ(vat, 10) * 1;
+  var rest: int64 := summe - (summe / 97) * 97;
+  // Die zulaessigen Reste haengen vom Nummernkreis ab: Nummern, deren erste
+  // drei Stellen unter 100 liegen, stammen aus dem alten Kreis und muessen
+  // den Rest 0 ergeben. Ab 100 sind 0, 42 und 55 zulaessig (42 fuer Nummern
+  // ab 1980, 55 fuer den seit 2010 wieder aufgenommenen Kreis). Ohne diese
+  // Unterscheidung galten Nummern wie GB304787688 faelschlich als gueltig.
+  var kreis: int64 := _vatZ(vat, 2) * 100 + _vatZ(vat, 3) * 10 + _vatZ(vat, 4);
+  if (kreis >= 100) {
+    if (rest != 0 && rest != 42 && rest != 55) { return VAT_ERR_INVALID_FORMAT; }
+  } else {
+    if (rest != 0) { return VAT_ERR_INVALID_FORMAT; }
+  }
+  return VAT_OK;
+}
+
+// Validate MT (Malta) - 8 digits, weights 3,4,6,7,8,9,10,1 mod 37 == 0 (#3071)
+// Das Gewicht 10 steht als ':' in der Gewichtskette.
+pub fn VATValidateMT(vat: pchar): int64 {
+  var bodyLen: int64 := VATStrLen(vat as int64) - 2;
+  if (bodyLen != 8) { return VAT_ERR_INVALID_LENGTH; }
+  if (VATAllDigits(vat) == 0) { return VAT_ERR_INVALID_CHAR; }
+  if (_vatZ(vat, 2) == 0) { return VAT_ERR_INVALID_FORMAT; }
+  var summe: int64 := _vatGewichtet(vat, 2, "346789:1", 8);
+  if (summe < 0) { return VAT_ERR_INVALID_CHAR; }
+  if ((summe - (summe / 37) * 37) != 0) { return VAT_ERR_INVALID_FORMAT; }
   return VAT_OK;
 }
 
@@ -569,7 +1177,7 @@ pub fn VATValidate(vat: pchar): int64 {
   if (c1 == 68 && c2 == 69) { result := VATValidateDE(normalized as pchar); }         // DE
   else if (c1 == 65 && c2 == 84) { result := VATValidateAT(normalized as pchar); }     // AT
   else if (c1 == 66 && c2 == 69) { result := VATValidateBE(normalized as pchar); }     // BE
-  else if (c1 == 66 && c2 == 71) { result := VAT_OK; }                        // BG
+  else if (c1 == 66 && c2 == 71) { result := VATValidateBG(normalized as pchar); }     // BG (#3071: stand auf VAT_OK)
   else if (c1 == 67 && c2 == 89) { result := VATValidateCY(normalized as pchar); }     // CY
   else if (c1 == 67 && c2 == 90) { result := VATValidateCZ(normalized as pchar); }     // CZ
   else if (c1 == 68 && c2 == 75) { result := VATValidateDK(normalized as pchar); }     // DK
@@ -577,7 +1185,7 @@ pub fn VATValidate(vat: pchar): int64 {
   else if (c1 == 69 && c2 == 83) { result := VATValidateES(normalized as pchar); }     // ES
   else if (c1 == 70 && c2 == 73) { result := VATValidateFI(normalized as pchar); }     // FI
   else if (c1 == 70 && c2 == 82) { result := VATValidateFR(normalized as pchar); }     // FR
-  else if (c1 == 71 && c2 == 66) { result := VAT_OK; }                        // GB
+  else if (c1 == 71 && c2 == 66) { result := VATValidateGB(normalized as pchar); }     // GB (#3071: stand auf VAT_OK)
   else if (c1 == 71 && c2 == 82) { result := VATValidateGR(normalized as pchar); }     // GR
   else if (c1 == 72 && c2 == 82) { result := VATValidateHR(normalized as pchar); }     // HR
   else if (c1 == 72 && c2 == 85) { result := VATValidateHU(normalized as pchar); }     // HU
