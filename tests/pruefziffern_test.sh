@@ -74,8 +74,11 @@ fn main(): int64 {
   z("CAS 7732-18-5 Wasser", CASValidate("7732-18-5" as int64), 0);
   z("BSN 111222333", NLBSNValidate("111222333" as int64), 0);
   z("AHV 756.1234.5678.97", CHAHVValidate("756.1234.5678.97" as int64), 0);
-  z("Luhn 79927398713 gueltig", LuhnValidate("79927398713"), 1);
-  z("Luhn 79927398714 falsch", LuhnValidate("79927398714"), 0);
+  // #3070: bis 1.3.1B lieferte LuhnValidate hier 1 fuer gueltig und 0 fuer
+  // ungueltig -- invertiert gegenueber jeder anderen Zeile dieser Liste. Seit
+  // dem Fix gilt auch hier 0 = gueltig, 3 = Pruefsumme falsch.
+  z("Luhn 79927398713 gueltig", LuhnValidate("79927398713"), 0);
+  z("Luhn 79927398714 falsch", LuhnValidate("79927398714"), 3);
   return 0;
 }
 EOF
