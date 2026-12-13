@@ -23,6 +23,7 @@ unit std.hash;
 import std.alloc;
 import std.string;
 import std.crypto.sha512;  // #2096: SHA-512-Kern, hier nur weitergeleitet
+import std.crypto.sha256;  // #3005: HashSHA256Bytes kommt von dort, nicht von hier
 
 // FFI: libcrypt (bcrypt via crypt())
 extern fn crypt(key: int64, setting: int64): int64 link "libcrypt.so.1";
@@ -30,8 +31,19 @@ extern fn crypt(key: int64, setting: int64): int64 link "libcrypt.so.1";
 // FFI: libsodium (Argon2id via crypto_pwhash_str)
 extern fn crypto_pwhash_str(out: int64, passwd: int64, passwdlen: int64, opslimit: int64, memlimit: int64): int64 link "libsodium.so.23";
 extern fn crypto_pwhash_str_verify(str: int64, passwd: int64, passwdlen: int64): int64 link "libsodium.so.23";
+// #2989: rohe Schluesselableitung mit frei waehlbarer Ausgabelaenge. Ohne die
+// gab es keinen Weg zu einem vollstaendigen Argon2id-Ergebnis -- nur den
+// Zeichenkettenform-Aufruf darueber, der ein fertiges "$argon2id$..." liefert.
+extern fn crypto_pwhash(out: int64, outlen: int64, passwd: int64, passwdlen: int64,
+                        salt: int64, opslimit: int64, memlimit: int64,
+                        alg: int64): int64 link "libsodium.so.23";
 
 con CRYPTO_PWHASH_STRBYTES: int64 := 128;
+// crypto_pwhash verlangt GENAU 16 Byte Salz (crypto_pwhash_SALTBYTES) und
+// nimmt den Algorithmus als Nummer: 2 ist Argon2id v1.3.
+pub con ARGON2_SALT_BYTES:  int64 := 16;
+pub con ARGON2_HASH_BYTES:  int64 := 32;
+con CRYPTO_PWHASH_ALG_ARGON2ID13: int64 := 2;
 con CRYPTO_PWHASH_OPSLIMIT_INTERACTIVE: int64 := 2;
 con CRYPTO_PWHASH_MEMLIMIT_INTERACTIVE: int64 := 67108864;
 
@@ -1453,6 +1465,33 @@ pub fn VerifyHash(data: pchar, algorithm: int64, expected_hex: pchar): bool {
 
 con PBKDF2_ITERATIONS: int64 := 600000;
 
+// 64 Hexzeichen fuer 32 Byte, dazu die abschliessende 0.
+pub con HASH_HEX64_BUF: int64 := 65;
+
+// Gemeinsame Hexausgabe fuer die Passwort-Hashes. Grossbuchstaben wie bisher,
+// damit sich gespeicherte Werte nicht aendern.
+fn hashBytesNachHex(roh: int64, len: int64, outBuf: pchar): void {
+  var i: int64 := 0;
+  while (i < len) {
+    var b: int64 := peek8(roh + i) & 255;
+    var hi: int64 := (b >> 4) & 15;
+    var lo: int64 := b & 15;
+    if (hi < 10) { poke8(outBuf as int64 + i * 2, 48 + hi); }
+    else         { poke8(outBuf as int64 + i * 2, 55 + hi); }
+    if (lo < 10) { poke8(outBuf as int64 + i * 2 + 1, 48 + lo); }
+    else         { poke8(outBuf as int64 + i * 2 + 1, 55 + lo); }
+    i += 1;
+  }
+  poke8(outBuf as int64 + len * 2, 0);
+}
+
+// Gegenstueck zu HashPBKDF2Hex und HashArgon2Hex, die je Aufruf einen eigenen
+// Puffer anlegen (#2988). Wer die Zeichenkette nur liest und gleich vergleicht,
+// nimmt besser die *Into-Form und spart die Freigabe.
+pub fn HashHexFree(hex: pchar): void {
+  if ((hex as int64) != 0) { free(hex as int64, HASH_HEX64_BUF); }
+}
+
 pub fn HashPBKDF2(password: pchar, salt: pchar, iterations: int64): int64 {
   if (iterations <= 0) { iterations := PBKDF2_ITERATIONS; }
   var plen: int64 := StrLen(password);
@@ -1468,19 +1507,41 @@ pub fn HashPBKDF2Default(password: pchar, salt: pchar): int64 {
   return HashPBKDF2(password, salt, PBKDF2_ITERATIONS);
 }
 
+// #2989: Die vollen 32 Byte, die PBKDF2 ohnehin rechnet. Die int64-Form
+// darueber gibt davon 8 Byte zurueck und taugt damit weder zum Speichern eines
+// Passworts noch zum Ableiten eines Schluessels -- 64 Bit sind vorberechenbar,
+// gleichgueltig wie viele Runden davor laufen.
+//
+// out zeigt auf 32 Byte beim Aufrufer.
+pub fn HashPBKDF2Bytes(password: pchar, salt: pchar, iterations: int64,
+                       out: int64): void {
+  if (iterations <= 0) { iterations := PBKDF2_ITERATIONS; }
+  PBKDF2HMACSHA256Bytes(password as int64, StrLen(password),
+                        salt as int64, StrLen(salt), iterations, out);
+}
+
+// Hexdarstellung der vollen 32 Byte in einen Puffer des Aufrufers.
+// outBuf braucht HASH_HEX64_BUF (65) Byte: 64 Zeichen und die 0.
+pub fn HashPBKDF2HexInto(password: pchar, salt: pchar, iterations: int64,
+                         outBuf: pchar): void {
+  var roh: int64 := alloc(ARGON2_HASH_BYTES);
+  HashPBKDF2Bytes(password, salt, iterations, roh);
+  hashBytesNachHex(roh, ARGON2_HASH_BYTES, outBuf);
+  free(roh, ARGON2_HASH_BYTES);
+}
+
+// #2988: Hier stand ein STRING-LITERAL als Schreibpuffer. Jeder Aufruf gab
+// denselben Zeiger zurueck und ueberschrieb das Ergebnis des vorherigen -- wer
+// zwei Hashes verglich, also der Normalfall bei einer Passwortpruefung,
+// verglich zweimal denselben Wert und bekam immer "gleich". Dazu kommt, dass
+// Literale im Erzeugnis nicht beschreibbar sein muessen.
+//
+// Jetzt ein eigener Puffer je Aufruf. Der Aufrufer gibt ihn mit HashHexFree
+// zurueck; wer keinen Besitz uebernehmen will, nimmt HashPBKDF2HexInto.
 pub fn HashPBKDF2Hex(password: pchar, salt: pchar, iterations: int64): pchar {
-  var hash: int64 := HashPBKDF2(password, salt, iterations);
-  var hex: pchar := "                                ";
-  var pos: int64 := 0;
-  var i: int64 := 60;
-  while (i >= 0) {
-    var nibble: int64 := (hash >> i) & 15;
-    if (nibble < 10) { hex[pos] := 48 + nibble; } else { hex[pos] := 55 + nibble; }
-    pos += 1;
-    i -= 4;
-  }
-  hex[pos] := 0;
-  return hex;
+  var hex: int64 := alloc(HASH_HEX64_BUF);
+  HashPBKDF2HexInto(password, salt, iterations, hex as pchar);
+  return hex as pchar;
 }
 
 // ============================================================================
@@ -1707,27 +1768,85 @@ pub fn HashArgon2(password: pchar, salt: pchar): int64 {
                       ARGON2_DEFAULT_ITERATIONS, ARGON2_DEFAULT_PARALLELISM);
 }
 
-pub fn HashArgon2Hex(password: pchar, salt: pchar): pchar {
-  var hash: int64 := HashArgon2(password, salt);
-  var hex: pchar := "                                ";
-  var pos: int64 := 0;
-  var i: int64 := 60;
-  while (i >= 0) {
-    var nibble: int64 := (hash >> i) & 15;
-    if (nibble < 10) { hex[pos] := 48 + nibble; } else { hex[pos] := 55 + nibble; }
-    pos += 1;
-    i -= 4;
+// #2989: Echtes Argon2id mit voller Ausgabelaenge, ueber libsodium. Die
+// Funktionen HashArgon2d/i/id darueber sind KEIN Argon2 -- sie falten SHA-256
+// und FNV-1a zu einem int64 zusammen (siehe Argon2F); als Passwort-Hash sind
+// sie wertlos, weil ihnen die Speicherhaerte ebenso fehlt wie die Breite.
+// Hier laeuft die Ableitung durch dieselbe Bibliothek, die auch
+// HashArgon2idStr benutzt.
+//
+// salt wird auf genau ARGON2_SALT_BYTES gebracht: laengeres Salz wird
+// abgeschnitten, kuerzeres mit Nullen aufgefuellt. Das ist eine Vorgabe von
+// crypto_pwhash und keine Wahl -- deshalb steht sie hier und nicht beim
+// Aufrufer, der sie sonst stillschweigend falsch machen wuerde.
+// Rueckgabe: true, wenn die Ableitung gelang (sonst reicht der Speicher nicht).
+pub fn HashArgon2idBytes(password: pchar, salt: pchar,
+                         out: int64, outLen: int64): bool {
+  var s16: int64 := alloc(ARGON2_SALT_BYTES);
+  var slen: int64 := StrLen(salt);
+  var i: int64 := 0;
+  while (i < ARGON2_SALT_BYTES) {
+    if (i < slen) { poke8(s16 + i, peek8(salt as int64 + i)); }
+    else          { poke8(s16 + i, 0); }
+    i += 1;
   }
-  hex[pos] := 0;
-  return hex;
+  var rc: int64 := crypto_pwhash(out, outLen, password as int64, StrLen(password),
+                                 s16, CRYPTO_PWHASH_OPSLIMIT_INTERACTIVE,
+                                 CRYPTO_PWHASH_MEMLIMIT_INTERACTIVE,
+                                 CRYPTO_PWHASH_ALG_ARGON2ID13);
+  free(s16, ARGON2_SALT_BYTES);
+  return rc == 0;
 }
 
+// Hexdarstellung der vollen 32 Byte in einen Puffer des Aufrufers (65 Byte).
+// Rueckgabe wie bei HashArgon2idBytes; bei false bleibt outBuf eine leere
+// Zeichenkette, damit kein halb gefuellter Puffer als Hash durchgeht.
+pub fn HashArgon2HexInto(password: pchar, salt: pchar, outBuf: pchar): bool {
+  var roh: int64 := alloc(ARGON2_HASH_BYTES);
+  var ok: bool := HashArgon2idBytes(password, salt, roh, ARGON2_HASH_BYTES);
+  if (ok) { hashBytesNachHex(roh, ARGON2_HASH_BYTES, outBuf); }
+  else    { poke8(outBuf as int64, 0); }
+  free(roh, ARGON2_HASH_BYTES);
+  return ok;
+}
+
+// #2988 und #2989: vorher ein String-Literal als Schreibpuffer und nur 64 Bit
+// Inhalt, gefaltet aus der Pseudo-Argon2-Kette. Jetzt ein eigener Puffer je
+// Aufruf mit 64 Hexzeichen aus echtem Argon2id. Freigabe mit HashHexFree.
+pub fn HashArgon2Hex(password: pchar, salt: pchar): pchar {
+  var hex: int64 := alloc(HASH_HEX64_BUF);
+  var ok: bool := HashArgon2HexInto(password, salt, hex as pchar);
+  return hex as pchar;
+}
+
+// #2988: Das hier war `return "";` -- ein Stub, der eine leere Zeichenkette als
+// Ergebnis ausgab. Jetzt die Zeichenkettenform von Argon2id, wie sie auch
+// HashArgon2idStr liefert: "$argon2id$v=19$m=...,t=...,p=...$salz$hash", also
+// mit allen Parametern, die zum Pruefen noetig sind. Das Salz erzeugt
+// libsodium selbst; der salt-Parameter bleibt deshalb unbenutzt und ist nur
+// noch der Form halber da.
+//
+// Rueckgabe 0, wenn die Ableitung nicht gelang -- NICHT eine leere
+// Zeichenkette, die sich wie ein Ergebnis anfuehlt.
 pub fn HashArgon2Formatted(password: pchar, salt: pchar): pchar {
-  return "";
+  var buf: int64 := alloc(CRYPTO_PWHASH_STRBYTES);
+  var n: int64 := crypto_pwhash_str(buf, password as int64, StrLen(password),
+                                    CRYPTO_PWHASH_OPSLIMIT_INTERACTIVE,
+                                    CRYPTO_PWHASH_MEMLIMIT_INTERACTIVE);
+  if (n != 0) { free(buf, CRYPTO_PWHASH_STRBYTES); return 0 as pchar; }
+  return buf as pchar;
 }
 
-pub fn Argon2Verify(password: pchar, hash: int64): bool {
-  return false;
+// Gegenstueck zu HashArgon2Formatted: prueft ein Passwort gegen die
+// Zeichenkettenform. Vorher hiess diese Funktion Argon2Verify, nahm einen
+// int64-"Hash" und gab IMMER false zurueck -- mit 64 Bit aus der
+// Pseudo-Argon2-Kette war nichts anderes moeglich. Die alte Signatur ist
+// entfallen, weil eine Pruefung, die nie zustimmt, schlimmer ist als keine:
+// sie sieht nach einer Pruefung aus.
+pub fn Argon2VerifyFormatted(stored: pchar, password: pchar): bool {
+  if ((stored as int64) == 0) { return false; }
+  return crypto_pwhash_str_verify(stored as int64, password as int64,
+                                  StrLen(password)) == 0;
 }
 
 pub fn HashArgon2idStr(password: pchar, outBuf: pchar): bool {
@@ -2047,14 +2166,14 @@ pub fn SHA256Hash(data: pchar): int64 {
   return out;
 }
 
-// WP-PQC-02: hash arbitrary bytes into caller-allocated 32-byte digest
-pub fn HashSHA256Bytes(data: int64, len: int64, out: int64): void {
-  var ctx: int64 := alloc(SHA256_CTX_SIZE);
-  SHA256Init(ctx);
-  SHA256Update(ctx, data, len);
-  SHA256Final(ctx, out);
-  free(ctx, SHA256_CTX_SIZE);
-}
+// #3005: HashSHA256Bytes stand hier UND in std.crypto.sha256, mit derselben
+// Bedeutung. Wer beide Ketten importierte, kam nicht durch die sema -- auch
+// dann nicht, wenn er die Funktion gar nicht aufrief; std.db.postgres musste
+// deshalb auf GetHostByName verzichten und eine eigene IPv4-Zerlegung tragen.
+//
+// Die Kopie ist hier entfallen und wird aus std.crypto.sha256 weitergereicht.
+// Dort ist der kanonische Ort: diese Fassung rechnet ueber SHA-NI, wenn die
+// CPU es kann (#2391), die hiesige haette das nie bekommen.
 
 // ============================================================================
 // FEAT-07: HMAC-SHA256
