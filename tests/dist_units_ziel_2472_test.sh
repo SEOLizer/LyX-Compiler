@@ -94,6 +94,7 @@ pr ok "die x86-64-Ziele stehen auf host"
 # Der Compiler kommt aus der Umgebung (#1707): ein Lauf mit LYXC=/pfad/neu
 # soll DIESEN Compiler befragen und nicht still ./lyxc aus dem Repo.
 LYXC="${LYXC:-$ROOT/lyxc}"
+. "$ROOT/tests/lib/lyxc_guard.sh"   # #1294: jeder lyxc-Aufruf unter Grenze
 if [ -x "$LYXC" ]; then
   GUELTIG="$("$LYXC" --config 2>/dev/null | sed -n '/Targets (--target=)/,/Formats (--format=)/p' \
              | tr ',' '\n' | sed -e 's/^[^:]*://' -e 's/(.*//' -e 's/[^A-Za-z0-9_.-]//g' | grep -v '^$')"
