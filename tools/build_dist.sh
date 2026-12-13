@@ -202,7 +202,12 @@ BACKEND_TABELLE=(
   # ueber .data samt DIR64-Relocs. Wie linux-arm64 und macos-arm64 steht es
   # NICHT in der Vorgabe: ein ARM64-PE laeuft hier nicht, der Zustand ist am
   # Erzeugnis belegt (tests/win_arm64_builtins_2795_test.sh) und nicht im Lauf.
-  # Der Baumname win_arm64 ist der aus LyuArchName (src/lyu_reader.lyx).
+  # Die Spalte 2 ist der SCHALTERWERT fuer --target, nicht der Baumname: hier
+  # stand `win_arm64` (der Name aus LyuArchName, src/lyu_reader.lyx). lyxc
+  # kennt den nicht und brach mit -- target: unbekanntes Ziel win_arm64 -- ab
+  # -- Compiler FEHLGESCHLAGEN, 0 von 517 Units, 0 von 91 Beispielen, und das
+  # ohne jede andere Ursache als den Namen. Gueltig ist, was `lyxc --config`
+  # auflistet; tests/dist_units_ziel_2472_test.sh misst jede Zeile dagegen.
   #
   # selbstbaubar=ja ist GEMESSEN: `lyxc --std-path=. --target=windows-arm64
   # src/lyxc.lyx` liefert 10.326.528 Byte, Machine 0xAA64, vier Sektionen,
@@ -211,7 +216,7 @@ BACKEND_TABELLE=(
   # Die Pfad-Ids 546..549 (mmap, newfstatat, readlinkat, symlinkat) haben
   # weiter keine Win32-Strecke -- #2800; ihr Rumpf ist ein lauter Abbruch,
   # kein Bauabbruch, genau wie der win64-Weg Code durchlaesst, der nie laeuft.
-  "windows-arm64|win_arm64|pe|lyxc.exe|ja|ziel"
+  "windows-arm64|windows-arm64|pe|lyxc.exe|ja|ziel"
   "lyxos|lyxos|elf|lyxc|nein|ziel"
 )
 # Vorgabe: nur die zwei Ziele, die hier gemessen laufen. Die uebrigen baut man
