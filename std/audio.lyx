@@ -82,46 +82,52 @@ pub fn MP3Parse(path: pchar, ref info: AudioInfo): int64 {
   if (peek8(buf + 0) == 73 && peek8(buf + 1) == 68 && peek8(buf + 2) == 51) {
     var id3sz: int64;
     id3sz := 0;
-    var b4: int8;
-    var b5: int8;
     var b6: int8;
     var b7: int8;
-    b4 := peek8(buf + 4);
-    b5 := peek8(buf + 5);
+    // #3038: Der ID3v2-Header ist zehn Byte lang -- "ID3", zwei Byte Version,
+    // ein Byte Flags, dann VIER BYTE GROESSE AB OFFSET 6. Gelesen wurde 4..7,
+    // also das zweite Versionsbyte, die Flags und die ersten zwei
+    // Groessenbytes. An einer von ffmpeg erzeugten Datei
+    // (49 44 33 04 00 00 00 00 00 22) ergab das 0 statt 34.
+    //
+    // Die Groesse steht synchsafe: je Byte tragen nur die unteren sieben Bit,
+    // das oberste ist immer 0, damit im Tag nie eine Folge entsteht, die ein
+    // Decoder fuer einen Frame-Sync haelt. Der alte Kommentar behauptete fuer
+    // v2.3 eine gewoehnliche Big-Endian-Zahl; das gilt fuer die TAG-Groesse in
+    // keiner Fassung (2.2, 2.3, 2.4). Unterhalb von 128 je Byte stimmen beide
+    // Rechnungen ueberein -- deshalb faellt der Unterschied erst bei Tags ab
+    // 128 Byte auf, und dort dann um ein Vielfaches.
     b6 := peek8(buf + 6);
     b7 := peek8(buf + 7);
-    // ID3v2.3 uses 4-byte big-endian integer (NOT synchsafe!)
-    id3sz := (b4 << 24) | (b5 << 16) | (b6 << 8) | b7;
-    // Debug output (split: 10 args exceeds 6-arg Print limit)
-    Print("ID3: b4=", b4, " b5=", b5, " b6=", b6);
-    PrintLn(" b7=", b7, " id3sz=", id3sz);
-    // If size is 0 or too small, use fallback position
-    if (id3sz < 1000) {
-      id3sz := 9000;
-    }
+    var b8: int8 := peek8(buf + 8);
+    var b9: int8 := peek8(buf + 9);
+    id3sz := ((b6 & 127) << 21) | ((b7 & 127) << 14) | ((b8 & 127) << 7) | (b9 & 127);
+    // Kein Ersatzwert. Frueher stand hier `if (id3sz < 1000) { id3sz := 9000; }`
+    // -- eine erfundene Zahl, die die Frame-Suche bei 9010 beginnen liess und
+    // damit bei einer 8585 Byte grossen Datei HINTER dem Dateiende. Ein Tag
+    // darf klein sein; 34 Byte sind ein gueltiger Wert, kein Fehler.
     info.dataOffset := 10 + id3sz;
+    if (info.dataOffset >= bytesRead) {
+      // Die angegebene Tag-Groesse reicht ueber das Gelesene hinaus: dann ist
+      // entweder der Tag groesser als der Puffer oder die Angabe kaputt. Beides
+      // ist ein Fehler und wird gemeldet, nicht geraten.
+      free(buf, 32768);
+      return AUDIO_ERROR;
+    }
   }
   
-  // Debug: print start position
-  PrintLn("Searching from pos=", info.dataOffset);
-  
+  // #3038: Hier standen drei Debug-Ausgaben (Startposition und die ersten 16
+  // Bytes). Eine Bibliotheksfunktion schreibt nicht auf stdout -- bei einem
+  // Programm, das PCM nach stdout gibt, landen sie mitten in den Audiodaten.
   // Find sync - MP3 frame sync is 0xFF followed by 0xFx or 0xEx
   pos := info.dataOffset;
   var found: bool;
   found := false;
   
-  // Show first few bytes at start position
-  PrintStr("First bytes at pos: ");
-  var i: int64;
-  i := 0;
-  while (i < 16) {
-    PrintInt(peek8(buf + pos + i));
-    PrintStr(" ");
-    i += 1;
-  }
-  PrintStr("\n");
-  
-  while (pos < 32768 - 4) {
+  // #3038: Die Schleife lief bis 32768, also ueber das tatsaechlich Gelesene
+  // hinaus und durch nicht beschriebenen Speicher. Grenze ist, was im Puffer
+  // steht.
+  while (pos < bytesRead - 4) {
     var b0: int64;
     var b1: int64;
     b0 := peek8(buf + pos);
@@ -135,24 +141,40 @@ pub fn MP3Parse(path: pchar, ref info: AudioInfo): int64 {
   }
    
   if (!found) {
+    // fd ist oben nach dem Lesen bereits geschlossen -- ein zweites close
+    // traefe eine fremde, inzwischen vergebene Nummer.
     free(buf, 32768);
-    close(fd);
     return AUDIO_ERROR;
   }
   
   // Parse header
-  var hdr: int32;
-  hdr := ((peek8(buf + pos + 3) << 24) | (peek8(buf + pos + 2) << 16) |
-          (peek8(buf + pos + 1) << 8) | peek8(buf + pos)) as int32;
+  //
+  // #3038: Der Frame-Header war BYTEVERKEHRT zusammengesetzt -- das erste
+  // gelesene Byte landete ganz unten. Ein MPEG-Audio-Header steht big-endian:
+  // das Sync-Byte 0xFF ist das HOECHSTWERTIGE. Die Feldpositionen darunter
+  // rechnen alle mit der Big-Endian-Lage, passten also zu keinem Feld.
+  // An FF FB 40 C0 (MPEG-1 Layer III, 44100, mono) gemessen:
+  //   verkehrt (0xC040FBFF) -> mv = 0 (MPEG 2.5), srIdx trifft nichts
+  //                            -> sampleRate 0, Bitrate 0, Dauer erfunden
+  //   richtig  (0xFFFB40C0) -> mv = 3, brIdx = 4, srIdx = 0, cm = 3
+  // Dass `channels` trotzdem stimmte, war Zufall: `hdr & 3` traf die unteren
+  // zwei Bit des Sync-Bytes, und die sind bei jedem Frame 1 -- also immer
+  // "mono", bei einer Monodatei zufaellig richtig.
+  var hdr: int64;
+  hdr := (peek8(buf + pos) << 24) | (peek8(buf + pos + 1) << 16) |
+         (peek8(buf + pos + 2) << 8) | peek8(buf + pos + 3);
   
   var brIdx: int8;
   brIdx := (hdr >> 12) & 15;
+  // #3038: Die Abtastrate steht in den Bits 11..10, nicht 9..8, und der
+  // Kanalmodus in 7..6, nicht 1..0. Die beiden Schiebeweiten waren um 2 bzw.
+  // um 6 Stellen daneben.
   var srIdx: int8;
-  srIdx := (hdr >> 8) & 3;
+  srIdx := (hdr >> 10) & 3;
   var mv: int8;
   mv := (hdr >> 19) & 3;
   var cm: int8;
-  cm := hdr & 3;
+  cm := (hdr >> 6) & 3;
   
   // Bitrate
   var br: int64;
@@ -220,8 +242,16 @@ pub fn MP3Parse(path: pchar, ref info: AudioInfo): int64 {
     info.durationMs := (info.dataSize * 8) / br;
   }
   
+  // #3038: Ohne gueltigen Header gab es weder Abtastrate noch Bitrate, die
+  // Funktion meldete aber AUDIO_OK und lieferte sampleRate 0. Wer damit ein
+  // Geraet einrichtet, rechnet mit 0 Hz.
+  if (info.sampleRate < 1) {
+    free(buf, 32768);
+    return AUDIO_ERROR;
+  }
+  
+  // fd ist oben nach dem Lesen geschlossen; kein zweites close.
   free(buf, 32768);
-  close(fd);
   return AUDIO_OK;
 }
 
