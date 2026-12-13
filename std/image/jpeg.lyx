@@ -87,27 +87,42 @@ fn jpgReadBits(buf: int64, bufLen: int64, bitPos: int64, n: int64): int64 {
 // htab: pointer to huffman table (JCX_HTAB + tableIdx * 2176)
 // Returns symbol byte value, or -1 on error. Advances pBitPos by reference (via out param).
 fn jpgHuffDecode(buf: int64, bufLen: int64, htab: int64, bitPos: int64, pOutLen: int64): int64 {
-    var code:   int64 := 0;
-    var length: int64 := 0;
-    var valIdx: int64 := 0;
-    var done:   int64 := 0;
+    // #3041: Hier stand eine Dekodierung, die den gelesenen Code ROH gegen die
+    // Anzahl der Codes dieser Laenge haelt (`if (code < cnt)`) und danach
+    // `code := (code - cnt + 1) << 1` rechnet -- der Bestand kommentierte diese
+    // Zeile selbst mit "Wait, this resets code...". Beides ist falsch.
+    //
+    // Ein JPEG-Huffman-Code ist KANONISCH: die Codes einer Laenge sind
+    // fortlaufend, und die erste Codenummer einer Laenge ergibt sich aus der
+    // vorigen: firstCode(l) = (firstCode(l-1) + counts[l-1]) << 1. Verglichen
+    // werden muss also der ABSTAND zum Startcode dieser Laenge, nicht der Code
+    // selbst (T.81, Abschnitt F.2.2.3, Figuren F.16/F.19 -- MINCODE/VALPTR).
+    //
+    // Der rohe Vergleich trifft nur zu, solange firstCode(l) == 0 ist, also im
+    // Allgemeinen nie: schon die erste Tabelle, die eine Laenge ueberspringt,
+    // laeuft auseinander. Gemessen war die Folge, dass KEIN einziges Baseline-
+    // JPEG dekodierte -- der erste DC-Code fiel durch alle 16 Laengen, die
+    // Funktion gab -1, und JpegDecode brach mit scanErr ab.
+    var code:      int64 := 0;
+    var firstCode: int64 := 0;   // MINCODE der aktuellen Laenge
+    var length:    int64 := 0;
+    var valIdx:    int64 := 0;   // VALPTR: Index des ersten Werts dieser Laenge
+    var done:      int64 := 0;
     while (done == 0 && length < 16) {
         var nextBit: int64 := jpgReadBits(buf, bufLen, bitPos + length, 1);
         if (nextBit < 0) { done := 2; }
         if (done == 0) {
             code := (code << 1) | nextBit;
             length += 1;
-            // Count codes of this length
             var cnt: int64 := peek64(htab + JHT_COUNTS + (length - 1) * 8);
-            if (code < cnt) {
-                // This code is valid — find the symbol
-                var symIdx: int64 := valIdx + code;
+            if (cnt > 0 && code - firstCode < cnt) {
+                var symIdx: int64 := valIdx + (code - firstCode);
                 var sym: int64 := peek64(htab + JHT_VALUES + symIdx * 8);
                 poke64(pOutLen, length);
                 return sym;
             }
-            valIdx += cnt;
-            code := (code - cnt + 1) << 1;  // Wait, this resets code...
+            valIdx    := valIdx + cnt;
+            firstCode := (firstCode + cnt) << 1;
         }
     }
     return 0 - 1;
@@ -149,101 +164,90 @@ fn jpgBuildHuff(dhtData: int64, dhtLen: int64, ctx: int64): int64 {
 // Integer IDCT for one 8x8 block (AAN/Chen approximation, integer scaled ×256).
 // Writes 64 values into out[0..63] (in 8x8 row-major order), dequantized by qtable.
 // coeff: 64 int64 zigzag-order coefficients, qtable: 64 int64 quant table.
-fn jpgIDCT8x8(coeff: int64, qtable: int64, out: int64): void {
-    // Zigzag de-ordering indices (standard JPEG zigzag scan)
-    // We store a fixed zigzag table as 64 inline values.
-    // For simplicity, use natural order (already de-zigzagged by caller).
+// #3041: Die Kosinustabelle der IDCT.
+//
+// K(n, k) = c(k) * cos((2n+1) * k * pi / 16) / 2, mit c(0) = 1/sqrt(2) und
+// c(k) = 1 sonst, in Festkomma mit Skala 4096. Das ist genau die normierte
+// eindimensionale IDCT aus T.81 Anhang A.3.3 -- zweimal angewandt (Zeilen,
+// dann Spalten) ergibt sie die zweidimensionale Transformation ohne weiteren
+// Faktor.
+//
+// Hier stand vorher eine Butterfly-Form, die als "Chen integer approximation"
+// bezeichnet war, aber keine war: haelt man ihre Ausgabe gegen die exakte
+// Transformation, ist das Verhaeltnis nur fuer k = 0 und k = 4 konstant
+// (sqrt(2)); fuer k = 1, 2, 3, 5, 6, 7 schwankt es zwischen 1,84 und 3,06. Eine
+// skalierte IDCT hat ein KONSTANTES Verhaeltnis -- diese war schlicht falsch.
+// Jeder Frequenzanteil ausser dem Gleichanteil bekam damit ein eigenes,
+// falsches Gewicht. Messbar: ein Graustufen-Verlauf wich im Maximum um 6 ab,
+// obwohl kein Chroma-Weg beteiligt war.
+//
+// Die direkte Form kostet 8 Multiplikationen je Ausgabewert statt der 5 einer
+// schnellen Butterfly. Das ist die bewusste Wahl: nachrechenbar und richtig
+// vor schnell. Wer sie spaeter durch eine echte schnelle Form ersetzt, muss
+// genau diese Gegenprobe fahren (Verhaeltnis zur exakten Transformation je k,
+// und es muss konstant sein).
+fn jpgIdctK(i: int64): int64 {
+    if (i == 0) { return 1448; } if (i == 1) { return 2009; } if (i == 2) { return 1892; } if (i == 3) { return 1703; } if (i == 4) { return 1448; } if (i == 5) { return 1138; } if (i == 6) { return 784; } if (i == 7) { return 400; }
+    if (i == 8) { return 1448; } if (i == 9) { return 1703; } if (i == 10) { return 784; } if (i == 11) { return -400; } if (i == 12) { return -1448; } if (i == 13) { return -2009; } if (i == 14) { return -1892; } if (i == 15) { return -1138; }
+    if (i == 16) { return 1448; } if (i == 17) { return 1138; } if (i == 18) { return -784; } if (i == 19) { return -2009; } if (i == 20) { return -1448; } if (i == 21) { return 400; } if (i == 22) { return 1892; } if (i == 23) { return 1703; }
+    if (i == 24) { return 1448; } if (i == 25) { return 400; } if (i == 26) { return -1892; } if (i == 27) { return -1138; } if (i == 28) { return 1448; } if (i == 29) { return 1703; } if (i == 30) { return -784; } if (i == 31) { return -2009; }
+    if (i == 32) { return 1448; } if (i == 33) { return -400; } if (i == 34) { return -1892; } if (i == 35) { return 1138; } if (i == 36) { return 1448; } if (i == 37) { return -1703; } if (i == 38) { return -784; } if (i == 39) { return 2009; }
+    if (i == 40) { return 1448; } if (i == 41) { return -1138; } if (i == 42) { return -784; } if (i == 43) { return 2009; } if (i == 44) { return -1448; } if (i == 45) { return -400; } if (i == 46) { return 1892; } if (i == 47) { return -1703; }
+    if (i == 48) { return 1448; } if (i == 49) { return -1703; } if (i == 50) { return 784; } if (i == 51) { return 400; } if (i == 52) { return -1448; } if (i == 53) { return 2009; } if (i == 54) { return -1892; } if (i == 55) { return 1138; }
+    if (i == 56) { return 1448; } if (i == 57) { return -2009; } if (i == 58) { return 1892; } if (i == 59) { return -1703; } if (i == 60) { return 1448; } if (i == 61) { return -1138; } if (i == 62) { return 784; } if (i == 63) { return -400; }
+    return 0;
+}
 
-    // Dequantize: multiply each coeff by qtable entry (natural order after dezigzag)
-    var dq: int64 := alloc(512);  // 64 × 8 bytes
+// jpgIDCT8x8 — Dequantisierung und zweidimensionale IDCT.
+// coeff: 64 Koeffizienten in NATUERLICHER Ordnung (der Aufrufer hat bereits
+// entzickzackt), qtable: 64 Quantisierungsfaktoren, ebenfalls natuerlich
+// geordnet (#3041 -- im Datenstrom stehen sie zickzack).
+// out: 64 Werte, noch ohne den Pegelversatz von 128.
+fn jpgIDCT8x8(coeff: int64, qtable: int64, out: int64): void {
+    var dq: int64 := alloc(512);
+    var tmp: int64 := alloc(512);
+
     var qi: int64 := 0;
     while (qi < 64) {
         poke64(dq + qi * 8, peek64(coeff + qi * 8) * peek64(qtable + qi * 8));
         qi += 1;
     }
 
-    // Simplified 1D IDCT (Loeffler integer approximation, factor 8×)
-    // Apply 1D IDCT on rows, then columns.
-    // Using fixed-point integer math: scale factor 256.
-
-    // Row IDCT
+    // Durchgang 1: jede Zeile
     var row: int64 := 0;
     while (row < 8) {
-        var base: int64 := row * 8;
-        var s0: int64 := peek64(dq + base * 8);
-        var s1: int64 := peek64(dq + (base+1) * 8);
-        var s2: int64 := peek64(dq + (base+2) * 8);
-        var s3: int64 := peek64(dq + (base+3) * 8);
-        var s4: int64 := peek64(dq + (base+4) * 8);
-        var s5: int64 := peek64(dq + (base+5) * 8);
-        var s6: int64 := peek64(dq + (base+6) * 8);
-        var s7: int64 := peek64(dq + (base+7) * 8);
-
-        // Even part (Chen IDCT integer approximation ×8192)
-        var p0: int64 := (s0 + s4) * 4096;
-        var p4: int64 := (s0 - s4) * 4096;
-        var p2: int64 := s2 * 5793 + s6 * 2896;  // 5793≈√2*4096, 2896≈4096/√2
-        var p6: int64 := s2 * 2896 - s6 * 5793;
-        var t0: int64 := p0 + p2;
-        var t1: int64 := p4 + p6;
-        var t2: int64 := p4 - p6;
-        var t3: int64 := p0 - p2;
-
-        // Odd part
-        var q1: int64 := s1 * 7568 + s3 * 6270 + s5 * 4551 + s7 * 2446;
-        var q3: int64 := s1 * 6270 - s3 * 2446 - s5 * 7568 - s7 * 4551;
-        var q5: int64 := s1 * 4551 - s3 * 7568 + s5 * 2446 + s7 * 6270;
-        var q7: int64 := s1 * 2446 - s3 * 4551 + s5 * 6270 - s7 * 7568;
-
-        poke64(dq + base * 8,       (t0 + q1) / 4096);
-        poke64(dq + (base+1) * 8,   (t1 + q3) / 4096);
-        poke64(dq + (base+2) * 8,   (t2 + q5) / 4096);
-        poke64(dq + (base+3) * 8,   (t3 + q7) / 4096);
-        poke64(dq + (base+4) * 8,   (t3 - q7) / 4096);
-        poke64(dq + (base+5) * 8,   (t2 - q5) / 4096);
-        poke64(dq + (base+6) * 8,   (t1 - q3) / 4096);
-        poke64(dq + (base+7) * 8,   (t0 - q1) / 4096);
+        var n: int64 := 0;
+        while (n < 8) {
+            var acc: int64 := 0;
+            var k: int64 := 0;
+            while (k < 8) {
+                acc += jpgIdctK(n * 8 + k) * peek64(dq + (row * 8 + k) * 8);
+                k += 1;
+            }
+            poke64(tmp + (row * 8 + n) * 8, (acc + 2048) >> 12);
+            n += 1;
+        }
         row += 1;
     }
 
-    // Column IDCT
+    // Durchgang 2: jede Spalte
     var col: int64 := 0;
     while (col < 8) {
-        var s0: int64 := peek64(dq + col * 8);
-        var s1: int64 := peek64(dq + (8+col) * 8);
-        var s2: int64 := peek64(dq + (16+col) * 8);
-        var s3: int64 := peek64(dq + (24+col) * 8);
-        var s4: int64 := peek64(dq + (32+col) * 8);
-        var s5: int64 := peek64(dq + (40+col) * 8);
-        var s6: int64 := peek64(dq + (48+col) * 8);
-        var s7: int64 := peek64(dq + (56+col) * 8);
-
-        var p0: int64 := (s0 + s4) * 4096;
-        var p4: int64 := (s0 - s4) * 4096;
-        var p2: int64 := s2 * 5793 + s6 * 2896;
-        var p6: int64 := s2 * 2896 - s6 * 5793;
-        var t0: int64 := p0 + p2;
-        var t1: int64 := p4 + p6;
-        var t2: int64 := p4 - p6;
-        var t3: int64 := p0 - p2;
-
-        var q1: int64 := s1 * 7568 + s3 * 6270 + s5 * 4551 + s7 * 2446;
-        var q3: int64 := s1 * 6270 - s3 * 2446 - s5 * 7568 - s7 * 4551;
-        var q5: int64 := s1 * 4551 - s3 * 7568 + s5 * 2446 + s7 * 6270;
-        var q7: int64 := s1 * 2446 - s3 * 4551 + s5 * 6270 - s7 * 7568;
-
-        // Write to output in row-major order, clamp to [-128, 127] before level shift
-        poke64(out + col * 8,        (t0 + q1) / 4096);
-        poke64(out + (8+col) * 8,    (t1 + q3) / 4096);
-        poke64(out + (16+col) * 8,   (t2 + q5) / 4096);
-        poke64(out + (24+col) * 8,   (t3 + q7) / 4096);
-        poke64(out + (32+col) * 8,   (t3 - q7) / 4096);
-        poke64(out + (40+col) * 8,   (t2 - q5) / 4096);
-        poke64(out + (48+col) * 8,   (t1 - q3) / 4096);
-        poke64(out + (56+col) * 8,   (t0 - q1) / 4096);
+        var n: int64 := 0;
+        while (n < 8) {
+            var acc: int64 := 0;
+            var k: int64 := 0;
+            while (k < 8) {
+                acc += jpgIdctK(n * 8 + k) * peek64(tmp + (k * 8 + col) * 8);
+                k += 1;
+            }
+            poke64(out + (n * 8 + col) * 8, (acc + 2048) >> 12);
+            n += 1;
+        }
         col += 1;
     }
 
+    free(tmp, 512);
     free(dq, 512);
 }
 
@@ -544,7 +548,17 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
                             } else {
                                 qval := jpgGet16BE(buf, dqtPos + qi * 2);
                             }
-                            poke64(qtable + qi * 8, qval);
+                            // #3041: Die DQT-Werte stehen im Datenstrom in
+                            // ZICKZACK-Reihenfolge, jpgIDCT8x8 multipliziert
+                            // sie aber in natuerlicher Ordnung gegen die
+                            // bereits entzickzackten Koeffizienten. Ohne die
+                            // Umordnung bekommt jeder AC-Koeffizient den
+                            // Quantisierungsfaktor einer anderen Frequenz.
+                            // Messbar war genau das: einfarbige Bilder
+                            // stimmten aufs Byte (nur DC, und Index 0 ist in
+                            // beiden Ordnungen 0), ein Verlauf wich im Mittel
+                            // um 10,7 und im Maximum um 35 ab.
+                            poke64(qtable + jpgZigzag(qi) * 8, qval);
                             qi += 1;
                         }
                         if (pq == 0) { dqtPos := dqtPos + 64; } else { dqtPos := dqtPos + 128; }
@@ -560,9 +574,21 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
                 }
             } else if (mtype == 0xDA) {
                 // SOS: scan data starts immediately after the SOS header
+                // #3041: Der Scanbeginn lag ZWEI BYTE zu weit. Das SOS-Segment
+                // ist [Ls hi lo][Ns][Cs,Td/Ta]*Ns[Ss][Se][AhAl], und `pos`
+                // zeigt nach dem Markerbyte auf Ls. Die Laenge Ls zaehlt sich
+                // selbst mit: Ls = 2 + 1 + 2*Ns + 3 = 6 + 2*Ns. Die hier
+                // gerechnete `sosHdrLen` = 3 + 2*Ns + 3 ist genau dieses Ls --
+                // und wurde dann noch einmal um die zwei Laengenbytes erhoeht.
+                // Die Scandaten beginnen bei pos + Ls, nicht bei pos + 2 + Ls.
+                //
+                // Folge: der Bitleser setzte zwei Byte hinter dem ersten
+                // Entropiebyte auf, der erste DC-Code war Muell und fiel durch
+                // alle 16 Laengen -- zusammen mit der nicht kanonischen
+                // Huffman-Dekodierung der Grund, warum kein einziges Baseline-
+                // JPEG dekodierte.
                 var ncs: int64 := peek8(buf + pos + 2);
-                var sosHdrLen: int64 := 3 + ncs * 2 + 3;
-                scanOff := pos + 2 + sosHdrLen;
+                scanOff := pos + segLen;
                 // Scan runs to next marker or EOI — use rest of buffer
                 scanLen := len - scanOff;
                 done := 1;  // process scan separately
@@ -673,7 +699,9 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
                                 var ix: int64 := 0;
                                 while (ix < 8) {
                                     // Level shift: add 128, clamp to [0,255]
-                                    var pv: int64 := jpgClamp(peek64(idctOut + (iy * 8 + ix) * 8) / 8 + 128);
+                                    // #3041: kein `/ 8` mehr -- jpgIDCT8x8 ist jetzt normiert, die beiden
+                                    // Durchgaenge tragen den Faktor bereits.
+                                    var pv: int64 := jpgClamp(peek64(idctOut + (iy * 8 + ix) * 8) + 128);
                                     poke8(planePtr + (blockY + iy) * planeW + blockX + ix, pv);
                                     ix += 1;
                                 }
@@ -695,9 +723,17 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
     free(idctOut, 512);
     free(pBitPos, 8);
     free(rawScan, scanLen + 16);
-    free(ctx, JCX_SIZE);
 
+    // #3041: Hier stand `free(ctx, JCX_SIZE)`, obwohl die Farbumrechnung
+    // weiter unten die Abtastfaktoren der Komponenten AUS ctx liest
+    // (h0/v0/h1/v1 fuer die Chroma-Aufloesung). Benutzung nach Freigabe: mit
+    // dem Arena-Allokator des Compilers faellt das nicht auf, weil free dort
+    // ein No-op ist -- mit std/alloc.lyx, das je Allokation mmapped und in
+    // free munmapped, kam h0 als 0 zurueck und `px * h1 / h0` loeste SIGFPE
+    // aus. Die beiden Allokatoren sind nicht austauschbar; ctx wird jetzt
+    // nach dem letzten Lesezugriff freigegeben.
     if (scanErr != 0) {
+        free(ctx, JCX_SIZE);
         free(plane0, planeSz); free(plane1, planeSz); free(plane2, planeSz);
         return 0;
     }
@@ -706,6 +742,7 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
     var pixLen: int64 := w * h * 4;
     var pixels: int64 := alloc(pixLen);
     if (pixels == 0) {
+        free(ctx, JCX_SIZE);
         free(plane0, planeSz); free(plane1, planeSz); free(plane2, planeSz);
         return 0;
     }
@@ -755,6 +792,7 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
     }
 
     free(plane0, planeSz); free(plane1, planeSz); free(plane2, planeSz);
+    free(ctx, JCX_SIZE);   // #3041: erst jetzt -- die Farbumrechnung liest daraus
 
     poke64(img + GRF_OFF_WIDTH,    w);
     poke64(img + GRF_OFF_HEIGHT,   h);
