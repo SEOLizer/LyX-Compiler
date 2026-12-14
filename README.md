@@ -524,7 +524,7 @@ make e2e       # integration tests
 | Dead Code Elimination | Removes instructions whose results are never used |
 | Common Subexpression Elimination | Deduplicates identical computations within a basic block |
 | Copy Propagation | Eliminates redundant copy temporaries |
-| Strength Reduction | Replaces multiplications/divisions with shifts where possible |
+| Strength Reduction | Replaces multiplication by a power of two with a left shift (`x * 2` → `x << 1`). Division is **not** reduced: shifting right rounds down while division truncates toward zero (see #2893) |
 | Peephole Optimization | Backend-level instruction pattern replacement |
 
 ---

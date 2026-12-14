@@ -72,7 +72,9 @@ Du musst nicht gleich SSA machen. Ein *3-Address-Code* reicht erstmal.
 - Dead Code Elimination: Entfernung von unbenutztem Code
 - Common Subexpression Elimination (CSE): Erkennung von wiederholten Berechnungen
 - Copy Propagation: Ersetzen von Kopien durch ihre Quelle
-- Strength Reduction: Ersetzen von teuren Operationen (z.B. `x * 2` → `x + x`)
+- Strength Reduction: Multiplikation mit einer Zweierpotenz wird zum Linksschieben
+  (`x * 2` → `x << 1`). Die Division wird **nicht** reduziert — Rechtsschieben rundet
+  ab, Division trunkiert Richtung Null (#2893)
 - Function Inlining: Direktes Einfügen von Funktionsaufrufen
 
 ### 2) Target-Contract (ISA)
@@ -499,7 +501,7 @@ Basisfunktionen: concat/splice später; erstmal: length, compare, to_cstr (wenn 
 - ✅ **Dead Code Elimination**: Entfernung von unbenutztem Code
 - ✅ **Common Subexpression Elimination (CSE)**: Erkennung von wiederholten Berechnungen
 - ✅ **Copy Propagation**: Ersetzen von Kopien durch ihre Quelle
-- ✅ **Strength Reduction**: Ersetzen von teuren Operationen (x * 2 -> x + x)
+- ✅ **Strength Reduction**: `x * 2^k` → `x << k`; die Division wird nicht reduziert (#2893)
 - ✅ **Function Inlining**: Direktes Einfügen von Funktionsaufrufen
 - ✅ **CLI-Option --no-opt**: Deaktiviert IR-Optimierungen
 
