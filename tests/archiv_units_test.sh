@@ -137,10 +137,16 @@ fn main(): int64 {
 # ehrlicher als ein stilles Umbenennen. Seit #1413 legt der Writer sie an, der
 # Aufruf gelingt also. Die Level-1-Grenze bleibt eine Meldung (5).
 #
-# Der Verzeichnisname selbst wird auf 8 Zeichen gekuerzt — "unterordner" wird
-# UNTERORD. Das ist Level 1 und keine stille Umbenennung im Sinne von #1401:
-# die Struktur bleibt eine Struktur, nur der Name wird normalisiert, genau wie
-# bei Dateinamen.
+# #3105: Ein zu langer VERZEICHNISname wird seit 1.3.3B ebenfalls gemeldet (5),
+# nicht mehr auf 8 Zeichen gekuerzt. Die fruehere Begruendung an dieser Stelle
+# ("das ist Level 1 und keine stille Umbenennung, nur der Name wird
+# normalisiert") traegt nicht: Kuerzen ist keine Normalisierung, weil es
+# Namen ZUSAMMENFALLEN laesst. Gemessen wurden `unterordner1/` und
+# `unterordner2/` zu einem einzigen `UNTERORD/` -- mit isoinfo -l am Erzeugnis
+# gegengelesen -- bei rc 0 an jedem Aufruf. Normalisierung (klein -> gross,
+# ungueltiges Zeichen -> '_') bleibt und ist verlustfrei in der Struktur; die
+# Laengengrenze ist jetzt auf beiden Ebenen eine Meldung, beim Dateinamen seit
+# #1401 und beim Verzeichnisnamen seit #3105.
 out "#1401: Level-1-Grenze wird gemeldet, Verzeichnis wird angenommen" 'import std.io;
 import std.iso;
 import std.string;
@@ -150,7 +156,7 @@ fn main(): int64 {
   PrintStr(IntToStr(IsoWriterAdd(w, "unterordner/a.txt"c, "def"c as int64, 3))); PrintStr(" ");
   PrintLn(IntToStr(IsoWriterAdd(w, "OK.TXT"c, "ghi"c as int64, 3)));
   return 0;
-}' "5 0 0"
+}' "5 5 0"
 
 # Was Level 1 erlaubt, muss weiterhin durchgehen und lesbar sein.
 out "#1401: gueltiger 8.3-Name wird geschrieben und gelesen" 'import std.io;
