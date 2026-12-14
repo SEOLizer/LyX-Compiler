@@ -133,6 +133,26 @@ type Dog = class : Animal {
 };
 ```
 
+### Generics
+
+Generic functions since #1009, generic types (`class` and `struct`) since #2134 — one body
+per type-argument combination, on every target:
+
+```lyx
+type Box<T> = class { v: T; fn Get(): T { return self.v; } };
+type Pair<A, B> = struct { a: A; b: B; };
+
+var b: Box<int64> := new Box<int64>();
+var p: Pair<int64, f64>;
+```
+
+Nesting (`Box<Box<int64>>`) and self-reference (`next: Node<T>`) work. Not yet: a type
+argument declared in the *using* unit when the generic type comes from another unit
+(#3160), constraints `T: I` and generic interfaces (#3161), array type arguments
+(`Box<int64[]>`) and `extends Box<int64>`. Each of these is rejected with a message naming
+its issue; the standard library therefore still ships hand-written containers per element
+type (#3162).
+
 ### Pipe-Forward Operator
 
 ```lyx
@@ -597,7 +617,8 @@ lbf_run prog.lbf
 
 ### Planned
 
-- Generic types
+- Generics: type arguments across unit boundaries (#3160), constraints `T: I` and generic
+  interfaces (#3161), generic containers in the standard library (#3162)
 - Package manager
 - IDE integration (VS Code, JetBrains)
 - Formal language standard
