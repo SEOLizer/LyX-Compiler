@@ -114,10 +114,23 @@ def faelle():
     # pow: die Sonderfaelle entscheidet glibc.
     c = ctypes.CDLL("libm.so.6").pow
     c.restype, c.argtypes = ctypes.c_double, [ctypes.c_double] * 2
-    werte = [0.0, -0.0, 1.0, -1.0, 2.0, -2.0, 0.5, -0.5, 3.0, -3.0, INF, -INF, NAN, MINSUB, MAXF]
+    werte = [0.0, -0.0, 1.0, -1.0, 2.0, -2.0, 0.5, -0.5, 3.0, -3.0, INF, -INF, NAN,
+             MINSUB, -MINSUB, -1e-200, MAXF, -MAXF]
     for x in werte:
         for y in werte:
             yield "pow", x, y, c(x, y)
+    # Ganze Exponenten: bitgenau (Schranke 0).
+    for k in range(-1074, 1024):
+        yield "exp2", float(k), 0.0, math.ldexp(1.0, k), 0
+    for k in range(-22, 23):
+        s = rund(mp.mpf(10) ** k)
+        yield "exp10", float(k), 0.0, s, 0
+        yield "pow", 10.0, float(k), s, 0
+    for x in range(-20, 21):
+        for k in range(0, 21):
+            if x != 0 and abs(x ** k) <= 2 ** 53:
+                yield "pow", float(x), float(k), float(x ** k), 0
+    yield "atan2", -1e-300, 1e300, -0.0
     spez = [0.0, -0.0, 1.0, -1.0, INF, -INF, NAN]
     for y in spez:
         for x in spez:
@@ -140,8 +153,8 @@ def main():
         for z in tab.read_text().split("\n"):
             if z.strip(): k, v = z.split(); schranken[k] = int(v)
     with ziel.open("w") as f:
-        for name, x, y, s in faelle():
-            f.write(f"{name} {bits(x):016x} {bits(y):016x} {bits(s):016x} {schranken.get(name, 1 << 62):x}\n")
+        for name, x, y, s, *genau in faelle():
+            f.write(f"{name} {bits(x):016x} {bits(y):016x} {bits(s):016x} {genau[0] if genau else schranken.get(name, 1 << 62):x}\n")
 
 if __name__ == "__main__":
     main()
