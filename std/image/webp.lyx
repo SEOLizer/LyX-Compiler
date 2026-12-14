@@ -1,12 +1,13 @@
 // std/image/webp.lyx — GRF-06: WebP
 //
-// STAND (#3042): Gelesen werden der RIFF-Container und die Masse, fuer VP8 wie
-// fuer VP8L (WebpMeta, GrfDetectFormat). PIXEL ENTSTEHEN KEINE -- WebpDecode
-// liefert fuer beide Varianten 0. Der fruehere Kopf sagte "Supports VP8L
-// lossless format" zu; das traf nicht zu, und WebpDecodeFile meldete dafuer
-// sogar Erfolg.
+// VP8L (lossless) wird vollstaendig dekodiert: alle vier Transformationen
+// (Praediktor, Farbe, Gruen-Subtraktion, Farbindizierung), Meta-Huffman,
+// Farbcache und LZ77-Rueckverweise. Ausgabe ist RGBA8 (#3042).
+//
+// VP8 (lossy) wird NICHT dekodiert -- anderes Format, anderer Bitstrom.
+// WebpMeta liest dessen Masse, WebpDecode liefert dafuer 0.
 
-@description("WebP: RIFF-Container und Masse lesen; Pixeldekodierung offen (#3042)")
+@description("WebP: VP8L-lossless-Dekoder (RGBA8); VP8 lossy nur Masse")
 @author("Andreas Röne")
 @copyright("2025-2026 Andreas Röne")
 @capabilities([fs.create, fs.delete, fs.meta, fs.perm, fs.read, fs.write, system.time])
@@ -15,10 +16,18 @@ unit std.image.webp;
 import std.image.core;
 import std.alloc;
 import std.fs;
-
 // ============================================================================
-// Internal: VP8L helpers
+// VP8L: Bitleser (LSB-first)
 // ============================================================================
+//
+// Der Leser traegt seinen Zustand in einem Block von drei int64:
+//   +0 Pufferadresse, +8 Pufferlaenge, +16 Bitposition.
+// Ein Zustandsblock statt eines durchgereichten Index, weil jede Leseoperation
+// die Position fortschreiben muss und Lyx keine Ausgangsparameter kennt.
+con VP8L_BR_BUF: int64 := 0;
+con VP8L_BR_LEN: int64 := 8;
+con VP8L_BR_POS: int64 := 16;
+con VP8L_BR_SIZE: int64 := 24;
 
 fn webpGet32LE(buf: int64, off: int64): int64 {
     var b0: int64 := peek8(buf + off);
@@ -28,107 +37,813 @@ fn webpGet32LE(buf: int64, off: int64): int64 {
     return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
 }
 
-// VP8L bitstream: bits are packed LSB-first.
-// Read n bits from buf at bitPos. Returns bits, or -1 on error.
-fn vp8lReadBits(buf: int64, bufLen: int64, bitPos: int64, n: int64): int64 {
+// Liest n Bits (n <= 24) und rueckt die Position vor.
+// Rueckgabe: Wert, oder -1 wenn der Puffer zu Ende ist.
+fn vp8lRead(br: int64, n: int64): int64 {
     if (n == 0) { return 0; }
+    var buf:    int64 := peek64(br + VP8L_BR_BUF);
+    var bufLen: int64 := peek64(br + VP8L_BR_LEN);
+    var pos:    int64 := peek64(br + VP8L_BR_POS);
     var result: int64 := 0;
     var i: int64 := 0;
     while (i < n) {
-        var byteIdx: int64 := (bitPos + i) / 8;
-        var bitIdx:  int64 := (bitPos + i) & 7;
+        var byteIdx: int64 := (pos + i) / 8;
+        var bitIdx:  int64 := (pos + i) & 7;
         if (byteIdx >= bufLen) { return 0 - 1; }
         var bval: int64 := peek8(buf + byteIdx);
         var bit:  int64 := (bval >> bitIdx) & 1;
         result := result | (bit << i);
         i += 1;
     }
+    poke64(br + VP8L_BR_POS, pos + n);
     return result;
 }
 
-// Build a canonical Huffman table from code lengths.
-// lengths: array of code lengths (int64, count entries), maxLen: max code length.
-// htab: output table mapping codes to symbols [code → symbol].
-// htabSz must be 2^maxLen entries.
-// Returns 0 on success, -1 on error.
-fn vp8lBuildHuffTable(lengths: int64, count: int64, htab: int64, htabSz: int64): int64 {
-    // Count codes per length
-    var blCount: int64 := alloc(17 * 8);
-    if (blCount == 0) { return 0 - 1; }
-    var initI: int64 := 0;
-    while (initI <= 16) { poke64(blCount + initI * 8, 0); initI := initI + 1; }
+// Liest n Bits, OHNE die Position vorzuruecken (fuer die Huffman-Suche).
+fn vp8lPeek(br: int64, n: int64): int64 {
+    var buf:    int64 := peek64(br + VP8L_BR_BUF);
+    var bufLen: int64 := peek64(br + VP8L_BR_LEN);
+    var pos:    int64 := peek64(br + VP8L_BR_POS);
+    var result: int64 := 0;
+    var i: int64 := 0;
+    while (i < n) {
+        var byteIdx: int64 := (pos + i) / 8;
+        if (byteIdx >= bufLen) {
+            // Hinter dem Puffer wird mit Nullbits aufgefuellt: der letzte
+            // Codewort-Abruf einer Datei darf bis zu maxLen Bits ueber das
+            // Ende hinaussehen, ohne dass das ein Fehler waere. Ob zu viel
+            // gelesen wurde, entscheidet die Position NACH dem Vorruecken.
+            i += 1;
+        } else {
+            var bval: int64 := peek8(buf + byteIdx);
+            var bit:  int64 := (bval >> ((pos + i) & 7)) & 1;
+            result := result | (bit << i);
+            i += 1;
+        }
+    }
+    return result;
+}
 
+fn vp8lBrOk(br: int64): int64 {
+    var bufLen: int64 := peek64(br + VP8L_BR_LEN);
+    var pos:    int64 := peek64(br + VP8L_BR_POS);
+    if (pos > bufLen * 8) { return 0; }
+    return 1;
+}
+
+// ============================================================================
+// VP8L: kanonischer Huffman-Code
+// ============================================================================
+//
+// Die flache Tabelle traegt JE EINTRAG Symbol UND Codelaenge, gepackt als
+// (laenge << 32) | symbol. Das ist der Grund, warum die alte Fassung nicht
+// tragen konnte: sie speicherte nur das Symbol und ruckte den Bitzeiger
+// anschliessend um maxLen statt um die tatsaechliche Codelaenge vor. Der
+// Kommentar dort nannte das "conservative but correct for flat tables" -- das
+// ist es nicht. Jeder Abruf haette den Bitstrom um (maxLen - laenge) Bits
+// verschoben, und ab dem zweiten Symbol waere alles Folgende Muell gewesen.
+// Ein Dekoder, der die Laenge nicht kennt, kann einen praefixfreien Code nicht
+// lesen.
+con VP8L_MAX_CODE_LEN: int64 := 15;
+
+fn vp8lTabPack(len: int64, sym: int64): int64 { return (len << 32) | sym; }
+fn vp8lTabLen(v: int64): int64 { return (v >> 32) & 0xFFFF; }
+fn vp8lTabSym(v: int64): int64 { return v & 0xFFFFFFFF; }
+
+// Baut die flache Tabelle. lengths: int64-Feld mit count Codelaengen.
+// htab muss 2^maxLen Eintraege fassen (maxLen = groesste vorkommende Laenge).
+// Rueckgabe: maxLen, oder -1 bei einem unvollstaendigen oder ueberzaehligen
+// Code. Ein Einzelblatt (genau ein Symbol) ist ausdruecklich erlaubt und wird
+// mit Laenge 1 eingetragen -- so schreibt es die Spezifikation fuer den
+// Sonderfall eines einzigen Wertes vor.
+fn vp8lBuildHuff(lengths: int64, count: int64, htab: int64, htabSz: int64, pMaxLen: int64): int64 {
+    var maxLen: int64 := 0;
+    var used:   int64 := 0;
+    var lastSym: int64 := 0 - 1;
     var i: int64 := 0;
     while (i < count) {
         var ln: int64 := peek64(lengths + i * 8);
-        if (ln > 0 && ln <= 16) {
-            poke64(blCount + ln * 8, peek64(blCount + ln * 8) + 1);
+        if (ln > 0) {
+            if (ln > VP8L_MAX_CODE_LEN) { return 0 - 1; }
+            if (ln > maxLen) { maxLen := ln; }
+            used += 1;
+            lastSym := i;
         }
         i += 1;
     }
+    if (used == 0) { return 0 - 1; }
 
-    // Compute starting codes per length
-    var nextCode: int64 := alloc(17 * 8);
-    if (nextCode == 0) { free(blCount, 17 * 8); return 0 - 1; }
+    if (used == 1) {
+        // Einzelblatt: das Symbol verbraucht NULL Bits. Belegt in libwebp
+        // (src/utils/huffman_utils.c, BuildHuffmanTable):
+        //     // Special case code with only one value.
+        //     if (offset[MAX_ALLOWED_CODE_LENGTH] == 1) {
+        //       code.bits = 0;
+        // Wer hier stattdessen ein Bit verbraucht, verschiebt ALLES danach --
+        // und zwar lautlos, denn der Strom bleibt lesbar und liefert nur
+        // falsche Symbole. Genau daran ist der erste Anlauf gescheitert: eine
+        // Palette mit einem einzigen Eintrag kommt in jedem einfarbigen Bild
+        // vor, und danach stimmte kein Bit mehr.
+        // Die Tabelle bleibt 1 Bit breit, damit der Index aus vp8lPeek in
+        // beiden Haelften auf dasselbe Symbol zeigt; vorgerueckt wird um 0.
+        poke64(pMaxLen, 1);
+        var e: int64 := 0;
+        while (e < htabSz) { poke64(htab + e * 8, vp8lTabPack(0, lastSym)); e := e + 1; }
+        return 1;
+    }
+
+    // Kanonische Startcodes je Laenge, zugleich Vollstaendigkeitsprobe:
+    // die Kraft-Summe muss genau aufgehen.
+    var blCount: int64 := alloc((VP8L_MAX_CODE_LEN + 1) * 8);
+    if (blCount == 0) { return 0 - 1; }
+    var z: int64 := 0;
+    while (z <= VP8L_MAX_CODE_LEN) { poke64(blCount + z * 8, 0); z := z + 1; }
+    i := 0;
+    while (i < count) {
+        var ln2: int64 := peek64(lengths + i * 8);
+        if (ln2 > 0) { poke64(blCount + ln2 * 8, peek64(blCount + ln2 * 8) + 1); }
+        i += 1;
+    }
+    // Kraft-McMillan ueber ganze Zahlen: Summe von 2^(maxLen-len) muss
+    // 2^maxLen ergeben. Gleitkomma braucht es dafuer nicht.
+    var kraft: int64 := 0;
+    var l2: int64 := 1;
+    while (l2 <= maxLen) {
+        kraft := kraft + peek64(blCount + l2 * 8) * (1 << (maxLen - l2));
+        l2 += 1;
+    }
+    if (kraft != (1 << maxLen)) {
+        // Zu wenig (unvollstaendig) oder zu viel (ueberbelegt) -- beides ist
+        // ein kaputter Strom und wird laut gemeldet, nicht stillschweigend
+        // mit einer halben Tabelle fortgesetzt.
+        free(blCount, (VP8L_MAX_CODE_LEN + 1) * 8);
+        return 0 - 1;
+    }
+
+    var nextCode: int64 := alloc((VP8L_MAX_CODE_LEN + 1) * 8);
+    if (nextCode == 0) { free(blCount, (VP8L_MAX_CODE_LEN + 1) * 8); return 0 - 1; }
     var code: int64 := 0;
     poke64(nextCode, 0);
-    var ln: int64 := 1;
-    while (ln <= 16) {
-        code := (code + peek64(blCount + (ln - 1) * 8)) << 1;
-        poke64(nextCode + ln * 8, code);
-        ln += 1;
+    var ln3: int64 := 1;
+    while (ln3 <= VP8L_MAX_CODE_LEN) {
+        code := (code + peek64(blCount + (ln3 - 1) * 8)) << 1;
+        poke64(nextCode + ln3 * 8, code);
+        ln3 += 1;
     }
-    free(blCount, 17 * 8);
+    free(blCount, (VP8L_MAX_CODE_LEN + 1) * 8);
 
-    // Clear table
     var ci: int64 := 0;
     while (ci < htabSz) { poke64(htab + ci * 8, 0 - 1); ci := ci + 1; }
 
-    // Assign codes
+    // Eintragen: der Code steht MSB-first, gelesen wird LSB-first, also wird
+    // er gespiegelt. Jeder Eintrag, dessen untere laenge Bits dem gespiegelten
+    // Code entsprechen, zeigt auf dasselbe Symbol.
     i := 0;
     while (i < count) {
         var l: int64 := peek64(lengths + i * 8);
-        if (l > 0 && l <= 16) {
-            var c:   int64 := peek64(nextCode + l * 8);
-            // Fill all table entries that match this code
-            var padBits: int64 := 16 - l;  // extra bits to fill
-            var stride:  int64 := 1 << l;
-            var start:   int64 := c;
-            var j: int64 := 0;
-            while (j < (1 << padBits) && start + j * stride < htabSz) {
-                // Reverse bits of code (LSB-first) and fill
-                var revCode: int64 := 0;
-                var k: int64 := 0;
-                while (k < l) {
-                    revCode := revCode | (((c >> k) & 1) << (l - 1 - k));
-                    k += 1;
-                }
-                var idx: int64 := revCode | (j << l);
-                if (idx < htabSz) { poke64(htab + idx * 8, i); }
-                j += 1;
+        if (l > 0) {
+            var c: int64 := peek64(nextCode + l * 8);
+            var revCode: int64 := 0;
+            var k: int64 := 0;
+            while (k < l) {
+                revCode := revCode | (((c >> k) & 1) << (l - 1 - k));
+                k += 1;
+            }
+            var stride: int64 := 1 << l;
+            var idx: int64 := revCode;
+            while (idx < htabSz) {
+                poke64(htab + idx * 8, vp8lTabPack(l, i));
+                idx := idx + stride;
             }
             poke64(nextCode + l * 8, c + 1);
         }
         i += 1;
     }
-    free(nextCode, 17 * 8);
+    free(nextCode, (VP8L_MAX_CODE_LEN + 1) * 8);
+    poke64(pMaxLen, maxLen);
+    return maxLen;
+}
+
+// Liest ein Symbol. Rueckt um die TATSAECHLICHE Codelaenge vor.
+fn vp8lHuffGet(br: int64, htab: int64, maxLen: int64): int64 {
+    var idx: int64 := vp8lPeek(br, maxLen);
+    var v:   int64 := peek64(htab + idx * 8);
+    if (v == (0 - 1)) { return 0 - 1; }
+    var l: int64 := vp8lTabLen(v);
+    // Laenge 0 ist GUELTIG: so steht ein Einzelblatt in der Tabelle, das kein
+    // Bit verbraucht. Ein unbelegter Eintrag ist oben an v == -1 erkannt.
+    poke64(br + VP8L_BR_POS, peek64(br + VP8L_BR_POS) + l);
+    return vp8lTabSym(v);
+}
+
+
+// ============================================================================
+// VP8L: Codelaengen lesen
+// ============================================================================
+//
+// Reihenfolge der 19 Codelaengen-Codes, woertlich aus libwebp
+// (src/dec/vp8l_dec.c, kCodeLengthCodeOrder). Eine falsche Reihenfolge faellt
+// nicht beim Bauen auf, sondern erst als Pixelmuell -- darum aus der Quelle
+// uebernommen und nicht aus der Prosa der Spezifikation abgeschrieben.
+fn vp8lCodeOrder(i: int64): int64 {
+    if (i == 0)  { return 17; }
+    if (i == 1)  { return 18; }
+    if (i == 2)  { return 0;  }
+    if (i == 3)  { return 1;  }
+    if (i == 4)  { return 2;  }
+    if (i == 5)  { return 3;  }
+    if (i == 6)  { return 4;  }
+    if (i == 7)  { return 5;  }
+    if (i == 8)  { return 16; }
+    if (i == 9)  { return 6;  }
+    if (i == 10) { return 7;  }
+    if (i == 11) { return 8;  }
+    if (i == 12) { return 9;  }
+    if (i == 13) { return 10; }
+    if (i == 14) { return 11; }
+    if (i == 15) { return 12; }
+    if (i == 16) { return 13; }
+    if (i == 17) { return 14; }
+    if (i == 18) { return 15; }
+    // Kein stiller Ersatzwert: ausserhalb von 0..18 ist ein Programmfehler.
+    return 0 - 1;
+}
+
+// Liest die Codelaengen eines Alphabets in lengths (int64-Feld, alphaSize
+// Eintraege, vom Aufrufer genullt). Rueckgabe 0 = gut, -1 = Strom kaputt.
+fn vp8lReadCodeLengths(br: int64, alphaSize: int64, lengths: int64): int64 {
+    var simple: int64 := vp8lRead(br, 1);
+    if (simple < 0) { return 0 - 1; }
+
+    if (simple == 1) {
+        // Kurzform: ein oder zwei Symbole, beide mit Laenge 1.
+        var numSym: int64 := vp8lRead(br, 1) + 1;
+        var isFirst8: int64 := vp8lRead(br, 1);
+        if (isFirst8 < 0) { return 0 - 1; }
+        var nbits: int64 := 1;
+        if (isFirst8 == 1) { nbits := 8; }
+        var s0: int64 := vp8lRead(br, nbits);
+        if (s0 < 0 || s0 >= alphaSize) { return 0 - 1; }
+        poke64(lengths + s0 * 8, 1);
+        if (numSym == 2) {
+            var s1: int64 := vp8lRead(br, 8);
+            if (s1 < 0 || s1 >= alphaSize) { return 0 - 1; }
+            poke64(lengths + s1 * 8, 1);
+        }
+        return 0;
+    }
+
+    // Langform: erst die Laengen der Laengen-Codes, dann damit die Laengen.
+    var numCodeLengths: int64 := vp8lRead(br, 4) + 4;
+    if (numCodeLengths < 4 || numCodeLengths > 19) { return 0 - 1; }
+
+    var clLen: int64 := alloc(19 * 8);
+    if (clLen == 0) { return 0 - 1; }
+    var i: int64 := 0;
+    while (i < 19) { poke64(clLen + i * 8, 0); i := i + 1; }
+    i := 0;
+    while (i < numCodeLengths) {
+        var slot: int64 := vp8lCodeOrder(i);
+        if (slot < 0) { free(clLen, 19 * 8); return 0 - 1; }
+        var v: int64 := vp8lRead(br, 3);
+        if (v < 0) { free(clLen, 19 * 8); return 0 - 1; }
+        poke64(clLen + slot * 8, v);
+        i += 1;
+    }
+
+    var clTabSz: int64 := 1 << VP8L_MAX_CODE_LEN;
+    var clTab: int64 := alloc(clTabSz * 8);
+    if (clTab == 0) { free(clLen, 19 * 8); return 0 - 1; }
+    var pMax: int64 := alloc(8);
+    if (pMax == 0) { free(clTab, clTabSz * 8); free(clLen, 19 * 8); return 0 - 1; }
+    var clMax: int64 := vp8lBuildHuff(clLen, 19, clTab, clTabSz, pMax);
+    free(clLen, 19 * 8);
+    if (clMax < 0) { free(pMax, 8); free(clTab, clTabSz * 8); return 0 - 1; }
+
+    // Obergrenze der zu lesenden Symbole.
+    var maxSymbol: int64 := alphaSize;
+    var useLimit: int64 := vp8lRead(br, 1);
+    if (useLimit < 0) { free(pMax, 8); free(clTab, clTabSz * 8); return 0 - 1; }
+    if (useLimit == 1) {
+        var lenNbits: int64 := 2 + 2 * vp8lRead(br, 3);
+        var lim: int64 := vp8lRead(br, lenNbits);
+        if (lim < 0) { free(pMax, 8); free(clTab, clTabSz * 8); return 0 - 1; }
+        maxSymbol := 2 + lim;
+        if (maxSymbol > alphaSize) { free(pMax, 8); free(clTab, clTabSz * 8); return 0 - 1; }
+    }
+
+    // maxSymbol begrenzt die Zahl der GELESENEN Codes, nicht den groessten
+    // Symbolindex. Das ist nicht dasselbe: ein Wiederholungscode (16/17/18)
+    // setzt bis zu 138 Laengen auf einmal und zaehlt dabei als EIN gelesener
+    // Code. Wer stattdessen bei sym == maxSymbol abbricht, bekommt eine zu
+    // kurze Laengenliste und damit einen unvollstaendigen Huffman-Code --
+    // woran der zweite Anlauf hier gescheitert ist. Belegt in libwebp
+    // (src/dec/vp8l_dec.c, ReadHuffmanCodeLengths):
+    //     while (!br->eos && symbol < num_symbols) {
+    //       if (max_symbol-- == 0) break;
+    var sym:      int64 := 0;
+    var codesLeft: int64 := maxSymbol;
+    var prevLen:  int64 := 8;  // Vorgabe fuer Code 16 ohne vorherige Laenge
+    var rc:       int64 := 0;
+    while (sym < alphaSize && codesLeft > 0) {
+        codesLeft := codesLeft - 1;
+        if (vp8lBrOk(br) == 0) { rc := 0 - 1; sym := alphaSize; }
+        else {
+            var code: int64 := vp8lHuffGet(br, clTab, clMax);
+            if (code < 0) { rc := 0 - 1; sym := alphaSize; }
+            else if (code < 16) {
+                poke64(lengths + sym * 8, code);
+                if (code != 0) { prevLen := code; }
+                sym += 1;
+            } else if (code == 16) {
+                var rep: int64 := 3 + vp8lRead(br, 2);
+                var r: int64 := 0;
+                while (r < rep && sym < alphaSize) {
+                    poke64(lengths + sym * 8, prevLen);
+                    sym += 1; r += 1;
+                }
+            } else if (code == 17) {
+                var rep2: int64 := 3 + vp8lRead(br, 3);
+                var r2: int64 := 0;
+                while (r2 < rep2 && sym < alphaSize) {
+                    poke64(lengths + sym * 8, 0);
+                    sym += 1; r2 += 1;
+                }
+            } else {
+                var rep3: int64 := 11 + vp8lRead(br, 7);
+                var r3: int64 := 0;
+                while (r3 < rep3 && sym < alphaSize) {
+                    poke64(lengths + sym * 8, 0);
+                    sym += 1; r3 += 1;
+                }
+            }
+        }
+    }
+    free(pMax, 8);
+    free(clTab, clTabSz * 8);
+    return rc;
+}
+
+// ============================================================================
+// VP8L: Huffman-Gruppe (fuenf Codes)
+// ============================================================================
+//
+// Je Gruppe fuenf Alphabete, in dieser Reihenfolge im Strom:
+//   0 gruen + Laengenpraefix + Farbcache  (256 + 24 + cacheSize)
+//   1 rot, 2 blau, 3 alpha                (je 256)
+//   4 Distanz                             (40)
+// Ein Gruppeneintrag belegt 2 int64: Tabellenadresse und maxLen.
+con VP8L_HG_STRIDE: int64 := 5 * 2 * 8;
+
+fn vp8lAlphaSize(which: int64, cacheSize: int64): int64 {
+    if (which == 0) { return 256 + 24 + cacheSize; }
+    if (which == 4) { return 40; }
+    return 256;
+}
+
+fn vp8lReadHuffGroups(br: int64, numGroups: int64, cacheSize: int64, groups: int64): int64 {
+    var g: int64 := 0;
+    while (g < numGroups) {
+        var k: int64 := 0;
+        while (k < 5) {
+            var alphaSize: int64 := vp8lAlphaSize(k, cacheSize);
+            var lengths: int64 := alloc(alphaSize * 8);
+            if (lengths == 0) { return 0 - 1; }
+            var z: int64 := 0;
+            while (z < alphaSize) { poke64(lengths + z * 8, 0); z := z + 1; }
+            if (vp8lReadCodeLengths(br, alphaSize, lengths) != 0) {
+                free(lengths, alphaSize * 8);
+                return 0 - 1;
+            }
+            var tabSz: int64 := 1 << VP8L_MAX_CODE_LEN;
+            var tab: int64 := alloc(tabSz * 8);
+            if (tab == 0) { free(lengths, alphaSize * 8); return 0 - 1; }
+            var pMax: int64 := alloc(8);
+            if (pMax == 0) { free(tab, tabSz * 8); free(lengths, alphaSize * 8); return 0 - 1; }
+            var mx: int64 := vp8lBuildHuff(lengths, alphaSize, tab, tabSz, pMax);
+            free(lengths, alphaSize * 8);
+            free(pMax, 8);
+            if (mx < 0) { free(tab, tabSz * 8); return 0 - 1; }
+            poke64(groups + g * VP8L_HG_STRIDE + k * 16,     tab);
+            poke64(groups + g * VP8L_HG_STRIDE + k * 16 + 8, mx);
+            k += 1;
+        }
+        g += 1;
+    }
     return 0;
 }
 
-// Decode one symbol from VP8L Huffman table.
-// htab: flat table (2^maxLen entries, int64), maxLen: max code bits.
-// pBitPos: ptr to current bit position (updated on return).
-fn vp8lHuffDecode(buf: int64, bufLen: int64, htab: int64, maxLen: int64, pBitPos: int64): int64 {
-    var bitPos: int64 := peek64(pBitPos);
-    var idx: int64 := vp8lReadBits(buf, bufLen, bitPos, maxLen);
-    if (idx < 0) { return 0 - 1; }
-    var sym: int64 := peek64(htab + idx * 8);
-    if (sym < 0) { return 0 - 1; }
-    // Advance by actual code length: find length by trying shorter codes
-    // For simplicity, advance by maxLen (conservative but correct for flat tables)
-    poke64(pBitPos, bitPos + maxLen);
-    return sym;
+fn vp8lFreeHuffGroups(groups: int64, numGroups: int64) {
+    var g: int64 := 0;
+    var tabSz: int64 := 1 << VP8L_MAX_CODE_LEN;
+    while (g < numGroups) {
+        var k: int64 := 0;
+        while (k < 5) {
+            var tab: int64 := peek64(groups + g * VP8L_HG_STRIDE + k * 16);
+            if (tab != 0) { free(tab, tabSz * 8); }
+            k += 1;
+        }
+        g += 1;
+    }
 }
+
+// ============================================================================
+// VP8L: Laenge und Distanz aus Praefixcodes
+// ============================================================================
+//
+// prefix < 4            -> Wert = prefix + 1
+// sonst extraBits = (prefix - 2) >> 1
+//       offset    = (2 + (prefix & 1)) << extraBits
+//       Wert      = offset + Extrabits + 1
+fn vp8lPrefixValue(br: int64, prefix: int64): int64 {
+    if (prefix < 0) { return 0 - 1; }
+    if (prefix < 4) { return prefix + 1; }
+    var extraBits: int64 := (prefix - 2) / 2;
+    var offset: int64 := (2 + (prefix & 1)) << extraBits;
+    var extra: int64 := vp8lRead(br, extraBits);
+    if (extra < 0) { return 0 - 1; }
+    return offset + extra + 1;
+}
+
+// Gepackte Distanztabelle, woertlich aus libwebp (kCodeToPlane):
+// je Byte yoffset = b >> 4 und xoffset = 8 - (b & 15).
+// 120 Bytes statt 120 Zahlenpaaren -- dieselbe Darstellung wie in der Quelle,
+// damit ein Abgleich Byte fuer Byte moeglich bleibt.
+fn vp8lCodeToPlane(i: int64): int64 {
+    if (i < 0 || i >= 120) { return 0 - 1; }
+    var t: pchar := "\x18\x07\x17\x19\x28\x06\x27\x29\x16\x1a\x26\x2a\x38\x05\x37\x39\x15\x1b\x36\x3a\x25\x2b\x48\x04\x47\x49\x14\x1c\x35\x3b\x46\x4a\x24\x2c\x58\x45\x4b\x34\x3c\x03\x57\x59\x13\x1d\x56\x5a\x23\x2d\x44\x4c\x55\x5b\x33\x3d\x68\x02\x67\x69\x12\x1e\x66\x6a\x22\x2e\x54\x5c\x43\x4d\x65\x6b\x32\x3e\x78\x01\x77\x79\x53\x5d\x11\x1f\x64\x6c\x42\x4e\x76\x7a\x21\x2f\x75\x7b\x31\x3f\x63\x6d\x52\x5e\x00\x74\x7c\x41\x4f\x10\x20\x62\x6e\x30\x73\x7d\x51\x5f\x40\x72\x7e\x61\x6f\x50\x71\x7f\x60\x70"c;
+    return peek8((t as int64) + i);
+}
+
+fn vp8lPlaneToDistance(xsize: int64, planeCode: int64): int64 {
+    if (planeCode > 120) { return planeCode - 120; }
+    var dc: int64 := vp8lCodeToPlane(planeCode - 1);
+    if (dc < 0) { return 0 - 1; }
+    var yoffset: int64 := dc >> 4;
+    var xoffset: int64 := 8 - (dc & 15);
+    var dist: int64 := yoffset * xsize + xoffset;
+    if (dist < 1) { return 1; }
+    return dist;
+}
+
+// Farbcache: key = (0x1e35a7bd * farbe) >> (32 - bits), 32-bit-Multiplikation.
+// Die Maske ist Pflicht -- in Lyx ist `>>` arithmetisch und int64 breiter als
+// 32 Bit, ohne sie traegt das Produkt Bits oberhalb von 2^32 in den Index.
+fn vp8lCacheKey(argb: int64, bits: int64): int64 {
+    var prod: int64 := (0x1e35a7bd * argb) & 0xFFFFFFFF;
+    return (prod >> (32 - bits)) & ((1 << bits) - 1);
+}
+
+
+// ============================================================================
+// VP8L: entropiekodiertes Bild
+// ============================================================================
+//
+// Dekodiert xsize*ysize ARGB-Pixel nach out (int64 je Pixel, 0xAARRGGBB).
+// isLevel0 = 1 fuer das eigentliche Bild (Meta-Huffman erlaubt), 0 fuer die
+// Unterbilder (Praediktor-, Farbtransform-, Entropie- und Palettenbild).
+// Rueckgabe 0 = gut, -1 = Strom kaputt.
+fn vp8lDecodeImage(br: int64, xsize: int64, ysize: int64, out: int64, isLevel0: int64): int64 {
+    // --- Farbcache ---
+    var cacheBits: int64 := 0;
+    var cacheSize: int64 := 0;
+    var hasCache: int64 := vp8lRead(br, 1);
+    if (hasCache < 0) { return 0 - 1; }
+    if (hasCache == 1) {
+        cacheBits := vp8lRead(br, 4);
+        if (cacheBits < 1 || cacheBits > 11) { return 0 - 1; }
+        cacheSize := 1 << cacheBits;
+    }
+
+    // --- Meta-Huffman (nur im eigentlichen Bild) ---
+    var numGroups:   int64 := 1;
+    var entropyImg:  int64 := 0;
+    var entropySize: int64 := 0;
+    var prefixBits:  int64 := 0;
+    var prefixW:     int64 := 0;
+    if (isLevel0 == 1) {
+        var hasMeta: int64 := vp8lRead(br, 1);
+        if (hasMeta < 0) { return 0 - 1; }
+        if (hasMeta == 1) {
+            prefixBits := vp8lRead(br, 3) + 2;
+            prefixW := (xsize + (1 << prefixBits) - 1) / (1 << prefixBits);
+            var prefixH: int64 := (ysize + (1 << prefixBits) - 1) / (1 << prefixBits);
+            entropySize := prefixW * prefixH;
+            entropyImg := alloc(entropySize * 8);
+            if (entropyImg == 0) { return 0 - 1; }
+            if (vp8lDecodeImage(br, prefixW, prefixH, entropyImg, 0) != 0) {
+                free(entropyImg, entropySize * 8);
+                return 0 - 1;
+            }
+            // Gruppenzahl = groesster vorkommender Index + 1.
+            var mx: int64 := 0;
+            var e: int64 := 0;
+            while (e < entropySize) {
+                var gi: int64 := (peek64(entropyImg + e * 8) >> 8) & 0xFFFF;
+                if (gi > mx) { mx := gi; }
+                e += 1;
+            }
+            numGroups := mx + 1;
+        }
+    }
+
+    // --- Huffman-Gruppen ---
+    var groups: int64 := alloc(numGroups * VP8L_HG_STRIDE);
+    if (groups == 0) {
+        if (entropyImg != 0) { free(entropyImg, entropySize * 8); }
+        return 0 - 1;
+    }
+    var gz: int64 := 0;
+    while (gz < numGroups * 5 * 2) { poke64(groups + gz * 8, 0); gz := gz + 1; }
+    if (vp8lReadHuffGroups(br, numGroups, cacheSize, groups) != 0) {
+        vp8lFreeHuffGroups(groups, numGroups);
+        free(groups, numGroups * VP8L_HG_STRIDE);
+        if (entropyImg != 0) { free(entropyImg, entropySize * 8); }
+        return 0 - 1;
+    }
+
+    // --- Farbcache anlegen ---
+    var cache: int64 := 0;
+    if (cacheSize > 0) {
+        cache := alloc(cacheSize * 8);
+        if (cache == 0) {
+            vp8lFreeHuffGroups(groups, numGroups);
+            free(groups, numGroups * VP8L_HG_STRIDE);
+            if (entropyImg != 0) { free(entropyImg, entropySize * 8); }
+            return 0 - 1;
+        }
+        var cz: int64 := 0;
+        while (cz < cacheSize) { poke64(cache + cz * 8, 0); cz := cz + 1; }
+    }
+
+    // --- Pixelschleife ---
+    var total: int64 := xsize * ysize;
+    var pos:   int64 := 0;
+    var rc:    int64 := 0;
+    while (pos < total && rc == 0) {
+        var x: int64 := pos % xsize;
+        var y: int64 := pos / xsize;
+
+        // Gruppe fuer diese Stelle
+        var gIdx: int64 := 0;
+        if (entropyImg != 0) {
+            var ep: int64 := (y >> prefixBits) * prefixW + (x >> prefixBits);
+            gIdx := (peek64(entropyImg + ep * 8) >> 8) & 0xFFFF;
+            if (gIdx >= numGroups) { rc := 0 - 1; }
+        }
+
+        if (rc == 0) {
+            var gBase: int64 := groups + gIdx * VP8L_HG_STRIDE;
+            var tabG: int64 := peek64(gBase);
+            var maxG: int64 := peek64(gBase + 8);
+            if (vp8lBrOk(br) == 0) { rc := 0 - 1; }
+            else {
+                var s: int64 := vp8lHuffGet(br, tabG, maxG);
+                if (s < 0) { rc := 0 - 1; }
+                else if (s < 256) {
+                    // Literal: gruen ist s, dann rot, blau, alpha.
+                    var red:   int64 := vp8lHuffGet(br, peek64(gBase + 16),     peek64(gBase + 24));
+                    var blue:  int64 := vp8lHuffGet(br, peek64(gBase + 32),     peek64(gBase + 40));
+                    var alpha: int64 := vp8lHuffGet(br, peek64(gBase + 48),     peek64(gBase + 56));
+                    if (red < 0 || blue < 0 || alpha < 0) { rc := 0 - 1; }
+                    else {
+                        var px: int64 := (alpha << 24) | (red << 16) | (s << 8) | blue;
+                        poke64(out + pos * 8, px);
+                        if (cache != 0) { poke64(cache + vp8lCacheKey(px, cacheBits) * 8, px); }
+                        pos += 1;
+                    }
+                } else if (s < 280) {
+                    // Rueckverweis: Laenge, dann Distanz.
+                    var lenV: int64 := vp8lPrefixValue(br, s - 256);
+                    if (lenV < 0) { rc := 0 - 1; }
+                    else {
+                        var dPrefix: int64 := vp8lHuffGet(br, peek64(gBase + 64), peek64(gBase + 72));
+                        if (dPrefix < 0) { rc := 0 - 1; }
+                        else {
+                            var planeCode: int64 := vp8lPrefixValue(br, dPrefix);
+                            if (planeCode < 0) { rc := 0 - 1; }
+                            else {
+                                var dist: int64 := vp8lPlaneToDistance(xsize, planeCode);
+                                if (dist < 1 || dist > pos || pos + lenV > total) {
+                                    // Ein Verweis vor den Bildanfang oder ueber das
+                                    // Ende hinaus ist ein kaputter Strom. Nicht
+                                    // zurechtbiegen: sonst entstuenden Pixel, die
+                                    // nie kodiert wurden.
+                                    rc := 0 - 1;
+                                } else {
+                                    var c: int64 := 0;
+                                    while (c < lenV) {
+                                        var v: int64 := peek64(out + (pos - dist) * 8);
+                                        poke64(out + pos * 8, v);
+                                        if (cache != 0) {
+                                            poke64(cache + vp8lCacheKey(v, cacheBits) * 8, v);
+                                        }
+                                        pos += 1; c += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // Farbcache-Verweis.
+                    var ci: int64 := s - 280;
+                    if (cache == 0 || ci >= cacheSize) { rc := 0 - 1; }
+                    else {
+                        poke64(out + pos * 8, peek64(cache + ci * 8));
+                        pos += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    if (cache != 0) { free(cache, cacheSize * 8); }
+    vp8lFreeHuffGroups(groups, numGroups);
+    free(groups, numGroups * VP8L_HG_STRIDE);
+    if (entropyImg != 0) { free(entropyImg, entropySize * 8); }
+    if (vp8lBrOk(br) == 0) { return 0 - 1; }
+    return rc;
+}
+
+
+// ============================================================================
+// VP8L: inverse Transformationen
+// ============================================================================
+
+fn vp8lA(p: int64): int64 { return (p >> 24) & 0xFF; }
+fn vp8lR(p: int64): int64 { return (p >> 16) & 0xFF; }
+fn vp8lG(p: int64): int64 { return (p >> 8)  & 0xFF; }
+fn vp8lB(p: int64): int64 { return p & 0xFF; }
+fn vp8lARGB(a: int64, r: int64, g: int64, b: int64): int64 {
+    return ((a & 0xFF) << 24) | ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF);
+}
+
+fn vp8lAvg2(a: int64, b: int64): int64 { return (a + b) / 2; }
+
+fn vp8lAvgPix(p0: int64, p1: int64): int64 {
+    return vp8lARGB(vp8lAvg2(vp8lA(p0), vp8lA(p1)), vp8lAvg2(vp8lR(p0), vp8lR(p1)),
+                    vp8lAvg2(vp8lG(p0), vp8lG(p1)), vp8lAvg2(vp8lB(p0), vp8lB(p1)));
+}
+
+fn vp8lClamp255(v: int64): int64 {
+    if (v < 0) { return 0; }
+    if (v > 255) { return 255; }
+    return v;
+}
+
+fn vp8lAbs(v: int64): int64 {
+    // #1370: `0 - n` ist keine Betragsfunktion -- fuer den kleinsten int64
+    // liefert sie denselben Wert. Hier sind die Eingaben Kanaldifferenzen im
+    // Bereich -510..510, also unkritisch; der Zweig steht trotzdem richtig da.
+    if (v < 0) { return 0 - v; }
+    return v;
+}
+
+// Select nach Spezifikation: schaetzt L+T-TL und waehlt den naeheren Nachbarn.
+fn vp8lSelect(L: int64, T: int64, TL: int64): int64 {
+    var pA: int64 := vp8lA(L) + vp8lA(T) - vp8lA(TL);
+    var pR: int64 := vp8lR(L) + vp8lR(T) - vp8lR(TL);
+    var pG: int64 := vp8lG(L) + vp8lG(T) - vp8lG(TL);
+    var pB: int64 := vp8lB(L) + vp8lB(T) - vp8lB(TL);
+    var dL: int64 := vp8lAbs(pA - vp8lA(L)) + vp8lAbs(pR - vp8lR(L))
+                   + vp8lAbs(pG - vp8lG(L)) + vp8lAbs(pB - vp8lB(L));
+    var dT: int64 := vp8lAbs(pA - vp8lA(T)) + vp8lAbs(pR - vp8lR(T))
+                   + vp8lAbs(pG - vp8lG(T)) + vp8lAbs(pB - vp8lB(T));
+    if (dL < dT) { return L; }
+    return T;
+}
+
+fn vp8lClampAddSubFull(a: int64, b: int64, c: int64): int64 {
+    return vp8lARGB(vp8lClamp255(vp8lA(a) + vp8lA(b) - vp8lA(c)),
+                    vp8lClamp255(vp8lR(a) + vp8lR(b) - vp8lR(c)),
+                    vp8lClamp255(vp8lG(a) + vp8lG(b) - vp8lG(c)),
+                    vp8lClamp255(vp8lB(a) + vp8lB(b) - vp8lB(c)));
+}
+
+fn vp8lClampAddSubHalf(a: int64, b: int64): int64 {
+    var aA: int64 := vp8lA(a); var bA: int64 := vp8lA(b);
+    var aR: int64 := vp8lR(a); var bR: int64 := vp8lR(b);
+    var aG: int64 := vp8lG(a); var bG: int64 := vp8lG(b);
+    var aB: int64 := vp8lB(a); var bB: int64 := vp8lB(b);
+    return vp8lARGB(vp8lClamp255(aA + (aA - bA) / 2), vp8lClamp255(aR + (aR - bR) / 2),
+                    vp8lClamp255(aG + (aG - bG) / 2), vp8lClamp255(aB + (aB - bB) / 2));
+}
+
+// Praediktor nach Modus. L, T, TL, TR sind bereits aufgeloeste Nachbarpixel.
+fn vp8lPredict(mode: int64, L: int64, T: int64, TL: int64, TR: int64): int64 {
+    if (mode == 0)  { return 0xFF000000; }
+    if (mode == 1)  { return L; }
+    if (mode == 2)  { return T; }
+    if (mode == 3)  { return TR; }
+    if (mode == 4)  { return TL; }
+    if (mode == 5)  { return vp8lAvgPix(vp8lAvgPix(L, TR), T); }
+    if (mode == 6)  { return vp8lAvgPix(L, TL); }
+    if (mode == 7)  { return vp8lAvgPix(L, T); }
+    if (mode == 8)  { return vp8lAvgPix(TL, T); }
+    if (mode == 9)  { return vp8lAvgPix(T, TR); }
+    if (mode == 10) { return vp8lAvgPix(vp8lAvgPix(L, TL), vp8lAvgPix(T, TR)); }
+    if (mode == 11) { return vp8lSelect(L, T, TL); }
+    if (mode == 12) { return vp8lClampAddSubFull(L, T, TL); }
+    if (mode == 13) { return vp8lClampAddSubHalf(vp8lAvgPix(L, T), TL); }
+    // Modus 14..15 gibt es nicht: das Praediktorbild traegt die Modusnummer im
+    // Gruenkanal, ein Wert darueber ist ein kaputter Strom und wird gemeldet.
+    return 0 - 1;
+}
+
+// Inverse Praediktor-Transformation, in place auf pix (xsize*ysize int64).
+fn vp8lInvPredictor(pix: int64, xsize: int64, ysize: int64,
+                    predImg: int64, sizeBits: int64): int64 {
+    var tw: int64 := (xsize + (1 << sizeBits) - 1) / (1 << sizeBits);
+    // Erstes Pixel: feste Vorgabe 0xFF000000.
+    poke64(pix, (peek64(pix) + 0xFF000000) & 0xFFFFFFFF);
+    // Rest der ersten Zeile: Vorgaenger links.
+    var x: int64 := 1;
+    while (x < xsize) {
+        var pL: int64 := peek64(pix + (x - 1) * 8);
+        var cur: int64 := peek64(pix + x * 8);
+        poke64(pix + x * 8, vp8lARGB(vp8lA(cur) + vp8lA(pL), vp8lR(cur) + vp8lR(pL),
+                                     vp8lG(cur) + vp8lG(pL), vp8lB(cur) + vp8lB(pL)));
+        x += 1;
+    }
+    var y: int64 := 1;
+    while (y < ysize) {
+        // Erste Spalte: Vorgaenger oben.
+        var pT0: int64 := peek64(pix + (y - 1) * xsize * 8);
+        var c0:  int64 := peek64(pix + y * xsize * 8);
+        poke64(pix + y * xsize * 8, vp8lARGB(vp8lA(c0) + vp8lA(pT0), vp8lR(c0) + vp8lR(pT0),
+                                             vp8lG(c0) + vp8lG(pT0), vp8lB(c0) + vp8lB(pT0)));
+        x := 1;
+        while (x < xsize) {
+            var blk: int64 := (y >> sizeBits) * tw + (x >> sizeBits);
+            var mode: int64 := (peek64(predImg + blk * 8) >> 8) & 0xFF;
+            var idx: int64 := y * xsize + x;
+            var L:  int64 := peek64(pix + (idx - 1) * 8);
+            var T:  int64 := peek64(pix + (idx - xsize) * 8);
+            var TL: int64 := peek64(pix + (idx - xsize - 1) * 8);
+            // Am rechten Rand ist TR das erste Pixel DERSELBEN Zeile oben,
+            // nicht das Pixel hinter dem Rand.
+            var TR: int64 := 0;
+            if (x + 1 < xsize) { TR := peek64(pix + (idx - xsize + 1) * 8); }
+            else { TR := peek64(pix + (y - 1) * xsize * 8); }
+            var pred: int64 := vp8lPredict(mode, L, T, TL, TR);
+            if (pred < 0) { return 0 - 1; }
+            var cur2: int64 := peek64(pix + idx * 8);
+            poke64(pix + idx * 8, vp8lARGB(vp8lA(cur2) + vp8lA(pred), vp8lR(cur2) + vp8lR(pred),
+                                           vp8lG(cur2) + vp8lG(pred), vp8lB(cur2) + vp8lB(pred)));
+            x += 1;
+        }
+        y += 1;
+    }
+    return 0;
+}
+
+// ColorTransformDelta: beide Eingaben als int8 lesen, Produkt >> 5.
+fn vp8lCtDelta(t: int64, c: int64): int64 {
+    var ti: int64 := t & 0xFF;
+    if (ti > 127) { ti := ti - 256; }
+    var ci: int64 := c & 0xFF;
+    if (ci > 127) { ci := ci - 256; }
+    return (ti * ci) >> 5;
+}
+
+fn vp8lInvColor(pix: int64, xsize: int64, ysize: int64,
+                ctImg: int64, sizeBits: int64): int64 {
+    var tw: int64 := (xsize + (1 << sizeBits) - 1) / (1 << sizeBits);
+    var y: int64 := 0;
+    while (y < ysize) {
+        var x: int64 := 0;
+        while (x < xsize) {
+            var blk: int64 := (y >> sizeBits) * tw + (x >> sizeBits);
+            var ct:  int64 := peek64(ctImg + blk * 8);
+            // Ablage im Unterbild: rot = red_to_blue, gruen = green_to_blue,
+            // blau = green_to_red.
+            var greenToRed:  int64 := vp8lB(ct);
+            var greenToBlue: int64 := vp8lG(ct);
+            var redToBlue:   int64 := vp8lR(ct);
+            var idx: int64 := y * xsize + x;
+            var p: int64 := peek64(pix + idx * 8);
+            var g: int64 := vp8lG(p);
+            var tmpRed: int64 := vp8lR(p) + vp8lCtDelta(greenToRed, g);
+            var tmpBlue: int64 := vp8lB(p) + vp8lCtDelta(greenToBlue, g);
+            tmpBlue := tmpBlue + vp8lCtDelta(redToBlue, tmpRed & 0xFF);
+            poke64(pix + idx * 8, vp8lARGB(vp8lA(p), tmpRed, g, tmpBlue));
+            x += 1;
+        }
+        y += 1;
+    }
+    return 0;
+}
+
+fn vp8lInvSubtractGreen(pix: int64, count: int64) {
+    var i: int64 := 0;
+    while (i < count) {
+        var p: int64 := peek64(pix + i * 8);
+        var g: int64 := vp8lG(p);
+        poke64(pix + i * 8, vp8lARGB(vp8lA(p), vp8lR(p) + g, g, vp8lB(p) + g));
+        i += 1;
+    }
+}
+
 
 // ============================================================================
 // WebpMeta — extract width/height without decoding pixels
@@ -206,6 +921,8 @@ pub fn WebpMeta(buf: int64, len: int64, img: int64): int64 {
     return 0;
 }
 
+
+
 // ============================================================================
 // WebpDecodeFile — full decode (VP8L only; VP8 returns 0)
 // ============================================================================
@@ -232,26 +949,265 @@ pub fn WebpDecodeFile(path: int64, plen: int64, img: int64): int64 {
 }
 
 // WebpDecode — Pixel aus einem WebP-Puffer.
+
+// Farbindizierung: width_bits nach Palettengroesse. Bei kleinen Paletten
+// stecken mehrere Pixel im Gruenkanal EINES gespeicherten Pixels.
+fn vp8lIdxWidthBits(paletteSize: int64): int64 {
+    if (paletteSize <= 2)  { return 3; }
+    if (paletteSize <= 4)  { return 2; }
+    if (paletteSize <= 16) { return 1; }
+    return 0;
+}
+
+// Entbuendelt und schlaegt in der Palette nach.
+// src traegt packedW*ysize Pixel, dst bekommt xsize*ysize.
+fn vp8lInvColorIndex(src: int64, dst: int64, xsize: int64, ysize: int64,
+                     packedW: int64, palette: int64, paletteSize: int64,
+                     widthBits: int64): int64 {
+    var perPixel: int64 := 1 << widthBits;       // Pixel je gespeichertem Wert
+    var bitsPer:  int64 := 8 >> widthBits;       // Bits je Index
+    var mask:     int64 := (1 << bitsPer) - 1;
+    var y: int64 := 0;
+    while (y < ysize) {
+        var x: int64 := 0;
+        while (x < xsize) {
+            var packedX: int64 := x / perPixel;
+            var sub:     int64 := x % perPixel;
+            var stored:  int64 := peek64(src + (y * packedW + packedX) * 8);
+            var idx:     int64 := (vp8lG(stored) >> (sub * bitsPer)) & mask;
+            var val:     int64 := 0;
+            if (idx < paletteSize) { val := peek64(palette + idx * 8); }
+            // Ein Index jenseits der Palette ergibt laut Spezifikation
+            // 0x00000000 -- das ist hier KEIN stiller Ersatzwert, sondern die
+            // vorgeschriebene Ausgabe, und steht darum ohne Fehlermeldung da.
+            poke64(dst + (y * xsize + x) * 8, val);
+            x += 1;
+        }
+        y += 1;
+    }
+    return 0;
+}
+
+// ============================================================================
+// WebpDecode — Pixel aus einem WebP-Puffer (VP8L lossless)
+// ============================================================================
 //
-// #3042: Der Kopf dieser Unit sagte "Supports VP8L lossless format" zu, der
-// Rumpf gab aber immer 0 zurueck -- VP8L ist NICHT implementiert, weder lossy
-// noch lossless entsteht hier ein Pixel. Das steht jetzt an der Funktion, die
-// es betrifft, statt nur in einem Kommentar weiter unten, und die Zusage im
-// Unit-Kopf ist zurueckgenommen.
+// #3042: Hier entstanden bis 1.3.2F keine Pixel. Der Kopf der Unit sagte VP8L
+// zu, der Rumpf gab 0 zurueck. Jetzt ist der VP8L-Pfad vollstaendig: alle vier
+// Transformationen, Meta-Huffman, Farbcache und Rueckverweise.
 //
-// Die Masse und die Kanalzahl sind ueber WebpMeta verfuegbar und richtig
-// (gemessen an fuenf Dateien aus zwei Encodern); nur die Bildpunkte fehlen.
-// Was fuer VP8L noch zu bauen ist, steht in #3042: die vier Transformationen
-// (Praediktor, Farbe, Gruen-Subtraktion, Farbindex), das Meta-Huffman-Bild,
-// die fuenf Huffman-Codes je Gruppe samt laengenkodierten Codelaengen, der
-// Farbcache und die Rueckverweise. Die Bausteine dafuer -- Bitleser
-// (LSB-first), kanonischer Tabellenbau, Huffman-Dekodierung -- stehen oben
-// bereits.
+// VP8 (lossy) bleibt unbehandelt und meldet weiterhin 0 -- das ist ein eigenes
+// Format mit eigenem Bitstrom und steht als solches im Unit-Kopf.
+con VP8L_TF_PREDICTOR: int64 := 0;
+con VP8L_TF_COLOR:     int64 := 1;
+con VP8L_TF_SUBGREEN:  int64 := 2;
+con VP8L_TF_COLORIDX:  int64 := 3;
+
 pub fn WebpDecode(buf: int64, len: int64, img: int64): int64 {
     if (WebpMeta(buf, len, img) == 0) { return 0; }
-    // Kein stiller Teilerfolg: das Struct traegt zwar Masse, aber keine Pixel,
-    // und genau das meldet der Rueckgabewert.
     poke64(img + GRF_OFF_PIXELS, 0);
     poke64(img + GRF_OFF_PIXLEN, 0);
-    return 0;
+
+    // VP8L-Chunk suchen.
+    var pos: int64 := 12;
+    var vp8lOff: int64 := 0;
+    var vp8lLen: int64 := 0;
+    while (pos + 8 <= len && vp8lOff == 0) {
+        var cLen: int64 := webpGet32LE(buf, pos + 4);
+        if (peek8(buf + pos) == 0x56 && peek8(buf + pos + 1) == 0x50
+            && peek8(buf + pos + 2) == 0x38 && peek8(buf + pos + 3) == 0x4C) {
+            vp8lOff := pos + 8;
+            vp8lLen := cLen;
+        } else {
+            var skip: int64 := cLen;
+            if ((skip & 1) != 0) { skip := skip + 1; }
+            pos := pos + 8 + skip;
+        }
+    }
+    // Kein VP8L-Chunk: entweder VP8 (lossy) oder etwas Unbekanntes. Beides
+    // liefert keine Pixel, und genau das meldet der Rueckgabewert.
+    if (vp8lOff == 0 || vp8lLen < 5) { return 0; }
+    if (peek8(buf + vp8lOff) != 0x2F) { return 0; }
+
+    var br: int64 := alloc(VP8L_BR_SIZE);
+    if (br == 0) { return 0; }
+    poke64(br + VP8L_BR_BUF, buf + vp8lOff + 1);
+    poke64(br + VP8L_BR_LEN, vp8lLen - 1);
+    poke64(br + VP8L_BR_POS, 0);
+
+    var width:  int64 := vp8lRead(br, 14) + 1;
+    var height: int64 := vp8lRead(br, 14) + 1;
+    var alphaHint: int64 := vp8lRead(br, 1);
+    var version:   int64 := vp8lRead(br, 3);
+    if (version != 0) { free(br, VP8L_BR_SIZE); return 0; }
+    if (width != peek64(img + GRF_OFF_WIDTH) || height != peek64(img + GRF_OFF_HEIGHT)) {
+        // Die Masse aus dem Bitstrom muessen zu denen aus WebpMeta passen;
+        // tun sie das nicht, ist eine der beiden Lesestellen falsch, und
+        // weiterzurechnen hiesse, auf gut Glueck Speicher zu beschreiben.
+        free(br, VP8L_BR_SIZE);
+        return 0;
+    }
+
+    // --- Transformationen lesen (hoechstens vier, jede hoechstens einmal) ---
+    var tfTypes:  int64 := alloc(4 * 8);
+    var tfBits:   int64 := alloc(4 * 8);
+    var tfData:   int64 := alloc(4 * 8);
+    var tfDataN:  int64 := alloc(4 * 8);
+    if (tfTypes == 0 || tfBits == 0 || tfData == 0 || tfDataN == 0) {
+        free(br, VP8L_BR_SIZE); return 0;
+    }
+    var ti: int64 := 0;
+    while (ti < 4) {
+        poke64(tfTypes + ti * 8, 0 - 1); poke64(tfBits + ti * 8, 0);
+        poke64(tfData + ti * 8, 0); poke64(tfDataN + ti * 8, 0);
+        ti := ti + 1;
+    }
+    var numTf:   int64 := 0;
+    var seen:    int64 := 0;      // Bitmaske der schon gelesenen Typen
+    var curW:    int64 := width;  // Breite, auf der dekodiert wird
+    var paletteSize: int64 := 0;
+    var widthBits:   int64 := 0;
+    var bad: int64 := 0;
+
+    var more: int64 := vp8lRead(br, 1);
+    while (more == 1 && bad == 0) {
+        var t: int64 := vp8lRead(br, 2);
+        if (t < 0 || numTf >= 4) { bad := 1; }
+        else if ((seen & (1 << t)) != 0) {
+            // Jede Transformation darf nur einmal vorkommen.
+            bad := 1;
+        } else {
+            seen := seen | (1 << t);
+            poke64(tfTypes + numTf * 8, t);
+            if (t == VP8L_TF_PREDICTOR || t == VP8L_TF_COLOR) {
+                var sb: int64 := vp8lRead(br, 3) + 2;
+                poke64(tfBits + numTf * 8, sb);
+                var sw: int64 := (curW + (1 << sb) - 1) / (1 << sb);
+                var sh: int64 := (height + (1 << sb) - 1) / (1 << sb);
+                var n: int64 := sw * sh;
+                var sub: int64 := alloc(n * 8);
+                if (sub == 0) { bad := 1; }
+                else {
+                    if (vp8lDecodeImage(br, sw, sh, sub, 0) != 0) { free(sub, n * 8); bad := 1; }
+                    else { poke64(tfData + numTf * 8, sub); poke64(tfDataN + numTf * 8, n); }
+                }
+            } else if (t == VP8L_TF_COLORIDX) {
+                var ps: int64 := vp8lRead(br, 8) + 1;
+                if (ps < 1 || ps > 256) { bad := 1; }
+                else {
+                    var pal: int64 := alloc(ps * 8);
+                    if (pal == 0) { bad := 1; }
+                    else if (vp8lDecodeImage(br, ps, 1, pal, 0) != 0) { free(pal, ps * 8); bad := 1; }
+                    else {
+                        // Die Palette ist differenzkodiert: jeder Eintrag ist
+                        // die Summe mit dem vorigen, kanalweise mod 256.
+                        var pi: int64 := 1;
+                        while (pi < ps) {
+                            var prev: int64 := peek64(pal + (pi - 1) * 8);
+                            var cur:  int64 := peek64(pal + pi * 8);
+                            poke64(pal + pi * 8,
+                                   vp8lARGB(vp8lA(cur) + vp8lA(prev), vp8lR(cur) + vp8lR(prev),
+                                            vp8lG(cur) + vp8lG(prev), vp8lB(cur) + vp8lB(prev)));
+                            pi += 1;
+                        }
+                        poke64(tfData + numTf * 8, pal);
+                        poke64(tfDataN + numTf * 8, ps);
+                        paletteSize := ps;
+                        widthBits := vp8lIdxWidthBits(ps);
+                        poke64(tfBits + numTf * 8, widthBits);
+                        curW := (curW + (1 << widthBits) - 1) / (1 << widthBits);
+                    }
+                }
+            }
+            if (bad == 0) {
+                numTf += 1;
+                more := vp8lRead(br, 1);
+                if (more < 0) { bad := 1; }
+            }
+        }
+    }
+    if (more < 0) { bad := 1; }
+
+    // --- Bilddaten ---
+    var pix: int64 := 0;
+    var pixN: int64 := 0;
+    if (bad == 0) {
+        pixN := curW * height;
+        pix := alloc(pixN * 8);
+        if (pix == 0) { bad := 1; }
+        else if (vp8lDecodeImage(br, curW, height, pix, 1) != 0) { bad := 1; }
+    }
+
+    // --- Inverse Transformationen, in umgekehrter Lesereihenfolge ---
+    var outPix: int64 := pix;
+    var outW:   int64 := curW;
+    var outN:   int64 := pixN;
+    var k: int64 := numTf - 1;
+    while (k >= 0 && bad == 0) {
+        var t2: int64 := peek64(tfTypes + k * 8);
+        if (t2 == VP8L_TF_SUBGREEN) {
+            vp8lInvSubtractGreen(outPix, outN);
+        } else if (t2 == VP8L_TF_PREDICTOR) {
+            if (vp8lInvPredictor(outPix, outW, height,
+                                 peek64(tfData + k * 8), peek64(tfBits + k * 8)) != 0) {
+                bad := 1;
+            }
+        } else if (t2 == VP8L_TF_COLOR) {
+            if (vp8lInvColor(outPix, outW, height,
+                             peek64(tfData + k * 8), peek64(tfBits + k * 8)) != 0) {
+                bad := 1;
+            }
+        } else if (t2 == VP8L_TF_COLORIDX) {
+            var full: int64 := alloc(width * height * 8);
+            if (full == 0) { bad := 1; }
+            else {
+                vp8lInvColorIndex(outPix, full, width, height, outW,
+                                  peek64(tfData + k * 8), peek64(tfDataN + k * 8),
+                                  peek64(tfBits + k * 8));
+                free(outPix, outN * 8);
+                outPix := full;
+                outW := width;
+                outN := width * height;
+            }
+        }
+        k := k - 1;
+    }
+
+    // --- Aufraeumen der Transformationsdaten ---
+    var fi: int64 := 0;
+    while (fi < numTf) {
+        var d: int64 := peek64(tfData + fi * 8);
+        if (d != 0) { free(d, peek64(tfDataN + fi * 8) * 8); }
+        fi += 1;
+    }
+    free(tfTypes, 4 * 8); free(tfBits, 4 * 8);
+    free(tfData, 4 * 8); free(tfDataN, 4 * 8);
+    free(br, VP8L_BR_SIZE);
+
+    if (bad != 0) {
+        if (outPix != 0) { free(outPix, outN * 8); }
+        return 0;
+    }
+
+    // --- Ausgabe als RGBA8, vier Bytes je Pixel ---
+    var npix: int64 := width * height;
+    var outLen: int64 := npix * 4;
+    var rgba: int64 := alloc(outLen);
+    if (rgba == 0) { free(outPix, outN * 8); return 0; }
+    var i: int64 := 0;
+    while (i < npix) {
+        var p: int64 := peek64(outPix + i * 8);
+        poke8(rgba + i * 4,     vp8lR(p));
+        poke8(rgba + i * 4 + 1, vp8lG(p));
+        poke8(rgba + i * 4 + 2, vp8lB(p));
+        poke8(rgba + i * 4 + 3, vp8lA(p));
+        i += 1;
+    }
+    free(outPix, outN * 8);
+
+    poke64(img + GRF_OFF_CHANNELS, 4);
+    poke64(img + GRF_OFF_DEPTH,    8);
+    poke64(img + GRF_OFF_PIXELS,   rgba);
+    poke64(img + GRF_OFF_PIXLEN,   outLen);
+    return 1;
 }
