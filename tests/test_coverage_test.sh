@@ -164,6 +164,12 @@ is_exempt() {
                                           # Vektorbefehle ueber Befehlsgrenzen fuer
                                           # autovektor_2194/vektor_hilfsindex_2334/
                                           # vektor_reduktion_2335
+    pqc_kat_mlkem_test.lyx|pqc_kat_mldsa_test.lyx|pqc_kat_slhdsa_test.lyx|pqc_slhdsa_voll_test.lyx)
+                             return 0 ;;  # #3023/#3026: von pqc_kat_test.sh
+                                          # uebersetzt und ausgefuehrt
+    pqc_interop_helfer.lyx)  return 0 ;;  # #3024: Gegenstelle von
+                                          # pqc_interop_openssl_test.sh
+    lib/pqc_kat.lyx)         return 0 ;;  # Bibliothek der PQC-Vektortests
     *)                       return 1 ;;
   esac
 }

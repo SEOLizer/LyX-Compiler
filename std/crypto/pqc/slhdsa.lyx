@@ -1,10 +1,12 @@
 // std/crypto/pqc/slhdsa.lyx
 // WP-PQC-08: SLH-DSA (SPHINCS+, NIST FIPS 205)
 //
-// SHA2-Instanziierung (simple construction):
-//   F/H/T_l/PRF: SHA-256(0^(64-n) || PK.seed || ADRS || in)[0..n-1]
-//   PRF_msg:     HMAC-SHA256(SK.prf, opt_rand || msg)[0..n-1]
-//   H_msg:       MGF1-SHA256(SHA-256(R || PK.seed || PK.root || msg), m)
+// SHA2-Instanziierung (FIPS 205 §11.2):
+//   F, PRF:      SHA-256(PK.seed || 0^(64-n) || ADRSc || in)[0..n-1]
+//   H, T_l:      wie F bei n=16; bei n=32 SHA-512 mit 0^(128-n)
+//   PRF_msg:     HMAC-SHA-256 (n=16) bzw. HMAC-SHA-512 (n=32)
+//   H_msg:       MGF1-SHA-x(R || PK.seed || SHA-x(R || PK.seed || PK.root || M'), m)
+//   ADRSc:       22 Byte = ADRS[3] || ADRS[8..15] || ADRS[19] || ADRS[20..31]
 //
 // ADRS-Layout (32 Bytes):
 //   [0-3]  layer  [4-15] tree  [16-19] type  [20-23] keypair
@@ -15,6 +17,7 @@
 unit std.crypto.pqc.slhdsa;
 
 import std.crypto.sha256;
+import std.crypto.sha512;
 import std.alloc;
 
 // ─── ADRS-Typ-Codes ──────────────────────────────────────────────────────
@@ -121,67 +124,94 @@ fn sbits(buf: int64, bstart: int64, bcount: int64): int64 {
 
 // ─── Hash-Primitive ──────────────────────────────────────────────────────
 
-// Tweakable Hash: SHA-256(0^(64-n) || pk_seed || ADRS || in)[0..n-1]
+// SHA-256 (breit=0) oder SHA-512 (breit=1); out braucht 64 Byte.
+fn slhhash(breit: int64, data: int64, len: int64, out: int64) {
+  if (breit != 0) { Sha512(data, len, out); }
+  else { SHA256(data, len, out); }
+}
+
+// Tweakable Hash (F, H, T_l). F hat genau n Byte Eingabe und bleibt bei
+// SHA-256; H und T_l wechseln ab n > 16 auf SHA-512.
 fn thash(ps: int64, pks: int64, adrs: int64, ibuf: int64, ilen: int64, out: int64) {
   var n: int64 := peek64(ps);
-  var bl: int64 := 64 + 32 + ilen;
+  var breit: int64 := 0;
+  if (n > 16 && ilen != n) { breit := 1; }
+  var blk: int64 := 64;
+  if (breit != 0) { blk := 128; }
+  var bl: int64 := blk + 22 + ilen;
   var buf: int64 := alloc(bl);
-  var tmp: int64 := alloc(32);
-  szero(buf, 64-n);
-  scopy(buf+(64-n), pks, n); scopy(buf+64, adrs, 32); scopy(buf+96, ibuf, ilen);
-  SHA256(buf, bl, tmp);
+  var tmp: int64 := alloc(64);
+  szero(buf, blk);
+  scopy(buf, pks, n);
+  poke8(buf+blk, peek8(adrs+3));             // layer
+  scopy(buf+blk+1, adrs+8, 8);               // tree
+  poke8(buf+blk+9, peek8(adrs+19));          // type
+  scopy(buf+blk+10, adrs+20, 12);
+  scopy(buf+blk+22, ibuf, ilen);
+  slhhash(breit, buf, bl, tmp);
   scopy(out, tmp, n);
-  free(tmp,32); free(buf,bl);
+  free(tmp,64); free(buf,bl);
 }
 
 fn slhprf(ps: int64, pks: int64, sks: int64, adrs: int64, out: int64) {
   thash(ps, pks, adrs, sks, peek64(ps), out);
 }
 
-// PRF_msg: HMAC-SHA256(SK.prf, opt_rand || msg)[0..n-1]
+// PRF_msg: HMAC(SK.prf, opt_rand || M')[0..n-1]
 fn slhprf_msg(ps: int64, skprf: int64, orand: int64, msg: int64, mlen: int64, out: int64) {
   var n: int64 := peek64(ps);
-  var kp: int64 := alloc(64);
-  var ii: int64 := alloc(64+n+mlen);
-  var oi: int64 := alloc(96);
-  var inn: int64 := alloc(32);
-  var tmp: int64 := alloc(32);
+  var breit: int64 := 0;
+  var blk: int64 := 64;
+  var dlen: int64 := 32;
+  if (n > 16) { breit := 1; blk := 128; dlen := 64; }
+  var ii: int64 := alloc(blk+n+mlen);
+  var oi: int64 := alloc(blk+64);
+  var tmp: int64 := alloc(64);
   var i: int64 := 0;
-  scopy(kp, skprf, n); while (i < 64-n) { poke8(kp+n+i,0); i := i+1; }
-  i := 0; while (i < 64) { poke8(ii+i, peek8(kp+i)^0x36); i := i+1; }
-  i := 0; while (i < 64) { poke8(oi+i, peek8(kp+i)^0x5C); i := i+1; }
-  scopy(ii+64, orand, n); scopy(ii+64+n, msg, mlen);
-  SHA256(ii, 64+n+mlen, inn);
-  scopy(oi+64, inn, 32); SHA256(oi, 96, tmp);
+  while (i < blk) {
+    var kb: int64 := 0;
+    if (i < n) { kb := peek8(skprf+i); }
+    poke8(ii+i, kb^0x36);
+    poke8(oi+i, kb^0x5C);
+    i := i+1;
+  }
+  scopy(ii+blk, orand, n); scopy(ii+blk+n, msg, mlen);
+  slhhash(breit, ii, blk+n+mlen, tmp);
+  scopy(oi+blk, tmp, dlen);
+  slhhash(breit, oi, blk+dlen, tmp);
   scopy(out, tmp, n);
-  free(tmp,32); free(inn,32); free(oi,96); free(ii,64+n+mlen); free(kp,64);
+  free(tmp,64); free(oi,blk+64); free(ii,blk+n+mlen);
 }
 
-// H_msg: SHA256(R||PK.seed||PK.root||msg) → MGF1 → m Bytes
-// rpk = alloc(3*n) = R || PK.seed || PK.root
+// H_msg: rpk = R || PK.seed || PK.root (3*n Bytes)
 fn slhhmsg(ps: int64, rpk: int64, msg: int64, mlen: int64, out: int64) {
   var n: int64 := peek64(ps);
   var m: int64 := peek64(ps+72);
+  var breit: int64 := 0;
+  var dlen: int64 := 32;
+  if (n > 16) { breit := 1; dlen := 64; }
   var sl: int64 := 3*n + mlen;
   var si: int64 := alloc(sl);
-  var seed: int64 := alloc(32);
-  var mbuf: int64 := alloc(36);
-  var blk: int64 := alloc(32);
+  var digest: int64 := alloc(64);
   scopy(si, rpk, 3*n); scopy(si+3*n, msg, mlen);
-  SHA256(si, sl, seed);
+  slhhash(breit, si, sl, digest);
   free(si, sl);
-  scopy(mbuf, seed, 32);
+  // MGF1 ueber R || PK.seed || digest
+  var mlenSeed: int64 := 2*n + dlen;
+  var mbuf: int64 := alloc(mlenSeed+4);
+  var blk: int64 := alloc(64);
+  scopy(mbuf, rpk, 2*n); scopy(mbuf+2*n, digest, dlen);
   var pos: int64 := 0;
   var ctr: int64 := 0;
   while (pos < m) {
-    wbe4(mbuf+32, ctr);
-    SHA256(mbuf, 36, blk);
+    wbe4(mbuf+mlenSeed, ctr);
+    slhhash(breit, mbuf, mlenSeed+4, blk);
     var tc: int64 := m - pos;
-    if (tc > 32) { tc := 32; }
+    if (tc > dlen) { tc := dlen; }
     scopy(out+pos, blk, tc);
     pos := pos+tc; ctr := ctr+1;
   }
-  free(blk,32); free(mbuf,36); free(seed,32);
+  free(blk,64); free(mbuf,mlenSeed+4); free(digest,64);
 }
 
 // ─── WOTS+ ───────────────────────────────────────────────────────────────
@@ -201,7 +231,7 @@ fn basew(ibuf: int64, obuf: int64, len1: int64) {
 fn wchain(ps: int64, val: int64, start: int64, steps: int64, pks: int64, adrs: int64) {
   var i: int64 := start;
   while (i < start+steps) {
-    asetch(adrs, i);
+    asetthi(adrs, i);      // hash address; chain address setzt der Aufrufer
     thash(ps, pks, adrs, val, peek64(ps), val);
     i := i+1;
   }
@@ -537,7 +567,8 @@ fn htsign(ps: int64, seeds: int64, msg: int64, idx: int64, sigh: int64) {
     var li: int64 := (idx >> (l*hp)) & ((1 << hp)-1);
     var ts: int64 := (l+1)*hp;
     var ti: int64 := 0;
-    if (ts < 64) { ti := idx >> ts; }
+    var h: int64 := peek64(ps+8);
+    if (ts < h) { ti := (idx >> ts) & ((1 << (h - ts)) - 1); }
     asetlayer(adrs,l); asettree(adrs,ti);
     xmsssign(ps, seeds, cur, li, adrs, sigh+l*lsz);
     asetkp(adrs, li);
@@ -563,7 +594,8 @@ fn htverify(ps: int64, pks: int64, msg: int64, idx: int64, sigh: int64, pkroot: 
     var li: int64 := (idx >> (l*hp)) & ((1 << hp)-1);
     var ts: int64 := (l+1)*hp;
     var ti: int64 := 0;
-    if (ts < 64) { ti := idx >> ts; }
+    var h: int64 := peek64(ps+8);
+    if (ts < h) { ti := (idx >> ts) & ((1 << (h - ts)) - 1); }
     asetlayer(adrs,l); asettree(adrs,ti); asetkp(adrs,li);
     xmsspkfromsig(ps, pks, cur, sigh+l*lsz, adrs, nxt);
     scopy(cur, nxt, n);
@@ -603,8 +635,31 @@ pub fn SLHDSAKeyGen(ps: int64, skseed: int64, skprf: int64, pkseed: int64, sk: i
   free(pkroot,n);
 }
 
+// M' = 0x00 || len(ctx) || ctx || M (FIPS 205 §10.2, reine Variante).
+fn slhmprime(ctx: int64, ctxLen: int64, msg: int64, mlen: int64): int64 {
+  var m: int64 := alloc(2 + ctxLen + mlen);
+  poke8(m, 0); poke8(m+1, ctxLen);
+  scopy(m+2, ctx, ctxLen);
+  scopy(m+2+ctxLen, msg, mlen);
+  return m;
+}
+
 // optrand=0 → deterministisch (PK.seed); sonst Zeiger auf n Bytes Zufall
 pub fn SLHDSASign(ps: int64, sk: int64, msg: int64, mlen: int64, optrand: int64, sig: int64): int64 {
+  return SLHDSASignCtx(ps, sk, msg, mlen, 0, 0, optrand, sig);
+}
+
+// Wie SLHDSASign, mit Kontextzeichenkette (hoechstens 255 Byte, sonst 0).
+pub fn SLHDSASignCtx(ps: int64, sk: int64, msg: int64, mlen: int64, ctx: int64, ctxLen: int64, optrand: int64, sig: int64): int64 {
+  if (ctxLen < 0 || ctxLen > 255) { return 0; }
+  var mp: int64 := slhmprime(ctx, ctxLen, msg, mlen);
+  var n: int64 := SLHDSASignInternal(ps, sk, mp, 2 + ctxLen + mlen, optrand, sig);
+  free(mp, 2 + ctxLen + mlen);
+  return n;
+}
+
+// slh_sign_internal (Algorithmus 19): msg ist M'. Fuer Pruefvektoren.
+pub fn SLHDSASignInternal(ps: int64, sk: int64, msg: int64, mlen: int64, optrand: int64, sig: int64): int64 {
   var n: int64 := peek64(ps);
   var d: int64 := peek64(ps+16);
   var hp: int64 := peek64(ps+48);
@@ -654,7 +709,28 @@ pub fn SLHDSASign(ps: int64, sk: int64, msg: int64, mlen: int64, optrand: int64,
   return n + sfsz + shsz;
 }
 
+// Laenge einer Signatur dieses Parametersatzes.
+fn slhsiglen(ps: int64): int64 {
+  var n: int64 := peek64(ps);
+  return n * (1 + peek64(ps+32)*(peek64(ps+24)+1) + peek64(ps+16)*(peek64(ps+64)+peek64(ps+48)));
+}
+
 pub fn SLHDSAVerify(ps: int64, pk: int64, msg: int64, mlen: int64, sig: int64): int64 {
+  return SLHDSAVerifyCtx(ps, pk, msg, mlen, 0, 0, sig, slhsiglen(ps));
+}
+
+// Wie SLHDSAVerify, mit Kontext; weist eine falsche Signaturlaenge ab.
+pub fn SLHDSAVerifyCtx(ps: int64, pk: int64, msg: int64, mlen: int64, ctx: int64, ctxLen: int64, sig: int64, sigLen: int64): int64 {
+  if (ctxLen < 0 || ctxLen > 255) { return 0; }
+  if (sigLen != slhsiglen(ps)) { return 0; }
+  var mp: int64 := slhmprime(ctx, ctxLen, msg, mlen);
+  var r: int64 := SLHDSAVerifyInternal(ps, pk, mp, 2 + ctxLen + mlen, sig);
+  free(mp, 2 + ctxLen + mlen);
+  return r;
+}
+
+// slh_verify_internal (Algorithmus 20): msg ist M', sig hat die volle Laenge.
+pub fn SLHDSAVerifyInternal(ps: int64, pk: int64, msg: int64, mlen: int64, sig: int64): int64 {
   var n: int64 := peek64(ps);
   var d: int64 := peek64(ps+16);
   var hp: int64 := peek64(ps+48);

@@ -326,6 +326,7 @@ The standard library is written entirely in Lyx. All modules are available as so
 | `std.crypto.pqc.mldsa` | ML-DSA (CRYSTALS-Dilithium, FIPS 204) |
 | `std.crypto.pqc.slhdsa` | SLH-DSA (SPHINCS+, FIPS 205) |
 | `std.crypto.pqc.hybrid` | Classical + PQC hybrid schemes |
+| `std.crypto.experimental.dadq` | **Experimental, broken** (open structural attack, #3027) — do not use |
 
 ### Databases
 
