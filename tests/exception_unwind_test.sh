@@ -152,13 +152,28 @@ lyxos_exit "lyxos: ohne throw unveraendert"  'fn main(): int64 { return 7; }' 7
 
 # Gegenprobe: try/catch bleibt für dieses Ziel abgewiesen — eine stille
 # Fehlübersetzung wäre schlimmer als die Meldung.
+#
+# #3137: Hier stand `case "$msg" in *"#1281"*)` — der Test verlangte eine
+# ISSUE-NUMMER im Meldungstext. Das macht ihn auf zweierlei Weise falsch: er
+# wird rot, sobald die Nummer umgehängt wird (genau heute passiert, #1281 ist
+# geschlossen, offen ist #3159), und er wäre auch von einer Meldung erfüllt,
+# die die Nummer nennt und sonst nichts sagt.
+#
+# Gemessen wird deshalb die WIRKUNG — kein Erzeugnis, rc ungleich 0 — und vom
+# Text nur, dass er die Sache benennt (`try/catch`). Welche Nummer dabei steht,
+# ist Sache des Quelltexts, nicht dieses Tests.
 printf 'fn main(): int64 { try { return 1; } catch (e: int64) { return 2; } }' > "$TMP/tc.lyx"
 msg="$("$LYXC" --std-path="$ROOT" --target=lyxos "$TMP/tc.lyx" -o "$TMP/tc.lyxnative" 2>&1)"
+rc_tc=$?
 if [ -f "$TMP/tc.lyxnative" ]; then
   no "lyxos: try/catch wird gemeldet" "uebersetzt, statt zu melden"
+elif [ "$rc_tc" -eq 0 ]; then
+  no "lyxos: try/catch wird gemeldet" "rc=0 ohne Erzeugnis -- die Shell bekommt Erfolg gemeldet"
 else
-  case "$msg" in *"#1281"*) ok "lyxos: try/catch wird gemeldet" ;;
-                 *) no "lyxos: try/catch wird gemeldet" "Meldung nennt #1281 nicht: $msg" ;; esac
+  case "$msg" in
+    *"try/catch"*) ok "lyxos: try/catch wird abgewiesen, ohne Erzeugnis (rc=$rc_tc)" ;;
+    *) no "lyxos: try/catch wird gemeldet" "Meldung benennt die Sache nicht: $msg" ;;
+  esac
 fi
 
 echo "--- $PASS PASS, $FAIL FAIL"
