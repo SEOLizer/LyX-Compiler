@@ -97,7 +97,7 @@ fn main(): int64 { return F(); }' "verlangt eine Zeichenkette"
 rejects "erfundene DAL-Stufe" 'import std.io;
 @dal(Z)
 fn F(): int64 { return 1; }
-fn main(): int64 { return F(); }' "Stufe muss A, B, C oder D sein"
+fn main(): int64 { return F(); }' "Stufe muss A, B, C, D oder E sein"
 
 # --- 3. Die echten Attribute muessen weiter uebersetzen ------------------
 # Ohne diese Haelfte waere eine Pruefung, die alles abweist, ebenso gruen.
@@ -165,10 +165,22 @@ fn main(): int64 { return 0; }'
 # fuer invalid/divide-by-zero frei und haengt den SIGFPE-Handler ein. Die
 # Pruefungen dazu stehen in tests/flight_crit_test.sh.
 
-warns "@dal meldet den fehlenden Nachweis" 'import std.io;
-@dal(A)
-fn F(): int64 { return 1; }
-fn main(): int64 { return F(); }' "NICHT nachgewiesen"
+# #2918: `@dal` meldete bis 1.3.3C den fehlenden Nachweis. Seither ist die
+# Stufe am Knoten vermerkt und die Aufrufkette wird dagegen gehalten; das
+# Attribut gehoert damit zu den WIRKSAMEN. Die Pruefungen dazu stehen in
+# tests/dal_kette_2918_test.sh. Hier bleibt die Gegenprobe, dass es nicht mehr
+# den alten Vermerk meldet -- ein Test, der eine geschlossene Luecke
+# voraussetzt, wird sonst rot, sobald sie zugeht (CLAUDE.md).
+printf 'unit main;\n@dal(A)\nfn F(): int64 { return 1; }\n@dal(A)\nfn main(): int64 { return F(); }\n' > "$TMP/qd.lyx"
+rm -f "$TMP/qd"
+qdm="$("$LYXC" --std-path="$ROOT" "$TMP/qd.lyx" -o "$TMP/qd" 2>&1)"
+if echo "$qdm" | grep -q "NICHT nachgewiesen"; then
+  echo "FAIL @dal meldet den alten Vermerk nicht mehr: meldet weiterhin 'NICHT nachgewiesen'"; FAIL=$((FAIL+1))
+elif [ ! -f "$TMP/qd" ]; then
+  echo "FAIL @dal meldet den alten Vermerk nicht mehr: uebersetzt nicht — $(echo "$qdm" | grep -i error | head -1)"; FAIL=$((FAIL+1))
+else
+  echo "PASS @dal meldet den alten Vermerk nicht mehr"; PASS=$((PASS+1))
+fi
 
 # @integrity stand hier bis 1.1.14G. Seit #1878 wird die Zusicherung
 # nachgewiesen: `software_lockstep` rechnet den Rueckgabeausdruck zweimal und

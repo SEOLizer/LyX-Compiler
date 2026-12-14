@@ -174,16 +174,18 @@ case "$wmsg" in
 esac
 
 # @integrity meldet seit 1.1.15A (#1878) NICHT mehr — es wird nachgewiesen.
-# `@dal` bleibt als Vertreter der unbewiesenen Attribute stehen, sonst pruefte
-# der Block nur noch eine leere Menge.
+# `@dal` stand hier bis 1.3.3D als Vertreter der unbewiesenen Attribute. Seit
+# #2918 wird auch dessen Zusicherung geprueft; Vertreter ist jetzt `@critical`,
+# das einzige verbliebene Attribut ohne Nachweis. Ohne Vertreter pruefte der
+# Block nur noch eine leere Menge.
 printf '%s\n' "$K
-@dal(A)
+@critical
 fn F(): int64 { return 1; }
 fn main(): int64 { return F(); }" > "$TMP/v.lyx"
 vmsg="$("$LYXC" --std-path="$ROOT" "$TMP/v.lyx" -o "$TMP/v" 2>&1)"
 case "$vmsg" in
-  *"NICHT nachgewiesen"*) echo "PASS @dal meldet weiterhin"; PASS=$((PASS+1)) ;;
-  *) echo "FAIL @dal meldet weiterhin: Meldung fehlt"; FAIL=$((FAIL+1)) ;;
+  *"NICHT nachgewiesen"*) echo "PASS @critical meldet weiterhin"; PASS=$((PASS+1)) ;;
+  *) echo "FAIL @critical meldet weiterhin: Meldung fehlt"; FAIL=$((FAIL+1)) ;;
 esac
 
 printf '%s\n' "$K
