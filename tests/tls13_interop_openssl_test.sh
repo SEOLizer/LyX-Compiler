@@ -33,7 +33,7 @@ if ! openssl s_client -help 2>&1 | grep -q tls1_3; then
 fi
 echo "openssl: $OSSLV"
 
-TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"; pkill -f "s_server -accept 1856" 2>/dev/null' EXIT
+TMP="$(mktemp -d)"; trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$TMP"' EXIT   # #3205: nur eigene Kinder
 mkdir -p "$TMP/certs"
 cat > "$TMP/certs/tlsca.pem" <<'PEMEOF'
 -----BEGIN CERTIFICATE-----

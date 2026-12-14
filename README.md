@@ -504,7 +504,7 @@ Source (.lyx / .lyu)
 ```bash
 git clone https://github.com/SEOLizer/Lyx.git
 cd Lyx
-make
+make            # same as: make build
 ```
 
 ### License Secret (Dev vs. Release)

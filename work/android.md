@@ -324,7 +324,7 @@ adb install -r myapp.apk
 > **Nachtrag 2026-12-13 (lyxc 1.3.2D).** Abschnitte 2, 4 und 5 sind gegen den
 > Baum nachgemessen. Ergebnis in Kurzform: von den drei „echten Blockern" blieb
 > einer (WP-AND-09, PLT → #3110); WP-AND-10 ist erledigt und als `.rodata`-Hygiene
-> umgewidmet (#3113); bei WP-AND-11 sind die Werkzeuge längst da, es fehlt der
+> umgewidmet (Rest jetzt in #3110); bei WP-AND-11 sind die Werkzeuge längst da, es fehlt der
 > Testaufbau (#3115); WP-AND-12 bis WP-AND-15 waren bereits erledigt und standen
 > nur noch als offen in der Liste. Neu dazugekommen ist eine kleine Sache am
 > `@jni`-Attribut (#3116). Wer die Datei das nächste Mal anfasst: die Statuszeilen

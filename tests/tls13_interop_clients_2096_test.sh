@@ -42,7 +42,7 @@ LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"
 
 
-TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"; pkill -f "s_server -accept 1856" 2>/dev/null' EXIT
+TMP="$(mktemp -d)"; trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$TMP"' EXIT   # #3205: nur eigene Kinder
 mkdir -p "$TMP/certs"
 cat > "$TMP/certs/tlsca.pem" <<'PEMEOF'
 -----BEGIN CERTIFICATE-----
@@ -215,6 +215,76 @@ fn ladeDer(pfad: pchar, label: pchar, derOut: int64): int64 {
   return PemDekodiere(pem, n, label as int64, StrLen(label), derOut, 4096);
 }
 
+fn bedienen(cfg: int64, conn: TCPConn): int64 {
+  var c: int64 := TlsNeu(cfg);
+  var puf: int64 := alloc(32768);
+  var runden: int64 := 0;
+  while (!TlsFertig(c) && runden < 200) {
+    var rc: int64 := TlsSchritt(c);
+    if (rc < 0) { Print("FEHLER "); PrintInt(rc); Print(" "); PrintLn(TlsFehlerText(rc)); TCPConnClose(conn); return 0; }
+    var m: int64 := TlsAusgabe(c, puf, 32768);
+    if (m > 0) { TCPConnWrite(conn, puf as pchar, m); }
+    if (!TlsFertig(c)) {
+      var n: int64 := TCPConnRead(conn, puf as pchar, 32768);
+      if (n <= 0) { PrintLn("VERBINDUNG-WEG"); TCPConnClose(conn); return 0; }
+      TlsFuetter(c, puf, n);
+    }
+    runden := runden + 1;
+  }
+  if (!TlsFertig(c)) { PrintLn("HANDSCHLAG-UNFERTIG"); TCPConnClose(conn); return 0; }
+  var pz: int64 := TlsPeerZertifikat(c);
+  if (pz != 0) { Print("client-zertifikat-geprueft "); PrintInt(X509SubjectLen(pz) > 0); PrintLn(""); }
+  Print("gruppe "); PrintInt(TlsGruppe(c)); PrintLn("");
+  Print("handschlag-fertig suite "); PrintInt(TlsSuite(c));
+  Print(" alpn ");
+  var i: int64 := 0;
+  while (i < TlsAlpnLen(c)) { PrintChar(peek8(TlsAlpnPos(c) + i)); i := i + 1; }
+  PrintLn("");
+
+  // Anfrage lesen, Antwort senden
+  var ein: int64 := alloc(4096);
+  var gelesen: int64 := 0;
+  runden := 0;
+  // #2418: ZUERST fragen, was schon entschluesselt bereitliegt, und nur dann
+  // lesen. Unter Last koaleszieren Finished und die Anfrage in EIN
+  // TCP-Segment; die Handschlagschleife liest das Segment dann ganz, und die
+  // Anfrage liegt bereits im TLS-Puffer. Wer in dieser Lage mit `read`
+  // anfaengt, blockiert, bis die Gegenseite die Verbindung schliesst --
+  // gemessen mit `strace -T`: read(4, "", 32768) = 0 <39.948270>. Die Antwort
+  // ging danach hinaus, aber s_client war schon in seinem Zeitlimit getoetet.
+  // Darum war der Test unter Last rot, waehrend BEIDE Seiten den Handschlag
+  // als gelungen meldeten.
+  while (gelesen <= 0 && runden < 100) {
+    gelesen := TlsLese(c, ein, 4096);
+    if (gelesen <= 0) {
+      var n2: int64 := TCPConnRead(conn, puf as pchar, 32768);
+      if (n2 > 0) { TlsFuetter(c, puf, n2); }
+      gelesen := TlsLese(c, ein, 4096);
+      if (n2 <= 0 && gelesen <= 0) { runden := 100; }
+    }
+    runden := runden + 1;
+  }
+  if (gelesen <= 0) {
+    PrintLn("empfangen 0");
+    TCPConnClose(conn);
+    return 0;
+  }
+  Print("empfangen "); PrintInt(gelesen); Print(" ");
+  i := 0;
+  while (i < gelesen) { if (peek8(ein + i) >= 32) { PrintChar(peek8(ein + i)); } i := i + 1; }
+  PrintLn("");
+  var antwort: pchar := "HTTP/1.0 200 OK\r\nContent-Length: 12\r\n\r\nLyx TLS 1.3\n"c;
+  TlsSchreibe(c, antwort as int64, StrLen(antwort));
+  var m2: int64 := TlsAusgabe(c, puf, 32768);
+  TCPConnWrite(conn, puf as pchar, m2);
+  TlsSchliessen(c);
+  m2 := TlsAusgabe(c, puf, 32768);
+  if (m2 > 0) { TCPConnWrite(conn, puf as pchar, m2); }
+  PrintLn("fertig");
+  TCPConnClose(conn);
+  return 1;
+}
+
 fn main(): int64 {
   var basis: pchar := "CERTDIRMARKER"c;
   // GetArg liefert einen Zeiger auf die Zeichenkette, keine Zahl — ohne
@@ -272,72 +342,18 @@ fn main(): int64 {
   TCPListenerListen(l, 4);
   PrintLn("bereit");
 
-  var conn: TCPConn := TCPListenerAccept(l);
-  var c: int64 := TlsNeu(cfg);
-  var puf: int64 := alloc(32768);
-  var runden: int64 := 0;
-  while (!TlsFertig(c) && runden < 200) {
-    var rc: int64 := TlsSchritt(c);
-    if (rc < 0) { Print("FEHLER "); PrintInt(rc); Print(" "); PrintLn(TlsFehlerText(rc)); return 1; }
-    var m: int64 := TlsAusgabe(c, puf, 32768);
-    if (m > 0) { TCPConnWrite(conn, puf as pchar, m); }
-    if (!TlsFertig(c)) {
-      var n: int64 := TCPConnRead(conn, puf as pchar, 32768);
-      if (n <= 0) { PrintLn("VERBINDUNG-WEG"); return 1; }
-      TlsFuetter(c, puf, n);
-    }
-    runden := runden + 1;
+  // #3205: annehmen, BIS eine Verbindung eine Anfrage bringt. Chromium oeffnet
+  // Vorverbindungen, schliesst den Handschlag ab und schickt nichts darauf;
+  // ein Server, der nur einmal annimmt, verpasst dann die Anfrage.
+  var versuche: int64 := 0;
+  while (versuche < 8) {
+    var conn: TCPConn := TCPListenerAccept(l);
+    if (bedienen(cfg, conn) == 1) { TCPListenerClose(l); return 0; }
+    versuche := versuche + 1;
   }
-  if (!TlsFertig(c)) { PrintLn("HANDSCHLAG-UNFERTIG"); return 1; }
-  var pz: int64 := TlsPeerZertifikat(c);
-  if (pz != 0) { Print("client-zertifikat-geprueft "); PrintInt(X509SubjectLen(pz) > 0); PrintLn(""); }
-  Print("gruppe "); PrintInt(TlsGruppe(c)); PrintLn("");
-  Print("handschlag-fertig suite "); PrintInt(TlsSuite(c));
-  Print(" alpn ");
-  var i: int64 := 0;
-  while (i < TlsAlpnLen(c)) { PrintChar(peek8(TlsAlpnPos(c) + i)); i := i + 1; }
-  PrintLn("");
-
-  // Anfrage lesen, Antwort senden
-  var ein: int64 := alloc(4096);
-  var gelesen: int64 := 0;
-  runden := 0;
-  // #2418: ZUERST fragen, was schon entschluesselt bereitliegt, und nur dann
-  // lesen. Unter Last koaleszieren Finished und die Anfrage in EIN
-  // TCP-Segment; die Handschlagschleife liest das Segment dann ganz, und die
-  // Anfrage liegt bereits im TLS-Puffer. Wer in dieser Lage mit `read`
-  // anfaengt, blockiert, bis die Gegenseite die Verbindung schliesst --
-  // gemessen mit `strace -T`: read(4, "", 32768) = 0 <39.948270>. Die Antwort
-  // ging danach hinaus, aber s_client war schon in seinem Zeitlimit getoetet.
-  // Darum war der Test unter Last rot, waehrend BEIDE Seiten den Handschlag
-  // als gelungen meldeten.
-  while (gelesen <= 0 && runden < 100) {
-    gelesen := TlsLese(c, ein, 4096);
-    if (gelesen <= 0) {
-      var n2: int64 := TCPConnRead(conn, puf as pchar, 32768);
-      if (n2 > 0) { TlsFuetter(c, puf, n2); }
-      gelesen := TlsLese(c, ein, 4096);
-      if (n2 <= 0 && gelesen <= 0) { runden := 100; }
-    }
-    runden := runden + 1;
-  }
-  Print("empfangen "); PrintInt(gelesen); Print(" ");
-  i := 0;
-  while (i < gelesen) { if (peek8(ein + i) >= 32) { PrintChar(peek8(ein + i)); } i := i + 1; }
-  PrintLn("");
-  var antwort: pchar := "HTTP/1.0 200 OK\r\nContent-Length: 12\r\n\r\nLyx TLS 1.3\n"c;
-  TlsSchreibe(c, antwort as int64, StrLen(antwort));
-  var m2: int64 := TlsAusgabe(c, puf, 32768);
-  TCPConnWrite(conn, puf as pchar, m2);
-  TlsSchliessen(c);
-  m2 := TlsAusgabe(c, puf, 32768);
-  if (m2 > 0) { TCPConnWrite(conn, puf as pchar, m2); }
-  PrintLn("fertig");
-  TCPConnClose(conn);
   TCPListenerClose(l);
-  return 0;
+  return 1;
 }
-
 LYXEOF
 cat > "$TMP/cli.lyx" <<'LYXEOF'
 unit main;
@@ -559,7 +575,7 @@ freierPort() {
 # --- 1. Python `ssl` (OpenSSL), volle Zertifikatspruefung ---
 if command -v python3 >/dev/null 2>&1 && python3 -c 'import ssl' 2>/dev/null; then
   p="$(freierPort)"; PORT=$((PORT+1))
-  ( ulimit -v 4000000 -c 0; "$TMP/srv" "$p" > "$TMP/srv_py.txt" 2>&1 ) &
+  ( ulimit -v 4000000 -c 0; timeout 150 "$TMP/srv" "$p" > "$TMP/srv_py.txt" 2>&1 ) &
   warteAufPort "$p" 20 || echo "  HINWEIS: Server lauscht nach 20 s nicht auf $p"
   timeout 40 python3 - "$p" "$TMP/certs/tlsca.pem" > "$TMP/py.txt" 2>&1 <<'PYEOF'
 import ssl, socket, sys
@@ -607,7 +623,7 @@ fi
 # ist eine Zahl aus dem Lauf statt eines Wortes aus der Ausgabe.
 if command -v curl >/dev/null 2>&1; then
   p="$(freierPort)"; PORT=$((PORT+1))
-  ( ulimit -v 4000000 -c 0; "$TMP/srv" "$p" > "$TMP/srv_curl.txt" 2>&1 ) &
+  ( ulimit -v 4000000 -c 0; timeout 150 "$TMP/srv" "$p" > "$TMP/srv_curl.txt" 2>&1 ) &
   warteAufPort "$p" 20 || echo "  HINWEIS: Server lauscht nach 20 s nicht auf $p"
   timeout 40 curl -sS --http1.1 --tlsv1.3 --tls-max 1.3 \
       --cacert "$TMP/certs/tlsca.pem" \
@@ -645,7 +661,7 @@ fi
 CR="$(command -v chromium || command -v google-chrome || command -v chromium-browser || true)"
 if [ -n "$CR" ]; then
   p="$(freierPort)"; PORT=$((PORT+1))
-  ( ulimit -v 4000000 -c 0; "$TMP/srv" "$p" > "$TMP/srv_cr.txt" 2>&1 ) &
+  ( ulimit -v 4000000 -c 0; timeout 150 "$TMP/srv" "$p" > "$TMP/srv_cr.txt" 2>&1 ) &
   warteAufPort "$p" 20 || echo "  HINWEIS: Server lauscht nach 20 s nicht auf $p"
   timeout 90 "$CR" --headless --disable-gpu --no-sandbox \
       --user-data-dir="$TMP/cr-profil" \
@@ -667,6 +683,47 @@ if [ -n "$CR" ]; then
   fi
 else
   echo "SKIP Chromium/Chrome nicht im Pfad"
+fi
+
+# --- 4. Vorverbindung ohne Anfrage (#3205) ---
+#
+# Erzwingt, was Chromium unter Last tut: eine Verbindung mit vollem Handschlag
+# und ohne ein Byte Nutzdaten, DANACH die echte Anfrage.
+if command -v python3 >/dev/null 2>&1 && python3 -c 'import ssl' 2>/dev/null; then
+  p="$(freierPort)"; PORT=$((PORT+1))
+  ( ulimit -v 4000000 -c 0; timeout 150 "$TMP/srv" "$p" > "$TMP/srv_vor.txt" 2>&1 ) &
+  warteAufPort "$p" 20 || echo "  HINWEIS: Server lauscht nach 20 s nicht auf $p"
+  timeout 60 python3 -I - "$p" "$TMP/certs/tlsca.pem" > "$TMP/vor.txt" 2>&1 <<'PYEOF'
+import ssl, socket, sys
+port, ca = int(sys.argv[1]), sys.argv[2]
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+ctx.load_verify_locations(ca)
+ctx.set_alpn_protocols(["http/1.1"])
+def verbinde():
+    s = socket.create_connection(("127.0.0.1", port), timeout=20)
+    return ctx.wrap_socket(s, server_hostname="nexus.example")
+verbinde().close()
+with verbinde() as t:
+    t.sendall(b"GET / HTTP/1.0\r\n\r\n")
+    daten = b""
+    while b"Lyx TLS 1.3" not in daten:
+        h = t.recv(4096)
+        if not h:
+            break
+        daten += h
+    print("nutzdaten", b"Lyx TLS 1.3" in daten)
+PYEOF
+  wait 2>/dev/null
+  fehlend=""
+  grep -q "^empfangen 0$" "$TMP/srv_vor.txt" || fehlend="$fehlend vorverbindung"
+  grep -q "^nutzdaten True$" "$TMP/vor.txt" || fehlend="$fehlend nutzdaten"
+  ok=1; [ -n "$fehlend" ] && ok=0
+  pruefe "Verbindung ohne Anfrage kostet die folgende Anfrage nicht" "$ok"
+  if [ "$ok" != 1 ]; then
+    echo "  gefallene Bedingungen:$fehlend"
+    echo "  python: $(tr '\n' ' ' < "$TMP/vor.txt")"
+    echo "  lyx:    $(tr '\n' ' ' < "$TMP/srv_vor.txt")"
+  fi
 fi
 
 echo "--- $PASS PASS, $FAIL FAIL"

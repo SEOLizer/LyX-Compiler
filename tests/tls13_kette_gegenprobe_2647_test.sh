@@ -34,7 +34,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$ROOT/tests/lib/lyxc_guard.sh"; [ -f "$_g" ] && . "$_g"   # #1294
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"; pkill -f "s_server -accept 189[0-9][0-9]" 2>/dev/null' EXIT
+# #3205: nur den eigenen Server beenden, kein Portmuster. fahre() laeuft in
+# $(...), darum steht die PID in einer Datei statt in einer Variablen.
+trap 'kill $(cat "$TMP/srv.pid" 2>/dev/null) 2>/dev/null; rm -rf "$TMP"' EXIT
 PASS=0; FAIL=0
 ulimit -c 0 2>/dev/null
 pr() { if [ "$1" = ok ]; then PASS=$((PASS+1)); echo "PASS $2"; else FAIL=$((FAIL+1)); echo "FAIL $2"; fi; }
@@ -130,11 +132,13 @@ fahre() { # bin, modus -> Ausgabe auf stdout, rc in $RC
   rm -f "$TMP/fifo"; mkfifo "$TMP/fifo"
   openssl s_server -accept "$p" -cert "$TMP/c/srv.pem" -key "$TMP/c/srvkey.pem" \
      -tls1_3 -quiet < "$TMP/fifo" > "$TMP/srv.txt" 2>&1 &
+  echo $! > "$TMP/srv.pid"
   ( printf 'pong\n'; sleep 6 ) > "$TMP/fifo" &
   local i; for i in $(seq 1 40); do ss -ltn 2>/dev/null | grep -q ":$p " && break; sleep 0.25; done
   ( ulimit -v 4000000 -c 0; timeout 25 "$bin" "$p" "$modus" ) > "$TMP/out.txt" 2>&1
   RC=$?
-  pkill -f "s_server -accept $p" 2>/dev/null
+  kill "$(cat "$TMP/srv.pid")" 2>/dev/null
+  rm -f "$TMP/srv.pid"
   rm -f "$TMP/fifo"
   tr '\n' ' ' < "$TMP/out.txt"
 }
