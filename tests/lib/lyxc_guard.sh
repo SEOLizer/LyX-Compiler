@@ -62,3 +62,39 @@ GUARDEOF
   # das Verzeichnis liegt unter /tmp und wird ohnehin vom System geraeumt.
   LYXC="$_lyxc_guard_bin"
 fi
+
+# ── #3182: Ein Guard-Abbruch darf nicht als Sicherheitsbefund gelesen werden.
+#
+# Gemessen am 2026-12-14: faellt ein lyxc-Aufruf in das Zeitlimit, liefert der
+# Wrapper rc 124 und KEINE Compilermeldung. Ein Test, der "rc != 0 und die
+# Ablehnung steht in der Ausgabe" prueft, verbucht das als fehlende Ablehnung
+# -- tests/ffi_herkunft_2202_test.sh meldete dafuer woertlich
+# "std/ neben dem Programm bekam das Vertrauen (Bypass)", also das Gegenteil
+# dessen, was geschehen war. Unter Last sieht ein Lastproblem damit aus wie ein
+# offenes Sicherheitsloch.
+#
+# Verwendung an jeder Stelle, die eine ABLEHNUNG erwartet:
+#
+#     out=$("$LYXC" … 2>&1); rc=$?
+#     if lyxc_guard_abgebrochen "$rc" "$out"; then
+#       no "<name>" "$(lyxc_guard_grund "$rc")"
+#     elif …
+#
+# Die Stelle bleibt rot -- ein abgebrochener Messpunkt ist kein Nachweis --,
+# nennt aber den Abbruch als Grund statt einen Bypass zu behaupten.
+lyxc_guard_abgebrochen() {
+  local rc="$1" out="$2"
+  [ "$rc" -eq 124 ] && return 0
+  [ "$rc" -ge 128 ] && return 0
+  case "$out" in *"lyxc_guard:"*) return 0 ;; esac
+  return 1
+}
+
+lyxc_guard_grund() {
+  local rc="$1"
+  if [ "$rc" -eq 124 ]; then
+    echo "MESSUNG ABGEBROCHEN: lyxc lief in das Zeitlimit der Ressourcengrenze (rc 124, #1294) -- kein Urteil ueber das Vertrauen, nur ueber die Last (#3182)"
+  else
+    echo "MESSUNG ABGEBROCHEN: lyxc starb an Signal $(( rc - 128 )) unter der Ressourcengrenze (rc $rc, #1294) -- kein Urteil ueber das Vertrauen (#3182)"
+  fi
+}

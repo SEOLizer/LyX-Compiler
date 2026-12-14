@@ -45,6 +45,7 @@ cd "$ROOT" || exit 1
 # Flackern.
 JOBS="${TEST_JOBS:-$(lscpu -p=Core,Socket 2>/dev/null | grep -v '^#' | sort -u | grep -c . || nproc)}"
 [ "${JOBS:-0}" -ge 1 ] 2>/dev/null || JOBS=1
+
 FILTER="${TEST_FILTER:-}"
 LOGDIR="${TEST_LOGDIR:-build/test-logs}"
 ERGEBNIS="$LOGDIR/ergebnis.tsv"

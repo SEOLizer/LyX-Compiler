@@ -76,6 +76,28 @@ fi
 #    zurück — ein kopfloser Firefox gibt kein DOM heraus.
 # ---------------------------------------------------------------------------
 BGRENZE="${VEKTOREN_BROWSER_GRENZE:-12}"
+
+# #3150: Die Frist bleibt bei 240 s -- die Last ist NICHT der Grund.
+#
+# Nachgemessen am 2026-12-14 auf dieser Maschine: die Browsersektion braucht
+# auf ruhiger Maschine 6 s und unter acht Dauerlastprozessen (nproc) 16 s, bei
+# einer Frist von 240 s. Reine Rechenlast erklaert den Ausfall im
+# vollstaendigen Lauf also nicht; die Prämisse "240 s reichen unter vier Jobs
+# nicht" ist damit nicht belegt.
+#
+# Eine an die Jobzahl gebundene Frist (240 s x TEST_JOBS) war ausserdem
+# SCHAEDLICH: tests/run_parallel.sh deckelt jeden Test bei TEST_TIMEOUT=900 s
+# und meldet daruber "HAENGT". Mit 960 s wurde aus einem 240-s-Fehlschlag ein
+# Abbruch nach 900 s ganz ohne Sektionsausgabe -- gemessen im vollen Lauf.
+#
+# Statt die Frist zu raten, wird der Fehlschlag MESSBAR gemacht: Laufzeit,
+# Rueckgabecode des Browsers und die letzte Zeile seiner Ausgabe stehen beim
+# naechsten Auftreten im Protokoll. Laeuft der Browser exakt seine Frist aus,
+# wartet er (Deadlock); endet er vorher mit einem Code, nennt der Code den
+# Grund.
+FRIST="${VEKTOREN_FRIST:-240}"
+echo "INFO Browserfrist: ${FRIST}s je Browser (#3150)"
+
 browserlauf() {
   local name="$1"; shift
   local W="$TMP/web"; rm -rf "$W"; mkdir -p "$W/vektoren"
@@ -83,7 +105,7 @@ browserlauf() {
   cp tests/wasm/vektorkern.mjs "$W/"
   cp "$TMP/v.wasm" "$W/vektorprobe.wasm"
   cp "$VEK"/*_vectors.txt "$W/vektoren/" 2>/dev/null
-  setsid python3 tests/wasm/wirt_server.py --wurzel "$W" --frist 240 > "$TMP/srv_$name.log" 2>&1 &
+  setsid python3 tests/wasm/wirt_server.py --wurzel "$W" --frist "$FRIST" > "$TMP/srv_$name.log" 2>&1 &
   local sp=$!
   local i=0
   local port=""
@@ -92,22 +114,54 @@ browserlauf() {
     [ -z "$port" ] && { sleep 0.2; i=$((i+1)); }
   done
   if [ -z "$port" ]; then bad "#2121 $name" "Server kam nicht hoch"; return; fi
-  "$@" "http://127.0.0.1:$port/index.html?grenze=$BGRENZE" > "$TMP/${name}_br.log" 2>&1 &
+  local t0=$(date +%s)
+  # #3150: Der Browser laeuft mit einem KURZEN TMPDIR.
+  #
+  # Chrome legt den Unix-Socket seines Process-Singleton unter $TMPDIR ab;
+  # `sun_path` fasst 108 Byte. Im vollen Lauf ist $TMPDIR zwei Ebenen tief:
+  # tests/run_parallel.sh gibt jedem Test ein eigenes
+  # `$TMPDIR/lyxtest-<name>-XXXXXX`, und ein Nachweislauf setzt TMPDIR auf die
+  # grosse Platte (hier /home/andreas/tmp-aurum-nachweis, 32 Zeichen). Chrome
+  # bricht dann beim Start ab, mit rc 134 (SIGABRT) und 227 Byte Ausgabe:
+  #
+  #   FATAL:chrome/browser/process_singleton_posix.cc:315] Socket path too long
+  #
+  # Danach wartete der Wirt seine ganze Frist auf einen Browser, der nicht mehr
+  # lebte -- im Protokoll las sich das als "der Browser hat sich in 240 s nicht
+  # gemeldet", also als Zeitfensterproblem. Unter dem Standard-TMPDIR (/tmp)
+  # war derselbe Test gruen, deshalb allein gruen und nur im Lauf rot.
+  #
+  # Gemessen am 2026-12-14, vier Varianten, EIN Posten unterschieden:
+  #
+  #   TMPDIR lang  + Profil kurz -> rc 134      TMPDIR /tmp + Profil kurz -> rc 0
+  #   TMPDIR lang  + Profil lang -> rc 134      TMPDIR /tmp + Profil lang -> rc 0
+  #
+  # Der PROFILPFAD ist also gleichgueltig; nur $TMPDIR zaehlt. Deshalb wird hier
+  # nicht das Profil verlegt, sondern dem Browser ein kurzes TMPDIR gegeben.
+  local btmp; btmp="$(mktemp -d /tmp/lyxbr-XXXXXX 2>/dev/null || echo /tmp)"
+  ( TMPDIR="$btmp" "$@" "http://127.0.0.1:$port/index.html?grenze=$BGRENZE" > "$TMP/${name}_br.log" 2>&1
+    echo "$?" > "$TMP/${name}_rc.txt" ) &
   local bp=$!
   wait $sp 2>/dev/null
+  local dauer=$(( $(date +%s) - t0 ))
   kill $bp 2>/dev/null
+  local brc; brc="$(cat "$TMP/${name}_rc.txt" 2>/dev/null || echo "<gekillt, kein Code>")"
+  case "$btmp" in /tmp/lyxbr-*) rm -rf "$btmp" ;; esac
+  # #3150: diese Zeile steht IMMER im Protokoll, nicht nur im Fehlerfall --
+  # ohne sie liess sich der Ausfall vom 2026-12-14 nicht entscheiden.
+  echo "INFO $name: ${dauer}s von ${FRIST}s, rc=$brc, Ausgabe $(wc -c < "$TMP/${name}_br.log") Byte, letzte Zeile: $(tail -1 "$TMP/${name}_br.log" 2>/dev/null | cut -c1-160)"
   local zeile
   zeile=$(grep -m1 '^ERGEBNIS' "$TMP/srv_$name.log")
   case "$zeile" in
     *"falsch=0 unbekannt=0"*) ok "#2121 Vektoren in $name: ${zeile#ERGEBNIS }" ;;
-    "")                       bad "#2121 Vektoren in $name" "keine Rueckmeldung" ;;
+    "")                       bad "#2121 Vektoren in $name" "keine Rueckmeldung nach ${dauer}s (Frist ${FRIST}s), Browser rc=$brc, letzte Zeile: $(tail -1 "$TMP/${name}_br.log" 2>/dev/null | cut -c1-160)" ;;
     *)                        bad "#2121 Vektoren in $name" "$zeile" ;;
   esac
 }
 
 CHROME="$(command -v google-chrome || command -v chromium || command -v chromium-browser)"
 if [ -n "$CHROME" ]; then
-  browserlauf chrome timeout 240 "$CHROME" --headless=new --disable-gpu --no-sandbox \
+  browserlauf chrome timeout "$FRIST" "$CHROME" --headless=new --disable-gpu --no-sandbox \
     --user-data-dir="$TMP/chromeprofil" --virtual-time-budget=200000 --dump-dom
 else
   echo "SKIP: kein Chrome/Chromium gefunden"
@@ -120,7 +174,7 @@ if [ -n "$FFX" ]; then
   # Standardprofil zurueck ("Firefox is already running").
   FFPROF="$HOME/lyx-wasm-ffprofil"
   rm -rf "$FFPROF"; mkdir -p "$FFPROF"
-  browserlauf firefox timeout 240 "$FFX" --headless --new-instance --profile "$FFPROF"
+  browserlauf firefox timeout "$FRIST" "$FFX" --headless --new-instance --profile "$FFPROF"
   rm -rf "$FFPROF"
 else
   echo "SKIP: kein Firefox gefunden"

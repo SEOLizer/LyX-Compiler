@@ -302,8 +302,31 @@ fi
 # hier keinen Entpacker gibt, darf nicht "irgendetwas" liefern. Ohne diese
 # Pruefung waere die Unit auch dann gruen, wenn sie Rohdaten als Inhalt
 # durchreichte.
+# #3165: Das Tor liest die Kennung AM ERZEUGNIS, nicht nur die Dateigroesse.
+#
+# Bis 1.3.3B pruefte es `mksquashfs … -comp zstd && [ -s abbild ]` -- also nur,
+# dass eine nicht-leere Datei entstand. Ob im Abbild wirklich zstd steht, blieb
+# offen, und genau daran haengt die Deutung des einen roten Messpunkts vom
+# 2026-12-14: ein Abbild mit einem ANDEREN Verfahren (mksquashfs waere
+# zurueckgefallen) sieht in den drei Folgezeilen identisch aus wie ein
+# Lesefehler im Superblock, solange beide Verfahren von der Unit nicht
+# entpackt werden.
+#
+# Der Superblock traegt die Kennung als 16-Bit-Feld (little endian) ab Byte 20;
+# `squashfs_fs.h` nennt 6 fuer ZSTD. Steht dort etwas anderes, ist die
+# Voraussetzung des Falls nicht hergestellt: dann wird ausgelassen und die
+# GEMESSENE Zahl genannt, statt die Unit fuer den Rueckfall des Packers rot zu
+# machen. Danach ist ein spaeteres `comp=` ungleich 6 eindeutig ein Befund
+# UEBER DIE UNIT.
+sqfs_kennung() {
+  od -An -tu2 -j20 -N2 "$1" 2>/dev/null | tr -d ' \n'
+}
+ZKENN=""
 if ( ulimit -v 4194304; "$MKSQ" "$Q" "$TMP/zstd.sqfs" -comp zstd -noappend >/dev/null 2>&1 ) \
    && [ -s "$TMP/zstd.sqfs" ]; then
+  ZKENN="$(sqfs_kennung "$TMP/zstd.sqfs")"
+fi
+if [ "$ZKENN" = "6" ]; then
   cat > "$TMP/zs.lyx" <<'ZEOF'
 unit main;
 import std.fs.squashfs;
@@ -345,6 +368,8 @@ ZEOF
   else
     echo "UEBERSPRUNGEN zstd-Gegenprobe: die Sonde uebersetzt nicht"
   fi
+elif [ -n "$ZKENN" ]; then
+  echo "UEBERSPRUNGEN zstd-Gegenprobe: das Abbild traegt Kennung $ZKENN, nicht 6 (zstd) -- mksquashfs ist auf ein anderes Verfahren zurueckgefallen (#3165)"
 else
   echo "UEBERSPRUNGEN zstd-Gegenprobe: mksquashfs kann kein zstd"
 fi
