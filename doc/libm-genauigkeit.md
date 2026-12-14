@@ -17,26 +17,26 @@ auch das.
 | cos | `MxCos, CosF64` | 1 | 288 |
 | tan | `MxTan, TanF64` | 2 | 288 |
 | exp | `MxExp, ExpF64` | 1 | 220 |
-| log | `MxLog, LogF64` | 1 | 228 |
-| log2 | `MxLog2, Log2F64` | 1 | 228 |
-| log10 | `MxLog10, Log10F64` | 2 | 226 |
+| log | `MxLog, LogF64` | 1 | 229 |
+| log2 | `MxLog2, Log2F64` | 1 | 232 |
+| log10 | `MxLog10, Log10F64` | 2 | 229 |
 | atan | `MxAtan, AtanF64` | 1 | 191 |
-| asin | `AsinF64` | 1 | 136 |
-| acos | `AcosF64` | 1 | 136 |
-| sqrt | `SqrtF64` | 0 | 233 |
-| exp2 | `MxExp2` | 1 | 108 |
-| exp10 | `MxExp10` | 1 | 108 |
-| expm1 | `MxExpm1` | 1 | 180 |
-| log1p | `MxLog1p` | 1 | 188 |
-| cbrt | `MxCbrt` | 1 | 122 |
-| sinh | `MxSinh` | 1 | 180 |
-| cosh | `MxCosh` | 1 | 180 |
-| tanh | `MxTanh` | 1 | 180 |
-| asinh | `MxAsinh` | 2 | 220 |
-| acosh | `MxAcosh` | 1 | 86 |
-| atanh | `MxAtanh` | 2 | 109 |
+| asin | `AsinF64` | 1 | 140 |
+| acos | `AcosF64` | 1 | 140 |
+| sqrt | `SqrtF64` | 0 | 237 |
+| exp2 | `MxExp2` | 1 | 111 |
+| exp10 | `MxExp10` | 1 | 111 |
+| expm1 | `MxExpm1` | 1 | 183 |
+| log1p | `MxLog1p` | 1 | 193 |
+| cbrt | `MxCbrt` | 1 | 125 |
+| sinh | `MxSinh` | 1 | 183 |
+| cosh | `MxCosh` | 1 | 183 |
+| tanh | `MxTanh` | 1 | 183 |
+| asinh | `MxAsinh` | 2 | 223 |
+| acosh | `MxAcosh` | 1 | 90 |
+| atanh | `MxAtanh` | 2 | 115 |
 | atan2 | `MxAtan2, Atan2F64` | 1 | 204 |
-| pow | `MxPow, PowF64` | 1 | 206 |
+| pow | `MxPow, PowF64` | 1 | 431 |
 
 ## Gitter
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Sollwerte fuer tests/complex_annexg_test.lyx (#2902, #2903).
 
-Funktionen mit Schnitt: Pythons cmath. Multiplikation und Division: glibc ueber
-ein C-Programm (cmath rechnet Unendlichkeiten teils anders). Braucht gcc.
+Funktionen mit Schnitt: Pythons cmath UND glibc; CxPow: cpow. Multiplikation und
+Division: glibc ueber ein C-Programm (cmath rechnet Unendlichkeiten teils anders). Braucht gcc.
 Zeile: "<op> <are> <aim> <bre> <bim> <sre> <sim>", Bitmuster hex.
 """
 import cmath, itertools, math, pathlib, struct, subprocess, tempfile
@@ -23,6 +23,29 @@ int main(void){
       double complex r = op ? a/c : a*c;
       printf("%s",op?"div":"mul"); h(w[i]);h(w[j]);h(w[k]);h(w[l]);h(creal(r));h(cimag(r)); printf("\n");
     }
+  }
+  /* #2903: die vier Ueber-/Unterlauffaelle */
+  double g[4][4]={{1e200,1e200,1e200,1e200},{1e-320,1e-320,1e-320,1e-320},{1e300,1,1e-300,1},{1e200,1e200,1,0}};
+  for(int i=0;i<4;i++){
+    volatile double complex a=CMPLX(g[i][0],g[i][1]), c=CMPLX(g[i][2],g[i][3]);
+    double complex r=a/c;
+    printf("div"); h(g[i][0]);h(g[i][1]);h(g[i][2]);h(g[i][3]);h(creal(r));h(cimag(r)); printf("\n");
+  }
+  /* Schnitte: glibc als zweite Gegenstelle neben cmath (#2902) */
+  double v[]={0.0,-0.0,0.5,-0.5,1.0,-1.0,2.0,-2.0,1e-8,-100.0};
+  double complex (*f[])(double complex)={csqrt,clog,casin,cacos,catan,casinh,cacosh,catanh};
+  const char*n[]={"sqrt","log","asin","acos","atan","asinh","acosh","atanh"};
+  for(int k=0;k<8;k++)for(int i=0;i<10;i++)for(int j=0;j<10;j++){
+    volatile double complex a=CMPLX(v[i],v[j]);
+    double complex r=f[k](a);
+    printf("%s",n[k]); h(v[i]);h(v[j]);h(0.0);h(0.0);h(creal(r));h(cimag(r)); printf("\n");
+  }
+  /* CxPow mit w = 0.5+0i gegen cpow */
+  for(int i=0;i<10;i++)for(int j=0;j<10;j++){
+    if(v[i]==0 && v[j]==0) continue;
+    volatile double complex a=CMPLX(v[i],v[j]), w=CMPLX(0.5,0.0);
+    double complex r=cpow(a,w);
+    printf("pow"); h(v[i]);h(v[j]);h(0.5);h(0.0);h(creal(r));h(cimag(r)); printf("\n");
   }
   return 0;
 }

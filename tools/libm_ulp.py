@@ -6,7 +6,7 @@
 Zeile: "<kennung> <x-bits> <y-bits> <soll-bits> <schranke>" (hex, 16 Stellen).
 Sollwerte aus mpmath (60 Stellen), auf f64 gerundet.
 """
-import math, random, struct, sys, pathlib
+import ctypes, math, random, struct, sys, pathlib
 import mpmath as mp
 
 mp.mp.prec = 1400
@@ -93,6 +93,31 @@ def faelle():
                        ("log2", -1.0, NAN), ("log10", -1.0, NAN),
                        ("atan", INF, math.pi / 2), ("atan", -INF, -math.pi / 2), ("atan", NAN, NAN)):
         yield name, x, 0.0, s
+    # Sonderwerte jeder einstelligen Funktion (C99 Annex F).
+    h = math.pi / 2
+    sonder = {                     # (+Inf, -Inf, NaN ergibt immer NaN)
+        "exp2": (INF, 0.0), "exp10": (INF, 0.0), "expm1": (INF, -1.0),
+        "log2": (INF, NAN), "log10": (INF, NAN), "log1p": (INF, NAN),
+        "sqrt": (INF, NAN), "cbrt": (INF, -INF), "asin": (NAN, NAN), "acos": (NAN, NAN),
+        "sinh": (INF, -INF), "cosh": (INF, INF), "tanh": (1.0, -1.0),
+        "asinh": (INF, -INF), "acosh": (INF, NAN), "atanh": (NAN, NAN),
+    }
+    for name, (p, m) in sonder.items():
+        yield name, INF, 0.0, p
+        yield name, -INF, 0.0, m
+        yield name, NAN, 0.0, NAN
+    for name, x, s in (("log", -INF, NAN), ("asin", 2.0, NAN), ("acos", -2.0, NAN),
+                       ("acosh", 0.5, NAN), ("atanh", 1.0, INF), ("atanh", -1.0, -INF),
+                       ("atanh", 2.0, NAN), ("log1p", -1.0, -INF), ("log1p", -2.0, NAN),
+                       ("log2", -INF, NAN), ("sqrt", -1.0, NAN)):
+        yield name, x, 0.0, s
+    # pow: die Sonderfaelle entscheidet glibc.
+    c = ctypes.CDLL("libm.so.6").pow
+    c.restype, c.argtypes = ctypes.c_double, [ctypes.c_double] * 2
+    werte = [0.0, -0.0, 1.0, -1.0, 2.0, -2.0, 0.5, -0.5, 3.0, -3.0, INF, -INF, NAN, MINSUB, MAXF]
+    for x in werte:
+        for y in werte:
+            yield "pow", x, y, c(x, y)
     spez = [0.0, -0.0, 1.0, -1.0, INF, -INF, NAN]
     for y in spez:
         for x in spez:
