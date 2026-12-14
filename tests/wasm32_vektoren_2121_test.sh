@@ -76,6 +76,28 @@ fi
 #    zurück — ein kopfloser Firefox gibt kein DOM heraus.
 # ---------------------------------------------------------------------------
 BGRENZE="${VEKTOREN_BROWSER_GRENZE:-12}"
+
+# #3150: Die Browserfrist ist an die LAST gebunden, nicht fest.
+#
+# Gemessen am 2026-12-14 (zweimal): im vollstaendigen `make test` mit vier
+# gleichzeitigen Testprozessen meldete sich HeadlessChrome in 240 s nicht --
+# allein auf ruhiger Maschine braucht derselbe Durchlauf einen Bruchteil davon
+# und meldet ok=137. Der Fehlschlag war also einer ueber das Zeitfenster, nicht
+# ueber wasm32; im Lauf war er verlaesslich rot, allein verlaesslich gruen.
+#
+# Die Frist aus Jobzahl mal Grundfrist: Start, Profilanlage und Durchlauf eines
+# kopflosen Browsers teilen sich die Maschine mit TEST_JOBS-1 weiteren Tests,
+# die Wanduhrzeit waechst also etwa mit der Jobzahl. Die Grundfrist von 240 s
+# bleibt die allein gemessene Obergrenze. Ohne TEST_JOBS (Einzellauf) ist der
+# Faktor 1 -- die Frist ist dann dieselbe wie bisher.
+#
+# Die Frist wird hochgesetzt, nicht abgeschafft: ein Wirt, der gar nicht
+# antwortet, scheitert weiterhin laut (Gegenprobe mit VEKTOREN_FRIST_GRUND).
+FRIST_GRUND="${VEKTOREN_FRIST_GRUND:-240}"
+FRIST_JOBS="${TEST_JOBS:-1}"
+[ "$FRIST_JOBS" -ge 1 ] 2>/dev/null || FRIST_JOBS=1
+FRIST=$(( FRIST_GRUND * FRIST_JOBS ))
+echo "INFO Browserfrist: ${FRIST}s (${FRIST_GRUND}s Grundfrist x ${FRIST_JOBS} gleichzeitige Tests, #3150)"
 browserlauf() {
   local name="$1"; shift
   local W="$TMP/web"; rm -rf "$W"; mkdir -p "$W/vektoren"
@@ -83,7 +105,7 @@ browserlauf() {
   cp tests/wasm/vektorkern.mjs "$W/"
   cp "$TMP/v.wasm" "$W/vektorprobe.wasm"
   cp "$VEK"/*_vectors.txt "$W/vektoren/" 2>/dev/null
-  setsid python3 tests/wasm/wirt_server.py --wurzel "$W" --frist 240 > "$TMP/srv_$name.log" 2>&1 &
+  setsid python3 tests/wasm/wirt_server.py --wurzel "$W" --frist "$FRIST" > "$TMP/srv_$name.log" 2>&1 &
   local sp=$!
   local i=0
   local port=""
@@ -107,7 +129,7 @@ browserlauf() {
 
 CHROME="$(command -v google-chrome || command -v chromium || command -v chromium-browser)"
 if [ -n "$CHROME" ]; then
-  browserlauf chrome timeout 240 "$CHROME" --headless=new --disable-gpu --no-sandbox \
+  browserlauf chrome timeout "$FRIST" "$CHROME" --headless=new --disable-gpu --no-sandbox \
     --user-data-dir="$TMP/chromeprofil" --virtual-time-budget=200000 --dump-dom
 else
   echo "SKIP: kein Chrome/Chromium gefunden"
@@ -120,7 +142,7 @@ if [ -n "$FFX" ]; then
   # Standardprofil zurueck ("Firefox is already running").
   FFPROF="$HOME/lyx-wasm-ffprofil"
   rm -rf "$FFPROF"; mkdir -p "$FFPROF"
-  browserlauf firefox timeout 240 "$FFX" --headless --new-instance --profile "$FFPROF"
+  browserlauf firefox timeout "$FRIST" "$FFX" --headless --new-instance --profile "$FFPROF"
   rm -rf "$FFPROF"
 else
   echo "SKIP: kein Firefox gefunden"

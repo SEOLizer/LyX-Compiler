@@ -45,6 +45,15 @@ cd "$ROOT" || exit 1
 # Flackern.
 JOBS="${TEST_JOBS:-$(lscpu -p=Core,Socket 2>/dev/null | grep -v '^#' | sort -u | grep -c . || nproc)}"
 [ "${JOBS:-0}" -ge 1 ] 2>/dev/null || JOBS=1
+
+# #3150: Die Jobzahl gehoert in die Umgebung der Tests. Ein Test, der ueber ein
+# ZEITFENSTER urteilt (Browserstart, Serverfrist), kann seine Frist nur dann an
+# die Last binden, wenn er weiss, wie viele Tests gleichzeitig laufen. Ohne
+# diese Zahl bleibt nur eine feste Frist -- und die ist allein zu grosszuegig
+# und im vollen Lauf zu knapp: tests/wasm32_vektoren_2121_test.sh war mit
+# 240 s im Lauf zweimal rot und allein gruen. Steht TEST_JOBS nicht in der
+# Umgebung, rechnet ein Test mit 1 und bleibt damit bei seiner Grundfrist.
+export TEST_JOBS="$JOBS"
 FILTER="${TEST_FILTER:-}"
 LOGDIR="${TEST_LOGDIR:-build/test-logs}"
 ERGEBNIS="$LOGDIR/ergebnis.tsv"
