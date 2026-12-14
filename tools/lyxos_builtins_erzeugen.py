@@ -118,7 +118,8 @@ def vergebene_namen():
     """Namen, die schon ein Builtin besetzt — sema-Registrierung oder
     ir_lower-Auflistung. Beide, weil beide den Namen binden."""
     namen = set()
-    for m in re.finditer(r'_regBuiltin\("([^"]+)"', open(SEMA).read()):
+    # #2928: beide Anmeldeformen lesen (_regBuiltinHeap = alloziert).
+    for m in re.finditer(r'_regBuiltin(?:Heap)?\("([^"]+)"', open(SEMA).read()):
         namen.add(m.group(1))
     for m in re.finditer(
         r'self\.seq\(fname, fnlen, "([^"]+)"', open(IRL).read()
