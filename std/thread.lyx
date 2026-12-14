@@ -163,6 +163,58 @@ pub type Atomic = struct {
 // zurueck, wenn der Kindthread die Werte uebernommen hat.
 pub var _thrCtl: int64;
 
+// #3097: ThreadJoin bekommt den Thread als WERT und kann ihm kein "schon
+// verbunden" eintragen. Ein zweiter Join gab deshalb Stack und Handle erneut
+// frei -- auch dann, wenn der Kernel die Adresse laengst neu vergeben hatte.
+// Die noch offenen Threads stehen darum hier als Paar (TID, Stackbasis). Das
+// Paar steckt im Thread-Wert selbst, ein feldweise nachgebauter Thread bleibt
+// also verbindbar.
+var g_thr_lock: int64;
+var g_thr_offen: int64;      // Paare [tid, stack]; tid 0 = leerer Platz
+var g_thr_plaetze: int64;
+var g_thr_lueckenhaft: int64;   // 1 = ein Thread liess sich nicht vormerken
+
+fn _thrAnmelden(tid: int64, stack: int64): void {
+  while (atomic_cas(@g_thr_lock, 0, 1) != 0) { }
+  var i: int64 := 0;
+  while (i < g_thr_plaetze && peek64(g_thr_offen + i * 16) != 0) { i += 1; }
+  if (i >= g_thr_plaetze) {
+    var neu: int64 := g_thr_plaetze * 2;
+    if (neu == 0) { neu := 64; }
+    var feld: int64 := mmap(0, neu * 16, MMAP_PROT_RW, MMAP_ANON, -1, 0);
+    if (feld <= 0) {
+      g_thr_lueckenhaft := 1;
+      var u0: int64 := atomic_store(@g_thr_lock, 0);
+      return;
+    }
+    var j: int64 := 0;
+    while (j < g_thr_plaetze * 2) { poke64(feld + j * 8, peek64(g_thr_offen + j * 8)); j += 1; }
+    if (g_thr_offen != 0) { munmap(g_thr_offen, g_thr_plaetze * 16); }
+    g_thr_offen := feld;
+    g_thr_plaetze := neu;
+  }
+  poke64(g_thr_offen + i * 16, tid);
+  poke64(g_thr_offen + i * 16 + 8, stack);
+  var u1: int64 := atomic_store(@g_thr_lock, 0);
+}
+
+// Nimmt das Paar aus der Liste. 1 = war offen, dieser Aufrufer raeumt auf.
+fn _thrAbmelden(tid: int64, stack: int64): int64 {
+  while (atomic_cas(@g_thr_lock, 0, 1) != 0) { }
+  var i: int64 := 0;
+  var war: int64 := g_thr_lueckenhaft;
+  while (i < g_thr_plaetze) {
+    if (peek64(g_thr_offen + i * 16) == tid && peek64(g_thr_offen + i * 16 + 8) == stack) {
+      poke64(g_thr_offen + i * 16, 0);
+      war := 1;
+      break;
+    }
+    i += 1;
+  }
+  var u: int64 := atomic_store(@g_thr_lock, 0);
+  return war;
+}
+
 fn _thrCtlEnsure(): int64 {
   if (_thrCtl == 0) { _thrCtl := alloc(32); }
   return _thrCtl;
@@ -235,6 +287,7 @@ pub fn ThreadCreateMitStack(func: int64, arg: int64, stackBytes: int64): Thread 
   t.handle := 0;
   t.tid    := 0;
   t.stack  := 0;
+  t.stackBytes := 0;
 
   // #3008: dem Allokator sagen, dass es ab jetzt mehr als einen Thread geben
   // kann -- VOR dem clone, damit jeder spaeter gestartete Thread den
@@ -313,6 +366,7 @@ pub fn ThreadCreateMitStack(func: int64, arg: int64, stackBytes: int64): Thread 
   t.tid    := tid;
   t.stack  := childStack;
   t.stackBytes := gesamt;   // #3009: Join gibt genau diese Groesse zurueck
+  _thrAnmelden(tid, childStack);
   return t;
 }
 
@@ -344,8 +398,10 @@ pub fn ThreadIsRunning(t: Thread): int64 {
 }
 
 // ThreadJoin: blocks until the thread exits, then frees the TID slot.
+// Ein zweiter Join auf denselben Thread-Wert kehrt sofort zurueck (#3097).
 pub fn ThreadJoin(t: Thread): void {
   if (t.handle == 0) { return; }
+  if (_thrAbmelden(t.tid, t.stack) == 0) { return; }
   // futex_wait returns EAGAIN immediately if *tidSlot already changed;
   // the while loop handles both spurious wakeups and the already-exited case.
   var cur: int64 := peek32(t.handle);

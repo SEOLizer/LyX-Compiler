@@ -234,5 +234,36 @@ EOF
   fi
 fi
 
+# ── Teil 4: die Dauer je Layer und Bitratenart (#3118) ───────────────────────
+# Gemessen gegen ffprobe, nicht gegen die eigene Rechnung.
+if command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1; then
+  ton() { ffmpeg -v error -f lavfi -i "sine=frequency=440:duration=$1" "${@:3}" -y "$TMP/$2" 2>/dev/null; }
+  ton 1 l2.mp3  -ar 44100 -ac 1 -c:a mp2 -b:a 192k -f mp2
+  ton 3 cbr.mp3 -ar 44100 -ac 2 -c:a libmp3lame -b:a 128k
+  ton 3 vbr.mp3 -ar 44100 -ac 1 -c:a libmp3lame -q:a 2
+  ton 3 m2.mp3  -ar 22050 -ac 1 -c:a libmp3lame -q:a 4
+  cat > "$TMP/dauer.vorlage" <<'EOF'
+unit main;
+import std.io;
+import std.audio;
+fn main(): int64 {
+  var info: AudioInfo;
+  var rc: int64 := MP3Parse("@@PFAD@@"c, info);
+  PrintInt(info.durationMs); PrintStr("\n"c);
+  return rc;
+}
+EOF
+  for n in l2 cbr vbr m2; do
+    [ -s "$TMP/$n.mp3" ] || { echo "SKIP $n.mp3: ffmpeg hat keinen Kodierer"; continue; }
+    sed "s|@@PFAD@@|$TMP/$n.mp3|" "$TMP/dauer.vorlage" > "$TMP/dauer.lyx"
+    (cd "$ROOT" && "$LYXC" --std-path="$ROOT" "$TMP/dauer.lyx" -o "$TMP/dauer" >"$TMP/dauer.log" 2>&1) \
+      || { nok "$n: Dauerprogramm uebersetzt" "$(tail -2 "$TMP/dauer.log")"; continue; }
+    ist=$(ulimit -v 4000000; "$TMP/dauer")
+    soll=$(ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 "$TMP/$n.mp3" | awk '{printf "%d", $1*1000}')
+    if [ "$ist" -ge $((soll - 100)) ] && [ "$ist" -le $((soll + 100)) ]; then ok "$n: Dauer $ist ms (ffprobe $soll)"
+    else nok "$n: Dauer wie ffprobe" "gemessen $ist, ffprobe $soll"; fi
+  done
+fi
+
 echo "PASS: $PASS  FAIL: $FAIL"
 [ "$FAIL" -eq 0 ]

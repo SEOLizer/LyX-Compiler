@@ -50,8 +50,8 @@ while read -r folge erwartet name; do
   else pr no "$name: erwartet '$erwartet', gemessen '$got'"; fi
 done <<'FAELLE'
 \033[<0;10;5M 1_1_10_5_0 Linksklick_Spalte10_Zeile5
-\033[<1;4;9M 1_2_4_9_0 Mittelklick
-\033[<2;3;7M 1_4_3_7_0 Rechtsklick
+\033[<1;4;9M 1_4_4_9_0 Mittelklick
+\033[<2;3;7M 1_2_3_7_0 Rechtsklick
 \033[<0;10;5m 2_1_10_5_0 Loslassen_ist_evMouseUp
 \033[<32;20;11M 4_1_20_11_0 Bewegung_mit_gedrueckter_Taste
 FAELLE

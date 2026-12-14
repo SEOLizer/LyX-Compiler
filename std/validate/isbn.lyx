@@ -12,6 +12,7 @@
 //   import std.validate.isbn;
 //   var valid: bool := ISBN13Validate("978-3-16-148410-0");
 //   var isbn13: pchar := ISBN10To13("0-306-40615-2");
+//   ISBNBereicheLaden("RangeMessage.xml");   // Datei der ISBN-Agentur
 //   var formatted: int64 := ISBN13Format("9783161484100");
 //   var issnValid: bool := ISSNValidate("0020-0255");
 
@@ -417,171 +418,238 @@ pub fn ISBN13To10(isbn13: pchar): int64 {
   return isbn10;
 }
 
+// #3189: Die Laenge von Gruppe und Verlagsnummer haengt an den Bereichen, die
+// die ISBN-Agentur vergeben hat. Frueher standen die Bindestriche an festen
+// Stellen. Die Tabelle liegt NICHT in diesem Baum: die Agentur gestattet ohne
+// schriftliche Erlaubnis keine Wiedergabe. Wer formatieren will, laedt
+// RangeMessage.xml selbst (https://www.isbn-international.org/range_file_generation)
+// und uebergibt sie ISBNBereicheLaden. Ohne geladene Bereiche liefern
+// ISBN13Format und ISBN10Format 0.
+pub con ISBN_BEREICHE_UNLESBAR: int64 := -1;
+pub con ISBN_BEREICHE_LEER: int64 := -2;
+
+// Je Regel vier int64: Schluessel, untere und obere Grenze (7 Ziffern), Laenge.
+// Schluessel: das Praefix (978) fuer die Gruppenlaenge, sonst
+// Praefix * 10000000 + Stellen der Gruppe * 1000000 + Gruppennummer.
+var g_isbn_regeln: int64;
+var g_isbn_anzahl: int64;
+var g_isbn_platz: int64;   // Groesse der Tabelle in Byte
+
+// Beginnt ab Stelle i der Text m? (m endet mit 0)
+fn _isbnBei(buf: int64, len: int64, i: int64, m: pchar): bool {
+  var k: int64 := 0;
+  while (StrCharAt(m, k) != 0) {
+    if (i + k >= len) { return false; }
+    if (peek8(buf + i + k) != StrCharAt(m, k)) { return false; }
+    k += 1;
+  }
+  return true;
+}
+
+// Liest "978" oder "978-99921" ab Stelle i und liefert den Schluessel, 0 = keiner.
+fn _isbnSchluessel(buf: int64, len: int64, i: int64): int64 {
+  var praefix: int64 := 0;
+  var n: int64 := 0;
+  while (i < len && peek8(buf + i) >= 48 && peek8(buf + i) <= 57) {
+    praefix := praefix * 10 + (peek8(buf + i) - 48);
+    i += 1;
+    n += 1;
+  }
+  if (n != 3) { return 0; }
+  if (i >= len || peek8(buf + i) != 45) { return praefix; }
+  i += 1;
+  var gruppe: int64 := 0;
+  var g: int64 := 0;
+  while (i < len && peek8(buf + i) >= 48 && peek8(buf + i) <= 57) {
+    gruppe := gruppe * 10 + (peek8(buf + i) - 48);
+    i += 1;
+    g += 1;
+  }
+  if (g < 1 || g > 5) { return 0; }
+  return praefix * 10000000 + g * 1000000 + gruppe;
+}
+
+fn _isbnZahl7(buf: int64, len: int64, i: int64): int64 {
+  var w: int64 := 0;
+  var n: int64 := 0;
+  while (n < 7) {
+    if (i + n >= len || peek8(buf + i + n) < 48 || peek8(buf + i + n) > 57) { return -1; }
+    w := w * 10 + (peek8(buf + i + n) - 48);
+    n += 1;
+  }
+  return w;
+}
+
+// Laedt die Bereiche aus RangeMessage.xml. Liefert die Zahl der Regeln,
+// ISBN_BEREICHE_UNLESBAR oder ISBN_BEREICHE_LEER; bei einem Fehler bleibt die
+// zuvor geladene Tabelle stehen.
+pub fn ISBNBereicheLaden(pfad: pchar): int64 {
+  var fd: int64 := open(pfad, 0, 0);
+  if (fd < 0) { return ISBN_BEREICHE_UNLESBAR; }
+  var len: int64 := lseek(fd, 0, 2);
+  lseek(fd, 0, 0);
+  if (len <= 0) { close(fd); return ISBN_BEREICHE_LEER; }
+  var buf: int64 := mmap(0, len, PROT_RW, MAP_ANON, FD_NONE, 0);
+  if (buf <= 0) { close(fd); return ISBN_BEREICHE_UNLESBAR; }
+  var gelesen: int64 := 0;
+  while (gelesen < len) {
+    var r: int64 := read(fd, buf + gelesen, len - gelesen);
+    if (r <= 0) { close(fd); munmap(buf, len); return ISBN_BEREICHE_UNLESBAR; }
+    gelesen += r;
+  }
+  close(fd);
+
+  // Eine Regel braucht mehr als 32 Byte Text, die Tabelle wird also nie
+  // groesser als die Datei.
+  var tab: int64 := mmap(0, len, PROT_RW, MAP_ANON, FD_NONE, 0);
+  if (tab <= 0) { munmap(buf, len); return ISBN_BEREICHE_UNLESBAR; }
+  var anzahl: int64 := 0;
+  var schluessel: int64 := 0;
+  var unten: int64 := -1;
+  var oben: int64 := -1;
+  var i: int64 := 0;
+  while (i < len) {
+    if (peek8(buf + i) == 60) {                       // '<'
+      if (_isbnBei(buf, len, i, "<Prefix>"c)) {
+        schluessel := _isbnSchluessel(buf, len, i + 8);
+      } else if (_isbnBei(buf, len, i, "<Range>"c)) {
+        unten := _isbnZahl7(buf, len, i + 7);
+        oben := _isbnZahl7(buf, len, i + 15);
+      } else if (_isbnBei(buf, len, i, "<Length>"c)) {
+        var z: int64 := peek8(buf + i + 8) - 48;
+        if (schluessel > 0 && unten >= 0 && oben >= unten && z >= 0 && z <= 7
+            && (anzahl + 1) * 32 <= len) {
+          poke64(tab + anzahl * 32, schluessel);
+          poke64(tab + anzahl * 32 + 8, unten);
+          poke64(tab + anzahl * 32 + 16, oben);
+          poke64(tab + anzahl * 32 + 24, z);
+          anzahl += 1;
+        }
+        unten := -1;
+      }
+    }
+    i += 1;
+  }
+  munmap(buf, len);
+  if (anzahl == 0) { munmap(tab, len); return ISBN_BEREICHE_LEER; }
+  if (g_isbn_regeln != 0) { munmap(g_isbn_regeln, g_isbn_platz); }
+  g_isbn_regeln := tab;
+  g_isbn_anzahl := anzahl;
+  g_isbn_platz := len;
+  return anzahl;
+}
+
+// Laenge zum Wert (7 Ziffern) unter einem Schluessel, 0 = nicht vergeben.
+fn _isbnLaenge(schluessel: int64, wert: int64): int64 {
+  var i: int64 := 0;
+  while (i < g_isbn_anzahl) {
+    var p: int64 := g_isbn_regeln + i * 32;
+    if (peek64(p) == schluessel && wert >= peek64(p + 8) && wert <= peek64(p + 16)) {
+      return peek64(p + 24);
+    }
+    i += 1;
+  }
+  return 0;
+}
+
+// Liest n Ziffern ab Stelle `ab`; hinter Stelle 11 (die Pruefziffer gehoert
+// nicht zum Bereich) zaehlt 0.
+fn _isbnWert(z: int64, ab: int64, n: int64): int64 {
+  var w: int64 := 0;
+  var i: int64 := 0;
+  while (i < n) {
+    var c: int64 := 48;
+    if (ab + i < 12) { c := peek8(z + ab + i); }
+    w := w * 10 + (c - 48);
+    i += 1;
+  }
+  return w;
+}
+
+// Stellen der Gruppe und der Verlagsnummer, gepackt als g * 16 + v; 0 = kein
+// vergebener Bereich. z zeigt auf mindestens 12 Ziffern mit Praefix.
+fn _isbnTeile(z: int64): int64 {
+  var praefix: int64 := _isbnWert(z, 0, 3);
+  var g: int64 := _isbnLaenge(praefix, _isbnWert(z, 3, 7));
+  if (g == 0) { return 0; }
+  var schluessel: int64 := praefix * 10000000 + g * 1000000 + _isbnWert(z, 3, g);
+  var v: int64 := _isbnLaenge(schluessel, _isbnWert(z, 3 + g, 7));
+  if (v == 0 || g + v > 8) { return 0; }
+  return g * 16 + v;
+}
+
+// Kopiert n Zeichen und haengt bei strich != 0 einen Bindestrich an.
+fn _isbnStueck(ziel: int64, pos: int64, quelle: int64, n: int64, strich: int64): int64 {
+  var i: int64 := 0;
+  while (i < n) {
+    poke8(ziel + pos, peek8(quelle + i));
+    pos += 1;
+    i += 1;
+  }
+  if (strich != 0) { poke8(ziel + pos, 45); pos += 1; }
+  return pos;
+}
+
 // Format ISBN-13 with standard hyphens
-// isbn: 13-digit ISBN string (normalized)
-// Returns formatted string (e.g., "978-3-16-148410-0"), caller must free
+// isbn: ISBN-13 (Bindestriche und Leerzeichen werden ignoriert)
+// Returns e.g. "978-3-86680-192-9" (caller must free); 0, wenn die Eingabe zu
+// kurz ist, Buchstaben traegt, in keinem vergebenen Bereich liegt oder noch
+// keine Bereiche geladen sind (ISBNBereicheLaden).
 pub fn ISBN13Format(isbn: pchar): int64 {
-  var normalized: int64;
-  var buf: int64;
-  var pos: int64;
-  var i: int64;
-  var len: int64;
-  
-  if (isbn == 0) {
-    return 0;
-  }
-  
-  normalized := ISBNNormalize(isbn as int64);
-  if (normalized == 0) {
-    return 0;
-  }
-  
-  len := ISBNStrLen(normalized);
-  if (len < 13) {
-    munmap(normalized, len + 1);
-    return 0;
-  }
-  
-  // Allocate buffer (13 digits + 4 hyphens + null = 18)
-  buf := mmap(0, 18, PROT_RW, MAP_ANON, FD_NONE, 0);
-  if (buf == 0) {
-    munmap(normalized, len + 1);
-    return 0;
-  }
-  
-  pos := 0;
-  
-  // ISBN prefix (3 digits): 978 or 979
-  i := 0;
-  while (i < 3) {
-    poke8(buf + pos, peek8(normalized + i));
-    pos += 1;
-    i += 1;
-  }
-  poke8(buf + pos, 45);  // '-'
-  pos += 1;
-  
-  // Registration group (1 digit)
-  poke8(buf + pos, peek8(normalized + 3));
-  pos += 1;
-  poke8(buf + pos, 45);  // '-'
-  pos += 1;
-  
-  // Registrant + title (6 digits)
-  i := 4;
-  while (i < 10) {
-    poke8(buf + pos, peek8(normalized + i));
-    pos += 1;
-    i += 1;
-  }
-  poke8(buf + pos, 45);  // '-'
-  pos += 1;
-  
-  // Publication + checkD (3 digits)
-  i := 10;
-  while (i < 13) {
-    poke8(buf + pos, peek8(normalized + i));
-    pos += 1;
-    i += 1;
-  }
-  
+  if (isbn == 0) { return 0; }
+  var n: int64 := ISBNNormalize(isbn as int64);
+  if (n == 0) { return 0; }
+  var len: int64 := ISBNStrLen(n);
+  var i: int64 := 0;
+  var ziffern: int64 := 0;
+  while (i < len) { ziffern += ISBNIsDigit(peek8(n + i)); i += 1; }
+  if (len != 13 || ziffern != 13) { munmap(n, len + 1); return 0; }
+  var teile: int64 := _isbnTeile(n);
+  if (teile == 0) { munmap(n, len + 1); return 0; }
+  var g: int64 := teile / 16;
+  var v: int64 := teile - g * 16;
+  var buf: int64 := mmap(0, 18, PROT_RW, MAP_ANON, FD_NONE, 0);
+  if (buf == 0) { munmap(n, len + 1); return 0; }
+  var pos: int64 := _isbnStueck(buf, 0, n, 3, 1);
+  pos := _isbnStueck(buf, pos, n + 3, g, 1);
+  pos := _isbnStueck(buf, pos, n + 3 + g, v, 1);
+  pos := _isbnStueck(buf, pos, n + 3 + g + v, 9 - g - v, 1);
+  pos := _isbnStueck(buf, pos, n + 12, 1, 0);
   poke8(buf + pos, 0);
-  
-  munmap(normalized, len + 1);
+  munmap(n, len + 1);
   return buf;
 }
 
 // Format ISBN-10 with standard hyphens
-// isbn: 10-digit ISBN string (normalized)
-// Returns formatted string (e.g., "0-306-40615-2"), caller must free
+// Returns e.g. "3-86680-192-0" (caller must free); 0 wie bei ISBN13Format.
 pub fn ISBN10Format(isbn: pchar): int64 {
-  var normalized: int64;
-  var buf: int64;
-  var pos: int64;
-  var i: int64;
-  var len: int64;
-  var groupLen: int64;
-  
-  if (isbn == 0) {
-    return 0;
-  }
-  
-  normalized := ISBNNormalize(isbn as int64);
-  if (normalized == 0) {
-    return 0;
-  }
-  
-  len := ISBNStrLen(normalized);
-  if (len < 10) {
-    munmap(normalized, len + 1);
-    return 0;
-  }
-  
-  // Determine group length based on first digit(s)
-  // 0-1: English (1 digit)
-  // 2: French (1 digit)
-  // 3: German (1 digit)
-  // 4: Japan (1 digit)
-  // 5: Russian (1 digit, but 50- is USSR)
-  // 7: China (1 digit)
-  // 80-84: Czech/Slovak (2 digits)
-  // 85-89: Brazil (2 digits)
-  // 90-94: Netherlands (2 digits)
-  // 950-989: Argentina (3 digits)
-  // 99-999: Various (2-3 digits)
-  
-  var firstDigit: int64 := ISBNDigitToInt(peek8(normalized));
-  
-  groupLen := 1;  // Default: 1 digit
-  if (firstDigit >= 8 && firstDigit <= 9) {
-    // Check if second digit suggests 2-digit group
-    var secondDigit: int64 := ISBNDigitToInt(peek8(normalized + 1));
-    if (secondDigit >= 0 && secondDigit <= 9) {
-      groupLen := 2;
-    }
-  }
-  
-  // Allocate buffer (10 digits + 3 hyphens + null = 14)
-  buf := mmap(0, 14, PROT_RW, MAP_ANON, FD_NONE, 0);
-  if (buf == 0) {
-    munmap(normalized, len + 1);
-    return 0;
-  }
-  
-  pos := 0;
-  
-  // Group
+  if (isbn == 0) { return 0; }
+  var n: int64 := ISBNNormalize(isbn as int64);
+  if (n == 0) { return 0; }
+  var len: int64 := ISBNStrLen(n);
+  var i: int64 := 0;
+  var ziffern: int64 := 0;
+  while (i < len && i < 9) { ziffern += ISBNIsDigit(peek8(n + i)); i += 1; }
+  if (len != 10 || ziffern != 9) { munmap(n, len + 1); return 0; }
+  // Die Bereiche sind die der ISBN-13 mit Praefix 978.
+  var z: int64 := mmap(0, 16, PROT_RW, MAP_ANON, FD_NONE, 0);
+  if (z == 0) { munmap(n, len + 1); return 0; }
+  poke8(z, 57); poke8(z + 1, 55); poke8(z + 2, 56);
   i := 0;
-  while (i < groupLen) {
-    poke8(buf + pos, peek8(normalized + i));
-    pos += 1;
-    i += 1;
-  }
-  poke8(buf + pos, 45);  // '-'
-  pos += 1;
-  
-  // Registrant
-  var regLen: int64 := 10 - groupLen - 2;  // remaining digits minus checkD
-  i := groupLen;
-  while (i < groupLen + regLen) {
-    poke8(buf + pos, peek8(normalized + i));
-    pos += 1;
-    i += 1;
-  }
-  poke8(buf + pos, 45);  // '-'
-  pos += 1;
-  
-  // Publication + checkD
-  i := groupLen + regLen;
-  while (i < 10) {
-    poke8(buf + pos, peek8(normalized + i));
-    pos += 1;
-    i += 1;
-  }
-  
+  while (i < 9) { poke8(z + 3 + i, peek8(n + i)); i += 1; }
+  var teile: int64 := _isbnTeile(z);
+  munmap(z, 16);
+  if (teile == 0) { munmap(n, len + 1); return 0; }
+  var g: int64 := teile / 16;
+  var v: int64 := teile - g * 16;
+  var buf: int64 := mmap(0, 14, PROT_RW, MAP_ANON, FD_NONE, 0);
+  if (buf == 0) { munmap(n, len + 1); return 0; }
+  var pos: int64 := _isbnStueck(buf, 0, n, g, 1);
+  pos := _isbnStueck(buf, pos, n + g, v, 1);
+  pos := _isbnStueck(buf, pos, n + g + v, 9 - g - v, 1);
+  pos := _isbnStueck(buf, pos, n + 9, 1, 0);
   poke8(buf + pos, 0);
-  
-  munmap(normalized, len + 1);
+  munmap(n, len + 1);
   return buf;
 }
 
