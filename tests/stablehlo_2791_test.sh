@@ -4,8 +4,7 @@
 # WAS HIER GEMESSEN WIRD, und warum gerade das.
 #
 # Dieses Ziel hat KEIN Erzeugnis, das sich ausfuehren laesst: es gibt kein
-# TPU-Geraet und kein CPU-PJRT-Plugin in diesem Baum, und `stablehlo-opt
-# --verify` auch nicht (kein MLIR/LLVM im Baum). Die eiserne Regel "nur
+# TPU-Geraet und kein CPU-PJRT-Plugin in diesem Baum. Die eiserne Regel "nur
 # Wirkung zaehlt" laesst sich hier also nicht am Geraet einloesen. Statt
 # deshalb einen Invariantentest zu schreiben ("Datei entsteht", "Text enthaelt
 # dot_general") — genau die Form, die in #1827/#1829 echte Defekte jahrelang
@@ -26,8 +25,16 @@
 #     saehe wie ein Erzeugnis aus.
 #  4. Dass ein Tensortyp auf einem CPU-Ziel abgewiesen wird und die Meldung
 #     das ZIEL nennt, nicht den Typnamen.
+#  5. Die SYNTAXABNAHME gegen einen echten MLIR/StableHLO-Leser (Abschnitt 1b,
+#     #2808). Bis 1.3.2F stand hier, `stablehlo-opt --verify` gebe es nicht --
+#     gemessen am 2026-12-14 stimmt das fuer das Kommandozeilenwerkzeug, nicht
+#     fuer den Leser: das Binaerpaket `jaxlib` bringt den StableHLO-Dialekt als
+#     `_stablehlo.so` mit, ohne Bazel- oder LLVM-Bau. Seitdem wird der Text
+#     geparst UND verifiziert.
 #
 # NICHT gemessen und in #2791 als offen benannt: dass libtpu den Text annimmt.
+# Ein Leser, der den Text annimmt, sagt nichts darueber, ob ein Geraet daraus
+# dasselbe rechnet.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 1
 LYXC="${LYXC:-$ROOT/lyxc}"
@@ -166,6 +173,49 @@ if [ "$(grep -c '\^bb0' "$TMP/g3.mlir")" = "2" ] \
   ok "#2791 zwei Reduktionen, zwei getrennte Regionsnamen"
 else
   bad "#2791 Regionsnamen" "zwei Reduktionen teilen einen Namen"
+fi
+
+# ---------------------------------------------------------------------------
+# 1b. EXTERNE SYNTAXABNAHME (#2808): derselbe Text, einem ECHTEN
+#     MLIR/StableHLO-Leser vorgelegt.
+#
+#     Abschnitt 1 rechnet die Formen nach, Abschnitt 3 misst die Zaehne dieses
+#     Nachrechners. Keiner von beiden beantwortet die Frage, ob ein Parser den
+#     Text annimmt: Attributschreibweisen (`array<i64: ...>`,
+#     `#stablehlo<precision DEFAULT>`, `dense<...>`), die generische
+#     Operationsform und die `func.func`-Huelle stammen aus der Spezifikation.
+#     Ein falsch geschriebenes Attribut waere hier oben gruen und erst beim
+#     ersten echten Leser auffaellig.
+#
+#     Der Leser kommt aus dem Binaerpaket `jaxlib` (requirements-ci.txt), nicht
+#     aus einem Quellbau. Fehlt er, meldet dieser Abschnitt SKIP MIT GRUND und
+#     zaehlt NICHT als PASS -- ein uebersprungener Abschnitt, der als Gruen
+#     durchgeht, ist schlimmer als keiner.
+# ---------------------------------------------------------------------------
+ABN="$ROOT/tests/lib/stablehlo_abnahme.py"
+if [ ! -f "$ABN" ]; then
+  bad "#2808 externe Syntaxabnahme" "tests/lib/stablehlo_abnahme.py fehlt"
+else
+  ABN_AUS=$(python3 "$ABN" "$TMP/g1.mlir" "$TMP/g2.mlir" "$TMP/g3.mlir" \
+                          "$TMP/g4.mlir" "$TMP/g5.mlir" "$TMP/g6.mlir" 2>&1)
+  ABN_RC=$?
+  case "$ABN_RC" in
+    0)
+      # Die Selbstpruefung des Scripts ist Teil der Messung: sie verlangt, dass
+      # fuenf verfaelschte Module abgewiesen werden. Ihre Zeilen stehen mit im
+      # Protokoll, damit sichtbar bleibt, WORAN gemessen wurde.
+      printf '%s\n' "$ABN_AUS" | sed 's/^/    /'
+      ok "#2808 echter StableHLO-Leser nimmt alle sechs Module an und verifiziert sie"
+      ;;
+    2)
+      printf '%s\n' "$ABN_AUS" | sed 's/^/    /'
+      echo "SKIP: #2808 externe Syntaxabnahme uebersprungen (siehe Grund oben)."
+      ;;
+    *)
+      printf '%s\n' "$ABN_AUS" | sed 's/^/    /'
+      bad "#2808 externe Syntaxabnahme" "rc=$ABN_RC"
+      ;;
+  esac
 fi
 
 # ---------------------------------------------------------------------------
