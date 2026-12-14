@@ -303,7 +303,11 @@ printf '%s\n' "$MS" > "$TMP/ms.lyx"
 if "$LYXC" --std-path="$ROOT" "$TMP/ms.lyx" --meta-safe -o "$TMP/ms" >/dev/null 2>&1; then
   ok ".meta_safe uebersetzt"
   aus="$("$TMP/ms")"
-  case "$aus" in *"v=2"*) ok ".meta_safe traegt Format 2" ;; *) bad ".meta_safe traegt Format 2" "$aus" ;; esac
+  # #2915: Format 3 traegt zusaetzlich code_file_off. Bis 1.3.3D stand hier 2;
+  # der Leser nahm den Dateioffset als Konstante 176 an, obwohl der Schreiber
+  # ihn seit #2144 vom ELF-Schreiber bekommt. Die Pruefungen zum neuen Feld
+  # stehen in tests/meta_safe_codeoff_2915_test.sh.
+  case "$aus" in *"v=3"*) ok ".meta_safe traegt Format 3 (#2915)" ;; *) bad ".meta_safe traegt Format 3" "$aus" ;; esac
   case "$aus" in *"d=0"*) ok ".meta_safe: Datei heil" ;;      *) bad ".meta_safe: Datei heil" "$aus" ;; esac
   # DAS ist die Aussage aus #1879: geprueft wird der geladene Code, nicht der
   # Dateiinhalt. v1 konnte diese Frage gar nicht beantworten — es fehlte

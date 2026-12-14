@@ -996,6 +996,15 @@ pub type Codegen = class {
   // Rahmengroesse. Gesammelt wird hier, weil die Zahl erst feststeht, wenn der
   // Rumpf fertig ist (`sub rsp, imm32` wird nachgetragen); gerechnet wird
   // ausserhalb, wo der Aufrufgraph liegt.
+  // #2945: Bereiche, die die Rechte-MASCHINERIE selbst belegt (Proxy,
+  // Landlock-Init, seccomp-Init). Ihre Syscalls zaehlen nicht als Ausuebung
+  // des Rechts -- sonst begruendet jedes erklaerte Recht sich selbst.
+  capSkipVon:      int64;
+  capSkipBis:      int64;
+  capSkip2Von:     int64;
+  capSkip2Bis:     int64;
+  capSkip3Von:     int64;
+  capSkip3Bis:     int64;
   slFrmTab:        int64;
   slFrmCount:      int64;
   slFrmCap:        int64;
@@ -30203,6 +30212,13 @@ pub type Codegen = class {
   //   +40  interval_ms(u32) +44 stride(u32)     +48 recovery_ptr(u64)
   //   +56  sweepCount(u64) — zur Laufzeit hochgezaehlt, damit ein Test die
   //        WIRKUNG messen kann und nicht nur das Vorhandensein des Handlers.
+  //
+  // #2915: Diese Tabelle bleibt bei "METASAF2" und NICHT bei "METASAF3". Das
+  // v3-Feld `code_file_off` liegt bei +56 -- hier steht dort der sweepCount.
+  // Beides zugleich geht nicht, und gebraucht wird es auch nicht: dieser Sweep
+  // prueft den SPEICHER ueber code_start_va, nicht die Datei. Die Dateitabelle
+  // schreibt `ms_appendMetaSafe` in src/lyxc.lyx, und nur die traegt v3.
+  // std/meta_safe.lyx liest beide und entscheidet je Kopf nach der Kennung.
   // ==================================================================
   // In `main`, vor jedem Benutzercode: Handler einhaengen und Zeitgeber
   // stellen. Ohne den Zeitgeber liefe der Sweep nur auf Zuruf — genau die
@@ -31291,9 +31307,16 @@ pub type Codegen = class {
          StrCharAt(fname, 2) == 105 && StrCharAt(fname, 3) == 110 {
         self.cg_emitCompatWarn();   // WP-25.2: Laufzeit-Warnung wenn Compat-Modus (noop sonst)
         if self.lcbsEnabled != 0 {
+          // #2945: Die Grenzen der drei Installationsbloecke werden hier
+          // gezogen, nicht in den Funktionen: die steigen mehrfach frueh aus,
+          // und ein Ende hinter jedem `return` waere dieselbe Angabe an vielen
+          // Stellen. Steigt eine frueh aus, bleibt der Bereich leer.
           self.cg_emitProxyStart();   // WP-R11: Proxy fork+socketpair (vor Landlock+seccomp)
+          self.capSkipBis  := self.codeLen;
           self.cg_emitLandlockInit(); // WP-R10: Landlock (vor seccomp)
+          self.capSkip2Bis := self.codeLen;
           self.cg_emitSeccompInit();  // WP-R9: seccomp zuletzt
+          self.capSkip3Bis := self.codeLen;
         }
         // #2136: Anfangswerte der Modulvariablen — NACH der Haertung, damit
         // auch Code in einem Anfangswert unter seccomp/landlock laeuft, und
@@ -35323,6 +35346,11 @@ pub type Codegen = class {
     self.cgLyuNamenN   := 0;
     self.cgLyuNamenCap := 0;
 
+    // #2945: leere Bereiche, bis die Installationsbloecke entstehen
+    self.capSkipVon  := 0; self.capSkipBis  := 0;
+    self.capSkip2Von := 0; self.capSkip2Bis := 0;
+    self.capSkip3Von := 0; self.capSkip3Bis := 0;
+
     // #2919: Rahmentabelle fuer die Stapel-Kettensumme
     self.slFrmCap    := 64;
     self.slFrmTab    := alloc(self.slFrmCap * 24);
@@ -36050,6 +36078,227 @@ pub type Codegen = class {
     free(bpfBuf, 1024 * 8);
   }
 
+  // ==================================================================
+  // #2945: Erklaerte, aber nicht gebrauchte Capabilities melden
+  // ==================================================================
+  //
+  // `@capabilities([...])` wurde auf unbekannte Namen geprueft, nicht aber
+  // darauf, ob das Recht im Programm ueberhaupt ausgeuebt wird. Gemessen:
+  // derselbe Rumpf trug mit `[system.exit]` einen Filter aus 57 Regeln, mit
+  // `[system.exit, fs.read, network.tcp.connect]` einen aus 189 -- mehr als das
+  // Dreifache an erlaubten Syscalls, ohne ein Wort. Das ist die Gegenrichtung
+  // zu #1823/#1826: dort traf eine Praefixpruefung Namen, die niemand erklaert
+  // hatte; hier erklaert jemand Namen, die niemand braucht.
+  //
+  // KEINE zweite Tabelle. Welche Syscalls ein Recht begruendet, weiss allein
+  // der Filterbauer; eine Liste daneben waere genau die zweite Aufzaehlung aus
+  // CLAUDE.md. Darum wird der Filter ZWEIMAL gebaut -- einmal mit allen
+  // erklaerten Rechten, einmal ohne das gepruefte -- und die Differenz der
+  // freigegebenen Syscall-Nummern gelesen. Das ist dieselbe Tabelle von der
+  // anderen Seite, und sie liefert zugleich den PREIS in Regeln.
+  //
+  // Die Gegenseite -- welche Syscalls das Programm wirklich ausuebt -- kommt
+  // aus dem fertigen Code, nicht aus einer Annahme: gesucht wird `0F 05`
+  // (syscall) und davor die Nummer in eax/rax.
+  //
+  // SCHWEIGEN, wo es nicht entscheidbar ist (das Issue verlangt es
+  // ausdruecklich, vgl. #1137 zu W016 -- eine Meldung, die immer kommt, ist
+  // keine Pruefung):
+  //   - `extern fn`: der Aufruf geht in fremden Code, dessen Syscalls hier
+  //     nicht stehen. Ein `fs.read` fuer eine C-Bibliothek ist dann nicht
+  //     ueberfluessig, sondern notwendig.
+  //   - `@uses_caller_cap`: das Recht wird fuer den AUFRUFER erklaert.
+  //   - eine Syscall-Stelle, deren Nummer sich nicht lesen laesst.
+  // In allen drei Faellen entfaellt die Pruefung ganz, nicht nur fuer das
+  // einzelne Recht -- sonst entstuende Rauschen aus halbem Wissen.
+
+  // Nummern der im fertigen Code vorkommenden Syscalls einsammeln.
+  // Rueckgabe: Anzahl, oder -1, wenn eine Stelle nicht lesbar war.
+  fn cg_capSyscallNummern(ziel: int64, max: int64): int64 {
+    var anz: int64 := 0;
+    var i: int64 := 0;
+    while (i + 1 < self.codeLen) {
+      // #2945: Die Installationsbloecke der Rechte ueberspringen -- ihre
+      // Syscalls (fork/socketpair fuer den Proxy, landlock_*, prctl/seccomp)
+      // entstehen WEIL das Recht erklaert wurde. Zaehlte man sie mit,
+      // begruendete jedes Recht sich selbst, und die Pruefung meldete nie etwas
+      // (genau so gemessen, bevor diese Bereiche ausgenommen waren).
+      if (self.capSkipBis  > self.capSkipVon  && i >= self.capSkipVon  && i < self.capSkipBis)  { i := self.capSkipBis; }
+      if (self.capSkip2Bis > self.capSkip2Von && i >= self.capSkip2Von && i < self.capSkip2Bis) { i := self.capSkip2Bis; }
+      if (self.capSkip3Bis > self.capSkip3Von && i >= self.capSkip3Von && i < self.capSkip3Bis) { i := self.capSkip3Bis; }
+      if (i + 1 >= self.codeLen) { return anz; }
+      if (peek8(self.code + i) == 0x0F && peek8(self.code + i + 1) == 0x05) {
+        // Die Nummer steht nicht immer unmittelbar davor: zwischen ihr und dem
+        // `syscall` stehen die Argumentregister. Gesucht wird darum rueckwaerts
+        // das NAECHSTE Schreiben nach rax/eax, in allen drei Formen, die der
+        // Codegen dafuer benutzt. Am Erzeugnis nachgemessen: mit nur zwei
+        // Formen blieben 3 von 119 Stellen unbestimmt, mit allen dreien keine.
+        // Andere Register haben andere Opcodes (edi = BF, edx = BA, esi = BE),
+        // koennen hier also nicht dazwischenfunken.
+        var nr: int64 := 0 - 1;
+        var j: int64 := i - 3;
+        var grenze: int64 := i - 64;
+        if (grenze < 0) { grenze := 0; }
+        while (j >= grenze && nr < 0) {
+          // `48 c7 c0 imm32` -- mov rax, imm32 (vorzeichenerweitert)
+          if (j >= 2 && peek8(self.code + j - 2) == 0x48 && peek8(self.code + j - 1) == 0xC7
+                     && peek8(self.code + j) == 0xC0) {
+            nr := peek8(self.code + j + 1)
+                | (peek8(self.code + j + 2) << 8)
+                | (peek8(self.code + j + 3) << 16)
+                | (peek8(self.code + j + 4) << 24);
+          } else if (j >= 1 && peek8(self.code + j - 1) == 0x48 && peek8(self.code + j) == 0xB8) {
+            // `48 b8 imm64` -- movabs rax, imm64
+            nr := peek8(self.code + j + 1)
+                | (peek8(self.code + j + 2) << 8)
+                | (peek8(self.code + j + 3) << 16)
+                | (peek8(self.code + j + 4) << 24);
+          } else if (peek8(self.code + j) == 0xB8) {
+            // `b8 imm32` -- mov eax, imm32
+            nr := peek8(self.code + j + 1)
+                | (peek8(self.code + j + 2) << 8)
+                | (peek8(self.code + j + 3) << 16)
+                | (peek8(self.code + j + 4) << 24);
+          }
+          j := j - 1;
+        }
+        if (nr < 0) { return 0 - 1; }   // nicht lesbar -> die Pruefung entfaellt
+        var k: int64 := 0;
+        var da: int64 := 0;
+        while (k < anz) {
+          if (peek64(ziel + k * 8) == nr) { da := 1; k := anz; }
+          k := k + 1;
+        }
+        if (da == 0 && anz < max) { poke64(ziel + anz * 8, nr); anz := anz + 1; }
+        i := i + 2;
+      } else {
+        i := i + 1;
+      }
+    }
+    return anz;
+  }
+
+  // Die von einem Filter freigegebenen Syscall-Nummern: jede Allow-Regel ist
+  // ein JEQ mit der Nummer in `k` (sc_allow_nr in src/security/seccomp_gen.lyx).
+  fn cg_capFilterNummern(bpf: int64, anzBefehle: int64, ziel: int64, max: int64): int64 {
+    var anz: int64 := 0;
+    var i: int64 := 0;
+    while (i < anzBefehle) {
+      var off: int64 := bpf + i * 8;
+      var op: int64 := peek8(off) | (peek8(off + 1) << 8);
+      if (op == 0x15) {
+        var k: int64 := peek8(off + 4) | (peek8(off + 5) << 8)
+                      | (peek8(off + 6) << 16) | (peek8(off + 7) << 24);
+        var j: int64 := 0;
+        var da: int64 := 0;
+        while (j < anz) {
+          if (peek64(ziel + j * 8) == k) { da := 1; j := anz; }
+          j := j + 1;
+        }
+        if (da == 0 && anz < max) { poke64(ziel + anz * 8, k); anz := anz + 1; }
+      }
+      i := i + 1;
+    }
+    return anz;
+  }
+
+  // GEMESSENE GRENZE: ist zugleich ein Netzrecht erklaert, emittiert der
+  // Codegen den Proxy, und dessen Schleife uebt `read` aus. `fs.read` gilt dann
+  // als gebraucht und wird NICHT gemeldet, obwohl das Programm keine Datei
+  // liest (gemessen: `[system.exit, fs.read]` meldet, `[system.exit, fs.read,
+  // network.tcp.connect]` meldet nur das Netzrecht). Das ist die sichere
+  // Richtung -- lieber eine Meldung zu wenig als eine falsche -- und der Preis
+  // dafuer, die Ausuebung am ERZEUGNIS zu messen statt an einer Tabelle
+  // "Konstrukt braucht Recht", die es im Compiler nicht gibt. Wer diese Grenze
+  // aufheben will, braucht genau diese Tabelle; sie ist zugleich der tragfaehige
+  // Weg fuer #2928 und gehoert mit ihr zusammen entworfen.
+  pub fn cg_pruefeUngenutzteCaps(): void {
+    if (self.lcbsEnabled == 0) { return; }
+    if (self.lcbsCompatMode != 0) { return; }
+    if (self.lcbsCapCount <= 0) { return; }
+    // Fremder Code: seine Syscalls stehen nicht in diesem Erzeugnis.
+    if (self.externCount > 0) { return; }
+    // `@uses_caller_cap` erklaert das Recht fuer den AUFRUFER -- im eigenen
+    // Rumpf muss dann nichts davon vorkommen. Gesucht wird der Knoten, nicht
+    // ein Merker: ein Merker waere eine zweite Stelle, die nachgezogen werden
+    // muesste.
+    var ui: int64 := 0;
+    while (ui < self.pNodeCount) {
+      if (peek64(self.pNodes + ui * CG_NODE_SIZE) == NK_USES_CALLER_CAP) { return; }
+      ui := ui + 1;
+    }
+
+    var genutzt: int64 := alloc(256 * 8);
+    var genAnz:  int64 := self.cg_capSyscallNummern(genutzt, 256);
+    if (genAnz < 0) { free(genutzt, 256 * 8); return; }   // nicht entscheidbar
+
+    var bpfA: int64 := alloc(1024 * 8);
+    var bpfB: int64 := alloc(1024 * 8);
+    var setA: int64 := alloc(1024 * 8);
+    var setB: int64 := alloc(1024 * 8);
+    var ohne: int64 := alloc(64 * 8);
+
+    var nA: int64 := seccomp_build_filter(self.lcbsCapBuf, self.lcbsCapCount, bpfA);
+    var aAnz: int64 := self.cg_capFilterNummern(bpfA, nA, setA, 1024);
+
+    var ci: int64 := 0;
+    while (ci < self.lcbsCapCount) {
+      // Liste ohne das gepruefte Recht
+      var m: int64 := 0;
+      var j: int64 := 0;
+      while (j < self.lcbsCapCount) {
+        if (j != ci) { poke64(ohne + m * 8, peek64(self.lcbsCapBuf + j * 8)); m := m + 1; }
+        j := j + 1;
+      }
+      var nB: int64 := seccomp_build_filter(ohne, m, bpfB);
+      var bAnz: int64 := self.cg_capFilterNummern(bpfB, nB, setB, 1024);
+
+      // Welche Nummern begruendet NUR dieses Recht -- und uebt das Programm
+      // eine davon aus?
+      var begruendet: int64 := 0;
+      var ausgeuebt:  int64 := 0;
+      var ai: int64 := 0;
+      while (ai < aAnz) {
+        var nr: int64 := peek64(setA + ai * 8);
+        var inB: int64 := 0;
+        var bi: int64 := 0;
+        while (bi < bAnz) {
+          if (peek64(setB + bi * 8) == nr) { inB := 1; bi := bAnz; }
+          bi := bi + 1;
+        }
+        if (inB == 0) {
+          begruendet := begruendet + 1;
+          var gi: int64 := 0;
+          while (gi < genAnz) {
+            if (peek64(genutzt + gi * 8) == nr) { ausgeuebt := 1; gi := genAnz; }
+            gi := gi + 1;
+          }
+        }
+        ai := ai + 1;
+      }
+
+      if (begruendet > 0 && ausgeuebt == 0) {
+        var cid: int64 := peek64(self.lcbsCapBuf + ci * 8);
+        EPrintStr("warning: Capability '"c);
+        EPrintStr(cap_nameOf(cid));
+        EPrintStrLn("' erklaert, aber kein erreichbarer Aufruf braucht sie"c);
+        EPrintStr("  Der seccomp-Filter waechst dadurch um "c);
+        self.cg_eprintInt(nA - nB);
+        EPrintStr(" Regeln ("c);
+        self.cg_eprintInt(begruendet);
+        EPrintStrLn(" zusaetzlich freigegebene Syscalls), ohne dass das Programm einen davon ausuebt."c);
+      }
+      ci := ci + 1;
+    }
+
+    free(ohne, 64 * 8);
+    free(setB, 1024 * 8);
+    free(setA, 1024 * 8);
+    free(bpfB, 1024 * 8);
+    free(bpfA, 1024 * 8);
+    free(genutzt, 256 * 8);
+  }
+
   // WP-R11: Setzt lcbsProxyEnabled wenn Netzwerk-Proxy-Caps vorhanden.
   fn cg_computeProxy(): void {
     if self.lcbsEnabled == 0 { return; }
@@ -36174,6 +36423,7 @@ pub type Codegen = class {
   //   Kind: rdi=child_fd → jmp proxy_loop → exit_group(0)
   //   Elter: speichert proxy_fd (sv[1]) in Datensektion
   fn cg_emitProxyStart(): void {
+    self.capSkipVon := self.codeLen;   // #2945
     if self.lcbsProxyEnabled == 0 { return; }
     if self.lcbsCompatMode != 0 { return; }  // WP-T14
 
@@ -36313,6 +36563,7 @@ pub type Codegen = class {
   //   [rsp+40] = dir_fd (s64)
   // WP-H12: Hardware-Caps erzeugen per-Gerät-Regeln (statt breiter /dev-Regel).
   fn cg_emitLandlockInit(): void {
+    self.capSkip2Von := self.codeLen;   // #2945
     if self.lcbsEnabled == 0 { return; }
     if self.lcbsCompatMode != 0 { return; }  // WP-T14
 
@@ -36540,6 +36791,7 @@ pub type Codegen = class {
   // Wird von cg_genFuncDecl aufgerufen wenn lcbsEnabled && name=="main".
   // Läuft NACH dem Funktions-Prolog (push rbp etc.) aber VOR dem Body.
   fn cg_emitSeccompInit(): void {
+    self.capSkip3Von := self.codeLen;   // #2945
     if self.lcbsBpfDataOff < 0 { return; }
     if self.lcbsCompatMode != 0 { return; }  // WP-T14
     // Construct sock_fprog on stack (sub rsp already done by cg_genFuncDecl prolog).
@@ -36819,6 +37071,13 @@ pub type Codegen = class {
     self.cg_freeAllTempBufs();
     // WP-6/6b: both static and dynamic ELFs emit two PT_LOADs (RX+RW)
     self.lcbsWxActive := 1;
+    // #2945: ERST HIER, nicht bei cg_genBpfSection. Der Filter entsteht am
+    // ANFANG von Generate, der Benutzercode danach -- dort gemessen war der
+    // Code noch leer, und die Pruefung meldete jedes Recht als ungenutzt, auch
+    // ein nachweislich gebrauchtes (gemessen an einem Programm, das FileReadAll
+    // ruft und ohne `fs.read` mit SIGSYS stirbt). Gezaehlt werden kann erst,
+    // wenn alle Syscalls im Puffer stehen.
+    self.cg_pruefeUngenutzteCaps();
     self.cg_runAudit();            // WP-T13: Security Audit auf stderr
   }
 
