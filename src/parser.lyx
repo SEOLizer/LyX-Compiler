@@ -524,6 +524,14 @@ pub type Parser = class {
   // genau das mit #1917 behoben worden; die Aufzaehlung wurde nicht nachgezogen.
   redundantSeen:  int64;
   flightCritSeen: int64;
+  // #2918: @dal(Stufe) -- die Stufe gehoert an den Knoten, in iVal ist dafuer
+  // kein Platz (nur Bit 15 ist frei, fuenf Stufen brauchen drei Bits; #2191
+  // ist aus demselben Grund eine eigene Knotenart geworden). Darum eine
+  // Tabelle am Parser: je Eintrag [0]=Knotenindex [8]=Stufe 1..5 (A..E).
+  dalTab:      int64;
+  dalCount:    int64;
+  dalCap:      int64;
+  dalPending:  int64;   // Stufe der gerade gelesenen Annotation, 0 = keine
 
   // Recursion depth guard — prevents stack-overflow DoS via deeply nested expressions
   parseDepth: int64;
@@ -971,7 +979,13 @@ pub type Parser = class {
     // #1140: `@flight_crit` schaltet die SSE-Ausnahmen fuer *invalid* und
     // *divide-by-zero* frei (MXCSR) und installiert den SIGFPE-Handler. Damit
     // ist es kein blosser Vermerk mehr.
-    if self._tokTextEq(tokIdx, "dal"c)         != 0 { return 1; }
+    // #2918: `@dal` wird nachgewiesen -- die Stufe steht am Knoten und die
+    // Aufrufkette wird dagegen gehalten: Stufe A und B verlangen einen
+    // durchgaengig eingestuften Pfad, und kein Ziel darf weniger streng
+    // eingestuft sein als sein Aufrufer. Was dabei NICHT geprueft wird, ist die
+    // Richtigkeit der Einstufung selbst -- die kommt aus der
+    // System-Sicherheitsbewertung (ARP4754A/ARP4761), nicht aus dem Code.
+    // Damit ist es kein blosser Vermerk mehr und gehoert nicht in diese Liste.
     if self._tokTextEq(tokIdx, "critical"c)    != 0 { return 1; }
     return 0;
   }
@@ -1033,17 +1047,23 @@ pub type Parser = class {
     // @dal(A|B|C|D) — ebnf.md §4. Eine erfundene Stufe wurde bisher wie jedes
     // andere Argument ueber die Klammerzaehlung verworfen.
     if (self._tokTextEq(tokIdx, "dal"c) != 0) {
+      // #2918: E gehoert dazu. Ohne sie heisst "kein Attribut" zugleich
+      // "nicht eingestuft" und "keine Sicherheitsauswirkung" -- die Skala aus
+      // DO-178C hat fuenf Stufen, und nur eine ausgesprochene Einstufung E ist
+      // rueckverfolgbar.
       var lvOk: int64 := 0;
       if (self.TokKind(tokIdx + 2) == TK_IDENT) {
         if (self._tokTextEq(tokIdx + 2, "A"c) != 0) { lvOk := 1; }
-        if (self._tokTextEq(tokIdx + 2, "B"c) != 0) { lvOk := 1; }
-        if (self._tokTextEq(tokIdx + 2, "C"c) != 0) { lvOk := 1; }
-        if (self._tokTextEq(tokIdx + 2, "D"c) != 0) { lvOk := 1; }
+        if (self._tokTextEq(tokIdx + 2, "B"c) != 0) { lvOk := 2; }
+        if (self._tokTextEq(tokIdx + 2, "C"c) != 0) { lvOk := 3; }
+        if (self._tokTextEq(tokIdx + 2, "D"c) != 0) { lvOk := 4; }
+        if (self._tokTextEq(tokIdx + 2, "E"c) != 0) { lvOk := 5; }
       }
       if (lvOk == 0) {
-        self._err("@dal: Stufe muss A, B, C oder D sein"c);
+        self._err("@dal: Stufe muss A, B, C, D oder E sein"c);
         return;
       }
+      self.dalPending := lvOk;
     }
     if (self._annoUnverified(tokIdx) != 0) {
       PrintStr("warning(line "c);
@@ -1055,6 +1075,37 @@ pub type Parser = class {
       PrintStrLn("  Siehe ebnf.md Abschnitt 20.1 (Attribute ohne Nachweis)."c);
     }
   }
+
+  // #2918: DAL-Stufe eines Knotens vermerken und abfragen. 0 heisst "nicht
+  // eingestuft" und ist ausdruecklich NICHT dasselbe wie E ("keine
+  // Sicherheitsauswirkung") -- die Unterscheidung ist der halbe Zweck der
+  // Einstufung, und eine Regel, die beides gleich behandelt, verschenkt sie.
+  fn _dalMerke(ni: int64, stufe: int64) {
+    if (self.dalCount >= self.dalCap) {
+      var nc: int64 := self.dalCap * 2;
+      if (nc < 64) { nc := 64; }
+      var nb: int64 := alloc(nc * 16);
+      memcpy(nb, self.dalTab, self.dalCount * 16);
+      self.dalTab := nb;
+      self.dalCap := nc;
+    }
+    var base: int64 := self.dalTab + self.dalCount * 16;
+    poke64(base,     ni);
+    poke64(base + 8, stufe);
+    self.dalCount := self.dalCount + 1;
+  }
+
+  pub fn DalStufe(ni: int64): int64 {
+    var i: int64 := 0;
+    while (i < self.dalCount) {
+      var base: int64 := self.dalTab + i * 16;
+      if (peek64(base) == ni) { return peek64(base + 8); }
+      i := i + 1;
+    }
+    return 0;
+  }
+
+  pub fn DalAnzahl(): int64 { return self.dalCount; }
 
   // WP-AND-02 Phase B: map an annotation identifier (after '@') to its flag bit.
   // Unknown annotations return 0 (effectively ignored, preserves WP-BC-54 leniency).
@@ -1274,6 +1325,11 @@ pub type Parser = class {
     self.integritySeen := 0;         // #1917
     self.redundantSeen  := 0;        // #2913
     self.flightCritSeen := 0;        // #2913
+    // #2918: Tabelle der DAL-Einstufungen
+    self.dalCap     := 64;
+    self.dalTab     := alloc(self.dalCap * 16);
+    self.dalCount   := 0;
+    self.dalPending := 0;
 
     self.gtBuf := 0; self.gtN := 0; self.gtCap := 0;   // #2134
     self.grBuf := 0; self.grN := 0; self.grCap := 0;
@@ -6847,6 +6903,14 @@ pub type Parser = class {
           // ParseFuncDecl schon gesetzt hat.
           // #2117: @export (Bit 0) als ANNO_EXPORT_FN (Bit 14) weitergeben.
           self._siv(decl, self.NIVal(decl) | (annoFlags & 0xFFFFFFFFFFFFFFFE) | ((annoFlags & ANNO_EXPORT) * ANNO_EXPORT_FN));
+          // #2918: die DAL-Stufe an DIESEN Knoten binden. Bis 1.3.3C wurde sie
+          // nur auf Gueltigkeit geprueft und dann verworfen -- damit konnte
+          // keine Regel daran haengen, und die Zusage endete an der ersten
+          // Funktionsgrenze.
+          if self.dalPending != 0 {
+            self._dalMerke(decl, self.dalPending);
+            self.dalPending := 0;
+          }
           // #2419: @operation an diese Funktion binden. Fehlt die ID, ist das
           // ein Fehler und keine leere Eintragung: eine Operation ohne
           // stabilen Namen ist nicht aufrufbar.

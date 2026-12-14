@@ -2114,7 +2114,7 @@ pub type CompilerConfig = class {
     if StrCmp(arg, "--version"c) == 0 {
       PrintStr("lyxc"c);
       PrintStr(" "c);
-      PrintStrLn("1.3.3C"c);
+      PrintStrLn("1.3.3D"c);
       PrintStr("Build: "c);
       PrintStrLn("bootstrap"c);
       self.exitCode := 0;
@@ -2136,7 +2136,7 @@ pub type CompilerConfig = class {
       PrintStr("  Name: "c);
       PrintStrLn("lyxc"c);
       PrintStr("  Version: "c);
-      PrintStrLn("1.3.3C"c);
+      PrintStrLn("1.3.3D"c);
       PrintStr("  Build: "c);
       PrintStrLn("bootstrap"c);
       PrintStr("  Target: "c);
@@ -2411,7 +2411,7 @@ pub type CompilerConfig = class {
   }
 
   fn printHelp(): void {
-    PrintStrLn("lyxc 1.3.3C (bootstrap)");
+    PrintStrLn("lyxc 1.3.3D (bootstrap)");
     PrintStrLn("Copyright (c) 2026 Andreas Roene. All rights reserved.");
     PrintStrLn("");
     PrintStrLn("Verwendung: lyxc <datei.lyx> [-o <ausgabe>] [--target=TARGET] [--arch=ARCH]");
@@ -2580,6 +2580,288 @@ pub type CompilerConfig = class {
   // Pipeline Orchestration
   // ---------------------------------------------------------------------------
   
+  // #2918: `@dal(Stufe)` entlang des Aufrufgraphen.
+  //
+  // Bis 1.3.3C war die Stufe ein reiner Vermerk: der Parser prueste nur, dass
+  // sie A..D heisst, und verwarf sie. Damit endete die Zusage an der ersten
+  // Funktionsgrenze -- eine @dal(A)-Funktion durfte beliebig in ungeprueften
+  // Code rufen.
+  //
+  // Das Muster ist nicht erfunden, sondern von `@flight_crit` zweitgenutzt
+  // (src/sema.lyx, #1701): Aufrufgraph abgehen, Unit-Grenzen als solche
+  // benennen, beim Ziel dieselbe Auszeichnung verlangen.
+  //
+  // Was eine solche Regel NICHT kann: die Einstufung herleiten. Der DAL kommt
+  // in DO-178C aus der System-Sicherheitsbewertung (ARP4754A/ARP4761:
+  // Ausfallwirkung -> Stufe), nicht aus dem Code. Geprueft wird deshalb die
+  // VERTRAEGLICHKEIT der Markierungen untereinander, nicht ihre Richtigkeit.
+  //
+  // Stufenzahlen: A=1 (am strengsten) .. E=5. "Mindestens so streng wie X"
+  // heisst damit "Zahl <= Zahl von X".
+  fn _dalStufeVonName(parser: Parser, source: pchar, nm: int64, nl: int64): int64 {
+    var ni: int64 := 0;
+    while (ni < parser.nodeCount) {
+      var b: int64 := parser.nodes + ni * PARSER_NODE_SIZE;
+      if (peek64(b) == NK_FUNC_DECL) {
+        if (peek64(b + NODE_OFF_SLEN) == nl) {
+          var p2: int64 := source as int64 + peek64(b + NODE_OFF_SVAL);
+          var gleich: int64 := 1;
+          var k: int64 := 0;
+          while (k < nl) {
+            if (peek8(p2 + k) != peek8(nm + k)) { gleich := 0; k := nl; }
+            k := k + 1;
+          }
+          if (gleich != 0) {
+            var st: int64 := parser.DalStufe(ni);
+            if (st != 0) { return st; }
+            // Weitersuchen: eine gleichnamige, nicht eingestufte Deklaration
+            // soll eine eingestufte nicht verdecken.
+          }
+        }
+      }
+      ni := ni + 1;
+    }
+    return 0;
+  }
+
+  fn _dalBuchstabe(st: int64): pchar {
+    if (st == 1) { return "A"c; }
+    if (st == 2) { return "B"c; }
+    if (st == 3) { return "C"c; }
+    if (st == 4) { return "D"c; }
+    return "E"c;
+  }
+
+  fn _dalKette(parser: Parser, source: pchar, astRoot: int64): int64 {
+    if (parser.DalAnzahl() == 0) { return 0; }
+
+    var gr: CallGraph := new CallGraph();
+    gr.Init();
+    gr.Build(astRoot, parser.nodes, source, parser.nodeCount);
+
+    var ni: int64 := 0;
+    while (ni < parser.nodeCount) {
+      var nb: int64 := parser.nodes + ni * PARSER_NODE_SIZE;
+      if (peek64(nb) == NK_FUNC_DECL) {
+        var stufe: int64 := parser.DalStufe(ni);
+        if (stufe != 0) {
+          var nm: pchar := (source as int64 + peek64(nb + NODE_OFF_SVAL)) as pchar;
+          var nl: int64 := peek64(nb + NODE_OFF_SLEN);
+          var idx: int64 := gr.FuncIndex(nm, nl);
+          if (idx >= 0) {
+            var ec: int64 := gr.GetEdgeCount();
+            var i:  int64 := 0;
+            while (i < ec) {
+              if (gr.EdgeFrom(i) == idx) {
+                var zi:  int64 := gr.EdgeTo(i);
+                var zp:  int64 := gr.FuncNamePtr(zi);
+                var zl:  int64 := gr.FuncNameLen(zi);
+                if (zp != 0 && zl > 0 && (zl != nl || zi != idx)) {
+                  var zst: int64 := self._dalStufeVonName(parser, source, zp, zl);
+                  if (zst == 0) {
+                    // Ziel ohne Einstufung. Unter A und B ist das ein Fehler:
+                    // dort ist die Rueckverfolgbarkeit des ganzen Pfades der
+                    // Zweck der Einstufung. Unter C..E bleibt es eine Warnung,
+                    // sonst waere jede Stufe gleich streng -- und dann braeuchte
+                    // es keine Stufen.
+                    if (stufe <= 2) {
+                      EPrintStr("error: "c);
+                      sys_write(2, nm as int64, nl);
+                      EPrintStr(": @dal("c);
+                      EPrintStr(self._dalBuchstabe(stufe));
+                      EPrintStrLn(") ruft eine Funktion ohne Einstufung"c);
+                      EPrintStr("  Ziel: "c);
+                      sys_write(2, zp, zl);
+                      EPrintStrLn(""c);
+                      EPrintStrLn("  Auf Stufe A und B muss der ganze Pfad eingestuft sein, sonst ist die"c);
+                      EPrintStrLn("  Zusage an der ersten Funktionsgrenze zu Ende. Ausweg: das Ziel selbst"c);
+                      EPrintStrLn("  auszeichnen -- @dal(E) sagt ausdruecklich \"keine Sicherheitsauswirkung\"."c);
+                      return 1;
+                    }
+                    EPrintStr("warning: "c);
+                    sys_write(2, nm as int64, nl);
+                    EPrintStr(": @dal("c);
+                    EPrintStr(self._dalBuchstabe(stufe));
+                    EPrintStr(") ruft die nicht eingestufte Funktion "c);
+                    sys_write(2, zp, zl);
+                    EPrintStrLn(""c);
+                  } else if (zst > stufe) {
+                    // Das Ziel ist WENIGER streng eingestuft als der Aufrufer.
+                    EPrintStr("error: "c);
+                    sys_write(2, nm as int64, nl);
+                    EPrintStr(": @dal("c);
+                    EPrintStr(self._dalBuchstabe(stufe));
+                    EPrintStr(") ruft @dal("c);
+                    EPrintStr(self._dalBuchstabe(zst));
+                    EPrintStrLn(") -- das Ziel ist weniger streng eingestuft"c);
+                    EPrintStr("  Ziel: "c);
+                    sys_write(2, zp, zl);
+                    EPrintStrLn(""c);
+                    EPrintStrLn("  Eine Funktion erbt die Anforderungen ihrer Aufrufer: was von A aus"c);
+                    EPrintStrLn("  gerufen wird, traegt A. Entweder das Ziel hoeher einstufen oder den"c);
+                    EPrintStrLn("  Aufruf aus dem eingestuften Pfad herausnehmen."c);
+                    return 1;
+                  }
+                }
+              }
+              i := i + 1;
+            }
+          }
+        }
+      }
+      ni := ni + 1;
+    }
+    return 0;
+  }
+
+  // #2919: Summe der Rahmengroessen entlang der laengsten Aufrufkette unter
+  // einer `@stack_limit`-Funktion, verglichen mit der Schranke.
+  //
+  // Warum hier und nicht im Codegen: die Rahmengroesse kennt nur der Codegen,
+  // die Kanten nur der Aufrufgraph. Eine der beiden Seiten muesste die andere
+  // nachbauen; stattdessen fragt diese Stelle beide.
+  //
+  // Der laengste Pfad ist bestimmbar, WEIL die Rekursionspruefung (#1138,
+  // #1509) oben schon gelaufen ist: unter @stack_limit ist der Graph entweder
+  // zyklenfrei oder die Uebersetzung ist bereits abgebrochen. Gerechnet wird
+  // trotzdem mit einem Tiefendeckel, damit ein Zyklus, der dort durchrutscht,
+  // nicht zu einer unbegrenzten Rekursion in dieser Funktion wird (CLAUDE.md:
+  // neuer Code darf den Prozess nicht sprengen).
+  //
+  // GRENZEN, ausdruecklich: ein Ziel, dessen Rahmen hier nicht vorliegt
+  // (Builtin, andere Unit), wird NICHT stillschweigend mit 0 addiert -- das
+  // waere der stille Default, der aus einer Luecke eine falsche Zusage macht.
+  // Es ist ein Fehler mit demselben Ausweg wie bei @flight_crit: das Ziel
+  // selbst auszeichnen, dann steht sein Rahmen fest.
+  fn _slKetteTiefe(gr: CallGraph, cg: Codegen, idx: int64, tiefe: int64, fehlt: int64, pfad: int64): int64 {
+    // Zyklus: steht dieses Ziel schon auf dem aktuellen Pfad, ist die Kette
+    // rekursiv. Das ist unter @stack_limit nicht zwangslaeufig ein Fehler --
+    // #1509 laesst eine Rekursion zu, deren Tiefe ein Zaehler begrenzt. Eine
+    // SUMME ist darueber aber nicht zu bilden: sie haengt an der nachgewiesenen
+    // Tiefe, und die steht hier nicht als Zahl zur Verfuegung. Darum wird der
+    // Fall vermerkt und oben BENANNT, statt ihn mit einer erfundenen Tiefe
+    // hochzurechnen (das ergaebe eine falsche Ablehnung) oder stillschweigend
+    // zu ueberspringen (das waere der stille Default aus CLAUDE.md).
+    var pn: int64 := peek64(pfad);
+    var k:  int64 := 0;
+    while (k < pn) {
+      if (peek64(pfad + 8 + k * 8) == idx) { poke64(fehlt + 16, 1); return 0; }
+      k := k + 1;
+    }
+    if (tiefe > 256) { poke64(fehlt + 16, 1); return 0; }   // Deckel, siehe oben
+    if (pn < 256) { poke64(pfad + 8 + pn * 8, idx); poke64(pfad, pn + 1); }
+    var nmPtr: int64 := gr.FuncNamePtr(idx);
+    var nmLen: int64 := gr.FuncNameLen(idx);
+    if (nmPtr == 0 || nmLen <= 0) { poke64(pfad, pn); return 0; }
+    var eigen: int64 := cg.SlFrameGroesse(nmPtr as pchar, nmLen);
+    if (eigen < 0) {
+      // Nicht uebersetzt: Name merken und mit 0 weiterrechnen -- der Aufrufer
+      // meldet den Fehler, die Zahl wird dann gar nicht verwendet.
+      poke64(fehlt,      nmPtr);
+      poke64(fehlt + 8,  nmLen);
+      poke64(pfad, pn);
+      return 0;
+    }
+    var max: int64 := 0;
+    var ec: int64 := gr.GetEdgeCount();
+    var i: int64 := 0;
+    while (i < ec) {
+      if (gr.EdgeFrom(i) == idx) {
+        var sub: int64 := self._slKetteTiefe(gr, cg, gr.EdgeTo(i), tiefe + 1, fehlt, pfad);
+        if (sub > max) { max := sub; }
+      }
+      i := i + 1;
+    }
+    poke64(pfad, pn);
+    return eigen + max;
+  }
+
+  fn _slKette(parser: Parser, sema: Sema, source: pchar, astRoot: int64, cg: Codegen): int64 {
+    // Nur rechnen, wenn das Attribut ueberhaupt vorkommt.
+    // ACHTUNG, teuer gelernt: bei `extern fn` belegen die SIGNATURANGABEN
+    // dieselben oberen iVal-Bits (siehe den Kommentar bei
+    // ANNO_STACKLIMIT_SHIFT in src/parser.lyx). Wer sie hier mitliest, deutet
+    // eine Signatur als Stapelschranke -- gemessen kamen dabei Werte wie
+    // 65537 und 327680 heraus, und 17 Tests wurden rot, weil jedes
+    // `extern fn` plotzlich eine unerfuellbare Zusage trug. Darum Bit 0
+    // (ANNO_EXPORT heisst an einer freien Funktion "extern", #1254) pruefen.
+    var any: int64 := 0;
+    var ni: int64 := 0;
+    while (ni < parser.nodeCount) {
+      var b: int64 := parser.nodes + ni * PARSER_NODE_SIZE;
+      if (peek64(b) == NK_FUNC_DECL && (peek64(b + NODE_OFF_IVAL) & ANNO_EXPORT) == 0) {
+        if (((peek64(b + NODE_OFF_IVAL) >> ANNO_STACKLIMIT_SHIFT) & ANNO_STACKLIMIT_MAX) > 0) { any := 1; }
+      }
+      ni := ni + 1;
+    }
+    if (any == 0) { return 0; }
+
+    var gr: CallGraph := new CallGraph();
+    gr.Init();
+    gr.Build(astRoot, parser.nodes, source, parser.nodeCount);
+
+    var fehlt: int64 := alloc(24);          // [0]/[8] fehlendes Ziel, [16] rekursiv
+    var pfad:  int64 := alloc(8 + 256 * 8);  // [0] Laenge, dann die Indizes
+    ni := 0;
+    while (ni < parser.nodeCount) {
+      var nb: int64 := parser.nodes + ni * PARSER_NODE_SIZE;
+      if (peek64(nb) == NK_FUNC_DECL && (peek64(nb + NODE_OFF_IVAL) & ANNO_EXPORT) == 0) {
+        var grenze: int64 := (peek64(nb + NODE_OFF_IVAL) >> ANNO_STACKLIMIT_SHIFT) & ANNO_STACKLIMIT_MAX;
+        if (grenze > 0) {
+          var nm:  pchar  := (source as int64 + peek64(nb + NODE_OFF_SVAL)) as pchar;
+          var nl:  int64  := peek64(nb + NODE_OFF_SLEN);
+          var idx: int64  := gr.FuncIndex(nm, nl);
+          if (idx >= 0) {
+            poke64(fehlt, 0);
+            poke64(fehlt + 8, 0);
+            poke64(fehlt + 16, 0);
+            poke64(pfad, 0);
+            var summe: int64 := self._slKetteTiefe(gr, cg, idx, 0, fehlt, pfad);
+            if (peek64(fehlt + 16) != 0) {
+              // Rekursive Kette: der Nachweis bleibt der Tiefenzaehler aus
+              // #1509, der oben schon gepruefte eigene Rahmen gilt weiter.
+              // Gesagt wird es trotzdem -- wer `@stack_limit(N)` schreibt,
+              // soll wissen, welcher Teil der Zusage hier nachgewiesen ist.
+              EPrintStr("warning: "c);
+              sys_write(2, nm as int64, nl);
+              EPrintStrLn(": @stack_limit: die Kettensumme wird nicht gebildet -- die Aufrufkette ist rekursiv"c);
+              EPrintStrLn("  Nachgewiesen bleiben der eigene Rahmen und die Tiefenschranke (#1509);"c);
+              EPrintStrLn("  der Verbrauch der ganzen Kette haengt an der nachgewiesenen Tiefe."c);
+            } else if (peek64(fehlt) != 0) {
+              EPrintStr("error: "c);
+              sys_write(2, nm as int64, nl);
+              EPrintStr(": @stack_limit("c);
+              EPrintInt(grenze);
+              EPrintStrLn(") ist nicht nachweisbar -- der Verbrauch eines gerufenen Ziels liegt nicht vor"c);
+              EPrintStr("  Ziel: "c);
+              sys_write(2, peek64(fehlt), peek64(fehlt + 8));
+              EPrintStrLn(""c);
+              EPrintStrLn("  Es wird kein Rahmen dafuer uebersetzt (Builtin oder andere Unit). Die Summe"c);
+              EPrintStrLn("  waere damit nur eine Untergrenze, und eine Untergrenze ist keine Zusage."c);
+              EPrintStrLn("  Ausweg wie bei @flight_crit: das Ziel selbst mit @stack_limit auszeichnen."c);
+              return 1;
+            }
+            if (summe > grenze) {
+              EPrintStr("error: "c);
+              sys_write(2, nm as int64, nl);
+              EPrintStr(": @stack_limit("c);
+              EPrintInt(grenze);
+              EPrintStr(") verletzt -- die Aufrufkette belegt "c);
+              EPrintInt(summe);
+              EPrintStrLn(" Byte"c);
+              EPrintStrLn("  Gezaehlt wird der laengste Pfad: der eigene Rahmen plus die Rahmen der"c);
+              EPrintStrLn("  gerufenen Funktionen. Arrays liegen NICHT im Rahmen (der Slot haelt nur"c);
+              EPrintStrLn("  den Zeiger), Signal- und Interrupt-Rahmen sind nicht erfasst."c);
+              return 1;
+            }
+          }
+        }
+      }
+      ni := ni + 1;
+    }
+    return 0;
+  }
+
   pub fn Compile(inputFile: pchar, outputFile: pchar): int64 {
     if self._zlPufferAn() { self.zlStart := MonotonicTimeNano(); self.zlCpu0 := lyxc_zlCpuNs(); }   // #2174, #2343
     // WP-T15: --self-test — LCBS-Integrationstest (läuft vor dem normalen Compile-Pfad)
@@ -3209,7 +3491,7 @@ pub type CompilerConfig = class {
       // #2783: den eigenen Stand in die .lyu schreiben. Das Literal wird von
       // tools/next_version.sh mitgepflegt (dessen sed ersetzt JEDES "<ver>"c
       // in dieser Datei), steht also nicht als fuenfte lebende Stelle daneben.
-      lyw.LywErzeuger("1.3.3C"c, StrLen("1.3.3C"c));
+      lyw.LywErzeuger("1.3.3D"c, StrLen("1.3.3D"c));
       lyw.Serialize(inputFile, sema, self._lyuArchFuerZiel());
       var lyuPath: pchar;
       if outputFile != 0 as pchar {
@@ -3252,6 +3534,14 @@ pub type CompilerConfig = class {
         self.exitCode := 1;
         return self.exitCode;
       }
+    }
+
+    // #2918: `@dal` entlang des Aufrufgraphen. Zielunabhaengig und vor dem
+    // Codegen -- die Einstufung ist eine Aussage ueber den Quelltext, nicht
+    // ueber ein Erzeugnis.
+    if self._dalKette(parser, source, astRoot) != 0 {
+      self.exitCode := 1;
+      return self.exitCode;
     }
 
     // #1138: `@stack_limit` zusagt eine SCHRANKE fuer den Stapelverbrauch.
@@ -3542,6 +3832,19 @@ pub type CompilerConfig = class {
       if self.seccompTrap { cg.lcbsSeccompTrap := 1; }  // #1348
       if self.emitObj { cg.objMode := 1; }   // WSP-07: extern "asm" nur im Objektmodus
       cg.Generate(astRoot);
+
+      // #2919: Stapel-KETTENSUMME. Bis hierher sagte @stack_limit(N) nur zu,
+      // dass der EIGENE Rahmen unter N bleibt (Codegen) und dass die Funktion
+      // nicht rekursiv ist (oben, #1138/#1509). Gebraucht wird aber der
+      // Verbrauch des ganzen Aufrufs. Die Rechnung steht erst hier richtig:
+      // der Codegen kennt jetzt jede Rahmengroesse, der Aufrufgraph die
+      // Kanten, und die Zyklusfreiheit ist oben schon erzwungen -- der
+      // laengste Pfad ist damit endlich.
+      if self._slKette(parser, sema, source, astRoot, cg) != 0 {
+        self.exitCode := 1;
+        return self.exitCode;
+      }
+
       // #1370: Die Tabellen stehen jetzt; vorher gab es nichts zu zeigen.
       if self.dumpRelocs {
         self.dumpRelocsFrom(cg.cg_getPatchBuf(), cg.cg_getPatchCount());
@@ -7343,7 +7646,7 @@ pub type CompilerConfig = class {
     j := StrConcat(j, ",\"compiler\":{"c);
     // tools/next_version.sh ersetzt jedes Literal "x.y.zS"c in dieser Datei
     // global; diese Stelle wird also mitgezogen und driftet nicht weg.
-    j := StrConcat(j, self._cpTxt("version"c, "1.3.3C"c));
+    j := StrConcat(j, self._cpTxt("version"c, "1.3.3D"c));
     j := StrConcat(j, ","c);
     j := StrConcat(j, self._cpFehlt("commit"c, "NO_COMMIT_IN_BINARY"c));
     j := StrConcat(j, ","c);
@@ -8424,7 +8727,7 @@ pub fn main(argc: int64, argv: pchar): int64 {
 
   // Print version banner unless suppressed with --quiet
   if not cfg.quiet {
-    PrintStr("lyxc 1.3.3C -- Copyright (c) 2026 Andreas Roene. All rights reserved.\n"c);
+    PrintStr("lyxc 1.3.3D -- Copyright (c) 2026 Andreas Roene. All rights reserved.\n"c);
   }
 
   // WP-BC-50: --unit-info <file> — read .lyu file, print metadata, exit
