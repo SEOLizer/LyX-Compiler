@@ -146,6 +146,7 @@ con CGN_PATTERN_OR:     int64 := 85; // WP-BC-11: or-pattern: p1 | p2
 con CGN_FORMAT_EXPR:    int64 := 86; // WP-BC-13: expr:width[:decimals]
 con CGN_NULL_COAL:      int64 := 87; // WP-BC-14: x ?? fallback
 con CGN_SAFE_CAST:      int64 := 88; // WP-BC-14: x as? T optional cast
+con CGN_SAFE_INDEX:     int64 := 140; // #2821: a?[i] — Element oder null
 con CGN_REGEX_LIT:      int64 := 89; // WP-BC-15: r"pattern" regex literal
 con CGN_DIM_DECL:       int64 := 90; // WP-BC-16: dim declaration (compile-time only)
 con CGN_UTYPE_DECL:     int64 := 91; // WP-BC-16: utype declaration (compile-time only)
@@ -204,6 +205,14 @@ con CGT_BITOR:   int64 := 91;
 con CGT_BITNOT:  int64 := 92;
 con CGT_SHL:     int64 := 93;
 con CGT_SHR:     int64 := 94;
+// T1-Operatoren (#2817, #2820, #2822) -- dieselben Zahlen wie die Tokens im
+// Lexer, denn NK_BINOP traegt das Token im iv-Feld.
+con CGT_POW:      int64 := 192;  // **
+con CGT_ROTL:     int64 := 193;  // <<<
+con CGT_ROTR:     int64 := 194;  // >>>
+con CGT_SATPLUS:  int64 := 195;  // +|
+con CGT_SATMINUS: int64 := 196;  // -|
+con CGT_SATSTAR:  int64 := 197;  // *|
 
 // ELF / load address
 con CG_ELF_BASE:   int64 := 4194304;  // 0x400000
@@ -856,6 +865,20 @@ fn cg_konstOpUnbekannt(uop: int64) {
   EPrintStrLn(") im Anfangswert einer Konstanten (#1799)."c);
   EPrintStrLn("  Behandelt werden - (71), ! (87) und ~ (92). Bis 1.1.10C wurde"c);
   EPrintStrLn("  daraus still 0, und der Fehler zeigte sich erst bei der Benutzung."c);
+  exit(1);
+  }
+
+// T1: Ein BINAERER Operator im Anfangswert einer Konstanten, den
+// cg_evalConExpr nicht kennt. Die Schwester von cg_konstOpUnbekannt (#1799) --
+// dort stand die Meldung seit 1.1.10C, im binaeren Zweig daneben fehlte sie
+// und lieferte still 0. Gemessen traf das jedes `in` und jedes `between` in
+// einem con-Anfangswert: `con C: bool := (200 in {A, B});` war immer false.
+fn cg_konstBinOpUnbekannt(bop: int64) {
+  EPrintStr("error: unbekannter binaerer Operator (Token "c);
+  EPrintInt(bop);
+  EPrintStrLn(") im Anfangswert einer Konstanten."c);
+  EPrintStrLn("  Behandelt werden + - * / % == != < <= > >= && || & | ^ << >>,"c);
+  EPrintStrLn("  seit T1 ausserdem ** <<< >>> +| -| *| (#2817, #2820, #2822)."c);
   exit(1);
   }
 
@@ -4952,6 +4975,24 @@ pub type Codegen = class {
       if (bop == 82) { if (lv <= rv) { return 1; } else { return 0; } }  // TK_LE  <=
       if (bop == 83) { if (lv > rv)  { return 1; } else { return 0; } }  // TK_GT  >
       if (bop == 84) { if (lv >= rv) { return 1; } else { return 0; } }  // TK_GE  >=
+      // T1: dieselbe Quelle wie cg_foldConst (src/parser.lyx) -- die beiden
+      // muessen uebereinstimmen.
+      if (bop == CGT_ROTL)     { return LyxRotL(lv, rv); }      // #2820
+      if (bop == CGT_ROTR)     { return LyxRotR(lv, rv); }      // #2820
+      if (bop == CGT_SATPLUS)  { return LyxSattAdd(lv, rv); }   // #2817
+      if (bop == CGT_SATMINUS) { return LyxSattSub(lv, rv); }   // #2817
+      if (bop == CGT_SATSTAR)  { return LyxSattMul(lv, rv); }   // #2817
+      if (bop == CGT_POW) {                                      // #2822
+        if (rv < 0) {
+          EPrintStrLn("codegen error: `**` mit negativem Exponenten in einem Konstantenausdruck (#2822)"c);
+          exit(1);
+        }
+        return LyxPotenz(lv, rv);
+      }
+      // Kein stiller Default mehr: ein Binaeroperator, der hier nicht steht,
+      // wird gemeldet statt als 0 weitergereicht. Bis hierher kam zum Beispiel
+      // jedes `in` in einem con-Anfangswert -- und lieferte still false.
+      cg_konstBinOpUnbekannt(bop);
       return 0;
     }
     if (k == CGN_CAST) {
@@ -4985,6 +5026,38 @@ pub type Codegen = class {
       free(ez, 8);
       if (okE != 0) { return evWert; }
       return 0;
+    }
+    if (k == CGN_IN_EXPR) {
+      // #2810/#2811: `x in lo..hi` und `x in {a, b, c}` stehen zur
+      // Uebersetzungszeit fest, sobald alle Operanden es tun -- und
+      // `a between lo and hi` IST diese Form (der Parser bildet sie darauf ab).
+      // Bis hierher fiel beides durch den Catch-all und wurde still 0, also
+      // immer `false`: `con C: bool := (200 in {HTTP_OK, HTTP_CREATED});`
+      // meldete nichts und war trotzdem falsch.
+      var cieVal: int64 := self.cg_evalConExpr(self.cg_nc0(node));
+      var cieRhs: int64 := self.cg_nc1(node);
+      if (cieRhs < 0) { return 0; }
+      if (self.cg_nkind(cieRhs) == CGN_RANGE) {
+        var cieLo: int64 := self.cg_evalConExpr(self.cg_nc0(cieRhs));
+        var cieHiNi: int64 := self.cg_nc1(cieRhs);
+        if (cieVal < cieLo) { return 0; }
+        // Offenes Ende (`a..`): nach oben unbeschraenkt.
+        if (cieHiNi < 0) { return 1; }
+        if (cieVal > self.cg_evalConExpr(cieHiNi)) { return 0; }
+        return 1;
+      }
+      if (self.cg_nkind(cieRhs) == CGN_SET_LIT) {
+        // Leere Wertemenge: immer false (MF-06 aus #2811).
+        var cieEl: int64 := self.cg_nc0(cieRhs);
+        while (cieEl >= 0) {
+          if (self.cg_evalConExpr(cieEl) == cieVal) { return 1; }
+          cieEl := self.cg_nnext(cieEl);
+        }
+        return 0;
+      }
+      // Eine Map als rechte Seite steht zur Uebersetzungszeit nicht fest.
+      EPrintStrLn("error: `in` in einem Konstantenausdruck verlangt einen Bereich a..b oder eine Wertemenge {..} (#2811)."c);
+      exit(1);
     }
     if (k == CGN_CALL) {
       // sizeof(Type) in const expression context (BUG-5)
@@ -5147,6 +5220,16 @@ pub type Codegen = class {
       if (bop == CGT_BITOR)  { self.foldBuf := lv | rv; return 1; }
       if (bop == CGT_SHL)    { self.foldBuf := lv << rv; return 1; }
       if (bop == CGT_SHR)    { self.foldBuf := self.cg_sarConst(lv, rv); return 1; }  // #1125
+      // T1: dieselbe Rechnung wie die Emitter, aus EINER Quelle (src/parser.lyx).
+      if (bop == CGT_ROTL)   { self.foldBuf := LyxRotL(lv, rv); return 1; }      // #2820
+      if (bop == CGT_ROTR)   { self.foldBuf := LyxRotR(lv, rv); return 1; }      // #2820
+      if (bop == CGT_SATPLUS)  { self.foldBuf := LyxSattAdd(lv, rv); return 1; } // #2817
+      if (bop == CGT_SATMINUS) { self.foldBuf := LyxSattSub(lv, rv); return 1; } // #2817
+      if (bop == CGT_SATSTAR)  { self.foldBuf := LyxSattMul(lv, rv); return 1; } // #2817
+      // #2822: Der negative Exponent hat kein ganzzahliges Ergebnis. NICHT
+      // falten heisst hier: der Emitter laeuft und bricht zur Laufzeit mit
+      // Meldung ab -- ein gefalteter Ersatzwert waere ein stiller Fehler.
+      if (bop == CGT_POW)    { if (rv < 0) { return 0; } self.foldBuf := LyxPotenz(lv, rv); return 1; }
       return 0;
     }
     return 0;
@@ -8073,7 +8156,31 @@ pub type Codegen = class {
   // unten am Literal selbst entschieden.
   fn cg_isStrKeyMap(ni: int64): int64 {
     if (ni < 0) { return 0; }
-    if (self.cg_nkind(ni) != CGN_IDENT) { return 0; }
+    // #2811: Steht die Sammlung UNMITTELBAR da (`x in {"DE","AT"}`), gibt es
+    // kein Local, an dem das Kennzeichen haengt. Angelegt wurde sie trotzdem
+    // schon ueber _lyxh_map_str (CGN_SET_LIT prueft das je Element), nur die
+    // ABFRAGE lief ueber _lyxh_map_has und verglich damit Zeiger statt
+    // Inhalte: `land in {"DE","AT"}` war fuer land = "DE" falsch, ohne
+    // Meldung. Die Zuordnung "Zeichenkette -> Inhaltsvergleich" muss auf
+    // beiden Seiten dieselbe sein.
+    var sk: int64 := self.cg_nkind(ni);
+    if (sk == CGN_SET_LIT) {
+      var skEl: int64 := self.cg_nc0(ni);
+      while (skEl >= 0) {
+        if (self.cg_nkind(skEl) == CGN_LIT_STR) { return 1; }
+        skEl := self.cg_nnext(skEl);
+      }
+      return 0;
+    }
+    if (sk == CGN_MAP_LIT) {
+      var skEn: int64 := self.cg_nc0(ni);
+      while (skEn >= 0) {
+        if (self.cg_nkind(self.cg_nc0(skEn)) == CGN_LIT_STR) { return 1; }
+        skEn := self.cg_nnext(skEn);
+      }
+      return 0;
+    }
+    if (sk != CGN_IDENT) { return 0; }
     var li: int64 := self.cg_findLocalIdx(self.cg_nsval(ni), self.cg_nslen(ni));
     if (li < 0) {
       // #2150: Modulvariable — dieselbe Reihenfolge wie cg_localIsMap.
@@ -8774,7 +8881,13 @@ pub type Codegen = class {
       self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xB6); self.cg_e8(0xC0);     // movzx rax, al
       return;
     } else {
-      self.cg_zeroRax();
+      // #2817/#2820: Rotation und Saettigung sind auf Gleitkomma nicht
+      // definiert (Lastenheft §2.2), `**` wird vor diesem Zweig behandelt.
+      // Bis hierher kam sonst ein stilles 0.0.
+      EPrintStr("error: codegen: Operator "c);
+      EPrintInt(op);
+      EPrintStrLn(" ist auf Gleitkomma nicht definiert (#2817, #2820)."c);
+      exit(70);
       return;
     }
     // movq rax, xmm0  — result back to GP
@@ -11250,6 +11363,111 @@ pub type Codegen = class {
   // ueber ein cg_genExpr hinweg — ein allgemeiner Ausdruck kann ohnehin eine
   // Funktion rufen, die alle vier ueberschreibt (SysV: vom Aufrufer zu
   // sichern). Dieselbe Ueberlegung, die r11 in #2114 zulaessig gemacht hat.
+  // #2822: `basis ** exponent`. Der Exponent ist immer GANZZAHLIG -- fuer
+  // einen reellen Exponenten gibt es PowF64 in std/math.lyx, und ein Operator,
+  // der dafuer stillschweigend etwas anderes rechnet, waere schlimmer als
+  // keiner. Die Basis darf ganzzahlig oder f64 sein.
+  //
+  // Gerechnet wird mit Quadrieren und Multiplizieren (O(log n)), nicht mit n
+  // Multiplikationen: `2 ** 62` soll keine 62 Runden kosten.
+  //
+  // Negativer Exponent: bei GANZZAHLIGER Basis gibt es kein ganzzahliges
+  // Ergebnis -- das Programm bricht ab (kein stiller Ersatzwert). Bei f64-Basis
+  // ist es der Kehrwert.
+  //
+  // Dieselbe Rechnung steht in ir_lower._potenzAusdruck -- die beiden muessen
+  // uebereinstimmen.
+  fn cg_genPow(lhsNi: int64, rhsNi: int64) {
+    if (self.cg_isF64Expr(rhsNi) != 0) {
+      EPrintStrLn("error: `**` verlangt einen ganzzahligen Exponenten -- fuer einen reellen PowF64 aus std/math nehmen (#2822)."c);
+      exit(70);
+    }
+    var basisF64: int64 := self.cg_isF64Expr(lhsNi);
+    self.cg_lhsRhsNachRbxRax(lhsNi, rhsNi);   // rbx = Basis, rax = Exponent
+
+    if (basisF64 == 0) {
+      // Ganzzahl: rcx sammelt das Ergebnis.
+      // Negativer Exponent -> Abbruch mit Meldung.
+      self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);        // test rax, rax
+      self.cg_e8(0x0F); self.cg_e8(0x89);                          // jns .ok
+      var pwOk: int64 := self.codeLen; self.cg_e32(0);
+      var pwMsg: int64 := self.cg_textNachData("** mit negativem Exponenten auf Ganzzahl (#2822)\n"c);
+      self.cg_emitLeaRdiData(pwMsg);
+      self.cg_emitPanicBody();
+      poke32(self.code + pwOk, self.codeLen - pwOk - 4);
+      self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC1); self.cg_e32(1);   // mov rcx, 1
+      var pwLoop: int64 := self.codeLen;
+      self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);        // test rax, rax
+      self.cg_e8(0x0F); self.cg_e8(0x84);                          // jz .fertig
+      var pwEnd: int64 := self.codeLen; self.cg_e32(0);
+      self.cg_e8(0xA8); self.cg_e8(0x01);                          // test al, 1
+      self.cg_e8(0x0F); self.cg_e8(0x84);                          // jz .gerade
+      var pwEven: int64 := self.codeLen; self.cg_e32(0);
+      self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xAF); self.cg_e8(0xCB); // imul rcx, rbx
+      poke32(self.code + pwEven, self.codeLen - pwEven - 4);
+      self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xAF); self.cg_e8(0xDB); // imul rbx, rbx
+      self.cg_e8(0x48); self.cg_e8(0xD1); self.cg_e8(0xF8);        // sar rax, 1
+      self.cg_e8(0xE9);                                            // jmp .loop
+      var pwBack: int64 := self.codeLen; self.cg_e32(0);
+      poke32(self.code + pwBack, pwLoop - pwBack - 4);
+      poke32(self.code + pwEnd, self.codeLen - pwEnd - 4);
+      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC8);        // mov rax, rcx
+      return;
+    }
+
+    // f64-Basis: xmm0 sammelt (beginnt bei 1.0), xmm1 traegt die Basis.
+    // Negativer Exponent wird ueber den Betrag gerechnet und am Ende gekehrt.
+    self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x6E); self.cg_e8(0xCB); // movq xmm1, rbx
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC1);          // mov rcx, rax (Exponent)
+    self.cg_movRaxImm(4607182418800017408);                         // Bits von 1.0
+    self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x6E); self.cg_e8(0xC0); // movq xmm0, rax
+    // rdx = 1, wenn der Exponent negativ war
+    self.cg_e8(0x48); self.cg_e8(0x31); self.cg_e8(0xD2);          // xor rdx, rdx
+    self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC9);          // test rcx, rcx
+    self.cg_e8(0x0F); self.cg_e8(0x89);                            // jns .positiv
+    var pfPos: int64 := self.codeLen; self.cg_e32(0);
+    self.cg_e8(0x48); self.cg_e8(0xF7); self.cg_e8(0xD9);          // neg rcx
+    self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC2); self.cg_e32(1);  // mov rdx, 1
+    poke32(self.code + pfPos, self.codeLen - pfPos - 4);
+    var pfLoop: int64 := self.codeLen;
+    self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC9);          // test rcx, rcx
+    self.cg_e8(0x0F); self.cg_e8(0x84);                            // jz .fertig
+    var pfEnd: int64 := self.codeLen; self.cg_e32(0);
+    self.cg_e8(0xF6); self.cg_e8(0xC1); self.cg_e8(0x01);          // test cl, 1
+    self.cg_e8(0x0F); self.cg_e8(0x84);                            // jz .gerade
+    var pfEven: int64 := self.codeLen; self.cg_e32(0);
+    self.cg_e8(0xF2); self.cg_e8(0x0F); self.cg_e8(0x59); self.cg_e8(0xC1); // mulsd xmm0, xmm1
+    poke32(self.code + pfEven, self.codeLen - pfEven - 4);
+    self.cg_e8(0xF2); self.cg_e8(0x0F); self.cg_e8(0x59); self.cg_e8(0xC9); // mulsd xmm1, xmm1
+    self.cg_e8(0x48); self.cg_e8(0xD1); self.cg_e8(0xE9);          // shr rcx, 1
+    self.cg_e8(0xE9);                                              // jmp .loop
+    var pfBack: int64 := self.codeLen; self.cg_e32(0);
+    poke32(self.code + pfBack, pfLoop - pfBack - 4);
+    poke32(self.code + pfEnd, self.codeLen - pfEnd - 4);
+    // War der Exponent negativ: 1.0 / Ergebnis
+    self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xD2);          // test rdx, rdx
+    self.cg_e8(0x0F); self.cg_e8(0x84);                            // jz .ohneKehrwert
+    var pfNoInv: int64 := self.codeLen; self.cg_e32(0);
+    self.cg_movRaxImm(4607182418800017408);                         // 1.0
+    self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x6E); self.cg_e8(0xC8); // movq xmm1, rax
+    self.cg_e8(0xF2); self.cg_e8(0x0F); self.cg_e8(0x5E); self.cg_e8(0xC8); // divsd xmm1, xmm0
+    self.cg_e8(0xF2); self.cg_e8(0x0F); self.cg_e8(0x10); self.cg_e8(0xC1); // movsd xmm0, xmm1
+    poke32(self.code + pfNoInv, self.codeLen - pfNoInv - 4);
+    self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x7E); self.cg_e8(0xC0); // movq rax, xmm0
+  }
+
+  // Legt einen NUL-terminierten Text im Datenbereich ab und liefert seinen
+  // Offset -- dieselbe Ablage, die die Panikmeldungen von Hand mit cg_edata
+  // schreiben, nur ohne Bytezaehlerei.
+  fn cg_textNachData(t: pchar): int64 {
+    var off: int64 := self.dataLen;
+    var i: int64 := 0;
+    var n: int64 := StrLen(t);
+    while (i < n) { self.cg_edata(peek8(t as int64 + i)); i += 1; }
+    self.cg_edata(0);
+    return off;
+  }
+
   fn cg_lhsRhsNachRbxRax(lhsNi: int64, rhsNi: int64) {
     if (self.r11Belegt < 5 && self.cg_exprRein(rhsNi, 0, 0) != 0) {
       var h: int64 := self.r11Belegt;
@@ -11513,6 +11731,53 @@ pub type Codegen = class {
     } else if (op == 89) {
       // bitwise xor rax, rbx  (TK_BITXOR = 89, no CGT_BITXOR alias)
       self.cg_e8(0x48); self.cg_e8(0x31); self.cg_e8(0xD8);
+    } else if (op == CGT_ROTL || op == CGT_ROTR) {
+      // #2820: Rotation auf der MASCHINENBREITE (64 Bit). Das ist dieselbe
+      // Festlegung wie bei `<<`/`>>` in diesem Backend -- schmalere Typen
+      // liegen in Lyx ebenfalls in einem 64-Bit-Slot, eine Rotation ueber 8
+      // Bit haette hier also keinen Traeger. In ebnf.md §20.1 steht es so.
+      // Die Weite maskiert die CPU selbst (cl & 63), FA-4 ist damit erfuellt.
+      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC1);  // mov rcx, rax (Weite)
+      self.cg_e8(0x48); self.cg_e8(0xD3);
+      if (op == CGT_ROTL) { self.cg_e8(0xC3); }              // rol rbx, cl (/0)
+      else                { self.cg_e8(0xCB); }              // ror rbx, cl (/1)
+      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xD8);  // mov rax, rbx
+    } else if (op == CGT_SATPLUS || op == CGT_SATMINUS || op == CGT_SATSTAR) {
+      // #2817: Saettigung auf int64. Gerechnet wird ganz normal; traegt das
+      // Ergebnis danach das Ueberlaufflag, wird geklemmt statt umgeschlagen.
+      // Welche Grenze, entscheidet das VORZEICHEN DER EINGABEN, nicht das des
+      // Ergebnisses -- das Ergebnis ist nach dem Umschlag gerade falsch.
+      //   +| und -| : Vorzeichen des linken Operanden
+      //   *|        : gleich (MAX) oder verschieden (MIN)
+      // rbx bleibt dafuer bis zur Auswertung unangetastet.
+      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC1);        // mov rcx, rax (rechts)
+      if (op == CGT_SATPLUS) {
+        self.cg_e8(0x48); self.cg_e8(0x01); self.cg_e8(0xD8);      // add rax, rbx
+      } else if (op == CGT_SATMINUS) {
+        self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xD8);      // mov rax, rbx
+        self.cg_e8(0x48); self.cg_e8(0x29); self.cg_e8(0xC8);      // sub rax, rcx
+      } else {
+        self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xAF); self.cg_e8(0xC3);  // imul rax, rbx
+      }
+      self.cg_e8(0x0F); self.cg_e8(0x81);                          // jno .fertig
+      var satJ: int64 := self.codeLen; self.cg_e32(0);
+      // Ueberlauf: Vorzeichenentscheidung.
+      if (op == CGT_SATSTAR) {
+        self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xD8);      // mov rax, rbx
+        self.cg_e8(0x48); self.cg_e8(0x31); self.cg_e8(0xC8);      // xor rax, rcx (Vorzeichen gleich?)
+      } else {
+        self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xD8);      // mov rax, rbx (links)
+      }
+      self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);        // test rax, rax
+      self.cg_e8(0x0F); self.cg_e8(0x88);                          // js .min
+      var satJ2: int64 := self.codeLen; self.cg_e32(0);
+      self.cg_movRaxImm(9223372036854775807);                      // MAX
+      self.cg_e8(0xE9);                                            // jmp .fertig
+      var satJ3: int64 := self.codeLen; self.cg_e32(0);
+      poke32(self.code + satJ2, self.codeLen - satJ2 - 4);
+      self.cg_movRaxImm(0 - 9223372036854775807 - 1);              // MIN
+      poke32(self.code + satJ3, self.codeLen - satJ3 - 4);
+      poke32(self.code + satJ, self.codeLen - satJ - 4);
     } else if (op == 88) {
       // bitwise nor: `a |~ b` = ~(a | b)  (TK_NOR = 88)
       // Der Lexer kennt |~ und der Parser gibt ihm eine Praezedenz, emittiert
@@ -12664,6 +12929,14 @@ pub type Codegen = class {
   //
   // Der Vergleich ist UNSIGNED (jb): ein negativer Index ist als vorzeichenlose
   // Zahl riesig und faellt damit in denselben Zweig wie ein zu grosser.
+  // #2821: `?[` auf etwas, das keinen pruefbaren Bereich hat.
+  fn cg_safeIndexFehler(was: pchar) {
+    EPrintStr("error: `?[...]` verlangt ein Array mit Laenge und 8 Byte je Element -- hier: "c);
+    EPrintStr(was);
+    EPrintStrLn(" (#2821)."c);
+    exit(70);
+  }
+
   fn cg_emitIndexBoundsCheck(fixedSz: int64, isDyn: int64) {
     // #1124: `@bounds_check(true)` fordert die Pruefung AN und wirkt damit auch
     // ohne --runtime-checks. Umgekehrt schaltet `@bounds_check(false)` sie ab,
@@ -15845,6 +16118,84 @@ pub type Codegen = class {
       self.cg_genExpr(self.cg_nc0(ni));
 
     // WP-BC-14: null coalescing x ?? fallback — if x != null use x, else fallback
+    } else if (k == CGN_SAFE_INDEX) {
+      // #2821: `a?[i]` liefert das Element, wenn der Index im Bereich liegt,
+      // und sonst `null` -- also 0, denn so ist null in diesem Backend
+      // dargestellt (CGN_LIT_NULL, siehe #1619). Damit laesst sich der Fall
+      // mit `??` auffangen: `var v: int64 := a?[i] ?? -1;`
+      //
+      // Der Bereich wird IMMER geprueft, unabhaengig von --runtime-checks und
+      // @bounds_check: die Pruefung ist hier die Bedeutung des Operators, nicht
+      // eine zusaetzliche Absicherung.
+      //
+      // Gilt nur fuer Arrays mit {cap,len}-Kopf oder fester Groesse und mit
+      // 8 Byte je Element. Alles andere (pchar, roher Zeiger, `parallel
+      // Array<f32>`, Array mit Struct-Elementen) wird GEMELDET -- eine stille
+      // Rechnung mit der falschen Schrittweite waere genau der Fehler, den
+      // dieser Operator verhindern soll.
+      var siBase: int64 := self.cg_nc0(ni);
+      var siFest: int64 := 0;
+      var siDyn: int64 := 0;
+      if (self.cg_nkind(siBase) == CGN_IDENT) {
+        var sinm: pchar := self.cg_nsval(siBase);
+        var sinl: int64 := self.cg_nslen(siBase);
+        var siLi: int64 := self.cg_findLocalIdx(sinm, sinl);
+        if (siLi >= 0) {
+          if (peek8(self.localIsSimd + siLi) != 0) { self.cg_safeIndexFehler("parallel Array"c); }
+          var siArt: int64 := peek8(self.localIsArray + siLi) as int64;
+          if (siArt == 2) { siFest := peek64(self.localArraySize + siLi * 8); }
+          else if (siArt != 0) { siDyn := 1; }
+          var sitb: int64 := self.localTypes + siLi * CG_LOCTYPE_SZ;
+          var sitp: pchar := peek64(sitb) as pchar;
+          var sitn: int64 := peek64(sitb + CG_LOCTYPE_OFF_LEN);
+          if (sitn == 5 && self.cg_seq(sitp, sitn, "pchar", 5)) { self.cg_safeIndexFehler("pchar"c); }
+          if (sitp != 0 as pchar && sitn > 0 && siArt != 0) {
+            if (self.cg_findClass(sitp, sitn) >= 0) { self.cg_safeIndexFehler("Array mit Struct-Elementen"c); }
+          }
+        } else {
+          var siGi: int64 := self.cg_findGlobalIdx(sinm, sinl);
+          if (siGi >= 0) {
+            if (peek8(self.globalIsPchar + siGi) != 0) { self.cg_safeIndexFehler("pchar"c); }
+            var siGArt: int64 := peek8(self.globalIsArray + siGi) as int64;
+            if (siGArt == 2) { siFest := peek64(self.globalArraySize + siGi * 8); }
+            else if (siGArt != 0) { siDyn := 1; }
+          }
+        }
+      }
+      if (siFest <= 0 && siDyn == 0) {
+        // Ohne Laenge gibt es keinen Bereich, den man pruefen koennte.
+        self.cg_safeIndexFehler("Ausdruck ohne {cap,len}-Kopf"c);
+      }
+      // Der Index wird fuer die Pruefung UND im Zugriff ausgewertet. Ein
+      // Seiteneffekt liefe damit zweimal -- deshalb nur ein reiner Ausdruck.
+      if (self.cg_exprRein(self.cg_nc1(ni), 0, 0) == 0) {
+        self.cg_safeIndexFehler("Index mit Seiteneffekt (erst in eine Variable legen)"c);
+      }
+      self.cg_genExpr(self.cg_nc1(ni));                        // rax = Index
+      self.cg_pushRax();
+      self.cg_genExpr(siBase);                                  // rax = Array
+      self.cg_popRbx();                                         // rbx = Index
+      if (siFest > 0) {
+        self.cg_e8(0x48); self.cg_e8(0x81); self.cg_e8(0xFB); self.cg_e32(siFest);  // cmp rbx, imm32
+      } else {
+        self.cg_e8(0x48); self.cg_e8(0x3B); self.cg_e8(0x58); self.cg_e8(0x08);     // cmp rbx, [rax+8]
+      }
+      // Unsigned: ein negativer Index ist als vorzeichenlose Zahl riesig und
+      // faellt in denselben Zweig wie ein zu grosser (wie #1124 es haelt).
+      self.cg_e8(0x0F); self.cg_e8(0x82);                       // jb .imBereich
+      var siIn: int64 := self.codeLen; self.cg_e32(0);
+      self.cg_e8(0x48); self.cg_e8(0x31); self.cg_e8(0xC0);     // xor rax, rax -> null
+      self.cg_e8(0xE9);                                         // jmp .ende
+      var siEnd: int64 := self.codeLen; self.cg_e32(0);
+      poke32(self.code + siIn, self.codeLen - siIn - 4);
+      // Im Bereich: der GEWOEHNLICHE Zugriff aus c2 (Parser) -- damit gilt
+      // hier jede Elementbreite und jede Sonderform, die CGN_INDEX kennt.
+      // Index und Array werden dabei EIN ZWEITES MAL ausgewertet; zulaessig
+      // ist `?[` deshalb nur auf einem Namen (siBase ist CGN_IDENT, sonst
+      // meldet cg_safeIndexFehler oben) und der Index ist ein reiner Ausdruck.
+      self.cg_genExpr(self.cg_nc2(ni));
+      poke32(self.code + siEnd, self.codeLen - siEnd - 4);
+
     } else if (k == CGN_NULL_COAL) {
       self.cg_genExpr(self.cg_nc0(ni));          // rax = lhs
       self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);   // test rax, rax
@@ -16004,6 +16355,9 @@ pub type Codegen = class {
       // WP-10g: Constant Folding — both sides constant → single immediate
       if (self.cg_tryFold(ni) != 0) {
         self.cg_movRaxImm(self.foldBuf);
+
+      } else if (op == CGT_POW) {
+        self.cg_genPow(lhsNi, rhsNi);          // #2822
 
       } else if (op == CGT_AND) {
         // Kurzschluss: ist die linke Seite falsch, wird die rechte GAR NICHT
@@ -27952,6 +28306,23 @@ pub type Codegen = class {
     var name: pchar := self.cg_nsval(ni);
     var nlen: int64 := self.cg_nslen(ni);
     var dir:  int64 := self.cg_nival(ni);  // 0=to, 1=downto
+    // #2832: `step K`. K ist ein Konstantenausdruck (siehe Parser), damit die
+    // Schranke von @wcet rechenbar bleibt. Ohne Angabe ist die Schrittweite 1.
+    // Dieselbe Pruefung steht in lowerRangeFor (ir_lower) -- die beiden
+    // muessen uebereinstimmen.
+    var schrittW: int64 := 1;
+    var schrittNi: int64 := self.cg_nc3(ni);
+    if (schrittNi >= 0) {
+      if (self.cg_isConstExpr(schrittNi) == 0) {
+        EPrintStrLn("error: `step` verlangt einen Konstantenausdruck (#2832)."c);
+        exit(70);
+      }
+      schrittW := self.cg_evalConExpr(schrittNi);
+      if (schrittW <= 0) {
+        EPrintStrLn("error: `step` muss groesser als 0 sein -- die Richtung sagt `to`/`downto` (#2832)."c);
+        exit(70);
+      }
+    }
     var off:  int64 := self.cg_addLocal(name, nlen);
     // Init: v = start
     self.cg_genExpr(self.cg_nc0(ni));
@@ -28003,10 +28374,16 @@ pub type Codegen = class {
       // contPos: continue lands here, before step
       self.cg_patchList(self.curContHead, self.codeLen);
       allBreakHead := self.cg_mergeBreakList(allBreakHead, self.curBreakHead);
-      // Step: v++ or v--
+      // Step: v += K bzw. v -= K (#2832; ohne `step` ist K = 1)
       self.cg_loadRax(off);
-      if (dir == 0) { self.cg_e8(0x48); self.cg_e8(0xFF); self.cg_e8(0xC0); }  // inc rax
-      else          { self.cg_e8(0x48); self.cg_e8(0xFF); self.cg_e8(0xC8); }  // dec rax
+      if (schrittW == 1) {
+        if (dir == 0) { self.cg_e8(0x48); self.cg_e8(0xFF); self.cg_e8(0xC0); }  // inc rax
+        else          { self.cg_e8(0x48); self.cg_e8(0xFF); self.cg_e8(0xC8); }  // dec rax
+      } else {
+        self.cg_e8(0x48); self.cg_e8(0x81);
+        if (dir == 0) { self.cg_e8(0xC0); } else { self.cg_e8(0xE8); }           // add/sub rax, imm32
+        self.cg_e32(schrittW);
+      }
       self.cg_storeRax(off);
       copy += 1;
     }

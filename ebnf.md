@@ -1,6 +1,6 @@
-# Lyx 1.3.3A — Canonical EBNF Grammar
+# Lyx 1.3.3B — Canonical EBNF Grammar
 
-> Stand 2026-12-14, gegen lyxc 1.3.3A geprueft. Die Keyword-Liste in
+> Stand 2026-12-14, gegen lyxc 1.3.3B geprueft. Die Keyword-Liste in
 > Abschnitt 2.1 wurde Wort fuer Wort gegen den Compiler verifiziert; die
 > Typgrammatik in Abschnitt 7 ist um Funktions- und Methodenzeiger ergaenzt,
 > und die match-Produktion in Abschnitt 12 entspricht jetzt dem Parser.
@@ -109,6 +109,16 @@ The token "|>" SHALL be recognized before "|".
 
 The token "|~" SHALL be recognized before "|".
 
+The token "?[" SHALL be recognized before "?".            (#2821)
+
+The token "**" SHALL be recognized before "*".            (#2822)
+The token "*|" SHALL be recognized before "*".            (#2817)
+The token "+|" SHALL be recognized before "+".            (#2817)
+The token "-|" SHALL be recognized before "-".            (#2817)
+
+The token "<<<" SHALL be recognized before "<<".          (#2820)
+The token ">>>" SHALL be recognized before ">>".          (#2820)
+
 The token "..." SHALL be recognized before "..".
 The token ".." SHALL be recognized before ".".
 
@@ -127,7 +137,7 @@ Examples:
 
 ## 2.1 Reserved Keywords
 
-Diese 67 Woerter sind reserviert und koennen nicht als Bezeichner
+Diese 69 Woerter sind reserviert und koennen nicht als Bezeichner
 verwendet werden. Die Liste ist gegen den Compiler geprueft: jedes Wort wurde
 als Parametername eingesetzt und muss einen Fehler ausloesen
 (`tests/ebnf_schluesselwoerter_2950_2952_test.sh` fuehrt die Messung bei jedem
@@ -135,13 +145,14 @@ Lauf aus, in beide Richtungen).
 
 ```text
 abstract and array as assert
-break case catch class co
-con continue default dim dispose
-do downto else enum extends
-extern false finally fn for
-if implements import in interface
-is let Map match
-new not null or override
+between break case catch class
+co con continue default dim
+dispose do downto else enum
+extends extern false finally fn
+for if implements import in
+interface is let Map match
+new not null or overlaps
+override
 panic parallel pool private protected
 pub public repeat return RingBuffer
 self Set signal static struct
@@ -170,6 +181,16 @@ aus. `where` und `value` sind jetzt gewoehnliche Bezeichner (gemessen:
 Verfeinerungstypen bauen will, findet in #2952 die sieben gemessenen Positionen
 und die Nachweisbedingung.
 
+`between` (#2810) und `overlaps` (#2812) kamen mit T1 dazu und sind HARTE
+Schluesselwoerter: beide stehen an einer Infixstelle, an der ein Bezeichner
+sonst der linke Operand eines Aufrufs oder ein Typname sein koennte. Geprueft
+wurde vorher, dass kein Wort im Baum als Bezeichner vorkommt (`grep` ueber
+`src/**` und `std/**`: nur eine Fehlermeldung ueber ueberlappende Felder
+enthaelt das Wort, kein Name). `step` (#2832) wurde dagegen bewusst WEICH
+gehalten -- es ist im Baum ein gutes Dutzend Mal ein gewoehnlicher Name
+(`std/nn.lyx`, `std/grid.lyx`, `std/complex.lyx`), ein hartes Schluesselwort
+haette die alle gebrochen.
+
 Die Zahl in der Einleitung lautete bis dahin 70 und stimmte auch vorher nicht
 mit der Liste (68 Woerter) ueberein; sie wird jetzt mitgemessen.
 
@@ -187,6 +208,7 @@ nicht benutzbar.
 | `defer` | in Anweisungsposition, gefolgt von etwas, das eine Anweisung beginnen kann | `ParseStmt` |
 | `limit` | unmittelbar hinter der Bedingung eines `while` und gefolgt von `(` | `_isSoftKw(… "limit") && TokKind(cur+1) == TK_LPAREN` |
 | `range` | hinter `in` in einem `for`, sowie in `dim`/`utype` vor `LO..HI` | `Check(TK_IN) && _isSoftKw(cur+1, "range")` |
+| `step` | unmittelbar hinter der oberen Grenze einer Zaehlschleife und vor `do`/`{` (#2832) | `_parseSchrittweite`, `_isSoftKw(cur, "step")` |
 | `wraps` | wie `range`, in `dim`/`utype` vor `LO..HI`; setzt zusaetzlich Umlauf | `_isSoftKw(… "wraps")` |
 | `form` | als **erstes** Token einer Top-Level-Deklaration | `parseDecl`, `k == TK_IDENT && _tokTextEq(… "form")` |
 | `widget` | als erstes Token eines Elements im Rumpf von `form` oder `layout` | `_parseLfdForm` / `_parseLfdLayout` |
@@ -1033,17 +1055,31 @@ ForStmt             = ForRangeStmt
 
 ForRangeStmt        = "for"
                       Ident
-                      ( ":=" Expr ( "to" | "downto" ) Expr
-                      | "in" Expr ".." Expr
+                      ( ":=" Expr ( "to" | "downto" ) Expr [ ForSchritt ]
+                      | "in" Expr ".." Expr [ ForSchritt ]
+                      | "in" Expr "downto" Expr [ ForSchritt ]
                       | "in" "range" "(" Expr [ "," Expr ] ")" )
                       [ "do" ]
                       Block ;
 
-(* Drei Schreibweisen, zwei Bedeutungen der oberen Grenze:
-   `:= a to b` und `in a..b` laufen EINSCHLIESSLICH bis b, `in range(a, b)`
-   AUSSCHLIESSLICH bis b (`range(n)` beginnt bei 0). `in a..b` gab es bis
-   1.0.13S nicht -- der Parser wies es ab, obwohl `in` und `..` als Ausdruck
-   beide existieren (#1129). Rueckwaerts laeuft nur `downto`. *)
+ForSchritt          = "step" ConstExpr ;
+
+(* Vier Schreibweisen, zwei Bedeutungen der oberen Grenze:
+   `:= a to b`, `in a..b` und `in a downto b` laufen EINSCHLIESSLICH bis b,
+   `in range(a, b)` AUSSCHLIESSLICH bis b (`range(n)` beginnt bei 0). `in a..b`
+   gab es bis 1.0.13S nicht -- der Parser wies es ab, obwohl `in` und `..` als
+   Ausdruck beide existieren (#1129).
+
+   #2832: Rueckwaerts laeuft `downto`, und zwar jetzt in BEIDEN Schreibweisen
+   -- `for i in 10 downto 1` ist dieselbe Schleife wie `for i := 10 downto 1`.
+   Die Richtung steht am Schluesselwort, nicht am Vorzeichen der Schrittweite.
+
+   `step K` gibt die Schrittweite an. K ist ein KONSTANTENausdruck: die
+   Schrittweite geht in die Schranke von @wcet ein, und eine zur Laufzeit
+   veraenderliche haette dort keine. K muss groesser als 0 sein -- eine Null
+   wird GEMELDET und nicht auf 1 verbessert, denn sie waere eine Schleife ohne
+   Ende. `step` ist ein weiches Schluesselwort (§2.2): ueberall sonst bleibt es
+   ein gewoehnlicher Bezeichner, und im Baum ist es das rund ein Dutzend Mal. *)
 
 ForCStyleStmt       = "for"
                       Ident
@@ -1421,16 +1457,55 @@ EqualityExpr        = RelationalExpr
                       { ( "==" | "!=" ) RelationalExpr } ;
 
 RelationalExpr      = ShiftExpr
-                      { ( "<" | "<=" | ">" | ">=" | "in" ) ShiftExpr } ;
+                      { ( "<" | "<=" | ">" | ">=" | "in" ) ShiftExpr
+                      | "between" ShiftExpr "and" ShiftExpr
+                      | "overlaps" ShiftExpr } ;
+
+(* "between" (#2810) prueft einen Bereich mit EINSCHLIESSENDEN Grenzen und ist
+   damit derselbe Test wie `x in lo..hi`: der Parser bildet ihn genau darauf ab
+   (NK_IN_EXPR ueber NK_RANGE). Daraus folgt beides, was das Lastenheft
+   verlangt -- die einmalige Auswertung des linken Operanden und die Geltung in
+   ConstExpr -- ohne eine zweite Umsetzung in den Backends. Verneint wird mit
+   `!(a between lo and hi)`; ein `not between` gibt es nicht.
+
+   "overlaps" (#2812) verlangt auf BEIDEN Seiten einen Bereich `a..b` mit
+   oberer Grenze und ist wahr, wenn sich die beiden einschliessenden Bereiche
+   beruehren: `a <= d && c <= b`. Auch das bildet der Parser auf vorhandene
+   Knoten ab; jeder der vier Operanden steht dabei genau einmal im Baum. *)
 
 ShiftExpr           = AdditiveExpr
-                      { ( "<<" | ">>" ) AdditiveExpr } ;
+                      { ( "<<" | ">>" | "<<<" | ">>>" ) AdditiveExpr } ;
+
+(* "<<<" und ">>>" (#2820) rotieren zyklisch: herausgeschobene Bits kommen am
+   anderen Ende wieder herein. Gerechnet wird auf 64 BIT -- der Maschinenbreite
+   dieses Compilers --, und die Weite wird modulo 64 genommen. Schmalere Typen
+   (i8..i32, u8..u32) liegen in Lyx ebenfalls in einem 64-Bit-Slot; eine
+   Rotation ueber 8 Bit haette dort keinen Traeger, und `<<`/`>>` halten es
+   genauso. Gleitkomma und Zeiger sind nicht zulaessig. *)
 
 AdditiveExpr        = MultiplicativeExpr
-                      { ( "+" | "-" ) MultiplicativeExpr } ;
+                      { ( "+" | "-" | "+|" | "-|" ) MultiplicativeExpr } ;
 
-MultiplicativeExpr  = UnaryExpr
-                      { ( "*" | "/" | "%" ) UnaryExpr } ;
+MultiplicativeExpr  = PowerExpr
+                      { ( "*" | "/" | "%" | "*|" ) PowerExpr } ;
+
+(* "+|", "-|" und "*|" (#2817) SAETTIGEN statt umzuschlagen: statt eines
+   Ueberlaufs ergibt sich die naechste Grenze des Typs (int64: MIN bzw. MAX).
+   Welche Grenze, entscheidet das Vorzeichen der EINGABEN -- das des
+   umgeschlagenen Ergebnisses ist gerade das falsche. *)
+
+PowerExpr           = UnaryExpr [ "**" PowerExpr ] ;
+
+(* "**" (#2822) ist RECHTSassoziativ: `2 ** 3 ** 2` ist `2 ** (3 ** 2)` = 512.
+   Es bindet staerker als `*`, `/` und `%` und SCHWAECHER als die unaeren
+   Operatoren: `-2 ** 2` ist `(-2) ** 2` = 4.
+
+   Der Exponent ist IMMER ganzzahlig; fuer einen reellen Exponenten gibt es
+   PowF64 in std/math.lyx. Die Basis darf ganzzahlig oder f64 sein.
+   `0 ** 0` ist 1. Ein NEGATIVER Exponent hat auf einer ganzzahligen Basis
+   kein ganzzahliges Ergebnis -- das Programm bricht mit Meldung ab, statt
+   einen Ersatzwert zu liefern; bei einer f64-Basis ist er der Kehrwert.
+   Gerechnet wird mit Quadrieren und Multiplizieren, also in O(log n). *)
 
 UnaryExpr           = ( "+" | "-" | "!" | "not" | "~" | "@" ) UnaryExpr
                     | CastExpr ;
@@ -1475,6 +1550,7 @@ CastExpr            = PostfixExpr [ ( "as" | "as" "?" | "is" ) Type ] ;
 PostfixExpr         = PrimaryExpr { PostfixSuffix } ;
 
 PostfixSuffix       = IndexSuffix
+                    | SafeIndexSuffix
                     | FieldSuffix
                     | SafeFieldSuffix ;
 
@@ -1489,6 +1565,20 @@ CallExpr            = Ident "(" [ ArgList ] ")" ;
 GenericCallExpr     = Ident "<" TypeArgList ">" "(" [ ArgList ] ")" ;
 
 IndexSuffix         = "[" Expr "]" ;
+
+SafeIndexSuffix     = "?[" Expr "]" ;
+
+(* `a?[i]` (#2821) liefert das Element, wenn der Index im Bereich liegt, und
+   sonst `null` -- aufzufangen mit `??`: `var v: int64 := a?[i] ?? -1;`.
+   Geprueft wird IMMER, unabhaengig von --runtime-checks und @bounds_check:
+   die Pruefung ist hier die Bedeutung des Operators und keine zusaetzliche
+   Absicherung. Ein negativer Index gilt als ausserhalb.
+
+   Die Basis muss eine LAENGE haben -- ein Array mit {cap,len}-Kopf oder fester
+   Groesse. Ein pchar, ein roher Zeiger und ein `parallel Array<T>` werden
+   GEMELDET, nicht stillschweigend anders gerechnet. Der Index muss ohne
+   Seiteneffekt sein: er wird fuer die Pruefung und fuer den Zugriff
+   ausgewertet. *)
 
 FieldSuffix         = "." Ident ;
 
@@ -1752,16 +1842,30 @@ ConstEqualityExpr         = ConstRelationalExpr
                             { ( "==" | "!=" ) ConstRelationalExpr } ;
 
 ConstRelationalExpr       = ConstShiftExpr
-                            { ( "<" | "<=" | ">" | ">=" | "in" ) ConstShiftExpr } ;
+                            { ( "<" | "<=" | ">" | ">=" | "in" ) ConstShiftExpr
+                            | "between" ConstShiftExpr "and" ConstShiftExpr
+                            | "overlaps" ConstShiftExpr } ;
 
 ConstShiftExpr            = ConstAdditiveExpr
-                            { ( "<<" | ">>" ) ConstAdditiveExpr } ;
+                            { ( "<<" | ">>" | "<<<" | ">>>" ) ConstAdditiveExpr } ;
 
 ConstAdditiveExpr         = ConstMultiplicativeExpr
-                            { ( "+" | "-" ) ConstMultiplicativeExpr } ;
+                            { ( "+" | "-" | "+|" | "-|" ) ConstMultiplicativeExpr } ;
 
-ConstMultiplicativeExpr   = ConstUnaryExpr
-                            { ( "*" | "/" | "%" ) ConstUnaryExpr } ;
+ConstMultiplicativeExpr   = ConstPowerExpr
+                            { ( "*" | "/" | "%" | "*|" ) ConstPowerExpr } ;
+
+ConstPowerExpr            = ConstUnaryExpr [ "**" ConstPowerExpr ] ;
+
+(* `in`, `between` und `overlaps` gelten in ConstExpr ueber einem Bereich und
+   ueber einer Wertemenge mit konstanten Elementen (#2810 MF-07, #2811 KF-01):
+   `con OK: bool := (200 in {HTTP_OK, HTTP_CREATED});` rechnet zur
+   Uebersetzungszeit. Bis T1 fiel beides durch den Catch-all der
+   Konstantenfaltung und wurde still 0, also IMMER false. Die Rechnung steht
+   jetzt an einer Stelle (LyxRotL/LyxRotR/LyxSatt*/LyxPotenz in
+   src/parser.lyx) und wird von allen vier Faltungen gelesen -- cg_foldConst,
+   cg_evalConExpr, sema._evalConstExpr und ir_lower._constWert. Ein `**` mit
+   negativem Exponenten wird in ConstExpr GEMELDET. *)
 
 ConstUnaryExpr            = ( "+" | "-" | "!" | "~" ) ConstUnaryExpr
                           | ConstCastExpr ;
@@ -1825,13 +1929,20 @@ Whether a construct is compile-time evaluable is a semantic decision.
 |     6 | `^`                                                        | Left          |
 |     7 | `&`                                                        | Left          |
 |     8 | `==`, `!=`                                                 | Left          |
-|     9 | `<`, `<=`, `>`, `>=`, `in`                                 | Left          |
-|    10 | `<<`, `>>`                                                 | Left          |
-|    11 | `+`, `-`                                                   | Left          |
-|    12 | `*`, `/`, `%`                                              | Left          |
-|    13 | unary `+`, unary `-`, `!`, `not`, `~`                      | Right         |
-|    14 | `as`, `is`                                                 | Left          |
-|    15 | call, generic call, index, field access, safe field access | Left          |
+|     9 | `<`, `<=`, `>`, `>=`, `in`, `between … and …`, `overlaps`  | Left          |
+|    10 | `<<`, `>>`, `<<<`, `>>>`                                   | Left          |
+|    11 | `+`, `-`, `+\|`, `-\|`                                     | Left          |
+|    12 | `*`, `/`, `%`, `*\|`                                        | Left          |
+|    13 | `**`                                                       | Right         |
+|    14 | unary `+`, unary `-`, `!`, `not`, `~`                      | Right         |
+|    15 | `as`, `is`                                                 | Left          |
+|    16 | call, generic call, index, safe index, field access, safe field access | Left |
+
+`**` steht zwischen `*` und den unaeren Operatoren: `2 * 3 ** 2` ist `2 * 9`,
+`-2 ** 2` dagegen `(-2) ** 2` = 4. Die zweite Festlegung ist die, die der
+Parser ohnehin trifft (die unaeren Operatoren werden vor dem Infix-Durchlauf
+gelesen); sie steht hier, weil sie sich von Sprachen mit `-2 ** 2 == -4`
+unterscheidet.
 
 ---
 
@@ -1893,6 +2004,10 @@ Einzelbefunde sind dort verlinkt.
 |---|---|---|
 | Bindendes Muster | 14 | `case x =>` (jeden Wert annehmen und an den Namen binden) ist **nicht umgesetzt und auch nicht vorgesehen**. Ein blanker Bezeichner ist ein VERWEIS auf eine Konstante, ein Enum-Mitglied oder eine lokale Variable; beide Lesarten zugleich gehen nicht, und auf der Verweis-Lesart beruhen die Enum-Muster. Wer jeden Wert annehmen will, schreibt `case _`. (#1024) |
 | `Set<T>` | 7 | Als Wort reserviert, von der Semantikpruefung nicht aufgeloest (`unknown type in var decl`). |
+| `in {…}` mit pchar / in ConstExpr | 15, 17 | **Erledigt** mit T1 (#2811): Ein Mengenliteral mit Zeichenketten wurde beim ANLEGEN ueber den Inhalt gehasht, bei der ABFRAGE aber ueber die Adresse verglichen -- `land in {"DE","AT"}` war fuer `land = "DE"` falsch, ohne Meldung. Und in einem `con`-Anfangswert fiel `in` durch den Catch-all der Konstantenfaltung und wurde still 0, also immer `false`. Beides ist jetzt auf x86 UND auf dem IR-Weg gemessen; der binaere Catch-all meldet seitdem, statt 0 zu liefern. |
+| `**` mit reellem Exponenten | 15 | `2.0 ** 0.5` gibt es NICHT: der Exponent von `**` ist immer ganzzahlig (#2822). Fuer einen reellen Exponenten steht `PowF64` in std/math.lyx. Die Grenze ist gemeldet, nicht still: ein f64-Exponent bricht die Uebersetzung ab. |
+| `?[…]` auf pchar oder `parallel Array` | 15 | `a?[i]` (#2821) verlangt eine Basis mit Laenge -- Array mit `{cap,len}`-Kopf oder feste Groesse. Auf einem pchar, einem rohen Zeiger oder einem `parallel Array<T>` wird es GEMELDET: dort gibt es keinen Bereich, den der Operator pruefen koennte. Ebenso ein Index mit Seiteneffekt, der fuer Pruefung und Zugriff zweimal liefe. |
+| Rotation auf schmalen Typen | 15 | `<<<` und `>>>` (#2820) rotieren auf 64 Bit, auch wenn der Operand als `uint8` deklariert ist -- schmalere Typen liegen in Lyx in einem 64-Bit-Slot, und `<<`/`>>` halten es genauso. Eine Rotation in der DEKLARIERTEN Breite gibt es nicht. |
 | `Map<K,V>` | 14 | Benutzbar seit 1.0.15A (#1152/#1205): Literal, `m[k]` lesen und schreiben, `k in m`, `len(m)`, Deklaration ohne Initialisierung. Schluessel nur ganzzahlig — ein `pchar`-Schluessel wuerde ueber die Adresse verglichen und wird abgewiesen (#1291). Ein fehlender Schluessel liefert 0. `delete m[k]` und `for k, v in m` gibt es nicht. |
 | `new T[n]` (Heap-Array) | 15 | **Erledigt** -- die Produktion ist nachgezogen: `NewExpr` fuehrt seit 1.0.16G beide Formen. Die Zeile stand hier, solange der Parser mehr konnte als die Grammatik nannte (nachgemessen mit 1.1.6E: `new uint8[n]` und `new int64[4]` belegen Speicher, auch mit zur Laufzeit bestimmter Groesse). Sie bleibt als Standvermerk stehen; eine Abweichung ist es nicht mehr. |
 | `&x` (Adress-Operator) | 15 | Gibt es nicht. Ein Ausgabeparameter wird als Zelle uebergeben (`alloc(8)`, danach `peek64`). (#1061) |
@@ -1997,7 +2112,8 @@ The constant-expression grammar mirrors runtime expression precedence.
 
 The nullable type suffix is limited to one "?".
 
-The lexer disambiguates ".", "..", "...", "?", "??", "?.", "|", "|>", and "|~".
+The lexer disambiguates ".", "..", "...", "?", "??", "?.", "?[", "|", "|>", "|~",
+"*", "**", "*|", "+", "+|", "-", "-|", "<<", "<<<", ">>", and ">>>".
 
 The IfStmt grammar requires a Block for the then-branch, avoiding the classic dangling-else ambiguity.
 
@@ -2008,6 +2124,22 @@ ArgList entries may be positional Expr or named Ident ":" Expr (WP-MEM-05).
 NamedArg disambiguation: Ident ":" is a NamedArg only when the next token is ":" (not ":=").
 
 Chained PostfixSuffix enables struct-array element field access: arr[i].field (WP-POKE-09).
+
+The relational level carries "between … and …" and "overlaps" (#2810, #2812);
+both are mapped onto existing nodes by the parser, so no backend defines them
+twice.
+
+The shift level carries the rotations "<<<" and ">>>" (#2820), the additive and
+multiplicative levels the saturating "+|", "-|" and "*|" (#2817).
+
+"**" (#2822) forms its own right-associative level between multiplication and
+the unary operators; the exponent is always an integer.
+
+PostfixSuffix carries the safe index "?[" Expr "]" (#2821), which yields null
+outside the bounds.
+
+ForStmt carries a direction ("to" | "downto") and an optional "step" with a
+CONSTANT stride, in both the ":=" form and the "in" form (#2832).
 ```
 
 End of canonical grammar.

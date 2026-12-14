@@ -29,8 +29,9 @@ PASS=0; FAIL=0
 ok() { echo "PASS $1"; PASS=$((PASS+1)); }
 no() { echo "FAIL $1"; FAIL=$((FAIL+1)); }
 
-# Die 67 reservierten Woerter aus ebnf.md 2.1.
-RESERVIERT="abstract and array as assert break case catch class co con continue
+# Die 69 reservierten Woerter aus ebnf.md 2.1.
+# T1: `between` (#2810) und `overlaps` (#2812) kamen dazu.
+RESERVIERT="abstract and array as assert between overlaps break case catch class co con continue
 default dim dispose do downto else enum extends extern false finally fn for if
 implements import in interface is let Map match new not null or override panic
 parallel pool private protected pub public repeat return RingBuffer self Set
@@ -38,6 +39,9 @@ signal static struct super switch throw to true try type unit until utype var
 virtual while"
 # Weiche Woerter aus ebnf.md 2.2 plus die Sonderfaelle char/where/value und die
 # zehn Woerter, die die alte Liste faelschlich fuehrte.
+# `step` steht seit #2832 in dieser Gruppe: es ist an EINER Stelle Syntax
+# (hinter der oberen Grenze einer Zaehlschleife) und bleibt ueberall sonst
+# Bezeichner -- im Baum ist es das rund ein Dutzend Mal.
 WEICH="asm defer limit range wraps form widget layout char where value end exit
 from key loop next of start step then"
 
@@ -69,8 +73,8 @@ fn main(): int64 { return f(1); }"; then
     rfehler=$((rfehler+1))
   fi
 done
-if [ "$rzahl" -eq 67 ]; then ok "#2951 ebnf.md 2.1 fuehrt 67 Woerter (die Zahl in der Einleitung stimmt)"
-else no "#2951 die Liste in diesem Test hat $rzahl Woerter, 2.1 nennt 67"; fi
+if [ "$rzahl" -eq 69 ]; then ok "#2951 ebnf.md 2.1 fuehrt 67 Woerter (die Zahl in der Einleitung stimmt)"
+else no "#2951 die Liste in diesem Test hat $rzahl Woerter, 2.1 nennt 69"; fi
 if [ "$rfehler" -eq 0 ]; then ok "#2951 alle 67 Woerter aus 2.1 werden als Parametername abgewiesen"
 else no "#2951 $rfehler Wort/Woerter aus 2.1 sind doch Bezeichner"; fi
 
@@ -78,8 +82,8 @@ else no "#2951 $rfehler Wort/Woerter aus 2.1 sind doch Bezeichner"; fi
 DOC="$(awk '/^## 2.1 Reserved Keywords/,/^Zwei Sonderfaelle/' "$ROOT/ebnf.md" \
        | sed -n '/^```text/,/^```/p' | grep -v '^```' | tr ' ' '\n' | grep -v '^$' | sort)"
 DOCZAHL="$(printf '%s\n' "$DOC" | wc -l)"
-if [ "$DOCZAHL" -eq 67 ]; then ok "#2951 der Textblock in 2.1 enthaelt 67 Woerter"
-else no "#2951 der Textblock in 2.1 enthaelt $DOCZAHL Woerter, die Einleitung nennt 67"; fi
+if [ "$DOCZAHL" -eq 69 ]; then ok "#2951 der Textblock in 2.1 enthaelt 69 Woerter"
+else no "#2951 der Textblock in 2.1 enthaelt $DOCZAHL Woerter, die Einleitung nennt 69"; fi
 if [ "$(printf '%s\n' "$DOC" | tr '\n' ' ')" = "$(printf '%s\n' $RESERVIERT | sort | tr '\n' ' ')" ]; then
   ok "#2951 der Textblock in 2.1 und die gemessene Liste sind wortgleich"
 else
@@ -296,11 +300,20 @@ grep -q '_lexMatchKw(src, start, len, "char")' "$ROOT/src/lexer.lyx" \
   || no "#2951 'char' steht nicht mehr in der Lexertabelle: 2.2 nachziehen"
 # Die zehn Woerter ohne jede Rolle.
 OHNE=0
-for w in end from key loop next of start step then value; do
+# `step` ist mit #2832 aus dieser Gruppe heraus: es hat jetzt eine Stelle
+# (_parseSchrittweite) und steht deshalb in der Tabelle von 2.2.
+for w in end from key loop next of start then value; do
   grep -rq "\"$w\"c" "$ROOT/src" --include=*.lyx && { echo "   '$w' kommt im Quellbaum vor"; OHNE=$((OHNE+1)); }
 done
-if [ "$OHNE" -eq 0 ]; then ok "#2951 die zehn Woerter der alten Liste haben im Quellbaum keine Stelle"
-else no "#2951 $OHNE der zehn Woerter kommen doch vor -- 2.2 nachziehen"; fi
+if [ "$OHNE" -eq 0 ]; then ok "#2951 die neun verbliebenen Woerter der alten Liste haben im Quellbaum keine Stelle"
+else no "#2951 $OHNE der neun Woerter kommen doch vor -- 2.2 nachziehen"; fi
+# Gegenprobe zu #2832: `step` HAT jetzt eine Stelle, und zwar genau eine.
+grep -q 'fn _parseSchrittweite' "$ROOT/src/parser.lyx" \
+  && ok "#2832 'step' hat eine benannte Stelle im Parser (_parseSchrittweite)" \
+  || no "#2832 'step' steht in 2.2, hat aber keine Stelle im Parser"
+grep -q '| `step` |' "$ROOT/ebnf.md" \
+  && ok "#2832 'step' steht in der Tabelle der weichen Woerter (2.2)" \
+  || no "#2832 'step' fehlt in der Tabelle der weichen Woerter"
 
 echo
 echo "--- $PASS PASS, $FAIL FAIL"

@@ -81,6 +81,16 @@ pub con NK_ASM:        int64 := 130; // WSP-05: asm { "mnemonic" ... } inline-as
 // Nummer (Kontexte getrennt: asm-Block gegen Pattern). Dieselbe Rechnung wie
 // bei NK_EXTERN_DATA -- die beiden muessen uebereinstimmen.
 pub con NK_ASM_OPERAND: int64 := 139;
+// T1-Operatoren (#2817, #2820, #2821, #2822). between (#2810) und overlaps
+// (#2812) brauchen KEINE eigene Knotenart: der Parser bildet sie auf
+// vorhandene Knoten ab (NK_IN_EXPR + NK_RANGE bzw. zwei Vergleiche), damit
+// jedes Ziel sie ohne neue Emitterstelle bekommt.
+// `**`, `<<<`, `>>>`, `+|`, `-|` und `*|` bekommen ABSICHTLICH keine eigene
+// Knotenart: sie sind NK_BINOP mit dem neuen Operator-Token im iv-Feld. Damit
+// erreichen sie jede vorhandene Aufzaehlung ueber NK_BINOP (Typherleitung,
+// Konstantenpruefung, utype-Algebra, Vektorerkennung) ohne eine zweite Liste,
+// die man nachziehen muesste.
+pub con NK_SAFE_INDEX:   int64 := 140;  // a?[i]         (#2821)
 
 // WP-14: Generic type nodes
 pub con NK_TYPE_PARAM:    int64 := 62;  // type parameter: <T>
@@ -1827,14 +1837,22 @@ pub type Parser = class {
     if (op == TK_AND)                  { return 8; }
     if (op == TK_EQ2 || op == TK_NEQ) { return 10; }
     if (op == TK_LT  || op == TK_LE  || op == TK_GT ||
-        op == TK_GE  || op == TK_IN)  { return 12; }
+        op == TK_GE  || op == TK_IN  || op == TK_BETWEEN ||
+        op == TK_OVERLAPS)            { return 12; }
     if (op == TK_RANGE)                { return 14; }
     if (op == TK_BITOR)                { return 16; }
     if (op == TK_BITXOR)               { return 18; }
     if (op == TK_BITAND)               { return 20; }
-    if (op == TK_SHL || op == TK_SHR) { return 22; }
-    if (op == TK_PLUS || op == TK_MINUS)                        { return 24; }
-    if (op == TK_STAR || op == TK_SLASH || op == TK_PERCENT)    { return 26; }
+    if (op == TK_SHL || op == TK_SHR ||
+        op == TK_ROTL || op == TK_ROTR) { return 22; }        // #2820: wie << >>
+    if (op == TK_PLUS || op == TK_MINUS ||
+        op == TK_SATPLUS || op == TK_SATMINUS)                  { return 24; }  // #2817
+    if (op == TK_STAR || op == TK_SLASH || op == TK_PERCENT ||
+        op == TK_SATSTAR)                                       { return 26; }  // #2817
+    // #2822: `**` bindet staerker als * / %, aber schwaecher als die unaeren
+    // Operatoren -- `-2 ** 2` ist `(-2) ** 2` = 4, weil ParseUnary vorher
+    // laeuft. Rechtsassoziativ (siehe ParseExprPrec: Rekursion mit bp-1).
+    if (op == TK_POW)                                           { return 28; }
     return 0;
   }
 
@@ -1866,6 +1884,59 @@ pub type Parser = class {
         var rhs: int64 := self.ParseExprPrec(bp);
         var n: int64 := self._alloc(NK_IN_EXPR, ti);
         self._sc0(n, lhs); self._sc1(n, rhs); lhs := n;
+
+      } else if (op == TK_BETWEEN) {
+        // #2810: `a between lo and hi` ist derselbe Test wie `a in lo..hi`
+        // (Grenzen EINSCHLIESSLICH, MF-03) -- und genau diese Form gibt es
+        // seit #1129 in codegen_x86 UND in ir_lower. Deshalb entsteht hier
+        // kein neuer Knoten: der Parser baut NK_IN_EXPR ueber NK_RANGE. Damit
+        // gilt die einmalige Auswertung des linken Operanden (MF-04) ohne
+        // weiteres Zutun, denn der Bereichszweig wertet `a` genau einmal aus.
+        var bLo: int64 := self.ParseExprPrec(bp);
+        if (self.Check(TK_AND) == 0) {
+          self._err("between erwartet `and` zwischen den Grenzen: a between lo and hi (#2810)"c);
+          lhs := bLo;
+        } else {
+          self.Advance();   // 'and'
+          var bHi: int64 := self.ParseExprPrec(bp);
+          var br: int64 := self._alloc(NK_RANGE, ti);
+          self._sc0(br, bLo); self._sc1(br, bHi);
+          var bn: int64 := self._alloc(NK_IN_EXPR, ti);
+          self._sc0(bn, lhs); self._sc1(bn, br); lhs := bn;
+        }
+
+      } else if (op == TK_OVERLAPS) {
+        // #2812: `(a..b) overlaps (c..d)` ist wahr, wenn sich die beiden
+        // EINSCHLIESSENDEN Bereiche beruehren: a <= d UND c <= b. Jeder der
+        // vier Operanden steht dabei GENAU EINMAL im Baum -- deshalb reicht
+        // die Abbildung auf zwei Vergleiche und ein `&&`, ohne Zwischenwert.
+        var oRhs: int64 := self.ParseExprPrec(bp);
+        if (lhs < 0 || self.NKind(lhs) != NK_RANGE || oRhs < 0 || self.NKind(oRhs) != NK_RANGE) {
+          self._err("overlaps erwartet auf beiden Seiten einen Bereich a..b (#2812)"c);
+          lhs := oRhs;
+        } else if (self.NChild1(lhs) < 0 || self.NChild1(oRhs) < 0) {
+          self._err("overlaps braucht beidseitig eine obere Grenze -- a..b statt a.. (#2812)"c);
+          lhs := oRhs;
+        } else {
+          var cmp1: int64 := self._alloc(NK_BINOP, ti);
+          self._siv(cmp1, TK_LE);
+          self._sc0(cmp1, self.NChild0(lhs)); self._sc1(cmp1, self.NChild1(oRhs));
+          var cmp2: int64 := self._alloc(NK_BINOP, ti);
+          self._siv(cmp2, TK_LE);
+          self._sc0(cmp2, self.NChild0(oRhs)); self._sc1(cmp2, self.NChild1(lhs));
+          var conj: int64 := self._alloc(NK_BINOP, ti);
+          self._siv(conj, TK_AND);
+          self._sc0(conj, cmp1); self._sc1(conj, cmp2);
+          lhs := conj;
+        }
+
+      } else if (op == TK_POW) {
+        // #2822: rechtsassoziativ -- 2 ** 3 ** 2 ist 2 ** (3 ** 2). Deshalb
+        // die Rekursion mit bp-1 (dieselbe Mechanik wie bei `??`).
+        var pRhs: int64 := self.ParseExprPrec(bp - 1);
+        var pn: int64 := self._alloc(NK_BINOP, ti);
+        self._siv(pn, op);
+        self._sc0(pn, lhs); self._sc1(pn, pRhs); lhs := pn;
 
       } else if (op == TK_RANGE) {
         // #2150: `a..` ohne obere Grenze — das offene Ende fuer `x in a..`
@@ -2020,6 +2091,26 @@ pub type Parser = class {
         self._ssv(sfn, self._tokOff(sfTok), self._tokLen(sfTok));
         self._siv(sfn, 1);
         base := sfn;
+      } else if (self.Check(TK_SAFEIDX) != 0) {
+        // #2821: `a?[i]` liefert das Element als T?, also null statt eines
+        // Zugriffs ausserhalb der Grenzen. Der Lexer liefert `?[` als EIN
+        // Token (Longest match), damit `a ? [1] : [2]` nicht kollidiert --
+        // einen solchen Bedingungsoperator gibt es in Lyx ohnehin nicht.
+        var sti2: int64 := self.cur;
+        self.Advance();
+        var sidx: int64 := self.ParseExpr();
+        self.Expect(TK_RBRACK);
+        var sin: int64 := self._alloc(NK_SAFE_INDEX, sti2);
+        self._sc0(sin, base); self._sc1(sin, sidx);
+        // c2 traegt den GEWOEHNLICHEN Zugriff auf dieselben Kinder. Beide
+        // Backends erzeugen fuer den Fall "Index im Bereich" einfach diesen
+        // Knoten und bekommen damit jede vorhandene Unterscheidung
+        // (Elementbreite, Struct-Elemente, Zeilen eines [N][M]T, Map) ohne
+        // eine zweite Umsetzung des Elementzugriffs geschenkt.
+        var sinIdx: int64 := self._alloc(NK_INDEX, sti2);
+        self._sc0(sinIdx, base); self._sc1(sinIdx, sidx);
+        self._sc2(sin, sinIdx);
+        base := sin;
       } else if (self.Check(TK_LBRACK) != 0) {
         var ti: int64 := self.cur;
         self.Advance();
@@ -2949,25 +3040,44 @@ pub type Parser = class {
     // AUSSCHLIESSLICH — deshalb nicht dasselbe).
     if (self.Check(TK_IN) != 0) {
       self.Advance();  // 'in'
+      // #2832: `for i in a downto b` -- dieselbe Schleife wie
+      // `for i := a downto b`, nur in der `in`-Schreibweise. Erkannt wird es
+      // daran, dass nach dem ersten Ausdruck `downto` steht statt `..`:
+      // `downto` ist ein Schluesselwort ohne Infix-Bindungsstaerke, ParseExpr
+      // kehrt davor zurueck.
       var rangeNi: int64 := self.ParseExpr();
-      if (rangeNi < 0 || self.NKind(rangeNi) != NK_RANGE) {
-        self._err("for ... in erwartet einen Bereich a..b oder range(...)"c);
-        return rangeNi;
+      var inDir: int64 := 0;
+      var inLo: int64 := 0 - 1;
+      var inHi: int64 := 0 - 1;
+      if (self.Check(TK_DOWNTO) != 0) {
+        self.Advance();
+        inDir := 1;
+        inLo := rangeNi;
+        inHi := self.ParseExpr();
+      } else {
+        if (rangeNi < 0 || self.NKind(rangeNi) != NK_RANGE) {
+          self._err("for ... in erwartet einen Bereich a..b, `a downto b` oder range(...)"c);
+          return rangeNi;
+        }
+        // #2150: Den offenen Bereich `a..` gibt es nur fuer `in` — im Schleifenkopf
+        // haette er kein Ende, und NK_FOR saehe c1 = -1.
+        if (self.NChild1(rangeNi) < 0) {
+          self._err("for ... in a.. hat keine obere Grenze -- a..b schreiben (#2150)"c);
+          return rangeNi;
+        }
+        inLo := self.NChild0(rangeNi);
+        inHi := self.NChild1(rangeNi);
       }
-      // #2150: Den offenen Bereich `a..` gibt es nur fuer `in` — im Schleifenkopf
-      // haette er kein Ende, und NK_FOR saehe c1 = -1.
-      if (self.NChild1(rangeNi) < 0) {
-        self._err("for ... in a.. hat keine obere Grenze -- a..b schreiben (#2150)"c);
-        return rangeNi;
-      }
+      var inStep: int64 := self._parseSchrittweite();
       self.Match(TK_DO);
       var inBody: int64 := self.ParseBlock();
       var fn2: int64 := self._alloc(NK_FOR, ti);
       self._ssv(fn2, self._tokOff(varTok), self._tokLen(varTok));
-      self._sc0(fn2, self.NChild0(rangeNi));
-      self._siv(fn2, 0);                       // aufwaerts, wie `to`
-      self._sc1(fn2, self.NChild1(rangeNi));
+      self._sc0(fn2, inLo);
+      self._siv(fn2, inDir);
+      self._sc1(fn2, inHi);
       self._sc2(fn2, inBody);
+      self._sc3(fn2, inStep);
       return fn2;
     }
 
@@ -2993,7 +3103,7 @@ pub type Parser = class {
       return n;
     }
 
-    // Range-based: for i := start to/downto end [do] { }
+    // Range-based: for i := start to/downto end [step K] [do] { }
     var n: int64 := self._alloc(NK_FOR, ti);
     self._ssv(n, self._tokOff(varTok), self._tokLen(varTok));
     self._sc0(n, initExpr);
@@ -3001,9 +3111,28 @@ pub type Parser = class {
     if (self.Match(TK_DOWNTO) != 0) { dir := 1; } else { self.Expect(TK_TO); }
     self._siv(n, dir);
     self._sc1(n, self.ParseExpr());
+    self._sc3(n, self._parseSchrittweite());   // #2832
     self.Match(TK_DO);
     self._sc2(n, self.ParseBlock());
     return n;
+  }
+
+  // #2832: `step K` hinter dem Bereich einer Zaehlschleife. `step` ist ein
+  // WEICHES Schluesselwort (ebnf.md §2.2) -- im Baum und in der stdlib ist
+  // `step` an rund einem Dutzend Stellen ein gewoehnlicher Bezeichner
+  // (std/nn.lyx, std/grid.lyx, std/complex.lyx), ein hartes Schluesselwort
+  // haette die alle gebrochen. Erkannt wird es nur HIER, unmittelbar hinter
+  // der oberen Grenze und vor `do`/`{`.
+  //
+  // K ist ABSICHTLICH ein Konstantenausdruck: die Schrittweite geht in die
+  // Schranke von @wcet ein, und eine zur Laufzeit veraenderliche Schrittweite
+  // haette dort keine. Eine Null wuerde die Schleife nie beenden -- sie wird
+  // gemeldet, nicht auf 1 verbessert.
+  fn _parseSchrittweite(): int64 {
+    if (self._isSoftKw(self.cur, "step"c) == 0) { return 0 - 1; }
+    self.Advance();
+    var sNi: int64 := self.ParseExpr();
+    return sNi;
   }
 
   fn _parseSwitch(): int64 {
@@ -6919,6 +7048,7 @@ pub type Parser = class {
     if (k == NK_MAP_LIT)        { return "MAP_LIT"; }
     if (k == NK_SET_LIT)        { return "SET_LIT"; }
     if (k == NK_IN_EXPR)        { return "IN_EXPR"; }
+    if (k == NK_SAFE_INDEX)     { return "SAFE_INDEX"; }
     if (k == NK_MAP_ENTRY)      { return "MAP_ENTRY"; }
     if (k == NK_FOR)         { return "FOR"; }
     if (k == NK_FOR_C)       { return "FOR_C"; }
@@ -6958,3 +7088,90 @@ pub type Parser = class {
     return "?";
   }
 };
+
+// ----------------------------------------------------------------------
+// T1 (#2817, #2820, #2822): die Rechnung der neuen Operatoren fuer
+// KONSTANTE Operanden -- EINE Stelle, vier Leser.
+//
+// Gelesen wird sie von cg_foldConst und cg_evalConExpr (codegen_x86),
+// von _evalConstExpr (sema) und von der Faltung in ir_lower. Vier eigene
+// Abschriften waeren vier Aufzaehlungen derselben Sache; genau daraus sind
+// in diesem Baum mehrfach stille Abweichungen entstanden (#1799, #1803).
+// Die Emitter muessen dasselbe rechnen wie diese Funktionen -- ein
+// Unterschied zwischen gefaltetem und gerechnetem Ergebnis waere ein Fehler
+// ohne Meldung.
+// ----------------------------------------------------------------------
+
+// Logischer Rechtsshift. `>>` ist in Lyx ARITHMETISCH (Vorzeichen wird
+// nachgezogen), fuer die Rotation wird aber aufgefuellt mit Nullen gebraucht.
+pub fn LyxLsr(v: int64, k: int64): int64 {
+  if (k <= 0)  { return v; }
+  if (k >= 64) { return 0; }
+  var m: int64 := (1 << (64 - k)) - 1;
+  return (v >> k) & m;
+}
+
+// #2820: Rotation auf 64 Bit, Weite modulo 64 (wie die CPU sie maskiert).
+pub fn LyxRotL(v: int64, nRoh: int64): int64 {
+  var n: int64 := nRoh & 63;
+  if (n == 0) { return v; }
+  return (v << n) | LyxLsr(v, 64 - n);
+}
+
+pub fn LyxRotR(v: int64, nRoh: int64): int64 {
+  var n: int64 := nRoh & 63;
+  if (n == 0) { return v; }
+  return LyxLsr(v, n) | (v << (64 - n));
+}
+
+// #2822: Potenz mit Quadrieren und Multiplizieren. NUR fuer e >= 0 --
+// der negative Exponent hat auf Ganzzahlen kein Ergebnis und wird von den
+// Aufrufern gemeldet, nicht hier stillschweigend zu 0 gemacht.
+pub fn LyxPotenz(b: int64, e: int64): int64 {
+  var r: int64 := 1;
+  var bb: int64 := b;
+  var ee: int64 := e;
+  while (ee > 0) {
+    if ((ee & 1) != 0) { r := r * bb; }
+    bb := bb * bb;
+    ee := LyxLsr(ee, 1);
+  }
+  return r;
+}
+
+// #2817: Saettigung auf int64. Geklemmt wird nach dem Vorzeichen der
+// EINGABEN -- das Vorzeichen des umgeschlagenen Ergebnisses ist gerade das
+// falsche. Geprueft wird vor der Rechnung, nicht danach.
+pub fn LyxSattAdd(a: int64, b: int64): int64 {
+  var max: int64 := 9223372036854775807;
+  var min: int64 := 0 - 9223372036854775807 - 1;
+  if (b > 0) { if (a > max - b) { return max; } }
+  if (b < 0) { if (a < min - b) { return min; } }
+  return a + b;
+}
+
+pub fn LyxSattSub(a: int64, b: int64): int64 {
+  var max: int64 := 9223372036854775807;
+  var min: int64 := 0 - 9223372036854775807 - 1;
+  if (b < 0) { if (a > max + b) { return max; } }
+  if (b > 0) { if (a < min + b) { return min; } }
+  return a - b;
+}
+
+pub fn LyxSattMul(a: int64, b: int64): int64 {
+  var max: int64 := 9223372036854775807;
+  var min: int64 := 0 - 9223372036854775807 - 1;
+  if (a == 0) { return 0; }
+  if (b == 0) { return 0; }
+  // `min / -1` hat kein Ergebnis und wuerde die Pruefung unten selbst zum
+  // Absturz bringen -- deshalb vorher.
+  if (b == 0 - 1) { if (a == min) { return max; } return 0 - a; }
+  if (a == 0 - 1) { if (b == min) { return max; } return 0 - b; }
+  var p: int64 := a * b;
+  if (p / b != a) {
+    if (a < 0) { if (b < 0) { return max; } return min; }
+    if (b < 0) { return min; }
+    return max;
+  }
+  return p;
+}
