@@ -34,7 +34,9 @@ if ! openssl s_client -help 2>&1 | grep -q tls1_2; then
 fi
 echo "openssl: $OSSLV"
 
-TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"; pkill -f "s_server -accept 189" 2>/dev/null' EXIT
+TMP="$(mktemp -d)"; # #3205: nur eigene Kinder beenden. Ein Portmuster ("alle Server auf 189xx")
+# erschlug auch den Server von tls13_kette_gegenprobe im Lauf daneben.
+trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/certs"
 cat > "$TMP/certs/tlsca.pem" <<'PEMEOF'
 -----BEGIN CERTIFICATE-----

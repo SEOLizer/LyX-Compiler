@@ -63,6 +63,7 @@ LYX
     --compile-unit k.lyx -o nur/k.lyu ) > "$T/bk.log" 2>&1
 ( cd "$T" && ulimit -v 4000000; timeout 300 "$LYXC" --std-path="$ROOT" --target=arm64 \
     --compile-unit leer.lyx -o leer.lyu ) > "$T/bl.log" 2>&1
+rcLeer=$?
 if [ ! -s "$T/nur/k.lyu" ]; then
   bad "die .lyu entsteht nicht: $(grep -i error "$T/bk.log" | head -1)"
   echo "--- $PASS PASS, $FAIL FAIL"; exit 1
@@ -77,14 +78,21 @@ else
 fi
 
 # ── 2) Auch eine Unit ohne pub-Deklarationen traegt ihn
-if [ -s "$T/leer.lyu" ]; then
-  if "$LYXC" --unit-info "$T/leer.lyu" 2>&1 | grep -q "Erzeuger: lyxc $VER"; then
+#
+# #3196: beide Erfolgssignale werden gelesen. Vorher las sich jedes Scheitern
+# der Anzeige -- leere Ausgabe, abgebrochener Prozess -- als "Vermerk fehlt".
+if [ "$rcLeer" -ne 0 ] || [ ! -s "$T/leer.lyu" ]; then
+  bad "die .lyu der leeren Unit entsteht nicht (rc=$rcLeer): $(grep -i error "$T/bl.log" | head -1)"
+else
+  ausLeer="$( "$LYXC" --unit-info "$T/leer.lyu" 2>&1 )"
+  rcInfo=$?
+  if [ "$rcInfo" -ne 0 ] || [ -z "$ausLeer" ]; then
+    bad "Anzeige lieferte nichts (--unit-info rc=$rcInfo): '$(printf '%s' "$ausLeer" | head -1)'"
+  elif printf '%s' "$ausLeer" | grep -q "Erzeuger: lyxc $VER"; then
     ok "auch eine Unit ohne pub-Deklarationen traegt den Vermerk"
   else
     bad "Unit ohne pub-Deklarationen traegt keinen Vermerk"
   fi
-else
-  bad "die .lyu der leeren Unit entsteht nicht: $(grep -i error "$T/bl.log" | head -1)"
 fi
 
 # ── 3) Gegenprobe: Art auf einen UNBEKANNTEN Wert drehen

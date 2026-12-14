@@ -115,6 +115,11 @@ $(UNIT_DEPS): tools/unit_deps.sh $(UNITS_SRC) $(DATA_SRC)
 
 .PHONY: build bootstrap singularity lint test test-messung test-external test-lyxos test-lyx-integration test-known-red snapshot snapshot-update clean package precompile-units install-bin install-data lic_build_flags keygen deb dist dist-win64 dist-linux zip-win64 zip-win-arm64 zip-windows
 
+# #3101: ein nacktes `make` baut den Compiler. Ohne diese Zeile war die erste
+# Regel im Makefile das Ziel — build/unit_deps.mk —, und `make` endete im
+# frischen Checkout mit rc=0, ohne dass ein ./lyxc entstand.
+.DEFAULT_GOAL := build
+
 # ── Compiler bauen ────────────────────────────────────────────────────────────
 
 # Build-Flag-Datei schreiben (immer vor der Kompilierung)
