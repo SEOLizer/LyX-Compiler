@@ -322,9 +322,17 @@ ZEOF
   sed -i "s|ZPFAD|$TMP/zstd.sqfs|" "$TMP/zs.lyx"
   if ( cd "$ROOT" && timeout 180 "$LYXC" --std-path="$ROOT" "$TMP/zs.lyx" -o "$TMP/zs" ) >/dev/null 2>&1; then
     ZAUS="$( ulimit -v 2097152; timeout 60 "$TMP/zs" 2>&1 )"
+    # Bei einem Fehlschlag wird die GEMESSENE Ausgabe mitgeschrieben. Am
+    # 2026-12-14 ist diese Pruefung in einem vollen Lauf einmal rot gewesen
+    # ("Kennung nicht erkannt"), waehrend die drei folgenden gruen blieben --
+    # also wurde gemountet, nur stand in comp= etwas anderes als 6. WELCHE Zahl,
+    # liess sich hinterher nicht mehr sagen: das Protokoll hielt nur PASS/FAIL
+    # fest. Ein abgeschnittenes Abbild ist es nicht, das meldet mount=0
+    # (nachgestellt). Ohne die Zahl ist der Fall nicht zu entscheiden, siehe
+    # #3165.
     printf '%s' "$ZAUS" | grep -q '^comp=6' \
       && ok "zstd-Abbild: die Kennung wird als 6 gelesen" \
-      || nok "zstd-Abbild: Kennung nicht erkannt"
+      || nok "zstd-Abbild: Kennung nicht erkannt -- gemessen: $(printf '%s' "$ZAUS" | tr '\n' '|')"
     printf '%s' "$ZAUS" | grep -q '^unterstuetzt=0' \
       && ok "zstd-Abbild: die Unit sagt vorab, dass sie es nicht entpacken kann" \
       || nok "zstd-Abbild: die Unit behauptet, zstd zu koennen"
