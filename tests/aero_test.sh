@@ -129,7 +129,9 @@ fn main(): int64 {
   // — und hier darf er NICHT kommen —
   zi("g_hoehe_grenze"c, AvIsError(AvIsaDruckPa(20000.0)) as int64);
   zi("g_bank_60"c, AvIsError(AvKurvenradiusNm(250.0, 60.0)) as int64);
-  zi("g_kursaenderung_179"c, AvIsError(AvKurvenvorhaltNm(250.0, 25.0, 179.0)) as int64);
+  zi("g_kursaenderung_150"c, AvIsError(AvKurvenvorhaltNm(250.0, 25.0, 150.0)) as int64);
+  zi("f_kursaenderung_160"c, AvIsError(AvKurvenvorhaltNm(250.0, 25.0, 160.0)) as int64);
+  zi("f_kursaenderung_179"c, AvIsError(AvKurvenvorhaltNm(250.0, 25.0, 179.0)) as int64);
   return 0;
 }
 EOF
@@ -259,18 +261,19 @@ fi
 # Ohne diesen Block waere eine Fassung, die jede Eingabe annimmt, von allem
 # oben erfuellt.
 fehlerfaelle="f_hoehe_zu_hoch f_negativ_cas f_kehrtwende f_bank_90 \
-f_gegenwind_zu_stark f_ziel_ueber_start f_warte_mach_bereich f_druck_null"
+f_gegenwind_zu_stark f_ziel_ueber_start f_warte_mach_bereich f_druck_null \
+f_kursaenderung_160 f_kursaenderung_179"
 schlecht=""
 for n in $fehlerfaelle; do
   [ "$(hole "$n")" = "1" ] || schlecht="$schlecht $n"
 done
 if [ -z "$schlecht" ]; then
-  ok "alle acht Grenzfaelle liefern den Fehlerwert"
+  ok "alle zehn Grenzfaelle liefern den Fehlerwert"
 else
   nok "diese Grenzfaelle liefern eine Zahl statt des Fehlerwerts:$schlecht"
 fi
 
-gutfaelle="g_hoehe_grenze g_bank_60 g_kursaenderung_179"
+gutfaelle="g_hoehe_grenze g_bank_60 g_kursaenderung_150"
 schlecht2=""
 for n in $gutfaelle; do
   [ "$(hole "$n")" = "0" ] || schlecht2="$schlecht2 $n"

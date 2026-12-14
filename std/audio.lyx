@@ -29,7 +29,54 @@ pub type AudioInfo = struct {
   dataOffset: int64;
   dataSize: int64;
   durationMs: int64;
+  durationGeschaetzt: int64;   // 1 = aus Dateigroesse und erster Bitrate
 };
+
+// Bitrate in kbit/s. version: 3 = MPEG-1, 2 = MPEG-2, 0 = MPEG-2.5;
+// layer: 3 = I, 2 = II, 1 = III (die Werte, wie sie im Frame-Kopf stehen);
+// idx 1..14. Fuenf Tabellen nach ISO 11172-3 / 13818-3, je 14 Eintraege zu
+// drei Ziffern (#3118: frueher galt die von MPEG-1 Layer III fuer alle).
+fn _mp3Bitrate(version: int64, layer: int64, idx: int64): int64 {
+  var t: pchar := "008016024032040048056064080096112128144160"c;   // MPEG-2/2.5 II, III
+  if (version != 3 && layer == 3) { t := "032048056064080096112128144160176192224256"c; }
+  if (version == 3) {
+    if (layer == 3) { t := "032064096128160192224256288320352384416448"c; }
+    if (layer == 2) { t := "032048056064080096112128160192224256320384"c; }
+    if (layer == 1) { t := "032040048056064080096112128160192224256320"c; }
+  }
+  var p: int64 := (idx - 1) * 3;
+  return (StrCharAt(t, p) - 48) * 100 + (StrCharAt(t, p + 1) - 48) * 10
+         + (StrCharAt(t, p + 2) - 48);
+}
+
+fn _mp3U32(p: int64): int64 {
+  return (peek8(p) << 24) | (peek8(p + 1) << 16) | (peek8(p + 2) << 8) | peek8(p + 3);
+}
+
+fn _mp3Marke(p: int64, m: pchar): bool {
+  var i: int64 := 0;
+  while (i < 4) {
+    if (peek8(p + i) != StrCharAt(m, i)) { return false; }
+    i += 1;
+  }
+  return true;
+}
+
+// Zahl der Frames aus einem Xing-, Info- oder VBRI-Kopf im ersten Frame,
+// 0 = keiner. p zeigt auf den Frame-Kopf, n ist die Zahl der Bytes dahinter.
+fn _mp3FrameZahl(p: int64, n: int64, version: int64, mono: bool, crc: bool): int64 {
+  var seite: int64 := 32;
+  if (version == 3) { if (mono) { seite := 17; } }
+  else { if (mono) { seite := 9; } else { seite := 17; } }
+  var x: int64 := 4 + seite;
+  if (crc) { x += 2; }
+  if (x + 12 <= n && (_mp3Marke(p + x, "Xing"c) || _mp3Marke(p + x, "Info"c))) {
+    if ((_mp3U32(p + x + 4) & 1) != 0) { return _mp3U32(p + x + 8); }
+    return 0;
+  }
+  if (36 + 18 <= n && _mp3Marke(p + 36, "VBRI"c)) { return _mp3U32(p + 36 + 14); }
+  return 0;
+}
 
 // Parse MP3 file
 pub fn MP3Parse(path: pchar, ref info: AudioInfo): int64 {
@@ -45,6 +92,7 @@ pub fn MP3Parse(path: pchar, ref info: AudioInfo): int64 {
   info.dataOffset := 0;
   info.dataSize := 0;
   info.durationMs := 0;
+  info.durationGeschaetzt := 0;
   
   fd := open(path, O_RDONLY, 0);
   if (fd < 0) {
@@ -76,7 +124,10 @@ pub fn MP3Parse(path: pchar, ref info: AudioInfo): int64 {
     return AUDIO_ERROR;
   }
   
-  fsize := bytesRead;
+  // dateiBytes ist die ganze Datei, bytesRead nur das Gelesene: frueher
+  // stand in dataSize die Puffergroesse, jede Datei ueber 32 KiB galt als
+  // zwei Sekunden lang.
+  var dateiBytes: int64 := fsize;
   
   // Check ID3v2
   if (peek8(buf + 0) == 73 && peek8(buf + 1) == 68 && peek8(buf + 2) == 51) {
@@ -127,15 +178,17 @@ pub fn MP3Parse(path: pchar, ref info: AudioInfo): int64 {
   // #3038: Die Schleife lief bis 32768, also ueber das tatsaechlich Gelesene
   // hinaus und durch nicht beschriebenen Speicher. Grenze ist, was im Puffer
   // steht.
+  // Gueltig ist ein Kopf nur ohne reservierte Werte; sonst ist das Sync-Muster
+  // zufaellig und die Suche geht weiter.
   while (pos < bytesRead - 4) {
-    var b0: int64;
-    var b1: int64;
-    b0 := peek8(buf + pos);
-    b1 := peek8(buf + pos + 1);
-    // Check for 0xFF followed by >= 0xE0
-    if (b0 == 255 && (b1 & 224) == 224) {
-      found := true;
-      break;
+    if (peek8(buf + pos) == 255 && (peek8(buf + pos + 1) & 224) == 224) {
+      var k1: int64 := peek8(buf + pos + 1);
+      var k2: int64 := peek8(buf + pos + 2);
+      if (((k1 >> 3) & 3) != 1 && ((k1 >> 1) & 3) != 0
+          && ((k2 >> 4) & 15) != 15 && ((k2 >> 2) & 3) != 3) {
+        found := true;
+        break;
+      }
     }
     pos += 1;
   }
@@ -176,46 +229,10 @@ pub fn MP3Parse(path: pchar, ref info: AudioInfo): int64 {
   var cm: int8;
   cm := (hdr >> 6) & 3;
   
-  // Bitrate
-  var br: int64;
-  br := 0;
-  if (mv == 3 && brIdx >= 1 && brIdx <= 14) {
-    br := 32;
-    if (brIdx == 2) { br := 40; }
-    else if (brIdx == 3) { br := 48; }
-    else if (brIdx == 4) { br := 56; }
-    else if (brIdx == 5) { br := 64; }
-    else if (brIdx == 6) { br := 80; }
-    else if (brIdx == 7) { br := 96; }
-    else if (brIdx == 8) { br := 112; }
-    else if (brIdx == 9) { br := 128; }
-    else if (brIdx == 10) { br := 160; }
-    else if (brIdx == 11) { br := 192; }
-    else if (brIdx == 12) { br := 224; }
-    else if (brIdx == 13) { br := 256; }
-    else if (brIdx == 14) { br := 320; }
-  } else if (mv == 2) {
-    // MPEG2 Layer 3 bitrates
-    if (brIdx == 1) { br := 8; }
-    else if (brIdx == 2) { br := 16; }
-    else if (brIdx == 3) { br := 24; }
-    else if (brIdx == 4) { br := 32; }
-    else if (brIdx == 5) { br := 40; }
-    else if (brIdx == 6) { br := 48; }
-    else if (brIdx == 7) { br := 56; }
-    else if (brIdx == 8) { br := 64; }
-    else if (brIdx == 9) { br := 80; }
-    else if (brIdx == 10) { br := 96; }
-    else if (brIdx == 11) { br := 112; }
-    else if (brIdx == 12) { br := 128; }
-    else if (brIdx == 13) { br := 144; }
-    else if (brIdx == 14) { br := 160; }
-  }
-  
-  // Fallback: estimate bitrate from file size and duration
-  if (br == 0) {
-    br := 188;
-  }
+  var layer: int64 := (hdr >> 17) & 3;
+  // Index 0 = freies Format: Bitrate und damit die Dauer unbekannt.
+  var br: int64 := 0;
+  if (brIdx >= 1) { br := _mp3Bitrate(mv, layer, brIdx); }
   
   // Sample rate
   if (mv == 3) {
@@ -236,10 +253,20 @@ pub fn MP3Parse(path: pchar, ref info: AudioInfo): int64 {
   if (cm != 3) { info.channels := 2; }
   
   info.format := AF_MP3;
-  info.dataSize := fsize - info.dataOffset;
+  info.dataSize := dateiBytes - info.dataOffset;
   
-  if (br > 0) {
+  // Dauer: aus der Frame-Zahl, wenn die Datei sie nennt (auch bei variabler
+  // Bitrate richtig), sonst geschaetzt und als Schaetzung gekennzeichnet.
+  var proFrame: int64 := 1152;
+  if (layer == 3) { proFrame := 384; }
+  else { if (layer == 1 && mv != 3) { proFrame := 576; } }
+  var frames: int64 := _mp3FrameZahl(buf + pos, bytesRead - pos, mv, cm == 3,
+                                     (hdr & 65536) == 0);
+  if (frames > 0 && info.sampleRate > 0) {
+    info.durationMs := (frames * proFrame * 1000) / info.sampleRate;
+  } else if (br > 0) {
     info.durationMs := (info.dataSize * 8) / br;
+    info.durationGeschaetzt := 1;
   }
   
   // #3038: Ohne gueltigen Header gab es weder Abtastrate noch Bitrate, die
@@ -265,6 +292,7 @@ pub fn WAVParse(path: pchar, ref info: AudioInfo): int64 {
   var dsz: int64;
   var pos: int64;
 
+  info.durationGeschaetzt := 0;
   fd := open(path, O_RDONLY, 0);
   if (fd < 0) {
     return AUDIO_ERROR;
