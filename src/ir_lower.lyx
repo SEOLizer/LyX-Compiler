@@ -2516,6 +2516,11 @@ pub type IRLower = class {
     if (k == NK_MAP_LIT) { return self._mapLit(expr, 0); }
     if (k == NK_SET_LIT) { return self._mapLit(expr, 1); }
     if (k == NK_IN_EXPR) { return self._inAusdruck(expr); }
+    // #2821: `a?[i]` -- Element oder null. Der gewoehnliche Zugriff steht als
+    // c2 im Knoten (siehe Parser), gelowert wird also lowerIndex; hier kommt
+    // nur die Bereichspruefung dazu. Dieselbe Bedeutung wie CGN_SAFE_INDEX
+    // auf x86 -- die beiden muessen uebereinstimmen.
+    if (k == NK_SAFE_INDEX) { return self._sicherIndex(expr); }
     // WP-BC-13: format expression — lower inner expression, ignore width/decimals
     if (k == NK_FORMAT_EXPR) {
       return self.lowerExpr(self.nodeC0(expr));
@@ -3126,6 +3131,242 @@ pub type IRLower = class {
     return 0;
   }
 
+  // T1: Hilfsgriffe fuer die Senkung der neuen Operatoren.
+  fn _t1Rechnung(iro: int64, a: int64, b: int64): int64 {
+    var d: int64 := self.allocTemp();
+    self.irAddInstrDirect(iro, d, a, b, 0);
+    return d;
+  }
+
+  // #2820: Rotation auf 64 Bit. `n & 63` zuerst, dann die GEGENWEITE
+  // ebenfalls maskiert: fuer n == 0 waere sie sonst 64, und ein Schieben um
+  // die volle Breite ist auf arm64 wie riscv nicht definiert -- genau dort
+  // haette eine Rotation um 0 still Muell geliefert.
+  // Mit `(64 - n) & 63` ergibt n == 0 den Ausdruck `v | v`, also v.
+  // Dieselbe Rechnung wie LyxRotL/LyxRotR in src/parser.lyx und wie
+  // cg_emitBinOp (rol/ror) auf x86 -- die drei muessen uebereinstimmen.
+  fn _t1Rotation(expr: int64, linksherum: int64): int64 {
+    var v: int64 := self.lowerExpr(self.nodeC0(expr));
+    var nRoh: int64 := self.lowerExpr(self.nodeC1(expr));
+    var n: int64 := self._t1Rechnung(IRO_AND, nRoh, self._konst(63));
+    var geg: int64 := self._t1Rechnung(IRO_AND,
+                        self._t1Rechnung(IRO_SUB, self._konst(64), n),
+                        self._konst(63));
+    var teilA: int64 := 0;
+    var teilB: int64 := 0;
+    if (linksherum != 0) {
+      teilA := self._t1Rechnung(IRO_SHL, v, n);
+      teilB := self._t1Rechnung(IRO_SHR, v, geg);
+    } else {
+      teilA := self._t1Rechnung(IRO_SHR, v, n);
+      teilB := self._t1Rechnung(IRO_SHL, v, geg);
+    }
+    return self._t1Rechnung(IRO_OR, teilA, teilB);
+  }
+
+  // #2817: Saettigung auf int64. Geprueft wird VOR der Rechnung, am
+  // Vorzeichen der Eingaben -- nach dem Umschlag ist das Vorzeichen des
+  // Ergebnisses gerade das falsche. Dieselbe Rechnung wie LyxSattAdd/Sub/Mul
+  // in src/parser.lyx.
+  fn _t1Saettigung(expr: int64, op: int64): int64 {
+    var max: int64 := self._konst(9223372036854775807);
+    var min: int64 := self._konst(0 - 9223372036854775807 - 1);
+    var a: int64 := self.lowerExpr(self.nodeC0(expr));
+    var b: int64 := self.lowerExpr(self.nodeC1(expr));
+    var res: int64 := self.allocTemp();
+    var ende: int64 := self.genLabel();
+
+    if (op == 197) {
+      // *| -- der Ueberlauf wird durch Zuruueckteilen erkannt. Die beiden
+      // Sonderfaelle b == -1 und a == -1 muessen VOR der Division stehen:
+      // `min / -1` hat kein Ergebnis und brauchte die Pruefung selbst zum
+      // Absturz.
+      self.irAddInstrDirect(IRO_STORE_LOCAL, res, self._konst(0), -1, 0);
+      var mB1: int64 := self.genLabel();
+      var mA1: int64 := self.genLabel();
+      // b == 0 oder a == 0 -> 0
+      self.irAddInstrDirect(IRO_BR_TRUE, -1,
+        self._t1Rechnung(IRO_CMP_EQ, a, self._konst(0)), -1, ende);
+      self.irAddInstrDirect(IRO_BR_TRUE, -1,
+        self._t1Rechnung(IRO_CMP_EQ, b, self._konst(0)), -1, ende);
+      // b == -1
+      self.irAddInstrDirect(IRO_BR_FALSE, -1,
+        self._t1Rechnung(IRO_CMP_EQ, b, self._konst(0 - 1)), -1, mB1);
+      self.irAddInstrDirect(IRO_STORE_LOCAL, res, max, -1, 0);
+      self.irAddInstrDirect(IRO_BR_TRUE, -1,
+        self._t1Rechnung(IRO_CMP_EQ, a, min), -1, ende);
+      var nA: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_NEG, nA, a, -1, 0);
+      self.irAddInstrDirect(IRO_STORE_LOCAL, res, nA, -1, 0);
+      self.irAddInstrDirect(IRO_JMP, -1, -1, -1, ende);
+      self.irEmitLabel(mB1);
+      // a == -1
+      self.irAddInstrDirect(IRO_BR_FALSE, -1,
+        self._t1Rechnung(IRO_CMP_EQ, a, self._konst(0 - 1)), -1, mA1);
+      self.irAddInstrDirect(IRO_STORE_LOCAL, res, max, -1, 0);
+      self.irAddInstrDirect(IRO_BR_TRUE, -1,
+        self._t1Rechnung(IRO_CMP_EQ, b, min), -1, ende);
+      var nB: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_NEG, nB, b, -1, 0);
+      self.irAddInstrDirect(IRO_STORE_LOCAL, res, nB, -1, 0);
+      self.irAddInstrDirect(IRO_JMP, -1, -1, -1, ende);
+      self.irEmitLabel(mA1);
+      // Allgemein: p := a * b; p / b == a ?
+      var p: int64 := self._t1Rechnung(IRO_MUL, a, b);
+      self.irAddInstrDirect(IRO_STORE_LOCAL, res, p, -1, 0);
+      var zurueck: int64 := self._t1Rechnung(IRO_DIV, p, b);
+      self.irAddInstrDirect(IRO_BR_TRUE, -1,
+        self._t1Rechnung(IRO_CMP_EQ, zurueck, a), -1, ende);
+      // Ueberlauf: Vorzeichen der Eingaben entscheidet.
+      var vz: int64 := self._t1Rechnung(IRO_XOR, a, b);
+      self.irAddInstrDirect(IRO_STORE_LOCAL, res, max, -1, 0);
+      self.irAddInstrDirect(IRO_BR_FALSE, -1,
+        self._t1Rechnung(IRO_CMP_LT, vz, self._konst(0)), -1, ende);
+      self.irAddInstrDirect(IRO_STORE_LOCAL, res, min, -1, 0);
+      self.irAddInstrDirect(IRO_JMP, -1, -1, -1, ende);
+      self.irEmitLabel(ende);
+      return res;
+    }
+
+    // +| und -|
+    var grenzeOben: int64 := 0;
+    var grenzeUnten: int64 := 0;
+    if (op == 195) {
+      grenzeOben  := self._t1Rechnung(IRO_SUB, max, b);   // MAX - b
+      grenzeUnten := self._t1Rechnung(IRO_SUB, min, b);   // MIN - b
+      self.irAddInstrDirect(IRO_STORE_LOCAL, res, self._t1Rechnung(IRO_ADD, a, b), -1, 0);
+    } else {
+      grenzeOben  := self._t1Rechnung(IRO_ADD, max, b);   // MAX + b
+      grenzeUnten := self._t1Rechnung(IRO_ADD, min, b);   // MIN + b
+      self.irAddInstrDirect(IRO_STORE_LOCAL, res, self._t1Rechnung(IRO_SUB, a, b), -1, 0);
+    }
+    var sOben: int64 := self.genLabel();
+    var sUnten: int64 := self.genLabel();
+    // Obere Grenze: bei +| wenn b > 0, bei -| wenn b < 0.
+    var bedO: int64 := 0;
+    var bedU: int64 := 0;
+    if (op == 195) {
+      bedO := self._t1Rechnung(IRO_CMP_GT, b, self._konst(0));
+      bedU := self._t1Rechnung(IRO_CMP_LT, b, self._konst(0));
+    } else {
+      bedO := self._t1Rechnung(IRO_CMP_LT, b, self._konst(0));
+      bedU := self._t1Rechnung(IRO_CMP_GT, b, self._konst(0));
+    }
+    self.irAddInstrDirect(IRO_BR_FALSE, -1, bedO, -1, sOben);
+    self.irAddInstrDirect(IRO_BR_FALSE, -1,
+      self._t1Rechnung(IRO_CMP_GT, a, grenzeOben), -1, sOben);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, res, max, -1, 0);
+    self.irAddInstrDirect(IRO_JMP, -1, -1, -1, ende);
+    self.irEmitLabel(sOben);
+    self.irAddInstrDirect(IRO_BR_FALSE, -1, bedU, -1, sUnten);
+    self.irAddInstrDirect(IRO_BR_FALSE, -1,
+      self._t1Rechnung(IRO_CMP_LT, a, grenzeUnten), -1, sUnten);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, res, min, -1, 0);
+    self.irEmitLabel(sUnten);
+    self.irEmitLabel(ende);
+    return res;
+  }
+
+  // #2822: `basis ** exponent` mit Quadrieren und Multiplizieren. Der
+  // Exponent ist ganzzahlig; ein negativer hat auf einer ganzzahligen Basis
+  // kein Ergebnis und bricht ab (IRO_ASSERT_NOT_ZERO taugt dafuer nicht --
+  // gemeldet wird ueber denselben Weg wie die Division durch 0 im Backend).
+  // Dieselbe Rechnung wie cg_genPow auf x86 und LyxPotenz in src/parser.lyx.
+  fn _t1Potenz(expr: int64): int64 {
+    if (self._isF64Expr(self.nodeC1(expr)) != 0) {
+      PrintStrLn("ir_lower: `**` verlangt einen ganzzahligen Exponenten -- fuer einen reellen PowF64 aus std/math nehmen (#2822)."c);
+      exit(70);
+    }
+    if (self._isF64Expr(self.nodeC0(expr)) != 0) { return self._t1PotenzF64(expr); }
+    var basis: int64 := self.lowerExpr(self.nodeC0(expr));
+    var expo: int64 := self.lowerExpr(self.nodeC1(expr));
+    var erg: int64 := self.allocTemp();
+    var b: int64 := self.allocTemp();
+    var e: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_STORE_LOCAL, erg, self._konst(1), -1, 0);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, b, basis, -1, 0);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, e, expo, -1, 0);
+    // Negativer Exponent: Abbruch. Ein stiller Ersatzwert (0 oder 1) waere
+    // genau der Fehler, den dieser Baum mehrfach bezahlt hat.
+    var pNeg: int64 := self.genLabel();
+    self.irAddInstrDirect(IRO_BR_FALSE, -1,
+      self._t1Rechnung(IRO_CMP_LT, e, self._konst(0)), -1, pNeg);
+    self.irAddInstrDirect(IRO_ASSERT_NOT_ZERO, -1, self._konst(0), -1, 0);
+    self.irEmitLabel(pNeg);
+    var pKopf: int64 := self.genLabel();
+    var pEnde: int64 := self.genLabel();
+    var pGerade: int64 := self.genLabel();
+    self.irEmitLabel(pKopf);
+    self.irAddInstrDirect(IRO_BR_FALSE, -1,
+      self._t1Rechnung(IRO_CMP_GT, e, self._konst(0)), -1, pEnde);
+    self.irAddInstrDirect(IRO_BR_FALSE, -1,
+      self._t1Rechnung(IRO_CMP_NEQ, self._t1Rechnung(IRO_AND, e, self._konst(1)),
+                       self._konst(0)), -1, pGerade);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, erg, self._t1Rechnung(IRO_MUL, erg, b), -1, 0);
+    self.irEmitLabel(pGerade);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, b, self._t1Rechnung(IRO_MUL, b, b), -1, 0);
+    // Logischer Rechtsshift: der Exponent ist hier nachweislich >= 0, SHR und
+    // SAR liefern dasselbe -- genommen wird SHR, wie LyxPotenz es tut.
+    self.irAddInstrDirect(IRO_STORE_LOCAL, e, self._t1Rechnung(IRO_SHR, e, self._konst(1)), -1, 0);
+    self.irAddInstrDirect(IRO_JMP, -1, -1, -1, pKopf);
+    self.irEmitLabel(pEnde);
+    return erg;
+  }
+
+  // #2822 mit f64-Basis: dieselbe Schleife, aber mit IRO_FMUL, und der
+  // Startwert ist 1.0 als BITMUSTER. Ein negativer Exponent ergibt hier den
+  // Kehrwert (anders als bei ganzzahliger Basis, wo es kein Ergebnis gibt) --
+  // genauso haelt es cg_genPow auf x86.
+  fn _t1PotenzF64(expr: int64): int64 {
+    var basis: int64 := self.lowerExpr(self.nodeC0(expr));
+    var expo: int64 := self.lowerExpr(self.nodeC1(expr));
+    var erg: int64 := self.allocTemp();
+    var b: int64 := self.allocTemp();
+    var e: int64 := self.allocTemp();
+    var kehr: int64 := self.allocTemp();
+    var eins: int64 := self._konst(4607182418800017408);   // Bits von 1.0
+    self.irAddInstrDirect(IRO_STORE_LOCAL, erg, eins, -1, 0);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, b, basis, -1, 0);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, e, expo, -1, 0);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, kehr, self._konst(0), -1, 0);
+    var fPos: int64 := self.genLabel();
+    self.irAddInstrDirect(IRO_BR_FALSE, -1,
+      self._t1Rechnung(IRO_CMP_LT, e, self._konst(0)), -1, fPos);
+    var negE: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_NEG, negE, e, -1, 0);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, e, negE, -1, 0);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, kehr, self._konst(1), -1, 0);
+    self.irEmitLabel(fPos);
+    var fKopf: int64 := self.genLabel();
+    var fEnde: int64 := self.genLabel();
+    var fGerade: int64 := self.genLabel();
+    self.irEmitLabel(fKopf);
+    self.irAddInstrDirect(IRO_BR_FALSE, -1,
+      self._t1Rechnung(IRO_CMP_GT, e, self._konst(0)), -1, fEnde);
+    self.irAddInstrDirect(IRO_BR_FALSE, -1,
+      self._t1Rechnung(IRO_CMP_NEQ, self._t1Rechnung(IRO_AND, e, self._konst(1)),
+                       self._konst(0)), -1, fGerade);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, erg, self._t1Rechnung(IRO_FMUL, erg, b), -1, 0);
+    self.irEmitLabel(fGerade);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, b, self._t1Rechnung(IRO_FMUL, b, b), -1, 0);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, e, self._t1Rechnung(IRO_SHR, e, self._konst(1)), -1, 0);
+    self.irAddInstrDirect(IRO_JMP, -1, -1, -1, fKopf);
+    self.irEmitLabel(fEnde);
+    var fOhne: int64 := self.genLabel();
+    self.irAddInstrDirect(IRO_BR_FALSE, -1,
+      self._t1Rechnung(IRO_CMP_NEQ, kehr, self._konst(0)), -1, fOhne);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, erg, self._t1Rechnung(IRO_FDIV, eins, erg), -1, 0);
+    self.irEmitLabel(fOhne);
+    return erg;
+  }
+
+  fn _t1Operator(expr: int64, op: int64): int64 {
+    if (op == 192) { return self._t1Potenz(expr); }
+    if (op == 193) { return self._t1Rotation(expr, 1); }
+    if (op == 194) { return self._t1Rotation(expr, 0); }
+    return self._t1Saettigung(expr, op);
+  }
+
   fn lowerBinOp(expr: int64): int64 {
     var op: int64 := self.nodeIVal(expr);
     // #2060: Operator-Ueberladung (ebnf §15.3). Hat der linke Operand einen
@@ -3171,6 +3412,15 @@ pub type IRLower = class {
       self.irAddInstrDirect(IRO_STORE_LOCAL, kzRes, kzN, -1, 0);
       self.irEmitLabel(kzEnde);
       return kzRes;
+    }
+    // T1 (#2817, #2820, #2822): `**`, `<<<`, `>>>`, `+|`, `-|`, `*|`.
+    // Sie bekommen KEINEN neuen IR-Opcode: jeder waere in acht Backends
+    // nachzuziehen, und ein Backend, das ihn nicht kennt, faellt in diesem
+    // Baum erfahrungsgemaess still durch (#1789, #2882). Gesenkt wird deshalb
+    // hier, auf vorhandene Opcodes -- damit rechnen arm64, riscv, lyxos,
+    // wasm32, arm_cm und xtensa dasselbe wie x86, ohne eine Zeile Emitter.
+    if op == 192 || op == 193 || op == 194 || op == 195 || op == 196 || op == 197 {
+      return self._t1Operator(expr, op);
     }
     var t1: int64 := self.lowerExpr(self.nodeC0(expr));
     var t2: int64 := self.lowerExpr(self.nodeC1(expr));
@@ -9008,6 +9258,70 @@ pub type IRLower = class {
     self._spPoke64(adr, wertSlot);
   }
 
+  // #2821: Laenge der Basis fuer `?[`. 1 = Laenge steht in lenBox fest,
+  // 2 = Laenge liegt bei [p+8], 0 = es gibt keine (dann meldet der Aufrufer).
+  // Dieselbe Unterscheidung wie bei `len()` weiter unten (#2147) -- die
+  // beiden muessen uebereinstimmen.
+  fn _sicherIndexArt(arg0: int64, lenBox: int64): int64 {
+    poke64(lenBox, 0);
+    if (arg0 < 0) { return 0; }
+    if (self.nodeKind(arg0) == NK_ARRAY_LIT) {
+      var n: int64 := 0;
+      var e: int64 := self.nodeC0(arg0);
+      while (e >= 0) { n := n + 1; e := self.nodeNext(e); }
+      poke64(lenBox, n);
+      return 1;
+    }
+    if (self.nodeKind(arg0) != NK_IDENT) { return 0; }
+    var tn: int64 := self._localTypeNode(self.nodeSVal(arg0), self.nodeSLen(arg0));
+    if (tn < 0) { return 0; }
+    if (self.nodeKind(tn) == NK_TYPE_ARRAY_FIXED) {
+      var sz: int64 := self.nodeC1(tn);
+      if (sz >= 0 && self.nodeKind(sz) == NK_LIT_INT) { poke64(lenBox, self.nodeIVal(sz)); return 1; }
+      return 0;
+    }
+    if (self.nodeKind(tn) == NK_TYPE_ARRAY) { return 2; }
+    if (self.nodeKind(tn) == NK_TYPE_NAME) {
+      if (self.seq(self.nodeSVal(tn), self.nodeSLen(tn), "array", 5) != 0
+          || self.seq(self.nodeSVal(tn), self.nodeSLen(tn), "Array", 5) != 0) { return 2; }
+    }
+    return 0;
+  }
+
+  fn _sicherIndex(expr: int64): int64 {
+    var lb: int64 := alloc(8);
+    var art: int64 := self._sicherIndexArt(self.nodeC0(expr), lb);
+    var festeLen: int64 := peek64(lb);
+    free(lb, 8);
+    if (art == 0) {
+      PrintStrLn("ir_lower: `?[...]` verlangt ein Array mit Laenge (#2821)."c);
+      exit(70);
+    }
+    var res: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_STORE_LOCAL, res, self._konst(0), -1, 0);   // null
+    var idx: int64 := self.lowerExpr(self.nodeC1(expr));
+    var ende: int64 := self.genLabel();
+    // Negativer Index: null.
+    self.irAddInstrDirect(IRO_BR_TRUE, -1,
+      self._t1Rechnung(IRO_CMP_LT, idx, self._konst(0)), -1, ende);
+    var laenge: int64 := 0;
+    if (art == 1) {
+      laenge := self._konst(festeLen);
+    } else {
+      var basis: int64 := self.lowerExpr(self.nodeC0(expr));
+      // Ein Nullzeiger (noch nicht angelegt) hat keine Elemente.
+      self.irAddInstrDirect(IRO_BR_TRUE, -1,
+        self._t1Rechnung(IRO_CMP_EQ, basis, self._konst(0)), -1, ende);
+      laenge := self.allocTemp();
+      self.irAddInstrDirect(IRO_LOAD_FIELD, laenge, basis, 8, 0);
+    }
+    self.irAddInstrDirect(IRO_BR_FALSE, -1,
+      self._t1Rechnung(IRO_CMP_LT, idx, laenge), -1, ende);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, res, self.lowerIndex(self.nodeC2(expr)), -1, 0);
+    self.irEmitLabel(ende);
+    return res;
+  }
+
   fn lowerIndex(expr: int64): int64 {
     // #2060: `a[i]` auf einem Klassenobjekt mit `Get` ist `a.Get(i)`.
     //
@@ -11853,8 +12167,25 @@ pub type IRLower = class {
     // Step: var := var +/- 1
     var curTemp: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_LOAD_LOCAL, curTemp, varSlot, -1, 0);
+    // #2832: `step K` -- K ist ein Konstantenausdruck (siehe Parser), die
+    // Schrittweite steht also zur Uebersetzungszeit fest. Ohne Angabe ist sie
+    // 1. Dieselbe Pruefung wie cg_genFor auf x86; die beiden muessen
+    // uebereinstimmen.
+    var schritt: int64 := 1;
+    var schrittNi: int64 := self.nodeC3(stmt);
+    if (schrittNi >= 0) {
+      if (self._constFaltbar(schrittNi) == 0) {
+        PrintStrLn("ir_lower: `step` verlangt einen Konstantenausdruck (#2832)."c);
+        exit(70);
+      }
+      schritt := self._constWert(schrittNi);
+      if (schritt <= 0) {
+        PrintStrLn("ir_lower: `step` muss groesser als 0 sein -- die Richtung sagt `to`/`downto` (#2832)."c);
+        exit(70);
+      }
+    }
     var oneTemp: int64 := self.allocTemp();
-    self.irAddInstrDirect(IRO_CONST_INT, oneTemp, -1, -1, 1);
+    self.irAddInstrDirect(IRO_CONST_INT, oneTemp, -1, -1, schritt);
     var nextTemp: int64 := self.allocTemp();
     if (dir == 0) {
       self.irAddInstrDirect(IRO_ADD, nextTemp, curTemp, oneTemp, 0);
@@ -15647,6 +15978,22 @@ pub type IRLower = class {
     return m;
   }
 
+  // #2811: Traegt ein unmittelbares Mengen- oder Map-Literal Zeichenketten
+  // als Schluessel? Dann laeuft der Zugriff ueber den Inhaltsvergleich.
+  fn _sammlungStr(nd: int64): int64 {
+    if (nd < 0) { return 0; }
+    var k: int64 := self.nodeKind(nd);
+    if (k != NK_SET_LIT && k != NK_MAP_LIT) { return 0; }
+    var e: int64 := self.nodeC0(nd);
+    while (e >= 0) {
+      var kn: int64 := e;
+      if (k == NK_MAP_LIT) { kn := self.nodeC0(e); }
+      if (self.nodeKind(kn) == NK_LIT_STR) { return 1; }
+      e := self.nodeNext(e);
+    }
+    return 0;
+  }
+
   // `x in a..b` (Grenzen einschliesslich, offenes Ende unbeschraenkt, #1129)
   // oder `x in m` (enthalten). Reihenfolge wie CGN_IN_EXPR auf x86: beim
   // Bereich x, untere, obere Grenze; sonst erst die Sammlung, dann x.
@@ -15685,6 +16032,13 @@ pub type IRLower = class {
     var kT: int64 := self.lowerExpr(self.nodeC0(expr));
     var istStr: int64 := 0;
     if art == 2 { istStr := 1; }
+    // #2811: Steht die Sammlung UNMITTELBAR da (`x in {"DE","AT"}`), gibt es
+    // kein Local, an dem _mapArt den Schluesseltyp ablesen koennte. Angelegt
+    // wird sie trotzdem schon im Inhaltsmodus (_mapLit prueft das je Element)
+    // -- die ABFRAGE verglich dagegen Zeiger: `land in {"DE","AT"}` war fuer
+    // land = "DE" falsch, ohne Meldung. Dieselbe Luecke wie cg_isStrKeyMap
+    // auf x86; die beiden muessen uebereinstimmen.
+    if (self._sammlungStr(rhs) != 0) { istStr := 1; }
     return self._mapZugriff(mT, kT, 0 - 1, 2, istStr);
   }
 
@@ -17439,12 +17793,18 @@ pub type IRLower = class {
       if uo == 71 || uo == 87 || uo == 92 { return self._constFaltbar(self.nodeC0(nd)); }
       return 0;
     }
+    if k == NK_IN_EXPR { return self._constInFaltbar(nd); }
     if k == NK_BINOP {
       var bo: int64 := self.nodeIVal(nd);
       var erlaubt: int64 := 0;
       if bo >= 70 && bo <= 74 { erlaubt := 1; }        // + - * / %
       if bo == 89 || bo == 90 || bo == 91 { erlaubt := 1; }  // ^ & |
       if bo == 93 || bo == 94 { erlaubt := 1; }        // << >>
+      // T1: ** <<< >>> +| -| *| (#2817, #2820, #2822). Beim negativen
+      // Exponenten NICHT falten -- dann laeuft der Senker und meldet zur
+      // Laufzeit, statt hier still etwas einzusetzen.
+      if bo == 193 || bo == 194 || bo == 195 || bo == 196 || bo == 197 { erlaubt := 1; }
+      if bo == 192 { erlaubt := 1; }
       // #2148: Vergleiche und && || — `con A: bool := X <= 2.0` und
       // `con B: bool := 1 < 2` faltet x86 (cg_evalConExpr), hier wurden sie
       // bis 1.2.16B mit #1798 abgewiesen. Ein Vergleich darf GLEITKOMMA-
@@ -17543,14 +17903,73 @@ pub type IRLower = class {
       if bo == 91 { return a | b; }
       if bo == 93 { return a << b; }
       if bo == 94 { return a >> b; }
+      // T1: dieselbe Quelle wie cg_foldConst/cg_evalConExpr auf x86
+      // (src/parser.lyx) -- die Ergebnisse muessen uebereinstimmen.
+      if bo == 193 { return LyxRotL(a, b); }       // <<<  (#2820)
+      if bo == 194 { return LyxRotR(a, b); }       // >>>  (#2820)
+      if bo == 195 { return LyxSattAdd(a, b); }    // +|   (#2817)
+      if bo == 196 { return LyxSattSub(a, b); }    // -|   (#2817)
+      if bo == 197 { return LyxSattMul(a, b); }    // *|   (#2817)
+      if bo == 192 {                                // **   (#2822)
+        if b < 0 {
+          EPrintStrLn("error: `**` mit negativem Exponenten in einem Konstantenausdruck (#2822)."c);
+          exit(1);
+        }
+        return LyxPotenz(a, b);
+      }
       return 0;
     }
+    if k == NK_IN_EXPR { return self._constInWert(nd); }
     if k == NK_CAST {
       // #2148: siehe _constFaltbar.
       if self._f64Faltbar(self.nodeC0(nd)) != 0 { return _irBitsAlsF64(self._f64Wert(self.nodeC0(nd))) as int64; }
       return self._constWert(self.nodeC0(nd));
     }
     return 0;
+  }
+
+  // #2810/#2811: `x in lo..hi` und `x in {a, b, c}` zur Uebersetzungszeit --
+  // und `a between lo and hi` IST diese Form (der Parser bildet sie darauf
+  // ab). Dieselbe Rechnung wie cg_evalConExpr auf x86 (CGN_IN_EXPR); die
+  // beiden muessen uebereinstimmen.
+  fn _constInWert(nd: int64): int64 {
+    var w: int64 := self._constWert(self.nodeC0(nd));
+    var r: int64 := self.nodeC1(nd);
+    if (r < 0) { return 0; }
+    if (self.nodeKind(r) == NK_RANGE) {
+      if (w < self._constWert(self.nodeC0(r))) { return 0; }
+      var hi: int64 := self.nodeC1(r);
+      if (hi < 0) { return 1; }                 // offenes Ende `a..`
+      if (w > self._constWert(hi)) { return 0; }
+      return 1;
+    }
+    var e: int64 := self.nodeC0(r);
+    while (e >= 0) {
+      if (self._constWert(e) == w) { return 1; }
+      e := self.nodeNext(e);
+    }
+    return 0;                                   // auch die leere Menge
+  }
+
+  // Laesst sich `x in ...` ausrechnen? Nur ueber einem Bereich oder einer
+  // Wertemenge mit faltbaren Elementen -- eine Map steht nicht fest.
+  fn _constInFaltbar(nd: int64): int64 {
+    if (self._constFaltbar(self.nodeC0(nd)) == 0) { return 0; }
+    var r: int64 := self.nodeC1(nd);
+    if (r < 0) { return 0; }
+    if (self.nodeKind(r) == NK_RANGE) {
+      if (self._constFaltbar(self.nodeC0(r)) == 0) { return 0; }
+      var hi: int64 := self.nodeC1(r);
+      if (hi < 0) { return 1; }
+      return self._constFaltbar(hi);
+    }
+    if (self.nodeKind(r) != NK_SET_LIT) { return 0; }
+    var e: int64 := self.nodeC0(r);
+    while (e >= 0) {
+      if (self._constFaltbar(e) == 0) { return 0; }
+      e := self.nodeNext(e);
+    }
+    return 1;
   }
 
   // #1798: Eine `con`, deren Anfangswert sich nicht ausrechnen laesst. Vorher
