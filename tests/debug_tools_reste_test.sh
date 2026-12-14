@@ -162,8 +162,10 @@ if baue "$TMP/ms.lyx" "$TMP/ms" --meta-safe --debug; then
                  *) nok "--meta-safe --debug: addr2line [$aus] statt [quadrat|...ms.lyx:2|]" ;; esac
   # Format und Pruefung ueber std.meta_safe: v2, Datei heil, geladener Code heil.
   aus="$(timeout 10 "$TMP/ms" 2>&1 | tr '\n' '|')"
-  if [ "$aus" = "36 2 0 0|" ]; then ok "--meta-safe --debug: std.meta_safe meldet v2, Datei und Speicher heil [$aus]"
-  else nok "--meta-safe --debug: std.meta_safe [$aus] statt [36 2 0 0|]"; fi
+  # #2915: Format 3 -- der Kopf traegt jetzt code_file_off, bis 1.3.3D stand
+  # hier 2 und der Leser nahm Offset 176 an.
+  if [ "$aus" = "36 3 0 0|" ]; then ok "--meta-safe --debug: std.meta_safe meldet v3, Datei und Speicher heil [$aus]"
+  else nok "--meta-safe --debug: std.meta_safe [$aus] statt [36 3 0 0|]"; fi
 else nok "--meta-safe --debug uebersetzt nicht ($(fehlertext))"; fi
 # Gegenseite: ohne --debug weiterhin genau NULL/.meta_safe/.shstrtab.
 cat > "$TMP/m0.lyx" <<'EOF'
