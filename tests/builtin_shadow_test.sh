@@ -66,7 +66,8 @@ EXPECTED_CON = {
 }
 
 sema = open(os.path.join(root, "src/sema.lyx"), encoding="utf-8").read()
-builtin_fn  = set(re.findall(r'_regBuiltin\("([^"]+)"\)', sema))
+# #2928: beide Anmeldeformen, sonst gelten 16 Builtins als verschwunden.
+builtin_fn  = set(re.findall(r'_regBuiltin(?:Heap)?\("([^"]+)"\)', sema))
 builtin_con = set(re.findall(r'_regBuiltinCon\("([^"]+)"\)', sema))
 
 pub_fn, pub_con = {}, {}

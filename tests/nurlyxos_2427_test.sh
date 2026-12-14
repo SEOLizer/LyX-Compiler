@@ -207,7 +207,8 @@ fi
 # zwar aus einem anderen Grund als dem Gate), gehoert in die Liste.
 #
 # Erhoben wird aus sema selbst, nicht aus einer Kopie daneben.
-mapfile -t ALLE < <(grep -oE '_regBuiltin\("[A-Za-z_0-9]+"' "$ROOT/src/sema.lyx" \
+# #2928: _regBuiltinHeap ist die zweite Anmeldeform.
+mapfile -t ALLE < <(grep -oE '_regBuiltin(Heap)?\("[A-Za-z_0-9]+"' "$ROOT/src/sema.lyx" \
                     | sed 's/.*"\(.*\)"/\1/' | sort -u)
 inListe() { local x; for x in "${NAMEN[@]}"; do [ "$x" = "$1" ] && return 0; done; return 1; }
 

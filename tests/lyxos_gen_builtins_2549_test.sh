@@ -205,7 +205,8 @@ DOPP=$(python3 -I - <<'PY'
 import re
 gen = set(re.findall(r'if \(i == \d+\) \{ return "([^"]+)"c; \}',
                      open("src/backend/lyxos/lyxos_builtins.lyx").read()))
-hand = set(re.findall(r'_regBuiltin\("([^"]+)"', open("src/sema.lyx").read()))
+# #2928: beide Anmeldeformen
+hand = set(re.findall(r'_regBuiltin(?:Heap)?\("([^"]+)"', open("src/sema.lyx").read()))
 hand |= set(re.findall(r'self\.seq\(fname, fnlen, "([^"]+)"',
                        open("src/ir_lower.lyx").read()))
 print(" ".join(sorted(gen & hand)))

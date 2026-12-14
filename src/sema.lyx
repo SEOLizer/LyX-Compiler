@@ -441,6 +441,17 @@ pub type Sema = class {
   // laeuft eine gegenseitige Rekursion (A ruft B, B ruft A) endlos.
   fcSeen:      int64;
   fcSeenCount: int64;
+  // #2927: Die Besuchsliste waechst mit. Sie war auf 512 Eintraege fest
+  // begrenzt und verwarf darueber still -- und weil sie zugleich der EINZIGE
+  // Zyklusschutz des Abstiegs ist, wurde eine gegenseitige Rekursion ab 511
+  // Funktionen nicht mehr erkannt und lyxc starb mit SIGSEGV.
+  fcSeenCap:   int64;
+  // #2928: Welche Builtins Speicher anfordern, steht da, wo sie ANGEMELDET
+  // werden -- nicht in einer zweiten Namensliste in der Pruefung. Jeder
+  // Eintrag: [0]=Namenszeiger [8]=Laenge.
+  heapBiTab:   int64;
+  heapBiCount: int64;
+  heapBiCap:   int64;
   fcTiefe:     int64;
   fcBody:      int64;
 
@@ -845,6 +856,36 @@ pub type Sema = class {
     // Compute StrLen before method call to avoid rdi-clobber bug
     var _len: int64 := StrLen(name);
     self._pushSym(name, _len, SYM_BUILTIN, TY_UNKNOWN, -2);
+  }
+
+  // #2928: Ein Builtin anmelden UND dabei erklaeren, dass es Speicher
+  // anfordert.
+  //
+  // Vorher fuehrte `_istHeapRuf` eine eigene Liste von 14 Namen. Das war eine
+  // zweite Aufzaehlung dessen, was der Codegen tatsaechlich emittiert, und sie
+  // driftete: sechs allozierende Builtins standen nicht darauf und gingen unter
+  // @flight_crit ohne Meldung durch -- `FileReadAll`, `push`, `append`,
+  // `StrSplit`, `sys_memfd_create`, `sys_mremap`, `sys_shmat`. Jeder Name ist
+  // am ERZEUGNIS nachgemessen (A/B-Paar, Syscall-Bytefolge) bzw. am Rumpf des
+  // Laufzeithelfers in `data/core.lyx`, nicht aus der Doku uebernommen.
+  //
+  // Jetzt steht die Eigenschaft neben Name, Stelligkeit und Rueckgabetyp. Wer
+  // ein neues allozierendes Builtin anmeldet, trifft die Wahl an derselben
+  // Zeile, statt sie in der Pruefung zu vergessen.
+  fn _regBuiltinHeap(name: pchar) {
+    self._regBuiltin(name);
+    if (self.heapBiCount >= self.heapBiCap) {
+      var nc: int64 := self.heapBiCap * 2;
+      if (nc < 32) { nc := 32; }
+      var nb: int64 := alloc(nc * 16);
+      memcpy(nb, self.heapBiTab, self.heapBiCount * 16);
+      self.heapBiTab := nb;
+      self.heapBiCap := nc;
+    }
+    var base: int64 := self.heapBiTab + self.heapBiCount * 16;
+    poke64(base,     name as int64);
+    poke64(base + 8, StrLen(name));
+    self.heapBiCount := self.heapBiCount + 1;
   }
 
   // Register a builtin int64 constant
@@ -8109,23 +8150,21 @@ pub type Sema = class {
   // Aufruf. Genau das soll das Attribut verhindern. Die Meldung nennt den
   // Ausweg: den Puffer ausserhalb anlegen und hereinreichen.
   fn _istHeapRuf(name: pchar, nlen: int64): int64 {
+    // Diese vier sind KEINE Builtins der Symboltabelle -- `alloc` und
+    // Verwandte kommen aus der stdlib bzw. der C-Ebene und werden allein ueber
+    // den Namen erkannt. Sie bleiben deshalb hier stehen; alles, was lyxc
+    // selbst als Builtin anmeldet, steht in heapBiTab (#2928).
     if (self._strNEq(name, nlen, "alloc"c, 5)) { return 1; }
     if (self._strNEq(name, nlen, "calloc"c, 6)) { return 1; }
     if (self._strNEq(name, nlen, "realloc"c, 7)) { return 1; }
     if (self._strNEq(name, nlen, "malloc"c, 6)) { return 1; }
-    if (self._strNEq(name, nlen, "mmap"c, 4)) { return 1; }
-    // #1701: Auch Zeichenketten-Builtins fordern Speicher an — sie geben einen
-    // frisch belegten Puffer zurueck. Bis 1.1.3N standen sie nicht hier, und
-    // `IntToStr(x)` im Regelzyklus ging unbeanstandet durch, obwohl es genau
-    // das tut, was das Attribut verhindern soll.
-    if (self._strNEq(name, nlen, "IntToStr"c, 8)) { return 1; }
-    if (self._strNEq(name, nlen, "StrFromInt"c, 10)) { return 1; }
-    if (self._strNEq(name, nlen, "FloatToStr"c, 10)) { return 1; }
-    if (self._strNEq(name, nlen, "StrConcat"c, 9)) { return 1; }
-    if (self._strNEq(name, nlen, "StrNew"c, 6)) { return 1; }
-    if (self._strNEq(name, nlen, "StrCopy"c, 7)) { return 1; }
-    if (self._strNEq(name, nlen, "StrSub"c, 6)) { return 1; }
-    if (self._strNEq(name, nlen, "StrTrim"c, 7)) { return 1; }
+    var i: int64 := 0;
+    while (i < self.heapBiCount) {
+      var base: int64 := self.heapBiTab + i * 16;
+      var bl:   int64 := peek64(base + 8);
+      if (bl == nlen && self._strNEq(peek64(base) as pchar, bl, name, nlen)) { return 1; }
+      i := i + 1;
+    }
     return 0;
   }
 
@@ -8185,10 +8224,77 @@ pub type Sema = class {
     return 0;
   }
 
+  // #2927: Wachsen statt verwerfen -- dieselbe Verdopplung wie bei fnSigTab
+  // weiter oben in diesem Modul; die beiden muessen nicht uebereinstimmen, aber
+  // das Muster ist dasselbe.
+  //
+  // Ein stiller Deckel war hier besonders teuer, weil die Liste zwei Aufgaben
+  // hat: sie beschleunigt den Abstieg UND sie ist seine einzige
+  // Abbruchbedingung. Voll heisst deshalb nicht "langsamer", sondern
+  // "Zyklusschutz aus": _fcBesucht fand den schon besuchten Knoten nicht mehr,
+  // der Abstieg lief unbegrenzt weiter und der Stapel riss. Gemessen lag die
+  // Schwelle bei 511 freien Funktionen plus der gepruefte Rumpf = 512.
   fn _fcMerke(ni: int64) {
-    if (self.fcSeenCount >= 512) { return; }
+    if (self.fcSeenCount >= self.fcSeenCap) {
+      var nc: int64 := self.fcSeenCap * 2;
+      if (nc < 512) { nc := 512; }
+      var nb: int64 := alloc(nc * 8);
+      memcpy(nb, self.fcSeen, self.fcSeenCount * 8);
+      self.fcSeen    := nb;
+      self.fcSeenCap := nc;
+    }
     poke64(self.fcSeen + self.fcSeenCount * 8, ni);
     self.fcSeenCount := self.fcSeenCount + 1;
+  }
+
+  // #2925: Zu welcher Klasse gehoert der Empfaenger eines Methodenaufrufs?
+  //
+  // Dieselbe Aufzaehlung der Empfaengerformen, die _checkExpr fuehrt -- `self`
+  // (#2673), Variable oder Parameter (#1264), Feld oder Aufrufergebnis (#2769).
+  // Fehlt eine Form hier, faellt genau sie unter @flight_crit still durch; das
+  // war der Befund. -1 heisst "nicht bestimmbar", nicht "harmlos".
+  fn _fcKlasseVonEmpfaenger(recv: int64): int64 {
+    if (recv < 0) { return self.curClassNi; }          // super.M(...) traegt keinen Empfaenger
+    if (self.sn_kind(recv) == SNK_IDENT) {
+      var rn: pchar := self.sn_sVal(recv);
+      var rl: int64 := self.sn_sLen(recv);
+      if (self._strNEq(rn, rl, "self"c, 4) != 0) { return self.curClassNi; }
+      var rs: int64 := self.Lookup(rn, rl);
+      if (rs < 0) { return 0 - 1; }
+      var rd: int64 := self.SymNodeIdx(rs);
+      if (rd < 0) { return 0 - 1; }
+      if (self.sn_kind(rd) == SNK_TYPE_DECL) { return rd; }   // Typname als Empfaenger
+      if (self.sn_kind(rd) == SNK_VAR_DECL || self.sn_kind(rd) == SNK_PARAM) {
+        var tn: int64 := self.sn_c0(rd);
+        if (tn < 0) { return 0 - 1; }
+        if (self.sn_kind(tn) != SNK_TYPE_NAME) { return 0 - 1; }
+        var ts: int64 := self.Lookup(self.sn_sVal(tn), self.sn_sLen(tn));
+        if (ts < 0) { return 0 - 1; }
+        return self.SymNodeIdx(ts);
+      }
+      return 0 - 1;
+    }
+    var eSym: int64 := self._exprUserSym(recv);
+    if (eSym < 0) { return 0 - 1; }
+    return self.SymNodeIdx(eSym);
+  }
+
+  // #2926: Gehoert dieser Deklarationsknoten zu DIESEM Baum?
+  //
+  // `SymNodeIdx` ist modulrelativ: ueber eine Unitgrenze zeigt er in einen
+  // fremden Baum (#1221). Wer ihn ungeprueft auf die eigene Arena anwendet,
+  // liest irgendeinen Knoten -- unter @flight_crit hiess das: der Rumpf einer
+  // fremden Funktion wurde nie gesehen, die dafuer vorgesehene Unit-Meldung
+  // nie erreicht, und der Aufruf ging still durch.
+  //
+  // Dieselbe Pruefung wie in _zerlegungGibtPaar (#1221): richtige Knotenart UND
+  // derselbe Name. Trifft beides zu, gehoert der Knoten hierher.
+  fn _fcKnotenGehoertHierher(declNi: int64, nm: pchar, nl: int64): int64 {
+    if (declNi < 0) { return 0; }
+    if (declNi >= self.pNodeCount) { return 0; }
+    if (self.sn_kind(declNi) != SNK_FUNC_DECL) { return 0; }
+    if (self._strNEq(self.sn_sVal(declNi), self.sn_sLen(declNi), nm, nl) == 0) { return 0; }
+    return 1;
   }
 
   // Ein Aufruf aus einer @flight_crit-Funktion heraus.
@@ -8220,7 +8326,11 @@ pub type Sema = class {
     }
     if (sk != SYM_FUNC) { return; }
     var declNi: int64 := self.SymNodeIdx(sym);
-    if (declNi >= 0) {
+    // #2926: `declNi >= 0` hiess bis 1.3.3B "der Rumpf liegt vor". Das stimmt
+    // nur fuer die eigene Unit -- bei einem Import AUS QUELLTEXT ist der Index
+    // nicht negativ, sondern zeigt in den fremden Baum. Dann greift jetzt
+    // derselbe Zweig wie bei declNi < 0 und die Unit-Meldung erscheint.
+    if (self._fcKnotenGehoertHierher(declNi, nm, nl) != 0) {
       if (self._fcBesucht(declNi) != 0) { return; }   // Zyklus
       self._fcMerke(declNi);
       // #1701: Die Meldung soll sagen, dass sie ueber eine Aufrufkette kommt —
@@ -8231,9 +8341,50 @@ pub type Sema = class {
       self.fcTiefe := self.fcTiefe - 1;
       return;
     }
-    // declNi < 0: importiert oder vorkompiliert — der Rumpf liegt nicht vor.
+    // Der Rumpf liegt nicht vor: importiert, vorkompiliert, oder der Index
+    // gehoert zu einem FREMDEN Baum (#2926) -- in allen drei Faellen ist von
+    // hier aus nichts nachweisbar.
     self._errorNodeName("Aufruf unter @flight_crit ist nicht nachweisbar: die gerufene Funktion liegt in einer anderen Unit. Zeichne sie selbst mit @flight_crit aus, dann gilt die Zusage auch dort"c,
                         rufNi, nm, nl);
+  }
+
+  // #2925: Dem Methodenaufruf folgen.
+  //
+  // Der Weg ist derselbe, den _checkInstanceMethodArity fuer die Stelligkeit
+  // geht: Empfaenger -> Klassendeklaration -> Methode in der Vererbungskette
+  // (_methodOwnerNi). Gefunden wird der Rumpf und mit derselben Besuchsliste
+  // begangen wie bei einer freien Funktion, also mit Zyklusschutz.
+  //
+  // Nicht bestimmbarer Empfaenger (fremde Unit, Funktionszeiger, unbekannter
+  // Typ) heisst NICHT "harmlos": dann steht dieselbe Meldung wie fuer eine
+  // Funktion aus einer anderen Unit -- nachweisbar ist von hier aus nichts.
+  fn _pruefeFlightCritMethode(ni: int64) {
+    var mnm: pchar := self.sn_sVal(ni);
+    var mnl: int64 := self.sn_sLen(ni);
+    if (mnl <= 0) { return; }
+    var recv: int64 := self.sn_c0(ni);
+    if (self.sn_iVal(ni) == 3) { recv := 0 - 1; }     // super.M(...)
+    var cDecl: int64 := self._fcKlasseVonEmpfaenger(recv);
+    if (cDecl < 0 || cDecl >= self.pNodeCount || self.sn_kind(cDecl) != SNK_TYPE_DECL) {
+      self._errorNodeName("Aufruf unter @flight_crit ist nicht nachweisbar: die Klasse der gerufenen Methode liegt nicht in dieser Unit. Zeichne die Methode selbst mit @flight_crit aus, dann gilt die Zusage auch dort"c,
+                          ni, mnm, mnl);
+      return;
+    }
+    var owner: int64 := self._methodOwnerNi(cDecl, mnm, mnl);
+    if (owner < 0) { return; }                        // kein Methodeneintrag: sema meldet das anderswo
+    var m: int64 := self.sn_c1(owner);
+    while (m >= 0) {
+      if (self.sn_kind(m) == SNK_FUNC_DECL
+          && self._strNEq(self.sn_sVal(m), self.sn_sLen(m), mnm, mnl) != 0) {
+        if (self._fcBesucht(m) != 0) { return; }      // Zyklus
+        self._fcMerke(m);
+        self.fcTiefe := self.fcTiefe + 1;
+        self._pruefeFlightCritKette(self.sn_c2(m));   // c2 = Rumpf
+        self.fcTiefe := self.fcTiefe - 1;
+        return;
+      }
+      m := self.sn_next(m);
+    }
   }
 
   fn _pruefeFlightCrit(ni: int64) {
@@ -8274,7 +8425,20 @@ pub type Sema = class {
       // Namen gegen eine feste Liste halten; wer c0 als Ziel AUFLOEST, meldet
       // dagegen das Argument. Genau das ist beim ersten Anlauf passiert:
       // `poke64(p, s)` wurde als indirekter Aufruf von `p` beanstandet.
-      if (self.sn_sLen(ni) > 0) {
+      // #2925: Ein METHODENAUFRUF traegt seinen Namen ebenfalls am
+      // Aufrufknoten, aber die Methode steht nicht in der Symboltabelle.
+      // `Lookup` gab -1, danach meldete der Zweig fuer den indirekten Aufruf
+      // nur bei einer lokalen Bindung -- ein Methodenname ist keine, also
+      // `return` ohne Meldung. Gemessen gingen `self.helfer()` und
+      // `obj.helfer()` samt allem darunter still durch, waehrend derselbe
+      // `mmap` direkt im Rumpf gemeldet wurde.
+      //
+      // iVal am Aufrufknoten: 0 = freie Funktion, 3 = `super.M(...)` (ohne
+      // Empfaengerknoten), sonst Methodenaufruf -- dieselbe Lesart wie
+      // _checkExpr.
+      if (self.sn_iVal(ni) != 0) {
+        self._pruefeFlightCritMethode(ni);
+      } else if (self.sn_sLen(ni) > 0) {
         self._pruefeFlightCritZiel(ni, self.sn_sVal(ni), self.sn_sLen(ni));
       } else if (callee >= 0 && self.sn_kind(callee) == SNK_IDENT) {
         self._pruefeFlightCritZiel(ni, self.sn_sVal(callee), self.sn_sLen(callee));
@@ -10124,7 +10288,7 @@ pub type Sema = class {
     self._regBuiltin("sys_priority");
     self._regBuiltin("sys_signal_mask");
     // Memory
-    self._regBuiltin("mmap");
+    self._regBuiltinHeap("mmap");
     self._regBuiltin("munmap");
     self._regBuiltin("poke8");
     self._regBuiltin("poke16");
@@ -10171,14 +10335,14 @@ pub type Sema = class {
     self._regBuiltin("StrEq");
     self._regBuiltin("StrStartsWith");
     self._regBuiltin("StrEndsWith");
-    self._regBuiltin("StrConcat");
-    self._regBuiltin("StrCopy");
-    self._regBuiltin("StrSub");
-    self._regBuiltin("StrTrim");
-    self._regBuiltin("StrSplit");
+    self._regBuiltinHeap("StrConcat");
+    self._regBuiltinHeap("StrCopy");
+    self._regBuiltinHeap("StrSub");
+    self._regBuiltinHeap("StrTrim");
+    self._regBuiltinHeap("StrSplit");
     self._regBuiltin("StrAppendStr");
-    self._regBuiltin("IntToStr");
-    self._regBuiltin("FloatToStr");
+    self._regBuiltinHeap("IntToStr");
+    self._regBuiltinHeap("FloatToStr");
     // Control
     self._regBuiltin("panic");
     self._regBuiltin("exit");
@@ -10208,7 +10372,7 @@ pub type Sema = class {
     self._regBuiltin("assertNotZero");
     self._regBuiltin("assertTrue");
     // File / Env (std.fs, std.env)
-    self._regBuiltin("FileReadAll");
+    self._regBuiltinHeap("FileReadAll");
     self._regBuiltin("FileSize");
     self._regBuiltin("FileWriteAll");
     self._regBuiltin("VerifyIntegrity");   // #1363
@@ -10253,7 +10417,7 @@ pub type Sema = class {
     self._regBuiltin("memset");
     self._regBuiltin("breakpoint");
     self._regBuiltin("Println");
-    self._regBuiltin("StrFromInt");
+    self._regBuiltinHeap("StrFromInt");
     self._regBuiltin("Random");
     self._regBuiltin("RandomSeed");
     self._regBuiltin("GetArg");
@@ -10412,8 +10576,8 @@ pub type Sema = class {
     self._regBuiltin("atomic_fetch_add");
     // WP-BC-51: array builtins
     self._regBuiltin("len");
-    self._regBuiltin("push");
-    self._regBuiltin("append");
+    self._regBuiltinHeap("push");
+    self._regBuiltinHeap("append");
     self._regBuiltin("pop");
     self._regBuiltin("cap");
     // free ist bewusst KEIN Builtin: welche Freigabe richtig ist, haengt am
@@ -10459,7 +10623,7 @@ pub type Sema = class {
     // arm64-test builtins
     self._regBuiltin("PrintLn");
     self._regBuiltin("StrAppend");
-    self._regBuiltin("StrNew");
+    self._regBuiltinHeap("StrNew");
     self._regBuiltin("StrSetChar");
     self._regBuiltin("buf_put_byte");
     self._regBuiltin("buf_get_byte");
@@ -10572,10 +10736,10 @@ pub type Sema = class {
     self._regBuiltin("sys_setpriority");
     self._regBuiltin("sys_getcpu");
     // WP-9: erweiterte Memory-Operationen
-    self._regBuiltin("sys_mremap");
+    self._regBuiltinHeap("sys_mremap");
     self._regBuiltin("sys_madvise");
     self._regBuiltin("sys_msync");
-    self._regBuiltin("sys_memfd_create");
+    self._regBuiltinHeap("sys_memfd_create");
     self._regBuiltin("sys_mlock");
     self._regBuiltin("sys_munlock");
     self._regBuiltin("sys_mincore");
@@ -10591,7 +10755,7 @@ pub type Sema = class {
     self._regBuiltin("sys_mq_getsetattr");
     // WP-12: SysV IPC — Shared Memory, Semaphore, Message Queues
     self._regBuiltin("sys_shmget");
-    self._regBuiltin("sys_shmat");
+    self._regBuiltinHeap("sys_shmat");
     self._regBuiltin("sys_shmctl");
     self._regBuiltin("sys_shmdt");
     self._regBuiltin("sys_semget");
@@ -10804,6 +10968,10 @@ pub type Sema = class {
     self.symHBkt  := alloc(self.symHCap * 8);
     self.fcSeen      := alloc(512 * 8);   // #1701
     self.fcSeenCount := 0;
+    self.fcSeenCap   := 512;              // #2927: waechst in _fcMerke
+    self.heapBiTab   := alloc(32 * 16);   // #2928
+    self.heapBiCount := 0;
+    self.heapBiCap   := 32;
     self.fcTiefe     := 0;
     self.fcBody      := 0 - 1;
 

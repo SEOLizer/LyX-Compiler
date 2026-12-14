@@ -22,7 +22,8 @@ cd "$ROOT" || exit 1
 python3 - <<'PY'
 import re, sys
 
-sema  = set(re.findall(r'_regBuiltin\("([A-Za-z_0-9]+)"', open('src/sema.lyx', encoding='utf-8', errors='replace').read()))
+# #2928: _regBuiltinHeap ist die zweite Anmeldeform (allozierende Builtins).
+sema  = set(re.findall(r'_regBuiltin(?:Heap)?\("([A-Za-z_0-9]+)"', open('src/sema.lyx', encoding='utf-8', errors='replace').read()))
 lower = set(re.findall(r'seq\(fname, fnlen, "([A-Za-z_0-9]+)"', open('src/ir_lower.lyx', encoding='utf-8', errors='replace').read()))
 ist   = sema - lower
 
