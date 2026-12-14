@@ -96,6 +96,28 @@ if os.path.exists(ci):
         komp('application', mo.group(1), mo.group(2), f'https://github.com/{mo.group(1)}',
              ['MIT'], anmerkung='NICHT auf Commit-SHA gepinnt -- ein verschobener Tag aendert den Lauf.')
 
+# Lizenz und Zweck je Python-Eingabe. Bis 1.3.2F stand hier EIN Satz fuer
+# JEDE Zeile aus requirements-ci.txt: Lizenz BSD-3-Clause und die Anmerkung
+# "Referenz der Messung in tests/lyx_units_fuzz_test.sh (#1933)". Das war
+# richtig, solange nur numpy und scipy dort standen, und wurde mit dem ersten
+# weiteren Paket zur Falschaussage -- jaxlib steht unter Apache-2.0 und hat mit
+# dem Fuzz-Test nichts zu tun. Eine SBOM, die eine falsche Lizenz nennt, ist
+# schaedlicher als eine, die keine nennt.
+#
+# Ein unbekanntes Paket bekommt deshalb NOASSERTION und einen Hinweis, statt
+# still die Angaben des Nachbarn zu erben; tests/sbom_test.sh wird dadurch rot,
+# und wer ein Paket aufnimmt, traegt es hier ein.
+PY_ANGABEN = {
+    'numpy': (['BSD-3-Clause'],
+              'Referenz der Messung in tests/lyx_units_fuzz_test.sh (#1933).'),
+    'scipy': (['BSD-3-Clause'],
+              'Zweite, unabhaengige Referenz neben numpy in '
+              'tests/lyx_units_fuzz_test.sh (#1933).'),
+    'jaxlib': (['Apache-2.0'],
+               'Traegt den MLIR/StableHLO-Leser (_stablehlo.so) fuer die externe '
+               'Syntaxabnahme in tests/lib/stablehlo_abnahme.py (#2808).'),
+}
+
 req = 'requirements-ci.txt'
 if os.path.exists(req):
     for zeile in open(req, encoding='utf-8'):
@@ -103,11 +125,13 @@ if os.path.exists(req):
         if not zeile or zeile.startswith('#'):
             continue
         name, _, ver = zeile.partition('==')
+        lizenz, zweck = PY_ANGABEN.get(
+            name, (['NOASSERTION'], 'Zweck in requirements-ci.txt nachlesen -- '
+                                    'dieses Paket steht noch nicht in PY_ANGABEN.'))
         komp('library', name, ver or 'nicht festgeschrieben',
              f'https://pypi.org/project/{name}/',
-             ['BSD-3-Clause'],
-             anmerkung='Referenz der Messung in tests/lyx_units_fuzz_test.sh (#1933). '
-                       'Hashes fehlen noch, siehe requirements-ci.txt.')
+             lizenz,
+             anmerkung=zweck + ' Hashes fehlen noch, siehe requirements-ci.txt.')
 
 # ── Vertrauensanker ───────────────────────────────────────────────────────
 if os.path.exists('src/lyxc_bootstrap'):
