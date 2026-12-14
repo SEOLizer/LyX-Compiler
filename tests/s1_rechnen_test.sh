@@ -39,7 +39,7 @@ cat > "$TMP/sort.lyx" <<'L'
 unit sort;
 import std.sort;
 import std.alloc;
-import std.os;
+import std.time;
 var zeit: int64;
 fn pruefe(n: pchar, anzahl: int64, art: int64) {
   var a: int64 := alloc(anzahl * 8);
@@ -56,9 +56,9 @@ fn pruefe(n: pchar, anzahl: int64, art: int64) {
     summe += v;
     i += 1;
   }
-  var t0: int64 := time_ms();
+  var t0: int64 := NowUs();
   SortInt64(a, anzahl);
-  zeit := time_ms() - t0;
+  zeit := NowUs() - t0;
   var geordnet: int64 := 1;
   var s2: int64 := 0;
   i := 0;
@@ -84,7 +84,7 @@ fn main(): int64 {
     r += 1;
   }
   PrintStr("verhaeltnis="c);
-  if (tg <= tz * 4 + 20) { PrintLn("1"c); } else { PrintLn(IntToStr(tg)); }
+  if (tg <= tz * 4 + 20000) { PrintLn("1"c); } else { PrintLn(IntToStr(tg)); }
   pruefe("wenige"c, 100000, 2);
   pruefe("fallend"c, 100000, 3);
   pruefe("klein"c, 7, 1);
