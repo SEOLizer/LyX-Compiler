@@ -5,6 +5,7 @@
 set -u
 cd "$(dirname "$0")/.." || exit 1
 LYXC="${LYXC:-./lyxc}"
+_g="tests/lib/lyxc_guard.sh"; . "$_g"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 ulimit -c 0

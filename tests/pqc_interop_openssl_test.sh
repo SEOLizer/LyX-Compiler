@@ -7,6 +7,7 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
+_g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"
 v="$(openssl version 2>/dev/null | awk '{print $2}')"
 case "$v" in
   3.[5-9]*|3.[1-9][0-9]*|[4-9].*) ;;
