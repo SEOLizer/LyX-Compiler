@@ -100,9 +100,14 @@ case "$aus4" in *"d=-1"*) ok "veraenderte Codeseite wird weiter erkannt" ;; *) n
 echo "=== #2945: erklaerte, aber nicht gebrauchte Capabilities ==="
 
 uebersetze() { # datei, ziel
+  rm -f "$2"
   "$LYXC" --std-path="$ROOT" "$1" -o "$2" > "$TMP/ub.log" 2>&1
   UBRC=$?
 }
+# Schweigen zaehlt nur, wenn ueberhaupt uebersetzt wurde: eine gescheiterte
+# Uebersetzung meldet ebenfalls null Warnungen und wuerde jeden Schweige-Test
+# still gruen faerben.
+erzeugt() { [ -f "$1" ] && [ "$UBRC" = "0" ]; }
 regeln() { grep -oE "seccomp \(SECCOMP_RET_[A-Z_]+, [0-9]+ Regeln\)" "$TMP/ub.log" | grep -oE "[0-9]+ Regeln" | grep -oE "[0-9]+"; }
 meldungen() { grep -c "warning: Capability" "$TMP/ub.log"; }
 
@@ -191,12 +196,77 @@ cat > "$TMP/ffi.lyx" <<'EOF'
 unit main;
 import std.io;
 @capabilities([system.exit, fs.read])
-extern fn getpid(): int64 @cap(system.config);
+extern fn getpid(): int64 link "libc.so.6";
 fn main(): int64 { PrintLn(1); return 0; }
 EOF
 uebersetze "$TMP/ffi.lyx" "$TMP/ffi"
-if [ "$(meldungen)" = "0" ]; then ok "mit extern fn schweigt die Pruefung (nicht entscheidbar)"
-else no "mit extern fn schweigt die Pruefung" "$(grep 'warning: Capability' "$TMP/ub.log" | head -1)"; fi
+if ! erzeugt "$TMP/ffi"; then
+  no "mit extern fn: Uebersetzung gelingt" "$(grep -m1 -iE 'error|Parse' "$TMP/ub.log")"
+elif [ "$(meldungen)" = "0" ]; then
+  ok "mit extern fn schweigt die Pruefung (nicht entscheidbar)"
+else
+  no "mit extern fn schweigt die Pruefung" "$(grep 'warning: Capability' "$TMP/ub.log" | head -1)"
+fi
+
+# #2945 Punkt 3: der Audit-Block muss die Zahl zeigen. Ohne sie ist
+# "+ fs.read" nicht von "+ fs.read, nie ausgeuebt" zu unterscheiden -- genau
+# das war der Vorwurf im Issue.
+uebersetze "$TMP/weit.lyx" "$TMP/weit"
+zeile="$(grep -E "^\s*\+ fs\.read" "$TMP/ub.log" | head -1)"
+case "$zeile" in
+  *"0 von "*"UNGENUTZT"*) ok "Audit-Block: ungenutztes Recht traegt die Zahl 0 und den Vermerk" ;;
+  *) no "Audit-Block: ungenutztes Recht traegt die Zahl" "${zeile:-keine Zeile fuer fs.read}" ;;
+esac
+
+uebersetze "$TMP/genutzt.lyx" "$TMP/genutzt"
+zeile2="$(grep -E "^\s*\+ fs\.read" "$TMP/ub.log" | head -1)"
+# Die Gegenseite: dieselbe Zeile muss beim gebrauchten Recht eine Zahl > 0
+# tragen UND den Vermerk NICHT. Ein Test nur auf "UNGENUTZT fehlt" waere auch
+# von einer Zeile ohne jede Zahl erfuellt.
+zahl="$(printf '%s' "$zeile2" | grep -oE "\(([0-9]+) von" | grep -oE "[0-9]+")"
+if [ -n "$zahl" ] && [ "$zahl" -gt 0 ]; then
+  case "$zeile2" in
+    *UNGENUTZT*) no "Audit-Block: gebrauchtes Recht ohne Vermerk" "$zeile2" ;;
+    *) ok "Audit-Block: gebrauchtes Recht traegt $zahl ausgeuebte Syscalls, ohne Vermerk" ;;
+  esac
+else
+  no "Audit-Block: gebrauchtes Recht traegt eine Zahl > 0" "${zeile2:-keine Zeile fuer fs.read}"
+fi
+
+# Ein Recht, das allein gar keinen Syscall freigibt, darf nicht als
+# "0 von 0" und damit faelschlich wie "ungenutzt" dastehen.
+zeile3="$(grep -E "^\s*\+ system\.exit" "$TMP/ub.log" | head -1)"
+case "$zeile3" in
+  *"gibt keinen Syscall allein frei"*) ok "Audit-Block: Recht ohne eigenen Syscall ist als solches benannt" ;;
+  *UNGENUTZT*) no "Audit-Block: Recht ohne eigenen Syscall" "faelschlich als ungenutzt: $zeile3" ;;
+  *) no "Audit-Block: Recht ohne eigenen Syscall" "${zeile3:-keine Zeile fuer system.exit}" ;;
+esac
+
+# Und wo nichts gemessen werden kann, steht genau das -- nicht eine 0.
+# `extern fn` taugt dafuer NICHT: damit schaltet die Haertung ganz ab
+# ("Capability-Modell: NONE"), es gibt dann gar keine Liste. Messbar ist der
+# Fall an `@uses_caller_cap`: die Haertung laeuft, die Messung nicht.
+cat > "$TMP/ucc.lyx" <<'EOF'
+unit main;
+import std.io;
+@uses_caller_cap([fs.read])
+fn helfer(): int64 { return 7; }
+@capabilities([system.exit, fs.read])
+fn main(): int64 { PrintLn(helfer()); return 0; }
+EOF
+uebersetze "$TMP/ucc.lyx" "$TMP/ucc"
+if erzeugt "$TMP/ucc"; then
+  zeile4="$(grep -E "^\s*\+ fs\.read" "$TMP/ub.log" | head -1)"
+  case "$zeile4" in
+    *"nicht entscheidbar"*) ok "Audit-Block: nicht messbarer Fall wird als unentscheidbar ausgewiesen" ;;
+    *0*UNGENUTZT*) no "Audit-Block: nicht messbarer Fall" "faelschlich als ungenutzt gezaehlt: $zeile4" ;;
+    *) no "Audit-Block: nicht messbarer Fall" "${zeile4:-keine Zeile fuer fs.read}" ;;
+  esac
+  if [ "$(meldungen)" = "0" ]; then ok "mit @uses_caller_cap schweigt die Warnung"
+  else no "mit @uses_caller_cap schweigt die Warnung" "$(grep 'warning: Capability' "$TMP/ub.log" | head -1)"; fi
+else
+  no "Audit-Block: nicht messbarer Fall" "ucc.lyx uebersetzt nicht: $(grep -m1 -iE 'error|Parse' "$TMP/ub.log")"
+fi
 
 # Gemessene Grenze, hier festgehalten statt verschwiegen: ist ein Netzrecht
 # dabei, emittiert der Codegen den Proxy, dessen Schleife `read` ausuebt --
