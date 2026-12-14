@@ -209,7 +209,8 @@ fn isoJoinPath(prefix: int64, plen: int64, suffix: int64, slen: int64): int64 {
 
 // ============================================================================
 // BFS-Hilfsfunktion: Verarbeitet einen Verzeichnissektor.
-// ctx (ScanCtx, 48 Bytes): [0]=raw [8]=entries [16]=count [24]=queue [32]=qTail [40]=n
+// ctx (ScanCtx, 56 Bytes): [0]=raw [8]=entries [16]=count [24]=queue [32]=qTail [40]=n
+//                           [48]=abgeschnitten (#3104)
 // Schreibt count und qTail zurück in ctx.
 // ============================================================================
 fn isoScanDir(ctx: int64, dirLBA: int64, dirLen: int64, dirPath: int64): void {
@@ -219,6 +220,7 @@ fn isoScanDir(ctx: int64, dirLBA: int64, dirLen: int64, dirPath: int64): void {
     var queue:    int64 := peek64(ctx + 24);
     var qTail:    int64 := peek64(ctx + 32);
     var n:        int64 := peek64(ctx + 40);
+    var trunc:    int64 := peek64(ctx + 48);
     var dirStart: int64 := dirLBA * ISO_SECTOR;
     var plen:     int64 := StrLen(dirPath);
     var pos:      int64 := 0;
@@ -248,12 +250,39 @@ fn isoScanDir(ctx: int64, dirLBA: int64, dirLen: int64, dirPath: int64): void {
                     if (qTail < ISO_MAX_DIRS) {
                         var fileLBA: int64 := isoReadU32LE(recBase, 2);
                         var fileLen: int64 := isoReadU32LE(recBase, 10);
-                        var subPath: int64 := isoJoinPath(dirPath, plen, nameSrc, effLen);
+                        // #2993: Ein Verzeichnis DIREKT unter der Wurzel traegt
+                        // seinen Namen ohne fuehrenden Schraegstrich -- sonst
+                        // beginnt jeder Pfad darunter mit einem, waehrend
+                        // Dateien in der Wurzel (plen == 0, Zweig unten) ohne
+                        // einen gefuehrt werden. Genau diese Ungleichheit war
+                        // der Befund: IsoName gab `CONFIG.INI`, aber
+                        // `/BOOT/GRUB/GRUB.CFG`, und IsoFind traf denselben
+                        // Pfad nur in einer der beiden Schreibweisen. Die
+                        // schraegstrichlose Form ist die massgebliche, weil
+                        // IsoWriterAdd schon so aufgerufen wird -- eine
+                        // IsoName-Ausgabe ist damit unveraendert als
+                        // IsoFind-Eingabe UND als Schreibname brauchbar.
+                        var subPath: int64 := 0;
+                        if (plen == 0) {
+                            subPath := isoStrdup(nameSrc, effLen);
+                        } else {
+                            subPath := isoJoinPath(dirPath, plen, nameSrc, effLen);
+                        }
                         var qe:      int64 := qTail * 24;
                         poke64(queue + qe,      fileLBA);
                         poke64(queue + qe + 8,  fileLen);
                         poke64(queue + qe + 16, subPath);
                         qTail += 1;
+                    } else {
+                        // #3104: Die Grenze greift LAUT. Bis 1.3.3B stand hier
+                        // kein else-Zweig: das Verzeichnis wurde nicht
+                        // eingereiht und nichts vermerkt, IsoOpenEx gab einen
+                        // gueltigen Handle und ISO_ERR_OK. Gemessen ergaben 300
+                        // Verzeichnisse 255 Dateien mit grund=0 -- eine Liste,
+                        // die wie eine vollstaendige aussieht. Ein IsoFind auf
+                        // eine der verworfenen Dateien meldete -1, also "nicht
+                        // im Abbild" statt "Grenze erreicht".
+                        trunc := 1;
                     }
                 } else {
                     if (count < ISO_MAX_ENTRIES) {
@@ -272,6 +301,12 @@ fn isoScanDir(ctx: int64, dirLBA: int64, dirLen: int64, dirPath: int64): void {
                         poke64(entry + 24, 0);
                         poke64(entry + 32, 0);
                         count += 1;
+                    } else {
+                        // #3104: dieselbe Luecke an der Eintragsgrenze. Der
+                        // WRITER gibt hier seit jeher ISO_ERR_FULL zurueck
+                        // (IsoWriterAdd); Lesen und Schreiben verhielten sich
+                        // an derselben Grenze uneinheitlich.
+                        trunc := 1;
                     }
                 }
             }
@@ -281,6 +316,7 @@ fn isoScanDir(ctx: int64, dirLBA: int64, dirLen: int64, dirPath: int64): void {
 
     poke64(ctx + 16, count);
     poke64(ctx + 32, qTail);
+    poke64(ctx + 48, trunc);
 }
 
 // ============================================================================
@@ -335,12 +371,15 @@ pub fn IsoOpenEx(path: pchar, errOut: int64): int64 {
         free(raw, fsize + 1); isoSetErr(errOut, ISO_ERR_NOTISO); return 0;
     }
 
-    var handle:  int64 := alloc(40);
+    // Handle (48 Bytes): [0]=raw [8]=n [16]=entries [24]=count
+    //                     [32]=abgeschnitten (#3104)
+    var handle:  int64 := alloc(48);
     var entries: int64 := alloc(ISO_MAX_ENTRIES * 40);
     poke64(handle,      raw);
     poke64(handle + 8,  n);
     poke64(handle + 16, entries);
     poke64(handle + 24, 0);
+    poke64(handle + 32, 0);
 
     var rootRec:    int64 := pvd + 156;
     var rootLBA:    int64 := isoReadU32LE(rootRec, 2);
@@ -369,13 +408,14 @@ pub fn IsoOpenEx(path: pchar, errOut: int64): int64 {
     poke64(queue + 16, rootPath);
 
     // ScanCtx: [0]=raw [8]=entries [16]=count [24]=queue [32]=qTail [40]=n
-    var ctx: int64 := alloc(48);
+    var ctx: int64 := alloc(56);
     poke64(ctx,      raw);
     poke64(ctx + 8,  entries);
     poke64(ctx + 16, 0);
     poke64(ctx + 24, queue);
     poke64(ctx + 32, 1);
     poke64(ctx + 40, n);
+    poke64(ctx + 48, 0);
 
     var bfsi:    int64 := 0;
     var bfsDone: int64 := 0;
@@ -399,6 +439,11 @@ pub fn IsoOpenEx(path: pchar, errOut: int64): int64 {
             free(dirPath2, StrLen(dirPath2) + 1);
             bfsi += 1;
         } else {
+            // #3104: Stehen noch Verzeichnisse in der Schlange, die wegen
+            // ISO_MAX_DIRS nicht mehr besucht werden, ist das Abbild
+            // unvollstaendig eingelesen -- auch dann, wenn beim Einreihen noch
+            // Platz war.
+            if (bfsi < qTailCur) { poke64(ctx + 48, 1); }
             bfsDone := 1;
         }
     }
@@ -411,10 +456,12 @@ pub fn IsoOpenEx(path: pchar, errOut: int64): int64 {
     }
 
     var finalCount: int64 := peek64(ctx + 16);
-    free(ctx, 48);
+    var finalTrunc: int64 := peek64(ctx + 48);
+    free(ctx, 56);
     free(queue, ISO_MAX_DIRS * 24);
 
     poke64(handle + 24, finalCount);
+    poke64(handle + 32, finalTrunc);
     isoSetErr(errOut, ISO_ERR_OK);
     return handle;
 }
@@ -438,12 +485,28 @@ pub fn IsoClose(handle: int64): void {
     free(entries, ISO_MAX_ENTRIES * 40);
     // raw war alloc(fsize + 1); handle+8 haelt n <= fsize.
     free(peek64(handle), peek64(handle + 8) + 1);
-    free(handle, 40);
+    free(handle, 48);
 }
 
 pub fn IsoCount(handle: int64): int64 {
     if (handle == 0) { return 0; }
     return peek64(handle + 24);
+}
+
+// #3104: Sagt, ob das Abbild VOLLSTAENDIG eingelesen wurde.
+//
+// 0 = vollstaendig, 1 = eine der beiden Grenzen hat gegriffen (ISO_MAX_DIRS
+// oder ISO_MAX_ENTRIES), es fehlen also Eintraege in der Liste. Bis 1.3.3B war
+// das von aussen nicht feststellbar: IsoOpenEx lieferte einen gueltigen Handle
+// und ISO_ERR_OK, und 300 Verzeichnisse ergaben 255 Dateien.
+//
+// Bewusst eine Abfrage am Handle und KEIN neuer Fehlercode: ein Teilerfolg
+// ueber errOut haette jeden bestehenden Aufrufer gebrochen, der nur auf 0
+// prueft. Die Grenzen selbst bleiben, wo sie sind -- sie werden sichtbar, nicht
+// angehoben.
+pub fn IsoTruncated(handle: int64): int64 {
+    if (handle == 0) { return 0; }
+    return peek64(handle + 32);
 }
 
 pub fn IsoName(handle: int64, idx: int64): int64 {
@@ -476,11 +539,28 @@ pub fn IsoRead(handle: int64, idx: int64, outBuf: int64, maxLen: int64): int64 {
     return dataLen;
 }
 
+// #2993: IsoFind nimmt den Namen in der Form an, in der er GESCHRIEBEN wurde.
+//
+// Gemessen bis 1.3.3B: `IsoWriterAdd(w, "config.ini", …)` legte `CONFIG.INI`
+// an, `IsoFind(h, "config.ini")` lieferte -1 -- wer dieselbe Zeichenkette zum
+// Schreiben und zum Suchen benutzte, fand seine eigene Datei nicht. Der
+// Writer normalisiert (Grossbuchstaben, d-characters), die Suche tat es nicht.
+// Zwei Zugestaendnisse an die Eingabe, beide verlustfrei:
+//
+//   * ein fuehrender Schraegstrich wird uebergangen (`/README.TXT` findet
+//     `README.TXT`), damit Aufrufer, die die alte IsoName-Ausgabe gespeichert
+//     haben, weiterhin treffen;
+//   * verglichen wird ohne Ruecksicht auf Gross- und Kleinschreibung, weil im
+//     Abbild nur die normalisierte Form stehen KANN.
+//
+// Die Versions-Endung `;1` wird weiterhin beim Einlesen entfernt
+// (isoStripVersion), nicht hier -- das ist dokumentiert und richtig.
 pub fn IsoFind(handle: int64, name: pchar): int64 {
   var nameAdr: int64 := name as int64;   // #1613
     if (handle == 0) { return 0 - 1; }
     var count:   int64 := peek64(handle + 24);
     var entries: int64 := peek64(handle + 16);
+    if (peek8(nameAdr) == 0x2F) { nameAdr := nameAdr + 1; }
     var nlen:    int64 := StrLen(nameAdr);
     var i: int64 := 0;
     while (i < count) {
@@ -491,7 +571,7 @@ pub fn IsoFind(handle: int64, name: pchar): int64 {
                 var isMatch: int64 := 1;
                 var k: int64 := 0;
                 while (k < nlen) {
-                    if (peek8(ename + k) != peek8(nameAdr + k)) { isMatch := 0; }
+                    if (isoToUpper(peek8(ename + k)) != isoToUpper(peek8(nameAdr + k))) { isMatch := 0; }
                     k += 1;
                 }
                 if (isMatch == 1) { return i; }
@@ -543,9 +623,20 @@ fn isoRecCmp(aP: int64, aLen: int64, bP: int64, bLen: int64): int64 {
 // Verzeichnisnamen nach Level 1: Grossbuchstaben, d-characters, hoechstens 8
 // Zeichen, KEIN Punkt. Der Punkt ist im Dateinamen der Trenner zur Erweiterung
 // und in einem Verzeichnisnamen nach Level 1 nicht zulaessig.
+// #3105: Ein zu langer Verzeichnisname wird GEMELDET (Rueckgabe -1), nicht
+// still auf 8 Zeichen gekuerzt. Bis 1.3.3B fielen `unterordner1/` und
+// `unterordner2/` beide zu `UNTERORD/` zusammen -- alle Aufrufe gaben
+// ISO_ERR_OK, IsoWriterSave auch, und am Erzeugnis gab es nur EIN Verzeichnis
+// (mit isoinfo -l gegengelesen). Dieselbe Fehlerklasse wie #1401, nur eine
+// Ebene hoeher: dort wurde ein zu langer DATEINAME abgewiesen
+// (ISO_ERR_NAMETOOLONG), der Verzeichnisname daneben nicht. Lesen und
+// Schreiben derselben Unit widersprachen sich damit an derselben Grenze.
+//
+// Rueckgabe: Laenge des normalisierten Namens, 0 bei leerem Namen,
+// -1 wenn er nicht in 8 Zeichen passt.
 fn isoDirNameNorm(dst: int64, src: int64, slen: int64): int64 {
+    if (slen > 8) { return 0 - 1; }
     var n: int64 := slen;
-    if (n > 8) { n := 8; }
     var i: int64 := 0;
     while (i < n) {
         var c: int64 := isoToUpper(peek8(src + i));
@@ -662,7 +753,10 @@ pub fn IsoWriterAdd(w: int64, name: pchar, data: int64, dataLen: int64): int64 {
             if (segLen > 0) {
                 var dnBuf: int64 := alloc(segLen + 1);
                 var dnLen: int64 := isoDirNameNorm(dnBuf, nameAdr + start, segLen);
-                if (dnLen == 0) {
+                // #3105: -1 heisst "passt nicht in 8 Zeichen", 0 heisst "leer".
+                // Beides ist ISO_ERR_NAMETOOLONG -- derselbe Code, den ein zu
+                // langer Dateiname seit #1401 bekommt.
+                if (dnLen <= 0) {
                     free(dnBuf, segLen + 1);
                     return ISO_ERR_NAMETOOLONG;
                 }
