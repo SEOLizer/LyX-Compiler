@@ -115,13 +115,38 @@ browserlauf() {
   done
   if [ -z "$port" ]; then bad "#2121 $name" "Server kam nicht hoch"; return; fi
   local t0=$(date +%s)
-  ( "$@" "http://127.0.0.1:$port/index.html?grenze=$BGRENZE" > "$TMP/${name}_br.log" 2>&1
+  # #3150: Der Browser laeuft mit einem KURZEN TMPDIR.
+  #
+  # Chrome legt den Unix-Socket seines Process-Singleton unter $TMPDIR ab;
+  # `sun_path` fasst 108 Byte. Im vollen Lauf ist $TMPDIR zwei Ebenen tief:
+  # tests/run_parallel.sh gibt jedem Test ein eigenes
+  # `$TMPDIR/lyxtest-<name>-XXXXXX`, und ein Nachweislauf setzt TMPDIR auf die
+  # grosse Platte (hier /home/andreas/tmp-aurum-nachweis, 32 Zeichen). Chrome
+  # bricht dann beim Start ab, mit rc 134 (SIGABRT) und 227 Byte Ausgabe:
+  #
+  #   FATAL:chrome/browser/process_singleton_posix.cc:315] Socket path too long
+  #
+  # Danach wartete der Wirt seine ganze Frist auf einen Browser, der nicht mehr
+  # lebte -- im Protokoll las sich das als "der Browser hat sich in 240 s nicht
+  # gemeldet", also als Zeitfensterproblem. Unter dem Standard-TMPDIR (/tmp)
+  # war derselbe Test gruen, deshalb allein gruen und nur im Lauf rot.
+  #
+  # Gemessen am 2026-12-14, vier Varianten, EIN Posten unterschieden:
+  #
+  #   TMPDIR lang  + Profil kurz -> rc 134      TMPDIR /tmp + Profil kurz -> rc 0
+  #   TMPDIR lang  + Profil lang -> rc 134      TMPDIR /tmp + Profil lang -> rc 0
+  #
+  # Der PROFILPFAD ist also gleichgueltig; nur $TMPDIR zaehlt. Deshalb wird hier
+  # nicht das Profil verlegt, sondern dem Browser ein kurzes TMPDIR gegeben.
+  local btmp; btmp="$(mktemp -d /tmp/lyxbr-XXXXXX 2>/dev/null || echo /tmp)"
+  ( TMPDIR="$btmp" "$@" "http://127.0.0.1:$port/index.html?grenze=$BGRENZE" > "$TMP/${name}_br.log" 2>&1
     echo "$?" > "$TMP/${name}_rc.txt" ) &
   local bp=$!
   wait $sp 2>/dev/null
   local dauer=$(( $(date +%s) - t0 ))
   kill $bp 2>/dev/null
   local brc; brc="$(cat "$TMP/${name}_rc.txt" 2>/dev/null || echo "<gekillt, kein Code>")"
+  case "$btmp" in /tmp/lyxbr-*) rm -rf "$btmp" ;; esac
   # #3150: diese Zeile steht IMMER im Protokoll, nicht nur im Fehlerfall --
   # ohne sie liess sich der Ausfall vom 2026-12-14 nicht entscheiden.
   echo "INFO $name: ${dauer}s von ${FRIST}s, rc=$brc, Ausgabe $(wc -c < "$TMP/${name}_br.log") Byte, letzte Zeile: $(tail -1 "$TMP/${name}_br.log" 2>/dev/null | cut -c1-160)"
