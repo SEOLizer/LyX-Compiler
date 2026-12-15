@@ -1,0 +1,513 @@
+// std/series.lyx
+// Potenz- und Taylorreihen: Aufstellen, Rechnen, Fehlerschranke, Pade
+
+@description("Power and Taylor series as coefficient fields with expansion point: construction (jets, closed forms), arithmetic (add, multiply, divide, compose, reverse, shift), Lagrange remainder bound, radius estimate, Pade approximation")
+@author("Andreas Roene")
+@copyright("2026 Andreas Roene")
+unit std.series;
+
+import std.math;
+import std.alloc;
+import std.poly;
+import std.linalg;
+
+// ── Darstellung ──────────────────────────────────────────────────────────────
+//
+// Eine Reihe ist ein dichtes f64-Feld c mit n Koeffizienten (wie std.poly:
+// Index = Ordnung, c[0] = Wert am Entwicklungspunkt) plus dem Entwicklungspunkt
+// x0, den der Aufrufer fuehrt. Die Funktionen mit Operanden verschiedenen x0
+// verweigern die Rechnung (false), statt still eine Summe ueber zwei Punkten
+// zu bilden.
+//
+// Abgeschnittene Reihen: Produkte, Quotienten und Verkettungen werden auf nout
+// Glieder abgeschnitten. Ausgabefelder duerfen nicht mit einem Eingabefeld
+// zusammenfallen (Ausnahme: elementweise Operationen wie SeriesDeriv).
+//
+// Die Taylor-Koeffizienten einer Funktion entstehen nicht ueber Differenzen,
+// sondern ueber Jets: die Funktion wird auf der Reihe x0 + t ausgewertet, und
+// jede Elementaroperation rechnet mit abgeschnittenen Reihen. Das ergibt die
+// Ableitungen bis Ordnung n auf Rechengenauigkeit, ohne Ausloeschung.
+// Gegenueber geschachtelten Dualzahlen: std.autodiff kennt nur die erste
+// Ableitung (AdDual* ist ein Paar Wert/Ableitung), Ableitungen hoeherer Ordnung
+// braucht also eine eigene Rechnung, und die ist die Jet-Arithmetik hier.
+//
+// f64-Fallstricke des Compilers (wie in std.linalg und std.poly): Konstanten als
+// Funktionen, negiert wird ueber 0.0 - x, peekf64 wird in eine Variable
+// geschrieben, bevor es in einen Ausdruck geht.
+
+// ── Konstanten und Hilfen ────────────────────────────────────────────────────
+
+fn _seZero(): f64 { return 0.0; }
+fn _seOne(): f64  { return 1.0; }
+fn _seNeg(x: f64): f64 { return 0.0 - x; }
+
+fn _seGet(a: int64, i: int64): f64 {
+  var v: f64 := peekf64(a + i * 8);
+  return v;
+}
+
+fn _seSet(a: int64, i: int64, v: f64): void {
+  pokef64(a + i * 8, v);
+}
+
+fn _seZeroF(a: int64, n: int64): void {
+  var i: int64 := 0;
+  while (i < n) { pokef64(a + i * 8, _seZero()); i := i + 1; }
+}
+
+fn _seCopyF(src: int64, dst: int64, n: int64): void {
+  var i: int64 := 0;
+  while (i < n) { _seSet(dst, i, _seGet(src, i)); i := i + 1; }
+}
+
+fn _seOverlap(p: int64, np: int64, q: int64, nq: int64): bool {
+  if (np < 1 || nq < 1) { return false; }
+  if (p + np * 8 <= q) { return false; }
+  if (q + nq * 8 <= p) { return false; }
+  return true;
+}
+
+// (-1)^k als f64
+fn _seSign(k: int64): f64 {
+  if (k % 2 == 0) { return _seOne(); }
+  return _seNeg(_seOne());
+}
+
+// k! als f64 (k >= 0)
+fn _seFact(k: int64): f64 {
+  var f: f64 := _seOne();
+  var i: int64 := 2;
+  while (i <= k) {
+    f := f * (i as f64);
+    i := i + 1;
+  }
+  return f;
+}
+
+// Produkt zweier abgeschnittener Reihen in out (nout Glieder). out darf keinen
+// Operanden treffen; der Aufrufer prueft das.
+fn _seMulT(a: int64, na: int64, b: int64, nb: int64, out: int64, nout: int64): void {
+  _seZeroF(out, nout);
+  var i: int64 := 0;
+  while (i < na && i < nout) {
+    var ai: f64 := _seGet(a, i);
+    var j: int64 := 0;
+    while (j < nb && i + j < nout) {
+      var cur: f64 := _seGet(out, i + j);
+      _seSet(out, i + j, cur + ai * _seGet(b, j));
+      j := j + 1;
+    }
+    i := i + 1;
+  }
+}
+
+// ── Aufstellen: aus Ableitungen und Jets ─────────────────────────────────────
+
+// c[k] = d[k] / k!: Koeffizienten aus Ableitungswerten d[k] = f^(k)(x0).
+// Der Entwicklungspunkt steht nicht in den Koeffizienten; er fuehrt der Aufrufer.
+pub fn SeriesFromDerivs(d: int64, n: int64, out: int64): bool {
+  if (n < 1) { return false; }
+  if (_seOverlap(out, n, d, n)) { return false; }
+  var k: int64 := 0;
+  while (k < n) {
+    _seSet(out, k, _seGet(d, k) / _seFact(k));
+    k := k + 1;
+  }
+  return true;
+}
+
+// Taylor-Koeffizienten von f um x0 bis Ordnung n-1: f wird auf der Reihe
+// x0 + t ausgewertet (siehe Kopfkommentar). f hat die Signatur
+// fn(u: int64, n: int64, out: int64): bool und schreibt f(u) mit n Gliedern nach out;
+// sie rechnet ausschliesslich mit den Reihenoperationen dieser Unit. Rueckgabe false,
+// wenn f fehlschlaegt.
+pub fn SeriesTaylor(f: fn(int64, int64, int64): bool, x0: f64, n: int64, out: int64): bool {
+  if (n < 1) { return false; }
+  var u: int64 := alloc(n * 8);
+  if (u == 0) { return false; }
+  _seZeroF(u, n);
+  _seSet(u, 0, x0);
+  if (n >= 2) { _seSet(u, 1, _seOne()); }
+  var ok: bool := f(u, n, out);
+  free(u, n * 8);
+  return ok;
+}
+
+// Sonderfall x0 = 0 (Maclaurin-Reihe): SeriesTaylor mit x0 = 0.
+pub fn SeriesMaclaurin(f: fn(int64, int64, int64): bool, n: int64, out: int64): bool {
+  return SeriesTaylor(f, _seZero(), n, out);
+}
+
+// ── Bekannte Reihen in geschlossener Form (x0 = 0) ───────────────────────────
+
+// exp(x) = sum x^k / k!
+pub fn SeriesExp(n: int64, out: int64): bool {
+  if (n < 1) { return false; }
+  var k: int64 := 0;
+  while (k < n) { _seSet(out, k, _seOne() / _seFact(k)); k := k + 1; }
+  return true;
+}
+
+// log(1 + x) = sum (-1)^(k+1) x^k / k, c[0] = 0
+pub fn SeriesLog1p(n: int64, out: int64): bool {
+  if (n < 1) { return false; }
+  _seSet(out, 0, _seZero());
+  var k: int64 := 1;
+  while (k < n) { _seSet(out, k, _seNeg(_seSign(k)) / (k as f64)); k := k + 1; }
+  return true;
+}
+
+// sin(x) = sum (-1)^m x^(2m+1) / (2m+1)!
+pub fn SeriesSin(n: int64, out: int64): bool {
+  if (n < 1) { return false; }
+  var k: int64 := 0;
+  while (k < n) {
+    if (k % 2 == 1) { _seSet(out, k, _seSign(k / 2) / _seFact(k)); }
+    else { _seSet(out, k, _seZero()); }
+    k := k + 1;
+  }
+  return true;
+}
+
+// cos(x) = sum (-1)^m x^(2m) / (2m)!
+pub fn SeriesCos(n: int64, out: int64): bool {
+  if (n < 1) { return false; }
+  var k: int64 := 0;
+  while (k < n) {
+    if (k % 2 == 0) { _seSet(out, k, _seSign(k / 2) / _seFact(k)); }
+    else { _seSet(out, k, _seZero()); }
+    k := k + 1;
+  }
+  return true;
+}
+
+// atan(x) = sum (-1)^m x^(2m+1) / (2m+1)
+pub fn SeriesAtan(n: int64, out: int64): bool {
+  if (n < 1) { return false; }
+  var k: int64 := 0;
+  while (k < n) {
+    if (k % 2 == 1) { _seSet(out, k, _seSign(k / 2) / (k as f64)); }
+    else { _seSet(out, k, _seZero()); }
+    k := k + 1;
+  }
+  return true;
+}
+
+// sqrt(1 + x) = (1 + x)^(1/2)
+pub fn SeriesSqrt1p(n: int64, out: int64): bool {
+  return SeriesBinomial(0.5, n, out);
+}
+
+// 1 / (1 - x) = sum x^k
+pub fn SeriesGeometric(n: int64, out: int64): bool {
+  if (n < 1) { return false; }
+  var k: int64 := 0;
+  while (k < n) { _seSet(out, k, _seOne()); k := k + 1; }
+  return true;
+}
+
+// (1 + x)^alpha = sum binom(alpha, k) x^k, Rekursion c_k = c_(k-1) (alpha-k+1) / k
+pub fn SeriesBinomial(alpha: f64, n: int64, out: int64): bool {
+  if (n < 1) { return false; }
+  _seSet(out, 0, _seOne());
+  var k: int64 := 1;
+  while (k < n) {
+    _seSet(out, k, _seGet(out, k - 1) * (alpha - (k as f64) + _seOne()) / (k as f64));
+    k := k + 1;
+  }
+  return true;
+}
+
+// ── Auswertung ───────────────────────────────────────────────────────────────
+
+// Wert der Reihe bei x: Horner um x0, also PolyEval(c, n, x - x0).
+pub fn SeriesEval(c: int64, n: int64, x0: f64, x: f64): f64 {
+  return PolyEval(c, n, x - x0);
+}
+
+// ── Grundrechnung ────────────────────────────────────────────────────────────
+
+// out = a + b, Laenge max(na, nb). Nur bei gleichem x0, sonst false.
+pub fn SeriesAdd(a: int64, na: int64, x0a: f64, b: int64, nb: int64, x0b: f64, out: int64): bool {
+  if (x0a != x0b) { return false; }
+  var m: int64 := na;
+  if (nb > na) { m := nb; }
+  if (m < 1) { return false; }
+  var i: int64 := 0;
+  while (i < m) {
+    var x: f64 := _seZero();
+    var y: f64 := _seZero();
+    if (i < na) { x := _seGet(a, i); }
+    if (i < nb) { y := _seGet(b, i); }
+    _seSet(out, i, x + y);
+    i := i + 1;
+  }
+  return true;
+}
+
+// out = a - b, sonst wie SeriesAdd.
+pub fn SeriesSub(a: int64, na: int64, x0a: f64, b: int64, nb: int64, x0b: f64, out: int64): bool {
+  if (x0a != x0b) { return false; }
+  var m: int64 := na;
+  if (nb > na) { m := nb; }
+  if (m < 1) { return false; }
+  var i: int64 := 0;
+  while (i < m) {
+    var x: f64 := _seZero();
+    var y: f64 := _seZero();
+    if (i < na) { x := _seGet(a, i); }
+    if (i < nb) { y := _seGet(b, i); }
+    _seSet(out, i, x - y);
+    i := i + 1;
+  }
+  return true;
+}
+
+// out = s * a, n Glieder.
+pub fn SeriesScale(a: int64, n: int64, s: f64, out: int64): bool {
+  if (n < 1) { return false; }
+  var i: int64 := 0;
+  while (i < n) { _seSet(out, i, _seGet(a, i) * s); i := i + 1; }
+  return true;
+}
+
+// Cauchy-Produkt, abgeschnitten auf nout Glieder.
+pub fn SeriesMul(a: int64, na: int64, b: int64, nb: int64, out: int64, nout: int64): bool {
+  if (na < 1 || nb < 1 || nout < 1) { return false; }
+  if (_seOverlap(out, nout, a, na)) { return false; }
+  if (_seOverlap(out, nout, b, nb)) { return false; }
+  _seMulT(a, na, b, nb, out, nout);
+  return true;
+}
+
+// Reihendivision a / b, abgeschnitten auf nout Glieder. Scheitert laut bei b0 = 0.
+pub fn SeriesDiv(a: int64, na: int64, b: int64, nb: int64, out: int64, nout: int64): bool {
+  if (na < 1 || nb < 1 || nout < 1) { return false; }
+  if (_seOverlap(out, nout, a, na)) { return false; }
+  if (_seOverlap(out, nout, b, nb)) { return false; }
+  var b0: f64 := _seGet(b, 0);
+  if (b0 == _seZero()) { return false; }
+  var k: int64 := 0;
+  while (k < nout) {
+    var s: f64 := _seZero();
+    if (k < na) { s := _seGet(a, k); }
+    var j: int64 := 1;
+    while (j <= k && j < nb) {
+      s := s - _seGet(b, j) * _seGet(out, k - j);
+      j := j + 1;
+    }
+    _seSet(out, k, s / b0);
+    k := k + 1;
+  }
+  return true;
+}
+
+// Kehrwertreihe 1 / c, abgeschnitten auf nout Glieder.
+pub fn SeriesInvert(c: int64, n: int64, out: int64, nout: int64): bool {
+  var one: int64 := alloc(8);
+  if (one == 0) { return false; }
+  pokef64(one, _seOne());
+  var ok: bool := SeriesDiv(one, 1, c, n, out, nout);
+  free(one, 8);
+  return ok;
+}
+
+// Verkettung a(b(x)), abgeschnitten auf nout Glieder. Verlangt b0 = 0: nur dann
+// ist b(x) klein um den Entwicklungspunkt und die Summe konvergiert formal.
+pub fn SeriesCompose(a: int64, na: int64, b: int64, nb: int64, out: int64, nout: int64): bool {
+  if (na < 1 || nb < 1 || nout < 1) { return false; }
+  if (_seOverlap(out, nout, a, na)) { return false; }
+  if (_seOverlap(out, nout, b, nb)) { return false; }
+  if (_seGet(b, 0) != _seZero()) { return false; }
+  // Horner: res = a_(na-1); res = res*b + a_i
+  var res: int64 := alloc(nout * 8);
+  var tmp: int64 := alloc(nout * 8);
+  if (res == 0 || tmp == 0) { return false; }
+  _seZeroF(res, nout);
+  _seSet(res, 0, _seGet(a, na - 1));
+  var i: int64 := na - 2;
+  while (i >= 0) {
+    _seMulT(res, nout, b, nb, tmp, nout);
+    _seCopyF(tmp, res, nout);
+    _seSet(res, 0, _seGet(res, 0) + _seGet(a, i));
+    i := i - 1;
+  }
+  _seCopyF(res, out, nout);
+  free(res, nout * 8);
+  free(tmp, nout * 8);
+  return true;
+}
+
+// Umkehrreihe: g mit c(g(y)) = y. Verlangt c0 = 0 und c1 != 0. Iteration
+// g <- g - (c(g) - y) / c1; jeder Durchlauf gewinnt eine Ordnung, nout + 1
+// Durchlaeufe genuegen.
+pub fn SeriesReverse(c: int64, n: int64, out: int64, nout: int64): bool {
+  if (n < 2 || nout < 1) { return false; }
+  if (_seGet(c, 0) != _seZero()) { return false; }
+  var c1: f64 := _seGet(c, 1);
+  if (c1 == _seZero()) { return false; }
+  var y: int64 := alloc(nout * 8);
+  var cg: int64 := alloc(nout * 8);
+  if (y == 0 || cg == 0) { return false; }
+  _seZeroF(y, nout);
+  if (nout >= 2) { _seSet(y, 1, _seOne()); }
+  _seZeroF(out, nout);
+  _seSet(out, 1, _seOne() / c1);
+  var it: int64 := 0;
+  var ok: bool := true;
+  while (it <= nout && ok) {
+    ok := SeriesCompose(c, n, out, nout, cg, nout);
+    var k: int64 := 0;
+    while (k < nout && ok) {
+      _seSet(out, k, _seGet(out, k) - (_seGet(cg, k) - _seGet(y, k)) / c1);
+      k := k + 1;
+    }
+    it := it + 1;
+  }
+  free(y, nout * 8);
+  free(cg, nout * 8);
+  return ok;
+}
+
+// Ableitung, n - 1 Glieder (bei n <= 1 nichts). Darf mit c zusammenfallen.
+pub fn SeriesDeriv(c: int64, n: int64, out: int64): void {
+  var i: int64 := 1;
+  while (i < n) {
+    _seSet(out, i - 1, _seGet(c, i) * (i as f64));
+    i := i + 1;
+  }
+}
+
+// Stammfunktion mit Konstante k, n + 1 Glieder.
+pub fn SeriesIntegrate(c: int64, n: int64, k: f64, out: int64): bool {
+  if (n < 1) { return false; }
+  if (_seOverlap(out, n + 1, c, n)) { return false; }
+  _seSet(out, 0, k);
+  var i: int64 := 0;
+  while (i < n) {
+    _seSet(out, i + 1, _seGet(c, i) / ((i + 1) as f64));
+    i := i + 1;
+  }
+  return true;
+}
+
+// Umentwicklung von x0 auf x1: f(x) = sum c_i (x - x0)^i, mit h = x1 - x0 folgt
+// d_k = sum_(i>=k) c_i binom(i, k) h^(i-k) fuer (x - x1)^k. Die Binomialkoeffizienten
+// kommen aus einem Pascal-Dreieck in f64 (exakt bis Ordnung 50).
+pub fn SeriesShift(c: int64, n: int64, x0: f64, x1: f64, out: int64): bool {
+  if (n < 1) { return false; }
+  if (_seOverlap(out, n, c, n)) { return false; }
+  var h: f64 := x1 - x0;
+  var pas: int64 := alloc(n * n * 8);
+  if (pas == 0) { return false; }
+  var i: int64 := 0;
+  while (i < n) {
+    var j: int64 := 0;
+    while (j < n) {
+      var v: f64 := _seZero();
+      if (j == 0) { v := _seOne(); }
+      else if (i >= 1 && j <= i) { v := _seGet(pas, (i - 1) * n + (j - 1)) + _seGet(pas, (i - 1) * n + j); }
+      _seSet(pas, i * n + j, v);
+      j := j + 1;
+    }
+    i := i + 1;
+  }
+  var k: int64 := 0;
+  while (k < n) {
+    var s: f64 := _seZero();
+    var ii: int64 := k;
+    var hp: f64 := _seOne();
+    while (ii < n) {
+      s := s + _seGet(c, ii) * _seGet(pas, ii * n + k) * hp;
+      hp := hp * h;
+      ii := ii + 1;
+    }
+    _seSet(out, k, s);
+    k := k + 1;
+  }
+  free(pas, n * n * 8);
+  return true;
+}
+
+// ── Fehler und Guete ─────────────────────────────────────────────────────────
+
+// Lagrange-Restglied der Entwicklung bis Grad n: |R_n(x)| <= M |x - x0|^(n+1) / (n+1)!
+// mit einer vom Aufrufer gelieferten Schranke M fuer die (n+1)-te Ableitung.
+// M ist analytisch zu bestimmen; diese Funktion rechnet nur die Schranke aus.
+pub fn SeriesRemainderBound(maxDeriv: f64, n: int64, x0: f64, x: f64): f64 {
+  var m: f64 := maxDeriv;
+  if (m < _seZero()) { m := _seNeg(m); }
+  var d: f64 := x - x0;
+  if (d < _seZero()) { d := _seNeg(d); }
+  var p: f64 := _seOne();
+  var k: int64 := 0;
+  while (k < n + 1) {
+    p := p * d / ((k + 1) as f64);
+    k := k + 1;
+  }
+  return m * p;
+}
+
+// Konvergenzradius aus dem Quotientenverhalten der Koeffizienten: R ~ |c_(k-1) / c_k|
+// am hoechsten von Null verschiedenen Koeffizienten k. Schaetzung; sie sagt nichts,
+// wenn der Koeffizient fehlt oder verschwindet. Rueckgabe -1.0 in diesen Faellen.
+pub fn SeriesRadiusEstimate(c: int64, n: int64): f64 {
+  var k: int64 := n - 1;
+  while (k >= 1 && _seGet(c, k) == _seZero()) { k := k - 1; }
+  if (k < 1) { return _seNeg(_seOne()); }
+  var prev: f64 := _seGet(c, k - 1);
+  if (prev == _seZero()) { return _seNeg(_seOne()); }
+  return AbsF64(prev / _seGet(c, k));
+}
+
+// Pade-Approximation [p/q] der Reihe c (Index = Ordnung, b0 = 1 normiert). Zaehler
+// outNum hat p + 1 Glieder, Nenner outDen q + 1 Glieder. Verlangt n >= p + q + 1.
+// Die Nenner-Koeffizienten b_1..b_q loesen das lineare System
+// sum_j b_j c_(k-j) = -c_k fuer k = p+1..p+q (LinSolve aus std.linalg).
+pub fn SeriesPade(c: int64, n: int64, p: int64, q: int64, outNum: int64, outDen: int64): bool {
+  if (p < 0 || q < 0 || n < p + q + 1) { return false; }
+  _seSet(outDen, 0, _seOne());
+  if (q == 0) {
+    var k: int64 := 0;
+    while (k <= p) { _seSet(outNum, k, _seGet(c, k)); k := k + 1; }
+    return true;
+  }
+  var mat: int64 := alloc(q * q * 8);
+  var rhs: int64 := alloc(q * 8);
+  var sol: int64 := alloc(q * 8);
+  if (mat == 0 || rhs == 0 || sol == 0) { return false; }
+  var r: int64 := 0;
+  while (r < q) {
+    var kk: int64 := p + 1 + r;
+    _seSet(rhs, r, _seNeg(_seGet(c, kk)));
+    var j: int64 := 1;
+    while (j <= q) {
+      var idx: int64 := kk - j;
+      var v: f64 := _seZero();
+      if (idx >= 0) { v := _seGet(c, idx); }
+      _seSet(mat, r * q + (j - 1), v);
+      j := j + 1;
+    }
+    r := r + 1;
+  }
+  var ok: bool := LinSolve(mat, q, rhs, sol);
+  if (ok) {
+    var j2: int64 := 1;
+    while (j2 <= q) { _seSet(outDen, j2, _seGet(sol, j2 - 1)); j2 := j2 + 1; }
+    var k2: int64 := 0;
+    while (k2 <= p) {
+      var acc: f64 := _seZero();
+      var j3: int64 := 0;
+      while (j3 <= q && j3 <= k2) {
+        acc := acc + _seGet(outDen, j3) * _seGet(c, k2 - j3);
+        j3 := j3 + 1;
+      }
+      _seSet(outNum, k2, acc);
+      k2 := k2 + 1;
+    }
+  }
+  free(mat, q * q * 8);
+  free(rhs, q * 8);
+  free(sol, q * 8);
+  return ok;
+}
