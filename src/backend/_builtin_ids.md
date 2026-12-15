@@ -638,6 +638,7 @@ arbeiten auf 16-Byte-Bloecken im Speicher, weil Lyx keinen 128-Bit-Werttyp hat.
 | 594 | Mehrwortsubtraktion | `mp_sub(dst, a, b, n)` -> Unterlauf 0/1 | wie 593 (`SUBS` + `SBCS`); C ist bei der Subtraktion umgekehrt belegt, darum `CSET cc` | #2874 |
 | 595 | Schulmultiplikation, innere Schleife | `mp_mul_add(dst, a, n, w)` -> Uebertrag | wie 593 (`MUL`/`UMULH` + `ADDS`/`ADCS`); UMULH ist flagneutral, darum laesst es sich mit der Kette verschraenken | #2874 |
 | 596 | Linux-Syscall getdents64 (Nr. 61) | `getdents64` | arm64/riscv ueber linux_syscalls; LyxOS behaelt die allgemeine ID 222 | #2829; die 222 ist auf arm64/riscv `read` -- DirList las ein Verzeichnis als Datei (-21) und lieferte immer 0 Eintraege |
+| 597 | Linux-Syscall riscv_hwprobe (Nr. 258, seit Linux 6.4) | `riscv_hwprobe(pairs, n, cpusetsize, cpus, flags)` | NUR riscv ueber linux_syscalls; auf jedem anderen Ziel lauter IRO_PANIC in ir_lower (x86: eigener Zweig in codegen_x86 mit Meldung) | #2880; die Nummer 258 ist arch-spezifisch (asm/unistd_64.h des riscv-Sysroots), nicht Teil der generischen Tabelle |
 
 **Vier und nicht acht.** AESENC hat auf dieser Familie Latenz vier bei Durchsatz
 eins; vier unabhaengige Bloecke fuellen die Pipeline. Acht brauchen vier weitere

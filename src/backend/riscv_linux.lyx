@@ -28,6 +28,7 @@ import src.emit_write;
 import src.backend.builtin_namen;   // #3158: Namen je Builtin-ID fuer die Meldung
 import src.backend.linux_syscalls;   // #2021
 import src.std.alloc;
+import src.backend.cpu_merkmale;   // #2879: Merkmalsachse, ISA-String am Erzeugnis
 con RV_ZERO: int64 := 0;
 con RV_RA:   int64 := 1;
 con RV_SP:   int64 := 2;
@@ -133,6 +134,7 @@ pub type EmitRISCV64 = class {
   gotOff:        int64;   // Code-Offset des ersten GOT-Platzes (-1 = keiner)
   dynStartOff:   int64;   // Code-Offset des libc-Startwegs (-1 = keiner)
   noLibcInit:    int64;   // --no-libc-init: main direkt, ohne __libc_start_main
+  cpuMaske:      int64;   // #2879: zugesagte Erweiterungen (Bits aus cpu_merkmale)
   lebendBuf:     int64;   // #2451: 1 Byte je Funktion, 0 = nichts weglassen
   // #2162: --shared. Je Export mit Gleitkomma {funcId, sig, huellenOff}
   // (24 Byte); sig wie lyxc._armSoSignaturen: n | arten << 8 | rueck << 32.
@@ -301,6 +303,21 @@ pub type EmitRISCV64 = class {
       exit(1);
     }
     self.rv_e32(0x13 | (rd<<7) | (0<<12) | (rs1<<15) | ((imm & 0xFFF)<<20));
+  }
+
+  // #2883: rd = basis + index * 8. Mit zugesagtem Zba EIN Befehl (SH3ADD,
+  // rd = (rs1 << 3) + rs2), sonst SLLI + ADD. Die Erkennung kostet im
+  // Nichttrefferfall nichts: die Zusage steht beim Uebersetzen fest, und es
+  // wird nur EINE der beiden Folgen emittiert. Beide haben dasselbe Ergebnis,
+  // auch bei Ueberlauf (beides modulo 2^64).
+  // SH3ADD: opcode 0x33, funct3 = 6, funct7 = 0010000. [SPEC: RISC-V Zba]
+  fn rv_adrIdx8(rd: int64, basis: int64, index: int64) {
+    if self.rvKann(CPUM_RV_ZBA) != 0 {
+      self.rv_e32(0x20006033 | (rd << 7) | (index << 15) | (basis << 20));
+    } else {
+      self.rv_SLLI(index, index, 3);
+      self.rv_ADD(rd, basis, index);
+    }
   }
 
   // ADD rd, rs1, rs2  — R-type, funct3=0, funct7=0
@@ -999,16 +1016,14 @@ pub type EmitRISCV64 = class {
     if op == IRO_LOAD_IDX {
       self.rv_loadSlot(src1);                 // t0 = Basis
       self.rv_loadSlot2(src2);                // t1 = Index
-      self.rv_SLLI(RV_T1, RV_T1, 3);          // t1 = Index * 8
-      self.rv_ADD(RV_T0, RV_T0, RV_T1);
+      self.rv_adrIdx8(RV_T0, RV_T0, RV_T1);   // t0 = Basis + Index * 8 (#2883)
       self.rv_LD(RV_T0, RV_T0, 0);
       self.rv_storeSlot(dest);
     }
     if op == IRO_STORE_IDX {
       self.rv_loadSlot(src2);                 // t0 = Basis
       self.rv_loadSlot2(dest);                // t1 = Index
-      self.rv_SLLI(RV_T1, RV_T1, 3);
-      self.rv_ADD(RV_T2, RV_T0, RV_T1);       // t2 = Ziel-Adresse
+      self.rv_adrIdx8(RV_T2, RV_T0, RV_T1);   // t2 = Ziel-Adresse (#2883)
       self.rv_loadSlot(src1);                 // t0 = Wert
       self.rv_SD(RV_T0, RV_T2, 0);
     }
@@ -1750,7 +1765,39 @@ pub type EmitRISCV64 = class {
       // Alle Spruenge werden NACHGETRAGEN, nie gezaehlt: rv_LI64 erzeugt je
       // nach Wert zwei oder elf Befehle (siehe emitZiffern).
       self.rv_LD(RV_A1, RV_FP, self.slotOff(sBase));        // a1 = x
-      if id == 255 {                                        // popcount(x)
+      // #2881: MIT zugesagtem Zbb (--target-cpu=+zbb, rva22u64, rva23u64) je
+      // EIN Befehl statt der Schleifen darunter. Die ausgerechneten Wege
+      // bleiben stehen -- sie sind die Umsetzung OHNE Zusage. Gleiche Werte
+      // auf beiden Wegen: clz(0) == ctz(0) == 64 ergibt sich bei CLZ/CTZ mit
+      // XLEN 64 von selbst, die Rotationsweite wird von ROL/ROR selbst
+      // modulo 64 (RORW/ROLW modulo 32) genommen. [SPEC: RISC-V Zb*, Kap. Zbb]
+      if self.rvKann(CPUM_RV_ZBB) != 0 && id >= 255 && id <= 262 {
+        if id == 255 {                                      // popcount -> CPOP a0, a1
+          self.rv_e32(0x60201013 | (RV_A0 << 7) | (RV_A1 << 15));
+        } else if id == 256 {                               // clz -> CLZ a0, a1
+          self.rv_e32(0x60001013 | (RV_A0 << 7) | (RV_A1 << 15));
+        } else if id == 257 {                               // ctz -> CTZ a0, a1
+          self.rv_e32(0x60101013 | (RV_A0 << 7) | (RV_A1 << 15));
+        } else if id == 258 {                               // bswap64 -> REV8 a0, a1
+          self.rv_e32(0x6B805013 | (RV_A0 << 7) | (RV_A1 << 15));
+        } else {
+          self.rv_LD(RV_A2, RV_FP, self.slotOff(sBase + 1)); // a2 = n
+          if id == 259 {                                    // rotl -> ROL a0, a1, a2
+            self.rv_e32(0x60001033 | (RV_A0 << 7) | (RV_A1 << 15) | (RV_A2 << 20));
+          } else if id == 260 {                             // rotr -> ROR a0, a1, a2
+            self.rv_e32(0x60005033 | (RV_A0 << 7) | (RV_A1 << 15) | (RV_A2 << 20));
+          } else {
+            // rotl32/rotr32: ROLW/RORW rechnen auf den unteren 32 Bit, das
+            // Ergebnis ist VORZEICHENerweitert -- die Bedeutung (wie rol eax
+            // auf x86) ist null-erweitert, also unten auf 32 Bit kuerzen.
+            if id == 261 { self.rv_e32(0x6000103B | (RV_A0 << 7) | (RV_A1 << 15) | (RV_A2 << 20)); }   // ROLW
+            else         { self.rv_e32(0x6000503B | (RV_A0 << 7) | (RV_A1 << 15) | (RV_A2 << 20)); }   // RORW
+            self.rv_LI(RV_T0, 32);
+            self.rv_SLL(RV_A0, RV_A0, RV_T0);
+            self.rv_SRL(RV_A0, RV_A0, RV_T0);
+          }
+        }
+      } else if id == 255 {                                 // popcount(x)
         self.rv_LI(RV_A0, 0);
         var pcL: int64 := self.codeLen;
         self.rv_BEQZ_fwd(RV_A1, 0);                         // Ziel wird nachgetragen
@@ -2313,6 +2360,7 @@ pub type EmitRISCV64 = class {
     self.gotOff        := -1;
     self.dynStartOff   := -1;
     self.noLibcInit    := 0;
+    self.cpuMaske      := 1 << CPUM_BASELINE;   // #2879: Grundbestand RV64IMD
     self.lebendBuf     := 0;   // #2451
     self.isShared      := 0;
     self.soHuCap       := 8;
@@ -2845,6 +2893,13 @@ pub type EmitRISCV64 = class {
   // --------------------------------------------------------------------------
 
   pub fn setNoLibcInit(v: int64) { self.noLibcInit := v; }
+  pub fn setCpuMaske(m: int64) { self.cpuMaske := m | (1 << CPUM_BASELINE); }
+  // #2879: 1, wenn das Erzeugnis die Erweiterung zugesagt hat. Eine Bitpruefung,
+  // keine Stufe -- auf RISC-V sind die Erweiterungen unabhaengig.
+  fn rvKann(bit: int64): int64 {
+    if ((self.cpuMaske & (1 << bit)) != 0) { return 1; }
+    return 0;
+  }
   pub fn setShared(v: int64) { self.isShared := v; }
   // #2451: siehe IrErreichbare in src/ir.lyx.
   pub fn setLebend(buf: int64) { self.lebendBuf := buf; }
@@ -3117,6 +3172,112 @@ pub type RiscvLinuxBackend = class {
   extBuf:   int64;
   extCount: int64;
   gotOff:   int64;
+  cpuMaske: int64;   // #2879: zugesagte Erweiterungen, Quelle des ISA-Strings
+
+  pub fn SetCpuMaske(m: int64) { self.cpuMaske := m | (1 << CPUM_BASELINE); }
+
+  // #2879: der ISA-String aus der wirksamen Zusage. Basis ist das, was der
+  // Emitter UNBEDINGT benutzt: I und M (MUL/DIV/REM) sowie F und D
+  // (rv_FSD, rv_FOP_D ...) -- lp64d. Dahinter, was zugesagt ist, in der
+  // Reihenfolge der Konvention (v, dann Z-Erweiterungen alphabetisch).
+  // Erzeugt, nicht als feste Zeichenkette gefuehrt, sonst driftet er.
+  fn rlb_isaString(): int64 {
+    var buf: int64 := alloc(512);
+    var n: int64 := 0;
+    var basis: pchar := "rv64i2p1_m2p0_f2p2_d2p2"c;
+    var bl: int64 := StrLen(basis);
+    var i: int64 := 0;
+    while i < bl { poke8(buf + n, peek8((basis as int64) + i)); n := n + 1; i := i + 1; }
+    // Reihenfolge der Bits wie in der Konvention: v, zba, zbb, zbc, zbkb, zbkc,
+    // zbkx, zbs, zknd, zkne, zknh, zvbb, zvkned.
+    var folge: int64 := alloc(13 * 8);
+    poke64(folge + 0 * 8, CPUM_RV_V);     poke64(folge + 1 * 8, CPUM_RV_ZBA);
+    poke64(folge + 2 * 8, CPUM_RV_ZBB);   poke64(folge + 3 * 8, CPUM_RV_ZBC);
+    poke64(folge + 4 * 8, CPUM_RV_ZBKB);  poke64(folge + 5 * 8, CPUM_RV_ZBKC);
+    poke64(folge + 6 * 8, CPUM_RV_ZBKX);  poke64(folge + 7 * 8, CPUM_RV_ZBS);
+    poke64(folge + 8 * 8, CPUM_RV_ZKND);  poke64(folge + 9 * 8, CPUM_RV_ZKNE);
+    poke64(folge + 10 * 8, CPUM_RV_ZKNH); poke64(folge + 11 * 8, CPUM_RV_ZVBB);
+    poke64(folge + 12 * 8, CPUM_RV_ZVKNED);
+    var k: int64 := 0;
+    while k < 13 {
+      var bit: int64 := peek64(folge + k * 8);
+      if ((self.cpuMaske & (1 << bit)) != 0) {
+        poke8(buf + n, 95); n := n + 1;   // '_'
+        var t: pchar := CpuMerkmalRiscvIsaTeil(bit);
+        var tl: int64 := StrLen(t);
+        var j: int64 := 0;
+        while j < tl { poke8(buf + n, peek8((t as int64) + j)); n := n + 1; j := j + 1; }
+      }
+      k := k + 1;
+    }
+    poke8(buf + n, 0);
+    free(folge, 13 * 8);
+    return buf;
+  }
+
+  // #2879: haengt hinter die Datei (hinter das letzte Segment, ungeladen) eine
+  // Sektion .riscv.attributes samt Sektionstabelle und traegt e_shoff/e_shnum/
+  // e_shstrndx im Kopf nach. Ohne Sektionstabelle liest readelf -A nichts.
+  // `fileSize` ist die Laenge des GELADENEN Teils; der Puffer muss dahinter
+  // Platz fuer 512 + 4 * 64 Byte haben. Rueckgabe: die neue Gesamtlaenge. Die
+  // Segmentgroessen bleiben bei `fileSize`, der Anhang gehoert zu keinem.
+  fn rlb_attributAnhang(buf: int64, fileSize: int64): int64 {
+    var isa: int64 := self.rlb_isaString();
+    var il: int64 := StrLen(isa as pchar);
+    // Attribute: Tag_RISCV_stack_align (4) = 16, Tag_RISCV_arch (5) = String.
+    var attrLen: int64 := 2 + 1 + il + 1;
+    var subLen: int64 := 1 + 4 + attrLen;           // Tag_File + u32 + Attribute
+    var vendLen: int64 := 4 + 6 + subLen;           // u32 + "riscv\0" + Untergruppe
+    var secSize: int64 := 1 + vendLen;              // 'A' + Rest
+    var o: int64 := fileSize;
+    poke8(buf + o, 65); o := o + 1;                 // 'A'
+    poke32(buf + o, vendLen); o := o + 4;
+    poke8(buf + o, 114); poke8(buf + o + 1, 105); poke8(buf + o + 2, 115);
+    poke8(buf + o + 3, 99); poke8(buf + o + 4, 118); poke8(buf + o + 5, 0);   // "riscv"
+    o := o + 6;
+    poke8(buf + o, 1); o := o + 1;                  // Tag_File
+    poke32(buf + o, subLen); o := o + 4;
+    poke8(buf + o, 4); poke8(buf + o + 1, 16); o := o + 2;   // stack_align = 16
+    poke8(buf + o, 5); o := o + 1;                  // Tag_RISCV_arch
+    var q: int64 := 0;
+    while q <= il { poke8(buf + o + q, peek8(isa + q)); q := q + 1; }
+    o := o + il + 1;
+    // Namenstabelle der Sektionen: "\0.riscv.attributes\0.shstrtab\0"
+    var strOff: int64 := o;
+    var nm1: pchar := ".riscv.attributes"c;
+    var nm2: pchar := ".shstrtab"c;
+    var l1: int64 := StrLen(nm1);
+    var l2: int64 := StrLen(nm2);
+    poke8(buf + o, 0); o := o + 1;
+    var nOff1: int64 := o - strOff;
+    q := 0; while q <= l1 { poke8(buf + o + q, peek8((nm1 as int64) + q)); q := q + 1; }
+    o := o + l1 + 1;
+    var nOff2: int64 := o - strOff;
+    q := 0; while q <= l2 { poke8(buf + o + q, peek8((nm2 as int64) + q)); q := q + 1; }
+    o := o + l2 + 1;
+    var strSize: int64 := o - strOff;
+    while (o & 7) != 0 { poke8(buf + o, 0); o := o + 1; }
+    var shOff: int64 := o;
+    q := 0; while q < 3 * 64 { poke8(buf + shOff + q, 0); q := q + 1; }   // [0] = SHN_UNDEF
+    var s1: int64 := buf + shOff + 64;               // .riscv.attributes
+    poke32(s1 + 0, nOff1);
+    poke32(s1 + 4, 0x70000003);                      // SHT_RISCV_ATTRIBUTES
+    poke64(s1 + 24, fileSize);                       // sh_offset
+    poke64(s1 + 32, secSize);                        // sh_size
+    poke64(s1 + 48, 1);                              // sh_addralign
+    var s2: int64 := buf + shOff + 128;              // .shstrtab
+    poke32(s2 + 0, nOff2);
+    poke32(s2 + 4, 3);                               // SHT_STRTAB
+    poke64(s2 + 24, strOff);
+    poke64(s2 + 32, strSize);
+    poke64(s2 + 48, 1);
+    poke64(buf + 40, shOff);                         // e_shoff
+    poke16(buf + 58, 64);                            // e_shentsize
+    poke16(buf + 60, 3);                             // e_shnum
+    poke16(buf + 62, 2);                             // e_shstrndx
+    free(isa, 512);
+    return shOff + 3 * 64;
+  }
 
   fn rlb_ce8(v: int64) {
     // #1764: auch dieser Puffer war fest (64 KB) und ungeprueft.
@@ -3175,6 +3336,7 @@ pub type RiscvLinuxBackend = class {
   }
 
   pub fn Init() {
+    self.cpuMaske := 1 << CPUM_BASELINE;   // #2879
     self.codeCap := 65536;
     self.code    := alloc(self.codeCap);
     self.codeLen := 0;
@@ -3207,7 +3369,7 @@ pub type RiscvLinuxBackend = class {
     var phnum: int64 := 1;
     if dataSize > 0 { phnum := 2; }
 
-    var elfBuf: int64 := alloc(elfSize);
+    var elfBuf: int64 := alloc(elfSize + 1024);   // #2879: Platz fuer .riscv.attributes
     if elfBuf == -1 { return; }
 
     var z: int64 := 0;
@@ -3233,7 +3395,10 @@ pub type RiscvLinuxBackend = class {
     poke64(elfBuf + 24, 0x401000);   // e_entry: _start VA
     poke64(elfBuf + 32, 64);         // e_phoff: program header at byte 64
     poke64(elfBuf + 40, 0);          // e_shoff: no section headers
-    poke32(elfBuf + 48, 0x05);       // e_flags: EF_RISCV_RVC | EF_RISCV_FLOAT_ABI_DOUBLE
+    // #2879: nur EF_RISCV_FLOAT_ABI_DOUBLE. EF_RISCV_RVC (0x1) stand hier, obwohl
+    // der Emitter ausschliesslich 32-Bit-Befehle erzeugt (rv_e32) -- eine
+    // unwahre Angabe am Erzeugnis, die Werkzeuge lesen.
+    poke32(elfBuf + 48, 0x04);       // e_flags: EF_RISCV_FLOAT_ABI_DOUBLE
     poke16(elfBuf + 52, 64);         // e_ehsize
     poke16(elfBuf + 54, 56);         // e_phentsize
     poke16(elfBuf + 56, phnum);      // e_phnum (#1740: 2 mit Datensegment)
@@ -3268,8 +3433,9 @@ pub type RiscvLinuxBackend = class {
       poke64(elfBuf + 168, 0x1000);               // p_align
     }
 
-    EmitWriteFile(path, elfBuf, elfSize);   // #1682
-    free(elfBuf, elfSize);
+    var elfGesamt: int64 := self.rlb_attributAnhang(elfBuf, elfSize);   // #2879
+    EmitWriteFile(path, elfBuf, elfGesamt);   // #1682
+    free(elfBuf, elfSize + 1024);
   }
 
   // #1740: Offset des Datenbereichs (ab self.code, also mit _start-Rumpf).
@@ -3357,7 +3523,7 @@ pub type RiscvLinuxBackend = class {
     var dynSize: int64 := dynCnt * 16;
     var fileSize: int64 := dynOff + dynSize;
 
-    var buf: int64 := alloc(fileSize);
+    var buf: int64 := alloc(fileSize + 1024);   // #2879: Platz fuer .riscv.attributes
     var z: int64 := 0;
     while z < fileSize { poke8(buf + z, 0); z := z + 1; }
     memcpy(buf + codeFileOffset, self.code, codeSize);
@@ -3368,7 +3534,7 @@ pub type RiscvLinuxBackend = class {
     poke32(buf + 20, 1);
     poke64(buf + 24, 0);          // kein Einsprung
     poke64(buf + 32, 64);
-    poke32(buf + 48, 0x05);       // RVC | lp64d
+    poke32(buf + 48, 0x04);       // lp64d (#2879: ohne RVC, es gibt keine komprimierten Befehle)
     poke16(buf + 52, 64); poke16(buf + 54, 56); poke16(buf + 56, 3);
     poke16(buf + 58, 64);
     var dOff: int64 := codeFileOffset + dataStart;
@@ -3441,8 +3607,9 @@ pub type RiscvLinuxBackend = class {
     }
     poke64(dp, 30); poke64(dp + 8, 8);         dp := dp + 16;   // DT_FLAGS = DF_BIND_NOW
     poke64(dp, 0);  poke64(dp + 8, 0);                          // DT_NULL
-    EmitWriteFile(path, buf, fileSize);
-    free(buf, fileSize);
+    var gesamt: int64 := self.rlb_attributAnhang(buf, fileSize);   // #2879
+    EmitWriteFile(path, buf, gesamt);
+    free(buf, fileSize + 1024);
   }
 
   // #2162: FFI-Symbole und GOT-Offset (ab self.code, mit _start-Rumpf).
@@ -3527,7 +3694,7 @@ pub type RiscvLinuxBackend = class {
     var dynSize: int64 := (nNeeded + 11) * 16;
     var fileSize: int64 := dynOff + dynSize;
 
-    var buf: int64 := alloc(fileSize);
+    var buf: int64 := alloc(fileSize + 1024);   // #2879: Platz fuer .riscv.attributes
     var z: int64 := 0;
     while z < fileSize { poke8(buf + z, 0); z := z + 1; }
     memcpy(buf + codeFileOffset, self.code, codeSize);
@@ -3540,7 +3707,7 @@ pub type RiscvLinuxBackend = class {
     poke64(buf + 24, 0x401000);   // e_entry: _start
     poke64(buf + 32, 64);
     poke64(buf + 40, 0);
-    poke32(buf + 48, 0x05);       // EF_RISCV_RVC | EF_RISCV_FLOAT_ABI_DOUBLE (lp64d)
+    poke32(buf + 48, 0x04);       // EF_RISCV_FLOAT_ABI_DOUBLE (lp64d; #2879: ohne RVC)
     poke16(buf + 52, 64); poke16(buf + 54, 56); poke16(buf + 56, phnum);
     poke16(buf + 58, 64); poke16(buf + 60, 0); poke16(buf + 62, 0);
 
@@ -3594,7 +3761,8 @@ pub type RiscvLinuxBackend = class {
     poke64(dp, 30); poke64(dp + 8, 8);                  dp := dp + 16;   // DT_FLAGS = DF_BIND_NOW
     poke64(dp, 0);  poke64(dp + 8, 0);                                    // DT_NULL
 
-    EmitWriteFile(path, buf, fileSize);
-    free(buf, fileSize);
+    var gesamt: int64 := self.rlb_attributAnhang(buf, fileSize);   // #2879
+    EmitWriteFile(path, buf, gesamt);
+    free(buf, fileSize + 1024);
   }
 };
