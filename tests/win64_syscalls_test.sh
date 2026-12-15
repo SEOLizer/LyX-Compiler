@@ -74,6 +74,8 @@ for p in pos:
     nr = None
     if p >= 10 and d[p-10] == 0x48 and d[p-9] == 0xB8 and d[p-4:p] == b'\x00\x00\x00\x00':
         nr = int.from_bytes(d[p-8:p-4], 'little')     # movabs rax, imm64 (obere vier Byte 0)
+    elif p >= 7 and d[p-7] == 0x48 and d[p-6] == 0xC7 and d[p-5] == 0xC0:
+        nr = int.from_bytes(d[p-4:p], 'little')       # mov rax, imm32 (#3204: cg_genArrayNewEx)
     elif p >= 5 and d[p-5] == 0xB8:
         nr = int.from_bytes(d[p-4:p], 'little')       # mov eax, imm32
     else:
@@ -123,7 +125,20 @@ fn main(): int64 {
   return 0;
 }'
 
-for fall in "alloc:$P_ALLOC" "direkt:$P_DIREKT" "array:$P_ARRAY"; do
+# #3204: `new T[n]` laedt die mmap-Nummer als `mov rax, imm32` (48 C7 C0), eine
+# dritte Form neben movabs und mov eax. Unter wine laeuft der Syscall trotzdem
+# durch (wine sitzt auf dem Linux-Kern) -- NUR die Bytes verraten ihn.
+P_NEU='import std.io;
+fn main(): int64 {
+  var n: int64 := 6;
+  var a: int64[] := new int64[4];
+  var b: int64[] := new int64[n];
+  a[1] := 5; b[5] := 7;
+  PrintLn("neu=" + IntToStr(a[1] + b[5]));
+  return 0;
+}'
+
+for fall in "alloc:$P_ALLOC" "direkt:$P_DIREKT" "array:$P_ARRAY" "neu:$P_NEU"; do
   name="${fall%%:*}"; src="${fall#*:}"
   if ! baue "$name" "$src"; then
     no "$name uebersetzt" "$(grep -iE 'error' "$TMP/$name.log" | head -1)"
@@ -161,7 +176,7 @@ done
 # muss auch das Richtige tun. 300 Zyklen zu 1 MB laufen nur durch, wenn der
 # Speicher wirklich zurueckgegeben wird.
 if command -v wine >/dev/null 2>&1; then
-  for fall in "alloc:alloc-frei-durch" "direkt:mmap-munmap-durch" "array:a199=597"; do
+  for fall in "alloc:alloc-frei-durch" "direkt:mmap-munmap-durch" "array:a199=597" "neu:neu=12"; do
     name="${fall%%:*}"; erwartet="${fall#*:}"
     [ -f "$TMP/$name.exe" ] || continue
     aus=$(cd "$TMP" && WINEDEBUG=-all timeout 300 wine "$name.exe" 2>"$TMP/$name.err" | tail -1)

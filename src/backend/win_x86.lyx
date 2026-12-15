@@ -43,6 +43,10 @@ con WIN_PREAMBLE_SZ:   int64 := 560;   // = WIN_AS_OFF(271) + WIN_AS_SZ(289)
 // shift later trampolines — only these offset constants must track CG_H_*.
 con WIN_HELPERS_SZ:    int64 := 1372;  // = CG_H_USER from codegen_x86.lyx
 con WIN_USER_OFF:      int64 := 1932;  // WIN_PREAMBLE_SZ + WIN_HELPERS_SZ
+// #3193: Ab hier (f64_to_str .. Map-Eintritte) stehen die Linux-Helfer
+// WOERTLICH im Erzeugnis; die Syscall-Ersetzer und -Zaehler muessen diesen
+// Bereich mitlesen, sonst bliebe dort ein roher Syscall unbemerkt stehen.
+con WIN_SCAN_OFF:      int64 := 1000;  // WIN_PREAMBLE_SZ + WIN_H_F64STR
 
 // Trampoline target offsets within the helper zone — MUST mirror CG_H_* in
 // codegen_x86.lyx exactly (user-code call sites use those Linux offsets).
@@ -57,9 +61,9 @@ con WIN_H_EPRINTINT:  int64 := 336;
 con WIN_H_F64STR:     int64 := 440;
 con WIN_H_STRSPLIT:   int64 := 775;
 con WIN_H_MAP_NEW:    int64 := 990;
-con WIN_H_MAP_SET:    int64 := 1037;
-con WIN_H_MAP_GET:    int64 := 1130;
-con WIN_H_MAP_HAS:    int64 := 1202;
+con WIN_H_MAP_SET:    int64 := 1096;   // #3193: = CG_H_MAP_SET (war 1037, auseinandergelaufen)
+con WIN_H_MAP_GET:    int64 := 1106;   // #3193: = CG_H_MAP_GET
+con WIN_H_MAP_HAS:    int64 := 1119;   // #3193: = CG_H_MAP_HAS
 con WIN_H_PRINTSTRN:  int64 := 1210;   // #2154: = CG_H_WIN_PRINTSTRN, Ausgabe mit Laenge
 con WIN_H_STACK_FAIL: int64 := 1275;
 con WIN_H_CANARY_INIT: int64 := 1345;
@@ -219,7 +223,10 @@ pub type WinX86Backend = class {
   foCfCallOff:     int64;   // call [CreateFileA] in win_file_open
   fcChCallOff:     int64;   // call [CloseHandle] in win_file_close
   fsSpCallOff:     int64;   // call [SetFilePointerEx] in win_file_seek
-  fxEpCallOff:     int64;   // call [ExitProcess] in win_proc_exit
+  fxEpCallOff:     int64;
+ciSlotOff:       int64;   // #3194: `jmp` im Slot von __lyx_canary_init
+ciBodyOff:       int64;   // #3194: Rumpf von __lyx_canary_init (hinter dem Benutzercode)
+ciDispOff:       int64;   // #3194: disp32 des `mov [rip+_lyx_canary], rax` im Rumpf   // call [ExitProcess] in win_proc_exit
 
   // ------------------------------------------------------------------
   // Code buffer primitives
@@ -567,7 +574,7 @@ pub type WinX86Backend = class {
     // mov rbx, rax  (save new_buffer)                3 bytes  [36..38]
     self.wxb_ce8(0x48); self.wxb_ce8(0x89); self.wxb_ce8(0xC3);
     // pop rcx  (len)                                 1 byte   [39]
-    self.wxb_ce8(0x5A);
+    self.wxb_ce8(0x59);
     // pop rsi  (start)                               1 byte   [40]
     self.wxb_ce8(0x5E);
     // pop rdi  (str)                                 1 byte   [41]
@@ -1163,19 +1170,46 @@ pub type WinX86Backend = class {
     self.wxb_padTo(zoneStart, WIN_H_STRCHARAT); self.wxb_emitStrCharAt();
     self.wxb_padTo(zoneStart, WIN_H_EPRINTSTR); self.wxb_emitJmpTo(WIN_PS_OFF);
     self.wxb_padTo(zoneStart, WIN_H_EPRINTINT); self.wxb_emitJmpTo(WIN_PI_OFF);
-    // Unimplemented helpers: a bare RET at each offset so any call returns cleanly
-    // (canary init/fail become no-ops → effectively disabled, not a crash).
-    self.wxb_padTo(zoneStart, WIN_H_F64STR);      self.wxb_ce8(0xC3);
-    self.wxb_padTo(zoneStart, WIN_H_STRSPLIT);    self.wxb_ce8(0xC3);
-    self.wxb_padTo(zoneStart, WIN_H_MAP_NEW);     self.wxb_ce8(0xC3);
-    self.wxb_padTo(zoneStart, WIN_H_MAP_SET);     self.wxb_ce8(0xC3);
-    self.wxb_padTo(zoneStart, WIN_H_MAP_GET);     self.wxb_ce8(0xC3);
-    self.wxb_padTo(zoneStart, WIN_H_MAP_HAS);     self.wxb_ce8(0xC3);
+    // #3193: f64_to_str, strsplit, map_new und die drei Map-Eintritte werden
+    // WOERTLICH aus dem Linux-Helferblock uebernommen (cgBuf[CG_H_F64STR ..
+    // CG_H_WIN_PRINTSTRN)). Das geht, weil beide Seiten um genau
+    // WIN_PREAMBLE_SZ verschoben liegen: rel32-Spruenge in den Map-Kern, die
+    // Arena und strlen_simd (hinter WIN_HELPERS_SZ, ebenfalls woertlich
+    // kopiert) und rip-relative Datenzugriffe bleiben gueltig. Die rohen
+    // Syscalls darin (mmap in map_new, write/exit_group im oom-Pfad) ersetzt
+    // wxb_buildCode wie im Benutzercode -- WIN_SCAN_OFF deckt den Bereich ab.
+    // Vorher stand hier je Helfer ein einzelnes `ret` (stiller Default: Map
+    // lieferte 0, PrintLn(f64) und StrSplit stuerzten ab).
+    // Die Eintritte der Map-Helfer liegen bei CG_H_MAP_* -- die WIN_H_MAP_*
+    // muessen damit uebereinstimmen.
+    self.wxb_padTo(zoneStart, WIN_H_F64STR);
+    var hz: int64 := WIN_H_F64STR;
+    while (hz < WIN_H_PRINTSTRN) {
+      self.wxb_ce8(peek8(cgBuf + hz));
+      hz := hz + 1;
+    }
     // #2154: Ausgabe mit bekannter Laenge — direkt hier, nicht im Vorspann
     // (dessen Groesse traegt die festen Offsets oben).
     self.wxb_padTo(zoneStart, WIN_H_PRINTSTRN);   self.wxb_emitPrintStrN();
-    self.wxb_padTo(zoneStart, WIN_H_STACK_FAIL);  self.wxb_ce8(0xC3);
-    self.wxb_padTo(zoneStart, WIN_H_CANARY_INIT); self.wxb_ce8(0xC3);
+    // #3194: __lyx_stack_fail WOERTLICH aus dem Linux-Block (70 Byte,
+    // cgBuf[CG_H_STACK_FAIL ..]): write(2, "stack smashing detected\n") und
+    // exit_group(134). Beide Syscalls ersetzt wxb_buildCode wie im
+    // Benutzercode (die mittlere Ladeform `mov rax, imm32` seit #3204); der
+    // Rueckgabewert 134 ist derselbe wie auf Linux (#2938).
+    // Vorher stand hier ein `ret`: ein ueberschriebener Canary lief weiter,
+    // und der Sicherheitsbericht meldete ihn trotzdem als aktiv.
+    self.wxb_padTo(zoneStart, WIN_H_STACK_FAIL);
+    hz := WIN_H_STACK_FAIL;
+    while (hz < WIN_H_CANARY_INIT) {
+      self.wxb_ce8(peek8(cgBuf + hz));
+      hz := hz + 1;
+    }
+    // __lyx_canary_init hat nur 27 Byte -- zu wenig fuer CPUID-Pruefung und
+    // Rueckfall. Hier steht ein Sprung auf den Rumpf, den wxb_emitCanaryInit
+    // hinter dem Benutzercode ablegt (Vorbild: der VirtualAlloc-Helfer).
+    self.wxb_padTo(zoneStart, WIN_H_CANARY_INIT);
+    self.ciSlotOff := self.codeLen;
+    self.wxb_ce8(0xE9); self.wxb_ce32(0);
     // Pad remainder so user code starts exactly at WIN_H_USER (= CG_H_USER).
     self.wxb_padTo(zoneStart, WIN_H_USER);
 
@@ -1236,6 +1270,7 @@ pub type WinX86Backend = class {
     self.wxb_emitFileSeek();
     var fxOff: int64 := self.codeLen;
     self.wxb_emitProcExit();
+    self.wxb_emitCanaryInit(dataTextOff);
 
     self.wxb_replaceMmap(vallocOff, userEnd);
     self.wxb_replaceMunmap(vfreeOff, userEnd);
@@ -1274,49 +1309,47 @@ pub type WinX86Backend = class {
     var _unused: int64 := start;
   }
 
+  // #3194: Rumpf von __lyx_canary_init. Fuellt _lyx_canary (data[80]) mit einem
+  // unvorhersagbaren Wert -- Linux nimmt dafuer getrandom, Windows hat in
+  // kernel32 keinen Zufallsdienst, und ein weiterer Import (advapi32/bcrypt)
+  // waere eine neue DLL im Lader fuer jedes Programm.
+  //   1. RDRAND, wenn CPUID.1:ECX[30] gesetzt ist (Hardware-Zufall),
+  //   2. sonst RDTSC, gemischt mit dem Stapelzeiger (ASLR) -- schwaecher,
+  //      aber veraenderlich; ein Canary aus lauter Nullen prueft nichts.
+  // shortcut: ein einzelner RDRAND-Versuch ohne Wiederholung -- bei CF=0 gilt
+  // der Rueckfall; auf Hardware, die oft scheitert, auf Schleife (10x) umstellen.
+  // Sichert rbx (cpuid ueberschreibt es); sonst wie der Linux-Handler:
+  // rax/rcx/rdx sind danach verloren.
+  fn wxb_emitCanaryInit(dataTextOff: int64) {
+    self.ciBodyOff := self.codeLen;
+    self.wxb_ce8(0x53);                                        // push rbx
+    self.wxb_ce8(0xB8); self.wxb_ce32(1);                      // mov eax, 1
+    self.wxb_ce8(0x0F); self.wxb_ce8(0xA2);                    // cpuid
+    self.wxb_ce8(0x0F); self.wxb_ce8(0xBA); self.wxb_ce8(0xE1); self.wxb_ce8(0x1E); // bt ecx, 30 (RDRAND)
+    self.wxb_ce8(0x73); self.wxb_ce8(0x06);                    // jnc +6 -> Rueckfall
+    self.wxb_ce8(0x48); self.wxb_ce8(0x0F); self.wxb_ce8(0xC7); self.wxb_ce8(0xF0); // rdrand rax
+    self.wxb_ce8(0x72); self.wxb_ce8(0x0C);                    // jc +12 -> speichern
+    self.wxb_ce8(0x0F); self.wxb_ce8(0x31);                    // rdtsc
+    self.wxb_ce8(0x48); self.wxb_ce8(0xC1); self.wxb_ce8(0xE2); self.wxb_ce8(0x20); // shl rdx, 32
+    self.wxb_ce8(0x48); self.wxb_ce8(0x09); self.wxb_ce8(0xD0); // or rax, rdx
+    self.wxb_ce8(0x48); self.wxb_ce8(0x31); self.wxb_ce8(0xE0); // xor rax, rsp
+    self.wxb_ce8(0x48); self.wxb_ce8(0x89); self.wxb_ce8(0x05); // mov [rip+disp32], rax
+    self.ciDispOff := self.codeLen;
+    self.wxb_ce32(0);
+    self.wxb_ce8(0x5B);                                        // pop rbx
+    self.wxb_ce8(0xC3);                                        // ret
+    // _lyx_canary = data[CG_CANARY = 80], derselbe Block wie argc (CG_ARGC = 32)
+    self.wxb_patch32(self.ciDispOff, (dataTextOff + 80) - (self.ciDispOff + 4));
+    self.wxb_patch32(self.ciSlotOff + 1, self.ciBodyOff - (self.ciSlotOff + 5));
+  }
+
   // WP-A2.3: scan [from, to) for the 12-byte inline mmap pattern
   // (48 B8 09 00*7  0F 05 = movabs rax,9; syscall) and rewrite each to
   // `call vallocOff` (E8 rel32) + NOP padding. Size is already in rsi.
   fn wxb_replaceMmap(vallocOff: int64, endOff: int64) {
-    var i: int64 := WIN_USER_OFF;
-    while (i + 7 <= endOff) {
-      if ((i + 12) <= endOff &&
-          peek8(self.code + i) == 0x48 && peek8(self.code + i + 1) == 0xB8 &&
-          peek8(self.code + i + 2) == 0x09 && peek8(self.code + i + 3) == 0x00 &&
-          peek8(self.code + i + 4) == 0x00 && peek8(self.code + i + 5) == 0x00 &&
-          peek8(self.code + i + 6) == 0x00 && peek8(self.code + i + 7) == 0x00 &&
-          peek8(self.code + i + 8) == 0x00 && peek8(self.code + i + 9) == 0x00 &&
-          peek8(self.code + i + 10) == 0x0F && peek8(self.code + i + 11) == 0x05) {
-        var rel: int64 := vallocOff - (i + 5);
-        poke8(self.code + i, 0xE8);
-        poke8(self.code + i + 1, rel & 0xFF);
-        poke8(self.code + i + 2, (rel >> 8) & 0xFF);
-        poke8(self.code + i + 3, (rel >> 16) & 0xFF);
-        poke8(self.code + i + 4, (rel >> 24) & 0xFF);
-        var p: int64 := 5;
-        while (p < 12) { poke8(self.code + i + p, 0x90); p := p + 1; }
-        i := i + 12;
-      } else if (peek8(self.code + i) == 0xB8 && peek8(self.code + i + 1) == 0x09 &&
-                 peek8(self.code + i + 2) == 0x00 && peek8(self.code + i + 3) == 0x00 &&
-                 peek8(self.code + i + 4) == 0x00 &&
-                 peek8(self.code + i + 5) == 0x0F && peek8(self.code + i + 6) == 0x05) {
-        // #1678: Die KURZFORM `mov eax, nr` (7 Byte statt 12). Der Ersetzer
-        // kannte bis hierher nur die movabs-Form und ging an jeder Stelle
-        // vorbei, die den Wert schmal laedt — das waren die Aufrufe aus dem
-        // Array-Wachstum, in einer erzeugten Datei zwei Dutzend.
-        var relK: int64 := vallocOff - (i + 5);
-        poke8(self.code + i, 0xE8);
-        poke8(self.code + i + 1, relK & 0xFF);
-        poke8(self.code + i + 2, (relK >> 8) & 0xFF);
-        poke8(self.code + i + 3, (relK >> 16) & 0xFF);
-        poke8(self.code + i + 4, (relK >> 24) & 0xFF);
-        poke8(self.code + i + 5, 0x90);
-        poke8(self.code + i + 6, 0x90);
-        i := i + 7;
-      } else {
-        i := i + 1;
-      }
-    }
+    // #3204: alle drei Ladeformen (breit, mittel, schmal) laufen ueber
+    // wxb_replaceSyscallNr -- eine Aufzaehlung statt drei Kopien.
+    self.wxb_replaceSyscallNr(9, vallocOff, endOff);
   }
 
   // #1678: VirtualFree-basierter Freigabe-Helfer. Eintritt wie beim Linux-
@@ -1347,45 +1380,7 @@ pub type WinX86Backend = class {
 
   // #1678: dieselbe Ersetzung wie wxb_replaceMmap, fuer munmap (Nummer 11).
   fn wxb_replaceMunmap(vfreeOff: int64, endOff: int64) {
-    var i: int64 := WIN_USER_OFF;
-    while (i + 7 <= endOff) {
-      if ((i + 12) <= endOff &&
-          peek8(self.code + i) == 0x48 && peek8(self.code + i + 1) == 0xB8 &&
-          peek8(self.code + i + 2) == 0x0B && peek8(self.code + i + 3) == 0x00 &&
-          peek8(self.code + i + 4) == 0x00 && peek8(self.code + i + 5) == 0x00 &&
-          peek8(self.code + i + 6) == 0x00 && peek8(self.code + i + 7) == 0x00 &&
-          peek8(self.code + i + 8) == 0x00 && peek8(self.code + i + 9) == 0x00 &&
-          peek8(self.code + i + 10) == 0x0F && peek8(self.code + i + 11) == 0x05) {
-        var rel: int64 := vfreeOff - (i + 5);
-        poke8(self.code + i, 0xE8);
-        poke8(self.code + i + 1, rel & 0xFF);
-        poke8(self.code + i + 2, (rel >> 8) & 0xFF);
-        poke8(self.code + i + 3, (rel >> 16) & 0xFF);
-        poke8(self.code + i + 4, (rel >> 24) & 0xFF);
-        var p: int64 := 5;
-        while (p < 12) { poke8(self.code + i + p, 0x90); p := p + 1; }
-        i := i + 12;
-      } else if (peek8(self.code + i) == 0xB8 && peek8(self.code + i + 1) == 0x0B &&
-                 peek8(self.code + i + 2) == 0x00 && peek8(self.code + i + 3) == 0x00 &&
-                 peek8(self.code + i + 4) == 0x00 &&
-                 peek8(self.code + i + 5) == 0x0F && peek8(self.code + i + 6) == 0x05) {
-        // #1678: Die KURZFORM `mov eax, nr` (7 Byte statt 12). Der Ersetzer
-        // kannte bis hierher nur die movabs-Form und ging an jeder Stelle
-        // vorbei, die den Wert schmal laedt — das waren die Aufrufe aus dem
-        // Array-Wachstum, in einer erzeugten Datei zwei Dutzend.
-        var relK: int64 := vfreeOff - (i + 5);
-        poke8(self.code + i, 0xE8);
-        poke8(self.code + i + 1, relK & 0xFF);
-        poke8(self.code + i + 2, (relK >> 8) & 0xFF);
-        poke8(self.code + i + 3, (relK >> 16) & 0xFF);
-        poke8(self.code + i + 4, (relK >> 24) & 0xFF);
-        poke8(self.code + i + 5, 0x90);
-        poke8(self.code + i + 6, 0x90);
-        i := i + 7;
-      } else {
-        i := i + 1;
-      }
-    }
+    self.wxb_replaceSyscallNr(11, vfreeOff, endOff);
   }
 
   // ==================================================================
@@ -1620,7 +1615,7 @@ pub type WinX86Backend = class {
   // Ersetzung, die nichts findet, ist ein Befund und kein Erfolg.
   fn wxb_replaceSyscallNr(nr: int64, helferOff: int64, endOff: int64): int64 {
     var n: int64 := 0;
-    var i: int64 := WIN_USER_OFF;
+    var i: int64 := WIN_SCAN_OFF;
     while (i + 7 <= endOff) {
       var breit: int64 := 0;
       if ((i + 12) <= endOff &&
@@ -1640,9 +1635,23 @@ pub type WinX86Backend = class {
           peek8(self.code + i + 5) == 0x0F && peek8(self.code + i + 6) == 0x05) {
         schmal := 1;
       }
-      if (breit != 0 || schmal != 0) {
+      // #3204: die MITTLERE Form `48 C7 C0 nr 00 00 00` (mov rax, imm32, 7 Byte)
+      // plus syscall = 9 Byte. cg_genArrayNewEx und cg_genArrayNewEins laden die
+      // mmap-Nummer so; die beiden anderen Formen kannten diese nicht, und jedes
+      // `new T[n]` rief den Linux-Syscall (Zugriffsverletzung).
+      var mittel: int64 := 0;
+      if (breit == 0 && schmal == 0 && (i + 9) <= endOff &&
+          peek8(self.code + i) == 0x48 && peek8(self.code + i + 1) == 0xC7 &&
+          peek8(self.code + i + 2) == 0xC0 && peek8(self.code + i + 3) == nr &&
+          peek8(self.code + i + 4) == 0x00 && peek8(self.code + i + 5) == 0x00 &&
+          peek8(self.code + i + 6) == 0x00 &&
+          peek8(self.code + i + 7) == 0x0F && peek8(self.code + i + 8) == 0x05) {
+        mittel := 1;
+      }
+      if (breit != 0 || schmal != 0 || mittel != 0) {
         var laenge: int64 := 7;
         if (breit != 0) { laenge := 12; }
+        if (mittel != 0) { laenge := 9; }
         var rel: int64 := helferOff - (i + 5);
         poke8(self.code + i, 0xE8);
         poke8(self.code + i + 1, rel & 0xFF);
@@ -1714,13 +1723,13 @@ pub type WinX86Backend = class {
     // dieselbe Zahl, die den Bau abweist. Was davon uebrig bleibt, steht in
     // datenPaare und wird getrennt genannt.
     var datenPaare: int64 := 0;
-    var i: int64 := WIN_USER_OFF;
+    var i: int64 := WIN_SCAN_OFF;
     while (i + 2 <= endOff) {
       if (peek8(self.code + i) == 0x0F && peek8(self.code + i + 1) == 0x05) {
         n := n + 1;
-        // Nummer rueckwaerts lesen: die zwei Formen, die der Codegen erzeugt --
-        // `48 B8 imm64` (movabs rax) und `B8 imm32` (mov eax). Dieselben zwei
-        // Formen kennen die Ersetzer darueber; eine dritte gibt es nicht.
+        // Nummer rueckwaerts lesen: die drei Formen, die der Codegen erzeugt --
+        // `48 B8 imm64` (movabs rax), `48 C7 C0 imm32` (#3204) und `B8 imm32`
+        // (mov eax). Dieselben drei Formen kennen die Ersetzer darueber.
         //
         // #2682: Verlangt wird die VOLLSTAENDIGE Folge, genauso wie
         // wxb_replaceSyscallNr sie verlangt (dort: 48 B8 nr 00x7 0F 05 bzw.
@@ -1728,11 +1737,17 @@ pub type WinX86Backend = class {
         // den der Ersetzer nicht sieht, kann auch dieser Zaehler nicht
         // zuordnen -- die beiden muessen denselben Begriff von "Syscall" haben.
         var nr: int64 := 0 - 1;
-        if (i >= WIN_USER_OFF + 10 && peek8(self.code + i - 10) == 0x48
+        if (i >= WIN_SCAN_OFF + 10 && peek8(self.code + i - 10) == 0x48
             && peek8(self.code + i - 9) == 0xB8
             && (peek32(self.code + i - 4) & 0xFFFFFFFF) == 0) {
           nr := peek32(self.code + i - 8) & 0xFFFFFFFF;
-        } else if (i >= WIN_USER_OFF + 5 && peek8(self.code + i - 5) == 0xB8) {
+        } else if (i >= WIN_SCAN_OFF + 7 && peek8(self.code + i - 7) == 0x48
+            && peek8(self.code + i - 6) == 0xC7 && peek8(self.code + i - 5) == 0xC0) {
+          // #3204: `mov rax, imm32` (48 C7 C0 imm32) -- dieselbe Form, die
+          // wxb_replaceSyscallNr jetzt kennt. Ohne diesen Zweig waere ein
+          // uebersehener mmap hier als Datenpaar durchgerutscht.
+          nr := peek32(self.code + i - 4) & 0xFFFFFFFF;
+        } else if (i >= WIN_SCAN_OFF + 5 && peek8(self.code + i - 5) == 0xB8) {
           nr := peek32(self.code + i - 4) & 0xFFFFFFFF;
         }
         if (nr < 0) {
