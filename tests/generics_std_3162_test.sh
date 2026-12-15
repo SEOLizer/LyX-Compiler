@@ -217,6 +217,66 @@ fn main(): int64 {
 EOF
 pruefe "(4) Paar<int64,f64> und Paar<Punkt,int64>" paar.lyx "4|3|3|9|5|"
 
+# ── (5) Option<T> und Result<T,E> als generische Structs (#3162) ────────────
+# Beide Zweige je Typ: gesetzt/leer, Erfolg/Fehler. Typargumente sind Skalare
+# (int64, f64); Struct-Typargumente nur als Feld, nicht als Array-Element.
+cat > "$TMP/optres.lyx" <<'EOF'
+import std.option;
+import std.ergebnis;
+fn main(): int64 {
+  var o: Option<int64> := new Option<int64>();
+  o.Some(42);
+  PrintLn(StrFromInt(o.IstSome()));
+  PrintLn(StrFromInt(o.UnwrapOr(9)));
+  o.None();
+  PrintLn(StrFromInt(o.IstSome()));
+  PrintLn(StrFromInt(o.UnwrapOr(9)));
+  var r: Result<int64, int64> := new Result<int64, int64>();
+  r.Ok(5);
+  PrintLn(StrFromInt(r.IstOk()));
+  PrintLn(StrFromInt(r.Unwrap()));
+  var r2: Result<int64, int64> := new Result<int64, int64>();
+  r2.Err(7);
+  PrintLn(StrFromInt(r2.IstOk()));
+  PrintLn(StrFromInt(r2.UnwrapFehler()));
+  PrintLn(StrFromInt(r2.UnwrapOr(3)));
+  return 0;
+}
+EOF
+pruefe "(5a) Option<int64>/Result<int64,int64>: beide Zweige" optres.lyx "1|42|0|9|1|5|0|7|3|"
+
+cat > "$TMP/optf.lyx" <<'EOF'
+import std.option;
+import std.ergebnis;
+fn main(): int64 {
+  var o: Option<f64> := new Option<f64>();
+  o.Some(2.5);
+  var g: f64 := o.Unwrap();
+  var d: int64 := (g * 2.0) as int64;
+  PrintLn(StrFromInt(d));
+  var r: Result<f64, int64> := new Result<f64, int64>();
+  r.Err(4);
+  var f: f64 := r.UnwrapOr(1.5);
+  var e: int64 := (f * 4.0) as int64;
+  PrintLn(StrFromInt(e));
+  return 0;
+}
+EOF
+pruefe "(5b) Option<f64>/Result<f64,int64>: Gleitkomma-Wert und Fallback" optf.lyx "5|6|"
+
+# Unwrap ohne Wert bricht laut ab (Meldung, rc 1), nicht still mit Muell.
+for fall in "Option.Unwrap: kein Wert|import std.option;\nfn main(): int64 { var o: Option<int64> := new Option<int64>(); PrintLn(StrFromInt(o.Unwrap())); return 0; }" "Result.Unwrap: Fehlerzweig|import std.ergebnis;\nfn main(): int64 { var r: Result<int64, int64> := new Result<int64, int64>(); r.Err(1); PrintLn(StrFromInt(r.Unwrap())); return 0; }"; do
+  msg="${fall%%|*}"; prog="${fall#*|}"
+  printf "$prog\n" > "$TMP/unwrap_laut.lyx"
+  for t in linux arm64 riscv; do
+    rm -f "$TMP/p"
+    if ! uebersetze "$t" unwrap_laut.lyx "$TMP/p"; then nok "(5c) $msg [$t]: uebersetzt nicht"; continue; fi
+    aus="$(lauf $t "$TMP/p" 2>/dev/null)"; lauf $t "$TMP/p" >/dev/null 2>&1; rc=$?
+    if [ "$rc" = 1 ] && [ "$aus" = "$msg" ]; then ok "(5c) $msg [$t]: laut, rc=1"
+    else nok "(5c) $msg [$t]: rc=$rc [$aus]"; fi
+  done
+done
+
 echo
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
