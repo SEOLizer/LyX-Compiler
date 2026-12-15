@@ -49,8 +49,9 @@ chk "Zbb+Zba+Zkne"              "rv64,$OFF,zbb=true,zba=true,zkne=true" "1 1 0 0
 
 # Nicht ermittelbar, nicht "fehlt": auf x86 und arm64 gibt es den Aufruf nicht.
 for tg in x86_64 arm64; do
+  [ "$tg" = arm64 ] && [ -z "$QEMU_ARM64" ] && { echo "HINWEIS: kein arm64-Emulator -- $tg nicht gemessen"; continue; }
   "$LYXC" --std-path="$REPO" --target=$tg "$T/hp.lyx" -o "$T/hp_$tg" > "$T/l.log" 2>&1 || { pr no "$tg: Unit uebersetzt nicht ($(grep -m1 -i error "$T/l.log"))"; continue; }
-  if [ "$tg" = x86_64 ]; then got=$( ( ulimit -c 0; "$T/hp_$tg" ) 2>/dev/null ); else got=$( ( ulimit -c 0; "${QEMU_ARM64:-qemu-aarch64}" "$T/hp_$tg" ) 2>/dev/null ); fi
+  if [ "$tg" = x86_64 ]; then got=$( ( ulimit -c 0; "$T/hp_$tg" ) 2>/dev/null ); else got=$( ( ulimit -c 0; "$QEMU_ARM64" "$T/hp_$tg" ) 2>/dev/null ); fi
   if [ "$got" = "-1 -1 -1 -1 -1 0 -1" ]; then pr ok "$tg: alles 'nicht ermittelbar' (-1), Erkennbar 0"; else pr no "$tg: gemessen '$got'"; fi
 done
 

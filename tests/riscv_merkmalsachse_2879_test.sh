@@ -43,9 +43,9 @@ if [ "$a" = "$BASIS" ]; then pr ok "ohne Zusage steht $BASIS am Erzeugnis"; else
 f=$(flags "$T/b.bin")
 if [ "$f" = "0x4" ]; then pr ok "e_flags = 0x4 (nur lp64d, kein EF_RISCV_RVC)"; else pr no "e_flags = '$f', erwartet 0x4 -- RVC behauptet komprimierte Befehle, die es nicht gibt"; fi
 if ( ulimit -v 2000000; timeout 30 "$QEMU_RISCV64" -L /usr/riscv64-linux-gnu "$T/b.bin" 2>/dev/null | grep -q hallo ) 2>/dev/null; then
-  pr ok "das Erzeugnis mit Attributsektion laeuft weiter (qemu-riscv64)"
+  pr ok "das Erzeugnis mit Attributsektion laeuft weiter (Emulator)"
 else
-  pr no "Erzeugnis laeuft nicht mehr unter qemu-riscv64"
+  pr no "Erzeugnis laeuft nicht mehr unter dem Emulator"
 fi
 
 # ── 2) Jeder Name EINZELN: das Gesagte steht drin, nichts sonst ─────────────

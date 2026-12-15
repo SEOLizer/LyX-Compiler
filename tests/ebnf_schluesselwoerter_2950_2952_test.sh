@@ -303,7 +303,10 @@ OHNE=0
 # `step` ist mit #2832 aus dieser Gruppe heraus: es hat jetzt eine Stelle
 # (_parseSchrittweite) und steht deshalb in der Tabelle von 2.2.
 for w in end from key loop next of start then value; do
-  grep -rq "\"$w\"c" "$ROOT/src" --include=*.lyx && { echo "   '$w' kommt im Quellbaum vor"; OHNE=$((OHNE+1)); }
+  # #3167: `value` ist der FELDNAME von ResultInt64 (Fehlerweitergabe `e?` liest ihn ueber
+  # _resultFeldOff / cg_getFieldOffset). Das ist keine Rolle als Schluesselwort -- nur diese
+  # beiden Nachschlagestellen sind ausgenommen, jede andere Stelle bleibt ein Befund.
+  grep -rn "\"$w\"c" "$ROOT/src" --include=*.lyx | grep -v '_resultFeldOff("value"c\|cg_getFieldOffset([A-Za-z]*, "value"c' | grep -q . && { echo "   '$w' kommt im Quellbaum vor"; OHNE=$((OHNE+1)); }
 done
 if [ "$OHNE" -eq 0 ]; then ok "#2951 die neun verbliebenen Woerter der alten Liste haben im Quellbaum keine Stelle"
 else no "#2951 $OHNE der neun Woerter kommen doch vor -- 2.2 nachziehen"; fi
