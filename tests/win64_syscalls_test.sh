@@ -171,6 +171,22 @@ for fall in "alloc:$P_ALLOC" "direkt:$P_DIREKT" "array:$P_ARRAY" "neu:$P_NEU"; d
   done
 done
 
+# #3194: Ein LEERES Programm darf kein einziges `0F 05` enthalten -- auch nicht
+# als "Bytepaar ohne Nummernladung". Der Zaehler oben (und wxb_pruefeSyscalls)
+# wertet nur vollstaendige Folgen als Syscall; ein Syscall, dessen Nummer nicht
+# unmittelbar davor geladen wird, faellt durch das Raster und gilt als Datum.
+# Genau so blieben beide Syscalls von __lyx_stack_fail roh im PE (das Linux-Muster
+# `mov rax,1; mov rdi,2; lea; mov rdx,24; syscall` ladet die Nummer zuerst), und
+# wine fuehrt sie auf dem Linux-Kern trotzdem aus -- nur die Bytes verraten es.
+printf 'fn main(): int64 { return 0; }\n' > "$TMP/leer.lyx"
+if "$LYXC" --std-path="$ROOT" "$TMP/leer.lyx" --target=win64 --format=pe -o "$TMP/leer.exe" >"$TMP/leer.log" 2>&1; then
+  paare=$(python3 -c "
+import sys
+d=open(sys.argv[1],'rb').read()
+print(sum(1 for i in range(len(d)-1) if d[i]==0x0F and d[i+1]==0x05))" "$TMP/leer.exe")
+  if [ "$paare" = 0 ]; then ok "leeres Programm: kein 0F 05 im PE (#3194)"; else no "leeres Programm: $paare Bytepaare 0F 05 im PE"; fi
+else no "leeres Programm uebersetzt" "$(grep -m1 -i error "$TMP/leer.log")"; fi
+
 # ---------------------------------------------------------------- Wine
 # Die Bytes koennen sauber sein und das Ergebnis trotzdem falsch — der Helfer
 # muss auch das Richtige tun. 300 Zyklen zu 1 MB laufen nur durch, wenn der

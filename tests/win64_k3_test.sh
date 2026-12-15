@@ -133,6 +133,21 @@ done
 # prueft die Schleife oben nur "nichts passiert".
 if [ "$abbrueche_linux" -ge 1 ]; then ok "mindestens ein k trifft den Canary ($abbrueche_linux)"; else no "kein k trifft den Canary -- Test blind"; fi
 
+# Ein Canary aus lauter Nullen (alter no-op __lyx_canary_init) wuerde den
+# Schreibwert 16705 bemerken, aber NICHT den Wert 0: der Zielwert muss der
+# echte, zufaellige Canary sein, nicht eine Null. Genau dieser Schreibwert
+# trennt "Init laeuft" von "Init ist ein ret". Der RDTSC-Rueckfall (CPU ohne
+# RDRAND) ist auf dieser Maschine nicht erreichbar und bleibt ungemessen.
+# Derselbe Rahmen wie oben (g(k), k=3 trifft den Slot), nur mit Wert 0.
+canary_quelle 3 | sed 's/16705/0/' > "$TMP/z.lyx"
+"$LYXC" --std-path="$ROOT" "$TMP/z.lyx" -o "$TMP/z.elf" >/dev/null 2>&1
+( ulimit -v 2000000; "$TMP/z.elf" >/dev/null 2>&1 ); zl=$?
+if baue_win z; then
+  lauf_win z
+  if [ "$zl" = 134 ] && [ "$WRC" = 134 ]; then ok "Canary: auch ein Nullwert im Slot wird erkannt (Init ist nicht ret)"
+  else no "Canary-Nullwert: Linux rc=$zl, win64 rc=$WRC (erwartet beide 134)"; fi
+else no "z uebersetzt"; fi
+
 # Gegenseite: ein sauberes Programm darf nicht abbrechen (Canary nicht 0, nicht zufaellig falsch).
 cat > "$TMP/s.lyx" <<'LYX'
 fn g(): int64 {
