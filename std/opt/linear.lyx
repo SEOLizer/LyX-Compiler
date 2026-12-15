@@ -27,7 +27,7 @@ import std.opt.result;
 
 pub fn LpNew(n: int64): int64 {
   if (n < 1) { panic("LpNew: n < 1"); }
-  var lp: int64 := alloc(96);
+  var lp: int64 := alloc(104);
   if (lp == 0) { return 0; }
   poke64(lp, n); poke64(lp + 8, 0); poke64(lp + 16, 4);
   poke64(lp + 24, alloc(4 * n * 8));
@@ -35,6 +35,7 @@ pub fn LpNew(n: int64): int64 {
   poke64(lp + 40, alloc(4 * 8));
   poke64(lp + 48, alloc(n * 8));
   poke64(lp + 56, 0);
+  poke64(lp + 96, 100000);
   poke64(lp + 64, alloc(n * 8));
   poke64(lp + 72, alloc(n * 8));
   poke64(lp + 80, alloc(n * 8));
@@ -63,7 +64,7 @@ pub fn LpFree(lp: int64): void {
   free(peek64(lp + 72), n * 8);
   free(peek64(lp + 80), n * 8);
   free(peek64(lp + 88), n * 8);
-  free(lp, 96);
+  free(lp, 104);
 }
 
 pub fn LpVarCount(lp: int64): int64 { return peek64(lp); }
@@ -117,6 +118,13 @@ pub fn LpSetObjective(lp: int64, c: int64, maximize: bool): void {
   if (maximize) { poke64(lp + 56, 1); } else { poke64(lp + 56, 0); }
 }
 
+// Iterationsgrenze des Simplex (Pivotschritte je Phase). Standard 100000. Wird sie erreicht,
+// meldet LpSolve OPT_SUBOPTIMAL_MAXITER, nicht INFEASIBLE. k < 0 wird abgelehnt.
+pub fn LpSetIterLimit(lp: int64, k: int64): void {
+  if (k < 0) { panic("LpSetIterLimit: k < 0"); }
+  poke64(lp + 96, k);
+}
+
 // Schranken einer Variablen; hasLo/hasHi bestimmen, ob der Wert gilt.
 pub fn LpSetBounds(lp: int64, i: int64, lo: f64, hi: f64, hasLo: bool, hasHi: bool): void {
   pokef64(peek64(lp + 64) + i * 8, lo);
@@ -149,20 +157,57 @@ pub fn LpCheck(lp: int64): bool {
   if (lp == 0) { return false; }
   var n: int64 := peek64(lp);
   if (n < 1) { return false; }
+  var m: int64 := peek64(lp + 8);
   var j: int64 := 0;
   while (j < n) {
     if (peek64(peek64(lp + 80) + j * 8) == 1 && peek64(peek64(lp + 88) + j * 8) == 1) {
       if (peekf64(peek64(lp + 72) + j * 8) < peekf64(peek64(lp + 64) + j * 8)) { return false; }
     }
+    // NaN und Unendlich sind keine Eingabe: sie wuerden sonst als OPTIMAL mit NaN-Zielwert enden
+    if (peek64(peek64(lp + 80) + j * 8) == 1 && _lpFinite(peekf64(peek64(lp + 64) + j * 8)) == false) { return false; }
+    if (peek64(peek64(lp + 88) + j * 8) == 1 && _lpFinite(peekf64(peek64(lp + 72) + j * 8)) == false) { return false; }
+    if (_lpFinite(peekf64(peek64(lp + 48) + j * 8)) == false) { return false; }
     j := j + 1;
   }
   var i: int64 := 0;
-  while (i < peek64(lp + 8)) {
+  while (i < m) {
     var k: int64 := peek64(peek64(lp + 40) + i * 8);
     if (k < 0 || k > 2) { return false; }
+    if (_lpFinite(peekf64(peek64(lp + 32) + i * 8)) == false) { return false; }
+    var q: int64 := 0;
+    while (q < n) {
+      if (_lpFinite(peekf64(peek64(lp + 24) + (i * n + q) * 8)) == false) { return false; }
+      q := q + 1;
+    }
     i := i + 1;
   }
   return true;
+}
+
+// Endlich: weder NaN noch Unendlich noch Ueberlauf (|v| > 1e308 gilt als nicht endlich).
+fn _lpFinite(v: f64): bool { return AbsF64(v) <= 1.0e308; }
+
+// Ein OPTIMAL mit nicht endlichem Zielwert, Punkt oder Dualwert ist kein Optimum: der
+// Status wird NUMERICAL_FAILURE. Der Zielwert wird dabei unveraendert gelassen.
+fn _lpFinalize(lp: int64, res: int64): void {
+  if (OptResultStatus(res) != OptStatusOptimal()) { return; }
+  var ok: bool := _lpFinite(OptResultValue(res));
+  var n: int64 := peek64(res + 24);
+  var j: int64 := 0;
+  while (j < n) {
+    if (_lpFinite(peekf64(OptResultX(res) + j * 8)) == false) { ok := false; }
+    j := j + 1;
+  }
+  // Dualwerte nur, wenn das Ergebnis sie reserviert hat (sonst ist der Zeiger 0)
+  var m: int64 := peek64(lp + 8);
+  if (peek64(res + 48) != 0 && peek64(res + 56) > m) {
+    var i: int64 := 0;
+    while (i < m) {
+      if (_lpFinite(OptResultDual(res, i)) == false) { ok := false; }
+      i := i + 1;
+    }
+  }
+  if (ok == false) { OptResultSet(res, OptStatusNumericalFailure(), OptResultValue(res), OptResultIters(res), OptResultGradNorm(res)); }
 }
 
 // ── Standardform und Tableau ───────────────────────────────────────────────
@@ -309,6 +354,8 @@ fn _lpRelax(lp: int64, maxIter: int64, x: int64, dual: int64, outVal: int64): in
   k1 := 0;
   while (k1 < mt) { pokef64(cost + (ny + mt + k1) * 8, 1.0); k1 := k1 + 1; }
   var st: int64 := _lpSimplexLoop(T, W, mt, N, basis, cost, allowed, maxIter);
+  // Schleifenrueckgabe 3 = Iterationsgrenze; der Statuswert 3 (INFEASIBLE) waere eine Verwechslung
+  if (st == 3) { return _lpFinish(OptStatusSuboptimalMaxiter()); }
   if (st != 0) { return _lpFinish(st); }
   var infeas: f64 := 0.0 - peekf64(T + (mt * W + N) * 8);
   var scale: f64 := 1.0;
@@ -482,7 +529,6 @@ fn _lpSimplexLoop(T: int64, W: int64, mt: int64, N: int64, basis: int64, cost: i
 
 // ── Oeffentliche Schnittstelle ─────────────────────────────────────────────
 
-fn _lpMaxIter(): int64 { return 100000; }
 
 // Loest das Problem in lp und fuellt res: Status, Loesung, Zielwert, Dualwerte.
 // res muss die Dimension n haben (OptResultNew(n)). Ungueltige Eingabe liefert
@@ -496,8 +542,9 @@ pub fn LpSolve(lp: int64, res: int64): void {
   OptResultSetDuals(res, m);
   var vc: int64 := alloc(8);
   if (vc == 0) { OptResultSet(res, OptStatusNumericalFailure(), 0.0, 0, 0.0); return; }
-  var st: int64 := _lpRelax(lp, _lpMaxIter(), peek64(res + 16), peek64(res + 48), vc);
+  var st: int64 := _lpRelax(lp, peek64(lp + 96), peek64(res + 16), peek64(res + 48), vc);
   OptResultSet(res, st, peekf64(vc), 0, 0.0);
+  _lpFinalize(lp, res);
   free(vc, 8);
 }
 
@@ -524,6 +571,8 @@ pub fn LpSolveDual(lp: int64, res: int64): void {
   if (LpCheck(lp) == false) { OptResultSet(res, OptStatusInvalidInput(), 0.0, 0, 0.0); return; }
   var n: int64 := peek64(lp);
   var m: int64 := peek64(lp + 8);
+  // Die Dualloesung hat m Werte: res muss die Dimension m haben (sonst Schreiben ueber das Feld)
+  if (peek64(res + 24) != m) { OptResultSet(res, OptStatusInvalidInput(), 0.0, 0, 0.0); return; }
   var j: int64 := 0;
   while (j < n) {
     if (peek64(peek64(lp + 80) + j * 8) != 1 || peekf64(peek64(lp + 64) + j * 8) != 0.0 || peek64(peek64(lp + 88) + j * 8) != 0) {
@@ -581,6 +630,7 @@ pub fn LpSolveDual(lp: int64, res: int64): void {
   while (i2 < m) { pokef64(peek64(res + 16) + i2 * 8, peekf64(peek64(dres + 16) + i2 * 8)); i2 := i2 + 1; }
   OptResultFree(dres);
   LpFree(dl);
+  _lpFinalize(lp, res);
 }
 
 // Ganzzahlige Loesung per Branch-and-Bound ueber die LP-Relaxierung. intVars zeigt
@@ -616,6 +666,7 @@ pub fn LpSolveIntegral(lp: int64, intVars: int64, k: int64, maxNodes: int64, res
   var j: int64 := 0;
   while (j < n) { pokef64(peek64(res + 16) + j * 8, peekf64(xbest + j * 8)); j := j + 1; }
   OptResultSet(res, status, peekf64(st + 16), peek64(st + 0), 0.0);
+  _lpFinalize(lp, res);
   free(xbest, n * 8); free(xtmp, n * 8); free(dtmp, (m + 1) * 8); free(st, 8 * 8);
 }
 
@@ -627,7 +678,7 @@ fn _lpBranch(lp: int64, intVars: int64, k: int64, maxNodes: int64, st: int64,
   var n: int64 := peek64(lp);
   // Wertzelle liegt hinter den m Dualwerten im Hilfsfeld dtmp
   var mm: int64 := peek64(lp + 8);
-  var rs: int64 := _lpRelax(lp, _lpMaxIter(), xtmp, dtmp, dtmp + mm * 8);
+  var rs: int64 := _lpRelax(lp, peek64(lp + 96), xtmp, dtmp, dtmp + mm * 8);
   var val: f64 := peekf64(dtmp + mm * 8);
   if (rs == 2) {
     if (peek64(st + 0) == 1) { return 4; }
