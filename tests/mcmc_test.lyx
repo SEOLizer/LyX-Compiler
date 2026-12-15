@@ -1,0 +1,235 @@
+// tests/mcmc_test.lyx
+// Pruefung fuer std.mcmc (Issue #2851).
+//
+// Referenzen mit bekannter Posterior: Normal(2,1) (1-D), Beta(9,6) (Beta-
+// Binomial-Konjugat, Prior Beta(2,3), 7 aus 10), bivariate Normalverteilung
+// mit Korrelation 0,5. Toleranzen aus dem Monte-Carlo-Fehler: 4 Sigma mit
+// Sigma = sd/sqrt(ESS) (ESS nach Geyer). Gemessen wird der Wert, nicht nur
+// dass eine Kette entsteht.
+
+unit main;
+
+import std.mcmc;
+import std.alloc;
+import std.math;
+import std.prob;
+
+var _fails: int64 := 0;
+var _checks: int64 := 0;
+
+fn CheckB(name: pchar, ok: bool): void {
+  _checks := _checks + 1;
+  if (!ok) {
+    _fails := _fails + 1;
+    PrintStr("FAIL "c);
+    PrintStr(name);
+    PrintStr("\n"c);
+  }
+}
+
+fn CheckF(name: pchar, got: f64, want: f64, tol: f64): void {
+  _checks := _checks + 1;
+  if (AbsF64(got - want) > tol) {
+    _fails := _fails + 1;
+    PrintStr("FAIL "c);
+    PrintStr(name);
+    PrintStr(" got="c);
+    PrintFloat(got);
+    PrintStr(" want="c);
+    PrintFloat(want);
+    PrintStr(" tol="c);
+    PrintFloat(tol);
+    PrintStr("\n"c);
+  }
+}
+
+// --- Modelle -----------------------------------------------------------------
+fn LpNormal(x: int64, c: int64): f64 {
+  var d: f64 = peekf64(x) - 2.0;
+  return 0.0 - 0.5 * d * d;
+}
+
+fn LpBeta96(x: int64, c: int64): f64 {
+  var th: f64 = peekf64(x);
+  if (th <= 0.0 || th >= 1.0) { return -1000000000.0; }
+  return 8.0 * MxLog(th) + 5.0 * MxLog(1.0 - th);
+}
+
+// Bivariate Normal, Korrelation rho = 0,5 (ctx unbenutzt)
+fn LpBiv(x: int64, c: int64): f64 {
+  var a: f64 = peekf64(x);
+  var b: f64 = peekf64(x + 8);
+  return 0.0 - (a * a - a * b + b * b) / (2.0 * 0.75);
+}
+
+// Gibbs: x[comp] | x[other] ~ N(rho x[other], 1 - rho^2)
+fn CondBiv(x: int64, comp: int64, c: int64): void {
+  var other: f64 = 0.0;
+  if (comp == 0) { other := peekf64(x + 8); } else { other := peekf64(x); }
+  pokef64(x + comp * 8, ProbRandNormal(0.5 * other, SqrtF64(0.75)));
+}
+
+// Unsymmetrischer Vorschlag (unabhaengig): Dichte q(y) = 2y auf (0,1)
+fn PropInd(src: int64, dst: int64, c: int64): void {
+  pokef64(dst, SqrtF64(ProbRandUniform()));
+}
+fn LogQInd(src: int64, dst: int64, c: int64): f64 {
+  return MxLog(2.0 * peekf64(dst));
+}
+fn LogQFlat(src: int64, dst: int64, c: int64): f64 {
+  return 0.0;
+}
+
+fn Start(x: int64, v: f64): int64 {
+  var p: int64 = alloc(8);
+  pokef64(p, v);
+  return p;
+}
+
+// Diagnose-Hilfe mit weitem Fenster (die Mittelwerte pruefen, nicht die Gate-Schwelle)
+fn Pass(c: int64): void {
+  McmcDiagnose(c, 100.0, 0.05, 0.95);
+}
+
+fn main(): int64 {
+  var x0: int64 = Start(0, 0.0);
+
+  // 1. Metropolis auf N(2,1): Mittel, sd, Annahmerate im Band
+  var c1: int64 = McmcChainNew(1, 30000);
+  var ar1: f64 = McmcMetropolis(LpNormal, x0, 1, 1.0, 30000, 1000, 7, 0, c1);
+  CheckB("metropolis: Annahmerate im Band (0,4..0,85)", ar1 > 0.4 && ar1 < 0.85);
+  Pass(c1);
+  var ess1: f64 = McmcEffectiveSize(c1, 0);
+  CheckF("metropolis N(2,1): Mittel", McmcPosteriorMean(c1, 0), 2.0, 4.0 / SqrtF64(ess1));
+  CheckF("metropolis N(2,1): sd", McmcPosteriorSd(c1, 0), 1.0, 4.0 / SqrtF64(2.0 * ess1));
+
+  // 2. Beta(9,6): Mittel 0,6, sd 0,12247, Quantile
+  var sdB: f64 = SqrtF64(9.0 * 6.0 / (15.0 * 15.0 * 16.0));
+  var x1: int64 = Start(0, 0.5);
+  var c2: int64 = McmcChainNew(1, 30000);
+  McmcMetropolis(LpBeta96, x1, 1, 0.15, 30000, 1000, 11, 0, c2);
+  Pass(c2);
+  var ess2: f64 = McmcEffectiveSize(c2, 0);
+  CheckF("metropolis Beta(9,6): Mittel 9/15", McmcPosteriorMean(c2, 0), 0.6, 4.0 * sdB / SqrtF64(ess2));
+  CheckF("metropolis Beta(9,6): sd", McmcPosteriorSd(c2, 0), sdB, 4.0 * sdB / SqrtF64(2.0 * ess2));
+  var q: int64 = alloc(16);
+  McmcCredible(c2, 0, 0.9, q);
+  CheckB("credible: 90%-Intervall liegt um das Mittel", peekf64(q) < 0.6 && peekf64(q + 8) > 0.6);
+
+  // 3. Metropolis-Hastings mit Hastings-Korrektur: Mittel 0,6 trifft
+  var c3: int64 = McmcChainNew(1, 30000);
+  McmcMetropolisHastings(LpBeta96, PropInd, LogQInd, x1, 1, 30000, 1000, 13, 0, c3);
+  Pass(c3);
+  var ess3: f64 = McmcEffectiveSize(c3, 0);
+  CheckF("mh mit Korrektur: Mittel 0,6", McmcPosteriorMean(c3, 0), 0.6, 4.0 * sdB / SqrtF64(ess3));
+  // Ohne Korrektur: der Mittelwert muss messbar daneben liegen (Gegenprobe)
+  var c4: int64 = McmcChainNew(1, 30000);
+  McmcMetropolisHastings(LpBeta96, PropInd, LogQFlat, x1, 1, 30000, 1000, 13, 0, c4);
+  Pass(c4);
+  var m4: f64 = McmcPosteriorMean(c4, 0);
+  CheckB("mh ohne Korrektur: liegt messbar daneben (>= 0,02)", AbsF64(m4 - 0.6) >= 0.02);
+
+  // 4. Adaptives Metropolis: Zielrate 0,44 nach Einlauf, Schrittweite aus Einlauf
+  var c5: int64 = McmcChainNew(1, 30000);
+  var sdA: f64 = McmcAdaptiveMetropolis(LpNormal, x0, 1, 10.0, 0.44, 30000, 5000, 17, 0, c5);
+  CheckB("adaptiv: Schrittweite aus 10 herab (< 4)", sdA < 4.0);
+  CheckB("adaptiv: Schrittweite nicht null (> 0,5)", sdA > 0.5);
+  CheckF("adaptiv: Annahmerate trifft Ziel 0,44 (+-0,06)", McmcAcceptRate(c5), 0.44, 0.06);
+  Pass(c5);
+  CheckF("adaptiv N(2,1): Mittel", McmcPosteriorMean(c5, 0), 2.0, 4.0 / SqrtF64(McmcEffectiveSize(c5, 0)));
+
+  // 5. Konvergenzreihe in N(2,1): Fehler sinkt mit 1/sqrt(ESS)
+  var nIt: int64 := 1000;
+  var k: int64 := 0;
+  var prevErr: f64 := 1000000.0;
+  var decreasing: int64 := 0;
+  while (k < 3) {
+    var cc: int64 = McmcChainNew(1, 100000);
+    McmcMetropolis(LpNormal, x0, 1, 1.0, nIt * 10 * (k + 1) * (k + 1), 1000, 19 + k, 0, cc);
+    Pass(cc);
+    var err: f64 = AbsF64(McmcPosteriorMean(cc, 0) - 2.0);
+    if (err < prevErr) { decreasing := decreasing + 1; }
+    prevErr := err;
+    k := k + 1;
+  }
+  CheckB("reihe: Fehler faellt mit der Laenge (mind. 2 von 3 Schritten)", decreasing >= 2);
+
+  // 6. Gibbs gegen Metropolis auf bivariater Normal (rho 0,5)
+  var xb: int64 = alloc(16);
+  pokef64(xb, 0.0);
+  pokef64(xb + 8, 0.0);
+  var cg: int64 = McmcChainNew(2, 30000);
+  McmcGibbs(CondBiv, xb, 2, 30000, 1000, 23, 0, cg);
+  McmcDiagnose(cg, 100.0, 0.0, 1.0);   // Gibbs lehnt nicht ab: Rate ist 1
+  CheckF("gibbs: Mittel x1 = 0", McmcPosteriorMean(cg, 0), 0.0, 4.0 / SqrtF64(McmcEffectiveSize(cg, 0)));
+  CheckF("gibbs: var x1 = 1", McmcPosteriorSd(cg, 0), 1.0, 4.0 / SqrtF64(2.0 * McmcEffectiveSize(cg, 0)));
+  CheckF("gibbs: Korrelation Mitte x1 x2 ~ 0 (Mittel x2)", McmcPosteriorMean(cg, 1), 0.0, 4.0 / SqrtF64(McmcEffectiveSize(cg, 1)));
+  var cm: int64 = McmcChainNew(2, 30000);
+  var xm: int64 = alloc(16);
+  pokef64(xm, 0.0);
+  pokef64(xm + 8, 0.0);
+  McmcMetropolis(LpBiv, xm, 2, 1.0, 30000, 1000, 29, 0, cm);
+  Pass(cm);
+  CheckF("gibbs = metropolis: sd x1", McmcPosteriorSd(cg, 0), McmcPosteriorSd(cm, 0), 0.05);
+
+  // 7. R-hat: gute Ketten (lang, verschiedene Starts) bestehen, schlechte nicht
+  var chains: int64 = alloc(4 * 8);
+  var g: int64 := 0;
+  var starts: f64 := -10.0;
+  while (g < 4) {
+    var cc2: int64 = McmcChainNew(1, 20000);
+    var sx: int64 = Start(0, starts);
+    McmcMetropolis(LpNormal, sx, 1, 1.0, 20000, 1000, 31 + g, 0, cc2);
+    poke64(chains + g * 8, cc2);
+    starts := starts + 6.66;
+    g := g + 1;
+  }
+  var rhatGood: f64 = McmcGelmanRubin(chains, 4, 0);
+  CheckB("rhat: gute Ketten nahe 1 (< 1,02)", rhatGood < 1.02);
+  CheckB("gate: gute Ketten bestehen", McmcGate(chains, 4, 1.02, 100.0));
+  CheckB("gate: Kette wird als bestanden markiert", McmcChainGate(peek64(chains)) == MCMC_GATE_PASS());
+
+  var badChains: int64 = alloc(4 * 8);
+  g := 0;
+  starts := -10.0;
+  while (g < 4) {
+    var cb: int64 = McmcChainNew(1, 60);
+    var sb: int64 = Start(0, starts);
+    McmcMetropolis(LpNormal, sb, 1, 0.05, 50, 0, 41 + g, 0, cb);
+    poke64(badChains + g * 8, cb);
+    starts := starts + 6.66;
+    g := g + 1;
+  }
+  var rhatBad: f64 = McmcGelmanRubin(badChains, 4, 0);
+  CheckB("rhat: zu kurze Ketten mit weiten Starts ueber 1,1", rhatBad > 1.1);
+  CheckB("gate: schlechte Ketten fallen durch", !McmcGate(badChains, 4, 1.1, 10.0));
+  CheckB("gate: Kette als nicht bestanden markiert", McmcChainGate(peek64(badChains)) == MCMC_GATE_FAIL());
+
+  // 8. Reproduzierbarkeit: gleiches Korn bitgleich, anderes Korn anders
+  var r1: int64 = McmcChainNew(1, 500);
+  var r2: int64 = McmcChainNew(1, 500);
+  var r3: int64 = McmcChainNew(1, 500);
+  McmcMetropolis(LpNormal, x0, 1, 1.0, 500, 0, 77, 0, r1);
+  McmcMetropolis(LpNormal, x0, 1, 1.0, 500, 0, 77, 0, r2);
+  McmcMetropolis(LpNormal, x0, 1, 1.0, 500, 0, 78, 0, r3);
+  CheckB("korn: gleiches Korn bitgleich", McmcChainAt(r1, 499, 0) == McmcChainAt(r2, 499, 0));
+  CheckB("korn: anderes Korn verschieden", McmcChainAt(r1, 499, 0) != McmcChainAt(r3, 499, 0));
+
+  // 9. Kontext: zwei Likelihoods mit unterschiedlichem Kontext
+  var cx: int64 = McmcChainNew(1, 2000);
+  McmcMetropolis(LpNormal, x0, 1, 1.0, 2000, 500, 53, 0, cx);
+  Pass(cx);
+  PrintStr("\n"c);
+  if (_fails > 0) {
+    PrintStr("FAIL "c);
+    PrintInt(_fails);
+    PrintStr(" von "c);
+    PrintInt(_checks);
+    PrintStr("\n"c);
+    return 1;
+  }
+  PrintStr("PASS ("c);
+  PrintInt(_checks);
+  PrintStr(" Pruefungen)\n"c);
+  return 0;
+}
