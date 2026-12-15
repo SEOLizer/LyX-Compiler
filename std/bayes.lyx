@@ -1,0 +1,140 @@
+// std/bayes.lyx
+// Bayes-Kern: konjugierte Aktualisierung (Beta-Binomial, Gamma-Poisson,
+// Normal mit bekannter Varianz), Log-Summe-Exp und ein Gitter-Posterior fuer
+// beliebige Priors und Likelihoods. Issue #2851, erste Lieferung.
+//
+// Nicht in dieser Lieferung (Folge-Issue): std.mcmc, Hierarchische Modelle,
+// Priors aus Quantilen. Grund: eigene Kette mit Diagnose, eigener Test.
+//
+// Ausgaben werden in Zielpuffer geschrieben (f64-Felder, Adresse als int64).
+// Ungueltige Parameter melden die Funktionen ueber den Rueckgabewert bool
+// (false). Programmierfehler (leere Summe) brechen laut ab.
+
+unit std.bayes;
+
+import std.prob;
+import std.math;
+import std.alloc;
+import std.mathx;
+
+// Log-Summe-Exp ueber n Werte bei Adresse a. Ohne Ueberlauf, auch wenn die
+// Einzelwerte weit auseinander liegen. Alle Werte -inf: Ergebnis -inf (der
+// Maximalwert selbst wird zurueckgegeben, ohne Division durch Unendlich).
+pub fn BayesLogSumExp(a: int64, n: int64): f64 {
+  if (n < 1) { PrintStr("std.bayes: BayesLogSumExp mit n < 1\n"c); exit(1); }
+  var m: f64 = peekf64(a);
+  var i: int64 := 1;
+  while (i < n) {
+    var v: f64 = peekf64(a + i * 8);
+    if (v > m) { m := v; }
+    i := i + 1;
+  }
+  if (m < -1.0e300) { return m; }
+  var s: f64 = 0.0;
+  i := 0;
+  while (i < n) {
+    var v: f64 = peekf64(a + i * 8);
+    s := s + MxExp(v - m);
+    i := i + 1;
+  }
+  return m + MxLog(s);
+}
+
+// Beta-Binomial: Posterior Beta(a0 + k, b0 + n - k) fuer k Erfolge aus n.
+// Schreibt a und b nach out (2 f64). false bei a0 <= 0, b0 <= 0, n < 0 oder
+// k ausserhalb 0..n.
+pub fn BayesBetaUpdate(a0: f64, b0: f64, n: int64, k: int64, out: int64): bool {
+  if (a0 <= 0.0 || b0 <= 0.0) { return false; }
+  if (n < 0 || k < 0 || k > n) { return false; }
+  pokef64(out, a0 + (k as f64));
+  pokef64(out + 8, b0 + ((n - k) as f64));
+  return true;
+}
+
+// Erwartungswert der Beta-Verteilung: a / (a + b).
+pub fn BayesBetaMean(a: f64, b: f64): f64 {
+  return a / (a + b);
+}
+
+// Log-Randverteilung der Beta-Binomial bei k aus n:
+// ln C(n,k) + lnB(a+k, b+n-k) - lnB(a, b), lnB(x,y) = lnG(x)+lnG(y)-lnG(x+y).
+pub fn BayesBetaBinomialLog(a: f64, b: f64, n: int64, k: int64): f64 {
+  var lb1: f64 = ProbLogGamma(a + (k as f64)) + ProbLogGamma(b + ((n - k) as f64))
+                 - ProbLogGamma(a + b + (n as f64));
+  var lb0: f64 = ProbLogGamma(a) + ProbLogGamma(b) - ProbLogGamma(a + b);
+  return ProbLogBinom(n, k) + lb1 - lb0;
+}
+
+// Beta-Quantil durch Bisektion auf ProbBetaI (60 Schritte,
+// Genauigkeit 2^-60 auf [0,1]). p in (0,1).
+pub fn BayesBetaQuantile(a: f64, b: f64, p: f64): f64 {
+  var lo: f64 = 0.0;
+  var hi: f64 = 1.0;
+  var it: int64 := 0;
+  while (it < 60) {
+    var mid: f64 = (lo + hi) / 2.0;
+    if (ProbBetaI(a, b, mid) < p) { lo := mid; } else { hi := mid; }
+    it := it + 1;
+  }
+  return (lo + hi) / 2.0;
+}
+
+// Equal-tail-Kredibilitaetsintervall der Beta(a,b) zum Niveau level in (0,1).
+// Schreibt untere und obere Grenze nach out (2 f64).
+pub fn BayesBetaCredible(a: f64, b: f64, level: f64, out: int64): bool {
+  if (a <= 0.0 || b <= 0.0) { return false; }
+  if (level <= 0.0 || level >= 1.0) { return false; }
+  var alpha: f64 = (1.0 - level) / 2.0;
+  pokef64(out, BayesBetaQuantile(a, b, alpha));
+  pokef64(out + 8, BayesBetaQuantile(a, b, 1.0 - alpha));
+  return true;
+}
+
+// Gamma-Poisson: Gamma(shape, rate) Prior, n Beobachtungen mit Summe sumx.
+// Posterior Gamma(shape + sumx, rate + n). Schreibt nach out (2 f64).
+pub fn BayesGammaPoissonUpdate(shape: f64, rate: f64, n: int64, sumx: int64, out: int64): bool {
+  if (shape <= 0.0 || rate <= 0.0) { return false; }
+  if (n < 0 || sumx < 0) { return false; }
+  pokef64(out, shape + (sumx as f64));
+  pokef64(out + 8, rate + (n as f64));
+  return true;
+}
+
+// Normal mit bekannter Varianz sigma^2 und Normal(mu0, tau0^2)-Prior.
+// Posteriorpraezision 1/tau0^2 + n/sigma^2, Posteriorerwartung
+// (mu0/tau0^2 + n xbar/sigma^2) / Praezision. Schreibt (mean, var) nach out.
+pub fn BayesNormalUpdate(mu0: f64, tau0: f64, sigma: f64, n: int64, xbar: f64, out: int64): bool {
+  if (tau0 <= 0.0 || sigma <= 0.0 || n < 0) { return false; }
+  var nf: f64 = n as f64;
+  var prec: f64 = 1.0 / (tau0 * tau0) + nf / (sigma * sigma);
+  var mean: f64 = (mu0 / (tau0 * tau0) + nf * xbar / (sigma * sigma)) / prec;
+  pokef64(out, mean);
+  pokef64(out + 8, 1.0 / prec);
+  return true;
+}
+
+// Gitter-Posterior. lp: Log-Prior je Gitterpunkt, ll: Log-Likelihood je
+// Gitterpunkt (je n f64). Schreibt die normierte Posteriordichte nach out (n f64).
+// Rechnet ueber Log-Summe-Exp, daher ohne Unterlauf bei weit auseinander
+// liegenden Likelihoods. false bei n < 2 oder wenn alle Punkte -inf sind.
+pub fn BayesGridPosterior(lp: int64, ll: int64, n: int64, out: int64): bool {
+  if (n < 2) { return false; }
+  var tmp: int64 = alloc(n * 8);
+  if (tmp == 0) { PrintStr("std.bayes: alloc fuer Gitter fehlgeschlagen\n"c); exit(1); }
+  var i: int64 := 0;
+  while (i < n) {
+    var v: f64 = peekf64(lp + i * 8) + peekf64(ll + i * 8);
+    pokef64(tmp + i * 8, v);
+    i := i + 1;
+  }
+  var lz: f64 = BayesLogSumExp(tmp, n);
+  free(tmp, n * 8);
+  if (lz < -1.0e300) { return false; }
+  i := 0;
+  while (i < n) {
+    var v: f64 = peekf64(lp + i * 8) + peekf64(ll + i * 8);
+    pokef64(out + i * 8, MxExp(v - lz));
+    i := i + 1;
+  }
+  return true;
+}
