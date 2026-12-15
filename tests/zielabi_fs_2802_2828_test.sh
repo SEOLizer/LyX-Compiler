@@ -33,8 +33,8 @@
 #    Compilers selbst und von außen nicht aufrufbar.
 #
 # Nicht geprüft: DirEntryCount. Das lieferte auf arm64 und riscv64 0 statt 3 --
-# eine DRITTE, eigene Ursache (#2829: getdents64 lief als `read`), behoben in
-# 1.3.5A und gemessen in tests/ir_paritaet_k1_test.sh ("dirlist_eintraege").
+# eine DRITTE, eigene Ursache (#2829: getdents64 lief als `read`), behoben mit
+# 1.3.4C und gemessen in tests/ir_paritaet_k1_test.sh ("dirlist_eintraege").
 # Kein Test darf an einem fremden Defekt hängen, darum steht es dort.
 set -u
 cd "$(dirname "$0")/.."
