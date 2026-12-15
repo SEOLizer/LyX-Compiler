@@ -2559,6 +2559,10 @@ pub type IRLower = class {
       var snT: int64 := self.nodeC0(expr);
       if snT >= 0 && self.nodeKind(snT) == NK_TYPE_NAME
          && _irNameGleich(self.nodeSVal(snT), self.nodeSLen(snT), "f64"c, 3) != 0 { snB := 8; }
+      // #2882: ohne Vektoreinheit gewoehnliche Ablage, Breite aus der Kennung.
+      if self._simdSkalar() != 0 {
+        return self._skNeu(cnt, self._simdKennungVonTypNode(self.nodeC0(expr)));
+      }
       self.irAddInstrDirect(IRO_SIMD_NEW, dest, cnt, -1, snB);
       return dest;
     }
@@ -2865,11 +2869,71 @@ pub type IRLower = class {
     return self._istGleitTypName(self.nodeSVal(tn), self.nodeSLen(tn));
   }
 
+  // #3231: Bereichstyp (`type K = int64 range LO..HI;` bzw. `wraps`) -- die
+  // Pruefung haengt am SPEICHERN, wie auf x86 (cg_emitRangeCheck, aufgerufen an
+  // denselben Stellen, an denen auch gekuerzt wird). Bis 1.3.4B kannte der
+  // IR-Weg die Typart nicht: `var p: Percent := 150` lief auf arm64/riscv
+  // durch, auf x86 brach es ab. Dieselbe Rechnung wie dort -- die beiden
+  // muessen uebereinstimmen:
+  //   range: ausserhalb von LO..HI -> Abbruch mit Meldung
+  //   wraps: wert := ((wert - LO) mod span + span) mod span + LO, span = HI-LO+1
+  // Die Grenzen sind EINSCHLIESSLICH. Liefert den Temp mit dem gueltigen Wert.
+  fn _bereichPruefen(t: int64, tn: int64): int64 {
+    if t < 0 || tn < 0 { return t; }
+    if self.nodeKind(tn) != NK_TYPE_NAME { return t; }
+    var bnm: pchar := self.nodeSVal(tn);
+    var bnl: int64 := self.nodeSLen(tn);
+    // Eingebaute Typen gleich abweisen: diese Funktion laeuft an JEDER
+    // Ablage, und `int64` ist nie ein Bereichstyp.
+    if self._artVonTypname(bnm, bnl) >= 0 { return t; }
+    if self.seq(bnm, bnl, "f64", 3) || self.seq(bnm, bnl, "f32", 3) { return t; }
+    var bd: int64 := self._findTypeDecl(bnm, bnl);
+    if bd < 0 { return t; }
+    if self.nodeKind(bd) != NK_TYPE_DECL { return t; }
+    if (self.nodeIVal(bd) & 4) == 0 { return t; }
+    var rn: int64 := self.nodeC1(bd);
+    if rn < 0 { return t; }
+    var loN: int64 := self.nodeC0(rn);
+    var hiN: int64 := self.nodeC1(rn);
+    if loN < 0 || hiN < 0 { return t; }
+    var lo: int64 := self.nodeIVal(loN);
+    var hi: int64 := self.nodeIVal(hiN);
+    if (self.nodeIVal(bd) & 8) != 0 {
+      var span: int64 := hi - lo + 1;
+      if span <= 0 { return t; }
+      var x: int64 := t;
+      if lo != 0 { x := self._t1Rechnung(IRO_SUB, t, self._konst(lo)); }
+      var m1: int64 := self._t1Rechnung(IRO_MOD, x, self._konst(span));
+      var m2: int64 := self._t1Rechnung(IRO_MOD, self._t1Rechnung(IRO_ADD, m1, self._konst(span)), self._konst(span));
+      if lo != 0 { return self._t1Rechnung(IRO_ADD, m2, self._konst(lo)); }
+      return m2;
+    }
+    var bFail: int64 := self.genLabel();
+    var bOk: int64 := self.genLabel();
+    self.irAddInstrDirect(IRO_BR_TRUE, -1,
+      self._t1Rechnung(IRO_CMP_LT, t, self._konst(lo)), -1, bFail);
+    self.irAddInstrDirect(IRO_BR_TRUE, -1,
+      self._t1Rechnung(IRO_CMP_LE, t, self._konst(hi)), -1, bOk);
+    self.irEmitLabel(bFail);
+    var bMsg: pchar := StrConcat("Bereichstyp "c, StrSub(bnm, 0, bnl));
+    bMsg := StrConcat(bMsg, ": Wert ausserhalb von "c);
+    bMsg := StrConcat(bMsg, IntToStr(lo));
+    bMsg := StrConcat(bMsg, ".."c);
+    bMsg := StrConcat(bMsg, IntToStr(hi));
+    bMsg := StrConcat(bMsg, "\n"c);
+    var bOff: int64 := self.irAddString(bMsg, StrLen(bMsg) + 1);
+    var bT: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_CONST_STR, bT, -1, -1, bOff);
+    self.irAddInstrDirect(IRO_PANIC, -1, bT, -1, 0);
+    self.irEmitLabel(bOk);
+    return t;
+  }
+
   fn _schmalKuerzen(t: int64, tn: int64): int64 {
     if t < 0 || tn < 0 { return t; }
     if self.nodeKind(tn) != NK_TYPE_NAME { return t; }
     var art: int64 := _irSchmalArt(self.nodeSVal(tn), self.nodeSLen(tn));
-    if art == 0 { return t; }
+    if art == 0 { return self._bereichPruefen(t, tn); }
     var mT: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_CONST_INT, mT, -1, -1, _irSchmalMaske(art));
     var r: int64 := self.allocTemp();
@@ -2947,6 +3011,136 @@ pub type IRLower = class {
     if tn < 0 { return 0; }
     if self.nodeKind(tn) == 93 { return 1; }   // NK_TYPE_PARALLEL
     return 0;
+  }
+
+  // ====================================================================
+  // #2882: `parallel Array<T>` auf Zielen OHNE Vektoreinheit -- skalare
+  // Entfaltung in ir_lower. riscv kannte IRO_SIMD_* nicht: das Programm
+  // uebersetzte nicht ("riscv-Backend kennt Opcode 165 nicht"), die Sprache
+  // war dort eine andere. Gesenkt wird auf vorhandene Opcodes, damit das
+  // Backend klein bleibt und kein IRO_SIMD_* es je erreicht.
+  //
+  // Dieselbe Ablage wie IRO_SIMD_NEW auf x86/arm64/lyxos: Zeiger auf Element
+  // 0, die Elementzahl bei ptr-8 (cg_emitSimdBumpAlloc) -- sonst liest len()
+  // (#3108) Muell, und das faellt nicht auf, weil die Rechnung stimmt.
+  // Bedeutung der Elemente wie IRO_SIMD_LOAD_ELEM/STORE_ELEM: Gleitkomma wird
+  // als f64-WERT gefuehrt (f32 beim Ablegen gerundet), Ganzzahl vorzeichen-
+  // erweitert. f32 wird in f64 gerechnet und beim Ablegen auf f32 gerundet:
+  // fuer + - * / ist das bitgleich zu addps & Co. (53 >= 2*24+2).
+  // Kennung wie _simdKennungVonTypNode: Breite in Bit 0-3, Ganzzahl in Bit 4.
+  // ====================================================================
+  fn _simdSkalar(): int64 {
+    if self.target == LYX_TC_RISCV64 || self.target == LYX_TC_LINUX_RISCV64 { return 1; }
+    return 0;
+  }
+
+  fn _skNeu(cnt: int64, kenn: int64): int64 {
+    var w: int64 := kenn & IR_SIMD_BREITE;
+    var bytes: int64 := self._t1Rechnung(IRO_ADD,
+      self._t1Rechnung(IRO_MUL, cnt, self._konst(w)), self._konst(32));
+    var raw: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_ALLOC, raw, bytes, -1, 0);
+    self.irAddInstrDirect(IRO_STORE_FIELD, 8, cnt, raw, 0);           // Zahl bei (raw+16)-8
+    return self._t1Rechnung(IRO_ADD, raw, self._konst(16));
+  }
+
+  fn _skAdr(base: int64, idx: int64, w: int64): int64 {
+    return self._t1Rechnung(IRO_ADD, base, self._t1Rechnung(IRO_MUL, idx, self._konst(w)));
+  }
+
+  fn _skLade(base: int64, idx: int64, kenn: int64): int64 {
+    var w: int64 := kenn & IR_SIMD_BREITE;
+    var adr: int64 := self._skAdr(base, idx, w);
+    var d: int64 := self.allocTemp();
+    if w == 8 {
+      self.irAddInstrDirect(IRO_LOAD_FIELD, d, adr, 0, 0);
+      return d;
+    }
+    var id: int64 := 200;                       // peek8
+    if w == 2 { id := 208; }                    // peek16
+    if w == 4 { id := 201; }                    // peek32
+    var v: int64 := self._rufArg(id, adr, -1, -1);
+    if (kenn & IR_SIMD_GANZ) == 0 {
+      // Gleitkomma: nur f32 (Breite 4) hat hier eine Form.
+      self.irAddInstrDirect(IRO_F32_ZU_F64, d, v, -1, 0);
+      return d;
+    }
+    // Ganzzahl: auf die Breite kuerzen und vorzeichenerweitern.
+    var maske: int64 := (1 << (8 * w)) - 1;
+    var vz: int64 := 1 << (8 * w - 1);
+    var r: int64 := self._t1Rechnung(IRO_AND, v, self._konst(maske));
+    var x: int64 := self._t1Rechnung(IRO_XOR, r, self._konst(vz));
+    return self._t1Rechnung(IRO_SUB, x, self._konst(vz));
+  }
+
+  fn _skSpeichere(base: int64, idx: int64, wert: int64, kenn: int64) {
+    var w: int64 := kenn & IR_SIMD_BREITE;
+    var adr: int64 := self._skAdr(base, idx, w);
+    if w == 8 {
+      self.irAddInstrDirect(IRO_STORE_FIELD, 0, wert, adr, 0);
+      return;
+    }
+    var v: int64 := wert;
+    if (kenn & IR_SIMD_GANZ) == 0 {
+      v := self.allocTemp();
+      self.irAddInstrDirect(IRO_F64_ZU_F32, v, wert, -1, 0);
+    }
+    var id: int64 := 203;                       // poke8
+    if w == 2 { id := 209; }                    // poke16
+    if w == 4 { id := 204; }                    // poke32
+    self._rufArg(id, adr, v, -1);
+  }
+
+  // Elementweise Rechnung in einer Schleife. op = IRO_SIMD_ADD..XOR bzw.
+  // IRO_SIMD_NEG (dann ist b == -1). Liefert die NEUE Ablage.
+  fn _skRechnung(op: int64, a: int64, b: int64, kenn: int64): int64 {
+    var ganz: int64 := 0;
+    if (kenn & IR_SIMD_GANZ) != 0 { ganz := 1; }
+    if ganz == 0 && (op == IRO_SIMD_AND || op == IRO_SIMD_OR || op == IRO_SIMD_XOR) {
+      EPrintStrLn("error: parallel Array: &, | und ^ auf Gleitkomma-Elementen gibt es auf diesem Ziel nicht (#2882)."c);
+      exit(1);
+    }
+    var n: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_LOAD_FIELD, n, self._t1Rechnung(IRO_SUB, a, self._konst(8)), 0, 0);
+    var res: int64 := self._skNeu(n, kenn);
+    var i: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_STORE_LOCAL, i, self._konst(0), -1, 0);
+    var lTop: int64 := self.genLabel();
+    var lEnde: int64 := self.genLabel();
+    self.irEmitLabel(lTop);
+    self.irAddInstrDirect(IRO_BR_FALSE, -1, self._t1Rechnung(IRO_CMP_LT, i, n), -1, lEnde);
+    var x: int64 := self._skLade(a, i, kenn);
+    var r: int64 := 0;
+    if op == IRO_SIMD_NEG {
+      if ganz != 0 {
+        r := self.allocTemp();
+        self.irAddInstrDirect(IRO_NEG, r, x, -1, 0);
+      } else { r := self._t1Rechnung(IRO_XOR, x, self._konst(1 << 63)); }   // Vorzeichenbit kippen
+    } else {
+      var y: int64 := self._skLade(b, i, kenn);
+      if op == IRO_SIMD_AND { r := self._t1Rechnung(IRO_AND, x, y); }
+      else if op == IRO_SIMD_OR  { r := self._t1Rechnung(IRO_OR, x, y); }
+      else if op == IRO_SIMD_XOR { r := self._t1Rechnung(IRO_XOR, x, y); }
+      else if ganz != 0 {
+        if op == IRO_SIMD_ADD { r := self._t1Rechnung(IRO_ADD, x, y); }
+        else if op == IRO_SIMD_SUB { r := self._t1Rechnung(IRO_SUB, x, y); }
+        else if op == IRO_SIMD_MUL { r := self._t1Rechnung(IRO_MUL, x, y); }
+        else {
+          self.irAddInstrDirect(IRO_ASSERT_NOT_ZERO, -1, y, -1, 0);
+          r := self._t1Rechnung(IRO_DIV, x, y);
+        }
+      } else {
+        if op == IRO_SIMD_ADD { r := self._t1Rechnung(IRO_FADD, x, y); }
+        else if op == IRO_SIMD_SUB { r := self._t1Rechnung(IRO_FSUB, x, y); }
+        else if op == IRO_SIMD_MUL { r := self._t1Rechnung(IRO_FMUL, x, y); }
+        else { r := self._t1Rechnung(IRO_FDIV, x, y); }
+      }
+    }
+    self._skSpeichere(res, i, r, kenn);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, i, self._t1Rechnung(IRO_ADD, i, self._konst(1)), -1, 0);
+    self.irAddInstrDirect(IRO_JMP, -1, -1, -1, lTop);
+    self.irEmitLabel(lEnde);
+    return res;
   }
 
   // T1: Hilfsgriffe fuer die Senkung der neuen Operatoren.
@@ -3342,6 +3536,15 @@ pub type IRLower = class {
       // WP-OPCODE-REST: Integer-Div/Mod durch 0 → kontrollierter ASSERT_NOT_ZERO (Panic) statt SIGFPE.
       if iro == IRO_DIV || iro == IRO_MOD {
         self.irAddInstrDirect(IRO_ASSERT_NOT_ZERO, -1, t2, -1, 0);
+        // #3148: vorzeichenlose Division. Bis 1.3.4B wurde hier IMMER die
+        // vorzeichenbehaftete Form gewaehlt: `x / 2` mit x = 2^64-2 lieferte
+        // auf arm64/riscv/lyxos/wasm32 einen negativen Wert, `x % 10` -2.
+        // Entschieden wird wie auf x86 (codegen_x86.lyx, cg_isUnsignedExpr
+        // des LINKEN Operanden -- anders als beim Vergleich, der beide
+        // Seiten fragt); die beiden muessen uebereinstimmen.
+        if self._irVorzeichenlos(self.nodeC0(expr)) != 0 {
+          return self._udivMod(t1, t2, iro == IRO_MOD);
+        }
       }
       // #2199: Bei einer SIMD-Operation traegt imm die Elementbreite — das
       // Backend kann sie dem Opcode nicht ansehen (IRO_SIMD_ADD gilt fuer f32
@@ -3352,9 +3555,56 @@ pub type IRLower = class {
          || iro == IRO_SIMD_OR || iro == IRO_SIMD_XOR {
         immBreite := self._simdBytesExpr(self.nodeC0(expr));
       }
+      // #2882: Vektoroperation auf einem Ziel ohne Vektoreinheit.
+      if self._simdSkalar() != 0 && iro >= IRO_SIMD_ADD && iro <= IRO_SIMD_CMP_GE {
+        if iro >= IRO_SIMD_CMP_EQ {
+          EPrintStrLn("error: parallel Array: Vergleiche auf Vektoren gibt es auf diesem Ziel nicht (#2882)."c);
+          exit(1);
+        }
+        return self._skRechnung(iro, t1, t2, immBreite);
+      }
       self.irAddInstrDirect(iro, dest, t1, t2, immBreite);
     }
     return dest;
+  }
+
+  // #3148: vorzeichenlose Division/Modulo aus vorhandenen Opcodes. Es gibt
+  // keinen IRO_DIV_U: jeder neue Opcode waere in sechs Backends nachzuziehen,
+  // und ein Backend, das ihn nicht kennt, faellt erfahrungsgemaess still durch
+  // (#1789, #2882) -- gesenkt wird deshalb hier, wie bei T1 (siehe oben).
+  //
+  //   b >= 2^63 (als int64 negativ):  q = (a >=u b) ? 1 : 0
+  //   b <  2^63, a <  2^63:           q = a / b          (beides nichtnegativ)
+  //   b <  2^63, a >= 2^63:           q = ((a >>u 1) / b) << 1,
+  //                                   r = a - q*b, und r >=u b => q + 1
+  // Die Korrektur genuegt EINMAL: (a>>1)/b ist hoechstens um 1 zu klein
+  // nach dem Verdoppeln, der Rest r liegt damit unter 2b.
+  // Der Modulo ist a - q*b. Der Divisor ist bereits auf 0 geprueft.
+  fn _udivMod(a: int64, b: int64, istMod: int64): int64 {
+    var res: int64 := self.allocTemp();
+    var lBGross: int64 := self.genLabel();
+    var lAGross: int64 := self.genLabel();
+    var lEnde: int64 := self.genLabel();
+    self.irAddInstrDirect(IRO_BR_TRUE, -1,
+      self._t1Rechnung(IRO_CMP_LT, b, self._konst(0)), -1, lBGross);
+    self.irAddInstrDirect(IRO_BR_TRUE, -1,
+      self._t1Rechnung(IRO_CMP_LT, a, self._konst(0)), -1, lAGross);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, res, self._t1Rechnung(IRO_DIV, a, b), -1, 0);
+    self.irAddInstrDirect(IRO_JMP, -1, -1, -1, lEnde);
+    self.irEmitLabel(lAGross);
+    var h: int64 := self._t1Rechnung(IRO_SHR, a, self._konst(1));
+    var q: int64 := self._t1Rechnung(IRO_SHL, self._t1Rechnung(IRO_DIV, h, b), self._konst(1));
+    var r: int64 := self._t1Rechnung(IRO_SUB, a, self._t1Rechnung(IRO_MUL, q, b));
+    var korr: int64 := self._t1Rechnung(IRO_CMP_UGE, r, b);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, res, self._t1Rechnung(IRO_ADD, q, korr), -1, 0);
+    self.irAddInstrDirect(IRO_JMP, -1, -1, -1, lEnde);
+    self.irEmitLabel(lBGross);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, res, self._t1Rechnung(IRO_CMP_UGE, a, b), -1, 0);
+    self.irEmitLabel(lEnde);
+    if istMod != 0 {
+      return self._t1Rechnung(IRO_SUB, a, self._t1Rechnung(IRO_MUL, res, b));
+    }
+    return res;
   }
 
   // #2153: Ist der Ausdruck NACHWEISLICH ganzzahlig? Literal, Bezeichner mit
@@ -3490,6 +3740,9 @@ pub type IRLower = class {
       // tests/.../simd_neg_rest_n5 (exit 124), nicht als falscher Wert.
       var unBreite: int64 := 0;
       if iro == IRO_SIMD_NEG { unBreite := self._simdBytesExpr(self.nodeC0(expr)); }
+      if iro == IRO_SIMD_NEG && self._simdSkalar() != 0 {
+        return self._skRechnung(IRO_SIMD_NEG, t1, -1, unBreite);   // #2882
+      }
       self.irAddInstrDirect(iro, dest, t1, -1, unBreite);
     }
     return dest;
@@ -4650,6 +4903,19 @@ pub type IRLower = class {
             self.irAddInstrDirect(IRO_CONST_INT, pnFl, -1, -1, 0 - 1);   // strlen zur Laufzeit
             self.irAddInstrDirect(IRO_STORE_LOCAL, 1, pnFl, -1, 0);
             self.irAddInstrDirect(IRO_CALL_BUILTIN, dest, -1, -1, 1);
+          } else if pnArt == 3 {
+            // #3229: bool -> "true"/"false", ohne Zeilenende (das haengt der
+            // Aufrufer EINMAL am Schluss an). Dieselbe Verzweigung wie
+            // PrintBool, nur ohne "\n" im Text.
+            var pbW: int64 := self.lowerExpr(pnA);
+            var pbF: int64 := self.genLabel();
+            var pbE: int64 := self.genLabel();
+            self.irEmitBrFalse(pbW, pbF);
+            self._pbText("true"c, 4);
+            self.irEmitJmp(pbE);
+            self.irEmitLabel(pbF);
+            self._pbText("false"c, 5);
+            self.irEmitLabel(pbE);
           } else {
             var pnVal: int64 := self.lowerExpr(pnA);
             self.irAddInstrDirect(IRO_STORE_LOCAL, 0, pnVal, -1, 0);
@@ -5746,6 +6012,8 @@ pub type IRLower = class {
           if laSz >= 0 && self.nodeKind(laSz) == NK_LIT_INT { laN := self.nodeIVal(laSz); laArt := 1; }
         } else if laT >= 0 && self.nodeKind(laT) == NK_TYPE_ARRAY {
           laArt := 2;
+        } else if laT >= 0 && self.nodeKind(laT) == 93 {   // NK_TYPE_PARALLEL
+          laArt := 3;
         } else if laT >= 0 && self.nodeKind(laT) == NK_TYPE_NAME {
           if self.seq(self.nodeSVal(laT), self.nodeSLen(laT), "array", 5)
              || self.seq(self.nodeSVal(laT), self.nodeSLen(laT), "Array", 5) { laArt := 2; }
@@ -5753,6 +6021,16 @@ pub type IRLower = class {
       }
       if laArt == 1 {
         self.irAddInstrDirect(IRO_CONST_INT, dest, -1, -1, laN);
+        return dest;
+      }
+      if laArt == 3 {
+        // #3108: `parallel Array<T>` -- kein {cap,len}-Kopf, die Elementzahl
+        // steht bei ptr-8 (IRO_SIMD_NEW, wie cg_emitSimdBumpAlloc auf x86).
+        // Als Adresse gerechnet, nicht als Feldversatz -1*8: ein negativer
+        // Versatz ist nicht in jedem Backend kodierbar.
+        var laVp: int64 := self.lowerExpr(arg0);
+        var laVa: int64 := self._t1Rechnung(IRO_SUB, laVp, self._konst(8));
+        self.irAddInstrDirect(IRO_LOAD_FIELD, dest, laVa, 0, 0);
         return dest;
       }
       if laArt == 2 {
@@ -8341,6 +8619,12 @@ pub type IRLower = class {
       self.irAddInstrDirect(IRO_CALL_BUILTIN, dest, a3B, -1, a3id); return dest;
     }
     // lyxc→LyxOS Kat-B: getdents64(fd,buf,n) → read-on-dirfd (sys_read=0, liefert DirEntry-Array).
+    // #2829: auf arm64/riscv ist die allgemeine ID 222 `read` -- der Aufruf
+    // endete mit -21 (EISDIR), und jede Verzeichnisliste kam leer zurueck.
+    // Dort gilt die Linux-Tabelle (Nr. 61), wie bei den uebrigen sys_*-Namen.
+    if (self.seq(fname, fnlen, "getdents64", 10) && self._zielIstLyxos() == 0) {
+      return self._lscRuf(LSC_GETDENTS64, arg0, dest);
+    }
     if (self.seq(fname, fnlen, "getdents64", 10)) {
       var gdB: int64 := self.tempCount; var gdR: int64 := 0; while gdR < 4 { self.allocTemp(); gdR := gdR + 1; }
       var gdA: int64 := arg0;
@@ -9225,6 +9509,9 @@ pub type IRLower = class {
     var dest: int64 := self.allocTemp();
     // WP-SIMD: parallel-Array<f32>[i] → f32-Element laden + nach f64 konvertieren (LOAD_ELEM).
     if simd != 0 {
+      if self._simdSkalar() != 0 {
+        return self._skLade(base, idx, self._simdBytesExpr(self.nodeC0(expr)));   // #2882
+      }
       self.irAddInstrDirect(IRO_SIMD_LOAD_ELEM, dest, base, idx,
                             self._simdBytesExpr(self.nodeC0(expr)));   // #2199
       return dest;
@@ -10944,6 +11231,28 @@ pub type IRLower = class {
     // WP-VMT-lyxos: Klassen MIT virtueller Methode reservieren Offset 0 für die type-id
     // (= NK_TYPE_DECL-Node-Index), Felder ab +8. new schreibt die type-id nach obj[0].
     var dest: int64 := self.allocTemp();
+    // #3176: `new T[n]` (iVal-Bit 8, Anzahl in c1) und `new T[](n)` (zusaetzlich
+    // Bit 32: Kapazitaet n, Laenge 0). Bis 1.3.4B ignorierte dieser Weg die
+    // Marke und belegte EINE Zelle ohne Kopf: `len(d)` las [p+8] ins Leere und
+    // meldete still 0, jede Schleife ueber die Laenge lief null Runden.
+    // Dieselbe Ablage wie cg_genArrayNewEx auf x86 -- {cap,len}-Kopf, dann n
+    // Slots zu 8 Byte --, die beiden muessen uebereinstimmen. Auch die
+    // Ablehnung von n <= 0 ist dieselbe (dort "Laenge muss > 0 sein").
+    if (self.nodeIVal(expr) & 8) != 0 {
+      var anN: int64 := self.lowerExpr(self.nodeC1(expr));
+      self.irAddInstrDirect(IRO_ASSERT_TRUE, -1,
+        self._t1Rechnung(IRO_CMP_GT, anN, self._konst(0)), -1, 0);
+      var anBytes: int64 := self._t1Rechnung(IRO_ADD,
+        self._t1Rechnung(IRO_SHL, anN, self._konst(3)), self._konst(16));
+      self.irAddInstrDirect(IRO_ALLOC, dest, anBytes, -1, 0);
+      self.irAddInstrDirect(IRO_STORE_FIELD, 0, anN, dest, 0);              // cap
+      if (self.nodeIVal(expr) & 32) != 0 {
+        self.irAddInstrDirect(IRO_STORE_FIELD, 8, self._konst(0), dest, 0); // len = 0
+      } else {
+        self.irAddInstrDirect(IRO_STORE_FIELD, 8, anN, dest, 0);            // len = n
+      }
+      return dest;
+    }
     // WP-XMOD-OOP: Typ über globales Registry auflösen (auch IMPORTIERTE Klassen) → korrekte
     // Größe/VMT/type-id. type-id = globaler Registry-Index g (modul-unabhängig, konsistent mit
     // virtueller Dispatch). Vorher: _findTypeDecl(cwd) → importierte Klasse = Default-Größe 8.
@@ -11600,6 +11909,29 @@ pub type IRLower = class {
     self.loopExitLabel := exitLbl;
     self.loopContLabel := loopLbl;
 
+    // #3177: `while (c) limit(N)`. Bis 1.3.4B las dieser Weg die Schranke
+    // (Parser, c2) gar nicht: auf arm64/riscv/lyxos lief die Schleife endlos,
+    // wo x86 mit "Schleifenschranke ueberschritten" abbricht. Gleiche Regel
+    // wie cg_limitValue/cg_emitLimitCheck auf x86 -- die beiden muessen
+    // uebereinstimmen: N steht zur Uebersetzungszeit fest, der Zaehler wird
+    // VOR dem Rumpf hochgezaehlt, und der (N+1)-te Eintritt in den Rumpf
+    // bricht ab. Die Zaehlerzelle liegt VOR loopLbl, sonst begaenne jeder
+    // Durchlauf wieder bei null.
+    var limNode: int64 := self.nodeC2(stmt);
+    var limVal: int64 := 0 - 1;
+    var limCnt: int64 := 0 - 1;
+    if limNode >= 0 {
+      if self._constFaltbar(limNode) == 0 {
+        EPrintStrLn("error: limit(N) verlangt eine Konstante"c);
+        EPrintStrLn("  Zulaessig sind ein Ganzzahlliteral und ein `con`. Eine berechnete"c);
+        EPrintStrLn("  Schranke sichert die Endlichkeit der Schleife nicht zu."c);
+        exit(1);
+      }
+      limVal := self._constWert(limNode);
+      limCnt := self.allocTemp();
+      self.irAddInstrDirect(IRO_STORE_LOCAL, limCnt, self._konst(0), -1, 0);
+    }
+
     // loopLbl:
     self.irEmitLabel(loopLbl);
 
@@ -11612,6 +11944,22 @@ pub type IRLower = class {
     // if not condTemp goto exitLbl
     self.irEmitBrFalse(condTemp, exitLbl);
     self._slotsFrei(vMarke, pMarke);   // #2270
+
+    if limVal >= 0 {
+      var limNeu: int64 := self._t1Rechnung(IRO_ADD, limCnt, self._konst(1));
+      self.irAddInstrDirect(IRO_STORE_LOCAL, limCnt, limNeu, -1, 0);
+      var limOk: int64 := self.genLabel();
+      self.irAddInstrDirect(IRO_BR_FALSE, -1,
+        self._t1Rechnung(IRO_CMP_GT, limNeu, self._konst(limVal)), -1, limOk);
+      var limMsg: pchar := StrConcat("Schleifenschranke ueberschritten: limit("c, IntToStr(limVal));
+      limMsg := StrConcat(limMsg, ")\n"c);
+      var limLen: int64 := StrLen(limMsg);
+      var limOff: int64 := self.irAddString(limMsg, limLen + 1);
+      var limT: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_CONST_STR, limT, -1, -1, limOff);
+      self.irAddInstrDirect(IRO_PANIC, -1, limT, -1, 0);
+      self.irEmitLabel(limOk);
+    }
 
     // Loop body
     if (self.nodeC1(stmt) >= 0) {
@@ -12411,7 +12759,11 @@ pub type IRLower = class {
           // unteren Bits ab: geschrieben 7, gelesen 0 (auf arm64 gemessen).
           var aiKenn: int64 := self._simdBytesExpr(self.nodeC0(target));
           if (aiKenn & IR_SIMD_GANZ) == 0 { valTemp := self._nachGleit(valTemp, val, 1); }
-          self.irAddInstrDirect(IRO_SIMD_STORE_ELEM, aiIdx, valTemp, aiBase, aiKenn);   // #2199
+          if self._simdSkalar() != 0 {
+            self._skSpeichere(aiBase, aiIdx, valTemp, aiKenn);   // #2882
+          } else {
+            self.irAddInstrDirect(IRO_SIMD_STORE_ELEM, aiIdx, valTemp, aiBase, aiKenn);   // #2199
+          }
         } else {
           // #2542: Ein INLINE liegendes `[N]T`-Feld hat keinen {cap,len}-Kopf,
           // und bei STRUCT-Elementen ist eine Zuweisung eine KOPIE der Bytes
@@ -16558,10 +16910,64 @@ pub type IRLower = class {
           if pnArt < 0 {
             if self._exprKlasse(nd) != 0 { pnArt := self._printArtVonTypname(self._ekP, self._ekL); }
           }
+          // #3232: Builtins ohne Deklaration. x86 kennt ihren Typ aus der
+          // Registrierung (cg_isF64Func) bzw. faellt auf Ganzzahl; hier war
+          // `Print(fAbs(x))` und `PrintLn(peek64(z))` unentscheidbar.
+          if pnArt < 0 {
+            if BuiltinLiefertF64(pnCn, pnCl) != 0 { pnArt := 2; }
+            else if BuiltinLiefertGanzzahl(pnCn, pnCl) != 0 { pnArt := 0; }
+          }
         }
       }
 
+      // #3229: Wahrheitswert. Auf x86 gibt Print einen bool als true/false aus
+      // (cg_isBoolExpr, #3208); hier war es 1/0. Art 3 = bool. Die Frage wird
+      // erst NACH den Ganzzahlfaellen gestellt, weil bool dort als Ganzzahl
+      // (Art 0) gefuehrt wird -- der Wert ist derselbe, nur die Ausgabe nicht.
+      if pnArt == 0 || pnArt < 0 {
+        if self._istBoolAusdruck(nd) != 0 { pnArt := 3; }
+      }
       return pnArt;
+  }
+
+  // #3229: Liefert der Ausdruck einen Wahrheitswert? Dieselben Herkuenfte wie
+  // cg_isBoolExpr (codegen_x86.lyx) -- die beiden muessen uebereinstimmen:
+  // Literal, `in`, `!`, `&&`/`||`, Vergleiche, Cast nach bool, Bezeichner mit
+  // Typ bool, Feld und Elementzugriff mit Typ bool, Aufruf mit Rueckgabetyp bool.
+  // Eine neue Herkunft gehoert HIER hinein, nicht als weiterer Zweig im Aufrufer.
+  fn _istBoolAusdruck(nd: int64): int64 {
+    if nd < 0 { return 0; }
+    var k: int64 := self.nodeKind(nd);
+    if k == NK_LIT_BOOL || k == NK_IN_EXPR { return 1; }
+    if k == NK_UNOP {
+      if self.nodeIVal(nd) == 87 { return 1; }
+      return 0;
+    }
+    if k == NK_BINOP {
+      var bo: int64 := self.nodeIVal(nd);
+      if bo == 85 || bo == 86 { return 1; }
+      if bo >= 79 && bo <= 84 { return 1; }
+      return 0;
+    }
+    if k == NK_CAST {
+      var ct: int64 := self.nodeC1(nd);
+      if ct >= 0 && self.seq(self.nodeSVal(ct), self.nodeSLen(ct), "bool", 4) { return 1; }
+      return 0;
+    }
+    if k == NK_IDENT || k == NK_FIELD || k == NK_INDEX || k == NK_CALL {
+      var tn: int64 := self._exprTypeNode(nd);
+      if tn >= 0 && self.nodeKind(tn) == NK_TYPE_NAME {
+        if self.seq(self.nodeSVal(tn), self.nodeSLen(tn), "bool", 4) { return 1; }
+      }
+      // Aufruf einer Funktion aus einem anderen Modul: der NAME gilt ueber die
+      // Modulgrenze (_exprKlasse, wie in _printArt).
+      if k == NK_CALL && tn < 0 {
+        if self._exprKlasse(nd) != 0 {
+          if self.seq(self._ekP, self._ekL, "bool", 4) { return 1; }
+        }
+      }
+    }
+    return 0;
   }
 
   // #2021: Ein Linux-Syscall aus der Tabelle. Argumente in einen HOHEN Block,

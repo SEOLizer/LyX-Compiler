@@ -32,9 +32,10 @@
 #    strukturell gegeneinander gehalten — eine davon ist die stdlib des
 #    Compilers selbst und von außen nicht aufrufbar.
 #
-# Nicht geprüft: DirEntryCount. Das liefert auf arm64 und riscv64 0 statt 3,
-# ist aber eine DRITTE, eigene Ursache (#2829) und hängt nicht an diesen
-# beiden Fixes. Kein Test darf an einem fremden offenen Defekt hängen.
+# Nicht geprüft: DirEntryCount. Das lieferte auf arm64 und riscv64 0 statt 3 --
+# eine DRITTE, eigene Ursache (#2829: getdents64 lief als `read`), behoben mit
+# 1.3.4C und gemessen in tests/ir_paritaet_k1_test.sh ("dirlist_eintraege").
+# Kein Test darf an einem fremden Defekt hängen, darum steht es dort.
 set -u
 cd "$(dirname "$0")/.."
 . "$(dirname "$0")/lib/qemu.sh"
