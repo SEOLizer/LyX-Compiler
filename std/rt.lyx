@@ -60,13 +60,32 @@ var rtTls:         int64 := 0;   // TLS-Schluessel: Arbeiterindex + 1, 0 = kein 
 var rtBereit:      int64 := 0;   // Zahl der Arbeiter, die gepinnt sind
 var rtPinFehler:   int64 := 0;   // Zahl gescheiterter Pins
 var rtGenP:        int64 := 0;   // Zeiger auf den Weckzaehler (Futex-Wort, 32 Bit, 8-Byte-ausgerichtet)
-var rtSchlaefer:   int64 := 0;   // Zahl parkender Arbeiter
+var rtSchlaeferP: int64 := 0;   // Zeiger auf die Zahl parkender Arbeiter (eigene Zeile)
 var rtInjSperre:   int64 := 0;   // schuetzt Schreiben in die Injektions-Deque
+
+// ── Felder je Arbeiter: je Platz eine eigene, ausgerichtete Cachezeile (#3013) ──
+//
+// RtFeldNeu(n) liefert die Adresse eines Blocks mit n Plaetzen. Platz i liegt bei
+// base + i * RtFeldSchritt() und beginnt an einer Zeilengrenze. Die Zeilenlaenge
+// kommt aus RtZeilenlaenge() (L1-Datencache, nicht geraten). Ist sie unbekannt,
+// liefert RtFeldNeu 0.
+pub fn RtFeldSchritt(): int64 {
+  return RtZeilenlaenge();
+}
+
+pub fn RtFeldNeu(n: int64): int64 {
+  var z: int64 := RtZeilenlaenge();
+  if (z <= 0) { return 0; }
+  var p: int64 := alloc(n * z + z);
+  var rest: int64 := p % z;
+  if (rest == 0) { return p; }
+  return p + (z - rest);
+}
 
 // ── Deque ─────────────────────────────────────────────────────────────────
 
 fn _dqNeu(): int64 {
-  var d: int64 := alloc(32);
+  var d: int64 := RtFeldNeu(1);   // eigene Cachezeile: Nachbar-Arbeiter teilen keine Zeile (#3013)
   poke64(d + RT_DQ_TOP, 0);
   poke64(d + RT_DQ_BOTTOM, 0);
   poke64(d + RT_DQ_BUF, alloc(RT_DEQUE_CAP * 8));
@@ -172,15 +191,15 @@ fn _arbeiter(i: int64): int64 {
       _aufFuehren(a);
     } else {
       // parken: erst Schlaefer melden, dann ein zweites Mal pruefen
-      atomic_fetch_add(@rtSchlaefer, 1);
+      atomic_fetch_add(rtSchlaeferP, 1);
       var gen: int64 := atomic_load(rtGenP) & 4294967295;
       a := _suche(i);
       if (a != 0) {
-        atomic_fetch_add(@rtSchlaefer, -1);
+        atomic_fetch_add(rtSchlaeferP, -1);
         _aufFuehren(a);
       } else {
         Futex2Wait(rtGenP, gen, FUTEX2_SIZE_U32 | FUTEX2_PRIVATE);
-        atomic_fetch_add(@rtSchlaefer, -1);
+        atomic_fetch_add(rtSchlaeferP, -1);
       }
     }
   }
@@ -260,8 +279,14 @@ pub fn RtStartMit(n: int64): int64 {
       atomic_store(@rtStartSperre, 0);
       return -2;
     }
-    rtGenP := alloc(8);   // Futex verlangt Ausrichtung; Adresse einer Globalen ist keine (EINVAL)
+    rtGenP := RtFeldNeu(1);   // Futex verlangt Ausrichtung; eigene Zeile gegen Falschteilung
+    rtSchlaeferP := RtFeldNeu(1);
+    if (rtGenP == 0 || rtSchlaeferP == 0) {
+      atomic_store(@rtStartSperre, 0);
+      return -5;   // Zeilenlaenge unbekannt: kein Feld, kein Raten
+    }
     poke64(rtGenP, 0);
+    poke64(rtSchlaeferP, 0);
     rtN := n;
     rtDeques := alloc((n + 1) * 8);
     var d: int64 := 0;
@@ -320,7 +345,7 @@ pub fn RtSpawn(f: int64, arg: int64): int64 {
     return a;
   }
   atomic_fetch_add(rtGenP, 1);
-  if (atomic_load(@rtSchlaefer) > 0) {
+  if (atomic_load(rtSchlaeferP) > 0) {
     Futex2Wake(rtGenP, 1, FUTEX2_SIZE_U32 | FUTEX2_PRIVATE);
   }
   return a;
