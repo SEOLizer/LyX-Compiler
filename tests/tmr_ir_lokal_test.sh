@@ -42,8 +42,9 @@ ziel() {
   if [ $rc -ne 0 ] && grep -q "TMR ohne Mehrheit" "$TMP/d.err" && ! grep -q "^" "$TMP/d.out"; then ok "$name-keine-mehrheit"; else no "$name-keine-mehrheit" "rc=$rc err='$(head -c 120 "$TMP/d.err")'"; fi
 }
 
-ziel arm64 arm64 qemu-aarch64
-ziel riscv riscv64 qemu-riscv64
+. "$(dirname "$0")/lib/qemu.sh"   # #2048: Emulator unter beiden Paketnamen suchen
+ziel arm64 arm64 "$QEMU_ARM64"
+ziel riscv riscv64 "$QEMU_RISCV64"
 
 # Ablehnungen bleiben laut: globales @redundant und --verify-tmr auf IR-Zielen
 printf 'import src.std.io;\n@redundant var g: int64 := 4;\nfn main(): int64 {\n  PrintLn(g);\n  return 0;\n}\n' > "$TMP/g.lyx"
