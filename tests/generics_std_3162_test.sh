@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # tests/generics_std_3162_test.sh — #3162: generische Typen in der stdlib.
 #
-# std.paar (Paar<A,B>) wird importiert und mit Werten benutzt, nicht nur
-# uebersetzt. Gemessen auf x86_64, arm64 und riscv (qemu): gleich auf allen
-# dreien UND gleich dem festen Sollwert.
+# std.liste (Liste<T>) und std.paar (Paar<A,B>) werden importiert und mit
+# Werten benutzt, nicht nur uebersetzt. Gemessen auf x86_64, arm64 und riscv
+# (qemu): gleich auf allen dreien UND gleich dem festen Sollwert.
 #
-# Nicht hier (in #3162 blockiert, siehe Bericht): Liste<T> (Anhaengen braucht
-# `push` auf dynamischen Arrays, das die IR-Ziele nicht kennen), Option<T> und
-# Result<T,E> (Summentyp, braucht #3164).
+# Nicht hier (in #3162 offen, siehe Bericht): Option<T> und Result<T,E>
+# (Summentyp, braucht #3164) und Liste<Struct> (Struct-Elemente in Arrays
+# liefern ohne Generik schon Muell, vorbestehend).
 set -uo pipefail
 ulimit -c 0
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -151,7 +151,47 @@ fn main(): int64 {
 EOF
 pruefe "(3) Liste<f64>" fliste.lyx "5|2|"
 
-# ── (1b) Paar<A,B> mit Zahlen, Gleitkomma und eigenem Struct ─────────────────
+# ── (2c) Setze ausserhalb bricht laut ab (Meldung, rc 1) ────────────────────
+cat > "$TMP/setze_aus.lyx" <<'EOF'
+import std.liste;
+fn main(): int64 {
+  var l: Liste<int64> := new Liste<int64>();
+  l.Init();
+  l.Add(5);
+  l.Setze(3, 1);
+  PrintLn("nicht erreicht");
+  return 0;
+}
+EOF
+for t in linux arm64 riscv; do
+  rm -f "$TMP/p"
+  if ! uebersetze "$t" setze_aus.lyx "$TMP/p"; then nok "(2c) Setze ausserhalb [$t]: uebersetzt nicht"; continue; fi
+  aus="$(lauf $t "$TMP/p" 2>/dev/null)"; lauf $t "$TMP/p" >/dev/null 2>&1; rc=$?
+  if [ "$rc" = 1 ] && [ "$aus" = "Liste.Setze: Index ausserhalb der Liste" ]; then ok "(2c) Setze ausserhalb [$t]: laut, rc=1"
+  else nok "(2c) Setze ausserhalb [$t]: rc=$rc [$aus]"; fi
+done
+
+# ── (2d) Liste<Knoten> mit einer gleichnamigen Wurzel-Variablen (#3160 gegen #3162)
+# Die Vorlage hat lokale `i` und `a`; die Wurzel hat eine globale `i`. Ohne die
+# Ausnahme fuer Namen, die die Vorlage selbst deklariert, wuerde die Pruefung
+# der Wurzel-Deklaration fehlschlagen (falsche Abweisung).
+cat > "$TMP/knoten.lyx" <<'EOF'
+import std.liste;
+type Knoten = class { w: int64; };
+var i: int64 := 0;
+fn main(): int64 {
+  var l: Liste<Knoten> := new Liste<Knoten>();
+  l.Init();
+  var j: int64 := 0;
+  while (j < 3) { var k: Knoten := new Knoten(); k.w := j + 10; l.Add(k); j += 1; }
+  var g: Knoten := l.Get(1);
+  PrintLn(StrFromInt(g.w));
+  return 0;
+}
+EOF
+pruefe "(2d) Liste<Knoten> bei gleichnamiger Wurzel-Variable" knoten.lyx "11|"
+
+# ── (4) Paar<A,B> mit Zahlen, Gleitkomma und eigenem Struct ─────────────────
 cat > "$TMP/paar.lyx" <<'EOF'
 import std.paar;
 type Punkt = struct { x: int64; y: f64; };
@@ -175,7 +215,7 @@ fn main(): int64 {
   return 0;
 }
 EOF
-pruefe "(1) Paar<int64,f64> und Paar<Punkt,int64>" paar.lyx "4|3|3|9|5|"
+pruefe "(4) Paar<int64,f64> und Paar<Punkt,int64>" paar.lyx "4|3|3|9|5|"
 
 echo
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
