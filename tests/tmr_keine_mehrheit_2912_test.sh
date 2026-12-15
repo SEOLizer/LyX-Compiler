@@ -14,13 +14,16 @@ no() { echo "FAIL $1: $2"; FAIL=$((FAIL+1)); }
 lauf() { # name, lokal|global, a b c ("-" = unveraendert), erwartete ausgabe, rc
   local dekl="" lokal="  @redundant var k: int64 := 11;"
   if [ "$2" = global ]; then dekl="@redundant var k: int64 := 11;"; lokal=""; fi
+  # Abstand der Kopien: lokal 8 im Rahmen, global CG_TMR_STRIDE (#2916)
+  local step=8
+  if [ "$2" = global ]; then step=4096; fi
   local pokes="" off=0 v
   for v in "$3" "$4" "$5"; do
     [ "$v" != - ] && pokes="$pokes poke64(p + $off, $v);"
-    off=$((off + 8))
+    off=$((off + step))
   done
-  printf 'import src.std.io;\n%s\nfn main(): int64 {\n%s\n  var p: int64 := @k;\n %s\n  PrintLn(k); PrintLn(peek64(p)); PrintLn(peek64(p + 8)); PrintLn(peek64(p + 16));\n  return 0;\n}\n' \
-    "$dekl" "$lokal" "$pokes" > "$TMP/c.lyx"
+  printf 'import src.std.io;\n%s\nfn main(): int64 {\n%s\n  var p: int64 := @k;\n %s\n  PrintLn(k); PrintLn(peek64(p)); PrintLn(peek64(p + %s)); PrintLn(peek64(p + %s));\n  return 0;\n}\n' \
+    "$dekl" "$lokal" "$pokes" "$step" "$((2 * step))" > "$TMP/c.lyx"
   rm -f "$TMP/c"
   if ! (cd "$ROOT" && "$LYXC" --std-path="$ROOT" "$TMP/c.lyx" -o "$TMP/c") >"$TMP/c.log" 2>&1; then
     no "$1" "compile: $(grep -i error "$TMP/c.log" | head -1)"; return

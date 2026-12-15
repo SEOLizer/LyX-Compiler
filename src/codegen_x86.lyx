@@ -447,6 +447,11 @@ con CG_VMT_PATCH_OFF_CLASSLEN: int64 := 16;
 con CG_GLOBAL_SZ:          int64 := 24;
 con CG_GLOBAL_OFF_NAMELEN: int64 := 8;
 con CG_GLOBAL_OFF_DOFF:    int64 := 16;
+// #2916: Abstand der drei Kopien einer @redundant-Globalen im Datensegment
+// (A = doff, B = doff+STRIDE, C = doff+2*STRIDE). Ein Vielfaches der Seite wie
+// bei `.meta_safe`: ein Speicherdefekt, der eine Zelle trifft, trifft nicht
+// zugleich die andere. Jeder Zugriff auf B/C rechnet mit dieser Konstante.
+con CG_TMR_STRIDE:         int64 := 4096;
 
 // Constant table entry (24 bytes: namePtr + nameLen + value)
 con CG_CON_SZ:          int64 := 24;
@@ -2542,8 +2547,8 @@ pub type Codegen = class {
   //   else:    result=A  (A==B or A==C); triple mismatch -> panic (#2912)
   // Always uses 32-bit rbp displacement forms for predictable encoding.
   // #1141: derselbe Mehrheitsentscheid fuer eine GLOBALE Variable. Die drei
-  // Zellen liegen hintereinander im Datensegment (A = doff, B = doff+8,
-  // C = doff+16); jede rip-relative Form ist genauso lang wie ihre
+  // Zellen liegen im Abstand CG_TMR_STRIDE im Datensegment (A = doff, B = doff+
+  // STRIDE, C = doff+2*STRIDE, #2916); jede rip-relative Form ist genauso lang wie ihre
   // rbp-relative Entsprechung (7 Byte), die Sprungweiten unten sind deshalb
   // dieselben wie in cg_emitTmrRead.
   // #2912: Nach dem Laden von rax=A, rdx=B, rcx=C. Sind alle drei Paare
@@ -2601,11 +2606,11 @@ pub type Codegen = class {
     // mov rdx,[rip+B]
     self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x15);
     var pB: int64 := self.codeLen; self.cg_e32(0);
-    self.cg_addPatch(pB, doff + 8, 0, CG_PATCH_STR);
+    self.cg_addPatch(pB, doff + CG_TMR_STRIDE, 0, CG_PATCH_STR);
     // mov rcx,[rip+C]
     self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x0D);
     var pC: int64 := self.codeLen; self.cg_e32(0);
-    self.cg_addPatch(pC, doff + 16, 0, CG_PATCH_STR);
+    self.cg_addPatch(pC, doff + 2 * CG_TMR_STRIDE, 0, CG_PATCH_STR);
     self.cg_emitTmrMehrheit();                               // #2912
     var zdoff: int64 := self.cg_tmrZaehlerDoff();            // #2914
     var jAB: int64 := 0; var jAC: int64 := 0; var jD: int64 := 0;
@@ -2627,14 +2632,14 @@ pub type Codegen = class {
     // mov [rip+C],rax
     self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x05);
     var hC: int64 := self.codeLen; self.cg_e32(0);
-    self.cg_addPatch(hC, doff + 16, 0, CG_PATCH_STR);
+    self.cg_addPatch(hC, doff + 2 * CG_TMR_STRIDE, 0, CG_PATCH_STR);
     self.cg_emitTmrZaehlen(zdoff);
     self.cg_e8(0xEB); jF := self.codeLen; self.cg_e8(0);    // jmp done
     cg_patchRel8(self.code, jAC, self.codeLen);             // a_eq_c:
     // mov [rip+B],rax
     self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x05);
     var hB: int64 := self.codeLen; self.cg_e32(0);
-    self.cg_addPatch(hB, doff + 8, 0, CG_PATCH_STR);
+    self.cg_addPatch(hB, doff + CG_TMR_STRIDE, 0, CG_PATCH_STR);
     self.cg_emitTmrZaehlen(zdoff);
     // done
     cg_patchRel8(self.code, jD, self.codeLen);
@@ -2683,8 +2688,8 @@ pub type Codegen = class {
   fn cg_emitGlobalWrite(name: pchar, nlen: int64, doff: int64) {
     if (self.cg_isGlobalRedundant(self.cg_findGlobalIdx(name, nlen)) != 0) {
       self.cg_storeRaxGlobal(doff);
-      self.cg_storeRaxGlobal(doff + 8);
-      self.cg_storeRaxGlobal(doff + 16);
+      self.cg_storeRaxGlobal(doff + CG_TMR_STRIDE);
+      self.cg_storeRaxGlobal(doff + 2 * CG_TMR_STRIDE);
       self.tmrWriteTriple += 1;
       return;
     }
@@ -3363,7 +3368,7 @@ pub type Codegen = class {
           if ((self.cg_nival(cur) & 4) != 0) {
             poke8(self.globalIsRedundant + pgi, 1);
             var pz: int64 := 0;
-            while (pz < 16) { self.cg_edata(0); pz := pz + 1; }
+            while (pz < 2 * CG_TMR_STRIDE) { self.cg_edata(0); pz := pz + 1; }
             self.tmrVarCount += 1;
           }
         }
@@ -23393,9 +23398,9 @@ pub type Codegen = class {
           var viOff: int64 := peek64(self.globalVars + viI * 24 + CG_GLOBAL_OFF_DOFF);
           self.cg_loadRaxGlobal(viOff);                              // rax = A
           self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC1);      // mov rcx, rax
-          self.cg_loadRaxGlobal(viOff + 8);                          // rax = B
+          self.cg_loadRaxGlobal(viOff + CG_TMR_STRIDE);                          // rax = B
           self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC2);      // mov rdx, rax
-          self.cg_loadRaxGlobal(viOff + 16);                         // rax = C
+          self.cg_loadRaxGlobal(viOff + 2 * CG_TMR_STRIDE);                         // rax = C
           // r8b := (A != B), r9b := (B != C)
           self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xD1);      // cmp rcx, rdx
           self.cg_e8(0x41); self.cg_e8(0x0F); self.cg_e8(0x95); self.cg_e8(0xC0);  // setne r8b
@@ -23411,8 +23416,8 @@ pub type Codegen = class {
           self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x44); self.cg_e8(0xCA);  // cmove rcx, rdx
           self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC8);      // mov rax, rcx
           self.cg_storeRaxGlobal(viOff);
-          self.cg_storeRaxGlobal(viOff + 8);
-          self.cg_storeRaxGlobal(viOff + 16);
+          self.cg_storeRaxGlobal(viOff + CG_TMR_STRIDE);
+          self.cg_storeRaxGlobal(viOff + 2 * CG_TMR_STRIDE);
         }
         viI += 1;
       }
@@ -35796,8 +35801,8 @@ pub type Codegen = class {
             var gsOff: int64 := self.cg_addStr(self.cg_nsoff(initNode), self.cg_nslen(initNode));
             self.cg_addPatch(doff, gsOff, 0, CG_PATCH_DATA_PTR);
             if (gRedundant != 0) {
-              self.cg_addPatch(doff + 8,  gsOff, 0, CG_PATCH_DATA_PTR);
-              self.cg_addPatch(doff + 16, gsOff, 0, CG_PATCH_DATA_PTR);
+              self.cg_addPatch(doff + CG_TMR_STRIDE,  gsOff, 0, CG_PATCH_DATA_PTR);
+              self.cg_addPatch(doff + 2 * CG_TMR_STRIDE, gsOff, 0, CG_PATCH_DATA_PTR);
             }
           } else if (self.cg_isConstExpr(initNode) != 0) {
             // #1151: Der Wert geht hier ohne Codeerzeugung in den Datenbereich —
@@ -35813,8 +35818,8 @@ pub type Codegen = class {
             // Alle drei Kopien tragen den Anfangswert — sonst waere die Mehrheit
             // beim ersten Lesen 0 und der Initialisierer verloren.
             if (gRedundant != 0) {
-              poke64(self.data + doff + 8,  gInit);
-              poke64(self.data + doff + 16, gInit);
+              poke64(self.data + doff + CG_TMR_STRIDE,  gInit);
+              poke64(self.data + doff + 2 * CG_TMR_STRIDE, gInit);
             }
           } else if (ik == CGN_CLOSURE) {
             // #1589: anonyme Funktion als globaler Startwert. Faengt sie nichts
@@ -35856,9 +35861,9 @@ pub type Codegen = class {
                              self.cg_nslen(initNode), CG_PATCH_DATA_FN);
             poke8(self.globalIsFnPtr + gIdx, 1);
             if (gRedundant != 0) {
-              self.cg_addPatch(doff + 8,  self.cg_nsval(initNode) as int64,
+              self.cg_addPatch(doff + CG_TMR_STRIDE,  self.cg_nsval(initNode) as int64,
                                self.cg_nslen(initNode), CG_PATCH_DATA_FN);
-              self.cg_addPatch(doff + 16, self.cg_nsval(initNode) as int64,
+              self.cg_addPatch(doff + 2 * CG_TMR_STRIDE, self.cg_nsval(initNode) as int64,
                                self.cg_nslen(initNode), CG_PATCH_DATA_FN);
             }
           } else {
