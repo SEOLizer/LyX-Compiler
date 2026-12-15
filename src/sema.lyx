@@ -727,6 +727,8 @@ pub type Sema = class {
   fn sn_sLen(i: int64): int64   { return peek64(self.sn_off(i) + NODE_OFF_SLEN); }
 
   fn sn_set_c0(i: int64, val: int64) { poke64(self.sn_off(i) + NODE_OFF_C0, val); }
+  // #2835: Typkennung eines Wurfs (Wurfknoten) bzw. einer typisierten catch-Klausel.
+  fn sn_set_iVal(i: int64, val: int64) { poke64(self.sn_off(i) + NODE_OFF_IVAL, val); }
 
   // Token line number (SEMA_TOK_SIZE = 40; line at +32)
   fn sn_tokLine(i: int64): int64 { return peek64(self.pToks + i * SEMA_TOK_SIZE + TOK_OFF_LINE); }
@@ -7372,37 +7374,50 @@ pub type Sema = class {
       // c0 = try block, c1 = catch chain, c2 = finally block
       self._checkStmt(self.sn_c0(ni));
       var cat: int64 := self.sn_c1(ni);
-      var catN: int64 := 0;
+      var catAllOff: int64 := 0;
       while (cat >= 0) {
-        catN += 1;
-        // #1147: Es gibt keine Typunterscheidung zur Laufzeit — der geworfene
-        // Wert ist ein rohes Maschinenwort ohne Kennung. Mehrere Klauseln
-        // liefen deshalb ALLE nacheinander, statt dass eine ausgewaehlt wird.
-        // Das ist der stille Fehlgriff, den die Typangabe seit #1147 nahelegt;
-        // also melden statt etwas Plausibles zu tun.
-        if (catN == 2) {
-          self._errorNode("mehrere catch-Klauseln: der geworfene Wert traegt keine Typkennung, es wird nicht ausgewaehlt — eine Klausel schreiben und im Rumpf unterscheiden", cat);
+        // #2835: Die Klausel ohne Typ faengt alles und steht daher zuletzt;
+        // eine spaetere waere nie erreichbar.
+        if (catAllOff != 0) {
+          self._errorNode("catch ohne Typ muss die letzte Klausel sein (#2835): diese Klausel waere nie erreichbar", cat);
         }
+        if (self.sn_c1(cat) < 0) { catAllOff := 1; }
         self._checkStmt(cat);
+        // #2835: jeder Typ hoechstens einmal. Der Vergleich laeuft ueber die
+        // Typkennung, die SNK_CATCH eben gesetzt hat.
+        if (self.sn_c1(cat) >= 0 && exn_typisiert != 0) {
+          var vor: int64 := self.sn_c1(ni);
+          while (vor >= 0 && vor != cat) {
+            if (self.sn_c1(vor) >= 0 && self.sn_iVal(vor) == self.sn_iVal(cat)) {
+              self._errorNode("doppelte catch-Klausel fuer denselben Typ (#2835): die zweite waere nie erreichbar", cat);
+            }
+            vor := self.sn_next(vor);
+          }
+        }
         cat := self.sn_next(cat);
       }
       if (self.sn_c2(ni) >= 0) { self._checkStmt(self.sn_c2(ni)); }
     } else if (k == SNK_CATCH) {
       // c0 = catch block, sVal = Name der Bindung, c1 = deklarierter Typ (#1147)
       self._pushScope();
-      if (self.sn_sLen(ni) > 0) {
-        // Ohne Typangabe ist der geworfene Wert das rohe Maschinenwort —
-        // `throw` nimmt int64 wie pchar, eine Typangabe ist die einzige
-        // Auskunft darueber. Fehlt sie, gilt int64.
-        var exTid: int64 := TY_INT64;
-        var exTyNi: int64 := self.sn_c1(ni);
-        if (exTyNi >= 0) {
-          exTid := self.ResolveType(exTyNi);
-          if (exTid == TY_UNKNOWN) {
-            self._errorNodeName("unknown type in catch clause", ni, self.sn_sVal(exTyNi), self.sn_sLen(exTyNi));
-            exTid := TY_INT64;
-          }
+      // Ohne Typangabe ist der geworfene Wert das rohe Maschinenwort —
+      // `throw` nimmt int64 wie pchar, eine Typangabe ist die einzige
+      // Auskunft darueber. Fehlt sie, gilt int64.
+      var exTid: int64 := TY_INT64;
+      var exTyNi: int64 := self.sn_c1(ni);
+      if (exTyNi >= 0) {
+        exTid := self.ResolveType(exTyNi);
+        if (exTid == TY_UNKNOWN) {
+          self._errorNodeName("unknown type in catch clause", ni, self.sn_sVal(exTyNi), self.sn_sLen(exTyNi));
+          exTid := TY_INT64;
         }
+        // #2835: die Typkennung der Klausel -- der Wurf vergleicht sie.
+        self.sn_set_iVal(ni, exTid);
+        if (exTid == TY_USER && exn_typisiert != 0) {
+          self._errorNode("catch mit Struct-Typ im Typfilter folgt mit der Nutzlast (#2835 Stufe B)", ni);
+        }
+      }
+      if (self.sn_sLen(ni) > 0) {
         self._pushSym(self.sn_sVal(ni), self.sn_sLen(ni), SYM_VAR, exTid, ni);
       }
       self._checkStmt(self.sn_c0(ni));
@@ -7537,6 +7552,19 @@ pub type Sema = class {
     } else if (k == SNK_THROW) {
       // c0 = thrown expression
       self._checkExpr(self.sn_c0(ni));
+      // #2835: mit dem Typfilter traegt jeder Wurf seine Typkennung. Ist der
+      // Typ aus dem Ausdruck nicht bestimmbar, wird laut abgewiesen -- ein
+      // geratener Typ faengt die falsche Klausel.
+      if (exn_typisiert != 0) {
+        var wt: int64 := self._inferExprType(self.sn_c0(ni));
+        if (wt == TY_UNKNOWN) {
+          self._errorNode("Wurftyp nicht bestimmbar: mit mehreren catch-Klauseln braucht jeder Wurf einen bekannten Typ (#2835)", ni);
+        }
+        if (wt == TY_USER) {
+          self._errorNode("Struct-Wurf im Typfilter folgt mit der Nutzlast (#2835 Stufe B)", ni);
+        }
+        self.sn_set_iVal(ni, wt);
+      }
     // WP-16: isType expression (x is Type)
     } else if (k == SNK_IS_EXPR) {
       // c0 = expression, c1 = type to check

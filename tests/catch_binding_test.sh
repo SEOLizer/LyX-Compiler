@@ -14,10 +14,8 @@
 # Variable und der geworfene Wert ueberall verschiedene Zahlen -- ein Test mit
 # `var e := 0; throw 0` waere vor dem Fix gruen gewesen.
 #
-# NICHT enthalten: Auswahl der Klausel nach Typ. Der geworfene Wert ist ein
-# rohes Maschinenwort ohne Typkennung; mehrere catch-Klauseln liefen deshalb
-# alle nacheinander. Seit #1147 wird das gemeldet statt still getan -- der
-# letzte Abschnitt haelt das fest.
+# Die Auswahl nach Typ (#2835) steht in tests/try_catch_typed_2835_test.sh.
+# Hier bleibt die Bindung selbst.
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
@@ -142,15 +140,15 @@ fn main(): int64 {
     return 0;
 }' "unknown type in catch clause"
 
-# --- Mehrere Klauseln: gemeldet, nicht still alle ausgefuehrt ------------
-# Der geworfene Wert traegt keine Typkennung, es kann also nicht ausgewaehlt
-# werden. Vor #1147 liefen alle Klauseln nacheinander -- klassischer stiller
-# Fehlgriff, den die neue Typangabe erst recht nahelegt.
-fails "zwei catch-Klauseln werden gemeldet" 'import src.std.io;
+# --- Mehrere Klauseln: die passende laeuft (#2835) ----------------------
+# Bis #2835 meldete sema mehrere Klauseln, weil der Wurf keine Typkennung
+# trug. Jetzt waehlt die Kennung des Wurfs; die Klauseln werden der Reihe
+# nach geprueft, und nur die passende laeuft.
+out "zwei Klauseln: der int64-Wurf nimmt die int64-Klausel" 'import src.std.io;
 fn main(): int64 {
-    try { throw 1; } catch (a: int64) { PrintStrLn("a"); } catch (b: pchar) { PrintStrLn("b"); }
+    try { throw 1; } catch (a: pchar) { PrintStrLn("pchar"); } catch (b: int64) { PrintStrLn("int64"); }
     return 0;
-}' "mehrere catch-Klauseln"
+}' 'int64'
 
 # --- Die Bindung gilt nur im catch-Block ---------------------------------
 fails "Bindung ausserhalb des catch-Blocks unbekannt" 'import src.std.io;

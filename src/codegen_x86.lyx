@@ -666,7 +666,12 @@ con CG_CPU_STUFE: int64 := 152;
 // 16 MB fuer eine Rechnung, die drei braucht. Mit dem Blockanfang kann
 // stattdessen in DIESEN Block re-markiert werden, ohne Syscall.
 con CG_VEC_BLOCK: int64 := 160;
-con CG_RES_DATEN_ENDE: int64 := 168;
+// #2835: data[168..175]: _lyx_exn_typ -- Typkennung des letzten Wurfs (nur
+// mit dem Typfilter, exn_typisiert). Gleicher Vorspann wie CG_EXN_VAL: Wirt
+// und Abbild muessen dieselbe Zelle sehen, sonst faengt ein Abbild den Wurf
+// eines Wirts mit der falschen Kennung.
+con CG_EXN_TYP: int64 := 168;
+con CG_RES_DATEN_ENDE: int64 := 176;
 
 // #1971: Groesse eines Eintrags in `ress` (siehe Feld).
 pub con CG_RES_SZ: int64 := 56;
@@ -7051,6 +7056,92 @@ pub type Codegen = class {
   // Die verbliebenen defers dieses Rahmens laufen davor: die Ausnahme verlaesst
   // die Funktion, und was der Rumpf vor dem try angemeldet hat, waere sonst
   // uebersprungen (dieselbe Luecke wie #1241 am throw selbst).
+  // #2835: Rumpf einer catch-Klausel -- Wert aus CG_EXN_VAL lesen, an den
+  // Klauselnamen binden, Rumpf erzeugen. Gemeinsam fuer den Bestand (eine
+  // Klausel, ohne Filter) und den Typfilter (cg_catchTyp).
+  fn cg_catchBindUndRumpf(catchNi: int64) {
+    // #1147: geworfenen Wert JE Klausel neu laden. Ein Rumpf zerstoert rax;
+    // die zweite Klausel bekaeme sonst Muell in ihre Bindung.
+    self.cg_emitLeaRcxData(CG_EXN_VAL);
+    self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x01);   // mov rax, [rcx]
+    // #1147: `catch (e: T)` bindet den geworfenen Wert. Er steht in rax
+    // (oben aus CG_EXN_VAL geladen); er bekommt einen eigenen Slot, damit
+    // der Rumpf ihn wie eine gewoehnliche lokale Variable liest. Der Slot
+    // wird VOR dem Rumpf angelegt und mit ihm wieder verworfen
+    // (cg_genBlock stellt localCount zurueck) — ein gleichnamiges aeusseres
+    // `e` bleibt also nach dem catch-Block wieder sichtbar, waehrend es im
+    // Rumpf verdeckt ist (cg_findLocal sucht von hinten).
+    var cvLen: int64 := self.cg_nslen(catchNi);
+    if (cvLen > 0) {
+      var savedCatchLocals: int64 := self.localCount;
+      var cvOff: int64 := self.cg_addLocal(self.cg_nsval(catchNi), cvLen);
+      var cvType: int64 := self.cg_nc1(catchNi);
+      if (cvType >= 0 && self.cg_nkind(cvType) == 60) {
+        self.cg_setLocalType(self.localCount - 1, self.cg_nsval(cvType), self.cg_nslen(cvType));
+      }
+      self.cg_storeRax(cvOff);
+      self.cg_genBlock(self.cg_nc0(catchNi));  // catch body
+      self.localCount := savedCatchLocals;
+    } else {
+      self.cg_genBlock(self.cg_nc0(catchNi));  // catch body
+    }
+  }
+
+  // #2835: mehrere catch-Klauseln oder eine typisierte Klausel. Die Kennung des
+  // Wurfs (CG_EXN_TYP) waehlt: die erste passende Klausel laeuft; die Klausel
+  // ohne Typ faengt alles und steht zuletzt (sema prueft das). Passt keine,
+  // laeuft das finally und der Wurf geht weiter (wie #1242 ohne catch). Der
+  // Erfolgsweg aller Klauseln endet am finally-Zweig darunter.
+  fn cg_catchTyp(ni: int64, myTryLevel: int64, finallyNi: int64) {
+    var cnt: int64 := 0;
+    var ck: int64 := self.cg_nc1(ni);
+    while (ck >= 0) { cnt += 1; ck := self.cg_nnext(ck); }
+    var spr: int64 := alloc(cnt * 8 + 8);   // Fundstellen der Spruenge zum Ende
+    var nSpr: int64 := 0;
+    var fangAlle: int64 := 0;
+    var catchNi: int64 := self.cg_nc1(ni);
+    while (catchNi >= 0) {
+      var jnePatch: int64 := -1;
+      if (self.cg_nc1(catchNi) >= 0) {
+        // cmp rdx, imm32 mit der Kennung der Klausel; ungleich -> naechste
+        self.cg_emitLeaRcxData(CG_EXN_TYP);
+        self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x11);   // mov rdx, [rcx]
+        self.cg_e8(0x48); self.cg_e8(0x81); self.cg_e8(0xFA);   // cmp rdx, imm32
+        self.cg_e32(self.cg_nival(catchNi));
+        self.cg_e8(0x0F); self.cg_e8(0x85);                      // jne .naechste
+        jnePatch := self.codeLen;
+        self.cg_e32(0);
+      } else {
+        fangAlle := 1;
+      }
+      self.cg_catchBindUndRumpf(catchNi);
+      self.cg_e8(0xE9);                                          // jmp .ende
+      poke64(spr + nSpr * 8, self.codeLen);
+      nSpr += 1;
+      self.cg_e32(0);
+      if (jnePatch >= 0) { poke32(self.code + jnePatch, self.codeLen - jnePatch - 4); }
+      if (fangAlle != 0) { catchNi := -1; } else { catchNi := self.cg_nnext(catchNi); }
+    }
+    if (fangAlle == 0) {
+      // Keine Klausel passt: finally, dann weiter werfen
+      self.tryDepth := myTryLevel;
+      if (finallyNi >= 0) { self.cg_genBlock(finallyNi); }
+      self.cg_emitRethrow();
+    }
+    // .ende: Erfolgsweg aller Klauseln, danach das finally
+    var k: int64 := 0;
+    while (k < nSpr) {
+      var sp: int64 := peek64(spr + k * 8);
+      poke32(self.code + sp, self.codeLen - sp - 4);
+      k += 1;
+    }
+    if (finallyNi >= 0) {
+      self.tryDepth := myTryLevel;                 // #1148, wie oben
+      self.cg_genBlock(finallyNi);
+      self.tryDepth := myTryLevel + 1;
+    }
+  }
+
   fn cg_emitRethrow() {
     if (self.deferCount > 0) { self.cg_emitDefersDownTo(0); }
     self.cg_emitLeaRcxData(CG_EXN_PTR);
@@ -26758,36 +26849,18 @@ pub type Codegen = class {
       self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x01);   // mov [rcx], rax
       // Generate catch clauses (c1 = first catch, nnext-linked)
       var catchNi: int64 := self.cg_nc1(ni);
+      // #2835: mit dem Typfilter waehlt die Kennung des Wurfs die Klausel.
+      if (exn_typisiert != 0 && catchNi >= 0) {
+        self.cg_catchTyp(ni, myTryLevel, finallyNi);
+        catchNi := -1;
+      }
       while (catchNi >= 0) {
-        // #1147: geworfenen Wert JE Klausel neu laden. Ein Rumpf zerstoert rax;
-        // die zweite Klausel bekaeme sonst Muell in ihre Bindung.
-        self.cg_emitLeaRcxData(CG_EXN_VAL);
-        self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x01);   // mov rax, [rcx]
-        // #1147: `catch (e: T)` bindet den geworfenen Wert. Er steht in rax
-        // (oben aus CG_EXN_VAL geladen); er bekommt einen eigenen Slot, damit
-        // der Rumpf ihn wie eine gewoehnliche lokale Variable liest. Der Slot
-        // wird VOR dem Rumpf angelegt und mit ihm wieder verworfen
-        // (cg_genBlock stellt localCount zurueck) — ein gleichnamiges aeusseres
-        // `e` bleibt also nach dem catch-Block wieder sichtbar, waehrend es im
-        // Rumpf verdeckt ist (cg_findLocal sucht von hinten).
-        var cvLen: int64 := self.cg_nslen(catchNi);
-        if (cvLen > 0) {
-          var savedCatchLocals: int64 := self.localCount;
-          var cvOff: int64 := self.cg_addLocal(self.cg_nsval(catchNi), cvLen);
-          var cvType: int64 := self.cg_nc1(catchNi);
-          if (cvType >= 0 && self.cg_nkind(cvType) == 60) {
-            self.cg_setLocalType(self.localCount - 1, self.cg_nsval(cvType), self.cg_nslen(cvType));
-          }
-          self.cg_storeRax(cvOff);
-          self.cg_genBlock(self.cg_nc0(catchNi));  // catch body
-          self.localCount := savedCatchLocals;
-        } else {
-          self.cg_genBlock(self.cg_nc0(catchNi));  // catch body
-        }
+        self.cg_catchBindUndRumpf(catchNi);
         catchNi := self.cg_nnext(catchNi);
       }
-      // Generate finally block on catch path
-      if (finallyNi >= 0) {
+      // Generate finally block on catch path (mit dem Typfilter erzeugt
+      // cg_catchTyp ihn selbst, an beiden Ausgaengen)
+      if (exn_typisiert == 0 && finallyNi >= 0) {
         self.tryDepth := myTryLevel;                 // #1148, wie oben
         self.cg_genBlock(finallyNi);
         self.tryDepth := myTryLevel + 1;
@@ -26844,6 +26917,14 @@ pub type Codegen = class {
       }
       self.cg_emitLeaRcxData(CG_EXN_VAL);
       self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x01);   // mov [rcx], rax
+      // #2835: mit dem Typfilter legt der Wurf seine Kennung ab (von sema in
+      // den Knoten geschrieben). mov rdx, imm32 (sign-extended) -- rax bleibt.
+      if (exn_typisiert != 0) {
+        self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC2);   // mov rdx, imm32
+        self.cg_e32(self.cg_nival(ni));
+        self.cg_emitLeaRcxData(CG_EXN_TYP);
+        self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x11);   // mov [rcx], rdx
+      }
       self.cg_emitLeaRcxData(CG_EXN_PTR);
       self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x01);   // mov rax, [rcx]
       self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);   // test rax, rax

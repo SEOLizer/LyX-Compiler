@@ -13595,11 +13595,21 @@ pub type IRLower = class {
     var exn: int64 := self.nodeC0(stmt);
     var exnTemp: int64 := -1;
     if (exn >= 0) { exnTemp := self.lowerExpr(exn); }
+    // #2835: mit dem Typfilter traegt der Wurf seine Typkennung (von sema in
+    // den Wurfknoten geschrieben). Ohne Filter bleibt der Weg unveraendert.
+    if (exn_typisiert != 0) {
+      var tt: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_CONST_INT, tt, -1, -1, self.nodeIVal(stmt));
+      self.irAddInstrDirect(IRO_STORE_GLOBAL, self._exnTypG(), tt, -1, 0);
+    }
     self._exnWerfe(exnTemp);
   }
 
   fn _exnValG(): int64 { return self._versteckteGlobale("__lyx_exn_val"c, 13); }
   fn _exnPendG(): int64 { return self._versteckteGlobale("__lyx_exn_pend"c, 14); }
+  // #2835: Typkennung des letzten Wurfs. Gleiche Namenslaenge wie die beiden
+  // anderen Merker (13) -- _versteckteGlobale sucht nach Name UND Laenge.
+  fn _exnTypG(): int64 { return self._versteckteGlobale("__lyx_exn_typ"c, 13); }
 
   fn _exnMerkerSetze(v: int64) {
     var mt: int64 := self.allocTemp();
@@ -13661,12 +13671,6 @@ pub type IRLower = class {
     self.irEmitLabel(nok);
   }
 
-  fn _exnIstInt64(tn: int64): int64 {
-    if (self.nodeSLen(tn) != 5) { return 0; }
-    var tp: int64 := self.nodeSVal(tn) as int64;
-    if (peek8(tp) != 105 || peek8(tp + 1) != 110 || peek8(tp + 2) != 116 || peek8(tp + 3) != 54 || peek8(tp + 4) != 52) { return 0; }
-    return 1;
-  }
   
   // ------------------------------------------------------------------
   // Try Statement Lowering
@@ -13704,24 +13708,13 @@ pub type IRLower = class {
   // springt bei einem Wurf (exnZiel) zum catch-Label, ohne catch zum
   // finally-Label; dort wird nach dem finally der Merker geprueft und der Wurf
   // an den aeusseren Handler weitergereicht. Der Normalweg kommt ohne
-  // Ausnahme durch (Merker 0). Mehrere catch-Zweige (#2835) und ein anderer
-  // Typ als int64 (#2835) werden gemeldet, nicht still uebergangen.
+  // Ausnahme durch (Merker 0). Mehrere catch-Klauseln und der Typfilter (#2835)
+  // laufen auf allen IR-Zielen gleich; Struct-Typen meldet sema (Stufe B offen).
   // Offen: return/break/continue aus dem Rumpf umgehen das finally.
   fn lowerTryStmt(stmt: int64) {
     var tryBody: int64 := self.nodeC0(stmt);
     var catchNode: int64 := self.nodeC1(stmt);
     var finBody: int64 := self.nodeC2(stmt);
-    if (catchNode >= 0 && self.nodeNext(catchNode) >= 0) {
-      EPrintStrLn("ir_lower error: mehrere catch-Zweige fuer dieses Ziel noch nicht unterstuetzt (#2835)"c);
-      exit(1);
-    }
-    if (catchNode >= 0) {
-      var ctyp: int64 := self.nodeC1(catchNode);
-      if (ctyp >= 0 && self._exnIstInt64(ctyp) == 0) {
-        EPrintStrLn("ir_lower error: typisierte catch-Klausel nur fuer int64 (#2835)"c);
-        exit(1);
-      }
-    }
     var hatCatch: int64 := 0;
     if (catchNode >= 0) { hatCatch := 1; }
     var hatFin: int64 := 0;
@@ -13757,24 +13750,55 @@ pub type IRLower = class {
 
     if (hatCatch != 0) {
       self.irEmitLabel(lCatch);
-      // Gefangen: Merker loeschen, der Wert bleibt in __lyx_exn_val.
-      self._exnMerkerSetze(0);
       // Wurf im catch-Rumpf: zum finally (dessen Defers oberhalb markTry), sonst aussen.
       if (hatFin != 0) { self.exnZiel := lFin + 1; self.exnMark := markTry; }
       else { self.exnZiel := exnAussen; self.exnMark := markAussen; }
-      var cn: int64 := self.nodeC0(catchNode);
-      // #3159: catch (e: T) bindet e nur im catch-Rumpf -- Namensstand sichern.
-      var namenVorCatch: int64 := self.localNameCnt;
-      if (self.nodeSLen(catchNode) > 0) {
-        var eSlot: int64 := self.allocTemp();
-        self._regLocal(peek64(self.nodeOff(catchNode) + NODE_OFF_SVAL), self.nodeSLen(catchNode), eSlot, -1);
-        var eVal: int64 := self.allocTemp();
-        self.irAddInstrDirect(IRO_LOAD_GLOBAL, eVal, self._exnValG(), -1, 0);
-        self.irAddInstrDirect(IRO_STORE_LOCAL, eSlot, eVal, -1, 0);
+      // #2835: die Klauseln der Reihe nach. Der Merker bleibt gesetzt, bis eine
+      // Klausel den Wurf annimmt -- passt keine, muss der Wurf weiterlaufen.
+      // Ohne Typfilter gibt es genau eine Klausel ohne Typ, sie faengt alles.
+      var cn: int64 := catchNode;
+      var gefangen: int64 := 0;
+      while (cn >= 0) {
+        // Ohne Typfilter traegt kein Wurf eine Kennung: eine typisierte Klausel
+        // (nur int64) faengt dann alles, wie der Bestand (#2835). Marke und
+        // Vergleich entstehen nur mit dem Filter -- der Bestand bleibt bitgleich.
+        var lNext: int64 := -1;
+        if (exn_typisiert != 0 && self.nodeC1(cn) >= 0) {
+          lNext := self.genLabel();
+          var tg: int64 := self.allocTemp();
+          self.irAddInstrDirect(IRO_LOAD_GLOBAL, tg, self._exnTypG(), -1, 0);
+          var tk: int64 := self.allocTemp();
+          self.irAddInstrDirect(IRO_CONST_INT, tk, -1, -1, self.nodeIVal(cn));
+          var tc: int64 := self.allocTemp();
+          self.irAddInstrDirect(IRO_CMP_EQ, tc, tg, tk, 0);
+          self.irEmitBrFalse(tc, lNext);
+        } else {
+          gefangen := 1;
+        }
+        // Angenommen: Merker loeschen, der Wert bleibt in __lyx_exn_val.
+        self._exnMerkerSetze(0);
+        // #3159: catch (e: T) bindet e nur im catch-Rumpf -- Namensstand sichern.
+        var namenVorCatch: int64 := self.localNameCnt;
+        var cBody: int64 := self.nodeC0(cn);
+        if (self.nodeSLen(cn) > 0) {
+          var eSlot: int64 := self.allocTemp();
+          self._regLocal(peek64(self.nodeOff(cn) + NODE_OFF_SVAL), self.nodeSLen(cn), eSlot, -1);
+          var eVal: int64 := self.allocTemp();
+          self.irAddInstrDirect(IRO_LOAD_GLOBAL, eVal, self._exnValG(), -1, 0);
+          self.irAddInstrDirect(IRO_STORE_LOCAL, eSlot, eVal, -1, 0);
+        }
+        if (cBody >= 0) { self.lowerBlock(cBody); }
+        self.localNameCnt := namenVorCatch;
+        self.irEmitJmp(lNorm);
+        if (lNext >= 0) { self.irEmitLabel(lNext); }
+        if (gefangen != 0) { cn := -1; } else { cn := self.nodeNext(cn); }
       }
-      if (cn >= 0) { self.lowerBlock(cn); }
-      self.localNameCnt := namenVorCatch;
-      self.irEmitJmp(lNorm);
+      // Keine Klausel passt: der Wurf geht weiter. Mit finally ueber dessen
+      // Zweig (der den Merker stehen laesst), sonst aus dem Rahmen heraus.
+      if (gefangen == 0) {
+        if (hatFin != 0) { self.irEmitJmp(lFin); }
+        else { self.exnZiel := exnAussen; self.exnMark := markAussen; self._exnWeiter(); }
+      }
     }
     // Ab hier liegt kein return/break mehr im Rahmen des finally.
     self.exnFinTief := finTiefAussen;

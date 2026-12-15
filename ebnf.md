@@ -1171,7 +1171,7 @@ MatchExpr           = MatchStmt ;
 
 TryStmt             = "try"
                       Block
-                      [ "catch" [ "(" Ident [ ":" Type ] ")" ] Block ]
+                      { "catch" [ "(" Ident [ ":" Type ] ")" ] Block }
                       [ "finally" Block ] ;
 (* - Die Bindung ist seit #1147 lesbar: `catch (e: int64)` legt `e` im
      catch-Block an und traegt den geworfenen Wert. Sie verdeckt eine
@@ -1179,8 +1179,15 @@ TryStmt             = "try"
      die Typangabe ab und band den Bezeichner nicht.
    - Die Typangabe darf fehlen; der geworfene Wert ist dann `int64` (das rohe
      Maschinenwort).
-   - Sie WAEHLT NICHT AUS: der Wert traegt keine Typkennung. Mehr als eine
-     catch-Klausel wird deshalb gemeldet statt still nacheinander ausgefuehrt.
+   - Mehrere catch-Klauseln (#2835) waehlen nach dem TYP des geworfenen Werts
+     aus: die Klauseln werden der Reihe nach geprueft, die erste passende
+     laeuft. Die Klausel ohne Typ faengt alles und steht zuletzt. Eine
+     Klausel mit Typ, zu der kein Wurf passt, laesst den Wurf weiterlaufen
+     (finally, dann aeusserer Handler). Doppelte Typen, eine Klausel ohne Typ
+     vor einer anderen und ein Wurf ohne bestimmbaren Typ werden gemeldet.
+   - Der Typfilter gilt, sobald es mehrere Klauseln gibt oder eine Klausel
+     einen anderen Typ als int64 traegt. `catch (e: int64)` allein faengt
+     weiter alles, wie bisher.
    - OHNE catch faengt der try-Block nichts: `finally` raeumt auf, danach geht
      die Ausnahme WEITER zum naechsten Handler, und findet sie keinen, endet
      das Programm mit 1. Bis 1.0.16G war sie verschluckt -- das finally lief,
@@ -1189,8 +1196,9 @@ TryStmt             = "try"
    - Alle Ziele senken try/catch/finally ab: x86-64 im eigenen Codegenerator,
      die IR-Ziele (arm64, riscv, wasm32, arm-cm4, lyxos, esp32) im gemeinsamen
      IR-Weg (#3159). Dort gilt: return, break und continue aus einem try mit
-     finally werden laut abgewiesen (#3159); mehr als eine catch-Klausel und
-     typisierte catch-Klauseln ausser int64 ebenfalls (#2835). *)
+     finally werden laut abgewiesen (#3159). Der Typfilter (#2835) laeuft auf
+     allen Zielen gleich. Struct-Typen in catch-Klauseln und im Wurf werden
+     laut abgewiesen; ihre Nutzlast folgt (#2835 Stufe B). *)
 
 ThrowStmt           = "throw" Expr ";" ;
 
