@@ -171,6 +171,56 @@ fn main(): int64 {
 EOF
 abgewiesen "(5) Gegenseite: privater Helfer im Rumpf der Vorlage" main.lyx "ist in Unit 'gh' nicht pub" "$TMP/u5"
 
+# ── (6) Gegenseite: Name der Vorlage, den die Wurzel selbst deklariert ──────
+# Die Vorlage ruft `hilfe` aus ihrer Unit (1); die Wurzel hat ein eigenes
+# `hilfe` (2). Ohne Pruefung wuerde der Rumpf in der Wurzel an 2 binden --
+# still falsch.
+mkdir -p "$TMP/u6"
+cat > "$TMP/u6/ga.lyx" <<'EOF'
+unit ga;
+pub fn hilfe(): int64 { return 1; }
+pub type Box<T> = class {
+  v: T;
+  fn Wert(): int64 { return hilfe(); }
+};
+EOF
+cat > "$TMP/u6/main.lyx" <<'EOF'
+import ga;
+type Punkt = struct { x: int64; y: int64; };
+fn hilfe(): int64 { return 2; }
+fn main(): int64 {
+  var b: Box<Punkt> := new Box<Punkt>();
+  PrintLn(StrFromInt(b.Wert()));
+  return 0;
+}
+EOF
+abgewiesen "(6) Gegenseite: Name der Vorlage, in der Wurzel schon belegt" main.lyx "#3160: ein Name der Vorlage" "$TMP/u6"
+
+# ── (7) Name aus einer Unit, die die Vorlage importiert, nicht die Wurzel ───
+mkdir -p "$TMP/u7"
+cat > "$TMP/u7/z.lyx" <<'EOF'
+unit z;
+pub fn tief(): int64 { return 40; }
+EOF
+cat > "$TMP/u7/aw.lyx" <<'EOF'
+unit aw;
+import z;
+pub type Box2<T> = class {
+  v: T;
+  fn Wert(): int64 { return tief(); }
+};
+EOF
+cat > "$TMP/u7/main.lyx" <<'EOF'
+import aw;
+type Punkt = struct { x: int64; y: int64; };
+fn main(): int64 {
+  var b: Box2<Punkt> := new Box2<Punkt>();
+  PrintLn(StrFromInt(b.Wert()));
+  return 0;
+}
+EOF
+pruefe "(7) Name aus einer Unit, die die Vorlage importiert" main.lyx "40|" "$TMP/u7"
+
 echo
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
