@@ -116,6 +116,7 @@ pub fn RegFree(r: int64): void {
   free(peek64(r + 40), p * 8);
   free(peek64(r + 48), p * p * 8);
   free(peek64(r + 56), n * 8);
+  if (peek64(r + 96) != 0) { free(peek64(r + 96), n * 8); }
   free(r, 128);
 }
 
@@ -162,40 +163,70 @@ pub fn RegFit(r: int64): bool {
   var p: int64 = _rgP(r);
   poke64(r + 88, 0);
   if (n <= p) { return false; }
+  var wp: int64 = peek64(r + 96);
+  if (wp == 0) { return _rgSolve(r, peek64(r + 24), peek64(r + 32)); }
+  // Gewichtete Schaetzung: Zeile i mit sqrt(w_i) skalieren, dann dieselbe QR-Rechnung
+  var xw: int64 = alloc(n * p * 8);
+  var yw: int64 = alloc(n * 8);
+  if (xw == 0 || yw == 0) { _rgFail("alloc fuer gewichtete Regression fehlgeschlagen"c); }
+  var xs: int64 = peek64(r + 24);
+  var ys: int64 = peek64(r + 32);
+  var i: int64 := 0;
+  while (i < n) {
+    var s: f64 = SqrtF64(peekf64(wp + i * 8));
+    pokef64(yw + i * 8, s * peekf64(ys + i * 8));
+    var j: int64 := 0;
+    while (j < p) { LinSet(xw, p, i, j, s * LinGet(xs, p, i, j)); j := j + 1; }
+    i := i + 1;
+  }
+  var ok: bool = _rgSolve(r, xw, yw);
+  free(xw, n * p * 8);
+  free(yw, n * 8);
+  return ok;
+}
+
+// Schaetzung auf den Daten xa, ya (bei Gewichten die skalierten). Residuen,
+// SSE und SST stehen auf den unskalierten Daten des Modells und tragen die Gewichte.
+fn _rgSolve(r: int64, xa: int64, ya: int64): bool {
+  var n: int64 = _rgN(r);
+  var p: int64 = _rgP(r);
   var xs: int64 = peek64(r + 24);
   var ys: int64 = peek64(r + 32);
   var bs: int64 = peek64(r + 40);
-  if (LinRank(xs, n, p) < p) {
+  var wp: int64 = peek64(r + 96);
+  if (LinRank(xa, n, p) < p) {
     PrintStr("RegFit: Multikollinearitaet, Rang kleiner p\n"c);
     return false;
   }
-  if (!LinLstSq(xs, n, p, ys, bs)) { return false; }
-  var sst: f64 = 0.0;
-  var sse: f64 = 0.0;
-  var ybar: f64 = 0.0;
+  if (!LinLstSq(xa, n, p, ya, bs)) { return false; }
+  var sw: f64 = 0.0;
+  var swy: f64 = 0.0;
   var i: int64 := 0;
   while (i < n) {
-    var yi: f64 = peekf64(ys + i * 8);
-    ybar := ybar + yi;
+    var wi: f64 = _rgW(wp, i);
+    sw := sw + wi;
+    swy := swy + wi * peekf64(ys + i * 8);
     i := i + 1;
   }
-  ybar := ybar / (n as f64);
+  var ybar: f64 = 0.0;
+  if (_rgK0(r) == 1) { ybar := swy / sw; }
+  var sst: f64 = 0.0;
+  var sse: f64 = 0.0;
   i := 0;
   while (i < n) {
     var fit: f64 = 0.0;
     var j: int64 := 0;
     while (j < p) {
-      var bj: f64 = peekf64(bs + j * 8);
-      fit := fit + LinGet(xs, p, i, j) * bj;
+      fit := fit + LinGet(xs, p, i, j) * peekf64(bs + j * 8);
       j := j + 1;
     }
     var yi: f64 = peekf64(ys + i * 8);
     var ei: f64 = yi - fit;
     pokef64(peek64(r + 56) + i * 8, ei);
-    sse := sse + ei * ei;
-    var dy: f64 = yi;
-    if (_rgK0(r) == 1) { dy := yi - ybar; }
-    sst := sst + dy * dy;
+    var wi: f64 = _rgW(wp, i);
+    sse := sse + wi * ei * ei;
+    var dy: f64 = yi - ybar;
+    sst := sst + wi * dy * dy;
     i := i + 1;
   }
   // Rundung laesst bei exakter Anpassung eine SSE von ~1e-30 statt 0: relativ pruefen
@@ -204,11 +235,11 @@ pub fn RegFit(r: int64): bool {
     return false;
   }
   var sigma2: f64 = sse / ((n - p) as f64);
-  // R aus der QR-Zerlegung von X; die oberen p Zeilen von R bilden R
+  // R aus der QR-Zerlegung der (ggf. skalierten) Matrix xa
   var q: int64 = alloc(n * n * 8);
   var rr: int64 = alloc(n * p * 8);
   if (q == 0 || rr == 0) { _rgFail("alloc fuer QR fehlgeschlagen"c); }
-  if (!LinQr(xs, n, p, q, rr)) {
+  if (!LinQr(xa, n, p, q, rr)) {
     free(q, n * n * 8);
     free(rr, n * p * 8);
     return false;
@@ -222,6 +253,37 @@ pub fn RegFit(r: int64): bool {
   pokef64(r + 80, sigma2);
   poke64(r + 88, 1);
   return true;
+}
+
+// Gewicht der Beobachtung i; ohne Gewichte 1.
+fn _rgW(wp: int64, i: int64): f64 {
+  if (wp == 0) { return 1.0; }
+  return peekf64(wp + i * 8);
+}
+
+// Gewichte (n Werte > 0) setzen; das Modell kopiert sie. Ohne Gewichte ist die
+// Schaetzung die gewoehnliche Kleinste-Quadrate-Regression.
+pub fn RegSetWeights(r: int64, w: int64): void {
+  var n: int64 = _rgN(r);
+  var i: int64 := 0;
+  while (i < n) {
+    if (peekf64(w + i * 8) <= 0.0) { _rgFail("RegSetWeights: Gewicht <= 0"c); }
+    i := i + 1;
+  }
+  var old: int64 = peek64(r + 96);
+  if (old != 0) { free(old, n * 8); }
+  var buf: int64 = alloc(n * 8);
+  if (buf == 0) { _rgFail("alloc fuer Gewichte fehlgeschlagen"c); }
+  i := 0;
+  while (i < n) { pokef64(buf + i * 8, peekf64(w + i * 8)); i := i + 1; }
+  poke64(r + 96, buf);
+  poke64(r + 88, 0);
+}
+
+// Gewichtete Kleinste-Quadrate-Schaetzung: Gewichte setzen, dann RegFit.
+pub fn RegWeighted(r: int64, w: int64): bool {
+  RegSetWeights(r, w);
+  return RegFit(r);
 }
 
 // Zeilensumme der Kovarianz: sigma^2 * sum_m Rinv[j][m]^2 = Var(beta_j).
@@ -344,7 +406,14 @@ pub fn RegLogLik(r: int64): f64 {
   _rgNeedFit(r);
   var n: f64 = _rgN(r) as f64;
   var pi: f64 = 3.141592653589793;
-  return 0.0 - n / 2.0 * (MxLog(2.0 * pi * _rgSse(r) / n) + 1.0);
+  var ll: f64 = 0.0 - n / 2.0 * (MxLog(2.0 * pi * _rgSse(r) / n) + 1.0);
+  var wp: int64 = peek64(r + 96);
+  if (wp != 0) {
+    // gewichtet: Dichte je Beobachtung mit Varianz sigma^2 / w_i
+    var i: int64 := 0;
+    while (i < _rgN(r)) { ll := ll + 0.5 * MxLog(peekf64(wp + i * 8)); i := i + 1; }
+  }
+  return ll;
 }
 
 // AIC und BIC zaehlen sigma als Parameter mit: p+1.
@@ -400,7 +469,8 @@ fn _rowPtr(r: int64, i: int64): int64 {
 pub fn RegLeverage(r: int64, i: int64): f64 {
   _rgNeedFit(r);
   if (i < 0 || i >= _rgN(r)) { _rgFail("Beobachtung ausserhalb des Bereichs"c); }
-  return _vNorm2(r, _rowPtr(r, i));
+  // Gewichtet: h_i = w_i x_i^T (X^T W X)^-1 x_i, R stammt aus der gewichteten QR
+  return _rgW(peek64(r + 96), i) * _vNorm2(r, _rowPtr(r, i));
 }
 
 // Standardisierte Residuen e_i / (sigma sqrt(1 - h_i)).
@@ -531,4 +601,375 @@ pub fn RegPredictPiHalf(r: int64, xp: int64, level: f64): f64 {
   var df: f64 = (_rgN(r) - _rgP(r)) as f64;
   var tq: f64 = ProbStudentTQuantile((1.0 + level) / 2.0, df);
   return tq * SqrtF64(_rgSigma2(r) * (1.0 + _vNorm2(r, xp)));
+}
+
+// ── Schrumpfung: Ridge, Lasso, Kreuzvalidierung ──────────────────────────────
+
+// Ridge-Schaetzer: minimiert ||y - Xb||^2 + lambda ||b_pen||^2, der Absolutterm
+// (Spalte 0 bei intercept) bleibt ungestraft. Ueber eine erweiterte QR-Rechnung
+// (Straf-Zeilen sqrt(lambda) e_k), ohne Normalengleichungen. lambda = 0 ist die
+// gewoehnliche Schaetzung und ruft exakt dieselbe Routine auf wie RegFit.
+// Ergebnis in out (p Werte). Gewichte werden hier nicht beruecksichtigt.
+pub fn RegRidge(r: int64, lambda: f64, out: int64): bool {
+  var n: int64 = _rgN(r);
+  var p: int64 = _rgP(r);
+  if (lambda < 0.0) { _rgFail("RegRidge: lambda < 0"c); }
+  var xs: int64 = peek64(r + 24);
+  var ys: int64 = peek64(r + 32);
+  if (lambda == 0.0) { return LinLstSq(xs, n, p, ys, out); }
+  var aug: int64 = alloc((n + p) * p * 8);
+  var yaug: int64 = alloc((n + p) * 8);
+  if (aug == 0 || yaug == 0) { _rgFail("alloc fuer Ridge fehlgeschlagen"c); }
+  LinZero(aug, n + p, p);
+  LinZero(yaug, n + p, 1);
+  var i: int64 := 0;
+  while (i < n) {
+    pokef64(yaug + i * 8, peekf64(ys + i * 8));
+    var j: int64 := 0;
+    while (j < p) { LinSet(aug, p, i, j, LinGet(xs, p, i, j)); j := j + 1; }
+    i := i + 1;
+  }
+  var k: int64 := 0;
+  var root: f64 = SqrtF64(lambda);
+  while (k < p) {
+    if (!(_rgK0(r) == 1 && k == 0)) { LinSet(aug, p, n + k, k, root); }
+    k := k + 1;
+  }
+  var ok: bool = LinLstSq(aug, n + p, p, yaug, out);
+  free(aug, (n + p) * p * 8);
+  free(yaug, (n + p) * 8);
+  return ok;
+}
+
+fn _softT(z: f64, lam: f64): f64 {
+  if (z > lam) { return z - lam; }
+  if (z < 0.0 - lam) { return z + lam; }
+  return 0.0;
+}
+
+// Lasso: minimiert (1/(2n)) ||y - Xb||^2 + lambda ||b_pen||_1 durch zyklische
+// Koordinatenabstiege. Mit Absolutterm wird vorher zentriert (dann ist der
+// Absolutterm ungestraft = mean(y) - mean(X) b). lambda = 0 nutzt RegRidge(0).
+// Bricht laut ab, wenn nach maxIter Durchlaeufen die Aenderung nicht unter 1e-12 faellt.
+pub fn RegLasso(r: int64, lambda: f64, maxIter: int64, out: int64): bool {
+  var n: int64 = _rgN(r);
+  var p: int64 = _rgP(r);
+  if (lambda < 0.0) { _rgFail("RegLasso: lambda < 0"c); }
+  if (lambda == 0.0) { return RegRidge(r, 0.0, out); }
+  var k0: int64 = _rgK0(r);
+  var q: int64 = p - k0;
+  var xs: int64 = peek64(r + 24);
+  var ys: int64 = peek64(r + 32);
+  var nf: f64 = n as f64;
+  var xm: int64 = alloc(q * 8 + 8);
+  var b: int64 = alloc(q * 8 + 8);
+  var cs: int64 = alloc(q * 8 + 8);
+  var e: int64 = alloc(n * 8);
+  if (xm == 0 || b == 0 || cs == 0 || e == 0) { _rgFail("alloc fuer Lasso fehlgeschlagen"c); }
+  var ybar: f64 = 0.0;
+  var i: int64 := 0;
+  while (i < n) { ybar := ybar + peekf64(ys + i * 8) / nf; i := i + 1; }
+  var j: int64 := 0;
+  while (j < q) {
+    var mj: f64 = 0.0;
+    if (k0 == 1) {
+      i := 0;
+      while (i < n) { mj := mj + LinGet(xs, p, i, j + k0) / nf; i := i + 1; }
+    }
+    pokef64(xm + j * 8, mj);
+    pokef64(b + j * 8, 0.0);
+    j := j + 1;
+  }
+  // zentrierte Residuen e = yc - Xc b, mit b = 0 anfangs e = yc
+  i := 0;
+  while (i < n) { pokef64(e + i * 8, peekf64(ys + i * 8) - ybar); i := i + 1; }
+  j := 0;
+  while (j < q) {
+    var sq: f64 = 0.0;
+    i := 0;
+    while (i < n) {
+      var xc: f64 = LinGet(xs, p, i, j + k0) - peekf64(xm + j * 8);
+      sq := sq + xc * xc / nf;
+      i := i + 1;
+    }
+    if (sq <= 0.0) { _rgFail("RegLasso: Spalte ohne Streuung"c); }
+    pokef64(cs + j * 8, sq);
+    j := j + 1;
+  }
+  var converged: bool = false;
+  var it: int64 := 0;
+  while (it < maxIter && !converged) {
+    var change: f64 = 0.0;
+    j := 0;
+    while (j < q) {
+      var bj: f64 = peekf64(b + j * 8);
+      var rho: f64 = 0.0;
+      i := 0;
+      while (i < n) {
+        var xc: f64 = LinGet(xs, p, i, j + k0) - peekf64(xm + j * 8);
+        rho := rho + xc * (peekf64(e + i * 8) + xc * bj) / nf;
+        i := i + 1;
+      }
+      var nb: f64 = _softT(rho, lambda) / peekf64(cs + j * 8);
+      var d: f64 = nb - bj;
+      if (d != 0.0) {
+        i := 0;
+        while (i < n) {
+          var xc: f64 = LinGet(xs, p, i, j + k0) - peekf64(xm + j * 8);
+          pokef64(e + i * 8, peekf64(e + i * 8) - xc * d);
+          i := i + 1;
+        }
+      }
+      if (AbsF64(d) > change) { change := AbsF64(d); }
+      pokef64(b + j * 8, nb);
+      j := j + 1;
+    }
+    if (change < 0.000000000001) { converged := true; }
+    it := it + 1;
+  }
+  if (!converged) { _rgFail("RegLasso: keine Konvergenz (maxIter erhoehen)"c); }
+  var slope: f64 = 0.0;
+  j := 0;
+  while (j < q) {
+    pokef64(out + (j + k0) * 8, peekf64(b + j * 8));
+    slope := slope + peekf64(xm + j * 8) * peekf64(b + j * 8);
+    j := j + 1;
+  }
+  if (k0 == 1) { pokef64(out, ybar - slope); }
+  free(xm, q * 8 + 8);
+  free(b, q * 8 + 8);
+  free(cs, q * 8 + 8);
+  free(e, n * 8);
+  return true;
+}
+
+// Lesen der Schaetzung eines Modells m fuer Ridge/OLS: lambda 0 ist RegFit.
+fn _betaFor(m: int64, lambda: f64, out: int64): bool {
+  if (lambda == 0.0) {
+    if (!RegFit(m)) { return false; }
+    var j: int64 := 0;
+    while (j < _rgP(m)) { pokef64(out + j * 8, RegCoef(m, j)); j := j + 1; }
+    return true;
+  }
+  return RegRidge(m, lambda, out);
+}
+
+// Fold-Zuordnung: kFolds == n heisst Leave-one-out (Beobachtung i gehoert zu Fold i).
+// Sonst Mischung mit ProbSeed(seed), danach Fold = Position mod kFolds.
+fn _cvFolds(n: int64, k: int64, seed: int64, fold: int64): void {
+  var perm: int64 = alloc(n * 8);
+  var i: int64 := 0;
+  while (i < n) { poke64(perm + i * 8, i); i := i + 1; }
+  if (k != n) {
+    ProbSeed(seed);
+    i := n - 1;
+    while (i > 0) {
+      var j: int64 = ProbRandInt(0, i);
+      var tmp: int64 = peek64(perm + i * 8);
+      poke64(perm + i * 8, peek64(perm + j * 8));
+      poke64(perm + j * 8, tmp);
+      i := i - 1;
+    }
+  }
+  i := 0;
+  while (i < n) {
+    poke64(fold + peek64(perm + i * 8) * 8, i % k);
+    i := i + 1;
+  }
+  free(perm, n * 8);
+}
+
+// Mittlerer quadratischer Vorhersagefehler der k-fachen Kreuzvalidierung (ungewichtet).
+fn _cvMse(r: int64, lambda: f64, k: int64, seed: int64): f64 {
+  var n: int64 = _rgN(r);
+  var p: int64 = _rgP(r);
+  if (k < 2 || k > n) { _rgFail("Kreuzvalidierung: kFolds ausserhalb 2..n"c); }
+  var fold: int64 = alloc(n * 8);
+  var beta: int64 = alloc(p * 8);
+  if (fold == 0 || beta == 0) { _rgFail("alloc fuer Kreuzvalidierung fehlgeschlagen"c); }
+  _cvFolds(n, k, seed, fold);
+  var sse: f64 = 0.0;
+  var f: int64 := 0;
+  while (f < k) {
+    var ntr: int64 = 0;
+    var i: int64 := 0;
+    while (i < n) { if (peek64(fold + i * 8) != f) { ntr := ntr + 1; } i := i + 1; }
+    var m: int64 = RegNew(ntr, p, _rgK0(r) == 1);
+    var t: int64 := 0;
+    i := 0;
+    while (i < n) {
+      if (peek64(fold + i * 8) != f) {
+        var j: int64 := 0;
+        while (j < p) { RegSetX(m, t, j, LinGet(peek64(r + 24), p, i, j)); j := j + 1; }
+        RegSetY(m, t, peekf64(peek64(r + 32) + i * 8));
+        t := t + 1;
+      }
+      i := i + 1;
+    }
+    if (!_betaFor(m, lambda, beta)) { _rgFail("Kreuzvalidierung: Anpassung im Fold fehlgeschlagen"c); }
+    i := 0;
+    while (i < n) {
+      if (peek64(fold + i * 8) == f) {
+        var pred: f64 = 0.0;
+        var j: int64 := 0;
+        while (j < p) { pred := pred + LinGet(peek64(r + 24), p, i, j) * peekf64(beta + j * 8); j := j + 1; }
+        var er: f64 = peekf64(peek64(r + 32) + i * 8) - pred;
+        sse := sse + er * er;
+      }
+      i := i + 1;
+    }
+    RegFree(m);
+    f := f + 1;
+  }
+  free(fold, n * 8);
+  free(beta, p * 8);
+  return sse / (n as f64);
+}
+
+// Kreuzvalidierung der gewoehnlichen Regression: Wurzel des mittleren Fehlerquadrats.
+pub fn RegCrossValidate(r: int64, kFolds: int64, seed: int64): f64 {
+  return SqrtF64(_cvMse(r, 0.0, kFolds, seed));
+}
+
+// Ridge-Lambda aus einem Gitter (lambdas, nl Werte) mit kleinstem CV-Fehler.
+pub fn RegRidgeCvLambda(r: int64, lambdas: int64, nl: int64, kFolds: int64, seed: int64): f64 {
+  if (nl < 1) { _rgFail("RegRidgeCvLambda: leeres Gitter"c); }
+  var best: f64 = peekf64(lambdas);
+  var bestE: f64 = _cvMse(r, best, kFolds, seed);
+  var g: int64 := 1;
+  while (g < nl) {
+    var lam: f64 = peekf64(lambdas + g * 8);
+    var e: f64 = _cvMse(r, lam, kFolds, seed);
+    if (e < bestE) { bestE := e; best := lam; }
+    g := g + 1;
+  }
+  return best;
+}
+
+// ── Polynom, Huber, Modellpruefung ───────────────────────────────────────────
+
+// Polynomregression y ~ 1 + x + ... + x^degree; liefert das gefittete Modell (Handle).
+// Scheitert laut, wenn die Anpassung nicht gelingt (z. B. zu hoher Grad).
+pub fn RegPolynomial(x: int64, y: int64, n: int64, degree: int64): int64 {
+  if (degree < 1) { _rgFail("RegPolynomial: degree < 1"c); }
+  var m: int64 = RegNew(n, degree + 1, true);
+  if (m == 0) { _rgFail("RegPolynomial: Modell nicht anlegbar"c); }
+  var i: int64 := 0;
+  while (i < n) {
+    var v: f64 = 1.0;
+    var j: int64 := 0;
+    while (j <= degree) {
+      RegSetX(m, i, j, v);
+      v := v * peekf64(x + i * 8);
+      j := j + 1;
+    }
+    RegSetY(m, i, peekf64(y + i * 8));
+    i := i + 1;
+  }
+  if (!RegFit(m)) { _rgFail("RegPolynomial: Anpassung fehlgeschlagen"c); }
+  return m;
+}
+
+// Huber-M-Schaetzung per IRLS (gewichtete Kleinste Quadrate). Gewichte
+// w_i = min(1, c s / |e_i|) mit Skala s = median(|e|)/0.6745. Konvergiert, wenn
+// sich beta um weniger als 1e-10 aendert; sonst false. Danach traegt r die
+// Gewichte des letzten Schritts. Standardfehler gelten unter der WLS-Annahme,
+// nicht als Sandwich-Schaetzer.
+pub fn RegRobustHuber(r: int64, c: f64, maxIter: int64): bool {
+  var n: int64 = _rgN(r);
+  var p: int64 = _rgP(r);
+  if (c <= 0.0) { _rgFail("RegRobustHuber: c <= 0"c); }
+  var w: int64 = alloc(n * 8);
+  var prev: int64 = alloc(p * 8);
+  var ab: int64 = alloc(n * 8);
+  if (w == 0 || prev == 0 || ab == 0) { _rgFail("alloc fuer Huber fehlgeschlagen"c); }
+  var i: int64 := 0;
+  while (i < n) { pokef64(w + i * 8, 1.0); i := i + 1; }
+  var converged: bool = false;
+  var it: int64 := 0;
+  while (it < maxIter && !converged) {
+    RegSetWeights(r, w);
+    var j: int64 := 0;
+    while (j < p) { pokef64(prev + j * 8, peekf64(peek64(r + 40) + j * 8)); j := j + 1; }
+    if (!RegFit(r)) { _rgFail("RegRobustHuber: Anpassung fehlgeschlagen"c); }
+    i := 0;
+    while (i < n) { pokef64(ab + i * 8, AbsF64(RegResidual(r, i))); i := i + 1; }
+    var s: f64 = ProbMedian(ab, n) / 0.6745;
+    if (s <= 0.0) { _rgFail("RegRobustHuber: Skala null"c); }
+    var change: f64 = 0.0;
+    j := 0;
+    while (j < p) {
+      var dj: f64 = AbsF64(peekf64(peek64(r + 40) + j * 8) - peekf64(prev + j * 8));
+      if (dj > change) { change := dj; }
+      j := j + 1;
+    }
+    i := 0;
+    while (i < n) {
+      var u: f64 = peekf64(ab + i * 8) / s;
+      var wi: f64 = 1.0;
+      if (u > c) { wi := c / u; }
+      pokef64(w + i * 8, wi);
+      i := i + 1;
+    }
+    if (change < 0.0000000001 && it > 0) { converged := true; }
+    it := it + 1;
+  }
+  free(w, n * 8);
+  free(prev, p * 8);
+  free(ab, n * 8);
+  return converged;
+}
+
+// Breusch-Pagan (Koenker-Variante) auf Heteroskedastizitaet: Hilfsregression der
+// quadrierten Residuen auf die Modellmatrix, LM = n R^2, df = Zahl der Pradiktoren.
+// Rueckgabe LM; der p-Wert (Chi-Quadrat) geht nach outP, wenn outP != 0.
+pub fn RegBreuschPagan(r: int64, outP: int64): f64 {
+  _rgNeedFit(r);
+  var n: int64 = _rgN(r);
+  var p: int64 = _rgP(r);
+  var aux: int64 = RegNew(n, p, _rgK0(r) == 1);
+  var i: int64 := 0;
+  while (i < n) {
+    var j: int64 := 0;
+    while (j < p) { RegSetX(aux, i, j, LinGet(peek64(r + 24), p, i, j)); j := j + 1; }
+    var e: f64 = RegResidual(r, i);
+    RegSetY(aux, i, e * e);
+    i := i + 1;
+  }
+  if (!RegFit(aux)) { _rgFail("Breusch-Pagan: Hilfsregression fehlgeschlagen"c); }
+  var lm: f64 = (n as f64) * RegR2(aux);
+  var df: f64 = (p - _rgK0(r)) as f64;
+  if (df < 1.0) { _rgFail("Breusch-Pagan: keine Pradiktoren"c); }
+  if (outP != 0) { pokef64(outP, ProbChiSqPUpper(lm, df)); }
+  RegFree(aux);
+  return lm;
+}
+
+// Ramsey-RESET: Modell um fitted^2 und fitted^3 erweitern, F-Test auf die
+// zusaetzlichen zwei Terme. Rueckgabe F, p-Wert nach outP (wenn != 0).
+// Scheitert laut, wenn die Freiheitsgrade fehlen (n - p - 2 < 1).
+pub fn RegResetTest(r: int64, outP: int64): f64 {
+  _rgNeedFit(r);
+  var n: int64 = _rgN(r);
+  var p: int64 = _rgP(r);
+  var d2: int64 = n - p - 2;
+  if (d2 < 1) { _rgFail("RESET: zu wenige Freiheitsgrade"c); }
+  var aux: int64 = RegNew(n, p + 2, _rgK0(r) == 1);
+  var i: int64 := 0;
+  while (i < n) {
+    var j: int64 := 0;
+    while (j < p) { RegSetX(aux, i, j, LinGet(peek64(r + 24), p, i, j)); j := j + 1; }
+    var fh: f64 = RegFitted(r, i);
+    RegSetX(aux, i, p, fh * fh);
+    RegSetX(aux, i, p + 1, fh * fh * fh);
+    RegSetY(aux, i, peekf64(peek64(r + 32) + i * 8));
+    i := i + 1;
+  }
+  if (!RegFit(aux)) { _rgFail("RESET: Hilfsregression fehlgeschlagen"c); }
+  var sseR: f64 = _rgSse(r);
+  var sseU: f64 = _rgSse(aux);
+  var f: f64 = ((sseR - sseU) / 2.0) / (sseU / (d2 as f64));
+  if (outP != 0) { pokef64(outP, 1.0 - ProbFCdf(f, 2.0, d2 as f64)); }
+  RegFree(aux);
+  return f;
 }
