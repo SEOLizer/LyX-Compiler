@@ -659,6 +659,9 @@ arbeiten auf 16-Byte-Bloecken im Speicher, weil Lyx keinen 128-Bit-Werttyp hat.
 | 797 | FPCR schreiben | `fpcr_set(w)` | wie 796 (`MSR FPCR, x0`); kein Rueckgabewert | #2876 |
 | 798 | FPSR lesen (Sticky-Statusbits) | `fpsr_get()` | wie 796 (`MRS x0, FPSR`) | #2876 |
 | 799 | FPSR schreiben | `fpsr_set(w)` | wie 796 (`MSR FPSR, x0`) | #2876 |
+| 800 | Punktprodukt int8*int8 (SDOT) auf einen Akkumulator aus 4 x int32 | `dot_s8(acc, a, b)` | arm64 (`SDOT v0.4s`, Gate `+dotprod`); x86-64 laut abbrechend (kein VNNI-Gegenstueck gemessen, #2864); riscv/arm-cm/xtensa/lyxos laut IRO_PANIC | #2878 |
+| 801 | Punktprodukt uint8*uint8 (UDOT) | `dot_u8(acc, a, b)` | wie 800 (`UDOT`, Gate `+dotprod`) | #2878 |
+| 802 | Punktprodukt uint8*int8 (USDOT, I8MM) | `dot_us8(acc, a, b)` | wie 800 (`USDOT`, Gate `+i8mm`) | #2878 |
 
 **Vier und nicht acht.** AESENC hat auf dieser Familie Latenz vier bei Durchsatz
 eins; vier unabhaengige Bloecke fuellen die Pipeline. Acht brauchen vier weitere
