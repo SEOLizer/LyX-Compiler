@@ -24,9 +24,27 @@ PASS=0; FAIL=0
 ok() { echo "PASS $1"; PASS=$((PASS+1)); }
 no() { echo "FAIL $1: $2"; FAIL=$((FAIL+1)); }
 
-# Ein Fall: Name, Quelltext, erwarteter Rueckgabewert (= Exit-Code).
+# Wirt fuer wasm32: ruft main, Rueckgabewert -> Prozessstatus (wie #3159).
+cat > "$TMP/wirt.mjs" <<'WIRT'
+import fs from 'fs';
+const [file, fn] = process.argv.slice(2);
+const bytes = fs.readFileSync(file);
+const inst = new WebAssembly.Instance(new WebAssembly.Module(bytes), {
+  env: { write: () => 0, random: (p, n) => { globalThis.crypto.getRandomValues(new Uint8Array(inst.exports.memory.buffer, p, n)); return n; }, exit: (c) => { process.exit(Number(c) & 0xFF); } },
+});
+const r = inst.exports[fn]();
+process.exit(Number(BigInt(r) & 0xFFn));
+WIRT
+NODE="$(command -v node || command -v nodejs)"
+QARM="$(command -v qemu-system-arm || true)"
+HUELLE="$ROOT/tests/lib/xtensa_huelle.py"
+
+# Ein Fall: Name, Quelltext, erwarteter Rueckgabewert (= Exit-Code), optional
+# ESP32=laut: auf esp32 muss die Uebersetzung laut mit #3159 abbrechen. Das ist
+# der Fall, wenn ein Typfilter ohne Auffangklausel einen unbehandelten Wurf bis
+# main erlaubt -- xtensa hat dafuer keinen gepruegten Trap (#3159).
 fall() {
-  local name="$1" src="$2" erwartet="$3"
+  local name="$1" src="$2" erwartet="$3" esp="${4:-}"
   printf '%s\n' "$src" > "$TMP/c.lyx"
   rm -f "$TMP/c_x86"
   if ! "$LYXC" --std-path="$ROOT" "$TMP/c.lyx" -o "$TMP/c_x86" >/dev/null 2>&1; then
@@ -46,6 +64,64 @@ fall() {
     if [ "$rc" = "$erwartet" ]; then ok "$name [$tgt] rc=$rc"
     else no "$name [$tgt]" "rc=$rc erwartet $erwartet"; fi
   done
+
+  # wasm32 (node): Rueckgabewert von main -> Prozessstatus.
+  if [ -z "$NODE" ]; then echo "SKIP $name [wasm32]: node fehlt"
+  else
+    rm -f "$TMP/c_wasm32"
+    "$LYXC" --std-path="$ROOT" --target=wasm32 "$TMP/c.lyx" -o "$TMP/c_wasm32" >/dev/null 2>&1
+    if [ ! -f "$TMP/c_wasm32" ]; then no "$name [wasm32]" "uebersetzt nicht"
+    else (ulimit -v unlimited 2>/dev/null; "$NODE" "$TMP/wirt.mjs" "$TMP/c_wasm32" main >/dev/null 2>&1); rc=$?
+      if [ "$rc" = "$erwartet" ]; then ok "$name [wasm32] rc=$rc"; else no "$name [wasm32]" "rc=$rc erwartet $erwartet"; fi
+    fi
+  fi
+
+  # arm-cm4 (qemu-system-arm): der Fall als Lauf() gerufen, main gibt PrintInt aus.
+  # Ein unbehandelter Wurf (erwartet 1) bricht vor der Ausgabe ab: leere Ausgabe.
+  if [ -z "$QARM" ]; then echo "SKIP $name [arm-cm4]: qemu-system-arm fehlt"
+  else
+    { sed 's/^fn main()/fn Lauf()/' "$TMP/c.lyx"
+      printf '%s\n' 'fn main(): int64 { PrintInt(Lauf()); PrintLn(""c); return 0; }'; } > "$TMP/cm.lyx"
+    rm -f "$TMP/c_cm.elf"
+    "$LYXC" --std-path="$ROOT" --target=arm-cm4 "$TMP/cm.lyx" -o "$TMP/c_cm.elf" >/dev/null 2>&1
+    if [ ! -f "$TMP/c_cm.elf" ]; then no "$name [arm-cm4]" "uebersetzt nicht"
+    else
+      got="$(timeout 8 "$QARM" -M olimex-stm32-h405 -nographic -semihosting -kernel "$TMP/c_cm.elf" </dev/null 2>&1 | tr -d '\r' | grep -vE 'terminating on signal|^qemu-system-arm:|^qemu:' | head -1)"
+      if [ "$erwartet" = 1 ]; then
+        if [ -z "$got" ]; then ok "$name [arm-cm4] bricht ab (keine Ausgabe)"; else no "$name [arm-cm4]" "Ausgabe '$got' trotz Abbruch"; fi
+      elif [ "$got" = "$erwartet" ]; then ok "$name [arm-cm4] Ausgabe=$got"
+      else no "$name [arm-cm4]" "Ausgabe '$got' erwartet '$erwartet'"; fi
+    fi
+  fi
+
+  # lyxos (lbf_run, wie exception_unwind): der Exit-Code des Abbilds.
+  rm -f "$TMP/c_lyxos"
+  if "$LYXC" --std-path="$ROOT" --target=lyxos "$TMP/c.lyx" -o "$TMP/c_lyxos" >/dev/null 2>&1; then
+    printf 'import src.tools.lbf.loader;\nfn main(): int64 { lbf_run("%s/c_lyxos"c); return 111; }' "$TMP" > "$TMP/lr.lyx"
+    "$LYXC" --std-path="$ROOT" "$TMP/lr.lyx" -o "$TMP/lr" >/dev/null 2>&1
+    timeout 20 "$TMP/lr" >/dev/null 2>&1; rc=$?
+    if [ "$rc" = "$erwartet" ]; then ok "$name [lyxos] rc=$rc"; else no "$name [lyxos]" "rc=$rc erwartet $erwartet"; fi
+  else no "$name [lyxos]" "uebersetzt nicht"; fi
+
+  # esp32: unbehandelter Wurf wird laut abgewiesen (#3159); sonst Rueckgabewert
+  # ueber die Xtensa-Huelle und qemu-xtensa.
+  rm -f "$TMP/c_esp32.bin"
+  if [ "$esp" = laut ]; then
+    msg="$("$LYXC" --std-path="$ROOT" --target=esp32 "$TMP/c.lyx" -o "$TMP/c_esp32.bin" 2>&1)"
+    if [ -f "$TMP/c_esp32.bin" ]; then no "$name [esp32]" "uebersetzt, obwohl ein Wurf unbehandelt bleiben kann"
+    elif echo "$msg" | grep -q "#3159"; then ok "$name [esp32] laut abgewiesen (#3159)"
+    else no "$name [esp32]" "ohne Meldung #3159: $(echo "$msg" | tail -1)"; fi
+  elif [ -z "$QEMU_XTENSA" ]; then echo "SKIP $name [esp32]: qemu-xtensa fehlt"
+  else
+    rm -f "$TMP/c_esp32.bin"
+    "$LYXC" --std-path="$ROOT" --target=esp32 "$TMP/c.lyx" -o "$TMP/c_esp32.bin" >/dev/null 2>&1
+    if [ ! -f "$TMP/c_esp32.bin" ]; then no "$name [esp32]" "uebersetzt nicht"
+    elif ! python3 "$HUELLE" "$TMP/c_esp32.bin" "$TMP/c_esp32.run" >/dev/null 2>&1; then no "$name [esp32]" "Huelle scheitert"
+    else
+      (cd "$TMP" && timeout 60 "$QEMU_XTENSA" "$TMP/c_esp32.run" >/dev/null 2>&1); rc=$?
+      if [ "$rc" = "$erwartet" ]; then ok "$name [esp32] rc=$rc"; else no "$name [esp32]" "rc=$rc erwartet $erwartet"; fi
+    fi
+  fi
 }
 
 # Eine Ablehnung: der Compiler meldet Meldungsteil und erzeugt kein Programm.
@@ -64,13 +140,13 @@ fall "int64-Wurf nimmt die int64-Klausel (vor ihr eine pchar-Klausel)" 'fn main(
   var r: int64 := 0;
   try { throw 1; } catch (a: pchar) { r := 10; } catch (b: int64) { r := 20; }
   return r;
-}' 20
+}' 20 laut
 
 fall "pchar-Wurf nimmt die pchar-Klausel (vor ihr eine int64-Klausel)" 'fn main(): int64 {
   var r: int64 := 0;
   try { throw "x"c; } catch (a: int64) { r := 20; } catch (b: pchar) { r := 10; }
   return r;
-}' 10
+}' 10 laut
 
 # 2) Wegtest: jede Klausel zaehlt ihren eigenen Lauf. Nur die passende zaehlt.
 fall "nur die passende Klausel laeuft (Zaehler je Klausel)" 'fn main(): int64 {
@@ -92,7 +168,7 @@ fn main(): int64 {
   var r: int64 := 0;
   try { var x: int64 := F(); r := 1; } catch (a: pchar) { r := 10; } catch (b: int64) { r := 20; }
   return r;
-}' 20
+}' 20 laut
 
 # 5) Nicht passend: finally laeuft, dann wird der Wurf an den aeusseren
 #    Handler weitergereicht. Das finally schreibt in eine Zaehlervariable,
@@ -109,7 +185,7 @@ fall "nicht passend: finally laeuft, Wurf geht an den aeusseren catch" 'fn main(
 fall "nicht passend in main ist unbehandelt (rc 1)" 'fn main(): int64 {
   try { throw 3; } catch (a: pchar) { return 9; }
   return 0;
-}' 1
+}' 1 laut
 
 # 7) Gegenprobe: die Form des Bestands (eine Klausel int64, eine Klausel ohne
 #    Typ) bleibt unveraendert -- sie faengt alles, ohne Typfilter.
