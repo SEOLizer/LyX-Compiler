@@ -143,6 +143,32 @@ run "intts_vorzeichen"   'fn main(): int64 { var s: pchar := IntToStr(0 - 12); r
 run "intts_intmin_ziffer" 'fn main(): int64 { var m: int64 := 0 - 2147483647; m := m - 1; return StrCharAt(IntToStr(m), 10) - 48 + 34; }' 42
 run "intts_viele_aufrufe_laut" 'fn main(): int64 { var i: int64 := 0; while i < 400 { var s: pchar := IntToStr(i); i := i + 1; } return 42; }' 132
 
+# Ein Zeiger aus `@x` bleibt ueber einen Aufruf gueltig: der Stapelrahmen des
+# Aufrufers steht waehrend des Aufrufs, der Unterprogramm-Schreibzugriff trifft
+# den Slot des Locals.
+run "adresse_an_unterprogramm" 'fn setz(p: int64): int64 { poke8(p, 42); return 0; } fn main(): int64 { var x: int64 := 0; setz(@x); return x; }' 42
+
+# Gegenprobe der Meldung: eine ID, die auf esp32 noch fehlt, nennt Nummer und
+# Issue #3157 -- und nicht das geschlossene #1281 aus der Zeit vor #3157.
+printf '%s' 'fn main(): int64 { EPrintStrLn("x"c); return 0; }' > "$TMP/luecke.lyx"
+(cd "$ROOT" && timeout 200 "$LYXC" --std-path="$ROOT" "$TMP/luecke.lyx" --target=esp32 -o "$TMP/luecke.elf" >"$TMP/luecke.log" 2>&1)
+if grep -q "Builtin-ID 13" "$TMP/luecke.log" && grep -q "#3157" "$TMP/luecke.log" && ! grep -q "#1281" "$TMP/luecke.log"; then
+  echo "PASS luecke_meldet_3157"; PASS=$((PASS+1))
+else
+  echo "FAIL luecke_meldet_3157: $(head -1 "$TMP/luecke.log")"; FAIL=$((FAIL+1))
+fi
+
+# Bitgleichheit: ein Programm OHNE IntToStr und ohne @-Adresse ergibt dasselbe
+# esp32-Abbild wie vor #3157 (sha256 vom Seed-Compiler gemessen). Die neuen
+# Helfer und der Bump-Block kommen nur dazu, wenn das Modul sie braucht.
+printf '%s' 'fn main(): int64 { var a: int64 := 20; var b: int64 := 22; return a + b; }' > "$TMP/ohne.lyx"
+if (cd "$ROOT" && timeout 200 "$LYXC" --std-path="$ROOT" "$TMP/ohne.lyx" --target=esp32 -o "$TMP/ohne.elf" >/dev/null 2>&1) \
+   && [ "$(sha256sum "$TMP/ohne.elf" | cut -c1-64)" = "daf2de0e58ee53075e8f19220312ade026b354aa5dbae8d8d5a2f5be55c86997" ]; then
+  echo "PASS abbild_ohne_intts_unveraendert"; PASS=$((PASS+1))
+else
+  echo "FAIL abbild_ohne_intts_unveraendert: Abbild weicht vom Seed-Stand ab"; FAIL=$((FAIL+1))
+fi
+
 # Laut statt still: `@g` auf ein Global, dessen Anfangswert nicht in ein Wort
 # passt (Merker, #2239), wird abgewiesen — ein Schreibzugriff ueber den Zeiger
 # setzte den Merker nicht, das Programm braeche spaeter falsch mit ILL ab.
