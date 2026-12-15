@@ -1,0 +1,667 @@
+// std.mcint: Monte-Carlo- und Quasi-Monte-Carlo-Integration ueber Quader,
+// Kugel und Simplex. Der Integrand bekommt den Punkt als Feld (f64 je Achse),
+// die Dimension und einen Kontextzeiger; Lyx hat keine Closures.
+//
+// Zufall kommt ausschliesslich aus std.prob (ein globaler Zustand, ProbSeed setzt
+// ihn). Jede Schaetzung setzt das Korn selbst, gleiches Korn gibt gleiches Ergebnis.
+//
+// Fehlerangaben sind Standardfehler aus der Stichprobenvarianz. Quasi-Zufallsfolgen
+// haben keine Stichprobenvarianz; ihr Fehler wird nur ueber randomisierte
+// Wiederholungen (QmcScramble) geschaetzt.
+
+unit std.mcint;
+
+import std.prob;
+import std.prime;
+import std.math;
+import std.alloc;
+
+// ── Gemeinsame Helfer ────────────────────────────────────────────────────────
+
+fn _mcVolume(lo: int64, hi: int64, d: int64): f64 {
+  var v: f64 := 1.0;
+  var j: int64 := 0;
+  while (j < d) {
+    v := v * (peekf64(hi + j * 8) - peekf64(lo + j * 8));
+    j := j + 1;
+  }
+  return v;
+}
+
+// Gleichverteilter Punkt im Quader
+fn _mcDraw(pts: int64, lo: int64, hi: int64, d: int64): void {
+  var j: int64 := 0;
+  while (j < d) {
+    var a: f64 := peekf64(lo + j * 8);
+    var b: f64 := peekf64(hi + j * 8);
+    pokef64(pts + j * 8, a + ProbRandUniform() * (b - a));
+    j := j + 1;
+  }
+}
+
+fn _mcCheckBox(lo: int64, hi: int64, d: int64): void {
+  if (d < 1) { panic("std.mcint: Dimension d < 1"); }
+  var j: int64 := 0;
+  while (j < d) {
+    if (peekf64(hi + j * 8) <= peekf64(lo + j * 8)) { panic("std.mcint: leerer Quader (hi <= lo)"); }
+    j := j + 1;
+  }
+}
+
+fn _mcStoreErr(outErr: int64, e: f64): void {
+  if (outErr != 0) { pokef64(outErr, e); }
+}
+
+// ── Einfache Monte-Carlo-Schaetzung ──────────────────────────────────────────
+
+pub fn McPlain(f: fn(int64, int64, int64): f64, lo: int64, hi: int64, d: int64,
+               n: int64, seed: int64, ctx: int64, outErr: int64): f64 {
+  _mcCheckBox(lo, hi, d);
+  if (n < 2) { panic("McPlain: n < 2"); }
+  ProbSeed(seed);
+  var pts: int64 := alloc(d * 8);
+  if (pts == 0) { return 0.0; }
+  var mean: f64 := 0.0;
+  var m2: f64 := 0.0;
+  var i: int64 := 0;
+  while (i < n) {
+    _mcDraw(pts, lo, hi, d);
+    var v: f64 := f(pts, d, ctx);
+    var k: f64 := (i + 1) as f64;
+    var delta: f64 := v - mean;
+    mean := mean + delta / k;
+    m2 := m2 + delta * (v - mean);
+    i := i + 1;
+  }
+  free(pts, d * 8);
+  var vol: f64 := _mcVolume(lo, hi, d);
+  var varS: f64 := m2 / ((n - 1) as f64);
+  _mcStoreErr(outErr, vol * SqrtF64(varS / (n as f64)));
+  return vol * mean;
+}
+
+// ── Geschichtete Stichprobe: cellsPerAxis^d Zellen, je nPerCell Punkte ───────
+
+pub fn McStratified(f: fn(int64, int64, int64): f64, lo: int64, hi: int64, d: int64,
+                    nPerCell: int64, cellsPerAxis: int64, seed: int64, ctx: int64,
+                    outErr: int64): f64 {
+  _mcCheckBox(lo, hi, d);
+  if (nPerCell < 2) { panic("McStratified: nPerCell < 2"); }
+  if (cellsPerAxis < 1) { panic("McStratified: cellsPerAxis < 1"); }
+  ProbSeed(seed);
+  var nc: int64 := 1;
+  var j: int64 := 0;
+  while (j < d) { nc := nc * cellsPerAxis; j := j + 1; }
+  var pts: int64 := alloc(d * 8);
+  var clo: int64 := alloc(d * 8);
+  var chi: int64 := alloc(d * 8);
+  if (pts == 0) { return 0.0; }
+  if (clo == 0) { return 0.0; }
+  if (chi == 0) { return 0.0; }
+
+  var sumMean: f64 := 0.0;
+  var sumVar: f64 := 0.0;
+  var c: int64 := 0;
+  while (c < nc) {
+    // Zellindex c in Ziffern zur Basis cellsPerAxis zerlegen
+    var rest: int64 := c;
+    j := 0;
+    while (j < d) {
+      var q: int64 := rest % cellsPerAxis;
+      rest := rest / cellsPerAxis;
+      var a: f64 := peekf64(lo + j * 8);
+      var w: f64 := (peekf64(hi + j * 8) - a) / (cellsPerAxis as f64);
+      pokef64(clo + j * 8, a + (q as f64) * w);
+      pokef64(chi + j * 8, a + ((q + 1) as f64) * w);
+      j := j + 1;
+    }
+    var mean: f64 := 0.0;
+    var m2: f64 := 0.0;
+    var i: int64 := 0;
+    while (i < nPerCell) {
+      _mcDraw(pts, clo, chi, d);
+      var v: f64 := f(pts, d, ctx);
+      var k: f64 := (i + 1) as f64;
+      var delta: f64 := v - mean;
+      mean := mean + delta / k;
+      m2 := m2 + delta * (v - mean);
+      i := i + 1;
+    }
+    sumMean := sumMean + mean;
+    sumVar := sumVar + (m2 / ((nPerCell - 1) as f64)) / (nPerCell as f64);
+    c := c + 1;
+  }
+  free(pts, d * 8); free(clo, d * 8); free(chi, d * 8);
+  var vol: f64 := _mcVolume(lo, hi, d);
+  var ncf: f64 := nc as f64;
+  // Zellen sind gleich gross: Mittel der Zellmittel mal Volumen
+  _mcStoreErr(outErr, vol * SqrtF64(sumVar) / ncf);
+  return vol * sumMean / ncf;
+}
+
+// ── Wichtungssampling mit Dichte g ───────────────────────────────────────────
+// gSample zieht einen Punkt aus g in pts. g(pts) ist die Dichte an diesem Punkt.
+// Liegt ein Punkt ausserhalb des Quaders oder ist g dort nicht positiv, bricht
+// die Funktion mit panic ab: ein Gewicht f/g mit g <= 0 ist keine Schaetzung.
+
+pub fn McImportance(f: fn(int64, int64, int64): f64, g: fn(int64, int64, int64): f64,
+                    gSample: fn(int64, int64, int64): void, lo: int64, hi: int64,
+                    d: int64, n: int64, seed: int64, ctx: int64, outErr: int64): f64 {
+  _mcCheckBox(lo, hi, d);
+  if (n < 2) { panic("McImportance: n < 2"); }
+  ProbSeed(seed);
+  var pts: int64 := alloc(d * 8);
+  if (pts == 0) { return 0.0; }
+  var mean: f64 := 0.0;
+  var m2: f64 := 0.0;
+  var i: int64 := 0;
+  while (i < n) {
+    gSample(pts, d, ctx);
+    var j: int64 := 0;
+    while (j < d) {
+      var x: f64 := peekf64(pts + j * 8);
+      if (x < peekf64(lo + j * 8) || x > peekf64(hi + j * 8)) { panic("McImportance: Stichprobe ausserhalb des Quaders"); }
+      j := j + 1;
+    }
+    var gv: f64 := g(pts, d, ctx);
+    if (gv <= 0.0) { panic("McImportance: Dichte g ist an einem gezogenen Punkt nicht positiv"); }
+    var v: f64 := f(pts, d, ctx) / gv;
+    var k: f64 := (i + 1) as f64;
+    var delta: f64 := v - mean;
+    mean := mean + delta / k;
+    m2 := m2 + delta * (v - mean);
+    i := i + 1;
+  }
+  free(pts, d * 8);
+  _mcStoreErr(outErr, SqrtF64(m2 / ((n - 1) as f64) / (n as f64)));
+  return mean;
+}
+
+// ── Antithetische Paare: Punkt u und sein Spiegel lo + hi - u ─────────────────
+
+pub fn McAntithetic(f: fn(int64, int64, int64): f64, lo: int64, hi: int64, d: int64,
+                    n: int64, seed: int64, ctx: int64, outErr: int64): f64 {
+  _mcCheckBox(lo, hi, d);
+  if (n < 2) { panic("McAntithetic: n < 2"); }
+  ProbSeed(seed);
+  var p1: int64 := alloc(d * 8);
+  var p2: int64 := alloc(d * 8);
+  if (p1 == 0) { return 0.0; }
+  if (p2 == 0) { return 0.0; }
+  var mean: f64 := 0.0;
+  var m2: f64 := 0.0;
+  var i: int64 := 0;
+  while (i < n) {
+    var j: int64 := 0;
+    while (j < d) {
+      var a: f64 := peekf64(lo + j * 8);
+      var w: f64 := peekf64(hi + j * 8) - a;
+      var u: f64 := ProbRandUniform();
+      pokef64(p1 + j * 8, a + u * w);
+      pokef64(p2 + j * 8, a + (1.0 - u) * w);
+      j := j + 1;
+    }
+    var v: f64 := (f(p1, d, ctx) + f(p2, d, ctx)) / 2.0;
+    var k: f64 := (i + 1) as f64;
+    var delta: f64 := v - mean;
+    mean := mean + delta / k;
+    m2 := m2 + delta * (v - mean);
+    i := i + 1;
+  }
+  free(p1, d * 8); free(p2, d * 8);
+  var vol: f64 := _mcVolume(lo, hi, d);
+  _mcStoreErr(outErr, vol * SqrtF64(m2 / ((n - 1) as f64) / (n as f64)));
+  return vol * mean;
+}
+
+// ── Kontrollvariable: h mit bekanntem Integral hExact ────────────────────────
+// beta = cov(f, h) / var(h) aus derselben Stichprobe; Schaetzer mean(f - beta (h - hExact)).
+
+pub fn McControlVariate(f: fn(int64, int64, int64): f64, h: fn(int64, int64, int64): f64,
+                        hExact: f64, lo: int64, hi: int64, d: int64, n: int64,
+                        seed: int64, ctx: int64, outErr: int64): f64 {
+  _mcCheckBox(lo, hi, d);
+  if (n < 2) { panic("McControlVariate: n < 2"); }
+  ProbSeed(seed);
+  var pts: int64 := alloc(d * 8);
+  var fv: int64 := alloc(n * 8);
+  var hv: int64 := alloc(n * 8);
+  if (pts == 0) { return 0.0; }
+  if (fv == 0) { return 0.0; }
+  if (hv == 0) { return 0.0; }
+  var i: int64 := 0;
+  while (i < n) {
+    _mcDraw(pts, lo, hi, d);
+    pokef64(fv + i * 8, f(pts, d, ctx));
+    pokef64(hv + i * 8, h(pts, d, ctx));
+    i := i + 1;
+  }
+  var mf: f64 := 0.0;
+  var mh: f64 := 0.0;
+  i := 0;
+  while (i < n) { mf := mf + peekf64(fv + i * 8); mh := mh + peekf64(hv + i * 8); i := i + 1; }
+  mf := mf / (n as f64);
+  mh := mh / (n as f64);
+  var cov: f64 := 0.0;
+  var vh: f64 := 0.0;
+  i := 0;
+  while (i < n) {
+    var df: f64 := peekf64(fv + i * 8) - mf;
+    var dh: f64 := peekf64(hv + i * 8) - mh;
+    cov := cov + df * dh;
+    vh := vh + dh * dh;
+    i := i + 1;
+  }
+  var beta: f64 := 0.0;
+  if (vh > 0.0) { beta := cov / vh; }
+  // Zufallsgroesse z = f - beta (h - hExact): Mittel und Varianz
+  var mz: f64 := 0.0;
+  var vz: f64 := 0.0;
+  i := 0;
+  while (i < n) {
+    var z: f64 := peekf64(fv + i * 8) - beta * (peekf64(hv + i * 8) - hExact);
+    mz := mz + z;
+    i := i + 1;
+  }
+  mz := mz / (n as f64);
+  i := 0;
+  while (i < n) {
+    var z2: f64 := peekf64(fv + i * 8) - beta * (peekf64(hv + i * 8) - hExact);
+    vz := vz + (z2 - mz) * (z2 - mz);
+    i := i + 1;
+  }
+  free(pts, d * 8); free(fv, n * 8); free(hv, n * 8);
+  var vol: f64 := _mcVolume(lo, hi, d);
+  _mcStoreErr(outErr, vol * SqrtF64(vz / ((n - 1) as f64) / (n as f64)));
+  return vol * mz;
+}
+
+// ── Adaptiv: Stichprobe wird verdoppelt, bis der Fehler unter tolRel |Schaetzung| faellt ──
+// Gibt true zurueck und schreibt die Schaetzung nach outVal; bei Erreichen von
+// maxN ohne Konvergenz false, outVal bleibt unangetastet (kein Zwischenstand).
+
+pub fn McAdaptive(f: fn(int64, int64, int64): f64, lo: int64, hi: int64, d: int64,
+                  tolRel: f64, maxN: int64, seed: int64, ctx: int64,
+                  outVal: int64, outErr: int64, outN: int64): bool {
+  _mcCheckBox(lo, hi, d);
+  if (tolRel <= 0.0) { panic("McAdaptive: tolRel <= 0"); }
+  if (maxN < 2) { panic("McAdaptive: maxN < 2"); }
+  ProbSeed(seed);
+  var pts: int64 := alloc(d * 8);
+  if (pts == 0) { return false; }
+  var mean: f64 := 0.0;
+  var m2: f64 := 0.0;
+  var k: int64 := 0;
+  var target: int64 := 1000;
+  if (target > maxN) { target := maxN; }
+  var vol: f64 := _mcVolume(lo, hi, d);
+  var done: bool := false;
+  var ok: bool := false;
+  while (done == false) {
+    while (k < target) {
+      _mcDraw(pts, lo, hi, d);
+      var v: f64 := f(pts, d, ctx);
+      k := k + 1;
+      var delta: f64 := v - mean;
+      mean := mean + delta / (k as f64);
+      m2 := m2 + delta * (v - mean);
+    }
+    var est: f64 := vol * mean;
+    var err: f64 := 0.0;
+    if (k > 1) { err := vol * SqrtF64(m2 / ((k - 1) as f64) / (k as f64)); }
+    var ae: f64 := est;
+    if (ae < 0.0) { ae := 0.0 - ae; }
+    if (k >= 2 && err <= tolRel * ae && ae > 0.0) {
+      pokef64(outVal, est);
+      _mcStoreErr(outErr, err);
+      if (outN != 0) { poke64(outN, k); }
+      ok := true;
+      done := true;
+    }
+    else {
+      if (k >= maxN) {
+        _mcStoreErr(outErr, err);
+        if (outN != 0) { poke64(outN, k); }
+        done := true;
+      }
+      else {
+        target := target * 2;
+        if (target > maxN) { target := maxN; }
+      }
+    }
+  }
+  free(pts, d * 8);
+  return ok;
+}
+
+// ── Volumen eines Gebiets durch ein Pruefprädikat ───────────────────────────
+
+pub fn McVolume(inside: fn(int64, int64, int64): bool, lo: int64, hi: int64, d: int64,
+                n: int64, seed: int64, ctx: int64): f64 {
+  _mcCheckBox(lo, hi, d);
+  if (n < 1) { panic("McVolume: n < 1"); }
+  ProbSeed(seed);
+  var pts: int64 := alloc(d * 8);
+  if (pts == 0) { return 0.0; }
+  var hit: int64 := 0;
+  var i: int64 := 0;
+  while (i < n) {
+    _mcDraw(pts, lo, hi, d);
+    if (inside(pts, d, ctx)) { hit := hit + 1; }
+    i := i + 1;
+  }
+  free(pts, d * 8);
+  return _mcVolume(lo, hi, d) * (hit as f64) / (n as f64);
+}
+
+// ── Kugel vom Radius R um den Ursprung: Transformation ───────────────────────
+// Punkt x = R rho omega mit rho = U^(1/d) (Radialdichte der Gleichverteilung im
+// Ball) und omega gleichverteilt auf der Sphaere (normierte Normalvektoren).
+// Der Jacobi-Faktor steckt im Volumen V_d = pi^(d/2) R^d / Gamma(d/2 + 1).
+
+// Gamma(d/2 + 1) fuer ganzzahliges d exakt: d gerade -> (d/2)!, d ungerade ->
+// sqrt(pi) (d)!! / 2^((d+1)/2). ProbGamma ist nur auf etwa 1e-6 genau, daher
+// nicht hier.
+pub fn McBallVolume(R: f64, d: int64): f64 {
+  if (d < 1) { panic("McBallVolume: d < 1"); }
+  var pi: f64 := Pi();
+  var gam: f64 := 1.0;
+  if ((d % 2) == 0) {
+    var q: int64 := 2;
+    while (q <= d / 2) { gam := gam * (q as f64); q := q + 1; }
+  }
+  else {
+    // (d)!! ueber die ungeraden Faktoren 1*3*...*d, Zweierpotenz getrennt
+    var odd: f64 := 1.0;
+    var q: int64 := 3;
+    while (q <= d) { odd := odd * (q as f64); q := q + 2; }
+    var pw: f64 := 1.0;
+    var k: int64 := 0;
+    while (k < (d + 1) / 2) { pw := pw * 2.0; k := k + 1; }
+    gam := SqrtF64(pi) * odd / pw;
+  }
+  return PowF64(pi, (d as f64) / 2.0) * PowF64(R, d as f64) / gam;
+}
+
+pub fn McIntegrateSphere(f: fn(int64, int64, int64): f64, R: f64, d: int64, n: int64,
+                         seed: int64, ctx: int64, outErr: int64): f64 {
+  if (d < 1) { panic("McIntegrateSphere: d < 1"); }
+  if (R <= 0.0) { panic("McIntegrateSphere: R <= 0"); }
+  if (n < 2) { panic("McIntegrateSphere: n < 2"); }
+  ProbSeed(seed);
+  var pts: int64 := alloc(d * 8);
+  if (pts == 0) { return 0.0; }
+  var mean: f64 := 0.0;
+  var m2: f64 := 0.0;
+  var i: int64 := 0;
+  while (i < n) {
+    var norm: f64 := 0.0;
+    var j: int64 := 0;
+    while (j < d) {
+      var g: f64 := ProbRandNormal(0.0, 1.0);
+      pokef64(pts + j * 8, g);
+      norm := norm + g * g;
+      j := j + 1;
+    }
+    norm := SqrtF64(norm);
+    var rho: f64 := PowF64(ProbRandUniform(), 1.0 / (d as f64));
+    j := 0;
+    while (j < d) {
+      pokef64(pts + j * 8, R * rho * peekf64(pts + j * 8) / norm);
+      j := j + 1;
+    }
+    var v: f64 := f(pts, d, ctx);
+    var k: f64 := (i + 1) as f64;
+    var delta: f64 := v - mean;
+    mean := mean + delta / k;
+    m2 := m2 + delta * (v - mean);
+    i := i + 1;
+  }
+  free(pts, d * 8);
+  var vol: f64 := McBallVolume(R, d);
+  _mcStoreErr(outErr, vol * SqrtF64(m2 / ((n - 1) as f64) / (n as f64)));
+  return vol * mean;
+}
+
+// ── Standard-Simplex {x >= 0, sum x <= 1} im R^d ─────────────────────────────
+// Die Koordinaten x_i = E_i / sum_{j=0..d} E_j mit unabhaengigen Exponentialen
+// E_j sind gleichverteilt auf dem Simplex; sein Volumen ist 1 / d!.
+
+pub fn McIntegrateSimplex(f: fn(int64, int64, int64): f64, d: int64, n: int64,
+                          seed: int64, ctx: int64, outErr: int64): f64 {
+  if (d < 1) { panic("McIntegrateSimplex: d < 1"); }
+  if (n < 2) { panic("McIntegrateSimplex: n < 2"); }
+  ProbSeed(seed);
+  var pts: int64 := alloc(d * 8);
+  if (pts == 0) { return 0.0; }
+  var mean: f64 := 0.0;
+  var m2: f64 := 0.0;
+  var i: int64 := 0;
+  while (i < n) {
+    var total: f64 := 0.0;
+    var j: int64 := 0;
+    while (j <= d) {
+      var e: f64 := ProbRandExponential(1.0);
+      if (j > 0) { pokef64(pts + (j - 1) * 8, e); }
+      total := total + e;
+      j := j + 1;
+    }
+    // Nenner ist die Summe aller d+1 Exponentialen, der Ueberschuss x_0 entfaellt
+    j := 0;
+    while (j < d) {
+      pokef64(pts + j * 8, peekf64(pts + j * 8) / total);
+      j := j + 1;
+    }
+    var v: f64 := f(pts, d, ctx);
+    var k: f64 := (i + 1) as f64;
+    var delta: f64 := v - mean;
+    mean := mean + delta / k;
+    m2 := m2 + delta * (v - mean);
+    i := i + 1;
+  }
+  free(pts, d * 8);
+  var fact: f64 := 1.0;
+  var q: int64 := 2;
+  while (q <= d) { fact := fact * (q as f64); q := q + 1; }
+  var vol: f64 := 1.0 / fact;
+  _mcStoreErr(outErr, vol * SqrtF64(m2 / ((n - 1) as f64) / (n as f64)));
+  return vol * mean;
+}
+
+// ── Quasi-Zufallsfolgen ──────────────────────────────────────────────────────
+
+// Halton: radikale Inverse von i zur Basis der j-ten Primzahl, j = 0..dim-1.
+pub fn QmcHalton(i: int64, dm: int64, out: int64): void {
+  if (dm < 1) { panic("QmcHalton: dim < 1"); }
+  if (dm > 54) { panic("QmcHalton: hoechstens 54 Dimensionen (PrimeSmall)"); }
+  var j: int64 := 0;
+  while (j < dm) {
+    var b: int64 := PrimeSmall(j);
+    var r: f64 := 0.0;
+    var fr: f64 := 1.0 / (b as f64);
+    var n: int64 := i;
+    while (n > 0) {
+      r := r + fr * ((n % b) as f64);
+      n := n / b;
+      fr := fr / (b as f64);
+    }
+    pokef64(out + j * 8, r);
+    j := j + 1;
+  }
+}
+
+// Richtungszahlen (Joe und Kuo) fuer Sobol, Dimensionen 1..6. Grad s, Koeffizienten
+// a des primitiven Polynoms, Startwerte m. Sie werden einmal berechnet und in
+// _sobTab (6 * 32 Ganzzahlen, v_k = m_k 2^(32-k)) gehalten.
+var _sobTab: int64 := 0;
+
+fn _sobS(dm: int64): int64 {
+  if (dm == 1) { return 1; }
+  if (dm == 2) { return 1; }
+  if (dm == 3) { return 2; }
+  if (dm == 4) { return 3; }
+  if (dm == 5) { return 3; }
+  if (dm == 6) { return 4; }
+  panic("QmcSobol: Dimension hoechstens 6 (Richtungszahlen)");
+  return 0;
+}
+
+fn _sobA(dm: int64): int64 {
+  if (dm == 3) { return 1; }
+  if (dm == 4) { return 1; }
+  if (dm == 5) { return 2; }
+  if (dm == 6) { return 1; }
+  return 0;
+}
+
+// Startwert m_k (k 1-basiert, k <= s)
+fn _sobM(dm: int64, k: int64): int64 {
+  if (dm == 3) { if (k == 1) { return 1; } return 3; }
+  if (dm == 4) { if (k == 1) { return 1; } if (k == 2) { return 3; } return 1; }
+  if (dm == 5) { return 1; }
+  if (dm == 6) { if (k == 1) { return 1; } if (k == 2) { return 1; } if (k == 3) { return 3; } return 3; }
+  return 1;
+}
+
+fn _sobPow2(k: int64): int64 {
+  var r: int64 := 1;
+  var q: int64 := 0;
+  while (q < k) { r := r * 2; q := q + 1; }
+  return r;
+}
+
+// XOR zweier Ganzzahlen unter 2^32, bitweise und linear in den Bits.
+fn _sobXor(a: int64, b: int64): int64 {
+  var ta: int64 := a;
+  var tb: int64 := b;
+  var r: int64 := 0;
+  var pw: int64 := 1;
+  var k: int64 := 0;
+  while (k < 32) {
+    if ((ta % 2) != (tb % 2)) { r := r + pw; }
+    ta := ta / 2;
+    tb := tb / 2;
+    pw := pw * 2;
+    k := k + 1;
+  }
+  return r;
+}
+
+// Richtungszahlen einer Dimension in den Tabelleneintraegen dm-1 (32 Stueck).
+fn _sobBuild(dm: int64): void {
+  var s: int64 := _sobS(dm);
+  var a: int64 := _sobA(dm);
+  var m: int64 := alloc(33 * 8);
+  var k: int64 := 1;
+  while (k <= s) { poke64(m + k * 8, _sobM(dm, k)); k := k + 1; }
+  k := s + 1;
+  // Dimension 1 ist die van-der-Corput-Folge: alle m_k = 1, ohne Rekursion
+  if (dm == 1) {
+    while (k <= 32) { poke64(m + k * 8, 1); k := k + 1; }
+    k := 33;
+  }
+  while (k <= 32) {
+    // m_k = 2^s m_{k-s} XOR m_{k-s} XOR sum_{j=1}^{s-1} a_j 2^j m_{k-j}
+    var val: int64 := _sobXor(peek64(m + (k - s) * 8), peek64(m + (k - s) * 8) * _sobPow2(s));
+    var j: int64 := 1;
+    while (j < s) {
+      // a_j ist das Bit (s-1-j) von a, MSB zuerst
+      var aj: int64 := (a / _sobPow2(s - 1 - j)) % 2;
+      if (aj == 1) {
+        val := _sobXor(val, peek64(m + (k - j) * 8) * _sobPow2(j));
+      }
+      j := j + 1;
+    }
+    poke64(m + k * 8, val);
+    k := k + 1;
+  }
+  k := 1;
+  while (k <= 32) {
+    poke64(_sobTab + ((dm - 1) * 32 + (k - 1)) * 8, peek64(m + k * 8) * _sobPow2(32 - k));
+    k := k + 1;
+  }
+  free(m, 33 * 8);
+}
+
+fn _sobEnsure(): void {
+  if (_sobTab == 0) {
+    _sobTab := alloc(6 * 32 * 8);
+    var dm: int64 := 1;
+    while (dm <= 6) { _sobBuild(dm); dm := dm + 1; }
+  }
+}
+
+// Sobol-Punkt i (i = 0, 1, ...), Dimensionen 1..dm, in [0,1). Gray-Code-Ordnung:
+// x_i = XOR der Richtungszahlen v_k fuer die Bits k von gray(i) = i XOR (i >> 1).
+pub fn QmcSobol(i: int64, dm: int64, out: int64): void {
+  if (dm < 1) { panic("QmcSobol: dim < 1"); }
+  if (dm > 6) { panic("QmcSobol: Dimension hoechstens 6 (Richtungszahlen)"); }
+  _sobEnsure();
+  // gray(i): Bit k ist bit_k(i) XOR bit_{k+1}(i)
+  var g: int64 := 0;
+  var kb: int64 := 0;
+  while (kb < 40) {
+    var b0: int64 := (i / _sobPow2(kb)) % 2;
+    var b1: int64 := (i / _sobPow2(kb + 1)) % 2;
+    if (b0 != b1) { g := g + _sobPow2(kb); }
+    kb := kb + 1;
+  }
+  var j: int64 := 0;
+  while (j < dm) {
+    var x: int64 := 0;
+    var b: int64 := 0;
+    var tg: int64 := g;
+    while (b < 32) {
+      if ((tg % 2) == 1) { x := _sobXor(x, peek64(_sobTab + (j * 32 + b) * 8)); }
+      tg := tg / 2;
+      b := b + 1;
+    }
+    pokef64(out + j * 8, (x as f64) / 4294967296.0);
+    j := j + 1;
+  }
+}
+
+// Zufaellige Verschiebung (Cranley-Patterson-Rotation) fuer dim Dimensionen.
+// Die Folge bleibt in [0,1); verschiedene Koerner geben verschiedene Replikate.
+pub fn QmcScramble(shift: int64, dm: int64, seed: int64): void {
+  ProbSeed(seed);
+  var j: int64 := 0;
+  while (j < dm) {
+    pokef64(shift + j * 8, ProbRandUniform());
+    j := j + 1;
+  }
+}
+
+// Integration ueber eine Folge. kind 1 = Halton, 2 = Sobol. shift ist 0 (ohne
+// Verschiebung) oder ein Zeiger auf dim f64-Werte aus QmcScramble.
+pub fn QmcIntegrate(f: fn(int64, int64, int64): f64, lo: int64, hi: int64, d: int64,
+                    n: int64, kind: int64, shift: int64, ctx: int64): f64 {
+  _mcCheckBox(lo, hi, d);
+  if (n < 1) { panic("QmcIntegrate: n < 1"); }
+  if (kind != 1 && kind != 2) { panic("QmcIntegrate: kind muss 1 (Halton) oder 2 (Sobol) sein"); }
+  var u: int64 := alloc(d * 8);
+  var pts: int64 := alloc(d * 8);
+  if (u == 0) { return 0.0; }
+  if (pts == 0) { return 0.0; }
+  var sum: f64 := 0.0;
+  var i: int64 := 0;
+  while (i < n) {
+    if (kind == 1) { QmcHalton(i + 1, d, u); }
+    else { QmcSobol(i, d, u); }
+    var j: int64 := 0;
+    while (j < d) {
+      var x: f64 := peekf64(u + j * 8);
+      if (shift != 0) {
+        x := x + peekf64(shift + j * 8);
+        if (x >= 1.0) { x := x - 1.0; }
+      }
+      var a: f64 := peekf64(lo + j * 8);
+      pokef64(pts + j * 8, a + x * (peekf64(hi + j * 8) - a));
+      j := j + 1;
+    }
+    sum := sum + f(pts, d, ctx);
+    i := i + 1;
+  }
+  free(u, d * 8); free(pts, d * 8);
+  return _mcVolume(lo, hi, d) * sum / (n as f64);
+}
