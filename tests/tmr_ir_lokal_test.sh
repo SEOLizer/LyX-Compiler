@@ -54,9 +54,9 @@ printf 'import src.std.io;\nfn main(): int64 {\n  @redundant var k: int64 := 11;
 if "$LYXC" --std-path="$ROOT" --target=arm64 --verify-tmr "$TMP/vt.lyx" -o "$TMP/vt.bin" >/dev/null 2>"$TMP/vt.err"; then no "verify-tmr-abgelehnt" "ohne Fehler"; else
   grep -q "verify-tmr" "$TMP/vt.err" && ok "verify-tmr-abgelehnt" || no "verify-tmr-abgelehnt" "keine Meldung"; fi
 
+# #2914 auf IR: std.safety wird auf arm64 uebersetzt und liest 0 ohne Heilung (Zaehlung: tmr_zaehler_ir_2914_test.sh)
 printf 'import src.std.io;\nimport std.safety;\nfn main(): int64 {\n  PrintLn(tmr_korrigiert());\n  return 0;\n}\n' > "$TMP/sz.lyx"
-if "$LYXC" --std-path="$ROOT" --target=arm64 "$TMP/sz.lyx" -o "$TMP/sz.bin" >/dev/null 2>"$TMP/sz.err"; then no "zaehler-abgelehnt" "ohne Fehler"; else
-  grep -q "tmr_korrigiert" "$TMP/sz.err" && ok "zaehler-abgelehnt" || no "zaehler-abgelehnt" "keine Meldung"; fi
+if "$LYXC" --std-path="$ROOT" --target=arm64 "$TMP/sz.lyx" -o "$TMP/sz.bin" >/dev/null 2>"$TMP/sz.err" && [ "$("$QEMU_ARM64" "$TMP/sz.bin" 2>/dev/null)" = "0" ]; then ok "zaehler-arm64-liest-0"; else no "zaehler-arm64-liest-0" "uebersetzt oder liest nicht 0: $(head -c 120 "$TMP/sz.err")"; fi
 
 echo "---"
 echo "$PASS PASS, $FAIL FAIL"
