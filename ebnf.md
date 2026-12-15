@@ -1,6 +1,6 @@
-# Lyx 1.3.4D — Canonical EBNF Grammar
+# Lyx 1.3.4E — Canonical EBNF Grammar
 
-> Stand 2026-12-15, gegen lyxc 1.3.4D geprueft. Die Keyword-Liste in
+> Stand 2026-12-15, gegen lyxc 1.3.4E geprueft. Die Keyword-Liste in
 > Abschnitt 2.1 wurde Wort fuer Wort gegen den Compiler verifiziert; die
 > Typgrammatik in Abschnitt 7 ist um Funktions- und Methodenzeiger ergaenzt,
 > und die match-Produktion in Abschnitt 12 entspricht jetzt dem Parser.
@@ -496,7 +496,7 @@ FnDecl              = { FuncAttr }
                       [ Visibility ]
                       "fn"
                       Ident
-                      [ TypeParamClause ]
+                      [ FnTypeParamClause ]
                       "(" [ ParamList ] ")"
                       [ ":" ReturnType ]
                       Block ;
@@ -529,6 +529,19 @@ ExternDataDecl      = "extern" StringLiteral Ident ":" Type ";" ;
 TypeParamClause     = "<" TypeParamList ">" ;
 
 TypeParamList       = Ident { "," Ident } ;
+
+(* #3180: Die generische FUNKTION darf ihren Typparametern eine Einschraenkung
+   geben, die ein Interface nennt: `fn Nimm<T: Vergl>(a: T)`. Die Typdeklaration
+   darf das nicht (siehe unten, laut abgewiesen). sema prueft am Aufruf mit
+   Typargumenten: das Interface muss es geben, das Typargument darf kein
+   eingebauter Typ sein, und jede Interface-Methode muss in der Klasse oder
+   einer ihrer Eltern stehen -- ein Interface wird in Lyx STRUKTURELL erfuellt,
+   `implements` ist nicht noetig. Bis 1.3.4D wurde die Einschraenkung
+   angenommen und verworfen. Ein importierter Typ oder eine nicht aufloesbare
+   Elternklasse ist unentscheidbar und wird nicht gemeldet. *)
+FnTypeParamClause   = "<" FnTypeParam { "," FnTypeParam } ">" ;
+
+FnTypeParam         = Ident [ ":" Ident ] ;
 
 (* Die eckige Form `[T]` stand hier frueher und war nie gueltig -- der Parser
    erwartet spitze Klammern. `tests/generics_monomorph_test.lyx` folgte der
@@ -1565,6 +1578,12 @@ CallExpr            = Ident "(" [ ArgList ] ")" ;
 GenericCallExpr     = Ident "<" TypeArgList ">" "(" [ ArgList ] ")" ;
 
 IndexSuffix         = "[" Expr "]" ;
+
+(* #3168: In der Indexposition steht ein EINZELNER Ausdruck. `a[2..8]` ist kein
+   Teilbereich -- `..` gibt es als Bereichsmuster im match, am Bereichstyp und
+   rechts von `in`. Bis 1.3.4D nahm der Parser den Bereich an: x86 las
+   `a[8]`, arm64 und riscv stuerzten ab. sema meldet ihn jetzt, auch in der
+   offenen Form `a[2..]`. Teilbereiche ohne Kopie fehlen (#3169). *)
 
 SafeIndexSuffix     = "?[" Expr "]" ;
 

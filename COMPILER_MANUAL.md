@@ -199,6 +199,8 @@ Makes the function symbol publicly visible in the output binary (equivalent to `
 
 Mangles the function name to the Android JNI format `Java_<class>_<method>`. Required for functions callable from Java/Kotlin via JNI.
 
+`class` and `method` are both required and both take **string literals**. Anything else is a compile error (`@jni erwartet Zeichenketten …`, `@jni braucht class UND method`, unknown key) — an unquoted `@jni(class=com.example.MyClass, …)` used to be accepted and silently exported the bare function name (#3116).
+
 ```lyx
 @jni(class="com/example/Main", method="hello")
 fn hello(): void {
@@ -467,7 +469,7 @@ Windows portiert.
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `Inspect(x)` | `any → void` | Runtime debug output to stderr |
+| `Inspect(x)` | `any → void` | Runtime debug output to stderr: `[Inspect:name] value`. Formatted by type like `EPrintLn` — integers decimal, `bool` as `true`/`false`, `pchar` as text, `f64`/`f32` as decimal. Arrays, maps and structs print `<Adresse N>` (the head address, marked as such). Same output on x86-64, arm64, riscv64, win64; `name` is `?` for anything but a plain variable (#3127, #3128) |
 
 ### 4.3 Random
 
