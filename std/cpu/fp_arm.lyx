@@ -1,0 +1,114 @@
+// std/cpu/fp_arm.lyx
+// Gleitkomma-Steuerzustand auf AArch64: FPCR (Modus) und FPSR (Statusbits).
+//
+// #2876. Dieselben Namen und dieselben Werte wie std.cpu.fp (x86-64, MXCSR),
+// damit ein Programm mit einem Zielweg umschalten kann. Welche Unit gilt, ist
+// Sache des Ziels: std.cpu.fp ruft mxcsr_*, diese Unit fpcr_*/fpsr_*. Wer
+// beide importiert, bekommt auf keinem Ziel die andere Haelfte.
+//
+// Zwei Unterschiede zur x86-Fassung, die benannt bleiben muessen:
+//   * Rundungsmodus. FPCR.RMode kodiert 01 = gegen +inf und 10 = gegen -inf,
+//     MXCSR.RC genau umgekehrt. Die Unit uebersetzt, damit FP_RND_DOWN auf
+//     beiden Zielen dieselbe Richtung meint.
+//   * FZ ist EIN Bit fuer Ein- und Ausgaben. Es gibt darum hier keine
+//     DAZ-Funktionen: ein zweiter Schalter, der nichts tut, waere der stille
+//     Default aus #2867. FpFlushToZero und FpSetFlushToZero sind die einzigen.
+//
+// FpSave/FpRestore tragen auf AArch64 Modus, FZ und die Sticky-Flags in der
+// Ordnung von FP_FLAG_*/FP_RND_* (nicht den rohen FPCR-Wert), damit das Paar
+// auf beiden Zielen dieselbe Bedeutung hat. Die Maskenbits des x86 MXCSR
+// gibt es hier nicht; ein Programm, das sie braucht, ist plattformspezifisch.
+//
+// @flight_crit ist auf AArch64 NICHT zulaessig: der Compiler weist es laut ab
+// ("nur --target=linux (x86-64)", gemessen in tests/fp_arm_2876_test.sh). Eine
+// stille Abschwaechung waere der Fall gewesen, den #2876 ausschliessen will.
+unit std.cpu.fp_arm;
+
+pub con FP_RND_NEAREST: int64 := 0;   // zur naechsten, Gleichstand zur geraden
+pub con FP_RND_DOWN:    int64 := 1;   // gegen -inf
+pub con FP_RND_UP:      int64 := 2;   // gegen +inf
+pub con FP_RND_ZERO:    int64 := 3;   // gegen 0
+
+pub con FP_FLAG_INVALID:   int64 := 1;    // FPSR.IOC
+pub con FP_FLAG_DENORMAL:  int64 := 2;    // FPSR.IDC
+pub con FP_FLAG_DIVZERO:   int64 := 4;    // FPSR.DZC
+pub con FP_FLAG_OVERFLOW:  int64 := 8;    // FPSR.OFC
+pub con FP_FLAG_UNDERFLOW: int64 := 16;   // FPSR.UFC
+pub con FP_FLAG_INEXACT:   int64 := 32;   // FPSR.IXC
+pub con FP_FLAG_ALLE:      int64 := 63;
+
+// Die Rundungsrichtung zwischen FPCR.RMode und FP_RND_* tauschen 1 und 2.
+// Die Abbildung ist selbstinvers.
+fn _rmZuApi(rm: int64): int64 {
+  if (rm == 1) { return 2; }
+  if (rm == 2) { return 1; }
+  return rm;
+}
+
+// Sticky-Bits: FPSR-Stellen nach FP_FLAG-Stellen. Die Stellen sind nicht
+// zusammenhaengend (IDC liegt bei 7), darum je Bit einzeln.
+fn _fpsrZuApi(f: int64): int64 {
+  var r: int64 := f & 1;                              // IOC -> INVALID
+  r := r | (((f >> 1) & 1) << 2);                     // DZC -> DIVZERO
+  r := r | (((f >> 2) & 1) << 3);                     // OFC -> OVERFLOW
+  r := r | (((f >> 3) & 1) << 4);                     // UFC -> UNDERFLOW
+  r := r | (((f >> 4) & 1) << 5);                     // IXC -> INEXACT
+  r := r | (((f >> 7) & 1) << 1);                     // IDC -> DENORMAL
+  return r;
+}
+
+fn _apiZuFpsr(a: int64): int64 {
+  var r: int64 := a & 1;
+  r := r | (((a >> 2) & 1) << 1);                     // DIVZERO -> DZC
+  r := r | (((a >> 3) & 1) << 2);                     // OVERFLOW -> OFC
+  r := r | (((a >> 4) & 1) << 3);                     // UNDERFLOW -> UFC
+  r := r | (((a >> 5) & 1) << 4);                     // INEXACT -> IXC
+  r := r | (((a >> 1) & 1) << 7);                     // DENORMAL -> IDC
+  return r;
+}
+
+// FPSR-Bits, die FpClearStatusFlags loescht: IOC, DZC, OFC, UFC, IXC, IDC.
+fn _fpsrStatusMaske(): int64 { return 1 | 2 | 4 | 8 | 16 | 128; }
+
+pub fn FpRoundingMode(): int64 {
+  return _rmZuApi((fpcr_get() >> 22) & 3);
+}
+
+pub fn FpSetRoundingMode(m: int64): void {
+  var w: int64 := fpcr_get();
+  w := (w & (0 - 1 - (3 << 22))) | (_rmZuApi(m & 3) << 22);
+  fpcr_set(w);
+}
+
+// FZ (FPCR bit 24).
+pub fn FpFlushToZero(): int64 {
+  return (fpcr_get() >> 24) & 1;
+}
+
+pub fn FpSetFlushToZero(an: int64): void {
+  var w: int64 := fpcr_get();
+  if (an != 0) { w := w | (1 << 24); } else { w := w & (0 - 1 - (1 << 24)); }
+  fpcr_set(w);
+}
+
+pub fn FpStatusFlags(): int64 {
+  return _fpsrZuApi(fpsr_get()) & FP_FLAG_ALLE;
+}
+
+pub fn FpClearStatusFlags(): void {
+  var f: int64 := fpsr_get();
+  fpsr_set(f & (0 - 1 - _fpsrStatusMaske()));
+}
+
+// Modus, FZ und Statusbits in der gemeinsamen Ordnung, als ein int64:
+//   Bits 0..5 Statusbits (FP_FLAG_*), Bits 13..14 Rundung (FP_RND_*), Bit 15 FZ.
+pub fn FpSave(): int64 {
+  return FpStatusFlags() | (FpRoundingMode() << 13) | (FpFlushToZero() << 15);
+}
+
+pub fn FpRestore(w: int64): void {
+  FpSetRoundingMode((w >> 13) & 3);
+  FpSetFlushToZero((w >> 15) & 1);
+  var f: int64 := fpsr_get();
+  fpsr_set((f & (0 - 1 - _fpsrStatusMaske())) | _apiZuFpsr(w & FP_FLAG_ALLE));
+}

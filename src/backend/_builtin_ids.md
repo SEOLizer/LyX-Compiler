@@ -655,6 +655,10 @@ arbeiten auf 16-Byte-Bloecken im Speicher, weil Lyx keinen 128-Bit-Werttyp hat.
 | 793 | Maske bis zum niedrigsten gesetzten Bit (`BLSMSK`, BMI1) | `blsmsk(x)` = `x ^ (x-1)`, blsmsk(0) == -1 | wie 790, Zusage bmi1, Rueckfall sub/xor | #2863 |
 | 794 | Bits zusammenschieben (`PEXT`, BMI2) | `pext(x, maske)` | wie 790, Zusage bmi2, Rueckfall Bitschleife (bts/bt) | #2863 |
 | 795 | Bits verteilen (`PDEP`, BMI2) | `pdep(x, maske)` | wie 790, Zusage bmi2, Rueckfall Bitschleife (bt/bts) | #2863 |
+| 796 | FPCR lesen (arm64: Rundungsmodus, FZ) | `fpcr_get()` | arm64 (`MRS x0, FPCR`); x86-64, riscv64, arm-cm, xtensa, lyxos laut abbrechend | #2876 |
+| 797 | FPCR schreiben | `fpcr_set(w)` | wie 796 (`MSR FPCR, x0`); kein Rueckgabewert | #2876 |
+| 798 | FPSR lesen (Sticky-Statusbits) | `fpsr_get()` | wie 796 (`MRS x0, FPSR`) | #2876 |
+| 799 | FPSR schreiben | `fpsr_set(w)` | wie 796 (`MSR FPSR, x0`) | #2876 |
 
 **Vier und nicht acht.** AESENC hat auf dieser Familie Latenz vier bei Durchsatz
 eins; vier unabhaengige Bloecke fuellen die Pipeline. Acht brauchen vier weitere
