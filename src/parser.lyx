@@ -6023,9 +6023,15 @@ pub type Parser = class {
         d := self.NNext(d);
       }
       self.Advance();
+      // #3161: `T: I` — die Einschraenkung steht in c0 des Typparameters, wie
+      // bei generischen Funktionen (#3180). Geprueft wird bei der Instanzierung.
       if (self.Check(TK_COLON) != 0) {
-        self._err("#2134: Einschraenkungen an Typparametern generischer TYPEN werden nicht unterstuetzt"c);
-        return 0 - 1;
+        self.Advance();
+        if (self.Check(TK_IDENT) == 0) { self._err("#3161: Einschraenkung muss ein Interface-Name sein"c); return 0 - 1; }
+        var cn: int64 := self._alloc(NK_TYPE_NAME, self.cur);
+        self._ssv(cn, self._tokOff(self.cur), self._tokLen(self.cur));
+        self._sc0(tp, cn);
+        self.Advance();
       }
       if (head < 0) { head := tp; } else { self._sn(tail, tp); }
       tail := tp;
@@ -6334,6 +6340,16 @@ pub type Parser = class {
     var base: int64 := self.nodeCount;
     var i: int64 := 0;
     while (i < len) { self._alloc(NK_INVALID, 0); i += 1; }
+    // #3161: Einschraenkung an einer Vorlage aus einer anderen Unit ist hier nicht
+    // pruefbar (Interface und Typargument stehen in dieser Unit nicht). Laut.
+    var ctp: int64 := tpHead;
+    while (ctp >= 0) {
+      if (peek64(sN + ctp * PARSER_NODE_SIZE + NODE_OFF_C0) >= 0) {
+        self._err("#3161: Einschraenkung an einer Vorlage aus einer anderen Unit wird nicht unterstuetzt (Folge-Issue): Vorlage und Interface in dieselbe Unit"c);
+        break;
+      }
+      ctp := peek64(sN + ctp * PARSER_NODE_SIZE + NODE_OFF_NEXT);
+    }
     var refs: int64 := alloc(8 * (len + 1));
     var nr: int64 := 0;
     i := 0;
@@ -6774,8 +6790,130 @@ pub type Parser = class {
 
   // Den Knotenbereich der Deklaration g kopieren, T durch die Argumente
   // ersetzen. Liefert den Index der kopierten Deklaration.
+  // #3161: Methode `mp` in der Klasse (oder dem Interface) decl oder ihren
+  // Eltern? 1 ja, 0 nachweislich nein, -1 unentscheidbar (Elternklasse nicht
+  // in dieser Unit). Dieselbe Frage wie _klasseHatMethode in sema (#3180).
+  fn _gtHatMethode(decl: int64, mp: pchar, ml: int64, tiefe: int64): int64 {
+    if (tiefe > 16) { return 0 - 1; }
+    var m: int64 := self.NChild1(decl);
+    while (m >= 0) {
+      if (self.NKind(m) == NK_FUNC_DECL && self._gtSeq(self.NSVal(m), self.NSLen(m), mp, ml) != 0) { return 1; }
+      m := self.NNext(m);
+    }
+    var pn: int64 := self.NChild2(decl);
+    if (pn < 0) { return 0; }
+    var pd: int64 := self._gtDeclSuche(self.NSVal(pn), self.NSLen(pn));
+    if (pd < 0) { return 0 - 1; }
+    return self._gtHatMethode(pd, mp, ml, tiefe + 1);
+  }
+
+  // #3161: Typ-Deklaration mit dem Namen (p,l) in der Kette der laufenden Unit
+  // (gtHead). -1: nicht hier (importiert oder aus einer anderen Unit).
+  fn _gtDeclSuche(p: pchar, l: int64): int64 {
+    var d: int64 := self.gtHead;
+    while (d >= 0) {
+      if (self.NKind(d) == NK_TYPE_DECL && self._gtSeq(self.NSVal(d), self.NSLen(d), p, l) != 0) { return d; }
+      d := self.NNext(d);
+    }
+    return 0 - 1;
+  }
+
+  // #3161: Erfuellt das Typargument `arg` das Interface `cons` (Name in c0 des
+  // Typparameters)? Jede Methode des Interfaces muss in der Klasse des Arguments
+  // (samt Eltern) stehen. Eingebaute Typen haben keine Methoden. Unentscheidbar
+  // (Name nicht in dieser Unit) bleibt still, wie in der sema-Pruefung (#3180).
+  fn _gtPruefeEinschr(cons: int64, arg: int64) {
+    var ap: pchar := self.NSVal(arg);
+    var al: int64 := self.NSLen(arg);
+    if (self._gtBuiltin(ap, al) != 0) {
+      self._gtErr(arg, "#3161: Typargument ist eingebaut und hat keine Methoden, erfuellt die Einschraenkung nicht: "c, ap, al);
+      return;
+    }
+    // Laut statt still: was in dieser Unit nicht steht, ist nicht pruefbar. Die
+    // Vorlage ist in einer anderen Unit als Interface oder Argument -> Folge-Issue.
+    var idecl: int64 := self._gtDeclSuche(self.NSVal(cons), self.NSLen(cons));
+    if (idecl < 0) {
+      self._gtErr(cons, "#3161: Einschraenkung nennt ein Interface, das in der Unit der Instanzierung nicht steht (nur in derselben Unit pruefbar, Folge-Issue): "c, self.NSVal(cons), self.NSLen(cons));
+      return;
+    }
+    var adecl: int64 := self._gtDeclSuche(ap, al);
+    if (adecl < 0) {
+      self._gtErr(arg, "#3161: Typargument steht nicht in der Unit der Instanzierung, Einschraenkung nicht pruefbar (Folge-Issue): "c, ap, al);
+      return;
+    }
+    var m: int64 := self.NChild1(idecl);
+    while (m >= 0) {
+      if (self.NKind(m) == NK_FUNC_DECL) {
+        if (self._gtHatMethode(adecl, self.NSVal(m), self.NSLen(m), 0) != 1) {
+          self._gtErr(arg, "#3161: Typargument erfuellt die Einschraenkung nicht: Methode fehlt (oder die Elternklasse steht nicht in dieser Unit): "c, self.NSVal(m), self.NSLen(m));
+          return;
+        }
+      }
+      m := self.NNext(m);
+    }
+  }
+
+  // #3161: Hat der Typparameter mit dem Namen (p,l) eine Einschraenkung?
+  fn _gtEingeschr(gr: int64, p: pchar, l: int64): int64 {
+    var tp: int64 := peek64(gr + GT_REC_OFF_TP);
+    while (tp >= 0) {
+      if (self.NChild0(tp) >= 0 && self._gtSeq(self.NSVal(tp), self.NSLen(tp), p, l) != 0) { return 1; }
+      tp := self.NNext(tp);
+    }
+    return 0;
+  }
+
+  // #3161: Ist der Operand ein Name eines Parameters oder einer lokalen Variable
+  // der Vorlage mit einem eingeschraenkten Typparameter als Typ? Feld (`self.v`)
+  // und Aufrufergebnis sind nicht erfasst.
+  fn _gtOperandAufT(start: int64, end: int64, gr: int64, n: int64): int64 {
+    if (n < 0 || self.NKind(n) != NK_IDENT) { return 0; }
+    var j: int64 := start;
+    while (j < end) {
+      var k: int64 := self.NKind(j);
+      if ((k == NK_PARAM || k == NK_VAR_DECL) && self._gtSeq(self.NSVal(j), self.NSLen(j), self.NSVal(n), self.NSLen(n)) != 0) {
+        var ty: int64 := self.NChild0(j);
+        if (ty >= 0 && self.NKind(ty) == NK_TYPE_NAME && self.NChild0(ty) < 0 && self.NChild1(ty) < 0) {
+          return self._gtEingeschr(gr, self.NSVal(ty), self.NSLen(ty));
+        }
+        return 0;
+      }
+      j += 1;
+    }
+    return 0;
+  }
+
+  // #3161: Rechenoperator auf einem Operanden mit eingeschraenktem Typparameter.
+  // Die Zusage `T: I` gibt nur die Methoden von I her, keine Rechnung; das gilt
+  // unabhaengig vom Typargument (auch int64 wuerde sonst still rechnen).
+  fn _gtRechnetAufT(start: int64, end: int64, gr: int64): int64 {
+    var i: int64 := start;
+    while (i < end) {
+      if (self.NKind(i) == NK_BINOP) {
+        var op: int64 := self.NIVal(i);
+        if (op == TK_PLUS || op == TK_MINUS || op == TK_STAR || op == TK_SLASH || op == TK_PERCENT) {
+          if (self._gtOperandAufT(start, end, gr, self.NChild0(i)) != 0 || self._gtOperandAufT(start, end, gr, self.NChild1(i)) != 0) {
+            self._gtErr(i, "#3161: Rechenoperator auf einem Typparameter mit Einschraenkung: die Einschraenkung sagt nur Methoden zu, keine Rechnung"c, "", 0);
+            return 1;
+          }
+        }
+      }
+      i += 1;
+    }
+    return 0;
+  }
+
   fn _gtClone(g: int64, args: int64, mangP: int64, mangL: int64): int64 {
     var gr: int64 := self.gtBuf + g * GT_REC_SZ;
+    // #3161: jede Einschraenkung der Vorlage gegen das Typargument pruefen.
+    var cpar: int64 := peek64(gr + GT_REC_OFF_TP);
+    var carg: int64 := args;
+    while (cpar >= 0 && carg >= 0) {
+      if (self.NChild0(cpar) >= 0) { self._gtPruefeEinschr(self.NChild0(cpar), carg); }
+      cpar := self.NNext(cpar);
+      carg := self.NNext(carg);
+    }
+    if (self.hadError == 0) { self._gtRechnetAufT(peek64(gr), peek64(gr + GT_REC_OFF_END), gr); }
     var start: int64 := peek64(gr);
     var end: int64 := peek64(gr + GT_REC_OFF_END);
     var len: int64 := end - start;
