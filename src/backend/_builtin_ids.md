@@ -639,6 +639,8 @@ arbeiten auf 16-Byte-Bloecken im Speicher, weil Lyx keinen 128-Bit-Werttyp hat.
 | 595 | Schulmultiplikation, innere Schleife | `mp_mul_add(dst, a, n, w)` -> Uebertrag | wie 593 (`MUL`/`UMULH` + `ADDS`/`ADCS`); UMULH ist flagneutral, darum laesst es sich mit der Kette verschraenken | #2874 |
 | 596 | Linux-Syscall getdents64 (Nr. 61) | `getdents64` | arm64/riscv ueber linux_syscalls; LyxOS behaelt die allgemeine ID 222 | #2829; die 222 ist auf arm64/riscv `read` -- DirList las ein Verzeichnis als Datei (-21) und lieferte immer 0 Eintraege |
 | 597 | Linux-Syscall riscv_hwprobe (Nr. 258, seit Linux 6.4) | `riscv_hwprobe(pairs, n, cpusetsize, cpus, flags)` | NUR riscv ueber linux_syscalls; auf jedem anderen Ziel lauter IRO_PANIC in ir_lower (x86: eigener Zweig in codegen_x86 mit Meldung) | #2880; die Nummer 258 ist arch-spezifisch (asm/unistd_64.h des riscv-Sysroots), nicht Teil der generischen Tabelle |
+| 598 | Zbc/Zbkc `CLMUL`: untere 64 Bit des traegerlosen Produkts | `clmul(a, b)` | NUR riscv (ein Befehl mit Zusage +zbc/+zbkc, ohne Zusage lauter Abbruch beim Lauf); jedes andere Ziel lauter IRO_PANIC (x86: Zweig in codegen_x86) | #2884; auf RISC-V ist der Schnitt das einzelne Wort -- beide Haelften sind gewoehnliche Register, anders als beim 128-Bit-Vektorregister von PCLMULQDQ |
+| 599 | Zbc/Zbkc `CLMULH`: obere 64 Bit | `clmulh(a, b)` | wie 598 | #2884 |
 
 **Vier und nicht acht.** AESENC hat auf dieser Familie Latenz vier bei Durchsatz
 eins; vier unabhaengige Bloecke fuellen die Pipeline. Acht brauchen vier weitere

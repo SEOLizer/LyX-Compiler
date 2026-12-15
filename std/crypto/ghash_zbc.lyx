@@ -1,0 +1,86 @@
+// std/crypto/ghash_zbc.lyx
+//
+// #2884: GHASH mit trägerloser Multiplikation auf RISC-V (Zbc/Zbkc: CLMUL,
+// CLMULH). Auf RISC-V gab es fuer AES-GCM nur die bitweise Multiplikation in
+// GF(2^128): 128 Runden Schieben und XOR je 16-Byte-Block.
+//
+// Warum hier EINZELNE Woerter und nicht, wie bei PCLMULQDQ (#2390), der ganze
+// Block als ein Builtin: dort ist der Zwischenwert ein 128-Bit-Vektorregister,
+// das Lyx nicht fuehren kann -- jeder Einzelbefehl muesste seine Operanden ueber
+// den Speicher fuehren. Auf RISC-V sind beide Haelften eines 128-Bit-Produkts
+// gewoehnliche 64-Bit-Register (clmul = untere, clmulh = obere), das Problem
+// gibt es nicht.
+//
+// Rechnung. GCM liest einen Block als Bitfolge, deren ERSTES Bit der
+// Koeffizient von x^0 ist. Als 128-Bit-Zahl mit Bit k = Koeffizient von x^k
+// heisst das: untere 64 Bit = bitumgekehrtes erstes Datenwort, obere 64 Bit =
+// bitumgekehrtes zweites. Dann ist das GCM-Produkt das gewoehnliche
+// Polynomprodukt modulo x^128 + x^7 + x^2 + x + 1, zurueck bitumgekehrt.
+//   Produkt   4 x (clmul + clmulh)
+//   Reduktion x^(128+j) = x^j * (x^7 + x^2 + x + 1) = x^j * 0x87; die obere
+//             Haelfte mal 0x87 (clmul/clmulh), der Ueberlauf einmal mehr.
+// Alles geradeaus, ohne Sprung und ohne datenabhaengigen Speicherzugriff: H ist
+// geheim, die Zeit darf nicht von ihr abhaengen.
+//
+// Die Ordnung (GCM, nicht umgedreht) ist dieselbe wie in gcmMul/gcmGhashBlock
+// in std.crypto.aesgcm -- die beiden muessen uebereinstimmen; der Test rechnet
+// beide gegeneinander.
+unit std.crypto.ghash_zbc;
+
+fn ghLadeBE(p: int64): int64 {
+  var v: int64 := 0;
+  var i: int64 := 0;
+  while (i < 8) { v := (v << 8) | peek8(p + i); i := i + 1; }
+  return v;
+}
+
+fn ghSpeichereBE(p: int64, v: int64): void {
+  var i: int64 := 0;
+  while (i < 8) {
+    poke8(p + i, ((v as uint64) >> (56 - i * 8)) & 0xFF);
+    i := i + 1;
+  }
+}
+
+// Alle 64 Bit umkehren, logische Verschiebung (>> auf int64 ist arithmetisch).
+fn ghBrev64(w: int64): int64 {
+  var x: uint64 := w as uint64;
+  x := ((x >> 1) & 0x5555555555555555) | ((x & 0x5555555555555555) << 1);
+  x := ((x >> 2) & 0x3333333333333333) | ((x & 0x3333333333333333) << 2);
+  x := ((x >> 4) & 0x0F0F0F0F0F0F0F0F) | ((x & 0x0F0F0F0F0F0F0F0F) << 4);
+  x := ((x >> 8) & 0x00FF00FF00FF00FF) | ((x & 0x00FF00FF00FF00FF) << 8);
+  x := ((x >> 16) & 0x0000FFFF0000FFFF) | ((x & 0x0000FFFF0000FFFF) << 16);
+  x := (x >> 32) | (x << 32);
+  return x as int64;
+}
+
+// Z := (Z ^ Bloecke) * H ueber n Bloecke. z und h in GCM-Ordnung (16 Byte,
+// erstes Byte zuerst), data n * 16 Byte roh.
+pub fn GhashZbcBlocks(z: int64, h: int64, data: int64, n: int64): void {
+  var h0: int64 := ghBrev64(ghLadeBE(h));        // x^0..x^63
+  var h1: int64 := ghBrev64(ghLadeBE(h + 8));    // x^64..x^127
+  var z0: int64 := ghBrev64(ghLadeBE(z));
+  var z1: int64 := ghBrev64(ghLadeBE(z + 8));
+  var i: int64 := 0;
+  while (i < n) {
+    var d: int64 := data + i * 16;
+    var a0: int64 := z0 ^ ghBrev64(ghLadeBE(d));
+    var a1: int64 := z1 ^ ghBrev64(ghLadeBE(d + 8));
+
+    // 256-Bit-Produkt (p3:p2:p1:p0).
+    var p0: int64 := clmul(a0, h0);
+    var p1: int64 := clmulh(a0, h0) ^ clmul(a0, h1) ^ clmul(a1, h0);
+    var p2: int64 := clmulh(a0, h1) ^ clmulh(a1, h0) ^ clmul(a1, h1);
+    var p3: int64 := clmulh(a1, h1);
+
+    // Reduktion: (p3:p2) * 0x87 fuellt hoechstens 7 Bit ueber Bit 127 hinaus.
+    var s0: int64 := clmul(p2, 0x87);
+    var s1: int64 := clmulh(p2, 0x87) ^ clmul(p3, 0x87);
+    var s2: int64 := clmulh(p3, 0x87);
+    z0 := p0 ^ s0 ^ clmul(s2, 0x87);
+    z1 := p1 ^ s1;
+    i := i + 1;
+  }
+  ghSpeichereBE(z, ghBrev64(z0));
+  ghSpeichereBE(z + 8, ghBrev64(z1));
+}
