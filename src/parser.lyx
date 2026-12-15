@@ -335,7 +335,10 @@ con GI_MAX:           int64 := 4096;
 // Nennung auf den Instanznamen umgestellt. Jeder Parser, der eine Unit MIT
 // einer generischen Deklaration dieses Namens liest, legt die Instanz in
 // SEINER Tabelle an (_gtFremdeAnlegen) — im Kontext der Deklaration, so dass
-// deren private Helfer gelten. Prozessweit, denn sema, x86 und der IR-Weg
+// deren private Helfer gelten. Kennt die Deklarations-Unit ein Argument nicht
+// (#3160), bleibt die Nennung vorgemerkt (GF_FLAG_ROOT); die Wurzel-Unit legt
+// sie dann in ihrer eigenen Tabelle an (GtVorlageEinhaengen). Prozessweit, denn
+// sema, x86 und der IR-Weg
 // lesen eine importierte Unit je mit einem eigenen Parser; die anfordernde
 // Unit ist dabei immer vorher gelesen (sie nennt den Import).
 var _gtFremdBuf: int64 := 0;
@@ -348,6 +351,29 @@ var _gtFremdCap: int64 := 0;
 var _gfFremdBuf: int64 := 0;
 var _gfFremdN:   int64 := 0;
 var _gfFremdCap: int64 := 0;
+// #3160: Fremdnennungen `Box<A>` mit einem Typargument A, das in der RUFENDEN
+// Unit gilt (nicht in der Deklarations-Unit). Satz je Nennung (_gtFremdBuf,
+// GF_REC_SZ Byte): Name(0,8) des generischen Typs, Instanzname(16,24),
+// Kennung des Parsers der Nennung (32), Zustand (40: 0 = wie bisher in der
+// Deklarations-Unit anlegen, 1 = vorgemerkt fuer die Wurzel-Unit, 2 = dort
+// angelegt), Tokenindex der Nennung (48).
+con GF_REC_SZ:    int64 := 56;
+con GF_OFF_REQ:   int64 := 32;
+con GF_OFF_FLAG:  int64 := 40;
+con GF_OFF_TOK:   int64 := 48;
+con GF_FLAG_OLD:  int64 := 0;
+con GF_FLAG_ROOT: int64 := 1;
+con GF_FLAG_DONE: int64 := 2;
+// #3160: Vorlagen-Register je importierter, aus Quelltext geparster Unit.
+// Satz GV_REC_SZ Byte: Name(0,8), Knotenbereich (16), Quelltext (24),
+// gtBuf (32) und Anzahl (40), grBuf (48) und Anzahl (56), giBuf (64) und
+// Anzahl (72) -- die Instanzen, die die Unit selbst angelegt hat.
+con GV_REC_SZ:    int64 := 80;
+var _gvBuf: int64 := 0;
+var _gvN:   int64 := 0;
+var _gvCap: int64 := 0;
+var _gtIdNext: int64 := 0;   // #3160: Kennungen der Parser (Parser.gtId)
+
 // #3159: Der Quelltext enthaelt try oder throw. Gesetzt beim Parsen (_parseTry,
 // TK_THROW). ir_lower baut nur dann die Ausnahmepruefung nach jedem Aufruf ein,
 // Programme ohne Ausnahmen bleiben unveraendert. Imports werden vor den
@@ -569,6 +595,8 @@ pub type Parser = class {
   giN:   int64;
   giCap: int64;
   gtHead: int64;   // #2143: Deklarationskette waehrend _gtExpand
+  gtId: int64;     // #3160: Kennung dieses Parsers (Herkunft der Fremdnennungen)
+  rootHead: int64; // #3160: Kopf der Deklarationskette nach Parse() (Wurzel-Unit)
   // #2143: `Box<T>` in `fn f<T>` — eine Nennung, deren Typargument von einem
   // Typparameter der umgebenden Funktion abhaengt. Sie bleibt im Baum stehen
   // (Name "Box", Argumente in c1/c2) und wird je Spezialisierung im Codegen
@@ -1378,6 +1406,8 @@ pub type Parser = class {
     self.grBuf := 0; self.grN := 0; self.grCap := 0;
     self.giBuf := 0; self.giN := 0; self.giCap := 0;
     self.gtHead := 0 - 1;   // #2143
+    self.gtId := 0;         // #3160
+    self.rootHead := 0 - 1; // #3160
     self.gdBuf := 0; self.gdN := 0; self.gdCap := 0;
     self.gfBuf := 0; self.gfN := 0; self.gfCap := 0;
     self.gcBuf := 0; self.gcN := 0; self.gcCap := 0;
@@ -5921,7 +5951,9 @@ pub type Parser = class {
   // `src` (NSVal rechnet `src + Versatz`, das gilt fuer jeden Zeiger).
   //
   // Nicht umgesetzt und deshalb laut: generische Interfaces und Aliase,
-  // Ableitung von einer Instanz, zusammengesetzte Typargumente. Seit #2143
+  // Ableitung von einer Instanz, zusammengesetzte Typargumente. Seit #3160
+  // ein Typargument der RUFENDEN Unit (GtVorlageEinhaengen, je Wurzel-Unit);
+  // Seit #2143
   // umgesetzt: ein generischer Typ einer ANDEREN Unit (_gtFremdBuf, die
   // Kopie entsteht in deren Tabelle) und `Box<T>` in `fn f<T>` (gdBuf,
   // _gtAbhInstanzen; umgestellt je Spezialisierung im Codegen).
@@ -6091,6 +6123,299 @@ pub type Parser = class {
     if (cap < 8) { return 16; }
     return cap * 2;
   }
+
+  // ==================================================================
+  // #3160: Typargumente der RUFENDEN Unit. Eine Nennung `Box<Punkt>` mit
+  // einem Typ, den nur die rufende Unit kennt, wird dort instanziiert: die
+  // Vorlage kommt aus dem Register (GvRegistriere), das sema beim Import
+  // fuellt, und GtVorlageEinhaengen legt die Kopie an der Wurzel-Unit an.
+  // Vor dem Import kennt die Wurzel-Unit ihre eigenen Typen (gtHead), die
+  // Deklarations-Unit ihre -- beides entscheidet, wer eine Nennung anlegt.
+  // ==================================================================
+
+  // Ist (p,l) ein eingebauter Typname? Dieselbe Liste wie in sema ResolveType.
+  fn _gtBuiltin(p: pchar, l: int64): int64 {
+    if (self._gtSeq(p, l, "void"c, 4) != 0) { return 1; }
+    if (self._gtSeq(p, l, "bool"c, 4) != 0) { return 1; }
+    if (self._gtSeq(p, l, "int64"c, 5) != 0) { return 1; }
+    if (self._gtSeq(p, l, "int32"c, 5) != 0) { return 1; }
+    if (self._gtSeq(p, l, "int16"c, 5) != 0) { return 1; }
+    if (self._gtSeq(p, l, "int8"c, 4) != 0) { return 1; }
+    if (self._gtSeq(p, l, "i64"c, 3) != 0) { return 1; }
+    if (self._gtSeq(p, l, "i32"c, 3) != 0) { return 1; }
+    if (self._gtSeq(p, l, "i16"c, 3) != 0) { return 1; }
+    if (self._gtSeq(p, l, "i8"c, 2) != 0) { return 1; }
+    if (self._gtSeq(p, l, "uint64"c, 6) != 0) { return 1; }
+    if (self._gtSeq(p, l, "uint32"c, 6) != 0) { return 1; }
+    if (self._gtSeq(p, l, "uint16"c, 6) != 0) { return 1; }
+    if (self._gtSeq(p, l, "uint8"c, 5) != 0) { return 1; }
+    if (self._gtSeq(p, l, "u64"c, 3) != 0) { return 1; }
+    if (self._gtSeq(p, l, "u32"c, 3) != 0) { return 1; }
+    if (self._gtSeq(p, l, "u16"c, 3) != 0) { return 1; }
+    if (self._gtSeq(p, l, "u8"c, 2) != 0) { return 1; }
+    if (self._gtSeq(p, l, "pchar"c, 5) != 0) { return 1; }
+    if (self._gtSeq(p, l, "f64"c, 3) != 0) { return 1; }
+    if (self._gtSeq(p, l, "f32"c, 3) != 0) { return 1; }
+    if (self._gtSeq(p, l, "char"c, 4) != 0) { return 1; }
+    return 0;
+  }
+
+  // Ist (p,l) ein Typname einer Deklaration in der Kette head?
+  fn _gtNameDecl(head: int64, p: pchar, l: int64): int64 {
+    var d: int64 := head;
+    while (d >= 0) {
+      var k: int64 := self.NKind(d);
+      if ((k == NK_TYPE_DECL || k == NK_STRUCT_DECL || k == NK_CLASS_DECL || k == NK_ENUM_DECL
+           || k == NK_IFACE_DECL || k == NK_UTYPE_DECL || k == NK_DIM_DECL)
+          && self._gtSeq(self.NSVal(d), self.NSLen(d), p, l) != 0) { return 1; }
+      d := self.NNext(d);
+    }
+    return 0;
+  }
+
+  // Ist der Typname (p,l) in dieser Unit bekannt: eingebaut, deklariert, oder
+  // eine Instanz mit bekannten Argumenten (`Box<int64>`)?
+  fn _gtNameOk(p: int64, l: int64): int64 {
+    var k: int64 := 0;
+    while (k < l && peek8(p + k) != 60) { k += 1; }
+    if (k < l) { return self._gtArgsOk(p, l); }
+    if (self._gtBuiltin(p as pchar, l) != 0) { return 1; }
+    if (self._gtNameDecl(self.gtHead, p as pchar, l) != 0) { return 1; }
+    return 0;
+  }
+
+  // Sind alle Typargumente von "Name<A,B>" in dieser Unit bekannt?
+  fn _gtArgsOk(np: int64, nl: int64): int64 {
+    var a0: int64 := 0;
+    while (a0 < nl && peek8(np + a0) != 60) { a0 += 1; }
+    if (a0 >= nl) { return 1; }
+    var ende: int64 := nl - 1;   // das abschliessende '>'
+    var st: int64 := a0 + 1;
+    var tiefe: int64 := 0;
+    var i: int64 := a0 + 1;
+    while (i <= ende) {
+      var c: int64 := 0 - 1;
+      if (i < ende) { c := peek8(np + i); }
+      if (c == 60) { tiefe += 1; }
+      if (c == 62) { tiefe := tiefe - 1; }
+      if ((c == 44 && tiefe == 0) || i == ende) {
+        if (self._gtNameOk(np + st, i - st) == 0) { return 0; }
+        st := i + 1;
+      }
+      i += 1;
+    }
+    return 1;
+  }
+
+  // Die Argumente von "Name<A,B>" als Folge aus (Zeiger, Laenge), 16 B je
+  // Argument; die Anzahl landet in cnt. Die Zeiger zeigen in den Namen.
+  fn _gtArgsAus(np: int64, nl: int64, cnt: int64): int64 {
+    var a0: int64 := 0;
+    while (a0 < nl && peek8(np + a0) != 60) { a0 += 1; }
+    var ende: int64 := nl - 1;
+    var n: int64 := 0;
+    var ab: int64 := alloc(16 * (nl + 1));
+    var st: int64 := a0 + 1;
+    var tiefe: int64 := 0;
+    var i: int64 := a0 + 1;
+    while (i <= ende) {
+      var c: int64 := 0 - 1;
+      if (i < ende) { c := peek8(np + i); }
+      if (c == 60) { tiefe += 1; }
+      if (c == 62) { tiefe := tiefe - 1; }
+      if ((c == 44 && tiefe == 0) || i == ende) {
+        poke64(ab + n * 16, np + st);
+        poke64(ab + n * 16 + 8, i - st);
+        n += 1;
+        st := i + 1;
+      }
+      i += 1;
+    }
+    poke64(cnt, n);
+    return ab;
+  }
+
+  // Steht die Instanz (np,nl) schon in der Tabelle dieser Unit?
+  fn _gtGiHat(np: int64, nl: int64): int64 {
+    var i: int64 := 0;
+    while (i < self.giN) {
+      var ir: int64 := self.giBuf + i * GI_REC_SZ;
+      if (self._gtSeq(peek64(ir) as pchar, peek64(ir + 8), np as pchar, nl) != 0) { return 1; }
+      i += 1;
+    }
+    return 0;
+  }
+
+  // Index des Typs in gtBuf der Vorlage rv, dessen Name (np,nl) ist; -1 sonst.
+  fn _gtTemplate(rv: int64, np: int64, nl: int64): int64 {
+    var sN: int64 := peek64(rv + 16);
+    var sS: int64 := peek64(rv + 24);
+    var gB: int64 := peek64(rv + 32);
+    var gN: int64 := peek64(rv + 40);
+    var i: int64 := 0;
+    while (i < gN) {
+      var d: int64 := peek64(gB + i * GT_REC_SZ);
+      var dn: int64 := sN + d * PARSER_NODE_SIZE;
+      if (self._gtSeq((sS + peek64(dn + NODE_OFF_SVAL)) as pchar, peek64(dn + NODE_OFF_SLEN), np as pchar, nl) != 0) { return i; }
+      i += 1;
+    }
+    return 0 - 1;
+  }
+
+  // Liegt die Instanz (np,nl) in der Tabelle der Vorlage rv (also in der
+  // Deklarations-Unit)?
+  fn _gvGiHat(rv: int64, np: int64, nl: int64): int64 {
+    var gB: int64 := peek64(rv + 64);
+    var gN: int64 := peek64(rv + 72);
+    var i: int64 := 0;
+    while (i < gN) {
+      var ir: int64 := gB + i * GI_REC_SZ;
+      if (self._gtSeq(peek64(ir) as pchar, peek64(ir + 8), np as pchar, nl) != 0) { return 1; }
+      i += 1;
+    }
+    return 0;
+  }
+
+  fn _gtInListe(buf: int64, n: int64, v: int64): int64 {
+    var i: int64 := 0;
+    while (i < n) {
+      if (peek64(buf + i * 8) == v) { return 1; }
+      i += 1;
+    }
+    return 0;
+  }
+
+  // Den Knotenbereich der Vorlage gr (Satz aus gtBuf der Quelle, Register rv)
+  // in diese Unit kopieren. Typparameter werden durch die Argumente ab
+  // ersetzt, der Kopf heisst mP/mL. Hinausweisende Verweise (Attribute vor
+  // der Deklaration) entfallen, weil die Arena der Quelle nicht mehr gilt.
+  // Namen zeigen weiter auf den Quelltext der Quelle (Versatz zu self.src),
+  // der Tokenindex ist der der Nennung -- das Token der Quelle waere hier
+  // ein fremder Index. Verweise auf generische Typen im Rumpf werden danach
+  // in dieser Unit aufgeloest (dort gilt der Typ des Arguments).
+  fn _gtKlonAus(rv: int64, gr: int64, ab: int64, an: int64, mP: int64, mL: int64, tokIdx: int64): int64 {
+    var sN: int64 := peek64(rv + 16);
+    var sS: int64 := peek64(rv + 24);
+    var sGrB: int64 := peek64(rv + 48);
+    var sGrN: int64 := peek64(rv + 56);
+    var start: int64 := peek64(gr);
+    var tpHead: int64 := peek64(gr + GT_REC_OFF_TP);
+    var end: int64 := peek64(gr + GT_REC_OFF_END);
+    var len: int64 := end - start;
+    var base: int64 := self.nodeCount;
+    var i: int64 := 0;
+    while (i < len) { self._alloc(NK_INVALID, 0); i += 1; }
+    var refs: int64 := alloc(8 * (len + 1));
+    var nr: int64 := 0;
+    i := 0;
+    while (i < len) {
+      var s: int64 := sN + (start + i) * PARSER_NODE_SIZE;
+      var d: int64 := self._noff(base + i);
+      memcpy(d, s, PARSER_NODE_SIZE);
+      var f: int64 := NODE_OFF_C0;
+      while (f <= NODE_OFF_NEXT) {
+        var v: int64 := peek64(d + f);
+        if (v >= start && v < end) { poke64(d + f, v - start + base); } else { poke64(d + f, 0 - 1); }
+        f := f + 8;
+      }
+      poke64(d + NODE_OFF_TOKIDX, tokIdx);
+      if (peek64(d + NODE_OFF_SLEN) > 0) {
+        poke64(d + NODE_OFF_SVAL, peek64(s + NODE_OFF_SVAL) + sS - (self.src as int64));
+      }
+      // T -> Argument. Nur ein schlichter Typname (ohne Kinder) ist ein
+      // Typparameter; `new T()` gilt ebenso.
+      var k: int64 := peek64(d);
+      var subst: int64 := 0;
+      if (k == NK_TYPE_NAME && peek64(d + NODE_OFF_C0) < 0 && peek64(d + NODE_OFF_C1) < 0) { subst := 1; }
+      if (k == NK_NEW && peek64(d + NODE_OFF_C2) < 0) { subst := 1; }
+      if (subst != 0) {
+        var sp: int64 := sS + peek64(s + NODE_OFF_SVAL);
+        var spl: int64 := peek64(s + NODE_OFF_SLEN);
+        var tp: int64 := tpHead;
+        var ti: int64 := 0;
+        while (tp >= 0 && ti < an) {
+          var tn: int64 := sN + tp * PARSER_NODE_SIZE;
+          if (self._gtSeq((sS + peek64(tn + NODE_OFF_SVAL)) as pchar, peek64(tn + NODE_OFF_SLEN), sp as pchar, spl) != 0) {
+            poke64(d + NODE_OFF_SVAL, peek64(ab + ti * 16) - (self.src as int64));
+            poke64(d + NODE_OFF_SLEN, peek64(ab + ti * 16 + 8));
+            tp := 0 - 1;
+          } else {
+            tp := peek64(tn + NODE_OFF_NEXT);
+            ti += 1;
+          }
+        }
+      }
+      if (self._gtInListe(sGrB, sGrN, start + i) != 0) { poke64(refs + nr * 8, base + i); nr += 1; }
+      i += 1;
+    }
+    var b0: int64 := self._noff(base);
+    poke64(b0 + NODE_OFF_NEXT, 0 - 1);
+    poke64(b0 + NODE_OFF_SVAL, mP - (self.src as int64));
+    poke64(b0 + NODE_OFF_SLEN, mL);
+    // Erst eintragen, dann die Verweise aufloesen: eine Nennung derselben
+    // Instanz im eigenen Rumpf (`next: Box<T>`) findet sie so schon vor.
+    if (self.giN >= self.giCap) {
+      var nc: int64 := self.giCap * 2;
+      if (nc < 8) { nc := 8; }
+      var nb: int64 := alloc(nc * GI_REC_SZ);
+      if (self.giN > 0) { memcpy(nb, self.giBuf, self.giN * GI_REC_SZ); }
+      self.giBuf := nb; self.giCap := nc;
+    }
+    var gie: int64 := self.giBuf + self.giN * GI_REC_SZ;
+    poke64(gie, mP); poke64(gie + 8, mL); poke64(gie + 16, 0 - 1); poke64(gie + 24, base);
+    self.giN += 1;
+    var q: int64 := 0;
+    while (q < nr && self.hadError == 0) {
+      self._gtResolve(peek64(refs + q * 8));
+      q += 1;
+    }
+    free(refs, 8 * (len + 1));
+    return base;
+  }
+
+  // Den Kopf base an die Deklarationskette der Wurzel-Unit anhaengen.
+  fn _gtKettenAnhaengen(base: int64) {
+    if (self.rootHead < 0) { self.rootHead := base; return; }
+    var t: int64 := self.rootHead;
+    while (self.NNext(t) >= 0) { t := self.NNext(t); }
+    self._sn(t, base);
+  }
+
+  // Fremdnennungen aus dem Register, die diese Wurzel-Unit betreffen:
+  // vorgemerkt (GF_FLAG_ROOT) oder von der Deklarations-Unit nicht angelegt
+  // (GF_FLAG_OLD und nicht in deren Tabelle). Gibt die Anzahl angelegter
+  // Instanzen zurueck.
+  fn GtVorlageEinhaengen(rv: int64): int64 {
+    var n: int64 := 0;
+    var fi: int64 := 0;
+    while (fi < _gtFremdN && self.hadError == 0) {
+      var fr: int64 := _gtFremdBuf + fi * GF_REC_SZ;
+      var fl: int64 := peek64(fr + GF_OFF_FLAG);
+      var mp: int64 := peek64(fr + 16);
+      var ml: int64 := peek64(fr + 24);
+      if (peek64(fr + GF_OFF_REQ) == self.gtId && (fl == GF_FLAG_ROOT
+          || (fl == GF_FLAG_OLD && self._gvGiHat(rv, mp, ml) == 0))) {
+        var gi: int64 := self._gtTemplate(rv, peek64(fr) , peek64(fr + 8));
+        if (gi >= 0) {
+          if (self._gtGiHat(mp, ml) == 0) {
+            var cnt: int64 := alloc(8);
+            var ab: int64 := self._gtArgsAus(mp, ml, cnt);
+            var an: int64 := peek64(cnt);
+            free(cnt, 8);
+            var gr: int64 := peek64(rv + 32) + gi * GT_REC_SZ;
+            var base: int64 := self._gtKlonAus(rv, gr, ab, an, mp, ml, peek64(fr + GF_OFF_TOK));
+            self._gtKettenAnhaengen(base);
+          }
+          poke64(_gtFremdBuf + fi * GF_REC_SZ + GF_OFF_FLAG, GF_FLAG_DONE);
+          n += 1;
+        }
+      }
+      fi += 1;
+    }
+    return n;
+  }
+
+  // ==================================================================
 
   // #2143: die Instanzen, die die abhaengigen Nennungen (gdBuf) brauchen.
   // Ausgangspunkt sind die Aufrufe `f<A>(...)` dieser Unit mit festen
@@ -6520,56 +6845,43 @@ pub type Parser = class {
     poke8(mb + pos, 0);
 
     if (g < 0) {
-      // #2143: fremde Unit. Ein Typ DIESER Unit als Typargument waere dort
-      // unbekannt (die Instanz entsteht in der Tabelle der Deklaration) —
-      // laut, statt sema dort ueber einen fremden Namen stolpern zu lassen.
+      // #3160: ein Typargument, das in DIESER Unit deklariert ist, gehoert
+      // zur rufenden Unit: die Instanz wird dort angelegt (GtVorlageEinhaengen),
+      // nicht in der Deklarations-Unit, die es nicht kennt. Ob ein Argument dort
+      // unbekannt ist, entscheidet die Deklarations-Unit (_gtFremdeAnlegen).
+      var lokalArg: int64 := 0;
       var ea: int64 := args;
       while (ea >= 0) {
-        var ed: int64 := self.gtHead;
-        while (ed >= 0) {
-          if (self.NKind(ed) == NK_TYPE_DECL
-              && self._gtSeq(self.NSVal(ed), self.NSLen(ed), self.NSVal(ea), self.NSLen(ea)) != 0) {
-            self._gtErr(ea, "#2143: Typargument ist ein Typ dieser Unit, der generische Typ stammt aus einer anderen (dort unbekannt): "c,
-                        self.NSVal(ea), self.NSLen(ea));
-            return;
-          }
-          ed := self.NNext(ed);
-        }
-        var ei: int64 := 0;
-        while (ei < self.giN) {
-          var eir: int64 := self.giBuf + ei * GI_REC_SZ;
-          if (self._gtSeq(peek64(eir) as pchar, peek64(eir + 8), self.NSVal(ea), self.NSLen(ea)) != 0) {
-            self._gtErr(ea, "#2143: Typargument ist ein Typ dieser Unit, der generische Typ stammt aus einer anderen (dort unbekannt): "c,
-                        self.NSVal(ea), self.NSLen(ea));
-            return;
-          }
-          ei += 1;
-        }
+        if (self._gtNameDecl(self.gtHead, self.NSVal(ea), self.NSLen(ea)) != 0) { lokalArg := 1; }
         ea := self.NNext(ea);
       }
-      // Vormerken (einmal je Instanzname) und umstellen.
+      // Vormerken (einmal je Instanzname und Herkunft) und umstellen.
       var fi: int64 := 0;
       var fda: int64 := 0;
       while (fi < _gtFremdN) {
-        var fr: int64 := _gtFremdBuf + fi * 32;
-        if (self._gtSeq(peek64(fr + 16) as pchar, peek64(fr + 24), mb as pchar, pos) != 0) { fda := 1; fi := _gtFremdN; }
+        var fr: int64 := _gtFremdBuf + fi * GF_REC_SZ;
+        if (self._gtSeq(peek64(fr + 16) as pchar, peek64(fr + 24), mb as pchar, pos) != 0
+            && peek64(fr + GF_OFF_REQ) == self.gtId) { fda := 1; fi := _gtFremdN; }
         fi += 1;
       }
       if (fda == 0) {
         if (_gtFremdN >= _gtFremdCap) {
           var fc: int64 := _gtFremdCap * 2;
           if (fc < 16) { fc := 16; }
-          var fb: int64 := alloc(fc * 32);
-          if (_gtFremdN > 0) { memcpy(fb, _gtFremdBuf, _gtFremdN * 32); }
+          var fb: int64 := alloc(fc * GF_REC_SZ);
+          if (_gtFremdN > 0) { memcpy(fb, _gtFremdBuf, _gtFremdN * GF_REC_SZ); }
           _gtFremdBuf := fb; _gtFremdCap := fc;
         }
         var nl0: int64 := self.NSLen(r);
         var nb0: int64 := alloc(nl0 + 1);
         memcpy(nb0, self.NSVal(r) as int64, nl0);
         poke8(nb0 + nl0, 0);
-        var nr0: int64 := _gtFremdBuf + _gtFremdN * 32;
+        var nr0: int64 := _gtFremdBuf + _gtFremdN * GF_REC_SZ;
         poke64(nr0, nb0); poke64(nr0 + 8, nl0);
         poke64(nr0 + 16, mb); poke64(nr0 + 24, pos);
+        poke64(nr0 + GF_OFF_REQ, self.gtId);
+        if (lokalArg != 0) { poke64(nr0 + GF_OFF_FLAG, GF_FLAG_ROOT); } else { poke64(nr0 + GF_OFF_FLAG, GF_FLAG_OLD); }
+        poke64(nr0 + GF_OFF_TOK, self.NTokIdx(r));
         _gtFremdN := _gtFremdN + 1;
       }
       poke64(self._noff(r) + NODE_OFF_SVAL, mb - (self.src as int64));
@@ -6628,12 +6940,18 @@ pub type Parser = class {
   fn _gtFremdeAnlegen() {
     var fi: int64 := 0;
     while (fi < _gtFremdN && self.hadError == 0) {
-      var fr: int64 := _gtFremdBuf + fi * 32;
+      var fr: int64 := _gtFremdBuf + fi * GF_REC_SZ;
       var g: int64 := self._gtFind(peek64(fr) as pchar, peek64(fr + 8));
       if (g >= 0) {
         var mp: int64 := peek64(fr + 16);
         var ml: int64 := peek64(fr + 24);
+        // #3160: ein Argument, das diese Unit nicht kennt (und kein eingebauter
+        // Typ ist), gehoert zur rufenden Unit -- dort wird die Instanz angelegt.
+        if (peek64(fr + GF_OFF_FLAG) == GF_FLAG_OLD && self._gtArgsOk(mp, ml) == 0) {
+          poke64(fr + GF_OFF_FLAG, GF_FLAG_ROOT);
+        }
         var schon: int64 := 0;
+        if (peek64(fr + GF_OFF_FLAG) != GF_FLAG_OLD) { schon := 1; }
         var ii: int64 := 0;
         while (ii < self.giN) {
           var ir: int64 := self.giBuf + ii * GI_REC_SZ;
@@ -6736,6 +7054,8 @@ pub type Parser = class {
   }
 
   fn Parse(): int64 {
+    _gtIdNext := _gtIdNext + 1;   // #3160: Kennung dieses Parsers
+    self.gtId := _gtIdNext;
     // Use 0-1 (= -1) as sentinel: bootstrap miscompiles literal -1 as 0 (known bug).
     // Check head < 0 (not == -1) so node index 0 doesn't trigger the "unset" branch.
     var head: int64 := 0 - 1;
@@ -7193,7 +7513,9 @@ pub type Parser = class {
     }
 
     if (self.hadError != 0) { return head; }
-    return self._gtExpand(head);   // #2134
+    var gtKopf: int64 := self._gtExpand(head);   // #2134
+    self.rootHead := gtKopf;                      // #3160
+    return gtKopf;
   }
 
   // ============================================================================
@@ -7588,4 +7910,47 @@ pub fn LyxF64Bits(src: pchar, off: int64, len: int64): int64 {
   var be: int64 := e + 1075;
   if (be >= 2047) { return vorz | (2047 << 52); }
   return vorz | (be << 52) | (q - (1 << 52));
+}
+
+// #3160: Vorlagen-Register. sema traegt jede aus Quelltext geparste Unit ein,
+// die Wurzel-Unit holt sich daraus die Vorlage bei einem Import (GvSuche).
+pub fn GvGleich(a: pchar, al: int64, b: pchar, bl: int64): int64 {
+  if (al != bl) { return 0; }
+  var i: int64 := 0;
+  while (i < al) {
+    if (peek8((a as int64) + i) != peek8((b as int64) + i)) { return 0; }
+    i += 1;
+  }
+  return 1;
+}
+
+pub fn GvRegistriere(nm: pchar, nl: int64, p: Parser) {
+  if (_gvN >= _gvCap) {
+    var nc: int64 := _gvCap * 2;
+    if (nc < 8) { nc := 8; }
+    var nb: int64 := alloc(nc * GV_REC_SZ);
+    if (_gvN > 0) { memcpy(nb, _gvBuf, _gvN * GV_REC_SZ); }
+    _gvBuf := nb; _gvCap := nc;
+  }
+  var nk: int64 := alloc(nl + 1);
+  memcpy(nk, nm as int64, nl);
+  poke8(nk + nl, 0);
+  var r: int64 := _gvBuf + _gvN * GV_REC_SZ;
+  poke64(r, nk); poke64(r + 8, nl);
+  poke64(r + 16, p.nodes); poke64(r + 24, p.src as int64);
+  poke64(r + 32, p.gtBuf); poke64(r + 40, p.gtN);
+  poke64(r + 48, p.grBuf); poke64(r + 56, p.grN);
+  poke64(r + 64, p.giBuf); poke64(r + 72, p.giN);
+  _gvN := _gvN + 1;
+}
+
+// Register-Satz der Unit nm, 0 wenn keine registriert ist.
+pub fn GvSuche(nm: pchar, nl: int64): int64 {
+  var i: int64 := 0;
+  while (i < _gvN) {
+    var r: int64 := _gvBuf + i * GV_REC_SZ;
+    if (GvGleich(peek64(r) as pchar, peek64(r + 8), nm, nl) != 0) { return r; }
+    i += 1;
+  }
+  return 0;
 }

@@ -16,6 +16,8 @@
 #       einer anderen Unit — galt als Adresse (SIGSEGV auf arm64/riscv).
 #   dazu aus #2134 laut abgewiesen und jetzt umgesetzt:
 #   (5) ein generischer Typ einer ANDEREN Unit (`import gt; Box<int64>`);
+#       bis 1.3.4L zusaetzlich: ein Typargument der rufenden Unit abgewiesen
+#       (#2143/#3160, jetzt gueltig -- siehe generics_cross_unit_3160_test.sh);
 #   (6) ein generischer Typ ueber den Typparameter einer generischen
 #       Funktion (`Box<T>` in `fn f<T>`), auch ueber Unit-Grenzen.
 #
@@ -362,8 +364,19 @@ fn main(): int64 {
 }
 EOF
 pruefe "(5) generischer Typ einer anderen Unit (privater Helfer, geschachtelt)" main.lyx "40|5|11|20|21|5|" "$TMP/u5"
-printf 'import gt;\ntype P = class {\n  x: int64;\n};\nfn main(): int64 {\n  var b: Box<P> := new Box<P>();\n  return 0;\n}\n' > "$TMP/u5/eigen.lyx"
-abgewiesen "(5) Gegenseite: Typ der rufenden Unit als Argument" eigen.lyx "Typargument ist ein Typ dieser Unit" "$TMP/u5"
+# #3160: der Typ der RUFENDEN Unit ist jetzt ein gueltiges Typargument. Die
+# Vorlage hat hier keinen privaten Helfer (der stuende in der Wurzel nicht
+# sichtbar, siehe tests/generics_cross_unit_3160_test.sh).
+cat > "$TMP/u5/gt2.lyx" <<'EOF2'
+unit gt2;
+pub type Box<T> = class {
+  v: T;
+  fn Get(): T { return self.v; }
+  fn Put(x: T) { self.v := x; }
+};
+EOF2
+printf 'import gt2;\ntype P = class {\n  x: int64;\n};\nfn main(): int64 {\n  var b: Box<P> := new Box<P>();\n  var p: P := new P();\n  p.x := 7;\n  b.Put(p);\n  var q: P := b.Get();\n  PrintLn(StrFromInt(q.x));\n  return 0;\n}\n' > "$TMP/u5/eigen.lyx"
+pruefe "(5) Typ der rufenden Unit als Argument (#3160)" eigen.lyx "7|" "$TMP/u5"
 
 # ── (6) Box<T> in fn f<T> ───────────────────────────────────────────────────
 cat > "$TMP/abh.lyx" <<'EOF'
