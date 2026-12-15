@@ -1,0 +1,134 @@
+// std/meta/anneal.lyx
+// Simuliertes Abkuehlen und Bergsteigen mit Zufallsneustart (Issue #2850).
+//
+// Problemdefinition ueber Funktionszeiger (Lyx hat keine Closures; der
+// Kontextzeiger ctx reicht die Problemdaten durch, wie in std.numeric):
+//   obj(state, ctx): f64              Zielwert, minimiert
+//   nb(src, dst, ctx): void           schreibt einen Nachbarn von src nach dst;
+//                                     die Zufallsziehung macht die Nachbarfunktion
+//                                     selbst (ProbRandInt / ProbRandUniform)
+// Zustand: sz Bytes Rohspeicher, vom Problem bestimmt.
+//
+// Abweichung vom Issue: kein gemeinsames MetaProblem-Struct, weil Funktions-
+// zeiger nicht sauber in Speicher abgelegt werden koennen; die Parameter sind
+// dieselben Bausteine, nur direkt uebergeben.
+
+unit std.meta.anneal;
+
+import std.alloc;
+import std.math;
+import std.mathx;
+import std.prob;
+
+fn META_SCHED_GEOM(): int64 { return 0; }
+fn META_SCHED_LINEAR(): int64 { return 1; }
+
+fn _metaFail(msg: pchar): void {
+  PrintStr("std.meta: "c);
+  PrintStr(msg);
+  PrintStr("\n"c);
+  exit(1);
+}
+
+fn _metaCopy(src: int64, dst: int64, sz: int64): void {
+  var i: int64 := 0;
+  while (i < sz) {
+    poke8(dst + i, peek8(src + i) & 255);
+    i := i + 1;
+  }
+}
+
+// Simuliertes Abkuehlen (Minimierung). out (sz Bytes) erhaelt den besten Zustand.
+// Annahme: Verbesserungen immer, Verschlechterung um d mit exp(-d/T), nur wenn
+// d/T unter 700 liegt; darueber wird sicher abgelehnt, statt eine Rechnung
+// mit Unterlauf still zu verwerfen. sched: META_SCHED_GEOM (T *= alpha) oder
+// META_SCHED_LINEAR (T = t0 * (1 - k/maxIter)). Rueckgabe: Bestwert.
+pub fn MetaAnneal(sz: int64, x0: int64, obj: fn(int64, int64): f64, nb: fn(int64, int64, int64): void,
+                  ctx: int64, t0: f64, alpha: f64, sched: int64, maxIter: int64, seed: int64, out: int64): f64 {
+  if (sz < 1 || maxIter < 0 || t0 < 0.0) { _metaFail("MetaAnneal: ungueltige Parameter"c); }
+  if (sched == META_SCHED_GEOM() && (alpha <= 0.0 || alpha > 1.0)) { _metaFail("MetaAnneal: alpha ausserhalb (0,1]"c); }
+  ProbSeed(seed);
+  var cur: int64 = alloc(sz);
+  var cand: int64 = alloc(sz);
+  var best: int64 = alloc(sz);
+  if (cur == 0 || cand == 0 || best == 0) { _metaFail("alloc fuer Zustand fehlgeschlagen"c); }
+  _metaCopy(x0, cur, sz);
+  _metaCopy(x0, best, sz);
+  var fcur: f64 = obj(cur, ctx);
+  var fbest: f64 = fcur;
+  var t: f64 = t0;
+  var it: int64 := 0;
+  while (it < maxIter) {
+    nb(cur, cand, ctx);
+    var fc: f64 = obj(cand, ctx);
+    var d: f64 = fc - fcur;
+    var accept: bool = d <= 0.0;
+    if (!accept && t > 0.0 && d / t < 700.0) {
+      accept := ProbRandUniform() < MxExp(0.0 - d / t);
+    }
+    if (accept) {
+      _metaCopy(cand, cur, sz);
+      fcur := fc;
+      if (fcur < fbest) {
+        _metaCopy(cur, best, sz);
+        fbest := fcur;
+      }
+    }
+    if (sched == META_SCHED_GEOM()) { t := t * alpha; }
+    else { t := t0 * (1.0 - ((it + 1) as f64) / (maxIter as f64)); }
+    it := it + 1;
+  }
+  _metaCopy(best, out, sz);
+  free(cur, sz);
+  free(cand, sz);
+  free(best, sz);
+  return fbest;
+}
+
+// Starttemperatur aus nSamples Nachbarschaftsschritten von x0: so waehlen, dass
+// die mittlere Verschlechterung d mit exp(-d/T0) = acceptTarget angenommen
+// wird, T0 = mean(d+) / (-ln acceptTarget). d+ sind nur die Verschlechterungen.
+// Rueckgabe 0.0, wenn kein Schritt verschlechtert (dann ist Abkuehlen nicht
+// noetig). acceptTarget in (0,1).
+pub fn MetaAnnealT0Estimate(sz: int64, x0: int64, obj: fn(int64, int64): f64, nb: fn(int64, int64, int64): void,
+                            ctx: int64, nSamples: int64, acceptTarget: f64, seed: int64): f64 {
+  if (acceptTarget <= 0.0 || acceptTarget >= 1.0) { _metaFail("T0: acceptTarget ausserhalb (0,1)"c); }
+  if (nSamples < 1) { _metaFail("T0: nSamples < 1"c); }
+  ProbSeed(seed);
+  var cand: int64 = alloc(sz);
+  if (cand == 0) { _metaFail("alloc fuer T0-Schaetzung fehlgeschlagen"c); }
+  var f0: f64 = obj(x0, ctx);
+  var sum: f64 = 0.0;
+  var cnt: int64 := 0;
+  var k: int64 := 0;
+  while (k < nSamples) {
+    nb(x0, cand, ctx);
+    var d: f64 = obj(cand, ctx) - f0;
+    if (d > 0.0) { sum := sum + d; cnt := cnt + 1; }
+    k := k + 1;
+  }
+  free(cand, sz);
+  if (cnt == 0) { return 0.0; }
+  return (sum / (cnt as f64)) / (0.0 - MxLog(acceptTarget));
+}
+
+// Mehrere Abkuehlungen mit Seeds seed, seed+1, ...; bester Fund ueber alle.
+pub fn MetaAnnealRestart(sz: int64, x0: int64, obj: fn(int64, int64): f64, nb: fn(int64, int64, int64): void,
+                         ctx: int64, t0: f64, alpha: f64, sched: int64, maxIter: int64, seed: int64,
+                         nRestarts: int64, out: int64): f64 {
+  if (nRestarts < 1) { _metaFail("MetaAnnealRestart: nRestarts < 1"c); }
+  var tmp: int64 = alloc(sz);
+  if (tmp == 0) { _metaFail("alloc fuer Neustart fehlgeschlagen"c); }
+  var bestF: f64 = 0.0;
+  var r: int64 := 0;
+  while (r < nRestarts) {
+    var f: f64 = MetaAnneal(sz, x0, obj, nb, ctx, t0, alpha, sched, maxIter, seed + r, tmp);
+    if (r == 0 || f < bestF) {
+      bestF := f;
+      _metaCopy(tmp, out, sz);
+    }
+    r := r + 1;
+  }
+  free(tmp, sz);
+  return bestF;
+}
