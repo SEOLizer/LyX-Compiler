@@ -3342,6 +3342,15 @@ pub type IRLower = class {
       // WP-OPCODE-REST: Integer-Div/Mod durch 0 → kontrollierter ASSERT_NOT_ZERO (Panic) statt SIGFPE.
       if iro == IRO_DIV || iro == IRO_MOD {
         self.irAddInstrDirect(IRO_ASSERT_NOT_ZERO, -1, t2, -1, 0);
+        // #3148: vorzeichenlose Division. Bis 1.3.4B wurde hier IMMER die
+        // vorzeichenbehaftete Form gewaehlt: `x / 2` mit x = 2^64-2 lieferte
+        // auf arm64/riscv/lyxos/wasm32 einen negativen Wert, `x % 10` -2.
+        // Entschieden wird wie auf x86 (codegen_x86.lyx, cg_isUnsignedExpr
+        // des LINKEN Operanden -- anders als beim Vergleich, der beide
+        // Seiten fragt); die beiden muessen uebereinstimmen.
+        if self._irVorzeichenlos(self.nodeC0(expr)) != 0 {
+          return self._udivMod(t1, t2, iro == IRO_MOD);
+        }
       }
       // #2199: Bei einer SIMD-Operation traegt imm die Elementbreite — das
       // Backend kann sie dem Opcode nicht ansehen (IRO_SIMD_ADD gilt fuer f32
@@ -3355,6 +3364,45 @@ pub type IRLower = class {
       self.irAddInstrDirect(iro, dest, t1, t2, immBreite);
     }
     return dest;
+  }
+
+  // #3148: vorzeichenlose Division/Modulo aus vorhandenen Opcodes. Es gibt
+  // keinen IRO_DIV_U: jeder neue Opcode waere in sechs Backends nachzuziehen,
+  // und ein Backend, das ihn nicht kennt, faellt erfahrungsgemaess still durch
+  // (#1789, #2882) -- gesenkt wird deshalb hier, wie bei T1 (siehe oben).
+  //
+  //   b >= 2^63 (als int64 negativ):  q = (a >=u b) ? 1 : 0
+  //   b <  2^63, a <  2^63:           q = a / b          (beides nichtnegativ)
+  //   b <  2^63, a >= 2^63:           q = ((a >>u 1) / b) << 1,
+  //                                   r = a - q*b, und r >=u b => q + 1
+  // Die Korrektur genuegt EINMAL: (a>>1)/b ist hoechstens um 1 zu klein
+  // nach dem Verdoppeln, der Rest r liegt damit unter 2b.
+  // Der Modulo ist a - q*b. Der Divisor ist bereits auf 0 geprueft.
+  fn _udivMod(a: int64, b: int64, istMod: int64): int64 {
+    var res: int64 := self.allocTemp();
+    var lBGross: int64 := self.genLabel();
+    var lAGross: int64 := self.genLabel();
+    var lEnde: int64 := self.genLabel();
+    self.irAddInstrDirect(IRO_BR_TRUE, -1,
+      self._t1Rechnung(IRO_CMP_LT, b, self._konst(0)), -1, lBGross);
+    self.irAddInstrDirect(IRO_BR_TRUE, -1,
+      self._t1Rechnung(IRO_CMP_LT, a, self._konst(0)), -1, lAGross);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, res, self._t1Rechnung(IRO_DIV, a, b), -1, 0);
+    self.irAddInstrDirect(IRO_JMP, -1, -1, -1, lEnde);
+    self.irEmitLabel(lAGross);
+    var h: int64 := self._t1Rechnung(IRO_SHR, a, self._konst(1));
+    var q: int64 := self._t1Rechnung(IRO_SHL, self._t1Rechnung(IRO_DIV, h, b), self._konst(1));
+    var r: int64 := self._t1Rechnung(IRO_SUB, a, self._t1Rechnung(IRO_MUL, q, b));
+    var korr: int64 := self._t1Rechnung(IRO_CMP_UGE, r, b);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, res, self._t1Rechnung(IRO_ADD, q, korr), -1, 0);
+    self.irAddInstrDirect(IRO_JMP, -1, -1, -1, lEnde);
+    self.irEmitLabel(lBGross);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, res, self._t1Rechnung(IRO_CMP_UGE, a, b), -1, 0);
+    self.irEmitLabel(lEnde);
+    if istMod != 0 {
+      return self._t1Rechnung(IRO_SUB, a, self._t1Rechnung(IRO_MUL, res, b));
+    }
+    return res;
   }
 
   // #2153: Ist der Ausdruck NACHWEISLICH ganzzahlig? Literal, Bezeichner mit
@@ -10944,6 +10992,28 @@ pub type IRLower = class {
     // WP-VMT-lyxos: Klassen MIT virtueller Methode reservieren Offset 0 für die type-id
     // (= NK_TYPE_DECL-Node-Index), Felder ab +8. new schreibt die type-id nach obj[0].
     var dest: int64 := self.allocTemp();
+    // #3176: `new T[n]` (iVal-Bit 8, Anzahl in c1) und `new T[](n)` (zusaetzlich
+    // Bit 32: Kapazitaet n, Laenge 0). Bis 1.3.4B ignorierte dieser Weg die
+    // Marke und belegte EINE Zelle ohne Kopf: `len(d)` las [p+8] ins Leere und
+    // meldete still 0, jede Schleife ueber die Laenge lief null Runden.
+    // Dieselbe Ablage wie cg_genArrayNewEx auf x86 -- {cap,len}-Kopf, dann n
+    // Slots zu 8 Byte --, die beiden muessen uebereinstimmen. Auch die
+    // Ablehnung von n <= 0 ist dieselbe (dort "Laenge muss > 0 sein").
+    if (self.nodeIVal(expr) & 8) != 0 {
+      var anN: int64 := self.lowerExpr(self.nodeC1(expr));
+      self.irAddInstrDirect(IRO_ASSERT_TRUE, -1,
+        self._t1Rechnung(IRO_CMP_GT, anN, self._konst(0)), -1, 0);
+      var anBytes: int64 := self._t1Rechnung(IRO_ADD,
+        self._t1Rechnung(IRO_SHL, anN, self._konst(3)), self._konst(16));
+      self.irAddInstrDirect(IRO_ALLOC, dest, anBytes, -1, 0);
+      self.irAddInstrDirect(IRO_STORE_FIELD, 0, anN, dest, 0);              // cap
+      if (self.nodeIVal(expr) & 32) != 0 {
+        self.irAddInstrDirect(IRO_STORE_FIELD, 8, self._konst(0), dest, 0); // len = 0
+      } else {
+        self.irAddInstrDirect(IRO_STORE_FIELD, 8, anN, dest, 0);            // len = n
+      }
+      return dest;
+    }
     // WP-XMOD-OOP: Typ über globales Registry auflösen (auch IMPORTIERTE Klassen) → korrekte
     // Größe/VMT/type-id. type-id = globaler Registry-Index g (modul-unabhängig, konsistent mit
     // virtueller Dispatch). Vorher: _findTypeDecl(cwd) → importierte Klasse = Default-Größe 8.
