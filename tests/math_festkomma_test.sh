@@ -190,22 +190,18 @@ fn main(): int64 {
 # 0.779688, also ein Wert fuer einen ANDEREN Winkel, der brav im Wertebereich
 # liegt. Ein Test, der nur den Bereich prueft, kann das nicht sehen.
 #
-# Die Reduktion traegt jetzt bis TrigMaxArg() = 2^40; darueber wird NaN
-# geliefert, statt einen falschen Wert ohne Hinweis zurueckzugeben. Geprueft
-# wird deshalb beides: unterhalb der Grenze ein Wert im Bereich, oberhalb die
-# MELDUNG. NaN vergleicht sich mit nichts, `v != v` erkennt es.
-out "#1537/#1829: SinF64 im Bereich, jenseits der Grenze gemeldet" 'import std.io;
+# Bis #2899 meldete die Funktion jenseits von 2^40 NaN; seit Payne-Hanek steht
+# dort der richtige Wert (mpmath: sin(1e16) = 0.7797, cos(1e16) = -0.6262).
+out "#1537/#2899: SinF64 im Bereich und bei 1e16 richtig" 'import std.io;
 import std.math;
 fn main(): int64 {
-  var s: f64 := SinF64(1.0e16);
-  var c: f64 := CosF64(1.0e16);
-  if (s != s) { PrintStr("sin gemeldet "); } else { PrintStr("sin STILL FALSCH "); }
-  if (c != c) { PrintStr("cos gemeldet "); } else { PrintStr("cos STILL FALSCH "); }
+  PrintStr(FloatToStr(SinF64(1.0e16), 4)); PrintStr(" ");
+  PrintStr(FloatToStr(CosF64(1.0e16), 4)); PrintStr(" ");
   var u: f64 := SinF64(1000000.0);
   if (u >= 0.0 - 1.0 && u <= 1.0) { PrintStr("bereich ok "); } else { PrintStr("bereich RAUS "); }
   PrintLn(FloatToStr(SinF64(3.141592653589793), 4));
   return 0;
-}' "sin gemeldet cos gemeldet bereich ok 0.0000"
+}' "0.7797 -0.6262 bereich ok 0.0000"
 
 out "#1540: TruncF64 jenseits von 2^63" 'import std.io;
 import std.math;

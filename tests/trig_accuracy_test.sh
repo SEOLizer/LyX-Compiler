@@ -180,21 +180,19 @@ PY
 fi
 
 # ---------------------------------------------------------------------------
-# #1829: grosse Argumente — melden statt raten
+# #1829/#2899: grosse Argumente — der richtige Wert, nicht irgendeiner
 # ---------------------------------------------------------------------------
-# SinF64(1e16) lieferte 0.909297. Das ist sin(2): die Reduktion hatte bei
-# dieser Groesse keine Stellen mehr uebrig, und das Ergebnis gehoerte zu einem
-# ANDEREN Winkel — ohne jeden Hinweis.
-#
-# Die Reduktion ist jetzt dreistufig (Cody-Waite) und traegt bis TrigMaxArg()
-# = 2^40; darueber wird NaN geliefert. Geprueft wird beides, denn eine
-# Reduktion allein waere hier nicht zu haben: fuer 1e16 braeuchte es
-# Payne-Hanek mit vielen Stellen von pi.
-grenze() { # name, lyx-ausdruck, erwartung: NAN oder ZAHL
-  { echo 'import std.math;'
+# SinF64(1e16) lieferte 0.909297 = sin(2). Bis #2899 meldete die Funktion ab
+# 2^40 NaN; seit Payne-Hanek rechnet sie dort. Geprueft wird der WERT auf neun
+# Stellen (Sollwerte: mpmath, 60 Stellen).
+wert() { # name, lyx-ausdruck, floor(soll * 1e9)
+  { echo 'import std.io;'
+    echo 'import std.math;'
     echo 'fn main(): int64 {'
-    echo "  var v: f64 := $2;"
-    echo '  if (v != v) { PrintLn("NAN"c); } else { PrintLn("ZAHL"c); }'
+    echo "  var v: f64 := $2 * 1000000000.0;"
+    echo '  var i: int64 := v as int64;'
+    echo '  if (v < 0.0 && (i as f64) != v) { i := i - 1; }'
+    echo '  PrintInt(i); PrintLn(""c);'
     echo '  return 0;'
     echo '}'
   } > "$TMP/g.lyx"
@@ -202,15 +200,14 @@ grenze() { # name, lyx-ausdruck, erwartung: NAN oder ZAHL
     no "$1" "uebersetzt nicht"; return
   fi
   got="$(timeout 60 "$TMP/g" 2>&1)"
-  if [ "$got" = "$3" ]; then ok "$1 ($got)"; else no "$1" "$got, erwartet $3"; fi
+  if [ "$got" = "$3" ]; then ok "$1"; else no "$1" "$got, erwartet $3"; fi
 }
 
-grenze "sin(1e16) meldet statt sin(2) zu liefern"  "SinF64(10000000000000000.0)"  "NAN"
-grenze "cos(1e16) meldet ebenso"                   "CosF64(10000000000000000.0)"  "NAN"
-grenze "tan(1e16) erbt die Meldung"                "TanF64(10000000000000000.0)"  "NAN"
-grenze "sin an der Grenze 2^40 rechnet noch"       "SinF64(1099511627776.0)"      "ZAHL"
-grenze "sin knapp darueber meldet"                 "SinF64(1099511627777.0)"      "NAN"
-grenze "negative Argumente ebenso"                 "SinF64(0.0 - 10000000000000000.0)" "NAN"
+wert "sin(1e16) = 0.779688007" "SinF64(10000000000000000.0)" "779688006"
+wert "cos(1e16) = -0.626168198" "CosF64(10000000000000000.0)" "-626168199"
+wert "tan(1e16) = -1.245173436" "TanF64(10000000000000000.0)" "-1245173436"
+wert "sin knapp ueber 2^40 = -0.988311260" "SinF64(1099511627777.0)" "-988311260"
+wert "sin(-1e16) = -0.779688007" "SinF64(0.0 - 10000000000000000.0)" "-779688007"
 
 # Der uebliche Bereich darf davon nichts merken.
 check_point "#1829: sin(1e9) bleibt genau"  "SinF64(1000000000.0)"  "math.sin(1e9)"
