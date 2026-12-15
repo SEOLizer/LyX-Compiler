@@ -48,7 +48,110 @@ pruefe() {  # name, datei, soll — Ausgabe auf allen Zielen, gleich dem Sollwer
   done
 }
 
-# ── (1) Paar<A,B> mit Zahlen, Gleitkomma und eigenem Struct ─────────────────
+# ── (1) Gegenprobe Liste<int64> gegen ListInt64 ─────────────────────────────
+cat > "$TMP/gegenprobe.lyx" <<'EOF'
+import std.liste;
+import std.list;
+fn main(): int64 {
+  var l: Liste<int64> := new Liste<int64>();
+  l.Init();
+  var h: int64 := ListInt64New();
+  var s: int64 := 1;
+  var i: int64 := 0;
+  var diff: int64 := 0;
+  while (i < 1000) {
+    s := (s * 1103515245 + 12345) % 2147483648;
+    var op: int64 := s % 4;
+    if (op == 0 || l.Len() == 0) {
+      l.Add(s % 1000);
+      ListInt64Add(h, s % 1000);
+    } else if (op == 1) {
+      var k: int64 := s % l.Len();
+      l.Setze(k, s % 777);
+      ListInt64Set(h, k, s % 777);
+    } else {
+      var k2: int64 := s % l.Len();
+      if (l.Get(k2) != ListInt64Get(h, k2)) { diff += 1; }
+    }
+    i += 1;
+  }
+  var sum: int64 := 0;
+  var j: int64 := 0;
+  while (j < l.Len()) {
+    if (l.Get(j) != ListInt64Get(h, j)) { diff += 1; }
+    sum += ListInt64Get(h, j);
+    j += 1;
+  }
+  var n1: int64 := l.Len();
+  var n2: int64 := ListInt64Len(h);
+  PrintLn(StrFromInt(n1));
+  PrintLn(StrFromInt(n2));
+  PrintLn(StrFromInt(sum));
+  PrintLn(StrFromInt(diff));
+  return 0;
+}
+EOF
+pruefe "(1) Liste<int64> gegen ListInt64: 1000 Schritte, 0 Abweichungen" gegenprobe.lyx "251|251|109368|0|"
+
+# ── (2) Liste: Wachstum ueber 4 und 8 hinaus, Setze innerhalb ──────────────
+cat > "$TMP/grenzen.lyx" <<'EOF'
+import std.liste;
+fn main(): int64 {
+  var l: Liste<int64> := new Liste<int64>();
+  l.Init();
+  var i: int64 := 0;
+  while (i < 10) { l.Add(i * 3); i += 1; }
+  l.Setze(2, 77);
+  var n: int64 := l.Len();
+  var g2: int64 := l.Get(2);
+  var g9: int64 := l.Get(9);
+  PrintLn(StrFromInt(n));
+  PrintLn(StrFromInt(g2));
+  PrintLn(StrFromInt(g9));
+  return 0;
+}
+EOF
+pruefe "(2) Liste<int64>: Wachstum ueber 4 und 8, Setze innerhalb" grenzen.lyx "10|77|27|"
+
+# ── (2b) Liste: Get ausserhalb bricht laut ab (Meldung, rc 1), nicht still ──
+cat > "$TMP/ausserhalb.lyx" <<'EOF'
+import std.liste;
+fn main(): int64 {
+  var l: Liste<int64> := new Liste<int64>();
+  l.Init();
+  l.Add(5);
+  var g: int64 := l.Get(1);
+  PrintLn(StrFromInt(g));
+  return 0;
+}
+EOF
+for t in linux arm64 riscv; do
+  rm -f "$TMP/p"
+  if ! uebersetze "$t" ausserhalb.lyx "$TMP/p"; then nok "(2b) Get ausserhalb [$t]: uebersetzt nicht"; continue; fi
+  aus="$(lauf $t "$TMP/p" 2>/dev/null)"; lauf $t "$TMP/p" >/dev/null 2>&1; rc=$?
+  if [ "$rc" = 1 ] && [ "$aus" = "Liste.Get: Index ausserhalb der Liste" ]; then ok "(2b) Get ausserhalb [$t]: laut, rc=1"
+  else nok "(2b) Get ausserhalb [$t]: rc=$rc [$aus]"; fi
+done
+
+# ── (3) Liste<f64>: Gleitkommaelemente ──────────────────────────────────────
+cat > "$TMP/fliste.lyx" <<'EOF'
+import std.liste;
+fn main(): int64 {
+  var l: Liste<f64> := new Liste<f64>();
+  l.Init();
+  l.Add(1.5);
+  l.Add(2.5);
+  var g: f64 := l.Get(1);
+  var n: int64 := l.Len();
+  var d: int64 := (g * 2.0) as int64;
+  PrintLn(StrFromInt(d));
+  PrintLn(StrFromInt(n));
+  return 0;
+}
+EOF
+pruefe "(3) Liste<f64>" fliste.lyx "5|2|"
+
+# ── (1b) Paar<A,B> mit Zahlen, Gleitkomma und eigenem Struct ─────────────────
 cat > "$TMP/paar.lyx" <<'EOF'
 import std.paar;
 type Punkt = struct { x: int64; y: f64; };
