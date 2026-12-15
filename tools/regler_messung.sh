@@ -7,15 +7,16 @@
 # nicht die Vorgabe.
 #
 # Urteil ("erreicht"): median(Regler) <= median(beste feste) + RAUSCH. RAUSCH ist die
-# Spannweite (max - min) der Laeufe der besten festen Konfiguration in dieser Form:
-# alles, was unter dieser Streuung liegt, ist auf dieser Maschine keine Aussage.
+# Spannweite der mittleren 60 % der Laeufe der besten festen Konfiguration (ohne Ausreisser
+# an beiden Enden, Begruendung in tools/rt_abnahme.sh). Unter dieser Streuung ist keine Aussage.
+# LAST: loadavg (1 min) ueber RT_LAST_MAX (Standard 0,25 je CPU) -> NICHT MESSBAR (rc 2).
 #
 # Exit-Codes (eindeutig):
 #   0  GATE GRUEN   alle gemessenen Formen erreicht, Pruefsummen gleich
 #   1  GATE ROT     mindestens eine Form langsamer ueber dem Rauschen, ODER
 #                   eine Pruefsumme weicht ab (Ergebnis falsch)
 #   2  NICHT MESSBAR  weniger als 8 logische CPUs online (Regler laeuft mit 8 Arbeitern),
-#                   oder die Probe laesst sich nicht uebersetzen
+#                   Last zu hoch, oder die Probe laesst sich nicht uebersetzen
 #
 # Formen (siehe tests/rt_regler_3014_probe.lyx):
 #   gleich      gleich lange Aufgaben, volle Maschine
@@ -41,6 +42,13 @@ FORMEN="${*:-gleich schief schwankend}"
 ORDNUNG="$(lscpu -p=CPU,CORE --online 2>/dev/null | grep -v '^#' | sort -t, -k2,2n -k1,1n |
   awk -F, '{ if (!($2 in s)) { s[$2]=1; print $1 } else { rest[++r]=$1 } } END { for (i=1;i<=r;i++) print rest[i] }')"
 MAXN="$(printf '%s\n' "$ORDNUNG" | grep -c .)"
+if [ "${RT_LAST_PRUEFEN:-1}" != 0 ]; then
+  LAST_MAX="${RT_LAST_MAX:-$(awk -v c="$MAXN" 'BEGIN { printf "%.2f", c * 0.25 }')}"
+  if awk -v l="$(last1)" -v m="$LAST_MAX" 'BEGIN { exit !(l > m) }'; then
+    echo "NICHT MESSBAR: loadavg(1 min) $(last1) > $LAST_MAX: andere Last auf der Maschine, Gate ausgesetzt"
+    exit 2
+  fi
+fi
 if [ "$MAXN" -lt 8 ]; then
   echo "NICHT MESSBAR: $MAXN logische CPUs online, der Regler-Pool braucht 8 (Gate nicht entscheidbar)"
   exit 2
@@ -48,13 +56,19 @@ fi
 ORD="$(printf '%s\n' "$ORDNUNG" | head -n 8 | paste -sd' ' -)"
 FREMD_CPUS="$(printf '%s\n' "$ORDNUNG" | tail -n +$(( MAXN / 2 + 1 )))"
 
-if ! "$LYXC" --std-path="$ROOT" "$ROOT/tests/rt_regler_3014_probe.lyx" -o "$OUT/probe" > "$OUT/build.log" 2>&1; then
+if [ -n "${REGLER_PROBE_BIN:-}" ]; then
+  # Test-Naht: eine Attrappe statt der Probe (nur tests/regler_gate_3014_test.sh)
+  cp "$REGLER_PROBE_BIN" "$OUT/probe"
+elif ! "$LYXC" --std-path="$ROOT" "$ROOT/tests/rt_regler_3014_probe.lyx" -o "$OUT/probe" > "$OUT/build.log" 2>&1; then
   echo "NICHT MESSBAR: Probe uebersetzt nicht: $(grep -m1 -i error "$OUT/build.log")"
   exit 2
 fi
 
 med() { sort -n | awk '{v[NR]=$1} END {print v[int((NR+1)/2)]}'; }
-spanne() { sort -n | awk 'NR==1{lo=$1} {hi=$1} END {print hi-lo}'; }
+# Rauschen = Spannweite der mittleren 60 % (ohne unterstes und oberstes Fuenftel), siehe rt_abnahme.sh
+rausch() { sort -n | awk '{v[NR]=$1} END { if (NR < 2) { print 0; exit }
+  lo = int(NR * 0.2) + 1; hi = NR - int(NR * 0.2); print v[hi] - v[lo] }'; }
+last1() { cut -d' ' -f1 /proc/loadavg; }
 cpus_fuer() { echo $ORD | tr ' ' '\n' | head -n "$1" | paste -sd, -; }
 
 # Eine Konfiguration laufen lassen: Ausgabe "ms xor" (Fremdlast nach 0,4 s, falls fremd=1)
@@ -97,7 +111,7 @@ for form in $FORMEN; do
     echo "   $k median=${M} ms"
     if [ -z "$BESTM" ] || [ "$M" -lt "$BESTM" ]; then
       BESTM="$M"; BESTK="$k"
-      BESTR="$(awk -v k="$k" '$1==k{print $2}' "$OUT/roh_$form.txt" | spanne)"
+      BESTR="$(awk -v k="$k" '$1==k{print $2}' "$OUT/roh_$form.txt" | rausch)"
     fi
   done
   RM="$(awk '$1=="regler"{print $2}' "$OUT/roh_$form.txt" | med)"
