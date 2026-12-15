@@ -371,6 +371,8 @@ abgebildet zu werden.
 | 462 | Linux-Syscall inotify_add_watch (Nr. 3) | `sys_inotify_add_watch` | #2021; Nummer und Stelligkeit in `src/backend/linux_syscalls.lyx` |
 | 463 | Linux-Syscall io_uring_enter (Nr. 6) | `sys_io_uring_enter` | #2021; Nummer und Stelligkeit in `src/backend/linux_syscalls.lyx` |
 | 464 | Linux-Syscall madvise (Nr. 3) | `sys_madvise` | #2021; Nummer und Stelligkeit in `src/backend/linux_syscalls.lyx` |
+| 830 | Linux-Syscall mbind (Nr. 6) | `sys_mbind` | #3010 (NUMA); Nummer und Stelligkeit in `src/backend/linux_syscalls.lyx`; x86-64 237 im Codegen |
+| 831 | Linux-Syscall get_mempolicy (Nr. 5) | `sys_get_mempolicy` | #3010 (NUMA); Nummer und Stelligkeit in `src/backend/linux_syscalls.lyx`; x86-64 239 im Codegen |
 | 465 | Linux-Syscall mq_unlink (Nr. 1) | `sys_mq_unlink` | #2021; Nummer und Stelligkeit in `src/backend/linux_syscalls.lyx` |
 | 466 | Linux-Syscall perf_event_open (Nr. 5) | `sys_perf_event_open` | #2021; Nummer und Stelligkeit in `src/backend/linux_syscalls.lyx` |
 | 467 | Linux-Syscall pidfd_send_signal (Nr. 4) | `sys_pidfd_send_signal` | #2021; Nummer und Stelligkeit in `src/backend/linux_syscalls.lyx` |
