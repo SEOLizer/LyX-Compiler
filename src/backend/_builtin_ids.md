@@ -641,6 +641,10 @@ arbeiten auf 16-Byte-Bloecken im Speicher, weil Lyx keinen 128-Bit-Werttyp hat.
 | 597 | Linux-Syscall riscv_hwprobe (Nr. 258, seit Linux 6.4) | `riscv_hwprobe(pairs, n, cpusetsize, cpus, flags)` | NUR riscv ueber linux_syscalls; auf jedem anderen Ziel lauter IRO_PANIC in ir_lower (x86: eigener Zweig in codegen_x86 mit Meldung) | #2880; die Nummer 258 ist arch-spezifisch (asm/unistd_64.h des riscv-Sysroots), nicht Teil der generischen Tabelle |
 | 598 | Zbc/Zbkc `CLMUL`: untere 64 Bit des traegerlosen Produkts | `clmul(a, b)` | NUR riscv (ein Befehl mit Zusage +zbc/+zbkc, ohne Zusage lauter Abbruch beim Lauf); jedes andere Ziel lauter IRO_PANIC (x86: Zweig in codegen_x86) | #2884; auf RISC-V ist der Schnitt das einzelne Wort -- beide Haelften sind gewoehnliche Register, anders als beim 128-Bit-Vektorregister von PCLMULQDQ |
 | 599 | Zbc/Zbkc `CLMULH`: obere 64 Bit | `clmulh(a, b)` | wie 598 | #2884 |
+| 600 | Zknh `SHA256SIG0` (kleines Sigma 0, ein 32-Bit-Wort) | `sha256_sig0(x)` | NUR riscv (ein Befehl mit Zusage +zknh, ohne Zusage lauter Abbruch beim Lauf); jedes andere Ziel lauter IRO_PANIC. Ergebnis auf 32 Bit nullerweitert (der Befehl erweitert vorzeichenrichtig) | #2886; EINZELNE Sigma-Funktion statt ganzer Kompression -- der Schnitt von #2391 (ID 568) traegt hier nicht |
+| 601 | Zknh `SHA256SIG1` | `sha256_sig1(x)` | wie 600 | #2886 |
+| 602 | Zknh `SHA256SUM0` (grosses Sigma 0) | `sha256_sum0(x)` | wie 600 | #2886 |
+| 603 | Zknh `SHA256SUM1` | `sha256_sum1(x)` | wie 600 | #2886 |
 
 **Vier und nicht acht.** AESENC hat auf dieser Familie Latenz vier bei Durchsatz
 eins; vier unabhaengige Bloecke fuellen die Pipeline. Acht brauchen vier weitere
