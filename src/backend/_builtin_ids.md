@@ -645,6 +645,7 @@ arbeiten auf 16-Byte-Bloecken im Speicher, weil Lyx keinen 128-Bit-Werttyp hat.
 | 601 | Zknh `SHA256SIG1` | `sha256_sig1(x)` | wie 600 | #2886 |
 | 602 | Zknh `SHA256SUM0` (grosses Sigma 0) | `sha256_sum0(x)` | wie 600 | #2886 |
 | 603 | Zknh `SHA256SUM1` | `sha256_sum1(x)` | wie 600 | #2886 |
+| 604 | Zbkx `XPERM8`: je Byte von idx ein Nachschlag in den acht Bytes von tab (Index >= 8 gibt 0) | `xperm8(tab, idx)` | NUR riscv (ein Befehl mit Zusage +zbkx, ohne Zusage lauter Abbruch beim Lauf); jedes andere Ziel lauter IRO_PANIC | #2886; Baustein des tabellenfreien S-Box-Nachschlags (`std/crypto/aes_xperm8.lyx`) |
 
 **Vier und nicht acht.** AESENC hat auf dieser Familie Latenz vier bei Durchsatz
 eins; vier unabhaengige Bloecke fuellen die Pipeline. Acht brauchen vier weitere
