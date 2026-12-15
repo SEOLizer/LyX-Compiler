@@ -207,6 +207,8 @@ pub type EmitI386 = class {
     if op == IRO_LOAD_GLOBAL || op == IRO_STORE_GLOBAL || op == IRO_LOAD_GLOBAL_ADDR { return 1; }
     if op == IRO_ASSERT_NOT_ZERO || op == IRO_ASSERT_NOT_NULL || op == IRO_ASSERT_TRUE { return 1; }
     if op == IRO_ASSERT_BOUNDS { return 1; }
+    if op == IRO_LOAD_FIELD || op == IRO_LOAD_FIELD_HEAP || op == IRO_STORE_FIELD || op == IRO_STORE_FIELD_HEAP { return 1; }
+    if op == IRO_LOAD_IDX || op == IRO_STORE_IDX { return 1; }
     return 0;
   }
 
@@ -275,6 +277,67 @@ pub type EmitI386 = class {
       if op == IRO_CMP_ULE || op == IRO_CMP_UGE { self.aluRI8(6, I3_EAX, 1); }
     }
     self.storeBool(dest);
+  }
+
+  // Feld laden: Ergebnis in EAX:EDX (Breite und Vorzeichen aus der Feldart).
+  fn emitLoadField(base: int64, off: int64, art: int64) {
+    var w: int64 := art & 255;
+    if w == 0 { w := 8; }   // Art 0 = acht Byte (ir_lower _feldArtVon, `w >= 8 -> 0`)
+    var vz: int64 := (art >> 8) & 1;
+    self.movRM(I3_ECX, self.slotDisp(base));
+    if off != 0 { self.aluRI32(0, I3_ECX, off); }       // add ecx, off
+    if w == 8 {
+      self.b(0x8B); self.b(0x01);                        // mov eax, [ecx]
+      self.b(0x8B); self.b(0x51); self.b(0x04);          // mov edx, [ecx+4]
+      return;
+    }
+    if w == 1 {
+      if vz == 1 { self.b(0x0F); self.b(0xBE); self.b(0x01); }   // movsx eax, byte [ecx]
+      else       { self.b(0x0F); self.b(0xB6); self.b(0x01); }   // movzx eax, byte [ecx]
+    } else if w == 2 {
+      if vz == 1 { self.b(0x0F); self.b(0xBF); self.b(0x01); }   // movsx eax, word [ecx]
+      else       { self.b(0x0F); self.b(0xB7); self.b(0x01); }   // movzx eax, word [ecx]
+    } else if w == 4 {
+      self.b(0x8B); self.b(0x01);                        // mov eax, [ecx]
+    } else {
+      EPrintStr("error: i386: Feldbreite "c); EPrintInt(w); EPrintStrLn(" nicht umgesetzt."c);
+      exit(1);
+    }
+    if vz == 1 {
+      self.b(0x99);                                      // cdq: Vorzeichen nach EDX
+    } else {
+      self.b(0x31); self.b(0xD2);                        // xor edx, edx
+    }
+  }
+
+  // Elementadresse base + idx*8 nach ECX (idx = Lo-Wort der Indexslot).
+  fn emitIdxAdresse(base: int64, idx: int64) {
+    self.movRM(I3_ECX, self.slotDisp(base));
+    self.movRM(I3_EAX, self.slotDisp(idx));
+    self.b(0xC1); self.b(0xE0); self.b(0x03);            // shl eax, 3
+    self.b(0x01); self.b(0xC1);                          // add ecx, eax
+  }
+
+  // Feld speichern: Wert src1 (Paar), Basis src2, Versatz dest.
+  fn emitStoreField(off: int64, val: int64, base: int64, art: int64) {
+    var w: int64 := art & 255;
+    if w == 0 { w := 8; }   // Art 0 = acht Byte, wie beim Laden
+    self.movRM(I3_ECX, self.slotDisp(base));
+    if off != 0 { self.aluRI32(0, I3_ECX, off); }
+    self.loadPair(val);
+    if w == 8 {
+      self.b(0x89); self.b(0x01);                        // mov [ecx], eax
+      self.b(0x89); self.b(0x51); self.b(0x04);          // mov [ecx+4], edx
+    } else if w == 4 {
+      self.b(0x89); self.b(0x01);
+    } else if w == 2 {
+      self.b(0x66); self.b(0x89); self.b(0x01);
+    } else if w == 1 {
+      self.b(0x88); self.b(0x01);                        // mov [ecx], al
+    } else {
+      EPrintStr("error: i386: Feldbreite "c); EPrintInt(w); EPrintStrLn(" nicht umgesetzt."c);
+      exit(1);
+    }
   }
 
   // Schiebung: Paar src1 um Betrag src2 (nur die unteren 6 Bit zaehlen).
@@ -517,6 +580,29 @@ pub type EmitI386 = class {
       self.b(0x31); self.b(0xD2);
       self.storePair(dest);
     }
+    // Feldzugriffe (#2552): Basis = Lo-Wort von src1 (LOAD) bzw. src2 (STORE),
+    // Versatz = Konstante (src2 bzw. dest), Feldart = imm (Breite | Vorzeichen<<8).
+    // Indexzugriff (#2552): Elemente sind acht Byte, wie auf jedem Ziel mit IR-Index.
+    if op == IRO_LOAD_IDX {
+      self.emitIdxAdresse(src1, src2);
+      self.b(0x8B); self.b(0x01);                        // mov eax, [ecx]
+      self.b(0x8B); self.b(0x51); self.b(0x04);          // mov edx, [ecx+4]
+      self.storePair(dest);
+    }
+    if op == IRO_STORE_IDX {
+      self.emitIdxAdresse(src2, dest);
+      self.loadPair(src1);
+      self.b(0x89); self.b(0x01);                        // mov [ecx], eax
+      self.b(0x89); self.b(0x51); self.b(0x04);          // mov [ecx+4], edx
+    }
+    if op == IRO_LOAD_FIELD || op == IRO_LOAD_FIELD_HEAP {
+      self.emitLoadField(src1, src2, imm);
+      self.storePair(dest);
+    }
+    if op == IRO_STORE_FIELD || op == IRO_STORE_FIELD_HEAP {
+      self.emitStoreField(dest, src1, src2, imm);
+    }
+
     if op == IRO_LABEL {
       self.labelDef(imm);
     }
