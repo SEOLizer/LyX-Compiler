@@ -1186,17 +1186,18 @@ TryStmt             = "try"
      das Programm mit 1. Bis 1.0.16G war sie verschluckt -- das finally lief,
      der Code dahinter ebenfalls, und das Programm meldete rc=0, wo der nackte
      `throw` mit rc=1 abbricht (#1242).
-   - Nur der x86-64-Pfad senkt try/catch ab. Fuer lyxos, arm64, riscv, arm-cm4
-     und xtensa wird es GEMELDET; eine Uebersetzung waere still falsch, weil
-     dort kein Handler installiert wird (#1281). *)
+   - Alle Ziele senken try/catch/finally ab: x86-64 im eigenen Codegenerator,
+     die IR-Ziele (arm64, riscv, wasm32, arm-cm4, lyxos, esp32) im gemeinsamen
+     IR-Weg (#3159). Dort gilt: return, break und continue aus einem try mit
+     finally werden laut abgewiesen (#3159); mehr als eine catch-Klausel und
+     typisierte catch-Klauseln ausser int64 ebenfalls (#2835). *)
 
 ThrowStmt           = "throw" Expr ";" ;
 
-(* Findet der Wurf keinen Handler, endet das Programm mit 1. Fuer die
-   IR-Backends (lyxos, arm64, riscv, arm-cm4) ist das der einzige Fall, denn
-   try/catch wird dort gemeldet; bis 1.0.16G erzeugte `throw` fuer diese Ziele
-   gar keinen Code und war ein No-op (#1281). Auf xtensa wird `throw` gemeldet:
-   dort fehlt eine gepruefte Trap-Kodierung. *)
+(* Findet der Wurf keinen Handler, endet das Programm mit 1. Auf den IR-Zielen
+   ist das der Abbruch ueber IRO_THROW (bis 1.0.16G erzeugte `throw` dort gar
+   keinen Code und war ein No-op, #1281). Auf xtensa wird der unbehandelte
+   `throw` laut gemeldet (#3159): dort fehlt eine gepruefte Trap-Kodierung. *)
 
 ReturnStmt          = "return" [ Expr ] ";" ;
 

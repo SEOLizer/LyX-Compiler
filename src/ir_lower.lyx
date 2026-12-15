@@ -1261,6 +1261,19 @@ pub type IRLower = class {
   // Function exit label (for return statements to jump to)
   funcExitLabel: int64;
 
+  // #3159: Sprungziel+1 des innersten try-Handlers der laufenden Funktion,
+  // 0 = keiner (dann verlaesst ein Wurf die Funktion).
+  exnZiel: int64;
+  // #3159: Defer-Marke des innersten Handlers (Tiefe des Defer-Stapels, ab der
+  // beim Wurf aufzuraeumen ist; 0 = bis zum Funktionsende), Tiefe der
+  // try-finally-Rahmen in dieser Funktion (return/break verlassen sie nicht),
+  // deren Schleifenmarken, und ob gerade ein Wurf-Abraeumen emittiert wird.
+  exnMark: int64;
+  exnFinTief: int64;
+  exnFinSchl: int64;
+  exnFinCont: int64;
+  exnInDefer: int64;
+
   // Instruction index at which the current function's body started
   funcInstrStart: int64;
   
@@ -1862,7 +1875,18 @@ pub type IRLower = class {
   // Helper: add IR instruction directly to IRModule
   // When IRModule is passed as int64 (from "as int64" cast), it's the VTable pointer
   // The actual object fields are accessed via VTable pointer
+  // #3159: JEDER Aufruf einer Benutzerfunktion geht durch diese Stelle (Aufruf
+  // per Ausdruck, Konstruktor, Methode, indirekt) -- daher hier die Merkerpruefung
+  // nach dem Aufruf, nicht an einzelnen Aufrufern. Nur Programme mit try/throw.
   fn irAddInstrDirect(op: int64, dest: int64, src1: int64, src2: int64, imm: int64): int64 {
+    var idx: int64 := self._irAddInstrRaw(op, dest, src1, src2, imm);
+    if (exn_gesehen != 0 && (op == IRO_CALL || op == IRO_CALL_STRUCT || op == IRO_VAR_CALL || op == IRO_CALL_INDIRECT || op == IRO_CALL_EXTERN)) {
+      self._exnNachAufruf();
+    }
+    return idx;
+  }
+
+  fn _irAddInstrRaw(op: int64, dest: int64, src1: int64, src2: int64, imm: int64): int64 {
     var instrBuf: int64 := peek64(self.ir + IR_MOD_OFF_INSTRBUF);   // instrBuffer at +8 (after VMT)
     var instrCap: int64 := peek64(self.ir + IR_MOD_OFF_INSTRCAP);  // instrCap at +16
     var instrLen: int64 := peek64(self.ir + IR_MOD_OFF_INSTRLEN);  // instrLen at +24 (stored as count)
@@ -12122,6 +12146,18 @@ pub type IRLower = class {
   // Block Lowering
   // ------------------------------------------------------------------
   
+  // #3159: Aufgeschobene Anweisungen von der obersten bis zur Untergrenze, LIFO,
+  // ohne sie abzuraeumen. lowerReturn (Untergrenze 0) und der Ausnahmeweg
+  // (Untergrenze = Stand beim Eintritt in den handelnden try) teilen sie.
+  fn _deferAbwickeln(untergrenze: int64) {
+    var ri: int64 := self.deferCount - 1;
+    while (ri >= untergrenze) {
+      var defNode: int64 := peek64(self.deferBuf + ri * 8);
+      self.lowerStmt(defNode);
+      ri -= 1;
+    }
+  }
+
   fn lowerBlock(block: int64) {
     // WP-2.2-B: save the defer-stack depth for this scope
     var scopeStart: int64 := self.deferCount;
@@ -12829,6 +12865,12 @@ pub type IRLower = class {
   // ------------------------------------------------------------------
   
   fn lowerReturn(stmt: int64) {
+    // #3159: return verlaesst einen try-Rumpf mit finally, das finally laeuft
+    // auf dem IR-Weg nicht mit -- laut ablehnen statt still ueberspringen.
+    if (self.exnFinTief > 0) {
+      EPrintStrLn("ir_lower error: return innerhalb eines try mit finally ist fuer dieses Ziel noch nicht unterstuetzt (#3159)"c);
+      exit(1);
+    }
     var retVal: int64 := self.nodeC0(stmt);
     if (retVal >= 0) {
       // #2133: Funktion (oder Methode) mit Funktionstyp als Rueckgabe — der
@@ -12858,12 +12900,8 @@ pub type IRLower = class {
     }
     // WP-2.2-B: on early return, emit ALL accumulated deferred stmts (entire stack)
     // in LIFO order — covers all enclosing scopes up to the function boundary.
-    var ri: int64 := self.deferCount - 1;
-    while (ri >= 0) {
-      var defNode: int64 := peek64(self.deferBuf + ri * 8);
-      self.lowerStmt(defNode);
-      ri -= 1;
-    }
+    // #3159: dieselbe Schleife wie der Ausnahmeweg (_deferAbwickeln).
+    self._deferAbwickeln(0);
     self.irEmitJmp(self.funcExitLabel);
   }
   
@@ -13187,6 +13225,11 @@ pub type IRLower = class {
   // ------------------------------------------------------------------
   
   fn lowerBreak(stmt: int64) {
+    // #3159: break aus einem try mit finally heraus -- laut ablehnen (siehe lowerReturn).
+    if (self.exnFinTief > 0 && self.loopExitLabel == self.exnFinSchl) {
+      EPrintStrLn("ir_lower error: break aus einem try mit finally ist fuer dieses Ziel noch nicht unterstuetzt (#3159)"c);
+      exit(1);
+    }
     if (self.loopExitLabel >= 0) {
       self.irEmitJmp(self.loopExitLabel);
     }
@@ -13197,6 +13240,10 @@ pub type IRLower = class {
   // ------------------------------------------------------------------
   
   fn lowerContinue(stmt: int64) {
+    if (self.exnFinTief > 0 && self.loopContLabel == self.exnFinCont) {
+      EPrintStrLn("ir_lower error: continue aus einem try mit finally ist fuer dieses Ziel noch nicht unterstuetzt (#3159)"c);
+      exit(1);
+    }
     if (self.loopContLabel >= 0) {
       self.irEmitJmp(self.loopContLabel);
     }
@@ -13336,11 +13383,88 @@ pub type IRLower = class {
   // `throw` ist hier also ein unbehandelter, und dessen Bedeutung ist der
   // Abbruch mit 1 — genau das, was der x86-Pfad ohne installierten Handler tut.
   // Sobald die Handler-Absenkung steht, traegt derselbe Opcode den Sprung.
+  // #3159: Ausnahmemerker im IR-Weg. Ein Wurf legt den Wert in der verborgenen
+  // Modulvariablen __lyx_exn_val ab, setzt __lyx_exn_pend auf 1 und springt zum
+  // innersten Handler (exnZiel). Nach jedem Aufruf einer Funktion prueft
+  // _exnNachAufruf den Merker und reicht den Wurf so weiter. Ohne Handler
+  // verlaesst er die Funktion; in main bricht er mit 1 ab (IRO_THROW), wie der
+  // unbehandelte Wurf auf x86. Ein Programm ohne try/throw bekommt keine der
+  // Pruefungen (exn_gesehen, parser.lyx).
   fn lowerThrow(stmt: int64) {
     var exn: int64 := self.nodeC0(stmt);
     var exnTemp: int64 := -1;
     if (exn >= 0) { exnTemp := self.lowerExpr(exn); }
-    self.irAddInstrDirect(IRO_THROW, -1, exnTemp, -1, 0);
+    self._exnWerfe(exnTemp);
+  }
+
+  fn _exnValG(): int64 { return self._versteckteGlobale("__lyx_exn_val"c, 13); }
+  fn _exnPendG(): int64 { return self._versteckteGlobale("__lyx_exn_pend"c, 14); }
+
+  fn _exnMerkerSetze(v: int64) {
+    var mt: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_CONST_INT, mt, -1, -1, v);
+    self.irAddInstrDirect(IRO_STORE_GLOBAL, self._exnPendG(), mt, -1, 0);
+  }
+
+  fn _exnWerfe(v: int64) {
+    var wv: int64 := v;
+    if (wv < 0) {
+      wv := self.allocTemp();
+      self.irAddInstrDirect(IRO_CONST_INT, wv, -1, -1, 0);
+    }
+    self.irAddInstrDirect(IRO_STORE_GLOBAL, self._exnValG(), wv, -1, 0);
+    self._exnMerkerSetze(1);
+    self._exnWeiter();
+  }
+
+  // Der Merker ist gesetzt: aufgeschobene Anweisungen der verlassenen Bereiche
+  // abarbeiten (exnMark), dann zum innersten Handler, sonst aus der Funktion.
+  // exnInDefer verhindert, dass ein Wurf aus einer aufgeschobenen Anweisung die
+  // Abarbeitung erneut startet; sein Sprung wird trotzdem emittiert.
+  fn _exnWeiter() {
+    if (self.exnInDefer == 0) {
+      self.exnInDefer := 1;
+      self._deferAbwickeln(self.exnMark);
+      self.exnInDefer := 0;
+    }
+    if (self.exnZiel > 0) {
+      self.irEmitJmp(self.exnZiel - 1);
+      return;
+    }
+    if (self._exnIstMain() != 0) {
+      var wt: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_LOAD_GLOBAL, wt, self._exnValG(), -1, 0);
+      self.irAddInstrDirect(IRO_THROW, -1, wt, -1, 0);
+      return;
+    }
+    self.irEmitJmp(self.funcExitLabel);
+  }
+
+  fn _exnIstMain(): int64 {
+    if (self.curFunc < 0) { return 0; }
+    if (self.nodeKind(self.curFunc) != NK_FUNC_DECL) { return 0; }
+    if (self.nodeSLen(self.curFunc) != 4) { return 0; }
+    var mp: int64 := self.nodeSVal(self.curFunc) as int64;
+    if (peek8(mp) != 109 || peek8(mp + 1) != 97 || peek8(mp + 2) != 105 || peek8(mp + 3) != 110) { return 0; }
+    return 1;
+  }
+
+  // Nach jedem Aufruf: Merker gesetzt -> Wurf weiterreichen.
+  fn _exnNachAufruf() {
+    if (exn_gesehen == 0) { return; }
+    var nt: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_LOAD_GLOBAL, nt, self._exnPendG(), -1, 0);
+    var nok: int64 := self.genLabel();
+    self.irEmitBrFalse(nt, nok);
+    self._exnWeiter();
+    self.irEmitLabel(nok);
+  }
+
+  fn _exnIstInt64(tn: int64): int64 {
+    if (self.nodeSLen(tn) != 5) { return 0; }
+    var tp: int64 := self.nodeSVal(tn) as int64;
+    if (peek8(tp) != 105 || peek8(tp + 1) != 110 || peek8(tp + 2) != 116 || peek8(tp + 3) != 54 || peek8(tp + 4) != 52) { return 0; }
+    return 1;
   }
   
   // ------------------------------------------------------------------
@@ -13375,17 +13499,101 @@ pub type IRLower = class {
   // `throw` springt zum aktuellen Handler, Ausnahmewert in einem festen Slot
   // wie CG_EXN_VAL im x86-Pfad), ist die Meldung das ehrlichere Verhalten:
   // lieber kein Binary als eines, das Ausnahmen falsch behandelt.
+  // #3159: try/catch/finally im IR-Weg. Sprungtabelle je Rahmen: der Rumpf
+  // springt bei einem Wurf (exnZiel) zum catch-Label, ohne catch zum
+  // finally-Label; dort wird nach dem finally der Merker geprueft und der Wurf
+  // an den aeusseren Handler weitergereicht. Der Normalweg kommt ohne
+  // Ausnahme durch (Merker 0). Mehrere catch-Zweige (#2835) und ein anderer
+  // Typ als int64 (#2835) werden gemeldet, nicht still uebergangen.
+  // Offen: return/break/continue aus dem Rumpf umgehen das finally.
   fn lowerTryStmt(stmt: int64) {
-    // #3137: Die Nummer hier war #1281 -- geschlossen. #1281 hat behoben, was
-    // STILL falsch war (Handler nie installiert, catch-Rumpf lief immer) und
-    // daraus diese laute Ablehnung gemacht; die Umsetzung ist nie entstanden
-    // und wurde mit dem Issue geschlossen. Wer der Meldung folgt, soll an
-    // einer OFFENEN Stelle landen: #3159.
-    EPrintStrLn("ir_lower error: try/catch wird fuer dieses Ziel noch nicht unterstuetzt (#3159)"c);
-    EPrintStrLn("  Der x86-64-ELF-Pfad beherrscht es; fuer lyxos, arm64, riscv, arm-cm4 und"c);
-    EPrintStrLn("  xtensa fehlt die Handler-Absenkung. Eine Uebersetzung waere still falsch:"c);
-    EPrintStrLn("  der catch-Rumpf liefe immer, auch ohne throw."c);
-    exit(1);
+    var tryBody: int64 := self.nodeC0(stmt);
+    var catchNode: int64 := self.nodeC1(stmt);
+    var finBody: int64 := self.nodeC2(stmt);
+    if (catchNode >= 0 && self.nodeNext(catchNode) >= 0) {
+      EPrintStrLn("ir_lower error: mehrere catch-Zweige fuer dieses Ziel noch nicht unterstuetzt (#2835)"c);
+      exit(1);
+    }
+    if (catchNode >= 0) {
+      var ctyp: int64 := self.nodeC1(catchNode);
+      if (ctyp >= 0 && self._exnIstInt64(ctyp) == 0) {
+        EPrintStrLn("ir_lower error: typisierte catch-Klausel nur fuer int64 (#2835)"c);
+        exit(1);
+      }
+    }
+    var hatCatch: int64 := 0;
+    if (catchNode >= 0) { hatCatch := 1; }
+    var hatFin: int64 := 0;
+    if (finBody >= 0) { hatFin := 1; }
+    var exnAussen: int64 := self.exnZiel;
+    var markAussen: int64 := self.exnMark;
+    var finTiefAussen: int64 := self.exnFinTief;
+    var finSchlAussen: int64 := self.exnFinSchl;
+    var finContAussen: int64 := self.exnFinCont;
+    if (hatCatch == 0 && hatFin == 0) {
+      if (tryBody >= 0) { self.lowerBlock(tryBody); }
+      return;
+    }
+    var lCatch: int64 := self.genLabel();
+    var lFin: int64 := self.genLabel();
+    var lEnd: int64 := self.genLabel();
+    var lNorm: int64 := lEnd;
+    if (hatFin != 0) { lNorm := lFin; }
+    // Defer-Stand beim Eintritt: die Defers des Rumpfs liegen darueber.
+    var markTry: int64 := self.deferCount;
+
+    // Rumpf: Wurf -> catch, ohne catch -> finally (danach weiter).
+    if (hatCatch != 0) { self.exnZiel := lCatch + 1; }
+    else { self.exnZiel := lFin + 1; }
+    self.exnMark := markTry;
+    if (hatFin != 0) {
+      self.exnFinTief := finTiefAussen + 1;
+      self.exnFinSchl := self.loopExitLabel;
+      self.exnFinCont := self.loopContLabel;
+    }
+    if (tryBody >= 0) { self.lowerBlock(tryBody); }
+    self.irEmitJmp(lNorm);
+
+    if (hatCatch != 0) {
+      self.irEmitLabel(lCatch);
+      // Gefangen: Merker loeschen, der Wert bleibt in __lyx_exn_val.
+      self._exnMerkerSetze(0);
+      // Wurf im catch-Rumpf: zum finally (dessen Defers oberhalb markTry), sonst aussen.
+      if (hatFin != 0) { self.exnZiel := lFin + 1; self.exnMark := markTry; }
+      else { self.exnZiel := exnAussen; self.exnMark := markAussen; }
+      var cn: int64 := self.nodeC0(catchNode);
+      // #3159: catch (e: T) bindet e nur im catch-Rumpf -- Namensstand sichern.
+      var namenVorCatch: int64 := self.localNameCnt;
+      if (self.nodeSLen(catchNode) > 0) {
+        var eSlot: int64 := self.allocTemp();
+        self._regLocal(peek64(self.nodeOff(catchNode) + NODE_OFF_SVAL), self.nodeSLen(catchNode), eSlot, -1);
+        var eVal: int64 := self.allocTemp();
+        self.irAddInstrDirect(IRO_LOAD_GLOBAL, eVal, self._exnValG(), -1, 0);
+        self.irAddInstrDirect(IRO_STORE_LOCAL, eSlot, eVal, -1, 0);
+      }
+      if (cn >= 0) { self.lowerBlock(cn); }
+      self.localNameCnt := namenVorCatch;
+      self.irEmitJmp(lNorm);
+    }
+    // Ab hier liegt kein return/break mehr im Rahmen des finally.
+    self.exnFinTief := finTiefAussen;
+    self.exnFinSchl := finSchlAussen;
+    self.exnFinCont := finContAussen;
+
+    if (hatFin != 0) {
+      self.irEmitLabel(lFin);
+      self.exnZiel := exnAussen;
+      self.exnMark := markAussen;
+      self.lowerBlock(finBody);
+      // Wurf unterwegs (nicht gefangen): nach dem finally weiterreichen.
+      var fp: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_LOAD_GLOBAL, fp, self._exnPendG(), -1, 0);
+      self.irEmitBrFalse(fp, lEnd);
+      self._exnWeiter();
+    }
+    self.irEmitLabel(lEnd);
+    self.exnZiel := exnAussen;
+    self.exnMark := markAussen;
   }
 
   // ------------------------------------------------------------------
@@ -13397,6 +13605,10 @@ pub type IRLower = class {
     var savedParam: int64 := self.paramCount;
     var savedTemp: int64 := self.tempCount;
     var savedRetVal: int64 := self.retValTemp;
+    self.exnZiel := 0;   // #3159: ein try gilt nie ueber eine Funktionsgrenze
+    self.exnMark := 0;
+    self.exnFinTief := 0;
+    self.exnInDefer := 0;
 
     self.localCount := 0;
     self.paramCount := 0;
@@ -15716,7 +15928,7 @@ pub type IRLower = class {
   // beendet den Block (ir_optimize fuehrt ihn als Terminator).
   fn lowerThrowExpr(expr: int64): int64 {
     var exnTemp: int64 := self.lowerExpr(self.nodeC0(expr));
-    self.irAddInstrDirect(IRO_THROW, -1, exnTemp, -1, 0);
+    self._exnWerfe(exnTemp);   // #3159
     return exnTemp;
   }
   
