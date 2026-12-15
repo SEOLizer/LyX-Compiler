@@ -32,7 +32,10 @@ wert() { sed -n "s/^$1=\(.*\)/\1/p" | head -1; }
 INFO="$("$PROBE" info)"
 BUD="$(printf '%s\n' "$INFO" | wert budget)"
 MEMAV_KB="$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)"
-if [ -n "$BUD" ] && [ "$BUD" = "$((MEMAV_KB * 1024))" ]; then
+# MemAvailable schwankt zwischen der Messung der Probe und diesem Lesen (CI: 213 kB Unterschied
+# bei 15 GB). Gleichheit auf das Byte ist keine Aussage ueber die Funktion; 1 % Abweichung schon.
+DIFF=$(( BUD - MEMAV_KB * 1024 )); [ "$DIFF" -lt 0 ] && DIFF=$(( 0 - DIFF ))
+if [ -n "$BUD" ] && [ "$DIFF" -le $(( MEMAV_KB * 1024 / 100 )) ]; then
   ok "Budget ohne Deckel = MemAvailable ($BUD Bytes)"
 else
   # ohne cgroup-Deckel ist memory.max "max"; dann zaehlt nur MemAvailable

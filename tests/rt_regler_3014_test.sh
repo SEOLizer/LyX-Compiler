@@ -23,17 +23,19 @@ if ! ( cd "$TMP" && timeout 300 "$LYXC" --std-path="$ROOT" "$ROOT/tests/rt_regle
   echo "--- $PASS PASS, $FAIL FAIL"; exit 1
 fi
 
+# Arbeiterzahl: hoechstens 8, nie mehr als die zugelassenen CPUs (CI-Laeufer: 4)
+W=$(nproc); [ "$W" -gt 8 ] && W=8
 wert() { sed -n 's/^xor=\([0-9-]*\).*/\1/p'; }
 for form in gleich schief schwankend; do
   X1="$("$PROBE" fest 1 200 8 "$form" | wert)"
   X2="$("$PROBE" fest 2 200 8 "$form" | wert)"
   X4="$("$PROBE" fest 4 200 8 "$form" | wert)"
-  X8="$("$PROBE" fest 8 200 8 "$form" | wert)"
+  X8="$("$PROBE" fest $W 200 8 "$form" | wert)"
   XR="$("$PROBE" regler 200 8 "$form" | wert)"
   if [ -n "$X1" ] && [ "$X1" = "$X2" ] && [ "$X1" = "$X4" ] && [ "$X1" = "$X8" ] && [ "$X1" = "$XR" ]; then
-    ok "Pruefsumme $form: gleich fuer fest 1/2/4/8 und Regler ($X1)"
+    ok "Pruefsumme $form: gleich fuer fest 1/2/4/$W und Regler ($X1)"
   else
-    nok "Pruefsumme $form: fest1=$X1 fest2=$X2 fest4=$X4 fest8=$X8 regler=$XR"
+    nok "Pruefsumme $form: fest1=$X1 fest2=$X2 fest4=$X4 fest$W=$X8 regler=$XR"
   fi
 done
 
@@ -54,8 +56,8 @@ fi
 
 # 3. Abschalten: nach RtReglerAus sind wieder alle 8 Arbeiter aktiv
 AUS="$("$PROBE" regler 2000 6 schwankend | sed -n 's/^aktiv_nach_aus=\([0-9]*\).*/\1/p')"
-if [ "$AUS" = "8" ]; then ok "Abschalten: nach RtReglerAus alle 8 Arbeiter aktiv"
-else nok "Abschalten: aktiv nach Aus = '$AUS' (erwartet 8)"; fi
+if [ "$AUS" = "$W" ]; then ok "Abschalten: nach RtReglerAus alle $W Arbeiter aktiv"
+else nok "Abschalten: aktiv nach Aus = '$AUS' (erwartet $W)"; fi
 
 echo "--- $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ] || exit 1

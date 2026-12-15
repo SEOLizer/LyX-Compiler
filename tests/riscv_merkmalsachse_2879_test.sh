@@ -19,8 +19,12 @@ _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../l
 PASS=0; FAIL=0
 pr() { if [ "$1" = ok ]; then PASS=$((PASS+1)); echo "PASS $2"; else FAIL=$((FAIL+1)); echo "FAIL $2"; fi; }
 
+# Das Cross-readelf fehlt auf dem CI-Laeufer; das Wirts-readelf liest RISC-V-Attribute ebenso
+# (gemessen: Tag_RISCV_arch und Flags). Erst wenn keines da ist, laut ueberspringen.
 RE=riscv64-linux-gnu-readelf
-if ! command -v $RE >/dev/null 2>&1; then echo "SKIP: $RE fehlt"; exit 77; fi
+command -v $RE >/dev/null 2>&1 || RE=readelf
+if ! command -v $RE >/dev/null 2>&1; then echo "SKIP: kein readelf"; exit 77; fi
+export LC_ALL=C
 REPO=$(pwd)
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 
