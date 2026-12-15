@@ -1,0 +1,213 @@
+// src/ir/paar32.lyx — 64-Bit-Werte als Registerpaar (#2552, Schritt 2).
+//
+// Auf einem 32-Bit-Ziel passt ein int64 nicht in ein Maschinenwort. Dieses
+// Modul rechnet ihn als Paar (Lo, Hi) aus zwei 32-Bit-Limbs. Ein Paar liegt im
+// Speicher als 8 Byte: Lo bei +0, Hi bei +4. Jede Funktion nimmt Adressen und
+// schreibt das Ergebnis dorthin; Ein- und Ausgabe duerfen sich ueberlappen.
+//
+// Die Rechnung benutzt nur Zwischenwerte unter 2^63. Dafuer gibt es die Helfer
+// m32/mhi (32x32 -> 64 Bit ueber 16-Bit-Teile), weil Lyx kein Breitenprodukt
+// kennt. Darum laeuft derselbe Algorithmus auf einem 64-Bit-Host ohne Verdeckung:
+// ein Test, der ihn gegen native int64 misst, sieht den Fehler, den ein
+// 32-Bit-Ziel haette.
+//
+// Ueberlauf gibt es nicht; die Funktionen liefern den Wert modulo 2^64 wie
+// x86-64. Die Division meldet einen Nullteiler ueber den Rueckgabewert 0.
+
+con M32: int64 := 4294967295;
+con H31: int64 := 2147483648;
+
+pub fn pLo(p: int64): int64 { return peek32(p) & M32; }
+pub fn pHi(p: int64): int64 { return peek32(p + 4) & M32; }
+
+pub fn pSetze(p: int64, lo: int64, hi: int64) {
+  poke32(p, lo & M32);
+  poke32(p + 4, hi & M32);
+}
+
+// Untere 32 Bit von a*b fuer a, b in [0, 2^32).
+fn m32(a: int64, b: int64): int64 {
+  var a0: int64 := a & 65535;
+  var a1: int64 := a >> 16;
+  var b0: int64 := b & 65535;
+  var b1: int64 := b >> 16;
+  var mid: int64 := (a1 * b0 + a0 * b1) & 65535;
+  return (a0 * b0 + (mid << 16)) & M32;
+}
+
+// Obere 32 Bit von a*b fuer a, b in [0, 2^32). Das Produkt ist exakt, weil es
+// unter 2^64 liegt.
+fn mhi(a: int64, b: int64): int64 {
+  var a0: int64 := a & 65535;
+  var a1: int64 := a >> 16;
+  var b0: int64 := b & 65535;
+  var b1: int64 := b >> 16;
+  var mid: int64 := a1 * b0 + a0 * b1;
+  var low: int64 := a0 * b0 + ((mid & 65535) << 16);
+  return a1 * b1 + (mid >> 16) + (low >> 32);
+}
+
+pub fn pAdd(r: int64, a: int64, b: int64) {
+  var al: int64 := pLo(a);
+  var ah: int64 := pHi(a);
+  var bl: int64 := pLo(b);
+  var bh: int64 := pHi(b);
+  var lo: int64 := al + bl;
+  pSetze(r, lo, ah + bh + (lo >> 32));
+}
+
+pub fn pSub(r: int64, a: int64, b: int64) {
+  var al: int64 := pLo(a);
+  var ah: int64 := pHi(a);
+  var bl: int64 := pLo(b);
+  var bh: int64 := pHi(b);
+  var lo: int64 := al - bl;
+  var borrow: int64 := 0;
+  if (lo < 0) { borrow := 1; }
+  pSetze(r, lo, ah - bh - borrow);
+}
+
+pub fn pNeg(r: int64, a: int64) {
+  var al: int64 := pLo(a);
+  var ah: int64 := pHi(a);
+  var lo: int64 := 0 - al;
+  var borrow: int64 := 0;
+  if (al != 0) { borrow := 1; }
+  pSetze(r, lo, 0 - ah - borrow);
+}
+
+// Untere 64 Bit des Produkts.
+pub fn pMul(r: int64, a: int64, b: int64) {
+  var al: int64 := pLo(a);
+  var ah: int64 := pHi(a);
+  var bl: int64 := pLo(b);
+  var bh: int64 := pHi(b);
+  var hi: int64 := mhi(al, bl) + m32(al, bh) + m32(ah, bl);
+  pSetze(r, m32(al, bl), hi);
+}
+
+// Vorzeichenlos: 1 wenn a < b, sonst 0.
+pub fn pUlt(a: int64, b: int64): int64 {
+  var al: int64 := pLo(a);
+  var ah: int64 := pHi(a);
+  var bl: int64 := pLo(b);
+  var bh: int64 := pHi(b);
+  if (ah != bh) {
+    if (ah < bh) { return 1; }
+    return 0;
+  }
+  if (al < bl) { return 1; }
+  return 0;
+}
+
+// Vorzeichenbehaftet: 1 wenn a < b, sonst 0. Das Vorzeichen steckt im Hi-Bit 31.
+pub fn pSlt(a: int64, b: int64): int64 {
+  var sa: int64 := 0;
+  var sb: int64 := 0;
+  if (pHi(a) >= H31) { sa := 1; }
+  if (pHi(b) >= H31) { sb := 1; }
+  if (sa != sb) { return sa; }
+  return pUlt(a, b);
+}
+
+// n in 0..63. Bei n == 0 kopiert die Funktion; die Zweige unten brauchen n >= 1,
+// weil ein Schub um 32 Stellen auf dem 32-Bit-Wort nicht als Rechnung gilt.
+pub fn pShl(r: int64, a: int64, n: int64) {
+  var al: int64 := pLo(a);
+  var ah: int64 := pHi(a);
+  if (n == 0) { pSetze(r, al, ah); return; }
+  if (n < 32) {
+    pSetze(r, (al << n) & M32, ((ah << n) | (al >> (32 - n))) & M32);
+    return;
+  }
+  pSetze(r, 0, (al << (n - 32)) & M32);
+}
+
+pub fn pShr(r: int64, a: int64, n: int64) {
+  var al: int64 := pLo(a);
+  var ah: int64 := pHi(a);
+  if (n == 0) { pSetze(r, al, ah); return; }
+  if (n < 32) {
+    pSetze(r, ((al >> n) | (ah << (32 - n))) & M32, ah >> n);
+    return;
+  }
+  pSetze(r, ah >> (n - 32), 0);
+}
+
+// Arithmetischer Schub: die oberen n Bit tragen das Vorzeichen. Der Zusatz
+// M32 - (M32 >> k) setzt genau die oberen k Bit eines 32-Bit-Wortes; fuer k = 0
+// ist er 0.
+pub fn pSar(r: int64, a: int64, n: int64) {
+  var al: int64 := pLo(a);
+  var ah: int64 := pHi(a);
+  var neg: int64 := 0;
+  if (ah >= H31) { neg := 1; }
+  if (n == 0) { pSetze(r, al, ah); return; }
+  if (n < 32) {
+    var fill: int64 := 0;
+    if (neg == 1) { fill := M32 - (M32 >> n); }
+    pSetze(r, ((al >> n) | (ah << (32 - n))) & M32, (ah >> n) | fill);
+    return;
+  }
+  var k: int64 := n - 32;
+  var fillLo: int64 := 0;
+  if (neg == 1) { fillLo := M32 - (M32 >> k); }
+  var hiWert: int64 := 0;
+  if (neg == 1) { hiWert := M32; }
+  pSetze(r, (ah >> k) | fillLo, hiWert);
+}
+
+// Vorzeichenlose Division mit Schiebesubtraktion ueber 64 Schritte. Rueckgabe
+// 0 bei Nullteiler (dann wird nichts geschrieben), sonst 1.
+pub fn pUDivMod(q: int64, rem: int64, a: int64, b: int64): int64 {
+  var nl: int64 := pLo(a);
+  var nh: int64 := pHi(a);
+  var dl: int64 := pLo(b);
+  var dh: int64 := pHi(b);
+  if (dl == 0 && dh == 0) { return 0; }
+  var ql: int64 := nl;
+  var qh: int64 := nh;
+  var rl: int64 := 0;
+  var rh: int64 := 0;
+  var i: int64 := 0;
+  while (i < 64) {
+    var top: int64 := qh >> 31;
+    qh := ((qh << 1) | (ql >> 31)) & M32;
+    ql := (ql << 1) & M32;
+    rh := ((rh << 1) | (rl >> 31)) & M32;
+    rl := ((rl << 1) | top) & M32;
+    var ge: int64 := 1;
+    if (rh < dh) { ge := 0; }
+    if (rh == dh && rl < dl) { ge := 0; }
+    if (ge == 1) {
+      var lo: int64 := rl - dl;
+      var borrow: int64 := 0;
+      if (lo < 0) { borrow := 1; }
+      rl := lo & M32;
+      rh := (rh - dh - borrow) & M32;
+      ql := ql | 1;
+    }
+    i := i + 1;
+  }
+  pSetze(q, ql, qh);
+  pSetze(rem, rl, rh);
+  return 1;
+}
+
+// Vorzeichenbehaftete Division, Abschneiden zur Null wie bei int64 `/`; der
+// Rest folgt dem Vorzeichen des Dividenden. s zeigt auf 32 Byte Arbeitsspeicher
+// des Aufrufers. Rueckgabe 0 bei Nullteiler.
+pub fn pSDivMod(q: int64, rem: int64, a: int64, b: int64, s: int64): int64 {
+  var na: int64 := 0;
+  var nb: int64 := 0;
+  if (pHi(a) >= H31) { na := 1; }
+  if (pHi(b) >= H31) { nb := 1; }
+  var ma: int64 := a;
+  var mb: int64 := b;
+  if (na == 1) { pNeg(s, a); ma := s; }
+  if (nb == 1) { pNeg(s + 8, b); mb := s + 8; }
+  if (pUDivMod(s + 16, s + 24, ma, mb) == 0) { return 0; }
+  if (na != nb) { pNeg(q, s + 16); } else { pSetze(q, pLo(s + 16), pHi(s + 16)); }
+  if (na == 1) { pNeg(rem, s + 24); } else { pSetze(rem, pLo(s + 24), pHi(s + 24)); }
+  return 1;
+}
