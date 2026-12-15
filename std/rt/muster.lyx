@@ -1,0 +1,338 @@
+// std/rt/muster.lyx — ParallelFor, Reduce, Sort, FanOut und Pipeline auf std.rt (#3012).
+//
+// Alle Zerlegungen halbieren den Bereich rekursiv. Die Teilung haengt NUR von
+// (lo, hi, korn) ab, nie von der Arbeiterzahl. Daraus folgt: RtParallelReduce
+// liefert dasselbe Ergebnis fuer 1, 2, 4 und 8 Arbeiter, auch wenn die
+// Verknuepfung nicht assoziativ ist (z. B. Gleitkomma).
+//
+// Blockformat fuer Bereichsaufgaben (von der Bibliothek an den Nutzer uebergeben):
+//   +0 lo, +8 hi, +16 korn, +24 f, +32 arg, +40 verk, +48 Ergebnisslot
+// Der Nutzer-Funktionszeiger f erhaelt den Block und liest lo, hi, arg.
+//
+// Korngroesse automatisch (korn = 0), Regel als Vorhersage:
+//   untere Grenze: 4 Cachezeilen je Stueck (RtZeilenlaenge()/8 Elemente je Zeile
+//                  mal 4, mindestens 32 Elemente)
+//   obere Grenze:  hoechstens 256 Stuecke insgesamt, also mindestens 32 je Arbeiter
+//                  bei 8 Arbeitern
+// Die Regel ist eine Vorhersage und wird in tests/rt_parallel_3012_test.sh gegen
+// einen Suchlauf ueber die Korngroesse gemessen (Abweichung von der besten Wahl).
+//
+// shortcut: RtParallelSort mischt sequentiell je Ebene (kein paralleles Mischen).
+// shortcut: RtPipeline-Stufen laufen in eigenen Threads, nicht im Pool: eine
+//           blockierte Stufe im Pool koennte alle Arbeiter binden.
+
+@description("Parallele Muster auf std.rt: For, Reduce, Sort, FanOut, Pipeline")
+@author("Andreas Röne")
+@copyright("2026 Andreas Röne")
+unit std.rt.muster;
+
+import std.alloc;
+import std.thread;
+import std.sort;
+import std.rt;
+import std.rt.topology;
+
+con PB_LO:    int64 := 0;
+con PB_HI:    int64 := 8;
+con PB_KORN:  int64 := 16;
+con PB_F:     int64 := 24;
+con PB_ARG:   int64 := 32;
+con PB_VERK:  int64 := 40;
+con PB_ERG:   int64 := 48;
+con PB_BLOCK: int64 := 56;
+
+// Automatische Korngroesse; haengt nur von n ab (nicht von der Arbeiterzahl).
+pub fn RtKornAuto(n: int64): int64 {
+  var zeile: int64 := RtZeilenlaenge();
+  if (zeile <= 0) { zeile := 64; }
+  var untere: int64 := (zeile / 8) * 4;
+  if (untere < 32) { untere := 32; }
+  var obere: int64 := n / 256;
+  if (obere > untere) { return obere; }
+  return untere;
+}
+
+// Leiter: Bereich halbieren, rechte Haelfte als Aufgabe, linke im Aufrufer.
+fn _pfTeile(b: int64): int64 {
+  var lo: int64 := peek64(b + PB_LO);
+  var hi: int64 := peek64(b + PB_HI);
+  var korn: int64 := peek64(b + PB_KORN);
+  if (hi - lo <= korn) {
+    _indirect_call_1(peek64(b + PB_F), b);
+    return 0;
+  }
+  var mid: int64 := lo + (hi - lo) / 2;
+  var r: int64 = alloc(PB_BLOCK);
+  poke64(r + PB_LO, mid);
+  poke64(r + PB_HI, hi);
+  poke64(r + PB_KORN, korn);
+  poke64(r + PB_F, peek64(b + PB_F));
+  poke64(r + PB_ARG, peek64(b + PB_ARG));
+  poke64(r + PB_VERK, 0);
+  poke64(r + PB_ERG, 0);
+  var h: int64 := RtSpawn(_pfTeile as int64, r);
+  poke64(b + PB_HI, mid);
+  _pfTeile(b);
+  RtJoin(h);
+  return 0;
+}
+
+// Bereich [von, bis) in Stuecke der Groesse korn zerlegen; f(block) je Stueck.
+// korn <= 0: automatisch. Ergebnis 0, Fehler -1 (Pool nicht startbar).
+pub fn RtParallelFor(von: int64, bis: int64, korn: int64, f: int64, arg: int64): int64 {
+  if (bis <= von) { return 0; }
+  if (RtWorkers() == 0) {
+    if (RtStart() < 0) { return -1; }
+  }
+  var k: int64 := korn;
+  if (k <= 0) { k := RtKornAuto(bis - von); }
+  var b: int64 = alloc(PB_BLOCK);
+  poke64(b + PB_LO, von);
+  poke64(b + PB_HI, bis);
+  poke64(b + PB_KORN, k);
+  poke64(b + PB_F, f);
+  poke64(b + PB_ARG, arg);
+  poke64(b + PB_VERK, 0);
+  poke64(b + PB_ERG, 0);
+  var h: int64 := RtSpawn(_pfTeile as int64, b);
+  RtJoin(h);
+  return 0;
+}
+
+// Jede Aufgabe i in [0, n) als eigener Block [i, i+1) an f. Korngroesse 1.
+pub fn RtFanOut(f: int64, arg: int64, n: int64): int64 {
+  return RtParallelFor(0, n, 1, f, arg);
+}
+
+// Baumreduktion mit fester Teilung. f(block) liefert den Teilwert des Stuecks,
+// verk(cb) mit cb+0 = links, cb+8 = rechts liefert die Verknuepfung. Ergebnis
+// bei leerem Bereich: 0.
+fn _prKern(b: int64): int64 {
+  var lo: int64 := peek64(b + PB_LO);
+  var hi: int64 := peek64(b + PB_HI);
+  var korn: int64 := peek64(b + PB_KORN);
+  if (hi - lo <= korn) {
+    return _indirect_call_1(peek64(b + PB_F), b);
+  }
+  var mid: int64 := lo + (hi - lo) / 2;
+  var r: int64 = alloc(PB_BLOCK);
+  poke64(r + PB_LO, mid);
+  poke64(r + PB_HI, hi);
+  poke64(r + PB_KORN, korn);
+  poke64(r + PB_F, peek64(b + PB_F));
+  poke64(r + PB_ARG, peek64(b + PB_ARG));
+  poke64(r + PB_VERK, peek64(b + PB_VERK));
+  poke64(r + PB_ERG, 0);
+  var h: int64 := RtSpawn(_prAufgabe as int64, r);
+  poke64(b + PB_HI, mid);
+  var links: int64 = _prKern(b);
+  RtJoin(h);
+  var cb: int64 = alloc(16);
+  poke64(cb, links);
+  poke64(cb + 8, peek64(r + PB_ERG));
+  return _indirect_call_1(peek64(b + PB_VERK), cb);
+}
+
+fn _prAufgabe(r: int64): int64 {
+  poke64(r + PB_ERG, _prKern(r));
+  return 0;
+}
+
+pub fn RtParallelReduce(von: int64, bis: int64, korn: int64, f: int64, verk: int64, arg: int64): int64 {
+  if (bis <= von) { return 0; }
+  if (RtWorkers() == 0) {
+    if (RtStart() < 0) { return 0; }
+  }
+  var k: int64 := korn;
+  if (k <= 0) { k := RtKornAuto(bis - von); }
+  var b: int64 = alloc(PB_BLOCK);
+  poke64(b + PB_LO, von);
+  poke64(b + PB_HI, bis);
+  poke64(b + PB_KORN, k);
+  poke64(b + PB_F, f);
+  poke64(b + PB_ARG, arg);
+  poke64(b + PB_VERK, verk);
+  poke64(b + PB_ERG, 0);
+  return _prKern(b);
+}
+
+// Sortieren: ab `schnitt` Elementen rekursiv parallel, darunter SortInt64.
+// Mischen je Ebene sequentiell (shortcut, siehe Kopf).
+fn _psSortiere(b: int64): int64 {
+  var lo: int64 := peek64(b + PB_LO);
+  var hi: int64 := peek64(b + PB_HI);
+  var arr: int64 := peek64(b + PB_F);
+  var tmp: int64 := peek64(b + PB_ARG);
+  var schnitt: int64 := peek64(b + PB_KORN);
+  var n: int64 := hi - lo;
+  if (n <= schnitt) {
+    SortInt64(arr + lo * 8, n);
+    return 0;
+  }
+  var mid: int64 := lo + n / 2;
+  var r: int64 = alloc(PB_BLOCK);
+  poke64(r + PB_LO, mid);
+  poke64(r + PB_HI, hi);
+  poke64(r + PB_KORN, schnitt);
+  poke64(r + PB_F, arr);
+  poke64(r + PB_ARG, tmp);
+  poke64(r + PB_VERK, 0);
+  poke64(r + PB_ERG, 0);
+  var h: int64 = RtSpawn(_psSortiereAuf as int64, r);
+  var l: int64 = alloc(PB_BLOCK);
+  poke64(l + PB_LO, lo);
+  poke64(l + PB_HI, mid);
+  poke64(l + PB_KORN, schnitt);
+  poke64(l + PB_F, arr);
+  poke64(l + PB_ARG, tmp);
+  poke64(l + PB_VERK, 0);
+  poke64(l + PB_ERG, 0);
+  _psSortiere(l);
+  RtJoin(h);
+  // zusammenmischen: arr[lo,mid) und arr[mid,hi) nach tmp[lo,hi), zurueck nach arr
+  var i: int64 = lo;
+  var j: int64 = mid;
+  var o: int64 = lo;
+  while (i < mid && j < hi) {
+    if (peek64(arr + j * 8) < peek64(arr + i * 8)) {
+      poke64(tmp + o * 8, peek64(arr + j * 8));
+      j := j + 1;
+    } else {
+      poke64(tmp + o * 8, peek64(arr + i * 8));
+      i := i + 1;
+    }
+    o := o + 1;
+  }
+  while (i < mid) { poke64(tmp + o * 8, peek64(arr + i * 8)); i := i + 1; o := o + 1; }
+  while (j < hi) { poke64(tmp + o * 8, peek64(arr + j * 8)); j := j + 1; o := o + 1; }
+  i := lo;
+  while (i < hi) { poke64(arr + i * 8, peek64(tmp + i * 8)); i := i + 1; }
+  return 0;
+}
+
+fn _psSortiereAuf(r: int64): int64 {
+  return _psSortiere(r);
+}
+
+// Sortiert arr[0..n) aufsteigend (int64). schnitt <= 0: automatisch 4096.
+pub fn RtParallelSort(arr: int64, n: int64, schnitt: int64): int64 {
+  if (n <= 1) { return 0; }
+  if (RtWorkers() == 0) {
+    if (RtStart() < 0) { return -1; }
+  }
+  var s: int64 := schnitt;
+  if (s <= 0) { s := 4096; }
+  var tmp: int64 = alloc(n * 8);
+  var b: int64 = alloc(PB_BLOCK);
+  poke64(b + PB_LO, 0);
+  poke64(b + PB_HI, n);
+  poke64(b + PB_KORN, s);
+  poke64(b + PB_F, arr);
+  poke64(b + PB_ARG, tmp);
+  poke64(b + PB_VERK, 0);
+  poke64(b + PB_ERG, 0);
+  var h: int64 = RtSpawn(_psSortiereAuf as int64, b);
+  RtJoin(h);
+  return 0;
+}
+
+// ── Pipeline mit begrenztem Puffer ────────────────────────────────────────
+// Block: +0 Sperre (CAS), +8 Zeiger auf Weckwort (8-Byte-ausgerichtet),
+//        +16 Kapazitaet, +24 Puffer, +32 Kopf, +40 Schwanz, +48 Anzahl,
+//        +56 geschlossen, +64 Lesewert
+con PL_SPERRE: int64 := 0;
+con PL_WECK:   int64 := 8;
+con PL_KAP:    int64 := 16;
+con PL_PUF:    int64 := 24;
+con PL_KOPF:   int64 := 32;
+con PL_SCHW:   int64 := 40;
+con PL_ANZ:    int64 := 48;
+con PL_ZU:     int64 := 56;
+con PL_WERT:   int64 := 64;
+con PL_BLOCK2: int64 := 72;
+
+pub fn RtPipelineNeu(kapazitaet: int64): int64 {
+  var p: int64 = alloc(PL_BLOCK2);
+  poke64(p + PL_SPERRE, 0);
+  var w: int64 = alloc(8);
+  poke64(w, 0);
+  poke64(p + PL_WECK, w);
+  poke64(p + PL_KAP, kapazitaet);
+  poke64(p + PL_PUF, alloc(kapazitaet * 8));
+  poke64(p + PL_KOPF, 0);
+  poke64(p + PL_SCHW, 0);
+  poke64(p + PL_ANZ, 0);
+  poke64(p + PL_ZU, 0);
+  return p;
+}
+
+fn _plSperre(p: int64): void {
+  while (atomic_cas(p + PL_SPERRE, 0, 1) != 0) { }
+}
+
+fn _plFrei(p: int64): void {
+  atomic_store(p + PL_SPERRE, 0);
+}
+
+// Zustand geaendert: Wartende wecken.
+fn _plWecke(p: int64): void {
+  var w: int64 = peek64(p + PL_WECK);
+  atomic_fetch_add(w, 1);
+  Futex2WakeAll(w, FUTEX2_SIZE_U32 | FUTEX2_PRIVATE);
+}
+
+// Blockiert, bis Platz ist. Keine Rueckgabe.
+pub fn RtPipelineSchieben(p: int64, x: int64): void {
+  while (1 == 1) {
+    _plSperre(p);
+    if (peek64(p + PL_ANZ) < peek64(p + PL_KAP)) {
+      var k: int64 = peek64(p + PL_SCHW);
+      poke64(peek64(p + PL_PUF) + k * 8, x);
+      poke64(p + PL_SCHW, (k + 1) % peek64(p + PL_KAP));
+      poke64(p + PL_ANZ, peek64(p + PL_ANZ) + 1);
+      _plFrei(p);
+      _plWecke(p);
+      return;
+    }
+    var g: int64 = atomic_load(peek64(p + PL_WECK)) & 4294967295;
+    _plFrei(p);
+    Futex2Wait(peek64(p + PL_WECK), g, FUTEX2_SIZE_U32 | FUTEX2_PRIVATE);
+  }
+}
+
+// Blockiert, bis ein Wert da ist. Ergebnis 1 mit Wert in RtPipelineWert(p),
+// 0 wenn geschlossen und leer.
+pub fn RtPipelineHolen(p: int64): int64 {
+  while (1 == 1) {
+    _plSperre(p);
+    if (peek64(p + PL_ANZ) > 0) {
+      var k: int64 = peek64(p + PL_KOPF);
+      poke64(p + PL_WERT, peek64(peek64(p + PL_PUF) + k * 8));
+      poke64(p + PL_KOPF, (k + 1) % peek64(p + PL_KAP));
+      poke64(p + PL_ANZ, peek64(p + PL_ANZ) - 1);
+      _plFrei(p);
+      _plWecke(p);
+      return 1;
+    }
+    if (peek64(p + PL_ZU) == 1) {
+      _plFrei(p);
+      return 0;
+    }
+    var g: int64 = atomic_load(peek64(p + PL_WECK)) & 4294967295;
+    _plFrei(p);
+    Futex2Wait(peek64(p + PL_WECK), g, FUTEX2_SIZE_U32 | FUTEX2_PRIVATE);
+  }
+  return 0;
+}
+
+pub fn RtPipelineWert(p: int64): int64 {
+  return peek64(p + PL_WERT);
+}
+
+// Keine weiteren Werte. Wartende Leser liefern 0, sobald der Puffer leer ist.
+pub fn RtPipelineSchliessen(p: int64): void {
+  _plSperre(p);
+  poke64(p + PL_ZU, 1);
+  _plFrei(p);
+  _plWecke(p);
+}
