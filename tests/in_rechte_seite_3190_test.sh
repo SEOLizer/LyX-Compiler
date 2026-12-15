@@ -61,6 +61,20 @@ fn main(): int64 {
 }
 EOF
 gleich mapabgeleitet "drin"
+cat > "$TMP/c.lyx" <<'EOF'
+import std.io;
+fn main(): int64 {
+  var m: int64 := { 1: 100, 2: 200 };
+  var s: int64 := { 10, 20 };
+  var n: int64 := 0;
+  if (1 in m) { n := n + 1; }
+  if (3 in m) { n := n + 10; }
+  if (20 in s) { n := n + 100; }
+  PrintLn(n);
+  return 0;
+}
+EOF
+gleich map_als_int64_handle "101"
 ab() { # name -- Quelle steht in $TMP/c.lyx
   if baue; then no "$1" "uebersetzt, sollte abgewiesen werden"
   elif grep -q '#3190' "$TMP/c.log"; then ok "$1"
