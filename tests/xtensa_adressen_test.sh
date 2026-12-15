@@ -125,6 +125,24 @@ else
   echo "FAIL isa_kodierung_schmal: Programm uebersetzt nicht: $(head -1 "$TMP/isa.log")"; FAIL=$((FAIL+1))
 fi
 
+# --- Builtin 16 (IntToStr) mit Bump-Block im Datenbereich (#3157) ----------
+# Jeder Aufruf bekommt einen FRISCHEN Abschnitt des Blocks: zwei Ergebnisse, die
+# gleichzeitig leben, ueberschreiben einander nicht. Ist der Block voll, bricht
+# das Programm mit ILL ab (rc 132), statt still einen fremden Abschnitt zu nehmen.
+run "intts_erste_stelle" 'fn main(): int64 { var s: pchar := IntToStr(42); return StrCharAt(s, 0) - 10; }' 42
+run "intts_zweite_stelle" 'fn main(): int64 { var s: pchar := IntToStr(42); return StrCharAt(s, 1) - 8; }' 42
+run "intts_laenge"       'fn main(): int64 { return StrLen(IntToStr(12345)) + 37; }' 42
+run "intts_null"         'fn main(): int64 { var s: pchar := IntToStr(0); return StrLen(s) + StrCharAt(s, 0) - 48 + 41; }' 42
+run "intts_negativ"      'fn main(): int64 { return StrCharAt(IntToStr(0 - 5), 0) - 3; }' 42
+run "intts_zwei_leben"   'fn main(): int64 { var a: pchar := IntToStr(11); var b: pchar := IntToStr(22); return StrCharAt(a, 0) - 49 + StrCharAt(b, 1) - 50 + 42; }' 42
+run "intts_intmin"       'fn main(): int64 { var m: int64 := 0 - 2147483647; m := m - 1; return StrLen(IntToStr(m)) + 31; }' 42
+# Die Stellen stehen in der richtigen Reihenfolge (907, nicht 709 oder 790),
+# und das Vorzeichen steht vorne (-12, nicht 12-).
+run "intts_stellenfolge" 'fn main(): int64 { var s: pchar := IntToStr(907); return (StrCharAt(s, 0) - 48) * 100 + (StrCharAt(s, 1) - 48) * 10 + StrCharAt(s, 2) - 48 - 865; }' 42
+run "intts_vorzeichen"   'fn main(): int64 { var s: pchar := IntToStr(0 - 12); return StrCharAt(s, 0) - 45 + StrCharAt(s, 2) - 50 + 42; }' 42
+run "intts_intmin_ziffer" 'fn main(): int64 { var m: int64 := 0 - 2147483647; m := m - 1; return StrCharAt(IntToStr(m), 10) - 48 + 34; }' 42
+run "intts_viele_aufrufe_laut" 'fn main(): int64 { var i: int64 := 0; while i < 400 { var s: pchar := IntToStr(i); i := i + 1; } return 42; }' 132
+
 # Laut statt still: `@g` auf ein Global, dessen Anfangswert nicht in ein Wort
 # passt (Merker, #2239), wird abgewiesen — ein Schreibzugriff ueber den Zeiger
 # setzte den Merker nicht, das Programm braeche spaeter falsch mit ILL ab.

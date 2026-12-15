@@ -54,7 +54,7 @@ gegen genau diese Liste, ein nicht eingetragener Aufrufer gilt als Kollision.
 | ARM64 Windows | 1, 2, 3, 6, 7, 8, 9, 12, **200–205, 208, 209** | 10/11 als ausdrückliches No-op |
 | RISC-V Linux | 1, 2, 3, **13, 15, 200–205, 208, 209** | Rest meldet Fehler (#1388) |
 | ARM Cortex-M | **200–205, 208, 209**; 1, 2, 3, 9, 12, 13, 14 als ausdrücklicher No-op bzw. BKPT | alles Übrige meldet Fehler |
-| Xtensa | 1, 2 | Rest meldet Fehler (#1388, Kodierungen fehlen — vgl. #1281) |
+| Xtensa | 1, 2, **16**, 200–205, 208, 209 (Speicherzugriffe und IntToStr seit #3157) | Rest meldet Fehler (#3157) |
 | lyxos (LBF) | 1, 2, **3**, **4**, **5**, **6**, **9**, **13, 14, 15, 16, 17, 18, 19** + 20 … 256 | 7, 8, 10–12 — melden Fehler (#1715) |
 
 **Speicherzugriffe (200–205, 208, 209)** sind seit #1388 auf ARM64, RISC-V und

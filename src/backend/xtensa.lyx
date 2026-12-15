@@ -59,6 +59,12 @@ con XT_PATCH_BNEZ:  int64 := 3;
 // ESP32 IRAM base address
 con XT_IRAM_BASE: int64 := 0x40080000;
 
+// #3157: Bump-Block fuer IntToStr (Builtin 16), hinter den Globals im Datenbereich.
+// Jeder Aufruf bekommt einen frischen 16-Byte-Abschnitt, es gibt kein free.
+// shortcut: 2048 Byte = 128 Aufrufe, danach ILL (laut, rc 132); upgrade, wenn ein
+// Programm mehr Zahlen wandelt: groesserer Block oder Puffer vom Aufrufer.
+con XT_BUMP_BYTES: int64 := 2048;
+
 // ============================================================================
 // EmitXtensa  —  IR → Xtensa LX6 machine code
 // ============================================================================
@@ -89,6 +95,8 @@ pub type EmitXtensa = class {
   getpcOff:   int64;   // Code-Offset der Rueckspring-Marke
   xt_divOff:  int64;   // #1789: Code-Offset der Divisionsroutine
   xt_mulOff:  int64;   // #1790: Code-Offset der Multiplikationsroutine
+  xt_intToStrOff: int64;  // #3157: Code-Offset der IntToStr-Routine
+  bumpIdx:    int64;      // #3157: Index des Zaehlworts im Bump-Block (= Anzahl Globals)
   strDatBuf:  int64;   // gesammelte Zeichenketten-Bytes
   strDatLen:  int64;
   strDatCap:  int64;
@@ -1353,6 +1361,105 @@ pub type EmitXtensa = class {
     self.xt_JX_A0();
   }
 
+  // #3157: CALL0 auf einen Helfer im Codeabbild, Ziel als Code-Offset.
+  fn xt_callHelper(ziel: int64) {
+    var callPC: int64 := self.codeLen;
+    var aligned: int64 := (callPC + 4) & -4;
+    self.xt_CALL0((ziel - aligned) >> 2);
+  }
+
+  // #3157: IntToStr(n) — Eingang a2 = Wert, Ausgang a2 = Zeiger auf den
+  // NUL-terminierten Dezimaltext. Jeder Aufruf belegt einen frischen 16-Byte-
+  // Abschnitt des Bump-Blocks (XT_BUMP_BYTES); der Zaehler steht im Block selbst.
+  //
+  // Teilt mit dem Divisionshelfer, der T0..T2 und a2..a7 veraendert — darum
+  // liegt alles, was ueber einen Aufruf lebt, im Frame:
+  //   [0] a0   [4] Adresse des Zaehlworts   [8] Schreibzeiger   [12] Vorzeichen
+  //
+  // Ziffern rueckwaerts ab dem Ende des Abschnitts. Fuer negative Werte kommt die
+  // letzte Stelle zuerst, mit (-Rest) und dem Betrag des Quotienten weiter; so
+  // ist auch INT_MIN ohne Sonderfall richtig (-2147483648).
+  fn xt_emitIntToStrHelper() {
+    self.xt_ADDI(XT_SP, XT_SP, -16);
+    self.xt_S32I(XT_A0, XT_SP, 0);
+    // Zaehlwort lesen; Block voll -> ILL (laut, nicht still ein fremder Abschnitt)
+    self.xt_adresseNachT0(1, self.bumpIdx);
+    self.xt_S32I(XT_T0, XT_SP, 1);
+    self.xt_L32I(XT_T2, XT_T0, 0);                       // T2 = belegt
+    self.xt_li(XT_T1, XT_BUMP_BYTES - 16);
+    self.xt_SUB(XT_T1, XT_T1, XT_T2);
+    var okOff: int64 := self.codeLen;
+    self.xt_BGEZ(XT_T1, 0);
+    self.xt_ILL();
+    self.xt_patchBRI12(okOff, 13, self.codeLen);
+    self.xt_L32I(XT_T0, XT_SP, 1);
+    self.xt_L32I(XT_T2, XT_T0, 0);
+    self.xt_ADDI(XT_T1, XT_T2, 16);
+    self.xt_S32I(XT_T1, XT_T0, 0);                       // belegt += 16
+    // Schreibzeiger ans Ende des Abschnitts, NUL dort, dann einen zurueck
+    self.xt_ADDI(XT_T1, XT_T0, 4);
+    self.xt_ADD(XT_T1, XT_T1, XT_T2);
+    self.xt_ADDI(XT_T1, XT_T1, 15);
+    self.xt_MOVI(XT_T0, 0);
+    self.xt_S8I(XT_T0, XT_T1, 0);
+    self.xt_ADDI(XT_T1, XT_T1, -1);
+    self.xt_S32I(XT_T1, XT_SP, 2);
+    // Vorzeichen merken
+    self.xt_MOVI(XT_T0, 0);
+    self.xt_S32I(XT_T0, XT_SP, 3);
+    var posOff: int64 := self.codeLen;
+    self.xt_BGEZ(XT_RV, 0);
+    self.xt_MOVI(XT_T0, 1);
+    self.xt_S32I(XT_T0, XT_SP, 3);
+    self.xt_patchBRI12(posOff, 13, self.codeLen);
+    // Erste Stelle: a6 = Quotient, a7 = Rest (Divisionshelfer)
+    self.xt_MOV(XT_A6, XT_RV);
+    self.xt_MOVI(XT_A7, 10);
+    self.xt_callHelper(self.xt_divOff);
+    self.xt_L32I(XT_T0, XT_SP, 3);
+    var pOff: int64 := self.codeLen;
+    self.xt_BEQZ(XT_T0, 0);
+    self.xt_NEG(XT_A7, XT_A7);                           // negativ: Ziffer = -Rest
+    self.xt_NEG(XT_A6, XT_A6);                           //           Rest des Betrags = -Quotient
+    self.xt_patchBEQZ(pOff, self.codeLen);
+    self.xt_ADDI(XT_A7, XT_A7, 48);
+    self.xt_L32I(XT_T1, XT_SP, 2);
+    self.xt_S8I(XT_A7, XT_T1, 0);
+    self.xt_ADDI(XT_T1, XT_T1, -1);
+    self.xt_S32I(XT_T1, XT_SP, 2);
+    // Weitere Stellen, solange der Betrag nicht null ist
+    var endOff: int64 := self.codeLen;
+    self.xt_BEQZ(XT_A6, 0);
+    var top: int64 := self.codeLen;
+    self.xt_MOVI(XT_A7, 10);
+    self.xt_callHelper(self.xt_divOff);                  // a6 = Quotient, a7 = Rest >= 0
+    self.xt_ADDI(XT_A7, XT_A7, 48);
+    self.xt_L32I(XT_T1, XT_SP, 2);
+    self.xt_S8I(XT_A7, XT_T1, 0);
+    self.xt_ADDI(XT_T1, XT_T1, -1);
+    self.xt_S32I(XT_T1, XT_SP, 2);
+    var bOff: int64 := self.codeLen;
+    self.xt_BNEZ(XT_A6, 0);
+    self.xt_patchBRI12(bOff, 5, top);
+    self.xt_patchBEQZ(endOff, self.codeLen);
+    // Vorzeichen davor
+    self.xt_L32I(XT_T0, XT_SP, 3);
+    var nOff: int64 := self.codeLen;
+    self.xt_BEQZ(XT_T0, 0);
+    self.xt_MOVI(XT_T0, 45);                             // '-'
+    self.xt_L32I(XT_T1, XT_SP, 2);
+    self.xt_S8I(XT_T0, XT_T1, 0);
+    self.xt_ADDI(XT_T1, XT_T1, -1);
+    self.xt_S32I(XT_T1, XT_SP, 2);
+    self.xt_patchBEQZ(nOff, self.codeLen);
+    // Ergebnis: erste belegte Stelle
+    self.xt_L32I(XT_RV, XT_SP, 2);
+    self.xt_ADDI(XT_RV, XT_RV, 1);
+    self.xt_L32I(XT_A0, XT_SP, 0);
+    self.xt_ADDI(XT_SP, XT_SP, 16);
+    self.xt_JX_A0();
+  }
+
   fn xt_emitHelpers() {
     while (self.codeLen & 3) != 0 { self.xt_NOP(); }
     self.xt_printstrOff := self.codeLen;
@@ -1369,6 +1476,10 @@ pub type EmitXtensa = class {
     while (self.codeLen & 3) != 0 { self.xt_NOP(); }
     self.xt_mulOff := self.codeLen;
     self.xt_emitMulHelper();
+
+    while (self.codeLen & 3) != 0 { self.xt_NOP(); }
+    self.xt_intToStrOff := self.codeLen;
+    self.xt_emitIntToStrHelper();
 
     while (self.codeLen & 3) != 0 { self.xt_NOP(); }
   }
@@ -1431,6 +1542,15 @@ pub type EmitXtensa = class {
     }
     if id >= 255 && id <= 262 {
       self.xt_emitBitBuiltin(id, sB, dest);
+      return;
+    }
+    // #3157: IntToStr(n) -> Zeiger auf den Dezimaltext im Bump-Block.
+    if id == 16 {
+      self.xt_loadSlot(sB);
+      self.xt_MOV(XT_RV, XT_T0);
+      self.xt_callHelper(self.xt_intToStrOff);
+      self.xt_MOV(XT_T0, XT_RV);
+      self.xt_storeSlot(dest);
       return;
     }
     if id == 1 {
@@ -1606,8 +1726,8 @@ pub type EmitXtensa = class {
     EPrintInt(id);
     BuiltinNamenAn(id);   // #3158
     EPrintStrLn(" ist fuer dieses Backend nicht umgesetzt (#3157)"c);
-    EPrintStrLn("  Fuer Xtensa fehlen die geprueften Kodierungen fuer schmale"c);
-    EPrintStrLn("  Speicherzugriffe; geraten wird hier nicht."c);
+    EPrintStrLn("  Fuer diese ID gibt es auf Xtensa keine gepruefte Umsetzung;"c);
+    EPrintStrLn("  geraten wird hier nicht. Offene Stellen: Issue #3157."c);
     EPrintStrLn("  Welche Namen diese ID traegt: src/backend/_builtin_ids.md."c);
     exit(1);
   }
@@ -1811,6 +1931,7 @@ pub type EmitXtensa = class {
     // entsteht — sie wird vorher aus dem IR gezaehlt, statt sie zu schaetzen.
     // #2239: Merker zuerst — sie brauchen eigene Pool-Eintraege.
     self.wort32Merker := _irWort32Merker(self.ir);
+    self.bumpIdx := peek64(self.ir + 120);   // #3157: nach den Merkern ist die Zahl final
     self.poolCap := self.xt_zaehleGlobalZugriffe();
     self.poolOff := self.codeLen;
     var pz: int64 := 0;
@@ -1847,6 +1968,9 @@ pub type EmitXtensa = class {
       self.xt_e32(gv);
       gi := gi + 1;
     }
+    // #3157: Bump-Block: Zaehlwort (belegte Bytes), danach der Puffer. Null-Initialisiert.
+    var bw: int64 := 0;
+    while bw < 1 + XT_BUMP_BYTES / 4 { self.xt_e32(0); bw := bw + 1; }
 
     // Jetzt steht jede Zieladresse fest: die Pool-Eintraege tragen den ABSTAND
     // vom jeweiligen Bezugspunkt (der Adresse hinter dem CALL0) zum Ziel.
@@ -1889,6 +2013,8 @@ pub type EmitXtensa = class {
       }
       fn2 := fn2 + 1;
     }
+    // #3157: der IntToStr-Helfer holt den Zeiger auf den Bump-Block ueber den Pool.
+    summe := summe + 1;
     return summe;
   }
 

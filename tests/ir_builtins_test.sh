@@ -149,9 +149,9 @@ done
 
 # Und der Builtin-Default selbst, an einem Programm OHNE Zeichenkette.
 # #1786: peek8 ist auf xtensa umgesetzt, taugt hier also nicht mehr als
-# Nachweis — IntToStr (ID 16) braucht einen Puffer und ist auf diesem
-# freistehenden Ziel weiterhin offen.
-printf 'fn main(): int64 { var a: pchar := IntToStr(7); return 0; }\n' > "$TMP/pk.lyx"
+# Nachweis. IntToStr (ID 16) ist seit #3157 auf xtensa umgesetzt und damit kein
+# Nachweis mehr; EPrintStrLn (ID 14) bleibt dort unbehandelt.
+printf 'fn main(): int64 { EPrintStrLn("x"c); return 0; }\n' > "$TMP/pk.lyx"
 msgp="$(timeout 200 "$LYXC" --std-path="$ROOT" "$TMP/pk.lyx" --target=esp32 -o "$TMP/pk_xt" 2>&1)"; rcp=$?
 if [ "$rcp" -ne 0 ] && echo "$msgp" | grep -qE "Builtin-ID [0-9]+"; then
   ok "esp32: unbehandelte Builtin-ID wird gemeldet"
