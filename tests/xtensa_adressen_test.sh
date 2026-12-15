@@ -51,6 +51,80 @@ run "local_adresse_lesen"     'fn main(): int64 { var x: int64 := 42; var p: int
 run "global_adresse_schreiben" 'var g: int64 := 0; fn main(): int64 { var p: int64 := @g; poke8(p, 42); return g; }' 42
 run "global_adresse_lesen"     'var g: int64 := 42; fn main(): int64 { var p: int64 := @g; return peek8(p); }' 42
 
+# --- Schmale Zugriffe ueber den Zeiger: Wert, Grenzen, Nachbarn -------------
+# Little-endian: Byte 0 ist das niederwertigste. 0x11223344 hat also die Bytes
+# 44 33 22 11. Jeder Test schreibt ueber den Zeiger und liest ueber den Namen
+# (oder umgekehrt) — geprueft wird der WERT, nicht die Uebersetzung.
+# L8UI: vorzeichenlos. 0xFF muss als 255 zurueckkommen, nicht als -1.
+run "l8_vorzeichenlos"   'fn main(): int64 { var x: int64 := 0; var p: int64 := @x; poke8(p, 255); if peek8(p) == 255 { return 42; } return 1; }' 42
+# S8I schreibt genau EIN Byte und laesst die Nachbarn stehen.
+run "s8_byte0"           'fn main(): int64 { var x: int64 := 0x11223344; var p: int64 := @x; poke8(p, 170); return x & 255; }' 170
+run "s8_byte1"           'fn main(): int64 { var x: int64 := 0x11223344; var p: int64 := @x; poke8(p + 1, 170); return (x >> 8) & 255; }' 170
+run "s8_nachbar_unten"   'fn main(): int64 { var x: int64 := 0x11223344; var p: int64 := @x; poke8(p + 1, 170); return x & 255; }' 68
+run "s8_nachbar_oben"    'fn main(): int64 { var x: int64 := 0x11223344; var p: int64 := @x; poke8(p + 1, 170); return (x >> 16) & 255; }' 34
+run "s8_byte3"           'fn main(): int64 { var x: int64 := 0x11223344; var p: int64 := @x; poke8(p + 3, 255); if ((x >> 24) & 255) == 255 { return 42; } return 1; }' 42
+# L16UI: vorzeichenlos, Halbwort = zwei Bytes, Versatz in Halbwoertern.
+run "l16_vorzeichenlos"  'fn main(): int64 { var x: int64 := 0; var p: int64 := @x; poke16(p, 65535); if peek16(p) == 65535 { return 42; } return 1; }' 42
+# S16I schreibt zwei Bytes; das obere Halbwort bleibt stehen.
+run "s16_unten"          'fn main(): int64 { var x: int64 := 0x11223344; var p: int64 := @x; poke16(p, 48879); if (x & 65535) == 48879 { return 42; } return 1; }' 42
+run "s16_oben"           'fn main(): int64 { var x: int64 := 0x11223344; var p: int64 := @x; poke16(p + 2, 48879); if ((x >> 16) & 65535) == 48879 { return 42; } return 1; }' 42
+run "s16_oben_unten_bleibt" 'fn main(): int64 { var x: int64 := 0x11223344; var p: int64 := @x; poke16(p + 2, 48879); if (x & 65535) == 13124 { return 42; } return 1; }' 42
+# Globale Variable: dieselben Zugriffe ueber @g.
+run "global_s8_nachbar"  'var g: int64 := 0x11223344; fn main(): int64 { var p: int64 := @g; poke8(p + 1, 170); if g == 0x1122AA44 { return 42; } return 1; }' 42
+run "global_s16_l16"     'var g: int64 := 0; fn main(): int64 { var p: int64 := @g; poke16(p, 48879); if peek16(p) == 48879 { return 42; } return 1; }' 42
+
+# --- ISA-Gegenprobe: Kodierung gegen Bitfelder aus dem Xtensa-ISA-Handbuch ---
+# qemu dekodiert den ausgefuehrten Code selbst (-d in_asm), unabhaengig vom
+# Emitter. Das Python-Stueck liest die Befehlsbytes dagegen NACH HANDBUCH:
+# RRI8 = op0 b0[3:0] (2), t b0[7:4], s b1[3:0], r b1[7:4], imm8 b2.
+# r: L8UI=0, L16UI=1, S8I=4, S16I=5. Der Versatz ist bei L16UI/S16I imm8*2.
+# Verglichen werden Mnemonik, Register und Versatz je ausgefuehrtem Befehl.
+ISA_PROG='fn main(): int64 { var x: int64 := 0; var p: int64 := @x; poke8(p, 170); poke16(p, 48879); if peek16(p) == 48879 { if peek8(p) == 47 { return 42; } } return 1; }'
+printf "%s" "$ISA_PROG" > "$TMP/isa.lyx"
+if (cd "$ROOT" && timeout 200 "$LYXC" --std-path="$ROOT" "$TMP/isa.lyx" --target=esp32 -o "$TMP/isa.elf" >"$TMP/isa.log" 2>&1) \
+   && python3 "$HUELLE" "$TMP/isa.elf" "$TMP/isa.run" >/dev/null 2>&1; then
+  if [ -z "$QEMU" ]; then
+    echo "HINWEIS: ISA-Gegenprobe braucht qemu-xtensa — uebersprungen"
+  elif python3 - "$TMP/isa.run" "$QEMU" <<'PY'
+import re, subprocess, sys
+run, qemu = sys.argv[1], sys.argv[2]
+BASE = 0x400000                     # Huelle: Code liegt bei BASE + HDR, Datei bei 0
+trace = subprocess.run([qemu, "-d", "in_asm", run], capture_output=True, text=True, timeout=60)
+text = trace.stdout + trace.stderr
+rx = re.compile(r"^0x([0-9a-f]+):\s+(\S+)\s+(.*)$", re.M)
+mnem = {0: "l8ui", 1: "l16ui", 4: "s8i", 5: "s16i"}
+gesehen = {}
+fehler = []
+with open(run, "rb") as f:
+    data = f.read()
+for m in rx.finditer(text):
+    addr, name, ops = int(m.group(1), 16), m.group(2), m.group(3)
+    if name not in ("l8ui", "l16ui", "s8i", "s16i"):
+        continue
+    b = data[addr - BASE:addr - BASE + 3]
+    op0, t, s, r, imm8 = b[0] & 0xF, b[0] >> 4, b[1] & 0xF, b[1] >> 4, b[2]
+    if op0 != 2 or mnem.get(r) != name:
+        fehler.append("%s: Bytes %s dekodieren nach op0=%d r=%d, qemu sagt %s" % (hex(addr), b.hex(), op0, r, name))
+        continue
+    fach = imm8 * 2 if name in ("l16ui", "s16i") else imm8
+    erwartet = "a%d, a%d, %d" % (t, s, fach)
+    if ops.strip() != erwartet:
+        fehler.append("%s: %s %s, Handbuch: %s" % (hex(addr), name, ops.strip(), erwartet))
+    gesehen[name] = gesehen.get(name, 0) + 1
+for n in ("l8ui", "s8i", "l16ui", "s16i"):
+    if gesehen.get(n, 0) == 0:
+        fehler.append("%s wurde nicht ausgefuehrt — die Gegenprobe deckt ihn nicht ab" % n)
+for f in fehler:
+    print("  " + f)
+print("ISA-Befehle geprueft: " + ", ".join("%s=%d" % (k, v) for k, v in sorted(gesehen.items())))
+sys.exit(1 if fehler else 0)
+PY
+  then echo "PASS isa_kodierung_schmal"; PASS=$((PASS+1))
+  else echo "FAIL isa_kodierung_schmal"; FAIL=$((FAIL+1)); fi
+else
+  echo "FAIL isa_kodierung_schmal: Programm uebersetzt nicht: $(head -1 "$TMP/isa.log")"; FAIL=$((FAIL+1))
+fi
+
 # Laut statt still: `@g` auf ein Global, dessen Anfangswert nicht in ein Wort
 # passt (Merker, #2239), wird abgewiesen — ein Schreibzugriff ueber den Zeiger
 # setzte den Merker nicht, das Programm braeche spaeter falsch mit ILL ab.
