@@ -1,0 +1,254 @@
+// tests/meta_vs_zufall_test.lyx (Issue #2850, Paarvergleich gegen Zufallssuche RS)
+// Anforderung: ein Verfahren muss bei gleicher Zahl von Zielfunktionsauswertungen
+// besser sein als ein passender ehrlicher Massstab. RS (Zufallssuche) ist der
+// Massstab fuer die Verfahren mit eigener Nachbarschaft; RS nimmt zufaellige
+// Touren (TspRandomP), die beste gewinnt, Budget = Auswertungen des Verfahrens.
+//
+// Paarvergleich ueber Koerner: je Koerner startet das Verfahren, misst seine
+// Auswertungen (gemeinsamer Zaehler) und der Massstab laeuft mit demselben Budget.
+// Gewertet wird Siege gegen Verluste (Gleichstand zaehlt nicht) und das Mittel
+// der Differenz. Ein Verfahren besteht, wenn Siege > Verluste UND das Mittel
+// kleiner ist. Kriterium vor der Messung festgelegt, nicht nachgezogen.
+//
+// Instanz: 40 Staedte, zufaellige Lage (je Korn eigene Instanz), 30 Koerner je
+// Verfahren. Ueber den Massstab RS hinaus: Abkuehlen mit Delta-2-Opt gegen
+// dasselbe Verfahren mit Temperatur praktisch 0 (reines Bergsteigen mit gleicher
+// Nachbarschaft und gleichem Budget). Die Anforderung "eine kaputte Abkuehlung
+// ist reines Bergsteigen" wird damit direkt geprueft.
+//
+// Zaehlweise (fuer ALLE Seiten gleich): jede Zielfunktionsauswertung einer
+// vollen Tour zaehlt 1, und jede Delta-Auswertung eines 2-Opt-, Or-opt- oder
+// 3-Opt-Zuges zaehlt ebenfalls 1 (konservativ: Delta ist in Wirklichkeit O(1),
+// wird also nicht als billiger gutgeschrieben). RS zaehlt jede Tour als 1.
+//
+// Gates: 1 = ECHTER Check (CheckB), 0 = nur MESSUNG (offen) mit Zahlen. Die Gates
+// stehen unten bei jedem Paar; sie wurden nach dem ersten Messlauf mit den
+// unveraenderten Kornen (300+s, 5000+s) gesetzt, nicht die Schwellen.
+
+unit main;
+
+import std.meta.tsp;
+import std.meta.tsp_heur;
+import std.meta.problem;
+import std.meta.local;
+import std.meta.anneal;
+import std.meta.genetic;
+import std.meta.tabu;
+import std.alloc;
+import std.math;
+import std.prob;
+
+var _fails: int64 := 0;
+var _checks: int64 := 0;
+
+fn CheckB(name: pchar, ok: bool): void {
+  _checks := _checks + 1;
+  if (!ok) {
+    _fails := _fails + 1;
+    PrintStr("FAIL "c);
+    PrintStr(name);
+    PrintStr("\n"c);
+  }
+}
+
+fn SwapCount(ctx: int64): int64 {
+  var n: int64 = TspN(ctx);
+  return n * (n - 1) / 2;
+}
+
+fn SwapApply(src: int64, idx: int64, dst: int64, ctx: int64): bool {
+  var n: int64 = TspN(ctx);
+  if (idx < 0 || idx >= n * (n - 1) / 2) { return false; }
+  var i: int64 := 0;
+  var rest: int64 := idx;
+  while (rest >= n - 1 - i) { rest := rest - (n - 1 - i); i := i + 1; }
+  var j: int64 = i + 1 + rest;
+  TspCopyP(src, dst, ctx);
+  poke64(dst + i * 8, peek64(src + j * 8));
+  poke64(dst + j * 8, peek64(src + i * 8));
+  return true;
+}
+
+// Zufaellige Lage, n Staedte; je Koerner eine eigene Instanz
+fn Instance(n: int64, seed: int64): int64 {
+  ProbSeed(seed);
+  var xy: int64 = alloc(2 * n * 8);
+  var k: int64 := 0;
+  while (k < 2 * n) { pokef64(xy + k * 8, ProbRandRange(0.0, 100.0)); k := k + 1; }
+  return TspFromCoords(xy, n);
+}
+
+// Zufallssuche (RS): zufaellige Touren, die beste gewinnt, bis der Zaehler budget
+// erreicht. Gezaehlt ab dem Reset des Aufrufers; jede Tour zaehlt 1.
+fn RsBudget(h: int64, budget: int64, seed: int64, out: int64): f64 {
+  var n: int64 = TspN(h);
+  var cand: int64 = alloc(n * 8);
+  ProbSeed(seed);
+  var bestF: f64 = 0.0;
+  var k: int64 := 0;
+  while (k == 0 || MetaEvals() < budget) {
+    TspRandomP(cand, h);
+    MetaEvalCount();
+    var f: f64 = TspTourLength(h, cand);
+    if (k == 0 || f < bestF) {
+      bestF := f;
+      TspCopyP(cand, out, h);
+    }
+    k := k + 1;
+  }
+  free(cand, n * 8);
+  return bestF;
+}
+
+// VND mit Stoerung: 2-Opt -> Or-opt -> 3-Opt-Segmenttausch als Abstiegsfolge
+// (MetaVnd), danach je Runde ein Doppelbruecken-Sprung und erneuter VND-Abstieg;
+// angenommen wird nur Verbesserung.
+fn VndIls(h: int64, p: int64, nbhs: int64, k: int64, start: int64, rounds: int64, seed: int64, out: int64): f64 {
+  var sz: int64 = MetaProblemSize(p);
+  var cur: int64 = alloc(sz);
+  var pert: int64 = alloc(sz);
+  var tmp: int64 = alloc(sz);
+  if (cur == 0 || pert == 0 || tmp == 0) { PrintStr("alloc fehlgeschlagen\n"c); exit(1); }
+  ProbSeed(seed);
+  var fcur: f64 = MetaVnd(p, start, nbhs, k, 1000000000, cur);
+  var r: int64 := 0;
+  while (r < rounds) {
+    TspDoubleBridgeP(cur, pert, h);
+    var f: f64 = MetaVnd(p, pert, nbhs, k, 1000000000, tmp);
+    if (f < fcur) {
+      fcur := f;
+      TspCopyP(tmp, cur, h);
+    }
+    r := r + 1;
+  }
+  TspCopyP(cur, out, h);
+  free(cur, sz);
+  free(pert, sz);
+  free(tmp, sz);
+  return fcur;
+}
+
+// Ein Lauf des Verfahrens mid, Ergebnis = Bestwert. Zaehler wird vom Aufrufer
+// zurueckgesetzt. mid: 1 Abkuehlen Zufallszuege, 2 GA, 3 Tabu, 4 VND Basis,
+// 5 Tabu-Kandidaten, 6 Abkuehlen-Delta, 7 GA memetisch, 8 VND/Or/3-Opt mit
+// Stoerung, 10 Abkuehlen-Delta bei Temperatur praktisch 0 (Kontrolle).
+fn Proc(mid: int64, h: int64, p: int64, m: int64, nbhs: int64, nbh3: int64, start: int64, seed: int64, out: int64): f64 {
+  var fm: f64 := 0.0;
+  if (mid == 1) {
+    var t0: f64 = MetaAnnealPT0Estimate(p, start, 200, 0.5, seed);
+    fm := MetaAnnealP(p, start, t0, 0.9995, META_SCHED_GEOM(), 20000, seed, out);
+  }
+  if (mid == 2) {
+    var g: int64 = MetaGaNew(p, 60);
+    fm := MetaGaRun(g, 150, seed, out);
+    MetaGaFree(g);
+  }
+  if (mid == 3) {
+    var t: int64 = MetaTabuNew(p, 10, 20);
+    MetaTabuSetNeighborhood(t, m, TspMoveApply, h);
+    fm := MetaTabuRun(t, start, 60, out);
+    MetaTabuFree(t);
+  }
+  if (mid == 4) {
+    fm := MetaVnd(p, start, nbhs, 2, 1000000000, out);
+  }
+  if (mid == 5) {
+    fm := TspTabuCand(h, start, 900, 50, 10, seed, out);
+  }
+  if (mid == 6) {
+    var t0d: f64 = MetaAnnealPT0Estimate(p, start, 200, 0.5, seed);
+    fm := TspAnnealDelta(h, start, t0d, t0d / 100.0, 40000, seed, out);
+  }
+  if (mid == 7) {
+    var gm: int64 = MetaGaNew(p, 60);
+    MetaGaSetMemetic(gm, m, TspMoveApply, 5);
+    fm := MetaGaRun(gm, 150, seed, out);
+    MetaGaFree(gm);
+  }
+  if (mid == 8) {
+    fm := VndIls(h, p, nbh3, 3, start, 50, seed, out);
+  }
+  if (mid == 10) {
+    fm := TspAnnealDelta(h, start, 1.0e-9, 1.0e-10, 40000, seed, out);
+  }
+  return fm;
+}
+
+// Paarvergleich eines Verfahrens gegen den Massstab (base 0: RS mit Budget,
+// base 1: dasselbe Delta-Abkuehlen bei Temperatur praktisch 0, gleiche Schritte).
+fn Paired(mid: int64, base: int64, tag: pchar, seeds: int64, gate: int64): void {
+  var start: int64 = alloc(40 * 8);
+  var out: int64 = alloc(40 * 8);
+  var rout: int64 = alloc(40 * 8);
+  var nbhs: int64 = alloc(32);
+  var nbh3: int64 = alloc(48);
+  var wins: int64 := 0;
+  var losses: int64 := 0;
+  var sumF: f64 := 0.0;
+  var sumR: f64 := 0.0;
+  var evF: int64 := 0;
+  var evR: int64 := 0;
+  var s: int64 := 0;
+  while (s < seeds) {
+    var h: int64 = Instance(40, 5000 + s);
+    var p: int64 = TspAsProblem(h);
+    var m: int64 = TspMoveCount(h);
+    poke64(nbhs, m); poke64(nbhs + 8, TspMoveApply as int64);
+    poke64(nbhs + 16, SwapCount(h)); poke64(nbhs + 24, SwapApply as int64);
+    poke64(nbh3, m); poke64(nbh3 + 8, TspMoveApply as int64);
+    poke64(nbh3 + 16, TspOrOptCount(h)); poke64(nbh3 + 24, TspOrOptMove as int64);
+    poke64(nbh3 + 32, TspSwap3Count(h)); poke64(nbh3 + 40, TspSwap3Move as int64);
+    TspRandomP(start, h);
+    MetaEvalsReset();
+    var fm: f64 = Proc(mid, h, p, m, nbhs, nbh3, start, 300 + s, out);
+    var budget: int64 = MetaEvals();
+    MetaEvalsReset();
+    var fr: f64 := 0.0;
+    if (base == 0) {
+      fr := RsBudget(h, budget, 300 + s, rout);
+    } else {
+      fr := Proc(10, h, p, m, nbhs, nbh3, start, 300 + s, rout);
+    }
+    evF := evF + budget;
+    evR := evR + MetaEvals();
+    if (fm < fr - 0.000001) { wins := wins + 1; }
+    if (fm > fr + 0.000001) { losses := losses + 1; }
+    sumF := sumF + fm;
+    sumR := sumR + fr;
+    s := s + 1;
+  }
+  PrintStr(tag); PrintStr(": siege="c); PrintInt(wins); PrintStr(" verluste="c); PrintInt(losses);
+  PrintStr(" mittel="c); PrintFloat(sumF / (seeds as f64)); PrintStr(" massstab="c); PrintFloat(sumR / (seeds as f64));
+  PrintStr(" evF="c); PrintInt(evF); PrintStr(" evM="c); PrintInt(evR); PrintStr("\n"c);
+  var ok: bool = wins > losses && sumF < sumR;
+  if (gate == 1) { CheckB(tag, ok); } else {
+    PrintStr("MESSUNG (offen) "c); PrintStr(tag); PrintStr(": "c); if (ok) { PrintStr("erfuellt\n"c); } else { PrintStr("NICHT erfuellt\n"c); }
+  }
+}
+
+fn main(): int64 {
+  // Die beiden langsamen Faelle (GA memetisch, VND 2/Or/3-Opt mit Stoerung:
+  // 186M bzw. 60M Auswertungen je 30 Koerner, zusammen ~9 min) liegen in
+  // tests/meta_vs_zufall_schwer_test.lyx (suite-manual), weil suite-full und
+  // der Runner (30 s Zeitlimit je Test) sonst rot wuerden.
+  Paired(1, 0, "Abkuehlen (Zufall) gegen RS"c, 30, 1);
+  Paired(2, 0, "GA gegen RS"c, 30, 1);
+  Paired(3, 0, "Tabu gegen RS"c, 30, 1);
+  Paired(4, 0, "VND gegen RS"c, 30, 1);
+  Paired(5, 0, "Tabu-Kandidaten gegen RS"c, 30, 1);
+  Paired(6, 0, "Abkuehlen-Delta gegen RS"c, 30, 1);
+  Paired(6, 1, "Abkuehlen-Delta gegen T=0"c, 30, 1);
+  PrintStr("\n"c);
+  if (_fails > 0) {
+    PrintStr("FAIL "c);
+    PrintInt(_fails);
+    PrintStr(" von "c);
+    PrintInt(_checks);
+    PrintStr("\n"c);
+    return 1;
+  }
+  PrintStr("PASS ("c);
+  PrintInt(_checks);
+  PrintStr(" Pruefungen)\n"c);
+  return 0;
+}
