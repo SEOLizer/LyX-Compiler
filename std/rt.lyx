@@ -1,0 +1,347 @@
+// std/rt.lyx — Aufgabenpool mit Work-Stealing (#3011).
+//
+// Arbeiter: je einer auf einer CPU aus der Affinitaetsmaske, gezaehlt von
+// RtNutzbareKerne() (std/rt/topology.lyx). Jeder Arbeiter hat eine eigene
+// Chase-Lev-Deque: der Besitzer schiebt und holt lokal am unteren Ende, Diebe
+// nehmen am oberen Ende per atomic_cas. Aufrufe von AUSSEN (kein Arbeiter) gehen
+// in eine gemeinsame Injektions-Deque, deren Schreibzugriffe ueber eine Sperre
+// laufen; Diebe nehmen von dort wie von jeder anderen Deque.
+//
+// Aufgabe: Funktionszeiger + Argument (int64). Lyx hat keine Closures; der
+// Zustand geht ueber das Argument, typischerweise einen Block, den der Erzeuger
+// stellt.
+//
+// Jede Aufgabe ist genau einmal auszufuehren. Wer sie als Erster in den Zustand
+// 1 (beansprucht) per atomic_cas bringt, fuehrt sie aus. Das gilt fuer Diebe,
+// fuer den Besitzer beim Holen und fuer RtJoin, das eine noch nicht begonnene
+// Aufgabe selbst ausfuehrt, statt zu warten.
+//
+// Parken: ein Arbeiter ohne Arbeit zaehlt sich als Schlaefer, prueft die
+// Warteschlangen ein zweites Mal und wartet dann per Futex auf den Weckzaehler
+// rtGenP. Erzeuger erhoehen rtGenP nach jedem Schieben und wecken, wenn Schlaefer
+// da sind. Diese Reihenfolge verhindert verlorene Weckrufe: schiebt der Erzeuger
+// nach der zweiten Pruefung, hat er rtGenP veraendert, und der Futex kehrt sofort
+// zurueck.
+//
+// Grenzen (Abnahme siehe tests/rt_pool_3011_test.sh):
+//   shortcut: feste Kapazitaet je Deque (RT_DEQUE_CAP), voll heisst: die Aufgabe
+//   laeuft im Erzeuger. Wachstum waere die naechste Stufe, wenn Messungen es fordern.
+//   shortcut: atomare Operationen sind lock-praefixierte x86-Befehle; ausserhalb
+//   x86 ist die Speicherordnung der Deque nicht nachgewiesen.
+
+@description("Aufgabenpool mit Work-Stealing")
+@author("Andreas Röne")
+@copyright("2026 Andreas Röne")
+unit std.rt;
+
+import std.alloc;
+import std.thread;
+import std.sched;
+import std.rt.topology;
+
+pub con RT_DEQUE_CAP: int64 := 4096;   // muss 2er-Potenz sein
+
+// Aufgabenblock: +0 fn, +8 arg, +16 Zustand (0 wartet, 1 beansprucht, 2 fertig)
+con RT_AUF_FN:    int64 := 0;
+con RT_AUF_ARG:   int64 := 8;
+con RT_AUF_ZUST:  int64 := 16;
+
+// Deque-Block: +0 top (Diebe), +8 bottom (Besitzer), +16 Puffer
+con RT_DQ_TOP:    int64 := 0;
+con RT_DQ_BOTTOM: int64 := 8;
+con RT_DQ_BUF:    int64 := 16;
+
+var rtStartSperre: int64 := 0;   // schuetzt RtStart
+var rtStatus:      int64 := 0;   // 0 nicht gestartet, 1 laeuft, <0 Fehler
+var rtN:           int64 := 0;   // Zahl der Arbeiter
+var rtDeques:      int64 := 0;   // Block mit rtN+1 Zeigern (letzter = Injektion)
+var rtCpus:        int64 := 0;   // Block mit rtN CPU-Nummern
+var rtTls:         int64 := 0;   // TLS-Schluessel: Arbeiterindex + 1, 0 = kein Arbeiter
+var rtBereit:      int64 := 0;   // Zahl der Arbeiter, die gepinnt sind
+var rtPinFehler:   int64 := 0;   // Zahl gescheiterter Pins
+var rtGenP:        int64 := 0;   // Zeiger auf den Weckzaehler (Futex-Wort, 32 Bit, 8-Byte-ausgerichtet)
+var rtSchlaefer:   int64 := 0;   // Zahl parkender Arbeiter
+var rtInjSperre:   int64 := 0;   // schuetzt Schreiben in die Injektions-Deque
+
+// ── Deque ─────────────────────────────────────────────────────────────────
+
+fn _dqNeu(): int64 {
+  var d: int64 := alloc(32);
+  poke64(d + RT_DQ_TOP, 0);
+  poke64(d + RT_DQ_BOTTOM, 0);
+  poke64(d + RT_DQ_BUF, alloc(RT_DEQUE_CAP * 8));
+  return d;
+}
+
+// Nur vom Besitzer (oder unter der Injektionssperre). 0 wenn voll.
+fn _dqSchieben(d: int64, aufgabe: int64): int64 {
+  var b: int64 := peek64(d + RT_DQ_BOTTOM);
+  var t: int64 := atomic_load(d + RT_DQ_TOP);
+  if (b - t >= RT_DEQUE_CAP) { return 0; }
+  poke64(peek64(d + RT_DQ_BUF) + (b & (RT_DEQUE_CAP - 1)) * 8, aufgabe);
+  atomic_store(d + RT_DQ_BOTTOM, b + 1);
+  return 1;
+}
+
+// Nur vom Besitzer. 0 wenn leer.
+fn _dqHolen(d: int64): int64 {
+  var b: int64 := peek64(d + RT_DQ_BOTTOM) - 1;
+  atomic_store(d + RT_DQ_BOTTOM, b);
+  var t: int64 := atomic_load(d + RT_DQ_TOP);
+  if (t > b) {
+    atomic_store(d + RT_DQ_BOTTOM, t);
+    return 0;
+  }
+  var x: int64 := peek64(peek64(d + RT_DQ_BUF) + (b & (RT_DEQUE_CAP - 1)) * 8);
+  if (t == b) {
+    // letzter Eintrag: gegen einen Dieb entscheiden
+    var alt: int64 := atomic_cas(d + RT_DQ_TOP, t, t + 1);
+    atomic_store(d + RT_DQ_BOTTOM, t + 1);
+    if (alt != t) { return 0; }
+  }
+  return x;
+}
+
+// Ergebnis: Aufgabe, 0 wenn leer, -1 wenn ein anderer Dieb gewann (nochmal).
+fn _dqStehlen(d: int64): int64 {
+  var t: int64 := atomic_load(d + RT_DQ_TOP);
+  var b: int64 := atomic_load(d + RT_DQ_BOTTOM);
+  if (t >= b) { return 0; }
+  var x: int64 := peek64(peek64(d + RT_DQ_BUF) + (t & (RT_DEQUE_CAP - 1)) * 8);
+  if (atomic_cas(d + RT_DQ_TOP, t, t + 1) == t) { return x; }
+  return -1;
+}
+
+// ── Aufgaben ──────────────────────────────────────────────────────────────
+
+// Fuehrt eine Aufgabe aus, sofern sie noch niemand beansprucht hat.
+fn _aufFuehren(a: int64): void {
+  if (atomic_cas(a + RT_AUF_ZUST, 0, 1) != 0) { return; }
+  _indirect_call_1(peek64(a + RT_AUF_FN), peek64(a + RT_AUF_ARG));
+  atomic_store(a + RT_AUF_ZUST, 2);
+}
+
+// Naechste Aufgabe fuer Arbeiter `me` (-1 = kein Arbeiter): erst eigene Deque
+// am unteren Ende, dann Diebstahl aus den anderen (Injektion zuletzt).
+fn _suche(me: int64): int64 {
+  var n: int64 := rtN;
+  if (me >= 0) {
+    var x: int64 := _dqHolen(peek64(rtDeques + me * 8));
+    if (x != 0) { return x; }
+  }
+  var k: int64 := 1;
+  while (k <= n) {
+    var v: int64 := (me + k + n) % n;      // Nachbarn zyklisch ab me+1
+    if (me < 0) { v := k - 1; }
+    if (v != me) {
+      var y: int64 := _dqStehlen(peek64(rtDeques + v * 8));
+      while (y == -1) { y := _dqStehlen(peek64(rtDeques + v * 8)); }
+      if (y != 0) { return y; }
+    }
+    k := k + 1;
+  }
+  // Injektions-Deque (nur Diebstahl)
+  var z: int64 := _dqStehlen(peek64(rtDeques + n * 8));
+  while (z == -1) { z := _dqStehlen(peek64(rtDeques + n * 8)); }
+  return z;
+}
+
+fn _meEigen(): int64 {
+  return TLSGetValue(rtTls) - 1;
+}
+
+// CPU-Nummer `c` als einzige Maske setzen und fuer den aufrufenden Faden anwenden.
+fn _pinne(c: int64): int64 {
+  var m: int64 := alloc(CPU_SET_SIZE);
+  var i: int64 := 0;
+  while (i < CPU_SET_SIZE) { poke8(m + i, 0); i := i + 1; }
+  poke8(m + c / 8, 1 << (c % 8));
+  var rc: int64 := SchedSetAffinity(0, m);
+  free(m, CPU_SET_SIZE);
+  return rc;
+}
+
+fn _arbeiter(i: int64): int64 {
+  var rc: int64 := _pinne(peek64(rtCpus + i * 8));
+  if (rc < 0) { atomic_fetch_add(@rtPinFehler, 1); }
+  TLSSetValue(rtTls, i + 1);
+  atomic_fetch_add(@rtBereit, 1);
+  while (1 == 1) {
+    var a: int64 := _suche(i);
+    if (a != 0) {
+      _aufFuehren(a);
+    } else {
+      // parken: erst Schlaefer melden, dann ein zweites Mal pruefen
+      atomic_fetch_add(@rtSchlaefer, 1);
+      var gen: int64 := atomic_load(rtGenP) & 4294967295;
+      a := _suche(i);
+      if (a != 0) {
+        atomic_fetch_add(@rtSchlaefer, -1);
+        _aufFuehren(a);
+      } else {
+        Futex2Wait(rtGenP, gen, FUTEX2_SIZE_U32 | FUTEX2_PRIVATE);
+        atomic_fetch_add(@rtSchlaefer, -1);
+      }
+    }
+  }
+  return 0;
+}
+
+// Kleinste Geschwister-CPU von c (erste Zahl der Liste). -1 wenn die Topologie
+// fehlt: dann zaehlt jede CPU als eigener Kern (dokumentierter Rueckfall).
+fn _erstesGeschwister(c: int64): int64 {
+  var p: int64 := RtKernGeschwister(c) as int64;
+  var v: int64 := 0;
+  var ziffern: int64 := 0;
+  while (peek8(p) >= 48 && peek8(p) <= 57) {
+    v := v * 10 + (peek8(p) - 48);
+    p := p + 1;
+    ziffern := ziffern + 1;
+  }
+  if (ziffern == 0) { return -1; }
+  return v;
+}
+
+// 1, wenn c schon unter den ersten `anzahl` Arbeiterkernen steht.
+fn _istGewaehlt(c: int64, anzahl: int64): int64 {
+  var j: int64 := 0;
+  while (j < anzahl) {
+    if (peek64(rtCpus + j * 8) == c) { return 1; }
+    j := j + 1;
+  }
+  return 0;
+}
+
+// Pool starten: n Arbeiter (n <= RtNutzbareKerne()). Wiederholt aufrufbar; nach
+// dem ersten erfolgreichen Start liefert er die Arbeiterzahl. Negativ bei Fehler.
+pub fn RtStartMit(n: int64): int64 {
+  while (atomic_cas(@rtStartSperre, 0, 1) != 0) { }
+  if (rtStatus == 0) {
+    var kern: int64 := RtNutzbareKerne();
+    if (n < 1 || kern < n) {
+      atomic_store(@rtStartSperre, 0);
+      return -1;
+    }
+    // Arbeiterkerne aus der Affinitaetsmaske: zuerst je ein Thread pro physischem
+    // Kern, danach die SMT-Geschwister (nur falls mehr Arbeiter als Kerne).
+    var maske: int64 := alloc(CPU_SET_SIZE);
+    SchedGetAffinity(0, maske);
+    var erlaubt: int64 := alloc(CPU_SET_SIZE * 8 * 8);
+    var ne: int64 := 0;
+    var c: int64 := 0;
+    while (c < CPU_SET_SIZE * 8) {
+      if (((peek8(maske + c / 8) >> (c % 8)) & 1) == 1) {
+        poke64(erlaubt + ne * 8, c);
+        ne := ne + 1;
+      }
+      c := c + 1;
+    }
+    free(maske, CPU_SET_SIZE);
+    rtCpus := alloc(n * 8);
+    var gefunden: int64 := 0;
+    var pass: int64 := 1;
+    while (pass <= 2) {
+      var i: int64 := 0;
+      while (i < ne && gefunden < n) {
+        var cc: int64 := peek64(erlaubt + i * 8);
+        if (_istGewaehlt(cc, gefunden) == 0) {
+          var kern: int64 := _erstesGeschwister(cc);
+          if (pass == 2 || kern < 0 || kern == cc) {
+            poke64(rtCpus + gefunden * 8, cc);
+            gefunden := gefunden + 1;
+          }
+        }
+        i := i + 1;
+      }
+      pass := pass + 1;
+    }
+    free(erlaubt, CPU_SET_SIZE * 8 * 8);
+    if (gefunden < n) {
+      atomic_store(@rtStartSperre, 0);
+      return -2;
+    }
+    rtGenP := alloc(8);   // Futex verlangt Ausrichtung; Adresse einer Globalen ist keine (EINVAL)
+    poke64(rtGenP, 0);
+    rtN := n;
+    rtDeques := alloc((n + 1) * 8);
+    var d: int64 := 0;
+    while (d <= n) {
+      poke64(rtDeques + d * 8, _dqNeu());
+      d := d + 1;
+    }
+    rtTls := TLSKeyCreate();
+    var i: int64 := 0;
+    while (i < n) {
+      var t: Thread := ThreadCreate(_arbeiter as int64, i);
+      if (t.handle == 0) {
+        rtStatus := -3;
+        atomic_store(@rtStartSperre, 0);
+        return -3;
+      }
+      i := i + 1;
+    }
+    // warten, bis alle gepinnt sind
+    while (atomic_load(@rtBereit) < n) { SchedYield(); }
+    if (atomic_load(@rtPinFehler) > 0) {
+      rtStatus := -4;
+    } else {
+      rtStatus := 1;
+    }
+  }
+  atomic_store(@rtStartSperre, 0);
+  if (rtStatus < 0) { return rtStatus; }
+  return rtN;
+}
+
+pub fn RtStart(): int64 {
+  return RtStartMit(RtNutzbareKerne());
+}
+
+// Aufgabe einreihen. Aufruf aus einem Arbeiter: lokale Deque; sonst Injektion.
+// Ist die Deque voll, laeuft die Aufgabe sofort im Aufrufer (shortcut, siehe Kopf).
+// Ohne laufenden Pool liefert RtSpawn 0.
+pub fn RtSpawn(f: int64, arg: int64): int64 {
+  if (rtStatus != 1) { return 0; }   // Pool laeuft nicht: Aufrufer prueft auf 0
+  var a: int64 := alloc(24);
+  poke64(a + RT_AUF_FN, f);
+  poke64(a + RT_AUF_ARG, arg);
+  poke64(a + RT_AUF_ZUST, 0);
+  var me: int64 := _meEigen();
+  var ok: int64 := 0;
+  if (me >= 0) {
+    ok := _dqSchieben(peek64(rtDeques + me * 8), a);
+  } else {
+    while (atomic_cas(@rtInjSperre, 0, 1) != 0) { }
+    ok := _dqSchieben(peek64(rtDeques + rtN * 8), a);
+    atomic_store(@rtInjSperre, 0);
+  }
+  if (ok == 0) {
+    _aufFuehren(a);
+    return a;
+  }
+  atomic_fetch_add(rtGenP, 1);
+  if (atomic_load(@rtSchlaefer) > 0) {
+    Futex2Wake(rtGenP, 1, FUTEX2_SIZE_U32 | FUTEX2_PRIVATE);
+  }
+  return a;
+}
+
+// Auf eine Aufgabe warten. Nicht begonnen: selbst ausfuehren. Begonnen: bis zum
+// Ende helfen (fremde Aufgaben holen), sonst verklemmt sich verschachteltes Warten.
+pub fn RtJoin(a: int64): void {
+  _aufFuehren(a);
+  var me: int64 := _meEigen();
+  while (atomic_load(a + RT_AUF_ZUST) != 2) {
+    var b: int64 := _suche(me);
+    if (b != 0) { _aufFuehren(b); } else { SchedYield(); }
+  }
+}
+
+pub fn RtWorkers(): int64 {
+  return rtN;
+}
+
+// Anzahl Pinfehler; 0 im Normalfall.
+pub fn RtPinFehler(): int64 {
+  return rtPinFehler;
+}
