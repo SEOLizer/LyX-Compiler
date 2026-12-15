@@ -1,0 +1,1067 @@
+// std/pde.lyx
+// Partielle Differentialgleichungen auf Rechteckgittern: Poisson, Waerme, Welle,
+// Transport
+
+@description("PDEs on rectangular grids (finite volumes, node-centred, symmetric): Poisson/Laplace 2D, heat 1D explicit/implicit/Crank-Nicolson, heat 2D implicit and ADI, wave 1D/2D, advection 1D upwind, time stepper")
+@author("Andreas Roene")
+@copyright("2026 Andreas Roene")
+unit std.pde;
+
+import std.math;
+import std.alloc;
+import std.sparsemat;
+
+// ── Gitter und Darstellung ──────────────────────────────────────────────────
+//
+// Ein Feld ist ein f64-Block mit nx*ny Werten einschliesslich Rand, Zeilen-Haupt:
+// Knoten (i,j) liegt bei p = i + nx*j. Die x-Koordinate ist i*hx, die y-Koordinate
+// j*hy. In 1D ist ny = 1.
+//
+// Diskretisiert wird als Finite-Volumen-Verfahren mit Knoten im Zentrum: jeder
+// Knoten besitzt eine Zelle (Gewicht W_p), Nachbarkanten haben einen Leitwert.
+// Die Steifigkeit K ist symmetrisch, positiv semidefinit, und die Zeilensumme ist 0.
+// Damit gilt fuer die Waerme-Gleichung u_t = alpha*Laplace u:
+//   W u_t = alpha * (-K u + L)
+// mit L_p = Randlast: Neumann-Wert g mal Laenge der Randkante (in 1D Laenge 1).
+// Gerade diese Form macht den Randkanten-Ausgleich exakt (halbe Zellen am Rand).
+// Gesamtwaerme sum(W u) bleibt bei reinen Neumann-Raendern konstant.
+//
+// Randbedingungen gelten je Seite (links, rechts, unten, oben). Jede Seite ist
+// Dirichlet (Wert vorgegeben), Neumann (Ableitung in Richtung der AUSSENnormalen
+// vorgegeben), oder periodisch. Periodisch heisst: der Gitterpunkt nx-1 (bzw. ny-1)
+// ist derselbe Punkt wie 0, die Periode ist (nx-1)*hx. Periodisch gilt paarweise.
+// Eine nicht belegte Seite ist ein Fehler (PdeBcCheck), kein Default.
+//
+// ── Loeser ──────────────────────────────────────────────────────────────────
+//
+// Die Systeme sind SPD (oder Ring-SPD) und laufen ueber std.sparsemat:
+// 1D ohne Periode: Thomas-Verfahren (tridiagonal). Sonst CG mit Jacobi
+// (SpSolveCgJacobi) bzw. Zeilenweise Thomas (ADI). Nichtkonvergenz fuehrt zu false.
+//
+// ── f64-Fallstricke ─────────────────────────────────────────────────────────
+//
+// Wie in std.linalg: unaeres Minus mitten im Ausdruck rechnet still falsch,
+// darum _pdeNeg(). peekf64 wird vor der Verwendung in eine Variable gelegt.
+
+// Kopf des Gitters (96 Byte, +off):
+//   0 dims, 8 nx, 16 ny, 24 hx, 32 hy, 40 bc-Handle, 48 N = nx*ny,
+//   56 Gewichte W (f64), 64 Dirichlet-Flag (int64), 72 Dirichlet-Wert (f64),
+//   80 Eindeutig-Flag (int64; 0 = Periodenduplikat), 88 Randlast L (f64),
+//   96 periodisch in x (0/1), 104 periodisch in y (0/1)
+fn _pdeNeg(x: f64): f64 { return 0.0 - x; }
+
+fn _pdeRd(p: int64, i: int64): f64 {
+  var v: f64 := peekf64(p + i * 8);
+  return v;
+}
+
+fn _pdeWr(p: int64, i: int64, v: f64): void { pokef64(p + i * 8, v); }
+
+fn _pdeRdI(p: int64, i: int64): int64 {
+  var v: int64 := peek64(p + i * 8);
+  return v;
+}
+
+fn _pdeWrI(p: int64, i: int64, v: int64): void { poke64(p + i * 8, v); }
+
+fn _pdeGI(g: int64, off: int64): int64 {
+  var v: int64 := peek64(g + off);
+  return v;
+}
+
+fn _pdeGF(g: int64, off: int64): f64 {
+  var v: f64 := peekf64(g + off);
+  return v;
+}
+
+// ── Randbedingungen ─────────────────────────────────────────────────────────
+
+// Seiten: 0 links (x=0), 1 rechts (x=L), 2 unten (y=0), 3 oben (y=L)
+pub fn PdeSideLeft(): int64 { return 0; }
+pub fn PdeSideRight(): int64 { return 1; }
+pub fn PdeSideBottom(): int64 { return 2; }
+pub fn PdeSideTop(): int64 { return 3; }
+
+pub fn PdeBcDirichlet(): int64 { return 1; }
+pub fn PdeBcNeumann(): int64 { return 2; }
+pub fn PdeBcPeriodic(): int64 { return 3; }
+
+// Randbedingungs-Handle: 8 Felder (Art je Seite, dann Wert je Seite), 64 Byte.
+pub fn PdeBcNew(): int64 {
+  var b: int64 := alloc(64);
+  if (b == 0) { return 0; }
+  var k: int64 := 0;
+  while (k < 8) { poke64(b + k * 8, 0); k := k + 1; }
+  return b;
+}
+
+pub fn PdeBcFree(bc: int64): void {
+  if (bc != 0) { free(bc, 64); }
+}
+
+// Setzt Art (1 Dirichlet, 2 Neumann, 3 periodisch) und Wert einer Seite.
+// Bei periodisch ist der Wert ohne Bedeutung. Ungueltige Eingaben: false.
+pub fn PdeBcSet(bc: int64, side: int64, kind: int64, value: f64): bool {
+  if (bc == 0) { return false; }
+  if (side < 0 || side > 3) { return false; }
+  if (kind < 1 || kind > 3) { return false; }
+  poke64(bc + side * 8, kind);
+  pokef64(bc + 32 + side * 8, value);
+  return true;
+}
+
+pub fn PdeBcKind(bc: int64, side: int64): int64 {
+  if (bc == 0) { return 0; }
+  return peek64(bc + side * 8);
+}
+
+pub fn PdeBcValue(bc: int64, side: int64): f64 {
+  if (bc == 0) { return 0.0; }
+  var v: f64 := peekf64(bc + 32 + side * 8);
+  return v;
+}
+
+// Vollstaendigkeit: 1D braucht links und rechts, 2D alle vier Seiten.
+// Periodisch gilt paarweise: links=periodisch genau dann, wenn rechts es ist.
+pub fn PdeBcCheck(bc: int64, dims: int64): bool {
+  if (bc == 0) { return false; }
+  if (dims != 1 && dims != 2) { return false; }
+  var kl: int64 := PdeBcKind(bc, 0);
+  var kr: int64 := PdeBcKind(bc, 1);
+  if (kl == 0 || kr == 0) { return false; }
+  if ((kl == 3) != (kr == 3)) { return false; }
+  if (dims == 2) {
+    var kb: int64 := PdeBcKind(bc, 2);
+    var kt: int64 := PdeBcKind(bc, 3);
+    if (kb == 0 || kt == 0) { return false; }
+    if ((kb == 3) != (kt == 3)) { return false; }
+  }
+  return true;
+}
+
+// ── Gitter aufbauen ─────────────────────────────────────────────────────────
+
+// Gewichtsfaktor einer Knotenzeile/-spalte: halb am nichtperiodischen Rand.
+fn _pdeWf(n: int64, periodic: int64, i: int64): f64 {
+  if (periodic == 0 && (i == 0 || i == n - 1)) { return 0.5; }
+  return 1.0;
+}
+
+fn _pdeCanonX(g: int64, i: int64): int64 {
+  if (_pdeGI(g, 96) == 1 && i == _pdeGI(g, 8) - 1) { return 0; }
+  return i;
+}
+
+fn _pdeCanonY(g: int64, j: int64): int64 {
+  if (_pdeGI(g, 104) == 1 && j == _pdeGI(g, 16) - 1) { return 0; }
+  return j;
+}
+
+// Nachbar in x (dir = +1 oder -1) als kanonischer Index, -1 ohne Nachbarn.
+fn _pdeNbX(g: int64, i: int64, dir: int64): int64 {
+  var nx: int64 := _pdeGI(g, 8);
+  if (_pdeGI(g, 96) == 1) {
+    var m: int64 := nx - 1;
+    return (i + dir + m) % m;
+  }
+  var t: int64 := i + dir;
+  if (t < 0 || t >= nx) { return 0 - 1; }
+  return t;
+}
+
+fn _pdeNbY(g: int64, j: int64, dir: int64): int64 {
+  var ny: int64 := _pdeGI(g, 16);
+  if (_pdeGI(g, 104) == 1) {
+    var m: int64 := ny - 1;
+    return (j + dir + m) % m;
+  }
+  var t: int64 := j + dir;
+  if (t < 0 || t >= ny) { return 0 - 1; }
+  return t;
+}
+
+// Gewicht der y-Zeile j fuer die Kante in x (1D: immer 1).
+fn _pdeWy(g: int64, j: int64): f64 {
+  if (_pdeGI(g, 0) == 1) { return 1.0; }
+  return _pdeWf(_pdeGI(g, 16), _pdeGI(g, 104), j);
+}
+
+fn _pdeWx(g: int64, i: int64): f64 {
+  return _pdeWf(_pdeGI(g, 8), _pdeGI(g, 96), i);
+}
+
+// Gitter fuer dims (1 oder 2) anlegen. ny wird in 1D ignoriert (= 1), hy in 1D
+// auf 1.0 gesetzt. Null bei ungueltiger Angabe oder Fehlschlag von alloc.
+fn _pdeGridNew(dims: int64, nx: int64, ny: int64, hx: f64, hy: f64, bc: int64): int64 {
+  if (PdeBcCheck(bc, dims) == false) { return 0; }
+  var yy: int64 := ny;
+  var hhy: f64 := hy;
+  if (dims == 1) { yy := 1; hhy := 1.0; }
+  var perX: int64 := 0;
+  if (PdeBcKind(bc, 0) == 3) { perX := 1; }
+  var perY: int64 := 0;
+  if (dims == 2 && PdeBcKind(bc, 2) == 3) { perY := 1; }
+  if (nx < 2 || (perX == 1 && nx < 3)) { return 0; }
+  if (dims == 2 && (yy < 2 || (perY == 1 && yy < 3))) { return 0; }
+  if (hx <= 0.0 || hhy <= 0.0) { return 0; }
+
+  var g: int64 := alloc(112);
+  if (g == 0) { return 0; }
+  var n: int64 := nx * yy;
+  var wt: int64 := alloc(n * 8);
+  var dr: int64 := alloc(n * 8);
+  var gd: int64 := alloc(n * 8);
+  var un: int64 := alloc(n * 8);
+  var ln: int64 := alloc(n * 8);
+  if (wt == 0 || dr == 0 || gd == 0 || un == 0 || ln == 0) { return 0; }
+  poke64(g, dims); poke64(g + 8, nx); poke64(g + 16, yy);
+  pokef64(g + 24, hx); pokef64(g + 32, hhy); poke64(g + 40, bc);
+  poke64(g + 48, n); poke64(g + 56, wt); poke64(g + 64, dr); poke64(g + 72, gd);
+  poke64(g + 80, un); poke64(g + 88, ln); poke64(g + 96, perX); poke64(g + 104, perY);
+
+  var j: int64 := 0;
+  while (j < yy) {
+    var i: int64 := 0;
+    while (i < nx) {
+      var p: int64 := i + nx * j;
+      var dup: int64 := 0;
+      if (perX == 1 && i == nx - 1) { dup := 1; }
+      if (perY == 1 && j == yy - 1) { dup := 1; }
+      poke64(un + p * 8, 1 - dup);
+      var wy: f64 := _pdeWy(g, j);
+      var wxv: f64 := _pdeWx(g, i);
+      pokef64(wt + p * 8, hx * wxv * hhy * wy);
+      poke64(dr + p * 8, 0);
+      pokef64(gd + p * 8, 0.0);
+      pokef64(ln + p * 8, 0.0);
+      i := i + 1;
+    }
+    j := j + 1;
+  }
+  // Neumann-Lasten zuerst, Dirichlet danach (ein Eckknoten mit beiden Seiten
+  // nimmt den Dirichlet-Wert, die Last entfaellt dort)
+  var pass: int64 := 0;
+  while (pass < 2) {
+    j := 0;
+    while (j < yy) {
+      var i2: int64 := 0;
+      while (i2 < nx) {
+        var p2: int64 := i2 + nx * j;
+        var wy2: f64 := _pdeWy(g, j);
+        var wx2: f64 := _pdeWx(g, i2);
+        var len: f64 := 0.0;
+        // Seite links / rechts
+        var side: int64 := 0;
+        while (side < 4) {
+          var on: int64 := 0;
+          if (side == 0 && i2 == 0) { on := 1; len := hhy * wy2; }
+          if (side == 1 && i2 == nx - 1) { on := 1; len := hhy * wy2; }
+          if (dims == 2 && side == 2 && j == 0) { on := 1; len := hx * wx2; }
+          if (dims == 2 && side == 3 && j == yy - 1) { on := 1; len := hx * wx2; }
+          if (on == 1) {
+            var kd: int64 := PdeBcKind(bc, side);
+            if (pass == 0 && kd == 2) {
+              pokef64(ln + p2 * 8, peekf64(ln + p2 * 8) + PdeBcValue(bc, side) * len);
+            }
+            if (pass == 1 && kd == 1) {
+              poke64(dr + p2 * 8, 1);
+              pokef64(gd + p2 * 8, PdeBcValue(bc, side));
+            }
+          }
+          side := side + 1;
+        }
+        i2 := i2 + 1;
+      }
+      j := j + 1;
+    }
+    pass := pass + 1;
+  }
+  return g;
+}
+
+fn _pdeGridFree(g: int64): void {
+  if (g == 0) { return; }
+  var n: int64 := _pdeGI(g, 48);
+  free(peek64(g + 56), n * 8);
+  free(peek64(g + 64), n * 8);
+  free(peek64(g + 72), n * 8);
+  free(peek64(g + 80), n * 8);
+  free(peek64(g + 88), n * 8);
+  free(g, 112);
+}
+
+// Leitwerte der Kanten: x-Kante von (i,j) nach (i+-1,j) hat den Leitwert
+// hy*wy(j)/hx, y-Kante hx*wx(i)/hy. Der Faktor wy(j) verhaelt sich wie die Zelle.
+fn _pdeCx(g: int64, j: int64): f64 {
+  return _pdeGF(g, 32) * _pdeWy(g, j) / _pdeGF(g, 24);
+}
+
+fn _pdeCy(g: int64, i: int64): f64 {
+  return _pdeGF(g, 24) * _pdeWx(g, i) / _pdeGF(g, 32);
+}
+
+// (K u)_p fuer einen eindeutigen Knoten, mit Nachbarn ueber den kanonischen Index.
+// axes: 0 beide Richtungen, 1 nur x, 2 nur y. Dirichlet-Nachbarn liefern ihren
+// (festen) Wert aus u.
+fn _pdeKu(g: int64, u: int64, i: int64, j: int64, axes: int64): f64 {
+  var nx: int64 := _pdeGI(g, 8);
+  var p: int64 := i + nx * j;
+  var up: f64 := _pdeRd(u, p);
+  var s: f64 := 0.0;
+  if (axes != 2) {
+    var d: int64 := 0 - 1;
+    while (d <= 1) {
+      if (d != 0) {
+        var qi: int64 := _pdeNbX(g, i, d);
+        if (qi >= 0) {
+          var q: int64 := qi + nx * j;
+          s := s + _pdeCx(g, j) * (up - _pdeRd(u, q));
+        }
+      }
+      d := d + 2;
+    }
+  }
+  if (axes != 1 && _pdeGI(g, 0) == 2) {
+    var d2: int64 := 0 - 1;
+    while (d2 <= 1) {
+      if (d2 != 0) {
+        var qj: int64 := _pdeNbY(g, j, d2);
+        if (qj >= 0) {
+          var q2: int64 := i + nx * qj;
+          s := s + _pdeCy(g, i) * (up - _pdeRd(u, q2));
+        }
+      }
+      d2 := d2 + 2;
+    }
+  }
+  return s;
+}
+
+// Bringt die Periodenduplikate auf den Wert ihres kanonischen Knotens.
+fn _pdeDupes(g: int64, u: int64): void {
+  var nx: int64 := _pdeGI(g, 8);
+  var ny: int64 := _pdeGI(g, 16);
+  var j: int64 := 0;
+  while (j < ny) {
+    var i: int64 := 0;
+    while (i < nx) {
+      var p: int64 := i + nx * j;
+      if (_pdeRdI(_pdeGI(g, 80), p) == 0) {
+        var c: int64 := _pdeCanonX(g, i) + nx * _pdeCanonY(g, j);
+        _pdeWr(u, p, _pdeRd(u, c));
+      }
+      i := i + 1;
+    }
+    j := j + 1;
+  }
+}
+
+// ── Matrix: M = wScale*W + s*K mit Dirichlet- und Duplikat-Elimination ───────
+
+// Schreibt M nach outM und ergaenzt bvec: fuer freie Knoten wird der Beitrag
+// der Dirichlet-Nachbarn s*c*g einsortiert (bvec muss vorher die uebrige rechte
+// Seite enthalten); Dirichlet- und Duplikat-Knoten werden zur Identitaetszeile
+// mit bvec = Dirichlet-Wert (bzw. 0). Symmetrisch bleibt M dadurch erhalten.
+// axes: 0 beide Richtungen, 1 nur x, 2 nur y.
+fn _pdeAssemble(g: int64, wScale: f64, s: f64, axes: int64, bvec: int64, outM: int64): bool {
+  var nx: int64 := _pdeGI(g, 8);
+  var ny: int64 := _pdeGI(g, 16);
+  var n: int64 := nx * ny;
+  var cap: int64 := 5 * n + 1;
+  var ri: int64 := alloc(cap * 8);
+  var ci: int64 := alloc(cap * 8);
+  var vv: int64 := alloc(cap * 8);
+  if (ri == 0 || ci == 0 || vv == 0) { return false; }
+  var k: int64 := 0;
+  var j: int64 := 0;
+  while (j < ny) {
+    var i: int64 := 0;
+    while (i < nx) {
+      var p: int64 := i + nx * j;
+      var eind: int64 := _pdeRdI(_pdeGI(g, 80), p);
+      if (eind == 0 || _pdeRdI(_pdeGI(g, 64), p) == 1) {
+        poke64(ri + k * 8, p); poke64(ci + k * 8, p); pokef64(vv + k * 8, 1.0);
+        k := k + 1;
+        if (eind == 1) { _pdeWr(bvec, p, _pdeRd(_pdeGI(g, 72), p)); }
+        else { _pdeWr(bvec, p, 0.0); }
+      } else {
+        var diag: f64 := wScale * _pdeRd(_pdeGI(g, 56), p);
+        if (axes != 2) {
+          var d: int64 := 0 - 1;
+          while (d <= 1) {
+            if (d != 0) {
+              var qi: int64 := _pdeNbX(g, i, d);
+              if (qi >= 0) {
+                var q: int64 := qi + nx * j;
+                var c: f64 := s * _pdeCx(g, j);
+                diag := diag + c;
+                if (_pdeRdI(_pdeGI(g, 64), q) == 1) {
+                  _pdeWr(bvec, p, _pdeRd(bvec, p) + c * _pdeRd(_pdeGI(g, 72), q));
+                } else {
+                  poke64(ri + k * 8, p); poke64(ci + k * 8, q); pokef64(vv + k * 8, _pdeNeg(c));
+                  k := k + 1;
+                }
+              }
+            }
+            d := d + 2;
+          }
+        }
+        if (axes != 1 && _pdeGI(g, 0) == 2) {
+          var d2: int64 := 0 - 1;
+          while (d2 <= 1) {
+            if (d2 != 0) {
+              var qj: int64 := _pdeNbY(g, j, d2);
+              if (qj >= 0) {
+                var q2: int64 := i + nx * qj;
+                var c2: f64 := s * _pdeCy(g, i);
+                diag := diag + c2;
+                if (_pdeRdI(_pdeGI(g, 64), q2) == 1) {
+                  _pdeWr(bvec, p, _pdeRd(bvec, p) + c2 * _pdeRd(_pdeGI(g, 72), q2));
+                } else {
+                  poke64(ri + k * 8, p); poke64(ci + k * 8, q2); pokef64(vv + k * 8, _pdeNeg(c2));
+                  k := k + 1;
+                }
+              }
+            }
+            d2 := d2 + 2;
+          }
+        }
+        poke64(ri + k * 8, p); poke64(ci + k * 8, p); pokef64(vv + k * 8, diag);
+        k := k + 1;
+      }
+      i := i + 1;
+    }
+    j := j + 1;
+  }
+  var ok: bool := SpMatFromTriplets(ri, ci, vv, n, n, k, outM);
+  free(ri, cap * 8); free(ci, cap * 8); free(vv, cap * 8);
+  return ok;
+}
+
+// Loest M x = b. Nur 1D ohne Periode fuehrt zu Thomas; sonst CG mit Jacobi.
+fn _pdeSolveFull(g: int64, m: int64, b: int64, x: int64): bool {
+  var n: int64 := _pdeGI(g, 48);
+  var stats: int64 := alloc(16);
+  if (stats == 0) { return false; }
+  var ok: bool := SpSolveCgJacobi(m, b, x, 0.000000000001, 50 * n + 1000, stats);
+  free(stats, 16);
+  return ok;
+}
+
+// Zeile/Spalte als eigenes System: Start base, Schritt stride, cnt Unbekannte.
+// Tridiagonal (ohne Periode) -> Thomas; mit Periode Ring -> CG mit Jacobi.
+fn _pdeLine(m: int64, base: int64, stride: int64, cnt: int64, ring: int64,
+            b: int64, x: int64): bool {
+  if (cnt < 1) { return false; }
+  var lo: int64 := alloc(cnt * 8);
+  var di: int64 := alloc(cnt * 8);
+  var up: int64 := alloc(cnt * 8);
+  var rh: int64 := alloc(cnt * 8);
+  var xs: int64 := alloc(cnt * 8);
+  var st: int64 := alloc(16);
+  if (lo == 0 || di == 0 || up == 0 || rh == 0 || xs == 0 || st == 0) { return false; }
+  var ok: bool := true;
+  var k: int64 := 0;
+  while (k < cnt) {
+    var ip: int64 := base + k * stride;
+    _pdeWr(rh, k, _pdeRd(b, ip));
+    if (ring == 0) {
+      // Band: Nachbarn k-1, k, k+1
+      if (k > 0) { if (SpMatGet(m, ip, ip - stride, st)) { _pdeWr(lo, k, _pdeRd(st, 0)); } else { ok := false; } }
+      else { _pdeWr(lo, k, 0.0); }
+      if (SpMatGet(m, ip, ip, st)) { _pdeWr(di, k, _pdeRd(st, 0)); } else { ok := false; }
+      if (k < cnt - 1) { if (SpMatGet(m, ip, ip + stride, st)) { _pdeWr(up, k, _pdeRd(st, 0)); } else { ok := false; } }
+      else { _pdeWr(up, k, 0.0); }
+    } else {
+      _pdeWr(lo, k, 0.0); _pdeWr(up, k, 0.0);
+      _pdeWr(di, k, 0.0);
+    }
+    k := k + 1;
+  }
+  if (ring == 0) {
+    if (ok) { ok := SpSolveThomas(lo, di, up, rh, xs, cnt); }
+  } else {
+    // Ring: volle kleine Matrix mit Nachbarn und Ringkante
+    var rr: int64 := SpMatNew();
+    var ri: int64 := alloc(cnt * 3 * 8);
+    var rc: int64 := alloc(cnt * 3 * 8);
+    var rv: int64 := alloc(cnt * 3 * 8);
+    if (rr == 0 || ri == 0 || rc == 0 || rv == 0) { return false; }
+    var t: int64 := 0;
+    var a: int64 := 0;
+    while (a < cnt) {
+      var c1: int64 := 0;
+      while (c1 < cnt) {
+        var near: int64 := 0;
+        if (c1 == a) { near := 1; }
+        if (c1 == (a + 1) % cnt) { near := 1; }
+        if (c1 == (a + cnt - 1) % cnt) { near := 1; }
+        if (near == 1) {
+          if (SpMatGet(m, base + a * stride, base + c1 * stride, st)) {
+            poke64(ri + t * 8, a); poke64(rc + t * 8, c1); _pdeWr(rv, t, _pdeRd(st, 0));
+            t := t + 1;
+          } else { ok := false; }
+        }
+        c1 := c1 + 1;
+      }
+      a := a + 1;
+    }
+    if (ok) {
+      var nzs: int64 := t;
+      if (SpMatFromTriplets(ri, rc, rv, cnt, cnt, nzs, rr) == false) { ok := false; }
+      else {
+        var stats2: int64 := alloc(16);
+        ok := SpSolveCgJacobi(rr, rh, xs, 0.000000000001, 50 * cnt + 1000, stats2);
+        free(stats2, 16);
+      }
+    }
+    SpMatFree(rr);
+    free(ri, cnt * 3 * 8); free(rc, cnt * 3 * 8); free(rv, cnt * 3 * 8);
+  }
+  if (ok) {
+    var w: int64 := 0;
+    while (w < cnt) {
+      _pdeWr(x, base + w * stride, _pdeRd(xs, w));
+      w := w + 1;
+    }
+  }
+  free(lo, cnt * 8); free(di, cnt * 8); free(up, cnt * 8); free(rh, cnt * 8);
+  free(xs, cnt * 8); free(st, 16);
+  return ok;
+}
+
+// ── Zeitschritte ────────────────────────────────────────────────────────────
+//
+// Die Schritte rechnen auf Feldern der Laenge N. Dirichlet-Knoten halten ihren Wert,
+// Duplikate folgen ihrem kanonischen Knoten.
+
+// Einzelner Schritt der 1D-Waermeleitung. scheme: 1 explizit, 2 implizit
+// (Euler), 3 Crank-Nicolson. s = alpha*dt.
+fn _pdeHeatStep(g: int64, u: int64, b: int64, mx: int64, s: f64, scheme: int64): bool {
+  var n: int64 := _pdeGI(g, 48);
+  var nx: int64 := _pdeGI(g, 8);
+  var ny: int64 := _pdeGI(g, 16);
+  var ln: int64 := _pdeGI(g, 88);
+  var wt: int64 := _pdeGI(g, 56);
+  if (scheme == 1) {
+    // u_p += dt/W_p * alpha * (-(K u)_p + L_p), dt = s/alpha ist hier s selbst
+    var j: int64 := 0;
+    var ok: bool := true;
+    var nxt: int64 := u;
+    var tmp: int64 := b;
+    var i: int64 := 0;
+    while (i < n) { _pdeWr(tmp, i, _pdeRd(u, i)); i := i + 1; }
+    j := 0;
+    while (j < ny) {
+      var ii: int64 := 0;
+      while (ii < nx) {
+        var p: int64 := ii + nx * j;
+        if (_pdeRdI(_pdeGI(g, 80), p) == 1 && _pdeRdI(_pdeGI(g, 64), p) == 0) {
+          var f: f64 := (_pdeNeg(_pdeKu(g, u, ii, j, 0)) + _pdeRd(ln, p)) / _pdeRd(wt, p);
+          _pdeWr(tmp, p, _pdeRd(u, p) + s * f);
+        }
+        ii := ii + 1;
+      }
+      j := j + 1;
+    }
+    i := 0;
+    while (i < n) { _pdeWr(u, i, _pdeRd(tmp, i)); i := i + 1; }
+    _pdeDupes(g, u);
+    return ok;
+  }
+  // Implizit / Crank-Nicolson: Systemmatrix M = W + theta*s*K
+  var theta: f64 := 0.0;
+  if (scheme == 2) { theta := s; } else { theta := 0.5 * s; }
+  var j2: int64 := 0;
+  while (j2 < ny) {
+    var i2: int64 := 0;
+    while (i2 < nx) {
+      var p2: int64 := i2 + nx * j2;
+      if (_pdeRdI(_pdeGI(g, 80), p2) == 1 && _pdeRdI(_pdeGI(g, 64), p2) == 0) {
+        var rhs: f64 := _pdeRd(wt, p2) * _pdeRd(u, p2) + s * _pdeRd(ln, p2);
+        if (scheme == 3) {
+          rhs := _pdeRd(wt, p2) * _pdeRd(u, p2) - theta * _pdeKu(g, u, i2, j2, 0) + s * _pdeRd(ln, p2);
+        }
+        _pdeWr(b, p2, rhs);
+      } else {
+        _pdeWr(b, p2, 0.0);
+      }
+      i2 := i2 + 1;
+    }
+    j2 := j2 + 1;
+  }
+  if (_pdeAssemble(g, 1.0, theta, 0, b, mx) == false) { return false; }
+  var x: int64 := alloc(n * 8);
+  if (x == 0) { return false; }
+  var ok2: bool := true;
+  if (_pdeGI(g, 0) == 1 && _pdeGI(g, 96) == 0) {
+    ok2 := _pdeLine(mx, 0, 1, n, 0, b, x);
+  } else {
+    ok2 := _pdeSolveFull(g, mx, b, x);
+  }
+  if (ok2) { var q: int64 := 0; while (q < n) { _pdeWr(u, q, _pdeRd(x, q)); q := q + 1; } }
+  free(x, n * 8);
+  _pdeDupes(g, u);
+  return ok2;
+}
+
+// ── Stepper (1D Waerme) ─────────────────────────────────────────────────────
+//
+// Kopf (56 Byte): 0 Gitter, 8 Feld u, 16 Matrix-Buffer, 24 rechte-Seite-Puffer,
+// 32 scheme, 40 alpha, 48 dt. Steps werden zusaetzlich gezaehlt.
+
+// Stepper anlegen. u0 hat nx Werte; an Dirichlet-Knoten muss u0 den vorgegebenen
+// Wert tragen, an Periodenduplikaten den Wert des Knotens 0 (sonst 0 = Fehler).
+// scheme: 1 explizit, 2 implizit, 3 Crank-Nicolson. 0 bei Fehler.
+pub fn PdeStepperNew(u0: int64, nx: int64, h: f64, dt: f64, alpha: f64, bc: int64, scheme: int64): int64 {
+  if (scheme < 1 || scheme > 3) { return 0; }
+  if (dt <= 0.0 || alpha < 0.0) { return 0; }
+  var g: int64 := _pdeGridNew(1, nx, 1, h, 1.0, bc);
+  if (g == 0) { return 0; }
+  if (scheme == 1) {
+    var r: f64 := alpha * dt / (h * h);
+    if (r > 0.5) { _pdeGridFree(g); return 0; }
+  }
+  var n: int64 := nx;
+  var st: int64 := alloc(64);
+  var u: int64 := alloc(n * 8);
+  var mx: int64 := SpMatNew();
+  var bb: int64 := alloc(n * 8);
+  if (st == 0 || u == 0 || mx == 0 || bb == 0 || _pdeCopyInit(g, u0, u, n) == false) {
+    _pdeGridFree(g);
+    return 0;
+  }
+  _pdeDupes(g, u);
+  poke64(st, g); poke64(st + 8, u); poke64(st + 16, mx); poke64(st + 24, bb);
+  poke64(st + 32, scheme); pokef64(st + 40, alpha); pokef64(st + 48, dt);
+  return st;
+}
+
+// Ein Zeitschritt. false bei Nichtkonvergenz des Loesers.
+pub fn PdeStepperStep(st: int64): bool {
+  if (st == 0) { return false; }
+  var g: int64 := peek64(st);
+  var u: int64 := peek64(st + 8);
+  var s: f64 := _pdeGF(st, 40) * _pdeGF(st, 48);
+  return _pdeHeatStep(g, u, peek64(st + 24), peek64(st + 16), s, peek64(st + 32));
+}
+
+// Adresse des aktuellen Feldes (nx Werte). Nur lesen; es wird beim naechsten
+// Schritt ueberschrieben.
+pub fn PdeStepperField(st: int64): int64 {
+  if (st == 0) { return 0; }
+  return peek64(st + 8);
+}
+
+pub fn PdeStepperFree(st: int64): void {
+  if (st == 0) { return; }
+  var g: int64 := peek64(st);
+  var n: int64 := _pdeGI(g, 48);
+  SpMatFree(peek64(st + 16));
+  free(peek64(st + 24), n * 8);
+  free(peek64(st + 8), n * 8);
+  _pdeGridFree(g);
+  free(st, 64);
+}
+
+// ── 1D-Waermeleitung ────────────────────────────────────────────────────────
+
+// Zeitlich explizit (Euler vorwaerts). Stabilitaet: alpha*dt/h^2 <= 1/2; darueber
+// false (laut), nicht ein Divergieren. out: nx Werte zur Zeit nt*dt.
+pub fn PdeHeat1DExplicit(u0: int64, nx: int64, h: f64, dt: f64, nt: int64,
+                         alpha: f64, bc: int64, out: int64): bool {
+  return _pdeHeatRun(u0, nx, h, dt, nt, alpha, bc, out, 1);
+}
+
+// Voll implizit (Euler rueckwaerts), unbedingt stabil.
+pub fn PdeHeat1DImplicit(u0: int64, nx: int64, h: f64, dt: f64, nt: int64,
+                         alpha: f64, bc: int64, out: int64): bool {
+  return _pdeHeatRun(u0, nx, h, dt, nt, alpha, bc, out, 2);
+}
+
+// Crank-Nicolson: zweite Ordnung in der Zeit, unbedingt stabil.
+pub fn PdeHeat1DCrankNicolson(u0: int64, nx: int64, h: f64, dt: f64, nt: int64,
+                              alpha: f64, bc: int64, out: int64): bool {
+  return _pdeHeatRun(u0, nx, h, dt, nt, alpha, bc, out, 3);
+}
+
+fn _pdeHeatRun(u0: int64, nx: int64, h: f64, dt: f64, nt: int64, alpha: f64,
+               bc: int64, out: int64, scheme: int64): bool {
+  if (out == 0 || nt < 0) { return false; }
+  var st: int64 := PdeStepperNew(u0, nx, h, dt, alpha, bc, scheme);
+  if (st == 0) { return false; }
+  var ok: bool := true;
+  var k: int64 := 0;
+  while (k < nt && ok) {
+    ok := PdeStepperStep(st);
+    k := k + 1;
+  }
+  if (ok) {
+    var f: int64 := PdeStepperField(st);
+    var i: int64 := 0;
+    while (i < nx) { _pdeWr(out, i, _pdeRd(f, i)); i := i + 1; }
+  }
+  PdeStepperFree(st);
+  return ok;
+}
+
+// ── 2D: Poisson und Laplace ─────────────────────────────────────────────────
+
+// -Laplace u = f mit Randbedingungen. f: nx*ny Werte (nur Innen-/Freie Knoten
+// werden gelesen). Ausgabe out: nx*ny Werte. Ohne Dirichlet-Seite ist das System
+// nur bei vertraeglicher rechter Seite loesbar; sonst false.
+pub fn PdePoisson2D(f: int64, nx: int64, ny: int64, hx: f64, hy: f64, bc: int64, out: int64): bool {
+  if (out == 0 || f == 0) { return false; }
+  var g: int64 := _pdeGridNew(2, nx, ny, hx, hy, bc);
+  if (g == 0) { return false; }
+  var n: int64 := nx * ny;
+  var b: int64 := alloc(n * 8);
+  var x: int64 := alloc(n * 8);
+  var mx: int64 := SpMatNew();
+  if (b == 0 || x == 0 || mx == 0) { return false; }
+  var hasDir: bool := false;
+  var sum: f64 := 0.0;
+  var mag: f64 := 0.0;
+  var i: int64 := 0;
+  while (i < n) {
+    var rhsV: f64 := 0.0;
+    if (_pdeRdI(_pdeGI(g, 80), i) == 1 && _pdeRdI(_pdeGI(g, 64), i) == 0) {
+      rhsV := _pdeRd(_pdeGI(g, 56), i) * _pdeRd(f, i) + _pdeRd(_pdeGI(g, 88), i);
+      sum := sum + rhsV;
+      mag := mag + AbsF64(rhsV);
+    }
+    _pdeWr(b, i, rhsV);
+    if (_pdeRdI(_pdeGI(g, 64), i) == 1) { hasDir := true; }
+    i := i + 1;
+  }
+  // Ohne Dirichlet-Knoten ist der Laplace-Operator singulaer: Vertraeglichkeit
+  // (Summe der rechten Seite gleich null) muss gelten
+  if (hasDir == false && AbsF64(sum) > 0.000000001 * mag + 0.000000000001) { return false; }
+  if (_pdeAssemble(g, 0.0, 1.0, 0, b, mx) == false) { return false; }
+  var ok: bool := _pdeSolveFull(g, mx, b, x);
+  if (ok) {
+    var q: int64 := 0;
+    while (q < n) { _pdeWr(out, q, _pdeRd(x, q)); q := q + 1; }
+    _pdeDupes(g, out);
+  }
+  free(b, n * 8); free(x, n * 8);
+  SpMatFree(mx);
+  _pdeGridFree(g);
+  return ok;
+}
+
+// Laplace: -Laplace u = 0 mit den Randbedingungen aus bc.
+pub fn PdeLaplace2D(nx: int64, ny: int64, hx: f64, hy: f64, bc: int64, out: int64): bool {
+  var z: int64 := alloc(nx * ny * 8);
+  if (z == 0) { return false; }
+  var q: int64 := 0;
+  while (q < nx * ny) { _pdeWr(z, q, 0.0); q := q + 1; }
+  var ok: bool := PdePoisson2D(z, nx, ny, hx, hy, bc, out);
+  free(z, nx * ny * 8);
+  return ok;
+}
+
+// ── 2D: Waerme ─────────────────────────────────────────────────────────────
+
+// Implizit (Euler rueckwaerts) in 2D, je Schritt ein CG-Lauf mit Jacobi.
+pub fn PdeHeat2DImplicit(u0: int64, nx: int64, ny: int64, hx: f64, hy: f64,
+                         dt: f64, nt: int64, alpha: f64, bc: int64, out: int64): bool {
+  if (out == 0 || nt < 0 || dt <= 0.0 || alpha < 0.0) { return false; }
+  var g: int64 := _pdeGridNew(2, nx, ny, hx, hy, bc);
+  if (g == 0) { return false; }
+  var n: int64 := nx * ny;
+  var u: int64 := alloc(n * 8);
+  var b: int64 := alloc(n * 8);
+  var x: int64 := alloc(n * 8);
+  var mx: int64 := SpMatNew();
+  if (u == 0 || b == 0 || x == 0 || mx == 0) { return false; }
+  var ok: bool := _pdeCopyInit(g, u0, u, n);
+  var s: f64 := alpha * dt;
+  var k: int64 := 0;
+  while (k < nt && ok) {
+    var q: int64 := 0;
+    while (q < n) {
+      if (_pdeRdI(_pdeGI(g, 80), q) == 1 && _pdeRdI(_pdeGI(g, 64), q) == 0) {
+        _pdeWr(b, q, _pdeRd(_pdeGI(g, 56), q) * _pdeRd(u, q) + s * _pdeRd(_pdeGI(g, 88), q));
+      } else { _pdeWr(b, q, 0.0); }
+      q := q + 1;
+    }
+    ok := _pdeAssemble(g, 1.0, s, 0, b, mx);
+    if (ok) { ok := _pdeSolveFull(g, mx, b, x); }
+    if (ok) {
+      var r: int64 := 0;
+      while (r < n) { _pdeWr(u, r, _pdeRd(x, r)); r := r + 1; }
+      _pdeDupes(g, u);
+    }
+    k := k + 1;
+  }
+  if (ok) {
+    var o: int64 := 0;
+    while (o < n) { _pdeWr(out, o, _pdeRd(u, o)); o := o + 1; }
+  }
+  free(u, n * 8); free(b, n * 8); free(x, n * 8);
+  SpMatFree(mx);
+  _pdeGridFree(g);
+  return ok;
+}
+
+// Anfangsfeld uebernehmen. Dirichlet-Knoten muessen den vorgegebenen Wert tragen,
+// Periodenduplikate denselben Wert wie ihr kanonischer Knoten. Abweichungen sind
+// ein Fehler (false), kein stilles Ueberschreiben.
+fn _pdeCopyInit(g: int64, u0: int64, u: int64, n: int64): bool {
+  var nx: int64 := _pdeGI(g, 8);
+  var q: int64 := 0;
+  while (q < n) {
+    _pdeWr(u, q, _pdeRd(u0, q));
+    if (_pdeRdI(_pdeGI(g, 64), q) == 1) {
+      if (AbsF64(_pdeRd(u0, q) - _pdeRd(_pdeGI(g, 72), q)) > 0.000000000001) { return false; }
+    }
+    if (_pdeRdI(_pdeGI(g, 80), q) == 0) {
+      var c: int64 := _pdeCanonX(g, q - nx * (q / nx)) + nx * _pdeCanonY(g, q / nx);
+      if (AbsF64(_pdeRd(u0, q) - _pdeRd(u0, c)) > 0.000000000001) { return false; }
+    }
+    q := q + 1;
+  }
+  return true;
+}
+
+// ADI (Peaceman-Rachford) in 2D: je Schritt zwei Halbschritte, jeweils mit
+// tridiagonalen Systemen entlang der Zeilen bzw. Spalten.
+pub fn PdeHeat2DAdi(u0: int64, nx: int64, ny: int64, hx: f64, hy: f64,
+                    dt: f64, nt: int64, alpha: f64, bc: int64, out: int64): bool {
+  if (out == 0 || nt < 0 || dt <= 0.0 || alpha < 0.0) { return false; }
+  var g: int64 := _pdeGridNew(2, nx, ny, hx, hy, bc);
+  if (g == 0) { return false; }
+  var n: int64 := nx * ny;
+  var u: int64 := alloc(n * 8);
+  var b: int64 := alloc(n * 8);
+  var x: int64 := alloc(n * 8);
+  var mx: int64 := SpMatNew();
+  if (u == 0 || b == 0 || x == 0 || mx == 0) { return false; }
+  var ok: bool := _pdeCopyInit(g, u0, u, n);
+  _pdeDupes(g, u);
+  var half: f64 := 0.5 * alpha * dt;
+  var perX: int64 := _pdeGI(g, 96);
+  var perY: int64 := _pdeGI(g, 104);
+  var cntX: int64 := nx;
+  if (perX == 1) { cntX := nx - 1; }
+  var cntY: int64 := ny;
+  if (perY == 1) { cntY := ny - 1; }
+  var k: int64 := 0;
+  while (k < nt && ok) {
+    // Halbschritt 1: x implizit, y explizit
+    var j: int64 := 0;
+    while (j < ny) {
+      var i: int64 := 0;
+      while (i < nx) {
+        var p: int64 := i + nx * j;
+        if (_pdeRdI(_pdeGI(g, 80), p) == 1 && _pdeRdI(_pdeGI(g, 64), p) == 0) {
+          _pdeWr(b, p, _pdeRd(_pdeGI(g, 56), p) * _pdeRd(u, p)
+                 - half * _pdeKuY(g, u, i, j)
+                 + half * _pdeRd(_pdeGI(g, 88), p));
+        } else { _pdeWr(b, p, 0.0); }
+        i := i + 1;
+      }
+      j := j + 1;
+    }
+    ok := _pdeAssemble(g, 1.0, half, 1, b, mx);
+    var jj: int64 := 0;
+    while (jj < cntY && ok) {
+      ok := _pdeLine(mx, jj * nx, 1, cntX, perX, b, x);
+      jj := jj + 1;
+    }
+    if (ok) {
+      var q: int64 := 0;
+      while (q < n) { _pdeWr(u, q, _pdeRd(x, q)); q := q + 1; }
+      _pdeDupes(g, u);
+    }
+    // Halbschritt 2: y implizit, x explizit
+    j := 0;
+    while (j < ny && ok) {
+      var i2: int64 := 0;
+      while (i2 < nx) {
+        var p2: int64 := i2 + nx * j;
+        if (_pdeRdI(_pdeGI(g, 80), p2) == 1 && _pdeRdI(_pdeGI(g, 64), p2) == 0) {
+          _pdeWr(b, p2, _pdeRd(_pdeGI(g, 56), p2) * _pdeRd(u, p2)
+                 - half * _pdeKuX(g, u, i2, j)
+                 + half * _pdeRd(_pdeGI(g, 88), p2));
+        } else { _pdeWr(b, p2, 0.0); }
+        i2 := i2 + 1;
+      }
+      j := j + 1;
+    }
+    ok := _pdeAssemble(g, 1.0, half, 2, b, mx);
+    var ii: int64 := 0;
+    while (ii < cntX && ok) {
+      ok := _pdeLine(mx, ii, nx, cntY, perY, b, x);
+      ii := ii + 1;
+    }
+    if (ok) {
+      var q2: int64 := 0;
+      while (q2 < n) { _pdeWr(u, q2, _pdeRd(x, q2)); q2 := q2 + 1; }
+      _pdeDupes(g, u);
+    }
+    k := k + 1;
+  }
+  if (ok) {
+    var o: int64 := 0;
+    while (o < n) { _pdeWr(out, o, _pdeRd(u, o)); o := o + 1; }
+  }
+  free(u, n * 8); free(b, n * 8); free(x, n * 8);
+  SpMatFree(mx);
+  _pdeGridFree(g);
+  return ok;
+}
+
+// Anteil nur in y bzw. nur in x (fuer die expliziten Halbschritte).
+fn _pdeKuY(g: int64, u: int64, i: int64, j: int64): f64 { return _pdeKu(g, u, i, j, 2); }
+fn _pdeKuX(g: int64, u: int64, i: int64, j: int64): f64 { return _pdeKu(g, u, i, j, 1); }
+
+// ── Wellengleichung ─────────────────────────────────────────────────────────
+//
+// W v_t = c^2 (-K u + L), u_t = v. Symplektisches Euler (erst v, dann u).
+// Dirichlet-Knoten: u = Wert, v = 0. Stabilitaet: c*dt*sqrt(4/hx^2 + 4/hy^2) <= 2.
+
+// 1D: u0, v0 je nx Werte; outU, outV je nx Werte zur Zeit nt*dt.
+pub fn PdeWave1D(u0: int64, v0: int64, nx: int64, h: f64, dt: f64, nt: int64,
+                 c: f64, bc: int64, outU: int64, outV: int64): bool {
+  return _pdeWave(1, u0, v0, nx, 1, h, 1.0, dt, nt, c, bc, outU, outV);
+}
+
+// 2D: Felder je nx*ny Werte.
+pub fn PdeWave2D(u0: int64, v0: int64, nx: int64, ny: int64, hx: f64, hy: f64,
+                 dt: f64, nt: int64, c: f64, bc: int64, outU: int64, outV: int64): bool {
+  return _pdeWave(2, u0, v0, nx, ny, hx, hy, dt, nt, c, bc, outU, outV);
+}
+
+fn _pdeWave(dims: int64, u0: int64, v0: int64, nx: int64, ny: int64, hx: f64, hy: f64,
+            dt: f64, nt: int64, c: f64, bc: int64, outU: int64, outV: int64): bool {
+  if (outU == 0 || outV == 0 || v0 == 0 || u0 == 0 || nt < 0 || dt <= 0.0 || c <= 0.0) { return false; }
+  var g: int64 := _pdeGridNew(dims, nx, ny, hx, hy, bc);
+  if (g == 0) { return false; }
+  var yy: int64 := _pdeGI(g, 16);
+  var n: int64 := nx * yy;
+  var sx: f64 := 4.0 / (hx * hx);
+  var sy: f64 := 0.0;
+  if (dims == 2) { sy := 4.0 / (hy * hy); }
+  if (c * dt * SqrtF64(sx + sy) > 2.0) { _pdeGridFree(g); return false; }
+  var u: int64 := alloc(n * 8);
+  var v: int64 := alloc(n * 8);
+  var acc: int64 := alloc(n * 8);
+  if (u == 0 || v == 0 || acc == 0) { return false; }
+  var ok: bool := _pdeCopyInit(g, u0, u, n);
+  var q: int64 := 0;
+  while (q < n) {
+    var vv: f64 := _pdeRd(v0, q);
+    if (_pdeRdI(_pdeGI(g, 64), q) == 1) {
+      if (AbsF64(vv) > 0.000000000001) { ok := false; }
+      vv := 0.0;
+    }
+    _pdeWr(v, q, vv);
+    q := q + 1;
+  }
+  _pdeDupes(g, u);
+  var c2: f64 := c * c;
+  var k: int64 := 0;
+  while (k < nt && ok) {
+    var j: int64 := 0;
+    while (j < yy) {
+      var i: int64 := 0;
+      while (i < nx) {
+        var p: int64 := i + nx * j;
+        if (_pdeRdI(_pdeGI(g, 80), p) == 1 && _pdeRdI(_pdeGI(g, 64), p) == 0) {
+          var a: f64 := c2 * (_pdeNeg(_pdeKu(g, u, i, j, 0)) + _pdeRd(_pdeGI(g, 88), p)) / _pdeRd(_pdeGI(g, 56), p);
+          _pdeWr(acc, p, _pdeRd(v, p) + dt * a);
+        } else { _pdeWr(acc, p, 0.0); }
+        i := i + 1;
+      }
+      j := j + 1;
+    }
+    var r: int64 := 0;
+    while (r < n) {
+      _pdeWr(v, r, _pdeRd(acc, r));
+      r := r + 1;
+    }
+    var w: int64 := 0;
+    while (w < n) {
+      if (_pdeRdI(_pdeGI(g, 80), w) == 1 && _pdeRdI(_pdeGI(g, 64), w) == 0) {
+        _pdeWr(u, w, _pdeRd(u, w) + dt * _pdeRd(v, w));
+      }
+      w := w + 1;
+    }
+    _pdeDupes(g, u);
+    _pdeDupes(g, v);
+    k := k + 1;
+  }
+  if (ok) {
+    var o: int64 := 0;
+    while (o < n) { _pdeWr(outU, o, _pdeRd(u, o)); _pdeWr(outV, o, _pdeRd(v, o)); o := o + 1; }
+  }
+  free(u, n * 8); free(v, n * 8); free(acc, n * 8);
+  _pdeGridFree(g);
+  return ok;
+}
+
+// ── Transport: Upwind in 1D ─────────────────────────────────────────────────
+//
+// u_t + a u_x = 0 mit Upwind-Differenz (erster Ordnung). Einstroemseite: Dirichlet
+// (Wert), Neumann (Ableitung nach aussen, Geisterpunkt h*g) oder periodisch.
+// Ausstroemseite: keine Vorgabe; ein Neumann-Wert ungleich null dort ist ein Fehler.
+// CFL: |a|*dt/h <= 1, sonst false.
+pub fn PdeAdvection1DUpwind(u0: int64, nx: int64, h: f64, dt: f64, nt: int64,
+                            speed: f64, bc: int64, out: int64): bool {
+  if (out == 0 || u0 == 0 || nt < 0 || dt <= 0.0 || h <= 0.0) { return false; }
+  var g: int64 := _pdeGridNew(1, nx, 1, h, 1.0, bc);
+  if (g == 0) { return false; }
+  var sp: f64 := speed;
+  var mag: f64 := sp;
+  if (sp < 0.0) { mag := _pdeNeg(sp); }
+  if (mag * dt / h > 1.0) { _pdeGridFree(g); return false; }
+  var perX: int64 := _pdeGI(g, 96);
+  var kl: int64 := PdeBcKind(bc, 0);
+  var kr: int64 := PdeBcKind(bc, 1);
+  // Ausstroemseite mit Neumann-Wert ungleich null ist nicht darstellbar
+  if (sp >= 0.0 && kr == 2 && PdeBcValue(bc, 1) != 0.0) { _pdeGridFree(g); return false; }
+  if (sp < 0.0 && kl == 2 && PdeBcValue(bc, 0) != 0.0) { _pdeGridFree(g); return false; }
+  var u: int64 := alloc(nx * 8);
+  var nu: int64 := alloc(nx * 8);
+  if (u == 0 || nu == 0) { return false; }
+  var ok: bool := _pdeCopyInit(g, u0, u, nx);
+  var k: int64 := 0;
+  while (k < nt && ok) {
+    var i: int64 := 0;
+    while (i < nx) {
+      var v: f64 := _pdeRd(u, i);
+      if (_pdeRdI(_pdeGI(g, 64), i) == 1) {
+        _pdeWr(nu, i, v);
+      } else if (sp >= 0.0) {
+        // Stroemung nach rechts: Wert von links
+        var left: f64 := 0.0;
+        if (i > 0) { left := _pdeRd(u, i - 1); }
+        else if (perX == 1) { left := _pdeRd(u, nx - 2); }
+        else if (kl == 2) { left := _pdeRd(u, 0) + h * PdeBcValue(bc, 0); }
+        else { left := _pdeRd(u, 0); }
+        _pdeWr(nu, i, v - (sp * dt / h) * (v - left));
+      } else {
+        var right: f64 := 0.0;
+        if (i < nx - 1) { right := _pdeRd(u, i + 1); }
+        else if (perX == 1) { right := _pdeRd(u, 1); }
+        else if (kr == 2) { right := _pdeRd(u, nx - 1) + h * PdeBcValue(bc, 1); }
+        else { right := _pdeRd(u, nx - 1); }
+        _pdeWr(nu, i, v - (sp * dt / h) * (right - v));
+      }
+      i := i + 1;
+    }
+    var w: int64 := 0;
+    while (w < nx) { _pdeWr(u, w, _pdeRd(nu, w)); w := w + 1; }
+    _pdeDupes(g, u);
+    k := k + 1;
+  }
+  if (ok) {
+    var o: int64 := 0;
+    while (o < nx) { _pdeWr(out, o, _pdeRd(u, o)); o := o + 1; }
+  }
+  free(u, nx * 8); free(nu, nx * 8);
+  _pdeGridFree(g);
+  return ok;
+}
