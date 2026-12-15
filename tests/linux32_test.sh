@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# tests/i386_linux_test.sh — #2554: Differenztest des i386-Linux-Ziels.
+# tests/linux32_test.sh — #2554 (i386) und #2553 (arm32): Differenztest gegen x86-64.
 #
 # Jedes Programm in tests/i386_linux/ wird zweimal uebersetzt: fuer den Host
 # (x86-64) und mit --target=linux-i386. Gemessen wird Ausgabe und Exit-Code. Die
@@ -201,26 +201,47 @@ fn main(): int64 {
 }
 I386EOF
 
-for src in "$SRC"/*.lyx; do
-  z="$(basename "$src" .lyx)"
-  if ! ( ulimit -v 4000000; "$LYXC" --std-path="$ROOT" "$src" -o "$TMP/$z.x64" ) >"$TMP/$z.x64.log" 2>&1; then
-    nok "$z: Host-Uebersetzung schlug fehl: $(head -1 "$TMP/$z.x64.log")"; continue
+# Ziel, Schalter, Laufzeit: i386 laeuft nativ auf x86-64-Linux, sonst qemu-i386;
+# arm32 laeuft immer unter qemu-arm (der Host ist x86-64, nicht ARM).
+QEMU_ARM="$(command -v qemu-arm || true)"
+laufe_ziel() {  # $1 = Name, $2 = --target-Wert, $3 = Tag, $4 = Laufzeit-Befehl (leer = nativ)
+  local name="$1" tg="$2" tag="$3" run="$4"
+  if [ -n "$run" ] && ! command -v "$run" >/dev/null 2>&1; then
+    nok "$name: $run fehlt -- Lauf nicht moeglich (laut, nicht still)"; return
   fi
-  if ! ( ulimit -v 4000000; "$LYXC" --std-path="$ROOT" --target=linux-i386 "$src" -o "$TMP/$z.i386" ) >"$TMP/$z.i386.log" 2>&1; then
-    nok "$z: i386-Uebersetzung schlug fehl: $(grep -m1 -i 'error\|fehler' "$TMP/$z.i386.log")"; continue
-  fi
-  (ulimit -v 2000000; timeout 60 "$TMP/$z.x64" >"$TMP/$z.x64.out" 2>/dev/null); rc_x=$?
-  (ulimit -v 2000000; timeout 60 "$TMP/$z.i386" >"$TMP/$z.i386.out" 2>"$TMP/$z.i386.err"); rc_i=$?
-  if [ "$rc_i" -eq 126 ] && [ -n "$QEMU_I386" ]; then
-    (ulimit -v 2000000; timeout 60 "$QEMU_I386" "$TMP/$z.i386" >"$TMP/$z.i386.out" 2>"$TMP/$z.i386.err"); rc_i=$?
-    echo "  ($z: nativ nicht ausfuehrbar, Lauf unter qemu-i386)"
-  fi
-  if [ "$rc_x" -eq "$rc_i" ] && cmp -s "$TMP/$z.x64.out" "$TMP/$z.i386.out"; then
-    ok "$z: gleiche Ausgabe und Exit-Code ($rc_x) wie x86-64"
-  else
-    nok "$z: Abweichung (rc x86-64 $rc_x / i386 $rc_i)"
-    diff "$TMP/$z.x64.out" "$TMP/$z.i386.out" | head -6
-  fi
+  for src in "$SRC"/*.lyx; do
+    z="$(basename "$src" .lyx)"
+    if ! ( ulimit -v 4000000; "$LYXC" --std-path="$ROOT" "$src" -o "$TMP/$z.x64" ) >"$TMP/$z.x64.log" 2>&1; then
+      nok "$z: Host-Uebersetzung schlug fehl: $(head -1 "$TMP/$z.x64.log")"; continue
+    fi
+    if ! ( ulimit -v 4000000; "$LYXC" --std-path="$ROOT" --target="$tg" "$src" -o "$TMP/$z.$tag" ) >"$TMP/$z.$tag.log" 2>&1; then
+      nok "$z: $name-Uebersetzung schlug fehl: $(grep -m1 -i 'error\|fehler' "$TMP/$z.$tag.log")"; continue
+    fi
+    (ulimit -v 2000000; timeout 60 "$TMP/$z.x64" >"$TMP/$z.x64.out" 2>/dev/null); rc_x=$?
+    if [ -n "$run" ]; then
+      # qemu-arm braucht den vollen 4-GiB-Gastraum: kein ulimit -v hier, nur die Zeitgrenze.
+      timeout 60 "$run" "$TMP/$z.$tag" >"$TMP/$z.$tag.out" 2>"$TMP/$z.$tag.err"; rc_i=$?
+    else
+      (ulimit -v 2000000; timeout 60 "$TMP/$z.$tag" >"$TMP/$z.$tag.out" 2>"$TMP/$z.$tag.err"); rc_i=$?
+    fi
+    if [ "$rc_x" -eq "$rc_i" ] && cmp -s "$TMP/$z.x64.out" "$TMP/$z.$tag.out"; then
+      ok "$name $z: gleiche Ausgabe und Exit-Code ($rc_x) wie x86-64"
+    else
+      nok "$name $z: Abweichung (rc x86-64 $rc_x / $name $rc_i)"
+      diff "$TMP/$z.x64.out" "$TMP/$z.$tag.out" | head -6
+    fi
+  done
+}
+
+laufe_ziel i386 linux-i386 i386 ""
+laufe_ziel arm32 linux-arm32 arm "$QEMU_ARM"
+
+# Erzeugnis am Byte nachmessen: e_machine (Offset 18) je Ziel, EM_386 = 3, EM_ARM = 40.
+for paar in "i386:3" "arm:40"; do
+  tag="${paar%%:*}"; soll="${paar##*:}"
+  ist="$(od -An -tu1 -j18 -N1 "$TMP/exit42.$tag" | tr -d ' ')"
+  if [ "$ist" = "$soll" ]; then ok "$tag: e_machine = $soll (am Erzeugnis gelesen)"
+  else nok "$tag: e_machine ist $ist, erwartet $soll"; fi
 done
 
 echo "---"
