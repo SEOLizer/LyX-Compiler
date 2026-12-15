@@ -26,7 +26,7 @@ ok() { echo "PASS $1"; PASS=$((PASS+1)); }
 no() { echo "FAIL $1: $2"; FAIL=$((FAIL+1)); }
 
 if [ -z "$QEMU_ARM64" ] || [ -z "$QEMU_RISCV64" ]; then
-  no "qemu" "qemu-aarch64 und qemu-riscv64 werden gebraucht (arm64='$QEMU_ARM64' riscv='$QEMU_RISCV64')"
+  no "qemu" "beide Emulatoren (arm64, riscv64) werden gebraucht (arm64='$QEMU_ARM64' riscv='$QEMU_RISCV64')"
 fi
 
 # lauf ZIEL BIN -> Ausgabe (Zeilen durch Leerzeichen), rc in $RC
