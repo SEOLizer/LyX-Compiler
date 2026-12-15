@@ -99,6 +99,52 @@ for paar in "i386:linux-i386:$QEMU_I386" "arm32:linux-arm32:$QEMU_ARM"; do
   else nok "$tag: Uebersetzung smash fehlgeschlagen: $(head -1 "$TMP/smash.$tag.log")"; fi
 done
 
+# 4. Zeit: clock_gettime geht ueber clock_gettime64 (strace belegt den Pfad), Wert nahe x86-64.
+cat > "$SRC/zeit.lyx" <<'LYXEOF'
+import src.std.alloc;
+fn main(): int64 {
+  var ts: int64 := alloc(16);
+  var rc: int64 := clock_gettime(0, ts);
+  PrintLn(rc);
+  PrintLn(peek64(ts));
+  return 0;
+}
+LYXEOF
+if baue zeit "" x64; then laufe zeit x64 ""; s_x=$(sed -n 2p "$TMP/zeit.x64.out"); fi
+for paar in "i386:linux-i386:$QEMU_I386:qemu-i386" "arm32:linux-arm32:$QEMU_ARM:qemu-arm"; do
+  tag="${paar%%:*}"; rest="${paar#*:}"; tg="${rest%%:*}"; rest="${rest#*:}"; run="${rest%%:*}"; qemu="${rest#*:}"
+  [ -n "$run" ] || continue
+  if baue zeit "$tg" "$tag"; then
+    laufe zeit "$tag" "$run"; rc_z=$?
+    s_i="$(sed -n 2p "$TMP/zeit.$tag.out")"
+    if [ "$rc_z" -eq 0 ] && [ "$(head -1 "$TMP/zeit.$tag.out")" = "0" ] && [ -n "$s_i" ] && [ -n "${s_x:-}" ]; then
+      d=$(( s_i - s_x )); d=${d#-}
+      if [ "$d" -le 5 ]; then ok "$tag: clock_gettime(REALTIME) = x86-64 bis auf $d s (Wert $s_i)"
+      else nok "$tag: clock_gettime weicht $d s von x86-64 ab"; fi
+    else nok "$tag: clock_gettime rc $rc_z, Ausgabe: $(head -c 60 "$TMP/zeit.$tag.out")"; fi
+    st="$($qemu -strace "$TMP/zeit.$tag" 2>&1 >/dev/null | grep -c 'clock_gettime64')"
+    if [ "$st" -ge 1 ]; then ok "$tag: strace zeigt clock_gettime64 (time64-Raum)"
+    else nok "$tag: strace zeigt kein clock_gettime64"; fi
+  else nok "$tag: Uebersetzung zeit fehlgeschlagen: $(head -1 "$TMP/zeit.$tag.log")"; fi
+done
+
+# 5. Builtin-Zielauskunft: umulhi/rotl32 brechen auf 15/16 frueh MIT NAMEN ab; auf x86-64 gehen sie.
+cat > "$SRC/rot.lyx" <<'LYXEOF'
+fn main(): int64 {
+  var v: int64 := rotl32(1, 3);
+  PrintLn(v);
+  return 0;
+}
+LYXEOF
+if baue rot "" x64 && laufe rot x64 ""; then ok "x86-64: rotl32 uebersetzt und laeuft (Gegenprobe)"
+else nok "x86-64: rotl32 nicht lauffaehig"; fi
+for tg in linux-i386 linux-arm32; do
+  tag="${tg#linux-}"
+  if baue rot "$tg" "$tag"; then nok "$tg: rotl32 wurde uebersetzt, obwohl es nicht umgesetzt ist"
+  elif grep -q "'rotl32' ist auf 32-Bit-Linux noch nicht umgesetzt (#2555)" "$TMP/rot.$tag.log"; then
+    ok "$tg: rotl32 frueh und mit Namen abgewiesen (#2555)"
+  else nok "$tg: unerwartete Meldung: $(head -1 "$TMP/rot.$tag.log")"; fi
+done
 echo "---"
 echo "$PASS PASS / $FAIL FAIL"
 [ "$FAIL" -eq 0 ] || exit 1
