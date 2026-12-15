@@ -594,12 +594,12 @@ arbeiten auf 16-Byte-Bloecken im Speicher, weil Lyx keinen 128-Bit-Werttyp hat.
 | 561 | ganze Blockentschluesselung (`AESDEC`/`AESDECLAST`, aequivalenter inverser Plan) | `aes_dec_block(dst, src, drk, rounds)` | wie 560; arm64 `AESD`+`AESIMC` | #2383, #2873 |
 | 562 | `AESIMC` auf einem Block | `aes_imc(dst, src)` | wie 560; arm64 `AESIMC` | #2383, #2873 |
 | 563 | `AESENCLAST` gegen einen Nullschluessel = tabellenfreies SubBytes | `aes_subword(dst, src)` | wie 560; arm64 `MOVI v1,#0` + `AESE` (gleiche Wirkung: SubBytes und ShiftRows) | #2383, #2873 |
-| 564 | GHASH ueber ganze Bloecke (`PCLMULQDQ`-Kette) | `ghash_blocks(z, h, data, blocks)` | wie 560 | #2390 |
+| 564 | GHASH ueber ganze Bloecke (`PCLMULQDQ`-Kette) | `ghash_blocks(z, h, data, blocks)` | x86-Familie; **arm64 seit #2873** (`PMULL`/`PMULL2`, Gate `+pmull`, Weiche `TARGET_HAS_PMULL` + `CpuArmHasPMULL`) | #2390, #2873 |
 | 565 | Hardware-Zufall aus dem Rauschgenerator (`RDRAND`) | `rdrand64()` | wie 560 | #2390 |
 | 566 | Hardware-Saat (`RDSEED`) | `rdseed64()` | wie 560 | #2390 |
 | 567 | verschmolzene Multiplikation und Addition (`VFMADD213SD`, auf AArch64 `FMADD`) | `fma(a, b, c)` | x86-Familie; lyxos ueber die ID (`emit_lyxos` 2500); **arm64/macos-arm64/windows-arm64/android-arm64 seit #2871** (`FMADD Dd,Dn,Dm,Da` rechnet `Da + Dn*Dm` -- der Addend ist der VIERTE Operand, anders als bei `VFMADD213SD`). riscv/arm-cm/xtensa bleiben beim lauten PANIC: dort gibt es den Befehl nicht | #2403, #2871 |
 
-| 568 | ganze SHA-256-Kompression (`SHA256RNDS2`/`MSG1`/`MSG2`) | `sha256_compress(state, data, blocks)` | #2391; ELF-x86 (0/1/5/6/13) **und lyxos (14) seit #2438**. Beide Backends rendern die Folge aus `src/backend/sha_ni.lyx` — eine Beschreibung, zwei Emitter; der Nachweis ist Byte-Gleichheit der Erzeugnisse. Zielabhaengig ist nur die Adresse der K-Tabelle (x86 Datensegment, lyxos hinter einem Sprung im Codestrom, RIP-relativ). arm64/riscv/arm-cm bleiben bei `IRO_PANIC`: die Befehle gibt es dort nicht, und `cpu_id` liefert 0 |
+| 568 | ganze SHA-256-Kompression (`SHA256RNDS2`/`MSG1`/`MSG2`) | `sha256_compress(state, data, blocks)` | #2391; **arm64 seit #2873** (`SHA256H`/`H2`/`SU0`/`SU1`, Gate `+sha2`, Weiche `TARGET_HAS_SHA2` + `CpuArmHasSHA2`); ELF-x86 (0/1/5/6/13) **und lyxos (14) seit #2438**. Beide Backends rendern die Folge aus `src/backend/sha_ni.lyx` — eine Beschreibung, zwei Emitter; der Nachweis ist Byte-Gleichheit der Erzeugnisse. Zielabhaengig ist nur die Adresse der K-Tabelle (x86 Datensegment, lyxos hinter einem Sprung im Codestrom, RIP-relativ). arm64/riscv/arm-cm bleiben bei `IRO_PANIC`: die Befehle gibt es dort nicht, und `cpu_id` liefert 0 |
 
 ## Bereich 569 … 570 — obere Produkthaelfte (#2460)
 
