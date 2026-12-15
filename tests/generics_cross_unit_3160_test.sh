@@ -221,6 +221,28 @@ fn main(): int64 {
 EOF
 pruefe "(7) Name aus einer Unit, die die Vorlage importiert" main.lyx "40|" "$TMP/u7"
 
+# ── (8) Wurzel-Global gleichen Namens wie ein lokaler der Vorlage (falsche
+# Abweisung waere ein Fehler): Vorlage deklariert `i` lokal, Wurzel global.
+mkdir -p "$TMP/u8"
+cat > "$TMP/u8/gl.lyx" <<'EOF'
+unit gl;
+pub type Box<T> = class {
+  v: T;
+  fn Zaehl(): int64 { var i: int64 := 0; while (i < 3) { i += 1; } return i; }
+};
+EOF
+cat > "$TMP/u8/main.lyx" <<'EOF'
+import gl;
+type Punkt = struct { x: int64; y: int64; };
+var i: int64 := 40;
+fn main(): int64 {
+  var b: Box<Punkt> := new Box<Punkt>();
+  PrintLn(StrFromInt(b.Zaehl() + i));
+  return 0;
+}
+EOF
+pruefe "(8) Wurzel-Global gleichen Namens wie lokale Variable der Vorlage" main.lyx "43|" "$TMP/u8"
+
 echo
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
