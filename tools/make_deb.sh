@@ -375,7 +375,7 @@ if [ "$VERIFY" -eq 1 ]; then
     a="$(basename "$baum")"
     ausn="tools/dist_units_ausnahmen_$a.txt"
     n_ausn=0
-    [ -f "$ausn" ] && n_ausn="$(grep -cE '^[^#[:space:]].*#' "$ausn")"
+    [ -f "$ausn" ] && n_ausn="$(grep -cE '^[^#[:space:]].*#' "$ausn" || true)"  # grep -c endet bei 0 Treffern mit 1: unter set -e stirbt das Skript still (x86_64_win)
     soll=$(( n_soll - n_ausn ))
     ist="$(find "$baum" -name '*.lyu' | wc -l)"
     [ "$ist" -eq "$soll" ] \
