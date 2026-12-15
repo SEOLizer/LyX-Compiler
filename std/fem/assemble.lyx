@@ -1,0 +1,155 @@
+// std.fem.assemble: Zusammenbau der globalen Steifigkeits-, Massen- und Lastdaten
+// und die Randbedingungen.
+//
+// Die Matrix entsteht aus Koordinatenlisten (Zeile, Spalte, Wert), wie sie
+// SpMatFromTriplets aus std.sparsemat erwartet; Beitraege gleicher Stelle werden
+// dort summiert. Randbedingungen werden VOR der Umwandlung in CSR auf die
+// Koordinatenliste angewandt: Zeile und Spalte eines Dirichlet-Knotens werden
+// gestrichen, der Beitrag auf die rechte Seite gebracht. Die Matrix bleibt damit
+// symmetrisch; blosses Nullsetzen der Zeile zerstoert die Symmetrie, die
+// SpSolveCg voraussetzt.
+//
+// Randbedingungen (vollstaendige Aufzaehlung dieser Lieferung): Dirichlet (Wert
+// vorgegeben), Neumann (Fluss ueber Randkanten). Gemischt ist Dirichlet plus
+// Neumann auf dem Restrand.
+
+unit std.fem.assemble;
+
+import std.alloc;
+import std.fem.mesh;
+import std.fem.element;
+
+// Je Element neun Eintraege, Knoten als Zeilen- und Spaltenindex.
+// Rueckgabe: Anzahl Eintraege (9 je Element).
+pub fn FemAssembleStiffness(m: int64, kappa: f64, ri: int64, ci: int64, vals: int64): int64 {
+  var ne: int64 := MeshElemCount(m);
+  var loc: int64 := alloc(72);
+  var e: int64 := 0;
+  while (e < ne) {
+    FemStiffnessTri3(m, e, kappa, loc);
+    var i: int64 := 0;
+    while (i < 3) {
+      var j: int64 := 0;
+      while (j < 3) {
+        var t: int64 := (e * 9 + i * 3 + j);
+        poke64(ri + t * 8, MeshElemNode(m, e, i));
+        poke64(ci + t * 8, MeshElemNode(m, e, j));
+        pokef64(vals + t * 8, peekf64(loc + (i * 3 + j) * 8));
+        j := j + 1;
+      }
+      i := i + 1;
+    }
+    e := e + 1;
+  }
+  free(loc, 72);
+  return ne * 9;
+}
+
+pub fn FemAssembleMass(m: int64, rho: f64, ri: int64, ci: int64, vals: int64): int64 {
+  var ne: int64 := MeshElemCount(m);
+  var loc: int64 := alloc(72);
+  var e: int64 := 0;
+  while (e < ne) {
+    FemMassTri3(m, e, rho, loc);
+    var i: int64 := 0;
+    while (i < 3) {
+      var j: int64 := 0;
+      while (j < 3) {
+        var t: int64 := (e * 9 + i * 3 + j);
+        poke64(ri + t * 8, MeshElemNode(m, e, i));
+        poke64(ci + t * 8, MeshElemNode(m, e, j));
+        pokef64(vals + t * 8, peekf64(loc + (i * 3 + j) * 8));
+        j := j + 1;
+      }
+      i := i + 1;
+    }
+    e := e + 1;
+  }
+  free(loc, 72);
+  return ne * 9;
+}
+
+// Lastvektor b (Knotenanzahl Werte, wird genullt) aus der Quelle f(x, y, ctx)
+pub fn FemAssembleLoad(m: int64, f: fn(f64, f64, int64): f64, ctx: int64, b: int64): void {
+  var nn: int64 := MeshNodeCount(m);
+  var i: int64 := 0;
+  while (i < nn) { pokef64(b + i * 8, 0.0); i := i + 1; }
+  var loc: int64 := alloc(24);
+  var e: int64 := 0;
+  while (e < MeshElemCount(m)) {
+    var k: int64 := 0;
+    while (k < 3) { pokef64(loc + k * 8, 0.0); k := k + 1; }
+    FemLoadTri3(m, e, f, ctx, loc);
+    k := 0;
+    while (k < 3) {
+      var node: int64 := MeshElemNode(m, e, k);
+      pokef64(b + node * 8, peekf64(b + node * 8) + peekf64(loc + k * 8));
+      k := k + 1;
+    }
+    e := e + 1;
+  }
+  free(loc, 24);
+}
+
+// Neumann: Fluss g = du/dn (nach aussen) ueber Randkanten. Je Kante (a, b) mit
+// Laenge L gehen g(Mitte) L / 2 auf jeden der beiden Knoten.
+// edges: Paare aus MeshBoundaryEdges, nEdges Stueck. Rueckgabe nichts.
+pub fn FemApplyNeumann(m: int64, edges: int64, nEdges: int64, flux: fn(f64, f64, int64): f64,
+                       ctx: int64, b: int64): void {
+  var k: int64 := 0;
+  while (k < nEdges) {
+    var a: int64 := peek64(edges + (k * 2) * 8);
+    var c: int64 := peek64(edges + (k * 2 + 1) * 8);
+    var xa: f64 := MeshNodeX(m, a); var ya: f64 := MeshNodeY(m, a);
+    var xc: f64 := MeshNodeX(m, c); var yc: f64 := MeshNodeY(m, c);
+    var dx: f64 := xc - xa;
+    var dy: f64 := yc - ya;
+    var len: f64 := SqrtF64(dx * dx + dy * dy);
+    var g: f64 := flux((xa + xc) / 2.0, (ya + yc) / 2.0, ctx);
+    var w: f64 := g * len / 2.0;
+    pokef64(b + a * 8, peekf64(b + a * 8) + w);
+    pokef64(b + c * 8, peekf64(b + c * 8) + w);
+    k := k + 1;
+  }
+}
+
+// Dirichlet auf der Koordinatenliste. isFixed[i] != 0 markiert Knoten i, g[i] ist
+// sein Wert. Eintraege mit einem festen Index werden entfernt; der Beitrag
+// a_ji g_i geht nach b_j; die Diagonale fester Knoten wird 1 mit b_i = g_i.
+// Rueckgabe: neue Anzahl Eintraege (die Listen werden an Ort und Stelle verdichtet).
+pub fn FemApplyDirichlet(ri: int64, ci: int64, vals: int64, nt: int64, b: int64,
+                         isFixed: int64, g: int64, nn: int64): int64 {
+  var out: int64 := 0;
+  var t: int64 := 0;
+  while (t < nt) {
+    var r: int64 := peek64(ri + t * 8);
+    var c: int64 := peek64(ci + t * 8);
+    var v: f64 := peekf64(vals + t * 8);
+    var fr: int64 := peek64(isFixed + r * 8);
+    var fc: int64 := peek64(isFixed + c * 8);
+    if (fr == 0 && fc == 0) {
+      poke64(ri + out * 8, r);
+      poke64(ci + out * 8, c);
+      pokef64(vals + out * 8, v);
+      out := out + 1;
+    }
+    else {
+      if (fr == 0 && fc == 1) {
+        pokef64(b + r * 8, peekf64(b + r * 8) - v * peekf64(g + c * 8));
+      }
+    }
+    t := t + 1;
+  }
+  var i: int64 := 0;
+  while (i < nn) {
+    if (peek64(isFixed + i * 8) == 1) {
+      poke64(ri + out * 8, i);
+      poke64(ci + out * 8, i);
+      pokef64(vals + out * 8, 1.0);
+      out := out + 1;
+      pokef64(b + i * 8, peekf64(g + i * 8));
+    }
+    i := i + 1;
+  }
+  return out;
+}

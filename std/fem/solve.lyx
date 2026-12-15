@@ -1,0 +1,222 @@
+// std.fem.solve: Poisson-Problem -div(kappa grad u) = f mit Dirichlet- und
+// Neumann-Rand, Auswertung an Punkten und Fehlernormen gegen bekannte Loesungen.
+//
+// Rand-Aufteilung je Kante: eine Randkante ist Dirichlet, wenn BEIDE Endknoten
+// Dirichlet sind; sonst ist sie Neumann mit dem Fluss g = du/dn (nach aussen).
+// Ein Eckknoten mit Dirichlet-Wert allein macht die angrenzende Kante nicht
+// Dirichlet: die Kante traegt trotzdem Fluss.
+
+unit std.fem.solve;
+
+import std.alloc;
+import std.math;
+import std.sparsemat;
+import std.fem.mesh;
+import std.fem.element;
+import std.fem.assemble;
+
+fn _femAllDir(x: f64, y: f64, c: int64): bool { return true; }
+fn _femZeroFlux(x: f64, y: f64, c: int64): f64 { return 0.0; }
+
+// Loest das Problem. isDir(x, y, ctx) klassifiziert Randknoten, g(x, y, ctx) ist der
+// Dirichlet-Wert, flux(x, y, ctx) der Neumann-Fluss. out bekommt die Knotenwerte
+// (nNodes Werte). Rueckgabe false, wenn der Loeser nicht konvergiert.
+pub fn FemSolvePoissonBc(m: int64, kappa: f64, f: fn(f64, f64, int64): f64,
+                         g: fn(f64, f64, int64): f64, isDir: fn(f64, f64, int64): bool,
+                         flux: fn(f64, f64, int64): f64, ctx: int64,
+                         out: int64, stats: int64): bool {
+  if (MeshCheck(m) != 0) { panic("FemSolvePoissonBc: Gitter ungueltig"); }
+  var nn: int64 := MeshNodeCount(m);
+  var ne: int64 := MeshElemCount(m);
+  var isFixed: int64 := alloc(nn * 8);
+  var gv: int64 := alloc(nn * 8);
+  var edges: int64 := alloc(3 * ne * 16);
+  var neu: int64 := alloc(3 * ne * 16);
+  var ri: int64 := alloc(9 * ne * 8);
+  var ci: int64 := alloc(9 * ne * 8);
+  var vals: int64 := alloc(9 * ne * 8);
+  var b: int64 := alloc(nn * 8);
+  if (isFixed == 0 || gv == 0 || edges == 0 || neu == 0 || ri == 0 || ci == 0 || vals == 0 || b == 0) {
+    panic("FemSolvePoissonBc: Speicher");
+  }
+  var i: int64 := 0;
+  while (i < nn) {
+    poke64(isFixed + i * 8, 0);
+    pokef64(gv + i * 8, 0.0);
+    i := i + 1;
+  }
+  var nb: int64 := MeshBoundaryEdges(m, edges, 3 * ne);
+  if (nb < 0) { panic("FemSolvePoissonBc: Randkanten ueberlaufen"); }
+  // Randknoten klassifizieren
+  var k: int64 := 0;
+  while (k < nb) {
+    var a: int64 := peek64(edges + (k * 2) * 8);
+    var c: int64 := peek64(edges + (k * 2 + 1) * 8);
+    poke64(isFixed + a * 8, 0 - 1);
+    poke64(isFixed + c * 8, 0 - 1);
+    k := k + 1;
+  }
+  i := 0;
+  while (i < nn) {
+    if (peek64(isFixed + i * 8) == 0 - 1) {
+      if (isDir(MeshNodeX(m, i), MeshNodeY(m, i), ctx)) {
+        poke64(isFixed + i * 8, 1);
+        pokef64(gv + i * 8, g(MeshNodeX(m, i), MeshNodeY(m, i), ctx));
+      }
+      else {
+        poke64(isFixed + i * 8, 2);
+      }
+    }
+    i := i + 1;
+  }
+  // Neumann-Kanten: alle Randkanten, die nicht ganz Dirichlet sind
+  var nNeu: int64 := 0;
+  k := 0;
+  while (k < nb) {
+    var a2: int64 := peek64(edges + (k * 2) * 8);
+    var c2: int64 := peek64(edges + (k * 2 + 1) * 8);
+    if (peek64(isFixed + a2 * 8) != 1 || peek64(isFixed + c2 * 8) != 1) {
+      poke64(neu + (nNeu * 2) * 8, a2);
+      poke64(neu + (nNeu * 2 + 1) * 8, c2);
+      nNeu := nNeu + 1;
+    }
+    k := k + 1;
+  }
+  // Freie Knoten als 0 kennzeichnen (isFixed == 2 ist frei und Randknoten)
+  i := 0;
+  while (i < nn) {
+    if (peek64(isFixed + i * 8) == 2) { poke64(isFixed + i * 8, 0); }
+    i := i + 1;
+  }
+  FemAssembleLoad(m, f, ctx, b);
+  FemApplyNeumann(m, neu, nNeu, flux, ctx, b);
+  var nt: int64 := FemAssembleStiffness(m, kappa, ri, ci, vals);
+  var nt2: int64 := FemApplyDirichlet(ri, ci, vals, nt, b, isFixed, gv, nn);
+  var a3: int64 := SpMatNew();
+  var okM: bool := SpMatFromTriplets(ri, ci, vals, nn, nn, nt2, a3);
+  if (okM == false) { panic("FemSolvePoissonBc: Matrixaufbau"); }
+  var xs: int64 := alloc(nn * 8);
+  if (xs == 0) { panic("FemSolvePoissonBc: Speicher"); }
+  i := 0;
+  while (i < nn) { pokef64(xs + i * 8, 0.0); i := i + 1; }
+  var ok: bool := SpSolveCgJacobi(a3, b, xs, 0.000000000001, 20000, stats);
+  SpMatFree(a3);
+  i := 0;
+  while (i < nn) { pokef64(out + i * 8, peekf64(xs + i * 8)); i := i + 1; }
+  free(xs, nn * 8);
+  free(isFixed, nn * 8); free(gv, nn * 8); free(edges, 3 * ne * 16); free(neu, 3 * ne * 16);
+  free(ri, 9 * ne * 8); free(ci, 9 * ne * 8); free(vals, 9 * ne * 8); free(b, nn * 8);
+  return ok;
+}
+
+// Alle Randknoten Dirichlet mit Wert g: der Grundfall.
+pub fn FemSolvePoisson(m: int64, kappa: f64, f: fn(f64, f64, int64): f64,
+                       g: fn(f64, f64, int64): f64, ctx: int64, out: int64, stats: int64): bool {
+  return FemSolvePoissonBc(m, kappa, f, g, _femAllDir, _femZeroFlux, ctx, out, stats);
+}
+
+// Elementweise Auswertung der P1-Interpolierten an einem Punkt. Rueckgabe false
+// ausserhalb des Gebiets (kein Wert ausgegeben).
+pub fn FemEvalAt(m: int64, u: int64, x: f64, y: f64, outVal: int64): bool {
+  var e: int64 := 0;
+  var ne: int64 := MeshElemCount(m);
+  while (e < ne) {
+    var bc: int64 := alloc(48);
+    var det: f64 := FemGradCoef(m, e, bc);
+    var x0: f64 := MeshNodeX(m, MeshElemNode(m, e, 0));
+    var y0: f64 := MeshNodeY(m, MeshElemNode(m, e, 0));
+    // Schwerpunktkoordinaten ueber die Gradienten: lambda_i = (b_i (x - x0) + c_i (y - y0)) / det
+    var l1: f64 := (peekf64(bc + 8) * (x - x0) + peekf64(bc + 32) * (y - y0)) / det;
+    var l2: f64 := (peekf64(bc + 16) * (x - x0) + peekf64(bc + 40) * (y - y0)) / det;
+    var l0: f64 := 1.0 - l1 - l2;
+    free(bc, 48);
+    var eps: f64 := -0.000000001;
+    if (l0 >= eps && l1 >= eps && l2 >= eps) {
+      var v: f64 := l0 * peekf64(u + MeshElemNode(m, e, 0) * 8)
+                  + l1 * peekf64(u + MeshElemNode(m, e, 1) * 8)
+                  + l2 * peekf64(u + MeshElemNode(m, e, 2) * 8);
+      pokef64(outVal, v);
+      return true;
+    }
+    e := e + 1;
+  }
+  return false;
+}
+
+// Integral der P1-Interpolierten ueber das Gebiet: je Element det/2 mal Mittel der Knoten.
+pub fn FemIntegrateField(m: int64, u: int64): f64 {
+  var s: f64 := 0.0;
+  var e: int64 := 0;
+  while (e < MeshElemCount(m)) {
+    var det: f64 := MeshElemArea2(m, e);
+    var sum: f64 := peekf64(u + MeshElemNode(m, e, 0) * 8)
+                  + peekf64(u + MeshElemNode(m, e, 1) * 8)
+                  + peekf64(u + MeshElemNode(m, e, 2) * 8);
+    s := s + det / 2.0 * sum / 3.0;
+    e := e + 1;
+  }
+  return s;
+}
+
+// Fehler in der L2-Norm gegen eine bekannte Loesung, Dreipunktregel je Element.
+pub fn FemErrorL2(m: int64, u: int64, exact: fn(f64, f64, int64): f64, ctx: int64): f64 {
+  var s: f64 := 0.0;
+  var e: int64 := 0;
+  while (e < MeshElemCount(m)) {
+    var det: f64 := MeshElemArea2(m, e);
+    var qi: int64 := 0;
+    while (qi < 3) {
+      var xi: f64 := 0.5;
+      var eta: f64 := 0.5;
+      if (qi == 1) { xi := 0.0; }
+      if (qi == 2) { eta := 0.0; }
+      var n0: f64 := 1.0 - xi - eta;
+      var px: f64 := n0 * MeshNodeX(m, MeshElemNode(m, e, 0)) + xi * MeshNodeX(m, MeshElemNode(m, e, 1)) + eta * MeshNodeX(m, MeshElemNode(m, e, 2));
+      var py: f64 := n0 * MeshNodeY(m, MeshElemNode(m, e, 0)) + xi * MeshNodeY(m, MeshElemNode(m, e, 1)) + eta * MeshNodeY(m, MeshElemNode(m, e, 2));
+      var uh: f64 := n0 * peekf64(u + MeshElemNode(m, e, 0) * 8) + xi * peekf64(u + MeshElemNode(m, e, 1) * 8) + eta * peekf64(u + MeshElemNode(m, e, 2) * 8);
+      var d: f64 := uh - exact(px, py, ctx);
+      s := s + d * d * det / 6.0;
+      qi := qi + 1;
+    }
+    e := e + 1;
+  }
+  return SqrtF64(s);
+}
+
+// Fehler in der H1-Halbnorm: Gradient der P1-Interpolierten gegen den exakten Gradienten
+// (dx, dy), Dreipunktregel je Element.
+pub fn FemErrorH1(m: int64, u: int64, dx: fn(f64, f64, int64): f64, dy: fn(f64, f64, int64): f64,
+                  ctx: int64): f64 {
+  var s: f64 := 0.0;
+  var e: int64 := 0;
+  while (e < MeshElemCount(m)) {
+    var bc: int64 := alloc(48);
+    var det: f64 := FemGradCoef(m, e, bc);
+    var gx: f64 := 0.0;
+    var gy: f64 := 0.0;
+    var k: int64 := 0;
+    while (k < 3) {
+      var uk: f64 := peekf64(u + MeshElemNode(m, e, k) * 8);
+      gx := gx + uk * peekf64(bc + k * 8) / det;
+      gy := gy + uk * peekf64(bc + 24 + k * 8) / det;
+      k := k + 1;
+    }
+    free(bc, 48);
+    var qi: int64 := 0;
+    while (qi < 3) {
+      var xi: f64 := 0.5;
+      var eta: f64 := 0.5;
+      if (qi == 1) { xi := 0.0; }
+      if (qi == 2) { eta := 0.0; }
+      var n0: f64 := 1.0 - xi - eta;
+      var px: f64 := n0 * MeshNodeX(m, MeshElemNode(m, e, 0)) + xi * MeshNodeX(m, MeshElemNode(m, e, 1)) + eta * MeshNodeX(m, MeshElemNode(m, e, 2));
+      var py: f64 := n0 * MeshNodeY(m, MeshElemNode(m, e, 0)) + xi * MeshNodeY(m, MeshElemNode(m, e, 1)) + eta * MeshNodeY(m, MeshElemNode(m, e, 2));
+      var ex: f64 := gx - dx(px, py, ctx);
+      var ey: f64 := gy - dy(px, py, ctx);
+      s := s + (ex * ex + ey * ey) * det / 6.0;
+      qi := qi + 1;
+    }
+    e := e + 1;
+  }
+  return SqrtF64(s);
+}
