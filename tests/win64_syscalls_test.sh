@@ -74,6 +74,8 @@ for p in pos:
     nr = None
     if p >= 10 and d[p-10] == 0x48 and d[p-9] == 0xB8 and d[p-4:p] == b'\x00\x00\x00\x00':
         nr = int.from_bytes(d[p-8:p-4], 'little')     # movabs rax, imm64 (obere vier Byte 0)
+    elif p >= 7 and d[p-7] == 0x48 and d[p-6] == 0xC7 and d[p-5] == 0xC0:
+        nr = int.from_bytes(d[p-4:p], 'little')       # mov rax, imm32 (#3204: cg_genArrayNewEx)
     elif p >= 5 and d[p-5] == 0xB8:
         nr = int.from_bytes(d[p-4:p], 'little')       # mov eax, imm32
     else:
@@ -123,7 +125,20 @@ fn main(): int64 {
   return 0;
 }'
 
-for fall in "alloc:$P_ALLOC" "direkt:$P_DIREKT" "array:$P_ARRAY"; do
+# #3204: `new T[n]` laedt die mmap-Nummer als `mov rax, imm32` (48 C7 C0), eine
+# dritte Form neben movabs und mov eax. Unter wine laeuft der Syscall trotzdem
+# durch (wine sitzt auf dem Linux-Kern) -- NUR die Bytes verraten ihn.
+P_NEU='import std.io;
+fn main(): int64 {
+  var n: int64 := 6;
+  var a: int64[] := new int64[4];
+  var b: int64[] := new int64[n];
+  a[1] := 5; b[5] := 7;
+  PrintLn("neu=" + IntToStr(a[1] + b[5]));
+  return 0;
+}'
+
+for fall in "alloc:$P_ALLOC" "direkt:$P_DIREKT" "array:$P_ARRAY" "neu:$P_NEU"; do
   name="${fall%%:*}"; src="${fall#*:}"
   if ! baue "$name" "$src"; then
     no "$name uebersetzt" "$(grep -iE 'error' "$TMP/$name.log" | head -1)"
@@ -156,12 +171,28 @@ for fall in "alloc:$P_ALLOC" "direkt:$P_DIREKT" "array:$P_ARRAY"; do
   done
 done
 
+# #3194: Ein LEERES Programm darf kein einziges `0F 05` enthalten -- auch nicht
+# als "Bytepaar ohne Nummernladung". Der Zaehler oben (und wxb_pruefeSyscalls)
+# wertet nur vollstaendige Folgen als Syscall; ein Syscall, dessen Nummer nicht
+# unmittelbar davor geladen wird, faellt durch das Raster und gilt als Datum.
+# Genau so blieben beide Syscalls von __lyx_stack_fail roh im PE (das Linux-Muster
+# `mov rax,1; mov rdi,2; lea; mov rdx,24; syscall` ladet die Nummer zuerst), und
+# wine fuehrt sie auf dem Linux-Kern trotzdem aus -- nur die Bytes verraten es.
+printf 'fn main(): int64 { return 0; }\n' > "$TMP/leer.lyx"
+if "$LYXC" --std-path="$ROOT" "$TMP/leer.lyx" --target=win64 --format=pe -o "$TMP/leer.exe" >"$TMP/leer.log" 2>&1; then
+  paare=$(python3 -c "
+import sys
+d=open(sys.argv[1],'rb').read()
+print(sum(1 for i in range(len(d)-1) if d[i]==0x0F and d[i+1]==0x05))" "$TMP/leer.exe")
+  if [ "$paare" = 0 ]; then ok "leeres Programm: kein 0F 05 im PE (#3194)"; else no "leeres Programm: $paare Bytepaare 0F 05 im PE"; fi
+else no "leeres Programm uebersetzt" "$(grep -m1 -i error "$TMP/leer.log")"; fi
+
 # ---------------------------------------------------------------- Wine
 # Die Bytes koennen sauber sein und das Ergebnis trotzdem falsch — der Helfer
 # muss auch das Richtige tun. 300 Zyklen zu 1 MB laufen nur durch, wenn der
 # Speicher wirklich zurueckgegeben wird.
 if command -v wine >/dev/null 2>&1; then
-  for fall in "alloc:alloc-frei-durch" "direkt:mmap-munmap-durch" "array:a199=597"; do
+  for fall in "alloc:alloc-frei-durch" "direkt:mmap-munmap-durch" "array:a199=597" "neu:neu=12"; do
     name="${fall%%:*}"; erwartet="${fall#*:}"
     [ -f "$TMP/$name.exe" ] || continue
     aus=$(cd "$TMP" && WINEDEBUG=-all timeout 300 wine "$name.exe" 2>"$TMP/$name.err" | tail -1)

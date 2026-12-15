@@ -778,10 +778,11 @@ Dann \`bin\` in \`PATH\` aufnehmen. Beim Aufruf gehoeren ZWEI Angaben dazu:
     lyxc.exe --std-path="C:\Program Files\lyx\include\lyx\units" ^
              --target=win64 --format=pe prog.lyx -o prog.exe
 
-\`--target=win64 --format=pe\` ist nicht optional: auch die Windows-Binary
-erzeugt ohne diese Angabe ein **Linux-ELF**, nicht eine .exe. Das Ziel haengt
-am Schalter, nicht daran, auf welchem System der Compiler laeuft (gemessen:
-ohne Schalter beginnt das Erzeugnis mit 7f 45 4c 46 statt mit MZ). Fuer einen
+\`--target=win64 --format=pe\` ist seit 1.3.4I nicht mehr noetig: ohne --target gilt das
+System, fuer das lyxc gebaut ist (#3197), die Windows-Binary schreibt also ein
+Windows-Programm (a.exe ohne -o). Bis 1.3.4H erzeugte auch sie ohne diese Angabe
+ein **Linux-ELF** (gemessen: das Erzeugnis begann mit 7f 45 4c 46 statt mit MZ).
+Wer ausdruecklich ein anderes Ziel will, nennt es mit --target. Fuer einen
 Installer lohnt daher eine Wrapper-Datei \`lyxc.cmd\`, die beides vorbelegt.
 
 Alle Pfade im Baum sind relativ; fuer Inno Setup, WiX oder MSI reicht es, das

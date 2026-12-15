@@ -12,11 +12,11 @@
 #   PORTABEL.txt            wie man das Archiv benutzt, ohne etwas zu
 #                           installieren (CRLF, damit Notepad es lesbar zeigt)
 #
-# Warum ein eigener Starter: ohne --target=win64 --format=pe erzeugt auch die
-# Windows-Binary ein Linux-ELF (INSTALL.md, Abschnitt "Installation unter
-# Windows"). Ein portables Archiv ohne Vorbelegung dieser zwei Schalter waere
-# genau der stille Default, den CLAUDE.md verbietet: der Nutzer bekaeme
-# wortlos eine Datei, die unter Windows nicht startet.
+# Warum ein eigener Starter: er legt --std-path auf den entpackten Baum und
+# nennt Ziel und Format ausdruecklich. Bis 1.3.4H war das zwingend -- ohne
+# --target=win64 --format=pe erzeugte auch die Windows-Binary ein Linux-ELF; seit
+# #3197 gilt ohne --target das Host-System. Die Vorbelegung bleibt, damit der
+# Starter auch mit einem aelteren lyxc.exe im Baum dasselbe tut.
 #
 # Der Pfad im Starter ist RELATIV zum Ordner des Starters (%~dp0). Ein
 # portables Archiv darf keinen festen Platz im Dateisystem voraussetzen.
@@ -131,8 +131,8 @@ ein_ziel() {
 rem lyxc $VERSION — portabler Starter ($name).
 rem
 rem Setzt --std-path auf den Unit-Baum NEBEN dieser Datei und belegt
-rem --target/--format vor. Ohne diese zwei Schalter erzeugt lyxc auch unter
-rem Windows ein Linux-ELF statt einer .exe.
+rem --target/--format vor. (Bis 1.3.4H erzeugte lyxc ohne diese Schalter auch
+rem unter Windows ein Linux-ELF statt einer .exe; seit #3197 gilt das Host-System.)
 rem
 rem   lyxc.cmd prog.lyx -o prog.exe
 rem
@@ -188,9 +188,10 @@ lyxc.cmd belegt drei Dinge vor:
     --target=$target
     --format=$format
 
---target und --format sind NICHT optional: ohne sie erzeugt auch
-bin\\$binname ein Linux-ELF und keine .exe. Das haengt am Schalter, nicht am
-System, auf dem der Compiler laeuft.
+--target und --format sind mit diesem Compiler nicht mehr zwingend (ohne
+--target gilt das System, fuer das er gebaut ist; #3197). Bis 1.3.4H erzeugte
+auch bin\\$binname ohne sie ein Linux-ELF und keine .exe -- der Starter belegt
+sie weiter vor, damit er mit jedem Compilerstand dasselbe tut.
 
 3) Aufruf von ueberall (optional, nicht dauerhaft)
 ---------------------------------------------------------------------------

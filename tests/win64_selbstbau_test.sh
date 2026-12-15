@@ -62,10 +62,14 @@ if ! command -v wine >/dev/null 2>&1; then
 fi
 
 # 2) lyxc.exe uebersetzen lassen — der Auftrag, an dem es vor #2264 fiel
+# #3197: AUSDRUECKLICH --target=linux. Ohne Angabe baut lyxc.exe seit 1.3.4I ein
+# Windows-Programm (Standardziel = das System, fuer das lyxc gebaut ist); dieser
+# Test fuehrt das Erzeugnis aber nativ unter Linux aus und vergleicht es
+# bytegleich mit dem Linux-Compiler.
 cp "$TMP/lyxc.exe" "$ROOT/lyxc_selbstbau_test.exe"
 trap 'rm -rf "$TMP"; rm -f "$ROOT/lyxc_selbstbau_test.exe"' EXIT
 ( cd "$ROOT" && WINEDEBUG=-all timeout 900 wine lyxc_selbstbau_test.exe \
-    --std-path=. "$TMP/hallo.lyx" -o "$TMP/hallo_win" ) >"$TMP/wine.log" 2>&1
+    --std-path=. --target=linux "$TMP/hallo.lyx" -o "$TMP/hallo_win" ) >"$TMP/wine.log" 2>&1
 if [ ! -s "$TMP/hallo_win" ]; then
   nok "lyxc.exe schreibt kein Erzeugnis: $(grep -m1 -iE 'exception|page fault|error' "$TMP/wine.log")"
 else
@@ -83,6 +87,29 @@ else
     else nok "Erzeugnisse unterscheiden sich ($a != $b)"; fi
   else
     nok "Linux-Gegenprobe uebersetzt nicht"
+  fi
+fi
+
+# 4) #3197: Ohne --target und ohne -o entsteht ein Windows-Programm namens a.exe.
+#    Vorher: ein ELF unter dem Namen a.out, Exit 0, keine Meldung -- Windows
+#    lehnte die Datei beim Start ab. Beide Seiten messen: --target=linux muss
+#    weiter ein ELF liefern.
+if [ -f "$ROOT/lyxc_selbstbau_test.exe" ] && command -v wine >/dev/null 2>&1; then
+  mkdir -p "$TMP/std"
+  cp "$TMP/hallo.lyx" "$TMP/std/h.lyx"
+  ( cd "$TMP/std" && WINEDEBUG=-all timeout 900 wine "$ROOT/lyxc_selbstbau_test.exe" \
+      --std-path="$ROOT" h.lyx ) >"$TMP/std.log" 2>&1
+  if [ -s "$TMP/std/a.exe" ] && [ "$(head -c 2 "$TMP/std/a.exe")" = "MZ" ] && [ ! -e "$TMP/std/a.out" ]; then
+    ok "ohne --target: PE-Datei a.exe (#3197)"
+  else
+    nok "ohne --target: $(ls "$TMP/std" | tr '\n' ' ') / $(head -c 4 "$TMP/std/a.out" 2>/dev/null | od -An -c | tr -d ' ')"
+  fi
+  ( cd "$TMP/std" && WINEDEBUG=-all timeout 900 wine "$ROOT/lyxc_selbstbau_test.exe" \
+      --std-path="$ROOT" --target=linux h.lyx -o l.out ) >"$TMP/std2.log" 2>&1
+  if [ "$(head -c 4 "$TMP/std/l.out" | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]; then
+    ok "--target=linux liefert weiter ein ELF"
+  else
+    nok "--target=linux lieferte kein ELF"
   fi
 fi
 

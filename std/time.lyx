@@ -9,6 +9,102 @@ unit std.time;
 
 import std.alloc;
 
+// ============================================================================
+// #2606: Win32-Schicht. Auf win64 sind clock_gettime, nanosleep, gettimeofday
+// rohe Linux-Syscalls (Bau abgewiesen, #2519). Alle Aufrufe laufen ueber die
+// time_*-Huellen: dort der bisherige Builtin, unter win64 die Win32-Fassung.
+// Der nicht genommene Zweig faellt vor sema weg (`@if`).
+//   REALTIME  -> GetSystemTimeAsFileTime (100 ns seit 1601 -> Unix)
+//   MONOTONIC -> QueryPerformanceCounter / -Frequency (Bezug: Systemstart)
+//   Sleep     -> SleepEx (der Name `Sleep` ist hier schon die Lyx-Funktion)
+// timerfd gibt es unter Windows nicht: die vier Aufrufe melden -38 (ENOSYS)
+// bzw. 0, statt einen Wert zu erfinden.
+// ============================================================================
+@if (TARGET_WINDOWS == 1) {
+  extern fn GetSystemTimeAsFileTime(ft: int64): int64 link "kernel32.dll";
+  extern fn QueryPerformanceCounter(p: int64): int64 link "kernel32.dll";
+  extern fn QueryPerformanceFrequency(p: int64): int64 link "kernel32.dll";
+  extern fn SleepEx(ms: int64, alertable: int64): int64 link "kernel32.dll";
+
+  // timespec {sec, nsec} nach ts. clockId 1 (MONOTONIC), 4 (RAW), 7 (BOOTTIME),
+  // 6 (COARSE) -> Zaehler; alles andere -> Echtzeituhr.
+  fn time_win_clock(clockId: int64, ts: int64): int64 {
+    var tmp: int64 := alloc(16);
+    if (clockId == 1 || clockId == 4 || clockId == 7 || clockId == 6) {
+      QueryPerformanceFrequency(tmp);
+      QueryPerformanceCounter(tmp + 8);
+      var f: int64 := peek64(tmp);
+      var c: int64 := peek64(tmp + 8);
+      free(tmp, 16);
+      if (f <= 0) { return 0 - 1; }
+      // c * 1e9 liefe bei 10 MHz nach ~29 Tagen ueber: Sekunden und Rest getrennt.
+      poke64(ts, c / f);
+      poke64(ts + 8, ((c % f) * 1000000000) / f);
+      return 0;
+    }
+    GetSystemTimeAsFileTime(tmp);
+    var t: int64 := peek64(tmp) - 116444736000000000;
+    free(tmp, 16);
+    poke64(ts, t / 10000000);
+    poke64(ts + 8, (t % 10000000) * 100);
+    return 0;
+  }
+}
+
+fn time_clock_gettime(clockId: int64, ts: int64): int64 {
+  @if (TARGET_WINDOWS == 1) {
+    return time_win_clock(clockId, ts);
+  } @else {
+    return sys_clock_gettime(clockId, ts);
+  }
+}
+
+// Schlaf um die Dauer in timespec `ts` (relativ). Windows rundet auf
+// Millisekunden AUF, damit "mindestens" gilt.
+fn time_nanosleep(ts: int64): int64 {
+  @if (TARGET_WINDOWS == 1) {
+    var ns: int64 := peek64(ts) * 1000000000 + peek64(ts + 8);
+    var ms: int64 := (ns + 999999) / 1000000;
+    if (ms > 4294967294) { ms := 4294967294; }
+    if (ms < 0) { ms := 0; }
+    SleepEx(ms, 0);
+    return 0;
+  } @else {
+    return sys_nanosleep(ts, 0);
+  }
+}
+
+// Absoluter Schlaf bis `ts` auf der Uhr clockId.
+fn time_sleep_until(clockId: int64, ts: int64): int64 {
+  @if (TARGET_WINDOWS == 1) {
+    var now: int64 := alloc(16);
+    time_win_clock(clockId, now);
+    var d: int64 := (peek64(ts) - peek64(now)) * 1000000000 + (peek64(ts + 8) - peek64(now + 8));
+    free(now, 16);
+    if (d <= 0) { return 0; }
+    var ms: int64 := (d + 999999) / 1000000;
+    if (ms > 4294967294) { ms := 4294967294; }
+    SleepEx(ms, 0);
+    return 0;
+  } @else {
+    return sys_clock_nanosleep(clockId, TIMER_ABSTIME, ts, 0);
+  }
+}
+
+// timeval {sec, usec} nach tv; 0 bei Erfolg.
+fn time_gettimeofday(tv: int64): int64 {
+  @if (TARGET_WINDOWS == 1) {
+    var ts: int64 := alloc(16);
+    time_win_clock(0, ts);
+    poke64(tv, peek64(ts));
+    poke64(tv + 8, peek64(ts + 8) / 1000);
+    free(ts, 16);
+    return 0;
+  } @else {
+    return sys_gettimeofday(tv, 0);
+  }
+}
+
 pub type date      = int64; // days since epoch
 pub type time      = int64; // seconds since midnight
 pub type datetime  = int64; // Unix seconds
@@ -237,7 +333,7 @@ con TIME_CLOCK_REALTIME: int64 := 0;
 
 // timespec: { tv_sec: int64, tv_nsec: int64 } — 16 Byte.
 fn _timeNowSpec(buf: int64): int64 {
-  return sys_clock_gettime(TIME_CLOCK_REALTIME, buf);
+  return time_clock_gettime(TIME_CLOCK_REALTIME, buf);
 }
 
 pub fn Now(): datetime {
@@ -662,7 +758,7 @@ pub fn Sleep(ms: int64): int64 {
   if (ts == 0) { return -1; }
   poke64(ts,     ms / 1000);           // tv_sec
   poke64(ts + 8, (ms % 1000) * NS_PER_MS); // tv_nsec
-  var r: int64 := sys_nanosleep(ts, 0);
+  var r: int64 := time_nanosleep(ts);
   free(ts, TIMESPEC_SIZE);
   return r;
 }
@@ -673,7 +769,7 @@ pub fn SleepNs(ns: int64): int64 {
   if (ts == 0) { return -1; }
   poke64(ts,     ns / NS_PER_SEC);
   poke64(ts + 8, ns % NS_PER_SEC);
-  var r: int64 := sys_nanosleep(ts, 0);
+  var r: int64 := time_nanosleep(ts);
   free(ts, TIMESPEC_SIZE);
   return r;
 }
@@ -685,7 +781,7 @@ pub fn SleepUntil(clockId: int64, absNs: int64): int64 {
   if (ts == 0) { return -1; }
   poke64(ts,     absNs / NS_PER_SEC);
   poke64(ts + 8, absNs % NS_PER_SEC);
-  var r: int64 := sys_clock_nanosleep(clockId, TIMER_ABSTIME, ts, 0);
+  var r: int64 := time_sleep_until(clockId, ts);
   free(ts, TIMESPEC_SIZE);
   return r;
 }
@@ -699,7 +795,7 @@ pub fn SleepUntil(clockId: int64, absNs: int64): int64 {
 pub fn GetTimeNs(clockId: int64): int64 {
   var ts: int64 := alloc(TIMESPEC_SIZE);
   if (ts == 0) { return 0; }
-  clock_gettime(clockId, ts);
+  time_clock_gettime(clockId, ts);
   var sec:  int64 := peek64(ts);
   var nsec: int64 := peek64(ts + 8);
   free(ts, TIMESPEC_SIZE);
@@ -716,7 +812,7 @@ pub fn GetTimeMs(): int64 {
 pub fn GetTimeOfDay(tvSecOut: int64, tvUsecOut: int64): int64 {
   var tv: int64 := alloc(TIMEVAL_SIZE);
   if (tv == 0) { return -1; }
-  var r: int64 := sys_gettimeofday(tv, 0);
+  var r: int64 := time_gettimeofday(tv);
   if (r == 0) {
     poke64(tvSecOut,  peek64(tv));
     poke64(tvUsecOut, peek64(tv + 8));
@@ -729,7 +825,7 @@ pub fn GetTimeOfDay(tvSecOut: int64, tvUsecOut: int64): int64 {
 pub fn GetUnixMs(): int64 {
   var tv: int64 := alloc(TIMEVAL_SIZE);
   if (tv == 0) { return 0; }
-  sys_gettimeofday(tv, 0);
+  time_gettimeofday(tv);
   var sec:  int64 := peek64(tv);
   var usec: int64 := peek64(tv + 8);
   free(tv, TIMEVAL_SIZE);
@@ -744,7 +840,11 @@ pub fn GetUnixMs(): int64 {
 // clockId: CLOCK_REALTIME oder CLOCK_MONOTONIC.
 // flags: TFD_CLOEXEC | TFD_NONBLOCK (oder 0).
 pub fn TimerFdCreate(clockId: int64, flags: int64): int64 {
-  return sys_timerfd_create(clockId, flags);
+  @if (TARGET_WINDOWS == 1) {
+    return 0 - 38;   // ENOSYS: kein timerfd unter Windows
+  } @else {
+    return sys_timerfd_create(clockId, flags);
+  }
 }
 
 // TimerFdSetTime: stellt den Timer ein.
@@ -759,7 +859,10 @@ pub fn TimerFdSetTime(fd: int64, intervalNs: int64, valueNs: int64): int64 {
   // it_value (Offset 16): erste Ablaufzeit
   poke64(its + 16, valueNs / NS_PER_SEC);
   poke64(its + 24, valueNs % NS_PER_SEC);
-  var r: int64 := sys_timerfd_settime(fd, 0, its, 0);
+  var r: int64 := 0 - 38;   // ENOSYS unter Windows
+  @if (TARGET_WINDOWS != 1) {
+    r := sys_timerfd_settime(fd, 0, its, 0);
+  }
   free(its, ITIMERSPEC_SIZE);
   return r;
 }
@@ -769,7 +872,9 @@ pub fn TimerFdSetTime(fd: int64, intervalNs: int64, valueNs: int64): int64 {
 pub fn TimerFdGetTime(fd: int64): int64 {
   var its: int64 := alloc(ITIMERSPEC_SIZE);
   if (its == 0) { return 0; }
-  sys_timerfd_gettime(fd, its);
+  @if (TARGET_WINDOWS != 1) {
+    sys_timerfd_gettime(fd, its);
+  }
   var sec:  int64 := peek64(its + 16);
   var nsec: int64 := peek64(its + 24);
   free(its, ITIMERSPEC_SIZE);
@@ -781,7 +886,10 @@ pub fn TimerFdGetTime(fd: int64): int64 {
 pub fn TimerFdRead(fd: int64): int64 {
   var buf: int64 := alloc(8);
   if (buf == 0) { return -1; }
-  var n: int64 := sys_read(fd, buf, 8);
+  var n: int64 := 0 - 38;   // ENOSYS unter Windows
+  @if (TARGET_WINDOWS != 1) {
+    n := sys_read(fd, buf, 8);
+  }
   var count: int64 := 0;
   if (n == 8) {
     count := peek64(buf);
