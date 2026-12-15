@@ -7,6 +7,7 @@
 #   MCMC: Auswertung ohne Diagnose -> rc 1; Gate FAIL -> rc 1; PASS -> rc 0
 #   MetaProblemCheck: jeder der vier erreichbaren fehlenden Bausteine -> rc 1
 #   BayesUpdate: alle Hypothesen ausgeschlossen -> rc 1
+#   MCMC-HPD und Thinning ohne Diagnose -> rc 1; Gitter ohne Normierung -> rc 1
 set -uo pipefail
 ulimit -c 0
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -66,6 +67,71 @@ fn main(): int64 {
   McmcMetropolis(LpN, x0, 1, 1.0, 20000, 1000, 3, 0, c);
   McmcDiagnose(c, 100.0, 0.05, 0.95);
   PrintFloat(McmcPosteriorMean(c, 0));
+  return 0;
+}
+LYXSRC
+
+case_run mcmc_hpd_undiagnosed 1 'std.mcmc: McmcHpdInterval' <<LYXSRC
+$MCMC_HDR
+fn main(): int64 {
+  var x0: int64 = alloc(8); pokef64(x0, 0.0);
+  var c: int64 = McmcChainNew(1, 2000);
+  McmcMetropolis(LpN, x0, 1, 1.0, 2000, 100, 3, 0, c);
+  var o: int64 = alloc(16);
+  McmcHpdInterval(c, 0, 0.9, o);
+  PrintFloat(peekf64(o));
+  return 0;
+}
+LYXSRC
+
+case_run mcmc_thin_undiagnosed 1 'nicht bestanden|nicht diagnostiziert' <<LYXSRC
+$MCMC_HDR
+fn main(): int64 {
+  var x0: int64 = alloc(8); pokef64(x0, 0.0);
+  var c: int64 = McmcChainNew(1, 2000);
+  McmcMetropolis(LpN, x0, 1, 1.0, 2000, 100, 3, 0, c);
+  var t: int64 = McmcChainNew(1, 400);
+  McmcThin(c, 5, t);
+  PrintFloat(McmcPosteriorMean(t, 0));
+  return 0;
+}
+LYXSRC
+
+case_run mcmc_slice_pass 0 '^[-0-9.]+$' <<LYXSRC
+$MCMC_HDR
+fn main(): int64 {
+  var x0: int64 = alloc(8); pokef64(x0, 0.0);
+  var c: int64 = McmcChainNew(1, 20000);
+  McmcSliceSampler(LpN, x0, 1, 1.0, 20000, 1000, 3, 0, c);
+  McmcDiagnose(c, 100.0, 0.0, 1.0);
+  PrintFloat(McmcPosteriorMean(c, 0));
+  return 0;
+}
+LYXSRC
+
+case_run bayes_grid_ohne_normierung 1 'BayesGridMean ohne Normierung' <<'LYXSRC'
+unit main;
+import std.bayes;
+fn LpF(x: int64, c: int64): f64 { return 0.0; }
+fn main(): int64 {
+  var g: int64 = BayesGridNew(0.0, 1.0, 100);
+  BayesGridSetPrior(g, LpF, 0);
+  PrintFloat(BayesGridMean(g));
+  return 0;
+}
+LYXSRC
+
+case_run bayes_grid_gleichverteilung 0 '^ok$' <<'LYXSRC'
+unit main;
+import std.bayes;
+import std.math;
+fn LpF(x: int64, c: int64): f64 { return 0.0; }
+fn main(): int64 {
+  var g: int64 = BayesGridNew(0.0, 1.0, 101);
+  BayesGridSetPrior(g, LpF, 0);
+  if (!BayesGridNormalize(g)) { return 1; }
+  if (AbsF64(BayesGridMean(g) - 0.5) > 0.000000001) { return 3; }
+  PrintStr("ok\n");
   return 0;
 }
 LYXSRC
