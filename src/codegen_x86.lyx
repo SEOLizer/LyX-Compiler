@@ -148,6 +148,7 @@ con CGN_FORMAT_EXPR:    int64 := 86; // WP-BC-13: expr:width[:decimals]
 con CGN_NULL_COAL:      int64 := 87; // WP-BC-14: x ?? fallback
 con CGN_SAFE_CAST:      int64 := 88; // WP-BC-14: x as? T optional cast
 con CGN_SAFE_INDEX:     int64 := 140; // #2821: a?[i] — Element oder null
+con CGN_TRY_PROP:       int64 := 141; // #3167: e? — Fehlerweitergabe (ResultInt64)
 con CGN_REGEX_LIT:      int64 := 89; // WP-BC-15: r"pattern" regex literal
 con CGN_DIM_DECL:       int64 := 90; // WP-BC-16: dim declaration (compile-time only)
 con CGN_UTYPE_DECL:     int64 := 91; // WP-BC-16: utype declaration (compile-time only)
@@ -7116,6 +7117,33 @@ pub type Codegen = class {
     } else {
       self.cg_genBlock(self.cg_nc0(catchNi));  // catch body
     }
+  }
+
+  // #3167/Rueckgabe: Struct-Wert in rax in den Rueckgabeplatz des Aufrufers
+  // kopieren und die Funktion verlassen (defers, try-Abbau, Epilog). Von der
+  // Struct-Rueckgabe und vom Fehlerzweig von `e?` gemeinsam genutzt.
+  fn cg_retStructAusRax() {
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC6);    // mov rsi, rax
+    self.cg_loadRax(self.fnRetSlotOff);                      // rax = Ziel
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC7);    // mov rdi, rax
+    self.cg_pushRax();
+    var worte: int64 := (self.fnRetStructBytes + 7) / 8;
+    self.cg_movRaxImm(worte);
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC1);    // mov rcx, rax
+    self.cg_e8(0xF3); self.cg_e8(0x48); self.cg_e8(0xA5);    // rep movsq
+    self.cg_popRax();                                         // rax = Ziel
+    if (self.deferCount > 0) { self.cg_pushRax(); self.cg_emitDefers(); self.cg_popRax(); }
+    if (self.tryDepth > 0) { self.cg_pushRax(); self.cg_emitTryUnwindDownTo(0); self.cg_popRax(); }
+    self.cg_emitEpilogue();
+  }
+
+  // #3167: rel32-Sprung, dessen Ziel an der aktuellen Codeposition liegt.
+  fn cg_patchRel32Hier(pos: int64) {
+    var d: int64 := self.codeLen - (pos + 4);
+    poke8(self.code + pos, d & 255);
+    poke8(self.code + pos + 1, (d >> 8) & 255);
+    poke8(self.code + pos + 2, (d >> 16) & 255);
+    poke8(self.code + pos + 3, (d >> 24) & 255);
   }
 
   // #2835 Stufe B: Nutzlast eines Struct-Wurfs in den Bump-Bereich kopieren.
@@ -16961,6 +16989,26 @@ pub type Codegen = class {
       self.cg_genExpr(self.cg_nc1(ni));          // rax = fallback (only if lhs was null)
       cg_patchRel8(self.code, pSkip, self.codeLen);
 
+    // #3167: `e?` -- e liefert einen Zeiger auf das ResultInt64. Ist success 0,
+    // kehrt die Funktion mit genau diesem Ergebnis zurueck; sonst liefert der
+    // Ausdruck das value-Feld.
+    } else if (k == CGN_TRY_PROP) {
+      var tpCi: int64 := self.cg_findClass("ResultInt64"c, 11);
+      var tpSucc: int64 := self.cg_getFieldOffset(tpCi, "success"c, 7);
+      var tpVal: int64 := self.cg_getFieldOffset(tpCi, "value"c, 5);
+      self.cg_genExpr(self.cg_nc0(ni));                         // rax = Result
+      self.cg_pushRax();
+      self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x88); self.cg_e32(tpSucc);   // mov rcx, [rax+success]
+      self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC9);     // test rcx, rcx
+      self.cg_e8(0x0F); self.cg_e8(0x85);                       // jnz ok (rel32)
+      var tpOk: int64 := self.codeLen;
+      self.cg_e32(0);
+      self.cg_popRax();                                          // Fehler: Result weiterreichen
+      self.cg_retStructAusRax();
+      self.cg_patchRel32Hier(tpOk);
+      self.cg_popRax();                                          // ok: rax = Result
+      self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x80); self.cg_e32(tpVal);   // mov rax, [rax+value]
+
     // WP-BC-14: safe cast x as? T — pass-through in bootstrap (nullable = same repr)
     } else if (k == CGN_SAFE_CAST) {
       self.cg_genExpr(self.cg_nc0(ni));
@@ -26653,18 +26701,7 @@ pub type Codegen = class {
           exit(1);
         }
         self.cg_genExpr(expr);                                   // rax = Quelle
-        self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC6);    // mov rsi, rax
-        self.cg_loadRax(self.fnRetSlotOff);                      // rax = Ziel
-        self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC7);    // mov rdi, rax
-        self.cg_pushRax();
-        var worte: int64 := (self.fnRetStructBytes + 7) / 8;
-        self.cg_movRaxImm(worte);
-        self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC1);    // mov rcx, rax
-        self.cg_e8(0xF3); self.cg_e8(0x48); self.cg_e8(0xA5);    // rep movsq
-        self.cg_popRax();                                         // rax = Ziel
-        if (self.deferCount > 0) { self.cg_pushRax(); self.cg_emitDefers(); self.cg_popRax(); }
-        if (self.tryDepth > 0) { self.cg_pushRax(); self.cg_emitTryUnwindDownTo(0); self.cg_popRax(); }
-        self.cg_emitEpilogue();
+        self.cg_retStructAusRax();
         return;
       }
       // WP-04: tuple return [a, b] → rax=first, rdx=second (SysV ABI)

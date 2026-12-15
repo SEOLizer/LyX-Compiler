@@ -1577,7 +1577,8 @@ PostfixExpr         = PrimaryExpr { PostfixSuffix } ;
 PostfixSuffix       = IndexSuffix
                     | SafeIndexSuffix
                     | FieldSuffix
-                    | SafeFieldSuffix ;
+                    | SafeFieldSuffix
+                    | ErrorPropSuffix ;
 
 (* Ein Aufruf haengt am NAMEN, nicht an einem beliebigen Ausdruck: `f(a, b)`
    und `f<T>(a, b)` sind Primaerausdruecke. Ein Aufruf ueber einen indizierten
@@ -1614,6 +1615,15 @@ SafeIndexSuffix     = "?[" Expr "]" ;
 FieldSuffix         = "." Ident ;
 
 SafeFieldSuffix     = "?." Ident ;
+
+(* `e?` (#3167): ist der Wert ein Fehler, kehrt die umgebende Funktion mit
+   genau diesem Ergebnis zurueck, sonst liefert der Ausdruck den value-Teil.
+   Nur auf einem ResultInt64 in einer Funktion, die ResultInt64 zurueckgibt;
+   alles andere wird laut abgewiesen. Der Suffix folgt einem vollstaendigen
+   Ausdruck. `??`, `?.`, `?[` und `as?` sind eigene Token; ein `?` nach einem
+   Typ (Nullable-Suffix) oder als Pipe-Platzhalter steht nie hinter einem
+   Ausdruck und erreicht diese Regel nicht. *)
+ErrorPropSuffix     = "?" ;
 
 PrimaryExpr         = Literal
                     | SelfExpr
