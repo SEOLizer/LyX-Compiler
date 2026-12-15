@@ -10,6 +10,7 @@ set -uo pipefail
 ulimit -c 0
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-./lyxc}"
+_g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 FAILS=0; CHECKS=0
 
