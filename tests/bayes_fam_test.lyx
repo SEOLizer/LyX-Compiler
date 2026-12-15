@@ -82,11 +82,11 @@ fn LpFlat(x: int64, c: int64): f64 {
   return 0.0;
 }
 
-// Gitterfehler gegen die exakte Beta(1,3)-Posterior (Prior flach, 2 Nullen aus
-// 2 Versuchen): Dichte 3 (1-x)^2, Mittel 1/4. Die Dichte ist an x = 0 nicht null,
-// darum fehlt der Fehler der Trapezregel nicht; er faellt wie h^2 (gemessen).
-// Die Summe aus Mittelfehler und groesster Dichteabweichung ueber alle Punkte.
-fn GridErrB13(n: int64): f64 {
+// Gitterfehler gegen die konjugierte Posterior Beta(a,b) aus BayesBetaBinomUpdate:
+// Mittel ueber BayesBetaMean, Dichte ueber die Log-Gamma-Funktion. Die Summe aus
+// Mittelfehler und groesster Dichteabweichung ueber alle Punkte. Das Gitter ist
+// ein eigener Weg (Trapezsumme), die Referenz kommt vom konjugierten Update.
+fn GridErrConj(n: int64, a: f64, b: f64): f64 {
   var g: int64 = BayesGridNew(0.0, 1.0, n);
   var obs: int64 = alloc(2 * 8);
   poke64(obs, 0);
@@ -94,16 +94,19 @@ fn GridErrB13(n: int64): f64 {
   BayesGridSetPrior(g, LpFlat, 0);
   BayesGridUpdate(g, LlBern, obs, 2, 0);
   BayesGridNormalize(g);
-  var meanErr: f64 = AbsF64(BayesGridMean(g) - 0.25);
+  var meanErr: f64 = AbsF64(BayesGridMean(g) - BayesBetaMean(a, b));
   var dens: int64 = peek64(g + 48);
   var xs: int64 = peek64(g + 24);
+  var lb: f64 = ProbLogGamma(a) + ProbLogGamma(b) - ProbLogGamma(a + b);
   var maxErr: f64 = 0.0;
   var i: int64 := 0;
   while (i < n) {
     var x: f64 = peekf64(xs + i * 8);
-    var ex: f64 = 1.0 - x;
-    var e: f64 = AbsF64(peekf64(dens + i * 8) - 3.0 * ex * ex);
-    if (e > maxErr) { maxErr := e; }
+    var refD: f64 = MxExp((a - 1.0) * MxLog(x) + (b - 1.0) * MxLog(1.0 - x) - lb);
+    if (x > 0.0 && x < 1.0) {
+      var e: f64 = AbsF64(peekf64(dens + i * 8) - refD);
+      if (e > maxErr) { maxErr := e; }
+    }
     i := i + 1;
   }
   BayesGridFree(g);
@@ -187,6 +190,16 @@ fn main(): int64 {
   CheckF("gammaexp: Praediktive integriert sich zu 1", mass, 1.0, 0.0001);
   CheckF("gammaexp: Praediktive Erwartung b/(a-1) = 4/3", mom, 4.0 / 3.0, 0.0001);
 
+  // ── Beta-Kennzahlen und Normal-Intervall (Handrechnung) ──────────────────
+  CheckF("beta mode: Beta(3,5) = (3-1)/(3+5-2) = 1/3", BayesBetaMode(3.0, 5.0), 1.0 / 3.0, 0.0000000000001);
+  CheckF("beta mode: ohne inneren Modus (a = 1) -1", BayesBetaMode(1.0, 3.0), 0.0 - 1.0, 0.0);
+  CheckF("beta var: Beta(2,8) = 16/(100*11) = 0,0145454545", BayesBetaVar(2.0, 8.0), 16.0 / 1100.0, 0.0000000000001);
+  // Normal(1, 4): 95-Prozent-Intervall 1 +- z 2, z(0,975) = 1,959963985 (Tabelle)
+  CheckB("normal credible gelingt", BayesNormalCredible(1.0, 4.0, 0.95, out, out + 8));
+  CheckF("normal credible: untere Grenze 1 - 2z", peekf64(out), 1.0 - 2.0 * 1.959963985, 0.000001);
+  CheckF("normal credible: obere Grenze 1 + 2z", peekf64(out + 8), 1.0 + 2.0 * 1.959963985, 0.000001);
+  CheckB("normal credible: Varianz 0 abgewiesen", !BayesNormalCredible(1.0, 0.0, 0.95, out, out + 8));
+
   // ── Normal-Inverse-Gamma ─────────────────────────────────────────────────
   var data: int64 = alloc(4 * 8);
   pokef64(data, 1.0); pokef64(data + 8, 2.0); pokef64(data + 16, 3.0); pokef64(data + 24, 4.0);
@@ -208,16 +221,24 @@ fn main(): int64 {
   CheckB("nig: Varianz-Intervall gelingt", BayesNigCredibleVar(post, 0.95, out, out + 8));
   CheckF("nig: InvGamma-CDF an untere Grenze = 0,025", 1.0 - ProbGammaP(3.0, 6.0 / peekf64(out)), 0.025, 0.000001);
   CheckF("nig: InvGamma-CDF an obere Grenze = 0,975", 1.0 - ProbGammaP(3.0, 6.0 / peekf64(out + 8)), 0.975, 0.000001);
-  // Praediktive: Dichte integriert sich zu 1 (Mitte +- 40 Skalen)
-  var sPred: f64 = SqrtF64(6.0 * 6.0 / (3.0 * 5.0)) ;
+  // Praediktive (Student-t, 6 FG, Skala s = sqrt(beta (kappa+1) / (alpha kappa)) = sqrt(2,4)):
+  // Mittel 2, Varianz s^2 * 6/4 = 3,6. Numerisch ueber +- 80 s, Schritt 0,002 s.
+  var sPred: f64 = SqrtF64(2.4);
   var sumN: f64 = 0.0;
+  var meanN: f64 = 0.0;
+  var varN: f64 = 0.0;
   j := 0 - 40000;
   while (j <= 40000) {
-    var xn: f64 = 2.0 + (j as f64) * 0.001 * sPred * 2.0;
-    sumN := sumN + BayesNigPredictiveDensity(post, xn) * 0.001 * sPred * 2.0;
+    var xn: f64 = 2.0 + (j as f64) * 0.002 * sPred;
+    var wn: f64 = BayesNigPredictiveDensity(post, xn) * 0.002 * sPred;
+    sumN := sumN + wn;
+    meanN := meanN + wn * xn;
+    varN := varN + wn * (xn - 2.0) * (xn - 2.0);
     j := j + 1;
   }
   CheckF("nig: Praediktive integriert sich zu 1", sumN, 1.0, 0.0001);
+  CheckF("nig: Praediktive Mittel = mu_n = 2", meanN, 2.0, 0.0001);
+  CheckF("nig: Praediktive Varianz = 2,4 * 6/4 = 3,6", varN, 3.6, 0.001);
   CheckB("nig: kappa0 = 0 abgewiesen", !BayesNigUpdate(0.0, 0.0, 1.0, 1.0, data, 4, post));
 
   // ── Dirichlet ─────────────────────────────────────────────────────────────
@@ -266,11 +287,17 @@ fn main(): int64 {
   CheckB("quantil: unbekannte Familie abgewiesen", !BayesPriorFromQuantiles(0.1, 0.5, 0.9, 7, out, out + 8));
 
   // ── Gitter-Posterior ──────────────────────────────────────────────────────
-  // Gegen konjugiert: flacher Prior, 2 Nullen aus 2 -> Beta(1,3)
-  var e1: f64 = GridErrB13(100);
-  var e2: f64 = GridErrB13(1000);
-  var e3: f64 = GridErrB13(10000);
+  // Gegen konjugiert: flacher Prior, 2 Nullen aus 2 -> Beta(1,3) aus dem Update
+  var pBa: int64 = alloc(16);
+  BayesBetaBinomUpdate(1.0, 1.0, 0, 2, pBa, pBa + 8);
+  var pa: f64 = peekf64(pBa);
+  var pb: f64 = peekf64(pBa + 8);
+  var e1: f64 = GridErrConj(100, pa, pb);
+  var e2: f64 = GridErrConj(1000, pa, pb);
+  var e3: f64 = GridErrConj(10000, pa, pb);
   CheckB("gitter: Fehler fallt mit der Punktzahl", e3 < e2 && e2 < e1);
+  CheckF("gitter: Beta(1,3) aus dem Update (a)", pa, 1.0, 0.0);
+  CheckF("gitter: Beta(1,3) aus dem Update (b)", pb, 3.0, 0.0);
   // Trapezregel: Fehler ~ h^2, also Verhaeltnis 1000 zu 100 nahe 1/100
   CheckB("gitter: Ordnung zwei (E(1000)/E(100) in (0,003; 0,05))", e2 / e1 > 0.003 && e2 / e1 < 0.05);
   CheckB("gitter: Ordnung zwei (E(10000)/E(1000) in (0,003; 0,05))", e3 / e2 > 0.003 && e3 / e2 < 0.05);
@@ -327,7 +354,7 @@ fn main(): int64 {
   // ── Reihenfolge: einzeln eingespeist = Block, bitgleich (Beta-Binomial) ───
   // Einzelne Beobachtungen werden als Update mit n = 1 auf den vorigen Posterior
   // angewandt. Ganzzahlige Summen sind exakt, also muss die Folge in jeder
-  // Reihenfolge dieselben Bits liefern wie der Block (7 Erfolge aus 10).
+  // Reihenfolge dieselben Bits liefern wie der Block (4 Erfolge aus 8, Prior Beta(2,3)).
   var seqOrdA: int64 = alloc(8 * 8);
   var seqOrdB: int64 = alloc(8 * 8);
   var ordi: int64 := 0;
@@ -335,7 +362,7 @@ fn main(): int64 {
     if (ordi < 4) { poke64(seqOrdA + ordi * 8, 1); } else { poke64(seqOrdA + ordi * 8, 0); }
     ordi := ordi + 1;
   }
-  // Umgekehrte Reihenfolge derselben acht Beobachtungen (vier Einsen, vier Nullen)
+  // Alternierende Reihenfolge derselben acht Beobachtungen (vier Einsen, vier Nullen)
   ordi := 0;
   while (ordi < 8) {
     if (ordi % 2 == 0) { poke64(seqOrdB + ordi * 8, 1); } else { poke64(seqOrdB + ordi * 8, 0); }
@@ -369,10 +396,10 @@ fn main(): int64 {
   CheckB("reihenfolge: andere Ordnung bitgleich (b)", cb == peekf64(blk + 8));
 
   // ── Glaubwuerdige Intervalle: Ueberdeckung, beide Seiten ──────────────────
-  // Clopper-Pearson-artiges Beta(1+k, 1+n-k)-Intervall ist konservativ: die
-  // Ueberdeckung liegt bei mindestens 0,95. Band [0,93; 0,99] fuer 400 Datensaetze.
-  // Gegenseite: Daten aus p = 0,6 mit dem Intervall, das 0,3 enthalten koennte:
-  // bei n = 200 liegt 0,3 nie drin (<= 2 Prozent).
+  // Beta(1+k, 1+n-k)-Intervall mit flachem Prior zum Niveau 0,95. Erwartet
+  // Ueberdeckung nahe 0,95 (gemessen 376 von 400 = 0,94). Band [0,93; 0,99] fuer 400 Datensaetze.
+  // Gegenseite: Daten aus p = 0,6, Intervall fuer 0,3: bei n = 200 liegt 0,3
+  // praktisch nie drin (gemessen 0 von 400; Grenze 2 Prozent).
   ProbSeed(4711);
   var covTrue: int64 = CoverCount(0.3, 0.3, 200, 400);
   CheckB("ueberdeckung: wahrer Parameter 0,3 in [0,93; 0,99] von 400", covTrue >= 372 && covTrue <= 396);
