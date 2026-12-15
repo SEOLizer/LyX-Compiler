@@ -42,7 +42,8 @@ if [ "$(wert "$K" knoten)" = "2" ] && [ "$(wert "$K" cpu0)" = "0" ] && [ "$(wert
 else nok "Karte: $(printf '%s' "$K" | tr '\n' ' ')"; fi
 
 # 2. Pool-Zuordnung gegen den nachgebauten Baum: jeder Arbeiter auf dem Knoten seiner CPU
-P="$("$TMP/p" pool "$W")"
+NW=$(nproc); [ "$NW" -gt 8 ] && NW=8   # CI-Laeufer: 4 vCPUs; RtStartMit(8) wuerde dort scheitern
+P="$("$TMP/p" pool "$W" "$NW")"
 ZUO=1; N1=0; ZEILEN=0
 while IFS= read -r z; do
   case "$z" in w[0-9]*) ;; *) continue;; esac
@@ -53,7 +54,7 @@ while IFS= read -r z; do
   [ "$kn" = "$erw" ] || ZUO=0
   [ "$kn" = "1" ] && N1=$((N1+1))
 done <<< "$P"
-if [ "$ZEILEN" = 8 ] && [ "$ZUO" = 1 ]; then ok "Arbeiter -> Knoten: alle 8 Arbeiter auf dem Knoten ihrer CPU (0-3 -> 0, 4-7 -> 1)"
+if [ "$ZEILEN" = "$NW" ] && [ "$ZUO" = 1 ]; then ok "Arbeiter -> Knoten: alle $NW Arbeiter auf dem Knoten ihrer CPU (0-3 -> 0, 4-7 -> 1)"
 else nok "Arbeiter -> Knoten: $ZEILEN Zeilen, Zuordnung falsch: $(printf '%s' "$P" | tr '\n' ' ')"; fi
 
 FEHLER="$(wert "$P" fehler)"
