@@ -453,6 +453,10 @@ con CG_GLOBAL_OFF_DOFF:    int64 := 16;
 // bei `.meta_safe`: ein Speicherdefekt, der eine Zelle trifft, trifft nicht
 // zugleich die andere. Jeder Zugriff auf B/C rechnet mit dieser Konstante.
 con CG_TMR_STRIDE:         int64 := 4096;
+// #2923: Schleifen-Sweep (--tmr-sweep=schleife): ein Sweep je so vielen Schleifendurchlaeufen.
+// shortcut: Durchlaufzaehl statt Zeit, 1024 ohne Herleitung aus einer SEU-Rate; Upgrade:
+// Zeitgeber an sicheren Punkten, Intervall aus der Systemannahme.
+con CG_TMR_SWEEP_PERIOD:   int64 := 1024;
 
 // Constant table entry (24 bytes: namePtr + nameLen + value)
 con CG_CON_SZ:          int64 := 24;
@@ -1522,6 +1526,10 @@ pub type Codegen = class {
   // Erzeugen des Codes; was am Voter vorbeigeht, wird einzeln gemeldet.
   verifyTmr:     int64;   // 1 = --verify-tmr
   tmrSweepFn:    int64;   // #2923: 1 = --tmr-sweep=funktion (Sweep am Funktionseintritt)
+  tmrSweepLoop:  int64;   // #2923: 1 = --tmr-sweep=schleife (Sweep je CG_TMR_SWEEP_PERIOD Durchlaeufe)
+  tmrSweepCnt:   int64;   // #2923: Datenoffset des Durchlaufzaehlers
+  tmrSweepCntOn: int64;   // #2923: 1, sobald der Zaehler angelegt ist
+  tmrUpgNest:    int64;   // #2909: 1 = tmr_upgrade-Rumpf enthaelt eine Verschachtelung/einen Abschluss
   mcdcOn:        int64;   // #2943: 1 = --mcdc-laufzeit (Entscheidungszaehler je if)
   mcdcBlock:     int64;   // #2943: Datenoffset des Zaehlerblocks
   mcdcInited:    int64;   // #2943: 1, sobald der Block angelegt ist
@@ -2675,7 +2683,180 @@ pub type Codegen = class {
   // und Heilung, ohne Spruenge) und Abschluss (Abbruch bei 1/1/1, Zaehlung). Der
   // VerifyIntegrity-Builtin und der Sweep an Funktionseintritten (--tmr-sweep) sind
   // dieselbe Folge -- die beiden Stellen muessen uebereinstimmen.
+  // #2909: tmr_upgrade(x) -- Aufrufe im Rumpf zaehlen (rekursiv wie cg_regScan). Setzt
+  // tmrUpgNest, wenn der Rumpf eine Funktionsdeklaration oder einen Abschluss enthaelt.
+  fn cg_isTmrUpgCall(c: int64): int64 {
+    if (c < 0 || self.cg_nkind(c) != CGN_CALL) { return 0; }
+    if (self.cg_nslen(c) != 11) { return 0; }
+    if (self.cg_seq(self.cg_nsval(c), 11, "tmr_upgrade"c, 11)) { return 1; }
+    return 0;
+  }
+
+  fn cg_tmrUpgScan(n: int64): int64 {
+    var r: int64 := 0;
+    var c: int64 := n;
+    while (c >= 0) {
+      if (self.cg_nkind(c) != CGN_AT_DIRECTIVE) {     // NK_AT_DIRECTIVE: c0 ist ein Wert (s. cg_regScan)
+        if (self.cg_isTmrUpgCall(c) != 0) { r += 1; }
+        if (self.cg_nkind(c) == CGN_FUNC_DECL || self.cg_nkind(c) == CGN_CLOSURE) { self.tmrUpgNest := 1; }
+        r += self.cg_tmrUpgScan(self.cg_nc0(c)) + self.cg_tmrUpgScan(self.cg_nc1(c)) + self.cg_tmrUpgScan(self.cg_nc2(c)) + self.cg_tmrUpgScan(self.cg_nc3(c));
+      }
+      c := self.cg_nnext(c);
+    }
+    return r;
+  }
+
+  // #2909: @x-Vorkommen auf name im Rumpf (der Adressraum laesst den Voter umgehen).
+  fn cg_tmrAddrScan(n: int64, name: pchar, nlen: int64): int64 {
+    var r: int64 := 0;
+    var c: int64 := n;
+    while (c >= 0) {
+      if (self.cg_nkind(c) != CGN_AT_DIRECTIVE) {
+        if (self.cg_nkind(c) == CGN_UNOP && self.cg_nival(c) == 111) {
+          var ia: int64 := self.cg_nc0(c);
+          if (ia >= 0 && self.cg_nkind(ia) == CGN_IDENT && self.cg_nslen(ia) == nlen && self.cg_seq(self.cg_nsval(ia), nlen, name, nlen)) { r += 1; }
+        }
+        r += self.cg_tmrAddrScan(self.cg_nc0(c), name, nlen) + self.cg_tmrAddrScan(self.cg_nc1(c), name, nlen)
+           + self.cg_tmrAddrScan(self.cg_nc2(c), name, nlen) + self.cg_tmrAddrScan(self.cg_nc3(c), name, nlen);
+      }
+      c := self.cg_nnext(c);
+    }
+    return r;
+  }
+
+  // #2909: Vor dem Rumpf: tmr_upgrade nur als Anweisung auf oberster Ebene, nur in einer
+  // einfachen Funktion (kein --debug, keine Verschachtelung, kein Abschluss), nur ohne
+  // @x auf die Variable. Der Upgrade-Punkt ist damit eine feste Stelle im Ablauf: davor
+  // liest der Code die alte Variable, danach die drei Kopien.
+  fn cg_tmrUpgradeCheck(body: int64) {
+    self.tmrUpgNest := 0;
+    var tot: int64 := self.cg_tmrUpgScan(body);
+    if (tot == 0) { return; }
+    if (self.tmrUpgNest != 0) {
+      EPrintStrLn("error: tmr_upgrade(x) braucht eine einfache Funktion (ohne Verschachtelung und Abschluss im Rumpf)"c);
+      exit(1);
+    }
+    if (self.debugMode != 0 || self.debugInfoEnabled != 0) {
+      EPrintStrLn("error: tmr_upgrade(x) ist mit --debug nicht umgesetzt"c);
+      exit(1);
+    }
+    var top: int64 := 0;
+    var st: int64 := self.cg_nc0(body);
+    while (st >= 0) {
+      var uc: int64 := st;
+      if (self.cg_nkind(st) == CGN_EXPR_STMT) { uc := self.cg_nc0(st); }
+      if (self.cg_isTmrUpgCall(uc) != 0) {
+        top += 1;
+        var ua: int64 := self.cg_nc0(uc);
+        if (ua < 0 || self.cg_nkind(ua) != CGN_IDENT) {
+          EPrintStrLn("error: tmr_upgrade(x): x muss ein Bezeichner sein (lokale Variable)"c);
+          exit(1);
+        }
+        if (self.cg_tmrAddrScan(body, self.cg_nsval(ua), self.cg_nslen(ua)) != 0) {
+          EPrintStrLn("error: tmr_upgrade(x): x wird mit @x angesprochen -- die Adresse umgeht die Kopien"c);
+          exit(1);
+        }
+      }
+      st := self.cg_nnext(st);
+    }
+    if (top != tot) {
+      EPrintStrLn("error: tmr_upgrade(x) nur als Anweisung auf oberster Ebene des Funktionsrumpfs (nicht in Schleife oder Zweig)"c);
+      exit(1);
+    }
+  }
+
+  // #2909: tmr_upgrade(x) fuer eine lokale, skalare Variable. Die Kopien bekommen
+  // neue Rahmenplaetze (dieselbe Rechnung wie die Deklaration: C = off, A = off-16,
+  // B = off-8; mit Pruefbits 24 Byte mehr, CRC bei off-24). Der Wert wird aus dem
+  // alten Platz gelesen; ein neuer Eintrag mit demselben Namen ueberdeckt den alten
+  // (die Suche laeuft rueckwaerts). Der alte Platz bleibt liegen, ist aber nicht mehr
+  // erreichbar. Nur Bezeichner, nur skalare Locals (kein Array, Zeiger, Struct, SIMD).
+  fn cg_emitTmrUpgrade(name: pchar, nlen: int64) {
+    var oi: int64 := self.cg_findLocalIdx(name, nlen);
+    if (oi < 0) {
+      EPrintStr("error: tmr_upgrade("c); sys_write(2, name as int64, nlen); EPrintStrLn("): keine lokale Variable (globale Upgrades sind nicht umgesetzt)"c);
+      exit(1);
+    }
+    var skalar: int64 := 1;
+    if (self.cg_isLocalRedundant(oi) != 0) { skalar := 0; }
+    if (peek8(self.localIsArray + oi) != 0 || peek8(self.localIsFnPtr + oi) != 0 || peek8(self.localIsSimd + oi) != 0) { skalar := 0; }
+    if (peek8(self.localMapStrKey + oi) != 0 || peek8(self.localElemFloat + oi) != 0 || peek8(self.localElemBool + oi) != 0) { skalar := 0; }
+    if (peek8(self.localElemU64 + oi) != 0 || peek8(self.localElemNarrow + oi) != 0) { skalar := 0; }
+    var otb: int64 := self.localTypes + oi * CG_LOCTYPE_SZ;
+    if (peek64(otb + CG_LOCTYPE_OFF_LEN) > 0 && self.cg_findClass(peek64(otb) as pchar, peek64(otb + CG_LOCTYPE_OFF_LEN)) >= 0) { skalar := 0; }
+    if (skalar == 0) {
+      EPrintStr("error: tmr_upgrade("c); sys_write(2, name as int64, nlen); EPrintStrLn("): nur skalare lokale Variablen, die noch nicht @redundant sind"c);
+      exit(1);
+    }
+    var oOff: int64 := peek64(self.locals + oi * CG_LOCAL_SZ + CG_LOCAL_OFF_RBPOFF);
+    self.cg_loadRax(oOff);                                     // rax = Wert des alten Platzes
+    var off: int64 := self.cg_addLocal(name, nlen);            // +8 Rahmen; liefert den rbp-Offset (C-Platz)
+    var ni: int64 := self.localCount - 1;                      // der neue Eintrag ueberdeckt den alten Namen
+    var ntb: int64 := self.localTypes + ni * CG_LOCTYPE_SZ;
+    poke64(ntb, peek64(otb));
+    poke64(ntb + CG_LOCTYPE_OFF_LEN, peek64(otb + CG_LOCTYPE_OFF_LEN));
+    poke8(self.localIsRedundant + ni, 1);
+    self.tmrVarCount += 1;
+    if (self.tmrPruefbits != 0) {
+      self.frameSize += 24;
+      self.cg_emitTmrWriteCrc(0, off - 16, 8, off - 24);
+    } else {
+      self.frameSize += 16;
+      self.cg_storeRax(off - 16);
+      self.cg_storeRax(off - 8);
+      self.cg_storeRax(off);
+    }
+  }
+
+  // #2911: Pruefbytes in der Auswertung. Setzt r9b auf 1, wenn an der globalen
+  // Variablen viOff eine Kopie nicht zu ihrem CRC-8 passt ODER die drei Werte
+  // verschieden sind; sonst 0. Liest nur, heilt nicht. Clobbert rax, rdx, r9.
+  // Dieselbe Stelle fuer TmrGekippt (zaehlt) und den Sweep (zaehlt und heilt).
+  fn cg_tmrAbweichPruef(viOff: int64) {
+    self.cg_e8(0x45); self.cg_e8(0x31); self.cg_e8(0xC9);        // xor r9d, r9d
+    var k: int64 := 0;
+    while (k < 3) {
+      self.cg_tmrLdQ(0, 1, viOff + k * CG_TMR_STRIDE);           // rax = Kopie k
+      self.cg_emitTmrCrcCall();                                  // al = crc(rax)
+      self.cg_tmrCmpAlB(1, viOff + 8 + k);                       // cmp al,[CRC k]
+      self.cg_e8(0x0F); self.cg_e8(0x95); self.cg_e8(0xC2);      // setne dl
+      self.cg_e8(0x41); self.cg_e8(0x08); self.cg_e8(0xD1);      // or r9b, dl
+      k += 1;
+    }
+    self.cg_tmrLdQ(0, 1, viOff);                                 // rax = A
+    self.cg_tmrLdQ(2, 1, viOff + CG_TMR_STRIDE);                 // rdx = B
+    self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xD0);        // cmp rax,rdx
+    self.cg_e8(0x0F); self.cg_e8(0x95); self.cg_e8(0xC2);        // setne dl
+    self.cg_e8(0x41); self.cg_e8(0x08); self.cg_e8(0xD1);        // or r9b, dl
+    self.cg_tmrLdQ(2, 1, viOff + 2 * CG_TMR_STRIDE);             // rdx = C
+    self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xD0);        // cmp rax,rdx
+    self.cg_e8(0x0F); self.cg_e8(0x95); self.cg_e8(0xC2);        // setne dl
+    self.cg_e8(0x41); self.cg_e8(0x08); self.cg_e8(0xD1);        // or r9b, dl
+  }
+
+  // #2911: Sweep MIT Pruefbytes. Je globaler Variable: weicht sie im Wert ODER im CRC
+  // ab, zaehlt sie (r10 unteres Wort) und laeuft durch den CRC-Voter (cg_emitTmrReadCrc),
+  // der Wert und CRC in alle drei Kopien zurueckschreibt. 1/1/1 ohne gueltige
+  // Kopie bricht dort ab. Der Heiler zaehlt seine 2:1-Heilungen selbst.
+  fn cg_emitTmrSweepKernCrc() {
+    self.cg_e8(0x4D); self.cg_e8(0x31); self.cg_e8(0xD2);        // xor r10, r10  (Zaehler)
+    var viI: int64 := 0;
+    while (viI < self.globalVarCount) {
+      if (self.cg_isGlobalRedundant(viI) != 0) {
+        var viOff: int64 := peek64(self.globalVars + viI * 24 + CG_GLOBAL_OFF_DOFF);
+        self.cg_tmrAbweichPruef(viOff);
+        self.cg_e8(0x45); self.cg_e8(0x84); self.cg_e8(0xC9);    // test r9b, r9b
+        var jSk: int64 := self.cg_tmrJcc32(0x84);                // jz skip (unauffaellig)
+        self.cg_e8(0x49); self.cg_e8(0x83); self.cg_e8(0xC2); self.cg_e8(0x01);   // add r10, 1
+        self.cg_emitTmrReadCrc(1, viOff, CG_TMR_STRIDE, viOff + 8);
+        self.cg_tmrPatch32(jSk, self.codeLen);
+      }
+      viI += 1;
+    }
+  }
+
   fn cg_emitTmrSweepKern() {
+    if (self.tmrPruefbits != 0) { self.cg_emitTmrSweepKernCrc(); return; }   // #2911
     self.cg_e8(0x4D); self.cg_e8(0x31); self.cg_e8(0xD2);        // xor r10, r10  (Zaehler)
     var viI: int64 := 0;
     while (viI < self.globalVarCount) {
@@ -2721,6 +2902,9 @@ pub type Codegen = class {
   // Wort), danach die Heilungen (unteres Wort von r10) auf tmr_korrigiert addieren.
   // zdoff < 0: kein Zaehler im Modul, Zaehlung entfaellt.
   fn cg_emitTmrSweepAbbruch(zdoff: int64) {
+    // #2911: mit Pruefbits zaehlt der CRC-Heiler seine Heilungen selbst (r10 unteres
+    // Wort ist dann die Zahl der betroffenen Variablen, nicht der Heilungen).
+    if (self.tmrPruefbits != 0) { zdoff := 0 - 1; }
     // #2912 (Sweep): mindestens eine Variable ohne Mehrheit -> Abbruch wie der
     // Voter (cg_emitTmrMehrheit), nicht still. Sonst Rueckgabe = Anzahl.
     self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0xD1);          // mov rcx, r10
@@ -2761,6 +2945,42 @@ pub type Codegen = class {
       }
       swI += 1;
     }
+  }
+
+  // #2923: periodischer Sweep (--tmr-sweep=schleife). Vor jeder Bedingung einer Schleife:
+  // Durchlaufzaehler (Datenzelle) um eins verringern; bei 0 neu auf CG_TMR_SWEEP_PERIOD
+  // setzen und den Sweep laufen lassen. Ohne Schalter oder ohne globale @redundant-
+  // Variable kein Code. Vektorisierte Schleifen (#2194) laufen OHNE Sweep: ihre skalare
+  // Fassung steht dahinter und traegt die Pruefung nicht. Kein Signal, kein Handler:
+  // der Sweep laeuft synchron zwischen zwei Anweisungen.
+  fn cg_tmrLoopSweep() {
+    if (self.tmrSweepLoop == 0) { return; }
+    var lsI: int64 := 0;
+    var lsHat: int64 := 0;
+    while (lsI < self.globalVarCount) {
+      if (self.cg_isGlobalRedundant(lsI) != 0) { lsHat := 1; }
+      lsI += 1;
+    }
+    if (lsHat == 0) { return; }
+    if (self.tmrSweepCntOn == 0) {
+      self.tmrSweepCntOn := 1;
+      self.tmrSweepCnt := self.dataLen;
+      var lsK: int64 := 0;
+      while (lsK < 8) { self.cg_edata((CG_TMR_SWEEP_PERIOD >> (lsK * 8)) & 255); lsK += 1; }
+    }
+    var lsP: int64 := 0;
+    self.cg_e8(0x4C); self.cg_e8(0x8B); self.cg_e8(0x1D);        // mov r11,[rip+Z]
+    lsP := self.codeLen; self.cg_e32(0); self.cg_addPatch(lsP, self.tmrSweepCnt, 0, CG_PATCH_STR);
+    self.cg_e8(0x49); self.cg_e8(0xFF); self.cg_e8(0xCB);        // dec r11
+    self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0x1D);        // mov [rip+Z],r11
+    lsP := self.codeLen; self.cg_e32(0); self.cg_addPatch(lsP, self.tmrSweepCnt, 0, CG_PATCH_STR);
+    var jSk: int64 := self.cg_tmrJcc32(0x85);                    // jnz skip (noch nicht 0)
+    self.cg_e8(0x41); self.cg_e8(0xBB); self.cg_e32(CG_TMR_SWEEP_PERIOD);   // mov r11d, PERIOD
+    self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0x1D);        // mov [rip+Z],r11
+    lsP := self.codeLen; self.cg_e32(0); self.cg_addPatch(lsP, self.tmrSweepCnt, 0, CG_PATCH_STR);
+    self.cg_emitTmrSweepKern();
+    self.cg_emitTmrSweepAbbruch(self.cg_tmrZaehlerDoff());
+    self.cg_tmrPatch32(jSk, self.codeLen);
   }
 
   // Emit inline x86_64 majority vote for three copies at offA, offB, offC (rbp-relative).
@@ -11695,6 +11915,7 @@ pub type Codegen = class {
     // (drei Eintraege ohne Bindung, Knoten -1 trifft kein echtes Local).
     self.rgDeclCount := 0;
     var rgSc: int64 := self.cg_regScan(self.cg_nc2(fni));
+    self.cg_tmrUpgradeCheck(self.cg_nc2(fni));   // #2909
     if ((rgSc & 2) != 0 && (rgSc & 1) != 0) {
       EPrintStrLn("error: @redundant(register) und asm-Block in derselben Funktion -- asm schaltet r12..r14 ab"c);
       exit(1);
@@ -24050,6 +24271,11 @@ pub type Codegen = class {
       while (tgI < self.globalVarCount) {
         if (self.cg_isGlobalRedundant(tgI) != 0) {
           var tgOff: int64 := peek64(self.globalVars + tgI * 24 + CG_GLOBAL_OFF_DOFF);
+          if (self.tmrPruefbits != 0) {                              // #2911: Wert und CRC
+            self.cg_tmrAbweichPruef(tgOff);
+            self.cg_e8(0x4D); self.cg_e8(0x0F); self.cg_e8(0xB6); self.cg_e8(0xC9);  // movzx r9, r9b
+            self.cg_e8(0x4D); self.cg_e8(0x01); self.cg_e8(0xCA);  // add r10, r9
+          } else {
           self.cg_loadRaxGlobal(tgOff);                              // rax = A
           self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC1);      // mov rcx, rax
           self.cg_loadRaxGlobal(tgOff + CG_TMR_STRIDE);              // rax = B
@@ -24062,6 +24288,7 @@ pub type Codegen = class {
           self.cg_e8(0x45); self.cg_e8(0x08); self.cg_e8(0xC8);      // or  r8b, r9b
           self.cg_e8(0x4D); self.cg_e8(0x0F); self.cg_e8(0xB6); self.cg_e8(0xC0);  // movzx r8, r8b
           self.cg_e8(0x4D); self.cg_e8(0x01); self.cg_e8(0xC2);      // add r10, r8
+          }
         }
         tgI += 1;
       }
@@ -24120,6 +24347,11 @@ pub type Codegen = class {
       if (itLi >= 0) { itRed := self.cg_isLocalRedundant(itLi); }
       else { itRed := self.cg_isGlobalRedundant(self.cg_findGlobalIdx(itName, itLen)); }
       self.cg_e8(0xB8); self.cg_e32(itRed);                       // mov eax, imm32
+
+    } else if (self.cg_seq(fname, fnlen, "tmr_upgrade", 11)) {
+      // #2909: Nachtraegliches Upgrade einer lokalen Variablen zu @redundant (Anweisung).
+      var tuA: int64 := self.cg_nc0(ni);
+      self.cg_emitTmrUpgrade(self.cg_nsval(tuA), self.cg_nslen(tuA));
 
     } else if (self.cg_seq(fname, fnlen, "GetArgC", 7)) {
       // GetArgC(): return argc saved by _start
@@ -29421,6 +29653,7 @@ pub type Codegen = class {
       self.cg_vecMarkeZurueck(vecMarke);
       // Patch previous copy's continue list to here (start of this copy's condition)
       if (prevContHead != -1) { self.cg_patchList(prevContHead, self.codeLen); }
+      self.cg_tmrLoopSweep();                          // #2923
       // Condition
       self.cg_genSprungWennFalsch(self.cg_nc0(ni));   // #2114: test/jz oder j(nicht cc)
       self.cg_e32(jzHead);
@@ -29496,6 +29729,7 @@ pub type Codegen = class {
       poke32(self.code + ch, contPos - ch - 4);
       ch := nextLink;
     }
+    self.cg_tmrLoopSweep();                            // #2923
     // Condition → rax
     self.cg_genExpr(self.cg_nc1(ni));
     // test rax, rax; jz loopTop  (if cond false → loop back)
@@ -29665,6 +29899,7 @@ pub type Codegen = class {
       // Reihe ist der Beleg: U=1 → 16406 Seitenfehler, U=2 → 24599,
       // U=4 → 40986. Der Mehrverbrauch war PROPORTIONAL zum Abwickelfaktor.
       self.cg_vecMarkeZurueck(vecMarke);
+      self.cg_tmrLoopSweep();                          // #2923
       // Condition: v <= limit (to) or v >= limit (downto)
       self.cg_loadRax(off);
       self.cg_pushRax();
@@ -29762,6 +29997,7 @@ pub type Codegen = class {
     var loopTop:        int64 := self.codeLen;
     self.cg_vecMarkeZurueck(vecMarke);   // #2206
 
+    self.cg_tmrLoopSweep();                            // #2923
     // Bedingung: v < stop, sonst raus
     self.cg_loadRax(off);
     self.cg_pushRax();
@@ -29851,6 +30087,7 @@ pub type Codegen = class {
       // Reihe ist der Beleg: U=1 → 16406 Seitenfehler, U=2 → 24599,
       // U=4 → 40986. Der Mehrverbrauch war PROPORTIONAL zum Abwickelfaktor.
       self.cg_vecMarkeZurueck(vecMarke);
+      self.cg_tmrLoopSweep();                          // #2923
       // Condition (optional — absent means infinite loop)
       if (condNi >= 0) {
         self.cg_genSprungWennFalsch(condNi);   // #2114: test/jz oder j(nicht cc)

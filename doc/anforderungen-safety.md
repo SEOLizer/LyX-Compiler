@@ -44,6 +44,9 @@ eine Zusage — und ist als Nachweis nicht verwertbar.
 | SR-TMR-06 | Die drei Kopien liegen nicht unmittelbar hintereinander, damit ein gemeinsamer Ausfallmodus (benachbarte Zellen, eine Cachezeile) ausgeschlossen ist. | — offen, #2916 |
 | SR-TMR-07 | Korrigierte 2:1-Faelle und erkannte Doppelfehler sind zur Laufzeit abfragbar. | — offen, #2914 |
 | SR-TMR-08 | `@redundant` ist auf **jedem** Ziel entweder umgesetzt oder ein harter Fehler, nie eine stille Nicht-Operation. | — offen, #2913 (arm64/riscv/lyxos schweigen) |
+| SR-TMR-09 | Ein periodischer Sweep (`--tmr-sweep=schleife`) heilt eine verfaelschte globale Kopie ohne Funktionseintritt dazwischen; ohne Schalter bleibt sie verfaelscht. Das Intervall ist in Schleifendurchlaeufen gezaehlt, nicht in Zeit, und nicht aus einer SEU-Rate hergeleitet. | `tests/tmr_sweep_schleife_2923_test.sh` (Intervall-Abnahme, Gegenprobe, Eintritt heilt nicht). Offen: Herleitung des Intervalls, lokale Variablen, vektorisierte Schleifen |
+| SR-TMR-10 | Mit `--tmr-pruefbits` werten `TmrGekippt()` und der Sweep die CRC-8-Bytes je Kopie aus; der Sweep frischt sie beim Heilen auf. Ein verfaelschtes CRC-Byte bei intaktem Wert wird erkannt. | `tests/tmr_pruefbits_sweep_2911_test.sh` (CRC-Byte 0 -> erkannt, nach Sweep 173). Offen: lokale Variablen, Strukturbericht LF-08 |
+| SR-TMR-11 | `tmr_upgrade(x)` macht eine lokale skalare Variable nachtraeglich zu `@redundant`; davor liest der Code ungeschuetzt, danach ueber den Voter. Nur Oberebene, nur x86-64, ohne `@x` auf die Variable. | `tests/tmr_upgrade_2909_test.sh` (Lesezaehlung vor/nach dem Upgrade, 7 Ablehnungen). Offen: globale Variablen; Pruefung ungeschuetzter Rueckgaben/Uebergaben (LF-05, Entscheidung ueber das Typattribut steht aus) |
 
 ## SR-FC — `@flight_crit`
 
@@ -99,6 +102,25 @@ eine Zusage — und ist als Nachweis nicht verwertbar.
 | SR-MCDC-02 | Gemeldet wird die untere Schranke n+1 fuer die Zahl der Testfaelle. | `tests/cli_schalter_z6_test.sh` |
 | SR-MCDC-03 | Es wird **nichts** instrumentiert und nichts zur Laufzeit gemessen; die erreichte Abdeckung liefert das Werkzeug nicht (#2917). | `USER_GUIDE.md` 4.1, `COMPILER_MANUAL.md` 6.2 
 | SR-MCDCL-00 | Die erreichte MC/DC-Abdeckung (Zaehler, Zusammenfuehrung ueber Laeufe, Bericht der nicht abgedeckten Paare) ist als eigenes Mittel zu erbringen; die Anforderungen SR-MCDCL-* entstehen mit ihm. | — offen, #2943 |
+
+## Werkzeug-Betriebsanforderungen MC/DC (#2943) — nicht qualifiziert
+
+Stand: `--mcdc-laufzeit` zaehlt je `if`-Entscheidung, nicht je Bedingungspaar. Das Werkzeug ist
+damit **nicht** qualifiziert und liefert **keine** MC/DC-Abdeckung im Sinne von DO-178C.
+Die folgenden Anforderungen an den Betrieb gelten fuer das, was heute existiert:
+
+| Nr | Betriebsanforderung | Nachweis |
+|---|---|---|
+| BA-MCDC-01 | `--mcdc-laufzeit` und `--mcdc-struktur` nur mit der Compilerversion verwenden, deren Stand im Pruefprotokoll steht; ein anderer Stand wird neu geprueft. | Versionsbanner der Pruefung |
+| BA-MCDC-02 | Die Zaehler laufen nur auf `--target=linux` (x86-64); auf anderen Zielen weist der Compiler den Schalter ab. | `tests/mcdc_laufzeit_2943_test.sh` |
+| BA-MCDC-03 | Die Zaehler kosten Laufzeit und Code. Ein Lauf unter `@wcet` ist deshalb nicht Grundlage einer Zeitaussage. | `ebnf.md` 20.2 |
+| BA-MCDC-04 | Ein Zaehlerstand ist keine Abdeckung der Bedingungspaare; ein Bericht darf ihn nicht als solche ausgeben. | — offen: heute gibt es keinen Paarbericht |
+
+Testnachweis (kein Qualifikationsnachweis): `tests/mcdc_laufzeit_2943_test.sh` (5 Pruefungen) und
+`tests/cli_schalter_z6_test.sh` (Strukturschalter). Die Pruefungen messen am Erzeugnis und am Lauf, nicht
+am eigenen Bericht. Offen (Folge zu #2943): Zaehler je Bedingungspaar, Ablage je Lauf mit Pruefsumme,
+Zusammenfuehrung, Bericht nicht abgedeckter Paare, und die Qualifikation nach DO-330 (TQL-4, Criterion 2)
+mit eigenen Anforderungen SR-MCDCL-* und Tests gegen diese Anforderungen.
 
 ## Stellenliste `.meta_safe`-Format
 
