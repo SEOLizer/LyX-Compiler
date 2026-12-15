@@ -21,6 +21,10 @@
 | `uint32` | 32   | 0 bis 4,294,967,295                                   | ✅ Full | `42u32`     |
 | `uint64` | 64   | 0 bis 18,446,744,073,709,551,615                     | ✅ Full | `42u64`     |
 
+**Division:** `/` trunkiert Richtung Null (`-7 / 2 == -3`), `%` hat das Vorzeichen
+des Dividenden (`-7 % 2 == -1`, `7 % -2 == 1`). Überlauf und `--runtime-checks`:
+siehe `SPEC.md`, „Ganzzahldivision, Rest und Überlauf“.
+
 ### 3. Plattform-abhängige Typen
 
 | Typ     | Beschreibung                  | Status    | Anmerkung                         |

@@ -7252,3 +7252,230 @@ pub fn LyxSattMul(a: int64, b: int64): int64 {
   }
   return p;
 }
+
+// ----------------------------------------------------------------------------
+// #3226: f64-Literal -> IEEE-754-Bitmuster, korrekt gerundet (naechste Zahl,
+// bei Gleichstand die gerade). EINE Quelle fuer beide Wege: cg_parseFloat
+// (codegen_x86) und _parseFloatBits (ir_lower) rufen nur noch diese Funktion.
+//
+// Der Vorgaenger rechnete mit einem int64-Bruch und halbierte Zaehler oder
+// Nenner, sobald es eng wurde -- ab 2^54 lagen Literale 1-2 ULP daneben.
+// Hier wird exakt gerechnet: Wert = A/B mit beliebig langen Ganzzahlen.
+//
+// Langzahl: [0] = Anzahl Glieder, ab [8] je 8 Byte ein 32-Bit-Glied, das
+// niedrigste zuerst.
+// ----------------------------------------------------------------------------
+con LF_GLIEDER: int64 := 420;    // reicht fuer 10^1111 samt Verschiebung
+
+fn lf_neu(): int64 {
+  var a: int64 := alloc(8 + LF_GLIEDER * 8);
+  poke64(a, 0);
+  return a;
+}
+
+fn lf_glied(a: int64, i: int64): int64 { return peek64(a + 8 + i * 8); }
+fn lf_setze(a: int64, i: int64, v: int64) { poke64(a + 8 + i * 8, v); }
+
+fn lf_kuerze(a: int64) {
+  var n: int64 := peek64(a);
+  while (n > 0 && lf_glied(a, n - 1) == 0) { n := n - 1; }
+  poke64(a, n);
+}
+
+// a := a * m + d, mit m, d < 2^30.
+fn lf_malPlus(a: int64, m: int64, d: int64) {
+  var n: int64 := peek64(a);
+  var c: int64 := d;
+  var i: int64 := 0;
+  while (i < n) {
+    var v: int64 := lf_glied(a, i) * m + c;
+    lf_setze(a, i, v & 4294967295);
+    c := v >> 32;
+    i := i + 1;
+  }
+  while (c != 0) {
+    lf_setze(a, n, c & 4294967295);
+    c := c >> 32;
+    n := n + 1;
+  }
+  poke64(a, n);
+}
+
+// ziel := a << k (ziel != a)
+fn lf_schiebe(ziel: int64, a: int64, k: int64) {
+  var n: int64 := peek64(a);
+  var w: int64 := k / 32;
+  var s: int64 := k % 32;
+  var i: int64 := 0;
+  while (i < w) { lf_setze(ziel, i, 0); i := i + 1; }
+  var c: int64 := 0;
+  i := 0;
+  while (i < n) {
+    var v: int64 := (lf_glied(a, i) << s) | c;
+    lf_setze(ziel, w + i, v & 4294967295);
+    c := (v >> 32) & 4294967295;
+    i := i + 1;
+  }
+  lf_setze(ziel, w + n, c);
+  poke64(ziel, w + n + 1);
+  lf_kuerze(ziel);
+}
+
+fn lf_halbiere(a: int64) {
+  var n: int64 := peek64(a);
+  var i: int64 := 0;
+  while (i < n) {
+    var v: int64 := lf_glied(a, i) >> 1;
+    if (i + 1 < n) { v := v | ((lf_glied(a, i + 1) & 1) << 31); }
+    lf_setze(a, i, v);
+    i := i + 1;
+  }
+  lf_kuerze(a);
+}
+
+fn lf_vergleiche(a: int64, b: int64): int64 {
+  var na: int64 := peek64(a);
+  var nb: int64 := peek64(b);
+  if (na > nb) { return 1; }
+  if (na < nb) { return -1; }
+  var i: int64 := na - 1;
+  while (i >= 0) {
+    var x: int64 := lf_glied(a, i);
+    var y: int64 := lf_glied(b, i);
+    if (x > y) { return 1; }
+    if (x < y) { return -1; }
+    i := i - 1;
+  }
+  return 0;
+}
+
+// a := a - b, mit a >= b.
+fn lf_minus(a: int64, b: int64) {
+  var n: int64 := peek64(a);
+  var nb: int64 := peek64(b);
+  var borg: int64 := 0;
+  var i: int64 := 0;
+  while (i < n) {
+    var v: int64 := lf_glied(a, i) - borg;
+    if (i < nb) { v := v - lf_glied(b, i); }
+    if (v < 0) { v := v + 4294967296; borg := 1; } else { borg := 0; }
+    lf_setze(a, i, v);
+    i := i + 1;
+  }
+  lf_kuerze(a);
+}
+
+fn lf_bits(a: int64): int64 {
+  var n: int64 := peek64(a);
+  if (n == 0) { return 0; }
+  var v: int64 := lf_glied(a, n - 1);
+  var k: int64 := (n - 1) * 32;
+  while (v != 0) { v := v >> 1; k := k + 1; }
+  return k;
+}
+
+// Das Literal `src[off .. off+len)`: Vorzeichen, Ziffern mit '_', Punkt,
+// Exponent. Was danach kommt, bleibt unbeachtet.
+pub fn LyxF64Bits(src: pchar, off: int64, len: int64): int64 {
+  var i: int64 := off;
+  var end: int64 := off + len;
+  var neg: int64 := 0;
+  if (i < end && StrCharAt(src, i) == 45) { neg := 1; i := i + 1; }
+
+  // Signifikante Ziffern einsammeln. 780 genuegen fuer jede Halbierungsgrenze
+  // (die laengste hat 767); was darueber liegt, zaehlt nur als "nicht null".
+  var zahl: int64 := lf_neu();
+  var ziffern: int64 := 0;
+  var zehner: int64 := 0;      // Wert = zahl * 10^zehner
+  var rest: int64 := 0;
+  var nachPunkt: int64 := 0;
+  while (i < end) {
+    var c: int64 := StrCharAt(src, i);
+    if (c == 95) { i := i + 1; }
+    else if (c == 46 && nachPunkt == 0) { nachPunkt := 1; i := i + 1; }
+    else if (c >= 48 && c <= 57) {
+      if (ziffern < 780) {
+        if (ziffern > 0 || c != 48) {
+          lf_malPlus(zahl, 10, c - 48);
+          ziffern := ziffern + 1;
+        }
+        if (nachPunkt != 0) { zehner := zehner - 1; }
+      } else {
+        if (c != 48) { rest := 1; }
+        if (nachPunkt == 0) { zehner := zehner + 1; }
+      }
+      i := i + 1;
+    } else { break; }
+  }
+  if (i < end && (StrCharAt(src, i) == 101 || StrCharAt(src, i) == 69)) {
+    i := i + 1;
+    var eneg: int64 := 0;
+    if (i < end && StrCharAt(src, i) == 45) { eneg := 1; i := i + 1; }
+    else if (i < end && StrCharAt(src, i) == 43) { i := i + 1; }
+    var ev: int64 := 0;
+    while (i < end) {
+      var x: int64 := StrCharAt(src, i);
+      if (x == 95) { i := i + 1; }
+      else if (x >= 48 && x <= 57) {
+        if (ev < 1000000) { ev := ev * 10 + x - 48; }
+        i := i + 1;
+      } else { break; }
+    }
+    if (eneg != 0) { zehner := zehner - ev; } else { zehner := zehner + ev; }
+  }
+  if (ziffern == 0) { return 0; }
+  if (rest != 0) { lf_malPlus(zahl, 10, 1); zehner := zehner - 1; ziffern := ziffern + 1; }
+
+  var vorz: int64 := 0;
+  if (neg != 0) { vorz := 1 << 63; }
+  if (ziffern + zehner > 310) { return vorz | (2047 << 52); }   // +-Inf
+  if (ziffern + zehner < -330) { return vorz; }
+
+  var nenner: int64 := lf_neu();
+  lf_setze(nenner, 0, 1);
+  poke64(nenner, 1);
+  var k: int64 := 0;
+  while (k < zehner) { lf_malPlus(zahl, 10, 0); k := k + 1; }
+  k := 0;
+  while (k > zehner) { lf_malPlus(nenner, 10, 0); k := k - 1; }
+
+  // Gesucht: q = floor(zahl / nenner / 2^e) mit 53 Bit (Subnormale: e = -1074).
+  var e: int64 := lf_bits(zahl) - lf_bits(nenner) - 53;
+  if (e < -1074) { e := -1074; }
+  var a: int64 := lf_neu();
+  var b: int64 := lf_neu();
+  var t: int64 := lf_neu();
+  var q: int64 := 0;
+  var fertig: int64 := 0;
+  while (fertig == 0) {
+    if (e < 0) { lf_schiebe(a, zahl, 0 - e); lf_schiebe(b, nenner, 0); }
+    else       { lf_schiebe(a, zahl, 0);     lf_schiebe(b, nenner, e); }
+    lf_schiebe(t, b, 55);
+    q := 0;
+    var bit: int64 := 55;
+    while (bit >= 0) {
+      if (lf_vergleiche(a, t) >= 0) { lf_minus(a, t); q := q | (1 << bit); }
+      lf_halbiere(t);
+      bit := bit - 1;
+    }
+    if (q >= (1 << 53)) { e := e + 1; }
+    else if (q < (1 << 52) && e > -1074) { e := e - 1; }
+    else { fertig := 1; }
+  }
+  // Runden: Rest a gegen die Haelfte des Nenners b.
+  lf_schiebe(t, a, 1);
+  var v: int64 := lf_vergleiche(t, b);
+  if (v > 0 || (v == 0 && (q & 1) != 0)) { q := q + 1; }
+  if (q == (1 << 53)) { q := 1 << 52; e := e + 1; }
+
+  free(zahl, 8 + LF_GLIEDER * 8);
+  free(nenner, 8 + LF_GLIEDER * 8);
+  free(a, 8 + LF_GLIEDER * 8);
+  free(b, 8 + LF_GLIEDER * 8);
+  free(t, 8 + LF_GLIEDER * 8);
+
+  if (q < (1 << 52)) { return vorz | q; }            // subnormal
+  var be: int64 := e + 1075;
+  if (be >= 2047) { return vorz | (2047 << 52); }
+  return vorz | (be << 52) | (q - (1 << 52));
+}

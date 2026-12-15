@@ -245,5 +245,62 @@ run "Variablen aussen und innen gemischt" '
   }
   PrintLn(0);' '1|2|0|100|'
 
+# #3181: Deklaration NACH dem Block. Der Landepunkt der Ausnahme erzeugte den
+# Rumpf ein zweites Mal -- mit den Namen des Funktionsendes, also scheiterte die
+# Uebersetzung ("Bezeichner 'b' ...") oder ein neu belegter Platz wurde gelesen.
+# Matrix: 0..3 Deklarationen im Block x 0..3 danach.
+for k in 0 1 2 3; do for n in 0 1 2 3; do
+  r=" {"
+  for j in $(seq 1 $k); do r="$r var p$j: int64 := $j;"; done
+  r="$r var b: int64 := 77; defer PrintLn(b); b := 99; }"
+  for j in $(seq 1 $n); do r="$r var n$j: int64 := $j;"; done
+  r="$r var i: int64 := 0; while (i < 2) { var c: int64 := 10 * (i + 1); defer PrintLn(c); i := i + 1; }"
+  run "#3181 Deklarationen im Block=$k danach=$n" "$r" '77|10|20|'
+done; done
+
+# Derselbe Fall auf dem AUSNAHMEWEG: gelaufen wird mit dem Argument der
+# Vormerkung (#1030), nicht mit dem, was spaeter im Platz steht.
+cat > "$TMP/x.lyx" <<'EOF'
+import std.io;
+fn spur(v: int64) { PrintLn(v); }
+fn wirf() { throw 7; }
+fn blockvar() {
+  { var p: int64 := 1; var b: int64 := 77; defer spur(b); b := 99; wirf(); }
+  var n1: int64 := 500; var n2: int64 := 501; var n3: int64 := 502;
+  spur(n1 + n2 + n3);
+}
+fn schleife() {
+  var i: int64 := 0;
+  while (i < 3) { var c: int64 := 10 * (i + 1); defer spur(c); if (i == 2) { wirf(); } i := i + 1; }
+  var nachher: int64 := 5; spur(nachher);
+}
+fn zwei() {
+  var a: int64 := 1;
+  defer spur(a);
+  { var b: int64 := 2; defer spur(b); b := 3; a := 4; wirf(); }
+  var z: int64 := 9; spur(z);
+}
+fn neuBelegt() {
+  { var x: int64 := 111; defer spur(x); }
+  { var y: int64 := 222; defer spur(y); wirf(); }
+}
+fn main(): int64 {
+  try { blockvar(); } catch { spur(-1); }
+  try { schleife(); } catch { spur(-2); }
+  try { zwei(); } catch { spur(-3); }
+  try { neuBelegt(); } catch { spur(-4); }
+  return 0;
+}
+EOF
+rm -f "$TMP/x"
+if (cd "$ROOT" && "$LYXC" --std-path="$ROOT" "$TMP/x.lyx" -o "$TMP/x" >/dev/null 2>&1); then
+  got=$(timeout 5 "$TMP/x" 2>&1 | tr '\n' ' ')
+  want='77 -1 10 20 30 -2 2 1 -3 111 222 -4 '
+  if [ "$got" = "$want" ]; then ok "#3181 Ausnahmeweg"
+  else no "#3181 Ausnahmeweg" "'$got' erwartet '$want'"; fi
+else
+  no "#3181 Ausnahmeweg" "compile fehlgeschlagen"
+fi
+
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
