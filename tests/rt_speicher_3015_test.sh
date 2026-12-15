@@ -4,13 +4,12 @@
 # Abnahme (Teilmenge von #3015, je Zeile ein Nachweis):
 #   1. Budget ohne Deckel = MemAvailable (unabhaengig aus /proc/meminfo)
 #   2. Budget unter MemoryMax=256M = 268435456 (memory.max des Scopes)
-#   3. RSS nur auf Plausibilitaet geprueft (positiv, unter 100 MB). Der Abgleich
-#      gegen VmRSS fehlt noch -- offen in #3015.
+#   3. RSS gegen VmRSS aus /proc/self/status (Abweichung <= 2 Seiten), nach 0/64/256 MB.
 #   4. Riesenseiten A/B: mit MADV_HUGEPAGE AnonHugePages > 0, ohne = 0 (smaps_rollup)
 #   5. Druck unter 256-MB-Deckel ohne Swap: ohne Freigabe toetet der Kernel den Lauf
 #      (rc 137), mit RtFreigeben bei RtDruck()==1 laeuft er durch (rc 0)
-# NICHT hier: NUMA (braucht mbind/set_mempolicy, kein Builtin -- Grenze), Nachschubgroesse
-# der Allokatoren nach Budget (std/alloc.lyx). Ueberspringt, wenn systemd-run keinen
+# NICHT hier: NUMA (eigener Test, siehe #3010/#3015), Nachschubgroesse der Allokatoren
+# nach Budget (eigener Test). Ueberspringt, wenn systemd-run keinen
 # MemoryMax-Scope setzen kann.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -51,21 +50,26 @@ else
   echo "UEBERSPRUNGEN Budget unter MemoryMax: systemd-run --user --scope MemoryMax nicht verfuegbar"
 fi
 
-# 3. RSS gegen VmRSS
-RSS="$(printf '%s\n' "$INFO" | wert rss)"
-VMRSS_KB="$(awk '/^VmRSS:/{print $2}' /proc/self/status)"
-# Probe und Shell sind verschiedene Prozesse; die Probe wird selbst gemessen:
-RSS_SELBST="$("$PROBE" info | wert rss)"
-if [ -n "$RSS_SELBST" ] && [ "$RSS_SELBST" -gt 0 ] && [ "$RSS_SELBST" -lt 104857600 ]; then
-  ok "RSS der Probe ${RSS_SELBST} Bytes plausibel (Seitenzahl aus statm, Seitengroesse aus auxv)"
-else
-  nok "RSS der Probe '$RSS_SELBST' nicht plausibel"
-fi
-# Gegenprobe gegen VmRSS im selben Prozess: Probe mit VmRSS-Ausgabe waere ein eigener Lauf; hier
-# genuegt die Pruefung der Seitengroesse gegen die Systemangabe
-SEITE="$(printf '%s\n' "$INFO" | wert seite)"
-if [ "$SEITE" = "4096" ] && [ "$(getconf PAGESIZE)" = "4096" ]; then ok "Seitengroesse 4096 = getconf PAGESIZE"
-else nok "Seitengroesse $SEITE, getconf PAGESIZE=$(getconf PAGESIZE)"; fi
+# 3. RSS gegen VmRSS: RtRssBytes (statm x Seitengroesse aus auxv) gegen VmRSS aus
+#    /proc/self/status im selben Prozess, kurz hintereinander. Gemessen: Abweichung
+#    genau eine Seite (der Puffer der Probe selbst). Toleranz: 2 Seiten. Ohne Anfassen
+#    und nach 64 MB und 256 MB, damit der Abgleich mit dem Wachstum mitgeht.
+SEITE_B="$(getconf PAGESIZE)"
+for MB in 0 64 256; do
+  AUS="$("$PROBE" rss "$MB")"
+  RB="$(printf '%s\n' "$AUS" | wert rss_bytes)"
+  VM="$(printf '%s\n' "$AUS" | wert vmrss_kb)"
+  if [ -n "$RB" ] && [ -n "$VM" ] && [ "$VM" -gt 0 ]; then
+    DIFF=$(( RB - VM * 1024 )); [ "$DIFF" -lt 0 ] && DIFF=$(( 0 - DIFF ))
+    if [ "$DIFF" -le $(( 2 * SEITE_B )) ]; then
+      ok "RSS gegen VmRSS nach ${MB} MB: statm=${RB} B, VmRSS=${VM} kB, Abweichung ${DIFF} B (<= 2 Seiten)"
+    else
+      nok "RSS gegen VmRSS nach ${MB} MB: statm=${RB} B, VmRSS=${VM} kB, Abweichung ${DIFF} B"
+    fi
+  else
+    nok "RSS gegen VmRSS nach ${MB} MB: nicht lesbar (rss='$RB' vmrss='$VM')"
+  fi
+done
 
 # 4. Riesenseiten A/B
 OHNE="$("$PROBE" huge 64 ohne | wert anon_huge_kb)"
