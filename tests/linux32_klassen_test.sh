@@ -164,9 +164,11 @@ laufe widths x64 "" "" && pruef widths x64 "$WID"
 laufe widths i386 linux-i386 "" && pruef widths i386 "$WID"
 laufe widths arm32 linux-arm32 "$QEMU_ARM" && pruef widths arm32 "$WID"
 
-# --- Arrays: Elemente 8 Byte, Rundreise gleich, Tag bei 48 -----------------
-ARR="$(printf '%s\n' true 22 33 99 48)"
-laufe arrays x64 "" "" && pruef arrays x64 "$ARR"
+# --- Arrays: pchar-Elemente 4 Byte (ILP32, #2555), int64 8 Byte; Tag bei 36 ---
+# [3]pchar = 12 Byte (ILP32) bzw. 24 Byte (x86-64), [3]int64 = 24 Byte; Tag bei 36 bzw. 48.
+ARR="$(printf '%s\n' true 22 33 99 36)"
+ARR64="$(printf '%s\n' true 22 33 99 48)"
+laufe arrays x64 "" "" && pruef arrays x64 "$ARR64"
 laufe arrays i386 linux-i386 "" && pruef arrays i386 "$ARR"
 laufe arrays arm32 linux-arm32 "$QEMU_ARM" && pruef arrays arm32 "$ARR"
 

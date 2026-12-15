@@ -1256,6 +1256,7 @@ pub type IRLower = class {
   // Loop control (for break/continue)
   loopExitLabel: int64;
   loopContLabel: int64;
+  litIdxW: int64;   // #2555: Elementbreite fuer ein Array-Literal (0 = acht Byte), vom Deklarationstyp gesetzt
   
   // Return value temp (for functions with non-void return)
   retValTemp: int64;
@@ -4104,12 +4105,25 @@ pub type IRLower = class {
     return self._nachGleit(temp, wert, self._tnGleit(tn));
   }
 
+  // #2555: Ein Argument auswerten. Ein Array-Literal nimmt die Elementbreite
+  // des Parametertyps (decl/pi), damit Aufrufer und Callee dieselbe
+  // Schrittweite rechnen; alle anderen Argumente unveraendert.
+  fn _lowerArg(decl: int64, pi: int64, a: int64): int64 {
+    if self.nodeKind(a) != NK_ARRAY_LIT { return self.lowerExpr(a); }
+    self.litIdxW := self._idxBreiteTyp(self._arrElemTyp(self._paramTypNode(decl, pi)));
+    var t: int64 := self.lowerExpr(a);
+    self.litIdxW := 0;
+    return t;
+  }
+
   fn _irArgsLegen(arg0: int64, base: int64, start: int64, decl: int64): int64 {
     var i: int64 := start;
     var a: int64 := arg0;
     var pi: int64 := 0;
     while a >= 0 {
-      var t: int64 := self.lowerExpr(a);
+      // #2555: ein Array-Literal als Argument nimmt die Elementbreite des
+      // Parametertyps, damit Aufrufer und Callee dieselbe Schrittweite rechnen.
+      var t: int64 := self._lowerArg(decl, pi, a);
       t := self._argNachGleit(decl, pi, a, t);   // #2219
       self.irAddInstrDirect(IRO_STORE_LOCAL, base + i, t, -1, 0);
       i := i + 1;
@@ -4150,7 +4164,7 @@ pub type IRLower = class {
     var fbArgCnt: int64 := 0;
     var fbArg: int64 := arg0;
     while fbArg >= 0 {
-      var fbATemp: int64 := self.lowerExpr(fbArg);
+      var fbATemp: int64 := self._lowerArg(fbVorDecl, fbArgCnt, fbArg);   // #2555
       // #2219: Gleitkomma-Parameter, ganzzahliges Argument -> wandeln.
       fbATemp := self._argNachGleit(fbVorDecl, fbArgCnt, fbArg, fbATemp);
       self.irAddInstrDirect(IRO_STORE_LOCAL, fbArgBase + fbArgCnt, fbATemp, -1, 0);
@@ -10039,7 +10053,7 @@ pub type IRLower = class {
     }
     // ARM64-FIX: war Stub. base = Array-Pointer (aus IRO_ALLOC), idx = Index.
     // emitLoadIdx: LDR dest, [base, idx, LSL #3] (8-Byte-Elemente).
-    self.irAddInstrDirect(IRO_LOAD_IDX, dest, base, idx, 0);
+    self.irAddInstrDirect(IRO_LOAD_IDX, dest, base, idx, self._idxBreite(self.nodeC0(expr)));   // #2555
     return dest;
   }
 
@@ -10286,17 +10300,36 @@ pub type IRLower = class {
   // Linearscan aus `_wertStructBytes` vorweg.
   fn _aggrElemBytes(et: int64): int64 {
     if et < 0 { return 0; }
-    // #2552: Die Indexierung (IRO_LOAD_IDX/STORE_IDX) rechnet mit acht Byte je
-    // Element. Ein Zeigerelement bliebe auf ILP32 bei vier Byte, und `p[1]`
-    // landete mitten im naechsten Feld. Darum behaelt ein Zeigerelement acht
-    // Byte; nur das Skalarfeld selbst wird halbiert.
-    if self._zeigerBreite(et) != 0 { return 8; }
+    // #2555: Zeigerelemente (pchar, Klassenreferenz) sind auf ILP32 vier Byte,
+    // wie die Indexierung sie auch liest (_idxBreite). Auf den 64-Bit-Zielen
+    // liefert _zeigerBreite 0; dort bleibt es bei der Typbreite (8).
+    if self._zeigerBreite(et) != 0 { return 4; }
     if self.nodeKind(et) == NK_TYPE_NAME && self._istSkalarTypName(et) != 0 {
       return self.fieldTypeSize(et);
     }
     var w: int64 := self._wertStructBytes(et);
     if w > 0 { return w; }
     return self.fieldTypeSize(et);
+  }
+
+  // #2555: Elementbreite einer Indexierung, EINE Rechnung fuer Lesen, Schreiben und
+  // Literale. Auf ILP32 vier Byte fuer int32, uint32, pchar und Klassenreferenzen
+  // (Bit 256 = Vorzeichenerweiterung beim Laden, nur int32); sonst 0 = acht Byte.
+  // Auf den 64-Bit-Zielen immer 0: deren Erzeugnisse bleiben byte-gleich.
+  fn _idxBreite(arrNode: int64): int64 {
+    if self._ilp32() == 0 || arrNode < 0 { return 0; }
+    return self._idxBreiteTyp(self._arrElemTyp(self._exprTypeNode(arrNode)));
+  }
+
+  fn _idxBreiteTyp(et: int64): int64 {
+    if self._ilp32() == 0 || et < 0 { return 0; }
+    if self._zeigerBreite(et) != 0 { return 4; }
+    if self.nodeKind(et) != NK_TYPE_NAME { return 0; }
+    var ibV: pchar := self.nodeSVal(et);
+    var ibL: int64 := self.nodeSLen(et);
+    if self.seq(ibV, ibL, "int32", 5) || self.seq(ibV, ibL, "i32", 3) { return 4 + 256; }
+    if self.seq(ibV, ibL, "uint32", 6) || self.seq(ibV, ibL, "u32", 3) { return 4; }
+    return 0;
   }
 
   fn _inlineFeldBytes(tn: int64): int64 {
@@ -11907,6 +11940,9 @@ pub type IRLower = class {
     if t == 12 { return "android-arm64"c; }
     if t == 13 { return "android-x86"c; }
     if t == 14 { return "lyxos"c; }
+    // #2555 (F8): Ziele ab 15 (linux-arm32, linux-i386, wasm32, stablehlo) kannte
+    // diese Tabelle nicht und meldete sich als x86_64. ZielName ist die Quelle.
+    if t >= 15 { return ZielName(t); }
     return "x86_64"c;
   }
 
@@ -12209,7 +12245,14 @@ pub type IRLower = class {
       }
       if vdInit >= 0 {
         if self.clVdSatz != 0 { self.clSatzKontext := 1; }
+        // #2555: ein Array-Literal als Startwert nimmt die Elementbreite des
+        // Deklarationstyps; verschachtelte Literale erben sie nicht (siehe
+        // _lowerArrayLit, das sie beim Eintritt zuruecksetzt).
+        if self.nodeKind(vdInit) == NK_ARRAY_LIT {
+          self.litIdxW := self._idxBreiteTyp(self._arrElemTyp(self._genSubst(self.nodeC0(stmt))));
+        }
         var vdTemp: int64 := self.lowerExpr(vdInit);
+        self.litIdxW := 0;
         // #2139: auf die deklarierte Breite kuerzen, bevor der Wert im
         // 64-Bit-Slot landet (x86: cg_emitNarrowRax, #1151).
         vdTemp := self._schmalKuerzen(vdTemp, self._genSubst(self.nodeC0(stmt)));
@@ -12665,6 +12708,9 @@ pub type IRLower = class {
   // `[base + idx*8]`) kennt keinen Kopf, so wie bei jedem anderen Array
   // dieses Weges.
   fn _lowerArrayLit(expr: int64): int64 {
+    // #2555: die Breite gilt nur fuer DIESES Literal; Elemente lesen 0.
+    var litW: int64 := self.litIdxW;   // Imm wie bei Lesen/Schreiben: 0 = acht Byte
+    self.litIdxW := 0;
     var cnt: int64 := 0;
     var el: int64 := self.nodeC0(expr);
     while el >= 0 { cnt := cnt + 1; el := self.nodeNext(el); }
@@ -12677,8 +12723,11 @@ pub type IRLower = class {
       i := i + 1;
       el := self.nodeNext(el);
     }
+    // #2555: Elementbreite aus dem Deklarationstyp bzw. Parametertyp (litIdxW).
+    var litSt: int64 := litW & 255;
+    if litSt == 0 { litSt := 8; }
     var szT: int64 := self.allocTemp();
-    self.irAddInstrDirect(IRO_CONST_INT, szT, -1, -1, 16 + cnt * 8);
+    self.irAddInstrDirect(IRO_CONST_INT, szT, -1, -1, 16 + cnt * litSt);
     var p: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_ALLOC, p, szT, -1, 0);
     var cntT: int64 := self.allocTemp();
@@ -12692,8 +12741,9 @@ pub type IRLower = class {
     i := 0;
     while i < cnt {
       var ixE: int64 := self.allocTemp();
-      self.irAddInstrDirect(IRO_CONST_INT, ixE, -1, -1, 2 + i);
-      self.irAddInstrDirect(IRO_STORE_IDX, ixE, peek64(vals + i * 8), p, 0);
+      // Element i liegt bei 16 + i*Breite; der Index ist diese Adresse durch die Breite.
+      self.irAddInstrDirect(IRO_CONST_INT, ixE, -1, -1, 16 / litSt + i);
+      self.irAddInstrDirect(IRO_STORE_IDX, ixE, peek64(vals + i * 8), p, litW);
       i := i + 1;
     }
     free(vals, (cnt + 1) * 8);
@@ -13476,11 +13526,11 @@ pub type IRLower = class {
           } else if aiInl > 0 {
             // Skalare Elemente eines Inline-Feldes: Schrittweite acht wie
             // beim Lesen, aber ohne Kopfzuschlag.
-            self.irAddInstrDirect(IRO_STORE_IDX, aiIdx, valTemp, aiBase, 0);
+            self.irAddInstrDirect(IRO_STORE_IDX, aiIdx, valTemp, aiBase, self._idxBreite(self.nodeC0(target)));   // #2555
           } else {
             // #2262: hinter den {cap,len}-Kopf, wie beim Lesen (lowerIndex).
             aiBase := self._elemBasis(self.nodeC0(target), aiBase);
-            self.irAddInstrDirect(IRO_STORE_IDX, aiIdx, valTemp, aiBase, 0);
+            self.irAddInstrDirect(IRO_STORE_IDX, aiIdx, valTemp, aiBase, self._idxBreite(self.nodeC0(target)));   // #2555
           }
         }
       }
