@@ -303,9 +303,11 @@ unit main;
 import std.io;
 fn main(): int64 { PrintLn(IntToStr(42)); return 0; }
 E
-uebers bn esp32
-if [ "$RC" != "0" ] && grep -q 'Builtin-ID 16 (IntToStr, StrFromInt, EPrintInt, Inspect)' "$TMP/bn.log"; then ok "#3158 esp32: die Meldung nennt ALLE Namen der ID 16"
-else bad "#3158 esp32: Namen fehlen ($(grep -m1 'Builtin-ID' "$TMP/bn.log" | cut -c1-110))"; fi
+# IntToStr ist auf esp32 seit #3157 umgesetzt, die Namensprobe laeuft daher auf
+# arm-cm4, wo ID 16 weiterhin laut abbricht (Puffer, #1388).
+uebers bn arm-cm4
+if [ "$RC" != "0" ] && grep -q 'Builtin-ID 16 (IntToStr, StrFromInt, EPrintInt, Inspect)' "$TMP/bn.log"; then ok "#3158 arm-cm4: die Meldung nennt ALLE Namen der ID 16"
+else bad "#3158 arm-cm4: Namen fehlen ($(grep -m1 'Builtin-ID' "$TMP/bn.log" | cut -c1-110))"; fi
 # Die Abbildung selbst wird gegen die Belegungsliste geprueft (Wertgleichheit
 # ueber --pruefen, Vollstaendigkeit unten). NICHT gemessen: eine ID OHNE Namen
 # meldet weiter laut -- BuiltinNamenAn druckt dann nichts, die Meldung "Builtin-ID N

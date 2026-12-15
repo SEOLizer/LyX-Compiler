@@ -37,12 +37,9 @@ weist_ab "importC_gibt_es_nicht" \
 fn main(): int64 { return 0; }' "unexpected top-level token"
 
 # Generische TYPEN gibt es seit #2134 (class und struct; Wert gemessen in
-# tests/generics_x86_typen_test.sh). Bis 1.2.15A stand hier ihre Abweisung —
-# ein Test darf keine Luecke voraussetzen. Geblieben ist die Abweisung des
-# generischen INTERFACE, das weiterhin nicht vorgesehen ist.
-weist_ab "generisches_interface_wird_abgewiesen" \
-  'pub type I<T> = interface { fn F(): T; };
-fn main(): int64 { return 0; }' "nur class und struct"
+# tests/generics_x86_typen_test.sh). Das generische INTERFACE ist seit #3161
+# umgesetzt (gemessen in tests/generics_einschr_3161_test.sh); seine frueheren
+# Abweisung wurde hier entfernt, weil ein Test keine Luecke voraussetzen darf.
 
 # `parallel` ist seit SIMD ein Schluesselwort und taugt nicht als Bezeichner.
 weist_ab "parallel_ist_schluesselwort" \

@@ -133,8 +133,9 @@ if dyn:
 print(interp, hex(flags), ','.join(need))
 PY
 )"
-  if [ "$kopf" = "/lib/ld-linux-riscv64-lp64d.so.1 0x5 libm.so.6,libc.so.6,libtest.so" ]; then ok "Erzeugnis: Lader, lp64d-Flags, NEEDED [$kopf]"
-  else nok "Erzeugnis: [$kopf] statt [/lib/ld-linux-riscv64-lp64d.so.1 0x5 libm.so.6,libc.so.6,libtest.so]"; fi
+  # 0x4 statt 0x5: seit #2879 setzt der Emitter EF_RISCV_RVC nicht mehr (keine komprimierten Befehle).
+  if [ "$kopf" = "/lib/ld-linux-riscv64-lp64d.so.1 0x4 libm.so.6,libc.so.6,libtest.so" ]; then ok "Erzeugnis: Lader, lp64d-Flags, NEEDED [$kopf]"
+  else nok "Erzeugnis: [$kopf] statt [/lib/ld-linux-riscv64-lp64d.so.1 0x4 libm.so.6,libc.so.6,libtest.so]"; fi
   if [ -n "$BINDER" ]; then
     aus="$(cd "$TMP" && timeout 60 "$QEMU_RISCV64" "$BINDER" "$TMP/ffi" 2>&1 | tr '\n' '|')"; rc=${PIPESTATUS[0]}
     if [ "$aus" = "$SOLL" ] && [ "$rc" = "0" ]; then ok "FFI gegen clang-Code: [$aus]"

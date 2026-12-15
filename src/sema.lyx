@@ -177,6 +177,7 @@ con SNK_FORMAT_EXPR:     int64 := 86;  // WP-BC-13: expr:width[:decimals]
 con SNK_NULL_COAL:       int64 := 87;  // WP-BC-14: x ?? fallback
 con SNK_SAFE_CAST:       int64 := 88;  // WP-BC-14: x as? T optional cast
 con SNK_SAFE_INDEX:      int64 := 140; // #2821: a?[i] -- Element oder null
+con SNK_TRY_PROP:        int64 := 141; // #3167: e? -- Fehlerweitergabe (ResultInt64)
 con SNK_REGEX_LIT:       int64 := 89;  // WP-BC-15: r"pattern" regex literal
 con SNK_DIM_DECL:        int64 := 90;  // WP-BC-16: dim dimension declaration
 // #1962: Wieviele BASISdimensionen ein Programm haben darf. std/units.lyx
@@ -640,6 +641,7 @@ pub type Sema = class {
   // #1135: Rueckgabetyp der Funktion, die gerade geprueft wird — fuer den
   // Abgleich beim `return`.
   curFnRetType: int64;
+curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   // #1155: Rumpf der Funktion, die gerade geprueft wird. Die Bereichspruefung
   // ueber ein Array-Literal braucht ihn, um zu sehen, ob die Variable im
   // selben Rumpf waechst (push/append) — dann ist die Literal-Laenge keine
@@ -666,6 +668,11 @@ pub type Sema = class {
 
   // WP-L3: Capability-Vererbung
   currModuleCaps:  CapSet;  // C(P) des aktuellen Moduls (aus @capabilities auf main/module)
+  // #3160: Parser der Wurzel-Unit. Ein Typ, den nur die Wurzel kennt, wird
+  // dort instanziiert (GtVorlageEinhaengen), sobald die Unit der Vorlage
+  // importiert ist. gtRootAktiv = 0: kein Wurzel-Parser (Aufrufe ohne Treiber).
+  gtRoot:       Parser;
+  gtRootAktiv:  int64;
   importCapCache:  int64;   // ptr: (nameHash:8, capSetPtr:8) Paare
   importCapCount:  int64;
   importCapCap:    int64;
@@ -727,6 +734,10 @@ pub type Sema = class {
   fn sn_sLen(i: int64): int64   { return peek64(self.sn_off(i) + NODE_OFF_SLEN); }
 
   fn sn_set_c0(i: int64, val: int64) { poke64(self.sn_off(i) + NODE_OFF_C0, val); }
+  // #2835: Typkennung eines Wurfs (Wurfknoten) bzw. einer typisierten catch-Klausel.
+  fn sn_set_iVal(i: int64, val: int64) { poke64(self.sn_off(i) + NODE_OFF_IVAL, val); }
+  // #2835 Stufe B: Typknoten der Wurfnutzlast (c1 am Wurfknoten).
+  fn sn_set_c1(i: int64, val: int64) { poke64(self.sn_off(i) + NODE_OFF_C1, val); }
 
   // Token line number (SEMA_TOK_SIZE = 40; line at +32)
   fn sn_tokLine(i: int64): int64 { return peek64(self.pToks + i * SEMA_TOK_SIZE + TOK_OFF_LINE); }
@@ -804,6 +815,38 @@ pub type Sema = class {
 
   fn _symHash(name: pchar, nameLen: int64): int64 {
     return self._symHashVoll(name, nameLen) & (SEMA_SYMH_BUCKETS - 1);
+  }
+
+  // #2835 Stufe B: Typkennung eines Struct-Typs im Typfilter -- 30-Bit-Hash des
+  // Namens, mit gesetztem Bit 30, damit sie nie einen TY_-Wert trifft. Hash statt
+  // Zaehler, weil Units getrennt uebersetzt werden und Werfer und Faenger sich
+  // nur ueber den Namen kennen.
+  // shortcut: 30-Bit-Hash, zwei Strukturnamen mit gleichem Hash faengen sich
+  // gegenseitig -- bei Bedarf Namen im Wurf mitfuehren.
+  fn _exnTypKennung(name: pchar, nameLen: int64): int64 {
+    var h: int64 := 5381;
+    var i: int64 := 0;
+    while (i < nameLen) {
+      h := (h * 33 + peek8((name as int64) + i)) & 0x3FFFFFFF;
+      i := i + 1;
+    }
+    return 0x40000000 | h;
+  }
+
+  // #2835 Stufe B: Typknoten (NK_TYPE_NAME) des Bezeichners im Wurf, -1 wenn er
+  // kein Bezeichner mit deklariertem Typ ist (Parameter, Variable, Fangvariable).
+  fn _wurfTypKnoten(ni: int64): int64 {
+    if (ni < 0 || self.sn_kind(ni) != SNK_IDENT) { return -1; }
+    var si: int64 := self.Lookup(self.sn_sVal(ni), self.sn_sLen(ni));
+    if (si < 0) { return -1; }
+    var sk: int64 := self.SymKind(si);
+    if (sk != SYM_VAR && sk != SYM_PARAM) { return -1; }
+    var d: int64 := self.SymNodeIdx(si);
+    if (d < 0) { return -1; }
+    var tn: int64 := self.sn_c0(d);
+    if (self.sn_kind(d) == SNK_CATCH) { tn := self.sn_c1(d); }
+    if (tn < 0 || self.sn_kind(tn) != SNK_TYPE_NAME) { return -1; }
+    return tn;
   }
 
   fn _pushSym(name: pchar, nameLen: int64, kind: int64, typeId: int64, nodeIdx: int64) {
@@ -1680,6 +1723,7 @@ pub type Sema = class {
       if (ct < 0) { ct := self.sn_c0(ni); }
       return self.ResolveType(ct);
     }
+    if (k == SNK_TRY_PROP) { return TY_INT64; }   // #3167: der Wert eines ResultInt64
     if (k == SNK_IDENT) {
       var si: int64 := self.Lookup(self.sn_sVal(ni), self.sn_sLen(ni));
       if (si < 0) { return TY_UNKNOWN; }
@@ -2717,6 +2761,24 @@ pub type Sema = class {
   }
 
   // #2174: Zeitmessung der Importverarbeitung, nur die aeusserste Ebene.
+  // #3160: Nach dem Import einer Unit die Fremdnennungen der WURZEL-Unit
+  // bedienen, die diese Unit als Vorlage haben. Nur wenn die Wurzel gerade
+  // liest (ihre Knoten sind dann die aktuellen); Arena und Zaehler danach neu
+  // holen, weil das Anlegen Knoten in der Arena der Wurzel-Unit ergaenzt.
+  fn _sema_gtVorlage(modName: pchar, modLen: int64) {
+    if (self.gtRootAktiv == 0) { return; }
+    if (self.pNodes != self.gtRoot.nodes) { return; }
+    var rv: int64 := GvSuche(modName, modLen);
+    if (rv == 0) { return; }
+    self.gtRoot.GtVorlageEinhaengen(rv);
+    self.pNodes := self.gtRoot.nodes;
+    self.pNodeCount := self.gtRoot.nodeCount;
+    if (self.gtRoot.hadError != 0) {
+      self.hadError   := 1;
+      self.errorCount += 1;
+    }
+  }
+
   fn _sema_processImport(modName: pchar, modLen: int64, importNi: int64) {
     if (self.zlAktiv == 0) { self._sema_processImportKern(modName, modLen, importNi); return; }
     self.zlTiefe += 1;
@@ -3046,6 +3108,7 @@ pub type Sema = class {
     // (vier Faelle in tests/lyu_layout_*). Die Ausnahme steht auf BEIDEN
     // Seiten: hier und im Codegen (lyuText == 0).
     if (p.hadError == 0 && semaAusLyu == 0) {
+      GvRegistriere(modName, modLen, p);   // #3160: Vorlagen fuer die Wurzel-Unit
       // #2314: dazu der Pfad, den DIESER Lauf geoeffnet hat. Der Codegen
       // oeffnet die Datei beim Treffer nicht mehr und kennt ihn sonst nicht;
       // `@embed`/`@resource` einer Bibliothek gelten relativ zu IHRER Datei
@@ -4691,6 +4754,15 @@ pub type Sema = class {
     if (bop == 89 || bop == 90 || bop == 91 || bop == 93 || bop == 94) { bits := 1; }
     if (arith == 0 && bits == 0) { return; }
 
+    // #3161: Rechnung auf einem Klassen- oder Interface-Operanden. Ohne diese
+    // Pruefung laeuft `a + b` auf zwei Interface-Referenzen still als
+    // Zeigersumme durch (_binopTypeOf kennt den Typ nicht, also wird nichts
+    // beurteilt). Vergleiche (== !=) bleiben erlaubt: Identitaet, Null.
+    if (self._klassenOperatorFehlt(self.sn_c0(ni), self.sn_c1(ni), bop) != 0) {
+      self._errorNode("#3161: Rechenoperator auf einem Klassen- oder Interface-Typ. Ein Objekt hat keine Arithmetik; die Zahl nach der Umwandlung rechnen"c, ni);
+      return;
+    }
+
     var lt: int64 := self._binopTypeOf(self.sn_c0(ni));
     var rt: int64 := self._binopTypeOf(self.sn_c1(ni));
     if (lt == TY_UNKNOWN || rt == TY_UNKNOWN) { return; }
@@ -4714,6 +4786,46 @@ pub type Sema = class {
     if (bits != 0 && lb != 0 && rb != 0 && (bop == 89 || bop == 90 || bop == 91)) { return; }
 
     self._errBinop(ni, bop, lt, rt);
+  }
+
+  // #3161: Klassen- und Interface-Operanden. Die Ueberladung (examples/basics/
+  // operator_overloading) fuehrt `a + b` als a.Add(b) auf dem LINKEN Operanden
+  // aus: fehlt die Methode in dessen Klasse (samt Eltern), ist die Rechnung
+  // eine stille Zeigersumme und wird laut abgewiesen. Ein rechter Klassen-
+  // operand hat keine Dispatch-Stelle, also ebenfalls. Unentscheidbar (Typ
+  // importiert, Methodenaufruf) bleibt still, wie in den uebrigen Pruefungen.
+  fn _klassenOperatorFehlt(l: int64, r: int64, bop: int64): int64 {
+    var lsym: int64 := self._exprUserSym(l);
+    if (lsym >= 0 && self.SymKind(lsym) == SYM_TYPE) {
+      var decl: int64 := self.SymNodeIdx(lsym);
+      if (decl < 0) { return 0; }
+      var mn: pchar := "";
+      if (bop == 70) { mn := "Add"c; }
+      else if (bop == 71) { mn := "Sub"c; }
+      else if (bop == 72) { mn := "Mul"c; }
+      else if (bop == 73) { mn := "Div"c; }
+      else if (bop == 74) { mn := "Mod"c; }
+      else { return 1; }
+      if (self._klasseHatMethode(decl, mn, 3) == 0) { return 1; }
+      return 0;
+    }
+    // Rechter Klassenoperand nur, wenn der linke Typ sicher bekannt ist (Zahl,
+    // Zeichenkette): `(a + b) + c` hat einen Ueberladungs-Ergebnistyp, den
+    // _binopTypeOf nicht kennt, und bleibt still.
+    var lt: int64 := self._binopTypeOf(l);
+    if (lt == TY_UNKNOWN || lt == TY_USER) { return 0; }
+    if (self._istKlassenOperand(r) != 0) { return 1; }
+    return 0;
+  }
+
+  // #3161: Ist der Operand ein Name, Feld oder freier Aufruf mit Klassen- oder
+  // Interface-Typ? Enum und Struct zaehlen nicht (eigene Regeln). Ein
+  // Methodenaufruf ist nicht erfasst: _exprUserSym liefert dafuer -1.
+  fn _istKlassenOperand(ni: int64): int64 {
+    var sym: int64 := self._exprUserSym(ni);
+    if (sym < 0) { return 0; }
+    if (self.SymKind(sym) == SYM_TYPE) { return 1; }
+    return 0;
   }
 
   // Meldung: "Operator +: pchar und pchar (Verkettung: StrConcat(a, b))".
@@ -4902,14 +5014,42 @@ pub type Sema = class {
     // und das naechste Datum. Vier Namen und nicht einer, weil Variante
     // (802.3 vs. Castagnoli) und Breite am Befehl haengen; die
     // Variantenverwechslung war in diesem Baum schon ein Bug (PR #799).
+    if (self._strNEq(nm, nl, "riscv_hwprobe"c, 13)) { return 5; }   // #2880
+    if (self._strNEq(nm, nl, "clmul"c, 5))         { return 2; }   // #2884
+    if (self._strNEq(nm, nl, "clmulh"c, 6))        { return 2; }   // #2884
+    if (self._strNEq(nm, nl, "xperm8"c, 6))        { return 2; }   // #2886
+    if (self._strNEq(nm, nl, "sha256_sig0"c, 11))   { return 1; }   // #2886
+    if (self._strNEq(nm, nl, "sha256_sig1"c, 11))   { return 1; }   // #2886
+    if (self._strNEq(nm, nl, "sha256_sum0"c, 11))   { return 1; }   // #2886
+    if (self._strNEq(nm, nl, "sha256_sum1"c, 11))   { return 1; }   // #2886
     if (self._strNEq(nm, nl, "crc32b"c, 6))        { return 2; }
     if (self._strNEq(nm, nl, "crc32x"c, 6))        { return 2; }
     if (self._strNEq(nm, nl, "crc32cb"c, 7))       { return 2; }
     if (self._strNEq(nm, nl, "crc32cx"c, 7))       { return 2; }
+    // #2866: CRC-32C (Castagnoli) ueber einen Speicherbereich -- Adresse und
+    // Laenge. Ein getrennter Name, weil die IEEE-802.3-Rechnung (crc32) den
+    // Bestand traegt und die beiden Polynome nicht austauschbar sind.
+    if (self._strNEq(nm, nl, "crc32c"c, 6))        { return 2; }
+    // #2867: mxcsr_set braucht den Wert; mxcsr_get hat keine Argumente.
+    if (self._strNEq(nm, nl, "mxcsr_set"c, 9))     { return 1; }
+    // #2876: fpcr_set/fpsr_set brauchen den Wert.
+    if (self._strNEq(nm, nl, "fpcr_set"c, 8))      { return 1; }
+    if (self._strNEq(nm, nl, "fpsr_set"c, 8))      { return 1; }
+    // #2863: BMI1/BMI2. Zwei Argumente: andn, pext, pdep; eines: blsi, blsr, blsmsk.
+    if (self._strNEq(nm, nl, "andn"c, 4))         { return 2; }
+    if (self._strNEq(nm, nl, "pext"c, 4))         { return 2; }
+    if (self._strNEq(nm, nl, "pdep"c, 4))         { return 2; }
+    if (self._strNEq(nm, nl, "blsi"c, 4))         { return 1; }
+    if (self._strNEq(nm, nl, "blsr"c, 4))         { return 1; }
+    if (self._strNEq(nm, nl, "blsmsk"c, 6))       { return 1; }
     // #2874: Mehrwortarithmetik. Vier Argumente, Rueckgabe ist der Uebertrag.
     if (self._strNEq(nm, nl, "mp_add"c, 6))        { return 4; }
     if (self._strNEq(nm, nl, "mp_sub"c, 6))        { return 4; }
     if (self._strNEq(nm, nl, "mp_mul_add"c, 10))   { return 4; }
+    // #2878: Punktprodukt-Akkumulation, drei Zeiger (Akkumulator, a, b).
+    if (self._strNEq(nm, nl, "dot_s8"c, 6))        { return 3; }
+    if (self._strNEq(nm, nl, "dot_u8"c, 6))        { return 3; }
+    if (self._strNEq(nm, nl, "dot_us8"c, 7))       { return 3; }
     // #2669 Stufe 1: Vektor-Builtins. Traeger ist der SPEICHER (Weg 1 des
     // Issues), weil ein Vektorwert laut der Messung aus #2521 nicht ueber eine
     // Anweisungsgrenze in xmm leben darf. Darum nehmen die Operationen
@@ -6168,6 +6308,7 @@ pub type Sema = class {
         self._sema_wildcardImport(name, nlen);
       } else {
         self._sema_processImport(name, nlen, ni);
+        self._sema_gtVorlage(name, nlen);   // #3160
       }
     } else if (k == SNK_DIM_DECL) {
       self._pushSym(name, nlen, SYM_TYPE, TY_USER, ni);
@@ -6833,6 +6974,16 @@ pub type Sema = class {
         elem := self.sn_next(elem);
       }
 
+    } else if (k == SNK_TRY_PROP) {
+      // #3167: `e?` nur auf einem ResultInt64 in einer Funktion, die ein
+      // ResultInt64 zurueckgibt -- der Fehlerzweig gibt den Operanden unveraendert
+      // weiter. Jeder andere Fall wird laut abgewiesen.
+      self._checkExpr(self.sn_c0(ni));
+      if (self._resultOperandTypNode(self.sn_c0(ni)) < 0) {
+        self._errorNode("`?` braucht einen ResultInt64-Operanden (#3167)", ni);
+      } else if (self._fnRetTypNode() < 0 || self._strNEq(self.sn_sVal(self._fnRetTypNode()), self.sn_sLen(self._fnRetTypNode()), "ResultInt64"c, 11) == 0) {
+        self._errorNode("`?` nur in einer Funktion, die ResultInt64 zurueckgibt (#3167)", ni);
+      }
     } else if (k == SNK_SAFE_INDEX) {
       // #2821: Basis und Index pruefen. c2 traegt denselben Zugriff noch
       // einmal als SNK_INDEX (der Parser legt ihn fuer die Backends an) --
@@ -7344,37 +7495,53 @@ pub type Sema = class {
       // c0 = try block, c1 = catch chain, c2 = finally block
       self._checkStmt(self.sn_c0(ni));
       var cat: int64 := self.sn_c1(ni);
-      var catN: int64 := 0;
+      var catAllOff: int64 := 0;
       while (cat >= 0) {
-        catN += 1;
-        // #1147: Es gibt keine Typunterscheidung zur Laufzeit — der geworfene
-        // Wert ist ein rohes Maschinenwort ohne Kennung. Mehrere Klauseln
-        // liefen deshalb ALLE nacheinander, statt dass eine ausgewaehlt wird.
-        // Das ist der stille Fehlgriff, den die Typangabe seit #1147 nahelegt;
-        // also melden statt etwas Plausibles zu tun.
-        if (catN == 2) {
-          self._errorNode("mehrere catch-Klauseln: der geworfene Wert traegt keine Typkennung, es wird nicht ausgewaehlt — eine Klausel schreiben und im Rumpf unterscheiden", cat);
+        // #2835: Die Klausel ohne Typ faengt alles und steht daher zuletzt;
+        // eine spaetere waere nie erreichbar.
+        if (catAllOff != 0) {
+          self._errorNode("catch ohne Typ muss die letzte Klausel sein (#2835): diese Klausel waere nie erreichbar", cat);
         }
+        if (self.sn_c1(cat) < 0) { catAllOff := 1; }
         self._checkStmt(cat);
+        // #2835: jeder Typ hoechstens einmal. Der Vergleich laeuft ueber die
+        // Typkennung, die SNK_CATCH eben gesetzt hat.
+        if (self.sn_c1(cat) >= 0 && exn_typisiert != 0) {
+          var vor: int64 := self.sn_c1(ni);
+          while (vor >= 0 && vor != cat) {
+            if (self.sn_c1(vor) >= 0 && self.sn_iVal(vor) == self.sn_iVal(cat)) {
+              self._errorNode("doppelte catch-Klausel fuer denselben Typ (#2835): die zweite waere nie erreichbar", cat);
+            }
+            vor := self.sn_next(vor);
+          }
+        }
         cat := self.sn_next(cat);
       }
       if (self.sn_c2(ni) >= 0) { self._checkStmt(self.sn_c2(ni)); }
     } else if (k == SNK_CATCH) {
       // c0 = catch block, sVal = Name der Bindung, c1 = deklarierter Typ (#1147)
       self._pushScope();
-      if (self.sn_sLen(ni) > 0) {
-        // Ohne Typangabe ist der geworfene Wert das rohe Maschinenwort —
-        // `throw` nimmt int64 wie pchar, eine Typangabe ist die einzige
-        // Auskunft darueber. Fehlt sie, gilt int64.
-        var exTid: int64 := TY_INT64;
-        var exTyNi: int64 := self.sn_c1(ni);
-        if (exTyNi >= 0) {
-          exTid := self.ResolveType(exTyNi);
-          if (exTid == TY_UNKNOWN) {
-            self._errorNodeName("unknown type in catch clause", ni, self.sn_sVal(exTyNi), self.sn_sLen(exTyNi));
-            exTid := TY_INT64;
-          }
+      // Ohne Typangabe ist der geworfene Wert das rohe Maschinenwort —
+      // `throw` nimmt int64 wie pchar, eine Typangabe ist die einzige
+      // Auskunft darueber. Fehlt sie, gilt int64.
+      var exTid: int64 := TY_INT64;
+      var exTyNi: int64 := self.sn_c1(ni);
+      if (exTyNi >= 0) {
+        exTid := self.ResolveType(exTyNi);
+        if (exTid == TY_UNKNOWN) {
+          self._errorNodeName("unknown type in catch clause", ni, self.sn_sVal(exTyNi), self.sn_sLen(exTyNi));
+          exTid := TY_INT64;
         }
+        // #2835: die Typkennung der Klausel -- der Wurf vergleicht sie. Ein
+        // Struct-Typ (TY_USER) ist nicht eindeutig; er traegt den Namenshash
+        // (Stufe B), damit eine Struct-Klausel nur den gleichnamigen Wurf faengt.
+        if (exTid == TY_USER) {
+          self.sn_set_iVal(ni, self._exnTypKennung(self.sn_sVal(exTyNi), self.sn_sLen(exTyNi)));
+        } else {
+          self.sn_set_iVal(ni, exTid);
+        }
+      }
+      if (self.sn_sLen(ni) > 0) {
         self._pushSym(self.sn_sVal(ni), self.sn_sLen(ni), SYM_VAR, exTid, ni);
       }
       self._checkStmt(self.sn_c0(ni));
@@ -7509,6 +7676,28 @@ pub type Sema = class {
     } else if (k == SNK_THROW) {
       // c0 = thrown expression
       self._checkExpr(self.sn_c0(ni));
+      // #2835: mit dem Typfilter traegt jeder Wurf seine Typkennung. Ist der
+      // Typ aus dem Ausdruck nicht bestimmbar, wird laut abgewiesen -- ein
+      // geratener Typ faengt die falsche Klausel.
+      if (exn_typisiert != 0) {
+        var wt: int64 := self._inferExprType(self.sn_c0(ni));
+        if (wt == TY_UNKNOWN) {
+          self._errorNode("Wurftyp nicht bestimmbar: mit mehreren catch-Klauseln braucht jeder Wurf einen bekannten Typ (#2835)", ni);
+        }
+        if (wt == TY_USER) {
+          // Stufe B: die Nutzlast wird nach Typ kopiert, also braucht der Wurf den
+          // Typknoten. Nur ein Bezeichner mit deklariertem Typ ist bestimmbar.
+          var wtn: int64 := self._wurfTypKnoten(self.sn_c0(ni));
+          if (wtn < 0) {
+            self._errorNode("Struct-Wurf im Typfilter nur von einem Bezeichner mit deklariertem Typ (#2835 Stufe B)", ni);
+          } else {
+            self.sn_set_c1(ni, wtn);
+            self.sn_set_iVal(ni, self._exnTypKennung(self.sn_sVal(wtn), self.sn_sLen(wtn)));
+          }
+        } else {
+          self.sn_set_iVal(ni, wt);
+        }
+      }
     // WP-16: isType expression (x is Type)
     } else if (k == SNK_IS_EXPR) {
       // c0 = expression, c1 = type to check
@@ -8635,11 +8824,35 @@ pub type Sema = class {
     }
   }
 
+  // #3167: Typknoten des Operanden von `e?`: Bezeichner mit deklariertem Typ oder
+  // Aufruf einer hier deklarierten Funktion. -1, wenn nicht ResultInt64.
+  fn _resultOperandTypNode(e: int64): int64 {
+    var tn: int64 := self._wurfTypKnoten(e);
+    if (tn < 0 && self.sn_kind(e) == SNK_CALL && self.sn_iVal(e) == 0) {
+      var fi: int64 := self.Lookup(self.sn_sVal(e), self.sn_sLen(e));
+      if (fi >= 0 && self.SymKind(fi) == SYM_FUNC) {
+        var fd: int64 := self.SymNodeIdx(fi);
+        if (fd >= 0 && self.sn_kind(fd) == SNK_FUNC_DECL) { tn := self.sn_c1(fd); }
+      }
+    }
+    if (tn < 0 || self.sn_kind(tn) != SNK_TYPE_NAME) { return -1; }
+    if (self._strNEq(self.sn_sVal(tn), self.sn_sLen(tn), "ResultInt64"c, 11) == 0) { return -1; }
+    return tn;
+  }
+
+  // #3167: Rueckgabetypknoten der umgebenden Funktion (-1 ausserhalb).
+  fn _fnRetTypNode(): int64 {
+    if (self.curFnRetNode < 0 || self.sn_kind(self.curFnRetNode) != SNK_TYPE_NAME) { return -1; }
+    return self.curFnRetNode;
+  }
+
   fn _checkFuncDecl(ni: int64) {
     self._pushScope();
     // #1135: Rueckgabetyp merken (und den der umgebenden Funktion retten —
     // Lyx kennt geschachtelte Funktionen).
     var savedRetType: int64 := self.curFnRetType;
+    var savedRetNode: int64 := self.curFnRetNode;
+    self.curFnRetNode := self.sn_c1(ni);
     self.curFnRetType := self.ResolveType(self.sn_c1(ni));
     var savedFnBody: int64 := self.curFnBody;      // #1155
     self.curFnBody := self.sn_c2(ni);
@@ -8804,6 +9017,7 @@ pub type Sema = class {
     }
 
     self.curFnRetType := savedRetType;   // #1135
+    self.curFnRetNode := savedRetNode;   // #3167
     self.curFnBody    := savedFnBody;    // #1155
     self._popScope();
   }
@@ -10575,15 +10789,42 @@ pub type Sema = class {
     // AES-NI (#2383) und GHASH (#2390): Builtin = Instruktion, Unit = Zusage.
     self._regBuiltin("fma");
     // #2872
+    self._regBuiltin("riscv_hwprobe");   // #2880
+    self._regBuiltin("clmul");           // #2884
+    self._regBuiltin("clmulh");          // #2884
+    self._regBuiltin("xperm8");          // #2886
+    self._regBuiltin("sha256_sig0");   // #2886
+    self._regBuiltin("sha256_sig1");   // #2886
+    self._regBuiltin("sha256_sum0");   // #2886
+    self._regBuiltin("sha256_sum1");   // #2886
     self._regBuiltin("crc32b");
     self._regBuiltin("crc32x");
     self._regBuiltin("crc32cb");
     self._regBuiltin("crc32cx");
+    self._regBuiltin("crc32c");   // #2866
+    // #2867: MXCSR -- Rundungsmodus, FTZ/DAZ, Sticky-Flags. Thread-Zustand.
+    self._regBuiltin("mxcsr_get");
+    self._regBuiltin("mxcsr_set");
+    // #2876: FPCR/FPSR (arm64). Gegenstueck zu mxcsr_* auf x86-64.
+    self._regBuiltin("fpcr_get");
+    self._regBuiltin("fpcr_set");
+    self._regBuiltin("fpsr_get");
+    self._regBuiltin("fpsr_set");
+    // #2863: BMI1/BMI2 -- Zusage ueber @cpu(bmi1|bmi2) bzw. --target-cpu, Rueckfall ohne.
+    self._regBuiltin("andn");
+    self._regBuiltin("blsi");
+    self._regBuiltin("blsr");
+    self._regBuiltin("blsmsk");
+    self._regBuiltin("pext");
+    self._regBuiltin("pdep");
     // #2874: Der Uebertrag ist Zustand zwischen zwei Operationen, kein Wert --
     // darum ist der Schnitt das ARRAY und nicht das Wort. Ein Builtin je
     // Wortschritt muesste ihn ueber den Speicher fuehren, und genau das rechnet
     // std/i128.lyx heute in Lyx. ADCS/SBCS und MUL/UMULH sind
     // AArch64-Grundbestand, es gibt also keine Merkmalsfrage.
+    self._regBuiltin("dot_s8");
+    self._regBuiltin("dot_u8");
+    self._regBuiltin("dot_us8");
     self._regBuiltin("mp_add");
     self._regBuiltin("mp_sub");
     self._regBuiltin("mp_mul_add");
@@ -10596,6 +10837,13 @@ pub type Sema = class {
     self._regBuiltin("FileSize");
     self._regBuiltin("FileWriteAll");
     self._regBuiltin("VerifyIntegrity");   // #1363
+    self._regBuiltin("is_tmr");            // #2909: Konstante zur Uebersetzungszeit
+    self._regBuiltin("McdcAuswertungen");  // #2943: Zaehlerstand je Entscheidung
+    self._regBuiltin("McdcWahr");          // #2943
+    self._regBuiltin("TmrFaultR12");       // #2924 Testhook (--tmr-fault)
+    self._regBuiltin("TmrFaultR13");
+    self._regBuiltin("TmrFaultR14");
+    self._regBuiltin("TmrGekippt");        // #2911: nur lesend, ohne Heilung
     self._regBuiltin("GetArgC");
     self._regBuiltin("GetArgV");
     self._regBuiltin("GetEnvBlock");   // #1677
@@ -11309,6 +11557,7 @@ pub type Sema = class {
     // WP-AS-03: new directive defaults
     self.boundsCheckEnabled := 1;  // on by default (safety-first)
     self.curFnRetType := TY_UNKNOWN;   // #1135
+    self.curFnRetNode := -1;           // #3167
     self.curFnBody    := -1;           // #1155: kein Rumpf ausserhalb einer fn
     self.boundsCheckForced  := 0;  // #1124
     self.debugInfoEnabled   := 0;
@@ -11849,8 +12098,29 @@ pub type Sema = class {
     // eine Verschaerfung einfuehren, die dieses Issue nicht verlangt — und
     // genau daran ist der erste Anlauf gescheitert (vier rote Faelle im
     // Bestand, arm64 und riscv).
-    if (self._istInterfaceSym(w)) { return 0; }
+    if (self._istInterfaceSym(w)) { self._klasseFehltIfaceMethode(g, w, valueNi); return 0; }
     return 1;
+  }
+
+  // #3161: Eine Klasse mit BEKANNTER Deklaration, die eine Methode des Interfaces
+  // nicht hat, erfuellt es nicht -- auch ohne `implements`, wie der Rest der
+  // strukturellen Erfuellung (_userIdentMismatch oben). Vorher lief sie still
+  // durch und endete zur Laufzeit im Speicherfehler. Unentscheidbar (importiert,
+  // -1) bleibt still.
+  fn _klasseFehltIfaceMethode(g: int64, w: int64, valueNi: int64) {
+    var dg: int64 := self.SymNodeIdx(g);
+    var dw: int64 := self.SymNodeIdx(w);
+    if (dg < 0 || dw < 0) { return; }
+    var im: int64 := self.sn_c1(dw);
+    while (im >= 0) {
+      if (self.sn_kind(im) == SNK_FUNC_DECL) {
+        if (self._klasseHatMethode(dg, self.sn_sVal(im), self.sn_sLen(im)) == 0) {
+          self._errorNodeName("#3161: Klasse erfuellt das Interface nicht: Methode fehlt"c, valueNi, self.sn_sVal(im), self.sn_sLen(im));
+          return;
+        }
+      }
+      im := self.sn_next(im);
+    }
   }
 
   // Ist das Symbol eine Interface-Deklaration?

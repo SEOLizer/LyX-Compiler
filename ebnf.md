@@ -1,6 +1,6 @@
-# Lyx 1.3.4L — Canonical EBNF Grammar
+# Lyx 1.3.4N — Canonical EBNF Grammar
 
-> Stand 2026-12-15, gegen lyxc 1.3.4L geprueft. Die Keyword-Liste in
+> Stand 2026-12-15, gegen lyxc 1.3.4N geprueft. Die Keyword-Liste in
 > Abschnitt 2.1 wurde Wort fuer Wort gegen den Compiler verifiziert; die
 > Typgrammatik in Abschnitt 7 ist um Funktions- und Methodenzeiger ergaenzt,
 > und die match-Produktion in Abschnitt 12 entspricht jetzt dem Parser.
@@ -1171,7 +1171,7 @@ MatchExpr           = MatchStmt ;
 
 TryStmt             = "try"
                       Block
-                      [ "catch" [ "(" Ident [ ":" Type ] ")" ] Block ]
+                      { "catch" [ "(" Ident [ ":" Type ] ")" ] Block }
                       [ "finally" Block ] ;
 (* - Die Bindung ist seit #1147 lesbar: `catch (e: int64)` legt `e` im
      catch-Block an und traegt den geworfenen Wert. Sie verdeckt eine
@@ -1179,24 +1179,36 @@ TryStmt             = "try"
      die Typangabe ab und band den Bezeichner nicht.
    - Die Typangabe darf fehlen; der geworfene Wert ist dann `int64` (das rohe
      Maschinenwort).
-   - Sie WAEHLT NICHT AUS: der Wert traegt keine Typkennung. Mehr als eine
-     catch-Klausel wird deshalb gemeldet statt still nacheinander ausgefuehrt.
+   - Mehrere catch-Klauseln (#2835) waehlen nach dem TYP des geworfenen Werts
+     aus: die Klauseln werden der Reihe nach geprueft, die erste passende
+     laeuft. Die Klausel ohne Typ faengt alles und steht zuletzt. Eine
+     Klausel mit Typ, zu der kein Wurf passt, laesst den Wurf weiterlaufen
+     (finally, dann aeusserer Handler). Doppelte Typen, eine Klausel ohne Typ
+     vor einer anderen und ein Wurf ohne bestimmbaren Typ werden gemeldet.
+   - Der Typfilter gilt, sobald es mehrere Klauseln gibt oder eine Klausel
+     einen anderen Typ als int64 traegt. `catch (e: int64)` allein faengt
+     weiter alles, wie bisher.
    - OHNE catch faengt der try-Block nichts: `finally` raeumt auf, danach geht
      die Ausnahme WEITER zum naechsten Handler, und findet sie keinen, endet
      das Programm mit 1. Bis 1.0.16G war sie verschluckt -- das finally lief,
      der Code dahinter ebenfalls, und das Programm meldete rc=0, wo der nackte
      `throw` mit rc=1 abbricht (#1242).
-   - Nur der x86-64-Pfad senkt try/catch ab. Fuer lyxos, arm64, riscv, arm-cm4
-     und xtensa wird es GEMELDET; eine Uebersetzung waere still falsch, weil
-     dort kein Handler installiert wird (#1281). *)
+   - Alle Ziele senken try/catch/finally ab: x86-64 im eigenen Codegenerator,
+     die IR-Ziele (arm64, riscv, wasm32, arm-cm4, lyxos, esp32) im gemeinsamen
+     IR-Weg (#3159). Dort gilt: return, break und continue aus einem try mit
+     finally werden laut abgewiesen (#3159). Der Typfilter (#2835) laeuft auf
+     allen Zielen gleich. Ein Struct-Wurf (Bezeichner mit Struct-Typ) kopiert
+     seine Nutzlast in den dauerhaften Bereich; die Fangvariable bekommt den
+     Struct-Typ und liest ihre Felder (#2835 Stufe B). Freistehende Ziele
+     (arm-cm4, esp32) haben keinen Allokator und weisen das laut ab. Ein Wurf
+     ohne bestimmbaren Typ (z. B. Aufruf) wird mit Typfilter laut abgewiesen. *)
 
 ThrowStmt           = "throw" Expr ";" ;
 
-(* Findet der Wurf keinen Handler, endet das Programm mit 1. Fuer die
-   IR-Backends (lyxos, arm64, riscv, arm-cm4) ist das der einzige Fall, denn
-   try/catch wird dort gemeldet; bis 1.0.16G erzeugte `throw` fuer diese Ziele
-   gar keinen Code und war ein No-op (#1281). Auf xtensa wird `throw` gemeldet:
-   dort fehlt eine gepruefte Trap-Kodierung. *)
+(* Findet der Wurf keinen Handler, endet das Programm mit 1. Auf den IR-Zielen
+   ist das der Abbruch ueber IRO_THROW (bis 1.0.16G erzeugte `throw` dort gar
+   keinen Code und war ein No-op, #1281). Auf xtensa wird der unbehandelte
+   `throw` laut gemeldet (#3159): dort fehlt eine gepruefte Trap-Kodierung. *)
 
 ReturnStmt          = "return" [ Expr ] ";" ;
 
@@ -1565,7 +1577,8 @@ PostfixExpr         = PrimaryExpr { PostfixSuffix } ;
 PostfixSuffix       = IndexSuffix
                     | SafeIndexSuffix
                     | FieldSuffix
-                    | SafeFieldSuffix ;
+                    | SafeFieldSuffix
+                    | ErrorPropSuffix ;
 
 (* Ein Aufruf haengt am NAMEN, nicht an einem beliebigen Ausdruck: `f(a, b)`
    und `f<T>(a, b)` sind Primaerausdruecke. Ein Aufruf ueber einen indizierten
@@ -1602,6 +1615,15 @@ SafeIndexSuffix     = "?[" Expr "]" ;
 FieldSuffix         = "." Ident ;
 
 SafeFieldSuffix     = "?." Ident ;
+
+(* `e?` (#3167): ist der Wert ein Fehler, kehrt die umgebende Funktion mit
+   genau diesem Ergebnis zurueck, sonst liefert der Ausdruck den value-Teil.
+   Nur auf einem ResultInt64 in einer Funktion, die ResultInt64 zurueckgibt;
+   alles andere wird laut abgewiesen. Der Suffix folgt einem vollstaendigen
+   Ausdruck. `??`, `?.`, `?[` und `as?` sind eigene Token; ein `?` nach einem
+   Typ (Nullable-Suffix) oder als Pipe-Platzhalter steht nie hinter einem
+   Ausdruck und erreicht diese Regel nicht. *)
+ErrorPropSuffix     = "?" ;
 
 PrimaryExpr         = Literal
                     | SelfExpr
@@ -2052,7 +2074,7 @@ Einzelbefunde sind dort verlinkt.
 | `@stack_limit`, Nachweis | 4 | Die Schranke wird in BYTES angegeben und in zwei Teilen geprueft: der Codegen haelt die RAHMENGROESSE der Funktion dagegen (er kennt sie, wenn er `sub rsp, imm32` patcht), und eine Funktion mit dem Attribut darf nicht rekursiv sein -- ohne nachweisbare Aufruftiefe ist der Gesamtverbrauch unbeschraenkt. Der Aufrufgraph erkennt auch INDIREKTE Zyklen. Beides sind harte Fehler. Nicht erfasst: der Verbrauch der AUFGERUFENEN Funktionen (Summe entlang der Aufrufkette) und dynamisch angeforderter Speicher. Zu beachten: ein `int64[N]` liegt NICHT im Rahmen -- Arrays bekommen einen Heap-Block, der Slot haelt den Zeiger, der Rahmen waechst also nur um 8 Byte je Variable. Bis 1.0.14J war das Attribut ein blosser Vermerk (#1099, #1138). |
 | `@wcet`, Nachweis | 4 | Die Schranke zaehlt ITERATIONEN, nicht Zyklen: eine Zyklenzahl braeuchte ein Mikroarchitekturmodell, jede Zahl in einer Kostentabelle waere erfunden und damit ein Beweisanschein. Gezaehlt wird kumulativ -- eine Schleife mit Schranke B, in deren Rumpf I Iterationen stecken, traegt B * (1 + I) bei; zwei geschachtelte Zehnerschleifen ergeben 110. Abzaehlbar sind `for ... to`/`downto` und `for i in a..b` mit literalen Grenzen, `for i in range(A, B)`, `while (c) limit(N)` (§12) und `while (i < C)` mit literalem Startwert des Zaehlers, konstanter Grenze und GENAU EINER Fortschaltung `i := i + K`, K > 0. Alles andere ist in einer `@wcet`-Funktion ein harter FEHLER, kein stiller Durchlass: berechnete Schleifengrenzen, `repeat/until`, das C-artige `for`, Rekursion (auch indirekt, ueber den Aufrufgraphen) und der Aufruf einer Funktion ohne eigene Schranke. Traegt der Gerufene selbst ein `@wcet`, geht dessen N in die Summe ein. Kostenfrei sind allein die Speicher-Builtins `peek8/16/32/64`, `poke8/16/32/64` und `exit` -- sie erzeugen geradlinigen Code; die Liste steht in `src/frontend/wcet.lyx`. Importierte Funktionen liegen nicht vor und sind damit nicht nachweisbar, `PrintLn` eingeschlossen. Gilt auch fuer METHODEN. Bis 1.0.14K war das Attribut ein blosser Vermerk (#1099, #1139). |
 | `@flight_crit`, Wirkung | 4 | Schaltet die SSE-Ausnahmen fuer *invalid* (MXCSR-Bit 7) und *divide-by-zero* (Bit 9) frei: der Prolog der annotierten Funktion sichert MXCSR und loescht die beiden Masken, der Epilog schreibt den alten Wert zurueck. Eine entstehende NaN und eine Division durch Null loesen damit SIGFPE aus statt still weiterzulaufen; eine Inf aus einem UEBERLAUF dagegen NICHT -- sie setzt Bit 10, und das bleibt maskiert (#2929: bis 1.3.3B sagte dieser Satz "NaN oder Inf" zu und widersprach damit dem Nachsatz im selben Absatz; gemessen gab `1.0e300 * 1.0e300` unter dem Attribut `inf` und Exit 0, waehrend `1.0 / 0.0` mit 134 endete); der Compiler gibt den passenden Handler mit (`__lyx_fc_handler`, eingehaengt in `main`), der `panic: FPU-Ausnahme (NaN/Inf oder Division durch 0) unter @flight_crit in \`NAME\`` meldet und mit 134 endet. Steht beim Eintritt KEINE `@flight_crit`-Funktion auf dem Stapel (der Handler haengt an `main` und faengt jeden SIGFPE des Programms), lautet die Meldung ohne Attributnennung `panic: FPU-Ausnahme (NaN/Inf oder Division durch 0)` -- bis 1.3.3B nannte sie `@flight_crit` mit leerem Namen (#2929). **Reichweite: dynamisch.** MXCSR ist THREAD-Zustand -- ab dem Eintritt gilt der Trap auch fuer alles, was die Funktion RUFT, bis sie zurueckkehrt; ein Maskieren vor jedem Aufruf wuerde die Zusage an der ersten Funktionsgrenze enden lassen. Gilt auch fuer METHODEN. Nicht erfasst: Ueberlauf (Bit 10), Unterlauf (Bit 11) und Ungenauigkeit (Bit 12) bleiben maskiert -- zugesagt sind NaN und Inf, nicht jede IEEE-Ausnahme. Ganzzahlige Division durch 0 (#DE) loest denselben SIGFPE aus und wird vom Handler mitgemeldet; deshalb nennt der Text beide Anlaesse. Bis 1.0.14L war das Attribut ein blosser Vermerk (#1099, #1140). |
-| `@redundant`, Reichweite und Pruefung | 4 | Die Variable wird DREIFACH abgelegt (TMR): drei Zellen hintereinander, Lesen ueber die Mehrheitsentscheidung, Schreiben in alle drei. Der Voter HEILT dabei die Minderheit -- eine verfaelschte Kopie wird ueberstimmt und korrigiert. Gilt seit 1.0.15A auch fuer GLOBALE Variablen (drei Datenzellen, Anfangswert in allen dreien); bis dahin wirkte das Attribut auf Modulebene gar nicht: acht Byte, kein Voter, kein Hinweis (#1141). Die Adresse-von-Form `@x` liefert die Adresse EINER Kopie und umgeht damit den Voter; ein Schreibzugriff darueber geht beim naechsten Mehrheitsentscheid verloren. Das wird gemeldet -- unter `--verify-tmr` als Fehler, sonst als Warnung. `--verify-tmr` druckt ausserdem die Bilanz (Variablen, gevotete Lesezugriffe, dreifache Schreibzugriffe, Umgehungen) und schlaegt mit Exit 1 fehl, sobald ein Zugriff am Voter vorbeigeht; eine Bilanz ohne Fehlschlag waere nur ein Bericht. |
+| `@redundant`, Reichweite und Pruefung | 4 | Die Variable wird DREIFACH abgelegt (TMR): drei Zellen hintereinander, Lesen ueber die Mehrheitsentscheidung, Schreiben in alle drei. Der Voter HEILT dabei die Minderheit -- eine verfaelschte Kopie wird ueberstimmt und korrigiert. Gilt seit 1.0.15A auch fuer GLOBALE Variablen (drei Datenzellen im Abstand 4096 Byte, Anfangswert in allen dreien; #2916); bis dahin wirkte das Attribut auf Modulebene gar nicht: acht Byte, kein Voter, kein Hinweis (#1141). Die Adresse-von-Form `@x` liefert die Adresse EINER Kopie und umgeht damit den Voter; ein Schreibzugriff darueber geht beim naechsten Mehrheitsentscheid verloren. Das wird gemeldet -- unter `--verify-tmr` als Fehler, sonst als Warnung. `--verify-tmr` druckt ausserdem die Bilanz (Variablen, gevotete Lesezugriffe, dreifache Schreibzugriffe, Umgehungen) und schlaegt mit Exit 1 fehl, sobald ein Zugriff am Voter vorbeigeht; eine Bilanz ohne Fehlschlag waere nur ein Bericht. Ausdruecklich NICHT zugesagt (#2916): Lokale Kopien liegen im Rahmen weiterhin direkt hintereinander (rbp-16, rbp-8, rbp+0); ein Speicherdefekt, der zwei benachbarte Bytes trifft, kann dort zwei Kopien zugleich verfaelschen. Eine Trennung wuerde die Rahmengroesse aendern, die `@stack_limit` zusagt. `is_tmr(x)` (#2909): eine Konstante zur Uebersetzungszeit, 1 fuer eine @redundant-Variable, sonst 0; x muss ein Bezeichner sein, ein Ausdruck wird laut abgelehnt. Das nachtraegliche Upgrade einer Variablen zu @redundant ist NICHT umgesetzt. `TmrGekippt()` (#2911): Anzahl der globalen @redundant-Variablen mit abweichenden Kopien, nur lesend (keine Heilung, kein Zaehler); nur x86, auf arm64/riscv laut abgelehnt. |
 | Binaere Operatoren, Typen | 15 | Die Operanden von `+ - * / %` und `^ & \| << >>` werden auf ihre Typen geprueft: `bool` ist dort keine Ganzzahl (`true + 1` ergab 2) und `pchar` kein Rechenwert (`"abc" * 2`). Die Meldung nennt den Operator und beide Typen. ZUGELASSEN bleibt, was die Sprache umgesetzt hat: die VERKETTUNG `pchar + pchar` (der Codegen emittiert dafuer StrConcat), die ZEIGERARITHMETIK `pchar + int64` und `pchar - int64` (auch `int64 + pchar`; `peek8(src + i)` steht im Bestand an 807 Stellen) und die BOOLESCHE ALGEBRA `^`, `&`, `\|` auf zwei Wahrheitswerten. Geurteilt wird nur, wenn BEIDE Typen bestimmt sind. Vergleiche bleiben unberuehrt. (#1143) |
 | `Print`/`PrintLn`, Typbestimmung | 15 | Der Drucker waehlt die Ausgaberoutine zur UEBERSETZUNGSZEIT (`cg_inferPrintType`): Zeichenkette, Gleitkomma, Wahrheitswert, sonst Ganzzahl. Eine VERKETTUNG als Argument fiel bis 1.0.15A durch und wurde als Zahl ausgegeben -- `PrintLn("Wert: " + IntToStr(7))` druckte die Adresse. Die Verkettung selbst war dabei immer richtig; nur ihre Einstufung fehlte (#1143). Ein Aufruf wird seit #1058 ueber den deklarierten Rueckgabetyp beziehungsweise die Liste der Zeichenketten-Builtins eingestuft. |
 | Benannte Argumente, Auswertungsreihenfolge | 15.1 | `F(b: 2, a: 1)` ordnet richtig zu, wertet die Argumente aber in PARAMETERREIHENFOLGE aus, nicht in der geschriebenen. Bei Seiteneffekten in den Argumenten ist das sichtbar. Wo die Deklaration nicht herangezogen werden kann (importiert, extern, variadisch, generisch, Builtin), werden benannte Argumente ABGEWIESEN statt stillschweigend positionell genommen. (#1087) |

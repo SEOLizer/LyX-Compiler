@@ -1,0 +1,1171 @@
+// src/backend/arm32_linux.lyx — 32-Bit-ARM-Linux-Backend, ARM-Modus (#2553, Ziel 15).
+//
+// Zielgeraet: ARMv6 (ARM1176, Raspberry Pi B), also ARM-Modus, kein Thumb-2,
+// kein movw/movt. Konstanten entstehen aus vier Befehlen (MOV/ORR mit je einem
+// rotierten Byte), Zeitbedarf konstant, nie gekuerzt. EABI, Syscalls ueber svc 0.
+//
+// Speicherlayout wie i386_linux.lyx: IR-Slot s liegt 8 Byte breit bei
+// fp - 8(s+1); Lo-Wort bei +0, Hi-Wort bei +4. Zeiger sind Lo-Woerter (Hi = 0).
+//
+// Aufrufkonvention (intern): Der Aufrufer legt Argument k als Paar ab sp+8k
+// (Lo) und sp+8k+4 (Hi). Der Aufgerufene findet es bei fp+8+8k (fp = sp nach
+// push {fp, lr}) und kopiert es in den Parameterslot IR_BARG_SLOTS+k. Rueckgabe
+// in r0:r1. Der Aufrufer raeumt ab.
+//
+// Nicht umgesetzt (laut ab, nie still): Gleitkomma, Felder, Indexzugriffe, FFI,
+// CALL_INDIRECT, Builtins ausser exit/write/peek/poke/StrLen/Ausgabe.
+
+import src.emit_write;
+import src.backend.builtin_namen;
+import src.std.alloc;
+
+con A3_R0: int64 := 0;
+con A3_R1: int64 := 1;
+con A3_FP: int64 := 11;
+con A3_SP: int64 := 13;
+con A3_LR: int64 := 14;
+con A3_PC: int64 := 15;
+
+con A3_BASE:    int64 := 32768;     // 0x8000, Ladeadresse
+con A3_CODEOFF: int64 := 128;       // Code nach ELF-Kopf und einem Programmkopf
+con A3_MAX_CODE: int64 := 8388608;
+
+con A3_PT_LABEL: int64 := 0;   // Sprung innerhalb der Funktion (Wort-Immediate)
+con A3_PT_FUNC:  int64 := 1;   // BL auf eine Funktion
+con A3_PT_HELP:  int64 := 2;   // BL auf ein Hilfsstueck (Art = Hilfsstueck)
+con A3_PT_GLOB:  int64 := 3;   // absolute Adresse einer globalen Variablen (4 Befehle)
+
+con A3_H_DIV:   int64 := 1;    // signierte 64-Bit-Division
+con A3_H_PRINT: int64 := 2;    // Ganzzahl nach stdout
+con A3_H_UDIV:  int64 := 3;    // vorzeichenlose 64-Bit-Division (Kern)
+
+con A3_PATCH_SIZE: int64 := 24;
+
+// Datenverarbeitung (Opcode-Bits, ohne Bedingung und Operanden)
+con A3_OP_AND:  int64 := 0x00000000;
+con A3_OP_EOR:  int64 := 0x00200000;
+con A3_OP_SUB:  int64 := 0x00400000;
+con A3_OP_ADD:  int64 := 0x00800000;
+con A3_OP_ADC:  int64 := 0x00A00000;
+con A3_OP_SBC:  int64 := 0x00C00000;
+con A3_OP_ADDS: int64 := 0x00900000;
+con A3_OP_ADCS: int64 := 0x00B00000;
+con A3_OP_SUBS: int64 := 0x00500000;
+con A3_OP_SBCS: int64 := 0x00D00000;
+con A3_OP_ORR:  int64 := 0x01800000;
+con A3_OP_ORRS: int64 := 0x01900000;
+con A3_OP_CMP:  int64 := 0x01500000;
+con A3_OP_CMN:  int64 := 0x01700000;
+
+// Bedingungen
+con A3_CC_EQ: int64 := 0;
+con A3_CC_NE: int64 := 1;
+con A3_CC_CS: int64 := 2;
+con A3_CC_CC: int64 := 3;
+con A3_CC_MI: int64 := 4;
+con A3_CC_PL: int64 := 5;
+con A3_CC_GE: int64 := 10;
+con A3_CC_LT: int64 := 11;
+con A3_CC_AL: int64 := 14;
+
+// Schiebearten
+con A3_SH_LSL: int64 := 0;
+con A3_SH_LSR: int64 := 1;
+con A3_SH_ASR: int64 := 2;
+
+pub type EmitArm32 = class {
+  codeBuf:    int64;
+  codeLen:    int64;
+  ir:         int64;
+  patchBuf:   int64;
+  patchCount: int64;
+  patchCap:   int64;
+  labelAddr:  int64;    // Marke -> Code-Offset (8 Byte je Eintrag)
+  labelOwner: int64;    // Marke -> Funktion, die sie definiert hat (+1)
+  labelCap:   int64;
+  funcAddrs:  int64;    // funcId -> Code-Offset, -1 = nicht emittiert
+  funcCap:    int64;
+  curFunc:    int64;
+  divOff:     int64;
+  printOff:   int64;
+  udivOff:    int64;
+  lebendBuf:  int64;    // 1 Byte je Funktion: 0 = nicht erreichbar
+  mainOff:    int64;
+
+  // ----------------------------------------------------------------------
+  // Kodierung
+  // ----------------------------------------------------------------------
+
+  // Ein Befehlswort, little endian.
+  fn w(v: int64) {
+    self.b(v); self.b(v >> 8); self.b(v >> 16); self.b(v >> 24);
+  }
+
+  fn b(v: int64) {
+    if self.codeLen >= A3_MAX_CODE {
+      EPrintStrLn("error: arm32: Codepuffer ueberschritten (8 MiB)."c);
+      exit(1);
+    }
+    poke8(self.codeBuf + self.codeLen, v & 255);
+    self.codeLen := self.codeLen + 1;
+  }
+
+  // Rotationsfeld fuer das Byte k eines 32-Bit-Werts (Byte k an Bit 8k).
+  fn rotFuer(k: int64): int64 {
+    if k == 0 { return 0; }
+    return (32 - 8 * k) / 2;
+  }
+
+  // Data-processing mit Registern: op ist eines der A3_OP_*.
+  fn dpR(op: int64, rd: int64, rn: int64, rm: int64) {
+    self.w(0xE0000000 | op | (rn << 16) | (rd << 12) | rm);
+  }
+
+  // Data-processing mit einem Immediate unter 256 (Rotation 0).
+  fn dpI(op: int64, rd: int64, rn: int64, imm: int64) {
+    self.w(0xE2000000 | op | (rn << 16) | (rd << 12) | imm);
+  }
+
+  // CMP rn, #0
+  fn cmpNull(rn: int64) { self.w(0xE3500000 | (rn << 16)); }
+
+  fn movR(rd: int64, rm: int64) { self.w(0xE1A00000 | (rd << 12) | rm); }
+
+  // Mit Bedingung: MOVcc rd, rm.
+  fn movCCr(cc: int64, rd: int64, rm: int64) { self.w((cc << 28) | 0x01A00000 | (rd << 12) | rm); }
+
+  // Mit Bedingung: MOVcc rd, #v (v = 0 oder 1).
+  fn movCCi(cc: int64, rd: int64, v: int64) { self.w((cc << 28) | 0x03A00000 | (rd << 12) | v); }
+
+  // Schiebung durch Registerbetrag: rd = rm <typ> rs (unteres Byte von rs zaehlt).
+  fn shR(rd: int64, rm: int64, typ: int64, rs: int64) {
+    self.w(0xE1A00010 | (rd << 12) | (rs << 8) | (typ << 5) | rm);
+  }
+
+  // Schiebung um ein festes n (1..31): rd = rm <typ> #n.
+  fn shI(rd: int64, rm: int64, typ: int64, n: int64) {
+    self.w(0xE1A00000 | (rd << 12) | (n << 7) | (typ << 5) | rm);
+  }
+
+  // Bedingte Schiebung durch Registerbetrag.
+  fn shCC(cc: int64, rd: int64, rm: int64, typ: int64, rs: int64) {
+    self.w((cc << 28) | 0x01A00010 | (rd << 12) | (rs << 8) | (typ << 5) | rm);
+  }
+
+  // rd := v (32 Bit). Ein Byte je Befehl, Nullbytes uebersprungen.
+  fn movImm(rd: int64, v: int64) {
+    var vv: int64 := v & 4294967295;
+    if vv == 0 { self.w(0xE3A00000 | (rd << 12)); return; }
+    var first: int64 := 1;
+    var k: int64 := 0;
+    while k < 4 {
+      var bk: int64 := (vv >> (8 * k)) & 255;
+      if bk != 0 {
+        if first == 1 {
+          self.w(0xE3A00000 | (rd << 12) | (self.rotFuer(k) << 8) | bk);
+          first := 0;
+        } else {
+          self.w(0xE3800000 | (rd << 16) | (rd << 12) | (self.rotFuer(k) << 8) | bk);
+        }
+      }
+      k := k + 1;
+    }
+  }
+
+  // rd := v in genau vier Befehlen; das Byte k steht im niederwertigen Byte von
+  // Befehl k. Dadurch laesst sich der Wert spaeter ueber patchFixed setzen.
+  fn movImmFixed(rd: int64, v: int64): int64 {
+    var base: int64 := self.codeLen;
+    var k: int64 := 0;
+    while k < 4 {
+      var bk: int64 := (v >> (8 * k)) & 255;
+      if k == 0 {
+        self.w(0xE3A00000 | (rd << 12) | bk);
+      } else {
+        self.w(0xE3800000 | (rd << 16) | (rd << 12) | (self.rotFuer(k) << 8) | bk);
+      }
+      k := k + 1;
+    }
+    return base;
+  }
+
+  // Lade-/Speicherbefehl mit Basisregister rn und Verschiebung disp (vorzeichenbehaftet).
+  // byteOp 1 = Byte, load 1 = Ladebefehl.
+  fn memRI(load: int64, byteOp: int64, rt: int64, rn: int64, disp: int64) {
+    var u: int64 := 0;
+    var a: int64 := disp;
+    if disp >= 0 { u := 1; } else { a := 0 - disp; }
+    if a > 4095 {
+      EPrintStrLn("error: arm32: Verschiebung ueber 4095 (Rahmen zu gross)."c);
+      exit(1);
+    }
+    self.w(0xE5000000 | 0x01000000 | (u << 23) | (byteOp << 22) | (load << 20) | (rn << 16) | (rt << 12) | a);
+  }
+
+  // Halbwort ohne Verschiebung: LDRH bzw. STRH rt, [rn].
+  fn memH(load: int64, rt: int64, rn: int64) {
+    var base: int64 := 0xE1C000B0;
+    if load == 1 { base := 0xE1D000B0; }
+    self.w(base | (rn << 16) | (rt << 12));
+  }
+
+  // LDRB rt, [rn], #1 (Nachindex, fuer Zeichenketten-Schleifen).
+  fn ldrPostB(rt: int64, rn: int64) { self.w(0xE4D00001 | (rn << 16) | (rt << 12)); }
+
+  // Verschiebung eines IR-Slots zum Framepointer (Lo-Wort).
+  fn slotDisp(slot: int64): int64 { return 0 - 8 * (slot + 1); }
+
+  fn loadWord(rt: int64, slot: int64) { self.memRI(1, 0, rt, A3_FP, self.slotDisp(slot)); }
+
+  fn loadPair(slot: int64, rl: int64, rh: int64) {
+    self.memRI(1, 0, rl, A3_FP, self.slotDisp(slot));
+    self.memRI(1, 0, rh, A3_FP, self.slotDisp(slot) + 4);
+  }
+
+  fn storePair(slot: int64, rl: int64, rh: int64) {
+    self.memRI(0, 0, rl, A3_FP, self.slotDisp(slot));
+    self.memRI(0, 0, rh, A3_FP, self.slotDisp(slot) + 4);
+  }
+
+  // Bedingter Sprung mit noch offenem Ziel; liefert den Ort des Befehls.
+  fn bcc(cc: int64): int64 {
+    var at: int64 := self.codeLen;
+    self.w((cc << 28) | 0x0A000000);
+    return at;
+  }
+
+  // Rueckwaerts auf ein bekanntes Ziel.
+  fn bBack(cc: int64, ziel: int64) {
+    var at: int64 := self.codeLen;
+    self.w((cc << 28) | 0x0A000000 | (((ziel - (at + 8)) / 4) & 16777215));
+  }
+
+  // Unteren 24 Bit des Befehls bei at setzen (Sprung- oder BL-Immediate).
+  fn orImm24(at: int64, imm: int64) {
+    var k: int64 := 0;
+    while k < 3 {
+      poke8(self.codeBuf + at + k, peek8(self.codeBuf + at + k) | ((imm >> (8 * k)) & 255));
+      k := k + 1;
+    }
+  }
+
+  // Immediate des Sprungs bei at auf die aktuelle Stelle setzen.
+  fn patchHere(at: int64) {
+    self.orImm24(at, ((self.codeLen - (at + 8)) / 4) & 16777215);
+  }
+
+  // Patch-Eintrag fuer einen Befehl an Code-Offset at.
+  fn addPatch(at: int64, art: int64, ziel: int64) {
+    if self.patchCount >= self.patchCap {
+      EPrintStrLn("error: arm32: Patchliste ueberlaeuft."c);
+      exit(1);
+    }
+    var p: int64 := self.patchBuf + self.patchCount * A3_PATCH_SIZE;
+    poke64(p, at);
+    poke64(p + 8, art);
+    poke64(p + 16, ziel);
+    self.patchCount := self.patchCount + 1;
+  }
+
+  fn labelDef(id: int64) {
+    if id < 0 {
+      EPrintStrLn("error: arm32: negative Marke."c);
+      exit(1);
+    }
+    if id >= self.labelCap {
+      EPrintStrLn("error: arm32: Marke jenseits der Tabelle."c);
+      exit(1);
+    }
+    poke64(self.labelAddr + id * 8, self.codeLen);
+    poke64(self.labelOwner + id * 8, self.curFunc + 1);
+  }
+
+  // ----------------------------------------------------------------------
+  // 64-Bit-Hilfsstuecke
+  // ----------------------------------------------------------------------
+
+  // Vorzeichenlose Division: n in r0:r1, d in r2:r3 -> q in r4:r5, r in r6:r7.
+  // Schiebt n bitweise in den Rest und subtrahiert d, wenn der Rest reicht.
+  // Verbraucht r0-r10, nicht r11 (fp), nicht r12 und nicht den Stapel.
+  fn emitUdiv() {
+    self.udivOff := self.codeLen;
+    self.movImm(4, 0); self.movImm(5, 0); self.movImm(6, 0); self.movImm(7, 0);
+    self.movImm(8, 64);
+    var top: int64 := self.codeLen;
+    self.dpR(A3_OP_ADDS, 0, 0, 0);       // n <<= 1, C = Bit 31 von n.lo
+    self.dpR(A3_OP_ADCS, 1, 1, 1);       // n.hi: C = Bit 63 (das Bit, das in den Rest wandert)
+    self.dpR(A3_OP_ADCS, 6, 6, 6);       // rest <<= 1 und Bit 63 hinein
+    self.dpR(A3_OP_ADC, 7, 7, 7);
+    self.dpR(A3_OP_SUBS, 10, 6, 2);      // t = rest - d (64 Bit, C = kein Borrow)
+    self.dpR(A3_OP_SBCS, 9, 7, 3);
+    self.movCCr(A3_CC_CS, 6, 10);        // falls rest >= d: rest = t
+    self.movCCr(A3_CC_CS, 7, 9);
+    self.dpR(A3_OP_ADCS, 4, 4, 4);       // q <<= 1 und das Ergebnisbit (C) hinein
+    self.dpR(A3_OP_ADC, 5, 5, 5);
+    self.dpI(A3_OP_SUBS, 8, 8, 1);
+    self.bBack(A3_CC_NE, top);
+    self.w(0xE1A0F00E);                  // mov pc, lr
+  }
+
+  // Signierte Division. Eingang r0:r1 / r2:r3, Ausgang Quotient r0:r1, Rest r2:r3.
+  fn emitDivSigned() {
+    self.divOff := self.codeLen;
+    self.w(0xE92D4800);                  // push {fp, lr}
+    self.dpR(A3_OP_EOR, 12, 1, 3);       // r12 = Vorzeichen des Quotienten
+    self.movR(11, 1);                    // fp = Vorzeichen des Rests (fp ist gesichert)
+    self.cmpNull(1);
+    var skipN: int64 := self.bcc(A3_CC_PL);
+    self.movImm(9, 0); self.dpR(A3_OP_SUBS, 0, 9, 0); self.dpR(A3_OP_SBC, 1, 9, 1);
+    self.patchHere(skipN);
+    self.cmpNull(3);
+    var skipD: int64 := self.bcc(A3_CC_PL);
+    self.movImm(9, 0); self.dpR(A3_OP_SUBS, 2, 9, 2); self.dpR(A3_OP_SBC, 3, 9, 3);
+    self.patchHere(skipD);
+    var at: int64 := self.codeLen;
+    self.w(0xEB000000);
+    self.addPatch(at, A3_PT_HELP, A3_H_UDIV);
+    self.cmpNull(12);
+    var skipQ: int64 := self.bcc(A3_CC_PL);
+    self.movImm(9, 0); self.dpR(A3_OP_SUBS, 4, 9, 4); self.dpR(A3_OP_SBC, 5, 9, 5);
+    self.patchHere(skipQ);
+    self.cmpNull(11);
+    var skipR: int64 := self.bcc(A3_CC_PL);
+    self.movImm(9, 0); self.dpR(A3_OP_SUBS, 6, 9, 6); self.dpR(A3_OP_SBC, 7, 9, 7);
+    self.patchHere(skipR);
+    self.movR(2, 6); self.movR(3, 7);
+    self.movR(0, 4); self.movR(1, 5);
+    self.w(0xE8BD8800);                  // pop {fp, pc}
+  }
+
+  // Ganzzahl (r0:r1) nach stdout, ohne Zeilenumbruch. Puffer 32 Byte auf dem
+  // Stapel, Ziffern von hinten; Vorzeichen in [sp] gemerkt.
+  fn emitPrint() {
+    self.printOff := self.codeLen;
+    self.w(0xE92D4800);                  // push {fp, lr}
+    self.movImm(12, 32); self.dpR(A3_OP_SUB, 13, 13, 12);
+    self.movImm(12, 0);
+    self.cmpNull(1);
+    var skipP: int64 := self.bcc(A3_CC_PL);
+    self.movImm(12, 1);
+    self.movImm(9, 0); self.dpR(A3_OP_SUBS, 0, 9, 0); self.dpR(A3_OP_SBC, 1, 9, 1);
+    self.patchHere(skipP);
+    self.memRI(0, 0, 12, A3_SP, 0);      // [sp] = Vorzeichen
+    self.dpI(A3_OP_ADD, 11, A3_SP, 32);  // fp = Ende des Puffers
+    var top: int64 := self.codeLen;
+    self.movImm(2, 10); self.movImm(3, 0);
+    var at: int64 := self.codeLen;
+    self.w(0xEB000000);
+    self.addPatch(at, A3_PT_HELP, A3_H_UDIV);
+    self.dpI(A3_OP_ADD, 6, 6, 48);
+    self.dpI(A3_OP_SUB, 11, 11, 1);
+    self.memRI(0, 1, 6, 11, 0);          // strb r6, [fp]
+    self.movR(0, 4); self.movR(1, 5);
+    self.dpR(A3_OP_ORRS, 8, 0, 1);
+    self.bBack(A3_CC_NE, top);
+    self.memRI(1, 0, 12, A3_SP, 0);
+    self.cmpNull(12);
+    var skipS: int64 := self.bcc(A3_CC_EQ);
+    self.dpI(A3_OP_SUB, 11, 11, 1);
+    self.movImm(6, 45);
+    self.memRI(0, 1, 6, 11, 0);          // '-'
+    self.patchHere(skipS);
+    self.movImm(0, 1);
+    self.movR(1, 11);
+    self.dpI(A3_OP_ADD, 2, A3_SP, 32);
+    self.dpR(A3_OP_SUB, 2, 2, 11);
+    self.movImm(7, 4);                   // write
+    self.w(0xEF000000);                  // svc 0
+    self.movImm(12, 32); self.dpR(A3_OP_ADD, 13, 13, 12);
+    self.w(0xE8BD8800);                  // pop {fp, pc}
+  }
+
+  // ----------------------------------------------------------------------
+  // Befehle
+  // ----------------------------------------------------------------------
+
+  fn opBehandelt(op: int64): int64 {
+    if op == IRO_CONST_INT { return 1; }
+    if op == IRO_ADD || op == IRO_SUB || op == IRO_MUL || op == IRO_NEG { return 1; }
+    if op == IRO_DIV || op == IRO_MOD { return 1; }
+    if op == IRO_AND || op == IRO_OR || op == IRO_XOR || op == IRO_NOT { return 1; }
+    if op == IRO_BITAND || op == IRO_BITOR || op == IRO_BITXOR || op == IRO_BITNOT { return 1; }
+    if op == IRO_SHL || op == IRO_SHR || op == IRO_SAR { return 1; }
+    if op == IRO_CMP_EQ || op == IRO_CMP_NEQ { return 1; }
+    if op == IRO_CMP_LT || op == IRO_CMP_LE || op == IRO_CMP_GT || op == IRO_CMP_GE { return 1; }
+    if op == IRO_CMP_ULT || op == IRO_CMP_ULE || op == IRO_CMP_UGT || op == IRO_CMP_UGE { return 1; }
+    if op == IRO_LOAD_LOCAL || op == IRO_STORE_LOCAL || op == IRO_LOAD_LOCAL_ADDR { return 1; }
+    if op == IRO_CAST || op == IRO_SEXT || op == IRO_ZEXT || op == IRO_TRUNC { return 1; }
+    if op == IRO_JMP || op == IRO_LABEL || op == IRO_BR_TRUE || op == IRO_BR_FALSE { return 1; }
+    if op == IRO_CALL || op == IRO_CALL_BUILTIN || op == IRO_FUNC_EXIT { return 1; }
+    if op == IRO_CONST_STR || op == IRO_ALLOC { return 1; }
+    if op == IRO_LOAD_GLOBAL || op == IRO_STORE_GLOBAL || op == IRO_LOAD_GLOBAL_ADDR { return 1; }
+    if op == IRO_ASSERT_NOT_ZERO || op == IRO_ASSERT_NOT_NULL || op == IRO_ASSERT_TRUE { return 1; }
+    if op == IRO_ASSERT_BOUNDS { return 1; }
+    if op == IRO_LOAD_FIELD || op == IRO_LOAD_FIELD_HEAP || op == IRO_STORE_FIELD || op == IRO_STORE_FIELD_HEAP { return 1; }
+    if op == IRO_LOAD_IDX || op == IRO_STORE_IDX { return 1; }
+    return 0;
+  }
+
+  // Ergebnis 0/1 (Paar) aus den Flags: Bedingung cc.
+  fn boolErgebnis(cc: int64, dest: int64) {
+    self.movImm(0, 0); self.movImm(1, 0);
+    self.movCCi(cc, 0, 1);
+    self.storePair(dest, 0, 1);
+  }
+
+  // Vergleich 64 Bit: Flags aus (x1:x2 - y1:y2) mit Uebertrag ueber das Hi-Wort.
+  fn cmpPaar(xl: int64, xh: int64, yl: int64, yh: int64) {
+    self.dpR(A3_OP_CMP, 0, xl, yl);
+    self.dpR(A3_OP_SBCS, 12, xh, yh);
+  }
+
+  fn emitCompare(op: int64, a: int64, b: int64, dest: int64) {
+    self.loadPair(a, 0, 1);
+    self.loadPair(b, 2, 3);
+    if op == IRO_CMP_EQ || op == IRO_CMP_NEQ {
+      self.dpR(A3_OP_EOR, 4, 0, 2);
+      self.dpR(A3_OP_EOR, 5, 1, 3);
+      self.dpR(A3_OP_ORRS, 8, 4, 5);       // Z: gleich
+      var eqCc: int64 := A3_CC_EQ;
+      if op == IRO_CMP_NEQ { eqCc := A3_CC_NE; }
+      self.boolErgebnis(eqCc, dest);
+    } else if op == IRO_CMP_LT {
+      self.cmpPaar(0, 1, 2, 3); self.boolErgebnis(A3_CC_LT, dest);
+    } else if op == IRO_CMP_GT {
+      self.cmpPaar(2, 3, 0, 1); self.boolErgebnis(A3_CC_LT, dest);
+    } else if op == IRO_CMP_LE {
+      self.cmpPaar(2, 3, 0, 1); self.boolErgebnis(A3_CC_GE, dest);
+    } else if op == IRO_CMP_GE {
+      self.cmpPaar(0, 1, 2, 3); self.boolErgebnis(A3_CC_GE, dest);
+    } else if op == IRO_CMP_ULT {
+      self.cmpPaar(0, 1, 2, 3); self.boolErgebnis(A3_CC_CC, dest);
+    } else if op == IRO_CMP_UGT {
+      self.cmpPaar(2, 3, 0, 1); self.boolErgebnis(A3_CC_CC, dest);
+    } else if op == IRO_CMP_ULE {
+      self.cmpPaar(2, 3, 0, 1); self.boolErgebnis(A3_CC_CS, dest);
+    } else {
+      self.cmpPaar(0, 1, 2, 3); self.boolErgebnis(A3_CC_CS, dest);
+    }
+  }
+
+  // Schiebung des Paars a um den Betrag n (nur die unteren 6 Bit zaehlen).
+  // Registerschiebungen nehmen das untere Byte des Zaehlers: fuer Betraege
+  // >= 32 liefert LSL/LSR 0, damit fallen die Terme ausserhalb ihres Bereichs
+  // auf null. Fuer ASR gibt es das Vorzeichen-Problem, dort steuert CMP.
+  // Feldzugriffe (#2552): Basis-Lo-Wort nach r12, Versatz dazu (r2 als Zwischenregister).
+  fn fieldAdresse(base: int64, off: int64) {
+    self.loadWord(12, base);
+    if off != 0 { self.movImm(2, off); self.dpR(A3_OP_ADD, 12, 12, 2); }
+  }
+
+  // Feld laden: Ergebnis r0:r1 (Lo:Hi); Breite und Vorzeichen aus der Feldart.
+  fn emitLoadField(base: int64, off: int64, art: int64) {
+    var w: int64 := art & 255;
+    var vz: int64 := (art >> 8) & 1;
+    if w == 0 { w := 8; }   // Art 0 = acht Byte (ir_lower _feldArtVon)
+    self.fieldAdresse(base, off);
+    if w == 8 {
+      self.memRI(1, 0, 0, 12, 0);
+      self.memRI(1, 0, 1, 12, 4);
+      return;
+    }
+    if w == 4 { self.memRI(1, 0, 0, 12, 0); }
+    else if w == 2 { self.memH(1, 0, 12); }
+    else if w == 1 { self.memRI(1, 1, 0, 12, 0); }
+    else {
+      EPrintStr("error: arm32: Feldbreite "c); EPrintInt(w); EPrintStrLn(" nicht umgesetzt."c);
+      exit(1);
+    }
+    if w == 4 && vz == 0 { self.movImm(1, 0); return; }
+    if w == 4 { self.shI(1, 0, A3_SH_ASR, 31); return; }
+    var sh: int64 := 24;
+    if w == 2 { sh := 16; }
+    if vz == 1 {
+      self.shI(0, 0, A3_SH_LSL, sh);
+      self.shI(0, 0, A3_SH_ASR, sh);
+      self.shI(1, 0, A3_SH_ASR, 31);
+    } else {
+      self.movImm(1, 0);
+    }
+  }
+
+  // Feld speichern: Wert src1 (Paar), Basis src2, Versatz dest.
+  fn emitStoreField(off: int64, val: int64, base: int64, art: int64) {
+    var w: int64 := art & 255;
+    if w == 0 { w := 8; }
+    self.fieldAdresse(base, off);
+    self.loadPair(val, 0, 1);
+    if w == 8 {
+      self.memRI(0, 0, 0, 12, 0);
+      self.memRI(0, 0, 1, 12, 4);
+    } else if w == 4 {
+      self.memRI(0, 0, 0, 12, 0);
+    } else if w == 2 {
+      self.memH(0, 0, 12);
+    } else if w == 1 {
+      self.memRI(0, 1, 0, 12, 0);
+    } else {
+      EPrintStr("error: arm32: Feldbreite "c); EPrintInt(w); EPrintStrLn(" nicht umgesetzt."c);
+      exit(1);
+    }
+  }
+
+  fn emitShift(op: int64, a: int64, n: int64, dest: int64) {
+    self.loadPair(a, 0, 1);
+    self.loadWord(2, n);
+    self.movImm(12, 63);
+    self.dpR(A3_OP_AND, 2, 2, 12);       // n &= 63
+    self.movImm(12, 32);
+    self.dpR(A3_OP_SUB, 4, 12, 2);       // r4 = 32 - n
+    self.dpR(A3_OP_SUB, 5, 2, 12);       // r5 = n - 32
+    if op == IRO_SHL {
+      self.shR(6, 1, A3_SH_LSL, 2);      // hi << n
+      self.shR(7, 0, A3_SH_LSR, 4);      // lo >> (32-n)
+      self.shR(8, 0, A3_SH_LSL, 5);      // lo << (n-32)
+      self.dpR(A3_OP_ORR, 6, 6, 7);
+      self.dpR(A3_OP_ORR, 6, 6, 8);
+      self.shR(9, 0, A3_SH_LSL, 2);      // lo << n
+      self.movR(1, 6); self.movR(0, 9);
+    } else if op == IRO_SHR {
+      self.shR(6, 0, A3_SH_LSR, 2);      // lo >> n
+      self.shR(7, 1, A3_SH_LSL, 4);      // hi << (32-n)
+      self.shR(8, 1, A3_SH_LSR, 5);      // hi >> (n-32)
+      self.dpR(A3_OP_ORR, 6, 6, 7);
+      self.dpR(A3_OP_ORR, 6, 6, 8);
+      self.shR(9, 1, A3_SH_LSR, 2);      // hi >> n
+      self.movR(0, 6); self.movR(1, 9);
+    } else {
+      self.shR(6, 0, A3_SH_LSR, 2);
+      self.shR(7, 1, A3_SH_LSL, 4);
+      self.dpR(A3_OP_ORR, 6, 6, 7);
+      self.dpR(A3_OP_CMP, 0, 2, 12);     // n gegen 32
+      self.shCC(A3_CC_GE, 8, 1, A3_SH_ASR, 5);   // n >= 32: hi >> (n-32), vorzeichenrichtig
+      self.movCCi(A3_CC_LT, 8, 0);       // n < 32: kein Beitrag
+      self.dpR(A3_OP_ORR, 6, 6, 8);
+      self.shR(9, 1, A3_SH_ASR, 2);      // hi >> n, vorzeichenrichtig
+      self.movR(0, 6); self.movR(1, 9);
+    }
+    self.storePair(dest, 0, 1);
+  }
+
+  // Funktionsaufruf: Argumente als Paare ab sp+8k, Ergebnis r0:r1.
+  fn emitCall(funcId: int64, argBase: int64, argCount: int64, dest: int64) {
+    var sz: int64 := argCount * 8;
+    if sz > 0 { self.movImm(12, sz); self.dpR(A3_OP_SUB, A3_SP, A3_SP, 12); }
+    var k: int64 := 0;
+    while k < argCount {
+      self.loadPair(argBase + k, 0, 1);
+      self.memRI(0, 0, 0, A3_SP, 8 * k);
+      self.memRI(0, 0, 1, A3_SP, 8 * k + 4);
+      k := k + 1;
+    }
+    var at: int64 := self.codeLen;
+    self.w(0xEB000000);
+    self.addPatch(at, A3_PT_FUNC, funcId);
+    if sz > 0 { self.movImm(12, sz); self.dpR(A3_OP_ADD, A3_SP, A3_SP, 12); }
+    self.storePair(dest, 0, 1);
+  }
+
+  // Rueckkehr: Rueckgabe liegt in Slot 0 (r0:r1).
+  fn emitEpilogue() {
+    self.loadPair(0, 0, 1);
+    self.w(0xE1A0D00B);                  // mov sp, fp
+    self.w(0xE8BD8800);                  // pop {fp, pc}
+  }
+
+  // Zeichenkette als eingebettete Bytes: b ueber die Daten, dann die Adresse
+  // der Daten per Pc-relativer Subtraktion (sub r0, pc, r12 mit r12 = Abstand).
+  fn emitConstStr(imm: int64, dest: int64) {
+    var strBuf: int64 := peek64(self.ir + 32);
+    var lenR: int64 := _irStrLenVorspann(strBuf, imm);
+    var totalR: int64 := lenR + 1;
+    var padR: int64 := (4 - (totalR & 3)) & 3;
+    var dLen: int64 := totalR + padR;
+    self.w(0xEA000000 | (((dLen + 4 - 8) / 4) & 16777215));   // b ueber die Daten
+    var iR: int64 := 0;
+    while iR < lenR { self.b(peek8(strBuf + imm + iR)); iR := iR + 1; }
+    self.b(0);
+    var pR: int64 := 0;
+    while pR < padR { self.b(0); pR := pR + 1; }
+    // Ziel ist X+4+dLen, Befehlsadresse S = X+4+dLen+16, pc liest S+8:
+    // Abstand fuer r0 = X+4 ist dLen + 24.
+    self.movImmFixed(12, dLen + 24);
+    self.dpR(A3_OP_SUB, 0, A3_PC, 12);
+    self.movImm(1, 0);
+    self.storePair(dest, 0, 1);
+  }
+
+  // Ausgabe- und Hilfsbefehle des Builtins.
+  fn emitBuiltinArm32(id: int64, argBase: int64, dest: int64) {
+    var sBase: int64 := argBase;
+    if sBase < 0 { sBase := 0; }
+    if id == 59 || id == 60 || id == 3 {
+      self.loadWord(0, sBase);
+      self.movImm(7, 1);                 // exit
+      self.w(0xEF000000);
+      return;
+    }
+    if id == 1 {
+      self.loadWord(1, sBase);
+      self.loadWord(2, sBase + 1);
+      self.cmpNull(2);
+      var jPos: int64 := self.bcc(A3_CC_PL);
+      self.movR(3, 1);                   // strlen-Sentinel: Laenge -1
+      var lp: int64 := self.codeLen;
+      self.ldrPostB(4, 3);
+      self.w(0xE3540000);                // cmp r4, #0
+      self.bBack(A3_CC_NE, lp);
+      self.dpR(A3_OP_SUB, 2, 3, 1);
+      self.dpI(A3_OP_SUB, 2, 2, 1);
+      self.patchHere(jPos);
+      self.movImm(0, 1);
+      self.movImm(7, 4);                 // write
+      self.w(0xEF000000);
+      self.movImm(0, 0); self.movImm(1, 0);
+      self.storePair(dest, 0, 1);
+      return;
+    }
+    if id == 200 {
+      self.loadWord(1, sBase);
+      self.memRI(1, 1, 0, 1, 0);
+      self.movImm(1, 0);
+      self.storePair(dest, 0, 1);
+      return;
+    }
+    if id == 208 {
+      self.loadWord(1, sBase);
+      self.memH(1, 0, 1);
+      self.movImm(1, 0);
+      self.storePair(dest, 0, 1);
+      return;
+    }
+    if id == 201 {
+      self.loadWord(1, sBase);
+      self.memRI(1, 0, 0, 1, 0);
+      self.shI(1, 0, A3_SH_ASR, 31);     // vorzeichenerweitert (#2300)
+      self.storePair(dest, 0, 1);
+      return;
+    }
+    if id == 202 {
+      self.loadWord(2, sBase);
+      self.memRI(1, 0, 0, 2, 0);
+      self.memRI(1, 0, 1, 2, 4);
+      self.storePair(dest, 0, 1);
+      return;
+    }
+    if id == 203 {
+      self.loadWord(1, sBase);
+      self.loadWord(0, sBase + 1);
+      self.memRI(0, 1, 0, 1, 0);
+      return;
+    }
+    if id == 209 {
+      self.loadWord(1, sBase);
+      self.loadWord(0, sBase + 1);
+      self.memH(0, 0, 1);
+      return;
+    }
+    if id == 204 {
+      self.loadWord(1, sBase);
+      self.loadWord(0, sBase + 1);
+      self.memRI(0, 0, 0, 1, 0);
+      return;
+    }
+    if id == 205 {
+      self.loadWord(1, sBase);
+      self.loadPair(sBase + 1, 0, 3);
+      self.memRI(0, 0, 0, 1, 0);
+      self.memRI(0, 0, 3, 1, 4);
+      return;
+    }
+    if id == 206 {
+      self.loadWord(1, sBase);
+      self.loadWord(2, sBase + 1);
+      self.dpR(A3_OP_ADD, 1, 1, 2);
+      self.memRI(1, 1, 0, 1, 0);
+      self.movImm(1, 0);
+      self.storePair(dest, 0, 1);
+      return;
+    }
+    if id == 207 {
+      self.loadWord(1, sBase);
+      self.loadWord(2, sBase + 1);
+      self.dpR(A3_OP_ADD, 1, 1, 2);
+      self.loadWord(0, sBase + 2);
+      self.memRI(0, 1, 0, 1, 0);
+      return;
+    }
+    if id == 15 {
+      self.loadWord(1, sBase);
+      self.movR(3, 1);
+      var lp2: int64 := self.codeLen;
+      self.ldrPostB(4, 3);
+      self.w(0xE3540000);
+      self.bBack(A3_CC_NE, lp2);
+      self.dpR(A3_OP_SUB, 0, 3, 1);
+      self.dpI(A3_OP_SUB, 0, 0, 1);
+      self.movImm(1, 0);
+      self.storePair(dest, 0, 1);
+      return;
+    }
+    if id == 2 {
+      self.loadPair(sBase, 0, 1);
+      var atP: int64 := self.codeLen;
+      self.w(0xEB000000);
+      self.addPatch(atP, A3_PT_HELP, A3_H_PRINT);
+      return;
+    }
+    EPrintStr("error: arm32: Builtin "c);
+    EPrintInt(id);
+    EPrintStrLn(" ist fuer dieses Ziel noch nicht umgesetzt."c);
+    exit(1);
+  }
+
+  fn emitInstr(funcId: int64, idx: int64) {
+    var op:   int64 := self.getInstrOp(idx);
+    if self.opBehandelt(op) == 0 {
+      // #2555: FFI-Aufrufe laut mit Grund; sonst der generische Befund.
+      if op == IRO_CALL_EXTERN {
+        EPrintStrLn("error: linux-arm32: FFI-Aufruf (extern fn) ist auf diesem Ziel nicht umgesetzt (#2170)."c);
+        exit(1);
+      }
+      EPrintStr("error: arm32-Backend kennt Opcode "c);
+      EPrintInt(op);
+      EPrintStrLn(" nicht -- er wuerde still verschwinden (#1339)."c);
+      exit(1);
+    }
+    var dest: int64 := self.getInstrDest(idx);
+    var src1: int64 := self.getInstrSrc1(idx);
+    var src2: int64 := self.getInstrSrc2(idx);
+    var imm:  int64 := self.getInstrImmInt(idx);
+
+    if op == IRO_CONST_INT {
+      self.movImm(0, imm & 4294967295);
+      self.movImm(1, (imm >> 32) & 4294967295);
+      self.storePair(dest, 0, 1);
+    }
+
+    if op == IRO_ADD || op == IRO_SUB || op == IRO_AND || op == IRO_OR || op == IRO_XOR
+       || op == IRO_BITAND || op == IRO_BITOR || op == IRO_BITXOR {
+      self.loadPair(src1, 0, 1);
+      self.loadPair(src2, 2, 3);
+      if op == IRO_ADD {
+        self.dpR(A3_OP_ADDS, 0, 0, 2); self.dpR(A3_OP_ADC, 1, 1, 3);
+      } else if op == IRO_SUB {
+        self.dpR(A3_OP_SUBS, 0, 0, 2); self.dpR(A3_OP_SBC, 1, 1, 3);
+      } else if op == IRO_AND || op == IRO_BITAND {
+        self.dpR(A3_OP_AND, 0, 0, 2); self.dpR(A3_OP_AND, 1, 1, 3);
+      } else if op == IRO_OR || op == IRO_BITOR {
+        self.dpR(A3_OP_ORR, 0, 0, 2); self.dpR(A3_OP_ORR, 1, 1, 3);
+      } else {
+        self.dpR(A3_OP_EOR, 0, 0, 2); self.dpR(A3_OP_EOR, 1, 1, 3);
+      }
+      self.storePair(dest, 0, 1);
+    }
+
+    if op == IRO_MUL {
+      // (ah:al)*(bh:bl) mod 2^64 = al*bl + 2^32 (al*bh + ah*bl)
+      self.loadPair(src1, 0, 1);
+      self.loadPair(src2, 2, 3);
+      self.w(0xE0800090 | (5 << 16) | (4 << 12) | (2 << 8) | 0);   // umull r4, r5, r0, r2
+      self.w(0xE0200090 | (5 << 16) | (5 << 12) | (2 << 8) | 1);   // mla r5, r1, r2, r5
+      self.w(0xE0200090 | (5 << 16) | (5 << 12) | (3 << 8) | 0);   // mla r5, r0, r3, r5
+      self.storePair(dest, 4, 5);
+    }
+
+    if op == IRO_NEG {
+      self.loadPair(src1, 0, 1);
+      self.movImm(9, 0);
+      self.dpR(A3_OP_SUBS, 0, 9, 0);
+      self.dpR(A3_OP_SBC, 1, 9, 1);
+      self.storePair(dest, 0, 1);
+    }
+
+    if op == IRO_NOT || op == IRO_BITNOT {
+      self.loadPair(src1, 0, 1);
+      self.w(0xE1E00000 | (0 << 12) | 0);  // mvn r0, r0
+      self.w(0xE1E00000 | (1 << 12) | 1);  // mvn r1, r1
+      self.storePair(dest, 0, 1);
+    }
+
+    if op == IRO_SHL || op == IRO_SHR || op == IRO_SAR {
+      self.emitShift(op, src1, src2, dest);
+    }
+
+    if op == IRO_DIV || op == IRO_MOD {
+      self.loadPair(src1, 0, 1);
+      self.loadPair(src2, 2, 3);
+      var atD: int64 := self.codeLen;
+      self.w(0xEB000000);
+      self.addPatch(atD, A3_PT_HELP, A3_H_DIV);
+      if op == IRO_MOD {
+        self.movR(0, 2); self.movR(1, 3);
+      }
+      self.storePair(dest, 0, 1);
+    }
+
+    if op == IRO_CMP_EQ || op == IRO_CMP_NEQ || op == IRO_CMP_LT || op == IRO_CMP_LE
+       || op == IRO_CMP_GT || op == IRO_CMP_GE || op == IRO_CMP_ULT || op == IRO_CMP_ULE
+       || op == IRO_CMP_UGT || op == IRO_CMP_UGE {
+      self.emitCompare(op, src1, src2, dest);
+    }
+
+    if op == IRO_LOAD_LOCAL || op == IRO_STORE_LOCAL || op == IRO_CAST
+       || op == IRO_SEXT || op == IRO_ZEXT || op == IRO_TRUNC {
+      self.loadPair(src1, 0, 1);
+      self.storePair(dest, 0, 1);
+    }
+
+    if op == IRO_LOAD_LOCAL_ADDR {
+      self.movImm(12, 0 - self.slotDisp(src1));
+      self.dpR(A3_OP_SUB, 0, A3_FP, 12);   // r0 = fp - 8(slot+1)
+      self.movImm(1, 0);
+      self.storePair(dest, 0, 1);
+    }
+
+    if op == IRO_CONST_STR {
+      self.emitConstStr(imm, dest);
+    }
+
+    // alloc(n): mmap2(0, n, PROT_RW, MAP_PRIVATE|MAP_ANON, -1, 0). Fehler -> exit(1).
+    if op == IRO_ALLOC {
+      self.loadWord(1, src1);
+      self.movImm(0, 0);
+      self.movImm(2, 3);
+      self.movImm(3, 34);
+      self.movImm(4, 4294967295);
+      self.movImm(5, 0);
+      self.movImm(7, 192);               // mmap2
+      self.w(0xEF000000);
+      self.movImm(12, 4095);
+      self.dpR(A3_OP_CMN, 0, 0, 12);     // C gesetzt <=> r0 im Fehlerbereich
+      var okA: int64 := self.bcc(A3_CC_CC);
+      self.movImm(0, 1); self.movImm(7, 1);
+      self.w(0xEF000000);
+      self.patchHere(okA);
+      self.movImm(1, 0);
+      self.storePair(dest, 0, 1);
+    }
+
+    if op == IRO_ASSERT_NOT_ZERO || op == IRO_ASSERT_NOT_NULL || op == IRO_ASSERT_TRUE {
+      self.loadPair(src1, 0, 1);
+      self.dpR(A3_OP_ORRS, 12, 0, 1);
+      var okZ: int64 := self.bcc(A3_CC_NE);
+      self.movImm(0, 1); self.movImm(7, 1);
+      self.w(0xEF000000);
+      self.patchHere(okZ);
+    }
+    if op == IRO_ASSERT_BOUNDS {
+      self.loadPair(src1, 0, 1);
+      self.loadPair(src2, 2, 3);
+      self.cmpPaar(0, 1, 2, 3);          // idx < len vorzeichenlos (C = kein Borrow nur bei >=)
+      var okB: int64 := self.bcc(A3_CC_CC);
+      self.movImm(0, 1); self.movImm(7, 1);
+      self.w(0xEF000000);
+      self.patchHere(okB);
+    }
+
+    // Indexzugriff (#2552): acht Byte je Element, wie auf jedem Ziel mit IR-Index.
+    if op == IRO_LOAD_IDX {
+      self.loadWord(12, src1);
+      self.loadWord(2, src2);
+      self.shI(2, 2, A3_SH_LSL, 3);
+      self.dpR(A3_OP_ADD, 12, 12, 2);
+      self.memRI(1, 0, 0, 12, 0);
+      self.memRI(1, 0, 1, 12, 4);
+      self.storePair(dest, 0, 1);
+    }
+    if op == IRO_STORE_IDX {
+      self.loadWord(12, src2);
+      self.loadWord(2, dest);
+      self.shI(2, 2, A3_SH_LSL, 3);
+      self.dpR(A3_OP_ADD, 12, 12, 2);
+      self.loadPair(src1, 0, 1);
+      self.memRI(0, 0, 0, 12, 0);
+      self.memRI(0, 0, 1, 12, 4);
+    }
+    // Feldzugriffe (#2552): Versatz ist Konstante, Art = imm (Breite | Vorzeichen<<8).
+    if op == IRO_LOAD_FIELD || op == IRO_LOAD_FIELD_HEAP {
+      self.emitLoadField(src1, src2, imm);
+      self.storePair(dest, 0, 1);
+    }
+    if op == IRO_STORE_FIELD || op == IRO_STORE_FIELD_HEAP {
+      self.emitStoreField(dest, src1, src2, imm);
+    }
+    if op == IRO_LOAD_GLOBAL {
+      var bL: int64 := self.movImmFixed(12, 0);
+      self.addPatch(bL, A3_PT_GLOB, src1);
+      self.memRI(1, 0, 0, 12, 0);
+      self.memRI(1, 0, 1, 12, 4);
+      self.storePair(dest, 0, 1);
+    }
+    if op == IRO_STORE_GLOBAL {
+      var bS: int64 := self.movImmFixed(12, 0);
+      self.addPatch(bS, A3_PT_GLOB, dest);
+      self.loadPair(src1, 0, 1);
+      self.memRI(0, 0, 0, 12, 0);
+      self.memRI(0, 0, 1, 12, 4);
+    }
+    if op == IRO_LOAD_GLOBAL_ADDR {
+      var bA: int64 := self.movImmFixed(0, 0);
+      self.addPatch(bA, A3_PT_GLOB, src1);
+      self.movImm(1, 0);
+      self.storePair(dest, 0, 1);
+    }
+
+    if op == IRO_LABEL {
+      self.labelDef(imm);
+    }
+    if op == IRO_JMP {
+      var atJ: int64 := self.bcc(A3_CC_AL);
+      self.addPatch(atJ, A3_PT_LABEL, imm);
+    }
+    if op == IRO_BR_TRUE || op == IRO_BR_FALSE {
+      self.loadPair(src1, 0, 1);
+      self.dpR(A3_OP_ORRS, 12, 0, 1);    // Z: Null
+      var cc: int64 := A3_CC_NE;
+      if op == IRO_BR_FALSE { cc := A3_CC_EQ; }
+      var atB: int64 := self.bcc(cc);
+      self.addPatch(atB, A3_PT_LABEL, imm);
+    }
+
+    if op == IRO_CALL {
+      self.emitCall(src1, src2, imm, dest);
+    }
+
+    if op == IRO_CALL_BUILTIN {
+      self.emitBuiltinArm32(imm, src1, dest);
+    }
+
+    if op == IRO_FUNC_EXIT {
+      self.emitEpilogue();
+    }
+  }
+
+  // ----------------------------------------------------------------------
+  // Funktionen, Patches, Datenbereich
+  // ----------------------------------------------------------------------
+
+  fn emitFunc(funcId: int64) {
+    poke64(self.funcAddrs + funcId * 8, self.codeLen);
+    self.curFunc := funcId;
+    if self.isMainFunc(funcId) != 0 { self.mainOff := self.codeLen; }
+    var locals: int64 := self.getFuncLocalCount(funcId);
+    var sz: int64 := locals * 8;
+    if (sz & 15) != 0 { sz := (sz + 16) & (0 - 16); }
+    if sz < 16 { sz := 16; }
+    self.w(0xE92D4800);                  // push {fp, lr}
+    self.w(0xE1A0B00D);                  // mov fp, sp
+    self.movImm(12, sz);
+    self.dpR(A3_OP_SUB, A3_SP, A3_SP, 12);
+    var pCount: int64 := self.getFuncParamCount(funcId);
+    var pk: int64 := 0;
+    while pk < pCount {
+      self.memRI(1, 0, 0, A3_FP, 8 + pk * 8);
+      self.memRI(1, 0, 1, A3_FP, 12 + pk * 8);
+      self.storePair(IR_BARG_SLOTS + pk, 0, 1);
+      pk := pk + 1;
+    }
+    var instrStart: int64 := self.getFuncInstrStart(funcId);
+    var instrCount: int64 := self.getFuncInstrCount(funcId);
+    var i: int64 := 0;
+    var patchVon: int64 := self.patchCount;
+    while i < instrCount { self.emitInstr(funcId, instrStart + i); i := i + 1; }
+    self.emitEpilogue();
+    self.resolveLabels(funcId, patchVon);
+  }
+
+  // Sprungziele der Funktion aufloesen; ein offener Sprung bricht laut ab.
+  fn resolveLabels(funcId: int64, von: int64) {
+    var k: int64 := von;
+    while k < self.patchCount {
+      var p: int64 := self.patchBuf + k * A3_PATCH_SIZE;
+      if peek64(p + 8) == A3_PT_LABEL {
+        var id: int64 := peek64(p + 16);
+        if peek64(self.labelOwner + id * 8) != self.curFunc + 1 {
+          EPrintStrLn("error: arm32: Sprungziel nicht in der Funktion."c);
+          exit(1);
+        }
+        var target: int64 := peek64(self.labelAddr + id * 8);
+        self.orImm24(peek64(p), ((target - (peek64(p) + 8)) / 4) & 16777215);
+        poke64(p + 8, 0 - 2);
+      }
+      k := k + 1;
+    }
+  }
+
+  fn isMainFunc(funcId: int64): int64 {
+    var rec: int64 := self.funcRec(funcId);
+    if peek64(rec + 8) != 4 { return 0; }
+    var so: int64 := peek64(self.ir + 32) + peek64(rec + 0);
+    if peek8(so) == 109 && peek8(so + 1) == 97 && peek8(so + 2) == 105 && peek8(so + 3) == 110 { return 1; }
+    return 0;
+  }
+
+  fn funcRec(funcId: int64): int64 {
+    return peek64(self.ir + 80) + funcId * 80;
+  }
+
+  fn getFuncCount(): int64 { return peek64(self.ir + 96); }
+  fn getFuncLocalCount(funcId: int64): int64 { return peek64(self.funcRec(funcId) + 32); }
+  fn getFuncParamCount(funcId: int64): int64 { return peek64(self.funcRec(funcId) + 40); }
+  fn getFuncInstrStart(funcId: int64): int64 { return peek64(self.funcRec(funcId) + 16); }
+  fn getFuncInstrCount(funcId: int64): int64 { return peek64(self.funcRec(funcId) + 24); }
+
+  fn getInstrField(absIdx: int64, fieldOff: int64): int64 {
+    var instrBuf: int64 := peek64(self.ir + 8);
+    return peek64(instrBuf + absIdx * 80 + fieldOff);
+  }
+  fn getInstrOp(absIdx: int64): int64    { return self.getInstrField(absIdx, 0); }
+  fn getInstrDest(absIdx: int64): int64  { return self.getInstrField(absIdx, 8); }
+  fn getInstrSrc1(absIdx: int64): int64  { return self.getInstrField(absIdx, 16); }
+  fn getInstrSrc2(absIdx: int64): int64  { return self.getInstrField(absIdx, 24); }
+  fn getInstrImmInt(absIdx: int64): int64 { return self.getInstrField(absIdx, 40); }
+
+  pub fn init(irMod: int64) {
+    self.ir := irMod;
+    self.codeBuf := alloc(A3_MAX_CODE);
+    self.codeLen := 0;
+    self.patchCap := 65536;
+    self.patchBuf := alloc(self.patchCap * A3_PATCH_SIZE);
+    self.patchCount := 0;
+    self.labelCap := 65536;
+    self.labelAddr := alloc(self.labelCap * 8);
+    self.labelOwner := alloc(self.labelCap * 8);
+    var li: int64 := 0;
+    while li < self.labelCap { poke64(self.labelOwner + li * 8, 0); li := li + 1; }
+    self.funcCap := self.getFuncCount() + 1;
+    self.funcAddrs := alloc(self.funcCap * 8);
+    var fi: int64 := 0;
+    while fi < self.funcCap { poke64(self.funcAddrs + fi * 8, 0 - 1); fi := fi + 1; }
+    self.divOff := 0 - 1;
+    self.printOff := 0 - 1;
+    self.udivOff := 0 - 1;
+    self.lebendBuf := 0;
+    self.mainOff := 0 - 1;
+    self.curFunc := 0;
+  }
+
+  pub fn setLebend(buf: int64) { self.lebendBuf := buf; }
+
+  // _start: bl main; mov r7, #1; svc 0 (Rueckgabe von main ist der Exit-Code).
+  fn emitStart() {
+    var at: int64 := self.codeLen;
+    self.w(0xEB000000);
+    self.addPatch(at, A3_PT_FUNC, 0 - 1);   // main, unten eingetragen
+    self.movImm(7, 1);
+    self.w(0xEF000000);
+  }
+
+  pub fn emit(): int64 {
+    self.emitStart();
+    var n: int64 := self.getFuncCount();
+    var i: int64 := 0;
+    while i < n {
+      var skip: int64 := 0;
+      if self.lebendBuf != 0 && peek8(self.lebendBuf + i) == 0 { skip := 1; }
+      if skip == 0 { self.emitFunc(i); }
+      i := i + 1;
+    }
+    self.emitUdiv();
+    self.emitDivSigned();
+    self.emitPrint();
+    if self.mainOff < 0 {
+      EPrintStrLn("error: arm32: keine Funktion main im Modul."c);
+      exit(1);
+    }
+    // Globale Daten hinter dem Code: je Global acht Byte (wie i386_linux.lyx).
+    while (self.codeLen & 3) != 0 { self.b(0); }
+    var gDataOff: int64 := self.codeLen;
+    var gCount: int64 := peek64(self.ir + IR_MOD_OFF_GLOBALLEN);
+    var gBuf: int64 := peek64(self.ir + IR_MOD_OFF_GLOBALBUF);
+    var gi: int64 := 0;
+    while gi < gCount {
+      var gv: int64 := 0;
+      if gBuf != 0 { gv := peek64(gBuf + gi * 8); }
+      self.w(gv & 4294967295);
+      self.w((gv >> 32) & 4294967295);
+      gi := gi + 1;
+    }
+    // Patches: BL-Ziele, globale Adressen, Sprunglabels muessen aufgeloest sein.
+    var k: int64 := 0;
+    while k < self.patchCount {
+      var p: int64 := self.patchBuf + k * A3_PATCH_SIZE;
+      var art: int64 := peek64(p + 8);
+      var at2: int64 := peek64(p);
+      var ziel: int64 := peek64(p + 16);
+      if art == A3_PT_FUNC {
+        var target: int64 := self.mainOff;
+        if ziel >= 0 {
+          target := peek64(self.funcAddrs + ziel * 8);
+          if target < 0 {
+            EPrintStr("error: arm32: Aufruf einer nicht emittierten Funktion "c); EPrintInt(ziel);
+            EPrintStrLn("."c);
+            exit(1);
+          }
+        }
+        self.orImm24(at2, ((target - (at2 + 8)) / 4) & 16777215);
+        poke64(p + 8, 0 - 2);
+      } else if art == A3_PT_HELP {
+        var ht: int64 := self.divOff;
+        if ziel == A3_H_PRINT { ht := self.printOff; }
+        if ziel == A3_H_UDIV { ht := self.udivOff; }
+        self.orImm24(at2, ((ht - (at2 + 8)) / 4) & 16777215);
+        poke64(p + 8, 0 - 2);
+      } else if art == A3_PT_GLOB {
+        var addr: int64 := A3_BASE + A3_CODEOFF + gDataOff + ziel * 8;
+        var q: int64 := 0;
+        while q < 4 {
+          poke8(self.codeBuf + at2 + 4 * q, (addr >> (8 * q)) & 255);
+          q := q + 1;
+        }
+        poke64(p + 8, 0 - 2);
+      } else if art == A3_PT_LABEL {
+        EPrintStrLn("error: arm32: offener Sprung."c);
+        exit(1);
+      }
+      k := k + 1;
+    }
+    return self.codeLen;
+  }
+
+  pub fn getCodeBuf(): int64 { return self.codeBuf; }
+  pub fn getCodeLen(): int64 { return self.codeLen; }
+  pub fn getMainOff(): int64 { return self.mainOff; }
+}
+
+// ELF32-Programm fuer EM_ARM (40), EABI Version 5, weich (kein VFP-Gebrauch).
+pub fn A3ElfBauen(codeBuf: int64, codeLen: int64): int64 {
+  var size: int64 := A3_CODEOFF + codeLen;
+  var elf: int64 := alloc(size);
+  var i: int64 := 0;
+  while i < size { poke8(elf + i, 0); i := i + 1; }
+  poke8(elf + 0, 127); poke8(elf + 1, 69); poke8(elf + 2, 76); poke8(elf + 3, 70);
+  poke8(elf + 4, 1); poke8(elf + 5, 1); poke8(elf + 6, 1);
+  poke8(elf + 16, 2);            // e_type EXEC
+  poke8(elf + 18, 40);           // e_machine EM_ARM
+  poke8(elf + 20, 1);            // e_version
+  poke32(elf + 24, A3_BASE + A3_CODEOFF);   // e_entry
+  poke32(elf + 28, 52);          // e_phoff
+  poke32(elf + 36, 83886080);    // e_flags EF_ARM_EABI_VER5 (0x05000000)
+  poke8(elf + 40, 52);           // e_ehsize
+  poke8(elf + 42, 32);           // e_phentsize
+  poke8(elf + 44, 1);            // e_phnum
+  poke32(elf + 52, 1);           // p_type PT_LOAD
+  poke32(elf + 56, 0);           // p_offset
+  poke32(elf + 60, A3_BASE);     // p_vaddr
+  poke32(elf + 64, A3_BASE);     // p_paddr
+  poke32(elf + 68, size);        // p_filesz
+  poke32(elf + 72, size);        // p_memsz
+  poke32(elf + 76, 7);           // p_flags R+W+X (Globals liegen im Segment)
+  poke32(elf + 80, 4096);        // p_align
+  var c: int64 := 0;
+  while c < codeLen { poke8(elf + A3_CODEOFF + c, peek8(codeBuf + c)); c := c + 1; }
+  return elf;
+}
+
+pub fn A3ElfSchreiben(path: pchar, codeBuf: int64, codeLen: int64) {
+  var size: int64 := A3_CODEOFF + codeLen;
+  var elf: int64 := A3ElfBauen(codeBuf, codeLen);
+  EmitWriteFile(path, elf, size);
+}

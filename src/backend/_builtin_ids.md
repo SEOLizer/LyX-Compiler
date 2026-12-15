@@ -54,7 +54,7 @@ gegen genau diese Liste, ein nicht eingetragener Aufrufer gilt als Kollision.
 | ARM64 Windows | 1, 2, 3, 6, 7, 8, 9, 12, **200–205, 208, 209** | 10/11 als ausdrückliches No-op |
 | RISC-V Linux | 1, 2, 3, **13, 15, 200–205, 208, 209** | Rest meldet Fehler (#1388) |
 | ARM Cortex-M | **200–205, 208, 209**; 1, 2, 3, 9, 12, 13, 14 als ausdrücklicher No-op bzw. BKPT | alles Übrige meldet Fehler |
-| Xtensa | 1, 2 | Rest meldet Fehler (#1388, Kodierungen fehlen — vgl. #1281) |
+| Xtensa | 1, 2, **16**, 200–205, 208, 209 (Speicherzugriffe und IntToStr seit #3157) | Rest meldet Fehler (#3157) |
 | lyxos (LBF) | 1, 2, **3**, **4**, **5**, **6**, **9**, **13, 14, 15, 16, 17, 18, 19** + 20 … 256 | 7, 8, 10–12 — melden Fehler (#1715) |
 
 **Speicherzugriffe (200–205, 208, 209)** sind seit #1388 auf ARM64, RISC-V und
@@ -594,12 +594,12 @@ arbeiten auf 16-Byte-Bloecken im Speicher, weil Lyx keinen 128-Bit-Werttyp hat.
 | 561 | ganze Blockentschluesselung (`AESDEC`/`AESDECLAST`, aequivalenter inverser Plan) | `aes_dec_block(dst, src, drk, rounds)` | wie 560; arm64 `AESD`+`AESIMC` | #2383, #2873 |
 | 562 | `AESIMC` auf einem Block | `aes_imc(dst, src)` | wie 560; arm64 `AESIMC` | #2383, #2873 |
 | 563 | `AESENCLAST` gegen einen Nullschluessel = tabellenfreies SubBytes | `aes_subword(dst, src)` | wie 560; arm64 `MOVI v1,#0` + `AESE` (gleiche Wirkung: SubBytes und ShiftRows) | #2383, #2873 |
-| 564 | GHASH ueber ganze Bloecke (`PCLMULQDQ`-Kette) | `ghash_blocks(z, h, data, blocks)` | wie 560 | #2390 |
+| 564 | GHASH ueber ganze Bloecke (`PCLMULQDQ`-Kette) | `ghash_blocks(z, h, data, blocks)` | x86-Familie; **arm64 seit #2873** (`PMULL`/`PMULL2`, Gate `+pmull`, Weiche `TARGET_HAS_PMULL` + `CpuArmHasPMULL`) | #2390, #2873 |
 | 565 | Hardware-Zufall aus dem Rauschgenerator (`RDRAND`) | `rdrand64()` | wie 560 | #2390 |
 | 566 | Hardware-Saat (`RDSEED`) | `rdseed64()` | wie 560 | #2390 |
 | 567 | verschmolzene Multiplikation und Addition (`VFMADD213SD`, auf AArch64 `FMADD`) | `fma(a, b, c)` | x86-Familie; lyxos ueber die ID (`emit_lyxos` 2500); **arm64/macos-arm64/windows-arm64/android-arm64 seit #2871** (`FMADD Dd,Dn,Dm,Da` rechnet `Da + Dn*Dm` -- der Addend ist der VIERTE Operand, anders als bei `VFMADD213SD`). riscv/arm-cm/xtensa bleiben beim lauten PANIC: dort gibt es den Befehl nicht | #2403, #2871 |
 
-| 568 | ganze SHA-256-Kompression (`SHA256RNDS2`/`MSG1`/`MSG2`) | `sha256_compress(state, data, blocks)` | #2391; ELF-x86 (0/1/5/6/13) **und lyxos (14) seit #2438**. Beide Backends rendern die Folge aus `src/backend/sha_ni.lyx` — eine Beschreibung, zwei Emitter; der Nachweis ist Byte-Gleichheit der Erzeugnisse. Zielabhaengig ist nur die Adresse der K-Tabelle (x86 Datensegment, lyxos hinter einem Sprung im Codestrom, RIP-relativ). arm64/riscv/arm-cm bleiben bei `IRO_PANIC`: die Befehle gibt es dort nicht, und `cpu_id` liefert 0 |
+| 568 | ganze SHA-256-Kompression (`SHA256RNDS2`/`MSG1`/`MSG2`) | `sha256_compress(state, data, blocks)` | #2391; **arm64 seit #2873** (`SHA256H`/`H2`/`SU0`/`SU1`, Gate `+sha2`, Weiche `TARGET_HAS_SHA2` + `CpuArmHasSHA2`); ELF-x86 (0/1/5/6/13) **und lyxos (14) seit #2438**. Beide Backends rendern die Folge aus `src/backend/sha_ni.lyx` — eine Beschreibung, zwei Emitter; der Nachweis ist Byte-Gleichheit der Erzeugnisse. Zielabhaengig ist nur die Adresse der K-Tabelle (x86 Datensegment, lyxos hinter einem Sprung im Codestrom, RIP-relativ). arm64/riscv/arm-cm bleiben bei `IRO_PANIC`: die Befehle gibt es dort nicht, und `cpu_id` liefert 0 |
 
 ## Bereich 569 … 570 — obere Produkthaelfte (#2460)
 
@@ -638,6 +638,30 @@ arbeiten auf 16-Byte-Bloecken im Speicher, weil Lyx keinen 128-Bit-Werttyp hat.
 | 594 | Mehrwortsubtraktion | `mp_sub(dst, a, b, n)` -> Unterlauf 0/1 | wie 593 (`SUBS` + `SBCS`); C ist bei der Subtraktion umgekehrt belegt, darum `CSET cc` | #2874 |
 | 595 | Schulmultiplikation, innere Schleife | `mp_mul_add(dst, a, n, w)` -> Uebertrag | wie 593 (`MUL`/`UMULH` + `ADDS`/`ADCS`); UMULH ist flagneutral, darum laesst es sich mit der Kette verschraenken | #2874 |
 | 596 | Linux-Syscall getdents64 (Nr. 61) | `getdents64` | arm64/riscv ueber linux_syscalls; LyxOS behaelt die allgemeine ID 222 | #2829; die 222 ist auf arm64/riscv `read` -- DirList las ein Verzeichnis als Datei (-21) und lieferte immer 0 Eintraege |
+| 597 | Linux-Syscall riscv_hwprobe (Nr. 258, seit Linux 6.4) | `riscv_hwprobe(pairs, n, cpusetsize, cpus, flags)` | NUR riscv ueber linux_syscalls; auf jedem anderen Ziel lauter IRO_PANIC in ir_lower (x86: eigener Zweig in codegen_x86 mit Meldung) | #2880; die Nummer 258 ist arch-spezifisch (asm/unistd_64.h des riscv-Sysroots), nicht Teil der generischen Tabelle |
+| 598 | Zbc/Zbkc `CLMUL`: untere 64 Bit des traegerlosen Produkts | `clmul(a, b)` | NUR riscv (ein Befehl mit Zusage +zbc/+zbkc, ohne Zusage lauter Abbruch beim Lauf); jedes andere Ziel lauter IRO_PANIC (x86: Zweig in codegen_x86) | #2884; auf RISC-V ist der Schnitt das einzelne Wort -- beide Haelften sind gewoehnliche Register, anders als beim 128-Bit-Vektorregister von PCLMULQDQ |
+| 599 | Zbc/Zbkc `CLMULH`: obere 64 Bit | `clmulh(a, b)` | wie 598 | #2884 |
+| 600 | Zknh `SHA256SIG0` (kleines Sigma 0, ein 32-Bit-Wort) | `sha256_sig0(x)` | NUR riscv (ein Befehl mit Zusage +zknh, ohne Zusage lauter Abbruch beim Lauf); jedes andere Ziel lauter IRO_PANIC. Ergebnis auf 32 Bit nullerweitert (der Befehl erweitert vorzeichenrichtig) | #2886; EINZELNE Sigma-Funktion statt ganzer Kompression -- der Schnitt von #2391 (ID 568) traegt hier nicht |
+| 601 | Zknh `SHA256SIG1` | `sha256_sig1(x)` | wie 600 | #2886 |
+| 602 | Zknh `SHA256SUM0` (grosses Sigma 0) | `sha256_sum0(x)` | wie 600 | #2886 |
+| 603 | Zknh `SHA256SUM1` | `sha256_sum1(x)` | wie 600 | #2886 |
+| 604 | Zbkx `XPERM8`: je Byte von idx ein Nachschlag in den acht Bytes von tab (Index >= 8 gibt 0) | `xperm8(tab, idx)` | NUR riscv (ein Befehl mit Zusage +zbkx, ohne Zusage lauter Abbruch beim Lauf); jedes andere Ziel lauter IRO_PANIC | #2886; Baustein des tabellenfreien S-Box-Nachschlags (`std/crypto/aes_xperm8.lyx`) |
+| 787 | CRC-32C ueber einen Speicherbereich (Castagnoli, 0x1EDC6F41); `CRC32` je Byte mit sse4, sonst ausgerechnete Bitschleife | `crc32c(adr, len)` | x86-64 Linux und Windows (codegen_x86 direkt, mit Rueckfall); arm64/riscv/arm-cm/xtensa/lyxos ohne Emitter-Zweig, dort laut abbrechend (lyxos-Emitter, ID liegt im Block 600..786 nicht; siehe #2866) | #2866 |
+| 788 | MXCSR lesen (Rundungsmodus, FTZ/DAZ, Sticky-Flags) | `mxcsr_get()` | x86-64 (codegen_x86 direkt, `stmxcsr` ueber den Stack); arm64/riscv/arm-cm/xtensa/lyxos laut abbrechend | #2867 |
+| 789 | MXCSR schreiben | `mxcsr_set(w)` | wie 788 (`ldmxcsr`); kein Rueckgabewert | #2867 |
+| 790 | UND-NICHT (`ANDN`, BMI1) | `andn(a, b)` = `~a & b` | x86-64 (codegen_x86 direkt, Zusage bmi1, Rueckfall mov/not/and); arm64/riscv/arm-cm/xtensa/lyxos laut abbrechend | #2863 |
+| 791 | niedrigstes gesetztes Bit isolieren (`BLSI`, BMI1) | `blsi(x)` = `x & -x` | wie 790, Zusage bmi1, Rueckfall neg/and | #2863 |
+| 792 | niedrigstes gesetztes Bit loeschen (`BLSR`, BMI1) | `blsr(x)` = `x & (x-1)`, blsr(0) == 0 | wie 790, Zusage bmi1, Rueckfall sub/and | #2863 |
+| 793 | Maske bis zum niedrigsten gesetzten Bit (`BLSMSK`, BMI1) | `blsmsk(x)` = `x ^ (x-1)`, blsmsk(0) == -1 | wie 790, Zusage bmi1, Rueckfall sub/xor | #2863 |
+| 794 | Bits zusammenschieben (`PEXT`, BMI2) | `pext(x, maske)` | wie 790, Zusage bmi2, Rueckfall Bitschleife (bts/bt) | #2863 |
+| 795 | Bits verteilen (`PDEP`, BMI2) | `pdep(x, maske)` | wie 790, Zusage bmi2, Rueckfall Bitschleife (bt/bts) | #2863 |
+| 796 | FPCR lesen (arm64: Rundungsmodus, FZ) | `fpcr_get()` | arm64 (`MRS x0, FPCR`); x86-64, riscv64, arm-cm, xtensa, lyxos laut abbrechend | #2876 |
+| 797 | FPCR schreiben | `fpcr_set(w)` | wie 796 (`MSR FPCR, x0`); kein Rueckgabewert | #2876 |
+| 798 | FPSR lesen (Sticky-Statusbits) | `fpsr_get()` | wie 796 (`MRS x0, FPSR`) | #2876 |
+| 799 | FPSR schreiben | `fpsr_set(w)` | wie 796 (`MSR FPSR, x0`) | #2876 |
+| 800 | Punktprodukt int8*int8 (SDOT) auf einen Akkumulator aus 4 x int32 | `dot_s8(acc, a, b)` | arm64 (`SDOT v0.4s`, Gate `+dotprod`); x86-64 laut abbrechend (kein VNNI-Gegenstueck gemessen, #2864); riscv/arm-cm/xtensa/lyxos laut IRO_PANIC | #2878 |
+| 801 | Punktprodukt uint8*uint8 (UDOT) | `dot_u8(acc, a, b)` | wie 800 (`UDOT`, Gate `+dotprod`) | #2878 |
+| 802 | Punktprodukt uint8*int8 (USDOT, I8MM) | `dot_us8(acc, a, b)` | wie 800 (`USDOT`, Gate `+i8mm`) | #2878 |
 
 **Vier und nicht acht.** AESENC hat auf dieser Familie Latenz vier bei Durchsatz
 eins; vier unabhaengige Bloecke fuellen die Pipeline. Acht brauchen vier weitere

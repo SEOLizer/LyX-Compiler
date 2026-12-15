@@ -1,0 +1,171 @@
+// tests/rt_pool_3011_probe.lyx -- Messprogramm fuer tests/rt_pool_3011_test.sh (#3011).
+//
+// Aufruf: rt_pool_3011_probe MODUS N [U]
+//   gleich      N Arbeiter im Pool, 64 gleich lange Aufgaben je U Einheiten
+//   schief      wie gleich, aber die ersten 8 Aufgaben sind 100-mal so lang
+//   statisch    Vergleichsarm ohne Pool: N Threads, je ein zusammenhaengender
+//               Block von 64/N Aufgaben (klassische Aufteilung), gleiche Last
+//   leer        N Arbeiter ohne Aufgaben, M Sekunden (Leerlauf-Messung)
+//   verschachtelt  1000 Baeume je Tiefe 4 (16 Blaetter) ueber RtSpawn/RtJoin
+// Ausgabe: xor=<Pruefsumme> (gleich fuer alle N und alle Modi derselben Last)
+//          oder bei verschachtelt: ok=<Baeume mit 16 Blaettern> von 1000.
+
+import std.io;
+import std.thread;
+import std.string;
+import std.alloc;
+import std.rt;
+import std.os;
+
+con AUF_N: int64 := 64;
+
+// Ergebnis haengt von Einheiten UND Index ab: gleich lange Aufgaben lieferten
+// sonst gleiche Werte, und deren XOR hebt sich paarweise auf (0 als Scheinergebnis).
+fn rechne(units: int64, idx: int64): int64 {
+  var i: int64 := 0;
+  var x: int64 := units * 7919 + idx * 104729 + 1;
+  var acc: int64 := 0;
+  while (i < units * 2000) {
+    x := (x * 1103515245 + 12345) & 2147483647;
+    acc := acc ^ x;
+    i := i + 1;
+  }
+  return acc;
+}
+
+// Aufgabenblock: +0 Einheiten, +8 Ergebnis, +16 Index
+fn aufgabe(arg: int64): int64 {
+  poke64(arg + 8, rechne(peek64(arg), peek64(arg + 16)));
+  return 0;
+}
+
+// Baum: +0 Tiefe, +8 Zaehler (Blaetter)
+fn knoten(arg: int64): int64 {
+  var tiefe: int64 = peek64(arg);
+  var zaehler: int64 = peek64(arg + 8);
+  if (tiefe == 0) {
+    atomic_fetch_add(zaehler, 1);
+    return 0;
+  }
+  var a1: int64 = alloc(16);
+  poke64(a1, tiefe - 1);
+  poke64(a1 + 8, zaehler);
+  var a2: int64 = alloc(16);
+  poke64(a2, tiefe - 1);
+  poke64(a2 + 8, zaehler);
+  var h1: int64 = RtSpawn(knoten as int64, a1);
+  var h2: int64 = RtSpawn(knoten as int64, a2);
+  RtJoin(h1);
+  RtJoin(h2);
+  return 0;
+}
+
+// Statischer Block: +0 erste Aufgabe, +8 Anzahl, +16 Aufgabenfeld
+fn block(arg: int64): int64 {
+  var i: int64 = 0;
+  var erste: int64 = peek64(arg);
+  var n: int64 = peek64(arg + 8);
+  var feld: int64 = peek64(arg + 16);
+  while (i < n) {
+    aufgabe(peek64(feld + (erste + i) * 8));
+    i := i + 1;
+  }
+  return 0;
+}
+
+fn einheiten(modus: pchar, k: int64, u: int64): int64 {
+  if (peek8(modus as int64) == 115 && k < 8) { return u * 100; }   // 's' = schief
+  return u;
+}
+
+fn main(argc: int64, argv: pchar): int64 {
+  var modus: pchar = ArgvGet(argv, 1);
+  var m: int64 = peek8(modus as int64);
+  if (m == 108) {                              // 'l' leer: Pool ohne Aufgaben
+    RtStartMit(StrToInt(ArgvGet(argv, 2)));
+    PrintLn("bereit");
+    sleep_seconds(StrToInt(ArgvGet(argv, 3)));
+    return 0;
+  }
+  if (m == 118) {                              // 'v' verschachtelt
+    var ok: int64 = 0;
+    var lauf: int64 = 0;
+    RtStartMit(StrToInt(ArgvGet(argv, 2)));
+    while (lauf < 1000) {
+      var z: int64 = alloc(8);
+      poke64(z, 0);
+      var w: int64 = alloc(16);
+      poke64(w, 4);
+      poke64(w + 8, z);
+      var h: int64 = RtSpawn(knoten as int64, w);
+      RtJoin(h);
+      if (atomic_load(z) == 16) { ok := ok + 1; }
+      lauf := lauf + 1;
+    }
+    PrintLn("ok=" + IntToStr(ok) + " von 1000");
+    return 0;
+  }
+
+  var n: int64 = StrToInt(ArgvGet(argv, 2));
+  var u: int64 = StrToInt(ArgvGet(argv, 3));
+  var feld: int64 = alloc(AUF_N * 8);
+  var k: int64 = 0;
+  while (k < AUF_N) {
+    var a: int64 = alloc(24);
+    poke64(a, einheiten(modus, k, u));
+    poke64(a + 8, 0);
+    poke64(a + 16, k);
+    poke64(feld + k * 8, a);
+    k := k + 1;
+  }
+
+  // 'g' gleich, 'sc' schief: Pool. 'st' statisch: Vergleichsarm ohne Pool.
+  if (m == 103 || (m == 115 && peek8(modus as int64 + 1) == 99)) {
+    RtStartMit(n);
+    var h: int64 = alloc(AUF_N * 8);
+    k := 0;
+    while (k < AUF_N) {
+      poke64(h + k * 8, RtSpawn(aufgabe as int64, peek64(feld + k * 8)));
+      k := k + 1;
+    }
+    k := 0;
+    while (k < AUF_N) {
+      RtJoin(peek64(h + k * 8));
+      k := k + 1;
+    }
+  } else {                                     // 'statisch'
+    var th: int64 = alloc(n * 48);
+    var j: int64 = 0;
+    while (j < n) {
+      var b: int64 = alloc(24);
+      poke64(b, (j * AUF_N) / n);
+      poke64(b + 8, ((j + 1) * AUF_N) / n - (j * AUF_N) / n);
+      poke64(b + 16, feld);
+      var t: Thread = ThreadCreate(block as int64, b);
+      poke64(th + j * 48, t.handle);
+      poke64(th + j * 48 + 8, t.tid);
+      poke64(th + j * 48 + 16, t.stack);
+      poke64(th + j * 48 + 24, t.stackBytes);
+      j := j + 1;
+    }
+    j := 0;
+    while (j < n) {
+      var tj: Thread;
+      tj.handle := peek64(th + j * 48);
+      tj.tid := peek64(th + j * 48 + 8);
+      tj.stack := peek64(th + j * 48 + 16);
+      tj.stackBytes := peek64(th + j * 48 + 24);
+      ThreadJoin(tj);
+      j := j + 1;
+    }
+  }
+
+  var xor: int64 = 0;
+  k := 0;
+  while (k < AUF_N) {
+    xor := xor ^ peek64(peek64(feld + k * 8) + 8);
+    k := k + 1;
+  }
+  PrintLn("xor=" + IntToStr(xor) + " n=" + IntToStr(n));
+  return 0;
+}

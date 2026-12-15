@@ -299,8 +299,11 @@ abgewiesen "Typ: Typargumente an nicht-generischem Typ" "$TMP/t2.lyx" "kein gene
 # misst die weiteren Formen).
 printf 'type Box<T> = class {\n  v: T;\n};\nfn f<T>(x: T): T {\n  var b: Box<T> := new Box<T>();\n  b.v := x;\n  return b.v + 1;\n}\nfn main(): int64 { PrintLn(StrFromInt(f<int64>(41))); return 0; }\n' > "$TMP/t3.lyx"
 vergleiche "Typ: Typparameter einer Funktion als Argument" "$TMP/t3.lyx" "42|"
-printf 'type I<T> = interface {\n  fn F(): T;\n};\nfn main(): int64 { return 0; }\n' > "$TMP/t4.lyx"
-abgewiesen "Typ: generisches Interface" "$TMP/t4.lyx" "nur class und struct"
+# Generische Interfaces gehen seit #3161 (Instanz je Typargument, strukturell
+# geprueft). Gemessen: Wert und die Abweisung der fehlenden Methode in
+# tests/generics_einschr_3161_test.sh.
+printf 'type Iter<T> = interface {\n  fn Naechster(): T;\n};\ntype Z = class {\n  n: int64;\n  fn Naechster(): int64 { self.n += 1; return self.n; }\n};\nfn Lauf(it: Iter<int64>): int64 { return it.Naechster() + it.Naechster(); }\nfn main(): int64 { var z: Z := new Z(); PrintLn(StrFromInt(Lauf(z))); return 0; }\n' > "$TMP/t4.lyx"
+vergleiche "Typ: generisches Interface, Instanz mit Wert" "$TMP/t4.lyx" "3|"
 printf 'type Box<T> = class {\n  v: T;\n};\ntype K = class extends Box<int64> {\n  w: int64;\n};\nfn main(): int64 { return 0; }\n' > "$TMP/t5.lyx"
 abgewiesen "Typ: Ableitung von einer Instanz" "$TMP/t5.lyx" "Ableitung von einer generischen Klasse"
 printf 'type Box<T> = class {\n  v: T;\n};\nfn main(): int64 {\n  var b: Box<int64[]> := new Box<int64[]>();\n  return 0;\n}\n' > "$TMP/t6.lyx"

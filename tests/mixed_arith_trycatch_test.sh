@@ -133,17 +133,18 @@ else
   no "x86 try/catch" "uebersetzt nicht"
 fi
 
-# Fuer ein ir_lower-Ziel wird gemeldet statt still falsch uebersetzt. Geprueft
-# werden Meldung UND Exit-Code — ein Compiler, der meldet und trotzdem ein
-# Binary hinlegt, waere sonst ebenso gruen.
-rm -f "$TMP/tc_lyxos"
-got=$(lyxc_run --std-path="$ROOT" --target=lyxos "$TMP/tc.lyx" -o "$TMP/tc_lyxos" 2>&1); rc=$?
-if [ "$rc" -eq 0 ]; then
-  no "lyxos: try/catch wird gemeldet" "Exit 0 — still uebersetzt"
-elif echo "$got" | grep -q "try/catch wird fuer dieses Ziel noch nicht unterstuetzt"; then
-  ok "lyxos: try/catch wird gemeldet (rc=$rc)"
+# #3159: try/catch ist fuer lyxos abgesenkt (gemeinsamer IR-Weg). Gemessen wird
+# die WIRKUNG: der Wurf wird gefangen, Exit-Code 1 ueber den LBF-Lader (nur
+# Ganzzahl, wie in exception_unwind_test.sh).
+printf 'fn main(): int64 { try { throw 7; } catch { return 1; } return 0; }' > "$TMP/tcl.lyx"
+if lyxc_run --std-path="$ROOT" --target=lyxos "$TMP/tcl.lyx" -o "$TMP/tcl.lyxnative" >/dev/null 2>&1; then
+  printf 'import src.tools.lbf.loader;\nfn main(): int64 { lbf_run("%s/tcl.lyxnative"c); return 111; }' "$TMP" > "$TMP/tclr.lyx"
+  lyxc_run --std-path="$ROOT" "$TMP/tclr.lyx" -o "$TMP/tclr" >/dev/null 2>&1
+  timeout 10 "$TMP/tclr" >/dev/null 2>&1; rc=$?
+  if [ "$rc" -eq 1 ]; then ok "lyxos: try/catch faengt den Wurf (=1)"
+  else no "lyxos: try/catch faengt den Wurf" "exit=$rc erwartet 1"; fi
 else
-  no "lyxos: try/catch wird gemeldet" "andere Meldung — '$(echo "$got" | tail -1)'"
+  no "lyxos: try/catch" "uebersetzt nicht fuer lyxos"
 fi
 
 # Gegenprobe: ohne try uebersetzt dasselbe Ziel weiter. Ohne sie waere ein

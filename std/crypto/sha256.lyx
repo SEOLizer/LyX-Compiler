@@ -9,6 +9,8 @@ unit std.crypto.sha256;
 
 import std.alloc;
 import std.cpu.features;   // #2391: CpuHasSHANI
+import std.cpu.features_riscv;   // #2886: Zknh
+import std.cpu.features_arm;   // #2873: CpuArmHasSHA2
 
 // ============================================================================
 // Internal helpers
@@ -119,6 +121,11 @@ pub fn SHA256NIAvailable(): int64 {
     if (shaniProbed != 0) { return shaniCache; }
     var v: int64 := 0;
     if (CpuHasSHANI() != 0) { v := 1; }
+    // #2873: arm64 -- SHA256H/H2/SU0/SU1 nur mit zugesagtem sha2 UND Faehigkeit (wie AES, #2869).
+    if (TARGET_IS_ARM64 != 0) {
+        v := 0;
+        if (TARGET_HAS_SHA2 != 0 && CpuArmHasSHA2() == 1) { v := 1; }
+    }
     shaniCache := v;
     shaniProbed := 1;
     return v;
@@ -141,9 +148,11 @@ fn sha256Blocks(state: int64, data: int64, n: int64): void {
         sha256_compress(state, data, n);
         return;
     }
+    var zk: int64 := sha256ZknhDa();
     var b: int64 := 0;
     while (b < n) {
-        sha256BlockSoft(state, data + b * 64);
+        if (zk != 0) { sha256BlockZknh(state, data + b * 64); }
+        else { sha256BlockSoft(state, data + b * 64); }
         b += 1;
     }
 }
@@ -151,6 +160,78 @@ fn sha256Blocks(state: int64, data: int64, n: int64): void {
 // Process one 64-byte (512-bit) block into the 8-word state buffer
 fn sha256Block(state: int64, block: int64): void {
     sha256Blocks(state, block, 1);
+}
+
+// #2886: RISC-V Zknh. Zusage (TARGET_HAS_ZKNH) UND Faehigkeit (hwprobe), wie
+// AESHwBlock; -1 (nicht ermittelbar) gilt als nein. Einmal gemessen.
+var zknhCache: int64 := 0;
+var zknhProbed: int64 := 0;
+fn sha256ZknhDa(): int64 {
+    if (zknhProbed != 0) { return zknhCache; }
+    var v: int64 := 0;
+    if (TARGET_IS_RISCV64 != 0 && TARGET_HAS_ZKNH != 0 && CpuRiscvHasZknh() == 1) { v := 1; }
+    zknhCache := v;
+    zknhProbed := 1;
+    return v;
+}
+
+// #2886: dieselbe Rechnung wie sha256BlockSoft -- die beiden muessen
+// uebereinstimmen --, mit den vier Sigma-Funktionen als EINZELNE Befehle
+// (SHA256SIG0/1, SUM0/1) statt dreier Rotationen und XOR. RISC-V hat keinen
+// Rundenbefehl (anders als SHA-NI), darum bleibt die Rundenschleife in Lyx.
+fn sha256BlockZknh(state: int64, block: int64): void {
+    if (sha256Scratch() == 0) { panic("SHA-256: kein Speicher fuer die Rundentabelle (#1318)"); }
+    var W: int64 := _sha256W;
+    var K: int64 := _sha256K;
+    var i: int64 := 0;
+    while (i < 16) {
+        var off: int64 := i * 4;
+        var w: int64 := (peek8(block + off)     << 24)
+                      | (peek8(block + off + 1) << 16)
+                      | (peek8(block + off + 2) <<  8)
+                      |  peek8(block + off + 3);
+        poke32(W + i * 4, w & 0xFFFFFFFF);
+        i += 1;
+    }
+    i := 16;
+    while (i < 64) {
+        var s0: int64 := sha256_sig0(peek32(W + (i - 15) * 4) & 0xFFFFFFFF);
+        var s1: int64 := sha256_sig1(peek32(W + (i -  2) * 4) & 0xFFFFFFFF);
+        var wv: int64 := (peek32(W + (i - 16) * 4) + s0
+                        + peek32(W + (i -  7) * 4) + s1) & 0xFFFFFFFF;
+        poke32(W + i * 4, wv);
+        i += 1;
+    }
+    var a: int64 := peek32(state +  0) & 0xFFFFFFFF;
+    var b: int64 := peek32(state +  4) & 0xFFFFFFFF;
+    var c: int64 := peek32(state +  8) & 0xFFFFFFFF;
+    var d: int64 := peek32(state + 12) & 0xFFFFFFFF;
+    var e: int64 := peek32(state + 16) & 0xFFFFFFFF;
+    var f: int64 := peek32(state + 20) & 0xFFFFFFFF;
+    var g: int64 := peek32(state + 24) & 0xFFFFFFFF;
+    var h: int64 := peek32(state + 28) & 0xFFFFFFFF;
+    i := 0;
+    while (i < 64) {
+        var S1:   int64 := sha256_sum1(e);
+        var ch:   int64 := (e & f) ^ ((e ^ 0xFFFFFFFF) & g);
+        var tmp1: int64 := (h + S1 + (ch & 0xFFFFFFFF) + peek32(K + i * 4) + peek32(W + i * 4)) & 0xFFFFFFFF;
+        var S0:   int64 := sha256_sum0(a);
+        var maj:  int64 := (a & b) ^ (a & c) ^ (b & c);
+        var tmp2: int64 := (S0 + (maj & 0xFFFFFFFF)) & 0xFFFFFFFF;
+        h := g; g := f; f := e;
+        e := (d + tmp1) & 0xFFFFFFFF;
+        d := c; c := b; b := a;
+        a := (tmp1 + tmp2) & 0xFFFFFFFF;
+        i += 1;
+    }
+    poke32(state +  0, (peek32(state +  0) + a) & 0xFFFFFFFF);
+    poke32(state +  4, (peek32(state +  4) + b) & 0xFFFFFFFF);
+    poke32(state +  8, (peek32(state +  8) + c) & 0xFFFFFFFF);
+    poke32(state + 12, (peek32(state + 12) + d) & 0xFFFFFFFF);
+    poke32(state + 16, (peek32(state + 16) + e) & 0xFFFFFFFF);
+    poke32(state + 20, (peek32(state + 20) + f) & 0xFFFFFFFF);
+    poke32(state + 24, (peek32(state + 24) + g) & 0xFFFFFFFF);
+    poke32(state + 28, (peek32(state + 28) + h) & 0xFFFFFFFF);
 }
 
 // Softwarefassung eines einzelnen Blocks. Bleibt als Vergleichsmassstab im

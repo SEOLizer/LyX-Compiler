@@ -45,6 +45,8 @@ import src.backend.macos_x86;
 import src.backend.win_x86;
 import src.backend.win_arm64;
 import src.backend.riscv_linux;
+import src.backend.i386_linux;   // #2554
+import src.backend.arm32_linux;  // #2553
 import src.backend.arm_cm_backend;
 import src.emit_write;   // #2179: EmitWriteFile fuer die arm64-ELF-Schreiber
 import src.backend.xtensa;
@@ -591,6 +593,10 @@ pub type CompilerConfig = class {
   // WP-BC-48: inline runtime checks (bounds/null/zero)
   runtimeChecks: bool;
   verifyTmr:     bool;   // #1141: --verify-tmr
+  tmrSweepFn:    bool;   // #2923: --tmr-sweep=funktion
+  mcdcLaufzeit:  bool;   // #2943: --mcdc-laufzeit
+  tmrFaultOn:    bool;   // #2924: --tmr-fault (Testhook TmrFaultR12/13/14)
+  tmrPruefbitsOn: bool;  // #2922: --tmr-pruefbits (CRC-8 je Kopie)
 
   // WP-BC-49: DWARF debug symbol generation
   debugSymbols: bool;
@@ -831,6 +837,10 @@ pub type CompilerConfig = class {
     self.provenance     := false;
     self.runtimeChecks  := false;
     self.verifyTmr      := false;   // #1141
+    self.tmrSweepFn     := false;   // #2923
+    self.mcdcLaufzeit   := false;   // #2943
+    self.tmrFaultOn     := false;   // #2924
+    self.tmrPruefbitsOn := false;   // #2922
     self.debugSymbols   := false;
     self.metaSafe              := false;
     self.semartiOut            := 0 as pchar;
@@ -1071,7 +1081,7 @@ pub type CompilerConfig = class {
       if tcFam == 0 {
         EPrintStr("lyxc: --target-cpu gibt es fuer dieses Ziel nicht ("c);
         EPrintStr(ZielName(self.target));
-        EPrintStrLn("): die Merkmalsachse ist bisher nur fuer x86-64 und AArch64 definiert (#2868)."c);
+        EPrintStrLn("): die Merkmalsachse ist bisher nur fuer x86-64, AArch64 und RISC-V definiert (#2868, #2879)."c);
         self.exitCode := 2;
         return false;
       }
@@ -1085,6 +1095,9 @@ pub type CompilerConfig = class {
         if tcFam == CPUM_FAM_ARM {
           EPrintStr("  Fuer AArch64 gibt es: "c);
           EPrintStrLn(CpuMerkmalListeArm());
+        } else if tcFam == CPUM_FAM_RISCV {
+          EPrintStr("  Fuer RISC-V gibt es: "c);
+          EPrintStrLn(CpuMerkmalListeRiscv());
         } else {
           EPrintStr("  Fuer x86-64 gibt es: "c);
           EPrintStrLn(CpuMerkmalListeX86());
@@ -1375,6 +1388,12 @@ pub type CompilerConfig = class {
       } else if StrCmp(val, "linux-riscv64"c) == 0 {
         self.target := LYX_TC_LINUX_RISCV64;
         self.format := FORMAT_ELF;
+      } else if StrCmp(val, "i386"c) == 0 || StrCmp(val, "linux-i386"c) == 0 {
+        self.target := LYX_TC_LINUX_I386;   // #2554
+        self.format := FORMAT_ELF;
+      } else if StrCmp(val, "arm32"c) == 0 || StrCmp(val, "armhf"c) == 0 || StrCmp(val, "linux-arm32"c) == 0 {
+        self.target := LYX_TC_LINUX_ARM32;   // #2553
+        self.format := FORMAT_ELF;
       } else if StrCmp(val, "arm-cm4"c) == 0 || StrCmp(val, "arm-cm33"c) == 0 {
         self.target := LYX_TC_ARM_CM4;
         self.format := FORMAT_ELF;
@@ -1512,6 +1531,14 @@ pub type CompilerConfig = class {
       } else if StrCmp(val, "riscv"c) == 0 || StrCmp(val, "riscv64"c) == 0 {
         self.target := LYX_TC_LINUX_RISCV64;   // #1360
         self.arch := LYX_TC_RISCV64;
+      } else if StrCmp(val, "i386"c) == 0 {
+        self.target := LYX_TC_LINUX_I386;   // #2554
+        self.arch := LYX_TC_LINUX_I386;
+        self.format := FORMAT_ELF;
+      } else if StrCmp(val, "arm32"c) == 0 {
+        self.target := LYX_TC_LINUX_ARM32;   // #2553
+        self.arch := LYX_TC_LINUX_ARM32;
+        self.format := FORMAT_ELF;
       } else if StrCmp(val, "arm_cm"c) == 0 {
         // #3137: zweite Stelle desselben toten Pfades. `--arch=arm_cm` setzte
         // Ziel UND Architektur auf LYX_TC_ARM_CM und scheiterte damit genauso
@@ -1529,7 +1556,7 @@ pub type CompilerConfig = class {
         self.arch := LYX_TC_XTENSA;
         self.format := FORMAT_ELF;
       } else {
-        self._rejectWert("--arch"c, val as pchar, "x86_64, arm64, riscv64, arm_cm, xtensa"c);
+        self._rejectWert("--arch"c, val as pchar, "x86_64, arm64, riscv64, arm_cm, xtensa, i386, arm32"c);
       }
       return;
     }
@@ -1865,6 +1892,8 @@ pub type CompilerConfig = class {
         EPrintStr(CpuMerkmalListeX86());
         EPrintStr(", auf AArch64 "c);
         EPrintStr(CpuMerkmalListeArm());
+        EPrintStr(", auf RISC-V "c);
+        EPrintStr(CpuMerkmalListeRiscv());
         EPrintStr(" -- nicht '"c);
         sys_write(2, cval, clen);
         EPrintStrLn("'"c);
@@ -2088,6 +2117,26 @@ pub type CompilerConfig = class {
       self.verifyTmr := true;
       return;
     }
+    // #2923: periodischer Sweep ersetzt durch Sweep an Funktionseintritten (abschaltbar).
+    if StrCmp(arg, "--tmr-sweep=funktion"c) == 0 {
+      self.tmrSweepFn := true;
+      return;
+    }
+    // #2943: Entscheidungszaehler je if (Teil 1 von MC/DC-Laufzeit, siehe Issue).
+    if StrCmp(arg, "--mcdc-laufzeit"c) == 0 {
+      self.mcdcLaufzeit := true;
+      return;
+    }
+    // #2924: Testhook -- kippt Bit 0 einer Registerkopie (r12..r14); ohne den Schalter laut.
+    if StrCmp(arg, "--tmr-fault"c) == 0 {
+      self.tmrFaultOn := true;
+      return;
+    }
+    // #2922: CRC-8 je TMR-Kopie; Standard aus, ohne den Schalter bitgleich.
+    if StrCmp(arg, "--tmr-pruefbits"c) == 0 {
+      self.tmrPruefbitsOn := true;
+      return;
+    }
 
     // WP-3.2: --meta-safe
     if StrCmp(arg, "--meta-safe"c) == 0 {
@@ -2146,7 +2195,7 @@ pub type CompilerConfig = class {
     if StrCmp(arg, "--version"c) == 0 {
       PrintStr("lyxc"c);
       PrintStr(" "c);
-      PrintStrLn("1.3.4L"c);
+      PrintStrLn("1.3.4N"c);
       PrintStr("Build: "c);
       PrintStrLn("bootstrap"c);
       self.exitCode := 0;
@@ -2168,7 +2217,7 @@ pub type CompilerConfig = class {
       PrintStr("  Name: "c);
       PrintStrLn("lyxc"c);
       PrintStr("  Version: "c);
-      PrintStrLn("1.3.4L"c);
+      PrintStrLn("1.3.4N"c);
       PrintStr("  Build: "c);
       PrintStrLn("bootstrap"c);
       PrintStr("  Target: "c);
@@ -2208,6 +2257,7 @@ pub type CompilerConfig = class {
       PrintStrLn("  Targets (--target=):"c);
       PrintStrLn("    Linux:    x86_64 (Standard), linux, arm64, linux-arm64, riscv64,"c);
       PrintStrLn("              linux-riscv64, riscv"c);
+      PrintStrLn("              i386, linux-i386, arm32, armhf, linux-arm32 (32 Bit, #2552)"c);
       PrintStrLn("    Windows:  windows-x86_64, win64, windows-arm64"c);
       PrintStrLn("    macOS:    macos-x86_64, macosx64, macos-arm64"c);
       PrintStrLn("    Android:  android, android-arm64, android-x86_64"c);
@@ -2450,7 +2500,7 @@ pub type CompilerConfig = class {
   }
 
   fn printHelp(): void {
-    PrintStrLn("lyxc 1.3.4L (bootstrap)");
+    PrintStrLn("lyxc 1.3.4N (bootstrap)");
     PrintStrLn("Copyright (c) 2026 Andreas Roene. All rights reserved.");
     PrintStrLn("");
     PrintStrLn("Verwendung: lyxc <datei.lyx> [-o <ausgabe>] [--target=TARGET] [--arch=ARCH]");
@@ -2514,6 +2564,10 @@ pub type CompilerConfig = class {
     PrintStrLn("                         NICHT geprueft: peek*/poke* -- eine rohe Adresse");
     PrintStrLn("                         traegt keine Grenze. Siehe ebnf.md 20.1.");
     PrintStrLn("  --verify-tmr           Bilanz der @redundant-Zugriffe; Fehler, wenn einer am Voter vorbeigeht");
+    PrintStrLn("  --tmr-sweep=funktion   Sweep der globalen @redundant-Variablen am Eintritt jeder Funktion");
+    PrintStrLn("  --mcdc-laufzeit        Zaehler je if-Entscheidung (McdcAuswertungen/McdcWahr), nur x86-64");
+    PrintStrLn("  --tmr-fault            Testhook: TmrFaultR12/R13/R14 kippen Bit 0 der Registerkopie");
+    PrintStrLn("  --tmr-pruefbits        CRC-8 je TMR-Kopie; Voter waehlt bei 1/1/1 die gueltige (nur x86-64)");
     PrintStrLn("  --profile              Laufzeitmessung je Funktion (nur x86-64)");
     PrintStrLn("  --seccomp-trap         seccomp meldet SIGSYS mit Syscall-Nummer statt stumm zu toeten");
     PrintStrLn("  --trace                (abgewiesen, #1526 — die Trace-Builtins arbeiten ohne Schalter)");
@@ -3061,8 +3115,36 @@ pub type CompilerConfig = class {
     // --target=linux (x86-64) es umsetzt. Gemessen bei 1.3.3B: auf arm64, riscv
     // und lyxos entstand ein Erzeugnis mit rc 0, ohne Voter und ohne MXCSR, und
     // selbst `--verify-tmr` schwieg.
-    if parser.redundantSeen != 0 && self.target != LYX_TC_X86_64 {
-      EPrintStrLn("error: @redundant ist auf diesem Ziel nicht umgesetzt -- nur --target=linux (x86-64)"c);
+    // IR-Voter: arm64 und riscv (IR) fuehren den Voter fuer Locals aus (ir_lower).
+    // Globale Redundanz und --verify-tmr bleiben auf den IR-Zielen laut verboten.
+    // #2922: die Pruefbits sind nur auf x86-64 umgesetzt.
+    if self.tmrPruefbitsOn && self.target != LYX_TC_X86_64 {
+      EPrintStrLn("error: --tmr-pruefbits ist nur auf --target=linux (x86-64) umgesetzt"c);
+      exit(1);
+    }
+    // #2924: @redundant(register) ist nur auf x86-64 umgesetzt (Register der Kopien).
+    if parser.redRegSeen != 0 && self.target != LYX_TC_X86_64 {
+      EPrintStrLn("error: @redundant(register) ist nur auf --target=linux (x86-64) umgesetzt"c);
+      exit(1);
+    }
+    // #2943: der Zaehler je Entscheidung ist nur auf x86-64 umgesetzt.
+    if self.mcdcLaufzeit && self.target != LYX_TC_X86_64 {
+      EPrintStrLn("error: --mcdc-laufzeit ist nur auf --target=linux (x86-64) umgesetzt"c);
+      exit(1);
+    }
+    // #2923: der Sweep am Funktionseintritt ist nur auf x86-64 umgesetzt -- auf den
+    // anderen Zielen laut abbrechen, nicht still ohne Wirkung uebersetzen.
+    if self.tmrSweepFn && self.target != LYX_TC_X86_64 {
+      EPrintStrLn("error: --tmr-sweep=funktion ist nur auf --target=linux (x86-64) umgesetzt"c);
+      exit(1);
+    }
+    if parser.redundantSeen != 0 && self.verifyTmr != 0 && self.target != LYX_TC_X86_64 {
+      EPrintStrLn("error: --verify-tmr ist nur auf --target=linux (x86-64) umgesetzt -- die Bilanz entsteht im x86-64-Codegen"c);
+      self.exitCode := 1;
+      return 1;
+    }
+    if parser.redundantSeen != 0 && self.target != LYX_TC_X86_64 && self.target != LYX_TC_ARM64 && self.target != LYX_TC_LINUX_RISCV64 {
+      EPrintStrLn("error: @redundant ist auf diesem Ziel nicht umgesetzt -- nur --target=linux (x86-64), arm64 und riscv64 (Locals)"c);
       EPrintStrLn("  Die dreifache Ablage und der Voter sitzen im x86-64-Codegen; die IR-Ziele"c);
       EPrintStrLn("  (lyxos, arm64, riscv, arm-cm4, esp32) erzeugen daraus eine gewoehnliche"c);
       EPrintStrLn("  Variable mit EINER Zelle. Bis 1.3.3B wurde das Attribut dort stillschweigend"c);
@@ -3176,6 +3258,8 @@ pub type CompilerConfig = class {
     // Avoid rdi-clobber: precompute srcLen before sema.Init method call
     var _srcLen: int64 := StrLen(source);
     sema.Init(source, _srcLen, parser.nodes, parser.nodeCount, parser.toks);
+    sema.gtRoot      := parser;   // #3160: Wurzel-Unit fuer Fremdnennungen (Typargument der rufenden Unit)
+    sema.gtRootAktiv := 1;
     sema.includePath    := self.includePath;   // WP-BC-42: -I search path
     sema.paketPfade     := self.paketPfade;    // Projektdatei: Paketwurzeln
     sema.stdPath        := self.stdPath;       // WP-BC-42: --std-path override
@@ -3531,7 +3615,7 @@ pub type CompilerConfig = class {
       // #2783: den eigenen Stand in die .lyu schreiben. Das Literal wird von
       // tools/next_version.sh mitgepflegt (dessen sed ersetzt JEDES "<ver>"c
       // in dieser Datei), steht also nicht als fuenfte lebende Stelle daneben.
-      lyw.LywErzeuger("1.3.4L"c, StrLen("1.3.4L"c));
+      lyw.LywErzeuger("1.3.4N"c, StrLen("1.3.4N"c));
       lyw.Serialize(inputFile, sema, self._lyuArchFuerZiel());
       var lyuPath: pchar;
       if outputFile != 0 as pchar {
@@ -3827,6 +3911,10 @@ pub type CompilerConfig = class {
         cg.debugMode   := 1;
       }
       if self.verifyTmr { cg.verifyTmr := 1; }   // #1141
+      if self.tmrSweepFn { cg.tmrSweepFn := 1; }   // #2923
+      if self.mcdcLaufzeit { cg.mcdcOn := 1; }   // #2943
+      if self.tmrFaultOn { cg.tmrFault := 1; }   // #2924
+      if self.tmrPruefbitsOn { cg.tmrPruefbits := 1; }   // #2922
       // #1878: Das Sweep-Intervall aus `@integrity(mode: scrubbed, interval: N)`.
       // Es gilt programmweit — ein Zeitgeber je Prozess kann nur eine Frist
       // tragen —, deshalb steht es am Parser und nicht am Funktionsknoten.
@@ -3864,6 +3952,7 @@ pub type CompilerConfig = class {
       // Ziele) bleibt Weg 2 in #1371.
       cg.globalEnergyLevel    := self.targetEnergy;          // WP-EN-01: CLI
       cg.cgCpuStufe           := self.targetCpu;             // #2191: ISA-Gating
+      cg.cgCpuBmi             := self.targetCpuMaske & 112;   // #2863/#2862: BMI1/BMI2/ADX aus --target-cpu
       if (cg.globalEnergyLevel == 0 && sema.energyLevel > 0) {
         cg.globalEnergyLevel  := sema.energyLevel;           // WP-EN-03: top-level @energy
       }
@@ -4034,6 +4123,7 @@ pub type CompilerConfig = class {
       }
       cg.globalEnergyLevel    := self.targetEnergy;          // WP-EN-01: CLI
       cg.cgCpuStufe           := self.targetCpu;             // #2191: ISA-Gating
+      cg.cgCpuBmi             := self.targetCpuMaske & 112;   // #2863/#2862: BMI1/BMI2/ADX aus --target-cpu
       if (cg.globalEnergyLevel == 0 && sema.energyLevel > 0) {
         cg.globalEnergyLevel  := sema.energyLevel;           // WP-EN-03: top-level @energy
       }
@@ -4091,6 +4181,7 @@ pub type CompilerConfig = class {
       }
       cg.globalEnergyLevel    := self.targetEnergy;          // WP-EN-01: CLI
       cg.cgCpuStufe           := self.targetCpu;             // #2191: ISA-Gating
+      cg.cgCpuBmi             := self.targetCpuMaske & 112;   // #2863/#2862: BMI1/BMI2/ADX aus --target-cpu
       if (cg.globalEnergyLevel == 0 && sema.energyLevel > 0) {
         cg.globalEnergyLevel  := sema.energyLevel;           // WP-EN-03: top-level @energy
       }
@@ -4261,6 +4352,10 @@ pub type CompilerConfig = class {
       codeBuffer := self.emitLinuxRISCV64(irMod as int64, parser, astRoot);
     } else if self.target == LYX_TC_LYXOS {
       codeBuffer := self.emitLyxOS(irMod as int64);
+    } else if self.target == LYX_TC_LINUX_I386 {
+      codeBuffer := self.emitLinuxI386(irMod as int64);   // #2554
+    } else if self.target == LYX_TC_LINUX_ARM32 {
+      codeBuffer := self.emitLinuxArm32(irMod as int64);   // #2553
     }
 
     if codeBuffer == 0 {
@@ -4848,17 +4943,77 @@ pub type CompilerConfig = class {
     return 1;
   }
 
+  // #2554: i386-Linux, nur Programme. Der Emitter schreibt die Datei selbst.
+  fn emitLinuxI386(irMod: int64): int64 {
+    if self.outputType == OUTPUT_TYPE_SHARED_LIB || self.emitObj {
+      EPrintStrLn("error: --target=linux-i386: nur ein Programm, keine Bibliothek und kein Objekt (#2554)."c);
+      exit(1);
+    }
+    var outPath: pchar := self.outputFile;
+    if outPath == 0 as pchar { outPath := "a.out"c; }
+    if peek64(irMod + IR_MOD_OFF_FUNCLEN) == 0 {
+      EPrintStrLn("error: --target=linux-i386: keine Funktion im Modul."c);
+      exit(1);
+    }
+    // #2555: Der LCBS-Audit bewertet nur die x86-64-Pfade. Hier steht ausdruecklich,
+    // welche Merkmale fehlen, statt dass der Bericht schweigt.
+    // #2552: Die Symbolkarte liest den Marken-Puffer des x86-Codegens; dieser
+    // Emitter fuehrt keinen. Still ausgelassen waere die Karte fehlend ohne Meldung.
+    if self.mapFile {
+      EPrintStrLn("error: --map-file ist fuer linux-i386 noch nicht umgesetzt (Marken-Puffer fehlt, #2552)."c);
+      exit(1);
+    }
+    EPrintStrLn("hinweis: LCBS-Audit fuer linux-i386 nicht ausgefuehrt: kein Stack-Canary, RWX-Segment statt W^X (#2555)."c);
+    var emitter: EmitI386 := new EmitI386();
+    emitter.init(irMod);
+    emitter.setLebend(IrErreichbare(irMod, "main"c, 4));
+    emitter.emit();
+    I3ElfSchreiben(outPath, emitter.getCodeBuf(), emitter.getCodeLen());
+    self.codeSize := emitter.getCodeLen();
+    return 1;
+  }
+
+  // #2553: arm32-Linux, nur Programme; wie emitLinuxI386.
+  fn emitLinuxArm32(irMod: int64): int64 {
+    if self.outputType == OUTPUT_TYPE_SHARED_LIB || self.emitObj {
+      EPrintStrLn("error: --target=linux-arm32: nur ein Programm, keine Bibliothek und kein Objekt (#2553)."c);
+      exit(1);
+    }
+    var outPath: pchar := self.outputFile;
+    if outPath == 0 as pchar { outPath := "a.out"c; }
+    if peek64(irMod + IR_MOD_OFF_FUNCLEN) == 0 {
+      EPrintStrLn("error: --target=linux-arm32: keine Funktion im Modul."c);
+      exit(1);
+    }
+    // #2552: Die Symbolkarte liest den Marken-Puffer des x86-Codegens; dieser
+    // Emitter fuehrt keinen. Still ausgelassen waere die Karte fehlend ohne Meldung.
+    if self.mapFile {
+      EPrintStrLn("error: --map-file ist fuer linux-arm32 noch nicht umgesetzt (Marken-Puffer fehlt, #2552)."c);
+      exit(1);
+    }
+    EPrintStrLn("hinweis: LCBS-Audit fuer linux-arm32 nicht ausgefuehrt: kein Stack-Canary, RWX-Segment statt W^X (#2555)."c);
+    var emitter: EmitArm32 := new EmitArm32();
+    emitter.init(irMod);
+    emitter.setLebend(IrErreichbare(irMod, "main"c, 4));
+    emitter.emit();
+    A3ElfSchreiben(outPath, emitter.getCodeBuf(), emitter.getCodeLen());
+    self.codeSize := emitter.getCodeLen();
+    return 1;
+  }
+
   fn emitLinuxRISCV64(irMod: int64, parser: Parser, astRoot: int64): int64 {
     var outPath: pchar := self.outputFile;
     if outPath == 0 as pchar { outPath := "a.out"c; }
     var rlb: RiscvLinuxBackend := new RiscvLinuxBackend();
     rlb.Init();
+    rlb.SetCpuMaske(self.targetCpuMaske);   // #2879
     var istSo: int64 := 0;
     if self.outputType == OUTPUT_TYPE_SHARED_LIB { istSo := 1; }
     var funcCount: int64 := peek64(irMod + IR_MOD_OFF_FUNCLEN);
     if funcCount > 0 {
       var emitter: EmitRISCV64 := new EmitRISCV64();
       emitter.init(irMod);
+      emitter.setCpuMaske(self.targetCpuMaske);   // #2879: Zusage -> ISA-String am Erzeugnis
       if self.noLibcInit { emitter.setNoLibcInit(1); }   // #2162
       // #2451: wie im arm64-Zweig -- nur fuer ein Programm, nicht fuer eine
       // Shared Library oder ein ET_REL-Objekt.
@@ -7703,7 +7858,7 @@ pub type CompilerConfig = class {
     j := StrConcat(j, ",\"compiler\":{"c);
     // tools/next_version.sh ersetzt jedes Literal "x.y.zS"c in dieser Datei
     // global; diese Stelle wird also mitgezogen und driftet nicht weg.
-    j := StrConcat(j, self._cpTxt("version"c, "1.3.4L"c));
+    j := StrConcat(j, self._cpTxt("version"c, "1.3.4N"c));
     j := StrConcat(j, ","c);
     j := StrConcat(j, self._cpFehlt("commit"c, "NO_COMMIT_IN_BINARY"c));
     j := StrConcat(j, ","c);
@@ -8226,6 +8381,8 @@ fn cfg_archCode(cfg: CompilerConfig): int64 {
   if cfg.target == LYX_TC_LYXOS          { return 1; }
   if cfg.target == LYX_TC_XTENSA         { return 5; }
   if cfg.target == LYX_TC_WASM32         { return 6; }   // #2121
+  if cfg.target == LYX_TC_LINUX_I386     { return 7; }   // #2554
+  if cfg.target == LYX_TC_LINUX_ARM32    { return 8; }   // #2553
   if cfg.target == 0                     { return 1; }   // noch nicht gesetzt: Standardziel x86-64 (CfgParse)
   EPrintStr("interner fehler (#2151): cfg_archCode kennt das Ziel "c); EPrintInt(cfg.target); EPrintStrLn(" nicht."c);
   exit(1);
@@ -8243,6 +8400,8 @@ fn cfg_osCode(cfg: CompilerConfig): int64 {
   if cfg.target == LYX_TC_ARM64          { return 1; }
   if cfg.target == LYX_TC_RISCV64        { return 1; }
   if cfg.target == LYX_TC_LINUX_RISCV64  { return 1; }
+  if cfg.target == LYX_TC_LINUX_I386     { return 1; }   // #2554
+  if cfg.target == LYX_TC_LINUX_ARM32    { return 1; }   // #2553
   if cfg.target == LYX_TC_ANDROID_ARM64  { return 1; }
   if cfg.target == LYX_TC_ANDROID_X86_64 { return 1; }
   if cfg.target == LYX_TC_MACOS_X86_64   { return 2; }
@@ -8306,6 +8465,17 @@ fn injectCgSystemConstants(cg: Codegen, arch: int64, os: int64, cpuM: int64): vo
   if (cpuM & (1 << CPUM_ARM_SHA2)) != 0    { b := 1; } else { b := 0; }  cg.AddBuiltinCon("TARGET_HAS_SHA2"c, b);
   if (cpuM & (1 << CPUM_ARM_DOTPROD)) != 0 { b := 1; } else { b := 0; }  cg.AddBuiltinCon("TARGET_HAS_DOTPROD"c, b);
   if (cpuM & (1 << CPUM_ARM_SVE)) != 0     { b := 1; } else { b := 0; }  cg.AddBuiltinCon("TARGET_HAS_SVE"c, b);
+  // #2879: RISC-V
+  if (cpuM & (1 << CPUM_RV_ZBA)) != 0 { b := 1; } else { b := 0; }  cg.AddBuiltinCon("TARGET_HAS_ZBA"c, b);
+  if (cpuM & (1 << CPUM_RV_ZBB)) != 0 { b := 1; } else { b := 0; }  cg.AddBuiltinCon("TARGET_HAS_ZBB"c, b);
+  if (cpuM & (1 << CPUM_RV_ZBS)) != 0 { b := 1; } else { b := 0; }  cg.AddBuiltinCon("TARGET_HAS_ZBS"c, b);
+  if (cpuM & (1 << CPUM_RV_ZBC)) != 0 { b := 1; } else { b := 0; }  cg.AddBuiltinCon("TARGET_HAS_ZBC"c, b);
+  if (cpuM & (1 << CPUM_RV_ZBKB)) != 0 { b := 1; } else { b := 0; }  cg.AddBuiltinCon("TARGET_HAS_ZBKB"c, b);
+  if (cpuM & (1 << CPUM_RV_ZBKC)) != 0 { b := 1; } else { b := 0; }  cg.AddBuiltinCon("TARGET_HAS_ZBKC"c, b);
+  if (cpuM & (1 << CPUM_RV_ZBKX)) != 0 { b := 1; } else { b := 0; }  cg.AddBuiltinCon("TARGET_HAS_ZBKX"c, b);
+  if (cpuM & (1 << CPUM_RV_ZKND)) != 0 { b := 1; } else { b := 0; }  cg.AddBuiltinCon("TARGET_HAS_ZKND"c, b);
+  if (cpuM & (1 << CPUM_RV_ZKNE)) != 0 { b := 1; } else { b := 0; }  cg.AddBuiltinCon("TARGET_HAS_ZKNE"c, b);
+  if (cpuM & (1 << CPUM_RV_ZKNH)) != 0 { b := 1; } else { b := 0; }  cg.AddBuiltinCon("TARGET_HAS_ZKNH"c, b);
 }
 
 // WP-CS-05: inject compile-time system constants into sema before Pass1/Pass2.
@@ -8351,6 +8521,17 @@ fn injectSystemConstants(sema: Sema, cfg: CompilerConfig): void {
   sema.InjectConBool("TARGET_HAS_SHA2"c,    (cpuM & (1 << CPUM_ARM_SHA2)) != 0);
   sema.InjectConBool("TARGET_HAS_DOTPROD"c, (cpuM & (1 << CPUM_ARM_DOTPROD)) != 0);
   sema.InjectConBool("TARGET_HAS_SVE"c,     (cpuM & (1 << CPUM_ARM_SVE)) != 0);
+  // #2879: RISC-V
+  sema.InjectConBool("TARGET_HAS_ZBA"c, (cpuM & (1 << CPUM_RV_ZBA)) != 0);
+  sema.InjectConBool("TARGET_HAS_ZBB"c, (cpuM & (1 << CPUM_RV_ZBB)) != 0);
+  sema.InjectConBool("TARGET_HAS_ZBS"c, (cpuM & (1 << CPUM_RV_ZBS)) != 0);
+  sema.InjectConBool("TARGET_HAS_ZBC"c, (cpuM & (1 << CPUM_RV_ZBC)) != 0);
+  sema.InjectConBool("TARGET_HAS_ZBKB"c, (cpuM & (1 << CPUM_RV_ZBKB)) != 0);
+  sema.InjectConBool("TARGET_HAS_ZBKC"c, (cpuM & (1 << CPUM_RV_ZBKC)) != 0);
+  sema.InjectConBool("TARGET_HAS_ZBKX"c, (cpuM & (1 << CPUM_RV_ZBKX)) != 0);
+  sema.InjectConBool("TARGET_HAS_ZKND"c, (cpuM & (1 << CPUM_RV_ZKND)) != 0);
+  sema.InjectConBool("TARGET_HAS_ZKNE"c, (cpuM & (1 << CPUM_RV_ZKNE)) != 0);
+  sema.InjectConBool("TARGET_HAS_ZKNH"c, (cpuM & (1 << CPUM_RV_ZKNH)) != 0);
   sema.InjectConBool("TARGET_IS_XTENSA"c, arch == 5);
 }
 
@@ -8792,7 +8973,7 @@ pub fn main(argc: int64, argv: pchar): int64 {
 
   // Print version banner unless suppressed with --quiet
   if not cfg.quiet {
-    PrintStr("lyxc 1.3.4L -- Copyright (c) 2026 Andreas Roene. All rights reserved.\n"c);
+    PrintStr("lyxc 1.3.4N -- Copyright (c) 2026 Andreas Roene. All rights reserved.\n"c);
   }
 
   // WP-BC-50: --unit-info <file> — read .lyu file, print metadata, exit

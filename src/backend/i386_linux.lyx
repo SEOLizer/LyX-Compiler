@@ -1,0 +1,1156 @@
+// src/backend/i386_linux.lyx — 32-Bit-x86-Linux-Backend (#2554, Ziel 16).
+//
+// Konsumiert dieselbe IR wie riscv_linux.lyx. Die Speicherlayout des Compilers
+// bleibt unveraendert: jeder IR-Slot ist 8 Byte breit, ein int64 also ueberall
+// 8 Byte. Auf diesem Ziel steht ein 64-Bit-Wert als Registerpaar in ZWEI
+// 32-Bit-Woertern des Slots: Lo bei +0, Hi bei +4 (little endian). Zeiger sind
+// Lo-Woerter mit Hi = 0.
+//
+// Aufrufkonvention (intern, nur zwischen Lyx-Funktionen): der Aufrufer legt
+// jedes Argument als Paar auf den Stapel, Argument 0 bei niedrigster Adresse
+// (push Hi, push Lo, Argumente rueckwaerts). Der Aufgerufene findet Argument k
+// bei [ebp+8+8k] (Lo) bzw. [ebp+12+8k] (Hi) und kopiert es in den Parameter-
+// slot IR_BARG_SLOTS+k. Rueckgabe in EDX:EAX. Der Aufrufer raeumt ab.
+//
+// Division (64 Bit) laeuft ueber ein Hilfsstueck im Codepuffer, das Bit fuer
+// Bit schiebt und subtrahiert; Vorzeichen werden dort behandelt.
+//
+// Nicht umgesetzt (laut ab, nie still): Zeichenketten-Konstanten, globale
+// Variablen, Felder, Indexzugriffe, FFI, Gleitkomma und alle Builtins ausser
+// exit. Jeder Opcode ausserhalb der Liste bricht den Bau mit Nummer ab.
+
+import src.emit_write;
+import src.backend.builtin_namen;
+import src.std.alloc;
+
+con I3_EAX: int64 := 0;
+con I3_ECX: int64 := 1;
+con I3_EDX: int64 := 2;
+con I3_EBX: int64 := 3;
+con I3_ESP: int64 := 4;
+con I3_EBP: int64 := 5;
+con I3_ESI: int64 := 6;
+con I3_EDI: int64 := 7;
+
+con I3_BASE:    int64 := 134512640;   // 0x08048000, Ladeadresse
+con I3_CODEOFF: int64 := 128;         // Code beginnt nach ELF-Header und Programmkopf
+con I3_MAX_CODE: int64 := 8388608;
+
+// Patch-Arten
+con I3_PT_LABEL: int64 := 0;   // rel32 auf eine Marke derselben Funktion
+con I3_PT_FUNC:  int64 := 1;   // rel32 auf den Anfang einer Funktion
+con I3_PT_HELP:  int64 := 2;   // rel32 auf das Division-Hilfsstueck
+con I3_PT_GLOB:  int64 := 3;   // abs32 auf eine globale Variable (Index in Feld 16)
+
+// Hilfsstueck-Arten (Division)
+con I3_DIV_SIGNED: int64 := 1;
+con I3_PRINT_INT: int64 := 2;   // Ganzzahl nach stdout (Hilfsstueck)
+
+// Ein Eintrag der Patchliste: 24 Byte {codeOff, art, ziel}
+con I3_PATCH_SIZE: int64 := 24;
+
+pub type EmitI386 = class {
+  codeBuf:    int64;
+  codeLen:    int64;
+  ir:         int64;
+  patchBuf:   int64;
+  patchCount: int64;
+  patchCap:   int64;
+  labelAddr:  int64;    // Marke -> Code-Offset (8 Byte je Eintrag)
+  labelOwner: int64;    // Marke -> Funktion, die sie definiert hat (+1)
+  labelCap:   int64;
+  funcAddrs:  int64;    // funcId -> Code-Offset, -1 = nicht emittiert
+  funcCap:    int64;
+  curFunc:    int64;
+  helperOff:  int64;    // Code-Offset des Division-Hilfsstuecks, -1 = noch nicht
+  printOff:   int64;    // Code-Offset des Ausgabe-Hilfsstuecks fuer Ganzzahlen
+  lebendBuf:  int64;    // 1 Byte je Funktion: 0 = nicht erreichbar, nicht emittieren
+  mainOff:    int64;
+  dataOff:    int64;    // reserviert fuer globale Daten (noch keine)
+
+  // ----------------------------------------------------------------------
+  // Kodierung
+  // ----------------------------------------------------------------------
+
+  fn b(v: int64) {
+    if self.codeLen >= I3_MAX_CODE {
+      EPrintStrLn("error: i386: Codepuffer ueberschritten (8 MiB)."c);
+      exit(1);
+    }
+    poke8(self.codeBuf + self.codeLen, v & 255);
+    self.codeLen := self.codeLen + 1;
+  }
+
+  // 32-Bit-Wert, little endian; negative Werte als Zweierkomplement.
+  fn d32(v: int64) {
+    self.b(v);
+    self.b(v >> 8);
+    self.b(v >> 16);
+    self.b(v >> 24);
+  }
+
+  // ModRM fuer [ebp+disp32] mit Feld reg (mod=10, rm=101) und die Verschiebung.
+  fn mRM(reg: int64, disp: int64) {
+    self.b(0x85 | (reg << 3));
+    self.d32(disp);
+  }
+
+  // Slot -> Verschiebung zu EBP (Lo-Wort). Hi-Wort liegt 4 Byte darueber.
+  fn slotDisp(slot: int64): int64 {
+    return -(self.physSlot(slot) + 1) * 8;
+  }
+
+  fn physSlot(slot: int64): int64 {
+    return slot;
+  }
+
+  fn movRM(reg: int64, disp: int64) { self.b(0x8B); self.mRM(reg, disp); }
+  fn movMR(disp: int64, reg: int64) { self.b(0x89); self.mRM(reg, disp); }
+
+  // reg OP [ebp+disp]; op ist der Opcode der Form "r32, r/m32".
+  fn aluRM(op: int64, reg: int64, disp: int64) { self.b(op); self.mRM(reg, disp); }
+
+  // dst OP= src, beide Register; op ist die Form "r/m32, r32".
+  fn aluRR(op: int64, dst: int64, src: int64) { self.b(op); self.b(0xC0 | (src << 3) | dst); }
+
+  // dst OP= imm8 (sign-erweitert); digit ist die Gruppenziffer (ADD 0 .. CMP 7).
+  fn aluRI8(digit: int64, dst: int64, imm: int64) {
+    self.b(0x83); self.b(0xC0 | (digit << 3) | dst); self.b(imm);
+  }
+
+  // dst OP= imm32; digit wie aluRI8.
+  fn aluRI32(digit: int64, dst: int64, imm: int64) {
+    self.b(0x81); self.b(0xC0 | (digit << 3) | dst); self.d32(imm);
+  }
+
+  fn movRR(dst: int64, src: int64) { self.b(0x89); self.b(0xC0 | (src << 3) | dst); }
+
+  fn movRI(reg: int64, imm: int64) { self.b(0xB8 + reg); self.d32(imm); }
+
+  // Gruppe F7: NEG (3), NOT (2), MUL (4), DIV (6), IDIV (7).
+  fn grpR(digit: int64, reg: int64) { self.b(0xF7); self.b(0xC0 | (digit << 3) | reg); }
+
+  // Schiebungen mit CL: SHL 4, SHR 5, SAR 7.
+  fn shiftCL(digit: int64, reg: int64) { self.b(0xD3); self.b(0xC0 | (digit << 3) | reg); }
+
+  fn shiftI(digit: int64, reg: int64, n: int64) { self.b(0xC1); self.b(0xC0 | (digit << 3) | reg); self.b(n); }
+
+  // Verriegelte Doppelschiebung: SHLD dst, src, CL  /  SHRD dst, src, CL
+  fn shldCL(dst: int64, src: int64) { self.b(0x0F); self.b(0xA5); self.b(0xC0 | (src << 3) | dst); }
+  fn shrdCL(dst: int64, src: int64) { self.b(0x0F); self.b(0xAD); self.b(0xC0 | (src << 3) | dst); }
+
+  fn imulRM(reg: int64, disp: int64) { self.b(0x0F); self.b(0xAF); self.mRM(reg, disp); }
+
+  fn pushM(disp: int64) { self.b(0xFF); self.mRM(6, disp); }
+
+  // Bedingte Spruenge: cc 0x4 E, 0x5 NE, 0x2 B, 0x7 A, 0xC L, 0xF G, 0x3 AE, 0x6 BE, 0xD GE, 0xE LE.
+  fn jccFwd(cc: int64): int64 {
+    self.b(0x0F); self.b(0x80 | cc); self.d32(0);
+    return self.codeLen - 4;
+  }
+
+  // rel32 am gemerkten Ort auf die aktuelle Stelle setzen.
+  fn patchHere(at: int64) {
+    var rel: int64 := self.codeLen - (at + 4);
+    poke8(self.codeBuf + at, rel & 255);
+    poke8(self.codeBuf + at + 1, (rel >> 8) & 255);
+    poke8(self.codeBuf + at + 2, (rel >> 16) & 255);
+    poke8(self.codeBuf + at + 3, (rel >> 24) & 255);
+  }
+
+  // Patch-Eintrag fuer ein rel32 an Code-Offset at, Ziel (Art, Wert).
+  fn addPatch(at: int64, art: int64, ziel: int64) {
+    if self.patchCount >= self.patchCap {
+      EPrintStrLn("error: i386: Patchliste ueberlaeuft."c);
+      exit(1);
+    }
+    var p: int64 := self.patchBuf + self.patchCount * I3_PATCH_SIZE;
+    poke64(p, at);
+    poke64(p + 8, art);
+    poke64(p + 16, ziel);
+    self.patchCount := self.patchCount + 1;
+  }
+
+  // Marke innerhalb der Funktion: Sprung wird am Ende der Funktion aufgeloest.
+  fn labelDef(id: int64) {
+    if id < 0 {
+      EPrintStrLn("error: i386: negative Marke."c);
+      exit(1);
+    }
+    if id >= self.labelCap {
+      EPrintStrLn("error: i386: Marke jenseits der Tabelle."c);
+      exit(1);
+    }
+    poke64(self.labelAddr + id * 8, self.codeLen);
+    poke64(self.labelOwner + id * 8, self.curFunc + 1);
+  }
+
+  // ----------------------------------------------------------------------
+  // Bau der Funktion
+  // ----------------------------------------------------------------------
+
+  fn opBehandelt(op: int64): int64 {
+    if op == IRO_CONST_INT { return 1; }
+    if op == IRO_ADD || op == IRO_SUB || op == IRO_MUL || op == IRO_NEG { return 1; }
+    if op == IRO_DIV || op == IRO_MOD { return 1; }
+    if op == IRO_AND || op == IRO_OR || op == IRO_XOR || op == IRO_NOT { return 1; }
+    if op == IRO_BITAND || op == IRO_BITOR || op == IRO_BITXOR || op == IRO_BITNOT { return 1; }
+    if op == IRO_SHL || op == IRO_SHR || op == IRO_SAR { return 1; }
+    if op == IRO_CMP_EQ || op == IRO_CMP_NEQ { return 1; }
+    if op == IRO_CMP_LT || op == IRO_CMP_LE || op == IRO_CMP_GT || op == IRO_CMP_GE { return 1; }
+    if op == IRO_CMP_ULT || op == IRO_CMP_ULE || op == IRO_CMP_UGT || op == IRO_CMP_UGE { return 1; }
+    if op == IRO_LOAD_LOCAL || op == IRO_STORE_LOCAL || op == IRO_LOAD_LOCAL_ADDR { return 1; }
+    if op == IRO_CAST || op == IRO_SEXT || op == IRO_ZEXT || op == IRO_TRUNC { return 1; }
+    if op == IRO_JMP || op == IRO_LABEL || op == IRO_BR_TRUE || op == IRO_BR_FALSE { return 1; }
+    if op == IRO_CALL || op == IRO_CALL_BUILTIN || op == IRO_FUNC_EXIT { return 1; }
+    if op == IRO_CONST_STR || op == IRO_ALLOC { return 1; }
+    if op == IRO_LOAD_GLOBAL || op == IRO_STORE_GLOBAL || op == IRO_LOAD_GLOBAL_ADDR { return 1; }
+    if op == IRO_ASSERT_NOT_ZERO || op == IRO_ASSERT_NOT_NULL || op == IRO_ASSERT_TRUE { return 1; }
+    if op == IRO_ASSERT_BOUNDS { return 1; }
+    if op == IRO_LOAD_FIELD || op == IRO_LOAD_FIELD_HEAP || op == IRO_STORE_FIELD || op == IRO_STORE_FIELD_HEAP { return 1; }
+    if op == IRO_LOAD_IDX || op == IRO_STORE_IDX { return 1; }
+    return 0;
+  }
+
+  // Paar in EAX:EDX laden / aus EAX:EDX speichern.
+  fn loadPair(slot: int64) {
+    self.movRM(I3_EAX, self.slotDisp(slot));
+    self.movRM(I3_EDX, self.slotDisp(slot) + 4);
+  }
+
+  fn storePair(slot: int64) {
+    self.movMR(self.slotDisp(slot), I3_EAX);
+    self.movMR(self.slotDisp(slot) + 4, I3_EDX);
+  }
+
+  // 0/1 in EAX (aus Vergleich), Hi-Wort 0.
+  fn storeBool(slot: int64) {
+    self.b(0x31); self.b(0xD2);          // xor edx, edx
+    self.storePair(slot);
+  }
+
+  // EAX := (a == b) als 0/1; ECX, EDX werden verbraucht.
+  fn cmpEqPair(a: int64, b: int64) {
+    self.movRM(I3_EAX, self.slotDisp(a) + 4);
+    self.aluRM(0x33, I3_EAX, self.slotDisp(b) + 4);      // xor eax, [b.hi]
+    self.movRM(I3_ECX, self.slotDisp(a));
+    self.aluRM(0x33, I3_ECX, self.slotDisp(b));          // xor ecx, [b.lo]
+    self.aluRR(0x09, I3_EAX, I3_ECX);                    // or eax, ecx
+    self.b(0x0F); self.b(0x94); self.b(0xC0);            // sete al
+    self.b(0x0F); self.b(0xB6); self.b(0xC0);            // movzx eax, al
+  }
+
+  // EAX := (a < b) als 0/1. signed wählt setl/setb fuer das Hi-Wort.
+  fn cmpLtPair(a: int64, b: int64, signed: int64) {
+    self.movRM(I3_EAX, self.slotDisp(a) + 4);
+    self.aluRM(0x3B, I3_EAX, self.slotDisp(b) + 4);      // cmp eax, [b.hi]
+    if signed == 1 {
+      self.b(0x0F); self.b(0x9C); self.b(0xC1);          // setl cl
+    } else {
+      self.b(0x0F); self.b(0x92); self.b(0xC1);          // setb cl
+    }
+    self.b(0x0F); self.b(0x94); self.b(0xC2);            // sete dl
+    self.movRM(I3_EAX, self.slotDisp(a));
+    self.aluRM(0x3B, I3_EAX, self.slotDisp(b));          // cmp eax, [b.lo]
+    self.b(0x0F); self.b(0x92); self.b(0xC0);            // setb al
+    self.b(0x20); self.b(0xD0);                          // and al, dl
+    self.b(0x08); self.b(0xC8);                          // or al, cl
+    self.b(0x0F); self.b(0xB6); self.b(0xC0);            // movzx eax, al
+  }
+
+  // Ein Vergleich als Paar-Ergebnis in den Zielslot; kind ist der IR-Opcode.
+  fn emitCompare(op: int64, a: int64, b: int64, dest: int64) {
+    if op == IRO_CMP_EQ || op == IRO_CMP_NEQ {
+      self.cmpEqPair(a, b);
+      if op == IRO_CMP_NEQ { self.aluRI8(6, I3_EAX, 1); }  // xor eax, 1
+    } else if op == IRO_CMP_LT || op == IRO_CMP_GT || op == IRO_CMP_LE || op == IRO_CMP_GE {
+      var x: int64 := a;
+      var y: int64 := b;
+      if op == IRO_CMP_GT || op == IRO_CMP_LE { x := b; y := a; }
+      self.cmpLtPair(x, y, 1);
+      if op == IRO_CMP_LE || op == IRO_CMP_GE { self.aluRI8(6, I3_EAX, 1); }
+    } else {
+      var x2: int64 := a;
+      var y2: int64 := b;
+      if op == IRO_CMP_UGT || op == IRO_CMP_ULE { x2 := b; y2 := a; }
+      self.cmpLtPair(x2, y2, 0);
+      if op == IRO_CMP_ULE || op == IRO_CMP_UGE { self.aluRI8(6, I3_EAX, 1); }
+    }
+    self.storeBool(dest);
+  }
+
+  // Feld laden: Ergebnis in EAX:EDX (Breite und Vorzeichen aus der Feldart).
+  fn emitLoadField(base: int64, off: int64, art: int64) {
+    var w: int64 := art & 255;
+    if w == 0 { w := 8; }   // Art 0 = acht Byte (ir_lower _feldArtVon, `w >= 8 -> 0`)
+    var vz: int64 := (art >> 8) & 1;
+    self.movRM(I3_ECX, self.slotDisp(base));
+    if off != 0 { self.aluRI32(0, I3_ECX, off); }       // add ecx, off
+    if w == 8 {
+      self.b(0x8B); self.b(0x01);                        // mov eax, [ecx]
+      self.b(0x8B); self.b(0x51); self.b(0x04);          // mov edx, [ecx+4]
+      return;
+    }
+    if w == 1 {
+      if vz == 1 { self.b(0x0F); self.b(0xBE); self.b(0x01); }   // movsx eax, byte [ecx]
+      else       { self.b(0x0F); self.b(0xB6); self.b(0x01); }   // movzx eax, byte [ecx]
+    } else if w == 2 {
+      if vz == 1 { self.b(0x0F); self.b(0xBF); self.b(0x01); }   // movsx eax, word [ecx]
+      else       { self.b(0x0F); self.b(0xB7); self.b(0x01); }   // movzx eax, word [ecx]
+    } else if w == 4 {
+      self.b(0x8B); self.b(0x01);                        // mov eax, [ecx]
+    } else {
+      EPrintStr("error: i386: Feldbreite "c); EPrintInt(w); EPrintStrLn(" nicht umgesetzt."c);
+      exit(1);
+    }
+    if vz == 1 {
+      self.b(0x99);                                      // cdq: Vorzeichen nach EDX
+    } else {
+      self.b(0x31); self.b(0xD2);                        // xor edx, edx
+    }
+  }
+
+  // Elementadresse base + idx*8 nach ECX (idx = Lo-Wort der Indexslot).
+  fn emitIdxAdresse(base: int64, idx: int64) {
+    self.movRM(I3_ECX, self.slotDisp(base));
+    self.movRM(I3_EAX, self.slotDisp(idx));
+    self.b(0xC1); self.b(0xE0); self.b(0x03);            // shl eax, 3
+    self.b(0x01); self.b(0xC1);                          // add ecx, eax
+  }
+
+  // Feld speichern: Wert src1 (Paar), Basis src2, Versatz dest.
+  fn emitStoreField(off: int64, val: int64, base: int64, art: int64) {
+    var w: int64 := art & 255;
+    if w == 0 { w := 8; }   // Art 0 = acht Byte, wie beim Laden
+    self.movRM(I3_ECX, self.slotDisp(base));
+    if off != 0 { self.aluRI32(0, I3_ECX, off); }
+    self.loadPair(val);
+    if w == 8 {
+      self.b(0x89); self.b(0x01);                        // mov [ecx], eax
+      self.b(0x89); self.b(0x51); self.b(0x04);          // mov [ecx+4], edx
+    } else if w == 4 {
+      self.b(0x89); self.b(0x01);
+    } else if w == 2 {
+      self.b(0x66); self.b(0x89); self.b(0x01);
+    } else if w == 1 {
+      self.b(0x88); self.b(0x01);                        // mov [ecx], al
+    } else {
+      EPrintStr("error: i386: Feldbreite "c); EPrintInt(w); EPrintStrLn(" nicht umgesetzt."c);
+      exit(1);
+    }
+  }
+
+  // Schiebung: Paar src1 um Betrag src2 (nur die unteren 6 Bit zaehlen).
+  fn emitShift(op: int64, a: int64, n: int64, dest: int64) {
+    self.loadPair(a);
+    self.movRM(I3_ECX, self.slotDisp(n));
+    self.aluRI8(4, I3_ECX, 63);                            // and ecx, 63
+    if op == IRO_SHL {
+      self.b(0xF6); self.b(0xC1); self.b(0x20);            // test cl, 32
+      self.b(0x74); self.b(0x04);                          // jz +4 (ueber mov/xor)
+      self.movRR(I3_EDX, I3_EAX);                          // mov edx, eax
+      self.b(0x31); self.b(0xC0);                          // xor eax, eax
+      self.shldCL(I3_EDX, I3_EAX);
+      self.shiftCL(4, I3_EAX);
+    } else if op == IRO_SHR {
+      self.b(0xF6); self.b(0xC1); self.b(0x20);
+      self.b(0x74); self.b(0x04);
+      self.movRR(I3_EAX, I3_EDX);                          // mov eax, edx
+      self.b(0x31); self.b(0xD2);                          // xor edx, edx
+      self.shrdCL(I3_EAX, I3_EDX);
+      self.shiftCL(5, I3_EDX);
+    } else {
+      self.b(0xF6); self.b(0xC1); self.b(0x20);
+      self.b(0x74); self.b(0x05);                          // jz +5 (ueber mov/sar)
+      self.movRR(I3_EAX, I3_EDX);
+      self.shiftI(7, I3_EDX, 31);                          // sar edx, 31
+      self.shrdCL(I3_EAX, I3_EDX);
+      self.shiftCL(7, I3_EDX);
+    }
+    self.storePair(dest);
+  }
+
+  // Division: n in EDX:EAX, d in ECX:EBX -> Quotient EDX:EAX, Rest ECX:EBX.
+  fn emitDivCall(a: int64, bS: int64) {
+    self.loadPair(a);
+    self.movRM(I3_EBX, self.slotDisp(bS));
+    self.movRM(I3_ECX, self.slotDisp(bS) + 4);
+    self.b(0xE8);
+    self.addPatch(self.codeLen, I3_PT_HELP, I3_DIV_SIGNED);
+    self.d32(0);
+  }
+
+  // Schreibt ein Byte-Paar mit einem Aufruf des Stapelraums; liefert die Groesse.
+  fn emitCallArgs(argBase: int64, argCount: int64): int64 {
+    var k: int64 := argCount - 1;
+    while k >= 0 {
+      self.pushM(self.slotDisp(argBase + k) + 4);
+      self.pushM(self.slotDisp(argBase + k));
+      k := k - 1;
+    }
+    return argCount * 8;
+  }
+
+  // Epilog: Rueckgabe liegt in Slot 0.
+  fn emitEpilogue() {
+    self.loadPair(0);
+    self.b(0xC9);                       // leave
+    self.b(0xC3);                       // ret
+  }
+
+  fn emitInstr(funcId: int64, idx: int64) {
+    var op:   int64 := self.getInstrOp(idx);
+    if self.opBehandelt(op) == 0 {
+      // #2555: FFI-Aufrufe laut mit Grund; sonst der generische Befund.
+      if op == IRO_CALL_EXTERN {
+        EPrintStrLn("error: linux-i386: FFI-Aufruf (extern fn) ist auf diesem Ziel nicht umgesetzt (#2170)."c);
+        exit(1);
+      }
+      EPrintStr("error: i386-Backend kennt Opcode "c);
+      EPrintInt(op);
+      EPrintStrLn(" nicht -- er wuerde still verschwinden (#1339)."c);
+      exit(1);
+    }
+    var dest: int64 := self.getInstrDest(idx);
+    var src1: int64 := self.getInstrSrc1(idx);
+    var src2: int64 := self.getInstrSrc2(idx);
+    var imm:  int64 := self.getInstrImmInt(idx);
+
+    if op == IRO_CONST_INT {
+      self.movRI(I3_EAX, imm & 4294967295);
+      self.movRI(I3_EDX, (imm >> 32) & 4294967295);
+      self.storePair(dest);
+    }
+
+    if op == IRO_ADD || op == IRO_SUB || op == IRO_AND || op == IRO_OR || op == IRO_XOR
+       || op == IRO_BITAND || op == IRO_BITOR || op == IRO_BITXOR {
+      self.loadPair(src1);
+      if op == IRO_ADD {
+        self.aluRM(0x03, I3_EAX, self.slotDisp(src2)); self.aluRM(0x13, I3_EDX, self.slotDisp(src2) + 4);
+      } else if op == IRO_SUB {
+        self.aluRM(0x2B, I3_EAX, self.slotDisp(src2)); self.aluRM(0x1B, I3_EDX, self.slotDisp(src2) + 4);
+      } else if op == IRO_AND || op == IRO_BITAND {
+        self.aluRM(0x23, I3_EAX, self.slotDisp(src2)); self.aluRM(0x23, I3_EDX, self.slotDisp(src2) + 4);
+      } else if op == IRO_OR || op == IRO_BITOR {
+        self.aluRM(0x0B, I3_EAX, self.slotDisp(src2)); self.aluRM(0x0B, I3_EDX, self.slotDisp(src2) + 4);
+      } else {
+        self.aluRM(0x33, I3_EAX, self.slotDisp(src2)); self.aluRM(0x33, I3_EDX, self.slotDisp(src2) + 4);
+      }
+      self.storePair(dest);
+    }
+
+    if op == IRO_MUL {
+      // (ah:al)*(bh:bl) mod 2^64 = al*bl + 2^32 (al*bh + ah*bl)
+      self.movRM(I3_EAX, self.slotDisp(src1));
+      self.movRM(I3_ECX, self.slotDisp(src2));
+      self.grpR(4, I3_ECX);                                  // mul ecx -> edx:eax
+      self.movRM(I3_ESI, self.slotDisp(src1));
+      self.imulRM(I3_ESI, self.slotDisp(src2) + 4);          // esi = al*bh (niedr. 32)
+      self.aluRR(0x01, I3_EDX, I3_ESI);                      // add edx, esi
+      self.movRM(I3_ESI, self.slotDisp(src1) + 4);
+      self.imulRM(I3_ESI, self.slotDisp(src2));              // esi = ah*bl (niedr. 32)
+      self.aluRR(0x01, I3_EDX, I3_ESI);
+      self.storePair(dest);
+    }
+
+    if op == IRO_NEG {
+      self.loadPair(src1);
+      self.grpR(3, I3_EAX);                                  // neg eax  (CF = lo != 0)
+      self.aluRI8(2, I3_EDX, 0);                             // adc edx, 0
+      self.grpR(3, I3_EDX);                                  // neg edx
+      self.storePair(dest);
+    }
+
+    if op == IRO_NOT || op == IRO_BITNOT {
+      self.loadPair(src1);
+      self.aluRI8(6, I3_EAX, 255);                           // xor eax, -1
+      self.aluRI8(6, I3_EDX, 255);                           // xor edx, -1
+      self.storePair(dest);
+    }
+
+    if op == IRO_SHL || op == IRO_SHR || op == IRO_SAR {
+      self.emitShift(op, src1, src2, dest);
+    }
+
+    if op == IRO_DIV || op == IRO_MOD {
+      self.emitDivCall(src1, src2);
+      if op == IRO_MOD {
+        self.movRR(I3_EAX, I3_EBX);
+        self.movRR(I3_EDX, I3_ECX);
+      }
+      self.storePair(dest);
+    }
+
+    if op == IRO_CMP_EQ || op == IRO_CMP_NEQ || op == IRO_CMP_LT || op == IRO_CMP_LE
+       || op == IRO_CMP_GT || op == IRO_CMP_GE || op == IRO_CMP_ULT || op == IRO_CMP_ULE
+       || op == IRO_CMP_UGT || op == IRO_CMP_UGE {
+      self.emitCompare(op, src1, src2, dest);
+    }
+
+    if op == IRO_LOAD_LOCAL || op == IRO_STORE_LOCAL || op == IRO_CAST
+       || op == IRO_SEXT || op == IRO_ZEXT || op == IRO_TRUNC {
+      self.loadPair(src1);
+      self.storePair(dest);
+    }
+
+    if op == IRO_LOAD_LOCAL_ADDR {
+      self.b(0x8D); self.mRM(I3_EAX, self.slotDisp(src1));  // lea eax, [ebp+disp]
+      self.b(0x31); self.b(0xD2);                            // xor edx, edx
+      self.storePair(dest);
+    }
+
+    // Zeichenkette als eingebettete Bytes (wie riscv_linux): call +0 / pop eax
+    // gibt die Adresse des naechsten Befehls, add 11 zeigt auf die Daten,
+    // jmp ueber die Daten. Laenge aus dem Vorspann, dann NUL und Auffuellen auf 4.
+    if op == IRO_CONST_STR {
+      var strBufR: int64 := peek64(self.ir + 32);
+      var lenR: int64 := _irStrLenVorspann(strBufR, imm);
+      var totalR: int64 := lenR + 1;
+      var padR: int64 := (4 - (totalR & 3)) & 3;
+      self.b(0xE8); self.d32(0);                 // call +0  (Ruecksprungadresse = naechster Befehl)
+      self.b(0x58);                              // pop eax
+      self.b(0x05); self.d32(11);                // add eax, 11  (Daten beginnen 11 Byte spaeter)
+      self.b(0xE9); self.d32(lenR + 1 + padR);   // jmp hinter die Daten
+      var iR: int64 := 0;
+      while (iR < lenR) { self.b(peek8(strBufR + imm + iR)); iR := iR + 1; }
+      self.b(0);
+      var pR: int64 := 0;
+      while (pR < padR) { self.b(0); pR := pR + 1; }
+      self.storePair(dest);
+    }
+
+    // alloc(n): mmap2(0, n, PROT_RW, MAP_PRIVATE|MAP_ANON, -1, 0). EBP wird als
+    // Argument gebraucht und deshalb gesichert.
+    if op == IRO_ALLOC {
+      self.movRM(I3_ECX, self.slotDisp(src1));
+      self.b(0x55);                              // push ebp
+      self.movRI(I3_EAX, 192);                   // mmap2
+      self.b(0xBA); self.d32(3);                 // mov edx, PROT_READ|WRITE
+      self.b(0xBE); self.d32(34);                // mov esi, MAP_PRIVATE|MAP_ANONYMOUS
+      self.b(0xBF); self.d32(0 - 1);             // mov edi, -1
+      self.b(0x31); self.b(0xDB);                // xor ebx, ebx
+      self.b(0x31); self.b(0xED);                // xor ebp, ebp
+      self.b(0xCD); self.b(0x80);                // int 0x80
+      self.b(0x5D);                              // pop ebp
+      self.b(0x3D); self.d32(0 - 4095);          // cmp eax, -4095
+      var okA: int64 := self.jccFwd(0x2);        // jb -> gueltiger Zeiger
+      self.movRI(I3_EBX, 1);                     // Fehler: exit(1)
+      self.movRI(I3_EAX, 1);
+      self.b(0xCD); self.b(0x80);
+      self.patchHere(okA);
+      self.b(0x31); self.b(0xD2);                // xor edx, edx (Zeiger ist 32 Bit)
+      self.storePair(dest);
+    }
+
+    // Zusicherungen (#1339): bei Verletzung exit(1), sonst weiter. ASSERT_BOUNDS
+    // prueft src1 < src2 vorzeichenlos (ein negativer Index faellt durch).
+    if op == IRO_ASSERT_NOT_ZERO || op == IRO_ASSERT_NOT_NULL || op == IRO_ASSERT_TRUE {
+      self.loadPair(src1);
+      self.aluRR(0x09, I3_EAX, I3_EDX);                      // or eax, edx
+      var okZ: int64 := self.jccFwd(0x5);                    // jnz -> ok
+      self.movRI(I3_EBX, 1);
+      self.movRI(I3_EAX, 1);
+      self.b(0xCD); self.b(0x80);
+      self.patchHere(okZ);
+    }
+    if op == IRO_ASSERT_BOUNDS {
+      self.cmpLtPair(src1, src2, 0);                         // eax = idx < len
+      self.aluRR(0x85, I3_EAX, I3_EAX);                      // test eax, eax
+      var okB: int64 := self.jccFwd(0x5);
+      self.movRI(I3_EBX, 1);
+      self.movRI(I3_EAX, 1);
+      self.b(0xCD); self.b(0x80);
+      self.patchHere(okB);
+    }
+
+    // Globale Variablen liegen im selben (beschreibbaren) Segment hinter dem
+    // Code; die absolute Adresse setzt emit() nach dem Code (I3_PT_GLOB).
+    if op == IRO_LOAD_GLOBAL {
+      self.b(0xB9); self.addPatch(self.codeLen, I3_PT_GLOB, src1); self.d32(0);   // mov ecx, Adresse
+      self.b(0x8B); self.b(0x01); self.b(0x8B); self.b(0x51); self.b(0x04);       // mov eax,[ecx]; mov edx,[ecx+4]
+      self.storePair(dest);
+    }
+    if op == IRO_STORE_GLOBAL {
+      self.b(0xB9); self.addPatch(self.codeLen, I3_PT_GLOB, dest); self.d32(0);
+      self.loadPair(src1);
+      self.b(0x89); self.b(0x01); self.b(0x89); self.b(0x51); self.b(0x04);       // mov [ecx],eax; mov [ecx+4],edx
+    }
+    if op == IRO_LOAD_GLOBAL_ADDR {
+      self.b(0xB8); self.addPatch(self.codeLen, I3_PT_GLOB, src1); self.d32(0);   // mov eax, Adresse
+      self.b(0x31); self.b(0xD2);
+      self.storePair(dest);
+    }
+    // Feldzugriffe (#2552): Basis = Lo-Wort von src1 (LOAD) bzw. src2 (STORE),
+    // Versatz = Konstante (src2 bzw. dest), Feldart = imm (Breite | Vorzeichen<<8).
+    // Indexzugriff (#2552): Elemente sind acht Byte, wie auf jedem Ziel mit IR-Index.
+    if op == IRO_LOAD_IDX {
+      self.emitIdxAdresse(src1, src2);
+      self.b(0x8B); self.b(0x01);                        // mov eax, [ecx]
+      self.b(0x8B); self.b(0x51); self.b(0x04);          // mov edx, [ecx+4]
+      self.storePair(dest);
+    }
+    if op == IRO_STORE_IDX {
+      self.emitIdxAdresse(src2, dest);
+      self.loadPair(src1);
+      self.b(0x89); self.b(0x01);                        // mov [ecx], eax
+      self.b(0x89); self.b(0x51); self.b(0x04);          // mov [ecx+4], edx
+    }
+    if op == IRO_LOAD_FIELD || op == IRO_LOAD_FIELD_HEAP {
+      self.emitLoadField(src1, src2, imm);
+      self.storePair(dest);
+    }
+    if op == IRO_STORE_FIELD || op == IRO_STORE_FIELD_HEAP {
+      self.emitStoreField(dest, src1, src2, imm);
+    }
+
+    if op == IRO_LABEL {
+      self.labelDef(imm);
+    }
+    if op == IRO_JMP {
+      self.b(0xE9);
+      self.addPatch(self.codeLen, I3_PT_LABEL, imm);
+      self.d32(0);
+    }
+    if op == IRO_BR_TRUE || op == IRO_BR_FALSE {
+      self.loadPair(src1);
+      self.aluRR(0x09, I3_EAX, I3_EDX);                      // or eax, edx -> Null-Test
+      var cc: int64 := 0x5;                                  // jnz
+      if op == IRO_BR_FALSE { cc := 0x4; }                   // jz
+      self.b(0x0F); self.b(0x80 | cc);
+      self.addPatch(self.codeLen, I3_PT_LABEL, imm);
+      self.d32(0);
+    }
+
+    if op == IRO_CALL {
+      var argCount: int64 := imm;
+      var stBytes: int64 := self.emitCallArgs(src2, argCount);
+      self.b(0xE8);
+      self.addPatch(self.codeLen, I3_PT_FUNC, src1);
+      self.d32(0);
+      if stBytes > 0 { self.aluRI32(0, I3_ESP, stBytes); }    // add esp, n
+      self.storePair(dest);
+    }
+
+    if op == IRO_CALL_BUILTIN {
+      self.emitBuiltinI386(imm, src1, dest);
+    }
+
+    if op == IRO_FUNC_EXIT {
+      self.emitEpilogue();
+    }
+  }
+
+  // Builtins: nur exit (59, 60). Alles andere bricht laut ab.
+  fn emitBuiltinI386(id: int64, argBase: int64, dest: int64) {
+    // argBase < 0: alte Konvention, die Argumente liegen im Kratzstreifen ab
+    // Slot 0 (wie riscv_linux.lyx emitBuiltinCall).
+    var sBase: int64 := argBase;
+    if sBase < 0 { sBase := 0; }
+    if id == 59 || id == 60 || id == 3 {
+      self.loadPair(sBase);
+      self.movRR(I3_EBX, I3_EAX);
+      self.movRI(I3_EAX, 1);                                 // exit
+      self.b(0xCD); self.b(0x80);                            // int 0x80
+      return;
+    }
+    // write(buf, len): Laenge -1 = strlen zur Laufzeit (Sentinel aus ir_lower, #1764)
+    if id == 1 {
+      self.movRM(I3_ECX, self.slotDisp(sBase + 1));
+      self.aluRR(0x85, I3_ECX, I3_ECX);                      // test ecx, ecx (Form r/m, r)
+      var jPos: int64 := self.jccFwd(0x9);                   // jns -> Laenge steht
+      self.movRM(I3_EDI, self.slotDisp(sBase));
+      self.b(0x31); self.b(0xC0);                            // xor eax, eax
+      self.movRI(I3_ECX, 4294967295);                        // mov ecx, -1
+      self.b(0xF2); self.b(0xAE);                            // repne scasb
+      self.b(0xF7); self.b(0xD1);                            // not ecx
+      self.b(0x49);                                          // dec ecx
+      self.patchHere(jPos);
+      self.movRR(I3_EDX, I3_ECX);                            // edx = Laenge
+      self.movRM(I3_ECX, self.slotDisp(sBase));            // ecx = Zeiger
+      self.movRI(I3_EBX, 1);                                 // stdout
+      self.movRI(I3_EAX, 4);                                 // write
+      self.b(0xCD); self.b(0x80);
+      self.b(0x31); self.b(0xD2);
+      self.storePair(dest);
+      return;
+    }
+    // Speicherzugriffe (Adresse = Lo-Wort des ersten Arguments). Werte ueber den
+    // Zugriffsbreiten wie riscv_linux.lyx: peek32 vorzeichenerweitert (#2300).
+    if id == 200 || id == 208 || id == 201 || id == 202 {
+      self.movRM(I3_ECX, self.slotDisp(sBase));
+      if id == 200 { self.b(0x0F); self.b(0xB6); self.b(0x01); self.b(0x31); self.b(0xD2); }   // movzx eax,[ecx]; xor edx,edx
+      if id == 208 { self.b(0x0F); self.b(0xB7); self.b(0x01); self.b(0x31); self.b(0xD2); }   // movzx eax,word[ecx]
+      if id == 201 { self.b(0x8B); self.b(0x01); self.movRR(I3_EDX, I3_EAX); self.shiftI(7, I3_EDX, 31); }
+      if id == 202 { self.b(0x8B); self.b(0x01); self.b(0x8B); self.b(0x51); self.b(0x04); }   // mov eax,[ecx]; mov edx,[ecx+4]
+      self.storePair(dest);
+      return;
+    }
+    if id == 203 || id == 209 || id == 204 || id == 205 {
+      self.movRM(I3_ECX, self.slotDisp(sBase));
+      self.loadPair(sBase + 1);
+      if id == 203 { self.b(0x88); self.b(0x01); }                 // mov [ecx], al
+      if id == 209 { self.b(0x66); self.b(0x89); self.b(0x01); }   // mov [ecx], ax
+      if id == 204 { self.b(0x89); self.b(0x01); }                 // mov [ecx], eax
+      if id == 205 { self.b(0x89); self.b(0x01); self.b(0x89); self.b(0x51); self.b(0x04); }  // + mov [ecx+4], edx
+      return;
+    }
+    // StrCharAt(s, i) und StrSetChar(s, i, c): Byte an s+i
+    if id == 206 {
+      self.movRM(I3_ECX, self.slotDisp(sBase));
+      self.movRM(I3_EDX, self.slotDisp(sBase + 1));
+      self.aluRR(0x01, I3_ECX, I3_EDX);                            // add ecx, edx
+      self.b(0x0F); self.b(0xB6); self.b(0x01);                    // movzx eax, byte [ecx]
+      self.b(0x31); self.b(0xD2);
+      self.storePair(dest);
+      return;
+    }
+    if id == 207 {
+      self.movRM(I3_ECX, self.slotDisp(sBase));
+      self.movRM(I3_EDX, self.slotDisp(sBase + 1));
+      self.aluRR(0x01, I3_ECX, I3_EDX);
+      self.movRM(I3_EAX, self.slotDisp(sBase + 2));
+      self.b(0x88); self.b(0x01);                                  // mov [ecx], al
+      return;
+    }
+    // StrLen(s): Laenge bis zum Nullbyte
+    if id == 15 {
+      self.movRM(I3_EDI, self.slotDisp(sBase));
+      self.b(0x31); self.b(0xC0);                                  // xor eax, eax
+      self.movRI(I3_ECX, 4294967295);
+      self.b(0xF2); self.b(0xAE);                                  // repne scasb
+      self.b(0xF7); self.b(0xD1);                                  // not ecx
+      self.b(0x49);                                                // dec ecx
+      self.movRR(I3_EAX, I3_ECX);
+      self.b(0x31); self.b(0xD2);
+      self.storePair(dest);
+      return;
+    }
+    // Ganzzahl nach stdout: Hilfsstueck, Wert in EDX:EAX
+    if id == 2 {
+      self.loadPair(sBase);
+      self.b(0xE8);
+      self.addPatch(self.codeLen, I3_PT_HELP, I3_PRINT_INT);
+      self.d32(0);
+      return;
+    }
+    EPrintStr("error: i386: Builtin "c);
+    EPrintInt(id);
+    EPrintStrLn(" ist fuer dieses Ziel noch nicht umgesetzt."c);
+    exit(1);
+  }
+
+  // Division mit Vorzeichen (Hilfsstueck). Frame: n -8/-4, d -16/-12,
+  // r -32/-28, sn -36, sd -40.
+  fn emitDivHelper() {
+    self.helperOff := self.codeLen;
+    self.b(0x55);                                           // push ebp
+    self.b(0x89); self.b(0xE5);                             // mov ebp, esp
+    self.aluRI8(5, I3_ESP, 48);                             // sub esp, 48
+    self.movMR(0 - 8, I3_EAX);  self.movMR(0 - 4, I3_EDX);
+    self.movMR(0 - 16, I3_EBX); self.movMR(0 - 12, I3_ECX);
+    // sn = n.hi >> 31, sd = d.hi >> 31
+    self.movRM(I3_EAX, 0 - 4); self.shiftI(5, I3_EAX, 31); self.movMR(0 - 36, I3_EAX);
+    self.movRM(I3_EAX, 0 - 12); self.shiftI(5, I3_EAX, 31); self.movMR(0 - 40, I3_EAX);
+    // |n| und |d|: bei Vorzeichen negieren
+    self.negIf(0 - 36, 0 - 8);
+    self.negIf(0 - 40, 0 - 16);
+    // r := 0
+    self.b(0x31); self.b(0xC0); self.movMR(0 - 32, I3_EAX); self.movMR(0 - 28, I3_EAX);
+    self.movRI(I3_ESI, 64);
+    var top: int64 := self.codeLen;
+    // top := n.hi >> 31 (in ECX)
+    self.movRM(I3_ECX, 0 - 4); self.shiftI(5, I3_ECX, 31);
+    // n <<= 1 mit Uebertrag aus n.lo nach n.hi
+    self.movRM(I3_EAX, 0 - 4); self.shiftI(4, I3_EAX, 1);
+    self.movRM(I3_EDX, 0 - 8); self.shiftI(5, I3_EDX, 31);
+    self.aluRR(0x09, I3_EAX, I3_EDX); self.movMR(0 - 4, I3_EAX);
+    self.movRM(I3_EAX, 0 - 8); self.shiftI(4, I3_EAX, 1); self.movMR(0 - 8, I3_EAX);
+    // r <<= 1 | top
+    self.movRM(I3_EAX, 0 - 28); self.shiftI(4, I3_EAX, 1);
+    self.movRM(I3_EDX, 0 - 32); self.shiftI(5, I3_EDX, 31);
+    self.aluRR(0x09, I3_EAX, I3_EDX); self.movMR(0 - 28, I3_EAX);
+    self.movRM(I3_EAX, 0 - 32); self.shiftI(4, I3_EAX, 1);
+    self.aluRR(0x09, I3_EAX, I3_ECX); self.movMR(0 - 32, I3_EAX);
+    // r >= d (vorzeichenlos)? Dann r -= d und Quotientenbit (n.lo | 1)
+    self.movRM(I3_EAX, 0 - 28);
+    self.aluRM(0x3B, I3_EAX, 0 - 12);                        // cmp eax, d.hi
+    var jGe1: int64 := self.jccFwd(0x7);                     // ja -> ge
+    var jLt1: int64 := self.jccFwd(0x2);                     // jb -> kein ge
+    self.movRM(I3_EAX, 0 - 32);
+    self.aluRM(0x3B, I3_EAX, 0 - 16);                        // cmp eax, d.lo
+    var jLt2: int64 := self.jccFwd(0x2);
+    self.patchHere(jGe1);
+    self.movRM(I3_EAX, 0 - 32); self.aluRM(0x2B, I3_EAX, 0 - 16); self.movMR(0 - 32, I3_EAX);
+    self.movRM(I3_EAX, 0 - 28); self.aluRM(0x1B, I3_EAX, 0 - 12); self.movMR(0 - 28, I3_EAX);
+    self.b(0x83); self.b(0x4D); self.b(0xF8); self.b(0x01); // or dword [ebp-8], 1
+    self.patchHere(jLt1);
+    self.patchHere(jLt2);
+    // Schleife: esi--, bis 0
+    self.aluRI8(5, I3_ESI, 1);                               // sub esi, 1
+    self.b(0x0F); self.b(0x85);                              // jnz top (rel32, rueckwaerts)
+    self.d32(top - (self.codeLen + 4));
+    // Vorzeichen: Quotient negieren, wenn sn != sd; Rest, wenn sn
+    self.movRM(I3_EAX, 0 - 36); self.aluRM(0x33, I3_EAX, 0 - 40);  // xor eax, sd
+    self.negIf2(0 - 8);
+    self.negIfSign(0 - 36, 0 - 32);
+    // Ergebnis: Quotient EDX:EAX, Rest ECX:EBX
+    self.movRM(I3_EAX, 0 - 8); self.movRM(I3_EDX, 0 - 4);
+    self.movRM(I3_EBX, 0 - 32); self.movRM(I3_ECX, 0 - 28);
+    self.b(0xC9); self.b(0xC3);                              // leave; ret
+  }
+
+  // Wenn das Vorzeichenwort (Speicher) != 0: Paar bei disp negieren.
+  fn negIf(signDisp: int64, pairDisp: int64) {
+    self.b(0x83); self.b(0x7D); self.b(signDisp & 255); self.b(0x00);   // cmp dword [ebp+sign], 0
+    var skip: int64 := self.jccFwd(0x4);                     // je skip
+    self.negPair(pairDisp);
+    self.patchHere(skip);
+  }
+
+  // Paar bei disp negieren (-x = ~x + 1, mit Uebertrag ueber das Hi-Wort).
+  fn negPair(disp: int64) {
+    self.movRM(I3_EAX, disp); self.movRM(I3_EDX, disp + 4);
+    self.grpR(3, I3_EAX);
+    self.aluRI8(2, I3_EDX, 0);
+    self.grpR(3, I3_EDX);
+    self.movMR(disp, I3_EAX); self.movMR(disp + 4, I3_EDX);
+  }
+
+  // Quotient bei Vorzeichenwechsel negieren: EAX enthaelt sn xor sd.
+  fn negIf2(pairDisp: int64) {
+    self.b(0x85); self.b(0xC0);                              // test eax, eax
+    var skip: int64 := self.jccFwd(0x4);
+    self.negPair(pairDisp);
+    self.patchHere(skip);
+  }
+
+  // Rest bei negativem Dividenden negieren: Vorzeichen im Speicher bei signDisp.
+  fn negIfSign(signDisp: int64, pairDisp: int64) {
+    self.b(0x83); self.b(0x7D); self.b(signDisp & 255); self.b(0x00);   // cmp dword [sign], 0
+    var skip: int64 := self.jccFwd(0x4);
+    self.negPair(pairDisp);
+    self.patchHere(skip);
+  }
+
+  // Ausgabe einer 64-Bit-Zahl in Dezimal, Wert in EDX:EAX, ohne Zeilenumbruch.
+  // Frame: n -8/-4, Vorzeichenmerker -12, Ziffern nach unten ab ebp-13 (EDI zeigt
+  // auf die zuletzt geschriebene Stelle). EDI bleibt ueber den Teilungsaufruf
+  // erhalten, der ESI verwendet. Der Dividend ist die Betragszahl; INT64_MIN
+  // hat keinen positiven Betrag und ist deshalb nicht gedeckt (siehe Test).
+  fn emitPrintHelper() {
+    self.printOff := self.codeLen;
+    self.b(0x55);                                            // push ebp
+    self.b(0x89); self.b(0xE5);                              // mov ebp, esp
+    self.aluRI8(5, I3_ESP, 64);                              // sub esp, 64
+    self.movMR(0 - 8, I3_EAX); self.movMR(0 - 4, I3_EDX);
+    self.b(0x31); self.b(0xC0); self.movMR(0 - 12, I3_EAX);  // Merker = 0
+    self.movRM(I3_EAX, 0 - 4);
+    self.aluRR(0x85, I3_EAX, I3_EAX);                        // test eax, eax
+    var jPos: int64 := self.jccFwd(0x9);                     // jns -> positiv
+    self.b(0xC7); self.b(0x45); self.b(0xF4); self.d32(1);   // mov dword [ebp-12], 1
+    self.negPair(0 - 8);
+    self.patchHere(jPos);
+    // INT64_MIN hat keinen positiven Betrag: der Text steht fest im Code (20 Zeichen).
+    self.b(0x81); self.b(0x7D); self.b(0xFC); self.d32(2147483648);   // cmp dword [ebp-4], 0x80000000
+    var minA: int64 := self.jccFwd(0x5);                              // jne -> normal
+    self.b(0x83); self.b(0x7D); self.b(0xF8); self.b(0x00);           // cmp dword [ebp-8], 0
+    var minB: int64 := self.jccFwd(0x5);
+    var mt: int64 := 0;
+    var mtxt: pchar := "-9223372036854775808"c;
+    while mt < 20 {
+      self.b(0xC6); self.b(0x45); self.b((0 - 33) + mt); self.b(StrCharAt(mtxt, mt));   // mov byte [ebp-33+mt], c
+      mt := mt + 1;
+    }
+    self.b(0x8D); self.b(0x4D); self.b(0xDF);                         // lea ecx, [ebp-33]
+    self.movRI(I3_EDX, 20);
+    self.movRI(I3_EBX, 1);
+    self.movRI(I3_EAX, 4);
+    self.b(0xCD); self.b(0x80);
+    self.b(0xC9); self.b(0xC3);                                       // leave; ret
+    self.patchHere(minA);
+    self.patchHere(minB);
+    self.b(0x8D); self.b(0x7D); self.b(0xF3);                // lea edi, [ebp-13]  (Puffer unter n und Merker)
+    var loop: int64 := self.codeLen;
+    self.movRM(I3_EDX, 0 - 4); self.movRM(I3_EAX, 0 - 8);
+    self.movRI(I3_EBX, 10); self.movRI(I3_ECX, 0);
+    self.b(0xE8);                                            // call Teilungshilfe
+    self.addPatch(self.codeLen, I3_PT_HELP, I3_DIV_SIGNED);
+    self.d32(0);
+    self.movMR(0 - 8, I3_EAX); self.movMR(0 - 4, I3_EDX);   // n := Quotient
+    self.b(0x80); self.b(0xC3); self.b(0x30);                // add bl, 48
+    self.b(0x88); self.b(0x1F);                              // mov [edi], bl
+    self.b(0x4F);                                            // dec edi
+    self.movRM(I3_EAX, 0 - 8); self.aluRM(0x0B, I3_EAX, 0 - 4);   // or eax, [n.hi]
+    self.b(0x0F); self.b(0x85); self.d32(loop - (self.codeLen + 4));   // jnz loop
+    self.movRM(I3_EAX, 0 - 12); self.aluRR(0x85, I3_EAX, I3_EAX);
+    var jNo: int64 := self.jccFwd(0x4);                      // je -> kein Vorzeichen
+    self.b(0xC6); self.b(0x07); self.b(0x2D);                // mov byte [edi], '-'
+    self.b(0x4F);                                            // dec edi
+    self.patchHere(jNo);
+    self.b(0x8D); self.b(0x4F); self.b(0x01);                // lea ecx, [edi+1]
+    self.b(0x8D); self.b(0x55); self.b(0xF3);                // lea edx, [ebp-13]
+    self.b(0x29); self.b(0xFA);                              // sub edx, edi
+    self.movRI(I3_EBX, 1);
+    self.movRI(I3_EAX, 4);
+    self.b(0xCD); self.b(0x80);                              // write(1, ecx, edx)
+    self.b(0xC9); self.b(0xC3);                              // leave; ret
+  }
+
+  // Funktion: Rahmen, Parameter aus dem Stapel in die Parameterslots, Rumpf.
+  fn emitFunc(funcId: int64) {
+    poke64(self.funcAddrs + funcId * 8, self.codeLen);
+    self.curFunc := funcId;
+    if self.isMainFunc(funcId) != 0 { self.mainOff := self.codeLen; }
+    var locals: int64 := self.getFuncLocalCount(funcId);
+    var sz: int64 := locals * 8;
+    if (sz & 15) != 0 { sz := (sz + 16) & (0 - 16); }
+    if sz < 16 { sz := 16; }
+    self.b(0x55);                                            // push ebp
+    self.b(0x89); self.b(0xE5);                              // mov ebp, esp
+    self.aluRI32(5, I3_ESP, sz);                             // sub esp, sz
+    // Parameter: Argument k liegt bei [ebp+8+8k]; Kopie in Slot IR_BARG_SLOTS+k.
+    var pCount: int64 := self.getFuncParamCount(funcId);
+    var pk: int64 := 0;
+    while pk < pCount {
+      self.movRM(I3_EAX, 8 + pk * 8);
+      self.movRM(I3_EDX, 12 + pk * 8);
+      self.storePair(IR_BARG_SLOTS + pk);
+      pk := pk + 1;
+    }
+    var instrStart: int64 := self.getFuncInstrStart(funcId);
+    var instrCount: int64 := self.getFuncInstrCount(funcId);
+    var i: int64 := 0;
+    var patchVon: int64 := self.patchCount;
+    while i < instrCount { self.emitInstr(funcId, instrStart + i); i := i + 1; }
+    // Rueckkehr am Ende des Rumpfes (riscv_linux.lyx emitFunc gleich).
+    self.emitEpilogue();
+    self.resolveLabels(funcId, patchVon);
+  }
+
+  // Sprungziele der Funktion (Marken) jetzt aufloesen.
+  fn resolveLabels(funcId: int64, von: int64) {
+    var k: int64 := von;
+    while k < self.patchCount {
+      var p: int64 := self.patchBuf + k * I3_PATCH_SIZE;
+      if peek64(p + 8) == I3_PT_LABEL {
+        var id: int64 := peek64(p + 16);
+        if peek64(self.labelOwner + id * 8) != funcId + 1 {
+          EPrintStr("error: i386: Sprung auf fremde Marke "c); EPrintInt(id); EPrintStrLn("."c);
+          exit(1);
+        }
+        var target: int64 := peek64(self.labelAddr + id * 8);
+        var at: int64 := peek64(p);
+        var rel: int64 := target - (at + 4);
+        poke8(self.codeBuf + at, rel & 255);
+        poke8(self.codeBuf + at + 1, (rel >> 8) & 255);
+        poke8(self.codeBuf + at + 2, (rel >> 16) & 255);
+        poke8(self.codeBuf + at + 3, (rel >> 24) & 255);
+        poke64(p + 8, 0 - 2);                                 // erledigt
+      }
+      k := k + 1;
+    }
+  }
+
+  // Name "main" aus der Zeichenkettentabelle der IR.
+  fn isMainFunc(funcId: int64): int64 {
+    var rec: int64 := self.funcRec(funcId);
+    if peek64(rec + 8) != 4 { return 0; }
+    var so: int64 := peek64(self.ir + 32) + peek64(rec + 0);
+    if peek8(so) == 109 && peek8(so + 1) == 97 && peek8(so + 2) == 105 && peek8(so + 3) == 110 { return 1; }
+    return 0;
+  }
+
+  fn funcRec(funcId: int64): int64 {
+    return peek64(self.ir + 80) + funcId * 80;
+  }
+
+  fn getFuncCount(): int64 { return peek64(self.ir + 96); }
+  fn getFuncLocalCount(funcId: int64): int64 { return peek64(self.funcRec(funcId) + 32); }
+  fn getFuncParamCount(funcId: int64): int64 { return peek64(self.funcRec(funcId) + 40); }
+  fn getFuncInstrStart(funcId: int64): int64 { return peek64(self.funcRec(funcId) + 16); }
+  fn getFuncInstrCount(funcId: int64): int64 { return peek64(self.funcRec(funcId) + 24); }
+
+  fn getInstrField(absIdx: int64, fieldOff: int64): int64 {
+    var instrBuf: int64 := peek64(self.ir + 8);
+    return peek64(instrBuf + absIdx * 80 + fieldOff);
+  }
+  fn getInstrOp(absIdx: int64): int64    { return self.getInstrField(absIdx, 0); }
+  fn getInstrDest(absIdx: int64): int64  { return self.getInstrField(absIdx, 8); }
+  fn getInstrSrc1(absIdx: int64): int64  { return self.getInstrField(absIdx, 16); }
+  fn getInstrSrc2(absIdx: int64): int64  { return self.getInstrField(absIdx, 24); }
+  fn getInstrImmInt(absIdx: int64): int64 { return self.getInstrField(absIdx, 40); }
+
+  // ----------------------------------------------------------------------
+  // Oeffentliche Schnittstelle
+  // ----------------------------------------------------------------------
+
+  pub fn init(irMod: int64) {
+    self.ir := irMod;
+    self.codeBuf := alloc(I3_MAX_CODE);
+    self.codeLen := 0;
+    self.patchCap := 65536;
+    self.patchBuf := alloc(self.patchCap * I3_PATCH_SIZE);
+    self.patchCount := 0;
+    self.labelCap := 65536;
+    self.labelAddr := alloc(self.labelCap * 8);
+    self.labelOwner := alloc(self.labelCap * 8);
+    var li: int64 := 0;
+    while li < self.labelCap { poke64(self.labelOwner + li * 8, 0); li := li + 1; }
+    self.funcCap := self.getFuncCount() + 1;
+    self.funcAddrs := alloc(self.funcCap * 8);
+    var fi: int64 := 0;
+    while fi < self.funcCap { poke64(self.funcAddrs + fi * 8, 0 - 1); fi := fi + 1; }
+    self.helperOff := 0 - 1;
+    self.lebendBuf := 0;
+    self.printOff := 0 - 1;
+    self.mainOff := 0 - 1;
+    self.curFunc := 0;
+  }
+
+  pub fn setLebend(buf: int64) { self.lebendBuf := buf; }
+
+  // _start: call main; mov ebx, eax; mov eax, 1; int 0x80
+  fn emitStart() {
+    self.b(0xE8);
+    self.addPatch(self.codeLen, I3_PT_FUNC, 0 - 1);   // main, unten eingetragen
+    self.d32(0);
+    self.movRR(I3_EBX, I3_EAX);
+    self.movRI(I3_EAX, 1);
+    self.b(0xCD); self.b(0x80);
+  }
+
+  pub fn emit(): int64 {
+    self.emitStart();
+    var n: int64 := self.getFuncCount();
+    var i: int64 := 0;
+    while i < n {
+      var skip: int64 := 0;
+      if self.lebendBuf != 0 && peek8(self.lebendBuf + i) == 0 { skip := 1; }
+      if skip == 0 { self.emitFunc(i); }
+      i := i + 1;
+    }
+    self.emitDivHelper();
+    self.emitPrintHelper();
+    if self.mainOff < 0 {
+      EPrintStrLn("error: i386: keine Funktion main im Modul."c);
+      exit(1);
+    }
+    // Globale Daten hinter dem Code: je Global acht Byte, Anfangswert 0 oder der
+    // Wert aus dem IR-Modul (wie riscv_linux.lyx emitGlobalsPool).
+    var gDataOff: int64 := self.codeLen;
+    var gCount: int64 := peek64(self.ir + IR_MOD_OFF_GLOBALLEN);
+    var gBuf: int64 := peek64(self.ir + IR_MOD_OFF_GLOBALBUF);
+    var gi: int64 := 0;
+    while gi < gCount {
+      var gv: int64 := 0;
+      if gBuf != 0 { gv := peek64(gBuf + gi * 8); }
+      self.d32(gv & 4294967295);
+      self.d32((gv >> 32) & 4294967295);
+      gi := gi + 1;
+    }
+    var gk: int64 := 0;
+    while gk < self.patchCount {
+      var pg: int64 := self.patchBuf + gk * I3_PATCH_SIZE;
+      if peek64(pg + 8) == I3_PT_GLOB {
+        var atG: int64 := peek64(pg);
+        var addr: int64 := I3_BASE + I3_CODEOFF + gDataOff + peek64(pg + 16) * 8;
+        poke8(self.codeBuf + atG, addr & 255);
+        poke8(self.codeBuf + atG + 1, (addr >> 8) & 255);
+        poke8(self.codeBuf + atG + 2, (addr >> 16) & 255);
+        poke8(self.codeBuf + atG + 3, (addr >> 24) & 255);
+        poke64(pg + 8, 0 - 2);
+      }
+      gk := gk + 1;
+    }
+    // Startstueck: rel32 auf main.
+    var k: int64 := 0;
+    while k < self.patchCount {
+      var p: int64 := self.patchBuf + k * I3_PATCH_SIZE;
+      var art: int64 := peek64(p + 8);
+      if art == I3_PT_FUNC && peek64(p + 16) == 0 - 1 {
+        var at: int64 := peek64(p);
+        var rel: int64 := self.mainOff - (at + 4);
+        poke8(self.codeBuf + at, rel & 255);
+        poke8(self.codeBuf + at + 1, (rel >> 8) & 255);
+        poke8(self.codeBuf + at + 2, (rel >> 16) & 255);
+        poke8(self.codeBuf + at + 3, (rel >> 24) & 255);
+        poke64(p + 8, 0 - 2);
+      }
+      k := k + 1;
+    }
+    // Uebrige Aufrufe: Ziel muss emittiert sein, sonst laut. Erledigte Patches
+    // tragen Art -2.
+    k := 0;
+    while k < self.patchCount {
+      var p2: int64 := self.patchBuf + k * I3_PATCH_SIZE;
+      var art2: int64 := peek64(p2 + 8);
+      if art2 == I3_PT_FUNC || art2 == I3_PT_HELP {
+        var target: int64 := self.helperOff;
+        if peek64(p2 + 16) == I3_PRINT_INT { target := self.printOff; }
+        if art2 == I3_PT_FUNC {
+          target := peek64(self.funcAddrs + peek64(p2 + 16) * 8);
+          if target < 0 {
+            EPrintStr("error: i386: Aufruf einer nicht emittierten Funktion "c); EPrintInt(peek64(p2 + 16));
+            EPrintStrLn("."c);
+            exit(1);
+          }
+        }
+        var at2: int64 := peek64(p2);
+        var rel2: int64 := target - (at2 + 4);
+        poke8(self.codeBuf + at2, rel2 & 255);
+        poke8(self.codeBuf + at2 + 1, (rel2 >> 8) & 255);
+        poke8(self.codeBuf + at2 + 2, (rel2 >> 16) & 255);
+        poke8(self.codeBuf + at2 + 3, (rel2 >> 24) & 255);
+        poke64(p2 + 8, 0 - 2);
+      } else if art2 == I3_PT_LABEL {
+        EPrintStrLn("error: i386: offener Sprung."c);
+        exit(1);
+      }
+      k := k + 1;
+    }
+    return self.codeLen;
+  }
+
+  pub fn getCodeBuf(): int64 { return self.codeBuf; }
+  pub fn getCodeLen(): int64 { return self.codeLen; }
+  pub fn getMainOff(): int64 { return self.mainOff; }
+}
+
+// ELF32-Programm: ein PT_LOAD-Segment, Code ab Dateiversatz I3_CODEOFF.
+pub fn I3ElfBauen(codeBuf: int64, codeLen: int64): int64 {
+  var size: int64 := I3_CODEOFF + codeLen;
+  var elf: int64 := alloc(size);
+  var i: int64 := 0;
+  while i < size { poke8(elf + i, 0); i := i + 1; }
+  // e_ident: ELF, 32-Bit, little endian, Version 1
+  poke8(elf + 0, 127); poke8(elf + 1, 69); poke8(elf + 2, 76); poke8(elf + 3, 70);
+  poke8(elf + 4, 1); poke8(elf + 5, 1); poke8(elf + 6, 1);
+  poke8(elf + 16, 2);            // e_type EXEC
+  poke8(elf + 18, 3);            // e_machine i386
+  poke8(elf + 20, 1);            // e_version
+  var entry: int64 := I3_BASE + I3_CODEOFF;
+  poke32(elf + 24, entry);
+  poke32(elf + 28, 52);          // e_phoff
+  poke32(elf + 36, 0);           // e_flags
+  poke8(elf + 40, 52);           // e_ehsize
+  poke8(elf + 42, 32);           // e_phentsize
+  poke8(elf + 44, 1);            // e_phnum
+  // Programmkopf bei 52
+  poke32(elf + 52, 1);           // p_type PT_LOAD
+  poke32(elf + 56, 0);           // p_offset
+  poke32(elf + 60, I3_BASE);     // p_vaddr
+  poke32(elf + 64, I3_BASE);     // p_paddr
+  poke32(elf + 68, size);        // p_filesz
+  poke32(elf + 72, size);        // p_memsz
+  poke32(elf + 76, 7);           // p_flags R+W+X (Globals liegen im Segment)
+  poke32(elf + 80, 4096);        // p_align
+  var c: int64 := 0;
+  while c < codeLen { poke8(elf + I3_CODEOFF + c, peek8(codeBuf + c)); c := c + 1; }
+  return elf;
+}
+
+pub fn I3ElfSchreiben(path: pchar, codeBuf: int64, codeLen: int64) {
+  var size: int64 := I3_CODEOFF + codeLen;
+  var elf: int64 := I3ElfBauen(codeBuf, codeLen);
+  EmitWriteFile(path, elf, size);
+}

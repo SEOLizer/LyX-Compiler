@@ -148,6 +148,7 @@ con CGN_FORMAT_EXPR:    int64 := 86; // WP-BC-13: expr:width[:decimals]
 con CGN_NULL_COAL:      int64 := 87; // WP-BC-14: x ?? fallback
 con CGN_SAFE_CAST:      int64 := 88; // WP-BC-14: x as? T optional cast
 con CGN_SAFE_INDEX:     int64 := 140; // #2821: a?[i] — Element oder null
+con CGN_TRY_PROP:       int64 := 141; // #3167: e? — Fehlerweitergabe (ResultInt64)
 con CGN_REGEX_LIT:      int64 := 89; // WP-BC-15: r"pattern" regex literal
 con CGN_DIM_DECL:       int64 := 90; // WP-BC-16: dim declaration (compile-time only)
 con CGN_UTYPE_DECL:     int64 := 91; // WP-BC-16: utype declaration (compile-time only)
@@ -447,6 +448,11 @@ con CG_VMT_PATCH_OFF_CLASSLEN: int64 := 16;
 con CG_GLOBAL_SZ:          int64 := 24;
 con CG_GLOBAL_OFF_NAMELEN: int64 := 8;
 con CG_GLOBAL_OFF_DOFF:    int64 := 16;
+// #2916: Abstand der drei Kopien einer @redundant-Globalen im Datensegment
+// (A = doff, B = doff+STRIDE, C = doff+2*STRIDE). Ein Vielfaches der Seite wie
+// bei `.meta_safe`: ein Speicherdefekt, der eine Zelle trifft, trifft nicht
+// zugleich die andere. Jeder Zugriff auf B/C rechnet mit dieser Konstante.
+con CG_TMR_STRIDE:         int64 := 4096;
 
 // Constant table entry (24 bytes: namePtr + nameLen + value)
 con CG_CON_SZ:          int64 := 24;
@@ -661,7 +667,12 @@ con CG_CPU_STUFE: int64 := 152;
 // 16 MB fuer eine Rechnung, die drei braucht. Mit dem Blockanfang kann
 // stattdessen in DIESEN Block re-markiert werden, ohne Syscall.
 con CG_VEC_BLOCK: int64 := 160;
-con CG_RES_DATEN_ENDE: int64 := 168;
+// #2835: data[168..175]: _lyx_exn_typ -- Typkennung des letzten Wurfs (nur
+// mit dem Typfilter, exn_typisiert). Gleicher Vorspann wie CG_EXN_VAL: Wirt
+// und Abbild muessen dieselbe Zelle sehen, sonst faengt ein Abbild den Wurf
+// eines Wirts mit der falschen Kennung.
+con CG_EXN_TYP: int64 := 168;
+con CG_RES_DATEN_ENDE: int64 := 176;
 
 // #1971: Groesse eines Eintrags in `ress` (siehe Feld).
 pub con CG_RES_SZ: int64 := 56;
@@ -709,6 +720,15 @@ fn cg_patchRel8Wert(code: int64, pos: int64, dist: int64): void {
     exit(1);
   }
   poke8(code + pos, dist);
+}
+
+// #2866: Vorwaertssprung mit rel32 nachtragen. Die Schleife des Rueckfalls
+// ist ausgerollt und passt nicht in einen rel8-Sprung (siehe oben).
+fn cg_patchRel32Wert(code: int64, pos: int64, dist: int64): void {
+  poke8(code + pos,     dist & 255);
+  poke8(code + pos + 1, (dist >> 8) & 255);
+  poke8(code + pos + 2, (dist >> 16) & 255);
+  poke8(code + pos + 3, (dist >> 24) & 255);
 }
 
 fn cg_patchRel8(code: int64, pos: int64, codeLen: int64): void {
@@ -1501,6 +1521,18 @@ pub type Codegen = class {
   // #1141: Bilanz der TMR-Zugriffe fuer --verify-tmr. Gezaehlt wird beim
   // Erzeugen des Codes; was am Voter vorbeigeht, wird einzeln gemeldet.
   verifyTmr:     int64;   // 1 = --verify-tmr
+  tmrSweepFn:    int64;   // #2923: 1 = --tmr-sweep=funktion (Sweep am Funktionseintritt)
+  mcdcOn:        int64;   // #2943: 1 = --mcdc-laufzeit (Entscheidungszaehler je if)
+  mcdcBlock:     int64;   // #2943: Datenoffset des Zaehlerblocks
+  mcdcInited:    int64;   // #2943: 1, sobald der Block angelegt ist
+  mcdcMap:       int64;   // #2943: Paare (AST-Knoten, Nummer) -- eine Entscheidung behaelt ihre Nummer
+  mcdcMapN:      int64;   // #2943: Anzahl der Paare in mcdcMap
+  mcdcNext:      int64;   // #2943: naechste Entscheidungs-Nummer
+  tmrFault:      int64;   // #2924: 1 = --tmr-fault (Testhook TmrFaultR12..14 erlaubt)
+  rgDeclCount:   int64;   // #2924: @redundant(register)-Deklarationen in der aktuellen Funktion
+  tmrPruefbits:  int64;   // #2922: --tmr-pruefbits -- CRC-8 je Kopie, Voter waehlt bei 1/1/1 die gueltige
+  tmrCrcEmitted: int64;   // #2922: CRC-Routine schon ins Codeband gelegt
+  tmrCrcAt:      int64;   // #2922: Codeoffset der CRC-Routine
   tmrVarCount:   int64;   // deklarierte @redundant-Variablen
   tmrReadVoted:  int64;   // Lesezugriffe ueber die Mehrheitsentscheidung
   tmrWriteTriple:int64;   // Schreibzugriffe in alle drei Kopien
@@ -1694,6 +1726,7 @@ pub type Codegen = class {
   overflowMsgOff: int64;
   // #2872/#2874: Meldung fuer die sieben arm64-eigenen Namen.
   nurArm64MsgOff: int64;
+  nurRiscvMsgOff: int64;   // #2880
 
   // WP-EN-01: energy levels — 0 = not set (codegen will default to 3)
   globalEnergyLevel: int64;  // from CLI --target-energy
@@ -1702,6 +1735,9 @@ pub type Codegen = class {
   // Grundbestand braucht, fragt cg_cpuHat() — und scheitert laut, wenn die
   // Stufe es nicht deckt, statt etwas Plausibles zu emittieren.
   cgCpuStufe:   int64;
+  cgCpuBmi:     int64;   // #2863: globale BMI-Zusage aus --target-cpu (Bit 4 bmi1, 5 bmi2)
+  fnCpuBmi:     int64;   // #2863: wirksame BMI-Zusage der laufenden Funktion
+  scopeCpuBmi:  int64;   // #2863: BMI-Zusage aus @cpu im Rumpf/auf oberster Ebene
   fnCpuStufe:   int64;   // wirksame Stufe der laufenden Funktion
   fnEnergyLevel:     int64;  // effective for current function
   // #1162: `@energy(N);` als Direktive vor/zwischen den Deklarationen. Auf
@@ -2521,6 +2557,212 @@ pub type Codegen = class {
     return peek8(self.localIsRedundant + idx) as int64;
   }
 
+  // #2924: Scan eines Rumpfes. Bit 1 = eine @redundant(register)-Deklaration, Bit 2 =
+  // ein asm-Block. Geht durch Kinder und Geschwister; verschachtelte Funktionen zaehlen
+  // mit (konservativ: sie belegen dieselben Register).
+  fn cg_regScan(n: int64): int64 {
+    var r: int64 := 0;
+    var c: int64 := n;
+    while (c >= 0) {
+      // NK_AT_DIRECTIVE traegt in c0 den WERT 0/1, keinen Knoten: als Index gelesen
+      // ist 1 eine Funktionsdeklaration -> unbegrenzte Rekursion (@bounds_check(false);
+      // stuerzte den Compiler ab). Dieselbe Falle wie cg_nestPlan / cg_canaryScan.
+      if (self.cg_nkind(c) != CGN_AT_DIRECTIVE) {
+        if (self.cg_nkind(c) == CGN_VAR_DECL && (self.cg_nival(c) & 16) != 0) { r := r | 1; }
+        if (self.cg_nkind(c) == CGN_ASM) { r := r | 2; }
+        // c3: CGN_FOR_C haelt den Rumpf dort -- ohne c3 bliebe ein asm-Block darin ungesehen.
+        r := r | self.cg_regScan(self.cg_nc0(c)) | self.cg_regScan(self.cg_nc1(c)) | self.cg_regScan(self.cg_nc2(c)) | self.cg_regScan(self.cg_nc3(c));
+      }
+      c := self.cg_nnext(c);
+    }
+    return r;
+  }
+
+  // #2924: 2 = Kopie-Register (r12..r14), 1 = Speicher, 0 = keine TMR-Variable.
+  fn cg_isLocalRegRedundant(idx: int64): int64 {
+    if (idx < 0) { return 0; }
+    if (peek8(self.localIsRedundant + idx) == 2) { return 1; }
+    return 0;
+  }
+
+  // #2924: Register-Voter ueber r12 (A), r13 (B), r14 (C); Ergebnis in rax, Heilung im
+  // Register. 1/1/1 bricht ab wie der Speicher-Voter (#2912). Heilungen zaehlt #2914.
+  fn cg_emitTmrRegRead() {
+    var zdoff: int64 := self.cg_tmrZaehlerDoff();
+    var jL1: int64 := 0; var jL2: int64 := 0; var jPan: int64 := 0;
+    var jDone: int64 := 0; var jDone2: int64 := 0; var jDone3: int64 := 0; var jDone4: int64 := 0;
+    self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0xE0);     // mov rax, r12
+    self.cg_e8(0x4D); self.cg_e8(0x39); self.cg_e8(0xEC);     // cmp r12, r13
+    self.cg_e8(0x0F); self.cg_e8(0x85); jL1 := self.codeLen; self.cg_e32(0);   // jne L1
+    self.cg_e8(0x4D); self.cg_e8(0x39); self.cg_e8(0xE6);     // cmp r14, r12
+    self.cg_e8(0x0F); self.cg_e8(0x84); jDone := self.codeLen; self.cg_e32(0);  // je done (alle gleich)
+    self.cg_e8(0x4D); self.cg_e8(0x89); self.cg_e8(0xE6);     // mov r14, r12 (Heilung C)
+    self.cg_emitTmrZaehlen(zdoff);
+    self.cg_e8(0xE9); jDone2 := self.codeLen; self.cg_e32(0);  // jmp done
+    poke32(self.code + jL1, self.codeLen - jL1 - 4);
+    self.cg_e8(0x4D); self.cg_e8(0x39); self.cg_e8(0xF4);     // cmp r12, r14
+    self.cg_e8(0x0F); self.cg_e8(0x85); jL2 := self.codeLen; self.cg_e32(0);   // jne L2
+    self.cg_e8(0x4D); self.cg_e8(0x89); self.cg_e8(0xE5);     // mov r13, r12 (Heilung B)
+    self.cg_emitTmrZaehlen(zdoff);
+    self.cg_e8(0xE9); jDone3 := self.codeLen; self.cg_e32(0);  // jmp done
+    poke32(self.code + jL2, self.codeLen - jL2 - 4);
+    self.cg_e8(0x4D); self.cg_e8(0x39); self.cg_e8(0xF5);     // cmp r13, r14
+    self.cg_e8(0x0F); self.cg_e8(0x85); jPan := self.codeLen; self.cg_e32(0);   // jne panic
+    self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0xE8);     // mov rax, r13 (B==C gewinnt)
+    self.cg_e8(0x4D); self.cg_e8(0x89); self.cg_e8(0xEC);     // mov r12, r13 (Heilung A)
+    self.cg_emitTmrZaehlen(zdoff);
+    self.cg_e8(0xE9); jDone4 := self.codeLen; self.cg_e32(0);  // jmp done
+    poke32(self.code + jPan, self.codeLen - jPan - 4);
+    var mRg: pchar := "lyxc: TMR ohne Mehrheit, alle drei Kopien verschieden\n"c;
+    var mRgOff: int64 := self.dataLen;
+    var rgM: int64 := 0;
+    while (peek8(mRg + rgM) != 0) { self.cg_edata(peek8(mRg + rgM)); rgM := rgM + 1; }
+    self.cg_edata(0);
+    self.cg_emitLeaRdiData(mRgOff);
+    self.cg_emitPanicBody();
+    var doneAt: int64 := self.codeLen;
+    poke32(self.code + jDone, doneAt - jDone - 4);
+    poke32(self.code + jDone2, doneAt - jDone2 - 4);
+    poke32(self.code + jDone3, doneAt - jDone3 - 4);
+    poke32(self.code + jDone4, doneAt - jDone4 - 4);
+  }
+
+  // #2943: Zaehlerblock fuer --mcdc-laufzeit. 8192 Entscheidungen zu je 16 Byte
+  // (Auswertungen, wahr), genullt und zusammenhaengend im Datenbereich -- so ist die
+  // Adresse je Nummer eine Rechnung (id*16), kein Nachschlagen.
+  fn cg_mcdcInit() {
+    if (self.mcdcInited != 0) { return; }
+    self.mcdcInited := 1;
+    self.mcdcBlock := self.dataLen;
+    var mbI: int64 := 0;
+    while (mbI < 8192 * 16) { self.cg_edata(0); mbI += 1; }
+    self.mcdcMap := alloc(8192 * 16);
+  }
+
+  // Eine Entscheidung behaelt ihre Nummer ueber alle Abschriften: der Codegen rollt
+  // Schleifen ab (4 Kopien eines if), und jede Kopie darf keine eigene Nummer
+  // bekommen, sonst zaehlt jede nur ihren Anteil.
+  fn cg_mcdcId(ni: int64): int64 {
+    self.cg_mcdcInit();
+    var mk: int64 := 0;
+    while (mk < self.mcdcMapN) {
+      if (peek64(self.mcdcMap + mk * 16) == ni) { return peek64(self.mcdcMap + mk * 16 + 8); }
+      mk += 1;
+    }
+    if (self.mcdcNext >= 8192) {
+      EPrintStrLn("error: --mcdc-laufzeit: mehr als 8192 Entscheidungen -- Zaehlerblock voll"c);
+      exit(1);
+    }
+    var mcNr: int64 := self.mcdcNext;
+    self.mcdcNext := mcNr + 1;
+    poke64(self.mcdcMap + self.mcdcMapN * 16, ni);
+    poke64(self.mcdcMap + self.mcdcMapN * 16 + 8, mcNr);
+    self.mcdcMapN := self.mcdcMapN + 1;
+    return mcNr;
+  }
+
+  // Ein Zaehler +1: mov r11,[rip+Z]; add r11,1; mov [rip+Z],r11 (Z = Block + off).
+  fn cg_emitMcdcInc(off: int64) {
+    var pm: int64 := 0;
+    self.cg_e8(0x4C); self.cg_e8(0x8B); self.cg_e8(0x1D);
+    pm := self.codeLen; self.cg_e32(0); self.cg_addPatch(pm, self.mcdcBlock + off, 0, CG_PATCH_STR);
+    self.cg_e8(0x49); self.cg_e8(0x83); self.cg_e8(0xC3); self.cg_e8(0x01);
+    self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0x1D);
+    pm := self.codeLen; self.cg_e32(0); self.cg_addPatch(pm, self.mcdcBlock + off, 0, CG_PATCH_STR);
+  }
+
+  // #2923: der Sweep ueber alle globalen @redundant-Variablen, als Kern (Vergleich
+  // und Heilung, ohne Spruenge) und Abschluss (Abbruch bei 1/1/1, Zaehlung). Der
+  // VerifyIntegrity-Builtin und der Sweep an Funktionseintritten (--tmr-sweep) sind
+  // dieselbe Folge -- die beiden Stellen muessen uebereinstimmen.
+  fn cg_emitTmrSweepKern() {
+    self.cg_e8(0x4D); self.cg_e8(0x31); self.cg_e8(0xD2);        // xor r10, r10  (Zaehler)
+    var viI: int64 := 0;
+    while (viI < self.globalVarCount) {
+      if (self.cg_isGlobalRedundant(viI) != 0) {
+        var viOff: int64 := peek64(self.globalVars + viI * 24 + CG_GLOBAL_OFF_DOFF);
+        self.cg_loadRaxGlobal(viOff);                              // rax = A
+        self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC1);      // mov rcx, rax
+        self.cg_loadRaxGlobal(viOff + CG_TMR_STRIDE);                          // rax = B
+        self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC2);      // mov rdx, rax
+        self.cg_loadRaxGlobal(viOff + 2 * CG_TMR_STRIDE);                         // rax = C
+        // r8b := (A != B), r9b := (B != C)
+        self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xD1);      // cmp rcx, rdx
+        self.cg_e8(0x41); self.cg_e8(0x0F); self.cg_e8(0x95); self.cg_e8(0xC0);  // setne r8b
+        self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC2);      // cmp rdx, rax
+        self.cg_e8(0x41); self.cg_e8(0x0F); self.cg_e8(0x95); self.cg_e8(0xC1);  // setne r9b
+        // #2912 (Sweep): 1/1/1 = A!=B & B!=C & A!=C. Dieser Fall zaehlt in die
+        // OBEREN 32 Bit von r10 und bricht nach der Schleife ab (nicht still).
+        self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC1);      // cmp rcx, rax  (A!=C)
+        self.cg_e8(0x41); self.cg_e8(0x0F); self.cg_e8(0x95); self.cg_e8(0xC3);  // setne r11b
+        self.cg_e8(0x45); self.cg_e8(0x20); self.cg_e8(0xC3);      // and r11b, r8b  (A!=B)
+        self.cg_e8(0x45); self.cg_e8(0x20); self.cg_e8(0xCB);      // and r11b, r9b  (B!=C)
+        self.cg_e8(0x4D); self.cg_e8(0x0F); self.cg_e8(0xB6); self.cg_e8(0xDB);  // movzx r11, r11b
+        self.cg_e8(0x49); self.cg_e8(0xC1); self.cg_e8(0xE3); self.cg_e8(0x20);  // shl r11, 32
+        self.cg_e8(0x4D); self.cg_e8(0x01); self.cg_e8(0xDA);      // add r10, r11
+        self.cg_e8(0x45); self.cg_e8(0x08); self.cg_e8(0xC8);      // or  r8b, r9b
+        self.cg_e8(0x4D); self.cg_e8(0x0F); self.cg_e8(0xB6); self.cg_e8(0xC0);  // movzx r8, r8b
+        self.cg_e8(0x4D); self.cg_e8(0x01); self.cg_e8(0xC2);      // add r10, r8
+        // Mehrheit: stimmen B und C ueberein, gilt B; sonst A. Damit ist auch
+        // der Fall abgedeckt, dass ALLE drei verschieden sind — dann bleibt A
+        // stehen, und der Zaehler hat die Abweichung bereits gemeldet.
+        self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC2);      // cmp rdx, rax
+        self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x44); self.cg_e8(0xCA);  // cmove rcx, rdx
+        self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC8);      // mov rax, rcx
+        self.cg_storeRaxGlobal(viOff);
+        self.cg_storeRaxGlobal(viOff + CG_TMR_STRIDE);
+        self.cg_storeRaxGlobal(viOff + 2 * CG_TMR_STRIDE);
+      }
+      viI += 1;
+    }
+  }
+
+  // Abschluss des Sweeps: Abbruch, wenn eine Variable ohne Mehrheit ist (r10 oberes
+  // Wort), danach die Heilungen (unteres Wort von r10) auf tmr_korrigiert addieren.
+  // zdoff < 0: kein Zaehler im Modul, Zaehlung entfaellt.
+  fn cg_emitTmrSweepAbbruch(zdoff: int64) {
+    // #2912 (Sweep): mindestens eine Variable ohne Mehrheit -> Abbruch wie der
+    // Voter (cg_emitTmrMehrheit), nicht still. Sonst Rueckgabe = Anzahl.
+    self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0xD1);          // mov rcx, r10
+    self.cg_e8(0x48); self.cg_e8(0xC1); self.cg_e8(0xE9); self.cg_e8(0x20);  // shr rcx, 32
+    self.cg_e8(0x0F); self.cg_e8(0x84);                             // jz ok (rel32)
+    var pVOk: int64 := self.codeLen; self.cg_e32(0);
+    var mVi: pchar := "lyxc: TMR ohne Mehrheit, alle drei Kopien verschieden\n"c;
+    var mViOff: int64 := self.dataLen;
+    var viM: int64 := 0;
+    while (peek8(mVi + viM) != 0) { self.cg_edata(peek8(mVi + viM)); viM := viM + 1; }
+    self.cg_edata(0);
+    self.cg_emitLeaRdiData(mViOff);
+    self.cg_emitPanicBody();
+    poke32(self.code + pVOk, self.codeLen - pVOk - 4);
+    if (zdoff >= 0) {
+      self.cg_e8(0x45); self.cg_e8(0x89); self.cg_e8(0xD0);      // mov r8d, r10d (Heilungen)
+      var pzA: int64 := 0;
+      self.cg_e8(0x4C); self.cg_e8(0x8B); self.cg_e8(0x0D);      // mov r9,[rip+Z]
+      pzA := self.codeLen; self.cg_e32(0); self.cg_addPatch(pzA, zdoff, 0, CG_PATCH_STR);
+      self.cg_e8(0x4D); self.cg_e8(0x01); self.cg_e8(0xC1);      // add r9, r8 (Saettigung)
+      self.cg_e8(0x70); self.cg_e8(0x07);                        // jo +7
+      self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0x0D);      // mov [rip+Z],r9
+      pzA := self.codeLen; self.cg_e32(0); self.cg_addPatch(pzA, zdoff, 0, CG_PATCH_STR);
+    }
+  }
+
+  // #2923: Sweep am Funktionseintritt (--tmr-sweep=funktion). Nur wenn es eine
+  // globale @redundant-Variable gibt; sonst kein Code. Muss nach dem Spillen der
+  // Argumentregister laufen (der Sweep veraendert r8..r9 und rcx/rdx).
+  fn cg_emitTmrSweepEintritt() {
+    if (self.tmrSweepFn == 0) { return; }
+    var swI: int64 := 0;
+    while (swI < self.globalVarCount) {
+      if (self.cg_isGlobalRedundant(swI) != 0) {
+        self.cg_emitTmrSweepKern();
+        self.cg_emitTmrSweepAbbruch(self.cg_tmrZaehlerDoff());
+        return;
+      }
+      swI += 1;
+    }
+  }
+
   // Emit inline x86_64 majority vote for three copies at offA, offB, offC (rbp-relative).
   // Algorithm:
   //   load rax=A, rdx=B, rcx=C
@@ -2529,8 +2771,8 @@ pub type Codegen = class {
   //   else:    result=A  (A==B or A==C); triple mismatch -> panic (#2912)
   // Always uses 32-bit rbp displacement forms for predictable encoding.
   // #1141: derselbe Mehrheitsentscheid fuer eine GLOBALE Variable. Die drei
-  // Zellen liegen hintereinander im Datensegment (A = doff, B = doff+8,
-  // C = doff+16); jede rip-relative Form ist genauso lang wie ihre
+  // Zellen liegen im Abstand CG_TMR_STRIDE im Datensegment (A = doff, B = doff+
+  // STRIDE, C = doff+2*STRIDE, #2916); jede rip-relative Form ist genauso lang wie ihre
   // rbp-relative Entsprechung (7 Byte), die Sprungweiten unten sind deshalb
   // dieselben wie in cg_emitTmrRead.
   // #2912: Nach dem Laden von rax=A, rdx=B, rcx=C. Sind alle drei Paare
@@ -2557,6 +2799,29 @@ pub type Codegen = class {
     cg_patchRel8(self.code, p3, self.codeLen);
   }
 
+  // #2914: Zaehler der 2:1-Heilungen. Die Variable liegt in std/safety.lyx und
+  // existiert nur, wenn das Modul importiert ist (-1 sonst). Ohne Import gibt es
+  // keine Stelle, die den Zaehler liest -- kein Ereignis geht verloren.
+  fn cg_tmrZaehlerDoff(): int64 {
+    var zi: int64 := self.cg_findGlobalIdx("tmr_korrigiert_zaehler"c, 22);
+    if (zi < 0) { return -1; }
+    return peek64(self.globalVars + zi * 24 + CG_GLOBAL_OFF_DOFF);
+  }
+
+  // #2914: eine Heilung zaehlen, gesaettigt bei int64-Maximum (`jo` laesst den
+  // alten Wert stehen). Nur im Heilzweig, nie im Normalpfad. Benutzt r11; rax
+  // (der Mehrheitswert) bleibt unberuehrt.
+  fn cg_emitTmrZaehlen(zdoff: int64) {
+    if (zdoff < 0) { return; }
+    var pz: int64 := 0;
+    self.cg_e8(0x4C); self.cg_e8(0x8B); self.cg_e8(0x1D);      // mov r11,[rip+Z]
+    pz := self.codeLen; self.cg_e32(0); self.cg_addPatch(pz, zdoff, 0, CG_PATCH_STR);
+    self.cg_e8(0x49); self.cg_e8(0x83); self.cg_e8(0xC3); self.cg_e8(0x01);  // add r11,1
+    self.cg_e8(0x70); self.cg_e8(0x07);                        // jo +7 (Saettigung)
+    self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0x1D);      // mov [rip+Z],r11
+    pz := self.codeLen; self.cg_e32(0); self.cg_addPatch(pz, zdoff, 0, CG_PATCH_STR);
+  }
+
   fn cg_emitTmrReadGlobal(doff: int64) {
     // mov rax,[rip+A]
     self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x05);
@@ -2565,34 +2830,45 @@ pub type Codegen = class {
     // mov rdx,[rip+B]
     self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x15);
     var pB: int64 := self.codeLen; self.cg_e32(0);
-    self.cg_addPatch(pB, doff + 8, 0, CG_PATCH_STR);
+    self.cg_addPatch(pB, doff + CG_TMR_STRIDE, 0, CG_PATCH_STR);
     // mov rcx,[rip+C]
     self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x0D);
     var pC: int64 := self.codeLen; self.cg_e32(0);
-    self.cg_addPatch(pC, doff + 16, 0, CG_PATCH_STR);
+    self.cg_addPatch(pC, doff + 2 * CG_TMR_STRIDE, 0, CG_PATCH_STR);
     self.cg_emitTmrMehrheit();                               // #2912
+    var zdoff: int64 := self.cg_tmrZaehlerDoff();            // #2914
+    var jAB: int64 := 0; var jAC: int64 := 0; var jD: int64 := 0;
+    var jE: int64 := 0; var jF: int64 := 0;
     self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xD0);   // cmp rax,rdx
-    self.cg_e8(0x74); self.cg_e8(0x11);                      // je a_eq_b (+17)
+    self.cg_e8(0x74); jAB := self.codeLen; self.cg_e8(0);    // je a_eq_b
     self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC8);   // cmp rax,rcx
-    self.cg_e8(0x74); self.cg_e8(0x1A);                      // je a_eq_c (+26)
+    self.cg_e8(0x74); jAC := self.codeLen; self.cg_e8(0);    // je a_eq_c
     self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xD0);   // mov rax,rdx
     // mov [rip+A],rax   (Minderheit heilen)
     self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x05);
     var hA: int64 := self.codeLen; self.cg_e32(0);
     self.cg_addPatch(hA, doff, 0, CG_PATCH_STR);
-    self.cg_e8(0xEB); self.cg_e8(0x15);                      // jmp done (+21)
-    self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC8);   // a_eq_b: cmp rax,rcx
-    self.cg_e8(0x74); self.cg_e8(0x10);                      // je done (+16)
+    self.cg_emitTmrZaehlen(zdoff);
+    self.cg_e8(0xEB); jD := self.codeLen; self.cg_e8(0);    // jmp done
+    cg_patchRel8(self.code, jAB, self.codeLen);             // a_eq_b:
+    self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC8);   // cmp rax,rcx
+    self.cg_e8(0x74); jE := self.codeLen; self.cg_e8(0);     // je done
     // mov [rip+C],rax
     self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x05);
     var hC: int64 := self.codeLen; self.cg_e32(0);
-    self.cg_addPatch(hC, doff + 16, 0, CG_PATCH_STR);
-    self.cg_e8(0xEB); self.cg_e8(0x07);                      // jmp done (+7)
-    // a_eq_c: mov [rip+B],rax
+    self.cg_addPatch(hC, doff + 2 * CG_TMR_STRIDE, 0, CG_PATCH_STR);
+    self.cg_emitTmrZaehlen(zdoff);
+    self.cg_e8(0xEB); jF := self.codeLen; self.cg_e8(0);    // jmp done
+    cg_patchRel8(self.code, jAC, self.codeLen);             // a_eq_c:
+    // mov [rip+B],rax
     self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x05);
     var hB: int64 := self.codeLen; self.cg_e32(0);
-    self.cg_addPatch(hB, doff + 8, 0, CG_PATCH_STR);
+    self.cg_addPatch(hB, doff + CG_TMR_STRIDE, 0, CG_PATCH_STR);
+    self.cg_emitTmrZaehlen(zdoff);
     // done
+    cg_patchRel8(self.code, jD, self.codeLen);
+    cg_patchRel8(self.code, jE, self.codeLen);
+    cg_patchRel8(self.code, jF, self.codeLen);
   }
 
   // #1141: Bilanz nach --verify-tmr. Sie ist kein blosser Bericht: geht auch
@@ -2625,6 +2901,7 @@ pub type Codegen = class {
   // vollstaendig ist.
   fn cg_emitGlobalRead(name: pchar, nlen: int64, doff: int64) {
     if (self.cg_isGlobalRedundant(self.cg_findGlobalIdx(name, nlen)) != 0) {
+      if (self.tmrPruefbits != 0) { self.cg_emitTmrReadCrc(1, doff, CG_TMR_STRIDE, doff + 8); self.tmrReadVoted += 1; return; }   // #2922
       self.cg_emitTmrReadGlobal(doff);
       self.tmrReadVoted += 1;
       return;
@@ -2635,9 +2912,10 @@ pub type Codegen = class {
   // #1141: Schreibzugriff — alle drei Kopien.
   fn cg_emitGlobalWrite(name: pchar, nlen: int64, doff: int64) {
     if (self.cg_isGlobalRedundant(self.cg_findGlobalIdx(name, nlen)) != 0) {
+      if (self.tmrPruefbits != 0) { self.cg_emitTmrWriteCrc(1, doff, CG_TMR_STRIDE, doff + 8); self.tmrWriteTriple += 1; return; }   // #2922
       self.cg_storeRaxGlobal(doff);
-      self.cg_storeRaxGlobal(doff + 8);
-      self.cg_storeRaxGlobal(doff + 16);
+      self.cg_storeRaxGlobal(doff + CG_TMR_STRIDE);
+      self.cg_storeRaxGlobal(doff + 2 * CG_TMR_STRIDE);
       self.tmrWriteTriple += 1;
       return;
     }
@@ -2684,19 +2962,220 @@ pub type Codegen = class {
     self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x95); self.cg_e32(offB);  // mov rdx,[rbp+offB]
     self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x8D); self.cg_e32(offC);  // mov rcx,[rbp+offC]
     self.cg_emitTmrMehrheit();                                                  // #2912
+    var zdoff: int64 := self.cg_tmrZaehlerDoff();                               // #2914
+    var jAB: int64 := 0; var jAC: int64 := 0; var jD: int64 := 0;
+    var jE: int64 := 0; var jF: int64 := 0;
     self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xD0);                      // cmp rax,rdx
-    self.cg_e8(0x74); self.cg_e8(0x11);                                         // je  a_eq_b (+17)
+    self.cg_e8(0x74); jAB := self.codeLen; self.cg_e8(0);                       // je  a_eq_b
     self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC8);                      // cmp rax,rcx
-    self.cg_e8(0x74); self.cg_e8(0x1A);                                         // je  a_eq_c (+26)
+    self.cg_e8(0x74); jAC := self.codeLen; self.cg_e8(0);                       // je  a_eq_c
     self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xD0);                      // mov rax,rdx  (B→rax)
     self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x85); self.cg_e32(offA);  // mov [rbp+offA],rax  heal A
-    self.cg_e8(0xEB); self.cg_e8(0x15);                                         // jmp done (+21)
-    self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC8);                      // a_eq_b: cmp rax,rcx
-    self.cg_e8(0x74); self.cg_e8(0x10);                                         // je  done (+16, all same)
+    self.cg_emitTmrZaehlen(zdoff);
+    self.cg_e8(0xEB); jD := self.codeLen; self.cg_e8(0);                        // jmp done
+    cg_patchRel8(self.code, jAB, self.codeLen);                                 // a_eq_b:
+    self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC8);                      // cmp rax,rcx
+    self.cg_e8(0x74); jE := self.codeLen; self.cg_e8(0);                        // je  done (all same)
     self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x85); self.cg_e32(offC);  // mov [rbp+offC],rax  heal C
-    self.cg_e8(0xEB); self.cg_e8(0x07);                                         // jmp done (+7)
-    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x85); self.cg_e32(offB);  // a_eq_c: mov [rbp+offB],rax  heal B
+    self.cg_emitTmrZaehlen(zdoff);
+    self.cg_e8(0xEB); jF := self.codeLen; self.cg_e8(0);                        // jmp done
+    cg_patchRel8(self.code, jAC, self.codeLen);                                 // a_eq_c:
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x85); self.cg_e32(offB);  // mov [rbp+offB],rax  heal B
+    self.cg_emitTmrZaehlen(zdoff);
     // done: rax = majority value
+    cg_patchRel8(self.code, jD, self.codeLen);
+    cg_patchRel8(self.code, jE, self.codeLen);
+    cg_patchRel8(self.code, jF, self.codeLen);
+  }
+
+  // #2922: Pruefbits. Jede Kopie traegt ein CRC-8 (Polynom 0x07, Init 0,
+  // Bytes LSB zuerst) in einem eigenen Byte. Lokal liegen die drei Bytes unter
+  // den Kopien (off-24..off-22, Block 32 statt 24 Byte). Global liegen sie im
+  // Nullbereich hinter dem Slot (doff+8..doff+10), der ohnehin reserviert ist,
+  // das Datenlayout bleibt damit gleich. Ohne --tmr-pruefbits wird nichts davon
+  // emittiert.
+  // Speicherzugriff auf eine Kopie: lokal rbp-relativ (disp32), global rip-relativ
+  // mit Patch. reg ist das ModRM-reg-Feld (0 = rax/al, 1 = rcx, 2 = rdx).
+  fn cg_tmrMemDisp(reg: int64, isG: int64, loc: int64) {
+    if (isG != 0) {
+      self.cg_e8(0x05 | (reg << 3));
+      var pp: int64 := self.codeLen;
+      self.cg_e32(0);
+      self.cg_addPatch(pp, loc, 0, CG_PATCH_STR);
+    } else {
+      self.cg_e8(0x85 | (reg << 3));
+      self.cg_e32(loc);
+    }
+  }
+
+  fn cg_tmrLdQ(reg: int64, isG: int64, loc: int64) {
+    self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_tmrMemDisp(reg, isG, loc);   // mov reg,[m]
+  }
+
+  fn cg_tmrStQ(reg: int64, isG: int64, loc: int64) {
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_tmrMemDisp(reg, isG, loc);   // mov [m],reg
+  }
+
+  fn cg_tmrStAlB(isG: int64, loc: int64) {
+    self.cg_e8(0x88); self.cg_tmrMemDisp(0, isG, loc);                         // mov byte [m],al
+  }
+
+  fn cg_tmrCmpAlB(isG: int64, loc: int64) {
+    self.cg_e8(0x3A); self.cg_tmrMemDisp(0, isG, loc);                         // cmp al,byte [m]
+  }
+
+  // #2922: CRC-8 (Polynom 0x07, Init 0) ueber den 8-Byte-Wert, LSB zuerst. Dieselbe
+  // Rechnung wie die Routine cg_emitTmrCrcCall -- die beiden muessen uebereinstimmen.
+  fn cg_tmrCrc8Wert(v: int64): int64 {
+    var c: int64 := 0;
+    var i: int64 := 0;
+    while (i < 8) {
+      c := c ^ ((v >> (i * 8)) & 255);
+      var b: int64 := 0;
+      while (b < 8) {
+        if ((c & 128) != 0) { c := ((c << 1) ^ 7) & 255; }
+        else { c := (c << 1) & 255; }
+        b += 1;
+      }
+      i += 1;
+    }
+    return c;
+  }
+
+  // Jcc rel32 (0F op) bzw. JMP rel32 (E9): gibt die Position des rel32 zurueck.
+  fn cg_tmrJcc32(op: int64): int64 {
+    self.cg_e8(0x0F); self.cg_e8(op);
+    var pos: int64 := self.codeLen;
+    self.cg_e32(0);
+    return pos;
+  }
+
+  fn cg_tmrJmp32(): int64 {
+    self.cg_e8(0xE9);
+    var pos: int64 := self.codeLen;
+    self.cg_e32(0);
+    return pos;
+  }
+
+  fn cg_tmrPatch32(pos: int64, ziel: int64) {
+    poke32(self.code + pos, ziel - (pos + 4));
+  }
+
+  // CRC-8 ueber den 8-Byte-Wert in rax (LSB zuerst), Ergebnis in al. Die Routine
+  // liegt einmal im Codeband, hinter einem Sprung; jede Stelle ruft sie per call.
+  // Sichert rcx, rdx und rsi. Bitweise: crc ^= Byte; acht mal links schieben,
+  // bei gesetztem MSB mit 0x07 verknuepfen.
+  fn cg_emitTmrCrcCall() {
+    if (self.tmrCrcEmitted == 0) {
+      self.tmrCrcEmitted := 1;
+      var jo: int64 := self.cg_tmrJmp32();
+      self.tmrCrcAt := self.codeLen;
+      self.cg_e8(0x51); self.cg_e8(0x52); self.cg_e8(0x56);                   // push rcx, rdx, rsi
+      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC2);                   // mov rdx,rax
+      self.cg_e8(0x31); self.cg_e8(0xC0);                                     // xor eax,eax
+      self.cg_e8(0xB9); self.cg_e32(8);                                       // mov ecx,8
+      self.cg_e8(0x30); self.cg_e8(0xD0);                                     // L_byte: xor al,dl
+      self.cg_e8(0xBE); self.cg_e32(8);                                       // mov esi,8
+      self.cg_e8(0xA8); self.cg_e8(0x80);                                     // L_bit: test al,0x80
+      self.cg_e8(0x74); self.cg_e8(0x06);                                     // jz L_shift (+6)
+      self.cg_e8(0xD0); self.cg_e8(0xE0);                                     // shl al,1
+      self.cg_e8(0x34); self.cg_e8(0x07);                                     // xor al,7
+      self.cg_e8(0xEB); self.cg_e8(0x02);                                     // jmp L_nb (+2)
+      self.cg_e8(0xD0); self.cg_e8(0xE0);                                     // L_shift: shl al,1
+      self.cg_e8(0xFF); self.cg_e8(0xCE);                                     // L_nb: dec esi
+      self.cg_e8(0x75); self.cg_e8(0xF0);                                     // jnz L_bit (-16)
+      self.cg_e8(0x48); self.cg_e8(0xC1); self.cg_e8(0xEA); self.cg_e8(0x08); // shr rdx,8
+      self.cg_e8(0xFF); self.cg_e8(0xC9);                                     // dec ecx
+      self.cg_e8(0x75); self.cg_e8(0xE1);                                     // jnz L_byte (-31)
+      self.cg_e8(0x5E); self.cg_e8(0x5A); self.cg_e8(0x59);                   // pop rsi, rdx, rcx
+      self.cg_e8(0xC3);                                                       // ret
+      self.cg_tmrPatch32(jo, self.codeLen);
+    }
+    self.cg_e8(0xE8);                                                         // call rel32
+    self.cg_e32(self.tmrCrcAt - (self.codeLen + 4));
+  }
+
+  // Schreibzugriff mit Pruefbits: Wert in rax in alle drei Kopien, CRC je Kopie.
+  // rax bleibt der Wert.
+  fn cg_emitTmrWriteCrc(isG: int64, base: int64, stride: int64, crcBase: int64) {
+    var k: int64 := 0;
+    while (k < 3) { self.cg_tmrStQ(0, isG, base + k * stride); k += 1; }
+    self.cg_emitTmrCrcCall();                                                 // al = crc(rax)
+    k := 0;
+    while (k < 3) { self.cg_tmrStAlB(isG, crcBase + k); k += 1; }
+    self.cg_tmrLdQ(0, isG, base);
+  }
+
+  // #2922: Lesen mit Pruefbits. Mehrheit wie cg_emitTmrRead; liegen alle drei
+  // verschieden vor, nimmt der Voter die erste Kopie mit gueltigem CRC (heilt
+  // die anderen). Keine gueltige: Abbruch wie #2912. Danach schreibt er Wert und
+  // CRC in alle drei Kopien. Ergebnis in rax.
+  fn cg_emitTmrReadCrc(isG: int64, base: int64, stride: int64, crcBase: int64) {
+    var zdoff: int64 := self.cg_tmrZaehlerDoff();                              // #2914
+    self.cg_tmrLdQ(0, isG, base);                                              // rax = A
+    self.cg_tmrLdQ(2, isG, base + stride);                                     // rdx = B
+    self.cg_tmrLdQ(1, isG, base + 2 * stride);                                 // rcx = C
+    self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xD0);                      // cmp rax,rdx
+    var jAB: int64 := self.cg_tmrJcc32(0x84);
+    self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC8);                      // cmp rax,rcx
+    var jAC: int64 := self.cg_tmrJcc32(0x84);
+    self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xCA);                      // cmp rdx,rcx
+    var jBC: int64 := self.cg_tmrJcc32(0x84);
+    // 1/1/1: erste Kopie mit gueltigem CRC
+    var pk0: int64 := 0; var pk1: int64 := 0; var pk2: int64 := 0;
+    var k: int64 := 0;
+    while (k < 3) {
+      self.cg_tmrLdQ(0, isG, base + k * stride);
+      self.cg_emitTmrCrcCall();                                                // al = crc(Kopie k)
+      self.cg_tmrCmpAlB(isG, crcBase + k);
+      if (k == 0) { pk0 := self.cg_tmrJcc32(0x84); }
+      if (k == 1) { pk1 := self.cg_tmrJcc32(0x84); }
+      if (k == 2) { pk2 := self.cg_tmrJcc32(0x84); }
+      k += 1;
+    }
+    var msg: pchar := "lyxc: TMR ohne Mehrheit, alle drei Kopien verschieden\n"c;
+    var msgOff: int64 := self.dataLen;
+    var mi: int64 := 0;
+    while (peek8(msg + mi) != 0) { self.cg_edata(peek8(msg + mi)); mi := mi + 1; }
+    self.cg_edata(0);
+    self.cg_emitLeaRdiData(msgOff);
+    self.cg_emitPanicBody();
+    // Sprungziele der gueltigen Kopie und der Mehrheitszweige
+    var jStore: int64 := 0; var jStore2: int64 := 0; var jStore3: int64 := 0;
+    var jStoreAB: int64 := 0;
+    self.cg_tmrPatch32(pk0, self.codeLen);
+    self.cg_tmrLdQ(0, isG, base);
+    if (zdoff >= 0) { self.cg_emitTmrZaehlen(zdoff); }
+    jStore := self.cg_tmrJmp32();
+    self.cg_tmrPatch32(pk1, self.codeLen);
+    self.cg_tmrLdQ(0, isG, base + stride);
+    if (zdoff >= 0) { self.cg_emitTmrZaehlen(zdoff); }
+    jStore2 := self.cg_tmrJmp32();
+    self.cg_tmrPatch32(pk2, self.codeLen);
+    self.cg_tmrLdQ(0, isG, base + 2 * stride);
+    if (zdoff >= 0) { self.cg_emitTmrZaehlen(zdoff); }
+    jStore3 := self.cg_tmrJmp32();
+    // a_eq_b: A==B -- C gleich? sonst C heilen
+    self.cg_tmrPatch32(jAB, self.codeLen);
+    self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC8);                      // cmp rax,rcx
+    jStoreAB := self.cg_tmrJcc32(0x84);
+    if (zdoff >= 0) { self.cg_emitTmrZaehlen(zdoff); }
+    var jStore4: int64 := self.cg_tmrJmp32();
+    // A==C, B verschieden: rax=A bleibt, B heilen
+    self.cg_tmrPatch32(jAC, self.codeLen);
+    if (zdoff >= 0) { self.cg_emitTmrZaehlen(zdoff); }
+    var jStore5: int64 := self.cg_tmrJmp32();
+    // B==C, A verschieden: rax=B
+    self.cg_tmrPatch32(jBC, self.codeLen);
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xD0);                      // mov rax,rdx
+    if (zdoff >= 0) { self.cg_emitTmrZaehlen(zdoff); }
+    var jStore6: int64 := self.cg_tmrJmp32();
+    // store: Wert und CRC in alle drei Kopien
+    var st: int64 := self.codeLen;
+    self.cg_tmrPatch32(jStore, st); self.cg_tmrPatch32(jStore2, st); self.cg_tmrPatch32(jStore3, st);
+    self.cg_tmrPatch32(jStoreAB, st); self.cg_tmrPatch32(jStore4, st); self.cg_tmrPatch32(jStore5, st);
+    self.cg_tmrPatch32(jStore6, st);
+    self.cg_emitTmrWriteCrc(isG, base, stride, crcBase);
   }
 
   // Global variable table helpers
@@ -3155,6 +3634,14 @@ pub type Codegen = class {
   //                Klassenlayout bekommen (WP-BC-L2). Das entscheidet sich
   //                erst, wenn die Elternklasse vermessen ist — hier also
   //                aussen vor lassen, statt es zu raten.
+  // #2835 Stufe B: Wertsemantik gilt fuer `struct X {...}` (CGN_STRUCT_DECL) und
+  // `type X = struct {...}` (Bit 4). Das Layout (ALIGN) bleibt davon unberuehrt.
+  // Der IR-Weg (ir_lower _wertStructBytes) grenzt genauso ab.
+  fn cg_istStructFlag(ni: int64): int64 {
+    if (self.cg_nkind(ni) == CGN_STRUCT_DECL) { return 1; }
+    return (self.cg_nival(ni) >> 4) & 1;
+  }
+
   fn cg_istStructDecl(ni: int64): int64 {
     var k: int64 := self.cg_nkind(ni);
     if (k == CGN_STRUCT_DECL) { return 1; }
@@ -3305,7 +3792,7 @@ pub type Codegen = class {
           if ((self.cg_nival(cur) & 4) != 0) {
             poke8(self.globalIsRedundant + pgi, 1);
             var pz: int64 := 0;
-            while (pz < 16) { self.cg_edata(0); pz := pz + 1; }
+            while (pz < 2 * CG_TMR_STRIDE) { self.cg_edata(0); pz := pz + 1; }
             self.tmrVarCount += 1;
           }
         }
@@ -6584,6 +7071,159 @@ pub type Codegen = class {
   // Die verbliebenen defers dieses Rahmens laufen davor: die Ausnahme verlaesst
   // die Funktion, und was der Rumpf vor dem try angemeldet hat, waere sonst
   // uebersprungen (dieselbe Luecke wie #1241 am throw selbst).
+  // Ausnahmewert (und Kennung) in den Rahmen sichern / daraus zurueckholen.
+  fn cg_exnSichern(slot: int64, typSlot: int64) {
+    self.cg_emitLeaRcxData(CG_EXN_VAL);
+    self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x01);   // mov rax, [rcx]
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x44); self.cg_e8(0x24); self.cg_e8(0x48); // mov [rsp+72], rax
+    if (typSlot != 0) {
+      self.cg_emitLeaRcxData(CG_EXN_TYP);
+      self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x01);   // mov rax, [rcx]
+      self.cg_storeRax(typSlot);
+    }
+  }
+
+  fn cg_exnZurueck(slot: int64, typSlot: int64) {
+    self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x44); self.cg_e8(0x24); self.cg_e8(0x48); // mov rax, [rsp+72]
+    self.cg_emitLeaRcxData(CG_EXN_VAL);
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x01);   // mov [rcx], rax
+    if (typSlot != 0) {
+      self.cg_loadRax(typSlot);
+      self.cg_emitLeaRcxData(CG_EXN_TYP);
+      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x01);   // mov [rcx], rax
+    }
+  }
+
+  // #2835: Rumpf einer catch-Klausel -- Wert aus CG_EXN_VAL lesen, an den
+  // Klauselnamen binden, Rumpf erzeugen. Gemeinsam fuer den Bestand (eine
+  // Klausel, ohne Filter) und den Typfilter (cg_catchTyp).
+  fn cg_catchBindUndRumpf(catchNi: int64) {
+    // #1147: geworfenen Wert JE Klausel neu laden. Ein Rumpf zerstoert rax;
+    // die zweite Klausel bekaeme sonst Muell in ihre Bindung.
+    self.cg_emitLeaRcxData(CG_EXN_VAL);
+    self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x01);   // mov rax, [rcx]
+    // #1147: `catch (e: T)` bindet den geworfenen Wert. Er steht in rax
+    // (oben aus CG_EXN_VAL geladen); er bekommt einen eigenen Slot, damit
+    // der Rumpf ihn wie eine gewoehnliche lokale Variable liest. Der Slot
+    // wird VOR dem Rumpf angelegt und mit ihm wieder verworfen
+    // (cg_genBlock stellt localCount zurueck) — ein gleichnamiges aeusseres
+    // `e` bleibt also nach dem catch-Block wieder sichtbar, waehrend es im
+    // Rumpf verdeckt ist (cg_findLocal sucht von hinten).
+    var cvLen: int64 := self.cg_nslen(catchNi);
+    if (cvLen > 0) {
+      var savedCatchLocals: int64 := self.localCount;
+      var cvOff: int64 := self.cg_addLocal(self.cg_nsval(catchNi), cvLen);
+      var cvType: int64 := self.cg_nc1(catchNi);
+      if (cvType >= 0 && self.cg_nkind(cvType) == 60) {
+        self.cg_setLocalType(self.localCount - 1, self.cg_nsval(cvType), self.cg_nslen(cvType));
+      }
+      self.cg_storeRax(cvOff);
+      self.cg_genBlock(self.cg_nc0(catchNi));  // catch body
+      self.localCount := savedCatchLocals;
+    } else {
+      self.cg_genBlock(self.cg_nc0(catchNi));  // catch body
+    }
+  }
+
+  // #3167/Rueckgabe: Struct-Wert in rax in den Rueckgabeplatz des Aufrufers
+  // kopieren und die Funktion verlassen (defers, try-Abbau, Epilog). Von der
+  // Struct-Rueckgabe und vom Fehlerzweig von `e?` gemeinsam genutzt.
+  fn cg_retStructAusRax() {
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC6);    // mov rsi, rax
+    self.cg_loadRax(self.fnRetSlotOff);                      // rax = Ziel
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC7);    // mov rdi, rax
+    self.cg_pushRax();
+    var worte: int64 := (self.fnRetStructBytes + 7) / 8;
+    self.cg_movRaxImm(worte);
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC1);    // mov rcx, rax
+    self.cg_e8(0xF3); self.cg_e8(0x48); self.cg_e8(0xA5);    // rep movsq
+    self.cg_popRax();                                         // rax = Ziel
+    if (self.deferCount > 0) { self.cg_pushRax(); self.cg_emitDefers(); self.cg_popRax(); }
+    if (self.tryDepth > 0) { self.cg_pushRax(); self.cg_emitTryUnwindDownTo(0); self.cg_popRax(); }
+    self.cg_emitEpilogue();
+  }
+
+  // #3167: rel32-Sprung, dessen Ziel an der aktuellen Codeposition liegt.
+  fn cg_patchRel32Hier(pos: int64) {
+    // Dieselbe Rechnung wie cg_patchRel32Wert (#2866) -- nicht noch einmal roh pokern,
+    // kurzsprung_test zaehlt rohes Pokern in den Codepuffer als Umgehung des Waechters.
+    cg_patchRel32Wert(self.code, pos, self.codeLen - (pos + 4));
+  }
+
+  // #2835 Stufe B: Nutzlast eines Struct-Wurfs in den Bump-Bereich kopieren.
+  // rax = Quelladresse, danach rax = Zieladresse. Die Quelle wandert durch den
+  // Stapel, weil der Bump-Pfad rsi/rdi/rdx ueberschreiben kann.
+  fn cg_emitWurfKopie(bytes: int64) {
+    var worte: int64 := (bytes + 7) / 8;
+    self.cg_pushRax();                              // Quelle sichern
+    self.cg_movRaxImm(bytes);
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC6);   // mov rsi, rax
+    self.cg_emitBumpAllocRsi();                     // rax = Ziel
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC2);   // mov rdx, rax (Ziel merken)
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC7);   // mov rdi, rax
+    self.cg_e8(0x5E);                               // pop rsi (Quelle)
+    self.cg_movRaxImm(worte);
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC1);   // mov rcx, rax
+    self.cg_e8(0xF3); self.cg_e8(0x48); self.cg_e8(0xA5);   // rep movsq
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xD0);   // mov rax, rdx
+  }
+
+  // #2835: mehrere catch-Klauseln oder eine typisierte Klausel. Die Kennung des
+  // Wurfs (CG_EXN_TYP) waehlt: die erste passende Klausel laeuft; die Klausel
+  // ohne Typ faengt alles und steht zuletzt (sema prueft das). Passt keine,
+  // laeuft das finally und der Wurf geht weiter (wie #1242 ohne catch). Der
+  // Erfolgsweg aller Klauseln endet am finally-Zweig darunter.
+  fn cg_catchTyp(ni: int64, myTryLevel: int64, finallyNi: int64, exnSaveSlot: int64, exnTypSaveSlot: int64) {
+    var cnt: int64 := 0;
+    var ck: int64 := self.cg_nc1(ni);
+    while (ck >= 0) { cnt += 1; ck := self.cg_nnext(ck); }
+    var spr: int64 := alloc(cnt * 8 + 8);   // Fundstellen der Spruenge zum Ende
+    var nSpr: int64 := 0;
+    var fangAlle: int64 := 0;
+    var catchNi: int64 := self.cg_nc1(ni);
+    while (catchNi >= 0) {
+      var jnePatch: int64 := -1;
+      if (self.cg_nc1(catchNi) >= 0) {
+        // cmp rdx, imm32 mit der Kennung der Klausel; ungleich -> naechste
+        self.cg_emitLeaRcxData(CG_EXN_TYP);
+        self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x11);   // mov rdx, [rcx]
+        self.cg_e8(0x48); self.cg_e8(0x81); self.cg_e8(0xFA);   // cmp rdx, imm32
+        self.cg_e32(self.cg_nival(catchNi));
+        self.cg_e8(0x0F); self.cg_e8(0x85);                      // jne .naechste
+        jnePatch := self.codeLen;
+        self.cg_e32(0);
+      } else {
+        fangAlle := 1;
+      }
+      self.cg_catchBindUndRumpf(catchNi);
+      self.cg_e8(0xE9);                                          // jmp .ende
+      poke64(spr + nSpr * 8, self.codeLen);
+      nSpr += 1;
+      self.cg_e32(0);
+      if (jnePatch >= 0) { poke32(self.code + jnePatch, self.codeLen - jnePatch - 4); }
+      if (fangAlle != 0) { catchNi := -1; } else { catchNi := self.cg_nnext(catchNi); }
+    }
+    if (fangAlle == 0) {
+      // Keine Klausel passt: finally, dann weiter werfen
+      self.tryDepth := myTryLevel;
+      if (finallyNi >= 0) { self.cg_genBlock(finallyNi); }
+      if (exnSaveSlot != 0) { self.cg_exnZurueck(exnSaveSlot, exnTypSaveSlot); }
+      self.cg_emitRethrow();
+    }
+    // .ende: Erfolgsweg aller Klauseln, danach das finally
+    var k: int64 := 0;
+    while (k < nSpr) {
+      var sp: int64 := peek64(spr + k * 8);
+      poke32(self.code + sp, self.codeLen - sp - 4);
+      k += 1;
+    }
+    if (finallyNi >= 0) {
+      self.tryDepth := myTryLevel;                 // #1148, wie oben
+      self.cg_genBlock(finallyNi);
+      self.tryDepth := myTryLevel + 1;
+    }
+  }
+
   fn cg_emitRethrow() {
     if (self.deferCount > 0) { self.cg_emitDefersDownTo(0); }
     self.cg_emitLeaRcxData(CG_EXN_PTR);
@@ -11050,6 +11690,33 @@ pub type Codegen = class {
       EPrintStrLn("lyxc: interner Fehler (#2114): Registerzuteilung einer Funktion noch aktiv"c);
       exit(70);
     }
+    // #2924: @redundant(register) belegt r12..r14 fuer die ganze Funktion. Die Zuteilung
+    // der Locals entfaellt dort; die Sicherung im Prolog/Epilog laeuft ueber rlTab
+    // (drei Eintraege ohne Bindung, Knoten -1 trifft kein echtes Local).
+    self.rgDeclCount := 0;
+    var rgSc: int64 := self.cg_regScan(self.cg_nc2(fni));
+    if ((rgSc & 2) != 0 && (rgSc & 1) != 0) {
+      EPrintStrLn("error: @redundant(register) und asm-Block in derselben Funktion -- asm schaltet r12..r14 ab"c);
+      exit(1);
+    }
+    if ((rgSc & 1) != 0) {
+      if (self.debugMode != 0 || self.debugInfoEnabled != 0 || self.cg_nestIdx(fni) >= 0 || self.closureEnvPtrOff != 0) {
+        EPrintStrLn("error: @redundant(register) braucht eine einfache Funktion (ohne --debug, Verschachtelung, Abschluss)"c);
+        exit(1);
+      }
+      self.rlTab := alloc(3 * 48);
+      self.rlKnoten := alloc(3 * 8);
+      var rgI: int64 := 0;
+      while (rgI < 3) {
+        var rgB: int64 := self.rlTab + rgI * 48;
+        poke64(rgB, 0); poke64(rgB + 8, 0); poke64(rgB + 16, 0); poke64(rgB + 24, 0);
+        poke64(rgB + 32, alloc(8 * 8)); poke64(rgB + 40, 8);
+        poke64(self.rlKnoten + rgI * 8, 0 - 1);
+        rgI += 1;
+      }
+      self.rlAnz := 3;
+      return;
+    }
     if (self.debugMode != 0 || self.debugInfoEnabled != 0) { return; }
     if (self.cg_nestIdx(fni) >= 0) { return; }
     if (self.closureEnvPtrOff != 0) { return; }
@@ -13431,7 +14098,7 @@ pub type Codegen = class {
     // #1095: als struct deklariert? Ein struct MIT Methoden landet hier im
     // Klassen-Layout und ist sonst nicht mehr als struct erkennbar.
     poke64(base + CG_CLASS_OFF_ALIGN, 0);   // #1516: Klassen werden nicht aufgerundet
-    poke64(base + CG_CLASS_OFF_ISSTRUCT, (self.cg_nival(ni) >> 4) & 1);
+    poke64(base + CG_CLASS_OFF_ISSTRUCT, self.cg_istStructFlag(ni));
     poke64(base + CG_CLASS_OFF_METHLIST, declList);   // #1120
     poke64(base + CG_CLASS_OFF_METHCNT,  declCnt);
     poke64(base + CG_CLASS_OFF_FLDIDX, 0);   // #2316: noch kein Feldindex
@@ -13662,7 +14329,7 @@ pub type Codegen = class {
     // Ohne den Eintrag waere `b is A` bei methodenlosen Klassen falsch: sie
     // bekommen struct-Layout, und die Kette waere abgeschnitten.
     poke64(base + CG_CLASS_OFF_PARENTIDX, pIdx);
-    poke64(base + CG_CLASS_OFF_ISSTRUCT, (self.cg_nival(ni) >> 4) & 1);
+    poke64(base + CG_CLASS_OFF_ISSTRUCT, self.cg_istStructFlag(ni));
     poke64(base + CG_CLASS_OFF_ALIGN, natAlign);   // #1516; 0 = nicht aufrunden
     // #1120: auch hier — ein struct kann Methoden tragen und beerbt werden.
     var sDeclCnt: int64 := 0;
@@ -16077,6 +16744,8 @@ pub type Codegen = class {
       paramIdx += 1;
       param := self.cg_nnext(param);
     }
+    self.cg_emitTmrSweepEintritt();   // #2923
+    self.cg_emitTmrSweepEintritt();   // #2923
     // L-4: stack params at [rbp+16], [rbp+24], ... (method explicit params 5+ on stack)
     var mspOff: int64 := 16;
     while (param != -1) {
@@ -16324,6 +16993,26 @@ pub type Codegen = class {
       self.cg_genExpr(self.cg_nc1(ni));          // rax = fallback (only if lhs was null)
       cg_patchRel8(self.code, pSkip, self.codeLen);
 
+    // #3167: `e?` -- e liefert einen Zeiger auf das ResultInt64. Ist success 0,
+    // kehrt die Funktion mit genau diesem Ergebnis zurueck; sonst liefert der
+    // Ausdruck das value-Feld.
+    } else if (k == CGN_TRY_PROP) {
+      var tpCi: int64 := self.cg_findClass("ResultInt64"c, 11);
+      var tpSucc: int64 := self.cg_getFieldOffset(tpCi, "success"c, 7);
+      var tpVal: int64 := self.cg_getFieldOffset(tpCi, "value"c, 5);
+      self.cg_genExpr(self.cg_nc0(ni));                         // rax = Result
+      self.cg_pushRax();
+      self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x88); self.cg_e32(tpSucc);   // mov rcx, [rax+success]
+      self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC9);     // test rcx, rcx
+      self.cg_e8(0x0F); self.cg_e8(0x85);                       // jnz ok (rel32)
+      var tpOk: int64 := self.codeLen;
+      self.cg_e32(0);
+      self.cg_popRax();                                          // Fehler: Result weiterreichen
+      self.cg_retStructAusRax();
+      self.cg_patchRel32Hier(tpOk);
+      self.cg_popRax();                                          // ok: rax = Result
+      self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x80); self.cg_e32(tpVal);   // mov rax, [rax+value]
+
     // WP-BC-14: safe cast x as? T — pass-through in bootstrap (nullable = same repr)
     } else if (k == CGN_SAFE_CAST) {
       self.cg_genExpr(self.cg_nc0(ni));
@@ -16393,7 +17082,9 @@ pub type Codegen = class {
         // Layout: A=off-16 (lowest addr/@x), B=off-8, C=off
         var ridx: int64 := self.cg_findLocalIdx(name, nlen);
         if (ridx >= 0 && self.cg_isLocalRedundant(ridx) != 0) {
-          self.cg_emitTmrRead(off - 16, off - 8, off);
+          if (self.cg_isLocalRegRedundant(ridx) != 0) { self.cg_emitTmrRegRead(); }   // #2924
+          else if (self.tmrPruefbits != 0) { self.cg_emitTmrReadCrc(0, off - 16, 8, off - 24); }   // #2922
+          else { self.cg_emitTmrRead(off - 16, off - 8, off); }
           self.tmrReadVoted += 1;   // #1141
         } else {
           self.cg_loadRax(off);
@@ -16784,6 +17475,10 @@ pub type Codegen = class {
             // WP-B1: @redundant vars → return address of slot A (off-16, lowest addr)
             var addrOff0: int64 := ioff0;
             var iridx0: int64 := self.cg_findLocalIdx(iname0, ilen0);
+            if (iridx0 >= 0 && self.cg_isLocalRegRedundant(iridx0) != 0) {
+              EPrintStrLn("error: @x auf @redundant(register) -- die Kopien liegen in Registern, es gibt keine Adresse"c);
+              exit(1);
+            }
             if (iridx0 >= 0 && self.cg_isLocalRedundant(iridx0) != 0) {
               addrOff0 := ioff0 - 16;
               self.cg_tmrBypassAt(iname0, ilen0);   // #1141
@@ -20957,6 +21652,149 @@ pub type Codegen = class {
         cg_patchRel8Wert(self.code, pcJz, self.codeLen - pcBody);
       }
 
+    } else if (self.cg_seq(fname, fnlen, "crc32c", 6)) {
+      // #2866: CRC-32C (Castagnoli, Polynom 0x1EDC6F41, reflektiert 0x82F63B78)
+      // ueber rdi = Adresse, rsi = Laenge; Ergebnis rax. Init 0xFFFFFFFF,
+      // Endkomplement -- derselbe Vertrag wie crc32c in der Vergabe.
+      // Mit sse4 der Befehl CRC32 je Byte; ohne Zusage dieselbe Rechnung als
+      // ausgerollte Bitschleife. Beide Wege muessen bitgleich sein, sonst
+      // haengt der Wert an der CPU. Byteweise statt 8-Byte-Woerter: korrekt,
+      // Durchsatz ist eine Folge-Messung (shortcut: Byte-Schleife, 8-Byte-
+      // Woerter bei gemessenem Bedarf).
+      self.cg_e8(0xB8); self.cg_e32(0xFFFFFFFF);                              // mov eax, 0xFFFFFFFF
+      self.cg_e8(0x31); self.cg_e8(0xD2);                                     // xor edx, edx
+      var c2Loop: int64 := self.codeLen;
+      self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xF2);                   // cmp rdx, rsi
+      self.cg_e8(0x0F); self.cg_e8(0x8D);                                     // jge done (rel32)
+      var c2Jge: int64 := self.codeLen; self.cg_e32(0);
+      var c2Body: int64 := self.codeLen;
+      self.cg_e8(0x0F); self.cg_e8(0xB6); self.cg_e8(0x0C); self.cg_e8(0x17); // movzx ecx, byte [rdi+rdx]
+      if (self.cg_cpuHat(1) != 0) {
+        self.cg_e8(0xF2); self.cg_e8(0x0F); self.cg_e8(0x38); self.cg_e8(0xF0); self.cg_e8(0xC1);  // crc32 eax, cl
+      } else {
+        self.cg_e8(0x31); self.cg_e8(0xC8);                                   // xor eax, ecx
+        var c2Bit: int64 := 0;
+        while (c2Bit < 8) {
+          self.cg_e8(0x89); self.cg_e8(0xC1);                                 // mov ecx, eax
+          self.cg_e8(0x83); self.cg_e8(0xE1); self.cg_e8(0x01);               // and ecx, 1
+          self.cg_e8(0xF7); self.cg_e8(0xD9);                                 // neg ecx
+          self.cg_e8(0x81); self.cg_e8(0xE1); self.cg_e32(0x82F63B78);        // and ecx, 0x82F63B78
+          self.cg_e8(0xD1); self.cg_e8(0xE8);                                 // shr eax, 1
+          self.cg_e8(0x31); self.cg_e8(0xC8);                                 // xor eax, ecx
+          c2Bit := c2Bit + 1;
+        }
+      }
+      self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC2); self.cg_e8(0x01); // add rdx, 1
+      self.cg_e8(0xE9);                                                       // jmp loop (rel32)
+      self.cg_e32(c2Loop - (self.codeLen + 4));
+      cg_patchRel32Wert(self.code, c2Jge, self.codeLen - c2Body);
+      self.cg_e8(0x35); self.cg_e32(0xFFFFFFFF);                              // xor eax, 0xFFFFFFFF
+
+    } else if (self.cg_seq(fname, fnlen, "mxcsr_get", 9)) {
+      // #2867: MXCSR nach eax. Ueber den Stack, weil der Befehl nur Speicher
+      // kennt; der Platz wird vor der Rueckkehr wieder freigegeben.
+      self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xEC); self.cg_e8(0x08);   // sub rsp, 8
+      self.cg_e8(0x0F); self.cg_e8(0xAE); self.cg_e8(0x1C); self.cg_e8(0x24);   // stmxcsr [rsp]
+      self.cg_e8(0x8B); self.cg_e8(0x04); self.cg_e8(0x24);                    // mov eax, [rsp]
+      self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC4); self.cg_e8(0x08);   // add rsp, 8
+
+    } else if (self.cg_seq(fname, fnlen, "mxcsr_set", 9)) {
+      // #2867: rdi (32 Bit) nach MXCSR. Kein Rueckgabewert: eax wird 0.
+      self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xEC); self.cg_e8(0x08);   // sub rsp, 8
+      self.cg_e8(0x89); self.cg_e8(0x3C); self.cg_e8(0x24);                    // mov [rsp], edi
+      self.cg_e8(0x0F); self.cg_e8(0xAE); self.cg_e8(0x14); self.cg_e8(0x24);   // ldmxcsr [rsp]
+      self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC4); self.cg_e8(0x08);   // add rsp, 8
+      self.cg_e8(0x31); self.cg_e8(0xC0);                                       // xor eax, eax
+
+    } else if (self.cg_seq(fname, fnlen, "andn", 4)) {
+      // #2863: andn(a, b) = ~a & b. Hardware: BMI1 (VEX). Rueckfall: mov/not/and.
+      if (self.cg_bmiHat(16) != 0) {
+        self.cg_e8(0xC4); self.cg_e8(0xE2); self.cg_e8(0xC0); self.cg_e8(0xF2); self.cg_e8(0xC6);  // andn rax, rdi, rsi (VEX): rax = ~rdi & rsi
+      } else {
+        self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xF8);  // mov rax, rdi
+        self.cg_e8(0x48); self.cg_e8(0xF7); self.cg_e8(0xD0);  // not rax
+        self.cg_e8(0x48); self.cg_e8(0x21); self.cg_e8(0xF0);  // and rax, rsi
+      }
+
+    } else if (self.cg_seq(fname, fnlen, "blsr", 4)) {
+      // #2863: blsr(x) = x & (x-1); blsr(0) == 0. Rueckfall ist derselbe Ausdruck.
+      if (self.cg_bmiHat(16) != 0) {
+        self.cg_e8(0xC4); self.cg_e8(0xE2); self.cg_e8(0xF8); self.cg_e8(0xF3); self.cg_e8(0xCF);  // blsr rax, rdi (VEX /1)
+      } else {
+        self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xF8);  // mov rax, rdi
+        self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xE8); self.cg_e8(0x01);  // sub rax, 1
+        self.cg_e8(0x48); self.cg_e8(0x21); self.cg_e8(0xF8);  // and rax, rdi
+      }
+
+    } else if (self.cg_seq(fname, fnlen, "blsi", 4)) {
+      // #2863: blsi(x) = x & -x; blsi(0) == 0.
+      if (self.cg_bmiHat(16) != 0) {
+        self.cg_e8(0xC4); self.cg_e8(0xE2); self.cg_e8(0xF8); self.cg_e8(0xF3); self.cg_e8(0xDF);  // blsi rax, rdi (VEX /3)
+      } else {
+        self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xF8);  // mov rax, rdi
+        self.cg_e8(0x48); self.cg_e8(0xF7); self.cg_e8(0xD8);  // neg rax
+        self.cg_e8(0x48); self.cg_e8(0x21); self.cg_e8(0xF8);  // and rax, rdi
+      }
+
+    } else if (self.cg_seq(fname, fnlen, "blsmsk", 6)) {
+      // #2863: blsmsk(x) = x ^ (x-1); blsmsk(0) == -1 (alle Bits), wie der Befehl.
+      if (self.cg_bmiHat(16) != 0) {
+        self.cg_e8(0xC4); self.cg_e8(0xE2); self.cg_e8(0xF8); self.cg_e8(0xF3); self.cg_e8(0xD7);  // blsmsk rax, rdi (VEX /2)
+      } else {
+        self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xF8);  // mov rax, rdi
+        self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xE8); self.cg_e8(0x01);  // sub rax, 1
+        self.cg_e8(0x48); self.cg_e8(0x31); self.cg_e8(0xF8);  // xor rax, rdi
+      }
+
+    } else if (self.cg_seq(fname, fnlen, "pext", 4)) {
+      // #2863: pext(x, maske): gesetzte Maskenbits werden zusammengeschoben. Rueckfall: Bitschleife.
+      if (self.cg_bmiHat(32) != 0) {
+        self.cg_e8(0xC4); self.cg_e8(0xE2); self.cg_e8(0xC2); self.cg_e8(0xF5); self.cg_e8(0xC6);  // pext rax, rdi, rsi (VEX): Quelle vvvv, Maske rm
+      } else {
+        self.cg_e8(0x31); self.cg_e8(0xC0);  // xor eax, eax
+        self.cg_e8(0x31); self.cg_e8(0xD2);  // xor edx, edx   (k: Bitposition im Ergebnis)
+                var pxLoop: int64 := self.codeLen;
+        self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xF6);  // test rsi, rsi
+                self.cg_e8(0x74); var pxDone: int64 := self.codeLen; self.cg_e8(0);
+        self.cg_e8(0xF7); self.cg_e8(0xC6); self.cg_e8(0x01); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);  // test esi, 1 (Maskenbit i)
+                self.cg_e8(0x74); var pxAm: int64 := self.codeLen; self.cg_e8(0);
+        self.cg_e8(0xF7); self.cg_e8(0xC7); self.cg_e8(0x01); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);  // test edi, 1 (Quellbit)
+                self.cg_e8(0x74); var pxAs: int64 := self.codeLen; self.cg_e8(0);
+        self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xAB); self.cg_e8(0xD0);  // bts rax, rdx
+                cg_patchRel8Wert(self.code, pxAs, self.codeLen - (pxAs + 1));
+        self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC2); self.cg_e8(0x01);  // add rdx, 1
+                cg_patchRel8Wert(self.code, pxAm, self.codeLen - (pxAm + 1));
+        self.cg_e8(0x48); self.cg_e8(0xD1); self.cg_e8(0xEF);  // shr rdi, 1
+        self.cg_e8(0x48); self.cg_e8(0xD1); self.cg_e8(0xEE);  // shr rsi, 1
+                self.cg_e8(0xEB); var pxBack: int64 := self.codeLen; self.cg_e8(pxLoop - (pxBack + 1));
+                cg_patchRel8Wert(self.code, pxDone, self.codeLen - (pxDone + 1));
+      }
+
+    } else if (self.cg_seq(fname, fnlen, "pdep", 4)) {
+      // #2863: pdep(x, maske): die niedrigen Bits von x werden an die Maskenpositionen verteilt. Rueckfall: Bitschleife.
+      if (self.cg_bmiHat(32) != 0) {
+        self.cg_e8(0xC4); self.cg_e8(0xE2); self.cg_e8(0xC3); self.cg_e8(0xF5); self.cg_e8(0xC6);  // pdep rax, rdi, rsi (VEX): Quelle vvvv, Maske rm
+      } else {
+        self.cg_e8(0x31); self.cg_e8(0xC0);  // xor eax, eax
+        self.cg_e8(0x31); self.cg_e8(0xD2);  // xor edx, edx   (k: naechstes Quellbit)
+        self.cg_e8(0x31); self.cg_e8(0xC9);  // xor ecx, ecx   (i: Ergebnisposition)
+                var pdLoop: int64 := self.codeLen;
+        self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xF6);  // test rsi, rsi
+                self.cg_e8(0x74); var pdDone: int64 := self.codeLen; self.cg_e8(0);
+        self.cg_e8(0xF7); self.cg_e8(0xC6); self.cg_e8(0x01); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);  // test esi, 1
+                self.cg_e8(0x74); var pdAm: int64 := self.codeLen; self.cg_e8(0);
+        self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xA3); self.cg_e8(0xD7);  // bt rdi, rdx   (CF = Quellbit k)
+                self.cg_e8(0x73); var pdAs: int64 := self.codeLen; self.cg_e8(0);   // jnc
+        self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xAB); self.cg_e8(0xC8);  // bts rax, rcx
+                cg_patchRel8Wert(self.code, pdAs, self.codeLen - (pdAs + 1));
+        self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC2); self.cg_e8(0x01);  // add rdx, 1
+                cg_patchRel8Wert(self.code, pdAm, self.codeLen - (pdAm + 1));
+        self.cg_e8(0x48); self.cg_e8(0xD1); self.cg_e8(0xEE);  // shr rsi, 1
+        self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC1); self.cg_e8(0x01);  // add rcx, 1
+                self.cg_e8(0xEB); var pdBack: int64 := self.codeLen; self.cg_e8(pdLoop - (pdBack + 1));
+                cg_patchRel8Wert(self.code, pdDone, self.codeLen - (pdDone + 1));
+      }
+
     } else if (self.cg_seq(fname, fnlen, "clz", 3)) {
       // #2190: fuehrende Nullen. clz(0) == 64, wie LZCNT es festlegt — der
       // Software-Zweig muss denselben Wert liefern, sonst haengt das Ergebnis
@@ -21397,11 +22235,98 @@ pub type Codegen = class {
       self.cg_e8(0x0F); self.cg_e8(0x92); self.cg_e8(0xC0);                     // setc al
       self.cg_e8(0x0F); self.cg_e8(0xB6); self.cg_e8(0xC0);                     // movzx eax, al
 
+    } else if (self.cg_seq(fname, fnlen, "mp_add", 6)) {
+      // #2862: mp_add(dst, a, b, n) -> Uebertrag 0/1. Die ADC-Schleife vom
+      // Befehlssatz (nicht ADX): je Wort ADC mit dem Uebertrag aus dem
+      // vorigen Schritt, INC/DEC lassen CF unberuehrt. Argumente rdi, rsi,
+      // rdx, rcx. Der Schnitt ist derselbe wie auf arm64 (#2874).
+      // Kodierung mit as --64 gegengerechnet, nicht getippt.
+      self.cg_e8(0x31); self.cg_e8(0xC0);   // xor    eax,eax
+      self.cg_e8(0x45); self.cg_e8(0x31); self.cg_e8(0xC0);   // xor    r8d,r8d
+      self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC9);   // test   rcx,rcx
+      self.cg_e8(0x74); self.cg_e8(0x14);   // je     1e <mp_add+0x1e>
+      self.cg_e8(0x4E); self.cg_e8(0x8B); self.cg_e8(0x0C); self.cg_e8(0xC6);   // mov    r9,QWORD PTR [rsi+r8*8]
+      self.cg_e8(0x4E); self.cg_e8(0x13); self.cg_e8(0x0C); self.cg_e8(0xC2);   // adc    r9,QWORD PTR [rdx+r8*8]
+      self.cg_e8(0x4E); self.cg_e8(0x89); self.cg_e8(0x0C); self.cg_e8(0xC7);   // mov    QWORD PTR [rdi+r8*8],r9
+      self.cg_e8(0x49); self.cg_e8(0xFF); self.cg_e8(0xC0);   // inc    r8
+      self.cg_e8(0x48); self.cg_e8(0xFF); self.cg_e8(0xC9);   // dec    rcx
+      self.cg_e8(0x75); self.cg_e8(0xEC);   // jne    a <mp_add+0xa>
+      self.cg_e8(0x0F); self.cg_e8(0x92); self.cg_e8(0xC0);   // setb   al
+      self.cg_e8(0x0F); self.cg_e8(0xB6); self.cg_e8(0xC0);   // movzx  eax,al
+    } else if (self.cg_seq(fname, fnlen, "mp_sub", 6)) {
+      // #2862: mp_sub(dst, a, b, n) -> Unterlauf 0/1. SBB statt ADC.
+      self.cg_e8(0x31); self.cg_e8(0xC0);   // xor    eax,eax
+      self.cg_e8(0x45); self.cg_e8(0x31); self.cg_e8(0xC0);   // xor    r8d,r8d
+      self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC9);   // test   rcx,rcx
+      self.cg_e8(0x74); self.cg_e8(0x14);   // je     43 <mp_sub+0x1e>
+      self.cg_e8(0x4E); self.cg_e8(0x8B); self.cg_e8(0x0C); self.cg_e8(0xC6);   // mov    r9,QWORD PTR [rsi+r8*8]
+      self.cg_e8(0x4E); self.cg_e8(0x1B); self.cg_e8(0x0C); self.cg_e8(0xC2);   // sbb    r9,QWORD PTR [rdx+r8*8]
+      self.cg_e8(0x4E); self.cg_e8(0x89); self.cg_e8(0x0C); self.cg_e8(0xC7);   // mov    QWORD PTR [rdi+r8*8],r9
+      self.cg_e8(0x49); self.cg_e8(0xFF); self.cg_e8(0xC0);   // inc    r8
+      self.cg_e8(0x48); self.cg_e8(0xFF); self.cg_e8(0xC9);   // dec    rcx
+      self.cg_e8(0x75); self.cg_e8(0xEC);   // jne    2f <mp_sub+0xa>
+      self.cg_e8(0x0F); self.cg_e8(0x92); self.cg_e8(0xC0);   // setb   al
+      self.cg_e8(0x0F); self.cg_e8(0xB6); self.cg_e8(0xC0);   // movzx  eax,al
+    } else if (self.cg_seq(fname, fnlen, "mp_mul_add", 10) && (self.cg_bmiHat(64) == 0 || self.cg_bmiHat(32) == 0)) {
+      // #2862: mp_mul_add(dst, a, n, w) -> Uebertrag. Schulmultiplikation
+      // ueber MUL (rdx:rax). Rueckfall, solange nicht BEIDE Zusagen stehen:
+      // der ADX-Weg braucht MULX (BMI2) und ADCX/ADOX (ADX), +adx allein
+      // ergibt also den Basisweg.
+      // Die Summe dst[i] + a[i]*w + carry passt in 128 Bit (hoechstens
+      // 2^128 - 1), darum genuegen zwei ADC-Nulladdierungen.
+      self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xD0);   // mov    r8,rdx
+      self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xCB);   // mov    r11,rcx
+      self.cg_e8(0x45); self.cg_e8(0x31); self.cg_e8(0xD2);   // xor    r10d,r10d
+      self.cg_e8(0x45); self.cg_e8(0x31); self.cg_e8(0xC9);   // xor    r9d,r9d
+      self.cg_e8(0x4D); self.cg_e8(0x85); self.cg_e8(0xC0);   // test   r8,r8
+      self.cg_e8(0x74); self.cg_e8(0x25);   // je     80 <mp_mul_add+0x36>
+      self.cg_e8(0x4A); self.cg_e8(0x8B); self.cg_e8(0x04); self.cg_e8(0xCE);   // mov    rax,QWORD PTR [rsi+r9*8]
+      self.cg_e8(0x49); self.cg_e8(0xF7); self.cg_e8(0xE3);   // mul    r11
+      self.cg_e8(0x4C); self.cg_e8(0x01); self.cg_e8(0xD0);   // add    rax,r10
+      self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xD2); self.cg_e8(0x00);   // adc    rdx,0x0
+      self.cg_e8(0x4A); self.cg_e8(0x03); self.cg_e8(0x04); self.cg_e8(0xCF);   // add    rax,QWORD PTR [rdi+r9*8]
+      self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xD2); self.cg_e8(0x00);   // adc    rdx,0x0
+      self.cg_e8(0x4A); self.cg_e8(0x89); self.cg_e8(0x04); self.cg_e8(0xCF);   // mov    QWORD PTR [rdi+r9*8],rax
+      self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xD2);   // mov    r10,rdx
+      self.cg_e8(0x49); self.cg_e8(0xFF); self.cg_e8(0xC1);   // inc    r9
+      self.cg_e8(0x49); self.cg_e8(0xFF); self.cg_e8(0xC8);   // dec    r8
+      self.cg_e8(0x75); self.cg_e8(0xDB);   // jne    5b <mp_mul_add+0x11>
+      self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0xD0);   // mov    rax,r10
+    } else if (self.cg_seq(fname, fnlen, "mp_mul_add", 10)) {
+      // #2862: mp_mul_add mit ADX (Zusage +adx). MULX erzeugt das Produkt OHNE
+      // Flags, ADCX fuehrt die Uebertragskette in CF, ADOX die zweite in OF.
+      // Gate: +adx UND +bmi2 (MULX ist BMI2). Beide Ketten sind je Schritt durch XOR geloescht. Die Summe bleibt
+      // im 128-Bit-Rahmen, darum passt hi + CF + OF in ein Wort.
+      self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xD0);   // mov    r8,rdx
+      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xCA);   // mov    rdx,rcx
+      self.cg_e8(0x45); self.cg_e8(0x31); self.cg_e8(0xD2);   // xor    r10d,r10d
+      self.cg_e8(0x45); self.cg_e8(0x31); self.cg_e8(0xDB);   // xor    r11d,r11d
+      self.cg_e8(0x45); self.cg_e8(0x31); self.cg_e8(0xC9);   // xor    r9d,r9d
+      self.cg_e8(0x4D); self.cg_e8(0x85); self.cg_e8(0xC0);   // test   r8,r8
+      self.cg_e8(0x74); self.cg_e8(0x30);   // je     c8 <mp_mul_add_adx+0x44>
+      self.cg_e8(0x31); self.cg_e8(0xC0);   // xor    eax,eax
+      self.cg_e8(0xC4); self.cg_e8(0xA2); self.cg_e8(0xFB); self.cg_e8(0xF6); self.cg_e8(0x0C); self.cg_e8(0xCE);   // mulx   rcx,rax,QWORD PTR [rsi+r9*8]
+      self.cg_e8(0x66); self.cg_e8(0x49); self.cg_e8(0x0F); self.cg_e8(0x38); self.cg_e8(0xF6); self.cg_e8(0xC2);   // adcx   rax,r10
+      self.cg_e8(0xF3); self.cg_e8(0x4A); self.cg_e8(0x0F); self.cg_e8(0x38); self.cg_e8(0xF6); self.cg_e8(0x04); self.cg_e8(0xCF);   // adox   rax,QWORD PTR [rdi+r9*8]
+      self.cg_e8(0x4A); self.cg_e8(0x89); self.cg_e8(0x04); self.cg_e8(0xCF);   // mov    QWORD PTR [rdi+r9*8],rax
+      self.cg_e8(0x66); self.cg_e8(0x49); self.cg_e8(0x0F); self.cg_e8(0x38); self.cg_e8(0xF6); self.cg_e8(0xCB);   // adcx   rcx,r11
+      self.cg_e8(0xF3); self.cg_e8(0x49); self.cg_e8(0x0F); self.cg_e8(0x38); self.cg_e8(0xF6); self.cg_e8(0xCB);   // adox   rcx,r11
+      self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xCA);   // mov    r10,rcx
+      self.cg_e8(0x49); self.cg_e8(0xFF); self.cg_e8(0xC1);   // inc    r9
+      self.cg_e8(0x49); self.cg_e8(0xFF); self.cg_e8(0xC8);   // dec    r8
+      self.cg_e8(0x75); self.cg_e8(0xD0);   // jne    98 <mp_mul_add_adx+0x14>
+      self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0xD0);   // mov    rax,r10
     } else if (self.cg_seq(fname, fnlen, "crc32b", 6) || self.cg_seq(fname, fnlen, "crc32x", 6)
             || self.cg_seq(fname, fnlen, "crc32cb", 7) || self.cg_seq(fname, fnlen, "crc32cx", 7)
-            || self.cg_seq(fname, fnlen, "mp_add", 6) || self.cg_seq(fname, fnlen, "mp_sub", 6)
-            || self.cg_seq(fname, fnlen, "mp_mul_add", 10)) {
+            || self.cg_seq(fname, fnlen, "fpcr_get", 8) || self.cg_seq(fname, fnlen, "fpcr_set", 8)
+            || self.cg_seq(fname, fnlen, "fpsr_get", 8) || self.cg_seq(fname, fnlen, "fpsr_set", 8)
+            || self.cg_seq(fname, fnlen, "dot_s8", 6) || self.cg_seq(fname, fnlen, "dot_u8", 6)
+            || self.cg_seq(fname, fnlen, "dot_us8", 7)) {
       // #2872/#2874: Diese sieben Namen haben auf x86-64 KEINE Umsetzung.
+      // #2876: fpcr_*/fpsr_* ebenso. Auf x86-64 gibt es kein FPCR-Gegenstueck
+      //   zu einem Befehl, der hier sinnvoll waere: die Unit std.cpu.fp_arm
+      //   muss trotzdem uebersetzbar bleiben (std_import_test), der Aufruf
+      //   bricht laut ab.
       //
       //   crc32b/crc32x    IEEE 802.3 -- der SSE4.2-Befehl CRC32 rechnet nur
       //                    Castagnoli, diese Variante bleibt hier Software
@@ -21422,7 +22347,7 @@ pub type Codegen = class {
       // riscv/arm-cm/xtensa.
       if (self.nurArm64MsgOff < 0) {
         self.nurArm64MsgOff := self.dataLen;
-        var naT: pchar := "lyxc: dieses Builtin gibt es nur auf AArch64 (x86: #2862/#2866)\n"c;
+        var naT: pchar := "lyxc: dieses Builtin gibt es nur auf AArch64 (x86: #2862/#2866/#2876/#2878)\n"c;
         var naI: int64 := 0;
         while (peek8((naT as int64) + naI) != 0) {
           self.cg_edata(peek8((naT as int64) + naI));
@@ -21431,6 +22356,27 @@ pub type Codegen = class {
         self.cg_edata(0);
       }
       self.cg_emitLeaRdiData(self.nurArm64MsgOff);
+      self.cg_emitPanicBody();
+
+    } else if (self.cg_seq(fname, fnlen, "riscv_hwprobe", 13) || self.cg_seq(fname, fnlen, "clmul", 5)
+            || self.cg_seq(fname, fnlen, "clmulh", 6) || self.cg_seq(fname, fnlen, "sha256_sig0", 11)
+            || self.cg_seq(fname, fnlen, "sha256_sig1", 11) || self.cg_seq(fname, fnlen, "sha256_sum0", 11)
+            || self.cg_seq(fname, fnlen, "sha256_sum1", 11) || self.cg_seq(fname, fnlen, "xperm8", 6)) {
+      // #2880: nur RISC-V. Der Zweig steht hier, damit std.cpu.features_riscv
+      // auf x86 UEBERSETZT (tests/std_import_test.sh, #1272); aufgerufen wird
+      // er dort nie, weil CpuRiscvHwprobe() vorher TARGET_IS_RISCV64 fragt.
+      // Ein Aufruf endet laut, nicht mit einem Ersatzwert.
+      if (self.nurRiscvMsgOff < 0) {
+        self.nurRiscvMsgOff := self.dataLen;
+        var nrT: pchar := "lyxc: dieses Builtin gibt es nur auf RISC-V (#2880, #2884, #2886)\n"c;
+        var nrI: int64 := 0;
+        while (peek8((nrT as int64) + nrI) != 0) {
+          self.cg_edata(peek8((nrT as int64) + nrI));
+          nrI := nrI + 1;
+        }
+        self.cg_edata(0);
+      }
+      self.cg_emitLeaRdiData(self.nurRiscvMsgOff);
       self.cg_emitPanicBody();
 
     } else if (self.cg_seq(fname, fnlen, "fma", 3)) {
@@ -23074,17 +24020,28 @@ pub type Codegen = class {
       // setne, der Mehrheitswert ueber cmove. Das spart die Ruecksprungadressen,
       // die bei einer variablen Zahl von Variablen sonst gepatcht werden
       // muessten, und macht die Laufzeit unabhaengig vom Befund.
-      self.cg_e8(0x4D); self.cg_e8(0x31); self.cg_e8(0xD2);        // xor r10, r10  (Zaehler)
-      var viI: int64 := 0;
-      while (viI < self.globalVarCount) {
-        if (self.cg_isGlobalRedundant(viI) != 0) {
-          var viOff: int64 := peek64(self.globalVars + viI * 24 + CG_GLOBAL_OFF_DOFF);
-          self.cg_loadRaxGlobal(viOff);                              // rax = A
+      // #2914/#2923: die Heilungen dieser Pruefung zaehlt der Abschluss auf
+      // tmr_korrigiert mit (cg_emitTmrSweepAbbruch); der Rueckgabewert bleibt die
+      // Zahl der betroffenen Variablen.
+      self.cg_emitTmrSweepKern();
+      self.cg_emitTmrSweepAbbruch(self.cg_tmrZaehlerDoff());   // #2914: Heilungen zaehlen
+      self.cg_e8(0x44); self.cg_e8(0x89); self.cg_e8(0xD0);          // mov eax, r10d (untere 32 Bit)
+
+    } else if (self.cg_seq(fname, fnlen, "TmrGekippt", 10)) {
+      // #2911: Anzahl der globalen @redundant-Variablen, deren drei Kopien nicht
+      // uebereinstimmen. NUR LESEND: keine Heilung, keine Schreibzugriffe, kein
+      // Zaehler -- die Auswertung greift nicht ein (VerifyIntegrity tut das).
+      // Eine Variable ohne Mehrheit zaehlt ebenfalls (1/1/1 bleibt sichtbar).
+      self.cg_e8(0x4D); self.cg_e8(0x31); self.cg_e8(0xD2);        // xor r10, r10
+      var tgI: int64 := 0;
+      while (tgI < self.globalVarCount) {
+        if (self.cg_isGlobalRedundant(tgI) != 0) {
+          var tgOff: int64 := peek64(self.globalVars + tgI * 24 + CG_GLOBAL_OFF_DOFF);
+          self.cg_loadRaxGlobal(tgOff);                              // rax = A
           self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC1);      // mov rcx, rax
-          self.cg_loadRaxGlobal(viOff + 8);                          // rax = B
+          self.cg_loadRaxGlobal(tgOff + CG_TMR_STRIDE);              // rax = B
           self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC2);      // mov rdx, rax
-          self.cg_loadRaxGlobal(viOff + 16);                         // rax = C
-          // r8b := (A != B), r9b := (B != C)
+          self.cg_loadRaxGlobal(tgOff + 2 * CG_TMR_STRIDE);          // rax = C
           self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xD1);      // cmp rcx, rdx
           self.cg_e8(0x41); self.cg_e8(0x0F); self.cg_e8(0x95); self.cg_e8(0xC0);  // setne r8b
           self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC2);      // cmp rdx, rax
@@ -23092,19 +24049,64 @@ pub type Codegen = class {
           self.cg_e8(0x45); self.cg_e8(0x08); self.cg_e8(0xC8);      // or  r8b, r9b
           self.cg_e8(0x4D); self.cg_e8(0x0F); self.cg_e8(0xB6); self.cg_e8(0xC0);  // movzx r8, r8b
           self.cg_e8(0x4D); self.cg_e8(0x01); self.cg_e8(0xC2);      // add r10, r8
-          // Mehrheit: stimmen B und C ueberein, gilt B; sonst A. Damit ist auch
-          // der Fall abgedeckt, dass ALLE drei verschieden sind — dann bleibt A
-          // stehen, und der Zaehler hat die Abweichung bereits gemeldet.
-          self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC2);      // cmp rdx, rax
-          self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x44); self.cg_e8(0xCA);  // cmove rcx, rdx
-          self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC8);      // mov rax, rcx
-          self.cg_storeRaxGlobal(viOff);
-          self.cg_storeRaxGlobal(viOff + 8);
-          self.cg_storeRaxGlobal(viOff + 16);
         }
-        viI += 1;
+        tgI += 1;
       }
       self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0xD0);          // mov rax, r10
+
+    } else if (self.cg_seq(fname, fnlen, "McdcAuswertungen", 16) || self.cg_seq(fname, fnlen, "McdcWahr", 8)) {
+      // #2943: Zaehlerstand der Entscheidung <id>: Auswertungen (McdcAuswertungen) bzw.
+      // wahre Ergebnisse (McdcWahr). Nur mit --mcdc-laufzeit; ohne den Schalter laut.
+      var mbOff: int64 := 8;
+      if (self.cg_seq(fname, fnlen, "McdcAuswertungen", 16)) { mbOff := 0; }
+      if (self.mcdcOn == 0) {
+        EPrintStrLn("error: McdcAuswertungen/McdcWahr brauchen --mcdc-laufzeit"c);
+        exit(1);
+      }
+      var mbArg: int64 := self.cg_nc0(ni);
+      if (mbArg < 0) { EPrintStrLn("error: McdcAuswertungen/McdcWahr: Entscheidungs-Nummer fehlt"c); exit(1); }
+      self.cg_genExpr(mbArg);                                       // rax = id
+      self.cg_mcdcInit();
+      self.cg_e8(0x48); self.cg_e8(0x3D); self.cg_e32(8192);        // cmp rax, 8192
+      self.cg_e8(0x0F); self.cg_e8(0x82);                           // jb ok (rel32)
+      var pmOk: int64 := self.codeLen; self.cg_e32(0);
+      var mbMsg: pchar := "lyxc: McdcAuswertungen/McdcWahr: Nummer ausserhalb der Tabelle\n"c;
+      var mbMsgOff: int64 := self.dataLen;
+      var mbM: int64 := 0;
+      while (peek8(mbMsg + mbM) != 0) { self.cg_edata(peek8(mbMsg + mbM)); mbM := mbM + 1; }
+      self.cg_edata(0);
+      self.cg_emitLeaRdiData(mbMsgOff);
+      self.cg_emitPanicBody();
+      poke32(self.code + pmOk, self.codeLen - pmOk - 4);
+      self.cg_e8(0x48); self.cg_e8(0xC1); self.cg_e8(0xE0); self.cg_e8(0x04);  // shl rax, 4
+      self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x0D);                    // lea rcx,[rip+Block]
+      var pmB: int64 := self.codeLen; self.cg_e32(0); self.cg_addPatch(pmB, self.mcdcBlock, 0, CG_PATCH_STR);
+      self.cg_e8(0x48); self.cg_e8(0x01); self.cg_e8(0xC8);                    // add rax, rcx
+      if (mbOff == 0) { self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x00); }          // mov rax,[rax]
+      else { self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x40); self.cg_e8(0x08); }   // mov rax,[rax+8]
+
+    } else if (self.cg_seq(fname, fnlen, "TmrFaultR12", 11) || self.cg_seq(fname, fnlen, "TmrFaultR13", 11) || self.cg_seq(fname, fnlen, "TmrFaultR14", 11)) {
+      // #2924: Testhook -- kippt Bit 0 der Kopie in r12/r13/r14 (xor r, 1). Nur mit --tmr-fault.
+      if (self.tmrFault == 0) { EPrintStrLn("error: TmrFaultR12/13/14 brauchen --tmr-fault"c); exit(1); }
+      if (self.cg_seq(fname, fnlen, "TmrFaultR12", 11)) { self.cg_e8(0x49); self.cg_e8(0x83); self.cg_e8(0xF4); self.cg_e8(0x01); }
+      else if (self.cg_seq(fname, fnlen, "TmrFaultR13", 11)) { self.cg_e8(0x49); self.cg_e8(0x83); self.cg_e8(0xF5); self.cg_e8(0x01); }
+      else { self.cg_e8(0x49); self.cg_e8(0x83); self.cg_e8(0xF6); self.cg_e8(0x01); }
+    } else if (self.cg_seq(fname, fnlen, "is_tmr", 6)) {
+      // #2909: is_tmr(x) -- 1, wenn x eine @redundant-Variable ist, sonst 0. Eine
+      // Konstante zur Uebersetzungszeit; nur fuer einen Bezeichner, alles andere
+      // bricht laut ab (LF-06, LF-07).
+      var itA: int64 := self.cg_nc0(ni);
+      if (itA < 0 || self.cg_nkind(itA) != CGN_IDENT) {
+        EPrintStrLn("error: is_tmr(x): x muss ein Bezeichner sein (Variable)"c);
+        exit(1);
+      }
+      var itName: pchar := self.cg_nsval(itA);
+      var itLen: int64 := self.cg_nslen(itA);
+      var itRed: int64 := 0;
+      var itLi: int64 := self.cg_findLocalIdx(itName, itLen);
+      if (itLi >= 0) { itRed := self.cg_isLocalRedundant(itLi); }
+      else { itRed := self.cg_isGlobalRedundant(self.cg_findGlobalIdx(itName, itLen)); }
+      self.cg_e8(0xB8); self.cg_e32(itRed);                       // mov eax, imm32
 
     } else if (self.cg_seq(fname, fnlen, "GetArgC", 7)) {
       // GetArgC(): return argc saved by _start
@@ -24906,15 +25908,34 @@ pub type Codegen = class {
       // WP-B1: @redundant vars need 3 slots; mark + write all copies
       // Layout: A=off-16 (lowest addr, @x returns this), B=off-8, C=off
       var isRedundant: int64 := (self.cg_nival(ni) & 4) != 0;
-      if (isRedundant != 0) {
+      var isRegRed: int64 := (self.cg_nival(ni) & 16) != 0;
+      if (isRegRed != 0) {
+        // #2924: alle drei Kopien in r12..r14 (rax ist der Wert). Eine je Funktion.
+        if (self.rgDeclCount >= 1) {
+          EPrintStrLn("error: @redundant(register): hoechstens eine solche Variable je Funktion"c);
+          exit(1);
+        }
+        self.rgDeclCount += 1;
+        poke8(self.localIsRedundant + localIdx, 2);
+        self.tmrVarCount += 1;
+        self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xC4);   // mov r12, rax
+        self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xC5);   // mov r13, rax
+        self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xC6);   // mov r14, rax
+      } else if (isRedundant != 0) {
         poke8(self.localIsRedundant + localIdx, 1);
         self.tmrVarCount += 1;   // #1141
         // Reserve 2 extra stack slots (A and B) below the C slot
-        self.frameSize += 16;
-        // Write value to A, B, C
-        self.cg_storeRax(off - 16);  // A (lowest addr, @x returns &A)
-        self.cg_storeRax(off - 8);   // B = &A + 8
-        self.cg_storeRax(off);       // C = &A + 16
+        if (self.tmrPruefbits != 0) {
+          // #2922: 32 Byte je Variable -- die drei CRC-Bytes liegen bei off-24..off-22.
+          self.frameSize += 24;
+          self.cg_emitTmrWriteCrc(0, off - 16, 8, off - 24);
+        } else {
+          self.frameSize += 16;
+          // Write value to A, B, C
+          self.cg_storeRax(off - 16);  // A (lowest addr, @x returns &A)
+          self.cg_storeRax(off - 8);   // B = &A + 8
+          self.cg_storeRax(off);       // C = &A + 16
+        }
       } else {
         self.cg_storeRax(off);
       }
@@ -25099,11 +26120,20 @@ pub type Codegen = class {
         if (off != 0) {
           // WP-B1: @redundant vars write all 3 copies (A=off-16, B=off-8, C=off)
           var lidx: int64 := self.cg_findLocalIdx(name, nlen);
-          if (lidx >= 0 && self.cg_isLocalRedundant(lidx) != 0) {
+          if (lidx >= 0 && self.cg_isLocalRegRedundant(lidx) != 0) {   // #2924: alle drei Kopien in r12..r14
+            self.tmrWriteTriple += 1;
+            self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xC4);
+            self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xC5);
+            self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xC6);
+          } else if (lidx >= 0 && self.cg_isLocalRedundant(lidx) != 0) {
             self.tmrWriteTriple += 1;   // #1141
-            self.cg_storeRax(off - 16);  // A
-            self.cg_storeRax(off - 8);   // B
-            self.cg_storeRax(off);
+            if (self.tmrPruefbits != 0) {
+              self.cg_emitTmrWriteCrc(0, off - 16, 8, off - 24);   // #2922
+            } else {
+              self.cg_storeRax(off - 16);  // A
+              self.cg_storeRax(off - 8);   // B
+              self.cg_storeRax(off);
+            }
           } else {
             self.cg_storeRax(off);
           }
@@ -25675,18 +26705,7 @@ pub type Codegen = class {
           exit(1);
         }
         self.cg_genExpr(expr);                                   // rax = Quelle
-        self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC6);    // mov rsi, rax
-        self.cg_loadRax(self.fnRetSlotOff);                      // rax = Ziel
-        self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC7);    // mov rdi, rax
-        self.cg_pushRax();
-        var worte: int64 := (self.fnRetStructBytes + 7) / 8;
-        self.cg_movRaxImm(worte);
-        self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC1);    // mov rcx, rax
-        self.cg_e8(0xF3); self.cg_e8(0x48); self.cg_e8(0xA5);    // rep movsq
-        self.cg_popRax();                                         // rax = Ziel
-        if (self.deferCount > 0) { self.cg_pushRax(); self.cg_emitDefers(); self.cg_popRax(); }
-        if (self.tryDepth > 0) { self.cg_pushRax(); self.cg_emitTryUnwindDownTo(0); self.cg_popRax(); }
-        self.cg_emitEpilogue();
+        self.cg_retStructAusRax();
         return;
       }
       // WP-04: tuple return [a, b] → rax=first, rdx=second (SysV ABI)
@@ -25870,6 +26889,16 @@ pub type Codegen = class {
       var finallyNi: int64 := self.cg_nc2(ni);
       var myTryLevel: int64 := self.tryDepth;
       var tryBaseSlot: int64 := self.cg_addLocal("__try_base"c, 10);
+      // Ein finally auf dem Wurfweg darf die laufende Ausnahme nicht verlieren:
+      // ein Fang darin schriebe CG_EXN_VAL um. Wert (und Kennung) werden vor dem
+      // finally in den Rahmen gesichert und vor dem Weiterwurf zurueckgelegt.
+      // Ohne finally entstehen keine Slots -- der Bestand bleibt unveraendert.
+      var exnSaveSlot: int64 := 0;
+      var exnTypSaveSlot: int64 := 0;
+      if (finallyNi >= 0) {
+        exnSaveSlot := self.cg_addLocal("__exn_save"c, 10);
+        if (exn_typisiert != 0) { exnTypSaveSlot := self.cg_addLocal("__exn_typ_s"c, 11); }
+      }
       self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xE0);   // mov rax, rsp
       self.cg_storeRax(tryBaseSlot);
       if (self.tryDepth >= self.tryCap) {
@@ -25919,38 +26948,21 @@ pub type Codegen = class {
       self.cg_emitLeaRcxData(CG_EXN_PTR);
       self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x44); self.cg_e8(0x24); self.cg_e8(0x40); // mov rax, [rsp+64]
       self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x01);   // mov [rcx], rax
+      if (exnSaveSlot != 0) { self.cg_exnSichern(exnSaveSlot, exnTypSaveSlot); }
       // Generate catch clauses (c1 = first catch, nnext-linked)
       var catchNi: int64 := self.cg_nc1(ni);
+      // #2835: mit dem Typfilter waehlt die Kennung des Wurfs die Klausel.
+      if (exn_typisiert != 0 && catchNi >= 0) {
+        self.cg_catchTyp(ni, myTryLevel, finallyNi, exnSaveSlot, exnTypSaveSlot);
+        catchNi := -1;
+      }
       while (catchNi >= 0) {
-        // #1147: geworfenen Wert JE Klausel neu laden. Ein Rumpf zerstoert rax;
-        // die zweite Klausel bekaeme sonst Muell in ihre Bindung.
-        self.cg_emitLeaRcxData(CG_EXN_VAL);
-        self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x01);   // mov rax, [rcx]
-        // #1147: `catch (e: T)` bindet den geworfenen Wert. Er steht in rax
-        // (oben aus CG_EXN_VAL geladen); er bekommt einen eigenen Slot, damit
-        // der Rumpf ihn wie eine gewoehnliche lokale Variable liest. Der Slot
-        // wird VOR dem Rumpf angelegt und mit ihm wieder verworfen
-        // (cg_genBlock stellt localCount zurueck) — ein gleichnamiges aeusseres
-        // `e` bleibt also nach dem catch-Block wieder sichtbar, waehrend es im
-        // Rumpf verdeckt ist (cg_findLocal sucht von hinten).
-        var cvLen: int64 := self.cg_nslen(catchNi);
-        if (cvLen > 0) {
-          var savedCatchLocals: int64 := self.localCount;
-          var cvOff: int64 := self.cg_addLocal(self.cg_nsval(catchNi), cvLen);
-          var cvType: int64 := self.cg_nc1(catchNi);
-          if (cvType >= 0 && self.cg_nkind(cvType) == 60) {
-            self.cg_setLocalType(self.localCount - 1, self.cg_nsval(cvType), self.cg_nslen(cvType));
-          }
-          self.cg_storeRax(cvOff);
-          self.cg_genBlock(self.cg_nc0(catchNi));  // catch body
-          self.localCount := savedCatchLocals;
-        } else {
-          self.cg_genBlock(self.cg_nc0(catchNi));  // catch body
-        }
+        self.cg_catchBindUndRumpf(catchNi);
         catchNi := self.cg_nnext(catchNi);
       }
-      // Generate finally block on catch path
-      if (finallyNi >= 0) {
+      // Generate finally block on catch path (mit dem Typfilter erzeugt
+      // cg_catchTyp ihn selbst, an beiden Ausgaengen)
+      if (exn_typisiert == 0 && finallyNi >= 0) {
         self.tryDepth := myTryLevel;                 // #1148, wie oben
         self.cg_genBlock(finallyNi);
         self.tryDepth := myTryLevel + 1;
@@ -25963,6 +26975,7 @@ pub type Codegen = class {
       // gemeldeten Fehler wurde stiller Erfolg. Jetzt wird sie erneut geworfen.
       if (self.cg_nc1(ni) < 0) {
         self.tryDepth := myTryLevel;
+        if (exnSaveSlot != 0) { self.cg_exnZurueck(exnSaveSlot, exnTypSaveSlot); }
         self.cg_emitRethrow();
       }
       // #1148: Ebene abmelden — ab hier ist der try-Block verlassen.
@@ -25980,6 +26993,13 @@ pub type Codegen = class {
     } else if (k == CGN_THROW) {
       // WP-12: throw expr — store exception value, longjmp or exit(1)
       self.cg_genExpr(self.cg_nc0(ni));               // rax = exception value
+      // #2835 Stufe B: ein Struct-Wurf kopiert die Nutzlast in den Bump-Bereich
+      // (rax = Quelle, Ergebnis rax = Kopie). Der Fang bindet den Zeiger; der
+      // Bereich wird nie freigegeben, also bleibt er bis zum Fang gueltig.
+      var thrTn: int64 := self.cg_nc1(ni);
+      if (exn_typisiert != 0 && thrTn >= 0 && self.cg_typeIstWertStruct(thrTn) != 0) {
+        self.cg_emitWurfKopie(self.cg_inlineStructBytes(thrTn));
+      }
       // #1118: Der try-Block wird hier verlassen — seine defers laufen zuerst,
       // wie bei break/continue in einer Schleife (#1006). Der Wert steht schon
       // in rax; die defers duerfen ihn nicht verlieren, also gerettet.
@@ -26007,6 +27027,14 @@ pub type Codegen = class {
       }
       self.cg_emitLeaRcxData(CG_EXN_VAL);
       self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x01);   // mov [rcx], rax
+      // #2835: mit dem Typfilter legt der Wurf seine Kennung ab (von sema in
+      // den Knoten geschrieben). mov rdx, imm32 (sign-extended) -- rax bleibt.
+      if (exn_typisiert != 0) {
+        self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC2);   // mov rdx, imm32
+        self.cg_e32(self.cg_nival(ni));
+        self.cg_emitLeaRcxData(CG_EXN_TYP);
+        self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x11);   // mov [rcx], rdx
+      }
       self.cg_emitLeaRcxData(CG_EXN_PTR);
       self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x01);   // mov rax, [rcx]
       self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);   // test rax, rax
@@ -26155,6 +27183,8 @@ pub type Codegen = class {
       self.scopeCpuStufe := self.cg_nival(ni) & 255;
       self.fnCpuStufe    := self.cg_nival(ni) & 255;
       self.scopeCpuMaske := (self.cg_nival(ni) >> 8) & 15;
+      self.scopeCpuBmi   := (self.cg_nival(ni) >> 8) & 112;   // #2863, #2862 (ADX = 64)
+      self.fnCpuBmi      := self.cgCpuBmi | self.scopeCpuBmi;
     } else if (k == CGN_AT_ENERGY) {  // WP-EN-04: @energy(N); statement override
       self.fnEnergyLevel := self.cg_nival(ni);
 
@@ -26605,6 +27635,10 @@ pub type Codegen = class {
       }
       return;
     }
+    // #2943: Entscheidungszaehler (--mcdc-laufzeit): Auswertungen vor der Bedingung,
+    // wahre Ergebnisse am Anfang des Then-Zweigs. Der Konstanten-Zweig oben zaehlt nicht.
+    var mcId: int64 := 0 - 1;
+    if (self.mcdcOn != 0) { mcId := self.cg_mcdcId(ni); self.cg_emitMcdcInc(mcId * 16); }
     // Evaluate condition
     // #2114: test rax, rax; jz else_label — oder direkt j(nicht cc)
     self.cg_genSprungWennFalsch(condNi);
@@ -26612,6 +27646,7 @@ pub type Codegen = class {
     self.cg_e32(0);  // placeholder
 
     // Then branch
+    if (mcId >= 0) { self.cg_emitMcdcInc(mcId * 16 + 8); }
     self.cg_genBlock(self.cg_nc1(ni));
 
     var elseNode: int64 := self.cg_nc2(ni);
@@ -29826,6 +30861,15 @@ pub type Codegen = class {
     return 0;
   }
 
+  // #2863: Zusage fuer ein BMI-Bit (CPUM_X86_BMI1 = 16, BMI2 = 32 als Maske
+  // in fnCpuBmi). Faehigkeit wird NICHT geprueft: wie bei jeder @cpu-Stufe ist
+  // die Zusage das Versprechen des Programmierers. Ohne sie kommt der
+  // ausgerechnete Rueckfall.
+  fn cg_bmiHat(bit: int64): int64 {
+    if ((self.fnCpuBmi & bit) != 0) { return 1; }
+    return 0;
+  }
+
   // #2191: wie cg_cpuHat, aber mit Abbruch und Begruendung. `was` benennt die
   // Faehigkeit so, wie sie in --target-cpu heisst, damit die Meldung sagt, was
   // zu tun ist.
@@ -31287,6 +32331,8 @@ pub type Codegen = class {
     // Eine Zusage im Rumpf gilt fuer diesen Rumpf, nicht fuer das Programm.
     var savedScopeCpu:   int64 := self.scopeCpuStufe;
     var savedScopeMaske: int64 := self.scopeCpuMaske;
+    var savedCpuBmi:     int64 := self.fnCpuBmi;      // #2863
+    var savedScopeBmi:   int64 := self.scopeCpuBmi;   // #2863
     if (self.cpuFestStufe >= 0) {
       // #2198: Mehrfachemission -- diese Fassung ist auf ihre Stufe
       // festgelegt. Ohne diesen Vorrang nimmt die Rechnung unten das Maximum
@@ -31298,6 +32344,8 @@ pub type Codegen = class {
     } else {
       self.fnCpuStufe := self.cgCpuStufe;
     }
+    // #2863: BMI-Zusage der Funktion = global (CLI) oder aus ihrem Bereich.
+    self.fnCpuBmi := self.cgCpuBmi | self.scopeCpuBmi;
 
     // Reset locals
     self.localCount := 0;
@@ -31515,6 +32563,7 @@ pub type Codegen = class {
       kopP := self.cg_nnext(kopP);
     }
 
+    self.cg_emitTmrSweepEintritt();   // #2923: nach allen Spills, vor dem Rumpf
     // #1097: Parameter vom Bereichstyp pruefen, nachdem alle abgelegt sind.
     // Der Aufrufer kann einen beliebigen int64 uebergeben haben; die Grenzen
     // stehen im Typ des PARAMETERS, also gehoert die Pruefung an den Eintritt.
@@ -31666,6 +32715,8 @@ pub type Codegen = class {
     self.fnCpuStufe    := savedCpu;   // #2191
     self.scopeCpuStufe := savedScopeCpu;     // #2942
     self.scopeCpuMaske := savedScopeMaske;   // #2942
+    self.fnCpuBmi      := savedCpuBmi;       // #2863
+    self.scopeCpuBmi   := savedScopeBmi;     // #2863
     self.fcActive   := savedFcActive;   // #1140
     self.lockstepActive  := savedLs;         // #1878
     self.lockstepName    := savedLsName;
@@ -35467,8 +36518,8 @@ pub type Codegen = class {
             var gsOff: int64 := self.cg_addStr(self.cg_nsoff(initNode), self.cg_nslen(initNode));
             self.cg_addPatch(doff, gsOff, 0, CG_PATCH_DATA_PTR);
             if (gRedundant != 0) {
-              self.cg_addPatch(doff + 8,  gsOff, 0, CG_PATCH_DATA_PTR);
-              self.cg_addPatch(doff + 16, gsOff, 0, CG_PATCH_DATA_PTR);
+              self.cg_addPatch(doff + CG_TMR_STRIDE,  gsOff, 0, CG_PATCH_DATA_PTR);
+              self.cg_addPatch(doff + 2 * CG_TMR_STRIDE, gsOff, 0, CG_PATCH_DATA_PTR);
             }
           } else if (self.cg_isConstExpr(initNode) != 0) {
             // #1151: Der Wert geht hier ohne Codeerzeugung in den Datenbereich —
@@ -35484,8 +36535,14 @@ pub type Codegen = class {
             // Alle drei Kopien tragen den Anfangswert — sonst waere die Mehrheit
             // beim ersten Lesen 0 und der Initialisierer verloren.
             if (gRedundant != 0) {
-              poke64(self.data + doff + 8,  gInit);
-              poke64(self.data + doff + 16, gInit);
+              poke64(self.data + doff + CG_TMR_STRIDE,  gInit);
+              poke64(self.data + doff + 2 * CG_TMR_STRIDE, gInit);
+              if (self.tmrPruefbits != 0) {   // #2922: CRC je Kopie schon im Startwert
+                var gCrc: int64 := self.cg_tmrCrc8Wert(gInit);
+                poke8(self.data + doff + 8, gCrc);
+                poke8(self.data + doff + 9, gCrc);
+                poke8(self.data + doff + 10, gCrc);
+              }
             }
           } else if (ik == CGN_CLOSURE) {
             // #1589: anonyme Funktion als globaler Startwert. Faengt sie nichts
@@ -35527,9 +36584,9 @@ pub type Codegen = class {
                              self.cg_nslen(initNode), CG_PATCH_DATA_FN);
             poke8(self.globalIsFnPtr + gIdx, 1);
             if (gRedundant != 0) {
-              self.cg_addPatch(doff + 8,  self.cg_nsval(initNode) as int64,
+              self.cg_addPatch(doff + CG_TMR_STRIDE,  self.cg_nsval(initNode) as int64,
                                self.cg_nslen(initNode), CG_PATCH_DATA_FN);
-              self.cg_addPatch(doff + 16, self.cg_nsval(initNode) as int64,
+              self.cg_addPatch(doff + 2 * CG_TMR_STRIDE, self.cg_nsval(initNode) as int64,
                                self.cg_nslen(initNode), CG_PATCH_DATA_FN);
             }
           } else {
@@ -35567,6 +36624,7 @@ pub type Codegen = class {
         self.scopeCpuStufe := self.cg_nival(cur) & 255;        // #2198
         self.fnCpuStufe    := self.cg_nival(cur) & 255;
         self.scopeCpuMaske := (self.cg_nival(cur) >> 8) & 15;
+        self.scopeCpuBmi   := (self.cg_nival(cur) >> 8) & 112;   // #2863, #2862 (ADX = 64)
       } else if (k == CGN_AT_ENERGY) {  // WP-EN-04: top-level @energy(N)
         // #1162: als Quelltext-Stand vermerken, nicht nur als aktuelle Stufe —
         // genFunc bestimmt die Stufe je Funktion neu und verwarf den Wert
@@ -35850,12 +36908,16 @@ pub type Codegen = class {
     self.ioCheckMsgOff   := -1;
     self.overflowMsgOff  := -1;
     self.nurArm64MsgOff  := -1;
+    self.nurRiscvMsgOff  := -1;   // #2880
 
     // WP-EN-01: energy levels
     self.globalEnergyLevel := 0;
     self.cgCpuStufe        := 0;   // #2191: baseline
     self.fnCpuStufe        := 0;
     self.scopeCpuMaske     := 0;      // #2198
+    self.cgCpuBmi         := 0;      // #2863
+    self.fnCpuBmi         := 0;      // #2863
+    self.scopeCpuBmi      := 0;      // #2863
     self.cpuFestStufe      := 0 - 1;
     self.cpuErkennAn       := 0;
     self.scopeEnergyLevel  := 0;   // #1162: kein Quelltext-Stand gesetzt
