@@ -66,7 +66,7 @@ pub type EmitI386 = class {
   printOff:   int64;    // Code-Offset des Ausgabe-Hilfsstuecks fuer Ganzzahlen
   lebendBuf:  int64;    // 1 Byte je Funktion: 0 = nicht erreichbar, nicht emittieren
   mainOff:    int64;
-  dataOff:    int64;    // reserviert fuer globale Daten (noch keine)
+  dataOff:    int64;    // Code-Offset, ab dem die globalen Daten liegen (W^X: eigenes Segment)
 
   // ----------------------------------------------------------------------
   // Kodierung
@@ -1038,6 +1038,7 @@ pub type EmitI386 = class {
     // Globale Daten hinter dem Code: je Global acht Byte, Anfangswert 0 oder der
     // Wert aus dem IR-Modul (wie riscv_linux.lyx emitGlobalsPool).
     var gDataOff: int64 := self.codeLen;
+    self.dataOff := gDataOff;
     var gCount: int64 := peek64(self.ir + IR_MOD_OFF_GLOBALLEN);
     var gBuf: int64 := peek64(self.ir + IR_MOD_OFF_GLOBALBUF);
     var gi: int64 := 0;
@@ -1053,7 +1054,7 @@ pub type EmitI386 = class {
       var pg: int64 := self.patchBuf + gk * I3_PATCH_SIZE;
       if peek64(pg + 8) == I3_PT_GLOB {
         var atG: int64 := peek64(pg);
-        var addr: int64 := I3_BASE + I3_CODEOFF + gDataOff + peek64(pg + 16) * 8;
+        var addr: int64 := I3_BASE + I3DataFileOff(gDataOff) + peek64(pg + 16) * 8;
         poke8(self.codeBuf + atG, addr & 255);
         poke8(self.codeBuf + atG + 1, (addr >> 8) & 255);
         poke8(self.codeBuf + atG + 2, (addr >> 16) & 255);
@@ -1114,11 +1115,22 @@ pub type EmitI386 = class {
   pub fn getCodeBuf(): int64 { return self.codeBuf; }
   pub fn getCodeLen(): int64 { return self.codeLen; }
   pub fn getMainOff(): int64 { return self.mainOff; }
+  pub fn getDataOff(): int64 { return self.dataOff; }
 }
 
-// ELF32-Programm: ein PT_LOAD-Segment, Code ab Dateiversatz I3_CODEOFF.
-pub fn I3ElfBauen(codeBuf: int64, codeLen: int64): int64 {
-  var size: int64 := I3_CODEOFF + codeLen;
+// Dateiversatz des Datensegments: Seitengrenze hinter dem Code (W^X, #2555).
+// Code-Segment R+X, Datensegment R+W; p_offset und p_vaddr liegen auf derselben
+// Seite, so dass die Zuordnung ohne Umkopieren gilt.
+pub fn I3DataFileOff(dataOff: int64): int64 {
+  return (I3_CODEOFF + dataOff + 4095) & (0 - 4096);
+}
+
+// ELF32-Programm mit zwei PT_LOAD: Code (R+X) ab Dateiversatz I3_CODEOFF,
+// Globals (R+W) ab I3DataFileOff(dataOff). codeBuf[dataOff..] sind die Globals.
+pub fn I3ElfBauen(codeBuf: int64, codeLen: int64, dataOff: int64): int64 {
+  var dOff: int64 := I3DataFileOff(dataOff);
+  var dLen: int64 := codeLen - dataOff;
+  var size: int64 := dOff + dLen;
   var elf: int64 := alloc(size);
   var i: int64 := 0;
   while i < size { poke8(elf + i, 0); i := i + 1; }
@@ -1134,23 +1146,33 @@ pub fn I3ElfBauen(codeBuf: int64, codeLen: int64): int64 {
   poke32(elf + 36, 0);           // e_flags
   poke8(elf + 40, 52);           // e_ehsize
   poke8(elf + 42, 32);           // e_phentsize
-  poke8(elf + 44, 1);            // e_phnum
-  // Programmkopf bei 52
+  poke8(elf + 44, 2);            // e_phnum: Code, Daten
+  // Programmkopf Code bei 52: R+X
   poke32(elf + 52, 1);           // p_type PT_LOAD
   poke32(elf + 56, 0);           // p_offset
   poke32(elf + 60, I3_BASE);     // p_vaddr
   poke32(elf + 64, I3_BASE);     // p_paddr
-  poke32(elf + 68, size);        // p_filesz
-  poke32(elf + 72, size);        // p_memsz
-  poke32(elf + 76, 7);           // p_flags R+W+X (Globals liegen im Segment)
+  poke32(elf + 68, I3_CODEOFF + dataOff);   // p_filesz
+  poke32(elf + 72, I3_CODEOFF + dataOff);   // p_memsz
+  poke32(elf + 76, 5);           // p_flags R+X
   poke32(elf + 80, 4096);        // p_align
+  // Programmkopf Daten bei 84: R+W
+  poke32(elf + 84, 1);
+  poke32(elf + 88, dOff);        // p_offset
+  poke32(elf + 92, I3_BASE + dOff);   // p_vaddr
+  poke32(elf + 96, I3_BASE + dOff);   // p_paddr
+  poke32(elf + 100, dLen);       // p_filesz
+  poke32(elf + 104, dLen);       // p_memsz
+  poke32(elf + 108, 6);          // p_flags R+W
+  poke32(elf + 112, 4096);       // p_align
   var c: int64 := 0;
-  while c < codeLen { poke8(elf + I3_CODEOFF + c, peek8(codeBuf + c)); c := c + 1; }
+  while c < dataOff { poke8(elf + I3_CODEOFF + c, peek8(codeBuf + c)); c := c + 1; }
+  c := 0;
+  while c < dLen { poke8(elf + dOff + c, peek8(codeBuf + dataOff + c)); c := c + 1; }
   return elf;
 }
 
-pub fn I3ElfSchreiben(path: pchar, codeBuf: int64, codeLen: int64) {
-  var size: int64 := I3_CODEOFF + codeLen;
-  var elf: int64 := I3ElfBauen(codeBuf, codeLen);
-  EmitWriteFile(path, elf, size);
+pub fn I3ElfSchreiben(path: pchar, codeBuf: int64, codeLen: int64, dataOff: int64) {
+  var elf: int64 := I3ElfBauen(codeBuf, codeLen, dataOff);
+  EmitWriteFile(path, elf, I3DataFileOff(dataOff) + codeLen - dataOff);
 }
