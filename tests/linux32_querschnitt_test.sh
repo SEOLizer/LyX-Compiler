@@ -145,6 +145,24 @@ for tg in linux-i386 linux-arm32; do
     ok "$tg: rotl32 frueh und mit Namen abgewiesen (#2555)"
   else nok "$tg: unerwartete Meldung: $(head -1 "$TMP/rot.$tag.log")"; fi
 done
+# 6. --map-file: jede Karten-Adresse zeigt auf einen Funktionsanfang im Erzeugnis.
+#    Wert gegen das Erzeugnis: die Bytes an (Adresse - Ladebasis) sind der Prolog.
+for paar in "i386:linux-i386:0x08048000:55 89 e5" "arm32:linux-arm32:0x8000:00 48 2d e9"; do
+  IFS=: read -r tag tg base pro <<< "$paar"
+  if ( ulimit -v 4000000; "$LYXC" --std-path="$ROOT" --target="$tg" --map-file "$SRC/glob.lyx" -o "$TMP/km.$tag" ) >"$TMP/km.$tag.log" 2>&1; then
+    adr="$(awk '$NF == "main" { print $1 }' "$TMP/km.$tag.map")"
+    fails=0; cnt=0
+    for a in $(awk '$1 ~ /^0x/ && NF == 2 { print $1 }' "$TMP/km.$tag.map"); do
+      off=$(( a - base )); cnt=$((cnt+1))
+      got="$(od -An -tx1 -j "$off" -N4 "$TMP/km.$tag" | tr -s ' ' | sed 's/^ //; s/ $//')"
+      [ "${got:0:${#pro}}" = "$pro" ] || { fails=$((fails+1)); echo "  $a: Bytes '$got', erwartet '$pro'"; }
+    done
+    if [ "$cnt" -ge 2 ] && [ "$fails" -eq 0 ]; then ok "$tag: --map-file: $cnt Symbole, jeder Eintrag zeigt auf den Prolog ($pro)"
+    else nok "$tag: --map-file: $cnt Symbole, $fails ohne Prolog"; fi
+    [ -n "$adr" ] && ok "$tag: main in der Karte bei $adr" || nok "$tag: main fehlt in der Karte"
+  else nok "$tag: --map-file: $(grep -m1 '^error' "$TMP/km.$tag.log")"; fi
+done
+
 echo "---"
 echo "$PASS PASS / $FAIL FAIL"
 [ "$FAIL" -eq 0 ] || exit 1
