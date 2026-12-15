@@ -2559,6 +2559,10 @@ pub type IRLower = class {
       var snT: int64 := self.nodeC0(expr);
       if snT >= 0 && self.nodeKind(snT) == NK_TYPE_NAME
          && _irNameGleich(self.nodeSVal(snT), self.nodeSLen(snT), "f64"c, 3) != 0 { snB := 8; }
+      // #2882: ohne Vektoreinheit gewoehnliche Ablage, Breite aus der Kennung.
+      if self._simdSkalar() != 0 {
+        return self._skNeu(cnt, self._simdKennungVonTypNode(self.nodeC0(expr)));
+      }
       self.irAddInstrDirect(IRO_SIMD_NEW, dest, cnt, -1, snB);
       return dest;
     }
@@ -3009,6 +3013,136 @@ pub type IRLower = class {
     return 0;
   }
 
+  // ====================================================================
+  // #2882: `parallel Array<T>` auf Zielen OHNE Vektoreinheit -- skalare
+  // Entfaltung in ir_lower. riscv kannte IRO_SIMD_* nicht: das Programm
+  // uebersetzte nicht ("riscv-Backend kennt Opcode 165 nicht"), die Sprache
+  // war dort eine andere. Gesenkt wird auf vorhandene Opcodes, damit das
+  // Backend klein bleibt und kein IRO_SIMD_* es je erreicht.
+  //
+  // Dieselbe Ablage wie IRO_SIMD_NEW auf x86/arm64/lyxos: Zeiger auf Element
+  // 0, die Elementzahl bei ptr-8 (cg_emitSimdBumpAlloc) -- sonst liest len()
+  // (#3108) Muell, und das faellt nicht auf, weil die Rechnung stimmt.
+  // Bedeutung der Elemente wie IRO_SIMD_LOAD_ELEM/STORE_ELEM: Gleitkomma wird
+  // als f64-WERT gefuehrt (f32 beim Ablegen gerundet), Ganzzahl vorzeichen-
+  // erweitert. f32 wird in f64 gerechnet und beim Ablegen auf f32 gerundet:
+  // fuer + - * / ist das bitgleich zu addps & Co. (53 >= 2*24+2).
+  // Kennung wie _simdKennungVonTypNode: Breite in Bit 0-3, Ganzzahl in Bit 4.
+  // ====================================================================
+  fn _simdSkalar(): int64 {
+    if self.target == LYX_TC_RISCV64 || self.target == LYX_TC_LINUX_RISCV64 { return 1; }
+    return 0;
+  }
+
+  fn _skNeu(cnt: int64, kenn: int64): int64 {
+    var w: int64 := kenn & IR_SIMD_BREITE;
+    var bytes: int64 := self._t1Rechnung(IRO_ADD,
+      self._t1Rechnung(IRO_MUL, cnt, self._konst(w)), self._konst(32));
+    var raw: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_ALLOC, raw, bytes, -1, 0);
+    self.irAddInstrDirect(IRO_STORE_FIELD, 8, cnt, raw, 0);           // Zahl bei (raw+16)-8
+    return self._t1Rechnung(IRO_ADD, raw, self._konst(16));
+  }
+
+  fn _skAdr(base: int64, idx: int64, w: int64): int64 {
+    return self._t1Rechnung(IRO_ADD, base, self._t1Rechnung(IRO_MUL, idx, self._konst(w)));
+  }
+
+  fn _skLade(base: int64, idx: int64, kenn: int64): int64 {
+    var w: int64 := kenn & IR_SIMD_BREITE;
+    var adr: int64 := self._skAdr(base, idx, w);
+    var d: int64 := self.allocTemp();
+    if w == 8 {
+      self.irAddInstrDirect(IRO_LOAD_FIELD, d, adr, 0, 0);
+      return d;
+    }
+    var id: int64 := 200;                       // peek8
+    if w == 2 { id := 208; }                    // peek16
+    if w == 4 { id := 201; }                    // peek32
+    var v: int64 := self._rufArg(id, adr, -1, -1);
+    if (kenn & IR_SIMD_GANZ) == 0 {
+      // Gleitkomma: nur f32 (Breite 4) hat hier eine Form.
+      self.irAddInstrDirect(IRO_F32_ZU_F64, d, v, -1, 0);
+      return d;
+    }
+    // Ganzzahl: auf die Breite kuerzen und vorzeichenerweitern.
+    var maske: int64 := (1 << (8 * w)) - 1;
+    var vz: int64 := 1 << (8 * w - 1);
+    var r: int64 := self._t1Rechnung(IRO_AND, v, self._konst(maske));
+    var x: int64 := self._t1Rechnung(IRO_XOR, r, self._konst(vz));
+    return self._t1Rechnung(IRO_SUB, x, self._konst(vz));
+  }
+
+  fn _skSpeichere(base: int64, idx: int64, wert: int64, kenn: int64) {
+    var w: int64 := kenn & IR_SIMD_BREITE;
+    var adr: int64 := self._skAdr(base, idx, w);
+    if w == 8 {
+      self.irAddInstrDirect(IRO_STORE_FIELD, 0, wert, adr, 0);
+      return;
+    }
+    var v: int64 := wert;
+    if (kenn & IR_SIMD_GANZ) == 0 {
+      v := self.allocTemp();
+      self.irAddInstrDirect(IRO_F64_ZU_F32, v, wert, -1, 0);
+    }
+    var id: int64 := 203;                       // poke8
+    if w == 2 { id := 209; }                    // poke16
+    if w == 4 { id := 204; }                    // poke32
+    self._rufArg(id, adr, v, -1);
+  }
+
+  // Elementweise Rechnung in einer Schleife. op = IRO_SIMD_ADD..XOR bzw.
+  // IRO_SIMD_NEG (dann ist b == -1). Liefert die NEUE Ablage.
+  fn _skRechnung(op: int64, a: int64, b: int64, kenn: int64): int64 {
+    var ganz: int64 := 0;
+    if (kenn & IR_SIMD_GANZ) != 0 { ganz := 1; }
+    if ganz == 0 && (op == IRO_SIMD_AND || op == IRO_SIMD_OR || op == IRO_SIMD_XOR) {
+      EPrintStrLn("error: parallel Array: &, | und ^ auf Gleitkomma-Elementen gibt es auf diesem Ziel nicht (#2882)."c);
+      exit(1);
+    }
+    var n: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_LOAD_FIELD, n, self._t1Rechnung(IRO_SUB, a, self._konst(8)), 0, 0);
+    var res: int64 := self._skNeu(n, kenn);
+    var i: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_STORE_LOCAL, i, self._konst(0), -1, 0);
+    var lTop: int64 := self.genLabel();
+    var lEnde: int64 := self.genLabel();
+    self.irEmitLabel(lTop);
+    self.irAddInstrDirect(IRO_BR_FALSE, -1, self._t1Rechnung(IRO_CMP_LT, i, n), -1, lEnde);
+    var x: int64 := self._skLade(a, i, kenn);
+    var r: int64 := 0;
+    if op == IRO_SIMD_NEG {
+      if ganz != 0 {
+        r := self.allocTemp();
+        self.irAddInstrDirect(IRO_NEG, r, x, -1, 0);
+      } else { r := self._t1Rechnung(IRO_XOR, x, self._konst(1 << 63)); }   // Vorzeichenbit kippen
+    } else {
+      var y: int64 := self._skLade(b, i, kenn);
+      if op == IRO_SIMD_AND { r := self._t1Rechnung(IRO_AND, x, y); }
+      else if op == IRO_SIMD_OR  { r := self._t1Rechnung(IRO_OR, x, y); }
+      else if op == IRO_SIMD_XOR { r := self._t1Rechnung(IRO_XOR, x, y); }
+      else if ganz != 0 {
+        if op == IRO_SIMD_ADD { r := self._t1Rechnung(IRO_ADD, x, y); }
+        else if op == IRO_SIMD_SUB { r := self._t1Rechnung(IRO_SUB, x, y); }
+        else if op == IRO_SIMD_MUL { r := self._t1Rechnung(IRO_MUL, x, y); }
+        else {
+          self.irAddInstrDirect(IRO_ASSERT_NOT_ZERO, -1, y, -1, 0);
+          r := self._t1Rechnung(IRO_DIV, x, y);
+        }
+      } else {
+        if op == IRO_SIMD_ADD { r := self._t1Rechnung(IRO_FADD, x, y); }
+        else if op == IRO_SIMD_SUB { r := self._t1Rechnung(IRO_FSUB, x, y); }
+        else if op == IRO_SIMD_MUL { r := self._t1Rechnung(IRO_FMUL, x, y); }
+        else { r := self._t1Rechnung(IRO_FDIV, x, y); }
+      }
+    }
+    self._skSpeichere(res, i, r, kenn);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, i, self._t1Rechnung(IRO_ADD, i, self._konst(1)), -1, 0);
+    self.irAddInstrDirect(IRO_JMP, -1, -1, -1, lTop);
+    self.irEmitLabel(lEnde);
+    return res;
+  }
+
   // T1: Hilfsgriffe fuer die Senkung der neuen Operatoren.
   fn _t1Rechnung(iro: int64, a: int64, b: int64): int64 {
     var d: int64 := self.allocTemp();
@@ -3421,6 +3555,14 @@ pub type IRLower = class {
          || iro == IRO_SIMD_OR || iro == IRO_SIMD_XOR {
         immBreite := self._simdBytesExpr(self.nodeC0(expr));
       }
+      // #2882: Vektoroperation auf einem Ziel ohne Vektoreinheit.
+      if self._simdSkalar() != 0 && iro >= IRO_SIMD_ADD && iro <= IRO_SIMD_CMP_GE {
+        if iro >= IRO_SIMD_CMP_EQ {
+          EPrintStrLn("error: parallel Array: Vergleiche auf Vektoren gibt es auf diesem Ziel nicht (#2882)."c);
+          exit(1);
+        }
+        return self._skRechnung(iro, t1, t2, immBreite);
+      }
       self.irAddInstrDirect(iro, dest, t1, t2, immBreite);
     }
     return dest;
@@ -3598,6 +3740,9 @@ pub type IRLower = class {
       // tests/.../simd_neg_rest_n5 (exit 124), nicht als falscher Wert.
       var unBreite: int64 := 0;
       if iro == IRO_SIMD_NEG { unBreite := self._simdBytesExpr(self.nodeC0(expr)); }
+      if iro == IRO_SIMD_NEG && self._simdSkalar() != 0 {
+        return self._skRechnung(IRO_SIMD_NEG, t1, -1, unBreite);   // #2882
+      }
       self.irAddInstrDirect(iro, dest, t1, -1, unBreite);
     }
     return dest;
@@ -9358,6 +9503,9 @@ pub type IRLower = class {
     var dest: int64 := self.allocTemp();
     // WP-SIMD: parallel-Array<f32>[i] → f32-Element laden + nach f64 konvertieren (LOAD_ELEM).
     if simd != 0 {
+      if self._simdSkalar() != 0 {
+        return self._skLade(base, idx, self._simdBytesExpr(self.nodeC0(expr)));   // #2882
+      }
       self.irAddInstrDirect(IRO_SIMD_LOAD_ELEM, dest, base, idx,
                             self._simdBytesExpr(self.nodeC0(expr)));   // #2199
       return dest;
@@ -12605,7 +12753,11 @@ pub type IRLower = class {
           // unteren Bits ab: geschrieben 7, gelesen 0 (auf arm64 gemessen).
           var aiKenn: int64 := self._simdBytesExpr(self.nodeC0(target));
           if (aiKenn & IR_SIMD_GANZ) == 0 { valTemp := self._nachGleit(valTemp, val, 1); }
-          self.irAddInstrDirect(IRO_SIMD_STORE_ELEM, aiIdx, valTemp, aiBase, aiKenn);   // #2199
+          if self._simdSkalar() != 0 {
+            self._skSpeichere(aiBase, aiIdx, valTemp, aiKenn);   // #2882
+          } else {
+            self.irAddInstrDirect(IRO_SIMD_STORE_ELEM, aiIdx, valTemp, aiBase, aiKenn);   // #2199
+          }
         } else {
           // #2542: Ein INLINE liegendes `[N]T`-Feld hat keinen {cap,len}-Kopf,
           // und bei STRUCT-Elementen ist eine Zuweisung eine KOPIE der Bytes
