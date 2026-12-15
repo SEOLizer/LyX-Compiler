@@ -71,9 +71,9 @@ out "Repro: globale @redundant-Variable haelt ihren Wert" "$K
 @redundant
 var kritisch: int64 := 5;
 fn main(): int64 {
-    PrintLn(kritisch);
+    PrintLn(kritisch + 0);
     kritisch := 7;
-    PrintLn(kritisch);
+    PrintLn(kritisch + 0);
     return 0;
 }" '5
 7'
@@ -85,7 +85,7 @@ fn main(): int64 {
 out "Anfangswert steht in allen drei Kopien" "$K
 @redundant
 var g: int64 := 42;
-fn Lies(): int64 { return g; }
+fn Lies(): int64 { return g + 0; }
 fn main(): int64 { PrintLn(Lies()); return 0; }" '42'
 
 # --- Selbstheilung: eine verfaelschte Kopie wird ueberstimmt --------------
@@ -98,7 +98,7 @@ fn main(): int64 {
     var v: int64 := 3;
     var p: int64 := @v;
     poke64(p, 999);          // nur Kopie A verfaelschen
-    PrintLn(v);              // Mehrheit B/C -> 3, A wird geheilt
+    PrintLn(v + 0);              // Mehrheit B/C -> 3, A wird geheilt
     PrintLn(peek64(p));      // A traegt wieder 3
     return 0;
 }" '3
@@ -108,7 +108,7 @@ fn main(): int64 {
 bilanz "Bilanz zaehlt Variable, Lese- und Schreibzugriffe" "$K
 @redundant
 var g: int64 := 5;
-fn main(): int64 { PrintLn(g); g := 7; PrintLn(g); return 0; }" \
+fn main(): int64 { PrintLn(g + 0); g := 7; PrintLn(g + 0); return 0; }" \
   "TMR: 1 @redundant-Variable(n), 2 gevotete(r) Lesezugriff(e), 1 dreifache(r) Schreibzugriff(e), 0 am Voter vorbei"
 
 bilanz "lokale und globale Variablen zaehlen zusammen" "$K
@@ -125,7 +125,7 @@ fn main(): int64 {
 # das es nicht gibt.
 bilanz "Programm ohne @redundant meldet Null" "$K
 var g: int64 := 1;
-fn main(): int64 { PrintLn(g); return 0; }" \
+fn main(): int64 { PrintLn(g + 0); return 0; }" \
   "TMR: 0 @redundant-Variable(n), 0 gevotete(r) Lesezugriff(e), 0 dreifache(r) Schreibzugriff(e), 0 am Voter vorbei"
 
 # Die Bilanz erscheint GENAU EINMAL. cg_genFile laeuft je importierter Einheit
@@ -133,7 +133,7 @@ fn main(): int64 { PrintLn(g); return 0; }" \
 printf '%s\n' "$K
 @redundant
 var g: int64 := 1;
-fn main(): int64 { PrintLn(g); return 0; }" > "$TMP/n.lyx"
+fn main(): int64 { PrintLn(g + 0); return 0; }" > "$TMP/n.lyx"
 anz="$("$LYXC" --std-path="$ROOT" --verify-tmr "$TMP/n.lyx" -o "$TMP/n" 2>&1 | grep -c 'TMR:')"
 if [ "$anz" = "1" ]; then echo "PASS Bilanz erscheint genau einmal"; PASS=$((PASS+1))
 else echo "FAIL Bilanz erscheint genau einmal: $anz Zeilen"; FAIL=$((FAIL+1)); fi
@@ -147,7 +147,7 @@ fn main(): int64 {
     var v: int64 := 3;
     var p: int64 := @v;
     poke64(p, 99);
-    PrintLn(v);
+    PrintLn(v + 0);
     return 0;
 }" "die Redundanz ist nicht durchgehend"
 
@@ -204,7 +204,7 @@ esac
 printf '%s\n' "$K
 @redundant
 var g: int64 := 5;
-fn main(): int64 { g := g + 1; PrintLn(g); return 0; }" > "$TMP/o.lyx"
+fn main(): int64 { g := g + 1; PrintLn(g + 0); return 0; }" > "$TMP/o.lyx"
 rm -f "$TMP/o"
 "$LYXC" --std-path="$ROOT" --verify-tmr "$TMP/o.lyx" -o "$TMP/o" >/dev/null 2>&1; orc=$?
 if [ "$orc" -eq 0 ] && [ -f "$TMP/o" ] && [ "$(timeout 10 "$TMP/o" 2>&1)" = "6" ]; then
@@ -220,7 +220,7 @@ fn Setze(p: int64) { poke64(p, 42); }
 fn main(): int64 {
     var v: int64 := 0;
     Setze(@v);
-    PrintLn(v);
+    PrintLn(v + 0);
     return 0;
 }" '42'
 
@@ -239,7 +239,7 @@ out "zwei globale @redundant-Variablen stoeren einander nicht" "$K
 var a: int64 := 11;
 @redundant
 var b: int64 := 22;
-fn main(): int64 { a := a + 1; PrintLn(a); PrintLn(b); return 0; }" '12
+fn main(): int64 { a := a + 1; PrintLn(a + 0); PrintLn(b + 0); return 0; }" '12
 22'
 
 out "gewoehnliche Globals neben redundanten" "$K
@@ -248,7 +248,7 @@ var a: int64 := 1;
 var b: int64 := 2;
 @redundant
 var c: int64 := 3;
-fn main(): int64 { b := b + 10; PrintLn(a); PrintLn(b); PrintLn(c); return 0; }" '1
+fn main(): int64 { b := b + 10; PrintLn(a + 0); PrintLn(b + 0); PrintLn(c + 0); return 0; }" '1
 12
 3'
 

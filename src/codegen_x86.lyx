@@ -459,8 +459,8 @@ con CG_TMR_STRIDE:         int64 := 4096;
 con CG_TMR_SWEEP_PERIOD:   int64 := 1024;
 // #2943 Teil 2: Zeilenarena je --mcdc-laufzeit (Kopf 8 Byte "LMCDC001", dann Bloecke aus
 // CG_MCDC_HDR Byte Kopf + Bitmap; Bitmap = 2^(2n+1) Bit, mindestens 8 Byte). Fester Umfang:
-// die Datei hat CG_MCDC_ARENA Byte + 4 Byte CRC-32, unabhaengig von der Zahl der Entscheidungen.
-con CG_MCDC_ARENA:         int64 := 65536;
+// die Datei hat die belegten Bytes der Arena + 4 Byte CRC-32 (Laenge zur Laufzeit aus einer Zelle).
+con CG_MCDC_ARENA:         int64 := 1048576;   // 1 MiB: je Entscheidung 72 Byte Mindestblock
 con CG_MCDC_HDR:           int64 := 64;
 con CG_MCDC_NAME:          int64 := 47;
 
@@ -1541,6 +1541,7 @@ pub type Codegen = class {
   mcdcArena:     int64;   // Datenoffset der Arena (CG_MCDC_ARENA Byte)
   mcdcArenaUsed: int64;   // belegte Bytes der Arena (Kopf 8, dann Entscheidungsbloecke)
   mcdcCrcCell:   int64;   // Datenoffset der 4 Byte CRC-32 am Dateiende
+  mcdcUsedCell: int64;   // Datenoffset der u32 Belegung (Bytes) der Arena; Dump liest sie zur Laufzeit
   mcdcPathOff:   int64;   // Datenoffset des Dateinamens <-o>.mcdc (NUL-terminiert)
   mcdcOutPath:   int64;   // -o-Pfad, von lyxc gesetzt (0 = unbekannt)
   mcdcDumpAt:    int64;   // Codeoffset des Dump-Unterprogramms (-1 = keines)
@@ -27963,10 +27964,14 @@ pub type Codegen = class {
     return self.cg_lineOf(x);
   }
 
-  // Arena anlegen (einmal): Kopf "LMCDC001", Nullen, dahinter die 4 Byte CRC-Zelle.
+  // Arena anlegen (einmal): u32 Belegung, dann die Arena (Kopf "LMCDC001", Blöcke,
+  // Rest Nullen), dahinter die 4 Byte CRC-Zelle. Die Belegung wird bei jedem Block
+  // fortgeschrieben; der Dump liest sie zur Laufzeit und schreibt nur diesen Teil.
   fn cg_mcdcArenaInit() {
     if (self.mcdcArenaOn != 0) { return; }
     self.mcdcArenaOn := 1;
+    self.mcdcUsedCell := self.dataLen;
+    self.cg_edata(0); self.cg_edata(0); self.cg_edata(0); self.cg_edata(0);
     self.mcdcArena := self.dataLen;
     var ai: int64 := 0;
     while (ai < CG_MCDC_ARENA) { self.cg_edata(0); ai += 1; }
@@ -27974,6 +27979,7 @@ pub type Codegen = class {
     var mi: int64 := 0;
     while (mi < 8) { poke8(self.data + self.mcdcArena + mi, peek8(mg + mi)); mi += 1; }
     self.mcdcArenaUsed := 8;
+    poke32(self.data + self.mcdcUsedCell, 8);
     self.mcdcCrcCell := self.dataLen;
     self.cg_edata(0); self.cg_edata(0); self.cg_edata(0); self.cg_edata(0);
   }
@@ -28004,7 +28010,7 @@ pub type Codegen = class {
     if (nbytes < 8) { nbytes := 8; }
     var blen: int64 := CG_MCDC_HDR + nbytes;
     if (self.mcdcArenaUsed + blen + 8 > CG_MCDC_ARENA) {
-      EPrintStrLn("error: --mcdc-laufzeit: Zeilenarena voll (65536 Byte) -- weniger if-Entscheidungen mit mehr Bedingungen"c);
+      EPrintStrLn("error: --mcdc-laufzeit: Zeilenarena voll (1 MiB) -- Entscheidungen zu viele fuer einen Lauf"c);
       exit(1);
     }
     var bo: int64 := self.mcdcArena + self.mcdcArenaUsed;
@@ -28018,6 +28024,7 @@ pub type Codegen = class {
     var fi: int64 := 0;
     while (fi < fnl) { poke8(self.data + bo + 16 + fi, peek8(fnp + fi)); fi += 1; }
     self.mcdcArenaUsed := self.mcdcArenaUsed + blen;
+    poke32(self.data + self.mcdcUsedCell, self.mcdcArenaUsed);
     poke64(self.mcdcBlkOf + mcId * 8, bo + CG_MCDC_HDR);
     return bo + CG_MCDC_HDR;
   }
@@ -28142,7 +28149,8 @@ pub type Codegen = class {
     self.cg_e8(0x0F); self.cg_e8(0x05);                                         // syscall
     // CRC-32 ueber CG_MCDC_ARENA Byte ab der Arena
     self.cg_leaRsiData(self.mcdcArena);
-    self.cg_e8(0xB9); self.cg_e32(CG_MCDC_ARENA);                               // mov ecx, N
+    self.cg_e8(0x8B); self.cg_e8(0x0D);                                         // mov ecx, [rip+Belegung]
+    var pused1: int64 := self.codeLen; self.cg_e32(0); self.cg_addPatch(pused1, self.mcdcUsedCell, 0, CG_PATCH_STR);
     self.cg_e8(0xB8); self.cg_e32(0 - 1);                                       // mov eax, 0xFFFFFFFF
     var lb: int64 := self.codeLen;                                              // L_byte
     self.cg_e8(0x0F); self.cg_e8(0xB6); self.cg_e8(0x16);                       // movzx edx, byte [rsi]
@@ -28168,7 +28176,8 @@ pub type Codegen = class {
     self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0xE7);                       // mov rdi, r12
     self.cg_e8(0xB8); self.cg_e32(1);                                           // mov eax, 1
     self.cg_leaRsiData(self.mcdcArena);
-    self.cg_e8(0xBA); self.cg_e32(CG_MCDC_ARENA);                               // mov edx, N
+    self.cg_e8(0x8B); self.cg_e8(0x15);                                         // mov edx, [rip+Belegung]
+    var pused2: int64 := self.codeLen; self.cg_e32(0); self.cg_addPatch(pused2, self.mcdcUsedCell, 0, CG_PATCH_STR);
     self.cg_e8(0x0F); self.cg_e8(0x05);
     // write(fd, &CRC, 4)
     self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0xE7);
@@ -28210,7 +28219,13 @@ pub type Codegen = class {
       }
       return;
     }
-    if (self.mcdcOn != 0) { self.cg_genIfMcdc(ni); return; }   // #2943 Teil 2
+    if (self.mcdcOn != 0) {   // #2943 Teil 2: Paarabdeckung bis 8 Bedingungen (Bitmap 2^(2n+1) Bit)
+      var nBed: int64 := self.cg_mcdcLeaves(condNi);
+      if (nBed <= 8) { self.cg_genIfMcdc(ni); return; }
+      EPrintStr("warning: --mcdc-laufzeit: if-Entscheidung mit "c);
+      self.cg_eprintInt(nBed);
+      EPrintStrLn(" Bedingungen (mehr als 8): nur der Zaehler, keine Paarabdeckung"c);
+    }
     // #2943: Entscheidungszaehler (--mcdc-laufzeit): Auswertungen vor der Bedingung,
     // wahre Ergebnisse am Anfang des Then-Zweigs. Der Konstanten-Zweig oben zaehlt nicht.
     var mcId: int64 := 0 - 1;

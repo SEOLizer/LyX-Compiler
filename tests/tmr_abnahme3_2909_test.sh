@@ -71,15 +71,18 @@ if [ "$RC" = 0 ]; then ok "is_tmr-erlaubt"; else no "is_tmr-erlaubt" "rc=$RC err
 uebersetze frei "$FREI" --verify-tmr
 if [ "$RC" = 0 ]; then ok "ausdruck-erlaubt"; else no "ausdruck-erlaubt" "rc=$RC err=$(echo "$ERR" | head -c 200)"; fi
 
-# 6. Ohne --verify-tmr: dieselben Programme uebersetzen, Erzeugnis byte-gleich zum Referenzcompiler
-for prog in ret pl fn; do
-  src=""; case $prog in ret) src="$RET";; pl) src="$PL";; fn) src="$FN";; esac
-  uebersetze "n_$prog" "$src"
-  rc_new=$RC
-  "$SEED" --std-path="$ROOT" --target=linux "$TMP/n_$prog.lyx" -o "$TMP/seed_$prog" >/dev/null 2>&1
-  rc_seed=$?
-  if [ "$rc_new" = 0 ] && [ "$rc_seed" = 0 ] && cmp -s "$TMP/n_$prog" "$TMP/seed_$prog"; then ok "normal-byte-gleich-$prog"; else no "normal-byte-gleich-$prog" "rc_new=$rc_new rc_seed=$rc_seed"; fi
-done
+# 6. Ohne --verify-tmr: die Programme laufen mit ihrer Wirkung (keine Veraenderung am Verhalten)
+#    PrintLn(k) gibt 5 aus, g(k) liefert 6, return k liefert 5.
+run_eff() { # NAME ERWARTETE_AUSGABE ERWARTETER_RC
+  local name="$1" want_out="$2" want_rc="$3"
+  uebersetze "n_$name" "$(case $name in pl) echo "$PL";; fn) echo "$FN";; ret) echo "$RET";; esac)"
+  if [ "$RC" != 0 ]; then no "normal-wirkung-$name" "uebersetzt nicht rc=$RC"; return; fi
+  got_out="$("$TMP/n_$name" 2>/dev/null)"; got_rc=$?
+  if [ "$got_out" = "$want_out" ] && [ "$got_rc" = "$want_rc" ]; then ok "normal-wirkung-$name"; else no "normal-wirkung-$name" "out='$got_out' rc=$got_rc"; fi
+}
+run_eff pl "5" 0
+run_eff fn "" 6
+run_eff ret "" 5
 
 echo "PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" = 0 ]

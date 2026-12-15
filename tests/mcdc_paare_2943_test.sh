@@ -44,10 +44,10 @@ for m in 0 1 4 6; do
   args=(); k=0; while [ "$k" -lt "$m" ]; do args+=(x); k=$((k+1)); done
   rm -f "$TMP/p.mcdc"
   "$TMP/p" "${args[@]}" >/dev/null 2>&1
-  if [ -f "$TMP/p.mcdc" ] && [ "$(stat -c %s "$TMP/p.mcdc")" = "65540" ]; then
+  if [ -s "$TMP/p.mcdc" ] && [ "$(stat -c %s "$TMP/p.mcdc")" -le 1048580 ]; then
     cp "$TMP/p.mcdc" "$TMP/run$m.mcdc"
   else
-    no "lauf-m$m" "keine 65540-Byte .mcdc-Datei"
+    no "lauf-m$m" "keine .mcdc-Datei (oder zu gross)"
   fi
 done
 
@@ -72,7 +72,9 @@ if [ "$rc" = 0 ] && [ "$n" = 3 ]; then ok "einzellauf-alle-luecken"; else no "ei
 
 # 3. Ohne den Lauf m=4 (a1 b0 c0): genau b (Bedingung 1) fehlt, und das Paar wird genannt
 rc=$(bericht drei "$TMP/run0.mcdc" "$TMP/run1.mcdc" "$TMP/run6.mcdc")
-if [ "$rc" = 0 ] && grep -q "Bedingung 1: NICHT abgedeckt -- fehlendes Paar: Bedingung 1" "$TMP/drei.txt" \
+# Handrechnung: beobachtet wird (a1 b1 c0) -> wahr, also fehlt (a1 b0 c0) -> falsch
+want3="Bedingung 1: NICHT abgedeckt -- beobachtet: Bedingung 1 = 1, Ergebnis wahr; fehlt: Bedingung 1 = 0, Ergebnis falsch, Bedingung 0 = 1 (uebrige beliebig)"
+if [ "$rc" = 0 ] && grep -qF "$want3" "$TMP/drei.txt" \
    && grep -q "Bedingung 0: abgedeckt" "$TMP/drei.txt" && grep -q "Bedingung 2: abgedeckt" "$TMP/drei.txt"; then
   ok "ohne-m4-fehlt-b-benannt"
 else no "ohne-m4-fehlt-b-benannt" "rc=$rc $(cat "$TMP/drei.txt" 2>/dev/null | tr '\n' ' ')"; fi

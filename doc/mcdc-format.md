@@ -6,15 +6,19 @@ Gilt fuer `--mcdc-laufzeit` auf x86-64 (`--target=linux`). Erzeugt beim Programm
 
 ## Aufbau
 
-Die Datei hat immer **65540 Byte**:
+Die Datei hat **Belegung + 4 Byte** (hoechstens 1048580 Byte):
 
 | Bytes | Inhalt |
 |---|---|
-| 0 .. 65535 | Arena: Kopf `LMCDC001` (8 Byte), danach Blöcke, Rest Nullen |
-| 65536 .. 65539 | CRC-32 der Arena, little endian |
+| 0 .. B-1 | Arena: Kopf `LMCDC001` (8 Byte), danach Blöcke; B = belegte Bytes |
+| B .. B+3 | CRC-32 der Arena (B Bytes), little endian |
+
+B steht nicht im Dateikopf: der Bericht liest B aus der Dateigröße (Größe - 4). Der Dump
+schreibt nur die belegten Bytes; die Länge kommt zur Laufzeit aus einer Zelle, die der
+Übersetzer bei jedem Block fortschreibt.
 
 CRC-32: IEEE 802.3 (Polynom 0xEDB88320 gespiegelt), Startwert 0xFFFFFFFF, Endxor 0xFFFFFFFF,
-über alle 65536 Arena-Bytes. Dieselbe Funktion wie `cg_crc32` im Codegen.
+über alle B Arena-Bytes. Dieselbe Funktion wie `cg_crc32` im Codegen.
 
 Jeder Block (ab Arena-Offset 8, lückenlos, Ende bei `blen == 0`):
 
@@ -27,8 +31,10 @@ Jeder Block (ab Arena-Offset 8, lückenlos, Ende bei `blen == 0`):
 | 16 | 48 Byte | Funktionsname, NUL-terminiert |
 | 64 | `blen - 64` Byte | Bitmap |
 
-Bitmapgröße: `max(8, 2^(2n+1) / 8)` Byte. Der Block ist fest; eine Arena fasst 65536 Byte.
-Läuft sie voll, bricht der Übersetzer des Programms mit Fehler ab (kein stiller Verlust).
+Bitmapgröße: `max(8, 2^(2n+1) / 8)` Byte. Der Reservierungsbereich der Arena ist 1 MiB;
+läuft er voll, bricht der Übersetzer des Programms mit Fehler ab (kein stiller Verlust).
+Entscheidungen mit mehr als 8 Bedingungen erhalten **keinen** Block (Bitmap 2^(2n+1) Bit):
+der Übersetzer warnt, und nur der Zähler (Teil 1) läuft für sie.
 
 ## Zeilen
 
@@ -66,6 +72,12 @@ Eine Bedingung ist **abgedeckt**, wenn ein solches Paar existiert. Sonst meldet 
 - Die Zeilennummer ist die des ersten Bedingungsknotens mit Quellversatz; bei mehrzeiligen
   Bedingungen zählt die Zeile des ersten Blattes.
 - Bedingungen werden nur als Index in Auswertungsreihenfolge genannt, nicht mit Namen.
-- Entscheidungen mit mehr als 8 Bedingungen werden zur Übersetzungszeit abgelehnt.
+- Entscheidungen mit mehr als 8 Bedingungen: nur Zähler, keine Paarabdeckung (Warnung beim Übersetzen).
+- Ein Lauf, der über `sys_exit`, Panik oder einen Stack-Fehler endet, schreibt keinen Dump.
+  Der reguläre Ausstieg (Ende von `main`, `exit`) schreibt ihn.
+- Scheitert `openat`, endet das Programm mit Status 3 ohne Meldung; ein Programm, das selbst 3
+  zurückgibt, ist davon nicht zu unterscheiden.
+- Der Pfad `<programm>.mcdc` gilt relativ zum Arbeitsverzeichnis des Laufs (bei `-o` ist er
+  der Ausgabename mit Endung `.mcdc`).
 - Die Auswertung misst, was gelaufen ist; sie beweist keine Abdeckung über Eingaben, die
   nie gelaufen sind. Die Lücken stehen im Bericht.
