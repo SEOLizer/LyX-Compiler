@@ -131,6 +131,17 @@ EINZELN übersetzen und das Bit am Erzeugnis lesen, statt der Tabelle zu glauben
 
 - **Fixpunkt gen2 == gen3** (SHA-256), `make test` 0 FAIL, `make test-lyx`
   0 unerwartet rot; bei Codegen-Änderungen zusätzlich der Beispiel-Sweep.
+- **lyxc auf LyxOS: `bash tools/lyxos_lyxc_version.sh`** in jedem Nachweislauf,
+  bei Codegen-, Backend- und Versionsänderungen immer. Es baut `lyxc` für
+  `--target=lyxos`, legt es in eine KOPIE des LyxOS-Abbilds (Nachbarprojekt
+  `lyx-os`), bootet unter QEMU/KVM und liest `lyxc --version` per OCR aus dem
+  Terminal; PASS heißt „der Gast nennt `lyxc <VERSION>`“. Exit 77 = Voraussetzung
+  fehlt und ist KEIN Nachweis. Ziel von `make test` ist es nicht (braucht das
+  Abbild und KVM). Stand 2026-12-15: rot, #3239 — der Prozess lädt und endet
+  ohne Ausgabe. Zwei Fallen aus dem Aufbau: das Abbild bringt sein eigenes
+  `/bin/lyxc.lbf` mit (eine Kopie nach `::/` lief nie, die ersten Messungen
+  haben das alte Programm gemessen); darum prüft das Werkzeug am Kernelprotokoll,
+  dass die eigene Datei geladen wurde, und fährt ein Nullprogramm als Gegenprobe.
 - **Den Lauf abkoppeln, nicht als Hintergrundaufgabe starten:**
   `setsid nohup bash -c 'ulimit -c 0; make test; echo "RC=$?"' > lauf.log 2>&1 &`,
   am Werkzeug bleibt nur ein Beobachter. Zweimal wurde ein `make test` ohne
