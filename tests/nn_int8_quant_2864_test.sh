@@ -122,7 +122,7 @@ if build native; then
   if [ "$rc" -eq 0 ] && cmp -s "$TMP/native.out" "$TMP/exp.txt"; then ok "x86-64 nativ (Software): Skalen, int8-Werte und Ausgabe bitgleich zu Python ($(wc -l < "$TMP/exp.txt") Zeilen)"; else no "x86-64 nativ weicht ab (rc=$rc)"; diff "$TMP/native.out" "$TMP/exp.txt" | head -4; fi
 else no "x86-64 uebersetzt nicht"; sed -n 1,3p "$TMP/native.log"; fi
 
-if [ -z "$QEMU_ARM64" ]; then no "qemu-aarch64 fehlt: ohne Ausfuehrung keine Wirkung"
+if [ -z "$QEMU_ARM64" ]; then no "arm64-Emulator fehlt: ohne Ausfuehrung keine Wirkung"
 elif build hw --target=arm64 --target-cpu=+dotprod; then
   ( ulimit -c 0; "$QEMU_ARM64" -cpu max -L /usr/aarch64-linux-gnu "$TMP/hw" > "$TMP/hw.out" 2>&1 ); rc=$?
   if [ "$rc" -eq 0 ] && cmp -s "$TMP/hw.out" "$TMP/exp.txt"; then ok "arm64 +dotprod unter qemu (SDOT-Weg): bitgleich zu Python"; else no "arm64 +dotprod weicht ab (rc=$rc)"; diff "$TMP/hw.out" "$TMP/exp.txt" | head -4; fi

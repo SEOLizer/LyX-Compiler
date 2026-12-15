@@ -32,8 +32,15 @@ PASS=0; FAIL=0
 #   96  gettimeofday — `clock_gettime` ist DIE Zeitquelle unter system.time
 #                      (#1179). Ein zweiter, immer erlaubter Zeitzugriff
 #                      entwertete die Capability.
+#  237  mbind        — Speicherrichtlinie des EIGENEN Adressraums (std.rt, #3010):
+#  239  get_mempolicy  keine Ressource, kein Rechtegewinn (das Verschieben
+#                      fremder Seiten, MPOL_MF_MOVE_ALL, verlangt CAP_SYS_NICE
+#                      im Kernel). Auf Einknotenmaschinen eine Nullrechnung;
+#                      eine eigene Capability waere eine Formalie.
 cat > "$TMP/ausnahmen.txt" <<'EOF'
 96
+237
+239
 EOF
 
 python3 - "$TMP/emit.txt" <<'PY'
