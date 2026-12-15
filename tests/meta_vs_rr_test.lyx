@@ -11,6 +11,13 @@
 //
 // Instanz: 40 Staedte, zufaellige Lage (Koerner 999), 30 Koerner je Verfahren.
 // PSO: Rastrigin d = 5 gegen stetiges Neustart-Bergsteigen.
+//
+// Zaehlweise (fuer ALLE Seiten gleich): jede Zielfunktionsauswertung einer
+// vollen Tour zaehlt 1, und jede Delta-Auswertung eines 2-Opt-, Or-opt- oder
+// 3-Opt-Zuges zaehlt ebenfalls 1 (konservativ: Delta ist in Wirklichkeit O(1),
+// wird also nicht als billiger gutgeschrieben). RR bewertet jeden Nachbarn
+// voll und steigt ab jeder Verbesserung neu an (erste Verbesserung, keine
+// Steilste-Abstieg-Suche); seine Auswertungen zaehlen 1 je Nachbarn.
 
 unit main;
 
@@ -126,6 +133,34 @@ fn CRr(d: int64, f: fn(int64, int64): f64, ctx: int64, budget: int64, seed: int6
   return bestF;
 }
 
+// VND mit Stoerung: 2-Opt -> Or-opt -> 3-Opt-Segmenttausch als Abstiegsfolge
+// (MetaVnd), danach je Runde ein Doppelbruecken-Sprung und erneuter VND-Abstieg;
+// angenommen wird nur Verbesserung. Ohne Stoerung waere es ein einzelner Abstieg.
+fn VndIls(h: int64, p: int64, nbhs: int64, k: int64, start: int64, rounds: int64, seed: int64, out: int64): f64 {
+  var sz: int64 = MetaProblemSize(p);
+  var cur: int64 = alloc(sz);
+  var pert: int64 = alloc(sz);
+  var tmp: int64 = alloc(sz);
+  if (cur == 0 || pert == 0 || tmp == 0) { PrintStr("alloc fehlgeschlagen\n"c); exit(1); }
+  ProbSeed(seed);
+  var fcur: f64 = MetaVnd(p, start, nbhs, k, 1000000000, cur);
+  var r: int64 := 0;
+  while (r < rounds) {
+    TspDoubleBridgeP(cur, pert, h);
+    var f: f64 = MetaVnd(p, pert, nbhs, k, 1000000000, tmp);
+    if (f < fcur) {
+      fcur := f;
+      TspCopyP(tmp, cur, h);
+    }
+    r := r + 1;
+  }
+  TspCopyP(cur, out, h);
+  free(cur, sz);
+  free(pert, sz);
+  free(tmp, sz);
+  return fcur;
+}
+
 fn Rastrigin(state: int64, ctx: int64): f64 {
   var d: int64 = peek64(ctx);
   var s: f64 = 10.0 * (d as f64);
@@ -139,12 +174,13 @@ fn Rastrigin(state: int64, ctx: int64): f64 {
 }
 
 // Paarvergleich eines Verfahrens gegen RR (ueber Koerner), Kriterium siehe Kopf.
-// mid: 0 ILS, 1 Abkuehlen, 2 GA, 3 Tabu, 4 VND.
+// mid: 0 ILS, 1 Abkuehlen, 2 GA, 3 Tabu, 4 VND (alt.), 5 Tabu-Kandidaten, 6 Abkuehlen-Delta, 7 GA memetisch, 8 VND/Or/3-Opt mit Stoerung.
 fn Paired(mid: int64, tag: pchar, seeds: int64, gate: int64): void {
   var start: int64 = alloc(40 * 8);
   var out: int64 = alloc(40 * 8);
   var rout: int64 = alloc(40 * 8);
   var nbhs: int64 = alloc(32);
+  var nbh3: int64 = alloc(48);
   var wins: int64 := 0;
   var losses: int64 := 0;
   var sumF: f64 := 0.0;
@@ -156,6 +192,9 @@ fn Paired(mid: int64, tag: pchar, seeds: int64, gate: int64): void {
     var m: int64 = TspMoveCount(h);
     poke64(nbhs, m); poke64(nbhs + 8, TspMoveApply as int64);
     poke64(nbhs + 16, SwapCount(h)); poke64(nbhs + 24, SwapApply as int64);
+    poke64(nbh3, m); poke64(nbh3 + 8, TspMoveApply as int64);
+    poke64(nbh3 + 16, TspOrOptCount(h)); poke64(nbh3 + 24, TspOrOptMove as int64);
+    poke64(nbh3 + 32, TspSwap3Count(h)); poke64(nbh3 + 40, TspSwap3Move as int64);
     TspRandomP(start, h);
     MetaEvalsReset();
     var fm: f64 := 0.0;
@@ -179,6 +218,24 @@ fn Paired(mid: int64, tag: pchar, seeds: int64, gate: int64): void {
     }
     if (mid == 4) {
       fm := MetaVnd(p, start, nbhs, 2, 1000000000, out);
+    }
+    // Runde 2 (Issue #2850): Kandidatenliste-Tabu, Delta-Abkuehlen,
+    // memetischer GA, VND 2-Opt -> Or-opt -> 3-Opt mit Stoerung.
+    if (mid == 5) {
+      fm := TspTabuCand(h, start, 900, 50, 10, 300 + s, out);
+    }
+    if (mid == 6) {
+      var t0d: f64 = MetaAnnealPT0Estimate(p, start, 200, 0.5, 300 + s);
+      fm := TspAnnealDelta(h, start, t0d, t0d / 100.0, 40000, 300 + s, out);
+    }
+    if (mid == 7) {
+      var gm: int64 = MetaGaNew(p, 60);
+      MetaGaSetMemetic(gm, m, TspMoveApply, 5);
+      fm := MetaGaRun(gm, 150, 300 + s, out);
+      MetaGaFree(gm);
+    }
+    if (mid == 8) {
+      fm := VndIls(h, p, nbh3, 3, start, 50, 300 + s, out);
     }
     var budget: int64 = MetaEvals();
     MetaEvalsReset();
@@ -231,6 +288,10 @@ fn main(): int64 {
   Paired(2, "GA gegen RR"c, 30, 0);
   Paired(3, "Tabu gegen RR"c, 30, 0);
   Paired(4, "VND gegen RR"c, 30, 0);
+  Paired(5, "Tabu-Kandidaten gegen RR"c, 30, 0);
+  Paired(6, "Abkuehlen-Delta gegen RR"c, 30, 0);
+  Paired(7, "GA memetisch gegen RR"c, 30, 0);
+  Paired(8, "VND 2/Or/3-Opt mit Stoerung gegen RR"c, 30, 0);
   PairedPso(30);
   PrintStr("\n"c);
   if (_fails > 0) {
