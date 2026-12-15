@@ -1524,6 +1524,9 @@ pub type Codegen = class {
   mcdcNext:      int64;   // #2943: naechste Entscheidungs-Nummer
   tmrFault:      int64;   // #2924: 1 = --tmr-fault (Testhook TmrFaultR12..14 erlaubt)
   rgDeclCount:   int64;   // #2924: @redundant(register)-Deklarationen in der aktuellen Funktion
+  tmrPruefbits:  int64;   // #2922: --tmr-pruefbits -- CRC-8 je Kopie, Voter waehlt bei 1/1/1 die gueltige
+  tmrCrcEmitted: int64;   // #2922: CRC-Routine schon ins Codeband gelegt
+  tmrCrcAt:      int64;   // #2922: Codeoffset der CRC-Routine
   tmrVarCount:   int64;   // deklarierte @redundant-Variablen
   tmrReadVoted:  int64;   // Lesezugriffe ueber die Mehrheitsentscheidung
   tmrWriteTriple:int64;   // Schreibzugriffe in alle drei Kopien
@@ -2886,6 +2889,7 @@ pub type Codegen = class {
   // vollstaendig ist.
   fn cg_emitGlobalRead(name: pchar, nlen: int64, doff: int64) {
     if (self.cg_isGlobalRedundant(self.cg_findGlobalIdx(name, nlen)) != 0) {
+      if (self.tmrPruefbits != 0) { self.cg_emitTmrReadCrc(1, doff, CG_TMR_STRIDE, doff + 8); self.tmrReadVoted += 1; return; }   // #2922
       self.cg_emitTmrReadGlobal(doff);
       self.tmrReadVoted += 1;
       return;
@@ -2896,6 +2900,7 @@ pub type Codegen = class {
   // #1141: Schreibzugriff — alle drei Kopien.
   fn cg_emitGlobalWrite(name: pchar, nlen: int64, doff: int64) {
     if (self.cg_isGlobalRedundant(self.cg_findGlobalIdx(name, nlen)) != 0) {
+      if (self.tmrPruefbits != 0) { self.cg_emitTmrWriteCrc(1, doff, CG_TMR_STRIDE, doff + 8); self.tmrWriteTriple += 1; return; }   // #2922
       self.cg_storeRaxGlobal(doff);
       self.cg_storeRaxGlobal(doff + CG_TMR_STRIDE);
       self.cg_storeRaxGlobal(doff + 2 * CG_TMR_STRIDE);
@@ -2969,6 +2974,196 @@ pub type Codegen = class {
     cg_patchRel8(self.code, jD, self.codeLen);
     cg_patchRel8(self.code, jE, self.codeLen);
     cg_patchRel8(self.code, jF, self.codeLen);
+  }
+
+  // #2922: Pruefbits. Jede Kopie traegt ein CRC-8 (Polynom 0x07, Init 0,
+  // Bytes LSB zuerst) in einem eigenen Byte. Lokal liegen die drei Bytes unter
+  // den Kopien (off-24..off-22, Block 32 statt 24 Byte). Global liegen sie im
+  // Nullbereich hinter dem Slot (doff+8..doff+10), der ohnehin reserviert ist,
+  // das Datenlayout bleibt damit gleich. Ohne --tmr-pruefbits wird nichts davon
+  // emittiert.
+  // Speicherzugriff auf eine Kopie: lokal rbp-relativ (disp32), global rip-relativ
+  // mit Patch. reg ist das ModRM-reg-Feld (0 = rax/al, 1 = rcx, 2 = rdx).
+  fn cg_tmrMemDisp(reg: int64, isG: int64, loc: int64) {
+    if (isG != 0) {
+      self.cg_e8(0x05 | (reg << 3));
+      var pp: int64 := self.codeLen;
+      self.cg_e32(0);
+      self.cg_addPatch(pp, loc, 0, CG_PATCH_STR);
+    } else {
+      self.cg_e8(0x85 | (reg << 3));
+      self.cg_e32(loc);
+    }
+  }
+
+  fn cg_tmrLdQ(reg: int64, isG: int64, loc: int64) {
+    self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_tmrMemDisp(reg, isG, loc);   // mov reg,[m]
+  }
+
+  fn cg_tmrStQ(reg: int64, isG: int64, loc: int64) {
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_tmrMemDisp(reg, isG, loc);   // mov [m],reg
+  }
+
+  fn cg_tmrStAlB(isG: int64, loc: int64) {
+    self.cg_e8(0x88); self.cg_tmrMemDisp(0, isG, loc);                         // mov byte [m],al
+  }
+
+  fn cg_tmrCmpAlB(isG: int64, loc: int64) {
+    self.cg_e8(0x3A); self.cg_tmrMemDisp(0, isG, loc);                         // cmp al,byte [m]
+  }
+
+  // #2922: CRC-8 (Polynom 0x07, Init 0) ueber den 8-Byte-Wert, LSB zuerst. Dieselbe
+  // Rechnung wie die Routine cg_emitTmrCrcCall -- die beiden muessen uebereinstimmen.
+  fn cg_tmrCrc8Wert(v: int64): int64 {
+    var c: int64 := 0;
+    var i: int64 := 0;
+    while (i < 8) {
+      c := c ^ ((v >> (i * 8)) & 255);
+      var b: int64 := 0;
+      while (b < 8) {
+        if ((c & 128) != 0) { c := ((c << 1) ^ 7) & 255; }
+        else { c := (c << 1) & 255; }
+        b += 1;
+      }
+      i += 1;
+    }
+    return c;
+  }
+
+  // Jcc rel32 (0F op) bzw. JMP rel32 (E9): gibt die Position des rel32 zurueck.
+  fn cg_tmrJcc32(op: int64): int64 {
+    self.cg_e8(0x0F); self.cg_e8(op);
+    var pos: int64 := self.codeLen;
+    self.cg_e32(0);
+    return pos;
+  }
+
+  fn cg_tmrJmp32(): int64 {
+    self.cg_e8(0xE9);
+    var pos: int64 := self.codeLen;
+    self.cg_e32(0);
+    return pos;
+  }
+
+  fn cg_tmrPatch32(pos: int64, ziel: int64) {
+    poke32(self.code + pos, ziel - (pos + 4));
+  }
+
+  // CRC-8 ueber den 8-Byte-Wert in rax (LSB zuerst), Ergebnis in al. Die Routine
+  // liegt einmal im Codeband, hinter einem Sprung; jede Stelle ruft sie per call.
+  // Sichert rcx, rdx und rsi. Bitweise: crc ^= Byte; acht mal links schieben,
+  // bei gesetztem MSB mit 0x07 verknuepfen.
+  fn cg_emitTmrCrcCall() {
+    if (self.tmrCrcEmitted == 0) {
+      self.tmrCrcEmitted := 1;
+      var jo: int64 := self.cg_tmrJmp32();
+      self.tmrCrcAt := self.codeLen;
+      self.cg_e8(0x51); self.cg_e8(0x52); self.cg_e8(0x56);                   // push rcx, rdx, rsi
+      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC2);                   // mov rdx,rax
+      self.cg_e8(0x31); self.cg_e8(0xC0);                                     // xor eax,eax
+      self.cg_e8(0xB9); self.cg_e32(8);                                       // mov ecx,8
+      self.cg_e8(0x30); self.cg_e8(0xD0);                                     // L_byte: xor al,dl
+      self.cg_e8(0xBE); self.cg_e32(8);                                       // mov esi,8
+      self.cg_e8(0xA8); self.cg_e8(0x80);                                     // L_bit: test al,0x80
+      self.cg_e8(0x74); self.cg_e8(0x06);                                     // jz L_shift (+6)
+      self.cg_e8(0xD0); self.cg_e8(0xE0);                                     // shl al,1
+      self.cg_e8(0x34); self.cg_e8(0x07);                                     // xor al,7
+      self.cg_e8(0xEB); self.cg_e8(0x02);                                     // jmp L_nb (+2)
+      self.cg_e8(0xD0); self.cg_e8(0xE0);                                     // L_shift: shl al,1
+      self.cg_e8(0xFF); self.cg_e8(0xCE);                                     // L_nb: dec esi
+      self.cg_e8(0x75); self.cg_e8(0xF0);                                     // jnz L_bit (-16)
+      self.cg_e8(0x48); self.cg_e8(0xC1); self.cg_e8(0xEA); self.cg_e8(0x08); // shr rdx,8
+      self.cg_e8(0xFF); self.cg_e8(0xC9);                                     // dec ecx
+      self.cg_e8(0x75); self.cg_e8(0xE1);                                     // jnz L_byte (-31)
+      self.cg_e8(0x5E); self.cg_e8(0x5A); self.cg_e8(0x59);                   // pop rsi, rdx, rcx
+      self.cg_e8(0xC3);                                                       // ret
+      self.cg_tmrPatch32(jo, self.codeLen);
+    }
+    self.cg_e8(0xE8);                                                         // call rel32
+    self.cg_e32(self.tmrCrcAt - (self.codeLen + 4));
+  }
+
+  // Schreibzugriff mit Pruefbits: Wert in rax in alle drei Kopien, CRC je Kopie.
+  // rax bleibt der Wert.
+  fn cg_emitTmrWriteCrc(isG: int64, base: int64, stride: int64, crcBase: int64) {
+    var k: int64 := 0;
+    while (k < 3) { self.cg_tmrStQ(0, isG, base + k * stride); k += 1; }
+    self.cg_emitTmrCrcCall();                                                 // al = crc(rax)
+    k := 0;
+    while (k < 3) { self.cg_tmrStAlB(isG, crcBase + k); k += 1; }
+    self.cg_tmrLdQ(0, isG, base);
+  }
+
+  // #2922: Lesen mit Pruefbits. Mehrheit wie cg_emitTmrRead; liegen alle drei
+  // verschieden vor, nimmt der Voter die erste Kopie mit gueltigem CRC (heilt
+  // die anderen). Keine gueltige: Abbruch wie #2912. Danach schreibt er Wert und
+  // CRC in alle drei Kopien. Ergebnis in rax.
+  fn cg_emitTmrReadCrc(isG: int64, base: int64, stride: int64, crcBase: int64) {
+    var zdoff: int64 := self.cg_tmrZaehlerDoff();                              // #2914
+    self.cg_tmrLdQ(0, isG, base);                                              // rax = A
+    self.cg_tmrLdQ(2, isG, base + stride);                                     // rdx = B
+    self.cg_tmrLdQ(1, isG, base + 2 * stride);                                 // rcx = C
+    self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xD0);                      // cmp rax,rdx
+    var jAB: int64 := self.cg_tmrJcc32(0x84);
+    self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC8);                      // cmp rax,rcx
+    var jAC: int64 := self.cg_tmrJcc32(0x84);
+    self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xCA);                      // cmp rdx,rcx
+    var jBC: int64 := self.cg_tmrJcc32(0x84);
+    // 1/1/1: erste Kopie mit gueltigem CRC
+    var pk0: int64 := 0; var pk1: int64 := 0; var pk2: int64 := 0;
+    var k: int64 := 0;
+    while (k < 3) {
+      self.cg_tmrLdQ(0, isG, base + k * stride);
+      self.cg_emitTmrCrcCall();                                                // al = crc(Kopie k)
+      self.cg_tmrCmpAlB(isG, crcBase + k);
+      if (k == 0) { pk0 := self.cg_tmrJcc32(0x84); }
+      if (k == 1) { pk1 := self.cg_tmrJcc32(0x84); }
+      if (k == 2) { pk2 := self.cg_tmrJcc32(0x84); }
+      k += 1;
+    }
+    var msg: pchar := "lyxc: TMR ohne Mehrheit, alle drei Kopien verschieden\n"c;
+    var msgOff: int64 := self.dataLen;
+    var mi: int64 := 0;
+    while (peek8(msg + mi) != 0) { self.cg_edata(peek8(msg + mi)); mi := mi + 1; }
+    self.cg_edata(0);
+    self.cg_emitLeaRdiData(msgOff);
+    self.cg_emitPanicBody();
+    // Sprungziele der gueltigen Kopie und der Mehrheitszweige
+    var jStore: int64 := 0; var jStore2: int64 := 0; var jStore3: int64 := 0;
+    var jStoreAB: int64 := 0;
+    self.cg_tmrPatch32(pk0, self.codeLen);
+    self.cg_tmrLdQ(0, isG, base);
+    if (zdoff >= 0) { self.cg_emitTmrZaehlen(zdoff); }
+    jStore := self.cg_tmrJmp32();
+    self.cg_tmrPatch32(pk1, self.codeLen);
+    self.cg_tmrLdQ(0, isG, base + stride);
+    if (zdoff >= 0) { self.cg_emitTmrZaehlen(zdoff); }
+    jStore2 := self.cg_tmrJmp32();
+    self.cg_tmrPatch32(pk2, self.codeLen);
+    self.cg_tmrLdQ(0, isG, base + 2 * stride);
+    if (zdoff >= 0) { self.cg_emitTmrZaehlen(zdoff); }
+    jStore3 := self.cg_tmrJmp32();
+    // a_eq_b: A==B -- C gleich? sonst C heilen
+    self.cg_tmrPatch32(jAB, self.codeLen);
+    self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC8);                      // cmp rax,rcx
+    jStoreAB := self.cg_tmrJcc32(0x84);
+    if (zdoff >= 0) { self.cg_emitTmrZaehlen(zdoff); }
+    var jStore4: int64 := self.cg_tmrJmp32();
+    // A==C, B verschieden: rax=A bleibt, B heilen
+    self.cg_tmrPatch32(jAC, self.codeLen);
+    if (zdoff >= 0) { self.cg_emitTmrZaehlen(zdoff); }
+    var jStore5: int64 := self.cg_tmrJmp32();
+    // B==C, A verschieden: rax=B
+    self.cg_tmrPatch32(jBC, self.codeLen);
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xD0);                      // mov rax,rdx
+    if (zdoff >= 0) { self.cg_emitTmrZaehlen(zdoff); }
+    var jStore6: int64 := self.cg_tmrJmp32();
+    // store: Wert und CRC in alle drei Kopien
+    var st: int64 := self.codeLen;
+    self.cg_tmrPatch32(jStore, st); self.cg_tmrPatch32(jStore2, st); self.cg_tmrPatch32(jStore3, st);
+    self.cg_tmrPatch32(jStoreAB, st); self.cg_tmrPatch32(jStore4, st); self.cg_tmrPatch32(jStore5, st);
+    self.cg_tmrPatch32(jStore6, st);
+    self.cg_emitTmrWriteCrc(isG, base, stride, crcBase);
   }
 
   // Global variable table helpers
@@ -16695,6 +16890,7 @@ pub type Codegen = class {
         var ridx: int64 := self.cg_findLocalIdx(name, nlen);
         if (ridx >= 0 && self.cg_isLocalRedundant(ridx) != 0) {
           if (self.cg_isLocalRegRedundant(ridx) != 0) { self.cg_emitTmrRegRead(); }   // #2924
+          else if (self.tmrPruefbits != 0) { self.cg_emitTmrReadCrc(0, off - 16, 8, off - 24); }   // #2922
           else { self.cg_emitTmrRead(off - 16, off - 8, off); }
           self.tmrReadVoted += 1;   // #1141
         } else {
@@ -25536,11 +25732,17 @@ pub type Codegen = class {
         poke8(self.localIsRedundant + localIdx, 1);
         self.tmrVarCount += 1;   // #1141
         // Reserve 2 extra stack slots (A and B) below the C slot
-        self.frameSize += 16;
-        // Write value to A, B, C
-        self.cg_storeRax(off - 16);  // A (lowest addr, @x returns &A)
-        self.cg_storeRax(off - 8);   // B = &A + 8
-        self.cg_storeRax(off);       // C = &A + 16
+        if (self.tmrPruefbits != 0) {
+          // #2922: 32 Byte je Variable -- die drei CRC-Bytes liegen bei off-24..off-22.
+          self.frameSize += 24;
+          self.cg_emitTmrWriteCrc(0, off - 16, 8, off - 24);
+        } else {
+          self.frameSize += 16;
+          // Write value to A, B, C
+          self.cg_storeRax(off - 16);  // A (lowest addr, @x returns &A)
+          self.cg_storeRax(off - 8);   // B = &A + 8
+          self.cg_storeRax(off);       // C = &A + 16
+        }
       } else {
         self.cg_storeRax(off);
       }
@@ -25732,9 +25934,13 @@ pub type Codegen = class {
             self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xC6);
           } else if (lidx >= 0 && self.cg_isLocalRedundant(lidx) != 0) {
             self.tmrWriteTriple += 1;   // #1141
-            self.cg_storeRax(off - 16);  // A
-            self.cg_storeRax(off - 8);   // B
-            self.cg_storeRax(off);
+            if (self.tmrPruefbits != 0) {
+              self.cg_emitTmrWriteCrc(0, off - 16, 8, off - 24);   // #2922
+            } else {
+              self.cg_storeRax(off - 16);  // A
+              self.cg_storeRax(off - 8);   // B
+              self.cg_storeRax(off);
+            }
           } else {
             self.cg_storeRax(off);
           }
@@ -36140,6 +36346,12 @@ pub type Codegen = class {
             if (gRedundant != 0) {
               poke64(self.data + doff + CG_TMR_STRIDE,  gInit);
               poke64(self.data + doff + 2 * CG_TMR_STRIDE, gInit);
+              if (self.tmrPruefbits != 0) {   // #2922: CRC je Kopie schon im Startwert
+                var gCrc: int64 := self.cg_tmrCrc8Wert(gInit);
+                poke8(self.data + doff + 8, gCrc);
+                poke8(self.data + doff + 9, gCrc);
+                poke8(self.data + doff + 10, gCrc);
+              }
             }
           } else if (ik == CGN_CLOSURE) {
             // #1589: anonyme Funktion als globaler Startwert. Faengt sie nichts
