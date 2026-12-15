@@ -1522,6 +1522,8 @@ pub type Codegen = class {
   mcdcMap:       int64;   // #2943: Paare (AST-Knoten, Nummer) -- eine Entscheidung behaelt ihre Nummer
   mcdcMapN:      int64;   // #2943: Anzahl der Paare in mcdcMap
   mcdcNext:      int64;   // #2943: naechste Entscheidungs-Nummer
+  tmrFault:      int64;   // #2924: 1 = --tmr-fault (Testhook TmrFaultR12..14 erlaubt)
+  rgDeclCount:   int64;   // #2924: @redundant(register)-Deklarationen in der aktuellen Funktion
   tmrVarCount:   int64;   // deklarierte @redundant-Variablen
   tmrReadVoted:  int64;   // Lesezugriffe ueber die Mehrheitsentscheidung
   tmrWriteTriple:int64;   // Schreibzugriffe in alle drei Kopien
@@ -2544,6 +2546,70 @@ pub type Codegen = class {
   fn cg_isLocalRedundant(idx: int64): int64 {
     if (idx < 0) { return 0; }
     return peek8(self.localIsRedundant + idx) as int64;
+  }
+
+  // #2924: Scan eines Rumpfes. Bit 1 = eine @redundant(register)-Deklaration, Bit 2 =
+  // ein asm-Block. Geht durch Kinder und Geschwister; verschachtelte Funktionen zaehlen
+  // mit (konservativ: sie belegen dieselben Register).
+  fn cg_regScan(n: int64): int64 {
+    var r: int64 := 0;
+    var c: int64 := n;
+    while (c >= 0) {
+      if (self.cg_nkind(c) == CGN_VAR_DECL && (self.cg_nival(c) & 16) != 0) { r := r | 1; }
+      if (self.cg_nkind(c) == CGN_ASM) { r := r | 2; }
+      r := r | self.cg_regScan(self.cg_nc0(c)) | self.cg_regScan(self.cg_nc1(c)) | self.cg_regScan(self.cg_nc2(c));
+      c := self.cg_nnext(c);
+    }
+    return r;
+  }
+
+  // #2924: 2 = Kopie-Register (r12..r14), 1 = Speicher, 0 = keine TMR-Variable.
+  fn cg_isLocalRegRedundant(idx: int64): int64 {
+    if (idx < 0) { return 0; }
+    if (peek8(self.localIsRedundant + idx) == 2) { return 1; }
+    return 0;
+  }
+
+  // #2924: Register-Voter ueber r12 (A), r13 (B), r14 (C); Ergebnis in rax, Heilung im
+  // Register. 1/1/1 bricht ab wie der Speicher-Voter (#2912). Heilungen zaehlt #2914.
+  fn cg_emitTmrRegRead() {
+    var zdoff: int64 := self.cg_tmrZaehlerDoff();
+    var jL1: int64 := 0; var jL2: int64 := 0; var jPan: int64 := 0;
+    var jDone: int64 := 0; var jDone2: int64 := 0; var jDone3: int64 := 0; var jDone4: int64 := 0;
+    self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0xE0);     // mov rax, r12
+    self.cg_e8(0x4D); self.cg_e8(0x39); self.cg_e8(0xEC);     // cmp r12, r13
+    self.cg_e8(0x0F); self.cg_e8(0x85); jL1 := self.codeLen; self.cg_e32(0);   // jne L1
+    self.cg_e8(0x4D); self.cg_e8(0x39); self.cg_e8(0xE6);     // cmp r14, r12
+    self.cg_e8(0x0F); self.cg_e8(0x84); jDone := self.codeLen; self.cg_e32(0);  // je done (alle gleich)
+    self.cg_e8(0x4D); self.cg_e8(0x89); self.cg_e8(0xE6);     // mov r14, r12 (Heilung C)
+    self.cg_emitTmrZaehlen(zdoff);
+    self.cg_e8(0xE9); jDone2 := self.codeLen; self.cg_e32(0);  // jmp done
+    poke32(self.code + jL1, self.codeLen - jL1 - 4);
+    self.cg_e8(0x4D); self.cg_e8(0x39); self.cg_e8(0xF4);     // cmp r12, r14
+    self.cg_e8(0x0F); self.cg_e8(0x85); jL2 := self.codeLen; self.cg_e32(0);   // jne L2
+    self.cg_e8(0x4D); self.cg_e8(0x89); self.cg_e8(0xE5);     // mov r13, r12 (Heilung B)
+    self.cg_emitTmrZaehlen(zdoff);
+    self.cg_e8(0xE9); jDone3 := self.codeLen; self.cg_e32(0);  // jmp done
+    poke32(self.code + jL2, self.codeLen - jL2 - 4);
+    self.cg_e8(0x4D); self.cg_e8(0x39); self.cg_e8(0xF5);     // cmp r13, r14
+    self.cg_e8(0x0F); self.cg_e8(0x85); jPan := self.codeLen; self.cg_e32(0);   // jne panic
+    self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0xE8);     // mov rax, r13 (B==C gewinnt)
+    self.cg_e8(0x4D); self.cg_e8(0x89); self.cg_e8(0xEC);     // mov r12, r13 (Heilung A)
+    self.cg_emitTmrZaehlen(zdoff);
+    self.cg_e8(0xE9); jDone4 := self.codeLen; self.cg_e32(0);  // jmp done
+    poke32(self.code + jPan, self.codeLen - jPan - 4);
+    var mRg: pchar := "lyxc: TMR ohne Mehrheit, alle drei Kopien verschieden\n"c;
+    var mRgOff: int64 := self.dataLen;
+    var rgM: int64 := 0;
+    while (peek8(mRg + rgM) != 0) { self.cg_edata(peek8(mRg + rgM)); rgM := rgM + 1; }
+    self.cg_edata(0);
+    self.cg_emitLeaRdiData(mRgOff);
+    self.cg_emitPanicBody();
+    var doneAt: int64 := self.codeLen;
+    poke32(self.code + jDone, doneAt - jDone - 4);
+    poke32(self.code + jDone2, doneAt - jDone2 - 4);
+    poke32(self.code + jDone3, doneAt - jDone3 - 4);
+    poke32(self.code + jDone4, doneAt - jDone4 - 4);
   }
 
   // #2943: Zaehlerblock fuer --mcdc-laufzeit. 8192 Entscheidungen zu je 16 Byte
@@ -11256,6 +11322,33 @@ pub type Codegen = class {
       EPrintStrLn("lyxc: interner Fehler (#2114): Registerzuteilung einer Funktion noch aktiv"c);
       exit(70);
     }
+    // #2924: @redundant(register) belegt r12..r14 fuer die ganze Funktion. Die Zuteilung
+    // der Locals entfaellt dort; die Sicherung im Prolog/Epilog laeuft ueber rlTab
+    // (drei Eintraege ohne Bindung, Knoten -1 trifft kein echtes Local).
+    self.rgDeclCount := 0;
+    var rgSc: int64 := self.cg_regScan(self.cg_nc2(fni));
+    if ((rgSc & 2) != 0 && (rgSc & 1) != 0) {
+      EPrintStrLn("error: @redundant(register) und asm-Block in derselben Funktion -- asm schaltet r12..r14 ab"c);
+      exit(1);
+    }
+    if ((rgSc & 1) != 0) {
+      if (self.debugMode != 0 || self.debugInfoEnabled != 0 || self.cg_nestIdx(fni) >= 0 || self.closureEnvPtrOff != 0) {
+        EPrintStrLn("error: @redundant(register) braucht eine einfache Funktion (ohne --debug, Verschachtelung, Abschluss)"c);
+        exit(1);
+      }
+      self.rlTab := alloc(3 * 48);
+      self.rlKnoten := alloc(3 * 8);
+      var rgI: int64 := 0;
+      while (rgI < 3) {
+        var rgB: int64 := self.rlTab + rgI * 48;
+        poke64(rgB, 0); poke64(rgB + 8, 0); poke64(rgB + 16, 0); poke64(rgB + 24, 0);
+        poke64(rgB + 32, alloc(8 * 8)); poke64(rgB + 40, 8);
+        poke64(self.rlKnoten + rgI * 8, 0 - 1);
+        rgI += 1;
+      }
+      self.rlAnz := 3;
+      return;
+    }
     if (self.debugMode != 0 || self.debugInfoEnabled != 0) { return; }
     if (self.cg_nestIdx(fni) >= 0) { return; }
     if (self.closureEnvPtrOff != 0) { return; }
@@ -16601,7 +16694,8 @@ pub type Codegen = class {
         // Layout: A=off-16 (lowest addr/@x), B=off-8, C=off
         var ridx: int64 := self.cg_findLocalIdx(name, nlen);
         if (ridx >= 0 && self.cg_isLocalRedundant(ridx) != 0) {
-          self.cg_emitTmrRead(off - 16, off - 8, off);
+          if (self.cg_isLocalRegRedundant(ridx) != 0) { self.cg_emitTmrRegRead(); }   // #2924
+          else { self.cg_emitTmrRead(off - 16, off - 8, off); }
           self.tmrReadVoted += 1;   // #1141
         } else {
           self.cg_loadRax(off);
@@ -16992,6 +17086,10 @@ pub type Codegen = class {
             // WP-B1: @redundant vars → return address of slot A (off-16, lowest addr)
             var addrOff0: int64 := ioff0;
             var iridx0: int64 := self.cg_findLocalIdx(iname0, ilen0);
+            if (iridx0 >= 0 && self.cg_isLocalRegRedundant(iridx0) != 0) {
+              EPrintStrLn("error: @x auf @redundant(register) -- die Kopien liegen in Registern, es gibt keine Adresse"c);
+              exit(1);
+            }
             if (iridx0 >= 0 && self.cg_isLocalRedundant(iridx0) != 0) {
               addrOff0 := ioff0 - 16;
               self.cg_tmrBypassAt(iname0, ilen0);   // #1141
@@ -23598,6 +23696,12 @@ pub type Codegen = class {
       if (mbOff == 0) { self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x00); }          // mov rax,[rax]
       else { self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x40); self.cg_e8(0x08); }   // mov rax,[rax+8]
 
+    } else if (self.cg_seq(fname, fnlen, "TmrFaultR12", 11) || self.cg_seq(fname, fnlen, "TmrFaultR13", 11) || self.cg_seq(fname, fnlen, "TmrFaultR14", 11)) {
+      // #2924: Testhook -- kippt Bit 0 der Kopie in r12/r13/r14 (xor r, 1). Nur mit --tmr-fault.
+      if (self.tmrFault == 0) { EPrintStrLn("error: TmrFaultR12/13/14 brauchen --tmr-fault"c); exit(1); }
+      if (self.cg_seq(fname, fnlen, "TmrFaultR12", 11)) { self.cg_e8(0x49); self.cg_e8(0x83); self.cg_e8(0xF4); self.cg_e8(0x01); }
+      else if (self.cg_seq(fname, fnlen, "TmrFaultR13", 11)) { self.cg_e8(0x49); self.cg_e8(0x83); self.cg_e8(0xF5); self.cg_e8(0x01); }
+      else { self.cg_e8(0x49); self.cg_e8(0x83); self.cg_e8(0xF6); self.cg_e8(0x01); }
     } else if (self.cg_seq(fname, fnlen, "is_tmr", 6)) {
       // #2909: is_tmr(x) -- 1, wenn x eine @redundant-Variable ist, sonst 0. Eine
       // Konstante zur Uebersetzungszeit; nur fuer einen Bezeichner, alles andere
@@ -25415,7 +25519,20 @@ pub type Codegen = class {
       // WP-B1: @redundant vars need 3 slots; mark + write all copies
       // Layout: A=off-16 (lowest addr, @x returns this), B=off-8, C=off
       var isRedundant: int64 := (self.cg_nival(ni) & 4) != 0;
-      if (isRedundant != 0) {
+      var isRegRed: int64 := (self.cg_nival(ni) & 16) != 0;
+      if (isRegRed != 0) {
+        // #2924: alle drei Kopien in r12..r14 (rax ist der Wert). Eine je Funktion.
+        if (self.rgDeclCount >= 1) {
+          EPrintStrLn("error: @redundant(register): hoechstens eine solche Variable je Funktion"c);
+          exit(1);
+        }
+        self.rgDeclCount += 1;
+        poke8(self.localIsRedundant + localIdx, 2);
+        self.tmrVarCount += 1;
+        self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xC4);   // mov r12, rax
+        self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xC5);   // mov r13, rax
+        self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xC6);   // mov r14, rax
+      } else if (isRedundant != 0) {
         poke8(self.localIsRedundant + localIdx, 1);
         self.tmrVarCount += 1;   // #1141
         // Reserve 2 extra stack slots (A and B) below the C slot
@@ -25608,7 +25725,12 @@ pub type Codegen = class {
         if (off != 0) {
           // WP-B1: @redundant vars write all 3 copies (A=off-16, B=off-8, C=off)
           var lidx: int64 := self.cg_findLocalIdx(name, nlen);
-          if (lidx >= 0 && self.cg_isLocalRedundant(lidx) != 0) {
+          if (lidx >= 0 && self.cg_isLocalRegRedundant(lidx) != 0) {   // #2924: alle drei Kopien in r12..r14
+            self.tmrWriteTriple += 1;
+            self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xC4);
+            self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xC5);
+            self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xC6);
+          } else if (lidx >= 0 && self.cg_isLocalRedundant(lidx) != 0) {
             self.tmrWriteTriple += 1;   // #1141
             self.cg_storeRax(off - 16);  // A
             self.cg_storeRax(off - 8);   // B
