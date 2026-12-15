@@ -18170,6 +18170,65 @@ pub type Codegen = class {
     self.cg_zeroRax();
   }
 
+  // #3127: Text fester Laenge auf stderr -- ueber denselben Helfer wie EPrint
+  // (CG_H_EPRINTSTR), also auch unter win64 ohne rohen Syscall.
+  fn cg_inspText(t: pchar, n: int64) {
+    var off: int64 := self.dataLen;
+    var i: int64 := 0;
+    while (i < n) { self.cg_edata(StrCharAt(t, i)); i := i + 1; }
+    self.cg_edata(0);
+    self.cg_emitLeaRdiData(off);
+    var pp: int64 := self.cg_emitCall();
+    self.cg_helferRel32(pp, CG_H_EPRINTSTR);
+  }
+
+  // #3127: Ist das Argument ein Aggregat, dessen Wert die Zahl am Register
+  // NICHT ist? Feste und dynamische Arrays, Maps, Structs und Klassen: im
+  // Register steht die Adresse des Kopfes. Dieselbe Frage beantwortet
+  // _inspAggregat im IR-Weg -- die beiden muessen uebereinstimmen. Ein Alias
+  // auf einen Grundtyp (`type date = int64`) ist KEIN Aggregat.
+  fn cg_inspAggregat(ni: int64): int64 {
+    if (self.cg_nkind(ni) != CGN_IDENT) { return 0; }
+    if (self.cg_identIsArray(ni) != 0) { return 1; }
+    if (self.cg_localIsMap(ni) != 0) { return 1; }
+    var idx: int64 := self.cg_findLocalIdx(self.cg_nsval(ni), self.cg_nslen(ni));
+    if (idx < 0) { return 0; }
+    var tb: int64 := self.localTypes + idx * CG_LOCTYPE_SZ;
+    var tp: pchar := peek64(tb) as pchar;
+    var tl: int64 := peek64(tb + CG_LOCTYPE_OFF_LEN);
+    if (tp == 0 as pchar || tl <= 0) { return 0; }
+    if (self.cg_findClass(tp, tl) >= 0) { return 1; }
+    return 0;
+  }
+
+  // #3127: Inspect(x) -> stderr: `[Inspect:name] wert`. Bis 1.3.4D wurde der
+  // Wert IMMER als vorzeichenbehaftete Dezimalzahl ausgegeben: pchar als
+  // Adresse, f64 als Bitmuster, bool als 1, ein Array als Kopfadresse. Die
+  // Typbestimmung gibt es laengst -- Print/EPrint entscheiden ueber
+  // cg_inferPrintType --, Inspect ging nur nie durch sie. Jetzt ist es
+  // dieselbe Ausgabe wie EPrintLn(x) nach dem Praefix. Aggregate werden als
+  // Adresse gekennzeichnet, damit sie nicht wie ein Wert aussehen.
+  fn cg_genInspect(argNode: int64) {
+    self.cg_inspText("[Inspect:"c, 9);
+    if (self.cg_nkind(argNode) == CGN_IDENT) {
+      self.cg_inspText(self.cg_nsval(argNode), self.cg_nslen(argNode));
+    } else {
+      self.cg_inspText("?"c, 1);
+    }
+    self.cg_inspText("] "c, 2);
+    if (self.cg_inspAggregat(argNode) != 0) {
+      self.cg_inspText("<Adresse "c, 9);
+      self.cg_genExpr(argNode);
+      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC7);   // mov rdi, rax
+      var ppA: int64 := self.cg_emitCall();
+      self.cg_helferRel32(ppA, CG_H_EPRINTINT);
+      self.cg_inspText(">\n"c, 2);
+      self.cg_zeroRax();
+      return;
+    }
+    self.cg_genPrintMulti(argNode, 1, 1);
+  }
+
   // #1012: Printf(fmt, a1, a2, …) — Formatausgabe im x86-Codegen.
   //
   // Der Formatstring wird zur ÜBERSETZUNGSZEIT zerlegt: jeder Literalabschnitt
@@ -19981,6 +20040,11 @@ pub type Codegen = class {
       // eigene Ausgaberoutine bekommt.
       if (self.cg_seq(fname, fnlen, "Printf", 6)) {
         self.cg_genPrintf(argNode, self.cg_nnext(argNode));
+        return;
+      }
+      // #3127: Inspect(x) -- typgerecht, nicht immer als Dezimalzahl.
+      if (self.cg_seq(fname, fnlen, "Inspect", 7) && argNode >= 0) {
+        self.cg_genInspect(argNode);
         return;
       }
       // EPrint / EPrintLn multi-arg to stderr (WP-OUT-02)
@@ -22377,62 +22441,10 @@ pub type Codegen = class {
       self.cg_zeroRax();
 
     } else if (self.cg_seq(fname, fnlen, "Inspect", 7)) {
-      // WP-BC-39: Inspect(expr) → stderr: "[Inspect:varname] value\n"
-      // rdi = value to inspect (first argument, already popped)
-      self.cg_e8(0x57);  // push rdi  (save value)
-
-      // Emit prefix "[Inspect:" into data section and write to stderr
-      var inspPrefOff: int64 := self.dataLen;
-      self.cg_edata(91);  self.cg_edata(73);  self.cg_edata(110); // [In
-      self.cg_edata(115); self.cg_edata(112); self.cg_edata(101); // spe
-      self.cg_edata(99);  self.cg_edata(116); self.cg_edata(58);  // ct:
-      self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x35);
-      var inspPP1: int64 := self.codeLen; self.cg_e32(0);
-      self.cg_addPatch(inspPP1, inspPrefOff, 0, CG_PATCH_STR);
-      self.cg_e8(0xBA); self.cg_e8(9); self.cg_e8(0); self.cg_e8(0); self.cg_e8(0);  // mov edx, 9
-      self.cg_e8(0xBF); self.cg_e8(2); self.cg_e8(0); self.cg_e8(0); self.cg_e8(0);  // mov edi, 2 (stderr)
-      self.cg_e8(0xB8); self.cg_e8(1); self.cg_e8(0); self.cg_e8(0); self.cg_e8(0);  // mov eax, 1
-      self.cg_e8(0x0F); self.cg_e8(0x05);  // syscall
-
-      // Emit variable name (use ident name if first arg is an ident, else "?")
-      var inspNameOff: int64 := self.dataLen;
-      var inspNameLen: int64 := 1;
-      var inspArgNd: int64 := self.cg_nc0(ni);
-      if (inspArgNd >= 0 && self.cg_nkind(inspArgNd) == CGN_IDENT) {
-        var inspNm: pchar := self.cg_nsval(inspArgNd);
-        inspNameLen := self.cg_nslen(inspArgNd);
-        var inspNi: int64 := 0;
-        while (inspNi < inspNameLen) {
-          self.cg_edata(StrCharAt(inspNm, inspNi));
-          inspNi += 1;
-        }
-      } else {
-        self.cg_edata(63);  // '?'
-      }
-      // Write name to stderr
-      self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x35);
-      var inspPP2: int64 := self.codeLen; self.cg_e32(0);
-      self.cg_addPatch(inspPP2, inspNameOff, 0, CG_PATCH_STR);
-      self.cg_e8(0xBA); self.cg_e32(inspNameLen);                                     // mov edx, nameLen
-      self.cg_e8(0xBF); self.cg_e8(2); self.cg_e8(0); self.cg_e8(0); self.cg_e8(0);  // mov edi, 2
-      self.cg_e8(0xB8); self.cg_e8(1); self.cg_e8(0); self.cg_e8(0); self.cg_e8(0);  // mov eax, 1
-      self.cg_e8(0x0F); self.cg_e8(0x05);  // syscall
-
-      // Emit suffix "] " and write to stderr
-      var inspSufOff: int64 := self.dataLen;
-      self.cg_edata(93); self.cg_edata(32);  // "] "
-      self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x35);
-      var inspPP3: int64 := self.codeLen; self.cg_e32(0);
-      self.cg_addPatch(inspPP3, inspSufOff, 0, CG_PATCH_STR);
-      self.cg_e8(0xBA); self.cg_e8(2); self.cg_e8(0); self.cg_e8(0); self.cg_e8(0);  // mov edx, 2
-      self.cg_e8(0xBF); self.cg_e8(2); self.cg_e8(0); self.cg_e8(0); self.cg_e8(0);  // mov edi, 2
-      self.cg_e8(0xB8); self.cg_e8(1); self.cg_e8(0); self.cg_e8(0); self.cg_e8(0);  // mov eax, 1
-      self.cg_e8(0x0F); self.cg_e8(0x05);  // syscall
-
-      // Restore value → rdi, print as decimal + "\n" to stderr
-      self.cg_e8(0x5F);  // pop rdi
-      self.cg_emitInspectPrintInt();
-      self.cg_zeroRax();  // Inspect returns void (0)
+      // #3127: Inspect wird weiter oben VOR der Argumentauswertung erzeugt
+      // (cg_genInspect) -- die Ausgabe haengt am Typ des Ausdrucks, und der
+      // steht nur am Knoten, nicht im Register.
+      self.cg_zeroRax();
 
     } else if (self.cg_seq(fname, fnlen, "trace", 5)) {
       // WP-BC-43: trace() — write "[TRACE]\n" to stderr
@@ -24876,6 +24888,24 @@ pub type Codegen = class {
     } else if (k == CGN_ASSIGN) {
       var lhs: int64 := self.cg_nc0(ni);
       var rhs: int64 := self.cg_nc1(ni);
+      // #3170: ein EINFANGENDES Lambda gehoert nur in ein Local, das einen
+      // Satz haelt (localIsFnPtr == 2, siehe #2133). Jedes andere Ziel --
+      // Variable mit `fn(...)`-Typ, Modulvariable, Struct-Feld, Array-Element
+      // -- traegt nur eine Adresse; der Aufruf sprang mitten in den Satz
+      // (SIGSEGV, keine Meldung). Bei der Deklaration (#1249) und beim
+      // Argument stand die Abweisung schon da, die Zuweisung fehlte. Dieselbe
+      // Satz-Frage wie asgSatz weiter unten -- die beiden muessen uebereinstimmen.
+      if (rhs >= 0 && self.cg_nkind(rhs) == CGN_CLOSURE) {
+        var cl3Satz: int64 := 0;
+        if (self.cg_nkind(lhs) == CGN_IDENT) {
+          var cl3Idx: int64 := self.cg_findLocalIdx(self.cg_nsval(lhs), self.cg_nslen(lhs));
+          if (cl3Idx < 0) { cl3Idx := self.cg_capOuterIdx(self.cg_nsval(lhs), self.cg_nslen(lhs)); }
+          if (cl3Idx >= 0 && peek8(self.localIsFnPtr + cl3Idx) == 2) { cl3Satz := 1; }
+        }
+        if (cl3Satz == 0) {
+          self.cg_rejectCapturingClosure(rhs, "als Wert einer Zuweisung an ein Ziel mit `fn(...)`-Typ (Variable, Feld, Element, #3170)"c);
+        }
+      }
       // #2247: `i := i + K` auf einem Local im Register — ein Befehl.
       //
       // Der allgemeine Weg unten wertet rechts aus, legt das Ergebnis in rax
