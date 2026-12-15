@@ -70,7 +70,10 @@ fi
 
 # SMT-Geschwister: unabhaengig aus lscpu -p, Spalten CPU,CORE.
 ERW="$(lscpu -p=CPU,CORE 2>/dev/null | grep -v '^#' | awk -F, '$2==C{print $1}' C="$(lscpu -p=CPU,CORE | grep -v '^#' | awk -F, '$1==0{print $2}')" | sort -n | paste -sd, -)"
-SIB="$(hol sib0)"
+# Der Kernel schreibt benachbarte Geschwister als Bereich ("0-1", thread_siblings_list), lscpu als
+# Liste ("0,1"). Gleiche Menge, andere Schreibweise -> beide vor dem Vergleich zu "0,1" ausschreiben
+# (auf dem CI-Laeufer sind die Geschwister benachbart, am Entwicklungsrechner 0 und 4).
+SIB="$(hol sib0 | tr ',' '\n' | awk -F- 'NF==2{for(i=$1;i<=$2;i++)print i;next}{print}' | sort -n | paste -sd, -)"
 if [ -n "$ERW" ] && [ "$SIB" = "$ERW" ]; then
   ok "SMT-Geschwister von cpu0: '$SIB' gleich lscpu-Gruppe"
 else
