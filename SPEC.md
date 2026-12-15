@@ -871,6 +871,29 @@ Frage, die du beantworten musst:
 
 Das wird oft vergessen — ist aber für x86 Backend entscheidend.
 
+## Ganzzahldivision, Rest und Überlauf
+
+`/` **trunkiert Richtung Null**, `%` trägt das Vorzeichen des **Dividenden**
+(C-/Rust-Semantik, direkt aus `idiv`):
+
+| `a` | `b` | `a / b` | `a % b` |
+|----:|----:|--------:|--------:|
+| -7 | 2 | -3 | -1 |
+| 7 | -2 | -3 | 1 |
+| -7 | -2 | 3 | -1 |
+
+Es gilt immer `(a / b) * b + a % b == a`. Abrundend oder euklidisch (Rest nie
+negativ) rechnen `FeqFloorDiv`/`FeqFloorMod` und `FeqEuclidDiv`/`FeqEuclidMod`
+in `std/feq.lyx`.
+
+`INT64_MIN / -1` (ebenso `%`) passt nicht in `int64`: auf x86 endet der Prozess
+mit SIGFPE (rc 136); mit `--runtime-checks` meldet er vorher `division overflow`.
+
+`+`, `-`, `*` brechen ohne Prüfung still um. `@overflow_check(true)` bricht mit
+`integer overflow detected` ab — bei `int64` und `uint64` an der Operation, bei
+schmaleren Typen beim Speichern des Ergebnisses; ein Konstantenausdruck, der
+überläuft, wird nicht weggefaltet. Geprüft wird auf dem AST-Weg (x86-64).
+
 ## Variablen
 
 - stackbasiert?

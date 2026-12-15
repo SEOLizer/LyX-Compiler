@@ -1163,6 +1163,11 @@ pub type Codegen = class {
   // Bitmuster. Der Wert war die ganze Zeit richtig; nur wusste niemand, was er
   // bedeutet.
   conIsF64: int64;
+  conIsU64: int64;     // #2889: 1 = Konstante vom Typ uint64
+  localElemNarrow: int64;  // #2889: cg_narrowKindOf des Elementtyps
+  localElemU64: int64;   // #2889: 1 = Elementtyp des lokalen Arrays ist uint64
+  conIsBool: int64;    // #3208: 1 = Konstante vom Typ bool
+  localElemBool: int64;  // #3208: 1 = Elementtyp des lokalen Arrays ist bool
 
   // Break support: linked list of pending jmp-rel32 placeholders in code buffer.
   // curBreakHead holds the code offset of the most recent break's 4-byte placeholder,
@@ -1680,6 +1685,7 @@ pub type Codegen = class {
   // WP-CS-07: @io_check / @overflow_check runtime flags
   ioCheckEnabled:       int64;  // 0=off (default), 1=on
   overflowCheckEnabled: int64;  // 0=off (default), 1=on
+  ovfU64: int64;   // #2889: der gerade erzeugte Rechenknoten ist uint64
 
   // WP-CS-09: cached data offset of the io_error message string; -1 = not yet emitted
   ioCheckMsgOff: int64;
@@ -1756,6 +1762,7 @@ pub type Codegen = class {
   // ihn hoch, der Landepunkt liest ihn und arbeitet genau die angemeldeten ab.
   // 0 = diese Funktion hat keinen (kein defer im Rumpf).
   deferDepthSlot: int64;
+  deferThunkOff: int64;  // #3181: je Anmeldetiefe der Rahmenplatz der Thunk-Adresse (0 = keiner)
   // #1334: Hoechststand der Anmeldungen in dieser Funktion. deferCount selbst
   // taugt am Landepunkt nicht: cg_genBlock setzt ihn am Blockende auf den
   // Stand bei Blockeintritt zurueck, am Rumpfende steht dort also 0. Die
@@ -2354,6 +2361,15 @@ pub type Codegen = class {
       var efb: int64 := alloc(nc);              // #1374
       memcpy(efb, self.localElemFloat, self.localCount);
       self.localElemFloat := efb;
+      var ebb: int64 := alloc(nc);              // #3208
+      memcpy(ebb, self.localElemBool, self.localCount);
+      self.localElemBool := ebb;
+      var eub: int64 := alloc(nc);              // #2889
+      memcpy(eub, self.localElemU64, self.localCount);
+      self.localElemU64 := eub;
+      var enb: int64 := alloc(nc);              // #2889
+      memcpy(enb, self.localElemNarrow, self.localCount);
+      self.localElemNarrow := enb;
       var mkb: int64 := alloc(nc);              // #1291
       memcpy(mkb, self.localMapStrKey, self.localCount);
       self.localMapStrKey := mkb;
@@ -2401,6 +2417,9 @@ pub type Codegen = class {
     poke64(toff + CG_LOCTYPE_OFF_LEN, 0);
     poke8(self.localIsArray      + self.localCount, 0);
     poke8(self.localElemFloat    + self.localCount, 0);   // #1374
+    poke8(self.localElemBool     + self.localCount, 0);   // #3208
+    poke8(self.localElemU64      + self.localCount, 0);   // #2889
+    poke8(self.localElemNarrow   + self.localCount, 0);   // #2889
     poke8(self.localMapStrKey    + self.localCount, 0);   // #1291
     poke64(self.localArraySize   + self.localCount * 8, 0);
     poke64(self.localArrayRow    + self.localCount * 8, 0);   // #1230
@@ -2507,13 +2526,37 @@ pub type Codegen = class {
   //   load rax=A, rdx=B, rcx=C
   //   if B==C: if A==B: done (all equal, result=A)
   //            else:    result=B, self-heal A  (B is majority)
-  //   else:    result=A  (A==B, A==C, or triple mismatch → keep A)
+  //   else:    result=A  (A==B or A==C); triple mismatch -> panic (#2912)
   // Always uses 32-bit rbp displacement forms for predictable encoding.
   // #1141: derselbe Mehrheitsentscheid fuer eine GLOBALE Variable. Die drei
   // Zellen liegen hintereinander im Datensegment (A = doff, B = doff+8,
   // C = doff+16); jede rip-relative Form ist genauso lang wie ihre
   // rbp-relative Entsprechung (7 Byte), die Sprungweiten unten sind deshalb
   // dieselben wie in cg_emitTmrRead.
+  // #2912: Nach dem Laden von rax=A, rdx=B, rcx=C. Sind alle drei Paare
+  // ungleich, gibt es keine Mehrheit -- "nimm B" heilte A dann mit einem Wert,
+  // den nichts bestaetigt. Abbrechen, ohne zu schreiben. Beide Voter
+  // (cg_emitTmrReadGlobal, cg_emitTmrRead) rufen diese eine Stelle.
+  fn cg_emitTmrMehrheit() {
+    var p1: int64; var p2: int64; var p3: int64;
+    self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xD0);      // cmp rax,rdx
+    self.cg_e8(0x74); p1 := self.codeLen; self.cg_e8(0);        // je ok
+    self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC8);      // cmp rax,rcx
+    self.cg_e8(0x74); p2 := self.codeLen; self.cg_e8(0);        // je ok
+    self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xCA);      // cmp rdx,rcx
+    self.cg_e8(0x74); p3 := self.codeLen; self.cg_e8(0);        // je ok
+    var msg: pchar := "lyxc: TMR ohne Mehrheit, alle drei Kopien verschieden\n"c;
+    var msgOff: int64 := self.dataLen;
+    var i: int64 := 0;
+    while (peek8(msg + i) != 0) { self.cg_edata(peek8(msg + i)); i := i + 1; }
+    self.cg_edata(0);
+    self.cg_emitLeaRdiData(msgOff);
+    self.cg_emitPanicBody();
+    cg_patchRel8(self.code, p1, self.codeLen);
+    cg_patchRel8(self.code, p2, self.codeLen);
+    cg_patchRel8(self.code, p3, self.codeLen);
+  }
+
   fn cg_emitTmrReadGlobal(doff: int64) {
     // mov rax,[rip+A]
     self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x05);
@@ -2527,6 +2570,7 @@ pub type Codegen = class {
     self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x0D);
     var pC: int64 := self.codeLen; self.cg_e32(0);
     self.cg_addPatch(pC, doff + 16, 0, CG_PATCH_STR);
+    self.cg_emitTmrMehrheit();                               // #2912
     self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xD0);   // cmp rax,rdx
     self.cg_e8(0x74); self.cg_e8(0x11);                      // je a_eq_b (+17)
     self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC8);   // cmp rax,rcx
@@ -2618,7 +2662,8 @@ pub type Codegen = class {
     // Layout: A=offA (lowest addr, &var+0), B=offB (&var+8), C=offC (&var+16)
     // Result lands in rax. Heals the minority copy.
     //
-    // Byte map (all off32 loads/stores, 7 bytes each):
+    // Byte map (all off32 loads/stores, 7 bytes each; ohne den Block aus
+    // cg_emitTmrMehrheit zwischen [14] und [21], #2912):
     //  [0]  mov rax,[rbp+offA]   7   load A
     //  [7]  mov rdx,[rbp+offB]   7   load B
     // [14]  mov rcx,[rbp+offC]   7   load C
@@ -2626,7 +2671,7 @@ pub type Codegen = class {
     // [24]  je  a_eq_b          +17  → [43]
     // [26]  cmp rax,rcx          3   A==C?
     // [29]  je  a_eq_c          +26  → [57]
-    // [31]  mov rax,rdx          3   A!=B,A!=C: use B (B==C or all differ), result=B
+    // [31]  mov rax,rdx          3   A!=B,A!=C: B==C (sonst Abbruch oben), result=B
     // [34]  mov [rbp+offA],rax   7   heal A
     // [41]  jmp done            +21  → [64]
     // [43]  cmp rax,rcx          3   a_eq_b: A==B, check C
@@ -2638,6 +2683,7 @@ pub type Codegen = class {
     self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x85); self.cg_e32(offA);  // mov rax,[rbp+offA]
     self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x95); self.cg_e32(offB);  // mov rdx,[rbp+offB]
     self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x8D); self.cg_e32(offC);  // mov rcx,[rbp+offC]
+    self.cg_emitTmrMehrheit();                                                  // #2912
     self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xD0);                      // cmp rax,rdx
     self.cg_e8(0x74); self.cg_e8(0x11);                                         // je  a_eq_b (+17)
     self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC8);                      // cmp rax,rcx
@@ -4702,6 +4748,12 @@ pub type Codegen = class {
       memcpy(nb, self.conTable, self.conCount * CG_CON_SZ);
       var nf: int64 := alloc(nc);
       var na: int64 := alloc(nc);                       // #2026
+      var nbo: int64 := alloc(nc);                      // #3208
+      memcpy(nbo, self.conIsBool, self.conCount);
+      self.conIsBool := nbo;
+      var nu: int64 := alloc(nc);                       // #2889
+      memcpy(nu, self.conIsU64, self.conCount);
+      self.conIsU64 := nu;
       memcpy(np, self.conIsPchar, self.conCount);
       memcpy(nf, self.conIsF64, self.conCount);
       memcpy(na, self.conIsStrAddr, self.conCount);     // #2026
@@ -4714,6 +4766,8 @@ pub type Codegen = class {
     poke64(base + CG_CON_OFF_VAL,      val);
     poke8(self.conIsPchar + self.conCount, 0);
     poke8(self.conIsF64 + self.conCount, 0);
+    poke8(self.conIsBool + self.conCount, 0);      // #3208
+    poke8(self.conIsU64 + self.conCount, 0);       // #2889
     poke8(self.conIsStrAddr + self.conCount, 0);   // #2026
     self.coHx := self.cg_hxEin(self.coHx, self.conTable, CG_CON_SZ, CG_CON_OFF_NAMELEN, self.conCount);   // #2175
     self.conCount += 1;
@@ -4979,6 +5033,13 @@ pub type Codegen = class {
         if (rF == 0) { rv := cg_f64AlsBits(rv as f64); }
         return cg_faltF64(bop, lv, rv);
       }
+      // #3211: dieselbe Frage wie in cg_foldConst. Ein Anfangswert hat keine
+      // Laufzeit, in der er pruefen koennte -- also ein Uebersetzungsfehler.
+      if (self.overflowCheckEnabled != 0
+          && self.cg_constOverflow(bop, lv, rv, self.cg_isU64Expr(node)) != 0) {
+        EPrintStrLn("codegen error: integer overflow in einem Konstantenausdruck (@overflow_check, #3211)"c);
+        exit(1);
+      }
       if (bop == 70) { return lv + rv; }                                  // TK_PLUS
       if (bop == 71) { return lv - rv; }                                  // TK_MINUS
       if (bop == 72) { return lv * rv; }                                  // TK_STAR
@@ -5168,6 +5229,47 @@ pub type Codegen = class {
   // damit wies -O0 gueltige enum-Konstanten aus importierten Units ab,
   // waehrend -O1..-O3 uebersetzten — ausgerechnet der Schalter, mit dem man
   // Codegen-Fehler eingrenzt, fiel dabei aus.
+  // #3211: Laeuft `lv op rv` ueber? Nur `+`, `-`, `*`.
+  fn cg_constOverflow(op: int64, lv: int64, rv: int64, istU: int64): int64 {
+    var minI: int64 := 1 << 63;
+    if (op == CGT_PLUS) {
+      var r: int64 := lv + rv;
+      if (istU != 0) { if ((r ^ minI) < (lv ^ minI)) { return 1; } return 0; }
+      if (((lv ^ r) & (rv ^ r)) < 0) { return 1; }
+      return 0;
+    }
+    if (op == CGT_MINUS) {
+      if (istU != 0) { if ((lv ^ minI) < (rv ^ minI)) { return 1; } return 0; }
+      var d: int64 := lv - rv;
+      if (((lv ^ rv) & (lv ^ d)) < 0) { return 1; }
+      return 0;
+    }
+    if (op != CGT_STAR) { return 0; }
+    if (istU != 0) {
+      // 32-Bit-Haelften: das Produkt passt nur, wenn hoechstens eine obere
+      // Haelfte belegt ist und die Zwischensumme samt Uebertrag in 64 Bit bleibt.
+      var m: int64 := 4294967295;
+      var ah: int64 := (lv >> 32) & m;
+      var bh: int64 := (rv >> 32) & m;
+      var al: int64 := lv & m;
+      var bl: int64 := rv & m;
+      if (ah != 0 && bh != 0) { return 1; }
+      var mid: int64 := ah * bl + al * bh;
+      if (((mid >> 32) & m) != 0) { return 1; }
+      var lo: int64 := al * bl;
+      var sum: int64 := lo + (mid << 32);
+      if ((sum ^ minI) < (lo ^ minI)) { return 1; }
+      return 0;
+    }
+    if (lv == 0 || rv == 0) { return 0; }
+    // INT64_MIN / -1 waere selbst ein Fehler (SIGFPE), deshalb vorweg.
+    if (lv == 0 - 1) { if (rv == minI) { return 1; } return 0; }
+    if (rv == 0 - 1) { if (lv == minI) { return 1; } return 0; }
+    var pr: int64 := lv * rv;
+    if (pr / rv != lv) { return 1; }
+    return 0;
+  }
+
   fn cg_tryFold(ni: int64): int64 {
     if (self.optLevel == 0) { return 0; }
     return self.cg_foldConst(ni);
@@ -5223,6 +5325,10 @@ pub type Codegen = class {
       if (self.cg_foldConst(self.cg_nc1(ni)) == 0) { return 0; }
       var rv: int64 := self.foldBuf;
       var bop: int64 := self.cg_nival(ni);
+      // #3211: Ein Ueberlauf wird nicht weggefaltet -- unter @overflow_check
+      // bleibt die Rechnung stehen und prueft zur Laufzeit.
+      if (self.overflowCheckEnabled != 0
+          && self.cg_constOverflow(bop, lv, rv, self.cg_isU64Expr(ni)) != 0) { return 0; }
       if (bop == CGT_PLUS)    { self.foldBuf := lv + rv;  return 1; }
       if (bop == CGT_MINUS)   { self.foldBuf := lv - rv;  return 1; }
       if (bop == CGT_STAR)    { self.foldBuf := lv * rv;  return 1; }
@@ -6419,9 +6525,21 @@ pub type Codegen = class {
     cg_patchRel8(self.code, pSkip, self.codeLen);
   }
 
-  // WP-CS-10: if OF is set (signed overflow): panic with overflow message
-  fn cg_emitOverflowPanic() {
-    self.cg_e8(0x71);                                               // jno .ok
+  // WP-CS-10: Ueberlaufpruefung hinter `+`, `-`, `*`.
+  //
+  // #2889: Vorzeichenbehaftet steht der Ueberlauf in OF, bei `uint64` in CF --
+  // `jno` allein liess `max + 1` still durch und brach bei
+  // `9223372036854775807 + 1` faelschlich ab. `mul` setzt OF und CF gemeinsam,
+  // dort bleibt es deshalb bei `jno`.
+  fn cg_emitOverflowPanic(op: int64) {
+    var jcc: int64 := 0x71;                                        // jno .ok
+    if (self.ovfU64 != 0 && op != CGT_STAR) { jcc := 0x73; }       // jnc .ok
+    self.cg_emitOverflowPanicWenn(jcc);
+  }
+
+  // Panik, ausser die Bedingung `jccOk` (kurzer Sprung) trifft zu.
+  fn cg_emitOverflowPanicWenn(jccOk: int64) {
+    self.cg_e8(jccOk);
     var pSkip: int64 := self.codeLen;
     self.cg_e8(0);
     if (self.overflowMsgOff < 0) {
@@ -6746,271 +6864,10 @@ pub type Codegen = class {
     return x;
   }
 
+  // #3226: die Umwandlung steht in src/parser.lyx (LyxF64Bits) -- EINE Quelle
+  // fuer diesen Weg und ir_lower._parseFloatBits.
   fn cg_parseFloat(src: pchar, off: int64, len: int64): int64 {
-    var i: int64 := off;
-    var end: int64 := off + len;
-    var neg: int64 := 0;
-    if (i < end && StrCharAt(src, i) == 45) { neg := 1; i := i + 1; }
-    var num: int64 := 0;
-    var den: int64 := 1;
-    var intExtra: int64 := 0;
-    // Digit separators ('_') are accepted by the lexer in the whole literal
-    // (ebnf.md §1), so every digit loop here has to skip them — a loop that
-    // merely stops at '_' silently truncates the value (3.14_159 → 3.14).
-    while (i < end) {
-      var ic: int64 := StrCharAt(src, i);
-      if (ic == 95) { i += 1; }
-      else if (ic >= 48 && ic <= 57) {
-        if (num < 900000000000000) { num := num * 10 + ic - 48; }
-        else { intExtra := intExtra + 1; }
-        i += 1;
-      } else { break; }
-    }
-    if (i < end && StrCharAt(src, i) == 46) {
-      i += 1;
-      if (intExtra == 0) {
-      // #1461: Die Grenze stand bei den 8 Nachkommastellen, die `den < 100000000`
-      // zulaesst — danach wurden die Ziffern GELESEN UND WEGGEWORFEN.
-      // `3.14159265358979` kam als 3.14159265 an, also um rund 8 Millionen ULP
-      // daneben. Ein double traegt knapp 17 signifikante Dezimalstellen; die
-      // Grenze liegt jetzt dort, wo int64 wirklich endet.
-        while (i < end && den < 100000000000000000 && num < 900000000000000000) {
-          var fc: int64 := StrCharAt(src, i);
-          if (fc == 95) { i += 1; }
-          else if (fc >= 48 && fc <= 57) {
-            num := num * 10 + fc - 48;
-            den := den * 10;
-            i += 1;
-          } else { break; }
-        }
-      }
-      while (i < end) {
-        var sc: int64 := StrCharAt(src, i);
-        if (sc == 95 || (sc >= 48 && sc <= 57)) { i := i + 1; } else { break; }
-      }
-    }
-    var expNeg: int64 := 0;
-    var expVal: int64 := 0;
-    if (i < end && (StrCharAt(src, i) == 101 || StrCharAt(src, i) == 69)) {
-      i += 1;
-      if (i < end && StrCharAt(src, i) == 45) { expNeg := 1; i := i + 1; }
-      else if (i < end && StrCharAt(src, i) == 43) { i := i + 1; }
-      while (i < end) {
-        var xc: int64 := StrCharAt(src, i);
-        if (xc == 95) { i += 1; }
-        else if (xc >= 48 && xc <= 57) {
-          expVal := expVal * 10 + xc - 48;
-          i += 1;
-        } else { break; }
-      }
-    }
-    if (num == 0) { return 0; }
-    // Fold dropped integer digits into the exponent (intExtra excess digits = *10^intExtra).
-    if (intExtra > 0) {
-      if (expNeg == 0) {
-        expVal += intExtra;
-      } else {
-        if (expVal > intExtra) { expVal := expVal - intExtra; }
-        else { expNeg := 0; expVal := intExtra - expVal; }
-      }
-    }
-    var ej: int64 := 0;
-    if (expNeg == 0) {
-      while (ej < expVal && num < 100000000000000) { num := num * 10; ej := ej + 1; }
-    } else {
-      while (ej < expVal && den < 100000000000000) { den := den * 10; ej := ej + 1; }
-    }
-    // R7: apply remaining exponent factors.
-    // Positive exp: multiply n by 10; halve n (not d) to prevent overflow and
-    // track halvings in binExp so the value n/d * 2^binExp is preserved.
-    // Negative exp: multiply d by 10; halve both n and d to prevent d overflow.
-    var n: int64 := num;
-    var d: int64 := den;
-    // #1478: gemeinsame Zehnerfaktoren vorweg kuerzen. `1.0e-27` kommt als
-    // 10/10 herein — gekuerzt 1/1 bleibt dem Nenner der ganze Spielraum fuer
-    // die Skalierung. Ohne das ist er schon belegt, bevor die Rechnung anfaengt.
-    while ((n % 10) == 0 && (d % 10) == 0 && d > 1) { n := n / 10; d := d / 10; }
-    var binExp: int64 := 0;
-    if (expNeg == 0) {
-      // #1657: Hier wurde `n` per Ganzzahldivision halbiert — und dabei jedes
-      // Mal ABGESCHNITTEN. Bei einem grossen Exponenten summieren sich die
-      // Abschnitte, und zwar einseitig: das Ergebnis lag systematisch zu
-      // niedrig (1.0e300 um 2 ULP, 1.0e308 um 1 ULP, beide nach unten).
-      // Zwei Aenderungen:
-      //   * Beim Halbieren wird zur naechsten Zahl gerundet statt abgeschnitten
-      //     — damit ist der Fehler nicht mehr einseitig.
-      //   * Multipliziert wird mit 5 statt mit 10; der Faktor 2 wandert in den
-      //     Binaerexponenten. Der Zaehler waechst dadurch langsamer, es muss
-      //     seltener halbiert werden, und jede vermiedene Halbierung ist ein
-      //     nicht verlorenes Bit. Denselben Kniff nutzt der Zweig fuer
-      //     negative Exponenten unten schon (#1569).
-      while (ej < expVal) {
-        while (n > 1844674407370955161) {   // n*5 bleibt in int64
-          // Zur GERADEN Zahl runden, nicht auf. Ein blosses Aufrunden
-          // ((n+1)/2) verschiebt den Fehler nur auf die andere Seite: damit
-          // lief 1.7976931348623157e308 (der groesste darstellbare double)
-          // ueber und kam als +Inf heraus. Bei genau der Haelfte entscheidet
-          // die Paritaet, sodass sich die Fehler ueber die vielen
-          // Halbierungen gegenseitig aufheben statt sich zu summieren.
-          var q: int64 := n / 2;
-          if ((n % 2) != 0 && (q % 2) != 0) { q := q + 1; }
-          n := q;
-          binExp += 1;
-        }
-        n := n * 5;
-        binExp += 1;                        // der Faktor 2 aus 10 = 5 * 2
-        ej += 1;
-      }
-    } else {
-      // #1478 hatte hier den Nenner statt um 10 nur um 5 wachsen lassen und
-      // den Faktor 2 in den Binaerexponenten geschoben — das trug bis 1e-27.
-      // #1569: Der Nenner traegt nur bis etwa 1e-27. Danach lief die alte
-      // Fassung in ihren Notzweig, halbierte den ohnehin winzigen Zaehler und
-      // gab bei n == 0 eine glatte Null zurueck — jedes Literal ab 1e-28 wurde
-      // still zu 0, obwohl f64 bis 5e-324 traegt.
-      //
-      // Der Bruch wird hier gar nicht mehr gebraucht: 10 ist 5 mal 2, der
-      // Faktor 2 wandert in den Binaerexponenten, und durch 5 kann man TEILEN,
-      // statt den Nenner wachsen zu lassen. Damit die Division nichts
-      // wegwirft, wird der Zaehler vorher so weit nach oben geschoben, wie
-      // int64 es zulaesst — rund 60 Bit Genauigkeit, deutlich mehr als die 53
-      // eines double.
-      while (ej < expVal) {
-        while (n <= 4611686018427387903) {   // n*2 bleibt in int64
-          n := n * 2;
-          binExp := binExp - 1;
-        }
-        // #1657: Auch hier wurde abgeschnitten, und auch hier einseitig nach
-        // unten — 1.0e-300 kam um ein ULP zu klein an. Ein Rest von mehr als
-        // 5/2 gehoert aufgerundet; genau die Haelfte kann bei einem ungeraden
-        // Teiler nicht auftreten, ein Sonderfall entfaellt also.
-        var rest: int64 := n % 5;
-        n := n / 5;
-        if (rest * 2 > 5) { n := n + 1; }
-        binExp := binExp - 1;      // der Faktor 2 aus 10 = 5 * 2
-        if (n == 0) { return 0; }  // wirklich unter dem Wertebereich
-        ej += 1;
-      }
-    }
-    // Normalize: find binary exponent so n/d ∈ [1, 2)
-    while (n < d && n > 0) {
-      if (n > 4611686018427387903) { d := d / 2; if (d == 0) { d := 1; } }
-      else { n := n * 2; }
-      binExp -= 1;
-      // #1662: Die Schranke stand bei -1074 und gab dort glatt 0 zurueck. Der
-      // kleinste subnormale double IST 2^-1074 — abgeschnitten wurde also
-      // schon der darstellbare Rand. Ein Stueck Luft darunter, damit die
-      // Rundung weiter unten entscheiden kann; wirklich zu klein wird erst
-      // dort abgefangen.
-      if (binExp < -1090) { return 0; }
-    }
-    while (d < 4611686018427387903 && n >= d * 2) {
-      d := d * 2; binExp := binExp + 1;
-      if (binExp > 1023) {
-        var pInf: int64 := 2047; pInf := pInf << 52;
-        if (neg != 0) {
-          var smI: int64 := 1; var sI: int64 := 0;
-          while (sI < 63) { smI := smI * 2; sI := sI + 1; }
-          return pInf | smI;
-        }
-        return pInf;
-      }
-    }
-    n -= d;
-    var mant: int64 := 0;
-    var bit: int64 := 51;
-    while (bit >= 0) {
-      // #1461: Die Schranke stand bei 4e15 und halbierte damit Zaehler UND
-      // Nenner schon, wenn beide noch bequem in int64 passen — bei jedem
-      // Halbieren geht ein Bit verloren. Ueberlaufen kann `n * 2` erst ab
-      // 2^62; dort liegt die Schranke jetzt. `1.4142135623730951` kam vorher
-      // um ein ULP zu niedrig an.
-      if (n > 4611686018427387903) { n := n / 2; d := d / 2; if (d == 0) { d := 1; } }
-      n := n * 2;
-      if (n >= d) { mant := mant | (1 << bit); n := n - d; }
-      bit -= 1;
-    }
-
-    // #1461: Hier war Schluss — die 52 Bits wurden abgeschnitten, nie
-    // gerundet. Das Ergebnis lag damit systematisch UNTER dem naechstgelegenen
-    // double: `1.995` kam als 1.99499999999999999556 an statt als
-    // 1.99500000000000010658, und `FloatToStr(1.995, 2)` gab folgerichtig 1.99
-    // aus, wo printf und Python 2.00 sagen. Der Formatierer rundete richtig —
-    // er bekam nur eine andere Zahl, als im Quelltext stand.
-    //
-    // Der verbliebene Rest n/d entscheidet: ist er mindestens eine halbe
-    // Einheit der letzten Stelle, wird aufgerundet. Traegt die Mantisse dabei
-    // ueber, wandert der Uebertrag in den Exponenten.
-    //
-    // Gerundet wird zur naechsten Zahl, bei genau der Haelfte nach oben. Die
-    // Norm sagt hier "zur geraden Zahl"; der Unterschied betrifft nur exakt
-    // darstellbare Haelften, und die entstehen aus einem Dezimalliteral
-    // praktisch nie.
-    if (n > 4611686018427387903) { n := n / 2; d := d / 2; if (d == 0) { d := 1; } }
-    n := n * 2;
-    if (n >= d) {
-      mant := mant + 1;
-      if (mant > 4503599627370495) { mant := 0; binExp := binExp + 1; }
-    }
-
-    var biasedE: int64 := binExp + 1023;
-    // #1662: Hier wurde jeder Wert unterhalb des kleinsten NORMALEN double
-    // still zu 0 — der gesamte subnormale Bereich, immerhin von
-    // 2.2250738585072014e-308 hinunter bis 4.9e-324. Ein Literal wie
-    // `1.0e-320` stand im Quelltext und war im Programm eine Null, ohne
-    // Meldung.
-    //
-    // Ein subnormaler Wert hat keine fuehrende Eins: das Exponentenfeld ist 0,
-    // und die Mantisse traegt die Stellen nach rechts geschoben. Genau das
-    // passiert hier — mit derselben Rundung zur naechsten Zahl, die oben schon
-    // gilt, damit die letzte Stelle stimmt.
-    if (biasedE <= 0) {
-      var schieb: int64 := 1 - biasedE;
-      // Mehr als 53 Stellen nach rechts, und es bleibt nichts uebrig; dort ist
-      // der Wert wirklich nicht mehr darstellbar.
-      if (schieb > 53) { return 0; }
-      var voll: int64 := (1 << 52) | mant;        // die fuehrende Eins wird explizit
-      var rest: int64 := voll & ((1 << schieb) - 1);
-      var sub:  int64 := voll >> schieb;
-      var haelfte: int64 := 1 << (schieb - 1);
-      if (rest > haelfte) { sub := sub + 1; }
-      else if (rest == haelfte && (sub & 1) != 0) { sub := sub + 1; }   // zur geraden Zahl
-      if (sub == 0) { 
-        // Auf 0 gerundet — der Wert liegt unter der halben kleinsten Stufe.
-        if (neg != 0) {
-          var smN: int64 := 1; var sN: int64 := 0;
-          while (sN < 63) { smN := smN * 2; sN := sN + 1; }
-          return smN;          // negative Null
-        }
-        return 0;
-      }
-      // Traegt die Rundung ueber 2^52 hinaus, ist daraus der kleinste NORMALE
-      // Wert geworden: Exponentenfeld 1, Mantisse 0.
-      var subBits: int64 := sub;
-      if (sub >= (1 << 52)) { subBits := (1 << 52); }
-      if (neg != 0) {
-        var smS: int64 := 1; var sS: int64 := 0;
-        while (sS < 63) { smS := smS * 2; sS := sS + 1; }
-        return subBits | smS;
-      }
-      return subBits;
-    }
-    if (biasedE >= 2047) {
-      var pInf2: int64 := 2047; pInf2 := pInf2 << 52;
-      if (neg != 0) {
-        var smJ: int64 := 1; var sJ: int64 := 0;
-        while (sJ < 63) { smJ := smJ * 2; sJ := sJ + 1; }
-        return pInf2 | smJ;
-      }
-      return pInf2;
-    }
-    var bits: int64 := (biasedE << 52) | mant;
-    if (neg != 0) {
-      var sm: int64 := 1; var sk: int64 := 0;
-      while (sk < 63) { sm := sm * 2; sk := sk + 1; }
-      bits := bits | sm;
-    }
-    return bits;
+    return LyxF64Bits(src, off, len);
   }
 
   // call rel32  — placeholder; returns position of rel32 for patching
@@ -8274,6 +8131,90 @@ pub type Codegen = class {
     if (self.cg_isFloatTypeName(self.cg_nsval(elemTypeNode), self.cg_nslen(elemTypeNode)) != 0) {
       poke8(self.localElemFloat + localIdx, 1);
     }
+    if (self.cg_seq(self.cg_nsval(elemTypeNode), self.cg_nslen(elemTypeNode), "bool", 4)) {
+      poke8(self.localElemBool + localIdx, 1);   // #3208
+    }
+    if (self.cg_typeNameIsU64(self.cg_nsval(elemTypeNode), self.cg_nslen(elemTypeNode)) != 0) {
+      poke8(self.localElemU64 + localIdx, 1);    // #2889
+    }
+    poke8(self.localElemNarrow + localIdx,
+          self.cg_narrowKindOf(self.cg_nsval(elemTypeNode), self.cg_nslen(elemTypeNode)));
+  }
+
+  // #3208: Liefert der Ausdruck einen Wahrheitswert? Gefragt wird fuer die
+  // Ausgabe (cg_inferPrintType): derselbe Wert muss als `true`/`false`
+  // erscheinen, gleich wie er geschrieben ist. Eine neue Herkunft gehoert
+  // HIER hinein, nicht als weiterer Zweig in cg_inferPrintType.
+  fn cg_isBoolExpr(ni: int64): int64 {
+    if (ni < 0) { return 0; }
+    var k: int64 := self.cg_nkind(ni);
+    if (k == CGN_LIT_BOOL || k == CGN_IN_EXPR) { return 1; }
+    if (k == CGN_UNOP) {
+      if (self.cg_nival(ni) == CGT_NOT) { return 1; }
+      return 0;
+    }
+    if (k == CGN_BINOP) {
+      var op: int64 := self.cg_nival(ni);
+      if (op == CGT_AND || op == CGT_OR) { return 1; }
+      if (op == CGT_EQ2 || op == CGT_NEQ) { return 1; }
+      if (op == CGT_LT || op == CGT_LE || op == CGT_GT || op == CGT_GE) { return 1; }
+      return 0;
+    }
+    if (k == CGN_CAST) {
+      var ctn: int64 := self.cg_nc1(ni);
+      if (ctn >= 0 && self.cg_seq(self.cg_nsval(ctn), self.cg_nslen(ctn), "bool", 4)) { return 1; }
+      return 0;
+    }
+    if (k == CGN_CALL) {
+      if (self.cg_callRetTypeIs(ni, "bool"c, 4) == 1) { return 1; }
+      return 0;
+    }
+    if (k == CGN_FIELD) {
+      var fbox: int64 := alloc(8);
+      var ftp: pchar := self.cg_fieldTypeNameOf(ni, fbox);
+      var ftl: int64 := peek64(fbox);
+      free(fbox, 8);
+      if (ftp != 0 as pchar && self.cg_seq(ftp, ftl, "bool", 4)) { return 1; }
+      return 0;
+    }
+    if (k == CGN_INDEX) {
+      var base: int64 := self.cg_nc0(ni);
+      if (base < 0) { return 0; }
+      if (self.cg_nkind(base) == CGN_FIELD) {
+        var ebox: int64 := alloc(8);
+        var etp: pchar := self.cg_fieldElemTypeNameOf(base, ebox);
+        var etl: int64 := peek64(ebox);
+        free(ebox, 8);
+        if (etp != 0 as pchar && self.cg_seq(etp, etl, "bool", 4)) { return 1; }
+        return 0;
+      }
+      if (self.cg_nkind(base) != CGN_IDENT) { return 0; }
+      var eli: int64 := self.cg_findLocalIdx(self.cg_nsval(base), self.cg_nslen(base));
+      if (eli < 0) { return 0; }
+      return peek8(self.localElemBool + eli) as int64;
+    }
+    if (k == CGN_IDENT) {
+      var nm: pchar := self.cg_nsval(ni);
+      var nl: int64 := self.cg_nslen(ni);
+      var li: int64 := self.cg_findLocalIdx(nm, nl);
+      if (li < 0) { li := self.cg_capOuterIdx(nm, nl); }
+      if (li >= 0) {
+        var tb: int64 := self.localTypes + li * CG_LOCTYPE_SZ;
+        var tp: pchar := peek64(tb) as pchar;
+        if (tp != 0 as pchar && self.cg_seq(tp, peek64(tb + CG_LOCTYPE_OFF_LEN), "bool", 4)) { return 1; }
+        return 0;
+      }
+      var gi: int64 := self.cg_findGlobalIdx(nm, nl);
+      if (gi >= 0) {
+        var gp: pchar := peek64(self.globalTypeNames + gi * 16) as pchar;
+        if (gp != 0 as pchar && self.cg_seq(gp, peek64(self.globalTypeNames + gi * 16 + 8), "bool", 4)) { return 1; }
+        return 0;
+      }
+      var ci: int64 := self.cg_findConIdx(nm, nl);
+      if (ci >= 0) { return peek8(self.conIsBool + ci) as int64; }
+      return 0;
+    }
+    return 0;
   }
 
   // #1374: Traegt der Grundausdruck eines Index-Zugriffs Fliesskomma-Elemente?
@@ -10195,11 +10136,12 @@ pub type Codegen = class {
       if (ext == 7) {
         self.cg_emitSetccRax(op, cmpUnsigned);
       } else if ((op == CGT_PLUS || op == CGT_MINUS) && self.overflowCheckEnabled != 0) {
-        self.cg_emitOverflowPanic();
+        self.cg_emitOverflowPanic(op);
       }
       return 1;
     }
     if (op == CGT_STAR) {
+      if (self.ovfU64 != 0) { return 0; }   // #2889: braucht `mul`, cg_emitBinOp
       if (passt8 != 0) {
         self.cg_e8(0x48); self.cg_e8(0x6B); self.cg_e8(0xC0); self.cg_e8(imm & 255);   // imul rax, rax, imm8
       } else if (passt32 != 0) {
@@ -10207,7 +10149,7 @@ pub type Codegen = class {
       } else {
         return 0;
       }
-      if (self.overflowCheckEnabled != 0) { self.cg_emitOverflowPanic(); }
+      if (self.overflowCheckEnabled != 0) { self.cg_emitOverflowPanic(op); }
       return 1;
     }
     if (op == CGT_SHL || op == CGT_SHR) {
@@ -10824,6 +10766,9 @@ pub type Codegen = class {
     if (op == CGT_EQ2 || op == CGT_NEQ || op == CGT_LT || op == CGT_LE || op == CGT_GT || op == CGT_GE) { opc := 0x3B; }
     var istMul: int64 := 0;
     if (op == CGT_STAR) { istMul := 1; }
+    // #2889: uint64-Multiplikation mit Pruefung braucht `mul` -- nur der
+    // allgemeine Weg erzeugt es.
+    if (istMul != 0 && self.ovfU64 != 0) { return 0; }
     if (opc < 0 && istMul == 0) { return 0; }
     // #2247: Steht LINKS ebenfalls ein Local im Register und ist die
     // Operation ein VERGLEICH, braucht die linke Seite kein rax: `cmp r15,
@@ -10865,7 +10810,7 @@ pub type Codegen = class {
     if (opc == 0x3B) {
       self.cg_emitSetccRax(op, cmpU);
     } else if ((op == CGT_PLUS || op == CGT_MINUS || op == CGT_STAR) && self.overflowCheckEnabled != 0) {
-      self.cg_emitOverflowPanic();
+      self.cg_emitOverflowPanic(op);
     }
     return 1;
   }
@@ -11592,20 +11537,47 @@ pub type Codegen = class {
     return 0;
   }
 
+  // #2892: `--runtime-checks`, vorzeichenbehaftet: INT64_MIN / -1 (und `%`)
+  // passt nicht in int64; `idiv` beendet den Prozess dann mit SIGFPE ohne
+  // Meldung. rax = Divisor, rbx = Dividend; rdx ist frei (cqo folgt).
+  fn cg_emitDivUeberlaufPruefung() {
+    var p1: int64; var p2: int64;
+    self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xF8); self.cg_e8(0xFF);   // cmp rax, -1
+    self.cg_e8(0x75); p1 := self.codeLen; self.cg_e8(0);                       // jne ok
+    self.cg_e8(0x48); self.cg_e8(0xBA); self.cg_e32(0); self.cg_e32(-2147483648); // mov rdx, INT64_MIN
+    self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xD3);                      // cmp rbx, rdx
+    self.cg_e8(0x75); p2 := self.codeLen; self.cg_e8(0);                       // jne ok
+    var msg: pchar := "lyxc: division overflow\n"c;
+    var msgOff: int64 := self.dataLen;
+    var i: int64 := 0;
+    while (peek8(msg + i) != 0) { self.cg_edata(peek8(msg + i)); i := i + 1; }
+    self.cg_edata(0);
+    self.cg_emitLeaRdiData(msgOff);
+    self.cg_emitPanicBody();
+    cg_patchRel8(self.code, p1, self.codeLen);
+    cg_patchRel8(self.code, p2, self.codeLen);
+  }
+
   fn cg_emitBinOp(op: int64, lhsUnsigned: int64, cmpUnsigned: int64) {
     if (op == CGT_PLUS) {
       // add rax, rbx  (48 01 D8)
       self.cg_e8(0x48); self.cg_e8(0x01); self.cg_e8(0xD8);
-      if (self.overflowCheckEnabled != 0) { self.cg_emitOverflowPanic(); }
+      if (self.overflowCheckEnabled != 0) { self.cg_emitOverflowPanic(op); }
     } else if (op == CGT_MINUS) {
       // sub rbx, rax; mov rax, rbx  (left - right); mov preserves OF
       self.cg_e8(0x48); self.cg_e8(0x29); self.cg_e8(0xC3);  // sub rbx, rax
       self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xD8);  // mov rax, rbx
-      if (self.overflowCheckEnabled != 0) { self.cg_emitOverflowPanic(); }
+      if (self.overflowCheckEnabled != 0) { self.cg_emitOverflowPanic(op); }
     } else if (op == CGT_STAR) {
-      // imul rax, rbx  (48 0F AF C3)
-      self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xAF); self.cg_e8(0xC3);
-      if (self.overflowCheckEnabled != 0) { self.cg_emitOverflowPanic(); }
+      if (self.overflowCheckEnabled != 0 && self.ovfU64 != 0) {
+        // #2889: `imul` meldet den vorzeichenbehafteten Ueberlauf; fuer
+        // uint64 braucht es `mul` (rdx:rax, OF=CF=1 wenn rdx != 0).
+        self.cg_e8(0x48); self.cg_e8(0xF7); self.cg_e8(0xE3);      // mul rbx
+      } else {
+        // imul rax, rbx  (48 0F AF C3)
+        self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xAF); self.cg_e8(0xC3);
+      }
+      if (self.overflowCheckEnabled != 0) { self.cg_emitOverflowPanic(op); }
     } else if (op == CGT_SLASH) {
       // idiv: rax=right(divisor), rbx=left(dividend); want left/right
       // WP-BC-48: --runtime-checks → zero-check divisor before div
@@ -11623,6 +11595,7 @@ pub type Codegen = class {
         self.cg_emitLeaRdiData(msgOffD);
         self.cg_emitPanicBody();
         cg_patchRel8(self.code, pSkipD, self.codeLen);
+        if (lhsUnsigned == 0) { self.cg_emitDivUeberlaufPruefung(); }   // #2892
       }
       self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC1);  // mov rcx, rax (divisor)
       self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xD8);  // mov rax, rbx (dividend)
@@ -11654,6 +11627,7 @@ pub type Codegen = class {
         self.cg_emitLeaRdiData(msgOffM);
         self.cg_emitPanicBody();
         cg_patchRel8(self.code, pSkipM, self.codeLen);
+        if (lhsUnsigned == 0) { self.cg_emitDivUeberlaufPruefung(); }   // #2892
       }
       self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC1);  // mov rcx, rax
       self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xD8);  // mov rax, rbx
@@ -14560,6 +14534,131 @@ pub type Codegen = class {
     return 0;
   }
 
+  // #2889: Rechnet der Ausdruck in `uint64`? Gefragt wird NUR fuer die
+  // Ueberlaufpruefung; Shift, Division und Vergleich fragen cg_isUnsignedExpr.
+  // Schmale vorzeichenlose Typen zaehlen nicht: sie rechnen in 64 Bit ohne
+  // Ueberlauf, ihre Grenze prueft cg_emitNarrowStore am Speicherpunkt.
+  // Dieselbe Herkunftsliste wie cg_isBoolExpr -- beide nachziehen.
+  fn cg_isU64Expr(ni: int64): int64 {
+    if (ni < 0) { return 0; }
+    var k: int64 := self.cg_nkind(ni);
+    if (k == CGN_BINOP) {
+      var op: int64 := self.cg_nival(ni);
+      if (op != CGT_PLUS && op != CGT_MINUS && op != CGT_STAR && op != CGT_SLASH
+          && op != CGT_PERCENT && op != CGT_BITAND && op != CGT_BITOR
+          && op != CGT_SHL && op != CGT_SHR) { return 0; }
+      if (self.cg_isU64Expr(self.cg_nc0(ni)) != 0) { return 1; }
+      return self.cg_isU64Expr(self.cg_nc1(ni));
+    }
+    if (k == CGN_CAST) {
+      var ctn: int64 := self.cg_nc1(ni);
+      if (ctn >= 0 && self.cg_typeNameIsU64(self.cg_nsval(ctn), self.cg_nslen(ctn)) != 0) { return 1; }
+      return 0;
+    }
+    if (k == CGN_CALL) {
+      if (self.cg_callRetTypeIs(ni, "u64"c, 3) == 1) { return 1; }
+      if (self.cg_callRetTypeIs(ni, "uint64"c, 6) == 1) { return 1; }
+      return 0;
+    }
+    if (k == CGN_FIELD) {
+      var fbox: int64 := alloc(8);
+      var ftp: pchar := self.cg_fieldTypeNameOf(ni, fbox);
+      var ftl: int64 := peek64(fbox);
+      free(fbox, 8);
+      if (ftp == 0 as pchar) { return 0; }
+      return self.cg_typeNameIsU64(ftp, ftl);
+    }
+    if (k == CGN_INDEX) {
+      var base: int64 := self.cg_nc0(ni);
+      if (base < 0) { return 0; }
+      if (self.cg_nkind(base) == CGN_FIELD) {
+        var ebox: int64 := alloc(8);
+        var etp: pchar := self.cg_fieldElemTypeNameOf(base, ebox);
+        var etl: int64 := peek64(ebox);
+        free(ebox, 8);
+        if (etp == 0 as pchar) { return 0; }
+        return self.cg_typeNameIsU64(etp, etl);
+      }
+      if (self.cg_nkind(base) != CGN_IDENT) { return 0; }
+      var eli: int64 := self.cg_findLocalIdx(self.cg_nsval(base), self.cg_nslen(base));
+      if (eli < 0) { return 0; }
+      return peek8(self.localElemU64 + eli) as int64;
+    }
+    if (k == CGN_IDENT) {
+      var nm: pchar := self.cg_nsval(ni);
+      var nl: int64 := self.cg_nslen(ni);
+      var li: int64 := self.cg_findLocalIdx(nm, nl);
+      if (li < 0) { li := self.cg_capOuterIdx(nm, nl); }
+      if (li >= 0) {
+        var tb: int64 := self.localTypes + li * CG_LOCTYPE_SZ;
+        var tp: pchar := peek64(tb) as pchar;
+        if (tp == 0 as pchar) { return 0; }
+        return self.cg_typeNameIsU64(tp, peek64(tb + CG_LOCTYPE_OFF_LEN));
+      }
+      var gi: int64 := self.cg_findGlobalIdx(nm, nl);
+      if (gi >= 0) {
+        var gp: pchar := peek64(self.globalTypeNames + gi * 16) as pchar;
+        if (gp == 0 as pchar) { return 0; }
+        return self.cg_typeNameIsU64(gp, peek64(self.globalTypeNames + gi * 16 + 8));
+      }
+      var ci: int64 := self.cg_findConIdx(nm, nl);
+      if (ci >= 0) { return peek8(self.conIsU64 + ci) as int64; }
+      return 0;
+    }
+    return 0;
+  }
+
+  fn cg_typeNameIsU64(tname: pchar, tlen: int64): int64 {
+    if (tlen <= 0) { return 0; }
+    if (self.cg_seq(tname, tlen, "u64", 3) || self.cg_seq(tname, tlen, "uint64", 6)) { return 1; }
+    return 0;
+  }
+
+  // #2889: Kuerzen auf die Breite des Ziels, unter @overflow_check mit
+  // Pruefung: bei `u8`..`u32` und `i8`..`i32` entsteht der Ueberlauf erst hier,
+  // und die Kuerzung setzt keine Flags. Geprueft wird nur ein RECHENERGEBNIS
+  // (`+`, `-`, `*`) -- die Zuweisung eines breiteren Werts ist eine Kuerzung,
+  // kein Ueberlauf.
+  fn cg_narrowMussPruefen(kind: int64, rhsNi: int64): int64 {
+    if (kind == 0 || self.overflowCheckEnabled == 0 || rhsNi < 0) { return 0; }
+    if (self.cg_nkind(rhsNi) != CGN_BINOP) { return 0; }
+    var op: int64 := self.cg_nival(rhsNi);
+    if (op == CGT_PLUS || op == CGT_MINUS || op == CGT_STAR) { return 1; }
+    return 0;
+  }
+
+  fn cg_emitNarrowStore(kind: int64, rhsNi: int64) {
+    if (self.cg_narrowMussPruefen(kind, rhsNi) == 0) { self.cg_emitNarrowRax(kind); return; }
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC1);        // mov rcx, rax
+    self.cg_emitNarrowRax(kind);
+    self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC8);        // cmp rax, rcx
+    self.cg_emitOverflowPanicWenn(0x74);                          // je .ok
+  }
+
+  // #2889: Feld oder Array-Element. Dort kuerzt die Speicherbreite (oder bei
+  // `[N]u8` gar nichts); hier wird NUR geprueft, rax bleibt im Erfolgsfall
+  // gleich. `ziel` ist der Knoten links der Zuweisung.
+  fn cg_emitElemPruefen(ziel: int64, rhsNi: int64) {
+    if (self.cg_narrowMussPruefen(1, rhsNi) == 0) { return; }
+    var kind: int64 := 0;
+    var box: int64 := alloc(8);
+    if (self.cg_nkind(ziel) == CGN_FIELD) {
+      var ftp: pchar := self.cg_fieldTypeNameOf(ziel, box);
+      if (ftp != 0 as pchar) { kind := self.cg_narrowKindOf(ftp, peek64(box)); }
+    } else {
+      var base: int64 := self.cg_nc0(ziel);
+      if (base >= 0 && self.cg_nkind(base) == CGN_FIELD) {
+        var etp: pchar := self.cg_fieldElemTypeNameOf(base, box);
+        if (etp != 0 as pchar) { kind := self.cg_narrowKindOf(etp, peek64(box)); }
+      } else if (base >= 0 && self.cg_nkind(base) == CGN_IDENT) {
+        var li: int64 := self.cg_findLocalIdx(self.cg_nsval(base), self.cg_nslen(base));
+        if (li >= 0) { kind := peek8(self.localElemNarrow + li) as int64; }
+      }
+    }
+    free(box, 8);
+    if (kind != 0) { self.cg_emitNarrowStore(kind, rhsNi); }
+  }
+
   fn cg_narrowKindOf(tname: pchar, tlen: int64): int64 {
     if (tlen <= 0) { return 0; }
     if (self.cg_seq(tname, tlen, "i8", 2)     || self.cg_seq(tname, tlen, "int8", 4))   { return 1; }
@@ -16372,6 +16471,11 @@ pub type Codegen = class {
       var op: int64 := self.cg_nival(ni);
       var lhsNi: int64 := self.cg_nc0(ni);
       var rhsNi: int64 := self.cg_nc1(ni);
+      // #2889: Vor der Erzeugung der Operanden sichern -- deren eigene
+      // Rechenknoten setzen das Merkmal neu und stellen es wieder her.
+      var ovfAlt: int64 := self.ovfU64;
+      self.ovfU64 := 0;
+      if (self.overflowCheckEnabled != 0) { self.ovfU64 := self.cg_isU64Expr(ni); }
       // WP-10g: Constant Folding — both sides constant → single immediate
       if (self.cg_tryFold(ni) != 0) {
         self.cg_movRaxImm(self.foldBuf);
@@ -16662,6 +16766,8 @@ pub type Codegen = class {
         }
         }
       }
+
+      self.ovfU64 := ovfAlt;
 
     } else if (k == CGN_UNOP) {
       var op: int64 := self.cg_nival(ni);
@@ -17858,20 +17964,14 @@ pub type Codegen = class {
       if (self.cg_nival(argNi) != 0) { return 0; }
       return 1;
     }
-    if (k == CGN_LIT_FLOAT) { return 2; }
-    if (k == CGN_LIT_BOOL)  { return 3; }
-    // #1497: ein RECHENAUSDRUCK. Diese Funktion kannte Literale, Bezeichner,
-    // Felder und Aufrufe — aber nicht `a + b`. `PrintLn(a + b)` gab deshalb die
-    // IEEE-Bits als Ganzzahl aus (4618441417868443648 statt 6.00), obwohl die
-    // Rechnung selbst stimmte.
-    //
-    // Entschieden wird das ueber DIESELBE Typspur, die auch der Codegen
-    // benutzt (cg_isF64Expr) — eine zweite, eigene Meinung darueber, was
-    // Gleitkomma ist, waere genau die Sorte Abweichung, aus der solche Fehler
-    // entstehen.
-    if (k == CGN_BINOP || k == CGN_UNOP || k == CGN_INDEX || k == CGN_CAST) {
-      if (self.cg_isF64Expr(argNi) != 0) { return 2; }
-    }
+    // #1497/#3210: Gleitkomma entscheidet DIESELBE Typspur, die auch der
+    // Codegen benutzt (cg_isF64Expr) — fuer jede Knotenart. Eine eigene
+    // Aufzaehlung hier liess nacheinander Rechenausdruecke (#1497), die
+    // f64-Builtins (`fAbs(x)`, `sqrt(x)`) und globale f64-Variablen (#3210)
+    // als Bitmuster erscheinen.
+    if (self.cg_isF64Expr(argNi) != 0) { return 2; }
+    // #3208: Wahrheitswerte ebenso an einer Stelle.
+    if (self.cg_isBoolExpr(argNi) != 0) { return 3; }
     // #1058: Ergebnis eines AUFRUFS. Bisher kannte die Funktion nur Literale und
     // Bezeichner; ein CGN_CALL fiel auf 0 und wurde als Ganzzahl ausgegeben —
     // `PrintLn(StrFromInt(42))` gab den Zeiger aus. Zuerst der deklarierte
@@ -19077,6 +19177,16 @@ pub type Codegen = class {
     }
   }
 
+  // #3195: aendert das Speichern in einen Wert dieses Typs nichts am Wert und
+  // an seiner Weiterverrechnung? Ohne Typangabe: ja (der Typ folgt dem Wert).
+  fn cg_inlTypNeutral(tn: int64): int64 {
+    if (tn < 0) { return 1; }
+    var id: int64 := self.cg_builtinTypeId(self.cg_nsval(tn), self.cg_nslen(tn));
+    // bool, int64, pchar, f64, char
+    if (id == 1 || id == 2 || id == 10 || id == 11 || id == 13) { return 1; }
+    return 0;
+  }
+
   fn cg_einbettbar(fni: int64): int64 {
     if (self.cg_nestHatRumpf(fni) == 0) { return 0; }
     if (self.cg_nc3(fni) >= 0) { return 0; }          // generisch oder extern
@@ -19121,6 +19231,10 @@ pub type Codegen = class {
       var pt: int64 := self.cg_nc0(pp);
       if (pt < 0) { return 0; }
       if (self.cg_builtinTypeId(self.cg_nsval(pt), self.cg_nslen(pt)) == 0) { return 0; }
+      // #3195: die Vorzeichenlosigkeit haengt am PARAMETER. Eingesetzt stuende
+      // das Argument im Rumpf -- `x / 3` und `x >> 60` rechneten dann mit
+      // Vorzeichen, und der Ueberlauf wurde nicht mehr erkannt (#2889).
+      if (self.cg_typeNameIsU64(self.cg_nsval(pt), self.cg_nslen(pt)) != 0) { return 0; }
       pz += 1;
       pp := self.cg_nnext(pp);
     }
@@ -19138,6 +19252,12 @@ pub type Codegen = class {
       var ini: int64 := self.cg_nc1(st);
       if (ini < 0) { return 0; }
       if (self.cg_inlRein(ini, 0) == 0) { return 0; }
+      // #3195: beim Einsetzen verschwindet der deklarierte Typ, und mit ihm
+      // alles, was am Speichern haengt: range-Pruefung, wraps, Kuerzung,
+      // Einheitenumrechnung, Vorzeichenlosigkeit. Eingesetzt wird deshalb nur,
+      // wo das Speichern nichts tut -- eine Positivliste, damit eine neue
+      // Typart nicht wieder still durchfaellt.
+      if (self.cg_inlTypNeutral(self.cg_nc0(st)) == 0) { return 0; }
       var vn: pchar := self.cg_nsval(st);
       var vl: int64 := self.cg_nslen(st);
       // Ein Name, der schon Parameter ist, wuerde ihn verdecken.
@@ -19270,8 +19390,8 @@ pub type Codegen = class {
     // (tests/int_width_test.sh, 'Rueckgabe kuerzt'). Dieselbe Stelle wie
     // oben: cg_emitNarrowRax ueber cg_narrowKindOf.
     if (retNi >= 0) {
-      self.cg_emitNarrowRax(self.cg_narrowKindOf(self.cg_nsval(retNi),
-                                                 self.cg_nslen(retNi)));
+      self.cg_emitNarrowStore(self.cg_narrowKindOf(self.cg_nsval(retNi),
+                                                   self.cg_nslen(retNi)), ex);
     }
     return 1;
   }
@@ -22091,10 +22211,14 @@ pub type Codegen = class {
       self.cg_e8(0x48); self.cg_e8(0x21); self.cg_e8(0xC8);                    // and rax, rcx
 
     } else if (self.cg_seq(fname, fnlen, "fLt", 3)) {
+      // #3209: wie die Operatoren (#1128, cg_genBinopF64) -- die beiden
+      // muessen uebereinstimmen. `ucomisd` setzt bei NaN ZF, PF und CF;
+      // `setb` meldete darauf wahr. Mit getauschten Operanden verlangt
+      // `seta`/`setae` CF=0 und liefert bei NaN falsch.
       self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x6E); self.cg_e8(0xC7); // movq xmm0,rdi
       self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x6E); self.cg_e8(0xCE); // movq xmm1,rsi
-      self.cg_e8(0x66); self.cg_e8(0x0F); self.cg_e8(0x2E); self.cg_e8(0xC1);                    // ucomisd xmm0,xmm1
-      self.cg_e8(0x0F); self.cg_e8(0x92); self.cg_e8(0xC0);                                       // setb al (CF=1 → a<b)
+      self.cg_e8(0x66); self.cg_e8(0x0F); self.cg_e8(0x2E); self.cg_e8(0xC8);                    // ucomisd xmm1,xmm0
+      self.cg_e8(0x0F); self.cg_e8(0x97); self.cg_e8(0xC0);                                       // seta al (b>a)
       self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xB6); self.cg_e8(0xC0);                    // movzx rax, al
 
     } else if (self.cg_seq(fname, fnlen, "fGt", 3)) {
@@ -22107,8 +22231,8 @@ pub type Codegen = class {
     } else if (self.cg_seq(fname, fnlen, "fLe", 3)) {
       self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x6E); self.cg_e8(0xC7); // movq xmm0,rdi
       self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x6E); self.cg_e8(0xCE); // movq xmm1,rsi
-      self.cg_e8(0x66); self.cg_e8(0x0F); self.cg_e8(0x2E); self.cg_e8(0xC1);                    // ucomisd xmm0,xmm1
-      self.cg_e8(0x0F); self.cg_e8(0x96); self.cg_e8(0xC0);                                       // setbe al
+      self.cg_e8(0x66); self.cg_e8(0x0F); self.cg_e8(0x2E); self.cg_e8(0xC8);                    // ucomisd xmm1,xmm0 (#3209)
+      self.cg_e8(0x0F); self.cg_e8(0x93); self.cg_e8(0xC0);                                       // setae al (b>=a)
       self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xB6); self.cg_e8(0xC0);                    // movzx rax, al
 
     } else if (self.cg_seq(fname, fnlen, "fGe", 3)) {
@@ -22123,6 +22247,8 @@ pub type Codegen = class {
       self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x6E); self.cg_e8(0xCE); // movq xmm1,rsi
       self.cg_e8(0x66); self.cg_e8(0x0F); self.cg_e8(0x2E); self.cg_e8(0xC1);                    // ucomisd xmm0,xmm1
       self.cg_e8(0x0F); self.cg_e8(0x94); self.cg_e8(0xC0);                                       // sete al
+      self.cg_e8(0x0F); self.cg_e8(0x9B); self.cg_e8(0xC1);                                       // setnp cl (#3209: geordnet)
+      self.cg_e8(0x20); self.cg_e8(0xC8);                                                          // and al, cl
       self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xB6); self.cg_e8(0xC0);                    // movzx rax, al
 
     } else if (self.cg_seq(fname, fnlen, "fToInt", 6)) {
@@ -24178,6 +24304,10 @@ pub type Codegen = class {
       // Startwert als Satz, auch `var h := plus;`.
       var vdInit: int64 := self.cg_nc1(ni);
       var vdSatz: int64 := 0;
+      // #3208: `var ok := a > b;` ist ein bool, auch ohne Typangabe.
+      if (typeNode < 0 && vdInit >= 0 && self.cg_isBoolExpr(vdInit) != 0) {
+        self.cg_setLocalType(localIdx, "bool"c, 4);
+      }
       if (typeNode < 0 && vdInit >= 0) {
         if (self.cg_closureCaptures(vdInit) > 0) { vdSatz := 1; }
         else if (self.cg_istSatzWert(vdInit) != 0) { vdSatz := 2; }
@@ -24710,7 +24840,7 @@ pub type Codegen = class {
         self.cg_emitRangeCheck(self.cg_rangeOfTypeNode(typeNode), "Initialisierung"c);
         // #1151: auf die deklarierte Breite kuerzen, bevor der Wert im
         // 64-Bit-Slot landet.
-        self.cg_emitNarrowRax(self.cg_narrowKindOfTypeNode(typeNode));
+        self.cg_emitNarrowStore(self.cg_narrowKindOfTypeNode(typeNode), init);
         // #1110: in die Zieleinheit umrechnen, dann die Grenzen durchsetzen.
         var utDst1: int64 := self.cg_utypeOfTypeNode(typeNode);
         self.cg_emitUtypeConvExpr(utDst1, init);
@@ -24855,7 +24985,7 @@ pub type Codegen = class {
         self.cg_emitRangeCheck(self.cg_rangeOfLocal(name, nlen), "Zuweisung"c);
         // #1151: Zuweisung an eine schmale Variable — lokal, global oder in
         // der Closure-Umgebung; alle drei Wege liegen hinter dieser Stelle.
-        self.cg_emitNarrowRax(self.cg_narrowKindOfVar(name, nlen));
+        self.cg_emitNarrowStore(self.cg_narrowKindOfVar(name, nlen), rhs);
         // #1110: in die Einheit der Zielvariablen umrechnen, dann die Grenzen.
         var utDst2: int64 := self.cg_utypeOfLocal(name, nlen);
         // #1955: dieselbe Angleichung wie bei der Deklaration (#1502, Zeile
@@ -24965,6 +25095,7 @@ pub type Codegen = class {
         // #1097: Feld vom Bereichstyp — der Wert steht in rax, bevor er in das
         // Feld geht.
         self.cg_emitRangeCheck(self.cg_rangeOfField(classIdx, fieldName, fieldLen), "Feld"c);
+        self.cg_emitElemPruefen(lhs, rhs);
         // #1963: Ein Feld mit EINHEITENTYP bekam den Wert roh. `st.s := 2500`
         // legte die Ganzzahl 2500 in einen Slot, der seit #1955 als double
         // gelesen wird — herausgelesen kam 1,2e-320, formatiert 0.00. Dieselbe
@@ -25107,6 +25238,7 @@ pub type Codegen = class {
       } else if (self.cg_nkind(lhs) == CGN_INDEX) {
         // arr[i] := rhs — three-way dispatch (same as CGN_INDEX read)
         self.cg_genExpr(rhs);              // rax = value
+        self.cg_emitElemPruefen(lhs, rhs);
         // #2349: Der Wert wartete immer auf dem Stapel — je Ablage ein
         // push/pop-Paar und eine Store->Load-Weiterleitung. Er darf in rdx
         // warten, wenn bis zu seiner Verwendung NICHTS mehr ausgewertet wird,
@@ -25541,7 +25673,7 @@ pub type Codegen = class {
         self.cg_emitRangeCheck(self.curFnRetRange, "Rueckgabe"c);
         // #1151: auf die Breite des Rueckgabetyps kuerzen. Der Aufrufer sieht
         // nur rax und kann die Breite nicht mehr kennen.
-        self.cg_emitNarrowRax(self.curFnRetNarrow);
+        self.cg_emitNarrowStore(self.curFnRetNarrow, expr);
       }
       self.cg_emitEpilogue();
 
@@ -25966,15 +26098,20 @@ pub type Codegen = class {
         poke64(self.deferBuf + self.deferCount * 8, self.cg_nc0(ni));
         self.deferCount += 1;
         if (self.deferCount > self.deferMaxCount) { self.deferMaxCount := self.deferCount; }
-        // #1334: Die erreichte Tiefe im Rahmen vermerken. Der Landepunkt
+        // #1030: Argumente JETZT auswerten und sichern.
+        self.cg_captureDeferArgs(self.cg_nc0(ni));
+        // #3181: den Aufruf fuer den Landepunkt hier erzeugen, solange die
+        // Namen des Blocks gelten.
+        // #1334: Danach die erreichte Tiefe im Rahmen vermerken. Der Landepunkt
         // weiss sonst nicht, wie weit der Rumpf gekommen ist, wenn eine
-        // Ausnahme von tiefer unten hereinschlaegt.
+        // Ausnahme von tiefer unten hereinschlaegt. Die Reihenfolge ist
+        // wesentlich: erst wenn der Slot des Thunks steht, darf die Tiefe ihn
+        // zaehlen.
         if (self.deferDepthSlot != 0) {
+          self.cg_emitDeferThunk(self.deferCount - 1);
           self.cg_movRaxImm(self.deferCount);
           self.cg_storeRax(self.deferDepthSlot);
         }
-        // #1030: Argumente JETZT auswerten und sichern.
-        self.cg_captureDeferArgs(self.cg_nc0(ni));
       }
 
     } else {
@@ -25997,6 +26134,9 @@ pub type Codegen = class {
   // Liefert den Slot des Tiefenzaehlers, oder 0, wenn kein Halt noetig war.
   fn cg_emitDeferHalt(body: int64): int64 {
     if (self.cg_hatDefer(body) == 0) { return 0; }
+    // #3181: Rahmenplaetze der Thunks gelten je Funktion.
+    var ti: int64 := 0;
+    while (ti < CG_DEFER_MAX) { poke64(self.deferThunkOff + ti * 8, 0); ti += 1; }
     // sub rsp, 80
     self.cg_e8(0x48); self.cg_e8(0x81); self.cg_e8(0xEC);
     self.cg_e8(0x50); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);
@@ -26076,15 +26216,12 @@ pub type Codegen = class {
       self.cg_e8(0x0F); self.cg_e8(0x8C);                        // jl ueber diesen defer
       var ueber: int64 := self.codeLen;
       self.cg_e32(0);
-      // #1030-Wiedergabe gilt hier NICHT: die verdeckten Argument-Slots
-      // gehoeren zum Rumpf, und der Landepunkt liegt hinter ihm. In einer
-      // Schleife stand dort nichts Brauchbares mehr — der Aufruf gab eine
-      // leere Zeile aus statt des Wertes. Am Landepunkt werden die Argumente
-      // deshalb neu ausgewertet.
-      var savedReplay: int64 := self.dfReplay;
-      self.dfReplay := 0;
-      self.cg_genStmt(peek64(self.deferBuf + i * 8));
-      self.dfReplay := savedReplay;
+      // #3181: Nicht den Aufruf selbst erzeugen -- hier, hinter dem Rumpf,
+      // sind die Namen der inneren Bloecke verworfen oder von spaeteren
+      // Locals ueberschrieben. Gerufen wird der Thunk, den die Anmeldung im
+      // Rahmen hinterlegt hat (cg_emitDeferThunk).
+      self.cg_loadRax(peek64(self.deferThunkOff + i * 8));
+      self.cg_e8(0xFF); self.cg_e8(0xD0);                        // call rax
       poke32(self.code + ueber, self.codeLen - ueber - 4);
       i -= 1;
     }
@@ -26105,6 +26242,42 @@ pub type Codegen = class {
     self.cg_e8(0x0F); self.cg_e8(0x05);                      // syscall exit_group
   }
 
+  // #3181: Der aufgeschobene Aufruf `idx` als Unterprogramm im Rumpf, fuer den
+  // Landepunkt. Er wird an der Stelle der Anmeldung erzeugt, also mit genau
+  // den Locals, die das `defer` sieht; uebersprungen wird er auf dem geraden
+  // Weg. Seine Adresse steht zur Laufzeit in einem Rahmenplatz je
+  // Anmeldetiefe -- wird derselbe Rumpf mehrfach erzeugt (Abrollen), schreibt
+  // jede Kopie ihren eigenen Thunk dorthin.
+  //
+  // Die Argumente kommen wie auf den anderen beiden Wegen (cg_emitDefers,
+  // cg_emitDefersDownTo) aus den bei der Anmeldung gesicherten Slots (#1030)
+  // -- die drei muessen uebereinstimmen.
+  fn cg_emitDeferThunk(idx: int64) {
+    var slot: int64 := peek64(self.deferThunkOff + idx * 8);
+    if (slot == 0) {
+      // Der Platz ueberlebt das Blockende: frameSize faellt nie zurueck.
+      slot := self.cg_addLocal("__dfthunk__"c, 11);
+      poke64(self.deferThunkOff + idx * 8, slot);
+    }
+    self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x05);        // lea rax,[rip+thunk]
+    var leaP: int64 := self.codeLen;
+    self.cg_e32(0);
+    self.cg_storeRax(slot);
+    self.cg_e8(0xE9);                                            // jmp weiter
+    var jmpP: int64 := self.codeLen;
+    self.cg_e32(0);
+    poke32(self.code + leaP, self.codeLen - leaP - 4);
+    // Der call hat 8 Byte gelegt; die Aufrufe im Thunk brauchen rsp % 16 == 0.
+    self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xEC); self.cg_e8(0x08);  // sub rsp,8
+    var savedReplay: int64 := self.dfReplay;
+    self.dfReplay := 1;
+    self.cg_genStmt(peek64(self.deferBuf + idx * 8));
+    self.dfReplay := savedReplay;
+    self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC4); self.cg_e8(0x08);  // add rsp,8
+    self.cg_e8(0xC3);                                            // ret
+    poke32(self.code + jmpP, self.codeLen - jmpP - 4);
+  }
+
   fn cg_emitDefers() {
     var i: int64 := self.deferCount - 1;
     while (i >= 0) {
@@ -26121,9 +26294,8 @@ pub type Codegen = class {
       // cg_emitDefersDownTo laeuft am BLOCKENDE, dieser hier an den
       // RETURN-Punkten. #1030 war nur im ersten umgesetzt.
       //
-      // Der dritte Weg, cg_emitDeferLandepunkt, setzt dfReplay bewusst auf 0
-      // und bleibt so: die verdeckten Argument-Slots gehoeren zum Rumpf, und
-      // der Landepunkt liegt hinter ihm. Die Begruendung steht dort.
+      // Der dritte Weg, der Landepunkt, laeuft ueber cg_emitDeferThunk und
+      // setzt dfReplay dort ebenso.
       var savedReplay: int64 := self.dfReplay;
       self.dfReplay := 1;                      // #1030 / #2380
       self.cg_genStmt(peek64(self.deferBuf + i * 8));
@@ -34696,6 +34868,18 @@ pub type Codegen = class {
                 var ci: int64 := self.cg_findConIdx(self.cg_nsval(cur), self.cg_nslen(cur));
                 if (ci >= 0) { poke8(self.conIsF64 + ci, 1); }
               }
+              // #3208: bool merken, dieselbe Zuordnung wie fuer Gleitkomma.
+              if ((conTy >= 0 && self.cg_nkind(conTy) == 60
+                   && self.cg_seq(self.cg_nsval(conTy), self.cg_nslen(conTy), "bool", 4))
+                  || self.cg_nkind(initNode) == CGN_LIT_BOOL) {
+                var cbi: int64 := self.cg_findConIdx(self.cg_nsval(cur), self.cg_nslen(cur));
+                if (cbi >= 0) { poke8(self.conIsBool + cbi, 1); }
+              }
+              if (conTy >= 0 && self.cg_nkind(conTy) == 60
+                  && self.cg_typeNameIsU64(self.cg_nsval(conTy), self.cg_nslen(conTy)) != 0) {
+                var cui: int64 := self.cg_findConIdx(self.cg_nsval(cur), self.cg_nslen(cur));
+                if (cui >= 0) { poke8(self.conIsU64 + cui, 1); }
+              }
             }
           }
         } else if (k == CGN_ENUM_DECL) {
@@ -35489,6 +35673,8 @@ pub type Codegen = class {
     self.conCount   := 0;
     self.conIsPchar := alloc(self.conCap);
     self.conIsF64   := alloc(self.conCap);   // #1499
+    self.conIsBool  := alloc(self.conCap);   // #3208
+    self.conIsU64   := alloc(self.conCap);   // #2889
     self.conIsStrAddr := alloc(self.conCap); // #2026
 
     // Break linked list: no pending breaks initially
@@ -35623,6 +35809,7 @@ pub type Codegen = class {
     self.dfReplay   := 0;
     self.deferCap   := 64;
     self.deferBuf   := alloc(self.deferCap * 8);
+    self.deferThunkOff := alloc(CG_DEFER_MAX * 8);   // #3181
     self.nestedCap   := 64;
     self.nestedBuf   := alloc(self.nestedCap * 8);
     self.nestedCount := 0;
@@ -35660,6 +35847,9 @@ pub type Codegen = class {
     // Per-local array flag (WP-10b)
     self.localIsArray     := alloc(self.localCap);
     self.localElemFloat   := alloc(self.localCap);   // #1374
+    self.localElemBool    := alloc(self.localCap);   // #3208
+    self.localElemU64     := alloc(self.localCap);   // #2889
+    self.localElemNarrow  := alloc(self.localCap);   // #2889
     self.localMapStrKey   := alloc(self.localCap);   // #1291
     // WP-3.1: per-local redundant flag
     self.localIsRedundant := alloc(self.localCap);
@@ -38235,7 +38425,7 @@ pub type Codegen = class {
       self.cg_emitRaxIntToF64();
     }
     self.cg_emitRangeCheck(self.cg_rangeOfLocal(name, nlen), "Startwert"c);
-    self.cg_emitNarrowRax(self.cg_narrowKindOfVar(name, nlen));
+    self.cg_emitNarrowStore(self.cg_narrowKindOfVar(name, nlen), ini);
     if (ut >= 0) {
       if (self.cg_isF64Expr(ini) == 0) { self.cg_emitRaxIntToF64(); }
       self.cg_emitUtypeConvExpr(ut, ini);

@@ -133,7 +133,7 @@ out "Gleitkomma unter sich" 'PrintLn((1.5 + 2.5) as int64);' '4'
 # Der `as`-Cast ist die ausdrueckliche Umwandlung -- er darf nicht bemaengelt
 # werden, sonst gaebe es keinen Weg, die Adressen doch zu verrechnen.
 out "as-Cast oeffnet den Weg" \
-  'var a: pchar := "x"; var b: pchar := "y"; PrintLn(((b as int64) - (a as int64)) != 0 as int64);' '1'
+  'var a: pchar := "x"; var b: pchar := "y"; PrintLn(((b as int64) - (a as int64)) != 0 as int64);' 'true'
 
 # Vergleiche bleiben unberuehrt: zwei Zeiger zu vergleichen ist zulaessig.
 out "Zeigervergleich unveraendert" \
