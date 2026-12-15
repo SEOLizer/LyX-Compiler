@@ -1,0 +1,534 @@
+// std/regress.lyx
+// Lineare Regression mit Inferenz: Standardfehler, t- und p-Werte,
+// Konfidenzintervalle der Koeffizienten, Guetemasse mit F-Test, Residuen und
+// Einflussmasse, Durbin-Watson, VIF, Vorhersageintervalle. Issue #2852, Teil B,
+// erste Lieferung (einfache und Mehrfachregression nach kleinsten Quadraten).
+
+@description("Linear regression with inference: standard errors, t and p values, coefficient intervals, F test, residual and influence diagnostics, prediction intervals")
+@author("Andreas Roene")
+@copyright("2026 Andreas Roene")
+unit std.regress;
+
+import std.alloc;
+import std.math;
+import std.linalg;
+import std.prob;
+import std.mathx;
+
+// ── Darstellung und Schnitt ──────────────────────────────────────────────────
+//
+// Ein Modell ist die Adresse eines Kopfblocks (128 Byte). Die Entwurfsmatrix X
+// ist ein f64-Feld n-mal-p in ZEILENWEISER Ordnung (std.linalg). Mit intercept
+// belegt Spalte 0 den Absolutterm (1 je Zeile, von RegNew gesetzt); die
+// Pradiktoren stehen dann in den Spalten 1..p-1.
+//
+// Schaetzung: beta ueber LinLstSq (QR, keine Normalengleichungen). Kovarianz:
+// (X^T X)^-1 = R^-1 R^-T aus der R-Matrix derselben QR-Zerlegung (LinQr). R^-1
+// wird einmal durch Rueckwaertseinsetzen gebildet; die Diagonale der Kovarianz
+// ist dann die Quadratsumme je Zeile von R^-1. Keine Inverse von X^T X.
+//
+// Hinweis zur Kette: die Gleichheit mit std.prob (ProbLinRegress) ist auf
+// Gleitkommatoleranz nachgewiesen, nicht bitgleich, weil ProbLinRegress die
+// Normalengleichungen nutzt, die hier aus dem Kommentar in std.linalg vermieden
+// werden.
+//
+// Stille Fehler sind ausgeschlossen: keine Anpassung ohne Rang, keine Inferenz
+// vor RegFit, keine Standardfehler bei Varianz null.
+
+// ── Kopfblock ────────────────────────────────────────────────────────────────
+//  0 n   8 p   16 intercept   24 X   32 y   40 beta   48 Rinv   56 resid
+//  64 sse (f64)   72 sst (f64)   80 sigma2 (f64)   88 fitted (0/1)
+
+fn _rgFail(msg: pchar): void {
+  PrintStr("std.regress: "c);
+  PrintStr(msg);
+  PrintStr("\n"c);
+  exit(1);
+}
+
+fn _rgN(r: int64): int64 { return peek64(r); }
+fn _rgP(r: int64): int64 { return peek64(r + 8); }
+fn _rgK0(r: int64): int64 {
+  if (peek64(r + 16) == 1) { return 1; }
+  return 0;
+}
+fn _rgSse(r: int64): f64 { var v: f64 = peekf64(r + 64); return v; }
+fn _rgSst(r: int64): f64 { var v: f64 = peekf64(r + 72); return v; }
+fn _rgSigma2(r: int64): f64 { var v: f64 = peekf64(r + 80); return v; }
+fn _rgFitted(r: int64): bool { return peek64(r + 88) == 1; }
+
+fn _rgNeedFit(r: int64): void {
+  if (!_rgFitted(r)) { _rgFail("Inferenz vor RegFit aufgerufen, oder Anpassung fehlgeschlagen"c); }
+}
+
+fn _rgIdx(r: int64, i: int64, j: int64): void {
+  if (i < 0 || i >= _rgN(r)) { _rgFail("Beobachtung ausserhalb des Bereichs"c); }
+  if (j < 0 || j >= _rgP(r)) { _rgFail("Koeffizient ausserhalb des Bereichs"c); }
+}
+
+// Neues Modell fuer n Beobachtungen und p Spalten (mit intercept beinhaltet p
+// den Absolutterm). 0 bei n < 1, p < 1.
+pub fn RegNew(n: int64, p: int64, intercept: bool): int64 {
+  if (n < 1 || p < 1) { return 0; }
+  var r: int64 = alloc(128);
+  var xs: int64 = alloc(n * p * 8);
+  var ys: int64 = alloc(n * 8);
+  var bs: int64 = alloc(p * 8);
+  var ri: int64 = alloc(p * p * 8);
+  var es: int64 = alloc(n * 8);
+  if (r == 0 || xs == 0 || ys == 0 || bs == 0 || ri == 0 || es == 0) {
+    _rgFail("alloc fuer Regressionsmodell fehlgeschlagen"c);
+  }
+  LinZero(xs, n, p);
+  LinZero(ys, n, 1);
+  LinZero(bs, p, 1);
+  LinZero(ri, p, p);
+  LinZero(es, n, 1);
+  poke64(r, n);
+  poke64(r + 8, p);
+  if (intercept) {
+    poke64(r + 16, 1);
+    var i: int64 := 0;
+    while (i < n) {
+      LinSet(xs, p, i, 0, 1.0);
+      i := i + 1;
+    }
+  } else {
+    poke64(r + 16, 0);
+  }
+  poke64(r + 24, xs);
+  poke64(r + 32, ys);
+  poke64(r + 40, bs);
+  poke64(r + 48, ri);
+  poke64(r + 56, es);
+  pokef64(r + 64, 0.0);
+  pokef64(r + 72, 0.0);
+  pokef64(r + 80, 0.0);
+  poke64(r + 88, 0);
+  return r;
+}
+
+pub fn RegFree(r: int64): void {
+  var n: int64 = _rgN(r);
+  var p: int64 = _rgP(r);
+  free(peek64(r + 24), n * p * 8);
+  free(peek64(r + 32), n * 8);
+  free(peek64(r + 40), p * 8);
+  free(peek64(r + 48), p * p * 8);
+  free(peek64(r + 56), n * 8);
+  free(r, 128);
+}
+
+pub fn RegSetX(r: int64, i: int64, j: int64, v: f64): void {
+  _rgIdx(r, i, j);
+  LinSet(peek64(r + 24), _rgP(r), i, j, v);
+}
+
+pub fn RegSetY(r: int64, i: int64, v: f64): void {
+  if (i < 0 || i >= _rgN(r)) { _rgFail("Beobachtung ausserhalb des Bereichs"c); }
+  pokef64(peek64(r + 32) + i * 8, v);
+}
+
+// Rueckwaertseinsetzen: Rinv = R^-1 fuer die obere p-mal-p-Dreiecksmatrix R.
+fn _invUpper(rmat: int64, ld: int64, p: int64, out: int64): bool {
+  var c: int64 := 0;
+  while (c < p) {
+    var i: int64 = p - 1;
+    while (i >= 0) {
+      var s: f64 = 0.0;
+      if (i == c) { s := 1.0; }
+      var k: int64 = i + 1;
+      while (k < p) {
+        var rik: f64 = LinGet(rmat, ld, i, k);
+        var xk: f64 = LinGet(out, p, k, c);
+        s := s - rik * xk;
+        k := k + 1;
+      }
+      var rii: f64 = LinGet(rmat, ld, i, i);
+      if (AbsF64(rii) < LinEpsilon()) { return false; }
+      LinSet(out, p, i, c, s / rii);
+      i := i - 1;
+    }
+    c := c + 1;
+  }
+  return true;
+}
+
+// Passt das Modell an. false, wenn n <= p, der Rang nicht voll ist, die
+// Schaetzung scheitert oder die Anpassung perfekt ist (Varianz null: die
+// Standardfehler waeren 0 und die t-Werte unendlich).
+pub fn RegFit(r: int64): bool {
+  var n: int64 = _rgN(r);
+  var p: int64 = _rgP(r);
+  poke64(r + 88, 0);
+  if (n <= p) { return false; }
+  var xs: int64 = peek64(r + 24);
+  var ys: int64 = peek64(r + 32);
+  var bs: int64 = peek64(r + 40);
+  if (LinRank(xs, n, p) < p) {
+    PrintStr("RegFit: Multikollinearitaet, Rang kleiner p\n"c);
+    return false;
+  }
+  if (!LinLstSq(xs, n, p, ys, bs)) { return false; }
+  var sst: f64 = 0.0;
+  var sse: f64 = 0.0;
+  var ybar: f64 = 0.0;
+  var i: int64 := 0;
+  while (i < n) {
+    var yi: f64 = peekf64(ys + i * 8);
+    ybar := ybar + yi;
+    i := i + 1;
+  }
+  ybar := ybar / (n as f64);
+  i := 0;
+  while (i < n) {
+    var fit: f64 = 0.0;
+    var j: int64 := 0;
+    while (j < p) {
+      var bj: f64 = peekf64(bs + j * 8);
+      fit := fit + LinGet(xs, p, i, j) * bj;
+      j := j + 1;
+    }
+    var yi: f64 = peekf64(ys + i * 8);
+    var ei: f64 = yi - fit;
+    pokef64(peek64(r + 56) + i * 8, ei);
+    sse := sse + ei * ei;
+    var dy: f64 = yi;
+    if (_rgK0(r) == 1) { dy := yi - ybar; }
+    sst := sst + dy * dy;
+    i := i + 1;
+  }
+  // Rundung laesst bei exakter Anpassung eine SSE von ~1e-30 statt 0: relativ pruefen
+  if (sse <= 0.00000000000000000001 * sst) {
+    PrintStr("RegFit: perfekte Anpassung, Standardfehler nicht definiert\n"c);
+    return false;
+  }
+  var sigma2: f64 = sse / ((n - p) as f64);
+  // R aus der QR-Zerlegung von X; die oberen p Zeilen von R bilden R
+  var q: int64 = alloc(n * n * 8);
+  var rr: int64 = alloc(n * p * 8);
+  if (q == 0 || rr == 0) { _rgFail("alloc fuer QR fehlgeschlagen"c); }
+  if (!LinQr(xs, n, p, q, rr)) {
+    free(q, n * n * 8);
+    free(rr, n * p * 8);
+    return false;
+  }
+  var ok: bool = _invUpper(rr, p, p, peek64(r + 48));
+  free(q, n * n * 8);
+  free(rr, n * p * 8);
+  if (!ok) { return false; }
+  pokef64(r + 64, sse);
+  pokef64(r + 72, sst);
+  pokef64(r + 80, sigma2);
+  poke64(r + 88, 1);
+  return true;
+}
+
+// Zeilensumme der Kovarianz: sigma^2 * sum_m Rinv[j][m]^2 = Var(beta_j).
+fn _varCoef(r: int64, j: int64): f64 {
+  var p: int64 = _rgP(r);
+  var ri: int64 = peek64(r + 48);
+  var s: f64 = 0.0;
+  var m: int64 := 0;
+  while (m < p) {
+    var v: f64 = LinGet(ri, p, j, m);
+    s := s + v * v;
+    m := m + 1;
+  }
+  return _rgSigma2(r) * s;
+}
+
+// Kovarianz der Koeffizienten (j, k) = sigma^2 * sum_m Rinv[j][m] Rinv[k][m].
+pub fn RegCovariance(r: int64, j: int64, k: int64): f64 {
+  _rgNeedFit(r);
+  var p: int64 = _rgP(r);
+  if (j < 0 || j >= p || k < 0 || k >= p) { _rgFail("Koeffizient ausserhalb des Bereichs"c); }
+  var ri: int64 = peek64(r + 48);
+  var s: f64 = 0.0;
+  var m: int64 := 0;
+  while (m < p) {
+    var a: f64 = LinGet(ri, p, j, m);
+    var b: f64 = LinGet(ri, p, k, m);
+    s := s + a * b;
+    m := m + 1;
+  }
+  return _rgSigma2(r) * s;
+}
+
+pub fn RegCoef(r: int64, j: int64): f64 {
+  _rgNeedFit(r);
+  if (j < 0 || j >= _rgP(r)) { _rgFail("Koeffizient ausserhalb des Bereichs"c); }
+  return peekf64(peek64(r + 40) + j * 8);
+}
+
+pub fn RegStdError(r: int64, j: int64): f64 {
+  _rgNeedFit(r);
+  if (j < 0 || j >= _rgP(r)) { _rgFail("Koeffizient ausserhalb des Bereichs"c); }
+  return SqrtF64(_varCoef(r, j));
+}
+
+pub fn RegTStat(r: int64, j: int64): f64 {
+  return RegCoef(r, j) / RegStdError(r, j);
+}
+
+// Zweiseitiger p-Wert des t-Tests beta_j = 0 mit n-p Freiheitsgraden.
+pub fn RegPValue(r: int64, j: int64): f64 {
+  var t: f64 = RegTStat(r, j);
+  return ProbStudentTPTwoSided(t, (_rgN(r) - _rgP(r)) as f64);
+}
+
+// Konfidenzintervall des Koeffizienten zum Niveau level in (0,1), Student-t.
+pub fn RegCoefCiLo(r: int64, j: int64, level: f64): f64 {
+  if (level <= 0.0 || level >= 1.0) { _rgFail("Konfidenzniveau ausserhalb (0,1)"c); }
+  var df: f64 = (_rgN(r) - _rgP(r)) as f64;
+  var tq: f64 = ProbStudentTQuantile((1.0 + level) / 2.0, df);
+  return RegCoef(r, j) - tq * RegStdError(r, j);
+}
+
+pub fn RegCoefCiHi(r: int64, j: int64, level: f64): f64 {
+  if (level <= 0.0 || level >= 1.0) { _rgFail("Konfidenzniveau ausserhalb (0,1)"c); }
+  var df: f64 = (_rgN(r) - _rgP(r)) as f64;
+  var tq: f64 = ProbStudentTQuantile((1.0 + level) / 2.0, df);
+  return RegCoef(r, j) + tq * RegStdError(r, j);
+}
+
+// ── Guete ────────────────────────────────────────────────────────────────────
+
+// Bestimmtheitsmass 1 - SSE/SST. Mit intercept um den Mittelwert zentriert,
+// ohne intercept unzentriert (SST = sum y^2). Bei SST null nicht definiert.
+pub fn RegR2(r: int64): f64 {
+  _rgNeedFit(r);
+  var sst: f64 = _rgSst(r);
+  if (sst <= 0.0) { _rgFail("R2 bei SST null nicht definiert"c); }
+  return 1.0 - _rgSse(r) / sst;
+}
+
+// Korrigiertes Bestimmtheitsmass 1 - (SSE/(n-p)) / (SST/(n-k0)), k0 = 1 mit
+// intercept, sonst 0. Sinkt, wenn Regressoren ohne Erklaerungswert dazukommen.
+pub fn RegR2Adjusted(r: int64): f64 {
+  _rgNeedFit(r);
+  var n: int64 = _rgN(r);
+  var p: int64 = _rgP(r);
+  var k0: int64 = _rgK0(r);
+  var sst: f64 = _rgSst(r);
+  if (sst <= 0.0) { _rgFail("R2 bei SST null nicht definiert"c); }
+  var a: f64 = _rgSse(r) / ((n - p) as f64);
+  var b: f64 = sst / ((n - k0) as f64);
+  return 1.0 - a / b;
+}
+
+// F-Test des Gesamtmodells: Modell gegen Nullmodell (Konstante, bzw. nichts
+// ohne intercept). Freiheitsgrade dfModel = p - k0 und n - p.
+pub fn RegFStat(r: int64): f64 {
+  _rgNeedFit(r);
+  var dfm: int64 = _rgP(r) - _rgK0(r);
+  if (dfm < 1) { _rgFail("F-Test ohne Modellfreiheitsgrade"c); }
+  var ssr: f64 = _rgSst(r) - _rgSse(r);
+  return (ssr / (dfm as f64)) / (_rgSigma2(r));
+}
+
+pub fn RegFPValue(r: int64): f64 {
+  var f: f64 = RegFStat(r);
+  var d1: f64 = (_rgP(r) - _rgK0(r)) as f64;
+  var d2: f64 = (_rgN(r) - _rgP(r)) as f64;
+  return 1.0 - ProbFCdf(f, d1, d2);
+}
+
+pub fn RegResidualSe(r: int64): f64 {
+  _rgNeedFit(r);
+  return SqrtF64(_rgSigma2(r));
+}
+
+// Log-Likelihood unter Normalverteilung mit ML-Varianz SSE/n.
+pub fn RegLogLik(r: int64): f64 {
+  _rgNeedFit(r);
+  var n: f64 = _rgN(r) as f64;
+  var pi: f64 = 3.141592653589793;
+  return 0.0 - n / 2.0 * (MxLog(2.0 * pi * _rgSse(r) / n) + 1.0);
+}
+
+// AIC und BIC zaehlen sigma als Parameter mit: p+1.
+pub fn RegAic(r: int64): f64 {
+  return 0.0 - 2.0 * RegLogLik(r) + 2.0 * ((_rgP(r) + 1) as f64);
+}
+
+pub fn RegBic(r: int64): f64 {
+  var n: f64 = _rgN(r) as f64;
+  return 0.0 - 2.0 * RegLogLik(r) + MxLog(n) * ((_rgP(r) + 1) as f64);
+}
+
+// ── Residuen und Einfluss ────────────────────────────────────────────────────
+
+pub fn RegResidual(r: int64, i: int64): f64 {
+  _rgNeedFit(r);
+  if (i < 0 || i >= _rgN(r)) { _rgFail("Beobachtung ausserhalb des Bereichs"c); }
+  return peekf64(peek64(r + 56) + i * 8);
+}
+
+pub fn RegFitted(r: int64, i: int64): f64 {
+  return peekf64(peek64(r + 32) + i * 8) - RegResidual(r, i);
+}
+
+// v = Rinv^T x fuer eine Zeile x (p Werte bei xp); Rueckgabe ||v||^2.
+// Fuer Beobachtung i ist das der Hebel, fuer einen neuen Punkt der Anteil der
+// Vorhersagevarianz.
+fn _vNorm2(r: int64, xp: int64): f64 {
+  var p: int64 = _rgP(r);
+  var ri: int64 = peek64(r + 48);
+  var s: f64 = 0.0;
+  var j: int64 := 0;
+  while (j < p) {
+    var v: f64 = 0.0;
+    var k: int64 := 0;
+    while (k <= j) {
+      var rk: f64 = LinGet(ri, p, k, j);
+      var xk: f64 = peekf64(xp + k * 8);
+      v := v + rk * xk;
+      k := k + 1;
+    }
+    s := s + v * v;
+    j := j + 1;
+  }
+  return s;
+}
+
+fn _rowPtr(r: int64, i: int64): int64 {
+  return peek64(r + 24) + i * _rgP(r) * 8;
+}
+
+// Hebel h_i = x_i^T (X^T X)^-1 x_i.
+pub fn RegLeverage(r: int64, i: int64): f64 {
+  _rgNeedFit(r);
+  if (i < 0 || i >= _rgN(r)) { _rgFail("Beobachtung ausserhalb des Bereichs"c); }
+  return _vNorm2(r, _rowPtr(r, i));
+}
+
+// Standardisierte Residuen e_i / (sigma sqrt(1 - h_i)).
+pub fn RegStandardizedResidual(r: int64, i: int64): f64 {
+  var h: f64 = RegLeverage(r, i);
+  return RegResidual(r, i) / (SqrtF64(_rgSigma2(r)) * SqrtF64(1.0 - h));
+}
+
+// Extern studentisierte Residuen: sigma_(i) ohne Beobachtung i. Freiheitsgrade
+// n-p-1, daher mindestens n = p + 2.
+pub fn RegStudentizedResidual(r: int64, i: int64): f64 {
+  _rgNeedFit(r);
+  var n: int64 = _rgN(r);
+  var p: int64 = _rgP(r);
+  if (n - p - 1 < 1) { _rgFail("studentisierte Residuen brauchen n >= p+2"c); }
+  var e: f64 = RegResidual(r, i);
+  var h: f64 = RegLeverage(r, i);
+  var s2i: f64 = (_rgSse(r) - e * e / (1.0 - h)) / ((n - p - 1) as f64);
+  return e / (SqrtF64(s2i) * SqrtF64(1.0 - h));
+}
+
+// Cook-Distanz D_i = e_i^2 / (p sigma^2) * h_i / (1-h_i)^2.
+pub fn RegCooksDistance(r: int64, i: int64): f64 {
+  var e: f64 = RegResidual(r, i);
+  var h: f64 = RegLeverage(r, i);
+  var p: f64 = _rgP(r) as f64;
+  var om: f64 = 1.0 - h;
+  return e * e / (p * _rgSigma2(r)) * h / (om * om);
+}
+
+// DFFITS_i = t_(i) sqrt(h_i / (1 - h_i)).
+pub fn RegDffits(r: int64, i: int64): f64 {
+  var t: f64 = RegStudentizedResidual(r, i);
+  var h: f64 = RegLeverage(r, i);
+  return t * SqrtF64(h / (1.0 - h));
+}
+
+// Durbin-Watson: sum (e_i - e_(i-1))^2 / SSE. Nahe 2 ohne Autokorrelation.
+pub fn RegDurbinWatson(r: int64): f64 {
+  _rgNeedFit(r);
+  var n: int64 = _rgN(r);
+  var num: f64 = 0.0;
+  var i: int64 := 1;
+  while (i < n) {
+    var d: f64 = RegResidual(r, i) - RegResidual(r, i - 1);
+    num := num + d * d;
+    i := i + 1;
+  }
+  return num / _rgSse(r);
+}
+
+// Varianzinflationsfaktor des Koeffizienten j: Sjj * (X^T X)^-1_jj, mit
+// Sjj = sum (x_ij - xbar_j)^2. Gilt fuer Modelle mit intercept; ohne intercept
+// wird abgebrochen, weil die Zentrierung dann fehlt.
+pub fn RegVif(r: int64, j: int64): f64 {
+  _rgNeedFit(r);
+  if (_rgK0(r) != 1) { _rgFail("VIF nur mit intercept"c); }
+  if (j < 1 || j >= _rgP(r)) { _rgFail("VIF: Koeffizient 0 (Absolutterm) oder ausserhalb"c); }
+  var n: int64 = _rgN(r);
+  var xs: int64 = peek64(r + 24);
+  var p: int64 = _rgP(r);
+  var mean: f64 = 0.0;
+  var i: int64 := 0;
+  while (i < n) {
+    mean := mean + LinGet(xs, p, i, j);
+    i := i + 1;
+  }
+  mean := mean / (n as f64);
+  var sjj: f64 = 0.0;
+  i := 0;
+  while (i < n) {
+    var d: f64 = LinGet(xs, p, i, j) - mean;
+    sjj := sjj + d * d;
+    i := i + 1;
+  }
+  var ri: int64 = peek64(r + 48);
+  var s: f64 = 0.0;
+  var m: int64 := 0;
+  while (m < p) {
+    var v: f64 = LinGet(ri, p, j, m);
+    s := s + v * v;
+    m := m + 1;
+  }
+  return sjj * s;
+}
+
+// Konditionszahl der Entwurfsmatrix (2-Norm).
+pub fn RegConditionNumber(r: int64): f64 {
+  _rgNeedFit(r);
+  return LinCond2(peek64(r + 24), _rgN(r), _rgP(r));
+}
+
+// ── Vorhersage ───────────────────────────────────────────────────────────────
+
+// Vorhergesagter Mittelwert an der Stelle xp (p Werte, mit Absolutterm 1 in
+// Position 0, wenn intercept).
+pub fn RegPredict(r: int64, xp: int64): f64 {
+  _rgNeedFit(r);
+  var p: int64 = _rgP(r);
+  var s: f64 = 0.0;
+  var j: int64 := 0;
+  while (j < p) {
+    var xj: f64 = peekf64(xp + j * 8);
+    var bj: f64 = peekf64(peek64(r + 40) + j * 8);
+    s := s + xj * bj;
+    j := j + 1;
+  }
+  return s;
+}
+
+// Halbe Breite des Konfidenzintervalls des MITTELWERTS an xp:
+// t * sqrt(sigma^2 * x^T (X^T X)^-1 x). Gilt fuer den Erwartungswert, nicht
+// fuer eine neue Einzelbeobachtung.
+pub fn RegPredictCiHalf(r: int64, xp: int64, level: f64): f64 {
+  _rgNeedFit(r);
+  if (level <= 0.0 || level >= 1.0) { _rgFail("Konfidenzniveau ausserhalb (0,1)"c); }
+  var df: f64 = (_rgN(r) - _rgP(r)) as f64;
+  var tq: f64 = ProbStudentTQuantile((1.0 + level) / 2.0, df);
+  return tq * SqrtF64(_rgSigma2(r) * _vNorm2(r, xp));
+}
+
+// Halbe Breite des Vorhersageintervalls einer NEUEN Beobachtung an xp:
+// t * sqrt(sigma^2 (1 + x^T (X^T X)^-1 x)). Immer echt breiter als das
+// Konfidenzintervall des Mittelwerts, weil der Einzelfehler sigma^2 hinzukommt.
+pub fn RegPredictPiHalf(r: int64, xp: int64, level: f64): f64 {
+  _rgNeedFit(r);
+  if (level <= 0.0 || level >= 1.0) { _rgFail("Konfidenzniveau ausserhalb (0,1)"c); }
+  var df: f64 = (_rgN(r) - _rgP(r)) as f64;
+  var tq: f64 = ProbStudentTQuantile((1.0 + level) / 2.0, df);
+  return tq * SqrtF64(_rgSigma2(r) * (1.0 + _vNorm2(r, xp)));
+}
