@@ -973,3 +973,390 @@ pub fn RegResetTest(r: int64, outP: int64): f64 {
   RegFree(aux);
   return f;
 }
+
+// ── Verallgemeinerte lineare Modelle: Logit und Poisson (IRLS) ───────────────
+//
+// Schaetzung per iterativ gewichteter Kleinste-Quadrate-Rechnung auf der QR-Zerlegung
+// (wie RegFit, ohne Normalengleichungen). Kovarianz: (X^T W X)^-1 aus der R-Matrix
+// des letzten Schritts; anders als bei OLS ohne Streuungsfaktor sigma^2.
+// Kopf: 104 Log-Likelihood des Modells, 112 Log-Likelihood des Achsenabschnittmodells.
+
+// Erwartungswert mu_i = g^-1(x_i beta). kind 0 Logit, 1 Poisson.
+fn _glmMu(r: int64, i: int64, kind: int64): f64 {
+  var p: int64 = _rgP(r);
+  var eta: f64 = 0.0;
+  var j: int64 := 0;
+  while (j < p) { eta := eta + LinGet(peek64(r + 24), p, i, j) * peekf64(peek64(r + 40) + j * 8); j := j + 1; }
+  if (kind == 0) { return 1.0 / (1.0 + MxExp(0.0 - eta)); }
+  return MxExp(eta);
+}
+
+// IRLS bis |Delta beta| < 1e-10 (hoechstens 100 Schritte). Scheitert laut sonst.
+fn _glmFit(r: int64, kind: int64): bool {
+  var n: int64 = _rgN(r);
+  var p: int64 = _rgP(r);
+  poke64(r + 88, 0);
+  var ys: int64 = peek64(r + 32);
+  var i: int64 := 0;
+  while (i < n) {
+    var yi: f64 = peekf64(ys + i * 8);
+    if (kind == 0 && yi != 0.0 && yi != 1.0) { _rgFail("Logit: y muss 0 oder 1 sein"c); }
+    if (kind == 1 && yi < 0.0) { _rgFail("Poisson: y muss >= 0 sein"c); }
+    i := i + 1;
+  }
+  var xs: int64 = peek64(r + 24);
+  var bs: int64 = peek64(r + 40);
+  var xw: int64 = alloc(n * p * 8);
+  var zw: int64 = alloc(n * 8);
+  var nb: int64 = alloc(p * 8);
+  var q: int64 = alloc(n * n * 8);
+  var rr: int64 = alloc(n * p * 8);
+  if (xw == 0 || zw == 0 || nb == 0 || q == 0 || rr == 0) { _rgFail("alloc fuer GLM fehlgeschlagen"c); }
+  var converged: bool = false;
+  var it: int64 := 0;
+  while (it < 100 && !converged) {
+    i := 0;
+    while (i < n) {
+      var eta: f64 = 0.0;
+      var j: int64 := 0;
+      while (j < p) { eta := eta + LinGet(xs, p, i, j) * peekf64(bs + j * 8); j := j + 1; }
+      var mu: f64 = _glmMu(r, i, kind);
+      var wi: f64 = mu * (1.0 - mu);
+      if (kind == 1) { wi := mu; }
+      if (wi <= 0.0) { _rgFail("GLM: Gewicht null (Trennung oder Ausreisser)"c); }
+      var yi: f64 = peekf64(ys + i * 8);
+      var sw: f64 = SqrtF64(wi);
+      pokef64(zw + i * 8, sw * (eta + (yi - mu) / wi));
+      j := 0;
+      while (j < p) { LinSet(xw, p, i, j, sw * LinGet(xs, p, i, j)); j := j + 1; }
+      i := i + 1;
+    }
+    if (!LinLstSq(xw, n, p, zw, nb)) { _rgFail("GLM: Gewichtete Schaetzung fehlgeschlagen"c); }
+    var change: f64 = 0.0;
+    var k: int64 := 0;
+    while (k < p) {
+      var d: f64 = AbsF64(peekf64(nb + k * 8) - peekf64(bs + k * 8));
+      if (d > change) { change := d; }
+      pokef64(bs + k * 8, peekf64(nb + k * 8));
+      k := k + 1;
+    }
+    if (change < 0.0000000001) { converged := true; }
+    it := it + 1;
+  }
+  if (!converged) { _rgFail("GLM: keine Konvergenz in 100 Schritten"c); }
+  // Kovarianzmatrix aus der R-Matrix der gewichteten Matrix am Ende
+  i := 0;
+  while (i < n) {
+    var mu: f64 = _glmMu(r, i, kind);
+    var wi: f64 = mu * (1.0 - mu);
+    if (kind == 1) { wi := mu; }
+    var sw: f64 = SqrtF64(wi);
+    var j: int64 := 0;
+    while (j < p) { LinSet(xw, p, i, j, sw * LinGet(xs, p, i, j)); j := j + 1; }
+    i := i + 1;
+  }
+  var okq: bool = LinQr(xw, n, p, q, rr);
+  var oki: bool = okq && _invUpper(rr, p, p, peek64(r + 48));
+  free(xw, n * p * 8);
+  free(zw, n * 8);
+  free(nb, p * 8);
+  free(q, n * n * 8);
+  free(rr, n * p * 8);
+  if (!oki) { _rgFail("GLM: Kovarianz nicht berechenbar"c); }
+  poke64(r + 88, 1);
+  return true;
+}
+
+// Standardfehler aus (X^T W X)^-1: sqrt(sum_m Rinv[j][m]^2).
+fn _glmSe(r: int64, j: int64): f64 {
+  _rgNeedFit(r);
+  var p: int64 = _rgP(r);
+  var ri: int64 = peek64(r + 48);
+  var s: f64 = 0.0;
+  var m: int64 := 0;
+  while (m < p) { var v: f64 = LinGet(ri, p, j, m); s := s + v * v; m := m + 1; }
+  return SqrtF64(s);
+}
+
+// Logit-Modell anpassen: y in {0, 1}, Absolutterm verlangt (fuer den Nullmodell-Vergleich).
+pub fn RegLogitFit(r: int64): bool {
+  if (_rgK0(r) != 1) { _rgFail("RegLogitFit: Absolutterm erforderlich"c); }
+  if (!_glmFit(r, 0)) { return false; }
+  var n: int64 = _rgN(r);
+  var ll: f64 = 0.0;
+  var pb: f64 = 0.0;
+  var i: int64 := 0;
+  while (i < n) {
+    var yi: f64 = peekf64(peek64(r + 32) + i * 8);
+    var mu: f64 = _glmMu(r, i, 0);
+    ll := ll + yi * MxLog(mu) + (1.0 - yi) * MxLog(1.0 - mu);
+    pb := pb + yi / (n as f64);
+    i := i + 1;
+  }
+  pokef64(r + 104, ll);
+  pokef64(r + 112, (n as f64) * (pb * MxLog(pb) + (1.0 - pb) * MxLog(1.0 - pb)));
+  return true;
+}
+
+// Standardfehler eines Logit-Koeffizienten (aus (X^T W X)^-1).
+pub fn RegLogitCoefSe(r: int64, j: int64): f64 { return _glmSe(r, j); }
+
+// Wald-Statistik (b/se)^2 mit p-Wert (Chi-Quadrat, 1 df) nach outP, wenn != 0.
+pub fn RegLogitWald(r: int64, j: int64, outP: int64): f64 {
+  var z: f64 = RegCoef(r, j) / _glmSe(r, j);
+  var w: f64 = z * z;
+  if (outP != 0) { pokef64(outP, ProbChiSqPUpper(w, 1.0)); }
+  return w;
+}
+
+// Odds Ratio exp(b_j) mit Konfidenzintervall exp(b_j +- z se_j) nach outLo/outHi.
+pub fn RegLogitOddsRatio(r: int64, j: int64, level: f64, outLo: int64, outHi: int64): f64 {
+  if (level <= 0.0 || level >= 1.0) { _rgFail("RegLogitOddsRatio: Niveau ausserhalb (0,1)"c); }
+  var b: f64 = RegCoef(r, j);
+  var h: f64 = ProbNormalQuantile((1.0 + level) / 2.0, 0.0, 1.0) * _glmSe(r, j);
+  pokef64(outLo, MxExp(b - h));
+  pokef64(outHi, MxExp(b + h));
+  return MxExp(b);
+}
+
+// Likelihood-Quotienten-Test gegen das Achsenabschnittmodell: Stat = 2 (LL - LL0), df = p - 1.
+pub fn RegLogitLrTest(r: int64, outP: int64): f64 {
+  _rgNeedFit(r);
+  var stat: f64 = 2.0 * (peekf64(r + 104) - peekf64(r + 112));
+  if (outP != 0) { pokef64(outP, ProbChiSqPUpper(stat, ((_rgP(r) - 1) as f64))); }
+  return stat;
+}
+
+// McFadden-Pseudo-R^2: 1 - LL / LL0.
+pub fn RegLogitPseudoR2(r: int64): f64 {
+  _rgNeedFit(r);
+  return 1.0 - peekf64(r + 104) / peekf64(r + 112);
+}
+
+// Flaeche unter der ROC-Kurve der angepassten Wahrscheinlichkeiten: P(p_pos > p_neg),
+// Bindungen zaehlen halb (Mann-Whitney-Form, O(n^2)).
+pub fn RegLogitRocAuc(r: int64): f64 {
+  _rgNeedFit(r);
+  var n: int64 = _rgN(r);
+  var s: f64 = 0.0;
+  var np: f64 = 0.0;
+  var nn: f64 = 0.0;
+  var i: int64 := 0;
+  while (i < n) {
+    var yi: f64 = peekf64(peek64(r + 32) + i * 8);
+    var pi: f64 = _glmMu(r, i, 0);
+    if (yi == 1.0) {
+      np := np + 1.0;
+      var k: int64 := 0;
+      while (k < n) {
+        if (peekf64(peek64(r + 32) + k * 8) == 0.0) {
+          var pk: f64 = _glmMu(r, k, 0);
+          if (pi > pk) { s := s + 1.0; } else { if (pi == pk) { s := s + 0.5; } }
+        }
+        k := k + 1;
+      }
+    }
+    i := i + 1;
+  }
+  nn := (n as f64) - np;
+  if (np == 0.0 || nn == 0.0) { _rgFail("ROC: nur eine Klasse"c); }
+  return s / (np * nn);
+}
+
+// Verwechslungsmatrix bei Schwelle t: out[0] = TP, out[1] = FP, out[2] = TN, out[3] = FN.
+pub fn RegLogitConfusion(r: int64, t: f64, out: int64): void {
+  _rgNeedFit(r);
+  var k: int64 := 0;
+  while (k < 4) { poke64(out + k * 8, 0); k := k + 1; }
+  var i: int64 := 0;
+  while (i < _rgN(r)) {
+    var yi: f64 = peekf64(peek64(r + 32) + i * 8);
+    var pred: bool = _glmMu(r, i, 0) >= t;
+    if (pred && yi == 1.0) { poke64(out, peek64(out) + 1); }
+    if (pred && yi == 0.0) { poke64(out + 8, peek64(out + 8) + 1); }
+    if (!pred && yi == 0.0) { poke64(out + 16, peek64(out + 16) + 1); }
+    if (!pred && yi == 1.0) { poke64(out + 24, peek64(out + 24) + 1); }
+    i := i + 1;
+  }
+}
+
+// ── Poisson-Regression (log-Link) ────────────────────────────────────────────
+
+pub fn RegPoissonFit(r: int64): bool { return _glmFit(r, 1); }
+
+pub fn RegPoissonCoefSe(r: int64, j: int64): f64 { return _glmSe(r, j); }
+
+// Ueberdispersion: Pearson-Chi-Quadrat X^2 = sum (y-mu)^2/mu, Streuung
+// phi = X^2/(n-p). Der p-Wert des Tests phi = 1 (X^2 ~ Chi-Quadrat(n-p)) geht nach
+// outP. Rueckgabe phi. Klein (< 0.05) heisst: die Standardfehler sind zu klein.
+pub fn RegPoissonDispersion(r: int64, outP: int64): f64 {
+  _rgNeedFit(r);
+  var n: int64 = _rgN(r);
+  var x2: f64 = 0.0;
+  var i: int64 := 0;
+  while (i < n) {
+    var mu: f64 = _glmMu(r, i, 1);
+    var e: f64 = peekf64(peek64(r + 32) + i * 8) - mu;
+    x2 := x2 + e * e / mu;
+    i := i + 1;
+  }
+  var df: f64 = ((n - _rgP(r)) as f64);
+  if (outP != 0) { pokef64(outP, ProbChiSqPUpper(x2, df)); }
+  return x2 / df;
+}
+
+// ── Modellauswahl: schrittweise nach AIC, beste Teilmenge nach BIC ───────────
+//
+// Teilmodell aus den Spalten mit mask[j] != 0 (Spalte 0 = Absolutterm bleibt).
+// Ausgabe-Maske: out[j] = 1 fuer gewaehlte Spalten. Vorwaerts startet beim
+// Absolutterm, rueckwaerts beim vollen Modell. AIC/BIC wie RegAic/RegBic.
+
+fn _subFit(r: int64, mask: int64, bic: bool): f64 {
+  var n: int64 = _rgN(r);
+  var p: int64 = _rgP(r);
+  var k: int64 = 0;
+  var j: int64 := 0;
+  while (j < p) { if (peek64(mask + j * 8) != 0) { k := k + 1; } j := j + 1; }
+  var m: int64 = RegNew(n, k, _rgK0(r) == 1);
+  var i: int64 := 0;
+  while (i < n) {
+    var c: int64 := 0;
+    j := 0;
+    while (j < p) {
+      if (peek64(mask + j * 8) != 0) { RegSetX(m, i, c, LinGet(peek64(r + 24), p, i, j)); c := c + 1; }
+      j := j + 1;
+    }
+    RegSetY(m, i, peekf64(peek64(r + 32) + i * 8));
+    i := i + 1;
+  }
+  var v: f64 = 1.0e300;
+  if (RegFit(m)) {
+    if (bic) { v := RegBic(m); } else { v := RegAic(m); }
+  }
+  RegFree(m);
+  return v;
+}
+
+fn _maskCopy(src: int64, dst: int64, p: int64): void {
+  var j: int64 := 0;
+  while (j < p) { poke64(dst + j * 8, peek64(src + j * 8)); j := j + 1; }
+}
+
+// Vorwaertsauswahl: fuegt die Spalte mit der groessten AIC-Verbesserung hinzu, solange
+// die AIC sinkt. Ausgabe in out (p Eintraege). Braucht einen Absolutterm.
+pub fn RegStepwiseForward(r: int64, out: int64): bool {
+  _rgNeedFit(r);
+  if (_rgK0(r) != 1) { _rgFail("RegStepwiseForward: Absolutterm erforderlich"c); }
+  var p: int64 = _rgP(r);
+  var cur: int64 = alloc(p * 8);
+  var cand: int64 = alloc(p * 8);
+  if (cur == 0 || cand == 0) { _rgFail("alloc fuer Auswahl fehlgeschlagen"c); }
+  var j: int64 := 0;
+  while (j < p) { poke64(cur + j * 8, 0); j := j + 1; }
+  poke64(cur, 1);
+  var best: f64 = _subFit(r, cur, false);
+  var improved: bool = true;
+  while (improved) {
+    improved := false;
+    var bestJ: int64 = -1;
+    var bestA: f64 = best;
+    j := 1;
+    while (j < p) {
+      if (peek64(cur + j * 8) == 0) {
+        _maskCopy(cur, cand, p);
+        poke64(cand + j * 8, 1);
+        var a: f64 = _subFit(r, cand, false);
+        if (a < bestA) { bestA := a; bestJ := j; }
+      }
+      j := j + 1;
+    }
+    if (bestJ >= 0) { poke64(cur + bestJ * 8, 1); best := bestA; improved := true; }
+  }
+  _maskCopy(cur, out, p);
+  free(cur, p * 8);
+  free(cand, p * 8);
+  return true;
+}
+
+// Rueckwaertsauswahl: entfernt die Spalte, deren Entfernung die AIC am meisten
+// senkt, solange die AIC sinkt. Ausgabe in out.
+pub fn RegStepwiseBackward(r: int64, out: int64): bool {
+  _rgNeedFit(r);
+  if (_rgK0(r) != 1) { _rgFail("RegStepwiseBackward: Absolutterm erforderlich"c); }
+  var p: int64 = _rgP(r);
+  var cur: int64 = alloc(p * 8);
+  var cand: int64 = alloc(p * 8);
+  if (cur == 0 || cand == 0) { _rgFail("alloc fuer Auswahl fehlgeschlagen"c); }
+  var j: int64 := 0;
+  while (j < p) { poke64(cur + j * 8, 1); j := j + 1; }
+  var best: f64 = _subFit(r, cur, false);
+  var improved: bool = true;
+  while (improved) {
+    improved := false;
+    var bestJ: int64 = -1;
+    var bestA: f64 = best;
+    j := 1;
+    while (j < p) {
+      if (peek64(cur + j * 8) != 0) {
+        _maskCopy(cur, cand, p);
+        poke64(cand + j * 8, 0);
+        var a: f64 = _subFit(r, cand, false);
+        if (a < bestA) { bestA := a; bestJ := j; }
+      }
+      j := j + 1;
+    }
+    if (bestJ >= 0) { poke64(cur + bestJ * 8, 0); best := bestA; improved := true; }
+  }
+  _maskCopy(cur, out, p);
+  free(cur, p * 8);
+  free(cand, p * 8);
+  return true;
+}
+
+// Beste Teilmenge nach BIC unter allen Teilmengen mit hoechstens maxP Pradiktoren.
+// Erschoepfend: 2^q Modelle, q = Zahl der Pradiktoren. Deckel: q <= 16 und maxP <= q,
+// sonst laut Abbruch. Ausgabe in out.
+pub fn RegBestSubset(r: int64, maxP: int64, out: int64): bool {
+  _rgNeedFit(r);
+  if (_rgK0(r) != 1) { _rgFail("RegBestSubset: Absolutterm erforderlich"c); }
+  var p: int64 = _rgP(r);
+  var q: int64 = p - 1;
+  if (q > 16) { _rgFail("RegBestSubset: mehr als 16 Pradiktoren (Deckel)"c); }
+  if (maxP < 0 || maxP > q) { _rgFail("RegBestSubset: maxP ausserhalb 0..Pradiktoren"c); }
+  var cur: int64 = alloc(p * 8);
+  if (cur == 0) { _rgFail("alloc fuer Teilmenge fehlgeschlagen"c); }
+  var bestMask: int64 = alloc(p * 8);
+  if (bestMask == 0) { _rgFail("alloc fuer Teilmenge fehlgeschlagen"c); }
+  var bestV: f64 = 1.0e300;
+  var bits: int64 = 0;
+  var lim: int64 = 1;
+  var t: int64 := 0;
+  while (t < q) { lim := lim * 2; t := t + 1; }
+  while (bits < lim) {
+    var size: int64 = 0;
+    poke64(cur, 1);
+    var j: int64 := 0;
+    while (j < q) {
+      var on: int64 = (bits / _pow2(j)) % 2;
+      poke64(cur + (j + 1) * 8, on);
+      size := size + on;
+      j := j + 1;
+    }
+    if (size <= maxP) {
+      var v: f64 = _subFit(r, cur, true);
+      if (v < bestV) { bestV := v; _maskCopy(cur, bestMask, p); }
+    }
+    bits := bits + 1;
+  }
+  _maskCopy(bestMask, out, p);
+  free(cur, p * 8);
+  free(bestMask, p * 8);
+  return true;
+}
+
+fn _pow2(k: int64): int64 {
+  var v: int64 = 1;
+  var i: int64 := 0;
+  while (i < k) { v := v * 2; i := i + 1; }
+  return v;
+}
