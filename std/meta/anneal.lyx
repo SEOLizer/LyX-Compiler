@@ -19,9 +19,10 @@ import std.alloc;
 import std.math;
 import std.mathx;
 import std.prob;
+import std.meta.problem;
 
-fn META_SCHED_GEOM(): int64 { return 0; }
-fn META_SCHED_LINEAR(): int64 { return 1; }
+pub fn META_SCHED_GEOM(): int64 { return 0; }
+pub fn META_SCHED_LINEAR(): int64 { return 1; }
 
 fn _metaFail(msg: pchar): void {
   PrintStr("std.meta: "c);
@@ -123,6 +124,150 @@ pub fn MetaAnnealRestart(sz: int64, x0: int64, obj: fn(int64, int64): f64, nb: f
   var r: int64 := 0;
   while (r < nRestarts) {
     var f: f64 = MetaAnneal(sz, x0, obj, nb, ctx, t0, alpha, sched, maxIter, seed + r, tmp);
+    if (r == 0 || f < bestF) {
+      bestF := f;
+      _metaCopy(tmp, out, sz);
+    }
+    r := r + 1;
+  }
+  free(tmp, sz);
+  return bestF;
+}
+
+// ---------------------------------------------------------------------------
+// Problem-Variante (std.meta.problem). Die alten Funktionen oben bleiben
+// unveraendert; hier ist der Problemhandle der Eingang, und Protokoll,
+// Annahmezaehlung und Frost-Zaehlung sind moeglich.
+//
+// Schedules: GEOM (T *= alpha), LINEAR (T = t0 (1 - k/maxIter)),
+// LOG (T = t0 / ln(2 + k)), ADAPTIVE (alle 50 Iterationen Annahmerate messen:
+// > 0,5 -> T *= 0,95; < 0,1 -> T *= 1,05). Die Adaptivregel ist eine
+// Festlegung dieser Unit, kein Literaturstandard.
+//
+// Frost: ein verschlechternder Zug wird ohne Zufallsziehung abgelehnt, wenn
+// d/T >= 700 (exp(-d/T) unterliefe den darstellbaren Bereich) oder T <= 0.
+// Diese Faelle werden gezaehlt (MetaAnnealLastFrozen), statt still zur
+// reinen Bergsteigersuche zu werden.
+// ---------------------------------------------------------------------------
+
+var _metaLastAcc: int64 := 0;
+var _metaLastFrozen: int64 := 0;
+
+pub fn META_SCHED_LOG(): int64 { return 2; }
+pub fn META_SCHED_ADAPTIVE(): int64 { return 3; }
+
+// Annahmen des letzten MetaAnnealP-Laufs (Anzahl angenommener Zuege).
+pub fn MetaAnnealLastAccepts(): int64 { return _metaLastAcc; }
+// Frost-Ablehnungen des letzten Laufs (siehe Kopf).
+pub fn MetaAnnealLastFrozen(): int64 { return _metaLastFrozen; }
+
+fn _metaSchedOk(sched: int64): bool {
+  return sched >= 0 && sched <= 3;
+}
+
+// Problem-basiertes Abkuehlen. out erhaelt den besten Zustand, Rueckgabe der
+// Bestwert (Minimierungssinn, siehe MetaProblemValue).
+pub fn MetaAnnealP(h: int64, x0: int64, t0: f64, alpha: f64, sched: int64, maxIter: int64,
+                   seed: int64, out: int64): f64 {
+  MetaProblemCheck(h);
+  if (t0 < 0.0 || maxIter < 0) { _metaFail("MetaAnnealP: ungueltige Parameter"c); }
+  if (!_metaSchedOk(sched)) { _metaFail("MetaAnnealP: unbekannter Abkuehlungsplan"c); }
+  if (sched == META_SCHED_GEOM() && (alpha <= 0.0 || alpha > 1.0)) { _metaFail("MetaAnnealP: alpha ausserhalb (0,1]"c); }
+  var sz: int64 = MetaProblemSize(h);
+  ProbSeed(seed);
+  var cur: int64 = alloc(sz);
+  var cand: int64 = alloc(sz);
+  var best: int64 = alloc(sz);
+  if (cur == 0 || cand == 0 || best == 0) { _metaFail("alloc fuer Zustand fehlgeschlagen"c); }
+  _metaCopy(x0, cur, sz);
+  _metaCopy(x0, best, sz);
+  var fcur: f64 = MetaProblemValue(h, cur);
+  var fbest: f64 = fcur;
+  var t: f64 = t0;
+  var acc: int64 := 0;
+  var frozen: int64 := 0;
+  var winAcc: int64 := 0;
+  var it: int64 := 0;
+  while (it < maxIter) {
+    var moved: bool = MetaProblemNeighbor(h, cur, cand);
+    if (moved) {
+      var fc: f64 = MetaProblemValue(h, cand);
+      var d: f64 = fc - fcur;
+      var accept: bool = d <= 0.0;
+      if (!accept) {
+        if (t <= 0.0 || d / t >= 700.0) { frozen := frozen + 1; }
+        else { accept := ProbRandUniform() < MxExp(0.0 - d / t); }
+      }
+      if (accept) {
+        _metaCopy(cand, cur, sz);
+        fcur := fc;
+        acc := acc + 1;
+        winAcc := winAcc + 1;
+        if (fcur < fbest) {
+          _metaCopy(cur, best, sz);
+          fbest := fcur;
+        }
+      }
+    }
+    if (sched == META_SCHED_GEOM()) { t := t * alpha; }
+    else if (sched == META_SCHED_LINEAR()) { t := t0 * (1.0 - ((it + 1) as f64) / (maxIter as f64)); }
+    else if (sched == META_SCHED_LOG()) { t := t0 / MxLog(2.0 + ((it + 1) as f64)); }
+    else {
+      if ((it + 1) % 50 == 0) {
+        var rate: f64 = (winAcc as f64) / 50.0;
+        if (rate > 0.5) { t := t * 0.95; }
+        else if (rate < 0.1) { t := t * 1.05; }
+        winAcc := 0;
+      }
+    }
+    MetaProblemTrace(h, it, fcur);
+    it := it + 1;
+  }
+  _metaCopy(best, out, sz);
+  _metaLastAcc := acc;
+  _metaLastFrozen := frozen;
+  free(cur, sz);
+  free(cand, sz);
+  free(best, sz);
+  return fbest;
+}
+
+// Starttemperatur wie MetaAnnealT0Estimate, ueber den Problemhandle.
+pub fn MetaAnnealPT0Estimate(h: int64, x0: int64, nSamples: int64, acceptTarget: f64, seed: int64): f64 {
+  MetaProblemCheck(h);
+  if (acceptTarget <= 0.0 || acceptTarget >= 1.0) { _metaFail("T0: acceptTarget ausserhalb (0,1)"c); }
+  if (nSamples < 1) { _metaFail("T0: nSamples < 1"c); }
+  var sz: int64 = MetaProblemSize(h);
+  ProbSeed(seed);
+  var cand: int64 = alloc(sz);
+  if (cand == 0) { _metaFail("alloc fuer T0-Schaetzung fehlgeschlagen"c); }
+  var f0: f64 = MetaProblemValue(h, x0);
+  var sum: f64 = 0.0;
+  var cnt: int64 := 0;
+  var k: int64 := 0;
+  while (k < nSamples) {
+    if (MetaProblemNeighbor(h, x0, cand)) {
+      var d: f64 = MetaProblemValue(h, cand) - f0;
+      if (d > 0.0) { sum := sum + d; cnt := cnt + 1; }
+    }
+    k := k + 1;
+  }
+  free(cand, sz);
+  if (cnt == 0) { return 0.0; }
+  return (sum / (cnt as f64)) / (0.0 - MxLog(acceptTarget));
+}
+
+// nRestarts Laeufe mit Seeds seed, seed+1, ...; bester Fund ueber alle.
+pub fn MetaAnnealPRestart(h: int64, x0: int64, t0: f64, alpha: f64, sched: int64, maxIter: int64,
+                          seed: int64, nRestarts: int64, out: int64): f64 {
+  if (nRestarts < 1) { _metaFail("MetaAnnealPRestart: nRestarts < 1"c); }
+  var sz: int64 = MetaProblemSize(h);
+  var tmp: int64 = alloc(sz);
+  if (tmp == 0) { _metaFail("alloc fuer Neustart fehlgeschlagen"c); }
+  var bestF: f64 = 0.0;
+  var r: int64 := 0;
+  while (r < nRestarts) {
+    var f: f64 = MetaAnnealP(h, x0, t0, alpha, sched, maxIter, seed + r, tmp);
     if (r == 0 || f < bestF) {
       bestF := f;
       _metaCopy(tmp, out, sz);
