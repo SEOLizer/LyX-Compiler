@@ -243,6 +243,56 @@ fn main(): int64 {
 EOF
 pruefe "(8) Wurzel-Global gleichen Namens wie lokale Variable der Vorlage" main.lyx "43|" "$TMP/u8"
 
+# ── (9) Zwei Vorlagen aus verschiedenen Nicht-Root-Units, Wurzel-Anforderer ──
+mkdir -p "$TMP/u9"
+cat > "$TMP/u9/ua.lyx" <<'EOF'
+unit ua;
+pub type Box<T> = class { v: T; fn Hole(): int64 { return 1; } };
+EOF
+cat > "$TMP/u9/ub.lyx" <<'EOF'
+unit ub;
+pub type Kasten<T> = class { v: T; fn Hole(): int64 { return 2; } };
+EOF
+cat > "$TMP/u9/main.lyx" <<'EOF'
+import ua;
+import ub;
+type Punkt = class { x: int64; };
+fn main(): int64 {
+  var b: Box<Punkt> := new Box<Punkt>();
+  var k: Kasten<Punkt> := new Kasten<Punkt>();
+  PrintLn(StrFromInt(b.Hole() + k.Hole()));
+  return 0;
+}
+EOF
+pruefe "(9) zwei Vorlagen in verschiedenen Nicht-Root-Units" main.lyx "3|" "$TMP/u9"
+
+# ── (10) Nicht-Root-Anforderer: Box<PunktC> in unit uc -> laut (Folge-Issue) ─
+# Die Injektion laeuft nur in der Wurzel. Dieser Test wird rot, sobald die
+# Anforderung auch aus einer Nicht-Wurzel-Unit eingehaengt wird; dann die
+# Erwartung umstellen, nicht die Pruefung entfernen.
+mkdir -p "$TMP/u10"
+cat > "$TMP/u10/ua.lyx" <<'EOF'
+unit ua;
+pub type Box<T> = class { v: T; fn Hole(): int64 { return 1; } };
+EOF
+cat > "$TMP/u10/uc.lyx" <<'EOF'
+unit uc;
+import ua;
+type PunktC = class { x: int64; };
+pub fn Mache(): int64 {
+  var b: Box<PunktC> := new Box<PunktC>();
+  return b.Hole();
+}
+EOF
+cat > "$TMP/u10/main.lyx" <<'EOF'
+import uc;
+fn main(): int64 {
+  PrintLn(StrFromInt(Mache()));
+  return 0;
+}
+EOF
+abgewiesen "(10) Nicht-Root-Anforderer: laut (Folge-Issue)" main.lyx "unknown type in var decl" "$TMP/u10"
+
 echo
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]

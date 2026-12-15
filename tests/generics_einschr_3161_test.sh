@@ -188,6 +188,32 @@ fn main(): int64 {
 EOF
 laut "(8) Vorlage in anderer Unit: nicht pruefbar, laut" main.lyx "Folge-Issue" "$TMP/u8"
 
+# ── (9) Generisches Interface: Instanz je Typargument, Methode vorhanden ─────
+cat > "$TMP/giface.lyx" <<'EOF'
+type Iter<T> = interface { fn Naechster(): T; };
+type Zaehler = class { n: int64; fn Naechster(): int64 { self.n += 1; return self.n; } };
+fn Lauf(it: Iter<int64>): int64 { return it.Naechster() + it.Naechster(); }
+fn main(): int64 {
+  var z: Zaehler := new Zaehler();
+  PrintLn(StrFromInt(Lauf(z)));
+  return 0;
+}
+EOF
+laeuft "(9) generisches Interface: Klasse mit Methode" giface.lyx "3|"
+
+# ── (10) Generisches Interface: fehlende Methode laut, mit Name ─────────────
+cat > "$TMP/giface_neg.lyx" <<'EOF'
+type Iter<T> = interface { fn Naechster(): T; };
+type Leer = class { n: int64; fn Anders(): int64 { return 1; } };
+fn Lauf(it: Iter<int64>): int64 { return it.Naechster(); }
+fn main(): int64 {
+  var z: Leer := new Leer();
+  PrintLn(StrFromInt(Lauf(z)));
+  return 0;
+}
+EOF
+laut "(10) generisches Interface: Methode fehlt" giface_neg.lyx "Methode fehlt"
+
 echo
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
