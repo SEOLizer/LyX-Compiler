@@ -1,0 +1,249 @@
+// tests/fem_delaunay_test.lyx
+// Pruefungen fuer std.fem.delaunay: Umkreisbedingung gegen alle Punkte, Flaeche gegen die
+// konvexe Huelle, Euler-Formel, Abweisung degenerierter Eingaben, Quadrat mit zwei Dreiecken.
+
+unit main;
+
+import std.fem.mesh;
+import std.fem.delaunay;
+import std.math;
+import std.alloc;
+
+var _fails: int64 := 0;
+var _checks: int64 := 0;
+var _rng: int64 := 12345;
+
+fn Check(name: pchar, got: f64, want: f64, tol: f64): void {
+  _checks := _checks + 1;
+  if (AbsF64(got - want) > tol) {
+    _fails := _fails + 1;
+    PrintStr("FAIL "c); PrintStr(name);
+    PrintStr(" got="c); PrintFloat(got);
+    PrintStr(" want="c); PrintFloat(want); PrintStr("\n"c);
+  }
+}
+
+fn CheckI(name: pchar, got: int64, want: int64): void {
+  _checks := _checks + 1;
+  if (got != want) {
+    _fails := _fails + 1;
+    PrintStr("FAIL "c); PrintStr(name);
+    PrintStr(" got="c); PrintInt(got);
+    PrintStr(" want="c); PrintInt(want); PrintStr("\n"c);
+  }
+}
+
+fn CheckB(name: pchar, got: bool, want: bool): void {
+  _checks := _checks + 1;
+  if (got != want) { _fails := _fails + 1; PrintStr("FAIL "c); PrintStr(name); PrintStr("\n"c); }
+}
+
+// Deterministischer LCG (Modul 2^31, Produkt bleibt unter 2^63)
+fn Rand01(): f64 {
+  _rng := (_rng * 1103515245 + 12345) % 2147483648;
+  return (_rng as f64) / 2147483648.0;
+}
+
+fn SetPt(buf: int64, i: int64, x: f64, y: f64): void {
+  pokef64(buf + i * 16, x);
+  pokef64(buf + i * 16 + 8, y);
+}
+
+// Doppelte Flaeche der Huelle, unabhaengig von der Bibliothek (Monotone Kette, Einfuegesortierung)
+fn HullArea2(buf: int64, n: int64, outH: int64): f64 {
+  var ord: int64 := alloc(n * 8);
+  var hl: int64 := alloc(2 * n * 8);
+  var i: int64 := 0;
+  while (i < n) { poke64(ord + i * 8, i); i := i + 1; }
+  i := 1;
+  while (i < n) {
+    var v: int64 := peek64(ord + i * 8);
+    var j: int64 := i - 1;
+    var go: bool := true;
+    while (go && j >= 0) {
+      var u: int64 := peek64(ord + j * 8);
+      var lessV: bool := peekf64(buf + v * 16) < peekf64(buf + u * 16)
+                         || (peekf64(buf + v * 16) == peekf64(buf + u * 16) && peekf64(buf + v * 16 + 8) < peekf64(buf + u * 16 + 8));
+      if (lessV) { poke64(ord + (j + 1) * 8, u); j := j - 1; }
+      else { go := false; }
+    }
+    poke64(ord + (j + 1) * 8, v);
+    i := i + 1;
+  }
+  var k: int64 := 0;
+  var pass: int64 := 0;
+  while (pass < 2) {
+    var lo: int64 := k + 1;
+    var start: int64 := 0;
+    var step: int64 := 1;
+    var total: int64 := n;
+    if (pass == 1) { start := n - 2; step := 0 - 1; total := n - 1; }
+    i := start;
+    var cnt: int64 := 0;
+    while (cnt < total) {
+      var p: int64 := peek64(ord + i * 8);
+      var pop: bool := true;
+      while (pop) {
+        if (k < 2 || (pass == 1 && k < lo)) { pop := false; }
+        else {
+          var o: int64 := peek64(hl + (k - 2) * 8);
+          var a: int64 := peek64(hl + (k - 1) * 8);
+          var cr: f64 := (peekf64(buf + a * 16) - peekf64(buf + o * 16)) * (peekf64(buf + p * 16 + 8) - peekf64(buf + o * 16 + 8))
+                       - (peekf64(buf + a * 16 + 8) - peekf64(buf + o * 16 + 8)) * (peekf64(buf + p * 16) - peekf64(buf + o * 16));
+          if (cr <= 0.0) { k := k - 1; } else { pop := false; }
+        }
+      }
+      poke64(hl + k * 8, p);
+      k := k + 1;
+      i := i + step;
+      cnt := cnt + 1;
+    }
+    pass := pass + 1;
+  }
+  var h: int64 := k - 1;
+  var s: f64 := 0.0;
+  i := 0;
+  while (i < h) {
+    var a2: int64 := peek64(hl + i * 8);
+    var b2: int64 := peek64(hl + ((i + 1) % h) * 8);
+    s := s + peekf64(buf + a2 * 16) * peekf64(buf + b2 * 16 + 8) - peekf64(buf + b2 * 16) * peekf64(buf + a2 * 16 + 8);
+    i := i + 1;
+  }
+  poke64(outH, h);
+  free(ord, n * 8);
+  free(hl, 2 * n * 8);
+  return s;
+}
+
+fn NodeX(m: int64, i: int64): f64 { return MeshNodeX(m, i); }
+fn NodeY(m: int64, i: int64): f64 { return MeshNodeY(m, i); }
+
+// Anzahl Verletzungen der Umkreisbedingung: kein Punkt strikt innerhalb (relative Toleranz 1e-9)
+fn CircumViolations(m: int64, buf: int64, n: int64): int64 {
+  var bad: int64 := 0;
+  var e: int64 := 0;
+  var ne: int64 := MeshElemCount(m);
+  while (e < ne) {
+    var a: int64 := MeshElemNode(m, e, 0);
+    var b: int64 := MeshElemNode(m, e, 1);
+    var c: int64 := MeshElemNode(m, e, 2);
+    var ax: f64 := NodeX(m, a); var ay: f64 := NodeY(m, a);
+    var bx: f64 := NodeX(m, b); var by: f64 := NodeY(m, b);
+    var cx: f64 := NodeX(m, c); var cy: f64 := NodeY(m, c);
+    var d: f64 := 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
+    var a2: f64 := ax * ax + ay * ay;
+    var b2: f64 := bx * bx + by * by;
+    var c2: f64 := cx * cx + cy * cy;
+    var ux: f64 := (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d;
+    var uy: f64 := (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d;
+    var r2: f64 := (ax - ux) * (ax - ux) + (ay - uy) * (ay - uy);
+    var p: int64 := 0;
+    while (p < n) {
+      if (p != a && p != b && p != c) {
+        var px: f64 := peekf64(buf + p * 16) - ux;
+        var py: f64 := peekf64(buf + p * 16 + 8) - uy;
+        if (px * px + py * py < r2 * (1.0 - 0.000000001)) { bad := bad + 1; }
+      }
+      p := p + 1;
+    }
+    e := e + 1;
+  }
+  return bad;
+}
+
+// Anzahl verschiedener Kanten der Triangulierung
+fn UniqueEdges(m: int64): int64 {
+  var n: int64 := MeshNodeCount(m);
+  var flags: int64 := alloc(n * n * 8);
+  var i: int64 := 0;
+  while (i < n * n) { poke64(flags + i * 8, 0); i := i + 1; }
+  var e: int64 := 0;
+  while (e < MeshElemCount(m)) {
+    var k: int64 := 0;
+    while (k < 3) {
+      var a: int64 := MeshElemNode(m, e, k);
+      var b: int64 := MeshElemNode(m, e, (k + 1) % 3);
+      var lo: int64 := a;
+      var hi: int64 := b;
+      if (b < a) { lo := b; hi := a; }
+      poke64(flags + (lo * n + hi) * 8, 1);
+      k := k + 1;
+    }
+    e := e + 1;
+  }
+  var cnt: int64 := 0;
+  i := 0;
+  while (i < n * n) { cnt := cnt + peek64(flags + i * 8); i := i + 1; }
+  free(flags, n * n * 8);
+  return cnt;
+}
+
+fn main(): int64 {
+  // (a) 3x3-Raster, leicht verschoben, plus 40 Zufallspunkte im Einheitsquadrat
+  var nA: int64 := 49;
+  var pa: int64 := alloc(nA * 16);
+  var gi: int64 := 0;
+  while (gi < 9) {
+    var gx: f64 := ((gi % 3) as f64) * 0.5 + (Rand01() - 0.5) * 0.1;
+    var gy: f64 := ((gi / 3) as f64) * 0.5 + (Rand01() - 0.5) * 0.1;
+    SetPt(pa, gi, gx, gy);
+    gi := gi + 1;
+  }
+  while (gi < nA) {
+    SetPt(pa, gi, Rand01(), Rand01());
+    gi := gi + 1;
+  }
+  var ma: int64 := MeshDelaunay2D(pa, nA);
+  CheckB("(a) Triangulierung vorhanden", ma != 0, true);
+  if (ma != 0) {
+    CheckI("(a) MeshCheck", MeshCheck(ma), 0);
+    CheckI("(a) Umkreisverletzungen", CircumViolations(ma, pa, nA), 0);
+    // (b) Flaeche gleich Huelle
+    var hcA: int64 := alloc(8);
+    var hull2A: f64 := HullArea2(pa, nA, hcA);
+    var sumA: f64 := 0.0;
+    var eA: int64 := 0;
+    while (eA < MeshElemCount(ma)) { sumA := sumA + MeshElemMeasure(ma, eA); eA := eA + 1; }
+    Check("(b) Flaeche gleich Huelle", sumA, hull2A, 0.000000001 * hull2A);
+    // (c) Euler-Formel T = 2n - h - 2, E = 3n - h - 3
+    var hA2: int64 := peek64(hcA);
+    CheckI("(c) Dreieckszahl", MeshElemCount(ma), 2 * nA - hA2 - 2);
+    CheckI("(c) Kantenzahl", UniqueEdges(ma), 3 * nA - hA2 - 3);
+    free(hcA, 8);
+    MeshFree(ma);
+  }
+
+  // (d) degenerierte Eingaben: 0
+  var pd: int64 := alloc(5 * 16);
+  SetPt(pd, 0, 0.0, 0.0);
+  SetPt(pd, 1, 1.0, 0.0);
+  CheckI("(d) zwei Punkte", MeshDelaunay2D(pd, 2), 0);
+  SetPt(pd, 2, 0.0, 1.0);
+  SetPt(pd, 3, 0.0, 0.0);
+  CheckI("(d) doppelter Punkt", MeshDelaunay2D(pd, 4), 0);
+  SetPt(pd, 0, 0.0, 0.0);
+  SetPt(pd, 1, 1.0, 1.0);
+  SetPt(pd, 2, 2.0, 2.0);
+  CheckI("(d) drei kollineare Punkte", MeshDelaunay2D(pd, 3), 0);
+  SetPt(pd, 3, 3.0, 3.0);
+  SetPt(pd, 4, 0.5, 0.5);
+  CheckI("(d) fuenf kollineare Punkte", MeshDelaunay2D(pd, 5), 0);
+  free(pd, 5 * 16);
+
+  // (e) Quadrat mit vier Ecken: genau zwei Dreiecke
+  var pq: int64 := alloc(4 * 16);
+  SetPt(pq, 0, 0.0, 0.0);
+  SetPt(pq, 1, 1.0, 0.0);
+  SetPt(pq, 2, 1.0, 1.0);
+  SetPt(pq, 3, 0.0, 1.0);
+  var mq: int64 := MeshDelaunay2D(pq, 4);
+  CheckI("(e) Quadrat Dreiecke", MeshElemCount(mq), 2);
+  CheckI("(e) Quadrat MeshCheck", MeshCheck(mq), 0);
+  if (mq != 0) { MeshFree(mq); }
+  free(pq, 4 * 16);
+
+  PrintStr("checks="c); PrintInt(_checks);
+  PrintStr(" fails="c); PrintInt(_fails); PrintStr("\n"c);
+  if (_fails == 0) { PrintStr("PASS\n"c); }
+  return _fails;
+}
