@@ -14,8 +14,10 @@
 // Verfahren: Random-Walk-Metropolis (McmcMetropolis), Metropolis-Hastings mit
 // Hastings-Korrektur (McmcMetropolisHastings), adaptives Metropolis mit
 // Robbins-Monro-Anpassung der Schrittweite im Einlauf (McmcAdaptiveMetropolis),
-// Gibbs mit einem bedingten Zieher je Komponente (McmcGibbs).
-// Nicht enthalten: Slice-Sampling (eigener Punkt im Issue, siehe Bericht).
+// Gibbs mit einem bedingten Zieher je Komponente (McmcGibbs), Slice-Sampling
+// mit Stepping-out und Shrinkage nach Neal (McmcSliceSampler).
+// Auswertung auf Ketten: Thinning (McmcThin) und hoechste-Dichte-Intervall
+// (McmcHpdInterval); beide nur nach bestandener Diagnose, Thinning ausgenommen.
 //
 // Diagnostik: Annahmerate, Autokorrelation, effektive Stichprobengroesse nach
 // Geyer (initiale positive Folge), Gelman-Rubin-R-hat ueber mehrere Ketten.
@@ -467,4 +469,101 @@ fn _mcShellSort(a: int64, n: int64): void {
     }
     gap := gap / 2;
   }
+}
+
+// Slice-Sampling je Komponente (Neal 2003): Stepping-out mit Breite width, hoechstens
+// 50 Schritte, dann Shrinkage. Die Ziehung wird immer angenommen; McmcAcceptRate
+// meldet daher 1. Die Startstelle muss im Traeger der Posterior liegen.
+fn _mcSliceEval(logPost: fn(int64, int64): f64, cur: int64, c: int64, t: f64, ctx: int64): f64 {
+  pokef64(cur + c * 8, t);
+  return logPost(cur, ctx);
+}
+
+pub fn McmcSliceSampler(logPost: fn(int64, int64): f64, x0: int64, d: int64, width: f64,
+                        nIter: int64, burnin: int64, seed: int64, ctx: int64, chain: int64): void {
+  if (d < 1 || width <= 0.0 || nIter < 1 || burnin < 0) { _mcFail("McmcSliceSampler: ungueltige Parameter"c); }
+  if (peek64(chain + _mcD()) != d) { _mcFail("McmcSliceSampler: Dimension passt nicht zur Kette"c); }
+  ProbSeed(seed);
+  var cur: int64 = alloc(d * 8);
+  if (cur == 0) { _mcFail("alloc fuer Zustand fehlgeschlagen"c); }
+  var q: int64 := 0;
+  while (q < d) { pokef64(cur + q * 8, peekf64(x0 + q * 8)); q := q + 1; }
+  var it: int64 := 0;
+  while (it < burnin + nIter) {
+    var c: int64 := 0;
+    while (c < d) {
+      var x: f64 = peekf64(cur + c * 8);
+      var lp0: f64 = _mcSliceEval(logPost, cur, c, x, ctx);
+      var logy: f64 = lp0 + MxLog(ProbRandUniform());
+      var l: f64 = x - width * ProbRandUniform();
+      var r: f64 = l + width;
+      var jn: int64 = (50.0 * ProbRandUniform()) as int64;
+      var kn: int64 = 49 - jn;
+      while (jn > 0 && _mcSliceEval(logPost, cur, c, l, ctx) > logy) { l := l - width; jn := jn - 1; }
+      while (kn > 0 && _mcSliceEval(logPost, cur, c, r, ctx) > logy) { r := r + width; kn := kn - 1; }
+      var accepted: bool = false;
+      while (!accepted) {
+        var xp: f64 = l + ProbRandUniform() * (r - l);
+        if (_mcSliceEval(logPost, cur, c, xp, ctx) > logy) { accepted := true; }
+        else if (xp < x) { l := xp; }
+        else { r := xp; }
+        // Intervall auf Rundungsbreite geschrumpft, obwohl x selbst im Slice liegt:
+        // die log-Posterior springt dort (unstetig), das Verfahren ist nicht anwendbar.
+        if (r - l < 0.0000000000000001) { _mcFail("McmcSliceSampler: Intervall kollabiert, log-Posterior nicht stetig"c); }
+      }
+      c := c + 1;
+    }
+    if (it >= burnin) { _mcPush(chain, cur); }
+    it := it + 1;
+  }
+  free(cur, d * 8);
+  poke64(chain + _mcIters(), peek64(chain + _mcIters()) + burnin + nIter);
+  poke64(chain + _mcAcc(), peek64(chain + _mcIters()));
+  poke64(chain + _mcGate(), MCMC_GATE_NONE());
+}
+
+// Thinning: jede every-te Ziehung der Kette in out (vorab mit McmcChainNew(d,
+// capacity) angelegt, capacity >= ceil(len/every)). Die Ausgabe erbt Annahmerate
+// und Iterationszahl; ihr Gate wird zurueckgesetzt, sie muss neu diagnostiziert werden.
+pub fn McmcThin(chain: int64, every: int64, out: int64): void {
+  if (every < 1) { _mcFail("McmcThin: every < 1"c); }
+  var d: int64 = peek64(chain + _mcD());
+  if (peek64(out + _mcD()) != d) { _mcFail("McmcThin: Dimension passt nicht"c); }
+  var n: int64 = peek64(chain + _mcLen());
+  var i: int64 := 0;
+  while (i < n) {
+    _mcPush(out, peek64(chain + _mcData()) + i * d * 8);
+    i := i + every;
+  }
+  poke64(out + _mcAcc(), peek64(chain + _mcAcc()));
+  poke64(out + _mcIters(), peek64(chain + _mcIters()));
+  poke64(out + _mcGate(), MCMC_GATE_NONE());
+}
+
+// Hoechste-Dichte-Intervall der Ziehungen von Komponente comp zum Niveau level in
+// (0,1): kuerzestes Fenster aus ceil(level n) aufeinanderfolgenden Ordnungsstatistiken.
+// Nur nach bestandener Diagnose. Schreibt lo und hi nach out (2 f64).
+pub fn McmcHpdInterval(chain: int64, comp: int64, level: f64, out: int64): void {
+  _mcRequirePass(chain, "McmcHpdInterval"c);
+  if (level <= 0.0 || level >= 1.0) { _mcFail("McmcHpdInterval: Niveau ausserhalb (0,1)"c); }
+  var n: int64 = peek64(chain + _mcLen());
+  if (n < 2) { _mcFail("McmcHpdInterval: Kette zu kurz"c); }
+  var m: int64 = (level * (n as f64)) as int64;
+  if ((m as f64) < level * (n as f64)) { m := m + 1; }
+  if (m < 1) { m := 1; }
+  var col: int64 = alloc(n * 8);
+  if (col == 0) { _mcFail("alloc fuer HPD fehlgeschlagen"c); }
+  _mcColumn(chain, comp, col);
+  _mcShellSort(col, n);
+  var best: int64 = 0;
+  var bestW: f64 = peekf64(col + (m - 1) * 8) - peekf64(col);
+  var i: int64 := 1;
+  while (i + m - 1 < n) {
+    var w: f64 = peekf64(col + (i + m - 1) * 8) - peekf64(col + i * 8);
+    if (w < bestW) { bestW := w; best := i; }
+    i := i + 1;
+  }
+  pokef64(out, peekf64(col + best * 8));
+  pokef64(out + 8, peekf64(col + (best + m - 1) * 8));
+  free(col, n * 8);
 }
