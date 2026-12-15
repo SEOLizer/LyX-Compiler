@@ -29,6 +29,388 @@
 unit std.fs;
 
 import std.alloc;
+
+// ============================================================================
+// #2606: Win32-Schicht. Auf win64 gibt es keine Linux-Syscalls; mkdir, stat,
+// getdents64 & Co. waren dort roher `syscall` im PE (Bau abgewiesen, #2519).
+// Jede Funktion dieser Unit ruft die Systemaufrufe NUR noch ueber die
+// fs_*-Huellen unten. Auf Linux/ARM/RISC-V/... ist jede Huelle der bisherige
+// Builtin-Aufruf, unveraendert; auf win64 (TARGET_WINDOWS) die Win32-Fassung.
+// Nur `@if/@else` laesst den nicht genommenen Zweig vor sema weg.
+//
+// struct stat wird unter Windows im x86-64-Linux-Layout NACHGEBILDET (Modus bei
+// +24, Groesse +48, atime +72, mtime +88, ctime +104), damit FileSize, FilePerm,
+// FileModTime usw. unveraendert darauf lesen. Rechte: Windows kennt nur
+// "schreibgeschuetzt"; 0644/0755 bzw. 0444 sind die ehrliche Abbildung.
+// ============================================================================
+@if (TARGET_WINDOWS == 1) {
+  extern fn GetFileAttributesA(p: pchar): int64 link "kernel32.dll";
+  extern fn SetFileAttributesA(p: pchar, attrs: int64): int64 link "kernel32.dll";
+  extern fn GetFileAttributesExA(p: pchar, level: int64, data: int64): int64 link "kernel32.dll";
+  extern fn CreateDirectoryA(p: pchar, sa: int64): int64 link "kernel32.dll";
+  extern fn RemoveDirectoryA(p: pchar): int64 link "kernel32.dll";
+  extern fn DeleteFileA(p: pchar): int64 link "kernel32.dll";
+  extern fn MoveFileExA(von: pchar, nach: pchar, flags: int64): int64 link "kernel32.dll";
+  extern fn CreateSymbolicLinkA(lnk: pchar, ziel: pchar, flags: int64): int64 link "kernel32.dll";
+  extern fn CreateFileA(p: pchar, access: int64, share: int64, sa: int64, disp: int64, flags: int64, tmpl: int64): int64 link "kernel32.dll";
+  extern fn CloseHandle(h: int64): int64 link "kernel32.dll";
+  extern fn GetFileInformationByHandle(h: int64, info: int64): int64 link "kernel32.dll";
+  extern fn DeviceIoControl(h: int64, code: int64, inb: int64, inl: int64, outb: int64, outl: int64, ret: int64, ov: int64): int64 link "kernel32.dll";
+  extern fn FindFirstFileA(muster: pchar, daten: int64): int64 link "kernel32.dll";
+  extern fn FindNextFileA(h: int64, daten: int64): int64 link "kernel32.dll";
+  extern fn FindClose(h: int64): int64 link "kernel32.dll";
+  extern fn GetCurrentProcessId(): int64 link "kernel32.dll";
+  extern fn GetSystemTimeAsFileTime(ft: int64): int64 link "kernel32.dll";
+
+  // FILETIME (100 ns seit 1601) -> Unix-Sekunden. Vor 1970 -> negative Zahl.
+  fn fs_win_unix(ft: int64): int64 {
+    return (ft - 116444736000000000) / 10000000;
+  }
+
+  // Baut ein x86-64-Linux-`struct stat` (144 Byte) aus Windows-Angaben.
+  fn fs_win_stat_fill(buf: int64, attr: int64, size: int64, ct: int64, at: int64,
+                      mt: int64, nlink: int64, ino: int64, lnk: int64): void {
+    var i: int64 := 0;
+    while (i < 144) { poke64(buf + i, 0); i := i + 8; }
+    var mode: int64 := 0;
+    if (lnk != 0) {
+      mode := 40960 | 511;                       // S_IFLNK | 0777
+    } else if ((attr & 16) != 0) {
+      mode := 16384 | 493;                       // S_IFDIR | 0755
+    } else if ((attr & 1) != 0) {
+      mode := 32768 | 292;                       // S_IFREG | 0444 (schreibgeschuetzt)
+    } else {
+      mode := 32768 | 420;                       // S_IFREG | 0644
+    }
+    poke64(buf + 8, ino);
+    poke64(buf + 16, nlink);
+    poke64(buf + 24, mode);                      // st_mode (4 Byte) + st_uid; uid bleibt 0
+    poke64(buf + 48, size);
+    poke64(buf + 56, 4096);
+    poke64(buf + 64, (size + 511) / 512);
+    poke64(buf + 72, fs_win_unix(at));
+    poke64(buf + 88, fs_win_unix(mt));
+    poke64(buf + 104, fs_win_unix(ct));
+  }
+
+  // stat (folgen != 0: Links werden verfolgt) bzw. lstat (folgen == 0).
+  fn fs_win_stat(path: pchar, buf: int64, folgen: int64): int64 {
+    var M: int64 := 4294967295;
+    if (folgen != 0) {
+      // Ueber ein Handle, damit ein Link zum ZIEL aufgeloest wird und
+      // Verknuepfungszahl und Dateikennung mitkommen.
+      var h: int64 := CreateFileA(path, 0, 7, 0, 3, 33554432, 0);   // BACKUP_SEMANTICS
+      if (h == 0 - 1) { return 0 - 1; }
+      var info: int64 := alloc(52);
+      if ((GetFileInformationByHandle(h, info) & M) == 0) {
+        CloseHandle(h); free(info, 52); return 0 - 1;
+      }
+      var attr: int64 := peek32(info) & M;
+      var size: int64 := ((peek32(info + 32) & M) << 32) | (peek32(info + 36) & M);
+      var ino:  int64 := ((peek32(info + 44) & M) << 32) | (peek32(info + 48) & M);
+      fs_win_stat_fill(buf, attr, size, peek64(info + 4), peek64(info + 12), peek64(info + 20),
+                       peek32(info + 40) & M, ino, 0);
+      CloseHandle(h); free(info, 52);
+      return 0;
+    }
+    var d: int64 := alloc(36);
+    if ((GetFileAttributesExA(path, 0, d) & M) == 0) { free(d, 36); return 0 - 1; }
+    var a2: int64 := peek32(d) & M;
+    var lk: int64 := 0;
+    if ((a2 & 1024) != 0) { lk := 1; }           // FILE_ATTRIBUTE_REPARSE_POINT
+    var sz2: int64 := ((peek32(d + 28) & M) << 32) | (peek32(d + 32) & M);
+    fs_win_stat_fill(buf, a2, sz2, peek64(d + 4), peek64(d + 12), peek64(d + 20), 1, 0, lk);
+    free(d, 36);
+    return 0;
+  }
+
+  // 1, wenn `p` absolut ist (Laufwerk oder fuehrender Schraegstrich).
+  fn fs_win_absolut(p: pchar): int64 {
+    var c0: int64 := StrCharAt(p, 0) & 255;
+    if (c0 == 47 || c0 == 92) { return 1; }
+    if (c0 != 0 && (StrCharAt(p, 1) & 255) == 58) { return 1; }
+    return 0;
+  }
+
+  // Kopie von s mit '/' -> '\' (CreateSymbolicLink schreibt den Text woertlich
+  // in den Link; ein relatives Ziel mit '/' wird von Windows NICHT aufgeloest).
+  fn fs_win_rueckstrich(s: pchar): pchar {
+    var n: int64 := StrLen(s);
+    var o: int64 := alloc(n + 1);
+    var i: int64 := 0;
+    while (i < n) {
+      var c: int64 := StrCharAt(s, i) & 255;
+      if (c == 47) { c := 92; }
+      poke8(o + i, c);
+      i := i + 1;
+    }
+    poke8(o + n, 0);
+    return o as pchar;
+  }
+
+  fn fs_win_symlink(ziel: pchar, lnk: pchar): int64 {
+    var M: int64 := 4294967295;
+    var z: pchar := fs_win_rueckstrich(ziel);
+    var l: pchar := fs_win_rueckstrich(lnk);
+    // Verzeichnis-Link, wenn das Ziel (relativ zum Link) ein Verzeichnis ist.
+    var isdir: int64 := 0;
+    var pruef: pchar := z;
+    if (fs_win_absolut(z) == 0) {
+      // Elternverzeichnis des Links + Ziel
+      var ln: int64 := StrLen(l);
+      var k: int64 := ln;
+      while (k > 0 && (StrCharAt(l, k - 1) & 255) != 92) { k := k - 1; }
+      var zn: int64 := StrLen(z);
+      var j: int64 := alloc(k + zn + 1);
+      var q: int64 := 0;
+      while (q < k) { poke8(j + q, StrCharAt(l, q) & 255); q := q + 1; }
+      q := 0;
+      while (q < zn) { poke8(j + k + q, StrCharAt(z, q) & 255); q := q + 1; }
+      poke8(j + k + zn, 0);
+      pruef := j as pchar;
+    }
+    var at: int64 := GetFileAttributesA(pruef) & M;
+    if (at != M && (at & 16) != 0) { isdir := 1; }
+    // 2 = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE (Windows 10 ab 1703)
+    var r: int64 := CreateSymbolicLinkA(l, z, 2 | isdir) & 255;
+    if (r != 0) { return 0; }
+    return 0 - 1;
+  }
+
+  // readlink: FSCTL_GET_REPARSE_POINT; nur Symlinks (Tag 0xA000000C). Das Ziel
+  // kommt als UTF-16 und geht als UTF-8 mit '/' zurueck. Wie readlink(2) wird
+  // bei zu kleinem Puffer gekuerzt, es steht KEIN NUL dahinter.
+  fn fs_win_readlink(path: pchar, buf: pchar, bufLen: int64): int64 {
+    var M: int64 := 4294967295;
+    var h: int64 := CreateFileA(path, 0, 7, 0, 3, 35651584, 0);   // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+    if (h == 0 - 1) { return 0 - 1; }
+    var rb: int64 := alloc(16384);
+    var ret: int64 := alloc(8);
+    var ok: int64 := DeviceIoControl(h, 589992, 0, 0, rb, 16384, ret, 0) & M;
+    CloseHandle(h);
+    free(ret, 8);
+    if (ok == 0) { free(rb, 16384); return 0 - 1; }
+    if ((peek32(rb) & M) != 2684354572) { free(rb, 16384); return 0 - 1; }   // kein Symlink
+    var off: int64 := peek16(rb + 12) & 65535;
+    var len: int64 := peek16(rb + 14) & 65535;
+    if (len == 0) { off := peek16(rb + 8) & 65535; len := peek16(rb + 10) & 65535; }
+    var pb: int64 := rb + 20 + off;
+    var n: int64 := 0;
+    var i: int64 := 0;
+    var kopf: int64 := 0;
+    // "\??\" (Substitutname absoluter Ziele) ueberspringen
+    if (len >= 8 && (peek16(pb) & 65535) == 92 && (peek16(pb + 2) & 65535) == 63
+        && (peek16(pb + 4) & 65535) == 63 && (peek16(pb + 6) & 65535) == 92) { kopf := 8; }
+    i := kopf;
+    var dst: int64 := buf as int64;
+    while (i + 1 < len && n < bufLen) {
+      var u: int64 := peek16(pb + i) & 65535;
+      if (u == 92) { u := 47; }
+      if (u < 128) {
+        poke8(dst + n, u); n := n + 1;
+      } else if (u < 2048) {
+        if (n + 2 > bufLen) { i := len; }
+        else { poke8(dst + n, 192 | (u >> 6)); poke8(dst + n + 1, 128 | (u & 63)); n := n + 2; }
+      } else {
+        // BMP; Ersatzpaare (u >= 0xD800) werden zu '?', nicht still verworfen
+        if (u >= 55296 && u <= 57343) {
+          poke8(dst + n, 63); n := n + 1;
+        } else if (n + 3 > bufLen) { i := len; }
+        else {
+          poke8(dst + n, 224 | (u >> 12)); poke8(dst + n + 1, 128 | ((u >> 6) & 63));
+          poke8(dst + n + 2, 128 | (u & 63)); n := n + 3;
+        }
+      }
+      i := i + 2;
+    }
+    free(rb, 16384);
+    return n;
+  }
+
+  fn fs_win_chmod(path: pchar, mode: int64): int64 {
+    var M: int64 := 4294967295;
+    var at: int64 := GetFileAttributesA(path) & M;
+    if (at == M) { return 0 - 1; }
+    if ((mode & 146) == 0) { at := at | 1; } else { at := at & 4294967294; }   // 0222
+    if (at == 0) { at := 128; }                                              // FILE_ATTRIBUTE_NORMAL
+    if ((SetFileAttributesA(path, at) & M) == 0) { return 0 - 1; }
+    return 0;
+  }
+
+  // Zustand einer Verzeichnisauflistung (anstelle des Linux-fd von open+getdents64):
+  //   +0 FindFirst-Handle  +8 Eintrag liegt noch an  +16 fertig  +24 WIN32_FIND_DATAA (320 Byte)
+  fn fs_win_opendir(path: pchar): int64 {
+    var n: int64 := StrLen(path);
+    var m: int64 := alloc(n + 3);
+    var i: int64 := 0;
+    while (i < n) { poke8(m + i, StrCharAt(path, i) & 255); i := i + 1; }
+    if (n > 0 && ((peek8(m + n - 1) & 255) == 47 || (peek8(m + n - 1) & 255) == 92)) {
+      poke8(m + n, 42); poke8(m + n + 1, 0);
+    } else {
+      poke8(m + n, 47); poke8(m + n + 1, 42); poke8(m + n + 2, 0);
+    }
+    var st: int64 := alloc(344);
+    var h: int64 := FindFirstFileA(m as pchar, st + 24);
+    free(m, n + 3);
+    if (h == 0 - 1) { free(st, 344); return 0 - 1; }
+    poke64(st, h);
+    poke64(st + 8, 1);
+    poke64(st + 16, 0);
+    return st;
+  }
+
+  // Packt Eintraege als linux_dirent64 (d_reclen bei +16, d_type +18, Name +19)
+  // in buf; Rueckgabe: Bytes, 0 am Ende. Passt ein Eintrag nicht mehr, bleibt er
+  // fuer den naechsten Aufruf liegen.
+  fn fs_win_getdents(st: int64, buf: int64, cap: int64): int64 {
+    var M: int64 := 4294967295;
+    var pos: int64 := 0;
+    while (peek64(st + 16) == 0) {
+      if (peek64(st + 8) == 0) {
+        if ((FindNextFileA(peek64(st), st + 24) & M) == 0) { poke64(st + 16, 1); break; }
+        poke64(st + 8, 1);
+      }
+      var fd: int64 := st + 24;
+      var nm: int64 := fd + 44;
+      var nl: int64 := StrLen(nm as pchar);
+      var rl: int64 := (19 + nl + 1 + 7) & 4294967288;
+      if (pos + rl > cap) { break; }
+      var at: int64 := peek32(fd) & M;
+      var dt: int64 := 8;                                   // DT_REG
+      if ((at & 1024) != 0 && (peek32(fd + 36) & M) == 2684354572) { dt := 10; }   // Symlink -> DT_LNK
+      else if ((at & 16) != 0) { dt := 4; }                 // DT_DIR
+      poke64(buf + pos, 0);
+      poke64(buf + pos + 8, 0);
+      poke16(buf + pos + 16, rl);
+      poke8(buf + pos + 18, dt);
+      var q: int64 := 0;
+      while (q <= nl) { poke8(buf + pos + 19 + q, peek8(nm + q)); q := q + 1; }
+      pos := pos + rl;
+      poke64(st + 8, 0);
+    }
+    return pos;
+  }
+
+  fn fs_win_closedir(st: int64): void {
+    FindClose(peek64(st));
+    free(st, 344);
+  }
+}
+
+// ---- die Huellen: Builtin (alle anderen Ziele) oder Win32-Fassung (win64) ----
+
+fn fs_mkdir(path: pchar, mode: int64): int64 {
+  @if (TARGET_WINDOWS == 1) {
+    if ((CreateDirectoryA(path, 0) & 4294967295) != 0) { return 0; }
+    return 0 - 1;
+  } @else {
+    return mkdir(path, mode);
+  }
+}
+
+fn fs_rmdir(path: pchar): int64 {
+  @if (TARGET_WINDOWS == 1) {
+    if ((RemoveDirectoryA(path) & 4294967295) != 0) { return 0; }
+    return 0 - 1;
+  } @else {
+    return rmdir(path);
+  }
+}
+
+fn fs_unlink(path: pchar): int64 {
+  @if (TARGET_WINDOWS == 1) {
+    if ((DeleteFileA(path) & 4294967295) != 0) { return 0; }
+    return 0 - 1;
+  } @else {
+    return unlink(path);
+  }
+}
+
+fn fs_rename(von: pchar, nach: pchar): int64 {
+  @if (TARGET_WINDOWS == 1) {
+    // MOVEFILE_REPLACE_EXISTING (1) wie rename(2); ohne COPY_ALLOWED scheitert
+    // der Wechsel ueber Laufwerke -- genau das, worauf FileMove (EXDEV) baut.
+    if ((MoveFileExA(von, nach, 1) & 4294967295) != 0) { return 0; }
+    return 0 - 1;
+  } @else {
+    return rename(von, nach);
+  }
+}
+
+fn fs_chmod(path: pchar, mode: int64): int64 {
+  @if (TARGET_WINDOWS == 1) {
+    return fs_win_chmod(path, mode);
+  } @else {
+    return chmod(path, mode);
+  }
+}
+
+fn fs_stat(path: pchar, buf: int64): int64 {
+  @if (TARGET_WINDOWS == 1) {
+    return fs_win_stat(path, buf, 1);
+  } @else {
+    return stat(path, buf);
+  }
+}
+
+fn fs_lstat(path: pchar, buf: int64): int64 {
+  @if (TARGET_WINDOWS == 1) {
+    return fs_win_stat(path, buf, 0);
+  } @else {
+    return lstat(path, buf);
+  }
+}
+
+fn fs_symlink(ziel: pchar, lnk: pchar): int64 {
+  @if (TARGET_WINDOWS == 1) {
+    return fs_win_symlink(ziel, lnk);
+  } @else {
+    return symlink(ziel, lnk);
+  }
+}
+
+fn fs_readlink(path: pchar, buf: pchar, bufLen: int64): int64 {
+  @if (TARGET_WINDOWS == 1) {
+    return fs_win_readlink(path, buf, bufLen);
+  } @else {
+    return fs_readlink(path, buf, bufLen);
+  }
+}
+
+fn fs_getpid(): int64 {
+  @if (TARGET_WINDOWS == 1) {
+    return GetCurrentProcessId() & 4294967295;
+  } @else {
+    return getpid();
+  }
+}
+
+// Verzeichnis zum Auflisten oeffnen / Eintraege lesen / schliessen. Unter
+// Windows ist der "Deskriptor" ein Zustandsblock der Win32-Suche (nur DirList
+// bekommt ihn zu sehen, es prueft ihn nur auf < 0).
+fn fs_opendir(path: pchar): int64 {
+  @if (TARGET_WINDOWS == 1) {
+    return fs_win_opendir(path);
+  } @else {
+    return open(path, O_RDONLY | ODirectoryFlag(), 0);
+  }
+}
+
+fn fs_getdents(dirfd: int64, buf: int64, cap: int64): int64 {
+  @if (TARGET_WINDOWS == 1) {
+    return fs_win_getdents(dirfd, buf, cap);
+  } @else {
+    return getdents64(dirfd, buf, cap);
+  }
+}
+
+fn fs_closedir(dirfd: int64): void {
+  @if (TARGET_WINDOWS == 1) {
+    fs_win_closedir(dirfd);
+  } @else {
+    close(dirfd);
+  }
+}
 // ============================================================================
 // Typen
 // ============================================================================
@@ -177,28 +559,40 @@ pub fn FileExists(path: pchar): bool {
 
 // Prüft ob ein Pfad ein Verzeichnis ist.
 pub fn IsDirectory(path: pchar): bool {
-  var f: fd := open(path, O_RDONLY | ODirectoryFlag(), 0);
-  if (f < 0) {
-    return false;
+  @if (TARGET_WINDOWS == 1) {
+    // #2606: open() meldet unter Windows auch fuer Dateien Erfolg (kein
+    // O_DIRECTORY); die Auskunft kommt aus den Dateiattributen.
+    var a: int64 := GetFileAttributesA(path) & 4294967295;
+    return a != 4294967295 && (a & 16) != 0;
+  } @else {
+    var f: fd := open(path, O_RDONLY | ODirectoryFlag(), 0);
+    if (f < 0) {
+      return false;
+    }
+    close(f);
+    return true;
   }
-  close(f);
-  return true;
 }
 
 // Prüft ob ein Pfad eine reguläre Datei ist (kein Verzeichnis).
 // Hinweis: Symlinks auf Verzeichnisse geben false zurück.
 pub fn IsFile(path: pchar): bool {
-  var f: fd := open(path, O_RDONLY, 0);
-  if (f < 0) {
-    return false;
+  @if (TARGET_WINDOWS == 1) {
+    var a: int64 := GetFileAttributesA(path) & 4294967295;
+    return a != 4294967295 && (a & 16) == 0;
+  } @else {
+    var f: fd := open(path, O_RDONLY, 0);
+    if (f < 0) {
+      return false;
+    }
+    close(f);
+    var d: fd := open(path, O_RDONLY | ODirectoryFlag(), 0);
+    if (d >= 0) {
+      close(d);
+      return false;
+    }
+    return true;
   }
-  close(f);
-  var d: fd := open(path, O_RDONLY | ODirectoryFlag(), 0);
-  if (d >= 0) {
-    close(d);
-    return false;
-  }
-  return true;
 }
 
 // ============================================================================
@@ -215,32 +609,32 @@ pub con DEFAULT_DIR_MODE: int64 := 493;  // 0755 — Standard-Verzeichnis
 // Erstellt ein Verzeichnis. mode typischerweise DEFAULT_DIR_MODE (0755).
 // Gibt false zurück wenn das Verzeichnis bereits existiert oder der Pfad ungültig ist.
 pub fn Mkdir(path: pchar, mode: int64): bool {
-  return mkdir(path, mode) == 0;
+  return fs_mkdir(path, mode) == 0;
 }
 
 // Löscht ein leeres Verzeichnis.
 pub fn Rmdir(path: pchar): bool {
-  return rmdir(path) == 0;
+  return fs_rmdir(path) == 0;
 }
 
 // Löscht eine Datei oder ein leeres Verzeichnis.
 // Versucht zuerst unlink (Datei), dann rmdir (Verzeichnis).
 pub fn Remove(path: pchar): bool {
-  if (unlink(path) == 0) {
+  if (fs_unlink(path) == 0) {
     return true;
   }
-  return rmdir(path) == 0;
+  return fs_rmdir(path) == 0;
 }
 
 // Benennt eine Datei oder ein Verzeichnis um / verschiebt es.
 pub fn Rename(oldPath: pchar, newPath: pchar): bool {
-  return rename(oldPath, newPath) == 0;
+  return fs_rename(oldPath, newPath) == 0;
 }
 
 // Setzt die Zugriffsrechte eines Pfades.
 // mode: Oktalwert, z.B. 420 (0644), 493 (0755), 448 (0700).
 pub fn Chmod(path: pchar, mode: int64): bool {
-  return chmod(path, mode) == 0;
+  return fs_chmod(path, mode) == 0;
 }
 
 // ============================================================================
@@ -404,7 +798,7 @@ pub fn AppendFile(path: pchar, buf: pchar, len: int64): int64 {
 
 // Datei löschen (Wrapper)
 pub fn DeleteFile(path: pchar): bool {
-  return unlink(path) == 0;
+  return fs_unlink(path) == 0;
 }
 
 // ============================================================================
@@ -423,7 +817,7 @@ pub fn DeleteFile(path: pchar): bool {
 // die beiden muessen uebereinstimmen.
 pub fn FileSize(path: pchar): int64 {
   var buf: int64 := alloc(STAT_BUF_SIZE);
-  if (stat(path, buf) < 0) {
+  if (fs_stat(path, buf) < 0) {
     free(buf, STAT_BUF_SIZE);
     return -1;
   }
@@ -878,7 +1272,7 @@ fn fs_grow(oldBuf: int64, used: int64, oldCap: int64, newCap: int64): int64 {
 }
 
 pub fn DirList(path: pchar): int64 {
-  var dirfd: int64 := open(path, O_RDONLY | ODirectoryFlag(), 0);
+  var dirfd: int64 := fs_opendir(path);
   if (dirfd < 0) {
     return 0;
   }
@@ -897,7 +1291,7 @@ pub fn DirList(path: pchar): int64 {
   var gekuerzt: int64 := 0;
 
   while (true) {
-    var nRead: int64 := getdents64(dirfd, rawBuf, DIR_RAW_BUF_SIZE);
+    var nRead: int64 := fs_getdents(dirfd, rawBuf, DIR_RAW_BUF_SIZE);
     if (nRead <= 0) {
       break;
     }
@@ -964,7 +1358,7 @@ pub fn DirList(path: pchar): int64 {
     }
   }
 
-  close(dirfd);
+  fs_closedir(dirfd);
   free(rawBuf, DIR_RAW_BUF_SIZE);
 
   poke64(resBuf,      count);
@@ -1242,7 +1636,7 @@ con STAT_BUF_SIZE: int64 := 144;
 // Füllt statBuf (muss mindestens 144 Bytes groß sein) via stat(2).
 // Gibt true zurück bei Erfolg.
 pub fn FileStat(path: pchar, statBuf: int64): bool {
-  return stat(path, statBuf) == 0;
+  return fs_stat(path, statBuf) == 0;
 }
 
 // Gibt die Dateigröße in Bytes zurück (via stat, kein fd nötig). -1 bei Fehler.
@@ -1254,7 +1648,7 @@ pub fn FileStat(path: pchar, statBuf: int64): bool {
 // plausibel aus. Die beiden muessen uebereinstimmen.
 pub fn FileSizeFast(path: pchar): int64 {
   var buf: int64 := alloc(STAT_BUF_SIZE);
-  if (stat(path, buf) < 0) {
+  if (fs_stat(path, buf) < 0) {
     free(buf, STAT_BUF_SIZE);
     return -1;
   }
@@ -1276,7 +1670,7 @@ pub fn FileSizeFast(path: pchar): int64 {
 // unterscheiden; der Sentinel lag im Wertebereich.
 pub fn FileModTime(path: pchar): int64 {
   var buf: int64 := alloc(STAT_BUF_SIZE);
-  if (stat(path, buf) < 0) {
+  if (fs_stat(path, buf) < 0) {
     free(buf, STAT_BUF_SIZE);
     return -1;
   }
@@ -1296,7 +1690,7 @@ pub fn FileModTime(path: pchar): int64 {
 // uebereinstimmen).
 pub fn FileAccessTime(path: pchar): int64 {
   var buf: int64 := alloc(STAT_BUF_SIZE);
-  if (stat(path, buf) < 0) {
+  if (fs_stat(path, buf) < 0) {
     free(buf, STAT_BUF_SIZE);
     return -1;
   }
@@ -1309,7 +1703,7 @@ pub fn FileAccessTime(path: pchar): int64 {
 // -1 bei Fehler.
 pub fn FilePerm(path: pchar): int64 {
   var buf: int64 := alloc(STAT_BUF_SIZE);
-  if (stat(path, buf) < 0) {
+  if (fs_stat(path, buf) < 0) {
     free(buf, STAT_BUF_SIZE);
     return -1;
   }
@@ -1323,7 +1717,7 @@ pub fn FilePerm(path: pchar): int64 {
 // Gibt true zurück wenn path ein symbolischer Link ist (via lstat, folgt Symlinks NICHT).
 pub fn IsLink(path: pchar): bool {
   var buf: int64 := alloc(STAT_BUF_SIZE);
-  if (lstat(path, buf) < 0) {
+  if (fs_lstat(path, buf) < 0) {
     free(buf, STAT_BUF_SIZE);
     return false;
   }
@@ -1339,21 +1733,21 @@ pub fn IsLink(path: pchar): bool {
 // Erstellt einen symbolischen Link linkPath → target.
 // Gibt false zurück wenn der Link bereits existiert oder der Pfad ungültig ist.
 pub fn Symlink(target: pchar, linkPath: pchar): bool {
-  return symlink(target, linkPath) == 0;
+  return fs_symlink(target, linkPath) == 0;
 }
 
 // Liest den Ziel-Pfad eines symbolischen Links in buf (max bufLen Bytes).
 // Gibt die Anzahl geschriebener Bytes zurück, -1 bei Fehler.
 // Hinweis: readlink setzt KEIN Null-Byte — Aufrufer muss buf[result] := 0 setzen.
 pub fn ReadLink(path: pchar, buf: pchar, bufLen: int64): int64 {
-  return readlink(path, buf, bufLen);
+  return fs_readlink(path, buf, bufLen);
 }
 
 // Kombiniert ReadLink und Null-Terminierung in einem Schritt.
 // Schreibt den aufgelösten Link-Pfad null-terminiert nach buf.
 // Gibt die Länge des Pfades zurück, -1 bei Fehler oder kein Symlink.
 pub fn ReadLinkStr(path: pchar, buf: pchar, bufLen: int64): int64 {
-  var n: int64 := readlink(path, buf, bufLen - 1);
+  var n: int64 := fs_readlink(path, buf, bufLen - 1);
   if (n < 0) {
     return -1;
   }
@@ -1629,9 +2023,24 @@ pub fn DirWalkFree(result: int64): void {
 // das std.fs importiert, dynamisch gelinkt. Fuer eine Zeitmarke im Dateinamen
 // ist das ein hoher Preis: der Rest der Unit kommt mit Syscalls aus, und
 // clock_gettime ist ein Builtin.
+// timespec { sec, nsec } der Echtzeituhr in ts (16 Byte); 0 bei Erfolg.
+fn fs_clock_realtime(ts: int64): int64 {
+  @if (TARGET_WINDOWS == 1) {
+    var ft: int64 := alloc(8);
+    GetSystemTimeAsFileTime(ft);
+    var t: int64 := peek64(ft);
+    free(ft, 8);
+    poke64(ts, fs_win_unix(t));
+    poke64(ts + 8, (t % 10000000) * 100);
+    return 0;
+  } @else {
+    return clock_gettime(0, ts);
+  }
+}
+
 fn fs_now_unix(): int64 {
   var ts: int64 := alloc(16);
-  var rc: int64 := clock_gettime(0, ts);   // CLOCK_REALTIME
+  var rc: int64 := fs_clock_realtime(ts);   // CLOCK_REALTIME
   if (rc < 0) { free(ts, 16); return 0; }
   var sec: int64 := peek64(ts);
   free(ts, 16);
@@ -1653,7 +2062,7 @@ pub fn MkDirAll(path: pchar): bool {
     if (c == 47 || i == len) {  // '/' or end
       poke8(buf + i, 0);
       if (i > 0) {
-        var r: int64 := mkdir(buf as pchar, 493);  // 0755
+        var r: int64 := fs_mkdir(buf as pchar, 493);  // 0755
         if (r != 0) {
           // errno check: if EEXIST (17) continue, else fail
           // We use a heuristic: if IsDirectory succeeds, it's OK
@@ -1674,7 +2083,7 @@ pub fn MkDirAll(path: pchar): bool {
 // Liest das Ziel eines symbolischen Links.
 // Gibt die Länge des Zielpfads zurück, oder -1 bei Fehler.
 pub fn Readlink(path: pchar, buf: pchar, bufLen: int64): int64 {
-  return readlink(path, buf, bufLen);
+  return fs_readlink(path, buf, bufLen);
 }
 
 // Erstellt eine temporäre Datei unter /tmp und gibt den fd zurück (0600).
@@ -1692,7 +2101,7 @@ pub fn Readlink(path: pchar, buf: pchar, bufLen: int64): int64 {
 // uebereinstimmen.
 pub fn MkTemp(pathBuf: int64): int64 {
   var ts:  int64 := fs_now_unix();
-  var pid: int64 := getpid();
+  var pid: int64 := fs_getpid();
   // Template: /tmp/lyx_<pid8hex><ts8hex>  (25 Zeichen + NUL)
   poke8(pathBuf,     47);  poke8(pathBuf + 1, 116); poke8(pathBuf + 2, 109);
   poke8(pathBuf + 3, 112); poke8(pathBuf + 4, 47);  poke8(pathBuf + 5, 108);
@@ -1724,7 +2133,7 @@ pub fn MkTemp(pathBuf: int64): int64 {
 pub fn TmpFile(): pchar {
   var buf: int64 := alloc(32);
   var ts:  int64 := fs_now_unix();
-  var pid: int64 := getpid();
+  var pid: int64 := fs_getpid();
   // Template: /tmp/lyx_<pid8hex>_<ts8hex>
   poke8(buf,  47); poke8(buf+1,116); poke8(buf+2,109); poke8(buf+3,112);
   poke8(buf+4, 47); poke8(buf+5,108); poke8(buf+6,121); poke8(buf+7,120);
