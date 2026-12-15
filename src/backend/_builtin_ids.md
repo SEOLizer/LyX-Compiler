@@ -649,6 +649,12 @@ arbeiten auf 16-Byte-Bloecken im Speicher, weil Lyx keinen 128-Bit-Werttyp hat.
 | 787 | CRC-32C ueber einen Speicherbereich (Castagnoli, 0x1EDC6F41); `CRC32` je Byte mit sse4, sonst ausgerechnete Bitschleife | `crc32c(adr, len)` | x86-64 Linux und Windows (codegen_x86 direkt, mit Rueckfall); arm64/riscv/arm-cm/xtensa/lyxos ohne Emitter-Zweig, dort laut abbrechend (lyxos-Emitter, ID liegt im Block 600..786 nicht; siehe #2866) | #2866 |
 | 788 | MXCSR lesen (Rundungsmodus, FTZ/DAZ, Sticky-Flags) | `mxcsr_get()` | x86-64 (codegen_x86 direkt, `stmxcsr` ueber den Stack); arm64/riscv/arm-cm/xtensa/lyxos laut abbrechend | #2867 |
 | 789 | MXCSR schreiben | `mxcsr_set(w)` | wie 788 (`ldmxcsr`); kein Rueckgabewert | #2867 |
+| 790 | UND-NICHT (`ANDN`, BMI1) | `andn(a, b)` = `~a & b` | x86-64 (codegen_x86 direkt, Zusage bmi1, Rueckfall mov/not/and); arm64/riscv/arm-cm/xtensa/lyxos laut abbrechend | #2863 |
+| 791 | niedrigstes gesetztes Bit isolieren (`BLSI`, BMI1) | `blsi(x)` = `x & -x` | wie 790, Zusage bmi1, Rueckfall neg/and | #2863 |
+| 792 | niedrigstes gesetztes Bit loeschen (`BLSR`, BMI1) | `blsr(x)` = `x & (x-1)`, blsr(0) == 0 | wie 790, Zusage bmi1, Rueckfall sub/and | #2863 |
+| 793 | Maske bis zum niedrigsten gesetzten Bit (`BLSMSK`, BMI1) | `blsmsk(x)` = `x ^ (x-1)`, blsmsk(0) == -1 | wie 790, Zusage bmi1, Rueckfall sub/xor | #2863 |
+| 794 | Bits zusammenschieben (`PEXT`, BMI2) | `pext(x, maske)` | wie 790, Zusage bmi2, Rueckfall Bitschleife (bts/bt) | #2863 |
+| 795 | Bits verteilen (`PDEP`, BMI2) | `pdep(x, maske)` | wie 790, Zusage bmi2, Rueckfall Bitschleife (bt/bts) | #2863 |
 
 **Vier und nicht acht.** AESENC hat auf dieser Familie Latenz vier bei Durchsatz
 eins; vier unabhaengige Bloecke fuellen die Pipeline. Acht brauchen vier weitere
