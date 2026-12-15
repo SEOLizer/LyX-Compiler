@@ -1,0 +1,572 @@
+// std/dp.lyx
+// Dynamische Programmierung: gemeinsame Tabelle und Rueckverfolgung, die
+// Levenshtein-Familie, LCS und Diff auf Bytefolgen, sowie das 0/1-Rucksack-
+// problem. Issue #2849, erste Lieferung.
+
+@description("Dynamic programming: shared table and traceback, Levenshtein family, LCS, diff, 0/1 knapsack")
+@author("Andreas Roene")
+@copyright("2026 Andreas Roene")
+unit std.dp;
+
+import std.alloc;
+import std.sat;
+
+// ── Darstellung ──────────────────────────────────────────────────────────────
+//
+// Eine Tabelle ist die Adresse eines Kopfblocks aus drei int64: Zeilenzahl,
+// Spaltenzahl, Adresse des Datenfeldes. Das Datenfeld ist ein int64-Feld in
+// ZEILENWEISER Ordnung; Zelle (i,j) liegt bei i*cols + j. DpTableNew legt
+// beides an, DpTableFree gibt beides frei.
+//
+// Eine Vorgaengertabelle ist dieselbe Form und speichert je Zelle den Zug, der
+// dorthin fuehrte: 0 = diagonal (i-1,j-1), 1 = hoch (i-1,j), 2 = links
+// (i,j-1), 3 = Start. Nicht gesetzte Zellen tragen 4; die Rueckverfolgung
+// scheitert an ihnen laut.
+//
+// Zeichenketten sind Byteadressen mit Laenge, nicht nullterminierte pchar-
+// Werte, damit eingebettete Nullbytes nicht ausgeschlossen sind. Was als
+// "Distanz 1" zaehlt, ist ein Byte; fuer Zeichen vorher std.unicode/grapheme.
+//
+// Gleiche Rechnung an mehreren Stellen: DpLevenshtein (volle Tabelle) und
+// DpLevenshteinRolling (zwei Zeilen) teilen _levRolling/_levFill, DpLevenshteinBounded
+// nutzt dieselbe Zeilenrechnung mit Abbruch. Die Tests pruefen, dass sie
+// uebereinstimmen.
+//
+// Gewaehlte Grenze: eine volle Tabelle hat hoechstens DpMaxCells Zellen
+// (400 MB). Groessere Eingaben melden -1 und werden nicht still abgeschnitten.
+
+// ── Konstanten und Fehlerweg ─────────────────────────────────────────────────
+
+// Obergrenze fuer die Zellenzahl einer vollen Tabelle.
+pub fn DpMaxCells(): int64 { return 50000000; }
+
+// Zug-Codes der Vorgaengertabelle
+pub fn DpMoveDiag(): int64 { return 0; }
+pub fn DpMoveUp(): int64 { return 1; }
+pub fn DpMoveLeft(): int64 { return 2; }
+pub fn DpMoveStart(): int64 { return 3; }
+pub fn DpMoveUnset(): int64 { return 4; }
+
+// Op-Codes der Bearbeitungsfolge (DpLevenshteinPath, DpDiff)
+pub fn DpOpMatch(): int64 { return 0; }
+pub fn DpOpSub(): int64 { return 1; }
+pub fn DpOpDelete(): int64 { return 2; }
+pub fn DpOpInsert(): int64 { return 3; }
+
+// Meldet einen Fehler laut und beendet das Programm. Stiller Rueckfall ist
+// hier ausgeschlossen: eine falsche Dimension darf kein Ergebnis liefern.
+fn _dpFail(msg: pchar): void {
+  PrintStr("std.dp: "c);
+  PrintStr(msg);
+  PrintStr("\n"c);
+  exit(1);
+}
+
+fn _min2(x: int64, y: int64): int64 {
+  if (x < y) { return x; }
+  return y;
+}
+
+fn _min3(x: int64, y: int64, z: int64): int64 {
+  return _min2(_min2(x, y), z);
+}
+
+// ── Tabelle ──────────────────────────────────────────────────────────────────
+
+// Legt eine rows-mal-cols-Tabelle an. Ungueltige oder zu grosse Dimensionen
+// beenden das Programm mit einer Meldung; die Tabelle ist mit null gefuellt.
+pub fn DpTableNew(rows: int64, cols: int64): int64 {
+  if (rows <= 0) { _dpFail("Tabelle mit Zeilenzahl <= 0"c); }
+  if (cols <= 0) { _dpFail("Tabelle mit Spaltenzahl <= 0"c); }
+  if (rows > DpMaxCells() / cols) { _dpFail("Tabelle groesser als DpMaxCells"c); }
+  var hdr: int64 := alloc(24);
+  var data: int64 := alloc(rows * cols * 8);
+  if (hdr == 0) { _dpFail("alloc fuer Tabellenkopf fehlgeschlagen"c); }
+  if (data == 0) { _dpFail("alloc fuer Tabellendaten fehlgeschlagen"c); }
+  poke64(hdr, rows);
+  poke64(hdr + 8, cols);
+  poke64(hdr + 16, data);
+  DpFill(hdr, 0);
+  return hdr;
+}
+
+// Gibt eine Tabelle frei. Nach dem Aufruf ist der Griff ungueltig.
+pub fn DpTableFree(t: int64): void {
+  var rows: int64 := peek64(t);
+  var cols: int64 := peek64(t + 8);
+  var data: int64 := peek64(t + 16);
+  free(data, rows * cols * 8);
+  free(t, 24);
+}
+
+pub fn DpRows(t: int64): int64 { return peek64(t); }
+pub fn DpCols(t: int64): int64 { return peek64(t + 8); }
+
+// Liest Zelle (i,j). Ausserhalb des Bereichs wird laut abgebrochen; ein
+// Rueckfall auf eine benachbarte Adresse wuerde einen plausiblen Wert liefern.
+pub fn DpGet(t: int64, i: int64, j: int64): int64 {
+  var rows: int64 := peek64(t);
+  var cols: int64 := peek64(t + 8);
+  if (i < 0 || i >= rows) { _dpFail("DpGet: Zeile ausserhalb des Bereichs"c); }
+  if (j < 0 || j >= cols) { _dpFail("DpGet: Spalte ausserhalb des Bereichs"c); }
+  return peek64(peek64(t + 16) + (i * cols + j) * 8);
+}
+
+pub fn DpSet(t: int64, i: int64, j: int64, v: int64): void {
+  var rows: int64 := peek64(t);
+  var cols: int64 := peek64(t + 8);
+  if (i < 0 || i >= rows) { _dpFail("DpSet: Zeile ausserhalb des Bereichs"c); }
+  if (j < 0 || j >= cols) { _dpFail("DpSet: Spalte ausserhalb des Bereichs"c); }
+  poke64(peek64(t + 16) + (i * cols + j) * 8, v);
+}
+
+pub fn DpFill(t: int64, v: int64): void {
+  var cnt: int64 := peek64(t) * peek64(t + 8);
+  var data: int64 := peek64(t + 16);
+  var k: int64 := 0;
+  while (k < cnt) {
+    poke64(data + k * 8, v);
+    k := k + 1;
+  }
+}
+
+// Vorgaengertabelle: wie eine Tabelle, mit 4 (nicht gesetzt) vorbelegt.
+pub fn DpParentNew(rows: int64, cols: int64): int64 {
+  var t: int64 := DpTableNew(rows, cols);
+  DpFill(t, 4);
+  return t;
+}
+
+pub fn DpParentSet(p: int64, i: int64, j: int64, move: int64): void {
+  DpSet(p, i, j, move);
+}
+
+// Folgt den Zuegen von Zelle `from` (Flachindex i*cols + j) bis zum Start und
+// schreibt die Zugcodes in Vorwaertsreihenfolge nach out (cap Eintraege, int64).
+// Gibt die Zahl der Zuege zurueck, -1 wenn cap nicht reicht. Eine nicht
+// gesetzte Zelle auf dem Weg oder ein Zug aus dem Feld scheitern laut.
+pub fn DpTraceback(p: int64, from: int64, out: int64, cap: int64): int64 {
+  var cols: int64 := DpCols(p);
+  var count: int64 := _tbWalk(p, from, cols, 0, 0);
+  if (count > cap) { return -1; }
+  _tbWalk(p, from, cols, out, count);
+  return count;
+}
+
+// Geht den Weg einmal ab. Mit out == 0 nur Zaehlung; sonst wird rueckwaerts
+// nach out geschrieben, damit die Ausgabe in Vorwaertsreihenfolge steht.
+fn _tbWalk(p: int64, from: int64, cols: int64, out: int64, count: int64): int64 {
+  var i: int64 := from / cols;
+  var j: int64 := from - i * cols;
+  var n: int64 := 0;
+  while (!(i == 0 && j == 0)) {
+    var mv: int64 := DpGet(p, i, j);
+    if (mv == 0) { i := i - 1; j := j - 1; }
+    else if (mv == 1) { i := i - 1; }
+    else if (mv == 2) { j := j - 1; }
+    else if (mv == 3) { _dpFail("DpTraceback: Start vor (0,0) erreicht"c); }
+    else { _dpFail("DpTraceback: unvollstaendige Vorgaengertabelle"c); }
+    if (i < 0 || j < 0) { _dpFail("DpTraceback: Zug verlaesst die Tabelle"c); }
+    if (out != 0) { poke64(out + (count - 1 - n) * 8, mv); }
+    n := n + 1;
+  }
+  return n;
+}
+
+// ── Levenshtein-Familie ──────────────────────────────────────────────────────
+
+// Fuellt die Wertetabelle d (und optional die Vorgaengertabelle p, 0 = keine)
+// fuer Zeichenketten a (la Bytes) und b (lb Bytes). Kosten: einfuegen costIns,
+// loeschen costDel, ersetzen costSub; gleiche Bytes kosten 0.
+// trans == true schaltet die Vertauschung benachbarter Bytes (OSA) ein; sie
+// wird in der Rekursion selbst mitgerechnet, nicht nachtraeglich, weil spaetere
+// Zellen auf die korrigierten Werte zugreifen. Mit trans wird p nicht gefuellt.
+fn _levFill(a: int64, la: int64, b: int64, lb: int64, d: int64, p: int64,
+            costIns: int64, costDel: int64, costSub: int64, trans: bool): void {
+  var i: int64 := 0;
+  while (i <= la) {
+    DpSet(d, i, 0, i * costDel);
+    if (p != 0) { DpParentSet(p, i, 0, 1); }
+    i := i + 1;
+  }
+  var j: int64 := 0;
+  while (j <= lb) {
+    DpSet(d, 0, j, j * costIns);
+    if (p != 0) { DpParentSet(p, 0, j, 2); }
+    j := j + 1;
+  }
+  if (p != 0) { DpParentSet(p, 0, 0, 3); }
+  i := 1;
+  while (i <= la) {
+    j := 1;
+    while (j <= lb) {
+      var ca: int64 := peek8(a + i - 1) & 255;
+      var cb: int64 := peek8(b + j - 1) & 255;
+      var sub: int64 := 0;
+      if (ca != cb) { sub := costSub; }
+      var diag: int64 := DpGet(d, i - 1, j - 1) + sub;
+      var up: int64 := DpGet(d, i - 1, j) + costDel;
+      var left: int64 := DpGet(d, i, j - 1) + costIns;
+      var best: int64 := _min3(diag, up, left);
+      if (trans && i > 1 && j > 1) {
+        var swapped: bool := ((peek8(a + i - 1) & 255) == (peek8(b + j - 2) & 255))
+                             && ((peek8(a + i - 2) & 255) == (peek8(b + j - 1) & 255));
+        if (swapped) { best := _min2(best, DpGet(d, i - 2, j - 2) + 1); }
+      }
+      DpSet(d, i, j, best);
+      if (p != 0) {
+        if (best == diag) { DpParentSet(p, i, j, 0); }
+        else if (best == up) { DpParentSet(p, i, j, 1); }
+        else { DpParentSet(p, i, j, 2); }
+      }
+      j := j + 1;
+    }
+    i := i + 1;
+  }
+}
+
+// Volle Tabelle, bei Zellenueberschreitung -1.
+fn _levFullOk(la: int64, lb: int64): bool {
+  if (la < 0 || lb < 0) { return false; }
+  if (la + 1 > DpMaxCells() / (lb + 1)) { return false; }
+  return true;
+}
+
+// Edit-Distanz (einfuegen, loeschen, ersetzen je 1) ueber die volle Tabelle.
+// -1 bei ungueltigen Laengen oder wenn die Tabelle zu gross waere.
+pub fn DpLevenshtein(a: int64, la: int64, b: int64, lb: int64): int64 {
+  if (!_levFullOk(la, lb)) { return -1; }
+  var d: int64 := DpTableNew(la + 1, lb + 1);
+  _levFill(a, la, b, lb, d, 0, 1, 1, 1, false);
+  var r: int64 := DpGet(d, la, lb);
+  DpTableFree(d);
+  return r;
+}
+
+// Gewichtete Edit-Distanz. Kosten muessen >= 0 sein; sonst -1.
+pub fn DpLevenshteinWeighted(a: int64, la: int64, b: int64, lb: int64,
+                             costIns: int64, costDel: int64, costSub: int64): int64 {
+  if (costIns < 0 || costDel < 0 || costSub < 0) { return -1; }
+  if (!_levFullOk(la, lb)) { return -1; }
+  var d: int64 := DpTableNew(la + 1, lb + 1);
+  _levFill(a, la, b, lb, d, 0, costIns, costDel, costSub, false);
+  var r: int64 := DpGet(d, la, lb);
+  DpTableFree(d);
+  return r;
+}
+
+// Zeilenrechnung mit zwei Zeilen. bounded == false: exakter Wert. bounded ==
+// true: sobald das Minimum einer Zeile maxDist ueberschreitet, ist das Ergebnis
+// sicher groesser und maxDist + 1 wird zurueckgegeben. Das Minimum einer Zeile
+// ist eine untere Schranke fuer den Endwert, daher ist der Abbruch korrekt.
+fn _levRolling(a: int64, la: int64, b: int64, lb: int64, bounded: bool, maxDist: int64): int64 {
+  var prev: int64 := alloc((lb + 1) * 8);
+  var cur: int64 := alloc((lb + 1) * 8);
+  if (prev == 0 || cur == 0) { _dpFail("alloc fuer Zeilen fehlgeschlagen"c); }
+  var j: int64 := 0;
+  while (j <= lb) {
+    poke64(prev + j * 8, j);
+    j := j + 1;
+  }
+  var result: int64 := 0;
+  var i: int64 := 1;
+  var aborted: bool := false;
+  while (i <= la) {
+    poke64(cur, i);
+    var rowMin: int64 := i;
+    j := 1;
+    while (j <= lb) {
+      var ca: int64 := peek8(a + i - 1) & 255;
+      var cb: int64 := peek8(b + j - 1) & 255;
+      var sub: int64 := 0;
+      if (ca != cb) { sub := 1; }
+      var v: int64 := _min3(peek64(prev + (j - 1) * 8) + sub,
+                           peek64(prev + j * 8) + 1,
+                           peek64(cur + (j - 1) * 8) + 1);
+      poke64(cur + j * 8, v);
+      if (v < rowMin) { rowMin := v; }
+      j := j + 1;
+    }
+    if (bounded && rowMin > maxDist) { aborted := true; i := la + 1; }
+    else {
+      var tmp: int64 := prev;
+      prev := cur;
+      cur := tmp;
+      i := i + 1;
+    }
+  }
+  if (aborted) { result := maxDist + 1; }
+  else { result := peek64(prev + lb * 8); }
+  free(prev, (lb + 1) * 8);
+  free(cur, (lb + 1) * 8);
+  return result;
+}
+
+// Edit-Distanz mit zwei Zeilen: nur der Wert, kein Weg. -1 bei ungueltigen
+// Laengen.
+pub fn DpLevenshteinRolling(a: int64, la: int64, b: int64, lb: int64): int64 {
+  if (la < 0 || lb < 0) { return -1; }
+  return _levRolling(a, la, b, lb, false, 0);
+}
+
+// Edit-Distanz bis zur Schranke maxDist. Liegt der Wert darunter oder gleich,
+// wird er exakt geliefert; sonst maxDist + 1. -1 bei ungueltigen Eingaben.
+pub fn DpLevenshteinBounded(a: int64, la: int64, b: int64, lb: int64, maxDist: int64): int64 {
+  if (la < 0 || lb < 0 || maxDist < 0) { return -1; }
+  var diff: int64 := la - lb;
+  if (diff < 0) { diff := 0 - diff; }
+  if (diff > maxDist) { return maxDist + 1; }
+  return _levRolling(a, la, b, lb, true, maxDist);
+}
+
+// Weg der Edit-Distanz als Folge von Op-Codes (DpOpMatch ... DpOpInsert) nach
+// out (cap int64-Eintraege, in Vorwaertsreihenfolge). Gibt die Zahl der Ops
+// zurueck oder -1 bei ungueltigen Eingaben bzw. zu kleinem cap.
+pub fn DpLevenshteinPath(a: int64, la: int64, b: int64, lb: int64, out: int64, cap: int64): int64 {
+  if (!_levFullOk(la, lb)) { return -1; }
+  var d: int64 := DpTableNew(la + 1, lb + 1);
+  var p: int64 := DpParentNew(la + 1, lb + 1);
+  _levFill(a, la, b, lb, d, p, 1, 1, 1, false);
+  var moves: int64 := alloc((la + lb + 1) * 8);
+  if (moves == 0) { _dpFail("alloc fuer Zugliste fehlgeschlagen"c); }
+  var n: int64 := DpTraceback(p, la * (lb + 1) + lb, moves, la + lb + 1);
+  if (n < 0 || n > cap) {
+    free(moves, (la + lb + 1) * 8);
+    DpTableFree(d);
+    DpTableFree(p);
+    return -1;
+  }
+  var i: int64 := 0;
+  var j: int64 := 0;
+  var k: int64 := 0;
+  while (k < n) {
+    var mv: int64 := peek64(moves + k * 8);
+    if (mv == 0) {
+      var same: bool := (peek8(a + i) & 255) == (peek8(b + j) & 255);
+      if (same) { poke64(out + k * 8, DpOpMatch()); }
+      else { poke64(out + k * 8, DpOpSub()); }
+      i := i + 1;
+      j := j + 1;
+    } else if (mv == 1) {
+      poke64(out + k * 8, DpOpDelete());
+      i := i + 1;
+    } else {
+      poke64(out + k * 8, DpOpInsert());
+      j := j + 1;
+    }
+    k := k + 1;
+  }
+  free(moves, (la + lb + 1) * 8);
+  DpTableFree(d);
+  DpTableFree(p);
+  return n;
+}
+
+// Optimal String Alignment: Edit-Distanz mit Vertauschung benachbarter Bytes
+// als Einzeloperation (Kosten 1). Das ist die eingeschraenkte Form (OSA), in
+// der kein Teilstueck mehrfach bearbeitet wird; die unbeschraenkte Damerau-
+// Distanz ist nicht umgesetzt. -1 bei ungueltigen Laengen.
+pub fn DpDamerauLevenshtein(a: int64, la: int64, b: int64, lb: int64): int64 {
+  if (!_levFullOk(la, lb)) { return -1; }
+  var d: int64 := DpTableNew(la + 1, lb + 1);
+  _levFill(a, la, b, lb, d, 0, 1, 1, 1, true);
+  var r: int64 := DpGet(d, la, lb);
+  DpTableFree(d);
+  return r;
+}
+
+// ── Laengste gemeinsame Teilfolge und Diff ───────────────────────────────────
+
+// Laenge der laengsten gemeinsamen Teilfolge, zwei Zeilen. -1 bei ungueltigen
+// Laengen.
+pub fn DpLcsLength(a: int64, la: int64, b: int64, lb: int64): int64 {
+  if (la < 0 || lb < 0) { return -1; }
+  var prev: int64 := alloc((lb + 1) * 8);
+  var cur: int64 := alloc((lb + 1) * 8);
+  if (prev == 0 || cur == 0) { _dpFail("alloc fuer Zeilen fehlgeschlagen"c); }
+  var j: int64 := 0;
+  while (j <= lb) {
+    poke64(prev + j * 8, 0);
+    poke64(cur + j * 8, 0);
+    j := j + 1;
+  }
+  var i: int64 := 1;
+  while (i <= la) {
+    poke64(cur, 0);
+    j := 1;
+    while (j <= lb) {
+      var ca: int64 := peek8(a + i - 1) & 255;
+      var cb: int64 := peek8(b + j - 1) & 255;
+      var v: int64 := 0;
+      if (ca == cb) { v := peek64(prev + (j - 1) * 8) + 1; }
+      else { v := _max2(peek64(prev + j * 8), peek64(cur + (j - 1) * 8)); }
+      poke64(cur + j * 8, v);
+      j := j + 1;
+    }
+    var tmp: int64 := prev;
+    prev := cur;
+    cur := tmp;
+    i := i + 1;
+  }
+  var r: int64 := peek64(prev + lb * 8);
+  free(prev, (lb + 1) * 8);
+  free(cur, (lb + 1) * 8);
+  return r;
+}
+
+fn _max2(x: int64, y: int64): int64 {
+  if (x > y) { return x; }
+  return y;
+}
+
+// Volle LCS-Tabelle (Laengen der Praefixe).
+fn _lcsTable(a: int64, la: int64, b: int64, lb: int64): int64 {
+  var l: int64 := DpTableNew(la + 1, lb + 1);
+  var i: int64 := 1;
+  while (i <= la) {
+    var j: int64 := 1;
+    while (j <= lb) {
+      var ca: int64 := peek8(a + i - 1) & 255;
+      var cb: int64 := peek8(b + j - 1) & 255;
+      if (ca == cb) { DpSet(l, i, j, DpGet(l, i - 1, j - 1) + 1); }
+      else { DpSet(l, i, j, _max2(DpGet(l, i - 1, j), DpGet(l, i, j - 1))); }
+      j := j + 1;
+    }
+    i := i + 1;
+  }
+  return l;
+}
+
+// Eine gemeinsame Teilfolge als Bytes nach out (cap Bytes). Gibt die Laenge
+// zurueck, -1 bei ungueltigen Laengen, zu grosser Tabelle oder zu kleinem cap.
+pub fn DpLcs(a: int64, la: int64, b: int64, lb: int64, out: int64, cap: int64): int64 {
+  if (!_levFullOk(la, lb)) { return -1; }
+  var l: int64 := _lcsTable(a, la, b, lb);
+  var n: int64 := DpGet(l, la, lb);
+  if (n > cap) {
+    DpTableFree(l);
+    return -1;
+  }
+  var i: int64 := la;
+  var j: int64 := lb;
+  var k: int64 := n;
+  while (i > 0 && j > 0) {
+    var ca: int64 := peek8(a + i - 1) & 255;
+    var cb: int64 := peek8(b + j - 1) & 255;
+    if (ca == cb) {
+      k := k - 1;
+      poke8(out + k, ca);
+      i := i - 1;
+      j := j - 1;
+    } else if (DpGet(l, i - 1, j) >= DpGet(l, i, j - 1)) {
+      i := i - 1;
+    } else {
+      j := j - 1;
+    }
+  }
+  DpTableFree(l);
+  return n;
+}
+
+// Diff als Folge von Op-Codes aus der LCS: DpOpMatch, DpOpDelete (Byte nur in
+// a), DpOpInsert (Byte nur in b). Vorwaertsreihenfolge nach out (cap Eintraege).
+// Gibt die Zahl der Ops zurueck, -1 bei ungueltigen Eingaben oder zu kleinem cap.
+pub fn DpDiff(a: int64, la: int64, b: int64, lb: int64, out: int64, cap: int64): int64 {
+  if (!_levFullOk(la, lb)) { return -1; }
+  var l: int64 := _lcsTable(a, la, b, lb);
+  var cnt: int64 := _diffWalk(a, b, l, la, lb, 0, 0);
+  if (cnt > cap) {
+    DpTableFree(l);
+    return -1;
+  }
+  _diffWalk(a, b, l, la, lb, out, cnt);
+  DpTableFree(l);
+  return cnt;
+}
+
+// Geht die Diff-Folge rueckwaerts ab. Mit out == 0 nur Zaehlung; sonst wird
+// rueckwaerts nach out geschrieben (Eintrag count-1-k fuer den k-ten Schritt).
+fn _diffWalk(a: int64, b: int64, l: int64, la: int64, lb: int64, out: int64, count: int64): int64 {
+  var i: int64 := la;
+  var j: int64 := lb;
+  var n: int64 := 0;
+  while (i > 0 || j > 0) {
+    var op: int64 := 0;
+    if (i > 0 && j > 0 && (peek8(a + i - 1) & 255) == (peek8(b + j - 1) & 255)
+        && DpGet(l, i, j) == DpGet(l, i - 1, j - 1) + 1) {
+      op := DpOpMatch();
+      i := i - 1;
+      j := j - 1;
+    } else if (i > 0 && (j == 0 || DpGet(l, i - 1, j) >= DpGet(l, i, j - 1))) {
+      op := DpOpDelete();
+      i := i - 1;
+    } else {
+      op := DpOpInsert();
+      j := j - 1;
+    }
+    if (out != 0) { poke64(out + (count - 1 - n) * 8, op); }
+    n := n + 1;
+  }
+  return n;
+}
+
+// ── 0/1-Rucksack ─────────────────────────────────────────────────────────────
+
+// Bestwert eines 0/1-Rucksacks mit n Gegenstaenden (weights, values: int64-
+// Felder der Laenge n), Kapazitaet cap. outChosen (n int64) erhaelt 1 fuer
+// gewaehlte Gegenstaende, sonst 0. Rueckgabe:
+//   >= 0  Bestwert
+//   -1    ungueltige Eingabe (negatives Gewicht/Wert, n < 0, cap < 0, Tabelle zu gross)
+//   -2    Bestwert ueberlaeuft int64; der Wert wird NICHT ausgegeben
+// Die Summen laufen ueber SatAddOverflows, damit ein Ueberlauf gemeldet und
+// nicht als gueltiges Optimum ausgegeben wird.
+pub fn DpKnapsack01(weights: int64, values: int64, n: int64, cap: int64, outChosen: int64): int64 {
+  if (n < 0 || cap < 0) { return -1; }
+  if (n + 1 > DpMaxCells() / (cap + 1)) { return -1; }
+  var k: int64 := 0;
+  while (k < n) {
+    if (peek64(weights + k * 8) < 0) { return -1; }
+    if (peek64(values + k * 8) < 0) { return -1; }
+    poke64(outChosen + k * 8, 0);
+    k := k + 1;
+  }
+  var t: int64 := DpTableNew(n + 1, cap + 1);
+  var overflow: bool := false;
+  var i: int64 := 1;
+  while (i <= n) {
+    var w: int64 := peek64(weights + (i - 1) * 8);
+    var v: int64 := peek64(values + (i - 1) * 8);
+    var c: int64 := 0;
+    while (c <= cap) {
+      var best: int64 := DpGet(t, i - 1, c);
+      if (w <= c) {
+        if (SatAddOverflows(DpGet(t, i - 1, c - w), v)) { overflow := true; }
+        else {
+          var cand: int64 := DpGet(t, i - 1, c - w) + v;
+          if (cand > best) { best := cand; }
+        }
+      }
+      DpSet(t, i, c, best);
+      c := c + 1;
+    }
+    i := i + 1;
+  }
+  if (overflow) {
+    DpTableFree(t);
+    return -2;
+  }
+  var res: int64 := DpGet(t, n, cap);
+  // Rueckverfolgung: Gegenstand i ist genau dann gewaehlt, wenn die Zeile
+  // ihn erst ab i nennt (Wert aendert sich gegen i-1).
+  var cc: int64 := cap;
+  i := n;
+  while (i >= 1) {
+    if (DpGet(t, i, cc) != DpGet(t, i - 1, cc)) {
+      poke64(outChosen + (i - 1) * 8, 1);
+      cc := cc - peek64(weights + (i - 1) * 8);
+    }
+    i := i - 1;
+  }
+  DpTableFree(t);
+  return res;
+}
