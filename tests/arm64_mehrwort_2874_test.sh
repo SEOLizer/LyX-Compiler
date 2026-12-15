@@ -181,16 +181,16 @@ else
   echo "SKIP(teil): aarch64-linux-gnu-objdump fehlt"
 fi
 
-# ── x86 und riscv: lauter Panikzweig, keine stille Rechnung ────────────────
-# Derselbe Schnitt ist fuer x86 vorgesehen (#2862), die Emission fehlt dort.
-for ziel in x86_64 riscv64; do
+# ── riscv: lauter Panikzweig, keine stille Rechnung ────────────────────────
+# x86_64 ist seit #2862 eigene Emission (tests/mp_x86_2862_test.sh).
+for ziel in riscv64; do
   if "$LYXC" --std-path="$REPO" --target=$ziel "$T/mp.lyx" -o "$T/mp_$ziel" > "$T/l_$ziel.log" 2>&1; then
     rc=0
     ( ulimit -v 4000000; timeout 60 env QEMU_LD_PREFIX= "$T/mp_$ziel" ) > /dev/null 2>&1 || rc=$?
-    if [ "$ziel" = "x86_64" ] && [ "$rc" -eq 0 ]; then
-      pr no "x86_64 lief durch -- womit wurde dort gerechnet?"
+    if [ "$rc" -eq 0 ]; then
+      pr no "$ziel lief durch -- womit wurde dort gerechnet?"
     else
-      pr ok "$ziel: uebersetzt, aber der Aufruf endet laut (#2862 offen)"
+      pr ok "$ziel: uebersetzt, aber der Aufruf endet laut"
     fi
   else
     pr ok "$ziel: weist den Namen beim Uebersetzen laut ab"

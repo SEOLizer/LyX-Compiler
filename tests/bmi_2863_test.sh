@@ -125,7 +125,7 @@ fi
 printf 'import src.std.io;\n@cpu(sse4, avx2, bmi2)\nfn f(m: int64, x: int64): int64 { return pext(x, m); }\nfn main(): int64 { return 0; }\n' > "$TMP/mix.lyx"
 if (cd "$ROOT" && timeout 200 "$LYXC" --std-path="$ROOT" "$TMP/mix.lyx" -o "$TMP/mix" >"$TMP/mix.log" 2>&1); then
   no "@cpu(sse4, avx2, bmi2) wird nicht abgewiesen"
-elif grep -q "bmi1/bmi2 zusammen mit mehr als einer Stufe" "$TMP/mix.log"; then
+elif grep -q "bmi1/bmi2/adx zusammen mit mehr als einer Stufe" "$TMP/mix.log"; then
   ok "@cpu(sse4, avx2, bmi2) wird abgewiesen (Verteiler ohne Laufzeitpruefung)"
 else
   no "@cpu(sse4, avx2, bmi2): Abweisung ohne die erwartete Meldung"; sed -n '1,3p' "$TMP/mix.log"
