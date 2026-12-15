@@ -1,0 +1,413 @@
+// std/test.lyx
+// Teststatistik als Schicht ueber std.prob (Issue #2852, Teil A).
+//
+// Die vorhandenen Verteilungen und vier Testfunktionen (ProbTTest*, ProbChiSqGof,
+// ProbConfIntervalMean) bleiben in std.prob; dieses Modul rechnet die
+// Testergebnisse mit allen Feldern: Statistik, p-Wert, Freiheitsgrade,
+// Effektstaerke, Konfidenzintervall und Hinweisbits.
+//
+// Ergebnishandle (72 Byte, Felder int64/f64):
+//   0 stat   8 p   16 df1   24 df2   32 effect   40 ciLo   48 ciHi   56 hints
+// Hinweisbits melden verletzte oder fragwuerdige Voraussetzungen. Der Test
+// entscheidet nicht fuer den Aufrufer, er meldet mit (wie ProbChiSqGof).
+//
+// Fehlerfaelle (n zu klein, Varianz null, Niveau ausserhalb (0,1)) brechen mit
+// Meldung und exit(1) ab, statt einen stillen Default zu liefern.
+
+unit std.test;
+
+import std.alloc;
+import std.math;
+import std.prob;
+import std.bayes;
+
+pub fn TestHintSmallN(): int64 { return 1; }
+pub fn TestHintExpectedLt5(): int64 { return 2; }
+pub fn TestHintSkew(): int64 { return 4; }
+pub fn TestHintUnequalGroups(): int64 { return 8; }
+
+fn _tFail(msg: pchar): void {
+  PrintStr("std.test: "c);
+  PrintStr(msg);
+  PrintStr("\n"c);
+  exit(1);
+}
+
+fn _tLevel(level: f64): void {
+  if (level <= 0.0 || level >= 1.0) { _tFail("Konfidenzniveau ausserhalb (0,1)"c); }
+}
+
+pub fn TestResultNew(): int64 {
+  var r: int64 = alloc(72);
+  if (r == 0) { _tFail("alloc fuer Testergebnis fehlgeschlagen"c); }
+  var i: int64 := 0;
+  while (i < 9) { pokef64(r + i * 8, 0.0); i := i + 1; }
+  poke64(r + 56, 0);
+  return r;
+}
+
+pub fn TestResultFree(r: int64): void { free(r, 72); }
+
+pub fn TestResultStat(r: int64): f64 { return peekf64(r); }
+pub fn TestResultP(r: int64): f64 { return peekf64(r + 8); }
+pub fn TestResultDf(r: int64): f64 { return peekf64(r + 16); }
+pub fn TestResultDf2(r: int64): f64 { return peekf64(r + 24); }
+pub fn TestResultEffect(r: int64): f64 { return peekf64(r + 32); }
+pub fn TestResultCiLo(r: int64): f64 { return peekf64(r + 40); }
+pub fn TestResultCiHi(r: int64): f64 { return peekf64(r + 48); }
+pub fn TestResultHints(r: int64): int64 { return peek64(r + 56); }
+
+// Hinweisbit gesetzt?
+pub fn TestResultHas(r: int64, bit: int64): bool {
+  return (peek64(r + 56) & bit) != 0;
+}
+
+fn _setStat(r: int64, stat: f64, p: f64, df1: f64, df2: f64): void {
+  pokef64(r, stat);
+  pokef64(r + 8, p);
+  pokef64(r + 16, df1);
+  pokef64(r + 24, df2);
+}
+
+fn _setCi(r: int64, effect: f64, lo: f64, hi: f64): void {
+  pokef64(r + 32, effect);
+  pokef64(r + 40, lo);
+  pokef64(r + 48, hi);
+}
+
+// Hinweise fuer eine Stichprobe: zu klein (n < 10) und starke Schiefe (|g1| > 1).
+fn _hintsOne(data: int64, n: int64): int64 {
+  var h: int64 := 0;
+  if (n < 10) { h := h | TestHintSmallN(); }
+  if (AbsF64(ProbSkewness(data, n)) > 1.0) { h := h | TestHintSkew(); }
+  return h;
+}
+
+// Einstichproben-t-Test mit Mittelwert-Konfidenzintervall und Cohen dz.
+pub fn TestTOneSample(data: int64, n: int64, mu0: f64, level: f64): int64 {
+  if (n < 2) { _tFail("t-Test: n < 2"c); }
+  _tLevel(level);
+  var sd: f64 = ProbStdDevS(data, n);
+  if (sd <= 0.0) { _tFail("t-Test: Streuung null"c); }
+  var mean: f64 = ProbMean(data, n);
+  var se: f64 = sd / SqrtF64(n as f64);
+  var df: f64 = (n - 1) as f64;
+  var t: f64 = (mean - mu0) / se;
+  var r: int64 = TestResultNew();
+  _setStat(r, t, ProbStudentTPTwoSided(t, df), df, 0.0);
+  var tq: f64 = ProbStudentTQuantile((1.0 + level) / 2.0, df);
+  _setCi(r, (mean - mu0) / sd, mean - tq * se, mean + tq * se);
+  poke64(r + 56, _hintsOne(data, n));
+  return r;
+}
+
+// Gepaarter t-Test: t-Test der Differenzen x_i - y_i. CI fuer den mittleren Unterschied.
+pub fn TestTPaired(x: int64, y: int64, n: int64, level: f64): int64 {
+  if (n < 2) { _tFail("gepaarter t-Test: n < 2"c); }
+  var d: int64 = alloc(n * 8);
+  if (d == 0) { _tFail("alloc fuer Differenzen fehlgeschlagen"c); }
+  var i: int64 := 0;
+  while (i < n) {
+    pokef64(d + i * 8, peekf64(x + i * 8) - peekf64(y + i * 8));
+    i := i + 1;
+  }
+  var r: int64 = TestTOneSample(d, n, 0.0, level);
+  free(d, n * 8);
+  return r;
+}
+
+// Zweistichproben-t-Test nach Welch. Konfidenzintervall der Mittelwertdifferenz,
+// Effekt Hedges g (korrigiertes Cohen d mit gepoolter Streuung).
+// Hinweis Ungleichgroesse Gruppen, wenn das Verhaeltnis der Groessen ueber 2 liegt.
+pub fn TestTTwoSample(x: int64, nx: int64, y: int64, ny: int64, level: f64): int64 {
+  if (nx < 2 || ny < 2) { _tFail("Welch-t-Test: Gruppe kleiner als 2"c); }
+  _tLevel(level);
+  var vx: f64 = ProbVarianceS(x, nx);
+  var vy: f64 = ProbVarianceS(y, ny);
+  if (vx <= 0.0 && vy <= 0.0) { _tFail("Welch-t-Test: beide Streuungen null"c); }
+  var ax: f64 = vx / (nx as f64);
+  var ay: f64 = vy / (ny as f64);
+  var se: f64 = SqrtF64(ax + ay);
+  var diff: f64 = ProbMean(x, nx) - ProbMean(y, ny);
+  var df: f64 = (ax + ay) * (ax + ay) / (ax * ax / ((nx - 1) as f64) + ay * ay / ((ny - 1) as f64));
+  var r: int64 = TestResultNew();
+  _setStat(r, diff / se, ProbStudentTPTwoSided(diff / se, df), df, 0.0);
+  var tq: f64 = ProbStudentTQuantile((1.0 + level) / 2.0, df);
+  var sp: f64 = SqrtF64((((nx - 1) as f64) * vx + ((ny - 1) as f64) * vy) / ((nx + ny - 2) as f64));
+  var g: f64 = _hedgesG(diff / sp, nx + ny);
+  _setCi(r, g, diff - tq * se, diff + tq * se);
+  var h: int64 = _hintsOne(x, nx) | _hintsOne(y, ny);
+  var big: int64 = nx;
+  var small: int64 = ny;
+  if (ny > nx) { big := ny; small := nx; }
+  if (big > 2 * small) { h := h | TestHintUnequalGroups(); }
+  poke64(r + 56, h);
+  return r;
+}
+
+// Hedges' Korrekturfaktor J = 1 - 3 / (4 N - 9) angewendet auf Cohen d.
+fn _hedgesG(d: f64, nTotal: int64): f64 {
+  return d * (1.0 - 3.0 / (4.0 * (nTotal as f64) - 9.0));
+}
+
+// z-Test mit bekannter Streuung sigma.
+pub fn TestZTest(data: int64, n: int64, mu0: f64, sigma: f64, level: f64): int64 {
+  if (n < 1) { _tFail("z-Test: n < 1"c); }
+  if (sigma <= 0.0) { _tFail("z-Test: sigma <= 0"c); }
+  _tLevel(level);
+  var mean: f64 = ProbMean(data, n);
+  var se: f64 = sigma / SqrtF64(n as f64);
+  var z: f64 = (mean - mu0) / se;
+  var zq: f64 = ProbNormalQuantile((1.0 + level) / 2.0, 0.0, 1.0);
+  var r: int64 = TestResultNew();
+  _setStat(r, z, 2.0 * (1.0 - ProbNormalCdf(AbsF64(z), 0.0, 1.0)), 0.0, 0.0);
+  _setCi(r, (mean - mu0) / sigma, mean - zq * se, mean + zq * se);
+  return r;
+}
+
+// Konfidenzintervall der Varianz (chi-Quadrat, df = n-1).
+pub fn TestCiVariance(data: int64, n: int64, level: f64): int64 {
+  if (n < 2) { _tFail("Varianz-CI: n < 2"c); }
+  _tLevel(level);
+  var v: f64 = ProbVarianceS(data, n);
+  if (v <= 0.0) { _tFail("Varianz-CI: Streuung null"c); }
+  var df: f64 = (n - 1) as f64;
+  var ss: f64 = df * v;
+  var lo: f64 = ss / ProbChiSqQuantile(1.0 - (1.0 - level) / 2.0, df);
+  var hi: f64 = ss / ProbChiSqQuantile((1.0 - level) / 2.0, df);
+  var r: int64 = TestResultNew();
+  _setStat(r, v, 0.0, df, 0.0);
+  _setCi(r, v, lo, hi);
+  return r;
+}
+
+// ── Anteile: Wald, Wilson, Clopper-Pearson, Differenz nach Newcombe ──────────
+
+// Wald-Intervall (Normalapproximation). Versagt bei Anteilen nahe 0 oder 1.
+pub fn TestCiProportionWald(k: int64, n: int64, level: f64): int64 {
+  if (n < 1 || k < 0 || k > n) { _tFail("Anteils-CI: ungueltige Zaehlung"c); }
+  _tLevel(level);
+  var p: f64 = (k as f64) / (n as f64);
+  var z: f64 = ProbNormalQuantile((1.0 + level) / 2.0, 0.0, 1.0);
+  var h: f64 = z * SqrtF64(p * (1.0 - p) / (n as f64));
+  var r: int64 = TestResultNew();
+  _setStat(r, p, 0.0, 0.0, 0.0);
+  _setCi(r, p, p - h, p + h);
+  return r;
+}
+
+// Wilson-Score-Intervall: Mitte und Halbbreite mit z^2-Korrektur.
+pub fn TestCiProportionWilson(k: int64, n: int64, level: f64): int64 {
+  if (n < 1 || k < 0 || k > n) { _tFail("Anteils-CI: ungueltige Zaehlung"c); }
+  _tLevel(level);
+  var nf: f64 = n as f64;
+  var p: f64 = (k as f64) / nf;
+  var z: f64 = ProbNormalQuantile((1.0 + level) / 2.0, 0.0, 1.0);
+  var z2: f64 = z * z;
+  var centre: f64 = (p + z2 / (2.0 * nf)) / (1.0 + z2 / nf);
+  var half: f64 = z * SqrtF64(p * (1.0 - p) / nf + z2 / (4.0 * nf * nf)) / (1.0 + z2 / nf);
+  var r: int64 = TestResultNew();
+  _setStat(r, p, 0.0, 0.0, 0.0);
+  _setCi(r, p, centre - half, centre + half);
+  return r;
+}
+
+// Clopper-Pearson (exakt): Quantile der Beta-Verteilung. Bei k = 0 bzw. k = n
+// ist die jeweilige Grenze 0 bzw. 1.
+pub fn TestCiProportionExact(k: int64, n: int64, level: f64): int64 {
+  if (n < 1 || k < 0 || k > n) { _tFail("Anteils-CI: ungueltige Zaehlung"c); }
+  _tLevel(level);
+  var alpha: f64 = (1.0 - level) / 2.0;
+  var lo: f64 = 0.0;
+  var hi: f64 = 1.0;
+  if (k > 0) { lo := BayesBetaQuantile(k as f64, (n - k + 1) as f64, alpha); }
+  if (k < n) { hi := BayesBetaQuantile((k + 1) as f64, (n - k) as f64, 1.0 - alpha); }
+  var r: int64 = TestResultNew();
+  _setStat(r, (k as f64) / (n as f64), 0.0, 0.0, 0.0);
+  _setCi(r, (k as f64) / (n as f64), lo, hi);
+  return r;
+}
+
+// Differenz zweier Anteile nach Newcombe (Wilson-Grenzen kombiniert). Hier nur
+// der Schaetzer, der Wert ist p1 - p2.
+pub fn TestCiDiffProportions(k1: int64, n1: int64, k2: int64, n2: int64, level: f64): int64 {
+  var a: int64 = TestCiProportionWilson(k1, n1, level);
+  var b: int64 = TestCiProportionWilson(k2, n2, level);
+  var p1: f64 = TestResultStat(a);
+  var p2: f64 = TestResultStat(b);
+  var l1: f64 = TestResultCiLo(a);
+  var u1: f64 = TestResultCiHi(a);
+  var l2: f64 = TestResultCiLo(b);
+  var u2: f64 = TestResultCiHi(b);
+  var d: f64 = p1 - p2;
+  var lo: f64 = d - SqrtF64((p1 - l1) * (p1 - l1) + (u2 - p2) * (u2 - p2));
+  var hi: f64 = d + SqrtF64((u1 - p1) * (u1 - p1) + (p2 - l2) * (p2 - l2));
+  var r: int64 = TestResultNew();
+  _setStat(r, d, 0.0, 0.0, 0.0);
+  _setCi(r, d, lo, hi);
+  TestResultFree(a);
+  TestResultFree(b);
+  return r;
+}
+
+// ── Effektstaerken mit Konfidenzintervall ────────────────────────────────────
+
+// Cohen d fuer zwei unabhaengige Gruppen mit gepoolter Streuung; Konfidenzintervall
+// nach der Standardformel mit SE = sqrt((n1+n2)/(n1 n2) + d^2 / (2(n1+n2))).
+pub fn TestCohensD(x: int64, nx: int64, y: int64, ny: int64, level: f64): int64 {
+  if (nx < 2 || ny < 2) { _tFail("Cohen d: Gruppe kleiner als 2"c); }
+  _tLevel(level);
+  var vx: f64 = ProbVarianceS(x, nx);
+  var vy: f64 = ProbVarianceS(y, ny);
+  var sp: f64 = SqrtF64((((nx - 1) as f64) * vx + ((ny - 1) as f64) * vy) / ((nx + ny - 2) as f64));
+  if (sp <= 0.0) { _tFail("Cohen d: gepoolte Streuung null"c); }
+  var d: f64 = (ProbMean(x, nx) - ProbMean(y, ny)) / sp;
+  var n1: f64 = nx as f64;
+  var n2: f64 = ny as f64;
+  var se: f64 = SqrtF64((n1 + n2) / (n1 * n2) + d * d / (2.0 * (n1 + n2)));
+  var z: f64 = ProbNormalQuantile((1.0 + level) / 2.0, 0.0, 1.0);
+  var r: int64 = TestResultNew();
+  _setStat(r, d, 0.0, 0.0, 0.0);
+  _setCi(r, d, d - z * se, d + z * se);
+  return r;
+}
+
+// Hedges g = J * d mit J = 1 - 3/(4N-9); CI wird mit J skaliert.
+pub fn TestHedgesG(x: int64, nx: int64, y: int64, ny: int64, level: f64): int64 {
+  var c: int64 = TestCohensD(x, nx, y, ny, level);
+  var j: f64 = 1.0 - 3.0 / (4.0 * ((nx + ny) as f64) - 9.0);
+  var r: int64 = TestResultNew();
+  _setStat(r, TestResultStat(c) * j, 0.0, 0.0, 0.0);
+  _setCi(r, TestResultStat(c) * j, TestResultCiLo(c) * j, TestResultCiHi(c) * j);
+  TestResultFree(c);
+  return r;
+}
+
+// Odds Ratio aus 2x2-Tafel (a b / c d) mit Woolf-Intervall (log-Skala).
+// Nullfelder werden mit 0.5 korrigiert (Haldane); das wird gemeldet.
+pub fn TestOddsRatio(a: int64, b: int64, c: int64, d: int64, level: f64): int64 {
+  if (a < 0 || b < 0 || c < 0 || d < 0) { _tFail("Odds Ratio: negative Zaehlung"c); }
+  _tLevel(level);
+  var fa: f64 = a as f64;
+  var fb: f64 = b as f64;
+  var fc: f64 = c as f64;
+  var fd: f64 = d as f64;
+  var h: int64 = 0;
+  if (a == 0 || b == 0 || c == 0 || d == 0) {
+    fa := fa + 0.5; fb := fb + 0.5; fc := fc + 0.5; fd := fd + 0.5;
+    h := 16;
+  }
+  var orat: f64 = (fa * fd) / (fb * fc);
+  var se: f64 = SqrtF64(1.0 / fa + 1.0 / fb + 1.0 / fc + 1.0 / fd);
+  var z: f64 = ProbNormalQuantile((1.0 + level) / 2.0, 0.0, 1.0);
+  var lg: f64 = MxLog(orat);
+  var r: int64 = TestResultNew();
+  _setStat(r, orat, 0.0, 0.0, 0.0);
+  _setCi(r, orat, MxExp(lg - z * se), MxExp(lg + z * se));
+  poke64(r + 56, h);
+  return r;
+}
+
+// Risikoverhaeltnis (a/(a+b)) / (c/(c+d)) mit Intervall auf log-Skala.
+pub fn TestRiskRatio(a: int64, b: int64, c: int64, d: int64, level: f64): int64 {
+  if (a < 0 || b < 0 || c < 0 || d < 0) { _tFail("Risikoverhaeltnis: negative Zaehlung"c); }
+  if (a + b == 0 || c + d == 0) { _tFail("Risikoverhaeltnis: leere Gruppe"c); }
+  if (a + c == 0) { _tFail("Risikoverhaeltnis: keine Ereignisse"c); }
+  _tLevel(level);
+  var r1: f64 = (a as f64) / ((a + b) as f64);
+  var r2: f64 = (c as f64) / ((c + d) as f64);
+  var rr: f64 = r1 / r2;
+  var se: f64 = SqrtF64(1.0 / (a as f64) - 1.0 / ((a + b) as f64) + 1.0 / (c as f64) - 1.0 / ((c + d) as f64));
+  var z: f64 = ProbNormalQuantile((1.0 + level) / 2.0, 0.0, 1.0);
+  var lg: f64 = MxLog(rr);
+  var res: int64 = TestResultNew();
+  _setStat(res, rr, 0.0, 0.0, 0.0);
+  _setCi(res, rr, MxExp(lg - z * se), MxExp(lg + z * se));
+  return res;
+}
+
+// ── Multiples Testen ─────────────────────────────────────────────────────────
+
+// Sortiert die Indizes von p (m Werte) aufsteigend nach p (Einfuegesortierung).
+fn _sortIdx(p: int64, m: int64, idx: int64): void {
+  var i: int64 := 0;
+  while (i < m) { poke64(idx + i * 8, i); i := i + 1; }
+  i := 1;
+  while (i < m) {
+    var cur: int64 = peek64(idx + i * 8);
+    var j: int64 := i - 1;
+    while (j >= 0 && peekf64(p + peek64(idx + j * 8) * 8) > peekf64(p + cur * 8)) {
+      poke64(idx + (j + 1) * 8, peek64(idx + j * 8));
+      j := j - 1;
+    }
+    poke64(idx + (j + 1) * 8, cur);
+    i := i + 1;
+  }
+}
+
+fn _minF(a: f64, b: f64): f64 {
+  if (a < b) { return a; }
+  return b;
+}
+
+fn _maxF(a: f64, b: f64): f64 {
+  if (a > b) { return a; }
+  return b;
+}
+
+fn _checkP(p: int64, m: int64): void {
+  if (m < 1) { _tFail("multiples Testen: m < 1"c); }
+  var i: int64 := 0;
+  while (i < m) {
+    var v: f64 = peekf64(p + i * 8);
+    if (v < 0.0 || v > 1.0) { _tFail("multiples Testen: p-Wert ausserhalb [0,1]"c); }
+    i := i + 1;
+  }
+}
+
+// Bonferroni: min(1, m * p_i) nach out.
+pub fn TestBonferroni(p: int64, m: int64, out: int64): void {
+  _checkP(p, m);
+  var i: int64 := 0;
+  while (i < m) {
+    pokef64(out + i * 8, _minF(1.0, (m as f64) * peekf64(p + i * 8)));
+    i := i + 1;
+  }
+}
+
+// Holm (schrittweise, Abwaertsrichtung ueber aufsteigend sortierte p-Werte):
+// adj_(k) = max_{j<=k} min(1, (m-j+1) p_(j)).
+pub fn TestHolm(p: int64, m: int64, out: int64): void {
+  _checkP(p, m);
+  var idx: int64 = alloc(m * 8);
+  if (idx == 0) { _tFail("alloc fuer Holm fehlgeschlagen"c); }
+  _sortIdx(p, m, idx);
+  var run: f64 = 0.0;
+  var k: int64 := 0;
+  while (k < m) {
+    var o: int64 = peek64(idx + k * 8);
+    var v: f64 = _minF(1.0, ((m - k) as f64) * peekf64(p + o * 8));
+    run := _maxF(run, v);
+    pokef64(out + o * 8, run);
+    k := k + 1;
+  }
+  free(idx, m * 8);
+}
+
+// Benjamini-Hochberg: adj_(k) = min_{j>=k} min(1, m/j * p_(j)) mit j 1-basiert.
+pub fn TestBenjaminiHochberg(p: int64, m: int64, out: int64): void {
+  _checkP(p, m);
+  var idx: int64 = alloc(m * 8);
+  if (idx == 0) { _tFail("alloc fuer BH fehlgeschlagen"c); }
+  _sortIdx(p, m, idx);
+  var run: f64 = 1.0;
+  var k: int64 := m - 1;
+  while (k >= 0) {
+    var o: int64 = peek64(idx + k * 8);
+    var v: f64 = _minF(1.0, (m as f64) / ((k + 1) as f64) * peekf64(p + o * 8));
+    run := _minF(run, v);
+    pokef64(out + o * 8, run);
+    k := k - 1;
+  }
+  free(idx, m * 8);
+}
