@@ -457,6 +457,12 @@ con CG_TMR_STRIDE:         int64 := 4096;
 // shortcut: Durchlaufzaehl statt Zeit, 1024 ohne Herleitung aus einer SEU-Rate; Upgrade:
 // Zeitgeber an sicheren Punkten, Intervall aus der Systemannahme.
 con CG_TMR_SWEEP_PERIOD:   int64 := 1024;
+// #2943 Teil 2: Zeilenarena je --mcdc-laufzeit (Kopf 8 Byte "LMCDC001", dann Bloecke aus
+// CG_MCDC_HDR Byte Kopf + Bitmap; Bitmap = 2^(2n+1) Bit, mindestens 8 Byte). Fester Umfang:
+// die Datei hat CG_MCDC_ARENA Byte + 4 Byte CRC-32, unabhaengig von der Zahl der Entscheidungen.
+con CG_MCDC_ARENA:         int64 := 65536;
+con CG_MCDC_HDR:           int64 := 64;
+con CG_MCDC_NAME:          int64 := 47;
 
 // Constant table entry (24 bytes: namePtr + nameLen + value)
 con CG_CON_SZ:          int64 := 24;
@@ -1530,6 +1536,20 @@ pub type Codegen = class {
   tmrSweepCnt:   int64;   // #2923: Datenoffset des Durchlaufzaehlers
   tmrSweepCntOn: int64;   // #2923: 1, sobald der Zaehler angelegt ist
   tmrUpgNest:    int64;   // #2909: 1 = tmr_upgrade-Rumpf enthaelt eine Verschachtelung/einen Abschluss
+  // #2943 Teil 2: Paarabdeckung. Zeilenarena (fester Block im Datensegment, Dump beim Programmende).
+  mcdcArenaOn:   int64;   // 1, sobald die Arena angelegt ist
+  mcdcArena:     int64;   // Datenoffset der Arena (CG_MCDC_ARENA Byte)
+  mcdcArenaUsed: int64;   // belegte Bytes der Arena (Kopf 8, dann Entscheidungsbloecke)
+  mcdcCrcCell:   int64;   // Datenoffset der 4 Byte CRC-32 am Dateiende
+  mcdcPathOff:   int64;   // Datenoffset des Dateinamens <-o>.mcdc (NUL-terminiert)
+  mcdcOutPath:   int64;   // -o-Pfad, von lyxc gesetzt (0 = unbekannt)
+  mcdcDumpAt:    int64;   // Codeoffset des Dump-Unterprogramms (-1 = keines)
+  mcdcCallPos:   int64;   // Stelle des call auf das Dump-Unterprogramm in _start
+  mcdcBlkOf:     int64;   // Tabelle Entscheidungs-Nr -> Datenoffset des Bitmaps (0 = noch keiner)
+  mcdcScr:       int64;   // rbp-Offset der Zeilen-Akkumulatoren der laufenden Entscheidung
+  mcdcNv:        int64;   // Bedingungszahl der laufenden Entscheidung
+  mcdcLeafNext:  int64;   // naechstes Bedingungsblatt (Reihenfolge = Auswertungsreihenfolge)
+  mcdcFnNi:      int64;   // Knoten der gerade erzeugten Funktion (fuer den Namen im Block)
   mcdcOn:        int64;   // #2943: 1 = --mcdc-laufzeit (Entscheidungszaehler je if)
   mcdcBlock:     int64;   // #2943: Datenoffset des Zaehlerblocks
   mcdcInited:    int64;   // #2943: 1, sobald der Block angelegt ist
@@ -3147,6 +3167,35 @@ pub type Codegen = class {
   // Mehrheitsentscheid verloren. Das wird gezaehlt und gemeldet — unter
   // --verify-tmr als Fehler, sonst als Warnung. Stillschweigend durchlassen
   // waere das Gegenteil dessen, was das Attribut zusagt.
+  // #2909 Abnahme 3 (nur --verify-tmr): ein @redundant-Name, der OHNE Mehrheitsentscheid
+  // weitergegeben wird -- `return k` oder als Argument eines Aufrufs --, ist ein Fehler.
+  // Die Weitergabe liest eine Kopie ungeprueft. Ausgenommen sind die TMR-Schnittstellen
+  // is_tmr und tmr_upgrade (dort ist die Variable als Ganzes gemeint). Normale Builds
+  // rufen das nicht auf: ohne --verify-tmr ist es ein Leerlauf.
+  fn cg_tmrPassCheck(ni: int64, wo: int64, fname: pchar, fnlen: int64) {
+    if (self.cg_nkind(ni) != CGN_IDENT) { return; }
+    var name: pchar := self.cg_nsval(ni);
+    var nlen: int64 := self.cg_nslen(ni);
+    var ridx: int64 := self.cg_findLocalIdx(name, nlen);
+    var red: int64 := 0;
+    if (ridx >= 0) { red := self.cg_isLocalRedundant(ridx); }
+    else { red := self.cg_isGlobalRedundant(self.cg_findGlobalIdx(name, nlen)); }
+    if (red == 0) { return; }
+    EPrintStr("error: --verify-tmr: @redundant-Variable "c);
+    sys_write(2, name as int64, nlen);
+    if (wo == 0) {
+      EPrintStr(" wird ungeschuetzt zurueckgegeben"c);
+    } else {
+      EPrintStr(" wird ungeschuetzt an "c);
+      sys_write(2, fname as int64, fnlen);
+      EPrintStr(" uebergeben"c);
+    }
+    EPrintStr(" (Zeile "c);
+    self.cg_eprintInt(self.cg_lineOf(ni));
+    EPrintStrLn(")"c);
+    exit(1);
+  }
+
   fn cg_tmrBypassAt(name: pchar, nlen: int64) {
     self.tmrBypass += 1;
     if (self.verifyTmr != 0) { EPrintStr("error: "c); } else { EPrintStr("warning: "c); }
@@ -20433,6 +20482,23 @@ pub type Codegen = class {
     var p32: int64 := self.p32Wunsch;
     self.p32Wunsch := 0;
 
+    // #2909 Abnahme 3: Weitergabe eines @redundant-Namens an einen Aufruf (nur --verify-tmr).
+    // Vor der Inline-Ersetzung (#2208) und der Builtin-Kette, sonst entgeht der Aufruf.
+    if (self.verifyTmr != 0) {
+      var tmrApi: int64 := 0;
+      if (self.cg_seq(fname, fnlen, "is_tmr", 6)) { tmrApi := 1; }
+      if (self.cg_seq(fname, fnlen, "tmr_upgrade", 11)) { tmrApi := 1; }
+      if (tmrApi == 0) {
+        var pa: int64 := self.cg_nc0(ni);
+        if (isMethod == 1) { pa := self.cg_nc1(ni); }
+        while (pa >= 0) {
+          self.cg_tmrPassCheck(pa, 1, fname, fnlen);
+          pa := self.cg_nnext(pa);
+        }
+      }
+    }
+
+
     // #2044: Meint der Aufruf eine innere Funktion, gilt ihre Marke — und ihre
     // Deklaration fuer die Vorgabewerte. Der Vorpass hat das mit der
     // Gueltigkeit von sema entschieden; ab hier ist der Name eindeutig, und
@@ -23748,6 +23814,11 @@ pub type Codegen = class {
       // Bei reinen Lyx-Programmen faellt das nie auf — sobald aber eine
       // FFI-Bibliothek einen Threadpool startet (Mesa/libGL tut das immer),
       // haengt das Programm nach main unbegrenzt an wartenden Fremdthreads.
+      if (self.mcdcOn != 0 && self.mcdcDumpAt > 0) {          // #2943 Teil 2 (Dump liegt nach _start, Offset > 0)
+        self.cg_e8(0x57);                                      // push rdi (Statuscode)
+        self.cg_e8(0xE8); self.cg_e32(self.mcdcDumpAt - (self.codeLen + 4));
+        self.cg_e8(0x5F);                                      // pop rdi
+      }
       self.cg_movRaxImm(231);
       self.cg_e8(0x0F); self.cg_e8(0x05);
       self.cg_zeroRax();
@@ -26935,6 +27006,7 @@ pub type Codegen = class {
 
     } else if (k == CGN_RETURN) {
       var expr: int64 := self.cg_nc0(ni);
+      if (self.verifyTmr != 0 && expr >= 0) { self.cg_tmrPassCheck(expr, 0, ""c, 0); }   // #2909 Abnahme 3
       // #1595: Struct-Rueckgabe — der Wert wird in den Platz des Aufrufers
       // kopiert, dessen Adresse im Prolog gerettet wurde. Zurueck kommt diese
       // Adresse; damit sieht die Aufrufstelle dasselbe wie vorher, nur ohne
@@ -27862,6 +27934,264 @@ pub type Codegen = class {
     return patchPos;
   }
 
+  // ------------------------------------------------------------------
+  // #2943 Teil 2: Paarabdeckung (--mcdc-laufzeit, nur x86-64).
+  //
+  // Je if-Entscheidung ein Block in der Arena: Kopf (Nummer, Zeile, Bedingungszahl,
+  // Blocklaenge, Funktionsname) und eine Bitmap je Zeile. Eine Zeile ist der Zustand
+  // der n Bedingungsblaetter (je Blatt: ausgewertet? wahr?) plus Ergebnis. Sie wird als
+  // Bitnummer R + (Ergebnis << 2n) | (Wahr-Bits << n) | (Ausgewertet-Bits) gesetzt; jede
+  // Auswertung setzt eine Zeile (bts). Feste Groesse, daher kein Ueberlauf: die Menge
+  // der Zeilen ist durch n begrenzt, und mehr als 8 Blaetter sind ein Fehler zur
+  // Uebersetzungszeit. Die Blatt-Werte sammelt ein Akkumulator im Rahmen (mcdcScr),
+  // damit Rekursion und Schleifenabwicklung sauber bleiben.
+  // ------------------------------------------------------------------
+
+  // Anzahl der Bedingungsblaetter eines Ausdrucks (&& und || zerlegen, alles andere ist ein Blatt).
+  fn cg_mcdcLeaves(n: int64): int64 {
+    if (self.cg_nkind(n) == CGN_BINOP && (self.cg_nival(n) == CGT_AND || self.cg_nival(n) == CGT_OR)) {
+      return self.cg_mcdcLeaves(self.cg_nc0(n)) + self.cg_mcdcLeaves(self.cg_nc1(n));
+    }
+    return 1;
+  }
+
+  // Zeile der Entscheidung: der Bedingungsausdruck selbst traegt oft keinen Quellversatz
+  // (cg_lineOf liefert dann 1); der erste Unterknoten mit Versatz ist dieselbe Stelle.
+  fn cg_mcdcLine(n: int64): int64 {
+    var x: int64 := n;
+    while (x >= 0 && self.cg_nsoff(x) <= 0 && self.cg_nc0(x) >= 0) { x := self.cg_nc0(x); }
+    return self.cg_lineOf(x);
+  }
+
+  // Arena anlegen (einmal): Kopf "LMCDC001", Nullen, dahinter die 4 Byte CRC-Zelle.
+  fn cg_mcdcArenaInit() {
+    if (self.mcdcArenaOn != 0) { return; }
+    self.mcdcArenaOn := 1;
+    self.mcdcArena := self.dataLen;
+    var ai: int64 := 0;
+    while (ai < CG_MCDC_ARENA) { self.cg_edata(0); ai += 1; }
+    var mg: pchar := "LMCDC001"c;
+    var mi: int64 := 0;
+    while (mi < 8) { poke8(self.data + self.mcdcArena + mi, peek8(mg + mi)); mi += 1; }
+    self.mcdcArenaUsed := 8;
+    self.mcdcCrcCell := self.dataLen;
+    self.cg_edata(0); self.cg_edata(0); self.cg_edata(0); self.cg_edata(0);
+  }
+
+  // Dateiname <-o>.mcdc als NUL-terminierte Zeichenkette in den Daten (ohne -o: lyx.mcdc).
+  fn cg_mcdcPathInit() {
+    self.mcdcPathOff := self.dataLen;
+    var base: pchar := "lyx"c;
+    if (self.mcdcOutPath != 0) { base := self.mcdcOutPath as pchar; }
+    var pi: int64 := 0;
+    while (peek8(base + pi) != 0) { self.cg_edata(peek8(base + pi)); pi += 1; }
+    var sfx: pchar := ".mcdc"c;
+    var si: int64 := 0;
+    while (peek8(sfx + si) != 0) { self.cg_edata(peek8(sfx + si)); si += 1; }
+    self.cg_edata(0);
+  }
+
+  // Block der Entscheidung mcId anlegen (oder den vorhandenen liefern). Gibt den
+  // Datenoffset der Bitmap zurueck. Der Kopf wird in die Arena geschrieben, nicht als
+  // Laufzeitcode: Nummer, Zeile, Bedingungszahl, Blocklaenge, Funktionsname.
+  fn cg_mcdcBitmapOf(mcId: int64, n: int64, ziel: int64): int64 {
+    self.cg_mcdcArenaInit();
+    if (self.mcdcBlkOf == 0) { self.mcdcBlkOf := alloc(8192 * 8); }
+    var have: int64 := peek64(self.mcdcBlkOf + mcId * 8);
+    if (have != 0) { return have; }
+    var bits: int64 := 1 << (2 * n + 1);
+    var nbytes: int64 := bits / 8;
+    if (nbytes < 8) { nbytes := 8; }
+    var blen: int64 := CG_MCDC_HDR + nbytes;
+    if (self.mcdcArenaUsed + blen + 8 > CG_MCDC_ARENA) {
+      EPrintStrLn("error: --mcdc-laufzeit: Zeilenarena voll (65536 Byte) -- weniger if-Entscheidungen mit mehr Bedingungen"c);
+      exit(1);
+    }
+    var bo: int64 := self.mcdcArena + self.mcdcArenaUsed;
+    poke32(self.data + bo, mcId);
+    poke32(self.data + bo + 4, ziel);
+    poke32(self.data + bo + 8, n);
+    poke32(self.data + bo + 12, blen);
+    var fnp: pchar := self.cg_nsval(self.mcdcFnNi);
+    var fnl: int64 := self.cg_nslen(self.mcdcFnNi);
+    if (fnl > CG_MCDC_NAME) { fnl := CG_MCDC_NAME; }
+    var fi: int64 := 0;
+    while (fi < fnl) { poke8(self.data + bo + 16 + fi, peek8(fnp + fi)); fi += 1; }
+    self.mcdcArenaUsed := self.mcdcArenaUsed + blen;
+    poke64(self.mcdcBlkOf + mcId * 8, bo + CG_MCDC_HDR);
+    return bo + CG_MCDC_HDR;
+  }
+
+  // Bedingungsblatt i: Wert liegt in rax (von cg_genExpr). Setzt im Akkumulator die
+  // Bits "ausgewertet" (1 << i) und, wenn wahr, "wahr" (1 << (n + i)). rax bleibt.
+  fn cg_emitMcdcLeaf(i: int64) {
+    var e: int64 := 1 << i;
+    var v: int64 := 1 << (self.mcdcNv + i);
+    self.cg_e8(0x4C); self.cg_e8(0x8B); self.cg_e8(0x9D); self.cg_e32(self.mcdcScr);   // mov r11,[rbp+scr]
+    self.cg_e8(0x49); self.cg_e8(0x81); self.cg_e8(0xCB); self.cg_e32(e);             // or r11, E
+    self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);                             // test rax,rax
+    self.cg_e8(0x74); self.cg_e8(0x07);                                               // jz +7
+    self.cg_e8(0x49); self.cg_e8(0x81); self.cg_e8(0xCB); self.cg_e32(v);             // or r11, V
+    self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0x9D); self.cg_e32(self.mcdcScr);   // mov [rbp+scr],r11
+  }
+
+  // Auswertung eines Bedingungsausdrucks mit Kurzschluss, wie cg_genExpr fuer && und ||,
+  // aber jedes Blatt wird im Akkumulator vermerkt. Ergebnis (0/1) in rax.
+  fn cg_mcdcVal(n: int64) {
+    if (self.cg_nkind(n) == CGN_BINOP && (self.cg_nival(n) == CGT_AND || self.cg_nival(n) == CGT_OR)) {
+      var istAnd: int64 := 0;
+      if (self.cg_nival(n) == CGT_AND) { istAnd := 1; }
+      self.cg_mcdcVal(self.cg_nc0(n));
+      self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);                       // test rax,rax
+      var jop: int64 := 0x85; if (istAnd != 0) { jop := 0x84; }
+      self.cg_e8(0x0F); self.cg_e8(jop);                                          // jz (und) / jnz (oder) -> kurzgeschlossen
+      var jK: int64 := self.codeLen; self.cg_e32(0);
+      self.cg_mcdcVal(self.cg_nc1(n));
+      self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);                       // test rax,rax
+      self.cg_e8(0x0F); self.cg_e8(jop);
+      var jK2: int64 := self.codeLen; self.cg_e32(0);
+      // nicht kurzgeschlossen: und -> wahr, oder -> falsch
+      if (istAnd != 0) { self.cg_movRaxImm(1); } else { self.cg_zeroRax(); }
+      self.cg_e8(0xE9);
+      var jEnd: int64 := self.codeLen; self.cg_e32(0);
+      // kurzgeschlossen: und -> falsch, oder -> wahr
+      poke32(self.code + jK, self.codeLen - jK - 4);
+      poke32(self.code + jK2, self.codeLen - jK2 - 4);
+      if (istAnd != 0) { self.cg_zeroRax(); } else { self.cg_movRaxImm(1); }
+      poke32(self.code + jEnd, self.codeLen - jEnd - 4);
+      return;
+    }
+    self.cg_genExpr(n);
+    self.cg_emitMcdcLeaf(self.mcdcLeafNext);
+    self.mcdcLeafNext := self.mcdcLeafNext + 1;
+  }
+
+  // Zeile sichern: Akkumulator + R (Ergebnis 1 -> Bit 2n) in die Bitmap bei blk setzen.
+  fn cg_emitMcdcRec(blk: int64, ergebnis: int64) {
+    self.cg_e8(0x4C); self.cg_e8(0x8B); self.cg_e8(0x9D); self.cg_e32(self.mcdcScr);   // mov r11,[rbp+scr]
+    if (ergebnis != 0) {
+      self.cg_e8(0x49); self.cg_e8(0x81); self.cg_e8(0xCB); self.cg_e32(1 << (2 * self.mcdcNv));   // or r11, R
+    }
+    self.cg_e8(0x4C); self.cg_e8(0x0F); self.cg_e8(0xAB); self.cg_e8(0x1D);            // bts [rip+bitmap], r11
+    var pb: int64 := self.codeLen; self.cg_e32(0);
+    self.cg_addPatch(pb, blk, 0, CG_PATCH_STR);
+  }
+
+  // if mit Paarabdeckung: Zaehler wie cg_genIf, dazu Akkumulator je Blatt und je Ausgang
+  // eine Zeile in die Bitmap. Gleiche Auswertungsreihenfolge und gleiche Ausgaenge wie der
+  // Normalweg -- nur die Blatt-Werte werden zusaetzlich gesammelt.
+  fn cg_genIfMcdc(ni: int64) {
+    var condNi: int64 := self.cg_nc0(ni);
+    var nL: int64 := self.cg_mcdcLeaves(condNi);
+    if (nL > 8) {
+      EPrintStrLn("error: --mcdc-laufzeit: if-Entscheidung mit mehr als 8 Bedingungen -- Zeilenblock nicht umgesetzt"c);
+      exit(1);
+    }
+    var mcId: int64 := self.cg_mcdcId(ni);
+    self.cg_emitMcdcInc(mcId * 16);
+    var blk: int64 := self.cg_mcdcBitmapOf(mcId, nL, self.cg_mcdcLine(condNi));
+    var scr: int64 := self.cg_addLocal("__lyx_mcdc"c, 10);
+    self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0x85); self.cg_e32(scr); self.cg_e32(0);   // mov qword [rbp+scr],0
+    self.mcdcScr := scr;
+    self.mcdcNv := nL;
+    self.mcdcLeafNext := 0;
+    self.cg_mcdcVal(condNi);
+    self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);                       // test rax,rax
+    self.cg_e8(0x0F); self.cg_e8(0x84);                                         // jz else
+    var jElse: int64 := self.codeLen; self.cg_e32(0);
+    self.cg_emitMcdcRec(blk, 1);
+    self.cg_emitMcdcInc(mcId * 16 + 8);
+    self.cg_genBlock(self.cg_nc1(ni));
+    self.cg_e8(0xE9);                                                           // jmp end
+    var jEnd: int64 := self.codeLen; self.cg_e32(0);
+    poke32(self.code + jElse, self.codeLen - jElse - 4);
+    self.mcdcScr := scr; self.mcdcNv := nL;   // Rumpf kann verschachtelte if setzen
+    self.cg_emitMcdcRec(blk, 0);
+    var elseNode: int64 := self.cg_nc2(ni);
+    if (elseNode >= 0) {
+      if (self.cg_nkind(elseNode) == CGN_BLOCK) { self.cg_genBlock(elseNode); } else { self.cg_genStmt(elseNode); }
+    }
+    poke32(self.code + jEnd, self.codeLen - jEnd - 4);
+  }
+
+  // LEA rsi, [rip+Datenoffset]
+  fn cg_leaRsiData(doff: int64) {
+    self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x35);
+    var pl: int64 := self.codeLen; self.cg_e32(0);
+    self.cg_addPatch(pl, doff, 0, CG_PATCH_STR);
+  }
+
+  // Dump-Unterprogramm (nur --mcdc-laufzeit): openat(<-o>.mcdc, O_WRONLY|O_CREAT|O_TRUNC),
+  // CRC-32 (IEEE, wie cg_crc32) ueber die ganze Arena, write Arena, write CRC, close.
+  // Schlaegt openat fehl, beendet es den Prozess mit 3 (laut, kein stiller Verlust).
+  // Erhaelt r12 (Sicherung) und rdi/rax nicht -- die Aufrufer sichern sie selbst.
+  fn cg_mcdcEmitDump() {
+    self.mcdcDumpAt := self.codeLen;
+    self.cg_e8(0x41); self.cg_e8(0x54);                                         // push r12
+    self.cg_e8(0xB8); self.cg_e32(257);                                         // mov eax, 257 (openat)
+    self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC7); self.cg_e32(0 - 100); // mov rdi, AT_FDCWD
+    self.cg_leaRsiData(self.mcdcPathOff);
+    self.cg_e8(0xBA); self.cg_e32(0x241);                                       // mov edx, O_WRONLY|O_CREAT|O_TRUNC
+    self.cg_e8(0x41); self.cg_e8(0xBA); self.cg_e32(0x1A4);                     // mov r10d, 0644
+    self.cg_e8(0x0F); self.cg_e8(0x05);                                         // syscall
+    self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xC4);                       // mov r12, rax
+    self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);                       // test rax,rax
+    self.cg_e8(0x79); self.cg_e8(0x0C);                                         // jns +12 (ok)
+    self.cg_e8(0xBF); self.cg_e32(3);                                           // mov edi, 3
+    self.cg_e8(0xB8); self.cg_e32(231);                                         // mov eax, 231 (exit_group)
+    self.cg_e8(0x0F); self.cg_e8(0x05);                                         // syscall
+    // CRC-32 ueber CG_MCDC_ARENA Byte ab der Arena
+    self.cg_leaRsiData(self.mcdcArena);
+    self.cg_e8(0xB9); self.cg_e32(CG_MCDC_ARENA);                               // mov ecx, N
+    self.cg_e8(0xB8); self.cg_e32(0 - 1);                                       // mov eax, 0xFFFFFFFF
+    var lb: int64 := self.codeLen;                                              // L_byte
+    self.cg_e8(0x0F); self.cg_e8(0xB6); self.cg_e8(0x16);                       // movzx edx, byte [rsi]
+    self.cg_e8(0x31); self.cg_e8(0xD0);                                         // xor eax, edx
+    self.cg_e8(0xBA); self.cg_e32(8);                                           // mov edx, 8
+    var lbit: int64 := self.codeLen;                                            // L_bit
+    self.cg_e8(0x41); self.cg_e8(0x89); self.cg_e8(0xC0);                       // mov r8d, eax
+    self.cg_e8(0x41); self.cg_e8(0x83); self.cg_e8(0xE0); self.cg_e8(0x01);     // and r8d, 1
+    self.cg_e8(0x41); self.cg_e8(0xF7); self.cg_e8(0xD8);                       // neg r8d
+    self.cg_e8(0x41); self.cg_e8(0x81); self.cg_e8(0xE0); self.cg_e32(0xEDB88320);  // and r8d, 0xEDB88320
+    self.cg_e8(0xD1); self.cg_e8(0xE8);                                         // shr eax, 1
+    self.cg_e8(0x44); self.cg_e8(0x31); self.cg_e8(0xC0);                       // xor eax, r8d
+    self.cg_e8(0xFF); self.cg_e8(0xCA);                                         // dec edx
+    self.cg_e8(0x75); self.cg_e8((lbit - (self.codeLen + 1)) & 255);            // jnz L_bit
+    self.cg_e8(0x48); self.cg_e8(0xFF); self.cg_e8(0xC6);                       // inc rsi
+    self.cg_e8(0xFF); self.cg_e8(0xC9);                                         // dec ecx
+    self.cg_e8(0x0F); self.cg_e8(0x85); self.cg_e32(lb - (self.codeLen + 4));   // jnz L_byte
+    self.cg_e8(0xF7); self.cg_e8(0xD0);                                         // not eax
+    self.cg_e8(0x89); self.cg_e8(0x05);                                         // mov [rip+CRC], eax
+    var pcrc: int64 := self.codeLen; self.cg_e32(0);
+    self.cg_addPatch(pcrc, self.mcdcCrcCell, 0, CG_PATCH_STR);
+    // write(fd, Arena, N)
+    self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0xE7);                       // mov rdi, r12
+    self.cg_e8(0xB8); self.cg_e32(1);                                           // mov eax, 1
+    self.cg_leaRsiData(self.mcdcArena);
+    self.cg_e8(0xBA); self.cg_e32(CG_MCDC_ARENA);                               // mov edx, N
+    self.cg_e8(0x0F); self.cg_e8(0x05);
+    // write(fd, &CRC, 4)
+    self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0xE7);
+    self.cg_e8(0xB8); self.cg_e32(1);
+    self.cg_leaRsiData(self.mcdcCrcCell);
+    self.cg_e8(0xBA); self.cg_e32(4);
+    self.cg_e8(0x0F); self.cg_e8(0x05);
+    // close(fd)
+    self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0xE7);
+    self.cg_e8(0xB8); self.cg_e32(3);
+    self.cg_e8(0x0F); self.cg_e8(0x05);
+    self.cg_e8(0x41); self.cg_e8(0x5C);                                         // pop r12
+    self.cg_e8(0xC3);                                                           // ret
+    // dumpX (Ausstieg aus _start): rdi = Rueckgabewert von main, bleibt erhalten
+    var dx: int64 := self.codeLen;
+    self.cg_e8(0x57);                                                           // push rdi
+    self.cg_e8(0xE8); self.cg_e32(self.mcdcDumpAt - (self.codeLen + 4));       // call body
+    self.cg_e8(0x5F);                                                           // pop rdi
+    self.cg_e8(0xB8); self.cg_e32(231);                                         // mov eax, 231
+    self.cg_e8(0x0F); self.cg_e8(0x05);                                         // syscall
+    poke32(self.code + self.mcdcCallPos, dx - (self.mcdcCallPos + 4));
+  }
+
   fn cg_genIf(ni: int64) {
     // WP-10g: dead-branch elimination — if condition is a compile-time constant
     var condNi: int64 := self.cg_nc0(ni);
@@ -27880,6 +28210,7 @@ pub type Codegen = class {
       }
       return;
     }
+    if (self.mcdcOn != 0) { self.cg_genIfMcdc(ni); return; }   // #2943 Teil 2
     // #2943: Entscheidungszaehler (--mcdc-laufzeit): Auswertungen vor der Bedingung,
     // wahre Ergebnisse am Anfang des Then-Zweigs. Der Konstanten-Zweig oben zaehlt nicht.
     var mcId: int64 := 0 - 1;
@@ -32499,6 +32830,7 @@ pub type Codegen = class {
   }
 
   fn cg_genFuncDeclEine(ni: int64) {
+    self.mcdcFnNi := ni;   // #2943 Teil 2: Name fuer die Arena-Bloecke
     // Register label for this function
     var fname: pchar := self.cg_nsval(ni);
     var fnlen: int64 := self.cg_nslen(ni);
@@ -33101,14 +33433,21 @@ pub type Codegen = class {
     self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC7);
     // #1487: exit_group (231 = 0xE7), nicht exit (60). Gleiche Befehlslaenge,
     // die festen Handler-Offsets bleiben unberuehrt.
-    // 48 C7 C0 E7 00 00 00   mov rax, 231 (exit_group)
-    self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC0);
-    self.cg_e8(0xE7); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);
-    // 0F 05            syscall
-    self.cg_e8(0x0F); self.cg_e8(0x05);
+    if (self.mcdcOn != 0) {
+      // #2943 Teil 2: gleiche 9 Bytes wie mov rax,231 + syscall. Der Ausstieg laeuft
+      // ueber cg_mcdcEmitDump (Dump, dann exit_group), damit _start 79 Bytes bleibt.
+      self.cg_e8(0xE8); self.mcdcCallPos := self.codeLen; self.cg_e32(0);   // call dumpX (Ziel unten)
+      self.cg_e8(0x90); self.cg_e8(0x90); self.cg_e8(0x90); self.cg_e8(0x90);
+    } else {
+      // 48 C7 C0 E7 00 00 00   mov rax, 231 (exit_group)
+      self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC0);
+      self.cg_e8(0xE7); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);
+      // 0F 05            syscall
+      self.cg_e8(0x0F); self.cg_e8(0x05);
+    }
     // _start is now 79 bytes  ✓  (WP-BI-01: +14 for argc/argv save)
     }
-    if (self.codeLen - sStart) != 79 {
+    if ((self.codeLen - sStart) != 79) {
       EPrintStrLn("interner fehler: _start belegt nicht 79 Bytes (#1389)"c);
       exit(1);
     }
@@ -34811,6 +35150,13 @@ pub type Codegen = class {
 
     // Der Benutzercode beginnt auf 16 ausgerichtet.
     self.cg_fuelleBis(CG_H_USER);
+    // #2943 Teil 2: Dump-Routine hinter dem Helferblock (nur --mcdc-laufzeit). Verschiebt
+    // nur den Benutzercode, nicht die festen Helferoffsets.
+    if (self.mcdcOn != 0 && self.kernelMode == 0) {
+      self.cg_mcdcArenaInit();
+      self.cg_mcdcPathInit();
+      self.cg_mcdcEmitDump();
+    }
   }
 
   // Fuellt mit Ein-Byte-NOPs bis zum Versatz `ziel`. Nur fuer den

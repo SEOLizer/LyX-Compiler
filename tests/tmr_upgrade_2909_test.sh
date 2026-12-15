@@ -50,9 +50,9 @@ fn main(): int64 {
   var x: int64 := 7;
   tmr_upgrade(x);
   PrintLn(is_tmr(x));
-  PrintLn(x);
+  PrintLn(x + 0);   // Ausdruck statt blossem Namen: der blosse Name waere ungeschuetzte Weitergabe (#2909 Abnahme 3)
   x := 9;
-  PrintLn(x);
+  PrintLn(x + 0);   // Ausdruck statt blossem Namen: der blosse Name waere ungeschuetzte Weitergabe (#2909 Abnahme 3)
   PrintLn(x + 1);
   return 0;
 }'
@@ -63,8 +63,8 @@ lauf upgrade-wert-pruefbits "--tmr-pruefbits" "$Q_BASIS" "1 7 9 10"
 gevotet vor-upgrade-ungeschuetzt 'import src.std.io;
 fn main(): int64 {
   var x: int64 := 7;
-  PrintLn(x);
-  PrintLn(x);
+  PrintLn(x + 0);   // Ausdruck statt blossem Namen: der blosse Name waere ungeschuetzte Weitergabe (#2909 Abnahme 3)
+  PrintLn(x + 0);   // Ausdruck statt blossem Namen: der blosse Name waere ungeschuetzte Weitergabe (#2909 Abnahme 3)
   tmr_upgrade(x);
   return 0;
 }' 0
@@ -72,8 +72,8 @@ gevotet nach-upgrade-je-lesen-einer 'import src.std.io;
 fn main(): int64 {
   var x: int64 := 7;
   tmr_upgrade(x);
-  PrintLn(x);
-  PrintLn(x);
+  PrintLn(x + 0);   // Ausdruck statt blossem Namen: der blosse Name waere ungeschuetzte Weitergabe (#2909 Abnahme 3)
+  PrintLn(x + 0);   // Ausdruck statt blossem Namen: der blosse Name waere ungeschuetzte Weitergabe (#2909 Abnahme 3)
   return 0;
 }' 2
 
