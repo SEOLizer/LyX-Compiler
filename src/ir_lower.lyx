@@ -1332,6 +1332,12 @@ pub type IRLower = class {
   // damit DCE sie nicht entfernt (MMIO/Hardware-Register-Reads müssen erhalten bleiben).
   _volSlotList: int64;  // [] Slot-Nummern
   _volSlotN:    int64;  // Anzahl
+  // IR-Voter: @redundant-Locals der laufenden Funktion (Eintrag je 3 Felder:
+  // Slot der Variablen, Slot Kopie B, Slot Kopie C). _redBypass = 1 waehrend
+  // der Voter selbst auf die Slots zugreift -- sonst wuerde er sich umleiten.
+  _redN:        int64;
+  _redList:     int64;
+  _redBypass:   int64;
   // Queue of pending specializations (#2125: Layout siehe PENDING_REC_*)
   pendingGenBuf:   int64;
   pendingGenCount: int64;
@@ -1737,6 +1743,9 @@ pub type IRLower = class {
     self._tregNameL := alloc(self._tregCap * 8);
     self._volSlotList := alloc(256 * 8);
     self._volSlotN := 0;
+    self._redList := alloc(64 * 24);
+    self._redN := 0;
+    self._redBypass := 0;
     self.pendingGenCap   := 16;
     self.pendingGenBuf   := alloc(16 * PENDING_REC_SIZE);
     self.pendingGenCount := 0;
@@ -1877,6 +1886,105 @@ pub type IRLower = class {
   // Helper: add IR instruction directly to IRModule
   // When IRModule is passed as int64 (from "as int64" cast), it's the VTable pointer
   // The actual object fields are accessed via VTable pointer
+  // ------------------------------------------------------------------
+  // IR-Voter: @redundant-Locals auf den IR-Zielen (arm64, riscv). Die drei Kopien
+  // sind drei Slots: A = die Variable selbst, B und C hier angelegt. Alle
+  // Zugriffe laufen durch irAddInstrDirect; dort wird ein Lesen zum Voter und
+  // ein Schreiben zu drei Stores. Der Voter ist derselbe wie auf x86
+  // (cg_emitTmrRead): 3/3 -> Wert; 2:1 -> Mehrheit, Minderheit geheilt;
+  // 1/1/1 -> Abbruch mit Meldung (#2912).
+  // ------------------------------------------------------------------
+  fn _redIdx(slot: int64): int64 {
+    var ri: int64 := 0;
+    while (ri < self._redN) {
+      if (peek64(self._redList + ri * 24) == slot) { return ri; }
+      ri += 1;
+    }
+    return -1;
+  }
+
+  fn _redRegister(slot: int64) {
+    if (self._redN >= 64) {
+      EPrintStrLn("error: zu viele @redundant-Locals in einer Funktion (Obergrenze 64)"c);
+      exit(1);
+    }
+    var sb: int64 := self.allocTemp();
+    var sc: int64 := self.allocTemp();
+    var rec: int64 := self._redList + self._redN * 24;
+    poke64(rec, slot);
+    poke64(rec + 8, sb);
+    poke64(rec + 16, sc);
+    self._redN += 1;
+  }
+
+  fn _redLoad(dest: int64, slot: int64): int64 {
+    var ri: int64 := self._redIdx(slot);
+    var sb: int64 := peek64(self._redList + ri * 24 + 8);
+    var sc: int64 := peek64(self._redList + ri * 24 + 16);
+    self._redBypass := 1;
+    var a: int64 := self.allocTemp();
+    var b: int64 := self.allocTemp();
+    var c: int64 := self.allocTemp();
+    self._markVolatileInstr(self.irAddInstrDirect(IRO_LOAD_LOCAL, a, slot, -1, 0));
+    self._markVolatileInstr(self.irAddInstrDirect(IRO_LOAD_LOCAL, b, sb, -1, 0));
+    self._markVolatileInstr(self.irAddInstrDirect(IRO_LOAD_LOCAL, c, sc, -1, 0));
+    // Das Ergebnis geht ueber einen Slot, nicht ueber ein mehrfach definiertes
+    // Temp: das Backend behandelt eine Temp-Mehrfachzuweisung ueber Labels hinweg
+    // falsch (gemessen auf arm64 und riscv64: Ergebnis blieb A).
+    var res: int64 := self.allocTemp();
+    self._markVolatileInstr(self.irAddInstrDirect(IRO_STORE_LOCAL, res, a, -1, 0));
+    var lNb: int64 := self.genLabel();
+    var lNac: int64 := self.genLabel();
+    var lPan: int64 := self.genLabel();
+    var lEnd: int64 := self.genLabel();
+    // A == B: weicht C ab, ist C die Minderheit
+    var cab: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_CMP_EQ, cab, a, b, 0);
+    self.irEmitBrFalse(cab, lNb);
+    var cac: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_CMP_EQ, cac, a, c, 0);
+    self.irAddInstrDirect(IRO_BR_TRUE, -1, cac, -1, lEnd);
+    self._markVolatileInstr(self.irAddInstrDirect(IRO_STORE_LOCAL, sc, a, -1, 0));
+    self.irEmitJmp(lEnd);
+    // A != B: liegt C bei A, ist B die Minderheit
+    self.irEmitLabel(lNb);
+    var cac2: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_CMP_EQ, cac2, a, c, 0);
+    self.irEmitBrFalse(cac2, lNac);
+    self._markVolatileInstr(self.irAddInstrDirect(IRO_STORE_LOCAL, sb, a, -1, 0));
+    self.irEmitJmp(lEnd);
+    // A != B, A != C: nur B == C ergibt eine Mehrheit, sonst Abbruch
+    self.irEmitLabel(lNac);
+    var cbc: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_CMP_EQ, cbc, b, c, 0);
+    self.irEmitBrFalse(cbc, lPan);
+    self._markVolatileInstr(self.irAddInstrDirect(IRO_STORE_LOCAL, res, b, -1, 0));
+    self._markVolatileInstr(self.irAddInstrDirect(IRO_STORE_LOCAL, slot, b, -1, 0));
+    self.irEmitJmp(lEnd);
+    self.irEmitLabel(lPan);
+    var mt: pchar := "lyxc: TMR ohne Mehrheit, alle drei Kopien verschieden\n"c;
+    var moff: int64 := self.irAddString(mt, StrLen(mt));
+    var msg: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_CONST_STR, msg, -1, -1, moff);
+    self.irAddInstrDirect(IRO_PANIC, -1, msg, -1, 0);
+    var endIdx: int64 := self.irAddInstrDirect(IRO_LABEL, -1, -1, -1, lEnd);
+    self._markVolatileInstr(self.irAddInstrDirect(IRO_LOAD_LOCAL, dest, res, -1, 0));
+    self._redBypass := 0;
+    return endIdx;
+  }
+
+  fn _redStore(slot: int64, val: int64): int64 {
+    var ri: int64 := self._redIdx(slot);
+    var sb: int64 := peek64(self._redList + ri * 24 + 8);
+    var sc: int64 := peek64(self._redList + ri * 24 + 16);
+    self._redBypass := 1;
+    self.irAddInstrDirect(IRO_STORE_LOCAL, slot, val, -1, 0);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, sb, val, -1, 0);
+    var last: int64 := self.irAddInstrDirect(IRO_STORE_LOCAL, sc, val, -1, 0);
+    self._redBypass := 0;
+    return last;
+  }
+
   // #3159: JEDER Aufruf einer Benutzerfunktion geht durch diese Stelle (Aufruf
   // per Ausdruck, Konstruktor, Methode, indirekt) -- daher hier die Merkerpruefung
   // nach dem Aufruf, nicht an einzelnen Aufrufern. Nur Programme mit try/throw.
@@ -1889,6 +1997,14 @@ pub type IRLower = class {
   }
 
   fn _irAddInstrRaw(op: int64, dest: int64, src1: int64, src2: int64, imm: int64): int64 {
+    if (self._redN > 0 && self._redBypass == 0) {
+      if (op == IRO_LOAD_LOCAL && self._redIdx(src1) >= 0) { return self._redLoad(dest, src1); }
+      if (op == IRO_STORE_LOCAL && self._redIdx(dest) >= 0) { return self._redStore(dest, src1); }
+      if (op == IRO_LOAD_LOCAL_ADDR && self._redIdx(src1) >= 0) {
+        // IR-Voter: @x liefert die Adresse EINER Kopie -- wie auf x86 gemeldet.
+        EPrintStrLn("warning: @-Adresse eines @redundant-Locals umgeht die TMR-Mehrheitsentscheidung -- ein Schreibzugriff darueber trifft nur eine Kopie"c);
+      }
+    }
     var instrBuf: int64 := peek64(self.ir + IR_MOD_OFF_INSTRBUF);   // instrBuffer at +8 (after VMT)
     var instrCap: int64 := peek64(self.ir + IR_MOD_OFF_INSTRCAP);  // instrCap at +16
     var instrLen: int64 := peek64(self.ir + IR_MOD_OFF_INSTRLEN);  // instrLen at +24 (stored as count)
@@ -12000,6 +12116,11 @@ pub type IRLower = class {
         if self._volSlotN < 256 { poke64(self._volSlotList + self._volSlotN * 8, vdSlot); self._volSlotN := self._volSlotN + 1; }
       }
       var vdInit: int64 := self.nodeC1(stmt);
+      // IR-Voter: @redundant-Local -- zwei Kopien dazu; ohne Startwert alle drei 0.
+      if ((self.nodeIVal(stmt) & 4) != 0) {
+        self._redRegister(vdSlot);
+        if (vdInit < 0) { self.irAddInstrDirect(IRO_STORE_LOCAL, vdSlot, self._konst(0), -1, 0); }
+      }
       // #2133: ohne Typangabe haelt die Variable einen Satz genau dann, wenn
       // der Startwert einer ist (_clVarMerken liest die Entscheidung).
       self.clVdSatz := 0;
@@ -13654,6 +13775,7 @@ pub type IRLower = class {
     self.slotRec := self._slotRecNeu();   // #2270
     self.localNameCnt := 0;
     self._volSlotN := 0;   // WP-VOLATILE: volatile-Slot-Liste pro Funktion zurücksetzen
+    self._redN := 0;       // IR-Voter: @redundant-Liste pro Funktion
     self.curFunc := funcNode;
 
     // WP-AND-upstream-fix v8: allocate params FIRST (slots 0..paramCount-1)
@@ -14234,6 +14356,18 @@ pub type IRLower = class {
       // Stelle ist fuer die Deklaration nichts zu tun, der Durchfall ist
       // gewollt.
       if ggKind == NK_VAR_DECL || ggKind == NK_CON_DECL {
+        // IR-Voter: globale @redundant gibt es auf den IR-Zielen noch nicht (nur Locals) --
+        // laut abbrechen statt eine einzelne Zelle still zu verwenden.
+        // #2914 (Rest): der Ereigniszaehler wird auf IR-Zielen nicht erhoeht (Globale
+        // ueber Modulgrenzen fehlen im IR). Statt still 0 zu melden: laut abbrechen.
+        if ggKind == NK_VAR_DECL && self.seq(self.nodeSVal(ggCur) as pchar, self.nodeSLen(ggCur), "tmr_korrigiert_zaehler"c, 22) {
+          EPrintStrLn("error: std.safety (tmr_korrigiert) ist auf arm64/riscv nicht umgesetzt -- der Ereigniszaehler #2914 zaehlt nur auf --target=linux (x86-64)"c);
+          exit(1);
+        }
+        if ggKind == NK_VAR_DECL && (self.nodeIVal(ggCur) & 4) != 0 {
+          EPrintStrLn("error: globale @redundant ist auf arm64/riscv noch nicht umgesetzt -- nur --target=linux (x86-64), Locals auch auf arm64/riscv"c);
+          exit(1);
+        }
         if self.globalNameCnt >= self.globalNameCap {
           var ggNewCap: int64 := self.globalNameCap * 2;
           var ggNb: int64 := alloc(ggNewCap * 32);
