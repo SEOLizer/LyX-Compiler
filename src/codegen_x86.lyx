@@ -1516,6 +1516,12 @@ pub type Codegen = class {
   // Erzeugen des Codes; was am Voter vorbeigeht, wird einzeln gemeldet.
   verifyTmr:     int64;   // 1 = --verify-tmr
   tmrSweepFn:    int64;   // #2923: 1 = --tmr-sweep=funktion (Sweep am Funktionseintritt)
+  mcdcOn:        int64;   // #2943: 1 = --mcdc-laufzeit (Entscheidungszaehler je if)
+  mcdcBlock:     int64;   // #2943: Datenoffset des Zaehlerblocks
+  mcdcInited:    int64;   // #2943: 1, sobald der Block angelegt ist
+  mcdcMap:       int64;   // #2943: Paare (AST-Knoten, Nummer) -- eine Entscheidung behaelt ihre Nummer
+  mcdcMapN:      int64;   // #2943: Anzahl der Paare in mcdcMap
+  mcdcNext:      int64;   // #2943: naechste Entscheidungs-Nummer
   tmrVarCount:   int64;   // deklarierte @redundant-Variablen
   tmrReadVoted:  int64;   // Lesezugriffe ueber die Mehrheitsentscheidung
   tmrWriteTriple:int64;   // Schreibzugriffe in alle drei Kopien
@@ -2538,6 +2544,50 @@ pub type Codegen = class {
   fn cg_isLocalRedundant(idx: int64): int64 {
     if (idx < 0) { return 0; }
     return peek8(self.localIsRedundant + idx) as int64;
+  }
+
+  // #2943: Zaehlerblock fuer --mcdc-laufzeit. 8192 Entscheidungen zu je 16 Byte
+  // (Auswertungen, wahr), genullt und zusammenhaengend im Datenbereich -- so ist die
+  // Adresse je Nummer eine Rechnung (id*16), kein Nachschlagen.
+  fn cg_mcdcInit() {
+    if (self.mcdcInited != 0) { return; }
+    self.mcdcInited := 1;
+    self.mcdcBlock := self.dataLen;
+    var mbI: int64 := 0;
+    while (mbI < 8192 * 16) { self.cg_edata(0); mbI += 1; }
+    self.mcdcMap := alloc(8192 * 16);
+  }
+
+  // Eine Entscheidung behaelt ihre Nummer ueber alle Abschriften: der Codegen rollt
+  // Schleifen ab (4 Kopien eines if), und jede Kopie darf keine eigene Nummer
+  // bekommen, sonst zaehlt jede nur ihren Anteil.
+  fn cg_mcdcId(ni: int64): int64 {
+    self.cg_mcdcInit();
+    var mk: int64 := 0;
+    while (mk < self.mcdcMapN) {
+      if (peek64(self.mcdcMap + mk * 16) == ni) { return peek64(self.mcdcMap + mk * 16 + 8); }
+      mk += 1;
+    }
+    if (self.mcdcNext >= 8192) {
+      EPrintStrLn("error: --mcdc-laufzeit: mehr als 8192 Entscheidungen -- Zaehlerblock voll"c);
+      exit(1);
+    }
+    var mcNr: int64 := self.mcdcNext;
+    self.mcdcNext := mcNr + 1;
+    poke64(self.mcdcMap + self.mcdcMapN * 16, ni);
+    poke64(self.mcdcMap + self.mcdcMapN * 16 + 8, mcNr);
+    self.mcdcMapN := self.mcdcMapN + 1;
+    return mcNr;
+  }
+
+  // Ein Zaehler +1: mov r11,[rip+Z]; add r11,1; mov [rip+Z],r11 (Z = Block + off).
+  fn cg_emitMcdcInc(off: int64) {
+    var pm: int64 := 0;
+    self.cg_e8(0x4C); self.cg_e8(0x8B); self.cg_e8(0x1D);
+    pm := self.codeLen; self.cg_e32(0); self.cg_addPatch(pm, self.mcdcBlock + off, 0, CG_PATCH_STR);
+    self.cg_e8(0x49); self.cg_e8(0x83); self.cg_e8(0xC3); self.cg_e8(0x01);
+    self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0x1D);
+    pm := self.codeLen; self.cg_e32(0); self.cg_addPatch(pm, self.mcdcBlock + off, 0, CG_PATCH_STR);
   }
 
   // #2923: der Sweep ueber alle globalen @redundant-Variablen, als Kern (Vergleich
@@ -23517,6 +23567,37 @@ pub type Codegen = class {
       }
       self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0xD0);          // mov rax, r10
 
+    } else if (self.cg_seq(fname, fnlen, "McdcAuswertungen", 16) || self.cg_seq(fname, fnlen, "McdcWahr", 8)) {
+      // #2943: Zaehlerstand der Entscheidung <id>: Auswertungen (McdcAuswertungen) bzw.
+      // wahre Ergebnisse (McdcWahr). Nur mit --mcdc-laufzeit; ohne den Schalter laut.
+      var mbOff: int64 := 8;
+      if (self.cg_seq(fname, fnlen, "McdcAuswertungen", 16)) { mbOff := 0; }
+      if (self.mcdcOn == 0) {
+        EPrintStrLn("error: McdcAuswertungen/McdcWahr brauchen --mcdc-laufzeit"c);
+        exit(1);
+      }
+      var mbArg: int64 := self.cg_nc0(ni);
+      if (mbArg < 0) { EPrintStrLn("error: McdcAuswertungen/McdcWahr: Entscheidungs-Nummer fehlt"c); exit(1); }
+      self.cg_genExpr(mbArg);                                       // rax = id
+      self.cg_mcdcInit();
+      self.cg_e8(0x48); self.cg_e8(0x3D); self.cg_e32(8192);        // cmp rax, 8192
+      self.cg_e8(0x0F); self.cg_e8(0x82);                           // jb ok (rel32)
+      var pmOk: int64 := self.codeLen; self.cg_e32(0);
+      var mbMsg: pchar := "lyxc: McdcAuswertungen/McdcWahr: Nummer ausserhalb der Tabelle\n"c;
+      var mbMsgOff: int64 := self.dataLen;
+      var mbM: int64 := 0;
+      while (peek8(mbMsg + mbM) != 0) { self.cg_edata(peek8(mbMsg + mbM)); mbM := mbM + 1; }
+      self.cg_edata(0);
+      self.cg_emitLeaRdiData(mbMsgOff);
+      self.cg_emitPanicBody();
+      poke32(self.code + pmOk, self.codeLen - pmOk - 4);
+      self.cg_e8(0x48); self.cg_e8(0xC1); self.cg_e8(0xE0); self.cg_e8(0x04);  // shl rax, 4
+      self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x0D);                    // lea rcx,[rip+Block]
+      var pmB: int64 := self.codeLen; self.cg_e32(0); self.cg_addPatch(pmB, self.mcdcBlock, 0, CG_PATCH_STR);
+      self.cg_e8(0x48); self.cg_e8(0x01); self.cg_e8(0xC8);                    // add rax, rcx
+      if (mbOff == 0) { self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x00); }          // mov rax,[rax]
+      else { self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x40); self.cg_e8(0x08); }   // mov rax,[rax+8]
+
     } else if (self.cg_seq(fname, fnlen, "is_tmr", 6)) {
       // #2909: is_tmr(x) -- 1, wenn x eine @redundant-Variable ist, sonst 0. Eine
       // Konstante zur Uebersetzungszeit; nur fuer einen Bezeichner, alles andere
@@ -27035,6 +27116,10 @@ pub type Codegen = class {
       }
       return;
     }
+    // #2943: Entscheidungszaehler (--mcdc-laufzeit): Auswertungen vor der Bedingung,
+    // wahre Ergebnisse am Anfang des Then-Zweigs. Der Konstanten-Zweig oben zaehlt nicht.
+    var mcId: int64 := 0 - 1;
+    if (self.mcdcOn != 0) { mcId := self.cg_mcdcId(ni); self.cg_emitMcdcInc(mcId * 16); }
     // Evaluate condition
     // #2114: test rax, rax; jz else_label — oder direkt j(nicht cc)
     self.cg_genSprungWennFalsch(condNi);
@@ -27042,6 +27127,7 @@ pub type Codegen = class {
     self.cg_e32(0);  // placeholder
 
     // Then branch
+    if (mcId >= 0) { self.cg_emitMcdcInc(mcId * 16 + 8); }
     self.cg_genBlock(self.cg_nc1(ni));
 
     var elseNode: int64 := self.cg_nc2(ni);
