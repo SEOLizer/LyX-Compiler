@@ -98,6 +98,18 @@ fn main(): int64 {
   show("dir_type_sub", DirEntryType(dl, "sub", 3));
   show("dir_type_a", DirEntryType(dl, "a.txt", 5));
   DirFree(dl);
+  // Symlink / Readlink (Linux-Rekursion in fs_readlink hat das CI-Ziel
+  // test-lyx-integration gefunden; hier mit beiden Seiten gemessen)
+  show("symlink", b(Symlink("a.txt", "d1/l.txt")));
+  show("islink", b(IsLink("d1/l.txt")));
+  show("islink_file", b(IsLink("d1/a.txt")));
+  var lb: pchar := StrNew(256);
+  var ln: int64 := ReadLinkStr("d1/l.txt", lb, 256);
+  show("readlink_len", ln);
+  show("readlink_text", b(StrEquals(lb, "a.txt")));
+  show("readlink_nonlink", ReadLinkStr("d1/a.txt", lb, 256));
+  show("size_via_link", FileSizeFast("d1/l.txt"));
+  show("remove_link", b(Remove("d1/l.txt")));
   show("mkdirall", b(MkdirAll("x/y/z", 493)));
   show("mkdirall_isdir", b(IsDirectory("x/y/z")));
   show("remove_file", b(Remove("d1/c.txt")));
@@ -142,7 +154,15 @@ fn main(): int64 {
 }
 LYX
 
-vergleiche fs '^size_dir='
+# Symlink-Zeilen: wine bildet Verknuepfungen auf Unix-Links ab und meldet weder das
+# Reparse-Attribut noch FSCTL_GET_REPARSE_POINT -- dort ist nichts zu messen, und
+# eine Zusage fuer echtes Windows gaebe es nicht (im PR benannt). Die LINUX-Seite
+# wird dafuer unten einzeln festgenagelt: ein Selbstaufruf in fs_readlink (#2606,
+# vom CI-Ziel test-lyx-integration gefunden) liess ReadLinkStr abstuerzen.
+vergleiche fs '^(size_dir|size_via_link|islink|readlink_[a-z]*|remove_link)='
+for z in readlink_len=5 readlink_text=1 islink=1 symlink=1 size_via_link=10; do
+  if grep -qx "$z" "$TMP/fs.lin"; then ok "Linux: $z"; else no "Linux: $z" "$(grep "^${z%%=*}=" "$TMP/fs.lin")"; fi
+done
 # timerfd: unter Windows ENOSYS (-38), unter Linux ein fd -- bewusst anders
 vergleiche zeit '^tfd='
 
