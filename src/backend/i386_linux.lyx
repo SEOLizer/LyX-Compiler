@@ -41,6 +41,9 @@ con I3_PT_LABEL: int64 := 0;   // rel32 auf eine Marke derselben Funktion
 con I3_PT_FUNC:  int64 := 1;   // rel32 auf den Anfang einer Funktion
 con I3_PT_HELP:  int64 := 2;   // rel32 auf das Division-Hilfsstueck
 con I3_PT_GLOB:  int64 := 3;   // abs32 auf eine globale Variable (Index in Feld 16)
+con I3_PT_CANARY: int64 := 4;  // abs32 auf das Canary-Wort (Datenanfang + Ziel-Versatz, #2555)
+con I3_PT_STKFAIL: int64 := 5; // rel32 auf den Abbruchstummel bei Canary-Fehler (#2555)
+con I3_CANARY_FAIL_LEN: int64 := 34;  // Befehlsbytes des Abbruchstummels vor der Meldung
 
 // Hilfsstueck-Arten (Division)
 con I3_DIV_SIGNED: int64 := 1;
@@ -67,6 +70,7 @@ pub type EmitI386 = class {
   lebendBuf:  int64;    // 1 Byte je Funktion: 0 = nicht erreichbar, nicht emittieren
   mainOff:    int64;
   dataOff:    int64;    // Code-Offset, ab dem die globalen Daten liegen (W^X: eigenes Segment)
+  stkOff:     int64;    // Code-Offset des Canary-Abbruchstummels
 
   // ----------------------------------------------------------------------
   // Kodierung
@@ -392,8 +396,38 @@ pub type EmitI386 = class {
   }
 
   // Epilog: Rueckgabe liegt in Slot 0.
+  // #2555: Slot des Canary je Funktion: hinter allen Lokalen und Parameter-Kopien.
+  fn canaryIdx(funcId: int64): int64 {
+    var l: int64 := self.getFuncLocalCount(funcId);
+    var a: int64 := IR_BARG_SLOTS + self.getFuncParamCount(funcId);
+    if l > a { return l; }
+    return a;
+  }
+
+  // Kopie des Canary aus den Daten in den Rahmen (8 Byte, zwei Worte).
+  fn canaryStore(cIdx: int64) {
+    var k: int64 := 0;
+    while k < 2 {
+      self.b(0xA1); self.addPatch(self.codeLen, I3_PT_CANARY, k * 4); self.d32(0);   // mov eax, [canary+4k]
+      self.movMR(self.slotDisp(cIdx) + k * 4, I3_EAX);
+      k := k + 1;
+    }
+  }
+
+  // Vergleich Rahmenkopie gegen Daten; Abweichung -> Abbruchstummel (exit 134).
+  fn canaryCheck(cIdx: int64) {
+    var k: int64 := 0;
+    while k < 2 {
+      self.movRM(I3_ECX, self.slotDisp(cIdx) + k * 4);
+      self.b(0x3B); self.b(0x0D); self.addPatch(self.codeLen, I3_PT_CANARY, k * 4); self.d32(0);  // cmp ecx, [canary+4k]
+      self.b(0x0F); self.b(0x85); self.addPatch(self.codeLen, I3_PT_STKFAIL, 0); self.d32(0);     // jne Abbruch
+      k := k + 1;
+    }
+  }
+
   fn emitEpilogue() {
     self.loadPair(0);
+    self.canaryCheck(self.canaryIdx(self.curFunc));
     self.b(0xC9);                       // leave
     self.b(0xC3);                       // ret
   }
@@ -901,13 +935,13 @@ pub type EmitI386 = class {
     poke64(self.funcAddrs + funcId * 8, self.codeLen);
     self.curFunc := funcId;
     if self.isMainFunc(funcId) != 0 { self.mainOff := self.codeLen; }
-    var locals: int64 := self.getFuncLocalCount(funcId);
-    var sz: int64 := locals * 8;
+    var cIdx: int64 := self.canaryIdx(funcId);
+    var sz: int64 := (cIdx + 1) * 8;                         // Slot cIdx = Canary (#2555)
     if (sz & 15) != 0 { sz := (sz + 16) & (0 - 16); }
-    if sz < 16 { sz := 16; }
     self.b(0x55);                                            // push ebp
     self.b(0x89); self.b(0xE5);                              // mov ebp, esp
     self.aluRI32(5, I3_ESP, sz);                             // sub esp, sz
+    self.canaryStore(cIdx);
     // Parameter: Argument k liegt bei [ebp+8+8k]; Kopie in Slot IR_BARG_SLOTS+k.
     var pCount: int64 := self.getFuncParamCount(funcId);
     var pk: int64 := 0;
@@ -1011,6 +1045,12 @@ pub type EmitI386 = class {
 
   // _start: call main; mov ebx, eax; mov eax, 1; int 0x80
   fn emitStart() {
+    // #2555: Canary aus dem Kernel (getrandom(&canary, 8, 0)); der Stapel bleibt unberuehrt.
+    self.movRI(I3_EAX, 355);                                 // getrandom
+    self.b(0xBB); self.addPatch(self.codeLen, I3_PT_CANARY, 0); self.d32(0);   // mov ebx, &canary
+    self.movRI(I3_ECX, 8);
+    self.aluRR(0x31, I3_EDX, I3_EDX);                        // xor edx, edx
+    self.b(0xCD); self.b(0x80);
     self.b(0xE8);
     self.addPatch(self.codeLen, I3_PT_FUNC, 0 - 1);   // main, unten eingetragen
     self.d32(0);
@@ -1031,6 +1071,7 @@ pub type EmitI386 = class {
     }
     self.emitDivHelper();
     self.emitPrintHelper();
+    self.emitCanaryFail();
     if self.mainOff < 0 {
       EPrintStrLn("error: i386: keine Funktion main im Modul."c);
       exit(1);
@@ -1039,6 +1080,7 @@ pub type EmitI386 = class {
     // Wert aus dem IR-Modul (wie riscv_linux.lyx emitGlobalsPool).
     var gDataOff: int64 := self.codeLen;
     self.dataOff := gDataOff;
+    self.d32(0); self.d32(0);                                // Canary (von getrandom gefuellt)
     var gCount: int64 := peek64(self.ir + IR_MOD_OFF_GLOBALLEN);
     var gBuf: int64 := peek64(self.ir + IR_MOD_OFF_GLOBALBUF);
     var gi: int64 := 0;
@@ -1054,11 +1096,20 @@ pub type EmitI386 = class {
       var pg: int64 := self.patchBuf + gk * I3_PATCH_SIZE;
       if peek64(pg + 8) == I3_PT_GLOB {
         var atG: int64 := peek64(pg);
-        var addr: int64 := I3_BASE + I3DataFileOff(gDataOff) + peek64(pg + 16) * 8;
+        var addr: int64 := I3_BASE + I3DataFileOff(gDataOff) + 8 + peek64(pg + 16) * 8;
         poke8(self.codeBuf + atG, addr & 255);
         poke8(self.codeBuf + atG + 1, (addr >> 8) & 255);
         poke8(self.codeBuf + atG + 2, (addr >> 16) & 255);
         poke8(self.codeBuf + atG + 3, (addr >> 24) & 255);
+        poke64(pg + 8, 0 - 2);
+      }
+      if peek64(pg + 8) == I3_PT_CANARY {
+        var atC: int64 := peek64(pg);
+        var addrC: int64 := I3_BASE + I3DataFileOff(gDataOff) + peek64(pg + 16);
+        poke8(self.codeBuf + atC, addrC & 255);
+        poke8(self.codeBuf + atC + 1, (addrC >> 8) & 255);
+        poke8(self.codeBuf + atC + 2, (addrC >> 16) & 255);
+        poke8(self.codeBuf + atC + 3, (addrC >> 24) & 255);
         poke64(pg + 8, 0 - 2);
       }
       gk := gk + 1;
@@ -1085,9 +1136,10 @@ pub type EmitI386 = class {
     while k < self.patchCount {
       var p2: int64 := self.patchBuf + k * I3_PATCH_SIZE;
       var art2: int64 := peek64(p2 + 8);
-      if art2 == I3_PT_FUNC || art2 == I3_PT_HELP {
+      if art2 == I3_PT_FUNC || art2 == I3_PT_HELP || art2 == I3_PT_STKFAIL {
         var target: int64 := self.helperOff;
         if peek64(p2 + 16) == I3_PRINT_INT { target := self.printOff; }
+        if art2 == I3_PT_STKFAIL { target := self.stkOff; }
         if art2 == I3_PT_FUNC {
           target := peek64(self.funcAddrs + peek64(p2 + 16) * 8);
           if target < 0 {
@@ -1116,6 +1168,29 @@ pub type EmitI386 = class {
   pub fn getCodeLen(): int64 { return self.codeLen; }
   pub fn getMainOff(): int64 { return self.mainOff; }
   pub fn getDataOff(): int64 { return self.dataOff; }
+
+  // #2555: Abbruchstummel bei Canary-Fehler: "stack smashing detected\n" auf
+  // stderr, exit 134 (wie der x86-64-Pfad, __lyx_stack_fail).
+  fn emitCanaryFail() {
+    self.stkOff := self.codeLen;
+    self.movRI(I3_EAX, 4);                                   // write
+    self.movRI(I3_EBX, 2);                                   // stderr
+    self.b(0xB9); self.d32(I3_BASE + I3_CODEOFF + self.stkOff + I3_CANARY_FAIL_LEN);   // mov ecx, Meldung
+    self.movRI(I3_EDX, 24);
+    self.b(0xCD); self.b(0x80);
+    self.movRI(I3_EAX, 1);                                   // exit
+    self.movRI(I3_EBX, 134);
+    self.b(0xCD); self.b(0x80);
+    if self.codeLen - self.stkOff != I3_CANARY_FAIL_LEN {
+      EPrintStrLn("interner fehler: i386-Abbruchstummel hat die falsche Laenge (#2555)."c);
+      exit(1);
+    }
+    var m: int64 := 0;
+    while m < 24 {
+      self.b(peek8("stack smashing detected\n"c as int64 + m));
+      m := m + 1;
+    }
+  }
 }
 
 // Dateiversatz des Datensegments: Seitengrenze hinter dem Code (W^X, #2555).

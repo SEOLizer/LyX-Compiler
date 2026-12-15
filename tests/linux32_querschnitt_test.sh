@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# tests/linux32_querschnitt_test.sh — #2555 (Querschnitt 32-Bit-Linux): W^X,
+# Stack-Canary, Wertetest gegen x86-64. Ziele: linux-i386 (16), linux-arm32 (15).
+#
+# Jede Aussage wird am ERZEUGNIS oder an der WIRKUNG gemessen, nicht am Vorhandensein:
+#  - W^X: readelf -lW zeigt kein Segment mit W und E zugleich, genau ein RW-Segment.
+#  - Canary sauber: gleiche Ausgabe und gleicher Exit-Code wie x86-64.
+#  - Canary gebrochen: Globalwert hinter dem Rahmen verstellt (poke64(@g - 8)) -> rc 134
+#    und die Meldung "stack smashing detected" auf stderr, wie der x86-64-Pfad.
+set -uo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+LYXC="${LYXC:-$ROOT/lyxc}"
+_g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"
+TMP="$(mktemp -d)"
+SRC="$TMP/src"; mkdir -p "$SRC"
+trap 'rm -rf "$TMP"' EXIT
+PASS=0; FAIL=0
+ok()  { echo "PASS: $1"; PASS=$((PASS+1)); }
+nok() { echo "FAIL: $1"; FAIL=$((FAIL+1)); }
+
+QEMU_I386="$(command -v qemu-i386 || true)"
+QEMU_ARM="$(command -v qemu-arm || true)"
+
+# Programm mit Globalen (W^X-Lage) und Rueckgabe, die vom Globalwert abhaengt.
+cat > "$SRC/glob.lyx" <<'LYXEOF'
+var g: int64 := 7;
+var h: int64;
+fn bump(): int64 { g := g + 35; h := h + 1; return g; }
+fn main(): int64 {
+  var a: int64 := bump();
+  PrintLn(a);
+  var b: int64 := bump() + h;
+  PrintLn(b);
+  return h;
+}
+LYXEOF
+# Gebrochener Canary: der Globalwert liegt direkt vor g (Datenanfang + 8 = g).
+cat > "$SRC/smash.lyx" <<'LYXEOF'
+var g: int64 := 7;
+fn f(): int64 { var a: int64 := g; return a + 1; }
+fn main(): int64 {
+  var x: int64 := f();
+  PrintLn(x);
+  var p: int64 := @g;
+  poke64(p - 8, 12345);
+  var y: int64 := f();
+  PrintLn(y);
+  return 0;
+}
+LYXEOF
+
+# Erzeugnis je Ziel bauen; $1 Name, $2 --target, $3 Tag.
+baue() {  # $1 Name, $2 --target-Wert (leer = Host x86-64), $3 Tag
+  local tgs=(); [ -n "$2" ] && tgs=(--target="$2")
+  ( ulimit -v 4000000; "$LYXC" --std-path="$ROOT" "${tgs[@]}" "$SRC/$1.lyx" -o "$TMP/$1.$3" ) >"$TMP/$1.$3.log" 2>&1
+}
+# Lauf: Ziel-Erzeugnis unter qemu (sonst nativ, nur i386 auf x86-64), Ausgabe in $TMP.
+laufe() {  # $1 Datei, $2 Tag, $3 Lauf-Befehl (leer = nativ)
+  if [ -n "$3" ]; then timeout 60 "$3" "$TMP/$1.$2" >"$TMP/$1.$2.out" 2>"$TMP/$1.$2.err"
+  else timeout 60 "$TMP/$1.$2" >"$TMP/$1.$2.out" 2>"$TMP/$1.$2.err"; fi
+  return $?
+}
+
+for paar in "i386:linux-i386:$QEMU_I386" "arm32:linux-arm32:$QEMU_ARM"; do
+  tag="${paar%%:*}"; rest="${paar#*:}"; tg="${rest%%:*}"; run="${rest#*:}"
+  if [ -n "$run" ] && ! command -v "$run" >/dev/null 2>&1; then nok "$tag: $run fehlt -- Lauf nicht moeglich"; continue; fi
+  if [ -z "$run" ] && [ "$tag" = arm32 ]; then nok "$tag: qemu-arm fehlt -- Lauf nicht moeglich"; continue; fi
+  if [ "$tag" = i386 ] && [ -z "$run" ]; then run=""; fi
+
+  # 1. W^X am Erzeugnis
+  if baue glob "$tg" "$tag"; then
+    segs="$(readelf -lW "$TMP/glob.$tag" | grep ' LOAD ')"
+    # Flags stehen zwischen memsz und Ausrichtung: "R E" oder "RW" (Spalten 7 bis NF-1).
+    flags="$(echo "$segs" | awk '{ f=""; for (i=7; i<NF; i++) f = f $i; print f }')"
+    if echo "$flags" | grep -q 'W' && echo "$flags" | grep -q 'E' && echo "$flags" | awk '{ if ($0 ~ /W/ && $0 ~ /E/) bad=1 } END { exit bad ? 0 : 1 }'; then
+      nok "$tag: RWX-Segment gefunden: $(echo $flags)"
+    else ok "$tag: kein Segment mit W und E zugleich (readelf: $(echo $flags))"; fi
+    nrw="$(echo "$flags" | grep -c 'W')"
+    if [ "$nrw" -eq 1 ]; then ok "$tag: genau ein beschreibbares Segment (Globals)"
+    else nok "$tag: $nrw beschreibbare Segmente, erwartet 1"; fi
+  else nok "$tag: Uebersetzung glob fehlgeschlagen: $(head -1 "$TMP/glob.$tag.log")"; fi
+
+  # 2. Canary sauber: Ausgabe und rc wie x86-64
+  if baue glob "" x64 && laufe glob x64 ""; then rc_x=0; else rc_x=$?; fi
+  if laufe glob "$tag" "$run"; then rc_i=0; else rc_i=$?; fi
+  if [ "$rc_i" -eq "$rc_x" ] && cmp -s "$TMP/glob.x64.out" "$TMP/glob.$tag.out"; then
+    ok "$tag: Globals + Canary sauber, gleiche Ausgabe und rc ($rc_x) wie x86-64"
+  else nok "$tag: Abweichung rc x86-64 $rc_x / $tag $rc_i"; fi
+
+  # 3. Canary gebrochen: Abbruch mit rc 134 und Meldung
+  if baue smash "$tg" "$tag"; then
+    if laufe smash "$tag" "$run"; then rc_s=0; else rc_s=$?; fi
+    if [ "$rc_s" -eq 134 ] && grep -q "stack smashing detected" "$TMP/smash.$tag.err"; then
+      ok "$tag: gebrochener Canary -> rc 134 und \"stack smashing detected\""
+    else nok "$tag: gebrochener Canary: rc $rc_s, stderr: $(head -c 120 "$TMP/smash.$tag.err")"; fi
+    # Gegenprobe: vor dem Verstellen steht die erste Ausgabe
+    if [ "$(head -1 "$TMP/smash.$tag.out")" = "8" ]; then ok "$tag: Ausgabe vor dem Abbruch unveraendert (8)"
+    else nok "$tag: erste Zeile vor dem Abbruch: $(head -1 "$TMP/smash.$tag.out")"; fi
+  else nok "$tag: Uebersetzung smash fehlgeschlagen: $(head -1 "$TMP/smash.$tag.log")"; fi
+done
+
+echo "---"
+echo "$PASS PASS / $FAIL FAIL"
+[ "$FAIL" -eq 0 ] || exit 1
