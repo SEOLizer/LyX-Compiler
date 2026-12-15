@@ -1515,6 +1515,7 @@ pub type Codegen = class {
   // #1141: Bilanz der TMR-Zugriffe fuer --verify-tmr. Gezaehlt wird beim
   // Erzeugen des Codes; was am Voter vorbeigeht, wird einzeln gemeldet.
   verifyTmr:     int64;   // 1 = --verify-tmr
+  tmrSweepFn:    int64;   // #2923: 1 = --tmr-sweep=funktion (Sweep am Funktionseintritt)
   tmrVarCount:   int64;   // deklarierte @redundant-Variablen
   tmrReadVoted:  int64;   // Lesezugriffe ueber die Mehrheitsentscheidung
   tmrWriteTriple:int64;   // Schreibzugriffe in alle drei Kopien
@@ -2537,6 +2538,98 @@ pub type Codegen = class {
   fn cg_isLocalRedundant(idx: int64): int64 {
     if (idx < 0) { return 0; }
     return peek8(self.localIsRedundant + idx) as int64;
+  }
+
+  // #2923: der Sweep ueber alle globalen @redundant-Variablen, als Kern (Vergleich
+  // und Heilung, ohne Spruenge) und Abschluss (Abbruch bei 1/1/1, Zaehlung). Der
+  // VerifyIntegrity-Builtin und der Sweep an Funktionseintritten (--tmr-sweep) sind
+  // dieselbe Folge -- die beiden Stellen muessen uebereinstimmen.
+  fn cg_emitTmrSweepKern() {
+    self.cg_e8(0x4D); self.cg_e8(0x31); self.cg_e8(0xD2);        // xor r10, r10  (Zaehler)
+    var viI: int64 := 0;
+    while (viI < self.globalVarCount) {
+      if (self.cg_isGlobalRedundant(viI) != 0) {
+        var viOff: int64 := peek64(self.globalVars + viI * 24 + CG_GLOBAL_OFF_DOFF);
+        self.cg_loadRaxGlobal(viOff);                              // rax = A
+        self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC1);      // mov rcx, rax
+        self.cg_loadRaxGlobal(viOff + CG_TMR_STRIDE);                          // rax = B
+        self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC2);      // mov rdx, rax
+        self.cg_loadRaxGlobal(viOff + 2 * CG_TMR_STRIDE);                         // rax = C
+        // r8b := (A != B), r9b := (B != C)
+        self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xD1);      // cmp rcx, rdx
+        self.cg_e8(0x41); self.cg_e8(0x0F); self.cg_e8(0x95); self.cg_e8(0xC0);  // setne r8b
+        self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC2);      // cmp rdx, rax
+        self.cg_e8(0x41); self.cg_e8(0x0F); self.cg_e8(0x95); self.cg_e8(0xC1);  // setne r9b
+        // #2912 (Sweep): 1/1/1 = A!=B & B!=C & A!=C. Dieser Fall zaehlt in die
+        // OBEREN 32 Bit von r10 und bricht nach der Schleife ab (nicht still).
+        self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC1);      // cmp rcx, rax  (A!=C)
+        self.cg_e8(0x41); self.cg_e8(0x0F); self.cg_e8(0x95); self.cg_e8(0xC3);  // setne r11b
+        self.cg_e8(0x45); self.cg_e8(0x20); self.cg_e8(0xC3);      // and r11b, r8b  (A!=B)
+        self.cg_e8(0x45); self.cg_e8(0x20); self.cg_e8(0xCB);      // and r11b, r9b  (B!=C)
+        self.cg_e8(0x4D); self.cg_e8(0x0F); self.cg_e8(0xB6); self.cg_e8(0xDB);  // movzx r11, r11b
+        self.cg_e8(0x49); self.cg_e8(0xC1); self.cg_e8(0xE3); self.cg_e8(0x20);  // shl r11, 32
+        self.cg_e8(0x4D); self.cg_e8(0x01); self.cg_e8(0xDA);      // add r10, r11
+        self.cg_e8(0x45); self.cg_e8(0x08); self.cg_e8(0xC8);      // or  r8b, r9b
+        self.cg_e8(0x4D); self.cg_e8(0x0F); self.cg_e8(0xB6); self.cg_e8(0xC0);  // movzx r8, r8b
+        self.cg_e8(0x4D); self.cg_e8(0x01); self.cg_e8(0xC2);      // add r10, r8
+        // Mehrheit: stimmen B und C ueberein, gilt B; sonst A. Damit ist auch
+        // der Fall abgedeckt, dass ALLE drei verschieden sind — dann bleibt A
+        // stehen, und der Zaehler hat die Abweichung bereits gemeldet.
+        self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC2);      // cmp rdx, rax
+        self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x44); self.cg_e8(0xCA);  // cmove rcx, rdx
+        self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC8);      // mov rax, rcx
+        self.cg_storeRaxGlobal(viOff);
+        self.cg_storeRaxGlobal(viOff + CG_TMR_STRIDE);
+        self.cg_storeRaxGlobal(viOff + 2 * CG_TMR_STRIDE);
+      }
+      viI += 1;
+    }
+  }
+
+  // Abschluss des Sweeps: Abbruch, wenn eine Variable ohne Mehrheit ist (r10 oberes
+  // Wort), danach die Heilungen (unteres Wort von r10) auf tmr_korrigiert addieren.
+  // zdoff < 0: kein Zaehler im Modul, Zaehlung entfaellt.
+  fn cg_emitTmrSweepAbbruch(zdoff: int64) {
+    // #2912 (Sweep): mindestens eine Variable ohne Mehrheit -> Abbruch wie der
+    // Voter (cg_emitTmrMehrheit), nicht still. Sonst Rueckgabe = Anzahl.
+    self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0xD1);          // mov rcx, r10
+    self.cg_e8(0x48); self.cg_e8(0xC1); self.cg_e8(0xE9); self.cg_e8(0x20);  // shr rcx, 32
+    self.cg_e8(0x0F); self.cg_e8(0x84);                             // jz ok (rel32)
+    var pVOk: int64 := self.codeLen; self.cg_e32(0);
+    var mVi: pchar := "lyxc: TMR ohne Mehrheit, alle drei Kopien verschieden\n"c;
+    var mViOff: int64 := self.dataLen;
+    var viM: int64 := 0;
+    while (peek8(mVi + viM) != 0) { self.cg_edata(peek8(mVi + viM)); viM := viM + 1; }
+    self.cg_edata(0);
+    self.cg_emitLeaRdiData(mViOff);
+    self.cg_emitPanicBody();
+    poke32(self.code + pVOk, self.codeLen - pVOk - 4);
+    if (zdoff >= 0) {
+      self.cg_e8(0x45); self.cg_e8(0x89); self.cg_e8(0xD0);      // mov r8d, r10d (Heilungen)
+      var pzA: int64 := 0;
+      self.cg_e8(0x4C); self.cg_e8(0x8B); self.cg_e8(0x0D);      // mov r9,[rip+Z]
+      pzA := self.codeLen; self.cg_e32(0); self.cg_addPatch(pzA, zdoff, 0, CG_PATCH_STR);
+      self.cg_e8(0x4D); self.cg_e8(0x01); self.cg_e8(0xC1);      // add r9, r8 (Saettigung)
+      self.cg_e8(0x70); self.cg_e8(0x07);                        // jo +7
+      self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0x0D);      // mov [rip+Z],r9
+      pzA := self.codeLen; self.cg_e32(0); self.cg_addPatch(pzA, zdoff, 0, CG_PATCH_STR);
+    }
+  }
+
+  // #2923: Sweep am Funktionseintritt (--tmr-sweep=funktion). Nur wenn es eine
+  // globale @redundant-Variable gibt; sonst kein Code. Muss nach dem Spillen der
+  // Argumentregister laufen (der Sweep veraendert r8..r9 und rcx/rdx).
+  fn cg_emitTmrSweepEintritt() {
+    if (self.tmrSweepFn == 0) { return; }
+    var swI: int64 := 0;
+    while (swI < self.globalVarCount) {
+      if (self.cg_isGlobalRedundant(swI) != 0) {
+        self.cg_emitTmrSweepKern();
+        self.cg_emitTmrSweepAbbruch(self.cg_tmrZaehlerDoff());
+        return;
+      }
+      swI += 1;
+    }
   }
 
   // Emit inline x86_64 majority vote for three copies at offA, offB, offC (rbp-relative).
@@ -16140,6 +16233,8 @@ pub type Codegen = class {
       paramIdx += 1;
       param := self.cg_nnext(param);
     }
+    self.cg_emitTmrSweepEintritt();   // #2923
+    self.cg_emitTmrSweepEintritt();   // #2923
     // L-4: stack params at [rbp+16], [rbp+24], ... (method explicit params 5+ on stack)
     var mspOff: int64 := 16;
     while (param != -1) {
@@ -23388,62 +23483,11 @@ pub type Codegen = class {
       // setne, der Mehrheitswert ueber cmove. Das spart die Ruecksprungadressen,
       // die bei einer variablen Zahl von Variablen sonst gepatcht werden
       // muessten, und macht die Laufzeit unabhaengig vom Befund.
-      // #2914 Rest: die Heilungen dieser Pruefung zaehlt tmr_korrigiert NICHT mit --
-      // r10 zaehlt Abweichungen, 1/1/1 eingeschlossen; eine Addition darauf waere
-      // falsch. shortcut: Sweep-Heilungen fehlen im Ereigniszaehler, Folge-Issue.
-      self.cg_e8(0x4D); self.cg_e8(0x31); self.cg_e8(0xD2);        // xor r10, r10  (Zaehler)
-      var viI: int64 := 0;
-      while (viI < self.globalVarCount) {
-        if (self.cg_isGlobalRedundant(viI) != 0) {
-          var viOff: int64 := peek64(self.globalVars + viI * 24 + CG_GLOBAL_OFF_DOFF);
-          self.cg_loadRaxGlobal(viOff);                              // rax = A
-          self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC1);      // mov rcx, rax
-          self.cg_loadRaxGlobal(viOff + CG_TMR_STRIDE);                          // rax = B
-          self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC2);      // mov rdx, rax
-          self.cg_loadRaxGlobal(viOff + 2 * CG_TMR_STRIDE);                         // rax = C
-          // r8b := (A != B), r9b := (B != C)
-          self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xD1);      // cmp rcx, rdx
-          self.cg_e8(0x41); self.cg_e8(0x0F); self.cg_e8(0x95); self.cg_e8(0xC0);  // setne r8b
-          self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC2);      // cmp rdx, rax
-          self.cg_e8(0x41); self.cg_e8(0x0F); self.cg_e8(0x95); self.cg_e8(0xC1);  // setne r9b
-          // #2912 (Sweep): 1/1/1 = A!=B & B!=C & A!=C. Dieser Fall zaehlt in die
-          // OBEREN 32 Bit von r10 und bricht nach der Schleife ab (nicht still).
-          self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC1);      // cmp rcx, rax  (A!=C)
-          self.cg_e8(0x41); self.cg_e8(0x0F); self.cg_e8(0x95); self.cg_e8(0xC3);  // setne r11b
-          self.cg_e8(0x45); self.cg_e8(0x20); self.cg_e8(0xC3);      // and r11b, r8b  (A!=B)
-          self.cg_e8(0x45); self.cg_e8(0x20); self.cg_e8(0xCB);      // and r11b, r9b  (B!=C)
-          self.cg_e8(0x4D); self.cg_e8(0x0F); self.cg_e8(0xB6); self.cg_e8(0xDB);  // movzx r11, r11b
-          self.cg_e8(0x49); self.cg_e8(0xC1); self.cg_e8(0xE3); self.cg_e8(0x20);  // shl r11, 32
-          self.cg_e8(0x4D); self.cg_e8(0x01); self.cg_e8(0xDA);      // add r10, r11
-          self.cg_e8(0x45); self.cg_e8(0x08); self.cg_e8(0xC8);      // or  r8b, r9b
-          self.cg_e8(0x4D); self.cg_e8(0x0F); self.cg_e8(0xB6); self.cg_e8(0xC0);  // movzx r8, r8b
-          self.cg_e8(0x4D); self.cg_e8(0x01); self.cg_e8(0xC2);      // add r10, r8
-          // Mehrheit: stimmen B und C ueberein, gilt B; sonst A. Damit ist auch
-          // der Fall abgedeckt, dass ALLE drei verschieden sind — dann bleibt A
-          // stehen, und der Zaehler hat die Abweichung bereits gemeldet.
-          self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC2);      // cmp rdx, rax
-          self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x44); self.cg_e8(0xCA);  // cmove rcx, rdx
-          self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC8);      // mov rax, rcx
-          self.cg_storeRaxGlobal(viOff);
-          self.cg_storeRaxGlobal(viOff + CG_TMR_STRIDE);
-          self.cg_storeRaxGlobal(viOff + 2 * CG_TMR_STRIDE);
-        }
-        viI += 1;
-      }
-      // #2912 (Sweep): mindestens eine Variable ohne Mehrheit -> Abbruch wie der
-      // Voter (cg_emitTmrMehrheit), nicht still. Sonst Rueckgabe = Anzahl.
-      self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0xD1);          // mov rcx, r10
-      self.cg_e8(0x48); self.cg_e8(0xC1); self.cg_e8(0xE9); self.cg_e8(0x20);  // shr rcx, 32
-      self.cg_e8(0x0F); self.cg_e8(0x84);                             // jz ok (rel32)
-      var pVOk: int64 := self.codeLen; self.cg_e32(0);
-      var mVi: pchar := "lyxc: TMR ohne Mehrheit, alle drei Kopien verschieden\n"c;
-      var mViOff: int64 := self.dataLen;
-      var viM: int64 := 0;
-      while (peek8(mVi + viM) != 0) { self.cg_edata(peek8(mVi + viM)); viM := viM + 1; }
-      self.cg_edata(0);
-      self.cg_emitLeaRdiData(mViOff);
-      self.cg_emitPanicBody();
-      poke32(self.code + pVOk, self.codeLen - pVOk - 4);
+      // #2914/#2923: die Heilungen dieser Pruefung zaehlt der Abschluss auf
+      // tmr_korrigiert mit (cg_emitTmrSweepAbbruch); der Rueckgabewert bleibt die
+      // Zahl der betroffenen Variablen.
+      self.cg_emitTmrSweepKern();
+      self.cg_emitTmrSweepAbbruch(self.cg_tmrZaehlerDoff());   // #2914: Heilungen zaehlen
       self.cg_e8(0x44); self.cg_e8(0x89); self.cg_e8(0xD0);          // mov eax, r10d (untere 32 Bit)
 
     } else if (self.cg_seq(fname, fnlen, "TmrGekippt", 10)) {
@@ -31914,6 +31958,7 @@ pub type Codegen = class {
       kopP := self.cg_nnext(kopP);
     }
 
+    self.cg_emitTmrSweepEintritt();   // #2923: nach allen Spills, vor dem Rumpf
     // #1097: Parameter vom Bereichstyp pruefen, nachdem alle abgelegt sind.
     // Der Aufrufer kann einen beliebigen int64 uebergeben haben; die Grenzen
     // stehen im Typ des PARAMETERS, also gehoert die Pruefung an den Eintritt.
