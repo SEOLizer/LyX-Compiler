@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# tests/rt_regler_3014_test.sh -- Regler std.rt (#3014): Korrektheit und Wirkung.
+#
+# Das GATE (Regler nur einschalten, wenn er auf drei Lastformen die beste feste
+# Konfiguration erreicht oder schlaegt) wird NICHT hier geprueft, sondern mit
+# tools/regler_messung.sh auf ruhiger Maschine. Hier geprueft wird:
+#   1. Pruefsumme gleich fuer feste Konfigurationen 1, 2, 4, 8 und den Regler
+#      in allen drei Lastformen (der Regler darf die Arbeit nicht veraendern)
+#   2. Wirkung: der Regler trifft Entscheidungen, wenn die Last wechselt
+#   3. Abschalten: nach RtReglerAus sind wieder alle 8 Arbeiter aktiv
+set -u
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+LYXC="${LYXC:-$ROOT/lyxc}"
+_g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+PASS=0; FAIL=0
+ok() { echo "PASS $1"; PASS=$((PASS+1)); }
+nok() { echo "FAIL $1"; FAIL=$((FAIL+1)); }
+
+PROBE="$TMP/probe"
+if ! ( cd "$TMP" && timeout 300 "$LYXC" --std-path="$ROOT" "$ROOT/tests/rt_regler_3014_probe.lyx" -o "$PROBE" ) > "$TMP/b.log" 2>&1; then
+  nok "Probe uebersetzt nicht: $(grep -m1 -i error "$TMP/b.log")"
+  echo "--- $PASS PASS, $FAIL FAIL"; exit 1
+fi
+
+wert() { sed -n 's/^xor=\([0-9-]*\).*/\1/p'; }
+for form in gleich schief schwankend; do
+  X1="$("$PROBE" fest 1 200 8 "$form" | wert)"
+  X2="$("$PROBE" fest 2 200 8 "$form" | wert)"
+  X4="$("$PROBE" fest 4 200 8 "$form" | wert)"
+  X8="$("$PROBE" fest 8 200 8 "$form" | wert)"
+  XR="$("$PROBE" regler 200 8 "$form" | wert)"
+  if [ -n "$X1" ] && [ "$X1" = "$X2" ] && [ "$X1" = "$X4" ] && [ "$X1" = "$X8" ] && [ "$X1" = "$XR" ]; then
+    ok "Pruefsumme $form: gleich fuer fest 1/2/4/8 und Regler ($X1)"
+  else
+    nok "Pruefsumme $form: fest1=$X1 fest2=$X2 fest4=$X4 fest8=$X8 regler=$XR"
+  fi
+done
+
+# 2. Wirkung: der Regler reagiert auf die schwankende Last (Fremdlast auf CPU 4..7)
+(sleep 0.4; for c in 4 5 6 7; do taskset -c "$c" timeout 4 sh -c 'while :; do :; done' & done; wait) &
+RL="$("$PROBE" regler 2000 30 schwankend)"
+wait
+AEND="$(printf '%s\n' "$RL" | sed -n 's/.*aenderungen=\([0-9]*\).*/\1/p')"
+if [ -n "$AEND" ] && [ "$AEND" -gt 0 ]; then ok "Regler trifft Entscheidungen bei wechselnder Last: $AEND Aenderungen"
+else nok "Regler ohne Entscheidung bei wechselnder Last: '$RL'"; fi
+
+# 3. Abschalten: nach RtReglerAus sind wieder alle 8 Arbeiter aktiv
+AUS="$("$PROBE" regler 2000 6 schwankend | sed -n 's/^aktiv_nach_aus=\([0-9]*\).*/\1/p')"
+if [ "$AUS" = "8" ]; then ok "Abschalten: nach RtReglerAus alle 8 Arbeiter aktiv"
+else nok "Abschalten: aktiv nach Aus = '$AUS' (erwartet 8)"; fi
+
+echo "--- $PASS PASS, $FAIL FAIL"
+[ "$FAIL" -eq 0 ] || exit 1
+exit 0

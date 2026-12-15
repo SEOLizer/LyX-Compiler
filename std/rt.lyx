@@ -38,6 +38,9 @@ import std.alloc;
 import std.thread;
 import std.sched;
 import std.rt.topology;
+import std.os;
+import std.systeminfo;
+import std.cpu.sysfs;
 
 pub con RT_DEQUE_CAP: int64 := 4096;   // muss 2er-Potenz sein
 
@@ -62,6 +65,10 @@ var rtPinFehler:   int64 := 0;   // Zahl gescheiterter Pins
 var rtGenP:        int64 := 0;   // Zeiger auf den Weckzaehler (Futex-Wort, 32 Bit, 8-Byte-ausgerichtet)
 var rtSchlaeferP: int64 := 0;   // Zeiger auf die Zahl parkender Arbeiter (eigene Zeile)
 var rtInjSperre:   int64 := 0;   // schuetzt Schreiben in die Injektions-Deque
+var rtAktivP:      int64 := 0;   // Zeiger: Zahl der aktiven Arbeiter (Regler stellt nach)
+var rtOffenP:      int64 := 0;   // Zeiger: Rueckstau = eingereihte, noch nicht entnommene Aufgaben
+var rtReglerP:     int64 := 0;   // Zeiger: 1 = Regler laeuft
+var rtAenderungP:  int64 := 0;   // Zeiger: Zahl der Reglerentscheidungen (Nachweis)
 
 // ── Felder je Arbeiter: je Platz eine eigene, ausgerichtete Cachezeile (#3013) ──
 //
@@ -142,7 +149,7 @@ fn _aufFuehren(a: int64): void {
 
 // Naechste Aufgabe fuer Arbeiter `me` (-1 = kein Arbeiter): erst eigene Deque
 // am unteren Ende, dann Diebstahl aus den anderen (Injektion zuletzt).
-fn _suche(me: int64): int64 {
+fn _sucheRoh(me: int64): int64 {
   var n: int64 := rtN;
   if (me >= 0) {
     var x: int64 := _dqHolen(peek64(rtDeques + me * 8));
@@ -163,6 +170,14 @@ fn _suche(me: int64): int64 {
   var z: int64 := _dqStehlen(peek64(rtDeques + n * 8));
   while (z == -1) { z := _dqStehlen(peek64(rtDeques + n * 8)); }
   return z;
+}
+
+// Naechste Aufgabe aus einer Deque (eigene oder fremde). Jede Entnahme senkt den
+// Rueckstau rtOffenP, den der Regler liest.
+fn _suche(me: int64): int64 {
+  var x: int64 := _sucheRoh(me);
+  if (x != 0) { atomic_fetch_add(rtOffenP, -1); }
+  return x;
 }
 
 fn _meEigen(): int64 {
@@ -186,20 +201,28 @@ fn _arbeiter(i: int64): int64 {
   TLSSetValue(rtTls, i + 1);
   atomic_fetch_add(@rtBereit, 1);
   while (1 == 1) {
-    var a: int64 := _suche(i);
-    if (a != 0) {
-      _aufFuehren(a);
+    if (i >= atomic_load(rtAktivP)) {
+      // inaktiv (Regler): warten, bis der Regler die Zahl aendert
+      var gen0: int64 := atomic_load(rtGenP) & 4294967295;
+      if (i >= atomic_load(rtAktivP)) {
+        Futex2Wait(rtGenP, gen0, FUTEX2_SIZE_U32 | FUTEX2_PRIVATE);
+      }
     } else {
-      // parken: erst Schlaefer melden, dann ein zweites Mal pruefen
-      atomic_fetch_add(rtSchlaeferP, 1);
-      var gen: int64 := atomic_load(rtGenP) & 4294967295;
-      a := _suche(i);
+      var a: int64 := _suche(i);
       if (a != 0) {
-        atomic_fetch_add(rtSchlaeferP, -1);
         _aufFuehren(a);
       } else {
-        Futex2Wait(rtGenP, gen, FUTEX2_SIZE_U32 | FUTEX2_PRIVATE);
-        atomic_fetch_add(rtSchlaeferP, -1);
+        // parken: erst Schlaefer melden, dann ein zweites Mal pruefen
+        atomic_fetch_add(rtSchlaeferP, 1);
+        var gen: int64 := atomic_load(rtGenP) & 4294967295;
+        a := _suche(i);
+        if (a != 0) {
+          atomic_fetch_add(rtSchlaeferP, -1);
+          _aufFuehren(a);
+        } else {
+          Futex2Wait(rtGenP, gen, FUTEX2_SIZE_U32 | FUTEX2_PRIVATE);
+          atomic_fetch_add(rtSchlaeferP, -1);
+        }
       }
     }
   }
@@ -281,12 +304,20 @@ pub fn RtStartMit(n: int64): int64 {
     }
     rtGenP := RtFeldNeu(1);   // Futex verlangt Ausrichtung; eigene Zeile gegen Falschteilung
     rtSchlaeferP := RtFeldNeu(1);
-    if (rtGenP == 0 || rtSchlaeferP == 0) {
+    rtAktivP := RtFeldNeu(1);
+    rtOffenP := RtFeldNeu(1);
+    rtReglerP := RtFeldNeu(1);
+    rtAenderungP := RtFeldNeu(1);
+    if (rtGenP == 0 || rtSchlaeferP == 0 || rtAktivP == 0 || rtOffenP == 0 || rtReglerP == 0 || rtAenderungP == 0) {
       atomic_store(@rtStartSperre, 0);
       return -5;   // Zeilenlaenge unbekannt: kein Feld, kein Raten
     }
     poke64(rtGenP, 0);
     poke64(rtSchlaeferP, 0);
+    poke64(rtAktivP, n);
+    poke64(rtOffenP, 0);
+    poke64(rtReglerP, 0);
+    poke64(rtAenderungP, 0);
     rtN := n;
     rtDeques := alloc((n + 1) * 8);
     var d: int64 := 0;
@@ -340,6 +371,7 @@ pub fn RtSpawn(f: int64, arg: int64): int64 {
     ok := _dqSchieben(peek64(rtDeques + rtN * 8), a);
     atomic_store(@rtInjSperre, 0);
   }
+  if (ok == 1) { atomic_fetch_add(rtOffenP, 1); }
   if (ok == 0) {
     _aufFuehren(a);
     return a;
@@ -369,4 +401,120 @@ pub fn RtWorkers(): int64 {
 // Anzahl Pinfehler; 0 im Normalfall.
 pub fn RtPinFehler(): int64 {
   return rtPinFehler;
+}
+
+// ── Regler (#3014) ────────────────────────────────────────────────────────
+//
+// Stellt die Zahl aktiver Arbeiter im Betrieb nach, zwischen 1 und RtWorkers().
+// Messung alle 100 ms: eigene CPU-Zeit (/proc/self/stat, utime+stime) gegen
+// Wanduhr je aktivem Arbeiter, und Rueckstau. Rueckstau >= aktive Arbeiter:
+// einer mehr. Auslastung unter 60 %: einer weniger. Eine Entscheidung wird erst
+// nach zwei gleichen Messungen in Folge umgesetzt (Hysterese). Der Regelfaden
+// ist ein eigener Faden, kein Arbeiter (er misst sich sonst selbst).
+//
+// Abschaltbar: RtReglerAus() setzt wieder alle Arbeiter aktiv.
+
+// Summe utime+stime des Prozesses in hundertstel Sekunden (USER_HZ = 100).
+fn _cpuHundertstel(): int64 {
+  var puf: int64 = alloc(4096);
+  var n: int64 = CpuSysfsLies("/proc/self/stat"c, puf, 4096);
+  if (n <= 0) { return -1; }
+  // nach der schliessenden Klammer des Namens beginnen; Felder sind Leerzeichen-getrennt
+  var i: int64 := n - 1;
+  while (i > 0 && peek8(puf + i) != 41) { i := i - 1; }   // ')'
+  var feld: int64 := 0;
+  var summe: int64 := 0;
+  var wert: int64 := 0;
+  var inZiffer: int64 := 0;
+  var j: int64 := i + 1;
+  while (j < n) {
+    var c: int64 := peek8(puf + j);
+    if (c == 32) {
+      if (inZiffer == 1) {
+        feld := feld + 1;
+        if (feld == 12 || feld == 13) { summe := summe + wert; }
+      }
+      wert := 0;
+      inZiffer := 0;
+    } else {
+      wert := wert * 10 + (c - 48);
+      inZiffer := 1;
+    }
+    j := j + 1;
+  }
+  return summe;
+}
+
+fn _reglerSchleife(arg: int64): int64 {
+  var letzteCpu: int64 = _cpuHundertstel();
+  var letzteZeit: int64 = GetUptimeHundertstel();
+  var vor: int64 = 0;
+  var treffer: int64 = 0;
+  while (atomic_load(rtReglerP) == 1) {
+    sleep(100);
+    var cpu: int64 = _cpuHundertstel();
+    var zeit: int64 = GetUptimeHundertstel();
+    var dt: int64 = zeit - letzteZeit;
+    var dc: int64 = cpu - letzteCpu;
+    letzteCpu := cpu;
+    letzteZeit := zeit;
+    var aktiv: int64 = atomic_load(rtAktivP);
+    if (dt > 0 && cpu >= 0) {
+      var auslastung: int64 = (dc * 100) / (dt * aktiv);
+      var neu: int64 = 0;
+      if (atomic_load(rtOffenP) >= aktiv && aktiv < rtN) {
+        neu := 1;
+      } else if (auslastung < 60 && aktiv > 1) {
+        neu := -1;
+      }
+      if (neu != 0 && neu == vor) {
+        treffer := treffer + 1;
+      } else {
+        vor := neu;
+        treffer := 1;
+      }
+      if (neu != 0 && treffer >= 2) {
+        atomic_store(rtAktivP, aktiv + neu);
+        atomic_fetch_add(rtAenderungP, 1);
+        atomic_fetch_add(rtGenP, 1);
+        Futex2WakeAll(rtGenP, FUTEX2_SIZE_U32 | FUTEX2_PRIVATE);
+        vor := 0;
+        treffer := 0;
+      }
+    }
+  }
+  atomic_store(rtAktivP, rtN);
+  atomic_fetch_add(rtGenP, 1);
+  Futex2WakeAll(rtGenP, FUTEX2_SIZE_U32 | FUTEX2_PRIVATE);
+  return 0;
+}
+
+// Regler einschalten (Pool muss laufen). 0 bei Erfolg, -1 ohne Pool, -2 wenn schon an.
+pub fn RtReglerAn(): int64 {
+  if (rtStatus != 1) { return -1; }
+  if (atomic_cas(rtReglerP, 0, 1) != 0) { return -2; }
+  var t: Thread = ThreadCreate(_reglerSchleife as int64, 0);
+  if (t.handle == 0) {
+    atomic_store(rtReglerP, 0);
+    return -3;
+  }
+  return 0;
+}
+
+// Regler ausschalten: alle Arbeiter wieder aktiv (Verhalten wie ohne Regler).
+pub fn RtReglerAus(): void {
+  atomic_store(rtReglerP, 0);
+  atomic_store(rtAktivP, rtN);
+  atomic_fetch_add(rtGenP, 1);
+  Futex2WakeAll(rtGenP, FUTEX2_SIZE_U32 | FUTEX2_PRIVATE);
+}
+
+// Aktive Arbeiterzahl im Augenblick.
+pub fn RtAktiv(): int64 {
+  return atomic_load(rtAktivP);
+}
+
+// Zahl der Reglerentscheidungen seit dem Start.
+pub fn RtReglerAenderungen(): int64 {
+  return atomic_load(rtAenderungP);
 }
