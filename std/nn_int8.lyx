@@ -11,11 +11,21 @@
 // dasselbe Ergebnis; tests/dot_arm_2878_test.sh prueft das gegen eine
 // Python-Summe und misst, dass der Hardwareweg im Erzeugnis steht.
 //
-// Nicht enthalten (Folge-Issue, #2864): VNNI auf x86 (VPDPBUSD). qemu-x86_64
-// fuehrt die VNNI-Befehle nicht aus (gemessen in tests/dot_arm_2878_test.sh),
-// der Befehlspfad laesst sich dort also nicht nachweisen. Ebenso die
-// quantisierte Schicht von std.nn: das braucht eine Entscheidung ueber
-// Skalierung und Vorzeichen, die noch nicht getroffen ist.
+// Quantisierte Schicht (#2864): NnQuantSym und NnDenseS8 unten. Entschieden ist
+// die Form, die zum Befehl passt, den es heute gibt -- SYMMETRISCH, beide
+// Operanden s8, Nullpunkt 0:
+//   Aktivierung x: EINE Skala je Vektor, s_x = max|x| / 127
+//   Gewicht w:     EINE Skala je Zeile (je Ausgabekanal), s_w[r] = max|w_r| / 127
+//   Ausgabe:       y[r] = b[r] + s_w[r] * s_x * sum_i qw[r][i] * qx[i]
+// Die Summe ist der exakte int-Wert aus NnDotS8. Die Quantisierung selbst ist
+// der einzige Verlust: |y - y_f64| <= sum_i (|w_i| s_x/2 + |x_i| s_w/2 + s_w s_x/4),
+// und genau diese Schranke prueft tests/nn_int8_2864_test.sh.
+//
+// Nicht enthalten (Folge-Issue, #2864-VNNI): VPDPBUSD auf x86 ist u8 x s8, und
+// VPDPBUSD ist am Host/qemu nicht ausfuehrbar. Der x86-Weg laeuft heute ueber
+// den Software-Rueckfall aus NnDotS8. Die u8-Form braucht einen Versatz der
+// Aktivierungen (+128) und eine Korrektur -- das ist die Entscheidung, die das
+// Folge-Issue treffen muss, nicht dieser Schnitt.
 @description("int8 dot product for quantized networks: arm64 SDOT with a software fallback.")
 @author("Andreas Roene")
 @copyright("2026 Andreas Roene")
@@ -52,4 +62,46 @@ pub fn NnDotS8(a: int64, b: int64, n: int64): int64 {
         i += 1;
     }
     return sum;
+}
+
+// Symmetrische Quantisierung eines f64-Vektors (#2864). Skala s = max|x| / 127,
+// q[i] = Runden(x[i] / s) mit Rundung von der Null weg bei Halbzahlen, in
+// -127..127 (der Bereich ist symmetrisch; -128 bleibt frei). Rueckgabe s.
+// Der Nullvektor bekommt s = 1.0 und lauter Nullen, damit nichts durch 0 teilt.
+pub fn NnQuantSym(x: int64, n: int64, q: int64): f64 {
+    var mx: f64 := 0.0;
+    var i: int64 := 0;
+    while (i < n) {
+        var v: f64 = peekf64(x + i * 8);
+        if (v < 0.0) { v := 0.0 - v; }
+        if (v > mx) { mx := v; }
+        i += 1;
+    }
+    var s: f64 = 1.0;
+    if (mx > 0.0) { s := mx / 127.0; }
+    i := 0;
+    while (i < n) {
+        var r: f64 = peekf64(x + i * 8) / s;
+        var m: int64 = 0;
+        if (r < 0.0) { m := 0 - (fFloor(0.0 - r + 0.5) as int64); }
+        else         { m := fFloor(r + 0.5) as int64; }
+        poke8(q + i, m & 255);
+        i += 1;
+    }
+    return s;
+}
+
+// Quantisierte dichte Schicht (#2864): y[r] = b[r] + ws[r] * xs * dot(wq[r], xq)
+// fuer rows Zeilen zu je cols Gewichten. wq ist row-major, ws je Zeile, xq die
+// quantisierte Eingabe mit Skala xs, b und y sind f64-Vektoren. Die Summe je
+// Zeile ist der exakte int-Wert aus NnDotS8 (Weiche SDOT auf arm64 mit +dotprod,
+// sonst Software -- dieselbe Zahl).
+pub fn NnDenseS8(wq: int64, ws: int64, rows: int64, cols: int64, xq: int64, xs: f64, b: int64, y: int64): void {
+    var r: int64 = 0;
+    while (r < rows) {
+        var acc: int64 = NnDotS8(wq + r * cols, xq, cols);
+        var v: f64 = peekf64(b + r * 8) + peekf64(ws + r * 8) * xs * (acc as f64);
+        pokef64(y + r * 8, v);
+        r += 1;
+    }
 }

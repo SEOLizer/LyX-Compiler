@@ -89,9 +89,6 @@ print(f"riscv: {len(r_lin)} IDs")
 # Auf allen diesen Zielen bleibt der Aufruf der laute Panikzweig in ir_lower,
 # nicht ein stiller Ersatzwert.
 # 1.3.4M (Integration der ISA-Achsen #2879/#2886 und #2873/#2876/#2878), je ein Grund:
-#   riscv-only 561     aes_dec_block: auf riscv ueber AES64DS/AES64DSM (Zknd). Der arm64-
-#                      Linux-Zweig emittiert 561 (noch) nicht -- die md nennt AESD, der
-#                      Zweig fehlt; ehrlich als offene Luecke gefuehrt, nicht als Absicht.
 #   riscv-only 598/599 CLMUL/CLMULH (Zbc/Zbkc). arm64 hat das Gegenstueck als PMULL im
 #                      GHASH-Block (564), nicht als freies Mulitplikat.
 #   riscv-only 601..603 Zknh SHA256SIG1/SUM0/SUM1; arm64 rechnet SHA-256 ueber die
@@ -104,12 +101,17 @@ print(f"riscv: {len(r_lin)} IDs")
 #                      Einzelbefehle 598..603 und rechnet den Block in Lyx (std/crypto).
 #   arm64-only 796..799 FPCR/FPSR; riscv hat fcsr, aber keine gleich geschnittene API.
 #                      Ein riscv-Gegenstueck (frm/fflags) waere ein eigenes Issue.
+#   arm64-only 571..574 AES-Mehrblock (AESE/AESMC je Block in einer Rundenschleife, #2873 Teil 4);
+#                      riscv hat keine Mehrblock-API, nur die Einzelblockbefehle 560..563.
+#   arm64-only 850..852 SMMLA/UMMLA/USMMLA (FEAT_I8MM, #2878); x86 hat VPDPBUSD, keine
+#                      Matrixform. RISC-V hat dafuer nichts im Grundbestand.
 #   arm64-only 800..802 SDOT/UDOT/USDOT (FEAT_DotProd/I8MM); RISC-V hat bis Zvdot
 #                      Ganzzahl-Skalarproduktbefehl im Grundbestand (nicht gegengemessen).
 # Auf dem jeweils anderen Ziel bleibt der Aufruf der laute Panikzweig in ir_lower.
 erlaubt_nur_arm64 = {560, 562, 563, 567, 589, 590, 591, 592, 593, 595,
-                     564, 568, 796, 797, 798, 799, 800, 801, 802}
-erlaubt_nur_riscv = {561, 598, 599, 601, 602, 603, 604, 840, 841, 842, 843}
+                     564, 568, 796, 797, 798, 799, 800, 801, 802,
+                     571, 572, 573, 574, 850, 851, 852}
+erlaubt_nur_riscv = {598, 599, 601, 602, 603, 604, 840, 841, 842, 843}
 
 fehlt_arm64 = sorted((r_lin - a_lin) - erlaubt_nur_riscv)
 fehlt_riscv = sorted((a_lin - r_lin) - erlaubt_nur_arm64)
