@@ -163,6 +163,42 @@ for paar in "i386:linux-i386:0x08048000:55 89 e5" "arm32:linux-arm32:0x8000:00 4
   else nok "$tag: --map-file: $(grep -m1 '^error' "$TMP/km.$tag.log")"; fi
 done
 
+# 7. Print-Klassifikation (IR-Weg): Feldelement, Feld und Aufruf-Blatt im Ausdruck.
+#    Wert gegen x86-64, je Ziel; vorher: "Print/PrintLn kann den Typ ... nicht bestimmen".
+cat > "$SRC/prt.lyx" <<'LYXEOF'
+import src.std.alloc;
+pub type Huelle = class {
+  p: [3]pchar;
+  q: [3]int64;
+  tag: int64;
+}
+fn main(): int64 {
+  var h: Huelle := new Huelle();
+  h.q[1] := 22;
+  h.tag := 99;
+  PrintLn(h.q[1]);
+  PrintLn(h.q[1] - 2);
+  PrintLn(h.tag + h.q[1]);
+  var a: int64 := alloc(64);
+  poke32(a + 8, 40);
+  var x: int64 := 3;
+  PrintLn(peek32(a + 8) - x);
+  PrintLn(peek64(a + 8) * 2);
+  return 0;
+}
+LYXEOF
+if baue prt "" x64 && laufe prt x64 ""; then
+  for tg in linux-i386 linux-arm32; do
+    tag="${tg#linux-}"
+    if baue prt "$tg" "$tag"; then
+      if [ "$tag" = i386 ]; then run="$QEMU_I386"; else run="$QEMU_ARM"; fi
+      if laufe prt "$tag" "$run" && cmp -s "$TMP/prt.x64.out" "$TMP/prt.$tag.out"; then
+        ok "$tg: Print-Klassifikation (Feldelement, Feld, Aufruf-Blatt) gleiche Ausgabe wie x86-64"
+      else nok "$tg: Ausgabe weicht von x86-64 ab"; fi
+    else nok "$tg: Print-Klassifikation: $(grep -m1 'Print' "$TMP/prt.$tag.log")"; fi
+  done
+else nok "x86-64: prt laeuft nicht"; fi
+
 echo "---"
 echo "$PASS PASS / $FAIL FAIL"
 [ "$FAIL" -eq 0 ] || exit 1
