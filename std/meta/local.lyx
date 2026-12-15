@@ -1,0 +1,301 @@
+// std/meta/local.lyx
+// Bergsteigen mit Zufallsneustart (Issue #2850). Vergleichsmassstab fuer die
+// uebrigen Verfahren: jede Metaheuristik soll mit gleichem Aufwand besser sein.
+// Problemschnittstelle wie in std.meta.anneal (obj, nb, ctx).
+//
+// Neustart: Startpunkt r > 0 entsteht aus x0 durch walk Zufallsschritte der
+// Nachbarfunktion (kein eigener Zustandsraum-Generator). Gezaehlt werden
+// Zielfunktionsauswertungen; der Aufwand ist maxIter * nRestarts + walk-Schritte.
+
+unit std.meta.local;
+
+import std.alloc;
+import std.prob;
+import std.meta.problem;
+
+fn _localCopy(src: int64, dst: int64, sz: int64): void {
+  var i: int64 := 0;
+  while (i < sz) {
+    poke8(dst + i, peek8(src + i) & 255);
+    i := i + 1;
+  }
+}
+
+// Erste Verbesserung: Nachbar annehmen, wenn er den Zielwert senkt. Neustart
+// nRestarts mal; out erhaelt den besten Zustand, Rueckgabe der Bestwert.
+pub fn MetaHillClimbRandomRestart(sz: int64, x0: int64, obj: fn(int64, int64): f64, nb: fn(int64, int64, int64): void,
+                                  ctx: int64, maxIter: int64, nRestarts: int64, walk: int64, seed: int64, out: int64): f64 {
+  if (sz < 1 || maxIter < 0 || nRestarts < 1 || walk < 0) {
+    PrintStr("std.meta: MetaHillClimbRandomRestart: ungueltige Parameter\n"c);
+    exit(1);
+  }
+  ProbSeed(seed);
+  var cur: int64 = alloc(sz);
+  var cand: int64 = alloc(sz);
+  var bestS: int64 = alloc(sz);
+  if (cur == 0 || cand == 0 || bestS == 0) { PrintStr("std.meta: alloc fehlgeschlagen\n"c); exit(1); }
+  var bestF: f64 = 0.0;
+  var r: int64 := 0;
+  while (r < nRestarts) {
+    _localCopy(x0, cur, sz);
+    var w: int64 := 0;
+    while (r > 0 && w < walk) {
+      nb(cur, cand, ctx);
+      _localCopy(cand, cur, sz);
+      w := w + 1;
+    }
+    MetaEvalCount();
+    var fcur: f64 = obj(cur, ctx);
+    var it: int64 := 0;
+    while (it < maxIter) {
+      nb(cur, cand, ctx);
+      MetaEvalCount();
+      var fc: f64 = obj(cand, ctx);
+      if (fc < fcur) {
+        _localCopy(cand, cur, sz);
+        fcur := fc;
+      }
+      it := it + 1;
+    }
+    if (r == 0 || fcur < bestF) {
+      bestF := fcur;
+      _localCopy(cur, bestS, sz);
+    }
+    r := r + 1;
+  }
+  _localCopy(bestS, out, sz);
+  free(cur, sz);
+  free(cand, sz);
+  free(bestS, sz);
+  return bestF;
+}
+
+// ---------------------------------------------------------------------------
+// Handle-Fassungen (Issue #2850). Sie laufen ueber MetaProblem, zaehlen jede
+// Zielfunktionsauswertung im gemeinsamen Zaehler und setzen den Status am
+// Problem. Nachbarschaft wie in std.meta.tabu: count Zuege, nbh(src, idx,
+// dst, ctx) -> bool (false = Zug ungueltig, wird uebergangen).
+// ---------------------------------------------------------------------------
+
+// Status des letzten Abstiegs in _lcFirst.
+var _lcStat: int64 := 0;
+
+// Abstieg mit erster Verbesserung: cur wird verbessert, bis kein Zug der
+// Nachbarschaft den Wert senkt (lokales Optimum) oder maxIter Zuege
+// angenommen sind (META_STATUS_BUDGET). Rueckgabe: Zielwert von cur.
+fn _lcFirst(p: int64, count: int64, nbh: fn(int64, int64, int64, int64): bool,
+            cur: int64, cand: int64, maxIter: int64): f64 {
+  var ctx: int64 = MetaProblemContext(p);
+  var sz: int64 = MetaProblemSize(p);
+  var fcur: f64 = MetaProblemValue(p, cur);
+  var moves: int64 := 0;
+  var improved: bool = true;
+  _lcStat := META_STATUS_LOCAL();
+  while (improved) {
+    improved := false;
+    var idx: int64 := 0;
+    while (idx < count) {
+      if (nbh(cur, idx, cand, ctx)) {
+        var fc: f64 = MetaProblemValue(p, cand);
+        if (fc < fcur) {
+          _localCopy(cand, cur, sz);
+          fcur := fc;
+          improved := true;
+          moves := moves + 1;
+          if (moves >= maxIter) { _lcStat := META_STATUS_BUDGET(); return fcur; }
+        }
+      }
+      idx := idx + 1;
+    }
+  }
+  return fcur;
+}
+
+// Steilster Anstieg: je Schritt die vollstaendige Nachbarschaft, der beste
+// verbessernde Zug wird angenommen. best ist Arbeitspuffer.
+fn _lcSteepest(p: int64, count: int64, nbh: fn(int64, int64, int64, int64): bool,
+               cur: int64, cand: int64, best: int64, maxIter: int64): f64 {
+  var ctx: int64 = MetaProblemContext(p);
+  var sz: int64 = MetaProblemSize(p);
+  var fcur: f64 = MetaProblemValue(p, cur);
+  var moves: int64 := 0;
+  var go: bool = true;
+  _lcStat := META_STATUS_LOCAL();
+  while (go) {
+    var have: bool = false;
+    var fbest: f64 = fcur;
+    var idx: int64 := 0;
+    while (idx < count) {
+      if (nbh(cur, idx, cand, ctx)) {
+        var fc: f64 = MetaProblemValue(p, cand);
+        if (fc < fbest) {
+          fbest := fc;
+          _localCopy(cand, best, sz);
+          have := true;
+        }
+      }
+      idx := idx + 1;
+    }
+    if (have) {
+      _localCopy(best, cur, sz);
+      fcur := fbest;
+      moves := moves + 1;
+      if (moves >= maxIter) { _lcStat := META_STATUS_BUDGET(); return fcur; }
+    } else {
+      go := false;
+    }
+  }
+  return fcur;
+}
+
+fn _lcCheck(count: int64, maxIter: int64, who: pchar): void {
+  if (count < 0 || maxIter < 0) {
+    PrintStr("std.meta: "c); PrintStr(who); PrintStr(": count oder maxIter negativ\n"c);
+    exit(1);
+  }
+}
+
+// Erste Verbesserung ab x0 bis zum lokalen Optimum oder maxIter Zuegen.
+pub fn MetaHillClimbP(p: int64, count: int64, nbh: fn(int64, int64, int64, int64): bool,
+                      x0: int64, maxIter: int64, out: int64): f64 {
+  _lcCheck(count, maxIter, "MetaHillClimbP"c);
+  var sz: int64 = MetaProblemSize(p);
+  var cur: int64 = alloc(sz);
+  var cand: int64 = alloc(sz);
+  if (cur == 0 || cand == 0) { PrintStr("std.meta: alloc fehlgeschlagen\n"c); exit(1); }
+  _localCopy(x0, cur, sz);
+  var f: f64 = _lcFirst(p, count, nbh, cur, cand, maxIter);
+  MetaProblemSetStatus(p, _lcStat);
+  _localCopy(cur, out, sz);
+  free(cur, sz);
+  free(cand, sz);
+  return f;
+}
+
+// Steilster Anstieg ueber die vollstaendige Nachbarschaft.
+pub fn MetaHillClimbSteepestP(p: int64, count: int64, nbh: fn(int64, int64, int64, int64): bool,
+                              x0: int64, maxIter: int64, out: int64): f64 {
+  _lcCheck(count, maxIter, "MetaHillClimbSteepestP"c);
+  var sz: int64 = MetaProblemSize(p);
+  var cur: int64 = alloc(sz);
+  var cand: int64 = alloc(sz);
+  var best: int64 = alloc(sz);
+  if (cur == 0 || cand == 0 || best == 0) { PrintStr("std.meta: alloc fehlgeschlagen\n"c); exit(1); }
+  _localCopy(x0, cur, sz);
+  var f: f64 = _lcSteepest(p, count, nbh, cur, cand, best, maxIter);
+  MetaProblemSetStatus(p, _lcStat);
+  _localCopy(cur, out, sz);
+  free(cur, sz);
+  free(cand, sz);
+  free(best, sz);
+  return f;
+}
+
+// Bergsteigen mit Zufallsneustart: nRestarts Startzustaende ueber
+// MetaProblemRandom (kein Gehen vom Startpunkt), je erste Verbesserung.
+// Vergleichsmassstab fuer alle uebrigen Verfahren bei gleichem Aufwand.
+pub fn MetaHillClimbRandomRestartP(p: int64, count: int64, nbh: fn(int64, int64, int64, int64): bool,
+                                   maxIter: int64, nRestarts: int64, seed: int64, out: int64): f64 {
+  _lcCheck(count, maxIter, "MetaHillClimbRandomRestartP"c);
+  if (nRestarts < 1) { PrintStr("std.meta: nRestarts < 1\n"c); exit(1); }
+  ProbSeed(seed);
+  var sz: int64 = MetaProblemSize(p);
+  var cur: int64 = alloc(sz);
+  var cand: int64 = alloc(sz);
+  var bestS: int64 = alloc(sz);
+  if (cur == 0 || cand == 0 || bestS == 0) { PrintStr("std.meta: alloc fehlgeschlagen\n"c); exit(1); }
+  var agg: int64 = META_STATUS_LOCAL();
+  var bestF: f64 = 0.0;
+  var r: int64 := 0;
+  while (r < nRestarts) {
+    if (!MetaProblemRandom(p, cur)) { PrintStr("std.meta: Zufallszustand nicht moeglich\n"c); exit(1); }
+    var f: f64 = _lcFirst(p, count, nbh, cur, cand, maxIter);
+    if (_lcStat == META_STATUS_BUDGET()) { agg := META_STATUS_BUDGET(); }
+    if (r == 0 || f < bestF) {
+      bestF := f;
+      _localCopy(cur, bestS, sz);
+    }
+    r := r + 1;
+  }
+  MetaProblemSetStatus(p, agg);
+  _localCopy(bestS, out, sz);
+  free(cur, sz);
+  free(cand, sz);
+  free(bestS, sz);
+  return bestF;
+}
+
+// Iterierte lokale Suche: Abstieg, dann rounds-mal Stoerung perturb(src, dst,
+// ctx) (false = keine Stoerung moeglich) und erneuter Abstieg. Nur
+// Verbesserungen des besten Zustands werden angenommen. Ende durch die
+// Rundenzahl, daher META_STATUS_BUDGET. Die Stoerung muss ueber die
+// Nachbarschaft des Abstiegs hinausgehen (z.B. Doppelbruecke bei TSP): ein
+// Zug aus derselben Nachbarschaft wird vom Abstieg sofort rueckgaengig gemacht.
+pub fn MetaIteratedLocalSearchP(p: int64, count: int64, nbh: fn(int64, int64, int64, int64): bool,
+                                x0: int64, perturb: fn(int64, int64, int64): bool, rounds: int64,
+                                seed: int64, out: int64): f64 {
+  _lcCheck(count, rounds, "MetaIteratedLocalSearchP"c);
+  var ctx: int64 = MetaProblemContext(p);
+  ProbSeed(seed);
+  var sz: int64 = MetaProblemSize(p);
+  var work: int64 = alloc(sz);
+  var cand: int64 = alloc(sz);
+  var tmp: int64 = alloc(sz);
+  var bestS: int64 = alloc(sz);
+  if (work == 0 || cand == 0 || tmp == 0 || bestS == 0) { PrintStr("std.meta: alloc fehlgeschlagen\n"c); exit(1); }
+  var cap: int64 = 1000000000;
+  _localCopy(x0, work, sz);
+  var bestF: f64 = _lcFirst(p, count, nbh, work, cand, cap);
+  _localCopy(work, bestS, sz);
+  var rd: int64 := 0;
+  while (rd < rounds) {
+    _localCopy(bestS, work, sz);
+    if (perturb(work, tmp, ctx)) { _localCopy(tmp, work, sz); }
+    var f: f64 = _lcFirst(p, count, nbh, work, cand, cap);
+    if (f < bestF) {
+      bestF := f;
+      _localCopy(work, bestS, sz);
+    }
+    rd := rd + 1;
+  }
+  MetaProblemSetStatus(p, META_STATUS_BUDGET());
+  _localCopy(bestS, out, sz);
+  free(work, sz);
+  free(cand, sz);
+  free(tmp, sz);
+  free(bestS, sz);
+  return bestF;
+}
+
+// Variable Nachbarschaftssuche. nbhs ist ein Feld aus k Paaren (Zugzahl bei
+// +0, Nachbarschaftsfunktion bei +8, je 16 Byte). Nach jeder Verbesserung
+// beginnt die Suche wieder bei der ersten Nachbarschaft; sie endet, wenn
+// keine der k Nachbarschaften mehr verbessert.
+pub fn MetaVnd(p: int64, x0: int64, nbhs: int64, k: int64, maxIter: int64, out: int64): f64 {
+  _lcCheck(k, maxIter, "MetaVnd"c);
+  var sz: int64 = MetaProblemSize(p);
+  var cur: int64 = alloc(sz);
+  var cand: int64 = alloc(sz);
+  if (cur == 0 || cand == 0) { PrintStr("std.meta: alloc fehlgeschlagen\n"c); exit(1); }
+  _localCopy(x0, cur, sz);
+  var fcur: f64 = MetaProblemValue(p, cur);
+  var agg: int64 = META_STATUS_LOCAL();
+  var l: int64 := 0;
+  while (l < k) {
+    var cnt: int64 = peek64(nbhs + l * 16);
+    var nb: fn(int64, int64, int64, int64): bool := peek64(nbhs + l * 16 + 8) as fn(int64, int64, int64, int64): bool;
+    var f: f64 = _lcFirst(p, cnt, nb, cur, cand, maxIter);
+    if (_lcStat == META_STATUS_BUDGET()) { agg := META_STATUS_BUDGET(); }
+    if (f < fcur) {
+      fcur := f;
+      l := 0;
+    } else {
+      l := l + 1;
+    }
+  }
+  MetaProblemSetStatus(p, agg);
+  _localCopy(cur, out, sz);
+  free(cur, sz);
+  free(cand, sz);
+  return fcur;
+}

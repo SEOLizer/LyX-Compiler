@@ -1,0 +1,527 @@
+// std.fem.refine: Verfeinerung von Gittern aus std.fem.mesh.
+//
+// MeshRefineUniform(m): gleichmaessig. Dreieck (Art 1) in vier, Viereck (Art 3) in vier,
+//   Tetraeder (Art 5) in acht Teile. Eingabe bleibt unveraendert, Ergebnis ist neu.
+// MeshRefineMarked(m, marks): lokal, marks[e] = 1 markiert Element e.
+//   Dreieck (rot-gruen): Dreieck mit drei oder zwei gesplitteten Kanten wird rot (vier Kinder),
+//   mit genau einer gesplitteten Kante gruen (zwei Kinder). Wiederholung bis Fixpunkt.
+//   Viereck und Tetraeder: Abschluss per Ausbreitung (siehe dort).
+//
+// Gemeinsame Kantenmittelpunkte: Kantentabelle mit Schluessel (min, max) der Knoten.
+// Jede Kante bekommt hoechstens einen neuen Knoten.
+//
+// Konformitaet Tetraeder: die acht Kinder teilen jede Seitenflaeche in vier Dreiecke, und
+// die Mittelpunkte jeder Kante sind global eindeutig. Die Diagonale im Oktaeder liegt im
+// Inneren des Elements und beruehrt keine Nachbarseite, daher ist ihre Wahl fuer die
+// Konformitaet ohne Belang. Gewaehlt wird die kuerzeste Diagonale (Formqualitaet), nicht
+// eine gemeinsame ueber Nachbarn.
+//
+// Fehlercodes FemRefineLastError(): 0 ok, 1 Elementart ohne Verfeinerung (Tri6, Quad8,
+// Tet10), 2 Eingabegitter besteht MeshCheck nicht, 3 Ergebnis besteht MeshCheck nicht
+// (interner Fehler), 4 m == 0.
+
+unit std.fem.refine;
+
+import std.alloc;
+import std.math;
+import std.fem.mesh;
+
+var _femrefErr: int64 := 0;
+var _femrefKind: int64 := 0;     // Elementart der Eingabe
+var _femrefNed: int64 := 0;      // Kanten je Element (Dreieck 3, Viereck 4, Tetraeder 6)
+var _femrefHead: int64 := 0;     // je Knoten erste Kante der Liste, -1 leer
+var _femrefNext: int64 := 0;     // je Kante naechste Kante der Liste am kleineren Knoten
+var _femrefEa: int64 := 0;       // je Kante kleiner Knoten
+var _femrefEb: int64 := 0;       // je Kante groesserer Knoten
+var _femrefNE: int64 := 0;       // Anzahl Kanten
+var _femrefElEdge: int64 := 0;   // je Element und lokaler Kante die Kantennummer
+var _femrefSplit: int64 := 0;    // je Kante 1 = gesplittet
+var _femrefMid: int64 := 0;      // je Kante neuer Knotenindex (-1 wenn nicht gesplittet)
+var _femrefRef: int64 := 0;      // je Element 1 = ganz verfeinert (Viereck, Tetraeder)
+var _femrefCen: int64 := 0;      // je Element Mittelpunkt-Knoten (verfeinertes Viereck)
+
+pub fn FemRefineLastError(): int64 { return _femrefErr; }
+
+// Lokale Eckenpaare der Kante k (Dreieck, Viereck, Tetraeder mit Kanten 01,02,03,12,13,23)
+fn _femrefPairA(kind: int64, k: int64): int64 {
+  if (kind == 5) {
+    if (k < 3) { return 0; }
+    if (k < 5) { return 1; }
+    return 2;
+  }
+  return k;
+}
+
+fn _femrefPairB(kind: int64, k: int64): int64 {
+  if (kind == 5) {
+    if (k == 0) { return 1; }
+    if (k == 1) { return 2; }
+    if (k == 2) { return 3; }
+    if (k == 3) { return 2; }
+    if (k == 4) { return 3; }
+    return 3;
+  }
+  if (kind == 3) { return (k + 1) % 4; }
+  return (k + 1) % 3;
+}
+
+fn _femrefNedOf(kind: int64): int64 {
+  if (kind == 5) { return 6; }
+  if (kind == 3) { return 4; }
+  return 3;
+}
+
+// Kante (a, b) suchen, bei fehlendem Eintrag neu anlegen. Gemeinsame Kanten bekommen so
+// dieselbe Nummer und damit denselben Mittelpunkt.
+fn _femrefEdge(a: int64, b: int64): int64 {
+  var lo: int64 := a;
+  var hi: int64 := b;
+  if (b < a) { lo := b; hi := a; }
+  var f: int64 := peek64(_femrefHead + lo * 8);
+  while (f >= 0) {
+    if (peek64(_femrefEa + f * 8) == lo && peek64(_femrefEb + f * 8) == hi) { return f; }
+    f := peek64(_femrefNext + f * 8);
+  }
+  f := _femrefNE;
+  poke64(_femrefEa + f * 8, lo);
+  poke64(_femrefEb + f * 8, hi);
+  poke64(_femrefNext + f * 8, peek64(_femrefHead + lo * 8));
+  poke64(_femrefHead + lo * 8, f);
+  _femrefNE := f + 1;
+  return f;
+}
+
+// Kantentabelle ueber alle Elemente: je Element die Kantennummern in _femrefElEdge
+fn _femrefBuildEdges(m: int64): void {
+  var kind: int64 := MeshKind(m);
+  var nn: int64 := MeshNodeCount(m);
+  var ne: int64 := MeshElemCount(m);
+  var ned: int64 := _femrefNedOf(kind);
+  _femrefKind := kind;
+  _femrefNed := ned;
+  _femrefHead := alloc(nn * 8);
+  var i: int64 := 0;
+  while (i < nn) { poke64(_femrefHead + i * 8, 0 - 1); i := i + 1; }
+  var cap: int64 := ne * ned;
+  _femrefNext := alloc(cap * 8);
+  _femrefEa := alloc(cap * 8);
+  _femrefEb := alloc(cap * 8);
+  _femrefElEdge := alloc(cap * 8);
+  _femrefNE := 0;
+  var e: int64 := 0;
+  while (e < ne) {
+    var k: int64 := 0;
+    while (k < ned) {
+      var a: int64 := MeshElemNode(m, e, _femrefPairA(kind, k));
+      var b: int64 := MeshElemNode(m, e, _femrefPairB(kind, k));
+      poke64(_femrefElEdge + (e * ned + k) * 8, _femrefEdge(a, b));
+      k := k + 1;
+    }
+    e := e + 1;
+  }
+}
+
+fn _femrefZeroed(n: int64): int64 {
+  var p: int64 := alloc(n * 8);
+  var i: int64 := 0;
+  while (i < n) { poke64(p + i * 8, 0); i := i + 1; }
+  return p;
+}
+
+fn _femrefFreeAll(m: int64): void {
+  var ne: int64 := MeshElemCount(m);
+  var cap: int64 := ne * _femrefNed;
+  free(_femrefHead, MeshNodeCount(m) * 8);
+  free(_femrefNext, cap * 8);
+  free(_femrefEa, cap * 8);
+  free(_femrefEb, cap * 8);
+  free(_femrefElEdge, cap * 8);
+  free(_femrefSplit, cap * 8);
+  free(_femrefMid, cap * 8);
+  free(_femrefRef, ne * 8);
+  free(_femrefCen, ne * 8);
+}
+
+// Kante k des Elements e gesplittet?
+fn _femrefSplitAt(e: int64, k: int64): bool {
+  return peek64(_femrefSplit + peek64(_femrefElEdge + (e * _femrefNed + k) * 8) * 8) == 1;
+}
+
+// Anzahl gesplitteter Kanten eines Dreiecks
+fn _femrefTriCnt(e: int64): int64 {
+  var c: int64 := 0;
+  var k: int64 := 0;
+  while (k < 3) {
+    if (_femrefSplitAt(e, k)) { c := c + 1; }
+    k := k + 1;
+  }
+  return c;
+}
+
+// Neuer Mittelpunktknoten der lokalen Kante k von Element e
+fn _femrefMidAt(e: int64, k: int64): int64 {
+  return peek64(_femrefMid + peek64(_femrefElEdge + (e * _femrefNed + k) * 8) * 8);
+}
+
+// Rot-gruen-Abschluss fuer Dreiecke. Startmarkierung: Kanten markierter Dreiecke splitten.
+// Dann: Dreieck mit zwei gesplitteten Kanten wird rot (alle drei), bis keine Aenderung mehr.
+// Eine Kante bleibt nur dann allein gesplittet, wenn das Dreieck gruen wird.
+fn _femrefTriClosure(marks: int64, ne: int64): void {
+  var f: int64 := 0;
+  while (f < _femrefNE) { poke64(_femrefSplit + f * 8, 0); f := f + 1; }
+  var e: int64 := 0;
+  while (e < ne) {
+    if (peek64(marks + e * 8) != 0) {
+      var k: int64 := 0;
+      while (k < 3) {
+        poke64(_femrefSplit + peek64(_femrefElEdge + (e * 3 + k) * 8) * 8, 1);
+        k := k + 1;
+      }
+    }
+    e := e + 1;
+  }
+  var changed: bool := true;
+  while (changed) {
+    changed := false;
+    e := 0;
+    while (e < ne) {
+      if (_femrefTriCnt(e) == 2) {
+        var k2: int64 := 0;
+        while (k2 < 3) {
+          poke64(_femrefSplit + peek64(_femrefElEdge + (e * 3 + k2) * 8) * 8, 1);
+          k2 := k2 + 1;
+        }
+        changed := true;
+      }
+      e := e + 1;
+    }
+  }
+}
+
+// Abschluss fuer Viereck und Tetraeder per Ausbreitung ueber Kanten. Verfeinerte Elemente
+// splitten alle ihre Kanten; jedes Element mit einer gesplitteten Kante wird ganz verfeinert.
+// Ohne das entstuende ein haengender Knoten auf der gemeinsamen Kante (MeshCheck sieht das
+// im 3D-Fall nicht).
+fn _femrefQuadTetClosure(ne: int64): void {
+  var changed: bool := true;
+  while (changed) {
+    changed := false;
+    var e: int64 := 0;
+    while (e < ne) {
+      if (peek64(_femrefRef + e * 8) == 1) {
+        var k: int64 := 0;
+        while (k < _femrefNed) {
+          poke64(_femrefSplit + peek64(_femrefElEdge + (e * _femrefNed + k) * 8) * 8, 1);
+          k := k + 1;
+        }
+      }
+      e := e + 1;
+    }
+    e := 0;
+    while (e < ne) {
+      if (peek64(_femrefRef + e * 8) == 0) {
+        var k2: int64 := 0;
+        while (k2 < _femrefNed) {
+          if (_femrefSplitAt(e, k2)) {
+            poke64(_femrefRef + e * 8, 1);
+            changed := true;
+            k2 := _femrefNed;
+          }
+          k2 := k2 + 1;
+        }
+      }
+      e := e + 1;
+    }
+  }
+}
+
+// Anzahl Kinder eines Elements im Ergebnis
+fn _femrefChildren(e: int64): int64 {
+  if (_femrefKind == 1) {
+    var c: int64 := _femrefTriCnt(e);
+    if (c == 0) { return 1; }
+    if (c == 1) { return 2; }
+    return 4;
+  }
+  if (peek64(_femrefRef + e * 8) == 0) { return 1; }
+  if (_femrefKind == 3) { return 4; }
+  return 8;
+}
+
+// Vorzeichenmuster der Oktaeder-Diagonalen: Diagonale d verbindet die Mittelpunkte der
+// Kantenpaare (01,23), (02,13), (03,12) fuer d = 0, 1, 2. Die Summe der Eckenvektoren mit
+// diesem Muster ergibt den Diagonalvektor, dessen Betrag bestimmt die Wahl (_femrefDiag).
+fn _femrefNegCorner(d: int64, i: int64): bool {
+  if (d == 0) { return i >= 2; }
+  if (d == 1) { return i == 1 || i == 3; }
+  return i == 1 || i == 2;
+}
+
+fn _femrefDiag(m: int64, e: int64): int64 {
+  var best: int64 := 0;
+  var bestL: f64 := 0.0;
+  var d: int64 := 0;
+  while (d < 3) {
+    var l: f64 := 0.0;
+    var c: int64 := 0;
+    while (c < 3) {
+      var s: f64 := 0.0;
+      var i: int64 := 0;
+      while (i < 4) {
+        var t: f64 := MeshNodeCoord(m, MeshElemNode(m, e, i), c);
+        if (_femrefNegCorner(d, i)) { s := s - t; } else { s := s + t; }
+        i := i + 1;
+      }
+      l := l + s * s;
+      c := c + 1;
+    }
+    if (d == 0 || l < bestL) { best := d; bestL := l; }
+    d := d + 1;
+  }
+  return best;
+}
+
+fn _femrefSet4(out: int64, w: int64, a: int64, b: int64, c: int64, d: int64): void {
+  MeshSetElemNode(out, w, 0, a);
+  MeshSetElemNode(out, w, 1, b);
+  MeshSetElemNode(out, w, 2, c);
+  MeshSetElemNode(out, w, 3, d);
+}
+
+// Tetraeder-Orientierung wie in MeshBoxTet: negatives Mass, dann Knoten 2 und 3 tauschen
+fn _femrefFixTet(out: int64, w: int64): void {
+  if (MeshElemMeasure(out, w) < 0.0) {
+    var t: int64 := MeshElemNode(out, w, 2);
+    MeshSetElemNode(out, w, 2, MeshElemNode(out, w, 3));
+    MeshSetElemNode(out, w, 3, t);
+  }
+}
+
+// Kinder eines Elements e in out ab Position w schreiben; Rueckgabe neue Position.
+fn _femrefFill(m: int64, out: int64, e: int64, w: int64): int64 {
+  var kind: int64 := _femrefKind;
+  if (kind == 1) {
+    var a0: int64 := MeshElemNode(m, e, 0);
+    var a1: int64 := MeshElemNode(m, e, 1);
+    var a2: int64 := MeshElemNode(m, e, 2);
+    var cnt: int64 := _femrefTriCnt(e);
+    if (cnt == 0) {
+      MeshSetElem(out, w, a0, a1, a2);
+      return w + 1;
+    }
+    if (cnt == 1) {
+      // gruen: die gesplittete Kante k, Kinder (a, M, c) und (M, b, c)
+      var k1: int64 := 0;
+      if (_femrefSplitAt(e, 1)) { k1 := 1; }
+      if (_femrefSplitAt(e, 2)) { k1 := 2; }
+      var ka: int64 := MeshElemNode(m, e, k1);
+      var kb: int64 := MeshElemNode(m, e, (k1 + 1) % 3);
+      var kc: int64 := MeshElemNode(m, e, (k1 + 2) % 3);
+      var mm: int64 := _femrefMidAt(e, k1);
+      MeshSetElem(out, w, ka, mm, kc);
+      MeshSetElem(out, w + 1, mm, kb, kc);
+      return w + 2;
+    }
+    // rot: vier Kinder, Eckkinder und Mittelkind
+    var p0: int64 := _femrefMidAt(e, 0);
+    var p1: int64 := _femrefMidAt(e, 1);
+    var p2: int64 := _femrefMidAt(e, 2);
+    MeshSetElem(out, w, a0, p0, p2);
+    MeshSetElem(out, w + 1, p0, a1, p1);
+    MeshSetElem(out, w + 2, p2, p1, a2);
+    MeshSetElem(out, w + 3, p0, p1, p2);
+    return w + 4;
+  }
+  if (peek64(_femrefRef + e * 8) == 0) {
+    _femrefSet4(out, w, MeshElemNode(m, e, 0), MeshElemNode(m, e, 1), MeshElemNode(m, e, 2), MeshElemNode(m, e, 3));
+    if (kind == 5) {
+      _femrefFixTet(out, w);
+    }
+    return w + 1;
+  }
+  if (kind == 3) {
+    var q0: int64 := MeshElemNode(m, e, 0);
+    var q1: int64 := MeshElemNode(m, e, 1);
+    var q2: int64 := MeshElemNode(m, e, 2);
+    var q3: int64 := MeshElemNode(m, e, 3);
+    var c: int64 := peek64(_femrefCen + e * 8);
+    var e0: int64 := _femrefMidAt(e, 0);
+    var e1: int64 := _femrefMidAt(e, 1);
+    var e2: int64 := _femrefMidAt(e, 2);
+    var e3: int64 := _femrefMidAt(e, 3);
+    _femrefSet4(out, w, q0, e0, c, e3);
+    _femrefSet4(out, w + 1, e0, q1, e1, c);
+    _femrefSet4(out, w + 2, c, e1, q2, e2);
+    _femrefSet4(out, w + 3, e3, c, e2, q3);
+    return w + 4;
+  }
+  // Tetraeder: Eckkinder, dann Oktaeder mit der kuerzesten Diagonale in vier Teile
+  var v0: int64 := MeshElemNode(m, e, 0);
+  var v1: int64 := MeshElemNode(m, e, 1);
+  var v2: int64 := MeshElemNode(m, e, 2);
+  var v3: int64 := MeshElemNode(m, e, 3);
+  // Kanten: 0=01, 1=02, 2=03, 3=12, 4=13, 5=23
+  var m01: int64 := _femrefMidAt(e, 0);
+  var m02: int64 := _femrefMidAt(e, 1);
+  var m03: int64 := _femrefMidAt(e, 2);
+  var m12: int64 := _femrefMidAt(e, 3);
+  var m13: int64 := _femrefMidAt(e, 4);
+  var m23: int64 := _femrefMidAt(e, 5);
+  _femrefSet4(out, w, v0, m01, m02, m03);
+  _femrefSet4(out, w + 1, v1, m01, m12, m13);
+  _femrefSet4(out, w + 2, v2, m02, m12, m23);
+  _femrefSet4(out, w + 3, v3, m03, m13, m23);
+  var pp: int64 := m01;
+  var qq: int64 := m23;
+  var r0: int64 := m02;
+  var r1: int64 := m03;
+  var r2: int64 := m13;
+  var r3: int64 := m12;
+  var d: int64 := _femrefDiag(m, e);
+  if (d == 1) { pp := m02; qq := m13; r0 := m01; r1 := m03; r2 := m23; r3 := m12; }
+  if (d == 2) { pp := m03; qq := m12; r0 := m01; r1 := m02; r2 := m23; r3 := m13; }
+  _femrefSet4(out, w + 4, pp, qq, r0, r1);
+  _femrefSet4(out, w + 5, pp, qq, r1, r2);
+  _femrefSet4(out, w + 6, pp, qq, r2, r3);
+  _femrefSet4(out, w + 7, pp, qq, r3, r0);
+  var j: int64 := 0;
+  while (j < 8) { _femrefFixTet(out, w + j); j := j + 1; }
+  return w + 8;
+}
+
+// Ergebnis aufbauen: Knoten (Eingabe, Kantenmitten, Flaechenmitten), dann Elemente
+fn _femrefEmit(m: int64): int64 {
+  var kind: int64 := _femrefKind;
+  var nn: int64 := MeshNodeCount(m);
+  var ne: int64 := MeshElemCount(m);
+  var dm: int64 := MeshDim(m);
+  var nSplit: int64 := 0;
+  var f: int64 := 0;
+  while (f < _femrefNE) {
+    if (peek64(_femrefSplit + f * 8) == 1) {
+      poke64(_femrefMid + f * 8, nn + nSplit);
+      nSplit := nSplit + 1;
+    } else {
+      poke64(_femrefMid + f * 8, 0 - 1);
+    }
+    f := f + 1;
+  }
+  var nCen: int64 := 0;
+  var nEl: int64 := 0;
+  var e: int64 := 0;
+  while (e < ne) {
+    poke64(_femrefCen + e * 8, 0 - 1);
+    if (kind == 3 && peek64(_femrefRef + e * 8) == 1) {
+      poke64(_femrefCen + e * 8, nn + nSplit + nCen);
+      nCen := nCen + 1;
+    }
+    nEl := nEl + _femrefChildren(e);
+    e := e + 1;
+  }
+  var out: int64 := MeshNew(nn + nSplit + nCen, nEl, kind);
+  var i: int64 := 0;
+  while (i < nn) {
+    var c: int64 := 0;
+    while (c < dm) { MeshSetNodeCoord(out, i, c, MeshNodeCoord(m, i, c)); c := c + 1; }
+    i := i + 1;
+  }
+  f := 0;
+  while (f < _femrefNE) {
+    var mid: int64 := peek64(_femrefMid + f * 8);
+    if (mid >= 0) {
+      var ea: int64 := peek64(_femrefEa + f * 8);
+      var eb: int64 := peek64(_femrefEb + f * 8);
+      var c2: int64 := 0;
+      while (c2 < dm) {
+        MeshSetNodeCoord(out, mid, c2, (MeshNodeCoord(m, ea, c2) + MeshNodeCoord(m, eb, c2)) * 0.5);
+        c2 := c2 + 1;
+      }
+    }
+    f := f + 1;
+  }
+  e := 0;
+  while (e < ne) {
+    var cn: int64 := peek64(_femrefCen + e * 8);
+    if (cn >= 0) {
+      var c3: int64 := 0;
+      while (c3 < dm) {
+        var s: f64 := 0.0;
+        var k: int64 := 0;
+        while (k < 4) {
+          s := s + MeshNodeCoord(m, MeshElemNode(m, e, k), c3);
+          k := k + 1;
+        }
+        MeshSetNodeCoord(out, cn, c3, s * 0.25);
+        c3 := c3 + 1;
+      }
+    }
+    e := e + 1;
+  }
+  var w: int64 := 0;
+  e := 0;
+  while (e < ne) {
+    w := _femrefFill(m, out, e, w);
+    e := e + 1;
+  }
+  return out;
+}
+
+// Gemeinsamer Lauf: Kantentabelle, Markierung und Abschluss, Aufbau, Pruefung.
+fn _femrefRun(m: int64, marks: int64): int64 {
+  var kind: int64 := MeshKind(m);
+  var ne: int64 := MeshElemCount(m);
+  _femrefBuildEdges(m);
+  var cap: int64 := ne * _femrefNed;
+  _femrefSplit := _femrefZeroed(cap);
+  _femrefMid := _femrefZeroed(cap);
+  _femrefRef := _femrefZeroed(ne);
+  _femrefCen := _femrefZeroed(ne);
+  if (kind == 1) {
+    _femrefTriClosure(marks, ne);
+  } else {
+    var e: int64 := 0;
+    while (e < ne) {
+      if (peek64(marks + e * 8) != 0) { poke64(_femrefRef + e * 8, 1); }
+      e := e + 1;
+    }
+    _femrefQuadTetClosure(ne);
+  }
+  var out: int64 := _femrefEmit(m);
+  if (MeshCheck(out) != 0) {
+    _femrefErr := 3;
+    MeshFree(out);
+    out := 0;
+  }
+  _femrefFreeAll(m);
+  return out;
+}
+
+// Pruefung vor dem Lauf: Art, Eingabegitter gueltig
+fn _femrefPrecheck(m: int64): bool {
+  _femrefErr := 0;
+  if (m == 0) { _femrefErr := 4; return false; }
+  var kind: int64 := MeshKind(m);
+  if (kind != 1 && kind != 3 && kind != 5) { _femrefErr := 1; return false; }
+  if (MeshCheck(m) != 0) { _femrefErr := 2; return false; }
+  return true;
+}
+
+// Gleichmaessige Verfeinerung (Dreieck in vier, Viereck in vier, Tetraeder in acht)
+pub fn MeshRefineUniform(m: int64): int64 {
+  if (_femrefPrecheck(m) == false) { return 0; }
+  var ne: int64 := MeshElemCount(m);
+  var ones: int64 := alloc(ne * 8);
+  var e: int64 := 0;
+  while (e < ne) { poke64(ones + e * 8, 1); e := e + 1; }
+  var out: int64 := _femrefRun(m, ones);
+  free(ones, ne * 8);
+  return out;
+}
+
+// Lokale Verfeinerung nach marks[e] (1 = markiert). Dreiecke rot-gruen, Viereck und
+// Tetraeder mit Abschluss.
+// shortcut: Abschluss per Vollverfeinerung statt Gruen-Zerlegung, Gitter wird groesser als noetig, Upgrade auf Gruen-Verfeinerung fuer Vierecke/Tetraeder wenn Gitterkosten zaehlen
+pub fn MeshRefineMarked(m: int64, marks: int64): int64 {
+  if (_femrefPrecheck(m) == false) { return 0; }
+  return _femrefRun(m, marks);
+}

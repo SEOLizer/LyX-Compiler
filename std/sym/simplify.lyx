@@ -1,0 +1,762 @@
+// std/sym/simplify.lyx
+// Vereinfachung auf eine Normalform und Ausmultiplizieren
+
+@description("Symbolic simplification by bottom-up rewriting to a fixpoint with a hard pass cap, constant folding with exact rationals, and expansion of products over sums")
+@author("Andreas Roene")
+@copyright("2026 Andreas Roene")
+unit std.sym.simplify;
+
+import std.math;
+import std.alloc;
+import std.rat;
+import std.poly;
+import std.sym.expr;
+
+// ── Regeln ───────────────────────────────────────────────────────────────────
+//
+// Eine Durchlauf ist Bottom-up: erst die Teilausdruecke, dann der Knoten selbst.
+// Regeln in fester Reihenfolge:
+//   0 + u := u,   u + 0 := u,   0 * u := 0,   u * 0 := 0,   1 * u := u,   u * 1 := u
+//   u^1 := u,   u^0 := 1 (u != 0),   1^u := 1,   0^0 ist undefiniert (-1)
+//   konstante Teilausdruecke werden ausgerechnet: exakt fuer RAT (std.rat),
+//   sonst als f64. Ueberlauf beim exakten Rechnen laesst den Knoten stehen.
+//
+// SymSimplify wiederholt den Durchlauf, bis sich der Baum strukturell nicht
+// mehr aendert. Die Obergrenze von 64 Durchlaeufen ist hart: wird sie erreicht,
+// gibt SymSimplify -1 zurueck, statt einen Zwischenstand als Ergebnis
+// auszugeben. Die Regeln schreiben nichts um (keine Ordnung, keine Assoziation),
+// deshalb ist der Fixpunkt nach hoechstens ein paar Durchlaeufen erreicht.
+
+fn _isRatVal(a: int64, e: int64, v: int64): bool {
+  if (!SymIsRat(a, e)) { return false; }
+  return SymRatNum(a, e) == v && SymRatDen(a, e) == 1;
+}
+
+fn _isZero(a: int64, e: int64): bool {
+  return _isRatVal(a, e, 0);
+}
+
+fn _isOne(a: int64, e: int64): bool {
+  return _isRatVal(a, e, 1);
+}
+
+// Wert eines konstanten Knotens als f64 (RAT oder NUM)
+fn _constValue(a: int64, e: int64): f64 {
+  if (SymIsRat(a, e)) { return (SymRatNum(a, e) as f64) / (SymRatDen(a, e) as f64); }
+  return SymNumValue(a, e);
+}
+
+// Summe zweier konstanter Knoten: exakt, wenn beide RAT sind und es ohne Ueberlauf geht
+fn _foldAdd(a: int64, l: int64, r: int64): int64 {
+  if (SymIsRat(a, l) && SymIsRat(a, r)) {
+    var x: Rat := RatAdd(RatNew(SymRatNum(a, l), SymRatDen(a, l)), RatNew(SymRatNum(a, r), SymRatDen(a, r)));
+    if (RatIsValid(x)) { return SymRat(a, RatNum(x), RatDen(x)); }
+  }
+  return SymNum(a, _constValue(a, l) + _constValue(a, r));
+}
+
+fn _foldMul(a: int64, l: int64, r: int64): int64 {
+  if (SymIsRat(a, l) && SymIsRat(a, r)) {
+    var x: Rat := RatMul(RatNew(SymRatNum(a, l), SymRatDen(a, l)), RatNew(SymRatNum(a, r), SymRatDen(a, r)));
+    if (RatIsValid(x)) { return SymRat(a, RatNum(x), RatDen(x)); }
+  }
+  return SymNum(a, _constValue(a, l) * _constValue(a, r));
+}
+
+// Eine Bottom-up-Runde. -1 bei voller Arena oder 0^0.
+pub fn SymSimplifyOnce(a: int64, e: int64): int64 {
+  var k: int64 := SymKindOf(a, e);
+  if (k < 0) { return -1; }
+  if (k == 1 || k == 2 || k == 3) { return e; }
+  if (k == 7) {
+    var x: int64 := SymSimplifyOnce(a, SymLeft(a, e));
+    if (x < 0) { return -1; }
+    return SymCall(a, SymCallFn(a, e), x);
+  }
+  var l: int64 := SymSimplifyOnce(a, SymLeft(a, e));
+  if (l < 0) { return -1; }
+  var r: int64 := SymSimplifyOnce(a, SymRight(a, e));
+  if (r < 0) { return -1; }
+  if (k == 4) {
+    if (_isZero(a, l)) { return r; }
+    if (_isZero(a, r)) { return l; }
+    if (SymIsConst(a, l) && SymIsConst(a, r)) { return _foldAdd(a, l, r); }
+    return SymAdd(a, l, r);
+  }
+  if (k == 5) {
+    if (_isZero(a, l) || _isZero(a, r)) { return SymRat(a, 0, 1); }
+    if (_isOne(a, l)) { return r; }
+    if (_isOne(a, r)) { return l; }
+    if (SymIsConst(a, l) && SymIsConst(a, r)) { return _foldMul(a, l, r); }
+    return SymMul(a, l, r);
+  }
+  // Potenz
+  if (_isZero(a, r)) {
+    if (_isZero(a, l)) { return -1; }
+    return SymRat(a, 1, 1);
+  }
+  if (_isOne(a, r)) { return l; }
+  if (_isOne(a, l)) { return SymRat(a, 1, 1); }
+  if (SymIsRat(a, l) && SymIsRat(a, r) && SymRatDen(a, r) == 1 && SymRatNum(a, r) >= 0 && SymRatNum(a, r) <= 62) {
+    // exakte ganzzahlige Potenz; der Test auf Ueberlauf geschieht in RatPow
+    var base: Rat := RatNew(SymRatNum(a, l), SymRatDen(a, l));
+    var pw: Rat := RatPow(base, SymRatNum(a, r));
+    if (RatIsValid(pw)) { return SymRat(a, RatNum(pw), RatDen(pw)); }
+  }
+  return SymPow(a, l, r);
+}
+
+fn _sameTree(a: int64, x: int64, y: int64): bool {
+  return SymEquals(a, x, y);
+}
+
+// Vereinfachung bis zum Fixpunkt. -1 bei Fehler oder wenn 64 Durchlaeufe nicht reichen.
+pub fn SymSimplify(a: int64, e: int64): int64 {
+  var cur: int64 := e;
+  var pass: int64 := 0;
+  while (pass < 64) {
+    var nxt: int64 := SymSimplifyOnce(a, cur);
+    if (nxt < 0) { return -1; }
+    if (_sameTree(a, nxt, cur)) { return nxt; }
+    cur := nxt;
+    pass := pass + 1;
+  }
+  return -1;
+}
+
+// ── Ausmultiplizieren ────────────────────────────────────────────────────────
+
+// Verteilt Produkte ueber Summen und rollt ganzzahlige Potenzen von Summen bis
+// Grad 16 aus. Hoehere Potenzen bleiben unausgerollt (kein Fehler, aber nicht
+// ausgemultipliziert; das Ergebnis dann nicht mit SymEquals vergleichen).
+pub fn SymExpand(a: int64, e: int64): int64 {
+  var k: int64 := SymKindOf(a, e);
+  if (k < 0) { return -1; }
+  if (k == 1 || k == 2 || k == 3) { return e; }
+  if (k == 7) {
+    var x: int64 := SymExpand(a, SymLeft(a, e));
+    if (x < 0) { return -1; }
+    return SymCall(a, SymCallFn(a, e), x);
+  }
+  if (k == 4) {
+    var l: int64 := SymExpand(a, SymLeft(a, e));
+    var r: int64 := SymExpand(a, SymRight(a, e));
+    if (l < 0 || r < 0) { return -1; }
+    return SymAdd(a, l, r);
+  }
+  if (k == 5) {
+    var l: int64 := SymExpand(a, SymLeft(a, e));
+    var r: int64 := SymExpand(a, SymRight(a, e));
+    if (l < 0 || r < 0) { return -1; }
+    if (SymKindOf(a, l) == 4) {
+      var x: int64 := SymExpand(a, SymMul(a, SymLeft(a, l), r));
+      var y: int64 := SymExpand(a, SymMul(a, SymRight(a, l), r));
+      if (x < 0 || y < 0) { return -1; }
+      return SymAdd(a, x, y);
+    }
+    if (SymKindOf(a, r) == 4) {
+      var x: int64 := SymExpand(a, SymMul(a, l, SymLeft(a, r)));
+      var y: int64 := SymExpand(a, SymMul(a, l, SymRight(a, r)));
+      if (x < 0 || y < 0) { return -1; }
+      return SymAdd(a, x, y);
+    }
+    return SymMul(a, l, r);
+  }
+  // Potenz
+  var b: int64 := SymExpand(a, SymLeft(a, e));
+  var ex: int64 := SymRight(a, e);
+  if (b < 0) { return -1; }
+  if (SymKindOf(a, b) == 4 && SymIsRat(a, ex) && SymRatDen(a, ex) == 1 && SymRatNum(a, ex) >= 2 && SymRatNum(a, ex) <= 16) {
+    var acc: int64 := b;
+    var i: int64 := 1;
+    while (i < SymRatNum(a, ex)) {
+      acc := SymExpand(a, SymMul(a, acc, b));
+      if (acc < 0) { return -1; }
+      i := i + 1;
+    }
+    return acc;
+  }
+  return SymPow(a, b, ex);
+}
+
+// ── Polynome in einem Symbol mit RAT-Koeffizienten ───────────────────────────
+//
+// Dichte Darstellung wie in std.poly: Index = Grad, je ein Rat-Paar (Zaehler,
+// Nenner) zu 16 Byte. Nur exakt: NUM-Koeffizienten und andere Symbole machen
+// die Darstellung unmoeglich (-1 bzw. false), nicht eine Naeherung.
+
+fn _smRatAt(p: int64, i: int64): Rat {
+  return RatNew(peek64(p + i * 16), peek64(p + i * 16 + 8));
+}
+
+fn _smRatSet(p: int64, i: int64, r: Rat): void {
+  poke64(p + i * 16, RatNum(r));
+  poke64(p + i * 16 + 8, RatDen(r));
+}
+
+fn _smZero(p: int64, cap: int64): void {
+  var i: int64 := 0;
+  while (i < cap) {
+    _smRatSet(p, i, RatZero());
+    i := i + 1;
+  }
+}
+
+fn _smCopy(src: int64, dst: int64, cap: int64): void {
+  var i: int64 := 0;
+  while (i < cap) {
+    _smRatSet(dst, i, _smRatAt(src, i));
+    i := i + 1;
+  }
+}
+
+// Hoechster Index mit Nicht-Null, -1 bei Nullpolynom
+fn _smDeg(p: int64, cap: int64): int64 {
+  var d: int64 := cap - 1;
+  while (d >= 0) {
+    if (!RatIsZero(_smRatAt(p, d))) { return d; }
+    d := d - 1;
+  }
+  return -1;
+}
+
+// Gradschranke ueber Summe/Produkt/Potenz; -1 wenn nicht polynomial in code
+// mit RAT-Koeffizienten. Grenze 512, damit die Tabellen klein bleiben.
+fn _smBound(a: int64, e: int64, code: int64): int64 {
+  var k: int64 := SymKindOf(a, e);
+  if (k == 2) { return 0; }
+  if (k == 3) {
+    if (SymSymbolCode(a, e) == code) { return 1; }
+    return -1;
+  }
+  if (k == 4) {
+    var l: int64 := _smBound(a, SymLeft(a, e), code);
+    var r: int64 := _smBound(a, SymRight(a, e), code);
+    if (l < 0 || r < 0) { return -1; }
+    if (l > r) { return l; }
+    return r;
+  }
+  if (k == 5) {
+    var l: int64 := _smBound(a, SymLeft(a, e), code);
+    var r: int64 := _smBound(a, SymRight(a, e), code);
+    if (l < 0 || r < 0) { return -1; }
+    if (l + r > 512) { return -1; }
+    return l + r;
+  }
+  if (k == 6) {
+    var ex: int64 := SymRight(a, e);
+    if (!SymIsRat(a, ex) || SymRatDen(a, ex) != 1 || SymRatNum(a, ex) < 0 || SymRatNum(a, ex) > 64) { return -1; }
+    var b: int64 := _smBound(a, SymLeft(a, e), code);
+    if (b < 0) { return -1; }
+    if (b * SymRatNum(a, ex) > 512) { return -1; }
+    return b * SymRatNum(a, ex);
+  }
+  return -1;
+}
+
+fn _smAddInto(l: int64, r: int64, out: int64, cap: int64): bool {
+  var i: int64 := 0;
+  while (i < cap) {
+    var s: Rat := RatAdd(_smRatAt(l, i), _smRatAt(r, i));
+    if (!RatIsValid(s)) { return false; }
+    _smRatSet(out, i, s);
+    i := i + 1;
+  }
+  return true;
+}
+
+// Faltung in out (wird genullt); Terme jenseits cap muessen null sein
+fn _smMulInto(l: int64, r: int64, out: int64, cap: int64): bool {
+  _smZero(out, cap);
+  var i: int64 := 0;
+  while (i < cap) {
+    var li: Rat := _smRatAt(l, i);
+    if (!RatIsZero(li)) {
+      var j: int64 := 0;
+      while (j < cap) {
+        var rj: Rat := _smRatAt(r, j);
+        if (!RatIsZero(rj)) {
+          if (i + j >= cap) { return false; }
+          var pr: Rat := RatMul(li, rj);
+          if (!RatIsValid(pr)) { return false; }
+          var sm: Rat := RatAdd(_smRatAt(out, i + j), pr);
+          if (!RatIsValid(sm)) { return false; }
+          _smRatSet(out, i + j, sm);
+        }
+        j := j + 1;
+      }
+    }
+    i := i + 1;
+  }
+  return true;
+}
+
+// Polynomdarstellung von e in code in out (cap Rat-Paare). false bei allem,
+// was keine exakte Polynomdarstellung hat.
+fn _smPoly(a: int64, e: int64, code: int64, out: int64, cap: int64): bool {
+  _smZero(out, cap);
+  var k: int64 := SymKindOf(a, e);
+  if (k == 2) {
+    _smRatSet(out, 0, RatNew(SymRatNum(a, e), SymRatDen(a, e)));
+    return true;
+  }
+  if (k == 3) {
+    if (SymSymbolCode(a, e) != code || cap < 2) { return false; }
+    _smRatSet(out, 1, RatOne());
+    return true;
+  }
+  if (k == 4 || k == 5) {
+    var l: int64 := alloc(cap * 16);
+    var r: int64 := alloc(cap * 16);
+    var ok: bool := _smPoly(a, SymLeft(a, e), code, l, cap);
+    if (ok) { ok := _smPoly(a, SymRight(a, e), code, r, cap); }
+    if (ok) {
+      if (k == 4) { ok := _smAddInto(l, r, out, cap); }
+      if (k == 5) { ok := _smMulInto(l, r, out, cap); }
+    }
+    free(l, cap * 16);
+    free(r, cap * 16);
+    return ok;
+  }
+  if (k == 6) {
+    var ex: int64 := SymRight(a, e);
+    if (!SymIsRat(a, ex) || SymRatDen(a, ex) != 1 || SymRatNum(a, ex) < 0) { return false; }
+    var b: int64 := alloc(cap * 16);
+    var acc: int64 := alloc(cap * 16);
+    var nx: int64 := alloc(cap * 16);
+    var ok: bool := _smPoly(a, SymLeft(a, e), code, b, cap);
+    _smZero(acc, cap);
+    _smRatSet(acc, 0, RatOne());
+    var i: int64 := 0;
+    while (ok && i < SymRatNum(a, ex)) {
+      ok := _smMulInto(acc, b, nx, cap);
+      if (ok) { _smCopy(nx, acc, cap); }
+      i := i + 1;
+    }
+    if (ok) { _smCopy(acc, out, cap); }
+    free(b, cap * 16);
+    free(acc, cap * 16);
+    free(nx, cap * 16);
+    return ok;
+  }
+  return false;
+}
+
+// Baum aus einem Polynom: Summe c_i * code^i, Nullpolynom ergibt 0
+fn _smTreeOfPoly(a: int64, p: int64, cap: int64, code: int64): int64 {
+  var acc: int64 := -1;
+  var i: int64 := 0;
+  while (i < cap) {
+    var c: Rat := _smRatAt(p, i);
+    if (!RatIsZero(c)) {
+      var term: int64 := SymRat(a, RatNum(c), RatDen(c));
+      if (i == 1) { term := SymMul(a, term, SymSymbol(a, code)); }
+      if (i > 1) { term := SymMul(a, term, SymPow(a, SymSymbol(a, code), SymRat(a, i, 1))); }
+      if (term < 0) { return -1; }
+      if (acc < 0) { acc := term; } else { acc := SymAdd(a, acc, term); }
+      if (acc < 0) { return -1; }
+    }
+    i := i + 1;
+  }
+  if (acc < 0) { return SymRat(a, 0, 1); }
+  return acc;
+}
+
+// ── Sammeln und Ausklammern ──────────────────────────────────────────────────
+//
+// Ein Summand wird als Monom code^k * c zerlegt. Gleiche k werden zu einer
+// Gruppe mit Koeffizientensumme zusammengefasst. Summanden, die code nicht als
+// Monom enthalten (z.B. sin(x)*x), bleiben als eigene Gruppe mit Schluessel -1.
+
+fn _smCountTerms(a: int64, e: int64): int64 {
+  if (SymKindOf(a, e) == 4) {
+    return _smCountTerms(a, SymLeft(a, e)) + _smCountTerms(a, SymRight(a, e));
+  }
+  return 1;
+}
+
+// Rueckgabe: k >= 0 Monomgrad, -1 opak, -2 Fehler (Arena voll). Koeffizient in cell.
+fn _smMono(a: int64, e: int64, code: int64, cell: int64): int64 {
+  var k: int64 := SymKindOf(a, e);
+  if (k < 0) { return -2; }
+  if (!SymContains(a, e, code)) {
+    poke64(cell, e);
+    return 0;
+  }
+  if (k == 3) {
+    poke64(cell, SymRat(a, 1, 1));
+    return 1;
+  }
+  if (k == 6) {
+    var ex: int64 := SymRight(a, e);
+    if (SymKindOf(a, SymLeft(a, e)) != 3 || !SymIsRat(a, ex) || SymRatDen(a, ex) != 1 || SymRatNum(a, ex) < 0) { return -1; }
+    poke64(cell, SymRat(a, 1, 1));
+    return SymRatNum(a, ex);
+  }
+  if (k == 5) {
+    var cl: int64 := alloc(8);
+    var cr: int64 := alloc(8);
+    var kl: int64 := _smMono(a, SymLeft(a, e), code, cl);
+    var kr: int64 := _smMono(a, SymRight(a, e), code, cr);
+    var res: int64 := -1;
+    if (kl >= 0 && kr >= 0) {
+      var c: int64 := SymMul(a, peek64(cl), peek64(cr));
+      if (c < 0) { res := -2; } else {
+        poke64(cell, c);
+        res := kl + kr;
+      }
+    }
+    if (kl == -2 || kr == -2) { res := -2; }
+    free(cl, 8);
+    free(cr, 8);
+    return res;
+  }
+  return -1;
+}
+
+// Gruppen sammeln: gk[g] Grad (-1 opak), gc[g] Koeffizient. cnt in cell.
+fn _smAddTerm(a: int64, t: int64, code: int64, gk: int64, gc: int64, cnt: int64): bool {
+  var cell: int64 := alloc(8);
+  poke64(cell, t);
+  var k: int64 := _smMono(a, t, code, cell);
+  var c: int64 := peek64(cell);
+  free(cell, 8);
+  if (k == -1) { c := t; }
+  if (k == -2 || c < 0) { return false; }
+  var n: int64 := peek64(cnt);
+  if (k >= 0) {
+    var g: int64 := 0;
+    while (g < n) {
+      if (peek64(gk + g * 8) == k) {
+        var sum: int64 := SymAdd(a, peek64(gc + g * 8), c);
+        if (sum < 0) { return false; }
+        poke64(gc + g * 8, sum);
+        return true;
+      }
+      g := g + 1;
+    }
+  }
+  poke64(gk + n * 8, k);
+  poke64(gc + n * 8, c);
+  poke64(cnt, n + 1);
+  return true;
+}
+
+fn _smFlatten(a: int64, e: int64, code: int64, gk: int64, gc: int64, cnt: int64): bool {
+  if (SymKindOf(a, e) == 4) {
+    if (!_smFlatten(a, SymLeft(a, e), code, gk, gc, cnt)) { return false; }
+    return _smFlatten(a, SymRight(a, e), code, gk, gc, cnt);
+  }
+  return _smAddTerm(a, e, code, gk, gc, cnt);
+}
+
+// Gruppen mit gleichem k aufsummiert, Koeffizienten vereinfacht. -1 bei Fehler.
+// Rueckgabe Gruppenzahl; Tabellen muessen Platz fuer e's Summanden haben.
+fn _smGroups(a: int64, e: int64, code: int64, gk: int64, gc: int64): int64 {
+  var cnt: int64 := alloc(8);
+  poke64(cnt, 0);
+  var ok: bool := _smFlatten(a, e, code, gk, gc, cnt);
+  var n: int64 := peek64(cnt);
+  free(cnt, 8);
+  if (!ok) { return -1; }
+  var g: int64 := 0;
+  while (g < n) {
+    var c: int64 := SymSimplify(a, peek64(gc + g * 8));
+    if (c < 0) { return -1; }
+    poke64(gc + g * 8, c);
+    g := g + 1;
+  }
+  return n;
+}
+
+// Summe der Gruppen ab shift: c * code^(k - shift); opake Gruppen unveraendert.
+// Gruppen mit Nullkoeffizient entfallen. Sortiert nach aufsteigendem Grad.
+fn _smBuildSum(a: int64, gk: int64, gc: int64, n: int64, code: int64, shift: int64): int64 {
+  var used: int64 := alloc(n * 8 + 8);
+  var g: int64 := 0;
+  while (g < n) { poke64(used + g * 8, 0); g := g + 1; }
+  var acc: int64 := -1;
+  var picked: int64 := 0;
+  while (picked < n) {
+    var best: int64 := -1;
+    var bestK: int64 := 0;
+    g := 0;
+    while (g < n) {
+      if (peek64(used + g * 8) == 0) {
+        var kk: int64 := peek64(gk + g * 8);
+        if (kk < 0) { kk := 1099511627776; }
+        if (best < 0 || kk < bestK) { best := g; bestK := kk; }
+      }
+      g := g + 1;
+    }
+    poke64(used + best * 8, 1);
+    picked := picked + 1;
+    var c: int64 := peek64(gc + best * 8);
+    if (!_isZero(a, c)) {
+      var kb: int64 := peek64(gk + best * 8);
+      var term: int64 := c;
+      if (kb >= 0 && kb - shift > 0) {
+        var pw: int64 := SymSymbol(a, code);
+        if (kb - shift > 1) { pw := SymPow(a, pw, SymRat(a, kb - shift, 1)); }
+        term := SymMul(a, c, pw);
+      }
+      if (term < 0) { free(used, n * 8 + 8); return -1; }
+      if (acc < 0) { acc := term; } else { acc := SymAdd(a, acc, term); }
+      if (acc < 0) { free(used, n * 8 + 8); return -1; }
+    }
+  }
+  free(used, n * 8 + 8);
+  if (acc < 0) { return SymRat(a, 0, 1); }
+  return acc;
+}
+
+// Sammelt die Summanden nach Potenzen von code. Koeffizienten werden vereinfacht.
+pub fn SymCollect(a: int64, e: int64, code: int64): int64 {
+  var cap: int64 := _smCountTerms(a, e);
+  var gk: int64 := alloc(cap * 8);
+  var gc: int64 := alloc(cap * 8);
+  var n: int64 := _smGroups(a, e, code, gk, gc);
+  var res: int64 := -1;
+  if (n >= 0) { res := _smBuildSum(a, gk, gc, n, code, 0); }
+  free(gk, cap * 8);
+  free(gc, cap * 8);
+  return res;
+}
+
+// Klammert den gemeinsamen Inhalt und die kleinste Potenz von code aus:
+// e = inhalt * code^m * (Rest). Ohne Polynomdarstellung wird nur code^m
+// ausgeklammert, mit Koeffizienten-Inhalt nur bei polynomialen Ausdruecken.
+pub fn SymFactorOut(a: int64, e: int64, code: int64): int64 {
+  var cap: int64 := _smCountTerms(a, e);
+  var gk: int64 := alloc(cap * 8);
+  var gc: int64 := alloc(cap * 8);
+  var n: int64 := _smGroups(a, e, code, gk, gc);
+  var res: int64 := -1;
+  if (n >= 0) {
+    var m: int64 := -1;
+    var opaque: bool := false;
+    var g: int64 := 0;
+    while (g < n) {
+      var kk: int64 := peek64(gk + g * 8);
+      if (kk < 0) { opaque := true; }
+      if (kk >= 0 && (m < 0 || kk < m)) { m := kk; }
+      g := g + 1;
+    }
+    if (opaque || m < 0) { m := 0; }
+    // rationaler Inhalt: nur bei exakter Polynomdarstellung, dann Koeffizienten durch ihn teilen
+    var ct: Rat := RatOne();
+    var bnd: int64 := _smBound(a, e, code);
+    if (!opaque && bnd >= 0) {
+      var pc: int64 := alloc((bnd + 1) * 16);
+      if (_smPoly(a, e, code, pc, bnd + 1) && _smDeg(pc, bnd + 1) >= 0) {
+        ct := PolyRatContent(pc, bnd + 1);
+      }
+      free(pc, (bnd + 1) * 16);
+    }
+    if (RatIsValid(ct) && !RatIsZero(ct) && !RatEquals(ct, RatOne())) {
+      var inv: Rat := RatInv(ct);
+      var g2: int64 := 0;
+      while (g2 < n) {
+        poke64(gc + g2 * 8, SymMul(a, peek64(gc + g2 * 8), SymRat(a, RatNum(inv), RatDen(inv))));
+        g2 := g2 + 1;
+      }
+    } else {
+      ct := RatOne();
+    }
+    var inner: int64 := _smBuildSum(a, gk, gc, n, code, m);
+    if (inner >= 0) {
+      res := inner;
+      if (m > 0) {
+        var pw: int64 := SymSymbol(a, code);
+        if (m > 1) { pw := SymPow(a, pw, SymRat(a, m, 1)); }
+        res := SymMul(a, pw, inner);
+      }
+      if (!RatEquals(ct, RatOne())) {
+        res := SymMul(a, SymRat(a, RatNum(ct), RatDen(ct)), res);
+      }
+      if (res >= 0) { res := SymSimplify(a, res); }
+    }
+  }
+  free(gk, cap * 8);
+  free(gc, cap * 8);
+  return res;
+}
+
+// ── Brueche ──────────────────────────────────────────────────────────────────
+
+// Zaehler/Nenner-Paar eines Ausdrucks (16 Byte, n bei +0, d bei +8). 0 bei Fehler.
+fn _togPair(a: int64, e: int64): int64 {
+  var p: int64 := alloc(16);
+  var k: int64 := SymKindOf(a, e);
+  if (k == 4 || k == 5) {
+    var l: int64 := _togPair(a, SymLeft(a, e));
+    var r: int64 := _togPair(a, SymRight(a, e));
+    if (l == 0 || r == 0) {
+      if (l != 0) { free(l, 16); }
+      if (r != 0) { free(r, 16); }
+      free(p, 16);
+      return 0;
+    }
+    var ln: int64 := peek64(l);
+    var ld: int64 := peek64(l + 8);
+    var rn: int64 := peek64(r);
+    var rd: int64 := peek64(r + 8);
+    var nn: int64 := 0;
+    var dd: int64 := SymMul(a, ld, rd);
+    if (k == 5) { nn := SymMul(a, ln, rn); }
+    if (k == 4) { nn := SymAdd(a, SymMul(a, ln, rd), SymMul(a, rn, ld)); }
+    poke64(p, nn);
+    poke64(p + 8, dd);
+    free(l, 16);
+    free(r, 16);
+    if (nn < 0 || dd < 0) { free(p, 16); return 0; }
+    return p;
+  }
+  if (k == 6 && SymIsRat(a, SymRight(a, e)) && SymRatDen(a, SymRight(a, e)) == 1) {
+    var m: int64 := SymRatNum(a, SymRight(a, e));
+    var b: int64 := _togPair(a, SymLeft(a, e));
+    if (b == 0) { free(p, 16); return 0; }
+    var bn: int64 := peek64(b);
+    var bd: int64 := peek64(b + 8);
+    free(b, 16);
+    var mm: int64 := m;
+    if (m < 0) { mm := 0 - m; }
+    var pn: int64 := bn;
+    var pd: int64 := bd;
+    if (m >= 0) {
+      pn := SymPow(a, bn, SymRat(a, mm, 1));
+      pd := SymPow(a, bd, SymRat(a, mm, 1));
+    }
+    if (m < 0) {
+      pn := SymPow(a, bd, SymRat(a, mm, 1));
+      pd := SymPow(a, bn, SymRat(a, mm, 1));
+    }
+    poke64(p, pn);
+    poke64(p + 8, pd);
+    if (pn < 0 || pd < 0) { free(p, 16); return 0; }
+    return p;
+  }
+  poke64(p, e);
+  poke64(p + 8, SymRat(a, 1, 1));
+  if (peek64(p) < 0 || peek64(p + 8) < 0) { free(p, 16); return 0; }
+  return p;
+}
+
+// e als Bruch n/d mit vereinfachten Teilen. outN und outD sind Zellen (8 Byte).
+pub fn SymTogether(a: int64, e: int64, outN: int64, outD: int64): bool {
+  var p: int64 := _togPair(a, e);
+  if (p == 0) { return false; }
+  var n: int64 := SymSimplify(a, peek64(p));
+  var d: int64 := SymSimplify(a, peek64(p + 8));
+  free(p, 16);
+  if (n < 0 || d < 0 || _isZero(a, d)) { return false; }
+  poke64(outN, n);
+  poke64(outD, d);
+  return true;
+}
+
+// Kuerzt den gemeinsamen Teiler von n und d, sofern beide exakte Polynome in
+// code mit RAT-Koeffizienten sind. Sonst false (nichts geschrieben).
+pub fn SymCancel(a: int64, n: int64, d: int64, code: int64, outN: int64, outD: int64): bool {
+  var bn: int64 := _smBound(a, n, code);
+  var bd: int64 := _smBound(a, d, code);
+  if (bn < 0 || bd < 0) { return false; }
+  var capN: int64 := bn + 1;
+  var capD: int64 := bd + 1;
+  var cn: int64 := alloc(capN * 16);
+  var cd: int64 := alloc(capD * 16);
+  var capG: int64 := capN;
+  if (capD > capG) { capG := capD; }
+  var g: int64 := alloc(capG * 16);
+  var qn: int64 := alloc(capN * 16);
+  var rn: int64 := alloc(capN * 16);
+  var qd: int64 := alloc(capD * 16);
+  var rd: int64 := alloc(capD * 16);
+  var ok: bool := _smPoly(a, n, code, cn, capN);
+  if (ok) { ok := _smPoly(a, d, code, cd, capD); }
+  if (ok && _smDeg(cd, capD) < 0) { ok := false; }
+  if (ok) { ok := PolyRatGcd(cn, capN, cd, capD, g); }
+  var dg: int64 := -1;
+  if (ok) { dg := _smDeg(g, capG); }
+  if (ok && dg >= 1) {
+    ok := PolyRatDivMod(cn, capN, g, dg + 1, qn, rn);
+    if (ok && _smDeg(rn, capN) >= 0) { ok := false; }
+    if (ok) { ok := PolyRatDivMod(cd, capD, g, dg + 1, qd, rd); }
+    if (ok && _smDeg(rd, capD) >= 0) { ok := false; }
+    if (ok) {
+      _smCopy(qn, cn, capN);
+      _smCopy(qd, cd, capD);
+    }
+  }
+  var tn: int64 := -1;
+  var td: int64 := -1;
+  if (ok) {
+    tn := _smTreeOfPoly(a, cn, capN, code);
+    td := _smTreeOfPoly(a, cd, capD, code);
+  }
+  free(cn, capN * 16);
+  free(cd, capD * 16);
+  free(g, capG * 16);
+  free(qn, capN * 16);
+  free(rn, capN * 16);
+  free(qd, capD * 16);
+  free(rd, capD * 16);
+  if (!ok || tn < 0 || td < 0) { return false; }
+  poke64(outN, tn);
+  poke64(outD, td);
+  return true;
+}
+
+// Normalform: n/d mit gekuerztem Bruch (bei Polynomen), Summen nach code
+// gesammelt, Ergebnis vereinfacht. Nicht-polynomiale Teile werden nicht
+// gekuerzt, aber der Bruch bleibt korrekt.
+pub fn SymNormalForm(a: int64, e: int64, code: int64): int64 {
+  var cn: int64 := alloc(8);
+  var cd: int64 := alloc(8);
+  var res: int64 := -1;
+  if (SymTogether(a, e, cn, cd)) {
+    var n: int64 := peek64(cn);
+    var d: int64 := peek64(cd);
+    var kn: int64 := peek64(cn);
+    var kd: int64 := peek64(cd);
+    if (SymCancel(a, n, d, code, cn, cd)) {
+      kn := peek64(cn);
+      kd := peek64(cd);
+    }
+    var sn: int64 := SymCollect(a, SymSimplify(a, kn), code);
+    var sd: int64 := SymCollect(a, SymSimplify(a, kd), code);
+    if (sn >= 0 && sd >= 0) {
+      var fin: int64 := SymSimplify(a, sd);
+      if (_isOne(a, fin)) {
+        res := SymSimplify(a, sn);
+      } else {
+        res := SymSimplify(a, SymMul(a, sn, SymPow(a, fin, SymRat(a, 0 - 1, 1))));
+      }
+    }
+  }
+  free(cn, 8);
+  free(cd, 8);
+  return res;
+}
+
+// ── Schnittstelle fuer Integration und Laplace (Polynome in code) ────────────
+
+// Gradschranke (Index-Obergrenze) oder -1
+pub fn SymRatPolyBound(a: int64, e: int64, code: int64): int64 {
+  return _smBound(a, e, code);
+}
+
+// Polynomdarstellung (cap Rat-Paare) oder false
+pub fn SymRatPolyOf(a: int64, e: int64, code: int64, out: int64, cap: int64): bool {
+  return _smPoly(a, e, code, out, cap);
+}
+
+// Baum aus einer Polynomdarstellung
+pub fn SymRatPolyTree(a: int64, p: int64, cap: int64, code: int64): int64 {
+  return _smTreeOfPoly(a, p, cap, code);
+}
+
+// Hoechster Index mit Nicht-Null, -1 bei Nullpolynom
+pub fn SymRatPolyDeg(p: int64, cap: int64): int64 {
+  return _smDeg(p, cap);
+}

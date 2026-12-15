@@ -1,0 +1,239 @@
+// std/meta/tabu.lyx -- Tabu-Suche mit vollstaendiger Nachbarschaft (Issue #2850).
+//
+// Jeder Schritt bewertet ALLE Zuege der Nachbarschaft (count Stueck) und
+// nimmt den besten nicht-tabuisierten. Tabu bezieht sich auf Zugschluessel
+// (MetaTabuMoveKey), nicht auf ganze Zustaende: eine Zustandsliste waere bei
+// nennenswerter Groesse unbezahlbar und trafe kaum je.
+//
+// Nachbarschaft:  nbh(src, idx, dst, ctx): bool  (false = Zug idx ungueltig)
+// Zugschluessel:  key(src, idx, ctx): int64      (beschreibt den Zug)
+// Aspiration:     asp(candValue, bestValue, ctx): bool  (Ausnahme vom Tabu)
+//   Ohne eigene Aspiration gilt die Standardregel: ein tabuisierter Zug ist
+//   erlaubt, wenn er besser ist als der bisher beste Wert.
+//
+// Tabu-Liste: Ringpuffer aus listCap Eintraegen (Schluessel, Ablaufiteration);
+// ein Zug ist tenure Iterationen gesperrt. Ist listCap kleiner als die Zahl
+// gleichzeitig gesperrter Zuege, verdraengt der Ring aeltere Eintraege.
+//
+// Abweichung vom Issue: MetaTabuNew bekommt das Problemhandle (fuer die
+// Zielfunktion); die Nachbarschaft liefert Zuege per Index statt Liste.
+
+unit std.meta.tabu;
+
+import std.alloc;
+import std.math;
+import std.meta.problem;
+
+// Feldoffsets (je 8 Byte)
+fn _tbP(): int64 { return 0; }
+fn _tbTenure(): int64 { return 8; }
+fn _tbCap(): int64 { return 16; }
+fn _tbRing(): int64 { return 24; }
+fn _tbHead(): int64 { return 32; }
+fn _tbIt(): int64 { return 40; }
+fn _tbNbh(): int64 { return 48; }
+fn _tbNbhCtx(): int64 { return 56; }
+fn _tbCount(): int64 { return 64; }
+fn _tbKey(): int64 { return 72; }
+fn _tbKeyCtx(): int64 { return 80; }
+fn _tbAsp(): int64 { return 88; }
+fn _tbAspCtx(): int64 { return 96; }
+fn _tbCur(): int64 { return 104; }
+fn _tbCand(): int64 { return 112; }
+fn _tbBestBuf(): int64 { return 120; }
+fn _tbSz(): int64 { return 128; }
+fn _tbHandleSize(): int64 { return 136; }
+
+fn _tbFail(msg: pchar): void {
+  PrintStr("std.meta.tabu: "c);
+  PrintStr(msg);
+  PrintStr("\n"c);
+  exit(1);
+}
+
+// Neue Tabu-Suche ueber dem Problem p. tenure >= 0, listCap >= 1.
+pub fn MetaTabuNew(p: int64, tenure: int64, listCap: int64): int64 {
+  MetaProblemCheck(p);
+  if (tenure < 0 || listCap < 1) { _tbFail("MetaTabuNew: tenure < 0 oder listCap < 1"c); }
+  var sz: int64 = MetaProblemSize(p);
+  var t: int64 = alloc(_tbHandleSize());
+  var ring: int64 = alloc(listCap * 16);
+  var cur: int64 = alloc(sz);
+  var cand: int64 = alloc(sz);
+  var bb: int64 = alloc(sz);
+  if (t == 0 || ring == 0 || cur == 0 || cand == 0 || bb == 0) { _tbFail("alloc fuer Tabu-Suche fehlgeschlagen"c); }
+  var i: int64 := 0;
+  while (i < listCap) {
+    poke64(ring + i * 16, -1);
+    poke64(ring + i * 16 + 8, -1);
+    i := i + 1;
+  }
+  poke64(t + _tbP(), p);
+  poke64(t + _tbTenure(), tenure);
+  poke64(t + _tbCap(), listCap);
+  poke64(t + _tbRing(), ring);
+  poke64(t + _tbHead(), 0);
+  poke64(t + _tbIt(), 0);
+  poke64(t + _tbNbh(), 0);
+  poke64(t + _tbNbhCtx(), 0);
+  poke64(t + _tbCount(), 0);
+  poke64(t + _tbKey(), 0);
+  poke64(t + _tbKeyCtx(), 0);
+  poke64(t + _tbAsp(), 0);
+  poke64(t + _tbAspCtx(), 0);
+  poke64(t + _tbCur(), cur);
+  poke64(t + _tbCand(), cand);
+  poke64(t + _tbBestBuf(), bb);
+  poke64(t + _tbSz(), sz);
+  return t;
+}
+
+pub fn MetaTabuFree(t: int64): void {
+  var sz: int64 = peek64(t + _tbSz());
+  free(peek64(t + _tbRing()), peek64(t + _tbCap()) * 16);
+  free(peek64(t + _tbCur()), sz);
+  free(peek64(t + _tbCand()), sz);
+  free(peek64(t + _tbBestBuf()), sz);
+  free(t, _tbHandleSize());
+}
+
+// Vollstaendige Nachbarschaft: count Zuege, nbh(src, idx, dst, ctx).
+pub fn MetaTabuSetNeighborhood(t: int64, count: int64, nbh: fn(int64, int64, int64, int64): bool, ctx: int64): void {
+  if (count < 1) { _tbFail("MetaTabuSetNeighborhood: count < 1"c); }
+  poke64(t + _tbCount(), count);
+  poke64(t + _tbNbh(), nbh as int64);
+  poke64(t + _tbNbhCtx(), ctx);
+}
+
+// Zugschluessel: key(src, idx, ctx). Ohne Schluessel gilt idx selbst.
+pub fn MetaTabuSetMoveKey(t: int64, key: fn(int64, int64, int64): int64, ctx: int64): void {
+  poke64(t + _tbKey(), key as int64);
+  poke64(t + _tbKeyCtx(), ctx);
+}
+
+// Eigene Aspiration: asp(candValue, bestValue, ctx): bool.
+pub fn MetaTabuSetAspiration(t: int64, asp: fn(f64, f64, int64): bool, ctx: int64): void {
+  poke64(t + _tbAsp(), asp as int64);
+  poke64(t + _tbAspCtx(), ctx);
+}
+
+// Ist der Schluessel key im Lauf der aktuellen Iteration tabu?
+pub fn MetaTabuIsTabu(t: int64, key: int64): bool {
+  var ring: int64 = peek64(t + _tbRing());
+  var cap: int64 = peek64(t + _tbCap());
+  var it: int64 = peek64(t + _tbIt());
+  var s: int64 := 0;
+  while (s < cap) {
+    if (peek64(ring + s * 16) == key && peek64(ring + s * 16 + 8) > it) { return true; }
+    s := s + 1;
+  }
+  return false;
+}
+
+// Anzahl aktuell gesperrter Schluessel (Ablaufiteration liegt nach der laufenden).
+pub fn MetaTabuListLen(t: int64): int64 {
+  var ring: int64 = peek64(t + _tbRing());
+  var cap: int64 = peek64(t + _tbCap());
+  var it: int64 = peek64(t + _tbIt());
+  var n: int64 := 0;
+  var s: int64 := 0;
+  while (s < cap) {
+    if (peek64(ring + s * 16 + 8) > it && peek64(ring + s * 16) >= 0) { n := n + 1; }
+    s := s + 1;
+  }
+  return n;
+}
+
+fn _tbPush(t: int64, key: int64): void {
+  var head: int64 = peek64(t + _tbHead());
+  var ring: int64 = peek64(t + _tbRing());
+  var it: int64 = peek64(t + _tbIt());
+  poke64(ring + head * 16, key);
+  poke64(ring + head * 16 + 8, it + peek64(t + _tbTenure()));
+  poke64(t + _tbHead(), (head + 1) % peek64(t + _tbCap()));
+}
+
+fn _tbCopy(src: int64, dst: int64, sz: int64): void {
+  var q: int64 := 0;
+  while (q < sz) { poke8(dst + q, peek8(src + q) & 255); q := q + 1; }
+}
+
+// Lauf ueber maxIter Schritte ab x0. out erhaelt den besten Zustand; Rueckgabe
+// der Bestwert (Minimierungssinn). Scheitert laut ohne Nachbarschaft.
+pub fn MetaTabuRun(t: int64, x0: int64, maxIter: int64, out: int64): f64 {
+  if (peek64(t + _tbNbh()) == 0) { _tbFail("MetaTabuRun: keine Nachbarschaft gesetzt"c); }
+  if (maxIter < 0) { _tbFail("MetaTabuRun: maxIter < 0"c); }
+  var p: int64 = peek64(t + _tbP());
+  var sz: int64 = peek64(t + _tbSz());
+  var cur: int64 = peek64(t + _tbCur());
+  var cand: int64 = peek64(t + _tbCand());
+  var bb: int64 = peek64(t + _tbBestBuf());
+  var best: int64 = alloc(sz);
+  if (best == 0) { _tbFail("alloc fuer Bestzustand fehlgeschlagen"c); }
+  var nbh: fn(int64, int64, int64, int64): bool := peek64(t + _tbNbh()) as fn(int64, int64, int64, int64): bool;
+  var nctx: int64 = peek64(t + _tbNbhCtx());
+  var cnt: int64 = peek64(t + _tbCount());
+  var keyFn: int64 = peek64(t + _tbKey());
+  var kctx: int64 = peek64(t + _tbKeyCtx());
+  var aspFn: int64 = peek64(t + _tbAsp());
+  var actx: int64 = peek64(t + _tbAspCtx());
+  // Tabu-Liste fuer diesen Lauf leeren
+  var ring: int64 = peek64(t + _tbRing());
+  var s: int64 := 0;
+  while (s < peek64(t + _tbCap())) {
+    poke64(ring + s * 16, -1);
+    poke64(ring + s * 16 + 8, -1);
+    s := s + 1;
+  }
+  poke64(t + _tbHead(), 0);
+  _tbCopy(x0, cur, sz);
+  _tbCopy(x0, best, sz);
+  var fbest: f64 = MetaProblemValue(p, cur);
+  var it: int64 := 0;
+  while (it < maxIter) {
+    poke64(t + _tbIt(), it);
+    var have: bool := false;
+    var bestV: f64 = 0.0;
+    var bestKey: int64 := 0;
+    var idx: int64 := 0;
+    while (idx < cnt) {
+      if (nbh(cur, idx, cand, nctx)) {
+        var key: int64 := idx;
+        if (keyFn != 0) {
+          var kf: fn(int64, int64, int64): int64 := keyFn as fn(int64, int64, int64): int64;
+          key := kf(cur, idx, kctx);
+        }
+        var v: f64 = MetaProblemValue(p, cand);
+        var allowed: bool := true;
+        if (MetaTabuIsTabu(t, key)) {
+          if (aspFn != 0) {
+            var af: fn(f64, f64, int64): bool := aspFn as fn(f64, f64, int64): bool;
+            allowed := af(v, fbest, actx);
+          } else {
+            allowed := v < fbest;
+          }
+        }
+        if (allowed && (!have || v < bestV)) {
+          have := true;
+          bestV := v;
+          bestKey := key;
+          _tbCopy(cand, bb, sz);
+        }
+      }
+      idx := idx + 1;
+    }
+    if (!have) { break; }
+    _tbCopy(bb, cur, sz);
+    _tbPush(t, bestKey);
+    if (bestV < fbest) {
+      fbest := bestV;
+      _tbCopy(cur, best, sz);
+    }
+    MetaProblemTrace(p, it, bestV);
+    it := it + 1;
+  }
+  _tbCopy(best, out, sz);
+  free(best, sz);
+  MetaProblemSetStatus(peek64(t + _tbP()), META_STATUS_BUDGET());
+  return fbest;
+}

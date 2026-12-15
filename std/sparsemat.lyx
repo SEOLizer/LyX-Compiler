@@ -1,0 +1,1166 @@
+// std/sparsemat.lyx
+// Duennbesetzte Matrizen im CSR-Format und iterative Loeser fuer A*x = b
+
+@description("Sparse matrices (CSR) with matrix-vector products and iterative solvers: CG (plain, Jacobi, ILU(0)), BiCGStab, GMRES, tridiagonal Thomas")
+@author("Andreas Roene")
+@copyright("2026 Andreas Roene")
+unit std.sparsemat;
+
+import std.math;
+import std.alloc;
+
+// ── Abgrenzung zu std.sparse und std.linalg ─────────────────────────────────
+//
+// std.sparse ist KEINE Sparse-Matrix: es vergleicht duennbesetzte VEKTOREN
+// (SparseCosine, SparseJaccard, SparseTopK). Diese Unit ist die Matrix mit
+// Matrix-Vektor-Produkt und Gleichungsloeser.
+//
+// std.linalg loest dicht. Ein 200x200-Gitter hat 40000 Unbekannte, dicht waeren
+// 12,8 GB; hier bleiben nur die Eintraege ungleich Null im Speicher. Die
+// dichten Werkzeuge bleiben die Bruecke fuer kleine Faelle (SpMatFromDense,
+// SpMatToDense) und fuer Gegenmessungen in den Tests.
+//
+// ── Darstellung ─────────────────────────────────────────────────────────────
+//
+// Eine Matrix ist ein Kopfblock aus 6 Feldern (48 Byte, siehe SpMatNew):
+//   +0 Zeilen, +8 Spalten, +16 Eintraege (nnz),
+//   +24 Zeilenzeiger (rows+1 int64), +32 Spaltenindizes (nnz int64),
+//   +40 Werte (nnz f64).
+// Zeile i belegt die Eintraege rowPtr[i] .. rowPtr[i+1]-1. Innerhalb einer
+// Zeile sind die Spaltenindizes aufsteigend sortiert und ohne Doppelgaenger.
+// Die Felder liegen in alloc-Speicher; SpMatFree gibt alles frei.
+//
+// Ein Eintrag, der strukturell im Muster steht, ist auch dann ein Eintrag,
+// wenn sein Wert 0.0 ist. nnz zaehlt das Muster, nicht die Nicht-Nullen.
+//
+// ── Konventionen der Loeser ─────────────────────────────────────────────────
+//
+// Jeder Loeser nimmt eine Statistikzelle `outStats` (16 Byte): int64 Iterations-
+// zahl bei +0, f64 Residualnorm ||b - A x|| bei +8. Die Zelle darf 0 sein.
+//
+// Nichtkonvergenz ist ein Fehlschlag: der Rueckgabewert ist false, und x enthaelt
+// den letzten Zwischenstand NICHT als Loesung. Der Aufrufer prueft den Rueckgabewert.
+//
+// ── f64-Fallstricke des Compilers ────────────────────────────────────────────
+//
+// Wie in std.linalg: negative Literale und unaeres Minus mitten im Ausdruck
+// rechnen still falsch (#1496, #1512), darum _spmNeg(). peekf64 wird vor der
+// Verwendung in eine Variable gelegt.
+
+// ── Hilfsfunktionen ─────────────────────────────────────────────────────────
+
+fn _spmNeg(x: f64): f64 { return 0.0 - x; }
+
+// Mindestgroesse fuer die Eintragsfelder, damit alloc nie 0 Byte bekommt.
+fn _spmCap(nnz: int64): int64 {
+  if (nnz < 1) { return 1; }
+  return nnz;
+}
+
+fn _spmRd(p: int64, i: int64): f64 {
+  var v: f64 := peekf64(p + i * 8);
+  return v;
+}
+
+fn _spmWr(p: int64, i: int64, v: f64): void {
+  pokef64(p + i * 8, v);
+}
+
+fn _spmRowPtr(a: int64, i: int64): int64 {
+  var r: int64 := peek64(peek64(a + 24) + i * 8);
+  return r;
+}
+
+fn _spmCol(a: int64, k: int64): int64 {
+  var c: int64 := peek64(peek64(a + 32) + k * 8);
+  return c;
+}
+
+fn _spmVal(a: int64, k: int64): f64 {
+  var v: f64 := peekf64(peek64(a + 40) + k * 8);
+  return v;
+}
+
+// Gibt die Felder eines Kopfblocks frei und setzt ihn auf leer. Der Kopf selbst
+// bleibt bestehen.
+fn _spmRelease(a: int64): void {
+  var rows: int64 := peek64(a);
+  var nnz: int64 := peek64(a + 16);
+  var rp: int64 := peek64(a + 24);
+  var ci: int64 := peek64(a + 32);
+  var vv: int64 := peek64(a + 40);
+  if (rp != 0) { free(rp, (rows + 1) * 8); }
+  if (ci != 0) { free(ci, _spmCap(nnz) * 8); }
+  if (vv != 0) { free(vv, _spmCap(nnz) * 8); }
+  poke64(a, 0); poke64(a + 8, 0); poke64(a + 16, 0);
+  poke64(a + 24, 0); poke64(a + 32, 0); poke64(a + 40, 0);
+}
+
+// Legt die Felder fuer rows x cols mit nnz Eintraegen an. Die Eintraege selbst
+// schreibt der Aufrufer. Rueckgabe false, wenn alloc scheitert.
+fn _spmAllocFields(a: int64, rows: int64, cols: int64, nnz: int64): bool {
+  _spmRelease(a);
+  var rp: int64 := alloc((rows + 1) * 8);
+  var ci: int64 := alloc(_spmCap(nnz) * 8);
+  var vv: int64 := alloc(_spmCap(nnz) * 8);
+  if (rp == 0 || ci == 0 || vv == 0) {
+    if (rp != 0) { free(rp, (rows + 1) * 8); }
+    if (ci != 0) { free(ci, _spmCap(nnz) * 8); }
+    if (vv != 0) { free(vv, _spmCap(nnz) * 8); }
+    return false;
+  }
+  poke64(a, rows); poke64(a + 8, cols); poke64(a + 16, nnz);
+  poke64(a + 24, rp); poke64(a + 32, ci); poke64(a + 40, vv);
+  return true;
+}
+
+// Fehlt dem Kopf der Aufbau, ist der Zeiger 0.
+fn _spmBuilt(a: int64): bool {
+  if (a == 0) { return false; }
+  if (peek64(a + 24) == 0) { return false; }
+  return true;
+}
+
+// Sucht den Eintrag (i,j). Rueckgabe Position oder -1.
+fn _spmFind(a: int64, i: int64, j: int64): int64 {
+  var lo: int64 := _spmRowPtr(a, i);
+  var hi: int64 := _spmRowPtr(a, i + 1) - 1;
+  while (lo <= hi) {
+    var mid: int64 := (lo + hi) / 2;
+    var c: int64 := _spmCol(a, mid);
+    if (c == j) { return mid; }
+    if (c < j) { lo := mid + 1; } else { hi := mid - 1; }
+  }
+  return 0 - 1;
+}
+
+// ── Lebensdauer und Form ─────────────────────────────────────────────────────
+
+// Leerer Kopf. Aufbau mit SpMatFromTriplets oder SpMatFromDense.
+pub fn SpMatNew(): int64 {
+  var h: int64 := alloc(48);
+  if (h == 0) { return 0; }
+  poke64(h, 0); poke64(h + 8, 0); poke64(h + 16, 0);
+  poke64(h + 24, 0); poke64(h + 32, 0); poke64(h + 40, 0);
+  return h;
+}
+
+pub fn SpMatFree(a: int64): void {
+  if (a == 0) { return; }
+  _spmRelease(a);
+  free(a, 48);
+}
+
+pub fn SpMatRows(a: int64): int64 {
+  if (a == 0) { return 0; }
+  return peek64(a);
+}
+
+pub fn SpMatCols(a: int64): int64 {
+  if (a == 0) { return 0; }
+  return peek64(a + 8);
+}
+
+pub fn SpMatNnz(a: int64): int64 {
+  if (a == 0) { return 0; }
+  return peek64(a + 16);
+}
+
+// ── Aufbau ───────────────────────────────────────────────────────────────────
+
+// Aufbau aus einer Koordinatenliste: k Eintraege (ri[t], ci[t], vals[t]) in einer
+// n x m Matrix. Doppelte Positionen werden aufsummiert. Eintraege ausserhalb des
+// Bereichs fuehren zu false, ohne dass out veraendert wird.
+//
+// Die Sortierung ist ein Zaehlsortieren nach Zeile, danach Einsortieren je Zeile.
+// shortcut: Einsortieren je Zeile ist quadratisch in der Zeilenlaenge; bei sehr
+// dichten Zeilen (zehntausende Eintraege je Zeile) auf einen Sortierlauf umstellen.
+pub fn SpMatFromTriplets(ri: int64, ci: int64, vals: int64,
+                         n: int64, m: int64, k: int64, out: int64): bool {
+  if (out == 0) { return false; }
+  if (n < 1) { return false; }
+  if (m < 1) { return false; }
+  if (k < 0) { return false; }
+  var t: int64 := 0;
+  while (t < k) {
+    var r: int64 := peek64(ri + t * 8);
+    var c: int64 := peek64(ci + t * 8);
+    if (r < 0) { return false; }
+    if (r >= n) { return false; }
+    if (c < 0) { return false; }
+    if (c >= m) { return false; }
+    t := t + 1;
+  }
+
+  // Zaehlsortieren nach Zeile: sr/sc/sv entstehen in Zeilenreihenfolge.
+  var cnt: int64 := alloc((n + 1) * 8);
+  var sc: int64 := alloc(_spmCap(k) * 8);
+  var sv: int64 := alloc(_spmCap(k) * 8);
+  if (cnt == 0 || sc == 0 || sv == 0) { return false; }
+  var i: int64 := 0;
+  while (i <= n) { poke64(cnt + i * 8, 0); i := i + 1; }
+  t := 0;
+  while (t < k) {
+    var r: int64 := peek64(ri + t * 8);
+    poke64(cnt + (r + 1) * 8, peek64(cnt + (r + 1) * 8) + 1);
+    t := t + 1;
+  }
+  i := 0;
+  while (i < n) {
+    poke64(cnt + (i + 1) * 8, peek64(cnt + (i + 1) * 8) + peek64(cnt + i * 8));
+    i := i + 1;
+  }
+  // cnt[r] ist jetzt der Anfang von Zeile r; ein Schreibzeiger je Zeile
+  var nxt: int64 := alloc(n * 8);
+  if (nxt == 0) { return false; }
+  i := 0;
+  while (i < n) { poke64(nxt + i * 8, peek64(cnt + i * 8)); i := i + 1; }
+  t := 0;
+  while (t < k) {
+    var r: int64 := peek64(ri + t * 8);
+    var p: int64 := peek64(nxt + r * 8);
+    poke64(sc + p * 8, peek64(ci + t * 8));
+    _spmWr(sv, p, _spmRd(vals, t));
+    poke64(nxt + r * 8, p + 1);
+    t := t + 1;
+  }
+  free(nxt, n * 8);
+
+  // Je Zeile nach Spalte einsortieren (stabil) und Doppelgaenger summieren.
+  // Erster Durchlauf zaehlt die Ergebnis-Eintraege.
+  var unique: int64 := 0;
+  var r2: int64 := 0;
+  while (r2 < n) {
+    var s: int64 := peek64(cnt + r2 * 8);
+    var e: int64 := peek64(cnt + (r2 + 1) * 8);
+    var a1: int64 := s + 1;
+    while (a1 < e) {
+      var kc: int64 := peek64(sc + a1 * 8);
+      var kv: f64 := _spmRd(sv, a1);
+      var b1: int64 := a1 - 1;
+      while (b1 >= s && peek64(sc + b1 * 8) > kc) {
+        poke64(sc + (b1 + 1) * 8, peek64(sc + b1 * 8));
+        _spmWr(sv, b1 + 1, _spmRd(sv, b1));
+        b1 := b1 - 1;
+      }
+      poke64(sc + (b1 + 1) * 8, kc);
+      _spmWr(sv, b1 + 1, kv);
+      a1 := a1 + 1;
+    }
+    var q: int64 := s;
+    while (q < e) {
+      unique := unique + 1;
+      var qc: int64 := peek64(sc + q * 8);
+      while (q + 1 < e && peek64(sc + (q + 1) * 8) == qc) { q := q + 1; }
+      q := q + 1;
+    }
+    r2 := r2 + 1;
+  }
+
+  if (_spmAllocFields(out, n, m, unique) == false) { return false; }
+  var w: int64 := 0;
+  r2 := 0;
+  while (r2 < n) {
+    poke64(peek64(out + 24) + r2 * 8, w);
+    var s2: int64 := peek64(cnt + r2 * 8);
+    var e2: int64 := peek64(cnt + (r2 + 1) * 8);
+    var q2: int64 := s2;
+    while (q2 < e2) {
+      var qc2: int64 := peek64(sc + q2 * 8);
+      var acc: f64 := _spmRd(sv, q2);
+      var q3: int64 := q2 + 1;
+      while (q3 < e2 && peek64(sc + q3 * 8) == qc2) {
+        acc := acc + _spmRd(sv, q3);
+        q3 := q3 + 1;
+      }
+      poke64(peek64(out + 32) + w * 8, qc2);
+      _spmWr(peek64(out + 40), w, acc);
+      w := w + 1;
+      q2 := q3;
+    }
+    r2 := r2 + 1;
+  }
+  poke64(peek64(out + 24) + n * 8, w);
+  free(cnt, (n + 1) * 8);
+  free(sc, _spmCap(k) * 8);
+  free(sv, _spmCap(k) * 8);
+  return true;
+}
+
+// Aufbau aus einem dichten m x n Feld (Zeilen-Haupt). Nullen fallen weg.
+pub fn SpMatFromDense(a: int64, m: int64, n: int64, out: int64): bool {
+  if (out == 0 || m < 1 || n < 1) { return false; }
+  var nz: int64 := 0;
+  var i: int64 := 0;
+  while (i < m * n) {
+    if (peekf64(a + i * 8) != 0.0) { nz := nz + 1; }
+    i := i + 1;
+  }
+  if (_spmAllocFields(out, m, n, nz) == false) { return false; }
+  var w: int64 := 0;
+  var r: int64 := 0;
+  while (r < m) {
+    poke64(peek64(out + 24) + r * 8, w);
+    var c: int64 := 0;
+    while (c < n) {
+      var v: f64 := _spmRd(a, r * n + c);
+      if (v != 0.0) {
+        poke64(peek64(out + 32) + w * 8, c);
+        _spmWr(peek64(out + 40), w, v);
+        w := w + 1;
+      }
+      c := c + 1;
+    }
+    r := r + 1;
+  }
+  poke64(peek64(out + 24) + m * 8, w);
+  return true;
+}
+
+// Dichte Ausgabe in den Puffer out (rows*cols f64, Zeilen-Haupt). Der Puffer
+// gehoert dem Aufrufer; alle Felder werden ueberschrieben.
+pub fn SpMatToDense(a: int64, out: int64): bool {
+  if (_spmBuilt(a) == false || out == 0) { return false; }
+  var m: int64 := peek64(a);
+  var n: int64 := peek64(a + 8);
+  var i: int64 := 0;
+  while (i < m * n) { _spmWr(out, i, 0.0); i := i + 1; }
+  var r: int64 := 0;
+  while (r < m) {
+    var k: int64 := _spmRowPtr(a, r);
+    while (k < _spmRowPtr(a, r + 1)) {
+      _spmWr(out, r * n + _spmCol(a, k), _spmVal(a, k));
+      k := k + 1;
+    }
+    r := r + 1;
+  }
+  return true;
+}
+
+// ── Zugriff ──────────────────────────────────────────────────────────────────
+
+// Eintrag (i,j) nach out. Fehlt er im Muster, ist der Wert 0.0. Liegt (i,j)
+// ausserhalb der Matrix, ist die Rueckgabe false.
+pub fn SpMatGet(a: int64, i: int64, j: int64, out: int64): bool {
+  if (_spmBuilt(a) == false || out == 0) { return false; }
+  if (i < 0 || j < 0) { return false; }
+  if (i >= peek64(a) || j >= peek64(a + 8)) { return false; }
+  var p: int64 := _spmFind(a, i, j);
+  if (p < 0) { _spmWr(out, 0, 0.0); return true; }
+  _spmWr(out, 0, _spmVal(a, p));
+  return true;
+}
+
+// Zeilenbereich: out[0] = Anfang, out[1] = Ende (exklusiv), als int64.
+pub fn SpMatRowRange(a: int64, i: int64, out: int64): bool {
+  if (_spmBuilt(a) == false || out == 0) { return false; }
+  if (i < 0 || i >= peek64(a)) { return false; }
+  poke64(out, _spmRowPtr(a, i));
+  poke64(out + 8, _spmRowPtr(a, i + 1));
+  return true;
+}
+
+// ── Produkte ─────────────────────────────────────────────────────────────────
+
+// y = A*x. x hat cols Werte, y rows Werte. x und y duerfen sich nicht ueberlappen.
+pub fn SpMatMulVec(a: int64, x: int64, y: int64): bool {
+  if (_spmBuilt(a) == false) { return false; }
+  if (x == y) { return false; }
+  var rows: int64 := peek64(a);
+  var r: int64 := 0;
+  while (r < rows) {
+    var s: f64 := 0.0;
+    var k: int64 := _spmRowPtr(a, r);
+    while (k < _spmRowPtr(a, r + 1)) {
+      s := s + _spmVal(a, k) * _spmRd(x, _spmCol(a, k));
+      k := k + 1;
+    }
+    _spmWr(y, r, s);
+    r := r + 1;
+  }
+  return true;
+}
+
+// y = A^T * x. x hat rows Werte, y cols Werte.
+pub fn SpMatTransposeMulVec(a: int64, x: int64, y: int64): bool {
+  if (_spmBuilt(a) == false) { return false; }
+  if (x == y) { return false; }
+  var rows: int64 := peek64(a);
+  var cols: int64 := peek64(a + 8);
+  var j: int64 := 0;
+  while (j < cols) { _spmWr(y, j, 0.0); j := j + 1; }
+  var r: int64 := 0;
+  while (r < rows) {
+    var xr: f64 := _spmRd(x, r);
+    var k: int64 := _spmRowPtr(a, r);
+    while (k < _spmRowPtr(a, r + 1)) {
+      var c: int64 := _spmCol(a, k);
+      _spmWr(y, c, _spmRd(y, c) + _spmVal(a, k) * xr);
+      k := k + 1;
+    }
+    r := r + 1;
+  }
+  return true;
+}
+
+// Gemeinsame Zeilenverknuepfung fuer Summe und Skalierung.
+// mode 0: out = a + s*b; mode 1: out = s*a (b wird nicht gelesen).
+fn _spmCombine(a: int64, b: int64, s: f64, mode: int64, out: int64): bool {
+  var rows: int64 := peek64(a);
+  var cols: int64 := peek64(a + 8);
+  if (mode == 0) {
+    if (peek64(b) != rows || peek64(b + 8) != cols) { return false; }
+  }
+  // Schritt 1: Eintraege zaehlen (Vereinigung der Muster je Zeile)
+  var total: int64 := 0;
+  var r: int64 := 0;
+  var cnt: int64 := 0;
+  while (r < rows) {
+    var ka: int64 := _spmRowPtr(a, r);
+    var ea: int64 := _spmRowPtr(a, r + 1);
+    var kb: int64 := 0;
+    var eb: int64 := 0;
+    if (mode == 0) { kb := _spmRowPtr(b, r); eb := _spmRowPtr(b, r + 1); }
+    while (ka < ea || kb < eb) {
+      cnt := cnt + 1;
+      if (ka >= ea) { kb := kb + 1; }
+      else if (kb >= eb) { ka := ka + 1; }
+      else {
+        var ca: int64 := _spmCol(a, ka);
+        var cb: int64 := _spmCol(b, kb);
+        if (ca == cb) { ka := ka + 1; kb := kb + 1; }
+        else if (ca < cb) { ka := ka + 1; }
+        else { kb := kb + 1; }
+      }
+    }
+    r := r + 1;
+  }
+  total := cnt;
+  if (_spmAllocFields(out, rows, cols, total) == false) { return false; }
+
+  // Schritt 2: Werte schreiben
+  var w: int64 := 0;
+  r := 0;
+  while (r < rows) {
+    poke64(peek64(out + 24) + r * 8, w);
+    var ka2: int64 := _spmRowPtr(a, r);
+    var ea2: int64 := _spmRowPtr(a, r + 1);
+    var kb2: int64 := 0;
+    var eb2: int64 := 0;
+    if (mode == 0) { kb2 := _spmRowPtr(b, r); eb2 := _spmRowPtr(b, r + 1); }
+    while (ka2 < ea2 || kb2 < eb2) {
+      var take: int64 := 0;
+      var cc: int64 := 0;
+      var vv: f64 := 0.0;
+      if (ka2 >= ea2) { take := 2; }
+      else if (kb2 >= eb2) { take := 1; }
+      else {
+        var ca2: int64 := _spmCol(a, ka2);
+        var cb2: int64 := _spmCol(b, kb2);
+        if (ca2 == cb2) { take := 3; }
+        else if (ca2 < cb2) { take := 1; }
+        else { take := 2; }
+      }
+      if (take == 1) {
+        cc := _spmCol(a, ka2);
+        if (mode == 0) { vv := _spmVal(a, ka2); } else { vv := s * _spmVal(a, ka2); }
+        ka2 := ka2 + 1;
+      } else if (take == 2) {
+        cc := _spmCol(b, kb2);
+        vv := s * _spmVal(b, kb2);
+        kb2 := kb2 + 1;
+      } else {
+        cc := _spmCol(a, ka2);
+        vv := _spmVal(a, ka2) + s * _spmVal(b, kb2);
+        ka2 := ka2 + 1;
+        kb2 := kb2 + 1;
+      }
+      poke64(peek64(out + 32) + w * 8, cc);
+      _spmWr(peek64(out + 40), w, vv);
+      w := w + 1;
+    }
+    r := r + 1;
+  }
+  poke64(peek64(out + 24) + rows * 8, w);
+  return true;
+}
+
+// out = a + b. out muss ein eigener Kopf sein, nicht a oder b.
+pub fn SpMatAdd(a: int64, b: int64, out: int64): bool {
+  if (_spmBuilt(a) == false || _spmBuilt(b) == false) { return false; }
+  if (out == a || out == b) { return false; }
+  return _spmCombine(a, b, 1.0, 0, out);
+}
+
+// out = s * a.
+pub fn SpMatScale(a: int64, s: f64, out: int64): bool {
+  if (_spmBuilt(a) == false) { return false; }
+  if (out == a) { return false; }
+  return _spmCombine(a, a, s, 1, out);
+}
+
+// out = a * b (Gustafson-Verfahren mit dichtem Zeilenpuffer). out darf weder a
+// noch b sein.
+pub fn SpMatMul(a: int64, b: int64, out: int64): bool {
+  if (_spmBuilt(a) == false || _spmBuilt(b) == false) { return false; }
+  if (out == a || out == b) { return false; }
+  var ra: int64 := peek64(a);
+  var ca: int64 := peek64(a + 8);
+  if (ca != peek64(b)) { return false; }
+  var cb: int64 := peek64(b + 8);
+  // Obergrenze fuer die Zwischenspeicherung: jeder Eintrag von a multipliziert
+  // hoechstens eine ganze Zeile von b
+  var ub: int64 := 0;
+  var k: int64 := 0;
+  while (k < peek64(a + 16)) {
+    var kk: int64 := _spmCol(a, k);
+    ub := ub + _spmRowPtr(b, kk + 1) - _spmRowPtr(b, kk);
+    k := k + 1;
+  }
+  var tc: int64 := alloc(_spmCap(ub) * 8);
+  var tv: int64 := alloc(_spmCap(ub) * 8);
+  var acc: int64 := alloc(cb * 8);
+  var mark: int64 := alloc(cb * 8);
+  var touch: int64 := alloc(cb * 8);
+  if (tc == 0 || tv == 0 || acc == 0 || mark == 0 || touch == 0) { return false; }
+  var j: int64 := 0;
+  while (j < cb) { poke64(mark + j * 8, 0 - 1); _spmWr(acc, j, 0.0); j := j + 1; }
+
+  var rowCnt: int64 := alloc((ra + 1) * 8);
+  if (rowCnt == 0) { return false; }
+  var w: int64 := 0;
+  var r: int64 := 0;
+  while (r < ra) {
+    poke64(rowCnt + r * 8, w);
+    var nt: int64 := 0;
+    var ka: int64 := _spmRowPtr(a, r);
+    while (ka < _spmRowPtr(a, r + 1)) {
+      var mid: int64 := _spmCol(a, ka);
+      var av: f64 := _spmVal(a, ka);
+      var kb: int64 := _spmRowPtr(b, mid);
+      while (kb < _spmRowPtr(b, mid + 1)) {
+        var jc: int64 := _spmCol(b, kb);
+        if (peek64(mark + jc * 8) < 0) {
+          poke64(mark + jc * 8, nt);
+          poke64(touch + nt * 8, jc);
+          _spmWr(acc, jc, 0.0);
+          nt := nt + 1;
+        }
+        _spmWr(acc, jc, _spmRd(acc, jc) + av * _spmVal(b, kb));
+        kb := kb + 1;
+      }
+      ka := ka + 1;
+    }
+    // Spalten der Zeile sortieren (Einsortieren), dann ausgeben
+    var s1: int64 := 1;
+    while (s1 < nt) {
+      var x1: int64 := peek64(touch + s1 * 8);
+      var p1: int64 := s1 - 1;
+      while (p1 >= 0 && peek64(touch + p1 * 8) > x1) {
+        poke64(touch + (p1 + 1) * 8, peek64(touch + p1 * 8));
+        p1 := p1 - 1;
+      }
+      poke64(touch + (p1 + 1) * 8, x1);
+      s1 := s1 + 1;
+    }
+    var q: int64 := 0;
+    while (q < nt) {
+      var jq: int64 := peek64(touch + q * 8);
+      poke64(tc + w * 8, jq);
+      _spmWr(tv, w, _spmRd(acc, jq));
+      poke64(mark + jq * 8, 0 - 1);
+      w := w + 1;
+      q := q + 1;
+    }
+    r := r + 1;
+  }
+  poke64(rowCnt + ra * 8, w);
+
+  if (_spmAllocFields(out, ra, cb, w) == false) { return false; }
+  var p: int64 := 0;
+  while (p < w) {
+    poke64(peek64(out + 32) + p * 8, peek64(tc + p * 8));
+    _spmWr(peek64(out + 40), p, _spmRd(tv, p));
+    p := p + 1;
+  }
+  r := 0;
+  while (r <= ra) { poke64(peek64(out + 24) + r * 8, peek64(rowCnt + r * 8)); r := r + 1; }
+  free(tc, _spmCap(ub) * 8);
+  free(tv, _spmCap(ub) * 8);
+  free(acc, cb * 8);
+  free(mark, cb * 8);
+  free(touch, cb * 8);
+  free(rowCnt, (ra + 1) * 8);
+  return true;
+}
+
+// ── Pruefung und Vorkonditionierung ─────────────────────────────────────────
+
+// Symmetrie mit absoluter Toleranz eps. Jeder gespeicherte Eintrag wird gegen
+// seinen Spiegel geprueft; fehlt der Spiegel, muss der Eintrag selbst kleiner
+// als eps sein.
+pub fn SpMatIsSymmetric(a: int64, eps: f64): bool {
+  if (_spmBuilt(a) == false) { return false; }
+  var n: int64 := peek64(a);
+  if (peek64(a + 8) != n) { return false; }
+  var r: int64 := 0;
+  while (r < n) {
+    var k: int64 := _spmRowPtr(a, r);
+    while (k < _spmRowPtr(a, r + 1)) {
+      var c: int64 := _spmCol(a, k);
+      var v: f64 := _spmVal(a, k);
+      var p: int64 := _spmFind(a, c, r);
+      var mirror: f64 := 0.0;
+      if (p >= 0) { mirror := _spmVal(a, p); }
+      if (AbsF64(v - mirror) > eps) { return false; }
+      k := k + 1;
+    }
+    r := r + 1;
+  }
+  return true;
+}
+
+// Diagonale nach out (min(rows,cols) Werte). Fehlende Eintraege sind 0.0.
+pub fn SpMatDiagonal(a: int64, out: int64): bool {
+  if (_spmBuilt(a) == false || out == 0) { return false; }
+  var n: int64 := peek64(a);
+  var m: int64 := peek64(a + 8);
+  var d: int64 := n;
+  if (m < d) { d := m; }
+  var i: int64 := 0;
+  while (i < d) {
+    var p: int64 := _spmFind(a, i, i);
+    if (p < 0) { _spmWr(out, i, 0.0); } else { _spmWr(out, i, _spmVal(a, p)); }
+    i := i + 1;
+  }
+  return true;
+}
+
+// Zeilensummen-Norm max_i sum_j |a_ij|.
+pub fn SpMatNormInf(a: int64): f64 {
+  if (_spmBuilt(a) == false) { return 0.0; }
+  var n: int64 := peek64(a);
+  var best: f64 := 0.0;
+  var r: int64 := 0;
+  while (r < n) {
+    var s: f64 := 0.0;
+    var k: int64 := _spmRowPtr(a, r);
+    while (k < _spmRowPtr(a, r + 1)) {
+      s := s + AbsF64(_spmVal(a, k));
+      k := k + 1;
+    }
+    if (s > best) { best := s; }
+    r := r + 1;
+  }
+  return best;
+}
+
+// Dichte Fassung fuer Vorkonditionierer: Vorzeichen nicht aendern.
+fn _spmSymTol(a: int64): f64 {
+  var nrm: f64 := SpMatNormInf(a);
+  if (nrm < 1.0) { return 0.000000000001; }
+  return 0.000000000001 * nrm;
+}
+
+// ── Vektorhilfen ─────────────────────────────────────────────────────────────
+
+fn _spmDot(u: int64, v: int64, n: int64): f64 {
+  var s: f64 := 0.0;
+  var i: int64 := 0;
+  while (i < n) { s := s + _spmRd(u, i) * _spmRd(v, i); i := i + 1; }
+  return s;
+}
+
+fn _spmNorm(u: int64, n: int64): f64 {
+  return SqrtF64(_spmDot(u, u, n));
+}
+
+// y := y + alpha * x
+fn _spmAxpy(y: int64, alpha: f64, x: int64, n: int64): void {
+  var i: int64 := 0;
+  while (i < n) { _spmWr(y, i, _spmRd(y, i) + alpha * _spmRd(x, i)); i := i + 1; }
+}
+
+fn _spmStat(out: int64, iters: int64, res: f64): void {
+  if (out == 0) { return; }
+  poke64(out, iters);
+  _spmWr(out, 1, res);
+}
+
+// Gemeinsame Eingangspruefung der Loeser: quadratisch, aufgebaut, Dimension von
+// b und x passend, Toleranz und Iterationsgrenze sinnvoll.
+fn _spmCheckSolve(a: int64, b: int64, x: int64, tol: f64, maxIter: int64): bool {
+  if (_spmBuilt(a) == false) { return false; }
+  if (b == 0 || x == 0) { return false; }
+  if (peek64(a + 8) != peek64(a)) { return false; }
+  if (tol <= 0.0) { return false; }
+  if (maxIter < 1) { return false; }
+  return true;
+}
+
+// ── Vorkonditionierer ───────────────────────────────────────────────────────
+
+// Jacobi: Kehrwerte der Diagonale nach dinv. Null auf der Diagonale ist Fehler.
+fn _spmJacobiSetup(a: int64, dinv: int64): bool {
+  var n: int64 := peek64(a);
+  var i: int64 := 0;
+  while (i < n) {
+    var p: int64 := _spmFind(a, i, i);
+    if (p < 0) { return false; }
+    var d: f64 := _spmVal(a, p);
+    if (d == 0.0) { return false; }
+    _spmWr(dinv, i, 1.0 / d);
+    i := i + 1;
+  }
+  return true;
+}
+
+// ILU(0): Faktoren auf dem Muster von a. Die Kopie lu enthaelt im strikten
+// unteren Dreieck L (Einheitsdiagonale nicht gespeichert), im oberen Dreieck mit
+// Diagonale U. Rueckgabe false bei fehlender Diagonale oder Nullpivot.
+fn _spmIluFactor(a: int64, lu: int64): bool {
+  var n: int64 := peek64(a);
+  if (_spmAllocFields(lu, n, n, peek64(a + 16)) == false) { return false; }
+  var nnz: int64 := peek64(a + 16);
+  var k0: int64 := 0;
+  while (k0 <= n) { poke64(peek64(lu + 24) + k0 * 8, _spmRowPtr(a, k0)); k0 := k0 + 1; }
+  k0 := 0;
+  while (k0 < nnz) {
+    poke64(peek64(lu + 32) + k0 * 8, _spmCol(a, k0));
+    _spmWr(peek64(lu + 40), k0, _spmVal(a, k0));
+    k0 := k0 + 1;
+  }
+  var pos: int64 := alloc(n * 8);
+  if (pos == 0) { return false; }
+  var c: int64 := 0;
+  while (c < n) { poke64(pos + c * 8, 0 - 1); c := c + 1; }
+
+  var ok: bool := true;
+  var i: int64 := 0;
+  while (i < n && ok) {
+    var s: int64 := _spmRowPtr(lu, i);
+    var e: int64 := _spmRowPtr(lu, i + 1);
+    var q: int64 := s;
+    while (q < e) { poke64(pos + _spmCol(lu, q) * 8, q); q := q + 1; }
+    var kk: int64 := s;
+    while (kk < e && ok) {
+      var ck: int64 := _spmCol(lu, kk);
+      if (ck < i) {
+        var pk: int64 := _spmFind(lu, ck, ck);
+        if (pk < 0) { ok := false; }
+        else {
+          var dkk: f64 := _spmVal(lu, pk);
+          if (dkk == 0.0) { ok := false; }
+          else {
+            var lik: f64 := _spmVal(lu, kk) / dkk;
+            _spmWr(peek64(lu + 40), kk, lik);
+            var jq: int64 := _spmRowPtr(lu, ck);
+            while (jq < _spmRowPtr(lu, ck + 1)) {
+              var cj: int64 := _spmCol(lu, jq);
+              if (cj > ck) {
+                var pj: int64 := peek64(pos + cj * 8);
+                if (pj >= 0) {
+                  _spmWr(peek64(lu + 40), pj, _spmVal(lu, pj) - lik * _spmVal(lu, jq));
+                }
+              }
+              jq := jq + 1;
+            }
+          }
+        }
+      }
+      kk := kk + 1;
+    }
+    var pd: int64 := peek64(pos + i * 8);
+    if (pd < 0) { ok := false; }
+    else {
+      if (_spmVal(lu, pd) == 0.0) { ok := false; }
+    }
+    q := s;
+    while (q < e) { poke64(pos + _spmCol(lu, q) * 8, 0 - 1); q := q + 1; }
+    i := i + 1;
+  }
+  free(pos, n * 8);
+  return ok;
+}
+
+// z = M^-1 r fuer den gewaehlten Vorkonditionierer. mode 0 = keiner (z = r),
+// 1 = Jacobi mit dinv, 2 = ILU(0) mit lu.
+fn _spmPrecond(mode: int64, pc: int64, r: int64, z: int64, n: int64): void {
+  if (mode == 0) {
+    var i0: int64 := 0;
+    while (i0 < n) { _spmWr(z, i0, _spmRd(r, i0)); i0 := i0 + 1; }
+    return;
+  }
+  if (mode == 1) {
+    var i1: int64 := 0;
+    while (i1 < n) { _spmWr(z, i1, _spmRd(pc, i1) * _spmRd(r, i1)); i1 := i1 + 1; }
+    return;
+  }
+  // ILU(0): erst L y = r (Einheitsdiagonale), dann U z = y
+  var i2: int64 := 0;
+  while (i2 < n) {
+    var s: f64 := _spmRd(r, i2);
+    var q: int64 := _spmRowPtr(pc, i2);
+    while (q < _spmRowPtr(pc, i2 + 1)) {
+      var cq: int64 := _spmCol(pc, q);
+      if (cq < i2) { s := s - _spmVal(pc, q) * _spmRd(z, cq); }
+      q := q + 1;
+    }
+    _spmWr(z, i2, s);
+    i2 := i2 + 1;
+  }
+  i2 := n - 1;
+  while (i2 >= 0) {
+    var s2: f64 := _spmRd(z, i2);
+    var dgv: f64 := 1.0;
+    var q2: int64 := _spmRowPtr(pc, i2);
+    while (q2 < _spmRowPtr(pc, i2 + 1)) {
+      var cq2: int64 := _spmCol(pc, q2);
+      if (cq2 > i2) { s2 := s2 - _spmVal(pc, q2) * _spmRd(z, cq2); }
+      if (cq2 == i2) { dgv := _spmVal(pc, q2); }
+      q2 := q2 + 1;
+    }
+    _spmWr(z, i2, s2 / dgv);
+    i2 := i2 - 1;
+  }
+}
+
+// ── Konjugierte Gradienten ──────────────────────────────────────────────────
+
+// Vorkonditioniertes CG. Voraussetzung: a symmetrisch positiv definit; die
+// Symmetrie wird vorab geprueft und scheitert laut. Konvergenz ist
+// ||r|| <= tol * ||b||; ausgegeben wird das rekursive Residuum, das der Aufrufer
+// mit SpMatMulVec gegenpruefen kann.
+fn _spmPcg(a: int64, b: int64, x: int64, tol: f64, maxIter: int64,
+           mode: int64, pc: int64, outStats: int64): bool {
+  if (_spmCheckSolve(a, b, x, tol, maxIter) == false) { _spmStat(outStats, 0, 0.0); return false; }
+  var n: int64 := peek64(a);
+  if (SpMatIsSymmetric(a, _spmSymTol(a)) == false) { _spmStat(outStats, 0, 0.0); return false; }
+
+  var r: int64 := alloc(n * 8);
+  var z: int64 := alloc(n * 8);
+  var p: int64 := alloc(n * 8);
+  var q: int64 := alloc(n * 8);
+  if (r == 0 || z == 0 || p == 0 || q == 0) { return false; }
+  var i: int64 := 0;
+  while (i < n) { _spmWr(x, i, 0.0); _spmWr(r, i, _spmRd(b, i)); i := i + 1; }
+
+  var bnorm: f64 := _spmNorm(b, n);
+  var ok: bool := false;
+  var it: int64 := 0;
+  var res: f64 := _spmNorm(r, n);
+  if (bnorm == 0.0) {
+    ok := true;
+  } else {
+    _spmPrecond(mode, pc, r, z, n);
+    i := 0;
+    while (i < n) { _spmWr(p, i, _spmRd(z, i)); i := i + 1; }
+    var rz: f64 := _spmDot(r, z, n);
+    var going: bool := true;
+    while (going) {
+      res := _spmNorm(r, n);
+      if (res <= tol * bnorm) { ok := true; going := false; }
+      else if (it >= maxIter) { going := false; }
+      else {
+        SpMatMulVec(a, p, q);
+        var pq: f64 := _spmDot(p, q, n);
+        if (pq <= 0.0) { going := false; }
+        else {
+          var alpha: f64 := rz / pq;
+          _spmAxpy(x, alpha, p, n);
+          _spmAxpy(r, 0.0 - alpha, q, n);
+          _spmPrecond(mode, pc, r, z, n);
+          var rzNew: f64 := _spmDot(r, z, n);
+          if (rz == 0.0) { going := false; }
+          else {
+            var beta: f64 := rzNew / rz;
+            i := 0;
+            while (i < n) { _spmWr(p, i, _spmRd(z, i) + beta * _spmRd(p, i)); i := i + 1; }
+            rz := rzNew;
+            it := it + 1;
+          }
+        }
+      }
+    }
+  }
+  free(r, n * 8); free(z, n * 8); free(p, n * 8); free(q, n * 8);
+  _spmStat(outStats, it, res);
+  return ok;
+}
+
+// CG ohne Vorkonditionierung.
+pub fn SpSolveCg(a: int64, b: int64, x: int64, tol: f64, maxIter: int64,
+                 outStats: int64): bool {
+  return _spmPcg(a, b, x, tol, maxIter, 0, 0, outStats);
+}
+
+// CG mit Jacobi-Vorkonditionierer (Kehrwerte der Diagonale).
+pub fn SpSolveCgJacobi(a: int64, b: int64, x: int64, tol: f64, maxIter: int64,
+                       outStats: int64): bool {
+  if (_spmCheckSolve(a, b, x, tol, maxIter) == false) { _spmStat(outStats, 0, 0.0); return false; }
+  var n: int64 := peek64(a);
+  var dinv: int64 := alloc(n * 8);
+  if (dinv == 0) { return false; }
+  if (_spmJacobiSetup(a, dinv) == false) { free(dinv, n * 8); _spmStat(outStats, 0, 0.0); return false; }
+  var ok: bool := _spmPcg(a, b, x, tol, maxIter, 1, dinv, outStats);
+  free(dinv, n * 8);
+  return ok;
+}
+
+// CG mit ILU(0)-Vorkonditionierer. Die Faktoren werden je Aufruf auf dem Muster
+// von a berechnet.
+pub fn SpSolveCgIlu0(a: int64, b: int64, x: int64, tol: f64, maxIter: int64,
+                     outStats: int64): bool {
+  if (_spmCheckSolve(a, b, x, tol, maxIter) == false) { _spmStat(outStats, 0, 0.0); return false; }
+  var lu: int64 := SpMatNew();
+  if (lu == 0) { return false; }
+  if (_spmIluFactor(a, lu) == false) { SpMatFree(lu); _spmStat(outStats, 0, 0.0); return false; }
+  var ok: bool := _spmPcg(a, b, x, tol, maxIter, 2, lu, outStats);
+  SpMatFree(lu);
+  return ok;
+}
+
+// ── BiCGStab ─────────────────────────────────────────────────────────────────
+
+// BiCGStab fuer beliebige quadratische Matrizen (van der Vorst). Abbruch bei
+// Zusammenbruch (rho, Nenner oder omega gleich null) mit false.
+pub fn SpSolveBiCgStab(a: int64, b: int64, x: int64, tol: f64, maxIter: int64,
+                       outStats: int64): bool {
+  if (_spmCheckSolve(a, b, x, tol, maxIter) == false) { _spmStat(outStats, 0, 0.0); return false; }
+  var n: int64 := peek64(a);
+  var r: int64 := alloc(n * 8);
+  var rh: int64 := alloc(n * 8);
+  var p: int64 := alloc(n * 8);
+  var v: int64 := alloc(n * 8);
+  var s: int64 := alloc(n * 8);
+  var t: int64 := alloc(n * 8);
+  if (r == 0 || rh == 0 || p == 0 || v == 0 || s == 0 || t == 0) { return false; }
+  var i: int64 := 0;
+  while (i < n) {
+    _spmWr(x, i, 0.0); _spmWr(r, i, _spmRd(b, i)); _spmWr(rh, i, _spmRd(b, i));
+    _spmWr(p, i, 0.0); _spmWr(v, i, 0.0);
+    i := i + 1;
+  }
+  var bnorm: f64 := _spmNorm(b, n);
+  var res: f64 := _spmNorm(r, n);
+  var ok: bool := false;
+  var it: int64 := 0;
+  var rho: f64 := 1.0;
+  var alpha: f64 := 1.0;
+  var omega: f64 := 1.0;
+  if (bnorm == 0.0) { ok := true; }
+  var going: bool := bnorm != 0.0;
+  while (going) {
+    res := _spmNorm(r, n);
+    if (res <= tol * bnorm) { ok := true; going := false; }
+    else if (it >= maxIter) { going := false; }
+    else {
+      var rhoNew: f64 := _spmDot(rh, r, n);
+      if (rhoNew == 0.0) { going := false; }
+      else {
+        var beta: f64 := (rhoNew / rho) * (alpha / omega);
+        i := 0;
+        while (i < n) {
+          _spmWr(p, i, _spmRd(r, i) + beta * (_spmRd(p, i) - omega * _spmRd(v, i)));
+          i := i + 1;
+        }
+        SpMatMulVec(a, p, v);
+        var den: f64 := _spmDot(rh, v, n);
+        if (den == 0.0) { going := false; }
+        else {
+          alpha := rhoNew / den;
+          i := 0;
+          while (i < n) { _spmWr(s, i, _spmRd(r, i) - alpha * _spmRd(v, i)); i := i + 1; }
+          if (_spmNorm(s, n) <= tol * bnorm) {
+            _spmAxpy(x, alpha, p, n);
+            res := _spmNorm(s, n);
+            ok := true;
+            going := false;
+          } else {
+            SpMatMulVec(a, s, t);
+            var tt: f64 := _spmDot(t, t, n);
+            if (tt == 0.0) { going := false; }
+            else {
+              omega := _spmDot(t, s, n) / tt;
+              _spmAxpy(x, alpha, p, n);
+              _spmAxpy(x, omega, s, n);
+              i := 0;
+              while (i < n) { _spmWr(r, i, _spmRd(s, i) - omega * _spmRd(t, i)); i := i + 1; }
+              rho := rhoNew;
+              it := it + 1;
+              if (omega == 0.0) { going := false; }
+            }
+          }
+        }
+      }
+    }
+  }
+  free(r, n * 8); free(rh, n * 8); free(p, n * 8);
+  free(v, n * 8); free(s, n * 8); free(t, n * 8);
+  _spmStat(outStats, it, res);
+  return ok;
+}
+
+// ── GMRES(m) ─────────────────────────────────────────────────────────────────
+
+// GMRES mit Neustart nach restart Schritten (Arnoldi mit modifiziertem
+// Gram-Schmidt, Givens-Rotationen). maxIter zaehlt alle inneren Schritte.
+pub fn SpSolveGmres(a: int64, b: int64, x: int64, tol: f64, maxIter: int64,
+                    restart: int64, outStats: int64): bool {
+  if (_spmCheckSolve(a, b, x, tol, maxIter) == false) { _spmStat(outStats, 0, 0.0); return false; }
+  if (restart < 1) { _spmStat(outStats, 0, 0.0); return false; }
+  var n: int64 := peek64(a);
+  var mr: int64 := restart;
+  var vb: int64 := alloc((mr + 1) * n * 8);
+  var hm: int64 := alloc((mr + 1) * mr * 8);
+  var cs: int64 := alloc((mr + 1) * 8);
+  var sn: int64 := alloc((mr + 1) * 8);
+  var g: int64 := alloc((mr + 1) * 8);
+  var w: int64 := alloc(n * 8);
+  var rr: int64 := alloc(n * 8);
+  var yv: int64 := alloc((mr + 1) * 8);
+  if (vb == 0 || hm == 0 || cs == 0 || sn == 0 || g == 0 || w == 0 || rr == 0 || yv == 0) { return false; }
+
+  var i: int64 := 0;
+  while (i < n) { _spmWr(x, i, 0.0); i := i + 1; }
+  var bnorm: f64 := _spmNorm(b, n);
+  var ok: bool := bnorm == 0.0;
+  var total: int64 := 0;
+  var res: f64 := 0.0;
+  var outer: bool := bnorm != 0.0;
+  while (outer) {
+    // Residuum r = b - A x
+    SpMatMulVec(a, x, w);
+    i := 0;
+    while (i < n) { _spmWr(rr, i, _spmRd(b, i) - _spmRd(w, i)); i := i + 1; }
+    var beta: f64 := _spmNorm(rr, n);
+    res := beta;
+    if (beta <= tol * bnorm) { ok := true; outer := false; }
+    else if (total >= maxIter) { outer := false; }
+    else {
+      i := 0;
+      while (i < n) { _spmWr(vb, i, _spmRd(rr, i) / beta); i := i + 1; }
+      var k: int64 := 0;
+      while (k <= mr) { _spmWr(g, k, 0.0); k := k + 1; }
+      _spmWr(g, 0, beta);
+      var jd: int64 := 0;
+      var inner: bool := true;
+      var jlast: int64 := 0 - 1;
+      while (inner && jd < mr) {
+        // w = A v_j
+        SpMatMulVec(a, vb + jd * n * 8, w);
+        var ii: int64 := 0;
+        while (ii <= jd) {
+          var hij: f64 := _spmDot(w, vb + ii * n * 8, n);
+          _spmWr(hm, ii * mr + jd, hij);
+          _spmAxpy(w, _spmmNegF(hij), vb + ii * n * 8, n);
+          ii := ii + 1;
+        }
+        var hnext: f64 := _spmNorm(w, n);
+        _spmWr(hm, (jd + 1) * mr + jd, hnext);
+        if (hnext != 0.0) {
+          i := 0;
+          while (i < n) { _spmWr(vb + (jd + 1) * n * 8, i, _spmRd(w, i) / hnext); i := i + 1; }
+        }
+        // bisherige Rotationen auf die neue Spalte anwenden
+        ii := 0;
+        while (ii < jd) {
+          var h1: f64 := _spmRd(hm, ii * mr + jd);
+          var h2: f64 := _spmRd(hm, (ii + 1) * mr + jd);
+          _spmWr(hm, ii * mr + jd, _spmRd(cs, ii) * h1 + _spmRd(sn, ii) * h2);
+          _spmWr(hm, (ii + 1) * mr + jd, _spmmNegF(_spmRd(sn, ii)) * h1 + _spmRd(cs, ii) * h2);
+          ii := ii + 1;
+        }
+        // neue Rotation fuer Zeile jd
+        var a1: f64 := _spmRd(hm, jd * mr + jd);
+        var b1: f64 := _spmRd(hm, (jd + 1) * mr + jd);
+        var den: f64 := SqrtF64(a1 * a1 + b1 * b1);
+        var c1: f64 := 1.0;
+        var s1: f64 := 0.0;
+        if (den != 0.0) { c1 := a1 / den; s1 := b1 / den; }
+        _spmWr(cs, jd, c1);
+        _spmWr(sn, jd, s1);
+        _spmWr(hm, jd * mr + jd, c1 * a1 + s1 * b1);
+        _spmWr(hm, (jd + 1) * mr + jd, 0.0);
+        var gj: f64 := _spmRd(g, jd);
+        _spmWr(g, jd + 1, _spmmNegF(s1) * gj);
+        _spmWr(g, jd, c1 * gj);
+        total := total + 1;
+        jlast := jd;
+        res := AbsF64(_spmRd(g, jd + 1));
+        if (res <= tol * bnorm || total >= maxIter) { inner := false; }
+        if (hnext == 0.0) { inner := false; }
+        jd := jd + 1;
+      }
+      // Dreieckssystem H y = g, Groesse jlast+1, dann Korrektur x += V y
+      var kdim: int64 := jlast + 1;
+      var kk: int64 := kdim - 1;
+      while (kk >= 0) {
+        var sacc: f64 := _spmRd(g, kk);
+        var jj: int64 := kk + 1;
+        while (jj < kdim) { sacc := sacc - _spmRd(hm, kk * mr + jj) * _spmRd(yv, jj); jj := jj + 1; }
+        var dgv: f64 := _spmRd(hm, kk * mr + kk);
+        if (dgv == 0.0) { return false; }
+        _spmWr(yv, kk, sacc / dgv);
+        kk := kk - 1;
+      }
+      var cc: int64 := 0;
+      while (cc < kdim) { _spmAxpy(x, _spmRd(yv, cc), vb + cc * n * 8, n); cc := cc + 1; }
+    }
+  }
+  free(vb, (mr + 1) * n * 8); free(hm, (mr + 1) * mr * 8);
+  free(cs, (mr + 1) * 8); free(sn, (mr + 1) * 8); free(g, (mr + 1) * 8);
+  free(w, n * 8); free(rr, n * 8); free(yv, (mr + 1) * 8);
+  _spmStat(outStats, total, res);
+  return ok;
+}
+
+fn _spmmNegF(v: f64): f64 { return 0.0 - v; }
+
+// ── Tridiagonal: Thomas-Verfahren ───────────────────────────────────────────
+
+// Loest das tridiagonale System mit Unterdiagonale lo (lo[0] ungenutzt),
+// Hauptdiagonale d, Oberdiagonale up (up[n-1] ungenutzt) und rechter Seite b.
+// Die Eingaben bleiben unveraendert; gerechnet wird auf Kopien. Ein Nullpivot
+// ergibt false. NumBvpLinear nutzt dieselbe Rechnung.
+pub fn SpSolveThomas(lo: int64, d: int64, up: int64, b: int64, x: int64, n: int64): bool {
+  if (n < 1) { return false; }
+  var dw: int64 := alloc(n * 8);
+  var rw: int64 := alloc(n * 8);
+  if (dw == 0 || rw == 0) { return false; }
+  var i: int64 := 0;
+  while (i < n) { _spmWr(dw, i, _spmRd(d, i)); _spmWr(rw, i, _spmRd(b, i)); i := i + 1; }
+
+  var ok: bool := true;
+  i := 1;
+  while (i < n) {
+    var d0: f64 := _spmRd(dw, i - 1);
+    if (d0 == 0.0) { ok := false; i := n; }
+    else {
+      var w: f64 := _spmRd(lo, i) / d0;
+      _spmWr(dw, i, _spmRd(dw, i) - w * _spmRd(up, i - 1));
+      _spmWr(rw, i, _spmRd(rw, i) - w * _spmRd(rw, i - 1));
+      i := i + 1;
+    }
+  }
+  if (ok) {
+    var dl: f64 := _spmRd(dw, n - 1);
+    if (dl == 0.0) { ok := false; }
+    else {
+      _spmWr(x, n - 1, _spmRd(rw, n - 1) / dl);
+      var k: int64 := n - 2;
+      while (k >= 0) {
+        var num: f64 := _spmRd(rw, k) - _spmRd(up, k) * _spmRd(x, k + 1);
+        var dk: f64 := _spmRd(dw, k);
+        if (dk == 0.0) { ok := false; k := 0 - 1; }
+        else {
+          _spmWr(x, k, num / dk);
+          k := k - 1;
+        }
+      }
+    }
+  }
+  free(dw, n * 8);
+  free(rw, n * 8);
+  return ok;
+}

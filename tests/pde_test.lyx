@@ -1,0 +1,987 @@
+// tests/pde_test.lyx
+// Selbstpruefende Testbatterie fuer std.pde.
+//
+// Gemessen werden WERTE, keine Rueckgabewerte allein:
+//  - Sinusmoden sind Eigenvektoren des diskreten Operators. Dafuer gilt die exakte
+//    diskrete Entwicklung (Verstaerkungsfaktor je Schritt). Das Ergebnis wird gegen
+//    diesen Wert gehalten, auf Rundungsniveau.
+//  - Konvergenzordnung ueber vier Gitterweiten (nicht ueber ein Paar).
+//  - Manufakturierte Loesungen, die der Randbedingungsart je Seite entsprechen.
+//  - Erhaltung (Masse, Energie) zusaetzlich zum Verlauf.
+//  - Grenzen auf beiden Seiten: knapp unterhalb rechnet, knapp oberhalb scheitert.
+
+unit main;
+
+import std.pde;
+import std.sparsemat;
+import std.math;
+import std.alloc;
+
+var _fails: int64 := 0;
+var _checks: int64 := 0;
+
+fn Check(name: pchar, got: f64, want: f64, tol: f64): void {
+  _checks := _checks + 1;
+  if (AbsF64(got - want) > tol) {
+    _fails := _fails + 1;
+    PrintStr("FAIL "c);
+    PrintStr(name);
+    PrintStr(" got="c);
+    PrintFloat(got);
+    PrintStr(" want="c);
+    PrintFloat(want);
+    PrintStr("\n"c);
+  }
+}
+
+fn CheckB(name: pchar, got: bool, want: bool): void {
+  _checks := _checks + 1;
+  if (got != want) {
+    _fails := _fails + 1;
+    PrintStr("FAIL "c);
+    PrintStr(name);
+    PrintStr(" (bool)\n"c);
+  }
+}
+
+// Ordnung p = log2(e1/e2) mit e1 = Fehler des groebern, e2 = des feineren Gitters
+fn CheckOrder(name: pchar, e1: f64, e2: f64, lo: f64, hi: f64): void {
+  var p: f64 := LogF64(e1 / e2) / LogF64(2.0);
+  _checks := _checks + 1;
+  if (p < lo || p > hi) {
+    _fails := _fails + 1;
+    PrintStr("FAIL order "c);
+    PrintStr(name);
+    PrintStr(" p="c);
+    PrintFloat(p);
+    PrintStr(" band=["c);
+    PrintFloat(lo);
+    PrintStr(","c);
+    PrintFloat(hi);
+    PrintStr("]\n"c);
+  }
+}
+
+// Ordnung aus einer Gitterreihe von vier Stufen (Verdopplung). Die drei Paarordnungen
+// werden per Aitken-Extrapolation auf den Grenzwert gebracht: auf groben Gittern
+// liegt die Paarordnung noch vor dem asymptotischen Bereich (Fehlerreihe mit h^3-
+// Korrektur), der Grenzwert ist dagegen das, was der Verfahrensordnung entspricht.
+fn CheckAitken(name: pchar, e0: f64, e1: f64, e2: f64, e3: f64, lo: f64, hi: f64): void {
+  var p1: f64 := LogF64(e0 / e1) / LogF64(2.0);
+  var p2: f64 := LogF64(e1 / e2) / LogF64(2.0);
+  var p3: f64 := LogF64(e2 / e3) / LogF64(2.0);
+  var d2: f64 := p3 - p2;
+  var d1: f64 := p2 - p1;
+  var pinf: f64 := p3;
+  if (d2 - d1 != 0.0) { pinf := p3 - d2 * d2 / (d2 - d1); }
+  _checks := _checks + 1;
+  if (pinf < lo || pinf > hi) {
+    _fails := _fails + 1;
+    PrintStr("FAIL aitken "c);
+    PrintStr(name);
+    PrintStr(" pinf="c);
+    PrintFloat(pinf);
+    PrintStr(" band=["c);
+    PrintFloat(lo);
+    PrintStr(","c);
+    PrintFloat(hi);
+    PrintStr("]\n"c);
+  }
+}
+
+fn _negF(x: f64): f64 { return 0.0 - x; }
+
+fn RdF(p: int64, i: int64): f64 {
+  var v: f64 := peekf64(p + i * 8);
+  return v;
+}
+
+fn WrF(p: int64, i: int64, v: f64): void { pokef64(p + i * 8, v); }
+
+fn Pi2(): f64 { return 6.283185307179586; }
+
+fn PowN(x: f64, n: int64): f64 {
+  var r: f64 := 1.0;
+  var i: int64 := 0;
+  while (i < n) { r := r * x; i := i + 1; }
+  return r;
+}
+
+// Diskreter Eigenwert der 2. Ableitung fuer den Dirichlet-Sinus-Modus:
+// lambda = (4/h^2) sin^2(pi h / 2), exakt fuer die Finite-Volumen-Form auf uniformem Gitter.
+fn LamD(h: f64): f64 {
+  var s: f64 := SinF64(Pi() * h * 0.5);
+  return 4.0 / (h * h) * s * s;
+}
+
+// Verstaerkung je Schritt im Eigenmodus; s = alpha*dt
+fn AmpExplicit(s: f64, lam: f64): f64 { return 1.0 - s * lam; }
+fn AmpImplicit(s: f64, lam: f64): f64 { return 1.0 / (1.0 + s * lam); }
+fn AmpCn(s: f64, lam: f64): f64 { return (1.0 - s * lam * 0.5) / (1.0 + s * lam * 0.5); }
+
+// Maximaler Abstand zweier Felder der Laenge n
+fn MaxDiff(u: int64, v: int64, n: int64): f64 {
+  var best: f64 := 0.0;
+  var i: int64 := 0;
+  while (i < n) {
+    var d: f64 := AbsF64(RdF(u, i) - RdF(v, i));
+    if (d > best) { best := d; }
+    i := i + 1;
+  }
+  return best;
+}
+
+// Dirichlet-Null auf allen vier Seiten
+fn BcDirZero(): int64 {
+  var bc: int64 := PdeBcNew();
+  PdeBcSet(bc, 0, 1, 0.0); PdeBcSet(bc, 1, 1, 0.0);
+  PdeBcSet(bc, 2, 1, 0.0); PdeBcSet(bc, 3, 1, 0.0);
+  return bc;
+}
+
+// Ganzzahl aus einer Zeitdauer: Rundung, damit 0.2/0.01 nicht zu 19 wird
+fn StepsFor(t: f64, dt: f64): int64 {
+  var q: f64 := t / dt + 0.5;
+  return q as int64;
+}
+
+// ── Poisson 2D, Dirichlet: -Laplace u = 2 pi^2 sin sin ──────────────────────
+fn PoissonDirErr(m: int64): f64 {
+  var nn: int64 := m + 1;
+  var h: f64 := 1.0 / (m as f64);
+  var pi: f64 := Pi();
+  var f: int64 := alloc(nn * nn * 8);
+  var ex: int64 := alloc(nn * nn * 8);
+  var uo: int64 := alloc(nn * nn * 8);
+  var bc: int64 := BcDirZero();
+  var j: int64 := 0;
+  while (j < nn) {
+    var i: int64 := 0;
+    while (i < nn) {
+      var x: f64 := (i as f64) * h;
+      var y: f64 := (j as f64) * h;
+      WrF(f, i + nn * j, 2.0 * pi * pi * SinF64(pi * x) * SinF64(pi * y));
+      WrF(ex, i + nn * j, SinF64(pi * x) * SinF64(pi * y));
+      i := i + 1;
+    }
+    j := j + 1;
+  }
+  var ok: bool := PdePoisson2D(f, nn, nn, h, h, bc, uo);
+  var e: f64 := MaxDiff(uo, ex, nn * nn);
+  if (ok == false) { e := 1000.0; }
+  PdeBcFree(bc);
+  free(f, nn * nn * 8); free(ex, nn * nn * 8); free(uo, nn * nn * 8);
+  return e;
+}
+
+// ── Poisson 1D-Quelle mit Neumann ringsum: -u'' = x - 1/2, u = -x^3/6 + x^2/4 ──
+// Summe der Quelle mit Gewichten ist null (symmetrisch), also loesbar.
+fn NeumannErr(m: int64): f64 {
+  var nn: int64 := m + 1;
+  var h: f64 := 1.0 / (m as f64);
+  var f: int64 := alloc(nn * nn * 8);
+  var ex: int64 := alloc(nn * nn * 8);
+  var uo: int64 := alloc(nn * nn * 8);
+  var bc: int64 := PdeBcNew();
+  PdeBcSet(bc, 0, 2, 0.0); PdeBcSet(bc, 1, 2, 0.0);
+  PdeBcSet(bc, 2, 2, 0.0); PdeBcSet(bc, 3, 2, 0.0);
+  var j: int64 := 0;
+  while (j < nn) {
+    var i: int64 := 0;
+    while (i < nn) {
+      var x: f64 := (i as f64) * h;
+      WrF(f, i + nn * j, x - 0.5);
+      WrF(ex, i + nn * j, _negF(x * x * x) / 6.0 + x * x * 0.25);
+      i := i + 1;
+    }
+    j := j + 1;
+  }
+  var ok: bool := PdePoisson2D(f, nn, nn, h, h, bc, uo);
+  if (ok == false) { PdeBcFree(bc); return 1000.0; }
+  // Eindeutigkeit bis auf eine Konstante: beide Felder auf Mittel null bringen
+  var mu: f64 := 0.0;
+  var me: f64 := 0.0;
+  var q: int64 := 0;
+  while (q < nn * nn) { mu := mu + RdF(uo, q); me := me + RdF(ex, q); q := q + 1; }
+  mu := mu / ((nn * nn) as f64);
+  me := me / ((nn * nn) as f64);
+  var e: f64 := 0.0;
+  q := 0;
+  // nur die Zeile j=0 (x-Abhaengigkeit), Abweichung am Mittel bereinigt
+  var i2: int64 := 0;
+  while (i2 < nn) {
+    var d: f64 := AbsF64((RdF(uo, i2) - mu) - (RdF(ex, i2) - me));
+    if (d > e) { e := d; }
+    i2 := i2 + 1;
+  }
+  PdeBcFree(bc);
+  free(f, nn * nn * 8); free(ex, nn * nn * 8); free(uo, nn * nn * 8);
+  return e;
+}
+
+// Fehler des Neumann-Fluss-Falls (periodisch in y) bei m Teilintervallen in x und y
+fn NeumannFluxErr(m: int64): f64 {
+  var nq: int64 := m + 1;
+  var hq: f64 := 1.0 / (m as f64);
+  var Lq: f64 := (m as f64) * hq;
+  var kq: f64 := Pi2() / Lq;
+  var bcq: int64 := PdeBcNew();
+  PdeBcSet(bcq, 0, 2, 0.0); PdeBcSet(bcq, 1, 2, 1.0);
+  PdeBcSet(bcq, 2, 3, 0.0); PdeBcSet(bcq, 3, 3, 0.0);
+  var fq: int64 := alloc(nq * nq * 8);
+  var oq: int64 := alloc(nq * nq * 8);
+  var eq: int64 := alloc(nq * nq * 8);
+  var jq: int64 := 0;
+  while (jq < nq) {
+    var iq: int64 := 0;
+    while (iq < nq) {
+      var xq: f64 := (iq as f64) * hq;
+      var yq: f64 := (jq as f64) * hq;
+      WrF(fq, iq + nq * jq, _negF(1.0) + kq * kq * CosF64(kq * yq));
+      WrF(eq, iq + nq * jq, xq * xq * 0.5 + CosF64(kq * yq));
+      iq := iq + 1;
+    }
+    jq := jq + 1;
+  }
+  var ok: bool := PdePoisson2D(fq, nq, nq, hq, hq, bcq, oq);
+  var err: f64 := 1000.0;
+  if (ok) {
+    // Eindeutigkeit bis auf Konstante: unweighteter Mittelwert beider Felder null
+    var muq: f64 := 0.0;
+    var meq: f64 := 0.0;
+    var qq: int64 := 0;
+    while (qq < nq * nq) { muq := muq + RdF(oq, qq); meq := meq + RdF(eq, qq); qq := qq + 1; }
+    muq := muq / ((nq * nq) as f64);
+    meq := meq / ((nq * nq) as f64);
+    err := 0.0;
+    qq := 0;
+    while (qq < nq * nq) {
+      var dq: f64 := AbsF64((RdF(oq, qq) - muq) - (RdF(eq, qq) - meq));
+      if (dq > err) { err := dq; }
+      qq := qq + 1;
+    }
+  }
+  PdeBcFree(bcq);
+  free(fq, nq * nq * 8); free(oq, nq * nq * 8); free(eq, nq * nq * 8);
+  return err;
+}
+
+// Fehler des periodischen Falles in y bei m Teilintervallen (Dirichlet-Null in x)
+fn PeriodicYErr(m: int64): f64 {
+  var nn: int64 := m + 1;
+  var h: f64 := 1.0 / (m as f64);
+  var kk: f64 := Pi2() / (m as f64 * h);
+  var bcd: int64 := PdeBcNew();
+  PdeBcSet(bcd, 0, 1, 0.0); PdeBcSet(bcd, 1, 1, 0.0);
+  PdeBcSet(bcd, 2, 3, 0.0); PdeBcSet(bcd, 3, 3, 0.0);
+  var f: int64 := alloc(nn * nn * 8);
+  var o: int64 := alloc(nn * nn * 8);
+  var ex: int64 := alloc(nn * nn * 8);
+  var pi: f64 := Pi();
+  var j: int64 := 0;
+  while (j < nn) {
+    var i: int64 := 0;
+    while (i < nn) {
+      var xv: f64 := (i as f64) * h;
+      var yv: f64 := (j as f64) * h;
+      WrF(f, i + nn * j, (pi * pi + kk * kk) * SinF64(pi * xv) * CosF64(kk * yv));
+      WrF(ex, i + nn * j, SinF64(pi * xv) * CosF64(kk * yv));
+      i := i + 1;
+    }
+    j := j + 1;
+  }
+  var ok: bool := PdePoisson2D(f, nn, nn, h, h, bcd, o);
+  var err: f64 := 1000.0;
+  if (ok) { err := MaxDiff(o, ex, nn * nn); }
+  PdeBcFree(bcd);
+  free(f, nn * nn * 8); free(o, nn * nn * 8); free(ex, nn * nn * 8);
+  return err;
+}
+
+fn main(): int64 {
+  var pi: f64 := Pi();
+
+  // ── Randbedingungen: Handle, Pruefung, Grenzfaelle ──────────────────────
+  var bcv: int64 := PdeBcNew();
+  CheckB("bc empty incomplete 1d", PdeBcCheck(bcv, 1), false);
+  CheckB("bc kind 0 rejected", PdeBcSet(bcv, 0, 0, 1.0), false);
+  CheckB("bc kind 4 rejected", PdeBcSet(bcv, 0, 4, 1.0), false);
+  CheckB("bc side 4 rejected", PdeBcSet(bcv, 4, 1, 1.0), false);
+  CheckB("bc set left", PdeBcSet(bcv, 0, 1, 2.0), true);
+  CheckB("bc set right", PdeBcSet(bcv, 1, 2, 3.0), true);
+  CheckB("bc 1d complete", PdeBcCheck(bcv, 1), true);
+  CheckB("bc 2d incomplete", PdeBcCheck(bcv, 2), false);
+  Check("bc value left", PdeBcValue(bcv, 0), 2.0, 0.0);
+  CheckI_kind("bc kind right", PdeBcKind(bcv, 1), 2);
+  PdeBcFree(bcv);
+  var bcp: int64 := PdeBcNew();
+  PdeBcSet(bcp, 0, 3, 0.0); PdeBcSet(bcp, 1, 1, 0.0);
+  CheckB("periodic unpaired rejected", PdeBcCheck(bcp, 1), false);
+  PdeBcFree(bcp);
+  var bc0: int64 := BcDirZero();
+  var uu: int64 := alloc(64 * 8);
+  var oo: int64 := alloc(64 * 8);
+  CheckB("heat too few nodes", PdeHeat1DImplicit(uu, 1, 0.1, 0.01, 1, 1.0, bc0, oo), false);
+  CheckB("heat zero dt rejected", PdeHeat1DImplicit(uu, 4, 0.1, 0.0, 1, 1.0, bc0, oo), false);
+  free(uu, 64 * 8); free(oo, 64 * 8);
+
+  // ── Poisson 2D, Dirichlet: Konvergenzreihe 4, 8, 16, 32 Teilintervalle ───
+  var e0: f64 := PoissonDirErr(4);
+  var e1: f64 := PoissonDirErr(8);
+  var e2: f64 := PoissonDirErr(16);
+  var e3: f64 := PoissonDirErr(32);
+  CheckOrder("poisson dirichlet order 1", e0, e1, 1.9, 2.1);
+  CheckOrder("poisson dirichlet order 2", e1, e2, 1.9, 2.1);
+  CheckOrder("poisson dirichlet order 3", e2, e3, 1.9, 2.1);
+
+  // Laplace mit linearer Loesung u = x: links 0, rechts 1 (Dirichlet), oben/unten
+  // Neumann 0. Die lineare Loesung wird exakt reproduziert.
+  var nl: int64 := 9;
+  var hl: f64 := 0.125;
+  var bcl: int64 := PdeBcNew();
+  PdeBcSet(bcl, 0, 1, 0.0); PdeBcSet(bcl, 1, 1, 1.0);
+  PdeBcSet(bcl, 2, 2, 0.0); PdeBcSet(bcl, 3, 2, 0.0);
+  var ol: int64 := alloc(nl * nl * 8);
+  CheckB("laplace solve", PdeLaplace2D(nl, nl, hl, hl, bcl, ol), true);
+  var worst: f64 := 0.0;
+  var jl: int64 := 0;
+  while (jl < nl) {
+    var il: int64 := 0;
+    while (il < nl) {
+      var dl: f64 := AbsF64(RdF(ol, il + nl * jl) - (il as f64) * hl);
+      if (dl > worst) { worst := dl; }
+      il := il + 1;
+    }
+    jl := jl + 1;
+  }
+  Check("laplace linear exact", worst, 0.0, 0.000000001);
+  PdeBcFree(bcl);
+  free(ol, nl * nl * 8);
+
+  // ── Neumann ringsum mit mittelwertfreier Quelle: Ordnung ─────────────────
+  var na0: f64 := NeumannErr(4);
+  var na1: f64 := NeumannErr(8);
+  var na2: f64 := NeumannErr(16);
+  var na3: f64 := NeumannErr(32);
+  CheckOrder("neumann order 1", na0, na1, 1.9, 2.1);
+  CheckOrder("neumann order 2", na1, na2, 1.9, 2.1);
+  CheckOrder("neumann order 3", na2, na3, 1.9, 2.1);
+  // Unvertraeglich (Summe der Quelle ungleich null): muss scheitern
+  var bcn: int64 := PdeBcNew();
+  PdeBcSet(bcn, 0, 2, 0.0); PdeBcSet(bcn, 1, 2, 0.0);
+  PdeBcSet(bcn, 2, 2, 0.0); PdeBcSet(bcn, 3, 2, 0.0);
+  var fn1: int64 := alloc(25 * 8);
+  var on1: int64 := alloc(25 * 8);
+  var qn: int64 := 0;
+  while (qn < 25) { WrF(fn1, qn, 1.0); qn := qn + 1; }
+  CheckB("neumann incompatible rejected", PdePoisson2D(fn1, 5, 5, 0.25, 0.25, bcn, on1), false);
+  PdeBcFree(bcn);
+  free(fn1, 25 * 8); free(on1, 25 * 8);
+
+  // ── Neumann mit Wert ungleich null: periodisch in y, Neumann in x ─────────
+  // u = x^2/2 + cos(k y), Periode L = (ny-1)*h. Links Neumann 0 (u_x(0) = 0),
+  // rechts Neumann 1 (u_x(1) = 1). -Laplace u = -1 + k^2 cos(k y). Vertraeglich:
+  // Quellintegral -1 plus Randfluss +1 ist null.
+  var nf0: f64 := NeumannFluxErr(4);
+  var nf1: f64 := NeumannFluxErr(8);
+  var nf2: f64 := NeumannFluxErr(16);
+  var nf3: f64 := NeumannFluxErr(32);
+  CheckAitken("neumann flux order", nf0, nf1, nf2, nf3, 1.95, 2.05);
+
+  // ── Periodisch in x, Neumann in y: u = sin(k x), Periode L = (nx-1) h ──────
+  var npx: int64 := 9;
+  var hp: f64 := 0.125;
+  var Lp: f64 := (npx - 1) as f64 * hp;
+  var kp: f64 := Pi2() / Lp;
+  // Diskreter Eigenwert des Rings: f = lambda_h * sin liefert die exakte diskrete Loesung
+  var lampx: f64 := LamD_ring(kp, hp);
+  var bcpx: int64 := PdeBcNew();
+  PdeBcSet(bcpx, 0, 3, 0.0); PdeBcSet(bcpx, 1, 3, 0.0);
+  PdeBcSet(bcpx, 2, 2, 0.0); PdeBcSet(bcpx, 3, 2, 0.0);
+  var fpx: int64 := alloc(npx * npx * 8);
+  var opx: int64 := alloc(npx * npx * 8);
+  var epx: int64 := alloc(npx * npx * 8);
+  var jx: int64 := 0;
+  while (jx < npx) {
+    var ix: int64 := 0;
+    while (ix < npx) {
+      var xv: f64 := (ix as f64) * hp;
+      WrF(fpx, ix + npx * jx, lampx * SinF64(kp * xv));
+      WrF(epx, ix + npx * jx, SinF64(kp * xv));
+      ix := ix + 1;
+    }
+    jx := jx + 1;
+  }
+  CheckB("periodic x solve", PdePoisson2D(fpx, npx, npx, hp, hp, bcpx, opx), true);
+  var epxerr: f64 := 0.0;
+  var kx2: int64 := 0;
+  while (kx2 < npx * npx) {
+    var dpx: f64 := AbsF64(RdF(opx, kx2) - RdF(epx, kx2));
+    if (dpx > epxerr) { epxerr := dpx; }
+    kx2 := kx2 + 1;
+  }
+  Check("periodic x exact (discrete eigenmode)", epxerr, 0.0, 0.000000001);
+  // Ring-Mittel: sin hat Mittel null; die Loesung darf keine Konstante tragen
+  PdeBcFree(bcpx);
+  free(fpx, npx * npx * 8); free(opx, npx * npx * 8); free(epx, npx * npx * 8);
+
+  // ── Periodisch in y, Dirichlet-Null in x: u = sin(pi x) cos(k y) ──────────
+  var py0: f64 := PeriodicYErr(4);
+  var py1: f64 := PeriodicYErr(8);
+  var py2: f64 := PeriodicYErr(16);
+  var py3: f64 := PeriodicYErr(32);
+  CheckAitken("periodic y order", py0, py1, py2, py3, 1.95, 2.05);
+
+  // ── Waerme 1D: Dirichlet-Null, Sinusmode, exakte Verstaerkung ───────────
+  var alpha: f64 := 0.7;
+  var nxh: int64 := 17;
+  var hh: f64 := 1.0 / ((nxh - 1) as f64);
+  var lamh: f64 := LamD(hh);
+  var bch: int64 := BcDirZero();
+  var u0h: int64 := alloc(nxh * 8);
+  var oh: int64 := alloc(nxh * 8);
+  var ihm: int64 := 0;
+  while (ihm < nxh) { WrF(u0h, ihm, SinF64(pi * (ihm as f64) * hh)); ihm := ihm + 1; }
+  var nst: int64 := 40;
+  // Explizit: stabil bei r = alpha dt/h^2 = 0.4, Verstaerkung (1 - s lam)^N
+  var dts: f64 := 0.4 * hh * hh / alpha;
+  var sst: f64 := alpha * dts;
+  CheckB("explicit stable", PdeHeat1DExplicit(u0h, nxh, hh, dts, nst, alpha, bch, oh), true);
+  var mrr: f64 := 0.0;
+  var ex_e: f64 := PowN(AmpExplicit(sst, lamh), nst);
+  mrr := 0.0;
+  var ik: int64 := 0;
+  while (ik < nxh) {
+    var dd0: f64 := AbsF64(RdF(oh, ik) - ex_e * RdF(u0h, ik));
+    if (dd0 > mrr) { mrr := dd0; }
+    ik := ik + 1;
+  }
+  Check("explicit exact amp", mrr, 0.0, 0.00000000001);
+  // Stabilitaetsgrenze auf beiden Seiten
+  CheckB("explicit just below bound", PdeHeat1DExplicit(u0h, nxh, hh, 0.4999 * hh * hh / alpha, 2, alpha, bch, oh), true);
+  CheckB("explicit just above bound", PdeHeat1DExplicit(u0h, nxh, hh, 0.5001 * hh * hh / alpha, 2, alpha, bch, oh), false);
+
+  // Implizit und Crank-Nicolson mit grossem Schritt (unbedingt stabil)
+  var dth: f64 := 0.01;
+  var sh: f64 := alpha * dth;
+  CheckB("implicit solve", PdeHeat1DImplicit(u0h, nxh, hh, dth, nst, alpha, bch, oh), true);
+  var ex_i: f64 := PowN(AmpImplicit(sh, lamh), nst);
+  mrr := 0.0;
+  ik := 0;
+  while (ik < nxh) {
+    var dd1: f64 := AbsF64(RdF(oh, ik) - ex_i * RdF(u0h, ik));
+    if (dd1 > mrr) { mrr := dd1; }
+    ik := ik + 1;
+  }
+  Check("implicit exact amp", mrr, 0.0, 0.0000000001);
+  CheckB("cn solve", PdeHeat1DCrankNicolson(u0h, nxh, hh, dth, nst, alpha, bch, oh), true);
+  var ex_c: f64 := PowN(AmpCn(sh, lamh), nst);
+  mrr := 0.0;
+  ik := 0;
+  while (ik < nxh) {
+    var dd2: f64 := AbsF64(RdF(oh, ik) - ex_c * RdF(u0h, ik));
+    if (dd2 > mrr) { mrr := dd2; }
+    ik := ik + 1;
+  }
+  Check("cn exact amp", mrr, 0.0, 0.0000000001);
+
+  // Zeitliche Ordnung: dt halbiert, Ergebnis gegen exp(-lambda alpha T) (Mittelpunkt)
+  var TT: f64 := 0.2;
+  var ex_T: f64 := ExpF64(0.0 - lamh * alpha * TT);
+  var te: f64 := 0.0; var te2: f64 := 0.0; var te3: f64 := 0.0;
+  var tc: f64 := 0.0; var tc2: f64 := 0.0; var tc3: f64 := 0.0;
+  var lvl: int64 := 0;
+  var dtl: f64 := 0.02;
+  while (lvl < 3) {
+    var ns: int64 := StepsFor(TT, dtl);
+    var ta: f64 := (ns as f64) * dtl;
+    PdeHeat1DImplicit(u0h, nxh, hh, dtl, ns, alpha, bch, oh);
+    var ei: f64 := AbsF64(RdF(oh, nxh / 2) / RdF(u0h, nxh / 2) - ExpF64(0.0 - lamh * alpha * ta));
+    PdeHeat1DCrankNicolson(u0h, nxh, hh, dtl, ns, alpha, bch, oh);
+    var ec: f64 := AbsF64(RdF(oh, nxh / 2) / RdF(u0h, nxh / 2) - ExpF64(0.0 - lamh * alpha * ta));
+    if (lvl == 0) { te := ei; tc := ec; }
+    if (lvl == 1) { te2 := ei; tc2 := ec; }
+    if (lvl == 2) { te3 := ei; tc3 := ec; }
+    dtl := dtl * 0.5;
+    lvl := lvl + 1;
+  }
+  CheckOrder("implicit time order 1", te, te2, 0.9, 1.1);
+  CheckOrder("implicit time order 2", te2, te3, 0.9, 1.1);
+  CheckOrder("cn time order 1", tc, tc2, 1.9, 2.1);
+  CheckOrder("cn time order 2", tc2, tc3, 1.9, 2.1);
+
+  // Raeumliche Ordnung: CN mit kleinem dt gegen die kontinuierliche Loesung
+  var sErrs: int64 := alloc(4 * 8);
+  var sLev: int64 := 0;
+  var nsz: int64 := 9;
+  while (sLev < 4) {
+    var hs: f64 := 1.0 / ((nsz - 1) as f64);
+    var us: int64 := alloc(nsz * 8);
+    var os: int64 := alloc(nsz * 8);
+    var q: int64 := 0;
+    while (q < nsz) { WrF(us, q, SinF64(pi * (q as f64) * hs)); q := q + 1; }
+    var bcs: int64 := BcDirZero();
+    PdeHeat1DCrankNicolson(us, nsz, hs, 0.0001, 1000, 1.0, bcs, os);
+    var exact: f64 := ExpF64(0.0 - pi * pi * 0.1);
+    var ee: f64 := 0.0;
+    var z: int64 := 0;
+    while (z < nsz) {
+      var dz: f64 := AbsF64(RdF(os, z) - exact * SinF64(pi * (z as f64) * hs));
+      if (dz > ee) { ee := dz; }
+      z := z + 1;
+    }
+    WrF(sErrs, sLev, ee);
+    PdeBcFree(bcs);
+    free(us, nsz * 8); free(os, nsz * 8);
+    nsz := (nsz - 1) * 2 + 1;
+    sLev := sLev + 1;
+  }
+  CheckOrder("heat space order 1", RdF(sErrs, 0), RdF(sErrs, 1), 1.9, 2.1);
+  CheckOrder("heat space order 2", RdF(sErrs, 1), RdF(sErrs, 2), 1.9, 2.1);
+  CheckOrder("heat space order 3", RdF(sErrs, 2), RdF(sErrs, 3), 1.9, 2.1);
+  free(sErrs, 4 * 8);
+
+  // Stepper: schrittweise gleich dem Gesamtlauf
+  var stp: int64 := PdeStepperNew(u0h, nxh, hh, dth, alpha, bch, 2);
+  CheckB("stepper created", stp != 0, true);
+  var sk: int64 := 0;
+  var allok: bool := true;
+  while (sk < nst) {
+    if (PdeStepperStep(stp) == false) { allok := false; }
+    sk := sk + 1;
+  }
+  CheckB("stepper steps ok", allok, true);
+  PdeHeat1DImplicit(u0h, nxh, hh, dth, nst, alpha, bch, oh);
+  Check("stepper equals run", MaxDiff(PdeStepperField(stp), oh, nxh), 0.0, 0.0);
+  PdeStepperFree(stp);
+  PdeBcFree(bch);
+  PdeBcFree(bc0);
+  free(u0h, nxh * 8); free(oh, nxh * 8);
+
+  // ── Erhaltung: Neumann ringsum, Masse sum(W u) bleibt konstant ─────────
+  var bcneu: int64 := PdeBcNew();
+  PdeBcSet(bcneu, 0, 2, 0.0); PdeBcSet(bcneu, 1, 2, 0.0);
+  var nc: int64 := 33;
+  var hc: f64 := 1.0 / ((nc - 1) as f64);
+  var uc0: int64 := alloc(nc * 8);
+  var occ: int64 := alloc(nc * 8);
+  var ic: int64 := 0;
+  while (ic < nc) {
+    var xc: f64 := (ic as f64) * hc;
+    WrF(uc0, ic, 1.0 + 0.5 * SinF64(2.0 * pi * xc) + 0.25 * xc * xc);
+    ic := ic + 1;
+  }
+  var massIn: f64 := 0.0;
+  ic := 0;
+  while (ic < nc) {
+    var wc: f64 := hc;
+    if (ic == 0 || ic == nc - 1) { wc := hc * 0.5; }
+    massIn := massIn + wc * RdF(uc0, ic);
+    ic := ic + 1;
+  }
+  CheckB("neumann implicit solve", PdeHeat1DImplicit(uc0, nc, hc, 0.003, 200, alpha, bcneu, occ), true);
+  var massOut: f64 := 0.0;
+  ic := 0;
+  while (ic < nc) {
+    var wc2: f64 := hc;
+    if (ic == 0 || ic == nc - 1) { wc2 := hc * 0.5; }
+    massOut := massOut + wc2 * RdF(occ, ic);
+    ic := ic + 1;
+  }
+  Check("neumann mass conserved implicit", massOut, massIn, 0.000000001);
+  CheckB("neumann profile changed", AbsF64(RdF(occ, 0) - RdF(uc0, 0)) > 0.0001, true);
+  CheckB("neumann explicit solve", PdeHeat1DExplicit(uc0, nc, hc, 0.4 * hc * hc / alpha, 300, alpha, bcneu, occ), true);
+  massOut := 0.0;
+  ic := 0;
+  while (ic < nc) {
+    var wc3: f64 := hc;
+    if (ic == 0 || ic == nc - 1) { wc3 := hc * 0.5; }
+    massOut := massOut + wc3 * RdF(occ, ic);
+    ic := ic + 1;
+  }
+  Check("neumann mass conserved explicit", massOut, massIn, 0.000000001);
+  PdeBcFree(bcneu);
+  free(uc0, nc * 8); free(occ, nc * 8);
+
+  // ── Waerme 2D: Dirichlet, Eigenmode sin*sin ─────────────────────────────
+  var n2: int64 := 9;
+  var h2: f64 := 0.125;
+  var lam2: f64 := 2.0 * LamD(h2);
+  var bc2: int64 := BcDirZero();
+  var u2: int64 := alloc(n2 * n2 * 8);
+  var o2: int64 := alloc(n2 * n2 * 8);
+  var j2: int64 := 0;
+  while (j2 < n2) {
+    var i2b: int64 := 0;
+    while (i2b < n2) {
+      WrF(u2, i2b + n2 * j2, SinF64(pi * (i2b as f64) * h2) * SinF64(pi * (j2 as f64) * h2));
+      i2b := i2b + 1;
+    }
+    j2 := j2 + 1;
+  }
+  var d2t: f64 := 0.01;
+  var n2s: int64 := 30;
+  var s2: f64 := alpha * d2t;
+  CheckB("heat2d implicit solve", PdeHeat2DImplicit(u2, n2, n2, h2, h2, d2t, n2s, alpha, bc2, o2), true);
+  var amp2i: f64 := PowN(AmpImplicit(s2, lam2), n2s);
+  var e2i: f64 := 0.0;
+  var k2: int64 := 0;
+  while (k2 < n2 * n2) {
+    var d2: f64 := AbsF64(RdF(o2, k2) - amp2i * RdF(u2, k2));
+    if (d2 > e2i) { e2i := d2; }
+    k2 := k2 + 1;
+  }
+  Check("heat2d implicit exact amp", e2i, 0.0, 0.000000001);
+  // ADI (Peaceman-Rachford): je Schritt zwei Halbschritte, Verstaerkung AmpCn^2
+  CheckB("heat2d adi solve", PdeHeat2DAdi(u2, n2, n2, h2, h2, d2t, n2s, alpha, bc2, o2), true);
+  var ampa: f64 := PowN(AmpCn(s2, lamh_of(h2)), 2 * n2s);
+  var e2a: f64 := 0.0;
+  k2 := 0;
+  while (k2 < n2 * n2) {
+    var d3: f64 := AbsF64(RdF(o2, k2) - ampa * RdF(u2, k2));
+    if (d3 > e2a) { e2a := d3; }
+    k2 := k2 + 1;
+  }
+  Check("heat2d adi exact amp", e2a, 0.0, 0.000000001);
+  PdeBcFree(bc2);
+  free(u2, n2 * n2 * 8); free(o2, n2 * n2 * 8);
+
+  // ── Welle 1D: stehende Welle auf dem Ring, Frequenz und Energie ──────────
+  var nw: int64 := 33;
+  var hw: f64 := 0.0625;
+  var Lw: f64 := (nw - 1) as f64 * hw;
+  var kw: f64 := Pi2() / Lw;
+  var lamw: f64 := LamD_ring(kw, hw);
+  var omw: f64 := SqrtF64(lamw);
+  var dtw: f64 := 0.01 / omw;
+  var bcw: int64 := PdeBcNew();
+  PdeBcSet(bcw, 0, 3, 0.0); PdeBcSet(bcw, 1, 3, 0.0);
+  PdeBcSet(bcw, 2, 2, 0.0); PdeBcSet(bcw, 3, 2, 0.0);
+  var u0w: int64 := alloc(nw * 8);
+  var v0w: int64 := alloc(nw * 8);
+  var ouw: int64 := alloc(nw * 8);
+  var ovw: int64 := alloc(nw * 8);
+  var iw: int64 := 0;
+  while (iw < nw) {
+    WrF(u0w, iw, SinF64(kw * (iw as f64) * hw));
+    WrF(v0w, iw, 0.0);
+    iw := iw + 1;
+  }
+  var nsw: int64 := StepsFor(Pi2() / omw, dtw);
+  var tw: f64 := (nsw as f64) * dtw;
+  CheckB("wave 1d solve", PdeWave1D(u0w, v0w, nw, hw, dtw, nsw, 1.0, bcw, ouw, ovw), true);
+  var phase: f64 := 0.0;
+  iw := 0;
+  while (iw < nw - 1) {
+    var dwv: f64 := AbsF64(RdF(ouw, iw) - SinF64(kw * (iw as f64) * hw) * CosF64(omw * tw));
+    if (dwv > phase) { phase := dwv; }
+    iw := iw + 1;
+  }
+  // Symplektisches Euler verschiebt die Frequenz um (omega dt)^2/24 = 4e-6
+  // relativ; ueber omega*T = 2 pi ergibt das 3e-5. Toleranz 1e-3 ist grosszuegig.
+  Check("wave 1d standing mode", phase, 0.0, 0.001);
+  // Energie: Kinetik 1/2 sum h v^2 plus Potential 1/2 sum (du)^2 / h (c = 1)
+  var e_start: f64 := 0.0;
+  var e_end: f64 := 0.0;
+  iw := 0;
+  while (iw < nw - 1) {
+    var d0: f64 := RdF(u0w, iw + 1) - RdF(u0w, iw);
+    var d1: f64 := RdF(ouw, iw + 1) - RdF(ouw, iw);
+    var vv1: f64 := RdF(ovw, iw);
+    e_start := e_start + 0.5 * d0 * d0 / hw;
+    e_end := e_end + 0.5 * d1 * d1 / hw + 0.5 * hw * vv1 * vv1;
+    iw := iw + 1;
+  }
+  Check("wave 1d energy conserved", e_end, e_start, 0.01 * e_start);
+  CheckB("wave 1d cfl violation", PdeWave1D(u0w, v0w, nw, hw, 2.0 * hw, 5, 1.0, bcw, ouw, ovw), false);
+  PdeBcFree(bcw);
+  free(u0w, nw * 8); free(v0w, nw * 8); free(ouw, nw * 8); free(ovw, nw * 8);
+
+  // ── Transport: Upwind, periodisch, Ordnung 1 ───────────────────────────
+  var bca: int64 := PdeBcNew();
+  PdeBcSet(bca, 0, 3, 0.0); PdeBcSet(bca, 1, 3, 0.0);
+  CheckAitken("advection upwind order", UpwindErr(33), UpwindErr(65), UpwindErr(129), UpwindErr(257), 0.95, 1.05);
+  var uc: int64 := alloc(33 * 8);
+  var oc: int64 := alloc(33 * 8);
+  var qa: int64 := 0;
+  while (qa < 33) { WrF(uc, qa, 1.0); qa := qa + 1; }
+  CheckB("advection cfl violation", PdeAdvection1DUpwind(uc, 33, 0.03125, 0.1, 3, 1.0, bca, oc), false);
+  PdeBcFree(bca);
+  free(uc, 33 * 8); free(oc, 33 * 8);
+
+  // ── Randbedingungen je Rand und je Art: u = p2 s^2 + p1 s + p0 ─────────────
+  // Jede Seite ist Dirichlet (Wert = u) oder Neumann (Aussennormalableitung);
+  // die Seiten senkrecht zu s sind Neumann mit Ableitung null. f = -2 p2.
+  // Vier Laeufe decken alle acht Paare (Rand, Art) ab, je Lauf zwei Seiten.
+  Check("bc x: D left, N right", BcSideErr(0, 1, 2), 0.0, 0.000000001);
+  Check("bc x: N left, D right", BcSideErr(0, 2, 1), 0.0, 0.000000001);
+  Check("bc y: D bottom, N top", BcSideErr(1, 1, 2), 0.0, 0.000000001);
+  Check("bc y: N bottom, D top", BcSideErr(1, 2, 1), 0.0, 0.000000001);
+  // 1D: Neumann nur links bzw. nur rechts, stationaer ueber einen impliziten Schritt
+  // mit sehr grossem dt (K u = L). Profil linear: links N g, rechts D v -> v + g (1-x).
+  Check("bc 1d: N left only", Steady1DErr(2, 1), 0.0, 0.000000001);
+  Check("bc 1d: N right only", Steady1DErr(1, 2), 0.0, 0.000000001);
+
+  // ── Welle 2D: Ordnung, Energie, CFL ──────────────────────────────────────
+  // Stehende Mode sin(pi x) sin(pi y) cos(c pi sqrt2 t) auf [0,1]^2, Dirichlet-Null,
+  // dt = h^2/4 (Zeitfehler proportional zu dt, damit die Raumordnung sichtbar wird),
+  // T = 1/2. Gitter m = 8, 16, 32, 64: Fehler am Endzeitpunkt, Paarordnungen.
+  var w8: f64 := Wave2DErr(8);
+  var w16: f64 := Wave2DErr(16);
+  var w32: f64 := Wave2DErr(32);
+  var w64: f64 := Wave2DErr(64);
+  CheckOrder("wave 2d order m=8/16", w8, w16, 1.8, 2.2);
+  CheckOrder("wave 2d order m=16/32", w16, w32, 1.8, 2.2);
+  CheckOrder("wave 2d order m=32/64", w32, w64, 1.8, 2.2);
+  Check("wave 2d error m=64", w64, 0.0, 0.0001);
+  CheckB("wave 2d energy", Wave2DEnergyOk(16), true);
+  CheckB("wave 2d cfl just below", Wave2DCfl(0.99), true);
+  CheckB("wave 2d cfl just above", Wave2DCfl(1.01), false);
+
+  // ── Ausgabe ───────────────────────────────────────────────────────────────
+  PrintStr("checks="c);
+  PrintInt(_checks);
+  PrintStr(" fails="c);
+  PrintInt(_fails);
+  PrintStr("\n"c);
+  if (_fails == 0) { PrintStr("PASS\n"c); }
+  return _fails;
+}
+
+fn CheckI_kind(name: pchar, got: int64, want: int64): void {
+  _checks := _checks + 1;
+  if (got != want) {
+    _fails := _fails + 1;
+    PrintStr("FAIL "c);
+    PrintStr(name);
+    PrintStr(" (kind)\n"c);
+  }
+}
+
+// lambda fuer die Ring-Mode mit Wellenzahl k: (4/h^2) sin^2(k h / 2)
+fn LamD_ring(k: f64, h: f64): f64 {
+  var s: f64 := SinF64(k * h * 0.5);
+  return 4.0 / (h * h) * s * s;
+}
+
+// lambda fuer den 1D-Dirichlet-Mode auf dem Gitter mit Schritt h
+fn lamh_of(h: f64): f64 { return LamD(h); }
+
+// Fehler des Upwind-Transports nach zwei Umlaeufen (periodisch, Ring m = nx-1)
+fn UpwindErr(nn: int64): f64 {
+  var h: f64 := 1.0 / ((nn - 1) as f64);
+  var k: f64 := Pi2();
+  var u0: int64 := alloc(nn * 8);
+  var uo: int64 := alloc(nn * 8);
+  var bc: int64 := PdeBcNew();
+  PdeBcSet(bc, 0, 3, 0.0); PdeBcSet(bc, 1, 3, 0.0);
+  var i: int64 := 0;
+  while (i < nn) { WrF(u0, i, SinF64(k * (i as f64) * h)); i := i + 1; }
+  var dt: f64 := 0.5 * h;
+  var nt: int64 := StepsFor(2.0, dt);
+  var ok: bool := PdeAdvection1DUpwind(u0, nn, h, dt, nt, 1.0, bc, uo);
+  var tt: f64 := (nt as f64) * dt;
+  var e: f64 := 0.0;
+  if (ok == false) { e := 1000.0; }
+  if (ok) {
+    i := 0;
+    while (i < nn - 1) {
+      var d: f64 := AbsF64(RdF(uo, i) - SinF64(k * ((i as f64) * h - tt)));
+      if (d > e) { e := d; }
+      i := i + 1;
+    }
+  }
+  PdeBcFree(bc);
+  free(u0, nn * 8); free(uo, nn * 8);
+  return e;
+}
+
+// ── Hilfen fuer Randbedingungen und Welle 2D ────────────────────────────────
+
+// u = p2 s^2 + p1 s + p0, s = x (axis 0) oder y (axis 1); Seiten 0 L, 1 R, 2 U, 3 O
+// kLow/kHigh sind die Arten (1 Dirichlet, 2 Neumann) auf s=0 und s=1.
+fn BcSideErr(axis: int64, kLow: int64, kHigh: int64): f64 {
+  var p2: f64 := 1.3;
+  var p1: f64 := _negF(0.7);
+  var p0: f64 := 0.4;
+  var nn: int64 := 17;
+  var h: f64 := 1.0 / 16.0;
+  var f: int64 := alloc(nn * nn * 8);
+  var ex: int64 := alloc(nn * nn * 8);
+  var uo: int64 := alloc(nn * nn * 8);
+  var bc: int64 := PdeBcNew();
+  var j: int64 := 0;
+  while (j < nn) {
+    var i: int64 := 0;
+    while (i < nn) {
+      var s: f64 := (i as f64) * h;
+      if (axis == 1) { s := (j as f64) * h; }
+      WrF(f, i + nn * j, _negF(2.0 * p2));
+      WrF(ex, i + nn * j, p2 * s * s + p1 * s + p0);
+      i := i + 1;
+    }
+    j := j + 1;
+  }
+  // Seitenwerte: Dirichlet = u auf der Seite, Neumann = Aussennormalableitung
+  var vLow: f64 := p0;
+  var vHigh: f64 := p2 + p1 + p0;
+  var gLow: f64 := _negF(p1);
+  var gHigh: f64 := 2.0 * p2 + p1;
+  var side: int64 := 0;
+  while (side < 4) {
+    var kind: int64 := 2;
+    var val: f64 := 0.0;
+    if (axis == 0 && side == 0) { kind := kLow; val := vLow; if (kLow == 2) { val := gLow; } }
+    if (axis == 0 && side == 1) { kind := kHigh; val := vHigh; if (kHigh == 2) { val := gHigh; } }
+    if (axis == 1 && side == 2) { kind := kLow; val := vLow; if (kLow == 2) { val := gLow; } }
+    if (axis == 1 && side == 3) { kind := kHigh; val := vHigh; if (kHigh == 2) { val := gHigh; } }
+    PdeBcSet(bc, side, kind, val);
+    side := side + 1;
+  }
+  var ok: bool := PdePoisson2D(f, nn, nn, h, h, bc, uo);
+  var e: f64 := MaxDiff(uo, ex, nn * nn);
+  if (ok == false) { e := 1000.0; }
+  PdeBcFree(bc);
+  free(f, nn * nn * 8); free(ex, nn * nn * 8); free(uo, nn * nn * 8);
+  return e;
+}
+
+// 1D stationaer: kL/kR 1 Dirichlet, 2 Neumann. Dirichlet v = 0.3 rechts bzw. 0.5 links,
+// Neumann g = 0.8 links bzw. 0.6 rechts (Aussennormalableitung). Ein impliziter
+// Schritt mit dt = 1e12 liefert die stationaere Loesung bis auf O(1e-12).
+fn Steady1DErr(kL: int64, kR: int64): f64 {
+  var nx: int64 := 33;
+  var h: f64 := 1.0 / 32.0;
+  var bc: int64 := PdeBcNew();
+  var u0: int64 := alloc(nx * 8);
+  var out: int64 := alloc(nx * 8);
+  var ex: int64 := alloc(nx * 8);
+  var gL: f64 := 0.8;
+  var vR: f64 := 0.3;
+  var vL: f64 := 0.5;
+  var gR: f64 := 0.6;
+  var i: int64 := 0;
+  while (i < nx) {
+    WrF(u0, i, 0.0);
+    WrF(ex, i, 0.0);
+    i := i + 1;
+  }
+  if (kL == 1) { PdeBcSet(bc, 0, 1, vL); WrF(u0, 0, vL); PdeBcSet(bc, 1, 2, gR); }
+  if (kR == 1) { PdeBcSet(bc, 1, 1, vR); WrF(u0, nx - 1, vR); PdeBcSet(bc, 0, 2, gL); }
+  // Exakt: links Dirichlet vL, rechts Neumann gR -> u = vL + gR x; sonst u = vR + gL (1 - x)
+  i := 0;
+  while (i < nx) {
+    var x2: f64 := (i as f64) * h;
+    if (kL == 1) { WrF(ex, i, vL + gR * x2); }
+    if (kR == 1) { WrF(ex, i, vR + gL * (1.0 - x2)); }
+    i := i + 1;
+  }
+  var ok: bool := PdeHeat1DImplicit(u0, nx, h, 1.0 * 1000000000000.0, 1, 1.0, bc, out);
+  var e: f64 := MaxDiff(out, ex, nx);
+  if (ok == false) { e := 1000.0; }
+  PdeBcFree(bc);
+  free(u0, nx * 8); free(out, nx * 8); free(ex, nx * 8);
+  return e;
+}
+
+// Stehende Mode, Fehler am Endzeitpunkt T = 1/2 (dt = h^2/4, nt = 2 m^2).
+fn Wave2DErr(m: int64): f64 {
+  var nn: int64 := m + 1;
+  var h: f64 := 1.0 / (m as f64);
+  var pi: f64 := Pi();
+  var u0: int64 := alloc(nn * nn * 8);
+  var v0: int64 := alloc(nn * nn * 8);
+  var ou: int64 := alloc(nn * nn * 8);
+  var ov: int64 := alloc(nn * nn * 8);
+  var ex: int64 := alloc(nn * nn * 8);
+  var bc: int64 := BcDirZero();
+  var j: int64 := 0;
+  while (j < nn) {
+    var i: int64 := 0;
+    while (i < nn) {
+      var bd: bool := i == 0 || i == nn - 1 || j == 0 || j == nn - 1;
+      var s: f64 := SinF64(pi * (i as f64) * h) * SinF64(pi * (j as f64) * h);
+      if (bd) { s := 0.0; }
+      WrF(u0, i + nn * j, s);
+      WrF(v0, i + nn * j, 0.0);
+      WrF(ex, i + nn * j, s * CosF64(pi * SqrtF64(2.0) * 0.5));
+      i := i + 1;
+    }
+    j := j + 1;
+  }
+  var dt: f64 := 0.25 * h * h;
+  var nt: int64 := 2 * m * m;
+  var ok: bool := PdeWave2D(u0, v0, nn, nn, h, h, dt, nt, 1.0, bc, ou, ov);
+  var e: f64 := MaxDiff(ou, ex, nn * nn);
+  if (ok == false) { e := 1000.0; }
+  PdeBcFree(bc);
+  free(u0, nn * nn * 8); free(v0, nn * nn * 8); free(ou, nn * nn * 8); free(ov, nn * nn * 8); free(ex, nn * nn * 8);
+  return e;
+}
+
+// Diskrete Energie 1/2 sum h^2 v^2 + 1/2 sum (Differenzen von u)^2 ueber alle Kanten
+fn Wave2DEnergy(u: int64, v: int64, nn: int64, h: f64): f64 {
+  var e: f64 := 0.0;
+  var j: int64 := 0;
+  while (j < nn) {
+    var i: int64 := 0;
+    while (i < nn) {
+      var p: int64 := i + nn * j;
+      e := e + 0.5 * h * h * RdF(v, p) * RdF(v, p);
+      if (i + 1 < nn) { var dx: f64 := RdF(u, p + 1) - RdF(u, p); e := e + 0.5 * dx * dx; }
+      if (j + 1 < nn) { var dy: f64 := RdF(u, p + nn) - RdF(u, p); e := e + 0.5 * dy * dy; }
+      i := i + 1;
+    }
+    j := j + 1;
+  }
+  return e;
+}
+
+// Energie am Anfang und Ende (m = 16, dt = h^2/4): Drift relativ, Schwelle 5e-3, gemessen 2.1e-3 (symplektisch: beschraenkte Schwingung, kein Drift)
+fn Wave2DEnergyOk(m: int64): bool {
+  var nn: int64 := m + 1;
+  var h: f64 := 1.0 / (m as f64);
+  var pi: f64 := Pi();
+  var u0: int64 := alloc(nn * nn * 8);
+  var v0: int64 := alloc(nn * nn * 8);
+  var ou: int64 := alloc(nn * nn * 8);
+  var ov: int64 := alloc(nn * nn * 8);
+  var bc: int64 := BcDirZero();
+  var j: int64 := 0;
+  while (j < nn) {
+    var i: int64 := 0;
+    while (i < nn) {
+      var bd: bool := i == 0 || i == nn - 1 || j == 0 || j == nn - 1;
+      var s: f64 := SinF64(pi * (i as f64) * h) * SinF64(pi * (j as f64) * h);
+      if (bd) { s := 0.0; }
+      WrF(u0, i + nn * j, s);
+      WrF(v0, i + nn * j, 0.0);
+      i := i + 1;
+    }
+    j := j + 1;
+  }
+  var e0: f64 := Wave2DEnergy(u0, v0, nn, h);
+  var ok: bool := PdeWave2D(u0, v0, nn, nn, h, h, 0.25 * h * h, 2 * m * m, 1.0, bc, ou, ov);
+  var e1: f64 := Wave2DEnergy(ou, ov, nn, h);
+  var drift: f64 := AbsF64(e1 - e0) / e0;
+  PrintStr("wave2d energy drift="c); PrintFloat(drift); PrintStr("\n"c);
+  PdeBcFree(bc);
+  free(u0, nn * nn * 8); free(v0, nn * nn * 8); free(ou, nn * nn * 8); free(ov, nn * nn * 8);
+  return ok && drift < 0.005;
+}
+
+// CFL: dt = f * dtmax mit dtmax = h / sqrt2 (hx = hy = h, c = 1); true = Schritt angenommen
+fn Wave2DCfl(f: f64): bool {
+  var nn: int64 := 9;
+  var h: f64 := 0.125;
+  var u0: int64 := alloc(nn * nn * 8);
+  var v0: int64 := alloc(nn * nn * 8);
+  var ou: int64 := alloc(nn * nn * 8);
+  var ov: int64 := alloc(nn * nn * 8);
+  var bc: int64 := BcDirZero();
+  var dt: f64 := f * h / SqrtF64(2.0);
+  var ok: bool := PdeWave2D(u0, v0, nn, nn, h, h, dt, 1, 1.0, bc, ou, ov);
+  PdeBcFree(bc);
+  free(u0, nn * nn * 8); free(v0, nn * nn * 8); free(ou, nn * nn * 8); free(ov, nn * nn * 8);
+  return ok;
+}

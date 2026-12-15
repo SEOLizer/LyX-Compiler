@@ -1,0 +1,756 @@
+// std/sym/expr.lyx
+// Computeralgebra-Kern: Ausdruecke als Knoten in einer Arena
+
+@description("Symbolic expressions as nodes in an arena: exact rationals and f64 constants, single-letter symbols, sums, products, powers and named functions; construction, structural equality, substitution, evaluation, dual-number evaluation, formatting and parsing")
+@author("Andreas Roene")
+@copyright("2026 Andreas Roene")
+unit std.sym.expr;
+
+import std.math;
+import std.alloc;
+import std.rat;
+import std.autodiff;
+import std.io;
+
+// ── Darstellung ──────────────────────────────────────────────────────────────
+//
+// Eine Arena ist ein Kopfblock (24 Byte: Basis, Kapazitaet, Anzahl) und ein
+// Knotenfeld. Ein Ausdruck ist der Index eines Knotens in dieser Arena; ein
+// Index ist kein Zeiger. Knoten haben 48 Byte: Art, p, q, r (je int64) und f
+// (f64). Belegung je Art:
+//
+//   NUM    f := Wert (f64)
+//   RAT    p := Zaehler, q := Nenner (gekuerzt, Nenner > 0; exakt ueber std.rat)
+//   SYM    p := Zeichencode des Symbols (ein Buchstabe, z. B. 120 fuer x)
+//   ADD    q, r := Teilausdruecke (binaer)
+//   MUL    q, r := Teilausdruecke (binaer)
+//   POW    q := Basis, r := Exponent
+//   CALL   p := Funktion (SymFnSin ...), q := Argument
+//
+// Differenzen sind Summen mit (-1) * Glied, Quotienten sind Produkte mit einer
+// Potenz mit Exponent -1. Ganzzahlige Konstanten bleiben RAT, damit 1/3 exakt
+// bleibt; nur Dezimalzahlen im Eingabetext werden NUM.
+//
+// Die Arena hat feste Kapazitaet. Ist sie voll, liefern alle Konstruktoren -1,
+// und jede Funktion, die -1 als Eingabe bekommt, gibt -1 weiter. Ein Fehler
+// wird so nie zu einem Ausdruck mit Muell.
+//
+// Fehler: Funktionen mit Rueckgabe int64 liefern -1 (ungueltig, Arena voll,
+// unbekannte Funktion, Nullstelle im Nenner); Funktionen mit Rueckgabe bool
+// liefern false. Auswertungen mit unbelegtem Symbol scheitern laut, nicht mit 0.
+
+// Fehlerflag der Auswertung und des Parsers (ein Lauf auf einmal).
+var _symErr: bool := false;
+
+// Funktionskennungen fuer CALL
+pub fn SymFnSin(): int64  { return 1; }
+pub fn SymFnCos(): int64  { return 2; }
+pub fn SymFnExp(): int64  { return 3; }
+pub fn SymFnLog(): int64  { return 4; }
+pub fn SymFnSqrt(): int64 { return 5; }
+pub fn SymFnAbs(): int64  { return 6; }
+pub fn SymFnAtan(): int64 { return 7; }
+// Heaviside-Sprungfunktion step(x) = 1 fuer x >= 0, sonst 0 (fuer Verschiebungen)
+pub fn SymFnStep(): int64 { return 8; }
+
+// Artkennungen
+fn _kNum(): int64  { return 1; }
+fn _kRat(): int64  { return 2; }
+fn _kSym(): int64  { return 3; }
+fn _kAdd(): int64  { return 4; }
+fn _kMul(): int64  { return 5; }
+fn _kPow(): int64  { return 6; }
+fn _kCall(): int64 { return 7; }
+
+fn _nodeBytes(): int64 { return 48; }
+
+// ── Arena ────────────────────────────────────────────────────────────────────
+
+// Neue Arena mit cap Knoten. Rueckgabe 0 bei Speichermangel oder cap < 1.
+pub fn SymArenaNew(cap: int64): int64 {
+  if (cap < 1) { return 0; }
+  var h: int64 := alloc(24);
+  var nodes: int64 := alloc(cap * _nodeBytes());
+  if (h == 0 || nodes == 0) { return 0; }
+  poke64(h, nodes);
+  poke64(h + 8, cap);
+  poke64(h + 16, 0);
+  return h;
+}
+
+pub fn SymArenaFree(a: int64): void {
+  free(peek64(a), peek64(a + 8) * _nodeBytes());
+  free(a, 24);
+}
+
+// Setzt die Anzahl auf null. Alle Ausdruecke der Arena werden damit ungueltig.
+pub fn SymArenaReset(a: int64): void {
+  poke64(a + 16, 0);
+}
+
+pub fn SymArenaCount(a: int64): int64 {
+  return peek64(a + 16);
+}
+
+fn _addr(a: int64, e: int64): int64 {
+  return peek64(a) + e * _nodeBytes();
+}
+
+fn _valid(a: int64, e: int64): bool {
+  if (e < 0) { return false; }
+  if (e >= peek64(a + 16)) { return false; }
+  return true;
+}
+
+fn _new(a: int64, kind: int64, p: int64, q: int64, r: int64, f: f64): int64 {
+  var n: int64 := peek64(a + 16);
+  if (n >= peek64(a + 8)) { return -1; }
+  var ad: int64 := peek64(a) + n * _nodeBytes();
+  poke64(ad, kind);
+  poke64(ad + 8, p);
+  poke64(ad + 16, q);
+  poke64(ad + 24, r);
+  pokef64(ad + 32, f);
+  poke64(a + 16, n + 1);
+  return n;
+}
+
+// ── Konstruktoren ────────────────────────────────────────────────────────────
+
+// Dezimalzahl (f64). Ist v nicht endlich, gibt es -1.
+pub fn SymNum(a: int64, v: f64): int64 {
+  return _new(a, _kNum(), 0, 0, 0, v);
+}
+
+// Exakte Rationalzahl n/d, gekuerzt. d := 0 gibt -1.
+pub fn SymRat(a: int64, n: int64, d: int64): int64 {
+  var r: Rat := RatNew(n, d);
+  if (!RatIsValid(r)) { return -1; }
+  return _new(a, _kRat(), RatNum(r), RatDen(r), 0, 0.0);
+}
+
+// Symbol: ein Buchstabe (a-z, A-Z) als Zeichencode.
+pub fn SymSymbol(a: int64, code: int64): int64 {
+  return _new(a, _kSym(), code, 0, 0, 0.0);
+}
+
+pub fn SymAdd(a: int64, x: int64, y: int64): int64 {
+  if (!_valid(a, x) || !_valid(a, y)) { return -1; }
+  return _new(a, _kAdd(), 0, x, y, 0.0);
+}
+
+pub fn SymMul(a: int64, x: int64, y: int64): int64 {
+  if (!_valid(a, x) || !_valid(a, y)) { return -1; }
+  return _new(a, _kMul(), 0, x, y, 0.0);
+}
+
+pub fn SymPow(a: int64, base: int64, ex: int64): int64 {
+  if (!_valid(a, base) || !_valid(a, ex)) { return -1; }
+  return _new(a, _kPow(), 0, base, ex, 0.0);
+}
+
+pub fn SymCall(a: int64, fid: int64, x: int64): int64 {
+  if (!_valid(a, x)) { return -1; }
+  if (fid < 1 || fid > 8) { return -1; }
+  return _new(a, _kCall(), fid, x, 0, 0.0);
+}
+
+// Differenz x - y als x + (-1) * y
+pub fn SymSub(a: int64, x: int64, y: int64): int64 {
+  var m1: int64 := SymRat(a, 0 - 1, 1);
+  if (m1 < 0) { return -1; }
+  var ny: int64 := SymMul(a, m1, y);
+  if (ny < 0) { return -1; }
+  return SymAdd(a, x, ny);
+}
+
+// Negation (-1) * x
+pub fn SymNeg(a: int64, x: int64): int64 {
+  var m1: int64 := SymRat(a, 0 - 1, 1);
+  if (m1 < 0) { return -1; }
+  return SymMul(a, m1, x);
+}
+
+// ── Zugriff und Praedikate ───────────────────────────────────────────────────
+
+// Artkennung des Knotens; -1 bei ungueltigem Index.
+pub fn SymKindOf(a: int64, e: int64): int64 {
+  if (!_valid(a, e)) { return -1; }
+  return peek64(_addr(a, e));
+}
+
+pub fn SymIsRat(a: int64, e: int64): bool {
+  return SymKindOf(a, e) == _kRat();
+}
+
+pub fn SymIsNum(a: int64, e: int64): bool {
+  return SymKindOf(a, e) == _kNum();
+}
+
+// Konstante im Sinne von RAT oder NUM (ohne Symbol)
+pub fn SymIsConst(a: int64, e: int64): bool {
+  return SymIsRat(a, e) || SymIsNum(a, e);
+}
+
+pub fn SymRatNum(a: int64, e: int64): int64 {
+  return peek64(_addr(a, e) + 8);
+}
+
+pub fn SymRatDen(a: int64, e: int64): int64 {
+  return peek64(_addr(a, e) + 16);
+}
+
+pub fn SymNumValue(a: int64, e: int64): f64 {
+  var v: f64 := peekf64(_addr(a, e) + 32);
+  return v;
+}
+
+// Zeichencode eines SYM-Knotens
+pub fn SymSymbolCode(a: int64, e: int64): int64 {
+  return peek64(_addr(a, e) + 8);
+}
+
+pub fn SymCallFn(a: int64, e: int64): int64 {
+  return peek64(_addr(a, e) + 8);
+}
+
+// Linker und rechter Teilausdruck; bei ADD und MUL, bei POW Basis und Exponent,
+// bei CALL das Argument im linken Feld.
+pub fn SymLeft(a: int64, e: int64): int64 {
+  return peek64(_addr(a, e) + 16);
+}
+
+pub fn SymRight(a: int64, e: int64): int64 {
+  return peek64(_addr(a, e) + 24);
+}
+
+// Kommt das Symbol code im Ausdruck vor?
+pub fn SymContains(a: int64, e: int64, code: int64): bool {
+  var k: int64 := SymKindOf(a, e);
+  if (k == _kSym()) { return SymSymbolCode(a, e) == code; }
+  if (k == _kAdd() || k == _kMul() || k == _kPow()) {
+    if (SymContains(a, SymLeft(a, e), code)) { return true; }
+    return SymContains(a, SymRight(a, e), code);
+  }
+  if (k == _kCall()) { return SymContains(a, SymLeft(a, e), code); }
+  return false;
+}
+
+// Strukturelle Gleichheit. Rationale sind kanonisch, Dezimalzahlen werden exakt verglichen.
+pub fn SymEquals(a: int64, x: int64, y: int64): bool {
+  if (!_valid(a, x) || !_valid(a, y)) { return false; }
+  var k: int64 := SymKindOf(a, x);
+  if (k != SymKindOf(a, y)) { return false; }
+  if (k == _kNum()) { return SymNumValue(a, x) == SymNumValue(a, y); }
+  if (k == _kRat()) { return SymRatNum(a, x) == SymRatNum(a, y) && SymRatDen(a, x) == SymRatDen(a, y); }
+  if (k == _kSym() || k == _kCall()) {
+    if (peek64(_addr(a, x) + 8) != peek64(_addr(a, y) + 8)) { return false; }
+    if (k == _kSym()) { return true; }
+    return SymEquals(a, SymLeft(a, x), SymLeft(a, y));
+  }
+  if (!SymEquals(a, SymLeft(a, x), SymLeft(a, y))) { return false; }
+  return SymEquals(a, SymRight(a, x), SymRight(a, y));
+}
+
+// Kopie von e, in der jedes Vorkommen von code durch repl ersetzt ist. -1 bei voller Arena.
+pub fn SymSubst(a: int64, e: int64, code: int64, repl: int64): int64 {
+  if (!_valid(a, e) || !_valid(a, repl)) { return -1; }
+  var k: int64 := SymKindOf(a, e);
+  if (k == _kSym()) {
+    if (SymSymbolCode(a, e) == code) { return repl; }
+    return e;
+  }
+  if (k == _kNum() || k == _kRat()) { return e; }
+  if (k == _kCall()) {
+    var x: int64 := SymSubst(a, SymLeft(a, e), code, repl);
+    if (x < 0) { return -1; }
+    return SymCall(a, SymCallFn(a, e), x);
+  }
+  var l: int64 := SymSubst(a, SymLeft(a, e), code, repl);
+  if (l < 0) { return -1; }
+  var r: int64 := SymSubst(a, SymRight(a, e), code, repl);
+  if (r < 0) { return -1; }
+  if (k == _kAdd()) { return SymAdd(a, l, r); }
+  if (k == _kMul()) { return SymMul(a, l, r); }
+  return SymPow(a, l, r);
+}
+
+// ── Auswertung ───────────────────────────────────────────────────────────────
+
+// Belegung: Paare (Zeichencode int64 bei +0, Wert f64 bei +8), je 16 Byte, nb Stueck.
+fn _lookup(bind: int64, nb: int64, code: int64): f64 {
+  var i: int64 := 0;
+  while (i < nb) {
+    if (peek64(bind + i * 16) == code) {
+      var v: f64 := peekf64(bind + i * 16 + 8);
+      return v;
+    }
+    i := i + 1;
+  }
+  _symErr := true;
+  return 0.0;
+}
+
+// Wert des Knotens. Unbelegte Symbole, 0^0, log(x<=0) und sqrt(x<0) setzen _symErr.
+fn _evalRec(a: int64, e: int64, bind: int64, nb: int64): f64 {
+  var k: int64 := SymKindOf(a, e);
+  if (k == _kNum()) { return SymNumValue(a, e); }
+  if (k == _kRat()) { return (SymRatNum(a, e) as f64) / (SymRatDen(a, e) as f64); }
+  if (k == _kSym()) { return _lookup(bind, nb, SymSymbolCode(a, e)); }
+  if (k == _kAdd()) { return _evalRec(a, SymLeft(a, e), bind, nb) + _evalRec(a, SymRight(a, e), bind, nb); }
+  if (k == _kMul()) { return _evalRec(a, SymLeft(a, e), bind, nb) * _evalRec(a, SymRight(a, e), bind, nb); }
+  if (k == _kPow()) {
+    var b: f64 := _evalRec(a, SymLeft(a, e), bind, nb);
+    var x: f64 := _evalRec(a, SymRight(a, e), bind, nb);
+    // 0^0 und 0^(negativ): undefiniert bzw. Division durch null -- laut scheitern
+    if (b == 0.0 && x <= 0.0) { _symErr := true; return 0.0; }
+    return MxPow(b, x);
+  }
+  if (k == _kCall()) {
+    var v: f64 := _evalRec(a, SymLeft(a, e), bind, nb);
+    var fid: int64 := SymCallFn(a, e);
+    if (fid == 1) { return MxSin(v); }
+    if (fid == 2) { return MxCos(v); }
+    if (fid == 3) { return MxExp(v); }
+    if (fid == 4) {
+      if (v <= 0.0) { _symErr := true; return 0.0; }
+      return MxLog(v);
+    }
+    if (fid == 5) {
+      if (v < 0.0) { _symErr := true; return 0.0; }
+      return MxPow(v, 0.5);
+    }
+    if (fid == 6) { return AbsF64(v); }
+    if (fid == 8) {
+      if (v >= 0.0) { return 1.0; }
+      return 0.0;
+    }
+    return MxAtan(v);
+  }
+  _symErr := true;
+  return 0.0;
+}
+
+// Wert von e bei der Belegung bind (nb Paare). Rueckgabe false bei jedem Fehler,
+// ausgegeben wird nur bei Erfolg.
+// Bruecke nach std/autodiff (Umkehrmodus): baut den Ausdruck als Rechengraph auf dem Band
+// tape. code ist die einzige Variable mit Wert xval. Ihr Eingangsknoten entsteht beim ersten
+// Vorkommen und wird in inOut abgelegt; inOut muss vorher -1 sein, sonst liefe jedes weitere
+// Vorkommen auf einen eigenen Knoten und der Gradient wuerde aufgeteilt. Gradient danach mit
+// AdBackward(tape, root) und AdGrad(tape, peek64(inOut)). Andere Symbole, symbolische
+// Exponenten (ausser ueber exp(c log b)) und nicht abgebildete Funktionen (atan, step) scheitern mit -1.
+pub fn SymToAd(a: int64, e: int64, tape: int64, code: int64, xval: f64, inOut: int64): int64 {
+  if (SymIsConst(a, e)) {
+    var bind: int64 := alloc(16);
+    var out: int64 := alloc(8);
+    if (!SymEval(a, e, bind, 0, out)) { return -1; }
+    return AdConst(tape, peekf64(out));
+  }
+  var k: int64 := SymKindOf(a, e);
+  if (k == 3) {
+    if (SymSymbolCode(a, e) != code) { return -1; }
+    if (peek64(inOut) >= 0) { return peek64(inOut); }
+    var v: int64 := AdVar(tape, xval);
+    poke64(inOut, v);
+    return v;
+  }
+  if (k == 4 || k == 5) {
+    var l: int64 := SymToAd(a, SymLeft(a, e), tape, code, xval, inOut);
+    var r: int64 := SymToAd(a, SymRight(a, e), tape, code, xval, inOut);
+    if (l < 0 || r < 0) { return -1; }
+    if (k == 4) { return AdAdd(tape, l, r); }
+    return AdMul(tape, l, r);
+  }
+  if (k == 6) {
+    var b: int64 := SymToAd(a, SymLeft(a, e), tape, code, xval, inOut);
+    if (b < 0) { return -1; }
+    if (SymIsConst(a, SymRight(a, e))) {
+      // SymNumValue liest nur NUM-Knoten; ein RAT-Exponent (x^2) kommt ueber SymEval
+      var pout: int64 := alloc(8);
+      if (!SymEval(a, SymRight(a, e), alloc(16), 0, pout)) { return -1; }
+      return AdPowConst(tape, b, peekf64(pout));
+    }
+    // Symbolischer Exponent: b^c = exp(c log b), nur fuer b > 0 (wie der Log-Zweig)
+    var c: int64 := SymToAd(a, SymRight(a, e), tape, code, xval, inOut);
+    if (c < 0) { return -1; }
+    return AdExp(tape, AdMul(tape, c, AdLog(tape, b)));
+  }
+  if (k == 7) {
+    var x: int64 := SymToAd(a, SymLeft(a, e), tape, code, xval, inOut);
+    if (x < 0) { return -1; }
+    var fid: int64 := SymCallFn(a, e);
+    if (fid == 1) { return AdSin(tape, x); }
+    if (fid == 2) { return AdCos(tape, x); }
+    if (fid == 3) { return AdExp(tape, x); }
+    if (fid == 4) { return AdLog(tape, x); }
+    if (fid == 5) { return AdSqrt(tape, x); }
+    if (fid == 6) { return AdAbs(tape, x); }
+    return -1;
+  }
+  return -1;
+}
+
+pub fn SymEval(a: int64, e: int64, bind: int64, nb: int64, out: int64): bool {
+  if (!_valid(a, e)) { return false; }
+  _symErr := false;
+  var v: f64 := _evalRec(a, e, bind, nb);
+  if (_symErr) { return false; }
+  pokef64(out, v);
+  return true;
+}
+
+// Dualzahl-Auswertung: Wert und Ableitung nach der Variablen code bei xval, mit
+// std.autodiff. Das ist der Gegenweg zur symbolischen Ableitung: derselbe Baum,
+// aber numerisch per Vorwaertsmodus. Andere Symbole setzen _symErr.
+fn _dualRec(a: int64, e: int64, code: int64, xval: f64, out: int64): void {
+  var k: int64 := SymKindOf(a, e);
+  if (k == _kNum()) { AdDualConst(out, SymNumValue(a, e)); return; }
+  if (k == _kRat()) { AdDualConst(out, (SymRatNum(a, e) as f64) / (SymRatDen(a, e) as f64)); return; }
+  if (k == _kSym()) {
+    if (SymSymbolCode(a, e) == code) { AdDualVar(out, xval); }
+    else { _symErr := true; AdDualConst(out, 0.0); }
+    return;
+  }
+  var l: int64 := alloc(16);
+  var r: int64 := alloc(16);
+  if (k == _kCall()) {
+    _dualRec(a, SymLeft(a, e), code, xval, l);
+    var fid: int64 := SymCallFn(a, e);
+    if (fid == 1) { AdDualSin(l, out); }
+    if (fid == 2) { AdDualCos(l, out); }
+    if (fid == 3) { AdDualExp(l, out); }
+    if (fid == 4) { AdDualLog(l, out); }
+    if (fid == 5) { AdDualSqrt(l, out); }
+    if (fid == 6) { AdDualAbs(l, out); }
+    if (fid == 8) {
+      // Sprung: Ableitung 0 (die Delta-Funktion am Sprung ist nicht darstellbar)
+      if (AdDualValue(l) >= 0.0) { AdDualSet(out, 1.0, 0.0); } else { AdDualSet(out, 0.0, 0.0); }
+    }
+    if (fid == 7) {
+      // atan: Wert atan(v), Ableitung v' / (1 + v^2)
+      var v0: f64 := AdDualValue(l);
+      AdDualSet(out, MxAtan(v0), AdDualDeriv(l) / (1.0 + v0 * v0));
+    }
+    free(l, 16); free(r, 16);
+    return;
+  }
+  _dualRec(a, SymLeft(a, e), code, xval, l);
+  _dualRec(a, SymRight(a, e), code, xval, r);
+  if (k == _kAdd()) { AdDualAdd(l, r, out); }
+  if (k == _kMul()) { AdDualMul(l, r, out); }
+  if (k == _kPow()) {
+    if (SymIsConst(a, SymRight(a, e))) {
+      AdDualPowConst(l, AdDualValue(r), out);
+    } else {
+      // b^x := exp(x * log b)
+      var lb: int64 := alloc(16);
+      var xl: int64 := alloc(16);
+      AdDualLog(l, lb);
+      AdDualMul(r, lb, xl);
+      AdDualExp(xl, out);
+      free(lb, 16); free(xl, 16);
+    }
+  }
+  free(l, 16); free(r, 16);
+}
+
+// Wert und Ableitung (out: 16 Byte, Wert bei +0, Ableitung bei +8) nach code bei xval.
+// Scheitert, wenn ein anderes Symbol vorkommt.
+pub fn SymEvalDual(a: int64, e: int64, code: int64, xval: f64, out: int64): bool {
+  if (!_valid(a, e)) { return false; }
+  _symErr := false;
+  var d: int64 := alloc(16);
+  _dualRec(a, e, code, xval, d);
+  pokef64(out, AdDualValue(d));
+  pokef64(out + 8, AdDualDeriv(d));
+  free(d, 16);
+  return !_symErr;
+}
+
+// ── Textausgabe ──────────────────────────────────────────────────────────────
+
+// Vorrang: Summe 1, Produkt 2, Potenz 3, Atom 4. Gebrochene Rationalzahl wie ein
+// Produkt, negative Dezimalzahl wie eine Summe.
+fn _prec(a: int64, e: int64): int64 {
+  var k: int64 := SymKindOf(a, e);
+  if (k == _kAdd()) { return 1; }
+  if (k == _kMul()) { return 2; }
+  if (k == _kPow()) { return 3; }
+  if (k == _kRat()) {
+    if (SymRatDen(a, e) != 1) { return 2; }
+    return 4;
+  }
+  if (k == _kNum()) {
+    if (SymNumValue(a, e) < 0.0) { return 1; }
+    return 4;
+  }
+  return 4;
+}
+
+fn _putc(buf: int64, pos: int64, cap: int64, c: int64): int64 {
+  if (pos >= cap) { return -1; }
+  poke8(buf + pos, c);
+  return pos + 1;
+}
+
+fn _putStr(buf: int64, pos: int64, cap: int64, s: pchar): int64 {
+  var i: int64 := 0;
+  var c: int64 := peek8(s);
+  var p: int64 := pos;
+  while (c != 0) {
+    p := _putc(buf, p, cap, c);
+    if (p < 0) { return -1; }
+    i := i + 1;
+    c := peek8(s + i);
+  }
+  return p;
+}
+
+fn _putInt(buf: int64, pos: int64, cap: int64, v: int64): int64 {
+  var p: int64 := pos;
+  var x: int64 := v;
+  if (x < 0) {
+    p := _putc(buf, p, cap, 45);
+    if (p < 0) { return -1; }
+    // Betrag ueber negative Werte: nur Zahlen oberhalb des Minimums
+    x := 0 - x;
+  }
+  var digits: int64 := alloc(24);
+  var n: int64 := 0;
+  if (x == 0) { poke8(digits, 48); n := 1; }
+  while (x > 0) {
+    poke8(digits + n, 48 + x % 10);
+    x := x / 10;
+    n := n + 1;
+  }
+  var i: int64 := n - 1;
+  while (i >= 0) {
+    p := _putc(buf, p, cap, peek8(digits + i));
+    if (p < 0) { free(digits, 24); return -1; }
+    i := i - 1;
+  }
+  free(digits, 24);
+  return p;
+}
+
+fn _writeNode(a: int64, e: int64, buf: int64, pos: int64, cap: int64, need: int64): int64 {
+  var paren: bool := _prec(a, e) < need;
+  var p: int64 := pos;
+  if (paren) { p := _putc(buf, p, cap, 40); if (p < 0) { return -1; } }
+  var k: int64 := SymKindOf(a, e);
+  if (k == _kRat()) {
+    p := _putInt(buf, p, cap, SymRatNum(a, e));
+    if (p >= 0 && SymRatDen(a, e) != 1) {
+      p := _putc(buf, p, cap, 47);
+      if (p >= 0) { p := _putInt(buf, p, cap, SymRatDen(a, e)); }
+    }
+  } else if (k == _kNum()) {
+    var s: pchar := FloatToStr(SymNumValue(a, e), 6);
+    p := _putStr(buf, p, cap, s);
+  } else if (k == _kSym()) {
+    p := _putc(buf, p, cap, SymSymbolCode(a, e));
+  } else if (k == _kAdd()) {
+    p := _writeNode(a, SymLeft(a, e), buf, p, cap, 1);
+    if (p >= 0) { p := _putStr(buf, p, cap, " + "c); }
+    if (p >= 0) { p := _writeNode(a, SymRight(a, e), buf, p, cap, 1); }
+  } else if (k == _kMul()) {
+    p := _writeNode(a, SymLeft(a, e), buf, p, cap, 2);
+    if (p >= 0) { p := _putc(buf, p, cap, 42); }
+    if (p >= 0) { p := _writeNode(a, SymRight(a, e), buf, p, cap, 2); }
+  } else if (k == _kPow()) {
+    p := _writeNode(a, SymLeft(a, e), buf, p, cap, 4);
+    if (p >= 0) { p := _putc(buf, p, cap, 94); }
+    if (p >= 0) { p := _writeNode(a, SymRight(a, e), buf, p, cap, 4); }
+  } else if (k == _kCall()) {
+    var fid: int64 := SymCallFn(a, e);
+    var nm: pchar := "abs"c;
+    if (fid == 1) { nm := "sin"c; }
+    if (fid == 2) { nm := "cos"c; }
+    if (fid == 3) { nm := "exp"c; }
+    if (fid == 4) { nm := "log"c; }
+    if (fid == 5) { nm := "sqrt"c; }
+    if (fid == 7) { nm := "atan"c; }
+    if (fid == 8) { nm := "step"c; }
+    p := _putStr(buf, p, cap, nm);
+    if (p >= 0) { p := _putc(buf, p, cap, 40); }
+    if (p >= 0) { p := _writeNode(a, SymLeft(a, e), buf, p, cap, 1); }
+    if (p >= 0) { p := _putc(buf, p, cap, 41); }
+  } else {
+    return -1;
+  }
+  if (paren && p >= 0) { p := _putc(buf, p, cap, 41); }
+  return p;
+}
+
+// Schreibt e als Text in buf (cap Bytes). Rueckgabe Laenge, -1 wenn der Puffer nicht reicht.
+pub fn SymFormat(a: int64, e: int64, buf: int64, cap: int64): int64 {
+  if (!_valid(a, e)) { return -1; }
+  var end: int64 := _writeNode(a, e, buf, 0, cap, 1);
+  if (end < 0) { return -1; }
+  if (end >= cap) { return -1; }
+  poke8(buf + end, 0);
+  return end;
+}
+
+// ── Eingabe ──────────────────────────────────────────────────────────────────
+
+var _symS: int64 := 0;      // Zeiger auf den Eingabetext
+var _symN: int64 := 0;      // Laenge
+var _symP: int64 := 0;      // Lesestelle
+var _symA: int64 := 0;      // Arena
+
+fn _peekc(): int64 {
+  if (_symP >= _symN) { return 0; }
+  return peek8(_symS + _symP);
+}
+
+fn _skipSpace(): void {
+  while (_peekc() == 32 || _peekc() == 9) { _symP := _symP + 1; }
+}
+
+fn _isDigit(c: int64): bool { return c >= 48 && c <= 57; }
+fn _isLetter(c: int64): bool { return (c >= 97 && c <= 122) || (c >= 65 && c <= 90); }
+
+// Zahl: Ziffern, optional mit Dezimalpunkt. Ganzzahlen werden RAT, andere NUM.
+fn _parseNumber(): int64 {
+  var ip: int64 := 0;
+  while (_isDigit(_peekc())) { ip := ip * 10 + (_peekc() - 48); _symP := _symP + 1; }
+  if (_peekc() != 46) { return SymRat(_symA, ip, 1); }
+  _symP := _symP + 1;
+  var v: f64 := ip as f64;
+  var scale: f64 := 1.0;
+  while (_isDigit(_peekc())) {
+    scale := scale / 10.0;
+    v := v + ((_peekc() - 48) as f64) * scale;
+    _symP := _symP + 1;
+  }
+  return SymNum(_symA, v);
+}
+
+// Atom: Zahl, Symbol, Funktionsaufruf, Klammer
+fn _parseAtom(): int64 {
+  _skipSpace();
+  var c: int64 := _peekc();
+  if (_isDigit(c)) { return _parseNumber(); }
+  if (c == 40) {
+    _symP := _symP + 1;
+    var inner: int64 := _parseExpr();
+    _skipSpace();
+    if (_peekc() != 41) { _symErr := true; return -1; }
+    _symP := _symP + 1;
+    return inner;
+  }
+  if (_isLetter(c)) {
+    var start: int64 := _symP;
+    while (_isLetter(_peekc())) { _symP := _symP + 1; }
+    var len: int64 := _symP - start;
+    if (len == 1 && _peekc() != 40) { return SymSymbol(_symA, peek8(_symS + start)); }
+    // Funktion: Name, dann Klammer mit einem Argument
+    var fid: int64 := 0;
+    if (len == 3 && peek8(_symS + start) == 115 && peek8(_symS + start + 1) == 105 && peek8(_symS + start + 2) == 110) { fid := 1; }
+    if (len == 3 && peek8(_symS + start) == 99 && peek8(_symS + start + 1) == 111 && peek8(_symS + start + 2) == 115) { fid := 2; }
+    if (len == 3 && peek8(_symS + start) == 101 && peek8(_symS + start + 1) == 120 && peek8(_symS + start + 2) == 112) { fid := 3; }
+    if (len == 3 && peek8(_symS + start) == 108 && peek8(_symS + start + 1) == 111 && peek8(_symS + start + 2) == 103) { fid := 4; }
+    if (len == 4 && peek8(_symS + start) == 115 && peek8(_symS + start + 1) == 113 && peek8(_symS + start + 2) == 114 && peek8(_symS + start + 3) == 116) { fid := 5; }
+    if (len == 3 && peek8(_symS + start) == 97 && peek8(_symS + start + 1) == 98 && peek8(_symS + start + 2) == 115) { fid := 6; }
+    if (len == 4 && peek8(_symS + start) == 115 && peek8(_symS + start + 1) == 116 && peek8(_symS + start + 2) == 101 && peek8(_symS + start + 3) == 112) { fid := 8; }
+    if (len == 4 && peek8(_symS + start) == 97 && peek8(_symS + start + 1) == 116 && peek8(_symS + start + 2) == 97 && peek8(_symS + start + 3) == 110) { fid := 7; }
+    if (fid == 0) { _symErr := true; return -1; }
+    _skipSpace();
+    if (_peekc() != 40) { _symErr := true; return -1; }
+    _symP := _symP + 1;
+    var arg: int64 := _parseExpr();
+    _skipSpace();
+    if (_peekc() != 41) { _symErr := true; return -1; }
+    _symP := _symP + 1;
+    return SymCall(_symA, fid, arg);
+  }
+  _symErr := true;
+  return -1;
+}
+
+// Potenz: atom ['^' unary]; Exponent ist rechtsassoziativ
+fn _parsePower(): int64 {
+  var base: int64 := _parseAtom();
+  if (base < 0) { return -1; }
+  _skipSpace();
+  if (_peekc() != 94) { return base; }
+  _symP := _symP + 1;
+  var ex: int64 := _parseUnary();
+  if (ex < 0) { return -1; }
+  return SymPow(_symA, base, ex);
+}
+
+fn _parseUnary(): int64 {
+  _skipSpace();
+  if (_peekc() == 45) {
+    _symP := _symP + 1;
+    var u: int64 := _parseUnary();
+    if (u < 0) { return -1; }
+    // negierte Ganzzahl bleibt exakt RAT (sonst bliebe -3 als (-1)*3 stehen)
+    if (SymIsRat(_symA, u)) { return SymRat(_symA, 0 - SymRatNum(_symA, u), SymRatDen(_symA, u)); }
+    return SymNeg(_symA, u);
+  }
+  return _parsePower();
+}
+
+// Term: unary (('*' | '/') unary)*. Rationale/Rationale wird exakt ausgerechnet.
+fn _parseTerm(): int64 {
+  var l: int64 := _parseUnary();
+  if (l < 0) { return -1; }
+  _skipSpace();
+  while (_peekc() == 42 || _peekc() == 47) {
+    var op: int64 := _peekc();
+    _symP := _symP + 1;
+    var r: int64 := _parseUnary();
+    if (r < 0) { return -1; }
+    if (op == 42) { l := SymMul(_symA, l, r); }
+    else {
+      if (SymIsRat(_symA, l) && SymIsRat(_symA, r)) {
+        // Division durch die Konstante 0 ist ein Fehler, kein Knoten
+        if (SymRatNum(_symA, r) == 0) { _symErr := true; return -1; }
+        var q: Rat := RatDiv(RatNew(SymRatNum(_symA, l), SymRatDen(_symA, l)), RatNew(SymRatNum(_symA, r), SymRatDen(_symA, r)));
+        if (!RatIsValid(q)) { _symErr := true; return -1; }
+        l := SymRat(_symA, RatNum(q), RatDen(q));
+      } else {
+        var inv: int64 := SymPow(_symA, r, SymRat(_symA, 0 - 1, 1));
+        l := SymMul(_symA, l, inv);
+      }
+    }
+    if (l < 0) { return -1; }
+    _skipSpace();
+  }
+  return l;
+}
+
+// Summe: term (('+' | '-') term)*
+fn _parseExpr(): int64 {
+  var l: int64 := _parseTerm();
+  if (l < 0) { return -1; }
+  _skipSpace();
+  while (_peekc() == 43 || _peekc() == 45) {
+    var op: int64 := _peekc();
+    _symP := _symP + 1;
+    var r: int64 := _parseTerm();
+    if (r < 0) { return -1; }
+    if (op == 43) { l := SymAdd(_symA, l, r); } else { l := SymSub(_symA, l, r); }
+    if (l < 0) { return -1; }
+    _skipSpace();
+  }
+  return l;
+}
+
+// Liest den Ausdruck aus text (len Bytes) in die Arena a. Rueckgabe Index, -1 bei
+// Syntaxfehler, Restzeichen oder voller Arena. Erlaubt: Zahlen, Buchstaben als
+// Symbole, + - * / ^, Klammern, Funktionen sin cos exp log sqrt abs.
+pub fn SymParse(a: int64, text: pchar, len: int64): int64 {
+  _symErr := false;
+  _symS := text as int64;
+  _symN := len;
+  _symP := 0;
+  _symA := a;
+  var e: int64 := _parseExpr();
+  _skipSpace();
+  if (e < 0 || _symP != _symN) { return -1; }
+  return e;
+}

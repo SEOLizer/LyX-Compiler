@@ -1,0 +1,1105 @@
+// std/sym/integrate.lyx
+// Symbolische Integration in fuenf Stufen. Heuristik, keine Entscheidung: ein
+// Ergebnis ist eine gepruefte Stammfunktion, "nicht geloest" heisst nur, dass
+// keine dieser Stufen greift (nicht, dass es keine elementare Stammfunktion gibt).
+
+@description("Symbolic integration in five staged rules (linearity and basic table, power rule, substitution, integration by parts with LIATE and depth cap, partial fractions over Q) with an explicit not-solved sentinel and a commented numeric fallback for definite integrals")
+@author("Andreas Roene")
+@copyright("2026 Andreas Roene")
+unit std.sym.integrate;
+
+import std.math;
+import std.alloc;
+import std.rat;
+import std.poly;
+import std.numeric;
+import std.sym.expr;
+import std.sym.diff;
+import std.sym.simplify;
+
+// Sentinel fuer "nicht geloest" (keine Stufe greift). -1 bleibt Arena-Fehler.
+pub fn SymIntNotSolved(): int64 { return -2; }
+
+// Obergrenze der Rekursion (Teilintegrale, Substitution, partielle Integration)
+fn _siMaxDepth(): int64 { return 4; }
+
+// Symbolcode der Substitutionsvariable je Rekursionstiefe (liegt ausserhalb
+// der Codes, die Benutzer verwenden: Einzelbuchstaben)
+fn _siUCode(depth: int64): int64 { return 900000 + depth; }
+
+fn _siRatTree(a: int64, r: Rat): int64 {
+  return SymRat(a, RatNum(r), RatDen(r));
+}
+
+fn _siGet(p: int64, idx: int64): Rat {
+  return RatNew(peek64(p + idx * 16), peek64(p + idx * 16 + 8));
+}
+
+fn _siPut(p: int64, idx: int64, r: Rat): void {
+  poke64(p + idx * 16, RatNum(r));
+  poke64(p + idx * 16 + 8, RatDen(r));
+}
+
+fn _siZero(p: int64, cap: int64): void {
+  var i: int64 := 0;
+  while (i < cap) {
+    _siPut(p, i, RatZero());
+    i := i + 1;
+  }
+}
+
+fn _siDeg(p: int64, cap: int64): int64 {
+  var d: int64 := cap - 1;
+  while (d >= 0) {
+    if (!RatIsZero(_siGet(p, d))) { return d; }
+    d := d - 1;
+  }
+  return -1;
+}
+
+// Produkt zweier Rat-Polynome in out (cap Eintraege), false bei Ueberlauf
+// oder wenn ein Term jenseits cap nicht null waere
+fn _siConv(p: int64, np: int64, q: int64, nq: int64, out: int64, cap: int64): bool {
+  _siZero(out, cap);
+  var i: int64 := 0;
+  while (i < np) {
+    var pi: Rat := _siGet(p, i);
+    if (!RatIsZero(pi)) {
+      var j: int64 := 0;
+      while (j < nq) {
+        var qj: Rat := _siGet(q, j);
+        if (!RatIsZero(qj)) {
+          if (i + j >= cap) { return false; }
+          var pr: Rat := RatMul(pi, qj);
+          var sm: Rat := RatAdd(_siGet(out, i + j), pr);
+          if (!RatIsValid(sm)) { return false; }
+          _siPut(out, i + j, sm);
+        }
+        j := j + 1;
+      }
+    }
+    i := i + 1;
+  }
+  return true;
+}
+
+// Stammfunktion eines Polynoms q (n Eintraege) als Baum; scale teilt die Koeffizienten
+fn _siPolyIntTree(a: int64, q: int64, n: int64, scale: Rat, code: int64): int64 {
+  var cap: int64 := n + 1;
+  var p: int64 := alloc(cap * 16);
+  _siZero(p, cap);
+  var i: int64 := 0;
+  while (i < n) {
+    var c: Rat := RatMul(_siGet(q, i), scale);
+    var t: Rat := RatDiv(c, RatFromInt(i + 1));
+    if (!RatIsValid(t)) { free(p, cap * 16); return -2; }
+    _siPut(p, i + 1, t);
+    i := i + 1;
+  }
+  var res: int64 := SymRatPolyTree(a, p, cap, code);
+  free(p, cap * 16);
+  return res;
+}
+
+// Gauss-Jordan ueber Q: mat ist n x (n+1) erweitert, sol bekommt die Loesung.
+// false bei singulaerer Matrix oder Ueberlauf.
+fn _siSolve(mat: int64, n: int64, sol: int64): bool {
+  var w: int64 := n + 1;
+  var col: int64 := 0;
+  while (col < n) {
+    var piv: int64 := -1;
+    var r: int64 := col;
+    while (r < n && piv < 0) {
+      if (!RatIsZero(_siGet(mat, r * w + col))) { piv := r; }
+      r := r + 1;
+    }
+    if (piv < 0) { return false; }
+    var c: int64 := 0;
+    while (c < w) {
+      var t: Rat := _siGet(mat, col * w + c);
+      _siPut(mat, col * w + c, _siGet(mat, piv * w + c));
+      _siPut(mat, piv * w + c, t);
+      c := c + 1;
+    }
+    var pv: Rat := _siGet(mat, col * w + col);
+    c := col;
+    while (c < w) {
+      var v: Rat := RatDiv(_siGet(mat, col * w + c), pv);
+      if (!RatIsValid(v)) { return false; }
+      _siPut(mat, col * w + c, v);
+      c := c + 1;
+    }
+    var r2: int64 := 0;
+    while (r2 < n) {
+      if (r2 != col) {
+        var f: Rat := _siGet(mat, r2 * w + col);
+        if (!RatIsZero(f)) {
+          c := col;
+          while (c < w) {
+            var nv: Rat := RatSub(_siGet(mat, r2 * w + c), RatMul(f, _siGet(mat, col * w + c)));
+            if (!RatIsValid(nv)) { return false; }
+            _siPut(mat, r2 * w + c, nv);
+            c := c + 1;
+          }
+        }
+      }
+      r2 := r2 + 1;
+    }
+    col := col + 1;
+  }
+  var i: int64 := 0;
+  while (i < n) {
+    _siPut(sol, i, _siGet(mat, i * w + n));
+    i := i + 1;
+  }
+  return true;
+}
+
+// ── Stammfunktionen der Grundfaelle (Argument ist code selbst) ───────────────
+
+fn _siTable(a: int64, fid: int64, code: int64): int64 {
+  var x: int64 := SymSymbol(a, code);
+  if (fid == 1) { return SymNeg(a, SymCall(a, 2, x)); }
+  if (fid == 2) { return SymCall(a, 1, x); }
+  if (fid == 3) { return SymCall(a, 3, x); }
+  if (fid == 4) {
+    // x log x - x; gilt fuer x > 0
+    return SymSub(a, SymMul(a, x, SymCall(a, 4, x)), x);
+  }
+  if (fid == 5) { return SymMul(a, SymRat(a, 2, 3), SymPow(a, x, SymRat(a, 3, 2))); }
+  if (fid == 7) {
+    // x atan x - log(x^2+1)/2
+    var t1: int64 := SymMul(a, x, SymCall(a, 7, x));
+    var t2: int64 := SymMul(a, SymRat(a, 1, 2), SymCall(a, 4, SymAdd(a, SymPow(a, x, SymRat(a, 2, 1)), SymRat(a, 1, 1))));
+    return SymSub(a, t1, t2);
+  }
+  // abs: keine Stammfunktion in dieser Darstellung
+  return -2;
+}
+
+// ── Faktoren und Kandidaten ──────────────────────────────────────────────────
+
+fn _siCountMul(a: int64, e: int64): int64 {
+  if (SymKindOf(a, e) == 5) {
+    return _siCountMul(a, SymLeft(a, e)) + _siCountMul(a, SymRight(a, e));
+  }
+  return 1;
+}
+
+// Multiplikative Faktoren nach arr; cell zaehlt
+fn _siFlatten(a: int64, e: int64, arr: int64, cell: int64): void {
+  if (SymKindOf(a, e) == 5) {
+    _siFlatten(a, SymLeft(a, e), arr, cell);
+    _siFlatten(a, SymRight(a, e), arr, cell);
+    return;
+  }
+  var n: int64 := peek64(cell);
+  poke64(arr + n * 8, e);
+  poke64(cell, n + 1);
+}
+
+// Teilausdruecke g, die als Substitutionsvariable taugen: Argumente von
+// Funktionen und Basen von Potenzen, die code enthalten und nicht code selbst.
+// false bei Ueberlauf von cap.
+fn _siCands(a: int64, e: int64, code: int64, buf: int64, cap: int64, cell: int64): bool {
+  var k: int64 := SymKindOf(a, e);
+  if (k == 4 || k == 5 || k == 6) {
+    if (!_siCands(a, SymLeft(a, e), code, buf, cap, cell)) { return false; }
+    if (!_siCands(a, SymRight(a, e), code, buf, cap, cell)) { return false; }
+  }
+  if (k == 7) {
+    if (!_siCands(a, SymLeft(a, e), code, buf, cap, cell)) { return false; }
+  }
+  if (k == 6 || k == 7) {
+    var g: int64 := SymLeft(a, e);
+    if (SymKindOf(a, g) != 3 && SymContains(a, g, code)) {
+      var n: int64 := peek64(cell);
+      if (n >= cap) { return false; }
+      poke64(buf + n * 8, g);
+      poke64(cell, n + 1);
+    }
+  }
+  return true;
+}
+
+// Ersetzt jeden Teilausdruck, der g ist, durch das Symbol u
+fn _siReplace(a: int64, e: int64, g: int64, u: int64): int64 {
+  if (SymEquals(a, e, g)) { return SymSymbol(a, u); }
+  var k: int64 := SymKindOf(a, e);
+  if (k == 4 || k == 5 || k == 6) {
+    var l: int64 := _siReplace(a, SymLeft(a, e), g, u);
+    var r: int64 := _siReplace(a, SymRight(a, e), g, u);
+    if (l < 0 || r < 0) { return -1; }
+    if (k == 4) { return SymAdd(a, l, r); }
+    if (k == 5) { return SymMul(a, l, r); }
+    return SymPow(a, l, r);
+  }
+  if (k == 7) {
+    var x: int64 := _siReplace(a, SymLeft(a, e), g, u);
+    if (x < 0) { return -1; }
+    return SymCall(a, SymCallFn(a, e), x);
+  }
+  return e;
+}
+
+// ── Stufe 3: Substitution u = g(x) bei erkennbarer innerer Ableitung ─────────
+
+// Versuch mit einem Kandidaten g. -2 wenn g nicht passt, -1 bei Fehler.
+fn _siTryCand(a: int64, fac: int64, nf: int64, g: int64, code: int64, depth: int64): int64 {
+  var dg0: int64 := SymDiff(a, g, code);
+  if (dg0 < 0) { return -2; }
+  var dg: int64 := SymSimplify(a, dg0);
+  if (dg < 0) { return -2; }
+  var nd: int64 := _siCountMul(a, dg);
+  var dfac: int64 := alloc(nd * 8);
+  var dcell: int64 := alloc(8);
+  poke64(dcell, 0);
+  _siFlatten(a, dg, dfac, dcell);
+  var used: int64 := alloc(nf * 8);
+  var i: int64 := 0;
+  while (i < nf) { poke64(used + i * 8, 0); i := i + 1; }
+  var cdg: int64 := SymRat(a, 1, 1);
+  var res: int64 := -2;
+  var ok: bool := true;
+  var j: int64 := 0;
+  while (j < nd && ok) {
+    var f: int64 := SymSimplify(a, peek64(dfac + j * 8));
+    if (f < 0) { ok := false; }
+    if (ok && !SymContains(a, f, code)) {
+      cdg := SymMul(a, cdg, f);
+    }
+    if (ok && SymContains(a, f, code)) {
+      var found: bool := false;
+      i := 0;
+      while (i < nf && !found) {
+        if (peek64(used + i * 8) == 0 && SymContains(a, peek64(fac + i * 8), code)) {
+          if (SymEquals(a, SymSimplify(a, peek64(fac + i * 8)), f)) {
+            found := true;
+            poke64(used + i * 8, 1);
+          }
+        }
+        i := i + 1;
+      }
+      if (!found) { ok := false; }
+    }
+    j := j + 1;
+  }
+  if (ok) {
+    var cst: int64 := SymRat(a, 1, 1);
+    var rest: int64 := SymRat(a, 1, 1);
+    i := 0;
+    while (i < nf) {
+      var fi: int64 := peek64(fac + i * 8);
+      if (peek64(used + i * 8) == 0) {
+        if (SymContains(a, fi, code)) { rest := SymMul(a, rest, fi); } else { cst := SymMul(a, cst, fi); }
+      }
+      i := i + 1;
+    }
+    var rs: int64 := _siReplace(a, rest, g, _siUCode(depth));
+    if (rs < 0 || cst < 0 || cdg < 0) { res := -1; }
+    if (rs >= 0 && cst >= 0 && cdg >= 0 && !SymContains(a, rs, code)) {
+      var fu: int64 := _siInt(a, rs, _siUCode(depth), depth + 1);
+      if (fu == -1) { res := -1; }
+      if (fu >= 0) {
+        var ratio: int64 := SymMul(a, cst, SymPow(a, cdg, SymRat(a, 0 - 1, 1)));
+        var back: int64 := SymSubst(a, fu, _siUCode(depth), g);
+        if (ratio < 0 || back < 0) { res := -1; } else { res := SymMul(a, ratio, back); }
+      }
+    }
+  }
+  free(dfac, nd * 8);
+  free(dcell, 8);
+  free(used, nf * 8);
+  return res;
+}
+
+fn _siSubst(a: int64, e: int64, code: int64, depth: int64): int64 {
+  var nf: int64 := _siCountMul(a, e);
+  var fac: int64 := alloc(nf * 8);
+  var cell: int64 := alloc(8);
+  poke64(cell, 0);
+  _siFlatten(a, e, fac, cell);
+  var cap: int64 := 64;
+  var cands: int64 := alloc(cap * 8);
+  poke64(cell, 0);
+  var res: int64 := -2;
+  if (!_siCands(a, e, code, cands, cap, cell)) {
+    res := -2;
+  } else {
+    var nc: int64 := peek64(cell);
+    var k: int64 := 0;
+    var done: bool := false;
+    while (k < nc && !done) {
+      var r: int64 := _siTryCand(a, fac, nf, peek64(cands + k * 8), code, depth);
+      if (r == -1) { res := -1; done := true; }
+      if (r >= 0) { res := r; done := true; }
+      k := k + 1;
+    }
+  }
+  free(fac, nf * 8);
+  free(cell, 8);
+  free(cands, cap * 8);
+  return res;
+}
+
+// ── Stufe 4: partielle Integration mit LIATE ─────────────────────────────────
+
+// Rang nach LIATE: kleinerer Rang wird als u gewaehlt
+fn _siRank(a: int64, f: int64, code: int64): int64 {
+  var k: int64 := SymKindOf(a, f);
+  if (k == 7) {
+    var fid: int64 := SymCallFn(a, f);
+    if (fid == 4) { return 0; }
+    if (fid == 7) { return 1; }
+    if (fid == 1 || fid == 2) { return 3; }
+    if (fid == 3) { return 4; }
+    return 5;
+  }
+  if (k == 3 || k == 6 || k == 4) { return 2; }
+  return 5;
+}
+
+fn _siParts(a: int64, e: int64, code: int64, depth: int64): int64 {
+  var nf: int64 := _siCountMul(a, e);
+  var fac: int64 := alloc(nf * 8);
+  var cell: int64 := alloc(8);
+  poke64(cell, 0);
+  _siFlatten(a, e, fac, cell);
+  var res: int64 := -2;
+  var rank: int64 := 0;
+  while (rank <= 5 && res == -2) {
+    var i: int64 := 0;
+    while (i < nf && res == -2) {
+      var u: int64 := peek64(fac + i * 8);
+      if (SymContains(a, u, code) && _siRank(a, u, code) == rank) {
+        var dv: int64 := SymRat(a, 1, 1);
+        var j: int64 := 0;
+        while (j < nf) {
+          if (j != i) { dv := SymMul(a, dv, peek64(fac + j * 8)); }
+          j := j + 1;
+        }
+        var vv: int64 := _siInt(a, dv, code, depth + 1);
+        if (vv == -1) { res := -1; }
+        if (vv >= 0) {
+          var du: int64 := SymDiff(a, u, code);
+          if (du >= 0) {
+            var w: int64 := SymSimplify(a, SymMul(a, vv, du));
+            var iw: int64 := -2;
+            if (w >= 0) { iw := _siInt(a, w, code, depth + 1); }
+            if (iw == -1 || w == -1) { res := -1; }
+            if (iw >= 0) {
+              var t1: int64 := SymMul(a, u, vv);
+              res := SymSub(a, t1, iw);
+            }
+          }
+        }
+      }
+      i := i + 1;
+    }
+    rank := rank + 1;
+  }
+  free(fac, nf * 8);
+  free(cell, 8);
+  return res;
+}
+
+// ── Stufe 5: Partialbruchzerlegung ───────────────────────────────────────────
+
+// Division durch (x - num/den) exakt; false wenn nicht aufgeht
+fn _siDivLin(p: int64, np: int64, num: int64, den: int64, out: int64): bool {
+  var lin: int64 := alloc(32);
+  _siPut(lin, 0, RatNew(0 - num, den));
+  _siPut(lin, 1, RatOne());
+  // Rest hat wie PolyRatDivMod verlangt np Eintraege (Ueberlappungspruefung)
+  var rem: int64 := alloc(np * 16);
+  var ok: bool := PolyRatDivMod(p, np, lin, 2, out, rem);
+  if (ok && _siDeg(rem, np) >= 0) { ok := false; }
+  free(lin, 32);
+  free(rem, np * 16);
+  return ok;
+}
+
+// ── Partialbruchzerlegung als Datensaetze (gemeinsam mit laplace.lyx) ────────
+//
+// Ein Satz je Summand n/d = sum_j sum_{k=1..m_j} A_jk/(x-r_j)^k + (Bx+C)/R.
+// Satzlayout (SymDec*-Zugriffe): 128 Byte je Satz
+//   +0 Art (1 = linear, 2 = quadratisch), +8 Potenz k, +16/+24 Wurzel r = num/den,
+//   +32 A (linear) bzw. B (quadratisch), +48 C (quadratisch),
+//   +64 a2, +80 a1, +96 a0 (Koeffizienten von R, nur quadratisch).
+// Die Summe ist exakt; Restfaktor hoechstens quadratisch mit negativer
+// Diskriminante, sonst -2 (nicht zerlegbar in dieser Stufe).
+
+fn _siRecPut(recs: int64, i: int64, kind: int64, pw: int64, rnum: int64, rden: int64, c1: Rat, c2: Rat, a2: Rat, a1: Rat, a0: Rat): void {
+  var base: int64 := recs + i * 128;
+  poke64(base, kind);
+  poke64(base + 8, pw);
+  poke64(base + 16, rnum);
+  poke64(base + 24, rden);
+  _siPut(base + 32, 0, c1);
+  _siPut(base + 48, 0, c2);
+  _siPut(base + 64, 0, a2);
+  _siPut(base + 80, 0, a1);
+  _siPut(base + 96, 0, a0);
+}
+
+pub fn SymDecKind(recs: int64, i: int64): int64 { return peek64(recs + i * 128); }
+pub fn SymDecPow(recs: int64, i: int64): int64 { return peek64(recs + i * 128 + 8); }
+pub fn SymDecRoot(recs: int64, i: int64): Rat { return RatNew(peek64(recs + i * 128 + 16), peek64(recs + i * 128 + 24)); }
+pub fn SymDecCoef1(recs: int64, i: int64): Rat { return _siGet(recs + i * 128 + 32, 0); }
+pub fn SymDecCoef2(recs: int64, i: int64): Rat { return _siGet(recs + i * 128 + 48, 0); }
+pub fn SymDecA2(recs: int64, i: int64): Rat { return _siGet(recs + i * 128 + 64, 0); }
+pub fn SymDecA1(recs: int64, i: int64): Rat { return _siGet(recs + i * 128 + 80, 0); }
+pub fn SymDecA0(recs: int64, i: int64): Rat { return _siGet(recs + i * 128 + 96, 0); }
+
+// Zerlegung mit explizit gegebenen quadratischen Faktoren: quads hat je Faktor
+// drei Rat-Eintraege (a0, a1, a2) bei quads + (j*3 + c)*16; sie muessen D teilen
+// und paarweise verschieden sein. Die uebrigen Faktoren von D muessen linear sein.
+// Rueckgabe: Anzahl der Saetze oder -2.
+pub fn SymRatDecomposeQuads(np: int64, nn: int64, dp: int64, dd: int64, quads: int64, nq: int64, recs: int64): int64 {
+  return _siDecompose(np, nn, dp, dd, quads, nq, recs);
+}
+
+// Zerlegt n/d mit deg n < dd = deg d >= 1 in recs (dd Saetze Platz). Der
+// quadratische Restfaktor wird aus D abgespalten, was verbleibt, muss linear sein.
+// Rueckgabe: Anzahl der Saetze oder -2.
+pub fn SymRatDecompose(np: int64, nn: int64, dp: int64, dd: int64, recs: int64): int64 {
+  var nd: int64 := dd + 1;
+  var facs: int64 := alloc(nd * 16);
+  var rest: int64 := alloc(nd * 16);
+  var m: int64 := PolyRatFactorLinear(dp, nd, facs, nd, rest);
+  var res: int64 := -2;
+  var rd: int64 := _siDeg(rest, nd);
+  if (m >= 0) {
+    var qcap: int64 := dd / 2 + 1;
+    var quads: int64 := alloc(qcap * 48);
+    var nq: int64 := SymRatQuadPowers(rest, rd, quads, qcap);
+    if (nq >= 0) { res := _siDecompose(np, nn, dp, dd, quads, nq, recs); }
+    free(quads, qcap * 48);
+  }
+  free(facs, nd * 16);
+  free(rest, nd * 16);
+  return res;
+}
+
+fn _siDecompose(np: int64, nn: int64, dp: int64, dd: int64, quads: int64, nq: int64, recs: int64): int64 {
+  var nd: int64 := dd + 1;
+  var Q: int64 := alloc(nd * 16);
+  _siCopyTo(dp, Q, nd);
+  var qq: int64 := alloc(nd * 16);
+  var rr: int64 := alloc(nd * 16);
+  var res: int64 := -2;
+  var ok: bool := true;
+  var j: int64 := 0;
+  // Q = D / (quadratische Faktoren), jeder Faktor muss exakt aufgehen
+  while (j < nq && ok) {
+    if (!PolyRatDivMod(Q, nd, quads + j * 48, 3, qq, rr)) { ok := false; }
+    if (ok && _siDeg(rr, nd) >= 0) { ok := false; }
+    if (ok) { _siCopyTo(qq, Q, nd); }
+    j := j + 1;
+  }
+  var facs: int64 := alloc(nd * 16);
+  var rest: int64 := alloc(nd * 16);
+  var m: int64 := -1;
+  if (ok) { m := PolyRatFactorLinear(Q, nd, facs, nd, rest); }
+  // Restkonstante: der Rest nach Abspalten aller linearen Faktoren darf kein Polynom sein
+  if (ok && (m < 0 || _siDeg(rest, nd) != 0)) { ok := false; }
+  var roots: int64 := alloc((m + 1) * 16 + 16);
+  var mult: int64 := alloc((m + 1) * 8 + 8);
+  var nr: int64 := 0;
+  if (ok) {
+    // verschiedene Nullstellen mit Vielfachheit
+    var k: int64 := 0;
+    while (k < m) {
+      var rn: int64 := peek64(facs + k * 16);
+      var rdn: int64 := peek64(facs + k * 16 + 8);
+      var jj: int64 := 0;
+      var found: bool := false;
+      while (jj < nr && !found) {
+        if (RatNum(_siGet(roots, jj)) == rn && RatDen(_siGet(roots, jj)) == rdn) {
+          found := true;
+          poke64(mult + jj * 8, peek64(mult + jj * 8) + 1);
+        }
+        jj := jj + 1;
+      }
+      if (!found) {
+        _siPut(roots, nr, RatNew(rn, rdn));
+        poke64(mult + nr * 8, 1);
+        nr := nr + 1;
+      }
+      k := k + 1;
+    }
+    var nu: int64 := 2 * nq;
+    k := 0;
+    while (k < nr) { nu := nu + peek64(mult + k * 8); k := k + 1; }
+    if (nu != dd) { ok := false; }
+  }
+  if (ok) {
+    // Spalten: P_u(x) mit D = sum_u x_u P_u; Matrix dd x (dd+1), rechte Seite zuletzt
+    var mat: int64 := alloc(dd * (dd + 1) * 16);
+    var pol: int64 := alloc(dd * 16);
+    var col: int64 := 0;
+    var base: int64 := alloc(nd * 16);
+    var lin: int64 := alloc(32);
+    var pw: int64 := alloc(nd * 16);
+    var tmp: int64 := alloc(nd * 16);
+    var tq: int64 := alloc(nd * 16);
+    var k2: int64 := 0;
+    while (k2 < nr && ok) {
+      var rn: int64 := RatNum(_siGet(roots, k2));
+      var rdn: int64 := RatDen(_siGet(roots, k2));
+      var mk: int64 := peek64(mult + k2 * 8);
+      // base = D / (x-r)^mk
+      var q: int64 := 0;
+      var curp: int64 := alloc(nd * 16);
+      _siCopyTo(dp, curp, nd);
+      while (q < mk && ok) {
+        if (!_siDivLin(curp, nd, rn, rdn, tq)) { ok := false; }
+        _siCopyTo(tq, curp, nd);
+        q := q + 1;
+      }
+      _siCopyTo(curp, base, nd);
+      free(curp, nd * 16);
+      var i: int64 := 1;
+      while (i <= mk && ok) {
+        // P = base * (x-r)^(mk-i)
+        _siZero(pw, nd);
+        _siPut(pw, 0, RatOne());
+        var t: int64 := 0;
+        while (t < mk - i && ok) {
+          _siPut(lin, 0, RatNew(0 - rn, rdn));
+          _siPut(lin, 1, RatOne());
+          if (!_siConv(pw, nd, lin, 2, tmp, nd)) { ok := false; }
+          _siCopyTo(tmp, pw, nd);
+          t := t + 1;
+        }
+        if (ok && !_siConv(base, nd, pw, nd, pol, dd)) { ok := false; }
+        if (ok) { _siStoreCol(mat, dd, col, pol); }
+        col := col + 1;
+        i := i + 1;
+      }
+      k2 := k2 + 1;
+    }
+    var jq: int64 := 0;
+    while (jq < nq && ok) {
+      // dq = D / q_j^p (p: Potenz des Faktors bei j); Spalten: x*dq (fuer B) und dq (fuer C)
+      var dq: int64 := alloc(nd * 16);
+      var rq: int64 := alloc(nd * 16);
+      _siCopyTo(dp, dq, nd);
+      var rep: int64 := 0;
+      var pj: int64 := _siQuadPow(quads, jq);
+      while (rep < pj && ok) {
+        _siZero(rq, nd);
+        if (!PolyRatDivMod(dq, nd, quads + jq * 48, 3, qq, rq)) { ok := false; }
+        if (ok && _siDeg(rq, nd) >= 0) { ok := false; }
+        if (ok) { _siCopyTo(qq, dq, nd); }
+        rep := rep + 1;
+      }
+      if (ok) {
+        _siZero(pol, dd);
+        var i2: int64 := 1;
+        while (i2 < dd) { _siPut(pol, i2, _siGet(dq, i2 - 1)); i2 := i2 + 1; }
+        _siStoreCol(mat, dd, col, pol);
+        col := col + 1;
+        _siZero(pol, dd);
+        i2 := 0;
+        while (i2 < dd) { _siPut(pol, i2, _siGet(dq, i2)); i2 := i2 + 1; }
+        _siStoreCol(mat, dd, col, pol);
+        col := col + 1;
+      }
+      free(dq, nd * 16);
+      free(rq, nd * 16);
+      jq := jq + 1;
+    }
+    if (ok && col != dd) { ok := false; }
+    if (ok) {
+      var w: int64 := dd + 1;
+      var r2: int64 := 0;
+      while (r2 < dd) {
+        var rhs: Rat := RatZero();
+        if (r2 < nn) { rhs := _siGet(np, r2); }
+        _siPut(mat, r2 * w + dd, rhs);
+        r2 := r2 + 1;
+      }
+      var sol: int64 := alloc(dd * 16);
+      if (_siSolve(mat, dd, sol)) {
+        var ci: int64 := 0;
+        var ri: int64 := 0;
+        var k3: int64 := 0;
+        while (k3 < nr) {
+          var mk2: int64 := peek64(mult + k3 * 8);
+          var ii: int64 := 1;
+          while (ii <= mk2) {
+            _siRecPut(recs, ri, 1, ii, RatNum(_siGet(roots, k3)), RatDen(_siGet(roots, k3)), _siGet(sol, ci), RatZero(), RatZero(), RatZero(), RatZero());
+            ci := ci + 1;
+            ri := ri + 1;
+            ii := ii + 1;
+          }
+          k3 := k3 + 1;
+        }
+        var jr: int64 := 0;
+        while (jr < nq) {
+          _siRecPut(recs, ri, 2, _siQuadPow(quads, jr), 0, 1, _siGet(sol, ci), _siGet(sol, ci + 1), SymRatAt(quads, jr * 3 + 2), SymRatAt(quads, jr * 3 + 1), SymRatAt(quads, jr * 3));
+          ci := ci + 2;
+          ri := ri + 1;
+          jr := jr + 1;
+        }
+        res := ri;
+      }
+      free(sol, dd * 16);
+    }
+    free(mat, dd * (dd + 1) * 16);
+    free(pol, dd * 16);
+    free(base, nd * 16);
+    free(lin, 32);
+    free(pw, nd * 16);
+    free(tmp, nd * 16);
+    free(tq, nd * 16);
+  }
+  free(roots, (m + 1) * 16 + 16);
+  free(mult, (m + 1) * 8 + 8);
+  free(facs, nd * 16);
+  free(rest, nd * 16);
+  free(Q, nd * 16);
+  free(qq, nd * 16);
+  free(rr, nd * 16);
+  return res;
+}
+
+// Ableitung eines Rat-Polynoms (np Koeffizienten) nach out (np-1 Koeffizienten, Platz np)
+fn _siRatDeriv(p: int64, np: int64, out: int64): void {
+  var i: int64 := 1;
+  while (i < np) { _siPut(out, i - 1, RatMul(RatFromInt(i), _siGet(p, i))); i := i + 1; }
+  _siPut(out, np - 1, RatZero());
+}
+
+fn _siRatSame(x: Rat, y: Rat): bool {
+  return RatNum(x) == RatNum(y) && RatDen(x) == RatDen(y);
+}
+
+// Quadratische Faktoren j und k sind proportional (2x2-Minoren verschwinden)
+fn _siProp(quads: int64, j: int64, k: int64): bool {
+  var i: int64 := 0;
+  while (i < 3) {
+    var l: int64 := 0;
+    while (l < 3) {
+      var x: Rat := RatMul(SymRatAt(quads, j * 3 + i), SymRatAt(quads, k * 3 + l));
+      var y: Rat := RatMul(SymRatAt(quads, j * 3 + l), SymRatAt(quads, k * 3 + i));
+      if (!_siRatSame(x, y)) { return false; }
+      l := l + 1;
+    }
+    i := i + 1;
+  }
+  return true;
+}
+
+// Potenz von Faktor j: 1 + Anzahl gleicher (proportionaler) Faktoren davor
+fn _siQuadPow(quads: int64, j: int64): int64 {
+  var p: int64 := 1;
+  var k: int64 := 0;
+  while (k < j) {
+    if (_siProp(quads, j, k)) { p := p + 1; }
+    k := k + 1;
+  }
+  return p;
+}
+
+// Zerlegt einen Rest vom Grad deg (ohne rationale Nullstellen) in quadratische Faktoren,
+// je Faktor 3 Rat-Paare (a0, a1, a2) in out. Rueckgabe: Anzahl oder -1.
+// Erkannt: Grad 0, Grad 2 (roh) und Potenzen q^k eines Quadrats (ggT mit der Ableitung).
+// Verschiedene quadratische Faktoren in einem Rest bleiben ungeloest (-1).
+pub fn SymRatQuadPowers(rest: int64, deg: int64, out: int64, cap: int64): int64 {
+  if (deg == 0) { return 0; }
+  if (deg == 2) {
+    if (cap < 1) { return -1; }
+    SymRatSet(out, 0, SymRatAt(rest, 0));
+    SymRatSet(out, 1, SymRatAt(rest, 1));
+    SymRatSet(out, 2, SymRatAt(rest, 2));
+    return 1;
+  }
+  if (deg < 4 || deg % 2 != 0) { return -1; }
+  var k: int64 := deg / 2;
+  if (cap < k) { return -1; }
+  var d1: int64 := alloc((deg + 1) * 16);
+  var g: int64 := alloc((deg + 1) * 16);
+  _siRatDeriv(rest, deg + 1, d1);
+  var n: int64 := -1;
+  if (PolyRatGcd(rest, deg + 1, d1, deg, g) && _siDeg(g, deg + 1) == 2) {
+    var cur: int64 := alloc((deg + 1) * 16);
+    var qq: int64 := alloc((deg + 1) * 16);
+    var rr: int64 := alloc((deg + 1) * 16);
+    _siCopyTo(rest, cur, deg + 1);
+    var j: int64 := 0;
+    var good: bool := true;
+    while (j < k && good) {
+      if (!PolyRatDivMod(cur, deg + 1, g, 3, qq, rr)) { good := false; }
+      if (good && _siDeg(rr, deg + 1) >= 0) { good := false; }
+      if (good) { _siCopyTo(qq, cur, deg + 1); }
+      j := j + 1;
+    }
+    if (good && _siDeg(cur, deg + 1) == 0) {
+      n := k;
+      j := 0;
+      while (j < k) {
+        SymRatSet(out, j * 3, SymRatAt(g, 0));
+        SymRatSet(out, j * 3 + 1, SymRatAt(g, 1));
+        SymRatSet(out, j * 3 + 2, SymRatAt(g, 2));
+        j := j + 1;
+      }
+    }
+    free(cur, (deg + 1) * 16);
+    free(qq, (deg + 1) * 16);
+    free(rr, (deg + 1) * 16);
+  }
+  free(d1, (deg + 1) * 16);
+  free(g, (deg + 1) * 16);
+  return n;
+}
+
+// Stammfunktion von (B x + C)/R^k, k >= 2, R = a2 x^2 + a1 x + a0 mit Delta > 0.
+// u = x + a1/(2 a2), W = Delta/(4 a2^2): R = a2 (u^2 + W). Rational-Teil B/(2(1-k) a2) R^(1-k);
+// arctan-Teil T (-1)^(k-1)/((k-1)! a2^k) d^(k-1)/dW^(k-1) [arctan(u/sqrt W)/sqrt W] bei W0.
+fn _siQuadPowInt(a: int64, k: int64, B: Rat, C: Rat, a2: Rat, a1: Rat, a0: Rat, code: int64): int64 {
+  var delta: Rat := RatSub(RatMul(RatFromInt(4), RatMul(a2, a0)), RatMul(a1, a1));
+  var W0: Rat := RatDiv(delta, RatMul(RatFromInt(4), RatMul(a2, a2)));
+  var twoA2: Rat := RatMul(RatFromInt(2), a2);
+  var u: int64 := SymAdd(a, SymSymbol(a, code), _siRatTree(a, RatDiv(a1, twoA2)));
+  var inv: int64 := SymPow(a, SymCall(a, 5, SymSymbol(a, 87)), SymRat(a, 0 - 1, 1));
+  var F: int64 := SymMul(a, SymCall(a, 7, SymMul(a, u, inv)), inv);
+  var dF: int64 := SymSubst(a, SymDiffN(a, F, 87, k - 1), 87, _siRatTree(a, W0));
+  var T: Rat := RatSub(C, RatDiv(RatMul(B, a1), twoA2));
+  var a2k: Rat := RatFromInt(1);
+  var fk: Rat := RatFromInt(1);
+  var j: int64 := 0;
+  while (j < k) { a2k := RatMul(a2k, a2); j := j + 1; }
+  j := 1;
+  while (j < k) { fk := RatMul(fk, RatFromInt(j)); j := j + 1; }
+  var sgn: Rat := RatFromInt(1);
+  if ((k - 1) % 2 == 1) { sgn := RatFromInt(0 - 1); }
+  var cArc: Rat := RatDiv(RatMul(T, sgn), RatMul(fk, a2k));
+  var Rp: int64 := alloc(3 * 16);
+  _siPut(Rp, 0, a0);
+  _siPut(Rp, 1, a1);
+  _siPut(Rp, 2, a2);
+  var Rt: int64 := SymRatPolyTree(a, Rp, 3, code);
+  free(Rp, 3 * 16);
+  var rat: int64 := SymMul(a, _siRatTree(a, RatDiv(B, RatMul(RatFromInt(2 * (1 - k)), a2))), SymPow(a, Rt, SymRat(a, 1 - k, 1)));
+  return SymAdd(a, rat, SymMul(a, _siRatTree(a, cArc), dF));
+}
+
+// Polynomprodukt (Rat-Felder) fuer Aufrufer
+pub fn SymRatPolyMul(p: int64, np: int64, q: int64, nq: int64, out: int64, cap: int64): bool {
+  return _siConv(p, np, q, nq, out, cap);
+}
+
+// Stammfunktion eines Satzes (0 bei Nullkoeffizient)
+fn _siRecIntegral(a: int64, recs: int64, i: int64, code: int64): int64 {
+  var x: int64 := SymSymbol(a, code);
+  if (SymDecKind(recs, i) == 1) {
+    var A: Rat := SymDecCoef1(recs, i);
+    if (RatIsZero(A)) { return SymRat(a, 0, 1); }
+    var rt: Rat := SymDecRoot(recs, i);
+    var lt: int64 := SymAdd(a, x, _siRatTree(a, RatNeg(rt)));
+    var kk: int64 := SymDecPow(recs, i);
+    if (kk == 1) { return SymMul(a, _siRatTree(a, A), SymCall(a, 4, lt)); }
+    var cf: Rat := RatDiv(A, RatFromInt(1 - kk));
+    return SymMul(a, _siRatTree(a, cf), SymPow(a, lt, SymRat(a, 1 - kk, 1)));
+  }
+  if (SymDecPow(recs, i) >= 2) {
+    return _siQuadPowInt(a, SymDecPow(recs, i), SymDecCoef1(recs, i), SymDecCoef2(recs, i), SymDecA2(recs, i), SymDecA1(recs, i), SymDecA0(recs, i), code);
+  }
+  // quadratischer Satz: R = a2 x^2 + a1 x + a0 mit negativer Diskriminante
+  var a2: Rat := SymDecA2(recs, i);
+  var a1: Rat := SymDecA1(recs, i);
+  var a0: Rat := SymDecA0(recs, i);
+  var B: Rat := SymDecCoef1(recs, i);
+  var C: Rat := SymDecCoef2(recs, i);
+  var sg: int64 := 1;
+  if (RatSign(a2) < 0) { sg := -1; }
+  var twoA2: Rat := RatMul(RatFromInt(2), a2);
+  var acc: int64 := -1;
+  if (!RatIsZero(B)) {
+    var Rp: int64 := alloc(3 * 16);
+    var sgR: Rat := RatFromInt(sg);
+    _siPut(Rp, 0, RatMul(sgR, a0));
+    _siPut(Rp, 1, RatMul(sgR, a1));
+    _siPut(Rp, 2, RatMul(sgR, a2));
+    var rtree: int64 := SymRatPolyTree(a, Rp, 3, code);
+    free(Rp, 3 * 16);
+    acc := SymMul(a, _siRatTree(a, RatDiv(B, twoA2)), SymCall(a, 4, rtree));
+  }
+  var T: Rat := RatSub(C, RatDiv(RatMul(B, a1), twoA2));
+  if (!RatIsZero(T)) {
+    var delta: Rat := RatSub(RatMul(RatFromInt(4), RatMul(a2, a0)), RatMul(a1, a1));
+    var s: int64 := SymCall(a, 5, _siRatTree(a, delta));
+    var coef: Rat := RatMul(T, RatFromInt(2 * sg));
+    var cf2: int64 := SymMul(a, _siRatTree(a, coef), SymPow(a, s, SymRat(a, 0 - 1, 1)));
+    var lin2: int64 := SymAdd(a, SymMul(a, _siRatTree(a, twoA2), x), _siRatTree(a, a1));
+    var arg: int64 := SymMul(a, SymRat(a, sg, 1), SymMul(a, lin2, SymPow(a, s, SymRat(a, 0 - 1, 1))));
+    var at: int64 := SymMul(a, cf2, SymCall(a, 7, arg));
+    if (acc < 0) { acc := at; } else { acc := SymAdd(a, acc, at); }
+  }
+  if (acc < 0) { return SymRat(a, 0, 1); }
+  return acc;
+}
+
+// Integral von n/d mit Polynomen in code; deg n < deg d, deg d >= 1
+fn _siPartial(a: int64, np: int64, nn: int64, dp: int64, dd: int64, code: int64): int64 {
+  var recs: int64 := alloc(dd * 128);
+  var cnt: int64 := SymRatDecompose(np, nn, dp, dd, recs);
+  var res: int64 := -2;
+  if (cnt >= 0) {
+    var acc: int64 := -1;
+    var i: int64 := 0;
+    var bad: bool := false;
+    while (i < cnt && !bad) {
+      var t: int64 := _siRecIntegral(a, recs, i, code);
+      if (t < 0) { bad := true; res := -1; }
+      if (t >= 0) {
+        if (acc < 0) { acc := t; } else { acc := SymAdd(a, acc, t); }
+        if (acc < 0) { bad := true; res := -1; }
+      }
+      i := i + 1;
+    }
+    if (!bad) {
+      if (cnt == 0) { res := SymRat(a, 0, 1); } else { res := acc; }
+    }
+  }
+  free(recs, dd * 128);
+  return res;
+}
+
+fn _siCopyTo(src: int64, dst: int64, n: int64): void {
+  var i: int64 := 0;
+  while (i < n) { _siPut(dst, i, _siGet(src, i)); i := i + 1; }
+}
+
+// Spalte col der dd x (dd+1)-Matrix aus dem Polynom pol (dd Eintraege)
+fn _siStoreCol(mat: int64, dd: int64, col: int64, pol: int64): void {
+  var w: int64 := dd + 1;
+  var r: int64 := 0;
+  while (r < dd) {
+    _siPut(mat, r * w + col, _siGet(pol, r));
+    r := r + 1;
+  }
+}
+
+// Rationale Funktion n/d (Polynome in code): Division, Polynomteil, Partialbrueche
+fn _siRatPoly(a: int64, np: int64, nn: int64, dp: int64, nd: int64, code: int64): int64 {
+  var dd: int64 := _siDeg(dp, nd);
+  if (dd < 0) { return -2; }
+  var dn: int64 := _siDeg(np, nn);
+  if (dn < 0) { return SymRat(a, 0, 1); }
+  if (dd == 0) {
+    var c: Rat := RatInv(_siGet(dp, 0));
+    if (!RatIsValid(c)) { return -2; }
+    return _siPolyIntTree(a, np, nn, c, code);
+  }
+  if (dn >= dd) {
+    var q: int64 := alloc(nn * 16);
+    var r: int64 := alloc(nn * 16);
+    var res: int64 := -2;
+    if (PolyRatDivMod(np, nn, dp, nd, q, r)) {
+      var iq: int64 := _siPolyIntTree(a, q, nn, RatOne(), code);
+      var ir: int64 := _siRatPoly(a, r, nn, dp, nd, code);
+      if (iq >= 0 && ir >= 0) { res := SymAdd(a, iq, ir); }
+      if (ir == -1 || iq == -1) { res := -1; }
+    }
+    free(q, nn * 16);
+    free(r, nn * 16);
+    return res;
+  }
+  return _siPartial(a, np, nn, dp, dd, code);
+}
+
+// Rationale Ausdruecke: e = n/d, beide Polynome in code. -2 wenn nicht rational.
+fn _siRational(a: int64, e: int64, code: int64): int64 {
+  var cn: int64 := alloc(8);
+  var cd: int64 := alloc(8);
+  var res: int64 := -2;
+  if (SymTogether(a, e, cn, cd)) {
+    var kn: int64 := alloc(8);
+    var kd: int64 := alloc(8);
+    if (SymCancel(a, peek64(cn), peek64(cd), code, kn, kd)) {
+      var n: int64 := peek64(kn);
+      var d: int64 := peek64(kd);
+      var bn: int64 := SymRatPolyBound(a, n, code);
+      var bd: int64 := SymRatPolyBound(a, d, code);
+      if (bn >= 0 && bd >= 0) {
+        var pn: int64 := alloc((bn + 1) * 16);
+        var pd: int64 := alloc((bd + 1) * 16);
+        if (SymRatPolyOf(a, n, code, pn, bn + 1) && SymRatPolyOf(a, d, code, pd, bd + 1)) {
+          res := _siRatPoly(a, pn, bn + 1, pd, bd + 1, code);
+        }
+        free(pn, (bn + 1) * 16);
+        free(pd, (bd + 1) * 16);
+      }
+    }
+    free(kn, 8);
+    free(kd, 8);
+  }
+  free(cn, 8);
+  free(cd, 8);
+  return res;
+}
+
+// ── Hauptfunktion ────────────────────────────────────────────────────────────
+
+fn _siInt(a: int64, e: int64, code: int64, depth: int64): int64 {
+  if (e < 0) { return -1; }
+  if (depth > _siMaxDepth()) { return -2; }
+  if (!SymContains(a, e, code)) {
+    return SymMul(a, e, SymSymbol(a, code));
+  }
+  var k: int64 := SymKindOf(a, e);
+  if (k == 4) {
+    var l: int64 := _siInt(a, SymLeft(a, e), code, depth);
+    if (l < 0) { return l; }
+    var r: int64 := _siInt(a, SymRight(a, e), code, depth);
+    if (r < 0) { return r; }
+    return SymAdd(a, l, r);
+  }
+  if (k == 5) {
+    if (!SymContains(a, SymLeft(a, e), code)) {
+      var i1: int64 := _siInt(a, SymRight(a, e), code, depth);
+      if (i1 < 0) { return i1; }
+      return SymMul(a, SymLeft(a, e), i1);
+    }
+    if (!SymContains(a, SymRight(a, e), code)) {
+      var i2: int64 := _siInt(a, SymLeft(a, e), code, depth);
+      if (i2 < 0) { return i2; }
+      return SymMul(a, SymRight(a, e), i2);
+    }
+    var rat: int64 := _siRational(a, e, code);
+    if (rat != -2) { return rat; }
+    var sb: int64 := _siSubst(a, e, code, depth);
+    if (sb != -2) { return sb; }
+    return _siParts(a, e, code, depth);
+  }
+  if (k == 3) {
+    return SymMul(a, SymRat(a, 1, 2), SymPow(a, SymSymbol(a, code), SymRat(a, 2, 1)));
+  }
+  if (k == 6) {
+    var base: int64 := SymLeft(a, e);
+    var ex: int64 := SymRight(a, e);
+    if (SymKindOf(a, base) == 3 && SymIsRat(a, ex)) {
+      // Potenzregel; x^(-1) ergibt log x (gilt fuer x > 0)
+      if (SymRatNum(a, ex) == 0 - 1 && SymRatDen(a, ex) == 1) { return SymCall(a, 4, SymSymbol(a, code)); }
+      var r: Rat := RatAdd(RatNew(SymRatNum(a, ex), SymRatDen(a, ex)), RatOne());
+      if (!RatIsValid(r)) { return -2; }
+      var inv: Rat := RatInv(r);
+      if (!RatIsValid(inv)) { return -2; }
+      return SymMul(a, _siRatTree(a, inv), SymPow(a, SymSymbol(a, code), _siRatTree(a, r)));
+    }
+    if (SymIsRat(a, ex) && SymRatDen(a, ex) == 1 && SymRatNum(a, ex) >= 0 && SymKindOf(a, base) == 4) {
+      // ganzzahlige Potenz einer Summe ausmultiplizieren
+      var ee: int64 := SymExpand(a, e);
+      if (ee < 0) { return -1; }
+      if (SymKindOf(a, ee) != 6) { return _siInt(a, ee, code, depth); }
+    }
+    var rat2: int64 := _siRational(a, e, code);
+    if (rat2 != -2) { return rat2; }
+    var sb2: int64 := _siSubst(a, e, code, depth);
+    if (sb2 != -2) { return sb2; }
+    return -2;
+  }
+  if (k == 7) {
+    var fid: int64 := SymCallFn(a, e);
+    var g: int64 := SymLeft(a, e);
+    if (SymKindOf(a, g) == 3) { return _siTable(a, fid, code); }
+    var dg0: int64 := SymDiff(a, g, code);
+    if (dg0 >= 0) {
+      var dg: int64 := SymSimplify(a, dg0);
+      if (dg < 0) { return -1; }
+      if (!SymContains(a, dg, code)) {
+        // lineare Innenfunktion: I f(g) = F(g) / g'
+        var f0: int64 := _siTable(a, fid, code);
+        if (f0 < 0) { return f0; }
+        return SymMul(a, SymPow(a, dg, SymRat(a, 0 - 1, 1)), SymSubst(a, f0, code, g));
+      }
+    }
+    return _siSubst(a, e, code, depth);
+  }
+  return -2;
+}
+
+// ── Oeffentliche Schnittstelle ───────────────────────────────────────────────
+
+// Unbestimmtes Integral von e nach code. Ergebnis ist ein Baum, SymIntNotSolved()
+// wenn keine Stufe greift, -1 bei voller Arena.
+pub fn SymIntegrate(a: int64, e: int64, code: int64): int64 {
+  return _siInt(a, e, code, 0);
+}
+
+// Kontext des numerischen Durchfalls (NumAdaptiveSimpson braucht eine feste Funktion)
+var _siNA: int64 := 0;
+var _siNE: int64 := 0;
+var _siNC: int64 := 0;
+var _siBind: int64 := 0;
+var _siFail: bool := false;
+
+fn _siNumF(x: f64): f64 {
+  pokef64(_siBind + 8, x);
+  var out: int64 := alloc(8);
+  if (!SymEval(_siNA, _siNE, _siBind, 1, out)) {
+    _siFail := true;
+    return 0.0;
+  }
+  var v: f64 := peekf64(out);
+  free(out, 8);
+  return v;
+}
+
+// Bestimmtes Integral von e nach code ueber [lo, hi].
+// how: 1 = ueber die Stammfunktion (SymIntegrate, Grenzen eingesetzt);
+//      0 = gewollter Durchfall auf NumAdaptiveSimpson, weil keine Stammfunktion
+//          gefunden wurde oder sie an einer Grenze nicht auswertbar ist;
+//     -1 = auch numerisch nicht auswertbar (Ergebnis 0.0 ist dann ungueltig).
+// Die Stammfunktion wird nie geraten; der Durchfall ist die einzige Stelle, an
+// der ein Wert ohne Stammfunktion entsteht, und how sagt, welcher Weg galt.
+pub fn SymIntegrateDefinite(a: int64, e: int64, code: int64, lo: f64, hi: f64, how: int64): f64 {
+  var f: int64 := SymIntegrate(a, e, code);
+  if (f >= 0) {
+    var outH: int64 := alloc(8);
+    var outL: int64 := alloc(8);
+    var bh: int64 := alloc(16);
+    var bl: int64 := alloc(16);
+    poke64(bh, code);
+    pokef64(bh + 8, hi);
+    poke64(bl, code);
+    pokef64(bl + 8, lo);
+    if (SymEval(a, f, bh, 1, outH) && SymEval(a, f, bl, 1, outL)) {
+      var r: f64 := peekf64(outH) - peekf64(outL);
+      poke64(how, 1);
+      free(outH, 8);
+      free(outL, 8);
+      free(bh, 16);
+      free(bl, 16);
+      return r;
+    }
+    free(outH, 8);
+    free(outL, 8);
+    free(bh, 16);
+    free(bl, 16);
+  }
+  // Bewusster Durchfall: numerische Quadratur (Toleranz 1e-12, Tiefe 50). Die
+  // Stammfunktion fehlt oder ist an einer Grenze nicht auswertbar; dies ist die
+  // einzige Stelle, an der ein Wert ohne Stammfunktion entsteht.
+  _siNA := a;
+  _siNE := e;
+  _siNC := code;
+  _siBind := alloc(16);
+  poke64(_siBind, code);
+  _siFail := false;
+  var v: f64 := NumAdaptiveSimpson(_siNumF, lo, hi, 0.000000000001, 50);
+  if (_siFail) {
+    poke64(how, -1);
+    return 0.0;
+  }
+  poke64(how, 0);
+  return v;
+}
+
+// Rat-Hilfen fuer Aufrufer (Laplace): Baum eines Rationalwerts, Zugriff auf Rat-Felder
+pub fn SymRatTree(a: int64, r: Rat): int64 { return _siRatTree(a, r); }
+pub fn SymRatAt(p: int64, idx: int64): Rat { return _siGet(p, idx); }
+pub fn SymRatSet(p: int64, idx: int64, r: Rat): void { _siPut(p, idx, r); }

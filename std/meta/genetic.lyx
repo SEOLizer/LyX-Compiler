@@ -1,0 +1,598 @@
+// std/meta/genetic.lyx -- genetischer Algorithmus auf dem Problemhandle
+// (Issue #2850).
+//
+// Zustand, Zielfunktion, Nachbar (= Mutation), Zufallszustand und Kopie kommen
+// aus std.meta.problem. Eine Kreuzung ist ein Funktionszeiger
+//   cross(parentA, parentB, child, h): void
+// mit dem Problemhandle h (fuer Groesse und Mutationsbaustein). Die fertigen
+// Operatoren unten sind fuer Zustaende aus n int64-Genen (sz = 8 n) gebaut.
+//
+// Selektion: META_SEL_TOURNAMENT (param = Turniergroesse), META_SEL_ROULETTE,
+// META_SEL_RANK (lineare Rangwahl), META_SEL_SUS (stochastische universelle
+// Auswahl; zieht den ganzen Paarungspool mit einer Drehung).
+//
+// Abweichung vom Issue: Zufallsquelle ist der globale ProbRand-Strom (Seed
+// ueber MetaGaRun); Kreuzung ohne eigenen Zufallsparameter.
+
+unit std.meta.genetic;
+
+import std.alloc;
+import std.math;
+import std.prob;
+import std.meta.problem;
+import std.meta.local;
+
+pub fn META_SEL_TOURNAMENT(): int64 { return 0; }
+pub fn META_SEL_ROULETTE(): int64 { return 1; }
+pub fn META_SEL_RANK(): int64 { return 2; }
+pub fn META_SEL_SUS(): int64 { return 3; }
+
+// Feldoffsets im GA-Handle (je 8 Byte)
+fn _gaH(): int64 { return 0; }
+fn _gaPop(): int64 { return 8; }
+fn _gaFit(): int64 { return 16; }
+fn _gaNPop(): int64 { return 24; }
+fn _gaNFit(): int64 { return 32; }
+fn _gaPopSize(): int64 { return 40; }
+fn _gaCross(): int64 { return 48; }
+fn _gaPCross(): int64 { return 56; }
+fn _gaPMut(): int64 { return 64; }
+fn _gaElite(): int64 { return 72; }
+fn _gaSelKind(): int64 { return 80; }
+fn _gaSelParam(): int64 { return 88; }
+fn _gaBest(): int64 { return 96; }
+fn _gaBestF(): int64 { return 104; }
+fn _gaGen(): int64 { return 112; }
+fn _gaSz(): int64 { return 120; }
+fn _gaPool(): int64 { return 128; }
+fn _gaTmp(): int64 { return 136; }
+fn _gaW(): int64 { return 144; }
+fn _gaMemeCount(): int64 { return 152; }
+fn _gaMemeFn(): int64 { return 160; }
+fn _gaMemeMoves(): int64 { return 168; }
+fn _gaHandleSize(): int64 { return 176; }
+
+fn _gaFail(msg: pchar): void {
+  PrintStr("std.meta.genetic: "c);
+  PrintStr(msg);
+  PrintStr("\n"c);
+  exit(1);
+}
+
+// Neuer GA ueber dem Problem h mit popSize Individuen. Standard: Kreuzung
+// OX, pCross 0.9, pMut 0.1, Elite 1, Turnierselektion mit Groesse 3.
+pub fn MetaGaNew(h: int64, popSize: int64): int64 {
+  MetaProblemCheck(h);
+  if (popSize < 2) { _gaFail("MetaGaNew: popSize < 2"c); }
+  var sz: int64 = MetaProblemSize(h);
+  var g: int64 = alloc(_gaHandleSize());
+  if (g == 0) { _gaFail("alloc fuer GA-Handle fehlgeschlagen"c); }
+  poke64(g + _gaH(), h);
+  poke64(g + _gaPopSize(), popSize);
+  poke64(g + _gaSz(), sz);
+  poke64(g + _gaPop(), alloc(popSize * sz));
+  poke64(g + _gaNPop(), alloc(popSize * sz));
+  poke64(g + _gaFit(), alloc(popSize * 8));
+  poke64(g + _gaNFit(), alloc(popSize * 8));
+  poke64(g + _gaPool(), alloc(popSize * 8));
+  poke64(g + _gaBest(), alloc(sz));
+  poke64(g + _gaTmp(), alloc(sz));
+  poke64(g + _gaW(), alloc(popSize * 8));
+  if (peek64(g + _gaPop()) == 0 || peek64(g + _gaNPop()) == 0 || peek64(g + _gaFit()) == 0
+      || peek64(g + _gaNFit()) == 0 || peek64(g + _gaPool()) == 0 || peek64(g + _gaBest()) == 0
+      || peek64(g + _gaTmp()) == 0) { _gaFail("alloc fuer Population fehlgeschlagen"c); }
+  poke64(g + _gaCross(), MetaGaCrossoverOrderOx as int64);
+  pokef64(g + _gaPCross(), 0.9);
+  pokef64(g + _gaPMut(), 0.1);
+  poke64(g + _gaElite(), 1);
+  poke64(g + _gaMemeCount(), 0);
+  poke64(g + _gaMemeFn(), 0);
+  poke64(g + _gaMemeMoves(), 0);
+  poke64(g + _gaSelKind(), META_SEL_TOURNAMENT());
+  poke64(g + _gaSelParam(), 3);
+  poke64(g + _gaGen(), 0);
+  return g;
+}
+
+pub fn MetaGaFree(g: int64): void {
+  var sz: int64 = peek64(g + _gaSz());
+  var n: int64 = peek64(g + _gaPopSize());
+  free(peek64(g + _gaPop()), n * sz);
+  free(peek64(g + _gaNPop()), n * sz);
+  free(peek64(g + _gaFit()), n * 8);
+  free(peek64(g + _gaNFit()), n * 8);
+  free(peek64(g + _gaPool()), n * 8);
+  free(peek64(g + _gaBest()), sz);
+  free(peek64(g + _gaTmp()), sz);
+  free(peek64(g + _gaW()), n * 8);
+  free(g, _gaHandleSize());
+}
+
+// Memetische Option (Flag am Handle): jedes Kind wird nach Kreuzung und Mutation
+// per Abstieg verbessert (hoechstens moves angenommene Zuege, erste Verbesserung
+// ueber die count Zuege von nbh). Jede Bewertung zaehlt im gemeinsamen Zaehler.
+// count = 0 schaltet die Option ab (Basis-GA).
+pub fn MetaGaSetMemetic(g: int64, count: int64, nbh: fn(int64, int64, int64, int64): bool, moves: int64): void {
+  poke64(g + _gaMemeCount(), count);
+  poke64(g + _gaMemeFn(), nbh as int64);
+  poke64(g + _gaMemeMoves(), moves);
+}
+
+pub fn MetaGaSetCrossover(g: int64, cross: fn(int64, int64, int64, int64): void): void {
+  poke64(g + _gaCross(), cross as int64);
+}
+
+// Raten in [0,1].
+pub fn MetaGaSetMutationRate(g: int64, pMut: f64): void {
+  if (pMut < 0.0 || pMut > 1.0) { _gaFail("MetaGaSetMutationRate: ausserhalb [0,1]"c); }
+  pokef64(g + _gaPMut(), pMut);
+}
+
+pub fn MetaGaSetCrossoverRate(g: int64, pCross: f64): void {
+  if (pCross < 0.0 || pCross > 1.0) { _gaFail("MetaGaSetCrossoverRate: ausserhalb [0,1]"c); }
+  pokef64(g + _gaPCross(), pCross);
+}
+
+// Anzahl unveraendert uebernommener bester Individuen je Generation (0 = aus).
+pub fn MetaGaSetElitism(g: int64, k: int64): void {
+  if (k < 0 || k > peek64(g + _gaPopSize())) { _gaFail("MetaGaSetElitism: k ausserhalb 0..popSize"c); }
+  poke64(g + _gaElite(), k);
+}
+
+// kind: META_SEL_*; param: Turniergroesse (nur TOURNAMENT).
+pub fn MetaGaSetSelection(g: int64, kind: int64, param: int64): void {
+  if (kind < 0 || kind > 3) { _gaFail("MetaGaSetSelection: unbekannte Selektion"c); }
+  if (kind == META_SEL_TOURNAMENT() && (param < 1 || param > peek64(g + _gaPopSize()))) {
+    _gaFail("MetaGaSetSelection: Turniergroesse ausserhalb"c);
+  }
+  poke64(g + _gaSelKind(), kind);
+  poke64(g + _gaSelParam(), param);
+}
+
+// Individuum i (Zustand) und sein Wert
+fn _gaInd(g: int64, i: int64): int64 {
+  return peek64(g + _gaPop()) + i * peek64(g + _gaSz());
+}
+
+fn _gaInd2(g: int64, i: int64): int64 {
+  return peek64(g + _gaNPop()) + i * peek64(g + _gaSz());
+}
+
+fn _gaEval(g: int64): void {
+  var h: int64 = peek64(g + _gaH());
+  var n: int64 = peek64(g + _gaPopSize());
+  var i: int64 := 0;
+  while (i < n) {
+    pokef64(peek64(g + _gaFit()) + i * 8, MetaProblemValue(h, _gaInd(g, i)));
+    i := i + 1;
+  }
+}
+
+// Besten Fund aktualisieren; liefert den Index des Besten dieser Generation.
+fn _gaTrackBest(g: int64): int64 {
+  var n: int64 = peek64(g + _gaPopSize());
+  var sz: int64 = peek64(g + _gaSz());
+  var fit: int64 = peek64(g + _gaFit());
+  var bi: int64 := 0;
+  var i: int64 := 1;
+  while (i < n) {
+    if (peekf64(fit + i * 8) < peekf64(fit + bi * 8)) { bi := i; }
+    i := i + 1;
+  }
+  if (peek64(g + _gaGen()) == 0 || peekf64(fit + bi * 8) < peekf64(g + _gaBestF())) {
+    pokef64(g + _gaBestF(), peekf64(fit + bi * 8));
+    var q: int64 := 0;
+    while (q < sz) { poke8(peek64(g + _gaBest()) + q, peek8(_gaInd(g, bi) + q) & 255); q := q + 1; }
+  }
+  return bi;
+}
+
+// Gewichte fuer Roulette/SUS (minimierend: kleiner Wert = mehr Gewicht).
+// Kumulativ in pool-Puffer? Nein: eigener Puffer wp (n f64).
+fn _gaWeights(g: int64, wp: int64): f64 {
+  var n: int64 = peek64(g + _gaPopSize());
+  var fit: int64 = peek64(g + _gaFit());
+  var fmax: f64 = peekf64(fit);
+  var fmin: f64 = fmax;
+  var i: int64 := 0;
+  while (i < n) {
+    var f: f64 = peekf64(fit + i * 8);
+    if (f > fmax) { fmax := f; }
+    if (f < fmin) { fmin := f; }
+    i := i + 1;
+  }
+  var eps: f64 = (fmax - fmin) * 1.0e-9 + 1.0e-12;
+  var total: f64 = 0.0;
+  i := 0;
+  while (i < n) {
+    var w: f64 = fmax - peekf64(fit + i * 8) + eps;
+    pokef64(wp + i * 8, w);
+    total := total + w;
+    i := i + 1;
+  }
+  return total;
+}
+
+// Waehlt einen Elternindex (Turnier, Roulette oder Rang).
+fn _gaPick(g: int64): int64 {
+  var n: int64 = peek64(g + _gaPopSize());
+  var kind: int64 = peek64(g + _gaSelKind());
+  if (kind == META_SEL_TOURNAMENT()) {
+    var k: int64 = peek64(g + _gaSelParam());
+    var best: int64 = ProbRandInt(0, n - 1);
+    var t: int64 := 1;
+    while (t < k) {
+      var c: int64 = ProbRandInt(0, n - 1);
+      if (peekf64(peek64(g + _gaFit()) + c * 8) < peekf64(peek64(g + _gaFit()) + best * 8)) { best := c; }
+      t := t + 1;
+    }
+    return best;
+  }
+  // Roulette oder Rang: Gewichtsreihe im Tmp-Puffer nicht erlaubt (sz),
+  // daher eigener Stapel ueber Pool-Puffer (n f64 reicht)
+  var wp: int64 = peek64(g + _gaW());
+  var total: f64 := _gaWeights(g, wp);
+  if (kind == META_SEL_RANK()) {
+    total := 0.0;
+    var i: int64 := 0;
+    while (i < n) {
+      // Rang = Anzahl Individuen mit kleinerem oder gleichem (Index-Tiebreak) Wert
+      var f: f64 = peekf64(peek64(g + _gaFit()) + i * 8);
+      var r: int64 := 0;
+      var j: int64 := 0;
+      while (j < n) {
+        var fj: f64 = peekf64(peek64(g + _gaFit()) + j * 8);
+        if (fj > f || (fj == f && j > i)) { r := r + 1; }
+        j := j + 1;
+      }
+      var w: f64 = (n - r) as f64;
+      pokef64(wp + i * 8, w);
+      total := total + w;
+      i := i + 1;
+    }
+  }
+  var u: f64 = ProbRandUniform() * total;
+  var acc: f64 := 0.0;
+  var k2: int64 := 0;
+  while (k2 < n - 1) {
+    acc := acc + peekf64(wp + k2 * 8);
+    if (u < acc) { return k2; }
+    k2 := k2 + 1;
+  }
+  return n - 1;
+}
+
+// Fuellt pool mit n Elternindizes, fuer SUS mit einer Drehung.
+fn _gaSusPool(g: int64): void {
+  var n: int64 = peek64(g + _gaPopSize());
+  var wp: int64 = peek64(g + _gaW());
+  var total: f64 = _gaWeights(g, wp);
+  var step: f64 = total / (n as f64);
+  var start: f64 = ProbRandUniform() * step;
+  var idx: int64 := 0;
+  var acc: f64 := peekf64(wp);
+  var p: int64 := 0;
+  while (p < n) {
+    var pt: f64 = start + (p as f64) * step;
+    while (pt > acc && idx < n - 1) {
+      idx := idx + 1;
+      acc := acc + peekf64(wp + idx * 8);
+    }
+    poke64(_gaPoolArr(g) + p * 8, idx);
+    p := p + 1;
+  }
+}
+
+// Der Paarungspool liegt in eigenem Puffer; Roulette nutzt ihn zusaetzlich
+// als Gewichtsreihe. Hier wird er fuer SUS als Indexreihe gebraucht.
+fn _gaPoolArr(g: int64): int64 {
+  return peek64(g + _gaPool());
+}
+
+// Eine Generation: Elite uebernehmen, Rest aus Auswahl, Kreuzung, Mutation.
+pub fn MetaGaStep(g: int64): void {
+  var h: int64 = peek64(g + _gaH());
+  var n: int64 = peek64(g + _gaPopSize());
+  var sz: int64 = peek64(g + _gaSz());
+  var cross: fn(int64, int64, int64, int64): void := peek64(g + _gaCross()) as fn(int64, int64, int64, int64): void;
+  var pc: f64 = peekf64(g + _gaPCross());
+  var pm: f64 = peekf64(g + _gaPMut());
+  var e: int64 = peek64(g + _gaElite());
+  var eliteIdx: int64 = alloc(n * 8);
+  var sus: bool = peek64(g + _gaSelKind()) == META_SEL_SUS();
+  if (eliteIdx == 0) { _gaFail("alloc fuer SUS-Pool fehlgeschlagen"c); }
+  // Eltern per Pool, falls SUS, sonst ueber _gaPick
+  if (sus) { _gaSusPool(g); }
+  // Elite zuerst: die e besten Individuen unveraendert
+  var k: int64 := 0;
+  while (k < e) {
+    var bi: int64 := -1;
+    var i: int64 := 0;
+    while (i < n) {
+      var used: bool := false;
+      var u: int64 := 0;
+      while (u < k) {
+        if (peek64(eliteIdx + u * 8) == i) { used := true; }
+        u := u + 1;
+      }
+      if (!used && (bi < 0 || peekf64(peek64(g + _gaFit()) + i * 8) < peekf64(peek64(g + _gaFit()) + bi * 8))) { bi := i; }
+      i := i + 1;
+    }
+    poke64(eliteIdx + k * 8, bi);
+    var q: int64 := 0;
+    while (q < sz) { poke8(_gaInd2(g, k) + q, peek8(_gaInd(g, bi) + q) & 255); q := q + 1; }
+    k := k + 1;
+  }
+  // Restliche Kinder
+  var c: int64 := e;
+  while (c < n) {
+    var pa: int64 := 0;
+    var pb: int64 := 0;
+    if (sus) {
+      pa := peek64(_gaPoolArr(g) + (2 * c % n) * 8);
+      pb := peek64(_gaPoolArr(g) + ((2 * c + 1) % n) * 8);
+    } else {
+      pa := _gaPick(g);
+      pb := _gaPick(g);
+    }
+    var dst: int64 = _gaInd2(g, c);
+    if (ProbRandUniform() < pc) {
+      cross(_gaInd(g, pa), _gaInd(g, pb), peek64(g + _gaTmp()), h);
+      var q: int64 := 0;
+      while (q < sz) { poke8(dst + q, peek8(peek64(g + _gaTmp()) + q) & 255); q := q + 1; }
+    } else {
+      var q2: int64 := 0;
+      while (q2 < sz) { poke8(dst + q2, peek8(_gaInd(g, pa) + q2) & 255); q2 := q2 + 1; }
+    }
+    if (ProbRandUniform() < pm) {
+      if (MetaProblemNeighbor(h, dst, peek64(g + _gaTmp()))) {
+        var q3: int64 := 0;
+        while (q3 < sz) { poke8(dst + q3, peek8(peek64(g + _gaTmp()) + q3) & 255); q3 := q3 + 1; }
+      }
+    }
+    if (peek64(g + _gaMemeCount()) > 0) {
+      var mnb: fn(int64, int64, int64, int64): bool := peek64(g + _gaMemeFn()) as fn(int64, int64, int64, int64): bool;
+      var wbuf: int64 = peek64(g + _gaTmp());
+      MetaHillClimbP(h, peek64(g + _gaMemeCount()), mnb, dst, peek64(g + _gaMemeMoves()), wbuf);
+      var q4: int64 := 0;
+      while (q4 < sz) { poke8(dst + q4, peek8(wbuf + q4) & 255); q4 := q4 + 1; }
+    }
+    c := c + 1;
+  }
+  free(eliteIdx, n * 8);
+  // Neue Generation uebernehmen
+  var tp: int64 = peek64(g + _gaPop());
+  poke64(g + _gaPop(), peek64(g + _gaNPop()));
+  poke64(g + _gaNPop(), tp);
+  var tf: int64 = peek64(g + _gaFit());
+  poke64(g + _gaFit(), peek64(g + _gaNFit()));
+  poke64(g + _gaNFit(), tf);
+  _gaEval(g);
+  _gaTrackBest(g);
+  poke64(g + _gaGen(), peek64(g + _gaGen()) + 1);
+}
+
+// Initialpopulation aus dem Zufallszustand des Problems, dann Bewertung.
+pub fn MetaGaInit(g: int64): void {
+  var h: int64 = peek64(g + _gaH());
+  var n: int64 = peek64(g + _gaPopSize());
+  var i: int64 := 0;
+  while (i < n) {
+    if (!MetaProblemRandom(h, _gaInd(g, i))) { _gaFail("MetaGaInit: Zufallszustand nicht moeglich"c); }
+    i := i + 1;
+  }
+  _gaEval(g);
+  poke64(g + _gaGen(), 0);
+  _gaTrackBest(g);
+  poke64(g + _gaGen(), 1);
+}
+
+// Ein voller Lauf mit maxGen Generationen nach Initialisierung; ProbSeed(seed).
+// out erhaelt den besten Zustand; Rueckgabe der Bestwert (Minimierungssinn).
+pub fn MetaGaRun(g: int64, maxGen: int64, seed: int64, out: int64): f64 {
+  if (maxGen < 0) { _gaFail("MetaGaRun: maxGen < 0"c); }
+  ProbSeed(seed);
+  MetaGaInit(g);
+  var k: int64 := 0;
+  while (k < maxGen) {
+    MetaGaStep(g);
+    MetaProblemTrace(peek64(g + _gaH()), k, peekf64(g + _gaBestF()));
+    k := k + 1;
+  }
+  var sz: int64 = peek64(g + _gaSz());
+  var q: int64 := 0;
+  while (q < sz) { poke8(out + q, peek8(peek64(g + _gaBest()) + q) & 255); q := q + 1; }
+  MetaProblemSetStatus(peek64(g + _gaH()), META_STATUS_BUDGET());
+  return peekf64(g + _gaBestF());
+}
+
+// Bester Fund bisher (Minimierungssinn).
+pub fn MetaGaBest(g: int64): f64 {
+  return peekf64(g + _gaBestF());
+}
+
+// Mittlerer Anteil verschiedener Gene je Paar (0 = alle gleich, 1 = maximal
+// verschieden). Gene sind 8-Byte-Worte; ein Zustand mit anderer Laenge als
+// ein Vielfaches von 8 wird nicht unterstuetzt.
+pub fn MetaGaDiversity(g: int64): f64 {
+  var n: int64 = peek64(g + _gaPopSize());
+  var sz: int64 = peek64(g + _gaSz());
+  var genes: int64 = sz / 8;
+  var diff: f64 = 0.0;
+  var pairs: int64 := 0;
+  var i: int64 := 0;
+  while (i < n) {
+    var j: int64 := i + 1;
+    while (j < n) {
+      var d: int64 := 0;
+      var q: int64 := 0;
+      while (q < genes) {
+        if (peek64(_gaInd(g, i) + q * 8) != peek64(_gaInd(g, j) + q * 8)) { d := d + 1; }
+        q := q + 1;
+      }
+      diff := diff + (d as f64) / (genes as f64);
+      pairs := pairs + 1;
+      j := j + 1;
+    }
+    i := i + 1;
+  }
+  return diff / (pairs as f64);
+}
+
+// ---------------------------------------------------------------------------
+// Fertige Kreuzungsoperatoren. Gene: n = sz/8 int64-Worte je Zustand.
+// Die Permutations-Operatoren (OX, PMX) setzen voraus, dass jedes Gen in
+// 0..n-1 genau einmal vorkommt; sie erzeugen dann wieder eine Permutation.
+// ---------------------------------------------------------------------------
+
+fn _gxN(h: int64): int64 {
+  return MetaProblemSize(h) / 8;
+}
+
+fn _gxContains(arr: int64, lo: int64, hi: int64, v: int64): bool {
+  var i: int64 := lo;
+  while (i <= hi) {
+    if (peek64(arr + i * 8) == v) { return true; }
+    i := i + 1;
+  }
+  return false;
+}
+
+// Pruefung nach OX/PMX: jede Position belegt, Werte in 0..n-1 und keiner doppelt.
+// Ein Elternteil, der keine Permutation ist, ergaebe sonst still ein Kind mit
+// leeren (-1) oder doppelten Stellen.
+fn _gxCheckPerm(child: int64, n: int64, who: pchar): void {
+  var seen: int64 = alloc(n * 8);
+  if (seen == 0) { _gaFail("alloc fuer Permutationspruefung fehlgeschlagen"c); }
+  var i: int64 := 0;
+  while (i < n) { poke64(seen + i * 8, 0); i := i + 1; }
+  i := 0;
+  while (i < n) {
+    var v: int64 = peek64(child + i * 8);
+    if (v < 0 || v >= n || peek64(seen + v * 8) != 0) {
+      PrintStr(who); PrintStr(": Kind ist keine Permutation (Eltern nicht gueltig)\n"c);
+      exit(1);
+    }
+    poke64(seen + v * 8, 1);
+    i := i + 1;
+  }
+  free(seen, n * 8);
+}
+
+// Order-Crossover (OX): Segment aus pa, Rest in der Reihenfolge von pb ab
+// der Segmentgrenze gefuellt.
+pub fn MetaGaCrossoverOrderOx(pa: int64, pb: int64, child: int64, h: int64): void {
+  var n: int64 = _gxN(h);
+  var a: int64 = ProbRandInt(0, n - 1);
+  var b: int64 = ProbRandInt(0, n - 1);
+  if (a > b) { var t: int64 = a; a := b; b := t; }
+  var i: int64 := 0;
+  while (i < n) { poke64(child + i * 8, -1); i := i + 1; }
+  i := a;
+  while (i <= b) { poke64(child + i * 8, peek64(pa + i * 8)); i := i + 1; }
+  var pos: int64 := (b + 1) % n;
+  var t2: int64 := 0;
+  while (t2 < n) {
+    var v: int64 = peek64(pb + ((b + 1 + t2) % n) * 8);
+    if (!_gxContains(child, 0, n - 1, v)) {
+      // Hoechstens n Schritte: ein kaputter Operator scheitert, statt zu haengen
+      var steps: int64 := 0;
+      while (peek64(child + pos * 8) != -1) {
+        pos := (pos + 1) % n;
+        steps := steps + 1;
+        if (steps > n) { _gaFail("OX: Fuellung ohne freien Platz (Operator kaputt)"c); }
+      }
+      poke64(child + pos * 8, v);
+    }
+    t2 := t2 + 1;
+  }
+  _gxCheckPerm(child, _gxN(h), "OX"c);
+}
+
+// Partially-Mapped-Crossover (PMX): Segment aus pa; Konflikte ausserhalb
+// des Segments werden ueber die Abbildung des Segments aufgeloest.
+pub fn MetaGaCrossoverPmx(pa: int64, pb: int64, child: int64, h: int64): void {
+  var n: int64 = _gxN(h);
+  var a: int64 = ProbRandInt(0, n - 1);
+  var b: int64 = ProbRandInt(0, n - 1);
+  if (a > b) { var t: int64 = a; a := b; b := t; }
+  var i: int64 := 0;
+  while (i < n) {
+    if (i >= a && i <= b) { poke64(child + i * 8, peek64(pa + i * 8)); }
+    else {
+      var v: int64 = peek64(pb + i * 8);
+      // Konflikt: v steht schon im kopierten Segment (aus pa). Abbildung
+      // pa[j] -> pb[j] ueber die Segmentposition j von v in pa.
+      var chain: int64 = 0;
+      while (_gxContains(pa, a, b, v)) {
+        var j: int64 = 0;
+        while (peek64(pa + j * 8) != v) { j := j + 1; }
+        v := peek64(pb + j * 8);
+        chain := chain + 1;
+        if (chain > n) { _gaFail("PMX: Abbildungskette laenger als n (Operator kaputt)"c); }
+      }
+      poke64(child + i * 8, v);
+    }
+    i := i + 1;
+  }
+  _gxCheckPerm(child, _gxN(h), "PMX"c);
+}
+
+// Einpunkt-Kreuzung. ACHTUNG: auf einer Permutation erzeugt sie ungueltige
+// Kinder (doppelte Gene); nur fuer Zustaende ohne Permutationsbedingung.
+pub fn MetaGaCrossoverOnePoint(pa: int64, pb: int64, child: int64, h: int64): void {
+  var n: int64 = _gxN(h);
+  var c: int64 = ProbRandInt(1, n - 1);
+  var i: int64 := 0;
+  while (i < n) {
+    if (i < c) { poke64(child + i * 8, peek64(pa + i * 8)); }
+    else { poke64(child + i * 8, peek64(pb + i * 8)); }
+    i := i + 1;
+  }
+}
+
+// Gleichverteilte Kreuzung: je Gen eine Muenze. Gleiche Einschraenkung wie
+// OnePoint auf Permutationen.
+pub fn MetaGaCrossoverUniform(pa: int64, pb: int64, child: int64, h: int64): void {
+  var n: int64 = _gxN(h);
+  var i: int64 := 0;
+  while (i < n) {
+    if (ProbRandInt(0, 1) == 0) { poke64(child + i * 8, peek64(pa + i * 8)); }
+    else { poke64(child + i * 8, peek64(pb + i * 8)); }
+    i := i + 1;
+  }
+}
+
+// Individuum i in out kopieren (fuer Beobachtung und Tests).
+pub fn MetaGaCopyIndividual(g: int64, i: int64, out: int64): void {
+  var sz: int64 = peek64(g + _gaSz());
+  var q: int64 := 0;
+  while (q < sz) { poke8(out + q, peek8(_gaInd(g, i) + q) & 255); q := q + 1; }
+}
+
+// Individuum i durch src ersetzen (Fuell- und Testhilfe). Die Bewertung wird
+// bei der naechsten Generation erneuert.
+pub fn MetaGaSetIndividual(g: int64, i: int64, src: int64): void {
+  var sz: int64 = peek64(g + _gaSz());
+  var q: int64 := 0;
+  while (q < sz) { poke8(_gaInd(g, i) + q, peek8(src + q) & 255); q := q + 1; }
+}
+
+pub fn MetaGaPopSize(g: int64): int64 {
+  return peek64(g + _gaPopSize());
+}
+
+// Bester Wert der aktuellen Population (Minimierungssinn). Anders als
+// MetaGaBest, das den Bestwert ueber alle Generationen haelt: ohne Elitismus
+// kann dieser Wert steigen, und genau das ist mit MetaGaPopBest pruefbar.
+pub fn MetaGaPopBest(g: int64): f64 {
+  var n: int64 = peek64(g + _gaPopSize());
+  var fit: int64 = peek64(g + _gaFit());
+  var m: f64 = peekf64(fit);
+  var i: int64 := 1;
+  while (i < n) {
+    if (peekf64(fit + i * 8) < m) { m := peekf64(fit + i * 8); }
+    i := i + 1;
+  }
+  return m;
+}

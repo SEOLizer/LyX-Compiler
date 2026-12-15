@@ -1,0 +1,820 @@
+// std/bayes.lyx -- bayessche Inferenz in geschlossener Form (Issue #2851).
+//
+// Konjugierte Familien, je als Tripel: Update, Posterior-Kennzahlen,
+// Praediktivverteilung. Dazu Log-Summe-Exp, diskrete Hypothesen, Folgen,
+// Bayes-Faktor, Priors aus Quantilangaben und ein Gitter-Posterior fuer beliebige
+// eindimensionale Priors und Likelihoods (HPD-Intervall, Praediktive).
+//
+// Nicht in dieser Unit: Stichprobenverfahren (std.mcmc), hierarchische Modelle,
+// HMC/NUTS, Variationsinferenz (Abgrenzung im Issue #2851).
+//
+// Ausgaben: f64 in Zielpuffer (Adresse als int64), Kennzahlen als Rueckgabe.
+// Ungueltige Parameter melden die Funktionen ueber bool (false) bzw. -1.0.
+// Programmierfehler mit Folgen fuer die Daten (alle Hypothesen ausgeschlossen,
+// Gitter ohne Normierung ausgewertet) brechen laut ab (Exit 1).
+
+unit std.bayes;
+
+import std.prob;
+import std.math;
+import std.alloc;
+import std.mathx;
+
+fn _bayesFail(msg: pchar): void {
+  PrintStr("std.bayes: "c);
+  PrintStr(msg);
+  PrintStr("\n"c);
+  exit(1);
+}
+
+// Log-Summe-Exp ueber n Werte bei Adresse a. Ohne Ueberlauf, auch wenn die
+// Einzelwerte weit auseinander liegen. Alle Werte -inf: Ergebnis -inf (der
+// Maximalwert selbst wird zurueckgegeben, ohne Division durch Unendlich).
+pub fn BayesLogSumExp(a: int64, n: int64): f64 {
+  if (n < 1) { _bayesFail("BayesLogSumExp mit n < 1"c); }
+  var m: f64 = peekf64(a);
+  var i: int64 := 1;
+  while (i < n) {
+    var v: f64 = peekf64(a + i * 8);
+    if (v > m) { m := v; }
+    i := i + 1;
+  }
+  if (m < -1.0e300) { return m; }
+  var s: f64 = 0.0;
+  i := 0;
+  while (i < n) {
+    var v: f64 = peekf64(a + i * 8);
+    s := s + MxExp(v - m);
+    i := i + 1;
+  }
+  return m + MxLog(s);
+}
+
+// ---------------------------------------------------------------------------
+// Beta-Binomial
+// ---------------------------------------------------------------------------
+
+// Beta(a0, b0)-Prior, k Erfolge aus n Versuchen: Posterior Beta(a0+k, b0+n-k).
+// false bei a0 <= 0, b0 <= 0, n < 0 oder k ausserhalb 0..n.
+pub fn BayesBetaBinomUpdate(a0: f64, b0: f64, successes: int64, trials: int64, outA: int64, outB: int64): bool {
+  if (a0 <= 0.0 || b0 <= 0.0) { return false; }
+  if (trials < 0 || successes < 0 || successes > trials) { return false; }
+  pokef64(outA, a0 + (successes as f64));
+  pokef64(outB, b0 + ((trials - successes) as f64));
+  return true;
+}
+
+// Erwartungswert der Beta-Verteilung: a / (a + b).
+pub fn BayesBetaMean(a: f64, b: f64): f64 {
+  return a / (a + b);
+}
+
+// Modus a-1 / (a+b-2) nur fuer a > 1 und b > 1. Sonst -1.0 (kein innerer Modus).
+pub fn BayesBetaMode(a: f64, b: f64): f64 {
+  if (a <= 1.0 || b <= 1.0) { return -1.0; }
+  return (a - 1.0) / (a + b - 2.0);
+}
+
+// Varianz ab / ((a+b)^2 (a+b+1)).
+pub fn BayesBetaVar(a: f64, b: f64): f64 {
+  var s: f64 = a + b;
+  return a * b / (s * s * (s + 1.0));
+}
+
+// Log-Randverteilung der Beta-Binomial bei k aus n:
+// ln C(n,k) + lnB(a+k, b+n-k) - lnB(a, b), lnB(x,y) = lnG(x)+lnG(y)-lnG(x+y).
+pub fn BayesBetaBinomialLog(a: f64, b: f64, n: int64, k: int64): f64 {
+  var lb1: f64 = ProbLogGamma(a + (k as f64)) + ProbLogGamma(b + ((n - k) as f64))
+                 - ProbLogGamma(a + b + (n as f64));
+  var lb0: f64 = ProbLogGamma(a) + ProbLogGamma(b) - ProbLogGamma(a + b);
+  return ProbLogBinom(n, k) + lb1 - lb0;
+}
+
+// Prognose der Beta-Binomial bei k Erfolgen aus n (Prior Beta(a,b)):
+// P(k) = exp(BayesBetaBinomialLog). -1.0 bei ungueltigen Parametern.
+pub fn BayesBetaBinomPredictive(a: f64, b: f64, n: int64, k: int64): f64 {
+  if (a <= 0.0 || b <= 0.0 || n < 0 || k < 0 || k > n) { return -1.0; }
+  return MxExp(BayesBetaBinomialLog(a, b, n, k));
+}
+
+// Beta-Quantil durch Bisektion auf ProbBetaI (60 Schritte,
+// Genauigkeit 2^-60 auf [0,1]). p in (0,1).
+pub fn BayesBetaQuantile(a: f64, b: f64, p: f64): f64 {
+  var lo: f64 = 0.0;
+  var hi: f64 = 1.0;
+  var it: int64 := 0;
+  while (it < 60) {
+    var mid: f64 = (lo + hi) / 2.0;
+    if (ProbBetaI(a, b, mid) < p) { lo := mid; } else { hi := mid; }
+    it := it + 1;
+  }
+  return (lo + hi) / 2.0;
+}
+
+// Equal-tail-Kredibilitaetsintervall der Beta(a,b) zum Niveau level in (0,1).
+// Schreibt untere und obere Grenze nach outLo und outHi (je ein f64-Feld).
+pub fn BayesBetaCredible(a: f64, b: f64, level: f64, outLo: int64, outHi: int64): bool {
+  if (a <= 0.0 || b <= 0.0) { return false; }
+  if (level <= 0.0 || level >= 1.0) { return false; }
+  var alpha: f64 = (1.0 - level) / 2.0;
+  pokef64(outLo, BayesBetaQuantile(a, b, alpha));
+  pokef64(outHi, BayesBetaQuantile(a, b, 1.0 - alpha));
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Beta-geometrisch: x = Anzahl Versuche bis zum ersten Erfolg (x >= 1),
+// P(x) = (1-p)^(x-1) p. Beta(a,b)-Prior -> Beta(a + n, b + sum(x) - n).
+// ---------------------------------------------------------------------------
+
+// Schreibt (a', b') nach out (2 f64). sumTrials = Summe der x_i.
+pub fn BayesBetaGeomUpdate(a0: f64, b0: f64, sumTrials: int64, n: int64, out: int64): bool {
+  if (a0 <= 0.0 || b0 <= 0.0 || n < 0) { return false; }
+  if (sumTrials < n) { return false; }
+  pokef64(out, a0 + (n as f64));
+  pokef64(out + 8, b0 + ((sumTrials - n) as f64));
+  return true;
+}
+
+// Praediktive P(x) = B(a+1, b+x-1) / B(a,b) im Log-Raum. -1.0 bei x < 1.
+pub fn BayesBetaGeomPredictive(a: f64, b: f64, x: int64): f64 {
+  if (a <= 0.0 || b <= 0.0 || x < 1) { return -1.0; }
+  var xm: f64 = (x - 1) as f64;
+  var lp: f64 = ProbLogGamma(a + 1.0) + ProbLogGamma(b + xm) - ProbLogGamma(a + b + 1.0 + xm)
+              - ProbLogGamma(a) - ProbLogGamma(b) + ProbLogGamma(a + b);
+  return MxExp(lp);
+}
+
+// ---------------------------------------------------------------------------
+// Gamma-Poisson und Gamma-Exponential
+// ---------------------------------------------------------------------------
+
+// Gamma(shape, rate) Prior, n Beobachtungen mit Summe sumObs.
+// Posterior Gamma(shape + sumObs, rate + n). Schreibt nach out (2 f64).
+pub fn BayesGammaPoissonUpdate(shape: f64, rate: f64, sumObs: int64, n: int64, out: int64): bool {
+  if (shape <= 0.0 || rate <= 0.0) { return false; }
+  if (n < 0 || sumObs < 0) { return false; }
+  pokef64(out, shape + (sumObs as f64));
+  pokef64(out + 8, rate + (n as f64));
+  return true;
+}
+
+// Prognose der Poisson-Gamma-Mischung (negative Binomialverteilung) bei k:
+// P(k) = Gamma(k+a)/(k! Gamma(a)) (b/(b+1))^a (1/(b+1))^k.
+pub fn BayesGammaPoissonPredictive(shape: f64, rate: f64, k: int64): f64 {
+  if (shape <= 0.0 || rate <= 0.0 || k < 0) { return -1.0; }
+  var kf: f64 = k as f64;
+  var lp: f64 = ProbLogGamma(kf + shape) - ProbLogGamma(kf + 1.0) - ProbLogGamma(shape)
+              + shape * MxLog(rate / (rate + 1.0)) - kf * MxLog(rate + 1.0);
+  return MxExp(lp);
+}
+
+// Exponential-Daten mit Rate lambda, Gamma(shape, rate)-Prior, n Beobachtungen
+// mit Summe sumx (f64): Posterior Gamma(shape + n, rate + sumx).
+pub fn BayesGammaExpUpdate(shape: f64, rate: f64, sumx: f64, n: int64, out: int64): bool {
+  if (shape <= 0.0 || rate <= 0.0 || n < 0 || sumx < 0.0) { return false; }
+  pokef64(out, shape + (n as f64));
+  pokef64(out + 8, rate + sumx);
+  return true;
+}
+
+// Praediktive Dichte (Lomax) der Exponential-Gamma-Mischung bei x >= 0:
+// shape * rate^shape / (rate + x)^(shape + 1). -1.0 bei ungueltigen Parametern.
+pub fn BayesGammaExpPredictive(shape: f64, rate: f64, x: f64): f64 {
+  if (shape <= 0.0 || rate <= 0.0 || x < 0.0) { return -1.0; }
+  var lp: f64 = MxLog(shape) + shape * MxLog(rate) - (shape + 1.0) * MxLog(rate + x);
+  return MxExp(lp);
+}
+
+// Unteres Hilfsquantil der Gamma-Verteilung mit Rate 1: y mit P(shape, y) = q.
+// Bisektion auf ProbGammaP, Obergrenze per Verdopplung.
+fn _bayesGammaUnitQ(shape: f64, q: f64): f64 {
+  var lo: f64 = 0.0;
+  var hi: f64 = 1.0;
+  while (ProbGammaP(shape, hi) < q && hi < 1000000000000.0) { hi := hi * 2.0; }
+  var it: int64 := 0;
+  while (it < 100) {
+    var mid: f64 = (lo + hi) / 2.0;
+    if (ProbGammaP(shape, mid) < q) { lo := mid; } else { hi := mid; }
+    it := it + 1;
+  }
+  return (lo + hi) / 2.0;
+}
+
+// Equal-tail-Intervall der Gamma(shape, rate)-Verteilung zum Niveau level.
+pub fn BayesGammaCredible(shape: f64, rate: f64, level: f64, outLo: int64, outHi: int64): bool {
+  if (shape <= 0.0 || rate <= 0.0) { return false; }
+  if (level <= 0.0 || level >= 1.0) { return false; }
+  var alpha: f64 = (1.0 - level) / 2.0;
+  pokef64(outLo, _bayesGammaUnitQ(shape, alpha) / rate);
+  pokef64(outHi, _bayesGammaUnitQ(shape, 1.0 - alpha) / rate);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Normal mit bekannter Varianz
+// ---------------------------------------------------------------------------
+
+// Normal mit bekannter Varianz sigma^2 und Normal(mu0, tau0^2)-Prior.
+// Posteriorpraezision 1/tau0^2 + n/sigma^2, Posteriorerwartung
+// (mu0/tau0^2 + n xbar/sigma^2) / Praezision. Schreibt (mean, var) nach out.
+pub fn BayesNormalUpdate(mu0: f64, tau0: f64, sigma: f64, n: int64, xbar: f64, out: int64): bool {
+  if (tau0 <= 0.0 || sigma <= 0.0 || n < 0) { return false; }
+  var nf: f64 = n as f64;
+  var prec: f64 = 1.0 / (tau0 * tau0) + nf / (sigma * sigma);
+  var mean: f64 = (mu0 / (tau0 * tau0) + nf * xbar / (sigma * sigma)) / prec;
+  pokef64(out, mean);
+  pokef64(out + 8, 1.0 / prec);
+  return true;
+}
+
+// Equal-tail-Intervall der Normal(m, v)-Posterior zum Niveau level.
+pub fn BayesNormalCredible(m: f64, v: f64, level: f64, outLo: int64, outHi: int64): bool {
+  if (v <= 0.0 || level <= 0.0 || level >= 1.0) { return false; }
+  var alpha: f64 = (1.0 - level) / 2.0;
+  var s: f64 = SqrtF64(v);
+  pokef64(outLo, ProbNormalQuantile(alpha, m, s));
+  pokef64(outHi, ProbNormalQuantile(1.0 - alpha, m, s));
+  return true;
+}
+
+// Praediktive Dichte der Normal-Normal-Posterior (Mittel m, Varianz v) bei
+// bekannter Beobachtungsvarianz s2: N(x; m, v + s2). -1.0 bei v+s2 <= 0.
+pub fn BayesNormalPredictiveDensity(m: f64, v: f64, s2: f64, x: f64): f64 {
+  var tv: f64 = v + s2;
+  if (tv <= 0.0) { return -1.0; }
+  var d: f64 = x - m;
+  return MxExp(0.0 - d * d / (2.0 * tv)) / SqrtF64(2.0 * 3.14159265358979 * tv);
+}
+
+// ---------------------------------------------------------------------------
+// Normal-Inverse-Gamma (Mittel und Varianz unbekannt)
+// Post (4 f64): mu_n, kappa_n, alpha_n, beta_n.
+// ---------------------------------------------------------------------------
+
+// Aktualisiert Prior (mu0, kappa0, alpha0, beta0) mit den n Werten bei data
+// (n f64). Schreibt die vier Posteriorparameter nach out (4 f64).
+//   kappa_n = kappa0 + n, mu_n = (kappa0 mu0 + n xbar) / kappa_n,
+//   alpha_n = alpha0 + n/2,
+//   beta_n  = beta0 + SS/2 + kappa0 n (xbar - mu0)^2 / (2 kappa_n)
+pub fn BayesNigUpdate(mu0: f64, kappa0: f64, alpha0: f64, beta0: f64, data: int64, n: int64, out: int64): bool {
+  if (kappa0 <= 0.0 || alpha0 <= 0.0 || beta0 <= 0.0 || n < 0) { return false; }
+  var nf: f64 = n as f64;
+  var xbar: f64 = 0.0;
+  var i: int64 := 0;
+  while (i < n) { xbar := xbar + peekf64(data + i * 8); i := i + 1; }
+  if (n > 0) { xbar := xbar / nf; }
+  var ss: f64 = 0.0;
+  i := 0;
+  while (i < n) { var e: f64 = peekf64(data + i * 8) - xbar; ss := ss + e * e; i := i + 1; }
+  var kn: f64 = kappa0 + nf;
+  var mn: f64 = (kappa0 * mu0 + nf * xbar) / kn;
+  var dm: f64 = xbar - mu0;
+  var bn: f64 = beta0 + ss / 2.0 + kappa0 * nf * dm * dm / (2.0 * kn);
+  pokef64(out, mn);
+  pokef64(out + 8, kn);
+  pokef64(out + 16, alpha0 + nf / 2.0);
+  pokef64(out + 24, bn);
+  return true;
+}
+
+// Equal-tail-Intervall des Mittels: Student-t mit 2 alpha_n Freiheitsgraden,
+// Ort mu_n, Skala sqrt(beta_n / (alpha_n kappa_n)).
+pub fn BayesNigCredibleMean(post: int64, level: f64, outLo: int64, outHi: int64): bool {
+  if (level <= 0.0 || level >= 1.0) { return false; }
+  var mu: f64 = peekf64(post);
+  var kn: f64 = peekf64(post + 8);
+  var an: f64 = peekf64(post + 16);
+  var bn: f64 = peekf64(post + 24);
+  if (kn <= 0.0 || an <= 0.0 || bn <= 0.0) { return false; }
+  var alpha: f64 = (1.0 - level) / 2.0;
+  var sc: f64 = SqrtF64(bn / (an * kn));
+  pokef64(outLo, mu + sc * ProbStudentTQuantile(alpha, 2.0 * an));
+  pokef64(outHi, mu + sc * ProbStudentTQuantile(1.0 - alpha, 2.0 * an));
+  return true;
+}
+
+// Equal-tail-Intervall der Varianz: sigma^2 ~ InvGamma(alpha_n, beta_n).
+// Untere Grenze = beta_n / Q(1-alpha), obere = beta_n / Q(alpha), Q das
+// Gamma-Hilfsquantil mit Rate 1.
+pub fn BayesNigCredibleVar(post: int64, level: f64, outLo: int64, outHi: int64): bool {
+  if (level <= 0.0 || level >= 1.0) { return false; }
+  var an: f64 = peekf64(post + 16);
+  var bn: f64 = peekf64(post + 24);
+  if (an <= 0.0 || bn <= 0.0) { return false; }
+  var alpha: f64 = (1.0 - level) / 2.0;
+  pokef64(outLo, bn / _bayesGammaUnitQ(an, 1.0 - alpha));
+  pokef64(outHi, bn / _bayesGammaUnitQ(an, alpha));
+  return true;
+}
+
+// Praediktive Dichte der Student-t-Prognose bei x. -1.0 bei ungueltigen Parametern.
+pub fn BayesNigPredictiveDensity(post: int64, x: f64): f64 {
+  var mu: f64 = peekf64(post);
+  var kn: f64 = peekf64(post + 8);
+  var an: f64 = peekf64(post + 16);
+  var bn: f64 = peekf64(post + 24);
+  if (kn <= 0.0 || an <= 0.0 || bn <= 0.0) { return -1.0; }
+  var sc: f64 = SqrtF64(bn * (kn + 1.0) / (an * kn));
+  return ProbStudentTPdf((x - mu) / sc, 2.0 * an) / sc;
+}
+
+// ---------------------------------------------------------------------------
+// Dirichlet-Multinomial
+// ---------------------------------------------------------------------------
+
+// Prior alpha (k f64), Zaehlungen counts (k int64): Posterior alpha + counts.
+pub fn BayesDirichletUpdate(alpha: int64, counts: int64, k: int64, outAlpha: int64): bool {
+  if (k < 1) { return false; }
+  var i: int64 := 0;
+  while (i < k) {
+    if (peekf64(alpha + i * 8) <= 0.0 || peek64(counts + i * 8) < 0) { return false; }
+    pokef64(outAlpha + i * 8, peekf64(alpha + i * 8) + (peek64(counts + i * 8) as f64));
+    i := i + 1;
+  }
+  return true;
+}
+
+// Erwartungsanteil der Kategorie i: alpha_i / Summe. Zugleich die Praediktive
+// fuer eine einzelne neue Ziehung. -1.0 bei ungueltigem k oder i.
+pub fn BayesDirichletMean(alpha: int64, k: int64, i: int64): f64 {
+  if (k < 1 || i < 0 || i >= k) { return -1.0; }
+  var s: f64 = 0.0;
+  var j: int64 := 0;
+  while (j < k) { s := s + peekf64(alpha + j * 8); j := j + 1; }
+  return peekf64(alpha + i * 8) / s;
+}
+
+// Randverteilung der Kategorie i ist Beta(alpha_i, Summe - alpha_i).
+pub fn BayesDirichletMarginalCredible(alpha: int64, k: int64, i: int64, level: f64, outLo: int64, outHi: int64): bool {
+  if (k < 1 || i < 0 || i >= k) { return false; }
+  var s: f64 = 0.0;
+  var j: int64 := 0;
+  while (j < k) { s := s + peekf64(alpha + j * 8); j := j + 1; }
+  var ai: f64 = peekf64(alpha + i * 8);
+  return BayesBetaCredible(ai, s - ai, level, outLo, outHi);
+}
+
+// ---------------------------------------------------------------------------
+// Diskrete Hypothesen, Folgen, MAP, Bayes-Faktor
+// ---------------------------------------------------------------------------
+
+// Ein Schritt Bayes ueber k Hypothesen: post_i = prior_i * lik_i / Summe.
+// Alle Hypothesen durch die Beobachtung ausgeschlossen (Summe null) bricht laut ab.
+pub fn BayesUpdate(prior: int64, lik: int64, k: int64, outPost: int64): bool {
+  if (k < 1) { return false; }
+  var i: int64 := 0;
+  var zp: f64 = 0.0;
+  while (i < k) {
+    if (peekf64(prior + i * 8) < 0.0 || peekf64(lik + i * 8) < 0.0) { return false; }
+    zp := zp + peekf64(prior + i * 8);
+    i := i + 1;
+  }
+  if (zp <= 0.0) { return false; }
+  var tot: f64 = 0.0;
+  i := 0;
+  while (i < k) {
+    pokef64(outPost + i * 8, peekf64(prior + i * 8) * peekf64(lik + i * 8));
+    tot := tot + peekf64(outPost + i * 8);
+    i := i + 1;
+  }
+  if (tot <= 0.0) { _bayesFail("BayesUpdate: alle Hypothesen durch die Beobachtung ausgeschlossen"c); }
+  i := 0;
+  while (i < k) { pokef64(outPost + i * 8, peekf64(outPost + i * 8) / tot); i := i + 1; }
+  return true;
+}
+
+// Logarithmische Form: logPost_i = logPrior_i + logLik_i - log Summe exp(...).
+// Der Normalfall bei vielen Beobachtungen: das Produkt der Likelihoods fiele
+// sonst unter die kleinste darstellbare Zahl und waere still null (vgl.
+// Viterbi in std.hmm, dieselbe Begruendung).
+pub fn BayesUpdateLog(logPrior: int64, logLik: int64, k: int64, outLog: int64): bool {
+  if (k < 1) { return false; }
+  var tmp: int64 = alloc(k * 8);
+  if (tmp == 0) { _bayesFail("alloc fuer Posterior fehlgeschlagen"c); }
+  var i: int64 := 0;
+  while (i < k) {
+    pokef64(tmp + i * 8, peekf64(logPrior + i * 8) + peekf64(logLik + i * 8));
+    i := i + 1;
+  }
+  var lse: f64 = BayesLogSumExp(tmp, k);
+  if (lse < -1.0e300) { free(tmp, k * 8); _bayesFail("BayesUpdateLog: alle Hypothesen ausgeschlossen"c); }
+  i := 0;
+  while (i < k) { pokef64(outLog + i * 8, peekf64(tmp + i * 8) - lse); i := i + 1; }
+  free(tmp, k * 8);
+  return true;
+}
+
+// Folge von n Beobachtungen (obs: Feld aus n int64). lik(hyp, obs, ctx) liefert
+// den Log-Likelihood-Beitrag. Nach jeder Beobachtung normiert; Ergebnis im Log.
+pub fn BayesUpdateSeq(logPrior: int64, lik: fn(int64, int64, int64): f64, obs: int64, n: int64,
+                      k: int64, outLog: int64, ctx: int64): bool {
+  if (k < 1 || n < 0) { return false; }
+  var i: int64 := 0;
+  while (i < k) { pokef64(outLog + i * 8, peekf64(logPrior + i * 8)); i := i + 1; }
+  var j: int64 := 0;
+  var ll: int64 = alloc(k * 8);
+  if (ll == 0) { _bayesFail("alloc fuer Folge fehlgeschlagen"c); }
+  while (j < n) {
+    i := 0;
+    while (i < k) {
+      pokef64(ll + i * 8, peekf64(outLog + i * 8) + lik(i, peek64(obs + j * 8), ctx));
+      i := i + 1;
+    }
+    var lse: f64 = BayesLogSumExp(ll, k);
+    if (lse < -1.0e300) { free(ll, k * 8); _bayesFail("BayesUpdateSeq: alle Hypothesen ausgeschlossen"c); }
+    i := 0;
+    while (i < k) { pokef64(outLog + i * 8, peekf64(ll + i * 8) - lse); i := i + 1; }
+    j := j + 1;
+  }
+  free(ll, k * 8);
+  return true;
+}
+
+// Index der groessten Wahrscheinlichkeit (bei Gleichstand der kleinste). -1 bei k < 1.
+pub fn BayesMap(post: int64, k: int64): int64 {
+  if (k < 1) { return -1; }
+  var best: int64 := 0;
+  var i: int64 := 1;
+  while (i < k) {
+    if (peekf64(post + i * 8) > peekf64(post + best * 8)) { best := i; }
+    i := i + 1;
+  }
+  return best;
+}
+
+// Erwartungswert sum post_i * vals_i.
+pub fn BayesPosteriorMean(post: int64, vals: int64, k: int64): f64 {
+  if (k < 1) { _bayesFail("BayesPosteriorMean: k < 1"c); }
+  var s: f64 = 0.0;
+  var i: int64 := 0;
+  while (i < k) { s := s + peekf64(post + i * 8) * peekf64(vals + i * 8); i := i + 1; }
+  return s;
+}
+
+// Bayes-Faktor aus zwei Randwahrscheinlichkeiten (Modell 1 gegen Modell 2).
+// -1.0 bei m2 <= 0 oder m1 < 0.
+pub fn BayesFactor(m1: f64, m2: f64): f64 {
+  if (m2 <= 0.0 || m1 < 0.0) { return -1.0; }
+  return m1 / m2;
+}
+
+// Stufe nach Jeffreys: 0 gegen Modell 1 (bf < 1), 1 schwach (1..3), 2 maessig
+// (3..10), 3 stark (10..30), 4 sehr stark (30..100), 5 entscheidend (>100).
+// -1 bei ungueltigem bf (negativ).
+pub fn BayesFactorInterpret(bf: f64): int64 {
+  if (bf < 0.0) { return -1; }
+  if (bf < 1.0) { return 0; }
+  if (bf < 3.0) { return 1; }
+  if (bf < 10.0) { return 2; }
+  if (bf < 30.0) { return 3; }
+  if (bf < 100.0) { return 4; }
+  return 5;
+}
+
+pub fn BayesFactorLabel(code: int64): pchar {
+  if (code == 0) { return "gegen Modell 1"c; }
+  if (code == 1) { return "schwach"c; }
+  if (code == 2) { return "maessig"c; }
+  if (code == 3) { return "stark"c; }
+  if (code == 4) { return "sehr stark"c; }
+  if (code == 5) { return "entscheidend"c; }
+  return "ungueltig"c;
+}
+
+// Wettquote aus Wahrscheinlichkeit p in (0,1): p / (1 - p). -1.0 sonst.
+pub fn BayesOddsFromProb(p: f64): f64 {
+  if (p <= 0.0 || p >= 1.0) { return -1.0; }
+  return p / (1.0 - p);
+}
+
+// Wahrscheinlichkeit aus Wettquote o >= 0: o / (1 + o). -1.0 sonst.
+pub fn BayesProbFromOdds(o: f64): f64 {
+  if (o < 0.0) { return -1.0; }
+  return o / (1.0 + o);
+}
+
+// ---------------------------------------------------------------------------
+// Priors aus Quantilangaben
+// ---------------------------------------------------------------------------
+
+// Bestimmt die Prior-Parameter, deren equal-tail-Intervall zum Niveau level
+// genau [lo, hi] ist: Quantil (1-level)/2 gleich lo, Quantil (1+level)/2 gleich hi.
+// family: 0 Beta(a,b), 1 Gamma(shape, rate), 2 Normal(mu, sigma).
+// Schreibt die beiden Parameter nach outP1, outP2. false bei lo >= hi, Niveau
+// ausserhalb (0,1), Traegerverletzung (Beta: lo > 0, hi < 1; Gamma: lo > 0)
+// oder wenn kein Parameter in den Suchgrenzen die Angaben erfuellt.
+// Zweidimensional ohne NumBrent: NumBrent nimmt keinen Kontextzeiger, die Suche
+// ist daher eine geschachtelte Bisektion (innen b zu hi, aussen a zu lo).
+pub fn BayesPriorFromQuantiles(lo: f64, hi: f64, level: f64, family: int64, outP1: int64, outP2: int64): bool {
+  if (!(lo < hi) || level <= 0.0 || level >= 1.0) { return false; }
+  var al: f64 = (1.0 - level) / 2.0;
+  if (family == 2) {
+    var z: f64 = ProbNormalQuantile(1.0 - al, 0.0, 1.0);
+    pokef64(outP1, (lo + hi) / 2.0);
+    pokef64(outP2, (hi - lo) / (2.0 * z));
+    return true;
+  }
+  if (family == 1) {
+    if (lo <= 0.0) { return false; }
+    // Gamma(a, r): lo = y_lo(a)/r, hi = y_hi(a)/r. Verhaeltnis y_lo/y_hi steigt in a
+    // monoton von 0 nach 1, also genau eine Nullstelle von y_lo*hi/y_hi - lo.
+    var ta: f64 = lo / hi;
+    if (ta >= 1.0) { return false; }
+    var la: f64 = 0.0 - 9.0;
+    var ha: f64 = 14.0;
+    var it: int64 := 0;
+    while (it < 80) {
+      var ma: f64 = (la + ha) / 2.0;
+      var sh: f64 = MxExp(ma);
+      var yl: f64 = _bayesGammaUnitQ(sh, al);
+      var yh: f64 = _bayesGammaUnitQ(sh, 1.0 - al);
+      if (yl / yh < ta) { la := ma; } else { ha := ma; }
+      it := it + 1;
+    }
+    var shape: f64 = MxExp((la + ha) / 2.0);
+    pokef64(outP1, shape);
+    pokef64(outP2, _bayesGammaUnitQ(shape, 1.0 - al) / hi);
+    return true;
+  }
+  if (family == 0) {
+    if (lo <= 0.0 || hi >= 1.0) { return false; }
+    // Innen: b mit Q(a,b; 1-al) = hi (Q fallend in b). Aussen: a mit Q(a,b(a); al) = lo.
+    var la2: f64 = 0.0 - 9.0;
+    var ha2: f64 = 14.0;
+    var ok: bool = true;
+    var it2: int64 := 0;
+    while (it2 < 60) {
+      var ma2: f64 = (la2 + ha2) / 2.0;
+      var a: f64 = MxExp(ma2);
+      var bb: f64 = _bayesBetaBForUpper(a, hi, 1.0 - al);
+      if (bb < 0.0) { ok := false; break; }
+      if (BayesBetaQuantile(a, bb, al) < lo) { la2 := ma2; } else { ha2 := ma2; }
+      it2 := it2 + 1;
+    }
+    if (!ok) { return false; }
+    var a2: f64 = MxExp((la2 + ha2) / 2.0);
+    var b2: f64 = _bayesBetaBForUpper(a2, hi, 1.0 - al);
+    if (b2 < 0.0) { return false; }
+    pokef64(outP1, a2);
+    pokef64(outP2, b2);
+    return true;
+  }
+  return false;
+}
+
+// b in [e^-9, e^14] mit Q(a, b; p) = target (Q fallend in b). -1.0 wenn das
+// Ziel im Suchbereich nicht liegt.
+fn _bayesBetaBForUpper(a: f64, target: f64, p: f64): f64 {
+  var lb: f64 = 0.0 - 9.0;
+  var hb: f64 = 14.0;
+  if (BayesBetaQuantile(a, MxExp(lb), p) < target) { return -1.0; }
+  if (BayesBetaQuantile(a, MxExp(hb), p) > target) { return -1.0; }
+  var it: int64 := 0;
+  while (it < 60) {
+    var mb: f64 = (lb + hb) / 2.0;
+    if (BayesBetaQuantile(a, MxExp(mb), p) > target) { lb := mb; } else { hb := mb; }
+    it := it + 1;
+  }
+  return MxExp((lb + hb) / 2.0);
+}
+
+// ---------------------------------------------------------------------------
+// Gitter-Posterior (eindimensional, beliebiger Prior und Likelihood)
+//
+// Gitter aus n Punkten gleichmaessig auf [lo, hi] (Endpunkte enthalten),
+// Trapezgewichte w_i. Handle: n, lo, hi, xs, logPrior, logPost, dens, normiert,
+// h (Schrittweite), Groesse 72 Bytes. Die Normierung Summe w_i dens_i = 1
+// laeuft ueber Log-Summe-Exp.
+// Die Likelihood-Funktion bekommt die Adresse des Gitterpunkts (f64), die
+// Beobachtung (int64) und den Kontext.
+// ---------------------------------------------------------------------------
+
+fn _bgN(): int64 { return 0; }
+fn _bgLo(): int64 { return 8; }
+fn _bgHi(): int64 { return 16; }
+fn _bgXs(): int64 { return 24; }
+fn _bgLp(): int64 { return 32; }
+fn _bgLog(): int64 { return 40; }
+fn _bgDens(): int64 { return 48; }
+fn _bgNorm(): int64 { return 56; }
+fn _bgH(): int64 { return 64; }
+fn _bgSize(): int64 { return 72; }
+
+// Gitter fuer [lo, hi] mit n Punkten. 0 bei n < 2 oder lo >= hi.
+// Log-Prior zunaechst 0 (flach), Posterior nicht normiert.
+pub fn BayesGridNew(lo: f64, hi: f64, n: int64): int64 {
+  if (n < 2 || !(lo < hi)) { return 0; }
+  var g: int64 = alloc(_bgSize());
+  var xs: int64 = alloc(n * 8);
+  var lp: int64 = alloc(n * 8);
+  var lg: int64 = alloc(n * 8);
+  var dn: int64 = alloc(n * 8);
+  if (g == 0 || xs == 0 || lp == 0 || lg == 0 || dn == 0) { _bayesFail("alloc fuer Gitter fehlgeschlagen"c); }
+  var h: f64 = (hi - lo) / ((n - 1) as f64);
+  var i: int64 := 0;
+  while (i < n) {
+    pokef64(xs + i * 8, lo + h * (i as f64));
+    pokef64(lp + i * 8, 0.0);
+    pokef64(lg + i * 8, 0.0);
+    pokef64(dn + i * 8, 0.0);
+    i := i + 1;
+  }
+  poke64(g + _bgN(), n);
+  pokef64(g + _bgLo(), lo);
+  pokef64(g + _bgHi(), hi);
+  poke64(g + _bgXs(), xs);
+  poke64(g + _bgLp(), lp);
+  poke64(g + _bgLog(), lg);
+  poke64(g + _bgDens(), dn);
+  poke64(g + _bgNorm(), 0);
+  pokef64(g + _bgH(), h);
+  return g;
+}
+
+pub fn BayesGridFree(g: int64): void {
+  var n: int64 = peek64(g + _bgN());
+  free(peek64(g + _bgXs()), n * 8);
+  free(peek64(g + _bgLp()), n * 8);
+  free(peek64(g + _bgLog()), n * 8);
+  free(peek64(g + _bgDens()), n * 8);
+  free(g, _bgSize());
+}
+
+// Trapezgewicht des Punkts i.
+fn _bgW(g: int64, i: int64): f64 {
+  var n: int64 = peek64(g + _bgN());
+  var h: f64 = peekf64(g + _bgH());
+  if (i == 0 || i == n - 1) { return h / 2.0; }
+  return h;
+}
+
+// Log-Prior je Gitterpunkt: lp(x, ctx) mit x = Adresse des Gitterpunkts.
+// Ueberschreibt den bisherigen Prior; die Posterior wird ungueltig.
+pub fn BayesGridSetPrior(g: int64, lp: fn(int64, int64): f64, ctx: int64): void {
+  var n: int64 = peek64(g + _bgN());
+  var i: int64 := 0;
+  while (i < n) {
+    pokef64(peek64(g + _bgLp()) + i * 8, lp(peek64(g + _bgXs()) + i * 8, ctx));
+    i := i + 1;
+  }
+  poke64(g + _bgNorm(), 0);
+}
+
+// Log-Posterior = Log-Prior + Summe der Log-Likelihoods ueber die nObs
+// Beobachtungen obs[j] (int64). ll(x, obs, ctx) je Gitterpunkt und Beobachtung.
+pub fn BayesGridUpdate(g: int64, ll: fn(int64, int64, int64): f64, obs: int64, nObs: int64, ctx: int64): void {
+  var n: int64 = peek64(g + _bgN());
+  var i: int64 := 0;
+  while (i < n) {
+    var x: int64 = peek64(g + _bgXs()) + i * 8;
+    var v: f64 = peekf64(peek64(g + _bgLp()) + i * 8);
+    var j: int64 := 0;
+    while (j < nObs) {
+      v := v + ll(x, peek64(obs + j * 8), ctx);
+      j := j + 1;
+    }
+    pokef64(peek64(g + _bgLog()) + i * 8, v);
+    i := i + 1;
+  }
+  poke64(g + _bgNorm(), 0);
+}
+
+// Normiert die Posterior: dens_i = exp(logPost_i) / Z mit Z = sum w_i exp(logPost_i).
+// false, wenn alle Punkte -inf sind (keine Dichte moeglich).
+pub fn BayesGridNormalize(g: int64): bool {
+  var n: int64 = peek64(g + _bgN());
+  var lg: int64 = peek64(g + _bgLog());
+  var m: f64 = peekf64(lg);
+  var i: int64 := 1;
+  while (i < n) { if (peekf64(lg + i * 8) > m) { m := peekf64(lg + i * 8); } i := i + 1; }
+  if (m < -1.0e300) { return false; }
+  var s: f64 = 0.0;
+  i := 0;
+  while (i < n) { s := s + _bgW(g, i) * MxExp(peekf64(lg + i * 8) - m); i := i + 1; }
+  var z: f64 = m + MxLog(s);
+  i := 0;
+  while (i < n) {
+    pokef64(peek64(g + _bgDens()) + i * 8, MxExp(peekf64(lg + i * 8) - z));
+    i := i + 1;
+  }
+  poke64(g + _bgNorm(), 1);
+  return true;
+}
+
+// Auswertungen verlangen eine normierte Posterior; sonst laut abbrechen.
+fn _bgRequireNorm(g: int64, what: pchar): void {
+  if (peek64(g + _bgNorm()) != 1) { _bayesFail(what); }
+}
+
+// Posterior-Erwartungswert von x.
+pub fn BayesGridMean(g: int64): f64 {
+  _bgRequireNorm(g, "BayesGridMean ohne Normierung (BayesGridNormalize)"c);
+  var n: int64 = peek64(g + _bgN());
+  var s: f64 = 0.0;
+  var i: int64 := 0;
+  while (i < n) {
+    s := s + _bgW(g, i) * peekf64(peek64(g + _bgDens()) + i * 8) * peekf64(peek64(g + _bgXs()) + i * 8);
+    i := i + 1;
+  }
+  return s;
+}
+
+// Masse der Menge {dens >= c}.
+fn _bgMassAbove(g: int64, c: f64): f64 {
+  var n: int64 = peek64(g + _bgN());
+  var s: f64 = 0.0;
+  var i: int64 := 0;
+  while (i < n) {
+    var d: f64 = peekf64(peek64(g + _bgDens()) + i * 8);
+    if (d >= c) { s := s + _bgW(g, i) * d; }
+    i := i + 1;
+  }
+  return s;
+}
+
+// Hoechste-Dichte-Intervall zum Niveau level in (0,1): Schwelle c so, dass die
+// Masse von {dens >= c} gerade level erreicht (Bisektion auf c, 100 Schritte).
+// Geliefert werden die aeussersten Gitterpunkte dieser Menge. Bei unimodaler
+// Posterior ist das das kuerzeste Intervall zum Niveau; bei mehrgipfeliger
+// Posterior umfasst es auch die Luecken dazwischen. false bei level ausserhalb (0,1).
+pub fn BayesGridCredible(g: int64, level: f64, outLo: int64, outHi: int64): bool {
+  _bgRequireNorm(g, "BayesGridCredible ohne Normierung (BayesGridNormalize)"c);
+  if (level <= 0.0 || level >= 1.0) { return false; }
+  var n: int64 = peek64(g + _bgN());
+  var dmax: f64 = 0.0;
+  var i: int64 := 0;
+  while (i < n) { if (peekf64(peek64(g + _bgDens()) + i * 8) > dmax) { dmax := peekf64(peek64(g + _bgDens()) + i * 8); } i := i + 1; }
+  var clo: f64 = 0.0;
+  var chi: f64 = dmax;
+  var it: int64 := 0;
+  while (it < 100) {
+    var mid: f64 = (clo + chi) / 2.0;
+    if (_bgMassAbove(g, mid) >= level) { clo := mid; } else { chi := mid; }
+    it := it + 1;
+  }
+  var first: int64 = -1;
+  var last: int64 = -1;
+  i := 0;
+  while (i < n) {
+    if (peekf64(peek64(g + _bgDens()) + i * 8) >= clo) {
+      if (first < 0) { first := i; }
+      last := i;
+    }
+    i := i + 1;
+  }
+  pokef64(outLo, peekf64(peek64(g + _bgXs()) + first * 8));
+  pokef64(outHi, peekf64(peek64(g + _bgXs()) + last * 8));
+  return true;
+}
+
+// Punkt mit der groessten Posteriordichte.
+pub fn BayesGridMap(g: int64): f64 {
+  var n: int64 = peek64(g + _bgN());
+  var lg: int64 = peek64(g + _bgLog());
+  var best: int64 = 0;
+  var i: int64 := 1;
+  while (i < n) {
+    if (peekf64(lg + i * 8) > peekf64(lg + best * 8)) { best := i; }
+    i := i + 1;
+  }
+  return peekf64(peek64(g + _bgXs()) + best * 8);
+}
+
+// Praediktive Wahrscheinlichkeit (diskret) oder Dichte einer neuen Beobachtung
+// y: sum_i w_i dens_i exp(lik(x_i, y, ctx)). lik liefert den Log-Beitrag.
+pub fn BayesGridPredictive(g: int64, lik: fn(int64, int64, int64): f64, y: int64, ctx: int64): f64 {
+  _bgRequireNorm(g, "BayesGridPredictive ohne Normierung (BayesGridNormalize)"c);
+  var n: int64 = peek64(g + _bgN());
+  var s: f64 = 0.0;
+  var i: int64 := 0;
+  while (i < n) {
+    var x: int64 = peek64(g + _bgXs()) + i * 8;
+    s := s + _bgW(g, i) * peekf64(peek64(g + _bgDens()) + i * 8) * MxExp(lik(x, y, ctx));
+    i := i + 1;
+  }
+  return s;
+}
+
+// Alte Form aus der ersten Lieferung: normierte Dichte aus Log-Prior und
+// Log-Likelihood je Punkt (n f64 je Feld). false bei n < 2 oder wenn alle
+// Punkte -inf sind.
+pub fn BayesGridPosterior(lp: int64, ll: int64, n: int64, out: int64): bool {
+  if (n < 2) { return false; }
+  var tmp: int64 = alloc(n * 8);
+  if (tmp == 0) { _bayesFail("alloc fuer Gitter fehlgeschlagen"c); }
+  var i: int64 := 0;
+  while (i < n) {
+    pokef64(tmp + i * 8, peekf64(lp + i * 8) + peekf64(ll + i * 8));
+    i := i + 1;
+  }
+  var lz: f64 = BayesLogSumExp(tmp, n);
+  free(tmp, n * 8);
+  if (lz < -1.0e300) { return false; }
+  i := 0;
+  while (i < n) {
+    pokef64(out + i * 8, MxExp(peekf64(lp + i * 8) + peekf64(ll + i * 8) - lz));
+    i := i + 1;
+  }
+  return true;
+}

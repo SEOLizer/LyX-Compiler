@@ -1,0 +1,1212 @@
+// std.opt.nonlinear: gradientenbasierte und ableitungsfreie Minimierung beliebiger
+// Zielfunktionen. Lyx hat keine Closures; jede Funktion bekommt einen Kontextzeiger.
+//
+// Konventionen (alle Verfahren):
+//   out muss die Dimension d haben (OptResultNew(d)); sonst OPT_INVALID_INPUT ohne Rechnung.
+//   f(x, d, ctx) -> f64           Zielfunktion, x ist ein Feld aus d f64-Werten
+//   g(x, grad, d, ctx)            Gradient in das Feld grad schreiben
+//   h(x, H, d, ctx)               Hesse-Matrix (d*d, zeilenweise) schreiben
+//   res(x, r, ctx)                Residuen (m Werte) fuer kleinste Quadrate
+// Ergebnis in out (std.opt.result). Erreicht ein Verfahren die Iterationsgrenze,
+// ist der Status OPT_SUBOPTIMAL_MAXITER; der Vektor ist dann kein Minimum.
+//
+// Verwandt, nicht gleich: OptBrentMin/NumBrent (Minimum bzw. Nullstelle) und
+// SpSolveCg aus std.sparsemat (loest Gleichungen, minimiert keine Funktion).
+
+unit std.opt.nonlinear;
+
+import std.math;
+import std.alloc;
+import std.linalg;
+import std.numeric;
+import std.opt.result;
+import std.autodiff;
+
+// ── Hilfsfunktionen ───────────────────────────────────────────────────────────
+
+fn _optNorm(v: int64, d: int64): f64 {
+  var s: f64 := 0.0;
+  var j: int64 := 0;
+  while (j < d) { s := s + peekf64(v + j * 8) * peekf64(v + j * 8); j := j + 1; }
+  return SqrtF64(s);
+}
+
+fn _optDot(u: int64, v: int64, d: int64): f64 {
+  var s: f64 := 0.0;
+  var j: int64 := 0;
+  while (j < d) { s := s + peekf64(u + j * 8) * peekf64(v + j * 8); j := j + 1; }
+  return s;
+}
+
+fn _optCopy(dst: int64, src: int64, d: int64): void {
+  var j: int64 := 0;
+  while (j < d) { pokef64(dst + j * 8, peekf64(src + j * 8)); j := j + 1; }
+}
+
+// Endlich und im vernuenftigen Bereich? (NaN und Ueberlauf melden Abbruch)
+fn _optFinite(v: f64): bool {
+  if (v != v) { return false; }
+  if (v > 1.0e300) { return false; }
+  if (v < 0.0 - 1.0e300) { return false; }
+  return true;
+}
+
+// Armijo-Rueckwaertssuche entlang der Richtung p. Gibt die Schrittweite oder 0.0,
+// wenn nach 60 Halbierungen keine hinreichende Abnahme gefunden wird.
+// xnew bekommt x + a p, sobald eine Schrittweite gilt.
+pub fn OptLineSearchArmijo(f: fn(int64, int64, int64): f64, x: int64, p: int64, d: int64, fx: f64,
+              slope: f64, a0: f64, ctx: int64, xnew: int64): f64 {
+  var a: f64 := a0;
+  var k: int64 := 0;
+  while (k < 60) {
+    var j: int64 := 0;
+    while (j < d) { pokef64(xnew + j * 8, peekf64(x + j * 8) + a * peekf64(p + j * 8)); j := j + 1; }
+    var fv: f64 := f(xnew, d, ctx);
+    if (_optFinite(fv) && fv <= fx + 0.0001 * a * slope) { return a; }
+    a := a * 0.5;
+    k := k + 1;
+  }
+  return 0.0;
+}
+
+// ── Gradientenabstieg ─────────────────────────────────────────────────────────
+
+// Fester Schritt lr. Divergiert das Verfahren (Schritt zu gross), meldet es
+// OPT_NUMERICAL_FAILURE statt eines Scheinminimums.
+pub fn OptGradientDescent(f: fn(int64, int64, int64): f64,
+                          g: fn(int64, int64, int64, int64): void, x0: int64, d: int64,
+                          lr: f64, tol: f64, maxIter: int64, ctx: int64, out: int64): void {
+  if (peek64(out + 24) != d) { OptResultSet(out, OptStatusInvalidInput(), 0.0, 0, 0.0); return; }
+  var x: int64 := alloc(d * 8);
+  var gr: int64 := alloc(d * 8);
+  if (x == 0) { OptResultSet(out, OptStatusNumericalFailure(), 0.0, 0, 0.0); return; }
+  if (gr == 0) { OptResultSet(out, OptStatusNumericalFailure(), 0.0, 0, 0.0); return; }
+  _optCopy(x, x0, d);
+  var it: int64 := 0;
+  var status: int64 := OptStatusSuboptimalMaxiter();
+  var gn: f64 := 0.0;
+  while (it < maxIter) {
+    g(x, gr, d, ctx);
+    gn := _optNorm(gr, d);
+    if (_optFinite(gn) == false) { status := OptStatusNumericalFailure(); break; }
+    if (gn <= tol) { status := OptStatusOptimal(); break; }
+    var j: int64 := 0;
+    while (j < d) { pokef64(x + j * 8, peekf64(x + j * 8) - lr * peekf64(gr + j * 8)); j := j + 1; }
+    it := it + 1;
+  }
+  var fv: f64 := f(x, d, ctx);
+  if (_optFinite(fv) == false && status == OptStatusOptimal()) { status := OptStatusNumericalFailure(); }
+  _optCopy(peek64(out + 16), x, d);
+  OptResultSet(out, status, fv, it, gn);
+  free(x, d * 8); free(gr, d * 8);
+}
+
+// Gradientenabstieg mit Armijo-Liniensuche: Schrittweite je Schritt neu gewaehlt.
+pub fn OptGradientDescentLs(f: fn(int64, int64, int64): f64,
+                            g: fn(int64, int64, int64, int64): void, x0: int64, d: int64,
+                            tol: f64, maxIter: int64, ctx: int64, out: int64): void {
+  if (peek64(out + 24) != d) { OptResultSet(out, OptStatusInvalidInput(), 0.0, 0, 0.0); return; }
+  var x: int64 := alloc(d * 8);
+  var gr: int64 := alloc(d * 8);
+  var p: int64 := alloc(d * 8);
+  var xn: int64 := alloc(d * 8);
+  if (x == 0 || gr == 0 || p == 0 || xn == 0) { OptResultSet(out, OptStatusNumericalFailure(), 0.0, 0, 0.0); return; }
+  _optCopy(x, x0, d);
+  var it: int64 := 0;
+  var status: int64 := OptStatusSuboptimalMaxiter();
+  var gn: f64 := 0.0;
+  var fx: f64 := f(x, d, ctx);
+  while (it < maxIter) {
+    g(x, gr, d, ctx);
+    gn := _optNorm(gr, d);
+    if (gn <= tol) { status := OptStatusOptimal(); break; }
+    var j: int64 := 0;
+    while (j < d) { pokef64(p + j * 8, 0.0 - peekf64(gr + j * 8)); j := j + 1; }
+    var a: f64 := OptLineSearchArmijo(f, x, p, d, fx, 0.0 - gn * gn, 1.0, ctx, xn);
+    if (a == 0.0) { status := OptStatusNumericalFailure(); break; }
+    _optCopy(x, xn, d);
+    fx := f(x, d, ctx);
+    it := it + 1;
+  }
+  _optCopy(peek64(out + 16), x, d);
+  OptResultSet(out, status, fx, it, gn);
+  free(x, d * 8); free(gr, d * 8); free(p, d * 8); free(xn, d * 8);
+}
+
+// ── Quasi-Newton: BFGS (dicht) und L-BFGS (begrenzter Speicher) ──────────────
+
+// BFGS mit dichter inverser Hesse-Naeherung H, Armijo-Suche.
+pub fn OptBfgs(f: fn(int64, int64, int64): f64, g: fn(int64, int64, int64, int64): void,
+               x0: int64, d: int64, tol: f64, maxIter: int64, ctx: int64, out: int64): void {
+  if (peek64(out + 24) != d) { OptResultSet(out, OptStatusInvalidInput(), 0.0, 0, 0.0); return; }
+  var x: int64 := alloc(d * 8);
+  var gr: int64 := alloc(d * 8);
+  var gn2: int64 := alloc(d * 8);
+  var p: int64 := alloc(d * 8);
+  var xn: int64 := alloc(d * 8);
+  var s: int64 := alloc(d * 8);
+  var y: int64 := alloc(d * 8);
+  var hy: int64 := alloc(d * 8);
+  var hm: int64 := alloc(d * d * 8);
+  if (x == 0 || gr == 0 || gn2 == 0 || p == 0 || xn == 0 || s == 0 || y == 0 || hy == 0 || hm == 0) {
+    OptResultSet(out, OptStatusNumericalFailure(), 0.0, 0, 0.0); return;
+  }
+  _optCopy(x, x0, d);
+  var i: int64 := 0;
+  while (i < d * d) { pokef64(hm + i * 8, 0.0); i := i + 1; }
+  i := 0;
+  while (i < d) { pokef64(hm + (i * d + i) * 8, 1.0); i := i + 1; }
+  g(x, gr, d, ctx);
+  var fx: f64 := f(x, d, ctx);
+  var it: int64 := 0;
+  var status: int64 := OptStatusSuboptimalMaxiter();
+  var gn: f64 := _optNorm(gr, d);
+  while (it < maxIter) {
+    if (gn <= tol) { status := OptStatusOptimal(); break; }
+    // p = -H g
+    var r: int64 := 0;
+    while (r < d) {
+      var acc: f64 := 0.0;
+      var c: int64 := 0;
+      while (c < d) { acc := acc + peekf64(hm + (r * d + c) * 8) * peekf64(gr + c * 8); c := c + 1; }
+      pokef64(p + r * 8, 0.0 - acc);
+      r := r + 1;
+    }
+    var slope: f64 := _optDot(gr, p, d);
+    if (slope >= 0.0) {
+      // Keine Abstiegsrichtung mehr: H zuruecksetzen
+      i := 0;
+      while (i < d * d) { pokef64(hm + i * 8, 0.0); i := i + 1; }
+      i := 0;
+      while (i < d) { pokef64(hm + (i * d + i) * 8, 1.0); i := i + 1; }
+      r := 0;
+      while (r < d) { pokef64(p + r * 8, 0.0 - peekf64(gr + r * 8)); r := r + 1; }
+      slope := 0.0 - gn * gn;
+    }
+    var a: f64 := OptLineSearchArmijo(f, x, p, d, fx, slope, 1.0, ctx, xn);
+    if (a == 0.0) { status := OptStatusNumericalFailure(); break; }
+    var j: int64 := 0;
+    while (j < d) {
+      pokef64(s + j * 8, peekf64(xn + j * 8) - peekf64(x + j * 8));
+      j := j + 1;
+    }
+    _optCopy(x, xn, d);
+    fx := f(x, d, ctx);
+    _optCopy(gn2, gr, d);
+    g(x, gr, d, ctx);
+    j := 0;
+    while (j < d) { pokef64(y + j * 8, peekf64(gr + j * 8) - peekf64(gn2 + j * 8)); j := j + 1; }
+    var sy: f64 := _optDot(s, y, d);
+    if (sy > 0.000000000001) {
+      // H = (I - rho s y^T) H (I - rho y s^T) + rho s s^T
+      var rho: f64 := 1.0 / sy;
+      r := 0;
+      while (r < d) {
+        var acc2: f64 := 0.0;
+        var c2: int64 := 0;
+        while (c2 < d) { acc2 := acc2 + peekf64(hm + (r * d + c2) * 8) * peekf64(y + c2 * 8); c2 := c2 + 1; }
+        pokef64(hy + r * 8, acc2);
+        r := r + 1;
+      }
+      var yhy: f64 := _optDot(y, hy, d);
+      var a1: int64 := 0;
+      while (a1 < d) {
+        var b1: int64 := 0;
+        while (b1 < d) {
+          var upd: f64 := peekf64(hm + (a1 * d + b1) * 8)
+                       - rho * (peekf64(s + a1 * 8) * peekf64(hy + b1 * 8) + peekf64(hy + a1 * 8) * peekf64(s + b1 * 8))
+                       + (rho * rho * yhy + rho) * peekf64(s + a1 * 8) * peekf64(s + b1 * 8);
+          pokef64(hm + (a1 * d + b1) * 8, upd);
+          b1 := b1 + 1;
+        }
+        a1 := a1 + 1;
+      }
+    }
+    gn := _optNorm(gr, d);
+    it := it + 1;
+  }
+  _optCopy(peek64(out + 16), x, d);
+  OptResultSet(out, status, fx, it, gn);
+  free(x, d * 8); free(gr, d * 8); free(gn2, d * 8); free(p, d * 8); free(xn, d * 8);
+  free(s, d * 8); free(y, d * 8); free(hy, d * 8); free(hm, d * d * 8);
+}
+
+// L-BFGS mit memory Korrekturpaaren, Zwei-Schleifen-Rekursion, Armijo-Suche.
+pub fn OptLbfgs(f: fn(int64, int64, int64): f64, g: fn(int64, int64, int64, int64): void,
+                x0: int64, d: int64, memory: int64, tol: f64, maxIter: int64, ctx: int64,
+                out: int64): void {
+  if (peek64(out + 24) != d) { OptResultSet(out, OptStatusInvalidInput(), 0.0, 0, 0.0); return; }
+  if (memory < 1) { panic("OptLbfgs: memory < 1"); }
+  var x: int64 := alloc(d * 8);
+  var gr: int64 := alloc(d * 8);
+  var gnew: int64 := alloc(d * 8);
+  var p: int64 := alloc(d * 8);
+  var xn: int64 := alloc(d * 8);
+  var q: int64 := alloc(d * 8);
+  var S: int64 := alloc(memory * d * 8);
+  var Y: int64 := alloc(memory * d * 8);
+  var rh: int64 := alloc(memory * 8);
+  var al: int64 := alloc(memory * 8);
+  if (x == 0 || gr == 0 || gnew == 0 || p == 0 || xn == 0 || q == 0) {
+    OptResultSet(out, OptStatusNumericalFailure(), 0.0, 0, 0.0); return;
+  }
+  if (S == 0 || Y == 0 || rh == 0 || al == 0) {
+    OptResultSet(out, OptStatusNumericalFailure(), 0.0, 0, 0.0); return;
+  }
+  _optCopy(x, x0, d);
+  g(x, gr, d, ctx);
+  var fx: f64 := f(x, d, ctx);
+  var cnt: int64 := 0;     // gespeicherte Paare
+  var head: int64 := 0;    // naechster Schreibplatz im Ring
+  var it: int64 := 0;
+  var status: int64 := OptStatusSuboptimalMaxiter();
+  var gn: f64 := _optNorm(gr, d);
+  while (it < maxIter) {
+    if (gn <= tol) { status := OptStatusOptimal(); break; }
+    // Zwei-Schleifen-Rekursion: q = g; rueckwaerts; H0 = gamma I; vorwaerts
+    _optCopy(q, gr, d);
+    var k: int64 := 0;
+    while (k < cnt) {
+      var slot: int64 := (head - 1 - k + 2 * memory) % memory;
+      var a: f64 := rh_get(rh, slot) * _optDot(S + slot * d * 8, q, d);
+      pokef64(al + slot * 8, a);
+      var j: int64 := 0;
+      while (j < d) { pokef64(q + j * 8, peekf64(q + j * 8) - a * peekf64(Y + (slot * d + j) * 8)); j := j + 1; }
+      k := k + 1;
+    }
+    var gamma: f64 := 1.0;
+    if (cnt > 0) {
+      var last: int64 := (head - 1 + memory) % memory;
+      gamma := _optDot(S + last * d * 8, Y + last * d * 8, d) / _optDot(Y + last * d * 8, Y + last * d * 8, d);
+    }
+    var j2: int64 := 0;
+    while (j2 < d) { pokef64(q + j2 * 8, gamma * peekf64(q + j2 * 8)); j2 := j2 + 1; }
+    k := cnt - 1;
+    while (k >= 0) {
+      var slot2: int64 := (head - 1 - k + 2 * memory) % memory;
+      var bb: f64 := rh_get(rh, slot2) * _optDot(Y + slot2 * d * 8, q, d);
+      var j3: int64 := 0;
+      while (j3 < d) { pokef64(q + j3 * 8, peekf64(q + j3 * 8) + (peekf64(al + slot2 * 8) - bb) * peekf64(S + (slot2 * d + j3) * 8)); j3 := j3 + 1; }
+      k := k - 1;
+    }
+    var j4: int64 := 0;
+    while (j4 < d) { pokef64(p + j4 * 8, 0.0 - peekf64(q + j4 * 8)); j4 := j4 + 1; }
+    var slope: f64 := _optDot(gr, p, d);
+    if (slope >= 0.0) {
+      // Keine Abstiegsrichtung: Speicher verwerfen, Gradientenschritt
+      cnt := 0;
+      j4 := 0;
+      while (j4 < d) { pokef64(p + j4 * 8, 0.0 - peekf64(gr + j4 * 8)); j4 := j4 + 1; }
+      slope := 0.0 - gn * gn;
+    }
+    var a1: f64 := OptLineSearchArmijo(f, x, p, d, fx, slope, 1.0, ctx, xn);
+    if (a1 == 0.0) { status := OptStatusNumericalFailure(); break; }
+    var sl: int64 := head;
+    var j5: int64 := 0;
+    while (j5 < d) {
+      pokef64(S + (sl * d + j5) * 8, peekf64(xn + j5 * 8) - peekf64(x + j5 * 8));
+      j5 := j5 + 1;
+    }
+    _optCopy(x, xn, d);
+    fx := f(x, d, ctx);
+    g(x, gnew, d, ctx);
+    var j6: int64 := 0;
+    while (j6 < d) { pokef64(Y + (sl * d + j6) * 8, peekf64(gnew + j6 * 8) - peekf64(gr + j6 * 8)); j6 := j6 + 1; }
+    _optCopy(gr, gnew, d);
+    var sy: f64 := _optDot(S + sl * d * 8, Y + sl * d * 8, d);
+    if (sy > 0.000000000001) {
+      rh_set(rh, sl, 1.0 / sy);
+      head := (head + 1) % memory;
+      if (cnt < memory) { cnt := cnt + 1; }
+    }
+    gn := _optNorm(gr, d);
+    it := it + 1;
+  }
+  _optCopy(peek64(out + 16), x, d);
+  OptResultSet(out, status, fx, it, gn);
+  free(x, d * 8); free(gr, d * 8); free(gnew, d * 8); free(p, d * 8); free(xn, d * 8); free(q, d * 8);
+  free(S, memory * d * 8); free(Y, memory * d * 8); free(rh, memory * 8); free(al, memory * 8);
+}
+
+fn rh_get(rh: int64, slot: int64): f64 { return peekf64(rh + slot * 8); }
+fn rh_set(rh: int64, slot: int64, v: f64): void { pokef64(rh + slot * 8, v); }
+
+// ── Newton mit Hesse-Matrix ─────────────────────────────────────────────────
+
+// Newton-Schritt p = -H^-1 g per Cholesky. Ist H nicht positiv definit, wird der
+// Gradientenschritt -g genommen: bewusst, weil ein Newton-Schritt dort kein Abstieg waere.
+pub fn OptNewton(f: fn(int64, int64, int64): f64, g: fn(int64, int64, int64, int64): void,
+                 h: fn(int64, int64, int64, int64): void, x0: int64, d: int64,
+                 tol: f64, maxIter: int64, ctx: int64, out: int64): void {
+  if (peek64(out + 24) != d) { OptResultSet(out, OptStatusInvalidInput(), 0.0, 0, 0.0); return; }
+  var x: int64 := alloc(d * 8);
+  var gr: int64 := alloc(d * 8);
+  var p: int64 := alloc(d * 8);
+  var xn: int64 := alloc(d * 8);
+  var H: int64 := alloc(d * d * 8);
+  var L: int64 := alloc(d * d * 8);
+  if (x == 0 || gr == 0 || p == 0 || xn == 0 || H == 0 || L == 0) {
+    OptResultSet(out, OptStatusNumericalFailure(), 0.0, 0, 0.0); return;
+  }
+  _optCopy(x, x0, d);
+  var it: int64 := 0;
+  var status: int64 := OptStatusSuboptimalMaxiter();
+  var fx: f64 := f(x, d, ctx);
+  var gn: f64 := 0.0;
+  while (it < maxIter) {
+    g(x, gr, d, ctx);
+    gn := _optNorm(gr, d);
+    if (gn <= tol) { status := OptStatusOptimal(); break; }
+    h(x, H, d, ctx);
+    var usedNewton: bool := LinIsPosDef(H, d);
+    if (usedNewton) {
+      if (LinCholesky(H, d, L) == false) { usedNewton := false; }
+    }
+    if (usedNewton) {
+      var rhs: int64 := alloc(d * 8);
+      var j0: int64 := 0;
+      while (j0 < d) { pokef64(rhs + j0 * 8, 0.0 - peekf64(gr + j0 * 8)); j0 := j0 + 1; }
+      var okS: bool := LinCholeskySolve(L, d, rhs, p);
+      free(rhs, d * 8);
+      if (okS == false) { usedNewton := false; }
+    }
+    if (usedNewton == false) {
+      var j1: int64 := 0;
+      while (j1 < d) { pokef64(p + j1 * 8, 0.0 - peekf64(gr + j1 * 8)); j1 := j1 + 1; }
+    }
+    var slope: f64 := _optDot(gr, p, d);
+    var a: f64 := OptLineSearchArmijo(f, x, p, d, fx, slope, 1.0, ctx, xn);
+    if (a == 0.0) { status := OptStatusNumericalFailure(); break; }
+    _optCopy(x, xn, d);
+    fx := f(x, d, ctx);
+    it := it + 1;
+  }
+  _optCopy(peek64(out + 16), x, d);
+  OptResultSet(out, status, fx, it, gn);
+  free(x, d * 8); free(gr, d * 8); free(p, d * 8); free(xn, d * 8); free(H, d * d * 8); free(L, d * d * 8);
+}
+
+// ── Ableitungsfrei: Nelder-Mead ──────────────────────────────────────────────
+
+// Simplex mit d+1 Ecken, Schritte alpha=1, gamma=2, rho=1/2, sigma=1/2. Konvergenz,
+// wenn die Spannweite der Funktionswerte unter tol faellt.
+pub fn OptNelderMead(f: fn(int64, int64, int64): f64, x0: int64, d: int64, step: f64,
+                     tol: f64, maxIter: int64, ctx: int64, out: int64): void {
+  if (peek64(out + 24) != d) { OptResultSet(out, OptStatusInvalidInput(), 0.0, 0, 0.0); return; }
+  var np: int64 := d + 1;
+  var V: int64 := alloc(np * d * 8);
+  var F: int64 := alloc(np * 8);
+  var cen: int64 := alloc(d * 8);
+  var xr: int64 := alloc(d * 8);
+  var xe: int64 := alloc(d * 8);
+  var xc: int64 := alloc(d * 8);
+  if (V == 0 || F == 0 || cen == 0 || xr == 0 || xe == 0 || xc == 0) {
+    OptResultSet(out, OptStatusNumericalFailure(), 0.0, 0, 0.0); return;
+  }
+  var v: int64 := 0;
+  while (v < np) {
+    var j: int64 := 0;
+    while (j < d) {
+      var base: f64 := peekf64(x0 + j * 8);
+      if (v == j + 1) { base := base + step; }
+      pokef64(V + (v * d + j) * 8, base);
+      j := j + 1;
+    }
+    pokef64(F + v * 8, f(V + v * d * 8, d, ctx));
+    v := v + 1;
+  }
+  var it: int64 := 0;
+  var status: int64 := OptStatusSuboptimalMaxiter();
+  while (it < maxIter) {
+    // Sortieren nach Funktionswert (Auswahlsortierung, stabil genug fuer kleine n)
+    var a: int64 := 0;
+    while (a < np) {
+      var b: int64 := a + 1;
+      while (b < np) {
+        if (peekf64(F + b * 8) < peekf64(F + a * 8)) {
+          var tf: f64 := peekf64(F + a * 8);
+          pokef64(F + a * 8, peekf64(F + b * 8));
+          pokef64(F + b * 8, tf);
+          var j2: int64 := 0;
+          while (j2 < d) {
+            var tv: f64 := peekf64(V + (a * d + j2) * 8);
+            pokef64(V + (a * d + j2) * 8, peekf64(V + (b * d + j2) * 8));
+            pokef64(V + (b * d + j2) * 8, tv);
+            j2 := j2 + 1;
+          }
+        }
+        b := b + 1;
+      }
+      a := a + 1;
+    }
+    var spread: f64 := peekf64(F + (np - 1) * 8) - peekf64(F + 0);
+    if (spread < 0.0) { spread := 0.0 - spread; }
+    if (spread <= tol) { status := OptStatusOptimal(); break; }
+    // Schwerpunkt ohne die schlechteste Ecke
+    var j3: int64 := 0;
+    while (j3 < d) {
+      var s: f64 := 0.0;
+      var v2: int64 := 0;
+      while (v2 < d) { s := s + peekf64(V + (v2 * d + j3) * 8); v2 := v2 + 1; }
+      pokef64(cen + j3 * 8, s / (d as f64));
+      j3 := j3 + 1;
+    }
+    var worst: int64 := np - 1;
+    var j4: int64 := 0;
+    while (j4 < d) {
+      pokef64(xr + j4 * 8, peekf64(cen + j4 * 8) + (peekf64(cen + j4 * 8) - peekf64(V + (worst * d + j4) * 8)));
+      j4 := j4 + 1;
+    }
+    var fr: f64 := f(xr, d, ctx);
+    if (fr < peekf64(F + 0)) {
+      // Expansion
+      var j5: int64 := 0;
+      while (j5 < d) {
+        pokef64(xe + j5 * 8, peekf64(cen + j5 * 8) + 2.0 * (peekf64(cen + j5 * 8) - peekf64(V + (worst * d + j5) * 8)));
+        j5 := j5 + 1;
+      }
+      var fe: f64 := f(xe, d, ctx);
+      if (fe < fr) { _nmReplace(V, F, worst, d, xe, fe); }
+      else { _nmReplace(V, F, worst, d, xr, fr); }
+    }
+    else {
+      if (fr < peekf64(F + (np - 2) * 8)) {
+        _nmReplace(V, F, worst, d, xr, fr);
+      }
+      else {
+        // Kontraktion: aussen oder innen, je nach Vergleich mit der schlechtesten Ecke
+        var j6: int64 := 0;
+        var fc: f64 := 0.0;
+        if (fr < peekf64(F + worst * 8)) {
+          while (j6 < d) {
+            pokef64(xc + j6 * 8, peekf64(cen + j6 * 8) + 0.5 * (peekf64(xr + j6 * 8) - peekf64(cen + j6 * 8)));
+            j6 := j6 + 1;
+          }
+        }
+        else {
+          while (j6 < d) {
+            pokef64(xc + j6 * 8, peekf64(cen + j6 * 8) + 0.5 * (peekf64(V + (worst * d + j6) * 8) - peekf64(cen + j6 * 8)));
+            j6 := j6 + 1;
+          }
+        }
+        fc := f(xc, d, ctx);
+        if (fc < peekf64(F + worst * 8) && fr >= peekf64(F + worst * 8)) {
+          _nmReplace(V, F, worst, d, xc, fc);
+        }
+        else {
+          if (fr < peekf64(F + worst * 8) && fc < fr) {
+            _nmReplace(V, F, worst, d, xc, fc);
+          }
+          else {
+            // Schrumpfen zur besten Ecke
+            var v3: int64 := 1;
+            while (v3 < np) {
+              var j7: int64 := 0;
+              while (j7 < d) {
+                var bestc: f64 := peekf64(V + j7 * 8);
+                pokef64(V + (v3 * d + j7) * 8, bestc + 0.5 * (peekf64(V + (v3 * d + j7) * 8) - bestc));
+                j7 := j7 + 1;
+              }
+              pokef64(F + v3 * 8, f(V + v3 * d * 8, d, ctx));
+              v3 := v3 + 1;
+            }
+          }
+        }
+      }
+    }
+    it := it + 1;
+  }
+  // Bester Punkt ist Ecke 0 nach dem letzten Sortieren
+  var bi: int64 := 0;
+  var bj: int64 := 0;
+  while (bj < d) { pokef64(peek64(out + 16) + bj * 8, peekf64(V + bj * 8)); bj := bj + 1; }
+  OptResultSet(out, status, peekf64(F + 0), it, 0.0);
+  free(V, np * d * 8); free(F, np * 8); free(cen, d * 8); free(xr, d * 8); free(xe, d * 8); free(xc, d * 8);
+}
+
+fn _nmReplace(V: int64, F: int64, worst: int64, d: int64, x: int64, fx: f64): void {
+  var j: int64 := 0;
+  while (j < d) { pokef64(V + (worst * d + j) * 8, peekf64(x + j * 8)); j := j + 1; }
+  pokef64(F + worst * 8, fx);
+}
+
+// ── Eindimensional: goldener Schnitt ─────────────────────────────────────────
+
+// Minimum von f(x, ctx) auf [lo, hi] durch Einschliessung; Rueckgabe x*.
+pub fn OptGoldenSection(f: fn(f64, int64): f64, lo: f64, hi: f64, tol: f64, ctx: int64): f64 {
+  if (hi <= lo) { panic("OptGoldenSection: hi <= lo"); }
+  var r: f64 := (SqrtF64(5.0) - 1.0) / 2.0;
+  var a: f64 := lo;
+  var b: f64 := hi;
+  var c: f64 := b - r * (b - a);
+  var dd: f64 := a + r * (b - a);
+  var fc: f64 := f(c, ctx);
+  var fd: f64 := f(dd, ctx);
+  var k: int64 := 0;
+  while ((b - a) > tol && k < 10000) {
+    if (fc < fd) {
+      b := dd; dd := c; fd := fc;
+      c := b - r * (b - a);
+      fc := f(c, ctx);
+    }
+    else {
+      a := c; c := dd; fc := fd;
+      dd := a + r * (b - a);
+      fd := f(dd, ctx);
+    }
+    k := k + 1;
+  }
+  return (a + b) / 2.0;
+}
+
+// ── Kastenschranken und Projektion ───────────────────────────────────────────
+
+// Projektion auf die Kasten: rec zeigt auf zwei Zeiger (lo, hi), je d f64-Werte.
+fn _optBoxProj(x: int64, d: int64, rec: int64): void {
+  var lo: int64 := peek64(rec);
+  var hi: int64 := peek64(rec + 8);
+  var j: int64 := 0;
+  while (j < d) {
+    var v: f64 := peekf64(x + j * 8);
+    if (v < peekf64(lo + j * 8)) { v := peekf64(lo + j * 8); }
+    if (v > peekf64(hi + j * 8)) { v := peekf64(hi + j * 8); }
+    pokef64(x + j * 8, v);
+    j := j + 1;
+  }
+}
+
+// Projizierter Gradient: x <- P(x - a g) mit Armijo ueber der projizierten Richtung.
+// Konvergenz, wenn der projizierte Gradient ||P(x - g) - x|| unter tol faellt.
+pub fn OptProjectedGradient(f: fn(int64, int64, int64): f64,
+                            g: fn(int64, int64, int64, int64): void,
+                            x0: int64, d: int64, proj: fn(int64, int64, int64): void,
+                            pctx: int64, tol: f64, maxIter: int64, ctx: int64, out: int64): void {
+  if (peek64(out + 24) != d) { OptResultSet(out, OptStatusInvalidInput(), 0.0, 0, 0.0); return; }
+  var x: int64 := alloc(d * 8);
+  var gr: int64 := alloc(d * 8);
+  var xn: int64 := alloc(d * 8);
+  var pd: int64 := alloc(d * 8);
+  if (x == 0 || gr == 0 || xn == 0 || pd == 0) { OptResultSet(out, OptStatusNumericalFailure(), 0.0, 0, 0.0); return; }
+  _optCopy(x, x0, d);
+  proj(x, d, pctx);
+  var it: int64 := 0;
+  var status: int64 := OptStatusSuboptimalMaxiter();
+  var fx: f64 := f(x, d, ctx);
+  var pgn: f64 := 0.0;
+  while (it < maxIter) {
+    g(x, gr, d, ctx);
+    // Projizierter Gradient als Konvergenzmass
+    var j: int64 := 0;
+    while (j < d) { pokef64(pd + j * 8, peekf64(x + j * 8) - peekf64(gr + j * 8)); j := j + 1; }
+    proj(pd, d, pctx);
+    pgn := 0.0;
+    j := 0;
+    while (j < d) {
+      var dv: f64 := peekf64(pd + j * 8) - peekf64(x + j * 8);
+      pgn := pgn + dv * dv;
+      j := j + 1;
+    }
+    pgn := SqrtF64(pgn);
+    if (pgn <= tol) { status := OptStatusOptimal(); break; }
+    // Armijo entlang des projizierten Pfads
+    var a: f64 := 1.0;
+    var accepted: bool := false;
+    var k: int64 := 0;
+    while (k < 60 && accepted == false) {
+      var s2: f64 := 0.0;
+      j := 0;
+      while (j < d) {
+        pokef64(xn + j * 8, peekf64(x + j * 8) - a * peekf64(gr + j * 8));
+        j := j + 1;
+      }
+      proj(xn, d, pctx);
+      var fn1: f64 := f(xn, d, ctx);
+      j := 0;
+      while (j < d) {
+        var dvj: f64 := peekf64(xn + j * 8) - peekf64(x + j * 8);
+        s2 := s2 + peekf64(gr + j * 8) * dvj;
+        j := j + 1;
+      }
+      if (_optFinite(fn1) && fn1 <= fx + 0.0001 * s2) { accepted := true; }
+      else { a := a * 0.5; k := k + 1; }
+    }
+    if (accepted == false) { status := OptStatusNumericalFailure(); break; }
+    _optCopy(x, xn, d);
+    fx := f(x, d, ctx);
+    it := it + 1;
+  }
+  _optCopy(peek64(out + 16), x, d);
+  OptResultSet(out, status, fx, it, pgn);
+  free(x, d * 8); free(gr, d * 8); free(xn, d * 8); free(pd, d * 8);
+}
+
+// Kastenschranken lo <= x <= hi (je d f64-Werte) mit projiziertem Gradienten.
+pub fn OptBoxConstrained(f: fn(int64, int64, int64): f64,
+                         g: fn(int64, int64, int64, int64): void, x0: int64, d: int64,
+                         lo: int64, hi: int64, tol: f64, maxIter: int64, ctx: int64,
+                         out: int64): void {
+  if (peek64(out + 24) != d) { OptResultSet(out, OptStatusInvalidInput(), 0.0, 0, 0.0); return; }
+  var rec: int64 := alloc(16);
+  if (rec == 0) { OptResultSet(out, OptStatusNumericalFailure(), 0.0, 0, 0.0); return; }
+  poke64(rec, lo);
+  poke64(rec + 8, hi);
+  OptProjectedGradient(f, g, x0, d, _optBoxProj, rec, tol, maxIter, ctx, out);
+  free(rec, 16);
+}
+
+// ── Gradient numerisch, zur Gegenprobe ───────────────────────────────────────
+
+// Zentrale Differenzen mit NumDerivStep je Komponente; schreibt grad (d Werte).
+pub fn OptGradientNumeric(f: fn(int64, int64, int64): f64, x: int64, d: int64,
+                          grad: int64, ctx: int64): void {
+  var xp: int64 := alloc(d * 8);
+  if (xp == 0) { panic("OptGradientNumeric: alloc"); }
+  _optCopy(xp, x, d);
+  var j: int64 := 0;
+  while (j < d) {
+    var xj: f64 := peekf64(x + j * 8);
+    var h: f64 := NumDerivStep(xj);
+    pokef64(xp + j * 8, xj + h);
+    var fp: f64 := f(xp, d, ctx);
+    pokef64(xp + j * 8, xj - h);
+    var fm: f64 := f(xp, d, ctx);
+    pokef64(xp + j * 8, xj);
+    pokef64(grad + j * 8, (fp - fm) / (2.0 * h));
+    j := j + 1;
+  }
+  free(xp, d * 8);
+}
+
+// ── Kleinste Quadrate: Levenberg-Marquardt ───────────────────────────────────
+
+// Minimiert |r(x)|^2 fuer m Residuen und d Parameter. Jacobi per Vorwaerts-
+// differenzen, Schritt aus (J^T J + lambda diag) p = -J^T r per LinSolve.
+pub fn OptLeastSquares(res: fn(int64, int64, int64): void, x0: int64, d: int64, m: int64,
+                       tol: f64, maxIter: int64, ctx: int64, out: int64): void {
+  if (peek64(out + 24) != d) { OptResultSet(out, OptStatusInvalidInput(), 0.0, 0, 0.0); return; }
+  var x: int64 := alloc(d * 8);
+  var r: int64 := alloc(m * 8);
+  var rn: int64 := alloc(m * 8);
+  var J: int64 := alloc(m * d * 8);
+  var A: int64 := alloc(d * d * 8);
+  var rhs: int64 := alloc(d * 8);
+  var p: int64 := alloc(d * 8);
+  var xn: int64 := alloc(d * 8);
+  var g: int64 := alloc(d * 8);
+  if (x == 0 || r == 0 || rn == 0 || J == 0 || A == 0 || rhs == 0 || p == 0 || xn == 0 || g == 0) {
+    OptResultSet(out, OptStatusNumericalFailure(), 0.0, 0, 0.0); return;
+  }
+  _optCopy(x, x0, d);
+  res(x, r, ctx);
+  var ssr: f64 := _optDot(r, r, m);
+  var lam: f64 := 0.001;
+  var it: int64 := 0;
+  var status: int64 := OptStatusSuboptimalMaxiter();
+  var gn: f64 := 0.0;
+  while (it < maxIter) {
+    // Jacobi: Spalte j = (r(x + h e_j) - r(x)) / h
+    var j: int64 := 0;
+    while (j < d) {
+      var xj: f64 := peekf64(x + j * 8);
+      var h: f64 := 0.000001 * (SqrtF64(xj * xj) + 1.0);
+      _optCopy(xn, x, d);
+      pokef64(xn + j * 8, xj + h);
+      res(xn, rn, ctx);
+      var i: int64 := 0;
+      while (i < m) { pokef64(J + (i * d + j) * 8, (peekf64(rn + i * 8) - peekf64(r + i * 8)) / h); i := i + 1; }
+      j := j + 1;
+    }
+    // g = J^T r, A = J^T J
+    j := 0;
+    while (j < d) {
+      var s: f64 := 0.0;
+      var i2: int64 := 0;
+      while (i2 < m) { s := s + peekf64(J + (i2 * d + j) * 8) * peekf64(r + i2 * 8); i2 := i2 + 1; }
+      pokef64(g + j * 8, s);
+      j := j + 1;
+    }
+    gn := _optNorm(g, d);
+    if (gn <= tol) { status := OptStatusOptimal(); break; }
+    var accepted: bool := false;
+    var tries: int64 := 0;
+    while (accepted == false && tries < 40) {
+      var a2: int64 := 0;
+      while (a2 < d) {
+        var b2: int64 := 0;
+        while (b2 < d) {
+          var sA: f64 := 0.0;
+          var k2: int64 := 0;
+          while (k2 < m) { sA := sA + peekf64(J + (k2 * d + a2) * 8) * peekf64(J + (k2 * d + b2) * 8); k2 := k2 + 1; }
+          if (a2 == b2) { sA := sA + lam; }
+          pokef64(A + (a2 * d + b2) * 8, sA);
+          b2 := b2 + 1;
+        }
+        pokef64(rhs + a2 * 8, 0.0 - peekf64(g + a2 * 8));
+        a2 := a2 + 1;
+      }
+      if (LinSolve(A, d, rhs, p) == false) { status := OptStatusNumericalFailure(); break; }
+      var j2: int64 := 0;
+      while (j2 < d) { pokef64(xn + j2 * 8, peekf64(x + j2 * 8) + peekf64(p + j2 * 8)); j2 := j2 + 1; }
+      res(xn, rn, ctx);
+      var ssn: f64 := _optDot(rn, rn, m);
+      if (_optFinite(ssn) && ssn < ssr) {
+        _optCopy(x, xn, d);
+        _optCopy(r, rn, m);
+        ssr := ssn;
+        lam := lam / 3.0;
+        accepted := true;
+      }
+      else {
+        lam := lam * 2.0;
+        tries := tries + 1;
+      }
+    }
+    if (accepted == false) { status := OptStatusNumericalFailure(); break; }
+    it := it + 1;
+  }
+  _optCopy(peek64(out + 16), x, d);
+  OptResultSet(out, status, ssr, it, gn);
+  free(x, d * 8); free(r, m * 8); free(rn, m * 8); free(J, m * d * 8); free(A, d * d * 8);
+  free(rhs, d * 8); free(p, d * 8); free(xn, d * 8); free(g, d * 8);
+}
+
+// ── Momentum und Adam (dieselben Formeln wie NnStep in std/nn.lyx) ───────────
+
+// Heavy-Ball-Momentum: vel := mu vel - lr g; x := x + vel. Die Zeile entspricht
+// _applyOne/NN_OPT_MOMENTUM in std/nn.lyx; tests/opt_momentum_adam_test.lyx misst
+// bitgleiche Gewichte ueber zehn Schritte gegen NnStep. Beide Stellen aendern
+// sich gemeinsam.
+pub fn OptGradientDescentMomentum(f: fn(int64, int64, int64): f64,
+                                  g: fn(int64, int64, int64, int64): void, x0: int64, d: int64,
+                                  lr: f64, mu: f64, tol: f64, maxIter: int64, ctx: int64,
+                                  out: int64): void {
+  if (peek64(out + 24) != d) { OptResultSet(out, OptStatusInvalidInput(), 0.0, 0, 0.0); return; }
+  var x: int64 := alloc(d * 8);
+  var gr: int64 := alloc(d * 8);
+  var vel: int64 := alloc(d * 8);
+  if (x == 0 || gr == 0 || vel == 0) { OptResultSet(out, OptStatusNumericalFailure(), 0.0, 0, 0.0); return; }
+  _optCopy(x, x0, d);
+  var j0: int64 := 0;
+  while (j0 < d) { pokef64(vel + j0 * 8, 0.0); j0 := j0 + 1; }
+  var it: int64 := 0;
+  var status: int64 := OptStatusSuboptimalMaxiter();
+  var gn: f64 := 0.0;
+  while (it < maxIter) {
+    g(x, gr, d, ctx);
+    gn := _optNorm(gr, d);
+    if (_optFinite(gn) == false) { status := OptStatusNumericalFailure(); break; }
+    if (gn <= tol) { status := OptStatusOptimal(); break; }
+    var j: int64 := 0;
+    while (j < d) {
+      var v: f64 := mu * peekf64(vel + j * 8) - lr * peekf64(gr + j * 8);
+      pokef64(vel + j * 8, v);
+      pokef64(x + j * 8, peekf64(x + j * 8) + v);
+      j := j + 1;
+    }
+    it := it + 1;
+  }
+  var fv: f64 := f(x, d, ctx);
+  if (_optFinite(fv) == false && status == OptStatusOptimal()) { status := OptStatusNumericalFailure(); }
+  _optCopy(peek64(out + 16), x, d);
+  OptResultSet(out, status, fv, it, gn);
+  free(x, d * 8); free(gr, d * 8); free(vel, d * 8);
+}
+
+// Adam mit Bias-Korrektur. Ausdruecke und Auswertungsreihenfolge wie in NnStep
+// (std/nn.lyx, _applyOne, Zweig Adam): Aenderungen dort oder hier nur gemeinsam.
+// Die Bias-Korrektur wird wie dort auf _eps (1e-12) nach unten begrenzt.
+pub fn OptAdam(f: fn(int64, int64, int64): f64,
+               g: fn(int64, int64, int64, int64): void, x0: int64, d: int64,
+               lr: f64, b1: f64, b2: f64, aeps: f64, tol: f64, maxIter: int64, ctx: int64,
+               out: int64): void {
+  if (peek64(out + 24) != d) { OptResultSet(out, OptStatusInvalidInput(), 0.0, 0, 0.0); return; }
+  var x: int64 := alloc(d * 8);
+  var gr: int64 := alloc(d * 8);
+  var m: int64 := alloc(d * 8);
+  var v: int64 := alloc(d * 8);
+  if (x == 0 || gr == 0 || m == 0 || v == 0) { OptResultSet(out, OptStatusNumericalFailure(), 0.0, 0, 0.0); return; }
+  _optCopy(x, x0, d);
+  var j0: int64 := 0;
+  while (j0 < d) { pokef64(m + j0 * 8, 0.0); pokef64(v + j0 * 8, 0.0); j0 := j0 + 1; }
+  var it: int64 := 0;
+  var status: int64 := OptStatusSuboptimalMaxiter();
+  var gn: f64 := 0.0;
+  while (it < maxIter) {
+    g(x, gr, d, ctx);
+    gn := _optNorm(gr, d);
+    if (_optFinite(gn) == false) { status := OptStatusNumericalFailure(); break; }
+    if (gn <= tol) { status := OptStatusOptimal(); break; }
+    var step: f64 := ((it + 1) as f64);
+    var bc1: f64 := 1.0 - PowF64(b1, step);
+    var bc2: f64 := 1.0 - PowF64(b2, step);
+    if (bc1 < 0.000000000001) { bc1 := 0.000000000001; }
+    if (bc2 < 0.000000000001) { bc2 := 0.000000000001; }
+    var j: int64 := 0;
+    while (j < d) {
+      var grad: f64 := peekf64(gr + j * 8);
+      var mi: f64 := peekf64(m + j * 8);
+      var vi: f64 := peekf64(v + j * 8);
+      mi := b1 * mi + (1.0 - b1) * grad;
+      vi := b2 * vi + (1.0 - b2) * grad * grad;
+      pokef64(m + j * 8, mi);
+      pokef64(v + j * 8, vi);
+      var mh: f64 := mi / bc1;
+      var vh: f64 := vi / bc2;
+      pokef64(x + j * 8, peekf64(x + j * 8) - lr * mh / (SqrtF64(vh) + aeps));
+      j := j + 1;
+    }
+    it := it + 1;
+  }
+  var fv: f64 := f(x, d, ctx);
+  if (_optFinite(fv) == false && status == OptStatusOptimal()) { status := OptStatusNumericalFailure(); }
+  _optCopy(peek64(out + 16), x, d);
+  OptResultSet(out, status, fv, it, gn);
+  free(x, d * 8); free(gr, d * 8); free(m, d * 8); free(v, d * 8);
+}
+
+// ── Schrittweite: starke Wolfe-Bedingungen ───────────────────────────────────
+
+// Armijo (hinreichende Abnahme) und starke Krümmung |g(x+a p).p| <= 0.9 |slope|.
+// Verletzt a die Armijo-Bedingung, wird halbiert; ist sie erfuellt, aber der
+// Gradient fällt noch, wird vergroessert (Verdoppeln bis zur ersten Schranke,
+// dann Halbierung). Gibt a oder 0.0 nach 60 Versuchen; bei Erfolg enthaelt xnew
+// x + a p, bei 0.0 nur den letzten Versuchspunkt. Der Gradient wird intern gepuffert.
+pub fn OptLineSearchWolfe(f: fn(int64, int64, int64): f64,
+                          g: fn(int64, int64, int64, int64): void,
+                          x: int64, p: int64, d: int64, fx: f64, slope: f64, a0: f64,
+                          ctx: int64, xnew: int64): f64 {
+  var gr: int64 := alloc(d * 8);
+  if (gr == 0) { panic("OptLineSearchWolfe: alloc"); }
+  var lo: f64 := 0.0;
+  var hi: f64 := 0.0;
+  var hiKnown: bool := false;
+  var a: f64 := a0;
+  var result: f64 := 0.0;
+  var k: int64 := 0;
+  while (k < 60) {
+    var j: int64 := 0;
+    while (j < d) { pokef64(xnew + j * 8, peekf64(x + j * 8) + a * peekf64(p + j * 8)); j := j + 1; }
+    var fv: f64 := f(xnew, d, ctx);
+    if (_optFinite(fv) == false || fv > fx + 0.0001 * a * slope) {
+      hi := a;
+      hiKnown := true;
+    }
+    else {
+      g(xnew, gr, d, ctx);
+      var gp: f64 := _optDot(gr, p, d);
+      if (AbsF64(gp) <= 0.9 * (0.0 - slope)) { result := a; break; }
+      if (gp < 0.0) { lo := a; }
+      else { hi := a; hiKnown := true; }
+    }
+    if (hiKnown) { a := (lo + hi) / 2.0; }
+    else { a := 2.0 * a; }
+    k := k + 1;
+  }
+  free(gr, d * 8);
+  return result;
+}
+
+// ── Konjugierte Gradienten (Fletcher-Reeves, Polak-Ribiere+) ─────────────────
+
+// Gegenstueck zu SpSolveCg (std.sparsemat): dort wird A x = b geloest, hier eine
+// beliebige Funktion minimiert. Schrittweite per Armijo, Neustart mit -g, wenn die
+// Richtung nicht mehr absteigt oder nach d Schritten. variant 0 = FR, 1 = PR+.
+fn _optCG(f: fn(int64, int64, int64): f64,
+          g: fn(int64, int64, int64, int64): void, x0: int64, d: int64, tol: f64,
+          maxIter: int64, ctx: int64, out: int64, variant: int64): void {
+  if (peek64(out + 24) != d) { OptResultSet(out, OptStatusInvalidInput(), 0.0, 0, 0.0); return; }
+  var x: int64 := alloc(d * 8);
+  var gr: int64 := alloc(d * 8);
+  var gOld: int64 := alloc(d * 8);
+  var p: int64 := alloc(d * 8);
+  var xn: int64 := alloc(d * 8);
+  if (x == 0 || gr == 0 || gOld == 0 || p == 0 || xn == 0) { OptResultSet(out, OptStatusNumericalFailure(), 0.0, 0, 0.0); return; }
+  _optCopy(x, x0, d);
+  var it: int64 := 0;
+  var since: int64 := 0;
+  var status: int64 := OptStatusSuboptimalMaxiter();
+  var fx: f64 := f(x, d, ctx);
+  g(x, gr, d, ctx);
+  var j0: int64 := 0;
+  while (j0 < d) { pokef64(p + j0 * 8, 0.0 - peekf64(gr + j0 * 8)); j0 := j0 + 1; }
+  while (it < maxIter) {
+    var gn: f64 := _optNorm(gr, d);
+    if (_optFinite(gn) == false) { status := OptStatusNumericalFailure(); break; }
+    if (gn <= tol) { status := OptStatusOptimal(); break; }
+    var slope: f64 := _optDot(gr, p, d);
+    if (slope >= 0.0 || since >= d) {
+      var jr: int64 := 0;
+      while (jr < d) { pokef64(p + jr * 8, 0.0 - peekf64(gr + jr * 8)); jr := jr + 1; }
+      slope := 0.0 - gn * gn;
+      since := 0;
+    }
+    var a: f64 := OptLineSearchArmijo(f, x, p, d, fx, slope, 1.0, ctx, xn);
+    if (a == 0.0) { status := OptStatusNumericalFailure(); break; }
+    _optCopy(x, xn, d);
+    fx := f(x, d, ctx);
+    _optCopy(gOld, gr, d);
+    g(x, gr, d, ctx);
+    var denom: f64 := _optDot(gOld, gOld, d);
+    var beta: f64 := 0.0;
+    if (variant == 0) {
+      beta := _optDot(gr, gr, d) / denom;
+    }
+    else {
+      beta := (_optDot(gr, gr, d) - _optDot(gr, gOld, d)) / denom;
+      if (beta < 0.0) { beta := 0.0; }
+    }
+    var j: int64 := 0;
+    while (j < d) {
+      pokef64(p + j * 8, 0.0 - peekf64(gr + j * 8) + beta * peekf64(p + j * 8));
+      j := j + 1;
+    }
+    it := it + 1;
+    since := since + 1;
+  }
+  g(x, gr, d, ctx);
+  var gfin: f64 := _optNorm(gr, d);
+  _optCopy(peek64(out + 16), x, d);
+  OptResultSet(out, status, fx, it, gfin);
+  free(x, d * 8); free(gr, d * 8); free(gOld, d * 8); free(p, d * 8); free(xn, d * 8);
+}
+
+pub fn OptConjugateGradientFR(f: fn(int64, int64, int64): f64,
+                              g: fn(int64, int64, int64, int64): void, x0: int64, d: int64,
+                              tol: f64, maxIter: int64, ctx: int64, out: int64): void {
+  _optCG(f, g, x0, d, tol, maxIter, ctx, out, 0);
+}
+
+pub fn OptConjugateGradientPR(f: fn(int64, int64, int64): f64,
+                              g: fn(int64, int64, int64, int64): void, x0: int64, d: int64,
+                              tol: f64, maxIter: int64, ctx: int64, out: int64): void {
+  _optCG(f, g, x0, d, tol, maxIter, ctx, out, 1);
+}
+
+// ── Ableitungsfrei: Powell mit Richtungsmenge ────────────────────────────────
+
+// f(x + t dir) an der Stelle t; tmp ist der Arbeitspunkt.
+fn _optAt(f: fn(int64, int64, int64): f64, x: int64, dir: int64, d: int64, ctx: int64,
+          tmp: int64, t: f64): f64 {
+  var j: int64 := 0;
+  while (j < d) { pokef64(tmp + j * 8, peekf64(x + j * 8) + t * peekf64(dir + j * 8)); j := j + 1; }
+  return f(tmp, d, ctx);
+}
+
+// Schrittlaenge t* auf der Geraden x + t dir. Klammer: von t = 0 aus wird in
+// beide Richtungen probiert, dann verdoppelt, bis der Wert wieder steigt; darin
+// goldener Schnitt auf tol. Gibt 0.0 zurueck, wenn die Gerade nach keiner Seite fällt.
+fn _optLineMin(f: fn(int64, int64, int64): f64, x: int64, dir: int64, d: int64, ctx: int64,
+               tmp: int64, tol: f64): f64 {
+  var fa: f64 := _optAt(f, x, dir, d, ctx, tmp, 0.0);
+  // Probe von 1 aus halbieren, bis der Wert unter f(0) faellt (Minimum kann zwischen 0 und 1
+  // liegen, auch wenn f(1) und f(-1) beide groesser sind); danach dieselbe Suche auf der
+  // Gegenseite.
+  var tb: f64 := 1.0;
+  var fb: f64 := _optAt(f, x, dir, d, ctx, tmp, tb);
+  var kp: int64 := 0;
+  // Untergrenze 1e-9: steigt f schon bei kleinen Schritten, ist die Seite ohne Abstieg, und
+  // das Halbieren liefe sonst auf t = 0 (f(t) == f(0) durch Rundung)
+  while (fb > fa && tb > 0.000000001) {
+    tb := tb * 0.5;
+    fb := _optAt(f, x, dir, d, ctx, tmp, tb);
+    kp := kp + 1;
+  }
+  if (fb > fa) {
+    tb := 0.0 - 1.0;
+    fb := _optAt(f, x, dir, d, ctx, tmp, tb);
+    kp := 0;
+    while (fb > fa && tb < 0.0 - 0.000000001) {
+      tb := tb * 0.5;
+      fb := _optAt(f, x, dir, d, ctx, tmp, tb);
+      kp := kp + 1;
+    }
+  }
+  if (fb > fa) { return 0.0; }
+  var ta: f64 := 0.0;
+  var tc: f64 := 2.0 * tb;
+  var fc: f64 := _optAt(f, x, dir, d, ctx, tmp, tc);
+  var k: int64 := 0;
+  while (fc < fb && k < 60) {
+    ta := tb;
+    tb := tc;
+    fb := fc;
+    tc := 2.0 * tc;
+    fc := _optAt(f, x, dir, d, ctx, tmp, tc);
+    k := k + 1;
+  }
+  var lo: f64 := ta;
+  var hi: f64 := tc;
+  if (lo > hi) { lo := tc; hi := ta; }
+  var r: f64 := (SqrtF64(5.0) - 1.0) / 2.0;
+  var a: f64 := lo;
+  var b: f64 := hi;
+  var cc: f64 := b - r * (b - a);
+  var dd: f64 := a + r * (b - a);
+  var fcv: f64 := _optAt(f, x, dir, d, ctx, tmp, cc);
+  var fdv: f64 := _optAt(f, x, dir, d, ctx, tmp, dd);
+  var it: int64 := 0;
+  while ((b - a) > tol && it < 500) {
+    if (fcv < fdv) {
+      b := dd; dd := cc; fdv := fcv;
+      cc := b - r * (b - a);
+      fcv := _optAt(f, x, dir, d, ctx, tmp, cc);
+    }
+    else {
+      a := cc; cc := dd; fcv := fdv;
+      dd := a + r * (b - a);
+      fdv := _optAt(f, x, dir, d, ctx, tmp, dd);
+    }
+    it := it + 1;
+  }
+  return (a + b) / 2.0;
+}
+
+// Powell: je Durchlauf eine Geradensuche entlang aller Richtungen; die Richtung
+// mit dem groessten Abstieg wird durch die Verbindung Start-Ende ersetzt.
+// Ohne die Zusatzpruefung aus Brents Variante (lineare Unabhaengigkeit), daher
+// kann die Richtungsmenge ausarten; Konvergenz wird am Punkt gemessen.
+pub fn OptPowell(f: fn(int64, int64, int64): f64, x0: int64, d: int64, tol: f64,
+                 maxIter: int64, ctx: int64, out: int64): void {
+  if (peek64(out + 24) != d) { OptResultSet(out, OptStatusInvalidInput(), 0.0, 0, 0.0); return; }
+  var x: int64 := alloc(d * 8);
+  var xs: int64 := alloc(d * 8);
+  var tmp: int64 := alloc(d * 8);
+  var nd: int64 := alloc(d * 8);
+  var dirs: int64 := alloc(d * d * 8);
+  if (x == 0 || xs == 0 || tmp == 0 || nd == 0 || dirs == 0) { OptResultSet(out, OptStatusNumericalFailure(), 0.0, 0, 0.0); return; }
+  _optCopy(x, x0, d);
+  var i0: int64 := 0;
+  while (i0 < d * d) { pokef64(dirs + i0 * 8, 0.0); i0 := i0 + 1; }
+  i0 := 0;
+  while (i0 < d) { pokef64(dirs + (i0 * d + i0) * 8, 1.0); i0 := i0 + 1; }
+  var fx: f64 := f(x, d, ctx);
+  var it: int64 := 0;
+  var status: int64 := OptStatusSuboptimalMaxiter();
+  while (it < maxIter) {
+    _optCopy(xs, x, d);
+    var fstart: f64 := fx;
+    var biggest: f64 := 0.0;
+    var bigIdx: int64 := 0;
+    var i: int64 := 0;
+    while (i < d) {
+      var before: f64 := fx;
+      var t: f64 := _optLineMin(f, x, dirs + i * d * 8, d, ctx, tmp, tol);
+      var j: int64 := 0;
+      while (j < d) { pokef64(x + j * 8, peekf64(x + j * 8) + t * peekf64(dirs + (i * d + j) * 8)); j := j + 1; }
+      fx := f(x, d, ctx);
+      if (before - fx > biggest) { biggest := before - fx; bigIdx := i; }
+      i := i + 1;
+    }
+    it := it + 1;
+    var j2: int64 := 0;
+    while (j2 < d) { pokef64(nd + j2 * 8, peekf64(x + j2 * 8) - peekf64(xs + j2 * 8)); j2 := j2 + 1; }
+    var stepNorm: f64 := _optNorm(nd, d);
+    if (stepNorm <= tol * (1.0 + _optNorm(x, d))) { status := OptStatusOptimal(); break; }
+    if (_optFinite(fx) == false) { status := OptStatusNumericalFailure(); break; }
+    // Neue Richtung ersetzen und entlang ihr minimieren
+    var j3: int64 := 0;
+    while (j3 < d) { pokef64(dirs + (bigIdx * d + j3) * 8, peekf64(nd + j3 * 8)); j3 := j3 + 1; }
+    var tn: f64 := _optLineMin(f, x, nd, d, ctx, tmp, tol);
+    var j4: int64 := 0;
+    while (j4 < d) { pokef64(x + j4 * 8, peekf64(x + j4 * 8) + tn * peekf64(nd + j4 * 8)); j4 := j4 + 1; }
+    fx := f(x, d, ctx);
+  }
+  _optCopy(peek64(out + 16), x, d);
+  OptResultSet(out, status, fx, it, 0.0);
+  free(x, d * 8); free(xs, d * 8); free(tmp, d * 8); free(nd, d * 8); free(dirs, d * d * 8);
+}
+
+// ── Eindimensional: Brent ────────────────────────────────────────────────────
+
+// Minimum auf [lo, hi] nach Brent: Parabelschritte, zurueck auf den goldenen Schnitt,
+// wenn die Parabel nicht traegt. Schwester von NumBrent (std.numeric), das eine
+// Nullstelle sucht. shortcut: der Gegenverweis in std/numeric.lyx fehlt, weil diese
+// Datei in diesem Auftrag nicht geaendert werden darf; bei der naechsten Aenderung dort nachtragen.
+pub fn OptBrentMin(f: fn(f64, int64): f64, lo: f64, hi: f64, tol: f64, ctx: int64): f64 {
+  if (hi <= lo) { panic("OptBrentMin: hi <= lo"); }
+  var c: f64 := 0.3819660112501051;
+  var a: f64 := lo;
+  var b: f64 := hi;
+  var x: f64 := a + c * (b - a);
+  var w: f64 := x;
+  var v: f64 := x;
+  var fx: f64 := f(x, ctx);
+  var fw: f64 := fx;
+  var fv: f64 := fx;
+  var dd: f64 := 0.0;
+  var e: f64 := 0.0;
+  var k: int64 := 0;
+  while (k < 500) {
+    var xm: f64 := 0.5 * (a + b);
+    var tol1: f64 := tol * AbsF64(x) + 0.0000000001;
+    var tol2: f64 := 2.0 * tol1;
+    if (AbsF64(x - xm) <= tol2 - 0.5 * (b - a)) { break; }
+    if (AbsF64(e) > tol1) {
+      var r: f64 := (x - w) * (fx - fv);
+      var q: f64 := (x - v) * (fx - fw);
+      var p: f64 := (x - v) * q - (x - w) * r;
+      q := 2.0 * (q - r);
+      if (q > 0.0) { p := 0.0 - p; }
+      q := AbsF64(q);
+      var etemp: f64 := e;
+      e := dd;
+      if (AbsF64(p) >= AbsF64(0.5 * q * etemp) || p <= q * (a - x) || p >= q * (b - x)) {
+        if (x >= xm) { e := a - x; } else { e := b - x; }
+        dd := c * e;
+      }
+      else {
+        dd := p / q;
+        var u0: f64 := x + dd;
+        if (u0 - a < tol2 || b - u0 < tol2) {
+          if (xm - x >= 0.0) { dd := tol1; } else { dd := 0.0 - tol1; }
+        }
+      }
+    }
+    else {
+      if (x >= xm) { e := a - x; } else { e := b - x; }
+      dd := c * e;
+    }
+    var u: f64 := x;
+    if (AbsF64(dd) >= tol1) { u := x + dd; }
+    else {
+      if (dd >= 0.0) { u := x + tol1; } else { u := x - tol1; }
+    }
+    var fu: f64 := f(u, ctx);
+    if (fu <= fx) {
+      if (u >= x) { a := x; } else { b := x; }
+      v := w; fv := fw; w := x; fw := fx; x := u; fx := fu;
+    }
+    else {
+      if (u < x) { a := u; } else { b := u; }
+      if (fu <= fw || w == x) { v := w; fv := fw; w := u; fw := fu; }
+      else {
+        if (fu <= fv || v == x || v == w) { v := u; fv := fu; }
+      }
+    }
+    k := k + 1;
+  }
+  return x;
+}
+
+// ── Gradient aus std.autodiff ────────────────────────────────────────────────
+
+// Gradient von build(t, vars, d, ctx) nach x, Rueckwaertsmodus statt Differenzenquotient.
+// build legt den Ausdruck auf dem Band t an; vars zeigt auf d Knotenindizes (AdVar der
+// Eingaenge), Rueckgabe ist der Wurzelknoten. Lyx hat keine Closures, daher nimmt die
+// Funktion den Aufbau als Parameter; das Band lebt je Aufruf. false, wenn AdBackward
+// den Wurzelknoten ablehnt.
+pub fn OptFromAutodiff(build: fn(int64, int64, int64, int64): int64,
+                       x: int64, grad: int64, d: int64, ctx: int64): bool {
+  var t: int64 := AdTapeNew(4096 + 64 * d);
+  if (t == 0) { panic("OptFromAutodiff: tape"); }
+  var vars: int64 := alloc(d * 8);
+  if (vars == 0) { panic("OptFromAutodiff: alloc"); }
+  var j: int64 := 0;
+  while (j < d) { poke64(vars + j * 8, AdVar(t, peekf64(x + j * 8))); j := j + 1; }
+  var root: int64 := build(t, vars, d, ctx);
+  var ok: bool := AdBackward(t, root);
+  if (ok) { ok := AdGradients(t, vars, d, grad); }
+  AdTapeFree(t);
+  free(vars, d * 8);
+  return ok;
+}

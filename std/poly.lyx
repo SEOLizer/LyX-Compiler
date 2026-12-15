@@ -1,0 +1,964 @@
+// std/poly.lyx
+// Polynomarithmetik: Grundrechnung, Division mit Rest, GCD, quadratfreie Zerlegung,
+// reelle und komplexe Nullstellen, exakte Rationalrechnung und Rationalwurzeln
+
+@description("Polynomials: arithmetic, division with remainder, GCD, square-free part, Sturm-isolated real roots, complex roots via companion matrix, exact rational arithmetic, rational roots and linear factors")
+@author("Andreas Roene")
+@copyright("2026 Andreas Roene")
+unit std.poly;
+
+import std.math;
+import std.alloc;
+import std.rat;
+import std.prime;
+import std.decomp;
+
+// ── Darstellung ──────────────────────────────────────────────────────────────
+//
+// Ein Polynom ist die Adresse eines Speicherbereichs mit n Koeffizienten, dicht
+// abgelegt: c[i] ist der Koeffizient von x^i, also Index = Grad, c[0] das
+// absolute Glied. Der Aufrufer legt den Speicher an (alloc) und gibt ihn frei.
+// Die Laenge n ist immer Parameter; ein Polynom traegt keinen eigenen Grad.
+// Fuehrende Nullen sind erlaubt. PolyDegree liefert den echten Grad.
+//
+// f64-Koeffizienten: 8 Byte je Eintrag (pokef64/peekf64).
+// Rationale Koeffizienten (PolyRat*): 16 Byte je Eintrag, Zaehler bei +0,
+// Nenner bei +8, beide vorzeichenbehaftet int64. Nenner ist nach RatNew > 0.
+//
+// Aliasing: Operationen, die elementweise arbeiten (PolyAdd, PolySub,
+// PolyScale, PolyDeriv), duerfen den Ausgang mit einem Eingang teilen. Faltungen
+// und Divisionen nicht (PolyMul, PolyDivMod, PolyGcd), sie liefern false.
+//
+// Fehler: Funktionen mit Rueckgabe bool liefern false bei jedem Verstoss
+// (n < 1, Nullpolynom als Divisor, Ueberlappung, Ueberlauf), keinen Teilerfolg.
+// Funktionen mit Rueckgabe int64 liefern -1 bei Fehler.
+//
+// f64-Fallstricke des Compilers (wie in std.linalg): Konstanten stehen als
+// Funktionen, negiert wird ueber 0.0 - x, peekf64 wird vor der Verwendung in
+// eine Variable geschrieben.
+
+// ── Konstanten und Hilfen ────────────────────────────────────────────────────
+
+fn _plZero(): f64 { return 0.0; }
+fn _plOne(): f64  { return 1.0; }
+fn _plNeg(x: f64): f64 { return 0.0 - x; }
+// Relativer Abstand, unterhalb dessen ein Koeffizient als null gilt (Euklid,
+// Sturm). Die Skalierung ist die groesste Betragsstelle des Polynoms.
+fn _plRelEps(): f64 { return 0.00000000001; }   // 1e-11
+
+fn _plGet(a: int64, i: int64): f64 {
+  var v: f64 := peekf64(a + i * 8);
+  return v;
+}
+
+fn _plSet(a: int64, i: int64, v: f64): void {
+  pokef64(a + i * 8, v);
+}
+
+fn _plZeroF(a: int64, n: int64): void {
+  var i: int64 := 0;
+  while (i < n) {
+    pokef64(a + i * 8, _plZero());
+    i := i + 1;
+  }
+}
+
+fn _plCopyF(src: int64, dst: int64, n: int64): void {
+  var i: int64 := 0;
+  while (i < n) {
+    _plSet(dst, i, _plGet(src, i));
+    i := i + 1;
+  }
+}
+
+// Groesste Betragsstelle; Grundlage des relativen Abstands.
+fn _plMaxAbs(c: int64, n: int64): f64 {
+  var m: f64 := _plZero();
+  var i: int64 := 0;
+  while (i < n) {
+    var v: f64 := AbsF64(_plGet(c, i));
+    if (v > m) { m := v; }
+    i := i + 1;
+  }
+  return m;
+}
+
+// Toleranz fuer das Paar a, b: relativ zur groessten Betragsstelle beider.
+fn _plTolFor(a: int64, na: int64, b: int64, nb: int64): f64 {
+  var m: f64 := _plMaxAbs(a, na);
+  var mb: f64 := _plMaxAbs(b, nb);
+  if (mb > m) { m := mb; }
+  return m * _plRelEps();
+}
+
+// Ueberlappung zweier Speicherbereiche aus n f64-Werten bzw. n Rat-Paaren.
+fn _plOverlap(p: int64, np: int64, q: int64, nq: int64, stride: int64): bool {
+  if (np < 1 || nq < 1) { return false; }
+  if (p + np * stride <= q) { return false; }
+  if (q + nq * stride <= p) { return false; }
+  return true;
+}
+
+// Null im Sinne der Toleranz: |x| <= tol.
+fn _plSmall(x: f64, tol: f64): bool {
+  return AbsF64(x) <= tol;
+}
+
+// ── Grad ─────────────────────────────────────────────────────────────────────
+
+// Echter Grad: Index der hoechsten Stelle mit |c| > tol. -1 fuer das Nullpolynom.
+pub fn PolyDegreeTol(c: int64, n: int64, tol: f64): int64 {
+  var d: int64 := n - 1;
+  while (d >= 0) {
+    if (!_plSmall(_plGet(c, d), tol)) { return d; }
+    d := d - 1;
+  }
+  return -1;
+}
+
+// Exakter Grad: nur echte Nullen werden abgezogen.
+pub fn PolyDegree(c: int64, n: int64): int64 {
+  return PolyDegreeTol(c, n, _plZero());
+}
+
+// ── Auswertung ───────────────────────────────────────────────────────────────
+
+// p(x) nach Horner. Fuer n < 1 ist das Ergebnis 0.
+pub fn PolyEval(c: int64, n: int64, x: f64): f64 {
+  if (n < 1) { return _plZero(); }
+  var r: f64 := _plGet(c, n - 1);
+  var i: int64 := n - 2;
+  while (i >= 0) {
+    r := r * x + _plGet(c, i);
+    i := i - 1;
+  }
+  return r;
+}
+
+// Wert und Ableitung in einem Durchlauf. Ausgaben sind Adressen von je einem f64.
+pub fn PolyEvalDeriv(c: int64, n: int64, x: f64, outVal: int64, outDeriv: int64): void {
+  var p: f64 := _plZero();
+  var d: f64 := _plZero();
+  if (n >= 1) { p := _plGet(c, n - 1); }
+  var i: int64 := n - 2;
+  while (i >= 0) {
+    d := d * x + p;
+    p := p * x + _plGet(c, i);
+    i := i - 1;
+  }
+  pokef64(outVal, p);
+  pokef64(outDeriv, d);
+}
+
+// ── Grundrechnung ────────────────────────────────────────────────────────────
+
+// out bekommt max(na, nb) Koeffizienten; fehlende Stellen zaehlen als 0.
+pub fn PolyAdd(a: int64, na: int64, b: int64, nb: int64, out: int64): void {
+  var m: int64 := na;
+  if (nb > na) { m := nb; }
+  var i: int64 := 0;
+  while (i < m) {
+    var x: f64 := _plZero();
+    var y: f64 := _plZero();
+    if (i < na) { x := _plGet(a, i); }
+    if (i < nb) { y := _plGet(b, i); }
+    _plSet(out, i, x + y);
+    i := i + 1;
+  }
+}
+
+// out = a - b, Laenge max(na, nb) wie PolyAdd.
+pub fn PolySub(a: int64, na: int64, b: int64, nb: int64, out: int64): void {
+  var m: int64 := na;
+  if (nb > na) { m := nb; }
+  var i: int64 := 0;
+  while (i < m) {
+    var x: f64 := _plZero();
+    var y: f64 := _plZero();
+    if (i < na) { x := _plGet(a, i); }
+    if (i < nb) { y := _plGet(b, i); }
+    _plSet(out, i, x - y);
+    i := i + 1;
+  }
+}
+
+// out = s * a; out hat n Koeffizienten.
+pub fn PolyScale(a: int64, n: int64, s: f64, out: int64): void {
+  var i: int64 := 0;
+  while (i < n) {
+    _plSet(out, i, _plGet(a, i) * s);
+    i := i + 1;
+  }
+}
+
+// Faltung. out braucht na + nb - 1 Plaetze und darf weder a noch b treffen.
+pub fn PolyMul(a: int64, na: int64, b: int64, nb: int64, out: int64): bool {
+  if (na < 1 || nb < 1) { return false; }
+  var m: int64 := na + nb - 1;
+  if (_plOverlap(out, m, a, na, 8)) { return false; }
+  if (_plOverlap(out, m, b, nb, 8)) { return false; }
+  _plZeroF(out, m);
+  var i: int64 := 0;
+  while (i < na) {
+    var j: int64 := 0;
+    while (j < nb) {
+      var cur: f64 := _plGet(out, i + j);
+      _plSet(out, i + j, cur + _plGet(a, i) * _plGet(b, j));
+      j := j + 1;
+    }
+    i := i + 1;
+  }
+  return true;
+}
+
+// ── Division ─────────────────────────────────────────────────────────────────
+
+// Division mit Rest mit Toleranz tol: Koeffizienten mit |x| <= tol gelten als
+// null, sowohl beim Fuehrungsglied des Divisors als auch im Rest. outQ und
+// outR haben je na Plaetze und werden vollstaendig geschrieben (Nullen oben).
+pub fn PolyDivModTol(a: int64, na: int64, b: int64, nb: int64, tol: f64, outQ: int64, outR: int64): bool {
+  if (na < 1 || nb < 1) { return false; }
+  if (_plOverlap(outQ, na, a, na, 8)) { return false; }
+  if (_plOverlap(outQ, na, b, nb, 8)) { return false; }
+  if (_plOverlap(outR, na, a, na, 8)) { return false; }
+  if (_plOverlap(outR, na, b, nb, 8)) { return false; }
+  if (_plOverlap(outQ, na, outR, na, 8)) { return false; }
+  var db: int64 := PolyDegreeTol(b, nb, tol);
+  if (db < 0) { return false; }
+  var lb: f64 := _plGet(b, db);
+  var rem: int64 := alloc(na * 8);
+  if (rem == 0) { return false; }
+  _plCopyF(a, rem, na);
+  _plZeroF(outQ, na);
+  _plZeroF(outR, na);
+  var k: int64 := na - 1 - db;
+  while (k >= 0) {
+    var coef: f64 := _plGet(rem, k + db) / lb;
+    _plSet(outQ, k, coef);
+    var j: int64 := 0;
+    while (j <= db) {
+      _plSet(rem, k + j, _plGet(rem, k + j) - coef * _plGet(b, j));
+      j := j + 1;
+    }
+    _plSet(rem, k + db, _plZero());
+    k := k - 1;
+  }
+  var lim: int64 := db;
+  if (na < db) { lim := na; }
+  var r: int64 := 0;
+  while (r < lim) {
+    var v: f64 := _plGet(rem, r);
+    if (_plSmall(v, tol)) { v := _plZero(); }
+    _plSet(outR, r, v);
+    r := r + 1;
+  }
+  free(rem, na * 8);
+  return true;
+}
+
+// Division mit Rest, exakte Nullen.
+pub fn PolyDivMod(a: int64, na: int64, b: int64, nb: int64, outQ: int64, outR: int64): bool {
+  return PolyDivModTol(a, na, b, nb, _plZero(), outQ, outR);
+}
+
+// Synthetische Division durch (x - r): c = (x - r) * q + rem.
+// outQ hat n - 1 Plaetze (fuer n = 1 wird nichts geschrieben). Rest nach outRem.
+pub fn PolyDivLinear(c: int64, n: int64, r: f64, outQ: int64, outRem: int64): bool {
+  if (n < 1) { return false; }
+  if (n >= 2 && _plOverlap(outQ, n - 1, c, n, 8)) { return false; }
+  var b: f64 := _plGet(c, n - 1);
+  var i: int64 := n - 2;
+  while (i >= 0) {
+    _plSet(outQ, i, b);
+    b := _plGet(c, i) + r * b;
+    i := i - 1;
+  }
+  pokef64(outRem, b);
+  return true;
+}
+
+// ── Ableitung und Stammfunktion ──────────────────────────────────────────────
+
+// out hat n - 1 Plaetze (bei n <= 1 entsteht das Nullpolynom, nichts wird geschrieben).
+// Darf mit c zusammenfallen: aufsteigend gelesen, ein Index wird erst nach dem Lesen ueberschrieben.
+pub fn PolyDeriv(c: int64, n: int64, out: int64): void {
+  var i: int64 := 1;
+  while (i < n) {
+    _plSet(out, i - 1, _plGet(c, i) * (i as f64));
+    i := i + 1;
+  }
+}
+
+// Stammfunktion mit Konstante k: out[0] = k, out[i + 1] = c[i] / (i + 1). Plaetze: n + 1.
+pub fn PolyIntegrate(c: int64, n: int64, k: f64, out: int64): bool {
+  if (n < 1) { return false; }
+  if (_plOverlap(out, n + 1, c, n, 8)) { return false; }
+  _plSet(out, 0, k);
+  var i: int64 := 0;
+  while (i < n) {
+    _plSet(out, i + 1, _plGet(c, i) / ((i + 1) as f64));
+    i := i + 1;
+  }
+  return true;
+}
+
+// ── GCD und quadratfreier Teil ───────────────────────────────────────────────
+
+// Euklidischer Algorithmus mit Toleranz. out hat max(na, nb) Plaetze und wird
+// vollstaendig geschrieben: der monische GCD ist vorn, der Rest ist Null. Beide
+// Eingaben Null ergibt Null.
+pub fn PolyGcdTol(a: int64, na: int64, b: int64, nb: int64, tol: f64, out: int64): bool {
+  if (na < 1 || nb < 1) { return false; }
+  var cap: int64 := na;
+  if (nb > cap) { cap := nb; }
+  var u: int64 := alloc(cap * 8);
+  var v: int64 := alloc(cap * 8);
+  var w: int64 := alloc(cap * 8);
+  var q: int64 := alloc(cap * 8);
+  if (u == 0 || v == 0 || w == 0 || q == 0) { return false; }
+  _plZeroF(u, cap);
+  _plZeroF(v, cap);
+  _plCopyF(a, u, na);
+  _plCopyF(b, v, nb);
+  while (PolyDegreeTol(v, cap, tol) >= 0) {
+    if (!PolyDivModTol(u, cap, v, cap, tol, q, w)) { return false; }
+    _plCopyF(v, u, cap);
+    _plCopyF(w, v, cap);
+  }
+  var du: int64 := PolyDegreeTol(u, cap, tol);
+  _plZeroF(out, cap);
+  if (du >= 0) {
+    var lead: f64 := _plGet(u, du);
+    var i: int64 := 0;
+    while (i <= du) {
+      _plSet(out, i, _plGet(u, i) / lead);
+      i := i + 1;
+    }
+  }
+  free(u, cap * 8); free(v, cap * 8); free(w, cap * 8); free(q, cap * 8);
+  return true;
+}
+
+// Groesster gemeinsamer Teiler, exakte Nullen (mit Toleranz 0).
+pub fn PolyGcd(a: int64, na: int64, b: int64, nb: int64, out: int64): bool {
+  return PolyGcdTol(a, na, b, nb, _plZero(), out);
+}
+
+// Quadratfreier Teil p / gcd(p, p'). out hat n Plaetze; Nullen oben.
+// Ergebnis: dieselben Nullstellen wie p, jede nur einfach.
+pub fn PolySquareFree(c: int64, n: int64, out: int64): bool {
+  if (n < 1) { return false; }
+  var tol: f64 := _plTolFor(c, n, c, n) ;
+  var d: int64 := alloc(n * 8);
+  var g: int64 := alloc(n * 8);
+  var qq: int64 := alloc(n * 8);
+  if (d == 0 || g == 0 || qq == 0) { return false; }
+  _plZeroF(d, n);
+  PolyDeriv(c, n, d);
+  var ok: bool := PolyGcdTol(c, n, d, n, tol, g);
+  if (ok) {
+    var rr: int64 := alloc(n * 8);
+    if (rr == 0) { return false; }
+    ok := PolyDivModTol(c, n, g, n, tol, qq, rr);
+    _plCopyF(qq, out, n);
+    free(rr, n * 8);
+  }
+  free(d, n * 8); free(g, n * 8); free(qq, n * 8);
+  return ok;
+}
+
+// ── Aufbau aus Nullstellen und Begleitmatrix ─────────────────────────────────
+
+// Monisches Polynom prod (x - r_i) mit k Wurzeln. out hat k + 1 Plaetze.
+pub fn PolyFromRoots(r: int64, k: int64, out: int64): bool {
+  if (k < 0) { return false; }
+  _plZeroF(out, k + 1);
+  _plSet(out, 0, _plOne());
+  var m: int64 := 0;
+  while (m < k) {
+    var root: f64 := _plGet(r, m);
+    _plSet(out, m + 1, _plGet(out, m));
+    var j: int64 := m;
+    while (j >= 1) {
+      _plSet(out, j, _plGet(out, j - 1) - root * _plGet(out, j));
+      j := j - 1;
+    }
+    _plSet(out, 0, _plNeg(root * _plGet(out, 0)));
+    m := m + 1;
+  }
+  return true;
+}
+
+// Begleitmatrix des monischen Teils von p (Grad d >= 1), d-mal-d, Zeilen-Haupt.
+// Ihre Eigenwerte sind die Nullstellen von p.
+pub fn PolyCompanion(c: int64, n: int64, out: int64): bool {
+  var d: int64 := PolyDegree(c, n);
+  if (d < 1) { return false; }
+  var lead: f64 := _plGet(c, d);
+  _plZeroF(out, d * d);
+  var i: int64 := 1;
+  while (i < d) {
+    _plSet(out, i * d + (i - 1), _plOne());
+    i := i + 1;
+  }
+  i := 0;
+  while (i < d) {
+    _plSet(out, i * d + (d - 1), _plNeg(_plGet(c, i) / lead));
+    i := i + 1;
+  }
+  return true;
+}
+
+// Alle Nullstellen (reell und komplex) als Eigenwerte der Begleitmatrix ueber
+// DecompEigenGeneral. outRe und outIm haben je d Plaetze; ein komplexes Paar
+// erscheint in zwei aufeinanderfolgenden Eintraegen.
+pub fn PolyRootsComplex(c: int64, n: int64, outRe: int64, outIm: int64): bool {
+  var d: int64 := PolyDegree(c, n);
+  if (d < 1) { return false; }
+  var comp: int64 := alloc(d * d * 8);
+  if (comp == 0) { return false; }
+  var ok: bool := PolyCompanion(c, n, comp);
+  if (ok) { ok := DecompEigenGeneral(comp, d, outRe, outIm); }
+  free(comp, d * d * 8);
+  return ok;
+}
+
+// ── Sturm und reelle Nullstellen ─────────────────────────────────────────────
+
+// Sturmsche Kette von p. Speicher: chain hat (n + 1) * n f64, degs hat n + 1
+// int64. Rueckgabe ist die Kettenlaenge.
+fn _plSturmChain(c: int64, n: int64, tol: f64, chain: int64, degs: int64): int64 {
+  var stride: int64 := n * 8;
+  _plCopyF(c, chain, n);
+  var d0: int64 := PolyDegreeTol(chain, n, tol);
+  if (d0 < 0) { return 0; }
+  poke64(degs, d0);
+  var len: int64 := 1;
+  // p' in den zweiten Platz
+  _plZeroF(chain + stride, n);
+  PolyDeriv(chain, n, chain + stride);
+  var d1: int64 := PolyDegreeTol(chain + stride, n, tol);
+  if (d1 < 0) { return 1; }
+  poke64(degs + 8, d1);
+  len := 2;
+  var rem: int64 := alloc(n * 8);
+  var quo: int64 := alloc(n * 8);
+  if (rem == 0 || quo == 0) { return 0; }
+  while (true) {
+    var k: int64 := len - 1;
+    var dk: int64 := peek64(degs + k * 8);
+    if (dk < 1) { break; }
+    if (len >= n + 1) { break; }
+    var pk1: int64 := chain + (k - 1) * stride;
+    var pk: int64 := chain + k * stride;
+    var nxt: int64 := chain + (k + 1) * stride;
+    if (!PolyDivModTol(pk1, n, pk, n, tol, quo, rem)) { return 0; }
+    // p_{k+1} = -rem
+    var i: int64 := 0;
+    while (i < n) {
+      _plSet(nxt, i, _plNeg(_plGet(rem, i)));
+      i := i + 1;
+    }
+    var dn: int64 := PolyDegreeTol(nxt, n, tol);
+    if (dn < 0) { break; }
+    poke64(degs + (k + 1) * 8, dn);
+    len := len + 1;
+  }
+  free(rem, n * 8);
+  free(quo, n * 8);
+  return len;
+}
+
+// Vorzeichenwechsel der Kette an x (Nullen werden uebersprungen).
+fn _plSignChanges(chain: int64, len: int64, n: int64, x: f64): int64 {
+  var stride: int64 := n * 8;
+  var changes: int64 := 0;
+  var prev: f64 := _plZero();
+  var i: int64 := 0;
+  while (i < len) {
+    var v: f64 := PolyEval(chain + i * stride, n, x);
+    if (v != _plZero()) {
+      if (prev != _plZero()) {
+        if ((v > _plZero()) != (prev > _plZero())) { changes := changes + 1; }
+      }
+      prev := v;
+    }
+    i := i + 1;
+  }
+  return changes;
+}
+
+// Anzahl der verschiedenen reellen Nullstellen von p im Intervall (lo, hi].
+// Die Intervallenden duerfen keine Nullstellen sein. -1 bei Fehler (n < 1, lo > hi).
+pub fn PolySturmCount(c: int64, n: int64, lo: f64, hi: f64): int64 {
+  if (n < 1) { return -1; }
+  if (lo > hi) { return -1; }
+  var tol: f64 := _plTolFor(c, n, c, n);
+  var chain: int64 := alloc((n + 1) * n * 8);
+  var degs: int64 := alloc((n + 1) * 8);
+  if (chain == 0 || degs == 0) { return -1; }
+  _plZeroF(chain, (n + 1) * n);
+  var len: int64 := _plSturmChain(c, n, tol, chain, degs);
+  var res: int64 := -1;
+  if (len >= 1) {
+    res := _plSignChanges(chain, len, n, lo) - _plSignChanges(chain, len, n, hi);
+  }
+  free(chain, (n + 1) * n * 8);
+  free(degs, (n + 1) * 8);
+  return res;
+}
+
+// Reelle Nullstellen von p ohne Vielfachheiten, aufsteigend in outRoots.
+// Rueckgabe ist die Anzahl (Obergrenze maxRoots); -1 wenn maxRoots nicht reicht
+// oder bei Fehler. Vorgehen: quadratfreier Teil, Cauchy-Schranke als Startintervall,
+// Sturm-Zaehlung je Teilintervall, Bisektion bis Zaehlung 1, danach Newton auf dem
+// quadratfreien Teil innerhalb des isolierenden Intervalls.
+pub fn PolyRealRoots(c: int64, n: int64, outRoots: int64, maxRoots: int64): int64 {
+  if (n < 1) { return -1; }
+  var d: int64 := PolyDegree(c, n);
+  if (d < 0) { return -1; }
+  if (d == 0) { return 0; }
+  var q: int64 := alloc(n * 8);
+  if (q == 0) { return -1; }
+  if (!PolySquareFree(c, n, q)) { free(q, n * 8); return -1; }
+  var dq: int64 := PolyDegree(q, n);
+  // Cauchy-Schranke: alle Nullstellen liegen in |x| < 1 + max |c_i / c_d|
+  var lead: f64 := _plGet(q, dq);
+  var mx: f64 := _plZero();
+  var i: int64 := 0;
+  while (i < dq) {
+    var v: f64 := AbsF64(_plGet(q, i) / lead);
+    if (v > mx) { mx := v; }
+    i := i + 1;
+  }
+  var bound: f64 := _plOne() + mx;
+  var stackCap: int64 := n + 2;
+  var stack: int64 := alloc(stackCap * 24);
+  var ev: int64 := alloc(16);
+  if (stack == 0 || ev == 0) { free(q, n * 8); return -1; }
+  var found: int64 := 0;
+  var sp: int64 := 0;
+  var total: int64 := PolySturmCount(q, n, _plNeg(bound), bound);
+  var fail: bool := false;
+  if (total < 0) { fail := true; }
+  if (!fail && total > 0) {
+    _plSetStack(stack, sp, _plNeg(bound), bound, total);
+    sp := 1;
+  }
+  while (sp > 0 && !fail) {
+    sp := sp - 1;
+    var lo: f64 := _plStackLo(stack, sp);
+    var hi: f64 := _plStackHi(stack, sp);
+    var k: int64 := _plStackK(stack, sp);
+    if (k == 1) {
+      var it: int64 := 0;
+      while (it < 200) {
+        var mid: f64 := (lo + hi) / 2.0;
+        var km: int64 := PolySturmCount(q, n, lo, mid);
+        if (km < 0) { fail := true; }
+        if (km == 1) { hi := mid; } else { lo := mid; }
+        it := it + 1;
+      }
+      var x: f64 := (lo + hi) / 2.0;
+      // Newton auf dem quadratfreien Teil, nur innerhalb des Isolationsintervalls
+      var step: int64 := 0;
+      while (step < 8) {
+        PolyEvalDeriv(q, n, x, ev, ev + 8);
+        var fv: f64 := peekf64(ev);
+        var dv: f64 := peekf64(ev + 8);
+        if (dv == _plZero()) { step := 8; }
+        else {
+          var xn: f64 := x - fv / dv;
+          if (xn >= lo && xn <= hi) { x := xn; }
+          step := step + 1;
+        }
+      }
+      if (found >= maxRoots) { fail := true; }
+      else {
+        pokef64(outRoots + found * 8, x);
+        found := found + 1;
+      }
+    } else {
+      var mid: f64 := (lo + hi) / 2.0;
+      var kl: int64 := PolySturmCount(q, n, lo, mid);
+      var kr: int64 := PolySturmCount(q, n, mid, hi);
+      if (kl < 0 || kr < 0) { fail := true; }
+      if (kl > 0) { _plSetStack(stack, sp, lo, mid, kl); sp := sp + 1; }
+      if (kr > 0) { _plSetStack(stack, sp, mid, hi, kr); sp := sp + 1; }
+    }
+  }
+  free(stack, stackCap * 24);
+  free(ev, 16);
+  free(q, n * 8);
+  if (fail) { return -1; }
+  // aufsteigend sortieren (Einfuegesortierung, kleine Anzahl)
+  var a: int64 := 1;
+  while (a < found) {
+    var key: f64 := _plGet(outRoots, a);
+    var b: int64 := a - 1;
+    while (b >= 0 && _plGet(outRoots, b) > key) {
+      _plSet(outRoots, b + 1, _plGet(outRoots, b));
+      b := b - 1;
+    }
+    _plSet(outRoots, b + 1, key);
+    a := a + 1;
+  }
+  return found;
+}
+
+fn _plSetStack(stack: int64, sp: int64, lo: f64, hi: f64, k: int64): void {
+  pokef64(stack + sp * 24, lo);
+  pokef64(stack + sp * 24 + 8, hi);
+  poke64(stack + sp * 24 + 16, k);
+}
+
+fn _plStackLo(stack: int64, sp: int64): f64 {
+  var v: f64 := peekf64(stack + sp * 24);
+  return v;
+}
+
+fn _plStackHi(stack: int64, sp: int64): f64 {
+  var v: f64 := peekf64(stack + sp * 24 + 8);
+  return v;
+}
+
+fn _plStackK(stack: int64, sp: int64): int64 {
+  return peek64(stack + sp * 24 + 16);
+}
+
+// ── Exakte Rationalrechnung ──────────────────────────────────────────────────
+//
+// Koeffizienten als Rat-Paare (16 Byte). Dieselbe Rechnung wie die f64-Fassung
+// oben (PolyDivModTol, PolyGcdTol): Division mit Rest und Euklid. Die Stellen
+// sind getrennt, weil ein Rundungsfehler bei f64 aus einem Faktor einen
+// Fast-Faktor macht; exakt gilt die Aussage ohne Toleranz.
+
+fn _plRatGet(a: int64, i: int64): Rat {
+  return RatNew(peek64(a + i * 16), peek64(a + i * 16 + 8));
+}
+
+fn _plRatSet(a: int64, i: int64, r: Rat): void {
+  poke64(a + i * 16, RatNum(r));
+  poke64(a + i * 16 + 8, RatDen(r));
+}
+
+fn _plRatZeroAll(a: int64, n: int64): void {
+  var i: int64 := 0;
+  while (i < n) {
+    _plRatSet(a, i, RatZero());
+    i := i + 1;
+  }
+}
+
+fn _plRatDegree(c: int64, n: int64): int64 {
+  var d: int64 := n - 1;
+  while (d >= 0) {
+    if (!RatIsZero(_plRatGet(c, d))) { return d; }
+    d := d - 1;
+  }
+  return -1;
+}
+
+// Division mit Rest, exakt. outQ und outR haben je na Rat-Paare; Ueberlauf
+// liefert false.
+pub fn PolyRatDivMod(a: int64, na: int64, b: int64, nb: int64, outQ: int64, outR: int64): bool {
+  if (na < 1 || nb < 1) { return false; }
+  if (_plOverlap(outQ, na, a, na, 16)) { return false; }
+  if (_plOverlap(outQ, na, b, nb, 16)) { return false; }
+  if (_plOverlap(outR, na, a, na, 16)) { return false; }
+  if (_plOverlap(outR, na, b, nb, 16)) { return false; }
+  if (_plOverlap(outQ, na, outR, na, 16)) { return false; }
+  var db: int64 := _plRatDegree(b, nb);
+  if (db < 0) { return false; }
+  var lb: Rat := _plRatGet(b, db);
+  var rem: int64 := alloc(na * 16);
+  if (rem == 0) { return false; }
+  var i: int64 := 0;
+  while (i < na) {
+    _plRatSet(rem, i, _plRatGet(a, i));
+    i := i + 1;
+  }
+  _plRatZeroAll(outQ, na);
+  _plRatZeroAll(outR, na);
+  var ok: bool := true;
+  var k: int64 := na - 1 - db;
+  while (k >= 0 && ok) {
+    var coef: Rat := RatDiv(_plRatGet(rem, k + db), lb);
+    if (!RatIsValid(coef)) { ok := false; } else {
+      _plRatSet(outQ, k, coef);
+      var j: int64 := 0;
+      while (j <= db && ok) {
+        var nv: Rat := RatSub(_plRatGet(rem, k + j), RatMul(coef, _plRatGet(b, j)));
+        if (!RatIsValid(nv)) { ok := false; }
+        _plRatSet(rem, k + j, nv);
+        j := j + 1;
+      }
+    }
+    k := k - 1;
+  }
+  var lim: int64 := db;
+  if (na < db) { lim := na; }
+  var r: int64 := 0;
+  while (r < lim) {
+    _plRatSet(outR, r, _plRatGet(rem, r));
+    r := r + 1;
+  }
+  free(rem, na * 16);
+  return ok;
+}
+
+// Synthetische Division durch (x - p/q) exakt. outQ hat n - 1 Rat-Paare; der
+// Rest ist die Rueckgabe. Ueberlauf liefert NaR (Nenner 0).
+fn _plRatSynth(c: int64, n: int64, root: Rat, outQ: int64): Rat {
+  var b: Rat := _plRatGet(c, n - 1);
+  var i: int64 := n - 2;
+  while (i >= 0) {
+    _plRatSet(outQ, i, b);
+    b := RatAdd(_plRatGet(c, i), RatMul(root, b));
+    i := i - 1;
+  }
+  return b;
+}
+
+// Monischer ggT ueber Q. out hat max(na, nb) Rat-Paare, vollstaendig geschrieben.
+pub fn PolyRatGcd(a: int64, na: int64, b: int64, nb: int64, out: int64): bool {
+  if (na < 1 || nb < 1) { return false; }
+  var cap: int64 := na;
+  if (nb > cap) { cap := nb; }
+  var u: int64 := alloc(cap * 16);
+  var v: int64 := alloc(cap * 16);
+  var w: int64 := alloc(cap * 16);
+  var q: int64 := alloc(cap * 16);
+  if (u == 0 || v == 0 || w == 0 || q == 0) { return false; }
+  _plRatZeroAll(u, cap);
+  _plRatZeroAll(v, cap);
+  var i: int64 := 0;
+  while (i < na) { _plRatSet(u, i, _plRatGet(a, i)); i := i + 1; }
+  i := 0;
+  while (i < nb) { _plRatSet(v, i, _plRatGet(b, i)); i := i + 1; }
+  var ok: bool := true;
+  while (ok && _plRatDegree(v, cap) >= 0) {
+    if (!PolyRatDivMod(u, cap, v, cap, q, w)) { ok := false; }
+    else {
+      i := 0;
+      while (i < cap) {
+        _plRatSet(u, i, _plRatGet(v, i));
+        _plRatSet(v, i, _plRatGet(w, i));
+        i := i + 1;
+      }
+    }
+  }
+  _plRatZeroAll(out, cap);
+  var du: int64 := _plRatDegree(u, cap);
+  if (ok && du >= 0) {
+    var lead: Rat := _plRatGet(u, du);
+    i := 0;
+    while (i <= du && ok) {
+      var nv: Rat := RatDiv(_plRatGet(u, i), lead);
+      if (!RatIsValid(nv)) { ok := false; }
+      _plRatSet(out, i, nv);
+      i := i + 1;
+    }
+  }
+  free(u, cap * 16); free(v, cap * 16); free(w, cap * 16); free(q, cap * 16);
+  return ok;
+}
+
+// Inhalt: ggT der Zaehler geteilt durch kgV der Nenner aller Koeffizienten.
+// Nullpolynom: 0. Ueberlauf: Nenner 0 (NaR).
+pub fn PolyRatContent(c: int64, n: int64): Rat {
+  var g: int64 := 0;
+  var lv: int64 := 1;
+  var i: int64 := 0;
+  while (i < n) {
+    var r: Rat := _plRatGet(c, i);
+    if (!RatIsZero(r)) {
+      g := GCD(g, RatNum(r));
+      var d: int64 := RatDen(r);
+      var t: Rat := RatMul(RatFromInt(lv / GCD(lv, d)), RatFromInt(d));
+      if (!RatIsValid(t)) { return RatNew(0, 0); }
+      lv := RatNum(t);
+    }
+    i := i + 1;
+  }
+  if (g == 0) { return RatZero(); }
+  return RatNew(g, lv);
+}
+
+// Primitiver Teil: c / Inhalt. Danach sind alle Koeffizienten ganzzahlig mit ggT 1.
+pub fn PolyRatPrimitive(c: int64, n: int64, out: int64): bool {
+  var t: Rat := PolyRatContent(c, n);
+  if (!RatIsValid(t)) { return false; }
+  if (RatIsZero(t)) { return false; }
+  var i: int64 := 0;
+  while (i < n) {
+    var v: Rat := RatDiv(_plRatGet(c, i), t);
+    if (!RatIsValid(v)) { return false; }
+    _plRatSet(out, i, v);
+    i := i + 1;
+  }
+  return true;
+}
+
+// Teiler von m > 0 (aufsteigend) in buf, Kapazitaet cap. Rueckgabe Anzahl, -1 bei Fehler.
+fn _plDivisors(m: int64, buf: int64, cap: int64): int64 {
+  var cnt: int64 := 0;
+  var d: int64 := 1;
+  while (d * d <= m) {
+    if (m % d == 0) {
+      if (buf != 0) {
+        if (cnt >= cap) { return -1; }
+        poke64(buf + cnt * 8, d);
+      }
+      cnt := cnt + 1;
+      var e: int64 := m / d;
+      if (e != d) {
+        if (buf != 0) {
+          if (cnt >= cap) { return -1; }
+          poke64(buf + cnt * 8, e);
+        }
+        cnt := cnt + 1;
+      }
+    }
+    d := d + 1;
+  }
+  return cnt;
+}
+
+// Auswertung des ganzzahligen Polynoms prim (Nenner 1) an num/den, exakt.
+// Rueckgabe: Rat-Wert, NaR bei Ueberlauf.
+fn _plRatEvalAt(c: int64, n: int64, x: Rat): Rat {
+  var r: Rat := _plRatGet(c, n - 1);
+  var i: int64 := n - 2;
+  while (i >= 0) {
+    r := RatAdd(RatMul(r, x), _plRatGet(c, i));
+    if (!RatIsValid(r)) { return r; }
+    i := i - 1;
+  }
+  return r;
+}
+
+// Rationalwurzelsatz: alle rationalen Nullstellen von c, jede einmal, als
+// Zaehler/Nenner (gekuerzt, Nenner > 0) in outNum und outDen (je int64). Rueckgabe
+// ist die Gesamtzahl; geschrieben werden hoechstens max. -1 bei Fehler (Nullpolynom,
+// Ueberlauf bei der Auswertung, zu grosse Teilerliste).
+//
+// Kandidaten: p/q mit p | a_k (kleinster nicht verschwindender Koeffizient) und
+// q | a_d (Leitkoeffizient), beide Vorzeichen. Die Null wird gesondert geprueft,
+// falls a_0 = 0. Die Teiler kommen aus Probedivision bis sqrt, also exakt und
+// bei Koeffizienten bis etwa 10^12 zuegig.
+// shortcut: Probedivision bis sqrt(|a|), bei Koeffizienten um 10^18 zu langsam; Pollard-Rho fehlt, Upgrade mit std.prime, wenn gebraucht
+pub fn PolyRatRationalRoots(c: int64, n: int64, outNum: int64, outDen: int64, max: int64): int64 {
+  if (n < 1) { return -1; }
+  var prim: int64 := alloc(n * 16);
+  if (prim == 0) { return -1; }
+  if (!PolyRatPrimitive(c, n, prim)) { free(prim, n * 16); return -1; }
+  var dd: int64 := _plRatDegree(prim, n);
+  if (dd < 1) { free(prim, n * 16); if (dd == 0) { return 0; } return -1; }
+  // niedrigster nichtverschwindender Koeffizient
+  var k: int64 := 0;
+  while (RatIsZero(_plRatGet(prim, k))) { k := k + 1; }
+  var ak: int64 := RatNum(_plRatGet(prim, k));
+  var an: int64 := RatNum(_plRatGet(prim, dd));
+  var ap: int64 := Abs64(ak);
+  var aq: int64 := Abs64(an);
+  var nP: int64 := _plDivisors(ap, 0, 0);
+  var nQ: int64 := _plDivisors(aq, 0, 0);
+  if (nP < 1 || nQ < 1) { free(prim, n * 16); return -1; }
+  var bufP: int64 := alloc(nP * 8);
+  var bufQ: int64 := alloc(nQ * 8);
+  if (bufP == 0 || bufQ == 0) { free(prim, n * 16); return -1; }
+  _plDivisors(ap, bufP, nP);
+  _plDivisors(aq, bufQ, nQ);
+  var found: int64 := 0;
+  var fail: bool := false;
+  // Null als Wurzel, falls a_0 = 0
+  if (k > 0) {
+    if (found < max) { poke64(outNum, 0); poke64(outDen + 0, 1); }
+    found := found + 1;
+  }
+  var ip: int64 := 0;
+  while (ip < nP && !fail) {
+    var iq: int64 := 0;
+    while (iq < nQ && !fail) {
+      var p: int64 := peek64(bufP + ip * 8);
+      var q: int64 := peek64(bufQ + iq * 8);
+      if (GCD(p, q) == 1) {
+        var s: int64 := 0;
+        while (s < 2) {
+          var num: int64 := p;
+          if (s == 1) { num := 0 - p; }
+          var x: Rat := RatNew(num, q);
+          var val: Rat := _plRatEvalAt(prim, dd + 1, x);
+          if (!RatIsValid(val)) { fail := true; } else if (RatIsZero(val)) {
+            if (found < max) {
+              poke64(outNum + found * 8, RatNum(x));
+              poke64(outDen + found * 8, RatDen(x));
+            }
+            found := found + 1;
+          }
+          s := s + 1;
+        }
+      }
+      iq := iq + 1;
+    }
+    ip := ip + 1;
+  }
+  free(bufP, nP * 8); free(bufQ, nQ * 8); free(prim, n * 16);
+  if (fail) { return -1; }
+  return found;
+}
+
+// Abspaltung aller rationalen Linearfaktoren (x - num/den) samt Vielfachheit.
+// outFactors: je Faktor ein Paar (num, den) mit 16 Byte. outRest: n Rat-Paare,
+// das Restpolynom ohne die Faktoren (Grad siehe PolyRatDegree-Logik: fuehrende
+// Nullen zaehlen nicht). Rueckgabe: Anzahl der Faktoren, -1 bei Fehler oder wenn
+// max nicht reicht.
+pub fn PolyRatFactorLinear(c: int64, n: int64, outFactors: int64, max: int64, outRest: int64): int64 {
+  if (n < 1) { return -1; }
+  var cur: int64 := alloc(n * 16);
+  var nxt: int64 := alloc(n * 16);
+  var rts: int64 := alloc(16);
+  if (cur == 0 || nxt == 0 || rts == 0) { return -1; }
+  var i: int64 := 0;
+  while (i < n) { _plRatSet(cur, i, _plRatGet(c, i)); i := i + 1; }
+  var curN: int64 := n;
+  var count: int64 := 0;
+  var fail: bool := false;
+  var more: bool := true;
+  while (more && !fail) {
+    var dc: int64 := _plRatDegree(cur, curN);
+    if (dc < 1) { more := false; }
+    else {
+      var r: int64 := PolyRatRationalRoots(cur, curN, rts, rts + 8, 1);
+      // r zaehlt alle Wurzeln, geschrieben wird nur die erste (max = 1)
+      if (r < 0) { fail := true; }
+      else if (r == 0) { more := false; }
+      else {
+        var rn: int64 := peek64(rts);
+        var rd: int64 := peek64(rts + 8);
+        if (count >= max) { fail := true; }
+        else {
+          poke64(outFactors + count * 16, rn);
+          poke64(outFactors + count * 16 + 8, rd);
+          count := count + 1;
+        }
+        var rem: Rat := _plRatSynth(cur, curN, RatNew(rn, rd), nxt);
+        if (!RatIsZero(rem) || !RatIsValid(rem)) { fail := true; }
+        var t: int64 := cur;
+        cur := nxt;
+        nxt := t;
+        curN := curN - 1;
+      }
+    }
+  }
+  i := 0;
+  while (i < n) {
+    if (i < curN) { _plRatSet(outRest, i, _plRatGet(cur, i)); }
+    else { _plRatSet(outRest, i, RatZero()); }
+    i := i + 1;
+  }
+  free(cur, n * 16); free(nxt, n * 16); free(rts, 16);
+  if (fail) { return -1; }
+  return count;
+}

@@ -1,0 +1,763 @@
+// std.opt.linear: lineare Optimierung. Zweiphasiger Simplex mit Bland-Regel
+// (gegen Kreisen bei entarteten Ecken), Dualwerte und Branch-and-Bound mit
+// Knotenobergrenze.
+//
+// Problem (Objektlayout, 96 Byte): +0 n Variablen, +8 m Nebenbedingungen,
+// +16 Kapazitaet, +24 Zeilen A (cap * n f64, zeilenweise), +32 rechte Seiten
+// (cap f64), +40 Art je Zeile (0 <=, 1 >=, 2 =), +48 Zielfunktion c (n f64),
+// +56 maximieren (0/1), +64 untere Schranken (n f64), +72 obere Schranken (n f64),
+// +80 untere Schranke vorhanden (n int64), +88 obere Schranke vorhanden (n int64).
+//
+// Standardform: jede Variable wird auf y >= 0 gebracht (Verschiebung, Spiegelung
+// oder Aufspaltung in zwei Teile bei freien Variablen), obere Schranken werden zu
+// Zeilen. Der Pivotschritt ist die Zeilenoperation von LinRref (std.linalg); die
+// Pivotwahl folgt dem Optimalitaetskriterium statt der Stabilitaet.
+//
+// Dualwerte und Schlupf: jede Zeile der Standardform hat eine Einheitsspalte
+// (Schlupf bei <=, Kunstvariable sonst). Ihr reduzierter Kosten-Eintrag im
+// Endtableau ist der negative Dualwert.
+
+unit std.opt.linear;
+
+import std.alloc;
+import std.linalg;
+import std.opt.result;
+
+// ── Aufbau ─────────────────────────────────────────────────────────────────
+
+pub fn LpNew(n: int64): int64 {
+  if (n < 1) { panic("LpNew: n < 1"); }
+  var lp: int64 := alloc(104);
+  if (lp == 0) { return 0; }
+  poke64(lp, n); poke64(lp + 8, 0); poke64(lp + 16, 4);
+  poke64(lp + 24, alloc(4 * n * 8));
+  poke64(lp + 32, alloc(4 * 8));
+  poke64(lp + 40, alloc(4 * 8));
+  poke64(lp + 48, alloc(n * 8));
+  poke64(lp + 56, 0);
+  poke64(lp + 96, 100000);
+  poke64(lp + 64, alloc(n * 8));
+  poke64(lp + 72, alloc(n * 8));
+  poke64(lp + 80, alloc(n * 8));
+  poke64(lp + 88, alloc(n * 8));
+  var j: int64 := 0;
+  while (j < n) {
+    pokef64(peek64(lp + 48) + j * 8, 0.0);
+    pokef64(peek64(lp + 64) + j * 8, 0.0);
+    pokef64(peek64(lp + 72) + j * 8, 0.0);
+    poke64(peek64(lp + 80) + j * 8, 1);
+    poke64(peek64(lp + 88) + j * 8, 0);
+    j := j + 1;
+  }
+  return lp;
+}
+
+pub fn LpFree(lp: int64): void {
+  if (lp == 0) { return; }
+  var n: int64 := peek64(lp);
+  var cap: int64 := peek64(lp + 16);
+  free(peek64(lp + 24), cap * n * 8);
+  free(peek64(lp + 32), cap * 8);
+  free(peek64(lp + 40), cap * 8);
+  free(peek64(lp + 48), n * 8);
+  free(peek64(lp + 64), n * 8);
+  free(peek64(lp + 72), n * 8);
+  free(peek64(lp + 80), n * 8);
+  free(peek64(lp + 88), n * 8);
+  free(lp, 104);
+}
+
+pub fn LpVarCount(lp: int64): int64 { return peek64(lp); }
+pub fn LpConstraintCount(lp: int64): int64 { return peek64(lp + 8); }
+
+// Zeile anhaengen; waechst die Kapazitaet, wird umkopiert (alter Puffer frei).
+fn _lpAppend(lp: int64, coef: int64, b: f64, kind: int64): bool {
+  var n: int64 := peek64(lp);
+  var m: int64 := peek64(lp + 8);
+  var cap: int64 := peek64(lp + 16);
+  if (m == cap) {
+    var ncap: int64 := cap * 2;
+    var na: int64 := alloc(ncap * n * 8);
+    var nb: int64 := alloc(ncap * 8);
+    var nk: int64 := alloc(ncap * 8);
+    if (na == 0) { return false; }
+    if (nb == 0) { return false; }
+    if (nk == 0) { return false; }
+    var i: int64 := 0;
+    while (i < m * n) { pokef64(na + i * 8, peekf64(peek64(lp + 24) + i * 8)); i := i + 1; }
+    i := 0;
+    while (i < m) {
+      pokef64(nb + i * 8, peekf64(peek64(lp + 32) + i * 8));
+      poke64(nk + i * 8, peek64(peek64(lp + 40) + i * 8));
+      i := i + 1;
+    }
+    free(peek64(lp + 24), cap * n * 8);
+    free(peek64(lp + 32), cap * 8);
+    free(peek64(lp + 40), cap * 8);
+    poke64(lp + 24, na); poke64(lp + 32, nb); poke64(lp + 40, nk); poke64(lp + 16, ncap);
+  }
+  var j: int64 := 0;
+  while (j < n) {
+    pokef64(peek64(lp + 24) + (m * n + j) * 8, peekf64(coef + j * 8));
+    j := j + 1;
+  }
+  pokef64(peek64(lp + 32) + m * 8, b);
+  poke64(peek64(lp + 40) + m * 8, kind);
+  poke64(lp + 8, m + 1);
+  return true;
+}
+
+pub fn LpAddLe(lp: int64, coef: int64, b: f64): bool { return _lpAppend(lp, coef, b, 0); }
+pub fn LpAddGe(lp: int64, coef: int64, b: f64): bool { return _lpAppend(lp, coef, b, 1); }
+pub fn LpAddEq(lp: int64, coef: int64, b: f64): bool { return _lpAppend(lp, coef, b, 2); }
+
+pub fn LpSetObjective(lp: int64, c: int64, maximize: bool): void {
+  var n: int64 := peek64(lp);
+  var j: int64 := 0;
+  while (j < n) { pokef64(peek64(lp + 48) + j * 8, peekf64(c + j * 8)); j := j + 1; }
+  if (maximize) { poke64(lp + 56, 1); } else { poke64(lp + 56, 0); }
+}
+
+// Iterationsgrenze des Simplex (Pivotschritte je Phase). Standard 100000. Wird sie erreicht,
+// meldet LpSolve OPT_SUBOPTIMAL_MAXITER, nicht INFEASIBLE. k < 0 wird abgelehnt.
+pub fn LpSetIterLimit(lp: int64, k: int64): void {
+  if (k < 0) { panic("LpSetIterLimit: k < 0"); }
+  poke64(lp + 96, k);
+}
+
+// Schranken einer Variablen; hasLo/hasHi bestimmen, ob der Wert gilt.
+pub fn LpSetBounds(lp: int64, i: int64, lo: f64, hi: f64, hasLo: bool, hasHi: bool): void {
+  pokef64(peek64(lp + 64) + i * 8, lo);
+  pokef64(peek64(lp + 72) + i * 8, hi);
+  if (hasLo) { poke64(peek64(lp + 80) + i * 8, 1); } else { poke64(peek64(lp + 80) + i * 8, 0); }
+  if (hasHi) { poke64(peek64(lp + 88) + i * 8, 1); } else { poke64(peek64(lp + 88) + i * 8, 0); }
+}
+
+// Aus dichten Feldern: A (m*n zeilenweise), kinds (m: 0 <=, 1 >=, 2 =), b (m), c (n).
+pub fn LpFromMatrix(a: int64, kinds: int64, b: int64, c: int64, m: int64, n: int64, maximize: bool): int64 {
+  var lp: int64 := LpNew(n);
+  if (lp == 0) { return 0; }
+  var row: int64 := alloc(n * 8);
+  if (row == 0) { LpFree(lp); return 0; }
+  var i: int64 := 0;
+  while (i < m) {
+    var j: int64 := 0;
+    while (j < n) { pokef64(row + j * 8, peekf64(a + (i * n + j) * 8)); j := j + 1; }
+    var k: int64 := peek64(kinds + i * 8);
+    if (_lpAppend(lp, row, peekf64(b + i * 8), k) == false) { free(row, n * 8); LpFree(lp); return 0; }
+    i := i + 1;
+  }
+  free(row, n * 8);
+  LpSetObjective(lp, c, maximize);
+  return lp;
+}
+
+// Eingabepruefung: Dimensionen, Schranken, Art. Gibt false zurueck, ohne zu rechnen.
+pub fn LpCheck(lp: int64): bool {
+  if (lp == 0) { return false; }
+  var n: int64 := peek64(lp);
+  if (n < 1) { return false; }
+  var m: int64 := peek64(lp + 8);
+  var j: int64 := 0;
+  while (j < n) {
+    if (peek64(peek64(lp + 80) + j * 8) == 1 && peek64(peek64(lp + 88) + j * 8) == 1) {
+      if (peekf64(peek64(lp + 72) + j * 8) < peekf64(peek64(lp + 64) + j * 8)) { return false; }
+    }
+    // NaN und Unendlich sind keine Eingabe: sie wuerden sonst als OPTIMAL mit NaN-Zielwert enden
+    if (peek64(peek64(lp + 80) + j * 8) == 1 && _lpFinite(peekf64(peek64(lp + 64) + j * 8)) == false) { return false; }
+    if (peek64(peek64(lp + 88) + j * 8) == 1 && _lpFinite(peekf64(peek64(lp + 72) + j * 8)) == false) { return false; }
+    if (_lpFinite(peekf64(peek64(lp + 48) + j * 8)) == false) { return false; }
+    j := j + 1;
+  }
+  var i: int64 := 0;
+  while (i < m) {
+    var k: int64 := peek64(peek64(lp + 40) + i * 8);
+    if (k < 0 || k > 2) { return false; }
+    if (_lpFinite(peekf64(peek64(lp + 32) + i * 8)) == false) { return false; }
+    var q: int64 := 0;
+    while (q < n) {
+      if (_lpFinite(peekf64(peek64(lp + 24) + (i * n + q) * 8)) == false) { return false; }
+      q := q + 1;
+    }
+    i := i + 1;
+  }
+  return true;
+}
+
+// Endlich: weder NaN noch Unendlich noch Ueberlauf (|v| > 1e308 gilt als nicht endlich).
+fn _lpFinite(v: f64): bool { return AbsF64(v) <= 1.0e308; }
+
+// Ein OPTIMAL mit nicht endlichem Zielwert, Punkt oder Dualwert ist kein Optimum: der
+// Status wird NUMERICAL_FAILURE. Der Zielwert wird dabei unveraendert gelassen.
+fn _lpFinalize(lp: int64, res: int64): void {
+  if (OptResultStatus(res) != OptStatusOptimal()) { return; }
+  var ok: bool := _lpFinite(OptResultValue(res));
+  var n: int64 := peek64(res + 24);
+  var j: int64 := 0;
+  while (j < n) {
+    if (_lpFinite(peekf64(OptResultX(res) + j * 8)) == false) { ok := false; }
+    j := j + 1;
+  }
+  // Dualwerte nur, wenn das Ergebnis sie reserviert hat (sonst ist der Zeiger 0)
+  var m: int64 := peek64(lp + 8);
+  if (peek64(res + 48) != 0 && peek64(res + 56) > m) {
+    var i: int64 := 0;
+    while (i < m) {
+      if (_lpFinite(OptResultDual(res, i)) == false) { ok := false; }
+      i := i + 1;
+    }
+  }
+  if (ok == false) { OptResultSet(res, OptStatusNumericalFailure(), OptResultValue(res), OptResultIters(res), OptResultGradNorm(res)); }
+}
+
+// ── Standardform und Tableau ───────────────────────────────────────────────
+
+// Simplex auf dem aktuellen Problem (Schranken im Objekt). Schreibt x (n Werte),
+// Dualwerte (m0 Werte, Original-Vorzeichen) und den Zielwert in outVal.
+fn _lpRelax(lp: int64, maxIter: int64, x: int64, dual: int64, outVal: int64): int64 {
+  var n: int64 := peek64(lp);
+  var m0: int64 := peek64(lp + 8);
+  var maxi: bool := peek64(lp + 56) == 1;
+
+  // Variable j -> Typ und Spalten in y. 0 Verschiebung (x = lo + y), 1 Spiegelung
+  // (x = hi - y, unten offen), 2 frei (x = y1 - y2).
+  var typ: int64 := alloc(n * 8);
+  var colA: int64 := alloc(n * 8);
+  var colB: int64 := alloc(n * 8);
+  var ny: int64 := 0;
+  var j: int64 := 0;
+  while (j < n) {
+    var hl: int64 := peek64(peek64(lp + 80) + j * 8);
+    var hh: int64 := peek64(peek64(lp + 88) + j * 8);
+    if (hl == 1) { poke64(typ + j * 8, 0); poke64(colA + j * 8, ny); ny := ny + 1; }
+    else {
+      if (hh == 1) { poke64(typ + j * 8, 1); poke64(colA + j * 8, ny); ny := ny + 1; }
+      else { poke64(typ + j * 8, 2); poke64(colA + j * 8, ny); poke64(colB + j * 8, ny + 1); ny := ny + 2; }
+    }
+    j := j + 1;
+  }
+  // Obere Schranken als Zeilen: nur Verschiebung mit endlichem hi (y <= hi - lo),
+  // und freie Variable mit endlichem hi (y1 - y2 <= hi) -- letzteres gehoert zu Typ 2
+  // nur, wenn hi gesetzt ist; Typ 2 entsteht aber nur ohne jede Schranke.
+  var nBound: int64 := 0;
+  j := 0;
+  while (j < n) {
+    if (peek64(typ + j * 8) == 0 && peek64(peek64(lp + 88) + j * 8) == 1) { nBound := nBound + 1; }
+    j := j + 1;
+  }
+  var mt: int64 := m0 + nBound;
+  var sa: int64 := alloc(mt * ny * 8);
+  var sb: int64 := alloc(mt * 8);
+  var sk: int64 := alloc(mt * 8);
+  var sg: int64 := alloc(mt * 8);
+  if (sa == 0) { return OptStatusNumericalFailure(); }
+  if (sb == 0) { return OptStatusNumericalFailure(); }
+  if (sk == 0) { return OptStatusNumericalFailure(); }
+  if (sg == 0) { return OptStatusNumericalFailure(); }
+  var q0: int64 := 0;
+  while (q0 < mt * ny) { pokef64(sa + q0 * 8, 0.0); q0 := q0 + 1; }
+
+  var i: int64 := 0;
+  while (i < m0) {
+    var rhs: f64 := peekf64(peek64(lp + 32) + i * 8);
+    var kind: int64 := peek64(peek64(lp + 40) + i * 8);
+    j := 0;
+    while (j < n) {
+      var aij: f64 := peekf64(peek64(lp + 24) + (i * n + j) * 8);
+      var t: int64 := peek64(typ + j * 8);
+      if (t == 0) {
+        var lo: f64 := peekf64(peek64(lp + 64) + j * 8);
+        rhs := rhs - aij * lo;
+        var ca: int64 := peek64(colA + j * 8);
+        pokef64(sa + (i * ny + ca) * 8, peekf64(sa + (i * ny + ca) * 8) + aij);
+      }
+      if (t == 1) {
+        var hi: f64 := peekf64(peek64(lp + 72) + j * 8);
+        rhs := rhs - aij * hi;
+        var cb: int64 := peek64(colA + j * 8);
+        pokef64(sa + (i * ny + cb) * 8, peekf64(sa + (i * ny + cb) * 8) - aij);
+      }
+      if (t == 2) {
+        var cA: int64 := peek64(colA + j * 8);
+        var cB: int64 := peek64(colB + j * 8);
+        pokef64(sa + (i * ny + cA) * 8, peekf64(sa + (i * ny + cA) * 8) + aij);
+        pokef64(sa + (i * ny + cB) * 8, peekf64(sa + (i * ny + cB) * 8) - aij);
+      }
+      j := j + 1;
+    }
+    var sgn: f64 := 1.0;
+    if (rhs < 0.0) {
+      sgn := 0.0 - 1.0;
+      var q: int64 := 0;
+      while (q < ny) { pokef64(sa + (i * ny + q) * 8, 0.0 - peekf64(sa + (i * ny + q) * 8)); q := q + 1; }
+      rhs := 0.0 - rhs;
+      if (kind == 0) { kind := 1; }
+      else { if (kind == 1) { kind := 0; } }
+    }
+    pokef64(sb + i * 8, rhs);
+    poke64(sk + i * 8, kind);
+    pokef64(sg + i * 8, sgn);
+    i := i + 1;
+  }
+  // Obere Schranken-Zeilen y_col <= hi - lo
+  var br: int64 := m0;
+  j := 0;
+  while (j < n) {
+    if (peek64(typ + j * 8) == 0 && peek64(peek64(lp + 88) + j * 8) == 1) {
+      pokef64(sa + (br * ny + peek64(colA + j * 8)) * 8, 1.0);
+      pokef64(sb + br * 8, peekf64(peek64(lp + 72) + j * 8) - peekf64(peek64(lp + 64) + j * 8));
+      poke64(sk + br * 8, 0);
+      pokef64(sg + br * 8, 1.0);
+      br := br + 1;
+    }
+    j := j + 1;
+  }
+
+  // Tableau: Spalten y (ny), Schlupf je Zeile (mt), Kunstvariable je Zeile (mt),
+  // rechte Seite zuletzt. Letzte Tableauzeile ist die Zielfunktion.
+  var N: int64 := ny + 2 * mt;
+  var W: int64 := N + 1;
+  var T: int64 := alloc((mt + 1) * W * 8);
+  var basis: int64 := alloc(mt * 8);
+  var idx: int64 := alloc(mt * 8);
+  var cost: int64 := alloc(N * 8);
+  var allowed: int64 := alloc(N * 8);
+  if (T == 0) { return OptStatusNumericalFailure(); }
+  if (basis == 0) { return OptStatusNumericalFailure(); }
+  var c0: int64 := 0;
+  while (c0 < (mt + 1) * W) { pokef64(T + c0 * 8, 0.0); c0 := c0 + 1; }
+  i := 0;
+  while (i < mt) {
+    var r: int64 := 0;
+    while (r < ny) { pokef64(T + (i * W + r) * 8, peekf64(sa + (i * ny + r) * 8)); r := r + 1; }
+    var kk: int64 := peek64(sk + i * 8);
+    if (kk == 0) { pokef64(T + (i * W + ny + i) * 8, 1.0); poke64(idx + i * 8, ny + i); }
+    if (kk == 1) {
+      pokef64(T + (i * W + ny + i) * 8, 0.0 - 1.0);
+      pokef64(T + (i * W + ny + mt + i) * 8, 1.0);
+      poke64(idx + i * 8, ny + mt + i);
+    }
+    if (kk == 2) {
+      pokef64(T + (i * W + ny + mt + i) * 8, 1.0);
+      poke64(idx + i * 8, ny + mt + i);
+    }
+    pokef64(T + (i * W + N) * 8, peekf64(sb + i * 8));
+    poke64(basis + i * 8, peek64(idx + i * 8));
+    i := i + 1;
+  }
+  var kcol: int64 := 0;
+  while (kcol < N) { poke64(allowed + kcol * 8, 1); kcol := kcol + 1; }
+
+  // Phase 1: Kosten 1 auf den Kunstvariablen
+  var k1: int64 := 0;
+  while (k1 < N) { pokef64(cost + k1 * 8, 0.0); k1 := k1 + 1; }
+  k1 := 0;
+  while (k1 < mt) { pokef64(cost + (ny + mt + k1) * 8, 1.0); k1 := k1 + 1; }
+  var st: int64 := _lpSimplexLoop(T, W, mt, N, basis, cost, allowed, maxIter);
+  // Schleifenrueckgabe 3 = Iterationsgrenze; der Statuswert 3 (INFEASIBLE) waere eine Verwechslung
+  if (st == 3) { return _lpFinish(OptStatusSuboptimalMaxiter()); }
+  if (st != 0) { return _lpFinish(st); }
+  var infeas: f64 := 0.0 - peekf64(T + (mt * W + N) * 8);
+  var scale: f64 := 1.0;
+  i := 0;
+  while (i < mt) { if (peekf64(sb + i * 8) > scale) { scale := peekf64(sb + i * 8); } i := i + 1; }
+  if (infeas > 0.000000001 * scale) { return OptStatusInfeasible(); }
+
+  // Kunstvariablen aus der Basis (Wert null); Zeilen ohne Ersatz sind redundant
+  i := 0;
+  while (i < mt) {
+    if (peek64(basis + i * 8) >= ny + mt) {
+      var jj: int64 := 0;
+      var found: bool := false;
+      while (jj < ny + mt && found == false) {
+        if (absF(peekf64(T + (i * W + jj) * 8)) > 0.0000000001 * _lpColMax(T, W, mt, jj)) {
+          _lpPivot(T, W, mt, N, basis, i, jj);
+          found := true;
+        }
+        jj := jj + 1;
+      }
+    }
+    i := i + 1;
+  }
+  // Phase 2: echte Kosten, Kunstvariablen nicht mehr einsetzbar
+  k1 := 0;
+  while (k1 < N) { pokef64(cost + k1 * 8, 0.0); poke64(allowed + k1 * 8, 1); k1 := k1 + 1; }
+  j := 0;
+  while (j < n) {
+    var cj: f64 := peekf64(peek64(lp + 48) + j * 8);
+    if (maxi) { cj := 0.0 - cj; }
+    var tj: int64 := peek64(typ + j * 8);
+    if (tj == 0) { pokef64(cost + peek64(colA + j * 8) * 8, cj); }
+    if (tj == 1) { pokef64(cost + peek64(colA + j * 8) * 8, 0.0 - cj); }
+    if (tj == 2) {
+      pokef64(cost + peek64(colA + j * 8) * 8, cj);
+      pokef64(cost + peek64(colB + j * 8) * 8, 0.0 - cj);
+    }
+    j := j + 1;
+  }
+  k1 := ny + mt;
+  while (k1 < N) { poke64(allowed + k1 * 8, 0); k1 := k1 + 1; }
+  st := _lpSimplexLoop(T, W, mt, N, basis, cost, allowed, maxIter);
+  if (st == 2) { return OptStatusUnbounded(); }
+  if (st == 3) { return _lpFinish(OptStatusSuboptimalMaxiter()); }
+
+  // Loesung x aus den Basisvariablen
+  var yv: int64 := alloc(N * 8);
+  k1 := 0;
+  while (k1 < N) { pokef64(yv + k1 * 8, 0.0); k1 := k1 + 1; }
+  i := 0;
+  while (i < mt) { pokef64(yv + peek64(basis + i * 8) * 8, peekf64(T + (i * W + N) * 8)); i := i + 1; }
+  var value: f64 := 0.0;
+  j := 0;
+  while (j < n) {
+    var xj: f64 := 0.0;
+    var tj2: int64 := peek64(typ + j * 8);
+    if (tj2 == 0) { xj := peekf64(peek64(lp + 64) + j * 8) + peekf64(yv + peek64(colA + j * 8) * 8); }
+    if (tj2 == 1) { xj := peekf64(peek64(lp + 72) + j * 8) - peekf64(yv + peek64(colA + j * 8) * 8); }
+    if (tj2 == 2) { xj := peekf64(yv + peek64(colA + j * 8) * 8) - peekf64(yv + peek64(colB + j * 8) * 8); }
+    pokef64(x + j * 8, xj);
+    value := value + peekf64(peek64(lp + 48) + j * 8) * xj;
+    j := j + 1;
+  }
+  pokef64(outVal, value);
+
+  // Dualwerte: Einheitsspalte der Zeile i hat reduzierte Kosten -pi_i
+  i := 0;
+  while (i < m0) {
+    var ci: int64 := ny + i;
+    if (peek64(sk + i * 8) != 0) { ci := ny + mt + i; }
+    var pi: f64 := 0.0 - peekf64(T + (mt * W + ci) * 8);
+    var yd: f64 := pi * peekf64(sg + i * 8);
+    if (maxi) { yd := 0.0 - yd; }
+    pokef64(dual + i * 8, yd);
+    i := i + 1;
+  }
+  return _lpFinish(OptStatusOptimal());
+}
+
+fn _lpFinish(st: int64): int64 { return st; }
+
+// Groesse der Spalte k in den Zeilen (ohne Zielzeile): Massstab fuer Pivotschwellen.
+// Die Schwelle ist relativ, damit ein kleiner, aber echter Koeffizient (1e-11) gilt.
+fn _lpColMax(T: int64, W: int64, mt: int64, k: int64): f64 {
+  var m: f64 := 0.0;
+  var i: int64 := 0;
+  while (i < mt) {
+    var a: f64 := absF(peekf64(T + (i * W + k) * 8));
+    if (a > m) { m := a; }
+    i := i + 1;
+  }
+  return m;
+}
+
+fn absF(v: f64): f64 {
+  if (v < 0.0) { return 0.0 - v; }
+  return v;
+}
+
+// Pivotschritt mit der Zeilenoperation von LinRref: Pivotzeile normieren, Spalte in
+// allen anderen Zeilen und der Zielfunktion ausraeumen.
+fn _lpPivot(T: int64, W: int64, mt: int64, N: int64, basis: int64, r: int64, c: int64): void {
+  var p: f64 := peekf64(T + (r * W + c) * 8);
+  var k: int64 := 0;
+  while (k < W) { pokef64(T + (r * W + k) * 8, peekf64(T + (r * W + k) * 8) / p); k := k + 1; }
+  var i: int64 := 0;
+  while (i <= mt) {
+    if (i != r) {
+      var f: f64 := peekf64(T + (i * W + c) * 8);
+      if (f != 0.0) {
+        var q: int64 := 0;
+        while (q < W) {
+          pokef64(T + (i * W + q) * 8, peekf64(T + (i * W + q) * 8) - f * peekf64(T + (r * W + q) * 8));
+          q := q + 1;
+        }
+      }
+    }
+    i := i + 1;
+  }
+  poke64(basis + r * 8, c);
+}
+
+// Reduzierte Kosten in die Zielzeile, dann Bland-Simplex.
+// Rueckgabe 0 optimal, 2 unbeschraenkt, 3 Iterationsgrenze.
+fn _lpSimplexLoop(T: int64, W: int64, mt: int64, N: int64, basis: int64, cost: int64,
+                  allowed: int64, maxIter: int64): int64 {
+  var k: int64 := 0;
+  while (k < W) { pokef64(T + (mt * W + k) * 8, 0.0); k := k + 1; }
+  k := 0;
+  while (k < N) {
+    var v: f64 := peekf64(cost + k * 8);
+    var i: int64 := 0;
+    while (i < mt) {
+      v := v - peekf64(cost + peek64(basis + i * 8) * 8) * peekf64(T + (i * W + k) * 8);
+      i := i + 1;
+    }
+    pokef64(T + (mt * W + k) * 8, v);
+    k := k + 1;
+  }
+  var rhsv: f64 := 0.0;
+  var i2: int64 := 0;
+  while (i2 < mt) {
+    rhsv := rhsv - peekf64(cost + peek64(basis + i2 * 8) * 8) * peekf64(T + (i2 * W + N) * 8);
+    i2 := i2 + 1;
+  }
+  pokef64(T + (mt * W + N) * 8, rhsv);
+
+  // Schwelle der reduzierten Kosten relativ zum groessten Zielkoeffizienten dieser Phase;
+  // fest je Phase, damit Pivotierung die Schwelle nicht aufblaest.
+  var objScale: f64 := 0.0;
+  var kc: int64 := 0;
+  while (kc < N) { if (absF(peekf64(cost + kc * 8)) > objScale) { objScale := absF(peekf64(cost + kc * 8)); } kc := kc + 1; }
+  var iters: int64 := 0;
+  while (true) {
+    // Bland: kleinster Index mit negativen reduzierten Kosten
+    var enter: int64 := -1;
+    var e: int64 := 0;
+    while (e < N && enter < 0) {
+      if (peek64(allowed + e * 8) == 1 &&
+          peekf64(T + (mt * W + e) * 8) < 0.0 - 0.0000000001 * objScale) { enter := e; }
+      e := e + 1;
+    }
+    if (enter < 0) { return 0; }
+    if (iters >= maxIter) { return 3; }
+    // Verhaeltnistest, Gleichstand nach kleinstem Basisindex
+    var leave: int64 := -1;
+    var best: f64 := 0.0;
+    var r: int64 := 0;
+    while (r < mt) {
+      var a: f64 := peekf64(T + (r * W + enter) * 8);
+      if (a > 0.0000000001 * _lpColMax(T, W, mt, enter)) {
+        var ratio: f64 := peekf64(T + (r * W + N) * 8) / a;
+        var tie: f64 := 0.000000000001 * absF(best);
+        if (leave < 0 || ratio < best - tie) {
+          leave := r; best := ratio;
+        }
+        else {
+          if (ratio <= best + tie && peek64(basis + r * 8) < peek64(basis + leave * 8)) {
+            leave := r; best := ratio;
+          }
+        }
+      }
+      r := r + 1;
+    }
+    if (leave < 0) { return 2; }
+    _lpPivot(T, W, mt, N, basis, leave, enter);
+    iters := iters + 1;
+  }
+  return 0;
+}
+
+// ── Oeffentliche Schnittstelle ─────────────────────────────────────────────
+
+
+// Loest das Problem in lp und fuellt res: Status, Loesung, Zielwert, Dualwerte.
+// res muss die Dimension n haben (OptResultNew(n)). Ungueltige Eingabe liefert
+// OPT_INVALID_INPUT, ohne zu rechnen.
+pub fn LpSolve(lp: int64, res: int64): void {
+  if (LpCheck(lp) == false || peek64(res + 24) != peek64(lp)) {
+    OptResultSet(res, OptStatusInvalidInput(), 0.0, 0, 0.0);
+    return;
+  }
+  var m: int64 := peek64(lp + 8);
+  OptResultSetDuals(res, m);
+  var vc: int64 := alloc(8);
+  if (vc == 0) { OptResultSet(res, OptStatusNumericalFailure(), 0.0, 0, 0.0); return; }
+  var st: int64 := _lpRelax(lp, peek64(lp + 96), peek64(res + 16), peek64(res + 48), vc);
+  OptResultSet(res, st, peekf64(vc), 0, 0.0);
+  _lpFinalize(lp, res);
+  free(vc, 8);
+}
+
+pub fn LpDualValues(res: int64, i: int64): f64 { return OptResultDual(res, i); }
+
+// Schlupf der Zeile i an der Loesung: rechte Seite minus Linke (>= 0 bei <=, sonst).
+pub fn LpSlack(lp: int64, res: int64, i: int64): f64 {
+  var n: int64 := peek64(lp);
+  var lhs: f64 := 0.0;
+  var j: int64 := 0;
+  while (j < n) {
+    lhs := lhs + peekf64(peek64(lp + 24) + (i * n + j) * 8) * peekf64(peek64(res + 16) + j * 8);
+    j := j + 1;
+  }
+  return peekf64(peek64(lp + 32) + i * 8) - lhs;
+}
+
+// Duales Problem. Gilt nur fuer Variablen ohne Schranken (x >= 0). Das duale Problem
+// hat je Nebenbedingung eine Variable mit Vorzeichen nach Art der Zeile: bei
+// Maximierung <= nicht negativ, >= nicht positiv, = frei; bei Minimierung umgekehrt.
+// Die Nebenbedingungen des Duals sind A^T y >= c bzw. <= c. Der Zielwert des Duals
+// muss den Primalwert treffen (starke Dualitaet).
+pub fn LpSolveDual(lp: int64, res: int64): void {
+  if (LpCheck(lp) == false) { OptResultSet(res, OptStatusInvalidInput(), 0.0, 0, 0.0); return; }
+  var n: int64 := peek64(lp);
+  var m: int64 := peek64(lp + 8);
+  // Die Dualloesung hat m Werte: res muss die Dimension m haben (sonst Schreiben ueber das Feld)
+  if (peek64(res + 24) != m) { OptResultSet(res, OptStatusInvalidInput(), 0.0, 0, 0.0); return; }
+  var j: int64 := 0;
+  while (j < n) {
+    if (peek64(peek64(lp + 80) + j * 8) != 1 || peekf64(peek64(lp + 64) + j * 8) != 0.0 || peek64(peek64(lp + 88) + j * 8) != 0) {
+      OptResultSet(res, OptStatusInvalidInput(), 0.0, 0, 0.0);
+      return;
+    }
+    j := j + 1;
+  }
+  var maxi: bool := peek64(lp + 56) == 1;
+  var dl: int64 := LpNew(m);
+  if (dl == 0) { OptResultSet(res, OptStatusNumericalFailure(), 0.0, 0, 0.0); return; }
+  var col: int64 := alloc(m * 8);
+  if (col == 0) { LpFree(dl); OptResultSet(res, OptStatusNumericalFailure(), 0.0, 0, 0.0); return; }
+  j := 0;
+  while (j < n) {
+    var i: int64 := 0;
+    while (i < m) { pokef64(col + i * 8, peekf64(peek64(lp + 24) + (i * n + j) * 8)); i := i + 1; }
+    // Duale Nebenbedingung: A^T y >= c (Maximierung) bzw. <= c (Minimierung)
+    var kind: int64 := 0;
+    if (maxi) { kind := 1; }
+    _lpAppend(dl, col, peekf64(peek64(lp + 48) + j * 8), kind);
+    j := j + 1;
+  }
+  free(col, m * 8);
+  // Vorzeichen der dualen Variablen je Zeile
+  var i2: int64 := 0;
+  while (i2 < m) {
+    var k: int64 := peek64(peek64(lp + 40) + i2 * 8);
+    var sgn: int64 := 2;
+    if (maxi) {
+      if (k == 0) { sgn := 0; }
+      if (k == 1) { sgn := 1; }
+    }
+    else {
+      if (k == 1) { sgn := 0; }
+      if (k == 0) { sgn := 1; }
+    }
+    if (sgn == 0) { LpSetBounds(dl, i2, 0.0, 0.0, true, false); }
+    if (sgn == 1) { LpSetBounds(dl, i2, 0.0, 0.0, false, true); }
+    if (sgn == 2) { LpSetBounds(dl, i2, 0.0, 0.0, false, false); }
+    i2 := i2 + 1;
+  }
+  // Duale Zielfunktion: b^T y, Richtung umgekehrt zur Primalen
+  var cvec: int64 := alloc(m * 8);
+  if (cvec == 0) { LpFree(dl); OptResultSet(res, OptStatusNumericalFailure(), 0.0, 0, 0.0); return; }
+  i2 := 0;
+  while (i2 < m) { pokef64(cvec + i2 * 8, peekf64(peek64(lp + 32) + i2 * 8)); i2 := i2 + 1; }
+  LpSetObjective(dl, cvec, maxi == false);
+  free(cvec, m * 8);
+  var dres: int64 := OptResultNew(m);
+  if (dres == 0) { LpFree(dl); OptResultSet(res, OptStatusNumericalFailure(), 0.0, 0, 0.0); return; }
+  LpSolve(dl, dres);
+  OptResultSet(res, OptResultStatus(dres), OptResultValue(dres), 0, 0.0);
+  i2 := 0;
+  while (i2 < m) { pokef64(peek64(res + 16) + i2 * 8, peekf64(peek64(dres + 16) + i2 * 8)); i2 := i2 + 1; }
+  OptResultFree(dres);
+  LpFree(dl);
+  _lpFinalize(lp, res);
+}
+
+// Ganzzahlige Loesung per Branch-and-Bound ueber die LP-Relaxierung. intVars zeigt
+// auf k Variablenindizes. Tiefensuche mit Schranken, die im Problemobjekt
+// gesetzt und wieder zurueckgenommen werden. Knotenobergrenze maxNodes: wird sie
+// erreicht, ist der Status OPT_SUBOPTIMAL_MAXITER; die beste gefundene zulaessige
+// Loesung (falls vorhanden) steht in res, die Schranke in res+48 als Dualwert 0.
+pub fn LpSolveIntegral(lp: int64, intVars: int64, k: int64, maxNodes: int64, res: int64): void {
+  if (LpCheck(lp) == false || peek64(res + 24) != peek64(lp) || maxNodes < 1) {
+    OptResultSet(res, OptStatusInvalidInput(), 0.0, 0, 0.0);
+    return;
+  }
+  var n: int64 := peek64(lp);
+  var st: int64 := alloc(8 * 8);
+  // st: 0 Knoten, 1 Incumbent gefunden, 2 Incumbent-Wert, 3 gekappt, 4 Wurzelstatus
+  pokef64(st + 16, 0.0);
+  poke64(st + 0, 0); poke64(st + 8, 0); poke64(st + 24, 0); poke64(st + 32, 0);
+  var xbest: int64 := alloc(n * 8);
+  var xtmp: int64 := alloc(n * 8);
+  var m: int64 := peek64(lp + 8);
+  var dtmp: int64 := alloc((m + 1) * 8);
+  if (xbest == 0) { return; }
+  if (xtmp == 0) { return; }
+  if (dtmp == 0) { return; }
+  var ok: int64 := _lpBranch(lp, intVars, k, maxNodes, st, xbest, xtmp, dtmp);
+  var status: int64 := OptStatusInfeasible();
+  if (ok == 4) { status := OptStatusUnbounded(); }
+  if (ok == 3) { status := OptStatusSuboptimalMaxiter(); }
+  if (ok == 0) {
+    if (peek64(st + 8) == 1) { status := OptStatusOptimal(); }
+  }
+  if (ok == 3 && peek64(st + 8) == 0) { status := OptStatusSuboptimalMaxiter(); }
+  var j: int64 := 0;
+  while (j < n) { pokef64(peek64(res + 16) + j * 8, peekf64(xbest + j * 8)); j := j + 1; }
+  OptResultSet(res, status, peekf64(st + 16), peek64(st + 0), 0.0);
+  _lpFinalize(lp, res);
+  free(xbest, n * 8); free(xtmp, n * 8); free(dtmp, (m + 1) * 8); free(st, 8 * 8);
+}
+
+// Ein Knoten. Rueckgabe 0 normal, 3 gekappt, 4 Wurzel unbeschraenkt.
+fn _lpBranch(lp: int64, intVars: int64, k: int64, maxNodes: int64, st: int64,
+             xbest: int64, xtmp: int64, dtmp: int64): int64 {
+  if (peek64(st + 0) >= maxNodes) { poke64(st + 24, 1); return 3; }
+  poke64(st + 0, peek64(st + 0) + 1);
+  var n: int64 := peek64(lp);
+  // Wertzelle liegt hinter den m Dualwerten im Hilfsfeld dtmp
+  var mm: int64 := peek64(lp + 8);
+  var rs: int64 := _lpRelax(lp, peek64(lp + 96), xtmp, dtmp, dtmp + mm * 8);
+  var val: f64 := peekf64(dtmp + mm * 8);
+  if (rs == 2) {
+    if (peek64(st + 0) == 1) { return 4; }
+    return 0;
+  }
+  if (rs != 0) { return 0; }
+  var maxi: bool := peek64(lp + 56) == 1;
+  // Prune: Relaxierung nicht besser als Incumbent
+  if (peek64(st + 8) == 1) {
+    var inc: f64 := peekf64(st + 16);
+    if (maxi && val <= inc + 0.000000001) { return 0; }
+    if (maxi == false && val >= inc - 0.000000001) { return 0; }
+  }
+  // Erste fraktionale ganzzahlige Variable
+  var frac: int64 := -1;
+  var fv: f64 := 0.0;
+  var q: int64 := 0;
+  while (q < k && frac < 0) {
+    var vj: int64 := peek64(intVars + q * 8);
+    var xv: f64 := peekf64(xtmp + vj * 8);
+    var rr: f64 := xv - _rint(xv);
+    if (absF(rr) > 0.0000001) { frac := vj; fv := xv; }
+    q := q + 1;
+  }
+  if (frac < 0) {
+    if (peek64(st + 8) == 0 || (maxi && val > peekf64(st + 16)) || (maxi == false && val < peekf64(st + 16))) {
+      poke64(st + 8, 1);
+      pokef64(st + 16, val);
+      var z: int64 := 0;
+      while (z < n) { pokef64(xbest + z * 8, peekf64(xtmp + z * 8)); z := z + 1; }
+    }
+    return 0;
+  }
+  var lo: f64 := peekf64(peek64(lp + 64) + frac * 8);
+  var hasLo: int64 := peek64(peek64(lp + 80) + frac * 8);
+  var hi: f64 := peekf64(peek64(lp + 72) + frac * 8);
+  var hasHi: int64 := peek64(peek64(lp + 88) + frac * 8);
+  var fl: f64 := _rfloor(fv);
+  // Linker Zweig: x <= floor
+  LpSetBounds(lp, frac, lo, fl, hasLo == 1, true);
+  var r1: int64 := _lpBranch(lp, intVars, k, maxNodes, st, xbest, xtmp, dtmp);
+  // Rechter Zweig: x >= floor + 1
+  LpSetBounds(lp, frac, fl + 1.0, hi, true, hasHi == 1);
+  var r2: int64 := _lpBranch(lp, intVars, k, maxNodes, st, xbest, xtmp, dtmp);
+  LpSetBounds(lp, frac, lo, hi, hasLo == 1, hasHi == 1);
+  if (r1 == 3 || r2 == 3) { return 3; }
+  return 0;
+}
+
+fn _rfloor(v: f64): f64 {
+  var t: int64 := v as int64;
+  var f: f64 := t as f64;
+  if (f > v) { f := f - 1.0; }
+  return f;
+}
+
+fn _rint(v: f64): f64 {
+  var f: f64 := _rfloor(v);
+  if (v - f >= 0.5) { return f + 1.0; }
+  return f;
+}
+

@@ -1,0 +1,203 @@
+// tests/fem_assemble_test.lyx: Zusammenbau und Randbedingungen (std.fem.assemble).
+// Invarianten (Zeilensummen, Masse = Gebiet) zusammen mit Wirkungspruefungen
+// (Dirichlet erhaelt Symmetrie, Elimination rechnet Hand, jede Randart einzeln).
+
+unit main;
+
+import std.alloc;
+import std.math;
+import std.sparsemat;
+import std.fem.mesh;
+import std.fem.element;
+import std.fem.assemble;
+
+var _as_fails: int64 := 0;
+var _as_checks: int64 := 0;
+
+fn CheckF(name: pchar, got: f64, want: f64, tol: f64): void {
+  _as_checks := _as_checks + 1;
+  if (AbsF64(got - want) > tol) {
+    _as_fails := _as_fails + 1;
+    PrintStr("FAIL "c); PrintStr(name); PrintStr(" got="c); PrintFloat(got); PrintStr(" want="c); PrintFloat(want); PrintStr("\n"c);
+  }
+}
+
+fn CheckB(name: pchar, got: bool, want: bool): void {
+  _as_checks := _as_checks + 1;
+  if (got != want) { _as_fails := _as_fails + 1; PrintStr("FAIL "c); PrintStr(name); PrintStr("\n"c); }
+}
+
+fn fOne(x: f64, y: f64, z: f64, c: int64): f64 { return 1.0; }
+fn fTwo(x: f64, y: f64, z: f64, c: int64): f64 { return 2.0; }
+fn fRhsX(x: f64, y: f64, z: f64, c: int64): f64 { return 1.0; }
+
+// Summe aller Triplet-Werte und Zeilensummen-Maximum
+fn tripletSum(t: int64): f64 {
+  var s: f64 := 0.0;
+  var k: int64 := 0;
+  while (k < FemTripletsCount(t)) { s := s + peekf64(peek64(t + 16) + k * 8); k := k + 1; }
+  return s;
+}
+
+fn rowSumMax(t: int64, n: int64): f64 {
+  var rs: int64 := alloc(n * 8);
+  var i: int64 := 0;
+  while (i < n) { pokef64(rs + i * 8, 0.0); i := i + 1; }
+  var k: int64 := 0;
+  while (k < FemTripletsCount(t)) {
+    var r: int64 := peek64(peek64(t) + k * 8);
+    pokef64(rs + r * 8, peekf64(rs + r * 8) + peekf64(peek64(t + 16) + k * 8));
+    k := k + 1;
+  }
+  var worst: f64 := 0.0;
+  i := 0;
+  while (i < n) { if (AbsF64(peekf64(rs + i * 8)) > worst) { worst := AbsF64(peekf64(rs + i * 8)); } i := i + 1; }
+  free(rs, n * 8);
+  return worst;
+}
+
+fn main(): int64 {
+  var m: int64 := MeshRectTri(0.0, 0.0, 1.0, 1.0, 4, 3);
+  var nn: int64 := MeshNodeCount(m);
+  var t: int64 := FemTripletsNew(FemCapScalar(m));
+
+  // Steifigkeit: Zeilensummen null (konstante Funktion erzeugt keine Kraft), Symmetrie
+  CheckI2("stiff.count", FemAssembleStiffness(m, 1.0, t), 9 * MeshElemCount(m));
+  CheckF("stiff.rowSums", rowSumMax(t, nn), 0.0, 0.000000001);
+  var sm: int64 := SpMatNew();
+  SpMatFromTriplets(peek64(t), peek64(t + 8), peek64(t + 16), nn, nn, FemTripletsCount(t), sm);
+  CheckB("stiff.symmetric", SpMatIsSymmetric(sm, 0.000000001), true);
+  SpMatFree(sm);
+
+  // Masse: Summe der Eintraege ist die Gebietsflaeche (1)
+  FemAssembleMass(m, 1.0, t);
+  CheckF("mass.sumIsArea", tripletSum(t), 1.0, 0.000000001);
+
+  // Quader: Massensumme = Volumen 1
+  var bt: int64 := MeshBoxTet(0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1, 1, 1);
+  var tb: int64 := FemTripletsNew(FemCapScalar(bt));
+  FemAssembleMass(bt, 2.0, tb);
+  CheckF("mass.box.sumIsTwiceVolume", tripletSum(tb), 2.0, 0.000000001);
+  FemAssembleStiffness(bt, 1.0, tb);
+  CheckF("stiff.box.rowSums", rowSumMax(tb, MeshNodeCount(bt)), 0.0, 0.000000001);
+
+  // Last: int f = Gebietsflaeche bei f = 1 (Summe der Knotenlasten)
+  var b: int64 := alloc(nn * 8);
+  FemAssembleLoad(m, fOne, 0, b);
+  var sb: f64 := 0.0;
+  var i: int64 := 0;
+  while (i < nn) { sb := sb + peekf64(b + i * 8); i := i + 1; }
+  CheckF("load.sumIsArea", sb, 1.0, 0.000000001);
+
+  // Randseiten: Einheitsquadrat, Fluss 2 auf allen Seiten: Summe = 2 * Umfang = 8
+  var sides: int64 := alloc(4096);
+  var ns: int64 := MeshBoundaryEdges(m, sides, 100);
+  FemApplyNeumann(m, sides, ns, fTwoFlux, 0, b);
+  sb := 0.0;
+  i := 0;
+  while (i < nn) { sb := sb + peekf64(b + i * 8); i := i + 1; }
+  CheckF("neumann.totalFlux", sb, 1.0 + 8.0, 0.000000001);
+
+  // Robin: Seitenmasse mit alpha = 1 summiert sich zum Umfang 4
+  var tr: int64 := FemTripletsNew(FemCapRobin(m, ns));
+  var bz: int64 := alloc(nn * 8);
+  i := 0;
+  while (i < nn) { pokef64(bz + i * 8, 0.0); i := i + 1; }
+  FemApplyRobin(m, sides, ns, 1.0, 0.0, tr, bz);
+  CheckF("robin.sideMassIsPerimeter", tripletSum(tr), 4.0, 0.000000001);
+  var tr2: int64 := FemTripletsNew(FemCapRobin(m, ns));
+  FemApplyRobin(m, sides, ns, 0.0, 3.0, tr2, bz);
+  sb := 0.0;
+  i := 0;
+  while (i < nn) { sb := sb + peekf64(bz + i * 8); i := i + 1; }
+  CheckF("robin.loadIsBetaPerimeter", sb, 12.0, 0.000000001);
+
+  // Traktion (vektoriell, 2D): Summe x-Komponenten = tx * Umfang
+  var bv: int64 := alloc(2 * nn * 8);
+  i := 0;
+  while (i < 2 * nn) { pokef64(bv + i * 8, 0.0); i := i + 1; }
+  FemApplyTraction(m, sides, ns, 0.5, 0.0 - 0.25, bv);
+  var sx: f64 := 0.0;
+  var sy: f64 := 0.0;
+  i := 0;
+  while (i < nn) { sx := sx + peekf64(bv + (2 * i) * 8); sy := sy + peekf64(bv + (2 * i + 1) * 8); i := i + 1; }
+  CheckF("traction.x", sx, 2.0, 0.000000001);
+  CheckF("traction.y", sy, 0.0 - 1.0, 0.000000001);
+
+  // Dirichlet: Handrechnung. K = [[2,-1],[-1,2]], b = [1,1], Knoten 0 fest auf 5:
+  // freie Gleichung 2 x1 = 1 + 5 -> b1 = 6, Diagonale 1 an Knoten 0, Symmetrie erhalten.
+  var td: int64 := FemTripletsNew(8);
+  FemTripletsAdd(td, 0, 0, 2.0); FemTripletsAdd(td, 0, 1, 0.0 - 1.0);
+  FemTripletsAdd(td, 1, 0, 0.0 - 1.0); FemTripletsAdd(td, 1, 1, 2.0);
+  var bd: int64 := alloc(16);
+  pokef64(bd, 1.0); pokef64(bd + 8, 1.0);
+  var fx: int64 := alloc(16);
+  poke64(fx, 1); poke64(fx + 8, 0);
+  var gd: int64 := alloc(16);
+  pokef64(gd, 5.0); pokef64(gd + 8, 0.0);
+  var cnt: int64 := FemApplyDirichlet(td, bd, fx, gd, 2);
+  CheckF("dirichlet.rhsFree", peekf64(bd + 8), 6.0, 0.000000001);
+  CheckF("dirichlet.rhsFixed", peekf64(bd), 5.0, 0.000000001);
+  CheckI2("dirichlet.count", cnt, 2);
+  var smd: int64 := SpMatNew();
+  SpMatFromTriplets(peek64(td), peek64(td + 8), peek64(td + 16), 2, 2, cnt, smd);
+  CheckB("dirichlet.symmetric", SpMatIsSymmetric(smd, 0.000000001), true);
+  SpMatFree(smd);
+
+  // Gegenprobe: eine unsymmetrische Matrix wird als unsymmetrisch erkannt
+  var tu: int64 := FemTripletsNew(4);
+  FemTripletsAdd(tu, 0, 0, 1.0); FemTripletsAdd(tu, 0, 1, 2.0); FemTripletsAdd(tu, 1, 1, 1.0);
+  var smu: int64 := SpMatNew();
+  SpMatFromTriplets(peek64(tu), peek64(tu + 8), peek64(tu + 16), 2, 2, 3, smu);
+  CheckB("unsymmetric.detected", SpMatIsSymmetric(smu, 0.000000001), false);
+  SpMatFree(smu);
+
+  // Randbedingungs-Pruefung: je Seite genau eine Art
+  var kinds: int64 := alloc(ns * 8);
+  i := 0;
+  while (i < ns) { poke64(kinds + i * 8, 1); i := i + 1; }
+  CheckB("checkBc.allDirichlet", FemCheckBc(m, ns, kinds), true);
+  poke64(kinds + 3 * 8, 0);
+  CheckB("checkBc.unassignedRejected", FemCheckBc(m, ns, kinds), false);
+  poke64(kinds + 3 * 8, 7);
+  CheckB("checkBc.unknownKindRejected", FemCheckBc(m, ns, kinds), false);
+  poke64(kinds + 3 * 8, 2);
+  CheckB("checkBc.mixedAccepted", FemCheckBc(m, ns, kinds), true);
+  CheckB("checkBc.wrongSideCountRejected", FemCheckBc(m, ns - 1, kinds), false);
+
+  // Elastizitaet: starre Verschiebung erzeugt keine Kraft
+  var te: int64 := FemTripletsNew(FemCapVector(m));
+  FemAssembleElasticity2D(m, 2.0, 0.3, 1, te);
+  var ud: int64 := alloc(2 * nn * 8);
+  i := 0;
+  while (i < nn) { pokef64(ud + (2 * i) * 8, 1.0); pokef64(ud + (2 * i + 1) * 8, 0.0); i := i + 1; }
+  var fy: int64 := alloc(2 * nn * 8);
+  i := 0;
+  while (i < 2 * nn) { pokef64(fy + i * 8, 0.0); i := i + 1; }
+  var kk: int64 := 0;
+  while (kk < FemTripletsCount(te)) {
+    var r: int64 := peek64(peek64(te) + kk * 8);
+    var c: int64 := peek64(peek64(te + 8) + kk * 8);
+    pokef64(fy + r * 8, peekf64(fy + r * 8) + peekf64(peek64(te + 16) + kk * 8) * peekf64(ud + c * 8));
+    kk := kk + 1;
+  }
+  var worstF: f64 := 0.0;
+  i := 0;
+  while (i < 2 * nn) { if (AbsF64(peekf64(fy + i * 8)) > worstF) { worstF := AbsF64(peekf64(fy + i * 8)); } i := i + 1; }
+  CheckF("elast.rigidTranslationNoForce", worstF, 0.0, 0.000000001);
+
+  // Elastische Massenmatrix: Summe je Komponente = Flaeche * rho
+  FemAssembleVectorMass(m, 1.0, te);
+  CheckF("elast.vectorMassSum", tripletSum(te), 2.0, 0.000000001);
+
+  PrintStr("checks="c); PrintInt(_as_checks); PrintStr(" fails="c); PrintInt(_as_fails); PrintStr("\n"c);
+  if (_as_fails == 0) { PrintStr("PASS\n"c); }
+  return _as_fails;
+}
+
+fn fTwoFlux(x: f64, y: f64, z: f64, c: int64): f64 { return 2.0; }
+
+fn CheckI2(name: pchar, got: int64, want: int64): void {
+  _as_checks := _as_checks + 1;
+  if (got != want) { _as_fails := _as_fails + 1; PrintStr("FAIL "c); PrintStr(name); PrintStr(" got="c); PrintInt(got); PrintStr(" want="c); PrintInt(want); PrintStr("\n"c); }
+}

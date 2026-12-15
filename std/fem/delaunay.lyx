@@ -1,0 +1,325 @@
+// std.fem.delaunay: Delaunay-Triangulierung ebener Punktmengen (Bowyer-Watson).
+//
+// MeshDelaunay2D(points, n): points zeigt auf n Punkte zu je 16 Byte (x, y als f64).
+// Ergebnis: Gitter der Art 1 (Dreieck linear), Knotenindex = Eingabeindex, alle Dreiecke
+// gegen den Uhrzeigersinn. Rueckgabe 0 bei n < 3, doppelten Punkten, kollinearen Punkten
+// oder wenn die Pruefung (MeshCheck, Flaechenvergleich mit der Huelle) scheitert.
+//
+// Superdreieck: Eckpunkte bei den Indizes n, n+1, n+2, am Ende entfernt. Ueberdeckt es die
+// Huelle nicht vollstaendig (Flaechenvergleich schlaegt fehl), wird mit groesserem
+// Superdreieck neu aufgebaut.
+// shortcut: O(n^2) (Suche kreisverletzender Dreiecke linear, Dubletten paarweise),
+// Upgrade auf Gitterbeschleunigung oder sortierte Einfuegung, wenn n gross wird.
+
+unit std.fem.delaunay;
+
+import std.alloc;
+import std.math;
+import std.fem.mesh;
+
+var _femdelTri: int64 := 0;    // Dreiecke: je drei Knotenindizes (int64)
+var _femdelNT: int64 := 0;     // Anzahl lebender Dreiecke
+var _femdelCap: int64 := 0;    // Kapazitaet in Dreiecken
+var _femdelFlag: int64 := 0;   // je Dreieck 1 = kreisverletzend bei der aktuellen Einfuegung
+var _femdelEdge: int64 := 0;   // Randkanten der Aushoehlung (je zwei Knoten)
+var _femdelPX: int64 := 0;     // Koordinaten aller n+3 Knoten (Superdreieck zuletzt)
+var _femdelPY: int64 := 0;
+
+fn _femdelX(p: int64, i: int64): f64 { return peekf64(p + i * 16); }
+fn _femdelY(p: int64, i: int64): f64 { return peekf64(p + i * 16 + 8); }
+fn _femdelSX(i: int64): f64 { return peekf64(_femdelPX + i * 8); }
+fn _femdelSY(i: int64): f64 { return peekf64(_femdelPY + i * 8); }
+
+// Eingabe: keine Dubletten, und mindestens ein Punkt abseits der Geraden durch Punkt 0 und 1
+fn _femdelValid(points: int64, n: int64): bool {
+  var i: int64 := 0;
+  while (i < n) {
+    var j: int64 := i + 1;
+    while (j < n) {
+      if (_femdelX(points, i) == _femdelX(points, j) && _femdelY(points, i) == _femdelY(points, j)) { return false; }
+      j := j + 1;
+    }
+    i := i + 1;
+  }
+  var ax: f64 := _femdelX(points, 0);
+  var ay: f64 := _femdelY(points, 0);
+  var ux: f64 := _femdelX(points, 1) - ax;
+  var uy: f64 := _femdelY(points, 1) - ay;
+  var u2: f64 := ux * ux + uy * uy;
+  var k: int64 := 2;
+  var ok: bool := false;
+  while (k < n && ok == false) {
+    var vx: f64 := _femdelX(points, k) - ax;
+    var vy: f64 := _femdelY(points, k) - ay;
+    var cr: f64 := ux * vy - uy * vx;
+    var v2: f64 := vx * vx + vy * vy;
+    // Sinus-Quadrat > 1e-18, also |sin| > 1e-9 (relativ)
+    if (cr * cr > (0.000000001 * 0.000000001) * u2 * v2) { ok := true; }
+    k := k + 1;
+  }
+  return ok;
+}
+
+fn _femdelLess(points: int64, i: int64, j: int64): bool {
+  if (_femdelX(points, i) < _femdelX(points, j)) { return true; }
+  if (_femdelX(points, i) == _femdelX(points, j)) { return _femdelY(points, i) < _femdelY(points, j); }
+  return false;
+}
+
+// Kreuzprodukt (a - o) x (b - o) fuer Punktindizes
+fn _femdelCross(points: int64, o: int64, a: int64, b: int64): f64 {
+  return (_femdelX(points, a) - _femdelX(points, o)) * (_femdelY(points, b) - _femdelY(points, o))
+       - (_femdelY(points, a) - _femdelY(points, o)) * (_femdelX(points, b) - _femdelX(points, o));
+}
+
+// Doppelte Flaeche der konvexen Huelle (Monotone Kette). Index-Sortierung durch Einfuegen.
+fn _femdelHull2(points: int64, n: int64): f64 {
+  var ord: int64 := alloc(n * 8);
+  var hl: int64 := alloc(2 * n * 8);
+  var i: int64 := 0;
+  while (i < n) { poke64(ord + i * 8, i); i := i + 1; }
+  i := 1;
+  while (i < n) {
+    var v: int64 := peek64(ord + i * 8);
+    var j: int64 := i - 1;
+    var go: bool := true;
+    while (go && j >= 0) {
+      var u: int64 := peek64(ord + j * 8);
+      if (_femdelLess(points, v, u)) { poke64(ord + (j + 1) * 8, u); j := j - 1; }
+      else { go := false; }
+    }
+    poke64(ord + (j + 1) * 8, v);
+    i := i + 1;
+  }
+  var k: int64 := 0;
+  i := 0;
+  while (i < n) {
+    var p: int64 := peek64(ord + i * 8);
+    var pop: bool := true;
+    while (pop) {
+      if (k < 2) { pop := false; }
+      else {
+        if (_femdelCross(points, peek64(hl + (k - 2) * 8), peek64(hl + (k - 1) * 8), p) <= 0.0) { k := k - 1; }
+        else { pop := false; }
+      }
+    }
+    poke64(hl + k * 8, p);
+    k := k + 1;
+    i := i + 1;
+  }
+  var lo: int64 := k + 1;
+  i := n - 2;
+  while (i >= 0) {
+    var p2: int64 := peek64(ord + i * 8);
+    var pop2: bool := true;
+    while (pop2) {
+      if (k < lo || k < 2) { pop2 := false; }
+      else {
+        if (_femdelCross(points, peek64(hl + (k - 2) * 8), peek64(hl + (k - 1) * 8), p2) <= 0.0) { k := k - 1; }
+        else { pop2 := false; }
+      }
+    }
+    poke64(hl + k * 8, p2);
+    k := k + 1;
+    i := i - 1;
+  }
+  // hl[0..k-1] ist die Huelle, der letzte Eintrag wiederholt den ersten
+  var h: int64 := k - 1;
+  var s: f64 := 0.0;
+  i := 0;
+  while (i < h) {
+    var a: int64 := peek64(hl + i * 8);
+    var b: int64 := peek64(hl + ((i + 1) % h) * 8);
+    s := s + _femdelX(points, a) * _femdelY(points, b) - _femdelX(points, b) * _femdelY(points, a);
+    i := i + 1;
+  }
+  free(ord, n * 8);
+  free(hl, 2 * n * 8);
+  return s;
+}
+
+// Kreisverletzung: p strikt im Umkreis von Dreieck t (t gegen den Uhrzeigersinn)
+fn _femdelInside(t: int64, p: int64): bool {
+  var a: int64 := peek64(_femdelTri + t * 24);
+  var b: int64 := peek64(_femdelTri + t * 24 + 8);
+  var c: int64 := peek64(_femdelTri + t * 24 + 16);
+  var adx: f64 := _femdelSX(a) - _femdelSX(p);
+  var ady: f64 := _femdelSY(a) - _femdelSY(p);
+  var bdx: f64 := _femdelSX(b) - _femdelSX(p);
+  var bdy: f64 := _femdelSY(b) - _femdelSY(p);
+  var cdx: f64 := _femdelSX(c) - _femdelSX(p);
+  var cdy: f64 := _femdelSY(c) - _femdelSY(p);
+  var ad: f64 := adx * adx + ady * ady;
+  var bd: f64 := bdx * bdx + bdy * bdy;
+  var cd: f64 := cdx * cdx + cdy * cdy;
+  var det: f64 := ad * (bdx * cdy - cdx * bdy) - bd * (adx * cdy - cdx * ady) + cd * (adx * bdy - bdx * ady);
+  return det > 0.0;
+}
+
+// Kante (a -> b) gehoert zu einem kreisverletzenden Dreieck, das Gegenkante (b -> a) besitzt
+fn _femdelShared(b: int64, a: int64): bool {
+  var t: int64 := 0;
+  while (t < _femdelNT) {
+    if (peek64(_femdelFlag + t * 8) == 1) {
+      var k: int64 := 0;
+      while (k < 3) {
+        if (peek64(_femdelTri + t * 24 + k * 8) == b && peek64(_femdelTri + t * 24 + ((k + 1) % 3) * 8) == a) { return true; }
+        k := k + 1;
+      }
+    }
+    t := t + 1;
+  }
+  return false;
+}
+
+// Punkt p einfuegen: kreisverletzende Dreiecke entfernen, die Randkanten der Aushoehlung
+// mit p verbinden. Randkante a -> b liegt links von p, daher bleibt die Orientierung erhalten.
+fn _femdelInsert(p: int64): void {
+  var t: int64 := 0;
+  while (t < _femdelNT) {
+    if (_femdelInside(t, p)) { poke64(_femdelFlag + t * 8, 1); }
+    else { poke64(_femdelFlag + t * 8, 0); }
+    t := t + 1;
+  }
+  var nb: int64 := 0;
+  t := 0;
+  while (t < _femdelNT) {
+    if (peek64(_femdelFlag + t * 8) == 1) {
+      var k: int64 := 0;
+      while (k < 3) {
+        var a: int64 := peek64(_femdelTri + t * 24 + k * 8);
+        var b: int64 := peek64(_femdelTri + t * 24 + ((k + 1) % 3) * 8);
+        if (_femdelShared(b, a) == false) {
+          poke64(_femdelEdge + nb * 16, a);
+          poke64(_femdelEdge + nb * 16 + 8, b);
+          nb := nb + 1;
+        }
+        k := k + 1;
+      }
+    }
+    t := t + 1;
+  }
+  // nicht kreisverletzende Dreiecke nach vorn verdichten
+  var w: int64 := 0;
+  t := 0;
+  while (t < _femdelNT) {
+    if (peek64(_femdelFlag + t * 8) == 0) {
+      poke64(_femdelTri + w * 24, peek64(_femdelTri + t * 24));
+      poke64(_femdelTri + w * 24 + 8, peek64(_femdelTri + t * 24 + 8));
+      poke64(_femdelTri + w * 24 + 16, peek64(_femdelTri + t * 24 + 16));
+      w := w + 1;
+    }
+    t := t + 1;
+  }
+  _femdelNT := w;
+  var j: int64 := 0;
+  while (j < nb) {
+    poke64(_femdelTri + _femdelNT * 24, peek64(_femdelEdge + j * 16));
+    poke64(_femdelTri + _femdelNT * 24 + 8, peek64(_femdelEdge + j * 16 + 8));
+    poke64(_femdelTri + _femdelNT * 24 + 16, p);
+    _femdelNT := _femdelNT + 1;
+    j := j + 1;
+  }
+}
+
+// Ein Durchlauf mit Superdreieck der Groesse mult * (Ausdehnung). 0 bei Fehlschlag.
+fn _femdelTry(points: int64, n: int64, mult: f64): int64 {
+  var nn: int64 := n + 3;
+  var mnx: f64 := _femdelX(points, 0);
+  var mxx: f64 := mnx;
+  var mny: f64 := _femdelY(points, 0);
+  var mxy: f64 := mny;
+  var i: int64 := 1;
+  while (i < n) {
+    var px: f64 := _femdelX(points, i);
+    var py: f64 := _femdelY(points, i);
+    if (px < mnx) { mnx := px; }
+    if (px > mxx) { mxx := px; }
+    if (py < mny) { mny := py; }
+    if (py > mxy) { mxy := py; }
+    i := i + 1;
+  }
+  var dsz: f64 := mxx - mnx;
+  if (mxy - mny > dsz) { dsz := mxy - mny; }
+  var cx: f64 := (mnx + mxx) * 0.5;
+  var cy: f64 := (mny + mxy) * 0.5;
+  var big: f64 := mult * dsz;
+  _femdelPX := alloc(nn * 8);
+  _femdelPY := alloc(nn * 8);
+  _femdelCap := 2 * nn + 16;
+  _femdelTri := alloc(_femdelCap * 24);
+  _femdelFlag := alloc(_femdelCap * 8);
+  _femdelEdge := alloc(3 * _femdelCap * 16);
+  i := 0;
+  while (i < n) {
+    pokef64(_femdelPX + i * 8, _femdelX(points, i));
+    pokef64(_femdelPY + i * 8, _femdelY(points, i));
+    i := i + 1;
+  }
+  // Superdreieck gegen den Uhrzeigersinn: (cx-M, cy-M), (cx+M, cy-M), (cx, cy+M)
+  pokef64(_femdelPX + n * 8, cx - big);
+  pokef64(_femdelPY + n * 8, cy - big);
+  pokef64(_femdelPX + (n + 1) * 8, cx + big);
+  pokef64(_femdelPY + (n + 1) * 8, cy - big);
+  pokef64(_femdelPX + (n + 2) * 8, cx);
+  pokef64(_femdelPY + (n + 2) * 8, cy + big);
+  poke64(_femdelTri, n);
+  poke64(_femdelTri + 8, n + 1);
+  poke64(_femdelTri + 16, n + 2);
+  _femdelNT := 1;
+  i := 0;
+  while (i < n) { _femdelInsert(i); i := i + 1; }
+  // Ausgabe: nur Dreiecke aus Eingabepunkten
+  var kept: int64 := 0;
+  var t: int64 := 0;
+  while (t < _femdelNT) {
+    if (peek64(_femdelTri + t * 24) < n && peek64(_femdelTri + t * 24 + 8) < n && peek64(_femdelTri + t * 24 + 16) < n) { kept := kept + 1; }
+    t := t + 1;
+  }
+  var m: int64 := 0;
+  if (kept > 0) {
+    var conn: int64 := alloc(kept * 24);
+    var w: int64 := 0;
+    t := 0;
+    while (t < _femdelNT) {
+      if (peek64(_femdelTri + t * 24) < n && peek64(_femdelTri + t * 24 + 8) < n && peek64(_femdelTri + t * 24 + 16) < n) {
+        poke64(conn + w * 24, peek64(_femdelTri + t * 24));
+        poke64(conn + w * 24 + 8, peek64(_femdelTri + t * 24 + 8));
+        poke64(conn + w * 24 + 16, peek64(_femdelTri + t * 24 + 16));
+        w := w + 1;
+      }
+      t := t + 1;
+    }
+    m := MeshFromArrays(points, conn, n, kept, 1);
+    free(conn, kept * 24);
+    if (m != 0) {
+      // Abdeckung: Summe der Dreiecksflaechen (doppelt) gleich doppelter Huelle
+      var sumA: f64 := 0.0;
+      var e: int64 := 0;
+      while (e < kept) { sumA := sumA + MeshElemMeasure(m, e); e := e + 1; }
+      var hull2: f64 := _femdelHull2(points, n);
+      if (AbsF64(sumA - hull2) > 0.000000001 * hull2) { MeshFree(m); m := 0; }
+    }
+  }
+  free(_femdelPX, nn * 8);
+  free(_femdelPY, nn * 8);
+  free(_femdelTri, _femdelCap * 24);
+  free(_femdelFlag, _femdelCap * 8);
+  free(_femdelEdge, 3 * _femdelCap * 16);
+  return m;
+}
+
+// Delaunay-Triangulierung der n Punkte (Zeiger points, je 16 Byte). 0 bei Fehler.
+pub fn MeshDelaunay2D(points: int64, n: int64): int64 {
+  if (n < 3 || points == 0) { return 0; }
+  if (_femdelValid(points, n) == false) { return 0; }
+  // Superdreieck wachsen lassen, bis die Flaechenpruefung besteht. Duenne Gebiete (Streifen,
+  // lange Huellkanten) brauchen grosse Dreiecke: die Umkreise der Huellkanten muessen es enthalten.
+  var m: int64 := 0;
+  var sc: f64 := 50.0;
+  while (m == 0 && sc <= 1000000.0) {
+    m := _femdelTry(points, n, sc);
+    sc := sc * 100.0;
+  }
+  return m;
+}

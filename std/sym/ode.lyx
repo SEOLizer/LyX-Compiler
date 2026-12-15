@@ -1,0 +1,539 @@
+// std/sym/ode.lyx
+// Analytische Loesung gewoehnlicher Differentialgleichungen, soweit eine Form erkannt
+// wird. Nicht erkannte Formen liefern SymOdeNotSolved() (-2); dann ist
+// NumRk4Adaptive (std.numeric) der Weg.
+//
+// Erster Ordnung in der Form M(t,y) + N(t,y) y' = 0. Erkannt werden in dieser Reihenfolge:
+//   linear:      M = A(t) y + B(t), N = N(t)         -> integrierender Faktor
+//   Bernoulli:   M = A(t) y + B(t) y^n, n != 0, 1    -> Substitution v = y^(1-n)
+//   trennbar:    M = F(t) G(y), N = N(t)             -> Relation  int F/N dt + int dy/G = C
+//   exakt:       M_y = N_t                            -> Relation  Phi(t,y) = C
+// Linear und Bernoulli liefern explizite Loesungen y(t); trennbar und exakt liefern
+// eine implizite Relation R(t,y) = C (kein Aufloesen nach y in dieser Stufe).
+// Konstante Koeffizienten (beliebige Ordnung) und Euler-Cauchy (zweiter Ordnung) liefern
+// die allgemeine Loesung mit Konstanten A, B, ... (Codes 65, 66, ...).
+
+@description("Analytic solutions of ODEs for recognized forms: first-order linear, Bernoulli, separable and exact (implicit relations), constant-coefficient linear ODEs of any order with exact characteristic factors, Euler-Cauchy of second order, plus substitution-based verification")
+@author("Andreas Roene")
+@copyright("2026 Andreas Roene")
+unit std.sym.ode;
+
+import std.math;
+import std.alloc;
+import std.rat;
+import std.poly;
+import std.sym.expr;
+import std.sym.diff;
+import std.sym.simplify;
+import std.sym.integrate;
+import std.sym.laplace;
+
+// Sentinel: Form nicht erkannt
+pub fn SymOdeNotSolved(): int64 { return -2; }
+
+// Symbolcodes: t, y (Funktion), p (y'), q (y''), s (Laplace-Variable), C (Konstante erster Ordnung)
+fn _odT(): int64 { return 116; }
+fn _odY(): int64 { return 121; }
+fn _odP(): int64 { return 112; }
+fn _odQ(): int64 { return 113; }
+fn _odS(): int64 { return 115; }
+fn _odC(): int64 { return 67; }
+
+// Konstante k-ter Ordnung: Code 65 + k (A, B, C, ...)
+fn _odConst(k: int64): int64 { return 65 + k; }
+
+// Bereichspruefung der Erkennung: f ist frei von code
+fn _odFree(a: int64, e: int64, code: int64): bool {
+  return !SymContains(a, e, code);
+}
+
+fn _odFlatMul(a: int64, e: int64, arr: int64, cell: int64): void {
+  if (SymKindOf(a, e) == 5) {
+    _odFlatMul(a, SymLeft(a, e), arr, cell);
+    _odFlatMul(a, SymRight(a, e), arr, cell);
+    return;
+  }
+  var n: int64 := peek64(cell);
+  poke64(arr + n * 8, e);
+  poke64(cell, n + 1);
+}
+
+fn _odCountMul(a: int64, e: int64): int64 {
+  if (SymKindOf(a, e) == 5) { return _odCountMul(a, SymLeft(a, e)) + _odCountMul(a, SymRight(a, e)); }
+  return 1;
+}
+
+fn _odCountAdd(a: int64, e: int64): int64 {
+  if (SymKindOf(a, e) == 4) { return _odCountAdd(a, SymLeft(a, e)) + _odCountAdd(a, SymRight(a, e)); }
+  return 1;
+}
+
+fn _odFlatAdd(a: int64, e: int64, arr: int64, cell: int64): void {
+  if (SymKindOf(a, e) == 4) {
+    _odFlatAdd(a, SymLeft(a, e), arr, cell);
+    _odFlatAdd(a, SymRight(a, e), arr, cell);
+    return;
+  }
+  var n: int64 := peek64(cell);
+  poke64(arr + n * 8, e);
+  poke64(cell, n + 1);
+}
+
+// Ist e (in y) ein Monom c * y^k mit c frei von y? Liefert k (RAT) in kOut, c in cOut.
+fn _odMonom(a: int64, e: int64, y: int64, kOut: int64, cOut: int64): bool {
+  var nf: int64 := _odCountMul(a, e);
+  var arr: int64 := alloc(nf * 8);
+  var cell: int64 := alloc(8);
+  poke64(cell, 0);
+  _odFlatMul(a, e, arr, cell);
+  var ex: Rat := RatZero();
+  var coef: int64 := SymRat(a, 1, 1);
+  var ok: bool := true;
+  var i: int64 := 0;
+  var found: bool := false;
+  while (i < nf && ok) {
+    var f: int64 := peek64(arr + i * 8);
+    if (SymKindOf(a, f) == 3 && SymSymbolCode(a, f) == y) {
+      if (found) { ok := false; }
+      found := true;
+      ex := RatOne();
+    } else if (SymKindOf(a, f) == 6 && SymKindOf(a, SymLeft(a, f)) == 3 && SymSymbolCode(a, SymLeft(a, f)) == y && SymIsRat(a, SymRight(a, f))) {
+      if (found) { ok := false; }
+      found := true;
+      ex := RatNew(SymRatNum(a, SymRight(a, f)), SymRatDen(a, SymRight(a, f)));
+    } else {
+      if (SymContains(a, f, y)) { ok := false; }
+      coef := SymMul(a, coef, f);
+    }
+    i := i + 1;
+  }
+  free(arr, nf * 8);
+  free(cell, 8);
+  if (!ok || coef < 0) { return false; }
+  if (!found) { ex := RatZero(); }
+  poke64(kOut, RatNum(ex));
+  poke64(kOut + 8, RatDen(ex));
+  poke64(cOut, coef);
+  return true;
+}
+
+// Lineare Erster-Ordnung-Loesung: y' + P y = Q. mu = exp(int P), I = int mu Q.
+// Loesung y = (I + C)/mu. false, wenn ein Integral nicht gelingt.
+fn _odLinParts(a: int64, P: int64, Q: int64, t: int64, muOut: int64, iOut: int64): bool {
+  var ip: int64 := SymIntegrate(a, P, t);
+  if (ip < 0) { return false; }
+  var mu: int64 := SymCall(a, 3, ip);
+  var iq: int64 := SymIntegrate(a, SymMul(a, mu, Q), t);
+  if (iq < 0) { return false; }
+  poke64(muOut, mu);
+  poke64(iOut, iq);
+  return true;
+}
+
+// Erkennung. Feldblock fld (je 8 Bytes): 0 Form (0 keine, 1 linear, 2 Bernoulli,
+// 3 Relation trennbar, 4 Relation exakt), 8 mu bzw. Relation R, 16 I, 24 n (Bernoulli, Rat-Zaehler),
+// 32 n-Nenner, 40 P, 48 Q (nur linear/Bernoulli, fuer Anfangswerte in Bernoulli).
+fn _odRecognize(a: int64, M0: int64, N0: int64, t: int64, y: int64, fld: int64): void {
+  poke64(fld, 0);
+  // Vereinfachen, damit Summen und Produkte flach vorliegen (0 + u, -1 * u usw.)
+  var M: int64 := SymSimplify(a, M0);
+  var N: int64 := SymSimplify(a, N0);
+  if (M < 0 || N < 0) { return; }
+  // linear, Bernoulli und trennbar verlangen N frei von y; exakt nicht
+  var nFree: bool := _odFree(a, N, y);
+  // linear: M = A y + B
+  var A: int64 := SymSimplify(a, SymDiff(a, M, y));
+  var B: int64 := SymSimplify(a, SymSubst(a, M, y, SymRat(a, 0, 1)));
+  if (nFree && A >= 0 && B >= 0 && _odFree(a, A, y) && _odFree(a, B, y)) {
+    var Ninv: int64 := SymPow(a, N, SymRat(a, 0 - 1, 1));
+    var P: int64 := SymMul(a, A, Ninv);
+    var Q: int64 := SymMul(a, SymNeg(a, B), Ninv);
+    var mu: int64 := alloc(8);
+    var ii: int64 := alloc(8);
+    if (_odLinParts(a, P, Q, t, mu, ii)) {
+      poke64(fld, 1);
+      poke64(fld + 8, peek64(mu));
+      poke64(fld + 16, peek64(ii));
+      poke64(fld + 40, P);
+      poke64(fld + 48, Q);
+    }
+    free(mu, 8);
+    free(ii, 8);
+    if (peek64(fld) == 1) { return; }
+  }
+  // Bernoulli: M = c1 y + c2 y^n, Ausdruck als Summe zweier Monome in y
+  var nt: int64 := _odCountAdd(a, M);
+  if (nFree && nt == 2) {
+    var arr: int64 := alloc(16);
+    var cell: int64 := alloc(8);
+    poke64(cell, 0);
+    _odFlatAdd(a, M, arr, cell);
+    var k1: int64 := alloc(16);
+    var k2: int64 := alloc(16);
+    var c1: int64 := alloc(8);
+    var c2: int64 := alloc(8);
+    if (_odMonom(a, peek64(arr), y, k1, c1) && _odMonom(a, peek64(arr + 8), y, k2, c2)) {
+      // Exponent 1 fuer den linearen Teil, n fuer den anderen
+      var lin: int64 := -1;
+      if (RatNum(_odRatOf(k1)) == 1 && RatDen(_odRatOf(k1)) == 1) { lin := 0; }
+      if (RatNum(_odRatOf(k2)) == 1 && RatDen(_odRatOf(k2)) == 1) { lin := 1; }
+      if (lin >= 0) {
+        var nb: int64 := 1 - lin;
+        var nex: Rat := _odRatOf(k1);
+        // c1, c2 sind Zellen (Baum bei +0), nicht Baeume selbst
+        var cn: int64 := peek64(c1);
+        var cl: int64 := peek64(c2);
+        if (lin == 0) { nex := _odRatOf(k2); cn := peek64(c2); cl := peek64(c1); }
+        if (lin == 1) { cl := peek64(c2); cn := peek64(c1); }
+        // M = cl * y + cn * y^nex
+        if (nb >= 0 && RatNum(nex) != 0 && RatNum(nex) != RatDen(nex)) {
+          var Ninv2: int64 := SymPow(a, N, SymRat(a, 0 - 1, 1));
+          var oneMinus: Rat := RatSub(RatOne(), nex);
+          // v' + (1-n) P v = (1-n) Q mit P = cl/N, Q = -cn/N
+          var Pp: int64 := SymMul(a, SymRatTree(a, oneMinus), SymMul(a, cl, Ninv2));
+          var Qp: int64 := SymMul(a, SymRatTree(a, oneMinus), SymMul(a, SymNeg(a, cn), Ninv2));
+          var mu2: int64 := alloc(8);
+          var ii2: int64 := alloc(8);
+          if (_odLinParts(a, Pp, Qp, t, mu2, ii2)) {
+            poke64(fld, 2);
+            poke64(fld + 8, peek64(mu2));
+            poke64(fld + 16, peek64(ii2));
+            poke64(fld + 24, RatNum(nex));
+            poke64(fld + 32, RatDen(nex));
+            poke64(fld + 40, Pp);
+            poke64(fld + 48, Qp);
+          }
+          free(mu2, 8);
+          free(ii2, 8);
+        }
+      }
+    }
+    free(arr, 16);
+    free(cell, 8);
+    free(k1, 16);
+    free(k2, 16);
+    free(c1, 8);
+    free(c2, 8);
+    if (peek64(fld) == 2) { return; }
+  }
+  // Trennbar: M = F(t) G(y) mit F frei von y, G frei von t
+  var nfM: int64 := _odCountMul(a, M);
+  var arrM: int64 := alloc(nfM * 8);
+  var cellM: int64 := alloc(8);
+  poke64(cellM, 0);
+  _odFlatMul(a, M, arrM, cellM);
+  var Fp: int64 := SymRat(a, 1, 1);
+  var Gp: int64 := SymRat(a, 1, 1);
+  var sep: bool := true;
+  var i: int64 := 0;
+  while (i < nfM) {
+    var f: int64 := peek64(arrM + i * 8);
+    if (SymContains(a, f, y)) {
+      if (SymContains(a, f, t)) { sep := false; }
+      Gp := SymMul(a, Gp, f);
+    } else {
+      Fp := SymMul(a, Fp, f);
+    }
+    i := i + 1;
+  }
+  free(arrM, nfM * 8);
+  free(cellM, 8);
+  if (nFree && sep && Fp >= 0 && Gp >= 0) {
+    var Nt: int64 := SymPow(a, N, SymRat(a, 0 - 1, 1));
+    var fi: int64 := SymIntegrate(a, SymMul(a, Fp, Nt), t);
+    var gi: int64 := SymIntegrate(a, SymPow(a, Gp, SymRat(a, 0 - 1, 1)), y);
+    if (fi >= 0 && gi >= 0) {
+      poke64(fld, 3);
+      poke64(fld + 8, SymAdd(a, fi, gi));
+    }
+  }
+  if (peek64(fld) == 3) { return; }
+  // exakt: M_y = N_t (numerisch an festen Punkten geprueft)
+  var phi: int64 := SymIntegrate(a, M, t);
+  if (phi >= 0) {
+    // h'(y) = N - dPhi/dy muss frei von t sein; Ausmultiplizieren und Sammeln nach t
+    var hpart: int64 := SymSub(a, N, SymDiff(a, phi, y));
+    var H0: int64 := SymSimplify(a, SymExpand(a, hpart));
+    var H: int64 := -1;
+    if (H0 >= 0) { H := SymSimplify(a, SymCollect(a, H0, t)); }
+    if (H >= 0 && _odFree(a, H, t) && _odExactOk(a, M, N, t, y)) {
+      var hi: int64 := SymIntegrate(a, H, y);
+      if (hi >= 0) {
+        poke64(fld, 4);
+        poke64(fld + 8, SymAdd(a, phi, hi));
+      }
+    }
+  }
+}
+
+fn _odRatOf(p: int64): Rat {
+  return RatNew(peek64(p), peek64(p + 8));
+}
+
+// M_y - N_t an Stuetzpunkten gleich null
+fn _odExactOk(a: int64, M: int64, N: int64, t: int64, y: int64): bool {
+  var d: int64 := SymSub(a, SymDiff(a, M, y), SymDiff(a, N, t));
+  if (d < 0) { return false; }
+  var k: int64 := 0;
+  while (k < 5) {
+    var out: int64 := alloc(8);
+    var bind: int64 := alloc(32);
+    poke64(bind, t);
+    pokef64(bind + 8, 0.3 + 0.7 * (k as f64));
+    poke64(bind + 16, y);
+    pokef64(bind + 24, 1.1 - 0.4 * (k as f64));
+    var okv: bool := SymEval(a, d, bind, 2, out);
+    if (!okv) { return false; }
+    if (AbsF64(peekf64(out)) > 0.000000001) { return false; }
+    k := k + 1;
+  }
+  return true;
+}
+
+// Loesung oder Relation aus dem Feld; C ist die Konstante _odC() (explizit) bzw. Relation = C
+fn _odBuild(a: int64, fld: int64, t: int64, y: int64): int64 {
+  var form: int64 := peek64(fld);
+  if (form == 1) {
+    // y = (I + C)/mu
+    var sol: int64 := SymMul(a, SymPow(a, peek64(fld + 8), SymRat(a, 0 - 1, 1)), SymAdd(a, peek64(fld + 16), SymSymbol(a, _odC())));
+    return sol;
+  }
+  if (form == 2) {
+    // v = (I + C)/mu, y = v^(1/(1-n))
+    var v: int64 := SymMul(a, SymPow(a, peek64(fld + 8), SymRat(a, 0 - 1, 1)), SymAdd(a, peek64(fld + 16), SymSymbol(a, _odC())));
+    var ex: Rat := RatInv(RatSub(RatOne(), RatNew(peek64(fld + 24), peek64(fld + 32))));
+    return SymPow(a, v, SymRatTree(a, ex));
+  }
+  return peek64(fld + 8);
+}
+
+// ── Oeffentlich ──────────────────────────────────────────────────────────────
+
+// Allgemeine Loesung von M(t,y) + N(t,y) y' = 0. kindOut: 1 explizit y(t) (mit Konstante C),
+// 2 Relation R(t,y) = C. Rueckgabe: Ausdruck oder -2 (Form nicht erkannt, kindOut = 0).
+pub fn SymOdeFirst(a: int64, M: int64, N: int64, t: int64, y: int64, kindOut: int64): int64 {
+  var fld: int64 := alloc(64);
+  _odRecognize(a, M, N, t, y, fld);
+  var form: int64 := peek64(fld);
+  poke64(kindOut, 0);
+  if (form == 0) { free(fld, 64); return -2; }
+  var res: int64 := _odBuild(a, fld, t, y);
+  if (form == 1 || form == 2) { poke64(kindOut, 1); } else { poke64(kindOut, 2); }
+  free(fld, 64);
+  return res;
+}
+
+// Loesung mit Anfangswert y(t0) = y0: die Konstante C wird eingesetzt. Explizit wie
+// SymOdeFirst mit numerischem C; Relation: R(t,y) - R(t0,y0) = 0.
+pub fn SymOdeIvp(a: int64, M: int64, N: int64, t: int64, y: int64, t0: f64, y0: f64, kindOut: int64): int64 {
+  var fld: int64 := alloc(64);
+  _odRecognize(a, M, N, t, y, fld);
+  var form: int64 := peek64(fld);
+  poke64(kindOut, 0);
+  if (form == 0) { free(fld, 64); return -2; }
+  var bind: int64 := alloc(32);
+  poke64(bind, t);
+  pokef64(bind + 8, t0);
+  poke64(bind + 16, y);
+  pokef64(bind + 24, y0);
+  var out: int64 := alloc(8);
+  var res: int64 := -2;
+  if (form == 3 || form == 4) {
+    var R: int64 := peek64(fld + 8);
+    if (SymEval(a, R, bind, 2, out)) {
+      var cval: f64 := peekf64(out);
+      poke64(kindOut, 2);
+      res := SymSub(a, R, SymNum(a, cval));
+    }
+  }
+  if (form == 1 || form == 2) {
+    var mu: int64 := peek64(fld + 8);
+    var iI: int64 := peek64(fld + 16);
+    var b1: int64 := alloc(16);
+    poke64(b1, t);
+    pokef64(b1 + 8, t0);
+    var om: int64 := alloc(8);
+    var oi: int64 := alloc(8);
+    if (SymEval(a, mu, b1, 1, om) && SymEval(a, iI, b1, 1, oi)) {
+      var v0: f64 := y0;
+      if (form == 2) { v0 := MxPow(y0, 1.0 - (peek64(fld + 24) as f64) / (peek64(fld + 32) as f64)); }
+      var cval2: f64 := v0 * peekf64(om) - peekf64(oi);
+      var sol: int64 := _odBuild(a, fld, t, y);
+      res := SymSubst(a, sol, _odC(), SymNum(a, cval2));
+      poke64(kindOut, 1);
+    }
+    free(b1, 16);
+    free(om, 8);
+    free(oi, 8);
+  }
+  free(bind, 32);
+  free(out, 8);
+  free(fld, 64);
+  return res;
+}
+
+// Einsetzprobe fuer explizite Loesung: eq in t, y (Loesung), p (y') und q (y''), liefert
+// den vereinfachten Rest; 0 erwartet.
+pub fn SymOdeVerify(a: int64, sol: int64, eq: int64, t: int64, y: int64): int64 {
+  var d1: int64 := SymDiff(a, sol, t);
+  if (d1 < 0) { return -2; }
+  var d2: int64 := SymDiff(a, d1, t);
+  if (d2 < 0) { return -2; }
+  var e1: int64 := SymSubst(a, eq, _odQ(), d2);
+  var e2: int64 := SymSubst(a, e1, _odP(), d1);
+  var e3: int64 := SymSubst(a, e2, y, sol);
+  if (e3 < 0) { return -1; }
+  return SymSimplify(a, e3);
+}
+
+// Gesamtableitung der Relation R(t,y) = C: R_t + R_y * (-M/N) (verschwindet auf der Relation)
+pub fn SymOdeVerifyRelation(a: int64, R: int64, M: int64, N: int64, t: int64, y: int64): int64 {
+  var rt: int64 := SymDiff(a, R, t);
+  var ry: int64 := SymDiff(a, R, y);
+  if (rt < 0 || ry < 0) { return -2; }
+  var rhs: int64 := SymMul(a, SymNeg(a, M), SymPow(a, N, SymRat(a, 0 - 1, 1)));
+  var tot: int64 := SymAdd(a, rt, SymMul(a, ry, rhs));
+  if (tot < 0) { return -1; }
+  return SymSimplify(a, tot);
+}
+
+// Konstante Koeffizienten: sum_k cs[k] y^(k) = rhs. cs: n+1 Rat-Paare. Allgemeine Loesung
+// y_h + y_p mit Konstanten A, B, ... (Codes 65, ...). Rueckgabe -2 bei Faktoren
+// ueber Grad 2 (nicht exakt darstellbar) oder bei nicht zerlegbarer rechter Seite.
+pub fn SymOdeConstCoef(a: int64, cs: int64, n: int64, rhs: int64, t: int64, s: int64): int64 {
+  if (n < 1 || RatIsZero(SymRatAt(cs, n))) { return -2; }
+  var nd: int64 := n + 1;
+  var facs: int64 := alloc(nd * 16);
+  var rest: int64 := alloc(nd * 16);
+  var m: int64 := PolyRatFactorLinear(cs, nd, facs, nd, rest);
+  var rd: int64 := SymRatPolyDeg(rest, nd);
+  var res: int64 := -2;
+  if (m >= 0 && (rd == 0 || rd == 2)) {
+    var hom: int64 := SymRat(a, 0, 1);
+    var ci: int64 := 0;
+    // Wurzeln mit Vielfachheit: t^k e^(r t)
+    var k: int64 := 0;
+    var okh: bool := true;
+    while (k < m && okh) {
+      var rn: int64 := peek64(facs + k * 16);
+      var rdn: int64 := peek64(facs + k * 16 + 8);
+      // Vielfachheit: wie oft steht dieselbe Wurzel vor k
+      var mult: int64 := 0;
+      var j: int64 := 0;
+      while (j < m) {
+        if (peek64(facs + j * 16) == rn && peek64(facs + j * 16 + 8) == rdn) { mult := mult + 1; }
+        j := j + 1;
+      }
+      var first: int64 := 1;
+      j := 0;
+      while (j < k) {
+        if (peek64(facs + j * 16) == rn && peek64(facs + j * 16 + 8) == rdn) { first := 0; }
+        j := j + 1;
+      }
+      if (first == 1) {
+        var r: int64 := SymRatTree(a, RatNew(rn, rdn));
+        var e: int64 := SymCall(a, 3, SymMul(a, r, SymSymbol(a, t)));
+        var kk: int64 := 0;
+        while (kk < mult) {
+          var term: int64 := SymMul(a, SymSymbol(a, _odConst(ci)), e);
+          if (kk > 0) { term := SymMul(a, term, SymPow(a, SymSymbol(a, t), SymRat(a, kk, 1))); }
+          hom := SymAdd(a, hom, term);
+          ci := ci + 1;
+          kk := kk + 1;
+        }
+      }
+      k := k + 1;
+    }
+    // quadratischer Rest r^2 + p r + q (monisch): reelle Irrationalwurzeln oder komplexes Paar
+    if (rd == 2) {
+      var a2: Rat := SymRatAt(rest, 2);
+      var pC: Rat := RatDiv(SymRatAt(rest, 1), a2);
+      var qC: Rat := RatDiv(SymRatAt(rest, 0), a2);
+      var disc: Rat := RatSub(RatMul(pC, pC), RatMul(RatFromInt(4), qC));
+      var half: Rat := RatNew(0 - 1, 2);
+      var alpha: Rat := RatMul(RatNew(0 - 1, 2), pC);
+      if (RatSign(disc) > 0) {
+        var sq: int64 := SymCall(a, 5, SymRatTree(a, disc));
+        var r1: int64 := SymAdd(a, SymRatTree(a, alpha), SymMul(a, SymRatTree(a, RatNew(1, 2)), sq));
+        var r2: int64 := SymAdd(a, SymRatTree(a, alpha), SymMul(a, SymRatTree(a, RatNew(0 - 1, 2)), sq));
+        hom := SymAdd(a, hom, SymMul(a, SymSymbol(a, _odConst(ci)), SymCall(a, 3, SymMul(a, r1, SymSymbol(a, t)))));
+        ci := ci + 1;
+        hom := SymAdd(a, hom, SymMul(a, SymSymbol(a, _odConst(ci)), SymCall(a, 3, SymMul(a, r2, SymSymbol(a, t)))));
+        ci := ci + 1;
+      }
+      if (RatSign(disc) < 0) {
+        // beta = sqrt(-disc)/2
+        var beta: int64 := SymMul(a, SymRat(a, 1, 2), SymCall(a, 5, SymRatTree(a, RatNeg(disc))));
+        var ea: int64 := SymCall(a, 3, SymMul(a, SymRatTree(a, alpha), SymSymbol(a, t)));
+        var cb: int64 := SymCall(a, 2, SymMul(a, beta, SymSymbol(a, t)));
+        var sb: int64 := SymCall(a, 1, SymMul(a, beta, SymSymbol(a, t)));
+        hom := SymAdd(a, hom, SymMul(a, SymSymbol(a, _odConst(ci)), SymMul(a, ea, cb)));
+        ci := ci + 1;
+        hom := SymAdd(a, hom, SymMul(a, SymSymbol(a, _odConst(ci)), SymMul(a, ea, sb)));
+        ci := ci + 1;
+      }
+    }
+    // partikulaer: Laplace mit Nullanfangswerten
+    var zeros: int64 := alloc(n * 16);
+    var zi: int64 := 0;
+    while (zi < n) { SymRatSet(zeros, zi, RatZero()); zi := zi + 1; }
+    var part: int64 := SymLaplaceOde(a, cs, n, rhs, zeros, t, s);
+    free(zeros, n * 16);
+    if (part >= 0 && hom >= 0) {
+      res := SymAdd(a, hom, part);
+    }
+  }
+  free(facs, nd * 16);
+  free(rest, nd * 16);
+  return res;
+}
+
+// Euler-Cauchy zweiter Ordnung: c2 t^2 y'' + c1 t y' + c0 y = 0 (Konstanten als Rat).
+// Allgemeine Loesung mit A, B. Indizialgleichung c2 r(r-1) + c1 r + c0 = 0.
+pub fn SymOdeEuler(a: int64, c2: Rat, c1: Rat, c0: Rat, t: int64): int64 {
+  if (RatIsZero(c2)) { return -2; }
+  var A1: Rat := RatSub(c1, c2);
+  var A2: Rat := c2;
+  var A0: Rat := c0;
+  var disc: Rat := RatSub(RatMul(A1, A1), RatMul(RatFromInt(4), RatMul(A2, A0)));
+  var x: int64 := SymSymbol(a, t);
+  var lg: int64 := SymCall(a, 4, x);
+  var res: int64 := -2;
+  var ca: int64 := SymSymbol(a, _odConst(0));
+  var cb: int64 := SymSymbol(a, _odConst(1));
+  var alpha: Rat := RatDiv(RatNeg(A1), RatMul(RatFromInt(2), A2));
+  if (RatSign(disc) > 0) {
+    // r = (-A1 +- sqrt(disc)) / (2 A2)
+    var sq: int64 := SymCall(a, 5, SymRatTree(a, disc));
+    var den: Rat := RatMul(RatFromInt(2), A2);
+    var r1: int64 := SymMul(a, SymAdd(a, SymRatTree(a, RatNeg(A1)), sq), SymRatTree(a, RatInv(den)));
+    var r2: int64 := SymMul(a, SymAdd(a, SymRatTree(a, RatNeg(A1)), SymNeg(a, sq)), SymRatTree(a, RatInv(den)));
+    res := SymAdd(a, SymMul(a, ca, SymPow(a, x, r1)), SymMul(a, cb, SymPow(a, x, r2)));
+  }
+  if (RatIsZero(disc)) {
+    // t^alpha (C1 + C2 log t)
+    res := SymMul(a, SymPow(a, x, SymRatTree(a, alpha)), SymAdd(a, ca, SymMul(a, cb, lg)));
+  }
+  if (RatSign(disc) < 0) {
+    // beta = sqrt(-disc) / (2 |A2|): t^alpha (C1 cos(beta log t) + C2 sin(beta log t))
+    var beta: int64 := SymMul(a, SymRatTree(a, RatInv(RatMul(RatFromInt(2), RatAbs(A2)))), SymCall(a, 5, SymRatTree(a, RatNeg(disc))));
+    var cosP: int64 := SymCall(a, 2, SymMul(a, beta, lg));
+    var sinP: int64 := SymCall(a, 1, SymMul(a, beta, lg));
+    res := SymMul(a, SymPow(a, x, SymRatTree(a, alpha)), SymAdd(a, SymMul(a, ca, cosP), SymMul(a, cb, sinP)));
+  }
+  return res;
+}
+
+// Einsetzprobe fuer Ordnung n mit konstanten Koeffizienten: sum_k cs[k] sol^(k) - rhs.
+pub fn SymOdeVerifyN(a: int64, sol: int64, cs: int64, n: int64, rhs: int64, t: int64): int64 {
+  var acc: int64 := SymNeg(a, rhs);
+  var d: int64 := sol;
+  var k: int64 := 0;
+  while (k <= n) {
+    acc := SymAdd(a, acc, SymMul(a, SymRatTree(a, SymRatAt(cs, k)), d));
+    if (k < n) { d := SymDiff(a, d, t); if (d < 0) { return -2; } }
+    k := k + 1;
+  }
+  if (acc < 0) { return -1; }
+  return SymSimplify(a, acc);
+}

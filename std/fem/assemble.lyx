@@ -1,0 +1,377 @@
+// std.fem.assemble: Zusammenbau der globalen Matrizen und Lastvektoren und die
+// Randbedingungen.
+//
+// Die Matrix entsteht als Koordinatenliste (Triplets), wie SpMatFromTriplets aus
+// std.sparsemat sie erwartet; gleiche Stellen werden dort summiert. Ein Triplet-Objekt
+// (40 Byte): +0 Zeilen (int64), +8 Spalten (int64), +16 Werte (f64), +24 Anzahl, +32 Kapazitaet.
+// Freiheitsgrad: Knoten i, Komponente c -> i * dpn + c (dpn = 1 skalar, 2 Elastizitaet).
+//
+// Randbedingungen gelten je Randseite (Paar (Element, lokale Seite) aus
+// MeshBoundaryEdges/MeshBoundaryFaces). Arten: 1 Dirichlet (Wert vorgegeben),
+// 2 Neumann (Fluss du/dn nach aussen), 3 Robin (alpha u + du/dn = beta).
+// FemCheckBc verlangt fuer jede Seite genau eine dieser Arten.
+
+unit std.fem.assemble;
+
+import std.alloc;
+import std.math;
+import std.fem.mesh;
+import std.fem.element;
+
+pub fn FemTripletsNew(cap: int64): int64 {
+  var t: int64 := alloc(40);
+  var ri: int64 := alloc(cap * 8);
+  var ci: int64 := alloc(cap * 8);
+  var vs: int64 := alloc(cap * 8);
+  if (t == 0 || ri == 0 || ci == 0 || vs == 0) { panic("FemTripletsNew: Speicher"); }
+  poke64(t, ri); poke64(t + 8, ci); poke64(t + 16, vs); poke64(t + 24, 0); poke64(t + 32, cap);
+  return t;
+}
+
+pub fn FemTripletsFree(t: int64): void {
+  if (t == 0) { return; }
+  free(peek64(t), peek64(t + 32) * 8);
+  free(peek64(t + 8), peek64(t + 32) * 8);
+  free(peek64(t + 16), peek64(t + 32) * 8);
+  free(t, 40);
+}
+
+pub fn FemTripletsCount(t: int64): int64 { return peek64(t + 24); }
+
+// Haengt einen Eintrag an. Ueberlauf der Kapazitaet ist ein Fehler (panic).
+pub fn FemTripletsAdd(t: int64, i: int64, j: int64, v: f64): void {
+  var n: int64 := peek64(t + 24);
+  if (n >= peek64(t + 32)) { panic("FemTripletsAdd: Kapazitaet ueberschritten"); }
+  poke64(peek64(t) + n * 8, i);
+  poke64(peek64(t + 8) + n * 8, j);
+  pokef64(peek64(t + 16) + n * 8, v);
+  poke64(t + 24, n + 1);
+}
+
+// Kapazitaet fuer die skalare Steifigkeit/Masse, Elastizitaet oder die Seitenmasse
+pub fn FemCapScalar(m: int64): int64 {
+  var npe: int64 := MeshNodesPerElem(m);
+  return MeshElemCount(m) * npe * npe;
+}
+
+pub fn FemCapVector(m: int64): int64 {
+  var nd: int64 := 2 * MeshNodesPerElem(m);
+  return MeshElemCount(m) * nd * nd;
+}
+
+// Haeufig gebraucht: Kapazitaet fuer die skalare Steifigkeit plus Seitenmasse (Robin)
+pub fn FemCapRobin(m: int64, nSides: int64): int64 {
+  var npe: int64 := MeshNodesPerElem(m);
+  return FemCapScalar(m) + nSides * npe * npe;
+}
+
+// Steifigkeit (skalar) in t, t wird geleert
+pub fn FemAssembleStiffness(m: int64, kappa: f64, t: int64): int64 {
+  return _femAssembleScalar(m, 0, kappa, t);
+}
+
+// Masse (skalar) in t, t wird geleert
+pub fn FemAssembleMass(m: int64, rho: f64, t: int64): int64 {
+  return _femAssembleScalar(m, 1, rho, t);
+}
+
+fn _femAssembleScalar(m: int64, form: int64, coef: f64, t: int64): int64 {
+  var npe: int64 := MeshNodesPerElem(m);
+  var loc: int64 := alloc(npe * npe * 8);
+  poke64(t + 24, 0);
+  var e: int64 := 0;
+  while (e < MeshElemCount(m)) {
+    if (form == 0) { FemElemStiffness(m, e, coef, loc); }
+    else { FemElemMass(m, e, coef, loc); }
+    var i: int64 := 0;
+    while (i < npe) {
+      var j: int64 := 0;
+      while (j < npe) {
+        FemTripletsAdd(t, MeshElemNode(m, e, i), MeshElemNode(m, e, j), peekf64(loc + (i * npe + j) * 8));
+        j := j + 1;
+      }
+      i := i + 1;
+    }
+    e := e + 1;
+  }
+  free(loc, npe * npe * 8);
+  return peek64(t + 24);
+}
+
+// Elastizitaet (2D): Freiheitsgrade 2*i+c
+pub fn FemAssembleElasticity2D(m: int64, E: f64, nu: f64, mode: int64, t: int64): int64 {
+  var npe: int64 := MeshNodesPerElem(m);
+  var nd: int64 := 2 * npe;
+  var loc: int64 := alloc(nd * nd * 8);
+  poke64(t + 24, 0);
+  var e: int64 := 0;
+  while (e < MeshElemCount(m)) {
+    FemStiffnessElasticity2D(m, e, E, nu, mode, loc);
+    var i: int64 := 0;
+    while (i < nd) {
+      var j: int64 := 0;
+      while (j < nd) {
+        FemTripletsAdd(t, 2 * MeshElemNode(m, e, i / 2) + i % 2, 2 * MeshElemNode(m, e, j / 2) + j % 2,
+                       peekf64(loc + (i * nd + j) * 8));
+        j := j + 1;
+      }
+      i := i + 1;
+    }
+    e := e + 1;
+  }
+  free(loc, nd * nd * 8);
+  return peek64(t + 24);
+}
+
+// Lastvektor skalar: b (Knotenzahl Werte) wird genullt und aufsummiert
+pub fn FemAssembleLoad(m: int64, f: fn(f64, f64, f64, int64): f64, ctx: int64, b: int64): void {
+  var npe: int64 := MeshNodesPerElem(m);
+  var nn: int64 := MeshNodeCount(m);
+  var i: int64 := 0;
+  while (i < nn) { pokef64(b + i * 8, 0.0); i := i + 1; }
+  var loc: int64 := alloc(npe * 8);
+  var e: int64 := 0;
+  while (e < MeshElemCount(m)) {
+    FemElemLoad(m, e, f, loc, ctx);
+    var k: int64 := 0;
+    while (k < npe) {
+      var node: int64 := MeshElemNode(m, e, k);
+      pokef64(b + node * 8, peekf64(b + node * 8) + peekf64(loc + k * 8));
+      k := k + 1;
+    }
+    e := e + 1;
+  }
+  free(loc, npe * 8);
+}
+
+// Neumann: b_i += int flux N_i ds ueber die Seiten. flux(x, y, z, ctx) ist der Fluss
+// du/dn nach aussen am Seitenpunkt (z = 0 in 2D).
+pub fn FemApplyNeumann(m: int64, sides: int64, nSides: int64, flux: fn(f64, f64, f64, int64): f64,
+                       ctx: int64, b: int64): void {
+  var kind: int64 := MeshKind(m);
+  var npe: int64 := MeshNodesPerElem(m);
+  var nq: int64 := FemSideCount(kind);
+  var pts: int64 := alloc(nq * 16);
+  var wts: int64 := alloc(nq * 8);
+  var nv: int64 := alloc(npe * 8);
+  var xp: int64 := alloc(24);
+  var nqa: int64 := FemSideRule(kind, pts, wts);
+  var s: int64 := 0;
+  while (s < nSides) {
+    var e: int64 := peek64(sides + s * 16);
+    var k: int64 := peek64(sides + s * 16 + 8);
+    var q: int64 := 0;
+    while (q < nqa) {
+      var meas: f64 := FemSideGeom(m, e, k, peekf64(pts + q * 16), peekf64(pts + q * 16 + 8), nv, xp);
+      var zz: f64 := 0.0;
+      if (MeshDim(m) == 3) { zz := peekf64(xp + 16); }
+      var w: f64 := flux(peekf64(xp), peekf64(xp + 8), zz, ctx) * peekf64(wts + q * 8) * meas;
+      var i: int64 := 0;
+      while (i < npe) {
+        var node: int64 := MeshElemNode(m, e, i);
+        pokef64(b + node * 8, peekf64(b + node * 8) + w * peekf64(nv + i * 8));
+        i := i + 1;
+      }
+      q := q + 1;
+    }
+    s := s + 1;
+  }
+  free(pts, nq * 16); free(wts, nq * 8); free(nv, npe * 8); free(xp, 24);
+}
+
+// Robin: a += alpha int N_i N_j ds (Seitenmasse), b += beta int N_i ds. Je Seite wird
+// die lokale Matrix ueber die Seitenpunkte summiert und genau einmal angehaengt
+// (npe^2 Eintraege je Seite, FemCapRobin rechnet damit).
+pub fn FemApplyRobin(m: int64, sides: int64, nSides: int64, alpha: f64, beta: f64, a: int64, b: int64): void {
+  var kind: int64 := MeshKind(m);
+  var npe: int64 := MeshNodesPerElem(m);
+  var nq: int64 := FemSideCount(kind);
+  var pts: int64 := alloc(nq * 16);
+  var wts: int64 := alloc(nq * 8);
+  var nv: int64 := alloc(npe * 8);
+  var xp: int64 := alloc(24);
+  var loc: int64 := alloc(npe * npe * 8);
+  var nqa: int64 := FemSideRule(kind, pts, wts);
+  var s: int64 := 0;
+  while (s < nSides) {
+    var e: int64 := peek64(sides + s * 16);
+    var k: int64 := peek64(sides + s * 16 + 8);
+    var z: int64 := 0;
+    while (z < npe * npe) { pokef64(loc + z * 8, 0.0); z := z + 1; }
+    var q: int64 := 0;
+    while (q < nqa) {
+      var meas: f64 := FemSideGeom(m, e, k, peekf64(pts + q * 16), peekf64(pts + q * 16 + 8), nv, xp);
+      var w: f64 := peekf64(wts + q * 8) * meas;
+      var i: int64 := 0;
+      while (i < npe) {
+        pokef64(b + MeshElemNode(m, e, i) * 8, peekf64(b + MeshElemNode(m, e, i) * 8) + beta * w * peekf64(nv + i * 8));
+        var j: int64 := 0;
+        while (j < npe) {
+          pokef64(loc + (i * npe + j) * 8, peekf64(loc + (i * npe + j) * 8) + alpha * w * peekf64(nv + i * 8) * peekf64(nv + j * 8));
+          j := j + 1;
+        }
+        i := i + 1;
+      }
+      q := q + 1;
+    }
+    var i2: int64 := 0;
+    while (i2 < npe) {
+      var j2: int64 := 0;
+      while (j2 < npe) {
+        FemTripletsAdd(a, MeshElemNode(m, e, i2), MeshElemNode(m, e, j2), peekf64(loc + (i2 * npe + j2) * 8));
+        j2 := j2 + 1;
+      }
+      i2 := i2 + 1;
+    }
+    s := s + 1;
+  }
+  free(pts, nq * 16); free(wts, nq * 8); free(nv, npe * 8); free(xp, 24); free(loc, npe * npe * 8);
+}
+
+// Traktion (2D, Vektor): b[2 node + c] += t_c int N ds
+pub fn FemApplyTraction(m: int64, sides: int64, nSides: int64, tx: f64, ty: f64, b: int64): void {
+  var kind: int64 := MeshKind(m);
+  var npe: int64 := MeshNodesPerElem(m);
+  var nq: int64 := FemSideCount(kind);
+  var pts: int64 := alloc(nq * 16);
+  var wts: int64 := alloc(nq * 8);
+  var nv: int64 := alloc(npe * 8);
+  var xp: int64 := alloc(24);
+  var nqa: int64 := FemSideRule(kind, pts, wts);
+  var s: int64 := 0;
+  while (s < nSides) {
+    var e: int64 := peek64(sides + s * 16);
+    var k: int64 := peek64(sides + s * 16 + 8);
+    var q: int64 := 0;
+    while (q < nqa) {
+      var meas: f64 := FemSideGeom(m, e, k, peekf64(pts + q * 16), peekf64(pts + q * 16 + 8), nv, xp);
+      var w: f64 := peekf64(wts + q * 8) * meas;
+      var i: int64 := 0;
+      while (i < npe) {
+        var node: int64 := MeshElemNode(m, e, i);
+        pokef64(b + (2 * node) * 8, peekf64(b + (2 * node) * 8) + tx * w * peekf64(nv + i * 8));
+        pokef64(b + (2 * node + 1) * 8, peekf64(b + (2 * node + 1) * 8) + ty * w * peekf64(nv + i * 8));
+        i := i + 1;
+      }
+      q := q + 1;
+    }
+    s := s + 1;
+  }
+  free(pts, nq * 16); free(wts, nq * 8); free(nv, npe * 8); free(xp, 24);
+}
+
+// Pruefung der Randbedingungen. kinds[s] je Seite: 1, 2 oder 3. Die Seitenzahl muss
+// der Zahl der Randseiten des Gitters entsprechen. Gibt false zurueck, wenn eine Seite
+// keine (oder eine unbekannte) Art hat oder die Seitenzahl nicht passt.
+pub fn FemCheckBc(m: int64, nSides: int64, kinds: int64): bool {
+  var nsd: int64 := MeshSidesPerElem(MeshKind(m));
+  var cap: int64 := MeshElemCount(m) * nsd;
+  var tmp: int64 := alloc(cap * 16);
+  var nb: int64 := 0;
+  if (MeshDim(m) == 2) { nb := MeshBoundaryEdges(m, tmp, cap); }
+  else { nb := MeshBoundaryFaces(m, tmp, cap); }
+  free(tmp, cap * 16);
+  if (nb != nSides) { return false; }
+  var s: int64 := 0;
+  while (s < nSides) {
+    var kd: int64 := peek64(kinds + s * 8);
+    if (kd != 1 && kd != 2 && kd != 3) { return false; }
+    s := s + 1;
+  }
+  return true;
+}
+
+// Dirichlet: Zeilen und Spalten fester Freiheitsgrade eliminieren, Beitrag nach b,
+// Diagonale 1 und b_i = g_i. Symmetrie bleibt erhalten (beide Seiten der Elimination).
+// isFixed[i] != 0 markiert Freiheitsgrad i, g[i] ist sein Wert. Rueckgabe Anzahl Eintraege.
+pub fn FemApplyDirichlet(t: int64, b: int64, isFixed: int64, g: int64, ndof: int64): int64 {
+  var n: int64 := peek64(t + 24);
+  var ri: int64 := peek64(t);
+  var ci: int64 := peek64(t + 8);
+  var vs: int64 := peek64(t + 16);
+  var out: int64 := 0;
+  var k: int64 := 0;
+  while (k < n) {
+    var r: int64 := peek64(ri + k * 8);
+    var c: int64 := peek64(ci + k * 8);
+    var v: f64 := peekf64(vs + k * 8);
+    var fr: int64 := peek64(isFixed + r * 8);
+    var fc: int64 := peek64(isFixed + c * 8);
+    if (fr == 0 && fc == 0) {
+      poke64(ri + out * 8, r); poke64(ci + out * 8, c); pokef64(vs + out * 8, v);
+      out := out + 1;
+    } else {
+      if (fr == 0 && fc != 0) {
+        pokef64(b + r * 8, peekf64(b + r * 8) - v * peekf64(g + c * 8));
+      }
+    }
+    k := k + 1;
+  }
+  if (out + ndof > peek64(t + 32)) { panic("FemApplyDirichlet: Kapazitaet"); }
+  var i: int64 := 0;
+  while (i < ndof) {
+    if (peek64(isFixed + i * 8) != 0) {
+      poke64(ri + out * 8, i); poke64(ci + out * 8, i); pokef64(vs + out * 8, 1.0);
+      out := out + 1;
+      pokef64(b + i * 8, peekf64(g + i * 8));
+    }
+    i := i + 1;
+  }
+  poke64(t + 24, out);
+  return out;
+}
+
+// Markiert alle Knoten (Ecken und Mittenknoten) auf Dirichlet-Seiten (kinds == 1)
+pub fn FemMarkDirichletNodes(m: int64, sides: int64, nSides: int64, kinds: int64, isFixed: int64): void {
+  var tmp: int64 := alloc(48);
+  var s: int64 := 0;
+  while (s < nSides) {
+    if (peek64(kinds + s * 8) == 1) {
+      var e: int64 := peek64(sides + s * 16);
+      var k: int64 := peek64(sides + s * 16 + 8);
+      var nc: int64 := MeshLocalSide(MeshKind(m), k, tmp);
+      var nmid: int64 := 3;
+      if (nc == 2) { nmid := 1; }
+      var q: int64 := 0;
+      while (q < nc + nmid) {
+        var lk: int64 := peek64(tmp + q * 8);
+        if (lk >= 0) { poke64(isFixed + MeshElemNode(m, e, lk) * 8, 1); }
+        q := q + 1;
+      }
+    }
+    s := s + 1;
+  }
+  free(tmp, 48);
+}
+
+// Haengt alle Eintraege von src (mit Faktor scale) an dst an
+pub fn FemTripletsAppend(dst: int64, src: int64, scale: f64): void {
+  var k: int64 := 0;
+  while (k < peek64(src + 24)) {
+    FemTripletsAdd(dst, peek64(peek64(src) + k * 8), peek64(peek64(src + 8) + k * 8),
+                   scale * peekf64(peek64(src + 16) + k * 8));
+    k := k + 1;
+  }
+}
+
+// Vektormasse (2D): rho int N_i N_j je Komponente, Freiheitsgrade 2 i + c
+pub fn FemAssembleVectorMass(m: int64, rho: f64, t: int64): int64 {
+  var npe: int64 := MeshNodesPerElem(m);
+  var sc: int64 := FemTripletsNew(FemCapScalar(m));
+  FemAssembleMass(m, rho, sc);
+  poke64(t + 24, 0);
+  var k: int64 := 0;
+  while (k < peek64(sc + 24)) {
+    var i: int64 := peek64(peek64(sc) + k * 8);
+    var j: int64 := peek64(peek64(sc + 8) + k * 8);
+    var v: f64 := peekf64(peek64(sc + 16) + k * 8);
+    var c: int64 := 0;
+    while (c < 2) {
+      FemTripletsAdd(t, 2 * i + c, 2 * j + c, v);
+      c := c + 1;
+    }
+    k := k + 1;
+  }
+  FemTripletsFree(sc);
+  return peek64(t + 24);
+}

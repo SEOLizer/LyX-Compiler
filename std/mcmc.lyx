@@ -1,0 +1,569 @@
+// std/mcmc.lyx -- Markov-Chain-Monte-Carlo (Issue #2851).
+//
+// Zustand ist ein f64-Feld der Laenge d (Adresse als int64). Die
+// log-Posterior ist ein Funktionszeiger mit Kontext:
+//   logPost(x, ctx): f64         x = Adresse des f64-Feldes der Laenge d
+// Gerechnet wird durchgehend mit dem Logarithmus.
+//
+// Eine Kette (McmcChain) haelt die Ziehungen nach dem Einlauf (burnin). Ihre
+// Auswertung ist gesperrt, bis McmcDiagnose oder McmcGate sie bestanden hat:
+// McmcPosteriorMean/Sd/Credible scheitern laut bei nicht bestandener oder
+// fehlender Diagnose. Ein Mittelwert aus einer nicht konvergierten Kette waere
+// eine Zahl, die wie ein Ergebnis aussieht.
+//
+// Verfahren: Random-Walk-Metropolis (McmcMetropolis), Metropolis-Hastings mit
+// Hastings-Korrektur (McmcMetropolisHastings), adaptives Metropolis mit
+// Robbins-Monro-Anpassung der Schrittweite im Einlauf (McmcAdaptiveMetropolis),
+// Gibbs mit einem bedingten Zieher je Komponente (McmcGibbs), Slice-Sampling
+// mit Stepping-out und Shrinkage nach Neal (McmcSliceSampler).
+// Auswertung auf Ketten: Thinning (McmcThin) und hoechste-Dichte-Intervall
+// (McmcHpdInterval); beide nur nach bestandener Diagnose, Thinning ausgenommen.
+//
+// Diagnostik: Annahmerate, Autokorrelation, effektive Stichprobengroesse nach
+// Geyer (initiale positive Folge), Gelman-Rubin-R-hat ueber mehrere Ketten.
+
+unit std.mcmc;
+
+import std.alloc;
+import std.math;
+import std.mathx;
+import std.prob;
+
+// Feldoffsets des Kettenhandles
+fn _mcD(): int64 { return 0; }
+fn _mcCap(): int64 { return 8; }
+fn _mcLen(): int64 { return 16; }
+fn _mcData(): int64 { return 24; }
+fn _mcAcc(): int64 { return 32; }
+fn _mcIters(): int64 { return 40; }
+fn _mcGate(): int64 { return 48; }
+fn _mcHandleSize(): int64 { return 56; }
+
+// Gate-Zustand
+pub fn MCMC_GATE_NONE(): int64 { return 0; }
+pub fn MCMC_GATE_PASS(): int64 { return 1; }
+pub fn MCMC_GATE_FAIL(): int64 { return 2; }
+
+fn _mcFail(msg: pchar): void {
+  PrintStr("std.mcmc: "c);
+  PrintStr(msg);
+  PrintStr("\n"c);
+  exit(1);
+}
+
+// Kette fuer d Komponenten mit Platz fuer capacity Ziehungen.
+pub fn McmcChainNew(d: int64, capacity: int64): int64 {
+  if (d < 1 || capacity < 1) { _mcFail("McmcChainNew: d < 1 oder capacity < 1"c); }
+  var c: int64 = alloc(_mcHandleSize());
+  var data: int64 = alloc(d * capacity * 8);
+  if (c == 0 || data == 0) { _mcFail("alloc fuer Kette fehlgeschlagen"c); }
+  poke64(c + _mcD(), d);
+  poke64(c + _mcCap(), capacity);
+  poke64(c + _mcLen(), 0);
+  poke64(c + _mcData(), data);
+  poke64(c + _mcAcc(), 0);
+  poke64(c + _mcIters(), 0);
+  poke64(c + _mcGate(), MCMC_GATE_NONE());
+  return c;
+}
+
+pub fn McmcChainFree(c: int64): void {
+  free(peek64(c + _mcData()), peek64(c + _mcD()) * peek64(c + _mcCap()) * 8);
+  free(c, _mcHandleSize());
+}
+
+pub fn McmcChainLen(c: int64): int64 {
+  return peek64(c + _mcLen());
+}
+
+// Komponente comp der Ziehung i.
+pub fn McmcChainAt(c: int64, i: int64, comp: int64): f64 {
+  if (i < 0 || i >= peek64(c + _mcLen())) { _mcFail("McmcChainAt: Index ausserhalb"c); }
+  return peekf64(peek64(c + _mcData()) + (i * peek64(c + _mcD()) + comp) * 8);
+}
+
+pub fn McmcChainGate(c: int64): int64 {
+  return peek64(c + _mcGate());
+}
+
+fn _mcPush(c: int64, x: int64): void {
+  var n: int64 = peek64(c + _mcLen());
+  if (n >= peek64(c + _mcCap())) { _mcFail("Kette voll: capacity zu klein"c); }
+  var d: int64 = peek64(c + _mcD());
+  var base: int64 = peek64(c + _mcData()) + n * d * 8;
+  var q: int64 := 0;
+  while (q < d) { pokef64(base + q * 8, peekf64(x + q * 8)); q := q + 1; }
+  poke64(c + _mcLen(), n + 1);
+}
+
+fn _mcEvalLp(logPost: fn(int64, int64): f64, x: int64, ctx: int64): f64 {
+  return logPost(x, ctx);
+}
+
+// Random-Walk-Metropolis. propSd: Schrittweite je Komponente (gleich).
+// Rueckgabe: Annahmerate ueber alle Iterationen (Einlauf eingeschlossen).
+pub fn McmcMetropolis(logPost: fn(int64, int64): f64, x0: int64, d: int64, propSd: f64,
+                      nIter: int64, burnin: int64, seed: int64, ctx: int64, chain: int64): f64 {
+  if (d < 1 || propSd <= 0.0 || nIter < 1 || burnin < 0) { _mcFail("McmcMetropolis: ungueltige Parameter"c); }
+  if (peek64(chain + _mcD()) != d) { _mcFail("McmcMetropolis: Dimension passt nicht zur Kette"c); }
+  ProbSeed(seed);
+  var cur: int64 = alloc(d * 8);
+  var prop: int64 = alloc(d * 8);
+  if (cur == 0 || prop == 0) { _mcFail("alloc fuer Zustand fehlgeschlagen"c); }
+  var q: int64 := 0;
+  while (q < d) { pokef64(cur + q * 8, peekf64(x0 + q * 8)); q := q + 1; }
+  var lpc: f64 = _mcEvalLp(logPost, cur, ctx);
+  var acc: int64 := 0;
+  var it: int64 := 0;
+  while (it < burnin + nIter) {
+    q := 0;
+    while (q < d) { pokef64(prop + q * 8, peekf64(cur + q * 8) + propSd * ProbRandNormal(0.0, 1.0)); q := q + 1; }
+    var lpp: f64 = _mcEvalLp(logPost, prop, ctx);
+    if (MxLog(ProbRandUniform()) < lpp - lpc) {
+      q := 0;
+      while (q < d) { pokef64(cur + q * 8, peekf64(prop + q * 8)); q := q + 1; }
+      lpc := lpp;
+      acc := acc + 1;
+    }
+    if (it >= burnin) { _mcPush(chain, cur); }
+    it := it + 1;
+  }
+  free(cur, d * 8);
+  free(prop, d * 8);
+  poke64(chain + _mcAcc(), peek64(chain + _mcAcc()) + acc);
+  poke64(chain + _mcIters(), peek64(chain + _mcIters()) + burnin + nIter);
+  poke64(chain + _mcGate(), MCMC_GATE_NONE());
+  return (acc as f64) / ((burnin + nIter) as f64);
+}
+
+// Metropolis-Hastings mit allgemeinem Vorschlag.
+//   propose(from, to, ctx): void     zieht to aus from
+//   logq(from, to, ctx): f64         log q(to | from)
+// Der Hastings-Term logq(cur,prop) - logq(prop,cur) ist fuer unsymmetrische
+// Vorschlaege zwingend; ohne ihn liegt die Kette systematisch daneben.
+pub fn McmcMetropolisHastings(logPost: fn(int64, int64): f64, propose: fn(int64, int64, int64): void,
+                              logq: fn(int64, int64, int64): f64, x0: int64, d: int64, nIter: int64,
+                              burnin: int64, seed: int64, ctx: int64, chain: int64): f64 {
+  if (d < 1 || nIter < 1 || burnin < 0) { _mcFail("McmcMetropolisHastings: ungueltige Parameter"c); }
+  if (peek64(chain + _mcD()) != d) { _mcFail("McmcMetropolisHastings: Dimension passt nicht zur Kette"c); }
+  ProbSeed(seed);
+  var cur: int64 = alloc(d * 8);
+  var prop: int64 = alloc(d * 8);
+  if (cur == 0 || prop == 0) { _mcFail("alloc fuer Zustand fehlgeschlagen"c); }
+  var q: int64 := 0;
+  while (q < d) { pokef64(cur + q * 8, peekf64(x0 + q * 8)); q := q + 1; }
+  var lpc: f64 = _mcEvalLp(logPost, cur, ctx);
+  var acc: int64 := 0;
+  var it: int64 := 0;
+  while (it < burnin + nIter) {
+    propose(cur, prop, ctx);
+    var lpp: f64 = _mcEvalLp(logPost, prop, ctx);
+    var lr: f64 = (lpp - lpc) + logq(prop, cur, ctx) - logq(cur, prop, ctx);
+    if (MxLog(ProbRandUniform()) < lr) {
+      q := 0;
+      while (q < d) { pokef64(cur + q * 8, peekf64(prop + q * 8)); q := q + 1; }
+      lpc := lpp;
+      acc := acc + 1;
+    }
+    if (it >= burnin) { _mcPush(chain, cur); }
+    it := it + 1;
+  }
+  free(cur, d * 8);
+  free(prop, d * 8);
+  poke64(chain + _mcAcc(), peek64(chain + _mcAcc()) + acc);
+  poke64(chain + _mcIters(), peek64(chain + _mcIters()) + burnin + nIter);
+  poke64(chain + _mcGate(), MCMC_GATE_NONE());
+  return (acc as f64) / ((burnin + nIter) as f64);
+}
+
+// Adaptives Metropolis: im Einlauf wird log(sd) nach Robbins-Monro an die
+// Zielannahmerate angepasst (Schritt 1/(k+1)^0.6), danach fest. Die Annahmerate
+// (McmcAcceptRate) zaehlt nur die Ziehungen nach dem Einlauf. Rueckgabe: die
+// angepasste Schrittweite.
+pub fn McmcAdaptiveMetropolis(logPost: fn(int64, int64): f64, x0: int64, d: int64, sd0: f64,
+                              targetAccept: f64, nIter: int64, burnin: int64, seed: int64,
+                              ctx: int64, chain: int64): f64 {
+  if (targetAccept <= 0.0 || targetAccept >= 1.0 || sd0 <= 0.0) { _mcFail("McmcAdaptiveMetropolis: ungueltige Parameter"c); }
+  if (burnin < 1) { _mcFail("McmcAdaptiveMetropolis: Einlauf (burnin) muss >= 1 sein"c); }
+  if (peek64(chain + _mcD()) != d) { _mcFail("McmcAdaptiveMetropolis: Dimension passt nicht zur Kette"c); }
+  ProbSeed(seed);
+  var cur: int64 = alloc(d * 8);
+  var prop: int64 = alloc(d * 8);
+  if (cur == 0 || prop == 0) { _mcFail("alloc fuer Zustand fehlgeschlagen"c); }
+  var q: int64 := 0;
+  while (q < d) { pokef64(cur + q * 8, peekf64(x0 + q * 8)); q := q + 1; }
+  var lpc: f64 = _mcEvalLp(logPost, cur, ctx);
+  var logSd: f64 = MxLog(sd0);
+  var acc: int64 := 0;
+  var it: int64 := 0;
+  while (it < burnin + nIter) {
+    var sd: f64 = MxExp(logSd);
+    q := 0;
+    while (q < d) { pokef64(prop + q * 8, peekf64(cur + q * 8) + sd * ProbRandNormal(0.0, 1.0)); q := q + 1; }
+    var lpp: f64 = _mcEvalLp(logPost, prop, ctx);
+    var took: bool := MxLog(ProbRandUniform()) < lpp - lpc;
+    if (took) {
+      q := 0;
+      while (q < d) { pokef64(cur + q * 8, peekf64(prop + q * 8)); q := q + 1; }
+      lpc := lpp;
+      if (it >= burnin) { acc := acc + 1; }
+    }
+    if (it < burnin) {
+      var ind: f64 := 0.0;
+      if (took) { ind := 1.0; }
+      var gamma: f64 = 1.0 / MxExp(0.6 * MxLog((it + 1) as f64));
+      logSd := logSd + gamma * (ind - targetAccept);
+    }
+    if (it >= burnin) { _mcPush(chain, cur); }
+    it := it + 1;
+  }
+  free(cur, d * 8);
+  free(prop, d * 8);
+  poke64(chain + _mcAcc(), peek64(chain + _mcAcc()) + acc);
+  poke64(chain + _mcIters(), peek64(chain + _mcIters()) + nIter);   // Rate nur nach Einlauf
+  poke64(chain + _mcGate(), MCMC_GATE_NONE());
+  return MxExp(logSd);
+}
+
+// Gibbs: condSample(x, comp, ctx): void zieht x[comp] aus der bedingten
+// Verteilung, die uebrigen Komponenten von x bleiben stehen.
+pub fn McmcGibbs(condSample: fn(int64, int64, int64): void, x0: int64, d: int64, nIter: int64,
+                 burnin: int64, seed: int64, ctx: int64, chain: int64): void {
+  if (d < 1 || nIter < 1 || burnin < 0) { _mcFail("McmcGibbs: ungueltige Parameter"c); }
+  if (peek64(chain + _mcD()) != d) { _mcFail("McmcGibbs: Dimension passt nicht zur Kette"c); }
+  ProbSeed(seed);
+  var cur: int64 = alloc(d * 8);
+  if (cur == 0) { _mcFail("alloc fuer Zustand fehlgeschlagen"c); }
+  var q: int64 := 0;
+  while (q < d) { pokef64(cur + q * 8, peekf64(x0 + q * 8)); q := q + 1; }
+  var it: int64 := 0;
+  while (it < burnin + nIter) {
+    var c: int64 := 0;
+    while (c < d) { condSample(cur, c, ctx); c := c + 1; }
+    if (it >= burnin) { _mcPush(chain, cur); }
+    it := it + 1;
+  }
+  free(cur, d * 8);
+  poke64(chain + _mcIters(), peek64(chain + _mcIters()) + burnin + nIter);
+  poke64(chain + _mcAcc(), peek64(chain + _mcIters()));
+  poke64(chain + _mcGate(), MCMC_GATE_NONE());
+}
+
+// Annahmerate der Kette (Metropolis/MH/adaptiv; Gibbs meldet 1).
+pub fn McmcAcceptRate(chain: int64): f64 {
+  var it: int64 = peek64(chain + _mcIters());
+  if (it < 1) { return 0.0; }
+  return (peek64(chain + _mcAcc()) as f64) / (it as f64);
+}
+
+// Komponente comp als Feld in ein Hilfsfeld kopieren (fuer Auswertung).
+fn _mcColumn(chain: int64, comp: int64, out: int64): int64 {
+  var n: int64 = peek64(chain + _mcLen());
+  var i: int64 := 0;
+  while (i < n) { pokef64(out + i * 8, McmcChainAt(chain, i, comp)); i := i + 1; }
+  return n;
+}
+
+// Autokorrelation bei lag (normiert, Mittel abgezogen).
+pub fn McmcAutocorr(chain: int64, comp: int64, lag: int64): f64 {
+  var n: int64 = peek64(chain + _mcLen());
+  if (lag < 0 || lag >= n) { _mcFail("McmcAutocorr: lag ausserhalb"c); }
+  var col: int64 = alloc(n * 8);
+  if (col == 0) { _mcFail("alloc fuer Autokorrelation fehlgeschlagen"c); }
+  _mcColumn(chain, comp, col);
+  var m: f64 := 0.0;
+  var i: int64 := 0;
+  while (i < n) { m := m + peekf64(col + i * 8); i := i + 1; }
+  m := m / (n as f64);
+  var v: f64 = 0.0;
+  i := 0;
+  while (i < n) { var e: f64 = peekf64(col + i * 8) - m; v := v + e * e; i := i + 1; }
+  var s: f64 = 0.0;
+  i := 0;
+  while (i + lag < n) {
+    s := s + (peekf64(col + i * 8) - m) * (peekf64(col + (i + lag) * 8) - m);
+    i := i + 1;
+  }
+  free(col, n * 8);
+  if (v <= 0.0) { return 0.0; }
+  return s / v;
+}
+
+// Effektive Stichprobengroesse nach Geyer: n / tau, tau = -1 + 2 sum P_m
+// ueber die initiale positive Folge P_m = rho_2m + rho_2m+1 (Abbruch bei P_m <= 0).
+pub fn McmcEffectiveSize(chain: int64, comp: int64): f64 {
+  var n: int64 = peek64(chain + _mcLen());
+  if (n < 4) { return 0.0; }
+  var tau: f64 = -1.0;
+  var m: int64 := 0;
+  var go: bool := true;
+  var maxLag: int64 = n / 2;
+  while (go && 2 * m + 1 < maxLag) {
+    var p: f64 = McmcAutocorr(chain, comp, 2 * m) + McmcAutocorr(chain, comp, 2 * m + 1);
+    if (p <= 0.0) { go := false; }
+    else { tau := tau + 2.0 * p; }
+    m := m + 1;
+  }
+  if (tau < 1.0) { tau := 1.0; }
+  return (n as f64) / tau;
+}
+
+// Gelman-Rubin R-hat fuer Komponente comp ueber m Ketten (Adressenfeld mit
+// m Kettenhandles). Benutzt die kuerzeste Kettenlaenge.
+pub fn McmcGelmanRubin(chains: int64, m: int64, comp: int64): f64 {
+  if (m < 2) { _mcFail("McmcGelmanRubin: mindestens zwei Ketten"c); }
+  var n: int64 = peek64(peek64(chains) + _mcLen());
+  var j: int64 := 1;
+  while (j < m) {
+    var lj: int64 = peek64(peek64(chains + j * 8) + _mcLen());
+    if (lj < n) { n := lj; }
+    j := j + 1;
+  }
+  if (n < 2) { _mcFail("McmcGelmanRubin: Ketten zu kurz"c); }
+  var means: int64 = alloc(m * 8);
+  var vars: int64 = alloc(m * 8);
+  if (means == 0 || vars == 0) { _mcFail("alloc fuer R-hat fehlgeschlagen"c); }
+  var grand: f64 = 0.0;
+  j := 0;
+  while (j < m) {
+    var c: int64 = peek64(chains + j * 8);
+    var s: f64 = 0.0;
+    var i: int64 := 0;
+    while (i < n) { s := s + McmcChainAt(c, i, comp); i := i + 1; }
+    var mu: f64 = s / (n as f64);
+    var ss: f64 = 0.0;
+    i := 0;
+    while (i < n) { var e: f64 = McmcChainAt(c, i, comp) - mu; ss := ss + e * e; i := i + 1; }
+    pokef64(means + j * 8, mu);
+    pokef64(vars + j * 8, ss / (n as f64 - 1.0));
+    grand := grand + mu;
+    j := j + 1;
+  }
+  grand := grand / (m as f64);
+  var w: f64 = 0.0;
+  var b: f64 = 0.0;
+  j := 0;
+  while (j < m) {
+    w := w + peekf64(vars + j * 8);
+    var dm: f64 = peekf64(means + j * 8) - grand;
+    b := b + dm * dm;
+    j := j + 1;
+  }
+  w := w / (m as f64);
+  b := b * (n as f64) / ((m as f64) - 1.0);
+  free(means, m * 8);
+  free(vars, m * 8);
+  var vhat: f64 = ((n as f64) - 1.0) / (n as f64) * w + b / (n as f64);
+  if (w <= 0.0) { return 1.0; }
+  return SqrtF64(vhat / w);
+}
+
+// Gate: Einzelkette. Annahmerate in [minAccept, maxAccept] und effektive
+// Stichprobengroesse >= minEss in jeder Komponente. Setzt den Gate-Zustand.
+pub fn McmcDiagnose(chain: int64, minEss: f64, minAccept: f64, maxAccept: f64): bool {
+  var d: int64 = peek64(chain + _mcD());
+  var ok: bool := true;
+  var ar: f64 = McmcAcceptRate(chain);
+  if (ar < minAccept || ar > maxAccept) { ok := false; }
+  var c: int64 := 0;
+  while (c < d) {
+    if (McmcEffectiveSize(chain, c) < minEss) { ok := false; }
+    c := c + 1;
+  }
+  if (ok) { poke64(chain + _mcGate(), MCMC_GATE_PASS()); }
+  else { poke64(chain + _mcGate(), MCMC_GATE_FAIL()); }
+  return ok;
+}
+
+// Gate ueber mehrere Ketten: R-hat <= rhatMax und ESS >= minEss in jeder
+// Komponente. Gesetzt wird auf allen Ketten.
+pub fn McmcGate(chains: int64, m: int64, rhatMax: f64, minEss: f64): bool {
+  var d: int64 = peek64(peek64(chains) + _mcD());
+  var ok: bool := true;
+  var c: int64 := 0;
+  while (c < d) {
+    if (McmcGelmanRubin(chains, m, c) > rhatMax) { ok := false; }
+    var j: int64 := 0;
+    while (j < m) {
+      if (McmcEffectiveSize(peek64(chains + j * 8), c) < minEss) { ok := false; }
+      j := j + 1;
+    }
+    c := c + 1;
+  }
+  var j2: int64 := 0;
+  while (j2 < m) {
+    if (ok) { poke64(peek64(chains + j2 * 8) + _mcGate(), MCMC_GATE_PASS()); }
+    else { poke64(peek64(chains + j2 * 8) + _mcGate(), MCMC_GATE_FAIL()); }
+    j2 := j2 + 1;
+  }
+  return ok;
+}
+
+fn _mcRequirePass(chain: int64, what: pchar): void {
+  if (peek64(chain + _mcGate()) != MCMC_GATE_PASS()) {
+    PrintStr("std.mcmc: "c);
+    PrintStr(what);
+    PrintStr(": Kette nicht diagnostiziert oder nicht bestanden (McmcDiagnose/McmcGate)\n"c);
+    exit(1);
+  }
+}
+
+// Auswertungen: nur nach bestandener Diagnose.
+pub fn McmcPosteriorMean(chain: int64, comp: int64): f64 {
+  _mcRequirePass(chain, "McmcPosteriorMean"c);
+  var n: int64 = peek64(chain + _mcLen());
+  var s: f64 = 0.0;
+  var i: int64 := 0;
+  while (i < n) { s := s + McmcChainAt(chain, i, comp); i := i + 1; }
+  return s / (n as f64);
+}
+
+pub fn McmcPosteriorSd(chain: int64, comp: int64): f64 {
+  _mcRequirePass(chain, "McmcPosteriorSd"c);
+  var n: int64 = peek64(chain + _mcLen());
+  var mu: f64 = McmcPosteriorMean(chain, comp);
+  var ss: f64 = 0.0;
+  var i: int64 := 0;
+  while (i < n) { var e: f64 = McmcChainAt(chain, i, comp) - mu; ss := ss + e * e; i := i + 1; }
+  return SqrtF64(ss / (n as f64 - 1.0));
+}
+
+// Equal-tailed Intervall zum Niveau level in (0,1): Quantile (1-level)/2 und
+// (1+level)/2 der Ziehungen. Schreibt lo und hi nach out (2 f64).
+pub fn McmcCredible(chain: int64, comp: int64, level: f64, out: int64): void {
+  _mcRequirePass(chain, "McmcCredible"c);
+  if (level <= 0.0 || level >= 1.0) { _mcFail("McmcCredible: Niveau ausserhalb (0,1)"c); }
+  var n: int64 = peek64(chain + _mcLen());
+  var col: int64 = alloc(n * 8);
+  if (col == 0) { _mcFail("alloc fuer Quantile fehlgeschlagen"c); }
+  _mcColumn(chain, comp, col);
+  _mcShellSort(col, n);
+  var lo: int64 = _mcQIndex(n, (1.0 - level) / 2.0);
+  var hi: int64 = _mcQIndex(n, (1.0 + level) / 2.0);
+  pokef64(out, peekf64(col + lo * 8));
+  pokef64(out + 8, peekf64(col + hi * 8));
+  free(col, n * 8);
+}
+
+fn _mcQIndex(n: int64, p: f64): int64 {
+  var k: int64 = (p * ((n as f64) - 1.0)) as int64;
+  if (k < 0) { k := 0; }
+  if (k > n - 1) { k := n - 1; }
+  return k;
+}
+
+// Shellsort ueber n f64 am Feld a.
+fn _mcShellSort(a: int64, n: int64): void {
+  var gap: int64 = n / 2;
+  while (gap > 0) {
+    var i: int64 := gap;
+    while (i < n) {
+      var v: f64 = peekf64(a + i * 8);
+      var j: int64 = i;
+      while (j >= gap && peekf64(a + (j - gap) * 8) > v) {
+        pokef64(a + j * 8, peekf64(a + (j - gap) * 8));
+        j := j - gap;
+      }
+      pokef64(a + j * 8, v);
+      i := i + 1;
+    }
+    gap := gap / 2;
+  }
+}
+
+// Slice-Sampling je Komponente (Neal 2003): Stepping-out mit Breite width, hoechstens
+// 50 Schritte, dann Shrinkage. Die Ziehung wird immer angenommen; McmcAcceptRate
+// meldet daher 1. Die Startstelle muss im Traeger der Posterior liegen.
+fn _mcSliceEval(logPost: fn(int64, int64): f64, cur: int64, c: int64, t: f64, ctx: int64): f64 {
+  pokef64(cur + c * 8, t);
+  return logPost(cur, ctx);
+}
+
+pub fn McmcSliceSampler(logPost: fn(int64, int64): f64, x0: int64, d: int64, width: f64,
+                        nIter: int64, burnin: int64, seed: int64, ctx: int64, chain: int64): void {
+  if (d < 1 || width <= 0.0 || nIter < 1 || burnin < 0) { _mcFail("McmcSliceSampler: ungueltige Parameter"c); }
+  if (peek64(chain + _mcD()) != d) { _mcFail("McmcSliceSampler: Dimension passt nicht zur Kette"c); }
+  ProbSeed(seed);
+  var cur: int64 = alloc(d * 8);
+  if (cur == 0) { _mcFail("alloc fuer Zustand fehlgeschlagen"c); }
+  var q: int64 := 0;
+  while (q < d) { pokef64(cur + q * 8, peekf64(x0 + q * 8)); q := q + 1; }
+  var it: int64 := 0;
+  while (it < burnin + nIter) {
+    var c: int64 := 0;
+    while (c < d) {
+      var x: f64 = peekf64(cur + c * 8);
+      var lp0: f64 = _mcSliceEval(logPost, cur, c, x, ctx);
+      var logy: f64 = lp0 + MxLog(ProbRandUniform());
+      var l: f64 = x - width * ProbRandUniform();
+      var r: f64 = l + width;
+      var jn: int64 = (50.0 * ProbRandUniform()) as int64;
+      var kn: int64 = 49 - jn;
+      while (jn > 0 && _mcSliceEval(logPost, cur, c, l, ctx) > logy) { l := l - width; jn := jn - 1; }
+      while (kn > 0 && _mcSliceEval(logPost, cur, c, r, ctx) > logy) { r := r + width; kn := kn - 1; }
+      var accepted: bool = false;
+      while (!accepted) {
+        var xp: f64 = l + ProbRandUniform() * (r - l);
+        if (_mcSliceEval(logPost, cur, c, xp, ctx) > logy) { accepted := true; }
+        else if (xp < x) { l := xp; }
+        else { r := xp; }
+        // Intervall auf Rundungsbreite geschrumpft, obwohl x selbst im Slice liegt:
+        // die log-Posterior springt dort (unstetig), das Verfahren ist nicht anwendbar.
+        if (r - l < 0.0000000000000001) { _mcFail("McmcSliceSampler: Intervall kollabiert, log-Posterior nicht stetig"c); }
+      }
+      c := c + 1;
+    }
+    if (it >= burnin) { _mcPush(chain, cur); }
+    it := it + 1;
+  }
+  free(cur, d * 8);
+  poke64(chain + _mcIters(), peek64(chain + _mcIters()) + burnin + nIter);
+  poke64(chain + _mcAcc(), peek64(chain + _mcIters()));
+  poke64(chain + _mcGate(), MCMC_GATE_NONE());
+}
+
+// Thinning: jede every-te Ziehung der Kette in out (vorab mit McmcChainNew(d,
+// capacity) angelegt, capacity >= ceil(len/every)). Die Ausgabe erbt Annahmerate
+// und Iterationszahl; ihr Gate wird zurueckgesetzt, sie muss neu diagnostiziert werden.
+pub fn McmcThin(chain: int64, every: int64, out: int64): void {
+  if (every < 1) { _mcFail("McmcThin: every < 1"c); }
+  var d: int64 = peek64(chain + _mcD());
+  if (peek64(out + _mcD()) != d) { _mcFail("McmcThin: Dimension passt nicht"c); }
+  var n: int64 = peek64(chain + _mcLen());
+  var i: int64 := 0;
+  while (i < n) {
+    _mcPush(out, peek64(chain + _mcData()) + i * d * 8);
+    i := i + every;
+  }
+  poke64(out + _mcAcc(), peek64(chain + _mcAcc()));
+  poke64(out + _mcIters(), peek64(chain + _mcIters()));
+  poke64(out + _mcGate(), MCMC_GATE_NONE());
+}
+
+// Hoechste-Dichte-Intervall der Ziehungen von Komponente comp zum Niveau level in
+// (0,1): kuerzestes Fenster aus ceil(level n) aufeinanderfolgenden Ordnungsstatistiken.
+// Nur nach bestandener Diagnose. Schreibt lo und hi nach out (2 f64).
+pub fn McmcHpdInterval(chain: int64, comp: int64, level: f64, out: int64): void {
+  _mcRequirePass(chain, "McmcHpdInterval"c);
+  if (level <= 0.0 || level >= 1.0) { _mcFail("McmcHpdInterval: Niveau ausserhalb (0,1)"c); }
+  var n: int64 = peek64(chain + _mcLen());
+  if (n < 2) { _mcFail("McmcHpdInterval: Kette zu kurz"c); }
+  var m: int64 = (level * (n as f64)) as int64;
+  if ((m as f64) < level * (n as f64)) { m := m + 1; }
+  if (m < 1) { m := 1; }
+  var col: int64 = alloc(n * 8);
+  if (col == 0) { _mcFail("alloc fuer HPD fehlgeschlagen"c); }
+  _mcColumn(chain, comp, col);
+  _mcShellSort(col, n);
+  var best: int64 = 0;
+  var bestW: f64 = peekf64(col + (m - 1) * 8) - peekf64(col);
+  var i: int64 := 1;
+  while (i + m - 1 < n) {
+    var w: f64 = peekf64(col + (i + m - 1) * 8) - peekf64(col + i * 8);
+    if (w < bestW) { bestW := w; best := i; }
+    i := i + 1;
+  }
+  pokef64(out, peekf64(col + best * 8));
+  pokef64(out + 8, peekf64(col + (best + m - 1) * 8));
+  free(col, n * 8);
+}

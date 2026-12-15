@@ -1,0 +1,1597 @@
+// std/dp.lyx
+// Dynamische Programmierung: gemeinsame Tabelle und Rueckverfolgung, die
+// Levenshtein-Familie, LCS und Diff auf Bytefolgen, sowie das 0/1-Rucksack-
+// problem. Issue #2849, erste Lieferung.
+
+@description("Dynamic programming: shared table and traceback, Levenshtein family, LCS, diff, 0/1 knapsack")
+@author("Andreas Roene")
+@copyright("2026 Andreas Roene")
+unit std.dp;
+
+import std.alloc;
+import std.sat;
+import std.mathx;
+
+// ── Darstellung ──────────────────────────────────────────────────────────────
+//
+// Eine Tabelle ist die Adresse eines Kopfblocks aus drei int64: Zeilenzahl,
+// Spaltenzahl, Adresse des Datenfeldes. Das Datenfeld ist ein int64-Feld in
+// ZEILENWEISER Ordnung; Zelle (i,j) liegt bei i*cols + j. DpTableNew legt
+// beides an, DpTableFree gibt beides frei.
+//
+// Eine Vorgaengertabelle ist dieselbe Form und speichert je Zelle den Zug, der
+// dorthin fuehrte: 0 = diagonal (i-1,j-1), 1 = hoch (i-1,j), 2 = links
+// (i,j-1), 3 = Start. Nicht gesetzte Zellen tragen 4; die Rueckverfolgung
+// scheitert an ihnen laut.
+//
+// Zeichenketten sind Byteadressen mit Laenge, nicht nullterminierte pchar-
+// Werte, damit eingebettete Nullbytes nicht ausgeschlossen sind. Was als
+// "Distanz 1" zaehlt, ist ein Byte; fuer Zeichen vorher std.unicode/grapheme.
+//
+// Gleiche Rechnung an mehreren Stellen: DpLevenshtein (volle Tabelle) und
+// DpLevenshteinRolling (zwei Zeilen) teilen _levRolling/_levFill, DpLevenshteinBounded
+// nutzt dieselbe Zeilenrechnung mit Abbruch. Die Tests pruefen, dass sie
+// uebereinstimmen.
+//
+// Gewaehlte Grenze: eine volle Tabelle hat hoechstens DpMaxCells Zellen
+// (400 MB). Groessere Eingaben melden -1 und werden nicht still abgeschnitten.
+
+// ── Konstanten und Fehlerweg ─────────────────────────────────────────────────
+
+// Obergrenze fuer die Zellenzahl einer vollen Tabelle.
+pub fn DpMaxCells(): int64 { return 50000000; }
+
+// Zug-Codes der Vorgaengertabelle
+pub fn DpMoveDiag(): int64 { return 0; }
+pub fn DpMoveUp(): int64 { return 1; }
+pub fn DpMoveLeft(): int64 { return 2; }
+pub fn DpMoveStart(): int64 { return 3; }
+pub fn DpMoveUnset(): int64 { return 4; }
+
+// Op-Codes der Bearbeitungsfolge (DpLevenshteinPath, DpDiff)
+pub fn DpOpMatch(): int64 { return 0; }
+pub fn DpOpSub(): int64 { return 1; }
+pub fn DpOpDelete(): int64 { return 2; }
+pub fn DpOpInsert(): int64 { return 3; }
+
+// Meldet einen Fehler laut und beendet das Programm. Stiller Rueckfall ist
+// hier ausgeschlossen: eine falsche Dimension darf kein Ergebnis liefern.
+fn _dpFail(msg: pchar): void {
+  PrintStr("std.dp: "c);
+  PrintStr(msg);
+  PrintStr("\n"c);
+  exit(1);
+}
+
+fn _min2(x: int64, y: int64): int64 {
+  if (x < y) { return x; }
+  return y;
+}
+
+fn _min3(x: int64, y: int64, z: int64): int64 {
+  return _min2(_min2(x, y), z);
+}
+
+// ── Tabelle ──────────────────────────────────────────────────────────────────
+
+// Legt eine rows-mal-cols-Tabelle an. Ungueltige oder zu grosse Dimensionen
+// beenden das Programm mit einer Meldung; die Tabelle ist mit null gefuellt.
+pub fn DpTableNew(rows: int64, cols: int64): int64 {
+  if (rows <= 0) { _dpFail("Tabelle mit Zeilenzahl <= 0"c); }
+  if (cols <= 0) { _dpFail("Tabelle mit Spaltenzahl <= 0"c); }
+  if (rows > DpMaxCells() / cols) { _dpFail("Tabelle groesser als DpMaxCells"c); }
+  var hdr: int64 := alloc(24);
+  var data: int64 := alloc(rows * cols * 8);
+  if (hdr == 0) { _dpFail("alloc fuer Tabellenkopf fehlgeschlagen"c); }
+  if (data == 0) { _dpFail("alloc fuer Tabellendaten fehlgeschlagen"c); }
+  poke64(hdr, rows);
+  poke64(hdr + 8, cols);
+  poke64(hdr + 16, data);
+  DpFill(hdr, 0);
+  return hdr;
+}
+
+// Gibt eine Tabelle frei. Nach dem Aufruf ist der Griff ungueltig.
+pub fn DpTableFree(t: int64): void {
+  var rows: int64 := peek64(t);
+  var cols: int64 := peek64(t + 8);
+  var data: int64 := peek64(t + 16);
+  free(data, rows * cols * 8);
+  free(t, 24);
+}
+
+pub fn DpRows(t: int64): int64 { return peek64(t); }
+pub fn DpCols(t: int64): int64 { return peek64(t + 8); }
+
+// Liest Zelle (i,j). Ausserhalb des Bereichs wird laut abgebrochen; ein
+// Rueckfall auf eine benachbarte Adresse wuerde einen plausiblen Wert liefern.
+pub fn DpGet(t: int64, i: int64, j: int64): int64 {
+  var rows: int64 := peek64(t);
+  var cols: int64 := peek64(t + 8);
+  if (i < 0 || i >= rows) { _dpFail("DpGet: Zeile ausserhalb des Bereichs"c); }
+  if (j < 0 || j >= cols) { _dpFail("DpGet: Spalte ausserhalb des Bereichs"c); }
+  return peek64(peek64(t + 16) + (i * cols + j) * 8);
+}
+
+pub fn DpSet(t: int64, i: int64, j: int64, v: int64): void {
+  var rows: int64 := peek64(t);
+  var cols: int64 := peek64(t + 8);
+  if (i < 0 || i >= rows) { _dpFail("DpSet: Zeile ausserhalb des Bereichs"c); }
+  if (j < 0 || j >= cols) { _dpFail("DpSet: Spalte ausserhalb des Bereichs"c); }
+  poke64(peek64(t + 16) + (i * cols + j) * 8, v);
+}
+
+pub fn DpFill(t: int64, v: int64): void {
+  var cnt: int64 := peek64(t) * peek64(t + 8);
+  var data: int64 := peek64(t + 16);
+  var k: int64 := 0;
+  while (k < cnt) {
+    poke64(data + k * 8, v);
+    k := k + 1;
+  }
+}
+
+// Vorgaengertabelle: wie eine Tabelle, mit 4 (nicht gesetzt) vorbelegt.
+pub fn DpParentNew(rows: int64, cols: int64): int64 {
+  var t: int64 := DpTableNew(rows, cols);
+  DpFill(t, 4);
+  return t;
+}
+
+pub fn DpParentSet(p: int64, i: int64, j: int64, move: int64): void {
+  DpSet(p, i, j, move);
+}
+
+// Folgt den Zuegen von Zelle `from` (Flachindex i*cols + j) bis zum Start und
+// schreibt die Zugcodes in Vorwaertsreihenfolge nach out (cap Eintraege, int64).
+// Gibt die Zahl der Zuege zurueck, -1 wenn cap nicht reicht. Eine nicht
+// gesetzte Zelle auf dem Weg oder ein Zug aus dem Feld scheitern laut.
+pub fn DpTraceback(p: int64, from: int64, out: int64, cap: int64): int64 {
+  if (p == 0) { _dpFail("DpTraceback: keine Vorgaengertabelle (rollende Tabelle hat keinen Weg)"c); }
+  var cols: int64 := DpCols(p);
+  var count: int64 := _tbWalk(p, from, cols, 0, 0);
+  if (count > cap) { return -1; }
+  _tbWalk(p, from, cols, out, count);
+  return count;
+}
+
+// Geht den Weg einmal ab. Mit out == 0 nur Zaehlung; sonst wird rueckwaerts
+// nach out geschrieben, damit die Ausgabe in Vorwaertsreihenfolge steht.
+fn _tbWalk(p: int64, from: int64, cols: int64, out: int64, count: int64): int64 {
+  var i: int64 := from / cols;
+  var j: int64 := from - i * cols;
+  var n: int64 := 0;
+  while (!(i == 0 && j == 0)) {
+    var mv: int64 := DpGet(p, i, j);
+    if (mv == 0) { i := i - 1; j := j - 1; }
+    else if (mv == 1) { i := i - 1; }
+    else if (mv == 2) { j := j - 1; }
+    else if (mv == 3) { _dpFail("DpTraceback: Start vor (0,0) erreicht"c); }
+    else { _dpFail("DpTraceback: unvollstaendige Vorgaengertabelle"c); }
+    if (i < 0 || j < 0) { _dpFail("DpTraceback: Zug verlaesst die Tabelle"c); }
+    if (out != 0) { poke64(out + (count - 1 - n) * 8, mv); }
+    n := n + 1;
+  }
+  return n;
+}
+
+// ── Levenshtein-Familie ──────────────────────────────────────────────────────
+
+// Fuellt die Wertetabelle d (und optional die Vorgaengertabelle p, 0 = keine)
+// fuer Zeichenketten a (la Bytes) und b (lb Bytes). Kosten: einfuegen costIns,
+// loeschen costDel, ersetzen costSub; gleiche Bytes kosten 0.
+// trans == true schaltet die Vertauschung benachbarter Bytes (OSA) ein; sie
+// wird in der Rekursion selbst mitgerechnet, nicht nachtraeglich, weil spaetere
+// Zellen auf die korrigierten Werte zugreifen. Mit trans wird p nicht gefuellt.
+fn _levFill(a: int64, la: int64, b: int64, lb: int64, d: int64, p: int64,
+            costIns: int64, costDel: int64, costSub: int64, trans: bool): void {
+  var i: int64 := 0;
+  while (i <= la) {
+    DpSet(d, i, 0, i * costDel);
+    if (p != 0) { DpParentSet(p, i, 0, 1); }
+    i := i + 1;
+  }
+  var j: int64 := 0;
+  while (j <= lb) {
+    DpSet(d, 0, j, j * costIns);
+    if (p != 0) { DpParentSet(p, 0, j, 2); }
+    j := j + 1;
+  }
+  if (p != 0) { DpParentSet(p, 0, 0, 3); }
+  i := 1;
+  while (i <= la) {
+    j := 1;
+    while (j <= lb) {
+      var ca: int64 := peek8(a + i - 1) & 255;
+      var cb: int64 := peek8(b + j - 1) & 255;
+      var sub: int64 := 0;
+      if (ca != cb) { sub := costSub; }
+      var diag: int64 := DpGet(d, i - 1, j - 1) + sub;
+      var up: int64 := DpGet(d, i - 1, j) + costDel;
+      var left: int64 := DpGet(d, i, j - 1) + costIns;
+      var best: int64 := _min3(diag, up, left);
+      if (trans && i > 1 && j > 1) {
+        var swapped: bool := ((peek8(a + i - 1) & 255) == (peek8(b + j - 2) & 255))
+                             && ((peek8(a + i - 2) & 255) == (peek8(b + j - 1) & 255));
+        if (swapped) { best := _min2(best, DpGet(d, i - 2, j - 2) + 1); }
+      }
+      DpSet(d, i, j, best);
+      if (p != 0) {
+        if (best == diag) { DpParentSet(p, i, j, 0); }
+        else if (best == up) { DpParentSet(p, i, j, 1); }
+        else { DpParentSet(p, i, j, 2); }
+      }
+      j := j + 1;
+    }
+    i := i + 1;
+  }
+}
+
+// Volle Tabelle, bei Zellenueberschreitung -1.
+fn _levFullOk(la: int64, lb: int64): bool {
+  if (la < 0 || lb < 0) { return false; }
+  if (la + 1 > DpMaxCells() / (lb + 1)) { return false; }
+  return true;
+}
+
+// Edit-Distanz (einfuegen, loeschen, ersetzen je 1) ueber die volle Tabelle.
+// -1 bei ungueltigen Laengen oder wenn die Tabelle zu gross waere.
+pub fn DpLevenshtein(a: int64, la: int64, b: int64, lb: int64): int64 {
+  if (!_levFullOk(la, lb)) { return -1; }
+  var d: int64 := DpTableNew(la + 1, lb + 1);
+  _levFill(a, la, b, lb, d, 0, 1, 1, 1, false);
+  var r: int64 := DpGet(d, la, lb);
+  DpTableFree(d);
+  return r;
+}
+
+// Gewichtete Edit-Distanz. Kosten muessen >= 0 sein; sonst -1.
+pub fn DpLevenshteinWeighted(a: int64, la: int64, b: int64, lb: int64,
+                             costIns: int64, costDel: int64, costSub: int64): int64 {
+  if (costIns < 0 || costDel < 0 || costSub < 0) { return -1; }
+  if (!_levFullOk(la, lb)) { return -1; }
+  var d: int64 := DpTableNew(la + 1, lb + 1);
+  _levFill(a, la, b, lb, d, 0, costIns, costDel, costSub, false);
+  var r: int64 := DpGet(d, la, lb);
+  DpTableFree(d);
+  return r;
+}
+
+// Zeilenrechnung mit zwei Zeilen. bounded == false: exakter Wert. bounded ==
+// true: sobald das Minimum einer Zeile maxDist ueberschreitet, ist das Ergebnis
+// sicher groesser und maxDist + 1 wird zurueckgegeben. Das Minimum einer Zeile
+// ist eine untere Schranke fuer den Endwert, daher ist der Abbruch korrekt.
+fn _levRolling(a: int64, la: int64, b: int64, lb: int64, bounded: bool, maxDist: int64): int64 {
+  var prev: int64 := alloc((lb + 1) * 8);
+  var cur: int64 := alloc((lb + 1) * 8);
+  if (prev == 0 || cur == 0) { _dpFail("alloc fuer Zeilen fehlgeschlagen"c); }
+  var j: int64 := 0;
+  while (j <= lb) {
+    poke64(prev + j * 8, j);
+    j := j + 1;
+  }
+  var result: int64 := 0;
+  var i: int64 := 1;
+  var aborted: bool := false;
+  while (i <= la) {
+    poke64(cur, i);
+    var rowMin: int64 := i;
+    j := 1;
+    while (j <= lb) {
+      var ca: int64 := peek8(a + i - 1) & 255;
+      var cb: int64 := peek8(b + j - 1) & 255;
+      var sub: int64 := 0;
+      if (ca != cb) { sub := 1; }
+      var v: int64 := _min3(peek64(prev + (j - 1) * 8) + sub,
+                           peek64(prev + j * 8) + 1,
+                           peek64(cur + (j - 1) * 8) + 1);
+      poke64(cur + j * 8, v);
+      if (v < rowMin) { rowMin := v; }
+      j := j + 1;
+    }
+    if (bounded && rowMin > maxDist) { aborted := true; i := la + 1; }
+    else {
+      var tmp: int64 := prev;
+      prev := cur;
+      cur := tmp;
+      i := i + 1;
+    }
+  }
+  if (aborted) { result := maxDist + 1; }
+  else { result := peek64(prev + lb * 8); }
+  free(prev, (lb + 1) * 8);
+  free(cur, (lb + 1) * 8);
+  return result;
+}
+
+// Edit-Distanz mit zwei Zeilen: nur der Wert, kein Weg. -1 bei ungueltigen
+// Laengen.
+pub fn DpLevenshteinRolling(a: int64, la: int64, b: int64, lb: int64): int64 {
+  if (la < 0 || lb < 0) { return -1; }
+  return _levRolling(a, la, b, lb, false, 0);
+}
+
+// Edit-Distanz bis zur Schranke maxDist. Liegt der Wert darunter oder gleich,
+// wird er exakt geliefert; sonst maxDist + 1. -1 bei ungueltigen Eingaben.
+pub fn DpLevenshteinBounded(a: int64, la: int64, b: int64, lb: int64, maxDist: int64): int64 {
+  if (la < 0 || lb < 0 || maxDist < 0) { return -1; }
+  var diff: int64 := la - lb;
+  if (diff < 0) { diff := 0 - diff; }
+  if (diff > maxDist) { return maxDist + 1; }
+  return _levRolling(a, la, b, lb, true, maxDist);
+}
+
+// Weg der Edit-Distanz als Folge von Op-Codes (DpOpMatch ... DpOpInsert) nach
+// out (cap int64-Eintraege, in Vorwaertsreihenfolge). Gibt die Zahl der Ops
+// zurueck oder -1 bei ungueltigen Eingaben bzw. zu kleinem cap.
+pub fn DpLevenshteinPath(a: int64, la: int64, b: int64, lb: int64, out: int64, cap: int64): int64 {
+  if (!_levFullOk(la, lb)) { return -1; }
+  var d: int64 := DpTableNew(la + 1, lb + 1);
+  var p: int64 := DpParentNew(la + 1, lb + 1);
+  _levFill(a, la, b, lb, d, p, 1, 1, 1, false);
+  var moves: int64 := alloc((la + lb + 1) * 8);
+  if (moves == 0) { _dpFail("alloc fuer Zugliste fehlgeschlagen"c); }
+  var n: int64 := DpTraceback(p, la * (lb + 1) + lb, moves, la + lb + 1);
+  if (n < 0 || n > cap) {
+    free(moves, (la + lb + 1) * 8);
+    DpTableFree(d);
+    DpTableFree(p);
+    return -1;
+  }
+  var i: int64 := 0;
+  var j: int64 := 0;
+  var k: int64 := 0;
+  while (k < n) {
+    var mv: int64 := peek64(moves + k * 8);
+    if (mv == 0) {
+      var same: bool := (peek8(a + i) & 255) == (peek8(b + j) & 255);
+      if (same) { poke64(out + k * 8, DpOpMatch()); }
+      else { poke64(out + k * 8, DpOpSub()); }
+      i := i + 1;
+      j := j + 1;
+    } else if (mv == 1) {
+      poke64(out + k * 8, DpOpDelete());
+      i := i + 1;
+    } else {
+      poke64(out + k * 8, DpOpInsert());
+      j := j + 1;
+    }
+    k := k + 1;
+  }
+  free(moves, (la + lb + 1) * 8);
+  DpTableFree(d);
+  DpTableFree(p);
+  return n;
+}
+
+// Optimal String Alignment: Edit-Distanz mit Vertauschung benachbarter Bytes
+// als Einzeloperation (Kosten 1). Das ist die eingeschraenkte Form (OSA), in
+// der kein Teilstueck mehrfach bearbeitet wird; die unbeschraenkte Damerau-
+// Distanz ist nicht umgesetzt. -1 bei ungueltigen Laengen.
+pub fn DpDamerauLevenshtein(a: int64, la: int64, b: int64, lb: int64): int64 {
+  if (!_levFullOk(la, lb)) { return -1; }
+  var d: int64 := DpTableNew(la + 1, lb + 1);
+  _levFill(a, la, b, lb, d, 0, 1, 1, 1, true);
+  var r: int64 := DpGet(d, la, lb);
+  DpTableFree(d);
+  return r;
+}
+
+// ── Laengste gemeinsame Teilfolge und Diff ───────────────────────────────────
+
+// Laenge der laengsten gemeinsamen Teilfolge, zwei Zeilen. -1 bei ungueltigen
+// Laengen.
+pub fn DpLcsLength(a: int64, la: int64, b: int64, lb: int64): int64 {
+  if (la < 0 || lb < 0) { return -1; }
+  var prev: int64 := alloc((lb + 1) * 8);
+  var cur: int64 := alloc((lb + 1) * 8);
+  if (prev == 0 || cur == 0) { _dpFail("alloc fuer Zeilen fehlgeschlagen"c); }
+  var j: int64 := 0;
+  while (j <= lb) {
+    poke64(prev + j * 8, 0);
+    poke64(cur + j * 8, 0);
+    j := j + 1;
+  }
+  var i: int64 := 1;
+  while (i <= la) {
+    poke64(cur, 0);
+    j := 1;
+    while (j <= lb) {
+      var ca: int64 := peek8(a + i - 1) & 255;
+      var cb: int64 := peek8(b + j - 1) & 255;
+      var v: int64 := 0;
+      if (ca == cb) { v := peek64(prev + (j - 1) * 8) + 1; }
+      else { v := _max2(peek64(prev + j * 8), peek64(cur + (j - 1) * 8)); }
+      poke64(cur + j * 8, v);
+      j := j + 1;
+    }
+    var tmp: int64 := prev;
+    prev := cur;
+    cur := tmp;
+    i := i + 1;
+  }
+  var r: int64 := peek64(prev + lb * 8);
+  free(prev, (lb + 1) * 8);
+  free(cur, (lb + 1) * 8);
+  return r;
+}
+
+fn _max2(x: int64, y: int64): int64 {
+  if (x > y) { return x; }
+  return y;
+}
+
+// Volle LCS-Tabelle (Laengen der Praefixe).
+fn _lcsTable(a: int64, la: int64, b: int64, lb: int64): int64 {
+  var l: int64 := DpTableNew(la + 1, lb + 1);
+  var i: int64 := 1;
+  while (i <= la) {
+    var j: int64 := 1;
+    while (j <= lb) {
+      var ca: int64 := peek8(a + i - 1) & 255;
+      var cb: int64 := peek8(b + j - 1) & 255;
+      if (ca == cb) { DpSet(l, i, j, DpGet(l, i - 1, j - 1) + 1); }
+      else { DpSet(l, i, j, _max2(DpGet(l, i - 1, j), DpGet(l, i, j - 1))); }
+      j := j + 1;
+    }
+    i := i + 1;
+  }
+  return l;
+}
+
+// Eine gemeinsame Teilfolge als Bytes nach out (cap Bytes). Gibt die Laenge
+// zurueck, -1 bei ungueltigen Laengen, zu grosser Tabelle oder zu kleinem cap.
+pub fn DpLcs(a: int64, la: int64, b: int64, lb: int64, out: int64, cap: int64): int64 {
+  if (!_levFullOk(la, lb)) { return -1; }
+  var l: int64 := _lcsTable(a, la, b, lb);
+  var n: int64 := DpGet(l, la, lb);
+  if (n > cap) {
+    DpTableFree(l);
+    return -1;
+  }
+  var i: int64 := la;
+  var j: int64 := lb;
+  var k: int64 := n;
+  while (i > 0 && j > 0) {
+    var ca: int64 := peek8(a + i - 1) & 255;
+    var cb: int64 := peek8(b + j - 1) & 255;
+    if (ca == cb) {
+      k := k - 1;
+      poke8(out + k, ca);
+      i := i - 1;
+      j := j - 1;
+    } else if (DpGet(l, i - 1, j) >= DpGet(l, i, j - 1)) {
+      i := i - 1;
+    } else {
+      j := j - 1;
+    }
+  }
+  DpTableFree(l);
+  return n;
+}
+
+// Diff als Folge von Op-Codes aus der LCS: DpOpMatch, DpOpDelete (Byte nur in
+// a), DpOpInsert (Byte nur in b). Vorwaertsreihenfolge nach out (cap Eintraege).
+// Gibt die Zahl der Ops zurueck, -1 bei ungueltigen Eingaben oder zu kleinem cap.
+pub fn DpDiff(a: int64, la: int64, b: int64, lb: int64, out: int64, cap: int64): int64 {
+  if (!_levFullOk(la, lb)) { return -1; }
+  var l: int64 := _lcsTable(a, la, b, lb);
+  var cnt: int64 := _diffWalk(a, b, l, la, lb, 0, 0);
+  if (cnt > cap) {
+    DpTableFree(l);
+    return -1;
+  }
+  _diffWalk(a, b, l, la, lb, out, cnt);
+  DpTableFree(l);
+  return cnt;
+}
+
+// Geht die Diff-Folge rueckwaerts ab. Mit out == 0 nur Zaehlung; sonst wird
+// rueckwaerts nach out geschrieben (Eintrag count-1-k fuer den k-ten Schritt).
+fn _diffWalk(a: int64, b: int64, l: int64, la: int64, lb: int64, out: int64, count: int64): int64 {
+  var i: int64 := la;
+  var j: int64 := lb;
+  var n: int64 := 0;
+  while (i > 0 || j > 0) {
+    var op: int64 := 0;
+    if (i > 0 && j > 0 && (peek8(a + i - 1) & 255) == (peek8(b + j - 1) & 255)
+        && DpGet(l, i, j) == DpGet(l, i - 1, j - 1) + 1) {
+      op := DpOpMatch();
+      i := i - 1;
+      j := j - 1;
+    } else if (i > 0 && (j == 0 || DpGet(l, i - 1, j) >= DpGet(l, i, j - 1))) {
+      op := DpOpDelete();
+      i := i - 1;
+    } else {
+      op := DpOpInsert();
+      j := j - 1;
+    }
+    if (out != 0) { poke64(out + (count - 1 - n) * 8, op); }
+    n := n + 1;
+  }
+  return n;
+}
+
+// ── 0/1-Rucksack ─────────────────────────────────────────────────────────────
+
+// Bestwert eines 0/1-Rucksacks mit n Gegenstaenden (weights, values: int64-
+// Felder der Laenge n), Kapazitaet cap. outChosen (n int64) erhaelt 1 fuer
+// gewaehlte Gegenstaende, sonst 0. Rueckgabe:
+//   >= 0  Bestwert
+//   -1    ungueltige Eingabe (negatives Gewicht/Wert, n < 0, cap < 0, Tabelle zu gross)
+//   -2    Bestwert ueberlaeuft int64; der Wert wird NICHT ausgegeben
+// Die Summen laufen ueber SatAddOverflows, damit ein Ueberlauf gemeldet und
+// nicht als gueltiges Optimum ausgegeben wird.
+pub fn DpKnapsack01(weights: int64, values: int64, n: int64, cap: int64, outChosen: int64): int64 {
+  if (n < 0 || cap < 0) { return -1; }
+  if (n + 1 > DpMaxCells() / (cap + 1)) { return -1; }
+  var k: int64 := 0;
+  while (k < n) {
+    if (peek64(weights + k * 8) < 0) { return -1; }
+    if (peek64(values + k * 8) < 0) { return -1; }
+    poke64(outChosen + k * 8, 0);
+    k := k + 1;
+  }
+  var t: int64 := DpTableNew(n + 1, cap + 1);
+  var overflow: bool := false;
+  var i: int64 := 1;
+  while (i <= n) {
+    var w: int64 := peek64(weights + (i - 1) * 8);
+    var v: int64 := peek64(values + (i - 1) * 8);
+    var c: int64 := 0;
+    while (c <= cap) {
+      var best: int64 := DpGet(t, i - 1, c);
+      if (w <= c) {
+        if (SatAddOverflows(DpGet(t, i - 1, c - w), v)) { overflow := true; }
+        else {
+          var cand: int64 := DpGet(t, i - 1, c - w) + v;
+          if (cand > best) { best := cand; }
+        }
+      }
+      DpSet(t, i, c, best);
+      c := c + 1;
+    }
+    i := i + 1;
+  }
+  if (overflow) {
+    DpTableFree(t);
+    return -2;
+  }
+  var res: int64 := DpGet(t, n, cap);
+  // Rueckverfolgung: Gegenstand i ist genau dann gewaehlt, wenn die Zeile
+  // ihn erst ab i nennt (Wert aendert sich gegen i-1).
+  var cc: int64 := cap;
+  i := n;
+  while (i >= 1) {
+    if (DpGet(t, i, cc) != DpGet(t, i - 1, cc)) {
+      poke64(outChosen + (i - 1) * 8, 1);
+      cc := cc - peek64(weights + (i - 1) * 8);
+    }
+    i := i - 1;
+  }
+  DpTableFree(t);
+  return res;
+}
+
+// ── Teil A (Rest): Argmax/Argmin, Zeilenwerte, rollende Zeilen ───────────────
+
+// Index des ersten Maximums (bzw. Minimums) von n int64 bei Adresse a; -1 bei n < 1.
+pub fn DpArgmax(a: int64, n: int64): int64 {
+  if (n < 1) { return -1; }
+  var best: int64 := 0;
+  var i: int64 := 1;
+  while (i < n) {
+    if (peek64(a + i * 8) > peek64(a + best * 8)) { best := i; }
+    i := i + 1;
+  }
+  return best;
+}
+
+pub fn DpArgmin(a: int64, n: int64): int64 {
+  if (n < 1) { return -1; }
+  var best: int64 := 0;
+  var i: int64 := 1;
+  while (i < n) {
+    if (peek64(a + i * 8) < peek64(a + best * 8)) { best := i; }
+    i := i + 1;
+  }
+  return best;
+}
+
+// Maximum und Minimum einer Zeile i der Tabelle (cols >= 1, sonst laut).
+pub fn DpRowMax(t: int64, i: int64): int64 {
+  var cols: int64 = DpCols(t);
+  if (cols < 1) { _dpFail("DpRowMax: leere Zeile"c); }
+  var best: int64 = DpGet(t, i, 0);
+  var j: int64 := 1;
+  while (j < cols) {
+    var v: int64 = DpGet(t, i, j);
+    if (v > best) { best := v; }
+    j := j + 1;
+  }
+  return best;
+}
+
+pub fn DpRowMin(t: int64, i: int64): int64 {
+  var cols: int64 = DpCols(t);
+  if (cols < 1) { _dpFail("DpRowMin: leere Zeile"c); }
+  var best: int64 = DpGet(t, i, 0);
+  var j: int64 := 1;
+  while (j < cols) {
+    var v: int64 = DpGet(t, i, j);
+    if (v < best) { best := v; }
+    j := j + 1;
+  }
+  return best;
+}
+
+// Rollende Tabelle: zwei Zeilen statt der ganzen Tabelle. Sie hat KEINE
+// Vorgaengertabelle; DpTraceback braucht eine und scheitert deshalb an
+// rollenden Daten. Den Wert liefert sie, den Weg nicht.
+pub fn DpRollingNew(cols: int64): int64 {
+  if (cols < 1) { _dpFail("DpRollingNew: cols < 1"c); }
+  return DpTableNew(2, cols);
+}
+
+// Uebernimmt Zeile 1 als neue Zeile 0 (vor der Berechnung der naechsten Zeile).
+pub fn DpRollingSwap(t: int64): void {
+  var cols: int64 = DpCols(t);
+  var j: int64 := 0;
+  while (j < cols) {
+    DpSet(t, 0, j, DpGet(t, 1, j));
+    j := j + 1;
+  }
+}
+
+// ── Teil C: Rucksack-Familie, Teilsumme, Muenzwechsel, Partition ─────────────
+
+// Beschraenkter Rucksack mit Stueckzahlen counts[i] (ganzzahlig, 0 erlaubt).
+// Exakte Kapazitaet: dp[i][c] ist der Bestwert genau fuer Gewicht c, -1 wenn
+// nicht erreichbar. Rueckgabe wie DpKnapsack01, outCount (n int64) erhaelt die
+// Stueckzahl je Gegenstand. -2 bei Ueberlauf, -1 bei ungueltiger Eingabe.
+fn _boundedKnap(weights: int64, values: int64, counts: int64, n: int64, cap: int64, outCount: int64): int64 {
+  if (n < 0 || cap < 0) { return -1; }
+  if (n + 1 > DpMaxCells() / (cap + 1)) { return -1; }
+  var k: int64 := 0;
+  while (k < n) {
+    if (peek64(weights + k * 8) < 1) { return -1; }
+    if (peek64(values + k * 8) < 0) { return -1; }
+    if (peek64(counts + k * 8) < 0) { return -1; }
+    poke64(outCount + k * 8, 0);
+    k := k + 1;
+  }
+  var dp: int64 := DpTableNew(n + 1, cap + 1);
+  var kc: int64 := DpTableNew(n + 1, cap + 1);
+  DpFill(dp, 0 - 1);
+  DpSet(dp, 0, 0, 0);
+  var overflow: bool := false;
+  var i: int64 := 1;
+  while (i <= n) {
+    var w: int64 = peek64(weights + (i - 1) * 8);
+    var v: int64 = peek64(values + (i - 1) * 8);
+    var maxk: int64 = peek64(counts + (i - 1) * 8);
+    var c: int64 := 0;
+    while (c <= cap) {
+      var bestv: int64 = 0 - 1;
+      var bestk: int64 = 0;
+      var q: int64 := 0;
+      while (q <= maxk && q * w <= c) {
+        var prev: int64 = DpGet(dp, i - 1, c - q * w);
+        if (prev >= 0) {
+          if (SatMulOverflows(q, v) || SatAddOverflows(prev, q * v)) { overflow := true; }
+          else {
+            var cand: int64 = prev + q * v;
+            if (cand > bestv) { bestv := cand; bestk := q; }
+          }
+        }
+        q := q + 1;
+      }
+      DpSet(dp, i, c, bestv);
+      DpSet(kc, i, c, bestk);
+      c := c + 1;
+    }
+    i := i + 1;
+  }
+  if (overflow) {
+    DpTableFree(dp);
+    DpTableFree(kc);
+    return -2;
+  }
+  var bc: int64 := 0;
+  var best: int64 := DpGet(dp, n, 0);
+  var cc: int64 := 1;
+  while (cc <= cap) {
+    if (DpGet(dp, n, cc) > best) { best := DpGet(dp, n, cc); bc := cc; }
+    cc := cc + 1;
+  }
+  var r: int64 := bc;
+  i := n;
+  while (i >= 1) {
+    var q2: int64 = DpGet(kc, i, r);
+    poke64(outCount + (i - 1) * 8, q2);
+    r := r - q2 * peek64(weights + (i - 1) * 8);
+    i := i - 1;
+  }
+  DpTableFree(dp);
+  DpTableFree(kc);
+  return best;
+}
+
+// Unbeschraenkter Rucksack: Stueckzahl je Gegenstand nicht begrenzt, also
+// counts = cap / w.
+pub fn DpKnapsackUnbounded(weights: int64, values: int64, n: int64, cap: int64, outCount: int64): int64 {
+  if (n < 0 || cap < 0) { return -1; }
+  var cnt: int64 = alloc((n + 1) * 8);
+  if (cnt == 0) { _dpFail("alloc fuer Stueckzahlen fehlgeschlagen"c); }
+  var k: int64 := 0;
+  while (k < n) {
+    var w: int64 = peek64(weights + k * 8);
+    if (w < 1) { free(cnt, (n + 1) * 8); return -1; }
+    poke64(cnt + k * 8, cap / w);
+    k := k + 1;
+  }
+  var r: int64 = _boundedKnap(weights, values, cnt, n, cap, outCount);
+  free(cnt, (n + 1) * 8);
+  return r;
+}
+
+// Beschraenkter Rucksack mit counts (n int64).
+pub fn DpKnapsackBounded(weights: int64, values: int64, counts: int64, n: int64, cap: int64, outCount: int64): int64 {
+  return _boundedKnap(weights, values, counts, n, cap, outCount);
+}
+
+// Teilsumme: 1 wenn ein Teil der n positiven Zahlen a genau target ergibt
+// (outChosen erhaelt 1/0 je Element), 0 wenn nicht, -1 bei ungueltiger
+// Eingabe (negative Werte, target < 0, Tabelle zu gross).
+pub fn DpSubsetSum(a: int64, n: int64, target: int64, outChosen: int64): int64 {
+  if (n < 0 || target < 0) { return -1; }
+  if (n + 1 > DpMaxCells() / (target + 1)) { return -1; }
+  var k: int64 := 0;
+  while (k < n) {
+    if (peek64(a + k * 8) < 0) { return -1; }
+    poke64(outChosen + k * 8, 0);
+    k := k + 1;
+  }
+  var t: int64 := DpTableNew(n + 1, target + 1);
+  DpFill(t, 0);
+  DpSet(t, 0, 0, 1);
+  var i: int64 := 1;
+  while (i <= n) {
+    var v: int64 = peek64(a + (i - 1) * 8);
+    var s: int64 := 0;
+    while (s <= target) {
+      var r: int64 = DpGet(t, i - 1, s);
+      if (r == 0 && s >= v && v >= 0) { r := DpGet(t, i - 1, s - v); }
+      DpSet(t, i, s, r);
+      s := s + 1;
+    }
+    i := i + 1;
+  }
+  var res: int64 = DpGet(t, n, target);
+  if (res == 1) {
+    var s2: int64 := target;
+    i := n;
+    while (i >= 1) {
+      if (DpGet(t, i, s2) != DpGet(t, i - 1, s2)) {
+        poke64(outChosen + (i - 1) * 8, 1);
+        s2 := s2 - peek64(a + (i - 1) * 8);
+      }
+      i := i - 1;
+    }
+  }
+  DpTableFree(t);
+  return res;
+}
+
+// Muenzwechsel mit minimaler Muenzanzahl. outCounts (n int64) erhaelt die
+// Anzahl je Muenzsorte. Rueckgabe: Anzahl >= 0; -2 wenn der Betrag mit den
+// Muenzen nicht zu bilden ist; -1 ungueltige Eingabe (Muenze <= 0, n < 0,
+// amount < 0).
+pub fn DpCoinChange(coins: int64, n: int64, amount: int64, outCounts: int64): int64 {
+  if (n < 0 || amount < 0) { return -1; }
+  var k: int64 := 0;
+  while (k < n) {
+    if (peek64(coins + k * 8) < 1) { return -1; }
+    poke64(outCounts + k * 8, 0);
+    k := k + 1;
+  }
+  var best: int64 = alloc((amount + 1) * 8);
+  var last: int64 = alloc((amount + 1) * 8);
+  if (best == 0 || last == 0) { _dpFail("alloc fuer Muenzwechsel fehlgeschlagen"c); }
+  poke64(best, 0);
+  poke64(last, 0 - 1);
+  var c: int64 := 1;
+  while (c <= amount) {
+    var bv: int64 = 0 - 1;
+    var bi: int64 = 0 - 1;
+    var j: int64 := 0;
+    while (j < n) {
+      var cv: int64 = peek64(coins + j * 8);
+      if (cv <= c && peek64(best + (c - cv) * 8) >= 0) {
+        var cand: int64 = peek64(best + (c - cv) * 8) + 1;
+        if (bv < 0 || cand < bv) { bv := cand; bi := j; }
+      }
+      j := j + 1;
+    }
+    poke64(best + c * 8, bv);
+    poke64(last + c * 8, bi);
+    c := c + 1;
+  }
+  var res: int64 = peek64(best + amount * 8);
+  if (res >= 0) {
+    var r: int64 = amount;
+    while (r > 0) {
+      var j2: int64 = peek64(last + r * 8);
+      poke64(outCounts + j2 * 8, peek64(outCounts + j2 * 8) + 1);
+      r := r - peek64(coins + j2 * 8);
+    }
+  } else {
+    res := 0 - 2;
+  }
+  free(best, (amount + 1) * 8);
+  free(last, (amount + 1) * 8);
+  return res;
+}
+
+// Anzahl der Muenzkombinationen (ungeordnet) fuer amount. -2 bei Ueberlauf,
+// -1 ungueltige Eingabe.
+pub fn DpCoinChangeWays(coins: int64, n: int64, amount: int64): int64 {
+  if (n < 0 || amount < 0) { return -1; }
+  var ways: int64 = alloc((amount + 1) * 8);
+  if (ways == 0) { _dpFail("alloc fuer Muenzkombinationen fehlgeschlagen"c); }
+  var c: int64 := 0;
+  while (c <= amount) { poke64(ways + c * 8, 0); c := c + 1; }
+  poke64(ways, 1);
+  var over: bool := false;
+  var j: int64 := 0;
+  while (j < n) {
+    var cv: int64 = peek64(coins + j * 8);
+    if (cv < 1) { free(ways, (amount + 1) * 8); return -1; }
+    c := cv;
+    while (c <= amount) {
+      if (SatAddOverflows(peek64(ways + c * 8), peek64(ways + (c - cv) * 8))) { over := true; }
+      else { poke64(ways + c * 8, peek64(ways + c * 8) + peek64(ways + (c - cv) * 8)); }
+      c := c + 1;
+    }
+    j := j + 1;
+  }
+  var res: int64 = peek64(ways + amount * 8);
+  free(ways, (amount + 1) * 8);
+  if (over) { return 0 - 2; }
+  return res;
+}
+
+// Zweiteilung mit minimaler Differenz. outSide (n int64) erhaelt 1 fuer
+// Seite A, 0 fuer Seite B. Rueckgabe: die Differenz >= 0; -1 ungueltig
+// (negative Werte, Tabelle zu gross).
+pub fn DpPartitionBalanced(a: int64, n: int64, outSide: int64): int64 {
+  if (n < 0) { return -1; }
+  var total: int64 = 0;
+  var k: int64 := 0;
+  while (k < n) {
+    var v: int64 = peek64(a + k * 8);
+    if (v < 0) { return -1; }
+    if (SatAddOverflows(total, v)) { return -1; }
+    total := total + v;
+    poke64(outSide + k * 8, 0);
+    k := k + 1;
+  }
+  if (n + 1 > DpMaxCells() / (total + 1)) { return -1; }
+  var t: int64 := DpTableNew(n + 1, total + 1);
+  DpFill(t, 0);
+  DpSet(t, 0, 0, 1);
+  var i: int64 := 1;
+  while (i <= n) {
+    var v2: int64 = peek64(a + (i - 1) * 8);
+    var s: int64 := 0;
+    while (s <= total) {
+      var r: int64 = DpGet(t, i - 1, s);
+      if (r == 0 && s >= v2) { r := DpGet(t, i - 1, s - v2); }
+      DpSet(t, i, s, r);
+      s := s + 1;
+    }
+    i := i + 1;
+  }
+  var bestS: int64 = 0;
+  var s3: int64 := 0;
+  while (s3 <= total) {
+    if (DpGet(t, n, s3) == 1 && 2 * s3 <= total && s3 > bestS) { bestS := s3; }
+    s3 := s3 + 1;
+  }
+  var res: int64 = total - 2 * bestS;
+  var sr: int64 := bestS;
+  i := n;
+  while (i >= 1) {
+    if (DpGet(t, i, sr) != DpGet(t, i - 1, sr)) {
+      poke64(outSide + (i - 1) * 8, 1);
+      sr := sr - peek64(a + (i - 1) * 8);
+    }
+    i := i - 1;
+  }
+  DpTableFree(t);
+  return res;
+}
+
+// ── Teil C (Intervall-DP): Matrixkette, optimaler BST, Stabzerlegung ─────────
+
+// Optimale Klammerung von n Matrizen. dims hat n+1 Eintraege (Matrix i ist
+// dims[i] x dims[i+1]). outSplit (n*n int64) erhaelt den besten Teilungspunkt
+// k fuer das Intervall [i..j] an Index i*n+j. Rueckgabe: minimale Anzahl
+// Skalarmultiplikationen; -1 ungueltig; -2 Ueberlauf.
+pub fn DpMatrixChain(dims: int64, n: int64, outSplit: int64): int64 {
+  if (n < 1) { return -1; }
+  var k0: int64 := 0;
+  while (k0 <= n) {
+    if (peek64(dims + k0 * 8) < 1) { return -1; }
+    k0 := k0 + 1;
+  }
+  var m: int64 := DpTableNew(n, n);
+  DpFill(m, 0);
+  var i: int64 := 0;
+  while (i < n * n) { poke64(outSplit + i * 8, 0); i := i + 1; }
+  var over: bool := false;
+  var len: int64 := 2;
+  while (len <= n) {
+    i := 0;
+    while (i + len - 1 < n) {
+      var j: int64 = i + len - 1;
+      var bestc: int64 = 0 - 1;
+      var bestk: int64 = i;
+      var kk: int64 := i;
+      while (kk < j) {
+        var p1: int64 = peek64(dims + i * 8);
+        var p2: int64 = peek64(dims + (kk + 1) * 8);
+        var p3: int64 = peek64(dims + (j + 1) * 8);
+        if (SatMulOverflows(p1, p2) || SatMulOverflows(p1 * p2, p3)) { over := true; }
+        else {
+          var term: int64 = p1 * p2 * p3;
+          if (SatAddOverflows(DpGet(m, i, kk), DpGet(m, kk + 1, j)) || SatAddOverflows(DpGet(m, i, kk) + DpGet(m, kk + 1, j), term)) { over := true; }
+          else {
+            var c: int64 = DpGet(m, i, kk) + DpGet(m, kk + 1, j) + term;
+            if (bestc < 0 || c < bestc) { bestc := c; bestk := kk; }
+          }
+        }
+        kk := kk + 1;
+      }
+      if (bestc >= 0) { DpSet(m, i, j, bestc); }
+      poke64(outSplit + (i * n + j) * 8, bestk);
+      i := i + 1;
+    }
+    len := len + 1;
+  }
+  var res: int64 = DpGet(m, 0, n - 1);
+  DpTableFree(m);
+  if (over) { return 0 - 2; }
+  return res;
+}
+
+// Klammerung als Tokenfolge nach out (cap Eintraege): Matrixindex >= 0, oeffnende
+// Klammer -1, schliessende -2. Rueckgabe Tokenzahl, -1 wenn cap nicht reicht.
+pub fn DpMatrixChainParen(split: int64, n: int64, out: int64, cap: int64): int64 {
+  if (n < 1) { return -1; }
+  if (3 * n - 2 > cap) { return -1; }
+  var pos: int64 = _mcParen(split, n, 0, n - 1, out, 0);
+  return pos;
+}
+
+fn _mcParen(split: int64, n: int64, i: int64, j: int64, out: int64, pos: int64): int64 {
+  if (i == j) {
+    poke64(out + pos * 8, i);
+    return pos + 1;
+  }
+  var k: int64 = peek64(split + (i * n + j) * 8);
+  poke64(out + pos * 8, 0 - 1);
+  var p2: int64 = _mcParen(split, n, i, k, out, pos + 1);
+  var p3: int64 = _mcParen(split, n, k + 1, j, out, p2);
+  poke64(out + p3 * 8, 0 - 2);
+  return p3 + 1;
+}
+
+// Optimaler binaerer Suchbaum ohne Dummy-Schluessel: freqs (n Haeufigkeiten,
+// >= 0), Kosten = Summe freq * Tiefe, Wurzel hat Tiefe 1. outRoot (n*n int64)
+// erhaelt die Wurzel des Intervalls [i..j] an Index i*n+j (Schluesselindex).
+// Die Wurzel des Gesamtbaums steht an Index n-1 (also (0, n-1)). Rueckgabe:
+// minimale Kosten; -1 ungueltig; -2 Ueberlauf.
+pub fn DpOptimalBst(freqs: int64, n: int64, outRoot: int64): int64 {
+  if (n < 1) { return -1; }
+  var k0: int64 := 0;
+  while (k0 < n) {
+    if (peek64(freqs + k0 * 8) < 0) { return -1; }
+    k0 := k0 + 1;
+  }
+  var cost: int64 = DpTableNew(n + 1, n + 1);
+  var wsum: int64 = DpTableNew(n + 1, n + 1);
+  DpFill(cost, 0);
+  DpFill(wsum, 0);
+  var over: bool := false;
+  var i: int64 := 0;
+  while (i < n * n) { poke64(outRoot + i * 8, 0); i := i + 1; }
+  // cost[i][j] fuer Schluessel i..j-1 (halboffen), Index j exklusiv
+  var len: int64 := 1;
+  while (len <= n) {
+    i := 0;
+    while (i + len <= n) {
+      var j: int64 = i + len;
+      var w: int64 = DpGet(wsum, i, j - 1);
+      var ws: int64 = w + peek64(freqs + (j - 1) * 8);
+      DpSet(wsum, i, j, ws);
+      var bestc: int64 = 0 - 1;
+      var bestr: int64 = i;
+      var r: int64 := i;
+      while (r < j) {
+        var left: int64 = DpGet(cost, i, r);
+        var right: int64 = DpGet(cost, r + 1, j);
+        if (SatAddOverflows(left, right) || SatAddOverflows(left + right, ws)) { over := true; }
+        else {
+          var c: int64 = left + right + ws;
+          if (bestc < 0 || c < bestc) { bestc := c; bestr := r; }
+        }
+        r := r + 1;
+      }
+      if (bestc >= 0) { DpSet(cost, i, j, bestc); }
+      poke64(outRoot + (i * n + (j - 1)) * 8, bestr);
+      i := i + 1;
+    }
+    len := len + 1;
+  }
+  var res: int64 = DpGet(cost, 0, n);
+  DpTableFree(cost);
+  DpTableFree(wsum);
+  if (over) { return 0 - 2; }
+  return res;
+}
+
+// Stabzerlegung: prices[k] ist der Preis fuer Stuecklaenge k+1 (n Eintraege,
+// >= 0). Rueckgabe: maximaler Erloes fuer length; outCuts (length int64) erhaelt
+// die Stuecklaengen in beliebiger Reihenfolge, Rest mit 0 aufgefuellt. -1 bei
+// ungueltiger Eingabe, -2 Ueberlauf.
+pub fn DpRodCutting(prices: int64, n: int64, length: int64, outCuts: int64): int64 {
+  if (n < 0 || length < 0) { return -1; }
+  if (length > 0 && n < 1) { return -1; }
+  var q: int64 = 0;
+  while (q < n) {
+    if (peek64(prices + q * 8) < 0) { return -1; }
+    q := q + 1;
+  }
+  var r: int64 = alloc((length + 1) * 8);
+  var ch: int64 = alloc((length + 1) * 8);
+  if (r == 0 || ch == 0) { _dpFail("alloc fuer Stabzerlegung fehlgeschlagen"c); }
+  poke64(r, 0);
+  var over: bool := false;
+  var l: int64 := 1;
+  while (l <= length) {
+    var bv: int64 = 0;
+    var bp: int64 = 0;
+    var p: int64 := 1;
+    while (p <= n && p <= l) {
+      var pr: int64 = peek64(prices + (p - 1) * 8);
+      if (SatAddOverflows(pr, peek64(r + (l - p) * 8))) { over := true; }
+      else {
+        var cand: int64 = pr + peek64(r + (l - p) * 8);
+        if (cand > bv) { bv := cand; bp := p; }
+      }
+      p := p + 1;
+    }
+    poke64(r + l * 8, bv);
+    poke64(ch + l * 8, bp);
+    l := l + 1;
+  }
+  var res: int64 = peek64(r + length * 8);
+  var k: int64 := 0;
+  while (k < length) { poke64(outCuts + k * 8, 0); k := k + 1; }
+  var rem: int64 = length;
+  k := 0;
+  while (rem > 0) {
+    var piece: int64 = peek64(ch + rem * 8);
+    poke64(outCuts + k * 8, piece);
+    rem := rem - piece;
+    k := k + 1;
+  }
+  free(r, (length + 1) * 8);
+  free(ch, (length + 1) * 8);
+  if (over) { return 0 - 2; }
+  return res;
+}
+
+// ── Teil C (Sequenzen): Alignment und LIS ────────────────────────────────────
+
+// Bewertungstabelle fuer Bytepaare: subst ist ein int64-Feld 256*256, Eintrag
+// (x*256+y) ist die Bewertung von Byte x gegen Byte y. Das ersetzt die
+// Bewertungsfunktion mit Kontextzeiger, die Lyx ohne Closures nicht hat: der
+// Kontext ist diese Tabelle selbst.
+fn _subst(subst: int64, x: int64, y: int64): int64 {
+  return peek64(subst + ((x & 255) * 256 + (y & 255)) * 8);
+}
+
+// Globales Alignment (Needleman-Wunsch). gap ist die Lueckenbewertung (<= 0).
+// outScore erhaelt den Bestwert, outOps die Operationen (DpOpMatch/Sub/Delete/
+// Insert). Rueckgabe: Zahl der Operationen, -1 wenn ungueltig oder cap zu klein.
+pub fn DpNeedlemanWunsch(a: int64, la: int64, b: int64, lb: int64, subst: int64, gap: int64,
+                         outScore: int64, outOps: int64, cap: int64): int64 {
+  if (!_levFullOk(la, lb)) { return -1; }
+  var f: int64 = DpTableNew(la + 1, lb + 1);
+  var p: int64 = DpParentNew(la + 1, lb + 1);
+  DpSet(f, 0, 0, 0);
+  var i: int64 := 1;
+  while (i <= la) { DpSet(f, i, 0, i * gap); DpSet(p, i, 0, 1); i := i + 1; }
+  var j: int64 := 1;
+  while (j <= lb) { DpSet(f, 0, j, j * gap); DpSet(p, 0, j, 2); j := j + 1; }
+  i := 1;
+  while (i <= la) {
+    j := 1;
+    while (j <= lb) {
+      var dg: int64 = DpGet(f, i - 1, j - 1) + _subst(subst, peek8(a + i - 1), peek8(b + j - 1));
+      var up: int64 = DpGet(f, i - 1, j) + gap;
+      var lf: int64 = DpGet(f, i, j - 1) + gap;
+      var best: int64 = dg;
+      var mv: int64 = 0;
+      if (up > best) { best := up; mv := 1; }
+      if (lf > best) { best := lf; mv := 2; }
+      DpSet(f, i, j, best);
+      DpParentSet(p, i, j, mv);
+      j := j + 1;
+    }
+    i := i + 1;
+  }
+  poke64(outScore, DpGet(f, la, lb));
+  var moves: int64 = alloc((la + lb + 1) * 8);
+  if (moves == 0) { _dpFail("alloc fuer Zugliste fehlgeschlagen"c); }
+  var n: int64 = DpTraceback(p, la * (lb + 1) + lb, moves, la + lb + 1);
+  if (n < 0 || n > cap) {
+    free(moves, (la + lb + 1) * 8);
+    DpTableFree(f);
+    DpTableFree(p);
+    return -1;
+  }
+  _alignOps(a, b, moves, n, outOps);
+  free(moves, (la + lb + 1) * 8);
+  DpTableFree(f);
+  DpTableFree(p);
+  return n;
+}
+
+// Zugcodes (0 diag, 1 oben, 2 links) in Operationen umsetzen. Diagonal ist
+// Gleichheit oder Ersetzung; Gleichheit ist der Byteabgleich, nicht die Bewertung.
+fn _alignOps(a: int64, b: int64, moves: int64, n: int64, outOps: int64): void {
+  var i: int64 := 0;
+  var j: int64 := 0;
+  var k: int64 := 0;
+  while (k < n) {
+    var mv: int64 = peek64(moves + k * 8);
+    if (mv == 0) {
+      if ((peek8(a + i) & 255) == (peek8(b + j) & 255)) { poke64(outOps + k * 8, DpOpMatch()); }
+      else { poke64(outOps + k * 8, DpOpSub()); }
+      i := i + 1;
+      j := j + 1;
+    } else if (mv == 1) {
+      poke64(outOps + k * 8, DpOpDelete());
+      i := i + 1;
+    } else {
+      poke64(outOps + k * 8, DpOpInsert());
+      j := j + 1;
+    }
+    k := k + 1;
+  }
+}
+
+// Lokales Alignment (Smith-Waterman). Score nie unter 0; die Rueckverfolgung
+// beginnt an der hoechsten Zelle und endet an der ersten Zelle mit Wert 0.
+// outScore ist ein Feld aus 3 int64: Bestwert, Startindex in a, Startindex in b
+// (das Teilalignment beginnt bei a[start_a] und b[start_b]).
+// Rueckgabe: Zahl der Operationen (Teilalignment), -1 ungueltig/cap zu klein.
+pub fn DpSmithWaterman(a: int64, la: int64, b: int64, lb: int64, subst: int64, gap: int64,
+                       outScore: int64, outOps: int64, cap: int64): int64 {
+  if (!_levFullOk(la, lb)) { return -1; }
+  var h: int64 = DpTableNew(la + 1, lb + 1);
+  var p: int64 = DpParentNew(la + 1, lb + 1);
+  DpFill(h, 0);
+  var bestv: int64 = 0;
+  var bi: int64 = 0;
+  var bj: int64 = 0;
+  var i: int64 := 1;
+  while (i <= la) {
+    var j: int64 := 1;
+    while (j <= lb) {
+      var dg: int64 = DpGet(h, i - 1, j - 1) + _subst(subst, peek8(a + i - 1), peek8(b + j - 1));
+      var up: int64 = DpGet(h, i - 1, j) + gap;
+      var lf: int64 = DpGet(h, i, j - 1) + gap;
+      var best: int64 = 0;
+      var mv: int64 = 0;
+      if (dg > best) { best := dg; mv := 0; }
+      if (up > best) { best := up; mv := 1; }
+      if (lf > best) { best := lf; mv := 2; }
+      DpSet(h, i, j, best);
+      DpParentSet(p, i, j, mv);
+      if (best > bestv) { bestv := best; bi := i; bj := j; }
+      j := j + 1;
+    }
+    i := i + 1;
+  }
+  poke64(outScore, bestv);
+  var moves: int64 = alloc((la + lb + 1) * 8);
+  if (moves == 0) { _dpFail("alloc fuer Zugliste fehlgeschlagen"c); }
+  var n: int64 = 0;
+  var ci: int64 = bi;
+  var cj: int64 = bj;
+  while (DpGet(h, ci, cj) > 0) {
+    var mv2: int64 = DpGet(p, ci, cj);
+    poke64(moves + n * 8, mv2);
+    n := n + 1;
+    if (mv2 == 0) { ci := ci - 1; cj := cj - 1; }
+    else if (mv2 == 1) { ci := ci - 1; }
+    else { cj := cj - 1; }
+  }
+  if (n > cap) {
+    free(moves, (la + lb + 1) * 8);
+    DpTableFree(h);
+    DpTableFree(p);
+    return -1;
+  }
+  // Vorwaertsreihenfolge: Zuege rueckwaerts gelesen. (ci, cj) ist die Zelle
+  // vor dem ersten Zug; das erste aligned Byte ist a[ci] bzw. b[cj].
+  poke64(outScore + 8, ci);
+  poke64(outScore + 16, cj);
+  var rev: int64 = alloc((n + 1) * 8);
+  var q: int64 := 0;
+  while (q < n) { poke64(rev + q * 8, peek64(moves + (n - 1 - q) * 8)); q := q + 1; }
+  _alignOps(a + ci, b + cj, rev, n, outOps);
+  free(rev, (n + 1) * 8);
+  free(moves, (la + lb + 1) * 8);
+  DpTableFree(h);
+  DpTableFree(p);
+  return n;
+}
+
+// Laengste aufsteigende Teilfolge (streng) von n int64 bei a. Schreibt die
+// Werte in Reihenfolge nach out (cap Eintraege). Rueckgabe: Laenge, -1 bei
+// ungueltiger Eingabe oder cap < Laenge.
+pub fn DpLongestIncreasing(a: int64, n: int64, out: int64, cap: int64): int64 {
+  if (n < 0) { return -1; }
+  if (n == 0) { return 0; }
+  var len: int64 = alloc(n * 8);
+  var prev: int64 = alloc(n * 8);
+  if (len == 0 || prev == 0) { _dpFail("alloc fuer LIS fehlgeschlagen"c); }
+  var bestEnd: int64 = 0;
+  var i: int64 := 0;
+  while (i < n) {
+    poke64(len + i * 8, 1);
+    poke64(prev + i * 8, 0 - 1);
+    var j: int64 := 0;
+    while (j < i) {
+      if (peek64(a + j * 8) < peek64(a + i * 8) && peek64(len + j * 8) + 1 > peek64(len + i * 8)) {
+        poke64(len + i * 8, peek64(len + j * 8) + 1);
+        poke64(prev + i * 8, j);
+      }
+      j := j + 1;
+    }
+    if (peek64(len + i * 8) > peek64(len + bestEnd * 8)) { bestEnd := i; }
+    i := i + 1;
+  }
+  var total: int64 = peek64(len + bestEnd * 8);
+  if (total > cap) {
+    free(len, n * 8);
+    free(prev, n * 8);
+    return -1;
+  }
+  var cur: int64 = bestEnd;
+  var k: int64 = total - 1;
+  while (cur >= 0) {
+    poke64(out + k * 8, peek64(a + cur * 8));
+    k := k - 1;
+    cur := peek64(prev + cur * 8);
+  }
+  free(len, n * 8);
+  free(prev, n * 8);
+  return total;
+}
+
+// ── Teil D: Hidden-Markov-Modelle im Logarithmusraum ─────────────────────────
+//
+// Modell: nS Zustaende, nSym Beobachtungssymbole (0..nSym-1). Eingabe:
+//   obs      nObs int64-Symbole
+//   logInit  nS f64, log P(Zustand am Anfang)
+//   logTrans nS*nS f64, Zeile i, Spalte j: log P(i -> j)
+//   logEmit  nS*nSym f64, Zeile j, Spalte k: log P(j emittiert k)
+// Unmoegliche Ereignisse sind -1e300 (kein -inf: -inf minus Maximum liefert
+// NaN, und die Log-Summe-Exp-Rechnung braucht endliche Werte). Schwellen:
+// Werte <= -1e299 gelten als unmoeglich.
+
+fn _hmmBad(x: f64): bool { return x < -1.0e299; }
+
+fn _hmmChecked(obs: int64, nObs: int64, nS: int64, nSym: int64): bool {
+  if (nObs < 1 || nS < 1 || nSym < 1) { return false; }
+  var t: int64 := 0;
+  while (t < nObs) {
+    var o: int64 = peek64(obs + t * 8);
+    if (o < 0 || o >= nSym) { return false; }
+    t := t + 1;
+  }
+  return true;
+}
+
+// Log-Summe-Exp ueber k Werte am Puffer tmp (Maximumsabzug). Alle -1e300 -> -1e300.
+fn _hmmLse(tmp: int64, k: int64): f64 {
+  var m: f64 = peekf64(tmp);
+  var i: int64 := 1;
+  while (i < k) {
+    var v: f64 = peekf64(tmp + i * 8);
+    if (v > m) { m := v; }
+    i := i + 1;
+  }
+  if (_hmmBad(m)) { return m; }
+  var s: f64 = 0.0;
+  i := 0;
+  while (i < k) {
+    var v2: f64 = peekf64(tmp + i * 8);
+    s := s + MxExp(v2 - m);
+    i := i + 1;
+  }
+  return m + MxLog(s);
+}
+
+// Viterbi: wahrscheinlichster Zustandspfad. outPath (nObs int64), outLogP
+// (f64-Zelle). Rueckgabe false bei ungueltiger Eingabe oder wenn kein Pfad
+// moeglich ist (dann ist outLogP nicht gesetzt).
+pub fn DpViterbi(obs: int64, nObs: int64, nS: int64, nSym: int64,
+                 logInit: int64, logTrans: int64, logEmit: int64,
+                 outPath: int64, outLogP: int64): bool {
+  if (!_hmmChecked(obs, nObs, nS, nSym)) { return false; }
+  var delta: int64 = alloc(nObs * nS * 8);
+  var psi: int64 = alloc(nObs * nS * 8);
+  if (delta == 0 || psi == 0) { _dpFail("alloc fuer Viterbi fehlgeschlagen"c); }
+  var j: int64 := 0;
+  while (j < nS) {
+    var e0: f64 = peekf64(logEmit + (j * nSym + peek64(obs)) * 8);
+    pokef64(delta + j * 8, peekf64(logInit + j * 8) + e0);
+    poke64(psi + j * 8, 0 - 1);
+    j := j + 1;
+  }
+  var t: int64 := 1;
+  while (t < nObs) {
+    var ot: int64 = peek64(obs + t * 8);
+    j := 0;
+    while (j < nS) {
+      var best: f64 = 0.0 - 1.0e300;
+      var arg: int64 = 0;
+      var i: int64 := 0;
+      while (i < nS) {
+        var cand: f64 = peekf64(delta + ((t - 1) * nS + i) * 8) + peekf64(logTrans + (i * nS + j) * 8);
+        if (i == 0 || cand > best) { best := cand; arg := i; }
+        i := i + 1;
+      }
+      var e: f64 = peekf64(logEmit + (j * nSym + ot) * 8);
+      pokef64(delta + (t * nS + j) * 8, best + e);
+      poke64(psi + (t * nS + j) * 8, arg);
+      j := j + 1;
+    }
+    t := t + 1;
+  }
+  var last: int64 = 0;
+  var bestEnd: f64 = peekf64(delta + ((nObs - 1) * nS) * 8);
+  j := 1;
+  while (j < nS) {
+    var v: f64 = peekf64(delta + ((nObs - 1) * nS + j) * 8);
+    if (v > bestEnd) { bestEnd := v; last := j; }
+    j := j + 1;
+  }
+  poke64(outPath + (nObs - 1) * 8, last);
+  t := nObs - 1;
+  while (t >= 1) {
+    var prevState: int64 = peek64(psi + (t * nS + peek64(outPath + t * 8)) * 8);
+    poke64(outPath + (t - 1) * 8, prevState);
+    t := t - 1;
+  }
+  free(delta, nObs * nS * 8);
+  free(psi, nObs * nS * 8);
+  if (_hmmBad(bestEnd)) { return false; }
+  pokef64(outLogP, bestEnd);
+  return true;
+}
+
+// Vorwaertswerte alpha (log) nach outAlpha (nObs*nS f64); outLogLik erhaelt
+// log P(obs). false bei ungueltiger Eingabe oder unmoeglicher Folge.
+pub fn DpForward(obs: int64, nObs: int64, nS: int64, nSym: int64,
+                 logInit: int64, logTrans: int64, logEmit: int64,
+                 outAlpha: int64, outLogLik: int64): bool {
+  if (!_hmmChecked(obs, nObs, nS, nSym)) { return false; }
+  var tmp: int64 = alloc(nS * 8);
+  if (tmp == 0) { _dpFail("alloc fuer Vorwaertsrechnung fehlgeschlagen"c); }
+  var j: int64 := 0;
+  while (j < nS) {
+    pokef64(outAlpha + j * 8, peekf64(logInit + j * 8) + peekf64(logEmit + (j * nSym + peek64(obs)) * 8));
+    j := j + 1;
+  }
+  var t: int64 := 1;
+  while (t < nObs) {
+    var ot: int64 = peek64(obs + t * 8);
+    j := 0;
+    while (j < nS) {
+      var i: int64 := 0;
+      while (i < nS) {
+        pokef64(tmp + i * 8, peekf64(outAlpha + ((t - 1) * nS + i) * 8) + peekf64(logTrans + (i * nS + j) * 8));
+        i := i + 1;
+      }
+      pokef64(outAlpha + (t * nS + j) * 8, _hmmLse(tmp, nS) + peekf64(logEmit + (j * nSym + ot) * 8));
+      j := j + 1;
+    }
+    t := t + 1;
+  }
+  j := 0;
+  while (j < nS) {
+    pokef64(tmp + j * 8, peekf64(outAlpha + ((nObs - 1) * nS + j) * 8));
+    j := j + 1;
+  }
+  var ll: f64 = _hmmLse(tmp, nS);
+  free(tmp, nS * 8);
+  if (_hmmBad(ll)) { return false; }
+  pokef64(outLogLik, ll);
+  return true;
+}
+
+// Rueckwaertswerte beta (log) nach outBeta (nObs*nS f64).
+pub fn DpBackward(obs: int64, nObs: int64, nS: int64, nSym: int64,
+                  logInit: int64, logTrans: int64, logEmit: int64,
+                  outBeta: int64): bool {
+  if (!_hmmChecked(obs, nObs, nS, nSym)) { return false; }
+  var tmp: int64 = alloc(nS * 8);
+  if (tmp == 0) { _dpFail("alloc fuer Rueckwaertsrechnung fehlgeschlagen"c); }
+  var i: int64 := 0;
+  while (i < nS) { pokef64(outBeta + ((nObs - 1) * nS + i) * 8, 0.0); i := i + 1; }
+  var t: int64 := nObs - 2;
+  while (t >= 0) {
+    var ot: int64 = peek64(obs + (t + 1) * 8);
+    i := 0;
+    while (i < nS) {
+      var j: int64 := 0;
+      while (j < nS) {
+        var v: f64 = peekf64(logTrans + (i * nS + j) * 8) + peekf64(logEmit + (j * nSym + ot) * 8)
+                     + peekf64(outBeta + ((t + 1) * nS + j) * 8);
+        pokef64(tmp + j * 8, v);
+        j := j + 1;
+      }
+      pokef64(outBeta + (t * nS + i) * 8, _hmmLse(tmp, nS));
+      i := i + 1;
+    }
+    t := t - 1;
+  }
+  free(tmp, nS * 8);
+  return true;
+}
+
+// Zustandswahrscheinlichkeiten gamma (nObs*nS f64, Zeilen summieren sich zu 1).
+pub fn DpForwardBackward(obs: int64, nObs: int64, nS: int64, nSym: int64,
+                         logInit: int64, logTrans: int64, logEmit: int64,
+                         outGamma: int64, outLogLik: int64): bool {
+  if (!_hmmChecked(obs, nObs, nS, nSym)) { return false; }
+  var al: int64 = alloc(nObs * nS * 8);
+  var be: int64 = alloc(nObs * nS * 8);
+  if (al == 0 || be == 0) { _dpFail("alloc fuer Forward-Backward fehlgeschlagen"c); }
+  var ok: bool = DpForward(obs, nObs, nS, nSym, logInit, logTrans, logEmit, al, outLogLik);
+  if (ok) { DpBackward(obs, nObs, nS, nSym, logInit, logTrans, logEmit, be); }
+  var ll: f64 = peekf64(outLogLik);
+  var t: int64 := 0;
+  while (ok && t < nObs) {
+    var j: int64 := 0;
+    while (j < nS) {
+      pokef64(outGamma + (t * nS + j) * 8, MxExp(peekf64(al + (t * nS + j) * 8) + peekf64(be + (t * nS + j) * 8) - ll));
+      j := j + 1;
+    }
+    t := t + 1;
+  }
+  free(al, nObs * nS * 8);
+  free(be, nObs * nS * 8);
+  return ok;
+}
+
+// Log eines Wahrscheinlichkeitswerts mit Unmoeglich-Marke.
+fn _hmmLog(p: f64): f64 {
+  if (p <= 0.0) { return 0.0 - 1.0e300; }
+  return MxLog(p);
+}
+
+// Baum-Welch (EM) fuer die Parameter. Aktualisiert logInit, logTrans, logEmit
+// in place. Konvergiert, wenn sich die Log-Likelihood um weniger als tol
+// aendert: dann true, outLogLik erhaelt den Endwert. Nach maxIter Schritten
+// ohne Konvergenz: false, outLogLik bleibt unberuehrt; die Parameter stehen
+// dann auf dem letzten Stand und duerfen nicht verwendet werden.
+pub fn DpBaumWelch(obs: int64, nObs: int64, nS: int64, nSym: int64,
+                   logInit: int64, logTrans: int64, logEmit: int64,
+                   maxIter: int64, tol: f64, outLogLik: int64): bool {
+  if (!_hmmChecked(obs, nObs, nS, nSym)) { return false; }
+  if (maxIter < 1 || tol <= 0.0) { return false; }
+  var al: int64 = alloc(nObs * nS * 8);
+  var be: int64 = alloc(nObs * nS * 8);
+  var nInit: int64 = alloc(nS * 8);
+  var nTrN: int64 = alloc(nS * nS * 8);
+  var nTrD: int64 = alloc(nS * 8);
+  var nEmN: int64 = alloc(nS * nSym * 8);
+  var nEmD: int64 = alloc(nS * 8);
+  if (al == 0 || be == 0 || nInit == 0 || nTrN == 0 || nTrD == 0 || nEmN == 0 || nEmD == 0) {
+    _dpFail("alloc fuer Baum-Welch fehlgeschlagen"c);
+  }
+  var lp: int64 = alloc(8);
+  if (lp == 0) { _dpFail("alloc fuer Baum-Welch fehlgeschlagen"c); }
+  var prev: f64 = 0.0 - 1.0e300;
+  var it: int64 := 0;
+  var converged: bool = false;
+  var ll: f64 = 0.0;
+  while (it < maxIter && !converged) {
+    if (!DpForward(obs, nObs, nS, nSym, logInit, logTrans, logEmit, al, lp)) { break; }
+    ll := peekf64(lp);
+    if (AbsF64(ll - prev) < tol) { converged := true; break; }
+    prev := ll;
+    DpBackward(obs, nObs, nS, nSym, logInit, logTrans, logEmit, be);
+    // Erwartete Zahlen: gamma (Zustand) und xi (Uebergang)
+    var i: int64 := 0;
+    while (i < nS) {
+      pokef64(nInit + i * 8, 0.0);
+      pokef64(nTrD + i * 8, 0.0);
+      pokef64(nEmD + i * 8, 0.0);
+      var k: int64 := 0;
+      while (k < nSym) { pokef64(nEmN + (i * nSym + k) * 8, 0.0); k := k + 1; }
+      var j0: int64 := 0;
+      while (j0 < nS) { pokef64(nTrN + (i * nS + j0) * 8, 0.0); j0 := j0 + 1; }
+      i := i + 1;
+    }
+    var t: int64 := 0;
+    while (t < nObs) {
+      var ot: int64 = peek64(obs + t * 8);
+      var s: int64 := 0;
+      while (s < nS) {
+        var g: f64 = MxExp(peekf64(al + (t * nS + s) * 8) + peekf64(be + (t * nS + s) * 8) - ll);
+        if (t == 0) { pokef64(nInit + s * 8, g); }
+        pokef64(nEmN + (s * nSym + ot) * 8, peekf64(nEmN + (s * nSym + ot) * 8) + g);
+        pokef64(nEmD + s * 8, peekf64(nEmD + s * 8) + g);
+        if (t < nObs - 1) { pokef64(nTrD + s * 8, peekf64(nTrD + s * 8) + g); }
+        s := s + 1;
+      }
+      if (t < nObs - 1) {
+        var ot1: int64 = peek64(obs + (t + 1) * 8);
+        var a2: int64 = 0;
+        while (a2 < nS) {
+          var b2: int64 = 0;
+          while (b2 < nS) {
+            var xi: f64 = MxExp(peekf64(al + (t * nS + a2) * 8) + peekf64(logTrans + (a2 * nS + b2) * 8)
+                                + peekf64(logEmit + (b2 * nSym + ot1) * 8) + peekf64(be + ((t + 1) * nS + b2) * 8) - ll);
+            pokef64(nTrN + (a2 * nS + b2) * 8, peekf64(nTrN + (a2 * nS + b2) * 8) + xi);
+            b2 := b2 + 1;
+          }
+          a2 := a2 + 1;
+        }
+      }
+      t := t + 1;
+    }
+    // Neue Parameter; Summen normieren, Nullen als unmoeglich markieren
+    var sI: f64 = 0.0;
+    i := 0;
+    while (i < nS) { sI := sI + peekf64(nInit + i * 8); i := i + 1; }
+    i := 0;
+    while (i < nS) {
+      pokef64(logInit + i * 8, _hmmLog(peekf64(nInit + i * 8) / sI));
+      var j1: int64 := 0;
+      while (j1 < nS) {
+        if (peekf64(nTrD + i * 8) > 0.0) {
+          pokef64(logTrans + (i * nS + j1) * 8, _hmmLog(peekf64(nTrN + (i * nS + j1) * 8) / peekf64(nTrD + i * 8)));
+        }
+        j1 := j1 + 1;
+      }
+      var k2: int64 := 0;
+      while (k2 < nSym) {
+        pokef64(logEmit + (i * nSym + k2) * 8, _hmmLog(peekf64(nEmN + (i * nSym + k2) * 8) / peekf64(nEmD + i * 8)));
+        k2 := k2 + 1;
+      }
+      i := i + 1;
+    }
+    it := it + 1;
+  }
+  if (converged) { pokef64(outLogLik, ll); }
+  free(al, nObs * nS * 8);
+  free(be, nObs * nS * 8);
+  free(lp, 8);
+  free(nInit, nS * 8);
+  free(nTrN, nS * nS * 8);
+  free(nTrD, nS * 8);
+  free(nEmN, nS * nSym * 8);
+  free(nEmD, nS * 8);
+  return converged;
+}

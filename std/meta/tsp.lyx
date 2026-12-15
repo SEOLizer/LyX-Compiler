@@ -1,0 +1,397 @@
+// std/meta/tsp.lyx
+// Rundreiseproblem (TSP) als ausgearbeiteter Fall der Metaheuristiken (#2850).
+// Tour: int64-Feld aus n Staedten (Permutation), geschlossen gedacht.
+// Entfernungen: n*n f64-Matrix, zeilenweise; unsymmetrisch erlaubt.
+// Handle [n, d] mit eigener Kopie der Matrix.
+//
+// Teil des Issues: Entfernungen, Laenge, Pruefung, Naechster-Nachbar, 2-opt,
+// MST-Schranke, Exaktloesung fuer kleine Instanzen, Problemfunktionen fuer
+// std.meta.anneal und std.meta.local. Nicht hier: Or-opt, 3-opt, Lin-Kernighan,
+// Christofides (Folgearbeit, siehe Bericht).
+
+unit std.meta.tsp;
+
+import std.alloc;
+import std.math;
+import std.prob;
+import std.meta.problem;
+
+fn _tspFail(msg: pchar): void {
+  PrintStr("std.meta.tsp: "c);
+  PrintStr(msg);
+  PrintStr("\n"c);
+  exit(1);
+}
+
+// Handle aus einer n*n-Matrix (wird kopiert). 0 bei n < 2.
+pub fn TspFromMatrix(d: int64, n: int64): int64 {
+  if (n < 2) { return 0; }
+  var h: int64 = alloc(16);
+  var m: int64 = alloc(n * n * 8);
+  if (h == 0 || m == 0) { _tspFail("alloc fuer TSP-Matrix fehlgeschlagen"c); }
+  var k: int64 := 0;
+  while (k < n * n) {
+    pokef64(m + k * 8, peekf64(d + k * 8));
+    k := k + 1;
+  }
+  poke64(h, n);
+  poke64(h + 8, m);
+  return h;
+}
+
+// Handle aus Koordinaten xy (2n f64: x_i bei 2i, y_i bei 2i+1), euklidische Entfernungen.
+pub fn TspFromCoords(xy: int64, n: int64): int64 {
+  if (n < 2) { return 0; }
+  var m: int64 = alloc(n * n * 8);
+  if (m == 0) { _tspFail("alloc fuer TSP-Matrix fehlgeschlagen"c); }
+  var i: int64 := 0;
+  while (i < n) {
+    var j: int64 := 0;
+    while (j < n) {
+      var dx: f64 = peekf64(xy + (2 * i) * 8) - peekf64(xy + (2 * j) * 8);
+      var dy: f64 = peekf64(xy + (2 * i + 1) * 8) - peekf64(xy + (2 * j + 1) * 8);
+      pokef64(m + (i * n + j) * 8, SqrtF64(dx * dx + dy * dy));
+      j := j + 1;
+    }
+    i := i + 1;
+  }
+  var h: int64 = alloc(16);
+  if (h == 0) { _tspFail("alloc fuer TSP-Handle fehlgeschlagen"c); }
+  poke64(h, n);
+  poke64(h + 8, m);
+  return h;
+}
+
+pub fn TspFree(h: int64): void {
+  var n: int64 = peek64(h);
+  free(peek64(h + 8), n * n * 8);
+  free(h, 16);
+}
+
+pub fn TspN(h: int64): int64 { return peek64(h); }
+
+fn _tspD(h: int64, i: int64, j: int64): f64 {
+  return peekf64(peek64(h + 8) + (i * peek64(h) + j) * 8);
+}
+
+// Laenge der geschlossenen Tour (Kante vom letzten zum ersten Stadt eingeschlossen).
+pub fn TspTourLength(h: int64, tour: int64): f64 {
+  var n: int64 = peek64(h);
+  var s: f64 = 0.0;
+  var i: int64 := 0;
+  while (i < n) {
+    s := s + _tspD(h, peek64(tour + i * 8), peek64(tour + ((i + 1) % n) * 8));
+    i := i + 1;
+  }
+  return s;
+}
+
+// Ist tour eine Permutation von 0..n-1? Jede Stadt genau einmal.
+pub fn TspTourCheck(h: int64, tour: int64): bool {
+  var n: int64 = peek64(h);
+  var seen: int64 = alloc(n * 8);
+  if (seen == 0) { _tspFail("alloc fuer Tourpruefung fehlgeschlagen"c); }
+  var i: int64 := 0;
+  while (i < n) { poke64(seen + i * 8, 0); i := i + 1; }
+  var ok: bool = true;
+  i := 0;
+  while (i < n) {
+    var c: int64 = peek64(tour + i * 8);
+    if (c < 0 || c >= n) { ok := false; }
+    else {
+      if (peek64(seen + c * 8) == 1) { ok := false; }
+      poke64(seen + c * 8, 1);
+    }
+    i := i + 1;
+  }
+  free(seen, n * 8);
+  return ok;
+}
+
+// Naechster-Nachbar-Tour ab start, nach out (n int64).
+pub fn TspNearestNeighbor(h: int64, start: int64, out: int64): void {
+  var n: int64 = peek64(h);
+  var used: int64 = alloc(n * 8);
+  if (used == 0) { _tspFail("alloc fuer Naechster-Nachbar fehlgeschlagen"c); }
+  var i: int64 := 0;
+  while (i < n) { poke64(used + i * 8, 0); i := i + 1; }
+  poke64(out, start);
+  poke64(used + start * 8, 1);
+  var cur: int64 = start;
+  var k: int64 := 1;
+  while (k < n) {
+    var bestJ: int64 = 0 - 1;
+    var bestD: f64 = 0.0;
+    var j: int64 := 0;
+    while (j < n) {
+      if (peek64(used + j * 8) == 0) {
+        var dj: f64 = _tspD(h, cur, j);
+        if (bestJ < 0 || dj < bestD) { bestJ := j; bestD := dj; }
+      }
+      j := j + 1;
+    }
+    poke64(out + k * 8, bestJ);
+    poke64(used + bestJ * 8, 1);
+    cur := bestJ;
+    k := k + 1;
+  }
+  free(used, n * 8);
+}
+
+// 2-opt bis zum lokalen Optimum, in place. Ein Zug kehrt tour[i+1..j] um und
+// wird nur angenommen, wenn er die Laenge um mehr als 1e-12 senkt.
+// Rueckgabe: Zahl der angenommenen Zuege.
+pub fn TspTwoOpt(h: int64, tour: int64): int64 {
+  var n: int64 = peek64(h);
+  var moves: int64 := 0;
+  var improved: bool = true;
+  while (improved) {
+    improved := false;
+    var i: int64 := 0;
+    while (i < n - 1) {
+      var j: int64 := i + 2;
+      while (j < n) {
+        var a: int64 = peek64(tour + i * 8);
+        var b: int64 = peek64(tour + (i + 1) * 8);
+        var c: int64 = peek64(tour + j * 8);
+        var d: int64 = peek64(tour + ((j + 1) % n) * 8);
+        var delta: f64 = _tspD(h, a, c) + _tspD(h, b, d) - _tspD(h, a, b) - _tspD(h, c, d);
+        if (delta < 0.0 - 0.000000000001) {
+          var l: int64 = i + 1;
+          var r: int64 = j;
+          while (l < r) {
+            var tmp: int64 = peek64(tour + l * 8);
+            poke64(tour + l * 8, peek64(tour + r * 8));
+            poke64(tour + r * 8, tmp);
+            l := l + 1;
+            r := r - 1;
+          }
+          moves := moves + 1;
+          improved := true;
+        }
+        j := j + 1;
+      }
+      i := i + 1;
+    }
+  }
+  return moves;
+}
+
+// Untere Schranke: Gewicht eines minimalen Spannbaums (Prim, Matrix symmetrisiert
+// als min(d[i][j], d[j][i])). Ohne Schranke ist "gute Tour" eine Behauptung.
+pub fn TspLowerBoundMst(h: int64): f64 {
+  var n: int64 = peek64(h);
+  var inT: int64 = alloc(n * 8);
+  var key: int64 = alloc(n * 8);
+  if (inT == 0 || key == 0) { _tspFail("alloc fuer MST fehlgeschlagen"c); }
+  var i: int64 := 0;
+  while (i < n) { poke64(inT + i * 8, 0); pokef64(key + i * 8, 1.0e300); i := i + 1; }
+  pokef64(key, 0.0);
+  var total: f64 = 0.0;
+  var step: int64 := 0;
+  while (step < n) {
+    var u: int64 = 0 - 1;
+    var v: int64 := 0;
+    while (v < n) {
+      if (peek64(inT + v * 8) == 0 && (u < 0 || peekf64(key + v * 8) < peekf64(key + u * 8))) { u := v; }
+      v := v + 1;
+    }
+    poke64(inT + u * 8, 1);
+    total := total + peekf64(key + u * 8);
+    var w: int64 := 0;
+    while (w < n) {
+      if (peek64(inT + w * 8) == 0) {
+        var ew: f64 = _tspD(h, u, w);
+        if (_tspD(h, w, u) < ew) { ew := _tspD(h, w, u); }
+        if (ew < peekf64(key + w * 8)) { pokef64(key + w * 8, ew); }
+      }
+      w := w + 1;
+    }
+    step := step + 1;
+  }
+  free(inT, n * 8);
+  free(key, n * 8);
+  return total;
+}
+
+// Exaktloesung durch Aufzaehlung aller Touren mit Stadt 0 am Anfang. Nur n <= 10.
+// out (n int64) erhaelt die beste Tour; Rueckgabe ihre Laenge.
+fn _tspPerm(h: int64, perm: int64, k: int64, n: int64, best: int64, bestTour: int64, bestLen: int64): void {
+  if (k == n) {
+    var len: f64 = TspTourLength(h, perm);
+    if (len < peekf64(bestLen)) {
+      pokef64(bestLen, len);
+      var q: int64 := 0;
+      while (q < n) { poke64(bestTour + q * 8, peek64(perm + q * 8)); q := q + 1; }
+    }
+    return;
+  }
+  var i: int64 := k;
+  while (i < n) {
+    var tmp: int64 = peek64(perm + k * 8);
+    poke64(perm + k * 8, peek64(perm + i * 8));
+    poke64(perm + i * 8, tmp);
+    _tspPerm(h, perm, k + 1, n, best, bestTour, bestLen);
+    tmp := peek64(perm + k * 8);
+    poke64(perm + k * 8, peek64(perm + i * 8));
+    poke64(perm + i * 8, tmp);
+    i := i + 1;
+  }
+}
+
+pub fn TspExact(h: int64, out: int64): f64 {
+  var n: int64 = peek64(h);
+  if (n > 10) { _tspFail("TspExact: n > 10 wuerde die Aufzaehlung sprengen"c); }
+  var perm: int64 = alloc(n * 8);
+  var lenCell: int64 = alloc(8);
+  if (perm == 0 || lenCell == 0) { _tspFail("alloc fuer Exaktloesung fehlgeschlagen"c); }
+  var i: int64 := 0;
+  while (i < n) { poke64(perm + i * 8, i); i := i + 1; }
+  pokef64(lenCell, 1.0e300);
+  _tspPerm(h, perm, 1, n, 0, out, lenCell);
+  var r: f64 = peekf64(lenCell);
+  free(perm, n * 8);
+  free(lenCell, 8);
+  return r;
+}
+
+// Problemfunktionen fuer std.meta.anneal / std.meta.local: der Zustand ist die
+// Tour selbst (n int64), ctx das Handle.
+pub fn TspObjective(state: int64, ctx: int64): f64 {
+  return TspTourLength(ctx, state);
+}
+
+// Nachbar: Kopie von src, danach Umkehrung von tour[i..j] fuer zufaellige i < j.
+// Das ist ein 2-opt-Zug ohne Pruefung, daher bleibt das Ergebnis eine Permutation.
+pub fn TspNeighbor(src: int64, dst: int64, ctx: int64): void {
+  var n: int64 = peek64(ctx);
+  var q: int64 := 0;
+  while (q < n) { poke64(dst + q * 8, peek64(src + q * 8)); q := q + 1; }
+  var i: int64 = ProbRandInt(0, n - 1);
+  var j: int64 = ProbRandInt(0, n - 1);
+  if (i > j) { var t: int64 = i; i := j; j := t; }
+  while (i < j) {
+    var tmp: int64 = peek64(dst + i * 8);
+    poke64(dst + i * 8, peek64(dst + j * 8));
+    poke64(dst + j * 8, tmp);
+    i := i + 1;
+    j := j - 1;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Problemadapter (std.meta.problem): Zustand = Permutation (n int64),
+// Kontext = Tour-Handle. Der Nachbar ist ein 2-opt-Zug, Zufallszustand eine
+// Fisher-Yates-Permutation, Kopie ein n-Wort-Kopierer.
+// ---------------------------------------------------------------------------
+
+// Problemhandle fuer das Tour-Handle h. Abweichung vom Issue
+// (TspAsProblem(t, out)): liefert das Handle statt es zu fuellen.
+pub fn TspAsProblem(h: int64): int64 {
+  var p: int64 = MetaProblemNew(TspN(h) * 8);
+  MetaProblemSetObjective(p, TspObjective);
+  MetaProblemSetNeighbor(p, TspNeighborP);
+  MetaProblemSetRandom(p, TspRandomP);
+  MetaProblemSetCopy(p, TspCopyP);
+  MetaProblemSetContext(p, h);
+  return p;
+}
+
+pub fn TspCopyP(src: int64, dst: int64, ctx: int64): void {
+  var n: int64 = TspN(ctx);
+  var q: int64 := 0;
+  while (q < n) { poke64(dst + q * 8, peek64(src + q * 8)); q := q + 1; }
+}
+
+// Zug: Umkehrung von tour[i..j] fuer zufaellige i < j. false bei n < 2.
+pub fn TspNeighborP(src: int64, dst: int64, ctx: int64): bool {
+  var n: int64 = TspN(ctx);
+  if (n < 2) { return false; }
+  TspCopyP(src, dst, ctx);
+  var i: int64 = ProbRandInt(0, n - 1);
+  var j: int64 = ProbRandInt(0, n - 1);
+  if (i == j) { j := (i + 1) % n; }
+  if (i > j) { var t: int64 = i; i := j; j := t; }
+  while (i < j) {
+    var tmp: int64 = peek64(dst + i * 8);
+    poke64(dst + i * 8, peek64(dst + j * 8));
+    poke64(dst + j * 8, tmp);
+    i := i + 1;
+    j := j - 1;
+  }
+  return true;
+}
+
+// Zufaellige Permutation (Fisher-Yates). Immer true.
+pub fn TspRandomP(state: int64, ctx: int64): bool {
+  var n: int64 = TspN(ctx);
+  var q: int64 := 0;
+  while (q < n) { poke64(state + q * 8, q); q := q + 1; }
+  var i: int64 := n - 1;
+  while (i > 0) {
+    var j: int64 = ProbRandInt(0, i);
+    var tmp: int64 = peek64(state + i * 8);
+    poke64(state + i * 8, peek64(state + j * 8));
+    poke64(state + j * 8, tmp);
+    i := i - 1;
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Vollstaendige 2-opt-Nachbarschaft fuer die Tabu-Suche (std.meta.tabu).
+// Zuege sind die n(n-1)/2 Umkehrungen tour[i..j], i < j. idx zaehlt sie auf;
+// der Zugschluessel ist idx selbst: er beschreibt den Zug, nicht den Zustand.
+// ---------------------------------------------------------------------------
+
+pub fn TspMoveCount(ctx: int64): int64 {
+  var n: int64 = TspN(ctx);
+  return n * (n - 1) / 2;
+}
+
+// Zug idx auf src anwenden, Ergebnis in dst. false bei ungueltigem idx.
+pub fn TspMoveApply(src: int64, idx: int64, dst: int64, ctx: int64): bool {
+  var n: int64 = TspN(ctx);
+  if (idx < 0 || idx >= n * (n - 1) / 2) { return false; }
+  var i: int64 := 0;
+  var rest: int64 := idx;
+  while (rest >= n - 1 - i) { rest := rest - (n - 1 - i); i := i + 1; }
+  var j: int64 = i + 1 + rest;
+  TspCopyP(src, dst, ctx);
+  var a: int64 := i;
+  var b: int64 := j;
+  while (a < b) {
+    var tmp: int64 = peek64(dst + a * 8);
+    poke64(dst + a * 8, peek64(dst + b * 8));
+    poke64(dst + b * 8, tmp);
+    a := a + 1;
+    b := b - 1;
+  }
+  return true;
+}
+
+pub fn TspMoveKey(src: int64, idx: int64, ctx: int64): int64 {
+  return idx;
+}
+
+// Doppelbruecke (Double Bridge) fuer die iterierte lokale Suche: Die Tour
+// wird an drei Schnitten a < b < c in S1 S3 S2 S4 zerlegt. Der 2-Opt-Abstieg
+// kann diese Stoerung nicht mit einem Zug rueckgaengig machen; ein Zufallszug
+// aus TspNeighborP dagegen schon. Ab n = 8 (sonst false: keine Stoerung).
+pub fn TspDoubleBridgeP(src: int64, dst: int64, ctx: int64): bool {
+  var n: int64 = TspN(ctx);
+  if (n < 8) { return false; }
+  var a: int64 = ProbRandInt(1, n - 3);
+  var b: int64 = ProbRandInt(a + 1, n - 2);
+  var c: int64 = ProbRandInt(b + 1, n - 1);
+  var pos: int64 := 0;
+  var i: int64 := 0;
+  while (i < a) { poke64(dst + pos * 8, peek64(src + i * 8)); pos := pos + 1; i := i + 1; }
+  i := b;
+  while (i < c) { poke64(dst + pos * 8, peek64(src + i * 8)); pos := pos + 1; i := i + 1; }
+  i := a;
+  while (i < b) { poke64(dst + pos * 8, peek64(src + i * 8)); pos := pos + 1; i := i + 1; }
+  i := c;
+  while (i < n) { poke64(dst + pos * 8, peek64(src + i * 8)); pos := pos + 1; i := i + 1; }
+  return true;
+}
