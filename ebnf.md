@@ -1197,8 +1197,11 @@ TryStmt             = "try"
      die IR-Ziele (arm64, riscv, wasm32, arm-cm4, lyxos, esp32) im gemeinsamen
      IR-Weg (#3159). Dort gilt: return, break und continue aus einem try mit
      finally werden laut abgewiesen (#3159). Der Typfilter (#2835) laeuft auf
-     allen Zielen gleich. Struct-Typen in catch-Klauseln und im Wurf werden
-     laut abgewiesen; ihre Nutzlast folgt (#2835 Stufe B). *)
+     allen Zielen gleich. Ein Struct-Wurf (Bezeichner mit Struct-Typ) kopiert
+     seine Nutzlast in den dauerhaften Bereich; die Fangvariable bekommt den
+     Struct-Typ und liest ihre Felder (#2835 Stufe B). Freistehende Ziele
+     (arm-cm4, esp32) haben keinen Allokator und weisen das laut ab. Ein Wurf
+     ohne bestimmbaren Typ (z. B. Aufruf) wird mit Typfilter laut abgewiesen. *)
 
 ThrowStmt           = "throw" Expr ";" ;
 
