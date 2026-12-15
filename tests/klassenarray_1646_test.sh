@@ -39,7 +39,7 @@ lauf() {
 # ===========================================================================
 # Der Repro aus dem Bericht.
 lauf "#1646: [N]Klasse behaelt die Identitaet" \
-'1
+'true
 42' 'import std.io;
 pub type TThing = class {
   Value: int64;

@@ -6,6 +6,7 @@
 # Subnormale, groesste Zahl, Ueberlauf), 220 Zufallsliterale und 20 Literale
 # genau zwischen zwei Nachbarn. Gemessen wird der x86-Weg und, wenn qemu da
 # ist, der IR-Weg (riscv) -- beide rufen LyxF64Bits.
+. "$(dirname "$0")/lib/qemu.sh"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"
@@ -585,9 +586,9 @@ if (cd "$ROOT" && "$LYXC" --std-path="$ROOT" "$TMP/c.lyx" -o "$TMP/c") >"$TMP/c.
   timeout 20 "$TMP/c" > "$TMP/x86"; pruefe x86 "$TMP/x86"
 else no x86 "compile: $(grep -i error "$TMP/c.log" | head -1)"; fi
 
-if command -v qemu-riscv64 >/dev/null 2>&1; then
+if [ -n "$QEMU_RISCV64" ]; then
   if (cd "$ROOT" && "$LYXC" --std-path="$ROOT" --target=riscv "$TMP/c.lyx" -o "$TMP/r") >"$TMP/r.log" 2>&1; then
-    timeout 60 qemu-riscv64 "$TMP/r" > "$TMP/rv"; pruefe riscv "$TMP/rv"
+    timeout 60 "$QEMU_RISCV64" "$TMP/r" > "$TMP/rv"; pruefe riscv "$TMP/rv"
   else no riscv "compile: $(grep -i error "$TMP/r.log" | head -1)"; fi
 else echo "SKIP riscv: kein qemu-riscv64"; fi
 
