@@ -144,6 +144,15 @@ pub type EmitRISCV64 = class {
   soHuCap:       int64;
   bumpGIdx:      int64;   // #2227: erstes der zwei Bump-Globals (Zeiger, Ende), -1 = noch keins
   slotRecCur:    int64;   // #2270: Slot-Satz der Funktion, die gerade entsteht (0 = keiner)
+  // #2883: Peephole-Zustand je Funktion (rvFuseInit). fuseRec 0 = aus.
+  fuseRec:       int64;   // 40 Byte je Befehl: Art, Eingang a, Eingang b, Direktwert, Glied-Flag
+  fuseStart:     int64;
+  fuseCnt:       int64;
+  fuseMaxS:      int64;
+  fuseWcA:       int64;
+  fuseRcA:       int64;
+  fuseDfA:       int64;
+  fuseDone:      int64;
 
   // --------------------------------------------------------------------------
   // Code emission primitives
@@ -1964,6 +1973,23 @@ pub type EmitRISCV64 = class {
         self.rv_LI(RV_A7, RV_SYS_EXIT);
         self.rv_ECALL();
       }
+    } else if id >= 840 && id <= 843 {
+      // #2886 (c): SHA-512 Zknh. SHA512SIG0/SIG1/SUM0/SUM1 rechnen auf dem vollen
+      // 64-Bit-Wort (RV64), darum kein Nullerweitern wie bei SHA-256. Ohne Zusage
+      // Abbruch rc 1. Codierung mit riscv64-linux-gnu-as gegengerechnet
+      // (sha512sig0 t0,t0 = 0x10629293; Basis 0x10601013 mit funct3 1).
+      if self.rvKann(CPUM_RV_ZKNH) != 0 {
+        self.rv_LD(RV_A1, RV_FP, self.slotOff(sBase));
+        var s5W: int64 := 0x10601013;
+        if id == 841 { s5W := 0x10701013; }
+        if id == 842 { s5W := 0x10401013; }
+        if id == 843 { s5W := 0x10501013; }
+        self.rv_e32(s5W | (RV_A0 << 7) | (RV_A1 << 15));
+      } else {
+        self.rv_LI(RV_A0, 1);
+        self.rv_LI(RV_A7, RV_SYS_EXIT);
+        self.rv_ECALL();
+      }
     } else if id >= 560 && id <= 563 {
       // #2886, Teil 1: AES-Block mit den skalaren Kryptoerweiterungen (Zkne,
       // Zknd). Vorher IRO_PANIC, also lief AES auf riscv ueber die T-Table aus
@@ -2404,6 +2430,388 @@ pub type EmitRISCV64 = class {
   // Function emitter
   // --------------------------------------------------------------------------
 
+  // --------------------------------------------------------------------------
+  // #2883: Verschmelzung von IR-Paaren zu Zb*-Befehlen (Peephole im Emitter).
+  //
+  // Der Emitter legt jedes Zwischenergebnis in einen Rahmenslot und laedt es
+  // beim Verbraucher wieder (siehe Erzeugnis: sd/ld je IR-Op). Ein Muster wird
+  // NUR verschmolzen, wenn
+  //  (1) jedes Zwischenglied genau einmal geschrieben und genau einmal gelesen
+  //      wird (der eine Leser ist der Verbraucher) -- sonst bleibt der alte Code;
+  //  (2) zwischen dem ersten Glied und dem Verbraucher nur Konstanten und
+  //      Ladebefehle stehen, die keinen Eingangsslot des Musters beschreiben
+  //      (kein Sprung, kein Label, keine Schreibung eines Eingangs).
+  // Die Ergebnisse sind bitgleich zur Ausrechnung ueber die Grundbefehle:
+  // SLL/SRL/SRA nehmen die Schiebeweite modulo 64, BSET/BCLR/BINV/BEXT ebenso.
+  // Ohne Zusage (Zba/Zbb/Zbs) ist fuse nicht aktiv und der Code byte-gleich.
+  // --------------------------------------------------------------------------
+
+  // Ein Slot hat genau einen Schreiber und genau einen Leser: Index des
+  // Schreibers, sonst -1.
+  fn rvFuseSingle(slot: int64): int64 {
+    if slot < 0 || slot > self.fuseMaxS { return 0 - 1; }
+    if peek64(self.fuseWcA + slot * 8) != 1 { return 0 - 1; }
+    if peek64(self.fuseRcA + slot * 8) != 1 { return 0 - 1; }
+    return peek64(self.fuseDfA + slot * 8);
+  }
+
+  // Ein Slot wird von einer Konstanten (CONST_INT) geschrieben, die nur hier
+  // gelesen wird: Index der Konstante, sonst -1.
+  fn rvFuseKonst(slot: int64): int64 {
+    var d: int64 := self.rvFuseSingle(slot);
+    if d < 0 { return 0 - 1; }
+    if self.getInstrOp(self.fuseStart + d) != IRO_CONST_INT { return 0 - 1; }
+    return d;
+  }
+
+  fn rvFuseOp(k: int64): int64  { return self.getInstrOp(self.fuseStart + k); }
+  fn rvFuseD(k: int64): int64   { return self.getInstrDest(self.fuseStart + k); }
+  fn rvFuseS1(k: int64): int64  { return self.getInstrSrc1(self.fuseStart + k); }
+  fn rvFuseS2(k: int64): int64  { return self.getInstrSrc2(self.fuseStart + k); }
+  fn rvFuseIm(k: int64): int64  { return self.getInstrImmInt(self.fuseStart + k); }
+
+  // Verbucht ein Muster fuer den Verbraucher c. m1..m4: Glieder (-1 = keins),
+  // die entfallen. Liefert 1, wenn verschmolzen wurde.
+  // la/lb: Eingaenge; ra/rb: Index des Befehls, der den Eingang liest (c, wenn
+  // der Verbraucher selbst). Zwischen ra und c darf der Eingang nicht neu
+  // geschrieben werden -- sonst wuerde die verschmolzene Form den neuen Wert lesen.
+  fn rvFuseRecord(c: int64, kind: int64, la: int64, ra: int64, lb: int64, rb: int64, sh: int64,
+                  m1: int64, m2: int64, m3: int64, m4: int64): int64 {
+    var lo: int64 := c;
+    var ms: int64 := 0;
+    var mi: int64 := 0;
+    while mi < 4 {
+      var m: int64 := m1;
+      if mi == 1 { m := m2; }
+      if mi == 2 { m := m3; }
+      if mi == 3 { m := m4; }
+      if m >= 0 {
+        if m >= c { return 0; }
+        if peek64(self.fuseRec + m * 40 + 32) != 0 { return 0; }   // schon Glied eines anderen
+        if peek64(self.fuseRec + m * 40) != 0 { return 0; }       // selbst Verbraucher
+        if m < lo { lo := m; }
+        ms := ms + 1;
+      }
+      mi := mi + 1;
+    }
+    // Zwischen erstem Glied und Verbraucher: nur Glieder, Konstanten, Ladebefehle.
+    var k: int64 := lo + 1;
+    while k < c {
+      var isM: int64 := 0;
+      if k == m1 || k == m2 || k == m3 || k == m4 { isM := 1; }
+      if isM == 0 {
+        var ok: int64 := self.rvFuseOp(k);
+        if ok != IRO_CONST_INT && ok != IRO_LOAD_LOCAL { return 0; }
+      }
+      if la >= 0 && k > ra && self.rvFuseD(k) == la { return 0; }
+      if lb >= 0 && k > rb && self.rvFuseD(k) == lb { return 0; }
+      k := k + 1;
+    }
+    mi := 0;
+    while mi < 4 {
+      var mm: int64 := m1;
+      if mi == 1 { mm := m2; }
+      if mi == 2 { mm := m3; }
+      if mi == 3 { mm := m4; }
+      if mm >= 0 { poke64(self.fuseRec + mm * 40 + 32, 1); }
+      mi := mi + 1;
+    }
+    var rc: int64 := self.fuseRec + c * 40;
+    poke64(rc, kind);
+    poke64(rc + 8, la);
+    poke64(rc + 16, lb);
+    poke64(rc + 24, sh);
+    return 1;
+  }
+
+  // Muster 1: x & ~(1 << i)  -> BCLR (u = NOT(SHL(1, i)), v = x).
+  fn rvFuseBclr(c: int64, u: int64, v: int64): int64 {
+    if self.rvKann(CPUM_RV_ZBS) == 0 { return 0; }
+    var n: int64 := self.rvFuseSingle(u);
+    if n < 0 { return 0; }
+    var nop: int64 := self.rvFuseOp(n);
+    if nop != IRO_NOT && nop != IRO_BITNOT { return 0; }
+    var t: int64 := self.rvFuseSingle(self.rvFuseS1(n));
+    if t < 0 || self.rvFuseOp(t) != IRO_SHL { return 0; }
+    var kd: int64 := self.rvFuseKonst(self.rvFuseS1(t));
+    if kd < 0 || self.rvFuseIm(kd) != 1 { return 0; }
+    var iSlot: int64 := self.rvFuseS2(t);
+    var id: int64 := self.rvFuseKonst(iSlot);
+    if id >= 0 && self.rvFuseIm(id) >= 0 && self.rvFuseIm(id) <= 63 {
+      return self.rvFuseRecord(c, 8, v, c, 0 - 1, 0 - 1, self.rvFuseIm(id), n, t, kd, id);
+    }
+    return self.rvFuseRecord(c, 5, v, c, iSlot, t, 0, n, t, kd, 0 - 1);
+  }
+
+  // Muster 2: (x >> i) & 1  -> BEXT (u = SHR/SAR(x, i), v = Konstante 1).
+  fn rvFuseBext(c: int64, u: int64, v: int64): int64 {
+    if self.rvKann(CPUM_RV_ZBS) == 0 { return 0; }
+    var s: int64 := self.rvFuseSingle(u);
+    if s < 0 { return 0; }
+    var sop: int64 := self.rvFuseOp(s);
+    if sop != IRO_SHR && sop != IRO_SAR { return 0; }
+    var one: int64 := self.rvFuseKonst(v);
+    if one < 0 || self.rvFuseIm(one) != 1 { return 0; }
+    var xSlot: int64 := self.rvFuseS1(s);
+    var iSlot: int64 := self.rvFuseS2(s);
+    var id: int64 := self.rvFuseKonst(iSlot);
+    if id >= 0 && self.rvFuseIm(id) >= 0 && self.rvFuseIm(id) <= 63 {
+      return self.rvFuseRecord(c, 11, xSlot, s, 0 - 1, 0 - 1, self.rvFuseIm(id), s, one, id, 0 - 1);
+    }
+    return self.rvFuseRecord(c, 10, xSlot, s, iSlot, s, 0, s, one, 0 - 1, 0 - 1);
+  }
+
+  // Muster 3: x & ~y -> ANDN, x | ~y -> ORN (u = NOT(y), v = x).
+  fn rvFuseNot(c: int64, u: int64, v: int64, kind: int64): int64 {
+    if self.rvKann(CPUM_RV_ZBB) == 0 { return 0; }
+    var n: int64 := self.rvFuseSingle(u);
+    if n < 0 { return 0; }
+    var nop: int64 := self.rvFuseOp(n);
+    if nop != IRO_NOT && nop != IRO_BITNOT { return 0; }
+    return self.rvFuseRecord(c, kind, v, c, self.rvFuseS1(n), n, 0, n, 0 - 1, 0 - 1, 0 - 1);
+  }
+
+  // Muster 4: x | (1 << i) -> BSET (kind 4/7), x ^ (1 << i) -> BINV (6/9).
+  fn rvFuseSetInv(c: int64, u: int64, v: int64, kind: int64): int64 {
+    if self.rvKann(CPUM_RV_ZBS) == 0 { return 0; }
+    var t: int64 := self.rvFuseSingle(u);
+    if t < 0 || self.rvFuseOp(t) != IRO_SHL { return 0; }
+    var kd: int64 := self.rvFuseKonst(self.rvFuseS1(t));
+    if kd < 0 || self.rvFuseIm(kd) != 1 { return 0; }
+    var iSlot: int64 := self.rvFuseS2(t);
+    var id: int64 := self.rvFuseKonst(iSlot);
+    if id >= 0 && self.rvFuseIm(id) >= 0 && self.rvFuseIm(id) <= 63 {
+      return self.rvFuseRecord(c, kind + 3, v, c, 0 - 1, 0 - 1, self.rvFuseIm(id), t, kd, id, 0 - 1);
+    }
+    return self.rvFuseRecord(c, kind, v, c, iSlot, t, 0, t, kd, 0 - 1, 0 - 1);
+  }
+
+  // Bitnummer k mit v == 1 << k, sonst -1. Gilt fuer die Konstanten, die der
+  // Faltungslauf aus `1 << k` macht (dort steht kein SHL mehr).
+  fn rvFuseBitK(v: int64): int64 {
+    var k: int64 := 0;
+    while k < 64 {
+      if v == (1 << k) { return k; }
+      k := k + 1;
+    }
+    return 0 - 1;
+  }
+
+  // Muster 6: x | C -> BSETI, x ^ C -> BINVI, x & ~C -> BCLRI, C = 1 << k konstant.
+  // kind: 7 (BSETI), 9 (BINVI), 8 (BCLRI); die Konstante ist das Glied.
+  fn rvFuseBitImm(c: int64, u: int64, v: int64, kind: int64): int64 {
+    if self.rvKann(CPUM_RV_ZBS) == 0 { return 0; }
+    var kc: int64 := self.rvFuseKonst(u);
+    if kc < 0 { return 0; }
+    var val: int64 := self.rvFuseIm(kc);
+    if kind == 8 { val := ~val; }
+    var k: int64 := self.rvFuseBitK(val);
+    if k < 0 { return 0; }
+    return self.rvFuseRecord(c, kind, v, c, 0 - 1, 0 - 1, k, kc, 0 - 1, 0 - 1, 0 - 1);
+  }
+
+  // Muster 6b: x & ~C mit C = 1 << k konstant (NOT ueber der Konstanten) -> BCLRI.
+  fn rvFuseClrImm(c: int64, u: int64, v: int64): int64 {
+    if self.rvKann(CPUM_RV_ZBS) == 0 { return 0; }
+    var n: int64 := self.rvFuseSingle(u);
+    if n < 0 { return 0; }
+    var nop: int64 := self.rvFuseOp(n);
+    if nop != IRO_NOT && nop != IRO_BITNOT { return 0; }
+    var kc: int64 := self.rvFuseKonst(self.rvFuseS1(n));
+    if kc < 0 { return 0; }
+    var k: int64 := self.rvFuseBitK(self.rvFuseIm(kc));
+    if k < 0 { return 0; }
+    return self.rvFuseRecord(c, 8, v, c, 0 - 1, 0 - 1, k, n, kc, 0 - 1, 0 - 1);
+  }
+
+  // Muster 5: a + (x & 0xFFFFFFFF) -> ADD.UW (u = AND mit Maske, v = Summand).
+  fn rvFuseAddUw(c: int64, u: int64, v: int64): int64 {
+    if self.rvKann(CPUM_RV_ZBA) == 0 { return 0; }
+    var n: int64 := self.rvFuseSingle(u);
+    if n < 0 { return 0; }
+    var nop: int64 := self.rvFuseOp(n);
+    if nop != IRO_AND && nop != IRO_BITAND { return 0; }
+    var p: int64 := self.rvFuseS1(n);
+    var q: int64 := self.rvFuseS2(n);
+    var mq: int64 := self.rvFuseKonst(q);
+    if mq >= 0 && self.rvFuseIm(mq) == 4294967295 {
+      return self.rvFuseRecord(c, 12, p, n, v, c, 0, n, mq, 0 - 1, 0 - 1);
+    }
+    var mp: int64 := self.rvFuseKonst(p);
+    if mp >= 0 && self.rvFuseIm(mp) == 4294967295 {
+      return self.rvFuseRecord(c, 12, q, n, v, c, 0, n, mp, 0 - 1, 0 - 1);
+    }
+    return 0;
+  }
+
+  // Alle Muster fuer den Verbraucher c, in der Reihenfolge, in der das
+  // staerkste zuerst gilt (BCLR vor BEXT vor ANDN, BSET vor ORN).
+  fn rvFuseMatch(c: int64) {
+    var op: int64 := self.rvFuseOp(c);
+    var a: int64 := self.rvFuseS1(c);
+    var b: int64 := self.rvFuseS2(c);
+    var done: int64 := 0;
+    if op == IRO_AND || op == IRO_BITAND {
+      done := self.rvFuseBitImm(c, a, b, 8);
+      if done == 0 { done := self.rvFuseBitImm(c, b, a, 8); }
+      if done == 0 { done := self.rvFuseClrImm(c, a, b); }
+      if done == 0 { done := self.rvFuseClrImm(c, b, a); }
+      if done == 0 { done := self.rvFuseBclr(c, a, b); }
+      if done == 0 { done := self.rvFuseBclr(c, b, a); }
+      if done == 0 { done := self.rvFuseBext(c, a, b); }
+      if done == 0 { done := self.rvFuseBext(c, b, a); }
+      if done == 0 { done := self.rvFuseNot(c, a, b, 1); }
+      if done == 0 { done := self.rvFuseNot(c, b, a, 1); }
+    }
+    if op == IRO_OR || op == IRO_BITOR {
+      done := self.rvFuseBitImm(c, a, b, 7);
+      if done == 0 { done := self.rvFuseBitImm(c, b, a, 7); }
+      if done == 0 { done := self.rvFuseSetInv(c, a, b, 4); }
+      if done == 0 { done := self.rvFuseSetInv(c, b, a, 4); }
+      if done == 0 { done := self.rvFuseNot(c, a, b, 2); }
+      if done == 0 { done := self.rvFuseNot(c, b, a, 2); }
+    }
+    if op == IRO_XOR || op == IRO_BITXOR {
+      done := self.rvFuseBitImm(c, a, b, 9);
+      if done == 0 { done := self.rvFuseBitImm(c, b, a, 9); }
+      if done == 0 { done := self.rvFuseSetInv(c, a, b, 6); }
+      if done == 0 { done := self.rvFuseSetInv(c, b, a, 6); }
+    }
+    if op == IRO_ADD {
+      done := self.rvFuseAddUw(c, a, b);
+      if done == 0 { done := self.rvFuseAddUw(c, b, a); }
+    }
+    if op == IRO_NOT || op == IRO_BITNOT {
+      // ~(x ^ y) -> XNOR: der Verbraucher ist das NOT, sein Eingang das XOR
+      if self.rvKann(CPUM_RV_ZBB) != 0 {
+        var x: int64 := self.rvFuseSingle(a);
+        if x >= 0 && (self.rvFuseOp(x) == IRO_XOR || self.rvFuseOp(x) == IRO_BITXOR) {
+          done := self.rvFuseRecord(c, 3, self.rvFuseS1(x), x, self.rvFuseS2(x), x, 0, x, 0 - 1, 0 - 1, 0 - 1);
+        }
+      }
+    }
+  }
+
+  // Erster Durchlauf je Funktion: Schreiber- und Lesezaehler je Slot, dann die
+  // Muster. Liefert nichts, wenn keine der drei Zusagen steht.
+  fn rvFuseInit(instrStart: int64, instrCount: int64) {
+    self.fuseRec := 0;
+    if self.rvKann(CPUM_RV_ZBA) == 0 && self.rvKann(CPUM_RV_ZBB) == 0 && self.rvKann(CPUM_RV_ZBS) == 0 { return; }
+    self.fuseStart := instrStart;
+    self.fuseCnt := instrCount;
+    var maxS: int64 := 0;
+    var k: int64 := 0;
+    while k < instrCount {
+      var ab: int64 := instrStart + k;
+      if self.getInstrDest(ab) > maxS { maxS := self.getInstrDest(ab); }
+      if self.getInstrSrc1(ab) > maxS { maxS := self.getInstrSrc1(ab); }
+      if self.getInstrSrc2(ab) > maxS { maxS := self.getInstrSrc2(ab); }
+      if self.getInstrField(ab, IR_INSTR_OFF_SRC3) > maxS { maxS := self.getInstrField(ab, IR_INSTR_OFF_SRC3); }
+      k := k + 1;
+    }
+    self.fuseMaxS := maxS;
+    self.fuseWcA := alloc((maxS + 1) * 8);
+    self.fuseRcA := alloc((maxS + 1) * 8);
+    self.fuseDfA := alloc((maxS + 1) * 8);
+    var s: int64 := 0;
+    while s <= maxS {
+      poke64(self.fuseWcA + s * 8, 0);
+      poke64(self.fuseRcA + s * 8, 0);
+      poke64(self.fuseDfA + s * 8, 0 - 1);
+      s := s + 1;
+    }
+    k := 0;
+    while k < instrCount {
+      var ab2: int64 := instrStart + k;
+      var op: int64 := self.getInstrOp(ab2);
+      var d: int64 := self.getInstrDest(ab2);
+      var s1: int64 := self.getInstrSrc1(ab2);
+      var s2: int64 := self.getInstrSrc2(ab2);
+      var s3: int64 := self.getInstrField(ab2, IR_INSTR_OFF_SRC3);
+      if d >= 0 {
+        poke64(self.fuseWcA + d * 8, peek64(self.fuseWcA + d * 8) + 1);
+        poke64(self.fuseDfA + d * 8, k);
+        // Nur die Befehle, die ihr Ziel rein schreiben, zaehlen es nicht als Lesung.
+        // Alle anderen (z.B. Indexspeicherung) lesen den Slot -- konservativ.
+        if self.rvFusePurDest(op) == 0 { poke64(self.fuseRcA + d * 8, peek64(self.fuseRcA + d * 8) + 1); }
+      }
+      if s1 >= 0 { poke64(self.fuseRcA + s1 * 8, peek64(self.fuseRcA + s1 * 8) + 1); }
+      if s2 >= 0 { poke64(self.fuseRcA + s2 * 8, peek64(self.fuseRcA + s2 * 8) + 1); }
+      if s3 >= 0 { poke64(self.fuseRcA + s3 * 8, peek64(self.fuseRcA + s3 * 8) + 1); }
+      // Aufrufe lesen ihre Argumente als Bereich ab dem Argumentzeiger -- ueber
+      // die Felder nicht sichtbar. Jeder Slot im Bereich gilt als mehrfach gelesen.
+      if self.rvFuseIstAufruf(op) != 0 {
+        var j: int64 := 0;
+        while j < 16 {
+          if s1 >= 0 && s1 + j <= maxS { poke64(self.fuseRcA + (s1 + j) * 8, peek64(self.fuseRcA + (s1 + j) * 8) + 1000); }
+          if s3 >= 0 && s3 + j <= maxS { poke64(self.fuseRcA + (s3 + j) * 8, peek64(self.fuseRcA + (s3 + j) * 8) + 1000); }
+          j := j + 1;
+        }
+      }
+      k := k + 1;
+    }
+    self.fuseRec := alloc(instrCount * 40);
+    k := 0;
+    while k < instrCount { poke64(self.fuseRec + k * 40, 0); poke64(self.fuseRec + k * 40 + 32, 0); k := k + 1; }
+    k := 0;
+    while k < instrCount {
+      self.fuseDone := 0;
+      if peek64(self.fuseRec + k * 40 + 32) == 0 { self.rvFuseMatch(k); }
+      k := k + 1;
+    }
+  }
+
+  // Befehle, die ihr Ziel nur schreiben (kein Lesen des Ziels).
+  fn rvFusePurDest(op: int64): int64 {
+    if op == IRO_CONST_INT || op == IRO_ADD || op == IRO_SUB || op == IRO_AND || op == IRO_OR { return 1; }
+    if op == IRO_XOR || op == IRO_BITAND || op == IRO_BITOR || op == IRO_BITXOR || op == IRO_NOT { return 1; }
+    if op == IRO_BITNOT || op == IRO_SHL || op == IRO_SHR || op == IRO_SAR || op == IRO_LOAD_LOCAL { return 1; }
+    if op == IRO_STORE_LOCAL || op == IRO_CMP_LT || op == IRO_CMP_EQ || op == IRO_CMP_NEQ { return 1; }
+    return 0;
+  }
+
+  // Befehle, die Argumente aus einem Slotbereich lesen.
+  fn rvFuseIstAufruf(op: int64): int64 {
+    if op == IRO_CALL || op == IRO_CALL_BUILTIN || op == IRO_CALL_STRUCT || op == IRO_CALL_EXTERN { return 1; }
+    if op == IRO_VAR_CALL || op == IRO_CALL_INDIRECT || op == IRO_ASM || op == IRO_RETURN_STRUCT { return 1; }
+    return 0;
+  }
+
+  // Emission eines Befehls: Verbraucher eines Musters, Glied (uebersprungen)
+  // oder ein gewoehnlicher Befehl.
+  fn rvFuseOne(funcId: int64, abs: int64, rel: int64) {
+    if self.fuseRec == 0 { self.emitInstr(funcId, abs); return; }
+    var rc: int64 := self.fuseRec + rel * 40;
+    if peek64(rc + 32) != 0 { return; }
+    var kind: int64 := peek64(rc);
+    if kind == 0 { self.emitInstr(funcId, abs); return; }
+    var la: int64 := peek64(rc + 8);
+    var lb: int64 := peek64(rc + 16);
+    var sh: int64 := peek64(rc + 24);
+    var base: int64 := 0;
+    if kind == 1 { base := 0x40007033; }                 // ANDN
+    if kind == 2 { base := 0x40006033; }                 // ORN
+    if kind == 3 { base := 0x40004033; }                 // XNOR
+    if kind == 4 { base := 0x28001033; }                 // BSET
+    if kind == 5 { base := 0x48001033; }                 // BCLR
+    if kind == 6 { base := 0x68001033; }                 // BINV
+    if kind == 7 { base := 0x28001013; }                 // BSETI
+    if kind == 8 { base := 0x48001013; }                 // BCLRI
+    if kind == 9 { base := 0x68001013; }                 // BINVI
+    if kind == 10 { base := 0x48005033; }                // BEXT
+    if kind == 11 { base := 0x48005013; }                // BEXTI
+    if kind == 12 { base := 0x0800003B; }                // ADD.UW
+    var dest: int64 := self.getInstrDest(abs);
+    self.rv_loadSlot(la);
+    if kind == 7 || kind == 8 || kind == 9 || kind == 11 {
+      self.rv_e32(base | (RV_T0 << 7) | (RV_T0 << 15) | (sh << 20));
+    } else {
+      self.rv_loadSlot2(lb);
+      self.rv_e32(base | (RV_T0 << 7) | (RV_T0 << 15) | (RV_T1 << 20));
+    }
+    self.rv_storeSlot(dest);
+  }
+
   fn emitFunc(funcId: int64) {
     if funcId >= self.funcCap {
       EPrintStr("error: riscv: Funktion "c); EPrintInt(funcId);
@@ -2448,8 +2856,9 @@ pub type EmitRISCV64 = class {
     }
     var instrStart: int64 := self.getFuncInstrStart(funcId);
     var instrCount: int64 := self.getFuncInstrCount(funcId);
+    self.rvFuseInit(instrStart, instrCount);   // #2883
     var i: int64 := 0;
-    while i < instrCount { self.emitInstr(funcId, instrStart + i); i := i + 1; }
+    while i < instrCount { self.rvFuseOne(funcId, instrStart + i, i); i := i + 1; }
     self.emitEpilogue();
     self.applyPatches();
     self.rv_checkNoOpenPatches(1);   // #2112

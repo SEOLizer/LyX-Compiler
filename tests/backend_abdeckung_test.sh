@@ -98,6 +98,8 @@ print(f"riscv: {len(r_lin)} IDs")
 #                      Blockbefehle SHA256H/H2/SU0/SU1 (568), nicht je Sigma.
 #   riscv-only 604     Zbkx XPERM8. Kein arm64-Gegenstueck mit gleicher Semantik (TBL ist
 #                      ein Nachschlag in 16 Bytes, kein 8-Byte-Nibble-Permute).
+#   riscv-only 840..843 Zknh SHA512SIG0/SIG1/SUM0/SUM1 (#2886 c); arm64 hat SHA-512 als
+#                      FEAT_SHA512 (SHA512H/SU0/SU1), dort nicht umgesetzt -- offene Luecke.
 #   arm64-only 564/568 GHASH/SHA-256 ueber ganze Bloecke (PMULL, SHA2); riscv hat nur die
 #                      Einzelbefehle 598..603 und rechnet den Block in Lyx (std/crypto).
 #   arm64-only 796..799 FPCR/FPSR; riscv hat fcsr, aber keine gleich geschnittene API.
@@ -107,7 +109,7 @@ print(f"riscv: {len(r_lin)} IDs")
 # Auf dem jeweils anderen Ziel bleibt der Aufruf der laute Panikzweig in ir_lower.
 erlaubt_nur_arm64 = {560, 562, 563, 567, 589, 590, 591, 592, 593, 595,
                      564, 568, 796, 797, 798, 799, 800, 801, 802}
-erlaubt_nur_riscv = {561, 598, 599, 601, 602, 603, 604}
+erlaubt_nur_riscv = {561, 598, 599, 601, 602, 603, 604, 840, 841, 842, 843}
 
 fehlt_arm64 = sorted((r_lin - a_lin) - erlaubt_nur_riscv)
 fehlt_riscv = sorted((a_lin - r_lin) - erlaubt_nur_arm64)

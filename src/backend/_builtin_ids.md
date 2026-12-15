@@ -645,6 +645,10 @@ arbeiten auf 16-Byte-Bloecken im Speicher, weil Lyx keinen 128-Bit-Werttyp hat.
 | 601 | Zknh `SHA256SIG1` | `sha256_sig1(x)` | wie 600 | #2886 |
 | 602 | Zknh `SHA256SUM0` (grosses Sigma 0) | `sha256_sum0(x)` | wie 600 | #2886 |
 | 603 | Zknh `SHA256SUM1` | `sha256_sum1(x)` | wie 600 | #2886 |
+| 840 | Zknh `SHA512SIG0` (kleines Sigma 0, ein 64-Bit-Wort) | `sha512_sig0(x)` | wie 600, aber RV64-Wort ohne Nullerweiterung; NUR riscv (Zusage +zknh, ohne Zusage lauter Abbruch rc 1) | #2886 (c) |
+| 841 | Zknh `SHA512SIG1` | `sha512_sig1(x)` | wie 840 | #2886 (c) |
+| 842 | Zknh `SHA512SUM0` (grosses Sigma 0) | `sha512_sum0(x)` | wie 840 | #2886 (c) |
+| 843 | Zknh `SHA512SUM1` | `sha512_sum1(x)` | wie 840 | #2886 (c) |
 | 604 | Zbkx `XPERM8`: je Byte von idx ein Nachschlag in den acht Bytes von tab (Index >= 8 gibt 0) | `xperm8(tab, idx)` | NUR riscv (ein Befehl mit Zusage +zbkx, ohne Zusage lauter Abbruch beim Lauf); jedes andere Ziel lauter IRO_PANIC | #2886; Baustein des tabellenfreien S-Box-Nachschlags (`std/crypto/aes_xperm8.lyx`) |
 | 787 | CRC-32C ueber einen Speicherbereich (Castagnoli, 0x1EDC6F41); `CRC32` je Byte mit sse4, sonst ausgerechnete Bitschleife | `crc32c(adr, len)` | x86-64 Linux und Windows (codegen_x86 direkt, mit Rueckfall); arm64/riscv/arm-cm/xtensa/lyxos ohne Emitter-Zweig, dort laut abbrechend (lyxos-Emitter, ID liegt im Block 600..786 nicht; siehe #2866) | #2866 |
 | 788 | MXCSR lesen (Rundungsmodus, FTZ/DAZ, Sticky-Flags) | `mxcsr_get()` | x86-64 (codegen_x86 direkt, `stmxcsr` ueber den Stack); arm64/riscv/arm-cm/xtensa/lyxos laut abbrechend | #2867 |
