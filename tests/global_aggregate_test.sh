@@ -135,12 +135,31 @@ rejects "zu langer Startwert wird gemeldet" 'import std.io;
 var q: [2]int64 := [1, 2, 3];
 fn main(): int64 { return 0; }' "mehr Elemente"
 
-# Struct-Elemente eines globalen Arrays sind offen (#1256). Sie muessen
-# gemeldet werden — ein Slot mit Nullzeiger saehe sonst aus wie ein Objekt.
-rejects "globales Array mit Struct-Elementen wird gemeldet" 'import std.io;
-type S = struct { x: int64; };
+# #3355: Struct-Elemente eines globalen Arrays. Bis 1.3.5G wurden sie gemeldet
+# (#1256: "jedes Element braeuchte ein eigenes Objekt, das es zur
+# Uebersetzungszeit nicht gibt") -- die Objekte liegen jetzt im Datenbereich,
+# jeder Slot zeigt auf eins. Gemessen wird der WERT, auch gegen Aliasing: ein
+# abgelegtes Struct darf mit der Quelle nichts teilen.
+out "globales Array mit Struct-Elementen (#3355)" 'import std.io;
+type S = struct { x: int64; y: int64; };
 var q: [2]S;
-fn main(): int64 { return 0; }' "noch nicht umgesetzt"
+fn main(): int64 {
+  q[1].x := 5; q[1].y := 6;
+  var s: S; s.x := 1; s.y := 2;
+  q[0] := s;
+  s.x := 99;
+  PrintLn(IntToStr(q[0].x));
+  PrintLn(IntToStr(q[1].y));
+  PrintLn(IntToStr(q[0].y + q[1].x));
+  return 0;
+}' "1
+6
+7"
+
+# Gegenprobe: was weiter nicht umgesetzt ist, bleibt gemeldet.
+rejects "@redundant auf einem globalen Array bleibt gemeldet" 'import std.io;
+@redundant var q: [2]int64;
+fn main(): int64 { return 0; }' "@redundant"
 
 echo "--- $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]

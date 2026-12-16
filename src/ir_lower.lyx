@@ -10566,7 +10566,13 @@ pub type IRLower = class {
   fn _wertStructBytes(tn: int64): int64 {
     if tn < 0 { return 0; }
     if self.nodeKind(tn) != NK_TYPE_NAME { return 0; }
-    var d: int64 := self._findTypeDecl(self.nodeSVal(tn), self.nodeSLen(tn));
+    return self._wertStructBytesName(self.nodeSVal(tn), self.nodeSLen(tn));
+  }
+
+  // #3272: dieselbe Auskunft nach NAMEN -- `new S[n]` hat keinen Typknoten,
+  // nur den Namen im NK_NEW. Die beiden muessen uebereinstimmen.
+  fn _wertStructBytesName(tnP: pchar, tnL: int64): int64 {
+    var d: int64 := self._findTypeDecl(tnP, tnL);
     if d >= 0 {
       // #2835 Stufe B: `struct X {...}` ist NK_STRUCT_DECL und traegt Bit 4 nie
       // (vgl. #2815 bei vdGr). Ohne diese Art kopierte die IR-Wertsemantik nie:
@@ -10576,7 +10582,7 @@ pub type IRLower = class {
       if self._hasVmt(d) != 0 { return 0; }
       return self.structGroesse(d);
     }
-    var g: int64 := self._tregFind(self.nodeSVal(tn), self.nodeSLen(tn));
+    var g: int64 := self._tregFind(tnP, tnL);
     if g < 0 { return 0; }
     var sS: pchar := self.src; var sN: int64 := self.nodes; var sC: int64 := self.nodeCount;
     self.src := peek64(self._tregSrc + g * 8) as pchar; self.nodes := peek64(self._tregNodes + g * 8); self.nodeCount := peek64(self._tregCnt + g * 8);
@@ -10880,6 +10886,29 @@ pub type IRLower = class {
     self.irAddInstrDirect(IRO_ADD, nCur, p, nT, 0);
     self.irAddInstrDirect(IRO_STORE_GLOBAL, gCur, nCur, -1, 0);
     return p;
+  }
+
+  // #3272: `S[N]` haelt ZEIGER-Slots (ebnf.md, Array mit Struct-Elementtyp);
+  // jeder Slot bekommt bei der Deklaration ein frisches Objekt, damit
+  // `a[i].x := v` ohne vorheriges Ablegen geht -- wie auf x86 (#1109). Die N
+  // Objekte liegen in EINEM zusammenhaengenden, genullten Block (Arena bzw.
+  // mmap), die Slots werden in einer Laufzeitschleife gesetzt. p = Kopfzeiger.
+  fn _arrFrischeObjekte(p: int64, n: int64, sz: int64) {
+    var blk: int64 := self._arenaAlloc(n * sz);
+    var b16: int64 := self._t1Rechnung(IRO_ADD, p, self._konst(16));
+    var iS: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_STORE_LOCAL, iS, self._konst(0), -1, 0);
+    var lTop: int64 := self.genLabel();
+    var lEnd: int64 := self.genLabel();
+    self.irEmitLabel(lTop);
+    var i: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_LOAD_LOCAL, i, iS, -1, 0);
+    self.irEmitBrFalse(self._t1Rechnung(IRO_CMP_LT, i, self._konst(n)), lEnd);
+    var adr: int64 := self._t1Rechnung(IRO_ADD, blk, self._t1Rechnung(IRO_MUL, i, self._konst(sz)));
+    self.irAddInstrDirect(IRO_STORE_IDX, i, adr, b16, 8);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, iS, self._t1Rechnung(IRO_ADD, i, self._konst(1)), -1, 0);
+    self.irEmitJmp(lTop);
+    self.irEmitLabel(lEnd);
   }
 
   // #2147: `bytes` Byte ab src wortweise nach dst kopieren (dst existiert).
@@ -12211,8 +12240,13 @@ pub type IRLower = class {
       var anN: int64 := self.lowerExpr(self.nodeC1(expr));
       self.irAddInstrDirect(IRO_ASSERT_TRUE, -1,
         self._t1Rechnung(IRO_CMP_GT, anN, self._konst(0)), -1, 0);
-      var anBytes: int64 := self._t1Rechnung(IRO_ADD,
-        self._t1Rechnung(IRO_SHL, anN, self._konst(3)), self._konst(16));
+      // #3272: Struct-Elemente > 8 Byte liegen INLINE (Schrittweite = Groesse,
+      // siehe _arrStructElemGroesse); mit 8 Byte je Element lag der Zugriff
+      // hinter der Belegung.
+      var anSg: int64 := self._wertStructBytesName(self.nodeSVal(expr), self.nodeSLen(expr));
+      var anStride: int64 := self._t1Rechnung(IRO_SHL, anN, self._konst(3));
+      if anSg > 8 { anStride := self._t1Rechnung(IRO_MUL, anN, self._konst(anSg)); }
+      var anBytes: int64 := self._t1Rechnung(IRO_ADD, anStride, self._konst(16));
       self.irAddInstrDirect(IRO_ALLOC, dest, anBytes, -1, 0);
       self.irAddInstrDirect(IRO_STORE_FIELD, 0, anN, dest, 0);              // cap
       if (self.nodeIVal(expr) & 32) != 0 {
@@ -12684,6 +12718,9 @@ pub type IRLower = class {
               self.irAddInstrDirect(IRO_ADD, vdP, vdQ, vdV, 0);
             }
             self._arrKopfSchreiben(vdP, vdN);
+            // #3272: Struct-Elemente -- frische Objekte in den Zeiger-Slots.
+            var vdEs: int64 := self._wertStructBytes(self.nodeC0(vdType));
+            if vdEs > 0 { self._arrFrischeObjekte(vdP, vdN, vdEs); }
             self.irAddInstrDirect(IRO_STORE_LOCAL, vdSlot, vdP, -1, 0);
           }
         }
@@ -13945,7 +13982,27 @@ pub type IRLower = class {
           // unveraendert weiter unten durch.
           var aiInl: int64 := self._feldInlineElemBytes(self.nodeC0(target));
           var aiStr: int64 := self._feldInlineStructElemBytes(self.nodeC0(target));
-          if aiInl > 0 && aiStr > 0 {
+          // #3272: Struct-Elemente eines Local-Arrays. Dynamisch (`S[]`,
+          // `Array<S>`, > 8 Byte): INLINE, `a[i] := s` kopiert die Bytes an
+          // p+16+i*Groesse. Fest (`S[N]`): Zeiger-Slots mit frischen Objekten,
+          // kopiert wird in das vorhandene Objekt -- wie x86 (#1612). Vorher
+          // legte der Zweig darunter die ADRESSE von s in einen 8-Byte-Slot.
+          var aiTn: int64 := self._exprTypeNode(self.nodeC0(target));
+          var aiDynSg: int64 := self._arrStructElemGroesse(aiTn);
+          var aiFixSg: int64 := 0;
+          if aiTn >= 0 && self.nodeKind(aiTn) == NK_TYPE_ARRAY_FIXED && aiInl == 0 {
+            aiFixSg := self._wertStructBytes(self.nodeC0(aiTn));
+          }
+          if aiDynSg > 0 && aiInl == 0 {
+            var aiD16: int64 := self._elemBasis(self.nodeC0(target), aiBase);
+            var aiDOff: int64 := self._t1Rechnung(IRO_MUL, aiIdx, self._konst(aiDynSg));
+            self._structKopieNach(self._t1Rechnung(IRO_ADD, aiD16, aiDOff), valTemp, aiDynSg);
+          } else if aiFixSg > 0 {
+            var aiF16: int64 := self._elemBasis(self.nodeC0(target), aiBase);
+            var aiFObj: int64 := self.allocTemp();
+            self.irAddInstrDirect(IRO_LOAD_IDX, aiFObj, aiF16, aiIdx, 8);
+            self._structKopieNach(aiFObj, valTemp, aiFixSg);
+          } else if aiInl > 0 && aiStr > 0 {
             var aiSgT: int64 := self.allocTemp();
             self.irAddInstrDirect(IRO_CONST_INT, aiSgT, -1, -1, aiStr);
             var aiOffT: int64 := self.allocTemp();
@@ -15809,6 +15866,9 @@ pub type IRLower = class {
             wert := self.allocTemp();
             self.irAddInstrDirect(IRO_ADD, wert, gQ, gV, 0);
             self._arrKopfSchreiben(wert, gN);
+            // #3355: Struct-Elemente -- je Slot ein Objekt, wie beim Local (#3272).
+            var gEs: int64 := self._wertStructBytes(self.nodeC0(ty));
+            if gEs > 0 { self._arrFrischeObjekte(wert, gN, gEs); }
           } else {
             var grT2: int64 := self.allocTemp();
             self.irAddInstrDirect(IRO_CONST_INT, grT2, -1, -1, gr);
