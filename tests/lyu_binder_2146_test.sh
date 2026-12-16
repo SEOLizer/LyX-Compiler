@@ -200,8 +200,13 @@ fi
 #    hinter der letzten reservierten Zelle liegen. Ein neuer Platz dort, der
 #    hier nicht nachgezogen wird, liesse das Abbild seine EIGENE Kopie lesen
 #    -- und die liegt im nur lesbaren Codebereich.
-# #2835: letzte reservierte Zelle ist jetzt CG_EXN_TYP (Typkennung des Wurfs).
-VS=$(grep -oE '^con CG_EXN_TYP: int64 := [0-9]+' src/codegen_x86.lyx | grep -oE '[0-9]+$')
+# #2835: letzte reservierte Zelle war CG_EXN_TYP (Typkennung des Wurfs).
+# #3203: dahinter liegt die Freilistentabelle (CG_FREI_KLASSEN Zellen zu 8
+# Byte); die letzte reservierte Zelle ist ihre letzte, das Ende also
+# CG_FREI_TAB + 8 * CG_FREI_KLASSEN.
+VS=$(grep -oE '^con CG_FREI_TAB: int64 := [0-9]+' src/codegen_x86.lyx | grep -oE '[0-9]+$')
+KL=$(grep -oE '^con CG_FREI_KLASSEN: int64 := [0-9]+' src/codegen_x86.lyx | grep -oE '[0-9]+$')
+VS=$((VS + 8 * KL - 8))
 RE=$(grep -oE '^con CG_RES_DATEN_ENDE: int64 := [0-9]+' src/codegen_x86.lyx | grep -oE '[0-9]+$')
 GROESSTE=$(grep -oE '^con CG_[A-Z_]+: int64 := [0-9]+;[[:space:]]*// data\[[0-9]+' src/codegen_x86.lyx \
            | grep -oE ':= [0-9]+' | grep -oE '[0-9]+' | sort -n | tail -1)

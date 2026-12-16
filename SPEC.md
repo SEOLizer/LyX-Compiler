@@ -267,6 +267,11 @@ var v: int64 := c.get();                // Instance: instance.method()
 - ✅ **Heap-Allokation**: `new ClassName()` allokiert Klasseninstanzen auf dem Heap
 - ✅ **Konstruktoren mit Argumenten**: `new ClassName(args)` ruft `Create`-Methode auf
 - ✅ **Destruktoren**: `dispose expr` ruft `Destroy()` auf und gibt Speicher frei
+  (nach 1.3.5G, #3203, **nur x86-64**): ein Objekt (Bezeichner oder Cast) einer Klasse bis 512 Byte geht in eine
+  Freiliste seiner Groessenklasse; `new` holt es dort wieder heraus, GENULLT. Groessere Klassen,
+  Feld-/Index-Operanden und die IR-Ziele (arm64, riscv64, lyxos, ...) geben noch nichts zurueck.
+  `dispose` auf einem lokalen Array (`[N]T`, `array<T>`) gibt den Block per munmap frei (nicht auf win64)
+  und setzt die Variable auf 0.
 - ✅ **super-Keyword**: `super.method()` für Aufruf von Basisklassenmethoden
 - ✅ **Globale Variablen**: `var`/`let` auf Top-Level mit Data-Segment-Speicherung
 - ✅ **Random Builtins**: `Random()` und `RandomSeed()` für Pseudo-Zufallszahlen (LCG)

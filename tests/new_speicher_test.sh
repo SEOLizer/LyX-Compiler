@@ -8,7 +8,7 @@
 # und 1,34 s, waehrend 100.000 x alloc(16) mit 12 KB und 7 ms auskamen.
 #
 # Jetzt wird aus einem 64-KB-Block herausgegeben (Bump-Allokator, CG_HEAP_PTR /
-# CG_HEAP_END). Keine Freiliste — `dispose` gibt ohnehin nichts zurueck —, und
+# CG_HEAP_END). Freiliste ab #3203 (`dispose`, tests/speicher_frei_3202_3203_test.sh); ohne dispose gilt weiter: und
 # weil nichts wiederverwendet wird, ist jede Stelle frisch aus mmap und damit
 # GENULLT: ein Konstruktor, der ein Feld nicht setzt, findet dort weiterhin 0.
 #
