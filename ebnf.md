@@ -1,6 +1,6 @@
-# Lyx 1.3.5D — Canonical EBNF Grammar
+# Lyx 1.3.5E — Canonical EBNF Grammar
 
-> Stand 2026-12-16, gegen lyxc 1.3.5D geprueft. Die Keyword-Liste in
+> Stand 2026-12-16, gegen lyxc 1.3.5E geprueft. Die Keyword-Liste in
 > Abschnitt 2.1 wurde Wort fuer Wort gegen den Compiler verifiziert; die
 > Typgrammatik in Abschnitt 7 ist um Funktions- und Methodenzeiger ergaenzt,
 > und die match-Produktion in Abschnitt 12 entspricht jetzt dem Parser.
@@ -453,6 +453,10 @@ VarDecl             = [ Visibility ]
                       Type
                       [ ":=" Expr ]
                       ";" ;
+(* #3269: Eine lokale Variable ohne Startwert (`var x: T;`) ist 0 -- der
+   Nullwert ihres Typs. Das gilt auf allen Zielen; der IR-Weg (arm64, riscv,
+   wasm32, lyxos, esp32) las vorher den Rest eines frueheren Aufrufs, x86 nullte.
+   Array-, Struktur- und Map-Locals bekommen ihren Speicher wie bisher. *)
 
 VarKind             = "var" | "let" | "co" ;
 
@@ -1188,6 +1192,9 @@ TryStmt             = "try"
    - Der Typfilter gilt, sobald es mehrere Klauseln gibt oder eine Klausel
      einen anderen Typ als int64 traegt. `catch (e: int64)` allein faengt
      weiter alles, wie bisher.
+   - Die Fangvariable traegt den Typ aus `catch (b: T)` auf allen Zielen
+     (#3293): `PrintLn(b)` bei `catch (b: pchar)` geht auf x86, arm64 und riscv
+     gleich. Bis 1.3.5D lief das auf den IR-Zielen nur mit Struct-Typen.
    - OHNE catch faengt der try-Block nichts: `finally` raeumt auf, danach geht
      die Ausnahme WEITER zum naechsten Handler, und findet sie keinen, endet
      das Programm mit 1. Bis 1.0.16G war sie verschluckt -- das finally lief,
@@ -1613,6 +1620,12 @@ SafeIndexSuffix     = "?[" Expr "]" ;
    ausgewertet. *)
 
 FieldSuffix         = "." Ident ;
+
+(* #3237: Feldzugriff auf `parallel Array<T>`. `.len` und `.length` sind die
+   Elementzahl, dieselbe Zahl wie `len(a)` (bei ptr-8, kein Kopf). `.data` ist
+   die Basis (Element 0). `.cap` gibt es NICHT: ein parallel Array hat keinen
+   {cap,len}-Kopf, und ein `.cap`, das `.len` zurueckgibt, taeuschte den
+   fehlenden Kopf vor. Sema weist `.cap` ab, jedes andere Feld ebenfalls. *)
 
 SafeFieldSuffix     = "?." Ident ;
 
