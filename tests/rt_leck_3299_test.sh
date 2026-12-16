@@ -8,8 +8,8 @@
 #               selbst nichts verbraucht (also der Regler die Quelle ist).
 #   sort:       20 RtParallelSort mit n = 100000. Schwelle 2 MB; vor dem Fix ~16 MB (Hilfspuffer
 #               n*8 je Aufruf, nie freigegeben). Zusaetzlich sortiert=1 (Wert, nicht nur Wachstum).
-# Die Pool-Aufgabenblocke (RtSpawn, 24 B) sind bewusst NICHT Gegenstand: Freigabe waere ohne
-# Verwaltung der Deque unsicher (siehe Rest in #3299).
+# Die Pool-Aufgabenblocke (RtSpawn) und die Feld-, Pipeline- und Teilungsbloecke sind seit
+# #3315 Gegenstand von tests/rt_freigabe_3315_test.sh (Besitzzaehler je Aufgabe).
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
