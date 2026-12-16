@@ -57,6 +57,7 @@ pub fn AWSResponseFree(r: AWSResponse) {
     if (r.requestId    != 0) { free(r.requestId,    StrLen(r.requestId    as pchar)+1); }
     if (r.errorCode    != 0) { free(r.errorCode,    StrLen(r.errorCode    as pchar)+1); }
     if (r.errorMessage != 0) { free(r.errorMessage, StrLen(r.errorMessage as pchar)+1); }
+    if (r.headers     != 0) { free(r.headers, StrLen(r.headers as pchar)+1); }
 }
 
 fn emptyResponse(): AWSResponse {
@@ -83,36 +84,6 @@ fn appendS(buf: int64, off: int64, s: pchar): int64 {
 }
 
 // ── JSON Error parsing ────────────────────────────────────────────────────────
-
-fn jsonExtract(json: int64, key: pchar): int64 {
-    // Simple linear scan for "key":"value" or "key":"value"
-    if (json == 0) { return 0; }
-    var jl: int64 := StrLen(json as pchar);
-    var kl: int64 := StrLen(key);
-    var i: int64 := 0;
-    while (i < jl - kl - 3) {
-        if ((peek8(json+i) & 0xFF) == 34) { // '"'
-            var isMatch: int64 := 1; var j: int64 := 0;
-            while(j<kl){if(peek8(json+i+1+j)!=(StrCharAt(key,j)&0xFF)){isMatch:=0;break;}j:=j+1;}
-            if (isMatch==1 && (peek8(json+i+1+kl)&0xFF)==34) {
-                var k: int64 := i+kl+2;
-                while(k<jl && peek8(json+k)==32){k:=k+1;}
-                if ((peek8(json+k)&0xFF)==58) {
-                    k:=k+1;
-                    while(k<jl && peek8(json+k)==32){k:=k+1;}
-                    if ((peek8(json+k)&0xFF)==34) {
-                        k:=k+1;
-                        var vs: int64 := k;
-                        while(k<jl && (peek8(json+k)&0xFF)!=34){k:=k+1;}
-                        return XMLFindStr("" as pchar, ""c); // placeholder — use strDupN
-                    }
-                }
-            }
-        }
-        i:=i+1;
-    }
-    return 0;
-}
 
 fn jsonExtractField(json: int64, key: pchar): int64 {
     if (json == 0) { return 0; }
@@ -191,15 +162,73 @@ fn doTLSSend(host: pchar, req: HTTPRequest): HTTPResponse {
 
 // ── Main send function ────────────────────────────────────────────────────────
 
+// #3331: "http://host[:port]" spricht Klartext (lokaler Testserver, lokale
+// Dienste); ohne Schema bleibt es bei TLS auf 443. Der Host ohne Port geht in
+// hostOut (256 Byte), der Port nach portOut (8 Byte), Rueckgabe 1 = Klartext.
+fn awsSplitEndpoint(h: pchar, hostOut: int64, portOut: int64): int64 {
+    var s: int64 := h as int64;
+    var plain: int64 := 0;
+    var port: int64 := 443;
+    if (peek8(s) == 104 && peek8(s+1) == 116 && peek8(s+2) == 116 && peek8(s+3) == 112 &&
+        peek8(s+4) == 58 && peek8(s+5) == 47 && peek8(s+6) == 47) {
+        plain := 1; port := 80; s := s + 7;
+    }
+    var n: int64 := 0;
+    while (peek8(s+n) != 0 && peek8(s+n) != 58 && peek8(s+n) != 47) {
+        poke8(hostOut+n, peek8(s+n) & 0xFF); n += 1;
+    }
+    poke8(hostOut+n, 0);
+    if (peek8(s+n) == 58) {
+        var p: int64 := s + n + 1; var pv: int64 := 0;
+        while (peek8(p) >= 48 && peek8(p) <= 57) { pv := pv * 10 + (peek8(p) - 48); p += 1; }
+        port := pv;
+    }
+    poke64(portOut, port);
+    return plain;
+}
+
+// awsFindHeader: Wert der ersten Kopfzeile namens name (ohne Beachtung der
+// Schreibung), 0 wenn keine da ist.
+fn awsFindHeader(hs: int64, n: int64, name: pchar): int64 {
+    var i: int64 := 0;
+    while (i < n) {
+        var hn: int64 := peek64(hs + i*16);
+        var same: int64 := 1; var j: int64 := 0;
+        while (same == 1) {
+            var a: int64 := peek8(hn + j) & 0xFF;
+            var b: int64 := StrCharAt(name, j) & 0xFF;
+            if (a >= 65 && a <= 90) { a := a + 32; }
+            if (b >= 65 && b <= 90) { b := b + 32; }
+            if (a != b) { same := 0; }
+            else if (a == 0) { return peek64(hs + i*16 + 8); }
+            j += 1;
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+fn awsDoSend(plain: int64, host: pchar, req: HTTPRequest): HTTPResponse {
+    if (plain == 1) { return HTTPSend(req); }
+    return doTLSSend(host, req);
+}
+
 pub fn AWSSend(req: AWSRequest): AWSResponse {
     var r: AWSResponse := emptyResponse();
+
+    var hostBuf: int64 := alloc(256);
+    var portBuf: int64 := alloc(8);
+    var plain: int64 := awsSplitEndpoint(req.host as pchar, hostBuf, portBuf);
+    var port: int64 := peek64(portBuf);
+    free(portBuf, 8);
 
     // Build date/time
     var dateBuf: int64     := alloc(16);
     var dateTimeBuf: int64 := alloc(24);
     SigV4DateNow(dateBuf, dateTimeBuf);
 
-    // SigV4 signing
+    // SigV4 signing: die Kopfzeilen des Aufrufers (X-Amz-Target, Content-Type
+    // bei JSON-Protokollen) gehen in SignedHeaders ein (#3331).
     var authBuf: int64 := alloc(512);
     if (req.sign == 1 && req.creds != 0) {
         var creds: AWSCreds := req.creds as AWSCreds;
@@ -208,7 +237,7 @@ pub fn AWSSend(req: AWSRequest): AWSResponse {
         ctx.secretKey    := creds.secretKey;
         ctx.sessionToken := creds.sessionToken;
         ctx.method       := req.method;
-        ctx.host         := req.host;
+        ctx.host         := hostBuf;
         ctx.path         := req.path;
         ctx.query        := req.query;
         ctx.body         := req.body;
@@ -218,12 +247,12 @@ pub fn AWSSend(req: AWSRequest): AWSResponse {
         ctx.date         := dateBuf;
         ctx.dateTime     := dateTimeBuf;
         ctx.authHeader   := authBuf;
-        SigV4Sign(ctx as int64);
+        SigV4SignExtra(ctx as int64, req.headers, req.headerCount);
     }
 
     // Build HTTPRequest with auth + date headers
     // We assemble extra headers: Authorization, x-amz-date, x-amz-content-sha256, x-amz-security-token
-    var extraHeaders: int64 := alloc(16 * 16); // up to 16 HTTPHeader entries (each 16 bytes)
+    var extraHeaders: int64 := alloc(16 * (8 + req.headerCount));
     var nh: int64 := 0;
 
     // Authorization
@@ -239,7 +268,9 @@ pub fn AWSSend(req: AWSRequest): AWSResponse {
     // x-amz-content-sha256 (S3 needs this)
     var payHash: int64 := alloc(65);
     if (req.body != 0 && req.bodyLen > 0) {
-        SHA256(req.body, req.bodyLen, payHash);
+        // SHA256Hex: 64 Hex-Zeichen + NUL. SHA256 allein legt den Rohdigest ab;
+        // der lief als Kopfzeile hinaus und enthielt Zeilenumbrueche (Status 0).
+        SHA256Hex(req.body, req.bodyLen, payHash);
     } else {
         // SHA-256 of empty string
         var empty: pchar := "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"c;
@@ -259,14 +290,14 @@ pub fn AWSSend(req: AWSRequest): AWSResponse {
             nh:=nh+1;
         }
     }
-    // Content-Type (if body)
-    if (req.body != 0 && req.bodyLen > 0) {
+    // Content-Type (if body) — nur wenn der Aufrufer keinen eigenen setzt (#3331)
+    if (req.body != 0 && req.bodyLen > 0 && awsFindHeader(req.headers, req.headerCount, "Content-Type"c) == 0) {
         poke64(extraHeaders + nh*16,     "Content-Type"c as int64);
         poke64(extraHeaders + nh*16 + 8, "application/x-www-form-urlencoded"c as int64);
         nh:=nh+1;
     }
 
-    // Caller-supplied extra headers (e.g. x-amz-copy-source, Range)
+    // Caller-supplied extra headers (e.g. x-amz-copy-source, Range, X-Amz-Target)
     if (req.headers != 0 && req.headerCount > 0) {
         var hi: int64 := 0;
         while (hi < req.headerCount) {
@@ -293,31 +324,52 @@ pub fn AWSSend(req: AWSRequest): AWSResponse {
         EPrintStrLn("'"c);
         r.statusCode := 0;
         free(authBuf, 512); free(dateBuf, 16); free(dateTimeBuf, 24);
-        free(extraHeaders, 16*16); free(payHash, 65);
+        free(extraHeaders, 16 * (8 + req.headerCount)); free(payHash, 65);
+        free(hostBuf, 256);
         if (hdrStr != 0) { free(hdrStr, 1); }
         return r;
     }
+    // Die Request-Zeile braucht den Query-String: S3-Unterressourcen (?uploads,
+    // ?partNumber=..&uploadId=..) stehen nur dort. Bisher ging er verloren.
+    var pathBuf: int64 := 0;
+    var pathLen: int64 := StrLen(req.path as pchar);
+    if (req.query != 0 && peek8(req.query) != 0) {
+        var ql: int64 := StrLen(req.query as pchar);
+        pathBuf := alloc(pathLen + ql + 2);
+        var pq: int64 := 0;
+        while (pq < pathLen) { poke8(pathBuf + pq, peek8(req.path + pq)); pq += 1; }
+        poke8(pathBuf + pathLen, 63);
+        var qq: int64 := 0;
+        while (qq < ql) { poke8(pathBuf + pathLen + 1 + qq, peek8(req.query + qq)); qq += 1; }
+        poke8(pathBuf + pathLen + 1 + ql, 0);
+    }
     var httpReq: HTTPRequest;
     httpReq.method      := mth;
-    httpReq.host        := req.host   as pchar;
-    httpReq.path        := req.path   as pchar;
-    httpReq.port        := 443;
+    httpReq.host        := hostBuf as pchar;
+    if (pathBuf != 0) { httpReq.path := pathBuf as pchar; }
+    else { httpReq.path := req.path as pchar; }
+    httpReq.port        := port;
     httpReq.headers     := hdrStr;
     httpReq.body        := req.body;
     httpReq.bodySize    := req.bodyLen;
 
-    var httpResp: HTTPResponse := doTLSSend(req.host as pchar, httpReq);
+    var httpResp: HTTPResponse := awsDoSend(plain, hostBuf as pchar, httpReq);
     free(authBuf, 512);
     free(dateBuf, 16);
     free(dateTimeBuf, 24);
-    free(extraHeaders, 16*16);
+    free(extraHeaders, 16 * (8 + req.headerCount));
     free(payHash, 65);
-
+    free(hostBuf, 256);
+    if (pathBuf != 0) { free(pathBuf, pathLen + StrLen(req.query as pchar) + 2); }
     if (hdrStr != 0) { free(hdrStr, 1); }
+
     r.statusCode  := httpResp.statusCode;
     // #1573: HTTPResponse fuehrt keine `headers` — die Rohkopfzeilen stehen in
     // headersRaw (WP-C6). Bisher stand hier still eine 0.
-    r.headers     := httpResp.headersRaw;
+    // #3331: Die Rohkopfzeilen gehoeren der Antwort: HTTPHeadersFree gibt sie
+    // unten frei, darum eine Kopie. Ohne sie zeigte AWSResponseGetHeader
+    // (ETag der Multipart-Teile) auf freien Speicher.
+    r.headers     := awsCopyRaw(httpResp.headersRaw);
     r.headerCount := httpResp.headerCount;
     r.body        := httpResp.bodyPtr;
     r.bodyLen     := httpResp.bodySize;
@@ -374,29 +426,55 @@ pub fn AWSSendWithRetry(req: AWSRequest, maxRetries: int64): AWSResponse {
     return r;
 }
 
-pub fn AWSResponseGetHeader(resp: AWSResponse, name: pchar): pchar {
-    // Linear scan through headers
+// awsCopyRaw: NUL-terminierte Kopie des Kopfzeilentexts (0 bleibt 0).
+fn awsCopyRaw(raw: int64): int64 {
+    if (raw == 0) { return 0; }
+    var n: int64 := StrLen(raw as pchar);
+    var out: int64 := alloc(n + 1);
     var i: int64 := 0;
+    while (i < n) { poke8(out + i, peek8(raw + i)); i += 1; }
+    poke8(out + n, 0);
+    return out;
+}
+
+// AWSResponseGetHeader: Wert der ersten Kopfzeile namens name (ohne
+// Beachtung der Schreibung). Der Rueckgabewert ist eine KOPIE; der Aufrufer
+// gibt sie frei. 0, wenn die Zeile fehlt.
+pub fn AWSResponseGetHeader(resp: AWSResponse, name: pchar): pchar {
+    if (resp.headers == 0) { return 0 as pchar; }
     var nl: int64 := StrLen(name);
-    while (i < resp.headerCount) {
-        var hName: pchar := peek64(resp.headers + i*16) as pchar;
-        var hVal:  pchar := peek64(resp.headers + i*16 + 8) as pchar;
-        if (hName != 0 as pchar) {
-            var hl: int64 := StrLen(hName);
-            if (hl == nl) {
-                var isMatch: int64 := 1; var j: int64 := 0;
-                while(j<nl){
-                    var a: int64 := StrCharAt(hName, j) & 0xFF;
-                    var b: int64 := StrCharAt(name,  j) & 0xFF;
-                    if (a >= 65 && a <= 90) { a := a+32; }
-                    if (b >= 65 && b <= 90) { b := b+32; }
-                    if (a != b) { isMatch:=0; break; }
-                    j:=j+1;
-                }
-                if (isMatch == 1) { return hVal; }
+    var p: int64 := resp.headers;
+    while (peek8(p) != 0) {
+        var ls: int64 := p;
+        var colon: int64 := 0;
+        while (peek8(p) != 0 && peek8(p) != 10) {
+            if (colon == 0 && peek8(p) == 58) { colon := p; }
+            p += 1;
+        }
+        var le: int64 := p;
+        if (colon != 0 && colon - ls == nl) {
+            var same: int64 := 1; var j: int64 := 0;
+            while (j < nl) {
+                var a: int64 := peek8(ls + j) & 0xFF;
+                var b: int64 := StrCharAt(name, j) & 0xFF;
+                if (a >= 65 && a <= 90) { a := a + 32; }
+                if (b >= 65 && b <= 90) { b := b + 32; }
+                if (a != b) { same := 0; break; }
+                j += 1;
+            }
+            if (same == 1) {
+                var vs: int64 := colon + 1;
+                while (vs < le && (peek8(vs) == 32 || peek8(vs) == 9)) { vs += 1; }
+                var ve: int64 := le;
+                while (ve > vs && (peek8(ve - 1) == 13 || peek8(ve - 1) == 32)) { ve -= 1; }
+                var out: int64 := alloc(ve - vs + 1);
+                var q: int64 := 0;
+                while (q < ve - vs) { poke8(out + q, peek8(vs + q)); q += 1; }
+                poke8(out + q, 0);
+                return out as pchar;
             }
         }
-        i:=i+1;
+        if (peek8(p) == 10) { p += 1; }
     }
     return 0 as pchar;
 }
@@ -404,10 +482,17 @@ pub fn AWSResponseGetHeader(resp: AWSResponse, name: pchar): pchar {
 // ── Protocol helpers ──────────────────────────────────────────────────────────
 
 // JSON-protocol request (DynamoDB, CloudWatch, Secrets, etc.)
+// #3331: X-Amz-Target und Content-Type gehen als Kopfzeilen mit in die Signatur.
 pub fn AWSJSONRequest(creds: AWSCreds, host: pchar, target: pchar,
                       bodyJson: int64, bodyLen: int64,
                       region: pchar, service: pchar,
                       contentType: pchar): AWSResponse {
+    var hdrs: int64 := alloc(32);
+    poke64(hdrs,      "X-Amz-Target"c as int64);
+    poke64(hdrs + 8,  target as int64);
+    poke64(hdrs + 16, "Content-Type"c as int64);
+    poke64(hdrs + 24, contentType as int64);
+
     var req: AWSRequest;
     req.method      := "POST"c as int64;
     req.host        := host as int64;
@@ -418,17 +503,12 @@ pub fn AWSJSONRequest(creds: AWSCreds, host: pchar, target: pchar,
     req.sign        := 1;
     req.service     := service as int64;
     req.region      := region  as int64;
-    req.headers     := 0;
-    req.headerCount := 0;
+    req.headers     := hdrs;
+    req.headerCount := 2;
     req.creds       := creds as int64;
-
-    // Build extra: X-Amz-Target + Content-Type (injected into sign ctx via headers)
-    // We prepend them to the body is wrong. For JSON protocol we need to include
-    // them in the canonical headers. For simplicity we pass them as extra headers
-    // which AWSSend adds after auth headers.
-    // Workaround: set body with CT override via service-specific wrappers.
-    // The Authorization header already covers the canonical content via SHA256.
-    return AWSSendWithRetry(req, 3);
+    var resp: AWSResponse := AWSSendWithRetry(req, 3);
+    free(hdrs, 32);
+    return resp;
 }
 
 // Query-protocol request (EC2, SQS, SNS, STS)

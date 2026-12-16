@@ -1,0 +1,135 @@
+// tests/net/ldap_3328.lyx — Gegenprobe zu #3328 (LDAPS und ModifyRequest).
+// Von tests/ldap_tls_3328_test.sh uebersetzt und gelaufen.
+//   LDAP_DUMP=1       nur das ModifyRequest-Paket als rohes DER nach stdout
+//   sonst             Prueflauf: Zeilen "name: OK|FEHLER"
+// Umgebung im Prueflauf:
+//   LDAP_TLS_PORT     TLS-Gegenstelle (Python, selbst signiertes Zertifikat)
+//   LDAP_PLAIN_PORT   Klartext-Gegenstelle (kein TLS)
+//   LDAP_CA_DER       das Zertifikat der TLS-Gegenstelle als DER (einziger Anker)
+
+import std.net.ldap;
+import std.os;
+import std.fs;
+
+fn ok(name: pchar, gut: bool): void {
+  if (gut) { Print(name); Print(": OK\n"); } else { Print(name); Print(": FEHLER\n"); }
+}
+
+fn portAus(name: pchar): int64 {
+  var s: pchar := env_get(name);
+  if (s == 0 as pchar) { return 0; }
+  var n: int64 := 0;
+  var i: int64 := 0;
+  while (peek8((s as int64) + i) >= 48 && peek8((s as int64) + i) <= 57) {
+    n := n * 10 + (peek8((s as int64) + i) - 48);
+    i += 1;
+  }
+  return n;
+}
+
+// Vertrauensanker aus DER-Puffer (n == 0: leerer Anker, Store gilt als fehlend).
+fn ankerAus(buf: int64, len: int64): int64 {
+  var trust: int64 := mmap(0, 16, PROT_RW, MAP_ANON, FD_NONE, 0);
+  poke64(trust, buf);
+  poke64(trust + 8, len);
+  return trust;
+}
+
+// Ein ModifyRequest mit 200-Byte-Wert (lange BER-Laenge, >127).
+fn baueModify(op: int64): int64 {
+  var v: int64 := mmap(0, 256, PROT_RW, MAP_ANON, FD_NONE, 0);
+  var i: int64 := 0;
+  while (i < 200) { poke8(v + i, 120); i += 1; }   // 'x'
+  poke8(v + 200, 0);
+  return LDAPBuildModifyRequest("cn=test,dc=example,dc=com" as int64,
+                                "userPassword" as int64, v, op);
+}
+
+fn main(): int64 {
+  if (env_has("LDAP_DUMP")) {
+    var m: int64 := baueModify(2);
+    sys_write(1, m, LDAPMsgLen(m));
+    return 0;
+  }
+
+  // A. BER-Kodierung: unbekannte Operation wird abgewiesen, gueltige ergibt eine
+  // Nachricht, deren Laenge im Kopf steht (lang: > 200 Byte).
+  ok("modify op 5 abgewiesen", baueModify(5) == 0);
+  var m2: int64 := baueModify(2);
+  ok("modify Laenge lang", LDAPMsgLen(m2) > 200);
+  ok("modify Kopf SEQUENCE", peek8(m2) == 48);
+
+  // B. LDAPS gegen die TLS-Gegenstelle: Handschlag, dann Bind mit Passwort.
+  var tlsPort: int64 := portAus("LDAP_TLS_PORT");
+  var caLen: int64 := 0;
+  var caBuf: int64 := mmap(0, 8192, PROT_RW, MAP_ANON, FD_NONE, 0);
+  var caPfad: pchar := env_get("LDAP_CA_DER");
+  if (caPfad != 0 as pchar && tlsPort != 0) {
+    caLen := ReadFile(caPfad, caBuf as pchar, 8192);
+  }
+  if (tlsPort == 0 || caLen <= 0) {
+    Print("tls-umgebung: FEHLER\n");
+  } else {
+    var trust: int64 := mmap(0, 16, PROT_RW, MAP_ANON, FD_NONE, 0);
+    poke64(trust, caBuf);
+    poke64(trust + 8, caLen);
+    var c: LDAPConn := LDAPConnect("127.0.0.1" as int64, tlsPort);
+    var rc: int64 := LDAPSetTLSMitStore(c, trust, 1, "localhost" as pchar);
+    ok("ldaps handschlag", rc == 0 && LDAPIsTLS(c));
+    var br: int64 := LDAPBind(c, "cn=Mufasa,dc=example,dc=com" as pchar, "geheim123" as pchar);
+    Print("bind-rc: "); if (br == 0) { Print("0\n"); } else { Print("ANDERS\n"); }
+    ok("ldaps bind ueber TLS", br == 0);
+    var sr: int64 := LDAPSearch(c, "dc=example,dc=com" as int64, "(objectClass=*)" as int64, LDAP_SCOPE_BASE);
+    var src: int64 := -9;
+    if (sr != 0) { src := LDAPParseSearchResultDone(sr, 8192); }
+    ok("ldaps search ueber TLS", sr != 0 && src == 0);
+    LDAPClose(c);
+  }
+
+  // C. Gegenseite: Klartext-Gegenstelle. Handschlag scheitert, der Socket ist
+  // danach zu, und ein Bind geht NICHT hinaus (Rueckgabe -1, nichts gesendet).
+  var plainPort: int64 := portAus("LDAP_PLAIN_PORT");
+  if (plainPort != 0 && caLen > 0) {
+    var p: LDAPConn := LDAPConnect("127.0.0.1" as int64, plainPort);
+    var anker: int64 := mmap(0, 16, PROT_RW, MAP_ANON, FD_NONE, 0);
+    poke64(anker, caBuf);
+    poke64(anker + 8, caLen);
+    var prc: int64 := LDAPSetTLSMitStore(p, anker, 1, "localhost" as pchar);
+    ok("klartext: handschlag scheitert", prc == LDAP_TLS_HANDSHAKE);
+    ok("klartext: Socket zu", p.connected == 0 && LDAPIsTLS(p) == false);
+    var pb: int64 := LDAPBind(p, "cn=Mufasa,dc=example,dc=com" as pchar, "geheim123" as pchar);
+    ok("klartext: kein Bind gesendet", pb == -1);
+  }
+
+  // D. Abweisungen ohne Hostnamen und ohne Store: Socket zu, kein Bind.
+  var p2Port: int64 := portAus("LDAP_PLAIN_PORT2");
+  var p3Port: int64 := portAus("LDAP_PLAIN_PORT3");
+  if (p2Port != 0 && p3Port != 0) {
+    var ohneHost: LDAPConn := LDAPConnect("127.0.0.1" as int64, p2Port);
+    var r2: int64 := LDAPSetTLSMitStore(ohneHost, ankerAus(caBuf, caLen), 1, 0 as pchar);
+    ok("ohne Host: abgewiesen", r2 == LDAP_TLS_KEIN_HOST);
+    ok("ohne Host: Socket zu", ohneHost.connected == 0);
+    var b2: int64 := LDAPBind(ohneHost, "cn=Mufasa,dc=example,dc=com" as pchar, "geheim123" as pchar);
+    ok("ohne Host: kein Bind gesendet", b2 == -1);
+
+    var ohneStore: LDAPConn := LDAPConnect("127.0.0.1" as int64, p3Port);
+    var r3: int64 := LDAPSetTLSMitStore(ohneStore, 0, 0, "localhost" as pchar);   // kein Anker: n == 0
+    ok("ohne Store: abgewiesen", r3 == LDAP_TLS_KEIN_STORE);
+    ok("ohne Store: Socket zu", ohneStore.connected == 0);
+    var b3: int64 := LDAPBind(ohneStore, "cn=Mufasa,dc=example,dc=com" as pchar, "geheim123" as pchar);
+    ok("ohne Store: kein Bind gesendet", b3 == -1);
+  }
+
+  // E. Parser auf festen Bytes, ohne Netz: SearchResultDone mit Code 0 und 32.
+  //   30 0c 02 01 05 65 07 0a 01 CODE 04 00 04 00
+  var rb: int64 := mmap(0, 64, PROT_RW, MAP_ANON, FD_NONE, 0);
+  poke8(rb, 48); poke8(rb + 1, 12); poke8(rb + 2, 2); poke8(rb + 3, 1); poke8(rb + 4, 5);
+  poke8(rb + 5, 101); poke8(rb + 6, 7); poke8(rb + 7, 10); poke8(rb + 8, 1);
+  poke8(rb + 10, 4); poke8(rb + 11, 0); poke8(rb + 12, 4); poke8(rb + 13, 0);
+  poke8(rb + 9, 32);
+  ok("parser SearchResultDone Code 32", LDAPParseSearchResultDone(rb, 14) == 32);
+  ok("parser LDAPGetResultCode Code 32", LDAPGetResultCode(rb, 14) == 32);
+  poke8(rb + 9, 0);
+  ok("parser SearchResultDone Code 0", LDAPParseSearchResultDone(rb, 14) == 0);
+  return 0;
+}

@@ -27,6 +27,9 @@ pub con YAML_FLOAT: int64 := 3;
 pub con YAML_STRING: int64 := 4;
 pub con YAML_SEQ: int64 := 5;      // sequence (array)
 pub con YAML_MAP: int64 := 6;      // mapping (object)
+// #3346: Fehlerwert der Handle-Funktionen (GetArray, GetObject). Ausserhalb des
+// Wertebereichs eines Handles; 0 bleibt "kein Block", wie bei fehlendem Pfad.
+pub con YAML_FEHLER: int64 := 0 - 1;
 
 // Error codes
 con ERR_YAML_OK: int64 := 0;
@@ -302,7 +305,7 @@ pub fn ParseString(input: pchar): int64 {
 
 // Get value as string (flat top-level key lookup).
 pub fn GetString(doc: int64, path: pchar, default_val: pchar): pchar {
-    if (doc == 0 || path == 0) { return default_val; }
+    if (!_yamlDokOk(doc) || path == 0) { return default_val; }
     var content: pchar := doc as pchar;
     var clen: int64 := StrLen(content);
     var plen: int64 := StrLen(path);
@@ -334,7 +337,7 @@ pub fn GetString(doc: int64, path: pchar, default_val: pchar): pchar {
 
 // Get value as integer
 pub fn GetInt(doc: int64, path: pchar, default_val: int64): int64 {
-    if (doc == 0 || path == 0) { return default_val; }
+    if (!_yamlDokOk(doc) || path == 0) { return default_val; }
     var val: pchar := GetString(doc, path, "");
     if (val == 0 || StrCharAt(val, 0) == 0) { return default_val; }
     var result: int64 := 0;
@@ -351,7 +354,7 @@ pub fn GetInt(doc: int64, path: pchar, default_val: int64): int64 {
 
 // Get value as float
 pub fn GetFloat(doc: int64, path: pchar, default_val: f64): f64 {
-    if (doc == 0 || path == 0) { return default_val; }
+    if (!_yamlDokOk(doc) || path == 0) { return default_val; }
     var val: pchar := GetString(doc, path, "");
     if (val == 0 || StrCharAt(val, 0) == 0) { return default_val; }
     return ParseYamlFloat(val);
@@ -359,7 +362,7 @@ pub fn GetFloat(doc: int64, path: pchar, default_val: f64): f64 {
 
 // Get value as boolean (true/yes/on/1 → true)
 pub fn GetBool(doc: int64, path: pchar, default_val: bool): bool {
-    if (doc == 0 || path == 0) { return default_val; }
+    if (!_yamlDokOk(doc) || path == 0) { return default_val; }
     var val: pchar := GetString(doc, path, "");
     if (val == 0 || StrCharAt(val, 0) == 0) { return default_val; }
     var first: int64 := StrCharAt(val, 0);
@@ -368,16 +371,177 @@ pub fn GetBool(doc: int64, path: pchar, default_val: bool): bool {
     return false;
 }
 
-// Get value as array (sequence)
+// Folge (Block-Stil) unter dem Pfad als Unterdokument mit den Schluesseln "0",
+// "1", ... Gelesen wird ueber GetString(GetArray(d, p), "0"), die Laenge ueber
+// GetArrayLen(d, p). 0 heisst: Pfad fehlt oder hat keinen Block.
 pub fn GetArray(doc: int64, path: pchar): int64 {
-    if (doc == 0) { return 0; }
-    return 0;
+    return _yamlSub(doc, path, 1);
 }
 
-// Get value as object (mapping)
+// Abbildung (Block-Stil) unter dem Pfad als Unterdokument mit dessen Schluesseln
+// auf Einrueckung 0 (GetString(GetObject(d, p), "k")). 0 wie bei GetArray.
 pub fn GetObject(doc: int64, path: pchar): int64 {
-    if (doc == 0) { return 0; }
-    return 0;
+    return _yamlSub(doc, path, 2);
+}
+
+// #3346: Block unter einem Pfad als Unterdokument. art: 1 = Folge, 2 = Abbildung.
+// YAML_FEHLER (-1) bei Flow-Stil, Skalar am Pfad, Folge statt Abbildung (und
+// umgekehrt), verschachtelten Folgeneintraegen und uneinheitlicher Einrueckung.
+// Ein Fehlerwert als Dokument wird danach von jedem Leser laut abgebrochen.
+fn _yamlSub(doc: int64, path: pchar, art: int64): int64 {
+    if (!_yamlDokOk(doc) || path == 0) { return 0; }
+    var content: pchar := doc as pchar;
+    var clen: int64 := StrLen(content);
+    var plen: int64 := StrLen(path);
+    var box: int64 := alloc(8);
+    if (box == 0) { return 0; }
+    poke64(box, 0 - 1);
+    var vstart: int64 := _yamlFindPath(content, clen, path, plen, box);
+    var zeile: int64 := peek64(box);
+    free(box, 8);
+    if (vstart < 0) { return 0; }
+    var first: int64 := StrCharAt(content, vstart);
+    // Flow-Stil, Skalar am Pfad: kein Block, also YAML_FEHLER statt einer leeren Folge.
+    if (first == 91 || first == 123) { return YAML_FEHLER; }
+    if (first != 0 && first != 10 && first != 13 && first != 35) { return YAML_FEHLER; }
+    if (zeile < 0) { return 0; }
+    var eInd: int64 := _yamlIndentAt(content, zeile, clen);
+    var from: int64 := _yamlNextLine(content, zeile, clen);
+    var kz: int64 := from;
+    while (kz < clen && _yamlSkippbar(content, kz, clen)) { kz := _yamlNextLine(content, kz, clen); }
+    if (kz >= clen) { return 0; }
+    var cInd: int64 := _yamlIndentAt(content, kz, clen);
+    if (cInd < eInd) { return 0; }
+    var kc: int64 := StrCharAt(content, kz + cInd);
+    var bis: int64 := 0;
+    if (cInd == eInd) {
+        // Folge ohne Einrueckung (gueltiges YAML): "key:" gefolgt von "- a" auf
+        // derselben Ebene. Ein Schluessel auf dieser Ebene ist dagegen kein Wert.
+        if (kc != 45) { return 0; }
+        bis := _yamlSeqEnde(content, clen, from, eInd);
+    } else {
+        bis := _yamlSubEnde(content, clen, from, eInd);
+    }
+    if (art == 1 && kc != 45) { return YAML_FEHLER; }
+    if (art == 2 && kc == 45) { return YAML_FEHLER; }
+    var n: int64 := _yamlBlockText(content, from, bis, cInd, art, 0);
+    if (n < 0) { return YAML_FEHLER; }
+    var out: int64 := alloc(n + 1);
+    if (out == 0) { return 0; }
+    _yamlBlockText(content, from, bis, cInd, art, out);
+    StrSetChar(out as pchar, n, 0);
+    return out;
+}
+
+// Dokument-Pruefung aller Leser: 0 ist ein leeres Dokument (Aufrufer hat keines),
+// YAML_FEHLER ist ein gemeldeter Fehler, den der Aufrufer hier benutzt hat. Laut.
+fn _yamlDokOk(doc: int64): bool {
+    if (doc == YAML_FEHLER) { panic("std.yaml: Fehlerwert YAML_FEHLER als Dokument benutzt (#3346)"); }
+    return doc != 0;
+}
+
+// Ende einer Folge ohne Einrueckung: Eintraege "- " auf Ebene eInd gehoeren dazu,
+// ein Schluessel auf dieser Ebene beendet sie. Liefert die Position danach.
+fn _yamlSeqEnde(content: pchar, clen: int64, from: int64, eInd: int64): int64 {
+    var p: int64 := from;
+    var ende: int64 := from;
+    while (p < clen) {
+        if (!_yamlSkippbar(content, p, clen)) {
+            var ind: int64 := _yamlIndentAt(content, p, clen);
+            if (ind < eInd) { return ende; }
+            if (ind == eInd && StrCharAt(content, p + ind) != 45) { return ende; }
+            ende := _yamlNextLine(content, p, clen);
+        }
+        p := _yamlNextLine(content, p, clen);
+    }
+    return clen;
+}
+
+// Leer- oder Kommentarzeile (ab Zeilenanfang, Einrueckung zaehlt nicht).
+fn _yamlSkippbar(content: pchar, pos: int64, clen: int64): bool {
+    var c: int64 := StrCharAt(content, pos + _yamlIndentAt(content, pos, clen));
+    return c == 10 || c == 13 || c == 0 || c == 35;
+}
+
+// Ende des Blocks: Anfang der ersten inhaltlichen Zeile mit Einrueckung <= eInd.
+fn _yamlSubEnde(content: pchar, clen: int64, from: int64, eInd: int64): int64 {
+    var p: int64 := from;
+    var ende: int64 := from;
+    while (p < clen) {
+        if (!_yamlSkippbar(content, p, clen)) {
+            if (_yamlIndentAt(content, p, clen) <= eInd) { return ende; }
+            ende := _yamlNextLine(content, p, clen);
+        }
+        p := _yamlNextLine(content, p, clen);
+    }
+    return clen;
+}
+
+fn _yamlPutByte(out: int64, w: int64, b: int64): int64 {
+    if (out != 0) { StrSetChar(out as pchar, w, b); }
+    return w + 1;
+}
+
+fn _yamlPutInt(out: int64, w: int64, v: int64): int64 {
+    var teiler: int64 := 1;
+    while (v / teiler >= 10) { teiler := teiler * 10; }
+    var x: int64 := w;
+    while (teiler >= 1) {
+        x := _yamlPutByte(out, x, 48 + (v / teiler) % 10);
+        teiler := teiler / 10;
+    }
+    return x;
+}
+
+// Schreibt den Block nach out (out == 0: nur die Laenge). Folge: "i: wert" je
+// Eintrag. Abbildung: die Zeilen auf Einrueckung 0 gerueckt. Liefert die Laenge.
+fn _yamlBlockText(content: pchar, from: int64, bis: int64, cInd: int64, art: int64, out: int64): int64 {
+    var w: int64 := 0;
+    var idx: int64 := 0;
+    var p: int64 := from;
+    while (p < bis) {
+        var le: int64 := _yamlLineEnd(content, p, bis);
+        var ind: int64 := _yamlIndentAt(content, p, bis);
+        var c: int64 := StrCharAt(content, p + ind);
+        if (c == 10 || c == 13 || c == 0 || c == 35) {
+            // leer oder Kommentar: nichts ausgeben
+        } else if (art == 1) {
+            if (ind != cInd) { return -1; }
+            if (c != 45) { return -1; }
+            var vs: int64 := p + ind + 1;
+            var ve: int64 := vs;
+            while (ve < le && StrCharAt(content, ve) != 35) { ve := ve + 1; }
+            var vb: int64 := vs;
+            while (vb < ve && StrCharAt(content, vb) == 32) { vb := vb + 1; }
+            var vend: int64 := ve;
+            while (vend > vb && (StrCharAt(content, vend - 1) == 32 || StrCharAt(content, vend - 1) == 9)) { vend := vend - 1; }
+            if (vend == vb) { return -1; }
+            var v0: int64 := StrCharAt(content, vb);
+            if (v0 == 91 || v0 == 123) { return -1; }
+            if (v0 != 34 && v0 != 39) {
+                var q: int64 := vb;
+                while (q + 1 < vend) {
+                    if (StrCharAt(content, q) == 58 && StrCharAt(content, q + 1) == 32) { return -1; }
+                    q := q + 1;
+                }
+            }
+            w := _yamlPutInt(out, w, idx);
+            w := _yamlPutByte(out, w, 58);
+            w := _yamlPutByte(out, w, 32);
+            var k: int64 := vb;
+            while (k < vend) { w := _yamlPutByte(out, w, StrCharAt(content, k)); k := k + 1; }
+            w := _yamlPutByte(out, w, 10);
+            idx := idx + 1;
+        } else {
+            if (ind < cInd) { return -1; }
+            if (ind == cInd && c == 45) { return -1; }
+            var k2: int64 := p + cInd;
+            while (k2 < le) { w := _yamlPutByte(out, w, StrCharAt(content, k2)); k2 := k2 + 1; }
+            w := _yamlPutByte(out, w, 10);
+        }
+        p := _yamlNextLine(content, p, bis);
+    }
+    return w;
 }
 
 // ============================================================================
@@ -386,7 +550,7 @@ pub fn GetObject(doc: int64, path: pchar): int64 {
 
 // Write YAML document to string (copies raw content)
 pub fn WriteString(doc: int64, output: pchar, max_len: int64): int64 {
-    if (doc == 0 || output == 0 || max_len <= 0) { return -1; }
+    if (!_yamlDokOk(doc) || output == 0 || max_len <= 0) { return -1; }
     var content: pchar := doc as pchar;
     var len: int64 := StrLen(content);
     if (len >= max_len) { len := max_len - 1; }
@@ -401,7 +565,7 @@ pub fn WriteString(doc: int64, output: pchar, max_len: int64): int64 {
 
 // Write YAML doc (raw text) to file
 pub fn WriteFile(doc: int64, path: pchar): bool {
-    if (doc == 0 || path == 0) { return false; }
+    if (!_yamlDokOk(doc) || path == 0) { return false; }
     var content: pchar := doc as pchar;
     var len: int64 := StrLen(content);
     if (len == 0) { return false; }
@@ -635,7 +799,7 @@ fn _yamlSetNested(doc: int64, path: pchar, value_str: pchar): int64 {
 // Internal: replace or append "path: value_str\n" in the doc buffer.
 // The doc buffer is assumed to be 65536 bytes (from LoadFile/ParseString).
 fn _yamlSetKey(doc: int64, path: pchar, value_str: pchar): void {
-    if (doc == 0 || path == 0 || value_str == 0) { return; }
+    if (!_yamlDokOk(doc) || path == 0 || value_str == 0) { return; }
     // #1312: Bei einem Pfad mit Punkt legte der Weg unten einen Schluessel
     // WOERTLICH dieses Namens an ("server.host: …" auf oberster Ebene), statt in
     // die Struktur zu schreiben. Ein anschliessendes Get fand weiterhin den
@@ -725,13 +889,13 @@ pub fn SetString(doc: int64, path: pchar, value: pchar): void {
 
 // Set integer value
 pub fn SetInt(doc: int64, path: pchar, value: int64): void {
-    if (doc == 0 || path == 0) { return; }
+    if (!_yamlDokOk(doc) || path == 0) { return; }
     _yamlSetKey(doc, path, IntToStr(value));
 }
 
 // Set float value — 6 decimal places
 pub fn SetFloat(doc: int64, path: pchar, value: f64): void {
-    if (doc == 0 || path == 0) { return; }
+    if (!_yamlDokOk(doc) || path == 0) { return; }
     var buf: int64 := alloc(64);
     if (buf == 0) { return; }
     var bpos: int64 := 0;
@@ -761,7 +925,7 @@ pub fn SetFloat(doc: int64, path: pchar, value: f64): void {
 
 // Set boolean value
 pub fn SetBool(doc: int64, path: pchar, value: bool): void {
-    if (doc == 0 || path == 0) { return; }
+    if (!_yamlDokOk(doc) || path == 0) { return; }
     if (value) { _yamlSetKey(doc, path, "true"); }
     else { _yamlSetKey(doc, path, "false"); }
 }
@@ -782,7 +946,7 @@ pub fn SetObject(doc: int64, path: pchar, keys: pchar, values: pchar, count: int
 
 // Delete key
 pub fn DeleteKey(doc: int64, path: pchar): bool {
-    if (doc == 0 || path == 0) { return false; }
+    if (!_yamlDokOk(doc) || path == 0) { return false; }
     var content: pchar := doc as pchar;
     var clen: int64 := StrLen(content);
     var plen: int64 := StrLen(path);
@@ -867,7 +1031,7 @@ pub fn SaveFile(doc: int64, path: pchar): bool {
 
 // Check if path exists
 pub fn HasPath(doc: int64, path: pchar): bool {
-    if (doc == 0 || path == 0) { return false; }
+    if (!_yamlDokOk(doc) || path == 0) { return false; }
     var content: pchar := doc as pchar;
     var clen: int64 := StrLen(content);
     var plen: int64 := StrLen(path);
@@ -876,7 +1040,7 @@ pub fn HasPath(doc: int64, path: pchar): bool {
 
 // Get type of value at path
 pub fn GetType(doc: int64, path: pchar): int64 {
-    if (doc == 0 || path == 0) { return YAML_NULL; }
+    if (!_yamlDokOk(doc) || path == 0) { return YAML_NULL; }
     var content: pchar := doc as pchar;
     var clen: int64 := StrLen(content);
     var plen: int64 := StrLen(path);
@@ -912,6 +1076,7 @@ pub fn GetType(doc: int64, path: pchar): int64 {
             if (c2 == 10 || c2 == 13 || c2 == 0 || c2 == 35) {
                 nz := _yamlNextLine(content, nz, clen);      // leer/Kommentar
             } else if (ind2 <= eInd) {
+                if (ind2 == eInd && c2 == 45) { return YAML_SEQ; }   // #3346: Folge ohne Einrueckung
                 return YAML_NULL;                            // Block ist leer
             } else if (c2 == 45) {
                 return YAML_SEQ;                             // "- eintrag"
@@ -941,7 +1106,7 @@ pub fn GetType(doc: int64, path: pchar): int64 {
 // Get all top-level keys; writes consecutive null-terminated strings into output.
 // Returns number of keys found (up to max_count).
 pub fn GetKeys(doc: int64, path: pchar, output: pchar, max_count: int64): int64 {
-    if (doc == 0 || output == 0 || max_count <= 0) { return 0; }
+    if (!_yamlDokOk(doc) || output == 0 || max_count <= 0) { return 0; }
     var content: pchar := doc as pchar;
     var clen: int64 := StrLen(content);
     var count: int64 := 0;
@@ -983,7 +1148,7 @@ pub fn GetKeys(doc: int64, path: pchar, output: pchar, max_count: int64): int64 
 
 // Get array length — counts indented "- " lines immediately after the key.
 pub fn GetArrayLen(doc: int64, path: pchar): int64 {
-    if (doc == 0 || path == 0) { return 0; }
+    if (!_yamlDokOk(doc) || path == 0) { return 0; }
     var content: pchar := doc as pchar;
     var clen: int64 := StrLen(content);
     var plen: int64 := StrLen(path);
@@ -1000,7 +1165,8 @@ pub fn GetArrayLen(doc: int64, path: pchar): int64 {
     var scanning: bool := true;
     while (pos < clen && scanning) {
         var c0: int64 := StrCharAt(content, pos);
-        if (c0 == 32 || c0 == 9) {
+        // #3346: "- " auch auf Spalte 0 (Folge ohne Einrueckung unter dem Schluessel)
+        if (c0 == 32 || c0 == 9 || (c0 == 45 && (StrCharAt(content, pos + 1) == 32 || StrCharAt(content, pos + 1) == 9))) {
             var ip: int64 := pos;
             while (ip < clen && (StrCharAt(content, ip) == 32 || StrCharAt(content, ip) == 9)) {
                 ip += 1;

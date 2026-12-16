@@ -2,7 +2,7 @@
 
 > A self-hosting systems programming language focused on native code generation, predictable performance, minimal runtime dependencies, and built-in capability-based security.
 
-![Version](https://img.shields.io/badge/version-v1.3.5E-blue)
+![Version](https://img.shields.io/badge/version-v1.3.5F-blue)
 ![Status](https://img.shields.io/badge/status-self--hosting-success)
 ![Platform](https://img.shields.io/badge/linux-x86__64-success)
 ![Platform](https://img.shields.io/badge/linux-arm64-success)
@@ -335,7 +335,6 @@ The standard library is written entirely in Lyx. All modules are available as so
 | `std.db.sqlite` | SQLite3 (via FFI) |
 | `std.db.mysql` | MySQL/MariaDB client |
 | `std.db.redis` | Redis client |
-| `std.db.redis_simple` | Simplified Redis interface |
 
 ### Document Generation
 

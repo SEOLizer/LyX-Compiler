@@ -34,7 +34,7 @@ import std.alloc;
 //   offset 24: value_len  (int64 — Länge des Werts in Bytes, max. 20)
 // ============================================================================
 
-pub con GATTS_CHAR_DEF_SIZE: int64 := 32;
+pub con GATTS_CHAR_DEF_SIZE: int64 := 40;   // #3347: + Kapazitaet des Wertpuffers (Offset 32)
 
 pub fn GattsCharDefUUID(buf: int64, idx: int64): int64 {
   return peek64(buf + idx * GATTS_CHAR_DEF_SIZE);
@@ -51,6 +51,7 @@ pub fn GattsCharDefValueLen(buf: int64, idx: int64): int64 {
 pub fn GattsCharDefSetValue(buf: int64, idx: int64, ptr: int64, len: int64) {
   poke64(buf + idx * GATTS_CHAR_DEF_SIZE + 16, ptr);
   poke64(buf + idx * GATTS_CHAR_DEF_SIZE + 24, len);
+  poke64(buf + idx * GATTS_CHAR_DEF_SIZE + 32, len);   // Kapazitaet = Startlaenge
 }
 
 // ============================================================================
@@ -90,6 +91,14 @@ fn _gs_write_str(buf: int64, pos: int64, s: int64, slen: int64): int64 {
   pos += slen;
   poke8(buf + pos, 0); pos := pos + 1;
   return pos;
+}
+
+// Header-Feld vom Typ 's' (Code, Variante "s", Wert); pos muss 8-aligned sein
+fn _gs_write_field_s(buf: int64, pos: int64, code: int64, s: int64, slen: int64): int64 {
+  poke8(buf + pos, code); poke8(buf + pos + 1, 1);
+  poke8(buf + pos + 2, 115); poke8(buf + pos + 3, 0);
+  pos := pos + 4;
+  return _gs_write_str(buf, pos, s, slen);
 }
 
 // D-Bus-Signatur schreiben: [byte len][bytes][NUL]
@@ -343,6 +352,7 @@ fn _gs_build_managed_objects(outBuf: int64, svcUUID: int64,
 // D-Bus METHOD_RETURN senden
 // ============================================================================
 fn _gs_send_method_return(fd: int64, replySerial: int64,
+                          dsn: int64, dsl: int64,
                           body: int64, bodyLen: int64,
                           sig: int64, sigLen: int64): int64 {
   var hdrBuf: int64 := alloc(256);
@@ -373,6 +383,13 @@ fn _gs_send_method_return(fd: int64, replySerial: int64,
   p += 4;
   p := _gs_align4(hdrBuf, p);
   p := _gs_w32(hdrBuf, p, replySerial);
+
+  // DESTINATION = Absender des Aufrufs. Ohne dieses Feld kann der Bus die Antwort
+  // nicht zustellen: der Aufrufer wartet bis zum Timeout (NoReply).
+  if (dsl > 0) {
+    p := _gs_align8(hdrBuf, p);
+    p := _gs_write_field_s(hdrBuf, p, DBUS_HDR_DESTINATION, dsn, dsl);
+  }
 
   if (bodyLen > 0 && sigLen > 0) {
     p := _gs_align8(hdrBuf, p);
@@ -472,14 +489,12 @@ pub fn GattServerRegister(dbusFd: int64,
   poke8(msgBuf+hp, DBUS_HDR_SIGNATURE); poke8(msgBuf+hp+1,1); poke8(msgBuf+hp+2,103); poke8(msgBuf+hp+3,0);
   hp += 4;
   hp := _gs_write_sig(msgBuf, hp, sigV, 6);
-  hp := _gs_align8(msgBuf, hp);
-
-  // Header-Felder-Länge
+  // Header-Feldlaenge OHNE Padding zum Body (das Padding ist kein Feld; stand es
+  // in der Laenge, las der Bus ein Nullbyte als Feld und trennte die Verbindung)
   var fieldsLen: int64 := hp - 16;
   poke8(msgBuf+12, fieldsLen & 0xFF); poke8(msgBuf+13, (fieldsLen >> 8) & 0xFF);
   poke8(msgBuf+14, 0); poke8(msgBuf+15, 0);
-
-  // Sende Header + Body
+  hp := _gs_align8(msgBuf, hp);
   sys_write(dbusFd, msgBuf, hp);
   sys_write(dbusFd, bodyBuf, bodyLen);
   free(msgBuf, 512);
@@ -510,6 +525,126 @@ pub fn GattServerRegister(dbusFd: int64,
 // svcUUID:   16-Bit-Service-UUID
 // Rückgabe:  0 = GetManagedObjects, 1 = Read, 2 = Write, 3 = StartNotify,
 //            4 = StopNotify, -1 = Fehler/Unbekannt
+// Kapazitaet und Laenge eines Charakteristik-Werts. WriteValue schreibt nur bis
+// zur Kapazitaet (Startlaenge) und setzt die Laenge auf die geschriebene Groesse.
+pub fn GattsCharDefCap(buf: int64, idx: int64): int64 {
+  return peek64(buf + idx * GATTS_CHAR_DEF_SIZE + 32);
+}
+pub fn GattsCharDefSetLen(buf: int64, idx: int64, len: int64) {
+  poke64(buf + idx * GATTS_CHAR_DEF_SIZE + 24, len);
+}
+
+fn _gs_strlen(s: int64): int64 {
+  var n: int64 := 0;
+  while (peek8(s + n) != 0) { n := n + 1; }
+  return n;
+}
+
+// Gleich mit einem NUL-terminierten Literal?
+fn _gs_streq(p: int64, plen: int64, lit: int64): bool {
+  if (plen != _gs_strlen(lit)) { return false; }
+  var i: int64 := 0;
+  while (i < plen) {
+    if (peek8(p + i) != peek8(lit + i)) { return false; }
+    i := i + 1;
+  }
+  return true;
+}
+
+// Liest die Header-Felder einer Nachricht. out (56 Byte): PATH-Zeiger, PATH-Laenge,
+// MEMBER-Zeiger, MEMBER-Laenge, Body-Offset, SENDER-Zeiger, SENDER-Laenge.
+// Rueckgabe 1 bei sauberem Parse.
+// Unbekannte Feldtypen brechen ab (0), statt zu raten.
+fn _gs_parse_hdr(buf: int64, n: int64, out: int64): int64 {
+  var fl: int64 := peek8(buf+12) | (peek8(buf+13) << 8) | (peek8(buf+14) << 16) | (peek8(buf+15) << 24);
+  var fend: int64 := 16 + fl;
+  if (fend > n) { return 0; }
+  var i: int64 := 0;
+  while (i < 7) { poke64(out + i * 8, 0); i := i + 1; }
+  var p: int64 := 16;
+  while (p < fend) {
+    p := (p + 7) & (0 - 8);            // STRUCT-Ausrichtung
+    if (p >= fend) { break; }
+    var code: int64 := peek8(buf + p);
+    var sl: int64 := peek8(buf + p + 1);
+    var st: int64 := peek8(buf + p + 2);   // Typ der Variante
+    var vp: int64 := p + 3 + sl;           // Wert beginnt hinter Signatur und NUL
+    if (st == 115 || st == 111) {          // 's' / 'o': Ausrichtung 4, u32-Laenge
+      vp := (vp + 3) & (0 - 4);
+      var sln: int64 := peek8(buf+vp) | (peek8(buf+vp+1) << 8) | (peek8(buf+vp+2) << 16) | (peek8(buf+vp+3) << 24);
+      if (code == 1) { poke64(out, buf + vp + 4); poke64(out + 8, sln); }
+      if (code == 3) { poke64(out + 16, buf + vp + 4); poke64(out + 24, sln); }
+      if (code == 7) { poke64(out + 40, buf + vp + 4); poke64(out + 48, sln); }
+      p := vp + 4 + sln + 1;
+    } else if (st == 103) {                // 'g': Ein-Byte-Laenge, keine Ausrichtung
+      p := vp + 1 + peek8(buf + vp) + 1;
+    } else if (st == 117) {                // 'u'
+      p := ((vp + 3) & (0 - 4)) + 4;
+    } else {
+      return 0;
+    }
+    if (p > fend) { return 0; }
+  }
+  if (peek64(out + 16) == 0) { return 0; }
+  poke64(out + 32, (fend + 7) & (0 - 8));
+  return 1;
+}
+
+// Charakteristik-Index aus "/com/lyx/gatt/service0/charN" (N = Dezimalzahl), sonst -1.
+fn _gs_char_index(pp: int64, plen: int64, charCount: int64): int64 {
+  var base: int64 := "/com/lyx/gatt/service0/char"c as int64;
+  var blen: int64 := _gs_strlen(base);
+  if (plen <= blen) { return -1; }
+  var i: int64 := 0;
+  while (i < blen) {
+    if (peek8(pp + i) != peek8(base + i)) { return -1; }
+    i := i + 1;
+  }
+  var idx: int64 := 0;
+  var d: int64 := blen;
+  while (d < plen) {
+    var c: int64 := peek8(pp + d);
+    if (c < 48 || c > 57) { return -1; }
+    idx := idx * 10 + (c - 48);
+    d := d + 1;
+  }
+  if (idx >= charCount) { return -1; }
+  return idx;
+}
+
+// Fehlerantwort (ERROR-Nachricht ohne Body) auf den Aufruf mit replySerial.
+fn _gs_send_error(fd: int64, replySerial: int64, dsn: int64, dsl: int64, errName: int64): int64 {
+  var hdr: int64 := alloc(256);
+  if (hdr == 0) { return -1; }
+  poke8(hdr + 0, 108);
+  poke8(hdr + 1, DBUS_TYPE_ERROR);
+  poke8(hdr + 2, 0);
+  poke8(hdr + 3, 1);
+  poke8(hdr + 4, 0); poke8(hdr + 5, 0); poke8(hdr + 6, 0); poke8(hdr + 7, 0);
+  poke8(hdr + 8, 100); poke8(hdr + 9, 0); poke8(hdr + 10, 0); poke8(hdr + 11, 0);
+  var p: int64 := 16;
+  p := _gs_align8(hdr, p);
+  poke8(hdr + p, DBUS_HDR_ERROR_NAME); poke8(hdr + p + 1, 1);
+  poke8(hdr + p + 2, 115); poke8(hdr + p + 3, 0);
+  p += 4;
+  p := _gs_write_str(hdr, p, errName, _gs_strlen(errName));
+  p := _gs_align8(hdr, p);
+  poke8(hdr + p, DBUS_HDR_REPLY_SERIAL); poke8(hdr + p + 1, 1);
+  poke8(hdr + p + 2, 117); poke8(hdr + p + 3, 0);
+  p += 4;
+  p := _gs_align4(hdr, p);
+  p := _gs_w32(hdr, p, replySerial);
+  p := _gs_align8(hdr, p);
+  p := _gs_write_field_s(hdr, p, DBUS_HDR_DESTINATION, dsn, dsl);
+  var fl: int64 := p - 16;
+  poke8(hdr + 12, fl & 0xFF); poke8(hdr + 13, (fl >> 8) & 0xFF);
+  poke8(hdr + 14, 0); poke8(hdr + 15, 0);
+  p := _gs_align8(hdr, p);
+  sys_write(fd, hdr, p);
+  free(hdr, 256);
+  return 0;
+}
+
 // ============================================================================
 pub fn GattServerHandleNext(fd: int64, svcUUID: int64,
                              charDefs: int64, charCount: int64): int64 {
@@ -525,115 +660,77 @@ pub fn GattServerHandleNext(fd: int64, svcUUID: int64,
   var result: int64 := -1;
 
   if (msgType == DBUS_TYPE_METHOD_CALL) {
-    // Member-Name aus Header-Feldern suchen (Heuristik: Byte-Suche nach ASCII)
-    // "GetManagedObjects" (17), "ReadValue" (9), "WriteValue" (10),
-    // "StartNotify" (11), "StopNotify" (10)
-    var found: int64 := 0;
+    // Header lesen: PATH und MEMBER aus den Header-Feldern, nicht per Bytesuche.
+    var hd: int64 := alloc(56);
+    if (hd != 0 && _gs_parse_hdr(recvBuf, n, hd) == 1) {
+      var dsn: int64 := peek64(hd + 40);
+      var dsl: int64 := peek64(hd + 48);
+      var idx: int64 := _gs_char_index(peek64(hd), peek64(hd + 8), charCount);
+      var mp: int64 := peek64(hd + 16);
+      var ml: int64 := peek64(hd + 24);
+      var bodyOff: int64 := peek64(hd + 32);
 
-    // GetManagedObjects?
-    var i: int64 := 16;
-    while (i < n - 17 && found == 0) {
-      if (peek8(recvBuf+i)==71 && peek8(recvBuf+i+1)==101 &&
-          peek8(recvBuf+i+2)==116 && peek8(recvBuf+i+3)==77) {
-        // "GetM..." — likely GetManagedObjects
+      if (_gs_streq(mp, ml, "GetManagedObjects"c as int64)) {
         var bodyBuf: int64 := alloc(4096);
         if (bodyBuf != 0) {
           var bodyLen: int64 := _gs_build_managed_objects(bodyBuf, svcUUID, charDefs, charCount);
           var sig: int64 := "a{oa{sa{sv}}}"c as int64;
-          _gs_send_method_return(fd, serial, bodyBuf, bodyLen, sig, 13);
+          _gs_send_method_return(fd, serial, dsn, dsl, bodyBuf, bodyLen, sig, 13);
           free(bodyBuf, 4096);
         }
-        result := 0; found := 1;
-      }
-      i += 1;
-    }
-
-    // ReadValue?
-    i := 16;
-    while (i < n - 9 && found == 0) {
-      if (peek8(recvBuf+i)==82 && peek8(recvBuf+i+1)==101 &&
-          peek8(recvBuf+i+2)==97 && peek8(recvBuf+i+3)==100 &&
-          peek8(recvBuf+i+4)==86) {
-        // "ReadV..." — ReadValue
-        // Antworte mit Wert von char0 (vereinfacht: erstes Char)
-        var vptr: int64 := GattsCharDefValuePtr(charDefs, 0);
-        var vlen: int64 := GattsCharDefValueLen(charDefs, 0);
-        if (vptr != 0 && vlen > 0) {
-          // Body: ay (byte array) mit dem Wert
+        result := 0;
+      } else if (_gs_streq(mp, ml, "ReadValue"c as int64)) {
+        result := -1;
+        if (idx < 0) {
+          _gs_send_error(fd, serial, dsn, dsl, "org.freedesktop.DBus.Error.UnknownObject"c as int64);
+        } else {
+          result := 1;
+          // Antwort: ay = [uint32 len][bytes]; leerer Wert ist ein Array der Laenge 0
+          var vptr: int64 := GattsCharDefValuePtr(charDefs, idx);
+          var vlen: int64 := GattsCharDefValueLen(charDefs, idx);
           var rspBody: int64 := alloc(vlen + 8);
           if (rspBody != 0) {
-            var bp: int64 := 0;
-            bp := _gs_w32(rspBody, bp, vlen);
+            var bp: int64 := _gs_w32(rspBody, 0, vlen);
             var vi: int64 := 0;
             while (vi < vlen) { poke8(rspBody+bp+vi, peek8(vptr+vi)); vi := vi + 1; }
             bp += vlen;
-            var sigAY: int64 := "ay"c as int64;
-            _gs_send_method_return(fd, serial, rspBody, bp, sigAY, 2);
+            _gs_send_method_return(fd, serial, dsn, dsl, rspBody, bp, "ay"c as int64, 2);
             free(rspBody, vlen + 8);
           }
+        }
+      } else if (_gs_streq(mp, ml, "WriteValue"c as int64)) {
+        // Body: ay (Wert) und a{sv} (Optionen). Der Wert steht vorn im Body.
+        var dataLen: int64 := -1;
+        if (idx >= 0 && bodyOff + 4 <= n) {
+          dataLen := peek8(recvBuf+bodyOff) | (peek8(recvBuf+bodyOff+1) << 8) |
+                     (peek8(recvBuf+bodyOff+2) << 16) | (peek8(recvBuf+bodyOff+3) << 24);
+        }
+        result := -1;
+        if (idx < 0) {
+          _gs_send_error(fd, serial, dsn, dsl, "org.freedesktop.DBus.Error.UnknownObject"c as int64);
+        } else if (dataLen < 0 || bodyOff + 4 + dataLen > n || dataLen > GattsCharDefCap(charDefs, idx)) {
+          // Zu lang oder abgeschnitten: abweisen, nicht stillschweigend kuerzen
+          _gs_send_error(fd, serial, dsn, dsl, "org.bluez.Error.Failed"c as int64);
         } else {
-          // Leere Antwort
-          _gs_send_method_return(fd, serial, 0, 0, 0, 0);
+          var vptr: int64 := GattsCharDefValuePtr(charDefs, idx);
+          var di: int64 := 0;
+          while (di < dataLen) { poke8(vptr + di, peek8(recvBuf + bodyOff + 4 + di)); di += 1; }
+          GattsCharDefSetLen(charDefs, idx, dataLen);
+          _gs_send_method_return(fd, serial, dsn, dsl, 0, 0, 0, 0);
+          result := 2;
         }
-        result := 1; found := 1;
+      } else if (_gs_streq(mp, ml, "StartNotify"c as int64)) {
+        if (idx < 0) { _gs_send_error(fd, serial, dsn, dsl, "org.freedesktop.DBus.Error.UnknownObject"c as int64); result := -1; }
+        else { _gs_send_method_return(fd, serial, dsn, dsl, 0, 0, 0, 0); result := 3; }
+      } else if (_gs_streq(mp, ml, "StopNotify"c as int64)) {
+        if (idx < 0) { _gs_send_error(fd, serial, dsn, dsl, "org.freedesktop.DBus.Error.UnknownObject"c as int64); result := -1; }
+        else { _gs_send_method_return(fd, serial, dsn, dsl, 0, 0, 0, 0); result := 4; }
+      } else {
+        _gs_send_error(fd, serial, dsn, dsl, "org.freedesktop.DBus.Error.UnknownMethod"c as int64);
+        result := -1;
       }
-      i += 1;
     }
-
-    // WriteValue?
-    i := 16;
-    while (i < n - 10 && found == 0) {
-      if (peek8(recvBuf+i)==87 && peek8(recvBuf+i+1)==114 &&
-          peek8(recvBuf+i+2)==105 && peek8(recvBuf+i+3)==116 &&
-          peek8(recvBuf+i+4)==101 && peek8(recvBuf+i+5)==86) {
-        // "WriteV..." — WriteValue
-        // Body enthält ay-Daten; einfaches Schreiben in char0
-        var vptr: int64 := GattsCharDefValuePtr(charDefs, 0);
-        if (vptr != 0) {
-          // Suche ay-Daten im Body (nach Header-Ende)
-          var hdrFieldsLen: int64 := peek8(recvBuf+12) | (peek8(recvBuf+13) << 8);
-          var bodyOff: int64 := (16 + hdrFieldsLen + 7) & (0 - 8);
-          if (bodyOff + 4 <= n) {
-            var dataLen: int64 := peek8(recvBuf+bodyOff) | (peek8(recvBuf+bodyOff+1) << 8) |
-                                  (peek8(recvBuf+bodyOff+2) << 16) | (peek8(recvBuf+bodyOff+3) << 24);
-            var maxLen: int64 := GattsCharDefValueLen(charDefs, 0);
-            if (dataLen > maxLen) { dataLen := maxLen; }
-            var di: int64 := 0;
-            while (di < dataLen && bodyOff + 4 + di < n) {
-              poke8(vptr + di, peek8(recvBuf + bodyOff + 4 + di));
-              di += 1;
-            }
-          }
-        }
-        _gs_send_method_return(fd, serial, 0, 0, 0, 0);
-        result := 2; found := 1;
-      }
-      i += 1;
-    }
-
-    // StartNotify?
-    i := 16;
-    while (i < n - 11 && found == 0) {
-      if (peek8(recvBuf+i)==83 && peek8(recvBuf+i+1)==116 &&
-          peek8(recvBuf+i+2)==97 && peek8(recvBuf+i+3)==114 &&
-          peek8(recvBuf+i+4)==116 && peek8(recvBuf+i+5)==78) {
-        _gs_send_method_return(fd, serial, 0, 0, 0, 0);
-        result := 3; found := 1;
-      }
-      i += 1;
-    }
-
-    // StopNotify?
-    i := 16;
-    while (i < n - 10 && found == 0) {
-      if (peek8(recvBuf+i)==83 && peek8(recvBuf+i+1)==116 &&
-          peek8(recvBuf+i+2)==111 && peek8(recvBuf+i+3)==112 &&
-          peek8(recvBuf+i+4)==78) {
-        _gs_send_method_return(fd, serial, 0, 0, 0, 0);
-        result := 4; found := 1;
-      }
-      i += 1;
-    }
+    if (hd != 0) { free(hd, 56); }
   }
 
   free(recvBuf, 4096);

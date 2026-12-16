@@ -19,6 +19,7 @@ unit std.hardware.bluetooth_dbus;
 
 import std.hardware.bluetooth_types;
 import std.alloc;
+import std.env;
 
 // D-Bus libc-Funktion für UID-Abfrage
 extern fn getuid(): int64 link "libc.so.6";
@@ -52,6 +53,21 @@ pub con DBUS_BUS:         int64 := 0;  // "org.freedesktop.DBus"
 // ============================================================================
 // Interne Helfer: D-Bus-Nachrichtenbau
 // ============================================================================
+fn _dbus_strlen(s: int64): int64 {
+  var n: int64 := 0;
+  while (peek8(s + n) != 0) { n := n + 1; }
+  return n;
+}
+
+fn _dbus_hasprefix(s: int64, prefix: int64): bool {
+  var i: int64 := 0;
+  while (peek8(prefix + i) != 0) {
+    if (peek8(s + i) != peek8(prefix + i)) { return false; }
+    i := i + 1;
+  }
+  return true;
+}
+
 
 fn _dbus_hex(n: int64): int64 {
   if (n < 10) { return n + 48; }
@@ -181,6 +197,63 @@ fn _dbus_build_call(buf: int64, serial: int64,
   // body_length ins Fixed-Header schreiben (bleibt 0)
 
   return bodyStart;   // Gesamtlänge der Nachricht
+}
+
+// ============================================================================
+// METHOD_CALL mit genau EINEM Argument vom Typ 'o' (Objektpfad), z.B.
+// UnregisterAdvertisement(o). Gesendet wird die vollstaendige Nachricht,
+// Header-Feld SIGNATURE = "o", Body = uint32-Laenge + Pfad + NUL.
+// Rueckgabe: Nachrichtentyp der Antwort (2 = RETURN, 3 = ERROR), 0 bei Fehler.
+// ============================================================================
+pub fn BlueZCallObjArg(fd: int64, serial: int64,
+                       path: int64, pathLen: int64,
+                       iface: int64, member: int64,
+                       arg: int64, argLen: int64): int64 {
+  var msg: int64 := alloc(512);
+  if (msg == 0) { return 0; }
+  var dest: int64 := "org.bluez"c as int64;
+
+  poke8(msg + 0, 108);
+  poke8(msg + 1, DBUS_TYPE_METHOD_CALL);
+  poke8(msg + 2, 0);
+  poke8(msg + 3, 1);
+  poke8(msg + 8, serial & 0xFF);
+  poke8(msg + 9, (serial >> 8) & 0xFF);
+  poke8(msg + 10, 0); poke8(msg + 11, 0);
+
+  var p: int64 := 16;
+  p := _dbus_write_field_str(msg, p, DBUS_HDR_PATH, 111, path, pathLen);
+  p := _dbus_align8(p);
+  p := _dbus_write_field_str(msg, p, DBUS_HDR_INTERFACE, 115, iface, _dbus_strlen(iface));
+  p := _dbus_align8(p);
+  p := _dbus_write_field_str(msg, p, DBUS_HDR_MEMBER, 115, member, _dbus_strlen(member));
+  p := _dbus_align8(p);
+  p := _dbus_write_field_str(msg, p, DBUS_HDR_DESTINATION, 115, dest, 9);
+  p := _dbus_align8(p);
+  // SIGNATURE ('g'): Feldcode 8, Variante 'g' mit Wert "o"
+  poke8(msg + p, DBUS_HDR_SIGNATURE); poke8(msg + p + 1, 1); poke8(msg + p + 2, 103); poke8(msg + p + 3, 0);
+  p += 4;
+  poke8(msg + p, 1); poke8(msg + p + 1, 111); poke8(msg + p + 2, 0);
+  p += 3;
+
+  poke8(msg + 12, (p - 16) & 0xFF); poke8(msg + 13, ((p - 16) >> 8) & 0xFF);
+  poke8(msg + 14, 0); poke8(msg + 15, 0);
+
+  var bodyStart: int64 := _dbus_align8(p);
+  while (p < bodyStart) { poke8(msg + p, 0); p += 1; }
+  p := _dbus_write_str(msg, p, arg, argLen);
+  var bodyLen: int64 := p - bodyStart;
+  poke8(msg + 4, bodyLen & 0xFF); poke8(msg + 5, (bodyLen >> 8) & 0xFF);
+  poke8(msg + 6, 0); poke8(msg + 7, 0);
+
+  sys_write(fd, msg, p);
+  free(msg, 512);
+
+  var rsp: int64 := alloc(512);
+  if (rsp == 0) { return 0; }
+  var t: int64 := _dbus_recv_reply(fd, rsp, 512, 0, 0);
+  free(rsp, 512);
+  return t;
 }
 
 // ============================================================================
@@ -373,9 +446,16 @@ pub fn BlueZOpenConnection(): int64 {
   var fd: int64 := sys_socket(1, 1, 0);  // AF_UNIX=1, SOCK_STREAM=1
   if (fd < 0) { return -1; }
 
-  // sockaddr_un für /var/run/dbus/system_bus_socket
+  // sockaddr_un für /var/run/dbus/system_bus_socket. Wie libdbus honoriert
+  // DBUS_SYSTEM_BUS_ADDRESS den Pfad, falls "unix:path=..." gesetzt ist.
+  // Ohne diesen Weg lief jeder Test gegen den echten Systembus des Rechners.
   var sockPath: int64 := "/var/run/dbus/system_bus_socket"c as int64;
   var pathLen: int64 := 31;
+  var envAddr: int64 := EnvLookupRaw("DBUS_SYSTEM_BUS_ADDRESS"c) as int64;
+  if (envAddr != 0 && _dbus_hasprefix(envAddr, "unix:path="c as int64)) {
+    sockPath := envAddr + 10;
+    pathLen := _dbus_strlen(sockPath);
+  }
   var addrLen: int64 := 2 + pathLen + 1;
   var addr: int64 := alloc(addrLen);
   if (addr == 0) { sys_close(fd); return -1; }

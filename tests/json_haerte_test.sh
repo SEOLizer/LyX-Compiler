@@ -194,7 +194,7 @@ fi
 # #1435 — parseValue meldet, was es gelesen hat
 # ===========================================================================
 
-out "#1435: Objekt leert den Puffer, Muell meldet -1" 'import std.io;
+out "#1435/#3346: Objekt liegt verbatim im Puffer, Muell meldet -1" 'import std.io;
 import std.json;
 import std.alloc;
 import std.string;
@@ -207,7 +207,7 @@ fn main(): int64 {
   PrintStr(IntToStr(parseValue(d as pchar, "Muell"c))); PrintStr(" ");
   PrintLn(IntToStr(parseValue(d as pchar, "42"c)));
   return 0;
-}' "3:x 5: -1 2"
+}' '3:x 5:{"a":1} -1 2'
 
 out "#1435: die uebrigen Typen bleiben unveraendert" 'import std.io;
 import std.json;

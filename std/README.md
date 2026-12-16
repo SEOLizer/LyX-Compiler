@@ -63,7 +63,6 @@ This directory contains standardized units serving as a comprehensive library fo
 
 | `std/db/mysql` | MySQL/MariaDB client (Wire Protocol, Prepared Statements, Transactions) |
 | `std/db/redis` | Redis client (full command set) |
-| `std/db/redis_simple` | Simplified Redis client |
 | `std/db/sqlite` | SQLite3 client (libsqlite3 FFI — Open/Close/Exec, Prepared Statements, Transactions, Blob) |
 
 | `std/qt5_core` | Qt5 Core types, constants, application wrapper |
@@ -703,8 +702,10 @@ Hash functions for data structures, integrity and passwords.
 - `HashSHA3_512(data: pchar): int64` - SHA-3-512
 - `HashSHA3_256Hex(data: pchar): pchar` - SHA-3-256 as hex
 - `HashKeccak(data: pchar): int64` - Raw Keccak-1600
-- `HashSHAKE128(data: pchar, output_bits: int64): int64` - SHAKE128 XOF
-- `HashSHAKE256(data: pchar, output_bits: int64): int64` - SHAKE256 XOF
+- `HashSHAKE128(data: pchar, output_bits: int64): int64` - SHAKE128, nur 8..64 Bit in Vielfachen von 8 (sonst 0 als Fehlerwert)
+- `HashSHAKE128Bytes(data: pchar, outBuf: int64, outBytes: int64): bool` - SHAKE128 mit beliebiger Laenge (outBytes >= 1)
+- `HashSHAKE256(data: pchar, output_bits: int64): int64` - SHAKE256, wie HashSHAKE128
+- `HashSHAKE256Bytes(data: pchar, outBuf: int64, outBytes: int64): bool` - SHAKE256 mit beliebiger Laenge
 - `HashBLAKE3(data: pchar): int64` - BLAKE3 (fast)
 - `HashBLAKE3Hex(data: pchar): pchar` - BLAKE3 as hex
 
@@ -736,26 +737,25 @@ Hash functions for data structures, integrity and passwords.
 - `HashPBKDF2Default(password, salt: pchar): int64` - PBKDF2 with default iterations
 - `HashPBKDF2Hex(password, salt: pchar, iterations: int64): pchar` - PBKDF2 as hex
 - `HashBCrypt(password: pchar, cost: int64): int64` - bcrypt
-- `HashBCryptHex(password: pchar, cost: int64): pchar` - bcrypt as hex
-- `HashBCryptFormatted(password: pchar, cost: int64): pchar` - bcrypt formatted ($2a$...)
-- `BCryptVerify(password: pchar, hash: int64): bool` - Verify bcrypt
-- `HashArgon2d/i/id(password, salt: pchar, memory, iterations, parallelism): int64` - Argon2
-- `HashArgon2(password, salt: pchar): int64` - Argon2id (default)
+- `HashBCryptStr(password: pchar, cost: int64, outBuf: int64): bool` - bcrypt-Zeichenkette in outBuf (64 Byte), cost 4..31
+- `HashBCryptWithSalt(password: pchar, salt: pchar, cost: int64): int64` - bcrypt mit eigenem Salz (die ersten 16 Byte, sonst 0)
+- `HashBCryptFormatted(password: pchar, cost: int64): pchar` - bcrypt-Zeichenkette ($2b$...), 0 bei Fehler, Freigabe free(p, 64)
+- `BCryptVerify(password: pchar, hash: pchar): bool` - Pruefen gegen eine bcrypt-Zeichenkette
+- `BCryptVerifyStr(password: pchar, stored: pchar): bool` - dasselbe, crypt()-Form
+- `HashArgon2(password, salt: pchar): int64` - Argon2id ueber libsodium, feste Parameter, erste 8 Byte (0 bei Fehler)
 - `HashArgon2Hex(password, salt: pchar): pchar` - Argon2 as hex
 - `HashArgon2Formatted(password, salt: pchar): pchar` - Argon2 formatted
-- `Argon2Verify(password: pchar, hash: int64): bool` - Verify Argon2
-- `HashScrypt(password, salt: pchar, n, r, p: int64): int64` - Scrypt
-- `HashScryptDefault(password, salt: pchar): int64` - Scrypt with default parameters
-- `HashScryptHex(password, salt: pchar): pchar` - Scrypt as hex
+- `Argon2VerifyFormatted(stored: pchar, password: pchar): bool` - Pruefen gegen die Argon2id-Zeichenkette
+- scrypt und Argon2d/Argon2i sind nicht implementiert: die Namen existieren nicht mehr (Aufruf scheitert beim Uebersetzen)
 
 ### Password Utilities
 - `ComparePasswordHashes(hash1, hash2: int64): bool` - Constant-time comparison
-- `GenerateSalt(len: int64): int64` - Generate salt
+- `GenerateSalt(len: int64): int64` - Zufallssalz aus len Bytes (1..8); 0 bei ungueltigem len oder RNG-Ausfall
 - `PasswordStrength(password: pchar): int64` - Strength score (0-4)
 
 ### Utilities
 - `HashTableIndex(key: pchar, table_size: int64): int64` - Hash table index
-- `VerifyHash(data: pchar, algorithm: int64, expected_hex: pchar): bool` - Verify hash
+- `VerifyHash(data: pchar, algorithm: int64, expected_hex: pchar): bool` - Verify hash: 1 MD5, 2 BLAKE3, 3 SHA-256 (4 und 5 abgewiesen, siehe Folge-Issue); Hex ohne Gross-/Kleinunterschied, Laenge muss passen, leer ist falsch
 
 ### Utilities
 - `HashTableIndex(key: pchar, table_size: int64): int64` - Hash table index
@@ -1256,7 +1256,7 @@ JSON parser and serializer for Lyx.
 
 ### Parsing
 - `parseArray(dest, src: pchar): int64` - Parse JSON array to pipe-separated string
-- `parseValue(dest, src: pchar): int64` - Parse single JSON value (returns type)
+- `parseValue(dest, src: pchar): int64` - Parse single JSON value (returns type). Objekte liegen verbatim in `dest` (geprueft per JsonParse); ungueltige Objekte liefern `JSON_INVALID` (#3346). Zugriff auf Objektfelder ueber `JsonParse`/`JsonGet`
 - `toArray(dest, json_str: pchar): pchar` - Convenience wrapper for parseArray
 
 ### Serialization
@@ -1397,13 +1397,16 @@ HTML utilities for web applications.
 
 ## std/xml.lyx
 
-XML parser and generator with full bidirectionality.
+XML parser and generator. Lesen und Schreiben sind nicht symmetrisch: Attribute
+werden beim Parsen nur fuer das Wurzelelement gelesen (`GetRootAttribute`, #3346),
+Attribute tieferer Elemente sind noch nicht lesbar.
 
 ### Types
 - `XML_NODE_ELEMENT`, `XML_NODE_TEXT`, `XML_NODE_CDATA`, `XML_NODE_COMMENT`
 
 ### Parsing
 - `ParseString(input, output: pchar): int64` - Parse XML
+- `GetRootAttribute(input, name, output: pchar, outMax: int64): int64` - Attribut des Wurzelelements (Name exakt); Laenge des Werts, 0 leer, -1 fehlt, -2 Puffer zu klein, -3 unbekannte Entity, -4 Fehler im Starttag (#3346)
 - `XMLToArray(xml, output: pchar, outMax: int64): int64` - XML in eine flache Folge von Name/Text-Paaren; Zahl der Eintraege, 0 ungueltig, -1 Puffer zu klein (#2971)
 
 ### Generation
@@ -1444,6 +1447,9 @@ YAML parser and generator for configuration files.
 - `GetInt(doc, path: pchar, default: int64): int64` - Integer value
 - `GetFloat(doc, path: pchar, default: f64): f64` - Float value
 - `GetBool(doc, path: pchar, default: bool): bool` - Boolean value
+- `GetArray(doc, path: pchar): int64` - Block-Folge als Unterdokument mit den Schluesseln `"0"`, `"1"`, ...; lesen mit `GetString(arr, "0", default)`, Laenge mit `GetArrayLen(doc, path)`. 0 bei fehlendem Pfad oder leerem Wert (#3346)
+- `GetObject(doc, path: pchar): int64` - Block-Abbildung als Unterdokument (`GetString(obj, "k", default)`, auch `"n.deep"`); 0 wie bei GetArray (#3346)
+- `YAML_FEHLER` (-1, #3346) bei Flow-Stil (`[..]`, `{..}`), einem Skalar am Pfad, einer Folge statt Abbildung (und umgekehrt), verschachtelten Folgeneintraegen und uneinheitlicher Einrueckung. Eine Folge ohne Einrueckung unter dem Schluessel (`key:` gefolgt von `- a` auf gleicher Ebene) wird gelesen. Ein Fehlerwert als Dokument an einen Leser bricht laut ab (`panic`).
 
 ### Setters
 - `SetString(doc, path, value: pchar): void` - Set string

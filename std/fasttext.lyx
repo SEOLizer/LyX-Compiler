@@ -8,6 +8,7 @@
 unit std.fasttext;
 
 import std.alloc;
+import std.math;   // ExpF64 fuer Sigmoid (Training) und Softmax (Klassifikation)
 
 // ============================================================================
 // Configuration Constants
@@ -251,39 +252,64 @@ pub fn FastTextComputeContextVector(
 // Skipgram Training (simplified)
 // ============================================================================
 
+// Skipgram mit Negativ-Sampling (word2vec): das positive Paar und ein
+// zufaelliges negatives Wort je Aufruf.
 pub fn FastTextTrainSkipgramSGD(
     center_word: int64,
     context_word: int64,
     lr: f64
 ): void {
-    var center_vec: int64  := FastTextGetEmbeddingAt(center_word);
-    var context_vec: int64 := FastTextGetEmbeddingAt(context_word);
+    FastTextSgnsUpdate(center_word, context_word, 1.0, lr);
+    FastTextSgnsUpdate(center_word, FastTextSampleNegative(context_word), 0.0, lr);
+}
 
+// Ein word2vec-Schritt: Eingabevektor von in_word gegen Ausgabevektor von
+// out_word, label 1 = positiv, 0 = negativ. Gradient sigma(u.v) - label, beide
+// Seiten aus den alten Werten.
+pub fn FastTextSgnsUpdate(in_word: int64, out_word: int64, label: f64, lr: f64): void {
+    var v: int64 := FastTextGetEmbeddingAt(in_word);
+    var u: int64 := ft_output + out_word * ft_dimension * 8;
+    var g: f64 := (label - _ftSigmoid(FastTextDotProduct(v, u))) * lr;
     var d: int64 := 0;
     while (d < ft_dimension) {
-        var c: f64   := peekf64(center_vec  + d * 8);
-        var ctx: f64 := peekf64(context_vec + d * 8);
-        pokef64(center_vec + d * 8, c + lr * (ctx - c));
+        var vd: f64 := peekf64(v + d * 8);
+        var ud: f64 := peekf64(u + d * 8);
+        pokef64(v + d * 8, vd + g * ud);
+        pokef64(u + d * 8, ud + g * vd);
         d += 1;
     }
+}
+
+// Logistische Funktion, an den Rändern geklemmt (ExpF64 laeuft sonst über).
+fn _ftSigmoid(z: f64): f64 {
+    if (z > 40.0) { return 1.0; }
+    if (z < 0.0 - 40.0) { return 0.0; }
+    return 1.0 / (1.0 + ExpF64(0.0 - z));
 }
 
 // ============================================================================
 // CBOW Training (simplified)
 // ============================================================================
 
+// CBOW mit Negativ-Sampling. shortcut: der Gradient geht nicht bis zu den
+// Kontextwoertern zurueck (die Signatur nimmt nur den gemittelten Vektor), es
+// lernen nur die Ausgabevektoren des Ziels und der Negative.
 pub fn FastTextTrainCBOWSGD(
     context_vec: int64,
     target_word: int64,
     lr: f64
 ): void {
-    var target_vec: int64 := FastTextGetEmbeddingAt(target_word);
+    _ftOutUpdate(context_vec, target_word, 1.0, lr);
+    _ftOutUpdate(context_vec, FastTextSampleNegative(target_word), 0.0, lr);
+}
 
+fn _ftOutUpdate(h: int64, out_word: int64, label: f64, lr: f64): void {
+    var u: int64 := ft_output + out_word * ft_dimension * 8;
+    var g: f64 := (label - _ftSigmoid(FastTextDotProduct(h, u))) * lr;
     var d: int64 := 0;
     while (d < ft_dimension) {
-        var t: f64   := peekf64(target_vec  + d * 8);
-        var ctx: f64 := peekf64(context_vec + d * 8);
-        pokef64(target_vec + d * 8, t + lr * (ctx - t));
+        var ud: f64 := peekf64(u + d * 8);
+        pokef64(u + d * 8, ud + g * peekf64(h + d * 8));
         d += 1;
     }
 }
@@ -412,12 +438,95 @@ pub fn FastTextAnalogies(a: int64, b: int64, c: int64): int64 {
 // Text Classification (simplified)
 // ============================================================================
 
-pub fn FastTextClassify(text_vec: int64): int64 {
-    return Random() % 10;
+// Klassifikator: Gewichtsmatrix ft_classW (nLabels x dim), Wahrscheinlichkeiten
+// softmax(W h). Kein Zufall im Klassifikationspfad.
+var ft_nLabels: int64 := 0;
+var ft_classW: int64 := 0;
+
+pub fn FastTextInitClassifier(nLabels: int64): void {
+    if (nLabels < 1) { return; }
+    if (ft_classW != 0) { free(ft_classW, ft_nLabels * ft_dimension * 8); }
+    ft_nLabels := nLabels;
+    ft_classW := alloc(nLabels * ft_dimension * 8);
+    var i: int64 := 0;
+    while (i < nLabels * ft_dimension) {
+        pokef64(ft_classW + i * 8, 0.0);
+        i += 1;
+    }
 }
 
+// Softmax-Wahrscheinlichkeiten aller Klassen nach probs (ft_nLabels f64).
+fn _ftSoftmax(h: int64, probs: int64): void {
+    var mx: f64 := 0.0;
+    var k: int64 := 0;
+    while (k < ft_nLabels) {
+        var s: f64 := FastTextDotProduct(ft_classW + k * ft_dimension * 8, h);
+        pokef64(probs + k * 8, s);
+        if (k == 0 || s > mx) { mx := s; }
+        k += 1;
+    }
+    var sum: f64 := 0.0;
+    k := 0;
+    while (k < ft_nLabels) {
+        var e: f64 := ExpF64(peekf64(probs + k * 8) - mx);
+        pokef64(probs + k * 8, e);
+        sum := sum + e;
+        k += 1;
+    }
+    k := 0;
+    while (k < ft_nLabels) {
+        pokef64(probs + k * 8, peekf64(probs + k * 8) / sum);
+        k += 1;
+    }
+}
+
+// Ein Trainingsschritt (Softmax-Kreuzentropie): W_k -= lr * (p_k - [k==label]) * h.
+// Rueckgabe 0 bei Erfolg, -1 ohne Klassifikator oder bei unbekannter Klasse.
+pub fn FastTextTrainClassifierStep(text_vec: int64, label: int64, lr: f64): int64 {
+    if (ft_nLabels == 0 || label < 0 || label >= ft_nLabels) { return -1; }
+    var probs: int64 := alloc(ft_nLabels * 8);
+    _ftSoftmax(text_vec, probs);
+    var k: int64 := 0;
+    while (k < ft_nLabels) {
+        var t: f64 := 0.0;
+        if (k == label) { t := 1.0; }
+        var g: f64 := (peekf64(probs + k * 8) - t) * lr;
+        var row: int64 := ft_classW + k * ft_dimension * 8;
+        var d: int64 := 0;
+        while (d < ft_dimension) {
+            pokef64(row + d * 8, peekf64(row + d * 8) - g * peekf64(text_vec + d * 8));
+            d += 1;
+        }
+        k += 1;
+    }
+    free(probs, ft_nLabels * 8);
+    return 0;
+}
+
+// Klasse mit der groessten Wahrscheinlichkeit. -1 ohne Klassifikator.
+pub fn FastTextClassify(text_vec: int64): int64 {
+    if (ft_nLabels == 0) { return -1; }
+    var probs: int64 := alloc(ft_nLabels * 8);
+    _ftSoftmax(text_vec, probs);
+    var best: int64 := 0;
+    var k: int64 := 1;
+    while (k < ft_nLabels) {
+        if (peekf64(probs + k * 8) > peekf64(probs + best * 8)) { best := k; }
+        k += 1;
+    }
+    free(probs, ft_nLabels * 8);
+    return best;
+}
+
+// Wahrscheinlichkeit der Klasse label. -1.0 ohne Klassifikator oder bei
+// unbekannter Klasse (Wahrscheinlichkeiten liegen sonst in [0,1]).
 pub fn FastTextClassifyProb(text_vec: int64, label: int64): f64 {
-    return 0.5 + (Random() as f64) * 0.3;
+    if (ft_nLabels == 0 || label < 0 || label >= ft_nLabels) { return -1.0; }
+    var probs: int64 := alloc(ft_nLabels * 8);
+    _ftSoftmax(text_vec, probs);
+    var p: f64 := peekf64(probs + label * 8);
+    free(probs, ft_nLabels * 8);
+    return p;
 }
 
 // ============================================================================
@@ -516,6 +625,11 @@ pub fn FastTextFree(): void {
         free(ft_output, ft_vocab_size * ft_dimension * 8);
     }
 
+    if (ft_classW != 0) {
+        free(ft_classW, ft_nLabels * ft_dimension * 8);
+    }
+    ft_classW           := 0;
+    ft_nLabels          := 0;
     ft_vocab            := 0;
     ft_embeddings       := 0;
     ft_output           := 0;

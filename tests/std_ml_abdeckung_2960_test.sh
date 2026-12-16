@@ -271,7 +271,9 @@ pruef sqrt2  "1.414214"    "std.ml sqrt(2) = 1,414214"
 pruef sqrtm1 "nan"         "std.ml sqrt(-1) = NaN (std.math, seit #3067) -- unterscheidbar, anders als der Log-Sentinel aus #3069"
 pruef abs    "3.500000"    "std.ml AbsF64(-3,5) = 3,5"
 pruef sq     "9.000000"    "std.ml SquareF64(3) = 9"
-pruef nblog  "0.000000"    "std.ml NBLog ist auf (0,1] zugeschnitten und liefert 0 fuer Werte >= 1 -- die dokumentierte Grenze"
+# #3343: NBLog war eine Stueckwerk-Naeherung auf (0,1] und lieferte 0 fuer x >= 1.
+# Jetzt ist es ln(x) (gleich LogF64); ln(e) = 1 ist der Gegenbeleg.
+pruef nblog  "1.000000"    "std.ml NBLog(e) = ln(e) = 1 (vorher 0, #3343)"
 
 # ── Naive Bayes: Zaehler, Vorhersage, Trefferquote ───────────────────────
 # Zwei Klassen mit disjunktem Wortschatz: Klasse 0 = Woerter 0,1; Klasse 1 = 2,3.
@@ -286,7 +288,9 @@ pruef nb-score "1.0000" "std.ml NaiveBayesScore trifft alle vier Dokumente"
 
 # ── Unreinheit: Wert, nicht Bereich ──────────────────────────────────────
 pruef gini-halb "0.5000" "std.ml Gini bei 2:2 = 1 - 0,25 - 0,25 = 0,5"
-pruef entr-halb "0.9998" "std.ml Entropie bei 2:2 = 1 Bit (0,9998 bei dieser Logarithmusnaeherung)"
+# #3343: NBLog und damit die Entropie rechnen jetzt mit LogF64 statt der
+# Stueckwerk-Naeherung, die 0,9998 lieferte.
+pruef entr-halb "1.0000" "std.ml Entropie bei 2:2 = 1 Bit (exakter Logarithmus, vorher 0,9998)"
 pruef gini-rein "0.0000" "std.ml Gini bei 4:0 = 0 -- reine Menge"
 pruef entr-rein "0.0000" "std.ml Entropie bei 4:0 = 0"
 

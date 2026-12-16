@@ -29,18 +29,22 @@ if [ ! -f "$PKG_DIR/lyx.toml" ]; then
 fi
 
 # Zielverzeichnis
-OUT="/tmp/lpm_pack/$PKG"
+OUT="${PACK_OUT:-/tmp/lpm_pack/$PKG}"   # PACK_OUT: Testen in eigenes Verzeichnis
 rm -rf "$OUT" && mkdir -p "$OUT"
 
 # lyx.toml kopieren
 cp "$PKG_DIR/lyx.toml" "$OUT/lyx.toml"
 
 # Quelldateien aus [sources] files = [...] lesen und kopieren
-FILES=$(grep -E '^\s*files\s*=' "$PKG_DIR/lyx.toml" \
-  | sed 's/.*=\s*\[//' \
-  | tr -d '[]"' \
+# files = [...] kann ueber mehrere Zeilen gehen (std.cloud.gcp): den ganzen
+# Block vom Schluessel bis zur schliessenden Klammer lesen (#3351). Bisher
+# las die Zeile mit "[" allein, und das Paket wurde ohne Dateien veroeffentlicht.
+FILES=$(awk '/^[[:space:]]*files[[:space:]]*=/{f=1} f{print} f&&/\]/{exit}' "$PKG_DIR/lyx.toml" \
+  | sed 's/^[^[]*\[//' \
+  | tr -d '[]"\r' \
   | tr ',' '\n' \
-  | tr -d ' ')
+  | tr -d ' \t' \
+  | sed '/^$/d')
 
 COPIED=0
 while IFS= read -r f; do
@@ -49,14 +53,21 @@ while IFS= read -r f; do
   SRC="$STD_DIR/$f"
   DST_DIR="$OUT/$(dirname "$f")"
   if [ ! -f "$SRC" ]; then
-    echo "WARNUNG: Quelldatei nicht gefunden: $SRC"
-    continue
+    # Fehlende Quelle bricht ab: sonst entstuende ein veroeffentlichtes Paket
+    # ohne Dateien (#3351).
+    echo "FEHLER: Quelldatei nicht gefunden: $SRC" >&2
+    exit 1
   fi
   mkdir -p "$DST_DIR"
   cp "$SRC" "$OUT/$f"
   echo "  + $f"
   COPIED=$((COPIED+1))
 done <<< "$FILES"
+
+if [ "$COPIED" -eq 0 ]; then
+  echo "FEHLER: Paket '$PKG' hat keine Quelldatei (files = [] oder leer)" >&2
+  exit 1
+fi
 
 echo ""
 echo "Paket '$PKG' bereit: $OUT ($COPIED Dateien)"

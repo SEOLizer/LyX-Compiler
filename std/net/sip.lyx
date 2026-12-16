@@ -24,6 +24,8 @@ unit std.net.sip;
 import std.net.socket;
 import std.net.dns;
 import std.net.types;
+import std.hash;
+import std.crypto.rand;
 
 // SIP port
 pub con SIP_PORT: int64 := 5060;
@@ -132,27 +134,32 @@ pub fn SIPNextCseq(): int64 {
 pub fn SIPGenerateRandom(len: int64): int64 {
   var buf: int64;
   var i: int64;
-  var rng: int64;
-  var bufSz: int64 := len + 1;
-  buf := mmap(0, bufSz, PROT_RW, MAP_ANON, FD_NONE, 0);
+  // Zufall vom Kernel (getrandom ueber std.crypto.rand). Bis hierher stand ein
+  // fester LCG-Startwert im Code: jeder Aufruf gab dieselbe Folge, also derselbe
+  // Via-branch bei jeder REGISTER und dieselbe cnonce (RFC 3261 17.1.3, RFC 2617 3.2.2).
+  // Hex: zwei Zeichen je Byte, plus NUL. Die Groesse stimmt mit dem munmap der Aufrufer.
+  buf := mmap(0, len * 2 + 1, PROT_RW, MAP_ANON, FD_NONE, 0);
   if (buf == 0) {
     return 0;
   }
-
-  rng := 0x12345678;
-  i := 0;
-  while (i < len) {
-    rng := rng * 1664525 + 1013904223;
-    var rb: int64 := rng & 255;
-    poke8(buf + i, rb);
-    i += 1;
+  var roh: int64 := mmap(0, len, PROT_RW, MAP_ANON, FD_NONE, 0);
+  if (roh == 0) {
+    munmap(buf, len * 2 + 1);
+    return 0;
+  }
+  var gelesen: int64 := 0;
+  while (gelesen < len) {
+    var r: int64 := RandBytes(roh + gelesen, len - gelesen);
+    if (r <= 0) {
+      munmap(roh, len);
+      munmap(buf, len * 2 + 1);
+      return 0;
+    }
+    gelesen += r;
   }
   i := 0;
-  
-  // Convert to hex
-  i := 0;
   while (i < len) {
-    var b: int64 := peek8(buf + i);
+    var b: int64 := peek8(roh + i);
     var hi: int64 := b / 16;
     var lo: int64 := b - (hi * 16);
     if (hi < 10) {
@@ -167,8 +174,8 @@ pub fn SIPGenerateRandom(len: int64): int64 {
     }
     i += 1;
   }
-  
   poke8(buf + len * 2, 0);
+  munmap(roh, len);
   return buf;
 }
 
@@ -255,6 +262,11 @@ pub fn SIPBuildRequestLine(buf: int64, pos: int64, method: int64, uri: pchar): i
 // contact: contact URI (local)
 // Returns pointer to encoded message (caller must free)
 pub fn SIPBuildRegister(user: pchar, domain: pchar, contact: pchar, callId: pchar, cseq: int64): int64 {   // #1221
+  return SIPBuildRegisterAuth(user, domain, contact, callId, cseq, 0 as pchar);
+}
+
+// authz: 0 oder eine fertige Authorization-Zeile mit CRLF (#3348).
+pub fn SIPBuildRegisterAuth(user: pchar, domain: pchar, contact: pchar, callId: pchar, cseq: int64, authz: pchar): int64 {
   var buf: int64;
   var pos: int64;
   var uri: int64;
@@ -291,7 +303,7 @@ pub fn SIPBuildRegister(user: pchar, domain: pchar, contact: pchar, callId: pcha
   
   pos := SIPWriteLit(buf, pos, "Via: SIP/2.0/UDP ", 17);
   pos := SIPWriteStr(buf, pos, "127.0.0.1");  // Local IP
-  pos := SIPWriteLit(buf, pos, ";branch=z9hG4bK-", 17);
+  pos := SIPWriteLit(buf, pos, ";branch=z9hG4bK-", 16);
   pos := SIPWriteStr(buf, pos, branch as pchar);
   pos := SIPWriteLit(buf, pos, "\r\n", 2);
   munmap(branch, 21);
@@ -358,6 +370,8 @@ pub fn SIPBuildRegister(user: pchar, domain: pchar, contact: pchar, callId: pcha
   // Content-Length
   pos := SIPWriteLit(buf, pos, "Content-Length: 0\r\n", 19);
   
+  // Digest-Zeile (#3348)
+  if (authz != 0) { pos := SIPWriteStr(buf, pos, authz); }
   // End of headers
   pos := SIPWriteLit(buf, pos, "\r\n", 2);
   
@@ -408,7 +422,7 @@ pub fn SIPBuildMessage(fromUser: pchar, toUser: pchar, toDomain: pchar, body: pc
   branch := SIPGenerateRandom(10);
   pos := SIPWriteLit(buf, pos, "Via: SIP/2.0/UDP ", 17);
   pos := SIPWriteStr(buf, pos, "127.0.0.1");
-  pos := SIPWriteLit(buf, pos, ";branch=z9hG4bK-", 17);
+  pos := SIPWriteLit(buf, pos, ";branch=z9hG4bK-", 16);
   pos := SIPWriteStr(buf, pos, branch as pchar);
   pos := SIPWriteLit(buf, pos, "\r\n", 2);
   munmap(branch, 21);
@@ -420,7 +434,7 @@ pub fn SIPBuildMessage(fromUser: pchar, toUser: pchar, toDomain: pchar, body: pc
   tag := SIPGenerateRandom(8);
   pos := SIPWriteLit(buf, pos, "From: <sip:", 11);
   pos := SIPWriteStr(buf, pos, fromUser);
-  pos := SIPWriteLit(buf, pos, "@127.0.0.1>;tag=", 17);
+  pos := SIPWriteLit(buf, pos, "@127.0.0.1>;tag=", 16);
   pos := SIPWriteStr(buf, pos, tag as pchar);
   pos := SIPWriteLit(buf, pos, "\r\n", 2);
   munmap(tag, 17);
@@ -459,7 +473,7 @@ pub fn SIPBuildMessage(fromUser: pchar, toUser: pchar, toDomain: pchar, body: pc
   // Contact
   pos := SIPWriteLit(buf, pos, "Contact: <sip:", 14);
   pos := SIPWriteStr(buf, pos, fromUser);
-  pos := SIPWriteLit(buf, pos, "@127.0.0.1>\r\n", 14);
+  pos := SIPWriteLit(buf, pos, "@127.0.0.1>\r\n", 13);
   
   // Content-Type
   pos := SIPWriteLit(buf, pos, "Content-Type: text/plain\r\n", 26);
@@ -526,7 +540,7 @@ pub fn SIPBuildOptions(user: pchar, domain: pchar, callId: pchar, cseq: int64): 
   branch := SIPGenerateRandom(10);
   pos := SIPWriteLit(buf, pos, "Via: SIP/2.0/UDP ", 17);
   pos := SIPWriteStr(buf, pos, "127.0.0.1");
-  pos := SIPWriteLit(buf, pos, ";branch=z9hG4bK-", 17);
+  pos := SIPWriteLit(buf, pos, ";branch=z9hG4bK-", 16);
   pos := SIPWriteStr(buf, pos, branch as pchar);
   pos := SIPWriteLit(buf, pos, "\r\n", 2);
   munmap(branch, 21);
@@ -536,7 +550,7 @@ pub fn SIPBuildOptions(user: pchar, domain: pchar, callId: pchar, cseq: int64): 
   var tag: int64 := SIPGenerateRandom(8);
   pos := SIPWriteLit(buf, pos, "From: <sip:", 11);
   pos := SIPWriteStr(buf, pos, user);
-  pos := SIPWriteLit(buf, pos, "@127.0.0.1>;tag=", 17);
+  pos := SIPWriteLit(buf, pos, "@127.0.0.1>;tag=", 16);
   pos := SIPWriteStr(buf, pos, tag as pchar);
   pos := SIPWriteLit(buf, pos, "\r\n", 2);
   munmap(tag, 17);
@@ -560,7 +574,7 @@ pub fn SIPBuildOptions(user: pchar, domain: pchar, callId: pchar, cseq: int64): 
   
   pos := SIPWriteLit(buf, pos, "Contact: <sip:", 14);
   pos := SIPWriteStr(buf, pos, user);
-  pos := SIPWriteLit(buf, pos, "@127.0.0.1>\r\n", 14);
+  pos := SIPWriteLit(buf, pos, "@127.0.0.1>\r\n", 13);
   
   pos := SIPWriteLit(buf, pos, "Accept: application/sdp\r\n", 25);
   pos := SIPWriteLit(buf, pos, "Content-Length: 0\r\n", 19);
@@ -644,7 +658,7 @@ pub fn SIPParseHeader(msg: int64, header: int64, headerLen: int64): int64 {
       
       // Find end of value (\r\n)
       valLen := 0;
-      while (valLen < 256) {
+      while (valLen < 1024) {
         var c: int64 := peek8(msg + valStart + valLen);
         if (c == 13 || c == 10 || c == 0) {
           break;
@@ -759,67 +773,318 @@ pub fn SIPReceive(conn: SIPConn): int64 {
   return buf;
 }
 
-// Send SIP REGISTER
-// Returns status code from response
+// ── Digest-Authentisierung (RFC 2617, MD5) — #3348 ─────────────────────────
+// Nur MD5 und qop=auth. SHA-256 (RFC 7616) ist NICHT umgesetzt: ein anderer
+// Algorithmus wird mit SIP_ERR_ALGORITHMUS abgewiesen, nicht stillschweigend
+// durch MD5 ersetzt.
+pub con SIP_ERR_ALGORITHMUS: int64 := -5;  // Algorithmus ausser MD5
+pub con SIP_ERR_QOP: int64 := -6;          // qop ohne auth
+pub con SIP_ERR_CHALLENGE: int64 := -7;    // 401/407 ohne verwertbare Digest-Challenge
+
+// MD5 ueber len Byte, Digest nach out (16 Byte). Der Kontext ist 112 Byte
+// (MD5_CTX_SIZE aus std.hash, dort nicht exportiert).
+fn _sipMd5(data: int64, len: int64, out: int64): void {
+  var ctx: int64 := mmap(0, 112, PROT_RW, MAP_ANON, FD_NONE, 0);
+  MD5Init(ctx);
+  MD5Update(ctx, data, len);
+  MD5Final(ctx, out);
+  munmap(ctx, 112);
+}
+
+// Kleinbuchstaben-Hex eines 16-Byte-Digests, 32 Zeichen + NUL (33 Byte).
+fn _sipHex16(d: int64): int64 {
+  var h: int64 := mmap(0, 33, PROT_RW, MAP_ANON, FD_NONE, 0);
+  var i: int64 := 0;
+  while (i < 16) {
+    var b: int64 := peek8(d + i);
+    var hi: int64 := b / 16;
+    var lo: int64 := b - hi * 16;
+    if (hi < 10) { poke8(h + i * 2, 48 + hi); } else { poke8(h + i * 2, 87 + hi); }
+    if (lo < 10) { poke8(h + i * 2 + 1, 48 + lo); } else { poke8(h + i * 2 + 1, 87 + lo); }
+    i += 1;
+  }
+  poke8(h + 32, 0);
+  return h;
+}
+
+// MD5-Hex eines Puffers (fuer Pruefungen und Referenzvektoren).
+pub fn SIPMd5Hex(data: int64, len: int64): int64 {
+  var d: int64 := mmap(0, 16, PROT_RW, MAP_ANON, FD_NONE, 0);
+  _sipMd5(data, len, d);
+  var h: int64 := _sipHex16(d);
+  munmap(d, 16);
+  return h;
+}
+
+// Digest-Antwort nach RFC 2617 §3.2.2. qop == 0 heisst: ohne qop.
+// Rueckgabe: 33-Byte-Hex (munmap(p, 33)), 0 bei Speichermangel.
+//   HA1      = MD5(user:realm:pass)
+//   HA2      = MD5(method:uri)
+//   response = MD5(HA1:nonce:nc:cnonce:qop:HA2)   bzw. MD5(HA1:nonce:HA2)
+pub fn SIPDigestResponse(user: pchar, realm: pchar, pass: pchar, method: pchar, uri: pchar,
+                         nonce: pchar, nc: pchar, cnonce: pchar, qop: pchar): int64 {
+  var buf: int64 := mmap(0, 2048, PROT_RW, MAP_ANON, FD_NONE, 0);
+  var d: int64 := mmap(0, 16, PROT_RW, MAP_ANON, FD_NONE, 0);
+  if (buf == 0 || d == 0) { return 0; }
+
+  var p: int64 := 0;
+  p := SIPWriteStr(buf, p, user);  p := SIPWriteStr(buf, p, ":");
+  p := SIPWriteStr(buf, p, realm); p := SIPWriteStr(buf, p, ":");
+  p := SIPWriteStr(buf, p, pass);
+  _sipMd5(buf, p, d);
+  var ha1: int64 := _sipHex16(d);
+
+  p := SIPWriteStr(buf, 0, method); p := SIPWriteStr(buf, p, ":");
+  p := SIPWriteStr(buf, p, uri);
+  _sipMd5(buf, p, d);
+  var ha2: int64 := _sipHex16(d);
+
+  p := SIPWriteStr(buf, 0, ha1 as pchar); p := SIPWriteStr(buf, p, ":");
+  p := SIPWriteStr(buf, p, nonce); p := SIPWriteStr(buf, p, ":");
+  if (qop != 0) {
+    p := SIPWriteStr(buf, p, nc); p := SIPWriteStr(buf, p, ":");
+    p := SIPWriteStr(buf, p, cnonce); p := SIPWriteStr(buf, p, ":");
+    p := SIPWriteStr(buf, p, qop); p := SIPWriteStr(buf, p, ":");
+  }
+  p := SIPWriteStr(buf, p, ha2 as pchar);
+  _sipMd5(buf, p, d);
+  var resp: int64 := _sipHex16(d);
+
+  munmap(buf, 2048); munmap(d, 16); munmap(ha1, 33); munmap(ha2, 33);
+  return resp;
+}
+
+// Wert eines Parameters key="..." oder key=... aus einer Challenge. Liefert
+// eine NUL-terminierte Kopie (mit _sipParamFrei freigeben) oder 0.
+fn _sipParam(chal: int64, key: pchar): int64 {
+  var cl: int64 := SIPStrLen(chal as pchar);
+  var kl: int64 := SIPStrLen(key);
+  var i: int64 := 0;
+  while (i + kl < cl) {
+    var treffer: int64 := 1;
+    var j: int64 := 0;
+    while (j < kl) {
+      if (peek8(chal + i + j) != peek8((key as int64) + j)) { treffer := 0; break; }
+      j += 1;
+    }
+    var vorn: int64 := 1;
+    if (i > 0) {
+      var v: int64 := peek8(chal + i - 1);
+      if (v != 32 && v != 44) { vorn := 0; }   // ' ' oder ','
+    }
+    if (treffer == 1 && vorn == 1 && peek8(chal + i + kl) == 61) {   // '='
+      var s: int64 := i + kl + 1;
+      var quoted: int64 := 0;
+      if (peek8(chal + s) == 34) { quoted := 1; s += 1; }   // '"'
+      var e: int64 := s;
+      while (e < cl) {
+        var c: int64 := peek8(chal + e);
+        if (quoted == 1 && c == 34) { break; }
+        if (quoted == 0 && (c == 44 || c == 32)) { break; }
+        e += 1;
+      }
+      var n: int64 := e - s;
+      var val: int64 := mmap(0, n + 1, PROT_RW, MAP_ANON, FD_NONE, 0);
+      if (val == 0) { return 0; }
+      var k: int64 := 0;
+      while (k < n) { poke8(val + k, peek8(chal + s + k)); k += 1; }
+      poke8(val + n, 0);
+      return val;
+    }
+    i += 1;
+  }
+  return 0;
+}
+
+fn _sipParamFrei(p: int64): void {
+  if (p != 0) { munmap(p, SIPStrLen(p as pchar) + 1); }
+}
+
+// Prueft die Challenge: Digest, Algorithmus MD5 (oder keiner), qop auth.
+// Liefert 0 oder einen SIP_ERR_*-Wert.
+fn _sipChallengePruefen(chal: int64): int64 {
+  if (SIPStrLen(chal as pchar) < 7) { return SIP_ERR_CHALLENGE; }
+  var schema: int64 := mmap(0, 8, PROT_RW, MAP_ANON, FD_NONE, 0);
+  var k: int64 := 0;
+  var dig: pchar := "Digest";
+  while (k < 6) { poke8(schema + k, peek8(chal + k)); k += 1; }
+  poke8(schema + 6, 0);
+  var istDigest: int64 := 0;
+  if (StrCmp(schema as pchar, dig) == 0) { istDigest := 1; }
+  munmap(schema, 8);
+  if (istDigest == 0) { return SIP_ERR_CHALLENGE; }
+
+  var alg: int64 := _sipParam(chal, "algorithm");
+  if (alg != 0) {
+    var ok: int64 := 0;
+    if (StrCmp(alg as pchar, "MD5") == 0) { ok := 1; }
+    _sipParamFrei(alg);
+    if (ok == 0) { return SIP_ERR_ALGORITHMUS; }
+  }
+  var qop: int64 := _sipParam(chal, "qop");
+  if (qop != 0) {
+    var ok2: int64 := 0;
+    if (StrCmp(qop as pchar, "auth") == 0) { ok2 := 1; }
+    if (SIPStrLen(qop as pchar) > 5 && peek8(qop + 4) == 44) { ok2 := 1; }   // "auth,..." — auth steht vorn
+    _sipParamFrei(qop);
+    if (ok2 == 0) { return SIP_ERR_QOP; }
+  }
+  return 0;
+}
+
+// Baut die Authorization-Zeile (bzw. Proxy-Authorization) samt CRLF.
+// Vorausgesetzt: Challenge ist mit _sipChallengePruefen bestanden.
+fn _sipAuthZeile(name: pchar, chal: int64, user: pchar, pass: pchar, uri: pchar,
+                 cnonce: pchar): int64 {
+  var realm: int64 := _sipParam(chal, "realm");
+  var nonce: int64 := _sipParam(chal, "nonce");
+  var opaque: int64 := _sipParam(chal, "opaque");
+  var qop: int64 := _sipParam(chal, "qop");
+  if (realm == 0 || nonce == 0) {
+    _sipParamFrei(realm); _sipParamFrei(nonce); _sipParamFrei(opaque); _sipParamFrei(qop);
+    return 0;
+  }
+  // "auth,auth-int" -> wir nutzen nur auth
+  var qopWert: pchar := 0 as pchar;
+  if (qop != 0) { qopWert := "auth"; }
+  var nc: pchar := "00000001";
+  var resp: int64 := SIPDigestResponse(user, realm as pchar, pass, "REGISTER", uri,
+                                       nonce as pchar, nc, cnonce, qopWert);
+  var z: int64 := mmap(0, 2048, PROT_RW, MAP_ANON, FD_NONE, 0);
+  var p: int64 := 0;
+  p := SIPWriteStr(z, p, name); p := SIPWriteStr(z, p, ": Digest username=\"");
+  p := SIPWriteStr(z, p, user); p := SIPWriteStr(z, p, "\", realm=\"");
+  p := SIPWriteStr(z, p, realm as pchar); p := SIPWriteStr(z, p, "\", nonce=\"");
+  p := SIPWriteStr(z, p, nonce as pchar); p := SIPWriteStr(z, p, "\", uri=\"");
+  p := SIPWriteStr(z, p, uri); p := SIPWriteStr(z, p, "\", response=\"");
+  p := SIPWriteStr(z, p, resp as pchar); p := SIPWriteStr(z, p, "\", algorithm=MD5");
+  if (opaque != 0) {
+    p := SIPWriteStr(z, p, ", opaque=\"");
+    p := SIPWriteStr(z, p, opaque as pchar); p := SIPWriteStr(z, p, "\"");
+  }
+  if (qop != 0) {
+    p := SIPWriteStr(z, p, ", qop=auth, nc=00000001, cnonce=\"");
+    p := SIPWriteStr(z, p, cnonce); p := SIPWriteStr(z, p, "\"");
+  }
+  p := SIPWriteStr(z, p, "\r\n");
+  poke8(z + p, 0);
+
+  _sipParamFrei(realm); _sipParamFrei(nonce); _sipParamFrei(opaque); _sipParamFrei(qop);
+  munmap(resp, 33);
+  return z;
+}
+
+// Send SIP REGISTER. Bei 401/407 wird eine Digest-Antwort gebaut und mit
+// derselben Call-ID und CSeq+1 wiederholt. Rueckgabe: Statuscode der letzten
+// Antwort, -1 bei Netzfehler, SIP_ERR_* bei einer nicht umsetzbaren Challenge.
 pub fn SIPRegister(ref conn: SIPConn, user: pchar, pass: pchar, domain: pchar): int64 {   // #1221
   var msg: int64;
   var resp: int64;
   var code: int64;
-  
+
   if (conn.connected == 0) {
     return -1;
   }
-  
-  msg := SIPBuildRegister(user, domain, 0, conn.callId, conn.cseq);
+
+  msg := SIPBuildRegisterAuth(user, domain, 0 as pchar, conn.callId, conn.cseq, 0 as pchar);
   conn.cseq += 1;
-  
+
   if (msg == 0) {
     return -1;
   }
-  
+
   SIPSend(conn, msg);
   munmap(msg, 2048);
-  
+
   resp := SIPReceive(conn);
   if (resp == 0) {
     return -1;
   }
-  
+
+  code := SIPParseStatusCode(resp);
+  if (code != 401 && code != 407) {
+    munmap(resp, 4096);
+    return code;
+  }
+
+  var chal: int64;
+  if (code == 401) {
+    chal := SIPParseHeader(resp, "WWW-Authenticate" as int64, 16);
+  } else {
+    chal := SIPParseHeader(resp, "Proxy-Authenticate" as int64, 18);
+  }
+  munmap(resp, 4096);
+  if (chal == 0) {
+    return SIP_ERR_CHALLENGE;
+  }
+  var pruef: int64 := _sipChallengePruefen(chal);
+  if (pruef != 0) {
+    _sipParamFrei(chal);
+    return pruef;
+  }
+
+  var uri: int64 := mmap(0, 256, PROT_RW, MAP_ANON, FD_NONE, 0);
+  var up: int64 := SIPWriteStr(uri, 0, "sip:");
+  up := SIPWriteStr(uri, up, domain);
+  poke8(uri + up, 0);
+  var cnonce: int64 := SIPGenerateRandom(8);   // 16 Hex-Zeichen
+  var authName: pchar := "Authorization";
+  if (code == 407) { authName := "Proxy-Authorization"; }
+  var authz: int64 := _sipAuthZeile(authName, chal, user, pass, uri as pchar, cnonce as pchar);
+  _sipParamFrei(chal);
+  if (authz == 0) {
+    munmap(uri, 256); munmap(cnonce, 17);
+    return -1;
+  }
+
+  msg := SIPBuildRegisterAuth(user, domain, 0 as pchar, conn.callId, conn.cseq, authz as pchar);
+  conn.cseq += 1;
+  munmap(uri, 256); munmap(cnonce, 17); munmap(authz, 2048);
+  if (msg == 0) {
+    return -1;
+  }
+  SIPSend(conn, msg);
+  munmap(msg, 2048);
+
+  resp := SIPReceive(conn);
+  if (resp == 0) {
+    return -1;
+  }
   code := SIPParseStatusCode(resp);
   munmap(resp, 4096);
-  
   return code;
 }
 
 // Send SIP MESSAGE (instant message)
+// fromUser: Absender, steht wortlich im From-Header
 // Returns status code from response
-pub fn SIPSendMessage(ref conn: SIPConn, toUser: pchar, toDomain: pchar, body: pchar): int64 {   // #1221
+pub fn SIPSendMessage(ref conn: SIPConn, fromUser: pchar, toUser: pchar, toDomain: pchar, body: pchar): int64 {   // #1221
   var msg: int64;
   var resp: int64;
   var code: int64;
-  
+
   if (conn.connected == 0) {
     return -1;
   }
-  
-  msg := SIPBuildMessage("user", toUser, toDomain, body, conn.callId, conn.cseq);
+
+  msg := SIPBuildMessage(fromUser, toUser, toDomain, body, conn.callId, conn.cseq);
   conn.cseq += 1;
-  
+
   if (msg == 0) {
     return -1;
   }
-  
+
   SIPSend(conn, msg);
   munmap(msg, 4096);
-  
+
   resp := SIPReceive(conn);
   if (resp == 0) {
     return -1;
   }
-  
+
   code := SIPParseStatusCode(resp);
   munmap(resp, 4096);
-  
+
   return code;
 }
 

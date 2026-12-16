@@ -760,78 +760,86 @@ pub fn ICMPChecksum(data: int64, len: int64): int64 {
   return ((~sum) & 0xFFFF);
 }
 
-// Send ICMP echo request (ping)
+// ICMP-Echo ueber einen Ping-Socket (SOCK_DGRAM, IPPROTO_ICMP), #3332.
+// Ohne Raw-Recht laeuft es, sofern net.ipv4.ping_group_range die Gruppe
+// erlaubt. Der Kernel ersetzt die Kennung durch den lokalen Port und liefert
+// die Antwort ohne IP-Kopf; geprueft werden Typ 0 und die Sequenz.
+// Rueckgabe: RTT in Mikrosekunden (>= 0) bei passender Antwort, sonst ICMP_ERR_*.
+pub con ICMP_ERR_SOCKET: int64 := -1;   // Socket oder Senden fehlgeschlagen
+pub con ICMP_ERR_TIMEOUT: int64 := -2;  // keine passende Antwort bis zur Frist
+pub con ICMP_ERR_RECHT: int64 := -3;    // kein Ping-Socket-Recht (EACCES/EPERM)
+
+// Monotone Uhr in Mikrosekunden (CLOCK_MONOTONIC, nicht die Wanduhr).
+fn _icmpMonoUs(): int64 {
+  var ts: int64 := mmap(0, 16, PROT_RW, MAP_ANON, FD_NONE, 0);
+  sys_clock_gettime(1, ts);
+  var us: int64 := peek64(ts) * 1000000 + peek64(ts + 8) / 1000;
+  munmap(ts, 16);
+  return us;
+}
+
 pub fn ICMPPing(destIP: int64, id: int64, seq: int64, timeoutSecs: int64): int64 {
-  var sock: RawSocket;
-  var buf: int64;
-  var replyBuf: int64;
-  var destAddr: int64;
-  var hdr: ICMPHeader;
-  var n: int64;
-  
-  // Create raw socket for ICMP
-  sock := RawSocketNew(IPPROTO_ICMP);
-  if (sock.fd < 0) {
-    return -1;
+  var fd: int64 := sys_socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
+  if (fd < 0) {
+    if (fd == -13 || fd == -1) { return ICMP_ERR_RECHT; }   // EACCES, EPERM
+    return ICMP_ERR_SOCKET;
   }
-  
-  // Allocate buffer for packet
-  buf := BufferAlloc(1024);
-  if (buf == 0) {
-    RawSocketClose(sock);
-    return -1;
+  var sock: UDPSocket;
+  sock.fd := fd;
+
+  // Echo-Anfrage: Typ 8, Code 0, Checksumme, Kennung, Sequenz (Network-Order), 8 Byte Nutzdaten.
+  var buf: int64 := BufferAlloc(16);
+  var rbuf: int64 := BufferAlloc(512);
+  if (buf == 0 || rbuf == 0) {
+    UDPSocketClose(sock);
+    if (buf != 0) { BufferFree(buf, 16); }
+    if (rbuf != 0) { BufferFree(rbuf, 512); }
+    return ICMP_ERR_SOCKET;
   }
-  
-  replyBuf := BufferAlloc(1024);
-  if (replyBuf == 0) {
-    BufferFree(buf, 1024);
-    RawSocketClose(sock);
-    return -1;
+  var bi: int64 := 0;
+  while (bi < 16) { poke8(buf + bi, 0); bi += 1; }
+  poke8(buf + 0, ICMP_ECHO);
+  poke8(buf + 4, (id >> 8) & 255);
+  poke8(buf + 5, id & 255);
+  poke8(buf + 6, (seq >> 8) & 255);
+  poke8(buf + 7, seq & 255);
+  var ck: int64 := ICMPChecksum(buf, 16);
+  poke8(buf + 2, ck & 255);
+  poke8(buf + 3, (ck >> 8) & 255);
+
+  var t0: int64 := _icmpMonoUs();
+  var deadline: int64 := t0 + timeoutSecs * 1000000;
+  var rc: int64 := ICMP_ERR_TIMEOUT;
+  var sent: int64 := UDPSocketSendToAddr(sock, buf, 16, destIP, 0);
+  if (sent != 16) {
+    rc := ICMP_ERR_SOCKET;
+  } else {
+    // Fremde Antworten ueberspringen; die Obergrenze verhindert eine Endlosschleife.
+    var versuche: int64 := 0;
+    while (versuche < 16) {
+      var rest: int64 := deadline - _icmpMonoUs();
+      if (rest <= 0) { break; }
+      UDPSocketSetRecvTimeout(sock, rest / 1000000, rest % 1000000);
+      var n: int64 := UDPSocketRecv(sock, rbuf, 512, 0, 0);
+      if (n < 0) {
+        if (n != -11) { rc := ICMP_ERR_SOCKET; }   // -11 = EAGAIN: Frist abgelaufen
+        break;
+      }
+      if (n >= 8) {
+        var rseq: int64 := (peek8(rbuf + 6) << 8) | peek8(rbuf + 7);
+        if (peek8(rbuf + 0) == 0 && rseq == seq) {
+          rc := _icmpMonoUs() - t0;
+          break;
+        }
+      }
+      versuche += 1;
+    }
   }
-  
-  // Build ICMP header
-  hdr := ICMPMakeEchoRequest(id, seq);
-  
-  // Write header to buffer using poke8 (little-endian)
-  poke8(buf + 0, hdr.icmp_type as int64);
-  poke8(buf + 1, hdr.icmp_code as int64);
-  // checksum placeholder (bytes 2-3) - set to 0 for now
-  poke8(buf + 2, 0);
-  poke8(buf + 3, 0);
-  // ID and sequence (little-endian)
-  poke8(buf + 4, (id & 0xFF) as int64);
-  poke8(buf + 5, ((id >> 8) & 0xFF) as int64);
-  poke8(buf + 6, (seq & 0xFF) as int64);
-  poke8(buf + 7, ((seq >> 8) & 0xFF) as int64);
-  
-  // Calculate and write checksum
-  var cksum: int64 := ICMPChecksum(buf, 8);
-  poke8(buf + 2, (cksum & 0xFF) as int64);
-  poke8(buf + 3, ((cksum >> 8) & 0xFF) as int64);
-  
-  // Set destination address (as int64 - packed sockaddr_in)
-  destAddr := 0;
-  // family = AF_INET (2) in little-endian at offset 0
-  poke8(destAddr + 0, 2);
-  poke8(destAddr + 1, 0);
-  // port = 0 at offset 2
-  poke8(destAddr + 2, 0);
-  poke8(destAddr + 3, 0);
-  // IP address at offset 4 (already in network order in destIP)
-  // zero padding at offset 8
-  
-  // Send ICMP packet
-  n := RawSocketSendTo(sock, buf, 8, destAddr);
-  
-  // Wait for reply (simplified - just check once)
-  // In a real implementation, you'd loop with timeout
-  
-  // Cleanup
-  BufferFree(buf, 1024);
-  BufferFree(replyBuf, 1024);
-  RawSocketClose(sock);
-  
-  return n;
+
+  UDPSocketClose(sock);
+  BufferFree(buf, 16);
+  BufferFree(rbuf, 512);
+  return rc;
 }
 
 // ============================================================================
