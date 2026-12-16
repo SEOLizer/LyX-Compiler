@@ -277,16 +277,7 @@ EOF
   abweisen "$TMP/leer.jpg"  "SOI direkt gefolgt von EOI (kein SOF, kein Scan)"
   abweisen "$TMP/gibtsnicht.jpg" "nicht vorhandene Datei"
 
-  # Progressive bleibt ausdruecklich abgewiesen -- das sagt die Unit zu.
-  if python3 -c "import PIL" >/dev/null 2>&1; then
-    python3 - "$TMP" <<'PYEOF'
-import sys
-from PIL import Image
-Image.new('RGB', (32, 24), (10, 200, 30)).save(sys.argv[1] + '/prog.jpg',
-                                               quality=90, progressive=True)
-PYEOF
-    abweisen "$TMP/prog.jpg" "progressives JPEG (SOF2, nicht zugesagt)"
-  fi
+  # Progressive wird seit #3371 dekodiert: tests/image_jpeg_prog_3371_test.sh.
 fi
 
 echo "PASS: $PASS  FAIL: $FAIL"

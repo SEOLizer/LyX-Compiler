@@ -12,8 +12,7 @@
 #   SvgFeColorMatrix    saturate schreibt, matrix und unbekannter Typ -1
 # Entfernt (keine Aufrufer): TimerLoop, SvgGradientSpread, MongoPool. Dafuer
 # prueft der Test, dass die Namen nicht mehr definiert sind.
-# Progressive JPEG bleibt wie ist: 0 ist laut Vertrag von ImageDecodeFromMem
-# der Fehlerweg; kein Aenderungsbedarf, grf03_jpeg_test.lyx misst es.
+# Progressive JPEG: seit #3371 dekodiert (tests/image_jpeg_prog_3371_test.sh).
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"
