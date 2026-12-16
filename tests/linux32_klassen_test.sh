@@ -164,26 +164,26 @@ laufe widths x64 "" "" && pruef widths x64 "$WID"
 laufe widths i386 linux-i386 "" && pruef widths i386 "$WID"
 laufe widths arm32 linux-arm32 "$QEMU_ARM" && pruef widths arm32 "$WID"
 
-# --- Arrays: Elemente 8 Byte, Rundreise gleich, Tag bei 48 -----------------
-ARR="$(printf '%s\n' true 22 33 99 48)"
-laufe arrays x64 "" "" && pruef arrays x64 "$ARR"
+# --- Arrays: pchar-Elemente 4 Byte (ILP32, #2555), int64 8 Byte; Tag bei 36 ---
+# [3]pchar = 12 Byte (ILP32) bzw. 24 Byte (x86-64), [3]int64 = 24 Byte; Tag bei 36 bzw. 48.
+ARR="$(printf '%s\n' true 22 33 99 36)"
+ARR64="$(printf '%s\n' true 22 33 99 48)"
+laufe arrays x64 "" "" && pruef arrays x64 "$ARR64"
 laufe arrays i386 linux-i386 "" && pruef arrays i386 "$ARR"
 laufe arrays arm32 linux-arm32 "$QEMU_ARM" && pruef arrays arm32 "$ARR"
 
 # --- Analysepfade auf 32 Bit --------------------------------------------------
 # --static-analysis muss durchlaufen (vorher: Opcode 109 abgewiesen). --map-file
-# hat auf ILP32 noch keinen Marken-Puffer: der Schalter wird LAUT abgewiesen,
-# statt die Karte still wegzulassen. Dieser Test prueft genau diesen Stand.
-# Sobald die Karte fuer 32 Bit geschrieben wird, wird der zweite Teil umgestellt.
+# schreibt seit #2555 die Karte (Funktionsanfaenge, Ladeadressen); der Wert wird
+# am Erzeugnis gegengeprueft: an jeder Karten-Adresse steht der Funktionsanfang.
 for tg in linux-i386 linux-arm32; do
   if ( ulimit -v 4000000; "$LYXC" --std-path="$ROOT" --target="$tg" --static-analysis "$SRC/layout.lyx" -o "$TMP/sa.$tg" ) >"$TMP/sa.$tg.log" 2>&1; then
     ok "$tg: --static-analysis durchlaufen"
   else nok "$tg: --static-analysis: $(grep -m1 '^error' "$TMP/sa.$tg.log")"; fi
-  if ( ulimit -v 4000000; "$LYXC" --std-path="$ROOT" --target="$tg" --map-file "$SRC/layout.lyx" -o "$TMP/map.$tg" ) >"$TMP/map.$tg.log" 2>&1; then
-    nok "$tg: --map-file wurde ohne Karte akzeptiert"
-  elif grep -q 'noch nicht umgesetzt (Marken-Puffer fehlt, #2552)' "$TMP/map.$tg.log"; then
-    ok "$tg: --map-file laut abgewiesen (#2552, keine stille Auslassung)"
-  else nok "$tg: --map-file: unerwartete Meldung: $(grep -m1 '^error' "$TMP/map.$tg.log")"; fi
+  if ( ulimit -v 4000000; "$LYXC" --std-path="$ROOT" --target="$tg" --map-file "$SRC/layout.lyx" -o "$TMP/map.$tg" ) >"$TMP/map.$tg.log" 2>&1 \
+     && grep -q '^  .text   0x' "$TMP/map.$tg.map" 2>/dev/null; then
+    ok "$tg: --map-file schreibt die Karte (#2555)"
+  else nok "$tg: --map-file: $(grep -m1 '^error' "$TMP/map.$tg.log")"; fi
 done
 
 echo "---"

@@ -38,6 +38,7 @@ import std.alloc;
 import std.thread;
 import std.sched;
 import std.rt.topology;
+import std.rt.speicher;
 import std.os;
 import std.systeminfo;
 import std.cpu.sysfs;
@@ -69,6 +70,11 @@ var rtAktivP:      int64 := 0;   // Zeiger: Zahl der aktiven Arbeiter (Regler st
 var rtOffenP:      int64 := 0;   // Zeiger: Rueckstau = eingereihte, noch nicht entnommene Aufgaben
 var rtReglerP:     int64 := 0;   // Zeiger: 1 = Regler laeuft
 var rtAenderungP:  int64 := 0;   // Zeiger: Zahl der Reglerentscheidungen (Nachweis)
+var rtKornStufe:   int64 := 0;   // Regler: Korngroesse = automatische Korngroesse * 2^Stufe, 0..3
+var rtBudgetStufe: int64 := 0;   // Regler: Blockgroesse = Basis >> Stufe, 0..3
+var rtChunkBasis:  int64 := 0;   // Blockgroesse beim Pool-Start (Ausgangspunkt der Budgetstufen)
+var rtKnotenP:     int64 := 0;   // Block mit rtN Knotennummern (-1 = nicht gebunden: Einknotenmaschine)
+var rtNumaFehler:  int64 := 0;   // Zahl gescheiterter mbind-Aufrufe (Kernel-Fehler, nicht verschluckt)
 
 // ── Felder je Arbeiter: je Platz eine eigene, ausgerichtete Cachezeile (#3013) ──
 //
@@ -198,6 +204,8 @@ fn _pinne(c: int64): int64 {
 fn _arbeiter(i: int64): int64 {
   var rc: int64 := _pinne(peek64(rtCpus + i * 8));
   if (rc < 0) { atomic_fetch_add(@rtPinFehler, 1); }
+  var kn: int64 = peek64(rtKnotenP + i * 8);
+  if (kn >= 0) { _rtBindeDeque(i, kn); }
   TLSSetValue(rtTls, i + 1);
   atomic_fetch_add(@rtBereit, 1);
   while (1 == 1) {
@@ -229,6 +237,19 @@ fn _arbeiter(i: int64): int64 {
   return 0;
 }
 
+// Die vollen Seiten im Puffer der Deque von Arbeiter i auf Knoten kn binden (#3010).
+// Nur Seiten, die ganz im Puffer liegen: Nachbarallokationen bleiben unberuehrt.
+// Ein Kernel-Fehler wird gezaehlt (RtNumaFehler), der Pool startet trotzdem.
+fn _rtBindeDeque(i: int64, kn: int64): void {
+  var d: int64 = peek64(rtDeques + i * 8);
+  var buf: int64 = peek64(d + RT_DQ_BUF);
+  var seite: int64 = 4096;
+  var start: int64 = ((buf + seite - 1) / seite) * seite;
+  var ende: int64 = ((buf + RT_DEQUE_CAP * 8) / seite) * seite;
+  if (ende <= start) { return; }
+  if (RtNumaBind(start, ende - start, kn) < 0) { atomic_fetch_add(@rtNumaFehler, 1); }
+}
+
 // Kleinste Geschwister-CPU von c (erste Zahl der Liste). -1 wenn die Topologie
 // fehlt: dann zaehlt jede CPU als eigener Kern (dokumentierter Rueckfall).
 fn _erstesGeschwister(c: int64): int64 {
@@ -257,6 +278,7 @@ fn _istGewaehlt(c: int64, anzahl: int64): int64 {
 // Pool starten: n Arbeiter (n <= RtNutzbareKerne()). Wiederholt aufrufbar; nach
 // dem ersten erfolgreichen Start liefert er die Arbeiterzahl. Negativ bei Fehler.
 pub fn RtStartMit(n: int64): int64 {
+  if (rtTestStartFehler == 1) { return -9; }   // Test-Naht (RtTestStartFehler), siehe dort
   while (atomic_cas(@rtStartSperre, 0, 1) != 0) { }
   if (rtStatus == 0) {
     var kern: int64 := RtNutzbareKerne();
@@ -318,7 +340,18 @@ pub fn RtStartMit(n: int64): int64 {
     poke64(rtOffenP, 0);
     poke64(rtReglerP, 0);
     poke64(rtAenderungP, 0);
+    AllocChunkSetzen(RtBlockgroesseFuerPool(n));   // vor den Arbeitern: der Allokator liest sie unter dem Schloss (#3015)
+    rtChunkBasis := AllocChunkGroesse();
     rtN := n;
+    rtKnotenP := alloc(n * 8);
+    var numaK: int64 = RtNumaKnoten();
+    var kx: int64 = 0;
+    while (kx < n) {
+      var kn: int64 = -1;
+      if (numaK >= 2) { kn := RtKnotenVonCpu(peek64(rtCpus + kx * 8)); }
+      poke64(rtKnotenP + kx * 8, kn);
+      kx := kx + 1;
+    }
     rtDeques := alloc((n + 1) * 8);
     var d: int64 := 0;
     while (d <= n) {
@@ -353,11 +386,38 @@ pub fn RtStart(): int64 {
   return RtStartMit(RtNutzbareKerne());
 }
 
+// Test-Naht (#3280): RtStartMit scheitert mit -9, solange an=1. Die Produktion ruft
+// das nicht auf; ohne diese Naht laesst sich der Abbruchpfad auf dem Host nicht erzwingen.
+var rtTestStartFehler: int64 := 0;
+
+pub fn RtTestStartFehler(an: int64): void {
+  rtTestStartFehler := an;
+}
+
+// Laut abbrechen: Meldung auf stderr, rc 70. Ein stiller Rueckgabewert 0 hat
+// bei RtSpawn zu einem Absturz in RtJoin(0) gefuehrt (#3280).
+fn _rtAbbruch(msg: pchar): void {
+  var p: int64 := msg as int64;
+  var n: int64 := 0;
+  while (peek8(p + n) != 0) { n := n + 1; }
+  sys_write(2, p, n);
+  exit(70);
+}
+
+// Ohne gestarteten Pool startet RtSpawn ihn selbst (RtNutzbareKerne Arbeiter).
+// Scheitert der Start, bricht das Programm ab, statt eine ungueltige Aufgabe zurueckzugeben.
+fn _rtSicherStart(): void {
+  if (rtStatus == 1) { return; }
+  if (RtStart() < 0 || rtStatus != 1) {
+    _rtAbbruch("std.rt: Pool nicht startbar (RtStart), RtSpawn bricht ab\n"c);
+  }
+}
+
 // Aufgabe einreihen. Aufruf aus einem Arbeiter: lokale Deque; sonst Injektion.
 // Ist die Deque voll, laeuft die Aufgabe sofort im Aufrufer (shortcut, siehe Kopf).
-// Ohne laufenden Pool liefert RtSpawn 0.
+// Ohne laufenden Pool startet RtSpawn ihn (siehe _rtSicherStart); der Rueckgabewert ist nie 0.
 pub fn RtSpawn(f: int64, arg: int64): int64 {
-  if (rtStatus != 1) { return 0; }   // Pool laeuft nicht: Aufrufer prueft auf 0
+  _rtSicherStart();
   var a: int64 := alloc(24);
   poke64(a + RT_AUF_FN, f);
   poke64(a + RT_AUF_ARG, arg);
@@ -445,11 +505,41 @@ fn _cpuHundertstel(): int64 {
   return summe;
 }
 
+// Reine Entscheidungsregel (#3014), ohne Zustand und ohne Messung: aus den Messgroessen
+// die Zielwerte der drei Stellgroessen. Ergebnis in out: +0 Arbeiter, +8 Korn-Stufe,
+// +16 Budget-Stufe. Der Regler wendet sie mit Hysterese an (zwei gleiche Vorschlaege in Folge).
+//   Arbeiter: +1 bei Rueckstau (offen >= aktiv), -1 bei Auslastung < 60 %; Grenzen 1 .. max.
+//   Korn:     +1 (gröber) bei tiefer Warteschlange (offen >= 4 * aktiv) und Auslastung >= 90 %;
+//             -1 (feiner) bei leerer Warteschlange und Auslastung < 60 %; Grenzen 0 .. 3.
+//             Vorhersage: tiefe Schlange mit voller Auslastung heisst, die Verwaltung je Aufgabe
+//             ist der Engpass; leere Schlange mit ruhigen Arbeitern heisst, die Stuecke sind zu grob.
+//   Budget:   +1 bei Speicherdruck (druck == 1), -1 ohne (druck == 0); Grenzen 0 .. 3. druck == -1
+//             (unbekannt) laesst die Stufe stehen.
+// max ist die Obergrenze der Arbeiter (rtN, oder kleiner bei Affinitaetsschrumpf).
+pub fn RtStellgroessen(aktiv: int64, max: int64, offen: int64, auslastung: int64, korn: int64, budget: int64, druck: int64, out: int64): void {
+  var a: int64 = aktiv;
+  if (offen >= aktiv && aktiv < max && auslastung >= 60) { a := aktiv + 1; }
+  if (auslastung < 60 && aktiv > 1) { a := aktiv - 1; }
+  if (a > max) { a := max; }
+  if (a < 1) { a := 1; }
+  var k: int64 = korn;
+  if (offen >= 4 * aktiv && auslastung >= 90 && k < 3) { k := korn + 1; }
+  if (offen == 0 && auslastung < 60 && k > 0) { k := korn - 1; }
+  var b: int64 = budget;
+  if (druck == 1 && b < 3) { b := budget + 1; }
+  if (druck == 0 && b > 0) { b := budget - 1; }
+  poke64(out, a);
+  poke64(out + 8, k);
+  poke64(out + 16, b);
+}
+
 fn _reglerSchleife(arg: int64): int64 {
   var letzteCpu: int64 = _cpuHundertstel();
   var letzteZeit: int64 = GetUptimeHundertstel();
-  var vor: int64 = 0;
-  var treffer: int64 = 0;
+  var vorA: int64 = 0; var trA: int64 = 0;   // Hysterese je Stellgroesse: letzter Vorschlag, Treffer
+  var vorK: int64 = 0; var trK: int64 = 0;
+  var vorB: int64 = 0; var trB: int64 = 0;
+  var out: int64 = alloc(24);
   while (atomic_load(rtReglerP) == 1) {
     sleep(100);
     var cpu: int64 = _cpuHundertstel();
@@ -458,32 +548,53 @@ fn _reglerSchleife(arg: int64): int64 {
     var dc: int64 = cpu - letzteCpu;
     letzteCpu := cpu;
     letzteZeit := zeit;
+    // Obergrenze: Arbeiter, die die Affinitaet im Betrieb noch zulaesst (#3014 Fremdlastfall).
+    var cap: int64 = RtNutzbareKerne();
+    if (cap < 1 || cap > rtN) { cap := rtN; }
     var aktiv: int64 = atomic_load(rtAktivP);
+    if (aktiv > cap) {
+      atomic_store(rtAktivP, cap);
+      atomic_fetch_add(rtAenderungP, 1);
+      atomic_fetch_add(rtGenP, 1);
+      Futex2WakeAll(rtGenP, FUTEX2_SIZE_U32 | FUTEX2_PRIVATE);
+      aktiv := cap;
+      vorA := 0; trA := 0;
+    }
     if (dt > 0 && cpu >= 0) {
       var auslastung: int64 = (dc * 100) / (dt * aktiv);
-      var neu: int64 = 0;
-      if (atomic_load(rtOffenP) >= aktiv && aktiv < rtN) {
-        neu := 1;
-      } else if (auslastung < 60 && aktiv > 1) {
-        neu := -1;
-      }
-      if (neu != 0 && neu == vor) {
-        treffer := treffer + 1;
-      } else {
-        vor := neu;
-        treffer := 1;
-      }
-      if (neu != 0 && treffer >= 2) {
-        atomic_store(rtAktivP, aktiv + neu);
-        atomic_fetch_add(rtAenderungP, 1);
-        atomic_fetch_add(rtGenP, 1);
-        Futex2WakeAll(rtGenP, FUTEX2_SIZE_U32 | FUTEX2_PRIVATE);
-        vor := 0;
-        treffer := 0;
-      }
+      RtStellgroessen(aktiv, cap, atomic_load(rtOffenP), auslastung, rtKornStufe, rtBudgetStufe, RtDruck(), out);
+      var zA: int64 = peek64(out);
+      var zK: int64 = peek64(out + 8);
+      var zB: int64 = peek64(out + 16);
+      if (zA != aktiv) {
+        if (zA == vorA) { trA := trA + 1; } else { vorA := zA; trA := 1; }
+        if (trA >= 2) {
+          atomic_store(rtAktivP, zA);
+          atomic_fetch_add(rtAenderungP, 1);
+          atomic_fetch_add(rtGenP, 1);
+          Futex2WakeAll(rtGenP, FUTEX2_SIZE_U32 | FUTEX2_PRIVATE);
+          vorA := 0; trA := 0;
+        }
+      } else { vorA := 0; trA := 0; }
+      if (zK != rtKornStufe) {
+        if (zK == vorK) { trK := trK + 1; } else { vorK := zK; trK := 1; }
+        if (trK >= 2) { rtKornStufe := zK; atomic_fetch_add(rtAenderungP, 1); vorK := 0; trK := 0; }
+      } else { vorK := 0; trK := 0; }
+      if (zB != rtBudgetStufe) {
+        if (zB == vorB) { trB := trB + 1; } else { vorB := zB; trB := 1; }
+        if (trB >= 2) {
+          rtBudgetStufe := zB;
+          AllocChunkSetzen(rtChunkBasis >> zB);
+          atomic_fetch_add(rtAenderungP, 1);
+          vorB := 0; trB := 0;
+        }
+      } else { vorB := 0; trB := 0; }
     }
   }
   atomic_store(rtAktivP, rtN);
+  rtKornStufe := 0;
+  rtBudgetStufe := 0;
+  if (rtChunkBasis > 0) { AllocChunkSetzen(rtChunkBasis); }
   atomic_fetch_add(rtGenP, 1);
   Futex2WakeAll(rtGenP, FUTEX2_SIZE_U32 | FUTEX2_PRIVATE);
   return 0;
@@ -505,6 +616,9 @@ pub fn RtReglerAn(): int64 {
 pub fn RtReglerAus(): void {
   atomic_store(rtReglerP, 0);
   atomic_store(rtAktivP, rtN);
+  rtKornStufe := 0;
+  rtBudgetStufe := 0;
+  if (rtChunkBasis > 0) { AllocChunkSetzen(rtChunkBasis); }
   atomic_fetch_add(rtGenP, 1);
   Futex2WakeAll(rtGenP, FUTEX2_SIZE_U32 | FUTEX2_PRIVATE);
 }
@@ -517,4 +631,29 @@ pub fn RtAktiv(): int64 {
 // Zahl der Reglerentscheidungen seit dem Start.
 pub fn RtReglerAenderungen(): int64 {
   return atomic_load(rtAenderungP);
+}
+
+// Stufe der Korngroesse und des Speicherbudgets, die der Regler gerade setzt (0 = Vorgabe).
+pub fn RtKornStufe(): int64 {
+  return rtKornStufe;
+}
+
+pub fn RtBudgetStufe(): int64 {
+  return rtBudgetStufe;
+}
+
+// Zahl gescheiterter mbind-Aufrufe der Deque-Puffer (0 im Normalfall; auf einem Knoten ohne NUMA: 0).
+pub fn RtNumaFehlerZahl(): int64 {
+  return atomic_load(@rtNumaFehler);
+}
+
+// CPU und Knoten von Arbeiter i (-1 wenn unbekannt oder ohne NUMA-Bindung).
+pub fn RtArbeiterCpu(i: int64): int64 {
+  if (i < 0 || i >= rtN) { return -1; }
+  return peek64(rtCpus + i * 8);
+}
+
+pub fn RtArbeiterKnoten(i: int64): int64 {
+  if (i < 0 || i >= rtN || rtKnotenP == 0) { return -1; }
+  return peek64(rtKnotenP + i * 8);
 }

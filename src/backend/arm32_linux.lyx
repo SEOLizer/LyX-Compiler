@@ -17,6 +17,7 @@
 
 import src.emit_write;
 import src.backend.builtin_namen;
+import src.backend.linux_syscalls;
 import src.std.alloc;
 
 con A3_R0: int64 := 0;
@@ -34,6 +35,9 @@ con A3_PT_LABEL: int64 := 0;   // Sprung innerhalb der Funktion (Wort-Immediate)
 con A3_PT_FUNC:  int64 := 1;   // BL auf eine Funktion
 con A3_PT_HELP:  int64 := 2;   // BL auf ein Hilfsstueck (Art = Hilfsstueck)
 con A3_PT_GLOB:  int64 := 3;   // absolute Adresse einer globalen Variablen (4 Befehle)
+con A3_PT_CANARY: int64 := 4;  // absolute Adresse des Canary (4 Befehle, #2555)
+con A3_PT_STKFAIL: int64 := 5; // bedingter Sprung zum Abbruchstummel (#2555)
+con A3_CANARY_FAIL_LEN: int64 := 44;  // Befehlsbytes des Abbruchstummels vor der Meldung
 
 con A3_H_DIV:   int64 := 1;    // signierte 64-Bit-Division
 con A3_H_PRINT: int64 := 2;    // Ganzzahl nach stdout
@@ -91,6 +95,8 @@ pub type EmitArm32 = class {
   udivOff:    int64;
   lebendBuf:  int64;    // 1 Byte je Funktion: 0 = nicht erreichbar
   mainOff:    int64;
+  dataOff:    int64;    // Code-Offset der globalen Daten (W^X: eigenes Segment)
+  stkOff:     int64;    // Code-Offset des Canary-Abbruchstummels
 
   // ----------------------------------------------------------------------
   // Kodierung
@@ -567,8 +573,44 @@ pub type EmitArm32 = class {
   }
 
   // Rueckkehr: Rueckgabe liegt in Slot 0 (r0:r1).
+  // #2555: Canary-Slot je Funktion (hinter Lokalen und Parameter-Kopien), wie i386.
+  fn canaryIdx(funcId: int64): int64 {
+    var l: int64 := self.getFuncLocalCount(funcId);
+    var a: int64 := IR_BARG_SLOTS + self.getFuncParamCount(funcId);
+    if l > a { return l; }
+    return a;
+  }
+
+  // Canary (8 Byte) aus den Daten in den Rahmen kopieren; r12 = Adresse, r0/r1 frei.
+  fn canaryStore(cIdx: int64) {
+    var bL: int64 := self.movImmFixed(12, 0);
+    self.addPatch(bL, A3_PT_CANARY, 0);
+    self.memRI(1, 0, 0, 12, 0);
+    self.memRI(1, 0, 1, 12, 4);
+    self.storePair(cIdx, 0, 1);
+  }
+
+  // Vergleich Rahmenkopie gegen die Daten (r2/r3, r12 = Adresse); Abweichung -> Abbruch.
+  fn canaryCheck(cIdx: int64) {
+    var bL: int64 := self.movImmFixed(12, 0);
+    self.addPatch(bL, A3_PT_CANARY, 0);
+    self.memRI(1, 0, 2, 12, 0);
+    self.memRI(1, 0, 3, A3_FP, self.slotDisp(cIdx));
+    self.w(0xE1520003);                  // cmp r2, r3
+    var bn1: int64 := self.codeLen;
+    self.w(0x1A000000);                  // bne Abbruch
+    self.addPatch(bn1, A3_PT_STKFAIL, 0);
+    self.memRI(1, 0, 2, 12, 4);
+    self.memRI(1, 0, 3, A3_FP, self.slotDisp(cIdx) + 4);
+    self.w(0xE1520003);
+    var bn2: int64 := self.codeLen;
+    self.w(0x1A000000);
+    self.addPatch(bn2, A3_PT_STKFAIL, 0);
+  }
+
   fn emitEpilogue() {
     self.loadPair(0, 0, 1);
+    self.canaryCheck(self.canaryIdx(self.curFunc));
     self.w(0xE1A0D00B);                  // mov sp, fp
     self.w(0xE8BD8800);                  // pop {fp, pc}
   }
@@ -603,6 +645,16 @@ pub type EmitArm32 = class {
       self.loadWord(0, sBase);
       self.movImm(7, 1);                 // exit
       self.w(0xEF000000);
+      return;
+    }
+    // #2555: clock_gettime(clk, ts) ueber clock_gettime64 (svc); Ergebnis r0 als int64.
+    if LinuxSysNr32(id) >= 0 {
+      self.loadWord(0, sBase);
+      self.loadWord(1, sBase + 1);
+      self.movImm(7, LinuxSysNr32(id));
+      self.w(0xEF000000);                // svc 0
+      self.shI(1, 0, 2, 31);             // mov r1, r0, asr #31
+      self.storePair(dest, 0, 1);
       return;
     }
     if id == 1 {
@@ -866,23 +918,34 @@ pub type EmitArm32 = class {
     }
 
     // Indexzugriff (#2552): acht Byte je Element, wie auf jedem Ziel mit IR-Index.
+    // #2555: Breite je Element aus dem Imm (Breite | Vorzeichen<<8; 0 = acht Byte).
+    var ixW: int64 := imm & 255;
+    if ixW == 0 { ixW := 8; }
+    var ixSh: int64 := 3;
+    if ixW == 4 { ixSh := 2; }
     if op == IRO_LOAD_IDX {
       self.loadWord(12, src1);
       self.loadWord(2, src2);
-      self.shI(2, 2, A3_SH_LSL, 3);
+      self.shI(2, 2, A3_SH_LSL, ixSh);
       self.dpR(A3_OP_ADD, 12, 12, 2);
-      self.memRI(1, 0, 0, 12, 0);
-      self.memRI(1, 0, 1, 12, 4);
+      if ixW == 4 {
+        // #2555: ein Wort; das Hi-Wort ist Vorzeichen (int32) oder Null.
+        self.memRI(1, 0, 0, 12, 0);
+        if (imm & 256) != 0 { self.shI(1, 0, A3_SH_ASR, 31); } else { self.movImm(1, 0); }
+      } else {
+        self.memRI(1, 0, 0, 12, 0);
+        self.memRI(1, 0, 1, 12, 4);
+      }
       self.storePair(dest, 0, 1);
     }
     if op == IRO_STORE_IDX {
       self.loadWord(12, src2);
       self.loadWord(2, dest);
-      self.shI(2, 2, A3_SH_LSL, 3);
+      self.shI(2, 2, A3_SH_LSL, ixSh);
       self.dpR(A3_OP_ADD, 12, 12, 2);
       self.loadPair(src1, 0, 1);
       self.memRI(0, 0, 0, 12, 0);
-      self.memRI(0, 0, 1, 12, 4);
+      if ixW != 4 { self.memRI(0, 0, 1, 12, 4); }
     }
     // Feldzugriffe (#2552): Versatz ist Konstante, Art = imm (Breite | Vorzeichen<<8).
     if op == IRO_LOAD_FIELD || op == IRO_LOAD_FIELD_HEAP {
@@ -950,14 +1013,14 @@ pub type EmitArm32 = class {
     poke64(self.funcAddrs + funcId * 8, self.codeLen);
     self.curFunc := funcId;
     if self.isMainFunc(funcId) != 0 { self.mainOff := self.codeLen; }
-    var locals: int64 := self.getFuncLocalCount(funcId);
-    var sz: int64 := locals * 8;
+    var cIdx: int64 := self.canaryIdx(funcId);
+    var sz: int64 := (cIdx + 1) * 8;     // Slot cIdx = Canary (#2555)
     if (sz & 15) != 0 { sz := (sz + 16) & (0 - 16); }
-    if sz < 16 { sz := 16; }
     self.w(0xE92D4800);                  // push {fp, lr}
     self.w(0xE1A0B00D);                  // mov fp, sp
     self.movImm(12, sz);
     self.dpR(A3_OP_SUB, A3_SP, A3_SP, 12);
+    self.canaryStore(cIdx);
     var pCount: int64 := self.getFuncParamCount(funcId);
     var pk: int64 := 0;
     while pk < pCount {
@@ -1050,6 +1113,13 @@ pub type EmitArm32 = class {
 
   // _start: bl main; mov r7, #1; svc 0 (Rueckgabe von main ist der Exit-Code).
   fn emitStart() {
+    // #2555: Canary aus dem Kernel: getrandom(&canary, 8, 0). Nummer 384 (EABI), gegen qemu-arm -strace belegt.
+    var bG: int64 := self.movImmFixed(0, 0);
+    self.addPatch(bG, A3_PT_CANARY, 0);
+    self.movImm(1, 8);
+    self.movImm(2, 0);
+    self.movImm(7, 384);
+    self.w(0xEF000000);
     var at: int64 := self.codeLen;
     self.w(0xEB000000);
     self.addPatch(at, A3_PT_FUNC, 0 - 1);   // main, unten eingetragen
@@ -1070,6 +1140,7 @@ pub type EmitArm32 = class {
     self.emitUdiv();
     self.emitDivSigned();
     self.emitPrint();
+    self.emitCanaryFail();
     if self.mainOff < 0 {
       EPrintStrLn("error: arm32: keine Funktion main im Modul."c);
       exit(1);
@@ -1077,6 +1148,8 @@ pub type EmitArm32 = class {
     // Globale Daten hinter dem Code: je Global acht Byte (wie i386_linux.lyx).
     while (self.codeLen & 3) != 0 { self.b(0); }
     var gDataOff: int64 := self.codeLen;
+    self.dataOff := gDataOff;
+    self.w(0); self.w(0);                // Canary (von getrandom gefuellt)
     var gCount: int64 := peek64(self.ir + IR_MOD_OFF_GLOBALLEN);
     var gBuf: int64 := peek64(self.ir + IR_MOD_OFF_GLOBALBUF);
     var gi: int64 := 0;
@@ -1112,8 +1185,19 @@ pub type EmitArm32 = class {
         if ziel == A3_H_UDIV { ht := self.udivOff; }
         self.orImm24(at2, ((ht - (at2 + 8)) / 4) & 16777215);
         poke64(p + 8, 0 - 2);
+      } else if art == A3_PT_STKFAIL {
+        self.orImm24(at2, ((self.stkOff - (at2 + 8)) / 4) & 16777215);
+        poke64(p + 8, 0 - 2);
+      } else if art == A3_PT_CANARY {
+        var addrK: int64 := A3_BASE + A3DataFileOff(gDataOff) + ziel;
+        var qk: int64 := 0;
+        while qk < 4 {
+          poke8(self.codeBuf + at2 + 4 * qk, (addrK >> (8 * qk)) & 255);
+          qk := qk + 1;
+        }
+        poke64(p + 8, 0 - 2);
       } else if art == A3_PT_GLOB {
-        var addr: int64 := A3_BASE + A3_CODEOFF + gDataOff + ziel * 8;
+        var addr: int64 := A3_BASE + A3DataFileOff(gDataOff) + 8 + ziel * 8;
         var q: int64 := 0;
         while q < 4 {
           poke8(self.codeBuf + at2 + 4 * q, (addr >> (8 * q)) & 255);
@@ -1132,11 +1216,46 @@ pub type EmitArm32 = class {
   pub fn getCodeBuf(): int64 { return self.codeBuf; }
   pub fn getCodeLen(): int64 { return self.codeLen; }
   pub fn getMainOff(): int64 { return self.mainOff; }
+  pub fn getDataOff(): int64 { return self.dataOff; }
+  pub fn getFuncAddrs(): int64 { return self.funcAddrs; }
+  pub fn getTextAddr(): int64 { return A3_BASE + A3_CODEOFF; }   // #2555: Ladeadresse des Codes (fuer --map-file)
+  pub fn getDataAddr(): int64 { return A3_BASE + A3DataFileOff(self.dataOff); }
+
+  // #2555: Abbruchstummel bei Canary-Fehler: write(2, Meldung, 24), exit(134).
+  // Wie i386_linux.lyx emitCanaryFail; die Meldungsadresse ist fest (movImmFixed).
+  fn emitCanaryFail() {
+    self.stkOff := self.codeLen;
+    self.movImm(7, 4);
+    self.movImm(0, 2);
+    self.movImmFixed(1, A3_BASE + A3_CODEOFF + self.stkOff + A3_CANARY_FAIL_LEN);
+    self.movImm(2, 24);
+    self.w(0xEF000000);
+    self.movImm(7, 1);
+    self.movImm(0, 134);
+    self.w(0xEF000000);
+    if self.codeLen - self.stkOff != A3_CANARY_FAIL_LEN {
+      EPrintStrLn("interner fehler: arm32-Abbruchstummel hat die falsche Laenge (#2555)."c);
+      exit(1);
+    }
+    var m: int64 := 0;
+    while m < 24 {
+      self.b(peek8("stack smashing detected\n"c as int64 + m));
+      m := m + 1;
+    }
+  }
 }
 
 // ELF32-Programm fuer EM_ARM (40), EABI Version 5, weich (kein VFP-Gebrauch).
-pub fn A3ElfBauen(codeBuf: int64, codeLen: int64): int64 {
-  var size: int64 := A3_CODEOFF + codeLen;
+// Dateiversatz des Datensegments: Seitengrenze hinter dem Code (W^X, #2555).
+pub fn A3DataFileOff(dataOff: int64): int64 {
+  return (A3_CODEOFF + dataOff + 4095) & (0 - 4096);
+}
+
+// ELF32-Programm mit zwei PT_LOAD: Code (R+X), Globals (R+W) auf eigener Seite.
+pub fn A3ElfBauen(codeBuf: int64, codeLen: int64, dataOff: int64): int64 {
+  var dOff: int64 := A3DataFileOff(dataOff);
+  var dLen: int64 := codeLen - dataOff;
+  var size: int64 := dOff + dLen;
   var elf: int64 := alloc(size);
   var i: int64 := 0;
   while i < size { poke8(elf + i, 0); i := i + 1; }
@@ -1150,22 +1269,31 @@ pub fn A3ElfBauen(codeBuf: int64, codeLen: int64): int64 {
   poke32(elf + 36, 83886080);    // e_flags EF_ARM_EABI_VER5 (0x05000000)
   poke8(elf + 40, 52);           // e_ehsize
   poke8(elf + 42, 32);           // e_phentsize
-  poke8(elf + 44, 1);            // e_phnum
-  poke32(elf + 52, 1);           // p_type PT_LOAD
+  poke8(elf + 44, 2);            // e_phnum: Code, Daten
+  poke32(elf + 52, 1);           // p_type PT_LOAD (Code)
   poke32(elf + 56, 0);           // p_offset
   poke32(elf + 60, A3_BASE);     // p_vaddr
   poke32(elf + 64, A3_BASE);     // p_paddr
-  poke32(elf + 68, size);        // p_filesz
-  poke32(elf + 72, size);        // p_memsz
-  poke32(elf + 76, 7);           // p_flags R+W+X (Globals liegen im Segment)
+  poke32(elf + 68, A3_CODEOFF + dataOff);   // p_filesz
+  poke32(elf + 72, A3_CODEOFF + dataOff);   // p_memsz
+  poke32(elf + 76, 5);           // p_flags R+X
   poke32(elf + 80, 4096);        // p_align
+  poke32(elf + 84, 1);           // p_type PT_LOAD (Daten)
+  poke32(elf + 88, dOff);        // p_offset
+  poke32(elf + 92, A3_BASE + dOff);   // p_vaddr
+  poke32(elf + 96, A3_BASE + dOff);   // p_paddr
+  poke32(elf + 100, dLen);       // p_filesz
+  poke32(elf + 104, dLen);       // p_memsz
+  poke32(elf + 108, 6);          // p_flags R+W
+  poke32(elf + 112, 4096);       // p_align
   var c: int64 := 0;
-  while c < codeLen { poke8(elf + A3_CODEOFF + c, peek8(codeBuf + c)); c := c + 1; }
+  while c < dataOff { poke8(elf + A3_CODEOFF + c, peek8(codeBuf + c)); c := c + 1; }
+  c := 0;
+  while c < dLen { poke8(elf + dOff + c, peek8(codeBuf + dataOff + c)); c := c + 1; }
   return elf;
 }
 
-pub fn A3ElfSchreiben(path: pchar, codeBuf: int64, codeLen: int64) {
-  var size: int64 := A3_CODEOFF + codeLen;
-  var elf: int64 := A3ElfBauen(codeBuf, codeLen);
-  EmitWriteFile(path, elf, size);
+pub fn A3ElfSchreiben(path: pchar, codeBuf: int64, codeLen: int64, dataOff: int64) {
+  var elf: int64 := A3ElfBauen(codeBuf, codeLen, dataOff);
+  EmitWriteFile(path, elf, A3DataFileOff(dataOff) + codeLen - dataOff);
 }

@@ -66,11 +66,32 @@ pub fn CpuAktuellerKern(t: int64): void {
   CpuWertSetzen(t, c, "getcpu"c);
 }
 
+// Naht fuer Tests (#3010): Wurzel des cgroup-Dateibaums und Quelle von
+// /proc/self/cgroup austauschbar machen, damit ein nachgebauter v1- oder v2-Baum
+// gelesen wird. 0 = Vorgabe. Die Produktion ruft CpuCgroupQuelleSetzen NICHT auf.
+var liWurzelP: int64 := 0;
+var liProcP:   int64 := 0;
+
+pub fn CpuCgroupQuelleSetzen(wurzel: pchar, procDatei: pchar): void {
+  liWurzelP := wurzel as int64;
+  liProcP := procDatei as int64;
+}
+
+fn liWurzel(): pchar {
+  if (liWurzelP == 0) { return "/sys/fs/cgroup"c; }
+  return liWurzelP as pchar;
+}
+
+fn liProcText(): pchar {
+  if (liProcP == 0) { return CpuSysfsText("/proc/self/cgroup"c); }
+  return CpuSysfsText(liProcP as pchar);
+}
+
 // Pfad des eigenen cgroups aus /proc/self/cgroup. cgroup v2 hat genau eine
 // Zeile der Form "0::/pfad"; v1 mehrere mit Controllernamen. Rueckgabe leer,
 // wenn nichts lesbar ist.
 fn liPfadV2(): pchar {
-  var txt: pchar := CpuSysfsText("/proc/self/cgroup"c);
+  var txt: pchar := liProcText();
   var b: int64 := txt as int64;
   var i: int64 := 0;
   // "0::" am Anfang einer Zeile suchen.
@@ -101,7 +122,7 @@ fn liCgroupDatei(datei: pchar): pchar {
   var cg: pchar := liPfadV2();
   var p: int64 := alloc(1024);
   var pos: int64 := 0;
-  var vor: pchar := "/sys/fs/cgroup"c;
+  var vor: pchar := liWurzel();
   var i: int64 := 0;
   while (i < liStrLen(vor)) { poke8(p + pos, peek8((vor as int64) + i)); pos := pos + 1; i := i + 1; }
   i := 0;
@@ -111,6 +132,90 @@ fn liCgroupDatei(datei: pchar): pchar {
   while (i < liStrLen(datei)) { poke8(p + pos, peek8((datei as int64) + i)); pos := pos + 1; i := i + 1; }
   poke8(p + pos, 0);
   return p as pchar;
+}
+
+// cgroup v1: Zeile "N:cpu,cpuacct:/pfad" mit dem cpu-Controller aus /proc/self/cgroup.
+// Ergebnis: Block mit Verzeichnisname (+0, z.B. "cpu,cpuacct") und Pfad (+256).
+// 0, wenn keine solche Zeile da ist.
+fn liHatCpu(p: int64, len: int64): int64 {
+  var k: int64 := 0;
+  while (k < len) {
+    var e: int64 := k;
+    while (e < len && peek8(p + e) != 44) { e := e + 1; }
+    if (e - k == 3 && peek8(p + k) == 99 && peek8(p + k + 1) == 112 && peek8(p + k + 2) == 117) { return 1; }
+    k := e + 1;
+  }
+  return 0;
+}
+
+fn liKopiere(dst: int64, src: int64, n: int64, max: int64): void {
+  var i: int64 := 0;
+  while (i < n && i < max - 1) { poke8(dst + i, peek8(src + i)); i := i + 1; }
+  poke8(dst + i, 0);
+}
+
+fn liV1Cpu(): int64 {
+  var txt: int64 := liProcText() as int64;
+  var i: int64 := 0;
+  while (peek8(txt + i) != 0) {
+    var f1: int64 := i;
+    while (peek8(txt + f1) != 0 && peek8(txt + f1) != 58 && peek8(txt + f1) != 10) { f1 := f1 + 1; }
+    if (peek8(txt + f1) == 58) {
+      var f2: int64 := f1 + 1;
+      while (peek8(txt + f2) != 0 && peek8(txt + f2) != 58 && peek8(txt + f2) != 10) { f2 := f2 + 1; }
+      if (peek8(txt + f2) == 58 && liHatCpu(txt + f1 + 1, f2 - f1 - 1) == 1) {
+        var e: int64 := f2 + 1;
+        while (peek8(txt + e) != 0 && peek8(txt + e) != 10) { e := e + 1; }
+        var blk: int64 := alloc(768);
+        liKopiere(blk, txt + f1 + 1, f2 - f1 - 1, 256);
+        liKopiere(blk + 256, txt + f2 + 1, e - f2 - 1, 512);
+        return blk;
+      }
+    }
+    while (peek8(txt + i) != 0 && peek8(txt + i) != 10) { i := i + 1; }
+    if (peek8(txt + i) == 10) { i := i + 1; }
+  }
+  return 0;
+}
+
+// Datei im v1-Verzeichnis des cpu-Controllers: Wurzel/Verzeichnis/Pfad/datei.
+fn liCgroupDateiV1(blk: int64, datei: pchar): pchar {
+  var p: int64 := alloc(1024);
+  var pos: int64 := 0;
+  var w: pchar := liWurzel();
+  var i: int64 := 0;
+  while (i < liStrLen(w)) { poke8(p + pos, peek8((w as int64) + i)); pos := pos + 1; i := i + 1; }
+  poke8(p + pos, 47); pos := pos + 1;
+  i := 0;
+  while (peek8(blk + i) != 0) { poke8(p + pos, peek8(blk + i)); pos := pos + 1; i := i + 1; }
+  // Pfad "/" (Wurzel-cgroup) ergibt keinen eigenen Abschnitt
+  var pf: int64 := blk + 256;
+  if (!(peek8(pf) == 47 && peek8(pf + 1) == 0)) {
+    i := 0;
+    while (peek8(pf + i) != 0) { poke8(p + pos, peek8(pf + i)); pos := pos + 1; i := i + 1; }
+  }
+  poke8(p + pos, 47); pos := pos + 1;
+  i := 0;
+  while (i < liStrLen(datei)) { poke8(p + pos, peek8((datei as int64) + i)); pos := pos + 1; i := i + 1; }
+  poke8(p + pos, 0);
+  return p as pchar;
+}
+
+// Vorzeichenbehaftete Zahl aus einer cgroup-v1-Datei. "-1" (unbegrenzt) wird NICHT
+// zu 1: CpuSysfsZahl ueberliest das Minuszeichen, deshalb hier eigen gelesen.
+// Ergebnis: t gesetzt bei Zahl; t fehlt bei "-..." (unbegrenzt) und bei fehlender Datei.
+fn liLiesZahl(pfad: pchar, t: int64, quelle: pchar): void {
+  var puf: int64 := alloc(CPU_SYSFS_PUF);
+  var n: int64 := CpuSysfsLies(pfad, puf, CPU_SYSFS_PUF);
+  if (n <= 0) { CpuWertFehlt(t, CpuStatusAusErrno(n), quelle); return; }
+  if (peek8(puf) == 45) { CpuWertFehlt(t, CPU_ST_UNSUPPORTED, quelle); return; }   // "-1"
+  var i: int64 := 0;
+  var v: int64 := 0;
+  while (i < n && peek8(puf + i) >= 48 && peek8(puf + i) <= 57) {
+    v := v * 10 + (peek8(puf + i) - 48); i := i + 1;
+  }
+  if (i == 0) { CpuWertFehlt(t, CPU_ST_UNSUPPORTED, quelle); return; }
+  CpuWertSetzen(t, v, quelle);
 }
 
 // Oeffentliche Huelle um den cgroup-Pfad des Prozesses ("/sys/fs/cgroup/<pfad>/<datei>").
@@ -154,11 +259,16 @@ pub fn CpuCgroupQuotaHundertstel(t: int64): void {
     CpuWertSetzen(t, (quota * 100) / period, "cgroup v2 cpu.max"c);
     return;
   }
-  // Rueckfall cgroup v1.
+  // Rueckfall cgroup v1: Verzeichnis des cpu-Controllers aus /proc/self/cgroup.
+  var blk: int64 := liV1Cpu();
+  if (blk == 0) {
+    CpuWertFehlt(t, CpuStatusAusErrno(n), "cgroup v2 cpu.max / cgroup v1 cpu.cfs_quota_us"c);
+    return;
+  }
   var q: int64 := CpuWertNeu();
   var p2: int64 := CpuWertNeu();
-  CpuSysfsZahl(liCgroupDatei("cpu.cfs_quota_us"c), "cgroup v1 cpu.cfs_quota_us"c, q);
-  CpuSysfsZahl(liCgroupDatei("cpu.cfs_period_us"c), "cgroup v1 cpu.cfs_period_us"c, p2);
+  liLiesZahl(liCgroupDateiV1(blk, "cpu.cfs_quota_us"c), q, "cgroup v1 cpu.cfs_quota_us"c);
+  liLiesZahl(liCgroupDateiV1(blk, "cpu.cfs_period_us"c), p2, "cgroup v1 cpu.cfs_period_us"c);
   if (CpuWertDa(q) == 0 || CpuWertDa(p2) == 0) {
     // Keine der beiden Welten lesbar: kein Quota bekannt. NICHT "Quota =
     // Kernzahl" — das waere die erfundene Zahl, vor der #2399 warnt.

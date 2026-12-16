@@ -45,7 +45,8 @@ import src.backend.macos_x86;
 import src.backend.win_x86;
 import src.backend.win_arm64;
 import src.backend.riscv_linux;
-import src.backend.i386_linux;   // #2554
+import src.backend.i386_linux;
+import src.backend.linux32_karte;   // #2554
 import src.backend.arm32_linux;  // #2553
 import src.backend.arm_cm_backend;
 import src.emit_write;   // #2179: EmitWriteFile fuer die arm64-ELF-Schreiber
@@ -189,6 +190,10 @@ pub type CLIOptions = struct {
   asmListing: bool;
   mcdc: bool;
   mcdcReport: bool;
+  mcdcBerichtOn: bool;     // #2943 Teil 2: --mcdc-bericht=<datei>
+  mcdcBericht: int64;      // Pfad des Berichts (pchar als int64)
+  mcdcFiles: int64;        // Zeiger auf 64 Eintraege (.mcdc-Pfade)
+  mcdcFileCnt: int64;
   staticAnalysis: bool;
   callGraph: bool;
   mapFile: bool;
@@ -494,6 +499,10 @@ pub type CompilerConfig = class {
   asmListing: bool;
   mcdc: bool;
   mcdcReport: bool;
+  mcdcBerichtOn: bool;     // #2943 Teil 2: --mcdc-bericht=<datei>
+  mcdcBericht: int64;      // Pfad des Berichts (pchar als int64)
+  mcdcFiles: int64;        // Zeiger auf 64 Eintraege (.mcdc-Pfade)
+  mcdcFileCnt: int64;
   staticAnalysis: bool;
   callGraph: bool;
   mapFile: bool;
@@ -594,6 +603,7 @@ pub type CompilerConfig = class {
   runtimeChecks: bool;
   verifyTmr:     bool;   // #1141: --verify-tmr
   tmrSweepFn:    bool;   // #2923: --tmr-sweep=funktion
+  tmrSweepLoop:  bool;   // #2923: --tmr-sweep=schleife (periodisch je Schleifendurchlauf)
   mcdcLaufzeit:  bool;   // #2943: --mcdc-laufzeit
   tmrFaultOn:    bool;   // #2924: --tmr-fault (Testhook TmrFaultR12/13/14)
   tmrPruefbitsOn: bool;  // #2922: --tmr-pruefbits (CRC-8 je Kopie)
@@ -785,6 +795,8 @@ pub type CompilerConfig = class {
     self.asmListing := false;
     self.mcdc := false;
     self.mcdcReport := false;
+    self.mcdcBerichtOn := false;
+    self.mcdcFileCnt := 0;
     self.staticAnalysis := false;
     self.callGraph := false;
     self.mapFile := false;
@@ -838,6 +850,7 @@ pub type CompilerConfig = class {
     self.runtimeChecks  := false;
     self.verifyTmr      := false;   // #1141
     self.tmrSweepFn     := false;   // #2923
+    self.tmrSweepLoop   := false;   // #2923
     self.mcdcLaufzeit   := false;   // #2943
     self.tmrFaultOn     := false;   // #2924
     self.tmrPruefbitsOn := false;   // #2922
@@ -896,6 +909,281 @@ pub type CompilerConfig = class {
   // CLI Parsing
   // ---------------------------------------------------------------------------
   
+  // ---------------------------------------------------------------------
+  // #2943 Teil 2: Paarabdeckung (Masking-MC/DC) ueber .mcdc-Dateien.
+  // Format: doc/mcdc-format.md. Je Datei: belegte Arena + u32 CRC-32 (IEEE, LE).
+  // Mehrere Laeufe werden je Entscheidung-Nr vereinigt (Bit-ODER der Bitmaps).
+  // Ein Paar fuer Bedingung i: zwei Zeilen, beide werten i aus, i hat verschiedene
+  // Werte, das Ergebnis ist verschieden, und jede andere Bedingung, die in BEIDEN
+  // Zeilen ausgewertet wurde, hat denselben Wert (Masking).
+  // ---------------------------------------------------------------------
+  fn mcdcPutS(out: int64, pos: int64, s: pchar): int64 {
+    var k: int64 := 0;
+    while (peek8(s + k) != 0) {
+      if pos + k >= 1048576 {
+        EPrintStrLn("error: --mcdc-bericht: Bericht groesser als 1 MiB"c);
+        exit(1);
+      }
+      poke8(out + pos + k, peek8(s + k));
+      k += 1;
+    }
+    return pos + k;
+  }
+
+  fn mcdcPutI(out: int64, pos: int64, v: int64): int64 {
+    var tmp: int64 := alloc(24);
+    var n: int64 := v;
+    var k: int64 := 0;
+    if n == 0 { poke8(tmp, 48); k := 1; }
+    while (n > 0) {
+      poke8(tmp + k, 48 + (n % 10));
+      n := n / 10;
+      k += 1;
+    }
+    var q: int64 := pos;
+    var j: int64 := k - 1;
+    while (j >= 0) {
+      poke8(out + q, peek8(tmp + j));
+      q += 1;
+      j -= 1;
+    }
+    free(tmp, 24);
+    return q;
+  }
+
+  // Bedingung i in Zeile x ausgewertet / Wert. Zeilenbits: E 0..n-1, V n..2n-1, R bit 2n.
+  fn mcdcBit(row: int64, n: int64, i: int64, kind: int64): int64 {
+    // kind 0 = E, 1 = V
+    return (row >> (kind * n + i)) & 1;
+  }
+
+  fn mcdcBerichtLauf(): int64 {
+    var nf: int64 := self.mcdcFileCnt;
+    if nf == 0 {
+      EPrintStrLn("error: --mcdc-bericht: keine .mcdc-Dateien angegeben"c);
+      return 1;
+    }
+    // Vereinigung: je Entscheidung-Nr ein Block (64 Byte Kopf + Bitmap), 8192 Nummern
+    var uni: int64 := alloc(8192 * 8);
+    var zi: int64 := 0;
+    while (zi < 8192) { poke64(uni + zi * 8, 0); zi += 1; }
+
+    var fi: int64 := 0;
+    while (fi < nf) {
+      var path: pchar := peek64(self.mcdcFiles + fi * 8) as pchar;
+      var sz: int64 := FileSize(path);
+      // Belegte Arena (Kopf 8 + Bloecke, hoechstens 1 MiB) plus 4 Byte CRC-32 am Ende
+      if sz < 12 || sz > 1048580 {
+        EPrintStr("error: --mcdc-bericht: "c); EPrintStr(path); EPrintStr(": Groesse "c);
+        EPrintInt(sz); EPrintStrLn(" -- keine .mcdc-Datei (zu klein oder zu gross)"c);
+        return 1;
+      }
+      var alen: int64 := sz - 4;   // Laenge der Arena (die Belegung)
+      var buf: int64 := alloc(sz);
+      var fd: int64 := open(path, 0, 0);
+      if fd < 0 {
+        EPrintStr("error: --mcdc-bericht: kann nicht lesen: "c); EPrintStrLn(path);
+        return 1;
+      }
+      var got: int64 := 0;
+      while (got < sz) {
+        var rd: int64 := read(fd, buf + got, sz - got);
+        if rd <= 0 {
+          EPrintStr("error: --mcdc-bericht: Lesefehler: "c); EPrintStrLn(path);
+          return 1;
+        }
+        got += rd;
+      }
+      close(fd);
+
+      // CRC-32 ueber die Arena (wie cg_crc32: IEEE, init 0xFFFFFFFF, Endxor)
+      var crc: int64 := 0xFFFFFFFF;
+      var bi: int64 := 0;
+      while (bi < alen) {
+        crc := crc ^ peek8(buf + bi);
+        var bb: int64 := 0;
+        while (bb < 8) {
+          if (crc & 1) != 0 {
+            crc := ((crc >> 1) & 0x7FFFFFFF) ^ 0xEDB88320;
+          } else {
+            crc := (crc >> 1) & 0x7FFFFFFF;
+          }
+          bb += 1;
+        }
+        bi += 1;
+      }
+      crc := (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF;
+      var stored: int64 := peek8(buf + alen) | (peek8(buf + alen + 1) << 8) | (peek8(buf + alen + 2) << 16) | (peek8(buf + alen + 3) << 24);
+      if stored != crc {
+        EPrintStr("error: --mcdc-bericht: Pruefsumme falsch in "c); EPrintStr(path);
+        EPrintStr(": gespeichert "c); EPrintInt(stored); EPrintStr(", berechnet "c); EPrintInt(crc);
+        EPrintStrLn(" -- Lauf abgebrochen"c);
+        return 1;
+      }
+      // Magic "LMCDC001"
+      if peek8(buf) != 76 || peek8(buf + 1) != 77 || peek8(buf + 2) != 67 || peek8(buf + 3) != 68 || peek8(buf + 4) != 67 || peek8(buf + 5) != 48 || peek8(buf + 6) != 48 || peek8(buf + 7) != 49 {
+        EPrintStr("error: --mcdc-bericht: keine .mcdc-Datei (Magic fehlt): "c); EPrintStrLn(path);
+        return 1;
+      }
+
+      // Bloecke durchlaufen
+      var o: int64 := 8;
+      var weiter: bool := true;
+      while (weiter) {
+        if o + 64 > alen { weiter := false; }
+        else {
+          var blen: int64 := peek32(buf + o + 12);
+          if blen == 0 {
+            weiter := false;
+          } else {
+            var id: int64 := peek32(buf + o);
+            var nb: int64 := peek32(buf + o + 8);
+            if blen < 64 || o + blen > alen || id >= 8192 || nb < 1 || nb > 8 {
+              EPrintStr("error: --mcdc-bericht: fehlerhafter Block in "c); EPrintStrLn(path);
+              return 1;
+            }
+            var bits: int64 := 1 << (2 * nb + 1);
+            var want: int64 := bits / 8;
+            if want < 8 { want := 8; }
+            if blen != 64 + want {
+              EPrintStr("error: --mcdc-bericht: Bitmapgroesse passt nicht zu n in "c); EPrintStrLn(path);
+              return 1;
+            }
+            var ex: int64 := peek64(uni + id * 8);
+            if ex == 0 {
+              var nu: int64 := alloc(blen);
+              memcpy(nu, buf + o, blen);
+              poke64(uni + id * 8, nu);
+            } else {
+              // gleiche Uebersetzung? Kopf (Zeile, n, Name) muss uebereinstimmen
+              if peek32(ex + 4) != peek32(buf + o + 4) || peek32(ex + 8) != nb || StrCmp(ex + 16, buf + o + 16) != 0 {
+                EPrintStr("error: --mcdc-bericht: Entscheidung #"c); EPrintInt(id);
+                EPrintStrLn(" stammt nicht aus derselben Uebersetzung -- Laeufe nicht vereinigbar"c);
+                return 1;
+              }
+              var bk: int64 := 64;
+              while (bk < blen) {
+                poke8(ex + bk, peek8(ex + bk) | peek8(buf + o + bk));
+                bk += 1;
+              }
+            }
+            o += blen;
+          }
+        }
+      }
+      fi += 1;
+    }
+
+    // Bericht
+    var out: int64 := alloc(1048576);
+    var pos: int64 := 0;
+    var ndec: int64 := 0;
+    var did: int64 := 0;
+    while (did < 8192) {
+      var ex: int64 := peek64(uni + did * 8);
+      if ex != 0 {
+        ndec += 1;
+        var n: int64 := peek32(ex + 8);
+        var bitsN: int64 := 1 << (2 * n + 1);
+        // Zeilen einsammeln
+        var rows: int64 := alloc(bitsN * 8);
+        var nr: int64 := 0;
+        var bk2: int64 := 0;
+        while (bk2 < bitsN) {
+          if ((peek8(ex + 64 + bk2 / 8) >> (bk2 % 8)) & 1) != 0 {
+            poke64(rows + nr * 8, bk2);
+            nr += 1;
+          }
+          bk2 += 1;
+        }
+        pos := self.mcdcPutS(out, pos, "Entscheidung #"c); pos := self.mcdcPutI(out, pos, did);
+        pos := self.mcdcPutS(out, pos, " Zeile "c); pos := self.mcdcPutI(out, pos, peek32(ex + 4));
+        pos := self.mcdcPutS(out, pos, " ("c); pos := self.mcdcPutS(out, pos, (ex + 16) as pchar);
+        pos := self.mcdcPutS(out, pos, "), "c); pos := self.mcdcPutI(out, pos, n);
+        pos := self.mcdcPutS(out, pos, " Bedingungen, "c); pos := self.mcdcPutI(out, pos, nr);
+        pos := self.mcdcPutS(out, pos, " verschiedene Zeilen\n"c);
+        var ci: int64 := 0;
+        while (ci < n) {
+          var found: bool := false;
+          var a: int64 := 0;
+          while (a < nr && !found) {
+            var x: int64 := peek64(rows + a * 8);
+            var b: int64 := 0;
+            while (b < nr && !found) {
+              var y: int64 := peek64(rows + b * 8);
+              if self.mcdcBit(x, n, ci, 0) == 1 && self.mcdcBit(y, n, ci, 0) == 1
+                 && self.mcdcBit(x, n, ci, 1) != self.mcdcBit(y, n, ci, 1)
+                 && ((x >> (2 * n)) & 1) != ((y >> (2 * n)) & 1) {
+                var maskiert: bool := true;
+                var cj: int64 := 0;
+                while (cj < n) {
+                  if cj != ci && self.mcdcBit(x, n, cj, 0) == 1 && self.mcdcBit(y, n, cj, 0) == 1 {
+                    if self.mcdcBit(x, n, cj, 1) != self.mcdcBit(y, n, cj, 1) { maskiert := false; }
+                  }
+                  cj += 1;
+                }
+                if maskiert { found := true; }
+              }
+              b += 1;
+            }
+            a += 1;
+          }
+          pos := self.mcdcPutS(out, pos, "  Bedingung "c); pos := self.mcdcPutI(out, pos, ci);
+          if found {
+            pos := self.mcdcPutS(out, pos, ": abgedeckt\n"c);
+          } else {
+            // Partner aus der ersten beobachteten Zeile mit Bedingung ci ausgewertet bilden:
+            // ci umgekehrt, Ergebnis umgekehrt, die dort ausgewerteten anderen Bedingungen wie beobachtet.
+            pos := self.mcdcPutS(out, pos, ": NICHT abgedeckt -- "c);
+            var xr: int64 := -1;
+            var ax: int64 := 0;
+            while (ax < nr && xr < 0) {
+              var xx: int64 := peek64(rows + ax * 8);
+              if self.mcdcBit(xx, n, ci, 0) == 1 { xr := xx; }
+              ax += 1;
+            }
+            if xr < 0 {
+              pos := self.mcdcPutS(out, pos, "Bedingung "c); pos := self.mcdcPutI(out, pos, ci);
+              pos := self.mcdcPutS(out, pos, " wird in keinem Lauf ausgewertet\n"c);
+            } else {
+              var wv: int64 := self.mcdcBit(xr, n, ci, 1);
+              var wr: int64 := (xr >> (2 * n)) & 1;
+              pos := self.mcdcPutS(out, pos, "beobachtet: Bedingung "c); pos := self.mcdcPutI(out, pos, ci);
+              pos := self.mcdcPutS(out, pos, " = "c); pos := self.mcdcPutI(out, pos, wv);
+              if wr == 1 { pos := self.mcdcPutS(out, pos, ", Ergebnis wahr"c); } else { pos := self.mcdcPutS(out, pos, ", Ergebnis falsch"c); }
+              pos := self.mcdcPutS(out, pos, "; fehlt: Bedingung "c); pos := self.mcdcPutI(out, pos, ci);
+              pos := self.mcdcPutS(out, pos, " = "c); pos := self.mcdcPutI(out, pos, 1 - wv);
+              if wr == 1 { pos := self.mcdcPutS(out, pos, ", Ergebnis falsch"c); } else { pos := self.mcdcPutS(out, pos, ", Ergebnis wahr"c); }
+              var cj3: int64 := 0;
+              while (cj3 < n) {
+                if cj3 != ci && self.mcdcBit(xr, n, cj3, 0) == 1 {
+                  pos := self.mcdcPutS(out, pos, ", Bedingung "c); pos := self.mcdcPutI(out, pos, cj3);
+                  pos := self.mcdcPutS(out, pos, " = "c); pos := self.mcdcPutI(out, pos, self.mcdcBit(xr, n, cj3, 1));
+                }
+                cj3 += 1;
+              }
+              pos := self.mcdcPutS(out, pos, " (uebrige beliebig)\n"c);
+            }
+          }
+          ci += 1;
+        }
+        free(rows, bitsN * 8);
+      }
+      did += 1;
+    }
+
+    // Schreiben: O_WRONLY|O_CREAT|O_TRUNC, 0644
+    var wf: int64 := open(self.mcdcBericht as pchar, 0x241, 420);
+    if wf < 0 {
+      EPrintStr("error: --mcdc-bericht: kann nicht schreiben: "c); EPrintStrLn(self.mcdcBericht as pchar);
+      return 1;
+    }
+    write(wf, out, pos);
+    close(wf);
+    PrintStr("mcdc-bericht: "c); PrintInt(ndec); PrintStrLn(" Entscheidungen geschrieben"c);
+    return 0;
+  }
+
   fn parseCLI(argc: int64, argv: pchar): bool {
     // envp liegt auf Linux x86_64 direkt hinter argv (argv + (argc+1)*8) —
     // dieselbe Rechnung wie in lyx_getEnvVar. Gebraucht wird sie fuer den
@@ -926,6 +1214,8 @@ pub type CompilerConfig = class {
     self.staticAnalysis := false;
     self.mcdc := false;
     self.mcdcReport := false;
+    self.mcdcBerichtOn := false;
+    self.mcdcFileCnt := 0;
     self.emitASM := false;
     self.emitRelocs := false;
     self.warningsAsErrors := false;
@@ -988,6 +1278,14 @@ pub type CompilerConfig = class {
           // WP-BC-50: argument following --unit-info is the .lyu path
           self.unitInfoFile := 2;
           self.unitInfoPath := arg as int64;
+        } else if self.mcdcBerichtOn {
+          // #2943 Teil 2: jedes Positionsargument ist eine .mcdc-Datei
+          if self.mcdcFileCnt >= 64 {
+            EPrintStrLn("error: --mcdc-bericht: hoechstens 64 .mcdc-Dateien"c);
+            exit(1);
+          }
+          poke64(self.mcdcFiles + self.mcdcFileCnt * 8, arg as int64);
+          self.mcdcFileCnt += 1;
         } else if self.inputFile == 0 {
           self.inputFile := arg as int64;
         } else if self.outputFile == 0 {
@@ -1038,6 +1336,11 @@ pub type CompilerConfig = class {
         self.exitCode := 1;
         return false;
       }
+    }
+    if self.mcdcBerichtOn {
+      // #2943 Teil 2: reine Berichtsbildung, keine Quelldatei noetig
+      self.exitCode := self.mcdcBerichtLauf();
+      return false;
     }
     if self.inputFile == 0 && self.unitInfoFile <= 1 && self.checkBinary == 0 && !self.selfTest && !self.migrateCaps {
       self.printHelp();
@@ -1947,6 +2250,14 @@ pub type CompilerConfig = class {
       return;
     }
 
+    // #2943 Teil 2: --mcdc-bericht=<datei> a.mcdc b.mcdc ...  (Vereinigung und Paarbericht)
+    if StrStartsWith(arg, "--mcdc-bericht="c) {
+      self.mcdcBerichtOn := true;
+      self.mcdcBericht := (arg as int64) + 15;   // "--mcdc-bericht=" ist 15 Zeichen
+      self.mcdcFiles := alloc(64 * 8);
+      return;
+    }
+
     // CLI P3: --static-analysis
     if StrCmp(arg, "--static-analysis"c) == 0 {
       self.staticAnalysis := true;
@@ -2122,6 +2433,11 @@ pub type CompilerConfig = class {
       self.tmrSweepFn := true;
       return;
     }
+    // #2923: periodischer Sweep je CG_TMR_SWEEP_PERIOD Schleifendurchlaeufe (kein Signal).
+    if StrCmp(arg, "--tmr-sweep=schleife"c) == 0 {
+      self.tmrSweepLoop := true;
+      return;
+    }
     // #2943: Entscheidungszaehler je if (Teil 1 von MC/DC-Laufzeit, siehe Issue).
     if StrCmp(arg, "--mcdc-laufzeit"c) == 0 {
       self.mcdcLaufzeit := true;
@@ -2195,7 +2511,7 @@ pub type CompilerConfig = class {
     if StrCmp(arg, "--version"c) == 0 {
       PrintStr("lyxc"c);
       PrintStr(" "c);
-      PrintStrLn("1.3.4N"c);
+      PrintStrLn("1.3.5A"c);
       PrintStr("Build: "c);
       PrintStrLn("bootstrap"c);
       self.exitCode := 0;
@@ -2217,7 +2533,7 @@ pub type CompilerConfig = class {
       PrintStr("  Name: "c);
       PrintStrLn("lyxc"c);
       PrintStr("  Version: "c);
-      PrintStrLn("1.3.4N"c);
+      PrintStrLn("1.3.5A"c);
       PrintStr("  Build: "c);
       PrintStrLn("bootstrap"c);
       PrintStr("  Target: "c);
@@ -2500,7 +2816,7 @@ pub type CompilerConfig = class {
   }
 
   fn printHelp(): void {
-    PrintStrLn("lyxc 1.3.4N (bootstrap)");
+    PrintStrLn("lyxc 1.3.5A (bootstrap)");
     PrintStrLn("Copyright (c) 2026 Andreas Roene. All rights reserved.");
     PrintStrLn("");
     PrintStrLn("Verwendung: lyxc <datei.lyx> [-o <ausgabe>] [--target=TARGET] [--arch=ARCH]");
@@ -2565,7 +2881,9 @@ pub type CompilerConfig = class {
     PrintStrLn("                         traegt keine Grenze. Siehe ebnf.md 20.1.");
     PrintStrLn("  --verify-tmr           Bilanz der @redundant-Zugriffe; Fehler, wenn einer am Voter vorbeigeht");
     PrintStrLn("  --tmr-sweep=funktion   Sweep der globalen @redundant-Variablen am Eintritt jeder Funktion");
+    PrintStrLn("  --tmr-sweep=schleife   Sweep der globalen @redundant-Variablen je 1024 Schleifendurchlaeufe (nur x86-64)");
     PrintStrLn("  --mcdc-laufzeit        Zaehler je if-Entscheidung (McdcAuswertungen/McdcWahr), nur x86-64");
+    PrintStrLn("  --mcdc-bericht=DATEI   Paarabdeckung je Bedingung aus .mcdc-Dateien (a.mcdc b.mcdc ...), nur x86-64-Laeufe");
     PrintStrLn("  --tmr-fault            Testhook: TmrFaultR12/R13/R14 kippen Bit 0 der Registerkopie");
     PrintStrLn("  --tmr-pruefbits        CRC-8 je TMR-Kopie; Voter waehlt bei 1/1/1 die gueltige (nur x86-64)");
     PrintStrLn("  --profile              Laufzeitmessung je Funktion (nur x86-64)");
@@ -3138,6 +3456,10 @@ pub type CompilerConfig = class {
       EPrintStrLn("error: --tmr-sweep=funktion ist nur auf --target=linux (x86-64) umgesetzt"c);
       exit(1);
     }
+    if self.tmrSweepLoop && self.target != LYX_TC_X86_64 {
+      EPrintStrLn("error: --tmr-sweep=schleife ist nur auf --target=linux (x86-64) umgesetzt"c);
+      exit(1);
+    }
     if parser.redundantSeen != 0 && self.verifyTmr != 0 && self.target != LYX_TC_X86_64 {
       EPrintStrLn("error: --verify-tmr ist nur auf --target=linux (x86-64) umgesetzt -- die Bilanz entsteht im x86-64-Codegen"c);
       self.exitCode := 1;
@@ -3615,7 +3937,7 @@ pub type CompilerConfig = class {
       // #2783: den eigenen Stand in die .lyu schreiben. Das Literal wird von
       // tools/next_version.sh mitgepflegt (dessen sed ersetzt JEDES "<ver>"c
       // in dieser Datei), steht also nicht als fuenfte lebende Stelle daneben.
-      lyw.LywErzeuger("1.3.4N"c, StrLen("1.3.4N"c));
+      lyw.LywErzeuger("1.3.5A"c, StrLen("1.3.5A"c));
       lyw.Serialize(inputFile, sema, self._lyuArchFuerZiel());
       var lyuPath: pchar;
       if outputFile != 0 as pchar {
@@ -3885,6 +4207,9 @@ pub type CompilerConfig = class {
       // #1389: VOR Init — Init emittiert am Ende die Handler mit den festen
       // Offsets, und genau zwei davon haengen an diesem Schalter.
       if self.kernelMode != 0 { cg.kernelMode := 1; }
+      // #2943 Teil 2: _start (Init) braucht Schalter und Ausgabepfad schon vor Init
+      if self.mcdcLaufzeit { cg.mcdcOn := 1; }
+      cg.mcdcOutPath := self.outputFile;
       cg.Init(source, parser.nodes, parser.toks);
       if self._cpZaehlerAn() { cg.zlAktiv := 1; }
       // #2343 Schritt 2: Einzelentscheidungen nur in detailed. Sie kosten
@@ -3912,7 +4237,9 @@ pub type CompilerConfig = class {
       }
       if self.verifyTmr { cg.verifyTmr := 1; }   // #1141
       if self.tmrSweepFn { cg.tmrSweepFn := 1; }   // #2923
+      if self.tmrSweepLoop { cg.tmrSweepLoop := 1; }   // #2923
       if self.mcdcLaufzeit { cg.mcdcOn := 1; }   // #2943
+      cg.mcdcOutPath := self.outputFile;         // #2943 Teil 2: Dateiname <-o>.mcdc
       if self.tmrFaultOn { cg.tmrFault := 1; }   // #2924
       if self.tmrPruefbitsOn { cg.tmrPruefbits := 1; }   // #2922
       // #1878: Das Sweep-Intervall aus `@integrity(mode: scrubbed, interval: N)`.
@@ -4088,6 +4415,9 @@ pub type CompilerConfig = class {
       var _t5m: int64 := self._passStart("codegen-macos-x86_64"c);
       var cg: Codegen := new Codegen();
       cg.cgLyuArchCode := self._lyuArchFuerZiel();   // #2765: welche .lyu-Ebene eingebunden werden darf
+      // #2943 Teil 2: _start (Init) braucht Schalter und Ausgabepfad schon vor Init
+      if self.mcdcLaufzeit { cg.mcdcOn := 1; }
+      cg.mcdcOutPath := self.outputFile;
       cg.Init(source, parser.nodes, parser.toks);
       cg.pNodeCount := parser.nodeCount;   // #2134
       cg.includePath := self.includePath;
@@ -4146,6 +4476,9 @@ pub type CompilerConfig = class {
       var _t5w: int64 := self._passStart("codegen-win-x86_64"c);
       var cg: Codegen := new Codegen();
       cg.cgLyuArchCode := self._lyuArchFuerZiel();   // #2765: welche .lyu-Ebene eingebunden werden darf
+      // #2943 Teil 2: _start (Init) braucht Schalter und Ausgabepfad schon vor Init
+      if self.mcdcLaufzeit { cg.mcdcOn := 1; }
+      cg.mcdcOutPath := self.outputFile;
       cg.Init(source, parser.nodes, parser.toks);
       cg.pNodeCount := parser.nodeCount;   // #2134
       cg.includePath := self.includePath;
@@ -4959,16 +5292,16 @@ pub type CompilerConfig = class {
     // welche Merkmale fehlen, statt dass der Bericht schweigt.
     // #2552: Die Symbolkarte liest den Marken-Puffer des x86-Codegens; dieser
     // Emitter fuehrt keinen. Still ausgelassen waere die Karte fehlend ohne Meldung.
-    if self.mapFile {
-      EPrintStrLn("error: --map-file ist fuer linux-i386 noch nicht umgesetzt (Marken-Puffer fehlt, #2552)."c);
-      exit(1);
-    }
-    EPrintStrLn("hinweis: LCBS-Audit fuer linux-i386 nicht ausgefuehrt: kein Stack-Canary, RWX-Segment statt W^X (#2555)."c);
+    EPrintStrLn("hinweis: LCBS-Audit fuer linux-i386 nicht ausgefuehrt: bewertet nur x86-64-Pfade (#2555)."c);
     var emitter: EmitI386 := new EmitI386();
     emitter.init(irMod);
     emitter.setLebend(IrErreichbare(irMod, "main"c, 4));
     emitter.emit();
-    I3ElfSchreiben(outPath, emitter.getCodeBuf(), emitter.getCodeLen());
+    I3ElfSchreiben(outPath, emitter.getCodeBuf(), emitter.getCodeLen(), emitter.getDataOff());
+    if self.mapFile {   // #2555: Karte aus den Funktionsanfaengen, wie die x86-64-Seite
+      L32KarteSchreiben(outPath, irMod, emitter.getFuncAddrs(), emitter.getTextAddr(),
+                        emitter.getDataOff(), emitter.getDataAddr(), emitter.getCodeLen() - emitter.getDataOff());
+    }
     self.codeSize := emitter.getCodeLen();
     return 1;
   }
@@ -4987,16 +5320,16 @@ pub type CompilerConfig = class {
     }
     // #2552: Die Symbolkarte liest den Marken-Puffer des x86-Codegens; dieser
     // Emitter fuehrt keinen. Still ausgelassen waere die Karte fehlend ohne Meldung.
-    if self.mapFile {
-      EPrintStrLn("error: --map-file ist fuer linux-arm32 noch nicht umgesetzt (Marken-Puffer fehlt, #2552)."c);
-      exit(1);
-    }
-    EPrintStrLn("hinweis: LCBS-Audit fuer linux-arm32 nicht ausgefuehrt: kein Stack-Canary, RWX-Segment statt W^X (#2555)."c);
+    EPrintStrLn("hinweis: LCBS-Audit fuer linux-arm32 nicht ausgefuehrt: bewertet nur x86-64-Pfade (#2555)."c);
     var emitter: EmitArm32 := new EmitArm32();
     emitter.init(irMod);
     emitter.setLebend(IrErreichbare(irMod, "main"c, 4));
     emitter.emit();
-    A3ElfSchreiben(outPath, emitter.getCodeBuf(), emitter.getCodeLen());
+    A3ElfSchreiben(outPath, emitter.getCodeBuf(), emitter.getCodeLen(), emitter.getDataOff());
+    if self.mapFile {   // #2555: Karte aus den Funktionsanfaengen, wie die x86-64-Seite
+      L32KarteSchreiben(outPath, irMod, emitter.getFuncAddrs(), emitter.getTextAddr(),
+                        emitter.getDataOff(), emitter.getDataAddr(), emitter.getCodeLen() - emitter.getDataOff());
+    }
     self.codeSize := emitter.getCodeLen();
     return 1;
   }
@@ -7858,7 +8191,7 @@ pub type CompilerConfig = class {
     j := StrConcat(j, ",\"compiler\":{"c);
     // tools/next_version.sh ersetzt jedes Literal "x.y.zS"c in dieser Datei
     // global; diese Stelle wird also mitgezogen und driftet nicht weg.
-    j := StrConcat(j, self._cpTxt("version"c, "1.3.4N"c));
+    j := StrConcat(j, self._cpTxt("version"c, "1.3.5A"c));
     j := StrConcat(j, ","c);
     j := StrConcat(j, self._cpFehlt("commit"c, "NO_COMMIT_IN_BINARY"c));
     j := StrConcat(j, ","c);
@@ -8973,7 +9306,7 @@ pub fn main(argc: int64, argv: pchar): int64 {
 
   // Print version banner unless suppressed with --quiet
   if not cfg.quiet {
-    PrintStr("lyxc 1.3.4N -- Copyright (c) 2026 Andreas Roene. All rights reserved.\n"c);
+    PrintStr("lyxc 1.3.5A -- Copyright (c) 2026 Andreas Roene. All rights reserved.\n"c);
   }
 
   // WP-BC-50: --unit-info <file> — read .lyu file, print metadata, exit

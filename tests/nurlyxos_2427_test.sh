@@ -35,7 +35,10 @@ ok() { echo "PASS $1"; PASS=$((PASS+1)); }
 no() { echo "FAIL $1: $2"; FAIL=$((FAIL+1)); }
 
 # Namen aus der Liste lesen — aus der QUELLE, nicht aus einer Kopie daneben.
-mapfile -t NAMEN < <(grep -oE '_bzEq\(nm, nl, "[A-Za-z_0-9]+"c' "$LISTE" \
+# #2555: nur der Rumpf von BuiltinNurLyxos zaehlt; BuiltinNichtAuf32 ist eine
+# eigene Liste (32-Bit-Ziele) und steht im selben Modul.
+mapfile -t NAMEN < <(awk '/^pub fn BuiltinNurLyxos/{f=1} f&&/^}/{f=0} f' "$LISTE" \
+                     | grep -oE '_bzEq\(nm, nl, "[A-Za-z_0-9]+"c' \
                      | sed 's/.*"\(.*\)"c/\1/')
 if [ "${#NAMEN[@]}" -eq 0 ]; then
   no "Liste lesen" "keine Namen in $LISTE gefunden"

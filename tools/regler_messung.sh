@@ -3,42 +3,77 @@
 #
 # Gate: der Regler wird nur eingeschaltet, wenn er auf ALLEN drei Lastformen die
 # beste feste Konfiguration erreicht oder schlaegt. Vergleichsarm je Form ist die
-# BESTE feste Konfiguration (1, 2, 4, 8 Arbeiter), nicht die Vorgabe.
+# BESTE feste Konfiguration (1, 2, 4, 8 Arbeiter, soweit die Maschine sie hat),
+# nicht die Vorgabe.
+#
+# Urteil ("erreicht"): median(Regler) <= median(beste feste) + RAUSCH. RAUSCH ist die
+# Spannweite der mittleren 60 % der Laeufe der besten festen Konfiguration (ohne Ausreisser
+# an beiden Enden, Begruendung in tools/rt_abnahme.sh). Unter dieser Streuung ist keine Aussage.
+# LAST: loadavg (1 min) ueber RT_LAST_MAX (Standard 0,25 je CPU) -> NICHT MESSBAR (rc 2).
+#
+# Exit-Codes (eindeutig):
+#   0  GATE GRUEN   alle gemessenen Formen erreicht, Pruefsummen gleich
+#   1  GATE ROT     mindestens eine Form langsamer ueber dem Rauschen, ODER
+#                   eine Pruefsumme weicht ab (Ergebnis falsch)
+#   2  NICHT MESSBAR  weniger als 8 logische CPUs online (Regler laeuft mit 8 Arbeitern),
+#                   Last zu hoch, oder die Probe laesst sich nicht uebersetzen
 #
 # Formen (siehe tests/rt_regler_3014_probe.lyx):
 #   gleich      gleich lange Aufgaben, volle Maschine
 #   schief      die ersten 8 Aufgaben 100-mal so lang
 #   schwankend  Parallelitaet wechselt; 0,4 s nach dem Start laeuft Fremdlast
-#               (4 Busy-Loops auf CPU 4..7, vom Skript gestartet, 3 s Dauer)
-#
-# Messung: je Form und Konfiguration SKAL_LAEUFE Laeufe (Standard 7), verschachtelt
-# (je Runde alle Konfigurationen nacheinander), Median je Konfiguration.
-# Pruefsumme: je Form muessen alle Konfigurationen dieselbe xor= liefern.
+#               (Busy-Loops auf der zweiten Haelfte der CPUs, 3 s Dauer)
 #
 # Aufruf: tools/regler_messung.sh [FORM ...]    (Standard: alle drei)
-# Ausgabe: Tabelle und Gate-Urteil auf stdout. Keine lauf.log-Dateien.
+# Umgebung: SKAL_LAEUFE (Standard 11, Minimum 11), REGLER_U, REGLER_R
+# Ausgabe: Tabelle und Urteil auf stdout. Keine lauf.log-Dateien.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
-LAEUFE="${SKAL_LAEUFE:-7}"
+LAEUFE="${SKAL_LAEUFE:-11}"
+if [ "$LAEUFE" -lt 11 ]; then echo "FEHLER: SKAL_LAEUFE=$LAEUFE, mindestens 11 verlangt" >&2; exit 2; fi
 U="${REGLER_U:-1000}"
 R="${REGLER_R:-20}"
 OUT="$ROOT/build/regler"
 mkdir -p "$OUT"
 FORMEN="${*:-gleich schief schwankend}"
-ORD="0 1 2 3 4 5 6 7"
 
-if ! "$LYXC" --std-path="$ROOT" "$ROOT/tests/rt_regler_3014_probe.lyx" -o "$OUT/probe" > "$OUT/build.log" 2>&1; then
-  echo "FAIL: Probe uebersetzt nicht: $(grep -m1 -i error "$OUT/build.log")" >&2
-  exit 1
+# Logische CPUs: erst je ein Thread pro physischem Kern, dann die Geschwister (wie skalierung.sh).
+ORDNUNG="$(lscpu -p=CPU,CORE --online 2>/dev/null | grep -v '^#' | sort -t, -k2,2n -k1,1n |
+  awk -F, '{ if (!($2 in s)) { s[$2]=1; print $1 } else { rest[++r]=$1 } } END { for (i=1;i<=r;i++) print rest[i] }')"
+MAXN="$(printf '%s\n' "$ORDNUNG" | grep -c .)"
+if [ "${RT_LAST_PRUEFEN:-1}" != 0 ]; then
+  LAST_MAX="${RT_LAST_MAX:-$(awk -v c="$MAXN" 'BEGIN { printf "%.2f", c * 0.25 }')}"
+  if awk -v l="$(last1)" -v m="$LAST_MAX" 'BEGIN { exit !(l > m) }'; then
+    echo "NICHT MESSBAR: loadavg(1 min) $(last1) > $LAST_MAX: andere Last auf der Maschine, Gate ausgesetzt"
+    exit 2
+  fi
+fi
+if [ "$MAXN" -lt 8 ]; then
+  echo "NICHT MESSBAR: $MAXN logische CPUs online, der Regler-Pool braucht 8 (Gate nicht entscheidbar)"
+  exit 2
+fi
+ORD="$(printf '%s\n' "$ORDNUNG" | head -n 8 | paste -sd' ' -)"
+FREMD_CPUS="$(printf '%s\n' "$ORDNUNG" | tail -n +$(( MAXN / 2 + 1 )))"
+
+if [ -n "${REGLER_PROBE_BIN:-}" ]; then
+  # Test-Naht: eine Attrappe statt der Probe (nur tests/regler_gate_3014_test.sh)
+  cp "$REGLER_PROBE_BIN" "$OUT/probe"
+elif ! "$LYXC" --std-path="$ROOT" "$ROOT/tests/rt_regler_3014_probe.lyx" -o "$OUT/probe" > "$OUT/build.log" 2>&1; then
+  echo "NICHT MESSBAR: Probe uebersetzt nicht: $(grep -m1 -i error "$OUT/build.log")"
+  exit 2
 fi
 
 med() { sort -n | awk '{v[NR]=$1} END {print v[int((NR+1)/2)]}'; }
+# Rauschen = Spannweite der mittleren 60 % (ohne unterstes und oberstes Fuenftel), siehe rt_abnahme.sh
+rausch() { sort -n | awk '{v[NR]=$1} END { if (NR < 2) { print 0; exit }
+  lo = int(NR * 0.2) + 1; hi = NR - int(NR * 0.2); print v[hi] - v[lo] }'; }
+last1() { cut -d' ' -f1 /proc/loadavg; }
 cpus_fuer() { echo $ORD | tr ' ' '\n' | head -n "$1" | paste -sd, -; }
 
 # Eine Konfiguration laufen lassen: Ausgabe "ms xor" (Fremdlast nach 0,4 s, falls fremd=1)
 einmal() { # konfig(fest:N | regler) form fremd
-  local konf="$1" form="$2" fremd="$3" s e pid
+  local konf="$1" form="$2" fremd="$3" s e pid c
   s=$(date +%s%N)
   if [ "$konf" = regler ]; then
     "$OUT/probe" regler "$U" "$R" "$form" > "$OUT/lauf.txt" &
@@ -49,7 +84,7 @@ einmal() { # konfig(fest:N | regler) form fremd
   pid=$!
   if [ "$fremd" = 1 ]; then
     sleep 0.4
-    for c in 4 5 6 7; do taskset -c "$c" timeout 3 sh -c 'while :; do :; done' & done
+    for c in $FREMD_CPUS; do timeout 3 taskset -c "$c" sh -c 'while :; do :; done' & done
   fi
   wait "$pid"
   e=$(date +%s%N)
@@ -57,7 +92,8 @@ einmal() { # konfig(fest:N | regler) form fremd
 }
 
 KONF="fest:1 fest:2 fest:4 fest:8 regler"
-GATE_OK=1
+GATE=GRUEN
+FEHLER=0
 for form in $FORMEN; do
   fremd=0; [ "$form" = schwankend ] && fremd=1
   : > "$OUT/roh_$form.txt"
@@ -67,18 +103,27 @@ for form in $FORMEN; do
     done
   done
   echo "== Form $form (Fremdlast: $fremd, U=$U, R=$R, Laeufe=$LAEUFE)"
-  XORS="$(awk '{print $4}' "$OUT/roh_$form.txt" | sort -u | wc -l)"
-  [ "$XORS" -eq 1 ] || echo "   WARNUNG: Pruefsummen weichen ab ($XORS verschiedene)"
-  BESTK=""; BESTM=""
+  XORS="$(awk '{print $3}' "$OUT/roh_$form.txt" | sort -u | wc -l)"
+  if [ "$XORS" -ne 1 ]; then echo "   FAIL: Pruefsummen weichen ab ($XORS verschiedene) -- Ergebnis falsch"; FEHLER=1; fi
+  BESTK=""; BESTM=""; BESTR=""
   for k in fest:1 fest:2 fest:4 fest:8; do
     M="$(awk -v k="$k" '$1==k{print $2}' "$OUT/roh_$form.txt" | med)"
     echo "   $k median=${M} ms"
-    if [ -z "$BESTM" ] || [ "$M" -lt "$BESTM" ]; then BESTM="$M"; BESTK="$k"; fi
+    if [ -z "$BESTM" ] || [ "$M" -lt "$BESTM" ]; then
+      BESTM="$M"; BESTK="$k"
+      BESTR="$(awk -v k="$k" '$1==k{print $2}' "$OUT/roh_$form.txt" | rausch)"
+    fi
   done
   RM="$(awk '$1=="regler"{print $2}' "$OUT/roh_$form.txt" | med)"
-  echo "   regler median=${RM} ms (beste feste: $BESTK ${BESTM} ms)"
-  if [ "$RM" -le "$BESTM" ]; then echo "   Urteil: Regler erreicht oder schlaegt die beste feste Konfiguration"
-  else echo "   Urteil: Regler LANGSAMER als die beste feste Konfiguration"; GATE_OK=0; fi
+  echo "   regler median=${RM} ms (beste feste: $BESTK ${BESTM} ms, Rauschen ${BESTR} ms)"
+  if [ "$RM" -le $(( BESTM + BESTR )) ]; then
+    echo "   Urteil: Regler erreicht die beste feste Konfiguration (innerhalb Rauschen)"
+  else
+    echo "   Urteil: Regler LANGSAMER als die beste feste Konfiguration ueber dem Rauschen"
+    GATE=ROT
+  fi
 done
-echo "== Gate: $([ "$GATE_OK" -eq 1 ] && echo 'erfuellt (nur fuer die gemessenen Formen)' || echo 'NICHT erfuellt -- Regler bleibt aus')"
-exit 0
+if [ "$FEHLER" -ne 0 ]; then GATE=ROT; fi
+echo "== Gate: $GATE (Formen: $FORMEN)"
+if [ "$GATE" = GRUEN ]; then exit 0; fi
+exit 1

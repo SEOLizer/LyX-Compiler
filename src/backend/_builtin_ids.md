@@ -371,6 +371,8 @@ abgebildet zu werden.
 | 462 | Linux-Syscall inotify_add_watch (Nr. 3) | `sys_inotify_add_watch` | #2021; Nummer und Stelligkeit in `src/backend/linux_syscalls.lyx` |
 | 463 | Linux-Syscall io_uring_enter (Nr. 6) | `sys_io_uring_enter` | #2021; Nummer und Stelligkeit in `src/backend/linux_syscalls.lyx` |
 | 464 | Linux-Syscall madvise (Nr. 3) | `sys_madvise` | #2021; Nummer und Stelligkeit in `src/backend/linux_syscalls.lyx` |
+| 830 | Linux-Syscall mbind (Nr. 6) | `sys_mbind` | #3010 (NUMA); Nummer und Stelligkeit in `src/backend/linux_syscalls.lyx`; x86-64 237 im Codegen |
+| 831 | Linux-Syscall get_mempolicy (Nr. 5) | `sys_get_mempolicy` | #3010 (NUMA); Nummer und Stelligkeit in `src/backend/linux_syscalls.lyx`; x86-64 239 im Codegen |
 | 465 | Linux-Syscall mq_unlink (Nr. 1) | `sys_mq_unlink` | #2021; Nummer und Stelligkeit in `src/backend/linux_syscalls.lyx` |
 | 466 | Linux-Syscall perf_event_open (Nr. 5) | `sys_perf_event_open` | #2021; Nummer und Stelligkeit in `src/backend/linux_syscalls.lyx` |
 | 467 | Linux-Syscall pidfd_send_signal (Nr. 4) | `sys_pidfd_send_signal` | #2021; Nummer und Stelligkeit in `src/backend/linux_syscalls.lyx` |
@@ -612,10 +614,10 @@ arbeiten auf 16-Byte-Bloecken im Speicher, weil Lyx keinen 128-Bit-Werttyp hat.
 
 | ID | Was | Aufruf | Ziele | Issue |
 |---|---|---|---|---|
-| 571 | zwei Bloecke verschluesseln (`VAESENC`/`VAESENCLAST` auf ymm) | `aes_enc2_block(dst, src, rk, rounds)` | ELF-x86 (0/1/5/6/13) und lyxos (14); arm64/riscv/arm-cm/xtensa bleiben bei `IRO_PANIC` | #2393 |
-| 572 | zwei Bloecke entschluesseln (`VAESDEC`/`VAESDECLAST`) | `aes_dec2_block(dst, src, drk, rounds)` | wie 571 | #2393 |
-| 573 | VIER Bloecke verschluesseln, zwei ymm-Zustaende | `aes_enc4_block(dst, src, rk, rounds)` | wie 571 | #2393 |
-| 574 | vier Bloecke entschluesseln | `aes_dec4_block(dst, src, drk, rounds)` | wie 571 | #2393 |
+| 571 | zwei Bloecke verschluesseln (`VAESENC`/`VAESENCLAST` auf ymm) | `aes_enc2_block(dst, src, rk, rounds)` | ELF-x86 (0/1/5/6/13) und lyxos (14); arm64 seit #2873 Teil 4 (`AESE`/`AESMC` je Block in EINER Rundenschleife, Gate `+aes`); riscv/arm-cm/xtensa bleiben bei `IRO_PANIC` | #2393, #2873 |
+| 572 | zwei Bloecke entschluesseln (`VAESDEC`/`VAESDECLAST`) | `aes_dec2_block(dst, src, drk, rounds)` | wie 571 (arm64: `AESD`/`AESIMC`) | #2393, #2873 |
+| 573 | VIER Bloecke verschluesseln, zwei ymm-Zustaende | `aes_enc4_block(dst, src, rk, rounds)` | wie 571 (arm64: vier v-Register je Runde) | #2393, #2873 |
+| 574 | vier Bloecke entschluesseln | `aes_dec4_block(dst, src, drk, rounds)` | wie 571 (arm64: `AESD`/`AESIMC`) | #2393, #2873 |
 | 575 | Linux-Syscall socket (Nr. 198) | `sys_socket(domain, typ, proto)` | arm64/riscv ueber linux_syscalls; x86-64 im codegen direkt; auf lyxos ID 48 | #2686 |
 | 576 | Linux-Syscall socketpair (Nr. 199) | `sys_socketpair(domain, typ, proto, sv)` | wie 575 | #2686 |
 | 577 | Linux-Syscall bind (Nr. 200) | `sys_bind(fd, addr, len)` | wie 575 | #2686 |
@@ -645,6 +647,10 @@ arbeiten auf 16-Byte-Bloecken im Speicher, weil Lyx keinen 128-Bit-Werttyp hat.
 | 601 | Zknh `SHA256SIG1` | `sha256_sig1(x)` | wie 600 | #2886 |
 | 602 | Zknh `SHA256SUM0` (grosses Sigma 0) | `sha256_sum0(x)` | wie 600 | #2886 |
 | 603 | Zknh `SHA256SUM1` | `sha256_sum1(x)` | wie 600 | #2886 |
+| 840 | Zknh `SHA512SIG0` (kleines Sigma 0, ein 64-Bit-Wort) | `sha512_sig0(x)` | wie 600, aber RV64-Wort ohne Nullerweiterung; NUR riscv (Zusage +zknh, ohne Zusage lauter Abbruch rc 1) | #2886 (c) |
+| 841 | Zknh `SHA512SIG1` | `sha512_sig1(x)` | wie 840 | #2886 (c) |
+| 842 | Zknh `SHA512SUM0` (grosses Sigma 0) | `sha512_sum0(x)` | wie 840 | #2886 (c) |
+| 843 | Zknh `SHA512SUM1` | `sha512_sum1(x)` | wie 840 | #2886 (c) |
 | 604 | Zbkx `XPERM8`: je Byte von idx ein Nachschlag in den acht Bytes von tab (Index >= 8 gibt 0) | `xperm8(tab, idx)` | NUR riscv (ein Befehl mit Zusage +zbkx, ohne Zusage lauter Abbruch beim Lauf); jedes andere Ziel lauter IRO_PANIC | #2886; Baustein des tabellenfreien S-Box-Nachschlags (`std/crypto/aes_xperm8.lyx`) |
 | 787 | CRC-32C ueber einen Speicherbereich (Castagnoli, 0x1EDC6F41); `CRC32` je Byte mit sse4, sonst ausgerechnete Bitschleife | `crc32c(adr, len)` | x86-64 Linux und Windows (codegen_x86 direkt, mit Rueckfall); arm64/riscv/arm-cm/xtensa/lyxos ohne Emitter-Zweig, dort laut abbrechend (lyxos-Emitter, ID liegt im Block 600..786 nicht; siehe #2866) | #2866 |
 | 788 | MXCSR lesen (Rundungsmodus, FTZ/DAZ, Sticky-Flags) | `mxcsr_get()` | x86-64 (codegen_x86 direkt, `stmxcsr` ueber den Stack); arm64/riscv/arm-cm/xtensa/lyxos laut abbrechend | #2867 |
@@ -662,6 +668,9 @@ arbeiten auf 16-Byte-Bloecken im Speicher, weil Lyx keinen 128-Bit-Werttyp hat.
 | 800 | Punktprodukt int8*int8 (SDOT) auf einen Akkumulator aus 4 x int32 | `dot_s8(acc, a, b)` | arm64 (`SDOT v0.4s`, Gate `+dotprod`); x86-64 laut abbrechend (kein VNNI-Gegenstueck gemessen, #2864); riscv/arm-cm/xtensa/lyxos laut IRO_PANIC | #2878 |
 | 801 | Punktprodukt uint8*uint8 (UDOT) | `dot_u8(acc, a, b)` | wie 800 (`UDOT`, Gate `+dotprod`) | #2878 |
 | 802 | Punktprodukt uint8*int8 (USDOT, I8MM) | `dot_us8(acc, a, b)` | wie 800 (`USDOT`, Gate `+i8mm`) | #2878 |
+| 850 | Matrixprodukt 2x2 int32 je 2x8 int8*int8 (SMMLA, I8MM) | `mmla_s8(acc, a, b)` | arm64 (`SMMLA v0.4s`, Gate `+i8mm`); x86-64 und die uebrigen Ziele laut abbrechend | #2878 |
+| 851 | Matrixprodukt 2x2 je 2x8 uint8*uint8 (UMMLA, I8MM) | `mmla_u8(acc, a, b)` | wie 850 (`UMMLA`) | #2878 |
+| 852 | Matrixprodukt 2x2 je 2x8 uint8*int8 (USMMLA, I8MM) | `mmla_us8(acc, a, b)` | wie 850 (`USMMLA`, a vorzeichenlos, b vorzeichenbehaftet) | #2878 |
 
 **Vier und nicht acht.** AESENC hat auf dieser Familie Latenz vier bei Durchsatz
 eins; vier unabhaengige Bloecke fuellen die Pipeline. Acht brauchen vier weitere
