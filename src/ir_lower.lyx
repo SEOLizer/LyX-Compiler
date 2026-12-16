@@ -611,6 +611,100 @@ fn _irEingebautId(nm: pchar, nl: int64): int64 {
 var _irCpuMaske: int64 := 0;
 pub fn IrSetCpuMaske(m: int64): int64 { _irCpuMaske := m; return _irCpuMaske; }
 
+// #3236: @overflow_check auf dem IR-Weg. _irOvfAn ist der zuletzt gelesene
+// Schalter (1 = an) in Lesereihenfolge, so wie der x86-Codegen seinen Zustand
+// fortschreibt. Umgesetzt sind arm64 und riscv64 (Linux); die uebrigen Ziele
+// bleiben bei der Warnung aus lyxc.lyx. Helfer sind freie Funktionen, weil
+// neue Methoden an IRLower die VMT verschieben (siehe oben).
+var _irOvfAn: int64 := 0;
+
+// #3236: Ist der Operand uint64? Dieselbe Entscheidung wie cg_isU64Expr auf
+// x86 (dort Ueberlauf im Carry, nicht im Vorzeichen). Abgedeckt: Cast,
+// Bezeichner, Binop. Aufrufergebnisse und Felder fehlen (Rest in #3236).
+fn _irIstU64(lw: IRLower, nd: int64): int64 {
+  if nd < 0 { return 0; }
+  var k: int64 := lw.nodeKind(nd);
+  if k == NK_BINOP {
+    if _irIstU64(lw, lw.nodeC0(nd)) != 0 { return 1; }
+    return _irIstU64(lw, lw.nodeC1(nd));
+  }
+  var tn: int64 := 0 - 1;
+  if k == NK_CAST { tn := lw.nodeC1(nd); }
+  else if k == NK_IDENT { tn := lw._localTypeNode(lw.nodeSVal(nd), lw.nodeSLen(nd)); }
+  if tn < 0 { return 0; }
+  var tp: pchar := lw.nodeSVal(tn);
+  var tl: int64 := lw.nodeSLen(tn);
+  if lw.seq(tp, tl, "u64", 3) || lw.seq(tp, tl, "uint64", 6) { return 1; }
+  return 0;
+}
+
+// #3236: Die Meldung ist dieselbe wie cg_emitOverflowPanic auf x86 (mit
+// Zeilenende), der Abbruch laeuft ueber IRO_PANIC mit rc 1.
+fn _irOvfPanik(lw: IRLower) {
+  var mt: pchar := "lyxc: integer overflow detected\n"c;
+  var moff: int64 := lw.irAddString(mt, StrLen(mt));
+  var msg: int64 := lw.allocTemp();
+  lw.irAddInstrDirect(IRO_CONST_STR, msg, -1, -1, moff);
+  lw.irAddInstrDirect(IRO_PANIC, -1, msg, -1, 0);
+}
+
+// #3236: Ueberlauf von r = a op b. Signed: ADD/SUB an der Vorzeichenformel
+// ((a^r)&(b^r) bzw. (a^b)&(a^r)) < 0, MUL an r / a == b (a == 0 nie, a == -1
+// nur bei b == MIN). uint64 (ist64 != 0): Carry-Form, wie x86 (#2889).
+fn _irOvfPruefe(lw: IRLower, op: int64, a: int64, b: int64, r: int64, ist64: int64) {
+  var lEnde: int64 := lw.genLabel();
+  var nul: int64 := lw._konst(0);
+  if op == IRO_MUL {
+    var lPanik: int64 := lw.genLabel();
+    var lGen: int64 := lw.genLabel();
+    var z: int64 := lw.allocTemp();
+    lw.irAddInstrDirect(IRO_CMP_EQ, z, a, nul, 0);
+    lw.irAddInstrDirect(IRO_BR_TRUE, -1, z, -1, lEnde);
+    if ist64 == 0 {
+      var m1: int64 := lw.allocTemp();
+      lw.irAddInstrDirect(IRO_CMP_EQ, m1, a, lw._konst(0 - 1), 0);
+      lw.irAddInstrDirect(IRO_BR_FALSE, -1, m1, -1, lGen);
+      var mn: int64 := lw.allocTemp();
+      lw.irAddInstrDirect(IRO_CMP_EQ, mn, b, lw._konst((0 - 9223372036854775807) - 1), 0);
+      lw.irAddInstrDirect(IRO_BR_TRUE, -1, mn, -1, lPanik);
+      lw.irEmitJmp(lEnde);
+    }
+    lw.irEmitLabel(lGen);
+    var q: int64 := 0;
+    if ist64 != 0 { q := lw._udivMod(r, a, 0); }
+    else        { q := lw.allocTemp(); lw.irAddInstrDirect(IRO_DIV, q, r, a, 0); }
+    var ne: int64 := lw.allocTemp();
+    lw.irAddInstrDirect(IRO_CMP_NEQ, ne, q, b, 0);
+    lw.irEmitBrFalse(ne, lEnde);
+    lw.irEmitLabel(lPanik);
+    _irOvfPanik(lw);
+    lw.irEmitLabel(lEnde);
+    return;
+  }
+  var bad: int64 := lw.allocTemp();
+  if ist64 != 0 {
+    // ADD: r <u a. SUB: a <u b.
+    if op == IRO_ADD { lw.irAddInstrDirect(IRO_CMP_ULT, bad, r, a, 0); }
+    else             { lw.irAddInstrDirect(IRO_CMP_ULT, bad, a, b, 0); }
+  } else {
+    var x: int64 := lw.allocTemp();
+    var y: int64 := lw.allocTemp();
+    var z2: int64 := lw.allocTemp();
+    if op == IRO_ADD {
+      lw.irAddInstrDirect(IRO_XOR, x, a, r, 0);
+      lw.irAddInstrDirect(IRO_XOR, y, b, r, 0);
+    } else {
+      lw.irAddInstrDirect(IRO_XOR, x, a, b, 0);
+      lw.irAddInstrDirect(IRO_XOR, y, a, r, 0);
+    }
+    lw.irAddInstrDirect(IRO_AND, z2, x, y, 0);
+    lw.irAddInstrDirect(IRO_CMP_LT, bad, z2, nul, 0);
+  }
+  lw.irEmitBrFalse(bad, lEnde);
+  _irOvfPanik(lw);
+  lw.irEmitLabel(lEnde);
+}
+
 fn _irEingebauteKonst(np: pchar, nl: int64, zelle: int64, arch: int64, os: int64, ziel: int64): int64 {
   var w: int64 := 0;
   var gef: int64 := 0;
@@ -3857,6 +3951,14 @@ pub type IRLower = class {
         return self._skRechnung(iro, t1, t2, immBreite);
       }
       self.irAddInstrDirect(iro, dest, t1, t2, immBreite);
+      // #3236: @overflow_check auf arm64/riscv64 (Linux). f64 und SIMD sind hier
+      // schon umbenannt, also nur Ganzzahl-ADD/SUB/MUL.
+      if _irOvfAn != 0 && (self.target == LYX_TC_ARM64 || self.target == LYX_TC_LINUX_RISCV64)
+         && (iro == IRO_ADD || iro == IRO_SUB || iro == IRO_MUL) {
+        var u1: int64 := _irIstU64(self, self.nodeC0(expr));
+        var u2: int64 := _irIstU64(self, self.nodeC1(expr));
+        _irOvfPruefe(self, iro, t1, t2, dest, u1 | u2);
+      }
     }
     return dest;
   }
@@ -12370,6 +12472,9 @@ pub type IRLower = class {
     if (k == NK_BLOCK) {
       self.lowerBlock(stmt);
     }
+    else if (k == NK_AT_DIRECTIVE) {   // #3236: @overflow_check(...) im Rumpf
+      if (self.nodeIVal(stmt) == 1) { _irOvfAn := self.nodeC0(stmt); }
+    }
     else if (k == NK_AT_IF) {
       // #2606: nur der lebende Zweig, wie sema._pruneAtIf; der andere wird nicht
       // einmal angesehen (er darf Namen enthalten, die auf diesem Ziel fehlen).
@@ -15082,7 +15187,9 @@ pub type IRLower = class {
     var cur: int64 := decls;
     while (cur >= 0) {
       var kind: int64 := self.nodeKind(cur);
-      if (kind == NK_FUNC_DECL) {
+      if (kind == NK_AT_DIRECTIVE) {   // #3236: top-level @overflow_check(...)
+        if (self.nodeIVal(cur) == 1) { _irOvfAn := self.nodeC0(cur); }
+      } else if (kind == NK_FUNC_DECL) {
         // Skip extern (FFI) decls — no body to lower; calls become IRO_CALL_EXTERN.
         var bodyIsExtern: int64 := 0;
         if self._istExternDecl(cur) != 0 { bodyIsExtern := 1; }

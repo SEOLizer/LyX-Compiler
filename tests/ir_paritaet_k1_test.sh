@@ -9,6 +9,7 @@
 #   #3108 len(parallel Array)        #2949 Typposition ohne Anfangswert
 #   #2882 parallel Array auf riscv   #2829 DirList/getdents64
 #   #3109/#3230 Warnung bei ignorierten Pruefschaltern
+#   #3236 @overflow_check (arm64/riscv): Wert statt Warnung
 #
 # Beide Seiten: wo eine Zusicherung gilt, steht daneben der Fall, der sie NICHT
 # ausloest (gueltiger Wert, Grenzfall, anderes Ziel ohne Warnung).
@@ -37,7 +38,7 @@ lauf() {
     riscv) (ulimit -c 0; cd "$TMP"; timeout 60 "$QEMU_RISCV64" "$2" 2>"$TMP/err.txt") ;;
   esac
 }
-ziel_flag() { case "$1" in x86) echo "";; arm64) echo "--target=arm64";; riscv) echo "--target=riscv";; esac; }
+ziel_flag() { case "$1" in x86) echo "";; arm64) echo "--target=arm64";; riscv) echo "--target=riscv";; lyxos) echo "--target=lyxos";; esac; }
 
 # pruefe NAME ERWARTET QUELLE [ZIELE] — Ausgabe muss auf jedem Ziel ERWARTET sein.
 pruefe() {
@@ -331,6 +332,69 @@ fn main(): int64 {
   return 0;
 }"
 
+# --- #3236 @overflow_check auf dem IR-Weg: Wert statt Warnung ---------------------
+# Ueberlauf mit Schalter bricht ab, auf allen drei Zielen gleich: Meldung wie
+# x86 (cg_emitOverflowPanic), rc != 0. Die Gegenproben liegen an den Grenzen
+# (MIN/MAX, -1, 0), wo ein falscher Test faelschlich ausloesen wuerde.
+OVM="lyxc: integer overflow detected"
+bricht "ovf_add_max_plus_1" "$OVM" '@overflow_check(true);
+import std.io;
+fn main(): int64 { var a: int64 := 9223372036854775807; var b: int64 := 1; PrintLn(a + b); return 0; }'
+bricht "ovf_sub_min_minus_1" "$OVM" '@overflow_check(true);
+import std.io;
+fn main(): int64 { var a: int64 := (0 - 9223372036854775807) - 1; var b: int64 := 1; PrintLn(a - b); return 0; }'
+bricht "ovf_mul_min_times_minus_1" "$OVM" '@overflow_check(true);
+import std.io;
+fn main(): int64 { var a: int64 := (0 - 9223372036854775807) - 1; var b: int64 := 0 - 1; PrintLn(a * b); return 0; }'
+bricht "ovf_mul_minus_1_times_min" "$OVM" '@overflow_check(true);
+import std.io;
+fn main(): int64 { var a: int64 := 0 - 1; var b: int64 := (0 - 9223372036854775807) - 1; PrintLn(a * b); return 0; }'
+bricht "ovf_mul_max_times_2" "$OVM" '@overflow_check(true);
+import std.io;
+fn main(): int64 { var a: int64 := 9223372036854775807; var b: int64 := 2; PrintLn(a * b); return 0; }'
+bricht "ovf_mul_min_times_2" "$OVM" '@overflow_check(true);
+import std.io;
+fn main(): int64 { var a: int64 := (0 - 9223372036854775807) - 1; var b: int64 := 2; PrintLn(a * b); return 0; }'
+bricht "ovf_sub_0_minus_min" "$OVM" '@overflow_check(true);
+import std.io;
+fn main(): int64 { var a: int64 := 0; var b: int64 := (0 - 9223372036854775807) - 1; PrintLn(a - b); return 0; }'
+bricht "ovf_u64_add_carry" "$OVM" '@overflow_check(true);
+import std.io;
+fn main(): int64 { var u: uint64 := 18446744073709551615; var v: uint64 := 1; PrintLn((u + v) as int64); return 0; }'
+bricht "ovf_u64_sub_borrow" "$OVM" '@overflow_check(true);
+import std.io;
+fn main(): int64 { var u: uint64 := 1; var v: uint64 := 2; PrintLn((u - v) as int64); return 0; }'
+bricht "ovf_u64_mul_carry" "$OVM" '@overflow_check(true);
+import std.io;
+fn main(): int64 { var u: uint64 := 4294967296; var v: uint64 := 4294967296; PrintLn((u * v) as int64); return 0; }'
+# Gegenprobe: Grenzwerte ohne Ueberlauf laufen durch, mit Schalter.
+pruefe "ovf_grenzen_ohne_ueberlauf" "9223372036854775807 -9223372036854775807 -1 -9223372036854775808 -9223372036854775808 -9223372036854775808 0 -5 -1 -1 0 -9223372036854775807 9223372036854775806" '@overflow_check(true);
+import std.io;
+fn main(): int64 {
+  var mx: int64 := 9223372036854775807;
+  var mn: int64 := (0 - 9223372036854775807) - 1;
+  var one: int64 := 1; var zero: int64 := 0; var m1: int64 := 0 - 1; var five: int64 := 5;
+  PrintLn(mx + zero);
+  PrintLn(mn + one);
+  PrintLn(mn + mx);
+  PrintLn(mn - zero);
+  PrintLn(one * mn);
+  PrintLn(mn * one);
+  PrintLn(zero * mn);
+  PrintLn(m1 * five);
+  PrintLn((mx - one) - mx);
+  var u: uint64 := 18446744073709551615; var uz: uint64 := 0;
+  PrintLn((u + uz) as int64);
+  PrintLn((u - u) as int64);
+  PrintLn(m1 * mx);
+  PrintLn(mx + m1);
+  return 0;
+}'
+# Gegenprobe ohne Schalter: derselbe Ueberlauf wraps still, auf allen Zielen.
+pruefe "ovf_ohne_schalter_wraps" "-9223372036854775808" '
+import std.io;
+fn main(): int64 { var a: int64 := 9223372036854775807; var b: int64 := 1; PrintLn(a + b); return 0; }'
+
 # --- #3109/#3230 ignorierte Pruefschalter sind LAUT -----------------------------------------------
 warn() { # name ziel flag quelle erwartet(0|1) muster
   local name="$1" z="$2" flag="$3" quelle="$4" soll="$5" muster="$6"
@@ -344,9 +408,10 @@ import std.io;
 fn main(): int64 { var a: int64 := 1; PrintLn(a + 1); return 0; }'
 PL='import std.io;
 fn main(): int64 { var a: int64 := 1; PrintLn(a + 1); return 0; }'
-warn "overflow_check_warnt" arm64 "" "$OV" 1 "@overflow_check wird fuer das Ziel"
-warn "overflow_check_warnt" riscv "" "$OV" 1 "@overflow_check wird fuer das Ziel"
+warn "overflow_check_lyxos_warnt" lyxos "" "$OV" 1 "@overflow_check wird fuer das Ziel"
 warn "overflow_check_x86_still" x86 "" "$OV" 0 "wird fuer das Ziel"
+warn "overflow_check_arm64_still" arm64 "" "$OV" 0 "wird fuer das Ziel"
+warn "overflow_check_riscv_still" riscv "" "$OV" 0 "wird fuer das Ziel"
 warn "runtime_checks_warnt" arm64 "--runtime-checks" "$PL" 1 "runtime-checks / @bounds_check(true) wird fuer das Ziel"
 warn "runtime_checks_warnt" riscv "--runtime-checks" "$PL" 1 "runtime-checks / @bounds_check(true) wird fuer das Ziel"
 warn "runtime_checks_x86_still" x86 "--runtime-checks" "$PL" 0 "wird fuer das Ziel"
