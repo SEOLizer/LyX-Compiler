@@ -202,6 +202,15 @@ sort -t$'\t' -k1,1rn "$ERGEBNIS" | head -10 |
 if [ "$rot" -gt 0 ]; then
   echo "=== Unerwartet rot ($rot):"
   sort -t$'\t' -k3,3 "$ERGEBNIS" | awk -F'\t' '$2 != 0 {printf "  %-58s rc=%-3d %s\n", $3, $2, $4}'
+  # #3309: Das CI-Log trug bisher nur rc; das Protokoll lag unangesehen im
+  # Artefakt. Jetzt steht je roter Test sein Ende im Lauf-Log (nacheinander,
+  # nicht aus den Nebenlaeufen, damit sich die Ausgaben nicht vermischen).
+  awk -F'\t' '$2 != 0 {print $4}' "$ERGEBNIS" | sort -u | while IFS= read -r protokoll; do
+    [ -f "$protokoll" ] || continue
+    echo "----- Ende von $protokoll (letzte 60 Zeilen):"
+    tail -n 60 "$protokoll" | sed 's/^/    /'
+    echo "----- Ende der Protokollausgabe"
+  done
 fi
 
 echo "=== $gruen PASS, $rot FAIL (${gesamt} Tests, Rechenzeit ${summe}s)"
