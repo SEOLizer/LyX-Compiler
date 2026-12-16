@@ -645,6 +645,15 @@ pub fn IrSetCpuMaske(m: int64): int64 { _irCpuMaske := m; return _irCpuMaske; }
 // neue Methoden an IRLower die VMT verschieben (siehe oben).
 var _irOvfAn: int64 := 0;
 
+// #3236/#3359: Ziele, deren Backend die Pruefung umsetzt. Alle fuenf laufen ueber
+// emit_arm64/riscv_linux; was IRO_PANIC dort emittiert, steht in der Binary.
+// Die uebrigen bleiben bei der Warnung aus lyxc.lyx.
+pub fn IrOvfZielUnterstuetzt(ziel: int64): int64 {
+  if ziel == LYX_TC_ARM64 || ziel == LYX_TC_LINUX_RISCV64 { return 1; }
+  if ziel == LYX_TC_MACOS_ARM64 || ziel == LYX_TC_WINDOWS_ARM64 || ziel == LYX_TC_ANDROID_ARM64 { return 1; }
+  return 0;
+}
+
 // #3236: Ist der Operand uint64? Dieselbe Entscheidung wie cg_isU64Expr auf
 // x86 (dort Ueberlauf im Carry, nicht im Vorzeichen). Der Typ kommt aus
 // _exprTypeNode -- dieselbe Aufloesung wie fuer Felder, Aufrufe und Casts;
@@ -727,6 +736,28 @@ fn _irOvfPruefe(lw: IRLower, op: int64, a: int64, b: int64, r: int64, ist64: int
     lw.irAddInstrDirect(IRO_CMP_LT, bad, z2, nul, 0);
   }
   lw.irEmitBrFalse(bad, lEnde);
+  _irOvfPanik(lw);
+  lw.irEmitLabel(lEnde);
+}
+
+// #3359: Ueberlauf an der SPEICHERSTELLE eines schmalen Typs (int8..uint32).
+// `t` ist der ungekuerzte Wert, `valNode` der Ausdruck rechts; geprueft wird wie
+// auf x86 (cg_narrowMussPruefen) nur ein RECHENERGEBNIS (`+`, `-`, `*`) -- die
+// Zuweisung eines breiteren Werts ist eine Kuerzung, kein Ueberlauf. Der Wert
+// wird auf die Breite gekuerzt und mit t verglichen; Ungleichheit bricht ab.
+fn _irOvfSchmal(lw: IRLower, t: int64, tn: int64, valNode: int64) {
+  if _irOvfAn == 0 || t < 0 || tn < 0 || valNode < 0 { return; }
+  if IrOvfZielUnterstuetzt(lw.target) == 0 { return; }
+  if lw.nodeKind(tn) != NK_TYPE_NAME { return; }
+  if _irSchmalArt(lw.nodeSVal(tn), lw.nodeSLen(tn)) == 0 { return; }
+  if lw.nodeKind(valNode) != NK_BINOP { return; }
+  var op: int64 := lw.nodeIVal(valNode);
+  if op != 70 && op != 71 && op != 72 { return; }   // TK_PLUS, TK_MINUS, TK_STAR
+  var r: int64 := lw._schmalKuerzen(t, tn);
+  var ne: int64 := lw.allocTemp();
+  lw.irAddInstrDirect(IRO_CMP_NEQ, ne, r, t, 0);
+  var lEnde: int64 := lw.genLabel();
+  lw.irEmitBrFalse(ne, lEnde);
   _irOvfPanik(lw);
   lw.irEmitLabel(lEnde);
 }
@@ -3366,11 +3397,12 @@ pub type IRLower = class {
   // kuerzte vorher nichts: `b[0] := 300` hielt 300. Gekuerzt wird nur bei einem
   // schmalen Ganzzahl-Elementtyp -- Bereichstypen bleiben wie bisher unberuehrt.
   // Wie cg_emitElemPruefen auf x86 -- die beiden muessen uebereinstimmen.
-  fn _elemKuerzen(t: int64, arrNode: int64): int64 {
+  fn _elemKuerzen(t: int64, arrNode: int64, valNode: int64): int64 {
     if t < 0 || arrNode < 0 { return t; }
     var ekTn: int64 := self._arrElemTyp(self._exprTypeNode(arrNode));
     if ekTn < 0 || self.nodeKind(ekTn) != NK_TYPE_NAME { return t; }
     if _irSchmalArt(self.nodeSVal(ekTn), self.nodeSLen(ekTn)) == 0 { return t; }
+    _irOvfSchmal(self, t, ekTn, valNode);   // #3359
     return self._schmalKuerzen(t, ekTn);
   }
 
@@ -3992,7 +4024,7 @@ pub type IRLower = class {
       self.irAddInstrDirect(iro, dest, t1, t2, immBreite);
       // #3236: @overflow_check auf arm64/riscv64 (Linux). f64 und SIMD sind hier
       // schon umbenannt, also nur Ganzzahl-ADD/SUB/MUL.
-      if _irOvfAn != 0 && (self.target == LYX_TC_ARM64 || self.target == LYX_TC_LINUX_RISCV64)
+      if _irOvfAn != 0 && IrOvfZielUnterstuetzt(self.target) != 0
          && (iro == IRO_ADD || iro == IRO_SUB || iro == IRO_MUL) {
         var u1: int64 := _irIstU64(self, self.nodeC0(expr));
         var u2: int64 := _irIstU64(self, self.nodeC1(expr));
@@ -12745,6 +12777,7 @@ pub type IRLower = class {
         self.litIdxW := 0;
         // #2139: auf die deklarierte Breite kuerzen, bevor der Wert im
         // 64-Bit-Slot landet (x86: cg_emitNarrowRax, #1151).
+        _irOvfSchmal(self, vdTemp, self._genSubst(self.nodeC0(stmt)), vdInit);   // #3359
         vdTemp := self._schmalKuerzen(vdTemp, self._genSubst(self.nodeC0(stmt)));
         vdTemp := self._nachGleit(vdTemp, vdInit, self._tnGleit(self._genSubst(self.nodeC0(stmt))));   // #2160
         // #2147: `var q: Pt := p` legt eine KOPIE an (x86: #1351). Nicht bei
@@ -13722,6 +13755,7 @@ pub type IRLower = class {
         // #2147: auch im Lambda (NK_CLOSURE, Rueckgabetyp ebenfalls in c1) —
         // bis 1.2.16C lieferte `fn(x: int64): int8 { return x; }` 300 statt 44.
         if self.curFunc >= 0 && (self.nodeKind(self.curFunc) == NK_FUNC_DECL || self.nodeKind(self.curFunc) == NK_CLOSURE) {
+          _irOvfSchmal(self, retTemp, self._genSubst(self.nodeC1(self.curFunc)), retVal);   // #3359
           retTemp := self._schmalKuerzen(retTemp, self._genSubst(self.nodeC1(self.curFunc)));
           // #2160: `return 2500;` in einer Funktion mit Gleitkomma-Rueckgabe —
           // wie cg_retToF64 auf x86 (#2004); die beiden muessen uebereinstimmen.
@@ -13817,6 +13851,7 @@ pub type IRLower = class {
           // #2139: Zuweisung an eine schmale Variable — Local, Parameter,
           // Erfassung oder Modulvariable; _localTypeNode kennt alle vier
           // (wie cg_narrowKindOfVar auf x86, #1151).
+          _irOvfSchmal(self, valTemp, self._localTypeNode(idName, idLen), val);   // #3359
           valTemp := self._schmalKuerzen(valTemp, self._localTypeNode(idName, idLen));
           valTemp := self._nachGleit(valTemp, val, self._isF64Expr(target));   // #2160
           // #2147: `q := p` bei einem Wert-Struct kopiert den INHALT in den
@@ -13972,6 +14007,7 @@ pub type IRLower = class {
           var afF32: int64 := self.letzteFeldF32;
           var afBE: int64 := self.letzteFeldBE;     // #2815, ebenso vorher sichern
           valTemp := self._nachGleit(valTemp, val, self._isF64Expr(target));   // #2160
+          _irOvfSchmal(self, valTemp, self._exprTypeNode(target), val);   // #3359: Speicherbreite kuerzt, die Pruefung fehlte
           if afF32 != 0 {
             var afS: int64 := self.allocTemp();
             self.irAddInstrDirect(IRO_F64_ZU_F32, afS, valTemp, -1, 0);   // #2160
@@ -14090,12 +14126,12 @@ pub type IRLower = class {
           } else if aiInl > 0 {
             // Skalare Elemente eines Inline-Feldes: Schrittweite acht wie
             // beim Lesen, aber ohne Kopfzuschlag.
-            valTemp := self._elemKuerzen(valTemp, self.nodeC0(target));   // #3234
+            valTemp := self._elemKuerzen(valTemp, self.nodeC0(target), val);   // #3234
             self.irAddInstrDirect(IRO_STORE_IDX, aiIdx, valTemp, aiBase, self._idxBreite(self.nodeC0(target)));   // #2555
           } else {
             // #2262: hinter den {cap,len}-Kopf, wie beim Lesen (lowerIndex).
             aiBase := self._elemBasis(self.nodeC0(target), aiBase);
-            valTemp := self._elemKuerzen(valTemp, self.nodeC0(target));   // #3234
+            valTemp := self._elemKuerzen(valTemp, self.nodeC0(target), val);   // #3234
             self.irAddInstrDirect(IRO_STORE_IDX, aiIdx, valTemp, aiBase, self._idxBreite(self.nodeC0(target)));   // #2555
           }
         }
@@ -15506,7 +15542,12 @@ pub type IRLower = class {
             var impSavedTagL: int64 := self.irUnitTagLen;
             self.irUnitTag := impModName as int64;
             self.irUnitTagLen := impModLen;
+            // #3359: @overflow_check gilt nur fuer die Datei, in der es steht --
+            // eine Import-Unit beginnt aus und gibt den Stand des Aufrufers zurueck.
+            var impOvfAlt: int64 := _irOvfAn;
+            _irOvfAn := 0;
             self.lowerModule(impHead);
+            _irOvfAn := impOvfAlt;
             self.irUnitTag := impSavedTag;
             self.irUnitTagLen := impSavedTagL;
             self.nurErreichbar := impSavedModus;
@@ -15624,7 +15665,10 @@ pub type IRLower = class {
             var nlHead: int64 := peek64(self.impLstHead + nlI * 8);
             self.irUnitTag    := peek64(self.impLstName + nlI * 8);       // #2076
             self.irUnitTagLen := peek64(self.impLstNameLen + nlI * 8);
+            var nlOvfAlt: int64 := _irOvfAn;   // #3359: wie beim Import oben
+            _irOvfAn := 0;
             self.lowerModule(nlHead);
+            _irOvfAn := nlOvfAlt;
           }
           nlI := nlI + 1;
         }

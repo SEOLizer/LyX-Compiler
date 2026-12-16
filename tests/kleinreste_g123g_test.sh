@@ -123,6 +123,143 @@ for t in linux arm64 riscv; do
   fall schmal "$t" "$ERW" "#3234 $t: schmale Array-Elemente werden beim Speichern gekuerzt, int64-Element und Grenzwert 255 bleiben"
 done
 
+# --- #3359 --------------------------------------------------------------------
+# rc und Meldung: das Erzeugnis bricht mit rc 1 und "integer overflow detected" ab.
+bricht() {
+  local n="$1" t="$2" was="$3" ausf=""
+  case "$t" in
+    arm64) ausf="$QEMU_ARM64";; riscv) ausf="$QEMU_RISCV64";;
+  esac
+  uebers "$n" "$t"
+  if [ "$RC" != "0" ]; then bad "$was (uebersetzt nicht: $(grep -m1 -iE 'error|kann' "$TMP/$n.log" | cut -c1-120))"; return; fi
+  local got rc; got=$( ( ulimit -v 4000000; $ausf "$TMP/$n.bin" ) 2>&1 ); rc=$?
+  if [ "$rc" = "1" ] && echo "$got" | grep -q "integer overflow detected"; then ok "$was"
+  else bad "$was (rc=$rc, Ausgabe '$(echo "$got" | head -2 | tr '\n' '|')')"; fi
+}
+quelle ovf_i32 <<'E'
+@overflow_check(true);
+fn main(): int64 {
+  var a: int32 := 2147483646;
+  var b: int32 := a + 1;
+  PrintLn(b as int64);
+  var c: int32 := b + 1;
+  PrintLn(c as int64);
+  return 0;
+}
+E
+quelle ovf_u8 <<'E'
+@overflow_check(true);
+fn main(): int64 {
+  var a: u8 := 245;
+  var b: u8 := a + 10;
+  PrintLn(b as int64);
+  var c: u8 := b + 1;
+  PrintLn(c as int64);
+  return 0;
+}
+E
+quelle ovf_elem <<'E'
+@overflow_check(true);
+fn main(): int64 {
+  var v: [2]u8;
+  var a: u8 := 250;
+  v[0] := a + 5;
+  PrintLn(v[0] as int64);
+  v[1] := a + 6;
+  PrintLn(v[1] as int64);
+  return 0;
+}
+E
+for t in linux arm64 riscv; do
+  bricht ovf_i32 "$t" "#3359 $t: int32 2147483647 + 1 bricht ab"
+  bricht ovf_u8 "$t" "#3359 $t: u8 255 + 1 bricht ab"
+  bricht ovf_elem "$t" "#3359 $t: u8-Arrayelement 250 + 6 bricht ab"
+done
+# der Grenzwert selbst (erste Ausgabe) kam noch heraus: nicht schon der erste Wert bricht
+for t in linux arm64 riscv; do
+  ausf=""; case "$t" in arm64) ausf="$QEMU_ARM64";; riscv) ausf="$QEMU_RISCV64";; esac
+  uebers ovf_i32 "$t"
+  g=$( ( ulimit -v 4000000; $ausf "$TMP/ovf_i32.bin" ) 2>/dev/null | head -1 )
+  if [ "$g" = "2147483647" ]; then ok "#3359 $t: der Grenzwert int32 2147483647 selbst bricht nicht ab"; else bad "#3359 $t: Grenzwert gibt '$g'"; fi
+done
+
+# Bereich der Direktive: positionsabhaengig -- `b` steht VOR ihr und rechnet modulo.
+quelle ovf_pos <<'E'
+fn b(n: int64): int64 {
+  var x: int64 := 9223372036854775807;
+  var i: int64 := 0;
+  while (i < 2) { i := i + 1; }
+  if (n > 100) { return 0; }
+  return x + n;
+}
+@overflow_check(true);
+fn c(n: int64): int64 { return n + 1; }
+fn main(): int64 {
+  PrintLn(b(1));
+  PrintLn(c(5));
+  PrintLn(c(9223372036854775807));
+  return 0;
+}
+E
+for t in linux arm64 riscv; do
+  ausf=""; case "$t" in arm64) ausf="$QEMU_ARM64";; riscv) ausf="$QEMU_RISCV64";; esac
+  uebers ovf_pos "$t"
+  g=$( ( ulimit -v 4000000; $ausf "$TMP/ovf_pos.bin" ) 2>&1 ); rc=$?
+  erw="-9223372036854775808
+6
+lyxc: integer overflow detected"
+  if [ "$RC" = "0" ] && [ "$g" = "$erw" ] && [ "$rc" = "1" ]; then ok "#3359 $t: Funktion VOR der Direktive wrappt, danach bricht ab"
+  else bad "#3359 $t: Bereich (rc=$rc, '$(echo "$g" | tr '\n' '|')')"; fi
+done
+# kleine Funktion davor wird eingebettet (x86): sie darf den Schalter des Aufrufers nicht erben
+quelle ovf_inl <<'E'
+fn b(): int64 { var x: int64 := 9223372036854775807; var y: int64 := 1; return x + y; }
+@overflow_check(true);
+fn main(): int64 {
+  PrintLn(b());
+  return 0;
+}
+E
+fall ovf_inl linux "-9223372036854775808" "#3359 x86: eingebettete Funktion vor der Direktive rechnet mit eigenem Stand"
+
+# Schalter schlaegt nicht in importierte std-Units durch (HashFNV1a64 rechnet modulo 2^64)
+quelle ovf_hash <<'E'
+import std.hash;
+@overflow_check(true);
+fn main(): int64 {
+  PrintLn(HashFNV1a64("abc"c));
+  return 0;
+}
+E
+for t in linux arm64 riscv; do
+  fall ovf_hash "$t" "-1792535898324117685" "#3359 $t: HashFNV1a64 bricht mit eingeschaltetem Schalter nicht ab"
+done
+
+# Weitere arm64-Ziele: am Erzeugnis -- die Meldung steht NUR mit Schalter in der Binary
+quelle ovf_an <<'E'
+@overflow_check(true);
+fn main(): int64 { var a: int64 := 9223372036854775807; var b: int64 := a + 1; PrintLn(b); return 0; }
+E
+quelle ovf_aus <<'E'
+fn main(): int64 { var a: int64 := 9223372036854775807; var b: int64 := a + 1; PrintLn(b); return 0; }
+E
+for t in macos-arm64 windows-arm64 android-arm64; do
+  uebers ovf_an "$t"; r1=$RC; cp "$TMP/ovf_an.bin" "$TMP/ovf_an_$t.bin"; cp "$TMP/ovf_an.log" "$TMP/ovf_an_$t.log"
+  uebers ovf_aus "$t"; r2=$RC
+  if [ "$r1" = "0" ] && [ "$r2" = "0" ] \
+     && strings -a "$TMP/ovf_an_$t.bin" 2>/dev/null | grep -q "integer overflow detected" \
+     && ! strings -a "$TMP/ovf_aus.bin" 2>/dev/null | grep -q "integer overflow detected" \
+     && ! grep -q "nicht umgesetzt" "$TMP/ovf_an_$t.log"; then ok "#3359 $t: Pruefung im Erzeugnis nur mit Schalter, keine Warnung"
+  else bad "#3359 $t: Erzeugnis (rc $r1/$r2)"; fi
+done
+if [ -n "$QEMU_ARM64" ]; then
+  g=$( ( ulimit -v 4000000; "$QEMU_ARM64" "$TMP/ovf_an_android-arm64.bin" ) 2>&1 ); rc=$?
+  if [ "$rc" = "1" ] && echo "$g" | grep -q "integer overflow detected"; then ok "#3359 android-arm64 (qemu): bricht ab"; else bad "#3359 android-arm64 laeuft nicht ab (rc=$rc)"; fi
+fi
+# Gegenseite: ein Ziel ohne Umsetzung warnt weiter
+uebers ovf_an wasm32
+if grep -q "nicht umgesetzt" "$TMP/ovf_an.log"; then ok "#3359 wasm32 warnt weiter, dass nicht geprueft wird"; else bad "#3359 wasm32: Warnung fehlt"; fi
+
 echo
 echo "$PASS PASS, $FAIL FAIL"
 [ "$FAIL" = "0" ]
