@@ -42,11 +42,11 @@ uebersetze intakt "import src.std.io;
 import std.safety;
 $FN_F
 fn main(): int64 {
-  var b: Integritaetsbericht := IntegritaetAuswerten(TmrGekippt());
+  var b: Integritaetsbericht := IntegritaetAuswerten(TmrGekippt(), TmrAktiv());
   PrintLn(b.fnAbweichend);
   PrintLn(b.fnAbweichungen);
   PrintLn(f(GetArgC() + 2));
-  var c: Integritaetsbericht := IntegritaetAuswerten(TmrGekippt());
+  var c: Integritaetsbericht := IntegritaetAuswerten(TmrGekippt(), TmrAktiv());
   PrintLn(c.fnAbweichend);
   PrintLn(c.fnAbweichungen);
   return 0;
@@ -63,7 +63,7 @@ else no "bit-kipp-erkannt-kumuliert" "K nicht im Erzeugnis gefunden"; fi
 uebersetze umfang0 "import src.std.io;
 import std.safety;
 $FN_F
-fn main(): int64 { var b: Integritaetsbericht := IntegritaetAuswerten(TmrGekippt()); PrintLn(b.fnUeberwacht); PrintLn(f(1)); return 0; }"
+fn main(): int64 { var b: Integritaetsbericht := IntegritaetAuswerten(TmrGekippt(), TmrAktiv()); PrintLn(b.fnUeberwacht); PrintLn(f(1)); return 0; }"
 uebersetze umfang1 "import src.std.io;
 import std.safety;
 $FN_F
@@ -73,7 +73,7 @@ fn g(x: int64): int64 {
   while (i < x) { s := s + i; i += 1; }
   return s;
 }
-fn main(): int64 { var b: Integritaetsbericht := IntegritaetAuswerten(TmrGekippt()); PrintLn(b.fnUeberwacht); PrintLn(f(1) + g(3)); return 0; }"
+fn main(): int64 { var b: Integritaetsbericht := IntegritaetAuswerten(TmrGekippt(), TmrAktiv()); PrintLn(b.fnUeberwacht); PrintLn(f(1) + g(3)); return 0; }"
 n0="$("$TMP/umfang0" | head -1)"; n1="$("$TMP/umfang1" | head -1)"
 if [ -n "$n0" ] && [ "$((n1 - n0))" = 1 ]; then ok "umfang-plus-eins"; else no "umfang-plus-eins" "n0=$n0 n1=$n1"; fi
 
@@ -83,11 +83,11 @@ import std.safety;
 $FN_F
 fn main(): int64 {
   poke64(@fn_abweichungen_zaehler, 9223372036854775805);
-  var a: Integritaetsbericht := IntegritaetAuswerten(TmrGekippt());
+  var a: Integritaetsbericht := IntegritaetAuswerten(TmrGekippt(), TmrAktiv());
   PrintLn(a.fnAbweichungen);
-  var b: Integritaetsbericht := IntegritaetAuswerten(TmrGekippt());
+  var b: Integritaetsbericht := IntegritaetAuswerten(TmrGekippt(), TmrAktiv());
   PrintLn(b.fnAbweichungen);
-  var c: Integritaetsbericht := IntegritaetAuswerten(TmrGekippt());
+  var c: Integritaetsbericht := IntegritaetAuswerten(TmrGekippt(), TmrAktiv());
   PrintLn(c.fnAbweichungen);
   return 0;
 }"
@@ -102,7 +102,7 @@ $FN_F
 fn main(): int64 {
   var pg: int64 := @g;
   poke64(pg + 4096, 9);
-  var b: Integritaetsbericht := IntegritaetAuswerten(TmrGekippt());
+  var b: Integritaetsbericht := IntegritaetAuswerten(TmrGekippt(), TmrAktiv());
   PrintLn(b.tmrGekippt);
   PrintLn(b.fnAbweichend);
   PrintLn(b.tmrKorrigiert);
