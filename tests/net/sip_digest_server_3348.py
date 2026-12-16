@@ -6,9 +6,12 @@
 #   REGISTER ohne Authorization  -> 401 mit WWW-Authenticate (RFC 2617)
 #   REGISTER mit Authorization   -> 200, wenn die Antwort stimmt, sonst 403
 #   MESSAGE                      -> 200, Absender wird protokolliert
-# Varianten (4. Argument), jeweils nur eine Anfrage: sha256 (algorithm=SHA-256),
-# authint (qop="auth-int"). Der Client muss beide laut abweisen (-5, -6).
-# Aufruf: sip_digest_server_3348.py PORTDATEI LOGDATEI [md5|sha256|authint]
+# Varianten (4. Argument): md5 (Standard, fuenf Anfragen), sha256 (RFC 7616),
+# authint (qop=auth-int mit MD5), sha256ai (SHA-256 und auth-int): je zwei
+# Anfragen, der Server rechnet die erwartete Antwort selbst nach (#3370).
+# sha512 (algorithm=SHA-512-256) und qopx (qop="foo") werden vom Client laut
+# abgewiesen (-5, -6), je eine Anfrage.
+# Aufruf: sip_digest_server_3348.py PORTDATEI LOGDATEI [md5|sha256|authint|sha256ai|sha512|qopx]
 # Die Datei PORTDATEI erhaelt den gebundenen Port. Das Passwort ist fest
 # "Circle Of Life" (RFC 2617 §3.5, Benutzer Mufasa).
 
@@ -28,6 +31,16 @@ ANFRAGEN = 5
 
 def md5(s):
     return hashlib.md5(s.encode()).hexdigest()
+
+
+def sha256(s):
+    return hashlib.sha256(s.encode()).hexdigest()
+
+
+# Variante -> (Algorithmus, qop, Anfragen)
+VARIANTEN = {"md5": ("MD5", "auth", 5), "sha256": ("SHA-256", "auth", 2),
+             "authint": ("MD5", "auth-int", 2), "sha256ai": ("SHA-256", "auth-int", 2),
+             "sha512": ("SHA-512-256", "auth", 1), "qopx": ("MD5", "foo", 1)}
 
 
 def kopf(text, name):
@@ -52,7 +65,8 @@ def antwort(status, anfrage, zusatz=""):
 def main():
     portdatei, logdatei = sys.argv[1], sys.argv[2]
     variante = sys.argv[3] if len(sys.argv) > 3 else "md5"
-    anfragen = ANFRAGEN if variante == "md5" else 1
+    alg, qop, anfragen = VARIANTEN[variante]
+    H = sha256 if alg == "SHA-256" else md5
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.bind(("127.0.0.1", 0))
     s.settimeout(20)
@@ -73,8 +87,6 @@ def main():
             log.write(f"REG-branch {m_br.group(1) if m_br else '?'}\n")
             auth = kopf(text, "Authorization")
             if auth is None:
-                alg = "SHA-256" if variante == "sha256" else "MD5"
-                qop = "auth-int" if variante == "authint" else "auth"
                 zus = (f'WWW-Authenticate: Digest realm="{REALM}", nonce="{NONCE}", '
                        f'opaque="{OPAQUE}", qop="{qop}", algorithm={alg}')
                 s.sendto(antwort("401 Unauthorized", text, zus), addr)
@@ -83,10 +95,15 @@ def main():
                 felder = dict(re.findall(r'(\w+)="([^"]*)"', auth))
                 felder.update(dict(re.findall(r'(\w+)=([^",\s]+)', auth)))
                 log.write(f"REG-cnonce {felder.get('cnonce')}\n")
-                ha1 = md5(f"{USER}:{REALM}:{PASS}")
-                ha2 = md5(f"REGISTER:{felder['uri']}")
-                erwartet = md5(f"{ha1}:{NONCE}:{felder['nc']}:{felder['cnonce']}:auth:{ha2}")
-                if felder.get("response") == erwartet and felder.get("username") == USER:
+                ha1 = H(f"{USER}:{REALM}:{PASS}")
+                a2 = f"REGISTER:{felder['uri']}"
+                if qop == "auth-int":
+                    a2 += ":" + H("")
+                ha2 = H(a2)
+                erwartet = H(f"{ha1}:{NONCE}:{felder['nc']}:{felder['cnonce']}:{qop}:{ha2}")
+                log.write(f"REG-alg {felder.get('algorithm')} qop {felder.get('qop')}\n")
+                if (felder.get("response") == erwartet and felder.get("username") == USER
+                        and felder.get("algorithm") == alg and felder.get("qop") == qop):
                     s.sendto(antwort("200 OK", text), addr)
                     log.write("REG-ok\n")
                 else:
