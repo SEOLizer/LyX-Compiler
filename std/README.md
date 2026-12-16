@@ -703,8 +703,10 @@ Hash functions for data structures, integrity and passwords.
 - `HashSHA3_512(data: pchar): int64` - SHA-3-512
 - `HashSHA3_256Hex(data: pchar): pchar` - SHA-3-256 as hex
 - `HashKeccak(data: pchar): int64` - Raw Keccak-1600
-- `HashSHAKE128(data: pchar, output_bits: int64): int64` - SHAKE128 XOF
-- `HashSHAKE256(data: pchar, output_bits: int64): int64` - SHAKE256 XOF
+- `HashSHAKE128(data: pchar, output_bits: int64): int64` - SHAKE128, nur 8..64 Bit in Vielfachen von 8 (sonst 0 als Fehlerwert)
+- `HashSHAKE128Bytes(data: pchar, outBuf: int64, outBytes: int64): bool` - SHAKE128 mit beliebiger Laenge (outBytes >= 1)
+- `HashSHAKE256(data: pchar, output_bits: int64): int64` - SHAKE256, wie HashSHAKE128
+- `HashSHAKE256Bytes(data: pchar, outBuf: int64, outBytes: int64): bool` - SHAKE256 mit beliebiger Laenge
 - `HashBLAKE3(data: pchar): int64` - BLAKE3 (fast)
 - `HashBLAKE3Hex(data: pchar): pchar` - BLAKE3 as hex
 
@@ -736,26 +738,25 @@ Hash functions for data structures, integrity and passwords.
 - `HashPBKDF2Default(password, salt: pchar): int64` - PBKDF2 with default iterations
 - `HashPBKDF2Hex(password, salt: pchar, iterations: int64): pchar` - PBKDF2 as hex
 - `HashBCrypt(password: pchar, cost: int64): int64` - bcrypt
-- `HashBCryptHex(password: pchar, cost: int64): pchar` - bcrypt as hex
-- `HashBCryptFormatted(password: pchar, cost: int64): pchar` - bcrypt formatted ($2a$...)
-- `BCryptVerify(password: pchar, hash: int64): bool` - Verify bcrypt
-- `HashArgon2d/i/id(password, salt: pchar, memory, iterations, parallelism): int64` - Argon2
-- `HashArgon2(password, salt: pchar): int64` - Argon2id (default)
+- `HashBCryptStr(password: pchar, cost: int64, outBuf: int64): bool` - bcrypt-Zeichenkette in outBuf (64 Byte), cost 4..31
+- `HashBCryptWithSalt(password: pchar, salt: pchar, cost: int64): int64` - bcrypt mit eigenem Salz (die ersten 16 Byte, sonst 0)
+- `HashBCryptFormatted(password: pchar, cost: int64): pchar` - bcrypt-Zeichenkette ($2b$...), 0 bei Fehler, Freigabe free(p, 64)
+- `BCryptVerify(password: pchar, hash: pchar): bool` - Pruefen gegen eine bcrypt-Zeichenkette
+- `BCryptVerifyStr(password: pchar, stored: pchar): bool` - dasselbe, crypt()-Form
+- `HashArgon2(password, salt: pchar): int64` - Argon2id ueber libsodium, feste Parameter, erste 8 Byte (0 bei Fehler)
 - `HashArgon2Hex(password, salt: pchar): pchar` - Argon2 as hex
 - `HashArgon2Formatted(password, salt: pchar): pchar` - Argon2 formatted
-- `Argon2Verify(password: pchar, hash: int64): bool` - Verify Argon2
-- `HashScrypt(password, salt: pchar, n, r, p: int64): int64` - Scrypt
-- `HashScryptDefault(password, salt: pchar): int64` - Scrypt with default parameters
-- `HashScryptHex(password, salt: pchar): pchar` - Scrypt as hex
+- `Argon2VerifyFormatted(stored: pchar, password: pchar): bool` - Pruefen gegen die Argon2id-Zeichenkette
+- scrypt und Argon2d/Argon2i sind nicht implementiert: die Namen existieren nicht mehr (Aufruf scheitert beim Uebersetzen)
 
 ### Password Utilities
 - `ComparePasswordHashes(hash1, hash2: int64): bool` - Constant-time comparison
-- `GenerateSalt(len: int64): int64` - Generate salt
+- `GenerateSalt(len: int64): int64` - Zufallssalz aus len Bytes (1..8); 0 bei ungueltigem len oder RNG-Ausfall
 - `PasswordStrength(password: pchar): int64` - Strength score (0-4)
 
 ### Utilities
 - `HashTableIndex(key: pchar, table_size: int64): int64` - Hash table index
-- `VerifyHash(data: pchar, algorithm: int64, expected_hex: pchar): bool` - Verify hash
+- `VerifyHash(data: pchar, algorithm: int64, expected_hex: pchar): bool` - Verify hash: 1 MD5, 2 BLAKE3, 3 SHA-256, 4 City64, 5 Farm64; Hex ohne Gross-/Kleinunterschied, Laenge muss passen, leer ist falsch
 
 ### Utilities
 - `HashTableIndex(key: pchar, table_size: int64): int64` - Hash table index
