@@ -76,10 +76,10 @@ cat > "$SRC/rtc.lyx" <<'LYXEOF'
 fn main(): int64 { var r: int64 := sys_rtc_read(); return r; }
 LYXEOF
 
-# F3: sys_futex braucht sechs Register auf 32 Bit, der Name wird beim Gate abgewiesen.
+# F3: sys_futex_waitv bleibt auf 32 Bit abgewiesen (eigene 64-Bit-Waiter-Struktur, #3284).
 # Die Zeile fuer F8 nutzt sys_rtc_read: ein LyxOS-only-Builtin, Meldung mit Zielnamen.
 cat > "$SRC/futex.lyx" <<'LYXEOF'
-fn main(): int64 { var r: int64 := sys_futex(0, 0, 0, 0, 0, 0); return r; }
+fn main(): int64 { var r: int64 := sys_futex_waitv(0, 0, 0, 0, 0); return r; }
 LYXEOF
 
 bau() {  # bau <quelle> <ausgabe> [ziel] -> rc; Meldungen (stdout und stderr) in $TMP/err
@@ -124,14 +124,14 @@ for paar in "linux-i386" "linux-arm32"; do
   fi
 done
 
-# --- F3: Zeit-Builtin mit Timeout-Argument wird beim Namen abgewiesen ---
+# --- F3: futex_waitv (keine time64-Variante hier) wird beim Namen abgewiesen ---
 for paar in "linux-i386" "linux-arm32"; do
   if bau "$SRC/futex.lyx" "$TMP/f_$paar" "$paar"; then
     nok "$paar: sys_futex wurde uebersetzt"
-  elif grep -q "sys_futex" "$TMP/err"; then
-    ok "$paar: sys_futex beim Namen abgewiesen"
+  elif grep -q "sys_futex_waitv" "$TMP/err"; then
+    ok "$paar: sys_futex_waitv beim Namen abgewiesen"
   else
-    nok "$paar: sys_futex ohne Namen abgewiesen: $(head -1 "$TMP/err")"
+    nok "$paar: sys_futex_waitv ohne Namen abgewiesen: $(head -1 "$TMP/err")"
   fi
 done
 
