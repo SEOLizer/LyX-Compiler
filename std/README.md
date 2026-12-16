@@ -1257,7 +1257,7 @@ JSON parser and serializer for Lyx.
 
 ### Parsing
 - `parseArray(dest, src: pchar): int64` - Parse JSON array to pipe-separated string
-- `parseValue(dest, src: pchar): int64` - Parse single JSON value (returns type)
+- `parseValue(dest, src: pchar): int64` - Parse single JSON value (returns type). Objekte liegen verbatim in `dest` (geprueft per JsonParse); ungueltige Objekte liefern `JSON_INVALID` (#3346). Zugriff auf Objektfelder ueber `JsonParse`/`JsonGet`
 - `toArray(dest, json_str: pchar): pchar` - Convenience wrapper for parseArray
 
 ### Serialization
@@ -1398,13 +1398,16 @@ HTML utilities for web applications.
 
 ## std/xml.lyx
 
-XML parser and generator with full bidirectionality.
+XML parser and generator. Lesen und Schreiben sind nicht symmetrisch: Attribute
+werden beim Parsen nur fuer das Wurzelelement gelesen (`GetRootAttribute`, #3346),
+Attribute tieferer Elemente sind noch nicht lesbar.
 
 ### Types
 - `XML_NODE_ELEMENT`, `XML_NODE_TEXT`, `XML_NODE_CDATA`, `XML_NODE_COMMENT`
 
 ### Parsing
 - `ParseString(input, output: pchar): int64` - Parse XML
+- `GetRootAttribute(input, name, output: pchar, outMax: int64): int64` - Attribut des Wurzelelements (Name exakt); Laenge des Werts, 0 leer, -1 fehlt, -2 Puffer zu klein, -3 unbekannte Entity, -4 Fehler im Starttag (#3346)
 - `XMLToArray(xml, output: pchar, outMax: int64): int64` - XML in eine flache Folge von Name/Text-Paaren; Zahl der Eintraege, 0 ungueltig, -1 Puffer zu klein (#2971)
 
 ### Generation
@@ -1445,6 +1448,9 @@ YAML parser and generator for configuration files.
 - `GetInt(doc, path: pchar, default: int64): int64` - Integer value
 - `GetFloat(doc, path: pchar, default: f64): f64` - Float value
 - `GetBool(doc, path: pchar, default: bool): bool` - Boolean value
+- `GetArray(doc, path: pchar): int64` - Block-Folge als Unterdokument mit den Schluesseln `"0"`, `"1"`, ...; lesen mit `GetString(arr, "0", default)`, Laenge mit `GetArrayLen(doc, path)`. 0 bei fehlendem Pfad oder leerem Wert (#3346)
+- `GetObject(doc, path: pchar): int64` - Block-Abbildung als Unterdokument (`GetString(obj, "k", default)`, auch `"n.deep"`); 0 wie bei GetArray (#3346)
+- Laut abgebrochen (`panic`, #3346) werden Flow-Stil (`[..]`, `{..}`), ein Skalar am Pfad, eine Folge statt Abbildung (und umgekehrt), verschachtelte Folgeneintraege und uneinheitliche Einrueckung. Keine Unterstuetzung fuer verschachtelte Folgen oder Abbildungen in einer Folge.
 
 ### Setters
 - `SetString(doc, path, value: pchar): void` - Set string

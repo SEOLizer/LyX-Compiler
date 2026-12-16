@@ -368,16 +368,143 @@ pub fn GetBool(doc: int64, path: pchar, default_val: bool): bool {
     return false;
 }
 
-// Get value as array (sequence)
+// Folge (Block-Stil) unter dem Pfad als Unterdokument mit den Schluesseln "0",
+// "1", ... Gelesen wird ueber GetString(GetArray(d, p), "0"), die Laenge ueber
+// GetArrayLen(d, p). 0 heisst: Pfad fehlt oder hat keinen Block.
 pub fn GetArray(doc: int64, path: pchar): int64 {
-    if (doc == 0) { return 0; }
-    return 0;
+    return _yamlSub(doc, path, 1);
 }
 
-// Get value as object (mapping)
+// Abbildung (Block-Stil) unter dem Pfad als Unterdokument mit dessen Schluesseln
+// auf Einrueckung 0 (GetString(GetObject(d, p), "k")). 0 wie bei GetArray.
 pub fn GetObject(doc: int64, path: pchar): int64 {
-    if (doc == 0) { return 0; }
-    return 0;
+    return _yamlSub(doc, path, 2);
+}
+
+// #3346: Block unter einem Pfad als Unterdokument. art: 1 = Folge, 2 = Abbildung.
+// Laut (panic, wie SetArray #1244): Flow-Stil, Skalar am Pfad, Folge statt
+// Abbildung (und umgekehrt), verschachtelte Folgeneintraege, uneinheitliche
+// Einrueckung. Nichts davon wird als leer oder 0 durchgereicht.
+fn _yamlSub(doc: int64, path: pchar, art: int64): int64 {
+    if (doc == 0 || path == 0) { return 0; }
+    var content: pchar := doc as pchar;
+    var clen: int64 := StrLen(content);
+    var plen: int64 := StrLen(path);
+    var box: int64 := alloc(8);
+    if (box == 0) { return 0; }
+    poke64(box, 0 - 1);
+    var vstart: int64 := _yamlFindPath(content, clen, path, plen, box);
+    var zeile: int64 := peek64(box);
+    free(box, 8);
+    if (vstart < 0) { return 0; }
+    var first: int64 := StrCharAt(content, vstart);
+    if (first == 91 || first == 123) { panic("std.yaml: Flow-Stil [..] {..} wird nicht gelesen (#3346)"); }
+    if (first != 0 && first != 10 && first != 13 && first != 35) { panic("std.yaml: Wert am Pfad ist ein Skalar, kein Block (#3346)"); }
+    if (zeile < 0) { return 0; }
+    var eInd: int64 := _yamlIndentAt(content, zeile, clen);
+    var from: int64 := _yamlNextLine(content, zeile, clen);
+    var kz: int64 := from;
+    while (kz < clen && _yamlSkippbar(content, kz, clen)) { kz := _yamlNextLine(content, kz, clen); }
+    if (kz >= clen) { return 0; }
+    var cInd: int64 := _yamlIndentAt(content, kz, clen);
+    if (cInd <= eInd) { return 0; }
+    var kc: int64 := StrCharAt(content, kz + cInd);
+    if (art == 1 && kc != 45) { panic("std.yaml: GetArray auf eine Abbildung (#3346)"); }
+    if (art == 2 && kc == 45) { panic("std.yaml: GetObject auf eine Folge (#3346)"); }
+    var bis: int64 := _yamlSubEnde(content, clen, from, eInd);
+    var n: int64 := _yamlBlockText(content, from, bis, cInd, art, 0);
+    var out: int64 := alloc(n + 1);
+    if (out == 0) { return 0; }
+    _yamlBlockText(content, from, bis, cInd, art, out);
+    StrSetChar(out as pchar, n, 0);
+    return out;
+}
+
+// Leer- oder Kommentarzeile (ab Zeilenanfang, Einrueckung zaehlt nicht).
+fn _yamlSkippbar(content: pchar, pos: int64, clen: int64): bool {
+    var c: int64 := StrCharAt(content, pos + _yamlIndentAt(content, pos, clen));
+    return c == 10 || c == 13 || c == 0 || c == 35;
+}
+
+// Ende des Blocks: Anfang der ersten inhaltlichen Zeile mit Einrueckung <= eInd.
+fn _yamlSubEnde(content: pchar, clen: int64, from: int64, eInd: int64): int64 {
+    var p: int64 := from;
+    var ende: int64 := from;
+    while (p < clen) {
+        if (!_yamlSkippbar(content, p, clen)) {
+            if (_yamlIndentAt(content, p, clen) <= eInd) { return ende; }
+            ende := _yamlNextLine(content, p, clen);
+        }
+        p := _yamlNextLine(content, p, clen);
+    }
+    return clen;
+}
+
+fn _yamlPutByte(out: int64, w: int64, b: int64): int64 {
+    if (out != 0) { StrSetChar(out as pchar, w, b); }
+    return w + 1;
+}
+
+fn _yamlPutInt(out: int64, w: int64, v: int64): int64 {
+    var teiler: int64 := 1;
+    while (v / teiler >= 10) { teiler := teiler * 10; }
+    var x: int64 := w;
+    while (teiler >= 1) {
+        x := _yamlPutByte(out, x, 48 + (v / teiler) % 10);
+        teiler := teiler / 10;
+    }
+    return x;
+}
+
+// Schreibt den Block nach out (out == 0: nur die Laenge). Folge: "i: wert" je
+// Eintrag. Abbildung: die Zeilen auf Einrueckung 0 gerueckt. Liefert die Laenge.
+fn _yamlBlockText(content: pchar, from: int64, bis: int64, cInd: int64, art: int64, out: int64): int64 {
+    var w: int64 := 0;
+    var idx: int64 := 0;
+    var p: int64 := from;
+    while (p < bis) {
+        var le: int64 := _yamlLineEnd(content, p, bis);
+        var ind: int64 := _yamlIndentAt(content, p, bis);
+        var c: int64 := StrCharAt(content, p + ind);
+        if (c == 10 || c == 13 || c == 0 || c == 35) {
+            // leer oder Kommentar: nichts ausgeben
+        } else if (art == 1) {
+            if (ind != cInd) { panic("std.yaml: verschachtelter Folgeneintrag, nicht unterstuetzt (#3346)"); }
+            if (c != 45) { panic("std.yaml: Folge mit fremder Zeile (#3346)"); }
+            var vs: int64 := p + ind + 1;
+            var ve: int64 := vs;
+            while (ve < le && StrCharAt(content, ve) != 35) { ve := ve + 1; }
+            var vb: int64 := vs;
+            while (vb < ve && StrCharAt(content, vb) == 32) { vb := vb + 1; }
+            var vend: int64 := ve;
+            while (vend > vb && (StrCharAt(content, vend - 1) == 32 || StrCharAt(content, vend - 1) == 9)) { vend := vend - 1; }
+            if (vend == vb) { panic("std.yaml: leerer Folgeneintrag (Block), nicht unterstuetzt (#3346)"); }
+            var v0: int64 := StrCharAt(content, vb);
+            if (v0 == 91 || v0 == 123) { panic("std.yaml: Flow-Stil im Folgeneintrag, nicht unterstuetzt (#3346)"); }
+            if (v0 != 34 && v0 != 39) {
+                var q: int64 := vb;
+                while (q + 1 < vend) {
+                    if (StrCharAt(content, q) == 58 && StrCharAt(content, q + 1) == 32) { panic("std.yaml: Abbildung in einer Folge, nicht unterstuetzt (#3346)"); }
+                    q := q + 1;
+                }
+            }
+            w := _yamlPutInt(out, w, idx);
+            w := _yamlPutByte(out, w, 58);
+            w := _yamlPutByte(out, w, 32);
+            var k: int64 := vb;
+            while (k < vend) { w := _yamlPutByte(out, w, StrCharAt(content, k)); k := k + 1; }
+            w := _yamlPutByte(out, w, 10);
+            idx := idx + 1;
+        } else {
+            if (ind < cInd) { panic("std.yaml: uneinheitliche Einrueckung in einer Abbildung (#3346)"); }
+            if (ind == cInd && c == 45) { panic("std.yaml: Folgeneintrag in einer Abbildung (#3346)"); }
+            var k2: int64 := p + cInd;
+            while (k2 < le) { w := _yamlPutByte(out, w, StrCharAt(content, k2)); k2 := k2 + 1; }
+            w := _yamlPutByte(out, w, 10);
+        }
+        p := _yamlNextLine(content, p, bis);
+    }
+    return w;
 }
 
 // ============================================================================
