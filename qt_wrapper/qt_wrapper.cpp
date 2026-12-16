@@ -11,6 +11,13 @@
 //   extern fn qt_exec(): int64 link "libqtlyx.so";
 
 #include <QApplication>
+#include <QStandardItemModel>
+#include <QColorDialog>
+#include <QFontDialog>
+#include <QFileDialog>
+#include <QPlainTextEdit>
+#include <QTableView>
+#include <QTreeView>
 #include <QMainWindow>
 #include <QLabel>
 #include <QWidget>
@@ -519,17 +526,17 @@ public:
     }
     
     static QString* file_open_dialog(const char* title, const char* filter) {
-        Q_UNUSED(filter);
         QString result = QFileDialog::getOpenFileName(nullptr,
-            title ? QString::fromUtf8(title) : QString());
+            title ? QString::fromUtf8(title) : QString(), QString(),
+            filter ? QString::fromUtf8(filter) : QString());
         if (result.isEmpty()) return nullptr;
         return new QString(result);
     }
     
     static QString* file_save_dialog(const char* title, const char* filter) {
-        Q_UNUSED(filter);
         QString result = QFileDialog::getSaveFileName(nullptr,
-            title ? QString::fromUtf8(title) : QString());
+            title ? QString::fromUtf8(title) : QString(), QString(),
+            filter ? QString::fromUtf8(filter) : QString());
         if (result.isEmpty()) return nullptr;
         return new QString(result);
     }
@@ -1360,9 +1367,8 @@ long long _qt_textedit_set_tab_stop_width(long long textedit, long long pixels) 
 // qt_textedit_set_placeholder(textedit, placeholder) — set placeholder text
 long long _qt_textedit_set_placeholder(long long textedit, long long placeholder) {
     if (!textedit) return -1;
-    // Note: QPlainTextEdit doesn't have setPlaceholderText in Qt5, use QLineEdit instead
-    Q_UNUSED(textedit);
-    Q_UNUSED(placeholder);
+    ((QPlainTextEdit*)textedit)->setPlaceholderText(
+        placeholder ? QString::fromUtf8((const char*)placeholder) : QString());
     return 0;
 }
 
@@ -1378,12 +1384,21 @@ long long _qt_treewidget_create(long long parent) {
 }
 
 // qt_treewidget_add_item(treewidget, text) — add root item
+// Ein Modell je Ansicht, lazy angelegt. Die Ansicht behaelt es (Parent = Ansicht).
+static QStandardItemModel* _qt_view_model(QAbstractItemView* view) {
+    QStandardItemModel* m = qobject_cast<QStandardItemModel*>(view->model());
+    if (!m) {
+        m = new QStandardItemModel(view);
+        view->setModel(m);
+    }
+    return m;
+}
+
 long long _qt_treewidget_add_item(long long treewidget, long long text) {
     if (!treewidget) return -1;
-    Q_UNUSED(text);
-    // Simplified: use setWindowTitle as placeholder
-    ((QTreeView*)treewidget)->setWindowTitle(text ? QString::fromUtf8((const char*)text) : QString("Tree"));
-    return 0;
+    QStandardItemModel* m = _qt_view_model((QTreeView*)treewidget);
+    m->appendRow(new QStandardItem(text ? QString::fromUtf8((const char*)text) : QString()));
+    return m->rowCount() - 1;
 }
 
 // qt_treewidget_expand_all(treewidget) — expand all items
@@ -1416,38 +1431,47 @@ long long _qt_tablewidget_create(long long parent, long long rows, long long col
     QTableView* tw = new QTableView(parent ? (QWidget*)parent : nullptr);
     tw->setSelectionBehavior(QAbstractItemView::SelectRows);
     tw->setSelectionMode(QAbstractItemView::SingleSelection);
+    QStandardItemModel* m = _qt_view_model(tw);
+    m->setRowCount(rows > 0 ? (int)rows : 0);
+    m->setColumnCount(cols > 0 ? (int)cols : 0);
     return (long long)(void*)tw;
 }
 
 // qt_tablewidget_set_row_count(tablewidget, rows) — set number of rows
 long long _qt_tablewidget_set_row_count(long long tablewidget, long long rows) {
-    if (!tablewidget) return -1;
-    Q_UNUSED(rows);  // Requires QStandardItemModel
+    if (!tablewidget || rows < 0) return -1;
+    _qt_view_model((QTableView*)tablewidget)->setRowCount((int)rows);
     return 0;
 }
 
 // qt_tablewidget_set_column_count(tablewidget, cols) — set number of columns
 long long _qt_tablewidget_set_column_count(long long tablewidget, long long cols) {
-    if (!tablewidget) return -1;
-    Q_UNUSED(cols);  // Requires QStandardItemModel
+    if (!tablewidget || cols < 0) return -1;
+    _qt_view_model((QTableView*)tablewidget)->setColumnCount((int)cols);
     return 0;
 }
 
 // qt_tablewidget_set_item(tablewidget, row, col, text) — set cell text
+// Zelle ausserhalb der Tabelle: -1, kein stilles Anlegen (set_row_count/set_column_count zuerst).
 long long _qt_tablewidget_set_item(long long tablewidget, long long row, long long col, long long text) {
     if (!tablewidget) return -1;
-    Q_UNUSED(row);
-    Q_UNUSED(col);
-    Q_UNUSED(text);  // Requires QStandardItemModel
+    QStandardItemModel* m = _qt_view_model((QTableView*)tablewidget);
+    if (row < 0 || col < 0 || row >= m->rowCount() || col >= m->columnCount()) return -1;
+    m->setItem((int)row, (int)col,
+        new QStandardItem(text ? QString::fromUtf8((const char*)text) : QString()));
     return 0;
 }
 
 // qt_tablewidget_get_item(tablewidget, row, col) — get cell text
+// Liefert einen QString-Griff (wie qt_textedit_get_text); QStringToUtf8 macht C-Text,
+// QStringFree gibt ihn frei. 0 = keine Zelle bzw. leere Zelle ohne Eintrag.
 long long _qt_tablewidget_get_item(long long tablewidget, long long row, long long col) {
     if (!tablewidget) return 0;
-    Q_UNUSED(row);
-    Q_UNUSED(col);  // Requires QStandardItemModel
-    return 0;
+    QStandardItemModel* m = _qt_view_model((QTableView*)tablewidget);
+    if (row < 0 || col < 0 || row >= m->rowCount() || col >= m->columnCount()) return 0;
+    QStandardItem* it = m->item((int)row, (int)col);
+    if (!it) return 0;
+    return (long long)(void*)new QString(it->text());
 }
 
 // qt_tablewidget_set_column_width(tablewidget, col, width) — set column width
@@ -1479,7 +1503,7 @@ long long _qt_tablewidget_current_column(long long tablewidget) {
 // qt_tablewidget_clear(tablewidget) — clear all data
 long long _qt_tablewidget_clear(long long tablewidget) {
     if (!tablewidget) return -1;
-    // Requires QStandardItemModel
+    _qt_view_model((QTableView*)tablewidget)->clear();
     return 0;
 }
 
@@ -2031,22 +2055,32 @@ long long _qt_painter_set_opacity(long long opacity) {
 // qt_color_dialog(parent, initial_color) — show color picker dialog.
 // Returns: color as 0xAABBGGRR (int32), or -1 on cancel
 long long _qt_color_dialog(long long parent, long long initial_color) {
-    Q_UNUSED(parent);
-    Q_UNUSED(initial_color);
-    // Note: Full QColorDialog needs Qt5::Widgets
-    // Simple stub - returns initial_color or 0
-    return initial_color;
+    unsigned int v = (unsigned int)initial_color;
+    QColor start(v & 0xFF, (v >> 8) & 0xFF, (v >> 16) & 0xFF, (v >> 24) & 0xFF);
+    QColor c = QColorDialog::getColor(start, parent ? (QWidget*)parent : nullptr, QString(),
+                                      QColorDialog::ShowAlphaChannel);
+    if (!c.isValid()) return -1;
+    return (long long)(0xFFFFFFFFu & ((unsigned int)c.alpha() << 24 | (unsigned int)c.blue() << 16 |
+                                      (unsigned int)c.green() << 8 | (unsigned int)c.red()));
 }
 
 // qt_font_dialog(parent, family, size) — show font dialog.
 // Returns: 1 if accepted, 0 if cancelled (family/size returned via pointers)
+// ABI: family = Zeiger auf einen Puffer von mindestens 256 Byte (Startname, NUL-terminiert;
+// der gewaehlte Name wird dorthin zurueckgeschrieben). size = Zeiger auf int64 (Punktgroesse
+// hinein und heraus). Rueckgabe 1 = uebernommen, 0 = abgebrochen.
 long long _qt_font_dialog(long long parent, long long family, long long size) {
-    Q_UNUSED(parent);
-    Q_UNUSED(family);
-    Q_UNUSED(size);
-    // Note: Full QFontDialog needs Qt5::Widgets
-    // Simple stub - returns 0
-    return 0;
+    if (!family || !size) return 0;
+    QFont start(QString::fromUtf8((const char*)family), (int)*(long long*)size);
+    bool ok = false;
+    QFont f = QFontDialog::getFont(&ok, start, parent ? (QWidget*)parent : nullptr);
+    if (!ok) return 0;
+    QByteArray ba = f.family().toUtf8();
+    int n = ba.size() < 255 ? ba.size() : 255;
+    memcpy((void*)family, ba.constData(), n);
+    ((char*)family)[n] = 0;
+    *(long long*)size = f.pointSize();
+    return 1;
 }
 
 // ============================================================================

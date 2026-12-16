@@ -20,6 +20,7 @@ Lizenznachweis (#2953).
 | **Python 3** | Pruefschritte in Tests, wo Shell zu umstaendlich wird (z. B. `tests/doku_verweise_test.sh`) | mit dem jeweiligen Test | nur als Hilfsmittel IN einem Test, nie als Produktcode |
 | **Pascal/Delphi** (`.pas`) | nur noch `lyx-pascal` (Seed-Compiler, historisch, eigenes Repo) | nicht in diesem Baum | — |
 | **Kotlin** (`.kt`) | `jetbrains-aurum-plugin/src/**` (IDE-Plugin) | nicht im Lauf — siehe 3. | offen (#2957) |
+| **C++** (`.cpp`, `.h`) | `qt_wrapper/**` (Qt5-Huelle fuer `std/qt5_app.lyx`, Wirkungstest offscreen) | nur lokal: `make -C qt_wrapper test` (braucht Qt5); nicht in `make test` und nicht in der CI — siehe 3. | Zustand 2, nicht ausgeliefert (#3350) |
 
 Eine weitere Sprache kommt nur mit einer Zeile in dieser Tabelle hinzu. Wer
 sie einfuehrt, nennt Zweck, Werkzeug mit Fassung und das Ziel, an dem sie
@@ -79,6 +80,14 @@ Lizenzdatei — `KassenSichV` wurde mit #2447 aus dem Paketbaum genommen; die
 beiden Makefile-Zeilen, die es nannten, sind Rueckblicke in Kommentaren. Die
 Abweichung war also nicht „ausgeliefert, aber ungeprueft", sondern Zustand 4
 ohne Auslieferung: im Baum, ohne Ziel, ohne Vermerk.
+
+**`qt_wrapper/**` (C++, Qt5).** Die Huelle hat einen Wirkungstest,
+`qt_wrapper/qt_wrapper_offscreen_test.cpp`, der ueber `make -C qt_wrapper test`
+laeuft: Tabellenzellen setzen und lesen, Baumeintrag, Platzhalter, Farbdialog
+(gewaehlte Farbe kommt zurueck), Schriftdialog und Dateifilter laufen offscreen
+mit programmatisch bedienten Dialogen. Der Test braucht Qt5 und laeuft nicht in
+`make test` oder der CI; `tools/make_deb.sh` nimmt `qt_wrapper/` nicht mit auf.
+Damit ist es Zustand 2: gebaut und gemessen, aber nicht Teil des Laufs.
 
 **`jetbrains-aurum-plugin/**` (Kotlin, Gradle).** Der eingecheckte
 Build-Ausgabebaum ist mit #2953 aus der Versionskontrolle genommen; die
