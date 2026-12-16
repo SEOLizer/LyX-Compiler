@@ -1401,9 +1401,9 @@ HTML utilities for web applications.
 
 ## std/xml.lyx
 
-XML parser and generator. Lesen und Schreiben sind nicht symmetrisch: Attribute
-werden beim Parsen nur fuer das Wurzelelement gelesen (`GetRootAttribute`, #3346),
-Attribute tieferer Elemente sind noch nicht lesbar.
+XML parser and generator. Lesen und Schreiben sind nicht symmetrisch: `ParseString` und
+`XMLToArray` liefern keine Attribute; gelesen werden sie ueber `GetRootAttribute`
+(Wurzel, #3346) und `GetElementAttribute` (beliebiges Element, #3368).
 
 ### Types
 - `XML_NODE_ELEMENT`, `XML_NODE_TEXT`, `XML_NODE_CDATA`, `XML_NODE_COMMENT`
@@ -1411,11 +1411,12 @@ Attribute tieferer Elemente sind noch nicht lesbar.
 ### Parsing
 - `ParseString(input, output: pchar): int64` - Parse XML
 - `GetRootAttribute(input, name, output: pchar, outMax: int64): int64` - Attribut des Wurzelelements (Name exakt); Laenge des Werts, 0 leer, -1 fehlt, -2 Puffer zu klein, -3 unbekannte Entity, -4 Fehler im Starttag (#3346)
+- `GetElementAttribute(input, path, name, output: pchar, outMax: int64): int64` - Attribut eines beliebigen Elements; `path` = Elementnamen ab der Wurzel mit `/` (`root/list/item`), letztes Glied optional `[n]` (n ab 1, Dokumentreihenfolge); wie GetRootAttribute, dazu -5 = Element nicht gefunden (#3368)
 - `XMLToArray(xml, output: pchar, outMax: int64): int64` - XML in eine flache Folge von Name/Text-Paaren; Zahl der Eintraege, 0 ungueltig, -1 Puffer zu klein (#2971)
 
 ### Generation
 - `WriteDeclaration(output, version, encoding: pchar): int64` - XML declaration
-- `WriteElement(output, tagName, attrs, attrCount, text, indent: pchar): int64` - Write element
+- `WriteElement(output, tagName, attrs, attrCount, text, indent: pchar): int64` - Write element; Attributwerte (je 64 Byte im 128-Byte-Slot) werden selbst maskiert (`& < > "`), der Text nicht (#3368)
 - `WriteDocument(output, rootName, rootText, version, encoding: pchar): int64` - Complete document
 
 ### Escaping
@@ -1451,9 +1452,11 @@ YAML parser and generator for configuration files.
 - `GetInt(doc, path: pchar, default: int64): int64` - Integer value
 - `GetFloat(doc, path: pchar, default: f64): f64` - Float value
 - `GetBool(doc, path: pchar, default: bool): bool` - Boolean value
-- `GetArray(doc, path: pchar): int64` - Block-Folge als Unterdokument mit den Schluesseln `"0"`, `"1"`, ...; lesen mit `GetString(arr, "0", default)`, Laenge mit `GetArrayLen(doc, path)`. 0 bei fehlendem Pfad oder leerem Wert (#3346)
-- `GetObject(doc, path: pchar): int64` - Block-Abbildung als Unterdokument (`GetString(obj, "k", default)`, auch `"n.deep"`); 0 wie bei GetArray (#3346)
-- `YAML_FEHLER` (-1, #3346) bei Flow-Stil (`[..]`, `{..}`), einem Skalar am Pfad, einer Folge statt Abbildung (und umgekehrt), verschachtelten Folgeneintraegen und uneinheitlicher Einrueckung. Eine Folge ohne Einrueckung unter dem Schluessel (`key:` gefolgt von `- a` auf gleicher Ebene) wird gelesen. Ein Fehlerwert als Dokument an einen Leser bricht laut ab (`panic`).
+- `GetArray(doc, path: pchar): int64` - Block- oder Flow-Folge (`[a, b]`) als Unterdokument mit den Schluesseln `"0"`, `"1"`, ...; lesen mit `GetString(arr, "0", default)`, Laenge mit `GetArrayLen(doc, path)`. 0 bei fehlendem Pfad oder leerem Wert (#3346)
+- `GetObject(doc, path: pchar): int64` - Block- oder Flow-Abbildung (`{k: v}`) als Unterdokument (`GetString(obj, "k", default)`, auch `"n.deep"`); 0 wie bei GetArray (#3346)
+- `YAML_FEHLER` (-1, #3346) bei einem Skalar am Pfad, einer Folge statt Abbildung (und umgekehrt, auch bei Flow-Stil), verschachtelten Block-Folgeneintraegen, uneinheitlicher Einrueckung und kaputtem Flow-Stil (Klammer nie geschlossen, leerer Eintrag `[a,,b]`, Paar in der Folge `[a: b]`, Text hinter der Klammer, Kommentar INNERHALB der Klammer). Flow-Stil (#3368): Werte bleiben roh, ein verschachtelter Flow-Wert wird mit GetArray/GetObject auf dem Unterdokument weitergelesen; mehrzeilig moeglich; `GetArrayLen` zaehlt auch `[a, b]`; Pfade (`a.b`) steigen nicht in Flow-Abbildungen ab. Eine Folge ohne Einrueckung unter dem Schluessel (`key:` gefolgt von `- a` auf gleicher Ebene) wird gelesen. Ein Fehlerwert als Dokument an einen Leser bricht laut ab (`panic`).
+
+- `GetKeys(doc, path, output: pchar, max_count: int64): int64` - Schluessel der Abbildung unter `path` (0 oder "" = oberste Ebene), als aufeinanderfolgende NUL-Zeichenketten; Anzahl, 0 bei fehlendem Pfad, YAML_FEHLER bei Skalar/Folge am Pfad (#3368)
 
 ### Setters
 - `SetString(doc, path, value: pchar): void` - Set string

@@ -314,8 +314,8 @@ fn parseTag(s: pchar, pos: int64, outTagName: pchar, outText: pchar, indent: int
         return pos;
     }
     
-    // Attribute werden hier nur uebersprungen (#3346: Lesen des Wurzel-Attributs
-    // ueber GetRootAttribute; Attribute tieferer Elemente sind noch nicht lesbar)
+    // Attribute werden hier nur uebersprungen; lesbar sind sie ueber
+    // GetRootAttribute (#3346) und GetElementAttribute (#3368)
     var textStart: int64 := 0;
     var textLen: int64 := 0;
     
@@ -462,19 +462,27 @@ pub fn ParseString(input: pchar, output: pchar): int64 {
 // Laenge des entschluesselten Werts (0 bei leerem Wert), -1 wenn das Attribut fehlt,
 // -2 wenn der Puffer (outMax Bytes inkl. NUL) nicht reicht, -3 bei unbekannter
 // Entity, -4 bei Fehler im Starttag. Nur das Wurzelelement: Attribute tieferer
-// Elemente sind noch nicht lesbar (shortcut: Kinder-Starttags, bei Bedarf eigene
-// Folge-Issue). Entities: genau die vier, die EscapeAttribute schreibt, plus &apos;.
+// Elemente: GetElementAttribute (#3368). Entities: genau die vier, die EscapeAttribute schreibt, plus &apos;.
 pub fn GetRootAttribute(input: pchar, name: pchar, output: pchar, outMax: int64): int64 {
     if (input == 0 || name == 0 || output == 0 || outMax <= 0) { return -4; }
     var nl: int64 := StrLen(name);
     if (nl == 0) { return -4; }
+    var pos: int64 := _xmlProlog(input);
+    if (pos < 0) { return -4; }
+    // Wurzel-Starttag: <name attr="v" ...>
+    pos := pos + 1;
+    while (!_xmlAttrNameEnde(StrCharAt(input, pos))) { pos := pos + 1; }
+    return _xmlAttrLesen(input, pos, name, nl, output, outMax);
+}
+
+// Position des '<' des Wurzelelements (hinter BOM, Leerraum, <?...?>, Kommentaren
+// und <!DOCTYPE ...>), -1 bei Fehler.
+fn _xmlProlog(input: pchar): int64 {
     var pos: int64 := 0;
     if (StrCharAt(input, 0) == 239 && StrCharAt(input, 1) == 187 && StrCharAt(input, 2) == 191) { pos := 3; }
-    // Prolog: Leerraum, <?...?>, <!--...-->, <!DOCTYPE ...>
-    var prolog: bool := true;
-    while (prolog) {
+    while (true) {
         pos := skipXmlSpace(input, pos);
-        if (StrCharAt(input, pos) != 60) { return -4; }
+        if (StrCharAt(input, pos) != 60) { return -1; }
         var c1: int64 := StrCharAt(input, pos + 1);
         if (c1 == 63) {
             pos := _xmlSkipBis(input, pos + 2, "?>");
@@ -483,13 +491,17 @@ pub fn GetRootAttribute(input: pchar, name: pchar, output: pchar, outMax: int64)
         } else if (c1 == 33) {
             pos := _xmlSkipBis(input, pos + 2, ">");
         } else {
-            prolog := false;
+            return pos;
         }
-        if (pos < 0) { return -4; }
+        if (pos < 0) { return -1; }
     }
-    // Wurzel-Starttag: <name attr="v" ...>
-    pos := pos + 1;
-    while (!_xmlAttrNameEnde(StrCharAt(input, pos))) { pos := pos + 1; }
+    return -1;
+}
+
+// Liest das Attribut `name` aus dem Starttag; pos steht HINTER dem Elementnamen.
+// Rueckgabe wie bei GetRootAttribute (Laenge, -1 fehlt, -2 Puffer, -3 Entity, -4 Fehler).
+fn _xmlAttrLesen(input: pchar, start: int64, name: pchar, nl: int64, output: pchar, outMax: int64): int64 {
+    var pos: int64 := start;
     while (true) {
         pos := skipXmlSpace(input, pos);
         var c: int64 := StrCharAt(input, pos);
@@ -515,6 +527,131 @@ pub fn GetRootAttribute(input: pchar, name: pchar, output: pchar, outMax: int64)
         }
     }
     return -1;
+}
+
+// #3368: Attribut eines beliebigen Elements. `path` nennt die Elementnamen von der
+// Wurzel abwaerts, getrennt durch '/': "root/list/item". Das letzte Glied darf
+// "[n]" tragen (n ab 1): das n-te Element in Dokumentreihenfolge, dessen voller
+// Pfad so lautet; ohne "[n]" das erste. Rueckgabe wie GetRootAttribute, dazu -5 =
+// Element nicht gefunden. Namen exakt (kein Namensraum-Praefix-Abgleich).
+// shortcut: Tiefe bis 64; Kommentare, CDATA, <?...?> und <!...> im Inhalt werden
+// uebersprungen, Namensraeume nicht aufgeloest.
+pub fn GetElementAttribute(input: pchar, path: pchar, name: pchar, output: pchar, outMax: int64): int64 {
+    if (input == 0 || path == 0 || name == 0 || output == 0 || outMax <= 0) { return -4; }
+    var nl: int64 := StrLen(name);
+    var plen: int64 := StrLen(path);
+    if (nl == 0 || plen == 0) { return -4; }
+    // Pfad zerlegen: Abschnittsgrenzen und optionaler Index am letzten Abschnitt
+    var nseg: int64 := 1;
+    var i: int64 := 0;
+    while (i < plen) { if (StrCharAt(path, i) == 47) { nseg := nseg + 1; } i := i + 1; }
+    if (nseg > 64) { return -4; }
+    var nth: int64 := 1;
+    var pend: int64 := plen;
+    if (StrCharAt(path, plen - 1) == 93) {
+        var br: int64 := plen - 2;
+        while (br >= 0 && StrCharAt(path, br) != 91) { br := br - 1; }
+        if (br < 1 || br == plen - 2) { return -4; }
+        nth := 0;
+        var d: int64 := br + 1;
+        while (d < plen - 1) {
+            var dc: int64 := StrCharAt(path, d);
+            if (dc < 48 || dc > 57) { return -4; }
+            nth := nth * 10 + (dc - 48);
+            d := d + 1;
+        }
+        if (nth < 1) { return -4; }
+        pend := br;
+    }
+    var stack: int64 := alloc(64 * 16);   // je Ebene: Namensanfang, Namenslaenge
+    if (stack == 0) { return -4; }
+    var rc: int64 := _xmlElementSuche(input, path, pend, nseg, nth, stack, name, nl, output, outMax);
+    free(stack, 64 * 16);
+    return rc;
+}
+
+fn _xmlElementSuche(input: pchar, path: pchar, pend: int64, nseg: int64, nth: int64, stack: int64,
+                    name: pchar, nl: int64, output: pchar, outMax: int64): int64 {
+    var pos: int64 := _xmlProlog(input);
+    if (pos < 0) { return -4; }
+    var depth: int64 := 0;
+    var treffer: int64 := 0;
+    while (true) {
+        // naechstes '<'
+        while (StrCharAt(input, pos) != 60 && StrCharAt(input, pos) != 0) { pos := pos + 1; }
+        if (StrCharAt(input, pos) == 0) {
+            if (depth > 0) { return -4; }
+            return -5;
+        }
+        var c1: int64 := StrCharAt(input, pos + 1);
+        if (c1 == 47) {                                   // Schlusstag
+            pos := _xmlSkipBis(input, pos + 2, ">");
+            if (pos < 0) { return -4; }
+            depth := depth - 1;
+            if (depth <= 0) { return -5; }
+        } else if (c1 == 63) {
+            pos := _xmlSkipBis(input, pos + 2, "?>");
+            if (pos < 0) { return -4; }
+        } else if (c1 == 33) {
+            if (StrCharAt(input, pos + 2) == 45 && StrCharAt(input, pos + 3) == 45) {
+                pos := _xmlSkipBis(input, pos + 4, "-->");
+            } else if (StrCharAt(input, pos + 2) == 91) {
+                pos := _xmlSkipBis(input, pos + 3, "]]>");   // CDATA
+            } else {
+                pos := _xmlSkipBis(input, pos + 2, ">");
+            }
+            if (pos < 0) { return -4; }
+        } else {                                          // Starttag
+            var ns: int64 := pos + 1;
+            var ne: int64 := ns;
+            while (!_xmlAttrNameEnde(StrCharAt(input, ne))) { ne := ne + 1; }
+            if (ne == ns) { return -4; }
+            if (depth >= 64) { return -4; }
+            poke64(stack + depth * 16, ns);
+            poke64(stack + depth * 16 + 8, ne - ns);
+            depth := depth + 1;
+            if (depth == nseg && _xmlPfadPasst(input, path, pend, stack, nseg) == 1) {
+                treffer := treffer + 1;
+                if (treffer == nth) { return _xmlAttrLesen(input, ne, name, nl, output, outMax); }
+            }
+            // Starttag bis zum '>' ausserhalb von Anfuehrungszeichen
+            var q: int64 := 0;
+            var p2: int64 := ne;
+            var ende: bool := false;
+            while (!ende) {
+                var c: int64 := StrCharAt(input, p2);
+                if (c == 0) { return -4; }
+                if (q != 0) { if (c == q) { q := 0; } }
+                else if (c == 34 || c == 39) { q := c; }
+                else if (c == 62) { ende := true; }
+                if (!ende) { p2 := p2 + 1; }
+            }
+            if (StrCharAt(input, p2 - 1) == 47) { depth := depth - 1; }   // <leer/>
+            pos := p2 + 1;
+        }
+    }
+    return -5;
+}
+
+// Stimmt der Elementpfad auf dem Stapel mit path[0,pend) ueberein?
+fn _xmlPfadPasst(input: pchar, path: pchar, pend: int64, stack: int64, nseg: int64): int64 {
+    var seg: int64 := 0;
+    var ps: int64 := 0;
+    while (seg < nseg) {
+        var pe: int64 := ps;
+        while (pe < pend && StrCharAt(path, pe) != 47) { pe := pe + 1; }
+        var sl: int64 := pe - ps;
+        if (sl != peek64(stack + seg * 16 + 8)) { return 0; }
+        var k: int64 := 0;
+        var sn: int64 := peek64(stack + seg * 16);
+        while (k < sl) {
+            if (StrCharAt(input, sn + k) != StrCharAt(path, ps + k)) { return 0; }
+            k := k + 1;
+        }
+        ps := pe + 1;
+        seg := seg + 1;
+    }
+    return 1;
 }
 
 // Sucht die Endfolge ende ab pos; liefert die Position danach, -1 wenn nicht da.
@@ -658,7 +795,15 @@ pub fn WriteDeclaration(output: pchar, version: pchar, encoding: pchar): int64 {
     return pos;
 }
 
+fn _xmlPutEntity(output: pchar, pos: int64, e: pchar): int64 {
+    var k: int64 := 0;
+    while (StrCharAt(e, k) != 0) { StrSetChar(output, pos + k, StrCharAt(e, k)); k := k + 1; }
+    return pos + k;
+}
+
 // Generate XML element with attributes and text content
+// Attribute: je Eintrag 128 Byte, Name [0,64), Wert [64,128) -- der Wert ROH (#3368).
+// Der Text wird NICHT maskiert (EscapeText benutzen).
 pub fn WriteElement(output: pchar, tagName: pchar, attrs: pchar, attrCount: int64, text: pchar, indent: int64): int64 {
     if (output == 0 || tagName == 0) { return 0; }
     
@@ -704,10 +849,17 @@ pub fn WriteElement(output: pchar, tagName: pchar, attrs: pchar, attrCount: int6
             // Get attribute value
             var valOff: int64 := attrOff + 64;
             i := 0;
+            // #3368: Der Wert wird hier maskiert (& < > "), der Aufrufer schreibt ihn
+            // roh. Vorher musste er EscapeAttribute selbst benutzen -- und ein Wert
+            // mit '"' brach das Dokument. Wer schon maskiert hat, maskiert jetzt doppelt.
             while (i < 64) {
                 var c: int64 := StrCharAt(attrs, valOff + i);
                 if (c == 0) { break; }
-                StrSetChar(output, pos, c); pos := pos + 1;
+                if (c == 38) { pos := _xmlPutEntity(output, pos, "&amp;"); }
+                else if (c == 60) { pos := _xmlPutEntity(output, pos, "&lt;"); }
+                else if (c == 62) { pos := _xmlPutEntity(output, pos, "&gt;"); }
+                else if (c == 34) { pos := _xmlPutEntity(output, pos, "&quot;"); }
+                else { StrSetChar(output, pos, c); pos := pos + 1; }
                 i += 1;
             }
             
