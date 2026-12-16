@@ -9,6 +9,11 @@
 // Aufruf: QT_QPA_PLATFORM=offscreen ./qt_wrapper_offscreen_test
 // Ausgabe je Pruefung PASS/FAIL, Exit 1 bei einem FAIL.
 #include <QApplication>
+#include <QAction>
+#include <QMainWindow>
+#include <QMenu>
+#include <QMenuBar>
+#include <QToolBar>
 #include <QColorDialog>
 #include <QFileDialog>
 #include <QFontDialog>
@@ -36,6 +41,15 @@ long long _qt_textedit_set_placeholder(long long te, long long text);
 long long _qt_color_dialog(long long parent, long long initial);
 long long _qt_font_dialog(long long parent, long long family, long long size);
 long long _qt_file_open_dialog(long long parent, long long title, long long filter);
+long long _qt_create_window(long long title, long long width, long long height);
+long long _qt_menubar_create(long long w);
+long long _qt_menu_create(long long t);
+long long _qt_menu_add_menu(long long m, long long sub);
+long long _qt_action_create(long long t, long long cb);
+long long _qt_action_was_triggered(long long a);
+long long _qt_menu_add_action(long long m, long long a);
+long long _qt_toolbar_create(long long w, long long t);
+long long _qt_toolbar_add_action(long long tb, long long a);
 long long QStringToUtf8(long long qs);
 void QStringFree(long long qs);
 }
@@ -139,6 +153,33 @@ int main() {
     check(g_filters_seen.size() == 2 && g_filters_seen[0] == "Lyx (*.lyx)",
           "file_open_dialog: Filter erreicht den Dialog (nameFilters)");
     if (h) QStringFree(h);
+
+    // 7) Menue, Aktion, Werkzeugleiste: echte Qt-Objekte am Fenster
+    long long win = _qt_create_window((long long)"Menue", 400, 300);
+    long long mb = _qt_menubar_create(win);
+    auto* qwin = static_cast<QMainWindow*>((void*)win);
+    check(mb != 0 && qwin->menuBar() == static_cast<QMenuBar*>((void*)mb),
+          "menubar: am Fenster gesetzt (menuBar() zeigt auf den Rueckgabegriff)");
+    long long mnu = _qt_menu_create((long long)"Datei");
+    check(_qt_menu_add_menu(mb, mnu) == 0 && qwin->menuBar()->actions().size() == 1
+          && qwin->menuBar()->actions()[0]->text() == "Datei",
+          "menu: in die Menueleiste gehaengt, Titel 'Datei' sichtbar");
+    long long act = _qt_action_create((long long)"Beenden", 7);
+    check(static_cast<QAction*>((void*)act)->text() == "Beenden", "action: Text 'Beenden' gesetzt");
+    check(_qt_menu_add_action(mnu, act) == 0 && static_cast<QMenu*>((void*)mnu)->actions().size() == 1
+          && static_cast<QMenu*>((void*)mnu)->actions()[0] == static_cast<QAction*>((void*)act),
+          "menu: Aktion im Menue enthalten (genau eine)");
+    static_cast<QAction*>((void*)act)->trigger();
+    check(_qt_action_was_triggered(act) == 1 && _qt_action_was_triggered(act) == 0,
+          "action: trigger() wird einmal gemeldet und dann zurueckgesetzt");
+    check(_qt_menu_add_action(0, act) == -1 && _qt_toolbar_create(0, (long long)"x") == 0,
+          "menu/toolbar: fehlender Empfaenger -> -1 bzw. 0, kein Absturz");
+    long long tb = _qt_toolbar_create(win, (long long)"Werkzeug");
+    check(tb != 0 && qwin->findChildren<QToolBar*>().contains(static_cast<QToolBar*>((void*)tb))
+          && static_cast<QToolBar*>((void*)tb)->windowTitle() == "Werkzeug",
+          "toolbar: am Fenster angelegt, Titel 'Werkzeug'");
+    check(_qt_toolbar_add_action(tb, act) == 0 && static_cast<QToolBar*>((void*)tb)->actions().contains(static_cast<QAction*>((void*)act)),
+          "toolbar: Aktion in der Werkzeugleiste enthalten");
 
     std::printf("--- %d PASS, %d FAIL\n", pass, fail);
     return fail == 0 ? 0 : 1;
