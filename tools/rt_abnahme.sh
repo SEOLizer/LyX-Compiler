@@ -48,12 +48,16 @@ med() { sort -n | awk '{v[NR]=$1} END { if (NR) print v[int((NR+1)/2)]; else pri
 # Spannweite der mittleren 60 % (ohne unterstes und oberstes Fuenftel)
 rausch() { sort -n | awk '{v[NR]=$1} END { if (NR < 2) { print 0; exit }
   lo = int(NR * 0.2) + 1; hi = NR - int(NR * 0.2); print v[hi] - v[lo] }'; }
-last1() { cut -d' ' -f1 /proc/loadavg; }
+last1() { # fremde Last: belegte CPUs in 1 s aus /proc/stat (loadavg enthaelt die EIGENE Last der Vorlaeufe und gab "nicht messbar" auf ruhiger Maschine)
+  local a b; a="$(awk 'NR==1 { t=0; for (i=2;i<=NF;i++) t+=$i; print t, $5+$6 }' /proc/stat)"; sleep 1
+  b="$(awk 'NR==1 { t=0; for (i=2;i<=NF;i++) t+=$i; print t, $5+$6 }' /proc/stat)"
+  awk -v a="$a" -v b="$b" -v c="$(nproc --all)" 'BEGIN { split(a, x, " "); split(b, y, " "); dt = y[1]-x[1]; if (dt <= 0) { print 0; exit } printf "%.2f", (1 - (y[2]-x[2])/dt) * c }'
+}
 lastpruefung() { # Ausgabe bei unruhiger Maschine: rc 2
   [ "${RT_LAST_PRUEFEN:-1}" = 0 ] && return 0
   local l; l="$(last1)"
   if awk -v l="$l" -v m="$LAST_MAX" 'BEGIN { exit !(l > m) }'; then
-    echo "NICHT MESSBAR: loadavg(1 min) $l > $LAST_MAX (Grenze je $CPUS CPUs): andere Last, Zeiturteil ausgesetzt"
+    echo "NICHT MESSBAR: fremde Last (belegte CPUs, 1 s) $l > $LAST_MAX (Grenze je $CPUS CPUs): andere Last, Zeiturteil ausgesetzt"
     return 1
   fi
   return 0
