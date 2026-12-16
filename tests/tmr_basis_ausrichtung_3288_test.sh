@@ -45,8 +45,14 @@ uebersetze neu "$LYXC"
 if [ -x "$TMP/neu" ]; then
   out="$("$TMP/neu" | head -4 | tr '\n' ' ')"
   if [ "$out" = "0 0 0 66 " ]; then ok "basis-durch-8-teilbar-neu"; else no "basis-durch-8-teilbar-neu" "out='$out'"; fi
-  q="$("$TMP/neu" | sed -n 6p)"
-  if [ "$q" != 0 ]; then ok "gegenprobe-gewoehnliche-globale-unausgerichtet"; else no "gegenprobe-gewoehnliche-globale-unausgerichtet" "q ist ausgerichtet (Anordnung taugt nicht)"; fi
+  # Gegenprobe: eigenes Programm OHNE Import. Ob q im Programm oben unausgerichtet landet, haengt
+  # davon ab, was die importierte src/std davor an Daten ablegt (brach, als #3248 die Arena-
+  # Konstante in src/std/alloc.lyx aenderte) -- dort ist die Anordnung kein Messwert. Hier steht vor
+  # q nur das Feld mit ungerader Laenge; der Exitcode ist @q & 7.
+  printf 'var pre: pchar := "abc"c;\nvar q: int64 := 5;\nfn main(): int64 { return @q & 7; }\n' > "$TMP/gq.lyx"
+  "$LYXC" --std-path="$ROOT" --target=linux "$TMP/gq.lyx" -o "$TMP/gq" >"$TMP/gq.out" 2>&1
+  "$TMP/gq"; qrc=$?
+  if [ -x "$TMP/gq" ] && [ "$qrc" -ne 0 ]; then ok "gegenprobe-gewoehnliche-globale-unausgerichtet"; else no "gegenprobe-gewoehnliche-globale-unausgerichtet" "q & 7 = $qrc (Anordnung taugt nicht)"; fi
 else no "basis-durch-8-teilbar-neu" "uebersetzt nicht: $(head -c 200 "$TMP/neu.out")"; fi
 
 # Erzeugnis-Beleg: die Adresse von @g liegt im RW-LOAD-Segment des Erzeugnisses (readelf)
