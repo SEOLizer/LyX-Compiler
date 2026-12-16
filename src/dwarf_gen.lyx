@@ -31,8 +31,9 @@ con DW_LANG_C:            int64 := 0x0001;
 con DW_CHILDREN_yes:      int64 := 1;
 con DW_CHILDREN_no:       int64 := 0;
 
-// Function table entry: namePtr(8) + nameLen(8) + codeStart(8) + codeEnd(8) + lineNum(8) = 40
-con DW_FUNC_SZ: int64 := 40;
+// Function table entry: namePtr(8) + nameLen(8) + codeStart(8) + codeEnd(8) + lineNum(8)
+//   + filePtr(8) + fileLen(8) = 56
+con DW_FUNC_SZ: int64 := 56;
 
 pub type DwarfGen = class {
 
@@ -57,6 +58,12 @@ pub type DwarfGen = class {
   funcTable: int64;
   funcCount: int64;
   funcCap:   int64;
+
+  // #3242: Dateitabelle der Zeilentabelle (Eintrag = ptr(8) + len(8)), 1-basiert
+  // wie DWARF 4 es verlangt. Eintrag 1 ist immer die Hauptdatei.
+  fileTab:   int64;
+  fileCount: int64;
+  fileCap:   int64;
 
   // ELF base address (filled in before building)
   elfBase: int64;
@@ -193,8 +200,9 @@ pub type DwarfGen = class {
     return off;
   }
 
-  // Register a function for debug emission (WP-BC-49: lineNum added)
-  fn dw_addFunc(name: pchar, nameLen: int64, codeStart: int64, codeEnd: int64, lineNum: int64) {
+  // Register a function for debug emission (WP-BC-49: lineNum added; #3242: file)
+  fn dw_addFunc(name: pchar, nameLen: int64, codeStart: int64, codeEnd: int64, lineNum: int64,
+                file: pchar, fileLen: int64) {
     if (self.funcCount >= self.funcCap) {
       var nc: int64 := self.funcCap * 2;
       var nb: int64 := alloc(nc * DW_FUNC_SZ);
@@ -208,7 +216,40 @@ pub type DwarfGen = class {
     poke64(base + 16, codeStart);
     poke64(base + 24, codeEnd);
     poke64(base + 32, lineNum);
+    poke64(base + 40, file as int64);
+    poke64(base + 48, fileLen);
     self.funcCount += 1;
+  }
+
+  // #3242: Index (1-basiert) einer Quelldatei in der Dateitabelle; sie wird bei
+  // Bedarf angelegt. Eine Unit-Datei bekommt so ihren eigenen Eintrag, und die
+  // Zeilen ihrer Funktionen werden ihr zugeordnet statt der Hauptdatei.
+  fn dw_fileIndex(name: pchar, nameLen: int64): int64 {
+    var i: int64 := 0;
+    while (i < self.fileCount) {
+      var e: int64 := self.fileTab + i * 16;
+      if (peek64(e + 8) == nameLen) {
+        var same: int64 := 1;
+        var k: int64 := 0;
+        while (k < nameLen) {
+          if (StrCharAt(peek64(e) as pchar, k) != StrCharAt(name, k)) { same := 0; }
+          k := k + 1;
+        }
+        if (same == 1) { return i + 1; }
+      }
+      i := i + 1;
+    }
+    if (self.fileCount >= self.fileCap) {
+      var nc: int64 := self.fileCap * 2;
+      var nb: int64 := alloc(nc * 16);
+      memcpy(nb, self.fileTab, self.fileCount * 16);
+      self.fileTab := nb; self.fileCap := nc;
+    }
+    var ne: int64 := self.fileTab + self.fileCount * 16;
+    poke64(ne, name as int64);
+    poke64(ne + 8, nameLen);
+    self.fileCount += 1;
+    return self.fileCount;
   }
 
   // Build .debug_abbrev section
@@ -316,6 +357,22 @@ pub type DwarfGen = class {
   fn dw_buildLine(srcFile: pchar, srcFileLen: int64) {
     self.lineLen := 0;
 
+    // #3242: Dateitabelle -- Hauptdatei zuerst, dann jede Quelle, aus der eine
+    // Funktion mit Zeile stammt (Units, #3242). Die Indizes stehen VOR dem
+    // Kopf fest, weil der Kopf die Tabelle enthaelt.
+    self.fileCap := 16;
+    self.fileTab := alloc(self.fileCap * 16);
+    self.fileCount := 0;
+    self.dw_fileIndex(srcFile, srcFileLen);
+    var fx: int64 := 0;
+    while (fx < self.funcCount) {
+      var fb: int64 := self.funcTable + fx * DW_FUNC_SZ;
+      if (peek64(fb + 32) > 0 && peek64(fb + 24) > peek64(fb + 16)) {
+        self.dw_fileIndex(self.dw_funcFile(fb, srcFile, srcFileLen), self.dw_funcFileLen(fb, srcFileLen));
+      }
+      fx += 1;
+    }
+
     // ── header ────────────────────────────────────────────────────────────
     var lenPatch: int64 := self.lineLen;
     self.dw_eLine32(0);             // unit_length  (patched later)
@@ -333,13 +390,20 @@ pub type DwarfGen = class {
     self.dw_eLine(1); self.dw_eLine(0); self.dw_eLine(0); self.dw_eLine(0);
     self.dw_eLine(1); self.dw_eLine(0); self.dw_eLine(0); self.dw_eLine(1);
     self.dw_eLine(0);               // include_directories: empty
-    // file_names: one entry (the source file)
-    var i: int64 := 0;
-    while (i < srcFileLen) { self.dw_eLine(StrCharAt(srcFile, i)); i := i + 1; }
-    self.dw_eLine(0);               // name NUL
-    self.dw_uleb128Line(0);         // dir index = 0
-    self.dw_uleb128Line(0);         // mtime = 0
-    self.dw_uleb128Line(0);         // size = 0
+    // file_names: je Quelle ein Eintrag (#3242)
+    var fi0: int64 := 0;
+    while (fi0 < self.fileCount) {
+      var fe: int64 := self.fileTab + fi0 * 16;
+      var fp: pchar := peek64(fe) as pchar;
+      var fl: int64 := peek64(fe + 8);
+      var i: int64 := 0;
+      while (i < fl) { self.dw_eLine(StrCharAt(fp, i)); i := i + 1; }
+      self.dw_eLine(0);               // name NUL
+      self.dw_uleb128Line(0);         // dir index = 0
+      self.dw_uleb128Line(0);         // mtime = 0
+      self.dw_uleb128Line(0);         // size = 0
+      fi0 += 1;
+    }
     self.dw_eLine(0);               // end of file_names
     self.dw_patchLine32(hdrLenPatch, self.lineLen - hdrLenPatch - 4);
 
@@ -357,6 +421,11 @@ pub type DwarfGen = class {
       var fLineNum: int64 := peek64(base + 32);
       if (fLineNum > 0 && fEnd > fStart) {
         var va: int64 := self.elfBase + self.codeOff + fStart;
+
+        // #3242: DW_LNS_set_file (opcode 4) auf die Datei der Funktion
+        var fIdx: int64 := self.dw_fileIndex(self.dw_funcFile(base, srcFile, srcFileLen),
+                                             self.dw_funcFileLen(base, srcFileLen));
+        self.dw_eLine(4); self.dw_uleb128Line(fIdx);
 
         // DW_LNE_set_address to the function's entry VA
         self.dw_emitSetAddress(va);
@@ -378,6 +447,18 @@ pub type DwarfGen = class {
 
     // Patch unit_length
     self.dw_patchLine32(lenPatch, self.lineLen - 4);
+  }
+
+  // #3242: Datei einer Funktion; ohne eigene Angabe die Hauptdatei.
+  fn dw_funcFile(fb: int64, srcFile: pchar, srcFileLen: int64): pchar {
+    var p: pchar := peek64(fb + 40) as pchar;
+    if (p == 0 as pchar) { return srcFile; }
+    return p;
+  }
+
+  fn dw_funcFileLen(fb: int64, srcFileLen: int64): int64 {
+    if (peek64(fb + 40) == 0) { return srcFileLen; }
+    return peek64(fb + 48);
   }
 
   fn Init() {
