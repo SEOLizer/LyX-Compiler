@@ -1985,6 +1985,8 @@ pub type Codegen = class {
   lcbsProxyBpfCount:   int64;  // Anzahl Proxy-BPF-Befehle
   lcbsProxyCodeOff:    int64;  // Code-Offset der proxy_loop-Funktion
   lcbsProxyFdDataOff:  int64;  // Daten-Offset für proxy_fd-Speicher (4 Bytes)
+  lcbsProxyMask:       int64;  // #3336: Rechte, die der Proxy ausfuehrt (proxy_mask)
+  lcbsProxyClientOff:  int64;  // #3336: Code-Offset des Client-Stubs
 
   // WP-H12: Hardware-Capability-Argumente und Gerätepfad-Offsets
   lcbsHwArgBuf:     int64;  // alloc'd [capId(8), arg0(8), arg1(8)] × 32 Einträge = 768 Bytes
@@ -23010,16 +23012,28 @@ pub type Codegen = class {
 
     } else if (self.cg_seq(fname, fnlen, "sys_socket", 10)) {
       // socket(domain, type, protocol): int64 -- sys_socket = 41
-      self.cg_movRaxImm(41); self.cg_e8(0x0F); self.cg_e8(0x05);
+      if (self.lcbsProxyEnabled != 0 && self.lcbsCompatMode == 0 && (self.lcbsProxyMask & 31) != 0) {
+        self.cg_emitProxyCall(1);   // #3336: der Proxy fuehrt es aus
+      } else {
+        self.cg_movRaxImm(41); self.cg_e8(0x0F); self.cg_e8(0x05);
+      }
     } else if (self.cg_seq(fname, fnlen, "sys_connect", 11)) {
       // connect(sockfd, addr, addrlen): int64 -- sys_connect = 42
-      self.cg_movRaxImm(42); self.cg_e8(0x0F); self.cg_e8(0x05);
+      if (self.lcbsProxyEnabled != 0 && self.lcbsCompatMode == 0 && (self.lcbsProxyMask & 31) != 0) {
+        self.cg_emitProxyCall(2);   // #3336: der Proxy fuehrt es aus
+      } else {
+        self.cg_movRaxImm(42); self.cg_e8(0x0F); self.cg_e8(0x05);
+      }
     } else if (self.cg_seq(fname, fnlen, "sys_accept", 10)) {
       // accept(sockfd, addr, addrlen): int64 -- sys_accept = 43
       self.cg_movRaxImm(43); self.cg_e8(0x0F); self.cg_e8(0x05);
     } else if (self.cg_seq(fname, fnlen, "sys_bind", 8)) {
       // bind(sockfd, addr, addrlen): int64 -- sys_bind = 49
-      self.cg_movRaxImm(49); self.cg_e8(0x0F); self.cg_e8(0x05);
+      if (self.lcbsProxyEnabled != 0 && self.lcbsCompatMode == 0 && (self.lcbsProxyMask & 31) != 0) {
+        self.cg_emitProxyCall(3);   // #3336: der Proxy fuehrt es aus
+      } else {
+        self.cg_movRaxImm(49); self.cg_e8(0x0F); self.cg_e8(0x05);
+      }
     } else if (self.cg_seq(fname, fnlen, "sys_listen", 10)) {
       // listen(sockfd, backlog): int64 -- sys_listen = 50
       self.cg_movRaxImm(50); self.cg_e8(0x0F); self.cg_e8(0x05);
@@ -38188,6 +38202,8 @@ pub type Codegen = class {
     self.lcbsProxyBpfCount   := 0;
     self.lcbsProxyCodeOff    := 0 - 1;
     self.lcbsProxyFdDataOff  := 0 - 1;
+    self.lcbsProxyMask       := 0;
+    self.lcbsProxyClientOff  := 0 - 1;
 
     // WP-H12: Hardware-Argumente + Gerätepfad-Offsets
     self.lcbsHwArgBuf     := alloc(32 * 24);  // 32 Einträge × 3 × 8 Bytes
@@ -38760,6 +38776,10 @@ pub type Codegen = class {
     if self.lcbsEnabled == 0 { return; }
     if proxy_is_needed(self.lcbsCapBuf, self.lcbsCapCount) {
       self.lcbsProxyEnabled := 1;
+      self.lcbsProxyMask := proxy_mask(self.lcbsCapBuf, self.lcbsCapCount);
+      // #3336/#3215: der Hauptfilter verbietet socket/connect/bind/execve —
+      // das fuehrt der Proxy aus. Nicht im Compat-Modus (dort gibt es keinen Filter).
+      if self.lcbsCompatMode == 0 { seccomp_set_proxy(1); }
     }
   }
 
@@ -38767,6 +38787,9 @@ pub type Codegen = class {
   fn cg_genProxyBpfSection(): void {
     if self.lcbsProxyEnabled == 0 { return; }
     if self.lcbsCompatMode != 0 { return; }  // WP-T14
+    // #3215: mit process.exec laeuft der Proxy OHNE Filter (er wuerde an die
+    // gestarteten Programme vererbt und sie toeten).
+    if (self.lcbsProxyMask & 32) != 0 { return; }
     var bpfBuf: int64 := alloc(128 * 8);
     var bpfCount: int64 := proxy_build_filter(bpfBuf);
     self.lcbsProxyBpfDataOff := self.dataLen;
@@ -38782,95 +38805,52 @@ pub type Codegen = class {
     self.cg_edata(0); self.cg_edata(0); self.cg_edata(0); self.cg_edata(0);
   }
 
-  // WP-R11: Emittiert den Proxy-Kindprozess-Loop BEVOR main() kompiliert wird.
-  // Eintritt: rdi = child_fd (AF_UNIX socketpair-Deskriptor des Kindes).
-  // Der Loop:
-  //   1. Installiert eigenen restriktiven seccomp-Filter (nur Netzwerk).
-  //   2. Liest 8-Byte-Anfragen vom child_fd.
-  //   3. Antwortet mit -ENOSYS (noch nicht implementiert bis WP-L1 Pfad-Args parsed).
-  //   4. Bei EOF (Elter beendet): exit_group(0).
+  // WP-R11 / #3336 / #3215: Emittiert Proxy-Server und Client-Stub BEVOR main()
+  // kompiliert wird. Server: Eintritt rdi = child_fd, Protokoll siehe
+  // src/security/proxy_gen.lyx (px_build_server). Der Server haengt am Hauptprogramm
+  // (PDEATHSIG) und endet bei EOF.
   fn cg_emitProxyLoop(): void {
     if self.lcbsProxyEnabled == 0 { return; }
     if self.lcbsCompatMode != 0 { return; }  // WP-T14
+    var tb: int64 := alloc(4096);
+    var filtered: int64 := 0;
+    if (self.lcbsProxyMask & 32) == 0 { filtered := 1; }
     self.lcbsProxyCodeOff := self.codeLen;
+    var n: int64 := px_build_server(tb, self.lcbsProxyMask, filtered, self.lcbsProxyBpfCount);
+    var base: int64 := self.codeLen;
+    var i: int64 := 0;
+    while i < n { self.cg_e8(peek8(tb + i)); i := i + 1; }
+    if filtered != 0 {
+      var lp: int64 := base + px_lea_pos();
+      self.cg_addPatch(lp, self.lcbsProxyBpfDataOff, 0, CG_PATCH_STR);
+    }
+    // Client-Stub: vom Hauptprogramm per `call` erreicht (sys_socket/connect/bind)
+    self.lcbsProxyClientOff := self.codeLen;
+    n := px_build_client(tb);
+    i := 0;
+    while i < n { self.cg_e8(peek8(tb + i)); i := i + 1; }
+    free(tb, 4096);
+  }
 
-    // Callee-saved Register retten: r13 (child_fd), r14 (alignment), rbx
-    self.cg_e8(0x41); self.cg_e8(0x55);  // push r13
-    self.cg_e8(0x41); self.cg_e8(0x56);  // push r14
-    self.cg_e8(0x53);                    // push rbx
-    // mov r13, rdi  (child_fd sichern, Encoding: 4C 8B EF)
-    self.cg_e8(0x4C); self.cg_e8(0x8B); self.cg_e8(0xEF);
-
-    // ---- Proxy-seccomp installieren ----
-    self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xEC); self.cg_e8(0x10);  // sub rsp, 16
-    self.cg_e8(0x48); self.cg_e8(0x31); self.cg_e8(0xC0);                     // xor rax, rax
-    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x04); self.cg_e8(0x24);  // mov [rsp+0], rax
-    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x44); self.cg_e8(0x24); self.cg_e8(0x08);
-    // mov ax, proxy_bpf_count (uint16)
-    var pcnt: int64 := self.lcbsProxyBpfCount & 0xFFFF;
-    self.cg_e8(0x66); self.cg_e8(0xB8); self.cg_e8(pcnt & 0xFF); self.cg_e8((pcnt >> 8) & 0xFF);
-    self.cg_e8(0x66); self.cg_e8(0x89); self.cg_e8(0x04); self.cg_e8(0x24);  // mov [rsp+0], ax
-    // lea rax, [rip + proxy_bpf_data]
-    self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x05);
-    var ppPBpf: int64 := self.codeLen; self.cg_e32(0);
-    self.cg_addPatch(ppPBpf, self.lcbsProxyBpfDataOff, 0, CG_PATCH_STR);
-    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x44); self.cg_e8(0x24); self.cg_e8(0x08);
-    // prctl(PR_SET_NO_NEW_PRIVS=38, 1, 0, 0, 0)
-    self.cg_e8(0x45); self.cg_e8(0x31); self.cg_e8(0xC0);  // xor r8d, r8d
-    self.cg_e8(0x45); self.cg_e8(0x31); self.cg_e8(0xD2);  // xor r10d, r10d
-    self.cg_e8(0x31); self.cg_e8(0xD2);                     // xor edx, edx
-    self.cg_e8(0xBE); self.cg_e8(0x01); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);
-    self.cg_e8(0xBF); self.cg_e8(0x26); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);
-    self.cg_e8(0xB8); self.cg_e8(0x9D); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);
-    self.cg_e8(0x0F); self.cg_e8(0x05);
-    // prctl(PR_SET_SECCOMP=22, SECCOMP_MODE_FILTER=2, rsp)
-    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xE2);  // mov rdx, rsp
-    self.cg_e8(0x45); self.cg_e8(0x31); self.cg_e8(0xC9);  // xor r9d, r9d
-    self.cg_e8(0x45); self.cg_e8(0x31); self.cg_e8(0xD2);  // xor r10d, r10d
-    self.cg_e8(0xBE); self.cg_e8(0x02); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);
-    self.cg_e8(0xBF); self.cg_e8(0x16); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);
-    self.cg_e8(0xB8); self.cg_e8(0x9D); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);
-    self.cg_e8(0x0F); self.cg_e8(0x05);
-    self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC4); self.cg_e8(0x10);  // add rsp, 16
-
-    // Anfrage-Puffer (8 Bytes) auf Stack
-    self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xEC); self.cg_e8(0x08);  // sub rsp, 8
-    self.cg_e8(0x48); self.cg_e8(0x31); self.cg_e8(0xC0);                     // xor rax, rax
-    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x04); self.cg_e8(0x24);  // mov [rsp+0], rax
-
-    // ---- Read-Loop ----
-    var loopPos: int64 := self.codeLen;
-    // read(r13d, rsp, 8)
-    self.cg_e8(0xB8); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);
-    self.cg_e8(0x44); self.cg_e8(0x89); self.cg_e8(0xEF);  // mov edi, r13d
-    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xE6);  // mov rsi, rsp
-    self.cg_e8(0xBA); self.cg_e8(0x08); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);
-    self.cg_e8(0x0F); self.cg_e8(0x05);
-    self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);  // test rax, rax
-    // jle .exit (rel8, wird unten gepatcht)
-    self.cg_e8(0x7E); var jlePos: int64 := self.codeLen; self.cg_e8(0x00);
-
-    // Antwort: -38 (ENOSYS — Proxy-Protokoll noch nicht implementiert bis WP-L1)
-    self.cg_e8(0xC7); self.cg_e8(0x04); self.cg_e8(0x24);
-    self.cg_e8(0xDA); self.cg_e8(0xFF); self.cg_e8(0xFF); self.cg_e8(0xFF);  // [rsp] = -38
-    self.cg_e8(0xB8); self.cg_e8(0x01); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);
-    self.cg_e8(0x44); self.cg_e8(0x89); self.cg_e8(0xEF);  // mov edi, r13d
-    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xE6);  // mov rsi, rsp
-    self.cg_e8(0xBA); self.cg_e8(0x04); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);
-    self.cg_e8(0x0F); self.cg_e8(0x05);
-    // jmp .read_loop (backward, rel8)
-    self.cg_e8(0xEB);
-    self.cg_e8((loopPos - (self.codeLen + 1)) & 0xFF);
-
-    // .exit — patch jle
-    cg_patchRel8(self.code, jlePos, self.codeLen);
-    self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC4); self.cg_e8(0x08);  // add rsp, 8
-    self.cg_e8(0x5B);                    // pop rbx
-    self.cg_e8(0x41); self.cg_e8(0x5E);  // pop r14
-    self.cg_e8(0x41); self.cg_e8(0x5D);  // pop r13
-    self.cg_e8(0x31); self.cg_e8(0xFF);  // xor edi, edi
-    self.cg_e8(0xB8); self.cg_e8(0xE7); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);
-    self.cg_e8(0x0F); self.cg_e8(0x05);  // exit_group(0)
+  // #3336: Aufrufstelle fuer sys_socket/sys_connect/sys_bind, wenn ein Proxy
+  // existiert. Eingang wie beim Systemaufruf (rdi, rsi, rdx); op = Proxy-Operation.
+  fn cg_emitProxyCall(op: int64) {
+    if (op == 1) {
+      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xD1);  // mov rcx, rdx   (a3)
+      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xF2);  // mov rdx, rsi   (a2)
+      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xFE);  // mov rsi, rdi   (a1)
+      self.cg_e8(0x4D); self.cg_e8(0x31); self.cg_e8(0xC0);  // xor r8, r8
+      self.cg_e8(0x4D); self.cg_e8(0x31); self.cg_e8(0xC9);  // xor r9, r9
+    } else {
+      self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xF0);  // mov r8, rsi    (sockaddr)
+      self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xD1);  // mov r9, rdx    (Laenge)
+      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xFE);  // mov rsi, rdi   (a1 = fd)
+      self.cg_e8(0x31); self.cg_e8(0xD2);                    // xor edx, edx
+      self.cg_e8(0x31); self.cg_e8(0xC9);                    // xor ecx, ecx
+    }
+    self.cg_e8(0xBF); self.cg_e32(op);                       // mov edi, op
+    self.cg_e8(0xE8);
+    self.cg_e32(self.lcbsProxyClientOff - (self.codeLen + 4));
   }
 
   // WP-R11: Emittiert fork+socketpair am Anfang von main().
@@ -38892,7 +38872,8 @@ pub type Codegen = class {
     // socketpair(AF_UNIX=1, SOCK_STREAM=1, 0, &sv)
     self.cg_e8(0xB8); self.cg_e8(0x35); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);
     self.cg_e8(0xBF); self.cg_e8(0x01); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);
-    self.cg_e8(0xBE); self.cg_e8(0x01); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);
+    // #3336: SOCK_SEQPACKET|SOCK_CLOEXEC (Nachrichtengrenzen, SCM_RIGHTS)
+    self.cg_e8(0xBE); self.cg_e8(0x05); self.cg_e8(0x00); self.cg_e8(0x08); self.cg_e8(0x00);
     self.cg_e8(0x31); self.cg_e8(0xD2);  // xor edx, edx
     self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xE2);  // mov r10, rsp (&sv)
     self.cg_e8(0x0F); self.cg_e8(0x05);
@@ -38929,12 +38910,20 @@ pub type Codegen = class {
     self.cg_e8(0x8B); self.cg_e8(0x3C); self.cg_e8(0x24);
     self.cg_e8(0xB8); self.cg_e8(0x03); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);
     self.cg_e8(0x0F); self.cg_e8(0x05);
-    // proxy_fd = sv[1] in Datensektion speichern
-    self.cg_e8(0x8B); self.cg_e8(0x44); self.cg_e8(0x24); self.cg_e8(0x04);  // mov eax, [rsp+4]
-    self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x0D);
-    var ppFd: int64 := self.codeLen; self.cg_e32(0);
-    self.cg_addPatch(ppFd, self.lcbsProxyFdDataOff, 0, CG_PATCH_STR);
-    self.cg_e8(0x89); self.cg_e8(0x01);  // mov [rcx], eax
+    // #3336: sv[1] auf die feste Nummer PX_CLIENT_FD (1019) legen (dup3, O_CLOEXEC);
+    // Bibliothekscode (std.process) erreicht den Proxy ohne Builtin darueber.
+    self.cg_e8(0x8B); self.cg_e8(0x7C); self.cg_e8(0x24); self.cg_e8(0x04);                   // mov edi,[rsp+4]
+    self.cg_e8(0xBE); self.cg_e32(PX_CLIENT_FD);                                               // mov esi,1019
+    self.cg_e8(0xBA); self.cg_e32(0x80000);                                                    // mov edx,O_CLOEXEC
+    self.cg_e8(0xB8); self.cg_e32(292);                                                        // mov eax,dup3
+    self.cg_e8(0x0F); self.cg_e8(0x05);
+    self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);                                      // test rax,rax
+    self.cg_e8(0x79); self.cg_e8(0x0C);                                                        // jns +12
+    self.cg_e8(0xBF); self.cg_e32(1); self.cg_e8(0xB8); self.cg_e32(231);
+    self.cg_e8(0x0F); self.cg_e8(0x05);                                                        // dup3 gescheitert: exit_group(1)
+    self.cg_e8(0x8B); self.cg_e8(0x7C); self.cg_e8(0x24); self.cg_e8(0x04);                   // mov edi,[rsp+4]
+    self.cg_e8(0xB8); self.cg_e32(3);
+    self.cg_e8(0x0F); self.cg_e8(0x05);                                                        // close(sv[1])
 
     // SKIP_ALL → add rsp, 16
     poke32(self.code + jSkip1, self.codeLen - jSkip1 - 4);
@@ -39413,7 +39402,11 @@ pub type Codegen = class {
       EPrintStrLn("  o landlock (nicht aktiv)"c);
     }
     if self.lcbsProxyEnabled != 0 {
-      EPrintStrLn("  + Userspace Proxy (Netzwerk)"c);
+      EPrintStr("  + Userspace Proxy ("c);
+      if (self.lcbsProxyMask & 31) != 0 { EPrintStr("socket/connect/bind"c); }
+      if ((self.lcbsProxyMask & 31) != 0) && ((self.lcbsProxyMask & 32) != 0) { EPrintStr(", "c); }
+      if (self.lcbsProxyMask & 32) != 0 { EPrintStr("Prozessstart fork+execve+wait4"c); }
+      EPrintStrLn(" laufen im Proxy, im Hauptprozess verboten)"c);
     } else {
       EPrintStrLn("  o Userspace Proxy (nicht aktiv)"c);
     }

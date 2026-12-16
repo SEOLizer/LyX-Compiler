@@ -347,17 +347,20 @@ fn main(): int64 { if (sys_socket(10, 2, 0) < 0) { return 6; } return 0; }"
 blocked "#2098: nur network.unix — kein AF_INET-Socket" "@capabilities([network.unix, system.exit])
 $IO
 fn main(): int64 { var t: int64 := sys_socket(2, 1, 0); return 0; }"
-blocked "#2098: nur network.tcp.bind — kein AF_UNIX-Socket" "@capabilities([network.tcp.bind, system.exit])
+# #3336: mit Netz-Recht fuehrt der Proxy socket() aus und lehnt eine nicht
+# deklarierte Familie/Art mit -EACCES (-13) ab, statt dass der Hauptfilter den
+# Prozess toetet. Gemessen wird die Ablehnung selbst, nicht nur "kein Socket".
+runs "#2098/#3336: nur network.tcp.bind — kein AF_UNIX-Socket (EACCES vom Proxy)" "@capabilities([network.tcp.bind, system.exit])
 $IO
-fn main(): int64 { var t: int64 := sys_socket(1, 1, 0); return 0; }"
-blocked "#2098: nur network.tcp.bind — kein UDP-Socket" "@capabilities([network.tcp.bind, system.exit])
+fn main(): int64 { if (sys_socket(1, 1, 0) == 0 - 13) { return 0; } return 3; }"
+runs "#2098/#3336: nur network.tcp.bind — kein UDP-Socket (EACCES vom Proxy)" "@capabilities([network.tcp.bind, system.exit])
 $IO
-fn main(): int64 { var t: int64 := sys_socket(2, 2, 0); return 0; }"
+fn main(): int64 { if (sys_socket(2, 2, 0) == 0 - 13) { return 0; } return 3; }"
 # Bis 1.2.13F liess TCP + UDP zusammen socket() ganz ohne Pruefung zu —
 # also auch AF_NETLINK (16), das keine der beiden Capabilities meint.
-blocked "#2098: TCP + UDP — kein AF_NETLINK-Socket" "@capabilities([network.tcp.connect, network.udp.connect, system.exit])
+runs "#2098/#3336: TCP + UDP — kein AF_NETLINK-Socket (EACCES vom Proxy)" "@capabilities([network.tcp.connect, network.udp.connect, system.exit])
 $IO
-fn main(): int64 { var t: int64 := sys_socket(16, 3, 0); return 0; }"
+fn main(): int64 { if (sys_socket(16, 3, 0) == 0 - 13) { return 0; } return 3; }"
 
 echo
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"

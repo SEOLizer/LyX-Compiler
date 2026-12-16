@@ -62,7 +62,7 @@ import re, sys
 src = open('src/security/seccomp_gen.lyx').read()
 konst = dict(re.findall(r'con\s+(SC_SYS_[A-Z0-9_]+)\s*:\s*int64\s*:=\s*(\d+)', src))
 erl = set()
-muster = [r'sc_allow_nr\(bpfBuf, n, (SC_SYS_[A-Z0-9_]+|\d+)\)',
+muster = [r'sc_allow_nr(?:_np)?\(bpfBuf, n, (SC_SYS_[A-Z0-9_]+|\d+)\)',   # _np (#3336): socket/connect/bind/execve fuehrt mit Proxy der Proxy aus, ohne Proxy stehen sie im Filter
           r'sc_allow_nr_arg1\(bpfBuf, n, (SC_SYS_[A-Z0-9_]+|\d+),',
           r'SC_JMP_JEQ_K, 0, \d+, (SC_SYS_[A-Z0-9_]+)\)']
 for p in muster:

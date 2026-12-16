@@ -225,7 +225,7 @@ fn fetchData(): void {
 |-------|-----------|-----------|
 | Syscall filter | seccomp-BPF | `SECCOMP_RET_KILL_PROCESS` |
 | Filesystem isolation | Landlock (Linux ≥ 5.13) | `EACCES` |
-| Network filtering | Userspace proxy | connection refused |
+| Network and process start | Userspace proxy (helper process started before seccomp; runs `socket`/`connect`/`bind` and `fork`+`execve`+`wait4` on request, hands sockets over via `SCM_RIGHTS`; the main process may not call them itself) | `-EACCES` from the proxy for undeclared families/types; `SIGSYS` for the direct call. Limits: x86-64 Linux only; checks family and socket type, not host or port; with `process.exec` the proxy itself runs without a filter (it would be inherited by the started programs) |
 | Stack integrity | Stack canaries (getrandom) | abort |
 
 **Migration tooling:**
