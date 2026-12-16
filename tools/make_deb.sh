@@ -160,7 +160,6 @@ for q in "${QUELLEN[@]}"; do
   while IFS= read -r f; do
     n=$((n + 1))
     lyu="$UNITS_DST/${f%.lyx}.lyu"
-    # #3162: generische Units gibt es nur als Quelle (tools/dist_units_ausnahmen_x86_64.txt)
     if [ ! -f "$lyu" ] && ! grep -q "^$f[[:space:]]*#" tools/dist_units_ausnahmen_x86_64.txt 2>/dev/null; then fehlend="$fehlend $f"; fi
   done < <(find "$q" -name '*.lyx' | sort)
   if [ -n "$fehlend" ]; then

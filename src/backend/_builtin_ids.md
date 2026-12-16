@@ -32,8 +32,8 @@ gegen genau diese Liste, ein nicht eingetragener Aufrufer gilt als Kollision.
 | 8 | Kopie | `StrCopy` | |
 | 9 | Gleitkomma nach stdout | `PrintFloat` | Linux-ARM64 bislang No-op |
 | 545 | Gleitkomma nach **stderr** | `EPrintFloat` | #2042; derselbe Rumpf wie 9, nur fd = 2 — arm64 und riscv teilen sich den Zweig |
-| 10 | Datenbarriere (DMB SY) | `mem_barrier` | |
-| 11 | Befehlsbarriere (ISB SY) | `inst_barrier` | |
+| 10 | Datenbarriere (DMB SY / FENCE iorw,iorw / MFENCE) | `mem_barrier` | x86, arm64 (Linux UND Windows seit #3341), riscv, lyxos seit #3191; arm_cm/xtensa abgewiesen |
+| 11 | Befehlsbarriere (ISB SY / FENCE.I / LFENCE) | `inst_barrier` | wie 10 |
 | 12 | Formatierte Ausgabe | `Printf` | war bis 1.0.11C fälschlich 10 |
 | 13 | `write(2, ptr, strlen(ptr))` | `EPrintStr`, `EPrintStrLn`, `EPrint`, `panic`, `Inspect` | #1388; Länge rechnet das Backend selbst |
 | 14 | Zeilenumbruch nach stderr | `EPrintStrLn`, `EPrintLn`, `panic`, `Inspect` | #1388 |
@@ -641,6 +641,10 @@ arbeiten auf 16-Byte-Bloecken im Speicher, weil Lyx keinen 128-Bit-Werttyp hat.
 | 595 | Schulmultiplikation, innere Schleife | `mp_mul_add(dst, a, n, w)` -> Uebertrag | wie 593 (`MUL`/`UMULH` + `ADDS`/`ADCS`); UMULH ist flagneutral, darum laesst es sich mit der Kette verschraenken | #2874 |
 | 596 | Linux-Syscall getdents64 (Nr. 61) | `getdents64` | arm64/riscv ueber linux_syscalls; LyxOS behaelt die allgemeine ID 222 | #2829; die 222 ist auf arm64/riscv `read` -- DirList las ein Verzeichnis als Datei (-21) und lieferte immer 0 Eintraege |
 | 597 | Linux-Syscall riscv_hwprobe (Nr. 258, seit Linux 6.4) | `riscv_hwprobe(pairs, n, cpusetsize, cpus, flags)` | NUR riscv ueber linux_syscalls; auf jedem anderen Ziel lauter IRO_PANIC in ir_lower (x86: eigener Zweig in codegen_x86 mit Meldung) | #2880; die Nummer 258 ist arch-spezifisch (asm/unistd_64.h des riscv-Sysroots), nicht Teil der generischen Tabelle |
+| 605 | Linux-Syscall fchmodat (Nr. 53) | `chmod(pfad, modus)` | arm64/riscv ueber linux_syscalls, dirfd = AT_FDCWD; LyxOS behaelt den No-op 0 mit Hinweis beim Uebersetzen | #3334; bis 1.3.5G lieferte ir_lower auf jedem IR-Ziel konstant 0 ohne Syscall |
+| 606 | Linux-Syscall fchownat (Nr. 54) | `chown(pfad, uid, gid)` | wie 605, flags 0 (folgt Symlinks wie auf x86) | #3334 |
+| 607 | Linux-Syscall execve (Nr. 221) | `sys_execve(pfad, argv, envp)` | arm64/riscv ueber linux_syscalls; LyxOS liefert -1 mit Hinweis | #3338 |
+| 608 | Linux-Syscall wait4 (Nr. 260) | `sys_wait4(pid, status, optionen)` | wie 607, rusage immer 0 (wie x86); `sys_fork` laeuft ueber LSC_CLONE (Nr. 220, SIGCHLD) | #3338 |
 | 598 | Zbc/Zbkc `CLMUL`: untere 64 Bit des traegerlosen Produkts | `clmul(a, b)` | NUR riscv (ein Befehl mit Zusage +zbc/+zbkc, ohne Zusage lauter Abbruch beim Lauf); jedes andere Ziel lauter IRO_PANIC (x86: Zweig in codegen_x86) | #2884; auf RISC-V ist der Schnitt das einzelne Wort -- beide Haelften sind gewoehnliche Register, anders als beim 128-Bit-Vektorregister von PCLMULQDQ |
 | 599 | Zbc/Zbkc `CLMULH`: obere 64 Bit | `clmulh(a, b)` | wie 598 | #2884 |
 | 600 | Zknh `SHA256SIG0` (kleines Sigma 0, ein 32-Bit-Wort) | `sha256_sig0(x)` | NUR riscv (ein Befehl mit Zusage +zknh, ohne Zusage lauter Abbruch beim Lauf); jedes andere Ziel lauter IRO_PANIC. Ergebnis auf 32 Bit nullerweitert (der Befehl erweitert vorzeichenrichtig) | #2886; EINZELNE Sigma-Funktion statt ganzer Kompression -- der Schnitt von #2391 (ID 568) traegt hier nicht |
@@ -713,3 +717,22 @@ steht da, damit die Einheit fuer **jedes** Ziel uebersetzt.
 `imm8`, ein Builtin-Argument ist ein Laufzeitwert. Was es leistet, leistet 563
 zusammen mit dem Rcon-XOR in Lyx, und zwar ebenso tabellenfrei. Das ist ein
 anderer Schnitt, keine Luecke.
+
+## Bereich 240, 246 ... 252 — Pause, Fences, Atomics (#3090, #3179, #3178, #3191)
+
+Semantik, SEQ_CST-Zusage und Fence-Abbildung je Ziel: `doc/atomics.md`. Die
+Zeilen in `tests/builtin-backend-allow.txt` sind der gemessene Abdeckungsstand.
+
+| ID | Bedeutung | Aufruf | Abdeckung |
+|---|---|---|---|
+| 240 | Spinschleifen-Hinweis | `cpu_pause` | x86 PAUSE, lyxos, arm64 YIELD, riscv PAUSE (Zihintpause, HINT); arm_cm/xtensa/wasm32 abgewiesen |
+| 246 | Store-Store-Fence | `fence_sfence` | x86 SFENCE, arm64 DMB ST, riscv FENCE w,w |
+| 247 | Load-Fence | `fence_lfence` | x86 LFENCE, arm64 DMB LD, riscv FENCE r,rw |
+| 248 | volle Fence | `fence_mfence` | x86 MFENCE, arm64 DMB SY, riscv FENCE iorw,iorw |
+| 249 | atomares Laden (SEQ_CST) | `atomic_load` | x86, lyxos, arm64 (LDAR), riscv (FENCE rw,rw; LD; FENCE r,rw) |
+| 250 | atomarer Tausch, liefert den ALTEN Wert | `atomic_store` | x86 XCHG, arm64 SWPAL / LDAXR+STLXR, riscv AMOSWAP.D.AQRL |
+| 251 | Vergleichen und Tauschen, liefert den ALTEN Wert | `atomic_cas` | x86 LOCK CMPXCHG, arm64 CASAL / LDAXR+STLXR, riscv LR.D/SC.D.AQRL |
+| 252 | atomares Addieren, liefert den ALTEN Wert | `atomic_fetch_add` | x86 LOCK XADD, arm64 LDADDAL / LDAXR+STLXR, riscv AMOADD.D.AQRL |
+
+arm64 nimmt die LSE-Ein-Befehl-Formen nur mit `--target-cpu=+lse`; ohne die
+Zusage entsteht die LDAXR/STLXR-Schleife (Grundbestand jedes AArch64).

@@ -266,14 +266,14 @@ fn main(): int64 {
 EOF
 pruefe "(9) zwei Vorlagen in verschiedenen Nicht-Root-Units" main.lyx "3|" "$TMP/u9"
 
-# ── (10) Nicht-Root-Anforderer: Box<PunktC> in unit uc -> laut (Folge-Issue) ─
-# Die Injektion laeuft nur in der Wurzel. Dieser Test wird rot, sobald die
-# Anforderung auch aus einer Nicht-Wurzel-Unit eingehaengt wird; dann die
-# Erwartung umstellen, nicht die Pruefung entfernen.
+# ── (10) Nicht-Root-Anforderer (#3276): Box<PunktC> in unit uc, PunktC aus uc ──
+# Die Instanz entsteht in uc (Parser der anfordernden Unit), nicht nur in der
+# Wurzel. Gemessen wird der Wert, der ueber die Instanz laeuft (41 + 1), und
+# eine zweite anfordernde Unit mit eigenem Typ.
 mkdir -p "$TMP/u10"
 cat > "$TMP/u10/ua.lyx" <<'EOF'
 unit ua;
-pub type Box<T> = class { v: T; fn Hole(): int64 { return 1; } };
+pub type Box<T> = class { v: T; fn Hole(): int64 { return 1; } fn Setze(x: T) { self.v := x; } fn Get(): T { return self.v; } };
 EOF
 cat > "$TMP/u10/uc.lyx" <<'EOF'
 unit uc;
@@ -281,17 +281,51 @@ import ua;
 type PunktC = class { x: int64; };
 pub fn Mache(): int64 {
   var b: Box<PunktC> := new Box<PunktC>();
-  return b.Hole();
+  var p: PunktC := new PunktC();
+  p.x := 41;
+  b.Setze(p);
+  return b.Hole() + b.Get().x;
+}
+EOF
+cat > "$TMP/u10/ud.lyx" <<'EOF'
+unit ud;
+import ua;
+type PunktD = class { y: int64; };
+pub fn MacheD(): int64 {
+  var b: Box<PunktD> := new Box<PunktD>();
+  var p: PunktD := new PunktD();
+  p.y := 100;
+  b.Setze(p);
+  return b.Get().y;
 }
 EOF
 cat > "$TMP/u10/main.lyx" <<'EOF'
 import uc;
+import ud;
 fn main(): int64 {
   PrintLn(StrFromInt(Mache()));
+  PrintLn(StrFromInt(MacheD()));
   return 0;
 }
 EOF
-abgewiesen "(10) Nicht-Root-Anforderer: laut (Folge-Issue)" main.lyx "unknown type in var decl" "$TMP/u10"
+pruefe "(10) Nicht-Root-Anforderer: Instanz in der anfordernden Unit" main.lyx "42|100|" "$TMP/u10"
+
+# ── (11) Gegenseite: unbekanntes Typargument in der Nicht-Wurzel-Unit bleibt laut
+mkdir -p "$TMP/u11"
+cp "$TMP/u10/ua.lyx" "$TMP/u11/ua.lyx"
+cat > "$TMP/u11/uc.lyx" <<'EOF'
+unit uc;
+import ua;
+pub fn Mache(): int64 {
+  var b: Box<Gibtsnicht> := new Box<Gibtsnicht>();
+  return 1;
+}
+EOF
+cat > "$TMP/u11/main.lyx" <<'EOF'
+import uc;
+fn main(): int64 { PrintLn(StrFromInt(Mache())); return 0; }
+EOF
+abgewiesen "(11) Nicht-Root: unbekanntes Typargument laut" main.lyx "unknown type\|unbekannter Typ" "$TMP/u11"
 
 echo
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"

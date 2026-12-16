@@ -170,7 +170,9 @@ fn main(): int64 {
 EOF
 laeuft "(7) Vergleich == auf eingeschraenktem T" vergleich.lyx "1|"
 
-# ── (8) Vorlage in anderer Unit: Einschraenkung nicht pruefbar -> laut ──────
+# ── (8) Vorlage in anderer Unit (#3275): die Einschraenkung gilt ueber die Unit-Grenze ─
+# Interface und Vorlage in ga, Typargument in der Wurzel. Beidseitig: das
+# erfuellende Argument wird angenommen, das nicht erfuellende laut abgewiesen.
 mkdir -p "$TMP/u8"
 cat > "$TMP/u8/ga.lyx" <<EOF
 unit ga;
@@ -186,7 +188,104 @@ fn main(): int64 {
   return 0;
 }
 EOF
-laut "(8) Vorlage in anderer Unit: nicht pruefbar, laut" main.lyx "Folge-Issue" "$TMP/u8"
+for t in linux arm64 riscv; do
+    rm -f "$TMP/p"; uebersetze "$t" main.lyx "$TMP/p" "$TMP/u8" || { nok "(8) erfuellend ueber Unit-Grenze [$t]: uebersetzt nicht ($(grep -m1 -i 'error\|Parse' "$TMP/p.log"))"; continue; }
+    aus="$(lauf $t "$TMP/p" 2>/dev/null | tr '\n' '|')"
+    if [ "$aus" = "1|" ]; then ok "(8) erfuellend ueber Unit-Grenze [$t]: [$aus]"; else nok "(8) erfuellend ueber Unit-Grenze [$t]: [$aus] statt [1|]"; fi
+  done
+mkdir -p "$TMP/u8b"
+cp "$TMP/u8/ga.lyx" "$TMP/u8b/ga.lyx"
+cat > "$TMP/u8b/main.lyx" <<'EOF'
+import ga;
+type Leer = class { x: int64; fn Anders(): int64 { return 1; } };
+fn main(): int64 {
+  var b: Box<Leer> := new Box<Leer>();
+  PrintLn(StrFromInt(b.Hole()));
+  return 0;
+}
+EOF
+laut "(8b) nicht erfuellend ueber Unit-Grenze: Methode fehlt" main.lyx "Methode fehlt" "$TMP/u8b"
+laut "(8b') Methodenname in der Meldung" main.lyx "Wert" "$TMP/u8b"
+mkdir -p "$TMP/u8c"
+cp "$TMP/u8/ga.lyx" "$TMP/u8c/ga.lyx"
+cat > "$TMP/u8c/main.lyx" <<'EOF'
+import ga;
+fn main(): int64 {
+  var b: Box<int64> := new Box<int64>();
+  PrintLn(StrFromInt(b.Hole()));
+  return 0;
+}
+EOF
+laut "(8c) eingebauter Typ ueber Unit-Grenze" main.lyx "eingebaut" "$TMP/u8c"
+# Interface aus einer DRITTEN Unit: in der Unit der Vorlage nicht deklariert -> laut
+mkdir -p "$TMP/u8d"
+cat > "$TMP/u8d/gi.lyx" <<EOF
+unit gi;
+pub $ZAHL
+EOF
+cat > "$TMP/u8d/ga.lyx" <<'EOF'
+unit ga;
+import gi;
+pub type Box<T: Zahl> = class { v: T; fn Hole(): int64 { return 1; } };
+EOF
+cp "$TMP/u8/main.lyx" "$TMP/u8d/main.lyx"
+laut "(8d) Interface aus dritter Unit: nicht pruefbar, laut" main.lyx "nicht in der Unit der Vorlage" "$TMP/u8d"
+# Rumpfregel ueber die Unit-Grenze
+mkdir -p "$TMP/u8e"
+cat > "$TMP/u8e/ga.lyx" <<EOF
+unit ga;
+pub $ZAHL
+pub type Box<T: Zahl> = class { v: T; fn Summe(a: T, b: T): T { return a + b; } };
+EOF
+cat > "$TMP/u8e/main.lyx" <<'EOF'
+import ga;
+type Punkt = class { x: int64; fn Wert(): int64 { return self.x; } };
+fn main(): int64 {
+  var b: Box<Punkt> := new Box<Punkt>();
+  return 0;
+}
+EOF
+laut "(8e) Rumpfregel ueber die Unit-Grenze" main.lyx "Rechenoperator auf einem Typparameter" "$TMP/u8e"
+
+# ── (11) #3277: Rumpfregel erfasst Feld- und Methodenaufruf-Operanden ────────
+for v in 'return self.v + self.v;' 'return self.Hol() + self.Hol();' 'return 1 + self.v;'; do
+  cat > "$TMP/feld.lyx" <<EOF
+$ZAHL
+type Punkt = class implements Zahl { x: int64; fn Wert(): int64 { return self.x; } };
+type Box<T: Zahl> = class { v: T; fn Hol(): T { return self.v; } fn S(): T { $v } };
+fn main(): int64 {
+  var b: Box<Punkt> := new Box<Punkt>();
+  return 0;
+}
+EOF
+  laut "(11) Operand Feld/Methode: $v" feld.lyx "Rechenoperator auf einem Typparameter"
+done
+# Gegenseiten: Feld ohne Einschraenkung rechnet; Feld mit anderem Typ (int64) in
+# eingeschraenkter Vorlage rechnet ebenfalls
+cat > "$TMP/feld_ok.lyx" <<'EOF'
+type Box<T> = class { v: T; n: int64; fn S(): T { return self.v + self.v; } };
+fn main(): int64 {
+  var b: Box<int64> := new Box<int64>();
+  b.v := 21;
+  PrintLn(StrFromInt(b.S()));
+  return 0;
+}
+EOF
+laeuft "(11b) Gegenseite: Feld ohne Einschraenkung rechnet" feld_ok.lyx "42|"
+cat > "$TMP/feld_ok2.lyx" <<EOF
+$ZAHL
+type Punkt = class implements Zahl { x: int64; fn Wert(): int64 { return self.x; } };
+type Box<T: Zahl> = class { v: T; n: int64; fn S(): int64 { return self.n + self.n + self.v.Wert(); } };
+fn main(): int64 {
+  var b: Box<Punkt> := new Box<Punkt>();
+  b.n := 20;
+  b.v := new Punkt();
+  b.v.x := 2;
+  PrintLn(StrFromInt(b.S()));
+  return 0;
+}
+EOF
+laeuft "(11c) Gegenseite: int64-Feld und Wert() rechnen in eingeschraenkter Vorlage" feld_ok2.lyx "42|"
 
 # ── (9) Generisches Interface: Instanz je Typargument, Methode vorhanden ─────
 cat > "$TMP/giface.lyx" <<'EOF'
@@ -213,6 +312,22 @@ fn main(): int64 {
 }
 EOF
 laut "(10) generisches Interface: Methode fehlt" giface_neg.lyx "Methode fehlt"
+
+# ── (12) #3278: `implements Iter<int64>` mit Typargument in der Klassenliste ─
+cat > "$TMP/impl_ta.lyx" <<'EOF'
+type Iter<T> = interface { fn Naechster(): T; };
+type Z = class implements Iter<int64> { n: int64; fn Naechster(): int64 { self.n += 1; return self.n; } };
+fn Lauf(it: Iter<int64>): int64 { return it.Naechster() + it.Naechster(); }
+fn main(): int64 {
+  var z: Z := new Z();
+  PrintLn(StrFromInt(Lauf(z)));
+  return 0;
+}
+EOF
+laeuft "(12) implements Iter<int64>: Aufruf ueber die Schnittstelle" impl_ta.lyx "3|"
+# Gegenseite: die Klasse nennt das Interface, hat die Methode aber nicht -> laut
+sed 's/fn Naechster(): int64 { self.n += 1; return self.n; }/fn Anders(): int64 { return 1; }/' "$TMP/impl_ta.lyx" > "$TMP/impl_ta_neg.lyx"
+laut "(12b) implements Iter<int64> ohne die Methode" impl_ta_neg.lyx "Naechster"
 
 echo
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"

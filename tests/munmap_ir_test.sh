@@ -158,8 +158,10 @@ echo "--- dispose gibt weiterhin NICHTS frei (wie auf x86) ---"
 # konnte. Am Verhalten aendert das nichts, und genau das wird hier gehalten:
 # das Objekt ist nach `dispose` noch lesbar, auf allen drei Zielen gleich.
 #
-# Wer `dispose` eines Tages wirklich freigeben laesst, macht diesen Fall rot —
-# zu Recht, denn dann muss x86 mitziehen (CGN_DISPOSE in codegen_x86.lyx).
+# Seit #3203 gibt x86 Objekte in eine Freiliste zurueck; ein freigegebenes
+# Objekt bleibt dort bis zum naechsten `new` gleicher Groesse lesbar (nur das
+# erste Wort, das Folgewort der Liste, ist ueberschrieben -- hier liegt `v` auf
+# Offset 8). Wer den IR-Weg freigeben laesst, haelt diesen Fall am besten mit.
 cat > "$TMP/disp.lyx" <<'EOF'
 unit main;
 type K = class { v: int64; };

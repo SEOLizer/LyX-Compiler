@@ -31,6 +31,8 @@ con PX_CAP_TCP_BIND:    int64 := 15;
 con PX_CAP_TCP_CONNECT: int64 := 16;
 con PX_CAP_UDP_BIND:    int64 := 17;
 con PX_CAP_UDP_CONNECT: int64 := 18;
+con PX_CAP_UNIX:        int64 := 19;
+con PX_CAP_PROC_EXEC:   int64 := 26;
 
 fn px_emit(buf: int64, idx: int64, op: int64, jt: int64, jf: int64, k: int64): void {
   var off: int64 := buf + idx * 8;
@@ -53,16 +55,30 @@ fn px_allow_nr(buf: int64, n: int64, nr: int64): int64 {
 // Prüft ob irgendeine Netzwerk-Capability einen Proxy erfordert.
 // (Alle tcp/udp connect/bind Caps → Proxy gestartet)
 pub fn proxy_is_needed(capBuf: int64, capCount: int64): bool {
+  return proxy_mask(capBuf, capCount) != 0;
+}
+
+// #3336/#3215: Rechte, die der Proxy fuer das Hauptprogramm ausfuehrt.
+// Bits: 1 tcp.connect, 2 tcp.bind, 4 udp.connect, 8 udp.bind, 16 network.unix,
+// 32 process.exec. network.unix allein ergibt KEINEN Proxy (wie bisher);
+// ist ein Proxy da, deckt er Unix-Sockets mit ab. network.raw bleibt
+// direkt im Hauptprozess (der Proxy erzeugt keine Raw-Sockets).
+pub fn proxy_mask(capBuf: int64, capCount: int64): int64 {
+  var m: int64 := 0;
+  var unixDa: int64 := 0;
   var i: int64 := 0;
   while i < capCount {
     var id: int64 := peek64(capBuf + i * 8);
-    if id == PX_CAP_TCP_BIND    || id == PX_CAP_TCP_CONNECT ||
-       id == PX_CAP_UDP_BIND    || id == PX_CAP_UDP_CONNECT {
-      return true;
-    }
+    if id == PX_CAP_TCP_CONNECT { m := m | 1; }
+    if id == PX_CAP_TCP_BIND    { m := m | 2; }
+    if id == PX_CAP_UDP_CONNECT { m := m | 4; }
+    if id == PX_CAP_UDP_BIND    { m := m | 8; }
+    if id == PX_CAP_UNIX        { unixDa := 1; }
+    if id == PX_CAP_PROC_EXEC   { m := m | 32; }
     i := i + 1;
   }
-  return false;
+  if m != 0 && unixDa != 0 { m := m | 16; }
+  return m;
 }
 
 // Generiert den BPF-Filter für den Proxy-Kindprozess.
@@ -107,3 +123,399 @@ pub fn proxy_build_filter(bpfBuf: int64): int64 {
   px_emit(bpfBuf, n, PX_RET_K, 0, 0, PX_KILL); n := n + 1;
   return n;
 }
+
+// ===========================================================================
+// #3336/#3215: Proxy-Protokoll, Server (Proxy-Prozess) und Client-Stub.
+// ===========================================================================
+// Der Proxy ist ein VOR der seccomp-Installation gestarteter Helferprozess.
+// Er fuehrt im Auftrag des Hauptprogramms socket/connect/bind und
+// fork+execve+wait4 aus; das Hauptprogramm bekommt socket/connect/bind/execve
+// per seccomp verboten (seccomp_set_proxy in seccomp_gen).
+//
+// Verbindung: socketpair(AF_UNIX, SOCK_SEQPACKET|SOCK_CLOEXEC); das Hauptprogramm
+// haelt sein Ende auf der festen Nummer PX_CLIENT_FD (dup3), damit auch
+// Bibliothekscode (std.process) es ohne Compiler-Builtin erreicht.
+//
+// Anfrage (sendmsg, hoechstens PX_REQ_MAX Byte):
+//   +0 op   +8 a1   +16 a2   +24 a3   +32 dlen   +40 data[dlen <= 512]
+// Antwort (16 Byte): +0 res (>= 0 Erfolg, sonst -errno)   +8 extra
+// Dateideskriptoren reisen per SCM_RIGHTS: Anfrage -> Proxy (connect/bind: der
+// Socket; spawn mit a2 = 1: stdin, stdout des Kindes), Antwort -> Hauptprogramm
+// (socket: der neue Socket). Ein per SCM_RIGHTS uebergebener Deskriptor teilt
+// die offene Dateibeschreibung: connect/bind des Proxys wirken auf den Socket
+// des Hauptprogramms.
+// Operationen:
+//   0 PING    res = 0x5052, extra = Rechtemaske
+//   1 SOCKET  a1 domain, a2 type, a3 protocol
+//   2 CONNECT fd per SCM_RIGHTS, data = sockaddr
+//   3 BIND    wie CONNECT
+//   4 SPAWN   a1 = argc, data = argc nullterminierte Strings (Pfad = argv[0]),
+//             a2 Bit 0: zwei fds (stdin, stdout) per SCM_RIGHTS; res = pid
+//   5 WAIT4   a1 pid, a2 options; res = wait4-Ergebnis, extra = Status
+
+pub con PX_CLIENT_FD: int64 := 1019;
+pub con PX_OP_PING:    int64 := 0;
+pub con PX_OP_SOCKET:  int64 := 1;
+pub con PX_OP_CONNECT: int64 := 2;
+pub con PX_OP_BIND:    int64 := 3;
+pub con PX_OP_SPAWN:   int64 := 4;
+pub con PX_OP_WAIT4:   int64 := 5;
+
+// Rahmenlayout (Server und Client teilen den Anfang)
+con PXF_MH:    int64 := 0x240;   // msghdr (56)
+con PXF_IOV:   int64 := 0x280;   // iovec  (16)
+con PXF_CMSG:  int64 := 0x2A0;   // cmsg-Puffer (32)
+con PXF_REPLY: int64 := 0x2C0;   // Antwort (16)
+con PXF_ARGV:  int64 := 0x300;   // argv-Feld (256)
+con PXF_STAT:  int64 := 0x400;   // wait4-Status
+con PXF_FPROG: int64 := 0x440;   // sock_fprog (16)
+con PXF_SIZE:  int64 := 0x500;
+
+// Register
+con PXR_RAX: int64 := 0;  con PXR_RCX: int64 := 1;  con PXR_RDX: int64 := 2;
+con PXR_RBX: int64 := 3;  con PXR_RSP: int64 := 4;  con PXR_RBP: int64 := 5;
+con PXR_RSI: int64 := 6;  con PXR_RDI: int64 := 7;  con PXR_R8:  int64 := 8;
+con PXR_R9:  int64 := 9;  con PXR_R10: int64 := 10; con PXR_R12: int64 := 12;
+con PXR_R13: int64 := 13; con PXR_R14: int64 := 14; con PXR_R15: int64 := 15;
+
+// Bedingungscodes
+con PXC_B:  int64 := 2;  con PXC_AE: int64 := 3;  con PXC_E:  int64 := 4;
+con PXC_NE: int64 := 5;  con PXC_BE: int64 := 6;  con PXC_A:  int64 := 7;
+con PXC_S:  int64 := 8;  con PXC_L:  int64 := 12; con PXC_LE: int64 := 14;
+con PXC_G:  int64 := 15;
+
+// ALU-Erweiterungen (/digit von 81 /r)
+con PXA_ADD: int64 := 0; con PXA_AND: int64 := 4; con PXA_SUB: int64 := 5; con PXA_CMP: int64 := 7;
+
+var px_b: int64 := 0;
+var px_p: int64 := 0;
+var px_lab: int64 := 0;    // Marke -> Position (-1 unbelegt)
+var px_nlab: int64 := 0;
+var px_fixP: int64 := 0;   // Sprungziel-Feld
+var px_fixL: int64 := 0;   // Marke dazu
+var px_nfix: int64 := 0;
+var px_leaPos: int64 := 0; // Position des rip-Feldes der BPF-Adresse
+
+fn pxB(v: int64): void { poke8(px_b + px_p, v & 0xFF); px_p := px_p + 1; }
+fn pxD(v: int64): void { pxB(v); pxB(v >> 8); pxB(v >> 16); pxB(v >> 24); }
+
+fn pxRex(w: int64, reg: int64, rm: int64): void {
+  pxB(0x40 | (w << 3) | ((reg >> 3) << 2) | (rm >> 3));
+}
+
+// [base+disp32], reg im reg-Feld
+fn pxMem(reg: int64, base: int64, disp: int64): void {
+  pxB(0x80 | ((reg & 7) << 3) | (base & 7));
+  if (base & 7) == 4 { pxB(0x24); }
+  pxD(disp);
+}
+
+fn pxMovRI(r: int64, imm: int64): void { pxRex(1, 0, r); pxB(0xC7); pxB(0xC0 | (r & 7)); pxD(imm); }
+fn pxMovRR(dst: int64, src: int64): void { pxRex(1, src, dst); pxB(0x89); pxB(0xC0 | ((src & 7) << 3) | (dst & 7)); }
+fn pxLd(r: int64, base: int64, disp: int64): void { pxRex(1, r, base); pxB(0x8B); pxMem(r, base, disp); }
+fn pxSt(base: int64, disp: int64, r: int64): void { pxRex(1, r, base); pxB(0x89); pxMem(r, base, disp); }
+fn pxLd32s(r: int64, base: int64, disp: int64): void { pxRex(1, r, base); pxB(0x63); pxMem(r, base, disp); }
+fn pxSt32(base: int64, disp: int64, r: int64): void { pxRex(0, r, base); pxB(0x89); pxMem(r, base, disp); }
+fn pxLdW(r: int64, base: int64, disp: int64): void { pxRex(1, r, base); pxB(0x0F); pxB(0xB7); pxMem(r, base, disp); }
+fn pxLdB(r: int64, base: int64, disp: int64): void { pxRex(1, r, base); pxB(0x0F); pxB(0xB6); pxMem(r, base, disp); }
+fn pxStB(base: int64, disp: int64, r: int64): void { pxRex(0, r, base); pxB(0x88); pxMem(r, base, disp); }
+fn pxLea(r: int64, base: int64, disp: int64): void { pxRex(1, r, base); pxB(0x8D); pxMem(r, base, disp); }
+fn pxAluI(ext: int64, r: int64, imm: int64): void { pxRex(1, 0, r); pxB(0x81); pxB(0xC0 | (ext << 3) | (r & 7)); pxD(imm); }
+fn pxTest(a: int64, b: int64): void { pxRex(1, b, a); pxB(0x85); pxB(0xC0 | ((b & 7) << 3) | (a & 7)); }
+fn pxSyscall(): void { pxB(0x0F); pxB(0x05); }
+fn pxPush(r: int64): void { if r >= 8 { pxB(0x41); } pxB(0x50 + (r & 7)); }
+fn pxPop(r: int64): void { if r >= 8 { pxB(0x41); } pxB(0x58 + (r & 7)); }
+
+fn pxNewLab(): int64 {
+  var l: int64 := px_nlab;
+  poke64(px_lab + l * 8, 0 - 1);
+  px_nlab := px_nlab + 1;
+  return l;
+}
+fn pxLabel(l: int64): void { poke64(px_lab + l * 8, px_p); }
+fn pxFix(l: int64): void {
+  poke64(px_fixP + px_nfix * 8, px_p);
+  poke64(px_fixL + px_nfix * 8, l);
+  px_nfix := px_nfix + 1;
+  pxD(0);
+}
+fn pxJcc(cc: int64, l: int64): void { pxB(0x0F); pxB(0x80 | cc); pxFix(l); }
+fn pxJmp(l: int64): void { pxB(0xE9); pxFix(l); }
+
+// Loest alle Spruenge auf; eine unbelegte Marke ist ein Entwurfsfehler im
+// Generator und bricht laut ab (kein stiller Sprung auf Offset 0).
+fn pxResolve(): void {
+  var i: int64 := 0;
+  while i < px_nfix {
+    var at: int64 := peek64(px_fixP + i * 8);
+    var tgt: int64 := peek64(peek64(px_fixL + i * 8) * 8 + px_lab);
+    if tgt < 0 {
+      EPrintStrLn("interner Fehler: Proxy-Generator: unbelegte Sprungmarke"c);
+      exit(1);
+    }
+    var d: int64 := tgt - (at + 4);
+    poke8(px_b + at, d & 0xFF);
+    poke8(px_b + at + 1, (d >> 8) & 0xFF);
+    poke8(px_b + at + 2, (d >> 16) & 0xFF);
+    poke8(px_b + at + 3, (d >> 24) & 0xFF);
+    i := i + 1;
+  }
+}
+
+fn pxInit(buf: int64): void {
+  px_b := buf; px_p := 0;
+  px_lab := alloc(128 * 8); px_fixP := alloc(256 * 8); px_fixL := alloc(256 * 8);
+  px_nlab := 0; px_nfix := 0;
+}
+fn pxDone(): int64 {
+  pxResolve();
+  free(px_lab, 128 * 8); free(px_fixP, 256 * 8); free(px_fixL, 256 * 8);
+  return px_p;
+}
+
+// ---- Server ---------------------------------------------------------------
+// Eintritt: rdi = Socket zum Hauptprogramm. Kehrt nie zurueck (exit_group).
+// filtered != 0: installiert zuerst den Netz-BPF (bpfCnt Befehle); die Adresse
+// steht als rip-relatives Feld an px_leaPos und wird vom Codegen gepatcht.
+// Mit process.exec-Recht (mask & 32) laeuft der Proxy OHNE Filter: ein Filter
+// wird an das exec-te Kind vererbt und toetet es (#3215).
+// Register: r12 Rahmen, r13 Socket, r14/r9 empfangene fds, r15 res, rbx extra,
+// rbp zu sendender fd.
+pub fn px_build_server(buf: int64, mask: int64, filtered: int64, bpfCnt: int64): int64 {
+  pxInit(buf);
+  var lLoop: int64 := pxNewLab(); var lExit: int64 := pxNewLab(); var lRep: int64 := pxNewLab();
+  var lDeny: int64 := pxNewLab(); var lInval: int64 := pxNewLab(); var lBadf: int64 := pxNewLab();
+  px_leaPos := 0 - 1;
+  pxMovRR(PXR_R13, PXR_RDI);
+  // Stirbt das Hauptprogramm, stirbt der Proxy: prctl(PR_SET_PDEATHSIG, SIGKILL)
+  pxMovRI(PXR_RDI, 1); pxMovRI(PXR_RSI, 9); pxMovRI(PXR_RAX, 157); pxSyscall();
+  pxAluI(PXA_SUB, PXR_RSP, PXF_SIZE); pxMovRR(PXR_R12, PXR_RSP);
+  if filtered != 0 {
+    pxMovRI(PXR_RAX, bpfCnt & 0xFFFF); pxSt(PXR_R12, PXF_FPROG, PXR_RAX);
+    pxRex(1, 0, 0); pxB(0x8D); pxB(0x05); px_leaPos := px_p; pxD(0);   // lea rax,[rip+bpf]
+    pxSt(PXR_R12, PXF_FPROG + 8, PXR_RAX);
+    pxMovRI(PXR_RDI, 38); pxMovRI(PXR_RSI, 1); pxMovRI(PXR_RDX, 0); pxMovRI(PXR_R10, 0); pxMovRI(PXR_R8, 0);
+    pxMovRI(PXR_RAX, 157); pxSyscall();
+    pxMovRI(PXR_RDI, 22); pxMovRI(PXR_RSI, 2); pxLea(PXR_RDX, PXR_R12, PXF_FPROG);
+    pxMovRI(PXR_R10, 0); pxMovRI(PXR_R8, 0); pxMovRI(PXR_RAX, 157); pxSyscall();
+    pxTest(PXR_RAX, PXR_RAX); pxJcc(PXC_NE, lExit);   // Filter nicht installiert: lieber enden
+  }
+  pxLabel(lLoop);
+  // recvmsg(sock, &mh, MSG_CMSG_CLOEXEC) in req (552) + cmsg (32)
+  pxMovRI(PXR_RAX, 0); pxSt(PXR_R12, PXF_MH, PXR_RAX); pxSt(PXR_R12, PXF_MH + 8, PXR_RAX); pxSt(PXR_R12, PXF_MH + 48, PXR_RAX);
+  pxLea(PXR_RAX, PXR_R12, PXF_IOV); pxSt(PXR_R12, PXF_MH + 16, PXR_RAX);
+  pxMovRI(PXR_RAX, 1); pxSt(PXR_R12, PXF_MH + 24, PXR_RAX);
+  pxLea(PXR_RAX, PXR_R12, PXF_CMSG); pxSt(PXR_R12, PXF_MH + 32, PXR_RAX);
+  pxMovRI(PXR_RAX, 32); pxSt(PXR_R12, PXF_MH + 40, PXR_RAX);
+  pxSt(PXR_R12, PXF_IOV, PXR_R12);
+  pxMovRI(PXR_RAX, 552); pxSt(PXR_R12, PXF_IOV + 8, PXR_RAX);
+  pxMovRR(PXR_RDI, PXR_R13); pxLea(PXR_RSI, PXR_R12, PXF_MH); pxMovRI(PXR_RDX, 0x40000000);
+  pxMovRI(PXR_RAX, 47); pxSyscall();
+  pxTest(PXR_RAX, PXR_RAX); pxJcc(PXC_LE, lExit);
+  // empfangene fds (SCM_RIGHTS: cmsg_len 20 bzw. 24)
+  pxMovRI(PXR_R14, 0 - 1); pxMovRI(PXR_R9, 0 - 1); pxMovRI(PXR_RBP, 0 - 1); pxMovRI(PXR_RBX, 0);
+  pxLd(PXR_RAX, PXR_R12, PXF_MH + 40);
+  var lNoFd: int64 := pxNewLab(); var lOneFd: int64 := pxNewLab();
+  pxAluI(PXA_CMP, PXR_RAX, 20); pxJcc(PXC_B, lNoFd);
+  pxLd32s(PXR_R14, PXR_R12, PXF_CMSG + 16);
+  pxAluI(PXA_CMP, PXR_RAX, 24); pxJcc(PXC_B, lOneFd);
+  pxLd32s(PXR_R9, PXR_R12, PXF_CMSG + 20);
+  pxLabel(lOneFd); pxLabel(lNoFd);
+  pxMovRI(PXR_R15, 0 - 38);   // unbekannte Operation: -ENOSYS (laut, kein stiller Default)
+  pxLd(PXR_RAX, PXR_R12, 0);
+  var lSock: int64 := pxNewLab(); var lConn: int64 := pxNewLab(); var lBind: int64 := pxNewLab();
+  var lSpawn: int64 := pxNewLab(); var lWait: int64 := pxNewLab(); var lPing: int64 := pxNewLab();
+  pxAluI(PXA_CMP, PXR_RAX, 0); pxJcc(PXC_E, lPing);
+  pxAluI(PXA_CMP, PXR_RAX, 1); pxJcc(PXC_E, lSock);
+  pxAluI(PXA_CMP, PXR_RAX, 2); pxJcc(PXC_E, lConn);
+  pxAluI(PXA_CMP, PXR_RAX, 3); pxJcc(PXC_E, lBind);
+  pxAluI(PXA_CMP, PXR_RAX, 4); pxJcc(PXC_E, lSpawn);
+  pxAluI(PXA_CMP, PXR_RAX, 5); pxJcc(PXC_E, lWait);
+  pxJmp(lRep);
+
+  pxLabel(lPing);
+  pxMovRI(PXR_R15, 0x5052); pxMovRI(PXR_RBX, mask); pxJmp(lRep);
+
+  // SOCKET: Familie/Typ gegen die Rechte pruefen
+  pxLabel(lSock);
+  var lInet: int64 := pxNewLab(); var lI2: int64 := pxNewLab(); var lDg: int64 := pxNewLab(); var lGo: int64 := pxNewLab();
+  pxLd(PXR_RDI, PXR_R12, 8); pxLd(PXR_RSI, PXR_R12, 16); pxLd(PXR_RDX, PXR_R12, 24);
+  pxMovRR(PXR_RAX, PXR_RSI); pxAluI(PXA_AND, PXR_RAX, 15);
+  pxAluI(PXA_CMP, PXR_RDI, 1); pxJcc(PXC_NE, lInet);
+  pxMovRI(PXR_RCX, mask); pxAluI(PXA_AND, PXR_RCX, 16); pxJcc(PXC_E, lDeny); pxJmp(lGo);
+  pxLabel(lInet);
+  pxAluI(PXA_CMP, PXR_RDI, 2); pxJcc(PXC_E, lI2);
+  pxAluI(PXA_CMP, PXR_RDI, 10); pxJcc(PXC_NE, lDeny);
+  pxLabel(lI2);
+  pxAluI(PXA_CMP, PXR_RAX, 1); pxJcc(PXC_NE, lDg);
+  pxMovRI(PXR_RCX, mask); pxAluI(PXA_AND, PXR_RCX, 3); pxJcc(PXC_E, lDeny); pxJmp(lGo);
+  pxLabel(lDg);
+  pxAluI(PXA_CMP, PXR_RAX, 2); pxJcc(PXC_NE, lDeny);
+  pxMovRI(PXR_RCX, mask); pxAluI(PXA_AND, PXR_RCX, 12); pxJcc(PXC_E, lDeny);
+  pxLabel(lGo);
+  pxMovRI(PXR_RAX, 41); pxSyscall(); pxMovRR(PXR_R15, PXR_RAX);
+  pxTest(PXR_RAX, PXR_RAX); pxJcc(PXC_S, lRep);
+  pxMovRR(PXR_RBP, PXR_RAX); pxJmp(lRep);
+
+  // CONNECT / BIND
+  var pass: int64 := 0;
+  while pass < 2 {
+    var sysnr: int64 := 42; var inetMask: int64 := 5;
+    if pass == 0 { pxLabel(lConn); } else { pxLabel(lBind); sysnr := 49; inetMask := 10; }
+    var lU: int64 := pxNewLab(); var lIn: int64 := pxNewLab(); var lRun: int64 := pxNewLab();
+    pxAluI(PXA_CMP, PXR_R14, 0); pxJcc(PXC_L, lBadf);
+    pxLd(PXR_RDX, PXR_R12, 32);
+    pxAluI(PXA_CMP, PXR_RDX, 2); pxJcc(PXC_L, lInval);
+    pxAluI(PXA_CMP, PXR_RDX, 128); pxJcc(PXC_G, lInval);
+    pxLdW(PXR_RAX, PXR_R12, 40);
+    pxAluI(PXA_CMP, PXR_RAX, 1); pxJcc(PXC_NE, lU);
+    pxMovRI(PXR_RCX, mask); pxAluI(PXA_AND, PXR_RCX, 16); pxJcc(PXC_E, lDeny); pxJmp(lRun);
+    pxLabel(lU);
+    pxAluI(PXA_CMP, PXR_RAX, 2); pxJcc(PXC_E, lIn);
+    pxAluI(PXA_CMP, PXR_RAX, 10); pxJcc(PXC_NE, lDeny);
+    pxLabel(lIn);
+    pxMovRI(PXR_RCX, mask); pxAluI(PXA_AND, PXR_RCX, inetMask); pxJcc(PXC_E, lDeny);
+    pxLabel(lRun);
+    pxMovRR(PXR_RDI, PXR_R14); pxLea(PXR_RSI, PXR_R12, 40);
+    pxMovRI(PXR_RAX, sysnr); pxSyscall(); pxMovRR(PXR_R15, PXR_RAX); pxJmp(lRep);
+    pass := pass + 1;
+  }
+
+  // SPAWN
+  pxLabel(lSpawn);
+  if (mask & 32) == 0 { pxJmp(lDeny); }
+  else {
+    var lArg: int64 := pxNewLab(); var lScan: int64 := pxNewLab(); var lPar: int64 := pxNewLab();
+    var lNoDup: int64 := pxNewLab(); var lNoC2: int64 := pxNewLab(); var lNoC1: int64 := pxNewLab();
+    pxLd(PXR_RCX, PXR_R12, 8);
+    pxAluI(PXA_CMP, PXR_RCX, 1); pxJcc(PXC_L, lInval);
+    pxAluI(PXA_CMP, PXR_RCX, 30); pxJcc(PXC_G, lInval);
+    pxLd(PXR_RDX, PXR_R12, 32);
+    pxAluI(PXA_CMP, PXR_RDX, 0); pxJcc(PXC_L, lInval);
+    pxAluI(PXA_CMP, PXR_RDX, 511); pxJcc(PXC_G, lInval);
+    pxLea(PXR_R8, PXR_R12, 40); pxRex(1, PXR_RDX, PXR_R8); pxB(0x01); pxB(0xC0 | ((PXR_RDX & 7) << 3) | (PXR_R8 & 7)); // add r8,rdx
+    pxMovRI(PXR_RAX, 0); pxStB(PXR_R8, 0, PXR_RAX);      // Terminator hinter den Daten
+    pxAluI(PXA_ADD, PXR_R8, 1);                          // r8 = Ende (exklusiv)
+    pxLea(PXR_RSI, PXR_R12, 40); pxLea(PXR_RDI, PXR_R12, PXF_ARGV);
+    pxLabel(lArg);
+    pxRex(1, PXR_R8, PXR_RSI); pxB(0x39); pxB(0xC0 | ((PXR_R8 & 7) << 3) | (PXR_RSI & 7));  // cmp rsi,r8
+    pxJcc(PXC_AE, lInval);
+    pxSt(PXR_RDI, 0, PXR_RSI); pxAluI(PXA_ADD, PXR_RDI, 8);
+    pxLabel(lScan);
+    pxLdB(PXR_RAX, PXR_RSI, 0); pxAluI(PXA_ADD, PXR_RSI, 1); pxTest(PXR_RAX, PXR_RAX); pxJcc(PXC_NE, lScan);
+    pxAluI(PXA_SUB, PXR_RCX, 1); pxJcc(PXC_NE, lArg);
+    pxMovRI(PXR_RAX, 0); pxSt(PXR_RDI, 0, PXR_RAX);
+    pxMovRI(PXR_RAX, 57); pxSyscall(); pxMovRR(PXR_R15, PXR_RAX);
+    pxTest(PXR_RAX, PXR_RAX); pxJcc(PXC_S, lRep); pxJcc(PXC_NE, lRep);
+    // Kind: stdin/stdout umlegen, Reste schliessen, ausfuehren
+    pxLd(PXR_RAX, PXR_R12, 16); pxAluI(PXA_AND, PXR_RAX, 1); pxJcc(PXC_E, lNoDup);
+    pxMovRR(PXR_RDI, PXR_R14); pxMovRI(PXR_RSI, 0); pxMovRI(PXR_RAX, 33); pxSyscall();
+    pxMovRR(PXR_RDI, PXR_R9); pxMovRI(PXR_RSI, 1); pxMovRI(PXR_RAX, 33); pxSyscall();
+    pxMovRR(PXR_RDI, PXR_R14); pxMovRI(PXR_RAX, 3); pxSyscall();
+    pxMovRR(PXR_RDI, PXR_R9); pxMovRI(PXR_RAX, 3); pxSyscall();
+    pxLabel(lNoDup);
+    pxLd(PXR_RDI, PXR_R12, PXF_ARGV); pxLea(PXR_RSI, PXR_R12, PXF_ARGV); pxMovRI(PXR_RDX, 0);
+    pxMovRI(PXR_RAX, 59); pxSyscall();
+    pxMovRI(PXR_RDI, 127); pxMovRI(PXR_RAX, 231); pxSyscall();
+  }
+
+  // WAIT4
+  pxLabel(lWait);
+  if (mask & 32) == 0 { pxJmp(lDeny); }
+  else {
+    pxMovRI(PXR_RAX, 0); pxSt(PXR_R12, PXF_STAT, PXR_RAX);
+    pxLd(PXR_RDI, PXR_R12, 8); pxLea(PXR_RSI, PXR_R12, PXF_STAT); pxLd(PXR_RDX, PXR_R12, 16);
+    pxMovRI(PXR_R10, 0); pxMovRI(PXR_RAX, 61); pxSyscall(); pxMovRR(PXR_R15, PXR_RAX);
+    pxLd32s(PXR_RBX, PXR_R12, PXF_STAT); pxJmp(lRep);
+  }
+
+  pxLabel(lDeny);  pxMovRI(PXR_R15, 0 - 13); pxJmp(lRep);
+  pxLabel(lInval); pxMovRI(PXR_R15, 0 - 22); pxJmp(lRep);
+  pxLabel(lBadf);  pxMovRI(PXR_R15, 0 - 9);  pxJmp(lRep);
+
+  // REPLY: {res, extra} (+ fd) senden, eigene fd-Kopien schliessen
+  pxLabel(lRep);
+  var lNoSend: int64 := pxNewLab(); var lSent: int64 := pxNewLab(); var lC1: int64 := pxNewLab(); var lC2: int64 := pxNewLab();
+  pxSt(PXR_R12, PXF_REPLY, PXR_R15); pxSt(PXR_R12, PXF_REPLY + 8, PXR_RBX);
+  pxLea(PXR_RAX, PXR_R12, PXF_REPLY); pxSt(PXR_R12, PXF_IOV, PXR_RAX);
+  pxMovRI(PXR_RAX, 16); pxSt(PXR_R12, PXF_IOV + 8, PXR_RAX);
+  pxMovRI(PXR_RAX, 0); pxSt(PXR_R12, PXF_MH + 32, PXR_RAX); pxSt(PXR_R12, PXF_MH + 40, PXR_RAX);
+  pxAluI(PXA_CMP, PXR_RBP, 0); pxJcc(PXC_L, lNoSend);
+  pxLea(PXR_RAX, PXR_R12, PXF_CMSG); pxSt(PXR_R12, PXF_MH + 32, PXR_RAX);
+  pxMovRI(PXR_RAX, 24); pxSt(PXR_R12, PXF_MH + 40, PXR_RAX);
+  pxMovRI(PXR_RAX, 20); pxSt(PXR_R12, PXF_CMSG, PXR_RAX);
+  pxMovRI(PXR_RAX, 1); pxSt32(PXR_R12, PXF_CMSG + 8, PXR_RAX); pxSt32(PXR_R12, PXF_CMSG + 12, PXR_RAX);
+  pxSt32(PXR_R12, PXF_CMSG + 16, PXR_RBP);
+  pxLabel(lNoSend);
+  pxMovRR(PXR_RDI, PXR_R13); pxLea(PXR_RSI, PXR_R12, PXF_MH); pxMovRI(PXR_RDX, 0x4000);
+  pxMovRI(PXR_RAX, 46); pxSyscall();
+  pxAluI(PXA_CMP, PXR_RBP, 0); pxJcc(PXC_L, lC1);
+  pxMovRR(PXR_RDI, PXR_RBP); pxMovRI(PXR_RAX, 3); pxSyscall();
+  pxLabel(lC1);
+  pxAluI(PXA_CMP, PXR_R14, 0); pxJcc(PXC_L, lC2);
+  pxMovRR(PXR_RDI, PXR_R14); pxMovRI(PXR_RAX, 3); pxSyscall();
+  pxLabel(lC2);
+  pxAluI(PXA_CMP, PXR_R9, 0); pxJcc(PXC_L, lLoop);
+  pxMovRR(PXR_RDI, PXR_R9); pxMovRI(PXR_RAX, 3); pxSyscall();
+  pxJmp(lLoop);
+
+  pxLabel(lExit);
+  pxMovRI(PXR_RDI, 0); pxMovRI(PXR_RAX, 231); pxSyscall();
+  return pxDone();
+}
+
+// ---- Client-Stub (Aufruf per `call`) -----------------------------------------
+// rdi=op rsi=a1 rdx=a2 rcx=a3 r8=Daten r9=Datenlaenge. Rueckgabe rax: res bzw.
+// -errno; bei Antworten mit fd (socket) der empfangene fd. Verandert nur
+// rax, rcx, rdx, rsi, rdi, r8-r11 (wie ein Systemaufruf-Aufrufer ohnehin annimmt).
+pub fn px_build_client(buf: int64): int64 {
+  pxInit(buf);
+  var lDone: int64 := pxNewLab(); var lErr: int64 := pxNewLab(); var lSend: int64 := pxNewLab();
+  var lHasFd: int64 := pxNewLab(); var lPipe: int64 := pxNewLab();
+  pxPush(PXR_R12); pxPush(PXR_R13);
+  pxAluI(PXA_SUB, PXR_RSP, 0x300); pxMovRR(PXR_R12, PXR_RSP);
+  pxSt(PXR_R12, 0, PXR_RDI); pxSt(PXR_R12, 8, PXR_RSI); pxSt(PXR_R12, 16, PXR_RDX);
+  pxSt(PXR_R12, 24, PXR_RCX); pxSt(PXR_R12, 32, PXR_R9);
+  pxMovRR(PXR_R13, PXR_RDI);
+  pxAluI(PXA_CMP, PXR_R9, 512); pxJcc(PXC_A, lErr);
+  pxMovRR(PXR_RSI, PXR_R8); pxLea(PXR_RDI, PXR_R12, 40); pxMovRR(PXR_RCX, PXR_R9);
+  pxB(0xF3); pxB(0xA4);                                   // rep movsb
+  pxLd(PXR_RAX, PXR_R12, 32); pxAluI(PXA_ADD, PXR_RAX, 40); pxSt(PXR_R12, PXF_IOV + 8, PXR_RAX);
+  pxSt(PXR_R12, PXF_IOV, PXR_R12);
+  pxMovRI(PXR_RAX, 0); pxSt(PXR_R12, PXF_MH, PXR_RAX); pxSt(PXR_R12, PXF_MH + 8, PXR_RAX);
+  pxSt(PXR_R12, PXF_MH + 32, PXR_RAX); pxSt(PXR_R12, PXF_MH + 40, PXR_RAX); pxSt(PXR_R12, PXF_MH + 48, PXR_RAX);
+  pxLea(PXR_RAX, PXR_R12, PXF_IOV); pxSt(PXR_R12, PXF_MH + 16, PXR_RAX);
+  pxMovRI(PXR_RAX, 1); pxSt(PXR_R12, PXF_MH + 24, PXR_RAX);
+  pxAluI(PXA_CMP, PXR_R13, 2); pxJcc(PXC_E, lHasFd);
+  pxAluI(PXA_CMP, PXR_R13, 3); pxJcc(PXC_NE, lSend);
+  pxLabel(lHasFd);
+  pxLea(PXR_RAX, PXR_R12, PXF_CMSG); pxSt(PXR_R12, PXF_MH + 32, PXR_RAX);
+  pxMovRI(PXR_RAX, 24); pxSt(PXR_R12, PXF_MH + 40, PXR_RAX);
+  pxMovRI(PXR_RAX, 20); pxSt(PXR_R12, PXF_CMSG, PXR_RAX);
+  pxMovRI(PXR_RAX, 1); pxSt32(PXR_R12, PXF_CMSG + 8, PXR_RAX); pxSt32(PXR_R12, PXF_CMSG + 12, PXR_RAX);
+  pxLd(PXR_RAX, PXR_R12, 8); pxSt32(PXR_R12, PXF_CMSG + 16, PXR_RAX);
+  pxMovRI(PXR_RAX, 0); pxSt32(PXR_R12, PXF_CMSG + 20, PXR_RAX);
+  pxLabel(lSend);
+  pxMovRI(PXR_RDI, PX_CLIENT_FD); pxLea(PXR_RSI, PXR_R12, PXF_MH); pxMovRI(PXR_RDX, 0x4000);
+  pxMovRI(PXR_RAX, 46); pxSyscall();
+  pxTest(PXR_RAX, PXR_RAX); pxJcc(PXC_S, lDone);
+  pxLea(PXR_RAX, PXR_R12, PXF_REPLY); pxSt(PXR_R12, PXF_IOV, PXR_RAX);
+  pxMovRI(PXR_RAX, 16); pxSt(PXR_R12, PXF_IOV + 8, PXR_RAX);
+  pxLea(PXR_RAX, PXR_R12, PXF_CMSG); pxSt(PXR_R12, PXF_MH + 32, PXR_RAX);
+  pxMovRI(PXR_RAX, 32); pxSt(PXR_R12, PXF_MH + 40, PXR_RAX);
+  pxMovRI(PXR_RAX, 0); pxSt(PXR_R12, PXF_MH + 48, PXR_RAX);
+  pxMovRI(PXR_RDI, PX_CLIENT_FD); pxLea(PXR_RSI, PXR_R12, PXF_MH); pxMovRI(PXR_RDX, 0);
+  pxMovRI(PXR_RAX, 47); pxSyscall();
+  pxTest(PXR_RAX, PXR_RAX); pxJcc(PXC_LE, lPipe);
+  pxLd(PXR_RAX, PXR_R12, PXF_REPLY);
+  pxLd(PXR_RCX, PXR_R12, PXF_MH + 40); pxAluI(PXA_CMP, PXR_RCX, 20); pxJcc(PXC_B, lDone);
+  pxTest(PXR_RAX, PXR_RAX); pxJcc(PXC_S, lDone);
+  pxLd32s(PXR_RAX, PXR_R12, PXF_CMSG + 16); pxJmp(lDone);
+  pxLabel(lPipe); pxMovRI(PXR_RAX, 0 - 32); pxJmp(lDone);
+  pxLabel(lErr);  pxMovRI(PXR_RAX, 0 - 22);
+  pxLabel(lDone);
+  pxAluI(PXA_ADD, PXR_RSP, 0x300); pxPop(PXR_R13); pxPop(PXR_R12); pxB(0xC3);
+  return pxDone();
+}
+
+pub fn px_lea_pos(): int64 { return px_leaPos; }

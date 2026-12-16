@@ -673,6 +673,16 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   // importiert ist. gtRootAktiv = 0: kein Wurzel-Parser (Aufrufe ohne Treiber).
   gtRoot:       Parser;
   gtRootAktiv:  int64;
+  // #3276: Parser der Unit, deren Importe gerade laufen (gtCurAktiv = 1), sonst
+  // gilt gtRoot. Eine Nicht-Wurzel-Unit, die `Box<IhrTyp>` nennt, legt die
+  // Instanz in ihrer EIGENEN Tabelle an -- dieselbe Rechnung wie fuer die Wurzel.
+  // #3282: bisher vergebene Typkennungen der Struct-Typen im Typfilter
+  // (Kennung, Zeiger auf den Namen, Laenge je 24 B) -- Kollisionen laut melden.
+  exnKenBuf:    int64;
+  exnKenN:      int64;
+  exnKenCap:    int64;
+  gtCur:        Parser;
+  gtCurAktiv:   int64;
   importCapCache:  int64;   // ptr: (nameHash:8, capSetPtr:8) Paare
   importCapCount:  int64;
   importCapCap:    int64;
@@ -821,8 +831,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   // Namens, mit gesetztem Bit 30, damit sie nie einen TY_-Wert trifft. Hash statt
   // Zaehler, weil Units getrennt uebersetzt werden und Werfer und Faenger sich
   // nur ueber den Namen kennen.
-  // shortcut: 30-Bit-Hash, zwei Strukturnamen mit gleichem Hash faengen sich
-  // gegenseitig -- bei Bedarf Namen im Wurf mitfuehren.
+  // Zwei Strukturnamen mit gleichem Hash melden sich laut (_exnKennungMerke, #3282).
   fn _exnTypKennung(name: pchar, nameLen: int64): int64 {
     var h: int64 := 5381;
     var i: int64 := 0;
@@ -831,6 +840,47 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       i := i + 1;
     }
     return 0x40000000 | h;
+  }
+
+  // #3282: Struct-Typ im Typfilter merken und Kollisionen der 30-Bit-Kennung
+  // melden. Zwei verschiedene Namen mit gleicher Kennung faengen sonst einander
+  // (der Wurf eines Typs landet in der Klausel des anderen). Der Name ist die
+  // einzige Verbindung zwischen Werfer und Faenger (Units werden getrennt
+  // uebersetzt) -- die Kennung bleibt ein Hash, aber innerhalb EINES Laufs ist
+  // jede Kollision hier laut. Gleicher Name = gleicher Typ, kein Fehler.
+  // shortcut: getrennt uebersetzte Units pruefen sich nicht gegenseitig; wer
+  // laut melden will, uebersetzt Werfer und Faenger in einem Lauf.
+  fn _exnKennungMerke(name: pchar, nameLen: int64, ni: int64) {
+    var k: int64 := self._exnTypKennung(name, nameLen);
+    var i: int64 := 0;
+    while (i < self.exnKenN) {
+      var e: int64 := self.exnKenBuf + i * 24;
+      if (peek64(e) == k) {
+        var en: pchar := peek64(e + 8) as pchar;
+        var el: int64 := peek64(e + 16);
+        var gleich: int64 := 0;
+        if (el == nameLen) {
+          gleich := 1;
+          var j: int64 := 0;
+          while (j < el) { if (peek8((en as int64) + j) != peek8((name as int64) + j)) { gleich := 0; } j := j + 1; }
+        }
+        if (gleich == 0) {
+          self._errorNodeName("#3282: zwei Struct-Typen im Typfilter haben dieselbe Typkennung (30-Bit-Hash des Namens), der Wurf des einen wuerde die Klausel des anderen treffen -- einen der beiden umbenennen:", ni, name, nameLen);
+        }
+        return;
+      }
+      i := i + 1;
+    }
+    if (self.exnKenN >= self.exnKenCap) {
+      var nc: int64 := self.exnKenCap * 2;
+      if (nc < 16) { nc := 16; }
+      var nb: int64 := alloc(nc * 24);
+      if (self.exnKenN > 0) { memcpy(nb, self.exnKenBuf, self.exnKenN * 24); }
+      self.exnKenBuf := nb; self.exnKenCap := nc;
+    }
+    var ne: int64 := self.exnKenBuf + self.exnKenN * 24;
+    poke64(ne, k); poke64(ne + 8, name as int64); poke64(ne + 16, nameLen);
+    self.exnKenN += 1;
   }
 
   // #2835 Stufe B: Typknoten (NK_TYPE_NAME) des Bezeichners im Wurf, -1 wenn er
@@ -1686,6 +1736,44 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     return cnt;
   }
 
+  // #3361: `var a, b := obj.M()` -- dieselbe Frage wie fuer eine freie Funktion,
+  // beantwortet fuer den Methodenaufruf mit Empfaenger `self` oder einer Variablen /
+  // einem Parameter, deren Klasse in DIESER Unit steht. Alles andere (Feld,
+  // Aufrufergebnis, fremde Unit, Builtin) bleibt -1 = unentscheidbar, fail-open.
+  fn _zerlegungMethodePaar(ni: int64): int64 {
+    if (self.sn_iVal(ni) != 1) { return -1; }          // super.M() u. a.: nicht beurteilt
+    var recv: int64 := self.sn_c0(ni);
+    if (recv < 0 || self.sn_kind(recv) != SNK_IDENT) { return -1; }
+    var rn: pchar := self.sn_sVal(recv);
+    var rl: int64 := self.sn_sLen(recv);
+    var cDecl: int64 := -1;
+    if (self._strNEq(rn, rl, "self"c, 4) != 0) {
+      cDecl := self.curClassNi;
+    } else {
+      var rs: int64 := self.Lookup(rn, rl);
+      if (rs < 0) { return -1; }
+      var rd: int64 := self.SymNodeIdx(rs);
+      if (rd < 0 || rd >= self.pNodeCount) { return -1; }
+      if (self.sn_kind(rd) != SNK_VAR_DECL && self.sn_kind(rd) != SNK_PARAM) { return -1; }
+      var tn: int64 := self.sn_c0(rd);
+      if (tn < 0 || self.sn_kind(tn) != SNK_TYPE_NAME) { return -1; }
+      var ts: int64 := self.Lookup(self.sn_sVal(tn), self.sn_sLen(tn));
+      if (ts < 0) { return -1; }
+      cDecl := self.SymNodeIdx(ts);
+      // Der Index gehoert nur dann in DIESEN Baum, wenn Art und Name stimmen (#1221).
+      if (cDecl < 0 || cDecl >= self.pNodeCount || self.sn_kind(cDecl) != SNK_TYPE_DECL) { return -1; }
+      if (self._strNEq(self.sn_sVal(cDecl), self.sn_sLen(cDecl), self.sn_sVal(tn), self.sn_sLen(tn)) == 0) { return -1; }
+    }
+    if (cDecl < 0 || cDecl >= self.pNodeCount || self.sn_kind(cDecl) != SNK_TYPE_DECL) { return -1; }
+    var md: int64 := self._methodDeclNi(cDecl, self.sn_sVal(ni), self.sn_sLen(ni));
+    if (md < 0 || md >= self.pNodeCount) { return -1; }   // Methode steht nicht in der eigenen Kette
+    var rt: int64 := self.sn_c1(md);
+    if (rt < 0) { return 0; }                          // void
+    if (self.sn_kind(rt) != SNK_TYPE_TUPLE) { return 0; }
+    if (self._zerlegungTupelStellen(rt) == 2) { return 1; }
+    return 0;
+  }
+
   fn _zerlegungLiefertPaar(ni: int64): int64 {
     if (ni < 0) { return -1; }
     var k: int64 := self.sn_kind(ni);
@@ -1696,7 +1784,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       return 0;
     }
     if (k != SNK_CALL) { return 0; }          // Literal, Rechnung, Bezeichner, Funktionsname
-    if (self.sn_iVal(ni) != 0) { return -1; } // Methodenaufruf: Form hier nicht bestimmbar
+    if (self.sn_iVal(ni) != 0) { return self._zerlegungMethodePaar(ni); }   // #3361
     var fi: int64 := self.Lookup(self.sn_sVal(ni), self.sn_sLen(ni));
     if (fi < 0) { return -1; }
     if (self.SymKind(fi) != SYM_FUNC) { return -1; }   // Builtin: Rueckgabeform steht nicht im Baum
@@ -2782,13 +2870,19 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   // holen, weil das Anlegen Knoten in der Arena der Wurzel-Unit ergaenzt.
   fn _sema_gtVorlage(modName: pchar, modLen: int64) {
     if (self.gtRootAktiv == 0) { return; }
-    if (self.pNodes != self.gtRoot.nodes) { return; }
+    var cp: Parser := self.gtRoot;
+    if (self.gtCurAktiv != 0) { cp := self.gtCur; }
+    if (self.pNodes != cp.nodes) { return; }
     var rv: int64 := GvSuche(modName, modLen);
     if (rv == 0) { return; }
-    self.gtRoot.GtVorlageEinhaengen(rv);
-    self.pNodes := self.gtRoot.nodes;
-    self.pNodeCount := self.gtRoot.nodeCount;
-    if (self.gtRoot.hadError != 0) {
+    var altNodes: int64 := cp.nodes;
+    var n: int64 := cp.GtVorlageEinhaengen(rv);
+    self.pNodes := cp.nodes;
+    self.pNodeCount := cp.nodeCount;
+    // #3276: der Parse-Cache haelt Arena, Zaehler und Kopf der Unit vom Zeitpunkt
+    // VOR dem Einhaengen; der Codegen liest die Unit von dort.
+    if (n > 0 && self.gtCurAktiv != 0) { pcAktualisieren(altNodes, cp.nodes, cp.nodeCount, cp.rootHead); }
+    if (cp.hadError != 0) {
       self.hadError   := 1;
       self.errorCount += 1;
     }
@@ -3122,6 +3216,13 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     // abstract sein" an einer Stelle, die mit dem Fehler nichts zu tun hat
     // (vier Faelle in tests/lyu_layout_*). Die Ausnahme steht auf BEIDEN
     // Seiten: hier und im Codegen (lyuText == 0).
+    // #3281: Auch der Deklarationstext einer .lyu kann Typvorlagen tragen (Art 15).
+    // Dann gehoert die Vorlage ins Register, damit die Wurzel-Unit sie wie aus
+    // einer Quelle einhaengt (GtVorlageEinhaengen); sonst haette die .lyu nichts
+    // fuer `Option<int64>` im Verbraucher.
+    if (p.hadError == 0 && semaAusLyu != 0 && p.gtN > 0) {
+      GvRegistriere(modName, modLen, p);
+    }
     if (p.hadError == 0 && semaAusLyu == 0) {
       GvRegistriere(modName, modLen, p);   // #3160: Vorlagen fuer die Wurzel-Unit
       // #2314: dazu der Pfad, den DIESER Lauf geoeffnet hat. Der Codegen
@@ -3154,6 +3255,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     var savedToks:     int64 := self.pToks;
     var savedTokCount: int64 := self.pTokCount;
     var savedCurFile:  pchar := self.curFile;
+    var savedGtCur:    Parser := self.gtCur;     // #3276
+    var savedGtCurA:   int64  := self.gtCurAktiv;
     self.src       := p.src;
     self.pNodes    := p.nodes;
     self.pNodeCount := p.nodeCount;
@@ -3262,6 +3365,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     // vererbt sich also nicht.
     var aliasSaved:    int64 := self.curAlias;
     var aliasSavedLen: int64 := self.curAliasLen;
+    self.gtCur       := p;               // #3276: Importe dieser Unit
+    self.gtCurAktiv  := 1;
     self.curAlias    := myAlias;
     self.curAliasLen := myAliasLen;
 
@@ -3423,6 +3528,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self.curFile   := savedCurFile;
     self.curAlias    := aliasSaved;      // #1262
     self.curAliasLen := aliasSavedLen;
+    self.gtCur       := savedGtCur;      // #3276
+    self.gtCurAktiv  := savedGtCurA;
 
     dispose p;
   }
@@ -7566,6 +7673,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
         // Struct-Typ (TY_USER) ist nicht eindeutig; er traegt den Namenshash
         // (Stufe B), damit eine Struct-Klausel nur den gleichnamigen Wurf faengt.
         if (exTid == TY_USER) {
+          self._exnKennungMerke(self.sn_sVal(exTyNi), self.sn_sLen(exTyNi), ni);
           self.sn_set_iVal(ni, self._exnTypKennung(self.sn_sVal(exTyNi), self.sn_sLen(exTyNi)));
         } else {
           self.sn_set_iVal(ni, exTid);
@@ -7722,6 +7830,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
             self._errorNode("Struct-Wurf im Typfilter nur von einem Bezeichner mit deklariertem Typ (#2835 Stufe B)", ni);
           } else {
             self.sn_set_c1(ni, wtn);
+            self._exnKennungMerke(self.sn_sVal(wtn), self.sn_sLen(wtn), ni);
             self.sn_set_iVal(ni, self._exnTypKennung(self.sn_sVal(wtn), self.sn_sLen(wtn)));
           }
         } else {
@@ -11681,11 +11790,38 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self.Pass2(head);
     self.privEnforce := 0;
     self._checkDuplicateFuncs(head);         // #1135
+    self._checkLokalGegenImport(head);       // #3256
     self._checkDuplicateMembers(head);       // #1668
     self._checkCapabilityInheritance(head);  // WP-L3
     self._buildCapGraph(head, "<root>"c, 6); // WP-L4
     self.capStripper.PrintReport();          // WP-L6: Pruning-Report
     return self.hadError;
+  }
+
+  // #3256: Eine freie Funktion des Wurzelmoduls mit dem Namen einer `pub`-Funktion
+  // einer importierten Unit. Beide bekamen dieselbe Marke; welche der Aufruf traf,
+  // hing vom Rumpf der lokalen ab (ein einbettbarer Rumpf gewann, jeder andere
+  // verlor still gegen die importierte). Gemeldet wie die Kollision zweier
+  // Importe (_checkAndRecordExports): dieselbe Frage, nur dass hier eine Seite
+  // das Wurzelmodul ist. Ein Import mit Alias (`import std.time as t`) steht
+  // nicht in der Exporttabelle und kollidiert nicht -- das ist der Ausweg.
+  fn _checkLokalGegenImport(head: int64) {
+    var a: int64 := head;
+    while (a >= 0) {
+      // `extern fn` hat keinen Rumpf und keine eigene Marke (die Bindung geht ueber
+      // den Symbolnamen der Bibliothek): zwei gleiche Deklarationen sind harmlos.
+      if (self.sn_kind(a) == SNK_FUNC_DECL && (self.sn_iVal(a) & 1) == 0) {
+        var hit: int64 := self._findExportedSym(self.sn_sVal(a), self.sn_sLen(a));
+        if (hit != 0) {
+          self._errorNodeName("lokale Funktion traegt den Namen einer importierten pub-Funktion"c, a, self.sn_sVal(a), self.sn_sLen(a));
+          EPrintStr("  Importiert von '"c);
+          sys_write(2, peek64(hit + 16), peek64(hit + 24));
+          EPrintStrLn("'. Welche Funktion der Aufruf bindet, haengt sonst vom Rumpf ab."c);
+          EPrintStrLn("  Abhilfe: die lokale Funktion umbenennen oder die Unit mit Alias importieren (import ... as name)."c);
+        }
+      }
+      a := self.sn_next(a);
+    }
   }
 
   // #1668: Zwei gleichnamige MITGLIEDER in derselben Klasse — zwei Methoden,

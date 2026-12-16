@@ -39,8 +39,8 @@ anz=0
 while IFS= read -r f; do
   anz=$((anz + 1))
   lyu="$PKG/${f%.lyx}.lyu"
-  # #3162: generische Units (Option, Result, Liste, Paar) gibt es nur als Quelle -- das
-  # .lyu-Format traegt keine Typvorlagen. Die Liste ist dieselbe wie bei lyu_baum_pruefen.
+  # Ausnahmen: dieselbe Liste wie bei lyu_baum_pruefen. Die generischen Units
+  # (Option, Result, Liste, Paar) stehen seit #3281 nicht mehr darin.
   if [ ! -f "$lyu" ] && ! grep -q "^$f[[:space:]]*#" "$ROOT/tools/dist_units_ausnahmen_x86_64.txt" 2>/dev/null; then fehlt="$fehlt $f"; fi
 done < <(find std data -name '*.lyx' | sort)
 
