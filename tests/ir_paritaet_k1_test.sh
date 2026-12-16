@@ -390,6 +390,24 @@ fn main(): int64 {
   PrintLn(mx + m1);
   return 0;
 }'
+# uint64 aus Feld und Aufruf: Carry-Form wie x86 (#2889). Ohne Carry kein Abbruch
+# (vorzeichenbehaftet waere 2^63-1 + 1 ein Ueberlauf), mit Carry der Abbruch.
+pruefe "ovf_u64_feld_ohne_carry" "-9223372036854775808" '@overflow_check(true);
+import std.io;
+type T = struct { v: uint64; };
+fn main(): int64 { var t: T; t.v := 9223372036854775807; PrintLn((t.v + 1) as int64); return 0; }'
+pruefe "ovf_u64_aufruf_ohne_carry" "-9223372036854775808" '@overflow_check(true);
+import std.io;
+fn big(): uint64 { return 9223372036854775807; }
+fn main(): int64 { PrintLn((big() + 1) as int64); return 0; }'
+bricht "ovf_u64_feld_carry" "$OVM" '@overflow_check(true);
+import std.io;
+type T = struct { v: uint64; };
+fn main(): int64 { var t: T; t.v := 18446744073709551615; PrintLn((t.v + 1) as int64); return 0; }'
+bricht "ovf_u64_aufruf_carry" "$OVM" '@overflow_check(true);
+import std.io;
+fn big(): uint64 { return 18446744073709551615; }
+fn main(): int64 { PrintLn((big() + 1) as int64); return 0; }'
 # Gegenprobe ohne Schalter: derselbe Ueberlauf wraps still, auf allen Zielen.
 pruefe "ovf_ohne_schalter_wraps" "-9223372036854775808" '
 import std.io;
