@@ -11,13 +11,15 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"
 . "$(dirname "$0")/lib/qemu.sh"
-TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+TMP="$(mktemp -d)"; trap 'chmod -R u+rwx "$TMP" 2>/dev/null; rm -rf "$TMP"' EXIT
 PASS=0; FAIL=0
 ok() { echo "PASS $1"; PASS=$((PASS+1)); }
 no() { echo "FAIL $1: $2"; FAIL=$((FAIL+1)); }
 
-mkdir "$TMP/verz"
+mkdir "$TMP/verz" "$TMP/gesperrt"
 : > "$TMP/datei"
+: > "$TMP/gesperrte_datei"
+chmod 000 "$TMP/gesperrt" "$TMP/gesperrte_datei"
 
 # --- Dateiabfragen und Pfade (x86-Wirt) -------------------------------------
 cat > "$TMP/a.lyx" <<'EOF'
@@ -32,6 +34,8 @@ fn main(): int64 {
   Print("dir_fehlt=" + b(is_directory("@VERZ@/fehlt")) + "\n");
   Print("file_fehlt=" + b(is_file("@VERZ@/fehlt")) + "\n");
   Print("dir_null=" + b(is_directory(0 as pchar)) + "\n");
+  Print("dir_mode000=" + b(is_directory("@GESPERRT@")) + "\n");
+  Print("file_mode000=" + b(is_file("@GESPERRTE@")) + "\n");
   Print("dn1=[" + path_dirname("a/b/c") + "]\n");
   Print("dn2=[" + path_dirname("c") + "]\n");
   Print("dn3=[" + path_dirname("/a") + "]\n");
@@ -45,7 +49,7 @@ fn main(): int64 {
   return 0;
 }
 EOF
-sed -e "s|@VERZ@|$TMP/verz|g" -e "s|@DATEI@|$TMP/datei|g" "$TMP/a.lyx" > "$TMP/x.lyx"
+sed -e "s|@VERZ@|$TMP/verz|g" -e "s|@DATEI@|$TMP/datei|g" -e "s|@GESPERRT@|$TMP/gesperrt|g" -e "s|@GESPERRTE@|$TMP/gesperrte_datei|g" "$TMP/a.lyx" > "$TMP/x.lyx"
 
 if (cd "$ROOT" && "$LYXC" --std-path="$ROOT" "$TMP/x.lyx" -o "$TMP/x") >"$TMP/x.log" 2>&1; then
   ulimit -v 4000000
@@ -59,6 +63,9 @@ if (cd "$ROOT" && "$LYXC" --std-path="$ROOT" "$TMP/x.lyx" -o "$TMP/x") >"$TMP/x.
   [ "$(get dir_fehlt)" = 0 ] && ok "is_directory(fehlend) ist false" || no "is_directory(fehlend)" "erhalten '$(get dir_fehlt)'"
   [ "$(get file_fehlt)" = 0 ] && ok "is_file(fehlend) ist false" || no "is_file(fehlend)" "erhalten '$(get file_fehlt)'"
   [ "$(get dir_null)" = 0 ] && ok "is_directory(Nullzeiger) ist false" || no "is_directory(Nullzeiger)" "erhalten '$(get dir_null)'"
+  # Modus 000: stat(2) braucht nur Suchrecht im Elternverzeichnis, kein open().
+  [ "$(get dir_mode000)" = 1 ] && ok "is_directory(Verzeichnis Modus 000) ist true" || no "is_directory Modus 000" "erhalten '$(get dir_mode000)'"
+  [ "$(get file_mode000)" = 1 ] && ok "is_file(Datei Modus 000) ist true" || no "is_file Modus 000" "erhalten '$(get file_mode000)'"
 
   # Sollwerte von Hand: a/b/c -> a/b, c -> "", /a -> /, / -> /, a/b/ -> a,
   # a/b//c -> a/b, //a -> /
@@ -84,13 +91,19 @@ import std.io;
 import std.os;
 fn main(): int64 {
   Print(get_arch());
+  Print(" ");
+  Print(get_os_name());
+  Print(" ");
+  if (is_directory("/")) { Print("d"); }
   return 0;
 }
 EOF
 if [ -n "$QEMU_ARM64" ]; then
   if (cd "$ROOT" && "$LYXC" --std-path="$ROOT" --target=arm64 "$TMP/arm.lyx" -o "$TMP/arm") >"$TMP/arm.log" 2>&1; then
     got="$(timeout 60 "$QEMU_ARM64" "$TMP/arm" 2>/dev/null)"
-    [ "$got" = "aarch64" ] && ok "get_arch auf arm64 (qemu) = aarch64" || no "get_arch auf arm64" "erhalten '$got'"
+    # Ziel arm64: Architektur aus TARGET_IS_ARM64, Name Linux, / ist ein Verzeichnis
+    # (st_mode-Versatz der arm64-Struktur, #2802).
+    [ "$got" = "aarch64 Linux d" ] && ok "arm64 (qemu): get_arch = aarch64, get_os_name = Linux, is_directory(/)" || no "arm64 (qemu)" "erhalten '$got'"
   else no "arm64-Lauf" "Uebersetzung: $(grep -i error "$TMP/arm.log" | head -1)"; fi
 else echo "SKIP arm64: kein qemu-aarch64"; fi
 
