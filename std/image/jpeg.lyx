@@ -31,7 +31,16 @@ con JCX_DQT:          int64 := 24;     // 4 × 64 int64 = 2048 bytes
 con JCX_HTAB:         int64 := 2072;   // 4 tables × (16 counts + 256 values) × int64
                                         // each table: 272 × 8 = 2176 bytes
 con JCX_COMP:         int64 := 10760;  // 4 × 5 int64 = 160 bytes
-con JCX_SIZE:         int64 := 10920;
+// #3371: progressive JPEG. Koeffizientenspeicher je Komponente: int16, natuerliche
+// Ordnung, BW x BH Bloecke (auf MCU-Vielfache aufgerundet), 64 Werte je Block.
+con JCX_PROG:         int64 := 10920;  // 1 = SOF2
+con JCX_RI:           int64 := 10928;  // Restart-Intervall (DRI), 0 = keins
+con JCX_COEF:         int64 := 10936;  // 4 × Zeiger auf den Koeffizientenspeicher
+con JCX_BW:           int64 := 10968;  // 4 × Bloecke je Zeile
+con JCX_BH:           int64 := 11000;  // 4 × Blockzeilen
+con JCX_HMAX:         int64 := 11032;
+con JCX_VMAX:         int64 := 11040;
+con JCX_SIZE:         int64 := 11048;
 
 // Component field offsets within each 5-int64 slot (40 bytes per component)
 con JCC_ID:   int64 := 0;
@@ -434,8 +443,8 @@ pub fn JpegMeta(buf: int64, len: int64, img: int64): int64 {
         } else {
             var segLen: int64 := jpgGet16BE(buf, pos);
             if (mtype == 0xE0) { jpgJfifDichte(buf, pos, segLen, len, jbX, jbY, jbE); }   // #2787
-            if (mtype == 0xC0) {
-                // SOF0: Baseline DCT
+            if (mtype == 0xC0 || mtype == 0xC2) {
+                // SOF0: Baseline DCT, SOF2: progressive (#3371: dieselbe Kopfzeile)
                 var h: int64 := jpgGet16BE(buf, pos + 3);
                 var w: int64 := jpgGet16BE(buf, pos + 5);
                 var ncomp: int64 := peek8(buf + pos + 7);
@@ -449,14 +458,471 @@ pub fn JpegMeta(buf: int64, len: int64, img: int64): int64 {
                 poke64(img + GRF_OFF_PIXLEN,   0);
                 jpgSetzeDichte(img, peek64(jbX), peek64(jbY), peek64(jbE));   // #2787
                 return 1;
-            } else if (mtype == 0xC2) {
-                // Progressive JPEG — not supported
-                return 0;
             }
             pos += segLen;
         }
     }
     return 0;
+}
+
+// #3371: Farbumrechnung der drei Ebenen nach RGBA und Ablage im Bild -- fuer
+// Baseline UND progressive (EINE Stelle). Gibt Ebenen und ctx frei.
+fn jpgPlanesToImage(ctx: int64, ncomp: int64, w: int64, h: int64, planeW: int64,
+                    plane0: int64, plane1: int64, plane2: int64, planeSz: int64,
+                    img: int64, dbX: int64, dbY: int64, dbE: int64): int64 {
+    // Convert to RGBA8
+    var pixLen: int64 := w * h * 4;
+    var pixels: int64 := alloc(pixLen);
+    if (pixels == 0) {
+        jpgFreeCtx(ctx);
+        free(plane0, planeSz); free(plane1, planeSz); free(plane2, planeSz);
+        return 0;
+    }
+
+    var py: int64 := 0;
+    while (py < h) {
+        var px: int64 := 0;
+        while (px < w) {
+            var luma:   int64 := 0;
+            var cblue:  int64 := 128;
+            var cred:   int64 := 128;
+            if (ncomp == 1) {
+                luma := peek8(plane0 + py * planeW + px);
+                var dst: int64 := pixels + (py * w + px) * 4;
+                poke8(dst,     jpgClamp(luma));
+                poke8(dst + 1, jpgClamp(luma));
+                poke8(dst + 2, jpgClamp(luma));
+                poke8(dst + 3, 255);
+            }
+            if (ncomp >= 3) {
+                // Chroma upsampling: find chroma coordinates
+                var comp1: int64 := ctx + JCX_COMP + 40;
+                var h1: int64 := peek64(comp1 + JCC_H);
+                var v1: int64 := peek64(comp1 + JCC_V);
+                var h0: int64 := peek64(ctx + JCX_COMP + JCC_H);
+                var v0: int64 := peek64(ctx + JCX_COMP + JCC_V);
+                var cx: int64 := px * h1 / h0;
+                var cy: int64 := py * v1 / v0;
+                luma  := peek8(plane0 + py * planeW + px);
+                cblue := peek8(plane1 + cy * planeW + cx);
+                cred  := peek8(plane2 + cy * planeW + cx);
+                // BT.601 YCbCr → RGB
+                var cb: int64 := cblue - 128;
+                var cr: int64 := cred  - 128;
+                var r: int64 := jpgClamp(luma + (1402 * cr) / 1000);
+                var g: int64 := jpgClamp(luma - (344 * cb) / 1000 - (714 * cr) / 1000);
+                var b: int64 := jpgClamp(luma + (1772 * cb) / 1000);
+                var dst: int64 := pixels + (py * w + px) * 4;
+                poke8(dst,     r);
+                poke8(dst + 1, g);
+                poke8(dst + 2, b);
+                poke8(dst + 3, 255);
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+
+    free(plane0, planeSz); free(plane1, planeSz); free(plane2, planeSz);
+    jpgFreeCtx(ctx);   // #3041: erst jetzt -- die Farbumrechnung liest daraus
+
+    poke64(img + GRF_OFF_WIDTH,    w);
+    poke64(img + GRF_OFF_HEIGHT,   h);
+    poke64(img + GRF_OFF_CHANNELS, 4);
+    poke64(img + GRF_OFF_DEPTH,    8);
+    poke64(img + GRF_OFF_FORMAT,   GRF_FMT_JPEG);
+    GrfResetResolution(img);   // #2787
+    poke64(img + GRF_OFF_PIXELS,   pixels);
+    poke64(img + GRF_OFF_PIXLEN,   pixLen);
+    jpgSetzeDichte(img, peek64(dbX), peek64(dbY), peek64(dbE));   // #2787
+    return 1;
+}
+
+// ============================================================================
+// #3371: progressive JPEG (SOF2)
+// ============================================================================
+// Ein progressives JPEG liefert die Koeffizienten in mehreren Durchgaengen
+// (Scans): erst der Gleichanteil (grob, dann verfeinert), dann Bereiche der
+// Wechselanteile (Ss..Se), je Durchgang mit Verschiebung Al und Verfeinerung
+// Ah -> Al. Alles landet zuerst im Koeffizientenspeicher JCX_COEF; die IDCT
+// laeuft erst, wenn alle Durchgaenge gelesen sind. Verfahren nach T.81 Anhang G
+// (Entsprechung zu libjpeg jdphuff.c: DC first/refine, AC first/refine, EOBRUN).
+// Der Bitleser ist derselbe wie im Baseline-Weg (jpgReadBits/jpgHuffDecode auf
+// dem entstopften Strom). Restart-Intervalle: an der Intervallgrenze auf Byte-
+// grenze ausrichten, DC-Vorhersage und EOB-Lauf zuruecksetzen.
+
+fn jpgCoefGet(base: int64, blockIdx: int64, k: int64): int64 {
+    var v: int64 := peek16(base + blockIdx * 128 + k * 2) & 65535;
+    if (v >= 32768) { v := v - 65536; }
+    return v;
+}
+
+fn jpgCoefSet(base: int64, blockIdx: int64, k: int64, v: int64): void {
+    poke16(base + blockIdx * 128 + k * 2, v & 65535);
+}
+
+// Gibt Koeffizientenspeicher und ctx frei (Baseline: nur ctx).
+fn jpgFreeCtx(ctx: int64): void {
+    var c: int64 := 0;
+    while (c < 4) {
+        var base: int64 := peek64(ctx + JCX_COEF + c * 8);
+        if (base != 0) {
+            free(base, peek64(ctx + JCX_BW + c * 8) * peek64(ctx + JCX_BH + c * 8) * 128);
+            poke64(ctx + JCX_COEF + c * 8, 0);
+        }
+        c += 1;
+    }
+    free(ctx, JCX_SIZE);
+}
+
+// Entstopft [start, len) von buf nach dst (FF00 -> FF, RSTn faellt weg) bis zum
+// ersten anderen Marker. Rueckgabe: Laenge; *endBox = Position dieses Markers
+// im Original (oder len).
+fn jpgUnstuff(buf: int64, start: int64, len: int64, dst: int64, endBox: int64): int64 {
+    var n: int64 := 0;
+    var i: int64 := start;
+    var stop: int64 := 0;
+    while (i < len && stop == 0) {
+        var b: int64 := peek8(buf + i);
+        if (b == 0xFF) {
+            var bn: int64 := 0;
+            if (i + 1 < len) { bn := peek8(buf + i + 1); }
+            if (bn == 0x00) { poke8(dst + n, 0xFF); n += 1; i += 2; }
+            else if (bn >= 0xD0 && bn <= 0xD7) { i += 2; }
+            else if (bn == 0xFF) { i += 1; }          // Fuellbyte
+            else { stop := 1; }
+        } else {
+            poke8(dst + n, b); n += 1; i += 1;
+        }
+    }
+    poke64(endBox, i);
+    return n;
+}
+
+// n Bits lesen und nach T.81 F.2.2.1 vorzeichen-erweitern ("EXTEND").
+// Rueckgabe -1 << 40 bei Strom-Ende.
+con JPG_EOS: int64 := 0 - 1099511627776;
+fn jpgRecvExt(raw: int64, rawLen: int64, st: int64, n: int64): int64 {
+    if (n == 0) { return 0; }
+    var bp: int64 := peek64(st);
+    var v: int64 := jpgReadBits(raw, rawLen, bp, n);
+    if (v < 0) { return JPG_EOS; }
+    poke64(st, bp + n);
+    if (v < (1 << (n - 1))) { v := v - (1 << n) + 1; }
+    return v;
+}
+
+fn jpgBit(raw: int64, rawLen: int64, st: int64): int64 {
+    var bp: int64 := peek64(st);
+    var v: int64 := jpgReadBits(raw, rawLen, bp, 1);
+    if (v < 0) { return v; }
+    poke64(st, bp + 1);
+    return v;
+}
+
+// Huffman-Symbol; *(st) rueckt vor. -1 bei Fehler.
+fn jpgSym(raw: int64, rawLen: int64, st: int64, htab: int64): int64 {
+    var bp: int64 := peek64(st);
+    var sym: int64 := jpgHuffDecode(raw, rawLen, htab, bp, st + 16);
+    if (sym < 0) { return sym; }
+    poke64(st, bp + peek64(st + 16));
+    return sym;
+}
+
+// Ein Block eines Durchgangs. st: [0] Bitposition, [8] EOB-Lauf, [16] Hilfsfeld.
+// Rueckgabe 1 = ok, 0 = Fehler/Strom zu Ende.
+fn jpgProgBlock(ctx: int64, raw: int64, rawLen: int64, st: int64, ci: int64, blockIdx: int64,
+                dcTab: int64, acTab: int64, ss: int64, se: int64, ah: int64, al: int64): int64 {
+    var base: int64 := peek64(ctx + JCX_COEF + ci * 8);
+    var comp: int64 := ctx + JCX_COMP + ci * 40;
+    if (ss == 0) {
+        if (ah == 0) {
+            // DC erster Durchgang
+            var t: int64 := jpgSym(raw, rawLen, st, ctx + JCX_HTAB + dcTab * 2176);
+            if (t < 0 || t > 15) { return 0; }
+            var diff: int64 := jpgRecvExt(raw, rawLen, st, t);
+            if (diff == JPG_EOS) { return 0; }
+            var dc: int64 := peek64(comp + JCC_DCPREV) + diff;
+            poke64(comp + JCC_DCPREV, dc);
+            jpgCoefSet(base, blockIdx, 0, dc * (1 << al));
+        } else {
+            // DC Verfeinerung: ein Bit je Block
+            var bit: int64 := jpgBit(raw, rawLen, st);
+            if (bit < 0) { return 0; }
+            if (bit == 1) { jpgCoefSet(base, blockIdx, 0, jpgCoefGet(base, blockIdx, 0) | (1 << al)); }
+        }
+        return 1;
+    }
+    var acH: int64 := ctx + JCX_HTAB + (2 + acTab) * 2176;
+    var k: int64 := ss;
+    if (ah == 0) {
+        // AC erster Durchgang
+        if (peek64(st + 8) > 0) { poke64(st + 8, peek64(st + 8) - 1); return 1; }
+        var more: int64 := 1;
+        while (k <= se && more == 1) {
+            var rs: int64 := jpgSym(raw, rawLen, st, acH);
+            if (rs < 0) { return 0; }
+            var sz: int64 := rs & 15;
+            var r: int64 := rs >> 4;
+            if (sz == 0) {
+                if (r < 15) {
+                    var run: int64 := 1 << r;
+                    if (r > 0) {
+                        var extra: int64 := jpgReadBits(raw, rawLen, peek64(st), r);
+                        if (extra < 0) { return 0; }
+                        poke64(st, peek64(st) + r);
+                        run := run + extra;
+                    }
+                    poke64(st + 8, run - 1);
+                    more := 0;
+                } else { k += 16; }
+            } else {
+                k += r;
+                if (k > 63) { return 0; }
+                var v: int64 := jpgRecvExt(raw, rawLen, st, sz);
+                if (v == JPG_EOS) { return 0; }
+                jpgCoefSet(base, blockIdx, jpgZigzag(k), v * (1 << al));
+                k += 1;
+            }
+        }
+        return 1;
+    }
+    // AC Verfeinerung (T.81 G.1.2.3, libjpeg decode_mcu_AC_refine)
+    var p1: int64 := 1 << al;
+    var m1: int64 := 0 - p1;
+    if (peek64(st + 8) <= 0) {
+        var go: int64 := 1;
+        while (k <= se && go == 1) {
+            var rs2: int64 := jpgSym(raw, rawLen, st, acH);
+            if (rs2 < 0) { return 0; }
+            var s2: int64 := rs2 & 15;
+            var r2: int64 := rs2 >> 4;
+            var val: int64 := 0;
+            var weiter: int64 := 1;
+            if (s2 != 0) {
+                var vb: int64 := jpgBit(raw, rawLen, st);
+                if (vb < 0) { return 0; }
+                if (vb == 1) { val := p1; } else { val := m1; }
+            } else if (r2 != 15) {
+                var run2: int64 := 1 << r2;
+                if (r2 > 0) {
+                    var extra2: int64 := jpgReadBits(raw, rawLen, peek64(st), r2);
+                    if (extra2 < 0) { return 0; }
+                    poke64(st, peek64(st) + r2);
+                    run2 := run2 + extra2;
+                }
+                poke64(st + 8, run2);
+                go := 0;
+                weiter := 0;
+            }
+            if (weiter == 1) {
+                var skipping: int64 := 1;
+                while (k <= se && skipping == 1) {
+                    var pos0: int64 := jpgZigzag(k);
+                    var cv: int64 := jpgCoefGet(base, blockIdx, pos0);
+                    if (cv != 0) {
+                        var rb: int64 := jpgBit(raw, rawLen, st);
+                        if (rb < 0) { return 0; }
+                        if (rb == 1 && (cv & p1) == 0) {
+                            if (cv >= 0) { jpgCoefSet(base, blockIdx, pos0, cv + p1); }
+                            else { jpgCoefSet(base, blockIdx, pos0, cv + m1); }
+                        }
+                        k += 1;
+                    } else {
+                        r2 -= 1;
+                        if (r2 < 0) { skipping := 0; } else { k += 1; }
+                    }
+                }
+                if (s2 != 0 && k <= 63) { jpgCoefSet(base, blockIdx, jpgZigzag(k), val); }
+                k += 1;
+            }
+        }
+    }
+    if (peek64(st + 8) > 0) {
+        while (k <= se) {
+            var pos1: int64 := jpgZigzag(k);
+            var cw: int64 := jpgCoefGet(base, blockIdx, pos1);
+            if (cw != 0) {
+                var rb2: int64 := jpgBit(raw, rawLen, st);
+                if (rb2 < 0) { return 0; }
+                if (rb2 == 1 && (cw & p1) == 0) {
+                    if (cw >= 0) { jpgCoefSet(base, blockIdx, pos1, cw + p1); }
+                    else { jpgCoefSet(base, blockIdx, pos1, cw + m1); }
+                }
+            }
+            k += 1;
+        }
+        poke64(st + 8, peek64(st + 8) - 1);
+    }
+    return 1;
+}
+
+// Ein Durchgang. sosPos zeigt auf die Laengenangabe des SOS-Segments. Rueckgabe: 1 ok,
+// 0 Fehler; *endBox = Position des naechsten Markers.
+fn jpgProgScan(ctx: int64, buf: int64, len: int64, sosPos: int64, segLen: int64, endBox: int64): int64 {
+    var ns: int64 := peek8(buf + sosPos + 2);
+    if (ns < 1 || ns > 3 || sosPos + segLen > len) { return 0; }
+    var ncomp: int64 := peek64(ctx + JCX_NCOMP);
+    // je Komponente im Durchgang: Index, DC-Tabelle, AC-Tabelle
+    var sel: int64 := alloc(8 * 9);
+    if (sel == 0) { return 0; }
+    var i: int64 := 0;
+    while (i < ns) {
+        var cs: int64 := peek8(buf + sosPos + 3 + i * 2);
+        var tt: int64 := peek8(buf + sosPos + 4 + i * 2);
+        var found: int64 := 0 - 1;
+        var c: int64 := 0;
+        while (c < ncomp) { if (peek64(ctx + JCX_COMP + c * 40 + JCC_ID) == cs) { found := c; } c += 1; }
+        if (found < 0 || (tt >> 4) > 1 || (tt & 15) > 1) { free(sel, 72); return 0; }
+        poke64(sel + i * 24, found);
+        poke64(sel + i * 24 + 8, tt >> 4);
+        poke64(sel + i * 24 + 16, tt & 15);
+        i += 1;
+    }
+    var off: int64 := sosPos + 3 + ns * 2;
+    var ss: int64 := peek8(buf + off);
+    var se: int64 := peek8(buf + off + 1);
+    var ah: int64 := peek8(buf + off + 2) >> 4;
+    var al: int64 := peek8(buf + off + 2) & 15;
+    if (ss > se || se > 63 || al > 13 || (ss == 0 && se != 0) || (ss > 0 && ns != 1)) { free(sel, 72); return 0; }
+
+    var rawCap: int64 := len - (sosPos + segLen) + 16;
+    var raw: int64 := alloc(rawCap);
+    if (raw == 0) { free(sel, 72); return 0; }
+    var rawLen: int64 := jpgUnstuff(buf, sosPos + segLen, len, raw, endBox);
+
+    var st: int64 := alloc(32);
+    poke64(st, 0); poke64(st + 8, 0); poke64(st + 16, 0);
+    // Vorhersage und EOB-Lauf beginnen je Durchgang neu
+    i := 0;
+    while (i < ns) { poke64(ctx + JCX_COMP + peek64(sel + i * 24) * 40 + JCC_DCPREV, 0); i += 1; }
+
+    var ri: int64 := peek64(ctx + JCX_RI);
+    var hmax: int64 := peek64(ctx + JCX_HMAX);
+    var vmax: int64 := peek64(ctx + JCX_VMAX);
+    var w: int64 := peek64(ctx + JCX_W);
+    var h: int64 := peek64(ctx + JCX_H);
+    var ok: int64 := 1;
+    var mcuN: int64 := 0;
+    var cols: int64 := 0;
+    var rows: int64 := 0;
+    if (ns > 1) {
+        cols := (w + 8 * hmax - 1) / (8 * hmax);
+        rows := (h + 8 * vmax - 1) / (8 * vmax);
+    } else {
+        var c0: int64 := peek64(sel);
+        var chh: int64 := peek64(ctx + JCX_COMP + c0 * 40 + JCC_H);
+        var cvv: int64 := peek64(ctx + JCX_COMP + c0 * 40 + JCC_V);
+        var cw: int64 := (w * chh + hmax - 1) / hmax;
+        var chg: int64 := (h * cvv + vmax - 1) / vmax;
+        cols := (cw + 7) / 8;
+        rows := (chg + 7) / 8;
+    }
+    var mr: int64 := 0;
+    while (mr < rows && ok == 1) {
+        var mc: int64 := 0;
+        while (mc < cols && ok == 1) {
+            if (ri > 0 && mcuN > 0 && (mcuN % ri) == 0) {
+                poke64(st, (peek64(st) + 7) & (0 - 8));   // auf Bytegrenze
+                poke64(st + 8, 0);
+                var q: int64 := 0;
+                while (q < ns) { poke64(ctx + JCX_COMP + peek64(sel + q * 24) * 40 + JCC_DCPREV, 0); q += 1; }
+            }
+            if (ns > 1) {
+                var q2: int64 := 0;
+                while (q2 < ns && ok == 1) {
+                    var ci: int64 := peek64(sel + q2 * 24);
+                    var chn: int64 := peek64(ctx + JCX_COMP + ci * 40 + JCC_H);
+                    var cvn: int64 := peek64(ctx + JCX_COMP + ci * 40 + JCC_V);
+                    var bwn: int64 := peek64(ctx + JCX_BW + ci * 8);
+                    var by: int64 := 0;
+                    while (by < cvn && ok == 1) {
+                        var bx: int64 := 0;
+                        while (bx < chn && ok == 1) {
+                            var bi: int64 := (mr * cvn + by) * bwn + (mc * chn + bx);
+                            ok := jpgProgBlock(ctx, raw, rawLen, st, ci, bi, peek64(sel + q2 * 24 + 8),
+                                               peek64(sel + q2 * 24 + 16), ss, se, ah, al);
+                            bx += 1;
+                        }
+                        by += 1;
+                    }
+                    q2 += 1;
+                }
+            } else {
+                var ci1: int64 := peek64(sel);
+                var bw1: int64 := peek64(ctx + JCX_BW + ci1 * 8);
+                ok := jpgProgBlock(ctx, raw, rawLen, st, ci1, mr * bw1 + mc, peek64(sel + 8),
+                                   peek64(sel + 16), ss, se, ah, al);
+            }
+            mcuN += 1;
+            mc += 1;
+        }
+        mr += 1;
+    }
+    free(st, 32);
+    free(raw, rawCap);
+    free(sel, 72);
+    return ok;
+}
+
+// Alle Durchgaenge gelesen: IDCT je Block in die Ebenen, dann Farbumrechnung.
+fn jpgProgFinish(ctx: int64, img: int64, dbX: int64, dbY: int64, dbE: int64): int64 {
+    var w: int64 := peek64(ctx + JCX_W);
+    var h: int64 := peek64(ctx + JCX_H);
+    var ncomp: int64 := peek64(ctx + JCX_NCOMP);
+    var hmax: int64 := peek64(ctx + JCX_HMAX);
+    var vmax: int64 := peek64(ctx + JCX_VMAX);
+    var planeW: int64 := ((w + 8 * hmax - 1) / (8 * hmax)) * 8 * hmax;
+    var planeH: int64 := ((h + 8 * vmax - 1) / (8 * vmax)) * 8 * vmax;
+    var planeSz: int64 := planeW * planeH;
+    var plane0: int64 := alloc(planeSz);
+    var plane1: int64 := alloc(planeSz);
+    var plane2: int64 := alloc(planeSz);
+    if (plane0 == 0 || plane1 == 0 || plane2 == 0) {
+        if (plane0 != 0) { free(plane0, planeSz); }
+        if (plane1 != 0) { free(plane1, planeSz); }
+        if (plane2 != 0) { free(plane2, planeSz); }
+        jpgFreeCtx(ctx);
+        return 0;
+    }
+    var coeff: int64 := alloc(512);
+    var idctOut: int64 := alloc(512);
+    var ci: int64 := 0;
+    while (ci < ncomp) {
+        var comp: int64 := ctx + JCX_COMP + ci * 40;
+        var qtab: int64 := ctx + JCX_DQT + peek64(comp + JCC_QID) * 512;
+        var base: int64 := peek64(ctx + JCX_COEF + ci * 8);
+        var bw: int64 := peek64(ctx + JCX_BW + ci * 8);
+        var bh: int64 := peek64(ctx + JCX_BH + ci * 8);
+        var planePtr: int64 := plane0;
+        if (ci == 1) { planePtr := plane1; }
+        if (ci == 2) { planePtr := plane2; }
+        var by: int64 := 0;
+        while (by < bh) {
+            var bx: int64 := 0;
+            while (bx < bw) {
+                var k: int64 := 0;
+                while (k < 64) { poke64(coeff + k * 8, jpgCoefGet(base, by * bw + bx, k)); k += 1; }
+                jpgIDCT8x8(coeff, qtab, idctOut);
+                var iy: int64 := 0;
+                while (iy < 8) {
+                    var ix: int64 := 0;
+                    while (ix < 8) {
+                        var pv: int64 := jpgClamp(peek64(idctOut + (iy * 8 + ix) * 8) + 128);
+                        poke8(planePtr + (by * 8 + iy) * planeW + bx * 8 + ix, pv);
+                        ix += 1;
+                    }
+                    iy += 1;
+                }
+                bx += 1;
+            }
+            by += 1;
+        }
+        ci += 1;
+    }
+    free(coeff, 512);
+    free(idctOut, 512);
+    return jpgPlanesToImage(ctx, ncomp, w, h, planeW, plane0, plane1, plane2, planeSz, img, dbX, dbY, dbE);
 }
 
 // ============================================================================
@@ -471,6 +937,14 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
     // Allocate context
     var ctx: int64 := alloc(JCX_SIZE);
     if (ctx == 0) { return 0; }
+    // #3371: die Felder fuer progressive JPEGs ausdruecklich nullen
+    poke64(ctx + JCX_PROG, 0); poke64(ctx + JCX_RI, 0);
+    var zc: int64 := 0;
+    while (zc < 4) {
+        poke64(ctx + JCX_COEF + zc * 8, 0); poke64(ctx + JCX_BW + zc * 8, 0); poke64(ctx + JCX_BH + zc * 8, 0);
+        zc += 1;
+    }
+    var progScans: int64 := 0;
 
     var pos:    int64 := 2;
     var w:      int64 := 0;
@@ -491,7 +965,7 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
 
     // Parse markers until SOS
     while (done == 0 && pos + 3 < len) {
-        if (peek8(buf + pos) != 0xFF) { free(ctx, JCX_SIZE); return 0; }
+        if (peek8(buf + pos) != 0xFF) { jpgFreeCtx(ctx); return 0; }
         mtype := peek8(buf + pos + 1);
         pos += 2;
 
@@ -503,8 +977,8 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
         } else {
             var segLen: int64 := jpgGet16BE(buf, pos);
             if (mtype == 0xE0) { jpgJfifDichte(buf, pos, segLen, len, dbX, dbY, dbE); }   // #2787
-            if (mtype == 0xC0) {
-                // SOF0
+            if (mtype == 0xC0 || mtype == 0xC2) {
+                // SOF0 (Baseline) / SOF2 (progressive, #3371)
                 h := jpgGet16BE(buf, pos + 3);
                 w := jpgGet16BE(buf, pos + 5);
                 ncomp := peek8(buf + pos + 7);
@@ -527,9 +1001,44 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
                     ci += 1;
                 }
                 hasSof := 1;
-            } else if (mtype == 0xC2) {
-                // Progressive JPEG — not supported
-                free(ctx, JCX_SIZE); return 0;
+                if (mtype == 0xC2) {
+                    // Koeffizientenspeicher je Komponente anlegen; mehr als drei Komponenten
+                    // (CMYK) und Abtastfaktoren ausserhalb 1..4 werden laut abgewiesen.
+                    if (ncomp < 1 || ncomp > 3 || w < 1 || h < 1) { jpgFreeCtx(ctx); return 0; }
+                    poke64(ctx + JCX_PROG, 1);
+                    var hmx: int64 := 1; var vmx: int64 := 1;
+                    var pc: int64 := 0;
+                    while (pc < ncomp) {
+                        var pcc: int64 := ctx + JCX_COMP + pc * 40;
+                        var phh: int64 := peek64(pcc + JCC_H);
+                        var pvv: int64 := peek64(pcc + JCC_V);
+                        if (phh < 1 || phh > 4 || pvv < 1 || pvv > 4) { jpgFreeCtx(ctx); return 0; }
+                        if (phh > hmx) { hmx := phh; }
+                        if (pvv > vmx) { vmx := pvv; }
+                        pc += 1;
+                    }
+                    poke64(ctx + JCX_HMAX, hmx); poke64(ctx + JCX_VMAX, vmx);
+                    var pcols: int64 := (w + 8 * hmx - 1) / (8 * hmx);
+                    var prows: int64 := (h + 8 * vmx - 1) / (8 * vmx);
+                    pc := 0;
+                    while (pc < ncomp) {
+                        var pcc2: int64 := ctx + JCX_COMP + pc * 40;
+                        var pbw: int64 := pcols * peek64(pcc2 + JCC_H);
+                        var pbh: int64 := prows * peek64(pcc2 + JCC_V);
+                        var pbytes: int64 := pbw * pbh * 128;
+                        var pst: int64 := alloc(pbytes);
+                        if (pst == 0) { jpgFreeCtx(ctx); return 0; }
+                        var zi: int64 := 0;
+                        while (zi < pbytes) { poke64(pst + zi, 0); zi += 8; }
+                        poke64(ctx + JCX_COEF + pc * 8, pst);
+                        poke64(ctx + JCX_BW + pc * 8, pbw);
+                        poke64(ctx + JCX_BH + pc * 8, pbh);
+                        pc += 1;
+                    }
+                }
+            } else if (mtype == 0xDD) {
+                // DRI: Restart-Intervall (nur der progressive Weg wertet es aus)
+                poke64(ctx + JCX_RI, jpgGet16BE(buf, pos + 2));
             } else if (mtype == 0xDB) {
                 // DQT: quantization table(s)
                 var dqtPos: int64 := pos + 2;
@@ -569,7 +1078,7 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
                 var dhtPos: int64 := pos + 2;
                 while (dhtPos < pos + segLen) {
                     var consumed: int64 := jpgBuildHuff(buf + dhtPos, pos + segLen - dhtPos, ctx);
-                    if (consumed <= 0) { free(ctx, JCX_SIZE); return 0; }
+                    if (consumed <= 0) { jpgFreeCtx(ctx); return 0; }
                     dhtPos += consumed;
                 }
             } else if (mtype == 0xDA) {
@@ -588,20 +1097,38 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
                 // Huffman-Dekodierung der Grund, warum kein einziges Baseline-
                 // JPEG dekodierte.
                 var ncs: int64 := peek8(buf + pos + 2);
+                if (peek64(ctx + JCX_PROG) != 0) {
+                    // #3371: progressive: jeden Durchgang sofort in den Koeffizientenspeicher
+                    // lesen und hinter ihm weiter nach Markern suchen.
+                    var endBox: int64 := alloc(8);
+                    poke64(endBox, 0);
+                    var sok: int64 := jpgProgScan(ctx, buf, len, pos, segLen, endBox);
+                    var nextPos: int64 := peek64(endBox);
+                    free(endBox, 8);
+                    if (sok == 0) { jpgFreeCtx(ctx); return 0; }
+                    progScans += 1;
+                    pos := nextPos;
+                    segLen := 0;
+                } else {
                 scanOff := pos + segLen;
                 // Scan runs to next marker or EOI — use rest of buffer
                 scanLen := len - scanOff;
                 done := 1;  // process scan separately
+                }
             }
             pos += segLen;
         }
     }
 
-    if (hasSof == 0 || scanOff == 0) { free(ctx, JCX_SIZE); return 0; }
+    if (peek64(ctx + JCX_PROG) != 0) {
+        if (hasSof == 0 || progScans == 0) { jpgFreeCtx(ctx); return 0; }
+        return jpgProgFinish(ctx, img, dbX, dbY, dbE);
+    }
+    if (hasSof == 0 || scanOff == 0) { jpgFreeCtx(ctx); return 0; }
 
     // Remove JPEG byte stuffing (FF 00 → FF) from scan data
     var rawScan: int64 := alloc(scanLen + 16);
-    if (rawScan == 0) { free(ctx, JCX_SIZE); return 0; }
+    if (rawScan == 0) { jpgFreeCtx(ctx); return 0; }
     var rawLen: int64 := 0;
     var si: int64 := 0;
     while (si < scanLen) {
@@ -653,7 +1180,7 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
         if (plane1 != 0) { free(plane1, planeSz); }
         if (plane2 != 0) { free(plane2, planeSz); }
         free(rawScan, scanLen + 16);
-        free(ctx, JCX_SIZE);
+        jpgFreeCtx(ctx);
         return 0;
     }
 
@@ -733,77 +1260,12 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
     // aus. Die beiden Allokatoren sind nicht austauschbar; ctx wird jetzt
     // nach dem letzten Lesezugriff freigegeben.
     if (scanErr != 0) {
-        free(ctx, JCX_SIZE);
+        jpgFreeCtx(ctx);
         free(plane0, planeSz); free(plane1, planeSz); free(plane2, planeSz);
         return 0;
     }
 
-    // Convert to RGBA8
-    var pixLen: int64 := w * h * 4;
-    var pixels: int64 := alloc(pixLen);
-    if (pixels == 0) {
-        free(ctx, JCX_SIZE);
-        free(plane0, planeSz); free(plane1, planeSz); free(plane2, planeSz);
-        return 0;
-    }
-
-    var py: int64 := 0;
-    while (py < h) {
-        var px: int64 := 0;
-        while (px < w) {
-            var luma:   int64 := 0;
-            var cblue:  int64 := 128;
-            var cred:   int64 := 128;
-            if (ncomp == 1) {
-                luma := peek8(plane0 + py * planeW + px);
-                var dst: int64 := pixels + (py * w + px) * 4;
-                poke8(dst,     jpgClamp(luma));
-                poke8(dst + 1, jpgClamp(luma));
-                poke8(dst + 2, jpgClamp(luma));
-                poke8(dst + 3, 255);
-            }
-            if (ncomp >= 3) {
-                // Chroma upsampling: find chroma coordinates
-                var comp1: int64 := ctx + JCX_COMP + 40;
-                var h1: int64 := peek64(comp1 + JCC_H);
-                var v1: int64 := peek64(comp1 + JCC_V);
-                var h0: int64 := peek64(ctx + JCX_COMP + JCC_H);
-                var v0: int64 := peek64(ctx + JCX_COMP + JCC_V);
-                var cx: int64 := px * h1 / h0;
-                var cy: int64 := py * v1 / v0;
-                luma  := peek8(plane0 + py * planeW + px);
-                cblue := peek8(plane1 + cy * planeW + cx);
-                cred  := peek8(plane2 + cy * planeW + cx);
-                // BT.601 YCbCr → RGB
-                var cb: int64 := cblue - 128;
-                var cr: int64 := cred  - 128;
-                var r: int64 := jpgClamp(luma + (1402 * cr) / 1000);
-                var g: int64 := jpgClamp(luma - (344 * cb) / 1000 - (714 * cr) / 1000);
-                var b: int64 := jpgClamp(luma + (1772 * cb) / 1000);
-                var dst: int64 := pixels + (py * w + px) * 4;
-                poke8(dst,     r);
-                poke8(dst + 1, g);
-                poke8(dst + 2, b);
-                poke8(dst + 3, 255);
-            }
-            px += 1;
-        }
-        py += 1;
-    }
-
-    free(plane0, planeSz); free(plane1, planeSz); free(plane2, planeSz);
-    free(ctx, JCX_SIZE);   // #3041: erst jetzt -- die Farbumrechnung liest daraus
-
-    poke64(img + GRF_OFF_WIDTH,    w);
-    poke64(img + GRF_OFF_HEIGHT,   h);
-    poke64(img + GRF_OFF_CHANNELS, 4);
-    poke64(img + GRF_OFF_DEPTH,    8);
-    poke64(img + GRF_OFF_FORMAT,   GRF_FMT_JPEG);
-    GrfResetResolution(img);   // #2787
-    poke64(img + GRF_OFF_PIXELS,   pixels);
-    poke64(img + GRF_OFF_PIXLEN,   pixLen);
-    jpgSetzeDichte(img, peek64(dbX), peek64(dbY), peek64(dbE));   // #2787
-    return 1;
+    return jpgPlanesToImage(ctx, ncomp, w, h, planeW, plane0, plane1, plane2, planeSz, img, dbX, dbY, dbE);
 }
 
 // ============================================================================

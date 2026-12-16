@@ -216,6 +216,11 @@ pub fn FastTextGetEmbeddingAt(word_idx: int64): int64 {
     return ft_embeddings + word_idx * ft_dimension * 8;
 }
 
+// Pointer to the output vector at index (#3365: needed to inspect/seed SGNS updates)
+pub fn FastTextGetOutputAt(word_idx: int64): int64 {
+    return ft_output + word_idx * ft_dimension * 8;
+}
+
 // Compute context vector (average of context words)
 pub fn FastTextComputeContextVector(
     center_idx: int64,
@@ -226,7 +231,7 @@ pub fn FastTextComputeContextVector(
 
     var j: int64 := 0;
     while (j < context_count) {
-        var ctx_idx: int64 := peek8(context_indices + j * 8);
+        var ctx_idx: int64 := peek64(context_indices + j * 8);   // #3365: peek8 las nur das untere Byte des 8-Byte-Index
         var vec_ptr: int64 := FastTextGetEmbeddingAt(ctx_idx);
         var d: int64 := 0;
         while (d < ft_dimension) {
@@ -291,9 +296,11 @@ fn _ftSigmoid(z: f64): f64 {
 // CBOW Training (simplified)
 // ============================================================================
 
-// CBOW mit Negativ-Sampling. shortcut: der Gradient geht nicht bis zu den
-// Kontextwoertern zurueck (die Signatur nimmt nur den gemittelten Vektor), es
-// lernen nur die Ausgabevektoren des Ziels und der Negative.
+// CBOW mit Negativ-Sampling, nur Ausgabeseite: die Signatur nimmt allein den
+// gemittelten Vektor, der Gradient kann darum nicht bis zu den Kontextwoertern
+// zurueck. Es lernen nur die Ausgabevektoren des Ziels und der Negative. Fuer das
+// vollstaendige word2vec-Verfahren (auch die Kontextwoerter lernen) siehe
+// FastTextTrainCBOW (#3365).
 pub fn FastTextTrainCBOWSGD(
     context_vec: int64,
     target_word: int64,
@@ -301,6 +308,64 @@ pub fn FastTextTrainCBOWSGD(
 ): void {
     _ftOutUpdate(context_vec, target_word, 1.0, lr);
     _ftOutUpdate(context_vec, FastTextSampleNegative(target_word), 0.0, lr);
+}
+
+// CBOW wie word2vec: h = Mittel der Kontextvektoren; positives Ziel und ein
+// Negativ-Wort aktualisieren ihre Ausgabevektoren, die Summe der Gradienten
+// (neu1e, aus den ALTEN Ausgabevektoren) wird auf JEDES Kontextwort addiert
+// (word2vec teilt sie nicht durch die Zahl der Kontextwoerter). Das Negativ-Wort
+// wird gezogen; FastTextTrainCBOWStep nimmt es als Argument (deterministisch).
+// context_indices: Zahl int64-Indizes (je 8 Byte). 0 bei Erfolg, -1 bei ungueltigem
+// Index, leerem Kontext oder ohne Vokabular.
+pub fn FastTextTrainCBOW(context_indices: int64, context_count: int64, target_word: int64, lr: f64): int64 {
+    if (ft_vocab_size < 2) { return -1; }
+    return FastTextTrainCBOWStep(context_indices, context_count, target_word,
+                                 FastTextSampleNegative(target_word), lr);
+}
+
+pub fn FastTextTrainCBOWStep(context_indices: int64, context_count: int64, target_word: int64,
+                             negative_word: int64, lr: f64): int64 {
+    if (context_count < 1 || ft_embeddings == 0 || ft_output == 0) { return -1; }
+    if (target_word < 0 || target_word >= ft_vocab_size) { return -1; }
+    if (negative_word < 0 || negative_word >= ft_vocab_size) { return -1; }
+    var j: int64 := 0;
+    while (j < context_count) {
+        var ci: int64 := peek64(context_indices + j * 8);
+        if (ci < 0 || ci >= ft_vocab_size) { return -1; }
+        j += 1;
+    }
+    var h: int64 := FastTextComputeContextVector(0, context_indices, context_count);
+    var neu1e: int64 := alloc(ft_dimension * 8);
+    var d: int64 := 0;
+    while (d < ft_dimension) { pokef64(neu1e + d * 8, 0.0); d += 1; }
+    _ftCbowOut(h, target_word, 1.0, lr, neu1e);
+    _ftCbowOut(h, negative_word, 0.0, lr, neu1e);
+    j := 0;
+    while (j < context_count) {
+        var v: int64 := FastTextGetEmbeddingAt(peek64(context_indices + j * 8));
+        d := 0;
+        while (d < ft_dimension) {
+            pokef64(v + d * 8, peekf64(v + d * 8) + peekf64(neu1e + d * 8));
+            d += 1;
+        }
+        j += 1;
+    }
+    free(h, ft_dimension * 8);
+    free(neu1e, ft_dimension * 8);
+    return 0;
+}
+
+// Ausgabevektor von out_word gegen h; der Gradient auf h (g * u_alt) wird in neu1e gesammelt.
+fn _ftCbowOut(h: int64, out_word: int64, label: f64, lr: f64, neu1e: int64): void {
+    var u: int64 := ft_output + out_word * ft_dimension * 8;
+    var g: f64 := (label - _ftSigmoid(FastTextDotProduct(h, u))) * lr;
+    var d: int64 := 0;
+    while (d < ft_dimension) {
+        var ud: f64 := peekf64(u + d * 8);
+        pokef64(neu1e + d * 8, peekf64(neu1e + d * 8) + g * ud);
+        pokef64(u + d * 8, ud + g * peekf64(h + d * 8));
+        d += 1;
+    }
 }
 
 fn _ftOutUpdate(h: int64, out_word: int64, label: f64, lr: f64): void {
@@ -564,6 +629,15 @@ pub fn FastTextSaveModel(path: pchar): int64 {
     _ftWriteAll(fd, ft_embeddings, ft_vocab_size * ft_dimension * 8);
     _ftWriteAll(fd, ft_output,     ft_vocab_size * ft_dimension * 8);
 
+    // #3365: Klassenmatrix mitschreiben, sonst ging der Klassifikator beim Speichern verloren
+    if (ft_nLabels > 0 && ft_classW != 0) {
+        var th: int64 := alloc(8);
+        poke64(th, ft_nLabels);
+        _ftWriteAll(fd, th, 8);
+        free(th, 8);
+        _ftWriteAll(fd, ft_classW, ft_nLabels * ft_dimension * 8);
+    }
+
     close(fd);
     return 0;
 }
@@ -602,6 +676,21 @@ pub fn FastTextLoad(path: pchar): int64 {
     ft_output     := alloc(embBytes);
     _ftReadAll(fd, ft_embeddings, embBytes);
     _ftReadAll(fd, ft_output,     embBytes);
+
+    // #3365: Anhang mit der Klassenmatrix, falls vorhanden. Kein Anhang = aelteres Format
+    // oder Modell ohne Klassifikator. Ein angefangener Anhang ist ein Fehler.
+    var tb: int64 := alloc(8);
+    var tn: int64 := _ftReadAll(fd, tb, 8);
+    var nl: int64 := peek64(tb);
+    free(tb, 8);
+    if (tn != 0) {
+        var cb: int64 := nl * ndim * 8;
+        if (tn != 8 || nl < 1 || nl > 65536) { close(fd); FastTextFree(); return -1; }
+        var cw: int64 := alloc(cb);
+        if (_ftReadAll(fd, cw, cb) != cb) { free(cw, cb); close(fd); FastTextFree(); return -1; }
+        ft_classW  := cw;
+        ft_nLabels := nl;
+    }
 
     close(fd);
     ft_loaded := 1;

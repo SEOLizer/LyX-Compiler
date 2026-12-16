@@ -707,7 +707,9 @@ Hash functions for data structures, integrity and passwords.
 - `HashSHAKE256(data: pchar, output_bits: int64): int64` - SHAKE256, wie HashSHAKE128
 - `HashSHAKE256Bytes(data: pchar, outBuf: int64, outBytes: int64): bool` - SHAKE256 mit beliebiger Laenge
 - `HashBLAKE3(data: pchar): int64` - BLAKE3 (fast)
-- `HashBLAKE3Hex(data: pchar): pchar` - BLAKE3 as hex
+- `HashBLAKE3Hex(data: pchar): pchar` - BLAKE3 as hex (eigener Puffer, Freigabe mit HashHexFree)
+- `HashScryptBytes(pw, pwLen, salt, saltLen, N, r, p, out, outLen: int64): bool` / `HashScryptStr(pw, salt: pchar, N, r, p, out, outLen): bool` - scrypt nach RFC 7914; false bei ungueltigen Parametern oder > 1 GiB Speicher (128*r*N)
+- `HashArgon2Raw(variant, pw, pwLen, salt, saltLen, secret, secretLen, ad, adLen, t, mKiB, p, out, outLen: int64): bool` / `HashArgon2Str(variant, pw, salt: pchar, t, mKiB, p, out, outLen): bool` - Argon2d (0), Argon2i (1), Argon2id (2) nach RFC 9106 mit frei waehlbaren Parametern; false bei ungueltigen Parametern oder > 1 GiB
 
 ### Non-Cryptographic (Fast)
 - `HashFNV1a32/64(data: pchar): int64` - FNV-1a
@@ -715,11 +717,13 @@ Hash functions for data structures, integrity and passwords.
 - `HashMurmur2(data: pchar, seed: int64): int64` - MurmurHash2
 - `HashMurmur3_32(data: pchar, seed: int64): int64` - MurmurHash3
 - `HashCity32(data: pchar): int64` - CityHash32
-- `HashCity64(data: pchar): int64` - CityHash64
-- `HashCity64Hex(data: pchar): pchar` - CityHash64 as hex
+- `HashCity64(data: pchar): int64` - CityHash64 (Google CityHash v1.1), gegen libabsl_city gemessen
+- `HashCity64WithSeed(data: pchar, seed: int64): int64` - CityHash64WithSeed (seed0 = k2)
+- `HashCity64Hex(data: pchar): pchar` - CityHash64 as 16 hex chars, eigener Puffer, Freigabe mit HashHexFree
 - `HashFarm32(data: pchar): int64` - FarmHash32
-- `HashFarm64(data: pchar): int64` - FarmHash64
-- `HashFarm64Hex(data: pchar): pchar` - FarmHash64 as hex
+- `HashFarm64(data: pchar): int64` - FarmHash64 (farmhashna::Hash64 = Fingerprint64), gegen libfarmhash gemessen
+- `HashFarm64WithSeed(data: pchar, seed: int64): int64` - farmhashna::Hash64WithSeed
+- `HashFarm64Hex(data: pchar): pchar` - FarmHash64 as 16 hex chars, eigener Puffer, Freigabe mit HashHexFree
 - `HashxxHash32(data: pchar): int64` - xxHash32 (XXH32, seed 0)
 - `HashxxHash64(data: pchar): int64` - xxHash64 (XXH64, seed 0)
 - `XXHash32(data: int64, len: int64, seed: int64): int64` - XXH32 over a buffer
@@ -1397,9 +1401,9 @@ HTML utilities for web applications.
 
 ## std/xml.lyx
 
-XML parser and generator. Lesen und Schreiben sind nicht symmetrisch: Attribute
-werden beim Parsen nur fuer das Wurzelelement gelesen (`GetRootAttribute`, #3346),
-Attribute tieferer Elemente sind noch nicht lesbar.
+XML parser and generator. Lesen und Schreiben sind nicht symmetrisch: `ParseString` und
+`XMLToArray` liefern keine Attribute; gelesen werden sie ueber `GetRootAttribute`
+(Wurzel, #3346) und `GetElementAttribute` (beliebiges Element, #3368).
 
 ### Types
 - `XML_NODE_ELEMENT`, `XML_NODE_TEXT`, `XML_NODE_CDATA`, `XML_NODE_COMMENT`
@@ -1407,11 +1411,12 @@ Attribute tieferer Elemente sind noch nicht lesbar.
 ### Parsing
 - `ParseString(input, output: pchar): int64` - Parse XML
 - `GetRootAttribute(input, name, output: pchar, outMax: int64): int64` - Attribut des Wurzelelements (Name exakt); Laenge des Werts, 0 leer, -1 fehlt, -2 Puffer zu klein, -3 unbekannte Entity, -4 Fehler im Starttag (#3346)
+- `GetElementAttribute(input, path, name, output: pchar, outMax: int64): int64` - Attribut eines beliebigen Elements; `path` = Elementnamen ab der Wurzel mit `/` (`root/list/item`), letztes Glied optional `[n]` (n ab 1, Dokumentreihenfolge); wie GetRootAttribute, dazu -5 = Element nicht gefunden (#3368)
 - `XMLToArray(xml, output: pchar, outMax: int64): int64` - XML in eine flache Folge von Name/Text-Paaren; Zahl der Eintraege, 0 ungueltig, -1 Puffer zu klein (#2971)
 
 ### Generation
 - `WriteDeclaration(output, version, encoding: pchar): int64` - XML declaration
-- `WriteElement(output, tagName, attrs, attrCount, text, indent: pchar): int64` - Write element
+- `WriteElement(output, tagName, attrs, attrCount, text, indent: pchar): int64` - Write element; Attributwerte (je 64 Byte im 128-Byte-Slot) werden selbst maskiert (`& < > "`), der Text nicht (#3368)
 - `WriteDocument(output, rootName, rootText, version, encoding: pchar): int64` - Complete document
 
 ### Escaping
@@ -1447,9 +1452,11 @@ YAML parser and generator for configuration files.
 - `GetInt(doc, path: pchar, default: int64): int64` - Integer value
 - `GetFloat(doc, path: pchar, default: f64): f64` - Float value
 - `GetBool(doc, path: pchar, default: bool): bool` - Boolean value
-- `GetArray(doc, path: pchar): int64` - Block-Folge als Unterdokument mit den Schluesseln `"0"`, `"1"`, ...; lesen mit `GetString(arr, "0", default)`, Laenge mit `GetArrayLen(doc, path)`. 0 bei fehlendem Pfad oder leerem Wert (#3346)
-- `GetObject(doc, path: pchar): int64` - Block-Abbildung als Unterdokument (`GetString(obj, "k", default)`, auch `"n.deep"`); 0 wie bei GetArray (#3346)
-- `YAML_FEHLER` (-1, #3346) bei Flow-Stil (`[..]`, `{..}`), einem Skalar am Pfad, einer Folge statt Abbildung (und umgekehrt), verschachtelten Folgeneintraegen und uneinheitlicher Einrueckung. Eine Folge ohne Einrueckung unter dem Schluessel (`key:` gefolgt von `- a` auf gleicher Ebene) wird gelesen. Ein Fehlerwert als Dokument an einen Leser bricht laut ab (`panic`).
+- `GetArray(doc, path: pchar): int64` - Block- oder Flow-Folge (`[a, b]`) als Unterdokument mit den Schluesseln `"0"`, `"1"`, ...; lesen mit `GetString(arr, "0", default)`, Laenge mit `GetArrayLen(doc, path)`. 0 bei fehlendem Pfad oder leerem Wert (#3346)
+- `GetObject(doc, path: pchar): int64` - Block- oder Flow-Abbildung (`{k: v}`) als Unterdokument (`GetString(obj, "k", default)`, auch `"n.deep"`); 0 wie bei GetArray (#3346)
+- `YAML_FEHLER` (-1, #3346) bei einem Skalar am Pfad, einer Folge statt Abbildung (und umgekehrt, auch bei Flow-Stil), verschachtelten Block-Folgeneintraegen, uneinheitlicher Einrueckung und kaputtem Flow-Stil (Klammer nie geschlossen, leerer Eintrag `[a,,b]`, Paar in der Folge `[a: b]`, Text hinter der Klammer, Kommentar INNERHALB der Klammer). Flow-Stil (#3368): Werte bleiben roh, ein verschachtelter Flow-Wert wird mit GetArray/GetObject auf dem Unterdokument weitergelesen; mehrzeilig moeglich; `GetArrayLen` zaehlt auch `[a, b]`; Pfade (`a.b`) steigen nicht in Flow-Abbildungen ab. Eine Folge ohne Einrueckung unter dem Schluessel (`key:` gefolgt von `- a` auf gleicher Ebene) wird gelesen. Ein Fehlerwert als Dokument an einen Leser bricht laut ab (`panic`).
+
+- `GetKeys(doc, path, output: pchar, max_count: int64): int64` - Schluessel der Abbildung unter `path` (0 oder "" = oberste Ebene), als aufeinanderfolgende NUL-Zeichenketten; Anzahl, 0 bei fehlendem Pfad, YAML_FEHLER bei Skalar/Folge am Pfad (#3368)
 
 ### Setters
 - `SetString(doc, path, value: pchar): void` - Set string

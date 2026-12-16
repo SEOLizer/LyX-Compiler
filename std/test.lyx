@@ -1480,21 +1480,45 @@ fn _ksMtwCdf(n: int64, d: f64): f64 {
     }
     i := i + 1;
   }
-  // H^n durch Quadrieren: R = Einheit, B = H
+  // H^n durch Quadrieren: R = Einheit, B = H. Skalierung wie scipy _kolmogn_DMTW: ueberschreitet
+  // B[k-1][k-1] den Betrag 2^128, wird B durch 2^128 geteilt und der Zaehler bexp um 1 erhoeht
+  // (Einheit 2^128); rexp fuehrt den Zaehler von R. Ohne das laeuft H^n fuer grosse n ueber.
   i := 0;
   while (i < m * m) { pokef64(R + i * 8, 0.0); i := i + 1; }
   i := 0;
   while (i < m) { pokef64(R + (i * m + i) * 8, 1.0); i := i + 1; }
   _ksCopy(H, B, m);
   var e: int64 = n;
+  var e128: f64 = 1.0;   // 2^128 durch exaktes Verdoppeln (kein langes Literal)
+  var q2: int64 = 0;
+  while (q2 < 128) { e128 := e128 * 2.0; q2 := q2 + 1; }
+  var bexp: int64 = 0;
+  var rexp: int64 = 0;
   while (e > 0) {
-    if (e % 2 == 1) { _ksMul(R, B, T, m); _ksCopy(T, R, m); }
+    if (e % 2 == 1) { _ksMul(R, B, T, m); _ksCopy(T, R, m); rexp := rexp + bexp; }
     e := e / 2;
-    if (e > 0) { _ksMul(B, B, T, m); _ksCopy(T, B, m); }
+    if (e > 0) {
+      _ksMul(B, B, T, m); _ksCopy(T, B, m);
+      bexp := bexp * 2;
+      if (AbsF64(peekf64(B + ((k - 1) * m + (k - 1)) * 8)) > e128) {
+        i := 0;
+        while (i < m * m) { pokef64(B + i * 8, peekf64(B + i * 8) / e128); i := i + 1; }
+        bexp := bexp + 1;
+      }
+    }
   }
   var s: f64 = peekf64(R + ((k - 1) * m + (k - 1)) * 8);
   i := 1;
-  while (i <= n) { s := s * (i as f64) / (n as f64); i := i + 1; }
+  while (i <= n) {
+    s := s * (i as f64) / (n as f64);
+    if (AbsF64(s) < 1.0 / e128) {
+      s := s * e128;   // 2^128, exakt
+      rexp := rexp - 1;
+    }
+    i := i + 1;
+  }
+  while (rexp > 0) { s := s * e128; rexp := rexp - 1; }
+  while (rexp < 0) { s := s / e128; rexp := rexp + 1; }
   free(H, sz);
   free(R, sz);
   free(B, sz);
@@ -1502,16 +1526,156 @@ fn _ksMtwCdf(n: int64, d: f64): f64 {
   return _maxF(0.0, _minF(1.0, s));
 }
 
-// Pr(D_n <= d) exakt, Zugang fuer Pruefungen (wie scipy.stats.kstwo.cdf, n <= 140)
+// log(n! / n^n) nach Stirling, n * log(n) vorab herausgekuerzt (wie scipy
+// _log_nfactorial_div_n_pow_n); Fehler unter 1/(1680 n^7), fuer n > 140 unter 1e-18.
+fn _ksLogFactDivPow(n: int64): f64 {
+  var nf: f64 = n as f64;
+  return 0.5 * MxLog(2.0 * 3.141592653589793 * nf) - nf + 1.0 / (12.0 * nf)
+         - 1.0 / (360.0 * nf * nf * nf) + 1.0 / (1260.0 * nf * nf * nf * nf * nf);
+}
+
+// Einseitige Smirnov-Verteilung P(D+_n >= x) = x * sum_{j=0}^{floor(n (1-x))}
+// C(n,j) (x + j/n)^(j-1) (1 - x - j/n)^(n-j), im Log-Raum (alle Summanden positiv, keine
+// Ausloeschung). Entspricht scipy.special.smirnov(n, x).
+// shortcut: lgamma-frei ueber Summe von Logarithmen, relativer Fehler ~ n * 1e-16, genau
+// genug bis n ~ 1e6; darueber braeuchte es scipys Reihenentwicklung.
+fn _ksSmirnov(n: int64, x: f64): f64 {
+  var nf: f64 = n as f64;
+  var jmax: int64 = (nf * (1.0 - x)) as int64;
+  var lc: f64 = 0.0;
+  var sum: f64 = 0.0;
+  var j: int64 = 0;
+  while (j <= jmax) {
+    var a: f64 = x + (j as f64) / nf;
+    var b: f64 = 1.0 - a;
+    if (b <= 0.0) { break; }
+    var lt: f64 = lc + ((j - 1) as f64) * MxLog(a) + ((n - j) as f64) * MxLog(b);
+    sum := sum + MxExp(lt);
+    lc := lc + MxLog((nf - (j as f64)) / ((j + 1) as f64));
+    j := j + 1;
+  }
+  return _minF(1.0, x * sum);
+}
+
+// Pelz-Good-Naeherung an P(D_n <= x) (Pelz, Good 1976), Zeile fuer Zeile wie scipy
+// _kolmogn_PelzGood: K0(z) + K1(z)/sqrt(n) + K2(z)/n + K3(z)/n^1.5, z = x sqrt(n).
+fn _ksPelzGood(n: int64, x: f64): f64 {
+  if (x <= 0.0) { return 0.0; }
+  if (x >= 1.0) { return 1.0; }
+  var pi: f64 = 3.141592653589793;
+  var pi2: f64 = pi * pi;
+  var pi4: f64 = pi2 * pi2;
+  var pi6: f64 = pi4 * pi2;
+  var sqrt2pi: f64 = SqrtF64(2.0 * pi);
+  var z: f64 = SqrtF64(n as f64) * x;
+  var z2: f64 = z * z;
+  var z3: f64 = z2 * z;
+  var z4: f64 = z2 * z2;
+  var z6: f64 = z4 * z2;
+  var z8: f64 = z4 * z4;
+  var qlog: f64 = 0.0 - pi2 / 8.0 / z2;
+  if (qlog < -708.0) { return 0.0; }
+  var q: f64 = MxExp(qlog);
+  var k1a: f64 = 0.0 - z2;
+  var k1b: f64 = pi2 / 4.0;
+  var k2a: f64 = 6.0 * z6 + 2.0 * z4;
+  var k2b: f64 = (2.0 * z4 - 5.0 * z2) * pi2 / 4.0;
+  var k2c: f64 = pi4 * (1.0 - 2.0 * z2) / 16.0;
+  var k3d: f64 = pi6 * (5.0 - 30.0 * z2) / 64.0;
+  var k3c: f64 = pi4 * (212.0 * z4 - 60.0 * z2) / 16.0;
+  var k3b: f64 = pi2 * (135.0 * z4 - 96.0 * z6) / 4.0;
+  var k3a: f64 = 0.0 - 30.0 * z6 - 90.0 * z8;
+  var c0: f64 = 0.0;
+  var c1: f64 = 0.0;
+  var c2: f64 = 0.0;
+  var c3: f64 = 0.0;
+  var maxk: int64 = CeilF64(16.0 * z / pi) as int64;
+  var k: int64 = maxk;
+  while (k >= 1) {
+    var m: f64 = (2 * k - 1) as f64;
+    var m2: f64 = m * m;
+    var m4: f64 = m2 * m2;
+    var m6: f64 = m4 * m2;
+    var qp: f64 = MxExp(qlog * 8.0 * (k as f64));
+    c0 := c0 * qp + 1.0;
+    c1 := c1 * qp + (k1a + k1b * m2);
+    c2 := c2 * qp + (k2a + k2b * m2 + k2c * m4);
+    c3 := c3 * qp + (k3a + k3b * m2 + k3c * m4 + k3d * m6);
+    k := k - 1;
+  }
+  c0 := c0 * q * sqrt2pi / z;
+  c1 := c1 * q * sqrt2pi / (6.0 * z4);
+  c2 := c2 * q * sqrt2pi / (72.0 * z4 * z3);
+  c3 := c3 * q * sqrt2pi / (6480.0 * z8 * z2);
+  // Zweite Summe ueber alle ganzen k: K2: pi^2 k^2 q^(k^2); K3: (3 pi^2 k^2 z^2 - pi^4 k^4) q^(k^2)
+  var sqrt3z: f64 = SqrtF64(3.0) * z;
+  var e2: f64 = 0.0;
+  var e3: f64 = 0.0;
+  k := maxk;
+  while (k >= 1) {
+    var kf: f64 = k as f64;
+    var k2: f64 = kf * kf;
+    var qpw: f64 = MxExp(0.0 - pi2 / 2.0 / z2 * k2);
+    e2 := e2 + k2 * qpw;
+    e3 := e3 + (sqrt3z + pi * kf) * (sqrt3z - pi * kf) * k2 * qpw;
+    k := k - 1;
+  }
+  c2 := c2 + e2 * pi2 * sqrt2pi / (-36.0 * z3);
+  c3 := c3 + e3 * pi2 * sqrt2pi / (216.0 * z6);
+  var nf: f64 = n as f64;
+  var sn: f64 = SqrtF64(nf);
+  return c0 + c1 / sn + c2 / nf + c3 / (nf * sn);
+}
+
+fn _ksClip(p: f64): f64 { return _maxF(0.0, _minF(1.0, p)); }
+
+// P(D_n <= x) (sf = false) bzw. P(D_n > x) (sf = true) fuer n > 140, die Fallunterscheidung von
+// scipy _kolmogn (Simard, L'Ecuyer 2011) fuer n > 140: Ruben-Gambino am Rand, 2 * smirnov im Auslaeufer,
+// skalierte Durbin-Matrix (MTW) bei n x^1.5 <= 1.4, sonst Pelz-Good. Der sf-Zweig rechnet den Auslaeufer
+// (n x^2 >= 2.2) direkt und nicht als 1 - cdf, damit kleine p-Werte nicht in der Rundung verschwinden.
+fn _ksKolmognBig(n: int64, x: f64, sf: bool): f64 {
+  var nf: f64 = n as f64;
+  var cdf: f64 = 0.0;
+  if (x >= 1.0) { cdf := 1.0; }
+  else if (x <= 0.0) { cdf := 0.0; }
+  else {
+    var t: f64 = nf * x;
+    if (t <= 1.0) {
+      if (t > 0.5) { cdf := MxExp(_ksLogFactDivPow(n) + nf * MxLog(2.0 * t - 1.0)); }
+    } else if (t >= nf - 1.0) {
+      var pr: f64 = 2.0 * MxPow(1.0 - x, nf);
+      if (sf) { return _ksClip(pr); }
+      cdf := 1.0 - pr;
+    } else if (x >= 0.5) {
+      var pr2: f64 = 2.0 * _ksSmirnov(n, x);
+      if (sf) { return _ksClip(pr2); }
+      cdf := 1.0 - pr2;
+    } else {
+      var nx2: f64 = t * x;
+      if (sf && nx2 >= 370.0) { return 0.0; }
+      if (sf && nx2 >= 2.2) { return _ksClip(2.0 * _ksSmirnov(n, x)); }
+      if (nx2 >= 18.0) { cdf := 1.0; }
+      else if (n <= 100000 && nf * MxPow(x, 1.5) <= 1.4) { cdf := _ksMtwCdf(n, x); }
+      else { cdf := _ksPelzGood(n, x); }
+    }
+  }
+  cdf := _ksClip(cdf);
+  if (sf) { return 1.0 - cdf; }
+  return cdf;
+}
+
+// Pr(D_n <= d) wie scipy.stats.kstwo.cdf: n <= 140 exakt (Marsaglia-Tsang-Wang), darueber die
+// Fallunterscheidung von scipy (Pelz-Good bzw. skalierte MTW-Potenz, siehe _ksKolmognBig).
 pub fn TestKstwoCdf(n: int64, d: f64): f64 {
-  if (n < 1 || n > 140) { _tFail("kstwo: n ausserhalb 1..140"c); }
+  if (n < 1) { _tFail("kstwo: n < 1"c); }
+  if (n > 140) { return _ksKolmognBig(n, d, false); }
   return _ksMtwCdf(n, d);
 }
 
 // Zweistichproben-KS wie scipy ks_2samp(method='asymp'): p = kstwo.sf(D, round(n_eff)) mit
 // n_eff = m n / (m + n) OHNE Wurzel. Rundung wie np.round (bei .5 zur geraden Zahl).
-// Ueber n_eff = 140 bricht die Funktion ab: scipy nimmt dort eine andere Naeherung
-// (PelzGood), die hier nicht umgesetzt ist. Die Grenze ist ein Fehler, kein Default.
+// Ueber n_eff = 140 rechnet die Funktion wie scipy (Pelz-Good bzw. skalierte Potenz, siehe
+// _ksKolmognBig); die Naeherung weicht dort bis etwa 1e-7 von der exakten Verteilung ab, so wie scipy.
 pub fn TestKolmogorovSmirnov2Kstwo(x: int64, nx: int64, y: int64, ny: int64): int64 {
   if (nx < 1 || ny < 1) { _tFail("KS: leere Gruppe"c); }
   var dmax: f64 = _ks2Stat(x, nx, y, ny);
@@ -1525,9 +1689,11 @@ pub fn TestKolmogorovSmirnov2Kstwo(x: int64, nx: int64, y: int64, ny: int64): in
   if (frac > 0.5) { nr := fl + 1; }
   if (frac == 0.5 && fl % 2 == 1) { nr := fl + 1; }
   if (nr < 1) { _tFail("KS kstwo: round(n_eff) < 1"c); }
-  if (nr > 140) { _tFail("KS kstwo: round(n_eff) > 140 nicht umgesetzt (scipy nutzt dort PelzGood)"c); }
   var res: int64 = TestResultNew();
-  _setStat(res, dmax, 1.0 - _ksMtwCdf(nr, dmax), 0.0, 0.0);
+  var pv: f64 = 0.0;
+  if (nr > 140) { pv := _ksKolmognBig(nr, dmax, true); }
+  else { pv := 1.0 - _ksMtwCdf(nr, dmax); }
+  _setStat(res, dmax, pv, 0.0, 0.0);
   return res;
 }
 

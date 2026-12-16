@@ -25,6 +25,7 @@ import std.net.socket;
 import std.net.dns;
 import std.net.types;
 import std.hash;
+import std.crypto.sha256;
 import std.crypto.rand;
 
 // SIP port
@@ -774,11 +775,12 @@ pub fn SIPReceive(conn: SIPConn): int64 {
 }
 
 // ── Digest-Authentisierung (RFC 2617, MD5) — #3348 ─────────────────────────
-// Nur MD5 und qop=auth. SHA-256 (RFC 7616) ist NICHT umgesetzt: ein anderer
-// Algorithmus wird mit SIP_ERR_ALGORITHMUS abgewiesen, nicht stillschweigend
-// durch MD5 ersetzt.
-pub con SIP_ERR_ALGORITHMUS: int64 := -5;  // Algorithmus ausser MD5
-pub con SIP_ERR_QOP: int64 := -6;          // qop ohne auth
+// MD5 (RFC 2617) und SHA-256 (RFC 7616), qop=auth und qop=auth-int. Jeder andere
+// Algorithmus (SHA-512-256, *-sess) wird mit SIP_ERR_ALGORITHMUS abgewiesen,
+// nicht stillschweigend durch MD5 ersetzt; ein qop ohne auth/auth-int mit
+// SIP_ERR_QOP. Bei auth-int geht der Hash des Rumpfes in HA2 ein (RFC 7616 3.4.3).
+pub con SIP_ERR_ALGORITHMUS: int64 := -5;  // Algorithmus ausser MD5 und SHA-256
+pub con SIP_ERR_QOP: int64 := -6;          // qop ohne auth und auth-int
 pub con SIP_ERR_CHALLENGE: int64 := -7;    // 401/407 ohne verwertbare Digest-Challenge
 
 // MD5 ueber len Byte, Digest nach out (16 Byte). Der Kontext ist 112 Byte
@@ -816,28 +818,49 @@ pub fn SIPMd5Hex(data: int64, len: int64): int64 {
   return h;
 }
 
-// Digest-Antwort nach RFC 2617 §3.2.2. qop == 0 heisst: ohne qop.
-// Rueckgabe: 33-Byte-Hex (munmap(p, 33)), 0 bei Speichermangel.
-//   HA1      = MD5(user:realm:pass)
-//   HA2      = MD5(method:uri)
-//   response = MD5(HA1:nonce:nc:cnonce:qop:HA2)   bzw. MD5(HA1:nonce:HA2)
-pub fn SIPDigestResponse(user: pchar, realm: pchar, pass: pchar, method: pchar, uri: pchar,
-                         nonce: pchar, nc: pchar, cnonce: pchar, qop: pchar): int64 {
+// Hex-Hash (alg 0 = MD5, 33 Byte; 1 = SHA-256, 65 Byte), NUL-terminiert.
+fn _sipHashHex(alg: int64, data: int64, len: int64): int64 {
+  if (alg == 1) {
+    var h: int64 := mmap(0, 65, PROT_RW, MAP_ANON, FD_NONE, 0);
+    if (h == 0) { return 0; }
+    SHA256Hex(data, len, h);
+    return h;
+  }
+  return SIPMd5Hex(data, len);
+}
+
+fn _sipHashFrei(alg: int64, h: int64): void {
+  if (h == 0) { return; }
+  if (alg == 1) { munmap(h, 65); } else { munmap(h, 33); }
+}
+
+// Digest-Antwort nach RFC 2617 §3.2.2 / RFC 7616 §3.4.1. qop == 0 heisst: ohne qop.
+// alg: 0 = MD5, 1 = SHA-256. body/bodyLen gehen nur bei qop "auth-int" ein.
+// Rueckgabe: Hex (MD5 33 Byte, SHA-256 65 Byte; munmap), 0 bei Speichermangel.
+//   HA1      = H(user:realm:pass)
+//   HA2      = H(method:uri)             bzw. H(method:uri:H(body)) bei auth-int
+//   response = H(HA1:nonce:nc:cnonce:qop:HA2)   bzw. H(HA1:nonce:HA2)
+pub fn SIPDigestResponseEx(alg: int64, user: pchar, realm: pchar, pass: pchar, method: pchar,
+                           uri: pchar, nonce: pchar, nc: pchar, cnonce: pchar, qop: pchar,
+                           body: int64, bodyLen: int64): int64 {
   var buf: int64 := mmap(0, 2048, PROT_RW, MAP_ANON, FD_NONE, 0);
-  var d: int64 := mmap(0, 16, PROT_RW, MAP_ANON, FD_NONE, 0);
-  if (buf == 0 || d == 0) { return 0; }
+  if (buf == 0) { return 0; }
 
   var p: int64 := 0;
   p := SIPWriteStr(buf, p, user);  p := SIPWriteStr(buf, p, ":");
   p := SIPWriteStr(buf, p, realm); p := SIPWriteStr(buf, p, ":");
   p := SIPWriteStr(buf, p, pass);
-  _sipMd5(buf, p, d);
-  var ha1: int64 := _sipHex16(d);
+  var ha1: int64 := _sipHashHex(alg, buf, p);
 
   p := SIPWriteStr(buf, 0, method); p := SIPWriteStr(buf, p, ":");
   p := SIPWriteStr(buf, p, uri);
-  _sipMd5(buf, p, d);
-  var ha2: int64 := _sipHex16(d);
+  if (qop != 0 && StrCmp(qop, "auth-int") == 0) {
+    var hb: int64 := _sipHashHex(alg, body, bodyLen);
+    p := SIPWriteStr(buf, p, ":");
+    p := SIPWriteStr(buf, p, hb as pchar);
+    _sipHashFrei(alg, hb);
+  }
+  var ha2: int64 := _sipHashHex(alg, buf, p);
 
   p := SIPWriteStr(buf, 0, ha1 as pchar); p := SIPWriteStr(buf, p, ":");
   p := SIPWriteStr(buf, p, nonce); p := SIPWriteStr(buf, p, ":");
@@ -847,11 +870,16 @@ pub fn SIPDigestResponse(user: pchar, realm: pchar, pass: pchar, method: pchar, 
     p := SIPWriteStr(buf, p, qop); p := SIPWriteStr(buf, p, ":");
   }
   p := SIPWriteStr(buf, p, ha2 as pchar);
-  _sipMd5(buf, p, d);
-  var resp: int64 := _sipHex16(d);
+  var resp: int64 := _sipHashHex(alg, buf, p);
 
-  munmap(buf, 2048); munmap(d, 16); munmap(ha1, 33); munmap(ha2, 33);
+  munmap(buf, 2048); _sipHashFrei(alg, ha1); _sipHashFrei(alg, ha2);
   return resp;
+}
+
+// MD5, ohne Rumpf: die Form aus #3348 (RFC 2617 §3.5).
+pub fn SIPDigestResponse(user: pchar, realm: pchar, pass: pchar, method: pchar, uri: pchar,
+                         nonce: pchar, nc: pchar, cnonce: pchar, qop: pchar): int64 {
+  return SIPDigestResponseEx(0, user, realm, pass, method, uri, nonce, nc, cnonce, qop, 0, 0);
 }
 
 // Wert eines Parameters key="..." oder key=... aus einer Challenge. Liefert
@@ -900,8 +928,50 @@ fn _sipParamFrei(p: int64): void {
   if (p != 0) { munmap(p, SIPStrLen(p as pchar) + 1); }
 }
 
-// Prueft die Challenge: Digest, Algorithmus MD5 (oder keiner), qop auth.
-// Liefert 0 oder einen SIP_ERR_*-Wert.
+// 1, wenn die kommagetrennte Liste qop das Wort tok enthaelt (Leerzeichen um die
+// Woerter zaehlen nicht mit). Ganze Woerter: "auth" trifft nicht "auth-int".
+fn _sipQopHat(qop: int64, tok: pchar): int64 {
+  var n: int64 := SIPStrLen(qop as pchar);
+  var tl: int64 := SIPStrLen(tok);
+  var i: int64 := 0;
+  while (i < n) {
+    while (i < n && peek8(qop + i) == 32) { i += 1; }
+    var st: int64 := i;
+    while (i < n && peek8(qop + i) != 44) { i += 1; }
+    var en: int64 := i;
+    while (en > st && peek8(qop + en - 1) == 32) { en -= 1; }
+    if (en - st == tl) {
+      var same: int64 := 1;
+      var j: int64 := 0;
+      while (j < tl) { if (peek8(qop + st + j) != peek8((tok as int64) + j)) { same := 0; break; } j += 1; }
+      if (same == 1) { return 1; }
+    }
+    i += 1;   // das Komma
+  }
+  return 0;
+}
+
+// Gewaehlter Algorithmus der (geprueften) Challenge: 0 = MD5 (auch ohne Angabe), 1 = SHA-256.
+fn _sipAlgWahl(chal: int64): int64 {
+  var alg: int64 := _sipParam(chal, "algorithm");
+  var r: int64 := 0;
+  if (alg != 0) {
+    if (StrCmp(alg as pchar, "SHA-256") == 0) { r := 1; }
+    _sipParamFrei(alg);
+  }
+  return r;
+}
+
+// Gewaehltes qop: 0 = keines, 1 = auth (bevorzugt), 2 = auth-int; -1 = keines davon anbietbar.
+fn _sipQopWahl(qop: int64): int64 {
+  if (qop == 0) { return 0; }
+  if (_sipQopHat(qop, "auth") == 1) { return 1; }
+  if (_sipQopHat(qop, "auth-int") == 1) { return 2; }
+  return -1;
+}
+
+// Prueft die Challenge: Digest, Algorithmus MD5 oder SHA-256 (oder keiner),
+// qop mit auth oder auth-int. Liefert 0 oder einen SIP_ERR_*-Wert.
 fn _sipChallengePruefen(chal: int64): int64 {
   if (SIPStrLen(chal as pchar) < 7) { return SIP_ERR_CHALLENGE; }
   var schema: int64 := mmap(0, 8, PROT_RW, MAP_ANON, FD_NONE, 0);
@@ -918,16 +988,15 @@ fn _sipChallengePruefen(chal: int64): int64 {
   if (alg != 0) {
     var ok: int64 := 0;
     if (StrCmp(alg as pchar, "MD5") == 0) { ok := 1; }
+    if (StrCmp(alg as pchar, "SHA-256") == 0) { ok := 1; }
     _sipParamFrei(alg);
     if (ok == 0) { return SIP_ERR_ALGORITHMUS; }
   }
   var qop: int64 := _sipParam(chal, "qop");
   if (qop != 0) {
-    var ok2: int64 := 0;
-    if (StrCmp(qop as pchar, "auth") == 0) { ok2 := 1; }
-    if (SIPStrLen(qop as pchar) > 5 && peek8(qop + 4) == 44) { ok2 := 1; }   // "auth,..." — auth steht vorn
+    var w: int64 := _sipQopWahl(qop);
     _sipParamFrei(qop);
-    if (ok2 == 0) { return SIP_ERR_QOP; }
+    if (w < 0) { return SIP_ERR_QOP; }
   }
   return 0;
 }
@@ -944,12 +1013,16 @@ fn _sipAuthZeile(name: pchar, chal: int64, user: pchar, pass: pchar, uri: pchar,
     _sipParamFrei(realm); _sipParamFrei(nonce); _sipParamFrei(opaque); _sipParamFrei(qop);
     return 0;
   }
-  // "auth,auth-int" -> wir nutzen nur auth
+  // auth wird vorgezogen; nur auth-int, wenn der Server nichts anderes anbietet.
   var qopWert: pchar := 0 as pchar;
-  if (qop != 0) { qopWert := "auth"; }
+  var qw: int64 := _sipQopWahl(qop);
+  if (qw == 1) { qopWert := "auth"; }
+  if (qw == 2) { qopWert := "auth-int"; }
+  var alg: int64 := _sipAlgWahl(chal);
   var nc: pchar := "00000001";
-  var resp: int64 := SIPDigestResponse(user, realm as pchar, pass, "REGISTER", uri,
-                                       nonce as pchar, nc, cnonce, qopWert);
+  // REGISTER traegt keinen Rumpf: bei auth-int geht der Hash des leeren Rumpfes ein.
+  var resp: int64 := SIPDigestResponseEx(alg, user, realm as pchar, pass, "REGISTER", uri,
+                                         nonce as pchar, nc, cnonce, qopWert, nonce, 0);
   var z: int64 := mmap(0, 2048, PROT_RW, MAP_ANON, FD_NONE, 0);
   var p: int64 := 0;
   p := SIPWriteStr(z, p, name); p := SIPWriteStr(z, p, ": Digest username=\"");
@@ -957,20 +1030,22 @@ fn _sipAuthZeile(name: pchar, chal: int64, user: pchar, pass: pchar, uri: pchar,
   p := SIPWriteStr(z, p, realm as pchar); p := SIPWriteStr(z, p, "\", nonce=\"");
   p := SIPWriteStr(z, p, nonce as pchar); p := SIPWriteStr(z, p, "\", uri=\"");
   p := SIPWriteStr(z, p, uri); p := SIPWriteStr(z, p, "\", response=\"");
-  p := SIPWriteStr(z, p, resp as pchar); p := SIPWriteStr(z, p, "\", algorithm=MD5");
+  p := SIPWriteStr(z, p, resp as pchar);
+  if (alg == 1) { p := SIPWriteStr(z, p, "\", algorithm=SHA-256"); } else { p := SIPWriteStr(z, p, "\", algorithm=MD5"); }
   if (opaque != 0) {
     p := SIPWriteStr(z, p, ", opaque=\"");
     p := SIPWriteStr(z, p, opaque as pchar); p := SIPWriteStr(z, p, "\"");
   }
   if (qop != 0) {
-    p := SIPWriteStr(z, p, ", qop=auth, nc=00000001, cnonce=\"");
+    p := SIPWriteStr(z, p, ", qop="); p := SIPWriteStr(z, p, qopWert);
+    p := SIPWriteStr(z, p, ", nc=00000001, cnonce=\"");
     p := SIPWriteStr(z, p, cnonce); p := SIPWriteStr(z, p, "\"");
   }
   p := SIPWriteStr(z, p, "\r\n");
   poke8(z + p, 0);
 
   _sipParamFrei(realm); _sipParamFrei(nonce); _sipParamFrei(opaque); _sipParamFrei(qop);
-  munmap(resp, 33);
+  _sipHashFrei(alg, resp);
   return z;
 }
 

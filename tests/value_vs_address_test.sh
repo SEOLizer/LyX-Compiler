@@ -179,10 +179,11 @@ fn main(): int64 {
 nan"
 
 # Ein Betrag ab 2^63 traegt keine Ziffernfolge in den 32-Byte-Puffer. Statt
-# einer erfundenen Zahl (vorher `9223372036854775808.<0xFF>75808`) steht dort
-# ein Wort, das man nicht mit einem Messwert verwechselt.
-out "nicht darstellbarer Betrag wird benannt" 'import std.io;
-fn main(): int64 { PrintLn(FloatToStr(1.0e30)); return 0; }' "overflow"
+# einer erfundenen Zahl (vorher `9223372036854775808.<0xFF>75808`) steht dort,
+# seit #3300, die normierte Form von FloatToStr(x, 6) aus std/io.lyx (bis
+# 1.3.5F das Wort "overflow").
+out "nicht darstellbarer Betrag wird normiert" 'import std.io;
+fn main(): int64 { PrintLn(FloatToStr(1.0e30)); return 0; }' "1.000000e30"
 
 out "gewoehnliche Werte unveraendert" 'import std.io;
 fn main(): int64 {

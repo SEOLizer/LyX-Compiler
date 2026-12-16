@@ -401,8 +401,9 @@ fn _yamlSub(doc: int64, path: pchar, art: int64): int64 {
     free(box, 8);
     if (vstart < 0) { return 0; }
     var first: int64 := StrCharAt(content, vstart);
-    // Flow-Stil, Skalar am Pfad: kein Block, also YAML_FEHLER statt einer leeren Folge.
-    if (first == 91 || first == 123) { return YAML_FEHLER; }
+    // #3368: Flow-Stil ([a, b], {k: v}) wird gelesen; Skalar am Pfad: kein Block,
+    // also YAML_FEHLER statt einer leeren Folge.
+    if (first == 91 || first == 123) { return _yamlFlowSub(content, clen, vstart, art); }
     if (first != 0 && first != 10 && first != 13 && first != 35) { return YAML_FEHLER; }
     if (zeile < 0) { return 0; }
     var eInd: int64 := _yamlIndentAt(content, zeile, clen);
@@ -429,6 +430,192 @@ fn _yamlSub(doc: int64, path: pchar, art: int64): int64 {
     var out: int64 := alloc(n + 1);
     if (out == 0) { return 0; }
     _yamlBlockText(content, from, bis, cInd, art, out);
+    StrSetChar(out as pchar, n, 0);
+    return out;
+}
+
+// ----------------------------------------------------------------------------
+// #3368: Flow-Stil lesen
+// ----------------------------------------------------------------------------
+// "[a, b]" und "{k: v}" werden wie ein Block als Unterdokument geliefert: Folge
+// als "0: a", "1: b", Abbildung als "k: v" je Zeile. Die Werte bleiben ROH --
+// ein verschachtelter Flow-Wert ("[1, 2]") steht als Text im Unterdokument und
+// wird mit GetArray/GetObject auf dem Unterdokument weiter gelesen. Gelesen wird
+// ueber Zeilen hinweg bis zur passenden Klammer. Grenzen (shortcut): Kommentare INNERHALB der Klammer, Anker,
+// Tags und "? komplexe Schluessel" werden nicht gedeutet; Pfade ("a.b") steigen
+// nicht in Flow-Abbildungen ab, dafuer GetObject und dann GetString.
+
+fn _yamlFlowWs(c: int64): bool { return c == 32 || c == 9 || c == 10 || c == 13; }
+
+// Position der zum Anfang oeffnenden Klammer gehoerenden schliessenden, oder -1
+// (unausgeglichen). Zeichenketten in '...' und "..." und Kommentare im Innern
+// (# nach Leerraum) sind nicht unterstuetzt und ergeben -1.
+fn _yamlFlowClose(content: pchar, clen: int64, open: int64): int64 {
+    var depth: int64 := 0;
+    var i: int64 := open;
+    while (i < clen) {
+        var c: int64 := StrCharAt(content, i);
+        if (c == 34) {
+            i := i + 1;
+            while (i < clen && StrCharAt(content, i) != 34) {
+                if (StrCharAt(content, i) == 92) { i := i + 1; }
+                i := i + 1;
+            }
+            if (i >= clen) { return 0 - 1; }
+        } else if (c == 39) {
+            i := i + 1;
+            while (i < clen && StrCharAt(content, i) != 39) { i := i + 1; }
+            if (i >= clen) { return 0 - 1; }
+        } else if (c == 35 && i > open && _yamlFlowWs(StrCharAt(content, i - 1))) {
+            return 0 - 1;   // shortcut: Kommentar INNERHALB der Klammer wird laut abgewiesen
+        } else if (c == 91 || c == 123) {
+            depth := depth + 1;
+        } else if (c == 93 || c == 125) {
+            depth := depth - 1;
+            if (depth == 0) { return i; }
+            if (depth < 0) { return 0 - 1; }
+        }
+        i := i + 1;
+    }
+    return 0 - 1;
+}
+
+// Schreibt den Rohtext [s,e) ohne Randleerraum; Zeilenumbrueche im Innern werden
+// zu Leerzeichen. Liefert das neue w.
+fn _yamlFlowRaw(content: pchar, s: int64, e: int64, out: int64, w: int64): int64 {
+    var a: int64 := s;
+    while (a < e && _yamlFlowWs(StrCharAt(content, a))) { a := a + 1; }
+    var b: int64 := e;
+    while (b > a && _yamlFlowWs(StrCharAt(content, b - 1))) { b := b - 1; }
+    var x: int64 := w;
+    while (a < b) {
+        var c: int64 := StrCharAt(content, a);
+        if (c == 10 || c == 13) { c := 32; }
+        x := _yamlPutByte(out, x, c);
+        a := a + 1;
+    }
+    return x;
+}
+
+// Ein Eintrag [s,e) einer Flow-Folge (art 1) oder -Abbildung (art 2).
+// idx: laufende Nummer fuer die Folge. Liefert das neue w oder -1.
+fn _yamlFlowEmit(content: pchar, s: int64, e: int64, art: int64, idx: int64, out: int64, w: int64): int64 {
+    var a: int64 := s;
+    while (a < e && _yamlFlowWs(StrCharAt(content, a))) { a := a + 1; }
+    var b: int64 := e;
+    while (b > a && _yamlFlowWs(StrCharAt(content, b - 1))) { b := b - 1; }
+    if (a >= b) { return 0 - 1; }
+    // Doppelpunkt auf oberster Ebene ausserhalb von Zeichenketten suchen
+    var depth: int64 := 0;
+    var colon: int64 := 0 - 1;
+    var lastQuoteEnd: int64 := 0 - 2;
+    var i: int64 := a;
+    while (i < b && colon < 0) {
+        var c: int64 := StrCharAt(content, i);
+        if (c == 34) {
+            i := i + 1;
+            while (i < b && StrCharAt(content, i) != 34) {
+                if (StrCharAt(content, i) == 92) { i := i + 1; }
+                i := i + 1;
+            }
+            lastQuoteEnd := i;
+        } else if (c == 39) {
+            i := i + 1;
+            while (i < b && StrCharAt(content, i) != 39) { i := i + 1; }
+            lastQuoteEnd := i;
+        } else if (c == 91 || c == 123) { depth := depth + 1; }
+        else if (c == 93 || c == 125) { depth := depth - 1; }
+        else if (c == 58 && depth == 0) {
+            if (i + 1 >= b || _yamlFlowWs(StrCharAt(content, i + 1)) || lastQuoteEnd == i - 1) { colon := i; }
+        }
+        i := i + 1;
+    }
+    var x: int64 := w;
+    if (art == 1) {
+        if (colon >= 0) { return 0 - 1; }              // [a: b] ist ein Paar, kein Skalar
+        x := _yamlPutInt(out, x, idx);
+        x := _yamlPutByte(out, x, 58);
+        x := _yamlPutByte(out, x, 32);
+        return _yamlFlowRaw(content, a, b, out, x);
+    }
+    // Abbildung: Schluessel [a,colon) ohne Anfuehrungszeichen, Wert danach roh
+    var ke: int64 := b;
+    var vs: int64 := b;
+    if (colon >= 0) { ke := colon; vs := colon + 1; }
+    var kb: int64 := a;
+    while (ke > kb && _yamlFlowWs(StrCharAt(content, ke - 1))) { ke := ke - 1; }
+    if (ke - kb >= 2) {
+        var q0: int64 := StrCharAt(content, kb);
+        if ((q0 == 34 || q0 == 39) && StrCharAt(content, ke - 1) == q0) { kb := kb + 1; ke := ke - 1; }
+    }
+    if (ke <= kb) { return 0 - 1; }
+    x := _yamlFlowRaw(content, kb, ke, out, x);
+    x := _yamlPutByte(out, x, 58);
+    x := _yamlPutByte(out, x, 32);
+    if (vs < b) { x := _yamlFlowRaw(content, vs, b, out, x); }
+    return x;
+}
+
+// Innenraum [s,e) der Klammer als Zeilen schreiben (out == 0: nur die Laenge).
+// Liefert die Laenge oder -1.
+fn _yamlFlowText(content: pchar, s: int64, e: int64, art: int64, out: int64): int64 {
+    var w: int64 := 0;
+    var idx: int64 := 0;
+    var depth: int64 := 0;
+    var itemStart: int64 := s;
+    var i: int64 := s;
+    while (i <= e) {
+        var c: int64 := 44;                 // am Ende wie ein Komma behandeln
+        if (i < e) { c := StrCharAt(content, i); }
+        if (c == 34 && i < e) {
+            i := i + 1;
+            while (i < e && StrCharAt(content, i) != 34) {
+                if (StrCharAt(content, i) == 92) { i := i + 1; }
+                i := i + 1;
+            }
+        } else if (c == 39 && i < e) {
+            i := i + 1;
+            while (i < e && StrCharAt(content, i) != 39) { i := i + 1; }
+        } else if (c == 91 || c == 123) { depth := depth + 1; }
+        else if (c == 93 || c == 125) { depth := depth - 1; }
+        else if (c == 44 && depth == 0) {
+            var a: int64 := itemStart;
+            var leer: bool := true;
+            var k: int64 := a;
+            while (k < i) { if (!_yamlFlowWs(StrCharAt(content, k))) { leer := false; } k := k + 1; }
+            if (leer) {
+                // "[]" und "[a, b,]" (Komma am Ende) sind erlaubt, "[a,,b]" und "[,]" nicht
+                if (i < e) { return 0 - 1; }
+            } else {
+                w := _yamlFlowEmit(content, a, i, art, idx, out, w);
+                if (w < 0) { return 0 - 1; }
+                w := _yamlPutByte(out, w, 10);
+                idx := idx + 1;
+            }
+            itemStart := i + 1;
+        }
+        i := i + 1;
+    }
+    return w;
+}
+
+// Flow-Wert am Pfad (vstart zeigt auf '[' oder '{') als Unterdokument.
+fn _yamlFlowSub(content: pchar, clen: int64, vstart: int64, art: int64): int64 {
+    var open: int64 := StrCharAt(content, vstart);
+    if (open == 91 && art != 1) { return YAML_FEHLER; }    // Folge, gefragt war Abbildung
+    if (open == 123 && art != 2) { return YAML_FEHLER; }
+    var close: int64 := _yamlFlowClose(content, clen, vstart);
+    if (close < 0) { return YAML_FEHLER; }
+    // hinter der Klammer darf nur Leerraum oder ein Kommentar stehen
+    var r: int64 := close + 1;
+    while (r < clen && (StrCharAt(content, r) == 32 || StrCharAt(content, r) == 9)) { r := r + 1; }
+    var rc: int64 := StrCharAt(content, r);
+    if (rc != 0 && rc != 10 && rc != 13 && rc != 35) { return YAML_FEHLER; }
+    var n: int64 := _yamlFlowText(content, vstart + 1, close, art, 0);
+    if (n < 0) { return YAML_FEHLER; }
+    var out: int64 := alloc(n + 1);
+    if (out == 0) { return 0; }
+    _yamlFlowText(content, vstart + 1, close, art, out);
     StrSetChar(out as pchar, n, 0);
     return out;
 }
@@ -1103,11 +1290,28 @@ pub fn GetType(doc: int64, path: pchar): int64 {
     return YAML_STRING;
 }
 
-// Get all top-level keys; writes consecutive null-terminated strings into output.
+// Get the keys of the mapping at `path` (path 0 or "" = top level); writes
+// consecutive null-terminated strings into output.
 // Returns number of keys found (up to max_count).
+// #3368: `path` wurde nie gelesen -- GetKeys(doc, "server", ...) lieferte die
+// Schluessel der obersten Ebene. Jetzt wird die Abbildung unter dem Pfad
+// (Block- oder Flow-Stil) als Unterdokument gelesen. Pfad fehlt oder Abbildung
+// leer: 0. Skalar, Folge oder kaputter Flow-Stil am Pfad: YAML_FEHLER (-1).
 pub fn GetKeys(doc: int64, path: pchar, output: pchar, max_count: int64): int64 {
     if (!_yamlDokOk(doc) || output == 0 || max_count <= 0) { return 0; }
-    var content: pchar := doc as pchar;
+    if (path != 0 && StrLen(path) > 0) {
+        var sub: int64 := _yamlSub(doc, path, 2);
+        if (sub == YAML_FEHLER) { return YAML_FEHLER; }
+        if (sub == 0) { return 0; }
+        var n: int64 := _yamlKeysTop(sub as pchar, output, max_count);
+        free(sub, StrLen(sub as pchar) + 1);
+        return n;
+    }
+    return _yamlKeysTop(doc as pchar, output, max_count);
+}
+
+// Schluessel der obersten Ebene (Einrueckung 0) eines Dokuments.
+fn _yamlKeysTop(content: pchar, output: pchar, max_count: int64): int64 {
     var clen: int64 := StrLen(content);
     var count: int64 := 0;
     var pos: int64 := 0;
@@ -1154,6 +1358,19 @@ pub fn GetArrayLen(doc: int64, path: pchar): int64 {
     var plen: int64 := StrLen(path);
     var vstart: int64 := _yamlFindKey(content, clen, path, plen);
     if (vstart < 0) { return 0; }
+    // #3368: Flow-Folge "[a, b]": Eintraege des Unterdokuments zaehlen
+    if (StrCharAt(content, vstart) == 91) {
+        var fsub: int64 := _yamlFlowSub(content, clen, vstart, 1);
+        if (fsub <= 0) { return 0; }
+        var fn_: int64 := 0;
+        var fi: int64 := 0;
+        while (StrCharAt(fsub as pchar, fi) != 0) {
+            if (StrCharAt(fsub as pchar, fi) == 10) { fn_ := fn_ + 1; }
+            fi := fi + 1;
+        }
+        free(fsub, fi + 1);
+        return fn_;
+    }
     var pos: int64 := vstart;
     while (pos < clen && StrCharAt(content, pos) != 10 && StrCharAt(content, pos) != 13) {
         pos += 1;

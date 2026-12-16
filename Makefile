@@ -27,7 +27,7 @@ GENERISCH_NUR_QUELLE := std/option.lyx std/ergebnis.lyx std/liste.lyx std/paar.l
 UNITS_SRC := $(filter-out $(GENERISCH_NUR_QUELLE),$(shell find std  -name "*.lyx" | sort))
 DATA_SRC  := $(shell find data -name "*.lyx" | sort)
 
-VERSION   := 1.3.5F
+VERSION   := 1.3.5G
 VERSION_DATE := 2026-12-16
 # Laeufer der Testskripte. Vorgabe `bash`, also der Normalbetrieb. Ein Vorsatz
 # laesst sich darueber einhaengen, ohne eine der 674 Aufrufzeilen anzufassen:

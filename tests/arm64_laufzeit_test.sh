@@ -90,7 +90,9 @@ ausgabe "floattostr_einfach"   'import src.std.io; fn main(): int64 { PrintLn(Fl
 ausgabe "floattostr_negativ"   'import src.std.io; fn main(): int64 { PrintLn(FloatToStr(0.0-3.25)); return 0; }' "-3.250000"
 ausgabe "floattostr_null"      'import src.std.io; fn main(): int64 { PrintLn(FloatToStr(0.0)); return 0; }' "0.000000"
 ausgabe "floattostr_stellen"   'import src.std.io; fn main(): int64 { PrintLn(FloatToStr(123.456)); return 0; }' "123.456000"
-ausgabe "floattostr_abschnitt" 'import src.std.io; fn main(): int64 { PrintLn(FloatToStr(2.675)); return 0; }' "2.674999"
+# #3300: gerundet wie FloatToStr(x, 6) aus std/io.lyx. Die Zahl 2.675 liegt als f64
+# knapp UNTER 2.675; bis 1.3.5F schnitt der Formatierer ab und gab 2.674999.
+ausgabe "floattostr_rundet" 'import src.std.io; fn main(): int64 { PrintLn(FloatToStr(2.675)); return 0; }' "2.675000"
 ausgabe "floattostr_inf"       'import src.std.io; fn main(): int64 { var e: f64 := 1.0; var n: f64 := 0.0; PrintLn(FloatToStr(e/n)); return 0; }' "inf"
 ausgabe "floattostr_nan"       'import src.std.io; fn main(): int64 { var n: f64 := 0.0; PrintLn(FloatToStr(n/n)); return 0; }' "nan"
 # Der gemeldete Fall aus #1776: MIT Import gab arm64/riscv "1.0" aus, x86

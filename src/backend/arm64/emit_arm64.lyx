@@ -2601,10 +2601,18 @@ pub type EmitARM64 = class {
         self.addWinPatch(self.codeLen, 8);
         self.emit32(0x94000000);
       } else if id == 9 {
-        // WP-08: PrintFloat(f64) → wab_printf helper (int decomp via wab_printint/wab_printstr)
-        self.emitLdur(ARM64_X0, ARM64_X29, self.slotOff(0));
-        self.addWinPatch(self.codeLen, 9);
-        self.emit32(0x94000000);
+        // #3300: PrintFloat(f64) -- derselbe Formatierer wie FloatToStr (403) und
+        // EPrintFloat (545) daneben, danach wab_printstr (stdout). Vorher ging
+        // der Wert an wab_printf (WP-08), einen zweiten Formatierer mit eigener
+        // Ganzzahlzerlegung -- er schnitt ab und kannte inf nicht. Dieselbe
+        // Stelle, die #2795 fuer EPrintFloat schon nachgezogen hat.
+        var pf64: int64 := argBase;
+        if (pf64 < 0) { pf64 := 0; }
+        self.a64FloatToStr(pf64);   // x0 = Zeiger auf den Text
+        self.emit32(0x92800001);    // MOVN x1, #0 -> Sentinel
+        self._winLaengeZaehlen();
+        self.addWinPatch(self.codeLen, 1);
+        self.emit32(0x94000000);    // BL wab_printstr
       } else if id == 12 {
         // WP-08: Printf(fmt, a1, a2, a3) → wab_printf_full helper.
         // #1037: vorher id=10 — dieselbe Nummer wie mem_barrier(), das damit
@@ -5783,6 +5791,8 @@ pub type EmitARM64 = class {
   // Vorzeichen, ganzer Teil, Punkt, GENAU sechs Nachkommastellen,
   // abgeschnitten statt gerundet. nan und inf werden an den Bits erkannt, ein
   // zu grosser Wert meldet sich als "overflow" statt eine Zahl zu erfinden.
+  // #3300: seither zeichengleich mit FloatToStr(x, 6) aus std/io.lyx (gerundet,
+  // -inf, ab 9.0e18 mit Exponent); die beiden muessen uebereinstimmen.
   //
   // Alle Spruenge werden NACHGETRAGEN. Gezaehlte Weiten waren in #1770 zweimal
   // falsch, weil emitMovImmReg je nach Wert unterschiedlich viele Befehle
@@ -5850,6 +5860,15 @@ pub type EmitARM64 = class {
     var lKeinNan: int64 := self.codeLen;
     self.emit32(0xEB0A013F);                   // CMP  x9, x10
     var bKeinInf: int64 := self.codeLen; self.emit32(0);          // B.NE -> Zahl
+    // #3300: -inf traegt sein Vorzeichen. Das Verdoppeln oben hat es entfernt,
+    // die Bits stehen noch im Slot.
+    self.emitLdur(ARM64_X9, ARM64_X29, self.slotOff(bitsSlot));
+    self.emit32(0xF100013F);                   // CMP  x9, #0
+    var bInfPos: int64 := self.codeLen; self.emit32(0);           // B.GE -> ohne '-'
+    self.emitMovImmReg(ARM64_X11, 45);         // '-'
+    self.emit32(0x3900028B);                   // STRB w11, [x20]
+    self.emit32(0x91000694);                   // ADD  x20, x20, #1
+    var lInfPos: int64 := self.codeLen;
     self.emitMovImmReg(ARM64_X11, 6712937);    // 'i','n','f',0
     self.emit32(0xB900028B);                   // STR  w11, [x20]
     self.emit32(0x91000E94);                   // ADD  x20, x20, #3
@@ -5867,31 +5886,55 @@ pub type EmitARM64 = class {
     self.emit32(0x91000694);                   // ADD  x20, x20, #1
     self.emit32(0x1E614000);                   // FNEG d0, d0
 
-    // Passt der ganze Teil in eine 64-Bit-Zahl?
+    // #3300: dieselbe Rechnung wie FloatToStr(x, 6) in std/io.lyx -- die
+    // beiden muessen uebereinstimmen (Schwelle 9.0e18, Normierung durch
+    // Teilen, +0.5 vor dem Abschneiden, Uebertrag in den ganzen Teil). Vorher:
+    // abgeschnitten, und ein zu grosser Wert lief in die Saettigung von FCVTZS
+    // (INT64_MAX statt INT64_MIN, weil schon negiert) -- "overflow" kam nie.
+    // x12 = Exponent (0 im Normalfall), x13 = Nachkommateil.
     var lPositiv: int64 := self.codeLen;
-    self.emit32(0x9E780013);                   // FCVTZS x19, d0
-    self.emitMovImmReg(ARM64_X10, 0 - 9223372036854775807 - 1);
-    self.emit32(0xEB0A027F);                   // CMP  x19, x10
-    var bPasst: int64 := self.codeLen; self.emit32(0);            // B.NE -> Ziffern
-    self.emitMovImmReg(ARM64_X11, 1919252079); // 'o','v','e','r'
-    self.emit32(0xB900028B);                   // STR  w11, [x20]
-    self.emitMovImmReg(ARM64_X11, 2003790950); // 'f','l','o','w'
-    self.emit32(0xB900068B);                   // STR  w11, [x20, #4]
-    self.emit32(0x91002294);                   // ADD  x20, x20, #8
-    var jBig: int64 := self.codeLen; self.emit32(0);
-
-    var lZiffern: int64 := self.codeLen;
-    self.a64Ziffern(0);
-    self.emitMovImmReg(ARM64_X11, 46);         // '.'
-    self.emit32(0x3900028B);                   // STRB w11, [x20]
-    self.emit32(0x91000694);                   // ADD  x20, x20, #1
+    self.emitMovImmReg(ARM64_X12, 0);
+    self.emitMovImmReg(ARM64_X11, 4890691058569617664);           // 9.0e18
+    self.emit32(0x9E670161);                   // FMOV d1, x11
+    self.emit32(0x1E612000);                   // FCMP d0, d1
+    var bKlein: int64 := self.codeLen; self.emit32(0);            // B.LT -> normal
+    self.emitMovImmReg(ARM64_X11, 4621819117588971520);           // 10.0
+    self.emit32(0x9E670161);                   // FMOV d1, x11
+    var lExpLoop: int64 := self.codeLen;
+    self.emit32(0x1E612000);                   // FCMP d0, d1
+    var bExpFertig: int64 := self.codeLen; self.emit32(0);        // B.LT -> fertig
+    self.emit32(0x1E611800);                   // FDIV d0, d0, d1
+    self.emit32(0x9100058C);                   // ADD  x12, x12, #1
+    self.emit32(0x14000000 | (((lExpLoop - self.codeLen) / 4) & 0x3FFFFFF));
+    var lNormal: int64 := self.codeLen;
+    self.emit32(0x9E780013);                   // FCVTZS x19, d0   (ganzer Teil)
     self.emit32(0x9E620261);                   // SCVTF d1, x19
     self.emit32(0x1E613800);                   // FSUB d0, d0, d1
     self.emitMovImmReg(ARM64_X11, 4696837146684686336);   // 1e6
     self.emit32(0x9E670161);                   // FMOV d1, x11
     self.emit32(0x1E610800);                   // FMUL d0, d0, d1
-    self.emit32(0x9E780013);                   // FCVTZS x19, d0
+    self.emitMovImmReg(ARM64_X11, 4602678819172646912);   // 0.5
+    self.emit32(0x9E670161);                   // FMOV d1, x11
+    self.emit32(0x1E612800);                   // FADD d0, d0, d1
+    self.emit32(0x9E78000D);                   // FCVTZS x13, d0   (Nachkomma, gerundet)
+    self.emitMovImmReg(ARM64_X10, 1000000);
+    self.emit32(0xEB0A01BF);                   // CMP  x13, x10
+    var bKeinUeb: int64 := self.codeLen; self.emit32(0);          // B.LT -> kein Uebertrag
+    self.emit32(0x91000673);                   // ADD  x19, x19, #1
+    self.emit32(0xCB0A01AD);                   // SUB  x13, x13, x10
+    var lKeinUeb: int64 := self.codeLen;
+    self.a64Ziffern(0);
+    self.emitMovImmReg(ARM64_X11, 46);         // '.'
+    self.emit32(0x3900028B);                   // STRB w11, [x20]
+    self.emit32(0x91000694);                   // ADD  x20, x20, #1
+    self.emit32(0xAA0D03F3);                   // MOV  x19, x13
     self.a64Ziffern(6);
+    var bKeinExp: int64 := self.codeLen; self.emit32(0);          // CBZ x12 -> Ende
+    self.emitMovImmReg(ARM64_X11, 101);        // 'e'
+    self.emit32(0x3900028B);                   // STRB w11, [x20]
+    self.emit32(0x91000694);                   // ADD  x20, x20, #1
+    self.emit32(0xAA0C03F3);                   // MOV  x19, x12
+    self.a64Ziffern(0);
 
     var lEnde: int64 := self.codeLen;
     self.emit32(0x3900029F);                   // STRB wzr, [x20]
@@ -5901,11 +5944,14 @@ pub type EmitARM64 = class {
 
     self.poke32at(bKeinNan,  0x54000009 | ((((lKeinNan - bKeinNan) / 4) & 0x7FFFF) << 5));   // B.LS
     self.poke32at(bKeinInf,  0x54000001 | ((((lZahl - bKeinInf) / 4) & 0x7FFFF) << 5));      // B.NE
+    self.poke32at(bInfPos,   0x5400000A | ((((lInfPos - bInfPos) / 4) & 0x7FFFF) << 5));     // B.GE
     self.poke32at(bNichtNeg, 0x5400000A | ((((lPositiv - bNichtNeg) / 4) & 0x7FFFF) << 5));  // B.GE
-    self.poke32at(bPasst,    0x54000001 | ((((lZiffern - bPasst) / 4) & 0x7FFFF) << 5));     // B.NE
+    self.poke32at(bKlein,    0x5400000B | ((((lNormal - bKlein) / 4) & 0x7FFFF) << 5));      // B.LT
+    self.poke32at(bExpFertig, 0x5400000B | ((((lNormal - bExpFertig) / 4) & 0x7FFFF) << 5)); // B.LT
+    self.poke32at(bKeinUeb,  0x5400000B | ((((lKeinUeb - bKeinUeb) / 4) & 0x7FFFF) << 5));   // B.LT
+    self.poke32at(bKeinExp,  0xB400000C | ((((lEnde - bKeinExp) / 4) & 0x7FFFF) << 5));      // CBZ x12
     self.poke32at(jNan, 0x14000000 | ((((lEnde - jNan) / 4) & 0x3FFFFFF)));
     self.poke32at(jInf, 0x14000000 | ((((lEnde - jInf) / 4) & 0x3FFFFFF)));
-    self.poke32at(jBig, 0x14000000 | ((((lEnde - jBig) / 4) & 0x3FFFFFF)));
   }
 
   fn getFuncAddrs(): int64 { return self.funcAddrs; }   // WP-AND-02 Phase B: expose for export-table

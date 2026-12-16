@@ -298,6 +298,11 @@ fn _ldapTlv(tag: int64, p1: int64, n1: int64, p2: int64, n2: int64): int64 {
   return b;
 }
 
+fn _ldapCopy(dst: int64, src: int64, n: int64) {
+  var i: int64 := 0;
+  while (i < n) { poke8(dst + i, peek8(src + i)); i += 1; }
+}
+
 // Laenge der gesamten LDAPMessage ab buf (aus dem aeusseren SEQUENCE-Kopf).
 // 0, wenn buf keine SEQUENCE ist.
 pub fn LDAPMsgLen(buf: int64): int64 {
@@ -389,102 +394,54 @@ pub fn LDAPGetSASLMechanismName(mech: int64): pchar {   // #1221
 // password: password
 // Returns pointer to encoded LDAP message (caller must free)
 pub fn LDAPBuildBindRequest(dn: pchar, password: pchar): int64 {
-  var buf: int64;
-  var pos: int64;
-  var dnLen: int64;
-  var passLen: int64;
-  var authLen: int64;
-  var bindReqLen: int64;
-  var msgContentLen: int64;
-  var msgLen: int64;
-  var msgId: int64;
-  var i: int64;
-  
-  buf := mmap(0, 2048, PROT_RW, MAP_ANON, FD_NONE, 0);
-  if (buf == 0) {
-    return 0;
+  // BindRequest ::= [APPLICATION 0] SEQUENCE { version INTEGER, name LDAPDN,
+  //   authentication [0] OCTET STRING }
+  // #3370: Laengen aus _ldapTlv (kurz oder lang). Vorher stand die Laenge des
+  // Passworts als EIN Byte und die Gesamtlaenge wurde mit festen 2 Byte je
+  // Kopf gerechnet: ab 128 Byte war das Paket malformed.
+  if (dn == 0 as pchar || password == 0 as pchar) { return 0; }
+  var dnLen: int64 := LDAPStrLen(dn as int64);
+  var passLen: int64 := LDAPStrLen(password as int64);
+  var idBuf: int64 := mmap(0, 16, PROT_RW, MAP_ANON, FD_NONE, 0);
+  if (idBuf == 0) { return 0; }
+  var idLen: int64 := ASN1EncodeInteger(idBuf, 0, LDAPNextMsgId());
+  var nameP: int64 := _ldapTlv(4, dn as int64, dnLen, 0, 0);
+  var nameLen: int64 := _ldapTlvLen(dnLen, 0);
+  var authP: int64 := _ldapTlv(128, password as int64, passLen, 0, 0);   // [0] simple
+  var authLen: int64 := _ldapTlvLen(passLen, 0);
+  var bodyLen: int64 := 3 + nameLen + authLen;
+  var body: int64 := mmap(0, bodyLen, PROT_RW, MAP_ANON, FD_NONE, 0);
+  var bindP: int64 := 0;
+  var msg: int64 := 0;
+  var bindLen: int64 := 0;
+  if (body != 0 && nameP != 0 && authP != 0) {
+    ASN1EncodeInteger(body, 0, 3);          // LDAPv3: 02 01 03
+    _ldapCopy(body + 3, nameP, nameLen);
+    _ldapCopy(body + 3 + nameLen, authP, authLen);
+    bindP := _ldapTlv(LDAP_BIND_REQUEST, body, bodyLen, 0, 0);
+    bindLen := _ldapTlvLen(bodyLen, 0);
+    if (bindP != 0) { msg := _ldapTlv(48, idBuf, idLen, bindP, bindLen); }
   }
-  
-  dnLen := LDAPStrLen(dn as int64);
-  passLen := LDAPStrLen(password as int64);
-  
-  // Calculate lengths
-  // BindRequest ::= [APPLICATION 0] SEQUENCE {
-  //   version INTEGER (1),
-  //   name LDAPDN,
-  //   authentication AuthenticationChoice }
-  //
-  // AuthenticationChoice ::= CHOICE {
-  //   simple [0] OCTET STRING,
-  //   sasl [3] SaslCredentials }
-  
-  authLen := 2 + passLen;  // Tag(1) + Length(1) + value
-  bindReqLen := 3 + 2 + dnLen + authLen;  // version(3) + name TLV + auth TLV
-  // Plus SEQUENCE header
-  bindReqLen := bindReqLen + 2 + ASN1LengthSize(bindReqLen + 2);
-  // Message: SEQUENCE { msgId INTEGER, BindRequest [0] }
-  msgContentLen := 3 + bindReqLen;  // msgId(3) + bindReq TLV
-  msgLen := msgContentLen + 2 + ASN1LengthSize(msgContentLen + 2);
-  
-  pos := 0;
-  
-  // Outer SEQUENCE
-  pos := pos + ASN1EncodeSequenceHeader(buf, pos, msgContentLen);
-  
-  // Message ID
-  msgId := LDAPNextMsgId();
-  pos := pos + ASN1EncodeInteger(buf, pos, msgId);
-  
-  // BindRequest [APPLICATION 0]
-  poke8(buf + pos, LDAP_BIND_REQUEST);
-  pos := pos + 1 + ASN1WriteLength(buf, pos + 1, bindReqLen - 2);
-  
-  // Version (3 = LDAPv3)
-  pos := pos + ASN1EncodeInteger(buf, pos, 3);
-  
-  // Name (DN)
-  pos := pos + ASN1EncodeOctetString(buf, pos, dn as int64 as int64, dnLen);
-  
-  // Authentication (simple)
-  poke8(buf + pos, $80);  // [0] Context-specific tag
-  pos += 1;
-  poke8(buf + pos, passLen);
-  pos += 1;
-  i := 0;
-  while (i < passLen) {
-    poke8(buf + pos, peek8(password + i));
-    pos += 1;
-    i += 1;
-  }
-  
-  return buf;
+  munmap(idBuf, 16);
+  if (body != 0) { munmap(body, bodyLen); }
+  if (nameP != 0) { munmap(nameP, nameLen); }
+  if (authP != 0) { munmap(authP, authLen); }
+  if (bindP != 0) { munmap(bindP, bindLen); }
+  return msg;
 }
 
 // Build LDAP Unbind Request
 pub fn LDAPBuildUnbindRequest(): int64 {
-  var buf: int64;
-  var pos: int64;
-  var msgId: int64;
-  
-  buf := mmap(0, 32, PROT_RW, MAP_ANON, FD_NONE, 0);
-  if (buf == 0) {
-    return 0;
-  }
-  
-  pos := 0;
-  
-  // SEQUENCE { msgId, UnbindRequest }
-  pos := pos + ASN1EncodeSequenceHeader(buf, pos, 7);
-  
-  msgId := LDAPNextMsgId();
-  pos := pos + ASN1EncodeInteger(buf, pos, msgId);
-  
-  // UnbindRequest ::= [APPLICATION 2] NULL
-  poke8(buf + pos, LDAP_UNBIND_REQUEST);
-  poke8(buf + pos + 1, 0);
-  pos += 2;
-  
-  return buf;
+  // SEQUENCE { msgId, [APPLICATION 2] NULL }. #3370: die Laenge folgt der echten
+  // Breite der Nachrichtennummer (ab 128 Aufrufen sind es 4 statt 3 Byte).
+  var idBuf: int64 := mmap(0, 16, PROT_RW, MAP_ANON, FD_NONE, 0);
+  if (idBuf == 0) { return 0; }
+  var idLen: int64 := ASN1EncodeInteger(idBuf, 0, LDAPNextMsgId());
+  var un: int64 := _ldapTlv(LDAP_UNBIND_REQUEST, 0, 0, 0, 0);
+  var msg: int64 := 0;
+  if (un != 0) { msg := _ldapTlv(48, idBuf, idLen, un, 2); munmap(un, 2); }
+  munmap(idBuf, 16);
+  return msg;
 }
 
 // Build LDAP Search Request
@@ -493,120 +450,103 @@ pub fn LDAPBuildUnbindRequest(): int64 {
 // scope: LDAP_SCOPE_BASE, LDAP_SCOPE_ONE_LEVEL, LDAP_SCOPE_SUBTREE
 // Returns pointer to encoded LDAP message (caller must free)
 pub fn LDAPBuildSearchRequest(baseDN: pchar, filter: pchar, scope: int64): int64 {
-  var buf: int64;
-  var pos: int64;
-  var dnLen: int64;
-  var filterLen: int64;
-  var searchReqLen: int64;
-  var msgContentLen: int64;
-  var msgId: int64;
-  var i: int64;
-  
-  buf := mmap(0, 4096, PROT_RW, MAP_ANON, FD_NONE, 0);
-  if (buf == 0) {
-    return 0;
-  }
-  
-  dnLen := LDAPStrLen(baseDN as int64);
-  filterLen := LDAPStrLen(filter as int64);
-  
-  pos := 0;
-  
-  // Outer SEQUENCE
-  // We'll calculate the content length as we go
-  var contentStart: int64 := pos;
-  pos += 2;  // Placeholder for SEQUENCE header
-  
-  // Message ID
-  msgId := LDAPNextMsgId();
-  pos := pos + ASN1EncodeInteger(buf, pos, msgId);
-  
-  // SearchRequest [APPLICATION 3]
-  var searchStart: int64 := pos;
-  pos += 2;  // Placeholder for search header
-  
-  // baseObject (DN)
-  pos := pos + ASN1EncodeOctetString(buf, pos, baseDN as int64, dnLen);
-  
-  // scope (ENUMERATED)
-  poke8(buf + pos, $0A);  // ENUMERATED tag
-  poke8(buf + pos + 1, 1);
-  poke8(buf + pos + 2, scope);
-  pos += 3;
-  
-  // derefAliases (ENUMERATED)
-  poke8(buf + pos, $0A);
-  poke8(buf + pos + 1, 1);
-  poke8(buf + pos + 2, LDAP_DEREF_NEVER);
-  pos += 3;
-  
-  // sizeLimit (INTEGER)
-  pos := pos + ASN1EncodeInteger(buf, pos, 0);
-  
-  // timeLimit (INTEGER)
-  pos := pos + ASN1EncodeInteger(buf, pos, 0);
-  
-  // typesOnly (BOOLEAN false)
-  poke8(buf + pos, $01);  // BOOLEAN tag
-  poke8(buf + pos + 1, 1);
-  poke8(buf + pos + 2, 0);  // false
-  pos += 3;
-  
-  // filter (present = "(objectClass=*)")
-  pos := pos + ASN1EncodeOctetString(buf, pos, filter as int64, filterLen);
-  
-  // attributes (empty SEQUENCE)
-  pos := pos + ASN1EncodeSequenceHeader(buf, pos, 0);
-  
-  // Patch search header
-  var searchLen: int64 := pos - searchStart - 2;
-  poke8(buf + searchStart, LDAP_SEARCH_REQUEST);
-  ASN1WriteLength(buf, searchStart + 1, searchLen);
-  
-  // Patch outer SEQUENCE
-  var totalLen: int64 := pos - contentStart - 2;
-  poke8(buf + contentStart, ASN1_SEQUENCE);
-  ASN1WriteLength(buf, contentStart + 1, totalLen);
-  
-  return buf;
+  // #3370: der Rumpf entsteht zuerst, die Koepfe folgen mit der echten Laenge.
+  // Vorher standen vor beiden Koepfen je 2 Byte Platzhalter: ab 128 Byte Inhalt
+  // ueberschrieb die lange Laenge den Anfang des Inhalts. Der Puffer war fest
+  // 4096 Byte, ohne Pruefung gegen die Laenge von DN und Filter.
+  if (baseDN == 0 as pchar || filter == 0 as pchar) { return 0; }
+  var dnLen: int64 := LDAPStrLen(baseDN as int64);
+  var filterLen: int64 := LDAPStrLen(filter as int64);
+  var body: int64 := mmap(0, dnLen + filterLen + 64, PROT_RW, MAP_ANON, FD_NONE, 0);
+  var idBuf: int64 := mmap(0, 16, PROT_RW, MAP_ANON, FD_NONE, 0);
+  if (body == 0 || idBuf == 0) { return 0; }
+  var pos: int64 := 0;
+  pos := pos + ASN1EncodeOctetString(body, pos, baseDN as int64, dnLen);   // baseObject
+  poke8(body + pos, 10); poke8(body + pos + 1, 1); poke8(body + pos + 2, scope); pos += 3;
+  poke8(body + pos, 10); poke8(body + pos + 1, 1); poke8(body + pos + 2, LDAP_DEREF_NEVER); pos += 3;
+  pos := pos + ASN1EncodeInteger(body, pos, 0);      // sizeLimit
+  pos := pos + ASN1EncodeInteger(body, pos, 0);      // timeLimit
+  poke8(body + pos, 1); poke8(body + pos + 1, 1); poke8(body + pos + 2, 0); pos += 3;   // typesOnly false
+  pos := pos + ASN1EncodeOctetString(body, pos, filter as int64, filterLen);
+  poke8(body + pos, 48); poke8(body + pos + 1, 0); pos += 2;                   // attributes (leer)
+  var idLen: int64 := ASN1EncodeInteger(idBuf, 0, LDAPNextMsgId());
+  var reqP: int64 := _ldapTlv(LDAP_SEARCH_REQUEST, body, pos, 0, 0);
+  var reqLen: int64 := _ldapTlvLen(pos, 0);
+  var msg: int64 := 0;
+  if (reqP != 0) { msg := _ldapTlv(48, idBuf, idLen, reqP, reqLen); munmap(reqP, reqLen); }
+  munmap(body, dnLen + filterLen + 64);
+  munmap(idBuf, 16);
+  return msg;
 }
 
 // Send LDAP message and read response
 // Returns raw response buffer (caller must free)
 pub fn LDAPSendRecv(conn: LDAPConn, msg: int64, msgLen: int64): int64 {
-  var respBuf: int64;
-  var nread: int64;
-  
-  if (conn.connected == 0) {
-    return 0;
-  }
-  
+  if (conn.connected == 0) { return 0; }
+
   // Mit TLS laeuft alles ueber die Sitzung; der Klartextweg wird dann nicht genommen.
   if (conn.tls == 1) {
     if (TLSWrite(conn.tlsConn, msg, msgLen) != msgLen) { return 0; }
-    respBuf := mmap(0, 8192, PROT_RW, MAP_ANON, FD_NONE, 0);
-    if (respBuf == 0) { return 0; }
-    nread := TLSRead(conn.tlsConn, respBuf, 8192);
-    if (nread <= 0) { munmap(respBuf, 8192); return 0; }
-    return respBuf;
+  } else {
+    if (sys_write(conn.fd, msg, msgLen) != msgLen) { return 0; }
   }
 
-  // Send message
-  sys_write(conn.fd, msg, msgLen);
-  
-  // Read response
-  respBuf := mmap(0, 8192, PROT_RW, MAP_ANON, FD_NONE, 0);
-  if (respBuf == 0) {
-    return 0;
+  // #3370: Antwort vollstaendig lesen. Vorher EIN read() mit 8192 Byte: eine
+  // Antwort in mehreren Segmenten oder ueber 8192 Byte kam zerschnitten an.
+  // Gelesen wird, bis die erste LDAPMessage ganz da ist und -- bei einer Suche --
+  // bis SearchResultDone (0x65) eingetroffen ist; ein Eintrag (0x64) oder eine
+  // Referenz (0x73) allein beendet die Antwort nicht.
+  // shortcut: der Puffer waechst in Schritten von 8192 Byte (bis 16 MiB); Aufrufer
+  // geben ihn mit munmap(buf, 8192) frei, der Rest einer grossen Antwort bleibt
+  // dann bis zum Prozessende gemappt. Upgrade: Groesse im Kopf vor dem Zeiger.
+  var cap: int64 := 8192;
+  var buf: int64 := mmap(0, cap, PROT_RW, MAP_ANON, FD_NONE, 0);
+  if (buf == 0) { return 0; }
+  var total: int64 := 0;
+  while (1 == 1) {
+    if (cap - total < 4096) {
+      if (cap >= 16777216) { break; }
+      var nb: int64 := mmap(0, cap + 8192, PROT_RW, MAP_ANON, FD_NONE, 0);
+      if (nb == 0) { break; }
+      var k: int64 := 0;
+      while (k < total) { poke8(nb + k, peek8(buf + k)); k += 1; }
+      munmap(buf, cap);
+      buf := nb; cap := cap + 8192;
+    }
+    var n: int64 := 0;
+    if (conn.tls == 1) {
+      n := TLSRead(conn.tlsConn, buf + total, cap - total);
+    } else {
+      if (SocketCanRead(conn.fd, 10000) <= 0) { break; }
+      n := sys_read(conn.fd, buf + total, cap - total);
+    }
+    if (n <= 0) { break; }
+    total += n;
+    if (_ldapAntwortFertig(buf, total) == 1) { break; }
   }
-  
-  nread := sys_read(conn.fd, respBuf, 8192);
-  if (nread <= 0) {
-    munmap(respBuf, 8192);
-    return 0;
+  if (total <= 0) { munmap(buf, cap); return 0; }
+  return buf;
+}
+
+// #3370: 1, wenn buf[0..total) aus ganzen LDAPMessages besteht und die letzte
+// kein SearchResultEntry/SearchResultReference ist (dann folgt noch Done).
+fn _ldapAntwortFertig(buf: int64, total: int64): int64 {
+  var pos: int64 := 0;
+  var lastOp: int64 := 0;
+  while (pos < total) {
+    if (total - pos < 2 || peek8(buf + pos) != 48) { return 0; }
+    var ml: int64 := LDAPMsgLen(buf + pos);
+    if (ml <= 0 || pos + ml > total) { return 0; }
+    // Operation: hinter Kopf und messageID
+    var q: int64 := pos + 1;
+    var b: int64 := peek8(buf + q);
+    if (b < 128) { q += 1; } else { q := q + 1 + (b - 128); }
+    q := ASN1SkipValue(buf, q);               // messageID uebergehen
+    if (q < total) { lastOp := peek8(buf + q); }
+    pos := pos + ml;
   }
-  
-  return respBuf;
+  if (lastOp == 100 || lastOp == 115) { return 0; }   // 0x64 Entry, 0x73 Reference
+  return 1;
 }
 
 // Parse LDAP Bind Response
@@ -754,33 +694,9 @@ pub fn LDAPBind(conn: LDAPConn, dn: pchar, password: pchar): int64 {
     return -1;
   }
   
-  // Calculate message length
-  msgLen := 0;
-  var tag: int64 := peek8(msg);
-  if (tag == ASN1_SEQUENCE) {
-    var pos: int64 := 1;
-    var b: int64 := peek8(msg + pos);
-    if (b < 128) {
-      msgLen := 1 + 1 + b;
-    }
-    else {
-      var numLenBytes: int64 := b - 128;
-      var len: int64 := 0;
-      var i: int64 := 0;
-      while (i < numLenBytes) {
-        len := len * 256 + peek8(msg + pos + 1 + i);
-        i += 1;
-      }
-      msgLen := 1 + 1 + numLenBytes + len;
-    }
-  }
-  
-  if (msgLen == 0) {
-    msgLen := 256;
-  }
-  
+  msgLen := LDAPMsgLen(msg);
   resp := LDAPSendRecv(conn, msg, msgLen);
-  munmap(msg, 2048);
+  munmap(msg, msgLen);
   
   if (resp == 0) {
     return -1;
@@ -811,33 +727,9 @@ pub fn LDAPSearch(conn: LDAPConn, baseDN: int64, filter: int64, scope: int64): i
     return 0;
   }
   
-  // Calculate message length
-  msgLen := 0;
-  var tag: int64 := peek8(msg);
-  if (tag == ASN1_SEQUENCE) {
-    var pos: int64 := 1;
-    var b: int64 := peek8(msg + pos);
-    if (b < 128) {
-      msgLen := 1 + 1 + b;
-    }
-    else {
-      var numLenBytes: int64 := b - 128;
-      var len: int64 := 0;
-      var i: int64 := 0;
-      while (i < numLenBytes) {
-        len := len * 256 + peek8(msg + pos + 1 + i);
-        i += 1;
-      }
-      msgLen := 1 + 1 + numLenBytes + len;
-    }
-  }
-  
-  if (msgLen == 0) {
-    msgLen := 1024;
-  }
-  
+  msgLen := LDAPMsgLen(msg);
   resp := LDAPSendRecv(conn, msg, msgLen);
-  munmap(msg, 4096);
+  munmap(msg, msgLen);
   
   return resp;
 }
@@ -856,8 +748,9 @@ pub fn LDAPUnbind(ref conn: LDAPConn): int64 {
   }
   
   // Unbind doesn't expect a response
-  if (conn.tls == 1) { TLSWrite(conn.tlsConn, msg, 9); } else { sys_write(conn.fd, msg, 9); }
-  munmap(msg, 32);
+  var ulen: int64 := LDAPMsgLen(msg);
+  if (conn.tls == 1) { TLSWrite(conn.tlsConn, msg, ulen); } else { sys_write(conn.fd, msg, ulen); }
+  munmap(msg, ulen);
   
   conn.connected := 0;
   return LDAP_SUCCESS;
@@ -1097,131 +990,78 @@ pub fn LDAPParseSearchEntry(buf: int64, bufSize: int64): LDAPSearchResult {
   if (tag != $64) {  // LDAP_SEARCH_RESULT_ENTRY
     return entry;
   }
-  pos += 1;
-  
-  // Skip length
-  len := ASN1ReadLength(buf, pos);
-  pos := pos + ASN1LengthSize(len);
-  
-  // Parse DN (OctetString)
-  tag := peek8(buf + pos);
-  if (tag == ASN1_OCTET_STRING) {
-    var dnLen: int64 := ASN1ReadLength(buf, pos);
-    pos := pos + ASN1LengthSize(dnLen);
+  // #3370: Tag und Laenge getrennt lesen. Vorher las ASN1ReadLength das TAG-Byte
+  // als Laenge (DN-Laenge 4, Attribute verschoben).
+  pos := ASN1ContentStart(buf, pos);
+
+  // objectName (OCTET STRING)
+  if (peek8(buf + pos) == ASN1_OCTET_STRING) {
+    var dnLen: int64 := ASN1ReadLength(buf, pos + 1);
+    pos := ASN1ContentStart(buf, pos);
     entry.dn := buf + pos;
     entry.dnLen := dnLen;
     pos += dnLen;
   }
-  
-  // Skip attributes SEQUENCE
-  tag := peek8(buf + pos);
-  if (tag == ASN1_SEQUENCE) {
-    var attrSeqLen: int64 := ASN1ReadLength(buf, pos);
-    pos := pos + ASN1LengthSize(attrSeqLen);
+
+  // attributes (SEQUENCE OF PartialAttribute): Zeiger auf den Inhalt
+  if (peek8(buf + pos) == ASN1_SEQUENCE) {
+    var attrSeqLen: int64 := ASN1ReadLength(buf, pos + 1);
+    pos := ASN1ContentStart(buf, pos);
     entry.attrs := buf + pos;
     entry.attrsLen := attrSeqLen;
   }
-  
+
   return entry;
 }
 
 // Extract a specific attribute value from parsed entry
 // Returns pointer to value, 0 if not found
 pub fn LDAPGetEntryAttr(entry: LDAPSearchResult, attr: int64): int64 {
-  var pos: int64;
-  var tag: int64;
-  var len: int64;
-  var attrName: int64;
-  var attrNameLen: int64;
-  var attrValue: int64;
-  var attrValueLen: int64;
-  var i: int64;
-  var j: int64;
-  var isMatch: bool;
-  
-  if (entry.attrs == 0) {
-    return 0;
-  }
-  
-  pos := 0;
-  attrNameLen := LDAPStrLen(attr);
-  
-  // Walk through attributes SEQUENCE
-  while (pos < entry.attrsLen - 4) {
-    var attrStart: int64 := entry.attrs + pos;
-    
-    // SEQUENCE { type, values }
-    tag := peek8(attrStart);
-    if (tag != ASN1_SEQUENCE) {
-      return 0;
-    }
-    var attrSetLen: int64 := ASN1ReadLength(attrStart, 0);
-    pos := pos + 1 + ASN1LengthSize(attrSetLen);
-    
-    // AttributeType
-    tag := peek8(entry.attrs + pos);
-    if (tag == ASN1_OCTET_STRING) {
-      var nameLen: int64 := ASN1ReadLength(entry.attrs + pos, 0);
-      pos := pos + ASN1LengthSize(nameLen);
-      attrName := entry.attrs + pos;
-      pos += nameLen;
-      
-      // Check if this is the attribute we're looking for
-      isMatch := true;
-      if (attrNameLen == nameLen) {
-        i := 0;
+  if (entry.attrs == 0 || attr == 0) { return 0; }
+  var base: int64 := entry.attrs;
+  var attrNameLen: int64 := LDAPStrLen(attr);
+  var pos: int64 := 0;
+
+  // PartialAttribute ::= SEQUENCE { type OCTET STRING, vals SET OF OCTET STRING }
+  // #3370: Laengen am Laengenbyte lesen (ASN1ContentStart), die Werte stehen in
+  // einem SET (0x31), nicht direkt als OCTET STRING.
+  while (pos + 2 <= entry.attrsLen) {
+    if (peek8(base + pos) != ASN1_SEQUENCE) { return 0; }
+    var seqLen: int64 := ASN1ReadLength(base, pos + 1);
+    var cs: int64 := ASN1ContentStart(base, pos);
+    var seqEnd: int64 := cs + seqLen;
+    if (seqEnd > entry.attrsLen) { return 0; }
+
+    if (peek8(base + cs) == ASN1_OCTET_STRING) {
+      var nameLen: int64 := ASN1ReadLength(base, cs + 1);
+      var nameAt: int64 := ASN1ContentStart(base, cs);
+      var isMatch: int64 := 0;
+      if (nameLen == attrNameLen) {
+        isMatch := 1;
+        var i: int64 := 0;
         while (i < nameLen) {
-          if (peek8(attrName + i) != peek8(attr + i)) {
-            isMatch := false;
-            break;
-          }
+          if (peek8(base + nameAt + i) != peek8(attr + i)) { isMatch := 0; break; }
           i += 1;
         }
       }
-      else {
-        isMatch := false;
-      }
-      
-      if (isMatch) {
-        // Found - get first value
-        tag := peek8(entry.attrs + pos);
-        if (tag == ASN1_OCTET_STRING) {
-          var valLen: int64 := ASN1ReadLength(entry.attrs + pos, 0);
-          pos := pos + ASN1LengthSize(valLen);
-          attrValue := entry.attrs + pos;
-          // Return copy of value (caller must free)
-          var valSz: int64 := valLen + 1;
-          var valueBuf: int64 := mmap(0, valSz, PROT_RW, MAP_ANON, FD_NONE, 0);
-          if (valueBuf != 0) {
-            i := 0;
-            while (i < valLen) {
-              poke8(valueBuf + i, peek8(attrValue + i));
-              i += 1;
-            }
-            poke8(valueBuf + valLen, 0);
-            return valueBuf;
-          }
-          return 0;
+      if (isMatch == 1) {
+        var vp: int64 := nameAt + nameLen;          // vals
+        if (peek8(base + vp) == 49) { vp := ASN1ContentStart(base, vp); }   // SET 0x31
+        if (vp < seqEnd && peek8(base + vp) == ASN1_OCTET_STRING) {
+          var valLen: int64 := ASN1ReadLength(base, vp + 1);
+          var valAt: int64 := ASN1ContentStart(base, vp);
+          var valueBuf: int64 := mmap(0, valLen + 1, PROT_RW, MAP_ANON, FD_NONE, 0);
+          if (valueBuf == 0) { return 0; }
+          var j: int64 := 0;
+          while (j < valLen) { poke8(valueBuf + j, peek8(base + valAt + j)); j += 1; }
+          poke8(valueBuf + valLen, 0);
+          return valueBuf;
         }
-      }
-      
-      // Skip to next attribute
-      // Read until next SEQUENCE or end
-      while (pos < entry.attrsLen) {
-        tag := peek8(entry.attrs + pos);
-        if (tag == ASN1_SEQUENCE) {
-          var skipLen: int64 := ASN1ReadLength(entry.attrs + pos, 0);
-          pos := pos + 1 + ASN1LengthSize(skipLen) + skipLen;
-          break;
-        }
-        pos += 1;
+        return 0;
       }
     }
-    else {
-      break;
-    }
+    pos := seqEnd;
   }
-  
   return 0;
 }
 

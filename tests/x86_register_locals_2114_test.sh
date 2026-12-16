@@ -95,7 +95,12 @@ if baue "$TMP/qr.lyx" "$TMP/qrw"; then
   weg="$(python3 -I - "$TMP/qrw" <<'PY'
 import sys
 b = open(sys.argv[1], 'rb').read()
-s = b.find(bytes.fromhex('40420f00'))          # Schleifenschranke als imm32
+def _hits(b):
+    i = b.find(bytes.fromhex('40420f00'))
+    while i >= 0:
+        yield i
+        i = b.find(bytes.fromhex('40420f00'), i + 1)
+s = next(i for i in _hits(b) if b[i+4] == 0x0f)  # erste Schranke mit jcc/setcc dahinter: der Helferblock (_lyx_f64_fmt, #3300) steht VOR dem Nutzercode und traegt selbst 1000000 (dahinter jl/call)   # Schleifenschranke als imm32
 e = b.find(b'\xe9', s)                          # erster jmp rel32 dahinter (Ruecksprung)
 k = b[s:e]
 slots = set()
@@ -353,7 +358,12 @@ if baue "$TMP/qr.lyx" "$TMP/qrj"; then
   jw="$(python3 -I - "$TMP/qrj" <<'PY'
 import sys
 b = open(sys.argv[1], 'rb').read()
-s = b.find(bytes.fromhex('40420f00'))
+def _hits(b):
+    i = b.find(bytes.fromhex('40420f00'))
+    while i >= 0:
+        yield i
+        i = b.find(bytes.fromhex('40420f00'), i + 1)
+s = next(i for i in _hits(b) if b[i+4] == 0x0f)  # erste Schranke mit jcc/setcc dahinter: der Helferblock (_lyx_f64_fmt, #3300) steht VOR dem Nutzercode und traegt selbst 1000000 (dahinter jl/call)
 print('jcc' if b[s+4:s+6] == bytes.fromhex('0f8d') else 'setcc' if b[s+4] == 0x0f and (b[s+5] & 0xf0) == 0x90 else 'anders')
 PY
 )"
