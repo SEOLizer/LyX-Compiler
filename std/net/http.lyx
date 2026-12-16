@@ -494,6 +494,62 @@ pub fn HTTPBodyRest(buf: int64, totalRead: int64): int64 {
   return g.contentLength - da;
 }
 
+// #3366: Kopfende (CRLFCRLF) suchen. Liefert den Beginn des Rumpfes, 0 = noch nicht da.
+fn http_headEnd(buf: int64, n: int64): int64 {
+  var i: int64 := 0;
+  while (i <= n - 4) {
+    if (peek8(buf + i) == 13 && peek8(buf + i + 1) == 10 &&
+        peek8(buf + i + 2) == 13 && peek8(buf + i + 3) == 10) { return i + 4; }
+    i += 1;
+  }
+  return 0;
+}
+
+// #3366: Neuer, groesserer Puffer mit dem Inhalt des alten (der alte wird freigegeben).
+fn http_grow(buf: int64, oldSize: int64, used: int64, newSize: int64): int64 {
+  var nb: int64 := mmap(0, newSize, PROT_RW, MAP_ANON, FD_NONE, 0);
+  if (nb == 0) { return 0; }
+  var j: int64 := 0;
+  while (j < used) { poke8(nb + j, peek8(buf + j)); j += 1; }
+  munmap(buf, oldSize);
+  return nb;
+}
+
+// #3366: 1, wenn der Kopfbereich "chunked" nennt (case-insensitiv, wie HTTPParseResponse).
+fn http_headChunked(buf: int64, bodyStart: int64): int64 {
+  var i: int64 := 0;
+  while (i <= bodyStart - 7) {
+    if ((peek8(buf + i) | 32) == 99 && (peek8(buf + i + 1) | 32) == 104 &&
+        (peek8(buf + i + 2) | 32) == 117 && (peek8(buf + i + 3) | 32) == 110 &&
+        (peek8(buf + i + 4) | 32) == 107 && (peek8(buf + i + 5) | 32) == 101 &&
+        (peek8(buf + i + 6) | 32) == 100) { return 1; }
+    i += 1;
+  }
+  return 0;
+}
+
+// #3366: 1, wenn der gechunkte Rumpf ab bodyStart bis zum Endchunk "0" im Puffer liegt.
+fn http_chunkedComplete(buf: int64, bodyStart: int64, n: int64): int64 {
+  var pos: int64 := bodyStart;
+  while (1 == 1) {
+    var sz: int64 := 0;
+    var digits: int64 := 0;
+    while (pos < n && peek8(buf + pos) != 13 && peek8(buf + pos) != 10) {
+      var c: int64 := peek8(buf + pos);
+      if (c >= 48 && c <= 57)       { sz := sz * 16 + (c - 48); digits += 1; }
+      else if (c >= 65 && c <= 70)  { sz := sz * 16 + (c - 55); digits += 1; }
+      else if (c >= 97 && c <= 102) { sz := sz * 16 + (c - 87); digits += 1; }
+      pos += 1;
+    }
+    if (pos + 2 > n || digits == 0) { return 0; }
+    pos += 2;                       // CRLF hinter der Groesse
+    if (sz == 0) { return 1; }      // Endchunk (Trailer bleiben unbeachtet)
+    pos += sz + 2;                  // Daten + CRLF
+    if (pos > n) { return 0; }
+  }
+  return 0;
+}
+
 pub fn HTTPSend(request: HTTPRequest): HTTPResponse {
   var response: HTTPResponse;
   response.statusCode := 0;
@@ -538,6 +594,31 @@ pub fn HTTPSend(request: HTTPRequest): HTTPResponse {
   n := http_readTimeout(sock, buf, bufSize, HTTPTimeout());
   if (n <= 0) { sys_close(sock); munmap(buf, bufSize); return response; }
   var totalRead: int64 := n;
+
+  // #3366: Kopfende kann in einer spaeteren Lesung liegen: bis dahin nachlesen
+  // (Kopf hoechstens 1 MiB), sonst bliebe der Rumpf leer.
+  while (http_headEnd(buf, totalRead) == 0 && totalRead < 1048576) {
+    var nbuf: int64 := http_grow(buf, bufSize, totalRead, bufSize + 8192);
+    if (nbuf == 0) { break; }
+    buf := nbuf; bufSize := bufSize + 8192;
+    var hk2: int64 := http_readTimeout(sock, buf + totalRead, bufSize - totalRead, HTTPTimeout());
+    if (hk2 <= 0) { break; }
+    totalRead += hk2;
+  }
+  // #3366: gechunkter Rumpf: lesen, bis der Endchunk da ist (oder die Gegenseite schliesst).
+  var hEnd: int64 := http_headEnd(buf, totalRead);
+  if (hEnd > 0 && http_headChunked(buf, hEnd) == 1) {
+    while (http_chunkedComplete(buf, hEnd, totalRead) == 0 && totalRead < 268435456) {
+      if (bufSize - totalRead < 4096) {
+        var cb: int64 := http_grow(buf, bufSize, totalRead, bufSize * 2);
+        if (cb == 0) { break; }
+        buf := cb; bufSize := bufSize * 2;
+      }
+      var ck2: int64 := http_readTimeout(sock, buf + totalRead, bufSize - totalRead, HTTPTimeout());
+      if (ck2 <= 0) { break; }
+      totalRead += ck2;
+    }
+  }
 
   // #1534/#1539: Hier stand der Parser ein zweites Mal (Statuszeile,
   // Content-Length, Kopfzeilen, chunked). Er steht jetzt EINMAL in
