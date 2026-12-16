@@ -10,11 +10,13 @@ TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 PASS=0; FAIL=0
 ok() { echo "PASS $1"; PASS=$((PASS+1)); }
 nok() { echo "FAIL $1"; FAIL=$((FAIL+1)); }
-for p in fehler_stderr_3323_probe cpu_sysfs_leck_3323_probe; do
-  if ! ( cd "$TMP" && timeout 300 "$LYXC" --std-path="$ROOT" "$ROOT/tests/$p.lyx" -o "$TMP/$p" ) > "$TMP/b.log" 2>&1; then
-    nok "$p uebersetzt nicht: $(grep -m1 -i 'error' "$TMP/b.log")"; echo "--- $PASS PASS, $FAIL FAIL"; exit 1
+bauen() { # $1 Quelle (absolut), $2 Ziel
+  if ! ( cd "$TMP" && timeout 300 "$LYXC" --std-path="$ROOT" "$1" -o "$2" ) > "$TMP/b.log" 2>&1; then
+    nok "$1 uebersetzt nicht: $(grep -m1 -i 'error' "$TMP/b.log")"; echo "--- $PASS PASS, $FAIL FAIL"; exit 1
   fi
-done
+}
+bauen "$ROOT/tests/fehler_stderr_3323_probe.lyx" "$TMP/fehler_stderr_3323_probe"
+bauen "$ROOT/tests/cpu_sysfs_leck_3323_probe.lyx" "$TMP/cpu_sysfs_leck_3323_probe"
 ok "uebersetzt"
 run() { ( ulimit -v 4000000; ulimit -c 0; timeout 120 "$TMP/fehler_stderr_3323_probe" "$1" 2>"$TMP/err" >"$TMP/out" ); echo $? ; }
 pruefe() { # Modus, Meldung, erwarteter rc, erwartete stdout-Zeile ("" = leer)
