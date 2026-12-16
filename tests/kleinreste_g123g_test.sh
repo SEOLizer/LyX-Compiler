@@ -311,6 +311,93 @@ for t in wasm32 esp32; do
   else bad "#3360 $t: Inspect(f64) rc=$RC -- Luecke geschlossen? Test und Issue nachziehen"; fi
 done
 
+# --- #3361 --------------------------------------------------------------------
+# (a) .len/.length auf Arrays auf dem IR-Weg (vorher: "Typ nicht bestimmbar" / #2134)
+quelle len_feld <<'E'
+fn main(): int64 {
+  var a: int64[] := new int64[4];
+  var b: [3]int64;
+  var c: array<int64>;
+  var z: int64[];
+  Print(a.len); PrintLn("");
+  Print(a.length); PrintLn("");
+  var n: int64 := b.len;
+  PrintLn(n);
+  PrintLn(b.length);
+  PrintLn(z.len);
+  push(c, 5); push(c, 6);
+  PrintLn(c.len);
+  PrintLn(a.len + b.len);
+  return 0;
+}
+E
+for t in linux arm64 riscv; do
+  fall len_feld "$t" $'4\n4\n3\n3\n0\n2\n7' "#3361a .len/.length auf T[], [N]T, array<T> ($t)"
+done
+
+# (b) var a, b := obj.Methode() mit nicht-tupelwertiger Methode: Sema meldet
+quelle zer_ok <<'E'
+type T = class { x: int64; fn Mk(): int64 { return 3; } fn Zwei(): (int64, int64) { return (4, 5); } };
+type U = class extends T { fn Drei(): int64 { var p, q := self.Zwei(); return p + q; } };
+fn nimm(o: T): int64 { var a, b := o.Zwei(); return a + b; }
+fn main(): int64 {
+  var o: U := new U();
+  var a, b := o.Zwei();
+  PrintLn(a); PrintLn(b);
+  PrintLn(o.Drei());
+  PrintLn(nimm(o));
+  return 0;
+}
+E
+fall zer_ok linux $'4\n5\n9\n9' "#3361b tupelwertige Methode wird weiter zerlegt (Gegenprobe)"
+quelle zer_bad1 <<'E'
+type T = class { x: int64; fn Mk(): int64 { return 3; } };
+fn main(): int64 { var o: T := new T(); var a, b := o.Mk(); PrintLn(a); return 0; }
+E
+quelle zer_bad2 <<'E'
+type T = class { x: int64; fn Mk(): int64 { return 3; } fn Z(): int64 { var a, b := self.Mk(); return a; } };
+fn main(): int64 { var o: T := new T(); PrintLn(o.Z()); return 0; }
+E
+for n in zer_bad1 zer_bad2; do
+  uebers "$n" linux
+  if [ "$RC" != "0" ] && grep -q "#2941" "$TMP/$n.log"; then ok "#3361b $n: nicht-tupelwertige Methode wird bei der Zerlegung gemeldet"
+  else bad "#3361b $n: rc=$RC, keine Meldung #2941"; fi
+done
+
+# (c) cap() auf Nicht-Array auf x86 laut; Modulvariable und Feld bleiben gueltig
+quelle cap_bad <<'E'
+fn main(): int64 { var n: int64 := 3; PrintLn(cap(n)); return 0; }
+E
+uebers cap_bad linux
+if [ "$RC" != "0" ] || ( ulimit -v 2000000; "$TMP/cap_bad.bin" ) 2>&1 | grep -q "#3361"; then
+  # x86 meldet zur Uebersetzungszeit mit exit 1 (bin entsteht dann nicht)
+  if grep -q "#3361" "$TMP/cap_bad.log"; then ok "#3361c cap(int64) auf x86 meldet statt still 0"; else bad "#3361c cap(int64): keine Meldung"; fi
+else bad "#3361c cap(int64) uebersetzt still"; fi
+quelle cap_ok <<'E'
+var g: array<int64>;
+type S = class { it: int64[]; fn Init() { self.it := new int64[8]; } };
+fn main(): int64 {
+  var a: array<int64>;
+  push(a, 1); push(g, 1);
+  var s: S := new S();
+  PrintLn(cap(a)); PrintLn(cap(g)); PrintLn(cap(s.it));
+  s.Init();
+  PrintLn(cap(s.it));
+  return 0;
+}
+E
+fall cap_ok linux $'1024\n1024\n0\n8' "#3361c cap() auf lokales/globales dyn. Array und Feld liefert die Kapazitaet"
+
+# (d) tote Stubs
+if grep -qE "lowerDynArrayLen|lowerDynArrayFree" "$ROOT/src/ir_lower.lyx"; then bad "#3361d tote Stubs lowerDynArrayLen/Free stehen noch in ir_lower.lyx"; else ok "#3361d tote Stubs lowerDynArrayLen/Free sind entfernt"; fi
+
+# (e) sizeof im Print auf dem IR-Weg
+quelle sz <<'E'
+type S = struct { a: int64; b: int64; }
+fn main(): int64 { PrintLn(sizeof(S)); return 0; }
+E
+for t in linux arm64 riscv; do fall sz "$t" "16" "#3361e PrintLn(sizeof(S)) ($t)"; done
+
 echo
 echo "$PASS PASS, $FAIL FAIL"
 [ "$FAIL" = "0" ]
