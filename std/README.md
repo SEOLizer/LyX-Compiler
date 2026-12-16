@@ -709,6 +709,7 @@ Hash functions for data structures, integrity and passwords.
 - `HashBLAKE3(data: pchar): int64` - BLAKE3 (fast)
 - `HashBLAKE3Hex(data: pchar): pchar` - BLAKE3 as hex (eigener Puffer, Freigabe mit HashHexFree)
 - `HashScryptBytes(pw, pwLen, salt, saltLen, N, r, p, out, outLen: int64): bool` / `HashScryptStr(pw, salt: pchar, N, r, p, out, outLen): bool` - scrypt nach RFC 7914; false bei ungueltigen Parametern oder > 1 GiB Speicher (128*r*N)
+- `HashArgon2Raw(variant, pw, pwLen, salt, saltLen, secret, secretLen, ad, adLen, t, mKiB, p, out, outLen: int64): bool` / `HashArgon2Str(variant, pw, salt: pchar, t, mKiB, p, out, outLen): bool` - Argon2d (0), Argon2i (1), Argon2id (2) nach RFC 9106 mit frei waehlbaren Parametern; false bei ungueltigen Parametern oder > 1 GiB
 
 ### Non-Cryptographic (Fast)
 - `HashFNV1a32/64(data: pchar): int64` - FNV-1a

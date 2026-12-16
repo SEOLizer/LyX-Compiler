@@ -2851,6 +2851,373 @@ pub fn HashScryptStr(password: pchar, salt: pchar, n: int64, r: int64, p: int64,
 }
 
 // ============================================================================
+// BLAKE2b (RFC 7693, ohne Schluessel) und Argon2d/Argon2i/Argon2id (RFC 9106)
+// ============================================================================
+//
+// #3363: Die Eigenbauten HashArgon2d/i/id wurden mit #3327 entfernt; der
+// libsodium-Wrapper (HashArgon2idBytes) kennt nur Argon2id mit festen
+// Parametern. Dies ist Argon2 nach RFC 9106, Version 0x13, mit frei waehlbaren
+// Parametern (Durchgaenge t, Speicher m in KiB, Lanes p), Geheimnis und
+// zugeordneten Daten. Die Lanes laufen nacheinander (kein Threading); das
+// Ergebnis haengt davon nicht ab.
+//
+// Gegengemessen gegen die RFC-9106-Vektoren (Abschnitt 5) und gegen libargon2
+// (PHC-Referenz) ueber mehrere Parameter (tests/hash_argon2_3363_test.sh).
+//
+// Konstante Laufzeit: Argon2i und der erste Halbdurchgang von Argon2id
+// adressieren unabhaengig vom Passwort; Argon2d tut es bewusst nicht (RFC 9106
+// 3.4) und ist damit fuer Umgebungen mit Seitenkanal-Gegner nicht gedacht.
+
+con ARGON2_D:  int64 := 0;
+con ARGON2_I:  int64 := 1;
+con ARGON2_ID: int64 := 2;
+
+// Anfangswert der Hashkette (die ersten acht Primzahlwurzeln, wie SHA-512).
+fn _b2Iv(i: int64): int64 {
+  if (i == 0) { return 0x6a09e667f3bcc908; }
+  if (i == 1) { return 0xbb67ae8584caa73b; }
+  if (i == 2) { return 0x3c6ef372fe94f82b; }
+  if (i == 3) { return 0xa54ff53a5f1d36f1; }
+  if (i == 4) { return 0x510e527fade682d1; }
+  if (i == 5) { return 0x9b05688c2b3e6c1f; }
+  if (i == 6) { return 0x1f83d9abfb41bd6b; }
+  return 0x5be0cd19137e2179;
+}
+
+// sigma als Zeichenkette: Wert v steht als Buchstabe 'a' + v (nur gelesen).
+fn _b2Sigma(round: int64, k: int64): int64 {
+  var tab: pchar := "abcdefghijklmnopokeijpngbmaclhfdlimafcpnkodghbjehjdbnmlocgfkeapijafhcekpoblmgidncmgkalidenhfpobjmfbponekahgdjcilnlhombdjfapeigckgpojldaimcnhbekfkciehgbfpljodmna";
+  return peek8(tab as int64 + (round % 10) * 16 + k) - 97;
+}
+
+// G auf v[a], v[b], v[c], v[d] mit den Nachrichtenwoertern x und y.
+fn _b2G(v: int64, a: int64, b: int64, c: int64, d: int64, x: int64, y: int64): void {
+  var va: int64 := peek64(v + a * 8);
+  var vb: int64 := peek64(v + b * 8);
+  var vc: int64 := peek64(v + c * 8);
+  var vd: int64 := peek64(v + d * 8);
+  va := va + vb + x;
+  vd := rotr(vd ^ va, 32);
+  vc := vc + vd;
+  vb := rotr(vb ^ vc, 24);
+  va := va + vb + y;
+  vd := rotr(vd ^ va, 16);
+  vc := vc + vd;
+  vb := rotr(vb ^ vc, 63);
+  poke64(v + a * 8, va); poke64(v + b * 8, vb);
+  poke64(v + c * 8, vc); poke64(v + d * 8, vd);
+}
+
+// Kompression: h (64 Byte) mit dem Block m (128 Byte), t = Zaehler (Bytes bis
+// einschliesslich dieses Blocks), last = letzter Block. v: 128 Byte Arbeitsfeld.
+fn _b2Compress(h: int64, m: int64, t: int64, last: bool, v: int64): void {
+  var i: int64 := 0;
+  while (i < 8) { poke64(v + i * 8, peek64(h + i * 8)); poke64(v + 64 + i * 8, _b2Iv(i)); i += 1; }
+  poke64(v + 96, peek64(v + 96) ^ t);
+  if (last) { poke64(v + 112, ~peek64(v + 112)); }
+  var r: int64 := 0;
+  while (r < 12) {
+    _b2G(v, 0, 4,  8, 12, peek64(m + 8 * _b2Sigma(r, 0)),  peek64(m + 8 * _b2Sigma(r, 1)));
+    _b2G(v, 1, 5,  9, 13, peek64(m + 8 * _b2Sigma(r, 2)),  peek64(m + 8 * _b2Sigma(r, 3)));
+    _b2G(v, 2, 6, 10, 14, peek64(m + 8 * _b2Sigma(r, 4)),  peek64(m + 8 * _b2Sigma(r, 5)));
+    _b2G(v, 3, 7, 11, 15, peek64(m + 8 * _b2Sigma(r, 6)),  peek64(m + 8 * _b2Sigma(r, 7)));
+    _b2G(v, 0, 5, 10, 15, peek64(m + 8 * _b2Sigma(r, 8)),  peek64(m + 8 * _b2Sigma(r, 9)));
+    _b2G(v, 1, 6, 11, 12, peek64(m + 8 * _b2Sigma(r, 10)), peek64(m + 8 * _b2Sigma(r, 11)));
+    _b2G(v, 2, 7,  8, 13, peek64(m + 8 * _b2Sigma(r, 12)), peek64(m + 8 * _b2Sigma(r, 13)));
+    _b2G(v, 3, 4,  9, 14, peek64(m + 8 * _b2Sigma(r, 14)), peek64(m + 8 * _b2Sigma(r, 15)));
+    r += 1;
+  }
+  i := 0;
+  while (i < 8) {
+    poke64(h + i * 8, peek64(h + i * 8) ^ peek64(v + i * 8) ^ peek64(v + 64 + i * 8));
+    i += 1;
+  }
+}
+
+// BLAKE2b ohne Schluessel ueber in[0..inLen), outLen Byte (1..64) nach out.
+fn _b2bHash(inp: int64, inLen: int64, out: int64, outLen: int64): void {
+  var wk: int64 := alloc(320);       // h 64, v 128, letzter Block 128
+  var h: int64 := wk;
+  var v: int64 := wk + 64;
+  var blk: int64 := wk + 192;
+  var i: int64 := 0;
+  while (i < 8) { poke64(h + i * 8, _b2Iv(i)); i += 1; }
+  poke64(h, peek64(h) ^ 0x01010000 ^ outLen);
+  var done: int64 := 0;
+  while (inLen - done > 128) {
+    _b2Compress(h, inp + done, done + 128, false, v);
+    done += 128;
+  }
+  // letzter (auch leerer oder voller) Block, mit Nullen aufgefuellt
+  var rest: int64 := inLen - done;
+  i := 0;
+  while (i < 128) {
+    if (i < rest) { poke8(blk + i, peek8(inp + done + i)); } else { poke8(blk + i, 0); }
+    i += 1;
+  }
+  _b2Compress(h, blk, inLen, true, v);
+  i := 0;
+  while (i < outLen) { poke8(out + i, peek8(h + i)); i += 1; }
+  _scWipe(wk, 320);
+  free(wk, 320);
+}
+
+fn _a2Le32(p: int64, x: int64): void {
+  poke8(p, x & 255); poke8(p + 1, (x >> 8) & 255);
+  poke8(p + 2, (x >> 16) & 255); poke8(p + 3, (x >> 24) & 255);
+}
+
+// H' (RFC 9106 3.3): outLen Byte aus LE32(outLen) || in.
+fn _a2Hprime(out: int64, outLen: int64, inp: int64, inLen: int64): void {
+  var tmp: int64 := alloc(inLen + 4);
+  _a2Le32(tmp, outLen);
+  var i: int64 := 0;
+  while (i < inLen) { poke8(tmp + 4 + i, peek8(inp + i)); i += 1; }
+  if (outLen <= 64) {
+    _b2bHash(tmp, inLen + 4, out, outLen);
+  } else {
+    var vv: int64 := alloc(64);
+    _b2bHash(tmp, inLen + 4, vv, 64);
+    i := 0;
+    while (i < 32) { poke8(out + i, peek8(vv + i)); i += 1; }
+    var pos: int64 := 32;
+    while (outLen - pos > 64) {
+      _b2bHash(vv, 64, vv, 64);
+      i := 0;
+      while (i < 32) { poke8(out + pos + i, peek8(vv + i)); i += 1; }
+      pos += 32;
+    }
+    _b2bHash(vv, 64, vv, outLen - pos);
+    i := 0;
+    while (i < outLen - pos) { poke8(out + pos + i, peek8(vv + i)); i += 1; }
+    _scWipe(vv, 64);
+    free(vv, 64);
+  }
+  _scWipe(tmp, inLen + 4);
+  free(tmp, inLen + 4);
+}
+
+// BlaMka-G auf den Woertern ia..id von t (je 8 Byte).
+fn _a2G(t: int64, ia: int64, ib: int64, ic: int64, id: int64): void {
+  var a: int64 := peek64(t + ia * 8);
+  var b: int64 := peek64(t + ib * 8);
+  var c: int64 := peek64(t + ic * 8);
+  var d: int64 := peek64(t + id * 8);
+  a := a + b + 2 * (a & 0xFFFFFFFF) * (b & 0xFFFFFFFF);
+  d := rotr(d ^ a, 32);
+  c := c + d + 2 * (c & 0xFFFFFFFF) * (d & 0xFFFFFFFF);
+  b := rotr(b ^ c, 24);
+  a := a + b + 2 * (a & 0xFFFFFFFF) * (b & 0xFFFFFFFF);
+  d := rotr(d ^ a, 16);
+  c := c + d + 2 * (c & 0xFFFFFFFF) * (d & 0xFFFFFFFF);
+  b := rotr(b ^ c, 63);
+  poke64(t + ia * 8, a); poke64(t + ib * 8, b);
+  poke64(t + ic * 8, c); poke64(t + id * 8, d);
+}
+
+// Permutation P ueber 16 Woerter in t (BLAKE2b-Runde mit BlaMka, ohne Nachricht).
+fn _a2P(t: int64): void {
+  _a2G(t, 0, 4,  8, 12); _a2G(t, 1, 5,  9, 13); _a2G(t, 2, 6, 10, 14); _a2G(t, 3, 7, 11, 15);
+  _a2G(t, 0, 5, 10, 15); _a2G(t, 1, 6, 11, 12); _a2G(t, 2, 7,  8, 13); _a2G(t, 3, 4,  9, 14);
+}
+
+// P ueber die 16 Woerter der Gruppe g von r: modus 0 = Zeile g (Woerter 16g..16g+15),
+// modus 1 = Spalte g (Woerter 2g, 2g+1 jeder der 8 Zeilen).
+fn _a2PGroup(r: int64, t: int64, g: int64, modus: int64): void {
+  var k: int64 := 0;
+  while (k < 16) {
+    var w: int64 := 16 * g + k;
+    if (modus == 1) { w := (k >> 1) * 16 + 2 * g + (k & 1); }
+    poke64(t + k * 8, peek64(r + w * 8));
+    k += 1;
+  }
+  _a2P(t);
+  k := 0;
+  while (k < 16) {
+    var w: int64 := 16 * g + k;
+    if (modus == 1) { w := (k >> 1) * 16 + 2 * g + (k & 1); }
+    poke64(r + w * 8, peek64(t + k * 8));
+    k += 1;
+  }
+}
+
+// next = G(prev, ref); mit withXor zusaetzlich ^ alter Inhalt von next.
+// wk: 1024 (R) + 1024 (tmp) + 128 (Gruppe) Byte Arbeitsfeld. next darf ref sein.
+fn _a2Fill(prev: int64, ref: int64, next: int64, withXor: bool, wk: int64): void {
+  var r: int64 := wk;
+  var tmp: int64 := wk + 1024;
+  var t: int64 := wk + 2048;
+  var k: int64 := 0;
+  while (k < 128) {
+    var x: int64 := peek64(ref + k * 8) ^ peek64(prev + k * 8);
+    poke64(r + k * 8, x);
+    if (withXor) { x := x ^ peek64(next + k * 8); }
+    poke64(tmp + k * 8, x);
+    k += 1;
+  }
+  k := 0;
+  while (k < 8) { _a2PGroup(r, t, k, 0); k += 1; }
+  k := 0;
+  while (k < 8) { _a2PGroup(r, t, k, 1); k += 1; }
+  k := 0;
+  while (k < 128) { poke64(next + k * 8, peek64(tmp + k * 8) ^ peek64(r + k * 8)); k += 1; }
+}
+
+fn _a2NextAddresses(inb: int64, addr: int64, zero: int64, wk: int64): void {
+  poke64(inb + 48, peek64(inb + 48) + 1);
+  _a2Fill(zero, inb, addr, false, wk);
+  _a2Fill(zero, addr, addr, false, wk);
+}
+
+// Argon2 (RFC 9106, Version 0x13). variant: 0 Argon2d, 1 Argon2i, 2 Argon2id.
+// pw/salt/secret/ad: Zeiger und Laenge (secret und ad duerfen leer sein).
+// t Durchgaenge >= 1, mKiB Speicher in KiB >= 8*p, p Lanes 1..2^24-1,
+// outLen 4..2^32-1 Byte nach out. salt >= 8 Byte. Speicher 4*p*(mKiB/4p) KiB,
+// hoechstens 1 GiB. Sonst false und out unberuehrt.
+pub fn HashArgon2Raw(variant: int64, pw: int64, pwLen: int64, salt: int64, saltLen: int64,
+                     secret: int64, secretLen: int64, ad: int64, adLen: int64,
+                     t: int64, mKiB: int64, p: int64, out: int64, outLen: int64): bool {
+  if (variant < 0 || variant > 2) { return false; }
+  if (p < 1 || p > 16777215 || t < 1 || outLen < 4 || outLen > 4294967295) { return false; }
+  if (saltLen < 8 || pwLen < 0 || secretLen < 0 || adLen < 0) { return false; }
+  if (pwLen > 4294967295 || saltLen > 4294967295 || secretLen > 4294967295 || adLen > 4294967295) { return false; }
+  if (mKiB < 8 * p || mKiB > 1073741824) { return false; }
+  var mPrime: int64 := 4 * p * (mKiB / (4 * p));
+  if (mPrime > 1048576) { return false; }
+  var q: int64 := mPrime / p;
+  var seg: int64 := q / 4;
+
+  var hl: int64 := 40 + pwLen + saltLen + secretLen + adLen;
+  var hin: int64 := alloc(hl);
+  var b: int64 := alloc(mPrime * 1024);
+  var wk: int64 := alloc(2048 + 128 + 2048 + 1024);   // Fill-Feld, Eingabe-, Adress-, Nullblock
+  if (hin == 0 || b == 0 || wk == 0) {
+    free(hin, hl); free(b, mPrime * 1024); free(wk, 2048 + 128 + 2048 + 1024);
+    return false;
+  }
+  var inb: int64 := wk + 2176;
+  var addr: int64 := wk + 2176 + 1024;
+  var zero: int64 := wk + 4224;
+  _scWipe(zero, 1024);
+
+  // H0 = H64(p, T, m, t, v, y, |P| P, |S| S, |K| K, |X| X)
+  var pos: int64 := 0;
+  _a2Le32(hin + pos, p); pos += 4;
+  _a2Le32(hin + pos, outLen); pos += 4;
+  _a2Le32(hin + pos, mKiB); pos += 4;
+  _a2Le32(hin + pos, t); pos += 4;
+  _a2Le32(hin + pos, 19); pos += 4;
+  _a2Le32(hin + pos, variant); pos += 4;
+  var f: int64 := 0;
+  while (f < 4) {
+    var src: int64 := pw; var n: int64 := pwLen;
+    if (f == 1) { src := salt; n := saltLen; }
+    if (f == 2) { src := secret; n := secretLen; }
+    if (f == 3) { src := ad; n := adLen; }
+    _a2Le32(hin + pos, n); pos += 4;
+    var i: int64 := 0;
+    while (i < n) { poke8(hin + pos + i, peek8(src + i)); i += 1; }
+    pos += n;
+    f += 1;
+  }
+  var h0: int64 := alloc(72);
+  _b2bHash(hin, hl, h0, 64);
+  _scWipe(hin, hl); free(hin, hl);
+
+  // erste zwei Bloecke je Lane
+  var l: int64 := 0;
+  while (l < p) {
+    _a2Le32(h0 + 64, 0); _a2Le32(h0 + 68, l);
+    _a2Hprime(b + l * q * 1024, 1024, h0, 72);
+    _a2Le32(h0 + 64, 1);
+    _a2Hprime(b + (l * q + 1) * 1024, 1024, h0, 72);
+    l += 1;
+  }
+  _scWipe(h0, 72); free(h0, 72);
+
+  var pas: int64 := 0;
+  while (pas < t) {
+    var sl: int64 := 0;
+    while (sl < 4) {
+      l := 0;
+      while (l < p) {
+        var dataInd: bool := (variant == ARGON2_I) || (variant == ARGON2_ID && pas == 0 && sl < 2);
+        var startIdx: int64 := 0;
+        if (pas == 0 && sl == 0) { startIdx := 2; }
+        if (dataInd) {
+          _scWipe(inb, 1024);
+          poke64(inb, pas); poke64(inb + 8, l); poke64(inb + 16, sl);
+          poke64(inb + 24, mPrime); poke64(inb + 32, t); poke64(inb + 40, variant);
+          if (startIdx == 2) { _a2NextAddresses(inb, addr, zero, wk); }
+        }
+        var i: int64 := startIdx;
+        while (i < seg) {
+          var col: int64 := sl * seg + i;
+          var prevCol: int64 := col - 1;
+          if (col == 0) { prevCol := q - 1; }
+          var prev: int64 := b + (l * q + prevCol) * 1024;
+          var cur: int64 := b + (l * q + col) * 1024;
+          var pr: int64 := 0;
+          if (dataInd) {
+            if ((i & 127) == 0) { _a2NextAddresses(inb, addr, zero, wk); }
+            pr := peek64(addr + (i & 127) * 8);
+          } else {
+            pr := peek64(prev);
+          }
+          var j1: int64 := pr & 0xFFFFFFFF;
+          var j2: int64 := ((pr as uint64) >> 32) as int64;
+          var refLane: int64 := l;
+          if (pas != 0 || sl != 0) { refLane := j2 % p; }
+          var same: bool := refLane == l;
+          var area: int64 := 0;
+          if (pas == 0) {
+            if (sl == 0) { area := i - 1; }
+            else if (same) { area := sl * seg + i - 1; }
+            else { area := sl * seg; if (i == 0) { area := area - 1; } }
+          } else {
+            if (same) { area := q - seg + i - 1; }
+            else { area := q - seg; if (i == 0) { area := area - 1; } }
+          }
+          var rel: int64 := (((j1 * j1) as uint64) >> 32) as int64;
+          rel := area - 1 - ((((area * rel) as uint64) >> 32) as int64);
+          var start: int64 := 0;
+          if (pas != 0 && sl != 3) { start := (sl + 1) * seg; }
+          var absIdx: int64 := (start + rel) % q;
+          var refB: int64 := b + (refLane * q + absIdx) * 1024;
+          _a2Fill(prev, refB, cur, pas != 0, wk);
+          i += 1;
+        }
+        l += 1;
+      }
+      sl += 1;
+    }
+    pas += 1;
+  }
+
+  // C = XOR der letzten Bloecke aller Lanes; Tag = H'(C)
+  var c: int64 := wk;     // Fill-Feld ist frei
+  var k: int64 := 0;
+  while (k < 128) {
+    var x: int64 := 0;
+    l := 0;
+    while (l < p) { x := x ^ peek64(b + (l * q + q - 1) * 1024 + k * 8); l += 1; }
+    poke64(c + k * 8, x);
+    k += 1;
+  }
+  _a2Hprime(out, outLen, c, 1024);
+  _scWipe(b, mPrime * 1024); _scWipe(wk, 2048 + 128 + 2048 + 1024);
+  free(b, mPrime * 1024); free(wk, 2048 + 128 + 2048 + 1024);
+  return true;
+}
+
+// Zeichenkettenform ohne Geheimnis und zugeordnete Daten.
+pub fn HashArgon2Str(variant: int64, password: pchar, salt: pchar, t: int64, mKiB: int64,
+                     p: int64, out: int64, outLen: int64): bool {
+  return HashArgon2Raw(variant, password as int64, StrLen(password), salt as int64, StrLen(salt),
+                       0, 0, 0, 0, t, mKiB, p, out, outLen);
+}
+
+// ============================================================================
 // WP-1: SHA-512 / SHA-384 — FIPS 180-4 (1.2)
 //
 // #2096: Die Kompression steht nur noch in std/crypto/sha512.lyx. Hier blieben
