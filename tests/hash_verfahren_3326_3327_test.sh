@@ -76,6 +76,7 @@ fn main(): int64 {
   PrintStr("md5_abc="c); PrintStr(HashMD5StringHex("abc"c)); PrintStr("\n"c);
   PrintStr("md5_leer="c); PrintStr(HashMD5StringHex(""c)); PrintStr("\n"c);
   PrintStr("md5_fox="c); PrintStr(HashMD5StringHex("The quick brown fox jumps over the lazy dog"c)); PrintStr("\n"c);
+  zeile("md5_int64_abc"c, HashMD5String("abc"c));
   zeile("md5_verify_richtig"c, b2i(MD5Verify("abc"c, "900150983cd24fb0d6963f7d28e17f72"c)));
   zeile("md5_verify_gross"c, b2i(MD5Verify("abc"c, "900150983CD24FB0D6963F7D28E17F72"c)));
   zeile("md5_verify_falsch"c, b2i(MD5Verify("abd"c, "900150983cd24fb0d6963f7d28e17f72"c)));
@@ -94,6 +95,20 @@ fn main(): int64 {
   zeile("vh3_leer"c, b2i(VerifyHash("abc"c, 3, ""c)));
   zeile("vh3_kurz"c, b2i(VerifyHash("abc"c, 3, "ba7816bf"c)));
   zeile("vh_unbekannt"c, b2i(VerifyHash("abc"c, 9, "x"c)));
+  // Fremde Daten gegen den Hash von "abc": muss abgelehnt werden. Der Erwartungs-
+  // wert ist ein Zeiger auf das gemeinsame Literal, das die Hex-Funktion neu
+  // beschreibt -- nur die Kopie vor der Rechnung macht den Vergleich ehrlich.
+  zeile("vh2_fremde_daten"c, b2i(VerifyHash("abd"c, 2, HashBLAKE3Hex("abc"c))));
+  zeile("vh4_fremde_daten"c, b2i(VerifyHash("abd"c, 4, HashCity64Hex("abc"c))));
+  zeile("vh5_fremde_daten"c, b2i(VerifyHash("abd"c, 5, HashFarm64Hex("abc"c))));
+  // Feste Werte statt Selbstvergleich. BLAKE3("abc") steht in der BLAKE3-Literatur.
+  zeile("vh2_fest_richtig"c, b2i(VerifyHash("abc"c, 2, "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"c)));
+  zeile("vh2_fest_falsch"c, b2i(VerifyHash("abc"c, 2, "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d84"c)));
+  // 4 und 5 sind abgewiesen, auch mit dem richtigen Hash: City64/Farm64 liefern
+  // fuer verschiedene Eingaben dieselbe Zahl (Folge-Issue), eine Pruefung darauf
+  // waere wertlos.
+  zeile("vh4_abgewiesen"c, b2i(VerifyHash("abc"c, 4, HashCity64Hex("abc"c))));
+  zeile("vh5_abgewiesen"c, b2i(VerifyHash("abc"c, 5, HashFarm64Hex("abc"c))));
 
   // ---- SHAKE (NIST): Ausgabelaenge und Ausgabebits --------------------
   var b: int64 := alloc(200);
@@ -140,6 +155,7 @@ fn main(): int64 {
   // interaktive Stufe setzt. Ausgabe in Grossbuchstaben (gespeicherte Form).
   PrintStr("argon_hex_geheim="c); PrintStr(HashArgon2Hex("geheim"c, "salz1234abcdefgh"c)); PrintStr("\n"c);
   PrintStr("argon_hex_pw="c); PrintStr(HashArgon2Hex("pw"c, "salz1234abcdefgh"c)); PrintStr("\n"c);
+  zeile("argon_int_geheim"c, HashArgon2("geheim"c, "salz1234abcdefgh"c));
   zeile("argon_fmt_richtig"c, b2i(Argon2VerifyFormatted(af, "geheim"c)));
   zeile("argon_fmt_falsch"c, b2i(Argon2VerifyFormatted(af, "anders"c)));
   zeile("argon_int_nicht0"c, b2i(HashArgon2("pw"c, "salz1234"c) != 0));
@@ -203,6 +219,15 @@ if uebersetze "$TMP/vek.lyx" "$TMP/vek"; then
   erwartet vh3_leer 0
   erwartet vh3_kurz 0
   erwartet vh_unbekannt 0
+  erwartet vh2_fremde_daten 0
+  erwartet vh4_fremde_daten 0
+  erwartet vh5_fremde_daten 0
+  erwartet vh2_fest_richtig 1
+  erwartet vh2_fest_falsch 0
+  erwartet vh4_abgewiesen 0
+  erwartet vh5_abgewiesen 0
+  erwartet md5_int64_abc -5742139842178842224
+  erwartet argon_int_geheim 5832230381521800815
   erwartet shake128_leer_32 7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26
   erwartet shake128_abc_32 5881092dd818bf5cf8a3ddb793fbcba74097d5c526a6d35f97b83351940f2cc8
   erwartet shake256_leer_32 46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762f

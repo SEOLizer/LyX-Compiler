@@ -756,7 +756,7 @@ Hash functions for data structures, integrity and passwords.
 
 ### Utilities
 - `HashTableIndex(key: pchar, table_size: int64): int64` - Hash table index
-- `VerifyHash(data: pchar, algorithm: int64, expected_hex: pchar): bool` - Verify hash: 1 MD5, 2 BLAKE3, 3 SHA-256, 4 City64, 5 Farm64; Hex ohne Gross-/Kleinunterschied, Laenge muss passen, leer ist falsch
+- `VerifyHash(data: pchar, algorithm: int64, expected_hex: pchar): bool` - Verify hash: 1 MD5, 2 BLAKE3, 3 SHA-256 (4 und 5 abgewiesen, siehe Folge-Issue); Hex ohne Gross-/Kleinunterschied, Laenge muss passen, leer ist falsch
 
 ### Utilities
 - `HashTableIndex(key: pchar, table_size: int64): int64` - Hash table index
