@@ -68,6 +68,9 @@ def main():
         text = daten.decode("latin-1")
         methode = text.split(" ", 1)[0]
         if methode == "REGISTER":
+            via = kopf(text, "Via") or ""
+            m_br = re.search(r"branch=([^;\s]+)", via)
+            log.write(f"REG-branch {m_br.group(1) if m_br else '?'}\n")
             auth = kopf(text, "Authorization")
             if auth is None:
                 alg = "SHA-256" if variante == "sha256" else "MD5"
@@ -79,6 +82,7 @@ def main():
             else:
                 felder = dict(re.findall(r'(\w+)="([^"]*)"', auth))
                 felder.update(dict(re.findall(r'(\w+)=([^",\s]+)', auth)))
+                log.write(f"REG-cnonce {felder.get('cnonce')}\n")
                 ha1 = md5(f"{USER}:{REALM}:{PASS}")
                 ha2 = md5(f"REGISTER:{felder['uri']}")
                 erwartet = md5(f"{ha1}:{NONCE}:{felder['nc']}:{felder['cnonce']}:auth:{ha2}")

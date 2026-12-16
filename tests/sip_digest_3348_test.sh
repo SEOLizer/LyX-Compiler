@@ -63,6 +63,12 @@ grep -q "^register-falsch-code: 403$" <<<"$out" && ok "falsches Passwort -> 403 
 grep -qx "REG-challenge" "$TMP/srv.log" && ok "Server: erste Anfrage ohne Authorization" || no "Challenge" "$(cat "$TMP/srv.log")"
 grep -qx "REG-ok" "$TMP/srv.log"        && ok "Server: Digest mit richtigem Passwort angenommen" || no "REG-ok" "$(cat "$TMP/srv.log")"
 grep -qx "REG-bad" "$TMP/srv.log"       && ok "Server: Digest mit falschem Passwort abgewiesen" || no "REG-bad" "$(cat "$TMP/srv.log")"
+# Zufall: jede REGISTER-Transaktion hat einen eigenen branch, und zwei Digest-Antworten
+# haben verschiedene cnonce (RFC 3261 17.1.3, RFC 2617 3.2.2).
+[ "$(grep -c '^REG-branch' "$TMP/srv.log")" -eq 4 ] && [ -z "$(grep '^REG-branch' "$TMP/srv.log" | sort | uniq -d)" ] \
+  && ok "Via-branch: vier REGISTER, alle verschieden" || no "Via-branch gleich" "$(grep '^REG-branch' "$TMP/srv.log")"
+[ -n "$(grep '^REG-cnonce' "$TMP/srv.log")" ] && [ -z "$(grep '^REG-cnonce' "$TMP/srv.log" | sort | uniq -d)" ] \
+  && ok "cnonce: zwei Digest-Antworten mit verschiedener cnonce" || no "cnonce gleich" "$(grep '^REG-cnonce' "$TMP/srv.log")"
 grep -qx "MSG from=bob" "$TMP/srv.log"  && ok "MESSAGE: Absender bob im From" || no "Absender" "$(cat "$TMP/srv.log")"
 grep -q "TIMEOUT" "$TMP/srv.log" && no "Server-Frist" "Anfragen fehlen"
 grep -q "REG-challenge" "$TMP/sha.log" && grep -q "REG-challenge" "$TMP/ai.log" || no "Varianten-Server" "$(cat "$TMP/sha.log" "$TMP/ai.log" 2>/dev/null)"
