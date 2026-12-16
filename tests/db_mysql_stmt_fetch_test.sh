@@ -13,6 +13,7 @@ LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
 ulimit -c 0
 TMP="$(mktemp -d /tmp/lyxmy.XXXXXX)"   # kurzer Pfad: Unix-Socket-Pfade sind auf 107 Byte begrenzt
+export TMPDIR="$TMP"   # mariadb-install-db legt seinen Socket unter TMPDIR an: ein langes TMPDIR (Laeufer) sprengt die 107 Byte
 PASS=0; FAIL=0
 ok()  { echo "PASS $1"; PASS=$((PASS+1)); }
 nok() { echo "FAIL $1"; FAIL=$((FAIL+1)); }
