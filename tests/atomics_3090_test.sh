@@ -205,8 +205,14 @@ laufe() {   # $1 = Ziel, $2 = Emulator
   timeout 60 "$q" "$T/diff_$tz" > "$T/diff_$tz.txt" 2>&1
   if cmp -s "$T/diff_x86.txt" "$T/diff_$tz.txt"; then ok "$tz: Differenztest gleich x86"; else nok "$tz: Differenztest weicht von x86 ab" "$(tr '\n' ' ' < "$T/diff_$tz.txt")"; fi
   bau "$T/thr.lyx" "$tz" "$T/thr_$tz" || { nok "$tz: std.thread uebersetzt nicht" "$(grep -i error "$T/thr_$tz.log" | head -1)"; return; }
-  timeout 300 "$q" "$T/thr_$tz" > "$T/thr_$tz.txt" 2>&1; local rc=$?
-  if [ "$rc" -eq 0 ] && [ "$(tr '\n' ' ' < "$T/thr_$tz.txt")" = "fetch_add=400000 mutex=400000 " ]; then ok "$tz: 4 Threads x 100000 fetch_add + Mutex == 400000"; else nok "$tz: Mehrthreadprobe rc=$rc" "$(tr '\n' ' ' < "$T/thr_$tz.txt")"; fi
+  # Fuenfmal: die Verlustquote vor #3090 (Struct-Arena ohne Atomics, ThreadJoin kehrte
+  # scheinbar zu frueh zurueck) lag bei 10-40 % je Lauf, ein einzelner Lauf ist blind.
+  local k bad=0 rc
+  for k in 1 2 3 4 5; do
+    timeout 60 "$q" "$T/thr_$tz" > "$T/thr_$tz.txt" 2>&1; rc=$?
+    if [ "$rc" -ne 0 ] || [ "$(tr '\n' ' ' < "$T/thr_$tz.txt")" != "fetch_add=400000 mutex=400000 " ]; then bad=$((bad+1)); echo "  Lauf $k rc=$rc: $(tr '\n' ' ' < "$T/thr_$tz.txt")"; fi
+  done
+  if [ "$bad" -eq 0 ]; then ok "$tz: 4 Threads x 100000 fetch_add + Mutex == 400000 (5 Laeufe)"; else nok "$tz: Mehrthreadprobe, $bad von 5 Laeufen falsch"; fi
 }
 laufe arm64 "$QEMU_ARM64"
 laufe riscv64 "$QEMU_RISCV64"

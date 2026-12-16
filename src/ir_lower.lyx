@@ -11118,6 +11118,81 @@ pub type IRLower = class {
     return idx;
   }
 
+  // #3090: Ziele, deren Backend die atomaren Builtins (249..252) emittiert und
+  // die Threads haben koennen: arm64 (alle Familien) und riscv64.
+  fn _arenaAtomar(): int64 {
+    if self.target == LYX_TC_ARM64 || self.target == LYX_TC_MACOS_ARM64
+       || self.target == LYX_TC_ANDROID_ARM64 || self.target == LYX_TC_WINDOWS_ARM64
+       || self.target == LYX_TC_RISCV64 || self.target == LYX_TC_LINUX_RISCV64 { return 1; }
+    return 0;
+  }
+
+  // #3090: _arenaAlloc nebenlaeufigkeitsfest -- dasselbe Protokoll wie
+  // cg_emitBumpAtomarIn auf x86 (#2135), aus atomic_load/atomic_cas gebaut.
+  // Der alte Weg las und schrieb Zeiger und Ende ohne Schutz: zwei Threads
+  // bekamen dieselbe Stelle, jeder Struct-Local (`var mx: Mutex;`) und jede
+  // Struct-Kopie (Wert-Parameter) konnte in den des anderen fallen. Gemessen
+  // unter qemu-riscv64: ein Mutex-Test mit vier Threads hing, stuerzte ab oder
+  // zaehlte weniger, weil fremde Thread-Werte und TID-Plaetze ueberschrieben
+  // wurden (std.thread-Join kehrte zu frueh zurueck).
+  //
+  // Schnellweg: cur lesen, nxt = cur + n, passt nxt unter end, setzt ein
+  // atomic_cas cur von cur auf nxt -- nur, wenn kein anderer dazwischen kam;
+  // sonst von vorn. Neuer Block unter einer Sperre IN end: end = 1 heisst "es
+  // wird gerade ein Block geholt" (nxt > 1, der Schnellweg faellt also in den
+  // langsamen, und der wartet). Wer end per cas von seinem gelesenen Wert auf
+  // 1 setzt, holt den Block, schreibt ERST cur und DANN end (atomic_store ist
+  // seq_cst, die Reihenfolge haelt also auch auf arm64/riscv64). Anfangszustand
+  // cur = end = 0.
+  fn _arenaAlloc3090(n: int64, gCur: int64, gEnd: int64): int64 {
+    var p: int64 := self.allocTemp();
+    var aCur: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_LOAD_GLOBAL_ADDR, aCur, gCur, -1, 0);
+    var aEnd: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_LOAD_GLOBAL_ADDR, aEnd, gEnd, -1, 0);
+    var lOben: int64 := self.genLabel();
+    var lLangsam: int64 := self.genLabel();
+    var lFertig: int64 := self.genLabel();
+    self.irEmitLabel(lOben);
+    var cur: int64 := self._rufArg(249, aCur, 0 - 1, 0 - 1);        // atomic_load
+    var nT: int64 := self._konst(n);
+    var nxt: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_ADD, nxt, cur, nT, 0);
+    var end: int64 := self._rufArg(249, aEnd, 0 - 1, 0 - 1);
+    var voll: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_CMP_GT, voll, nxt, end, 0);
+    self.irAddInstrDirect(IRO_BR_TRUE, -1, voll, -1, lLangsam);
+    var alt: int64 := self._rufArg(251, aCur, cur, nxt);            // atomic_cas -> alter Wert
+    var gleich: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_CMP_EQ, gleich, alt, cur, 0);
+    self.irEmitBrFalse(gleich, lOben);                               // ein anderer war schneller
+    self.irAddInstrDirect(IRO_STORE_LOCAL, p, cur, -1, 0);
+    self.irEmitJmp(lFertig);
+    // langsam: Sperre nehmen (end -> 1) oder warten
+    self.irEmitLabel(lLangsam);
+    var eins: int64 := self._konst(1);
+    var istEins: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_CMP_EQ, istEins, end, eins, 0);
+    self.irAddInstrDirect(IRO_BR_TRUE, -1, istEins, -1, lOben);     // ein anderer holt gerade
+    var alt2: int64 := self._rufArg(251, aEnd, end, self._konst(1));
+    var gl2: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_CMP_EQ, gl2, alt2, end, 0);
+    self.irEmitBrFalse(gl2, lOben);
+    // Sperre gehalten: Block holen (1 MiB, genullt), cur vor end veroeffentlichen.
+    var blkT: int64 := self._konst(1048576);
+    var blk: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_ALLOC, blk, blkT, -1, 0);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, p, blk, -1, 0);
+    var nCur: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_ADD, nCur, blk, self._konst(n), 0);
+    var u1: int64 := self._rufArg(250, aCur, nCur, 0 - 1);          // atomic_store
+    var nEnd: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_ADD, nEnd, blk, blkT, 0);
+    var u2: int64 := self._rufArg(250, aEnd, nEnd, 0 - 1);
+    self.irEmitLabel(lFertig);
+    return p;
+  }
+
   // #2157: `bytes` Byte aus einer Bump-Arena — fuer Struct-Locals, Struct-
   // Kopien (#2147) und feste Arrays. Bis 1.2.16E holte jede dieser
   // Belegungen ein eigenes mmap (eine Seite, ein Systemaufruf) und gab es nie
@@ -11126,8 +11201,9 @@ pub type IRLower = class {
   // 1-MiB-Bloecken (IRO_ALLOC, genullt). Dieselbe Idee wie
   // cg_emitStructArenaAlloc auf x86 (#1580); freigegeben wird auch dort nicht.
   // Grosse Belegungen (> 256 KiB) gehen weiter direkt an IRO_ALLOC.
-  // Nicht nebenlaeufigkeitsfest (x86 nimmt lock cmpxchg) — der IR-Weg hat
-  // keine atomaren Ladebefehle in dieser Folge.
+  // Auf arm64 und riscv64 nebenlaeufigkeitsfest seit #3090 (_arenaAlloc3090,
+  // atomic_cas); auf den anderen IR-Zielen (lyxos, wasm32, arm_cm, xtensa) noch
+  // nicht -- dort gibt es keine Atomics im Backend bzw. keinen Thread-Pfad.
   fn _arenaAlloc(bytes: int64): int64 {
     var n: int64 := (bytes + 15) / 16 * 16;
     if n <= 0 { n := 16; }
@@ -11143,6 +11219,7 @@ pub type IRLower = class {
     }
     var gCur: int64 := self.arenaGlob;
     var gEnd: int64 := self._versteckteGlobale("__lyx_arena_end"c, 15);
+    if self._arenaAtomar() != 0 { return self._arenaAlloc3090(n, gCur, gEnd); }
     // p wird zweimal beschrieben — nur ueber STORE_LOCAL (siehe _mapZugriff).
     var p: int64 := self.allocTemp();
     var cur: int64 := self.allocTemp();
