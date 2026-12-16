@@ -10,7 +10,7 @@
 // Nachschubgroesse des Allokators nach Budget: RtBlockgroesse, gesetzt beim Pool-Start
 // (rt.lyx, RtStartMit). Magazine je Arbeiter (#3008) gibt es nicht; der Allokator ist
 // ein Schloss-Pool in std/alloc.lyx.
-// NICHT hier: NUMA-Lokalitaet (siehe std/rt/numa.lyx, falls angelegt).
+// NUMA-Lokalitaet (RtNumaBind) steht am Ende dieser Datei.
 
 @description("Speicherbudget, RSS und Speicherhinweise fuer den Pool")
 @author("Andreas Röne")
@@ -46,13 +46,13 @@ fn _rsZahl(buf: int64, len: int64, i: int64, endeOut: int64): int64 {
 pub fn RtSeitengroesse(): int64 {
   var puf: int64 = alloc(RS_PUF);
   var n: int64 = CpuSysfsLies("/proc/self/auxv"c, puf, RS_PUF);
-  if (n <= 0) { return -1; }
   var i: int64 = 0;
-  while (i + 16 <= n) {
-    if (peek64(puf + i) == RS_AT_PAGESZ) { return peek64(puf + i + 8); }
-    i := i + 16;
+  var wert: int64 = -1;
+  while (n > 0 && i + 16 <= n) {
+    if (peek64(puf + i) == RS_AT_PAGESZ) { wert := peek64(puf + i + 8); i := n; } else { i := i + 16; }
   }
-  return -1;
+  free(puf, RS_PUF);
+  return wert;
 }
 
 // Residente Speichermenge in Bytes (RSS aus /proc/self/statm). -1 wenn unbekannt.
@@ -61,13 +61,15 @@ pub fn RtRssBytes(): int64 {
   if (seite <= 0) { return -1; }
   var puf: int64 = alloc(RS_PUF);
   var n: int64 = CpuSysfsLies("/proc/self/statm"c, puf, RS_PUF);
-  if (n <= 0) { return -1; }
+  if (n <= 0) { free(puf, RS_PUF); return -1; }
   var ende: int64 = alloc(8);
   // erstes Feld (virtuell) ueberspringen, zweites ist residente Seiten
   var i: int64 = 0;
   while (i < n && peek8(puf + i) != 32) { i := i + 1; }
   while (i < n && peek8(puf + i) == 32) { i := i + 1; }
   var seiten: int64 = _rsZahl(puf, n, i, ende);
+  free(ende, 8);
+  free(puf, RS_PUF);
   if (seiten < 0) { return -1; }
   return seiten * seite;
 }
@@ -75,11 +77,16 @@ pub fn RtRssBytes(): int64 {
 // memory.max des eigenen cgroups in Bytes; -1 unbegrenzt ("max"), -2 nicht lesbar.
 fn _rsCgroupMax(): int64 {
   var puf: int64 = alloc(RS_PUF);
-  var n: int64 = CpuSysfsLies(CpuCgroupDatei("memory.max"c), puf, RS_PUF);
-  if (n <= 0) { return -2; }
-  if (peek8(puf) == 109) { return -1; }        // 'm' wie "max"
+  var pfad: pchar = CpuCgroupDatei("memory.max"c);
+  var n: int64 = CpuSysfsLies(pfad, puf, RS_PUF);
+  free(pfad as int64, 1024);
+  if (n <= 0) { free(puf, RS_PUF); return -2; }
+  if (peek8(puf) == 109) { free(puf, RS_PUF); return -1; }        // 'm' wie "max"
   var ende: int64 = alloc(8);
-  return _rsZahl(puf, n, 0, ende);
+  var wert: int64 = _rsZahl(puf, n, 0, ende);
+  free(ende, 8);
+  free(puf, RS_PUF);
+  return wert;
 }
 
 // Budget in Bytes: min(memory.max, MemAvailable). -1 wenn beide fehlen.
@@ -102,9 +109,10 @@ pub fn RtSpeicherbudget(): int64 {
 // Block darf hoechstens 1/256 des Budgets je Arbeiter binden, damit ein kleines
 // Budget nicht mit einem Megabyte-Block startet; bei grossem Budget wird der Block
 // groesser, weil jeder mmap ein Syscall ist. Vorhersage an einem Fall, der nicht
-// zur Aufstellung gehoerte: 16 MiB / 8 Arbeiter -> 64 KiB (Untergrenze), 2 GiB / 8 -> 1 MiB,
-// 64 GiB / 8 -> 4 MiB (Obergrenze, siehe AllocChunkSetzen). Budget unbekannt (<= 0): 0,
-// d.h. die Vorgabe des Allokators bleibt.
+// zur Aufstellung gehoerte: 16 MiB / 8 Arbeiter -> roh 8192 Byte, AllocChunkSetzen klemmt
+// auf 64 KiB (Untergrenze); 2 GiB / 8 -> 1 MiB; 64 GiB / 8 -> roh 33554432 Byte, geklemmt auf
+// 4 MiB (Obergrenze). Diese Funktion liefert den rohen Wert, die Klemme sitzt im Allokator.
+// Budget unbekannt (<= 0): 0, d.h. die Vorgabe des Allokators bleibt.
 pub fn RtBlockgroesse(budget: int64, arbeiter: int64): int64 {
   if (budget <= 0) { return 0; }
   var n: int64 = arbeiter;
@@ -122,7 +130,7 @@ pub fn RtBlockgroesseFuerPool(arbeiter: int64): int64 {
 pub fn RtAnonHugeKb(): int64 {
   var puf: int64 = alloc(RS_PUF);
   var n: int64 = CpuSysfsLies("/proc/self/smaps_rollup"c, puf, RS_PUF);
-  if (n <= 0) { return -1; }
+  if (n <= 0) { free(puf, RS_PUF); return -1; }
   var muster: int64 = "AnonHugePages:"c as int64;
   var i: int64 = 0;
   while (i + 14 <= n) {
@@ -139,10 +147,12 @@ pub fn RtAnonHugeKb(): int64 {
         v := v * 10 + (peek8(puf + j) - 48);
         j := j + 1;
       }
+      free(puf, RS_PUF);
       return v;
     }
     i := i + 1;
   }
+  free(puf, RS_PUF);
   return -1;
 }
 
