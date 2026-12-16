@@ -1,0 +1,12 @@
+POST	/v2/load_balancers/lb-1/droplets	{"droplet_ids":[11,22]}
+DELETE	/v2/load_balancers/lb-1/droplets	{"droplet_ids":[33]}
+POST	/v2/load_balancers/lb-1/droplets	{"droplet_ids":[44]}
+POST	/v2/firewalls/fw-1/droplets	{"droplet_ids":[55,66]}
+DELETE	/v2/firewalls/fw-1/droplets	{"droplet_ids":[77]}
+POST	/v2/firewalls/fw-1/rules	{"inbound_rules":[{"protocol":"tcp","ports":"22","sources":{"addresses":["10.0.0.1"]}}]}
+DELETE	/v2/firewalls/fw-1/rules	{"outbound_rules":[{"protocol":"udp","ports":"53","destinations":{"addresses":["0.0.0.0/0"]}}]}
+PUT	/v2/databases/db-1/firewall	{"rules":[{"type":"ip_addr","value":"192.0.2.7"}]}
+PUT	/v2/databases/db-1/firewall	{"rules":[]}
+POST	/v2/droplets/42/actions	{"type":"resize","size":"s-2vcpu-4gb","disk":true}
+POST	/v2/droplets/42/actions	{"type":"resize","size":"s-1vcpu-1gb","disk":false}
+POST	/v2/droplets/42/actions	{"type":"rebuild","image":"ubuntu-22-04-x64"}
