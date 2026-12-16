@@ -23,6 +23,19 @@
 // nach der zweiten Pruefung, hat er rtGenP veraendert, und der Futex kehrt sofort
 // zurueck.
 //
+// Besitzvertrag (#3315):
+//   RtSpawn liefert ein Handle (Aufgabenblock, 32 B). Der Erzeuger gibt es genau einmal
+//     frei: RtAufgabeFreigeben(h) wartet auf die Aufgabe und gibt das Handle frei. Danach ist h
+//     ungueltig. RtJoin(h) wartet nur (beliebig oft, aber nie nach RtAufgabeFreigeben).
+//   Zwei Besitzer je Aufgabe, im Zaehler +24: der Deque-Eintrag und das Handle. Den
+//     Eintrag gibt der Arbeiter frei, der ihn aus der Deque entnimmt, nach dem Ausfuehren;
+//     das Handle gibt RtAufgabeFreigeben frei. Wer den Zaehler auf 0 senkt, gibt den Block frei.
+//     Dadurch zeigt eine Deque nie auf freigegebenen Speicher, auch wenn RtJoin die Aufgabe
+//     selbst ausgefuehrt hat (der Eintrag bleibt liegen, bis ihn ein Arbeiter holt).
+//   Der Aufrufer darf den Zustand der Aufgabe nicht ueber das Handle hinaus benutzen;
+//     das Argument arg gehoert dem Erzeuger und wird nach RtAufgabeFreigeben nicht mehr gelesen.
+//   RtFeldNeu-Slots: RtFeldFreigeben(p) mit dem Zeiger aus RtFeldNeu (kein Rohzeiger noetig).
+//
 // Grenzen (Abnahme siehe tests/rt_pool_3011_test.sh):
 //   shortcut: feste Kapazitaet je Deque (RT_DEQUE_CAP), voll heisst: die Aufgabe
 //   laeuft im Erzeuger. Wachstum waere die naechste Stufe, wenn Messungen es fordern.
@@ -45,10 +58,13 @@ import std.cpu.sysfs;
 
 pub con RT_DEQUE_CAP: int64 := 4096;   // muss 2er-Potenz sein
 
-// Aufgabenblock: +0 fn, +8 arg, +16 Zustand (0 wartet, 1 beansprucht, 2 fertig)
+// Aufgabenblock: +0 fn, +8 arg, +16 Zustand (0 wartet, 1 beansprucht, 2 fertig),
+// +24 Besitzzaehler (Deque-Eintrag + Handle, siehe Besitzvertrag oben)
 con RT_AUF_FN:    int64 := 0;
 con RT_AUF_ARG:   int64 := 8;
 con RT_AUF_ZUST:  int64 := 16;
+con RT_AUF_REF:   int64 := 24;
+con RT_AUF_GROESSE: int64 := 32;
 
 // Deque-Block: +0 top (Diebe), +8 bottom (Besitzer), +16 Puffer
 con RT_DQ_TOP:    int64 := 0;
@@ -86,13 +102,25 @@ pub fn RtFeldSchritt(): int64 {
   return RtZeilenlaenge();
 }
 
+// Kopf vor dem ausgerichteten Zeiger p (#3315): p-16 = Rohzeiger, p-8 = Groesse der
+// Anforderung. So braucht RtFeldFreigeben nur p, nicht die Rohadresse.
 pub fn RtFeldNeu(n: int64): int64 {
   var z: int64 := RtZeilenlaenge();
   if (z <= 0) { return 0; }
-  var p: int64 := alloc(n * z + z);
-  var rest: int64 := p % z;
-  if (rest == 0) { return p; }
-  return p + (z - rest);
+  var sz: int64 := (n + 1) * z + 32;   // Ausrichtungsrest (< z) und Kopf (16 B) passen hinein
+  var raw: int64 = alloc(sz);
+  if (raw == 0) { return 0; }
+  var p: int64 := ((raw + 16 + z - 1) / z) * z;
+  poke64(p - 16, raw);
+  poke64(p - 8, sz);
+  return p;
+}
+
+// Gibt einen Block aus RtFeldNeu frei. Nur mit dem Zeiger, den RtFeldNeu lieferte;
+// nach dem Aufruf ist er ungueltig. 0 ist ohne Wirkung.
+pub fn RtFeldFreigeben(p: int64): void {
+  if (p == 0) { return; }
+  free(peek64(p - 16), peek64(p - 8));
 }
 
 // ── Deque ─────────────────────────────────────────────────────────────────
@@ -151,6 +179,17 @@ fn _aufFuehren(a: int64): void {
   if (atomic_cas(a + RT_AUF_ZUST, 0, 1) != 0) { return; }
   _indirect_call_1(peek64(a + RT_AUF_FN), peek64(a + RT_AUF_ARG));
   atomic_store(a + RT_AUF_ZUST, 2);
+}
+
+// Einen Besitzanteil lossagen; wer den letzten abgibt, gibt den Block frei (Besitzvertrag).
+fn _refLosen(a: int64): void {
+  if (atomic_fetch_add(a + RT_AUF_REF, -1) == 1) { free(a, RT_AUF_GROESSE); }
+}
+
+// Aufgabe aus einer Deque entnommen: ausfuehren, dann den Deque-Anteil lossagen.
+fn _entnehmen(a: int64): void {
+  _aufFuehren(a);
+  _refLosen(a);
 }
 
 // Naechste Aufgabe fuer Arbeiter `me` (-1 = kein Arbeiter): erst eigene Deque
@@ -218,7 +257,7 @@ fn _arbeiter(i: int64): int64 {
     } else {
       var a: int64 := _suche(i);
       if (a != 0) {
-        _aufFuehren(a);
+        _entnehmen(a);
       } else {
         // parken: erst Schlaefer melden, dann ein zweites Mal pruefen
         atomic_fetch_add(rtSchlaeferP, 1);
@@ -226,7 +265,7 @@ fn _arbeiter(i: int64): int64 {
         a := _suche(i);
         if (a != 0) {
           atomic_fetch_add(rtSchlaeferP, -1);
-          _aufFuehren(a);
+          _entnehmen(a);
         } else {
           Futex2Wait(rtGenP, gen, FUTEX2_SIZE_U32 | FUTEX2_PRIVATE);
           atomic_fetch_add(rtSchlaeferP, -1);
@@ -253,14 +292,20 @@ fn _rtBindeDeque(i: int64, kn: int64): void {
 // Kleinste Geschwister-CPU von c (erste Zahl der Liste). -1 wenn die Topologie
 // fehlt: dann zaehlt jede CPU als eigener Kern (dokumentierter Rueckfall).
 fn _erstesGeschwister(c: int64): int64 {
-  var p: int64 := RtKernGeschwister(c) as int64;
+  var pfad: pchar = CpuSysfsPfad(c, "topology/thread_siblings_list"c);
+  var p: int64 = alloc(4096);
+  var n: int64 = CpuSysfsLies(pfad, p, 4096);
+  free(pfad as int64, 256);
+  if (n <= 0) { free(p, 4096); return -1; }   // Datei fehlt: Rueckfall wie bisher (#3315: Puffer je Start frei)
   var v: int64 := 0;
   var ziffern: int64 := 0;
-  while (peek8(p) >= 48 && peek8(p) <= 57) {
-    v := v * 10 + (peek8(p) - 48);
-    p := p + 1;
+  var i: int64 := 0;
+  while (i < n && peek8(p + i) >= 48 && peek8(p + i) <= 57) {
+    v := v * 10 + (peek8(p + i) - 48);
+    i := i + 1;
     ziffern := ziffern + 1;
   }
+  free(p, 4096);
   if (ziffern == 0) { return -1; }
   return v;
 }
@@ -418,10 +463,11 @@ fn _rtSicherStart(): void {
 // Ohne laufenden Pool startet RtSpawn ihn (siehe _rtSicherStart); der Rueckgabewert ist nie 0.
 pub fn RtSpawn(f: int64, arg: int64): int64 {
   _rtSicherStart();
-  var a: int64 := alloc(24);
+  var a: int64 := alloc(RT_AUF_GROESSE);
   poke64(a + RT_AUF_FN, f);
   poke64(a + RT_AUF_ARG, arg);
   poke64(a + RT_AUF_ZUST, 0);
+  poke64(a + RT_AUF_REF, 2);   // Deque-Eintrag + Handle, bevor der Eintrag sichtbar wird
   var me: int64 := _meEigen();
   var ok: int64 := 0;
   if (me >= 0) {
@@ -433,6 +479,7 @@ pub fn RtSpawn(f: int64, arg: int64): int64 {
   }
   if (ok == 1) { atomic_fetch_add(rtOffenP, 1); }
   if (ok == 0) {
+    poke64(a + RT_AUF_REF, 1);   // kein Deque-Eintrag: nur das Handle
     _aufFuehren(a);
     return a;
   }
@@ -450,8 +497,16 @@ pub fn RtJoin(a: int64): void {
   var me: int64 := _meEigen();
   while (atomic_load(a + RT_AUF_ZUST) != 2) {
     var b: int64 := _suche(me);
-    if (b != 0) { _aufFuehren(b); } else { SchedYield(); }
+    if (b != 0) { _entnehmen(b); } else { SchedYield(); }
   }
+}
+
+// Handle freigeben (Besitzvertrag oben): wartet auf die Aufgabe und gibt das Handle ab.
+// Genau einmal je RtSpawn-Ergebnis. Der Block verschwindet, sobald auch der Deque-Eintrag
+// abgegeben ist (das kann nach RtAufgabeFreigeben noch dauern; danach nie wieder anfassen).
+pub fn RtAufgabeFreigeben(a: int64): void {
+  RtJoin(a);
+  _refLosen(a);
 }
 
 pub fn RtWorkers(): int64 {

@@ -36,7 +36,7 @@ echo "openssl: $OSSLV"
 
 TMP="$(mktemp -d)"; # #3205: nur eigene Kinder beenden. Ein Portmuster ("alle Server auf 189xx")
 # erschlug auch den Server von tls13_kette_gegenprobe im Lauf daneben.
-trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$TMP"' EXIT
+trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$TMP"; for d in "$ROOT/build/tls-ports"/*; do [ -d "$d" ] && [ "$(cat "$d/pid" 2>/dev/null)" = "$$" ] && rm -rf "$d"; done' EXIT
 mkdir -p "$TMP/certs"
 cat > "$TMP/certs/tlsca.pem" <<'PEMEOF'
 -----BEGIN CERTIFICATE-----
@@ -526,10 +526,25 @@ warteAufPort() {     # port, max-sekunden
 }
 
 
-PORT=18900
+# #3309: Port-Reservierung ueber Prozessgrenzen. Vorher prueften zwei Laeufe dieses
+# Tests denselben freien Port mit `ss` und banden danach beide: der zweite bekam
+# BINDFEHLER, und der Client sprach mit dem Server des ersten. Gemessen: vier Laeufe
+# auf einem Kern, zwei davon mit "lyx: BINDFEHLER" im Protokoll. Jetzt sichert
+# mkdir den Port atomar, die Sperre traegt die PID des Halters und wird beim Beenden
+# geloest; eine verwaiste Sperre (Halter tot) wird uebernommen.
+# Der Bereich 19500 ff. liegt ausserhalb der PID-Bereiche von net_http_kopf (18600+)
+# und struct_vorwaerts (18300+), die ihre Ports aus $$ ableiten und nichts reservieren.
+PORTDIR="$ROOT/build/tls-ports"; mkdir -p "$PORTDIR"
+PORT=19500
 freierPort() {
-  while ss -ltn 2>/dev/null | grep -q ":$PORT "; do PORT=$((PORT+1)); done
-  echo "$PORT"
+  while :; do
+    if ! ss -ltn 2>/dev/null | grep -q ":$PORT "; then
+      if mkdir "$PORTDIR/$PORT" 2>/dev/null; then echo $$ > "$PORTDIR/$PORT/pid"; echo "$PORT"; return 0; fi
+      h="$(cat "$PORTDIR/$PORT/pid" 2>/dev/null)"
+      if [ -n "$h" ] && ! kill -0 "$h" 2>/dev/null; then rm -rf "$PORTDIR/$PORT"; continue; fi
+    fi
+    PORT=$((PORT+1))
+  done
 }
 
 # --- 1. unser Server gegen s_client, drei AEAD-Familien ---
