@@ -18,25 +18,59 @@
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
+# #2048: Emulatorname einmal ueber den Helfer (arm64 und riscv64 unter qemu).
+. "$(dirname "$0")/lib/qemu.sh"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 PASS=0; FAIL=0
 
-out() { # name, quelltext, erwartete ausgabe
-  printf '%s\n' "$2" > "$TMP/c.lyx"; rm -f "$TMP/c"
-  if ! "$LYXC" --std-path="$ROOT" "$TMP/c.lyx" -o "$TMP/c" >/dev/null 2>&1; then
-    echo "FAIL $1: uebersetzt nicht"; FAIL=$((FAIL+1)); return
+# #3235: `x is T` lief auf arm64, riscv, wasm32, esp32 und lyxos gar nicht
+# (Knotenart 72). Jeder Fall laeuft daher auf ALLEN Zielen, die hier laufen
+# koennen: x86 direkt, arm64 und riscv64 unter qemu. lyxos, wasm32 und esp32
+# werden nur uebersetzt -- ein Abbruch mit "Knotenart" ist dort der Befund.
+# Ein Fehlen des Emulators ist SKIP, kein Gruen.
+_lauf() { # name, ziel ("" = Host), emulator, erwartet, binaer
+  local nm="$1" z="$2" emu="$3" want="$4" bin="$5" got rc
+  local tf=(); [ -n "$z" ] && tf=(--target="$z")
+  if ! ( cd "$TMP" && ulimit -v 4000000; timeout 300 "$LYXC" --std-path="$ROOT" "${tf[@]}" c.lyx -o "$bin" ) > "$TMP/c.$z.log" 2>&1; then
+    echo "FAIL $nm [${z:-x86}]: uebersetzt nicht: $(grep -i error "$TMP/c.$z.log" | head -1)"; FAIL=$((FAIL+1)); return
   fi
-  got="$(timeout 10 "$TMP/c" 2>/dev/null)"; rc=$?
-  if [ "$rc" -ge 128 ]; then echo "FAIL $1: ABSTURZ (rc=$rc)"; FAIL=$((FAIL+1)); return; fi
-  if [ "$got" = "$3" ]; then echo "PASS $1"; PASS=$((PASS+1))
-  else echo "FAIL $1: '$got' erwartet '$3'"; FAIL=$((FAIL+1)); fi
+  if [ -z "$emu" ]; then
+    got="$( ( ulimit -v 4000000; timeout 10 "$bin" 2>/dev/null ) )"; rc=$?
+  else
+    got="$( ( ulimit -v 4000000; timeout 10 $emu "$bin" 2>/dev/null ) )"; rc=$?
+  fi
+  if [ "$rc" -ge 128 ]; then echo "FAIL $nm [${z:-x86}]: ABSTURZ (rc=$rc)"; FAIL=$((FAIL+1)); return; fi
+  if [ "$got" = "$want" ]; then echo "PASS $nm [${z:-x86}]"; PASS=$((PASS+1))
+  else echo "FAIL $nm [${z:-x86}]: '$got' erwartet '$want'"; FAIL=$((FAIL+1)); fi
+}
+
+out() { # name, quelltext, erwartete ausgabe, [unit-quelltext als isunit.lyx]
+  printf '%s\n' "$2" > "$TMP/c.lyx"; rm -f "$TMP"/isunit.lyx
+  if [ -n "$4" ]; then printf '%s\n' "$4" > "$TMP/isunit.lyx"; fi
+  _lauf "$1" "" "" "$3" "$TMP/c.x86"
+  if [ -n "$QEMU_ARM64" ]; then _lauf "$1" arm64 "$QEMU_ARM64 -L /usr/aarch64-linux-gnu" "$3" "$TMP/c.arm64"
+  else echo "SKIP $1 [arm64]: kein qemu-aarch64"; fi
+  if [ -n "$QEMU_RISCV64" ]; then _lauf "$1" riscv64 "$QEMU_RISCV64 -L /usr/riscv64-linux-gnu" "$3" "$TMP/c.riscv64"
+  else echo "SKIP $1 [riscv64]: kein qemu-riscv64"; fi
+  for z in lyxos wasm32 esp32; do
+    if ( cd "$TMP" && timeout 300 "$LYXC" --std-path="$ROOT" --target="$z" c.lyx -o "$TMP/c.$z" ) > "$TMP/c.$z.log" 2>&1; then
+      :
+    elif grep -q "Knotenart" "$TMP/c.$z.log"; then
+      echo "FAIL $1 [$z]: IR-Weg kennt den Ausdruck nicht"; FAIL=$((FAIL+1))
+    fi
+  done
 }
 
 rejects() { # name, quelltext, erwartete meldung
   printf '%s\n' "$2" > "$TMP/c.lyx"; rm -f "$TMP/c"
-  got=$("$LYXC" --std-path="$ROOT" "$TMP/c.lyx" -o "$TMP/c" 2>&1)
+  got=$( cd "$TMP" && "$LYXC" --std-path="$ROOT" c.lyx -o "$TMP/c" 2>&1)
   if echo "$got" | grep -q "$3"; then echo "PASS $1 (abgewiesen)"; PASS=$((PASS+1))
   else echo "FAIL $1: nicht abgewiesen — '$(echo "$got" | tail -1)'"; FAIL=$((FAIL+1)); fi
+  for z in arm64 riscv64; do
+    got=$( cd "$TMP" && "$LYXC" --std-path="$ROOT" --target="$z" c.lyx -o "$TMP/c.$z" 2>&1)
+    if echo "$got" | grep -q "$3"; then echo "PASS $1 [$z] (abgewiesen)"; PASS=$((PASS+1))
+    else echo "FAIL $1 [$z]: nicht abgewiesen — '$(echo "$got" | tail -1)'"; FAIL=$((FAIL+1)); fi
+  done
 }
 
 # --- Eingebaute Typen: der Repro aus dem Issue ---------------------------
@@ -254,6 +288,80 @@ fn main(): int64 {
     PrintLn(IntToStr(a.F()));
     return 0;
 }' '2'
+
+# --- #3235: IR-Weg (arm64, riscv64, lyxos, wasm32, esp32) ---------------
+# Der Repro aus dem Issue, woertlich. 101 = Ableitung trifft die Basis (100)
+# und die eigene Klasse (1), nicht die unverwandte Ableitung TC (10).
+out "Repro #3235: TB in TA, drei Pruefungen" 'import std.io;
+type TA = class { a: int64; virtual fn Who(): int64 { return 1; } };
+type TB = class extends TA { b: int64; override fn Who(): int64 { return 2; } };
+type TC = class extends TA { c: int64; };
+fn main(): int64 {
+    var x: TA := new TB();
+    var r: int64 := 0;
+    if (x is TB) { r := r + 1; }
+    if (x is TC) { r := r + 10; }
+    if (x is TA) { r := r + 100; }
+    PrintLn(IntToStr(r));
+    return 0;
+}' '101'
+
+# Modulgrenze, beide Richtungen: die Basis steht in der Unit, die Ableitung
+# im Hauptmodul -- und umgekehrt. Die Kette laeuft ueber die Registry (#1998).
+out "Modulgrenze: Ableitung im Hauptmodul, Basis in Unit" 'import std.io;
+import isunit;
+type MDer = class extends UBasis { override fn K(): int64 { return 3; } };
+fn main(): int64 {
+    var m: UBasis := new MDer();
+    var u: UBasis := UMake();
+    if (m is UBasis) { PrintLn("1"); } else { PrintLn("0"); }
+    if (m is MDer)   { PrintLn("1"); } else { PrintLn("0"); }
+    if (u is UDer)   { PrintLn("1"); } else { PrintLn("0"); }
+    if (u is MDer)   { PrintLn("1"); } else { PrintLn("0"); }
+    if (m is UDer)   { PrintLn("1"); } else { PrintLn("0"); }
+    return 0;
+}' '1
+1
+1
+0
+0' 'unit isunit;
+pub type UBasis = class { u: int64; virtual fn K(): int64 { return 1; } };
+pub type UDer = class extends UBasis { override fn K(): int64 { return 2; } };
+pub fn UMake(): UBasis { return new UDer(); }'
+
+# Der Empfaenger wird bei einer Klasse mit Laufzeitpruefung genau einmal
+# ausgewertet (Zaehler), nicht nur im statischen Fall.
+out "Empfaenger mit Zaehler, Klasse mit VMT" 'import std.io;
+type A = class { v: int64; virtual fn K(): int64 { return 1; } };
+type B = class extends A { override fn K(): int64 { return 2; } };
+var n: int64 := 0;
+fn mk(): A { n := n + 1; return new B(); }
+fn main(): int64 {
+    if (mk() is A) { PrintLn("1"); } else { PrintLn("0"); }
+    PrintLn(IntToStr(n));
+    return 0;
+}' '1
+1'
+
+# Klasse OHNE Methode (struct-Layout, keine type-id): die statische Antwort
+# gilt, der Empfaenger wird je Pruefung genau einmal ausgewertet, und eine
+# null-Variable bleibt auch dann kein T, wenn der Typ statisch passt.
+out "Statisch ohne VMT: Zaehler und null" 'import std.io;
+type A = class { v: int64; };
+type B = class extends A { w: int64; };
+var n: int64 := 0;
+fn mk(): B { n := n + 1; return new B(); }
+fn main(): int64 {
+    if (mk() is A) { PrintLn("1"); } else { PrintLn("0"); }
+    if (mk() is B) { PrintLn("1"); } else { PrintLn("0"); }
+    PrintLn(IntToStr(n));
+    var nb: B := null;
+    if (nb is A) { PrintLn("1"); } else { PrintLn("0"); }
+    return 0;
+}' '1
+1
+2
+0'
 
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]

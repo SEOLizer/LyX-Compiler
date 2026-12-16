@@ -453,6 +453,10 @@ VarDecl             = [ Visibility ]
                       Type
                       [ ":=" Expr ]
                       ";" ;
+(* #3269: Eine lokale Variable ohne Startwert (`var x: T;`) ist 0 -- der
+   Nullwert ihres Typs. Das gilt auf allen Zielen; der IR-Weg (arm64, riscv,
+   wasm32, lyxos, esp32) las vorher den Rest eines frueheren Aufrufs, x86 nullte.
+   Array-, Struktur- und Map-Locals bekommen ihren Speicher wie bisher. *)
 
 VarKind             = "var" | "let" | "co" ;
 
@@ -1188,6 +1192,9 @@ TryStmt             = "try"
    - Der Typfilter gilt, sobald es mehrere Klauseln gibt oder eine Klausel
      einen anderen Typ als int64 traegt. `catch (e: int64)` allein faengt
      weiter alles, wie bisher.
+   - Die Fangvariable traegt den Typ aus `catch (b: T)` auf allen Zielen
+     (#3293): `PrintLn(b)` bei `catch (b: pchar)` geht auf x86, arm64 und riscv
+     gleich. Bis 1.3.5D lief das auf den IR-Zielen nur mit Struct-Typen.
    - OHNE catch faengt der try-Block nichts: `finally` raeumt auf, danach geht
      die Ausnahme WEITER zum naechsten Handler, und findet sie keinen, endet
      das Programm mit 1. Bis 1.0.16G war sie verschluckt -- das finally lief,
