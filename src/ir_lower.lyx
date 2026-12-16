@@ -609,6 +609,13 @@ fn _irEingebautId(nm: pchar, nl: int64): int64 {
 // Aufrufstelle ein weiterer Parameter dazukaeme. lyxc setzt sie vor dem
 // Senken.
 var _irCpuMaske: int64 := 0;
+
+// #3334, #3338: LyxOS hat keine POSIX-Rechte und kein fork/exec/wait. chmod/chown
+// liefern dort 0, sys_fork/sys_execve/sys_wait4 -1 (dokumentierter Vertrag,
+// lbf_loader und self_test brauchen die Namen zum Bauen). Still war das der
+// Fehler; jetzt sagt der Compiler es EINMAL je Art, wenn ein Aufruf es trifft.
+var _irLyxosHinweisRechte: int64 := 0;
+var _irLyxosHinweisProzess: int64 := 0;
 pub fn IrSetCpuMaske(m: int64): int64 { _irCpuMaske := m; return _irCpuMaske; }
 
 // #3236: @overflow_check auf dem IR-Weg. _irOvfAn ist der zuletzt gelesene
@@ -6897,6 +6904,32 @@ pub type IRLower = class {
       if (self.seq(fname, fnlen, "rmdir", 5)) {
         return self._lscAt(LSC_UNLINKAT, arg0, dest, 1, 512);
       }
+      // #3334: chmod/chown auf den Linux-Zielen. Bis 1.3.5G stand hier nichts,
+      // und der LyxOS-Zweig weiter unten (konstant 0) fing den Aufruf auf JEDEM
+      // IR-Ziel ab: gemessen blieb eine Datei unter qemu-aarch64 bei 644, auf
+      // x86 wurde sie 600. Die generische ABI kennt nur die *at-Formen; dirfd =
+      // AT_FDCWD setzt _lscAt, chown folgt Symlinks wie auf x86 (flags 0).
+      if (self.seq(fname, fnlen, "chmod", 5)) { return self._lscAt(LSC_FCHMODAT, arg0, dest, 2, 0 - 1); }
+      if (self.seq(fname, fnlen, "chown", 5)) { return self._lscAt(LSC_FCHOWNAT, arg0, dest, 3, 0); }
+      // #3338: sys_fork/sys_execve/sys_wait4 — bis 1.3.5G konstant -1 auf jedem
+      // IR-Ziel. arm64/riscv haben kein fork; clone(SIGCHLD, 0, 0, 0, 0) ist
+      // dasselbe (Kind 0, Elter PID), die Argumentfolge flags, stack, ptid,
+      // tls, ctid ist auf beiden gleich (CLONE_BACKWARDS).
+      if (self.seq(fname, fnlen, "sys_fork", 8)) {
+        var frB: int64 := self.tempCount;
+        var frR: int64 := 0;
+        while frR < 5 { self.allocTemp(); frR := frR + 1; }
+        self._lscKonst(frB, 17);   // SIGCHLD
+        frR := 1;
+        while frR < 5 { self._lscKonst(frB + frR, 0); frR := frR + 1; }
+        self.irAddInstrDirect(IRO_CALL_BUILTIN, dest, frB, -1, LSC_CLONE);
+        return dest;
+      }
+      if (self.seq(fname, fnlen, "sys_execve", 10)) { return self._lscRuf(LSC_EXECVE, arg0, dest); }
+      // wait4(pid, status, optionen): rusage ist immer 0 -- wie auf x86, wo
+      // r10 genullt wird und ein vierter Wert des Aufrufers (std.process
+      // uebergibt 0) nie gelesen wird.
+      if (self.seq(fname, fnlen, "sys_wait4", 9)) { return self._lscMitNull(LSC_WAIT4, arg0, dest, 3); }
       if (self.seq(fname, fnlen, "symlink", 7)) {
         // symlinkat(ziel, newdirfd, link) — dirfd steht in der MITTE.
         var slB: int64 := self.tempCount;
@@ -9918,6 +9951,10 @@ pub type IRLower = class {
     }
     // lyxc→LyxOS Kat-C: chmod/chown → no-op return 0 (LyxOS capability-basiert, keine POSIX-perms).
     if (self.seq(fname, fnlen, "chmod", 5) || self.seq(fname, fnlen, "chown", 5)) {
+      if _irLyxosHinweisRechte == 0 {
+        _irLyxosHinweisRechte := 1;
+        EPrintStrLn("hinweis: chmod/chown sind auf LyxOS ein No-op und liefern 0 (capability-basiert, keine POSIX-Rechte) (#3334)."c);
+      }
       self.irAddInstrDirect(IRO_CONST_INT, dest, -1, -1, 0); return dest;
     }
     // lyxc→LyxOS 0x0200-Block (kernel-adoptiert). lseek/pipe(3-arg), truncate(2-arg) direkt.
@@ -10020,6 +10057,10 @@ pub type IRLower = class {
     // als -1 macht lyxc-LBF baubar; diese Pfade werden auf LyxOS nicht ausgeführt.
     if (self.seq(fname, fnlen, "sys_fork", 8) || self.seq(fname, fnlen, "sys_execve", 10) ||
         self.seq(fname, fnlen, "sys_wait4", 9)) {
+      if _irLyxosHinweisProzess == 0 {
+        _irLyxosHinweisProzess := 1;
+        EPrintStrLn("hinweis: sys_fork/sys_execve/sys_wait4 liefern auf LyxOS immer -1 (kein fork/exec-Prozessmodell) (#3338)."c);
+      }
       self.irAddInstrDirect(IRO_CONST_INT, dest, -1, -1, -1); return dest;
     }
     // rmdir(path) → sys_unlink(AT_CWD=-1, path, UNLINK_DIR=1) @ 0x0208 — id 236.
@@ -19597,7 +19638,7 @@ pub type IRLower = class {
   fn _lscAt(id: int64, arg0: int64, dest: int64, n: int64, flags: int64): int64 {
     var b: int64 := self.tempCount;
     var r: int64 := 0;
-    while r < 4 { self.allocTemp(); r := r + 1; }
+    while r < 6 { self.allocTemp(); r := r + 1; }
     self._lscKonst(b, 0 - 100);
     var a: int64 := arg0;
     var i: int64 := 0;
