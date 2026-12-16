@@ -1,0 +1,123 @@
+// tests/net/quic_3325.lyx — Gegenprobe zu #3325 (QUIC: Tag, Nonce, Handschlag).
+// Von tests/quic_paket_3325_test.sh uebersetzt und gelaufen. Zeilen "name: OK|FEHLER".
+// Die Streams werden von Hand ueber Loopback-UDP gebaut (die Verbindung selbst
+// gibt es nicht: QUICConnect weist ab, siehe A4).
+
+import std.net.quic;
+import std.net.socket;
+import std.net.dns;
+
+fn ok(name: pchar, gut: bool): void {
+  if (gut) { Print(name); Print(": OK\n"); } else { Print(name); Print(": FEHLER\n"); }
+}
+
+// Lokaler Port eines Sockets (sys_getsockname, sockaddr_in: Port big-endian bei +2).
+fn portVon(fd: int64): int64 {
+  var addr: int64 := mmap(0, 16, PROT_RW, MAP_ANON, FD_NONE, 0);
+  var lenBuf: int64 := mmap(0, 8, PROT_RW, MAP_ANON, FD_NONE, 0);
+  poke32(lenBuf, 16);
+  sys_getsockname(fd, addr, lenBuf);
+  return (peek8(addr + 2) << 8) | peek8(addr + 3);
+}
+
+fn mkStream(fd: int64, ip: int64, port: int64, key: int64, iv: int64, cell: int64, sid: int64): QUICStream {
+  var s: QUICStream;
+  s.conn := 0; s.streamId := sid; s.state := 1; s.offset := 0;
+  s.sockFd := fd; s.serverIp := ip; s.serverPort := port;
+  s.keyPtr := key; s.ivPtr := iv; s.pnCell := cell;
+  return s;
+}
+
+// Paketnummer (4 Byte, big-endian) aus dem Kopf eines rohen Pakets.
+fn pnVon(p: int64): int64 {
+  return (peek8(p + 1) << 24) | (peek8(p + 2) << 16) | (peek8(p + 3) << 8) | peek8(p + 4);
+}
+
+fn main(): int64 {
+  var key: int64 := mmap(0, 16, PROT_RW, MAP_ANON, FD_NONE, 0);
+  var iv: int64 := mmap(0, 16, PROT_RW, MAP_ANON, FD_NONE, 0);
+  var i: int64 := 0;
+  while (i < 16) { poke8(key + i, 7 + i); poke8(iv + i, 33 + i); i += 1; }
+  var lo: int64 := GetHostByName("127.0.0.1" as pchar);
+
+  var r: UDPSocket := UDPSocketNew();
+  UDPSocketBindTo(r, lo, 0);
+  var rp: int64 := portVon(r.fd);
+  var t: UDPSocket := UDPSocketNew();
+  var s: UDPSocket := UDPSocketNew();
+
+  var cell: int64 := mmap(0, 8, PROT_RW, MAP_ANON, FD_NONE, 0);
+  poke64(cell, 0);
+  var w: QUICStream := mkStream(s.fd, lo, rp, key, iv, cell, 0);
+  var rd: QUICStream := mkStream(r.fd, lo, rp, key, iv, cell, 0);
+
+  var data: int64 := mmap(0, 16, PROT_RW, MAP_ANON, FD_NONE, 0);
+  poke8(data, 104); poke8(data + 1, 97); poke8(data + 2, 108); poke8(data + 3, 108); poke8(data + 4, 111);
+  var raw: int64 := mmap(0, 1500, PROT_RW, MAP_ANON, FD_NONE, 0);
+  var buf: int64 := mmap(0, 1500, PROT_RW, MAP_ANON, FD_NONE, 0);
+  var out: int64 := mmap(0, 64, PROT_RW, MAP_ANON, FD_NONE, 0);
+
+  // A1. Unversehrtes Paket wird angenommen, Inhalt bitgleich.
+  QUICStreamWrite(w, data, 5);
+  var n: int64 := UDPSocketRecv(r, raw, 1500, 0, 0);
+  var ok1: bool := n > 0;
+  // Gegenprobe: genau dieses Paket noch einmal senden, dann lesen.
+  UDPSocketSendToAddr(t, raw, n, lo, rp);
+  var got: int64 := QUICStreamRead(rd, out, 64);
+  var gleich: bool := got == 5 && peek8(out) == 104 && peek8(out + 4) == 111;
+  ok("A1 unversehrt angenommen", ok1 && gleich);
+
+  // A2. Ein verfaelschtes Byte in Kopf, PN, Chiffrat oder Tag: jeweils abgewiesen,
+  // und es gelangt kein Klartext hinaus.
+  var alleAbgewiesen: bool := true;
+  var kandidaten: int64 := mmap(0, 32, PROT_RW, MAP_ANON, FD_NONE, 0);
+  poke64(kandidaten, 0); poke64(kandidaten + 8, 1); poke64(kandidaten + 16, 5); poke64(kandidaten + 24, n - 1);
+  var ki: int64 := 0;
+  while (ki < 4) {
+    var p: int64 := peek64(kandidaten + ki * 8);
+    var kk: int64 := 0;
+    while (kk < n) { poke8(buf + kk, peek8(raw + kk)); kk += 1; }
+    poke8(buf + p, peek8(buf + p) ^ 1);
+    UDPSocketSendToAddr(t, buf, n, lo, rp);
+    var rc: int64 := QUICStreamRead(rd, out, 64);
+    if (rc != -1) { alleAbgewiesen := false; }
+    ki += 1;
+  }
+  ok("A2 verfaelschtes Byte (Kopf/PN/Chiffrat/Tag) abgewiesen", alleAbgewiesen);
+
+  // A3. 1000 Pakete ueber ZWEI Streams derselben Verbindung: Paketnummern sind
+  // eindeutig und laufen 0..999; damit ist jede Nonce (IV XOR PN) eindeutig.
+  var pns: int64 := mmap(0, 8 * 1000, PROT_RW, MAP_ANON, FD_NONE, 0);
+  var basis: int64 := peek64(cell);   // A1 hat schon Paketnummern verbraucht
+  var w2: QUICStream := mkStream(s.fd, lo, rp, key, iv, cell, 4);
+  var q: int64 := 0;
+  var fehler: bool := false;
+  while (q < 1000) {
+    if (q % 2 == 0) {
+      if (QUICStreamWrite(w, data, 5) != 5) { fehler := true; }
+    } else {
+      if (QUICStreamWrite(w2, data, 5) != 5) { fehler := true; }
+    }
+    var nn: int64 := UDPSocketRecv(r, raw, 1500, 0, 0);
+    if (nn <= 0) { fehler := true; }
+    poke64(pns + q * 8, pnVon(raw));
+    q += 1;
+  }
+  var eindeutig: bool := true;
+  var a: int64 := 0;
+  while (a < 1000) {
+    if (peek64(pns + a * 8) != basis + a) { eindeutig := false; }
+    a += 1;
+  }
+  ok("A3 1000 Pakete, Paketnummern fortlaufend und eindeutig", eindeutig && !fehler);
+
+  // A4. QUICConnect weist ab: kein Socket-Verkehr, Fehlerwert gesetzt, Text vorhanden.
+  var c: QUICConn := QUICConnect("127.0.0.1" as int64, rp);
+  ok("A4 QUICConnect abgewiesen", c.connected == 0 && c.rc == QUIC_CONN_ERR_KEIN_HANDSHAKE);
+  UDPSocketSetRecvTimeout(r, 0, 300000);
+  var still: int64 := UDPSocketRecv(r, raw, 1500, 0, 0);
+  ok("A4 nichts gesendet", still <= 0);
+  var txt: pchar := QUICFehlerText(c.rc);
+  ok("A4 Meldung vorhanden", StrLen(txt) > 10);
+  return 0;
+}
