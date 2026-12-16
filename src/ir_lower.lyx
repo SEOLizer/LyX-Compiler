@@ -168,6 +168,15 @@ fn _irMerkePfad(pf: int64) {
   _irLetzterPfad := b;
 }
 
+// #2838: Linux-Ziele mit errno-Konvention fuer den zweiten Wert eines
+// Syscalls (Ergebnis in [-4095,-1] = -errno). Gleiche Liste wie in
+// codegen_x86 cg_genTupleVarDecl (nur x86-SysV dort); LyxOS hat den Schatten.
+fn _irLinuxErrno(ziel: int64): int64 {
+  if (ziel == LYX_TC_ARM64 || ziel == LYX_TC_RISCV64 || ziel == LYX_TC_LINUX_RISCV64) { return 1; }
+  if (ziel == LYX_TC_ANDROID_ARM64 || ziel == LYX_TC_LINUX_ARM32 || ziel == LYX_TC_LINUX_I386) { return 1; }
+  return 0;
+}
+
 // #1971: `rel` relativ zum Verzeichnis von `basis` aufloesen, nullterminiert.
 // Dieselbe Rechnung wie cg_embedPfad (x86) und _embedPfad / lyu_writer.
 // _pfadAufloesen — die vier muessen uebereinstimmen, sonst traegt dieselbe
@@ -11944,6 +11953,27 @@ pub type IRLower = class {
       }
     }
 
+    // #3237: `a.len` auf `parallel Array<T>` = len(a): Elementzahl bei ptr-8
+    // (laArt 3 im len-Zweig; x86 cg_genFieldLoad). `.data` ist die Basis.
+    // `.cap` gibt es nicht -- sema weist es ab, hier bliebe es laut (_feldOffen).
+    if self.nodeKind(baseNode) == NK_IDENT {
+      var pfT: int64 := self._localTypeNode(self.nodeSVal(baseNode), self.nodeSLen(baseNode));
+      if pfT >= 0 && self.nodeKind(pfT) == 93 {   // NK_TYPE_PARALLEL
+        var pfBase: int64 := self.lowerExpr(baseNode);
+        if self.seq(self.nodeSVal(expr), self.nodeSLen(expr), "len", 3)
+           || self.seq(self.nodeSVal(expr), self.nodeSLen(expr), "length", 6) {
+          self.irAddInstrDirect(IRO_LOAD_FIELD, dest, self._t1Rechnung(IRO_SUB, pfBase, self._konst(8)), 0, 0);
+          return dest;
+        }
+        if self.seq(self.nodeSVal(expr), self.nodeSLen(expr), "data", 4) {
+          self.irAddInstrDirect(IRO_MOVE, dest, pfBase, -1, 0);
+          return dest;
+        }
+        self._feldOffen(expr, dest);
+        return dest;
+      }
+    }
+
     // ARM64-OOP: Instanz-Feldzugriff p.x — base = Objekt-Pointer, Offset aus p's Typ.
     var ifOff: int64 := self._instanceFieldOffset(baseNode, self.nodeSVal(expr), self.nodeSLen(expr));
     // #2134: `obj.Methode` als WERT (kein Aufruf) — eine Methodenreferenz,
@@ -13186,6 +13216,16 @@ pub type IRLower = class {
           if tvTyp0 >= 0 { tvTyp1 := self.nodeNext(tvTyp0); }
         }
       }
+      // #2838: Eine Nutzerfunktion ohne Tupelrueckgabe hat keinen zweiten Wert.
+      // Bis hierher lief sie den Syscall-Weg und bekam einen Fehlerwert aus dem
+      // Zeiger des ersten Werts (wp04: BoundingBoxFromPoints liefert GeoBBox).
+      if tvTupel == 0 && self.nodeKind(initExpr) == NK_CALL && self.nodeIVal(initExpr) == 0
+         && self._istBenutzerFunktion(self.nodeSVal(initExpr), self.nodeSLen(initExpr)) != 0 {
+        EPrintStr("lyxc: `var a, b := "c);
+        sys_write(2, self.nodeSVal(initExpr) as int64, self.nodeSLen(initExpr));
+        EPrintStrLn("(...)`: die Funktion liefert keinen Tupel -- nur eine Tupelrueckgabe hat einen zweiten Wert (#2838)."c);
+        exit(1);
+      }
       if tvTupel < 0 {
         EPrintStr("lyxc: #2080: Rueckgabetyp nicht bestimmbar fuer `var a, b := "c);
         sys_write(2, self.nodeSVal(initExpr) as int64, self.nodeSLen(initExpr));
@@ -13209,7 +13249,31 @@ pub type IRLower = class {
       } else {
         self.irAddInstrDirect(IRO_STORE_LOCAL, valSlot, initTemp, -1, 0);
         if errSlot >= 0 {
-          self.irAddInstrDirect(IRO_LOAD_ERRVAL, errSlot, 0, -1, 0);
+          // #2838: Der zweite Wert eines Syscalls. LyxOS: Fehlerschatten (r15)
+          // ueber IRO_LOAD_ERRVAL. Linux-Ziele: errno-Konvention wie x86
+          // (codegen_x86 cg_genTupleVarDecl) -- Ergebnis in [-4095,-1] ist der
+          // Fehler als positive Zahl, sonst 0. Gleiche Rechnung, zwei Stellen.
+          if self.target == LYX_TC_LYXOS {
+            self.irAddInstrDirect(IRO_LOAD_ERRVAL, errSlot, 0, -1, 0);
+          } else if _irLinuxErrno(self.target) != 0 {
+            var neZero: int64 := self._konst(0);
+            self.irAddInstrDirect(IRO_STORE_LOCAL, errSlot, neZero, -1, 0);
+            var neAus: int64 := self.genLabel();
+            var neNeg: int64 := self.allocTemp();
+            self.irAddInstrDirect(IRO_CMP_LT, neNeg, initTemp, neZero, 0);
+            self.irAddInstrDirect(IRO_BR_FALSE, -1, neNeg, -1, neAus);
+            var neLow: int64 := self.allocTemp();
+            self.irAddInstrDirect(IRO_CMP_LT, neLow, initTemp, self._konst(0 - 4095), 0);
+            self.irAddInstrDirect(IRO_BR_TRUE, -1, neLow, -1, neAus);
+            self.irAddInstrDirect(IRO_STORE_LOCAL, errSlot, self._t1Rechnung(IRO_SUB, neZero, initTemp), -1, 0);
+            self.irEmitLabel(neAus);
+          } else {
+            EPrintStr("lyxc: var a, b := sys_...: der zweite Wert (Fehler) ist auf Ziel "c);
+            EPrintStr(self._targetName());
+            EPrintStrLn(" nicht definiert (#2838)."c);
+            EPrintStrLn("  Abhilfe: nur den ersten Wert binden oder ein Linux-/LyxOS-Ziel waehlen."c);
+            exit(1);
+          }
         }
       }
     }

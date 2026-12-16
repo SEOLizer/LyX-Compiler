@@ -1815,6 +1815,7 @@ pub type Codegen = class {
   // SysV-Form: ein Aufruf OHNE Argumente ging gut, jeder MIT Argumenten kam
   // falsch an (lstrlenA("abc") lieferte 7 statt 3).
   msAbi:             int64;
+  cgKeinErrno:       int64;  // #2838: 1 = Ziel ohne Linux-errno (macOS): zweiter Wert eines Syscalls laut abweisen
   // #2765: Architekturebene der .lyu, die dieser Lauf einbinden DARF. Vorher
   // stand an der Einbindestelle die Konstante CG_LYU_ARCH_X86_64 fest, und das
   // passte nur zufaellig: fuer --target=win64 heisst die Ebene x86_64_win, fuer
@@ -13156,6 +13157,16 @@ pub type Codegen = class {
       }
       return;
     }
+    // #3237: `parallel Array<T>`-PARAMETER -- dieselbe Merkung wie bei der
+    // Deklaration (cg_genVarDecl, CGN_TYPE_PARALLEL). Ohne sie galt p als roher
+    // Zeiger: len(p) las [p+8] (Element 1) und lieferte 0, obwohl die Laenge 1024 war.
+    if (pk == 93) {
+      poke8(self.localIsSimd + localIdx, 1);
+      poke8(self.localSimdBytes + localIdx, self.cg_simdKennungVonTyp(self.cg_nc0(ptypeNode)));
+      poke8(self.localIsArray + localIdx, 0);
+      self.cg_markElemFloat(localIdx, self.cg_nc0(ptypeNode));
+      return;
+    }
     if (pk != 101) { return; }
     // #1597: Ein `[N]T`-PARAMETER wurde mit 1 vermerkt, eine gleichnamige
     // lokale Variable seit #1155 mit 2 ("feste Groesse"). An dieser einen
@@ -16457,6 +16468,23 @@ pub type Codegen = class {
     var fieldName: pchar := self.cg_nsval(ni);
     var fieldLen:  int64 := self.cg_nslen(ni);
     self.cg_genExpr(obj);
+    // #3237: `a.len` auf `parallel Array<T>` = len(a). Die Elementzahl steht bei
+    // ptr-8 (siehe den len-Zweig im Aufruf und ir_lower lowerField -- die drei
+    // Stellen muessen uebereinstimmen). `.data` ist die Basis (Element 0).
+    if (self.cg_nkind(obj) == CGN_IDENT) {
+      var pfIdx: int64 := self.cg_findLocalIdx(self.cg_nsval(obj), self.cg_nslen(obj));
+      if (pfIdx >= 0 && peek8(self.localIsSimd + pfIdx) != 0) {
+        if (self.cg_seq(fieldName, fieldLen, "len", 3) || self.cg_seq(fieldName, fieldLen, "length", 6)) {
+          self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x40); self.cg_e8(0xF8);   // mov rax,[rax-8]
+          return;
+        }
+        if (self.cg_seq(fieldName, fieldLen, "data", 4)) { return; }   // rax ist schon die Basis
+        EPrintStr("error: parallel Array hat kein Feld "c);
+        sys_write(2, fieldName as int64, fieldLen);
+        EPrintStrLn(" (#3237; .len und .data gibt es, .cap nicht)"c);
+        exit(1);
+      }
+    }
     // #1092: Safe-Access `a?.v` (iv-Bit 0). Ist der Empfaenger null, wird das
     // Feld NICHT gelesen und das Ergebnis ist null. Der Empfaenger wird dabei
     // genau EINMAL ausgewertet -- eine Pruefung um den ganzen Aufruf herum
@@ -21777,6 +21805,13 @@ pub type Codegen = class {
         var capName: pchar := self.cg_nsval(capArgNi);
         var capNlen: int64 := self.cg_nslen(capArgNi);
         var capIdx: int64 := self.cg_findLocalIdx(capName, capNlen);
+        // #3237: parallel Array hat keinen Kapazitaetskopf. Stiller Wert 0 waere
+        // falsch; die Abweisung von `.cap` steht in sema, cap(a) bleibt laut hier.
+        if (capIdx >= 0 && peek8(self.localIsSimd + capIdx) != 0) {
+          EPrintStr("error: cap("c); sys_write(2, capName as int64, capNlen);
+          EPrintStrLn(") auf parallel Array: es gibt keine Kapazitaet (#3237)"c);
+          exit(1);
+        }
         if (capIdx >= 0 && peek8(self.localIsArray + capIdx) != 0) {
           // mov rax, [rdi]  (cap at offset 0)
           self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x07);
@@ -30233,6 +30268,37 @@ pub type Codegen = class {
 
     // Evaluate init (function call) → rax = first, rdx = second
     self.cg_genExpr(initNi);
+
+    // #2838: Ein Aufruf OHNE Tupelrueckgabe hat keinen zweiten Wert. Eine
+    // Nutzerfunktion wies bisher still rdx (Zufallswert) zurueck; ein Syscall
+    // bekam rdx = das letzte Argument, also 0. Jetzt: Nutzerfunktion laut, Syscall
+    // nach der errno-Konvention der Linux-Ziele (dieselbe Rechnung wie ir_lower).
+    if (initNi >= 0 && self.cg_nkind(initNi) == CGN_CALL && self.cg_nival(initNi) == 0) {
+      var tcLc: int64 := alloc(8);
+      var tcP: pchar := self.cg_callName(initNi, tcLc);
+      var tcL: int64 := peek64(tcLc);
+      free(tcLc, 8);
+      if (self.cg_findTupleRet(tcP, tcL) < 0) {
+        if (self.cg_funcRetIdx(tcP, tcL) >= 0) {
+          EPrintStr("error: `var a, b := "c); sys_write(2, tcP as int64, tcL);
+          EPrintStrLn("(...)`: die Funktion liefert keinen Tupel -- nur eine Tupelrueckgabe hat einen zweiten Wert (#2838)."c);
+          exit(1);
+        }
+        if (self.msAbi != 0 || self.cgKeinErrno != 0) {
+          EPrintStr("error: `var a, b := "c); sys_write(2, tcP as int64, tcL);
+          EPrintStrLn("(...)`: der zweite Wert (Fehler) eines Syscalls ist auf diesem Ziel nicht definiert (#2838)."c);
+          exit(1);
+        }
+        // rdx = -rax, wenn rax in [-4095,-1] (Linux-errno), sonst 0.
+        self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC2);                       // mov rdx, rax
+        self.cg_e8(0x48); self.cg_e8(0xF7); self.cg_e8(0xDA);                       // neg rdx
+        self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x88);                       // lea rcx, [rax+4095]
+        self.cg_e32(4095);
+        self.cg_e8(0x48); self.cg_e8(0x81); self.cg_e8(0xF9); self.cg_e32(4095);    // cmp rcx, 4095
+        self.cg_e8(0xB9); self.cg_e32(0);                                           // mov ecx, 0 (Flags unberuehrt)
+        self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x43); self.cg_e8(0xD1);     // cmovae rdx, rcx
+      }
+    }
 
     self.cg_storeRax(off1);
     self.cg_storeRdx(off2);

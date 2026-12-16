@@ -353,6 +353,104 @@ warn "runtime_checks_x86_still" x86 "--runtime-checks" "$PL" 0 "wird fuer das Zi
 warn "ohne_schalter_still" arm64 "" "$PL" 0 "wird fuer das Ziel"
 warn "ohne_schalter_still" riscv "" "$PL" 0 "wird fuer das Ziel"
 
+# abweist NAME MELDUNG QUELLE — Uebersetzen MUSS auf jedem Ziel scheitern, mit MELDUNG.
+abweist() {
+  local name="$1" meldung="$2" quelle="$3" z
+  printf "%s" "$quelle" > "$TMP/c.lyx"
+  for z in x86 arm64 riscv; do
+    if (cd "$ROOT" && timeout 200 "$LYXC" --std-path="$ROOT" $(ziel_flag $z) "$TMP/c.lyx" -o "$TMP/c.$z") >"$TMP/c.log" 2>&1; then
+      no "$name [$z]" "uebersetzt, obwohl abzuweisen"
+    elif grep -q "$meldung" "$TMP/c.log"; then ok "$name [$z]"
+    else no "$name [$z]" "Meldung '$meldung' fehlt: $(head -1 "$TMP/c.log")"; fi
+  done
+}
+
+# --- #2838 zweiter Wert eines Syscalls (errno) und Nutzerfunktion ohne Tupel --
+# Linux-Konvention: Ergebnis in [-4095,-1] ist -errno, sonst 0. "/nonexistent"
+# liefert ENOENT (2), "/" oeffnet sich (0). Der Wert wird ueber var-Zwischenstufen
+# gedruckt, weil Print(fd) auf arm64/riscv keinen Typ fuer den Feldzugriff findet.
+pruefe "tupel_errno_fehler" "-2 2 0" '
+import src.std.lyxos.fs;
+import std.io;
+fn main(): int64 {
+  var fd, err := sys_open("/nonexistent/lx2838"c, O_RDONLY, 0);
+  var f1: int64 := fd;
+  var e1: int64 := err;
+  Print(f1); PrintLn(""c); Print(e1); PrintLn(""c);
+  var fd2, err2 := sys_open("/"c, O_RDONLY, 0);
+  var e2: int64 := err2;
+  Print(e2); PrintLn(""c);
+  return 0;
+}'
+# Nutzerfunktion ohne Tupelrueckgabe: laut auf jedem Ziel, kein Muellwert.
+# Gleiche Gegenseite: sema meldet die Zerlegung (#2941), ir_lower/x86 die Nutzerfunktion.
+abweist "tupel_nutzer_ohne_tupel" "Tupel" '
+import std.io;
+fn g(): int64 { return 1; }
+fn main(): int64 { var a, b := g(); PrintLn(a); return 0; }'
+# windows-arm64 hat keinen -errno-Weg: laut, nicht stiller Wert.
+printf '%s' 'import src.std.lyxos.fs;
+fn main(): int64 { var fd, err := sys_open("/"c, O_RDONLY, 0); return 0; }' > "$TMP/wa.lyx"
+if (cd "$ROOT" && "$LYXC" --std-path="$ROOT" --target=windows-arm64 "$TMP/wa.lyx" -o "$TMP/wa") >"$TMP/wa.log" 2>&1; then
+  no "tupel_errno_windows_arm64" "uebersetzt, obwohl der zweite Wert dort nicht definiert ist"
+elif grep -q "nicht definiert" "$TMP/wa.log"; then ok "tupel_errno_windows_arm64 [laut]"
+else no "tupel_errno_windows_arm64" "ohne Meldung: $(head -1 "$TMP/wa.log")"; fi
+
+# --- #3237 parallel Array: a.len / a.length / a.data wie len(a); a.cap abweisen ---
+# Elementzahl 1024 steht bei ptr-8. Die Schleife und der Parameter pruefen den
+# Weg ueber den Feldzugriff, nicht nur den Wert einer einzigen Stelle. a[1] wird
+# nach der Messung beschrieben: die Laenge darf davon nicht abhaengen.
+pruefe "parallel_feld_len" "1024 1024 4 1024 1024" '
+import std.io;
+fn f(p: parallel Array<f64>): int64 { var q: int64 := p.len; return q; }
+fn main(): int64 {
+  var a: parallel Array<f64> := parallel Array<f64>(1024);
+  a[0] := 1.0; a[1] := 5.0;
+  var n: int64 := a.len;
+  var z: int64 := 0; var i: int64 := 0;
+  while (i < a.len) { z := z + 1; i := i + 1; }
+  var b: parallel Array<int64> := parallel Array<int64>(4);
+  var m: int64 := b.length;
+  a[1] := 7.0;
+  var n2: int64 := a.len;
+  var q: int64 := f(a);
+  Print(n); PrintLn(""c); Print(z); PrintLn(""c); Print(m); PrintLn(""c); Print(n2); PrintLn(""c); Print(q); PrintLn(""c);
+  return 0;
+}'
+# Gegenseite: ein gewoehnliches Array behaelt [p+8] fuer .len (x86). Auf dem
+# IR-Weg ist `.length` auf `int64[]` NICHT umgesetzt (laut, #2134) -- Restproblem,
+# daher nur x86 hier.
+pruefe "array_feld_len_unveraendert" "3 3" '
+import std.io;
+fn main(): int64 {
+  var o: int64[] := [1, 2, 3];
+  var n: int64 := o.len;
+  var m: int64 := o.length;
+  Print(n); PrintLn(""c); Print(m); PrintLn(""c);
+  return 0;
+}' "x86"
+# cap(a) auf parallel Array: x86 laut (#3237); arm64/riscv melden den Namen selbst.
+printf '%s' 'import std.io;
+fn main(): int64 {
+  var a: parallel Array<f64> := parallel Array<f64>(8);
+  var c: int64 := cap(a);
+  Print(c); PrintLn(""c);
+  return 0;
+}' > "$TMP/cb.lyx"
+if (cd "$ROOT" && "$LYXC" --std-path="$ROOT" "$TMP/cb.lyx" -o "$TMP/cb") >"$TMP/cb.log" 2>&1; then
+  no "parallel_cap_builtin_abgewiesen [x86]" "uebersetzt, obwohl cap(a) auf parallel Array keinen Wert hat"
+elif grep -q "keine Kapazitaet" "$TMP/cb.log"; then ok "parallel_cap_builtin_abgewiesen [x86]"
+else no "parallel_cap_builtin_abgewiesen [x86]" "Meldung fehlt: $(head -1 "$TMP/cb.log")"; fi
+# .cap gibt es nicht: sema weist es ab (auf jedem Ziel, gleiche Meldung).
+abweist "parallel_feld_cap_abgewiesen" "keine Kapazitaet" '
+import std.io;
+fn main(): int64 {
+  var a: parallel Array<f64> := parallel Array<f64>(8);
+  var c: int64 := a.cap;
+  PrintLn(c);
+  return 0;
+}'
+
 echo "---"
 echo "$PASS PASS, $FAIL FAIL"
 [ $FAIL -eq 0 ]

@@ -1621,6 +1621,12 @@ SafeIndexSuffix     = "?[" Expr "]" ;
 
 FieldSuffix         = "." Ident ;
 
+(* #3237: Feldzugriff auf `parallel Array<T>`. `.len` und `.length` sind die
+   Elementzahl, dieselbe Zahl wie `len(a)` (bei ptr-8, kein Kopf). `.data` ist
+   die Basis (Element 0). `.cap` gibt es NICHT: ein parallel Array hat keinen
+   {cap,len}-Kopf, und ein `.cap`, das `.len` zurueckgibt, taeuschte den
+   fehlenden Kopf vor. Sema weist `.cap` ab, jedes andere Feld ebenfalls. *)
+
 SafeFieldSuffix     = "?." Ident ;
 
 (* `e?` (#3167): ist der Wert ein Fehler, kehrt die umgebende Funktion mit
