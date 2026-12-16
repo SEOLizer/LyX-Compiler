@@ -18,13 +18,7 @@ SRC  := src/lyxc.lyx
 # WP-LIC-12: 0 = Lizenzprüfung aus (Dev-Default), 1 = Lizenzprüfung an (Release)
 LYXC_LICENSE_REQUIRED ?= 0
 
-# Generische Units (Option<T>, Result<T,E>, Liste<T>, Paar<A,B>, #3162) werden NICHT
-# vorkompiliert: das .lyu-Format traegt keine Typvorlagen, das Vorkompilat enthaelt
-# ihre Namen nicht ("Namen fehlen" in tools/lyu_baum_pruefen.sh) und ein Import
-# daraus wuerde laut scheitern. Sie stehen in tools/dist_units_ausnahmen_*.txt.
-# Folge-Issue: Vorlagen im .lyu ablegen; dann diese Zeile und die Eintraege streichen.
-GENERISCH_NUR_QUELLE := std/option.lyx std/ergebnis.lyx std/liste.lyx std/paar.lyx
-UNITS_SRC := $(filter-out $(GENERISCH_NUR_QUELLE),$(shell find std  -name "*.lyx" | sort))
+UNITS_SRC := $(shell find std  -name "*.lyx" | sort)
 DATA_SRC  := $(shell find data -name "*.lyx" | sort)
 
 VERSION   := 1.3.5G
