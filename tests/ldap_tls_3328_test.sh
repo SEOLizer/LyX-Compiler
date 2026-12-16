@@ -7,7 +7,8 @@
 #   - BER: die Nachricht wird von `openssl asn1parse` ganz gelesen (Laengen
 #     stimmen, auch lang); eine unbekannte Operation wird abgewiesen.
 #   - LDAPS: Handschlag mit einer TLS-Gegenstelle (selbst signiertes Zertifikat
-#     als einziger Anker), der Bind-Strom enthaelt das Passwort nur entschluesselt.
+#     als einziger Anker); der Mitschnitt auf dem Draht (Relais) enthaelt das
+#     Passwort nicht, die TLS-Gegenstelle sieht es entschluesselt.
 #   - Klartext-Gegenstelle: der Handschlag scheitert, der Socket ist danach
 #     zu, und ein Bind sendet nichts (Rueckgabe -1).
 # Ephemere Ports (bind 0), kein fester Port.
@@ -61,7 +62,12 @@ if [ -z "$tlsport" ] || [ -z "$plainport" ]; then
   no "Gegenstellen" "kein Port"; echo "=== $PASS PASS, $FAIL FAIL ==="; exit 1
 fi
 
-out="$(LDAP_TLS_PORT="$tlsport" LDAP_PLAIN_PORT="$plainport" LDAP_CA_DER="$TMP/ca.der" timeout 60 "$TMP/ldap" 2>&1)"
+python3 -I "$ROOT/tests/net/ldap_tls_server_3328.py" proxy "$TMP/proxyport" "$TMP/wire.log" "$tlsport" &
+PIDS="$PIDS $!"
+for _ in $(seq 1 100); do [ -s "$TMP/proxyport" ] && break; sleep 0.05; done
+proxyport="$(cat "$TMP/proxyport" 2>/dev/null)"
+
+out="$(LDAP_TLS_PORT="$proxyport" LDAP_PLAIN_PORT="$plainport" LDAP_CA_DER="$TMP/ca.der" timeout 60 "$TMP/ldap" 2>&1)"
 rc=$?
 [ "$rc" -ge 128 ] && no "Lauf" "rc=$rc (Signal)"
 wait $PIDS 2>/dev/null; PIDS=""
@@ -77,6 +83,9 @@ grep -q "^klartext: kein Bind gesendet: OK$" <<<"$out" && ok "Klartext: Bind sen
 grep -q "TLS bind-passwort-im-klartext=True" "$TMP/tls.log"  && ok "Server TLS: Passwort kam entschluesselt an" || no "TLS-Gegenseite" "$(cat "$TMP/tls.log")"
 grep -q "PLAIN bytes=[0-9]* bind-passwort-im-klartext=False" "$TMP/plain.log" && \
   ok "Server Klartext: kein Passwort auf der Leitung" || no "Klartext-Gegenseite" "$(cat "$TMP/plain.log")"
+
+grep -q "WIRE bytes=[1-9][0-9]* passwort-im-draht=False" "$TMP/wire.log" && \
+  ok "Mitschnitt: Passwort steht nicht im Draht (TLS-Verkehr vorhanden)" || no "Mitschnitt" "$(cat "$TMP/wire.log" 2>/dev/null)"
 
 echo "=== $PASS PASS, $FAIL FAIL ==="
 [ "$FAIL" -eq 0 ]

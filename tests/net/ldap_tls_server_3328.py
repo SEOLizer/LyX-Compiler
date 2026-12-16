@@ -5,7 +5,10 @@
 #           ENTSCHLUESSELTEN Strom steht, antwortet mit BindResponse (Erfolg).
 #   plain : Klartext-Listener. Nimmt eine Verbindung, protokolliert die
 #           empfangenen Bytes und ob das Passwort darin vorkommt, schliesst.
-# Aufruf: ldap_tls_server_3328.py MODUS PORTDATEI LOGDATEI [CERT KEY]
+#   proxy : Relais zwischen Client und TLS-Server (ZIELPORT). Schreibt ALLE
+#           Bytes des Drahts mit und protokolliert, ob das Passwort darin
+#           im Klartext steht. Das ist der Mitschnitt aus #3328.
+# Aufruf: ldap_tls_server_3328.py MODUS PORTDATEI LOGDATEI [CERT KEY | ZIELPORT]
 import socket
 import ssl
 import sys
@@ -29,6 +32,28 @@ def lies_ldap(verb):
     return kopf + daten
 
 
+def relais(s, zielport, log):
+    import select
+    client, _ = s.accept()
+    ziel = socket.create_connection(("127.0.0.1", zielport), timeout=10)
+    draht = bytearray()
+    offen = [client, ziel]
+    while offen:
+        bereit, _, _ = select.select(offen, [], [], 10)
+        if not bereit:
+            break
+        for sock in bereit:
+            daten = sock.recv(65536)
+            if not daten:
+                offen.remove(sock)
+                continue
+            draht += daten
+            (ziel if sock is client else client).sendall(daten)
+    log.write(f"WIRE bytes={len(draht)} passwort-im-draht={PASSWORT in draht}\n")
+    client.close()
+    ziel.close()
+
+
 def main():
     modus, portdatei, logdatei = sys.argv[1], sys.argv[2], sys.argv[3]
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -39,6 +64,11 @@ def main():
     with open(portdatei, "w") as f:
         f.write(str(s.getsockname()[1]))
     log = open(logdatei, "w")
+    if modus == "proxy":
+        relais(s, int(sys.argv[4]), log)
+        log.close()
+        s.close()
+        return
     try:
         conn, _ = s.accept()
     except socket.timeout:
