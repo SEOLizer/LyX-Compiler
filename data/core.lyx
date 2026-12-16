@@ -265,6 +265,13 @@ fn DFGetSeriesByIdx(df: DataFrame, colIdx: int64): Series {
   return s;
 }
 
+// Spaltentyp der Quellspalte colIdx: Join-Ergebnisse uebernehmen ihn, sonst wird
+// String-Nutzdaten als Zahl (Zeiger) angelegt (#3319).
+fn _srcColType(df: DataFrame, colIdx: int64): int64 {
+  var s: Series = DFGetSeriesByIdx(df, colIdx);
+  return s.colType;
+}
+
 // Grow the column-descriptor buffer (columns) to double capacity.
 // Each column slot is 16 bytes: [name-ptr | Series-struct-ptr].
 fn _dfGrowCols(ref df: DataFrame) {
@@ -813,25 +820,34 @@ pub fn DataFrameGetDummies(df: DataFrame, colName: pchar): DataFrame {   // #122
   // Create dummy columns
   j := 0;
   while (j < uniqueCount) {
-    // Create column name: colName + "_" + value
-    var colNameStr: int64 := mmap(0, 64, PROT_RW, MAP_ANON, FD_NONE, 0);
-    var pos: int64 := 0;
+    // Create column name: colName + "_" + value. Bei String-Spalten der Text selbst,
+    // sonst die Zahl; ein Zeigerwert als Name waere ein Speicherbild (#3319).
     var nameLen: int64 := DataStrLen(colName);
+    var rawVal: int64 := peek64(uniqueVals + j * 8);
+    var isStr: bool := s.colType == COL_STRING;
+    var valLen: int64 := 20;
+    if (isStr) { valLen := DataStrLen(rawVal as pchar); }
+    var colNameStr: int64 := mmap(0, nameLen + valLen + 2, PROT_RW, MAP_ANON, FD_NONE, 0);
+    var pos: int64 := 0;
     i := 0;
     while (i < nameLen) { poke8(colNameStr + pos, peek8(colName + i)); pos := pos + 1; i := i + 1; }
     poke8(colNameStr + pos, 95); pos := pos + 1;  // '_'
-    // Convert value to string
-    var num: int64 := peek64(uniqueVals + j * 8);
-    var tmp: int64 := mmap(0, 16, PROT_RW, MAP_ANON, FD_NONE, 0);
-    var tmpPos: int64 := 0;
-    if (num == 0) { poke8(tmp, 48); tmpPos := 1; }
-    else {
-      while (num > 0) { poke8(tmp + tmpPos, 48 + (num - (num / 10) * 10)); tmpPos := tmpPos + 1; num := num / 10; }
+    if (isStr) {
+      i := 0;
+      while (i < valLen) { poke8(colNameStr + pos, peek8(rawVal + i)); pos := pos + 1; i := i + 1; }
+    } else {
+      var num: int64 := rawVal;
+      var tmp: int64 := mmap(0, 16, PROT_RW, MAP_ANON, FD_NONE, 0);
+      var tmpPos: int64 := 0;
+      if (num == 0) { poke8(tmp, 48); tmpPos := 1; }
+      else {
+        while (num > 0) { poke8(tmp + tmpPos, 48 + (num - (num / 10) * 10)); tmpPos := tmpPos + 1; num := num / 10; }
+      }
+      while (tmpPos > 0) { tmpPos := tmpPos - 1; poke8(colNameStr + pos, peek8(tmp + tmpPos)); pos := pos + 1; }
+      munmap(tmp, 16);
     }
-    while (tmpPos > 0) { tmpPos := tmpPos - 1; poke8(colNameStr + pos, peek8(tmp + tmpPos)); pos := pos + 1; }
     poke8(colNameStr + pos, 0);
-    munmap(tmp, 16);
-    
+
     DataFrameAddColumn(result, colNameStr as pchar, COL_INT64);
     j := j + 1;
   }
@@ -877,14 +893,14 @@ pub fn DataFrameJoinOuter(left: DataFrame, leftKey: pchar, right: DataFrame, rig
   // Add all columns from left
   i := 0;
   while (i < left.colCount) {
-    DataFrameAddColumn(result, peek64(left.columns + i * 16), COL_INT64);
+    DataFrameAddColumn(result, peek64(left.columns + i * 16), _srcColType(left, i));
     i := i + 1;
   }
   // Add columns from right (skip key)
   i := 0;
   while (i < right.colCount) {
     var name: int64 := peek64(right.columns + i * 16);
-    if (name != rightKey) { DataFrameAddColumn(result, name as pchar, COL_INT64); }
+    if (_keyValEq(COL_STRING, name, rightKey as int64) == 0) { DataFrameAddColumn(result, name as pchar, _srcColType(right, i)); }
     i := i + 1;
   }
   
@@ -908,7 +924,7 @@ pub fn DataFrameJoinOuter(left: DataFrame, leftKey: pchar, right: DataFrame, rig
         var col: int64 := 0;
         while (col < right.colCount) {
           var rName: int64 := peek64(right.columns + col * 16);
-          if (rName != rightKey) {
+          if (_keyValEq(COL_STRING, rName, rightKey as int64) == 0) {
             var s2: Series := DFGetSeriesByIdx(right, col);
             DataFrameSetInt(result, rName as pchar, newRow, SeriesGetInt(s2, j));
           }
@@ -3305,16 +3321,16 @@ pub fn DataFrameJoinInner(left: DataFrame, leftKey: pchar, right: DataFrame, rig
   i := 0;
   while (i < left.colCount) {
     var name: int64 := peek64(left.columns + i * 16);
-    DataFrameAddColumn(result, name as pchar, COL_INT64);
+    DataFrameAddColumn(result, name as pchar, _srcColType(left, i));
     i := i + 1;
   }
-  
-  // Add all columns from right with "right_" prefix (skip key column)
+
+  // Add all columns from right with "right_" prefix (skip key column; Name inhaltlich, #3319)
   i := 0;
   while (i < right.colCount) {
     var name: int64 := peek64(right.columns + i * 16);
-    if (name != rightKey) {
-      DataFrameAddColumn(result, name as pchar, COL_INT64);
+    if (_keyValEq(COL_STRING, name, rightKey as int64) == 0) {
+      DataFrameAddColumn(result, name as pchar, _srcColType(right, i));
     }
     i := i + 1;
   }
@@ -3345,7 +3361,7 @@ pub fn DataFrameJoinInner(left: DataFrame, leftKey: pchar, right: DataFrame, rig
         col := 0;
         while (col < right.colCount) {
           var name: int64 := peek64(right.columns + col * 16);
-          if (name != rightKey) {
+          if (_keyValEq(COL_STRING, name, rightKey as int64) == 0) {
             s := DFGetSeriesByIdx(right, col);
             DataFrameSetInt(result, name as pchar, newRow, SeriesGetInt(s, j));
           }
@@ -3378,16 +3394,16 @@ pub fn DataFrameJoinLeft(left: DataFrame, leftKey: pchar, right: DataFrame, righ
   // Add all columns from left
   i := 0;
   while (i < left.colCount) {
-    DataFrameAddColumn(result, peek64(left.columns + i * 16), COL_INT64);
+    DataFrameAddColumn(result, peek64(left.columns + i * 16), _srcColType(left, i));
     i := i + 1;
   }
-  
-  // Add all columns from right (skip key)
+
+  // Add all columns from right (skip key; Name inhaltlich, #3319)
   i := 0;
   while (i < right.colCount) {
     var name: int64 := peek64(right.columns + i * 16);
-    if (name != rightKey) {
-      DataFrameAddColumn(result, name as pchar, COL_INT64);
+    if (_keyValEq(COL_STRING, name, rightKey as int64) == 0) {
+      DataFrameAddColumn(result, name as pchar, _srcColType(right, i));
     }
     i := i + 1;
   }
@@ -3417,7 +3433,7 @@ pub fn DataFrameJoinLeft(left: DataFrame, leftKey: pchar, right: DataFrame, righ
         col := 0;
         while (col < right.colCount) {
           var name: int64 := peek64(right.columns + col * 16);
-          if (name != rightKey) {
+          if (_keyValEq(COL_STRING, name, rightKey as int64) == 0) {
             s := DFGetSeriesByIdx(right, col);
             DataFrameSetInt(result, name as pchar, newRow, SeriesGetInt(s, j));
           }
