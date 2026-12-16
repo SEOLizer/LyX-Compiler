@@ -1,0 +1,109 @@
+// Regression #3310: DataFrameGroupBy und DataFrameGroupByMulti gruppierten
+// String-Schluessel nach Zeigerwert. Zwei gleiche Staedte in verschiedenen
+// Puffern (gleicher Inhalt, andere Adresse) muessen EINE Gruppe ergeben.
+// Gemessen werden Gruppenzahl und Aggregatwerte.
+// Erwartung: Berlin (25 + 30 = 55, 2 Zeilen), Munich (35, 1 Zeile).
+
+import data.core;
+
+// Kopie des Textes in einen eigenen Puffer: gleicher Inhalt, andere Adresse.
+fn testCopyStr(s: pchar): pchar {
+  var n: int64 := 0;
+  while (peek8(s + n) != 0) { n += 1; }
+  var p: int64 := mmap(0, n + 1, PROT_RW, MAP_ANON, FD_NONE, 0);
+  var i: int64 := 0;
+  while (i < n) { poke8(p + i, peek8(s + i)); i += 1; }
+  poke8(p + n, 0);
+  return p as pchar;
+}
+
+// Byteweiser Vergleich zweier Texte: 1 gleich, 0 verschieden.
+fn testStrEq(a: pchar, b: pchar): int64 {
+  var i: int64 := 0;
+  while (i < 4096) {
+    if (peek8(a + i) != peek8(b + i)) { return 0; }
+    if (peek8(a + i) == 0) { return 1; }
+    i += 1;
+  }
+  return 0;
+}
+
+fn testCheck(name: pchar, got: int64, want: int64): int64 {
+  if (got == want) { Print("PASS "); } else { Print("FAIL "); }
+  Print(name);
+  Print(" got=");
+  PrintInt(got);
+  Print(" want=");
+  PrintInt(want);
+  Print("\n");
+  if (got == want) { return 0; }
+  return 1;
+}
+
+fn main(): int64 {
+  var fails: int64 := 0;
+
+  var df: DataFrame := DataFrameNew();
+  DataFrameAddColumn(df, "city", COL_STRING);
+  DataFrameAddColumn(df, "age", COL_INT64);
+  DataFrameAddColumn(df, "zone", COL_INT64);
+
+  // Zeile 0 und Zeile 1: "Berlin" zweimal, Zeile 1 in eigenem Puffer.
+  DataFrameAppendRow(df);
+  DataFrameSetString(df, "city", 0, "Berlin");
+  DataFrameSetInt(df, "age", 0, 25);
+  DataFrameSetInt(df, "zone", 0, 1);
+
+  DataFrameAppendRow(df);
+  DataFrameSetString(df, "city", 1, testCopyStr("Berlin"));
+  DataFrameSetInt(df, "age", 1, 30);
+  DataFrameSetInt(df, "zone", 1, 1);
+
+  DataFrameAppendRow(df);
+  DataFrameSetString(df, "city", 2, "Munich");
+  DataFrameSetInt(df, "age", 2, 35);
+  DataFrameSetInt(df, "zone", 2, 1);
+
+  // Einfache Gruppierung nach einer String-Spalte
+  var gb: GroupByResult := DataFrameGroupBy(df, "city");
+  var grouped: DataFrame := GroupBySum(gb, "age");
+  fails := fails + testCheck("GroupBy Gruppen", grouped.rowCount, 2);
+  fails := fails + testCheck("GroupBy Summe Berlin", DataFrameGetInt(grouped, "age", 0), 55);
+  fails := fails + testCheck("GroupBy Summe Munich", DataFrameGetInt(grouped, "age", 1), 35);
+
+  // Mehrspaltige Gruppierung (city, zone), Zaehlung je Gruppe
+  var keyCols: int64 := mmap(0, 16, PROT_RW, MAP_ANON, FD_NONE, 0);
+  poke64(keyCols, "city"c as int64);
+  poke64(keyCols + 8, "zone"c as int64);
+  var mgb: MultiGroupByResult := DataFrameGroupByMulti(df, keyCols, 2);
+  var mcount: DataFrame := GroupByMultiCount(mgb);
+  fails := fails + testCheck("Multi Gruppen", mcount.rowCount, 2);
+  fails := fails + testCheck("Multi Zaehlung Berlin", DataFrameGetInt(mcount, "count", 0), 2);
+  fails := fails + testCheck("Multi Zaehlung Munich", DataFrameGetInt(mcount, "count", 1), 1);
+  // Ausgabe: der String-Schluessel muss Text sein, nicht eine Adresse
+  fails := fails + testCheck("Multi Schluessel-Typ", DataFrameGetColumnType(mcount, "city"), COL_STRING);
+  fails := fails + testCheck("Multi Schluessel Berlin", testStrEq(DataFrameGetString(mcount, "city", 0), "Berlin"), 1);
+  fails := fails + testCheck("Multi Schluessel Munich", testStrEq(DataFrameGetString(mcount, "city", 1), "Munich"), 1);
+
+  // Gleicher Schluessel-Vergleich in den uebrigen Stellen: Distinct, Zaehlung, Join, Pivot.
+  var dedup: DataFrame := DataFrameDropDuplicates(df, "city");
+  fails := fails + testCheck("DropDuplicates Zeilen", dedup.rowCount, 2);
+
+  var vc: DataFrame := SeriesValueCounts(DataFrameGetSeries(df, "city"));
+  fails := fails + testCheck("ValueCounts Werte", vc.rowCount, 2);
+
+  var right: DataFrame := DataFrameNew();
+  DataFrameAddColumn(right, "city", COL_STRING);
+  DataFrameAddColumn(right, "zone", COL_INT64);
+  DataFrameAppendRow(right);
+  DataFrameSetString(right, "city", 0, testCopyStr("Berlin"));
+  DataFrameSetInt(right, "zone", 0, 7);
+  var joined: DataFrame := DataFrameJoinInner(df, "city", right, "city");
+  fails := fails + testCheck("Join Zeilen", joined.rowCount, 2);
+
+  var pv: DataFrame := DataFramePivot(df, "zone", "city", "age");
+  fails := fails + testCheck("Pivot Spalten", pv.colCount, 3);
+
+  if (fails > 0) { return 1; }
+  return 0;
+}
