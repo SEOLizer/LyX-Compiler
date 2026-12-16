@@ -335,7 +335,6 @@ The standard library is written entirely in Lyx. All modules are available as so
 | `std.db.sqlite` | SQLite3 (via FFI) |
 | `std.db.mysql` | MySQL/MariaDB client |
 | `std.db.redis` | Redis client |
-| `std.db.redis_simple` | Simplified Redis interface |
 
 ### Document Generation
 

@@ -409,5 +409,53 @@ if bauen "$TMP/nnpg.lyx" "$TMP/nnpg"; then
   fi
 else nok "nn_store_pg uebersetzt nicht: $(grep -m1 -i error "$TMP/bau.log")"; fi
 echo
+echo "--- #3344: PGSetAutoCommit — aus = Transaktion offen, Rollback nimmt die Zeile zurueck ---"
+# Vorher war PGSetAutoCommit ein No-op (gab 1 zurueck): jede Zeile war sofort
+# committet, der Rollback danach ohne Wirkung. Geprueft wird am SERVER (psql
+# liest die Tabelle aus einer zweiten Verbindung), nicht am Rueckgabewert.
+PGPASSWORD="$PW_SCRAM" "$PSQL" -h 127.0.0.1 -p "$PORT" -U lyxtest -d nexus -q -v ON_ERROR_STOP=1 \
+  -c "create table ac (v int); alter table ac owner to lyxmd5" >"$TMP/psql.log" 2>&1 || nok "Tabelle ac anlegen: $(head -1 "$TMP/psql.log")"
+cat > "$TMP/ac.lyx" <<EOF
+import std.io;
+import std.db.postgres;
+fn main(): int64 {
+  var conn: int64 := PGConnect("127.0.0.1"c, $PORT, "lyxmd5"c, "$PW_MD5"c, "nexus"c);
+  if (PGIsConnected(conn) == 0) { PrintStr("connect:"); PrintStr(PGErrorMessage(conn)); return 1; }
+  // 1) aus, Fehler, Rollback: die Zeile 1 darf nicht bleiben
+  PGSetAutoCommit(conn, 0);
+  var r1: int64 := PGQuery(conn, "INSERT INTO ac VALUES (1)"c);
+  PGFreeResult(r1);
+  PGFreeResult(PGQuery(conn, "SELECT 1/0"c));
+  PrintStr("rb1="); PrintInt(PGRollback(conn)); PrintStr("|");
+  // 2) an: die Zeile 2 ist sofort committet
+  PGSetAutoCommit(conn, 1);
+  PGFreeResult(PGQuery(conn, "INSERT INTO ac VALUES (2)"c));
+  // 3) wieder aus, Rollback, danach eine Zeile OHNE Commit: sie darf beim
+  //    Trennen nicht bleiben (sonst war nach dem Rollback Autocommit aktiv)
+  PGSetAutoCommit(conn, 0);
+  PGFreeResult(PGQuery(conn, "INSERT INTO ac VALUES (3)"c));
+  PrintStr("rb2="); PrintInt(PGRollback(conn)); PrintStr("|");
+  PGFreeResult(PGQuery(conn, "INSERT INTO ac VALUES (5)"c));
+  PrintStr("tx="); PrintInt(PGInTransaction(conn)); PrintStr("|");
+  PGClose(conn);
+  PrintStr("ende");
+  return 0;
+}
+EOF
+if bauen "$TMP/ac.lyx" "$TMP/ac"; then
+  aus="$(timeout 60 "$TMP/ac" 2>&1 | tr -d '\n')"
+  if [ "$aus" = "rb1=1|rb2=1|tx=1|ende" ]; then
+    ok "PGSetAutoCommit: Ablauf meldet Erfolg (Rollback, Transaktion offen)"
+  else
+    nok "PGSetAutoCommit-Ablauf: [$aus] statt [rb1=1|rb2=1|tx=1|ende]"
+  fi
+  ist="$(PGPASSWORD="$PW_SCRAM" "$PSQL" -h 127.0.0.1 -p "$PORT" -U lyxtest -d nexus -At -c "select v from ac order by v" 2>/dev/null | tr '\n' ',')"
+  if [ "$ist" = "2," ]; then
+    ok "PGSetAutoCommit: nur die Zeile bei an bleibt (1 Rollback, 3 Rollback, 5 ohne Commit verworfen)"
+  else
+    nok "PGSetAutoCommit: Tabelle ac ist [$ist] statt [2,]"
+  fi
+else nok "PGSetAutoCommit-Testprogramm uebersetzt nicht: $(grep -m1 -i error "$TMP/bau.log")"; fi
+echo
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]

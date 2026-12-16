@@ -45,7 +45,7 @@ GCP-spezifisch, keine allgemeine JWT-Unit.
 | `std/cpu/` | 9 | cache, clock, features, identity, limits, power, status, sysfs, topology |
 | `std/crypto/` | 28 | aes, aesccm, aescmac, aescore, aesgcm, bignum, chacha20poly1305, ct, der, ec, ecc, ed25519, hkdf, hmac, keccak, md4, md5, ntt, ocsp, pkey, rand, rsa, rsa_native, sha1, sha256, sha512, x25519, x509 |
 | `std/crypto/pqc/` | 6 | dadq, hybrid, mldsa, mlkem, pqc, slhdsa |
-| `std/db/` | 5 | mysql, postgres, redis, redis_simple, sqlite |
+| `std/db/` | 4 | mysql, postgres, redis, sqlite |
 | `std/edi/` | 14 | catalog, core, customs, delfor, inventory, invoice, messages, orders, partner, payment, rfq, seafreight, shipping, transport |
 | `std/ee/` | 3 | ac, const, dc |
 | `std/fs/` | 6 | exfat, ext4, fat, ntfs, part, squashfs |
@@ -167,7 +167,7 @@ anderem Namen:
 
 | Vorfassung | Real |
 |---|---|
-| `sqlite`, `redis`, `mongo` | `db/sqlite`, `db/redis`, `db/redis_simple`, `db/mysql`, `db/postgres`, `net/mongo` |
+| `sqlite`, `redis`, `mongo` | `db/sqlite`, `db/redis`, `db/mysql`, `db/postgres`, `net/mongo` |
 | `crypto/sha` | `crypto/sha1`, `sha256`, `sha512`, `keccak`, `md5` |
 | `crypto/hmac`, `crypto/rand` | `crypto/hmac`, `crypto/rand` |
 | `crypto/ecb` (gemeint: Elliptic Curve) | `crypto/ec`, `ecc`, `ed25519`, `x25519` |

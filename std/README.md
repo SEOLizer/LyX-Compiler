@@ -63,7 +63,6 @@ This directory contains standardized units serving as a comprehensive library fo
 
 | `std/db/mysql` | MySQL/MariaDB client (Wire Protocol, Prepared Statements, Transactions) |
 | `std/db/redis` | Redis client (full command set) |
-| `std/db/redis_simple` | Simplified Redis client |
 | `std/db/sqlite` | SQLite3 client (libsqlite3 FFI — Open/Close/Exec, Prepared Statements, Transactions, Blob) |
 
 | `std/qt5_core` | Qt5 Core types, constants, application wrapper |

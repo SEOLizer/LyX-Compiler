@@ -166,6 +166,7 @@ pub type MySQLStmt = struct {
     result: MySQLResult;
     cursor_type: int64;        // 0 = no cursor, 1 = read-only
     flags: int64;              // Statement flags
+    rs: int64;                 // Zeiger auf den Ergebniszustand (mysqlStmtState*), 0 = keiner
 };
 
 pub type StmtParam = struct {
@@ -987,6 +988,7 @@ con MYSQL_FIELD_SZ: int64 := 112;
 con MYSQL_FIELD_NAME_MAX: int64 := 87;
 con MYSQL_FIELD_OFF_TYPE: int64 := 88;
 con MYSQL_FIELD_OFF_LEN: int64 := 96;
+con MYSQL_FIELD_OFF_FLAGS: int64 := 104;   // Spaltenflags (32 = UNSIGNED), fuer Binaerzeilen
 
 // Spaltendefinition (Protokoll 41):
 //   lenenc "def" | schema | table | org_table | name | org_name
@@ -998,6 +1000,7 @@ fn mysqlParseFieldDef(res: MySQLResult, idx: int64, pkt: int64, pktLen: int64): 
     poke8(e, 0);
     poke64(e + MYSQL_FIELD_OFF_TYPE, 0);
     poke64(e + MYSQL_FIELD_OFF_LEN, 0);
+    poke64(e + MYSQL_FIELD_OFF_FLAGS, 0);
 
     var pos: int64 := 0;
     var k: int64 := 0;
@@ -1030,6 +1033,9 @@ fn mysqlParseFieldDef(res: MySQLResult, idx: int64, pkt: int64, pktLen: int64): 
     pos := pos + 4;
     poke64(e + MYSQL_FIELD_OFF_LEN, clen);
     poke64(e + MYSQL_FIELD_OFF_TYPE, peek8(pkt + pos));
+    if (pos + 2 < pktLen) {
+        poke64(e + MYSQL_FIELD_OFF_FLAGS, peek8(pkt + pos + 1) | (peek8(pkt + pos + 2) << 8));
+    }
 }
 
 // Skip one length-encoded string in a row packet; returns updated position
@@ -1184,10 +1190,130 @@ fn newMySQLStmt(): MySQLStmt {
     stmt.params_alloc := 0;
     stmt.cursor_type := 0;
     stmt.flags := 0;
+    stmt.rs := 0;
     return stmt;
 }
 
+// ----------------------------------------------------------------------------
+// Ergebniszustand eines Statements (MySQLStmtExecute schreibt, Fetch liest)
+// ----------------------------------------------------------------------------
+// Der Zustand liegt auf dem Heap; stmt.rs zeigt darauf. MySQLStmt wird als Wert
+// uebergeben, und ein Feld direkt im Statement waere nach Execute in der Kopie
+// des Aufrufers nicht mehr zu sehen. Ueber den Zeiger bleibt alles gemeinsam.
+// Die Zeilen sind Binaerprotokoll (Protokoll 41, COM_STMT_EXECUTE): Kopfbyte
+// 0x00, NULL-Bitmap ab Byte 1 mit Versatz 2, dann die Werte.
+con ST_ROWS: int64 := 0;     // Zeiger auf Array der Zeilenzeiger
+con ST_LENS: int64 := 8;     // Zeiger auf Array der Zeilenlaengen
+con ST_COUNT: int64 := 16;   // Zeilen im Zustand; -1 = nicht ausgefuehrt/fehlgeschlagen
+con ST_CAP: int64 := 24;     // Kapazitaet der Zeilenarrays
+con ST_CUR: int64 := 32;     // Naechste Zeile fuer Fetch
+con ST_NCOL: int64 := 40;    // Spaltenzahl
+con ST_TYPES: int64 := 48;   // je Spalte: Protokolltyp
+con ST_UNS: int64 := 56;     // je Spalte: 1 = UNSIGNED
+con ST_BTYPE: int64 := 64;   // je Spalte: Zieltyp aus BindResult, 0 = ungebunden
+con ST_BBUF: int64 := 72;    // je Spalte: Zielpuffer
+con ST_BLEN: int64 := 80;    // je Spalte: Groesse des Zielpuffers
+con ST_NULL: int64 := 88;    // je Spalte: NULL in der zuletzt gelesenen Zeile
+con MYSQL_UNSIGNED_FLAG: int64 := 32;
+
+fn mysqlStmtStateNew(ncol: int64): int64 {
+    var rst: int64 := alloc(96);
+    if (rst <= 0) { return 0; }
+    var n: int64 := ncol;
+    if (n < 1) { n := 1; }
+    poke64(rst + ST_ROWS, 0);
+    poke64(rst + ST_LENS, 0);
+    poke64(rst + ST_COUNT, -1);
+    poke64(rst + ST_CAP, 0);
+    poke64(rst + ST_CUR, 0);
+    poke64(rst + ST_NCOL, ncol);
+    poke64(rst + ST_TYPES, alloc(8 * n));
+    poke64(rst + ST_UNS, alloc(8 * n));
+    poke64(rst + ST_BTYPE, alloc(8 * n));
+    poke64(rst + ST_BBUF, alloc(8 * n));
+    poke64(rst + ST_BLEN, alloc(8 * n));
+    poke64(rst + ST_NULL, alloc(8 * n));
+    var i: int64 := 0;
+    while (i < n) {
+        poke64(peek64(rst + ST_TYPES) + i * 8, 0);
+        poke64(peek64(rst + ST_UNS) + i * 8, 0);
+        poke64(peek64(rst + ST_BTYPE) + i * 8, 0);
+        poke64(peek64(rst + ST_BBUF) + i * 8, 0);
+        poke64(peek64(rst + ST_BLEN) + i * 8, 0);
+        poke64(peek64(rst + ST_NULL) + i * 8, 0);
+        i += 1;
+    }
+    return rst;
+}
+
+// Gibt die Zeilen des letzten Execute frei; die Spaltenarrays bleiben.
+fn mysqlStmtRowsReset(rst: int64): void {
+    var cnt: int64 := peek64(rst + ST_COUNT);
+    var i: int64 := 0;
+    while (i < cnt) {
+        var pkt: int64 := peek64(peek64(rst + ST_ROWS) + i * 8);
+        var len: int64 := peek64(peek64(rst + ST_LENS) + i * 8);
+        if (pkt > 0) { free(pkt, len + 1); }
+        i += 1;
+    }
+    var cap: int64 := peek64(rst + ST_CAP);
+    if (cap > 0) {
+        free(peek64(rst + ST_ROWS), cap * 8);
+        free(peek64(rst + ST_LENS), cap * 8);
+    }
+    poke64(rst + ST_ROWS, 0);
+    poke64(rst + ST_LENS, 0);
+    poke64(rst + ST_CAP, 0);
+    poke64(rst + ST_COUNT, -1);
+    poke64(rst + ST_CUR, 0);
+}
+
+// Haengt eine Zeile an; der Zustand uebernimmt den Speicher von pkt.
+fn mysqlStmtPushRow(rst: int64, pkt: int64, len: int64): void {
+    var cnt: int64 := peek64(rst + ST_COUNT);
+    var cap: int64 := peek64(rst + ST_CAP);
+    if (cnt >= cap) {
+        var ncap: int64 := cap * 2;
+        if (ncap < 16) { ncap := 16; }
+        var nr: int64 := alloc(8 * ncap);
+        var nl: int64 := alloc(8 * ncap);
+        var i: int64 := 0;
+        while (i < cnt) {
+            poke64(nr + i * 8, peek64(peek64(rst + ST_ROWS) + i * 8));
+            poke64(nl + i * 8, peek64(peek64(rst + ST_LENS) + i * 8));
+            i += 1;
+        }
+        if (cap > 0) {
+            free(peek64(rst + ST_ROWS), cap * 8);
+            free(peek64(rst + ST_LENS), cap * 8);
+        }
+        poke64(rst + ST_ROWS, nr);
+        poke64(rst + ST_LENS, nl);
+        poke64(rst + ST_CAP, ncap);
+    }
+    poke64(peek64(rst + ST_ROWS) + cnt * 8, pkt);
+    poke64(peek64(rst + ST_LENS) + cnt * 8, len);
+    poke64(rst + ST_COUNT, cnt + 1);
+}
+
+fn mysqlStmtStateFree(rst: int64): void {
+    mysqlStmtRowsReset(rst);
+    var n: int64 := peek64(rst + ST_NCOL);
+    if (n < 1) { n := 1; }
+    free(peek64(rst + ST_TYPES), 8 * n);
+    free(peek64(rst + ST_UNS), 8 * n);
+    free(peek64(rst + ST_BTYPE), 8 * n);
+    free(peek64(rst + ST_BBUF), 8 * n);
+    free(peek64(rst + ST_BLEN), 8 * n);
+    free(peek64(rst + ST_NULL), 8 * n);
+    free(rst, 96);
+}
+
 fn freeMySQLStmt(ref stmt: MySQLStmt): void {
+    if (stmt.rs > 0) {
+        mysqlStmtStateFree(stmt.rs);
+        stmt.rs := 0;
+    }
     if (stmt.params > 0) { free(stmt.params, stmt.params_alloc * 48); }
     if (stmt.param_types > 0) { free(stmt.param_types, stmt.params_alloc * 8); }
     if (stmt.param_bufs > 0) { 
@@ -1269,6 +1395,7 @@ pub fn MySQLStmtPrepare(ref conn: MySQLConn, sql: pchar): MySQLStmt {
 
     var colCnt: int64 := peek8(resp + pos) | (peek8(resp + pos + 1) << 8);
     stmt.column_count := colCnt;
+    stmt.rs := mysqlStmtStateNew(colCnt);
     pos += 2;
 
     var paramCnt: int64 := peek8(resp + pos) | (peek8(resp + pos + 1) << 8);
@@ -1453,6 +1580,10 @@ pub fn MySQLStmtExecute(ref conn: MySQLConn, stmt: MySQLStmt): MySQLResult {
         return res;
     }
 
+    // Ein neuer Lauf verwirft die Zeilen des vorigen; scheitert er, bleibt
+    // der Zustand bei -1, und Fetch meldet Fehler statt alter Zeilen.
+    if (stmt.rs > 0) { mysqlStmtRowsReset(stmt.rs); }
+
     // Build COM_STMT_EXECUTE packet:
     // [COM_STMT_EXECUTE=0x23][stmt_id:4][flags:1][iteration_count:4][null_bitmap][param_values]
     var execBuf: int64 := ensureStmtExecBuf(32768);
@@ -1552,6 +1683,7 @@ pub fn MySQLStmtExecute(ref conn: MySQLConn, stmt: MySQLStmt): MySQLResult {
     if (firstByte == 0x00) {
         parseOKPacket(conn, resp, respLen);
         free(resp, respLen + 1);
+        if (stmt.rs > 0) { poke64(stmt.rs + ST_COUNT, 0); }
         return res;
     }
 
@@ -1569,8 +1701,15 @@ pub fn MySQLStmtExecute(ref conn: MySQLConn, stmt: MySQLStmt): MySQLResult {
     free(resp, respLen + 1);
 
     if (fieldCnt == 0) {
+        if (stmt.rs > 0) { poke64(stmt.rs + ST_COUNT, 0); }
         return res;
     }
+
+    // Fetch braucht die Spaltenzahl aus dem Prepare; passt sie nicht, bleibt
+    // der Zustand bei -1 (Fetch meldet Fehler). Die Pakete werden trotzdem
+    // bis zum EOF gelesen, damit die Verbindung im Takt bleibt.
+    var rsOk: bool := stmt.rs > 0 && peek64(stmt.rs + ST_NCOL) == fieldCnt;
+    if (stmt.rs > 0 && !rsOk) { conn.error_num := 2034; }
 
     // Allocate field array
     res.field_alloc := fieldCnt;
@@ -1589,24 +1728,40 @@ pub fn MySQLStmtExecute(ref conn: MySQLConn, stmt: MySQLStmt): MySQLResult {
         }
         f += 1;
     }
+    if (rsOk) {
+        poke64(stmt.rs + ST_COUNT, 0);
+        var cf: int64 := 0;
+        while (cf < fieldCnt) {
+            var fe: int64 := res.fields + cf * MYSQL_FIELD_SZ;
+            poke64(peek64(stmt.rs + ST_TYPES) + cf * 8, peek64(fe + MYSQL_FIELD_OFF_TYPE));
+            var uns: int64 := 0;
+            if ((peek64(fe + MYSQL_FIELD_OFF_FLAGS) & MYSQL_UNSIGNED_FLAG) != 0) { uns := 1; }
+            poke64(peek64(stmt.rs + ST_UNS) + cf * 8, uns);
+            cf += 1;
+        }
+    }
 
     // Read EOF
     var eof1: int64 := MySQLReadPacket(conn);
     if (eof1 > 0) { free(eof1, conn.last_payload_len + 1); }
 
     // Read rows
+    // Der Zustand bekommt JEDE Zeile (Fetch); die Ergebnisliste nur die ersten
+    // 256 als Kopie. Bis hierher fiel alles ab Zeile 256 still weg.
     res.row_alloc := 256;
     res.rows := alloc(8 * 256);
     res.row_lengths := alloc(8 * 256);
 
     var rowCount: int64 := 0;
+    var kept: int64 := 0;
     var done: bool := false;
+    var failed: bool := false;
     while (!done) {
         var rowPkt: int64 := MySQLReadPacket(conn);
         var rowPktLen: int64 := conn.last_payload_len;
 
         if (rowPkt <= 0) {
-            done := true;
+            failed := true;
             break;
         }
 
@@ -1623,20 +1778,32 @@ pub fn MySQLStmtExecute(ref conn: MySQLConn, stmt: MySQLStmt): MySQLResult {
         if (rowFirst == 0xFF) {
             parseErrorPacket(conn, rowPkt, rowPktLen);
             free(rowPkt, rowPktLen + 1);
-            done := true;
+            failed := true;
             break;
         }
 
-        if (rowCount < res.row_alloc) {
-            poke64(res.rows + rowCount * 8, rowPkt);
-            poke64(res.row_lengths + rowCount * 8, rowPktLen);
-        } else {
-            free(rowPkt, rowPktLen + 1);
+        if (rsOk) {
+            // Der Zustand uebernimmt das Paket; die Ergebnisliste bekommt eine Kopie.
+            mysqlStmtPushRow(stmt.rs, rowPkt, rowPktLen);
         }
+        if (kept < res.row_alloc) {
+            var cp: int64 := alloc(rowPktLen + 1);
+            var bi: int64 := 0;
+            while (bi < rowPktLen) { poke8(cp + bi, peek8(rowPkt + bi)); bi += 1; }
+            poke64(res.rows + kept * 8, cp);
+            poke64(res.row_lengths + kept * 8, rowPktLen);
+            kept += 1;
+        }
+        if (!rsOk) { free(rowPkt, rowPktLen + 1); }
         rowCount += 1;
     }
 
-    res.row_count := rowCount;
+    if (failed && stmt.rs > 0) {
+        // Ein halber Lauf liefert keine Zeilen: Fetch meldet Fehler.
+        mysqlStmtRowsReset(stmt.rs);
+    }
+
+    res.row_count := kept;
     return res;
 }
 
@@ -1755,20 +1922,142 @@ pub fn MySQLStmtBindStr(stmt: MySQLStmt, paramIdx: int64, str: pchar): bool {
 // Result Binding
 // ============================================================================
 
+// typeCode ist der ZIELTYP des Aufrufers, kein Protokolltyp:
+//   MYSQL_TYPE_LONGLONG  -> int64 (8 Byte); Spalten aus Ganzzahlen, vorzeichen-
+//                           richtig (UNSIGNED: Nullerweiterung, Bitmuster bei 64 Bit)
+//   MYSQL_TYPE_DOUBLE    -> 8 Byte; nur aus DOUBLE-Spalten
+//   MYSQL_TYPE_STRING /
+//   MYSQL_TYPE_VARSTRING -> NUL-terminiert; nur aus Zeichen-/BLOB-/DECIMAL-Spalten
+// Alles andere wird abgewiesen (false), nicht still angenommen.
 pub fn MySQLStmtBindResult(stmt: MySQLStmt, idx: int64, typeCode: int64, buffer: int64, bufferLen: int64): bool {
-    // Result binding not implemented in this version
-    // Use MySQLFetchRow + MySQLGetRowStr/Int instead
-    return false;
+    var rst: int64 := stmt.rs;
+    if (rst <= 0 || idx < 0 || idx >= peek64(rst + ST_NCOL) || buffer <= 0) { return false; }
+    if (typeCode == MYSQL_TYPE_LONGLONG || typeCode == MYSQL_TYPE_DOUBLE) {
+        if (bufferLen < 8) { return false; }
+    } else if (typeCode == MYSQL_TYPE_STRING || typeCode == MYSQL_TYPE_VARSTRING) {
+        if (bufferLen < 1) { return false; }
+    } else {
+        return false;
+    }
+    poke64(peek64(rst + ST_BTYPE) + idx * 8, typeCode);
+    poke64(peek64(rst + ST_BBUF) + idx * 8, buffer);
+    poke64(peek64(rst + ST_BLEN) + idx * 8, bufferLen);
+    return true;
 }
 
 // ============================================================================
 // Statement Fetch
 // ============================================================================
 
+// Liest eine Binaerzeile in die gebundenen Ziele. Rueckgabe: 1 = Zeile
+// uebernommen, -1 = Fehler (unbekannter Spaltentyp, Typ passt nicht zum Ziel,
+// Puffer zu klein). Ungebundene Spalten werden nur uebersprungen.
+fn mysqlStmtDecode(rst: int64, row: int64, rlen: int64): int64 {
+    var ncol: int64 := peek64(rst + ST_NCOL);
+    if (rlen < 1 || peek8(row) != 0) { return -1; }
+    var pos: int64 := 1 + (ncol + 9) / 8;   // Kopfbyte + NULL-Bitmap (ncol+7+2 Bit)
+    if (pos > rlen) { return -1; }
+
+    var i: int64 := 0;
+    while (i < ncol) {
+        var bit: int64 := i + 2;
+        var isNull: int64 := ((peek8(row + 1 + bit / 8) & 0xFF) >> (bit % 8)) & 1;
+        poke64(peek64(rst + ST_NULL) + i * 8, isNull);
+        if (isNull == 0) {
+            var t: int64 := peek64(peek64(rst + ST_TYPES) + i * 8);
+            var uns: int64 := peek64(peek64(rst + ST_UNS) + i * 8);
+            var bt: int64 := peek64(peek64(rst + ST_BTYPE) + i * 8);
+            var buf: int64 := peek64(peek64(rst + ST_BBUF) + i * 8);
+            var blen: int64 := peek64(peek64(rst + ST_BLEN) + i * 8);
+
+            // kind: 1 = Ganzzahl fester Breite, 2 = Gleitkomma fester Breite,
+            //       3 = lenenc-Zeichenfolge, 4 = Datum/Zeit (Laenge im ersten Byte)
+            var kind: int64 := 0;
+            var n: int64 := 0;
+            if (t == 1) { kind := 1; n := 1; }
+            else if (t == 13) { kind := 1; n := 2; }
+            else if (t == 2) { kind := 1; n := 2; }
+            else if (t == 3 || t == 9) { kind := 1; n := 4; }
+            else if (t == 8) { kind := 1; n := 8; }
+            else if (t == 4) { kind := 2; n := 4; }
+            else if (t == 5) { kind := 2; n := 8; }
+            else if (t == 7 || t == 10 || t == 11 || t == 12) { kind := 4; }
+            else if (t == 0 || t == 15 || t == 16 || t == 245 || t == 246 || t == 247 || t == 248 ||
+                     (t >= 249 && t <= 255)) { kind := 3; }
+            else { return -1; }
+
+            if (kind == 1 || kind == 2) {
+                var raw: int64 := 0;
+                var k: int64 := 0;
+                while (k < n) {
+                    raw := raw | ((peek8(row + pos + k) & 0xFF) << (8 * k));
+                    k += 1;
+                }
+                if (pos + n > rlen) { return -1; }
+                pos := pos + n;
+                if (bt == 0) {
+                    // ungebunden: nur ueberspringen
+                } else if (kind == 1 && bt == MYSQL_TYPE_LONGLONG) {
+                    if (uns == 0 && n < 8 && ((raw >> (8 * n - 1)) & 1) == 1) { raw := raw - (1 << (8 * n)); }
+                    poke64(buf, raw);
+                } else if (kind == 2 && n == 8 && bt == MYSQL_TYPE_DOUBLE) {
+                    poke64(buf, raw);
+                } else {
+                    return -1;   // Zieltyp passt nicht zur Spalte
+                }
+            } else if (kind == 3) {
+                if (pos >= rlen) { return -1; }
+                var b0: int64 := peek8(row + pos) & 0xFF;
+                var vlen: int64 := 0;
+                var hdr: int64 := 1;
+                if (b0 < 251) { vlen := b0; }
+                else if (b0 == 0xFC) { vlen := (peek8(row + pos + 1) & 0xFF) | ((peek8(row + pos + 2) & 0xFF) << 8); hdr := 3; }
+                else if (b0 == 0xFD) { vlen := (peek8(row + pos + 1) & 0xFF) | ((peek8(row + pos + 2) & 0xFF) << 8) | ((peek8(row + pos + 3) & 0xFF) << 16); hdr := 4; }
+                else { return -1; }   // 0xFE (8-Byte-Laenge) nicht unterstuetzt: laut abweisen
+                if (pos + hdr + vlen > rlen) { return -1; }
+                if (bt != 0) {
+                    if (bt != MYSQL_TYPE_STRING && bt != MYSQL_TYPE_VARSTRING) { return -1; }
+                    if (vlen + 1 > blen) { return -1; }   // abgeschnitten wird nicht still
+                    var c: int64 := 0;
+                    while (c < vlen) { poke8(buf + c, peek8(row + pos + hdr + c)); c += 1; }
+                    poke8(buf + vlen, 0);
+                }
+                pos := pos + hdr + vlen;
+            } else {
+                // Datum/Zeit: unbekanntes Format fuer Ziele, aber Laenge ueberspringbar
+                if (pos >= rlen) { return -1; }
+                var dl: int64 := peek8(row + pos) & 0xFF;
+                if (bt != 0) { return -1; }
+                pos := pos + 1 + dl;
+                if (pos > rlen) { return -1; }
+            }
+        }
+        i += 1;
+    }
+    return 1;
+}
+
+// 1 = Zeile geholt, 0 = Ende der Ergebnismenge, -1 = Fehler oder kein Ergebnis
+// (kein Execute vorher, Execute fehlgeschlagen, Ziel passt nicht).
+// Alle Zeilen liegen nach Execute schon vor; Fetch dekodiert sie der Reihe nach.
 pub fn MySQLStmtFetch(stmt: MySQLStmt): int64 {
-    // Fetch the next row from the result set
-    // Returns number of rows fetched (0 or 1)
-    return 0;
+    var rst: int64 := stmt.rs;
+    if (rst <= 0) { return -1; }
+    var cnt: int64 := peek64(rst + ST_COUNT);
+    if (cnt < 0) { return -1; }
+    var cur: int64 := peek64(rst + ST_CUR);
+    if (cur >= cnt) { return 0; }
+    poke64(rst + ST_CUR, cur + 1);
+    var row: int64 := peek64(peek64(rst + ST_ROWS) + cur * 8);
+    var rlen: int64 := peek64(peek64(rst + ST_LENS) + cur * 8);
+    return mysqlStmtDecode(rst, row, rlen);
+}
+
+// NULL-Status der Spalte idx in der zuletzt von Fetch gelesenen Zeile.
+pub fn MySQLStmtIsNull(stmt: MySQLStmt, idx: int64): bool {
+    var rst: int64 := stmt.rs;
+    if (rst <= 0 || idx < 0 || idx >= peek64(rst + ST_NCOL)) { return true; }
+    return peek64(peek64(rst + ST_NULL) + idx * 8) != 0;
 }
 
 // ============================================================================
