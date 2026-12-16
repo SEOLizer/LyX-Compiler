@@ -44,8 +44,11 @@ vergleiche() {  # Name Ausschlussmuster
   mkdir -p "$TMP/lin_$n" "$TMP/win_$n"
   ( timeout 240 "$LYXC" --std-path="$ROOT" "$TMP/$n.lyx" -o "$TMP/$n.elf" ) >"$TMP/$n.l.log" 2>&1 || { no "$n: Linux-Bau" "$(head -c 300 "$TMP/$n.l.log")"; return; }
   ( timeout 240 "$LYXC" --std-path="$ROOT" "$TMP/$n.lyx" --target=win64 -o "$TMP/$n.exe" ) >"$TMP/$n.w.log" 2>&1 || { no "$n: win64-Bau" "$(head -c 300 "$TMP/$n.w.log")"; return; }
-  ( cd "$TMP/lin_$n" && timeout 60 "$TMP/$n.elf" > "$TMP/$n.lin" 2>&1 )
-  ( cd "$TMP/win_$n" && WINEDEBUG=-all timeout 120 wine "$TMP/$n.exe" 2>&1 | tr -d '\r' > "$TMP/$n.win" )
+  # Verglichen wird die STDOUT-Ausgabe des Programms. stderr geht beidseitig in
+  # eine eigene Datei: wine schreibt auf stderr Host-Meldungen (dbus-Assertion
+  # unter diesem Wine, #3267-Lauf), die keine Aussage des Programms sind.
+  ( cd "$TMP/lin_$n" && timeout 60 "$TMP/$n.elf" > "$TMP/$n.lin" 2> "$TMP/$n.lerr" )
+  ( cd "$TMP/win_$n" && WINEDEBUG=-all timeout 120 wine "$TMP/$n.exe" 2> "$TMP/$n.werr" | tr -d '\r' > "$TMP/$n.win" )
   grep -Ev "$ex" "$TMP/$n.lin" > "$TMP/$n.lin2"; grep -Ev "$ex" "$TMP/$n.win" > "$TMP/$n.win2"
   local zl; zl=$(wc -l < "$TMP/$n.lin2")
   if [ "$zl" -ge 10 ] && diff "$TMP/$n.lin2" "$TMP/$n.win2" >"$TMP/$n.diff"; then
@@ -162,6 +165,8 @@ vergleiche fs '^(size_via_link|islink|readlink_[a-z]*|remove_link)='
 for z in readlink_len=5 readlink_text=1 islink=1 symlink=1 size_via_link=10; do
   if grep -qx "$z" "$TMP/fs.lin"; then ok "Linux: $z"; else no "Linux: $z" "$(grep "^${z%%=*}=" "$TMP/fs.lin")"; fi
 done
+# #3267: FileSize(Verzeichnis) ist -1 auf beiden Seiten (Vergleich oben prueft gleich, hier der Wert)
+if grep -qx 'size_dir=-1' "$TMP/fs.win"; then ok "win64: FileSize(Verzeichnis) = -1"; else no "win64: FileSize(Verzeichnis)" "$(grep '^size_dir=' "$TMP/fs.win")"; fi
 # timerfd: unter Windows ENOSYS (-38), unter Linux ein fd -- bewusst anders
 vergleiche zeit '^tfd='
 
