@@ -9,9 +9,8 @@
 #   2. WERT: dasselbe Programm laeuft unter Linux und unter wine und liefert
 #      Zeile fuer Zeile dasselbe (Verzeichnisse, Dateien, Rechte, Auflistung,
 #      Zeitquelle, Schlaf).
-# Bekannte, benannte Abweichung: FileSize auf ein VERZEICHNIS -- Linux -1,
-# win64 0 (der Dateizeiger eines Verzeichnis-Handles laesst sich anfahren).
-# Diese Zeile wird aus dem Vergleich genommen, nicht als Zusage gemessen.
+# FileSize auf ein VERZEICHNIS: Linux -1, win64 -1 (#3267: vorab GetFileAttributesA,
+# Attribut 0x10). Diese Zeile gehoert in den Vergleich.
 set -uo pipefail
 ulimit -c 0
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -159,7 +158,7 @@ LYX
 # eine Zusage fuer echtes Windows gaebe es nicht (im PR benannt). Die LINUX-Seite
 # wird dafuer unten einzeln festgenagelt: ein Selbstaufruf in fs_readlink (#2606,
 # vom CI-Ziel test-lyx-integration gefunden) liess ReadLinkStr abstuerzen.
-vergleiche fs '^(size_dir|size_via_link|islink|readlink_[a-z]*|remove_link)='
+vergleiche fs '^(size_via_link|islink|readlink_[a-z]*|remove_link)='
 for z in readlink_len=5 readlink_text=1 islink=1 symlink=1 size_via_link=10; do
   if grep -qx "$z" "$TMP/fs.lin"; then ok "Linux: $z"; else no "Linux: $z" "$(grep "^${z%%=*}=" "$TMP/fs.lin")"; fi
 done

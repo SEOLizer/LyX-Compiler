@@ -370,10 +370,11 @@ con CG_LOCAL_SZ:          int64 := 24;
 con CG_LOCAL_OFF_NAMELEN: int64 := 8;
 con CG_LOCAL_OFF_RBPOFF:  int64 := 16;
 
-con CG_LABEL_SZ:          int64 := 32;
+con CG_LABEL_SZ:          int64 := 40;
 con CG_LABEL_OFF_NAMELEN: int64 := 8;
 con CG_LABEL_OFF_CODEOFF: int64 := 16;
 con CG_LABEL_OFF_LINENUM: int64 := 24;
+con CG_LABEL_OFF_SRC:     int64 := 32;   // #3242: Quelldatei der Marke (pchar, NUL-terminiert)
 
 con CG_PATCH_SZ:          int64 := 32;
 con CG_PATCH_OFF_NAMEPTR: int64 := 8;
@@ -5135,6 +5136,9 @@ pub type Codegen = class {
     poke64(base + CG_LABEL_OFF_NAMELEN,  nlen);
     poke64(base + CG_LABEL_OFF_CODEOFF, self.codeLen);
     poke64(base + CG_LABEL_OFF_LINENUM, lineNum);
+    // #3242: die Datei, in der die Marke steht -- beim Einbinden einer Unit ist
+    // das ihr Pfad (srcFilePath wird dafuer getauscht), sonst die Hauptdatei.
+    poke64(base + CG_LABEL_OFF_SRC, self.srcFilePath as int64);
     poke8(self.labelIsFn + self.labelCount, 0);   // #2146: Vorgabe "kein Funktionsanfang"
     // #2146 Stufe C: Herkunft. 1, solange eine importierte Unit erzeugt wird.
     var fremd: int64 := 0;
@@ -24872,10 +24876,32 @@ pub type Codegen = class {
       // (#2519). Hier derselbe Auftrag ueber open/lseek/close -- die drei
       // ersetzt wxb_replaceSyscallNr durch Win32 (CreateFileA, SetFilePointerEx,
       // CloseHandle). Ein Verzeichnis oeffnet unter Windows (BACKUP_SEMANTICS),
-      // das Ende laesst sich aber nicht anfahren: lseek meldet dort einen
-      // Fehler, und es entsteht -1 wie auf dem SysV-Weg (#2966). Gemessen unter
-      // wine in tests/win64_fs_2606_test.sh, beide Seiten (Datei, Verzeichnis).
-      // rdi = Pfad
+      // und SetFilePointerEx meldet dort Erfolg mit 0 -- nicht -1 (#3267). Gemessen
+      // unter wine in tests/win64_fs_time_2606_test.sh (size_dir, beide Seiten).
+      // #3267: Das lseek-Ende laesst sich bei einem Verzeichnis-Handle anfahren
+      // und meldet 0 statt -1. Darum vorab GetFileAttributesA und ein Verzeichnis
+      // (Attribut 0x10, FILE_ATTRIBUTE_DIRECTORY) abweisen -- dieselbe Rechnung
+      // wie fs_win_stat in std/fs.lyx. Die Import-Stelle ist ein gewoehnlicher
+      // FFI-Extern (kernel32.dll), wie ihn ein Aufruf aus der Quelle bekommt.
+      // rdi = Pfad; er geht ueber den Stapel, rcx/rdx/r8/r9 sind hier frei.
+      var gaIdx: int64 := self.cg_addExtern("GetFileAttributesA"c, 18, "kernel32.dll"c as int64, 12);
+      self.cg_e8(0x57);                                                        // push rdi (Pfad)
+      self.cg_e8(0x53);                                                        // push rbx
+      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xE3);                    // mov rbx, rsp
+      self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xE4); self.cg_e8(0xF0);  // and rsp, -16
+      self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xEC); self.cg_e8(0x20);  // sub rsp, 32 (Schattenspeicher)
+      self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x4B); self.cg_e8(0x08);  // mov rcx, [rbx+8] (Pfad)
+      self.cg_e8(0xFF); self.cg_e8(0x15);                                      // call [GetFileAttributesA]
+      var gaPpx: int64 := self.codeLen;
+      self.cg_e32(0);
+      self.cg_addPatch(gaPpx, gaIdx, 0, CG_PATCH_EXTERN);
+      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xDC);                    // mov rsp, rbx
+      self.cg_e8(0x5B);                                                        // pop rbx
+      self.cg_e8(0x5F);                                                        // pop rdi (Pfad)
+      self.cg_e8(0x83); self.cg_e8(0xF8); self.cg_e8(0xFF);                    // cmp eax, -1 (INVALID_FILE_ATTRIBUTES)
+      self.cg_e8(0x74); var fwErrA: int64 := self.codeLen; self.cg_e8(0);      // je .err
+      self.cg_e8(0xA8); self.cg_e8(0x10);                                      // test al, 0x10 (Verzeichnis)
+      self.cg_e8(0x75); var fwErrB: int64 := self.codeLen; self.cg_e8(0);      // jne .err
       self.cg_e8(0x31); self.cg_e8(0xF6);                                      // xor esi, esi
       self.cg_e8(0x31); self.cg_e8(0xD2);                                      // xor edx, edx
       self.cg_e8(0xB8); self.cg_e8(0x02); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);  // mov eax, 2 (open)
@@ -24897,6 +24923,8 @@ pub type Codegen = class {
       self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);                    // test rax, rax
       self.cg_e8(0x79); var fwDone: int64 := self.codeLen; self.cg_e8(0);      // jns .done
       cg_patchRel8(self.code, fwErr1, self.codeLen);
+      cg_patchRel8(self.code, fwErrA, self.codeLen);
+      cg_patchRel8(self.code, fwErrB, self.codeLen);
       self.cg_movRaxImm(-1);                                                   // .err: rax = -1
       cg_patchRel8(self.code, fwDone, self.codeLen);
 
@@ -40732,8 +40760,30 @@ pub type Codegen = class {
         if (o > anf && o < ende) { ende := o; }
         lj := lj + 1;
       }
-      dg.dw_addFunc(peek64(lb) as pchar, peek64(lb + CG_LABEL_OFF_NAMELEN), anf, ende,
-                    peek64(lb + CG_LABEL_OFF_LINENUM));
+      // #3242: Die Deklarations-Marke einer importierten Funktion (Zeile 0, an der
+      // Stelle der Einbindung) ist keine zweite Funktion. Gibt es eine Definition
+      // gleichen Namens mit Zeile, faellt die Deklaration weg -- sonst bekaeme
+      // Verdopple eine zweite Fundstelle in main.
+      var lnl: int64 := peek64(lb + CG_LABEL_OFF_NAMELEN);
+      var lnm: pchar := peek64(lb) as pchar;
+      var verdraengt: int64 := 0;
+      if (peek64(lb + CG_LABEL_OFF_LINENUM) <= 0) {
+        var lk: int64 := 0;
+        while (lk < self.labelCount) {
+          var kb: int64 := self.labels + lk * CG_LABEL_SZ;
+          if (peek64(kb + CG_LABEL_OFF_LINENUM) > 0 &&
+              self.cg_seq(peek64(kb) as pchar, peek64(kb + CG_LABEL_OFF_NAMELEN), lnm, lnl)) {
+            verdraengt := 1;
+          }
+          lk := lk + 1;
+        }
+      }
+      if (verdraengt == 0) {
+        var quelle: pchar := peek64(lb + CG_LABEL_OFF_SRC) as pchar;
+        var quelleLen: int64 := 0;
+        if (quelle != 0 as pchar) { quelleLen := StrLen(quelle); }
+        dg.dw_addFunc(lnm, lnl, anf, ende, peek64(lb + CG_LABEL_OFF_LINENUM), quelle, quelleLen);
+      }
       li := li + 1;
     }
   }
