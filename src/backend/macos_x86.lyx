@@ -67,6 +67,14 @@ pub con MACOS_SYS_DUP2:      int64 := 0x200005A;
 pub con MACOS_SYS_FSYNC:     int64 := 0x200005F;
 pub con MACOS_SYS_GETTIMEOFDAY: int64 := 0x2000074;
 pub con MACOS_SYS_FTRUNCATE: int64 := 0x20000C9;
+// #3335 (zweite Runde): die Aufrufe, die eine Umrechnung brauchen (Stubs am Dateiende)
+pub con MACOS_SYS_SELECT:    int64 := 0x200005D;
+pub con MACOS_SYS_GETRLIMIT: int64 := 0x20000C2;
+pub con MACOS_SYS_STAT64:    int64 := 0x2000152;
+pub con MACOS_SYS_FSTAT64:   int64 := 0x2000153;
+pub con MACOS_SYS_LSTAT64:   int64 := 0x2000154;
+pub con MACOS_SYS_GETDIRENTRIES64: int64 := 0x2000158;
+pub con MACOS_SYS_GETENTROPY: int64 := 0x20001F4;
 // macOS mmap flags: MAP_PRIVATE|MAP_ANON
 pub con MACOS_MAP_PRIVATE_ANON: int64 := 0x1002;
 
@@ -123,6 +131,19 @@ pub type MacosX86Backend = class {
   vmtMethCnt:   int64;  // cg.vmtMethodPatchCount
   cgDataPtr:    int64;  // cg.data
   cgDataLen_:   int64;  // cg.dataLen
+
+  // #3335: Syscall-Aufrufstellen (code-Versatz, Laenge, Linux-Nummer) und die am
+  // Dateiende angehaengten Umsetzer (Stubs): je Linux-Nummer EIN Stub, der die
+  // BSD-Nummer setzt, den Fehler als -errno meldet (BSD: Carry + positiver
+  // errno) und, wo Linux und BSD verschiedene Strukturen/Flags haben, umrechnet.
+  siteBuf:   int64;
+  siteCnt:   int64;
+  siteCap:   int64;
+  wbuf:      int64;
+  wlen:      int64;
+  wNum:      int64;  // 64 Eintraege: Linux-Nummer
+  wOff:      int64;  // 64 Eintraege: Versatz im Stub-Puffer
+  wCnt:      int64;
 
   // ------------------------------------------------------------------
   // Code buffer helpers
@@ -327,12 +348,17 @@ pub type MacosX86Backend = class {
     // stand hier die 32-Bit-/BSD-Zaehlung (2 -> close, 3 -> read, 5 -> open):
     // jedes open wurde ein close, jedes close ein read; read, lseek, unlink,
     // mkdir und rename blieben als Linux-Nummer im Mach-O stehen.
-    // Die Rueckgabe 0 heisst "keine Entsprechung" -- der Aufrufer weist das
-    // jetzt laut ab (mxb_patchCode), statt die Linux-Nummer stehen zu lassen.
+    // Die Rueckgabe 0 heisst "keine Entsprechung" -- der Stub dieser Nummer
+    // bricht dann zur Laufzeit LAUT ab (mxw_abbruch), statt die Linux-Nummer
+    // als fremden BSD-Syscall auszufuehren. Wo Linux und BSD verschiedene
+    // Strukturen oder Werte haben, rechnet ein eigener Stub um (mxw_get).
     if linuxNum == 0   { return MACOS_SYS_READ;       }  // read
     if linuxNum == 1   { return MACOS_SYS_WRITE;      }  // write
     if linuxNum == 2   { return MACOS_SYS_OPEN;       }  // open
     if linuxNum == 3   { return MACOS_SYS_CLOSE;      }  // close
+    if linuxNum == 4   { return MACOS_SYS_STAT64;     }  // stat (Stub rechnet die Struktur um)
+    if linuxNum == 5   { return MACOS_SYS_FSTAT64;    }  // fstat
+    if linuxNum == 6   { return MACOS_SYS_LSTAT64;    }  // lstat
     if linuxNum == 8   { return MACOS_SYS_LSEEK;      }  // lseek
     if linuxNum == 9   { return MACOS_SYS_MMAP;       }  // mmap
     if linuxNum == 10  { return MACOS_SYS_MPROTECT;   }  // mprotect
@@ -341,6 +367,7 @@ pub type MacosX86Backend = class {
     if linuxNum == 28  { return MACOS_SYS_MADVISE;    }  // madvise
     if linuxNum == 32  { return MACOS_SYS_DUP;        }  // dup
     if linuxNum == 33  { return MACOS_SYS_DUP2;       }  // dup2
+    if linuxNum == 35  { return MACOS_SYS_SELECT;     }  // nanosleep -> select(0,0,0,0,timeval)
     if linuxNum == 39  { return MACOS_SYS_GETPID;     }  // getpid
     if linuxNum == 41  { return MACOS_SYS_SOCKET;     }  // socket
     if linuxNum == 42  { return MACOS_SYS_CONNECT;    }  // connect
@@ -378,18 +405,376 @@ pub type MacosX86Backend = class {
     if linuxNum == 102 { return MACOS_SYS_GETUID;     }  // getuid
     if linuxNum == 104 { return MACOS_SYS_GETGID;     }  // getgid
     if linuxNum == 110 { return MACOS_SYS_GETPPID;    }  // getppid
+    if linuxNum == 217 { return MACOS_SYS_GETDIRENTRIES64; }  // getdents64 (Stub wandelt die Eintraege)
+    if linuxNum == 228 { return MACOS_SYS_GETTIMEOFDAY; }  // clock_gettime (nur REALTIME, Stub)
     if linuxNum == 231 { return MACOS_SYS_EXIT;       }  // exit_group
+    if linuxNum == 262 { return MACOS_SYS_STAT64;     }  // newfstatat (AT_FDCWD -> stat/lstat, Stub)
+    if linuxNum == 302 { return MACOS_SYS_GETRLIMIT;  }  // prlimit64 (nur Lesen, Stub)
+    if linuxNum == 318 { return MACOS_SYS_GETENTROPY; }  // getrandom (Stub, 256-Byte-Stuecke)
     return 0;
   }
 
-  // #3335: Linux-Syscall ohne macOS-Entsprechung -- laut abweisen. Die
-  // Linux-Nummer stehen zu lassen traefe auf dem Geraet einen FREMDEN
-  // BSD-Syscall (Linux 4 = stat ist BSD 4 = write).
-  fn mxb_unbekannteNummer(linuxNum: int64) {
-    EPrintStr("error: macOS-Backend kennt Linux-Syscall "c);
-    EPrintInt(linuxNum);
-    EPrintStrLn(" nicht (keine BSD-Entsprechung in mxb_linuxToMacos, src/backend/macos_x86.lyx)."c);
-    exit(1);
+
+  // ------------------------------------------------------------------
+  // #3335: Syscall-Stubs am Dateiende
+  //
+  // Der x86-Codegen emittiert Linux-Syscalls (`mov eax, N; syscall`). Die BSD-
+  // Nummer allein genuegt nicht: (1) macOS meldet einen Fehler mit gesetztem
+  // Carry und POSITIVEM errno, Linux mit -errno -- ein gescheitertes open sah
+  // wie ein Deskriptor aus; (2) stat/getdents/open-Flags/Zeitwerte haben dort
+  // andere Strukturen bzw. Werte. Jede Aufrufstelle (7 bzw. 12 Byte) wird darum
+  // zu `call stub` + NOPs; der Stub fuer die Linux-Nummer steht NACH den Daten
+  // (RIP-relative Datenzugriffe setzen "Daten direkt hinter dem Code" voraus).
+  // Nur exit/exit_group bleiben als Nummer an Ort und Stelle (kehren nie zurueck).
+  //
+  // Die Stubs sind auf einem Linux-Rechner nicht ausfuehrbar; geprueft sind sie
+  // am Bytemuster (tests/macos_socket_syscalls_test.sh) und im Disassembler.
+  // ------------------------------------------------------------------
+  fn mxb_site(off: int64, len: int64, linuxNum: int64) {
+    if self.siteCnt >= self.siteCap {
+      var nc: int64 := self.siteCap * 2;
+      var nb: int64 := alloc(nc * 24);
+      memcpy(nb, self.siteBuf, self.siteCnt * 24);
+      self.siteBuf := nb; self.siteCap := nc;
+    }
+    var r: int64 := self.siteBuf + self.siteCnt * 24;
+    poke64(r, off); poke64(r + 8, len); poke64(r + 16, linuxNum);
+    self.siteCnt := self.siteCnt + 1;
+  }
+
+  fn mxw_b(v: int64) {
+    if self.wlen >= 16384 {
+      EPrintStrLn("error: macOS-Backend: Syscall-Stub-Puffer voll (#3335)."c);
+      exit(1);
+    }
+    poke8(self.wbuf + self.wlen, v & 0xFF);
+    self.wlen := self.wlen + 1;
+  }
+  fn mxw_d(v: int64) {
+    self.mxw_b(v); self.mxw_b(v >> 8); self.mxw_b(v >> 16); self.mxw_b(v >> 24);
+  }
+  // Hex-Paare ("48 89 E6") als Bytes; alles andere wird uebersprungen.
+  fn mxw_hex(s: pchar) {
+    var p: int64 := s as int64;
+    var hi: int64 := 0 - 1;
+    while peek8(p) != 0 {
+      var c: int64 := peek8(p);
+      var v: int64 := 0 - 1;
+      if c >= 48 && c <= 57  { v := c - 48; }
+      if c >= 65 && c <= 70  { v := c - 55; }
+      if c >= 97 && c <= 102 { v := c - 87; }
+      if v >= 0 {
+        if hi < 0 { hi := v; } else { self.mxw_b(hi * 16 + v); hi := 0 - 1; }
+      }
+      p := p + 1;
+    }
+  }
+  // Vorwaertssprung: kurz (rel8) bzw. nah (0F xx rel32); mxw_hier* setzt das Ziel.
+  fn mxw_jf(op: int64): int64 { self.mxw_b(op); self.mxw_b(0); return self.wlen - 1; }
+  fn mxw_hier(j: int64) {
+    var d: int64 := self.wlen - (j + 1);
+    if d > 127 { EPrintStrLn("error: macOS-Backend: Stub-Sprung zu weit (#3335)."c); exit(1); }
+    poke8(self.wbuf + j, d);
+  }
+  fn mxw_jf32(op: int64): int64 {
+    self.mxw_b(0x0F); self.mxw_b(op); self.mxw_d(0); return self.wlen - 4;
+  }
+  fn mxw_hier32(j: int64) {
+    var d: int64 := self.wlen - (j + 4);
+    poke8(self.wbuf + j, d & 0xFF); poke8(self.wbuf + j + 1, (d >> 8) & 0xFF);
+    poke8(self.wbuf + j + 2, (d >> 16) & 0xFF); poke8(self.wbuf + j + 3, (d >> 24) & 0xFF);
+  }
+  fn mxw_jb(op: int64, ziel: int64) {
+    var d: int64 := ziel - (self.wlen + 2);
+    if d < 0 - 128 { EPrintStrLn("error: macOS-Backend: Stub-Sprung zu weit (#3335)."c); exit(1); }
+    self.mxw_b(op); self.mxw_b(d & 0xFF);
+  }
+  // mov eax, bsd; syscall
+  fn mxw_sys(bsd: int64) { self.mxw_b(0xB8); self.mxw_d(bsd); self.mxw_b(0x0F); self.mxw_b(0x05); }
+  fn mxw_errno(v: int64) { self.mxw_hex("48 C7 C0"); self.mxw_d(0 - v); self.mxw_b(0xC3); }   // mov rax, -v; ret
+
+  // stat-Struktur: BSD stat64 (144 Byte) -> Linux x86-64 `struct stat` (144 Byte).
+  // Quelle: [rsp+s], Ziel: [rdi+d] (rdi = Zielpuffer des Aufrufers).
+  fn mxw_ldq(s: int64) { self.mxw_hex("48 8B 44 24"); self.mxw_b(s); }
+  fn mxw_ldd(s: int64) { self.mxw_hex("8B 44 24"); self.mxw_b(s); }
+  fn mxw_ldw(s: int64) { self.mxw_hex("0F B7 44 24"); self.mxw_b(s); }
+  fn mxw_stq(d: int64) { self.mxw_hex("48 89 47"); self.mxw_b(d); }
+  fn mxw_std(d: int64) { self.mxw_hex("89 47"); self.mxw_b(d); }
+  fn mxw_zq(d: int64) {
+    if d > 127 { self.mxw_hex("48 C7 87"); self.mxw_d(d); self.mxw_d(0); return; }   // disp32 (disp8 waere negativ)
+    self.mxw_hex("48 C7 47"); self.mxw_b(d); self.mxw_d(0);
+  }
+  fn mxw_zd(d: int64)  { self.mxw_hex("C7 47"); self.mxw_b(d); self.mxw_d(0); }
+
+  fn mxw_stat(bsd: int64) {
+    self.mxw_b(0x56);                          // push rsi (Zielpuffer des Aufrufers)
+    self.mxw_hex("48 81 EC 90 00 00 00");      // sub rsp, 144
+    self.mxw_hex("48 89 E6");                  // mov rsi, rsp   (BSD-Puffer)
+    self.mxw_sys(bsd);
+    var jc: int64 := self.mxw_jf32(0x82);      // jc fehler
+    self.mxw_hex("48 8B BC 24 90 00 00 00");   // mov rdi, [rsp+144]
+    self.mxw_ldd(0);   self.mxw_stq(0);        // st_dev
+    self.mxw_ldq(8);   self.mxw_stq(8);        // st_ino
+    self.mxw_ldw(6);   self.mxw_stq(16);       // st_nlink (u16 -> u64)
+    self.mxw_ldw(4);   self.mxw_std(24);       // st_mode  (u16 -> u32)
+    self.mxw_ldd(16);  self.mxw_std(28);       // st_uid
+    self.mxw_ldd(20);  self.mxw_std(32);       // st_gid
+    self.mxw_zd(36);                           // Fuellfeld
+    self.mxw_ldd(24);  self.mxw_stq(40);       // st_rdev
+    self.mxw_ldq(96);  self.mxw_stq(48);       // st_size
+    self.mxw_ldd(112); self.mxw_stq(56);       // st_blksize
+    self.mxw_ldq(104); self.mxw_stq(64);       // st_blocks
+    self.mxw_ldq(32);  self.mxw_stq(72);       // st_atim
+    self.mxw_ldq(40);  self.mxw_stq(80);
+    self.mxw_ldq(48);  self.mxw_stq(88);       // st_mtim
+    self.mxw_ldq(56);  self.mxw_stq(96);
+    self.mxw_ldq(64);  self.mxw_stq(104);      // st_ctim
+    self.mxw_ldq(72);  self.mxw_stq(112);
+    self.mxw_zq(120); self.mxw_zq(128); self.mxw_zq(136);
+    self.mxw_hex("31 C0 48 81 C4 98 00 00 00 C3");   // xor eax,eax; add rsp,152; ret
+    self.mxw_hier32(jc);
+    self.mxw_hex("48 F7 D8 48 81 C4 98 00 00 00 C3"); // neg rax; add rsp,152; ret
+  }
+
+  // open: Linux-O_*-Flags -> BSD. Bits ohne BSD-Entsprechung (O_DIRECT, O_NOATIME,
+  // O_PATH, O_TMPFILE ...) ergeben -EINVAL statt still weggelassen zu werden.
+  fn mxw_flag(lin: int64, bsd: int64) {
+    self.mxw_hex("F7 C6"); self.mxw_d(lin);    // test esi, lin
+    var j: int64 := self.mxw_jf(0x74);         // jz weiter
+    self.mxw_b(0x0D); self.mxw_d(bsd);         // or eax, bsd
+    self.mxw_hier(j);
+  }
+  fn mxw_open() {
+    var bekannt: int64 := 3 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x1000 | 0x2000 | 0x8000 | 0x10000 | 0x20000 | 0x80000 | 0x100000;
+    self.mxw_hex("F7 C6"); self.mxw_d((~bekannt) & 0xFFFFFFFF);
+    var jn: int64 := self.mxw_jf32(0x85);      // jnz einval
+    self.mxw_hex("89 F0 83 E0 03");            // mov eax,esi; and eax,3  (O_ACCMODE gleich)
+    self.mxw_flag(0x40,     0x200);            // O_CREAT
+    self.mxw_flag(0x80,     0x800);            // O_EXCL
+    self.mxw_flag(0x100,    0x20000);          // O_NOCTTY
+    self.mxw_flag(0x200,    0x400);            // O_TRUNC
+    self.mxw_flag(0x400,    0x8);              // O_APPEND
+    self.mxw_flag(0x800,    0x4);              // O_NONBLOCK
+    self.mxw_flag(0x1000,   0x400000);         // O_DSYNC
+    self.mxw_flag(0x2000,   0x40);             // O_ASYNC
+    self.mxw_flag(0x10000,  0x100000);         // O_DIRECTORY
+    self.mxw_flag(0x20000,  0x100);            // O_NOFOLLOW
+    self.mxw_flag(0x80000,  0x1000000);        // O_CLOEXEC
+    self.mxw_flag(0x100000, 0x80);             // O_SYNC (zweites Bit; Linux-O_SYNC = 0x101000)
+    self.mxw_hex("89 C6");                     // mov esi, eax
+    self.mxw_sys(MACOS_SYS_OPEN);
+    self.mxw_hex("73 03 48 F7 D8 C3");         // jnc +3; neg rax; ret
+    self.mxw_hier32(jn);
+    self.mxw_errno(22);                        // -EINVAL
+  }
+
+  fn mxw_fork() {
+    self.mxw_sys(MACOS_SYS_FORK);
+    self.mxw_hex("72 07 85 D2 74 02 31 C0 C3 48 F7 D8 C3");   // jc fehler; Kind: rdx=1 -> rax=0
+  }
+
+  // nanosleep(req, rem) -> select(0, 0, 0, 0, &timeval): macOS kennt keinen
+  // nanosleep-Syscall. Nanosekunden -> Mikrosekunden (abgerundet).
+  fn mxw_nanosleep() {
+    self.mxw_hex("48 83 EC 10 48 8B 07 48 89 04 24 48 8B 47 08 31 D2 B9 E8 03 00 00 48 F7 F1 48 89 44 24 08");
+    self.mxw_hex("31 FF 31 F6 31 D2 45 31 D2 49 89 E0");   // rdi=rsi=rdx=r10=0, r8=&timeval
+    self.mxw_sys(MACOS_SYS_SELECT);
+    self.mxw_hex("72 07 31 C0 48 83 C4 10 C3 48 F7 D8 48 83 C4 10 C3");
+  }
+
+  // clock_gettime: nur CLOCK_REALTIME (0) und REALTIME_COARSE (5) -- ueber
+  // gettimeofday. Die uebrigen Uhren (MONOTONIC ...) haben auf macOS keinen
+  // Syscall (mach_absolute_time ist eine Mach-Falle mit Zeitbasis) und ergeben
+  // -EINVAL, statt eine falsche Uhr zu liefern.
+  fn mxw_clock() {
+    self.mxw_hex("85 FF 74 05 83 FF 05");
+    var je: int64 := self.mxw_jf(0x75);        // jne einval
+    self.mxw_hex("56 48 83 EC 10 48 89 E7 31 F6");
+    self.mxw_sys(MACOS_SYS_GETTIMEOFDAY);
+    var jc: int64 := self.mxw_jf(0x72);
+    self.mxw_hex("48 8B 04 24 48 8B 74 24 10 48 89 06 8B 44 24 08 48 69 C0 E8 03 00 00 48 89 46 08 31 C0 48 83 C4 18 C3");
+    self.mxw_hier(jc);
+    self.mxw_hex("48 F7 D8 48 83 C4 18 C3");
+    self.mxw_hier(je);
+    self.mxw_errno(22);
+  }
+
+  // getdents64 -> getdirentries64; Eintraege von BSD- auf Linux-Layout:
+  //   BSD:   ino@0 seekoff@8 reclen@16 namlen@18(u16) type@20 name@21
+  //   Linux: ino@0 off@8     reclen@16 type@18        name@19
+  fn mxw_getdents() {
+    self.mxw_hex("53 6A 00 49 89 E2");         // push rbx; push 0 (basep); mov r10, rsp
+    self.mxw_sys(MACOS_SYS_GETDIRENTRIES64);
+    var jc: int64 := self.mxw_jf(0x72);
+    self.mxw_hex("48 89 C3 48 85 C0");         // mov rbx, rax; test rax, rax
+    var jz: int64 := self.mxw_jf(0x74);
+    self.mxw_hex("49 89 F0 4C 8D 0C 06");      // mov r8, rsi; lea r9, [rsi+rax]
+    var schleife: int64 := self.wlen;
+    self.mxw_hex("4D 39 C8");                  // cmp r8, r9
+    var jae: int64 := self.mxw_jf(0x73);
+    self.mxw_hex("41 0F B7 48 12");            // movzx ecx, word [r8+18]   (namlen)
+    self.mxw_hex("41 8A 40 14 41 88 40 12");   // mov al,[r8+20]; mov [r8+18],al  (d_type)
+    self.mxw_hex("FF C1 49 8D 70 15 49 8D 78 13 FC F3 A4");   // inc ecx; lea rsi/rdi; cld; rep movsb
+    self.mxw_hex("41 0F B7 48 10");            // movzx ecx, word [r8+16]   (reclen)
+    self.mxw_hex("85 C9");
+    var jr: int64 := self.mxw_jf(0x74);        // reclen 0 -> Abbruch statt Endlosschleife
+    self.mxw_hex("49 01 C8");                  // add r8, rcx
+    self.mxw_jb(0xEB, schleife);
+    self.mxw_hier(jz); self.mxw_hier(jae); self.mxw_hier(jr);
+    self.mxw_hex("48 89 D8 48 83 C4 08 5B C3");        // mov rax,rbx; add rsp,8; pop rbx; ret
+    self.mxw_hier(jc);
+    self.mxw_hex("48 F7 D8 48 83 C4 08 5B C3");
+  }
+
+  // prlimit64(pid, res, new, old) -> getrlimit(res, old). Nur Lesen; die
+  // Betriebsmittelnummern 6..9 sind auf BSD anders belegt, RLIM_INFINITY ist
+  // dort 0x7FFF... statt ~0.
+  fn mxw_prlimit() {
+    self.mxw_hex("48 85 D2");
+    var jset: int64 := self.mxw_jf(0x75);      // new != NULL -> ENOSYS
+    self.mxw_hex("4D 85 D2");
+    var jold: int64 := self.mxw_jf(0x74);      // old == NULL -> nichts zu lesen
+    self.mxw_hex("89 F7 83 FF 05");
+    var jdone: int64 := self.mxw_jf(0x76);     // 0..5 gleich
+    self.mxw_hex("83 FF 06 75 07 BF 07 00 00 00 EB 22");   // 6 NPROC -> 7
+    self.mxw_hex("83 FF 07 75 07 BF 08 00 00 00 EB 16");   // 7 NOFILE -> 8
+    self.mxw_hex("83 FF 08 75 07 BF 06 00 00 00 EB 0A");   // 8 MEMLOCK -> 6
+    self.mxw_hex("83 FF 09");
+    var jbad: int64 := self.mxw_jf(0x75);      // 9 AS -> 5, sonst -EINVAL
+    self.mxw_hex("BF 05 00 00 00");
+    self.mxw_hier(jdone);
+    self.mxw_hex("4C 89 D6 56");               // mov rsi, r10; push rsi
+    self.mxw_sys(MACOS_SYS_GETRLIMIT);
+    self.mxw_hex("5E");                        // pop rsi
+    var jc: int64 := self.mxw_jf(0x72);
+    self.mxw_hex("48 B8 FF FF FF FF FF FF FF 7F");          // mov rax, RLIM_INFINITY (BSD)
+    self.mxw_hex("48 39 06 75 07 48 C7 06 FF FF FF FF");     // cur
+    self.mxw_hex("48 39 46 08 75 08 48 C7 46 08 FF FF FF FF"); // max
+    self.mxw_hier(jold);
+    self.mxw_hex("31 C0 C3");
+    self.mxw_hier(jc);
+    self.mxw_hex("48 F7 D8 C3");
+    self.mxw_hier(jset);
+    self.mxw_errno(38);                        // -ENOSYS
+    self.mxw_hier(jbad);
+    self.mxw_errno(22);
+  }
+
+  // getrandom(buf, len, flags) -> getentropy(buf, <= 256) in Stuecken.
+  fn mxw_getrandom() {
+    self.mxw_hex("53 41 54 41 55 48 89 FB 49 89 F4 49 89 F5");   // push rbx,r12,r13; rbx=buf; r12=r13=len
+    var schleife: int64 := self.wlen;
+    self.mxw_hex("4D 85 E4");
+    var jz: int64 := self.mxw_jf(0x74);        // fertig
+    self.mxw_hex("4C 89 E6 48 81 FE 00 01 00 00 76 05 BE 00 01 00 00");   // rsi = min(r12, 256)
+    self.mxw_hex("48 89 DF");                  // mov rdi, rbx
+    self.mxw_sys(MACOS_SYS_GETENTROPY);
+    var jc: int64 := self.mxw_jf(0x72);
+    self.mxw_hex("48 01 F3 49 29 F4");         // rbx += rsi; r12 -= rsi
+    self.mxw_jb(0xEB, schleife);
+    self.mxw_hier(jz);
+    self.mxw_hex("4C 89 E8 41 5D 41 5C 5B C3");   // rax = len; pop; ret
+    self.mxw_hier(jc);
+    self.mxw_hex("48 F7 D8 41 5D 41 5C 5B C3");
+  }
+
+  fn mxw_dez(n: int64) {
+    if n >= 10 { self.mxw_dez(n / 10); }
+    self.mxw_b(48 + (n - (n / 10) * 10));
+  }
+  fn mxw_text(t: pchar) {
+    var p: int64 := t as int64;
+    while peek8(p) != 0 { self.mxw_b(peek8(p)); p := p + 1; }
+  }
+  // Linux-Syscall OHNE BSD-Entsprechung: der Stub meldet die Nummer auf stderr
+  // und beendet das Programm mit 1 -- laut, und nur dort, wo ein Programm den
+  // Aufruf wirklich erreicht (die stdlib bringt viel toten Code mit, der den
+  // Bau sonst unmoeglich machte, z. B. src/lyxc.lyx fuer macosx64).
+  fn mxw_abbruch(n: int64) {
+    self.mxw_hex("48 8D 35"); self.mxw_d(29);   // lea rsi, [rip+29] -> Text hinter dem Code (36 Byte)
+    self.mxw_hex("BF 02 00 00 00");             // mov edi, 2
+    self.mxw_b(0xBA); var lp: int64 := self.wlen; self.mxw_d(0);   // mov edx, laenge
+    self.mxw_sys(MACOS_SYS_WRITE);
+    self.mxw_hex("BF 01 00 00 00");             // mov edi, 1
+    self.mxw_sys(MACOS_SYS_EXIT);
+    var t0: int64 := self.wlen;
+    self.mxw_text("lyxc-macOS: Linux-Syscall "c); self.mxw_dez(n);
+    self.mxw_text(" hat keine BSD-Entsprechung (#3335)"c); self.mxw_b(10);
+    var l: int64 := self.wlen - t0;
+    poke8(self.wbuf + lp, l & 0xFF); poke8(self.wbuf + lp + 1, (l >> 8) & 0xFF);
+    EPrintStr("warning: macOS: Linux-Syscall "c); EPrintInt(n);
+    EPrintStrLn(" hat keine BSD-Entsprechung -- der Aufruf bricht zur Laufzeit ab (#3335)."c);
+  }
+
+  // Stub fuer eine Linux-Nummer; liefert den Versatz im Stub-Puffer.
+  fn mxw_get(n: int64): int64 {
+    var i: int64 := 0;
+    while i < self.wCnt {
+      if peek64(self.wNum + i * 8) == n { return peek64(self.wOff + i * 8); }
+      i := i + 1;
+    }
+    var stOff: int64 := 0;
+    var lstOff: int64 := 0;
+    if n == 262 { stOff := self.mxw_get(4); lstOff := self.mxw_get(6); }
+    var start: int64 := self.wlen;
+    if n == 2 { self.mxw_open(); }
+    else if n == 4 { self.mxw_stat(MACOS_SYS_STAT64); }
+    else if n == 5 { self.mxw_stat(MACOS_SYS_FSTAT64); }
+    else if n == 6 { self.mxw_stat(MACOS_SYS_LSTAT64); }
+    else if n == 35 { self.mxw_nanosleep(); }
+    else if n == 57 { self.mxw_fork(); }
+    else if n == 217 { self.mxw_getdents(); }
+    else if n == 228 { self.mxw_clock(); }
+    else if n == 302 { self.mxw_prlimit(); }
+    else if n == 318 { self.mxw_getrandom(); }
+    else if n == 262 {
+      // newfstatat(dirfd, pfad, buf, flags): nur dirfd = AT_FDCWD (-100); flags & AT_SYMLINK_NOFOLLOW -> lstat.
+      self.mxw_hex("83 FF 9C");
+      var jn: int64 := self.mxw_jf(0x75);
+      self.mxw_hex("48 89 F7 48 89 D6 41 F7 C2 00 01 00 00");   // rdi = pfad; rsi = buf; test r10d, 0x100
+      var jl: int64 := self.mxw_jf(0x75);
+      self.mxw_b(0xE9); self.mxw_d(stOff - (self.wlen + 4));
+      self.mxw_hier(jl);
+      self.mxw_b(0xE9); self.mxw_d(lstOff - (self.wlen + 4));
+      self.mxw_hier(jn);
+      self.mxw_errno(38);                       // echtes dirfd: -ENOSYS
+    } else {
+      var bsd: int64 := self.mxb_linuxToMacos(n);
+      if bsd == 0 {
+        self.mxw_abbruch(n);
+      } else {
+        self.mxw_sys(bsd);
+        self.mxw_hex("73 03 48 F7 D8 C3");        // jnc +3; neg rax; ret
+      }
+    }
+    if self.wCnt >= 64 { EPrintStrLn("error: macOS-Backend: zu viele Syscall-Stubs (#3335)."c); exit(1); }
+    poke64(self.wNum + self.wCnt * 8, n);
+    poke64(self.wOff + self.wCnt * 8, start);
+    self.wCnt := self.wCnt + 1;
+    return start;
+  }
+
+  // Alle Aufrufstellen durch `call stub` ersetzen. `base` = Versatz (im Text)
+  // des Stub-Puffers = Code + Daten.
+  fn mxb_stubsAnlegen(base: int64) {
+    self.wbuf := alloc(16384); self.wlen := 0;
+    self.wNum := alloc(512); self.wOff := alloc(512); self.wCnt := 0;
+    var k: int64 := 0;
+    while k < self.siteCnt {
+      var r: int64 := self.siteBuf + k * 24;
+      var off: int64 := peek64(r);
+      var len: int64 := peek64(r + 8);
+      var so: int64 := self.mxw_get(peek64(r + 16));
+      var rel: int64 := (base + so) - (off + 5);
+      poke8(self.code + off, 0xE8);
+      poke8(self.code + off + 1, rel & 0xFF);
+      poke8(self.code + off + 2, (rel >> 8) & 0xFF);
+      poke8(self.code + off + 3, (rel >> 16) & 0xFF);
+      poke8(self.code + off + 4, (rel >> 24) & 0xFF);
+      var p: int64 := 5;
+      while p < len { poke8(self.code + off + p, 0x90); p := p + 1; }
+      k := k + 1;
+    }
   }
 
   // WP-D1: Patch Linux syscall numbers in the code buffer (offsets startOff..codeLen).
@@ -408,12 +793,15 @@ pub type MacosX86Backend = class {
         linuxNum := peek8(self.code + i + 2) | (peek8(self.code + i + 3) << 8) |
                     (peek8(self.code + i + 4) << 16) | (peek8(self.code + i + 5) << 24);
         macosNum := self.mxb_linuxToMacos(linuxNum);
-        if macosNum == 0 { self.mxb_unbekannteNummer(linuxNum); }
-        if macosNum != 0 {
-          poke8(self.code + i + 2,  macosNum & 0xFF);
-          poke8(self.code + i + 3, (macosNum >> 8) & 0xFF);
-          poke8(self.code + i + 4, (macosNum >> 16) & 0xFF);
-          poke8(self.code + i + 5, (macosNum >> 24) & 0xFF);
+        {
+          if linuxNum == 60 || linuxNum == 231 {
+            poke8(self.code + i + 2,  macosNum & 0xFF);
+            poke8(self.code + i + 3, (macosNum >> 8) & 0xFF);
+            poke8(self.code + i + 4, (macosNum >> 16) & 0xFF);
+            poke8(self.code + i + 5, (macosNum >> 24) & 0xFF);
+          } else {
+            self.mxb_site(i, 12, linuxNum);   // #3335: Stub-Aufruf statt Nummer
+          }
           i := i + 11; // skip past the patched instruction
         }
       // 5-byte form: B8 <4-byte LE imm32> 0F 05
@@ -422,12 +810,15 @@ pub type MacosX86Backend = class {
         linuxNum := peek8(self.code + i + 1) | (peek8(self.code + i + 2) << 8) |
                     (peek8(self.code + i + 3) << 16) | (peek8(self.code + i + 4) << 24);
         macosNum := self.mxb_linuxToMacos(linuxNum);
-        if macosNum == 0 { self.mxb_unbekannteNummer(linuxNum); }
-        if macosNum != 0 {
-          poke8(self.code + i + 1,  macosNum & 0xFF);
-          poke8(self.code + i + 2, (macosNum >> 8) & 0xFF);
-          poke8(self.code + i + 3, (macosNum >> 16) & 0xFF);
-          poke8(self.code + i + 4, (macosNum >> 24) & 0xFF);
+        {
+          if linuxNum == 60 || linuxNum == 231 {
+            poke8(self.code + i + 1,  macosNum & 0xFF);
+            poke8(self.code + i + 2, (macosNum >> 8) & 0xFF);
+            poke8(self.code + i + 3, (macosNum >> 16) & 0xFF);
+            poke8(self.code + i + 4, (macosNum >> 24) & 0xFF);
+          } else {
+            self.mxb_site(i, 7, linuxNum);
+          }
           i := i + 6;
         }
       }
@@ -595,7 +986,9 @@ pub type MacosX86Backend = class {
     // Page-align to get code offset P
     var P: int64 := (H + MACOS_PAGE_SIZE - 1) & ~(MACOS_PAGE_SIZE - 1);  // 4096
 
-    var textVMSz: int64 := P + codeSize + cgDataLen;  // WP-D1: include data section
+    // #3335: die Syscall-Stubs stehen hinter den Daten (siehe mxb_site)
+    self.mxb_stubsAnlegen(codeSize + cgDataLen);
+    var textVMSz: int64 := P + codeSize + cgDataLen + self.wlen;  // WP-D1: include data section
 
     // ---- Mach-O header (32 bytes) ----
     self.mxb_oe32(MACOS_MH_MAGIC_64);
@@ -669,6 +1062,13 @@ pub type MacosX86Backend = class {
       i := i + 1;
     }
 
+    // ---- #3335: Syscall-Stubs ----
+    i := 0;
+    while (i < self.wlen) {
+      self.mxb_oe8(peek8(self.wbuf + i));
+      i := i + 1;
+    }
+
     // ---- Write to file (O_WRONLY|O_CREAT|O_TRUNC=577, mode 0755=493) ----
     EmitWriteFile(path, self.out, self.outLen);   // #1682
   }
@@ -706,6 +1106,9 @@ pub type MacosX86Backend = class {
     self.outCap  := 65536;
     self.out     := alloc(self.outCap);
     self.outLen  := 0;
+    self.siteCap := 4096;
+    self.siteBuf := alloc(self.siteCap * 24);
+    self.siteCnt := 0;
   }
 
 };

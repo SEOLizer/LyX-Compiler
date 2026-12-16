@@ -105,38 +105,92 @@ PY
 echo 'fn main(): int64 { return 0; }' > "$TMP/leer.lyx"
 "$LYXC" --target=macosx64 --std-path="$ROOT" "$TMP/leer.lyx" -o "$TMP/leer.bin" >/dev/null 2>&1
 BASIS="$(python3 "$TMP/nums.py" "$TMP/leer.bin")"
-datei_call() { # name, hexnummer, aufruf
-  printf 'fn main(): int64 {\n  var b: int64 := mmap(0, 64, 3, 34, -1, 0);\n  var r: int64 := %s;\n  return r;\n}\n' "$3" > "$TMP/d_$1.lyx"
+datei_call() { # name, erwartete Nummern (hex, durch Leerzeichen), aufruf
+  printf 'fn main(): int64 {\n  var b: int64 := mmap(0, 512, 3, 34, -1, 0);\n  var r: int64 := %s;\n  return r;\n}\n' "$3" > "$TMP/d_$1.lyx"
   if ! "$LYXC" --target=macosx64 --std-path="$ROOT" "$TMP/d_$1.lyx" -o "$TMP/d_$1.bin" >/dev/null 2>&1; then
     echo "FAIL $1: uebersetzt nicht fuer macosx64"; FAIL=$((FAIL+1)); return
   fi
   local mit; mit="$(python3 "$TMP/nums.py" "$TMP/d_$1.bin")"
-  local neu; neu="$(python3 - "$BASIS" "$mit" "$TMP" <<'PY'
+  local neu; neu="$(python3 - "$BASIS" "$mit" <<'PY'
 import sys
 b = set(map(int, sys.argv[1].split())); m = set(map(int, sys.argv[2].split()))
 mm = b | {0x20000C5}   # der mmap im Programmkopf
 print(" ".join(hex(x) for x in sorted(m - mm)))
 PY
 )"
-  if [ "$neu" = "$(printf '0x%x' "$2")" ]; then echo "PASS $1 -> $(printf '0x%X' "$2") und sonst nichts Neues"; PASS=$((PASS+1))
-  else echo "FAIL $1: neue Nummern '$neu', erwartet $(printf '0x%x' "$2")"; FAIL=$((FAIL+1)); fi
+  local soll; soll="$(python3 -c "import sys; print(' '.join(hex(x) for x in sorted(int(a,16) for a in sys.argv[1:])))" $2)"
+  if [ "$neu" = "$soll" ]; then echo "PASS $1 -> $soll und sonst nichts Neues"; PASS=$((PASS+1))
+  else echo "FAIL $1: neue Nummern '$neu', erwartet $soll"; FAIL=$((FAIL+1)); fi
 }
-datei_call open   $((0x2000005)) 'open("/x"c, 0, 0)'
-datei_call read   $((0x2000003)) 'read(3, b, 8)'
-datei_call close  $((0x2000006)) 'close(3)'
-datei_call lseek  $((0x20000C7)) 'lseek(3, 0, 0)'
-datei_call unlink $((0x200000A)) 'unlink("/x"c)'
-datei_call mkdir  $((0x2000088)) 'mkdir("/x"c, 493)'
-datei_call rmdir  $((0x2000089)) 'rmdir("/x"c)'
-datei_call rename $((0x2000080)) 'rename("/x"c, "/y"c)'
+datei_call open   0x2000005 'open("/x"c, 0, 0)'
+datei_call read   0x2000003 'read(3, b, 8)'
+datei_call close  0x2000006 'close(3)'
+datei_call lseek  0x20000C7 'lseek(3, 0, 0)'
+datei_call unlink 0x200000A 'unlink("/x"c)'
+datei_call mkdir  0x2000088 'mkdir("/x"c, 493)'
+datei_call rmdir  0x2000089 'rmdir("/x"c)'
+datei_call rename 0x2000080 'rename("/x"c, "/y"c)'
+# die acht Nummern, an denen der macOS-Bau von src/lyxc.lyx hing (#3335):
+datei_call stat       0x2000152 'stat("/x"c, b)'
+datei_call lstat      0x2000154 'lstat("/x"c, b)'
+datei_call fstat      0x2000153 'sys_fstat(3, b)'
+datei_call newfstatat '0x2000152 0x2000154' 'sys_newfstatat(0 - 100, "/x"c, b, 0)'
+datei_call getdents64 0x2000158 'getdents64(3, b, 256)'
+datei_call nanosleep  0x200005D 'nanosleep(b, 0)'
+datei_call clock      0x2000074 'clock_gettime(0, b)'
+datei_call getrandom  0x20001F4 'sys_getrandom(b, 8, 0)'
 
-# Eine Linux-Nummer ohne BSD-Entsprechung (stat = 4) weist die Uebersetzung
-# laut ab, statt die Nummer stehen zu lassen (Linux 4 ist BSD write).
-printf 'fn main(): int64 { var b: int64 := mmap(0, 256, 3, 34, -1, 0); return stat("/x"c, b); }\n' > "$TMP/unb.lyx"
+# Bytemuster der Umrechnung (die Stubs laufen auf Linux nicht; hier gilt das Muster).
+muster() { # name, datei, hex
+  if python3 - "$2" "$3" <<'PY'
+import sys
+d = open(sys.argv[1], "rb").read()
+sys.exit(0 if bytes.fromhex(sys.argv[2].replace(" ", "")) in d else 1)
+PY
+  then echo "PASS $1"; PASS=$((PASS+1)); else echo "FAIL $1: Bytemuster fehlt"; FAIL=$((FAIL+1)); fi
+}
+# open-Flags Linux -> BSD: O_CREAT 0x40 -> 0x200, O_TRUNC 0x200 -> 0x400, O_APPEND 0x400 -> 0x8,
+# O_EXCL 0x80 -> 0x800, O_NONBLOCK 0x800 -> 0x4, O_DIRECTORY 0x10000 -> 0x100000,
+# O_NOFOLLOW 0x20000 -> 0x100, O_CLOEXEC 0x80000 -> 0x1000000
+muster "open O_CREAT 0x40 -> 0x200"       "$TMP/d_open.bin" "F7 C6 40 00 00 00 74 05 0D 00 02 00 00"
+muster "open O_EXCL 0x80 -> 0x800"        "$TMP/d_open.bin" "F7 C6 80 00 00 00 74 05 0D 00 08 00 00"
+muster "open O_TRUNC 0x200 -> 0x400"      "$TMP/d_open.bin" "F7 C6 00 02 00 00 74 05 0D 00 04 00 00"
+muster "open O_APPEND 0x400 -> 0x8"       "$TMP/d_open.bin" "F7 C6 00 04 00 00 74 05 0D 08 00 00 00"
+muster "open O_NONBLOCK 0x800 -> 0x4"     "$TMP/d_open.bin" "F7 C6 00 08 00 00 74 05 0D 04 00 00 00"
+muster "open O_DIRECTORY 0x10000 -> 0x100000" "$TMP/d_open.bin" "F7 C6 00 00 01 00 74 05 0D 00 00 10 00"
+muster "open O_NOFOLLOW 0x20000 -> 0x100" "$TMP/d_open.bin" "F7 C6 00 00 02 00 74 05 0D 00 01 00 00"
+muster "open O_CLOEXEC 0x80000 -> 0x1000000" "$TMP/d_open.bin" "F7 C6 00 00 08 00 74 05 0D 00 00 00 01"
+# Flags ohne BSD-Entsprechung (O_DIRECT 0x4000 ...) -> -EINVAL statt stilles Weglassen
+muster "open: unbekannte Bits -> -EINVAL" "$TMP/d_open.bin" "F7 C6 3C 40 E4 FF 0F 85"
+muster "open: Ergebnis -errno (jnc; neg rax)" "$TMP/d_open.bin" "B8 05 00 00 02 0F 05 73 03 48 F7 D8 C3"
+muster "read: Fehler als -errno"          "$TMP/d_read.bin" "B8 03 00 00 02 0F 05 73 03 48 F7 D8 C3"
+# stat: st_mode (u16 @4) -> Linux @24, st_size @96 -> @48
+muster "stat: st_mode u16 -> u32 @24"     "$TMP/d_stat.bin" "0F B7 44 24 04 89 47 18"
+muster "stat: st_size @96 -> @48"         "$TMP/d_stat.bin" "48 8B 44 24 60 48 89 47 30"
+muster "stat: Fuellfelder @128/@136 per disp32" "$TMP/d_stat.bin" "48 C7 87 80 00 00 00 00 00 00 00"
+# getdents: d_type @20 -> @18, Name @21 -> @19
+muster "getdents: d_type und Name verschoben" "$TMP/d_getdents64.bin" "41 8A 40 14 41 88 40 12 FF C1 49 8D 70 15 49 8D 78 13"
+# clock_gettime: nur REALTIME/REALTIME_COARSE, usec * 1000
+muster "clock_gettime: usec -> nsec"      "$TMP/d_clock.bin" "8B 44 24 08 48 69 C0 E8 03 00 00"
+
+# Eine Linux-Nummer ohne BSD-Entsprechung (hier futex = 202) uebersetzt, meldet es
+# beim Uebersetzen (warning:) und bricht erst dort ab, wo ein Programm sie erreicht:
+# der Stub traegt den Text und beendet mit 1. Bis hier standen solche Nummern still
+# als Linux-Nummer im Mach-O (Linux 4 ist BSD write); src/lyxc.lyx ist nur baubar,
+# weil toter Code nicht den ganzen Bau verhindert.
+printf 'fn main(): int64 { return sys_futex(0, 0, 0, 0, 0, 0); }\n' > "$TMP/unb.lyx"
 "$LYXC" --target=macosx64 --std-path="$ROOT" "$TMP/unb.lyx" -o "$TMP/unb.bin" > "$TMP/unb.log" 2>&1; rc=$?
-if [ "$rc" -eq 1 ] && grep -q "macOS-Backend kennt Linux-Syscall 4 nicht" "$TMP/unb.log"; then
-  echo "PASS unbekannte Nummer: Abbruch rc 1 mit Meldung"; PASS=$((PASS+1))
+if [ "$rc" -eq 0 ] && grep -q "^warning: macOS: Linux-Syscall 202 hat keine BSD-Entsprechung" "$TMP/unb.log"; then
+  echo "PASS unbekannte Nummer: rc 0, Warnung mit Nummer"; PASS=$((PASS+1))
 else echo "FAIL unbekannte Nummer: rc=$rc $(head -c 200 "$TMP/unb.log")"; FAIL=$((FAIL+1)); fi
+muster "unbekannte Nummer: Stub meldet und beendet" "$TMP/unb.bin" "$(printf 'lyxc-macOS: Linux-Syscall 202 hat keine BSD-Entsprechung' | xxd -p | tr -d '\n')"
+
+# Der macOS-x86_64-Compiler selbst muss baubar sein (tools/build_dist.sh macos-x86_64:
+# --target=macosx64 --format=macho src/lyxc.lyx) -- bis hier hing das an acht Nummern.
+if (ulimit -v 8000000; "$LYXC" --target=macosx64 --format=macho --std-path="$ROOT" "$ROOT/src/lyxc.lyx" -o "$TMP/lyxc_mac" > "$TMP/lyxc_mac.log" 2>&1) \
+   && [ "$(head -c 4 "$TMP/lyxc_mac" | od -An -tx1 | tr -d ' \n')" = "cffaedfe" ] && ! grep -q "^error" "$TMP/lyxc_mac.log"; then
+  echo "PASS src/lyxc.lyx baut fuer macosx64 (Mach-O)"; PASS=$((PASS+1))
+else echo "FAIL src/lyxc.lyx baut nicht fuer macosx64: $(grep -m1 error "$TMP/lyxc_mac.log")"; FAIL=$((FAIL+1)); fi
 
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
