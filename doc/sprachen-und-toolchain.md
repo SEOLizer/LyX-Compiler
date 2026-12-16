@@ -18,6 +18,7 @@ Lizenznachweis (#2953).
 | **Lyx** (`.lyx`) | Compiler (`src/**`), Standardbibliothek (`std/**`), Beispiele, Lyx-Tests | fuenf CI-Gruppen (`test`, `messung`, `lyx`, `lyxos`, `schnappschuss`) | Kernbestand |
 | **Shell** (`.sh`, bash) | Testrunner und Werkzeuge (`tests/**`, `tools/**`) | `make test` ueber `tests/run_parallel.sh` | Kernbestand |
 | **Python 3** | Pruefschritte in Tests, wo Shell zu umstaendlich wird (z. B. `tests/doku_verweise_test.sh`) | mit dem jeweiligen Test | nur als Hilfsmittel IN einem Test, nie als Produktcode |
+| **Python 3** (Dokumentationswerkzeug) | KTD-Pruefer des Skills `technical-documentation` (`.claude/skills/technical-documentation/scripts/`) | `tests/ktd_skill_test.sh` ueber `make test` | Werkzeug fuer Dokumentation, nicht ausgeliefert, nicht Produktcode |
 | **Pascal/Delphi** (`.pas`) | nur noch `lyx-pascal` (Seed-Compiler, historisch, eigenes Repo) | nicht in diesem Baum | — |
 | **Kotlin** (`.kt`) | `jetbrains-aurum-plugin/src/**` (IDE-Plugin) | nicht im Lauf — siehe 3. | offen (#2957) |
 | **C++** (`.cpp`, `.h`) | `qt_wrapper/**` (Qt5-Huelle fuer `std/qt5_app.lyx`, Wirkungstest offscreen) | nur lokal: `make -C qt_wrapper test` (braucht Qt5); nicht in `make test` und nicht in der CI — siehe 3. | Zustand 2, nicht ausgeliefert (#3350) |
