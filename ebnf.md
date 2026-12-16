@@ -824,6 +824,10 @@ MapType             = "Map" "<" Type "," Type ">" ;
 (* `Set` ist als Wort reserviert, `Set<T>` wird von der Semantikpruefung aber
    nicht aufgeloest ("unknown type in var decl"). Die Form ist fuer spaeter
    vorgesehen und hier bewusst nicht als gueltige Produktion gefuehrt. *)
+
+(* #3273: `Map`, `Set` und `RingBuffer` sind als METHODENname (`fn Set(...)` im
+   Klassen-, Struct- oder Interface-Rumpf) und nach dem Punkt (`q.Set(...)`)
+   gewoehnliche Namen. Eine freie Funktion dieses Namens bleibt abgelehnt. *)
 ```
 
 ---
