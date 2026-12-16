@@ -79,10 +79,10 @@ fi
 
 out=$("$TIMEBIN" -f 'RSS_KB=%M' "$TMP/leck" 2>"$TMP/leck.time"); rc=$?
 rss=$(sed -n 's/.*RSS_KB=\([0-9]*\).*/\1/p' "$TMP/leck.time" | tail -1)
-if [ "$rc" -eq 0 ] && [ "$out" = "erfolgreich=0" ] && [ -n "$rss" ] && [ "$rss" -lt 50000 ]; then
-  ok "Fehlerpfad PdePoisson2D: Spitzenspeicher ${rss} KB bei 200000 Aufrufen (Grenze 50000)"
+if [ "$rc" -eq 0 ] && [ "$out" = "erfolgreich=0" ] && [ -n "$rss" ] && [ "$rss" -lt 10000 ]; then
+  ok "Fehlerpfad PdePoisson2D: Spitzenspeicher ${rss} KB bei 200000 Aufrufen (Grenze 10000)"
 else
-  nok "Fehlerpfad PdePoisson2D: rc=$rc out='$out' RSS=${rss:-?} KB (Grenze 50000)"
+  nok "Fehlerpfad PdePoisson2D: rc=$rc out='$out' RSS=${rss:-?} KB (Grenze 10000)"
 fi
 
 out=$("$TIMEBIN" -f 'RSS_KB=%M' "$TMP/gegen" 2>"$TMP/gegen.time"); rc=$?
