@@ -36,6 +36,7 @@ grep -q "^A3 1000 Pakete, Paketnummern fortlaufend und eindeutig: OK$"          
 grep -q "^A4 QUICConnect abgewiesen: OK$"                                 <<<"$out" && ok "A4 QUICConnect weist mit Fehlerwert ab" || no "A4 Abweisung" "$out"
 grep -q "^A4 nichts gesendet: OK$"                                        <<<"$out" && ok "A4 QUICConnect sendet nichts" || no "A4 Sendung" "$out"
 grep -q "^A4 Meldung vorhanden: OK$"                                      <<<"$out" && ok "A4 Fehlermeldung vorhanden" || no "A4 Meldung" "$out"
+grep -q "^A4 QUICDisconnect nach Abweisung ohne Absturz: OK$"        <<<"$out" && ok "A4 QUICDisconnect auf abgewiesene Verbindung: kein Absturz" || no "A4 Disconnect" "$out"
 
 echo "=== $PASS PASS, $FAIL FAIL ==="
 [ "$FAIL" -eq 0 ]
