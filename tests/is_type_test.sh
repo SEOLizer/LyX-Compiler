@@ -52,13 +52,20 @@ out() { # name, quelltext, erwartete ausgabe, [unit-quelltext als isunit.lyx]
   else echo "SKIP $1 [arm64]: kein qemu-aarch64"; fi
   if [ -n "$QEMU_RISCV64" ]; then _lauf "$1" riscv64 "$QEMU_RISCV64 -L /usr/riscv64-linux-gnu" "$3" "$TMP/c.riscv64"
   else echo "SKIP $1 [riscv64]: kein qemu-riscv64"; fi
-  for z in lyxos wasm32 esp32; do
+  # Nur Uebersetzen. Jeder Abbruch ist rot, auch ein anderer als "Knotenart":
+  # ein Abbruch im neuen Lowering ist genau der Befund. esp32 ist freistehend:
+  # IntToStr braucht dort einen Puffer (#1848), f64-Konstanten gehen nicht
+  # (#2149). Esp32 steht daher nur in den Faellen, die ohne diese Builtins
+  # auskommen -- das 5. Argument nennt die Ziele.
+  local zl="${5:-lyxos wasm32}"
+  for z in $zl; do
     if ( cd "$TMP" && timeout 300 "$LYXC" --std-path="$ROOT" --target="$z" c.lyx -o "$TMP/c.$z" ) > "$TMP/c.$z.log" 2>&1; then
       :
-    elif grep -q "Knotenart" "$TMP/c.$z.log"; then
-      echo "FAIL $1 [$z]: IR-Weg kennt den Ausdruck nicht"; FAIL=$((FAIL+1))
+    else
+      echo "FAIL $1 [$z]: uebersetzt nicht: $(tail -1 "$TMP/c.$z.log")"; FAIL=$((FAIL+1))
     fi
   done
+  case " $zl " in *" esp32 "*) ;; *) echo "SKIP $1 [esp32]: nicht gewaehlt (IntToStr braucht Puffer, #1848)";; esac
 }
 
 rejects() { # name, quelltext, erwartete meldung
@@ -302,9 +309,26 @@ fn main(): int64 {
     if (x is TB) { r := r + 1; }
     if (x is TC) { r := r + 10; }
     if (x is TA) { r := r + 100; }
-    PrintLn(IntToStr(r));
+    PrintInt(r); Print("\n");
     return 0;
-}' '101'
+}' '101' '' 'lyxos wasm32'
+
+# esp32 ist freistehend und hat KEINEN Allokator (#1848): `new` und damit jede
+# Klasse ist dort nicht baubar. Gemessen wird also der Teil, der dort geht --
+# `is` gegen eingebaute Typen, ohne Ausgabe, Ergebnis als Rueckgabe. Vorher
+# brach schon dieser Ausdruck mit Knotenart 72 ab.
+printf '%s\n' 'fn main(): int64 {
+    var x: int64 := 1;
+    var r: int64 := 0;
+    if (x is int64) { r := r + 1; }
+    if (x is pchar) { r := r + 10; }
+    return r;
+}' > "$TMP/esp.lyx"
+if ( cd "$TMP" && timeout 300 "$LYXC" --std-path="$ROOT" --target=esp32 esp.lyx -o "$TMP/esp.bin" ) > "$TMP/esp.log" 2>&1; then
+  echo "PASS is gegen eingebauten Typ uebersetzt auf esp32"; PASS=$((PASS+1))
+else
+  echo "FAIL is gegen eingebauten Typ auf esp32: $(tail -1 "$TMP/esp.log")"; FAIL=$((FAIL+1))
+fi
 
 # Modulgrenze, beide Richtungen: die Basis steht in der Unit, die Ableitung
 # im Hauptmodul -- und umgekehrt. Die Kette laeuft ueber die Registry (#1998).
@@ -362,6 +386,71 @@ fn main(): int64 {
 1
 2
 0'
+
+# --- Die Empfaenger-Arten: dieselbe Aufzaehlung wie x86 (cg_staticTypeName) ---
+# Jede Art einzeln, damit eine Luecke genau einen Fall meldet. Die Antwort
+# steht fest; die Gegenseite (falsch) ist jeweils mit dabei.
+KLASSEN='import std.io;
+type A = class { v: int64; virtual fn K(): int64 { return 1; } };
+type B = class extends A { w: int64; override fn K(): int64 { return 2; } virtual fn Selbst(): int64 { if (self is A) { return 1; } return 0; } };
+type H = class { inner: A; };
+con KC: int64 := 3;
+var gA: A := new B();
+fn num(): int64 { return 5; }
+fn mkA(): A { return new B(); }'
+
+out "Empfaenger: Ganzzahl-Literal" "$KLASSEN
+fn main(): int64 { if (5 is int64) { PrintLn(\"1\"); } else { PrintLn(\"0\"); } return 0; }" '1'
+out "Empfaenger: Zeichenketten-Literal" "$KLASSEN
+fn main(): int64 { if (\"x\"c is pchar) { PrintLn(\"1\"); } else { PrintLn(\"0\"); } return 0; }" '1'
+out "Empfaenger: Gleitkomma- und bool-Literal" "$KLASSEN
+fn main(): int64 {
+  if (1.5 is f64) { PrintLn(\"1\"); } else { PrintLn(\"0\"); }
+  if (true is bool) { PrintLn(\"1\"); } else { PrintLn(\"0\"); }
+  return 0;
+}" '1
+1' '' 'lyxos wasm32'
+out "Empfaenger: Cast, Ganzzahl und Klasse" "$KLASSEN
+fn main(): int64 {
+  if ((7 as int64) is int64) { PrintLn(\"1\"); } else { PrintLn(\"0\"); }
+  if ((new B() as A) is B) { PrintLn(\"1\"); } else { PrintLn(\"0\"); }
+  return 0;
+}" '1
+1'
+out "Empfaenger: new, lokal und global" "$KLASSEN
+fn main(): int64 {
+  if (new B() is A) { PrintLn(\"1\"); } else { PrintLn(\"0\"); }
+  var b: B := new B();
+  if (b is A) { PrintLn(\"1\"); } else { PrintLn(\"0\"); }
+  if (gA is B) { PrintLn(\"1\"); } else { PrintLn(\"0\"); }
+  return 0;
+}" '1
+1
+1'
+out "Empfaenger: self in einer Methode" "$KLASSEN
+fn main(): int64 { var b: B := new B(); PrintLn(IntToStr(b.Selbst())); return 0; }" '1'
+out "Empfaenger: Konstante und Ganzzahl-Aufruf" "$KLASSEN
+fn main(): int64 {
+  if (KC is int64) { PrintLn(\"1\"); } else { PrintLn(\"0\"); }
+  if (num() is int64) { PrintLn(\"1\"); } else { PrintLn(\"0\"); }
+  return 0;
+}" '1
+1'
+out "Empfaenger: Feld und Aufruf mit Klassenergebnis" "$KLASSEN
+fn main(): int64 {
+  var h: H := new H();
+  h.inner := new B();
+  if (h.inner is B) { PrintLn(\"1\"); } else { PrintLn(\"0\"); }
+  if (mkA() is B) { PrintLn(\"1\"); } else { PrintLn(\"0\"); }
+  return 0;
+}" '1
+1'
+
+# Nicht bestimmbar: gemeldet auf allen Zielen, mit derselben Meldung wie x86.
+rejects "Empfaenger: Binop ist nicht bestimmbar" "$KLASSEN
+fn main(): int64 { if ((1 + 2) is int64) { PrintLn(\"1\"); } return 0; }" "statischer Typ des Ausdrucks vor .is. ist nicht bestimmbar"
+rejects "Empfaenger: null-Literal ist nicht bestimmbar" "$KLASSEN
+fn main(): int64 { if (null is A) { PrintLn(\"1\"); } return 0; }" "statischer Typ des Ausdrucks vor .is. ist nicht bestimmbar"
 
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
