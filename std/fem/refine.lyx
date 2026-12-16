@@ -5,11 +5,16 @@
 // MeshRefineMarked(m, marks): marks[e] = 1 markiert Element e.
 //   Dreieck (rot-gruen): lokal. Dreieck mit drei oder zwei gesplitteten Kanten wird rot (vier
 //   Kinder), mit genau einer gesplitteten Kante gruen (zwei Kinder). Wiederholung bis Fixpunkt.
-//   Viereck und Tetraeder: NICHT lokal. Der Abschluss breitet sich ueber gemeinsame Kanten bis
-//   zum ganzen Gitter aus. Breitet er sich ueber die Markierung hinaus aus, wird abgewiesen
+//   Viereck: Streifenabschluss, konform ohne haengende Knoten. Eine geteilte Kante zieht die
+//   Gegenkante mit (2 Kinder), benachbarte oder mehr geteilte Kanten teilen ganz (4 Kinder).
+//   Die Ausbreitung laeuft entlang der Streifen bis zum Rand: eine Mittelzelle im 3x3-Gitter
+//   ergibt 16 Elemente, eine Zelle (1,1) im 4x4-Gitter 25. Ein Viereckgitter hat keine lokale
+//   Uebergangsvorlage mit nur Vierecken (Paritaet der Randkanten), daher die Streifen.
+//   Tetraeder: NICHT lokal. Der Abschluss breitet sich ueber gemeinsame Kanten bis zum ganzen
+//   Gitter aus. Breitet er sich ueber die Markierung hinaus aus, wird abgewiesen
 //   (Rueckgabe 0, FemRefineLastError() == 5) statt still global zu verfeinern. Ausnahme: alle
 //   Elemente markiert, dann ist lokal gleich gleichmaessig und die Verfeinerung gelingt.
-//   Lokale Viereck-/Tetraeder-Verfeinerung mit konformen Uebergangselementen ist offen.
+//   Lokale Tetraeder-Verfeinerung mit Konformitaet (Bey-Muster oder Bisektion) ist offen.
 //
 // Gemeinsame Kantenmittelpunkte: Kantentabelle mit Schluessel (min, max) der Knoten.
 // Jede Kante bekommt hoechstens einen neuen Knoten.
@@ -22,7 +27,7 @@
 //
 // Fehlercodes FemRefineLastError(): 0 ok, 1 Elementart ohne Verfeinerung (Tri6, Quad8,
 // Tet10), 2 Eingabegitter besteht MeshCheck nicht, 3 Ergebnis besteht MeshCheck nicht
-// (interner Fehler), 4 m == 0, 5 lokale Verfeinerung fuer Viereck/Tetraeder nicht
+// (interner Fehler), 4 m == 0, 5 lokale Verfeinerung fuer Tetraeder nicht
 // verfuegbar (Abschluss wuerde ueber die Markierung hinaus verfeinern; MeshRefineUniform).
 
 unit std.fem.refine;
@@ -240,6 +245,62 @@ fn _femrefQuadTetClosure(ne: int64): void {
   }
 }
 
+// Kante k von Element e als geteilt markieren; Rueckgabe true, wenn sie neu geteilt wurde
+fn _femrefSetSplit(e: int64, k: int64): bool {
+  var f: int64 := peek64(_femrefElEdge + (e * _femrefNed + k) * 8);
+  if (peek64(_femrefSplit + f * 8) == 1) { return false; }
+  poke64(_femrefSplit + f * 8, 1);
+  return true;
+}
+
+// Teilungsmaske eines Vierecks: Bit k gesetzt, wenn Kante k geteilt ist (Kante k = Ecken k, k+1)
+fn _femrefQuadMask(e: int64): int64 {
+  var m: int64 := 0;
+  if (_femrefSplitAt(e, 0)) { m := m + 1; }
+  if (_femrefSplitAt(e, 1)) { m := m + 2; }
+  if (_femrefSplitAt(e, 2)) { m := m + 4; }
+  if (_femrefSplitAt(e, 3)) { m := m + 8; }
+  return m;
+}
+
+// Streifenabschluss fuer Vierecke. Maske 0 und die gegenueberliegenden Paare 5 und 10 sind
+// stabil. Eine geteilte Kante zieht die Gegenkante mit (Maske 1,2,4,8). Benachbarte Paare
+// und Masken mit drei oder vier Kanten werden ganz geteilt (15). Die Schleife laeuft, bis
+// keine Kante mehr neu geteilt wird. _femrefRef: 0 unveraendert, 1 ganz, 2 Paar Kanten 0+2,
+// 3 Paar Kanten 1+3.
+fn _femrefStripClosure(ne: int64): void {
+  var changed: bool := true;
+  while (changed) {
+    changed := false;
+    var e: int64 := 0;
+    while (e < ne) {
+      var mk: int64 := _femrefQuadMask(e);
+      if (mk == 1) { if (_femrefSetSplit(e, 2)) { changed := true; } }
+      else if (mk == 2) { if (_femrefSetSplit(e, 3)) { changed := true; } }
+      else if (mk == 4) { if (_femrefSetSplit(e, 0)) { changed := true; } }
+      else if (mk == 8) { if (_femrefSetSplit(e, 1)) { changed := true; } }
+      else if (mk != 0 && mk != 5 && mk != 10 && mk != 15) {
+        var k: int64 := 0;
+        while (k < 4) {
+          if (_femrefSetSplit(e, k)) { changed := true; }
+          k := k + 1;
+        }
+      }
+      e := e + 1;
+    }
+  }
+  var r: int64 := 0;
+  while (r < ne) {
+    var mr: int64 := _femrefQuadMask(r);
+    var rv: int64 := 0;
+    if (mr == 15) { rv := 1; }
+    if (mr == 5) { rv := 2; }
+    if (mr == 10) { rv := 3; }
+    poke64(_femrefRef + r * 8, rv);
+    r := r + 1;
+  }
+}
+
 // Anzahl Kinder eines Elements im Ergebnis
 fn _femrefChildren(e: int64): int64 {
   if (_femrefKind == 1) {
@@ -249,7 +310,10 @@ fn _femrefChildren(e: int64): int64 {
     return 4;
   }
   if (peek64(_femrefRef + e * 8) == 0) { return 1; }
-  if (_femrefKind == 3) { return 4; }
+  if (_femrefKind == 3) {
+    if (peek64(_femrefRef + e * 8) == 1) { return 4; }
+    return 2;
+  }
   return 8;
 }
 
@@ -349,6 +413,22 @@ fn _femrefFill(m: int64, out: int64, e: int64, w: int64): int64 {
     var q1: int64 := MeshElemNode(m, e, 1);
     var q2: int64 := MeshElemNode(m, e, 2);
     var q3: int64 := MeshElemNode(m, e, 3);
+    // Paar Kanten 0+2: Teilung durch die Mitten dieser Kanten (Schnitt waagerecht zu Kante 1)
+    if (peek64(_femrefRef + e * 8) == 2) {
+      var h0: int64 := _femrefMidAt(e, 0);
+      var h2: int64 := _femrefMidAt(e, 2);
+      _femrefSet4(out, w, q0, h0, h2, q3);
+      _femrefSet4(out, w + 1, h0, q1, q2, h2);
+      return w + 2;
+    }
+    // Paar Kanten 1+3
+    if (peek64(_femrefRef + e * 8) == 3) {
+      var h1: int64 := _femrefMidAt(e, 1);
+      var h3: int64 := _femrefMidAt(e, 3);
+      _femrefSet4(out, w, q0, q1, h1, h3);
+      _femrefSet4(out, w + 1, h3, h1, q2, q3);
+      return w + 2;
+    }
     var c: int64 := peek64(_femrefCen + e * 8);
     var e0: int64 := _femrefMidAt(e, 0);
     var e1: int64 := _femrefMidAt(e, 1);
@@ -493,6 +573,19 @@ fn _femrefRun(m: int64, marks: int64): int64 {
   _femrefCen := _femrefZeroed(ne);
   if (kind == 1) {
     _femrefTriClosure(marks, ne);
+  } else if (kind == 3) {
+    var q: int64 := 0;
+    while (q < ne) {
+      if (peek64(marks + q * 8) != 0) {
+        var k4: int64 := 0;
+        while (k4 < 4) {
+          poke64(_femrefSplit + peek64(_femrefElEdge + (q * 4 + k4) * 8) * 8, 1);
+          k4 := k4 + 1;
+        }
+      }
+      q := q + 1;
+    }
+    _femrefStripClosure(ne);
   } else {
     var e: int64 := 0;
     while (e < ne) {
@@ -538,11 +631,11 @@ pub fn MeshRefineUniform(m: int64): int64 {
   return out;
 }
 
-// Verfeinerung nach marks[e] (1 = markiert). Dreiecke rot-gruen und lokal. Viereck und
-// Tetraeder: nur wenn der Abschluss keine unmarkierten Elemente erfasst, sonst Rueckgabe 0
-// mit Fehlercode 5 (siehe Kopf).
-// shortcut: lokale Viereck-/Tetraeder-Verfeinerung fehlt (Uebergangselemente bzw. Bisektion
-// mit Konformitaetspruefung in 3D), bis dahin Abweisung mit Code 5, upgrade wenn Gitterkosten zaehlen
+// Verfeinerung nach marks[e] (1 = markiert). Dreiecke rot-gruen und lokal. Vierecke mit
+// Streifenabschluss (konform). Tetraeder: nur wenn der Abschluss keine unmarkierten Elemente
+// erfasst, sonst Rueckgabe 0 mit Fehlercode 5 (siehe Kopf).
+// shortcut: lokale Tetraeder-Verfeinerung fehlt (Bisektion mit Konformitaetspruefung in 3D),
+// bis dahin Abweisung mit Code 5, upgrade wenn Gitterkosten zaehlen
 pub fn MeshRefineMarked(m: int64, marks: int64): int64 {
   if (_femrefPrecheck(m) == false) { return 0; }
   return _femrefRun(m, marks);
