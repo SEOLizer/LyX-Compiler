@@ -91,16 +91,66 @@ pub fn NnQuantSym(x: int64, n: int64, q: int64): f64 {
     return s;
 }
 
-// Quantisierte dichte Schicht (#2864): y[r] = b[r] + ws[r] * xs * dot(wq[r], xq)
-// fuer rows Zeilen zu je cols Gewichten. wq ist row-major, ws je Zeile, xq die
-// quantisierte Eingabe mit Skala xs, b und y sind f64-Vektoren. Die Summe je
-// Zeile ist der exakte int-Wert aus NnDotS8 (Weiche SDOT auf arm64 mit +dotprod,
-// sonst Software -- dieselbe Zahl).
+// Weiche fuer den I8MM-Weg (#2878): Zusage UND Laufzeiterkennung, wie bei
+// AESHwBlock. Dreiwertig: -1 (nicht ermittelbar, etwa auf x86) zaehlt als nein,
+// denn ein SMMLA auf einer CPU ohne FEAT_I8MM endet in SIGILL.
+pub fn NnMmlaVerfuegbar(): int64 {
+    if (TARGET_IS_ARM64 != 0) {
+        if (TARGET_HAS_I8MM != 0 && CpuArmHasI8MM() == 1) { return 1; }
+    }
+    return 0;
+}
+
+// Quantisierte dichte Schicht (#2864, I8MM-Weg #2878): y[r] = b[r] + ws[r] * xs *
+// dot(wq[r], xq) fuer rows Zeilen zu je cols Gewichten. wq ist row-major, ws je
+// Zeile, xq die quantisierte Eingabe mit Skala xs, b und y sind f64-Vektoren.
+// Die Summe je Zeile ist der EXAKTE int-Wert, auf jedem Weg derselbe:
+//   - Zeilenpaare mit mmla_s8 (SMMLA, 2x8 je Befehl): Zeile r in Lane 0, Zeile
+//     r+1 in Lane 2; die x-Zeile liegt in beiden b-Zeilen, die Lanes 1 und 3
+//     sind Dubletten und werden verworfen. Je 8-Spalten-Abschnitt wird der
+//     Akkumulator geleert und in int64 aufsummiert (kein int32-Ueberlauf).
+//     Restspalten (cols mod 8) und eine ungerade Restzeile laufen ueber NnDotS8.
+//   - sonst NnDotS8 je Zeile (SDOT auf arm64 mit +dotprod, sonst Software).
 pub fn NnDenseS8(wq: int64, ws: int64, rows: int64, cols: int64, xq: int64, xs: f64, b: int64, y: int64): void {
     var r: int64 = 0;
+    var mm: int64 = NnMmlaVerfuegbar();
+    if (mm != 0) {
+        var acc: int64 = alloc(16);
+        var ab: int64 = alloc(16);
+        var bb: int64 = alloc(16);
+        while (r + 2 <= rows) {
+            var sum0: int64 = 0;
+            var sum1: int64 = 0;
+            var c: int64 = 0;
+            while (c + 8 <= cols) {
+                var k: int64 = 0;
+                while (k < 8) {
+                    poke8(ab + k, peek8(wq + r * cols + c + k));
+                    poke8(ab + 8 + k, peek8(wq + (r + 1) * cols + c + k));
+                    poke8(bb + k, peek8(xq + c + k));
+                    poke8(bb + 8 + k, peek8(xq + c + k));
+                    k += 1;
+                }
+                poke32(acc, 0); poke32(acc + 4, 0); poke32(acc + 8, 0); poke32(acc + 12, 0);
+                mmla_s8(acc, ab, bb);
+                sum0 += peek32(acc);
+                sum1 += peek32(acc + 8);
+                c += 8;
+            }
+            while (c < cols) {
+                sum0 += _s8Von(peek8(wq + r * cols + c)) * _s8Von(peek8(xq + c));
+                sum1 += _s8Von(peek8(wq + (r + 1) * cols + c)) * _s8Von(peek8(xq + c));
+                c += 1;
+            }
+            pokef64(y + r * 8, peekf64(b + r * 8) + peekf64(ws + r * 8) * xs * (sum0 as f64));
+            pokef64(y + (r + 1) * 8, peekf64(b + (r + 1) * 8) + peekf64(ws + (r + 1) * 8) * xs * (sum1 as f64));
+            r += 2;
+        }
+        free(acc, 16); free(ab, 16); free(bb, 16);
+    }
     while (r < rows) {
-        var acc: int64 = NnDotS8(wq + r * cols, xq, cols);
-        var v: f64 = peekf64(b + r * 8) + peekf64(ws + r * 8) * xs * (acc as f64);
+        var acc2: int64 = NnDotS8(wq + r * cols, xq, cols);
+        var v: f64 = peekf64(b + r * 8) + peekf64(ws + r * 8) * xs * (acc2 as f64);
         pokef64(y + r * 8, v);
         r += 1;
     }
