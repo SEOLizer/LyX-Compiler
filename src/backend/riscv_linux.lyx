@@ -2646,8 +2646,132 @@ pub type EmitRISCV64 = class {
 
   // Alle Muster fuer den Verbraucher c, in der Reihenfolge, in der das
   // staerkste zuerst gilt (BCLR vor BEXT vor ANDN, BSET vor ORN).
+  // #2883 (MIN/MAX): Muster `if (x OP y) { d := w1 } else { d := w2 }` mit
+  // einem Vergleich OP und den Armen w1, w2 = Ladebefehl einer Variablen oder
+  // Konstanten. Das IR ist (Stand 1.3.5A, `--dump-ir`):
+  //   c   CMP_xx t, x, y
+  //   c+1 BR_FALSE t, L1
+  //   c+2 LOAD_LOCAL/CONST p1       c+3 STORE_LOCAL d <- p1
+  //   c+4 JMP L2
+  //   c+5 LABEL L1
+  //   c+6 LOAD_LOCAL/CONST p2       c+7 STORE_LOCAL d <- p2
+  //   c+8 LABEL L2
+  // Verschmolzen wird NUR, wenn (1) t, p1, p2 genau einmal geschrieben und
+  // genau einmal gelesen werden, (2) L1/L2 nur von diesem Muster angesprungen
+  // werden, (3) jeder Arm denselben Wert holt wie einer der beiden Operanden
+  // (gleiche Variable bzw. Konstante, nur Ladebefehle zwischen Operand und
+  // Vergleich). Dann rechnet der Verbraucher c MIN/MAX (MINU/MAXU bei den
+  // vorzeichenlosen Vergleichen) ueber die Operand-Slots und speichert nach d.
+  // Die Labels bleiben stehen. Ohne Zusage (Zbb) nichts.
+  fn rvFuseSpruenge(l: int64): int64 {
+    var n: int64 := 0;
+    var k: int64 := 0;
+    while k < self.fuseCnt {
+      var op: int64 := self.rvFuseOp(k);
+      if (op == IRO_JMP || op == IRO_BR_TRUE || op == IRO_BR_FALSE) && self.rvFuseIm(k) == l { n := n + 1; }
+      k := k + 1;
+    }
+    return n;
+  }
+
+  // Quelle eines Vergleichsoperanden (Index des Ladebefehls/der Konstanten),
+  // sonst -1. Zwischen Quelle und Vergleich nur Ladebefehle/Konstanten.
+  fn rvFuseQuelle(slot: int64, c: int64): int64 {
+    var d: int64 := self.rvFuseSingle(slot);
+    if d < 0 || d >= c { return 0 - 1; }
+    if self.rvFuseOp(d) != IRO_LOAD_LOCAL && self.rvFuseOp(d) != IRO_CONST_INT { return 0 - 1; }
+    var k: int64 := d + 1;
+    while k < c {
+      if self.rvFuseOp(k) != IRO_LOAD_LOCAL && self.rvFuseOp(k) != IRO_CONST_INT { return 0 - 1; }
+      k := k + 1;
+    }
+    return d;
+  }
+
+  // Zwei Ladebefehle holen denselben Wert: gleiche Variable oder gleiche Konstante.
+  fn rvFuseGleich(d1: int64, d2: int64): int64 {
+    if d1 < 0 || d2 < 0 { return 0; }
+    if self.rvFuseOp(d1) != self.rvFuseOp(d2) { return 0; }
+    if self.rvFuseOp(d1) == IRO_LOAD_LOCAL {
+      if self.rvFuseS1(d1) == self.rvFuseS1(d2) { return 1; }
+      return 0;
+    }
+    if self.rvFuseIm(d1) == self.rvFuseIm(d2) { return 1; }
+    return 0;
+  }
+
+  fn rvFuseMinMax(c: int64) {
+    if self.rvKann(CPUM_RV_ZBB) == 0 { return; }
+    if c + 8 >= self.fuseCnt { return; }
+    var op: int64 := self.rvFuseOp(c);
+    var lessish: int64 := 0;
+    if op == IRO_CMP_LT || op == IRO_CMP_LE || op == IRO_CMP_ULT || op == IRO_CMP_ULE { lessish := 1; }
+    var uns: int64 := 0;
+    if op == IRO_CMP_ULT || op == IRO_CMP_ULE || op == IRO_CMP_UGT || op == IRO_CMP_UGE { uns := 1; }
+    var t: int64 := self.rvFuseD(c);
+    if self.rvFuseOp(c + 1) != IRO_BR_FALSE || self.rvFuseS1(c + 1) != t { return; }
+    if self.rvFuseSingle(t) != c { return; }
+    if self.rvFuseOp(c + 4) != IRO_JMP { return; }
+    var l1: int64 := self.rvFuseIm(c + 1);
+    var l2: int64 := self.rvFuseIm(c + 4);
+    if self.rvFuseOp(c + 5) != IRO_LABEL || self.rvFuseIm(c + 5) != l1 { return; }
+    if self.rvFuseOp(c + 8) != IRO_LABEL || self.rvFuseIm(c + 8) != l2 { return; }
+    if self.rvFuseSpruenge(l1) != 1 || self.rvFuseSpruenge(l2) != 1 { return; }
+    // Arme: Ladebefehl (Variable/Konstante) -> Speicher in dieselbe Zielvariable
+    var k: int64 := c + 2;
+    while k <= c + 7 {
+      if k == c + 2 || k == c + 6 {
+        var ko: int64 := self.rvFuseOp(k);
+        if ko != IRO_LOAD_LOCAL && ko != IRO_CONST_INT { return; }
+        if self.rvFuseSingle(self.rvFuseD(k)) != k { return; }
+      }
+      if k == c + 3 || k == c + 7 {
+        if self.rvFuseOp(k) != IRO_STORE_LOCAL { return; }
+        if self.rvFuseS1(k) != self.rvFuseD(k - 1) { return; }
+      }
+      if k != c + 4 && k != c + 5 && peek64(self.fuseRec + k * 40 + 32) != 0 { return; }
+      k := k + 1;
+    }
+    var dst: int64 := self.rvFuseD(c + 3);
+    if self.rvFuseD(c + 7) != dst { return; }
+    // Operanden: jeweils Ladebefehl kurz vor dem Vergleich
+    var x: int64 := self.rvFuseS1(c);
+    var y: int64 := self.rvFuseS2(c);
+    var dx: int64 := self.rvFuseQuelle(x, c);
+    var dy: int64 := self.rvFuseQuelle(y, c);
+    if dx < 0 || dy < 0 { return; }
+    // Arm 1 (Bedingung wahr) holt x und Arm 2 y, oder umgekehrt
+    var armX: int64 := 0;
+    if self.rvFuseGleich(c + 2, dx) == 1 && self.rvFuseGleich(c + 6, dy) == 1 {
+      armX := 1;
+    } else if self.rvFuseGleich(c + 2, dy) == 1 && self.rvFuseGleich(c + 6, dx) == 1 {
+      armX := 0;
+    } else {
+      return;
+    }
+    // Arm 1 = x bei lessish: MIN; sonst MAX. Vorzeichenlos: MINU/MAXU.
+    var kind: int64 := 14;
+    if armX == lessish { kind := 13; }
+    if uns != 0 { kind := kind + 2; }
+    var ri: int64 := self.fuseRec + c * 40;
+    poke64(ri, kind);
+    poke64(ri + 8, x);
+    poke64(ri + 16, y);
+    poke64(ri + 24, dst);
+    var mi: int64 := c + 1;
+    while mi <= c + 7 {
+      if mi != c + 5 { poke64(self.fuseRec + mi * 40 + 32, 1); }
+      mi := mi + 1;
+    }
+  }
+
   fn rvFuseMatch(c: int64) {
     var op: int64 := self.rvFuseOp(c);
+    if op == IRO_CMP_LT || op == IRO_CMP_LE || op == IRO_CMP_GT || op == IRO_CMP_GE
+       || op == IRO_CMP_ULT || op == IRO_CMP_ULE || op == IRO_CMP_UGT || op == IRO_CMP_UGE {
+      self.rvFuseMinMax(c);
+      return;
+    }
     var a: int64 := self.rvFuseS1(c);
     var b: int64 := self.rvFuseS2(c);
     var done: int64 := 0;
@@ -2767,6 +2891,9 @@ pub type EmitRISCV64 = class {
     if op == IRO_XOR || op == IRO_BITAND || op == IRO_BITOR || op == IRO_BITXOR || op == IRO_NOT { return 1; }
     if op == IRO_BITNOT || op == IRO_SHL || op == IRO_SHR || op == IRO_SAR || op == IRO_LOAD_LOCAL { return 1; }
     if op == IRO_STORE_LOCAL || op == IRO_CMP_LT || op == IRO_CMP_EQ || op == IRO_CMP_NEQ { return 1; }
+    // #2883 MIN/MAX: alle Vergleiche schreiben ihr Ergebnis nur (kein Lesen des Ziels)
+    if op == IRO_CMP_LE || op == IRO_CMP_GT || op == IRO_CMP_GE { return 1; }
+    if op == IRO_CMP_ULT || op == IRO_CMP_ULE || op == IRO_CMP_UGT || op == IRO_CMP_UGE { return 1; }
     return 0;
   }
 
@@ -2801,7 +2928,14 @@ pub type EmitRISCV64 = class {
     if kind == 10 { base := 0x48005033; }                // BEXT
     if kind == 11 { base := 0x48005013; }                // BEXTI
     if kind == 12 { base := 0x0800003B; }                // ADD.UW
+    // #2883 MIN/MAX: R-Typ funct7 0x05, funct3 MIN 4, MAX 6, MINU 5, MAXU 7
+    if kind == 13 { base := 0x0A004033; }                // MIN
+    if kind == 14 { base := 0x0A006033; }                // MAX
+    if kind == 15 { base := 0x0A005033; }                // MINU
+    if kind == 16 { base := 0x0A007033; }                // MAXU
+    // MIN/MAX: Zielvariable steht in sh (der Muster-Kopf ist der Vergleich)
     var dest: int64 := self.getInstrDest(abs);
+    if kind >= 13 { dest := sh; }
     self.rv_loadSlot(la);
     if kind == 7 || kind == 8 || kind == 9 || kind == 11 {
       self.rv_e32(base | (RV_T0 << 7) | (RV_T0 << 15) | (sh << 20));
