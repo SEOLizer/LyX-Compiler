@@ -3,10 +3,11 @@
 #
 # Je Funktion wird die WIRKUNG am Erzeugnis gemessen, beide Seiten:
 #   DNSPrintIPV6        acht Gruppen in Hex, Sollwerte von Hand gerechnet
-#   SNMPSetOIDSubId     Wert landet im richtigen 8-Byte-Feld, Nachbarn unberuehrt
+#   SNMPSetOIDSubId     Wert landet im richtigen 8-Byte-Feld, Nachbarn unberuehrt;
+#                       ASN1EncodeOID liest die Werte (311 > 255 bleibt erhalten)
 #   GroupSetState       Bit gesetzt, dann wieder geloescht
 #   PdfEndXObject       gueltiges Handle 0, ungueltige Handles -1
-#   datetime %f         laut abgewiesen (-1), %S unveraendert
+#   datetime %f         000000 (Zeitstempel ist ganzzahlig, also exakt), %S unveraendert
 #   hl7 ACK MSH-10      eigene Zahl statt "ACK", MSA-2 echo der eingehenden ID
 #   SvgFeColorMatrix    saturate schreibt, matrix und unbekannter Typ -1
 # Entfernt (keine Aufrufer): TimerLoop, SvgGradientSpread, MongoPool. Dafuer
@@ -71,6 +72,28 @@ fn main(): int64 {
 }
 EOF
 
+# --- SNMP: OID-Kodierung ueber den Setter (Gegenrechnung von Hand) -----------
+# 1.3.6.1.4.1.311 nach X.690: 06 07 | 2B (=1*40+3) 06 01 04 01 | 82 37 (311 in
+# zwei Gruppen, Fortsetzungsbit auf dem ersten Byte).
+cat > "$TMP/asn.lyx" <<'EOF2'
+import std.net.asn1;
+import std.net.snmp;
+import std.io;
+fn main(): int64 {
+  var oid: int64 := SNMPCreateOID(7);
+  SNMPSetOIDSubId(oid, 0, 1); SNMPSetOIDSubId(oid, 1, 3); SNMPSetOIDSubId(oid, 2, 6);
+  SNMPSetOIDSubId(oid, 3, 1); SNMPSetOIDSubId(oid, 4, 4); SNMPSetOIDSubId(oid, 5, 1);
+  SNMPSetOIDSubId(oid, 6, 311);
+  var buf: int64 := alloc(64);
+  var n: int64 := ASN1EncodeOID(buf, 0, oid, 7);
+  PrintInt(n); Print("\n");
+  var i: int64 := 0;
+  while (i < n) { PrintInt(peek8(buf + i)); Print(" "); i += 1; }
+  Print("\n");
+  return 0;
+}
+EOF2
+
 # --- GroupSetState -----------------------------------------------------------
 cat > "$TMP/grp.lyx" <<'EOF'
 import std.lyxvision.group;
@@ -109,8 +132,11 @@ import std.io;
 fn main(): int64 {
   var buf: int64 := alloc(64);
   PrintLn(Format(0, "%S", buf as pchar));
-  PrintLn(Format(0, "%f", buf as pchar));
-  PrintLn(Format(0, "%H%f", buf as pchar));
+  var nf: int64 := Format(0, "%f", buf as pchar);
+  poke8(buf + nf, 0);
+  PrintLn(nf);
+  Print(buf as pchar);
+  Print("\n");
   return 0;
 }
 EOF
@@ -147,6 +173,12 @@ fn main(): int64 {
   return 0;
 }
 EOF
+
+if lauf asn; then
+  z() { sed -n "$1p" "$TMP/asn.out"; }
+  [ "$(z 1)" = 9 ] && ok "ASN1EncodeOID 1.3.6.1.4.1.311: 9 Byte" || no "ASN1 Laenge" "erhalten '$(z 1)'"
+  [ "$(z 2)" = "6 7 43 6 1 4 1 130 55 " ] && ok "ASN1EncodeOID 1.3.6.1.4.1.311 = 06 07 2B 06 01 04 01 82 37 (dezimal 6 7 43 6 1 4 1 130 55)" || no "ASN1 Bytes" "erhalten '$(z 2)'"
+else no "asn-Lauf" "$(cat "$TMP/asn.out")"; fi
 
 # --- Entfernte Namen ---------------------------------------------------------
 gone() { # name datei
@@ -186,8 +218,7 @@ else no "PdfEndXObject-Lauf" "$(cat "$TMP/pdfx.out")"; fi
 if lauf dt; then
   z() { sed -n "$1p" "$TMP/dt.out"; }
   [ "$(z 1)" = 2 ] && ok "datetime %S unveraendert (Laenge 2)" || no "datetime %S" "erhalten '$(z 1)'"
-  [ "$(z 2)" = -1 ] && ok "datetime %f: laut abgewiesen (-1)" || no "datetime %f" "erhalten '$(z 2)'"
-  [ "$(z 3)" = -1 ] && ok "datetime %H%f: laut abgewiesen (-1)" || no "datetime %H%f" "erhalten '$(z 3)'"
+  [ "$(z 2)" = 6 ] && [ "$(z 3)" = 000000 ] && ok "datetime %f: 000000 (Zeitstempel ganzzahlig, exakt)" || no "datetime %f" "erhalten '$(z 2)' / '$(z 3)'"
 else no "datetime-Lauf" "$(cat "$TMP/dt.out")"; fi
 if lauf hl7; then
   ack="$(cat "$TMP/hl7.out")"
