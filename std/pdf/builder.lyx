@@ -10,6 +10,10 @@ unit std.pdf.builder;
 import std.alloc;
 import std.pdf.objects;
 import std.pdf.compress;
+import std.crypto.aes;      // #3364: AESV2/AESV3
+import std.crypto.sha256;
+import std.crypto.sha512;   // #3364: Hash 2.B (R6)
+import std.crypto.rand;
 
 // ============================================================================
 // Document struct field offsets (mmap'd block, PDF_DOC_SIZE bytes)
@@ -33,7 +37,7 @@ pub con PDF_DOC_CURFONTIDX:       int64 := 712;   // int64[64]: current font ind
 pub con PDF_DOC_CURFONTSIZE100:   int64 := 1224;  // int64[64]: current font size ×100 per page
 pub con PDF_DOC_CURTEXTCOLOR:     int64 := 1736;  // int64[64]: current text color per page
 //   color encoding: bits 63..48 = r100, bits 47..32 = g100, bits 31..16 = b100
-pub con PDF_DOC_SIZE:             int64 := 4120;  // extended for #3060 (file ID)
+pub con PDF_DOC_SIZE:             int64 := 4128;  // extended for #3060 (file ID), #3364 (ENCEXT)
 
 // Image fields (offsets 2248..2319, within the 4096-byte doc block)
 pub con PDF_INITIAL_IMAGE_CAP:  int64 := 16;
@@ -232,6 +236,7 @@ pub con PDF_DOC_CONFORMANCE:      int64 := 4088;  // int64 0=none 1=A1b 2=A2b 3=
 pub con PDF_DOC_ICCPROFID:        int64 := 4096;  // int64 ICC profile stream PDF object ID
 pub con PDF_DOC_OUTINTENTID:      int64 := 4104;  // int64 OutputIntent dict PDF object ID
 pub con PDF_DOC_ENCFID:           int64 := 4112;  // int64* 16-byte file ID (/ID), #3060
+pub con PDF_DOC_ENCEXT:           int64 := 4120;  // int64* 80 Byte: /UE (32) /OE (32) /Perms (16), nur AESV3 (#3364)
 
 // TT font record layout (240 bytes each)
 pub con PDF_TT_DATA:              int64 := 0;    // int64* raw TTF bytes (mmap'd)
@@ -272,8 +277,8 @@ pub con PDF_TT_INITIAL_CAP:       int64 := 4;
 // Encryption type constants
 pub con PDF_ENC_NONE:             int64 := 0;
 pub con PDF_ENC_RC4_128:          int64 := 1;
-pub con PDF_ENC_AES128:           int64 := 2;   // nicht umgesetzt: PdfSetEncryption weist ab (-1)
-pub con PDF_ENC_AES256:           int64 := 3;   // nicht umgesetzt: PdfSetEncryption weist ab (-1)
+pub con PDF_ENC_AES128:           int64 := 2;   // V4/R4, CFM AESV2 (#3364)
+pub con PDF_ENC_AES256:           int64 := 3;   // V5/R6, CFM AESV3 (#3364)
 
 // Permission bit constants (OR together for PdfSetPermissions)
 pub con PDF_PERM_PRINT:           int64 := 4;     // bit 3
@@ -876,9 +881,11 @@ pub fn PdfFree(doc: int64): void {
   var encUkey: int64 := peek64(doc + PDF_DOC_ENCUKEY);
   if (encUpwd != 0) { free(encUpwd, 32); }
   if (encOpwd != 0) { free(encOpwd, 32); }
-  if (encFkey != 0) { free(encFkey, 16); }
-  if (encOkey != 0) { free(encOkey, 32); }
-  if (encUkey != 0) { free(encUkey, 32); }
+  if (encFkey != 0) { free(encFkey, 32); }
+  if (encOkey != 0) { free(encOkey, 48); }
+  if (encUkey != 0) { free(encUkey, 48); }
+  var encExt: int64 := peek64(doc + PDF_DOC_ENCEXT);
+  if (encExt != 0) { free(encExt, 80); }
   var encFid: int64 := peek64(doc + PDF_DOC_ENCFID);
   if (encFid != 0) { free(encFid, 16); }
 
@@ -1686,48 +1693,236 @@ fn _pdfEncryptStream(doc: int64, objId: int64, buf: int64, len: int64): void {
   free(objKey, 16);  free(state, 256);
 }
 
+// ============================================================================
+// #3364: AES (AESV2 = V4/R4, AESV3 = V5/R6)
+// ============================================================================
+
+// Laenge des Kennworts hinter _pdfPadPwd: das kleinste L, ab dem der Rest des
+// 32-Byte-Puffers die Auffuellung ist (32, wenn keiner). R6 rechnet mit dem
+// Kennwort OHNE Auffuellung.
+// shortcut: Kennwoerter ueber 32 Byte werden von PdfSetUserPassword schon gekuerzt
+// (R6 erlaubt 127); ein Kennwort, das auf einen Anfang der Auffuellung endet, wird
+// zu kurz erkannt. Upgrade: Rohkennwort mit Laenge im Dokument ablegen.
+fn _pdfRawPwdLen(padded: int64): int64 {
+  var pad: pchar := _pdfPadStr();
+  var l: int64 := 0;
+  while (l < 32) {
+    var same: int64 := 1;
+    var j: int64 := l;
+    while (j < 32) {
+      if (peek8(padded + j) != (StrCharAt(pad, j - l) & 0xFF)) { same := 0; break; }
+      j += 1;
+    }
+    if (same == 1) { return l; }
+    l += 1;
+  }
+  return 32;
+}
+
+// 1 bei Erfolg: n Zufallsbytes.
+fn _pdfRand(buf: int64, n: int64): int64 {
+  if (RandBytesExact(buf, n) == n) { return 1; }
+  return 0;
+}
+
+// AES-CBC OHNE Auffuellung (Laenge ein Vielfaches von 16): die Bibliothek haengt
+// immer einen Auffuellblock an, der hier verworfen wird -- der Rest ist davon
+// unabhaengig. key: 16 oder 32 Byte, iv: 16 Byte.
+fn _pdfAesCbcRaw(keyLen: int64, key: int64, iv: int64, src: int64, n: int64, dst: int64): void {
+  var tmp: int64 := alloc(n + 16);
+  if (tmp == 0) { return; }
+  if (keyLen == 32) { AES256CBCEncrypt(key as pchar, iv as pchar, src as pchar, n, tmp as pchar); }
+  else { AES128CBCEncrypt(key as pchar, iv as pchar, src as pchar, n, tmp as pchar); }
+  var i: int64 := 0;
+  while (i < n) { poke8(dst + i, peek8(tmp + i)); i += 1; }
+  free(tmp, n + 16);
+}
+
+// ISO 32000-2, Algorithmus 2.B (Hash fuer R6). pwd: pl Byte, salt: 8 Byte,
+// udata: ul Byte (0 oder 48). Ergebnis: 32 Byte nach out.
+fn _pdfHash2B(pwd: int64, pl: int64, salt: int64, udata: int64, ul: int64, out: int64): void {
+  var k: int64 := alloc(64);
+  var first: int64 := alloc(pl + 8 + ul);
+  var seg: int64 := pl + 64 + ul;                 // groesstmoegliches pwd + K + udata
+  var k1: int64 := alloc(64 * seg);
+  var e: int64 := alloc(64 * seg + 16);
+  if (k == 0 || first == 0 || k1 == 0 || e == 0) { return; }
+  var n: int64 := 0;
+  var i: int64 := 0;
+  while (i < pl) { poke8(first + n, peek8(pwd + i)); n += 1; i += 1; }
+  i := 0; while (i < 8) { poke8(first + n, peek8(salt + i)); n += 1; i += 1; }
+  i := 0; while (i < ul) { poke8(first + n, peek8(udata + i)); n += 1; i += 1; }
+  SHA256(first, n, k);
+  var klen: int64 := 32;
+  var round: int64 := 0;
+  var lastE: int64 := 0;
+  var go: int64 := 1;
+  while (go == 1) {
+    var sl: int64 := pl + klen + ul;
+    var o: int64 := 0;
+    i := 0; while (i < pl) { poke8(k1 + o, peek8(pwd + i)); o += 1; i += 1; }
+    i := 0; while (i < klen) { poke8(k1 + o, peek8(k + i)); o += 1; i += 1; }
+    i := 0; while (i < ul) { poke8(k1 + o, peek8(udata + i)); o += 1; i += 1; }
+    var r: int64 := 1;
+    while (r < 64) {
+      i := 0; while (i < sl) { poke8(k1 + r * sl + i, peek8(k1 + i)); i += 1; }
+      r += 1;
+    }
+    var total: int64 := 64 * sl;                    // Vielfaches von 64
+    _pdfAesCbcRaw(16, k, k + 16, k1, total, e);
+    var sum: int64 := 0;
+    i := 0; while (i < 16) { sum := sum + peek8(e + i); i += 1; }
+    var m: int64 := sum - (sum / 3) * 3;            // 256 = 1 (mod 3): Summe der Bytes genuegt
+    if (m == 0) { SHA256(e, total, k); klen := 32; }
+    else if (m == 1) { Sha384(e, total, k); klen := 48; }
+    else { Sha512(e, total, k); klen := 64; }
+    lastE := peek8(e + total - 1);
+    round += 1;
+    if (round >= 64 && lastE <= round - 32) { go := 0; }
+  }
+  i := 0; while (i < 32) { poke8(out + i, peek8(k + i)); i += 1; }
+  free(k, 64); free(first, pl + 8 + ul); free(k1, 64 * seg); free(e, 64 * seg + 16);
+}
+
+// R6: /U, /UE, /O, /OE, /Perms und der Dateischluessel (32 Zufallsbytes).
+fn _pdfPrepareAes256(doc: int64): void {
+  var fkey: int64 := alloc(32);
+  var oKey: int64 := alloc(48);
+  var uKey: int64 := alloc(48);
+  var ext:  int64 := alloc(80);
+  var salts: int64 := alloc(32);
+  var work: int64 := alloc(64);
+  var ik:   int64 := alloc(32);
+  var zeroIv: int64 := alloc(16);
+  if (fkey == 0 || oKey == 0 || uKey == 0 || ext == 0 || salts == 0 || work == 0 || ik == 0 || zeroIv == 0) { return; }
+  var z: int64 := 0; while (z < 16) { poke8(zeroIv + z, 0); z += 1; }
+  if (_pdfRand(fkey, 32) == 0 || _pdfRand(salts, 32) == 0) { return; }
+  // salts: Uvalidation 0..7, Ukey 8..15, Ovalidation 16..23, Okey 24..31
+  var upwdBuf: int64 := peek64(doc + PDF_DOC_ENCUPWD);
+  var opwdBuf: int64 := peek64(doc + PDF_DOC_ENCOPWD);
+  var ul: int64 := 0;
+  var ol: int64 := 0;
+  var ub: int64 := alloc(32); var ob: int64 := alloc(32);
+  if (ub == 0 || ob == 0) { return; }
+  if (upwdBuf != 0) { ul := _pdfRawPwdLen(upwdBuf); var q: int64 := 0; while (q < ul) { poke8(ub + q, peek8(upwdBuf + q)); q += 1; } }
+  ol := ul;
+  var q2: int64 := 0; while (q2 < ul) { poke8(ob + q2, peek8(ub + q2)); q2 += 1; }
+  if (opwdBuf != 0) {   // ohne Eigentuemerkennwort gilt das Benutzerkennwort (wie bei R3)
+    ol := _pdfRawPwdLen(opwdBuf); var q3: int64 := 0; while (q3 < ol) { poke8(ob + q3, peek8(opwdBuf + q3)); q3 += 1; }
+  }
+  // /U = Hash(upw, Uval) + Uval + Ukey ; /UE = AES-256-CBC(Hash(upw, Ukey), fkey)
+  _pdfHash2B(ub, ul, salts, 0, 0, work);
+  var i: int64 := 0;
+  while (i < 32) { poke8(uKey + i, peek8(work + i)); i += 1; }
+  i := 0; while (i < 16) { poke8(uKey + 32 + i, peek8(salts + i)); i += 1; }
+  _pdfHash2B(ub, ul, salts + 8, 0, 0, ik);
+  _pdfAesCbcRaw(32, ik, zeroIv, fkey, 32, ext);                 // /UE
+  // /O = Hash(opw, Oval, U) + Oval + Okey ; /OE = AES-256-CBC(Hash(opw, Okey, U), fkey)
+  _pdfHash2B(ob, ol, salts + 16, uKey, 48, work);
+  i := 0; while (i < 32) { poke8(oKey + i, peek8(work + i)); i += 1; }
+  i := 0; while (i < 16) { poke8(oKey + 32 + i, peek8(salts + 16 + i)); i += 1; }
+  _pdfHash2B(ob, ol, salts + 24, uKey, 48, ik);
+  _pdfAesCbcRaw(32, ik, zeroIv, fkey, 32, ext + 32);            // /OE
+  // /Perms: P (4 Byte LE), FFFFFFFF, 'T' (Metadaten verschluesselt), "adb", 4 Zufallsbytes; AES-256-ECB
+  var perms: int64 := peek64(doc + PDF_DOC_ENCPERMS);
+  poke8(work, perms & 0xFF); poke8(work + 1, (perms >> 8) & 0xFF);
+  poke8(work + 2, (perms >> 16) & 0xFF); poke8(work + 3, (perms >> 24) & 0xFF);
+  poke8(work + 4, 255); poke8(work + 5, 255); poke8(work + 6, 255); poke8(work + 7, 255);
+  poke8(work + 8, 84); poke8(work + 9, 97); poke8(work + 10, 100); poke8(work + 11, 98);
+  if (_pdfRand(work + 12, 4) == 0) { return; }
+  _pdfAesCbcRaw(32, fkey, zeroIv, work, 16, ext + 64);          // ein Block: CBC mit IV 0 == ECB
+  poke64(doc + PDF_DOC_ENCFKEY, fkey);
+  poke64(doc + PDF_DOC_ENCOKEY, oKey);
+  poke64(doc + PDF_DOC_ENCUKEY, uKey);
+  poke64(doc + PDF_DOC_ENCEXT, ext);
+  poke64(doc + PDF_DOC_ENCREADY, 1);
+  free(salts, 32); free(work, 64); free(ik, 32); free(zeroIv, 16); free(ub, 32); free(ob, 32);
+}
+
+// Verschluesselt len Byte ab src fuer Objekt objId (Strom oder Zeichenkette).
+// Rueckgabe: neuer Puffer (alloc, Groesse *outLen), 0 bei Fehler -- dann darf
+// NICHTS unverschluesselt ausgegeben werden. RC4: gleiche Laenge. AESV2/AESV3:
+// 16 Byte IV (Zufall) vorweg, dann CBC mit PKCS#5-Auffuellung; AESV2 rechnet den
+// Objektschluessel als MD5(Dateischluessel + Nr(3) + Gen(2) + "sAlT"), AESV3
+// nimmt den Dateischluessel selbst.
+fn _pdfEncBlob(doc: int64, objId: int64, src: int64, len: int64, outLen: int64): int64 {
+  var typ: int64 := peek64(doc + PDF_DOC_ENCTYPE);
+  var fk: int64 := peek64(doc + PDF_DOC_ENCFKEY);
+  if (fk == 0 || src == 0 || len <= 0) { return 0; }
+  if (typ == PDF_ENC_RC4_128) {
+    var rb: int64 := alloc(len);
+    if (rb == 0) { return 0; }
+    var ci: int64 := 0; while (ci < len) { poke8(rb + ci, peek8(src + ci)); ci += 1; }
+    _pdfEncryptStream(doc, objId, rb, len);
+    poke64(outLen, len);
+    return rb;
+  }
+  var padded: int64 := AESEncryptOutputSize(len);
+  var tot: int64 := 16 + padded;
+  var buf: int64 := alloc(tot);
+  if (buf == 0) { return 0; }
+  if (_pdfRand(buf, 16) == 0) { free(buf, tot); return 0; }
+  if (typ == PDF_ENC_AES256) {
+    AES256CBCEncrypt(fk as pchar, buf as pchar, src as pchar, len, (buf + 16) as pchar);
+  } else {
+    var tmp: int64 := alloc(32);
+    var ok: int64 := alloc(16);
+    if (tmp == 0 || ok == 0) { free(buf, tot); return 0; }
+    var ti: int64 := 0;
+    while (ti < 16) { poke8(tmp + ti, peek8(fk + ti)); ti += 1; }
+    poke8(tmp + 16, objId & 0xFF); poke8(tmp + 17, (objId >> 8) & 0xFF); poke8(tmp + 18, (objId >> 16) & 0xFF);
+    poke8(tmp + 19, 0); poke8(tmp + 20, 0);
+    poke8(tmp + 21, 115); poke8(tmp + 22, 65); poke8(tmp + 23, 108); poke8(tmp + 24, 84);   // "sAlT"
+    _md5(tmp, 25, ok);
+    AES128CBCEncrypt(ok as pchar, buf as pchar, src as pchar, len, (buf + 16) as pchar);
+    free(tmp, 32); free(ok, 16);
+  }
+  poke64(outLen, tot);
+  return buf;
+}
+
+// Hex <..> der n Byte ab src nach out, gibt die neue Position zurueck.
+fn _pdfHexAt(out: int64, pos: int64, src: int64, n: int64): int64 {
+  poke8(out + pos, 60); pos += 1;
+  var i: int64 := 0;
+  while (i < n) {
+    var b: int64 := peek8(src + i);
+    var hi: int64 := (b >> 4) & 0xF; var lo: int64 := b & 0xF;
+    if (hi < 10) { poke8(out + pos, 48 + hi); } else { poke8(out + pos, 55 + hi); } pos += 1;
+    if (lo < 10) { poke8(out + pos, 48 + lo); } else { poke8(out + pos, 55 + lo); } pos += 1;
+    i += 1;
+  }
+  poke8(out + pos, 62); pos += 1;
+  return pos;
+}
+
 // Encrypt string bytes and write as hex <..> to output buffer. Returns new pos.
 fn _pdfEncStr(out: int64, pos: int64, src: int64, len: int64, doc: int64, objId: int64): int64 {
-  var fileKey: int64 := peek64(doc + PDF_DOC_ENCFKEY);
-  if (fileKey == 0 || src == 0 || len <= 0) {
-    // Fallback: write unencrypted as literal
-    poke8(out+pos, 40); pos:=pos+1;
-    var fi: int64 := 0;
-    while (fi < len) { var fc: int64 := peek8(src+fi); if(fc==40||fc==41||fc==92){poke8(out+pos,92);pos:=pos+1;} poke8(out+pos,fc);pos:=pos+1;fi:=fi+1; }
-    poke8(out+pos, 41); pos:=pos+1;
+  if (peek64(doc + PDF_DOC_ENCFKEY) != 0 && src != 0 && len > 0) {
+    var lb: int64 := alloc(8);
+    if (lb == 0) { return pos; }
+    var enc: int64 := _pdfEncBlob(doc, objId, src, len, lb);
+    if (enc == 0) { free(lb, 8); return pos; }   // #3364: nie unverschluesselt
+    var el: int64 := peek64(lb);
+    pos := _pdfHexAt(out, pos, enc, el);
+    free(enc, el); free(lb, 8);
     return pos;
   }
-  var objKey: int64 := alloc(16);
-  var enc:    int64 := alloc(len);
-  var state:  int64 := alloc(256);
-  if (objKey == 0 || enc == 0 || state == 0) {
-    if (objKey != 0) { free(objKey, 16); }
-    if (enc    != 0) { free(enc, len); }
-    if (state  != 0) { free(state, 256); }
-    return pos;
-  }
-  var ci: int64 := 0;
-  while (ci < len) { poke8(enc+ci, peek8(src+ci)); ci:=ci+1; }
-  _pdfObjKey(fileKey, objId, objKey);
-  _rc4InitMod(state, objKey, 16);
-  _rc4Crypt(state, enc, len);
-  poke8(out+pos, 60); pos:=pos+1;  // '<'
-  var hi: int64 := 0;
-  while (hi < len) {
-    var hb: int64 := peek8(enc+hi);
-    var hn: int64 := (hb >> 4) & 0xF;  var hl: int64 := hb & 0xF;
-    if (hn < 10) { poke8(out+pos, 48+hn); } else { poke8(out+pos, 55+hn); } pos:=pos+1;
-    if (hl < 10) { poke8(out+pos, 48+hl); } else { poke8(out+pos, 55+hl); } pos:=pos+1;
-    hi += 1;
-  }
-  poke8(out+pos, 62); pos:=pos+1;  // '>'
-  free(objKey, 16);  free(enc, len);  free(state, 256);
+  // Leere Zeichenkette (oder kein Schluessel): als Literal.
+  poke8(out+pos, 40); pos:=pos+1;
+  var fi: int64 := 0;
+  while (fi < len) { var fc: int64 := peek8(src+fi); if(fc==40||fc==41||fc==92){poke8(out+pos,92);pos:=pos+1;} poke8(out+pos,fc);pos:=pos+1;fi:=fi+1; }
+  poke8(out+pos, 41); pos:=pos+1;
   return pos;
 }
 
 // PDF standard password padding string (32 bytes, Algorithm 2 step 1).
+fn _pdfPadStr(): pchar {
+  return "\x28\xBF\x4E\x5E\x4E\x75\x8A\x41\x64\x00\x4E\x56\xFF\xFA\x01\x08\x2E\x2E\x00\xB6\xD0\x68\x3E\x80\x2F\x0C\xA9\xFE\x64\x53\x69\x7A"c;
+}
+
 fn _pdfPadPwd(src: pchar, out: int64): void {
-  var pad: pchar := "\x28\xBF\x4E\x5E\x4E\x75\x8A\x41\x64\x00\x4E\x56\xFF\xFA\x01\x08\x2E\x2E\x00\xB6\xD0\x68\x3E\x80\x2F\x0C\xA9\xFE\x64\x53\x69\x7A"c;
+  var pad: pchar := _pdfPadStr();
   var srcLen: int64 := 0;
   if (src != 0) { srcLen := StrLen(src); if (srcLen > 32) { srcLen := 32; } }
   var i: int64 := 0;
@@ -1771,21 +1966,27 @@ fn _pdfPrepareEncryption(doc: int64): void {
     _pdfFileId(doc, fid);
     poke64(doc + PDF_DOC_ENCFID, fid);
   }
+  // Schluessel einer frueheren Berechnung (Kennwort/Typ danach geaendert) freigeben.
+  var oldF: int64 := peek64(doc + PDF_DOC_ENCFKEY); if (oldF != 0) { free(oldF, 32); poke64(doc + PDF_DOC_ENCFKEY, 0); }
+  var oldO: int64 := peek64(doc + PDF_DOC_ENCOKEY); if (oldO != 0) { free(oldO, 48); poke64(doc + PDF_DOC_ENCOKEY, 0); }
+  var oldU: int64 := peek64(doc + PDF_DOC_ENCUKEY); if (oldU != 0) { free(oldU, 48); poke64(doc + PDF_DOC_ENCUKEY, 0); }
+  var oldE: int64 := peek64(doc + PDF_DOC_ENCEXT);  if (oldE != 0) { free(oldE, 80); poke64(doc + PDF_DOC_ENCEXT, 0); }
+  if (peek64(doc + PDF_DOC_ENCTYPE) == PDF_ENC_AES256) { _pdfPrepareAes256(doc); return; }
   // Allocate output buffers
-  var fileKey: int64 := alloc(16);
-  var oKey:    int64 := alloc(32);
-  var uKey:    int64 := alloc(32);
+  var fileKey: int64 := alloc(32);
+  var oKey:    int64 := alloc(48);
+  var uKey:    int64 := alloc(48);
   var tmp:     int64 := alloc(128);
   var state:   int64 := alloc(256);
   if (fileKey==0||oKey==0||uKey==0||tmp==0||state==0) {
-    if(fileKey!=0){free(fileKey,16);} if(oKey!=0){free(oKey,32);} if(uKey!=0){free(uKey,32);}
+    if(fileKey!=0){free(fileKey,32);} if(oKey!=0){free(oKey,48);} if(uKey!=0){free(uKey,48);}
     if(tmp!=0){free(tmp,128);} if(state!=0){free(state,256);}
     return;
   }
   // --- Algorithm 3: Compute /O (owner key) ---
   var pwdBuf: int64 := alloc(32);
   if (pwdBuf == 0) {
-    free(fileKey,16);free(oKey,32);free(uKey,32);free(tmp,128);free(state,256);
+    free(fileKey,32);free(oKey,48);free(uKey,48);free(tmp,128);free(state,256);
     return;
   }
   // 3a: MD5(pad(ownerPassword)) × 51
@@ -1920,10 +2121,10 @@ pub fn PdfSetPermissions(doc: int64, flags: int64): void {
   poke64(doc + PDF_DOC_ENCREADY, 0);
 }
 
-// Enable encryption. Umgesetzt sind PDF_ENC_NONE und PDF_ENC_RC4_128. Alles
-// andere, also auch AES128/AES256, wird mit -1 abgewiesen und laesst den Typ
-// unveraendert (#3345: vorher still zu RC4-128 herabgestuft). Rueckgabe 0 bei
-// Erfolg. Call PdfSetUserPassword before PdfSave.
+// Enable encryption. Umgesetzt: PDF_ENC_NONE, PDF_ENC_RC4_128, PDF_ENC_AES128
+// (V4/R4, AESV2) und PDF_ENC_AES256 (V5/R6, AESV3; #3364). Alles andere wird mit
+// -1 abgewiesen und laesst den Typ unveraendert (#3345: nie still zu RC4
+// herabstufen). Rueckgabe 0 bei Erfolg. Call PdfSetUserPassword before PdfSave.
 pub fn PdfSetEncryption(doc: int64, encType: int64): int64 {
   if (doc == 0) { return -1; }
   if (encType == PDF_ENC_NONE) {
@@ -1931,8 +2132,8 @@ pub fn PdfSetEncryption(doc: int64, encType: int64): int64 {
     poke64(doc + PDF_DOC_ENCREADY, 0);
     return 0;
   }
-  if (encType != PDF_ENC_RC4_128) { return -1; }
-  poke64(doc + PDF_DOC_ENCTYPE, PDF_ENC_RC4_128);
+  if (encType != PDF_ENC_RC4_128 && encType != PDF_ENC_AES128 && encType != PDF_ENC_AES256) { return -1; }
+  poke64(doc + PDF_DOC_ENCTYPE, encType);
   // Default permissions: all allowed
   if (peek64(doc + PDF_DOC_ENCPERMS) == 0) {
     poke64(doc + PDF_DOC_ENCPERMS, 0xFFFFFFFC & 0xFFFFFFFF);
@@ -2137,7 +2338,9 @@ pub fn PdfSave(doc: int64, path: pchar): int64 {
   var pos: int64 := 0;
 
   // --- PDF header ---
-  pos := pdfStr(out, pos, "%PDF-1.4\n");
+  if (encType == PDF_ENC_AES256 && encReady != 0) { pos := pdfStr(out, pos, "%PDF-1.7\n"); }
+  else if (encType == PDF_ENC_AES128 && encReady != 0) { pos := pdfStr(out, pos, "%PDF-1.6\n"); }
+  else { pos := pdfStr(out, pos, "%PDF-1.4\n"); }
   poke8(out + pos, 37);   pos := pos + 1;
   poke8(out + pos, 0xE2); pos := pos + 1;
   poke8(out + pos, 0xE3); pos := pos + 1;
@@ -2796,13 +2999,27 @@ pub fn PdfSave(doc: int64, path: pchar): int64 {
     // WP-PDF-19: pre-compressed content (imported from another PDF)
     var precomp: int64 := peek64(peek64(doc + PDF_DOC_PAGEPRECOMP) + i * 8);
     if (precomp != 0 && clen > 0) {
-      pos := pdfStr(out, pos, "<< /Length ");
-      pos := pdfInt(out, pos, clen);
-      pos := pdfStr(out, pos, " /Filter /FlateDecode >>\nstream\n");
-      pos := pdfBytes(out, pos, cbuf, clen);
-      pos := pdfStr(out, pos, "\nendstream");
-      pos := pdfObjFtr(out, pos);
-      emitted := 1;
+      // #3364: auch der vorkomprimierte Inhalt wird verschluesselt (vorher nicht)
+      var pbuf: int64 := cbuf;
+      var plen: int64 := clen;
+      var pbox: int64 := 0;
+      var peOk: int64 := 1;
+      if (encType != PDF_ENC_NONE && encReady != 0) {
+        pbox := alloc(8);
+        pbuf := _pdfEncBlob(doc, contentId, cbuf, clen, pbox);
+        if (pbuf == 0) { peOk := 0; pbuf := cbuf; } else { plen := peek64(pbox); }
+      }
+      if (peOk == 1) {
+        pos := pdfStr(out, pos, "<< /Length ");
+        pos := pdfInt(out, pos, plen);
+        pos := pdfStr(out, pos, " /Filter /FlateDecode >>\nstream\n");
+        pos := pdfBytes(out, pos, pbuf, plen);
+        pos := pdfStr(out, pos, "\nendstream");
+        pos := pdfObjFtr(out, pos);
+        emitted := 1;
+      }
+      if (pbuf != cbuf) { free(pbuf, plen); }
+      if (pbox != 0) { free(pbox, 8); }
     }
     if (emitted == 0 && compression > 0 && clen > 0) {
       var maxOut: int64 := zlibMaxOutputSize(clen);
@@ -2810,34 +3027,48 @@ pub fn PdfSave(doc: int64, path: pchar): int64 {
       if (czbuf != 0) {
         var czlen: int64 := zlibCompress(cbuf, clen, czbuf);
         if (czlen > 0) {
-          if (encType != PDF_ENC_NONE && encReady != 0) { _pdfEncryptStream(doc, contentId, czbuf, czlen); }
-          pos := pdfStr(out, pos, "<< /Length ");
-          pos := pdfInt(out, pos, czlen);
-          pos := pdfStr(out, pos, " /Filter /FlateDecode >>\nstream\n");
-          pos := pdfBytes(out, pos, czbuf, czlen);
-          pos := pdfStr(out, pos, "\nendstream");
-          pos := pdfObjFtr(out, pos);
-          emitted := 1;
+          var zbuf: int64 := czbuf;
+          var zlen: int64 := czlen;
+          var zbox: int64 := 0;
+          var zOk: int64 := 1;
+          if (encType != PDF_ENC_NONE && encReady != 0) {
+            zbox := alloc(8);
+            zbuf := _pdfEncBlob(doc, contentId, czbuf, czlen, zbox);
+            if (zbuf == 0) { zOk := 0; zbuf := czbuf; } else { zlen := peek64(zbox); }
+          }
+          if (zOk == 1) {
+            pos := pdfStr(out, pos, "<< /Length ");
+            pos := pdfInt(out, pos, zlen);
+            pos := pdfStr(out, pos, " /Filter /FlateDecode >>\nstream\n");
+            pos := pdfBytes(out, pos, zbuf, zlen);
+            pos := pdfStr(out, pos, "\nendstream");
+            pos := pdfObjFtr(out, pos);
+            emitted := 1;
+          }
+          if (zbuf != czbuf) { free(zbuf, zlen); }
+          if (zbox != 0) { free(zbox, 8); }
         }
         free(czbuf, maxOut);
       }
     }
     if (emitted == 0) {
       var encBuf: int64 := cbuf;
+      var encLen: int64 := clen;
+      var encBox: int64 := 0;
       if (encType != PDF_ENC_NONE && encReady != 0 && clen > 0) {
-        encBuf := alloc(clen);
-        if (encBuf != 0) {
-          var eci: int64 := 0; while (eci < clen) { poke8(encBuf+eci, peek8(cbuf+eci)); eci:=eci+1; }
-          _pdfEncryptStream(doc, contentId, encBuf, clen);
-        } else { encBuf := cbuf; }
+        encBox := alloc(8);
+        encBuf := _pdfEncBlob(doc, contentId, cbuf, clen, encBox);
+        if (encBuf == 0) { encBuf := cbuf; encLen := 0; }   // #3364: nie unverschluesselt
+        else { encLen := peek64(encBox); }
       }
       pos := pdfStr(out, pos, "<< /Length ");
-      pos := pdfInt(out, pos, clen);
+      pos := pdfInt(out, pos, encLen);
       pos := pdfStr(out, pos, " >>\nstream\n");
-      if (clen > 0) { pos := pdfBytes(out, pos, encBuf, clen); }
+      if (encLen > 0) { pos := pdfBytes(out, pos, encBuf, encLen); }
       pos := pdfStr(out, pos, "endstream");
       pos := pdfObjFtr(out, pos);
-      if (encBuf != cbuf) { free(encBuf, clen); }
+      if (encBuf != cbuf) { free(encBuf, encLen); }
+      if (encBox != 0) { free(encBox, 8); }
     }
 
     i += 1;
@@ -3029,29 +3260,32 @@ pub fn PdfSave(doc: int64, path: pchar): int64 {
     var encPerms: int64 := peek64(doc + PDF_DOC_ENCPERMS);
     poke64(xrefs + encDictId * 8, pos);
     pos := pdfObjHdr(out, pos, encDictId);
-    pos := pdfStr(out, pos, "<< /Filter /Standard /V 2 /R 3 /Length 128 /P ");
+    if (encType == PDF_ENC_AES256) {
+      pos := pdfStr(out, pos, "<< /Filter /Standard /V 5 /R 6 /Length 256 /CF << /StdCF << /CFM /AESV3 /AuthEvent /DocOpen /Length 32 >> >> /StmF /StdCF /StrF /StdCF /P ");
+    } else if (encType == PDF_ENC_AES128) {
+      pos := pdfStr(out, pos, "<< /Filter /Standard /V 4 /R 4 /Length 128 /CF << /StdCF << /CFM /AESV2 /AuthEvent /DocOpen /Length 16 >> >> /StmF /StdCF /StrF /StdCF /P ");
+    } else {
+      pos := pdfStr(out, pos, "<< /Filter /Standard /V 2 /R 3 /Length 128 /P ");
+    }
     // /P ist eine VORZEICHENBEHAFTETE 32-Bit-Zahl (#3060).
     if (encPerms >= 0x80000000) { encPerms := encPerms - 0x100000000; }
     pos := pdfInt(out, pos, encPerms);
-    pos := pdfStr(out, pos, " /O <");
-    var oi: int64 := 0;
-    while (oi < 32) {
-      var ob: int64 := peek8(encOKey + oi);
-      var oh: int64 := (ob >> 4) & 0xF;  var ol: int64 := ob & 0xF;
-      if (oh < 10) { poke8(out+pos, 48+oh); } else { poke8(out+pos, 55+oh); } pos:=pos+1;
-      if (ol < 10) { poke8(out+pos, 48+ol); } else { poke8(out+pos, 55+ol); } pos:=pos+1;
-      oi += 1;
+    var ovLen: int64 := 32;
+    if (encType == PDF_ENC_AES256) { ovLen := 48; }   // R6: Hash + Validation Salt + Key Salt
+    pos := pdfStr(out, pos, " /O ");
+    pos := _pdfHexAt(out, pos, encOKey, ovLen);
+    pos := pdfStr(out, pos, " /U ");
+    pos := _pdfHexAt(out, pos, encUKey, ovLen);
+    if (encType == PDF_ENC_AES256) {
+      var encExtP: int64 := peek64(doc + PDF_DOC_ENCEXT);
+      pos := pdfStr(out, pos, " /OE ");
+      pos := _pdfHexAt(out, pos, encExtP + 32, 32);
+      pos := pdfStr(out, pos, " /UE ");
+      pos := _pdfHexAt(out, pos, encExtP, 32);
+      pos := pdfStr(out, pos, " /Perms ");
+      pos := _pdfHexAt(out, pos, encExtP + 64, 16);
     }
-    pos := pdfStr(out, pos, "> /U <");
-    var ui: int64 := 0;
-    while (ui < 32) {
-      var ub: int64 := peek8(encUKey + ui);
-      var uh: int64 := (ub >> 4) & 0xF;  var ul2: int64 := ub & 0xF;
-      if (uh < 10) { poke8(out+pos, 48+uh); } else { poke8(out+pos, 55+uh); } pos:=pos+1;
-      if (ul2 < 10) { poke8(out+pos, 48+ul2); } else { poke8(out+pos, 55+ul2); } pos:=pos+1;
-      ui += 1;
-    }
-    pos := pdfStr(out, pos, "> >>");
+    pos := pdfStr(out, pos, " >>");
     pos := pdfObjFtr(out, pos);
   }
 
