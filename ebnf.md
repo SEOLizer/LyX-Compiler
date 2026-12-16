@@ -651,6 +651,7 @@ PrimaryType         = BuiltinType
                     | MethodPtrType ;
 
 GenericTypeRef      = Ident "<" TypeArgList ">" ;   (* #2134, siehe TypeDecl *)
+ImplName            = Ident | GenericTypeRef ;       (* #3278, Eintrag der implements-Liste *)
 
 BuiltinType         = "bool"
                     | BaseIntType
@@ -873,7 +874,7 @@ vom Anfang des Structs, kein Bit-Offset. (#1084)
 ClassDef            = [ "abstract" ]
                       "class"
                       [ "extends" Type ]
-                      [ "implements" ImplName { "," ImplName } ]   (* #3278: ImplName = Ident | GenericTypeRef *)
+                      [ "implements" ImplName { "," ImplName } ]   (* #3278 *)
                       "{"
                       { ClassMember }
                       "}" ;

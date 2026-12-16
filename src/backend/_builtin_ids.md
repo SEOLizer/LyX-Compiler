@@ -723,7 +723,7 @@ anderer Schnitt, keine Luecke.
 Semantik, SEQ_CST-Zusage und Fence-Abbildung je Ziel: `doc/atomics.md`. Die
 Zeilen in `tests/builtin-backend-allow.txt` sind der gemessene Abdeckungsstand.
 
-| ID | Bedeutung | Builtin | Abdeckung |
+| ID | Bedeutung | Aufruf | Abdeckung |
 |---|---|---|---|
 | 240 | Spinschleifen-Hinweis | `cpu_pause` | x86 PAUSE, lyxos, arm64 YIELD, riscv PAUSE (Zihintpause, HINT); arm_cm/xtensa/wasm32 abgewiesen |
 | 246 | Store-Store-Fence | `fence_sfence` | x86 SFENCE, arm64 DMB ST, riscv FENCE w,w |

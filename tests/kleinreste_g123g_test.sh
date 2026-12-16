@@ -28,8 +28,8 @@ uebers() {
 fall() {
   local n="$1" t="$2" erw="$3" was="$4" ausf=""
   case "$t" in
-    arm64)  [ -n "$QEMU_ARM64" ]   || { bad "$was (qemu-arm64 fehlt -- NICHT gemessen)"; return; }; ausf="$QEMU_ARM64";;
-    riscv)  [ -n "$QEMU_RISCV64" ] || { bad "$was (qemu-riscv64 fehlt -- NICHT gemessen)"; return; }; ausf="$QEMU_RISCV64";;
+    arm64)  [ -n "$QEMU_ARM64" ]   || { bad "$was (arm64-Emulator fehlt -- NICHT gemessen)"; return; }; ausf="$QEMU_ARM64";;
+    riscv)  [ -n "$QEMU_RISCV64" ] || { bad "$was (riscv64-Emulator fehlt -- NICHT gemessen)"; return; }; ausf="$QEMU_RISCV64";;
   esac
   uebers "$n" "$t"
   if [ "$RC" != "0" ]; then bad "$was (uebersetzt nicht: $(grep -m1 -iE 'error|kann' "$TMP/$n.log" | cut -c1-120))"; return; fi

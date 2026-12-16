@@ -14,6 +14,7 @@
 # importierte (aa, ruft bb) tut es weiterhin. Ohne qemu entfaellt der Laufzeitteil.
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/tests/lib/qemu.sh"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
@@ -36,8 +37,8 @@ baum() { # ziel -> $TMP/t_<ziel>
 }
 
 for z in arm64 riscv64; do
-  case $z in arm64) Q=qemu-aarch64 ;; riscv64) Q=qemu-riscv64 ;; esac
-  if ! command -v $Q >/dev/null 2>&1; then echo "SKIP $z: $Q fehlt"; continue; fi
+  case $z in arm64) Q="$QEMU_ARM64" ;; riscv64) Q="$QEMU_RISCV64" ;; esac
+  if [ -z "$Q" ]; then echo "SKIP $z: Emulator fehlt"; continue; fi
   baum $z || continue
   if ! "$LYXC" --std-path="$TMP/t_$z" --target=$z "$TMP/m.lyx" -o "$TMP/m_$z" >"$TMP/log" 2>&1; then no "$z: Uebersetzung" "$(grep -i error "$TMP/log" | head -1)"; continue; fi
   got="$(timeout 20 $Q "$TMP/m_$z" 2>&1 | tr '\n' ' ')"

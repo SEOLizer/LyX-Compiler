@@ -13,6 +13,7 @@ set -u
 cd "$(dirname "$0")/.."
 LYXC=${LYXC:-./lyxc}
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"
+. "$(dirname "$0")/lib/qemu.sh"
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 PASS=0; FAIL=0
 ok()  { echo "PASS: $1"; PASS=$((PASS+1)); }
@@ -65,8 +66,8 @@ lauf() { # name ziel runner
   if [ "$o" = "$ERW" ]; then ok "$n"; else bad "$n (erwartet '$ERW', erhalten '$o')"; fi
 }
 lauf "x86-64" x86 ""
-command -v qemu-aarch64 >/dev/null && lauf "arm64 (IR-Weg)" arm64 qemu-aarch64
-command -v qemu-riscv64 >/dev/null && lauf "riscv64 (IR-Weg)" riscv64 qemu-riscv64
+[ -n "$QEMU_ARM64" ] && lauf "arm64 (IR-Weg)" arm64 "$QEMU_ARM64"
+[ -n "$QEMU_RISCV64" ] && lauf "riscv64 (IR-Weg)" riscv64 "$QEMU_RISCV64"
 
 echo "PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]

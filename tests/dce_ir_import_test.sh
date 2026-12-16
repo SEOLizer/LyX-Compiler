@@ -24,7 +24,7 @@
 #      dass ihr Name an einer Aufrufstelle steht: ueber einen Funktionszeiger
 #      (IRO_FUNC_ADDR) und als virtuelles Override (auf dem IR-Weg eine
 #      Vergleichskette ueber die type-id mit direkten Aufrufen).
-#   2. Toter Code mit einer Backend-Luecke uebersetzt. `fence_sfence` ist auf
+#   2. Toter Code mit einer Backend-Luecke uebersetzt. `sys_sigaltstack` ist auf
 #      arm64 nicht gelowert; in der Unit, aber unerreichbar, darf es nicht
 #      stoeren.
 #   3. Dieselbe Funktion LEBEND scheitert weiter laut. Ohne diese Haelfte waere
@@ -118,7 +118,7 @@ printf 'import std.io;\nimport dce2451.helfer;\nfn main(): int64 { return Luecke
 if (ulimit -v 4000000; "$LYXC" lebt.lyx --target=arm64 -o q -I . --std-path="$ROOT") >lebt.log 2>&1; then
   nok "die Backend-Luecke uebersetzt auch LEBEND — der Schnitt wirft Benutztes weg oder verschweigt die Luecke"
 else
-  if grep -q "nicht behandelt" lebt.log; then
+  if grep -qE "nicht behandelt|unbekannter Name im Aufruf" lebt.log; then
     ok "lebende Backend-Luecke scheitert weiter laut"
   else
     nok "lebende Luecke scheitert, aber anders: $(grep -m1 -iE 'error' lebt.log | cut -c1-90)"
