@@ -56,9 +56,15 @@ python3 -I "$ROOT/tests/net/ldap_tls_server_3328.py" tls   "$TMP/tlsport"   "$TM
 PIDS="$PIDS $!"
 python3 -I "$ROOT/tests/net/ldap_tls_server_3328.py" plain "$TMP/plainport" "$TMP/plain.log" &
 PIDS="$PIDS $!"
-for _ in $(seq 1 100); do [ -s "$TMP/tlsport" ] && [ -s "$TMP/plainport" ] && break; sleep 0.05; done
+# Zwei weitere Klartext-Gegenstellen fuer die Abweisungen ohne Host / ohne Store.
+python3 -I "$ROOT/tests/net/ldap_tls_server_3328.py" plain "$TMP/plainport2" "$TMP/plain2.log" &
+PIDS="$PIDS $!"
+python3 -I "$ROOT/tests/net/ldap_tls_server_3328.py" plain "$TMP/plainport3" "$TMP/plain3.log" &
+PIDS="$PIDS $!"
+for _ in $(seq 1 100); do [ -s "$TMP/tlsport" ] && [ -s "$TMP/plainport" ] && [ -s "$TMP/plainport2" ] && [ -s "$TMP/plainport3" ] && break; sleep 0.05; done
 tlsport="$(cat "$TMP/tlsport" 2>/dev/null)"; plainport="$(cat "$TMP/plainport" 2>/dev/null)"
-if [ -z "$tlsport" ] || [ -z "$plainport" ]; then
+plainport2="$(cat "$TMP/plainport2" 2>/dev/null)"; plainport3="$(cat "$TMP/plainport3" 2>/dev/null)"
+if [ -z "$tlsport" ] || [ -z "$plainport" ] || [ -z "$plainport2" ] || [ -z "$plainport3" ]; then
   no "Gegenstellen" "kein Port"; echo "=== $PASS PASS, $FAIL FAIL ==="; exit 1
 fi
 
@@ -67,11 +73,15 @@ PIDS="$PIDS $!"
 for _ in $(seq 1 100); do [ -s "$TMP/proxyport" ] && break; sleep 0.05; done
 proxyport="$(cat "$TMP/proxyport" 2>/dev/null)"
 
-out="$(LDAP_TLS_PORT="$proxyport" LDAP_PLAIN_PORT="$plainport" LDAP_CA_DER="$TMP/ca.der" timeout 60 "$TMP/ldap" 2>&1)"
+out="$(ulimit -v 4000000; LDAP_TLS_PORT="$proxyport" LDAP_PLAIN_PORT="$plainport" LDAP_PLAIN_PORT2="$plainport2" LDAP_PLAIN_PORT3="$plainport3" LDAP_CA_DER="$TMP/ca.der" timeout 60 "$TMP/ldap" 2>&1)"
 rc=$?
 [ "$rc" -ge 128 ] && no "Lauf" "rc=$rc (Signal)"
 wait $PIDS 2>/dev/null; PIDS=""
 
+grep -q "^ldaps search ueber TLS: OK$" <<<"$out" && grep -q "TLS search-anfrage=True" "$TMP/tls.log" && ok "LDAPS: Suche ueber dieselbe TLS-Verbindung" || no "LDAPS Suche" "$out"
+grep -q "^ohne Host: abgewiesen: OK$" <<<"$out" && grep -q "^ohne Host: Socket zu: OK$" <<<"$out" && grep -q "^ohne Host: kein Bind gesendet: OK$" <<<"$out" && ok "ohne Host: abgewiesen, Socket zu, kein Bind" || no "ohne Host" "$out"
+grep -q "^ohne Store: abgewiesen: OK$" <<<"$out" && grep -q "^ohne Store: Socket zu: OK$" <<<"$out" && grep -q "^ohne Store: kein Bind gesendet: OK$" <<<"$out" && ok "ohne Store: abgewiesen, Socket zu, kein Bind" || no "ohne Store" "$out"
+grep -q "PLAIN bytes=0 " "$TMP/plain2.log" && grep -q "PLAIN bytes=0 " "$TMP/plain3.log" && ok "Klartext-Gegenstellen ohne Host/Store: 0 Bytes empfangen" || no "Klartext-Bytes" "$(cat "$TMP/plain2.log" "$TMP/plain3.log" 2>/dev/null)"
 grep -q "^modify op 5 abgewiesen: OK$" <<<"$out"   && ok "Lyx: unbekannte Operation abgewiesen" || no "op 5" "$out"
 grep -q "^modify Laenge lang: OK$"      <<<"$out"   && ok "Lyx: lange BER-Laenge" || no "lange Laenge" "$out"
 grep -q "^ldaps handschlag: OK$"        <<<"$out"   && ok "LDAPS: Handschlag gegen Gegenstelle" || no "Handschlag" "$out"

@@ -16,6 +16,9 @@ import sys
 PASSWORT = b"geheim123"
 ANTWORT_BIND_OK = bytes([0x30, 0x0c, 0x02, 0x01, 0x00,
                          0x61, 0x07, 0x0a, 0x01, 0x00, 0x04, 0x00, 0x04, 0x00])
+# SearchResultDone (0x65), Ergebnis 0 -- antwortet auf die SearchRequest (#3328).
+ANTWORT_SEARCH_DONE = bytes([0x30, 0x0c, 0x02, 0x01, 0x00,
+                             0x65, 0x07, 0x0a, 0x01, 0x00, 0x04, 0x00, 0x04, 0x00])
 
 
 def lies_ldap(verb):
@@ -87,6 +90,13 @@ def main():
             antwort = bytearray(ANTWORT_BIND_OK)
             if len(nachricht) > 4:
                 antwort[4] = nachricht[4]
+            conn.sendall(bytes(antwort))
+            # Zweite Nachricht: Suche (SearchRequest, Anwendung 3 = 0x63).
+            such = lies_ldap(conn)
+            log.write(f"TLS search-anfrage={len(such) > 5 and such[5] == 0x63}\n")
+            antwort = bytearray(ANTWORT_SEARCH_DONE)
+            if len(such) > 4:
+                antwort[4] = such[4]
             conn.sendall(bytes(antwort))
         except (ssl.SSLError, OSError) as e:
             log.write(f"TLS fehler={type(e).__name__}\n")
