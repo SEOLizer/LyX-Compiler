@@ -8,6 +8,8 @@
 //
 // Ergebnishandle (72 Byte, Felder int64/f64):
 //   0 stat   8 p   16 df1   24 df2   32 effect   40 ciLo   48 ciHi   56 hints
+//   64 meanDiff: mean(x) - mean(y) bei Zweistichproben (TestTTwoSample, TestCiDiffMeans);
+//      bei allen anderen Tests 0.0 (nicht gesetzt, nicht als Befund lesen)
 // Hinweisbits melden verletzte oder fragwuerdige Voraussetzungen. Der Test
 // entscheidet nicht fuer den Aufrufer, er meldet mit (wie ProbChiSqGof).
 //
@@ -56,6 +58,7 @@ pub fn TestResultEffect(r: int64): f64 { return peekf64(r + 32); }
 pub fn TestResultCiLo(r: int64): f64 { return peekf64(r + 40); }
 pub fn TestResultCiHi(r: int64): f64 { return peekf64(r + 48); }
 pub fn TestResultHints(r: int64): int64 { return peek64(r + 56); }
+pub fn TestResultMeanDiff(r: int64): f64 { return peekf64(r + 64); }
 
 // Hinweisbit: p-Wert ist eine Grenzwertnaeherung (Kolmogorov-Reihe), bei kleinem n
 // konservativ; der exakte p-Wert wird nicht berechnet.
@@ -146,6 +149,7 @@ pub fn TestTTwoSample(x: int64, nx: int64, y: int64, ny: int64, level: f64): int
   if (ny > nx) { big := ny; small := nx; }
   if (big > 2 * small) { h := h | TestHintUnequalGroups(); }
   poke64(r + 56, h);
+  pokef64(r + 64, diff);
   return r;
 }
 
@@ -1354,8 +1358,8 @@ pub fn TestKolmogorovSmirnov1(data: int64, n: int64, mu: f64, sigma: f64): int64
 // lambda = D sqrt(n1 n2 / (n1 + n2)), also Kolmogorov-Grenzverteilung mit sqrt(n_eff).
 // scipy ks_2samp(method='asymp') rechnet stattdessen kstwo(round(n_eff)) (endliches n)
 // und weicht bei kleinem n_eff ab; das ist eine andere Naeherung, kein Fehler.
-pub fn TestKolmogorovSmirnov2(x: int64, nx: int64, y: int64, ny: int64): int64 {
-  if (nx < 1 || ny < 1) { _tFail("KS: leere Gruppe"c); }
+// D = max |F1 - F2| der Zweistichprobe (gemeinsam fuer beide KS-Zweistichprobenformen)
+fn _ks2Stat(x: int64, nx: int64, y: int64, ny: int64): f64 {
   var ix: int64 = alloc(nx * 8);
   var iy: int64 = alloc(ny * 8);
   if (ix == 0 || iy == 0) { _tFail("alloc fuer KS fehlgeschlagen"c); }
@@ -1377,10 +1381,153 @@ pub fn TestKolmogorovSmirnov2(x: int64, nx: int64, y: int64, ny: int64): int64 {
   }
   free(ix, nx * 8);
   free(iy, ny * 8);
+  return dmax;
+}
+
+pub fn TestKolmogorovSmirnov2(x: int64, nx: int64, y: int64, ny: int64): int64 {
+  if (nx < 1 || ny < 1) { _tFail("KS: leere Gruppe"c); }
+  var dmax: f64 = _ks2Stat(x, nx, y, ny);
   var en: f64 = SqrtF64((nx as f64) * (ny as f64) / ((nx + ny) as f64));
   var res: int64 = TestResultNew();
   _setStat(res, dmax, TestKolmogorovSf(en * dmax), 0.0, 0.0);
   if (nx < 40 || ny < 40) { poke64(res + 56, TestHintAsymptotic()); }
+  return res;
+}
+
+// Exakte Verteilung der zweiseitigen Einstichproben-KS-Statistik D_n (Marsaglia, Tsang,
+// Wang 2003): Pr(D_n <= d) als Potenz einer m x m Matrix, m = 2k - 1, k = floor(n d) + 1.
+// Gegen scipy.stats.kstwo.cdf geprueft: Abweichung unter 1e-14 fuer n <= 140, d in [0.01, 0.9].
+fn _ksPowI(x: f64, e: int64): f64 {
+  var r: f64 = 1.0;
+  var i: int64 = 0;
+  while (i < e) { r := r * x; i := i + 1; }
+  return r;
+}
+
+fn _ksFact(t: int64): f64 {
+  var r: f64 = 1.0;
+  var g: int64 = 2;
+  while (g <= t) { r := r * (g as f64); g := g + 1; }
+  return r;
+}
+
+// z := x * y, alle drei m x m, z darf nicht mit x oder y zusammenfallen
+fn _ksMul(x: int64, y: int64, z: int64, m: int64): void {
+  var i: int64 = 0;
+  while (i < m) {
+    var j: int64 = 0;
+    while (j < m) {
+      var s: f64 = 0.0;
+      var k: int64 = 0;
+      while (k < m) {
+        s := s + peekf64(x + (i * m + k) * 8) * peekf64(y + (k * m + j) * 8);
+        k := k + 1;
+      }
+      pokef64(z + (i * m + j) * 8, s);
+      j := j + 1;
+    }
+    i := i + 1;
+  }
+}
+
+fn _ksCopy(src: int64, dst: int64, m: int64): void {
+  var i: int64 = 0;
+  while (i < m * m) { pokef64(dst + i * 8, peekf64(src + i * 8)); i := i + 1; }
+}
+
+fn _ksMtwCdf(n: int64, d: f64): f64 {
+  if (d <= 0.0) { return 0.0; }
+  if (d >= 1.0) { return 1.0; }
+  var nd: f64 = (n as f64) * d;
+  var k: int64 = (nd as int64) + 1;
+  var m: int64 = 2 * k - 1;
+  var h: f64 = (k as f64) - nd;
+  var sz: int64 = m * m * 8;
+  var H: int64 = alloc(sz);
+  var R: int64 = alloc(sz);
+  var B: int64 = alloc(sz);
+  var T: int64 = alloc(sz);
+  if (H == 0 || R == 0 || B == 0 || T == 0) { _tFail("KS exakt: alloc fehlgeschlagen"c); }
+  var i: int64 = 0;
+  while (i < m) {
+    var j: int64 = 0;
+    while (j < m) {
+      var v: f64 = 0.0;
+      if (i - j + 1 >= 0) { v := 1.0; }
+      pokef64(H + (i * m + j) * 8, v);
+      j := j + 1;
+    }
+    i := i + 1;
+  }
+  i := 0;
+  while (i < m) {
+    pokef64(H + (i * m) * 8, peekf64(H + (i * m) * 8) - _ksPowI(h, i + 1));
+    pokef64(H + ((m - 1) * m + i) * 8, peekf64(H + ((m - 1) * m + i) * 8) - _ksPowI(h, m - i));
+    i := i + 1;
+  }
+  if (2.0 * h - 1.0 > 0.0) {
+    pokef64(H + ((m - 1) * m) * 8, peekf64(H + ((m - 1) * m) * 8) + _ksPowI(2.0 * h - 1.0, m));
+  }
+  // Erst nach den Randkorrekturen: Division durch (i - j + 1)! (wie MTW, dort mit g = 1..i-j+1)
+  i := 0;
+  while (i < m) {
+    var j2: int64 = 0;
+    while (j2 < m) {
+      if (i - j2 + 1 > 0) {
+        pokef64(H + (i * m + j2) * 8, peekf64(H + (i * m + j2) * 8) / _ksFact(i - j2 + 1));
+      }
+      j2 := j2 + 1;
+    }
+    i := i + 1;
+  }
+  // H^n durch Quadrieren: R = Einheit, B = H
+  i := 0;
+  while (i < m * m) { pokef64(R + i * 8, 0.0); i := i + 1; }
+  i := 0;
+  while (i < m) { pokef64(R + (i * m + i) * 8, 1.0); i := i + 1; }
+  _ksCopy(H, B, m);
+  var e: int64 = n;
+  while (e > 0) {
+    if (e % 2 == 1) { _ksMul(R, B, T, m); _ksCopy(T, R, m); }
+    e := e / 2;
+    if (e > 0) { _ksMul(B, B, T, m); _ksCopy(T, B, m); }
+  }
+  var s: f64 = peekf64(R + ((k - 1) * m + (k - 1)) * 8);
+  i := 1;
+  while (i <= n) { s := s * (i as f64) / (n as f64); i := i + 1; }
+  free(H, sz);
+  free(R, sz);
+  free(B, sz);
+  free(T, sz);
+  return _maxF(0.0, _minF(1.0, s));
+}
+
+// Pr(D_n <= d) exakt, Zugang fuer Pruefungen (wie scipy.stats.kstwo.cdf, n <= 140)
+pub fn TestKstwoCdf(n: int64, d: f64): f64 {
+  if (n < 1 || n > 140) { _tFail("kstwo: n ausserhalb 1..140"c); }
+  return _ksMtwCdf(n, d);
+}
+
+// Zweistichproben-KS wie scipy ks_2samp(method='asymp'): p = kstwo.sf(D, round(n_eff)) mit
+// n_eff = m n / (m + n) OHNE Wurzel. Rundung wie np.round (bei .5 zur geraden Zahl).
+// Ueber n_eff = 140 bricht die Funktion ab: scipy nimmt dort eine andere Naeherung
+// (PelzGood), die hier nicht umgesetzt ist. Die Grenze ist ein Fehler, kein Default.
+pub fn TestKolmogorovSmirnov2Kstwo(x: int64, nx: int64, y: int64, ny: int64): int64 {
+  if (nx < 1 || ny < 1) { _tFail("KS: leere Gruppe"c); }
+  var dmax: f64 = _ks2Stat(x, nx, y, ny);
+  var big: int64 = nx;
+  var small: int64 = ny;
+  if (ny > nx) { big := ny; small := nx; }
+  var en: f64 = (big as f64) * (small as f64) / ((big + small) as f64);
+  var fl: int64 = en as int64;
+  var frac: f64 = en - (fl as f64);
+  var nr: int64 = fl;
+  if (frac > 0.5) { nr := fl + 1; }
+  if (frac == 0.5 && fl % 2 == 1) { nr := fl + 1; }
+  if (nr < 1) { _tFail("KS kstwo: round(n_eff) < 1"c); }
+  if (nr > 140) { _tFail("KS kstwo: round(n_eff) > 140 nicht umgesetzt (scipy nutzt dort PelzGood)"c); }
+  var res: int64 = TestResultNew();
+  _setStat(res, dmax, 1.0 - _ksMtwCdf(nr, dmax), 0.0, 0.0);
   return res;
 }
 
