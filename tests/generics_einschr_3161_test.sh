@@ -313,6 +313,22 @@ fn main(): int64 {
 EOF
 laut "(10) generisches Interface: Methode fehlt" giface_neg.lyx "Methode fehlt"
 
+# ── (12) #3278: `implements Iter<int64>` mit Typargument in der Klassenliste ─
+cat > "$TMP/impl_ta.lyx" <<'EOF'
+type Iter<T> = interface { fn Naechster(): T; };
+type Z = class implements Iter<int64> { n: int64; fn Naechster(): int64 { self.n += 1; return self.n; } };
+fn Lauf(it: Iter<int64>): int64 { return it.Naechster() + it.Naechster(); }
+fn main(): int64 {
+  var z: Z := new Z();
+  PrintLn(StrFromInt(Lauf(z)));
+  return 0;
+}
+EOF
+laeuft "(12) implements Iter<int64>: Aufruf ueber die Schnittstelle" impl_ta.lyx "3|"
+# Gegenseite: die Klasse nennt das Interface, hat die Methode aber nicht -> laut
+sed 's/fn Naechster(): int64 { self.n += 1; return self.n; }/fn Anders(): int64 { return 1; }/' "$TMP/impl_ta.lyx" > "$TMP/impl_ta_neg.lyx"
+laut "(12b) implements Iter<int64> ohne die Methode" impl_ta_neg.lyx "Naechster"
+
 echo
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]

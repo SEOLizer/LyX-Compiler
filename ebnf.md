@@ -869,7 +869,7 @@ vom Anfang des Structs, kein Bit-Offset. (#1084)
 ClassDef            = [ "abstract" ]
                       "class"
                       [ "extends" Type ]
-                      [ "implements" Ident { "," Ident } ]
+                      [ "implements" ImplName { "," ImplName } ]   (* #3278: ImplName = Ident | GenericTypeRef *)
                       "{"
                       { ClassMember }
                       "}" ;
