@@ -7,6 +7,7 @@
 // Public API:
 //   AWSSignCtx        — signing context struct
 //   SigV4Sign(ctx)    — compute Authorization header, write into ctx.authHeader
+//   SigV4SignExtra(ctx, extra, n) — wie SigV4Sign, dazu Zusatzkopfzeilen (#3331)
 //   SigV4SignQuery(ctx) → pchar  — presigned URL query string (alloc'd)
 //   SigV4DateNow(dateBuf, dateTimeBuf) — fill date buffers from system clock
 @capabilities([system.time])
@@ -176,6 +177,37 @@ fn deriveSigningKey(secretKey: pchar, date: pchar, region: pchar, service: pchar
 // ── Main signing function ─────────────────────────────────────────────────────
 
 pub fn SigV4Sign(ctx: int64) {
+    SigV4SignExtra(ctx, 0, 0);
+}
+
+// sigHdrCmp: Vergleich zweier Kopfzeilennamen ohne Gross-/Kleinschreibung.
+fn sigHdrCmp(a: int64, b: int64): int64 {
+    var i: int64 := 0;
+    while (1 == 1) {
+        var ca: int64 := 0; var cb: int64 := 0;
+        if (peek8(a + i) != 0) { ca := toLower(peek8(a + i) & 0xFF); }
+        if (peek8(b + i) != 0) { cb := toLower(peek8(b + i) & 0xFF); }
+        if (ca != cb) { return ca - cb; }
+        if (ca == 0) { return 0; }
+        i += 1;
+    }
+    return 0;
+}
+
+// sigHdrLen: Laenge eines Kopfzeilennamens oder -wertes (nullterminiert).
+fn sigHdrLen(s: int64): int64 {
+    var n: int64 := 0;
+    while (peek8(s + n) != 0) { n += 1; }
+    return n;
+}
+
+// SigV4SignExtra — wie SigV4Sign, zusaetzlich mit Kopfzeilen, die in die
+// Signatur eingehen (X-Amz-Target, Content-Type bei JSON-Protokollen).
+// extra zeigt auf extraCount Paare (Name, Wert) zu je 16 Byte, nullterminiert.
+// Ohne Zusatzkopfzeilen entsteht dieselbe Signatur wie bisher: host,
+// x-amz-content-sha256, x-amz-date, x-amz-security-token liegen in der
+// Reihenfolge, die SigV4 fuer die alphabetische Sortierung verlangt.
+pub fn SigV4SignExtra(ctx: int64, extra: int64, extraCount: int64) {
     var c: AWSSignCtx := ctx as AWSSignCtx;
 
     var method:   pchar := c.method   as pchar;
@@ -193,49 +225,75 @@ pub fn SigV4Sign(ctx: int64) {
     var payloadHash: int64 := alloc(65);
     buildPayloadHash(c.body, c.bodyLen, payloadHash);
 
-    // 2. Canonical headers (fixed order: host, x-amz-content-sha256 for S3, x-amz-date, security-token)
-    // Format: header-name:value\n (lowercase names, trimmed values)
-    var canonHeaders: int64 := alloc(1024);
-    var chOff: int64 := 0;
-    // host:
-    var hh: pchar := "host:"c;
-    chOff := appendStr(canonHeaders, chOff, hh);
-    chOff := appendStr(canonHeaders, chOff, host);
-    chOff := appendChar(canonHeaders, chOff, 10); // '\n'
-    // x-amz-content-sha256: (always for s3, harmless for others)
-    var xcs: pchar := "x-amz-content-sha256:"c;
-    chOff := appendStr(canonHeaders, chOff, xcs);
-    chOff := appendBytes(canonHeaders, chOff, payloadHash, 64);
-    chOff := appendChar(canonHeaders, chOff, 10);
-    // x-amz-date:
-    var xd: pchar := "x-amz-date:"c;
-    chOff := appendStr(canonHeaders, chOff, xd);
-    chOff := appendStr(canonHeaders, chOff, dateTime);
-    chOff := appendChar(canonHeaders, chOff, 10);
-    // x-amz-security-token (if set):
-    var hasTok: int64 := 0;
+    // 2. Kopfzeilen als Paare sammeln, nach Name sortieren (Einfuegesortierung)
+    var ents: int64 := alloc(16 * (4 + extraCount));
+    var ne: int64 := 0;
+    poke64(ents, "host"c as int64); poke64(ents + 8, host as int64); ne := 1;
+    poke64(ents + ne*16,     "x-amz-content-sha256"c as int64);
+    poke64(ents + ne*16 + 8, payloadHash); ne += 1;
+    poke64(ents + ne*16,     "x-amz-date"c as int64);
+    poke64(ents + ne*16 + 8, dateTime as int64); ne += 1;
     if (c.sessionToken != 0) {
-        var xt: pchar := "x-amz-security-token:"c;
-        chOff := appendStr(canonHeaders, chOff, xt);
-        chOff := appendStr(canonHeaders, chOff, c.sessionToken as pchar);
-        chOff := appendChar(canonHeaders, chOff, 10);
-        hasTok := 1;
+        poke64(ents + ne*16,     "x-amz-security-token"c as int64);
+        poke64(ents + ne*16 + 8, c.sessionToken);
+        ne += 1;
+    }
+    var ei: int64 := 0;
+    while (ei < extraCount) {
+        poke64(ents + ne*16,     peek64(extra + ei*16));
+        poke64(ents + ne*16 + 8, peek64(extra + ei*16 + 8));
+        ne += 1; ei += 1;
+    }
+    var a: int64 := 1;
+    while (a < ne) {
+        var b: int64 := a;
+        while (b > 0 && sigHdrCmp(peek64(ents + (b-1)*16), peek64(ents + b*16)) > 0) {
+            var tn: int64 := peek64(ents + (b-1)*16);
+            var tv: int64 := peek64(ents + (b-1)*16 + 8);
+            poke64(ents + (b-1)*16,     peek64(ents + b*16));
+            poke64(ents + (b-1)*16 + 8, peek64(ents + b*16 + 8));
+            poke64(ents + b*16,     tn);
+            poke64(ents + b*16 + 8, tv);
+            b := b - 1;
+        }
+        a += 1;
+    }
+
+    // Groesse exakt berechnen: Name, ':', Wert, '\n' je Zeile; Namen mit ';'
+    var canonSize: int64 := 1;
+    var shSize: int64 := 1;
+    var si: int64 := 0;
+    while (si < ne) {
+        canonSize += sigHdrLen(peek64(ents + si*16)) + sigHdrLen(peek64(ents + si*16 + 8)) + 3;
+        shSize += sigHdrLen(peek64(ents + si*16)) + 1;
+        si += 1;
+    }
+    var canonHeaders: int64 := alloc(canonSize);
+    var signedHeaders: int64 := alloc(shSize);
+    var chOff: int64 := 0;
+    var shLen: int64 := 0;
+    var k: int64 := 0;
+    while (k < ne) {
+        var kn: int64 := peek64(ents + k*16);
+        var kv: int64 := peek64(ents + k*16 + 8);
+        var kl: int64 := sigHdrLen(kn);
+        if (k > 0) { poke8(signedHeaders + shLen, 59); shLen += 1; } // ';'
+        var j: int64 := 0;
+        while (j < kl) {
+            var lc: int64 := toLower(peek8(kn + j) & 0xFF);
+            poke8(canonHeaders + chOff, lc);
+            poke8(signedHeaders + shLen, lc);
+            chOff += 1; shLen += 1; j += 1;
+        }
+        poke8(canonHeaders + chOff, 58); chOff += 1; // ':'
+        var vl: int64 := sigHdrLen(kv);
+        var vj: int64 := 0;
+        while (vj < vl) { poke8(canonHeaders + chOff, peek8(kv + vj)); chOff += 1; vj += 1; }
+        poke8(canonHeaders + chOff, 10); chOff += 1; // '\n'
+        k += 1;
     }
     poke8(canonHeaders + chOff, 0);
-
-    // 3. Signed headers list
-    var signedHeaders: int64 := alloc(128);
-    var sh: pchar := "host;x-amz-content-sha256;x-amz-date"c;
-    var shLen: int64 := StrLen(sh);
-    var i: int64 := 0;
-    while(i<shLen){poke8(signedHeaders+i,StrCharAt(sh,i)&0xFF);i:=i+1;}
-    if (hasTok == 1) {
-        var xt2: pchar := ";x-amz-security-token"c;
-        var xt2l: int64 := StrLen(xt2);
-        i:=0; while(i<xt2l){poke8(signedHeaders+shLen+i,StrCharAt(xt2,i)&0xFF);i:=i+1;}
-        shLen += xt2l;
-    }
-    poke8(signedHeaders+shLen, 0);
+    poke8(signedHeaders + shLen, 0);
 
     // 4. Canonical request:
     // Method\nURI\nQuery\nHeaders\nSignedHeaders\nPayloadHash
@@ -316,8 +374,9 @@ pub fn SigV4Sign(ctx: int64) {
     poke8(out + outOff, 0);
 
     free(payloadHash, 65);
-    free(canonHeaders, 1024);
-    free(signedHeaders, 128);
+    free(canonHeaders, canonSize);
+    free(signedHeaders, shSize);
+    free(ents, 16 * (4 + extraCount));
     free(crHash, 65);
     free(scope, 128);
     free(sigHex, 65);

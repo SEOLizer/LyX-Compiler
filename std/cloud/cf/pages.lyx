@@ -6,6 +6,7 @@ unit std.cloud.cf.pages;
 
 import std.cloud.cf.transport;
 import std.cloud.cf.core;
+import std.fs;
 import std.alloc;
 import std.io;
 
@@ -65,21 +66,35 @@ fn parsePagesProject(json: int64, jl: int64): CFPagesProject {
     return p;
 }
 
+// #3349: cfExtractValue liefert Zeichenketten MIT Anfuehrungszeichen; fuer das
+// Deployment-Objekt werden sie hier entfernt (id "dep1" statt "\"dep1\"").
+fn pagesStrField(json: int64, jl: int64, key: pchar): int64 {
+    var v: int64 := cfExtractValue(json, jl, key);
+    if (v == 0) { return 0; }
+    var n: int64 := StrLen(v as pchar);
+    if (n >= 2 && peek8(v) == 34 && peek8(v + n - 1) == 34) {
+        var out: int64 := cftDupN(v + 1, n - 2);
+        free(v, n + 1);
+        return out;
+    }
+    return v;
+}
+
 fn parsePagesDeployment(json: int64, jl: int64): CFPagesDeployment {
     var d: CFPagesDeployment;
-    d.id          := cfExtractValue(json, jl, "id"c);
-    d.shortId     := cfExtractValue(json, jl, "short_id"c);
-    d.projectId   := cfExtractValue(json, jl, "project_id"c);
-    d.projectName := cfExtractValue(json, jl, "project_name"c);
-    d.environment := cfExtractValue(json, jl, "environment"c);
-    d.url         := cfExtractValue(json, jl, "url"c);
-    d.created     := cfExtractValue(json, jl, "created_on"c);
-    d.modified    := cfExtractValue(json, jl, "modified_on"c);
+    d.id          := pagesStrField(json, jl, "id"c);
+    d.shortId     := pagesStrField(json, jl, "short_id"c);
+    d.projectId   := pagesStrField(json, jl, "project_id"c);
+    d.projectName := pagesStrField(json, jl, "project_name"c);
+    d.environment := pagesStrField(json, jl, "environment"c);
+    d.url         := pagesStrField(json, jl, "url"c);
+    d.created     := pagesStrField(json, jl, "created_on"c);
+    d.modified    := pagesStrField(json, jl, "modified_on"c);
     // Latest stage name from stages array first element
     var stages: int64 := cfExtractValue(json, jl, "latest_stage"c);
     if (stages != 0) {
         var sl: int64 := StrLen(stages as pchar);
-        d.latestStage := cfExtractValue(stages, sl, "name"c);
+        d.latestStage := pagesStrField(stages, sl, "name"c);
         free(stages, sl+1);
     } else { d.latestStage := 0; }
     return d;
@@ -228,30 +243,89 @@ pub fn PagesDeploy(c: CFClient, accountId: pchar, projectName: pchar,
     CFResponseFree(r); return dep;
 }
 
+// #3349: Direkt-Upload des Verzeichnisses. Jede Datei (rekursiv) ist ein Teil
+// des multipart/form-data-Koerpers; Teilname und Dateiname sind der Pfad
+// relativ zum Verzeichnis mit fuehrendem "/". Dazu das Feld branch.
 pub fn PagesDeployDir(c: CFClient, accountId: pchar, projectName: pchar,
                       localDir: pchar, branch: pchar): CFPagesDeployment {
-    // Direct Upload — builds multipart from directory listing
-    // This is a simplified implementation that sends a placeholder bundle
-    // Real implementation would recursively read files and multipart encode
-    var path: int64 := pagesDeployPath(accountId, projectName, 0 as pchar, 0 as pchar);
+    var dep: CFPagesDeployment;
+    dep.id:=0; dep.shortId:=0; dep.projectId:=0; dep.projectName:=0;
+    dep.environment:=0; dep.url:=0; dep.latestStage:=0; dep.created:=0; dep.modified:=0;
+
+    var walk: int64 := DirWalk(localDir);
+    if (walk == 0) {
+        EPrintStr("PagesDeployDir: kein Verzeichnis '"c);
+        EPrintStr(localDir); EPrintStrLn("'"c);
+        return dep;
+    }
+    var n: int64 := DirWalkCount(walk);
+    var rootLen: int64 := StrLen(localDir);
+    var pathBuf: int64 := alloc(4096);
+
+    // Groesse vorab: Dateiinhalte plus Kopf je Teil (Name zweimal, Verpackung).
+    var total: int64 := 1024 + StrLen(branch) + 64;
+    var i: int64 := 0;
+    while (i < n) {
+        if (DirWalkType(walk, i) == DT_REG) {
+            DirWalkPath(walk, i, pathBuf as pchar);
+            var sz: int64 := FileSize(pathBuf as pchar);
+            if (sz < 0) {
+                EPrintStr("PagesDeployDir: nicht lesbar '"c);
+                EPrintStr(pathBuf as pchar); EPrintStrLn("'"c);
+                free(pathBuf, 4096); DirWalkFree(walk); return dep;
+            }
+            total += sz + 2 * StrLen(pathBuf as pchar) + 256;
+        }
+        i += 1;
+    }
+
+    var body: int64 := alloc(total);
     var boundary: pchar := "LyxPagesBoundary12345"c;
-    var body: int64 := alloc(1024);
-    var off: int64 := cftAppend(body, 0, "--"c);
+    var off: int64 := 0;
+    off := cftAppend(body, off, "--"c);
     off := cftAppend(body, off, boundary);
     off := cftAppend(body, off, "\r\nContent-Disposition: form-data; name=\"branch\"\r\n\r\n"c);
     if (branch != 0 as pchar) { off := cftAppend(body, off, branch); }
     else { off := cftAppend(body, off, "main"c); }
-    off := cftAppend(body, off, "\r\n--"c);
+    off := cftAppend(body, off, "\r\n"c);
+
+    i := 0;
+    while (i < n) {
+        if (DirWalkType(walk, i) == DT_REG) {
+            DirWalkPath(walk, i, pathBuf as pchar);
+            // Pfad relativ zum Verzeichnis, ohne fuehrende Schrägstriche
+            var rel: int64 := pathBuf + rootLen;
+            while (peek8(rel) == 47) { rel := rel + 1; }
+            off := cftAppend(body, off, "--"c);
+            off := cftAppend(body, off, boundary);
+            off := cftAppend(body, off, "\r\nContent-Disposition: form-data; name=\"/"c);
+            off := cftAppend(body, off, rel as pchar);
+            off := cftAppend(body, off, "\"; filename=\"/"c);
+            off := cftAppend(body, off, rel as pchar);
+            off := cftAppend(body, off, "\"\r\nContent-Type: application/octet-stream\r\n\r\n"c);
+            var sz2: int64 := FileSize(pathBuf as pchar);
+            var got: int64 := ReadFile(pathBuf as pchar, (body + off) as pchar, sz2);
+            if (got != sz2) {
+                EPrintStr("PagesDeployDir: Lesefehler '"c);
+                EPrintStr(pathBuf as pchar); EPrintStrLn("'"c);
+                free(body, total); free(pathBuf, 4096); DirWalkFree(walk); return dep;
+            }
+            off := off + sz2;
+            off := cftAppend(body, off, "\r\n"c);
+        }
+        i += 1;
+    }
+    off := cftAppend(body, off, "--"c);
     off := cftAppend(body, off, boundary);
-    off := cftAppend(body, off, "--\r\n"c); poke8(body+off, 0);
+    off := cftAppend(body, off, "--\r\n"c);
+
+    var path: int64 := pagesDeployPath(accountId, projectName, 0 as pchar, 0 as pchar);
     var ct: int64 := alloc(128);
     var cto: int64 := cftAppend(ct, 0, "multipart/form-data; boundary="c);
     cto := cftAppend(ct, cto, boundary); poke8(ct+cto, 0);
-    var r: CFResponse := CFPutRaw(c, path as pchar, ct as pchar, body, off);
-    free(body, 1024); free(ct, 128); free(path, 512);
-    var dep: CFPagesDeployment;
-    dep.id:=0; dep.shortId:=0; dep.projectId:=0; dep.projectName:=0;
-    dep.environment:=0; dep.url:=0; dep.latestStage:=0; dep.created:=0; dep.modified:=0;
+    var r: CFResponse := CFPostRaw(c, path as pchar, ct as pchar, body, off);
+    free(body, total); free(ct, 128); free(path, 512); free(pathBuf, 4096);
+    DirWalkFree(walk);
     if (r.success == 1 && r.result != 0) { dep := parsePagesDeployment(r.result, r.resultLen); }
     CFResponseFree(r); return dep;
 }
