@@ -138,6 +138,33 @@ fn main(): int64 {
   r := 0;
   while (r < dupT.length) { Print(" "); PrintInt(SeriesIsDuplicated(dupT, r)); r += 1; }
   Print("\n");
+
+  // NULL-Zellen (Left-Join ohne Treffer): GetDummies nennt sie NULL, IsDuplicated
+  // gleicht NULL nur mit NULL, nie mit dem leeren Text.
+  var dn: DataFrame := DataFrameGetDummies(lj, "town");
+  Print("nulldum cols="); PrintInt(dn.colCount); Print(" rows="); PrintInt(dn.rowCount); Print("\n");
+  c := 0;
+  while (c < dn.colCount) { Print("nulldum name="); Print(peek64(dn.columns + c * 16) as pchar); Print("\n"); c += 1; }
+  r := 0;
+  while (r < dn.rowCount) {
+    Print("nulldum r="); PrintInt(r);
+    Print(" town_Berlin="); PrintInt(DataFrameGetInt(dn, "town_Berlin", r));
+    Print(" town_Dresden="); PrintInt(DataFrameGetInt(dn, "town_Dresden", r));
+    Print(" town_NULL="); PrintInt(DataFrameGetInt(dn, "town_NULL", r));
+    Print("\n");
+    r += 1;
+  }
+
+  var dnl: DataFrame := DataFrameNew();
+  DataFrameAddColumn(dnl, "city", COL_STRING);
+  DataFrameAppendRow(dnl);
+  DataFrameAppendRow(dnl); DataFrameSetString(dnl, "city", 1, "");
+  DataFrameAppendRow(dnl);
+  var dupN: Series := DataFrameGetSeries(dnl, "city");
+  Print("dup null:");
+  r := 0;
+  while (r < dupN.length) { Print(" "); PrintInt(SeriesIsDuplicated(dupN, r)); r += 1; }
+  Print("\n");
   return 0;
 }
 LYX
@@ -176,6 +203,14 @@ dummies r=1 city_Berlin=0 city_Munich=1
 dummies r=2 city_Berlin=1 city_Munich=0
 dup same: 0 0 1
 dup diff: 0 0 0
+nulldum cols=3 rows=3
+nulldum name=town_Berlin
+nulldum name=town_Dresden
+nulldum name=town_NULL
+nulldum r=0 town_Berlin=1 town_Dresden=0 town_NULL=0
+nulldum r=1 town_Berlin=0 town_Dresden=1 town_NULL=0
+nulldum r=2 town_Berlin=0 town_Dresden=0 town_NULL=1
+dup null: 0 0 1
 EXP
 
 ( cd "$ROOT" && ulimit -v 8000000; "$LYXC" "$TMP/j.lyx" --std-path=. -o "$TMP/j" ) > "$TMP/build.log" 2>&1
