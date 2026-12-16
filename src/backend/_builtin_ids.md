@@ -651,6 +651,7 @@ arbeiten auf 16-Byte-Bloecken im Speicher, weil Lyx keinen 128-Bit-Werttyp hat.
 | 841 | Zknh `SHA512SIG1` | `sha512_sig1(x)` | wie 840 | #2886 (c) |
 | 842 | Zknh `SHA512SUM0` (grosses Sigma 0) | `sha512_sum0(x)` | wie 840 | #2886 (c) |
 | 843 | Zknh `SHA512SUM1` | `sha512_sum1(x)` | wie 840 | #2886 (c) |
+| 844 | arm64 `SHA512H`/`H2`/`SU0`/`SU1` (ganze SHA-512-Kompression, FEAT_SHA512) | `sha512_compress(state, data, blocks)` | #2886 (c); NUR arm64-Familie (Gate `+sha512`, Weiche `TARGET_HAS_SHA512` + `CpuArmHasSHA512`); ohne Zusage lauter Abbruch rc 1; jedes andere Ziel lauter IRO_PANIC. Zustand 8 x uint64 in ABCDEFGH-Reihenfolge, Daten 128 Byte je Block (big-endian) | #2886 (c) |
 | 604 | Zbkx `XPERM8`: je Byte von idx ein Nachschlag in den acht Bytes von tab (Index >= 8 gibt 0) | `xperm8(tab, idx)` | NUR riscv (ein Befehl mit Zusage +zbkx, ohne Zusage lauter Abbruch beim Lauf); jedes andere Ziel lauter IRO_PANIC | #2886; Baustein des tabellenfreien S-Box-Nachschlags (`std/crypto/aes_xperm8.lyx`) |
 | 787 | CRC-32C ueber einen Speicherbereich (Castagnoli, 0x1EDC6F41); `CRC32` je Byte mit sse4, sonst ausgerechnete Bitschleife | `crc32c(adr, len)` | x86-64 Linux und Windows (codegen_x86 direkt, mit Rueckfall); arm64/riscv/arm-cm/xtensa/lyxos ohne Emitter-Zweig, dort laut abbrechend (lyxos-Emitter, ID liegt im Block 600..786 nicht; siehe #2866) | #2866 |
 | 788 | MXCSR lesen (Rundungsmodus, FTZ/DAZ, Sticky-Flags) | `mxcsr_get()` | x86-64 (codegen_x86 direkt, `stmxcsr` ueber den Stack); arm64/riscv/arm-cm/xtensa/lyxos laut abbrechend | #2867 |
@@ -671,6 +672,10 @@ arbeiten auf 16-Byte-Bloecken im Speicher, weil Lyx keinen 128-Bit-Werttyp hat.
 | 850 | Matrixprodukt 2x2 int32 je 2x8 int8*int8 (SMMLA, I8MM) | `mmla_s8(acc, a, b)` | arm64 (`SMMLA v0.4s`, Gate `+i8mm`); x86-64 und die uebrigen Ziele laut abbrechend | #2878 |
 | 851 | Matrixprodukt 2x2 je 2x8 uint8*uint8 (UMMLA, I8MM) | `mmla_u8(acc, a, b)` | wie 850 (`UMMLA`) | #2878 |
 | 852 | Matrixprodukt 2x2 je 2x8 uint8*int8 (USMMLA, I8MM) | `mmla_us8(acc, a, b)` | wie 850 (`USMMLA`, a vorzeichenlos, b vorzeichenbehaftet) | #2878 |
+| 853 | Skalarprodukt bf16*bf16 auf vier f32 (BFDOT, FEAT_BF16) | `bf_dot(acc, a, b)` | arm64 (`BFDOT v0.4s`, Gate `+bf16`); x86-64 und die uebrigen Ziele laut abbrechend | #2878 |
+| 854 | Matrixprodukt 2x2 f32 je 2x4 bf16 (BFMMLA, FEAT_BF16) | `bf_mmla(acc, a, b)` | wie 853 (`BFMMLA v0.4s`) | #2878 |
+| 855 | vier f32 nach vier bf16 wandeln, Rundung nach gerade (BFCVTN) | `bf_cvtn(dst, src)` | wie 853 (`BFCVTN v0.4h` + `STR d0`); dst 8 Byte | #2878 |
+| 856 | ein f32-Bitmuster nach bf16 wandeln (BFCVT, Ergebnis int) | `bf_cvt(x)` | wie 853 (`FMOV`/`BFCVT h0,s0`/`FMOV`); Ergebnis die 16 Bit in den unteren Bits | #2878 |
 
 **Vier und nicht acht.** AESENC hat auf dieser Familie Latenz vier bei Durchsatz
 eins; vier unabhaengige Bloecke fuellen die Pipeline. Acht brauchen vier weitere

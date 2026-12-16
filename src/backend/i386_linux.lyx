@@ -791,13 +791,27 @@ pub type EmitI386 = class {
       self.d32(0);
       return;
     }
+    // #3284 (F4): atomare 64-Bit-Zugriffe ueber lock cmpxchg8b (Adresse in esi).
+    if id == 249 || id == 250 || id == 251 || id == 252 {
+      self.emitAtomic32(id, sBase, dest);
+      return;
+    }
     // #2555: clock_gettime(clk, ts) ueber clock_gettime64; ts ist ein Puffer aus zwei
     // 64-Bit-Worten (sec, nsec), das Format der time64-Struktur.
+    // #3284: die Argumente in den Syscall-Registern ebx, ecx, edx, esi, edi, ebp
+    // (ebp zuletzt: die Rahmenadressen laufen ueber ebp). Nur die ersten n zaehlen.
     if LinuxSysNr32(id) >= 0 {
-      self.movRM(I3_EBX, self.slotDisp(sBase));
-      self.movRM(I3_ECX, self.slotDisp(sBase + 1));
+      var sgN: int64 := LinuxSysArgc(id);
+      if sgN > 0 { self.movRM(I3_EBX, self.slotDisp(sBase)); }
+      if sgN > 1 { self.movRM(I3_ECX, self.slotDisp(sBase + 1)); }
+      if sgN > 2 { self.movRM(I3_EDX, self.slotDisp(sBase + 2)); }
+      if sgN > 3 { self.movRM(I3_ESI, self.slotDisp(sBase + 3)); }
+      if sgN > 4 { self.movRM(I3_EDI, self.slotDisp(sBase + 4)); }
+      // ebp ist der Rahmenzeiger: beim sechsten Argument gesichert und zurueck.
+      if sgN > 5 { self.b(0x55); self.movRM(I3_EBP, self.slotDisp(sBase + 5)); }
       self.movRI(I3_EAX, LinuxSysNr32(id));
       self.b(0xCD); self.b(0x80);
+      if sgN > 5 { self.b(0x5D); }                           // pop ebp
       self.movRR(I3_EDX, I3_EAX);
       self.shiftI(7, I3_EDX, 31);                            // Ergebnis als int64 vorzeichenerweitern
       self.storePair(dest);
@@ -807,6 +821,49 @@ pub type EmitI386 = class {
     EPrintInt(id);
     EPrintStrLn(" ist fuer dieses Ziel noch nicht umgesetzt."c);
     exit(1);
+  }
+
+  // #3284 (F4): atomare Operationen auf einem 64-Bit-Wort (Lyx int64) per cmpxchg8b.
+  // 249 load, 250 store, 251 cas(addr, erwartet, neu) -> beobachteter Wert,
+  // 252 fetch_add(addr, d) -> alter Wert. Die Schleifen wiederholen, bis der
+  // cmpxchg8b-Vergleich trifft; ZF=0 (jnz) heisst: verloren, erneut lesen.
+  fn emitAtomic32(id: int64, sBase: int64, dest: int64) {
+    self.b(0x53);                                        // push ebx
+    self.movRM(I3_ESI, self.slotDisp(sBase));            // esi = Adresse
+    if id == 249 {
+      self.b(0x31); self.b(0xC0);                        // xor eax, eax
+      self.b(0x31); self.b(0xD2);                        // xor edx, edx
+      self.b(0x31); self.b(0xDB);                        // xor ebx, ebx
+      self.b(0x31); self.b(0xC9);                        // xor ecx, ecx
+      self.b(0xF0); self.b(0x0F); self.b(0xC7); self.b(0x0E);   // lock cmpxchg8b [esi]
+    }
+    if id == 251 {
+      self.movRM(I3_EAX, self.slotDisp(sBase + 1));
+      self.movRM(I3_EDX, self.slotDisp(sBase + 1) + 4);
+      self.movRM(I3_EBX, self.slotDisp(sBase + 2));
+      self.movRM(I3_ECX, self.slotDisp(sBase + 2) + 4);
+      self.b(0xF0); self.b(0x0F); self.b(0xC7); self.b(0x0E);   // lock cmpxchg8b [esi]
+    }
+    if id == 250 {
+      self.movRM(I3_EBX, self.slotDisp(sBase + 1));
+      self.movRM(I3_ECX, self.slotDisp(sBase + 1) + 4);
+      self.b(0x8B); self.b(0x06);                        // mov eax, [esi]        <- Schleife
+      self.b(0x8B); self.b(0x56); self.b(0x04);          // mov edx, [esi+4]
+      self.b(0xF0); self.b(0x0F); self.b(0xC7); self.b(0x0E);   // lock cmpxchg8b [esi]
+      self.b(0x75); self.b(0xF5);                        // jnz -11 (zurueck zur Schleife)
+    }
+    if id == 252 {
+      self.b(0x8B); self.b(0x06);                        // mov eax, [esi]        <- Schleife
+      self.b(0x8B); self.b(0x56); self.b(0x04);          // mov edx, [esi+4]
+      self.b(0x89); self.b(0xC3);                        // mov ebx, eax
+      self.b(0x03); self.mRM(I3_EBX, self.slotDisp(sBase + 1));       // add ebx, [d]
+      self.b(0x89); self.b(0xD1);                        // mov ecx, edx
+      self.b(0x13); self.mRM(I3_ECX, self.slotDisp(sBase + 1) + 4);   // adc ecx, [d+4]
+      self.b(0xF0); self.b(0x0F); self.b(0xC7); self.b(0x0E);   // lock cmpxchg8b [esi]
+      self.b(0x75); self.b(0xE5);                        // jnz -27
+    }
+    self.b(0x5B);                                        // pop ebx
+    self.storePair(dest);
   }
 
   // Division mit Vorzeichen (Hilfsstueck). Frame: n -8/-4, d -16/-12,

@@ -90,6 +90,10 @@ if command -v systemd-run >/dev/null 2>&1 && timeout 60 systemd-run --user --sco
   else nok "ohne Freigabe: rc=$RCO (erwartet 137, OOM)"; fi
   if [ "$RCM" -eq 0 ] && grep -q '^fertig=40 ' "$TMP/m.txt"; then ok "mit RtFreigeben bei Druck: alle 40 Stuecke, rc 0 ($(grep '^fertig' "$TMP/m.txt"))"
   else nok "mit Freigabe: rc=$RCM, $(cat "$TMP/m.txt" | tail -1)"; fi
+  # RSS am Ende (statm) unter dem Deckel: 256 MB = 256 Einheiten
+  RSSM="$(sed -n 's/.*rss_mb=\([0-9][0-9]*\).*/\1/p' "$TMP/m.txt" | tail -1)"
+  if [ -n "$RSSM" ] && [ "$RSSM" -lt 256 ]; then ok "RSS am Ende ${RSSM} MB unter dem 256-MB-Deckel (statm)"
+  else nok "RSS am Ende ${RSSM:-?} MB, nicht unter 256 MB"; fi
 else
   echo "UEBERSPRUNGEN Druck unter MemoryMax: systemd-run --user --scope MemoryMax/MemorySwapMax nicht verfuegbar"
 fi

@@ -12,6 +12,11 @@
 #     komma-Rundung). Der groesste Fehler je Fall wird ausgegeben.
 #  4. Gleiche Bits auf allen Wegen: x86-64 nativ (Software), arm64 mit +dotprod
 #     unter qemu (SDOT im Erzeugnis gezaehlt), arm64 ohne Zusage (Software).
+#  5. I8MM-Weg (#2878): mit Zusage +i8mm und Erkennung (qemu -cpu max) laeuft
+#     der SMMLA-Weg (im Erzeugnis gezaehlt), mit Zusage aber OHNE Erkennung
+#     (qemu -cpu neoverse-n1, ohne FEAT_I8MM) der Rueckfall -- kein SIGILL,
+#     gleiche Bits. Die Dreiwertigkeit CpuArmHasI8MM() wird gemessen: 1 unter
+#     -cpu max, 0 unter neoverse-n1, -1 auf x86-64.
 #
 # VNNI (VPDPBUSD, x86) ist NICHT Teil dieses Tests: der Befehl ist am Host und
 # unter qemu nicht ausfuehrbar. Die Gruende stehen in std/nn_int8.lyx und im Bericht.
@@ -112,6 +117,10 @@ PY
 if [ $? -ne 0 ]; then no "Python-Erwartung (Schranke oder Erzeugung)"; echo "Ergebnis: $PASS PASS, $FAIL FAIL"; exit 1; fi
 ok "Python-Erwartung: Schranke je Zeile eingehalten"
 build() { local n=$1; shift; ( timeout 600 "$LYXC" "$@" --std-path="$ROOT" "$TMP/q.lyx" -o "$TMP/$n" ) >"$TMP/$n.log" 2>&1; }
+cnt_mm() { python3 -I -c "
+import struct,sys
+b=open(sys.argv[1],'rb').read(); w=[struct.unpack('<I',b[i:i+4])[0] for i in range(0,len(b)-3,4)]
+print(sum((x&0xFFE0FC00)==0x4E80A400 for x in w))" "$1"; }
 cnt() { python3 -I -c "
 import struct,sys
 b=open(sys.argv[1],'rb').read(); w=[struct.unpack('<I',b[i:i+4])[0] for i in range(0,len(b)-3,4)]
@@ -128,6 +137,28 @@ elif build hw --target=arm64 --target-cpu=+dotprod; then
   if [ "$rc" -eq 0 ] && cmp -s "$TMP/hw.out" "$TMP/exp.txt"; then ok "arm64 +dotprod unter qemu (SDOT-Weg): bitgleich zu Python"; else no "arm64 +dotprod weicht ab (rc=$rc)"; diff "$TMP/hw.out" "$TMP/exp.txt" | head -4; fi
   s=$(cnt "$TMP/hw"); if [ "$s" -ge 1 ]; then ok "Erzeugnis mit Zusage: $s SDOT-Befehle"; else no "Erzeugnis mit Zusage ohne SDOT"; fi
 else no "arm64 +dotprod uebersetzt nicht"; fi
+
+# I8MM: Zusage +i8mm. Mit Erkennung (-cpu max) SMMLA-Weg, ohne (-cpu neoverse-n1) Rueckfall.
+if build mm --target=arm64 --target-cpu=+dotprod,+i8mm; then
+  ( ulimit -c 0; "$QEMU_ARM64" -cpu max -L /usr/aarch64-linux-gnu "$TMP/mm" > "$TMP/mm.out" 2>&1 ); rc=$?
+  n=$(cnt_mm "$TMP/mm")
+  if [ "$rc" -eq 0 ] && cmp -s "$TMP/mm.out" "$TMP/exp.txt" && [ "$n" -ge 1 ]; then ok "I8MM-Weg (Zusage +i8mm, Erkennung -cpu max): bitgleich zu Python, SMMLA im Erzeugnis: $n"; else no "I8MM-Weg: rc=$rc, SMMLA $n"; diff "$TMP/mm.out" "$TMP/exp.txt" | head -4; fi
+  ( ulimit -c 0; "$QEMU_ARM64" -cpu neoverse-n1 -L /usr/aarch64-linux-gnu "$TMP/mm" > "$TMP/mmn.out" 2>&1 ); rc=$?
+  if [ "$rc" -eq 0 ] && cmp -s "$TMP/mmn.out" "$TMP/exp.txt"; then ok "Zusage +i8mm OHNE Erkennung (neoverse-n1): Rueckfall, kein SIGILL, bitgleich zu Python"; else no "Zusage ohne Erkennung: rc=$rc"; fi
+else no "arm64 +i8mm uebersetzt nicht"; fi
+
+if build mmnz --target=arm64 --target-cpu=+dotprod; then
+  ( ulimit -c 0; "$QEMU_ARM64" -cpu max -L /usr/aarch64-linux-gnu "$TMP/mmnz" > "$TMP/mmnz.out" 2>&1 ); rc=$?
+  n=$(cnt_mm "$TMP/mmnz")
+  if [ "$rc" -eq 0 ] && cmp -s "$TMP/mmnz.out" "$TMP/exp.txt" && [ "$n" -eq 0 ]; then ok "ohne Zusage +i8mm: kein SMMLA im Erzeugnis, bitgleich"; else no "ohne +i8mm: rc=$rc, SMMLA $n"; fi
+fi
+
+# Dreiwertigkeit der Erkennung: 1 / 0 / -1 (nicht ermittelbar).
+printf 'import std.cpu.features_arm;\nimport std.io;\nfn main(): int64 {\n  Print(CpuArmHasI8MM());\n  return 0;\n}\n' > "$TMP/det.lyx"
+( cd "$ROOT" && timeout 300 "$LYXC" --target=arm64 --target-cpu=+i8mm --std-path="$ROOT" "$TMP/det.lyx" -o "$TMP/det_a" ) >/dev/null 2>&1
+( cd "$ROOT" && timeout 300 "$LYXC" --std-path="$ROOT" "$TMP/det.lyx" -o "$TMP/det_x" ) >/dev/null 2>&1
+v1=$("$QEMU_ARM64" -cpu max -L /usr/aarch64-linux-gnu "$TMP/det_a" 2>/dev/null); v0=$("$QEMU_ARM64" -cpu neoverse-n1 -L /usr/aarch64-linux-gnu "$TMP/det_a" 2>/dev/null); vx=$("$TMP/det_x" 2>/dev/null)
+if [ "$v1" = 1 ] && [ "$v0" = 0 ] && [ "$vx" = -1 ]; then ok "CpuArmHasI8MM dreiwertig: -cpu max $v1, neoverse-n1 $v0, x86-64 $vx"; else no "CpuArmHasI8MM: max=$v1 neoverse=$v0 x86=$vx"; fi
 
 if [ -n "$QEMU_ARM64" ] && build sw --target=arm64; then
   ( ulimit -c 0; "$QEMU_ARM64" -cpu max -L /usr/aarch64-linux-gnu "$TMP/sw" > "$TMP/sw.out" 2>&1 ); rc=$?

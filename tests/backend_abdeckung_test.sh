@@ -97,12 +97,16 @@ print(f"riscv: {len(r_lin)} IDs")
 #                      ein Nachschlag in 16 Bytes, kein 8-Byte-Nibble-Permute).
 #   riscv-only 840..843 Zknh SHA512SIG0/SIG1/SUM0/SUM1 (#2886 c); arm64 hat SHA-512 als
 #                      FEAT_SHA512 (SHA512H/SU0/SU1), dort nicht umgesetzt -- offene Luecke.
+#   arm64-only 844 SHA512H/H2/SU0/SU1 (ganze SHA-512-Kompression, #2886 c); riscv hat
+#                      nur die Einzelbefehle 840..843 (Sigma), kein Blockgegenstueck.
 #   arm64-only 564/568 GHASH/SHA-256 ueber ganze Bloecke (PMULL, SHA2); riscv hat nur die
 #                      Einzelbefehle 598..603 und rechnet den Block in Lyx (std/crypto).
 #   arm64-only 796..799 FPCR/FPSR; riscv hat fcsr, aber keine gleich geschnittene API.
 #                      Ein riscv-Gegenstueck (frm/fflags) waere ein eigenes Issue.
 #   arm64-only 571..574 AES-Mehrblock (AESE/AESMC je Block in einer Rundenschleife, #2873 Teil 4);
 #                      riscv hat keine Mehrblock-API, nur die Einzelblockbefehle 560..563.
+#   arm64-only 853..856 BFDOT/BFMMLA/BFCVTN/BFCVT (FEAT_BF16, #2878); x86: hier nicht gemessen
+#                      (kein Gegenstueck in diesem Lauf gemessen); riscv hat kein BF16 im Grundbestand.
 #   arm64-only 850..852 SMMLA/UMMLA/USMMLA (FEAT_I8MM, #2878); x86 hat VPDPBUSD, keine
 #                      Matrixform. RISC-V hat dafuer nichts im Grundbestand.
 #   arm64-only 800..802 SDOT/UDOT/USDOT (FEAT_DotProd/I8MM); RISC-V hat bis Zvdot
@@ -110,7 +114,7 @@ print(f"riscv: {len(r_lin)} IDs")
 # Auf dem jeweils anderen Ziel bleibt der Aufruf der laute Panikzweig in ir_lower.
 erlaubt_nur_arm64 = {560, 562, 563, 567, 589, 590, 591, 592, 593, 595,
                      564, 568, 796, 797, 798, 799, 800, 801, 802,
-                     571, 572, 573, 574, 850, 851, 852}
+                     571, 572, 573, 574, 850, 851, 852, 844, 853, 854, 855, 856}
 erlaubt_nur_riscv = {598, 599, 601, 602, 603, 604, 840, 841, 842, 843}
 
 fehlt_arm64 = sorted((r_lin - a_lin) - erlaubt_nur_riscv)

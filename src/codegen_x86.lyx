@@ -1551,6 +1551,15 @@ pub type Codegen = class {
   mcdcNv:        int64;   // Bedingungszahl der laufenden Entscheidung
   mcdcLeafNext:  int64;   // naechstes Bedingungsblatt (Reihenfolge = Auswertungsreihenfolge)
   mcdcFnNi:      int64;   // Knoten der gerade erzeugten Funktion (fuer den Namen im Block)
+  // #2911 LF-05/06/07: Funktions-Integritaet. Je erzeugter Funktion der Codebeginn; die
+  // Tabelle (Anzahl u64, dann je Funktion Start/Laenge/CRC-32, je u64) entsteht erst, wenn
+  // ein Programm FunktionenPruefen() oder FunktionenUeberwacht() ruft (fnTabUsed).
+  fnStarts:      int64;   // Zeiger auf die Codebeginne
+  fnStartN:      int64;
+  fnStartCap:    int64;
+  fnTabUsed:     int64;   // 1 = ein Aufruf braucht die Tabelle
+  fnTabCell:     int64;   // Datenzelle mit der Adresse der Tabelle
+  fnTabOff:      int64;   // Datenoffset der Tabelle
   mcdcOn:        int64;   // #2943: 1 = --mcdc-laufzeit (Entscheidungszaehler je if)
   mcdcBlock:     int64;   // #2943: Datenoffset des Zaehlerblocks
   mcdcInited:    int64;   // #2943: 1, sobald der Block angelegt ist
@@ -4050,6 +4059,9 @@ pub type Codegen = class {
         var nm: pchar := self.cg_nsval(cur);
         var nl: int64 := self.cg_nslen(cur);
         if (self.cg_findGlobalIdx(nm, nl) < 0) {
+          // #3288: Die Basis der drei Kopien auf 8 ausrichten (Kopie A = doff). Nur
+          // @redundant, damit das Layout aller anderen Globalen unveraendert bleibt.
+          if ((self.cg_nival(cur) & 4) != 0) { while ((self.dataLen & 7) != 0) { self.cg_edata(0); } }
           self.cg_addGlobal(nm, nl);
           var pgi: int64 := self.cg_findGlobalIdx(nm, nl);
           self.cg_recordGlobalType(pgi, self.cg_nc0(cur));
@@ -13963,16 +13975,34 @@ pub type Codegen = class {
 
   // Returns 1 if the named class field has type "Array<T>" (any T), 0 otherwise.
   // #1052: rax = [rax + rbx*w], breitengerecht (unsigned erweitert).
-  fn cg_emitScaledLoadRax(w: int64) {
+  // #3284 (Vorbefund): sgn = 1 fuer ein vorzeichenbehaftetes schmales Element
+  // (int8/int16/int32) -- derselbe Schnitt wie cg_emitNarrowLoadRax. Vorher
+  // null-erweiterte jeder Zugriff, `h.r[1] := -77` las 4294967219.
+  fn cg_emitScaledLoadRax(w: int64, sgn: int64) {
     if (w == 1) {
-      // movzx rax, byte [rax+rbx*1]
-      self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xB6); self.cg_e8(0x04); self.cg_e8(0x18);
+      if (sgn != 0) {
+        // movsx rax, byte [rax+rbx*1]
+        self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xBE); self.cg_e8(0x04); self.cg_e8(0x18);
+      } else {
+        // movzx rax, byte [rax+rbx*1]
+        self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xB6); self.cg_e8(0x04); self.cg_e8(0x18);
+      }
     } else if (w == 2) {
-      // movzx rax, word [rax+rbx*2]
-      self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xB7); self.cg_e8(0x04); self.cg_e8(0x58);
+      if (sgn != 0) {
+        // movsx rax, word [rax+rbx*2]
+        self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xBF); self.cg_e8(0x04); self.cg_e8(0x58);
+      } else {
+        // movzx rax, word [rax+rbx*2]
+        self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xB7); self.cg_e8(0x04); self.cg_e8(0x58);
+      }
     } else if (w == 4) {
-      // mov eax, [rax+rbx*4]  (nullt die oberen 32 Bit)
-      self.cg_e8(0x8B); self.cg_e8(0x04); self.cg_e8(0x98);
+      if (sgn != 0) {
+        // movsxd rax, dword [rax+rbx*4]
+        self.cg_e8(0x48); self.cg_e8(0x63); self.cg_e8(0x04); self.cg_e8(0x98);
+      } else {
+        // mov eax, [rax+rbx*4]  (nullt die oberen 32 Bit)
+        self.cg_e8(0x8B); self.cg_e8(0x04); self.cg_e8(0x98);
+      }
     } else {
       // mov rax, [rax+rbx*8]
       self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x04); self.cg_e8(0xD8);
@@ -13994,6 +14024,19 @@ pub type Codegen = class {
       // mov [rax+rbx*8], rsi
       self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x34); self.cg_e8(0xD8);
     }
+  }
+
+  // #3284: Vorzeichen des Elementtyps eines inline-Array-Feldes (1 = int8/int16/int32).
+  fn cg_inlineElemSigned(fieldNode: int64): int64 {
+    var ebox: int64 := alloc(8);
+    var ep: pchar := self.cg_fieldElemTypeNameOf(fieldNode, ebox);
+    var elen: int64 := peek64(ebox);
+    free(ebox, 8);
+    if (ep == 0 as pchar) { return 0; }
+    if (self.cg_seq(ep, elen, "int8"c, 4) || self.cg_seq(ep, elen, "i8"c, 2)) { return 1; }
+    if (self.cg_seq(ep, elen, "int16"c, 5) || self.cg_seq(ep, elen, "i16"c, 3)) { return 1; }
+    if (self.cg_seq(ep, elen, "int32"c, 5) || self.cg_seq(ep, elen, "i32"c, 3)) { return 1; }
+    return 0;
   }
 
   // #1052: Adresse eines inline-Array-Feldes nach rax. Fuer ein gewoehnliches
@@ -18037,7 +18080,7 @@ pub type Codegen = class {
       if (rdInlW == 0) { self.cg_genExpr(self.cg_nc0(ni)); }   // rax = array ptr
       self.cg_popRbx();                    // rbx = index
       if (rdInlW > 0) {
-        self.cg_emitScaledLoadRax(rdInlW);
+        self.cg_emitScaledLoadRax(rdInlW, self.cg_inlineElemSigned(self.cg_nc0(ni)));
         return;
       }
       var baseNode: int64 := self.cg_nc0(ni);
@@ -22611,7 +22654,9 @@ pub type Codegen = class {
             || self.cg_seq(fname, fnlen, "dot_s8", 6) || self.cg_seq(fname, fnlen, "dot_u8", 6)
             || self.cg_seq(fname, fnlen, "dot_us8", 7)
             || self.cg_seq(fname, fnlen, "mmla_s8", 7) || self.cg_seq(fname, fnlen, "mmla_u8", 7)
-            || self.cg_seq(fname, fnlen, "mmla_us8", 8)) {
+            || self.cg_seq(fname, fnlen, "mmla_us8", 8) || self.cg_seq(fname, fnlen, "sha512_compress", 15)
+            || self.cg_seq(fname, fnlen, "bf_dot", 6) || self.cg_seq(fname, fnlen, "bf_mmla", 7)
+            || self.cg_seq(fname, fnlen, "bf_cvtn", 7) || self.cg_seq(fname, fnlen, "bf_cvt", 6)) {
       // #2872/#2874: Diese sieben Namen haben auf x86-64 KEINE Umsetzung.
       // #2876: fpcr_*/fpsr_* ebenso. Auf x86-64 gibt es kein FPCR-Gegenstueck
       //   zu einem Befehl, der hier sinnvoll waere: die Unit std.cpu.fp_arm
@@ -24333,6 +24378,10 @@ pub type Codegen = class {
       self.cg_emitTmrSweepAbbruch(self.cg_tmrZaehlerDoff());   // #2914: Heilungen zaehlen
       self.cg_e8(0x44); self.cg_e8(0x89); self.cg_e8(0xD0);          // mov eax, r10d (untere 32 Bit)
 
+    } else if (self.cg_seq(fname, fnlen, "FunktionenPruefen", 17)) {
+      self.cg_emitFnPruefen();                                     // #2911 LF-05/06
+    } else if (self.cg_seq(fname, fnlen, "FunktionenUeberwacht", 20)) {
+      self.cg_emitFnUeberwacht();                                  // #2911 LF-07
     } else if (self.cg_seq(fname, fnlen, "TmrGekippt", 10)) {
       // #2911: Anzahl der globalen @redundant-Variablen, deren drei Kopien nicht
       // uebereinstimmen. NUR LESEND: keine Heilung, keine Schreibzugriffe, kein
@@ -32657,6 +32706,146 @@ pub type Codegen = class {
   // Bytes werden verworfen. Das Erzeugnis kommt aus ir_lower und traegt EINE
   // Fassung -- richtig so, denn `sse4`/`avx2`/`avx512` sind x86-Namen und auf
   // arm64 ohne Bedeutung.
+  // ------------------------------------------------------------------
+  // #2911 LF-05/06/07: Funktions-Integritaet. Die Tabelle wird vor dem Patchen angelegt
+  // (Zeiger, Starts, Laengen) und nach dem Patchen gefuellt (CRC-32 der final
+  // gepatchten Bytes, dieselbe Funktion wie cg_crc32). Die Pruefung laeuft als
+  // Maschinencode am Aufrufort: sie liest die Bytes im Speicher, nicht die Datei.
+  // ------------------------------------------------------------------
+  fn cg_fnRecord(off: int64) {
+    if (self.fnStartCap == 0) { self.fnStartCap := 256; self.fnStarts := alloc(256 * 8); }
+    if (self.fnStartN >= self.fnStartCap) {
+      var nc: int64 := self.fnStartCap * 2;
+      var nb: int64 := alloc(nc * 8);
+      memcpy(nb, self.fnStarts, self.fnStartN * 8);
+      self.fnStarts := nb;
+      self.fnStartCap := nc;
+    }
+    poke64(self.fnStarts + self.fnStartN * 8, off);
+    self.fnStartN += 1;
+  }
+
+  // Zelle fuer die Tabellenadresse, beim ersten Aufruf angelegt.
+  fn cg_fnTabCellNeu(): int64 {
+    if (self.fnTabUsed == 0) {
+      self.fnTabUsed := 1;
+      self.fnTabCell := self.cg_reserveData(8);
+    }
+    return self.fnTabCell;
+  }
+
+  // Vor cg_patchAll: Tabelle im Datenbereich, Starts und Laengen (Codeende = naechster
+  // Start oder Codeende). Die Codelaenge ist hier schon endgueltig (Auffuellung vorher).
+  fn cg_fnTabBuild() {
+    if (self.fnTabUsed == 0) { return; }
+    while ((self.dataLen & 7) != 0) { self.cg_edata(0); }
+    var n: int64 := self.fnStartN;
+    var off: int64 := self.dataLen;
+    var zi: int64 := 0;
+    while (zi < 8 + 24 * n) { self.cg_edata(0); zi += 1; }
+    poke64(self.data + off, n);
+    var k: int64 := 0;
+    while (k < n) {
+      var st: int64 := peek64(self.fnStarts + k * 8);
+      var en: int64 := self.codeLen;
+      if (k + 1 < n) { en := peek64(self.fnStarts + (k + 1) * 8); }
+      var e: int64 := off + 8 + k * 24;
+      poke64(self.data + e, CG_ELF_BASE + CG_CODE_OFF + st);
+      self.cg_addBaseReloc(CG_CODE_OFF + self.codeLen + e);
+      poke64(self.data + e + 8, en - st);
+      k += 1;
+    }
+    self.fnTabOff := off;
+    self.cg_addPatch(self.fnTabCell, off, 0, CG_PATCH_DATA_PTR);
+  }
+
+  // Nach cg_patchAll: die Bytes stehen fest, jetzt die CRC-32 je Funktion eintragen.
+  fn cg_fnTabFill() {
+    if (self.fnTabUsed == 0) { return; }
+    var k: int64 := 0;
+    while (k < self.fnStartN) {
+      var e: int64 := self.data + self.fnTabOff + 8 + k * 24;
+      var st: int64 := peek64(self.fnStarts + k * 8);
+      poke64(e + 16, cg_crc32(self.code + st, peek64(e + 8)));
+      k += 1;
+    }
+  }
+
+  // Aufruf von FunktionenPruefen(): rax = Zahl der jetzt abweichenden Funktionen.
+  // Erhoeht fn_abweichungen_zaehler (std.safety), wenn das Modul das Zaehlfeld fuehrt,
+  // gesaettigt bei int64-Maximum. Keine Heilung, kein Eingriff.
+  fn cg_emitFnPruefen() {
+    // Der Lader verschiebt Code-Bytes (PE .reloc, LyxOS PT_LYXRELOC); die CRC gilt nur fuer die
+    // Datei-Bytes. Unter win64 (ASLR) wuerde jede Funktion mit Relokation falsch abweichen -> laut.
+    if (self.msAbi != 0) {
+      EPrintStrLn("error: FunktionenPruefen()/FunktionenUeberwacht() nicht unter --target=win64: der Lader verschiebt Code-Bytes (PE .reloc), die Pruefsumme waere falsch"c);
+      exit(1);
+    }
+    var cell: int64 := self.cg_fnTabCellNeu();
+    self.cg_e8(0x4D); self.cg_e8(0x31); self.cg_e8(0xD2);                    // xor r10, r10
+    self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x35);                    // mov rsi,[rip+Zelle]
+    var pc: int64 := self.codeLen; self.cg_e32(0); self.cg_addPatch(pc, cell, 0, CG_PATCH_STR);
+    self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x0E);                    // mov rcx,[rsi]  (Anzahl)
+    self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC6); self.cg_e8(0x08);  // add rsi,8
+    var lEnt: int64 := self.codeLen;
+    self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC9);                    // test rcx,rcx
+    self.cg_e8(0x0F); self.cg_e8(0x84); var jEnd: int64 := self.codeLen; self.cg_e32(0);
+    self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x3E);                    // mov rdi,[rsi]  (Start)
+    self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x56); self.cg_e8(0x08);  // mov rdx,[rsi+8] (Laenge)
+    self.cg_e8(0x41); self.cg_e8(0xB8); self.cg_e32(0 - 1);                  // mov r8d, 0xFFFFFFFF
+    var lByte: int64 := self.codeLen;
+    self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xD2);                    // test rdx,rdx
+    self.cg_e8(0x0F); self.cg_e8(0x84); var jFin: int64 := self.codeLen; self.cg_e32(0);
+    self.cg_e8(0x44); self.cg_e8(0x0F); self.cg_e8(0xB6); self.cg_e8(0x0F);  // movzx r9d, byte [rdi]
+    self.cg_e8(0x45); self.cg_e8(0x31); self.cg_e8(0xC8);                    // xor r8d, r9d
+    self.cg_e8(0x41); self.cg_e8(0xBB); self.cg_e32(8);                      // mov r11d, 8
+    var lBit: int64 := self.codeLen;
+    self.cg_e8(0x45); self.cg_e8(0x89); self.cg_e8(0xC1);                    // mov r9d, r8d
+    self.cg_e8(0x41); self.cg_e8(0x83); self.cg_e8(0xE1); self.cg_e8(0x01);  // and r9d, 1
+    self.cg_e8(0x41); self.cg_e8(0xF7); self.cg_e8(0xD9);                    // neg r9d
+    self.cg_e8(0x41); self.cg_e8(0x81); self.cg_e8(0xE1); self.cg_e32(0xEDB88320);  // and r9d, Poly
+    self.cg_e8(0x41); self.cg_e8(0xD1); self.cg_e8(0xE8);                    // shr r8d, 1
+    self.cg_e8(0x45); self.cg_e8(0x31); self.cg_e8(0xC8);                    // xor r8d, r9d
+    self.cg_e8(0x41); self.cg_e8(0xFF); self.cg_e8(0xCB);                    // dec r11d
+    self.cg_e8(0x0F); self.cg_e8(0x85); self.cg_e32(lBit - (self.codeLen + 4));   // jnz Bit
+    self.cg_e8(0x48); self.cg_e8(0xFF); self.cg_e8(0xC7);                    // inc rdi
+    self.cg_e8(0x48); self.cg_e8(0xFF); self.cg_e8(0xCA);                    // dec rdx
+    self.cg_e8(0xE9); self.cg_e32(lByte - (self.codeLen + 4));               // jmp Byte
+    poke32(self.code + jFin, self.codeLen - (jFin + 4));
+    self.cg_e8(0x41); self.cg_e8(0xF7); self.cg_e8(0xD0);                    // not r8d
+    self.cg_e8(0x4C); self.cg_e8(0x8B); self.cg_e8(0x4E); self.cg_e8(0x10);  // mov r9,[rsi+16] (CRC)
+    self.cg_e8(0x4D); self.cg_e8(0x39); self.cg_e8(0xC8);                    // cmp r8, r9
+    self.cg_e8(0x0F); self.cg_e8(0x84); var jOk: int64 := self.codeLen; self.cg_e32(0);
+    self.cg_e8(0x49); self.cg_e8(0xFF); self.cg_e8(0xC2);                    // inc r10 (Abweichung)
+    poke32(self.code + jOk, self.codeLen - (jOk + 4));
+    self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC6); self.cg_e8(0x18);  // add rsi,24
+    self.cg_e8(0x48); self.cg_e8(0xFF); self.cg_e8(0xC9);                    // dec rcx
+    self.cg_e8(0xE9); self.cg_e32(lEnt - (self.codeLen + 4));                // jmp Eintrag
+    poke32(self.code + jEnd, self.codeLen - (jEnd + 4));
+    var zdoff: int64 := self.cg_findGlobalIdx("fn_abweichungen_zaehler"c, 23);
+    if (zdoff >= 0) {
+      var zd: int64 := peek64(self.globalVars + zdoff * 24 + CG_GLOBAL_OFF_DOFF);
+      self.cg_e8(0x4C); self.cg_e8(0x8B); self.cg_e8(0x1D);                  // mov r11,[rip+Z]
+      var pz: int64 := self.codeLen; self.cg_e32(0); self.cg_addPatch(pz, zd, 0, CG_PATCH_STR);
+      self.cg_e8(0x4D); self.cg_e8(0x01); self.cg_e8(0xD3);                  // add r11, r10
+      self.cg_e8(0x71); self.cg_e8(0x0A);                                    // jno +10
+      self.cg_e8(0x49); self.cg_e8(0xBB);                                    // mov r11, MAX (sattigen)
+      self.cg_e8(0xFF); self.cg_e8(0xFF); self.cg_e8(0xFF); self.cg_e8(0xFF);
+      self.cg_e8(0xFF); self.cg_e8(0xFF); self.cg_e8(0xFF); self.cg_e8(0x7F);
+      self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0x1D);                  // mov [rip+Z], r11
+      pz := self.codeLen; self.cg_e32(0); self.cg_addPatch(pz, zd, 0, CG_PATCH_STR);
+    }
+    self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0xD0);                    // mov rax, r10
+  }
+
+  // FunktionenUeberwacht(): rax = Zahl der einbezogenen Funktionen (Tabellenkopf).
+  fn cg_emitFnUeberwacht() {
+    var cell: int64 := self.cg_fnTabCellNeu();
+    self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x35);                    // mov rsi,[rip+Zelle]
+    var pc: int64 := self.codeLen; self.cg_e32(0); self.cg_addPatch(pc, cell, 0, CG_PATCH_STR);
+    self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x06);                    // mov rax,[rsi]
+  }
+
   fn cg_genFuncDecl(ni: int64) {
     var maske: int64 := self.scopeCpuMaske;
     if (self.cg_bitZahl(maske) < 2) { self.cg_genFuncDeclEine(ni); return; }
@@ -32846,6 +33035,7 @@ pub type Codegen = class {
 
   fn cg_genFuncDeclEine(ni: int64) {
     self.mcdcFnNi := ni;   // #2943 Teil 2: Name fuer die Arena-Bloecke
+    self.cg_fnRecord(self.codeLen);   // #2911 LF-05: Funktionsbeginn fuer die Integritaetstabelle
     // Register label for this function
     var fname: pchar := self.cg_nsval(ni);
     var fnlen: int64 := self.cg_nslen(ni);
@@ -39056,10 +39246,12 @@ pub type Codegen = class {
     // #1878: Die Tabelle braucht die endgueltige Codelaenge (samt Auffuellung)
     // und muss VOR cg_patchAll stehen — der Zeiger auf sie wird dort gesetzt.
     self.cg_scrubBuildTable();
+    self.cg_fnTabBuild();   // #2911 LF-05: Tabelle vor dem Patchen (Zeiger, Starts, Laengen)
     self.cg_patchAll();
     // Und die Hashes erst DANACH: vorher stehen die Sprungziele noch nicht im
     // Code, die Pruefsumme waere die einer Zwischenfassung.
     self.cg_scrubFillHashes();
+    self.cg_fnTabFill();    // #2911 LF-05: CRC-32 je Funktion ueber die fertigen Bytes
     // BUG-02: Free all temporary mmap buffers after patching is complete
     self.cg_freeAllTempBufs();
     // WP-6/6b: both static and dynamic ELFs emit two PT_LOADs (RX+RW)
