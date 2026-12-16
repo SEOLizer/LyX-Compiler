@@ -258,6 +258,15 @@ oder **archiviert** — „ausgeliefert, aber ungeprueft" ist kein zulaessiger
 Zustand. Fremdbestandteile tragen Herkunft und Lizenz in einer Datei daneben,
 wie `share/pci.ids.LICENSE` es vormacht.
 
+## Dokumentation für Leser
+
+Wer Dokumentation für andere Menschen schreibt oder ändert (README,
+Anleitung, Handbuch, Konzept, Changelog, Lernmaterial), lädt vorher den Skill
+`technical-documentation` (`.claude/skills/technical-documentation/`). Das gilt
+auch, wenn der Bedarf mitten in einer Codeänderung auffällt. Der Skill
+verlangt: nur belegte Aussagen, Prüfung mit `check_documentation.py`, ehrlicher
+Freigabestatus. Regelquelle KTD 0.2 ist ein Arbeitsentwurf, keine Norm.
+
 ## Umfang
 
 Vollständig implementieren — **keine Stubs**. Was den Rahmen sprengt, wird
