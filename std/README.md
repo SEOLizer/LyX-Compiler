@@ -707,7 +707,8 @@ Hash functions for data structures, integrity and passwords.
 - `HashSHAKE256(data: pchar, output_bits: int64): int64` - SHAKE256, wie HashSHAKE128
 - `HashSHAKE256Bytes(data: pchar, outBuf: int64, outBytes: int64): bool` - SHAKE256 mit beliebiger Laenge
 - `HashBLAKE3(data: pchar): int64` - BLAKE3 (fast)
-- `HashBLAKE3Hex(data: pchar): pchar` - BLAKE3 as hex
+- `HashBLAKE3Hex(data: pchar): pchar` - BLAKE3 as hex (eigener Puffer, Freigabe mit HashHexFree)
+- `HashScryptBytes(pw, pwLen, salt, saltLen, N, r, p, out, outLen: int64): bool` / `HashScryptStr(pw, salt: pchar, N, r, p, out, outLen): bool` - scrypt nach RFC 7914; false bei ungueltigen Parametern oder > 1 GiB Speicher (128*r*N)
 
 ### Non-Cryptographic (Fast)
 - `HashFNV1a32/64(data: pchar): int64` - FNV-1a
@@ -715,11 +716,13 @@ Hash functions for data structures, integrity and passwords.
 - `HashMurmur2(data: pchar, seed: int64): int64` - MurmurHash2
 - `HashMurmur3_32(data: pchar, seed: int64): int64` - MurmurHash3
 - `HashCity32(data: pchar): int64` - CityHash32
-- `HashCity64(data: pchar): int64` - CityHash64
-- `HashCity64Hex(data: pchar): pchar` - CityHash64 as hex
+- `HashCity64(data: pchar): int64` - CityHash64 (Google CityHash v1.1), gegen libabsl_city gemessen
+- `HashCity64WithSeed(data: pchar, seed: int64): int64` - CityHash64WithSeed (seed0 = k2)
+- `HashCity64Hex(data: pchar): pchar` - CityHash64 as 16 hex chars, eigener Puffer, Freigabe mit HashHexFree
 - `HashFarm32(data: pchar): int64` - FarmHash32
-- `HashFarm64(data: pchar): int64` - FarmHash64
-- `HashFarm64Hex(data: pchar): pchar` - FarmHash64 as hex
+- `HashFarm64(data: pchar): int64` - FarmHash64 (farmhashna::Hash64 = Fingerprint64), gegen libfarmhash gemessen
+- `HashFarm64WithSeed(data: pchar, seed: int64): int64` - farmhashna::Hash64WithSeed
+- `HashFarm64Hex(data: pchar): pchar` - FarmHash64 as 16 hex chars, eigener Puffer, Freigabe mit HashHexFree
 - `HashxxHash32(data: pchar): int64` - xxHash32 (XXH32, seed 0)
 - `HashxxHash64(data: pchar): int64` - xxHash64 (XXH64, seed 0)
 - `XXHash32(data: int64, len: int64, seed: int64): int64` - XXH32 over a buffer

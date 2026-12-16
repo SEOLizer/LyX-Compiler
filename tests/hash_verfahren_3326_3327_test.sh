@@ -104,11 +104,11 @@ fn main(): int64 {
   // Feste Werte statt Selbstvergleich. BLAKE3("abc") steht in der BLAKE3-Literatur.
   zeile("vh2_fest_richtig"c, b2i(VerifyHash("abc"c, 2, "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"c)));
   zeile("vh2_fest_falsch"c, b2i(VerifyHash("abc"c, 2, "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d84"c)));
-  // 4 und 5 sind abgewiesen, auch mit dem richtigen Hash: City64/Farm64 liefern
-  // fuer verschiedene Eingaben dieselbe Zahl (Folge-Issue), eine Pruefung darauf
-  // waere wertlos.
-  zeile("vh4_abgewiesen"c, b2i(VerifyHash("abc"c, 4, HashCity64Hex("abc"c))));
-  zeile("vh5_abgewiesen"c, b2i(VerifyHash("abc"c, 5, HashFarm64Hex("abc"c))));
+  // 4 und 5 (City64/Farm64) waren abgewiesen, solange beide Verfahren fuer
+  // verschiedene Eingaben dieselbe Zahl lieferten (#3362 behoben); ihre
+  // Referenzvektoren stehen in tests/hash_city_farm_3362_test.sh.
+  zeile("vh4_richtig"c, b2i(VerifyHash("abc"c, 4, "24a5b3a074e7f369"c)));
+  zeile("vh5_richtig"c, b2i(VerifyHash("abc"c, 5, "24a5b3a074e7f369"c)));
 
   // ---- SHAKE (NIST): Ausgabelaenge und Ausgabebits --------------------
   var b: int64 := alloc(200);
@@ -224,8 +224,8 @@ if uebersetze "$TMP/vek.lyx" "$TMP/vek"; then
   erwartet vh5_fremde_daten 0
   erwartet vh2_fest_richtig 1
   erwartet vh2_fest_falsch 0
-  erwartet vh4_abgewiesen 0
-  erwartet vh5_abgewiesen 0
+  erwartet vh4_richtig 1
+  erwartet vh5_richtig 1
   erwartet md5_int64_abc -5742139842178842224
   erwartet argon_int_geheim 5832230381521800815
   erwartet shake128_leer_32 7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26
