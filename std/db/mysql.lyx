@@ -9,6 +9,7 @@ import std.alloc;
 import std.net.types;
 import std.net.syscalls;
 import std.string;
+import std.io;           // #3367: FloatToStr fuer Gleitkomma in Textzeilen
 import std.crypto.sha1;
 import std.net.dns;       // #2978: GetHostByName -- ein Hostname ergab 0.0.0.0
 
@@ -223,6 +224,32 @@ fn newMySQLResult(): MySQLResult {
     res.row_lengths := 0;
     res.field_buf := alloc(4096);
     return res;
+}
+
+// #3367: Haengt eine Zeile an die Ergebnisliste; das Array waechst. res.row_count
+// zaehlt nur, was wirklich drinsteht. Uebernimmt den Speicher von pkt.
+fn mysqlResPush(ref res: MySQLResult, pkt: int64, len: int64): void {
+    var cnt: int64 := res.row_count;
+    if (cnt >= res.row_alloc) {
+        var ncap: int64 := res.row_alloc * 2;
+        if (ncap < 16) { ncap := 16; }
+        var nr: int64 := alloc(8 * ncap);
+        var nl: int64 := alloc(8 * ncap);
+        var i: int64 := 0;
+        while (i < cnt) {
+            poke64(nr + i * 8, peek64(res.rows + i * 8));
+            poke64(nl + i * 8, peek64(res.row_lengths + i * 8));
+            i += 1;
+        }
+        if (res.rows > 0) { free(res.rows, res.row_alloc * 8); }
+        if (res.row_lengths > 0) { free(res.row_lengths, res.row_alloc * 8); }
+        res.rows := nr;
+        res.row_lengths := nl;
+        res.row_alloc := ncap;
+    }
+    poke64(res.rows + cnt * 8, pkt);
+    poke64(res.row_lengths + cnt * 8, len);
+    res.row_count := cnt + 1;
 }
 
 fn freeMySQLResult(ref res: MySQLResult): void {
@@ -868,7 +895,6 @@ pub fn MySQLQuery(ref conn: MySQLConn, sql: pchar): MySQLResult {
     res.rows := alloc(8 * 256);
     res.row_lengths := alloc(8 * 256);
 
-    var rowCount: int64 := 0;
     var done: bool := false;
     while (!done) {
         var rowPkt: int64 := MySQLReadPacket(conn);
@@ -894,16 +920,11 @@ pub fn MySQLQuery(ref conn: MySQLConn, sql: pchar): MySQLResult {
             break;
         }
 
-        if (rowCount < res.row_alloc) {
-            poke64(res.rows + rowCount * 8, rowPkt);
-            poke64(res.row_lengths + rowCount * 8, rowPktLen);
-        } else {
-            free(rowPkt, rowPktLen + 1);
-        }
-        rowCount += 1;
+        // #3367: Ab der 256. Zeile wurde das Paket frei gegeben, row_count
+        // zaehlte sie aber mit -- die Zeile fehlte still, und MySQLFreeResult
+        // las hinter das Array. Das Array waechst jetzt (mysqlResPush).
+        mysqlResPush(res, rowPkt, rowPktLen);
     }
-
-    res.row_count := rowCount;
 
     return res;
 }
@@ -1054,6 +1075,233 @@ fn skipLenEncStr(row: int64, pos: int64): int64 {
         return pos + 3 + len;
     }
     return pos;
+}
+
+// ----------------------------------------------------------------------------
+// #3367: Binaerzeile (COM_STMT_EXECUTE) -> Textzeile (COM_QUERY)
+// ----------------------------------------------------------------------------
+// Die Text-Getter lesen lenenc-Zeichenfolgen mit 0xFB fuer NULL. Eine Binaerzeile
+// hat Kopfbyte, NULL-Bitmap und Werte fester Breite -- als Text gelesen ergab das
+// Muell. Statt jeden Getter zu verdoppeln, bekommt die Ergebnisliste Textzeilen.
+// Die Darstellung folgt dem Server (Ganzzahl dezimal, DATE "JJJJ-MM-TT", TIME mit
+// Stunden ueber 24). Grenze: FLOAT/DOUBLE werden mit FloatToStr gerundet
+// (6 bzw. 15 Nachkommastellen, Nullen hinten gekuerzt) und nicht in der kuerzesten
+// Rundreisedarstellung des Servers; 1.5, 0.1, -2.25 stimmen. Fetch/BindResult
+// liefern das exakte Bitmuster.
+
+// Schreibt s als lenenc-Zeichenfolge (< 251 Zeichen) nach out+op; Rueckgabe: neues op.
+fn mysqlPutText(out: int64, op: int64, s: pchar): int64 {
+    var l: int64 := StrLen(s);
+    poke8(out + op, l);
+    var k: int64 := 0;
+    while (k < l) { poke8(out + op + 1 + k, peek8(s + k)); k += 1; }
+    return op + 1 + l;
+}
+
+// Zahl val rechtsbuendig mit fuehrenden Nullen auf width Stellen nach out+pos.
+fn mysqlPutNum(out: int64, pos: int64, val: int64, width: int64): int64 {
+    var v: int64 := val;
+    var k: int64 := width - 1;
+    while (k >= 0) {
+        poke8(out + pos + k, 48 + (v % 10));
+        v := v / 10;
+        k -= 1;
+    }
+    return pos + width;
+}
+
+fn mysqlU64ToStr(v: int64): pchar {
+    if (v >= 0) { return IntToStr(v); }
+    var q: int64 := ((v >> 1) & 0x7FFFFFFFFFFFFFFF) / 5;   // v / 10 ohne Vorzeichen
+    return StrConcat(IntToStr(q), IntToStr(v - q * 10));
+}
+
+// Gleitkomma als Text, Nullen hinter dem Punkt gekuerzt ("1.500" -> "1.5", "2.0" -> "2").
+fn mysqlFloatText(v: f64, prec: int64): pchar {
+    var s: pchar := FloatToStr(v, prec);
+    var l: int64 := StrLen(s);
+    var dot: bool := false;
+    var k: int64 := 0;
+    while (k < l) {
+        var c: int64 := peek8(s + k);
+        if (c == 46) { dot := true; }
+        if (c == 101) { return s; }   // Exponentform: nicht anfassen
+        k += 1;
+    }
+    if (!dot) { return s; }
+    while (l > 0 && peek8(s + l - 1) == 48) { l -= 1; }
+    if (l > 0 && peek8(s + l - 1) == 46) { l -= 1; }
+    poke8(s + l, 0);
+    return s;
+}
+
+// FLOAT (binary32) als f64, ohne f32-Typ: Vorzeichen, Exponent, Mantisse.
+fn mysqlF32Bits(raw: int64): f64 {
+    var e: int64 := (raw >> 23) & 0xFF;
+    var m: int64 := raw & 0x7FFFFF;
+    var v: f64 := (m as f64) / 8388608.0;
+    var ex: int64 := e - 127;
+    if (e == 0) { ex := -126; } else { v := v + 1.0; }
+    while (ex > 0) { v := v * 2.0; ex -= 1; }
+    while (ex < 0) { v := v / 2.0; ex += 1; }
+    if (((raw >> 31) & 1) == 1) { v := 0.0 - v; }
+    return v;
+}
+
+// Rueckgabe: neue Textzeile (Speicher: alloc(len + 1)), Laenge nach *lenOut;
+// 0 bei unbekanntem Spaltentyp oder abgeschnittener Zeile.
+fn mysqlBinRowToText(res: MySQLResult, row: int64, rlen: int64, lenOut: int64): int64 {
+    var ncol: int64 := res.field_count;
+    if (rlen < 1 || peek8(row) != 0) { return 0; }
+    var pos: int64 := 1 + (ncol + 9) / 8;   // Kopfbyte + NULL-Bitmap (ncol+7+2 Bit)
+    if (pos > rlen) { return 0; }
+    var cap: int64 := rlen * 4 + ncol * 40 + 64;   // Text ist hoechstens ~4x so lang wie der Binaerwert
+    var out: int64 := alloc(cap);
+    if (out <= 0) { return 0; }
+    var op: int64 := 0;
+    var ok: bool := true;
+    var i: int64 := 0;
+    while (i < ncol && ok) {
+        var bit: int64 := i + 2;
+        var isNull: int64 := ((peek8(row + 1 + bit / 8) & 0xFF) >> (bit % 8)) & 1;
+        if (isNull != 0) {
+            poke8(out + op, 0xFB);
+            op += 1;
+        } else {
+            var fe: int64 := res.fields + i * MYSQL_FIELD_SZ;
+            var t: int64 := peek64(fe + MYSQL_FIELD_OFF_TYPE);
+            var uns: bool := (peek64(fe + MYSQL_FIELD_OFF_FLAGS) & MYSQL_UNSIGNED_FLAG) != 0 || t == 13;
+            var n: int64 := 0;
+            if (t == 1) { n := 1; }
+            else if (t == 2 || t == 13) { n := 2; }
+            else if (t == 3 || t == 9 || t == 4) { n := 4; }
+            else if (t == 8 || t == 5) { n := 8; }
+
+            if (n > 0) {
+                if (pos + n > rlen) { ok := false; }
+                else {
+                    var raw: int64 := 0;
+                    var k: int64 := 0;
+                    while (k < n) { raw := raw | ((peek8(row + pos + k) & 0xFF) << (8 * k)); k += 1; }
+                    pos := pos + n;
+                    if (t == 5) {
+                        var tmp: int64 := alloc(8);
+                        poke64(tmp, raw);
+                        op := mysqlPutText(out, op, mysqlFloatText(peekf64(tmp), 15));
+                        free(tmp, 8);
+                    } else if (t == 4) {
+                        op := mysqlPutText(out, op, mysqlFloatText(mysqlF32Bits(raw), 6));
+                    } else if (uns) {
+                        op := mysqlPutText(out, op, mysqlU64ToStr(raw));
+                    } else {
+                        if (n < 8 && ((raw >> (8 * n - 1)) & 1) == 1) { raw := raw - (1 << (8 * n)); }
+                        op := mysqlPutText(out, op, IntToStr(raw));
+                    }
+                }
+            } else if (t == 7 || t == 10 || t == 12) {
+                // DATE/TIMESTAMP/DATETIME: Laenge 0/4/7/11
+                if (pos >= rlen) { ok := false; }
+                else {
+                    var dl: int64 := peek8(row + pos) & 0xFF;
+                    if (pos + 1 + dl > rlen || (dl != 0 && dl != 4 && dl != 7 && dl != 11)) { ok := false; }
+                    else {
+                        var b: int64 := row + pos + 1;
+                        var yy: int64 := 0; var mo: int64 := 0; var dd: int64 := 0;
+                        var hh: int64 := 0; var mi: int64 := 0; var ss: int64 := 0; var us: int64 := 0;
+                        if (dl >= 4) {
+                            yy := (peek8(b) & 0xFF) | ((peek8(b + 1) & 0xFF) << 8);
+                            mo := peek8(b + 2) & 0xFF; dd := peek8(b + 3) & 0xFF;
+                        }
+                        if (dl >= 7) { hh := peek8(b + 4) & 0xFF; mi := peek8(b + 5) & 0xFF; ss := peek8(b + 6) & 0xFF; }
+                        if (dl == 11) {
+                            us := (peek8(b + 7) & 0xFF) | ((peek8(b + 8) & 0xFF) << 8) | ((peek8(b + 9) & 0xFF) << 16) | ((peek8(b + 10) & 0xFF) << 24);
+                        }
+                        var q: int64 := mysqlPutNum(out, op + 1, yy, 4);
+                        poke8(out + q, 45); q += 1;
+                        q := mysqlPutNum(out, q, mo, 2);
+                        poke8(out + q, 45); q += 1;
+                        q := mysqlPutNum(out, q, dd, 2);
+                        if (t != 10) {
+                            poke8(out + q, 32); q += 1;
+                            q := mysqlPutNum(out, q, hh, 2);
+                            poke8(out + q, 58); q += 1;
+                            q := mysqlPutNum(out, q, mi, 2);
+                            poke8(out + q, 58); q += 1;
+                            q := mysqlPutNum(out, q, ss, 2);
+                            if (dl == 11) { poke8(out + q, 46); q += 1; q := mysqlPutNum(out, q, us, 6); }
+                        }
+                        poke8(out + op, q - op - 1);
+                        op := q;
+                        pos := pos + 1 + dl;
+                    }
+                }
+            } else if (t == 11) {
+                // TIME: Laenge 0/8/12; neg(1) Tage(4) h m s [us(4)]
+                if (pos >= rlen) { ok := false; }
+                else {
+                    var tl: int64 := peek8(row + pos) & 0xFF;
+                    if (pos + 1 + tl > rlen || (tl != 0 && tl != 8 && tl != 12)) { ok := false; }
+                    else {
+                        var tb: int64 := row + pos + 1;
+                        var neg: int64 := 0; var days: int64 := 0;
+                        var th: int64 := 0; var tm: int64 := 0; var ts: int64 := 0; var tu: int64 := 0;
+                        if (tl >= 8) {
+                            neg := peek8(tb) & 0xFF;
+                            days := (peek8(tb + 1) & 0xFF) | ((peek8(tb + 2) & 0xFF) << 8) | ((peek8(tb + 3) & 0xFF) << 16) | ((peek8(tb + 4) & 0xFF) << 24);
+                            th := (peek8(tb + 5) & 0xFF) + days * 24; tm := peek8(tb + 6) & 0xFF; ts := peek8(tb + 7) & 0xFF;
+                        }
+                        if (tl == 12) {
+                            tu := (peek8(tb + 8) & 0xFF) | ((peek8(tb + 9) & 0xFF) << 8) | ((peek8(tb + 10) & 0xFF) << 16) | ((peek8(tb + 11) & 0xFF) << 24);
+                        }
+                        var tq: int64 := op + 1;
+                        if (neg != 0) { poke8(out + tq, 45); tq += 1; }
+                        var hw: int64 := 2;
+                        if (th >= 100) { hw := 3; }
+                        if (th >= 1000) { hw := 4; }
+                        tq := mysqlPutNum(out, tq, th, hw);
+                        poke8(out + tq, 58); tq += 1;
+                        tq := mysqlPutNum(out, tq, tm, 2);
+                        poke8(out + tq, 58); tq += 1;
+                        tq := mysqlPutNum(out, tq, ts, 2);
+                        if (tl == 12) { poke8(out + tq, 46); tq += 1; tq := mysqlPutNum(out, tq, tu, 6); }
+                        poke8(out + op, tq - op - 1);
+                        op := tq;
+                        pos := pos + 1 + tl;
+                    }
+                }
+            } else if (t == 0 || t == 15 || t == 16 || t == 245 || t == 246 || t == 247 || t == 248 || (t >= 249 && t <= 255)) {
+                // lenenc-Zeichenfolge: im Binaer- wie im Textprotokoll gleich kodiert
+                if (pos >= rlen) { ok := false; }
+                else {
+                    var b0: int64 := peek8(row + pos) & 0xFF;
+                    var vlen: int64 := 0;
+                    var hdr: int64 := 1;
+                    if (b0 < 251) { vlen := b0; }
+                    else if (b0 == 0xFC) { vlen := (peek8(row + pos + 1) & 0xFF) | ((peek8(row + pos + 2) & 0xFF) << 8); hdr := 3; }
+                    else if (b0 == 0xFD) { vlen := (peek8(row + pos + 1) & 0xFF) | ((peek8(row + pos + 2) & 0xFF) << 8) | ((peek8(row + pos + 3) & 0xFF) << 16); hdr := 4; }
+                    else { ok := false; }
+                    if (ok && pos + hdr + vlen > rlen) { ok := false; }
+                    if (ok) {
+                        var c: int64 := 0;
+                        while (c < hdr + vlen) { poke8(out + op + c, peek8(row + pos + c)); c += 1; }
+                        op := op + hdr + vlen;
+                        pos := pos + hdr + vlen;
+                    }
+                }
+            } else {
+                ok := false;   // unbekannter Spaltentyp: laut abweisen, kein Raten
+            }
+        }
+        i += 1;
+    }
+    if (!ok) { free(out, cap); return 0; }
+    var res2: int64 := alloc(op + 1);
+    var z: int64 := 0;
+    while (z < op) { poke8(res2 + z, peek8(out + z)); z += 1; }
+    poke8(res2 + op, 0);
+    free(out, cap);
+    poke64(lenOut, op);
+    return res2;
 }
 
 // Returns column value as null-terminated pchar (valid until next GetRowStr call)
@@ -1746,16 +1994,16 @@ pub fn MySQLStmtExecute(ref conn: MySQLConn, stmt: MySQLStmt): MySQLResult {
     if (eof1 > 0) { free(eof1, conn.last_payload_len + 1); }
 
     // Read rows
-    // Der Zustand bekommt JEDE Zeile (Fetch); die Ergebnisliste nur die ersten
-    // 256 als Kopie. Bis hierher fiel alles ab Zeile 256 still weg.
+    // Der Zustand (Fetch) bekommt das Binaerpaket; die Ergebnisliste bekommt
+    // JEDE Zeile als TEXTzeile (#3367). Vorher kappte sie bei 256 und trug die
+    // Binaerzeilen, die MySQLGetRowStr/IsNull/GetRowInt als Text las.
     res.row_alloc := 256;
     res.rows := alloc(8 * 256);
     res.row_lengths := alloc(8 * 256);
 
-    var rowCount: int64 := 0;
-    var kept: int64 := 0;
     var done: bool := false;
     var failed: bool := false;
+    var lenBuf: int64 := alloc(8);
     while (!done) {
         var rowPkt: int64 := MySQLReadPacket(conn);
         var rowPktLen: int64 := conn.last_payload_len;
@@ -1782,28 +2030,26 @@ pub fn MySQLStmtExecute(ref conn: MySQLConn, stmt: MySQLStmt): MySQLResult {
             break;
         }
 
+        var tp: int64 := mysqlBinRowToText(res, rowPkt, rowPktLen, lenBuf);
+        if (tp > 0) {
+            mysqlResPush(res, tp, peek64(lenBuf));
+        } else {
+            conn.error_num := 2035;   // Spaltentyp/Zeile nicht lesbar: laut, nicht still weglassen
+        }
         if (rsOk) {
-            // Der Zustand uebernimmt das Paket; die Ergebnisliste bekommt eine Kopie.
+            // Der Zustand uebernimmt das Paket.
             mysqlStmtPushRow(stmt.rs, rowPkt, rowPktLen);
+        } else {
+            free(rowPkt, rowPktLen + 1);
         }
-        if (kept < res.row_alloc) {
-            var cp: int64 := alloc(rowPktLen + 1);
-            var bi: int64 := 0;
-            while (bi < rowPktLen) { poke8(cp + bi, peek8(rowPkt + bi)); bi += 1; }
-            poke64(res.rows + kept * 8, cp);
-            poke64(res.row_lengths + kept * 8, rowPktLen);
-            kept += 1;
-        }
-        if (!rsOk) { free(rowPkt, rowPktLen + 1); }
-        rowCount += 1;
     }
+    free(lenBuf, 8);
 
     if (failed && stmt.rs > 0) {
         // Ein halber Lauf liefert keine Zeilen: Fetch meldet Fehler.
         mysqlStmtRowsReset(stmt.rs);
     }
 
-    res.row_count := kept;
     return res;
 }
 

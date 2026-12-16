@@ -374,7 +374,7 @@ long long _qt_lineedit_was_changed(long long lineedit) {
 
 // Global QTimer registry
 static std::map<void*, QTimer*> g_timers;
-static std::map<void*, std::function<void()>> g_timer_callbacks;
+static std::map<void*, long long> g_timer_fired;   // #3367: Timeouts je Timer seit dem letzten was_fired
 
 // qt_timer_create(interval_ms) — create a timer with interval in milliseconds
 long long _qt_timer_create(long long interval_ms) {
@@ -410,21 +410,36 @@ long long _qt_timer_delete(long long timer) {
     QTimer* t = (QTimer*)timer;
     t->stop();
     g_timers.erase((void*)timer);
-    g_timer_callbacks.erase((void*)timer);
+    g_timer_fired.erase((void*)timer);
     delete t;
     return 0;
 }
 
-// qt_timer_on_timeout(timer, callback) — connect timeout signal to callback
-long long _qt_timer_on_timeout(long long timer, long long callback) {
-    if (!timer || !callback) return -1;
+// qt_timer_on_timeout(timer, callback_id) — #3367: Ereignismarker wie bei Button und
+// Action. Vorher wurde der long long als std::function gelesen
+// (*(std::function<void()>*)&callback): 32 Byte ab der Adresse eines 8-Byte-
+// Parameters, und beim ersten Timeout lief ein Aufruf ins Leere. Jetzt zaehlt der
+// Timer seine Timeouts; qt_timer_was_fired holt und loescht den Zaehler.
+long long _qt_timer_on_timeout(long long timer, long long callback_id) {
+    if (!timer) return -1;
     QTimer* t = (QTimer*)timer;
-    std::function<void()> cb = *(std::function<void()>*)&callback;
-    g_timer_callbacks[(void*)timer] = cb;
-    QObject::connect(t, &QTimer::timeout, [cb]() {
-        cb();
+    t->setProperty("lyxCallbackId", (qlonglong)callback_id);
+    if (g_timer_fired.count((void*)timer)) return 0;   // schon verbunden: nur die Kennung getauscht
+    g_timer_fired[(void*)timer] = 0;
+    QObject::connect(t, &QTimer::timeout, [t]() {
+        g_timer_fired[(void*)t] += 1;
     });
     return 0;
+}
+
+// qt_timer_was_fired(timer) — Anzahl der Timeouts seit dem letzten Aufruf; setzt zurueck.
+long long _qt_timer_was_fired(long long timer) {
+    if (!timer) return 0;
+    auto it = g_timer_fired.find((void*)timer);
+    if (it == g_timer_fired.end()) return 0;
+    long long n = it->second;
+    it->second = 0;
+    return n;
 }
 
 // qt_timer_set_interval(timer, interval_ms) — set timer interval

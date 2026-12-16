@@ -22,6 +22,9 @@
 #include <QTableView>
 #include <QTreeView>
 #include <QTimer>
+#include <QMessageBox>
+#include <QInputDialog>
+#include <QElapsedTimer>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -50,6 +53,14 @@ long long _qt_action_was_triggered(long long a);
 long long _qt_menu_add_action(long long m, long long a);
 long long _qt_toolbar_create(long long w, long long t);
 long long _qt_toolbar_add_action(long long tb, long long a);
+long long _qt_timer_create(long long ms);
+long long _qt_timer_start(long long t);
+long long _qt_timer_stop(long long t);
+long long _qt_timer_delete(long long t);
+long long _qt_timer_on_timeout(long long t, long long cb);
+long long _qt_timer_was_fired(long long t);
+long long _qt_msgbox_show(long long t, long long x, long long ty);
+long long _qt_input_dialog(long long p, long long t, long long l, long long d);
 long long QStringToUtf8(long long qs);
 void QStringFree(long long qs);
 }
@@ -85,6 +96,21 @@ static void pick_font() {
     auto* d = qobject_cast<QFontDialog*>(modal());
     if (!d) return;
     d->setCurrentFont(QFont("DejaVu Sans", 14));
+    d->accept();
+}
+static QString g_msg_title, g_msg_text; static int g_msg_icon = -1;
+static void pick_msgbox() {
+    auto* d = qobject_cast<QMessageBox*>(modal());
+    if (!d) return;
+    g_msg_title = d->windowTitle(); g_msg_text = d->text(); g_msg_icon = (int)d->icon();
+    d->accept();
+}
+static QString g_in_label; static QString g_in_default;
+static void pick_input() {
+    auto* d = qobject_cast<QInputDialog*>(modal());
+    if (!d) return;
+    g_in_label = d->labelText(); g_in_default = d->textValue();
+    d->setTextValue("neu");
     d->accept();
 }
 static QStringList g_filters_seen;
@@ -154,6 +180,17 @@ int main() {
           "file_open_dialog: Filter erreicht den Dialog (nameFilters)");
     if (h) QStringFree(h);
 
+    // 6b) #3367: Meldungsfenster und Eingabedialog (blockierten, daher nicht gemessen)
+    QTimer::singleShot(50, pick_msgbox);
+    check(_qt_msgbox_show((long long)"Titel", (long long)"Text", 2) == 0
+          && g_msg_title == "Titel" && g_msg_text == "Text" && g_msg_icon == (int)QMessageBox::Critical,
+          "msgbox_show: Titel, Text und Symbol (Typ 2 = Critical) stehen im Dialog");
+    QTimer::singleShot(50, pick_input);
+    long long ih = _qt_input_dialog(0, (long long)"Eingabe", (long long)"Name:", (long long)"vorgabe");
+    check(g_in_label == "Name:" && g_in_default == "vorgabe" && ih != 0 && QStringToUtf8(ih) != 0,
+          "input_dialog: Beschriftung und Vorgabe im Dialog, Rueckgabe vorhanden");
+    if (ih) { long long u = QStringToUtf8(ih); check(u && std::strcmp((char*)u, "neu") == 0, "input_dialog: liefert den eingegebenen Text 'neu'"); QStringFree(ih); }
+
     // 7) Menue, Aktion, Werkzeugleiste: echte Qt-Objekte am Fenster
     long long win = _qt_create_window((long long)"Menue", 400, 300);
     long long mb = _qt_menubar_create(win);
@@ -180,6 +217,21 @@ int main() {
           "toolbar: am Fenster angelegt, Titel 'Werkzeug'");
     check(_qt_toolbar_add_action(tb, act) == 0 && static_cast<QToolBar*>((void*)tb)->actions().contains(static_cast<QAction*>((void*)act)),
           "toolbar: Aktion in der Werkzeugleiste enthalten");
+
+    // 8) #3367: Timer-Timeout als Ereignismarker. Vorher wurde der Parameter als
+    // std::function gelesen; der erste Timeout lief ins Leere (Absturz).
+    long long tm = _qt_timer_create(5);
+    check(_qt_timer_on_timeout(tm, 42) == 0 && _qt_timer_on_timeout(tm, 43) == 0,
+          "timer: on_timeout nimmt eine Kennung an (auch zweimal)");
+    check(_qt_timer_was_fired(tm) == 0, "timer: vor dem Start kein Timeout gemeldet");
+    _qt_timer_start(tm);
+    { QElapsedTimer el; el.start(); while (el.elapsed() < 150) QCoreApplication::processEvents(QEventLoop::AllEvents, 10); }
+    _qt_timer_stop(tm);
+    long long fired = _qt_timer_was_fired(tm);
+    check(fired >= 5 && fired <= 40, "timer: bei 5 ms in 150 ms zwischen 5 und 40 Timeouts gezaehlt (doppelt verbunden ergaebe das Doppelte)");
+    check(_qt_timer_was_fired(tm) == 0, "timer: was_fired setzt den Zaehler zurueck");
+    check(_qt_timer_on_timeout(0, 1) == -1 && _qt_timer_was_fired(0) == 0, "timer: Nullgriff -> -1 bzw. 0");
+    _qt_timer_delete(tm);
 
     std::printf("--- %d PASS, %d FAIL\n", pass, fail);
     return fail == 0 ? 0 : 1;
