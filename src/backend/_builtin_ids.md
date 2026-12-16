@@ -32,8 +32,8 @@ gegen genau diese Liste, ein nicht eingetragener Aufrufer gilt als Kollision.
 | 8 | Kopie | `StrCopy` | |
 | 9 | Gleitkomma nach stdout | `PrintFloat` | Linux-ARM64 bislang No-op |
 | 545 | Gleitkomma nach **stderr** | `EPrintFloat` | #2042; derselbe Rumpf wie 9, nur fd = 2 — arm64 und riscv teilen sich den Zweig |
-| 10 | Datenbarriere (DMB SY) | `mem_barrier` | |
-| 11 | Befehlsbarriere (ISB SY) | `inst_barrier` | |
+| 10 | Datenbarriere (DMB SY / FENCE iorw,iorw / MFENCE) | `mem_barrier` | x86, arm64 (Linux UND Windows seit #3341), riscv, lyxos seit #3191; arm_cm/xtensa abgewiesen |
+| 11 | Befehlsbarriere (ISB SY / FENCE.I / LFENCE) | `inst_barrier` | wie 10 |
 | 12 | Formatierte Ausgabe | `Printf` | war bis 1.0.11C fälschlich 10 |
 | 13 | `write(2, ptr, strlen(ptr))` | `EPrintStr`, `EPrintStrLn`, `EPrint`, `panic`, `Inspect` | #1388; Länge rechnet das Backend selbst |
 | 14 | Zeilenumbruch nach stderr | `EPrintStrLn`, `EPrintLn`, `panic`, `Inspect` | #1388 |
@@ -717,3 +717,22 @@ steht da, damit die Einheit fuer **jedes** Ziel uebersetzt.
 `imm8`, ein Builtin-Argument ist ein Laufzeitwert. Was es leistet, leistet 563
 zusammen mit dem Rcon-XOR in Lyx, und zwar ebenso tabellenfrei. Das ist ein
 anderer Schnitt, keine Luecke.
+
+## Bereich 240, 246 ... 252 — Pause, Fences, Atomics (#3090, #3179, #3178, #3191)
+
+Semantik, SEQ_CST-Zusage und Fence-Abbildung je Ziel: `doc/atomics.md`. Die
+Zeilen in `tests/builtin-backend-allow.txt` sind der gemessene Abdeckungsstand.
+
+| ID | Bedeutung | Builtin | Abdeckung |
+|---|---|---|---|
+| 240 | Spinschleifen-Hinweis | `cpu_pause` | x86 PAUSE, lyxos, arm64 YIELD, riscv PAUSE (Zihintpause, HINT); arm_cm/xtensa/wasm32 abgewiesen |
+| 246 | Store-Store-Fence | `fence_sfence` | x86 SFENCE, arm64 DMB ST, riscv FENCE w,w |
+| 247 | Load-Fence | `fence_lfence` | x86 LFENCE, arm64 DMB LD, riscv FENCE r,rw |
+| 248 | volle Fence | `fence_mfence` | x86 MFENCE, arm64 DMB SY, riscv FENCE iorw,iorw |
+| 249 | atomares Laden (SEQ_CST) | `atomic_load` | x86, lyxos, arm64 (LDAR), riscv (FENCE rw,rw; LD; FENCE r,rw) |
+| 250 | atomarer Tausch, liefert den ALTEN Wert | `atomic_store` | x86 XCHG, arm64 SWPAL / LDAXR+STLXR, riscv AMOSWAP.D.AQRL |
+| 251 | Vergleichen und Tauschen, liefert den ALTEN Wert | `atomic_cas` | x86 LOCK CMPXCHG, arm64 CASAL / LDAXR+STLXR, riscv LR.D/SC.D.AQRL |
+| 252 | atomares Addieren, liefert den ALTEN Wert | `atomic_fetch_add` | x86 LOCK XADD, arm64 LDADDAL / LDAXR+STLXR, riscv AMOADD.D.AQRL |
+
+arm64 nimmt die LSE-Ein-Befehl-Formen nur mit `--target-cpu=+lse`; ohne die
+Zusage entsteht die LDAXR/STLXR-Schleife (Grundbestand jedes AArch64).

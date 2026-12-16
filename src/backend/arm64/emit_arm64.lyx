@@ -2485,6 +2485,13 @@ pub type EmitARM64 = class {
     if id == 210 { return 1; }   // memcpy  (#1842: byteweise Schleife)
     if id == 216 { return 1; }   // memset
     if id == 235 { return 1; }   // ArgvGet (#2110: nur ein Lesezugriff)
+    // #3341/#3179/#3191: Barrieren, Pause und Atomics sind reine Befehle ohne
+    // Betriebssystem. Vorher war id 10/11 hier ein leerer No-op (Windows-ARM64
+    // meldete Erfolg und emittierte nichts); jetzt gilt EINE Umsetzung im
+    // gemeinsamen Zweig fuer Linux und Windows.
+    if id == 10 || id == 11 { return 1; }   // mem_barrier, inst_barrier
+    if id == 240 { return 1; }                // cpu_pause
+    if id >= 246 && id <= 252 { return 1; }   // fence_*, atomic_*
     if id >= 255 && id <= 262 { return 1; }   // popcount..rotr32
     return 0;
   }
@@ -2624,10 +2631,6 @@ pub type EmitARM64 = class {
         self.emitLdur(ARM64_X3, ARM64_X29, self.slotOff(3));
         self.addWinPatch(self.codeLen, 10);
         self.emit32(0x94000000);
-      } else if id == 10 || id == 11 {
-        // WP-GPIO-1: mem_barrier()/inst_barrier(). Auf Windows-ARM64 gibt es
-        // keine Barrieren-Emission; ausdruecklich als No-op fuehren, statt in
-        // den Fehlerzweig zu fallen.
       } else if id == 227 {
         // #2795: exit(code) -- der Helfer dafuer liegt schon da (wab_exit
         // ruft ExitProcess). Bis 1.2.60B kannte der Windows-Zweig nur ID 3,
@@ -2841,13 +2844,24 @@ pub type EmitARM64 = class {
       self.emitMovImmReg(ARM64_X8, SYS_EXIT);
       self.emit32(0xD4000001);
     } else if id == 10 {
-      // WP-GPIO-1: mem_barrier() → DMB SY
-      // Encoding: D5 03 3F BF (little-endian uint32 = 0xBF3F03D5)
-      self.emit32(0xBF3F03D5);
+      // WP-GPIO-1: mem_barrier() -> DMB SY. #3341: bis 1.3.5G stand hier
+      // 0xBF3F03D5 -- die BYTEFOLGE als Wort geschrieben; emit32 schreibt
+      // little-endian, das Erzeugnis trug also das Wort 0xBF3F03D5 (ein
+      // Load/Store-Paar, kein DMB). Das Befehlswort ist 0xD5033FBF.
+      self.emit32(0xD5033FBF);
     } else if id == 11 {
-      // WP-GPIO-1: inst_barrier() → ISB SY
-      // Encoding: D5 03 3F DF (little-endian uint32 = 0xDF3F03D5)
-      self.emit32(0xDF3F03D5);
+      // WP-GPIO-1: inst_barrier() -> ISB SY (Wort 0xD5033FDF, siehe oben).
+      self.emit32(0xD5033FDF);
+    } else if id == 240 {
+      self.emit32(0xD503203F);   // cpu_pause -> YIELD
+    } else if id == 246 {
+      self.emit32(0xD5033ABF);   // fence_sfence -> DMB ST
+    } else if id == 247 {
+      self.emit32(0xD5033DBF);   // fence_lfence -> DMB LD
+    } else if id == 248 {
+      self.emit32(0xD5033FBF);   // fence_mfence -> DMB SY (wie mem_barrier)
+    } else if id >= 249 && id <= 252 {
+      self._emitAtomic(id, argBase);
     } else if id == 8 {
       // #2037: StrCopy(s) — Kette in frischen Speicher kopieren.
       //
@@ -4713,6 +4727,59 @@ pub type EmitARM64 = class {
       self._builtinUnsupported(id, 0);
     }
     self.emitStur(ARM64_X0, ARM64_X29, self.slotOff(dest));
+  }
+
+  // #3090/#3179/#3178: atomic_load/store/cas/fetch_add (249..252), SEQ_CST,
+  // dieselbe Semantik wie x86 (doc/atomics.md): store und fetch_add und cas
+  // liefern den ALTEN Wert. Mit FEAT_LSE (--target-cpu=+lse) die Ein-Befehl-
+  // Formen (SWPAL/CASAL/LDADDAL), sonst LDAXR/STLXR-Schleifen. Das riscv-
+  // Backend hat dieselbe Abbildung (rv-Zweig, id 249..252): die beiden muessen
+  // uebereinstimmen.
+  fn _emitAtomic(id: int64, argBase: int64) {
+    var sB: int64 := argBase;
+    if (sB < 0) { sB := 0; }
+    var lse: int64 := self.a64CpuKann(CPUM_ARM_LSE);
+    self.emitLdur(ARM64_X1, ARM64_X29, self.slotOff(sB));        // x1 = Zeiger
+    if id == 249 {
+      self.emit32(0xC8DFFC20);   // LDAR x0, [x1]
+      return;
+    }
+    if id == 251 {
+      self.emitLdur(ARM64_X0, ARM64_X29, self.slotOff(sB + 1));  // x0 = erwartet
+      self.emitLdur(ARM64_X3, ARM64_X29, self.slotOff(sB + 2));  // x3 = neu
+      if lse != 0 {
+        self.emit32(0xC8E0FC23);   // CASAL x0, x3, [x1]  (x0 = alter Wert)
+        return;
+      }
+      self.emit32(0xAA0003E2);                                   // MOV x2, x0 (x2 = erwartet)
+      self.emit32(0xC85FFC20);   // LDAXR x0, [x1]
+      self.emit32(0xEB02001F);   // CMP x0, x2
+      self.emit32(0x54000061);   // B.NE +3 (-> CLREX)
+      self.emit32(0xC804FC23);   // STLXR w4, x3, [x1]
+      self.emit32(0x35FFFF84);   // CBNZ w4, -4 (-> LDAXR)
+      self.emit32(0xD5033F5F);   // CLREX
+      return;
+    }
+    self.emitLdur(ARM64_X2, ARM64_X29, self.slotOff(sB + 1));    // x2 = Wert/Delta
+    if id == 250 {
+      if lse != 0 {
+        self.emit32(0xF8E28020);   // SWPAL x2, x0, [x1]
+        return;
+      }
+      self.emit32(0xC85FFC20);     // LDAXR x0, [x1]
+      self.emit32(0xC804FC22);     // STLXR w4, x2, [x1]
+      self.emit32(0x35FFFFC4);     // CBNZ w4, -2
+      return;
+    }
+    // 252 fetch_add
+    if lse != 0 {
+      self.emit32(0xF8E20020);     // LDADDAL x2, x0, [x1]
+      return;
+    }
+    self.emit32(0xC85FFC20);       // LDAXR x0, [x1]
+    self.emit32(0x8B020003);       // ADD x3, x0, x2
+    self.emit32(0xC804FC23);       // STLXR w4, x3, [x1]
+    self.emit32(0x35FFFFA4);       // CBNZ w4, -3 (-> LDAXR)
   }
 
   // #1037: unbehandelte Builtin-ID laut melden statt still nichts zu erzeugen.
