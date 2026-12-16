@@ -1450,7 +1450,7 @@ YAML parser and generator for configuration files.
 - `GetBool(doc, path: pchar, default: bool): bool` - Boolean value
 - `GetArray(doc, path: pchar): int64` - Block-Folge als Unterdokument mit den Schluesseln `"0"`, `"1"`, ...; lesen mit `GetString(arr, "0", default)`, Laenge mit `GetArrayLen(doc, path)`. 0 bei fehlendem Pfad oder leerem Wert (#3346)
 - `GetObject(doc, path: pchar): int64` - Block-Abbildung als Unterdokument (`GetString(obj, "k", default)`, auch `"n.deep"`); 0 wie bei GetArray (#3346)
-- Laut abgebrochen (`panic`, #3346) werden Flow-Stil (`[..]`, `{..}`), ein Skalar am Pfad, eine Folge statt Abbildung (und umgekehrt), verschachtelte Folgeneintraege und uneinheitliche Einrueckung. Keine Unterstuetzung fuer verschachtelte Folgen oder Abbildungen in einer Folge.
+- `YAML_FEHLER` (-1, #3346) bei Flow-Stil (`[..]`, `{..}`), einem Skalar am Pfad, einer Folge statt Abbildung (und umgekehrt), verschachtelten Folgeneintraegen und uneinheitlicher Einrueckung. Eine Folge ohne Einrueckung unter dem Schluessel (`key:` gefolgt von `- a` auf gleicher Ebene) wird gelesen. Ein Fehlerwert als Dokument an einen Leser bricht laut ab (`panic`).
 
 ### Setters
 - `SetString(doc, path, value: pchar): void` - Set string
