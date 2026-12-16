@@ -7422,6 +7422,13 @@ pub type Codegen = class {
       var cvType: int64 := self.cg_nc1(catchNi);
       if (cvType >= 0 && self.cg_nkind(cvType) == 60) {
         self.cg_setLocalType(self.localCount - 1, self.cg_nsval(cvType), self.cg_nslen(cvType));
+        // #3282: die Nutzlast eines Struct-Wurfs steht im festen Puffer der
+        // Wurfstelle; die Fangvariable bekommt ihre eigene Kopie (im Rahmen, wo
+        // das Struct selbstenthalten ist), damit der Puffer frei wird.
+        if (exn_typisiert != 0 && self.cg_typeIstWertStruct(cvType) != 0) {
+          self.cg_emitStructKopieVon(self.cg_inlineStructBytes(cvType),
+                                     self.cg_findClass(self.cg_nsval(cvType), self.cg_nslen(cvType)));
+        }
       }
       self.cg_storeRax(cvOff);
       self.cg_genBlock(self.cg_nc0(catchNi));  // catch body
@@ -7456,22 +7463,28 @@ pub type Codegen = class {
     cg_patchRel32Wert(self.code, pos, self.codeLen - (pos + 4));
   }
 
-  // #2835 Stufe B: Nutzlast eines Struct-Wurfs in den Bump-Bereich kopieren.
-  // rax = Quelladresse, danach rax = Zieladresse. Die Quelle wandert durch den
-  // Stapel, weil der Bump-Pfad rsi/rdi/rdx ueberschreiben kann.
-  fn cg_emitWurfKopie(bytes: int64) {
+  // #3282: Nutzlast eines Struct-Wurfs in einen FESTEN Puffer im Datenbereich
+  // kopieren (je Wurfstelle einer, Groesse = Struct). rax = Quelladresse, danach
+  // rax = Adresse des Puffers. Bis 1.3.5G kam die Kopie aus dem Bump-Bereich
+  // (cg_emitBumpAllocRsi), der nie freigegeben wird: ein Leck je Wurf. Der Fang
+  // uebernimmt den Inhalt sofort in den eigenen Rahmen (cg_catchBindUndRumpf),
+  // der Puffer ist danach wieder frei. Grenze: zwischen Wurf und Fang laufende
+  // defer/finally-Rumpfe, die dieselbe Wurfstelle erneut durchlaufen, ueber-
+  // schreiben die Nutzlast des unterwegs befindlichen Wurfs.
+  fn cg_emitWurfKopieFest(bytes: int64) {
     var worte: int64 := (bytes + 7) / 8;
-    self.cg_pushRax();                              // Quelle sichern
-    self.cg_movRaxImm(bytes);
-    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC6);   // mov rsi, rax
-    self.cg_emitBumpAllocRsi();                     // rax = Ziel
-    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC2);   // mov rdx, rax (Ziel merken)
-    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC7);   // mov rdi, rax
-    self.cg_e8(0x5E);                               // pop rsi (Quelle)
+    while ((self.dataLen & 7) != 0) { self.cg_edata(0); }
+    var off: int64 := self.cg_reserveData(worte * 8);
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC6);   // mov rsi, rax (Quelle)
+    self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x3D);   // lea rdi, [rip+puffer]
+    var p1: int64 := self.codeLen; self.cg_e32(0);
+    self.cg_addPatch(p1, off, 0, CG_PATCH_STR);
     self.cg_movRaxImm(worte);
     self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC1);   // mov rcx, rax
     self.cg_e8(0xF3); self.cg_e8(0x48); self.cg_e8(0xA5);   // rep movsq
-    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xD0);   // mov rax, rdx
+    self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x05);   // lea rax, [rip+puffer]
+    var p2: int64 := self.codeLen; self.cg_e32(0);
+    self.cg_addPatch(p2, off, 0, CG_PATCH_STR);
   }
 
   // #2835: mehrere catch-Klauseln oder eine typisierte Klausel. Die Kennung des
@@ -27545,12 +27558,12 @@ pub type Codegen = class {
     } else if (k == CGN_THROW) {
       // WP-12: throw expr — store exception value, longjmp or exit(1)
       self.cg_genExpr(self.cg_nc0(ni));               // rax = exception value
-      // #2835 Stufe B: ein Struct-Wurf kopiert die Nutzlast in den Bump-Bereich
-      // (rax = Quelle, Ergebnis rax = Kopie). Der Fang bindet den Zeiger; der
-      // Bereich wird nie freigegeben, also bleibt er bis zum Fang gueltig.
+      // #2835 Stufe B: ein Struct-Wurf kopiert die Nutzlast (rax = Quelle,
+      // Ergebnis rax = Kopie); seit #3282 in einen festen Puffer, den der Fang
+      // in seinen Rahmen uebernimmt (kein Leck je Wurf).
       var thrTn: int64 := self.cg_nc1(ni);
       if (exn_typisiert != 0 && thrTn >= 0 && self.cg_typeIstWertStruct(thrTn) != 0) {
-        self.cg_emitWurfKopie(self.cg_inlineStructBytes(thrTn));
+        self.cg_emitWurfKopieFest(self.cg_inlineStructBytes(thrTn));   // #3282
       }
       // #1118: Der try-Block wird hier verlassen — seine defers laufen zuerst,
       // wie bei break/continue in einer Schleife (#1006). Der Wert steht schon
