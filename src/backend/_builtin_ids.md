@@ -651,6 +651,7 @@ arbeiten auf 16-Byte-Bloecken im Speicher, weil Lyx keinen 128-Bit-Werttyp hat.
 | 841 | Zknh `SHA512SIG1` | `sha512_sig1(x)` | wie 840 | #2886 (c) |
 | 842 | Zknh `SHA512SUM0` (grosses Sigma 0) | `sha512_sum0(x)` | wie 840 | #2886 (c) |
 | 843 | Zknh `SHA512SUM1` | `sha512_sum1(x)` | wie 840 | #2886 (c) |
+| 844 | arm64 `SHA512H`/`H2`/`SU0`/`SU1` (ganze SHA-512-Kompression, FEAT_SHA512) | `sha512_compress(state, data, blocks)` | #2886 (c); NUR arm64-Familie (Gate `+sha512`, Weiche `TARGET_HAS_SHA512` + `CpuArmHasSHA512`); ohne Zusage lauter Abbruch rc 1; jedes andere Ziel lauter IRO_PANIC. Zustand 8 x uint64 in ABCDEFGH-Reihenfolge, Daten 128 Byte je Block (big-endian) | #2886 (c) |
 | 604 | Zbkx `XPERM8`: je Byte von idx ein Nachschlag in den acht Bytes von tab (Index >= 8 gibt 0) | `xperm8(tab, idx)` | NUR riscv (ein Befehl mit Zusage +zbkx, ohne Zusage lauter Abbruch beim Lauf); jedes andere Ziel lauter IRO_PANIC | #2886; Baustein des tabellenfreien S-Box-Nachschlags (`std/crypto/aes_xperm8.lyx`) |
 | 787 | CRC-32C ueber einen Speicherbereich (Castagnoli, 0x1EDC6F41); `CRC32` je Byte mit sse4, sonst ausgerechnete Bitschleife | `crc32c(adr, len)` | x86-64 Linux und Windows (codegen_x86 direkt, mit Rueckfall); arm64/riscv/arm-cm/xtensa/lyxos ohne Emitter-Zweig, dort laut abbrechend (lyxos-Emitter, ID liegt im Block 600..786 nicht; siehe #2866) | #2866 |
 | 788 | MXCSR lesen (Rundungsmodus, FTZ/DAZ, Sticky-Flags) | `mxcsr_get()` | x86-64 (codegen_x86 direkt, `stmxcsr` ueber den Stack); arm64/riscv/arm-cm/xtensa/lyxos laut abbrechend | #2867 |
