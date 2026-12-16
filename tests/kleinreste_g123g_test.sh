@@ -260,6 +260,57 @@ fi
 uebers ovf_an wasm32
 if grep -q "nicht umgesetzt" "$TMP/ovf_an.log"; then ok "#3359 wasm32 warnt weiter, dass nicht geprueft wird"; else bad "#3359 wasm32: Warnung fehlt"; fi
 
+# --- #3360 --------------------------------------------------------------------
+# Inspect(struct/klasse): Feldinhalt statt <Adresse N>. Die Adresse eines
+# verschachtelten Aggregats ist zur Laufzeit verschieden -- gemessen wird ihre FORM.
+quelle insp_st <<'E'
+type P = struct { a: int64; b: int64; };
+type Q = struct { ok: bool; x: f64; s: pchar; p: P; };
+type B = class { v: int64; };
+type D = class extends B { w: int64; flag: bool; };
+fn main(): int64 {
+  var p: P;
+  p.a := 1;
+  Inspect(p);
+  var q: Q;
+  q.ok := true; q.x := 0.5; q.s := "hi";
+  Inspect(q);
+  var d: D := new D();
+  d.v := 7; d.w := 8; d.flag := true;
+  Inspect(d);
+  var arr: [2]int64;
+  Inspect(arr);
+  return 0;
+}
+E
+insp_st_pruefen() {
+  local was="$1" got erw
+  got=$(echo "$2" | sed -E 's/<Adresse [0-9]+>/<Adresse N>/g')
+  erw=$'[Inspect:p] {a=1, b=0}\n[Inspect:q] {ok=true, x=0.500000, s=hi, p=<Adresse N>}\n[Inspect:d] {v=7, w=8, flag=true}\n[Inspect:arr] <Adresse N>'
+  if [ "$got" = "$erw" ]; then ok "$was"; else bad "$was -- bekommen: $(echo "$got" | tr '\n' '|' | cut -c1-260)"; fi
+}
+uebers insp_st linux
+if [ "$RC" = "0" ]; then insp_st_pruefen "#3360 x86-64: Inspect(struct/klasse) druckt {feld=wert}, Array bleibt Adresse" "$( ( ulimit -v 2000000; "$TMP/insp_st.bin" ) 2>&1 )"
+else bad "#3360 x86-64 uebersetzt nicht: $(grep -m1 -iE 'error|lyxc:' "$TMP/insp_st.log" | cut -c1-100)"; fi
+for t in arm64 riscv; do
+  case "$t" in arm64) q="$QEMU_ARM64";; riscv) q="$QEMU_RISCV64";; esac
+  [ -n "$q" ] || { bad "#3360 qemu fuer $t fehlt -- NICHT gemessen"; continue; }
+  uebers insp_st "$t"
+  if [ "$RC" = "0" ]; then insp_st_pruefen "#3360 $t (qemu): dieselbe Ausgabe wie x86-64" "$( ( ulimit -v 2000000; "$q" "$TMP/insp_st.bin" ) 2>&1 )"
+  else bad "#3360 $t uebersetzt nicht: $(grep -m1 -iE 'error|lyxc:' "$TMP/insp_st.log" | cut -c1-100)"; fi
+done
+# CGN_INSPECT: tote Konstante, nirgends gelesen
+if grep -q "CGN_INSPECT" "$ROOT/src/codegen_x86.lyx"; then bad "#3360 CGN_INSPECT steht noch in codegen_x86.lyx"; else ok "#3360 tote Konstante CGN_INSPECT ist entfernt"; fi
+# f64 auf wasm32/esp32: Backend-Luecke, bleibt LAUT (keine falsche Ausgabe)
+quelle insp_f <<'E'
+fn main(): int64 { var h: f64 := 0.5; Inspect(h); return 0; }
+E
+for t in wasm32 esp32; do
+  uebers insp_f "$t"
+  if [ "$RC" != "0" ] && grep -qE "Builtin 403|passt nicht in 32 Bit" "$TMP/insp_f.log"; then ok "#3360 $t: Inspect(f64) scheitert weiter laut (Backend-Luecke, kein stiller Wert)"
+  else bad "#3360 $t: Inspect(f64) rc=$RC -- Luecke geschlossen? Test und Issue nachziehen"; fi
+done
+
 echo
 echo "$PASS PASS, $FAIL FAIL"
 [ "$FAIL" = "0" ]

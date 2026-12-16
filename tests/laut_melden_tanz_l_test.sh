@@ -13,7 +13,7 @@
 #   #3170  einfangendes Lambda in Zuweisung     -> codegen error statt rc 139, x86 UND arm64/riscv
 #   #3175  StrFormat Format/Argumente           -> sema error statt rc 139 / stiller Text
 #   #3180  fn f<T: I> Einschraenkung            -> sema error statt stilles Verwerfen
-#   #3127  Inspect typgerecht                   -> 0.5 / true / Hello, Adresse markiert
+#   #3127  Inspect typgerecht                   -> 0.5 / true / Hello, Array als Adresse, Struct als {a=.., b=..} (#3360)
 #   #3128  Inspect auf riscv64                  -> uebersetzt und gibt dasselbe aus
 #   #3158  Builtin-Meldung nennt die Namen      -> "IntToStr, StrFromInt, EPrintInt"
 
@@ -275,7 +275,7 @@ E
 insp_pruefen() {
   local was="$1" got="$2"
   local erw
-  erw=$'[Inspect:count] 42\n[Inspect:neg] -7\n[Inspect:isActive] true\n[Inspect:isOff] false\n[Inspect:message] Hello, Debug!\n[Inspect:einhalb] 0.500000\n[Inspect:d] 20261215\n[Inspect:fest] <Adresse N>\n[Inspect:p] <Adresse N>\n[Inspect:?] 30'
+  erw=$'[Inspect:count] 42\n[Inspect:neg] -7\n[Inspect:isActive] true\n[Inspect:isOff] false\n[Inspect:message] Hello, Debug!\n[Inspect:einhalb] 0.500000\n[Inspect:d] 20261215\n[Inspect:fest] <Adresse N>\n[Inspect:p] {a=0, b=0}\n[Inspect:?] 30'
   got=$(echo "$got" | sed -E 's/<Adresse [0-9]+>/<Adresse N>/')
   if [ "$got" = "$erw" ]; then ok "$was"; else bad "$was -- bekommen: $(echo "$got" | tr '\n' '|' | cut -c1-260)"; fi
 }

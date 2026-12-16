@@ -184,7 +184,6 @@ con CGN_IN_EXPR:         int64 := 81; // WP-BC-06: x in collection
 con CGN_MAP_ENTRY:       int64 := 82; // WP-BC-06: key:val pair
 con CGN_POOL:            int64 := 83; // WP-BC-09: pool { stmt* }
 con CGN_PANIC:           int64 := 84; // WP-BC-10: panic(msg)
-con CGN_INSPECT:         int64 := 95; // WP-BC-39: Inspect(expr)
 con CGN_TYPE_TUPLE:      int64 := 109; // WP-04: [T, T] tuple return type node
 
 // Token kinds for binary operators (mirror TK_xxx from bootstrap.lexer)
@@ -19414,6 +19413,91 @@ pub type Codegen = class {
     return 0;
   }
 
+  // #3360: Klassenindex, wenn `ni` ein Local ist, das ein Struct oder eine
+  // Klasse haelt (kein Array, keine Map), sonst -1. Dieselbe Frage beantwortet
+  // _inspStruktur im IR-Weg -- die beiden muessen uebereinstimmen.
+  fn cg_inspStrukturIdx(ni: int64): int64 {
+    if (self.cg_nkind(ni) != CGN_IDENT) { return 0 - 1; }
+    if (self.cg_identIsArray(ni) != 0 || self.cg_localIsMap(ni) != 0) { return 0 - 1; }
+    var idx: int64 := self.cg_findLocalIdx(self.cg_nsval(ni), self.cg_nslen(ni));
+    if (idx < 0) { return 0 - 1; }
+    var tb: int64 := self.localTypes + idx * CG_LOCTYPE_SZ;
+    var tp: pchar := peek64(tb) as pchar;
+    var tl: int64 := peek64(tb + CG_LOCTYPE_OFF_LEN);
+    if (tp == 0 as pchar || tl <= 0) { return 0 - 1; }
+    var ci: int64 := self.cg_findClass(tp, tl);
+    if (ci < 0) { return 0 - 1; }
+    if (peek64(self.classLayouts + ci * CG_CLASS_SZ + CG_CLASS_OFF_FIELDCNT) <= 0) { return 0 - 1; }
+    return ci;
+  }
+
+  // #3360: `{a=1, b=0}` -- je Feld `name=wert`, die Feldliste aus dem Layout.
+  // Der Wert geht ueber einen einge-schobenen CGN_FIELD-Knoten durch dieselbe
+  // Typbestimmung wie `Print(p.a)` (bool, f64, pchar, ...). Ein Feld, das selbst
+  // ein Aggregat ist (Klasse, Struct, Array), wird als `<Adresse N>` gekennzeichnet.
+  // Eine Klasse, die noch nicht belegt ist (Zeiger 0), druckt `<Adresse 0>`.
+  fn cg_inspFelder(argNode: int64, ci: int64) {
+    var isStruct: int64 := peek64(self.classLayouts + ci * CG_CLASS_SZ + CG_CLASS_OFF_ISSTRUCT);
+    var posNull: int64 := 0 - 1;
+    var posEnde: int64 := 0 - 1;
+    if (isStruct == 0) {
+      self.cg_genExpr(argNode);
+      self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);        // test rax, rax
+      self.cg_e8(0x0F); self.cg_e8(0x85);                          // jnz .obj
+      posNull := self.codeLen;
+      self.cg_e32(0);
+      self.cg_inspText("<Adresse 0>\n"c, 12);
+      self.cg_e8(0xE9);                                            // jmp .ende
+      posEnde := self.codeLen;
+      self.cg_e32(0);
+      self.cg_patchRel32Hier(posNull);
+    }
+    self.cg_inspText("{"c, 1);
+    var flds: int64 := peek64(self.classLayouts + ci * CG_CLASS_SZ + CG_CLASS_OFF_FIELDSPTR);
+    var cnt:  int64 := peek64(self.classLayouts + ci * CG_CLASS_SZ + CG_CLASS_OFF_FIELDCNT);
+    var i: int64 := 0;
+    while (i < cnt) {
+      var fb: int64 := flds + i * CG_CFIELD_SZ;
+      var fnp: pchar := peek64(fb) as pchar;
+      var fnl: int64 := peek64(fb + CG_CFIELD_OFF_FIELDLEN);
+      if (i > 0) { self.cg_inspText(", "c, 2); }
+      self.cg_inspText(fnp, fnl);
+      self.cg_inspText("="c, 1);
+      var fk: int64 := self.cg_neuerKnoten();
+      var koff: int64 := self.cg_noff(fk);
+      poke64(koff + CG_OFF_KIND,   CGN_FIELD);
+      poke64(koff + CG_OFF_C0,     argNode);
+      poke64(koff + CG_OFF_C1,     0 - 1);
+      poke64(koff + CG_OFF_C2,     0 - 1);
+      poke64(koff + CG_OFF_C3,     0 - 1);
+      poke64(koff + CG_OFF_NEXT,   0 - 1);
+      poke64(koff + CG_OFF_TOKIDX, 0);
+      poke64(koff + CG_OFF_IVAL,   0);
+      poke64(koff + CG_OFF_SVAL,   (fnp as int64) - (self.pSrc as int64));
+      poke64(koff + CG_OFF_SLEN,   fnl);
+      poke64(koff + CG_OFF_ISPUB,  0);
+      var ftp: pchar := peek64(fb + CG_CFIELD_OFF_TYPENAMEPTR) as pchar;
+      var ftl: int64 := peek64(fb + CG_CFIELD_OFF_TYPENAMELEN);
+      var agg: int64 := 0;
+      if (ftl <= 0 || peek64(fb + CG_CFIELD_OFF_ELEMTYPELEN) > 0) { agg := 1; }
+      else if (self.cg_findClass(ftp, ftl) >= 0) { agg := 1; }
+      if (agg != 0) {
+        self.cg_inspText("<Adresse "c, 9);
+        self.cg_genExpr(fk);
+        self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC7);   // mov rdi, rax
+        var ppF: int64 := self.cg_emitCall();
+        self.cg_helferRel32(ppF, CG_H_EPRINTINT);
+        self.cg_inspText(">"c, 1);
+      } else {
+        self.cg_genPrintMulti(fk, 0, 1);
+      }
+      i += 1;
+    }
+    self.cg_inspText("}\n"c, 2);
+    if (posEnde >= 0) { self.cg_patchRel32Hier(posEnde); }
+    self.cg_zeroRax();
+  }
+
   // #3127: Inspect(x) -> stderr: `[Inspect:name] wert`. Bis 1.3.4D wurde der
   // Wert IMMER als vorzeichenbehaftete Dezimalzahl ausgegeben: pchar als
   // Adresse, f64 als Bitmuster, bool als 1, ein Array als Kopfadresse. Die
@@ -19429,6 +19513,12 @@ pub type Codegen = class {
       self.cg_inspText("?"c, 1);
     }
     self.cg_inspText("] "c, 2);
+    // #3360: Struct oder Klasse -- Feldinhalt statt Adresse.
+    var inCi: int64 := self.cg_inspStrukturIdx(argNode);
+    if (inCi >= 0) {
+      self.cg_inspFelder(argNode, inCi);
+      return;
+    }
     if (self.cg_inspAggregat(argNode) != 0) {
       self.cg_inspText("<Adresse "c, 9);
       self.cg_genExpr(argNode);

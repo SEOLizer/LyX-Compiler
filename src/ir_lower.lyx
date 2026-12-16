@@ -2463,6 +2463,131 @@ pub type IRLower = class {
     self._rufArg(223, self._konst(2), s, n);
   }
 
+  // #3127/#3360: den Wert eines Ausdrucks nach seiner Art (_printArt) ausgeben:
+  // 1 pchar, 2 f64, 3 bool, sonst Ganzzahl.
+  fn _inspWert(nd: int64, art: int64) {
+    if (art == 1) {
+      self._inspZeiger(self.lowerExpr(nd));
+    } else if (art == 2) {
+      var inFv: int64 := self.lowerExpr(nd);
+      self.irAddInstrDirect(IRO_STORE_LOCAL, 0, inFv, -1, 0);
+      var inFs: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_CALL_BUILTIN, inFs, -1, -1, 403);
+      self._inspZeiger(inFs);
+    } else if (art == 3) {
+      var inBw: int64 := self.lowerExpr(nd);
+      var inBf: int64 := self.genLabel();
+      var inBe: int64 := self.genLabel();
+      self.irEmitBrFalse(inBw, inBf);
+      self._inspText("true"c, 4);
+      self.irEmitJmp(inBe);
+      self.irEmitLabel(inBf);
+      self._inspText("false"c, 5);
+      self.irEmitLabel(inBe);
+    } else {
+      self._inspZahl(self.lowerExpr(nd));
+    }
+  }
+
+  // #3360: Deklaration (NK_STRUCT_DECL / NK_TYPE_DECL), wenn `tn` ein Struct oder
+  // eine Klasse benennt, deren Feldkette (samt Basisklassen) in DIESER Unit
+  // vollstaendig steht; sonst -1 (dann bleibt es bei `<Adresse N>`). Dieselbe
+  // Frage beantwortet cg_inspStrukturIdx auf x86 -- die beiden muessen uebereinstimmen.
+  fn _inspStruktur(tn: int64): int64 {
+    if (tn < 0 || self.nodeKind(tn) != NK_TYPE_NAME || self.nodeC1(tn) >= 0) { return 0 - 1; }
+    var d: int64 := self._findTypeDecl(self.nodeSVal(tn), self.nodeSLen(tn));
+    if (d < 0) { return 0 - 1; }
+    var k: int64 := self.nodeKind(d);
+    if (k != NK_STRUCT_DECL && k != NK_TYPE_DECL) { return 0 - 1; }
+    var c0: int64 := self.nodeC0(d);
+    if (c0 >= 0 && self.nodeKind(c0) == NK_TYPE_NAME) { return 0 - 1; }   // Alias
+    var cur: int64 := d;
+    var tiefe: int64 := 0;
+    var felder: int64 := 0;
+    while (cur >= 0 && tiefe < 16) {
+      if (self.nodeC0(cur) >= 0) { felder := 1; }
+      var pn: int64 := self.nodeC2(cur);
+      if (pn < 0) { cur := 0 - 1; }
+      else {
+        cur := self._findTypeDecl(self.nodeSVal(pn), self.nodeSLen(pn));
+        if (cur < 0) { return 0 - 1; }   // Basis in anderer Unit: Feldliste unvollstaendig
+      }
+      tiefe += 1;
+    }
+    if (felder == 0) { return 0 - 1; }
+    return d;
+  }
+
+  // #3360: die Felder einer Deklaration, Basisklassen zuerst (wie das Layout).
+  // `first` zaehlt, ob schon ein Feld ausgegeben wurde (Trennzeichen).
+  fn _inspFeldListe(d: int64, arg0: int64, synBuf: int64, first: int64): int64 {
+    var pn: int64 := self.nodeC2(d);
+    if (pn >= 0) {
+      var b: int64 := self._findTypeDecl(self.nodeSVal(pn), self.nodeSLen(pn));
+      if (b >= 0) { first := self._inspFeldListe(b, arg0, synBuf, first); }
+    }
+    var fd: int64 := self.nodeC0(d);
+    while (fd >= 0) {
+      if (first != 0) { self._inspText(", "c, 2); }
+      first := 1;
+      self._inspText(self.nodeSVal(fd), self.nodeSLen(fd));
+      self._inspText("="c, 1);
+      // Ein eingeschobener NK_FIELD-Knoten (arg0.feld) geht durch dieselbe
+      // Typbestimmung und denselben Feldzugriff wie `Print(p.feld)`.
+      poke64(synBuf, NK_FIELD);
+      poke64(synBuf + NODE_OFF_C0, arg0);
+      poke64(synBuf + NODE_OFF_C1, 0 - 1);
+      poke64(synBuf + NODE_OFF_C2, 0 - 1);
+      poke64(synBuf + NODE_OFF_C3, 0 - 1);
+      poke64(synBuf + NODE_OFF_NEXT, 0 - 1);
+      poke64(synBuf + NODE_OFF_IVAL, 0);
+      poke64(synBuf + NODE_OFF_SVAL, (self.nodeSVal(fd) as int64) - (self.src as int64));
+      poke64(synBuf + NODE_OFF_SLEN, self.nodeSLen(fd));
+      poke64(synBuf + NODE_OFF_ISPUB, 0);
+      var fk: int64 := GEN_SYN_BASIS;
+      if (self._inspAggregat(self.nodeC0(fd)) != 0) {
+        self._inspText("<Adresse "c, 9);
+        self._inspZahl(self.lowerExpr(fk));
+        self._inspText(">"c, 1);
+      } else {
+        var art: int64 := self._printArt(fk);
+        if (art < 0) {
+          Print("lyxc: --target="c);
+          Print(self._targetName());
+          PrintLn(": Inspect kann den Typ des Feldes nicht bestimmen (#3360)."c);
+          exit(1);
+        }
+        self._inspWert(fk, art);
+      }
+      fd := self.nodeNext(fd);
+    }
+    return first;
+  }
+
+  fn _inspFelder(arg0: int64, d: int64) {
+    var svB: int64 := self.genSynBuf;
+    var svN: int64 := self.genSynN;
+    self.genSynBuf := alloc(88);
+    self.genSynN := 0;
+    var lEnde: int64 := self.genLabel();
+    if (self.nodeKind(d) == NK_TYPE_DECL) {
+      // Klasse: noch nicht belegt (Zeiger 0) -> `<Adresse 0>`
+      var lObj: int64 := self.genLabel();
+      var z: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_CMP_EQ, z, self.lowerExpr(arg0), self._konst(0), 0);
+      self.irEmitBrFalse(z, lObj);
+      self._inspText("<Adresse 0>"c, 11);
+      self.irEmitJmp(lEnde);
+      self.irEmitLabel(lObj);
+    }
+    self._inspText("{"c, 1);
+    self._inspFeldListe(d, arg0, self.genSynBuf, 0);
+    self._inspText("}"c, 1);
+    self.irEmitLabel(lEnde);
+    self.genSynBuf := svB;
+    self.genSynN := svN;
+  }
+
   // #3127: Ist der Typknoten ein Aggregat -- Array, parallel Array, RingBuffer,
   // generischer Typ (Map<K,V>), Struct oder Klasse? Dann steht im Wert die
   // ADRESSE des Kopfes. Ein Alias auf einen Grundtyp (`type date = int64`)
@@ -5347,30 +5472,16 @@ pub type IRLower = class {
         poke8(inBuf + 9 + inNl, 93);
         poke8(inBuf + 10 + inNl, 32);
         self._inspText(inBuf as pchar, inNl + 11);
-        if (inAgg != 0) {
+        var inDecl: int64 := 0 - 1;
+        if (inAgg != 0) { inDecl := self._inspStruktur(self._localTypeNode(inNm, inNl)); }
+        if (inDecl >= 0) {
+          self._inspFelder(arg0, inDecl);   // #3360
+        } else if (inAgg != 0) {
           self._inspText("<Adresse "c, 9);
           self._inspZahl(self.lowerExpr(arg0));
           self._inspText(">"c, 1);
-        } else if (inArt == 1) {
-          self._inspZeiger(self.lowerExpr(arg0));
-        } else if (inArt == 2) {
-          var inFv: int64 := self.lowerExpr(arg0);
-          self.irAddInstrDirect(IRO_STORE_LOCAL, 0, inFv, -1, 0);
-          var inFs: int64 := self.allocTemp();
-          self.irAddInstrDirect(IRO_CALL_BUILTIN, inFs, -1, -1, 403);
-          self._inspZeiger(inFs);
-        } else if (inArt == 3) {
-          var inBw: int64 := self.lowerExpr(arg0);
-          var inBf: int64 := self.genLabel();
-          var inBe: int64 := self.genLabel();
-          self.irEmitBrFalse(inBw, inBf);
-          self._inspText("true"c, 4);
-          self.irEmitJmp(inBe);
-          self.irEmitLabel(inBf);
-          self._inspText("false"c, 5);
-          self.irEmitLabel(inBe);
         } else {
-          self._inspZahl(self.lowerExpr(arg0));
+          self._inspWert(arg0, inArt);
         }
         var inNlT: int64 := self.allocTemp();
         self.irAddInstrDirect(IRO_CALL_BUILTIN, inNlT, -1, -1, 14);   // Zeilenende
