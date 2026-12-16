@@ -6,7 +6,9 @@
 #   REGISTER ohne Authorization  -> 401 mit WWW-Authenticate (RFC 2617)
 #   REGISTER mit Authorization   -> 200, wenn die Antwort stimmt, sonst 403
 #   MESSAGE                      -> 200, Absender wird protokolliert
-# Aufruf: sip_digest_server_3348.py PORTDATEI LOGDATEI
+# Varianten (4. Argument), jeweils nur eine Anfrage: sha256 (algorithm=SHA-256),
+# authint (qop="auth-int"). Der Client muss beide laut abweisen (-5, -6).
+# Aufruf: sip_digest_server_3348.py PORTDATEI LOGDATEI [md5|sha256|authint]
 # Die Datei PORTDATEI erhaelt den gebundenen Port. Das Passwort ist fest
 # "Circle Of Life" (RFC 2617 §3.5, Benutzer Mufasa).
 
@@ -49,13 +51,15 @@ def antwort(status, anfrage, zusatz=""):
 
 def main():
     portdatei, logdatei = sys.argv[1], sys.argv[2]
+    variante = sys.argv[3] if len(sys.argv) > 3 else "md5"
+    anfragen = ANFRAGEN if variante == "md5" else 1
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.bind(("127.0.0.1", 0))
     s.settimeout(20)
     with open(portdatei, "w") as f:
         f.write(str(s.getsockname()[1]))
     log = open(logdatei, "w")
-    for _ in range(ANFRAGEN):
+    for _ in range(anfragen):
         try:
             daten, addr = s.recvfrom(8192)
         except socket.timeout:
@@ -66,8 +70,10 @@ def main():
         if methode == "REGISTER":
             auth = kopf(text, "Authorization")
             if auth is None:
+                alg = "SHA-256" if variante == "sha256" else "MD5"
+                qop = "auth-int" if variante == "authint" else "auth"
                 zus = (f'WWW-Authenticate: Digest realm="{REALM}", nonce="{NONCE}", '
-                       f'opaque="{OPAQUE}", qop="auth", algorithm=MD5')
+                       f'opaque="{OPAQUE}", qop="{qop}", algorithm={alg}')
                 s.sendto(antwort("401 Unauthorized", text, zus), addr)
                 log.write("REG-challenge\n")
             else:
