@@ -54,7 +54,7 @@ done < "$AUSNAHMEN"
 # des Audits beim Namen und machte sie damit zu ihrer eigenen Testreferenz --
 # der Waechter meldete zwei der elf als geprueft, weil er sich selbst las.
 referenziert() {  # $1 Unit -> 0 wenn in tests/ erwaehnt
-  grep -rqE --exclude="$(basename "$0")" "std\.$1([^A-Za-z0-9_]|\$)" tests/ 2>/dev/null
+  grep -rqE --exclude="$(basename "$0")" --exclude=std_kollisionen_bekannt.txt "std\.$1([^A-Za-z0-9_]|\$)" tests/ 2>/dev/null
 }
 ist_ausnahme() {  # $1 Unit
   case " $AUS_UNITS " in *" $1 "*) return 0 ;; esac
