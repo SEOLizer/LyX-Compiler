@@ -2,7 +2,7 @@
 
 > A self-hosting systems programming language focused on native code generation, predictable performance, minimal runtime dependencies, and built-in capability-based security.
 
-![Version](https://img.shields.io/badge/version-v1.3.5H-blue)
+![Version](https://img.shields.io/badge/version-v1.3.6A-blue)
 ![Status](https://img.shields.io/badge/status-self--hosting-success)
 ![Platform](https://img.shields.io/badge/linux-x86__64-success)
 ![Platform](https://img.shields.io/badge/linux-arm64-success)
@@ -480,6 +480,8 @@ Source (.lyx / .lyu)
 +-------------------+
 |    IR Optimizer   |  ← Constant Folding, DCE, CSE,
 +-------------------+     Copy Propagation, Strength Reduction
+                            (nur IR-Ziele: arm64/riscv64/lyxos/...;
+                             x86-64 geht direkt aus dem AST, #3144)
         │
         ▼
 +-------------------------------+
@@ -648,14 +650,14 @@ the compiler accepts but does not prove says so (#2936):
   It does **not** extend to the math library, whose two families differ in accuracy and
   carry no documented ULP bounds (#2899, #2900).
 - Hardware register mapping via `packed struct` — field layout is exact (no padding,
-  `at(N)` is a byte offset). Mind the address: for a struct-typed local, `@r` is the
-  address of the **slot**, and the slot holds a **pointer**. The block itself starts at
-  `peek64(@r)` (#2939):
+  `at(N)` is a byte offset). For a struct-typed local, parameter or module variable, `@r`
+  is the address of the **block** itself, on every target (#3358, formerly the address of
+  the pointer slot, #2939):
 
   ```lyx
   var mmio: Reg;
-  var basis: int64 := peek64(@mmio);   // base address of the register block
-  poke32(basis + 4, wert);             // `@mmio` here would hit the pointer, not the register
+  var basis: int64 := @mmio;           // base address of the register block
+  poke32(basis + 4, wert);
   ```
 
 - Code integrity scrubbing — `@integrity(mode: scrubbed)` installs a periodic CRC32 sweep

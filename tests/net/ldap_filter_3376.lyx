@@ -1,0 +1,102 @@
+// tests/net/ldap_filter_3376.lyx -- Gegenprobe zu #3376 (LDAP: Filter als BER,
+// Freigabe der Antwort, TLS-Lesetimeout). Von tests/ldap_filter_3376_test.sh
+// uebersetzt und gelaufen. Umgebung: LDAP_MODE = filter | tls,
+// LDAP_PORT, bei tls LDAP_CA_DER.
+import std.net.ldap;
+import std.os;
+import std.fs;
+import std.io;
+
+fn portAus(name: pchar): int64 {
+  var s: pchar := env_get(name);
+  if (s == 0 as pchar) { return 0; }
+  var n: int64 := 0; var i: int64 := 0;
+  while (peek8((s as int64) + i) >= 48 && peek8((s as int64) + i) <= 57) { n := n * 10 + (peek8((s as int64) + i) - 48); i += 1; }
+  return n;
+}
+
+// Erste Zahl aus /proc/self/statm: Groesse des Adressraums in Seiten.
+fn vmSeiten(): int64 {
+  var b: int64 := mmap(0, 4096, PROT_RW, MAP_ANON, FD_NONE, 0);
+  var n: int64 := ReadFile("/proc/self/statm" as pchar, b as pchar, 4000);
+  var v: int64 := 0; var i: int64 := 0;
+  while (i < n && peek8(b + i) >= 48 && peek8(b + i) <= 57) { v := v * 10 + (peek8(b + i) - 48); i += 1; }
+  munmap(b, 4096);
+  return v;
+}
+
+fn suche(c: LDAPConn, f: pchar): void {
+  var r: int64 := LDAPSearch(c, "dc=example,dc=com" as int64, f as int64, LDAP_SCOPE_SUBTREE);
+  PrintStr("search="); PrintStr(f); PrintStr(" -> "); PrintInt(r != 0); PrintStrLn(""c);
+  LDAPFreeResponse(r);
+}
+
+fn neg(f: pchar): void {
+  PrintStr("neg="); PrintStr(f); PrintStr(" -> ");
+  PrintInt(LDAPBuildFilter(f) != 0); PrintStr(" ");
+  PrintInt(LDAPBuildSearchRequest("dc=x" as pchar, f, LDAP_SCOPE_BASE) != 0); PrintStrLn(""c);
+}
+
+fn main(): int64 {
+  var modus: pchar := env_get("LDAP_MODE");
+  var c: LDAPConn := LDAPConnect("127.0.0.1" as int64, portAus("LDAP_PORT"));
+  if (StrLen(modus) == 3) {                       // "tls"
+    var caBuf: int64 := mmap(0, 8192, PROT_RW, MAP_ANON, FD_NONE, 0);
+    var caLen: int64 := ReadFile(env_get("LDAP_CA_DER"), caBuf as pchar, 8192);
+    var trust: int64 := mmap(0, 16, PROT_RW, MAP_ANON, FD_NONE, 0);
+    poke64(trust, caBuf); poke64(trust + 8, caLen);
+    PrintStr("tls="); PrintInt(LDAPSetTLSMitStore(c, trust, 1, "localhost" as pchar)); PrintStrLn(""c);
+    LDAPSetRecvTimeout(c, 1);
+    PrintStr("bind="); PrintInt(LDAPBind(c, "cn=a" as pchar, "pw" as pchar)); PrintStrLn(""c);
+    return 0;
+  }
+  PrintStr("bind="); PrintInt(LDAPBind(c, "cn=a" as pchar, "pw" as pchar)); PrintStrLn(""c);
+  // Einzelbausteine: present ist [7] mit dem Namen selbst (7 Byte: 87 0b + 11), equality [3] { 04, 04 }.
+  var pf: int64 := LDAPBuildFilterPresent("objectClass" as pchar);
+  PrintStr("present="); PrintInt(peek8(pf)); PrintStr(","); PrintInt(peek8(pf + 1)); PrintStr(","); PrintInt(peek8(pf + 2)); PrintStr(","); PrintInt(LDAPFilterLen(pf)); PrintStrLn(""c);
+  var ef: int64 := LDAPBuildFilterEqual("cn" as pchar, "bob" as pchar);
+  PrintStr("equal="); PrintInt(peek8(ef)); PrintStr(","); PrintInt(peek8(ef + 1)); PrintStr(","); PrintInt(peek8(ef + 2)); PrintStr(","); PrintInt(peek8(ef + 8)); PrintStr(","); PrintInt(LDAPFilterLen(ef)); PrintStrLn(""c);
+  suche(c, "(objectClass=*)"c);
+  suche(c, "(cn=admin)"c);
+  suche(c, "(&(objectClass=person)(|(cn=a*)(sn=*son))(!(uid=x)))"c);
+  suche(c, "(cn=a*b*c)"c);
+  suche(c, "(cn=*mid*)"c);
+  suche(c, "(age>=18)"c);
+  suche(c, "(age<=65)"c);
+  suche(c, "(cn~=jon)"c);
+  suche(c, "(cn=a\\2ab)"c);
+  suche(c, "cn=bob"c);
+  suche(c, "(&)"c);
+  neg("(cn=a"c);
+  neg("(&(cn=a)"c);
+  neg("(cn:dn:=x)"c);
+  neg("(cn=a**b)"c);
+  neg("(cn=(x)"c);
+  neg("(cn>=a*)"c);
+  neg("(cn=a\\zz)"c);
+  neg("()"c);
+  neg("(cn=a)x"c);
+
+  // Alt-Format: Filter als Text-OCTET STRING in einer Suche, von Hand gebaut.
+  // Die Gegenstelle muss ihn abweisen (Done mit Ergebnis 2).
+  var alt: pchar := "\x30\x1d\x02\x01\x09\x63\x18\x04\x00\x0a\x01\x00\x0a\x01\x00\x02\x01\x00\x02\x01\x00\x01\x01\x00\x04\x03\x61\x3d\x62\x30\x00"c;
+  sys_write(c.fd, alt as int64, 31);
+  var rr: int64 := LDAPSendRecv(c, "\x30\x00"c as int64, 0);   // nur lesen (0 Byte gesendet)
+  PrintStr("alt_antwort="); PrintInt(rr != 0); PrintStrLn(""c);
+  if (rr != 0) { PrintStr("alt_code="); PrintInt(LDAPParseSearchResultDone(rr, 64)); PrintStrLn(""c); LDAPFreeResponse(rr); }
+
+  // Freigabe: 30 Suchen mit je 40000 Byte Antwort, danach waechst der
+  // Adressraum nicht (vorher blieb jede dieser Antworten bis auf 8192 Byte gemappt).
+  var v0: int64 := vmSeiten();
+  var i: int64 := 0;
+  while (i < 30) {
+    var r: int64 := LDAPSearch(c, "dc=example,dc=com" as int64, "(sn=big)" as int64, LDAP_SCOPE_SUBTREE);
+    if (r == 0) { PrintStrLn("big=0"c); }
+    LDAPFreeResponse(r);
+    i += 1;
+  }
+  var v1: int64 := vmSeiten();
+  PrintStr("vm_wachstum_seiten="); PrintInt(v1 - v0); PrintStrLn(""c);
+  LDAPUnbind(c);
+  return 0;
+}

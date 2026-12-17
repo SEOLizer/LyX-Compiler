@@ -3,7 +3,7 @@
 //
 // Features:
 //   - Simple authentication (Bind)
-//   - Search with filters (equality, present)
+//   - Search with filters (RFC 4515 Text -> BER: =, presence, substrings, >=, <=, ~=, &, |, !)
 //   - TLS support (LDAPS)
 //   - SASL mechanisms (GSSAPI, EXTERNAL)
 //   - Connection status checks
@@ -191,6 +191,26 @@ pub con LDAP_TLS_KEIN_STORE: int64 := -2;    // kein Vertrauensanker geladen
 pub con LDAP_TLS_KEIN_HOST: int64 := -3;     // Hostname fuer die Namenspruefung fehlt
 pub con LDAP_TLS_HANDSHAKE: int64 := -4;     // Handschlag misslungen, Socket geschlossen
 
+pub con LDAP_TLS_TIMEOUT_S: int64 := 10;     // Empfangs-Zeitlimit unter TLS in Sekunden
+
+// SO_RCVTIMEO (timeval: Sekunden, Mikrosekunden); Rueckgabe wie setsockopt.
+fn _ldapRecvTimeout(fd: int64, sek: int64): int64 {
+  var tv: int64 := mmap(0, 16, PROT_RW, MAP_ANON, FD_NONE, 0);
+  if (tv == 0) { return 0 - 12; }
+  poke64(tv, sek);
+  poke64(tv + 8, 0);
+  var rc: int64 := sys_setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, tv, 16);
+  munmap(tv, 16);
+  return rc;
+}
+
+// Zeitlimit fuer das Lesen auf der Verbindung (nur wirksam unter TLS; Klartext
+// wartet in LDAPSendRecv per select 10 s). Rueckgabe 0 bei Erfolg (#3376).
+pub fn LDAPSetRecvTimeout(conn: LDAPConn, sek: int64): int64 {
+  if (conn.connected == 0) { return 0 - 1; }
+  return _ldapRecvTimeout(conn.fd, sek);
+}
+
 // Schliesst den Socket nach einem Fehler: ohne TLS darf der Verkehr nicht weiterlaufen.
 fn _ldapTlsZu(ref conn: LDAPConn): void {
   if (conn.fd >= 0) { sys_close(conn.fd); }
@@ -215,6 +235,9 @@ fn _ldapTlsStart(ref conn: LDAPConn, ctx: TLSContext, hostname: pchar): int64 {
     _ldapTlsZu(conn);
     return fehler;
   }
+  // #3376: ohne Zeitlimit blockierte TLSRead in read() ewig, wenn die Gegenstelle
+  // schwieg (auch im Handschlag). SO_RCVTIMEO: der Lauf wird -1 (EAGAIN).
+  _ldapRecvTimeout(conn.fd, LDAP_TLS_TIMEOUT_S);
   var tc: TLSConn := TLSConnect(ctx, conn.fd, hostname);
   if (tc.connected != 1) {
     TLSFree(ctx);
@@ -444,6 +467,280 @@ pub fn LDAPBuildUnbindRequest(): int64 {
   return msg;
 }
 
+// ── Suchfilter als BER (RFC 4515 Text -> RFC 4511 Filter) (#3376) ──────────
+// Vorher ging der Text "(objectClass=*)" als OCTET STRING in die Suche; ein
+// echter Server (OpenLDAP) weist das ab, weil an der Stelle ein Filter-CHOICE
+// stehen muss. Jetzt wird der Text geparst und als BER erzeugt:
+//   (a=v) [3] equalityMatch   (a=*) [7] present   (a=x*y*z) [4] substrings
+//   (a>=v) [5]  (a<=v) [6]  (a~=v) [8]   (&..) [0]  (|..) [1]  (!f) [2]
+// Escapes \XX (zwei Hexziffern) im Wert werden aufgeloest. Nicht unterstuetzt
+// und LAUT abgewiesen (Rueckgabe 0): erweiterte Treffer (a:rule:=v), ein
+// unmaskiertes '*' ausser bei "=", ungebundene Klammern, Tiefe ueber 32.
+// Ein Filter ohne aeussere Klammer ("cn=x") wird als einzelner Eintrag
+// angenommen, wie OpenLDAP es tut.
+//
+// Zustand des Parsers: ein Feld aus vier Zellen (mmap): +0 Position, +8 Ende,
+// +16 Laenge des zuletzt gebauten TLV, +24 Tiefe. Jeder Baustein liefert einen
+// mmap-Puffer EXAKT der TLV-Laenge (Freigabe: munmap(buf, Laenge)), 0 bei Fehler.
+
+fn _lfAt(st: int64): int64 {
+  var p: int64 := peek64(st);
+  if (p >= peek64(st + 8)) { return 0 - 1; }
+  return peek8(p);
+}
+
+fn _lfHex(c: int64): int64 {
+  if (c >= 48 && c <= 57) { return c - 48; }
+  if (c >= 97 && c <= 102) { return c - 87; }
+  if (c >= 65 && c <= 70) { return c - 55; }
+  return 0 - 1;
+}
+
+// Wert src[0..n) mit \XX-Escapes nach dst (n+1 Byte); Rueckgabe: Laenge, -1 bei
+// kaputtem Escape.
+fn _lfDecode(src: int64, n: int64, dst: int64): int64 {
+  var i: int64 := 0;
+  var o: int64 := 0;
+  while (i < n) {
+    var c: int64 := peek8(src + i);
+    if (c == 92) {
+      if (i + 2 >= n) { return 0 - 1; }
+      var h: int64 := _lfHex(peek8(src + i + 1));
+      var l: int64 := _lfHex(peek8(src + i + 2));
+      if (h < 0 || l < 0) { return 0 - 1; }
+      poke8(dst + o, h * 16 + l);
+      i := i + 3;
+    } else {
+      poke8(dst + o, c);
+      i := i + 1;
+    }
+    o += 1;
+  }
+  return o;
+}
+
+// Haengt b (bl Byte) an a (al Byte); a wird freigegeben. Rueckgabe: neuer Puffer.
+fn _lfJoin(a: int64, al: int64, b: int64, bl: int64): int64 {
+  var r: int64 := mmap(0, al + bl, PROT_RW, MAP_ANON, FD_NONE, 0);
+  if (r == 0) { return 0; }
+  _ldapCopy(r, a, al);
+  _ldapCopy(r + al, b, bl);
+  if (a != 0) { munmap(a, al); }
+  return r;
+}
+
+// TLV mit dem Inhalt val (aus roher Bytefolge src[0..n), Escapes aufgeloest).
+// Rueckgabe: TLV-Puffer; Laenge in st+16; 0 bei Fehler.
+fn _lfOctets(st: int64, tag: int64, src: int64, n: int64): int64 {
+  var tmp: int64 := mmap(0, n + 1, PROT_RW, MAP_ANON, FD_NONE, 0);
+  if (tmp == 0) { return 0; }
+  var dl: int64 := _lfDecode(src, n, tmp);
+  var r: int64 := 0;
+  if (dl >= 0) {
+    r := _ldapTlv(tag, tmp, dl, 0, 0);
+    poke64(st + 16, _ldapTlvLen(dl, 0));
+  }
+  munmap(tmp, n + 1);
+  return r;
+}
+
+// tag { OCTET STRING attr, <zweites TLV p2 (n2 Byte)> }; gibt p2 frei.
+fn _lfPair(st: int64, tag: int64, attr: int64, alen: int64, p2: int64, n2: int64): int64 {
+  var t1: int64 := _ldapTlv(4, attr, alen, 0, 0);
+  var r: int64 := 0;
+  if (t1 != 0) {
+    var l1: int64 := _ldapTlvLen(alen, 0);
+    r := _ldapTlv(tag, t1, l1, p2, n2);
+    poke64(st + 16, _ldapTlvLen(l1, n2));
+    munmap(t1, l1);
+  }
+  munmap(p2, n2);
+  return r;
+}
+
+// Einzelner Eintrag attr op value. bare = 1: der Wert reicht bis zum Textende,
+// sonst bis zur schliessenden Klammer (die bleibt stehen).
+fn _lfItem(st: int64, bare: int64): int64 {
+  var a0: int64 := peek64(st);
+  var c: int64 := _lfAt(st);
+  while (c > 0 && c != 61 && c != 126 && c != 62 && c != 60 && c != 58 && c != 40 && c != 41 && c != 92) {
+    poke64(st, peek64(st) + 1);
+    c := _lfAt(st);
+  }
+  var alen: int64 := peek64(st) - a0;
+  if (alen == 0 || c < 0) { return 0; }
+  var op: int64 := 0;
+  if (c == 61) {
+    poke64(st, peek64(st) + 1);
+  } else if (c == 126 || c == 62 || c == 60) {
+    poke64(st, peek64(st) + 1);
+    if (_lfAt(st) != 61) { return 0; }
+    poke64(st, peek64(st) + 1);
+    if (c == 126) { op := 8; } else if (c == 62) { op := 5; } else { op := 6; }
+  } else {
+    return 0;        // ':' (erweiterter Treffer), Klammer oder Backslash im Namen
+  }
+  var v0: int64 := peek64(st);
+  var vend: int64 := v0;
+  var stars: int64 := 0;
+  c := _lfAt(st);
+  while (c > 0 && (bare == 1 || c != 41)) {
+    if (c == 40) { return 0; }
+    if (c == 42) { stars += 1; }
+    if (c == 92) { poke64(st, peek64(st) + 2); } else { poke64(st, peek64(st) + 1); }
+    c := _lfAt(st);
+  }
+  if (peek64(st) > peek64(st + 8)) { return 0; }      // Escape ragt ueber das Ende
+  vend := peek64(st);
+  var vlen: int64 := vend - v0;
+  if (bare == 0 && c != 41) { return 0; }             // Wert ohne schliessende Klammer
+  if (op != 0) {
+    if (stars > 0) { return 0; }
+    var vt: int64 := _lfOctets(st, 4, v0, vlen);
+    if (vt == 0) { return 0; }
+    return _lfPair(st, 160 + op, a0, alen, vt, peek64(st + 16));
+  }
+  if (stars == 0) {
+    var ve: int64 := _lfOctets(st, 4, v0, vlen);
+    if (ve == 0) { return 0; }
+    return _lfPair(st, 163, a0, alen, ve, peek64(st + 16));
+  }
+  if (stars == 1 && vlen == 1) {                      // (attr=*)
+    var pr: int64 := _ldapTlv(135, a0, alen, 0, 0);
+    poke64(st + 16, _ldapTlvLen(alen, 0));
+    return pr;
+  }
+  // Teilzeichenkette: initial * any * ... * final; leere Mitte ("**") ist ungueltig.
+  var acc: int64 := 0;
+  var accLen: int64 := 0;
+  var seg: int64 := v0;
+  var i: int64 := v0;
+  var first: int64 := 1;
+  while (i <= vend) {
+    var d: int64 := 0 - 1;
+    if (i < vend) { d := peek8(i); }
+    if (d == 92) {
+      i := i + 3;
+    } else {
+      if (d == 42 || i == vend) {
+        var isLast: int64 := 0;
+        if (i == vend) { isLast := 1; }
+        var sl: int64 := i - seg;
+        if (sl > 0 || (isLast == 0 && first == 0)) {
+          if (sl == 0) { if (acc != 0) { munmap(acc, accLen); } return 0; }
+          var tag: int64 := 129;
+          if (first == 1) { tag := 128; }
+          if (isLast == 1) { tag := 130; }
+          var ct: int64 := _lfOctets(st, tag, seg, sl);
+          if (ct == 0) { if (acc != 0) { munmap(acc, accLen); } return 0; }
+          var ctl: int64 := peek64(st + 16);
+          acc := _lfJoin(acc, accLen, ct, ctl);
+          munmap(ct, ctl);
+          if (acc == 0) { return 0; }
+          accLen := accLen + ctl;
+        }
+        first := 0;
+        seg := i + 1;
+      }
+      i := i + 1;
+    }
+  }
+  if (accLen == 0) { return 0; }
+  var sq: int64 := _ldapTlv(48, acc, accLen, 0, 0);
+  var sqLen: int64 := _ldapTlvLen(accLen, 0);
+  munmap(acc, accLen);
+  if (sq == 0) { return 0; }
+  return _lfPair(st, 164, a0, alen, sq, sqLen);
+}
+
+// Liste von Filtern hinter '&' oder '|'.
+fn _lfList(st: int64, tag: int64): int64 {
+  var acc: int64 := 0;
+  var accLen: int64 := 0;
+  while (_lfAt(st) == 40) {
+    var ch: int64 := _lfFilter(st);
+    if (ch == 0) { if (acc != 0) { munmap(acc, accLen); } return 0; }
+    var cl: int64 := peek64(st + 16);
+    acc := _lfJoin(acc, accLen, ch, cl);
+    munmap(ch, cl);
+    if (acc == 0) { return 0; }
+    accLen := accLen + cl;
+  }
+  var r: int64 := _ldapTlv(tag, acc, accLen, 0, 0);
+  poke64(st + 16, _ldapTlvLen(accLen, 0));
+  if (acc != 0) { munmap(acc, accLen); }
+  return r;
+}
+
+// '(' filtercomp ')'
+fn _lfFilter(st: int64): int64 {
+  var depth: int64 := peek64(st + 24);
+  if (depth >= 32 || _lfAt(st) != 40) { return 0; }
+  poke64(st + 24, depth + 1);
+  poke64(st, peek64(st) + 1);
+  var c: int64 := _lfAt(st);
+  var r: int64 := 0;
+  if (c == 38 || c == 124) {
+    poke64(st, peek64(st) + 1);
+    if (c == 38) { r := _lfList(st, 160); } else { r := _lfList(st, 161); }
+  } else if (c == 33) {
+    poke64(st, peek64(st) + 1);
+    var inner: int64 := _lfFilter(st);
+    if (inner != 0) {
+      var il: int64 := peek64(st + 16);
+      r := _ldapTlv(162, inner, il, 0, 0);
+      poke64(st + 16, _ldapTlvLen(il, 0));
+      munmap(inner, il);
+    }
+  } else {
+    r := _lfItem(st, 0);
+  }
+  poke64(st + 24, depth);
+  if (r == 0) { return 0; }
+  if (_lfAt(st) != 41) { munmap(r, peek64(st + 16)); return 0; }
+  poke64(st, peek64(st) + 1);
+  return r;
+}
+
+// Laenge des TLV ab buf (Tag, Laengenfeld, Inhalt); 0, wenn buf == 0.
+pub fn LDAPFilterLen(buf: int64): int64 {
+  if (buf == 0) { return 0; }
+  var b: int64 := peek8(buf + 1);
+  if (b < 128) { return 2 + b; }
+  var k: int64 := b - 128;
+  var v: int64 := 0;
+  var i: int64 := 0;
+  while (i < k) { v := v * 256 + peek8(buf + 2 + i); i += 1; }
+  return 2 + k + v;
+}
+
+// Filtertext (RFC 4515) -> BER-Filter. Rueckgabe: mmap-Puffer der Laenge
+// LDAPFilterLen(buf), 0 bei Syntaxfehler oder nicht unterstuetzter Form.
+pub fn LDAPBuildFilter(filter: pchar): int64 {
+  if (filter == 0 as pchar) { return 0; }
+  var n: int64 := LDAPStrLen(filter as int64);
+  var st: int64 := mmap(0, 32, PROT_RW, MAP_ANON, FD_NONE, 0);
+  if (st == 0) { return 0; }
+  poke64(st, filter as int64);
+  poke64(st + 8, (filter as int64) + n);
+  poke64(st + 16, 0);
+  poke64(st + 24, 0);
+  var r: int64 := 0;
+  if (n > 0) {
+    if (peek8(filter as int64) == 40) {
+      r := _lfFilter(st);
+      if (r != 0 && peek64(st) != peek64(st + 8)) {      // Rest hinter dem Filter
+        munmap(r, peek64(st + 16));
+        r := 0;
+      }
+    } else {
+      r := _lfItem(st, 1);
+    }
+  }
+  munmap(st, 32);
+  return r;
+}
+
 // Build LDAP Search Request
 // baseDN: Base DN for search
 // filter: Search filter (e.g., "(objectClass=*)")
@@ -456,10 +753,15 @@ pub fn LDAPBuildSearchRequest(baseDN: pchar, filter: pchar, scope: int64): int64
   // 4096 Byte, ohne Pruefung gegen die Laenge von DN und Filter.
   if (baseDN == 0 as pchar || filter == 0 as pchar) { return 0; }
   var dnLen: int64 := LDAPStrLen(baseDN as int64);
-  var filterLen: int64 := LDAPStrLen(filter as int64);
+  // #3376: der Filter geht als BER-Filter (CHOICE) hinaus, nicht als Text; ein
+  // Filter, den LDAPBuildFilter nicht lesen kann, gibt 0 zurueck (laut, nichts
+  // wird gesendet).
+  var fb: int64 := LDAPBuildFilter(filter);
+  if (fb == 0) { return 0; }
+  var filterLen: int64 := LDAPFilterLen(fb);
   var body: int64 := mmap(0, dnLen + filterLen + 64, PROT_RW, MAP_ANON, FD_NONE, 0);
   var idBuf: int64 := mmap(0, 16, PROT_RW, MAP_ANON, FD_NONE, 0);
-  if (body == 0 || idBuf == 0) { return 0; }
+  if (body == 0 || idBuf == 0) { munmap(fb, filterLen); return 0; }
   var pos: int64 := 0;
   pos := pos + ASN1EncodeOctetString(body, pos, baseDN as int64, dnLen);   // baseObject
   poke8(body + pos, 10); poke8(body + pos + 1, 1); poke8(body + pos + 2, scope); pos += 3;
@@ -467,7 +769,8 @@ pub fn LDAPBuildSearchRequest(baseDN: pchar, filter: pchar, scope: int64): int64
   pos := pos + ASN1EncodeInteger(body, pos, 0);      // sizeLimit
   pos := pos + ASN1EncodeInteger(body, pos, 0);      // timeLimit
   poke8(body + pos, 1); poke8(body + pos + 1, 1); poke8(body + pos + 2, 0); pos += 3;   // typesOnly false
-  pos := pos + ASN1EncodeOctetString(body, pos, filter as int64, filterLen);
+  _ldapCopy(body + pos, fb, filterLen); pos := pos + filterLen;
+  munmap(fb, filterLen);
   poke8(body + pos, 48); poke8(body + pos + 1, 0); pos += 2;                   // attributes (leer)
   var idLen: int64 := ASN1EncodeInteger(idBuf, 0, LDAPNextMsgId());
   var reqP: int64 := _ldapTlv(LDAP_SEARCH_REQUEST, body, pos, 0, 0);
@@ -496,22 +799,23 @@ pub fn LDAPSendRecv(conn: LDAPConn, msg: int64, msgLen: int64): int64 {
   // Gelesen wird, bis die erste LDAPMessage ganz da ist und -- bei einer Suche --
   // bis SearchResultDone (0x65) eingetroffen ist; ein Eintrag (0x64) oder eine
   // Referenz (0x73) allein beendet die Antwort nicht.
-  // shortcut: der Puffer waechst in Schritten von 8192 Byte (bis 16 MiB); Aufrufer
-  // geben ihn mit munmap(buf, 8192) frei, der Rest einer grossen Antwort bleibt
-  // dann bis zum Prozessende gemappt. Upgrade: Groesse im Kopf vor dem Zeiger.
+  // #3376: der Puffer waechst in Schritten von 8192 Byte (bis 16 MiB). Seine
+  // Mappingsgroesse steht in den 16 Byte VOR dem zurueckgegebenen Zeiger;
+  // Freigabe ausschliesslich mit LDAPFreeResponse(buf). Vorher gaben Aufrufer
+  // munmap(buf, 8192) an, der Rest einer groesseren Antwort blieb gemappt.
   var cap: int64 := 8192;
-  var buf: int64 := mmap(0, cap, PROT_RW, MAP_ANON, FD_NONE, 0);
-  if (buf == 0) { return 0; }
+  var base: int64 := mmap(0, cap + 16, PROT_RW, MAP_ANON, FD_NONE, 0);
+  if (base == 0) { return 0; }
+  var buf: int64 := base + 16;
   var total: int64 := 0;
   while (1 == 1) {
     if (cap - total < 4096) {
       if (cap >= 16777216) { break; }
-      var nb: int64 := mmap(0, cap + 8192, PROT_RW, MAP_ANON, FD_NONE, 0);
-      if (nb == 0) { break; }
-      var k: int64 := 0;
-      while (k < total) { poke8(nb + k, peek8(buf + k)); k += 1; }
-      munmap(buf, cap);
-      buf := nb; cap := cap + 8192;
+      var nbase: int64 := mmap(0, cap + 8192 + 16, PROT_RW, MAP_ANON, FD_NONE, 0);
+      if (nbase == 0) { break; }
+      _ldapCopy(nbase + 16, buf, total);
+      munmap(base, cap + 16);
+      base := nbase; buf := nbase + 16; cap := cap + 8192;
     }
     var n: int64 := 0;
     if (conn.tls == 1) {
@@ -524,8 +828,16 @@ pub fn LDAPSendRecv(conn: LDAPConn, msg: int64, msgLen: int64): int64 {
     total += n;
     if (_ldapAntwortFertig(buf, total) == 1) { break; }
   }
-  if (total <= 0) { munmap(buf, cap); return 0; }
+  if (total <= 0) { munmap(base, cap + 16); return 0; }
+  poke64(base, cap + 16);
   return buf;
+}
+
+// Gibt eine Antwort von LDAPSendRecv/LDAPSearch/LDAPBind frei (#3376): das
+// ganze Mapping, auch bei Antworten ueber 8192 Byte. 0 ist erlaubt.
+pub fn LDAPFreeResponse(buf: int64): void {
+  if (buf == 0) { return; }
+  munmap(buf - 16, peek64(buf - 16));
 }
 
 // #3370: 1, wenn buf[0..total) aus ganzen LDAPMessages besteht und die letzte
@@ -703,7 +1015,7 @@ pub fn LDAPBind(conn: LDAPConn, dn: pchar, password: pchar): int64 {
   }
   
   result := LDAPParseBindResponse(resp, 8192);
-  munmap(resp, 8192);
+  LDAPFreeResponse(resp);
   
   return result;
 }
@@ -779,65 +1091,31 @@ pub con LDAP_FILTER_AND: int64 := $A0;
 pub con LDAP_FILTER_OR: int64 := $A1;
 pub con LDAP_FILTER_NOT: int64 := $A2;
 
-// Build equality filter: (attribute=value)
+// Build equality filter: (attribute=value) -- [3] { OCTET STRING, OCTET STRING }.
+// #3376: Puffer exakt LDAPFilterLen(buf) Byte (vorher fest 512, ab 500 Byte
+// Eingabe ueberlaufend). Der Wert wird WORTWOERTLICH genommen (kein Escape-
+// Lesen, anders als LDAPBuildFilter). 0 bei Fehler.
 pub fn LDAPBuildFilterEqual(attr: pchar, value: pchar): int64 {
-  var buf: int64;
-  var pos: int64;
-  var attrLen: int64;
-  var valueLen: int64;
-  var filterLen: int64;
-  
-  buf := mmap(0, 512, PROT_RW, MAP_ANON, FD_NONE, 0);
-  if (buf == 0) {
-    return 0;
-  }
-  
-  // #1343: LDAPStrLen nimmt den rohen Zeiger; attr/value sind jetzt als
-  // pchar benannt, was sie immer waren.
-  attrLen := LDAPStrLen(attr as int64);
-  valueLen := LDAPStrLen(value as int64);
-  
-  // Filter: SEQUENCE { type, value }
-  filterLen := 2 + attrLen + 2 + valueLen;
-  
-  pos := 0;
-  // Filter [APPLICATION 3] = equalityMatch
-  poke8(buf + pos, LDAP_FILTER_EQUALITY);
-  pos += 1;
-  pos := pos + ASN1WriteLength(buf + pos, 0, filterLen);
-  
-  // AttributeType (OctetString)
-  pos := pos + ASN1EncodeOctetString(buf, pos, attr as int64 as int64, attrLen);   // #1343
-  
-  // AttributeValue
-  pos := pos + ASN1EncodeOctetString(buf, pos, value as int64 as int64, valueLen);   // #1343
-  
-  return buf;
+  if (attr == 0 as pchar || value == 0 as pchar) { return 0; }
+  var alen: int64 := LDAPStrLen(attr as int64);
+  var vlen: int64 := LDAPStrLen(value as int64);
+  var t1: int64 := _ldapTlv(4, attr as int64, alen, 0, 0);
+  var t2: int64 := _ldapTlv(4, value as int64, vlen, 0, 0);
+  var r: int64 := 0;
+  if (t1 != 0 && t2 != 0) { r := _ldapTlv(LDAP_FILTER_EQUALITY, t1, _ldapTlvLen(alen, 0), t2, _ldapTlvLen(vlen, 0)); }
+  if (t1 != 0) { munmap(t1, _ldapTlvLen(alen, 0)); }
+  if (t2 != 0) { munmap(t2, _ldapTlvLen(vlen, 0)); }
+  return r;
 }
 
-// Build present filter: (attribute=*)
+// Build present filter: (attribute=*) -- [7] PRIMITIV, der Inhalt ist der
+// Attributname selbst (RFC 4511: present [7] AttributeDescription). Vorher stand
+// darin zusaetzlich ein OCTET-STRING-Kopf; ein strenger Server las den Namen
+// als "\x04<len>objectClass". Puffer exakt LDAPFilterLen(buf) Byte, 0 bei Fehler.
 pub fn LDAPBuildFilterPresent(attr: pchar): int64 {
-  var buf: int64;
-  var pos: int64;
-  var attrLen: int64;
-  
-  buf := mmap(0, 256, PROT_RW, MAP_ANON, FD_NONE, 0);
-  if (buf == 0) {
-    return 0;
-  }
-  
-  attrLen := LDAPStrLen(attr as int64);
-  
-  pos := 0;
-  // Filter [APPLICATION 7] = present
-  poke8(buf + pos, LDAP_FILTER_PRESENT);
-  pos += 1;
-  pos := pos + ASN1WriteLength(buf + pos, 0, attrLen);
-  
-  // AttributeType (OctetString)
-  pos := pos + ASN1EncodeOctetString(buf, pos, attr as int64 as int64, attrLen);   // #1343
-  
-  return buf;
+  if (attr == 0 as pchar) { return 0; }
+  var alen: int64 := LDAPStrLen(attr as int64);
+  return _ldapTlv(LDAP_FILTER_PRESENT, attr as int64, alen, 0, 0);
 }
 
 // Escape special characters in LDAP filter value

@@ -164,9 +164,10 @@ import std.svg;
 import std.io;
 fn main(): int64 {
   var doc: int64 := SvgNew(100.0, 100.0);
-  PrintLn(SvgFeColorMatrix(doc, 0, "SourceGraphic", SVG_CM_SATURATE, 0.5));
-  PrintLn(SvgFeColorMatrix(doc, 0, "SourceGraphic", SVG_CM_MATRIX, 0.5));
-  PrintLn(SvgFeColorMatrix(doc, 0, "SourceGraphic", 9, 0.5));
+  var f: int64 := SvgFilterBegin(doc, "f", 0.0, 0.0, 1.0, 1.0);   // #3381: flt muss der offene Filter sein
+  PrintLn(SvgFeColorMatrix(doc, f, "SourceGraphic", SVG_CM_SATURATE, 0.5));
+  PrintLn(SvgFeColorMatrix(doc, f, "SourceGraphic", SVG_CM_MATRIX, 0.5));
+  PrintLn(SvgFeColorMatrix(doc, f, "SourceGraphic", 9, 0.5));
   Print(SvgToString(doc));
   Print("\n");
   return 0;

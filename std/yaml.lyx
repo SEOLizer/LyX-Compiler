@@ -310,10 +310,36 @@ pub fn GetString(doc: int64, path: pchar, default_val: pchar): pchar {
     var clen: int64 := StrLen(content);
     var plen: int64 := StrLen(path);
     var vstart: int64 := _yamlFindKey(content, clen, path, plen);
-    if (vstart < 0) { return default_val; }
+    if (vstart < 0) {
+        // #3381: Pfad laeuft in einer Flow-Sammlung weiter ("obj.k")
+        var rest: int64 := alloc(8);
+        if (rest == 0) { return default_val; }
+        poke64(rest, 0);
+        var fsub: int64 := _yamlFlowStep(content, clen, path, plen, rest);
+        var off: int64 := peek64(rest);
+        free(rest, 8);
+        if (fsub <= 0) { return default_val; }
+        return GetString(fsub, (path as int64 + off) as pchar, default_val);
+    }
+    // #3381: Anker (&a) und Tag (!t) gehoeren nicht zum Wert; ein Alias (*a) steht
+    // fuer den Wert des letzten gleichnamigen Ankers davor.
+    var vflow: bool := false;
+    vstart := _yamlSkipProps(content, clen, vstart, false);
+    if (StrCharAt(content, vstart) == 42) {
+        var ne: int64 := _yamlTokEnd(content, clen, vstart + 1, false);
+        var flb: int64 := alloc(8);
+        if (flb == 0) { return default_val; }
+        poke64(flb, 0);
+        var av: int64 := _yamlAnchorFind(content, clen, vstart + 1, ne - (vstart + 1), vstart, flb);
+        vflow := peek64(flb) == 1;
+        free(flb, 8);
+        if (av < 0) { return default_val; }
+        vstart := av;
+    }
     // Find value end: stop at newline, comment, or NUL
     var vend: int64 := vstart;
     var sc: int64 := 1;
+    if (vflow) { vend := _yamlValueEnd(content, clen, vstart, true); sc := 0; }
     while (sc == 1 && vend < clen) {
         var vc: int64 := StrCharAt(content, vend);
         if (vc == 10 || vc == 13 || vc == 0 || vc == 35) { sc := 0; }
@@ -399,7 +425,18 @@ fn _yamlSub(doc: int64, path: pchar, art: int64): int64 {
     var vstart: int64 := _yamlFindPath(content, clen, path, plen, box);
     var zeile: int64 := peek64(box);
     free(box, 8);
-    if (vstart < 0) { return 0; }
+    if (vstart < 0) {
+        // #3381: Pfad laeuft in einer Flow-Sammlung weiter ("obj.n")
+        var rest: int64 := alloc(8);
+        if (rest == 0) { return 0; }
+        poke64(rest, 0);
+        var fsub: int64 := _yamlFlowStep(content, clen, path, plen, rest);
+        var off: int64 := peek64(rest);
+        free(rest, 8);
+        if (fsub <= 0) { return fsub; }
+        return _yamlSub(fsub, (path as int64 + off) as pchar, art);
+    }
+    vstart := _yamlSkipProps(content, clen, vstart, false);   // #3381: &a / !t vor dem Wert
     var first: int64 := StrCharAt(content, vstart);
     // #3368: Flow-Stil ([a, b], {k: v}) wird gelesen; Skalar am Pfad: kein Block,
     // also YAML_FEHLER statt einer leeren Folge.
@@ -441,9 +478,12 @@ fn _yamlSub(doc: int64, path: pchar, art: int64): int64 {
 // als "0: a", "1: b", Abbildung als "k: v" je Zeile. Die Werte bleiben ROH --
 // ein verschachtelter Flow-Wert ("[1, 2]") steht als Text im Unterdokument und
 // wird mit GetArray/GetObject auf dem Unterdokument weiter gelesen. Gelesen wird
-// ueber Zeilen hinweg bis zur passenden Klammer. Grenzen (shortcut): Kommentare INNERHALB der Klammer, Anker,
-// Tags und "? komplexe Schluessel" werden nicht gedeutet; Pfade ("a.b") steigen
-// nicht in Flow-Abbildungen ab, dafuer GetObject und dann GetString.
+// ueber Zeilen hinweg bis zur passenden Klammer. #3381: Kommentare innerhalb der
+// Klammer, Anker (&a), Tags (!t, !!str) und Aliase (*a) werden VOR dem Lesen
+// herausgerechnet (_yamlFlowNormalize); Pfade ("a.b") steigen in Flow-Sammlungen
+// ab (_yamlFlowStep). Grenze (shortcut): "? komplexe Schluessel" werden nicht
+// gedeutet; ein Alias auf einen Anker in einer Flow-Zeile, die in einer FRUEHEREN
+// Zeile geoeffnet wurde, sieht den Rest der Zeile als Wert.
 
 fn _yamlFlowWs(c: int64): bool { return c == 32 || c == 9 || c == 10 || c == 13; }
 
@@ -467,7 +507,9 @@ fn _yamlFlowClose(content: pchar, clen: int64, open: int64): int64 {
             while (i < clen && StrCharAt(content, i) != 39) { i := i + 1; }
             if (i >= clen) { return 0 - 1; }
         } else if (c == 35 && i > open && _yamlFlowWs(StrCharAt(content, i - 1))) {
-            return 0 - 1;   // shortcut: Kommentar INNERHALB der Klammer wird laut abgewiesen
+            // #3381: Kommentar innerhalb der Klammer -- bis zum Zeilenende ueberspringen
+            while (i < clen && StrCharAt(content, i) != 10 && StrCharAt(content, i) != 13) { i := i + 1; }
+            i := i - 1;
         } else if (c == 91 || c == 123) {
             depth := depth + 1;
         } else if (c == 93 || c == 125) {
@@ -599,6 +641,177 @@ fn _yamlFlowText(content: pchar, s: int64, e: int64, art: int64, out: int64): in
     return w;
 }
 
+
+// ----------------------------------------------------------------------------
+// #3381: Kommentare, Anker, Tags und Aliase in Flow-Sammlungen und Skalaren
+// ----------------------------------------------------------------------------
+
+// Ende des Tokens ab p: Leerraum, NUL oder (im Flow) , ] }.
+fn _yamlTokEnd(content: pchar, clen: int64, p: int64, flow: bool): int64 {
+    var i: int64 := p;
+    while (i < clen) {
+        var c: int64 := StrCharAt(content, i);
+        if (c == 32 || c == 9 || c == 10 || c == 13 || c == 0) { return i; }
+        if (flow && (c == 44 || c == 93 || c == 125)) { return i; }
+        i := i + 1;
+    }
+    return i;
+}
+
+// Ende des Wertes ab p (Skalar, "..." / '...' oder Klammerwert), ohne Randleerraum.
+// flow: , ] } auf Tiefe 0 beenden den Wert; sonst nur Zeilenende und " #".
+fn _yamlValueEnd(content: pchar, clen: int64, p: int64, flow: bool): int64 {
+    var i: int64 := p;
+    var depth: int64 := 0;
+    var q0: int64 := StrCharAt(content, p);
+    if (q0 == 34 || q0 == 39) {
+        i := p + 1;
+        while (i < clen && StrCharAt(content, i) != q0) {
+            if (q0 == 34 && StrCharAt(content, i) == 92) { i := i + 1; }
+            i := i + 1;
+        }
+        if (i < clen) { i := i + 1; }
+        return i;
+    }
+    while (i < clen) {
+        var c: int64 := StrCharAt(content, i);
+        if (c == 10 || c == 13 || c == 0) { break; }
+        if (c == 35 && i > p && _yamlFlowWs(StrCharAt(content, i - 1))) { break; }
+        if (c == 91 || c == 123) { depth := depth + 1; }
+        else if (c == 93 || c == 125) {
+            if (depth == 0 && flow) { break; }
+            depth := depth - 1;
+        } else if (c == 44 && depth == 0 && flow) { break; }
+        i := i + 1;
+    }
+    while (i > p && (StrCharAt(content, i - 1) == 32 || StrCharAt(content, i - 1) == 9)) { i := i - 1; }
+    return i;
+}
+
+// Beginn eines Eigenschafts-Tokens (& oder !) an Position p: davor Leerraum oder [ { , oder Anfang.
+fn _yamlPropStart(content: pchar, p: int64): bool {
+    var c: int64 := StrCharAt(content, p);
+    if (c != 38 && c != 33) { return false; }
+    if (p == 0) { return true; }
+    var b: int64 := StrCharAt(content, p - 1);
+    return _yamlFlowWs(b) || b == 91 || b == 123 || b == 44;
+}
+
+// Ueberspringt Eigenschaften (&anker, !tag) samt Leerraum ab p: neues p.
+fn _yamlSkipProps(content: pchar, clen: int64, p: int64, flow: bool): int64 {
+    var i: int64 := p;
+    while (i < clen && _yamlPropStart(content, i)) {
+        i := _yamlTokEnd(content, clen, i, flow);
+        while (i < clen && (StrCharAt(content, i) == 32 || StrCharAt(content, i) == 9)) { i := i + 1; }
+    }
+    return i;
+}
+
+// Letzter Anker "&name" vor `before` in [0, before): liefert die Position des WERTES
+// (hinter Eigenschaften und Leerraum), oder -1. flowOut: 1, wenn der Anker in einer
+// Flow-Zeile steht (Klammertiefe > 0 vom Zeilenanfang bis dort).
+fn _yamlAnchorFind(content: pchar, clen: int64, name: int64, nlen: int64, before: int64, flowOut: int64): int64 {
+    var q: int64 := before - 1;
+    while (q >= 0) {
+        if (StrCharAt(content, q) == 38 && _yamlPropStart(content, q)) {
+            var k: int64 := 0;
+            while (k < nlen && StrCharAt(content, q + 1 + k) == StrCharAt(content, name + k)) { k := k + 1; }
+            var after: int64 := StrCharAt(content, q + 1 + nlen);
+            if (k == nlen && (_yamlFlowWs(after) || after == 44 || after == 93 || after == 125 || after == 0)) {
+                var ls: int64 := q;
+                while (ls > 0 && StrCharAt(content, ls - 1) != 10 && StrCharAt(content, ls - 1) != 13) { ls := ls - 1; }
+                var dep: int64 := 0;
+                var m: int64 := ls;
+                while (m < q) {
+                    var mc: int64 := StrCharAt(content, m);
+                    if (mc == 34 || mc == 39) {
+                        m := m + 1;
+                        while (m < q && StrCharAt(content, m) != mc) { m := m + 1; }
+                    } else if (mc == 91 || mc == 123) { dep := dep + 1; }
+                    else if (mc == 93 || mc == 125) { dep := dep - 1; }
+                    m := m + 1;
+                }
+                var fl: int64 := 0;
+                if (dep > 0) { fl := 1; }
+                if (flowOut != 0) { poke64(flowOut, fl); }
+                return _yamlSkipProps(content, clen, q, fl == 1);
+            }
+        }
+        q := q - 1;
+    }
+    return 0 - 1;
+}
+
+// Flow-Bereich [open, close] als Text OHNE Kommentare, Anker und Tags, mit
+// aufgeloesten Aliasen (Skalar-/Klammerwert des letzten Ankers gleichen Namens,
+// auch aus dem Dokument VOR open). NUL-terminiert (alloc), oder 0 bei einem
+// Alias ohne Anker / Speichermangel.
+fn _yamlFlowNormalize(content: pchar, clen: int64, open: int64, close: int64, lenOut: int64): int64 {
+    var cap: int64 := (close - open + 1) * 2 + 64;
+    var out: int64 := alloc(cap + 1);
+    if (out == 0) { return 0; }
+    var w: int64 := 0;
+    var i: int64 := open;
+    while (i <= close) {
+        var c: int64 := StrCharAt(content, i);
+        if (c == 34 || c == 39) {
+            var e: int64 := _yamlValueEnd(content, clen, i, true);
+            while (i < e && i <= close) { w := _yamlPutByte(out, w, StrCharAt(content, i)); i := i + 1; }
+        } else if (c == 35 && i > open && _yamlFlowWs(StrCharAt(content, i - 1))) {
+            while (i <= close && StrCharAt(content, i) != 10 && StrCharAt(content, i) != 13) { i := i + 1; }
+        } else if (_yamlPropStart(content, i)) {
+            // Eigenschaft weglassen; ein Anker bleibt fuer Aliase im ORIGINAL auffindbar
+            i := _yamlSkipProps(content, clen, i, true);
+        } else if (c == 42 && (i == open + 1 || _yamlFlowWs(StrCharAt(content, i - 1)) || StrCharAt(content, i - 1) == 91 || StrCharAt(content, i - 1) == 123 || StrCharAt(content, i - 1) == 44 || StrCharAt(content, i - 1) == 58)) {
+            var ne: int64 := _yamlTokEnd(content, clen, i + 1, true);
+            var nlen: int64 := ne - (i + 1);
+            if (nlen <= 0) { free(out, cap + 1); return 0; }
+            var fl: int64 := alloc(8);
+            if (fl == 0) { free(out, cap + 1); return 0; }
+            var vs: int64 := _yamlAnchorFind(content, clen, i + 1, nlen, i, fl);
+            var isFlow: int64 := peek64(fl);
+            free(fl, 8);
+            if (vs < 0) { free(out, cap + 1); return 0; }
+            var ve: int64 := _yamlValueEnd(content, clen, vs, isFlow == 1);
+            // Kommentare/Anker im Ankerwert (nur Klammerwerte) bleiben unbehandelt: rohe Kopie
+            if (w + (ve - vs) > cap) { free(out, cap + 1); return 0; }
+            var k: int64 := vs;
+            while (k < ve) { w := _yamlPutByte(out, w, StrCharAt(content, k)); k := k + 1; }
+            i := ne;
+        } else {
+            w := _yamlPutByte(out, w, c);
+            i := i + 1;
+        }
+    }
+    StrSetChar(out as pchar, w, 0);
+    poke64(lenOut, w);
+    return out;
+}
+
+// #3381: Pfad, der in einer Flow-Sammlung weiterlaeuft ("obj.k", "obj.n.1"):
+// sucht den laengsten Block-Pfad-Praefix, dessen Wert mit [ oder { beginnt, und
+// liefert diesen Wert als Unterdokument; *restBox = Beginn des Restpfads. 0 wenn
+// kein solcher Praefix existiert, YAML_FEHLER bei kaputtem Flow.
+fn _yamlFlowStep(content: pchar, clen: int64, path: pchar, plen: int64, restBox: int64): int64 {
+    var e: int64 := 1;
+    while (e < plen) {
+        if (StrCharAt(path, e) == 46) {
+            var vs: int64 := _yamlFindPath(content, clen, path, e, 0);
+            if (vs >= 0) {
+                var f: int64 := StrCharAt(content, _yamlSkipProps(content, clen, vs, false));
+                if (f == 91 || f == 123) {
+                    var art: int64 := 1;
+                    if (f == 123) { art := 2; }
+                    poke64(restBox, e + 1);
+                    return _yamlFlowSub(content, clen, _yamlSkipProps(content, clen, vs, false), art);
+                }
+            }
+        }
+        e := e + 1;
+    }
+    return 0;
+}
+
 // Flow-Wert am Pfad (vstart zeigt auf '[' oder '{') als Unterdokument.
 fn _yamlFlowSub(content: pchar, clen: int64, vstart: int64, art: int64): int64 {
     var open: int64 := StrCharAt(content, vstart);
@@ -611,12 +824,20 @@ fn _yamlFlowSub(content: pchar, clen: int64, vstart: int64, art: int64): int64 {
     while (r < clen && (StrCharAt(content, r) == 32 || StrCharAt(content, r) == 9)) { r := r + 1; }
     var rc: int64 := StrCharAt(content, r);
     if (rc != 0 && rc != 10 && rc != 13 && rc != 35) { return YAML_FEHLER; }
-    var n: int64 := _yamlFlowText(content, vstart + 1, close, art, 0);
-    if (n < 0) { return YAML_FEHLER; }
+    // #3381: Kommentare, Anker, Tags, Aliase herausrechnen und den Rest lesen.
+    var nbox: int64 := alloc(8);
+    if (nbox == 0) { return 0; }
+    var norm: int64 := _yamlFlowNormalize(content, clen, vstart, close, nbox);
+    var nlen: int64 := peek64(nbox);
+    free(nbox, 8);
+    if (norm == 0) { return YAML_FEHLER; }       // Alias ohne Anker
+    var n: int64 := _yamlFlowText(norm as pchar, 1, nlen - 1, art, 0);
+    if (n < 0) { free(norm, (close - vstart + 1) * 2 + 65); return YAML_FEHLER; }
     var out: int64 := alloc(n + 1);
     if (out == 0) { return 0; }
-    _yamlFlowText(content, vstart + 1, close, art, out);
+    _yamlFlowText(norm as pchar, 1, nlen - 1, art, out);
     StrSetChar(out as pchar, n, 0);
+    free(norm, (close - vstart + 1) * 2 + 65);
     return out;
 }
 
@@ -1222,7 +1443,16 @@ pub fn HasPath(doc: int64, path: pchar): bool {
     var content: pchar := doc as pchar;
     var clen: int64 := StrLen(content);
     var plen: int64 := StrLen(path);
-    return _yamlFindKey(content, clen, path, plen) >= 0;
+    if (_yamlFindKey(content, clen, path, plen) >= 0) { return true; }
+    // #3381: Pfad laeuft in einer Flow-Sammlung weiter
+    var rest: int64 := alloc(8);
+    if (rest == 0) { return false; }
+    poke64(rest, 0);
+    var fsub: int64 := _yamlFlowStep(content, clen, path, plen, rest);
+    var off: int64 := peek64(rest);
+    free(rest, 8);
+    if (fsub <= 0) { return false; }
+    return HasPath(fsub, (path as int64 + off) as pchar);
 }
 
 // Get type of value at path
@@ -1357,7 +1587,18 @@ pub fn GetArrayLen(doc: int64, path: pchar): int64 {
     var clen: int64 := StrLen(content);
     var plen: int64 := StrLen(path);
     var vstart: int64 := _yamlFindKey(content, clen, path, plen);
-    if (vstart < 0) { return 0; }
+    if (vstart < 0) {
+        // #3381: Pfad laeuft in einer Flow-Sammlung weiter
+        var rest: int64 := alloc(8);
+        if (rest == 0) { return 0; }
+        poke64(rest, 0);
+        var fsub0: int64 := _yamlFlowStep(content, clen, path, plen, rest);
+        var off: int64 := peek64(rest);
+        free(rest, 8);
+        if (fsub0 <= 0) { return 0; }
+        return GetArrayLen(fsub0, (path as int64 + off) as pchar);
+    }
+    vstart := _yamlSkipProps(content, clen, vstart, false);   // #3381
     // #3368: Flow-Folge "[a, b]": Eintraege des Unterdokuments zaehlen
     if (StrCharAt(content, vstart) == 91) {
         var fsub: int64 := _yamlFlowSub(content, clen, vstart, 1);

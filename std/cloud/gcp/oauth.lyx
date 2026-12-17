@@ -298,13 +298,19 @@ pub fn GCPTokenFromRefresh(clientId: int64, clientSecret: int64, refreshToken: i
 pub fn GCPTokenFromMetadata(): GCPToken {
     var t: GCPToken;
     t.accessToken := 0; t.tokenLen := 0; t.expiresAt := 0; t.tokenType := 0;
+    var json: int64 := oauthMetadataGet("/computeMetadata/v1/instance/service-accounts/default/token" as int64);
+    t := oauthParseTokenResponse(json);
+    if (json != 0) { free(json, oauthStrLen(json) + 1); }
+    return t;
+}
 
+// Rumpf einer GET-Antwort des GCE-Metadatenservers (HTTP, ohne TLS); alloc'd, 0 bei Fehler.
+fn oauthMetadataGet(path: int64): int64 {
     var host: int64 := "metadata.google.internal" as int64;
-    var path: int64 := "/computeMetadata/v1/instance/service-accounts/default/token" as int64;
     var ip: int64   := GetHostByName(host as pchar);
-    if (ip == 0) { return t; }
+    if (ip == 0) { return 0; }
     var tcpConn: TCPConn := TCPConnect(ip, 80);
-    if (tcpConn.fd < 0) { return t; }
+    if (tcpConn.fd < 0) { return 0; }
 
     var metaHeader: int64 := "Metadata-Flavor: Google\r\n" as int64;
     var req: HTTPRequest;
@@ -317,7 +323,7 @@ pub fn GCPTokenFromMetadata(): GCPToken {
     req.bodySize := 0;
 
     var reqBuf: int64 := HTTPRequestBuild(req);
-    if (reqBuf == 0) { sys_close(tcpConn.fd); return t; }
+    if (reqBuf == 0) { sys_close(tcpConn.fd); return 0; }
     var reqSz: int64 := peek64(reqBuf + 8);
     sys_write(tcpConn.fd, reqBuf + 16, reqSz);
     var allocSz: int64 := peek64(reqBuf);
@@ -347,7 +353,96 @@ pub fn GCPTokenFromMetadata(): GCPToken {
     var jl: int64 := total - bodyStart;
     var json: int64 := oauthStrDupN(buf + bodyStart, jl);
     free(buf, cap);
-    t := oauthParseTokenResponse(json);
-    if (json != 0) { free(json, oauthStrLen(json) + 1); }
+    return json;
+}
+
+// ── ID-Token (#3381) ──────────────────────────────────────────────────────────
+//
+// Cloud Run (und IAP) akzeptieren fuer private Dienste KEIN Zugriffstoken, sondern ein
+// ID-Token, dessen Zielgruppe (aud) die Dienst-URL ist. Dienstkonto: signierte Behauptung
+// mit dem Anspruch target_audience gegen den Token-Endpunkt tauschen, die Antwort traegt
+// "id_token". GCE: der Metadatenserver stellt es unter .../identity?audience=URL aus und
+// liefert das nackte JWT. Nutzer-Zugangsdaten (Refresh-Token) koennen kein ID-Token fuer
+// eine fremde Zielgruppe ausstellen -> 0.
+
+// Antwort des Token-Endpunkts {"id_token":"eyJ..."} -> GCPToken (accessToken = das ID-Token).
+// Ein ID-Token laeuft nach einer Stunde ab; "exp" im JWT wird nicht gelesen.
+pub fn GCPIDTokenParseResponse(json: int64): GCPToken {
+    var t: GCPToken;
+    t.accessToken := 0; t.tokenLen := 0; t.expiresAt := 0; t.tokenType := 0;
+    if (json == 0) { return t; }
+    var jl: int64 := oauthStrLen(json);
+    t.accessToken := oauthJSONExtract(json, jl, "id_token" as int64);
+    if (t.accessToken != 0) { t.tokenLen := oauthStrLen(t.accessToken); }
+    t.expiresAt := Now() + 3300;
+    t.tokenType := oauthStrDup("Bearer" as int64);
+    return t;
+}
+
+pub fn GCPIDTokenFromServiceAccount(sa: GCPServiceAccount, audience: int64): GCPToken {
+    var t: GCPToken;
+    t.accessToken := 0; t.tokenLen := 0; t.expiresAt := 0; t.tokenType := 0;
+    var jwt: int64 := GCPBuildIDTokenJWT(sa, audience, Now());
+    if (jwt == 0) { return t; }
+    var jwtLen: int64 := oauthStrLen(jwt);
+    var grantType: int64 := "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=" as int64;
+    var gtLen: int64     := oauthStrLen(grantType);
+    var bodyLen: int64   := gtLen + jwtLen;
+    var body: int64      := alloc(bodyLen + 1);
+    var i: int64 := 0;
+    while (i < gtLen)  { poke8(body + i, peek8(grantType + i)); i := i + 1; }
+    var j: int64 := 0;
+    while (j < jwtLen) { poke8(body + i, peek8(jwt + j)); i := i + 1; j := j + 1; }
+    poke8(body + bodyLen, 0);
+    var respJSON: int64 := oauthPost(body, bodyLen);
+    free(body, bodyLen + 1);
+    GCPJWTFree(jwt);
+    t := GCPIDTokenParseResponse(respJSON);
+    if (respJSON != 0) { free(respJSON, oauthStrLen(respJSON) + 1); }
+    return t;
+}
+
+// Pfad der Metadaten-Anfrage fuer ein ID-Token: die Zielgruppe wird prozentkodiert
+// (alles ausser Buchstaben, Ziffern, - _ . ~). alloc'd.
+pub fn GCPIDTokenMetadataPath(audience: int64): int64 {
+    var pfx: int64 := "/computeMetadata/v1/instance/service-accounts/default/identity?audience=" as int64;
+    var pl: int64 := oauthStrLen(pfx);
+    var al: int64 := oauthStrLen(audience);
+    var out: int64 := alloc(pl + al * 3 + 1);
+    var w: int64 := 0;
+    var i: int64 := 0;
+    while (i < pl) { poke8(out + w, peek8(pfx + i)); w += 1; i += 1; }
+    var hex: int64 := "0123456789ABCDEF" as int64;
+    i := 0;
+    while (i < al) {
+        var c: int64 := peek8(audience + i) & 0xFF;
+        var plain: int64 := 0;
+        if (c >= 48 && c <= 57) { plain := 1; }
+        if (c >= 65 && c <= 90) { plain := 1; }
+        if (c >= 97 && c <= 122) { plain := 1; }
+        if (c == 45 || c == 95 || c == 46 || c == 126) { plain := 1; }
+        if (plain == 1) { poke8(out + w, c); w += 1; }
+        else {
+            poke8(out + w, 37); poke8(out + w + 1, peek8(hex + (c >> 4))); poke8(out + w + 2, peek8(hex + (c & 15)));
+            w += 3;
+        }
+        i += 1;
+    }
+    poke8(out + w, 0);
+    return out;
+}
+
+pub fn GCPIDTokenFromMetadata(audience: int64): GCPToken {
+    var t: GCPToken;
+    t.accessToken := 0; t.tokenLen := 0; t.expiresAt := 0; t.tokenType := 0;
+    var path: int64 := GCPIDTokenMetadataPath(audience);
+    var jwt: int64 := oauthMetadataGet(path);
+    free(path, oauthStrLen(path) + 1);
+    if (jwt == 0) { return t; }
+    // nur ein JWT (drei Teile, mit eyJ beginnend) ist ein ID-Token; eine Fehlerseite nicht
+    if (peek8(jwt) != 101 || peek8(jwt + 1) != 121 || peek8(jwt + 2) != 74) { free(jwt, oauthStrLen(jwt) + 1); return t; }
+    t.accessToken := jwt; t.tokenLen := oauthStrLen(jwt);
+    t.expiresAt := Now() + 3300;
+    t.tokenType := oauthStrDup("Bearer" as int64);
     return t;
 }

@@ -172,7 +172,10 @@ fi
 # Laut statt still: `@g` auf ein Global, dessen Anfangswert nicht in ein Wort
 # passt (Merker, #2239), wird abgewiesen — ein Schreibzugriff ueber den Zeiger
 # setzte den Merker nicht, das Programm braeche spaeter falsch mit ILL ab.
-printf '%s' 'var g: int64 := 5000000000; fn main(): int64 { var p: int64 := @g; return 0; }' > "$TMP/m.lyx"
+# p wird GELESEN (return p): eine nie gelesene Variable raeumt deadCodeElimination
+# seit #3145 samt ihrer Adressbildung ab, und mit ihr die Abweisung -- der Test
+# durfte nicht davon abhaengen, dass die tote Zuweisung stehen bleibt.
+printf '%s' 'var g: int64 := 5000000000; fn main(): int64 { var p: int64 := @g; return p; }' > "$TMP/m.lyx"
 if (cd "$ROOT" && timeout 200 "$LYXC" --std-path="$ROOT" "$TMP/m.lyx" --target=esp32 -o "$TMP/m.elf" >"$TMP/m.log" 2>&1); then
   echo "FAIL global_merker_laut: @g auf 64-Bit-Global wurde still uebersetzt"; FAIL=$((FAIL+1))
 elif grep -q "#3157" "$TMP/m.log"; then

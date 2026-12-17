@@ -178,6 +178,10 @@ pub con PARAM_FLAG_CON: int64 := 1; // NK_PARAM.iv bit 0: parameter is read-only
 // Schluesselwort wie `flat`/`packed` (#1084): es gilt nur unmittelbar vor dem
 // Parameternamen und bleibt anderswo ein gewoehnlicher Bezeichner.
 pub con PARAM_FLAG_REF: int64 := 2;
+// #3311: NK_PARAM.iv Bit 2 — `@formatstring` vor dem Parameter: der Parameter ist
+// ein Format im Sinne von StrFormat (%s %d %x %0Nx %%). sema prueft Literal-
+// Formate am Aufruf wie bei StrFormat (#3175).
+pub con PARAM_FLAG_FORMAT: int64 := 4;
 
 // WP-AS-01: NK_AT_DIRECTIVE kind-Konstanten (iv-Wert in AT_DIRECTIVE-Knoten)
 pub con AT_DIR_IO_CHECK:     int64 := 0; // @io_check(bool)
@@ -1071,6 +1075,7 @@ pub type Parser = class {
       EPrintStrLn("    @big_endian @little_endian @capabilities @uses_caller_cap @cap @jni @lifecycle"c);
       EPrintStrLn("    @critical @dal @wcet @stack_limit @integrity @flight_crit"c);
       EPrintStrLn("    @description @author @copyright @version @operation"c);
+      EPrintStrLn("    @formatstring (nur unmittelbar vor einem Parameter, #3311)"c);
       EPrintStrLn("    @io_check @overflow_check @bounds_check @debug_info @optimization_level"c);
       return;
     }
@@ -4001,6 +4006,15 @@ pub type Parser = class {
 
   fn _parseParam(): int64 {
     var ti: int64 := self.cur;
+    // #3311: `@formatstring` markiert den Formatparameter. Das Attribut steht
+    // NUR hier; an einer Funktion ist es weiterhin ein unbekanntes Attribut.
+    var isFormat: int64 := 0;
+    while (self.Check(TK_AT) != 0 && self.TokKind(self.cur + 1) == TK_IDENT
+           && self._tokTextEq(self.cur + 1, "formatstring"c) != 0) {
+      self.Advance();
+      self.Advance();
+      isFormat := 1;
+    }
     // WP-AS-12: optional "con" qualifier before parameter name
     var isCon: int64 := 0;
     if (self.Match(TK_CON) != 0) { isCon := 1; }
@@ -4030,6 +4044,7 @@ pub type Parser = class {
     var pflags: int64 := 0;
     if (isCon != 0) { pflags := pflags | PARAM_FLAG_CON; }
     if (isRef != 0) { pflags := pflags | PARAM_FLAG_REF; }   // #1528
+    if (isFormat != 0) { pflags := pflags | PARAM_FLAG_FORMAT; }   // #3311
     if (pflags != 0) { self._siv(n, pflags); }
     // WP-MEM-05: optional default value: param: Type = expr
     if (self.Check(TK_EQ1) != 0) {
@@ -6916,8 +6931,10 @@ pub type Parser = class {
   // Ist der Operand n ein Name eines Parameters oder einer lokalen Variable
   // (#3161), ein Feld `self.f` (#3277) oder ein Aufruf `self.M()` (#3277) der
   // Vorlage mit einem eingeschraenkten Typparameter als Typ bzw. Rueckgabetyp?
-  // Nicht erfasst (still): Felder und Methoden einer Elternklasse, andere
-  // Empfaenger als `self`, freie Aufrufe.
+  // #3388: andere Empfaenger vom Typ der Vorlage (`o.v`, `o.Hol()`) sind erfasst.
+  // Nicht erfasst: Felder und Methoden einer Elternklasse (eine Vorlage kann nicht
+  // von einer generischen Klasse erben, #2134 -- ein Elternfeld ist nie vom Typ T)
+  // und freie Aufrufe (ein Aufruf liefert einen festen Typ, nie T).
   fn _gtOperandAufT(nd: int64, sb: int64, start: int64, end: int64, tpHead: int64, n: int64): int64 {
     if (n < 0) { return 0; }
     var nk: int64 := self._gtRf(nd, n, 0);
@@ -6940,7 +6957,24 @@ pub type Parser = class {
     if (nk == NK_FIELD) { recv := self._gtRf(nd, n, NODE_OFF_C0); want := NK_FIELD_DECL; }
     if (nk == NK_CALL && self._gtRf(nd, n, NODE_OFF_IVAL) == 1) { recv := self._gtRf(nd, n, NODE_OFF_C0); want := NK_FUNC_DECL; typOff := NODE_OFF_C1; }
     if (recv < 0 || self._gtRf(nd, recv, 0) != NK_IDENT) { return 0; }
-    if (self._gtSeq(self._gtRn(nd, sb, recv), self._gtRl(nd, recv), "self"c, 4) == 0) { return 0; }
+    if (self._gtSeq(self._gtRn(nd, sb, recv), self._gtRl(nd, recv), "self"c, 4) == 0) {
+      // #3388: ein anderer Empfaenger -- ein Parameter oder eine lokale Variable,
+      // die vom Typ der Vorlage SELBST ist (`o.v + o.v` mit `o: Box<T>`). Feld und
+      // Methode stehen dann in derselben Vorlage wie bei `self`. Andere Klassen
+      // als Empfaenger deckt die Klassenregel in sema (#3161) ab.
+      var rj: int64 := start + 1;
+      var eigen: int64 := 0;
+      while (rj < end && eigen == 0) {
+        var rk: int64 := self._gtRf(nd, rj, 0);
+        if ((rk == NK_PARAM || rk == NK_VAR_DECL) && self._gtSeq(self._gtRn(nd, sb, rj), self._gtRl(nd, rj), self._gtRn(nd, sb, recv), self._gtRl(nd, recv)) != 0) {
+          var rty: int64 := self._gtRf(nd, rj, NODE_OFF_C0);
+          if (rty >= 0 && self._gtRf(nd, rty, 0) == NK_TYPE_NAME
+              && self._gtSeq(self._gtRn(nd, sb, rty), self._gtRl(nd, rty), self._gtRn(nd, sb, start), self._gtRl(nd, start)) != 0) { eigen := 1; }
+        }
+        rj += 1;
+      }
+      if (eigen == 0) { return 0; }
+    }
     var m: int64 := start;
     while (m < end) {
       if (self._gtRf(nd, m, 0) == want && self._gtSeq(self._gtRn(nd, sb, m), self._gtRl(nd, m), np, nl) != 0) {
@@ -7004,8 +7038,37 @@ pub type Parser = class {
           q += 1;
         }
         if (idecl < 0) {
-          self._gtErr(errNode, "#3275: Einschraenkung nennt ein Interface, das nicht in der Unit der Vorlage steht (nur dort pruefbar): "c, cp, cl);
-          return;
+          // #3388: das Interface steht in einer DRITTEN Unit (die Unit der Vorlage
+          // importiert sie). Gesucht wird in allen registrierten Units; genau ein
+          // Treffer gilt, zwei verschiedene Interfaces gleichen Namens sind nicht
+          // zu entscheiden und bleiben laut.
+          var gAnz: int64 := 0;
+          var gi: int64 := 0;
+          while (gi < _gvN) {
+            var gr2: int64 := _gvBuf + gi * GV_REC_SZ;
+            if (gr2 != rv) {
+              var gN: int64 := peek64(gr2 + 16);
+              var gS: int64 := peek64(gr2 + 24);
+              var gC: int64 := peek64(gr2 + 80);
+              var gq: int64 := 0;
+              while (gq < gC) {
+                if (self._gtRf(gN, gq, 0) == NK_TYPE_DECL && self._gtSeq(self._gtRn(gN, gS, gq), self._gtRl(gN, gq), cp, cl) != 0) {
+                  gAnz += 1;
+                  sN := gN; sS := gS; idecl := gq;
+                }
+                gq += 1;
+              }
+            }
+            gi += 1;
+          }
+          if (gAnz > 1) {
+            self._gtErr(errNode, "#3275: Einschraenkung nennt ein Interface, das mehrere importierte Units gleichnamig deklarieren (nicht entscheidbar): "c, cp, cl);
+            return;
+          }
+          if (gAnz == 0) {
+            self._gtErr(errNode, "#3275: Einschraenkung nennt ein Interface, das nicht in der Unit der Vorlage und in keiner geparsten Unit steht (nur aus Quelle pruefbar): "c, cp, cl);
+            return;
+          }
         }
         var adecl: int64 := self._gtDeclSuche(ap, al);
         if (adecl < 0) {

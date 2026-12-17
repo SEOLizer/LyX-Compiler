@@ -651,7 +651,27 @@ var _irOvfAn: int64 := 0;
 pub fn IrOvfZielUnterstuetzt(ziel: int64): int64 {
   if ziel == LYX_TC_ARM64 || ziel == LYX_TC_LINUX_RISCV64 { return 1; }
   if ziel == LYX_TC_MACOS_ARM64 || ziel == LYX_TC_WINDOWS_ARM64 || ziel == LYX_TC_ANDROID_ARM64 { return 1; }
+  // #3389: wasm32 (IRO_PANIC = `unreachable`, die Laufzeit wirft) und lyxos
+  // (IRO_PANIC = Meldung + exit(1) im Kernel-Aufruf). Es fehlen mit Absicht
+  // xtensa und arm-cm/cm4: sie rechnen mit 32-Bit-Registern (der int64-Wert
+  // passt dort nicht einmal als Konstante, #2237) -- die 64-Bit-Formeln
+  // von _irOvfPruefe prueften etwas anderes als die Sprache verspricht, und
+  // xtensa weist IRO_PANIC beim UEBERSETZEN ab. Diese drei weist lyxc.lyx laut ab.
+  if ziel == LYX_TC_WASM32 || ziel == LYX_TC_LYXOS { return 1; }
   return 0;
+}
+
+// #3389: Stand von @overflow_check an der Deklaration `fd` -- die Direktiven der
+// Datei (Kette ab `head`) in Textreihenfolge bis dorthin. Dieselbe Rechnung wie
+// cg_ovfStandBei auf x86; die beiden muessen uebereinstimmen.
+fn _irOvfStandBei(lw: IRLower, head: int64, fd: int64): int64 {
+  var st: int64 := 0;
+  var cur: int64 := head;
+  while cur >= 0 && cur != fd {
+    if lw.nodeKind(cur) == NK_AT_DIRECTIVE && lw.nodeIVal(cur) == 1 { st := lw.nodeC0(cur); }
+    cur := lw.nodeNext(cur);
+  }
+  return st;
 }
 
 // #3236: Ist der Operand uint64? Dieselbe Entscheidung wie cg_isU64Expr auf
@@ -1558,6 +1578,13 @@ pub type IRLower = class {
   deferBuf:   int64;
   deferCount: int64;
   deferCap:   int64;
+  // #3387: Freigaben lokaler Arrays am Blockende (siehe _arrImplFrei). Ein Eintrag
+  // in deferBuf ist dann NEGATIV: -(Nummer + 2) in arrFreiTab, je Eintrag
+  // {Slot, Art (1 fest [N]T aus der Freiliste, 2 dynamisch), Groesse}.
+  arrBody:    int64;   // Rumpf der gerade gesenkten Funktion fuer die Fluchtanalyse, -1 = keine
+  arrFreiTab: int64;
+  arrFreiN:   int64;
+  arrFreiCap: int64;
 
   // WP-2.1: Generic monomorphization support
   // Override function name used by _addFunc when lowering a specialization
@@ -1910,6 +1937,10 @@ pub type IRLower = class {
     self.deferCap   := 32;
     self.deferBuf   := alloc(32 * 8);
     self.deferCount := 0;
+    self.arrBody    := 0 - 1;   // #3387
+    self.arrFreiCap := 32;
+    self.arrFreiTab := alloc(32 * 24);
+    self.arrFreiN   := 0;
     // WP-2.1: generics
     self.overrideFuncName    := 0;
     self.overrideFuncNameLen := 0;
@@ -2023,15 +2054,6 @@ pub type IRLower = class {
     self.irLyuSeenCap := 32;        // #2142
     self.irLyuSeen := alloc(self.irLyuSeenCap * 16);
     self.irLyuSeenN := 0;
-  }
-  
-  // Helper function to call IRModule methods via vtable
-  // Since we're storing the pointer directly, we need to find the vtable and methods
-  fn initIRHelper(ptr: int64) {
-    // The IRModule has a vtable at offset 0, methods at vtable[0], vtable[1], etc.
-    // addFunc is method #X, getFuncCount is method #Y
-    // We can't easily call them directly without knowing the vtable layout
-    // For now, we'll just use raw memory access
   }
   
   // Helper: add function directly to IRModule via raw memory
@@ -2586,11 +2608,14 @@ pub type IRLower = class {
 
   // #3360: die Felder einer Deklaration, Basisklassen zuerst (wie das Layout).
   // `first` zaehlt, ob schon ein Feld ausgegeben wurde (Trennzeichen).
-  fn _inspFeldListe(d: int64, arg0: int64, synBuf: int64, first: int64): int64 {
+  fn _inspFeldListe(d: int64, arg0: int64, synBuf0: int64, first: int64, lvl: int64): int64 {
+    // #3389: je Schachtelungstiefe ein eigener eingeschobener Knoten (der innere
+    // Feldknoten hat den aeusseren als Basis); synBuf0 ist der Puffer, 88 Byte je Stufe.
+    var synBuf: int64 := synBuf0 + lvl * 88;
     var pn: int64 := self.nodeC2(d);
     if (pn >= 0) {
       var b: int64 := self._findTypeDecl(self.nodeSVal(pn), self.nodeSLen(pn));
-      if (b >= 0) { first := self._inspFeldListe(b, arg0, synBuf, first); }
+      if (b >= 0) { first := self._inspFeldListe(b, arg0, synBuf0, first, lvl); }
     }
     var fd: int64 := self.nodeC0(d);
     while (fd >= 0) {
@@ -2610,8 +2635,21 @@ pub type IRLower = class {
       poke64(synBuf + NODE_OFF_SVAL, (self.nodeSVal(fd) as int64) - (self.src as int64));
       poke64(synBuf + NODE_OFF_SLEN, self.nodeSLen(fd));
       poke64(synBuf + NODE_OFF_ISPUB, 0);
-      var fk: int64 := GEN_SYN_BASIS;
-      if (self._inspAggregat(self.nodeC0(fd)) != 0) {
+      var fk: int64 := GEN_SYN_BASIS + lvl;
+      // #3389: ein struct-WERTIGES Feld wird ausgegeben statt als Adresse. Eine
+      // Klasse bleibt `<Adresse N>` (sie kann auf sich zeigen); die Tiefe ist
+      // auf vier Stufen begrenzt (der Puffer in _inspFelder).
+      var inSub: int64 := 0 - 1;
+      if (lvl < 3 && self._inspAggregat(self.nodeC0(fd)) != 0) {
+        inSub := self._inspStruktur(self.nodeC0(fd));
+        // Struct: `struct X {..}` (NK_STRUCT_DECL) oder `type X = struct {..}` (Bit 4).
+        if (inSub >= 0 && self.nodeKind(inSub) != NK_STRUCT_DECL && (self.nodeIVal(inSub) & 16) == 0) { inSub := 0 - 1; }
+      }
+      if (inSub >= 0) {
+        self._inspText("{"c, 1);
+        self._inspFeldListe(inSub, fk, synBuf0, 0, lvl + 1);
+        self._inspText("}"c, 1);
+      } else if (self._inspAggregat(self.nodeC0(fd)) != 0) {
         self._inspText("<Adresse "c, 9);
         self._inspZahl(self.lowerExpr(fk));
         self._inspText(">"c, 1);
@@ -2633,8 +2671,8 @@ pub type IRLower = class {
   fn _inspFelder(arg0: int64, d: int64) {
     var svB: int64 := self.genSynBuf;
     var svN: int64 := self.genSynN;
-    self.genSynBuf := alloc(88);
-    self.genSynN := 0;
+    self.genSynBuf := alloc(88 * 12);   // #3389: vier Schachtelungsstufen + Platz fuer weitere
+    self.genSynN := 4;
     var lEnde: int64 := self.genLabel();
     if (self.nodeKind(d) == NK_TYPE_DECL) {
       // Klasse: noch nicht belegt (Zeiger 0) -> `<Adresse 0>`
@@ -2647,7 +2685,7 @@ pub type IRLower = class {
       self.irEmitLabel(lObj);
     }
     self._inspText("{"c, 1);
-    self._inspFeldListe(d, arg0, self.genSynBuf, 0);
+    self._inspFeldListe(d, arg0, self.genSynBuf, 0, 0);
     self._inspText("}"c, 1);
     self.irEmitLabel(lEnde);
     self.genSynBuf := svB;
@@ -2723,6 +2761,7 @@ pub type IRLower = class {
     self.tempCount += 1;
     if (p >= self.localCount) { self.localCount := p + 1; }
     self._slotBelegt(p);   // #2270
+    self._slotDeklariert(p);   // #3145
     self.paramCount += 1;
     return p;
   }
@@ -2750,7 +2789,8 @@ pub type IRLower = class {
   // physisch ab; ohne Satz (.lyu, Backend ohne Umstellung) bleibt es beim
   // eigenen Slot je Temp.
   fn _slotRecNeu(): int64 {
-    var r: int64 := alloc(48);
+    var r: int64 := alloc(56);
+    poke64(r + IR_SLOT_OFF_DECL, alloc(64));   // #3145
     poke64(r + IR_SLOT_OFF_TOP, 0);
     poke64(r + IR_SLOT_OFF_ANZ, 0);
     poke64(r + IR_SLOT_OFF_CAP, 64);
@@ -2769,8 +2809,11 @@ pub type IRLower = class {
       while nc <= t { nc := nc * 2; }
       var nm: int64 := alloc(nc * 8);
       var nr: int64 := alloc(nc * 8);
+      var nd: int64 := alloc(nc);
       memcpy(nm, peek64(r + IR_SLOT_OFF_MAP), cap * 8);
       memcpy(nr, peek64(r + IR_SLOT_OFF_REL), cap * 8);
+      memcpy(nd, peek64(r + IR_SLOT_OFF_DECL), cap);
+      poke64(r + IR_SLOT_OFF_DECL, nd);
       poke64(r + IR_SLOT_OFF_MAP, nm);
       poke64(r + IR_SLOT_OFF_REL, nr);
       poke64(r + IR_SLOT_OFF_CAP, nc);
@@ -2778,9 +2821,20 @@ pub type IRLower = class {
     var ph: int64 := peek64(r + IR_SLOT_OFF_TOP);
     poke64(peek64(r + IR_SLOT_OFF_MAP) + t * 8, ph);
     poke64(peek64(r + IR_SLOT_OFF_REL) + t * 8, 0 - 1);
+    poke8(peek64(r + IR_SLOT_OFF_DECL) + t, 0);
     poke64(r + IR_SLOT_OFF_TOP, ph + 1);
     if ph + 1 > peek64(r + IR_SLOT_OFF_ANZ) { poke64(r + IR_SLOT_OFF_ANZ, ph + 1); }
     if t + 1 > peek64(r + IR_SLOT_OFF_VIRT) { poke64(r + IR_SLOT_OFF_VIRT, t + 1); }
+  }
+
+  // #3145: Slot t ist eine vom Nutzer deklarierte Variable (oder ein
+  // Parameter) -- im Gegensatz zu Temps und den Argumentbloecken, die der
+  // Aufrufer implizit liest. Nur solche Slots darf ir_optimize als Variable
+  // behandeln (Kopienweitergabe, tote Zuweisung).
+  fn _slotDeklariert(t: int64) {
+    var r: int64 := self.slotRec;
+    if r == 0 { return; }
+    poke8(peek64(r + IR_SLOT_OFF_DECL) + t, 1);
   }
 
   fn _slotTop(): int64 {
@@ -3297,7 +3351,17 @@ pub type IRLower = class {
     // gelesen etwa 1e-322 ist. Gemessen auf arm64; der x86-Schnellweg geht
     // nicht ueber diese Stelle und war deshalb schon richtig.
     if k == NK_INDEX {
-      if self._isSimdExpr(self.nodeC0(expr)) == 0 { return 0; }
+      if self._isSimdExpr(self.nodeC0(expr)) == 0 {
+        // #3383: Element eines `[N]f32`/`[N]f64` (Local oder Strukturfeld):
+        // der Elementtyp entscheidet. Bis hierher galt es als Ganzzahl, und
+        // `v.f[1] as f64` wandelte das Bitmuster (rohe f64-Bits statt 2.5);
+        // x86 (cg_isF64Expr) kennt die Herkunft.
+        var ixTn2: int64 := self._exprTypeNode(expr);
+        if ixTn2 >= 0 && self.nodeKind(ixTn2) == NK_TYPE_NAME {
+          return self._istGleitTypName(self.nodeSVal(ixTn2), self.nodeSLen(ixTn2));
+        }
+        return 0;
+      }
       if (self._simdBytesExpr(self.nodeC0(expr)) & IR_SIMD_GANZ) != 0 { return 0; }
       return 1;
     }
@@ -5524,6 +5588,15 @@ pub type IRLower = class {
     if (self.seq(fname, fnlen, "Inspect", 7)) {
       if (arg0 >= 0) {
         var inArt: int64 := self._printArt(arg0);
+        // #3389: wasm32 und xtensa haben kein FloatToStr (Builtin 403); die Meldung
+        // des Backends nannte nur die Builtin-Nummer. Hier steht, was fehlt.
+        if (inArt == 2 && (self.target == LYX_TC_WASM32 || self.target == LYX_TC_XTENSA)) {
+          Print("lyxc: --target="c);
+          Print(self._targetName());
+          PrintLn(": Inspect(f64/f32) gibt es auf diesem Ziel nicht -- es hat kein FloatToStr (Builtin 403, #3389)."c);
+          PrintLn("  Ein Abbruch statt einer Ausgabe, die nicht stimmt: das Ziel kann die Zahl nicht in Text wandeln."c);
+          exit(1);
+        }
         var inAgg: int64 := 0;
         var inNm: pchar := "?"c;
         var inNl: int64 := 1;
@@ -5540,7 +5613,54 @@ pub type IRLower = class {
         self._inspText(inBuf as pchar, inNl + 11);
         var inDecl: int64 := 0 - 1;
         if (inAgg != 0) { inDecl := self._inspStruktur(self._localTypeNode(inNm, inNl)); }
-        if (inDecl >= 0) {
+        // #3389: festes Array `[N]T` mit Skalar-Elementen (N <= 16) -- `[4, 5, 6]`.
+        // Dieselbe Regel wie cg_genInspect auf x86. Je Element ein eingeschobener
+        // `a[i]`-Knoten (Literal an Stelle 0, Index an Stelle 1 des Puffers).
+        var inFixN: int64 := 0;
+        if (inAgg != 0 && self.nodeKind(arg0) == NK_IDENT) {
+          var inAt: int64 := self._localTypeNode(inNm, inNl);
+          if (inAt >= 0 && self.nodeKind(inAt) == NK_TYPE_ARRAY_FIXED) {
+            var inSz: int64 := self.nodeC1(inAt);
+            if (inSz >= 0 && self.nodeKind(inSz) == NK_LIT_INT && self.nodeIVal(inSz) >= 1 && self.nodeIVal(inSz) <= 16
+                && self._inspAggregat(self.nodeC0(inAt)) == 0) { inFixN := self.nodeIVal(inSz); }
+          }
+        }
+        if (inFixN > 0) {
+          var iaB: int64 := self.genSynBuf;
+          var iaN: int64 := self.genSynN;
+          self.genSynBuf := alloc(88 * 12);
+          self.genSynN := 2;
+          var iaL: int64 := self.genSynBuf;
+          var iaX: int64 := self.genSynBuf + 88;
+          poke64(iaL, NK_LIT_INT);
+          poke64(iaL + NODE_OFF_C0, 0 - 1); poke64(iaL + NODE_OFF_C1, 0 - 1);
+          poke64(iaL + NODE_OFF_C2, 0 - 1); poke64(iaL + NODE_OFF_C3, 0 - 1);
+          poke64(iaL + NODE_OFF_NEXT, 0 - 1); poke64(iaL + NODE_OFF_SVAL, 0);
+          poke64(iaL + NODE_OFF_SLEN, 0); poke64(iaL + NODE_OFF_ISPUB, 0);
+          poke64(iaX, NK_INDEX);
+          poke64(iaX + NODE_OFF_C0, arg0); poke64(iaX + NODE_OFF_C1, GEN_SYN_BASIS);
+          poke64(iaX + NODE_OFF_C2, 0 - 1); poke64(iaX + NODE_OFF_C3, 0 - 1);
+          poke64(iaX + NODE_OFF_NEXT, 0 - 1); poke64(iaX + NODE_OFF_IVAL, 0);
+          poke64(iaX + NODE_OFF_SVAL, 0); poke64(iaX + NODE_OFF_SLEN, 0); poke64(iaX + NODE_OFF_ISPUB, 0);
+          self._inspText("["c, 1);
+          var iaI: int64 := 0;
+          while (iaI < inFixN) {
+            if (iaI > 0) { self._inspText(", "c, 2); }
+            poke64(iaL + NODE_OFF_IVAL, iaI);
+            var iaArt: int64 := self._printArt(GEN_SYN_BASIS + 1);
+            if (iaArt < 0) {
+              Print("lyxc: --target="c);
+              Print(self._targetName());
+              PrintLn(": Inspect kann den Typ der Array-Elemente nicht bestimmen (#3389)."c);
+              exit(1);
+            }
+            self._inspWert(GEN_SYN_BASIS + 1, iaArt);
+            iaI := iaI + 1;
+          }
+          self._inspText("]"c, 1);
+          self.genSynBuf := iaB;
+          self.genSynN := iaN;
+        } else if (inDecl >= 0) {
           self._inspFelder(arg0, inDecl);   // #3360
         } else if (inAgg != 0) {
           self._inspText("<Adresse "c, 9);
@@ -6836,8 +6956,10 @@ pub type IRLower = class {
         var laE: int64 := self.nodeC0(arg0);
         while laE >= 0 { laN := laN + 1; laE := self.nodeNext(laE); }
         laArt := 1;
-      } else if self.nodeKind(arg0) == NK_IDENT {
-        var laT: int64 := self._localTypeNode(self.nodeSVal(arg0), self.nodeSLen(arg0));
+      } else if self.nodeKind(arg0) == NK_IDENT || self.nodeKind(arg0) == NK_FIELD {
+        var laT: int64 := 0 - 1;
+        if self.nodeKind(arg0) == NK_IDENT { laT := self._localTypeNode(self.nodeSVal(arg0), self.nodeSLen(arg0)); }
+        else { laT := self._exprTypeNode(arg0); }   // #3389: Array als Klassenfeld
         if laT >= 0 && self.nodeKind(laT) == NK_TYPE_ARRAY_FIXED {
           var laSz: int64 := self.nodeC1(laT);
           if laSz >= 0 && self.nodeKind(laSz) == NK_LIT_INT { laN := self.nodeIVal(laSz); laArt := 1; }
@@ -11119,11 +11241,12 @@ pub type IRLower = class {
   }
 
   // #3090: Ziele, deren Backend die atomaren Builtins (249..252) emittiert und
-  // die Threads haben koennen: arm64 (alle Familien) und riscv64.
+  // die Threads haben koennen: arm64 (alle Familien), riscv64 und lyxos.
   fn _arenaAtomar(): int64 {
     if self.target == LYX_TC_ARM64 || self.target == LYX_TC_MACOS_ARM64
        || self.target == LYX_TC_ANDROID_ARM64 || self.target == LYX_TC_WINDOWS_ARM64
-       || self.target == LYX_TC_RISCV64 || self.target == LYX_TC_LINUX_RISCV64 { return 1; }
+       || self.target == LYX_TC_RISCV64 || self.target == LYX_TC_LINUX_RISCV64
+       || self.target == LYX_TC_LYXOS { return 1; }   // #3392: emit_lyxos kennt 249..252 (lock cmpxchg/xchg)
     return 0;
   }
 
@@ -11202,8 +11325,9 @@ pub type IRLower = class {
   // cg_emitStructArenaAlloc auf x86 (#1580); freigegeben wird auch dort nicht.
   // Grosse Belegungen (> 256 KiB) gehen weiter direkt an IRO_ALLOC.
   // Auf arm64 und riscv64 nebenlaeufigkeitsfest seit #3090 (_arenaAlloc3090,
-  // atomic_cas); auf den anderen IR-Zielen (lyxos, wasm32, arm_cm, xtensa) noch
-  // nicht -- dort gibt es keine Atomics im Backend bzw. keinen Thread-Pfad.
+  // atomic_cas) und lyxos (#3392); auf den anderen IR-Zielen (wasm32, arm_cm,
+  // xtensa) noch nicht -- dort gibt es keine Atomics im Backend bzw. keinen
+  // Thread-Pfad.
   fn _arenaAlloc(bytes: int64): int64 {
     var n: int64 := (bytes + 15) / 16 * 16;
     if n <= 0 { n := 16; }
@@ -11251,6 +11375,134 @@ pub type IRLower = class {
     return p;
   }
 
+  // #3387: Objekte von `new` und `dispose` auf dem IR-Weg (arm64, riscv64,
+  // lyxos, wasm32, ...). Bis 1.3.5H holte `new` je Objekt ein eigenes IRO_ALLOC
+  // (ein mmap, mindestens eine Seite -- 200.000 new/dispose = 807 MB) und
+  // `dispose` gab nichts zurueck. Jetzt dieselbe Bauart wie auf x86
+  // (cg_emitNewBump, cg_emitFreiPop, cg_emitFreiPush; #1836, #3203) -- die
+  // beiden muessen uebereinstimmen:
+  //   * Freiliste je Groessenklasse (16-Byte-Schritte), die Zelle ist eine
+  //     verdeckte Modulvariable `__lyx_frei_<n>`: 0 = leer, 1 = gesperrt,
+  //     sonst der Kopf, das erste Wort eines freien Blocks ist das Folgewort.
+  //     Anders als auf x86 gibt es KEINE Obergrenze der Klassen (die Zellen
+  //     entstehen je benutztem Wert), ein Objekt bis zur Arena-Grenze kommt
+  //     also zurueck.
+  //   * `new`: erst die Liste (der Block wird dabei GENULLT, ebnf.md sagt
+  //     genullte Felder zu), sonst _arenaAlloc.
+  //   * Wo es Atomics gibt (_arenaAtomar) laeuft die Zelle als Sperre wie auf
+  //     x86 (lock cmpxchg -> atomic_cas 251): ein Treiber-Stapel ohne Sperre
+  //     hat das ABA-Problem. Sonst einfache Zugriffe (kein Thread-Pfad).
+  fn _freiZelle(n: int64): int64 {
+    var nm: int64 := alloc(32);
+    var pre: pchar := "__lyx_frei_"c;
+    var i: int64 := 0;
+    while i < 11 { poke8(nm + i, peek8(pre as int64 + i)); i := i + 1; }
+    var ds: int64 := 0;
+    var v: int64 := n;
+    var tmp: int64 := alloc(24);
+    if v == 0 { poke8(tmp, 48); ds := 1; }
+    while v > 0 { poke8(tmp + ds, 48 + v % 10); ds := ds + 1; v := v / 10; }
+    var k: int64 := 0;
+    while k < ds { poke8(nm + 11 + k, peek8(tmp + ds - 1 - k)); k := k + 1; }
+    var g: int64 := self._versteckteGlobale(nm as pchar, 11 + ds);
+    free(tmp, 24);
+    free(nm, 32);
+    return g;
+  }
+
+  // Block der Groesse n (Vielfaches von 16) -- aus der Freiliste, sonst aus
+  // der Arena. Liefert ein Temp, das nur ueber STORE_LOCAL beschrieben wird.
+  fn _objAlloc(n: int64): int64 {
+    var gz: int64 := self._freiZelle(n);
+    var p: int64 := self.allocTemp();
+    var lLeer: int64 := self.genLabel();
+    var lFertig: int64 := self.genLabel();
+    var art: int64 := self._vmtArt();
+    var h: int64 := 0;
+    var aCell: int64 := 0;
+    if self._arenaAtomar() != 0 {
+      aCell := self.allocTemp();
+      self.irAddInstrDirect(IRO_LOAD_GLOBAL_ADDR, aCell, gz, -1, 0);
+      var lOben: int64 := self.genLabel();
+      self.irEmitLabel(lOben);
+      h := self._rufArg(249, aCell, 0 - 1, 0 - 1);                        // atomic_load
+      self.irAddInstrDirect(IRO_BR_FALSE, -1, h, -1, lLeer);               // 0 = leer
+      var eins: int64 := self._konst(1);
+      var gesp: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_CMP_EQ, gesp, h, eins, 0);
+      self.irAddInstrDirect(IRO_BR_TRUE, -1, gesp, -1, lOben);             // gesperrt: warten
+      var alt: int64 := self._rufArg(251, aCell, h, self._konst(1));       // atomic_cas -> alter Wert
+      var gl: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_CMP_EQ, gl, alt, h, 0);
+      self.irEmitBrFalse(gl, lOben);                                       // ein anderer war schneller
+      var nxt: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_LOAD_FIELD, nxt, h, 0, art);               // Folgewort
+      var u: int64 := self._rufArg(250, aCell, nxt, 0 - 1);                // atomic_store: entsperrt
+    } else {
+      h := self.allocTemp();
+      self.irAddInstrDirect(IRO_LOAD_GLOBAL, h, gz, -1, 0);
+      self.irAddInstrDirect(IRO_BR_FALSE, -1, h, -1, lLeer);
+      var nxt2: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_LOAD_FIELD, nxt2, h, 0, art);
+      self.irAddInstrDirect(IRO_STORE_GLOBAL, gz, nxt2, -1, 0);
+    }
+    // Wiederverwendeter Block: nullen (Frischer Arena-Speicher ist schon null).
+    var zi: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_STORE_LOCAL, zi, self._konst(0), -1, 0);
+    var nT: int64 := self._konst(n);
+    var lZ: int64 := self.genLabel();
+    var lZEnde: int64 := self.genLabel();
+    self.irEmitLabel(lZ);
+    var zEnde: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_CMP_LT, zEnde, zi, nT, 0);
+    self.irEmitBrFalse(zEnde, lZEnde);
+    var zAdr: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_ADD, zAdr, h, zi, 0);
+    self.irAddInstrDirect(IRO_STORE_FIELD, 0, self._konst(0), zAdr, 0);   // 8 Byte
+    var zNeu: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_ADD, zNeu, zi, self._konst(8), 0);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, zi, zNeu, -1, 0);
+    self.irEmitJmp(lZ);
+    self.irEmitLabel(lZEnde);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, p, h, -1, 0);
+    self.irEmitJmp(lFertig);
+    self.irEmitLabel(lLeer);
+    var blk: int64 := self._arenaAlloc(n);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, p, blk, -1, 0);
+    self.irEmitLabel(lFertig);
+    return p;
+  }
+
+  // Gegenstueck: Block ptr (nicht null) der Groesse n in die Freiliste legen.
+  fn _objFrei(ptr: int64, n: int64) {
+    var gz: int64 := self._freiZelle(n);
+    var lEnde: int64 := self.genLabel();
+    self.irAddInstrDirect(IRO_BR_FALSE, -1, ptr, -1, lEnde);               // dispose null
+    var art: int64 := self._vmtArt();
+    if self._arenaAtomar() != 0 {
+      var aCell: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_LOAD_GLOBAL_ADDR, aCell, gz, -1, 0);
+      var lOben: int64 := self.genLabel();
+      self.irEmitLabel(lOben);
+      var h: int64 := self._rufArg(249, aCell, 0 - 1, 0 - 1);
+      var gesp: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_CMP_EQ, gesp, h, self._konst(1), 0);
+      self.irAddInstrDirect(IRO_BR_TRUE, -1, gesp, -1, lOben);
+      var alt: int64 := self._rufArg(251, aCell, h, self._konst(1));
+      var gl: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_CMP_EQ, gl, alt, h, 0);
+      self.irEmitBrFalse(gl, lOben);
+      self.irAddInstrDirect(IRO_STORE_FIELD, 0, h, ptr, art);              // Folgewort
+      var u: int64 := self._rufArg(250, aCell, ptr, 0 - 1);                // neuer Kopf, entsperrt
+    } else {
+      var h2: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_LOAD_GLOBAL, h2, gz, -1, 0);
+      self.irAddInstrDirect(IRO_STORE_FIELD, 0, h2, ptr, art);
+      self.irAddInstrDirect(IRO_STORE_GLOBAL, gz, ptr, -1, 0);
+    }
+    self.irEmitLabel(lEnde);
+  }
+
   // #3272: `S[N]` haelt ZEIGER-Slots (ebnf.md, Array mit Struct-Elementtyp);
   // jeder Slot bekommt bei der Deklaration ein frisches Objekt, damit
   // `a[i].x := v` ohne vorheriges Ablegen geht -- wie auf x86 (#1109). Die N
@@ -11277,11 +11529,28 @@ pub type IRLower = class {
   // #2147: `bytes` Byte ab src wortweise nach dst kopieren (dst existiert).
   fn _structKopieNach(dst: int64, src: int64, bytes: int64) {
     var w: int64 := 0;
-    while w * 8 < bytes {
+    while w * 8 + 8 <= bytes {
       var t: int64 := self.allocTemp();
       self.irAddInstrDirect(IRO_LOAD_FIELD, t, src, w * 8, 0);
       self.irAddInstrDirect(IRO_STORE_FIELD, w * 8, t, dst, 0);
       w := w + 1;
+    }
+    // #3383: Rest unter acht Byte GENAU kopieren (4/2/1). Ein Struct von 12
+    // Byte als Element eines Arrays lag mit Schrittweite 12; die gerundete
+    // Kopie ueberschrieb die ersten vier Byte des Nachbarn bzw. schrieb am
+    // Blockende hinter die Belegung. x86 kopiert mit rep movsb genau.
+    var o: int64 := w * 8;
+    var rest: int64 := bytes - o;
+    var br: int64 := 4;
+    while br >= 1 {
+      if rest >= br {
+        var t2: int64 := self.allocTemp();
+        self.irAddInstrDirect(IRO_LOAD_FIELD, t2, src, o, br);
+        self.irAddInstrDirect(IRO_STORE_FIELD, o, t2, dst, br);
+        o := o + br;
+        rest := rest - br;
+      }
+      br := br / 2;
     }
   }
 
@@ -12419,12 +12688,17 @@ pub type IRLower = class {
   fn _lenFeldArray(expr: int64): int64 {
     if self.nodeKind(expr) != NK_FIELD { return 0; }
     var lbn: int64 := self.nodeC0(expr);
-    if lbn < 0 || self.nodeKind(lbn) != NK_IDENT { return 0; }
+    if lbn < 0 { return 0; }
+    // #3389: auch `k.items.len` -- ein Array als Klassenfeld. _exprTypeNode
+    // kennt den Feldtyp ueber _fieldTypeNodeIn.
+    if self.nodeKind(lbn) != NK_IDENT && self.nodeKind(lbn) != NK_FIELD { return 0; }
     var lnOk: int64 := 0;
     if self.seq(self.nodeSVal(expr), self.nodeSLen(expr), "len", 3) { lnOk := 1; }
     if self.seq(self.nodeSVal(expr), self.nodeSLen(expr), "length", 6) { lnOk := 1; }
     if lnOk == 0 { return 0; }
-    var lt: int64 := self._localTypeNode(self.nodeSVal(lbn), self.nodeSLen(lbn));
+    var lt: int64 := 0 - 1;
+    if self.nodeKind(lbn) == NK_IDENT { lt := self._localTypeNode(self.nodeSVal(lbn), self.nodeSLen(lbn)); }
+    else { lt := self._exprTypeNode(lbn); }
     if lt < 0 { return 0; }
     var lk: int64 := self.nodeKind(lt);
     if lk == NK_TYPE_ARRAY_FIXED || lk == NK_TYPE_ARRAY { return 1; }
@@ -12676,9 +12950,8 @@ pub type IRLower = class {
       hasVmt := self._tregHasVmtG(g);
       if hasVmt != 0 { sz := sz + self._vmtBytes(); }   // type-id-Slot @ Offset 0
     }
-    var szTemp: int64 := self.allocTemp();
-    self.irAddInstrDirect(IRO_CONST_INT, szTemp, -1, -1, sz);
-    self.irAddInstrDirect(IRO_ALLOC, dest, szTemp, -1, 0);
+    // #3387: aus der Freiliste bzw. der Arena statt je Objekt ein mmap (_objAlloc).
+    dest := self._objAlloc((sz + 15) / 16 * 16);
     if hasVmt != 0 {
       // type-id (= globaler Registry-Index g) nach obj[0] schreiben — Laufzeit-Typ für virtuelle Dispatch.
       var tidTemp: int64 := self.allocTemp();
@@ -13046,6 +13319,9 @@ pub type IRLower = class {
     // unbeschriebenen Temp (`con PI := 314159` → 0 auf arm64/riscv).
     else if (k == NK_VAR_DECL || k == NK_CON_DECL) {
       var vdSlot: int64 := self.allocTemp();
+      // #3145: weder @volatile (Bit 1) noch @redundant (Bit 4) -- deren Zugriffe
+      // muessen bleiben, der Optimierer fasst sie nicht als Variable an.
+      if (self.nodeIVal(stmt) & 5) == 0 { self._slotDeklariert(vdSlot); }
       // WP-VOLATILE: @volatile-Local (Parser-Flag VAR_FLAG_VOLATILE=1) → Slot vormerken,
       // damit dessen LOAD_LOCAL nicht von DCE eliminiert wird (MMIO/Hardware-Register).
       if (self.nodeIVal(stmt) & 1) != 0 {
@@ -13099,6 +13375,7 @@ pub type IRLower = class {
         // (wie x86 codegen). 8 Byte/Element (emitLoadIdx/StoreIdx nutzen LSL#3).
         var vdType: int64 := self.nodeC0(stmt);
         if vdType >= 0 && self.nodeKind(vdType) == NK_TYPE_ARRAY_FIXED {
+          self._mehrdimAbweisen(vdType, self.nodeSVal(stmt), self.nodeSLen(stmt));   // #3383
           var vdSzNode: int64 := self.nodeC1(vdType);
           var vdN: int64 := 0;
           if vdSzNode >= 0 && self.nodeKind(vdSzNode) == NK_LIT_INT {
@@ -13111,7 +13388,17 @@ pub type IRLower = class {
             var vdP: int64 := 0 - 1;
             // WP-ALIGN: @align(n) → Boundary aus iv-Bits 8+ (n direkt gespeichert); imm der ALLOC.
             var vdAlign: int64 := (self.nodeIVal(stmt) >> 8) & 0xFFFFFF;
-            if vdAlign <= 16 {
+            // #3387: ein Array, das die Funktion nicht verlassen kann, kommt aus der
+            // Freiliste und geht am Blockende dorthin zurueck (_arrFreiAnmelden).
+            var vdImpl: int64 := 0;
+            if vdAlign <= 16 && self.arrBody >= 0 && self._wertStructBytes(self.nodeC0(vdType)) == 0
+               && (16 + vdN * 8) <= 262144
+               && self._arrFlucht(self.arrBody, self.nodeSVal(stmt), self.nodeSLen(stmt), 0, 0, 0) == 0 {
+              vdImpl := 1;
+            }
+            if vdImpl != 0 {
+              vdP := self._objAlloc((16 + vdN * 8 + 15) / 16 * 16);
+            } else if vdAlign <= 16 {
               // #2157: aus der Arena (16-Byte-ausgerichtet) statt mmap je Aufruf.
               vdP := self._arenaAlloc(16 + vdN * 8);
             } else {
@@ -13131,6 +13418,7 @@ pub type IRLower = class {
             var vdEs: int64 := self._wertStructBytes(self.nodeC0(vdType));
             if vdEs > 0 { self._arrFrischeObjekte(vdP, vdN, vdEs); }
             self.irAddInstrDirect(IRO_STORE_LOCAL, vdSlot, vdP, -1, 0);
+            if vdImpl != 0 { self._arrFreiAnmelden(vdSlot, 1, (16 + vdN * 8 + 15) / 16 * 16); }
           }
         }
         // #1835: dasselbe fuer `var r: TStruct;`. Der Array-Fall daneben bekam
@@ -13166,6 +13454,13 @@ pub type IRLower = class {
                     && (self.seq(self.nodeSVal(vdType), self.nodeSLen(vdType), "Array", 5)
                         || self.seq(self.nodeSVal(vdType), self.nodeSLen(vdType), "array", 5)))) {
           self.irAddInstrDirect(IRO_STORE_LOCAL, vdSlot, self._konst(0), -1, 0);
+          // #3387: der Block entsteht erst im ersten push (IRO_ALLOC) und geht am
+          // Blockende zurueck, wenn der Name den Rahmen nicht verlaesst. Dieser
+          // Zweig steht in der else-if-Kette -- dort einhaengen, nicht davor.
+          if self.arrBody >= 0
+             && self._arrFlucht(self.arrBody, self.nodeSVal(stmt), self.nodeSLen(stmt), 0, 0, 1) == 0 {
+            self._arrFreiAnmelden(vdSlot, 2, 0);
+          }
         }
         else if vdType >= 0 {
           var vdSd: int64 := self._typeNodeToDecl(vdType);
@@ -13269,14 +13564,115 @@ pub type IRLower = class {
   // Block Lowering
   // ------------------------------------------------------------------
   
+  // #3387: Eintrag der Aufschubliste senken. >= 0: der Knoten eines `defer`.
+  // < 0: Freigabe eines lokalen Arrays (_arrImplFrei).
+  fn _deferEintrag(e: int64) {
+    if e >= 0 { self.lowerStmt(e); return; }
+    var rec: int64 := self.arrFreiTab + (0 - e - 2) * 24;
+    var slot: int64 := peek64(rec);
+    var art: int64 := peek64(rec + 8);
+    if art == 1 {
+      // festes `[N]T`: der Block kam aus _objAlloc, geht in dieselbe Freiliste
+      self._objFrei(slot, peek64(rec + 16));
+    } else {
+      // dynamisches Array (push): Block aus IRO_ALLOC, Laenge (cap + 2) * 8 steht
+      // im Kopf. Null (nie gepusht) bleibt liegen.
+      var lEnde: int64 := self.genLabel();
+      self.irAddInstrDirect(IRO_BR_FALSE, -1, slot, -1, lEnde);
+      var cap: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_LOAD_FIELD, cap, slot, 0, 0);
+      var cap2: int64 := self._t1Rechnung(IRO_ADD, cap, self._konst(2));
+      var bytes: int64 := self._t1Rechnung(IRO_SHL, cap2, self._konst(3));
+      var fr: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_FREE, fr, slot, bytes, 0);
+      self.irAddInstrDirect(IRO_STORE_LOCAL, slot, self._konst(0), -1, 0);
+      self.irEmitLabel(lEnde);
+    }
+  }
+
+  // #3387: Ein lokales Array, das den Rahmen nicht verlassen kann, wird am Ende
+  // seines Blocks (und bei return) zurueckgegeben -- wie x86 (cg_arrImplFrei,
+  // cg_genDeferEintrag); die beiden muessen uebereinstimmen. Bis 1.3.5H blieb
+  // jedes `var v: [N]T;` in der Arena (48 Byte je Aufruf bei N = 4) und jedes
+  // `array<T>` als mmap-Block bis zum Programmende liegen.
+  // art 1 = festes Array (Groesse = Bytes des Blocks), 2 = dynamisch ohne Startwert.
+  // Nicht erfasst: break/continue und ein Wurf, der die Funktion verlaesst (dort
+  // laeuft die Freigabe nicht) -- das Array bleibt dann wie bisher liegen.
+  fn _arrFreiAnmelden(slot: int64, art: int64, groesse: int64) {
+    if self.arrFreiN >= self.arrFreiCap {
+      var nc: int64 := self.arrFreiCap * 2;
+      var nb: int64 := alloc(nc * 24);
+      memcpy(nb, self.arrFreiTab, self.arrFreiN * 24);
+      self.arrFreiTab := nb;
+      self.arrFreiCap := nc;
+    }
+    var rec: int64 := self.arrFreiTab + self.arrFreiN * 24;
+    poke64(rec, slot);
+    poke64(rec + 8, art);
+    poke64(rec + 16, groesse);
+    if self.deferCount >= self.deferCap {
+      var dc: int64 := self.deferCap * 2;
+      var db: int64 := alloc(dc * 8);
+      memcpy(db, self.deferBuf, self.deferCount * 8);
+      free(self.deferBuf, self.deferCap * 8);
+      self.deferBuf := db; self.deferCap := dc;
+    }
+    poke64(self.deferBuf + self.deferCount * 8, 0 - self.arrFreiN - 2);
+    self.deferCount += 1;
+    self.arrFreiN += 1;
+  }
+
+  // 1 = der Name `nm` kann die Funktion verlassen (oder: nicht sicher), 0 = nein.
+  // Dieselbe Aufzaehlung wie cg_arrFlucht (x86): erlaubt sind `nm[i]`, `len(nm)`,
+  // `nm.len`/`nm.length`, `dispose nm` und -- fuer dynamische Arrays --
+  // `push(nm, x)`/`pop(nm)`; jede andere Stelle, in der der Name vorkommt, ist eine
+  // Flucht, ebenso alles in Lambda, verschachtelter Funktion, asm und unter `@`.
+  fn _arrFlucht(ni: int64, nm: pchar, nl: int64, tiefe: int64, strikt: int64, pushOk: int64): int64 {
+    var cur: int64 := ni;
+    if tiefe > 200 { return 1; }
+    while cur >= 0 {
+      var k: int64 := self.nodeKind(cur);
+      var heisst: int64 := 0;
+      if self.nodeSLen(cur) == nl && (self.nodeSVal(cur) as int64) != 0
+         && self.seq(self.nodeSVal(cur), nl, nm, nl) { heisst := 1; }
+      var st: int64 := strikt;
+      if k == NK_CLOSURE || k == NK_FUNC_DECL || k == NK_ASM { st := 1; }
+      if k == NK_UNOP && self.nodeIVal(cur) == 111 { st := 1; }
+      if heisst != 0 && k != NK_VAR_DECL && k != NK_CON_DECL { return 1; }
+      var c0: int64 := self.nodeC0(cur);
+      var c1: int64 := self.nodeC1(cur);
+      var c2: int64 := self.nodeC2(cur);
+      var c3: int64 := self.nodeC3(cur);
+      if st == 0 && c0 >= 0 && self.nodeKind(c0) == NK_IDENT
+         && self.nodeSLen(c0) == nl && self.seq(self.nodeSVal(c0), nl, nm, nl) {
+        var erlaubt: int64 := 0;
+        if k == NK_INDEX || k == NK_DISPOSE { erlaubt := 1; }
+        if k == NK_CALL && self.nodeIVal(cur) == 0 && self.nodeSLen(cur) == 3
+           && self.seq(self.nodeSVal(cur), 3, "len"c, 3) { erlaubt := 1; }
+        if k == NK_FIELD
+           && ((self.nodeSLen(cur) == 3 && self.seq(self.nodeSVal(cur), 3, "len"c, 3))
+               || (self.nodeSLen(cur) == 6 && self.seq(self.nodeSVal(cur), 6, "length"c, 6))) { erlaubt := 1; }
+        if pushOk != 0 && k == NK_CALL && self.nodeIVal(cur) <= 1
+           && ((self.nodeSLen(cur) == 4 && self.seq(self.nodeSVal(cur), 4, "push"c, 4))
+               || (self.nodeSLen(cur) == 3 && self.seq(self.nodeSVal(cur), 3, "pop"c, 3))) { erlaubt := 1; }
+        if erlaubt != 0 { c0 := self.nodeNext(c0); }
+      }
+      if self._arrFlucht(c0, nm, nl, tiefe + 1, st, pushOk) != 0 { return 1; }
+      if self._arrFlucht(c1, nm, nl, tiefe + 1, st, pushOk) != 0 { return 1; }
+      if self._arrFlucht(c2, nm, nl, tiefe + 1, st, pushOk) != 0 { return 1; }
+      if self._arrFlucht(c3, nm, nl, tiefe + 1, st, pushOk) != 0 { return 1; }
+      cur := self.nodeNext(cur);
+    }
+    return 0;
+  }
+
   // #3159: Aufgeschobene Anweisungen von der obersten bis zur Untergrenze, LIFO,
   // ohne sie abzuraeumen. lowerReturn (Untergrenze 0) und der Ausnahmeweg
   // (Untergrenze = Stand beim Eintritt in den handelnden try) teilen sie.
   fn _deferAbwickeln(untergrenze: int64) {
     var ri: int64 := self.deferCount - 1;
     while (ri >= untergrenze) {
-      var defNode: int64 := peek64(self.deferBuf + ri * 8);
-      self.lowerStmt(defNode);
+      self._deferEintrag(peek64(self.deferBuf + ri * 8));
       ri -= 1;
     }
   }
@@ -13312,8 +13708,7 @@ pub type IRLower = class {
     // WP-2.2-B: emit this block's deferred stmts in LIFO order (normal exit path)
     var di: int64 := self.deferCount - 1;
     while (di >= scopeStart) {
-      var defNode: int64 := peek64(self.deferBuf + di * 8);
-      self.lowerStmt(defNode);
+      self._deferEintrag(peek64(self.deferBuf + di * 8));
       di -= 1;
     }
     // Pop this scope's entries from the stack
@@ -14556,7 +14951,23 @@ pub type IRLower = class {
           self.irAddInstrDirect(IRO_CALL, dRes, dIdx, dArgBase, 1);
         }
       }
-      self.irAddInstrDirect(IRO_FREE, -1, ptrTemp, -1, 0);
+      // #3387: ein Objekt einer Klasse (nicht Wert-Struct) kommt in die Freiliste
+      // seiner Groessenklasse, `new` holt es dort wieder heraus. Die Groesse ist
+      // die der STATISCHEN Klasse des Ausdrucks -- wie auf x86 (cg_dispFreiGroesse).
+      // Ist der Ausdruck kein Klassenobjekt (Array, Zeiger), bleibt es beim
+      // bisherigen IRO_FREE ohne Laenge (die Backends geben dann nichts frei).
+      var dFrei: int64 := 0;
+      if self._exprKlasse(ptr) != 0 {
+        var dFg: int64 := self._tregFind(self._ekP, self._ekL);
+        if dFg >= 0 && self._tregStructGroesseG(dFg) == 0 {
+          var dFs: int64 := self._tregSizeG(dFg);
+          if dFs <= 0 { dFs := 8; }
+          if self._tregHasVmtG(dFg) != 0 { dFs := dFs + self._vmtBytes(); }
+          self._objFrei(ptrTemp, (dFs + 15) / 16 * 16);
+          dFrei := 1;
+        }
+      }
+      if dFrei == 0 { self.irAddInstrDirect(IRO_FREE, -1, ptrTemp, -1, 0); }
     }
   }
   
@@ -14564,14 +14975,44 @@ pub type IRLower = class {
   // Pool Statement Lowering
   // ------------------------------------------------------------------
 
-  // WP-BC-09: pool { stmt* } → IRO_POOL_ALLOC marker + lower body + IRO_POOL_FREE
+  // WP-BC-09 / #3342: pool { stmt* } → AllocPoolBeginn() (std.alloc, Token in
+  // einem Temp), Rumpf, AllocPoolEnde(Token). Bis 1.3.5H standen hier die
+  // Platzhalter IRO_POOL_ALLOC/FREE, die kein Backend umsetzte (arm64: "kennt
+  // Opcode 115 nicht"). Dieselbe Folge wie CGN_POOL in codegen_x86.lyx.
   fn lowerPool(stmt: int64) {
-    self.irAddInstrDirect(IRO_POOL_ALLOC, -1, -1, -1, 0);
+    // i386/arm32 kennen IRO_PANIC nicht, das AllocPoolBeginn bei Thread-Betrieb
+    // bzw. Speichermangel braucht -- statt "kennt Opcode 121 nicht" die Ursache.
+    // wasm32 (Bump-Heap, IRO_FREE ist ein No-op) und lyxos (munmap ist dort ein
+    // ring3-No-op) koennen die Arena nicht zurueckgeben: ein pool { } waere
+    // dort ein stiller Block ohne Freigabe -- also abweisen.
+    if self.target == LYX_TC_WASM32 || self.target == LYX_TC_LYXOS {
+      EPrintStrLn("error: pool { } wird auf wasm32 und lyxos nicht unterstuetzt: dort gibt es keine Freigabe von Speicher (Bump-Heap bzw. munmap ohne Wirkung) (#3342)"c);
+      exit(1);
+    }
+    if self.target == LYX_TC_LINUX_I386 || self.target == LYX_TC_LINUX_ARM32 {
+      EPrintStrLn("error: pool { } wird auf i386/arm32 nicht unterstuetzt (die Arena in std.alloc braucht panic, das diese Ziele nicht kennen) (#3342)"c);
+      exit(1);
+    }
+    var plB: pchar := "AllocPoolBeginn";
+    var plE: pchar := "AllocPoolEnde";
+    var plBi: int64 := self._findFuncIdxStill(plB, 15);
+    var plEi: int64 := self._findFuncIdxStill(plE, 13);
+    if plBi < 0 || plEi < 0 {
+      EPrintStrLn("error: pool { } braucht `import std.alloc;` -- die Arena liegt dort (#3342)"c);
+      exit(1);
+    }
+    var plTok: int64 := self.allocTemp();
+    var plArgs0: int64 := self._irArgBlock(-1, 0);
+    self._wantMarkieren(plBi);
+    self.irAddInstrDirect(IRO_CALL, plTok, plBi, plArgs0, 0);
     var bodyNode: int64 := self.nodeC0(stmt);
     if (bodyNode >= 0) {
       self.lowerBlock(bodyNode);
     }
-    self.irAddInstrDirect(IRO_POOL_FREE, -1, -1, -1, 0);
+    var plArgs1: int64 := self._irArgBlock(-1, 0);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, plArgs1, plTok, -1, 0);
+    self._wantMarkieren(plEi);
+    self.irAddInstrDirect(IRO_CALL, self.allocTemp(), plEi, plArgs1, 1);
   }
 
   // ------------------------------------------------------------------
@@ -14895,6 +15336,7 @@ pub type IRLower = class {
   // ------------------------------------------------------------------
   
   fn lowerFunc(funcNode: int64) {
+    var savedOvfAn: int64 := _irOvfAn;   // #3389: eine Direktive im Rumpf endet mit der Funktion
     var savedLocal: int64 := self.localCount;
     var savedParam: int64 := self.paramCount;
     var savedTemp: int64 := self.tempCount;
@@ -14985,6 +15427,8 @@ pub type IRLower = class {
     }
 
     var body: int64 := self.nodeC2(funcNode);
+    var savedArrBody: int64 := self.arrBody;
+    self.arrBody := body;   // #3387
     if (body >= 0) {
       // #2143: typgeloeschter Rumpf einer generischen Funktion, die einen
       // generischen Typ ueber ihren Typparameter nennt (`Box<T>`) — dafuer
@@ -15001,6 +15445,7 @@ pub type IRLower = class {
         self.lowerBlock(body);
       }
     }
+    self.arrBody := savedArrBody;   // #3387
 
     self.irEmitLabel(self.funcExitLabel);
     // WP-AND-upstream-fix v7: load the return-value slot into x0 right
@@ -15014,6 +15459,7 @@ pub type IRLower = class {
     }
     self._addFunc();
     self._clAbarbeiten();   // #2108: Lambda-Ruempfe dieser Funktion
+    _irOvfAn := savedOvfAn;   // #3389
   }
    
   // ------------------------------------------------------------------
@@ -16266,6 +16712,7 @@ pub type IRLower = class {
           var ausr: int64 := 0;
           var gN: int64 := 0 - 1;   // #2262: Elementzahl eines festen Arrays
           if self.nodeKind(ty) == NK_TYPE_ARRAY_FIXED {
+            self._mehrdimAbweisen(ty, self.nodeSVal(d), self.nodeSLen(d));   // #3383
             gN := self.nodeIVal(self.nodeC1(ty));
             gr := gN * 8;
             // WP-ALIGN: @align(n) wie beim Local.
@@ -17285,6 +17732,13 @@ pub type IRLower = class {
     var pvDest: int64 := self.allocTemp();
     var pvVal: int64 := self.lowerExpr(valNode);
     var pvSlot: int64 := 0 - 1;
+    // #3383: Struct-Elemente liegen INLINE (Schrittweite pvSt, mindestens acht):
+    // push KOPIERT den Inhalt an p+16+len*Schritt. Bis hierher stand ein
+    // 8-Byte-Slot mit der ADRESSE der Quelle und das Array wuchs mit Schritt 8
+    // -- `a[1].x` las dann hinter die Elemente. Dieselbe Rechnung wie
+    // cg_genArrayPush auf x86; die beiden muessen uebereinstimmen.
+    var pvSt: int64 := 8;
+    var pvSg: int64 := 0;
     var pvG: int64 := 0 - 1;
     if self.nodeKind(arrNode) != NK_IDENT {
       EPrintStrLn("lyxc: push/pop braucht ein lokales oder globales dynamisches Array als ersten Operanden (#2838)."c);
@@ -17305,6 +17759,10 @@ pub type IRLower = class {
       EPrintStrLn("' (#2838) -- wachsen kann nur ein dynamisches Array."c);
       exit(1);
     }
+    pvSg := self._arrStructElemGroesse(pvTn);
+    if pvSg > 8 { pvSt := pvSg; }
+    var pvCap0: int64 := 1024;
+    if pvSt > 8 { pvCap0 := 8192 / pvSt; if pvCap0 < 1 { pvCap0 := 1; } }
     pvSlot := self._findLocalSlot(self.nodeSVal(arrNode), self.nodeSLen(arrNode));
     if pvSlot < 0 {
       pvG := self._irGlobalIdx((self.nodeSVal(arrNode)) as int64, self.nodeSLen(arrNode));
@@ -17331,7 +17789,7 @@ pub type IRLower = class {
     var pvNe: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_ALLOC, pvNe, self._konst((1024 + 2) * 8), -1, 0);
     self.irAddInstrDirect(IRO_STORE_LOCAL, pvP, pvNe, -1, 0);
-    self.irAddInstrDirect(IRO_STORE_IDX, self._konst(0), self._konst(1024), pvP, 0);
+    self.irAddInstrDirect(IRO_STORE_IDX, self._konst(0), self._konst(pvCap0), pvP, 0);
     self.irAddInstrDirect(IRO_STORE_IDX, c1, c0, pvP, 0);
     self.irEmitLabel(lHave);
     // Kopf lesen; bei len < cap kein Wachstum.
@@ -17353,24 +17811,33 @@ pub type IRLower = class {
     self.irAddInstrDirect(IRO_CMP_EQ, pvNcZ, pvNc, c0, 0);
     var lNzOk: int64 := self.genLabel();
     self.irAddInstrDirect(IRO_BR_FALSE, -1, pvNcZ, -1, lNzOk);
-    self.irAddInstrDirect(IRO_STORE_LOCAL, pvNc, self._konst(1024), -1, 0);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, pvNc, self._konst(pvCap0), -1, 0);
     self.irEmitLabel(lNzOk);
     var pvNb: int64 := self.allocTemp();
-    self.irAddInstrDirect(IRO_MUL, pvNb, pvNc, self._konst(8), 0);
+    self.irAddInstrDirect(IRO_MUL, pvNb, pvNc, self._konst(pvSt), 0);
     var pvNb2: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_ADD, pvNb2, pvNb, self._konst(16), 0);
     var pvNp: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_ALLOC, pvNp, pvNb2, -1, 0);
     self.irAddInstrDirect(IRO_STORE_IDX, c0, pvNc, pvNp, 0);
     self.irAddInstrDirect(IRO_STORE_IDX, c1, pvLen, pvNp, 0);
-    // Elemente kopieren: Index 2+j fuer j < len.
+    // Elemente kopieren: Index 2+j fuer j < Woerter (len*Schritt/8, aufgerundet).
+    var pvWords: int64 := pvLen;
+    if pvSt > 8 {
+      var pvLb: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_MUL, pvLb, pvLen, self._konst(pvSt), 0);
+      var pvLb7: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_ADD, pvLb7, pvLb, self._konst(7), 0);
+      pvWords := self.allocTemp();
+      self.irAddInstrDirect(IRO_SHR, pvWords, pvLb7, self._konst(3), 0);
+    }
     var pvJ: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_STORE_LOCAL, pvJ, c0, -1, 0);
     var lCp: int64 := self.genLabel();
     var lCpEnd: int64 := self.genLabel();
     self.irEmitLabel(lCp);
     var pvJc: int64 := self.allocTemp();
-    self.irAddInstrDirect(IRO_CMP_LT, pvJc, pvJ, pvLen, 0);
+    self.irAddInstrDirect(IRO_CMP_LT, pvJc, pvJ, pvWords, 0);
     self.irAddInstrDirect(IRO_BR_FALSE, -1, pvJc, -1, lCpEnd);
     var pvSi: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_ADD, pvSi, pvJ, self._konst(2), 0);
@@ -17384,7 +17851,7 @@ pub type IRLower = class {
     self.irEmitLabel(lCpEnd);
     // Alten Block freigeben: cap*8+16 Byte (#2050: die Laenge ist das zweite Argument).
     var pvOb: int64 := self.allocTemp();
-    self.irAddInstrDirect(IRO_MUL, pvOb, pvCap, self._konst(8), 0);
+    self.irAddInstrDirect(IRO_MUL, pvOb, pvCap, self._konst(pvSt), 0);
     var pvOb2: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_ADD, pvOb2, pvOb, self._konst(16), 0);
     var pvFr: int64 := self.allocTemp();
@@ -17392,9 +17859,19 @@ pub type IRLower = class {
     self.irAddInstrDirect(IRO_STORE_LOCAL, pvP, pvNp, -1, 0);
     self.irEmitLabel(lKein);
     // Wert an Index 2+len, dann len+1; danach den Zeiger ins Ziel zurueck.
+    if pvSg > 0 {
+      var pvOf: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_MUL, pvOf, pvLen, self._konst(pvSt), 0);
+      var pvOf16: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_ADD, pvOf16, pvOf, self._konst(16), 0);
+      var pvDst: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_ADD, pvDst, pvP, pvOf16, 0);
+      self._structKopieNach(pvDst, pvVal, pvSg);
+    } else {
     var pvPos: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_ADD, pvPos, pvLen, self._konst(2), 0);
     self.irAddInstrDirect(IRO_STORE_IDX, pvPos, pvVal, pvP, 0);
+    }
     var pvNl: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_ADD, pvNl, pvLen, c1, 0);
     self.irAddInstrDirect(IRO_STORE_IDX, c1, pvNl, pvP, 0);
@@ -19125,6 +19602,15 @@ pub type IRLower = class {
           if pnArt < 0 {
             if self._exprKlasse(nd) != 0 { pnArt := self._printArtVonTypname(self._ekP, self._ekL); }
           }
+          // #3389: Aufruf ueber einen Funktionszeiger -- der Rueckgabetyp steht im
+          // fn-Typ (_exprTypeNode). Ohne diesen Zweig war nur bool entscheidbar
+          // (_istBoolAusdruck), `PrintLn(n())` mit fn(): int64 / f64 / pchar nicht.
+          if pnArt < 0 {
+            var pnFr: int64 := self._exprTypeNode(nd);
+            if pnFr >= 0 && self.nodeKind(pnFr) == NK_TYPE_NAME {
+              pnArt := self._printArtVonTypname(self.nodeSVal(pnFr), self.nodeSLen(pnFr));
+            }
+          }
           // #3232: Builtins ohne Deklaration. x86 kennt ihren Typ aus der
           // Registrierung (cg_isF64Func) bzw. faellt auf Ganzzahl; hier war
           // `Print(fAbs(x))` und `PrintLn(peek64(z))` unentscheidbar.
@@ -19826,6 +20312,14 @@ pub type IRLower = class {
     if self.nodeKind(aOperand) == NK_IDENT {
       var aName: pchar := self.nodeSVal(aOperand);
       var aLen: int64 := self.nodeSLen(aOperand);
+      // #3358: ein WERT-Struct (Local, Parameter, Modulvariable) liefert die
+      // Adresse des BLOCKS — sein Slot haelt den Zeiger darauf, der Slotinhalt
+      // ist die Antwort. Dieselbe Frage wie auf x86 (cg_localWertStructBytes /
+      // cg_globalWertStructBytes im op==111-Zweig); die beiden muessen
+      // uebereinstimmen. Bis 1.3.5H gab der Slot die Adresse des ZEIGERS.
+      if self._wertStructBytes(self._localTypeNode(aName, aLen)) > 0 {
+        return self.lowerExpr(aOperand);
+      }
       var aSlot: int64 := self._resolveLocalSlotForAddr(aName, aLen);
       if aSlot >= 0 {
         var aDest: int64 := self.allocTemp();
@@ -20777,7 +21271,28 @@ pub type IRLower = class {
     if ed < 0 || (self.nodeIVal(ed) & 16) == 0 { return 0; }
     var g: int64 := self.structGroesse(ed);
     if g > 8 { return g; }
+    // #3383: auch ein Struct bis 8 Byte liegt INLINE -- Schrittweite acht, der
+    // Slot IST das Element. Bis hierher fiel es in den Zeigerpfad (`a[i] := s`
+    // legte die Adresse ab, x86 ebenso). Dieselbe Bedingung wie auf x86
+    // (cg_dynSchritt / lhsElemBytes > 0); die beiden muessen uebereinstimmen.
+    if g > 0 { return 8; }
     return 0;
+  }
+
+  // #3383: `[N][M]T` kennt der IR-Weg nicht -- weder die N*M Slots der Anlage
+  // noch `m[i]` als Zeilenadresse (x86 seit #1230). Bis hierher belegte er N
+  // Slots, und der erste Zugriff `m[i][j]` faultete (SIGSEGV unter qemu, auch
+  // fuer Ganzzahlen). Statt still zu uebersetzen und am Geraet zu sterben:
+  // laut abweisen.
+  fn _mehrdimAbweisen(arrType: int64, np: pchar, nl: int64) {
+    var el: int64 := self.nodeC0(arrType);
+    if el < 0 || self.nodeKind(el) != NK_TYPE_ARRAY_FIXED { return; }
+    EPrintStr("lyxc: --target="c);
+    EPrintStr(self._targetName());
+    EPrintStr(": mehrdimensionales Array fester Groesse ([N][M]T) wird auf diesem Ziel nicht unterstuetzt: '"c);
+    sys_write(2, np as int64, nl);
+    EPrintStrLn("' (#3383) -- nur x86-64. Abhilfe: flaches [N*M]T mit i*M+j."c);
+    exit(1);
   }
 
   // #2262: Basis eines Elementzugriffs: bei einem Kopf-Array 16 Byte weiter
@@ -20860,6 +21375,18 @@ pub type IRLower = class {
       }
       // #2074: die Deklaration, die der Aufruf meint. _funcRetTypeNode nahm
       // die erste gleichnamige des Moduls, eine innere eingeschlossen.
+      // #3389: Aufruf ueber einen Funktionszeiger (Local, Parameter, Modul-
+      // variable): der Rueckgabetyp steht im fn-Typ (c1), nicht in einer
+      // Deklaration. Dieselbe Auskunft wie _clErgebnisTyp; x86 fuehrt sie als
+      // cg_fnPtrRetArt (#3233). Ohne sie war `PrintLn(f())` mit f: fn(): bool
+      // auf arm64/riscv64 unentscheidbar.
+      if self.nodeIVal(nd) == 0 {
+        var fpT: int64 := self._localTypeNode(self.nodeSVal(nd), self.nodeSLen(nd));
+        if fpT >= 0 && self.nodeKind(fpT) == NK_TYPE_NAME && self._clTypIstFnWert(fpT) != 0 {
+          fpT := self.nodeC0(self._findTypeDecl(self.nodeSVal(fpT), self.nodeSLen(fpT)));
+        }
+        if fpT >= 0 && self.nodeKind(fpT) == NK_FN_PTR { return self.nodeC1(fpT); }
+      }
       var rtD: int64 := self._callDeclNi(nd);
       if rtD < 0 { return 0 - 1; }
       if self.nodeIVal(nd) == 2 { return self._genRetTyp(rtD, nd); }   // #2134
@@ -21409,6 +21936,7 @@ pub type IRLower = class {
     var sCapN: int64 := self.clCapN;
     var sEnv: int64 := self.clEnvSlot;
     var sDef: int64 := self.deferCount;
+    var sArrB: int64 := self.arrBody;   // #3387
     var sLx: int64 := self.loopExitLabel;
     var sLc: int64 := self.loopContLabel;
 
@@ -21423,6 +21951,7 @@ pub type IRLower = class {
     self.methodParamBase := 0;
     self.curMethodClassType := 0 - 1;
     self.deferCount := 0;
+    self.arrBody := 0 - 1;   // #3387: keine Fluchtanalyse im Lambda-Rumpf -> keine Freigaben
     self.loopExitLabel := 0 - 1;
     self.loopContLabel := 0 - 1;
 
@@ -21473,6 +22002,7 @@ pub type IRLower = class {
     self.clCapN := sCapN;
     self.clEnvSlot := sEnv;
     self.deferCount := sDef;
+    self.arrBody := sArrB;   // #3387
     self.loopExitLabel := sLx;
     self.loopContLabel := sLc;
   }
@@ -22098,7 +22628,13 @@ pub type IRLower = class {
         // wie cg_genPatch auf x86).
         var abhB: int64 := self._genAbhPatch(fd);
         var abhN: int64 := self.genAbhN;
+        // #3389: spaet erzeugte Spezialisierung -- es gilt der Schalterstand an der
+        // Deklaration (Textreihenfolge in IHRER Datei), nicht der Endstand der
+        // Datei, die sie gerufen hat. Dieselbe Rechnung wie cg_ovfStandBei (x86).
+        var svOvfAn: int64 := _irOvfAn;
+        _irOvfAn := _irOvfStandBei(self, self.irModHead, fd);
         self.lowerFunc(fd);
+        _irOvfAn := svOvfAn;
         self._genAbhUndo(abhB, abhN);
 
         self.src := svSrc;

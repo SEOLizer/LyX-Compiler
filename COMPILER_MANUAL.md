@@ -707,7 +707,6 @@ compiler/
 ├── ir/                      # IR definitions, lowering, optimization
 │   ├── ir.pas               #   IR instruction definitions
 │   ├── lower_ast_to_ir.pas  #   AST → IR lowering
-│   ├── ir_inlining.pas      #   Function inlining
 │   ├── ir_optimize.pas      #   Constant folding, CSE, DCE
 │   ├── ir_mcdc.pas          #   MC/DC structure analysis (counts, no instrumentation)
 │   └── ir_static_analysis.pas # Static analysis (7 passes)

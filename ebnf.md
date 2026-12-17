@@ -1,6 +1,6 @@
-# Lyx 1.3.5H — Canonical EBNF Grammar
+# Lyx 1.3.6A — Canonical EBNF Grammar
 
-> Stand 2026-12-16, gegen lyxc 1.3.5H geprueft. Die Keyword-Liste in
+> Stand 2026-12-17, gegen lyxc 1.3.6A geprueft. Die Keyword-Liste in
 > Abschnitt 2.1 wurde Wort fuer Wort gegen den Compiler verifiziert; die
 > Typgrammatik in Abschnitt 7 ist um Funktions- und Methodenzeiger ergaenzt,
 > und die match-Produktion in Abschnitt 12 entspricht jetzt dem Parser.
@@ -8,6 +8,7 @@
 > vorzeichenbehafteten Ganzzahltypen (`i8`..`i64`) jetzt auch fuer den
 > var-Deklarator, und 20.1 haelt fest, wann Indexzugriffe geprueft werden und
 > wo schmale Ganzzahltypen gekuerzt werden.
+> Neu: `@formatstring` vor einem Parameter (Abschnitt 6, #3311).
 > Bekannte Abweichungen zwischen Grammatik und Compiler stehen in 20.1.
 
 Status: Normativ — verbindliche Fassung. Massgeblich ist ausschliesslich
@@ -573,8 +574,17 @@ FnTypeParam         = Ident [ ":" Ident ] ;
 
 ParamList           = Param { "," Param } ;
 
-Param               = [ "con" ] [ "ref" ] Ident ":" Type [ "=" Expr ] ;
+Param               = { "@formatstring" } [ "con" ] [ "ref" ] Ident ":" Type [ "=" Expr ] ;
 
+(* #3311: `@formatstring` unmittelbar vor einem Parameter markiert ihn als Format
+   im Sinne von StrFormat (%s %d %x %0Nx %%). sema prueft an jedem Aufruf der
+   Funktion ein Zeichenketten-LITERAL an dieser Stelle wie bei StrFormat selbst
+   (#3175): unbekannter Spezifizierer, einzelnes `%`, mehr Platzhalter als
+   Parameter hinter dem Format, `%s` mit Ganzzahl-Konstante, `%d`/`%x` mit
+   Zeichenkette. Kein Literal: nicht entscheidbar, keine Meldung. Nur Aufrufe
+   ueber den Namen einer Funktion derselben Uebersetzung; die Marke an einer
+   importierten Funktion wird (noch) nicht ausgewertet. An einer Funktion
+   bleibt `@formatstring` ein unbekanntes Attribut. *)
 (* #1528: `ref` uebergibt einen STRUCT-Parameter nach Referenz. Ohne `ref` ist
    ein Struct-Parameter ein WERT: die Funktion bekommt beim Eintritt eine
    Kopie, und Aenderungen daran bleiben in der Funktion. Das entspricht der
@@ -1028,20 +1038,33 @@ Statement           = Block
    zwei Werte liefern (siehe Abschnitt 5). Beides steht hier nicht in der
    Grammatik: die Regel nennt die gewollte Form. *)
 
-(* WP-BC-09 / #2952: pool { … } uebersetzt und laeuft, stand aber bis 1.2.62D
-   in keiner Produktion. Gelesen wird ein gewoehnlicher Block (ParseBlock);
-   sema prueft den Rumpf wie einen Block, und ir_lower senkt ihn ueber
-   lowerPool als IRO_POOL_ALLOC / Rumpf / IRO_POOL_FREE.
+(* WP-BC-09 / #2952 / #3342: pool { ... } ist eine ARENA je Block. Gelesen wird
+   ein gewoehnlicher Block (ParseBlock); der Codegen ruft am Eintritt
+   AllocPoolBeginn() und am Blockende AllocPoolEnde(token) aus std.alloc (x86 in
+   CGN_POOL, die IR-Ziele in lowerPool). Dazwischen kommt JEDES alloc()/
+   allocZeroed() -- auch in gerufenen Funktionen -- aus einer Arena, die am Ende
+   des Blocks ganz zurueckgegeben wird (munmap); free() auf ein Arenastueck ist
+   ein No-op. Schachtelung gilt: der innere Block gibt nur seine Arena frei.
+   Gemessen: 20 000 Bloecke zu je 800 KB laufen unter 400 MB Adressraum, dasselbe
+   Programm ohne `pool` nicht (tests/pool_arena_3342_test.sh, x86, arm64, riscv64).
 
-   Semantisch unterscheidet ihn heute NICHTS von einem Block, und das ist
-   gemessen: x86 erzeugt zu CGN_POOL nur den Rumpf ("in bootstrap, pool is a
-   no-op", `codegen_x86.lyx`), lyxos behandelt die beiden Opcodes ausdruecklich
-   als no-op (`emit_lyxos.lyx`), und sonst verbraucht sie kein Backend. Es gibt
-   also keine eigene Speicherverwaltung, keinen Freigabepunkt am Blockende und
-   keine Diagnose. Die Form ist lesbar, aber ohne eigene Zusage — wer sie
-   benutzt, darf von ihr nichts anderes erwarten als von `{ … }`. Deshalb nennt
-   diese Produktion sie, ohne ihr eine Bedeutung zuzuschreiben, die der
-   Uebersetzer nicht einhaelt. *)
+   Grenzen -- sie sind der Vertrag, nicht Zufall:
+   - `pool` braucht `import std.alloc;`; sonst meldet sema es.
+   - Ein Zeiger aus der Arena ist nach dem Blockende ungueltig (Arena-Vertrag).
+   - Erfasst wird nur alloc()/allocZeroed(); `new`, Array-Literale, StrNew und
+     mmap gehen daran vorbei.
+   - Der Block darf nicht per return, throw, `?` oder break/continue aus einer
+     Schleife AUSSERHALB des Blocks verlassen werden -- sema weist es ab, statt
+     die Arena zu verlieren. break/continue in einer Schleife INNERHALB des
+     Blocks sind erlaubt. Eine Ausnahme, die ein gerufener Zwischenrahmen
+     hinausreicht, umgeht AllocPoolEnde; der naechste AllocPoolEnde eines
+     aeusseren Blocks raeumt die liegengebliebene Arena mit ab.
+   - Prozessweit, nicht fuer Threads: AllocPoolBeginn bricht ab, wenn schon ein
+     Thread gestartet wurde.
+   - Ziele ohne Freigabe weisen den Block laut ab: wasm32 (Bump-Heap) und lyxos
+     (munmap ohne Wirkung); i386/arm32 kennen panic nicht, das AllocPoolBeginn
+     braucht. Bis 1.3.5H war es auf x86/lyxos ein wirkungsloser Block und brach
+     auf arm64/riscv64/wasm32 mit "kennt Opcode 115 nicht" ab. *)
 
 PoolStmt            = "pool" Block ;
 
@@ -1546,34 +1569,33 @@ PowerExpr           = UnaryExpr [ "**" PowerExpr ] ;
 
 UnaryExpr           = ( "+" | "-" | "!" | "not" | "~" | "@" ) UnaryExpr
                     | CastExpr ;
-(* "@" Ident  = Adresse-von (address-of) eines Locals/Params → Slot-Adresse.
+(* "@" Ident  = Adresse-von (address-of) eines Locals/Params/einer Modulvariable.
    Codegen: ELF lea rax,[rbp+off]; LyxOS IRO_LOAD_LOCAL_ADDR (PR #872).
 
-   "Slot-Adresse" bedeutet je nach TYP des Locals zwei verschiedene Dinge,
-   und die Schreibweise unterscheidet sie nicht (#2939):
+   Was `@x` liefert, haengt vom TYP ab (#3358, Entscheidung zu #2939):
 
    - bei einem SKALAREN Local ist der Slot der Speicherort des Wertes, `@x`
      also die Adresse des Wertes;
-   - bei einem Local vom STRUCT- oder KLASSENtyp haelt der Slot einen ZEIGER.
-     `@r` ist dann die Adresse DES ZEIGERS; der Wert liegt bei `peek64(@r)`.
+   - bei einem WERT-STRUCT (Local, Parameter, Modulvariable) ist `@r` die
+     Adresse des BLOCKS, also des ersten Feldes -- die Basisadresse, die man
+     fuer `memcpy`, `poke` oder ein `packed struct` als Registerabbildung
+     braucht. Auf x86-64, arm64 und riscv64 dasselbe. Bis 1.3.5H lieferte x86-64
+     hier die Adresse des Zeigerslots (und der IR-Weg ebenfalls; nur ein
+     zufaellig passender Rahmenaufbau liess `memcpy(@q, @p, n)` dort gehen).
 
-   Gemessen mit lyxc 1.2.62A an `type Reg = packed struct { status: int8;
-   ctrl: int16; }` mit `r.status := 65` und `var skalar: int64 := 67`:
+   Gemessen an `type Reg = packed struct { status: int8; ctrl: int16; }` mit
+   `r.status := 65` und `var skalar: int64 := 67`:
 
      peek8(@skalar)        = 67    <- beim Skalar IST der Slot der Wert
-     peek8(peek64(@r))     = 65    <- status, richtig
-     peek8(@r)             = 208   <- ein Byte des gespeicherten ZEIGERS
+     peek8(@r)             = 65    <- status, der Block
 
-   Wer `@r` als Basisadresse eines Registerblocks nimmt -- die naheliegende
-   Schreibweise bei `packed struct` --, greift also still daneben. Die
-   Basisadresse ist `peek64(@r)`. Die FELDzugriffe (`r.status`) sind davon
-   unberuehrt.
+   Eine KLASSE (Referenztyp) ist davon nicht betroffen: `@c` bleibt die
+   Adresse des Slots, der die Referenz haelt. Eine eigene Form fuer die
+   Slotadresse eines Wert-Structs gibt es nicht; kein Bestand brauchte sie.
+   Die FELDzugriffe (`r.status`) sind unberuehrt.
 
    `@r.status` (Adresse eines FELDES) gibt es nicht: die Regel sieht `@` nur
-   vor `Ident`. Ob `@` bei Struct-Locals direkt auf den Speicherort zeigen
-   soll oder eine eigene Form fuer "Basisadresse dieses Werts" dazukommt, ist
-   offen und in #2939 geführt -- eine Semantikaenderung braucht den Gegenbeleg,
-   dass sich der Bestand nicht auf die heutige Bedeutung stuetzt. *)
+   vor `Ident`. *)
 
 CastExpr            = PostfixExpr [ ( "as" | "as" "?" | "is" ) Type ] ;
 
@@ -2089,7 +2111,7 @@ Einzelbefunde sind dort verlinkt.
 | Speicherklassen, Schreibschutz | 11 | Eine Zuweisung an `let`, `co`, einen `con`-PARAMETER und seit 1.0.14C auch an eine `con`-Deklaration wird abgewiesen -- in jeder Form (`:=`, `+=`, `++`, `--`) und in beiden Geltungsbereichen. Bis 1.0.14B fiel die con-Deklaration durch, und das Ergebnis hing vom Ort ab: eine LOKALE `con` liess sich tatsaechlich aendern, bei einer GLOBALEN verpuffte die Zuweisung, weil der Wert als Immediate im Code steht. Derselbe Quelltext tat also je nach Geltungsbereich etwas anderes, gemeldet wurde nichts (#1132). |
 | Interfaces, Dispatch | 9 | Ein Aufruf ueber eine Variable vom Interface-Typ laeuft ueber die VMT und trifft die Methode der WIRKLICHEN Klasse; die implementierende Methode braucht kein `virtual`. Umgesetzt ueber Selektoren: die Namen aller in Interfaces deklarierten Methoden bekommen je einen festen Slot, den JEDE Klasse an derselben Stelle fuehrt -- nur so trifft der Aufruf, der bloss das Interface kennt, dieselbe Stelle. Mehrere Interfaces an einer Klasse, Vererbung und die Mischung mit `virtual`/`override` sind damit abgedeckt. Bis 1.0.14C wurde das Interface als gewoehnliche Klasse registriert und fuer jede seiner Methoden ein LEERER Rumpf erzeugt, der 0 zurueckgab -- genau den rief der Aufruf ueber die Schnittstelle (#1133). Was ein Interface NICHT hat: Felder, Standardimplementierungen und einen Typtest `is` gegen den Interface-Namen. |
 | Statische Pruefungen, Reichweite | 20 | Geprueft werden Namen, Stelligkeit und -- seit 1.0.14F/G -- Typen bei Initialisierung, Zuweisung, `return` und Argumenten, dazu die fehlende Rueckgabe, der doppelt vergebene Name im selben Block und die doppelt deklarierte Funktion im selben Modul. Die Typableitung kennt Literale, Variablen mit deklariertem Typ, den `as`-Cast und den Rueckgabetyp einer im selben Lauf deklarierten Funktion; alles andere (Builtins, Importiertes, Feld- und Indexzugriffe, Methodenaufrufe) gilt als unbestimmt und wird NICHT gemeldet. Zwei Muster bleiben ausdruecklich zugelassen: der `as`-Cast (er IST die Umwandlung) und die Null in einem `pchar`-Ziel (Nullzeiger). Eine Zeichenkette in einem GANZZAHL-Ziel war bis 1.0.14H ebenfalls zugelassen, weil `int64` in der stdlib durchgehend als Zeigertyp diente; das ist mit #1221 aufgeraeumt (470 Stellen in 16 Dateien tragen jetzt `pchar`), und seit 1.0.14I wird auch diese Richtung gemeldet. Arithmetik auf `pchar` bleibt ebenfalls zulaessig: `pchar` IST ein Zeiger, `peek8(src + i)` ist die uebliche zeichenweise Iteration. Die return-Pruefung ist KEINE Flussanalyse -- sie meldet nur, wenn im Rumpf gar kein Ausgang (`return`, `throw`, `panic`, `exit`) vorkommt. (#1135) |
-| `@stack_limit`, Nachweis | 4 | Die Schranke wird in BYTES angegeben und in zwei Teilen geprueft: der Codegen haelt die RAHMENGROESSE der Funktion dagegen (er kennt sie, wenn er `sub rsp, imm32` patcht), und eine Funktion mit dem Attribut darf nicht rekursiv sein -- ohne nachweisbare Aufruftiefe ist der Gesamtverbrauch unbeschraenkt. Der Aufrufgraph erkennt auch INDIREKTE Zyklen. Beides sind harte Fehler. Nicht erfasst: der Verbrauch der AUFGERUFENEN Funktionen (Summe entlang der Aufrufkette) und dynamisch angeforderter Speicher. Zu beachten: ein lokales `[N]T` mit Skalar-Elementen und hoechstens 2048 Byte Nutzlast, das die Funktion nicht verlassen kann (nur `v[i]`, `len(v)`, `dispose v`; kein Argument, keine Rueckgabe, keine Zuweisung, kein `@`, kein Lambda), liegt nach 1.3.5G (#3202) im Rahmen und zaehlt hier mit. Jedes andere Array (gross, `array<T>`, entkommend, mehrdimensional, Struct-Elemente) bekommt weiterhin einen Heap-Block; der Slot haelt den Zeiger, der Rahmen waechst nur um 8 Byte je Variable. Der Heap-Block geht erst mit `dispose v;` zurueck (munmap, nicht auf win64). Bis 1.0.14J war das Attribut ein blosser Vermerk (#1099, #1138). |
+| `@stack_limit`, Nachweis | 4 | Die Schranke wird in BYTES angegeben und in zwei Teilen geprueft: der Codegen haelt die RAHMENGROESSE der Funktion dagegen (er kennt sie, wenn er `sub rsp, imm32` patcht), und eine Funktion mit dem Attribut darf nicht rekursiv sein -- ohne nachweisbare Aufruftiefe ist der Gesamtverbrauch unbeschraenkt. Der Aufrufgraph erkennt auch INDIREKTE Zyklen. Beides sind harte Fehler. Nicht erfasst: der Verbrauch der AUFGERUFENEN Funktionen (Summe entlang der Aufrufkette) und dynamisch angeforderter Speicher. Zu beachten: ein lokales `[N]T` mit Skalar-Elementen und hoechstens 2048 Byte Nutzlast, das die Funktion nicht verlassen kann (nur `v[i]`, `len(v)`, `dispose v`; kein Argument, keine Rueckgabe, keine Zuweisung, kein `@`, kein Lambda), liegt nach 1.3.5G (#3202) im Rahmen und zaehlt hier mit. Jedes andere Array (gross, `array<T>`, entkommend, mehrdimensional, Struct-Elemente) bekommt weiterhin einen Heap-Block; der Slot haelt den Zeiger, der Rahmen waechst nur um 8 Byte je Variable. Der Heap-Block geht mit `dispose v;` zurueck (munmap, nicht auf win64) und seit #3387 auch OHNE `dispose` am Ende des Blocks, wenn das Array den Rahmen nicht verlaesst (zusaetzlich zu den obigen Formen sind `push(v, x)` und `pop(v)` erlaubt). Bis 1.0.14J war das Attribut ein blosser Vermerk (#1099, #1138). |
 | `@wcet`, Nachweis | 4 | Die Schranke zaehlt ITERATIONEN, nicht Zyklen: eine Zyklenzahl braeuchte ein Mikroarchitekturmodell, jede Zahl in einer Kostentabelle waere erfunden und damit ein Beweisanschein. Gezaehlt wird kumulativ -- eine Schleife mit Schranke B, in deren Rumpf I Iterationen stecken, traegt B * (1 + I) bei; zwei geschachtelte Zehnerschleifen ergeben 110. Abzaehlbar sind `for ... to`/`downto` und `for i in a..b` mit literalen Grenzen, `for i in range(A, B)`, `while (c) limit(N)` (§12) und `while (i < C)` mit literalem Startwert des Zaehlers, konstanter Grenze und GENAU EINER Fortschaltung `i := i + K`, K > 0. Alles andere ist in einer `@wcet`-Funktion ein harter FEHLER, kein stiller Durchlass: berechnete Schleifengrenzen, `repeat/until`, das C-artige `for`, Rekursion (auch indirekt, ueber den Aufrufgraphen) und der Aufruf einer Funktion ohne eigene Schranke. Traegt der Gerufene selbst ein `@wcet`, geht dessen N in die Summe ein. Kostenfrei sind allein die Speicher-Builtins `peek8/16/32/64`, `poke8/16/32/64` und `exit` -- sie erzeugen geradlinigen Code; die Liste steht in `src/frontend/wcet.lyx`. Importierte Funktionen liegen nicht vor und sind damit nicht nachweisbar, `PrintLn` eingeschlossen. Gilt auch fuer METHODEN. Bis 1.0.14K war das Attribut ein blosser Vermerk (#1099, #1139). |
 | `@flight_crit`, Wirkung | 4 | Schaltet die SSE-Ausnahmen fuer *invalid* (MXCSR-Bit 7) und *divide-by-zero* (Bit 9) frei: der Prolog der annotierten Funktion sichert MXCSR und loescht die beiden Masken, der Epilog schreibt den alten Wert zurueck. Eine entstehende NaN und eine Division durch Null loesen damit SIGFPE aus statt still weiterzulaufen; eine Inf aus einem UEBERLAUF dagegen NICHT -- sie setzt Bit 10, und das bleibt maskiert (#2929: bis 1.3.3B sagte dieser Satz "NaN oder Inf" zu und widersprach damit dem Nachsatz im selben Absatz; gemessen gab `1.0e300 * 1.0e300` unter dem Attribut `inf` und Exit 0, waehrend `1.0 / 0.0` mit 134 endete); der Compiler gibt den passenden Handler mit (`__lyx_fc_handler`, eingehaengt in `main`), der `panic: FPU-Ausnahme (NaN/Inf oder Division durch 0) unter @flight_crit in \`NAME\`` meldet und mit 134 endet. Steht beim Eintritt KEINE `@flight_crit`-Funktion auf dem Stapel (der Handler haengt an `main` und faengt jeden SIGFPE des Programms), lautet die Meldung ohne Attributnennung `panic: FPU-Ausnahme (NaN/Inf oder Division durch 0)` -- bis 1.3.3B nannte sie `@flight_crit` mit leerem Namen (#2929). **Reichweite: dynamisch.** MXCSR ist THREAD-Zustand -- ab dem Eintritt gilt der Trap auch fuer alles, was die Funktion RUFT, bis sie zurueckkehrt; ein Maskieren vor jedem Aufruf wuerde die Zusage an der ersten Funktionsgrenze enden lassen. Gilt auch fuer METHODEN. Nicht erfasst: Ueberlauf (Bit 10), Unterlauf (Bit 11) und Ungenauigkeit (Bit 12) bleiben maskiert -- zugesagt sind NaN und Inf, nicht jede IEEE-Ausnahme. Ganzzahlige Division durch 0 (#DE) loest denselben SIGFPE aus und wird vom Handler mitgemeldet; deshalb nennt der Text beide Anlaesse. Bis 1.0.14L war das Attribut ein blosser Vermerk (#1099, #1140). |
 | `@redundant`, Reichweite und Pruefung | 4 | Die Variable wird DREIFACH abgelegt (TMR): drei Zellen hintereinander, Lesen ueber die Mehrheitsentscheidung, Schreiben in alle drei. Der Voter HEILT dabei die Minderheit -- eine verfaelschte Kopie wird ueberstimmt und korrigiert. Gilt seit 1.0.15A auch fuer GLOBALE Variablen (drei Datenzellen im Abstand 4096 Byte, Anfangswert in allen dreien; #2916); bis dahin wirkte das Attribut auf Modulebene gar nicht: acht Byte, kein Voter, kein Hinweis (#1141). Die Adresse-von-Form `@x` liefert die Adresse EINER Kopie und umgeht damit den Voter; ein Schreibzugriff darueber geht beim naechsten Mehrheitsentscheid verloren. Das wird gemeldet -- unter `--verify-tmr` als Fehler, sonst als Warnung. `--verify-tmr` druckt ausserdem die Bilanz (Variablen, gevotete Lesezugriffe, dreifache Schreibzugriffe, Umgehungen) und schlaegt mit Exit 1 fehl, sobald ein Zugriff am Voter vorbeigeht; eine Bilanz ohne Fehlschlag waere nur ein Bericht. Ausdruecklich NICHT zugesagt (#2916): Lokale Kopien liegen im Rahmen weiterhin direkt hintereinander (rbp-16, rbp-8, rbp+0); ein Speicherdefekt, der zwei benachbarte Bytes trifft, kann dort zwei Kopien zugleich verfaelschen. Eine Trennung wuerde die Rahmengroesse aendern, die `@stack_limit` zusagt. `is_tmr(x)` (#2909): eine Konstante zur Uebersetzungszeit, 1 fuer eine @redundant-Variable, sonst 0; x muss ein Bezeichner sein, ein Ausdruck wird laut abgelehnt. `tmr_upgrade(x);` (#2909) macht eine lokale skalare Variable nachtraeglich zu @redundant: eine Anweisung auf Oberebene des Funktionsrumpfs, nur x86-64, nicht in Schleife oder Zweig, nicht bei `@x` auf die Variable. Ab dieser Stelle liegen drei Kopien im Rahmen, der alte Platz ist durch den Namen nicht mehr erreichbar. Globale Variablen werden nicht hochgestuft, Die Pruefung ungeschuetzter Weitergabe ist unter `--verify-tmr` umgesetzt (#2909 Abnahme 3, ohne Typattribut): `return k;` und jeder Aufruf mit dem blossen Namen als Argument sind ein Fehler mit Quellzeile (Exit 1); `is_tmr` und `tmr_upgrade` sind ausgenommen. Ohne den Schalter wird nichts davon geprueft. Globale Variablen werden nicht hochgestuft. `TmrGekippt()` (#2911): Anzahl der globalen @redundant-Variablen mit abweichenden Kopien, nur lesend (keine Heilung, kein Zaehler); nur x86, auf arm64/riscv laut abgelehnt. |
@@ -2098,7 +2120,7 @@ Einzelbefunde sind dort verlinkt.
 | Benannte Argumente, Auswertungsreihenfolge | 15.1 | `F(b: 2, a: 1)` ordnet richtig zu, wertet die Argumente aber in PARAMETERREIHENFOLGE aus, nicht in der geschriebenen. Bei Seiteneffekten in den Argumenten ist das sichtbar. Wo die Deklaration nicht herangezogen werden kann (importiert, extern, variadisch, generisch, Builtin), werden benannte Argumente ABGEWIESEN statt stillschweigend positionell genommen. (#1087) |
 | Einheitentypen, Semantik | 11 | `utype N: Dim = Faktor` wirkt: bei Zuweisung zwischen Einheiten DERSELBEN Dimension rechnet der Compiler mit dem Faktorverhaeltnis um — erst multiplizieren, dann ganzzahlig teilen, `Km` nach `M` also exakt, `M` nach `Km` abschneidend wie die Ganzzahldivision sonst. Die DIMENSION wird geprueft: Zuweisung ueber Dimensionsgrenzen, Addition zweier Dimensionen und das Verrechnen mit einer dimensionslosen Zahl werden abgewiesen. Erlaubt bleiben ein Literal als Wert (`var a: Km := 2`), die Skalierung mit einer Zahl (`a * 3` behaelt die Einheit) und der `as`-Cast als bewusster Fluchtweg. `range LO..HI` bricht ausserhalb mit `panic` ab, `wraps LO..HI` rechnet in den Bereich zurueck; Grenzen einschliesslich, konstante Werte meldet der Compiler sofort. Bis 1.0.13D war `utype` ein Typalias mit dekorativem Faktor, und `range`/`wraps` parsten gar nicht (#1110). NICHT gerechnet werden abgeleitete Dimensionen: `dim Speed = Meter / Second` wird angenommen, aber `laenge / zeit` ergibt keine `Speed` — das Ergebnis gilt als dimensionslos, und `utype`-Werte sind ganzzahlig. |
 | Array als Funktionsparameter | 6 | `fn F(a: int64[4])` uebergibt den ZEIGER auf die Ablage: der Callee liest und schreibt denselben Speicher, eine Zuweisung darin ist beim Aufrufer sichtbar. Die deklarierte Groesse wird mitgenommen, `len(a)` liefert sie, und die Bereichspruefung unter `--runtime-checks` (#1156) greift auch hier. Gilt fuer alle Uebergabewege: Register, Stack (ab dem siebten Argument) und Methodenparameter. Bis 1.0.13F fehlte im Callee die Merkung "das ist ein Array" — der Indexzugriff fiel in den Zweig fuer einen rohen Zeiger, lieferte lesend eine Adresse und schrieb ins Leere (#1115). Die Schreibweise `array[T]` ist als Parametertyp weiterhin nicht zugelassen. |
-| Array mit Struct-/Klassen-Elementtyp | 7 | `T[N]` haelt ZEIGER-Slots: `arr[i] := s` KOPIERT den Inhalt von `s` in das Objekt des Slots (x86 seit #1612, IR-Ziele seit #3272), und `arr[i].feld := x` wirkt danach nur auf das Element, nicht auf `s`. Die Slots werden bei der Deklaration mit frischen Objekten belegt — ein `arr[0].v := 42` braucht also kein vorheriges `new`, genau wie ein `var s: S;` seit WP-10d angelegt wird. Belegt werden `16 + N*8` Byte: die 16 sind der `{cap,len}`-Kopf, den der Indexzugriff ueberspringt. Bis 1.0.13C wurde der Elementtyp am Local nicht vermerkt, `arr[0].v` bekam Feldoffset -1 und lieferte still `0`; ausserdem wurden nur `N*8` Byte angefordert, die Zugriffe lagen also um einen Kopf verschoben dahinter (#1109). Das gilt fuer die FESTE Form `T[N]` auf allen Zielen (x86, arm64, riscv; auf den IR-Zielen seit #3272). Ein DYNAMISCHES `T[]`/`Array<T>` mit Struct-Elementen ueber 8 Byte haelt die Elemente dagegen INLINE (Schrittweite = Structgroesse): `new T[n]` belegt n*Groesse, `a[i] := s` kopiert den Inhalt, `a[i]` ist die Elementadresse (#3272; `push` eines Structs ist davon noch nicht erfasst). Ein `array[T]`, `Array<T>` oder `T[]` OHNE Initialisierung wird seit 1.0.13H ebenfalls belegt: leer, mit `{cap,len}`-Kopf (`len` = 0). `len(a)` liefert damit 0 statt auf eine Null zu treffen, und ein Schreibzugriff kommt an; `push` findet den Zeiger gesetzt vor und legt nicht erneut an. Bis 1.0.13G war die Variable null, und nur `push` legte an — beim ERSTEN Aufruf (#1177). |
+| Array mit Struct-/Klassen-Elementtyp | 7 | `T[N]` haelt ZEIGER-Slots: `arr[i] := s` KOPIERT den Inhalt von `s` in das Objekt des Slots (x86 seit #1612, IR-Ziele seit #3272), und `arr[i].feld := x` wirkt danach nur auf das Element, nicht auf `s`. Die Slots werden bei der Deklaration mit frischen Objekten belegt — ein `arr[0].v := 42` braucht also kein vorheriges `new`, genau wie ein `var s: S;` seit WP-10d angelegt wird. Belegt werden `16 + N*8` Byte: die 16 sind der `{cap,len}`-Kopf, den der Indexzugriff ueberspringt. Bis 1.0.13C wurde der Elementtyp am Local nicht vermerkt, `arr[0].v` bekam Feldoffset -1 und lieferte still `0`; ausserdem wurden nur `N*8` Byte angefordert, die Zugriffe lagen also um einen Kopf verschoben dahinter (#1109). Das gilt fuer die FESTE Form `T[N]` auf allen Zielen (x86, arm64, riscv; auf den IR-Zielen seit #3272). Ein DYNAMISCHES `T[]`/`Array<T>` mit Struct-Elementen haelt die Elemente dagegen INLINE (Schrittweite = Structgroesse, mindestens 8 Byte; ein Struct bis 8 Byte belegt einen Slot): `new T[n]` belegt n*Schritt, `a[i] := s` und `a.push(s)` kopieren den Inhalt, `a[i]` ist die Elementadresse (#3272; `push` und Structs bis 8 Byte seit #3383; ein Struct-Element ueber 8 KiB ist fuer `push` auf ein leer angelegtes Array nicht vorgesehen). Ein mehrdimensionales `[N][M]T` kennt nur x86-64 (auch mit Struct-Elementen: N*M Objekte, `g[i][j] := s` kopiert); die IR-Ziele weisen es laut ab (#3383). Ein `array[T]`, `Array<T>` oder `T[]` OHNE Initialisierung wird seit 1.0.13H ebenfalls belegt: leer, mit `{cap,len}`-Kopf (`len` = 0). `len(a)` liefert damit 0 statt auf eine Null zu treffen, und ein Schreibzugriff kommt an; `push` findet den Zeiger gesetzt vor und legt nicht erneut an. Bis 1.0.13G war die Variable null, und nur `push` legte an — beim ERSTEN Aufruf (#1177). |
 | Aggregate auf Modulebene | 10 | Ein globales `[N]T` oder ein globales Struct passt nicht in den 8-Byte-Slot der Variablen. Es bekommt seit 1.0.16G einen eigenen Block im Datenbereich -- `{cap,len}`-Kopf plus `N*8` Byte beim Array, die Feldgroesse beim Struct --, der Slot traegt einen ZEIGER darauf; das ist dieselbe Form, die ein Local zur Laufzeit per mmap anlegt, nur schon zur Uebersetzungszeit. Damit wirken `q[0] := 3`, `s.x := 3`, `len(q)` und ein Array-Literal als Startwert auch auf Modulebene, und der Typ darf UNTER der Variablen deklariert stehen (das Layout wird vorgezogen). Bis 1.0.16G blieb der Slot 0: `q[0] := 3` schrieb nach Adresse 16 und stuerzte ab, `s.x := 3` verpuffte still, und ein Array-Literal als Startwert fiel ersatzlos weg -- der zugehoerige Test druckte 0/0/0 und galt trotzdem als gruen (#1256, #1299). Struct-Elemente in einem globalen `[N]S` gehen nach 1.3.5G (#3355): die N Objekte liegen zusammenhaengend im Datenbereich, jeder Slot zeigt auf eins (bis dahin gemeldet, #1256). Nicht umgesetzt und deshalb GEMELDET: `@redundant` auf einem Aggregat und eine Elementzahl, die keine Konstante zwischen 1 und 33554431 ist. |
 | Capability-Argumente, Wirkung | 22 | Der Capability-NAME wird geprueft, der ARGUMENTNAME seit 1.0.13C ebenfalls: ein unbekannter Schluessel (`fs.read(pfad: …)`) und ein Argument an einer Capability, die keine nimmt, werden abgewiesen. Gueltige Schluessel: `path` (fs.*, process.exec), `host`/`port` (network.*), `pin` (hardware.gpio), `bus` (i2c/spi), `cs` (spi), `vendor`/`product` (usb). Der WERT wird jedoch **nicht durchgesetzt** — die Sandbox wirkt als Ja/Nein (seccomp-Syscallfilter plus EINE Landlock-Regel fuer `/`), nicht als Beschraenkung auf den genannten Pfad, Rechner oder Port. Der Compiler meldet das an jedem Argument, statt eine Sicherheitszusage vorzutaeuschen, die es nicht gibt (#1108); die Durchsetzung ist als #1173 geführt. Die PortSpec-Bereichsform (`"host":8000-9000`) parst seit 1.0.13C und wird auf Start <= Ende geprueft. |
 | Schmale Ganzzahltypen, Breite | 7 | `intN`/`uintN` mit N < 64 belegen einen vollen 64-Bit-Slot; gekuerzt wird beim SPEICHERN, vorzeichenbehaftet bei `intN`, vorzeichenlos bei `uintN`. Erfasst sind Initialisierung, Zuweisung, Parameter, Rueckgabe, globale Variablen und der `as`-Cast; Strukturfelder liegen ohnehin in ihrer eigenen Breite. Bis 1.0.11D fand die Kuerzung an KEINER dieser Stellen statt (`var a: int8 := 130` ergab 130 statt -126), und `as int8`/`as int16` kuerzten nur in der kurzen Schreibweise (`as i8`) -- #1151. Ein konstanter Wert, der nicht in die Breite passt, wird gekuerzt und nicht gemeldet. Eine globale Variable mit BERECHNETER Initialisierung bleibt weiterhin still 0 (#1164). |

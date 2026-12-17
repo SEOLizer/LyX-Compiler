@@ -95,7 +95,7 @@ habREADME "#2936 Codescrubbing statt Memory"       'Code integrity scrubbing'
 habREADME "#2936 kernel-seeded statt hardware"     'kernel-seeded'
 habREADME "#2936 Score ist informativ"             'it does not block the build'
 habREADME "#2936 keine Qualifizierung im README"   'lyxc is **not** a qualified tool'
-habREADME "#2936 richtige Basisadresse bei packed"  'peek64(@mmio)'
+habREADME "#2936 richtige Basisadresse bei packed"  'var basis: int64 := @mmio;'
 
 echo "---"
 echo "PASS=$PASS FAIL=$FAIL"

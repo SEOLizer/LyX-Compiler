@@ -275,7 +275,7 @@ E
 insp_pruefen() {
   local was="$1" got="$2"
   local erw
-  erw=$'[Inspect:count] 42\n[Inspect:neg] -7\n[Inspect:isActive] true\n[Inspect:isOff] false\n[Inspect:message] Hello, Debug!\n[Inspect:einhalb] 0.500000\n[Inspect:d] 20261215\n[Inspect:fest] <Adresse N>\n[Inspect:p] {a=0, b=0}\n[Inspect:?] 30'
+  erw=$'[Inspect:count] 42\n[Inspect:neg] -7\n[Inspect:isActive] true\n[Inspect:isOff] false\n[Inspect:message] Hello, Debug!\n[Inspect:einhalb] 0.500000\n[Inspect:d] 20261215\n[Inspect:fest] [0, 0, 30, 0]\n[Inspect:p] {a=0, b=0}\n[Inspect:?] 30'
   got=$(echo "$got" | sed -E 's/<Adresse [0-9]+>/<Adresse N>/')
   if [ "$got" = "$erw" ]; then ok "$was"; else bad "$was -- bekommen: $(echo "$got" | tr '\n' '|' | cut -c1-260)"; fi
 }

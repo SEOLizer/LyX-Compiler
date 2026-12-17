@@ -10,6 +10,7 @@ import std.net.types;
 import std.net.syscalls;
 import std.string;
 import std.io;           // #3367: FloatToStr fuer Gleitkomma in Textzeilen
+import std.bignum;       // #3381: exakte Ziffernerzeugung fuer FLOAT/DOUBLE
 import std.crypto.sha1;
 import std.net.dns;       // #2978: GetHostByName -- ein Hostname ergab 0.0.0.0
 
@@ -1084,10 +1085,13 @@ fn skipLenEncStr(row: int64, pos: int64): int64 {
 // hat Kopfbyte, NULL-Bitmap und Werte fester Breite -- als Text gelesen ergab das
 // Muell. Statt jeden Getter zu verdoppeln, bekommt die Ergebnisliste Textzeilen.
 // Die Darstellung folgt dem Server (Ganzzahl dezimal, DATE "JJJJ-MM-TT", TIME mit
-// Stunden ueber 24). Grenze: FLOAT/DOUBLE werden mit FloatToStr gerundet
-// (6 bzw. 15 Nachkommastellen, Nullen hinten gekuerzt) und nicht in der kuerzesten
-// Rundreisedarstellung des Servers; 1.5, 0.1, -2.25 stimmen. Fetch/BindResult
-// liefern das exakte Bitmuster.
+// Stunden ueber 24). FLOAT/DOUBLE: seit #3381 wie der Server (MariaDB gemessen):
+// DOUBLE in der kuerzesten Rundreisedarstellung (bis 17 Stellen), FLOAT auf 6
+// geltende Stellen gerundet, Nullen hinten gekuerzt; Exponentform genau dann, wenn
+// der Zehnerexponent unter -15 oder ueber 14 liegt ("1e15", "1.5e-16"). Vorher
+// FloatToStr mit 15 bzw. 6 NACHKOMMAstellen (0.1+0.2 -> "0.3", 1e-30 -> "0",
+// 16777216 als FLOAT exakt statt "16777200"). Fetch/BindResult liefern das exakte
+// Bitmuster.
 
 // Schreibt s als lenenc-Zeichenfolge (< 251 Zeichen) nach out+op; Rueckgabe: neues op.
 fn mysqlPutText(out: int64, op: int64, s: pchar): int64 {
@@ -1116,36 +1120,195 @@ fn mysqlU64ToStr(v: int64): pchar {
     return StrConcat(IntToStr(q), IntToStr(v - q * 10));
 }
 
-// Gleitkomma als Text, Nullen hinter dem Punkt gekuerzt ("1.500" -> "1.5", "2.0" -> "2").
-fn mysqlFloatText(v: f64, prec: int64): pchar {
-    var s: pchar := FloatToStr(v, prec);
-    var l: int64 := StrLen(s);
-    var dot: bool := false;
-    var k: int64 := 0;
-    while (k < l) {
-        var c: int64 := peek8(s + k);
-        if (c == 46) { dot := true; }
-        if (c == 101) { return s; }   // Exponentform: nicht anfassen
-        k += 1;
-    }
-    if (!dot) { return s; }
-    while (l > 0 && peek8(s + l - 1) == 48) { l -= 1; }
-    if (l > 0 && peek8(s + l - 1) == 46) { l -= 1; }
-    poke8(s + l, 0);
-    return s;
+// ---- #3381: FLOAT/DOUBLE als Text wie der Server -----------------------------
+// Ziffern exakt mit Grossen Zahlen (Burger/Dybvig, "Printing Floating-Point Numbers
+// Quickly and Accurately"): kein Rundungsfehler, auch an den Grenzen.
+
+fn mysqlBigNew(): int64 { return BigNew(48); }
+
+// dst := v << n  (v < 2^63)
+fn mysqlBigSetShl(dst: int64, v: int64, n: int64): void {
+    var t: int64 := mysqlBigNew();
+    BigSetU64(t, v);
+    BigShl(t, n, dst);
+    BigFree(t);
 }
 
-// FLOAT (binary32) als f64, ohne f32-Typ: Vorzeichen, Exponent, Mantisse.
-fn mysqlF32Bits(raw: int64): f64 {
-    var e: int64 := (raw >> 23) & 0xFF;
-    var m: int64 := raw & 0x7FFFFF;
-    var v: f64 := (m as f64) / 8388608.0;
-    var ex: int64 := e - 127;
-    if (e == 0) { ex := -126; } else { v := v + 1.0; }
-    while (ex > 0) { v := v * 2.0; ex -= 1; }
-    while (ex < 0) { v := v / 2.0; ex += 1; }
-    if (((raw >> 31) & 1) == 1) { v := 0.0 - v; }
-    return v;
+fn mysqlBigMul10(x: int64): void { BigMulU64(x, 10, x); }
+
+// Erzeugt die Dezimalziffern von raw (Bitmuster, f32: 32 Bit, f64: 64 Bit).
+// fixed == 0: kuerzeste Darstellung, die zurueckgelesen denselben Wert ergibt;
+// fixed > 0: auf fixed geltende Stellen gerundet (Haelfte: gerade Ziffer), Nullen
+// hinten gekuerzt. Schreibt Ziffern (Zeichen '0'..'9') nach digits, setzt *expOut
+// auf den Zehnerexponenten der ersten Ziffer und liefert die Zahl der Ziffern;
+// 0 fuer Null; -1 fuer NaN/Unendlich.
+fn mysqlDigits(raw: int64, isF32: bool, fixed: int64, digits: int64, expOut: int64): int64 {
+    var f: int64 := 0;
+    var e: int64 := 0;
+    var minE: int64 := 0 - 1074;
+    var hidden: int64 := 1 << 52;
+    var ef: int64 := 0;
+    var mant: int64 := 0;
+    if (isF32) {
+        ef := (raw >> 23) & 0xFF;
+        mant := raw & 0x7FFFFF;
+        minE := 0 - 149;
+        hidden := 1 << 23;
+        if (ef == 0xFF) { return 0 - 1; }
+        if (ef == 0) { f := mant; e := minE; } else { f := mant | hidden; e := ef - 150; }
+    } else {
+        ef := (raw >> 52) & 0x7FF;
+        mant := raw & 0xFFFFFFFFFFFFF;
+        if (ef == 0x7FF) { return 0 - 1; }
+        if (ef == 0) { f := mant; e := minE; } else { f := mant | hidden; e := ef - 1075; }
+    }
+    if (f == 0) { return 0; }
+    var even: bool := (f & 1) == 0;
+    var r: int64 := mysqlBigNew();
+    var s: int64 := mysqlBigNew();
+    var mp: int64 := mysqlBigNew();
+    var mm: int64 := mysqlBigNew();
+    var t: int64 := mysqlBigNew();
+    var u: int64 := mysqlBigNew();
+    if (r == 0 || s == 0 || mp == 0 || mm == 0 || t == 0 || u == 0) { return 0 - 1; }
+    if (e >= 0) {
+        if (f != hidden) {
+            mysqlBigSetShl(r, f, e + 1); BigSetU64(s, 2);
+            mysqlBigSetShl(mp, 1, e); mysqlBigSetShl(mm, 1, e);
+        } else {
+            mysqlBigSetShl(r, f, e + 2); BigSetU64(s, 4);
+            mysqlBigSetShl(mp, 1, e + 1); mysqlBigSetShl(mm, 1, e);
+        }
+    } else {
+        if (e == minE || f != hidden) {
+            BigSetU64(r, f * 2); mysqlBigSetShl(s, 1, 1 - e);
+            BigSetU64(mp, 1); BigSetU64(mm, 1);
+        } else {
+            BigSetU64(r, f * 4); mysqlBigSetShl(s, 1, 2 - e);
+            BigSetU64(mp, 2); BigSetU64(mm, 1);
+        }
+    }
+    // k: kleinste Zahl mit v < 10^k. Schaetzung ueber die Zweierstelle (nie zu gross,
+    // 0.30102 < log10(2)), danach genau nachgezogen.
+    var bl: int64 := 0;
+    var ft: int64 := f;
+    while (ft > 0) { bl += 1; ft := ft >> 1; }
+    var bits: int64 := e + bl - 1;
+    var k: int64 := bits * 30102 / 100000;
+    if (bits < 0 && bits * 30102 % 100000 != 0) { k := k - 1; }   // abrunden
+    var kk: int64 := 0;
+    if (k >= 0) { while (kk < k) { mysqlBigMul10(s); kk += 1; } }
+    else { while (kk < 0 - k) { mysqlBigMul10(r); mysqlBigMul10(mp); mysqlBigMul10(mm); kk += 1; } }
+    var go: bool := true;
+    while (go) {
+        BigAdd(r, mp, t);
+        var c: int64 := 0;
+        if (fixed == 0) {
+            c := BigCmp(t, s);
+            if (c > 0 || (c == 0 && even)) { mysqlBigMul10(s); k += 1; } else { go := false; }
+        } else {
+            c := BigCmp(r, s);
+            if (c >= 0) { mysqlBigMul10(s); k += 1; } else { go := false; }
+        }
+    }
+    var n: int64 := 0;
+    var done: bool := false;
+    while (!done) {
+        mysqlBigMul10(r); mysqlBigMul10(mp); mysqlBigMul10(mm);
+        var d: int64 := 0;
+        while (BigCmp(r, s) >= 0) { BigSub(r, s, u); BigCopy(u, r); d += 1; }
+        if (fixed > 0) {
+            poke8(digits + n, 48 + d); n += 1;
+            if (n >= fixed) { done := true; }
+        } else {
+            var lo: bool := false;
+            var hi: bool := false;
+            var c1: int64 := BigCmp(r, mm);
+            if (c1 < 0 || (c1 == 0 && even)) { lo := true; }
+            BigAdd(r, mp, t);
+            var c2: int64 := BigCmp(t, s);
+            if (c2 > 0 || (c2 == 0 && even)) { hi := true; }
+            if (!lo && !hi) { poke8(digits + n, 48 + d); n += 1; }
+            else {
+                if (lo && !hi) { }
+                else if (!lo && hi) { d += 1; }
+                else {
+                    BigShl(r, 1, t);
+                    if (BigCmp(t, s) >= 0) { d += 1; }   // Haelfte: aufrunden (kuerzeste Darstellung, beide gueltig)
+                }
+                poke8(digits + n, 48 + d); n += 1;
+                done := true;
+            }
+        }
+    }
+    if (fixed > 0) {
+        // Rest r/s gegen 1/2: Aufrunden, bei genau 1/2 auf die gerade Ziffer
+        BigShl(r, 1, t);
+        var cr: int64 := BigCmp(t, s);
+        var up: bool := false;
+        if (cr > 0) { up := true; }
+        else if (cr == 0 && ((peek8(digits + n - 1) - 48) & 1) == 1) { up := true; }
+        if (up) {
+            var i: int64 := n - 1;
+            while (i >= 0 && peek8(digits + i) == 57) { poke8(digits + i, 48); i -= 1; }
+            if (i >= 0) { poke8(digits + i, peek8(digits + i) + 1); }
+            else { poke8(digits, 49); n := 1; k += 1; }   // 99..9 -> 1, eine Stelle weiter
+        }
+        while (n > 1 && peek8(digits + n - 1) == 48) { n -= 1; }
+    }
+    poke64(expOut, k - 1);
+    BigFree(r); BigFree(s); BigFree(mp); BigFree(mm); BigFree(t); BigFree(u);
+    return n;
+}
+
+// Text wie der Server: Ziffern + Zehnerexponent -> "123.45", "1e15", "-1.5e-16".
+fn mysqlDigitsText(neg: bool, digits: int64, n: int64, ex: int64): pchar {
+    var out: int64 := alloc(64);
+    if (out == 0) { return "0"; }
+    var w: int64 := 0;
+    if (neg) { poke8(out + w, 45); w += 1; }
+    var i: int64 := 0;
+    if (ex < 0 - 15 || ex > 14) {
+        poke8(out + w, peek8(digits)); w += 1;
+        if (n > 1) { poke8(out + w, 46); w += 1; i := 1; while (i < n) { poke8(out + w, peek8(digits + i)); w += 1; i += 1; } }
+        poke8(out + w, 101); w += 1;
+        var es: pchar := IntToStr(ex);
+        var j: int64 := 0;
+        while (peek8(es + j) != 0) { poke8(out + w, peek8(es + j)); w += 1; j += 1; }
+    } else if (ex >= 0) {
+        while (i < ex + 1) {
+            if (i < n) { poke8(out + w, peek8(digits + i)); } else { poke8(out + w, 48); }
+            w += 1; i += 1;
+        }
+        if (n > ex + 1) {
+            poke8(out + w, 46); w += 1;
+            while (i < n) { poke8(out + w, peek8(digits + i)); w += 1; i += 1; }
+        }
+    } else {
+        poke8(out + w, 48); w += 1; poke8(out + w, 46); w += 1;
+        var z: int64 := 0;
+        while (z < 0 - ex - 1) { poke8(out + w, 48); w += 1; z += 1; }
+        while (i < n) { poke8(out + w, peek8(digits + i)); w += 1; i += 1; }
+    }
+    poke8(out + w, 0);
+    return out as pchar;
+}
+
+// FLOAT (f32 = true: 6 geltende Stellen) oder DOUBLE (kuerzeste Rundreise) aus
+// dem Bitmuster raw als Servertext. NaN/Unendlich kennt der Server nicht -> "0".
+fn mysqlRealText(raw: int64, isF32: bool): pchar {
+    var dg: int64 := alloc(40);
+    var eb: int64 := alloc(8);
+    if (dg == 0 || eb == 0) { return "0"; }
+    var fixed: int64 := 0;
+    if (isF32) { fixed := 6; }
+    var n: int64 := mysqlDigits(raw, isF32, fixed, dg, eb);
+    var neg: bool := false;
+    if (isF32) { neg := ((raw >> 31) & 1) == 1; } else { neg := ((raw >> 63) & 1) == 1; }
+    var res: pchar := "0";
+    if (n > 0) { res := mysqlDigitsText(neg, dg, n, peek64(eb)); }
+    free(dg, 40); free(eb, 8);
+    return res;
 }
 
 // Rueckgabe: neue Textzeile (Speicher: alloc(len + 1)), Laenge nach *lenOut;
@@ -1185,12 +1348,9 @@ fn mysqlBinRowToText(res: MySQLResult, row: int64, rlen: int64, lenOut: int64): 
                     while (k < n) { raw := raw | ((peek8(row + pos + k) & 0xFF) << (8 * k)); k += 1; }
                     pos := pos + n;
                     if (t == 5) {
-                        var tmp: int64 := alloc(8);
-                        poke64(tmp, raw);
-                        op := mysqlPutText(out, op, mysqlFloatText(peekf64(tmp), 15));
-                        free(tmp, 8);
+                        op := mysqlPutText(out, op, mysqlRealText(raw, false));   // #3381
                     } else if (t == 4) {
-                        op := mysqlPutText(out, op, mysqlFloatText(mysqlF32Bits(raw), 6));
+                        op := mysqlPutText(out, op, mysqlRealText(raw, true));
                     } else if (uns) {
                         op := mysqlPutText(out, op, mysqlU64ToStr(raw));
                     } else {

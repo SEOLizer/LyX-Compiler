@@ -3280,8 +3280,15 @@ pub type EmitRISCV64 = class {
   // aufgerundet, mmap geprueft (#2144). Vorher ein mmap je StrConcat/StrSub/
   // IntToStr — eine Seite, ein Mapping, nie freigegeben.
   //
-  // NICHT atomar: das Backend kennt keine Threads. Kommen sie dazu, braucht
-  // der schnelle Weg LR/SC und der langsame eine Sperre.
+  // Nebenlaeufigkeitsfest seit #3392: dasselbe Protokoll wie
+  // _arenaAlloc3090 (src/ir_lower.lyx) und emitBumpAlloc (arm64). Schnellweg:
+  // Zeiger lesen, FENCE r,r, Ende lesen, Zeiger per LR/SC von dem gelesenen
+  // Wert auf den neuen setzen (schlaegt fehl, wenn ein anderer dazwischen kam).
+  // Neuer Block unter einer Sperre IN Ende: Ende = 1 heisst "es wird gerade
+  // ein Block geholt"; wer Ende per LR/SC auf 1 setzt, holt ihn und schreibt
+  // ERST den Zeiger, dann FENCE w,w, dann das Ende. Anfangszustand beide 0.
+  // Die LR/SC-Schleifen enthalten nur Vergleich und Sprung (eingeschraenkte
+  // Schleife, Fortschritt garantiert); das Lesen des Endes steht davor.
   //
   // Register: nur a0-a7, t0, t1, t2. StrConcat und StrSub halten t3-t6 ueber
   // die Anforderung hinweg. a1 ist danach die auf 16 aufgerundete Groesse.
@@ -3290,13 +3297,25 @@ pub type EmitRISCV64 = class {
     self.rv_ADDI(RV_A1, RV_A1, 15);
     self.rv_e32(0x13 | (RV_A1 << 7) | (7 << 12) | (RV_A1 << 15) | ((0 - 16) & 0xFFF) << 20);   // ANDI a1, a1, -16
     self.emitGlobalAddr(self.bumpGIdx);           // t2 = &Zeiger, t2+8 = &Ende
-    self.rv_LD(RV_A0, RV_T2, 0);
-    self.rv_LD(RV_A2, RV_T2, 8);
+    self.rv_LD(RV_A0, RV_T2, 0);                  // L0: Zeiger
+    self.rv_e32(0x0220000F);                      // FENCE r,r
+    self.rv_LD(RV_A2, RV_T2, 8);                  // Ende
     self.rv_ADD(RV_A3, RV_A0, RV_A1);
-    self.rv_Bcond(6, RV_A2, RV_A3, 12);           // BLTU Ende, neu -> langsam
-    self.rv_SD(RV_A3, RV_T2, 0);
+    self.rv_Bcond(6, RV_A2, RV_A3, 24);           // BLTU Ende, neu -> langsam
+    self.rv_e32(0x1600302F | (RV_T2 << 15) | (RV_A4 << 7));                     // lr.d.aqrl a4, (t2)
+    self.rv_Bcond(1, RV_A4, RV_A0, 0 - 24);       // BNE a4, a0 -> L0
+    self.rv_e32(0x1E00302F | (RV_A3 << 20) | (RV_T2 << 15) | (RV_A5 << 7));     // sc.d.aqrl a5, a3, (t2)
+    self.rv_Bcond(1, RV_A5, 0, 0 - 12);           // BNEZ a5 -> lr
     var pFertig: int64 := self.codeLen;
     self.rv_JAL_x0(0);                            // -> fertig (nachgetragen)
+    // langsam: Ende == 1 heisst, ein anderer holt gerade den Block
+    self.rv_LI(RV_T0, 1);
+    self.rv_Bcond(0, RV_A2, RV_T0, 0 - 44);       // BEQ Ende, 1 -> L0
+    self.rv_ADDI(RV_T1, RV_T2, 8);
+    self.rv_e32(0x1600302F | (RV_T1 << 15) | (RV_A4 << 7));                     // lr.d.aqrl a4, (t1)
+    self.rv_Bcond(1, RV_A4, RV_A2, 0 - 56);       // BNE a4, Ende -> L0
+    self.rv_e32(0x1E00302F | (RV_T0 << 20) | (RV_T1 << 15) | (RV_A5 << 7));     // sc.d.aqrl a5, t0, (t1)  (Ende := 1)
+    self.rv_Bcond(1, RV_A5, 0, 0 - 12);           // BNEZ a5 -> lr
     // langsam: t1 = max(64 KiB, Groesse auf Seiten aufgerundet)
     self.rv_LI64(RV_T0, 4095);
     self.rv_ADD(RV_T1, RV_A1, RV_T0);
@@ -3316,9 +3335,10 @@ pub type EmitRISCV64 = class {
     self.rv_ECALL();
     self.rv_mmapGeprueft();
     self.rv_ADD(RV_A2, RV_A0, RV_T1);
-    self.rv_SD(RV_A2, RV_T2, 8);                  // Ende
     self.rv_ADD(RV_A3, RV_A0, RV_A6);
-    self.rv_SD(RV_A3, RV_T2, 0);                  // Zeiger
+    self.rv_SD(RV_A3, RV_T2, 0);                  // Zeiger zuerst ...
+    self.rv_e32(0x0110000F);                      // FENCE w,w
+    self.rv_SD(RV_A2, RV_T2, 8);                  // ... dann Ende
     var rel: int64 := self.codeLen - pFertig;
     var b20:    int64 := (rel >> 20) & 0x1;
     var b10_1:  int64 := (rel >> 1)  & 0x3FF;

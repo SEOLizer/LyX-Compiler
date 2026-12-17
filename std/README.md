@@ -1416,7 +1416,7 @@ XML parser and generator. Lesen und Schreiben sind nicht symmetrisch: `ParseStri
 
 ### Generation
 - `WriteDeclaration(output, version, encoding: pchar): int64` - XML declaration
-- `WriteElement(output, tagName, attrs, attrCount, text, indent: pchar): int64` - Write element; Attributwerte (je 64 Byte im 128-Byte-Slot) werden selbst maskiert (`& < > "`), der Text nicht (#3368)
+- `WriteElement(output, tagName, attrs, attrCount, text, indent: pchar): int64` - Write element; Attributwerte (je 64 Byte im 128-Byte-Slot) werden selbst maskiert (`& < > "`), der Text seit #3381 ebenfalls (`& < >`; schon mit `EscapeText` maskierter Text wird doppelt maskiert)
 - `WriteDocument(output, rootName, rootText, version, encoding: pchar): int64` - Complete document
 
 ### Escaping

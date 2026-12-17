@@ -12,8 +12,10 @@
 # waren gleich verschoben, deshalb fiel es bei skalaren Elementen nie auf —
 # gedeckt war das nur durch die Seitengroesse der mmap.
 #
-# Semantik: ZEIGER-Slots. `arr[i] := s` teilt das Objekt mit `s`, wie die
-# Struct-Zuweisung sonst auch; die Slots werden bei der Deklaration mit
+# Semantik: ZEIGER-Slots (die Objekte gehoeren dem Array). `arr[i] := s` KOPIERT
+# den Inhalt in das Objekt des Slots -- seit #1612 fuer Structs ueber 8 Byte,
+# seit #3383 auch bis 8 Byte (vorher teilten sich Element und `s` das Objekt, und
+# dieser Test hielt genau das fest). Die Slots werden bei der Deklaration mit
 # frischen Objekten belegt, damit `arr[0].v := 42` ohne vorheriges `new` geht —
 # genauso wie ein `var s: S;` seit WP-10d angelegt wird.
 #
@@ -115,9 +117,9 @@ fn main(): int64 {
     return 0;
 }" '77'
 
-# --- Zeiger-Semantik ------------------------------------------------------
-# `arr[i] := s` teilt das Objekt. Wer das Element aendert, aendert `s` mit.
-out "Ablegen teilt das Objekt" "$K
+# --- Wertsemantik (#3383, vorher: Zeiger-Semantik) ------------------------
+# `arr[i] := s` kopiert. Wer das Element aendert, laesst `s` unberuehrt.
+out "Ablegen kopiert den Inhalt, teilt das Objekt nicht (#3383)" "$K
 fn main(): int64 {
     var arr: S[2];
     var s: S;
@@ -125,8 +127,10 @@ fn main(): int64 {
     arr[0] := s;
     arr[0].v := 42;
     PrintLn(s.v);
+    PrintLn(arr[0].v);
     return 0;
-}" '42'
+}" '5
+42'
 
 # Das Element als Ganzes lesen — lief schon vor dem Fix und muss es weiter.
 out "Element in eine Variable uebernehmen" "$K

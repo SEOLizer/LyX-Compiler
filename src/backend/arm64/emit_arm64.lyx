@@ -5118,9 +5118,17 @@ pub type EmitARM64 = class {
   // StrConcat/StrSub/IntToStr ein eigenes mmap — eine Seite, ein Mapping,
   // nie freigegeben; nach rund einer Million war vm.max_map_count erschoepft.
   //
-  // NICHT atomar: dieses Backend kennt keine Threads (kein clone). Kommen sie
-  // dazu, muss der schnelle Weg LDAXR/STLXR werden und der langsame eine
-  // Sperre bekommen, wie x86 sie mit `lock cmpxchg` hat.
+  // Nebenlaeufigkeitsfest seit #3392 (std.thread laeuft auf arm64, #3090):
+  // dasselbe Protokoll wie _arenaAlloc3090 (src/ir_lower.lyx) und
+  // cg_emitBumpAtomarIn auf x86 -- die muessen uebereinstimmen. Schnellweg:
+  // Zeiger per LDAXR lesen, Ende lesen, neuen Zeiger per STLXR setzen (schlaegt
+  // fehl, sobald ein anderer dazwischen kam oder den Block gewechselt hat).
+  // Neuer Block unter einer Sperre IN Ende: Ende = 1 heisst "es wird gerade
+  // ein Block geholt" (neu > 1, der Schnellweg faellt also in den langsamen,
+  // und der wartet). Wer Ende per LDAXR/STLXR von seinem gelesenen Wert auf 1
+  // setzt, holt den Block und schreibt ERST den Zeiger, DANN das Ende (STLR).
+  // Anfangszustand beide 0. Vorher: Lesen und Schreiben ohne Schutz, zwei
+  // Threads bekamen dieselbe Stelle (gemessen: ~40 % der Verkettungen falsch).
   //
   // Register: nur x0-x6, x8, x16, x17. StrConcat haelt x9-x12, StrSub x7,
   // x9 und x10 ueber die Anforderung hinweg. x1 ist danach die auf 16
@@ -5135,14 +5143,26 @@ pub type EmitARM64 = class {
     self._emitGlobalAddrX9(self.bumpGIdx);
     self.emit32(0xAA0903F0);   // MOV x16, x9
     self.emit32(0xAA1103E9);   // MOV x9, x17
-    self.emit32(0xF9400200);   // LDR x0, [x16]       (Zeiger)
-    self.emit32(0xF9400602);   // LDR x2, [x16, #8]   (Ende)
+    // x4/x5 sind bis zum mmap frei; x0 dient im langsamen Weg als Status.
+    self.emit32(0xC85FFE00);   // L0: LDAXR x0, [x16]  (Zeiger)
+    self.emit32(0xF9400602);   // LDR x2, [x16, #8]    (Ende)
     self.emit32(0x8B010003);   // ADD x3, x0, x1
     self.emit32(0xEB02007F);   // CMP x3, x2
-    self.emit32(0x54000068);   // B.HI +3 (langsam)
-    self.emit32(0xF9000203);   // STR x3, [x16]
+    self.emit32(0x54000088);   // B.HI +4 (langsam)
+    self.emit32(0xC804FE03);   // STLXR w4, x3, [x16]
+    self.emit32(0x35FFFF44);   // CBNZ w4, L0
     var pFertig: int64 := self.codeLen;
     self.emit32(0x14000000);   // B fertig (nachgetragen)
+    // langsam: Ende == 1 heisst, ein anderer holt gerade den Block
+    self.emit32(0xF100045F);   // CMP x2, #1
+    self.emit32(0x54FFFEE0);   // B.EQ L0
+    self.emit32(0x91002205);   // ADD x5, x16, #8
+    self.emit32(0xD2800023);   // MOVZ x3, #1
+    self.emit32(0xC85FFCA4);   // L1: LDAXR x4, [x5]
+    self.emit32(0xEB02009F);   // CMP x4, x2
+    self.emit32(0x54FFFE41);   // B.NE L0  (Ende hat sich geaendert)
+    self.emit32(0xC800FCA3);   // STLXR w0, x3, [x5]   (Ende := 1)
+    self.emit32(0x35FFFF80);   // CBNZ w0, L1
     // langsam: Blockgroesse = max(64 KiB, Anforderung auf Seiten aufgerundet)
     self.emit32(0x913FFC31);   // ADD x17, x1, #4095
     self.emit32(0x9274CE31);   // AND x17, x17, #~4095
@@ -5184,10 +5204,11 @@ pub type EmitARM64 = class {
     self.emit32(0xD4000001);   // SVC #0 -> x0 = Blockanfang
     self.emitMmapGeprueft();
     }
-    self.emit32(0x8B110002);   // ADD x2, x0, x17
-    self.emit32(0xF9000602);   // STR x2, [x16, #8]  (Ende)
+    self.emit32(0x8B110002);   // ADD x2, x0, x17    (neues Ende)
     self.emit32(0x8B060003);   // ADD x3, x0, x6
-    self.emit32(0xF9000203);   // STR x3, [x16]      (Zeiger)
+    self.emit32(0xC89FFE03);   // STLR x3, [x16]     (Zeiger zuerst ...)
+    self.emit32(0x91002205);   // ADD x5, x16, #8
+    self.emit32(0xC89FFCA2);   // STLR x2, [x5]      (... dann Ende)
     var rel: int64 := (self.codeLen - pFertig) / 4;
     poke32(self.codeBuf + pFertig, 0x14000000 | (rel & 0x3FFFFFF));
   }

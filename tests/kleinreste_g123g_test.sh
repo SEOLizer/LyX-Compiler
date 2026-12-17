@@ -256,9 +256,9 @@ if [ -n "$QEMU_ARM64" ]; then
   g=$( ( ulimit -v 4000000; "$QEMU_ARM64" "$TMP/ovf_an_android-arm64.bin" ) 2>&1 ); rc=$?
   if [ "$rc" = "1" ] && echo "$g" | grep -q "integer overflow detected"; then ok "#3359 android-arm64 (qemu): bricht ab"; else bad "#3359 android-arm64 laeuft nicht ab (rc=$rc)"; fi
 fi
-# Gegenseite: ein Ziel ohne Umsetzung warnt weiter
-uebers ovf_an wasm32
-if grep -q "nicht umgesetzt" "$TMP/ovf_an.log"; then ok "#3359 wasm32 warnt weiter, dass nicht geprueft wird"; else bad "#3359 wasm32: Warnung fehlt"; fi
+# Gegenseite: ein Ziel ohne Umsetzung warnt weiter (wasm32 setzt es seit #3389 um)
+uebers ovf_an i386
+if grep -q "nicht umgesetzt" "$TMP/ovf_an.log"; then ok "#3359 i386 warnt weiter, dass nicht geprueft wird"; else bad "#3359 i386: Warnung fehlt"; fi
 
 # --- #3360 --------------------------------------------------------------------
 # Inspect(struct/klasse): Feldinhalt statt <Adresse N>. Die Adresse eines
@@ -286,11 +286,11 @@ E
 insp_st_pruefen() {
   local was="$1" got erw
   got=$(echo "$2" | sed -E 's/<Adresse [0-9]+>/<Adresse N>/g')
-  erw=$'[Inspect:p] {a=1, b=0}\n[Inspect:q] {ok=true, x=0.500000, s=hi, p=<Adresse N>}\n[Inspect:d] {v=7, w=8, flag=true}\n[Inspect:arr] <Adresse N>'
+  erw=$'[Inspect:p] {a=1, b=0}\n[Inspect:q] {ok=true, x=0.500000, s=hi, p={a=0, b=0}}\n[Inspect:d] {v=7, w=8, flag=true}\n[Inspect:arr] [0, 0]'
   if [ "$got" = "$erw" ]; then ok "$was"; else bad "$was -- bekommen: $(echo "$got" | tr '\n' '|' | cut -c1-260)"; fi
 }
 uebers insp_st linux
-if [ "$RC" = "0" ]; then insp_st_pruefen "#3360 x86-64: Inspect(struct/klasse) druckt {feld=wert}, Array bleibt Adresse" "$( ( ulimit -v 2000000; "$TMP/insp_st.bin" ) 2>&1 )"
+if [ "$RC" = "0" ]; then insp_st_pruefen "#3360 x86-64: Inspect(struct/klasse) druckt {feld=wert}, struct-Feld und festes Array den Inhalt (#3389)" "$( ( ulimit -v 2000000; "$TMP/insp_st.bin" ) 2>&1 )"
 else bad "#3360 x86-64 uebersetzt nicht: $(grep -m1 -iE 'error|lyxc:' "$TMP/insp_st.log" | cut -c1-100)"; fi
 for t in arm64 riscv; do
   case "$t" in arm64) q="$QEMU_ARM64";; riscv) q="$QEMU_RISCV64";; esac
@@ -307,7 +307,7 @@ fn main(): int64 { var h: f64 := 0.5; Inspect(h); return 0; }
 E
 for t in wasm32 esp32; do
   uebers insp_f "$t"
-  if [ "$RC" != "0" ] && grep -qE "Builtin 403|passt nicht in 32 Bit" "$TMP/insp_f.log"; then ok "#3360 $t: Inspect(f64) scheitert weiter laut (Backend-Luecke, kein stiller Wert)"
+  if [ "$RC" != "0" ] && grep -qE "Inspect\(f64/f32\) gibt es auf diesem Ziel nicht|Builtin 403|passt nicht in 32 Bit" "$TMP/insp_f.log"; then ok "#3360 $t: Inspect(f64) scheitert weiter laut (Backend-Luecke, kein stiller Wert)"
   else bad "#3360 $t: Inspect(f64) rc=$RC -- Luecke geschlossen? Test und Issue nachziehen"; fi
 done
 

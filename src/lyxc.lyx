@@ -24,7 +24,6 @@ import src.frontend.depth_guard;   // #1509
 import src.ir;
 import src.ir_lower;
 import src.ir_optimize;
-import src.ir_inline;
 import src.ir_call_graph;
 import src.codegen_x86;
 import src.backend.arm64.emit_arm64;
@@ -34,7 +33,6 @@ import src.backend.ziel_modell;   // #2552: LYX_TC_* + Zieleigenschaften (eine Q
 import src.backend.cpu_merkmale;   // #2868: EINE Tabelle fuer --target-cpu/@cpu
 import src.backend.elf.write_elf;
 import src.backend.pe.write_pe;
-import src.backend.macho.write_macho;
 import src.frontend.ffi_parser;
 import src.std.fs;
 import src.std.time;
@@ -481,6 +479,7 @@ pub type CompilerConfig = class {
   dumpParser: bool;
   dumpSema: bool;
   dumpIR: bool;
+  dumpIRMode: int64;   // #2897: 0 = vor Stage 6 (Vorgabe), 1 = nach, 2 = beide
   dumpASM: bool;
   emitASM: bool;
   dumpList: bool;
@@ -782,6 +781,7 @@ pub type CompilerConfig = class {
     self.dumpParser := false;
     self.dumpSema := false;
     self.dumpIR := false;
+    self.dumpIRMode := 0;
     self.dumpASM := false;
     self.emitASM := false;
     self.dumpList := false;
@@ -1207,6 +1207,7 @@ pub type CompilerConfig = class {
     self.dumpParser := false;
     self.dumpSema := false;
     self.dumpIR := false;
+    self.dumpIRMode := 0;
     self.dumpASM := false;
     self.dumpRelocs := false;
     self.callGraph := false;
@@ -2046,8 +2047,11 @@ pub type CompilerConfig = class {
       self.dumpParser := true;
       return;
     }
+    // #3340: --dump-sema und --list setzten ein Feld, das nie gelesen wurde
+    // (dumpSemaInfo druckte nur eine Kopfzeile), rc 0 ohne Ausgabe. Abgewiesen
+    // wie --trace, bis es eine Umsetzung gibt.
     if StrCmp(arg, "--dump-sema"c) == 0 {
-      self.dumpSema := true;
+      self._rejectUnimplemented("--dump-sema"c);
       return;
     }
     // #2551: Erreichbarkeitsanalyse auf Funktionsebene. BEWUSST ein Schalter
@@ -2067,6 +2071,18 @@ pub type CompilerConfig = class {
       return;
     }
     if StrCmp(arg, "--dump-ir"c) == 0 {
+      self.dumpIR := true;
+      return;
+    }
+    // #2897: --dump-ir=vor|nach|beide. Nackt = vor (Vorgabe, unveraendert).
+    // StrCmp gegen den nackten Namen und StrStartsWith gegen "--dump-ir="
+    // getrennt, wie bei --compile-profile.
+    if StrStartsWith(arg, "--dump-ir=") {
+      var dv: pchar := ((arg as int64) + 10) as pchar;
+      if StrCmp(dv, "vor"c) == 0 { self.dumpIRMode := 0; }
+      else if StrCmp(dv, "nach"c) == 0 { self.dumpIRMode := 1; }
+      else if StrCmp(dv, "beide"c) == 0 { self.dumpIRMode := 2; }
+      else { self._rejectWert("--dump-ir"c, dv, "vor, nach, beide"c); return; }
       self.dumpIR := true;
       return;
     }
@@ -2104,7 +2120,7 @@ pub type CompilerConfig = class {
       return;
     }
     if StrCmp(arg, "--list"c) == 0 {
-      self.dumpList := true;
+      self._rejectUnimplemented("--list"c);   // #3340
       return;
     }
 
@@ -2511,7 +2527,7 @@ pub type CompilerConfig = class {
     if StrCmp(arg, "--version"c) == 0 {
       PrintStr("lyxc"c);
       PrintStr(" "c);
-      PrintStrLn("1.3.5H"c);
+      PrintStrLn("1.3.6A"c);
       PrintStr("Build: "c);
       PrintStrLn("bootstrap"c);
       self.exitCode := 0;
@@ -2533,7 +2549,7 @@ pub type CompilerConfig = class {
       PrintStr("  Name: "c);
       PrintStrLn("lyxc"c);
       PrintStr("  Version: "c);
-      PrintStrLn("1.3.5H"c);
+      PrintStrLn("1.3.6A"c);
       PrintStr("  Build: "c);
       PrintStrLn("bootstrap"c);
       PrintStr("  Target: "c);
@@ -2761,6 +2777,33 @@ pub type CompilerConfig = class {
   // stumm durch: `--arch=xtensa` liess das Ziel auf x86-64 stehen und erzeugte
   // ein x86-64-ELF, ohne ein Wort. Das ist derselbe stille Default wie ein
   // Schalter ohne Wirkung, nur schlechter zu finden.
+  // Stage 6 (#2897: ein Ort fuer den IR-Weg und fuer den Abzug auf dem x86-Weg).
+  fn _irOptimiere(irMod: IRModule, semaOpt: int64) {
+    if (self.optLevel != 0) {
+      var irOpt: IROptimize := new IROptimize();
+      irOpt.init(irMod);
+      // Prefer inline @optimization_level directive over CLI flag when set
+      var effOpt: int64 := self.optLevel;
+      if (semaOpt != 2) { effOpt := semaOpt; }  // non-default inline wins
+      irOpt.optLevel := effOpt;
+      irOpt.optimize();
+    }
+  }
+
+  // --dump-ir auf dem x86-Weg: das Erzeugnis entsteht dort ohne diese IR, der
+  // Abzug "nach" laeuft den Optimierer deshalb nur fuer die Anzeige (#2897).
+  fn _dumpIRPhasen(m: IRModule, semaOpt: int64) {
+    if self.dumpIRMode != 1 {
+      if self.dumpIRMode == 2 { PrintStrLn("=== IR vor Stage 6 ==="); }
+      m.dump();
+    }
+    if self.dumpIRMode != 0 {
+      self._irOptimiere(m, semaOpt);
+      PrintStrLn("=== IR nach Stage 6 ===");
+      m.dump();
+    }
+  }
+
   fn _rejectWert(name: pchar, wert: pchar, erlaubt: pchar) {
     EPrintStr("lyxc: "c);
     EPrintStr(name);
@@ -2816,7 +2859,7 @@ pub type CompilerConfig = class {
   }
 
   fn printHelp(): void {
-    PrintStrLn("lyxc 1.3.5H (bootstrap)");
+    PrintStrLn("lyxc 1.3.6A (bootstrap)");
     PrintStrLn("Copyright (c) 2026 Andreas Roene. All rights reserved.");
     PrintStrLn("");
     PrintStrLn("Verwendung: lyxc <datei.lyx> [-o <ausgabe>] [--target=TARGET] [--arch=ARCH]");
@@ -2858,6 +2901,11 @@ pub type CompilerConfig = class {
     PrintStrLn("  --warnings-as-errors   Warnungen brechen ab, kein Erzeugnis");
     PrintStrLn("  --no-opt               Optimierungen deaktivieren (wie -O0)");
     PrintStrLn("  -O0|-O1|-O2|-O3        Optimierstufe (Standard: -O2)");
+    PrintStrLn("                         Die IR-Paesse (Faltung, Kopienweitergabe, Strength Reduction,");
+    PrintStrLn("                         tote Variablen, CSE) laufen nur auf den IR-Zielen (arm64,");
+    PrintStrLn("                         riscv64, lyxos, ...). x86-64 erzeugt direkt aus dem AST und");
+    PrintStrLn("                         kennt davon nur Konstantenfaltung und tote Zweige im Codegen;");
+    PrintStrLn("                         -O1/-O2/-O3 liefern dort dasselbe Erzeugnis (#3144).");
     PrintStrLn("  -Osafe                 Optimierstufe: nur nachweislich sichere Umformungen");
     PrintStrLn("  --debug                Debug-Info einbetten");
     PrintStrLn("  --mcdc-struktur        MC/DC-Strukturanalyse (Uebersetzungszeit, keine Laufzeitmessung)");
@@ -2945,7 +2993,6 @@ pub type CompilerConfig = class {
     PrintStrLn("  --opt=<stufe>          wie -O (0..3)");
     PrintStrLn("  --quiet                Versionsbanner und Hinweise unterdruecken");
     PrintStrLn("  --verbose              ausfuehrliche Meldungen");
-    PrintStrLn("  --list                 uebersetzte Einheiten auflisten");
     PrintStrLn("  --no-libc-init         ohne libc-Startcode (freistehend)");
     PrintStrLn("  --win64-syscalls=<modus> Win64: rohe Linux-Syscalls im PE (warnen, fehler)");
     PrintStrLn("  --units-install-dir=P  Zielverzeichnis fuer vorkompilierte Einheiten");
@@ -2957,8 +3004,7 @@ pub type CompilerConfig = class {
     PrintStrLn("Diagnose (Ausgabe nach stdout, Erzeugnis entsteht weiterhin):");
     PrintStrLn("  --dump-lexer           Tokenstrom");
     PrintStrLn("  --dump-parser          Parserstufen");
-    PrintStrLn("  --dump-sema            Symbole und Entscheidungen der sema");
-    PrintStrLn("  --dump-ir              IR-Befehle");
+    PrintStrLn("  --dump-ir[=vor|nach|beide]  IR-Befehle vor (Vorgabe) bzw. nach Stage 6 (Optimierer)");
     PrintStrLn("  --ir-source-map        IR-Befehle mit Quellzeile");
     PrintStrLn("  --emit-semarti=<datei> semARTI-Bericht schreiben");
     PrintStrLn("");
@@ -3947,7 +3993,7 @@ pub type CompilerConfig = class {
       // #2783: den eigenen Stand in die .lyu schreiben. Das Literal wird von
       // tools/next_version.sh mitgepflegt (dessen sed ersetzt JEDES "<ver>"c
       // in dieser Datei), steht also nicht als fuenfte lebende Stelle daneben.
-      lyw.LywErzeuger("1.3.5H"c, StrLen("1.3.5H"c));
+      lyw.LywErzeuger("1.3.6A"c, StrLen("1.3.6A"c));
       lyw.Serialize(inputFile, sema, self._lyuArchFuerZiel());
       var lyuPath: pchar;
       if outputFile != 0 as pchar {
@@ -4183,7 +4229,7 @@ pub type CompilerConfig = class {
       dLower.irArchCode    := cfg_archCode(self);   // #2127: TARGET_ARCH/TARGET_OS
       dLower.irOsCode      := cfg_osCode(self);
       dLower.lowerModule(astRoot);
-      if self.dumpIR || self.irSourceMap { dMod.dump(); }
+      if self.dumpIR || self.irSourceMap { self._dumpIRPhasen(dMod, sema.optLevel); }
       if self.provenance { self.dumpProvenance(dMod, parser.nodes, source, inputFile); }
       _irNoetig := false;   // Diagnose erledigt — erzeugt wird auf dem Schnellweg
     }
@@ -4571,6 +4617,18 @@ pub type CompilerConfig = class {
     }
     // #3236: arm64 und riscv64 setzen die Pruefung um (ir_lower, _irOvfPruefe);
     // fuer die uebrigen Ziele bleibt die Warnung.
+    // #3389: xtensa und arm-cm/cm4 koennen es grundsaetzlich nicht (32-Bit-
+    // Register, bei xtensa keine gepruefte Trap-Kodierung): kein Erzeugnis,
+    // das Pruefung vortaeuscht. Wer ohne die Pruefung bauen will, laesst die
+    // Direktive fuer dieses Ziel weg (`@if TARGET_ARCH ...`).
+    if sema.overflowCheckEnabled != 0
+       && (self.target == LYX_TC_XTENSA || self.target == LYX_TC_ARM_CM || self.target == LYX_TC_ARM_CM4) {
+      EPrintStr("error: @overflow_check ist fuer das Ziel '"c);
+      EPrintStr(lower._targetName());
+      EPrintStrLn("' nicht umgesetzt und nicht umsetzbar (32-Bit-Register; xtensa ohne gepruefte Trap-Kodierung, #3389)."c);
+      EPrintStrLn("  Die Direktive fuer dieses Ziel weglassen -- ein Erzeugnis ohne Pruefung soll nicht den Anschein einer haben."c);
+      exit(1);
+    }
     if sema.overflowCheckEnabled != 0 && IrOvfZielUnterstuetzt(self.target) == 0 {
       EPrintStr("warning: @overflow_check wird fuer das Ziel '"c);
       EPrintStr(lower._targetName());
@@ -4622,7 +4680,9 @@ pub type CompilerConfig = class {
     self.lyxosResListe := lower.irResListe;   // #1971: fuer die LBF-Ressourcenbloecke
 
     // WP-BC-44: dump IR (--dump-ir or --ir-source-map)
-    if self.dumpIR || self.irSourceMap {
+    // #2897: "vor" (Vorgabe) ist der alte Abzug an alter Stelle, byteweise gleich.
+    if (self.dumpIR || self.irSourceMap) && self.dumpIRMode != 1 {
+      if self.dumpIRMode == 2 { PrintStrLn("=== IR vor Stage 6 ==="); }
       irMod.dump();
     }
 
@@ -4632,14 +4692,11 @@ pub type CompilerConfig = class {
     }
     
     // Stage 6: Optimization (WP-AS-06: gated on CLI optLevel)
-    if (self.optLevel != 0) {
-      var irOpt: IROptimize := new IROptimize();
-      irOpt.init(irMod);
-      // Prefer inline @optimization_level directive over CLI flag when set
-      var effOpt: int64 := self.optLevel;
-      if (sema.optLevel != 2) { effOpt := sema.optLevel; }  // non-default inline wins
-      irOpt.optLevel := effOpt;
-      irOpt.optimize();
+    self._irOptimiere(irMod, sema.optLevel);
+
+    if self.dumpIR && self.dumpIRMode != 0 {
+      PrintStrLn("=== IR nach Stage 6 ===");
+      irMod.dump();
     }
 
     // Stage 7: Code Generation
@@ -5039,6 +5096,7 @@ pub type CompilerConfig = class {
       var asMsb: int64 := peek64(irMod + IR_MOD_OFF_STRBUF);
       var asMfc: int64 := peek64(irMod + IR_MOD_OFF_FUNCLEN);
       var asMainId: int64 := 0;
+      var asMainGefunden: bool := false;   // #3339
       var asMi: int64 := 0;
       while asMi < asMfc {
         var asNoff: int64 := peek64(asMfb + asMi * IR_FUNC_SIZE);
@@ -5047,9 +5105,16 @@ pub type CompilerConfig = class {
           if peek8(asMsb + asNoff) == 109 && peek8(asMsb + asNoff + 1) == 97 &&
              peek8(asMsb + asNoff + 2) == 105 && peek8(asMsb + asNoff + 3) == 110 {
             asMainId := asMi;
+            asMainGefunden := true;
           }
         }
         asMi += 1;
+      }
+      // #3339: Ohne main fiel asMainId auf 0 und die erste Funktion lief als
+      // Programm. Dieselbe Meldung wie x86.
+      if !asMainGefunden && self.outputType != OUTPUT_TYPE_SHARED_LIB && !self.emitObj {
+        EPrintStrLn("error: undefined function 'main' -- no codegen implementation found"c);
+        exit(1);
       }
       var asMainOff: int64 := peek64(self.codeFuncAddrs + asMainId * 8);
       var asBlImm: int64 := (12 + asMainOff) / 4;   // (20 + mainOff - 8) / 4
@@ -5075,72 +5140,31 @@ pub type CompilerConfig = class {
       return newBuf;
     }
 
-    // Fallback: generate _start + main stub in ARM64 instructions.
-    // Layout (all 32-bit ARM64 instructions):
-    //   Offset  0: BL main          (main at offset 12 → delta=3)
-    //   Offset  4: MOVZ x8, #93     (sys_exit)
-    //   Offset  8: SVC #0
-    //   Offset 12: _main prologue
-    //   Offset 12: STP x29,x30,[sp,#-16]!
-    //   Offset 16: MOV x29, sp
-    //   Offset 20: MOVZ x0, #42    (return value)
-    //   Offset 24: LDP x29,x30,[sp],#16
-    //   Offset 28: RET
-    var codeBuf: int64 := alloc(4096);
-    var off: int64 := 0;
+    // #3339: Ohne jede Funktion gibt es auch kein main. Bis 1.3.5H stand hier ein
+    // fest verdrahtetes "MOVZ x0,#42"-Programm, rc 0 -- x86 meldet es (cg_resolvePatches).
+    // Dieselbe Meldung und rc 1; dasselbe wie auf x86, siehe tests/main_fehlt_3339_test.sh.
+    EPrintStrLn("error: undefined function 'main' -- no codegen implementation found"c);
+    exit(1);
+    return 0;
+  }
 
-    // _start (offset 0):
-    // BL main  — main is at offset 12, delta = (12-0)/4 = 3
-    poke8(codeBuf + off,     3);   off := off + 1;  // imm26 low byte
-    poke8(codeBuf + off,     0);   off := off + 1;
-    poke8(codeBuf + off,     0);   off := off + 1;
-    poke8(codeBuf + off,  0x94);   off := off + 1;  // BL opcode
-
-    // MOVZ x8, #93  (= 0xD2800BA8)
-    poke8(codeBuf + off,  0xA8);   off := off + 1;
-    poke8(codeBuf + off,  0x0B);   off := off + 1;
-    poke8(codeBuf + off,  0x80);   off := off + 1;
-    poke8(codeBuf + off,  0xD2);   off := off + 1;
-
-    // SVC #0  (= 0xD4000001)
-    poke8(codeBuf + off,  0x01);   off := off + 1;
-    poke8(codeBuf + off,  0x00);   off := off + 1;
-    poke8(codeBuf + off,  0x00);   off := off + 1;
-    poke8(codeBuf + off,  0xD4);   off := off + 1;
-
-    // main (offset 12):
-    // STP x29,x30,[sp,#-16]!  (= 0xA9BF7BFD)
-    poke8(codeBuf + off,  0xFD);   off := off + 1;
-    poke8(codeBuf + off,  0x7B);   off := off + 1;
-    poke8(codeBuf + off,  0xBF);   off := off + 1;
-    poke8(codeBuf + off,  0xA9);   off := off + 1;
-
-    // MOV x29, sp  (= 0x910003FD)
-    poke8(codeBuf + off,  0xFD);   off := off + 1;
-    poke8(codeBuf + off,  0x03);   off := off + 1;
-    poke8(codeBuf + off,  0x00);   off := off + 1;
-    poke8(codeBuf + off,  0x91);   off := off + 1;
-
-    // MOVZ x0, #42  (= 0xD2800540)
-    poke8(codeBuf + off,  0x40);   off := off + 1;
-    poke8(codeBuf + off,  0x05);   off := off + 1;
-    poke8(codeBuf + off,  0x80);   off := off + 1;
-    poke8(codeBuf + off,  0xD2);   off := off + 1;
-
-    // LDP x29,x30,[sp],#16  (= 0xA8C17BFD)
-    poke8(codeBuf + off,  0xFD);   off := off + 1;
-    poke8(codeBuf + off,  0x7B);   off := off + 1;
-    poke8(codeBuf + off,  0xC1);   off := off + 1;
-    poke8(codeBuf + off,  0xA8);   off := off + 1;
-
-    // RET  (= 0xD65F03C0)
-    poke8(codeBuf + off,  0xC0);   off := off + 1;
-    poke8(codeBuf + off,  0x03);   off := off + 1;
-    poke8(codeBuf + off,  0x5F);   off := off + 1;
-    poke8(codeBuf + off,  0xD6);   off := off + 1;
-
-    self.codeSize := off;
-    return codeBuf;
+  // #3339: Gibt es im IR-Modul eine Funktion namens main? Dieselbe Namenssuche
+  // wie im statischen _start-Zweig von emitARM64 (dort mit eigener Schleife,
+  // weil sie die Id braucht).
+  fn _irHatMain(irMod: int64): bool {
+    var fb: int64 := peek64(irMod + IR_MOD_OFF_FUNCBUF);
+    var sb: int64 := peek64(irMod + IR_MOD_OFF_STRBUF);
+    var fc: int64 := peek64(irMod + IR_MOD_OFF_FUNCLEN);
+    var i: int64 := 0;
+    while i < fc {
+      var noff: int64 := peek64(fb + i * IR_FUNC_SIZE);
+      if peek64(fb + i * IR_FUNC_SIZE + IR_FUNC_OFF_NAMELEN) == 4 {
+        if peek8(sb + noff) == 109 && peek8(sb + noff + 1) == 97 &&
+           peek8(sb + noff + 2) == 105 && peek8(sb + noff + 3) == 110 { return true; }
+      }
+      i += 1;
+    }
+    return false;
   }
 
   fn emitMacOSARM64(irMod: int64): int64 {
@@ -5148,6 +5172,10 @@ pub type CompilerConfig = class {
     // Syscall convention: number in x16, SVC #0x80; exit = 0x2000001.
     var funcCount: int64 := peek64(irMod + IR_MOD_OFF_FUNCLEN);
     if funcCount > 0 {
+      if !self._irHatMain(irMod) && !self.emitObj {   // #3339
+        EPrintStrLn("error: undefined function 'main' -- no codegen implementation found"c);
+        exit(1);
+      }
       var emitter: EmitARM64 := new EmitARM64();
       emitter.init(irMod);
       emitter.setCpuMaske(self.targetCpuMaske);   // #2868
@@ -5178,58 +5206,12 @@ pub type CompilerConfig = class {
       return newBuf;
     }
 
-    // Fallback: minimal stub returning 42
-    var codeBuf: int64 := alloc(4096);
-    var off: int64 := 0;
-
-    // BL main (offset 16 → 4 instructions = 0x94000004)
-    poke8(codeBuf + off, 4);     off := off + 1;
-    poke8(codeBuf + off, 0);     off := off + 1;
-    poke8(codeBuf + off, 0);     off := off + 1;
-    poke8(codeBuf + off, 0x94);  off := off + 1;
-    // MOVZ x16, #1 = 0xD2800030
-    poke8(codeBuf + off, 0x30);  off := off + 1;
-    poke8(codeBuf + off, 0x00);  off := off + 1;
-    poke8(codeBuf + off, 0x80);  off := off + 1;
-    poke8(codeBuf + off, 0xD2);  off := off + 1;
-    // MOVK x16, #0x200, LSL#16 = 0xF2A04010
-    poke8(codeBuf + off, 0x10);  off := off + 1;
-    poke8(codeBuf + off, 0x40);  off := off + 1;
-    poke8(codeBuf + off, 0xA0);  off := off + 1;
-    poke8(codeBuf + off, 0xF2);  off := off + 1;
-    // SVC #0x80 = 0xD4001001
-    poke8(codeBuf + off, 0x01);  off := off + 1;
-    poke8(codeBuf + off, 0x10);  off := off + 1;
-    poke8(codeBuf + off, 0x00);  off := off + 1;
-    poke8(codeBuf + off, 0xD4);  off := off + 1;
-    // main: STP x29,x30,[sp,#-16]! = 0xA9BF7BFD
-    poke8(codeBuf + off, 0xFD);  off := off + 1;
-    poke8(codeBuf + off, 0x7B);  off := off + 1;
-    poke8(codeBuf + off, 0xBF);  off := off + 1;
-    poke8(codeBuf + off, 0xA9);  off := off + 1;
-    // MOV x29, sp = 0x910003FD
-    poke8(codeBuf + off, 0xFD);  off := off + 1;
-    poke8(codeBuf + off, 0x03);  off := off + 1;
-    poke8(codeBuf + off, 0x00);  off := off + 1;
-    poke8(codeBuf + off, 0x91);  off := off + 1;
-    // MOVZ x0, #42 = 0xD2800540
-    poke8(codeBuf + off, 0x40);  off := off + 1;
-    poke8(codeBuf + off, 0x05);  off := off + 1;
-    poke8(codeBuf + off, 0x80);  off := off + 1;
-    poke8(codeBuf + off, 0xD2);  off := off + 1;
-    // LDP x29,x30,[sp],#16 = 0xA8C17BFD
-    poke8(codeBuf + off, 0xFD);  off := off + 1;
-    poke8(codeBuf + off, 0x7B);  off := off + 1;
-    poke8(codeBuf + off, 0xC1);  off := off + 1;
-    poke8(codeBuf + off, 0xA8);  off := off + 1;
-    // RET = 0xD65F03C0
-    poke8(codeBuf + off, 0xC0);  off := off + 1;
-    poke8(codeBuf + off, 0x03);  off := off + 1;
-    poke8(codeBuf + off, 0x5F);  off := off + 1;
-    poke8(codeBuf + off, 0xD6);  off := off + 1;
-
-    self.codeSize := off;
-    return codeBuf;
+    // #3339: Ohne jede Funktion gibt es auch kein main. Bis 1.3.5H stand hier ein
+    // fest verdrahtetes "MOVZ x0,#42"-Programm, rc 0 -- x86 meldet es (cg_resolvePatches).
+    // Dieselbe Meldung und rc 1; dasselbe wie auf x86, siehe tests/main_fehlt_3339_test.sh.
+    EPrintStrLn("error: undefined function 'main' -- no codegen implementation found"c);
+    exit(1);
+    return 0;
   }
 
   // #2169: Mach-O (macos-arm64) und PE (windows-arm64) haben keinen FFI-Weg:
@@ -7279,11 +7261,6 @@ pub type CompilerConfig = class {
     self._dumpASTNode(nodes, src, astRoot, 0);
   }
 
-  fn dumpSemaInfo(sema: int64): void {
-    PrintStrLn("=== SEMANTIC INFO ===");
-    // Would dump symbol table
-  }
-
   // WP-BC-47: count newlines up to offset to get 1-based line number
   fn _lineFromSrcOff(src: pchar, sOff: int64): int64 {
     var line: int64 := 1;
@@ -7343,14 +7320,6 @@ pub type CompilerConfig = class {
   // in Lyx nicht beides ansprechbar: der Feldzugriff geht, der Aufruf
   // segfaultet. Die Attrappen sind entfernt; die tatsaechliche Umsetzung der
   // Diagnose-Schalter fuehrt #1370.
-
-  fn emitASMFile(path: pchar, code: int64, size: int64): void {
-    // Write assembly to file instead of binary
-    // For now, dump to stdout
-    PrintStrLn("=== EMITTED ASSEMBLY ===");
-    PrintStr("Output written to: "c);
-    PrintStrLn(path);
-  }
 
   // #1370: Die Patch-Tabelle des x86-Codegens ausgeben. Sie fuehrt jede
   // Stelle im Codestrom, deren Zieladresse erst nach dem Erzeugen feststeht —
@@ -8148,20 +8117,27 @@ pub type CompilerConfig = class {
     // Was es gibt und nicht gemeldet wird, und was es nicht gibt. Der
     // Unterschied ist der Kern des Berichts, nicht eine Fussnote.
     if self.zlEvN > 0 { j := StrConcat(j, ","c); }
-    j := StrConcat(j, "{\"pass_id\":\"ir-optimize\",\"timing\":\"not_instrumented\",\"decisions\":\"not_instrumented\",\"note\":\"laeuft innerhalb von codegen-* ohne eigene Spanne\"},"c);
+    // #3144: Stage 6 (IR-Optimierer) laeuft nur auf den IR-Zielen. Der x86-64-
+    // Weg erzeugt direkt aus dem AST und erreicht sie nie -- dort "absent", wie
+    // vectorize auf arm64; "laeuft innerhalb von codegen-*" war fuer x86 falsch.
+    if self.target == LYX_TC_X86_64 {
+      j := StrConcat(j, "{\"pass_id\":\"ir-optimize\",\"timing\":\"absent\",\"decisions\":\"absent\",\"note\":\"den IR-Optimierer gibt es fuer x86-64 nicht: direkter AST-Weg, Stage 6 wird nie erreicht (#3144)\"},"c);
+    } else {
+      j := StrConcat(j, "{\"pass_id\":\"ir-optimize\",\"timing\":\"not_instrumented\",\"decisions\":\"not_instrumented\",\"note\":\"laeuft innerhalb von codegen-* ohne eigene Spanne\"},"c);
+    }
     // vectorize: in detailed meldet cg_vmErkennen jede Entscheidung, sonst
     // laeuft es ununterbrochen, erfasst aber nichts. Nur x86-64 hat den Pass
     // ueberhaupt -- auf arm64 und riscv ist er ABSENT, nicht bloss stumm.
     if self.cpLevel >= 2 {
       if self.target == LYX_TC_X86_64 {
-        j := StrConcat(j, "{\"pass_id\":\"vectorize\",\"timing\":\"not_instrumented\",\"decisions\":\"per_event\",\"note\":\"cg_vmErkennen, 38 Ablehnungsgruende; eine eigene Spanne hat der Pass nicht\"},"c);
+        j := StrConcat(j, "{\"pass_id\":\"vectorize\",\"timing\":\"not_instrumented\",\"decisions\":\"per_event\",\"note\":\"cg_vmErkennen, cg_vrErkennen und cg_vsErkennen melden je Ablehnung einen Grund; eine eigene Spanne hat der Pass nicht\"},"c);
       } else {
         j := StrConcat(j, "{\"pass_id\":\"vectorize\",\"timing\":\"absent\",\"decisions\":\"absent\",\"note\":\"den Pass gibt es nur fuer x86-64\"},"c);
       }
     } else {
       j := StrConcat(j, "{\"pass_id\":\"vectorize\",\"timing\":\"not_instrumented\",\"decisions\":\"not_instrumented\",\"note\":\"meldet Entscheidungen erst in detailed\"},"c);
     }
-    j := StrConcat(j, "{\"pass_id\":\"inline\",\"timing\":\"not_run\",\"decisions\":\"not_run\",\"note\":\"Pass ist nicht verdrahtet\"}"c);
+    j := StrConcat(j, "{\"pass_id\":\"inline\",\"timing\":\"absent\",\"decisions\":\"absent\",\"note\":\"nicht vorhanden: Inlining gibt es nicht (#3156)\"}"c);
     j := StrConcat(j, "],\"missing_capabilities\":["c);
     j := StrConcat(j, "\"PHASE_RSS\",\"THREAD_CPU_TIME\",\"CHILD_CPU_TIME\",\"CRITICAL_PATH\","c);
     j := StrConcat(j, "\"IO_COUNTERS\",\"ALLOCATION_COUNTERS\",\"INPUT_HASHES\""c);
@@ -8205,7 +8181,7 @@ pub type CompilerConfig = class {
     j := StrConcat(j, ",\"compiler\":{"c);
     // tools/next_version.sh ersetzt jedes Literal "x.y.zS"c in dieser Datei
     // global; diese Stelle wird also mitgezogen und driftet nicht weg.
-    j := StrConcat(j, self._cpTxt("version"c, "1.3.5H"c));
+    j := StrConcat(j, self._cpTxt("version"c, "1.3.6A"c));
     j := StrConcat(j, ","c);
     j := StrConcat(j, self._cpFehlt("commit"c, "NO_COMMIT_IN_BINARY"c));
     j := StrConcat(j, ","c);
@@ -8433,38 +8409,10 @@ pub type CompilerConfig = class {
     }
   }
 
-  fn dumpCallGraph(irMod: int64): void {
-    PrintStrLn("=== CALL GRAPH ===");
-    // Walk IR module functions and their call instructions
-    // For now, print placeholder
-    PrintStrLn("Call graph analysis requires IR traversal");
-  }
-
   // #1668: `writeMapFile` gab es zweimal. Diese Fassung schrieb keine Datei,
   // sondern druckte drei Zeilen auf die Ausgabe, und gerufen wurde sie nie —
   // die echte steht weiter oben und wird bei --map-file benutzt. Entfernt.
 
-  fn runStaticAnalysis(irMod: int64): void {
-    PrintStrLn("=== STATIC ANALYSIS ===");
-    // Run data-flow, null-pointer, array-bounds analysis
-    // For now, print placeholder
-    PrintStrLn("Static analysis passes require IR traversal");
-  }
-
-  fn instrumentMCDC(code: int64, size: int64): void {
-    PrintStrLn("[MC/DC] Instrumenting code for coverage tracking");
-    // Insert coverage counters at decision points
-    // For now, print placeholder
-  }
-
-  fn printMCDCReport(): void {
-    PrintStrLn("=== MC/DC COVERAGE REPORT ===");
-    PrintStrLn("Total decisions: 0");
-    PrintStrLn("Fully covered: 0");
-    PrintStrLn("With gaps: 0");
-    PrintStrLn("MC/DC coverage: N/A (no instrumentation)");
-  }
-  
   // ---------------------------------------------------------------------------
   // Multi-Target Dispatch
   // ---------------------------------------------------------------------------
@@ -8501,15 +8449,6 @@ pub type CompilerConfig = class {
   
   pub fn CacheUnit(path: pchar, unitData: int64): void {
     map_set(self.unitCache, path as int64, StrLen(path), unitData);
-  }
-  
-  // ---------------------------------------------------------------------------
-  // Incremental Compilation
-  // ---------------------------------------------------------------------------
-  
-  fn shouldRebuild(inputFile: pchar, outputFile: pchar): bool {
-    // DEBUG: Always rebuild to test singularity
-    return true;
   }
   
   // ---------------------------------------------------------------------------
@@ -9335,7 +9274,7 @@ pub fn main(argc: int64, argv: pchar): int64 {
 
   // Print version banner unless suppressed with --quiet
   if not cfg.quiet {
-    PrintStr("lyxc 1.3.5H -- Copyright (c) 2026 Andreas Roene. All rights reserved.\n"c);
+    PrintStr("lyxc 1.3.6A -- Copyright (c) 2026 Andreas Roene. All rights reserved.\n"c);
   }
 
   // WP-BC-50: --unit-info <file> — read .lyu file, print metadata, exit
@@ -9431,21 +9370,12 @@ pub fn main(argc: int64, argv: pchar): int64 {
     outputFile := cfg._standardAusgabe();   // #3197
   }
 
-  if cfg.shouldRebuild(inputFile, outputFile) {
-    cfg.Compile(inputFile, outputFile);
-    cfg._zlSchreiben();   // #2174
-    cfg._cpSchreiben(inputFile, outputFile, true);   // #2343
-  } else {
-    if cfg.enableVerbose {
-      PrintStr("Skipping "c);
-      PrintStr(inputFile);
-      PrintStrLn(" (already up to date)");
-    }
-    // #2343: Auch der uebersprungene Build bekommt einen Bericht -- mit
-    // result "up_to_date". Ohne ihn waere ein ausgelassener Build von einem
-    // erfolgreichen nicht zu unterscheiden.
-    cfg._cpSchreiben(inputFile, outputFile, false);
-  }
+  // #3353: Eine inkrementelle Uebersetzung gibt es nicht -- die Neubau-Abfrage
+  // war eine Debug-Attrappe (`return true`) und der Zweig "Skipping ... up to
+  // date" tot. Jeder Aufruf uebersetzt.
+  cfg.Compile(inputFile, outputFile);
+  cfg._zlSchreiben();   // #2174
+  cfg._cpSchreiben(inputFile, outputFile, true);   // #2343
 
   // Print statistics
   cfg.PrintStats();

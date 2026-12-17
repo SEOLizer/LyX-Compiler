@@ -229,7 +229,27 @@ import gi;
 pub type Box<T: Zahl> = class { v: T; fn Hole(): int64 { return 1; } };
 EOF
 cp "$TMP/u8/main.lyx" "$TMP/u8d/main.lyx"
-laut "(8d) Interface aus dritter Unit: nicht pruefbar, laut" main.lyx "nicht in der Unit der Vorlage" "$TMP/u8d"
+# #3388: das Interface aus der dritten Unit wird geprueft -- erfuellend angenommen,
+# nicht erfuellend mit dem Methodennamen abgewiesen, zwei gleichnamige Interfaces
+# in zwei Units sind nicht entscheidbar und bleiben laut.
+for t in linux arm64 riscv; do
+  rm -f "$TMP/p"; uebersetze "$t" main.lyx "$TMP/p" "$TMP/u8d" || { nok "(8d) Interface aus dritter Unit, erfuellend [$t]: uebersetzt nicht ($(grep -m1 -i 'error\|Parse' "$TMP/p.log"))"; continue; }
+  aus="$(lauf $t "$TMP/p" 2>/dev/null | tr '\n' '|')"
+  if [ "$aus" = "1|" ]; then ok "(8d) Interface aus dritter Unit, erfuellend [$t]: [$aus]"; else nok "(8d) Interface aus dritter Unit, erfuellend [$t]: [$aus] statt [1|]"; fi
+done
+mkdir -p "$TMP/u8f"
+cp "$TMP/u8d/gi.lyx" "$TMP/u8d/ga.lyx" "$TMP/u8f/"
+cp "$TMP/u8b/main.lyx" "$TMP/u8f/main.lyx"
+laut "(8f) Interface aus dritter Unit, Methode fehlt" main.lyx "Methode fehlt" "$TMP/u8f"
+laut "(8f') Methodenname in der Meldung" main.lyx "Wert" "$TMP/u8f"
+mkdir -p "$TMP/u8g"
+cp "$TMP/u8d/gi.lyx" "$TMP/u8d/ga.lyx" "$TMP/u8g/"
+cat > "$TMP/u8g/gj.lyx" <<EOF
+unit gj;
+pub type Zahl = interface { fn Anders(): int64; };
+EOF
+{ echo 'import gj;'; cat "$TMP/u8d/main.lyx"; } > "$TMP/u8g/main.lyx"
+laut "(8g) zwei gleichnamige Interfaces in zwei Units: laut" main.lyx "mehrere importierte Units" "$TMP/u8g"
 # Rumpfregel ueber die Unit-Grenze
 mkdir -p "$TMP/u8e"
 cat > "$TMP/u8e/ga.lyx" <<EOF

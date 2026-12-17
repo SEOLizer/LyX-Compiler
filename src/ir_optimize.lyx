@@ -2,12 +2,21 @@
 // WP-21: IR-Optimierungen in Lyx
 // ==================================================================
 // Vollständige IR-Optimierungs-Implementierung:
-// - Constant Folding
-// - Copy Propagation
-// - Dead Code Elimination
-// - Common Subexpression Elimination (CSE)
+// - Constant Folding (nur Ganzzahl)
+// - Copy Propagation (#3145: ueber Variablen-Wertnummern, nicht ueber IRO_MOVE)
+// - Dead Code Elimination (Temps und nie gelesene deklarierte Variablen)
+// - Common Subexpression Elimination (#3144: lokale Wertnummerierung)
 // - Strength Reduction
-// - 2-Pass iterativer Durchlauf
+// - Unerreichbare Bloecke; entfernte Befehle verschwinden am Ende (_verdichten)
+// - iterativer Durchlauf bis zur Konvergenz
+//
+// Reichweite: Stage 6 laeuft nur auf den IR-Zielen (arm64, riscv64, lyxos,
+// wasm32, ...). x86-64 erzeugt direkt aus dem AST und erreicht sie nie (#3144).
+//
+// Sonden: EPrintStrLn aus dieser Unit ist stumm (sie importiert src.std.io
+// nicht), und PrintLn("...") trifft die parameterlose PrintLn() aus
+// src/std/io.lyx. Brauchbar sind Print(...) plus PrintInt(...) -- oder
+// --dump-ir=beide, das den Abzug vor und nach Stage 6 zeigt (#2897).
 //
 // Referenz: compiler/ir/ir_optimize.pas
 
@@ -29,15 +38,36 @@ pub type IROptimize = class {
   fnStart: int64;    // instruction index where current function starts (inclusive)
   fnEnd: int64;      // instruction index where current function ends (exclusive)
   // #2023: je Durchlauf vorab berechnet — fuer jedes Ziel d der ERSTE Befehl
-  // der Funktion mit dest == d und op CONST_INT / CONST_FLOAT / MOVE (-1 =
+  // der Funktion mit dest == d und op CONST_INT / CONST_FLOAT (-1 =
   // keiner). Ersetzt die Volldurchsuchung je Operand in isConstInt,
-  // getConstValue, getConstFloatValue, setConstDefValue und traceCopy.
+  // getConstValue, getConstFloatValue und setConstDefValue.
   defMax:    int64;
   defConst:  int64;
   defFloat:  int64;
-  defMove:   int64;
   // #2270: Slot-Satz der aktuellen Funktion (ir_lower._slotRecNeu, 0 = keiner).
   slotRec:   int64;
+  // #3144/#3145: Arbeitsfelder der Wertnummerierung und der Variablenstatistik
+  // (je Funktion einmal angelegt, siehe _scratchNeu).
+  scMx:      int64;   // groesste Nummer in der Funktion
+  scN:       int64;   // Befehlszahl der Funktion
+  stD:       int64;   // je Nummer: Zahl der Definitionen durch einen Nicht-STORE_LOCAL
+  stS:       int64;   // ... durch STORE_LOCAL
+  stL:       int64;   // ... einfache Lesezugriffe (LOAD_LOCAL, callmode 0)
+  stO:       int64;   // ... jede andere Verwendung
+  tabu:      int64;   // 1 = Funktion enthaelt etwas, das Variablen unsichtbar liest
+  vnOf:      int64;   // Wertnummer je Temp
+  vnEp:      int64;   // Epoche, in der vnOf gilt
+  varVn:     int64;   // Wertnummer des Inhalts je Variable
+  varEp:     int64;
+  hTab:      int64;   // Hashtabelle (Epoche, op, a, b, imm, vn)
+  hSize:     int64;
+  tHold:     int64;   // je Wertnummer: Temp, das den Wert haelt (-1 = keins)
+  tDef:      int64;   // ... und der Befehl, der es definiert
+  hVar:      int64;   // je Wertnummer: Variable, die den Wert haelt
+  vnN:       int64;
+  vnCap:     int64;
+  lvnEp:     int64;
+  lvnVoll:   int64;
 
   fn init(irMod: IRModule) {
     self.ir := irMod;
@@ -50,6 +80,7 @@ pub type IROptimize = class {
     self.fnStart := 0;
     self.fnEnd := 0;
     self.slotRec := 0;
+    self.lvnEp := 1;
   }
 
   // #2270: Darf `temp` am Befehl `idx` verwendet werden? Die Backends legen
@@ -102,6 +133,8 @@ pub type IROptimize = class {
       self.slotRec := 0;   // #2270
       if fi < self.ir.physCap { self.slotRec := peek64(self.ir.physBuf + fi * 8); }
 
+      self._scratchNeu();   // #3144/#3145
+
       var pass: int64 := 0;
       while (pass < maxPass) {
         self.passCount := pass;
@@ -131,6 +164,7 @@ pub type IROptimize = class {
       fi += 1;
     }
 
+    self._verdichten();   // #3145: entfernte Befehle verschwinden wirklich
     return self.passCount;
   }
   
@@ -214,16 +248,10 @@ pub type IROptimize = class {
         }
       }
       
-      // Float operations with constants
-      if (op == IRO_FADD || op == IRO_FSUB || op == IRO_FMUL || op == IRO_FDIV) {
-        var f1: int64 := self.getConstFloatValue(src1);
-        var f2: int64 := self.getConstFloatValue(src2);
-        if (f1 != 0 && f2 != 0) {
-          // Float folding would require actual float arithmetic
-          // For now, mark as potentially foldable
-        }
-      }
-      
+      // Gleitkomma-Operationen werden hier NICHT gefaltet (#3145): ein leerer
+      // Zweig an dieser Stelle tat nur so. Die Faltung der Float-Literale macht
+      // der Lowerer (CONST_INT mit dem IEEE-Bitmuster).
+
       // Unary operations with constants
       if (op == IRO_NEG) {
         if (self.isConstInt(src1)) {
@@ -289,7 +317,7 @@ pub type IROptimize = class {
   
   // Get constant value from a source operand
   // #2023: Bis 1.2.14A suchten isConstInt, getConstValue,
-  // getConstFloatValue, setConstDefValue und traceCopy bei JEDEM Aufruf die
+  // getConstFloatValue und setConstDefValue bei JEDEM Aufruf die
   // ganze Funktion ab — je Operand. Bei grossen Funktionen war -O2 dadurch
   // quadratisch (2000 Zeilen poke64: 90 s auf arm64, mit -O0 0,2 s).
   //
@@ -316,12 +344,10 @@ pub type IROptimize = class {
     var n: int64 := (mx + 1) * 8;
     self.defConst := alloc(n);
     self.defFloat := alloc(n);
-    self.defMove  := alloc(n);
     var k: int64 := 0;
     while (k <= mx) {
       poke64(self.defConst + k * 8, -1);
       poke64(self.defFloat + k * 8, -1);
-      poke64(self.defMove + k * 8, -1);
       k += 1;
     }
     i := self.fnStart;
@@ -331,7 +357,6 @@ pub type IROptimize = class {
         var op: int64 := self.getInstrOp(i);
         if (op == IRO_CONST_INT   && peek64(self.defConst + d2 * 8) < 0) { poke64(self.defConst + d2 * 8, i); }
         if (op == IRO_CONST_FLOAT && peek64(self.defFloat + d2 * 8) < 0) { poke64(self.defFloat + d2 * 8, i); }
-        if (op == IRO_MOVE        && peek64(self.defMove + d2 * 8) < 0)  { poke64(self.defMove + d2 * 8, i); }
       }
       i += 1;
     }
@@ -382,65 +407,402 @@ pub type IROptimize = class {
   }
   
   // ------------------------------------------------------------------
-  // Copy Propagation
+  // Copy Propagation (#3145)
   // ------------------------------------------------------------------
-  // t1 = a; t2 = t1 + b → t2 = a + b
-  
+  // `a := x; b := a; return b` -- die Kopie steht in dieser IR NICHT als
+  // IRO_MOVE (das emittiert ir_lower nie; der alte Pass suchte nur diesen
+  // Opcode und konnte nie greifen), sondern als STORE_LOCAL a, t / LOAD_LOCAL.
+  // Der Pass liest deshalb den Inhalt jeder Variablen als Wertnummer mit und
+  // lenkt ein LOAD_LOCAL von `a` auf die Variable um, die denselben Wert haelt
+  // (`x`), solange keine von beiden dazwischen geschrieben wurde. `a` wird
+  // dadurch nie mehr gelesen, und die tote Zuweisung raeumt deadCodeElimination.
   fn copyPropagation(): int64 {
-    self._defBaue();   // #2023
+    return self._lvn(1);
+  }
+
+  // ------------------------------------------------------------------
+  // #3144/#3145: Variablenstatistik und lokale Wertnummerierung
+  // ------------------------------------------------------------------
+  //
+  // Was eine "Variable" ist, sagt NICHT das Muster der Befehle, sondern
+  // ir_lower: nur ein Slot, den es als Nutzer-Deklaration oder Parameter
+  // markiert hat (IR_SLOT_OFF_DECL). Argumentbloecke und Temps sehen in der IR
+  // genauso aus (STORE_LOCAL / LOAD_LOCAL), werden aber vom Aufruf implizit
+  // gelesen -- eine "tote" Zuweisung dorthin ist der Argumentwert.
+  //
+  // Einfach heisst: deklariert, und jede Erscheinung ist STORE_LOCAL (dest)
+  // oder ein gewoehnliches LOAD_LOCAL (src1, callmode 0). Taucht die Nummer
+  // sonstwo auf (Adresse genommen, Feld eines anderen Befehls, ...), fasst der
+  // Optimierer sie nicht an.
+
+  fn _scratchNeu() {
+    var mx: int64 := 0 - 1;
     var i: int64 := self.fnStart;
-
     while (i < self.fnEnd) {
-      var op: int64 := self.getInstrOp(i);
-      var dest: int64 := self.getInstrDest(i);
-      var src1: int64 := self.getInstrSrc1(i);
-      var src2: int64 := self.getInstrSrc2(i);
-
-      // Replace src1 if it's a copy from another instruction
-      // #2270: nur innerhalb der Lebensdauer des Originals (_darfNutzen).
-      if (src1 >= 0) {
-        var src1Orig: int64 := self.traceCopy(src1);
-        if (src1Orig != src1) {
-          if self._darfNutzen(src1Orig, i, self._ersteDef(src1Orig)) {
-            self.setInstrSrc1(i, src1Orig);
-            self.changed += 1;
-          }
-        }
-      }
-
-      // Replace src2 if it's a copy
-      if (src2 >= 0) {
-        var src2Orig: int64 := self.traceCopy(src2);
-        if (src2Orig != src2) {
-          if self._darfNutzen(src2Orig, i, self._ersteDef(src2Orig)) {
-            self.setInstrSrc2(i, src2Orig);
-            self.changed += 1;
-          }
-        }
-      }
-
+      var d: int64 := self.getInstrDest(i);
+      var a: int64 := self.getInstrSrc1(i);
+      var b: int64 := self.getInstrSrc2(i);
+      var c: int64 := self.getInstrSrc3(i);
+      if (d > mx) { mx := d; }
+      if (a > mx) { mx := a; }
+      if (b > mx) { mx := b; }
+      if (c > mx) { mx := c; }
       i += 1;
     }
+    var n: int64 := self.fnEnd - self.fnStart;
+    self.scMx := mx;
+    self.scN := n;
+    var ids: int64 := (mx + 2) * 8;
+    self.stD := alloc(ids);
+    self.stS := alloc(ids);
+    self.stL := alloc(ids);
+    self.stO := alloc(ids);
+    self.vnOf := alloc(ids);
+    self.vnEp := alloc(ids);
+    self.varVn := alloc(ids);
+    self.varEp := alloc(ids);
+    var k: int64 := 0;
+    while (k <= mx + 1) {
+      poke64(self.vnEp + k * 8, 0);
+      poke64(self.varEp + k * 8, 0);
+      k += 1;
+    }
+    var h: int64 := 64;
+    while (h < 2 * n + 16) { h := h * 2; }
+    self.hSize := h;
+    self.hTab := alloc(h * 48);
+    k := 0;
+    while (k < h) { poke64(self.hTab + k * 48, 0); k += 1; }
+    self.vnCap := 6 * n + 64;
+    self.tHold := alloc(self.vnCap * 8);
+    self.tDef := alloc(self.vnCap * 8);
+    self.hVar := alloc(self.vnCap * 8);
+    self.lvnEp := 1;
+    self.lvnVoll := 0;
+  }
 
+  fn _deklariert(id: int64): int64 {
+    if (self.slotRec == 0 || id < 0) { return 0; }
+    if (id >= peek64(self.slotRec + IR_SLOT_OFF_VIRT)) { return 0; }
+    return peek8(peek64(self.slotRec + IR_SLOT_OFF_DECL) + id);
+  }
+
+  fn _statistik() {
+    var mx: int64 := self.scMx;
+    var k: int64 := 0;
+    while (k <= mx + 1) {
+      poke64(self.stD + k * 8, 0);
+      poke64(self.stS + k * 8, 0);
+      poke64(self.stL + k * 8, 0);
+      poke64(self.stO + k * 8, 0);
+      k += 1;
+    }
+    self.tabu := 0;
+    var i: int64 := self.fnStart;
+    while (i < self.fnEnd) {
+      var op: int64 := self.getInstrOp(i);
+      var d: int64 := self.getInstrDest(i);
+      var a: int64 := self.getInstrSrc1(i);
+      var b: int64 := self.getInstrSrc2(i);
+      var c: int64 := self.getInstrSrc3(i);
+      // Ein Befehl, der Variablen an der IR vorbei liest oder schreibt
+      // (Assembler, Ausnahmebehandlung, Struktur-Adresse ueber ImmInt,
+      // eingefangene Variablen): die ganze Funktion bleibt unberuehrt.
+      if (op == IRO_ASM || op == IRO_PUSH_HANDLER || op == IRO_POP_HANDLER ||
+          op == IRO_LOAD_STRUCT_ADDR || op == IRO_LOAD_CAPTURED) { self.tabu := 1; }
+      if (op == IRO_CONST_INT) {
+        if (d >= 0) { poke64(self.stD + d * 8, peek64(self.stD + d * 8) + 1); }
+      } else if (op == IRO_STORE_LOCAL) {
+        if (d >= 0) { poke64(self.stS + d * 8, peek64(self.stS + d * 8) + 1); }
+        if (a >= 0) { poke64(self.stO + a * 8, peek64(self.stO + a * 8) + 1); }
+      } else if (op == IRO_LOAD_LOCAL && self.getInstrCallMode(i) == 0) {
+        if (d >= 0) { poke64(self.stD + d * 8, peek64(self.stD + d * 8) + 1); }
+        if (a >= 0) { poke64(self.stL + a * 8, peek64(self.stL + a * 8) + 1); }
+      } else {
+        if (d >= 0) { poke64(self.stD + d * 8, peek64(self.stD + d * 8) + 1); }
+        if (a >= 0) { poke64(self.stO + a * 8, peek64(self.stO + a * 8) + 1); }
+        if (b >= 0) { poke64(self.stO + b * 8, peek64(self.stO + b * 8) + 1); }
+        if (c >= 0) { poke64(self.stO + c * 8, peek64(self.stO + c * 8) + 1); }
+      }
+      i += 1;
+    }
+  }
+
+  // Deklarierte Variable, die nur ueber STORE_LOCAL/LOAD_LOCAL vorkommt.
+  fn _einfachVar(id: int64): int64 {
+    if (id < 0 || id > self.scMx || self.tabu != 0) { return 0; }
+    if (self._deklariert(id) == 0) { return 0; }
+    if (peek64(self.stD + id * 8) != 0 || peek64(self.stO + id * 8) != 0) { return 0; }
+    return 1;
+  }
+
+  // Temp: genau eine Definition, kein STORE_LOCAL, keine Variable.
+  fn _istTemp(id: int64): int64 {
+    if (id < 0 || id > self.scMx) { return 0; }
+    if (peek64(self.stD + id * 8) != 1 || peek64(self.stS + id * 8) != 0) { return 0; }
+    if (self._deklariert(id) != 0) { return 0; }
+    return 1;
+  }
+
+  fn _vnNeu(): int64 {
+    if (self.vnN >= self.vnCap) { self.lvnVoll := 1; return 0; }
+    var vn: int64 := self.vnN;
+    self.vnN := vn + 1;
+    poke64(self.tHold + vn * 8, 0 - 1);
+    poke64(self.tDef + vn * 8, 0 - 1);
+    poke64(self.hVar + vn * 8, 0 - 1);
+    return vn;
+  }
+
+  fn _vnTemp(id: int64): int64 {
+    if (self._istTemp(id) == 0) { return self._vnNeu(); }
+    if (peek64(self.vnEp + id * 8) == self.lvnEp) { return peek64(self.vnOf + id * 8); }
+    var vn: int64 := self._vnNeu();
+    poke64(self.vnOf + id * 8, vn);
+    poke64(self.vnEp + id * 8, self.lvnEp);
+    return vn;
+  }
+
+  fn _vnSetze(id: int64, vn: int64) {
+    if (self._istTemp(id) == 0) { return; }
+    poke64(self.vnOf + id * 8, vn);
+    poke64(self.vnEp + id * 8, self.lvnEp);
+  }
+
+  fn _vnVar(v: int64): int64 {
+    if (peek64(self.varEp + v * 8) == self.lvnEp) { return peek64(self.varVn + v * 8); }
+    var vn: int64 := self._vnNeu();
+    poke64(self.varVn + v * 8, vn);
+    poke64(self.varEp + v * 8, self.lvnEp);
+    poke64(self.hVar + vn * 8, v);
+    return vn;
+  }
+
+  // Haelt Variable h in dieser Epoche noch den Wert vn?
+  fn _varGilt(h: int64, vn: int64): int64 {
+    if (self._einfachVar(h) == 0) { return 0; }
+    if (peek64(self.varEp + h * 8) != self.lvnEp) { return 0; }
+    if (peek64(self.varVn + h * 8) != vn) { return 0; }
+    return 1;
+  }
+
+  // Tabelle: Wertnummer zu (op, a, b, imm); -1 = nicht vorhanden. Ist `neu`
+  // gesetzt und der Schluessel unbekannt, wird `neu` eingetragen.
+  fn _hFind(op: int64, a: int64, b: int64, imm: int64, neu: int64): int64 {
+    var h: int64 := ((op * 31 + a) * 1000003 + b * 8191 + imm * 131) & 0x7FFFFFFFFFFF;
+    var pos: int64 := h & (self.hSize - 1);
+    var e: int64 := self.hTab + pos * 48;
+    while (peek64(e) == self.lvnEp) {
+      if (peek64(e + 8) == op && peek64(e + 16) == a && peek64(e + 24) == b && peek64(e + 32) == imm) {
+        return peek64(e + 40);
+      }
+      pos := (pos + 1) & (self.hSize - 1);
+      e := self.hTab + pos * 48;
+    }
+    if (neu >= 0) {
+      poke64(e, self.lvnEp);
+      poke64(e + 8, op);
+      poke64(e + 16, a);
+      poke64(e + 24, b);
+      poke64(e + 32, imm);
+      poke64(e + 40, neu);
+    }
+    return 0 - 1;
+  }
+
+  fn _istPur(op: int64): int64 {
+    if (op == IRO_ADD || op == IRO_SUB || op == IRO_MUL || op == IRO_DIV || op == IRO_MOD ||
+        op == IRO_NEG || op == IRO_NOT || op == IRO_AND || op == IRO_OR || op == IRO_XOR ||
+        op == IRO_SHL || op == IRO_SHR || op == IRO_SAR) { return 1; }
+    if (op == IRO_CMP_EQ || op == IRO_CMP_NEQ || op == IRO_CMP_LT || op == IRO_CMP_LE ||
+        op == IRO_CMP_GT || op == IRO_CMP_GE || op == IRO_CMP_ULT || op == IRO_CMP_ULE ||
+        op == IRO_CMP_UGT || op == IRO_CMP_UGE) { return 1; }
+    if (op == IRO_FADD || op == IRO_FSUB || op == IRO_FMUL || op == IRO_FDIV) { return 1; }
+    return 0;
+  }
+
+  fn _istKommutativ(op: int64): int64 {
+    if (op == IRO_ADD || op == IRO_MUL || op == IRO_AND || op == IRO_OR || op == IRO_XOR ||
+        op == IRO_CMP_EQ || op == IRO_CMP_NEQ) { return 1; }
+    return 0;
+  }
+
+  // Befehl i als Kopie von `quelle` (LOAD_LOCAL dest = quelle).
+  fn _alsKopie(i: int64, quelle: int64) {
+    self.setInstrOp(i, IRO_LOAD_LOCAL);
+    self.setInstrSrc1(i, quelle);
+    self.setInstrSrc2(i, 0 - 1);
+    self.setInstrSrc3(i, 0 - 1);
+    self.setInstrImmInt(i, 0);
+    self.changed += 1;
+  }
+
+  // mode 1 = Kopienweitergabe (Lesezugriffe auf die haltende Variable
+  // umlenken), mode 2 = CSE (Duplikate zu Kopien).
+  fn _lvn(mode: int64): int64 {
+    self._statistik();
+    if (self.tabu != 0) { return 0; }
+    self.lvnEp += 1;
+    self.vnN := 0;
+    self.lvnVoll := 0;
+    var i: int64 := self.fnStart;
+    while (i < self.fnEnd && self.lvnVoll == 0) {
+      self._lvnSchritt(i, mode);
+      i += 1;
+    }
     return self.changed;
   }
 
-  // Trace copy chain to find original value
-  // #2023: dieselbe Kette wie vorher (erste MOVE-Definition, von vorn), nur
-  // ueber die Tabelle. Die Schrittgrenze ist neu: eine zyklische Kette hielt
-  // die alte Schleife fuer immer fest; jetzt endet sie nach so vielen
-  // Schritten, wie die Funktion Befehle hat, beim zuletzt erreichten Wert.
-  fn traceCopy(temp: int64): int64 {
-    var current: int64 := temp;
-    var schritte: int64 := self.fnEnd - self.fnStart;
-    while (schritte > 0 && current >= 0 && current <= self.defMax) {
-      var mi: int64 := peek64(self.defMove + current * 8);
-      if (mi < 0) { schritte := 0; }
-      else { current := self.getInstrSrc1(mi); schritte := schritte - 1; }
+  fn _lvnSchritt(i: int64, mode: int64) {
+    var op: int64 := self.getInstrOp(i);
+    var d: int64 := self.getInstrDest(i);
+    var s1: int64 := self.getInstrSrc1(i);
+    var s2: int64 := self.getInstrSrc2(i);
+
+    // Neuer Grundblock: Sprungziele und alles, nach dem nichts mehr folgt.
+    // Ein bedingter Sprung beendet den erweiterten Block NICHT -- der
+    // Durchfall hat dieselben Vorgaenger.
+    if (op == IRO_LABEL || op == IRO_JMP || op == IRO_FUNC_EXIT || op == IRO_RETURN_STRUCT) {
+      self.lvnEp += 1;
+      return;
     }
-    return current;
+
+    if (op == IRO_STORE_LOCAL) {
+      if (self._einfachVar(d) != 0) {
+        var vt: int64 := self._vnTemp(s1);
+        poke64(self.varVn + d * 8, vt);
+        poke64(self.varEp + d * 8, self.lvnEp);
+        var cur: int64 := peek64(self.hVar + vt * 8);
+        if (cur < 0 || self._varGilt(cur, vt) == 0) { poke64(self.hVar + vt * 8, d); }
+      }
+      return;
+    }
+
+    if (op == IRO_LOAD_LOCAL) {
+      if (d < 0) { return; }
+      if (self.getInstrCallMode(i) != 0) { self._vnSetze(d, self._vnNeu()); return; }
+      if (self._einfachVar(s1) != 0) {
+        var vn: int64 := self._vnVar(s1);
+        if ((mode & 1) != 0) {
+          var h: int64 := peek64(self.hVar + vn * 8);
+          if (h >= 0 && h != s1 && self._varGilt(h, vn) != 0) {
+            self.setInstrSrc1(i, h);
+            self.changed += 1;
+          }
+        }
+        self._vnSetze(d, vn);
+      } else if (self._istTemp(s1) != 0) {
+        self._vnSetze(d, self._vnTemp(s1));
+      } else {
+        self._vnSetze(d, self._vnNeu());
+      }
+      return;
+    }
+
+    if (d < 0) { return; }
+
+    if (op == IRO_CONST_INT || op == IRO_CONST_FLOAT) {
+      var cimm: int64 := self.getInstrImmInt(i);
+      if (op == IRO_CONST_FLOAT) { cimm := self.getInstrImmFloat(i); }
+      var cv: int64 := self._hFind(op, 0 - 1, 0 - 1, cimm, 0 - 1);
+      if (cv < 0) {
+        cv := self._vnNeu();
+        self._hFind(op, 0 - 1, 0 - 1, cimm, cv);
+      }
+      self._vnSetze(d, cv);
+      return;
+    }
+
+    if (self._istPur(op) != 0 && self._istTemp(d) != 0 && s1 >= 0) {
+      var a: int64 := self._vnTemp(s1);
+      var b: int64 := 0 - 1;
+      if (s2 >= 0) { b := self._vnTemp(s2); }
+      if (self._istKommutativ(op) != 0 && b >= 0 && b < a) { var t: int64 := a; a := b; b := t; }
+      var imm: int64 := self.getInstrImmInt(i);
+      var vn2: int64 := self._hFind(op, a, b, imm, 0 - 1);
+      if (vn2 < 0) {
+        vn2 := self._vnNeu();
+        self._hFind(op, a, b, imm, vn2);
+        poke64(self.tHold + vn2 * 8, d);
+        poke64(self.tDef + vn2 * 8, i);
+      } else if ((mode & 2) != 0) {
+        var th: int64 := peek64(self.tHold + vn2 * 8);
+        var hv: int64 := peek64(self.hVar + vn2 * 8);
+        if (th >= 0 && th != d && self._darfNutzen(th, i, peek64(self.tDef + vn2 * 8))) {
+          self._alsKopie(i, th);
+        } else if (hv >= 0 && self._varGilt(hv, vn2) != 0) {
+          self._alsKopie(i, hv);
+        }
+      }
+      self._vnSetze(d, vn2);
+      return;
+    }
+
+    // Alles andere mit Ergebnis: ein Wert, den niemand wiedererkennt.
+    self._vnSetze(d, self._vnNeu());
   }
-  
+
+  // ------------------------------------------------------------------
+  // #3145: entfernte Befehle wirklich entfernen
+  // ------------------------------------------------------------------
+  // Ein "toter" Befehl wird zu CONST_INT mit dest = -1 (_nop). Ohne diesen
+  // Schritt emittiert jedes Backend ihn weiter -- als Konstante in einen nie
+  // gelesenen Slot --, die Pässe aenderten die IR, aber nicht das Erzeugnis.
+  // Befehle tragen keine Indexverweise (Sprungziele laufen ueber Namen),
+  // ausser den Funktionsgrenzen und den Seitentabellen je Befehl.
+  fn _istNop(i: int64): int64 {
+    if (self.getInstrOp(i) == IRO_CONST_INT && self.getInstrDest(i) < 0) { return 1; }
+    return 0;
+  }
+
+  fn _nop(i: int64) {
+    self.setInstrOp(i, IRO_CONST_INT);
+    self.setInstrDest(i, 0 - 1);
+    self.setInstrSrc1(i, 0 - 1);
+    self.setInstrSrc2(i, 0 - 1);
+    self.setInstrSrc3(i, 0 - 1);
+    self.setInstrImmInt(i, 0);
+  }
+
+  fn _verdichten(): int64 {
+    var n: int64 := self.ir.instrLen;
+    var tot: int64 := 0;
+    var i: int64 := 0;
+    while (i < n) { tot := tot + self._istNop(i); i += 1; }
+    if (tot == 0) { return 0; }
+    var map: int64 := alloc((n + 1) * 8);
+    var buf: int64 := self.ir.instrBuffer;
+    var w: int64 := 0;
+    i := 0;
+    while (i < n) {
+      poke64(map + i * 8, w);
+      if (self._istNop(i) == 0) {
+        if (w != i) {
+          memcpy(buf + w * IR_INSTR_SIZE, buf + i * IR_INSTR_SIZE, IR_INSTR_SIZE);
+          if (self.ir.srcLineBuf != 0) { poke64(self.ir.srcLineBuf + w * 8, peek64(self.ir.srcLineBuf + i * 8)); }
+          if (self.ir.astNodeBuf != 0) { poke64(self.ir.astNodeBuf + w * 8, peek64(self.ir.astNodeBuf + i * 8)); }
+        }
+        w += 1;
+      }
+      i += 1;
+    }
+    poke64(map + n * 8, w);
+    var f: int64 := 0;
+    while (f < self.ir.funcLen) {
+      var fb: int64 := self.ir.funcBuffer + f * IR_FUNC_SIZE;
+      var off: int64 := peek64(fb + IR_FUNC_OFF_INSTRSOFF);
+      var cnt: int64 := peek64(fb + IR_FUNC_OFF_INSTRCOUNT);
+      var no: int64 := peek64(map + off * 8);
+      var ne: int64 := peek64(map + (off + cnt) * 8);
+      poke64(fb + IR_FUNC_OFF_INSTRSOFF, no);
+      poke64(fb + IR_FUNC_OFF_INSTRCOUNT, ne - no);
+      f += 1;
+    }
+    self.ir.instrLen := w;
+    return tot;
+  }
+
+
   // ------------------------------------------------------------------
   // Dead Code Elimination
   // ------------------------------------------------------------------
@@ -449,6 +811,24 @@ pub type IROptimize = class {
   
   fn deadCodeElimination(): int64 {
     var instrCount: int64 := self.getInstrCount();
+
+    // #3145: tote Variablen. Ein STORE_LOCAL in eine deklarierte Variable, die
+    // in der ganzen Funktion nie gelesen wird und deren Adresse nie genommen
+    // ist (jede andere Erscheinung macht sie "nicht einfach"), ist kein
+    // Seiteneffekt. Ohne Aliasanalyse machbar, weil nur Slots gelten, die
+    // ir_lower als Nutzervariable markiert hat -- Argumentbloecke nicht, sie
+    // liest der Aufruf implizit.
+    self._statistik();
+    var dvI: int64 := self.fnStart;
+    while (dvI < self.fnEnd) {
+      if (self.getInstrOp(dvI) == IRO_STORE_LOCAL) {
+        var dvD: int64 := self.getInstrDest(dvI);
+        if (self._einfachVar(dvD) != 0) {
+          if (peek64(self.stL + dvD * 8) == 0) { self._nop(dvI); self.changed += 1; }
+        }
+      }
+      dvI += 1;
+    }
 
     // First pass: find all used destinations (within this function only)
     var usedDests: int64 := alloc(instrCount * 32);   // bis zu vier Verwendungen je Instruktion (#2085)
@@ -459,6 +839,10 @@ pub type IROptimize = class {
       var src1: int64 := self.getInstrSrc1(i);
       var src2: int64 := self.getInstrSrc2(i);
       var src3: int64 := self.getInstrSrc3(i);
+      // #3145: ein entfernter Befehl (CONST_INT) liest nichts mehr -- sonst
+      // hielten die Operanden eines gestrichenen Befehls ihre Erzeuger am Leben
+      // und DCE kam nie ueber die erste Ebene hinaus.
+      if (self.getInstrOp(i) == IRO_CONST_INT) { src1 := -1; src2 := -1; src3 := -1; }
 
       // #2085: Bei IRO_STORE_IDX und IRO_SIMD_STORE_ELEM steht der INDEX im
       // dest-Feld (dest=idx, src1=val, src2=base) — dest ist dort eine
@@ -531,8 +915,8 @@ pub type IROptimize = class {
         var isVol: int64 := 0;
         if (op == IRO_LOAD_LOCAL) { if (self.getInstrCallMode(i) == 1448232516) { isVol := 1; } }
         if (hasSideEffect == 0 && isVol == 0) {
-          // Mark instruction as dead (set op to NOP or remove)
-          self.setInstrOp(i, 0);  // NOP
+          // Befehl entfernen (_nop; _verdichten loescht ihn am Ende)
+          self._nop(i);
           self.changed += 1;
         }
       }
@@ -589,81 +973,21 @@ pub type IROptimize = class {
   }
   
   // ------------------------------------------------------------------
-  // Common Subexpression Elimination (CSE)
+  // Common Subexpression Elimination (CSE, #3144)
   // ------------------------------------------------------------------
-  // Gleiche Berechnung in selber Expression → gemeinsames Temp-Register
-  
+  // Lokale Wertnummerierung: zwei Befehle sind dieselbe Berechnung, wenn Opcode
+  // und die WERTNUMMERN ihrer Operanden uebereinstimmen -- nicht ihre
+  // Temp-Nummern (jede Variablenverwendung bekommt ein frisches Temp, der alte
+  // Vergleich konnte deshalb praktisch nie wahr werden). Die SPAETERE
+  // Berechnung wird zu einer Kopie des fruehen Ergebnisses; die Operanden-
+  // ladungen davor sind danach tot und gehen in deadCodeElimination. Gilt je
+  // erweitertem Grundblock (Neubeginn an jedem LABEL); ein Schreiben auf eine
+  // ANDERE Variable macht `x + y` nicht ungueltig, ein Schreiben auf x oder y
+  // gibt der Variablen eine neue Wertnummer.
   fn commonSubexprElimination(): int64 {
-    var i: int64 := self.fnStart;
-
-    while (i < self.fnEnd) {
-      var op: int64 := self.getInstrOp(i);
-      var dest: int64 := self.getInstrDest(i);
-      var src1: int64 := self.getInstrSrc1(i);
-      var src2: int64 := self.getInstrSrc2(i);
-
-      // Only check binary operations
-      if (op == IRO_ADD || op == IRO_SUB || op == IRO_MUL || op == IRO_DIV ||
-          op == IRO_CMP_EQ || op == IRO_CMP_NEQ || op == IRO_CMP_LT ||
-          op == IRO_AND || op == IRO_OR || op == IRO_XOR) {
-
-        // Look for same operation with same operands within the same basic block.
-        // Stop at any instruction with side effects to avoid incorrect substitution
-        // across intervening stores (no alias analysis available).
-        var j: int64 := i + 1;
-        while (j < self.fnEnd) {
-          var jop: int64 := self.getInstrOp(j);
-          if (self.hasSideEffect(jop) != 0 ||
-              jop == IRO_JMP || jop == IRO_BR_TRUE || jop == IRO_BR_FALSE ||
-              jop == IRO_FUNC_EXIT || jop == IRO_LABEL) {
-            j := self.fnEnd;  // break — don't look across side effects or block boundaries
-          } else {
-            if (jop == op &&
-                self.getInstrSrc1(j) == src1 &&
-                self.getInstrSrc2(j) == src2) {
-              var replaceDest: int64 := self.getInstrDest(j);
-              // #2270: nur zaehlen, was wirklich ersetzt wurde — sonst lief
-              // jeder abgelehnte Fund bis zur Durchlaufgrenze weiter.
-              if self.replaceUses(dest, replaceDest) > 0 { self.changed += 1; }
-            }
-            j += 1;
-          }
-        }
-      }
-
-      i += 1;
-    }
-
-    return self.changed;
+    return self._lvn(2);
   }
-  
-  // Replace all uses of oldTemp with newTemp
-  fn replaceUses(oldTemp: int64, newTemp: int64): int64 {
-    var i: int64 := self.fnStart;
-    // #2270: nur Verwendungen in der Lebensdauer von newTemp. Ohne Slot-Satz
-    // (slotRec 0) wie bisher jede.
-    var nDef: int64 := -1;
-    if self.slotRec != 0 { nDef := self._ersteDef(newTemp); }
 
-    var n: int64 := 0;
-    while (i < self.fnEnd) {
-      if self._darfNutzen(newTemp, i, nDef) {
-        if (self.getInstrSrc1(i) == oldTemp) {
-          self.setInstrSrc1(i, newTemp); n += 1;
-        }
-        if (self.getInstrSrc2(i) == oldTemp) {
-          self.setInstrSrc2(i, newTemp); n += 1;
-        }
-        if (self.getInstrSrc3(i) == oldTemp) {
-          self.setInstrSrc3(i, newTemp); n += 1;
-        }
-      }
-      i += 1;
-    }
-
-    return n;
-  }
-  
   // ------------------------------------------------------------------
   // Strength Reduction
   // ------------------------------------------------------------------
@@ -703,6 +1027,13 @@ pub type IROptimize = class {
               srJ += 1;
             }
             if (srNutz != 0) { power := 0 - 1; }
+          }
+          if (c2 == 1) {
+            // #3145: `x * 1` ist eine Kopie, kein Schieben um 0.
+            self.setInstrOp(i, IRO_LOAD_LOCAL);
+            self.setInstrSrc2(i, -1);
+            self.changed += 1;
+            power := 0 - 1;
           }
           if (power >= 0) {
             self.setInstrOp(i, IRO_SHL);
@@ -900,70 +1231,6 @@ pub type IROptimize = class {
   }
   
   // ------------------------------------------------------------------
-  // Additional Optimizations
-  // ------------------------------------------------------------------
-  
-  // Remove redundant loads (load after store to same location)
-  fn removeRedundantLoads(): int64 {
-    var i: int64 := self.fnStart;
-
-    while (i < self.fnEnd) {
-      var op: int64 := self.getInstrOp(i);
-
-      // Look for store followed by load from same location
-      if (op == IRO_STORE_LOCAL || op == IRO_STORE_GLOBAL) {
-        var storeDest: int64 := self.getInstrDest(i);
-        var storeSrc: int64 := self.getInstrSrc1(i);
-
-        // Look for load from same location in next instructions
-        var j: int64 := i + 1;
-        while (j < self.fnEnd) {
-          var loadOp: int64 := self.getInstrOp(j);
-          if (loadOp == IRO_LOAD_LOCAL || loadOp == IRO_LOAD_GLOBAL) {
-            var loadDest: int64 := self.getInstrDest(j);
-            if (loadDest == storeDest) {
-              // Replace load dest with store source
-              self.setInstrSrc1(j, storeSrc);
-              self.changed += 1;
-            }
-          }
-          // Stop if we hit another store to same location
-          if ((loadOp == IRO_STORE_LOCAL || loadOp == IRO_STORE_GLOBAL) &&
-              self.getInstrDest(j) == storeDest) {
-            j := self.fnEnd;  // break
-          }
-          j += 1;
-        }
-      }
-
-      i += 1;
-    }
-
-    return self.changed;
-  }
-
-  // Merge consecutive stores
-  fn mergeStores(): int64 {
-    var i: int64 := self.fnStart;
-
-    while (i < self.fnEnd - 1) {
-      var op: int64 := self.getInstrOp(i);
-      
-      if (op == IRO_STORE_LOCAL || op == IRO_STORE_GLOBAL) {
-        var nextOp: int64 := self.getInstrOp(i + 1);
-        if (nextOp == op) {
-          // Could merge if storing to consecutive locations
-          // For now, just mark as potential optimization
-        }
-      }
-      
-      i += 1;
-    }
-    
-    return self.changed;
-  }
-  
-  // ------------------------------------------------------------------
   // WP-BC-03: Unreachable Block Elimination
   // ------------------------------------------------------------------
   // NOP out instructions that follow an unconditional jump or function
@@ -979,13 +1246,12 @@ pub type IROptimize = class {
       if (op == IRO_LABEL) {
         inUnreachable := 0;
       } else if (inUnreachable != 0) {
-        // NOP unreachable instruction (op 0 = IRO_CONST_INT with dest=-1 is harmless)
-        self.setInstrOp(i, IRO_CONST_INT);
-        self.setInstrDest(i, -1);
-        self.setInstrSrc1(i, -1);
-        self.setInstrSrc2(i, -1);
-        self.setInstrSrc3(i, -1);
-        self.changed += 1;
+        // #3145: schon entfernte Befehle nicht noch einmal zaehlen (sonst
+        // meldet jeder Durchlauf "geaendert" und die Pässe konvergieren nie).
+        if (self._istNop(i) == 0) {
+          self._nop(i);
+          self.changed += 1;
+        }
       }
 
       // Unconditional exits start an unreachable region

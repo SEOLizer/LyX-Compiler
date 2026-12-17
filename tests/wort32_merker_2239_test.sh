@@ -58,7 +58,7 @@ fn main(): int64 { return 9; }' 9
 esp grenze 'con M: int64 := 4294967295;
 fn main(): int64 { return M & 127; }' 127
 esp con64  'con K: int64 := 6833185961996073490;
-fn main(): int64 { var k: int64 := K; return 5; }' 132
+fn main(): int64 { var k: int64 := K; return k + 5; }' 132
 
 # --- arm-cm4: Semihosting-Ausgabe; der Halt beendet die Ausgabe -------------
 cm() { # name quelle erwartete_ausgabe
