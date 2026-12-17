@@ -28443,6 +28443,7 @@ pub type Codegen = class {
       // kann. Verschachtelte try: der aeussere Stand wird gerettet.
       var savedTryMark: int64 := self.tryDeferMark;
       self.tryDeferMark := self.deferCount;
+      var tryMarkHier: int64 := self.deferCount;   // #3419
       self.cg_genBlock(self.cg_nc0(ni));
       self.tryDeferMark := savedTryMark;
       // Try success: restore old handler
@@ -28469,6 +28470,11 @@ pub type Codegen = class {
       self.cg_emitLeaRcxData(CG_EXN_PTR);
       self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x44); self.cg_e8(0x24); self.cg_e8(0x40); // mov rax, [rsp+64]
       self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x01);   // mov [rcx], rax
+      // #3419: ein Wurf aus einer TIEFEREN Funktion springt hierher, ohne dass das Ende
+      // des try-Blocks lief: seine angemeldeten defers (und Array-Freigaben) holt der
+      // Landepunkt nach. Nach einem Wurf im selben Rahmen steht der Zaehler schon auf dem
+      // Stand vor dem try (cg_emitDefersDownTo), dann laeuft hier nichts.
+      if (self.deferDepthSlot != 0 && self.deferMaxCount > tryMarkHier) { self.cg_emitCatchDefers(tryMarkHier); }
       if (exnSaveSlot != 0) { self.cg_exnSichern(exnSaveSlot, exnTypSaveSlot); }
       // Generate catch clauses (c1 = first catch, nnext-linked)
       var catchNi: int64 := self.cg_nc1(ni);
@@ -28818,6 +28824,34 @@ pub type Codegen = class {
     return zSlot;
   }
 
+  // #3419: Kann dieses `var` ein Heap-Array anlegen, das am Blockende zurueckgegeben
+  // wird (cg_arrImplFrei)? Dann braucht die Funktion den Rahmen-Halt: ein Wurf aus
+  // einer TIEFEREN Funktion springt sonst per longjmp ueber ihren Rahmen, und die
+  // Freigabe lief nie (20.000 Aufrufe mit `var v: [1000]int64;` = 160 MB).
+  // Bewusst grob (die Fluchtanalyse laeuft erst beim Erzeugen): Kosten sind nur der
+  // Halt, nie ein falsches Ergebnis. Kleine Skalar-Arrays im Rahmen kosten nichts.
+  // Dieselben Fallunterscheidungen wie beim Anlegen des Locals (frArr, dynNoInit, CGN_VAR_DECL).
+  fn cg_hatHeapArr(vd: int64): int64 {
+    var tn: int64 := self.cg_nc0(vd);
+    if (tn < 0) { return 0; }
+    var tk: int64 := self.cg_nkind(tn);
+    var init: int64 := self.cg_nc1(vd);
+    if (tk == 61) {
+      if (init < 0) { return 1; }
+      return 0;
+    }
+    if (tk == 60 && init < 0 && self.cg_nslen(tn) == 5
+        && (self.cg_seq(self.cg_nsval(tn), 5, "Array"c, 5) || self.cg_seq(self.cg_nsval(tn), 5, "array"c, 5))) { return 1; }
+    if (tk == 101) {
+      var sz: int64 := self.cg_nc1(tn);
+      var el: int64 := self.cg_nc0(tn);
+      if (sz >= 0 && self.cg_nkind(sz) == CGN_LIT_INT && self.cg_nival(sz) * 8 <= CG_FRAME_ARR_MAX
+          && self.cg_canarySkalarTyp(el) != 0) { return 0; }
+      return 1;
+    }
+    return 0;
+  }
+
   // #1334: Traegt dieser Teilbaum irgendwo ein `defer`? Verschachtelte
   // Funktionen zaehlen NICHT mit — die bringen ihren eigenen Rahmen und
   // damit ihren eigenen Halt.
@@ -28826,6 +28860,7 @@ pub type Codegen = class {
     while (cur != -1) {
       var k: int64 := self.cg_nkind(cur);
       if (k == CGN_DEFER) { return 1; }
+      if (k == CGN_VAR_DECL && self.cg_hatHeapArr(cur) != 0) { return 1; }   // #3419
       if (k != CGN_FUNC_DECL && k != CGN_AT_DIRECTIVE) {   // #3279: c0 ist bei AT_DIRECTIVE ein Wert
         if (self.cg_hatDefer(self.cg_nc0(cur)) != 0) { return 1; }
         if (self.cg_hatDefer(self.cg_nc1(cur)) != 0) { return 1; }
@@ -28972,6 +29007,29 @@ pub type Codegen = class {
     self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC4); self.cg_e8(0x08);  // add rsp,8
     self.cg_e8(0xC3);                                            // ret
     poke32(self.code + jmpP, self.codeLen - jmpP - 4);
+  }
+
+  // #3419: Die Eintraege ab `mark`, die zur Wurfzeit angemeldet waren (Zaehler im
+  // Rahmen), LIFO abarbeiten und den Zaehler auf `mark` zuruecksetzen. Dieselbe
+  // Schleife wie cg_emitDeferLandepunkt (die beiden muessen uebereinstimmen), nur
+  // bis `mark` statt bis 0; die laufende Ausnahme bleibt gesichert (#3388).
+  fn cg_emitCatchDefers(mark: int64) {
+    self.cg_exnSichern(1, self.deferExnTypSlot);
+    var i: int64 := self.deferMaxCount - 1;
+    while (i >= mark) {
+      self.cg_loadRax(self.deferDepthSlot);
+      self.cg_e8(0x48); self.cg_e8(0x3D); self.cg_e32(i + 1);   // cmp rax, i+1
+      self.cg_e8(0x0F); self.cg_e8(0x8C);                        // jl ueber diesen Eintrag
+      var ueber: int64 := self.codeLen;
+      self.cg_e32(0);
+      self.cg_loadRax(peek64(self.deferThunkOff + i * 8));
+      self.cg_e8(0xFF); self.cg_e8(0xD0);                        // call rax
+      poke32(self.code + ueber, self.codeLen - ueber - 4);
+      i -= 1;
+    }
+    self.cg_movRaxImm(mark);
+    self.cg_storeRax(self.deferDepthSlot);
+    self.cg_exnZurueck(1, self.deferExnTypSlot);
   }
 
   fn cg_emitDefers() {
