@@ -3,7 +3,7 @@
 #  - PdfFinalizeFont (Teilsatz) stuerzte ab; jetzt entsteht ein Teilsatz, der Text bleibt lesbar
 #    und ist kleiner als die volle Einbettung; zweiter Aufruf gibt den alten Teilsatz frei
 #  - yaml: Alias auf Flow-Anker in einer frueheren Zeile und Alias als Wert von GetArray/GetObject/
-#    GetArrayLen; Alias ohne Anker bleibt laut abgewiesen
+#    GetArrayLen; Alias ohne Anker bleibt laut abgewiesen; expliziter Schluessel "? k" mit ": v"
 cd "$(dirname "$0")/.." || exit 1
 LYXC="${LYXC:-./lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
@@ -28,6 +28,20 @@ d=5
 bad=-1'
     [ "$got" = "$exp" ] && pr ok "yaml_alias: Alias = Wert des Flow-Ankers (Folge, Abbildung, Pfad, Anker in frueherer Zeile)" \
         || pr no "yaml_alias weicht ab: $(echo "$got" | tr '\n' '|')"
+fi
+
+"$LYXC" --std-path="$REPO" "$D/yaml_komplex.lyx" -o "$T/yaml_komplex" > "$T/komplex.clog" 2>&1 \
+    || pr no "yaml_komplex uebersetzt nicht: $(grep -m1 -i error "$T/komplex.clog")"
+if [ -x "$T/yaml_komplex" ]; then
+    got=$( (timeout 60 "$T/yaml_komplex") 2>/dev/null )
+    exp='k1=v1
+k1x=v2
+sp=v3
+z=3
+n.in=nv
+ohne=MISS'
+    [ "$got" = "$exp" ] && pr ok "yaml_komplex: \"? k\" mit Wert in der Folgezeile (Blatt, verschachtelt, Nachbarschluessel)" \
+        || pr no "yaml_komplex weicht ab: $(echo "$got" | tr '\n' '|')"
 fi
 
 # --- PdfFinalizeFont ---
