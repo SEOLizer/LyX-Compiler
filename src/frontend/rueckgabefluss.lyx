@@ -1,0 +1,262 @@
+// ===========================================================================
+// src/frontend/rueckgabefluss.lyx — kann der Kontrollfluss das Ende eines
+// Rumpfs erreichen? (#3415, #3413, #3407)
+// ===========================================================================
+//
+// EINE Stelle fuer sema (harter Fehler "Funktion ohne Rueckgabepfad") und den
+// Linter (W010). Vorher gab es zwei getrennte Aufzaehlungen: sema fragte nur
+// "steht irgendwo ein return?" (_hasReturnIn), der Linter nur "ist die LETZTE
+// Anweisung return oder if/else mit return" (lnt_blockReturns) — Fehlalarm bei
+// else-if-Kette, match, try, Block, pool, throw, exit, while(true) (#3413) und
+// bei totem Code hinter return (#3407), und in sema ein stilles `xor rax,rax`
+// bei `return` nur in einem Zweig (#3415).
+//
+// Vertrag: fl_faelltDurch() liefert 1 nur, wenn der Fluss das Ende der Kette
+// SICHER erreichen kann. Alles Unentscheidbare zaehlt als "kein Durchfall"
+// (0), weil sema hier einen FEHLER meldet — ein Fehlalarm waere hart. Die
+// bewusst offenen Stellen sind einzeln kommentiert (fail-open nur hier).
+//
+// Der Knotenpuffer ist der des Parsers (PARSER_NODE_SIZE); sema und Linter
+// lesen denselben Aufbau. `nodes` ist die Basisadresse, `src` der Quelltext
+// (fuer den Namen eines Aufrufs).
+
+import src.parser;
+
+fn fl_kind(nodes: int64, i: int64): int64 { return peek64(nodes + i * PARSER_NODE_SIZE); }
+fn fl_c0(nodes: int64, i: int64): int64   { return peek64(nodes + i * PARSER_NODE_SIZE + NODE_OFF_C0); }
+fn fl_c1(nodes: int64, i: int64): int64   { return peek64(nodes + i * PARSER_NODE_SIZE + NODE_OFF_C1); }
+fn fl_c2(nodes: int64, i: int64): int64   { return peek64(nodes + i * PARSER_NODE_SIZE + NODE_OFF_C2); }
+fn fl_c3(nodes: int64, i: int64): int64   { return peek64(nodes + i * PARSER_NODE_SIZE + NODE_OFF_C3); }
+fn fl_next(nodes: int64, i: int64): int64 { return peek64(nodes + i * PARSER_NODE_SIZE + NODE_OFF_NEXT); }
+fn fl_iv(nodes: int64, i: int64): int64   { return peek64(nodes + i * PARSER_NODE_SIZE + NODE_OFF_IVAL); }
+
+// 1, wenn Knoten `ni` ein freier Aufruf des Namens `nm` (Laenge `nl`) ist.
+fn fl_istAufruf(nodes: int64, src: int64, ni: int64, nm: pchar, nl: int64): int64 {
+  if (fl_kind(nodes, ni) != NK_CALL) { return 0; }
+  var sl: int64 := peek64(nodes + ni * PARSER_NODE_SIZE + NODE_OFF_SLEN);
+  if (sl != nl) { return 0; }
+  var so: int64 := peek64(nodes + ni * PARSER_NODE_SIZE + NODE_OFF_SVAL);
+  var i: int64 := 0;
+  while (i < nl) {
+    if (peek8(src + so + i) != peek8((nm as int64) + i)) { return 0; }
+    i := i + 1;
+  }
+  return 1;
+}
+
+// 1, wenn der Ausdruck `ni` das Programm beendet und nie zurueckkehrt.
+// Nur `exit` und `sys_exit`: andere Funktionen sind nicht als nie-kehrend
+// bekannt (eine eigene `Fatal()` zaehlt NICHT — dort muss ein return stehen).
+fn fl_beendet(nodes: int64, src: int64, ni: int64): int64 {
+  if (ni < 0) { return 0; }
+  if (fl_istAufruf(nodes, src, ni, "exit"c, 4) != 0) { return 1; }
+  if (fl_istAufruf(nodes, src, ni, "sys_exit"c, 8) != 0) { return 1; }
+  return 0;
+}
+
+// 1, wenn die Bedingung ein Literal `true` (oder eine Ganzzahl != 0) ist.
+fn fl_immerWahr(nodes: int64, ni: int64): int64 {
+  if (ni < 0) { return 0; }
+  var k: int64 := fl_kind(nodes, ni);
+  if (k == NK_LIT_BOOL) { return fl_iv(nodes, ni); }
+  if (k == NK_LIT_INT && fl_iv(nodes, ni) != 0) { return 1; }
+  return 0;
+}
+
+// 1, wenn in der Anweisungskette `ni` ein `break` steht, das die UMGEBENDE
+// Schleife bzw. den umgebenden switch verlaesst. Geschachtelte Schleifen und
+// switch fangen ihr eigenes break ab und werden nicht betreten.
+fn fl_hatBreak(nodes: int64, ni: int64): int64 {
+  var cur: int64 := ni;
+  while (cur >= 0) {
+    var k: int64 := fl_kind(nodes, cur);
+    if (k == NK_BREAK) { return 1; }
+    var r: int64 := 0;
+    if (k == NK_BLOCK || k == NK_POOL) { r := fl_hatBreak(nodes, fl_c0(nodes, cur)); }
+    else if (k == NK_IF) {
+      r := fl_hatBreak(nodes, fl_c1(nodes, cur));
+      if (r == 0) { r := fl_hatBreak(nodes, fl_c2(nodes, cur)); }
+    }
+    else if (k == NK_AT_IF) {
+      r := fl_hatBreak(nodes, fl_c1(nodes, cur));
+      if (r == 0 && fl_c2(nodes, cur) > 0) { r := fl_hatBreak(nodes, fl_c2(nodes, cur)); }
+    }
+    else if (k == NK_TRY) {
+      r := fl_hatBreak(nodes, fl_c0(nodes, cur));
+      if (r == 0) { r := fl_hatBreak(nodes, fl_c1(nodes, cur)); }
+      if (r == 0) { r := fl_hatBreak(nodes, fl_c2(nodes, cur)); }
+    }
+    else if (k == NK_CATCH) { r := fl_hatBreak(nodes, fl_c0(nodes, cur)); }
+    else if (k == NK_EXPR_STMT) {
+      var e: int64 := fl_c0(nodes, cur);
+      if (e >= 0 && fl_kind(nodes, e) == NK_MATCH) {
+        var mc: int64 := fl_c1(nodes, e);
+        while (mc >= 0 && r == 0) {
+          var mb: int64 := fl_c1(nodes, mc);
+          if (mb >= 0 && fl_kind(nodes, mb) == NK_BLOCK) { r := fl_hatBreak(nodes, fl_c0(nodes, mb)); }
+          mc := fl_next(nodes, mc);
+        }
+      }
+    }
+    else if (k == NK_MATCH) {
+      var mc2: int64 := fl_c1(nodes, cur);
+      while (mc2 >= 0 && r == 0) {
+        var mb2: int64 := fl_c1(nodes, mc2);
+        if (mb2 >= 0 && fl_kind(nodes, mb2) == NK_BLOCK) { r := fl_hatBreak(nodes, fl_c0(nodes, mb2)); }
+        mc2 := fl_next(nodes, mc2);
+      }
+    }
+    if (r != 0) { return 1; }
+    cur := fl_next(nodes, cur);
+  }
+  return 0;
+}
+
+// 1, wenn eine Anweisung (samt Geschwisterkette ab `ni`) am Ende normal
+// weiterlaeuft. Die Kette bricht an der ersten Anweisung ab, die nie
+// weiterlaeuft; was dahinter steht, ist toter Code (#3407).
+pub fn fl_faelltDurch(nodes: int64, src: int64, ni: int64): int64 {
+  var cur: int64 := ni;
+  while (cur >= 0) {
+    if (fl_anweisungFaelltDurch(nodes, src, cur) == 0) { return 0; }
+    cur := fl_next(nodes, cur);
+  }
+  return 1;
+}
+
+// Eine einzelne Anweisung (ohne ihre Geschwister). 1 = laeuft weiter.
+fn fl_anweisungFaelltDurch(nodes: int64, src: int64, ni: int64): int64 {
+  if (ni < 0) { return 1; }
+  var k: int64 := fl_kind(nodes, ni);
+  if (k == NK_RETURN || k == NK_THROW || k == NK_PANIC) { return 0; }
+  // break/continue verlassen die Kette Richtung Schleife/switch; ob dort das
+  // Ende erreicht wird, entscheidet die umgebende Schleife (fl_hatBreak).
+  if (k == NK_BREAK || k == NK_CONTINUE) { return 0; }
+  // fail-open: ein asm-Block kann ret/jmp enthalten, wir sehen nicht hinein.
+  if (k == NK_ASM) { return 0; }
+  if (k == NK_BLOCK || k == NK_POOL) {
+    var b: int64 := ni;
+    if (k == NK_POOL) { b := fl_c0(nodes, ni); if (b < 0) { return 1; } }
+    return fl_faelltDurch(nodes, src, fl_c0(nodes, b));
+  }
+  if (k == NK_EXPR_STMT) {
+    var e: int64 := fl_c0(nodes, ni);
+    if (e < 0) { return 1; }
+    if (fl_beendet(nodes, src, e) != 0) { return 0; }
+    if (fl_kind(nodes, e) == NK_MATCH) { return fl_matchFaelltDurch(nodes, src, e); }
+    return 1;
+  }
+  if (k == NK_MATCH) { return fl_matchFaelltDurch(nodes, src, ni); }
+  if (k == NK_IF) {
+    var thenB: int64 := fl_c1(nodes, ni);
+    var elseB: int64 := fl_c2(nodes, ni);
+    // `if (true) { ... }`: nur der then-Zweig laeuft.
+    if (fl_immerWahr(nodes, fl_c0(nodes, ni)) != 0) { return fl_anweisungFaelltDurch(nodes, src, thenB); }
+    if (elseB < 0) { return 1; }
+    // Der else-Zweig ist ein Block ODER ein weiterer IF (else-if-Kette, #3413).
+    if (fl_anweisungFaelltDurch(nodes, src, thenB) == 0 && fl_anweisungFaelltDurch(nodes, src, elseB) == 0) { return 0; }
+    return 1;
+  }
+  if (k == NK_AT_IF) {
+    // fail-open: welcher Zweig gilt, entscheidet das Ziel (in sema ist der
+    // Knoten meist schon zum Block des gueltigen Zweigs geworden). Endet EIN
+    // vorhandener Zweig nie normal, gilt der Aufruf als abgeschlossen.
+    if (fl_anweisungFaelltDurch(nodes, src, fl_c1(nodes, ni)) == 0) { return 0; }
+    var ae: int64 := fl_c2(nodes, ni);
+    if (ae > 0 && fl_anweisungFaelltDurch(nodes, src, ae) == 0) { return 0; }
+    return 1;
+  }
+  if (k == NK_WHILE) {
+    // `while (true)` ohne break und ohne limit(N) verlaesst die Schleife nie.
+    if (fl_immerWahr(nodes, fl_c0(nodes, ni)) != 0 && fl_c2(nodes, ni) < 0
+        && fl_hatBreak(nodes, fl_c0(nodes, fl_c1(nodes, ni))) == 0) { return 0; }
+    return 1;
+  }
+  if (k == NK_FOR_C) {
+    // `for i := 0; ; ...` ohne Bedingung und ohne break.
+    if (fl_c1(nodes, ni) < 0 && fl_hatBreak(nodes, fl_c0(nodes, fl_c3(nodes, ni))) == 0) { return 0; }
+    return 1;
+  }
+  if (k == NK_REPEAT_UNTIL) {
+    // Der Rumpf laeuft mindestens einmal; kehrt er nie normal zurueck und
+    // verlaesst kein break die Schleife, gibt es kein Ende.
+    var rb: int64 := fl_c0(nodes, ni);
+    if (fl_hatBreak(nodes, fl_c0(nodes, rb)) == 0 && fl_faelltDurch(nodes, src, fl_c0(nodes, rb)) == 0) {
+      // `continue` fuehrt zur Abbruchbedingung: dann kann die Schleife enden.
+      if (fl_hatContinue(nodes, fl_c0(nodes, rb)) == 0) { return 0; }
+    }
+    return 1;
+  }
+  if (k == NK_SWITCH) {
+    // Ohne `default` kann jeder Wert durchfallen. Ein break in einem Fall
+    // verlaesst den switch. Sonst muss jeder Fall nie normal enden.
+    var hasDefault: int64 := 0;
+    var cs: int64 := fl_c1(nodes, ni);
+    while (cs >= 0) {
+      if (fl_iv(nodes, cs) != 0) { hasDefault := 1; }
+      var cb: int64 := fl_c1(nodes, cs);
+      if (cb >= 0) {
+        if (fl_hatBreak(nodes, fl_c0(nodes, cb)) != 0) { return 1; }
+        if (fl_faelltDurch(nodes, src, fl_c0(nodes, cb)) != 0) { return 1; }
+      }
+      cs := fl_next(nodes, cs);
+    }
+    if (hasDefault == 0) { return 1; }
+    return 0;
+  }
+  if (k == NK_TRY) {
+    // finally, das nie normal endet, schliesst den try ab.
+    var fin: int64 := fl_c2(nodes, ni);
+    if (fin >= 0 && fl_anweisungFaelltDurch(nodes, src, fin) == 0) { return 0; }
+    if (fl_anweisungFaelltDurch(nodes, src, fl_c0(nodes, ni)) != 0) { return 1; }
+    var cc: int64 := fl_c1(nodes, ni);
+    while (cc >= 0) {
+      if (fl_anweisungFaelltDurch(nodes, src, fl_c0(nodes, cc)) != 0) { return 1; }
+      cc := fl_next(nodes, cc);
+    }
+    return 0;
+  }
+  return 1;
+}
+
+fn fl_hatContinue(nodes: int64, ni: int64): int64 {
+  var cur: int64 := ni;
+  while (cur >= 0) {
+    var k: int64 := fl_kind(nodes, cur);
+    if (k == NK_CONTINUE) { return 1; }
+    var r: int64 := 0;
+    if (k == NK_BLOCK || k == NK_POOL) { r := fl_hatContinue(nodes, fl_c0(nodes, cur)); }
+    else if (k == NK_IF) {
+      r := fl_hatContinue(nodes, fl_c1(nodes, cur));
+      if (r == 0) { r := fl_hatContinue(nodes, fl_c2(nodes, cur)); }
+    }
+    else if (k == NK_TRY) {
+      r := fl_hatContinue(nodes, fl_c0(nodes, cur));
+      if (r == 0) { r := fl_hatContinue(nodes, fl_c1(nodes, cur)); }
+    }
+    else if (k == NK_CATCH) { r := fl_hatContinue(nodes, fl_c0(nodes, cur)); }
+    if (r != 0) { return 1; }
+    cur := fl_next(nodes, cur);
+  }
+  return 0;
+}
+
+// match: der Fluss laeuft durch, sobald EIN Fall am Ende weiterlaeuft.
+// fail-open: ein match ohne `case _` zaehlt als erschoepfend (Enum-Faelle
+// sind so geschrieben; ob alle Werte abgedeckt sind, ist keine Flussfrage).
+fn fl_matchFaelltDurch(nodes: int64, src: int64, ni: int64): int64 {
+  var cs: int64 := fl_c1(nodes, ni);
+  if (cs < 0) { return 1; }
+  while (cs >= 0) {
+    var body: int64 := fl_c1(nodes, cs);
+    if (body < 0) { return 1; }
+    if (fl_kind(nodes, body) == NK_BLOCK) {
+      if (fl_faelltDurch(nodes, src, fl_c0(nodes, body)) != 0) { return 1; }
+    } else {
+      // Ausdruckszweig: nur ein exit-Aufruf beendet ihn.
+      if (fl_beendet(nodes, src, body) == 0) { return 1; }
+    }
+    cs := fl_next(nodes, cs);
+  }
+  return 0;
+}

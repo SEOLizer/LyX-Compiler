@@ -10,11 +10,13 @@
 #   Zwei Funktionen gleichen Namens        -> die erste gewann, die zweite war
 #                                             toter Text
 #
-# Die return-Pruefung ist BEWUSST keine Flussanalyse: gemeldet wird nur, wenn
-# im Rumpf ueberhaupt kein Ausgang vorkommt (`return`, `throw`, `panic`).
-# `if (a > 0) { return 1; }` ohne weiteren Ausgang bliebe damit unbemerkt --
-# das zu beurteilen braucht eine Pfadbetrachtung, und ein Fehlalarm waere
-# schlimmer als die Luecke.
+# Die return-Pruefung hier meldet nur, wenn im Rumpf ueberhaupt kein Ausgang
+# vorkommt (`return`, `throw`, `panic`). Der Fall "return nur in einem Zweig"
+# ist seit #3415 eine eigene, wirkliche Flussanalyse
+# (src/frontend/rueckgabefluss.lyx, Test tests/rueckgabepfad_3415_test.sh).
+# Bis dahin stand hier, ein Fehlalarm sei schlimmer als die Luecke -- die
+# Analyse kennt deshalb nur sichere Austritte und wertet Unentscheidbares als
+# "kein Durchfall".
 #
 # NICHT umgesetzt, mit Begruendung: Arithmetik auf `pchar`. Sie ist im Bestand
 # legitim -- `pchar` IST ein Zeiger, und `peek8(src + i)` mit `src: pchar` ist
