@@ -7498,6 +7498,40 @@ pub type Codegen = class {
     // die zweite Klausel bekaeme sonst Muell in ihre Bindung.
     self.cg_emitLeaRcxData(CG_EXN_VAL);
     self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x01);   // mov rax, [rcx]
+    // #3420: Eine Klausel ohne Struct-Typ (`catch (e)`, `catch (e: int64)`) bekam den
+    // Nutzlast-Block eines Struct-Wurfs und gab ihn nie zurueck (Leck je Wurf). Die
+    // Blockklasse steht in den oberen 32 Bit der Kennung; sie und der Block gehen in
+    // verdeckte Slots, der Block nach dem Rumpf in die Freiliste seiner Klasse
+    // (return/break/throw im Rumpf umgehen das -- dort bleibt es beim Leck).
+    // Die oberen Bit werden beim Binden geloescht, damit keine Kennung eines
+    // laengst gefangenen Wurfs eine spaetere Klausel einen Block freigeben laesst.
+    var rtFrei: int64 := 0;
+    var rtPgSlot: int64 := 0;
+    var rtBlkSlot: int64 := 0;
+    var rtSaved: int64 := self.localCount;
+    if (exn_typisiert != 0) {
+      var rtTyp: int64 := self.cg_nc1(catchNi);
+      var strukturKlausel: int64 := 0;
+      if (self.cg_nslen(catchNi) > 0 && rtTyp >= 0 && self.cg_nkind(rtTyp) == 60) {
+        if (self.cg_typeIstWertStruct(rtTyp) != 0) { strukturKlausel := 1; }
+      }
+      self.cg_emitLeaRcxData(CG_EXN_TYP);
+      self.cg_e8(0x50);                                                        // push rax (Wert)
+      self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x11);                    // mov rdx, [rcx]
+      self.cg_e8(0x48); self.cg_e8(0xC1); self.cg_e8(0xEA); self.cg_e8(0x20);  // shr rdx, 32
+      self.cg_e8(0xC7); self.cg_e8(0x41); self.cg_e8(0x04); self.cg_e32(0);    // mov dword [rcx+4], 0
+      if (strukturKlausel == 0) {
+        rtFrei := 1;
+        rtPgSlot := self.cg_addLocal("__exn_pg"c, 8);
+        rtBlkSlot := self.cg_addLocal("__exn_blk"c, 9);
+        self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xD0);                  // mov rax, rdx
+        self.cg_storeRax(rtPgSlot);
+        self.cg_e8(0x58);                                                      // pop rax (Wert)
+        self.cg_storeRax(rtBlkSlot);
+      } else {
+        self.cg_e8(0x58);                                                      // pop rax (Wert)
+      }
+    }
     // #1147: `catch (e: T)` bindet den geworfenen Wert. Er steht in rax
     // (oben aus CG_EXN_VAL geladen); er bekommt einen eigenen Slot, damit
     // der Rumpf ihn wie eine gewoehnliche lokale Variable liest. Der Slot
@@ -7533,10 +7567,41 @@ pub type Codegen = class {
       }
       self.cg_storeRax(cvOff);
       self.cg_genBlock(self.cg_nc0(catchNi));  // catch body
+      if (rtFrei != 0) { self.cg_wurfBlockFrei(rtPgSlot, rtBlkSlot); }
       self.localCount := savedCatchLocals;
     } else {
       self.cg_genBlock(self.cg_nc0(catchNi));  // catch body
+      if (rtFrei != 0) { self.cg_wurfBlockFrei(rtPgSlot, rtBlkSlot); }
     }
+    self.localCount := rtSaved;
+  }
+
+  // #3420: Nutzlast-Block eines Struct-Wurfs nach dem Rumpf einer Klausel ohne
+  // Struct-Typ zurueck in die Freiliste. Klasse (pgSlot, 0 = kein Pool-Block) und
+  // Block (blkSlot) stehen im Rahmen. Wie cg_emitFreiPush, aber die Zelle der
+  // Klasse wird zur Laufzeit gerechnet: TAB + (pg / 16 - 1) * 8, gleich cg_freiZelle.
+  fn cg_wurfBlockFrei(pgSlot: int64, blkSlot: int64) {
+    self.cg_loadRax(pgSlot);
+    self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);                      // test rax, rax
+    var pSkip: int64 := self.cg_bumpVor(0x84);                                 // jz .skip
+    self.cg_emitLeaRcxData(CG_FREI_TAB);
+    self.cg_e8(0x48); self.cg_e8(0xC1); self.cg_e8(0xE8); self.cg_e8(0x04);    // shr rax, 4
+    self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x74); self.cg_e8(0xC1); self.cg_e8(0xF8);   // lea rsi, [rcx+rax*8-8]
+    self.cg_loadRax(blkSlot);
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC2);                      // mov rdx, rax
+    var oben: int64 := self.codeLen;
+    self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x06);                      // mov rax, [rsi]
+    self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xF8); self.cg_e8(0x01);    // cmp rax, 1
+    var pNehmen: int64 := self.cg_bumpVor(0x85);                               // jne nehmen
+    self.cg_e8(0xF3); self.cg_e8(0x90);                                        // pause
+    self.cg_bumpZurueck(0xE9, oben);                                           // jmp oben
+    self.cg_bumpZiel(pNehmen);
+    self.cg_e8(0xB9); self.cg_e32(1);                                          // mov ecx, 1
+    self.cg_e8(0xF0); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xB1); self.cg_e8(0x0E);   // lock cmpxchg [rsi], rcx
+    self.cg_bumpZurueck(0x85, oben);                                           // jne oben
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x02);                      // mov [rdx], rax (Folgewort)
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x16);                      // mov [rsi], rdx (neuer Kopf, entsperrt)
+    self.cg_bumpZiel(pSkip);
   }
 
   // #3167/Rueckgabe: Struct-Wert in rax in den Rueckgabeplatz des Aufrufers
@@ -7638,7 +7703,7 @@ pub type Codegen = class {
         // cmp rdx, imm32 mit der Kennung der Klausel; ungleich -> naechste
         self.cg_emitLeaRcxData(CG_EXN_TYP);
         self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x11);   // mov rdx, [rcx]
-        self.cg_e8(0x48); self.cg_e8(0x81); self.cg_e8(0xFA);   // cmp rdx, imm32
+        self.cg_e8(0x81); self.cg_e8(0xFA);                      // cmp edx, imm32 (#3420: obere 32 Bit = Blockklasse)
         self.cg_e32(self.cg_nival(catchNi));
         self.cg_e8(0x0F); self.cg_e8(0x85);                      // jne .naechste
         jnePatch := self.codeLen;
@@ -28747,6 +28812,17 @@ pub type Codegen = class {
       if (exn_typisiert != 0) {
         self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC2);   // mov rdx, imm32
         self.cg_e32(self.cg_nival(ni));
+        // #3420: die Groessenklasse des Nutzlast-Blocks (cg_wurfPoolGroesse, 0 = kein
+        // Pool-Block) in die oberen 32 Bit -- eine Klausel OHNE Struct-Typ kennt
+        // die Groesse sonst nicht und koennte den Block nicht zurueckgeben.
+        // cg_catchTyp vergleicht nur die unteren 32 Bit (cmp edx).
+        if (thrTn >= 0 && self.cg_typeIstWertStruct(thrTn) != 0) {
+          var thrPg: int64 := self.cg_wurfPoolGroesse(self.cg_inlineStructBytes(thrTn));
+          if (thrPg > 0) {
+            self.cg_e8(0x48); self.cg_e8(0xB9); self.cg_e32(0); self.cg_e32(thrPg);   // mov rcx, pg << 32
+            self.cg_e8(0x48); self.cg_e8(0x09); self.cg_e8(0xCA);                     // or rdx, rcx
+          }
+        }
         self.cg_emitLeaRcxData(CG_EXN_TYP);
         self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x11);   // mov [rcx], rdx
       }
