@@ -1281,6 +1281,10 @@ pub type Codegen = class {
   // der Handler steht). Im catch-Rumpf ist das die eigene Ebene: ein `throw` dort
   // muss deren finally selbst laufen lassen, bevor er zum aeusseren Handler springt.
   tryFangMark: int64;
+  // #3432 (1): Schachtelungstiefe der pool-Bloecke der laufenden Funktion. Im
+  // Block holen `new`, StrNew und das leere Array den Speicher ueber alloc()
+  // statt aus der Bump-Arena bzw. per mmap -- sonst erfasst der Block sie nicht.
+  poolDepth: int64;
 
   // WP-BC-11: or-pattern body forward jump list (je body, linked list of rel32 positions)
   orBodyHead: int64;
@@ -13637,6 +13641,27 @@ pub type Codegen = class {
   // freigegeben wird, wuchs der Speicher linear mit der Zahl der Aufrufe:
   // 100.000 Verkettungen kosteten 400 MB. Genau derselbe Befund wie bei `new`
   // vor #1836.
+  // #3432 (1): Speicher fuer einen pool-Block: alloc(groesse) aus std.alloc, genullt
+  // (eine Arena gibt wiederverwendeten Speicher). rax = Puffer. Der Aufruf stellt
+  // die Groesse in rdi -- nur bei konstanter Groesse (new, leeres Array).
+  fn cg_emitPoolAlloc(groesse: int64) {
+    self.cg_emitPoolAllocRoh(groesse);
+    self.cg_e8(0x50);                                                         // push rax (Puffer)
+    self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC1); self.cg_e32(groesse); // mov rcx, groesse
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC7);                     // mov rdi, rax
+    self.cg_e8(0x31); self.cg_e8(0xC0);                                       // xor eax, eax
+    self.cg_e8(0xF3); self.cg_e8(0xAA);                                       // rep stosb
+    self.cg_e8(0x58);                                                         // pop rax
+  }
+
+  // Ohne Nullen: rax = Puffer, Inhalt unbestimmt (nur wo der Aufrufer ihn ganz
+  // schreibt, etwa Kopf und Kapazitaet eines leeren Arrays).
+  fn cg_emitPoolAllocRoh(groesse: int64) {
+    self.cg_e8(0xBF); self.cg_e32(groesse);                                   // mov edi, groesse
+    var paPp: int64 := self.cg_emitCall();
+    self.cg_addPatch(paPp, "alloc"c as int64, 5, CG_PATCH_CALL);
+  }
+
   fn cg_emitBumpAllocRsi() {
     // Auf 16 aufrunden, damit die Ausrichtung ueber die Kette erhalten bleibt:
     // rsi := (rsi + 15) & ~15
@@ -13741,6 +13766,12 @@ pub type Codegen = class {
     // Objekt unbekannter Groesse (4096 Byte, Ausweichfall) geht nie in eine
     // Liste und holt auch keines daraus.
     var freiPD: int64 := 0 - 1;
+    if (self.poolDepth > 0) {
+      // #3432 (1): im pool-Block ueber alloc() (Freiliste und Bump-Arena umgehen
+      // den Block). Gleiche Groesse, genullt wie der Bump-Weg.
+      self.cg_emitPoolAlloc(groesse);
+      return;
+    }
     if (classIdx >= 0 && freiK > 0) {
       freiPD := self.cg_emitFreiPop(groesse);
     }
@@ -17030,6 +17061,9 @@ pub type Codegen = class {
   // Stellen nicht auseinanderlaufen koennen. `push` findet den Zeiger dann
   // gesetzt vor und ueberspringt seinen eigenen Allokationszweig.
   fn cg_emitEmptyDynArray(schritt: int64) {
+    // #3432 (1): im pool-Block ueber alloc() statt eines eigenen mmap je Literal;
+    // Kopf und Kapazitaet setzt der Rest unten fuer beide Wege gleich.
+    if (self.poolDepth > 0) { self.cg_emitPoolAllocRoh((1024 + 2) * 8); } else {
     self.cg_e8(0x31); self.cg_e8(0xFF);                                        // xor edi, edi
     self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC6);
     self.cg_e8(0x10); self.cg_e8(0x20); self.cg_e8(0x00); self.cg_e8(0x00);   // mov rsi, (1024+2)*8
@@ -17048,6 +17082,7 @@ pub type Codegen = class {
     // Stelle, die schon beim ERSTEN Anlegen greift; deshalb scheiterte
     // tests/kurzsprung_test.sh auf knappem Adressraum auch ohne jedes Local.
     self.cg_emitMmapGeprueft();
+    }
     // #3383: Der Block bleibt (1024+2)*8 Byte gross; bei breiteren Elementen
     // sinkt die Kapazitaet entsprechend (8192 / Schritt), sonst lagen die
     // Elemente hinter der Belegung.
@@ -25527,10 +25562,17 @@ pub type Codegen = class {
       // n Byte und damit weit weniger als der Syscall samt Seitenfehler, den
       // es ersetzt.
       self.cg_e8(0x57);                                             // push rdi (n retten)
-      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xFE);         // mov rsi, rdi
-      // Die Arena ueberschreibt rcx, rdx und im langsamen Weg die
-      // Syscall-Register — rdi gehoert dazu, deshalb liegt n auf dem Stapel.
-      self.cg_emitBumpAllocRsi();                                   // rax = Puffer
+      if (self.poolDepth > 0) {
+        // #3432 (1): im pool-Block ueber alloc() -- der Block gibt nur deren
+        // Speicher beim Ende zurueck. rdi = n bleibt dafuer stehen.
+        var spPp: int64 := self.cg_emitCall();
+        self.cg_addPatch(spPp, "alloc"c as int64, 5, CG_PATCH_CALL);
+      } else {
+        self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xFE);       // mov rsi, rdi
+        // Die Arena ueberschreibt rcx, rdx und im langsamen Weg die
+        // Syscall-Register — rdi gehoert dazu, deshalb liegt n auf dem Stapel.
+        self.cg_emitBumpAllocRsi();                                 // rax = Puffer
+      }
       self.cg_e8(0x59);                                             // pop rcx (n)
       self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC7);         // mov rdi, rax
       self.cg_e8(0x50);                                             // push rax (Puffer retten)
@@ -29003,7 +29045,9 @@ pub type Codegen = class {
       var poolPp0: int64 := self.cg_emitCall();
       self.cg_addPatch(poolPp0, "AllocPoolBeginn"c as int64, 15, CG_PATCH_CALL);
       self.cg_storeRax(poolSlot);
+      self.poolDepth += 1;   // #3432 (1)
       if (bodyNode >= 0) { self.cg_genStmt(bodyNode); }
+      self.poolDepth -= 1;
       self.cg_loadRax(poolSlot);
       self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC7);   // mov rdi, rax
       var poolPp1: int64 := self.cg_emitCall();
@@ -39655,6 +39699,7 @@ pub type Codegen = class {
     self.tryDepth   := 0;
     self.loopTryMark := 0;
     self.tryFangMark := -1;   // #3431 (2)
+    self.poolDepth   := 0;    // #3432 (1)
 
     self.includePath := 0;
 
