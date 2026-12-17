@@ -288,6 +288,8 @@ Standardausgabe".
 |-----------|-------------|
 | `process.fork` | Kindprozesse erzeugen |
 | `process.exec` | Andere Programme ausführen |
+
+Mit `process.exec` startet ein Helferprozess (Proxy) die Programme; der Hauptprozess selbst darf kein `execve` ausführen (#3386, Linux x86-64). `std.os.exec`, `std.process.run`, `spawn`, `shell` und `SpawnWithPipes` gehen darüber. Der Proxy läuft dabei **ohne Filter**, weil ein Filter an jedes gestartete Programm vererbt würde und es sonst beim ersten verbotenen Systemaufruf beendet. Folge: Die Rechte der gestarteten Programme sind nicht durch `@capabilities` begrenzt. Eine Begrenzung von Host und Port (`network.tcp.connect(host:, port:)`) wird zur Laufzeit nicht durchgesetzt, Offen: Issue #3386.
 | `process.signal` | Signale an andere Prozesse senden (`kill`, `tgkill`); die eigene Signalmaske braucht es nicht, dafür reicht `io.wait` (#2111) |
 | `process.sched` | Prozess-Priorität ändern |
 
