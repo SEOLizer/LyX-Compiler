@@ -273,14 +273,25 @@ var v: int64 := c.get();                // Instance: instance.method()
   sicher bestimmbar), und kein Wert-Struct.
   **Voraussetzung**: die STATISCHE Klasse des Operanden ist die echte Klasse des Objekts oder eine ihrer
   Basisklassen. Ein Downcast auf eine GROESSERE Klasse als das echte Objekt (`x as Gross`, obwohl `x` ein
-  `Klein` ist) legt den Block in die falsche Groessenklasse -- ein spaeteres `new Gross` bekaeme zu wenig
-  Speicher. Das wird nicht abgefangen: Objekte ohne virtuelle Methode tragen keine Typkennung.
+  `Klein` ist) wuerde den Block in die falsche Groessenklasse legen -- ein spaeteres `new Gross` bekaeme zu
+  wenig Speicher. Objekte ohne virtuelle Methode tragen keine Typkennung; seit #3419 kommt deshalb ein
+  Operand in KEINE Freiliste, wenn er selbst ein solcher Cast ist oder sein Name im Rumpf je den Wert eines
+  solchen Casts bekommt (`var g: Gross := b as Gross;`, `g := b as Gross;`). Nicht erfasst: der Cast ueber
+  Feld, Aufruf oder Parameter hinweg (dort fehlt eine Groessenkennung im Block).
   `dispose` auf einem lokalen Array (`[N]T`, `array<T>`) gibt den Block per munmap frei (nicht auf win64)
-  und setzt die Variable auf 0. Ein Heap-Array (`[N]T` ab 2 KiB, `array<T>` ohne Startwert), das den Rahmen
-  nicht verlaesst (nur `v[i]`, `len(v)`, `push(v, x)`, `pop(v)`, `dispose v`), wird auch ohne `dispose` am
-  Ende seines Blocks zurueckgegeben (x86-64: auch bei return/break/continue; IR-Ziele: Blockende und return).
-  Die Elementobjekte eines `[N]Klasse` werden NICHT mit freigegeben (ein Slot kann auf ein fremdes Objekt
-  zeigen); sie liegen im Bump-Block in Klassengroesse und lassen sich einzeln mit `dispose a[i]` abgeben.
+  und setzt die Variable auf 0; `dispose self.items` gibt auch den Block eines Array-FELDES frei (das Feld
+  selbst wird nicht genullt). Auf den IR-Zielen gilt dasselbe (seit #3419; i386/arm32 kennen den Opcode nicht).
+  Ein Heap-Array (`[N]T` ab 2 KiB, `array<T>` ohne Startwert, `new T[n]` und -- auf den IR-Zielen -- ein
+  Array-Literal als Startwert), das den Rahmen nicht verlaesst (nur `v[i]`, `len(v)`, `push(v, x)`,
+  `pop(v)`, `dispose v`), wird auch ohne `dispose` am Ende seines Blocks zurueckgegeben (x86-64 und IR-Ziele:
+  Blockende, return, break/continue und ein Wurf aus einer tieferen Funktion). Ein Array-Literal ohne
+  Flucht liegt auf x86-64 an fester Stelle im Rahmen statt auf dem wachsenden Stapel (#3419).
+  Die Elementobjekte eines `[N]Klasse` sind seit #3419 auf allen Zielen frische, genullte Objekte ohne
+  Create (die IR-Ziele liessen die Slots bis dahin null). Sie gehen mit dem Array zurueck, wenn der Rumpf
+  jedes Element nur als Basis eines Feldzugriffs benutzt (`a[i].f`); sonst (`a[i] := o`, `a[i]` als Wert
+  oder Methodenempfaenger) bleiben sie stehen und lassen sich einzeln mit `dispose a[i]` abgeben.
+  Nicht freigegeben: Aufrufergebnisse ohne ausdrueckliches `dispose` (wem der Block gehoert, ist nicht zu
+  sehen), `dispose` auf einen Binop-Ausdruck, Array-Felder fester Groesse.
 - ✅ **super-Keyword**: `super.method()` für Aufruf von Basisklassenmethoden
 - ✅ **Globale Variablen**: `var`/`let` auf Top-Level mit Data-Segment-Speicherung
 - ✅ **Random Builtins**: `Random()` und `RandomSeed()` für Pseudo-Zufallszahlen (LCG)
