@@ -140,6 +140,10 @@ fehlt "switch: Fall mit break" "fn G(a: int64): int64 { switch (a) { case 1: { b
 $M"
 fehlt "for-Schleife" "fn G(a: int64): int64 { for i := 0 to 3 { return i; } }
 $M"
+fehlt "verschachtelte Funktion: return nur im if" "fn main(): int64 {
+  fn inner(a: int64): int64 { if (a > 0) { return 1; } }
+  return inner(0);
+}"
 fehlt "Methode: return nur im if" "type K = class { v: int64; fn G(a: int64): int64 { if (a > 0) { return 1; } } };
 $M"
 fehlt "geschachtelt: inneres if ohne else" "fn G(a: int64): int64 { if (a > 0) { if (a > 5) { return 1; } } else { return 2; } }
