@@ -6,6 +6,7 @@
 // Pass 2: resolve types, check variable definitions in function bodies
 
 import src.parser;
+import src.frontend.rueckgabefluss;   // #3415: gemeinsame Flussanalyse mit dem Linter (W010)
 import src.paket_pfade;   // Paketwurzeln aus *.lpf
 import src.herkunft;      // #2202: FFI-Vertrauen nach Herkunft
 import src.std.alloc;
@@ -3750,6 +3751,81 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     free(loBox, 8); free(hiBox, 8); free(vBox, 8);
   }
 
+  // #3399: Ganzzahl-Konstante gegen Breite und Vorzeichen des Zieltyps. Bis
+  // 1.3.6A schnitt `var b: uint8 := 300;` still ab (b == 44, 300 mod 256) --
+  // _checkRangeAssign kannte nur DEKLARIERTE Bereichstypen (`range lo..hi`),
+  // nicht die Breite der eingebauten Typen. Dieselbe Konstantenerkennung
+  // (_constIntOf) wie dort; Schwestern: _checkIndexBounds (Konstante gegen
+  // Grenze), _checkRangeAssign (Konstante gegen Typbereich).
+  //
+  // WARNUNG, kein Fehler -- Entscheidung: ebnf.md (Tabelle "Schmale
+  // Ganzzahltypen, Breite", #1151) legt fest, dass ein konstanter Wert, der
+  // nicht in die Breite passt, GEKUERZT wird, und tests/int_width_test.sh
+  // sowie tests/regression/misc/int_widths.lyx pinnen genau das (`uint8 := 300`
+  // -> 44, `int8 := 130` -> -126). Die Kuerzung bleibt bitgleich; neu ist, dass
+  // sie nicht mehr stumm geschieht. Wer den Fehler will (Issue-Vorschlag),
+  // tauscht _warnNode gegen _errorNode, zieht die Pinnung in den beiden
+  // Tests nach und aendert den Satz in ebnf.md -- eine Sprachentscheidung.
+  //
+  // Bitmuster der Breite bleiben still: `int8 := 0xFF` (= -1, bis zum
+  // vorzeichenlosen Maximum) und `uint32 := 0 - 1` (Zweierkomplement) sind
+  // verbreitet und gewollt.
+  //
+  // uint64/int64 sind ausgenommen: ein 64-Bit-Literal ueber INT64_MAX steht
+  // im Knoten bereits umgebrochen, ein Bereich ist dort nicht entscheidbar
+  // (fail-open). Gemeldet wird nur, was sicher bekannt ist: Zieltyp aus
+  // Breite+Vorzeichen UND ein konstanter Wert (_constIntOf).
+  fn _checkIntKonstBereich(tid: int64, valNi: int64, atNi: int64): void {
+    var bits: int64 := 0;
+    var sgn: int64 := 0;
+    if (tid == TY_INT8)   { bits := 8;  sgn := 1; }
+    if (tid == TY_INT16)  { bits := 16; sgn := 1; }
+    if (tid == TY_INT32)  { bits := 32; sgn := 1; }
+    if (tid == TY_UINT8)  { bits := 8; }
+    if (tid == TY_UINT16) { bits := 16; }
+    if (tid == TY_UINT32) { bits := 32; }
+    if (bits == 0) { return; }
+    var vBox: int64 := alloc(8);
+    if (self._constIntOf(valNi, vBox) != 0) {
+      var v: int64 := peek64(vBox);
+      var umax: int64 := (1 << bits) - 1;
+      // Untergrenze der gewollten Schreibweisen: signed = Minimum des Typs,
+      // unsigned = Zweierkomplement-Bitmuster (-2^(bits-1)..-1).
+      var lo: int64 := 0 - (1 << (bits - 1));
+      if (v < lo || v > umax) {
+        self._warnNode("Ganzzahl-Konstante passt nicht in Breite und Vorzeichen des Zieltyps und wird gekuerzt (ebnf.md, Schmale Ganzzahltypen; #3399)", atNi);
+      }
+    }
+    free(vBox, 8);
+  }
+
+  // #3405: Breite einer eingebauten Ganzzahl in Bit, 0 = keine (oder unbestimmt).
+  fn _intBreite(t: int64): int64 {
+    if (t == TY_INT8 || t == TY_UINT8)   { return 8; }
+    if (t == TY_INT16 || t == TY_UINT16) { return 16; }
+    if (t == TY_INT32 || t == TY_UINT32) { return 32; }
+    if (t == TY_INT64 || t == TY_UINT64) { return 64; }
+    return 0;
+  }
+
+  // #3405: verlustbehaftete implizite Verengung (`var b: int8 := a;` mit
+  // a: int64). _typeMismatch urteilt bewusst nur ueber KLASSEN (#1135), die
+  // Breite mischt sich im Bestand durchgehend; ein Hinweis (kein Fehler) fuer
+  // den Fall, in dem BEIDE Typen sicher bekannt sind: der Wert ist ein
+  // Bezeichner (Variable/Parameter) oder ein Aufruf mit bekanntem
+  // Rueckgabetyp -- also gerade nicht ein Literal oder ein Ausdruck, dessen
+  // Typ _inferExprType nur grob (int64) kennt. Mit `as` schweigt es.
+  fn _checkEngung(want: int64, valNi: int64, atNi: int64): void {
+    if (valNi < 0) { return; }
+    var vk: int64 := self.sn_kind(valNi);
+    if (vk != SNK_IDENT && vk != SNK_CALL) { return; }
+    var bw: int64 := self._intBreite(want);
+    if (bw == 0) { return; }
+    var bg: int64 := self._intBreite(self._inferExprType(valNi));
+    if (bg == 0 || bg <= bw) { return; }
+    self._warnNode("implizite Verengung einer breiteren Ganzzahl (Wert kann abgeschnitten werden); mit `as` ausdruecklich schreiben (#3405)", atNi);
+  }
+
   // #1110: Einheitentypen (§11). `dim` und `utype` wurden geparst und hatten
   // keinerlei Semantik: eine Laenge liess sich in eine Zeit zuweisen, und eine
   // rohe Zahl mischte sich kommentarlos darunter. Genau das ist die
@@ -6556,6 +6632,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       var typeNi: int64 := self.sn_c0(ni);
       var tid:    int64 := self.ResolveType(typeNi);
       self._pushSym(name, nlen, SYM_VAR, tid, ni);
+      self._checkIntKonstBereich(tid, self.sn_c1(ni), self.sn_c1(ni));   // #3399: Modulvariable
       // #1858: `let`/`co` binden einmal. Die Auskunft steht im Knoten und wird
       // HIER abgeschrieben, solange er gilt — beim Import ist er spaeter nicht
       // mehr erreichbar. Dieselbe Aufloesung wie bei _fnRecordSig (Signaturen)
@@ -6890,6 +6967,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
                     // richtige Umsetzung stand schon da, nur die zweite
                     // Aufrufstelle fehlte.
                     self._checkRangeAssign(self.sn_c0(apP), apA, apA);
+                    self._checkIntKonstBereich(wantP, apA, apA);   // #3399
+                    self._checkEngung(wantP, apA, apA);   // #3405
                     apP := self.sn_next(apP);
                     apA := self.sn_next(apA);
                   }
@@ -7321,13 +7400,35 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   // `?` verlassen ihn immer; break verlaesst ihn, wenn keine Schleife/switch im
   // Block darum liegt, continue, wenn keine Schleife. Verschachtelte Funktionen
   // und Lambdas haben eigene Austritte und zaehlen nicht.
+  // #3423 (4): `tr` ist ein Puffer der umschliessenden try-Knoten INNERHALB des
+  // Blocks ([0] = Anzahl, dahinter die Knoten) oder 0. Ein throw gilt nur dann als
+  // gefangen, wenn eine dieser Klauseln ihn faengt: eine Klausel ohne Typ, bei
+  // einem Programm ohne Typfilter jede Klausel, sonst die mit gleicher Typkennung
+  // (iVal -- gesetzt von _checkStmt, deshalb laeuft die Pruefung NACH dem Rumpf).
+  fn _poolWurfGefangen(tr: int64, thr: int64): int64 {
+    if (tr == 0) { return 0; }
+    var n: int64 := peek64(tr);
+    var i: int64 := 1;
+    while (i <= n) {
+      var cat: int64 := self.sn_c1(peek64(tr + i * 8));
+      while (cat >= 0) {
+        if (exn_typisiert == 0) { return 1; }
+        if (self.sn_c1(cat) < 0) { return 1; }
+        if (self.sn_iVal(cat) == self.sn_iVal(thr)) { return 1; }
+        cat := self.sn_next(cat);
+      }
+      i := i + 1;
+    }
+    return 0;
+  }
+
   fn _poolAustritt(ni: int64, schleife: int64, sw: int64, tr: int64): int64 {
     var cur: int64 := ni;
     while (cur >= 0 && cur < self.pNodeCount) {
       var k: int64 := self.sn_kind(cur);
       if (k == SNK_FUNC_DECL || k == SNK_CLOSURE) { cur := self.sn_next(cur); continue; }
       if (k == SNK_RETURN || k == SNK_TRY_PROP) { return cur; }
-      if (k == SNK_THROW && tr == 0) { return cur; }
+      if (k == SNK_THROW && self._poolWurfGefangen(tr, cur) == 0) { return cur; }
       if (k == SNK_BREAK && schleife == 0 && sw == 0) { return cur; }
       if (k == SNK_CONTINUE && schleife == 0) { return cur; }
       var s2: int64 := schleife;
@@ -7341,7 +7442,16 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
         if (c == 2) { ch := self.sn_c2(cur); }
         if (c == 3) { ch := self.sn_c3(cur); }
         var t2: int64 := tr;
-        if (k == SNK_TRY && c == 0) { t2 := 1; }
+        if (k == SNK_TRY && c == 0) {
+          // Kopie des Puffers mit diesem try obenauf (flach, selten tiefer als 2)
+          var tn: int64 := 0;
+          if (tr != 0) { tn := peek64(tr); }
+          t2 := alloc((tn + 2) * 8);
+          var ti: int64 := 1;
+          while (ti <= tn) { poke64(t2 + ti * 8, peek64(tr + ti * 8)); ti := ti + 1; }
+          poke64(t2 + (tn + 1) * 8, cur);
+          poke64(t2, tn + 1);
+        }
         var r: int64 := self._poolAustritt(ch, s2, w2, t2);
         if (r >= 0) { return r; }
         c := c + 1;
@@ -7349,6 +7459,15 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       cur := self.sn_next(cur);
     }
     return 0 - 1;
+  }
+
+  // #3415: 1, wenn der Kontrollfluss das Ende des Rumpfs `body` (NK_BLOCK)
+  // erreichen kann. Die Aufzaehlung steht in src/frontend/rueckgabefluss.lyx
+  // und ist dieselbe wie die des Linters (W010) -- beide muessen
+  // uebereinstimmen. Unentscheidbares gilt dort als "kein Durchfall", weil
+  // dies hier ein harter Fehler ist.
+  fn _rumpfFaelltDurch(body: int64): int64 {
+    return fl_faelltDurch(self.pNodes, self.src as int64, self.sn_c0(body));
   }
 
   fn _hasReturnChain(ni: int64): int64 {
@@ -7508,6 +7627,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
         self._logConstraint(tid, TY_UNKNOWN, "var-init"c, ni);
         // #1082: Bereichstyp -- konstante Initialisierung sofort pruefen.
         self._checkRangeAssign(typeNi, initNi, initNi);
+        self._checkIntKonstBereich(tid, initNi, initNi);   // #3399
+        self._checkEngung(tid, initNi, initNi);   // #3405
         // #1110: Einheitentyp -- Dimension pruefen.
         self._checkUtypeAssign(typeNi, initNi, initNi);
       }
@@ -7619,6 +7740,14 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
           }
         }
       }
+      // #3399: Feld einer lokalen Struct-Variablen (`s.f := 300`). Den
+      // Feldtyp liefert _inFeldTypKnoten nur, wo der Struct dieser Unit
+      // gehoert (sonst -1, kein Urteil). Array-Elemente (`a[i] := 300`) sind
+      // nicht abgedeckt: dort fehlt in sema die Elementtypauskunft.
+      if (self.sn_kind(lval) == SNK_FIELD) {
+        var ftn: int64 := self._inFeldTypKnoten(lval);
+        if (ftn >= 0) { self._checkIntKonstBereich(self.ResolveType(ftn), self.sn_c1(ni), self.sn_c1(ni)); }
+      }
       // #1082: Zuweisung an eine Variable mit Bereichstyp -- konstante
       // rechte Seite sofort pruefen.
       if (self.sn_kind(lval) == SNK_IDENT) {
@@ -7627,6 +7756,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
           var adecl: int64 := self.SymNodeIdx(asi);
           if (adecl >= 0) {
             self._checkRangeAssign(self.sn_c0(adecl), self.sn_c1(ni), self.sn_c1(ni));
+            self._checkIntKonstBereich(self.SymTypeId(asi), self.sn_c1(ni), self.sn_c1(ni));   // #3399
+            self._checkEngung(self.SymTypeId(asi), self.sn_c1(ni), self.sn_c1(ni));   // #3405
             self._checkUtypeAssign(self.sn_c0(adecl), self.sn_c1(ni), self.sn_c1(ni));   // #1110
           }
         }
@@ -7645,6 +7776,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
         else if (self._typeMismatch(self.curFnRetType, retT, self.sn_c0(ni)) != 0) {
           self._errType("Rueckgabe"c, ni, self.curFnRetType, retT);
         }
+        self._checkIntKonstBereich(self.curFnRetType, self.sn_c0(ni), self.sn_c0(ni));   // #3399
+        self._checkEngung(self.curFnRetType, self.sn_c0(ni), self.sn_c0(ni));   // #3405
       }
 
     } else if (k == SNK_EXPR_STMT) {
@@ -7791,11 +7924,13 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       }
       // Ein Austritt aus dem Block (return, break/continue aus aeusserer Schleife,
       // throw, `?`) liesse die Arena offen. Laut abweisen statt still lecken.
+      // #3423 (4): erst den Rumpf pruefen -- die Typkennungen von Wurf und Klausel
+      // setzt _checkStmt, und die Pruefung unten vergleicht sie.
+      self._checkStmt(self.sn_c0(ni));   // body block
       var poolBad: int64 := self._poolAustritt(self.sn_c0(ni), 0, 0, 0);
       if (poolBad >= 0) {
         self._errorNode("pool { }: return/break/continue/throw/`?` darf den Block nicht verlassen -- die Arena wuerde nicht freigegeben (#3342)", poolBad);
       }
-      self._checkStmt(self.sn_c0(ni));   // body block
 
     // WP-BC-10: panic(msg) — type is never, any message expr accepted
     } else if (k == SNK_PANIC) {
@@ -9327,6 +9462,10 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
         && isExternFn == 0 && isAbstractFn == 0) {
       if (self._hasReturnIn(fnBody) == 0) {
         self._errorNodeName("Funktion ohne return, Rueckgabetyp verlangt einen Wert"c, ni, self.sn_sVal(ni), self.sn_sLen(ni));
+      } else if (self._rumpfFaelltDurch(fnBody) != 0) {
+        // #3415: `return` nur in einem Zweig -- der Codegen setzt am Ende
+        // `xor rax,rax`, der Aufrufer bekaeme stillschweigend 0.
+        self._errorNodeName("Funktion hat einen Pfad ohne return: der Rumpf kann sein Ende erreichen, Rueckgabetyp verlangt einen Wert (#3415)"c, ni, self.sn_sVal(ni), self.sn_sLen(ni));
       }
     }
 
@@ -10645,6 +10784,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
           if (mRet != TY_VOID && mRet != TY_UNKNOWN && mBody >= 0 && mAbstract == 0) {
             if (self._hasReturnIn(mBody) == 0) {
               self._errorNodeName("Methode ohne return, Rueckgabetyp verlangt einen Wert"c, rMth, self.sn_sVal(rMth), self.sn_sLen(rMth));
+            } else if (self._rumpfFaelltDurch(mBody) != 0) {
+              self._errorNodeName("Methode hat einen Pfad ohne return: der Rumpf kann sein Ende erreichen, Rueckgabetyp verlangt einen Wert (#3415)"c, rMth, self.sn_sVal(rMth), self.sn_sLen(rMth));
             }
           }
         }

@@ -130,6 +130,12 @@ pub con NK_ARRAY_LIT:    int64 := 100; // WP-BC-51: [e1, e2, ...] array literal
 pub con NK_TYPE_ARRAY_FIXED: int64 := 101; // WP-BC-51: T[N] fixed-size array type
 pub con NK_FOR_C:        int64 := 102; // C-style for: c0=init(NK_VAR_DECL), c1=cond, c2=step, c3=body
 pub con NK_AT_IF:        int64 := 103; // WP-CS-01: @if/@else bedingte Kompilierung; c0=ConstExpr, c1=then(NK_BLOCK), c2=else(NK_BLOCK)|0
+// #3403: groesster Linter-Code, den `@allow(Wnnn)` und die Schalter -W/-A/-D
+// annehmen. EINE Stelle fuer Parser, lyxc und Linter.
+pub con PARSER_LINT_CODE_MAX: int64 := 40;
+pub con ALLOW_GRUPPE_DEFEKT: int64 := 200;
+pub con ALLOW_GRUPPE_STIL:   int64 := 201;
+
 pub con NK_AT_DIRECTIVE: int64 := 104; // WP-CS-01: @io_check/@overflow_check; iv=kind(0=io_check,1=overflow_check), c0=value(0=false,1=true)
 pub con NK_AT_ENERGY:    int64 := 105; // WP-EN-02: @energy(N) — iv=level(1-5)
 pub con NK_DEFER:        int64 := 106; // WP-AS-07: defer Stmt; c0=deferred statement
@@ -392,6 +398,12 @@ pub var exn_gesehen: int64 := 0;
 // bisher: eine Klausel, die alles faengt -- der Bestand aendert sich nicht.
 pub var exn_typisiert: int64 := 0;
 
+// #3423 (1): das Programm enthaelt ein `pool { }`. Dann merkt sich jedes try den
+// Stand der Pool-Kette (AllocPoolStand) und gibt am Landepunkt zurueck, was eine
+// Ausnahme ueber einen Zwischenrahmen offen liess (AllocPoolZurueck). Ohne pool
+// bleibt der Code der try-Bloecke unveraendert.
+pub var pool_benutzt: int64 := 0;
+
 // Token field offsets (size = 40)
 pub con TOK_OFF_START: int64 := 8;
 pub con TOK_OFF_LEN:   int64 := 16;
@@ -633,6 +645,15 @@ pub type Parser = class {
   // Meldung unten bestehen.
   lyuDekl: int64;
 
+  // #3403: `@allow(Wnnn, ...)` vor einer Deklaration oder Anweisung. Der Parser
+  // sieht das Attribut nie: _stripAllow nimmt es nach dem Lexen aus der
+  // Tokenfolge und legt je Code einen Eintrag ab (24 Byte: Code, erstes Token,
+  // letztes Token der gemeinten Stelle). Code 1..PARSER_LINT_CODE_MAX, 200 =
+  // Gruppe defekt, 201 = Gruppe stil. Der Linter liest die Tabelle.
+  allowBuf:   int64;
+  allowCount: int64;
+  allowCap:   int64;
+
   // ------------------------------------------------------------------
   // Token array helpers
   // ------------------------------------------------------------------
@@ -776,6 +797,147 @@ pub type Parser = class {
     }
     self._pushTok(TK_EOF, 0, 0, 0, lx.line);
     dispose lx;
+    self._stripAllow();   // #3403
+  }
+
+  // ------------------------------------------------------------------
+  // #3403: `@allow(W008, stil)` -- Unterdrueckung von Linterwarnungen an der
+  // Stelle. Das Attribut gilt fuer die NAECHSTE Deklaration oder Anweisung
+  // samt Rumpf (Funktion, Methode, if/while/for-Anweisung, Block, Variable).
+  // Es wird nach dem Lexen aus der Tokenfolge genommen und erreicht weder
+  // Baum noch .lyu: ein Erzeugnis mit und ohne @allow ist bitgleich.
+  // ------------------------------------------------------------------
+
+  // 1, wenn bei i `@ allow ( <Name>` steht und der Name wie ein Linter-Code
+  // (W + Ziffer) oder eine Gruppe aussieht. Alles andere bleibt unangetastet:
+  // `@allow(x)` kann ein Adressausdruck sein; erst wer "W..." schreibt, hat ein
+  // Attribut gemeint, und ein Tippfehler darin wird gemeldet.
+  fn _allowBeginntBei(i: int64): int64 {
+    if (self.TokKind(i) != TK_AT) { return 0; }
+    if (self.TokKind(i + 1) != TK_IDENT) { return 0; }
+    if (self._tokTextEq(i + 1, "allow"c) == 0) { return 0; }
+    if (self.TokKind(i + 2) != TK_LPAREN) { return 0; }
+    if (self.TokKind(i + 3) != TK_IDENT) { return 0; }
+    if (self._tokTextEq(i + 3, "defekt"c) != 0) { return 1; }
+    if (self._tokTextEq(i + 3, "stil"c) != 0) { return 1; }
+    var off: int64 := self._tokOff(i + 3);
+    if (self._tokLen(i + 3) >= 2 && peek8(self.src + off) == 87 &&
+        peek8(self.src + off + 1) >= 48 && peek8(self.src + off + 1) <= 57) { return 1; }
+    return 0;
+  }
+
+  // Wert des Namens bei i: 1..PARSER_LINT_CODE_MAX, 200/201 oder 0 (ungueltig).
+  fn _allowCode(i: int64): int64 {
+    if (self._tokTextEq(i, "defekt"c) != 0) { return ALLOW_GRUPPE_DEFEKT; }
+    if (self._tokTextEq(i, "stil"c) != 0) { return ALLOW_GRUPPE_STIL; }
+    var off: int64 := self._tokOff(i);
+    var len: int64 := self._tokLen(i);
+    if (len != 4 || peek8(self.src + off) != 87) { return 0; }
+    var v: int64 := 0;
+    var j: int64 := 1;
+    while (j < 4) {
+      var c: int64 := peek8(self.src + off + j);
+      if (c < 48 || c > 57) { return 0; }
+      v := v * 10 + (c - 48);
+      j := j + 1;
+    }
+    if (v < 1 || v > PARSER_LINT_CODE_MAX) { return 0; }
+    return v;
+  }
+
+  fn _allowPush(code: int64, tokStart: int64) {
+    if (self.allowCount >= self.allowCap) {
+      var nc: int64 := self.allowCap * 2;
+      if (nc < 8) { nc := 8; }
+      var nb: int64 := alloc(nc * 24);
+      if (self.allowCount > 0) { memcpy(nb, self.allowBuf, self.allowCount * 24); }
+      self.allowBuf := nb;
+      self.allowCap := nc;
+    }
+    var e: int64 := self.allowBuf + self.allowCount * 24;
+    poke64(e, code);
+    poke64(e + 8, tokStart);
+    poke64(e + 16, 0 - 1);
+    self.allowCount := self.allowCount + 1;
+  }
+
+  // Letztes Token der Stelle, die bei s beginnt: bis zum ersten `;` ausserhalb
+  // von Klammern, oder bis die erste `}` den Block schliesst -- folgt dann
+  // else/catch/finally/until, geht es weiter (if-else-Kette, try, repeat).
+  // Schliesst eine `}` den UMGEBENDEN Block, endet die Stelle davor.
+  fn _allowEnde(s: int64): int64 {
+    var j: int64 := s;
+    var klammer: int64 := 0;
+    var block: int64 := 0;
+    while (true) {
+      var k: int64 := self.TokKind(j);
+      if (k == TK_EOF) { return j - 1; }
+      if (k == TK_LPAREN || k == TK_LBRACK) { klammer := klammer + 1; }
+      if (k == TK_RPAREN || k == TK_RBRACK) { klammer := klammer - 1; }
+      if (k == TK_LBRACE) { block := block + 1; }
+      if (k == TK_RBRACE) {
+        block := block - 1;
+        if (block < 0) { return j - 1; }
+        if (block == 0 && klammer <= 0) {
+          var nk: int64 := self.TokKind(j + 1);
+          if (nk == TK_SEMI) { return j + 1; }
+          if (nk != TK_ELSE && nk != TK_CATCH && nk != TK_FINALLY && nk != TK_UNTIL) { return j; }
+        }
+      }
+      if (k == TK_SEMI && block == 0 && klammer <= 0) { return j; }
+      j := j + 1;
+    }
+  }
+
+  fn _stripAllow() {
+    var n: int64 := self.tokCount;
+    var rd: int64 := 0;
+    var wr: int64 := 0;
+    var gestrichen: int64 := 0;
+    while (rd < n) {
+      if (self.hadError == 0 && self._allowBeginntBei(rd) != 0) {
+        var j: int64 := rd + 3;
+        var ok: int64 := 1;
+        var first: int64 := self.allowCount;
+        while (ok != 0) {
+          var code: int64 := 0;
+          if (self.TokKind(j) == TK_IDENT) { code := self._allowCode(j); }
+          if (code == 0) {
+            self.cur := j;
+            self._err("@allow: Linter-Code Wnnn (W001..W040) oder defekt/stil erwartet"c);
+            ok := 0;
+          } else {
+            self._allowPush(code, wr);
+            j := j + 1;
+            if (self.TokKind(j) == TK_COMMA) { j := j + 1; }
+            else if (self.TokKind(j) == TK_RPAREN) { break; }
+            else {
+              self.cur := j;
+              self._err("@allow: ',' oder ')' erwartet"c);
+              ok := 0;
+            }
+          }
+        }
+        if (ok != 0) {
+          rd := j + 1;
+          gestrichen := 1;
+          continue;
+        }
+        self.allowCount := first;   // fehlerhaft: nichts davon zaehlt
+      }
+      if (wr != rd) { memcpy(self._toff(wr), self._toff(rd), PARSER_TOK_SIZE); }
+      wr := wr + 1;
+      rd := rd + 1;
+    }
+    if (gestrichen != 0) {
+      self.tokCount := wr;
+      var e: int64 := 0;
+      while (e < self.allowCount) {
+        var ent: int64 := self.allowBuf + e * 24;
+        poke64(ent + 16, self._allowEnde(peek64(ent + 8)));
+        e := e + 1;
+      }
+    }
   }
 
   // ------------------------------------------------------------------
@@ -1077,6 +1239,7 @@ pub type Parser = class {
       EPrintStrLn("    @description @author @copyright @version @operation"c);
       EPrintStrLn("    @formatstring (nur unmittelbar vor einem Parameter, #3311)"c);
       EPrintStrLn("    @io_check @overflow_check @bounds_check @debug_info @optimization_level"c);
+      EPrintStrLn("    @allow(Wnnn) (Linter, #3403; steht vor Deklaration oder Anweisung)"c);
       return;
     }
     var hasParen: int64 := 0;
@@ -1383,6 +1546,7 @@ pub type Parser = class {
     self.cur      := 0;
     self.hadError := 0;
     self.lyuDekl  := 0;   // #2014
+    self.allowBuf := 0; self.allowCount := 0; self.allowCap := 0;   // #3403
 
     // WP-AND-02 Phase B2: JNI side-table init (initially small).
     self.jniCap   := 16;
@@ -2938,6 +3102,7 @@ pub type Parser = class {
     if (k == TK_POOL) {
       self.Advance();
       var n: int64 := self._alloc(NK_POOL, ti);
+      pool_benutzt := 1;
       self._sc0(n, self.ParseBlock());
       return n;
     }

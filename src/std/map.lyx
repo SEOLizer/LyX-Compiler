@@ -48,7 +48,7 @@ pub fn HashInt64(key: int64): int64 {
 // ============================================================================
 
 // HashMap Entry: 24 bytes
-//   +0:  keyPtr (int64) - pointer to key (0 = empty)
+//   +0:  keyPtr (int64) - pointer to key (0 = empty, 1 = Grabstein #3422)
 //   +8:  keyLen (int64) - length of key string
 //   +16: val (int64) - stored val
 
@@ -64,6 +64,7 @@ pub type HashMap = class {
   data: int64;
   capacity: int64;
   length: int64;
+  tombs: int64;
   
   // Constructor
   pub fn Init(initialCap: int64): void {
@@ -80,6 +81,7 @@ pub type HashMap = class {
 
     self.capacity := cap;
     self.length := 0;
+    self.tombs := 0;
     self.data := mmap(0, cap * MAP_ENTRY_SIZE, 7, 34, -1, 0);
   }
   
@@ -116,6 +118,19 @@ pub type HashMap = class {
     poke64(entryOff + 16, val);
   }
   
+  // #3422: Ein Eintrag ist lebendig, wenn keyPtr weder 0 (leer) noch 1
+  // (Grabstein) ist. Der Grabstein haelt die Sondierkette zusammen: leeren
+  // wuerde sie abreissen und alle Folgeschluessel unauffindbar machen.
+  fn isLive(entryOff: int64): bool {
+    return peek64(entryOff) > 1;
+  }
+
+  fn tombEntry(entryOff: int64) {
+    poke64(entryOff, 1);
+    poke64(entryOff + 8, 0 - 1);
+    poke64(entryOff + 16, 0);
+  }
+
   fn clearEntry(entryOff: int64) {
     poke64(entryOff, 0);
     poke64(entryOff + 8, 0);
@@ -135,12 +150,20 @@ pub type HashMap = class {
     var index: int64 := hash & mask;
     
     var probe: int64 := 0;
+    var firstTomb: int64 := -1;
     while probe < self.capacity {
       var entryOff: int64 := self.getEntryOffset(index);
       
-      // Empty slot found
+      // Empty slot found: Schluessel fehlt; ersten Grabstein wiederverwenden
       if self.isEmpty(entryOff) {
+        if firstTomb >= 0 { return firstTomb; }
         return index;
+      }
+      if not self.isLive(entryOff) {
+        if firstTomb < 0 { firstTomb := index; }
+        index := (index + 1) & mask;
+        probe := probe + 1;
+        continue;
       }
       
       // Check if keys keysMatch
@@ -167,8 +190,8 @@ pub type HashMap = class {
       probe := probe + 1;
     }
     
-    // Table full
-    return -1;
+    // Table full (nur Grabsteine/Lebende): Grabstein nehmen, sonst voll
+    return firstTomb;
   }
   
   // ---------------------------------------------------------------------------
@@ -183,6 +206,8 @@ pub type HashMap = class {
     var oldData: int64 := self.data;
     var oldCap: int64 := self.capacity;
     var newCap: int64 := oldCap * 2;
+    // Viele Grabsteine: gleiche Groesse reicht, das Neueinhaengen verwirft sie.
+    if oldCap > 0 and (self.length + 1) * 2 <= oldCap { newCap := oldCap; }
     if newCap == 0 { newCap := MAP_DEFAULT_CAPACITY; }
     var nd: int64 := mmap(0, newCap * MAP_ENTRY_SIZE, 7, 34, -1, 0);
     if nd <= 0 {
@@ -191,10 +216,11 @@ pub type HashMap = class {
     }
     self.data := nd;
     self.capacity := newCap;
+    self.tombs := 0;
     var i: int64 := 0;
     while i < oldCap {
       var eo: int64 := oldData + i * MAP_ENTRY_SIZE;
-      if peek64(eo) != 0 {
+      if peek64(eo) > 1 {
         var idx: int64 := self.findBucket(peek64(eo), peek64(eo + 8));
         var no: int64 := self.getEntryOffset(idx);
         self.writeKey(no, peek64(eo), peek64(eo + 8));
@@ -208,7 +234,7 @@ pub type HashMap = class {
   pub fn Put(keyPtr: int64, keyLen: int64, val: int64) {
     // Ab drei Vierteln Fuellung wachsen: eine volle Tabelle macht jede Suche
     // nach einem fehlenden Schluessel zur Vollabtastung.
-    if (self.length + 1) * 4 > self.capacity * 3 { self.grow(); }
+    if (self.length + self.tombs + 1) * 4 > self.capacity * 3 { self.grow(); }
     var index: int64 := self.findBucket(keyPtr, keyLen);
     
     if index < 0 {
@@ -219,7 +245,8 @@ pub type HashMap = class {
     var entryOff: int64 := self.getEntryOffset(index);
     
     // Check if this is a new key
-    if self.isEmpty(entryOff) {
+    if not self.isLive(entryOff) {
+      if peek64(entryOff) == 1 { self.tombs := self.tombs - 1; }
       self.length := self.length + 1;
     }
     
@@ -236,7 +263,7 @@ pub type HashMap = class {
     
     var entryOff: int64 := self.getEntryOffset(index);
     
-    if self.isEmpty(entryOff) {
+    if not self.isLive(entryOff) {
       return 0;
     }
     
@@ -252,7 +279,7 @@ pub type HashMap = class {
     
     var entryOff: int64 := self.getEntryOffset(index);
     
-    return not self.isEmpty(entryOff);
+    return self.isLive(entryOff);
   }
   
   pub fn Remove(keyPtr: int64, keyLen: int64): bool {
@@ -264,12 +291,13 @@ pub type HashMap = class {
     
     var entryOff: int64 := self.getEntryOffset(index);
     
-    if self.isEmpty(entryOff) {
+    if not self.isLive(entryOff) {
       return false;
     }
     
-    // Clear the entry
-    self.clearEntry(entryOff);
+    // #3422: Grabstein statt Leeren, sonst reisst die Sondierkette ab
+    self.tombEntry(entryOff);
+    self.tombs := self.tombs + 1;
     self.length := self.length - 1;
     
     return true;

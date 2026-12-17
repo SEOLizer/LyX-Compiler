@@ -1,6 +1,6 @@
-# Lyx 1.3.6A — Canonical EBNF Grammar
+# Lyx 1.3.6B — Canonical EBNF Grammar
 
-> Stand 2026-12-17, gegen lyxc 1.3.6A geprueft. Die Keyword-Liste in
+> Stand 2026-12-17, gegen lyxc 1.3.6B geprueft. Die Keyword-Liste in
 > Abschnitt 2.1 wurde Wort fuer Wort gegen den Compiler verifiziert; die
 > Typgrammatik in Abschnitt 7 ist um Funktions- und Methodenzeiger ergaenzt,
 > und die match-Produktion in Abschnitt 12 entspricht jetzt dem Parser.
@@ -370,7 +370,8 @@ FuncAttr            = EnergyAttr
                     | IntegrityAttr
                     | FlightCritAttr
                     | CapabilityAttr
-                    | UsesCallerCap ;
+                    | UsesCallerCap
+                    | AllowAttr ;
 
 EnergyAttr          = "@energy" "(" IntLiteral ")" ;
 
@@ -391,6 +392,16 @@ WcetAttr            = "@wcet" "(" IntLiteral ")" ;   (* Iterationen, 1..16777215
 StackLimitAttr      = "@stack_limit" "(" IntLiteral ")" ;   (* Bytes, 1..16777215 *)
 
 FlightCritAttr      = "@flight_crit" ;
+
+(* #3403: Linterwarnungen an der Stelle unterdruecken. Steht vor einer
+   Deklaration (Funktion, Methode, verschachtelte Funktion, Variable) ODER vor
+   einer Anweisung (if, while, for, Block, ...) und gilt fuer genau diese Stelle
+   samt Rumpf. Der Parser nimmt das Attribut nach dem Lexen aus der Tokenfolge:
+   es erreicht Baum und .lyu nicht, das Erzeugnis ist mit und ohne bitgleich.
+   Ein Name, der mit "W" und einer Ziffer beginnt, aber kein Code W001..W040 ist,
+   wird abgewiesen. *)
+AllowAttr           = "@allow" "(" LintName { "," LintName } ")" ;
+LintName            = "W001" | "W002" | ... | "W040" | "defekt" | "stil" ;
 
 IntegrityAttr       = "@integrity" "(" IntegrityParams ")" ;
 
@@ -1056,9 +1067,13 @@ Statement           = Block
    - Der Block darf nicht per return, throw, `?` oder break/continue aus einer
      Schleife AUSSERHALB des Blocks verlassen werden -- sema weist es ab, statt
      die Arena zu verlieren. break/continue in einer Schleife INNERHALB des
-     Blocks sind erlaubt. Eine Ausnahme, die ein gerufener Zwischenrahmen
-     hinausreicht, umgeht AllocPoolEnde; der naechste AllocPoolEnde eines
-     aeusseren Blocks raeumt die liegengebliebene Arena mit ab.
+     Blocks sind erlaubt. Ein throw im Block gilt nur dann als gefangen, wenn
+     ein try IM Block ihn faengt (catch ohne Typ, oder eine Klausel mit der
+     Typkennung des Wurfs, #3423); sonst weist sema ab. Eine Ausnahme, die ein
+     gerufener Zwischenrahmen hinausreicht, umgeht AllocPoolEnde; in einem
+     Programm mit `pool` merkt sich jedes try den Stand der Pool-Kette
+     (AllocPoolStand) und gibt am Landepunkt zurueck, was danach angelegt wurde
+     (AllocPoolZurueck, #3423; tests/pool_reste_3423_test.sh).
    - Prozessweit, nicht fuer Threads: AllocPoolBeginn bricht ab, wenn schon ein
      Thread gestartet wurde.
    - Ziele ohne Freigabe weisen den Block laut ab: wasm32 (Bump-Heap) und lyxos
@@ -2123,7 +2138,7 @@ Einzelbefunde sind dort verlinkt.
 | Array mit Struct-/Klassen-Elementtyp | 7 | `T[N]` haelt ZEIGER-Slots: `arr[i] := s` KOPIERT den Inhalt von `s` in das Objekt des Slots (x86 seit #1612, IR-Ziele seit #3272), und `arr[i].feld := x` wirkt danach nur auf das Element, nicht auf `s`. Die Slots werden bei der Deklaration mit frischen Objekten belegt — ein `arr[0].v := 42` braucht also kein vorheriges `new`, genau wie ein `var s: S;` seit WP-10d angelegt wird. Belegt werden `16 + N*8` Byte: die 16 sind der `{cap,len}`-Kopf, den der Indexzugriff ueberspringt. Bis 1.0.13C wurde der Elementtyp am Local nicht vermerkt, `arr[0].v` bekam Feldoffset -1 und lieferte still `0`; ausserdem wurden nur `N*8` Byte angefordert, die Zugriffe lagen also um einen Kopf verschoben dahinter (#1109). Das gilt fuer die FESTE Form `T[N]` auf allen Zielen (x86, arm64, riscv; auf den IR-Zielen seit #3272). Ein DYNAMISCHES `T[]`/`Array<T>` mit Struct-Elementen haelt die Elemente dagegen INLINE (Schrittweite = Structgroesse, mindestens 8 Byte; ein Struct bis 8 Byte belegt einen Slot): `new T[n]` belegt n*Schritt, `a[i] := s` und `a.push(s)` kopieren den Inhalt, `a[i]` ist die Elementadresse (#3272; `push` und Structs bis 8 Byte seit #3383; ein Struct-Element ueber 8 KiB ist fuer `push` auf ein leer angelegtes Array nicht vorgesehen). Ein mehrdimensionales `[N][M]T` kennt nur x86-64 (auch mit Struct-Elementen: N*M Objekte, `g[i][j] := s` kopiert); die IR-Ziele weisen es laut ab (#3383). Ein `array[T]`, `Array<T>` oder `T[]` OHNE Initialisierung wird seit 1.0.13H ebenfalls belegt: leer, mit `{cap,len}`-Kopf (`len` = 0). `len(a)` liefert damit 0 statt auf eine Null zu treffen, und ein Schreibzugriff kommt an; `push` findet den Zeiger gesetzt vor und legt nicht erneut an. Bis 1.0.13G war die Variable null, und nur `push` legte an — beim ERSTEN Aufruf (#1177). |
 | Aggregate auf Modulebene | 10 | Ein globales `[N]T` oder ein globales Struct passt nicht in den 8-Byte-Slot der Variablen. Es bekommt seit 1.0.16G einen eigenen Block im Datenbereich -- `{cap,len}`-Kopf plus `N*8` Byte beim Array, die Feldgroesse beim Struct --, der Slot traegt einen ZEIGER darauf; das ist dieselbe Form, die ein Local zur Laufzeit per mmap anlegt, nur schon zur Uebersetzungszeit. Damit wirken `q[0] := 3`, `s.x := 3`, `len(q)` und ein Array-Literal als Startwert auch auf Modulebene, und der Typ darf UNTER der Variablen deklariert stehen (das Layout wird vorgezogen). Bis 1.0.16G blieb der Slot 0: `q[0] := 3` schrieb nach Adresse 16 und stuerzte ab, `s.x := 3` verpuffte still, und ein Array-Literal als Startwert fiel ersatzlos weg -- der zugehoerige Test druckte 0/0/0 und galt trotzdem als gruen (#1256, #1299). Struct-Elemente in einem globalen `[N]S` gehen nach 1.3.5G (#3355): die N Objekte liegen zusammenhaengend im Datenbereich, jeder Slot zeigt auf eins (bis dahin gemeldet, #1256). Nicht umgesetzt und deshalb GEMELDET: `@redundant` auf einem Aggregat und eine Elementzahl, die keine Konstante zwischen 1 und 33554431 ist. |
 | Capability-Argumente, Wirkung | 22 | Der Capability-NAME wird geprueft, der ARGUMENTNAME seit 1.0.13C ebenfalls: ein unbekannter Schluessel (`fs.read(pfad: …)`) und ein Argument an einer Capability, die keine nimmt, werden abgewiesen. Gueltige Schluessel: `path` (fs.*, process.exec), `host`/`port` (network.*), `pin` (hardware.gpio), `bus` (i2c/spi), `cs` (spi), `vendor`/`product` (usb). Der WERT wird jedoch **nicht durchgesetzt** — die Sandbox wirkt als Ja/Nein (seccomp-Syscallfilter plus EINE Landlock-Regel fuer `/`), nicht als Beschraenkung auf den genannten Pfad, Rechner oder Port. Der Compiler meldet das an jedem Argument, statt eine Sicherheitszusage vorzutaeuschen, die es nicht gibt (#1108); die Durchsetzung ist als #1173 geführt. Die PortSpec-Bereichsform (`"host":8000-9000`) parst seit 1.0.13C und wird auf Start <= Ende geprueft. |
-| Schmale Ganzzahltypen, Breite | 7 | `intN`/`uintN` mit N < 64 belegen einen vollen 64-Bit-Slot; gekuerzt wird beim SPEICHERN, vorzeichenbehaftet bei `intN`, vorzeichenlos bei `uintN`. Erfasst sind Initialisierung, Zuweisung, Parameter, Rueckgabe, globale Variablen und der `as`-Cast; Strukturfelder liegen ohnehin in ihrer eigenen Breite. Bis 1.0.11D fand die Kuerzung an KEINER dieser Stellen statt (`var a: int8 := 130` ergab 130 statt -126), und `as int8`/`as int16` kuerzten nur in der kurzen Schreibweise (`as i8`) -- #1151. Ein konstanter Wert, der nicht in die Breite passt, wird gekuerzt und nicht gemeldet. Eine globale Variable mit BERECHNETER Initialisierung bleibt weiterhin still 0 (#1164). |
+| Schmale Ganzzahltypen, Breite | 7 | `intN`/`uintN` mit N < 64 belegen einen vollen 64-Bit-Slot; gekuerzt wird beim SPEICHERN, vorzeichenbehaftet bei `intN`, vorzeichenlos bei `uintN`. Erfasst sind Initialisierung, Zuweisung, Parameter, Rueckgabe, globale Variablen und der `as`-Cast; Strukturfelder liegen ohnehin in ihrer eigenen Breite. Bis 1.0.11D fand die Kuerzung an KEINER dieser Stellen statt (`var a: int8 := 130` ergab 130 statt -126), und `as int8`/`as int16` kuerzten nur in der kurzen Schreibweise (`as i8`) -- #1151. Ein konstanter Wert, der nicht in die Breite passt, wird gekuerzt und seit #3399 mit einer Warnung gemeldet (Bitmuster der Breite wie `int8 := 0xFF` und `uint32 := 0 - 1` bleiben still); nur Konstanten ueber `_constIntOf` (Literal, `con`, `+ - * <<`), nicht 64 Bit. Eine globale Variable mit BERECHNETER Initialisierung bleibt weiterhin still 0 (#1164). |
 | Indexzugriff, Bereichspruefung | 15 | Ein konstanter Index auf eine Variable mit fester Groesse (`int64[N]` oder ein Array-Literal als Initialisierung) wird zur UEBERSETZUNGSZEIT geprueft und ausserhalb der Grenzen abgewiesen -- ohne Schalter. Berechnete Indizes prueft der erzeugte Code nur unter `--runtime-checks`; dann bricht ein Zugriff ausserhalb mit `panic` ab ("index out of bounds"). Der Vergleich ist vorzeichenLOS, ein negativer Index faellt also in denselben Zweig. `@bounds_check(true)` fordert sie umgekehrt AN und wirkt damit auch OHNE `--runtime-checks`; `@bounds_check(false)` schaltet sie im Geltungsbereich ab, auch WENN die Option gesetzt ist -- die Direktive steht naeher am Code. Bis 1.0.13Q war die Direktive nur in der Richtung `false` wirksam: der Vorgabewert stand auf "an", "angefordert" und "nicht gesetzt" waren nicht zu unterscheiden, und `@bounds_check(true)` erzeugte dieselbe Binary wie gar keine Angabe (#1124). NICHT geprueft wird, wo es keine Laenge gibt: roher Zeiger, `pchar`, Array-Parameter und inline liegende Struct-Felder. Bis 1.0.11D emittierte `--runtime-checks` fuer Indizes gar nichts -- der Zugriff las still den Speicher dahinter (#1156). Nur das x86-64-Backend traegt diese Pruefung; die uebrigen Backends kennen `--runtime-checks` insgesamt nicht. |
 | Indexzugriff, Elementtyp | 15 | `s[i]` auf einem `pchar` liest bzw. schreibt das BYTE i (Schrittweite 1, Wert 0..255) -- auf allen Zielen und fuer jede Herkunft des pchar: Variable, Parameter, Modulvariable, Konstante, Feld, Literal, `x as pchar`, Aufruf mit pchar-Rueckgabe. Ein Index auf einen SKALAR (`int64`, `bool`, `char`, `f64` ...) hat keine Bedeutung und wird abgewiesen; ein Byte ist `peek8(p + i)` oder `(p as pchar)[i]`, ein Maschinenwort `peek64(p + i * 8)`. Bis 1.2.15A lief der IR-Weg (arm64, riscv, lyxos) fuer pchar mit 8-Byte-Schrittweite, x86 kannte pchar nur als Bezeichner, und `p[i]` mit `p: int64` lieferte auf x86 den Zeiger selbst, im IR-Weg 8 Byte ab p+8i (#2131). |
 | `--runtime-checks`, Reichweite | 4 | Der Schalter prueft die **Sprachkonstrukte**: die Feldgrenze beim berechneten Indexzugriff (Zeile oben), den Nullzeiger und die Division durch Null. Er prueft NICHT die Grenze eines **Rohzugriffs** ueber `peek8/16/32/64` bzw. `poke8/16/32/64`, und er kann es nicht: eine rohe Adresse traegt keine Grenze mit sich. Gemessen mit 1.2.62E und `--runtime-checks`: `feld[i]` mit `i = 9` auf `int64[4]` bricht mit "index out of bounds" ab (rc 1), `peek64(@feld + 9 * 8)` liefert einen Wert aus dem Speicher dahinter, `poke64(@feld + 9 * 8, 4711)` schreibt still daneben, und erst `peek64(0)` bricht ab ("null pointer") -- die NULLpruefung greift bei `peek` also, die BEREICHSpruefung gibt es dort nicht. Das ist fuer systemnahen Lyx die Regel und nicht die Ausnahme: im Compilerkern selbst stehen **10 795** solche Rohzugriffe (`find src -name '*.lyx'`, 146 Dateien, 152 936 Zeilen -- einer je 14 Zeilen), gegenueber 5 `asm`-Bloecken. Deshalb traegt die Selbstbau-Fixpunktpruefung (gen2 == gen3, `make singularity`) hier so viel Gewicht: sie ist das Mittel, das diese Zugriffsform ueberhaupt erfasst, und zwar vollstaendig und bytegenau. Eine pruefbare Form, die Basis und Laenge zusammen fuehrt, waere ein Sprachvorhaben und gibt es nicht (#2956). |

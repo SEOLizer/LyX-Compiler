@@ -18,6 +18,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+[ -n "${KEEPTMP:-}" ] && trap - EXIT
 PASS=0; FAIL=0
 ok() { echo "PASS $1"; PASS=$((PASS+1)); }
 no() { echo "FAIL $1: $2"; FAIL=$((FAIL+1)); }
@@ -138,6 +139,22 @@ done
 [ "$(od -An -tu2 -j18 -N2 "$TMP/out_elf.bin" | tr -d ' ')" = "62" ] && [ "$(head -c4 "$TMP/out_elf.bin" | od -An -tx1 | tr -d ' ')" = "7f454c46" ] \
   && ok "ELF-Writer: Magic und e_machine == 62" || no "ELF-Writer Erzeugnis" "Magic/e_machine falsch"
 [ "$(head -c2 "$TMP/out_pe.bin")" = "MZ" ] && ok "PE-Writer: MZ-Kopf" || no "PE-Writer Erzeugnis" "kein MZ"
+# #3422: nicht nur MZ -- die Struktur des PE-Kopfs, am Erzeugnis gelesen.
+pef="$TMP/out_pe.bin"
+u16() { od -An -tu2 -j"$2" -N2 "$1" | tr -d ' '; }
+u32() { od -An -tu4 -j"$2" -N4 "$1" | tr -d ' '; }
+lf=$(u32 "$pef" 60)
+[ "$(dd if="$pef" bs=1 skip="$lf" count=4 2>/dev/null | od -An -tx1 | tr -d ' ')" = "50450000" ] \
+  && ok "PE-Writer: PE-Signatur bei e_lfanew" || no "PE-Writer" "keine PE-Signatur bei e_lfanew=$lf"
+[ "$(u16 "$pef" $((lf+4)))" = "34404" ] && ok "PE-Writer: Machine == 0x8664" || no "PE-Writer Machine" "$(u16 "$pef" $((lf+4)))"
+nsec=$(u16 "$pef" $((lf+6))); sopt=$(u16 "$pef" $((lf+20)))
+[ "$nsec" -ge 1 ] && ok "PE-Writer: $nsec Abschnitt(e)" || no "PE-Writer Abschnitte" "$nsec"
+oh=$((lf+24))
+[ "$(u16 "$pef" $oh)" = "523" ] && ok "PE-Writer: Optional-Header-Magic PE32+ (0x20B)" || no "PE-Writer Magic" "$(u16 "$pef" $oh)"
+[ "$(u32 "$pef" $((oh+16)))" = "4096" ] && ok "PE-Writer: AddressOfEntryPoint == 0x1000" || no "PE-Writer Einstieg" "$(u32 "$pef" $((oh+16)))"
+[ $(( $(u32 "$pef" $((oh+56))) % 4096 )) = 0 ] && ok "PE-Writer: SizeOfImage durch SectionAlignment teilbar" || no "PE-Writer SizeOfImage" "$(u32 "$pef" $((oh+56)))"
+sh1=$((oh+sopt)); raw=$(u32 "$pef" $((sh1+20)))
+[ "$(od -An -tx1 -j"$raw" -N1 "$pef" | tr -d ' ')" = "c3" ] && ok "PE-Writer: Code liegt am PointerToRawData des ersten Abschnitts" || no "PE-Writer Code" "kein 0xC3 bei $raw"
 for n in elf pe; do
   lauf "wb_$n" 1 "$n-Writer: Oeffnungsfehler beendet mit rc 1 (#3354)"
   if grep -q "kann die Datei nicht oeffnen" "$TMP/wb_$n.err" && grep -q "nixda" "$TMP/wb_$n.err"; then ok "$n-Writer: Meldung nennt Grund und Pfad"; else no "$n-Writer Meldung" "$(cat "$TMP/wb_$n.err")"; fi
