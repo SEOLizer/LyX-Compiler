@@ -2128,15 +2128,16 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   // ------------------------------------------------------------------
 
   // Traegt ein exportiertes Symbol mit seinem Herkunftsmodul ein.
-  fn _recordExportedSym(name: pchar, nameLen: int64, modName: pchar, modLen: int64) {
+  fn _recordExportedSym(name: pchar, nameLen: int64, modName: pchar, modLen: int64, kind: int64) {
+    // #3390: 40 Byte je Eintrag, das fuenfte Wort ist die Symbolart (SYM_*).
     if (self.expSymCount >= self.expSymCap) {
       var nc: int64 := self.expSymCap * 2;
-      var nb: int64 := alloc(nc * 32);
-      memcpy(nb, self.expSyms, self.expSymCount * 32);
+      var nb: int64 := alloc(nc * 40);
+      memcpy(nb, self.expSyms, self.expSymCount * 40);
       self.expSyms   := nb;
       self.expSymCap := nc;
     }
-    var base: int64 := self.expSyms + self.expSymCount * 32;
+    var base: int64 := self.expSyms + self.expSymCount * 40;
     poke64(base,      name as int64);
     poke64(base + 8,  nameLen);
     poke64(base + 16, modName as int64);
@@ -2148,7 +2149,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   fn _findExportedSym(name: pchar, nameLen: int64): int64 {
     var i: int64 := 0;
     while (i < self.expSymCount) {
-      var base: int64 := self.expSyms + i * 32;
+      var base: int64 := self.expSyms + i * 40;
       if (self._strNEq(peek64(base) as pchar, peek64(base + 8), name, nameLen)) { return base; }
       i += 1;
     }
@@ -2170,6 +2171,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     // und zwei Units mit gleichnamiger Konstanten kollidierten unbemerkt —
     // dieselbe Luecke wie #1028, nur fuer diese eine Symbolart.
     if (k == SYM_CON)          { return 1; }
+    poke64(base + 32, kind);
     return 0;
   }
 
@@ -2227,7 +2229,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
             self._reportSymbolCollision(nm, nl, modName, modLen,
                                         peek64(hit + 16) as pchar, peek64(hit + 24));
           } else {
-            self._recordExportedSym(nm, nl, modName, modLen);
+            self._recordExportedSym(nm, nl, modName, modLen, self.SymKind(i));
           }
         }
       }
@@ -3426,6 +3428,9 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       // obwohl `cyan` ohne Praefix ging. Die Variantennamen werden vorher
       // abgeschrieben (wie die Felder eines Typs, _fldRecord), damit ein
       // Tippfehler weiterhin auffaellt.
+    // #3390: lokal gegen importiert auch in der importierten Unit (vor dem Eintragen
+    // ihrer eigenen Exporte, sonst traefe sie sich selbst).
+    self._checkLokalGegenImport(head, 1);
       if (self.SymKind(si) == SYM_ENUM) {
         var enImpNi: int64 := self.SymNodeIdx(si);
         if (enImpNi >= 0) {
@@ -11592,7 +11597,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
 
     // #1028: Register der exportierten Symbole
     self.expSymCap   := 256;
-    self.expSyms     := alloc(self.expSymCap * 32);
+    self.expSyms     := alloc(self.expSymCap * 40);
     self.expSymCount := 0;
     self.expScanned  := 0;
     self.privEnforce := 0;
@@ -11726,7 +11731,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self.Pass2(head);
     self.privEnforce := 0;
     self._checkDuplicateFuncs(head);         // #1135
-    self._checkLokalGegenImport(head);       // #3256
+    self._checkLokalGegenImport(head, 0);    // #3256
     self._checkDuplicateMembers(head);       // #1668
     self._checkCapabilityInheritance(head);  // WP-L3
     self._buildCapGraph(head, "<root>"c, 6); // WP-L4
@@ -11741,19 +11746,35 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   // Importe (_checkAndRecordExports): dieselbe Frage, nur dass hier eine Seite
   // das Wurzelmodul ist. Ein Import mit Alias (`import std.time as t`) steht
   // nicht in der Exporttabelle und kollidiert nicht -- das ist der Ausweg.
-  fn _checkLokalGegenImport(head: int64) {
+  //
+  // #3390: Die Pruefung gilt auch fuer IMPORTIERTE Units (nurDirekte = 1; bis
+  // 1.3.5H lief sie nur fuer die Wurzel -- `Wert` in einer Unit, die `eins`
+  // importiert, verdeckte dort still die importierte). Dort zaehlt nur ein
+  // Export einer Unit, die DIESE Unit selbst importiert: die flache
+  // Exporttabelle fuehrt alle Units des Laufs, und eine Unit darf einen Namen
+  // tragen, den eine fremde, ihr unbekannte Unit exportiert. Und sie gilt fuer
+  // `con`/`var`/`type`/`struct`/`enum` ebenso wie fuer `fn` (derselbe Fehler:
+  // `con MARKE` lokal gewann, `type MARKE` verlor still gegen die importierte
+  // `pub con`).
+  fn _checkLokalGegenImport(head: int64, nurDirekte: int64) {
     var a: int64 := head;
     while (a >= 0) {
       // `extern fn` hat keinen Rumpf und keine eigene Marke (die Bindung geht ueber
       // den Symbolnamen der Bibliothek): zwei gleiche Deklarationen sind harmlos.
-      if (self.sn_kind(a) == SNK_FUNC_DECL && (self.sn_iVal(a) & 1) == 0) {
+      if (k == SNK_FUNC_DECL && (self.sn_iVal(a) & 1) == 0) { pruefe := 1; }
+      if (k == SNK_VAR_DECL || k == SNK_CON_DECL || k == SNK_STRUCT_DECL || k == SNK_ENUM_DECL || k == SNK_TYPE_DECL) { pruefe := 1; }
+      if (pruefe != 0) {
         var hit: int64 := self._findExportedSym(self.sn_sVal(a), self.sn_sLen(a));
         if (hit != 0) {
-          self._errorNodeName("lokale Funktion traegt den Namen einer importierten pub-Funktion"c, a, self.sn_sVal(a), self.sn_sLen(a));
+          if (k == SNK_FUNC_DECL) {
+            self._errorNodeName("lokale Funktion traegt den Namen einer importierten pub-Funktion"c, a, self.sn_sVal(a), self.sn_sLen(a));
+          } else {
+            self._errorNodeName("lokale Deklaration traegt den Namen eines importierten pub-Symbols (Konstante, Variable oder Typ)"c, a, self.sn_sVal(a), self.sn_sLen(a));
+          }
           EPrintStr("  Importiert von '"c);
           sys_write(2, peek64(hit + 16), peek64(hit + 24));
-          EPrintStrLn("'. Welche Funktion der Aufruf bindet, haengt sonst vom Rumpf ab."c);
-          EPrintStrLn("  Abhilfe: die lokale Funktion umbenennen oder die Unit mit Alias importieren (import ... as name)."c);
+          EPrintStrLn("'. Welche Deklaration der Name bindet, haengt sonst vom Rumpf bzw. der Art ab."c);
+          EPrintStrLn("  Abhilfe: die lokale Deklaration umbenennen oder die Unit mit Alias importieren (import ... as name)."c);
         }
       }
       a := self.sn_next(a);
@@ -11822,10 +11843,23 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       var passt: int64 := 1;
       if (nurFelder != 0 && self.sn_kind(c) != 7) { passt := 0; }
       if (passt != 0) {
+      var k: int64 := self.sn_kind(a);
+      var pruefe: int64 := 0;
         if (self._strNEq(nm, nl, self.sn_sVal(c), self.sn_sLen(c)) != 0) { return c; }
       }
       c := self.sn_next(c);
     }
+        // Eine pub-Deklaration in einer Unit meldet schon #1028 (_checkAndRecordExports).
+        if (hit != 0 && nurDirekte != 0 && peek64(self.sn_off(a) + NODE_OFF_ISPUB) != 0) { hit := 0; }
+        if (hit != 0 && nurDirekte != 0) {
+          if (self._importiertDirekt(head, peek64(hit + 16) as pchar, peek64(hit + 24)) == 0) { hit := 0; }
+        }
+        // Eine lokale `con` neben einer importierten `con` desselben Namens bleibt
+        // zugelassen: der Compiler spiegelt so absichtlich Konstanten seiner
+        // Importe (NODE_OFF_*, ANNO_*, siehe Kopf von sema.lyx: importierte
+        // Konstanten loesen in Klassenrumpfen nicht richtig auf). Die lokale
+        // gewinnt dort vorhersagbar. Offen: ungleiche WERTE der beiden melden.
+        if (hit != 0 && k == SNK_CON_DECL && peek64(hit + 32) == SYM_CON) { hit := 0; }
     return 0 - 1;
   }
 
@@ -11838,6 +11872,18 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
 
         // Felder gegen Felder
         var f: int64 := felder;
+  // #3390: Steht unter den Importen der Unit `head` ein Modul dieses Namens?
+  fn _importiertDirekt(head: int64, mod: pchar, modLen: int64): int64 {
+    var a: int64 := head;
+    while (a >= 0) {
+      if (self.sn_kind(a) == SNK_IMPORT) {
+        if (self._strNEq(self.sn_sVal(a), self.sn_sLen(a), mod, modLen) != 0) { return 1; }
+      }
+      a := self.sn_next(a);
+    }
+    return 0;
+  }
+
         while (f >= 0) {
           if (self.sn_kind(f) == 7) {
             var fn0: pchar := self.sn_sVal(f);
