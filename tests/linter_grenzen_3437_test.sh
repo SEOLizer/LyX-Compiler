@@ -100,5 +100,91 @@ lint abs.lyx W030
 # Zeile 5: else-Zweig mit anderem Namen (y) schweigt. Zeile 6: then-Zweig von `x < 0` meldet.
 check w030_else_und_then "4:W030 6:W030 "
 
+# ---- Punkt 1: W002 bei Lesezugriff im match-Scrutinee und im try-Rumpf ----------
+# Gemessen: kein Fehlalarm. Positiv: ungelesener Parameter. Negativ: beide Lesestellen.
+cat > w002.lyx <<'EOF'
+fn m(p: int64, u: int64): int64 {
+  match p {
+    case 1 => { return 10; }
+    case _ => { return 20; }
+  }
+}
+fn t(q: int64): int64 {
+  try { throw q; } catch (e: int64) { return 0; }
+  return 1;
+}
+fn main(): int64 { return m(1, 2) + t(3); }
+EOF
+lint w002.lyx W002
+check w002_match_try_lesen "1:W002 "
+
+# ---- Punkt 2: W009 bei Feld-, Element- und Schleifenschreiben -----------------
+cat > w009.lyx <<'EOF'
+type K = struct { f: int64; }
+fn main(): int64 {
+  var k: K;
+  var arr: int64[2];
+  var nie: int64 := 3;
+  k.f := 5;
+  arr[0] := 1;
+  for i in range(0, 2) { PrintLn("x"); }
+  return k.f + arr[0] + nie;
+}
+EOF
+lint w009.lyx W009
+check w009_feld_element_schleife "5:W009 "
+
+# ---- Punkt 4 (Rest): @if-Zweig wird nicht gelintet; hier nur der Gegenfall --
+# Ein Zeilenvermerk-freier Block mit Kommentar schweigt (Punkt 5).
+cat > w007.lyx <<'EOF'
+fn g(x: int64): int64 {
+  if (x > 0) { // x
+  }
+  if (x > 1) { }
+  return x;
+}
+fn main(): int64 { return g(1); }
+EOF
+lint w007.lyx W007
+check w007_kommentar_schweigt_leer_meldet "4:W007 "
+
+# ---- Punkt 8: asm-out-Operand schreibt; in-Operand liest -------------------
+cat > asm.lyx <<'EOF'
+fn a1(): int64 {
+  var a: int64 := 1;
+  var b: int64 := 0;
+  asm { "nop" : out("rbx", b) : in("rbx", a) }
+  return b;
+}
+fn main(): int64 { return a1(); }
+EOF
+lint asm.lyx W009
+check asm_out_schreibt_nicht_W009 "2:W009 "
+
+# ---- Punkt 3: genau eine sema-Meldung je Methode ohne return --------------------
+cat > mth.lyx <<'EOF'
+type S = class {
+  x: int64;
+  fn Nicht(a: int64): int64 {
+    var y: int64 := a;
+  }
+}
+fn main(): int64 { return 0; }
+EOF
+n="$("$LYXC" mth.lyx --lint-only --std-path="$ROOT" 2>&1 >/dev/null | grep -c 'ohne return')"
+if [ "$n" = "1" ]; then ok "methode_ohne_return_genau_eine_meldung"; else no "methode_ohne_return_genau_eine_meldung" "$n Meldungen"; fi
+
+# ---- Punkt 3 (Gegenfall): `discard` schweigt in W033 -----------------------------
+cat > dis.lyx <<'EOF'
+import src.std.alloc;
+fn main(): int64 {
+  alloc(8);
+  discard alloc(8);
+  return 0;
+}
+EOF
+lint dis.lyx W033
+check w033_discard_schweigt "3:W033 "
+
 echo "linter_grenzen_3437: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
