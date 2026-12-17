@@ -17081,13 +17081,30 @@ pub type Codegen = class {
   fn cg_dynElemBytesOfIdent(objNode: int64): int64 {
     if (self.cg_nkind(objNode) != CGN_IDENT) { return 0; }
     var lidx: int64 := self.cg_findLocalIdx(self.cg_nsval(objNode), self.cg_nslen(objNode));
-    if (lidx < 0 || peek8(self.localIsArray + lidx) != 1) { return 0; }
+    // #3433: globales dynamisches Array -- Elementtyp aus globalElemType (gesetzt
+    // in der Deklaration), dieselbe Schrittweite wie beim Local.
+    if (lidx < 0) {
+      var gdI: int64 := self.cg_findGlobalIdx(self.cg_nsval(objNode), self.cg_nslen(objNode));
+      if (gdI < 0 || peek8(self.globalIsArray + gdI) != 1) { return 0; }
+      return self.cg_globalElemInlineBytes(gdI);
+    }
+    if (peek8(self.localIsArray + lidx) != 1) { return 0; }
     var tb: int64 := self.localTypes + lidx * CG_LOCTYPE_SZ;
     var tp: pchar := peek64(tb) as pchar;
     var tn: int64 := peek64(tb + CG_LOCTYPE_OFF_LEN);
     if (tp == 0 as pchar || tn <= 0) { return 0; }
     var ci: int64 := self.cg_findClass(tp, tn);
     return self.cg_elemInlineStruct(ci);
+  }
+
+  // #3433: Inline-Groesse des Struct-Elements eines globalen Arrays gi (Elementtyp
+  // in globalElemType, siehe Deklaration), sonst 0. Dieselbe Rechnung wie
+  // cg_elemInlineStruct fuer Locals -- beide Stellen muessen uebereinstimmen.
+  fn cg_globalElemInlineBytes(gi: int64): int64 {
+    var gtp: pchar := peek64(self.globalElemType + gi * 16) as pchar;
+    var gtl: int64 := peek64(self.globalElemType + gi * 16 + 8);
+    if (gtp == 0 as pchar || gtl <= 0) { return 0; }
+    return self.cg_elemInlineStruct(self.cg_findClass(gtp, gtl));
   }
 
   // #3383: Groesse eines Struct-ELEMENTS, das nach Wert behandelt wird (Kopie,
@@ -19166,7 +19183,20 @@ pub type Codegen = class {
           }
           // #2078: dynamisches globales Array — Kopf ueberspringen, Groesse
           // zur Laufzeit, wie beim Local.
-          if (gidx >= 0 && peek8(self.globalIsArray + gidx) == 1) { isArray := 1; }
+          if (gidx >= 0 && peek8(self.globalIsArray + gidx) == 1) {
+            isArray := 1;
+            // #3433: Struct-Element INLINE -- Elementadresse statt Zeiger-Slot, wie
+            // beim Local (cg_elemInlineStruct entscheidet; Klassen bleiben Referenzen).
+            var gXtp: pchar := peek64(self.globalElemType + gidx * 16) as pchar;
+            var gXtl: int64 := peek64(self.globalElemType + gidx * 16 + 8);
+            if (gXtp != 0 as pchar && gXtl > 0) {
+              var gXci: int64 := self.cg_findClass(gXtp, gXtl);
+              if (self.cg_elemInlineStruct(gXci) > 0) {
+                arrElemClassIdx := gXci;
+                arrElemSize := self.cg_classStructSize(gXci);
+              }
+            }
+          }
         }
       } else if (self.cg_nkind(baseNode) == CGN_FIELD) {
         // Class field: check if it's Array<StructType>
@@ -28293,7 +28323,10 @@ pub type Codegen = class {
                 if (wgEC >= 0 && self.cg_istStructTyp(wgEC) != 0) { lhsElemBytes := self.cg_elemInlineStruct(wgEC); }
               }
             }
-            if (wgidx >= 0 && peek8(self.globalIsArray + wgidx) == 1) { lhsIsArray := 1; }   // #2078
+            if (wgidx >= 0 && peek8(self.globalIsArray + wgidx) == 1) {   // #2078
+              lhsIsArray := 1;
+              lhsElemBytes := self.cg_globalElemInlineBytes(wgidx);   // #3433: Struct-Element wie beim Local
+            }
           }
         } else if (self.cg_nkind(lhsBase) == CGN_FIELD) {
           var lhsInner: int64 := self.cg_nc0(lhsBase);
@@ -39057,8 +39090,20 @@ pub type Codegen = class {
         // Merkung: `len(g)` lieferte still 0, `g[0]` las den Slot selbst — also
         // den Zeiger — als Element. Mit Merkung 1 laufen Laenge und Index wie
         // beim lokalen dynamischen Array.
-        if (aggKind == 0 && self.cg_nc1(cur) < 0 && self.cg_typIstDynArray(gtNode) != 0) {
+        // #3433: `:= []` ist derselbe leere Startwert -- ohne die Merkung wusste
+        // push/len/cap nichts vom Array, push schrieb ins Leere (len 0 still).
+        var dynLeer: int64 := self.cg_nc1(cur);
+        if (dynLeer >= 0 && self.cg_nkind(dynLeer) == 100 && self.cg_nc0(dynLeer) < 0) { dynLeer := -1; }
+        if (aggKind == 0 && dynLeer < 0 && self.cg_typIstDynArray(gtNode) != 0) {
           poke8(self.globalIsArray + gIdx, 1);
+          // #3433: Struct-Elementtyp eines `S[]` merken (Schrittweite fuer push/pop/Zuweisung).
+          var dynEl: int64 := self.cg_nc0(gtNode);
+          if (self.cg_nkind(gtNode) == 61 && dynEl >= 0 && self.cg_nkind(dynEl) == 60) {
+            if (self.cg_ensureStructLayout(self.cg_nsval(dynEl), self.cg_nslen(dynEl)) >= 0) {
+              poke64(self.globalElemType + gIdx * 16,     self.cg_nsval(dynEl) as int64);
+              poke64(self.globalElemType + gIdx * 16 + 8, self.cg_nslen(dynEl));
+            }
+          }
         }
 
         // #2150: eine MAP ohne Startwert bekommt ihre leere Map zur Laufzeit,
