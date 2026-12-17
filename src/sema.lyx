@@ -291,11 +291,6 @@ con GENINST_OFF_SYMIDX:   int64 := 40;
 con GENINST_OFF_NODEIDX:  int64 := 48;
 con GENINST_OFF_TYPEARGS: int64 := 56;
 
-// Captured-var table entry (32 bytes)
-con CAPTVAR_SIZE:       int64 := 32;
-con CAPTVAR_OFF_FUNCLEN: int64 := 8;
-con CAPTVAR_OFF_VARPTR:  int64 := 16;
-con CAPTVAR_OFF_VARLEN:  int64 := 24;
 
 // DAA (Definite Assignment Analysis) entry (16 bytes)
 con DAA_SIZE:        int64 := 16;
@@ -588,11 +583,6 @@ pub type Sema = class {
   instCap:   int64;
   instDepth: int64;  // WP-2.1: recursion depth guard
 
-  // WP-13: Capture analysis for closures
-  // Track which outer-scope variables are captured by nested functions
-  capturedVars: int64;   // buffer: {funcNamePtr:8, funcNameLen:8, varNamePtr:8, varNameLen:8}
-  capturedCount: int64;
-  capturedCap:   int64;
 
   // WP-BC-42: search paths for import resolution (-I / --std-path)
   includePath: int64;   // extra include dirs (pchar, ':'-getrennt), 0 = nicht gesetzt
@@ -9120,8 +9110,9 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     // Check body (c2)
     var body: int64 := self.sn_c2(ni);
     if (body >= 0) {
-      // WP-13: Analyze body for nested function captures
-      self._analyzeCaptures(body, funcName, funcNameLen);
+      // #3353: Hier lief eine Capture-Analyse (WP-13), die jeden unbekannten
+      // Bezeichner als "captured" in eine Tabelle schrieb, die niemand las.
+      // Entfernt; Closures loest der Codegen mit eigener Tabelle (cg_addCapturedVar).
       // #1529: Heap-Verbot durchsetzen, bevor der Rumpf geprueft wird.
       if ((self.sn_iVal(ni) & 2048) != 0) {
         // #1701: Zustand je gepruefter Funktion zuruecksetzen — sonst wuerde
@@ -9275,103 +9266,6 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       self._daaCheckExpr(ni, uninitCount);
     }
     return uninitCount;
-  }
-
-  // WP-13: Analyze nested function bodies for captured variables
-  fn _analyzeCaptures(blockNi: int64, outerName: pchar, outerNameLen: int64) {
-    if (blockNi < 0) { return; }
-    var k: int64 := self.sn_kind(blockNi);
-    if (k == SNK_BLOCK) {
-      var stmt: int64 := self.sn_c0(blockNi);
-      while (stmt >= 0) {
-        // Recursively analyze nested function declarations
-        if (self.sn_kind(stmt) == SNK_FUNC_DECL) {
-          // Found nested function - analyze what outer variables it uses
-          var body: int64 := self.sn_c2(stmt);
-          if (body >= 0) { self._collectCaptures(body, outerName, outerNameLen); }
-        } else {
-          // Continue searching in other statements
-          self._analyzeCaptures(stmt, outerName, outerNameLen);
-        }
-        stmt := self.sn_next(stmt);
-      }
-    }
-  }
-  
-  // WP-13: Collect captured variable references from nested function body
-  fn _collectCaptures(exprNi: int64, outerName: pchar, outerNameLen: int64) {
-    if (exprNi < 0) { return; }
-    var k: int64 := self.sn_kind(exprNi);
-    
-    // Check identifiers - if not found in current or nested scopes, check outer scope
-    if (k == SNK_IDENT) {
-      var nm: pchar := self.sn_sVal(exprNi);
-      var nl: int64 := self.sn_sLen(exprNi);
-      // Check if identifier exists in current scope
-      var si: int64 := self.Lookup(nm, nl);
-      // If not found in current scope, check if it exists in outer scope
-      // (This is a simplified check - full implementation would need scope depth analysis)
-      if (si < 0) {
-        // Check if it's a function parameter (which would be in the outer function's scope)
-        // For now, treat any unknown identifier as potentially captured from outer scope
-        self._addCapturedVar(outerName, outerNameLen, nm, nl);
-      }
-    }
-    
-    // Skip nested function declarations (they have their own scope)
-    if (k == SNK_FUNC_DECL || k == SNK_CLOSURE) {
-      return;
-    }
-    
-    // Recurse into child nodes
-    var c0: int64 := self.sn_c0(exprNi);
-    var c1: int64 := self.sn_c1(exprNi);
-    var c2: int64 := self.sn_c2(exprNi);
-    if (c0 >= 0) { self._collectCaptures(c0, outerName, outerNameLen); }
-    if (c1 >= 0) { self._collectCaptures(c1, outerName, outerNameLen); }
-    if (c2 >= 0) { self._collectCaptures(c2, outerName, outerNameLen); }
-  }
-  
-  // WP-13: Add a captured variable entry
-  fn _addCapturedVar(funcName: pchar, funcLen: int64, varName: pchar, varLen: int64) {
-    // Implement capture tracking with buffer management
-    // Buffer format: {funcNamePtr:8, funcNameLen:8, varNamePtr:8, varNameLen:8} = 32 bytes per entry
-    
-    // Check if this capture already exists (avoid duplicates)
-    var i: int64 := 0;
-    while (i < self.capturedCount) {
-      var base: int64 := self.capturedVars + i * 32;
-      var funcN: pchar := peek64(base) as pchar;
-      var fnlen: int64 := peek64(base + CAPTVAR_OFF_FUNCLEN);
-      var varn: pchar := peek64(base + CAPTVAR_OFF_VARPTR) as pchar;
-      var varlen: int64 := peek64(base + CAPTVAR_OFF_VARLEN);
-      // Compare: must match function name AND variable name
-      if (fnlen == funcLen && varlen == varLen) {
-        if (self._strNEq(funcN, fnlen, funcName, funcLen) && self._strNEq(varn, varlen, varName, varLen)) {
-          return;  // Already captured
-        }
-      }
-      i += 1;
-    }
-    
-    // Grow buffer if needed
-    if (self.capturedCount >= self.capturedCap) {
-      var newCap: int64 := self.capturedCap * 2;
-      if (newCap == 0) { newCap := 8; }
-      var nb: int64 := alloc(newCap * 32);
-      var j: int64 := 0;
-      memcpy(nb, self.capturedVars, self.capturedCount * 32);
-      self.capturedVars := nb;
-      self.capturedCap := newCap;
-    }
-    
-    // Add new captured variable
-    var entry: int64 := self.capturedVars + self.capturedCount * 32;
-    poke64(entry,                     funcName as int64);
-    poke64(entry + CAPTVAR_OFF_FUNCLEN, funcLen);
-    poke64(entry + CAPTVAR_OFF_VARPTR,  varName as int64);
-    poke64(entry + CAPTVAR_OFF_VARLEN,  varLen);
-    self.capturedCount += 1;
   }
 
   // #3168: `data[2..8]` ist kein Teilbereich. Die Grammatik kennt in der
@@ -11682,11 +11576,6 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self.instCap   := 64;
     self.instCache := alloc(self.instCap * 32);
     self.instCount := 0;
-
-    // WP-13: captured vars table
-    self.capturedCap   := 64;
-    self.capturedVars := alloc(self.capturedCap * 32);
-    self.capturedCount := 0;
 
     // WP-BC-42: search paths (set by caller after Init)
     self.includePath := 0;
