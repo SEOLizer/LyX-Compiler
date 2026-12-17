@@ -20,7 +20,7 @@ Transformationen, die den Regelbefund erhalten: Bezeichner umbenennen (Stilregel
 `git worktree add <scratchpad>/mut HEAD` oder `cp -r` der nötigen Quellen; eigenen Compiler bauen (`make bootstrap` im Worktree; Selbstbau ist ASLR-flaky → mehrere Anläufe, vorher Flakiness von Regress trennen, `singularity` macht fünf). Mutanten: Regel deaktivieren, `<`↔`<=`, `lnt_next` überspringen, falscher Code in `lnt_warn(`, `lineOf(ni)`→`lineOf(c0)`. Je Mutant: Sondensuite fahren → erkannt / überlebt / nicht baubar / Timeout. Überlebt: lesen — äquivalent (Verhalten gleich) oder echte Lücke? Nur Letzteres ist Befund. Nie im Arbeitsbaum des Nutzers, nie ungesicherte Änderungen überschreiben; `make clean` verboten.
 
 ## Programm-Mutation
-Aus einer sauberen Sonde gezielt Fehler erzeugen (Rückgabe löschen → W010; Variable nicht lesen → W001; zweites `return` → W006). Erwartung ist die Mutation selbst, daher echtes Orakel.
+Aus einer sauberen Sonde gezielt Fehler erzeugen (Rückgabe löschen → sema-Fehler „Funktion ohne return“, seit #3415 kein W010 mehr, gemessen 2026-12-17; Variable nicht lesen → W001; zweites `return` → W006). Erwartung ist die Mutation selbst, daher echtes Orakel.
 
 ## Fuzzing (nur nach Bedarf)
 Strukturorientiert, grammatikgesteuert aus `ebnf.md`; Seed und Parameter im Dateinamen/Kopf speichern. Orakel nur über Metamorphik, Programm-Mutation oder „kein Absturz/Timeout". Immer `ulimit -v` + `timeout` (Disassembler-Absturz #1370 riss eine fremde Konsole mit). Minimieren per Halbieren (Zeilen/Blöcke). Unterscheide: Compilerabsturz, Linterabsturz (rc ≥ 128), falsche, fehlende Diagnose. Zufallsprogramm ohne Orakel ist kein Test.
