@@ -1566,3 +1566,31 @@ gelesen wird sie über `/proc/self/exe`, nicht über eine Adresse.
 **Nur x86-64.** Die IR-Backends (lyxos, arm64, riscv, arm-cm4, xtensa) tragen weder
 Lockstep noch Sweep; dort ist `@integrity` weiterhin wirkungslos — und das ist die
 nächste Lücke derselben Art.
+
+## Entscheidungen zu #3431 und #3432 (Stand 1.3.6B)
+
+- **pool { } und Austrittswege (#3432, Punkt 3).** `return`, `throw`, `break`,
+  `continue` und `?` verlassen den Block nicht; sema weist sie ab (`src/sema.lyx`,
+  #3342). Grund: der Block gibt seine Arena beim Ende frei, ein zurückgegebener
+  Arena-Zeiger würde hängen. Diese Abweisung bleibt bestehen.
+- **Pool und Threads (#3432, Punkt 2).** Der Pool-Stand ist prozessweit
+  (`_poolCur` in `std/alloc.lyx`). `AllocPoolBeginn` bricht mit panic ab, sobald
+  ein Thread gestartet wurde (gemessen: `pool { }` nach `ThreadCreate`/`ThreadJoin`
+  endet mit rc=1 und der Meldung "nicht mit Threads benutzbar"). Ein threadlokaler
+  Stand ist offen: `std.thread` importiert `std.alloc`, ein Rückimport
+  erzeugt einen Zyklus, und `alloc()` müsste den Stand bei jedem Aufruf über die
+  TLS-Tabelle (ein `gettid` je Aufruf) lesen. Das ist ein eigener Entwurf.
+- **Pool erfasst `new`, StrNew und das leere Array (#3432, Punkt 1).** Im Block
+  holen sie den Speicher über `alloc()` (x86 und IR-Weg, `poolDepth`). Nicht
+  umgelenkt: das `mmap`-Builtin mit seinen sechs Argumenten (Dateiabbildungen,
+  feste Adressen würden sonst verfälscht) und `new` für Klassen mit Konstruktor.
+- **Private Typen in Vorlagen (#3431, Punkt 3).** Ein privater Typ, den eine
+  Typvorlage beim Namen nennt, geht in die `.lyu` (`src/lyu_writer.lyx`). Ein Name,
+  den keine Vorlage nennt, bleibt unsichtbar. Offen: ein gleichnamiger eigener Typ
+  des Verbrauchers scheitert bei abweichenden Feldern laut (sema), eine
+  Umbenennung privater Typen beim Export ist ein eigenes Issue.
+- **Lokale `con` neben importierter `con` mit ungleichem Wert (#3431, Punkt 5).**
+  Bewusst erlaubt: die lokale Konstante verdeckt die importierte.
+- **`Set<T>` (#3431, Punkt 5).** Kein Defekt, sondern eine Erweiterung: die Sprache
+  kennt `Set<T>` nicht, #2825 ("Echte Set<T>-Unterstützung") ist offen. Bis dahin
+  bleibt es eine Ablehnung.
