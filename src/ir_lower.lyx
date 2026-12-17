@@ -3288,7 +3288,17 @@ pub type IRLower = class {
     // gelesen etwa 1e-322 ist. Gemessen auf arm64; der x86-Schnellweg geht
     // nicht ueber diese Stelle und war deshalb schon richtig.
     if k == NK_INDEX {
-      if self._isSimdExpr(self.nodeC0(expr)) == 0 { return 0; }
+      if self._isSimdExpr(self.nodeC0(expr)) == 0 {
+        // #3383: Element eines `[N]f32`/`[N]f64` (Local oder Strukturfeld):
+        // der Elementtyp entscheidet. Bis hierher galt es als Ganzzahl, und
+        // `v.f[1] as f64` wandelte das Bitmuster (rohe f64-Bits statt 2.5);
+        // x86 (cg_isF64Expr) kennt die Herkunft.
+        var ixTn2: int64 := self._exprTypeNode(expr);
+        if ixTn2 >= 0 && self.nodeKind(ixTn2) == NK_TYPE_NAME {
+          return self._istGleitTypName(self.nodeSVal(ixTn2), self.nodeSLen(ixTn2));
+        }
+        return 0;
+      }
       if (self._simdBytesExpr(self.nodeC0(expr)) & IR_SIMD_GANZ) != 0 { return 0; }
       return 1;
     }
@@ -11268,11 +11278,28 @@ pub type IRLower = class {
   // #2147: `bytes` Byte ab src wortweise nach dst kopieren (dst existiert).
   fn _structKopieNach(dst: int64, src: int64, bytes: int64) {
     var w: int64 := 0;
-    while w * 8 < bytes {
+    while w * 8 + 8 <= bytes {
       var t: int64 := self.allocTemp();
       self.irAddInstrDirect(IRO_LOAD_FIELD, t, src, w * 8, 0);
       self.irAddInstrDirect(IRO_STORE_FIELD, w * 8, t, dst, 0);
       w := w + 1;
+    }
+    // #3383: Rest unter acht Byte GENAU kopieren (4/2/1). Ein Struct von 12
+    // Byte als Element eines Arrays lag mit Schrittweite 12; die gerundete
+    // Kopie ueberschrieb die ersten vier Byte des Nachbarn bzw. schrieb am
+    // Blockende hinter die Belegung. x86 kopiert mit rep movsb genau.
+    var o: int64 := w * 8;
+    var rest: int64 := bytes - o;
+    var br: int64 := 4;
+    while br >= 1 {
+      if rest >= br {
+        var t2: int64 := self.allocTemp();
+        self.irAddInstrDirect(IRO_LOAD_FIELD, t2, src, o, br);
+        self.irAddInstrDirect(IRO_STORE_FIELD, o, t2, dst, br);
+        o := o + br;
+        rest := rest - br;
+      }
+      br := br / 2;
     }
   }
 
@@ -13090,6 +13117,7 @@ pub type IRLower = class {
         // (wie x86 codegen). 8 Byte/Element (emitLoadIdx/StoreIdx nutzen LSL#3).
         var vdType: int64 := self.nodeC0(stmt);
         if vdType >= 0 && self.nodeKind(vdType) == NK_TYPE_ARRAY_FIXED {
+          self._mehrdimAbweisen(vdType, self.nodeSVal(stmt), self.nodeSLen(stmt));   // #3383
           var vdSzNode: int64 := self.nodeC1(vdType);
           var vdN: int64 := 0;
           if vdSzNode >= 0 && self.nodeKind(vdSzNode) == NK_LIT_INT {
@@ -16287,6 +16315,7 @@ pub type IRLower = class {
           var ausr: int64 := 0;
           var gN: int64 := 0 - 1;   // #2262: Elementzahl eines festen Arrays
           if self.nodeKind(ty) == NK_TYPE_ARRAY_FIXED {
+            self._mehrdimAbweisen(ty, self.nodeSVal(d), self.nodeSLen(d));   // #3383
             gN := self.nodeIVal(self.nodeC1(ty));
             gr := gN * 8;
             // WP-ALIGN: @align(n) wie beim Local.
@@ -17306,6 +17335,13 @@ pub type IRLower = class {
     var pvDest: int64 := self.allocTemp();
     var pvVal: int64 := self.lowerExpr(valNode);
     var pvSlot: int64 := 0 - 1;
+    // #3383: Struct-Elemente liegen INLINE (Schrittweite pvSt, mindestens acht):
+    // push KOPIERT den Inhalt an p+16+len*Schritt. Bis hierher stand ein
+    // 8-Byte-Slot mit der ADRESSE der Quelle und das Array wuchs mit Schritt 8
+    // -- `a[1].x` las dann hinter die Elemente. Dieselbe Rechnung wie
+    // cg_genArrayPush auf x86; die beiden muessen uebereinstimmen.
+    var pvSt: int64 := 8;
+    var pvSg: int64 := 0;
     var pvG: int64 := 0 - 1;
     if self.nodeKind(arrNode) != NK_IDENT {
       EPrintStrLn("lyxc: push/pop braucht ein lokales oder globales dynamisches Array als ersten Operanden (#2838)."c);
@@ -17326,6 +17362,10 @@ pub type IRLower = class {
       EPrintStrLn("' (#2838) -- wachsen kann nur ein dynamisches Array."c);
       exit(1);
     }
+    pvSg := self._arrStructElemGroesse(pvTn);
+    if pvSg > 8 { pvSt := pvSg; }
+    var pvCap0: int64 := 1024;
+    if pvSt > 8 { pvCap0 := 8192 / pvSt; if pvCap0 < 1 { pvCap0 := 1; } }
     pvSlot := self._findLocalSlot(self.nodeSVal(arrNode), self.nodeSLen(arrNode));
     if pvSlot < 0 {
       pvG := self._irGlobalIdx((self.nodeSVal(arrNode)) as int64, self.nodeSLen(arrNode));
@@ -17352,7 +17392,7 @@ pub type IRLower = class {
     var pvNe: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_ALLOC, pvNe, self._konst((1024 + 2) * 8), -1, 0);
     self.irAddInstrDirect(IRO_STORE_LOCAL, pvP, pvNe, -1, 0);
-    self.irAddInstrDirect(IRO_STORE_IDX, self._konst(0), self._konst(1024), pvP, 0);
+    self.irAddInstrDirect(IRO_STORE_IDX, self._konst(0), self._konst(pvCap0), pvP, 0);
     self.irAddInstrDirect(IRO_STORE_IDX, c1, c0, pvP, 0);
     self.irEmitLabel(lHave);
     // Kopf lesen; bei len < cap kein Wachstum.
@@ -17374,24 +17414,33 @@ pub type IRLower = class {
     self.irAddInstrDirect(IRO_CMP_EQ, pvNcZ, pvNc, c0, 0);
     var lNzOk: int64 := self.genLabel();
     self.irAddInstrDirect(IRO_BR_FALSE, -1, pvNcZ, -1, lNzOk);
-    self.irAddInstrDirect(IRO_STORE_LOCAL, pvNc, self._konst(1024), -1, 0);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, pvNc, self._konst(pvCap0), -1, 0);
     self.irEmitLabel(lNzOk);
     var pvNb: int64 := self.allocTemp();
-    self.irAddInstrDirect(IRO_MUL, pvNb, pvNc, self._konst(8), 0);
+    self.irAddInstrDirect(IRO_MUL, pvNb, pvNc, self._konst(pvSt), 0);
     var pvNb2: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_ADD, pvNb2, pvNb, self._konst(16), 0);
     var pvNp: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_ALLOC, pvNp, pvNb2, -1, 0);
     self.irAddInstrDirect(IRO_STORE_IDX, c0, pvNc, pvNp, 0);
     self.irAddInstrDirect(IRO_STORE_IDX, c1, pvLen, pvNp, 0);
-    // Elemente kopieren: Index 2+j fuer j < len.
+    // Elemente kopieren: Index 2+j fuer j < Woerter (len*Schritt/8, aufgerundet).
+    var pvWords: int64 := pvLen;
+    if pvSt > 8 {
+      var pvLb: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_MUL, pvLb, pvLen, self._konst(pvSt), 0);
+      var pvLb7: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_ADD, pvLb7, pvLb, self._konst(7), 0);
+      pvWords := self.allocTemp();
+      self.irAddInstrDirect(IRO_SHR, pvWords, pvLb7, self._konst(3), 0);
+    }
     var pvJ: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_STORE_LOCAL, pvJ, c0, -1, 0);
     var lCp: int64 := self.genLabel();
     var lCpEnd: int64 := self.genLabel();
     self.irEmitLabel(lCp);
     var pvJc: int64 := self.allocTemp();
-    self.irAddInstrDirect(IRO_CMP_LT, pvJc, pvJ, pvLen, 0);
+    self.irAddInstrDirect(IRO_CMP_LT, pvJc, pvJ, pvWords, 0);
     self.irAddInstrDirect(IRO_BR_FALSE, -1, pvJc, -1, lCpEnd);
     var pvSi: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_ADD, pvSi, pvJ, self._konst(2), 0);
@@ -17405,7 +17454,7 @@ pub type IRLower = class {
     self.irEmitLabel(lCpEnd);
     // Alten Block freigeben: cap*8+16 Byte (#2050: die Laenge ist das zweite Argument).
     var pvOb: int64 := self.allocTemp();
-    self.irAddInstrDirect(IRO_MUL, pvOb, pvCap, self._konst(8), 0);
+    self.irAddInstrDirect(IRO_MUL, pvOb, pvCap, self._konst(pvSt), 0);
     var pvOb2: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_ADD, pvOb2, pvOb, self._konst(16), 0);
     var pvFr: int64 := self.allocTemp();
@@ -17413,9 +17462,19 @@ pub type IRLower = class {
     self.irAddInstrDirect(IRO_STORE_LOCAL, pvP, pvNp, -1, 0);
     self.irEmitLabel(lKein);
     // Wert an Index 2+len, dann len+1; danach den Zeiger ins Ziel zurueck.
+    if pvSg > 0 {
+      var pvOf: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_MUL, pvOf, pvLen, self._konst(pvSt), 0);
+      var pvOf16: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_ADD, pvOf16, pvOf, self._konst(16), 0);
+      var pvDst: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_ADD, pvDst, pvP, pvOf16, 0);
+      self._structKopieNach(pvDst, pvVal, pvSg);
+    } else {
     var pvPos: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_ADD, pvPos, pvLen, self._konst(2), 0);
     self.irAddInstrDirect(IRO_STORE_IDX, pvPos, pvVal, pvP, 0);
+    }
     var pvNl: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_ADD, pvNl, pvLen, c1, 0);
     self.irAddInstrDirect(IRO_STORE_IDX, c1, pvNl, pvP, 0);
@@ -20806,7 +20865,28 @@ pub type IRLower = class {
     if ed < 0 || (self.nodeIVal(ed) & 16) == 0 { return 0; }
     var g: int64 := self.structGroesse(ed);
     if g > 8 { return g; }
+    // #3383: auch ein Struct bis 8 Byte liegt INLINE -- Schrittweite acht, der
+    // Slot IST das Element. Bis hierher fiel es in den Zeigerpfad (`a[i] := s`
+    // legte die Adresse ab, x86 ebenso). Dieselbe Bedingung wie auf x86
+    // (cg_dynSchritt / lhsElemBytes > 0); die beiden muessen uebereinstimmen.
+    if g > 0 { return 8; }
     return 0;
+  }
+
+  // #3383: `[N][M]T` kennt der IR-Weg nicht -- weder die N*M Slots der Anlage
+  // noch `m[i]` als Zeilenadresse (x86 seit #1230). Bis hierher belegte er N
+  // Slots, und der erste Zugriff `m[i][j]` faultete (SIGSEGV unter qemu, auch
+  // fuer Ganzzahlen). Statt still zu uebersetzen und am Geraet zu sterben:
+  // laut abweisen.
+  fn _mehrdimAbweisen(arrType: int64, np: pchar, nl: int64) {
+    var el: int64 := self.nodeC0(arrType);
+    if el < 0 || self.nodeKind(el) != NK_TYPE_ARRAY_FIXED { return; }
+    EPrintStr("lyxc: --target="c);
+    EPrintStr(self._targetName());
+    EPrintStr(": mehrdimensionales Array fester Groesse ([N][M]T) wird auf diesem Ziel nicht unterstuetzt: '"c);
+    sys_write(2, np as int64, nl);
+    EPrintStrLn("' (#3383) -- nur x86-64. Abhilfe: flaches [N*M]T mit i*M+j."c);
+    exit(1);
   }
 
   // #2262: Basis eines Elementzugriffs: bei einem Kopf-Array 16 Byte weiter

@@ -13527,6 +13527,74 @@ pub type Codegen = class {
     self.cg_emitBumpAtomar(0, 0);
   }
 
+  // #1636/#3383: Die Objekt-Slots der inline liegenden `[N]Struct`-Felder eines
+  // Objekts belegen. rax = Objektzeiger, bleibt erhalten. EINE Stelle fuer
+  // `new T()` und fuer `var q: T;` ohne `new` -- bis #3383 legte nur der
+  // CGN_NEW-Pfad die Objekte an, ein `var q: Q;` mit Struct-Array-Feld
+  // schrieb durch eine Null (SIGSEGV).
+  fn cg_emitFeldArrayObjekte(ciNew: int64) {
+      if (ciNew >= 0) {
+        var fBase: int64 := self.classLayouts + ciNew * CG_CLASS_SZ;
+        var fFlds: int64 := peek64(fBase + CG_CLASS_OFF_FIELDSPTR);
+        var fCnt:  int64 := peek64(fBase + CG_CLASS_OFF_FIELDCNT);
+        var fI: int64 := 0;
+        while (fI < fCnt && fFlds != 0) {
+          var ffb: int64 := fFlds + fI * CG_CFIELD_SZ;
+          var ffl: int64 := peek64(ffb + CG_CFIELD_OFF_FLAGS);
+          // Bit3 = inline `[N]T`; Elementtyp seit #1493 im Feldeintrag.
+          if (((ffl >> 3) & 1) != 0) {
+            var epP: pchar := peek64(ffb + CG_CFIELD_OFF_ELEMTYPEPTR) as pchar;
+            var epL: int64 := peek64(ffb + CG_CFIELD_OFF_ELEMTYPELEN);
+            if (epP != 0 as pchar && epL > 0) {
+              var eci: int64 := self.cg_findClass(epP, epL);
+              // #1646: Nur STRUCT-Elemente brauchen ein vorbelegtes Objekt je
+              // Slot. Bei Klassenelementen legt der Aufrufer die Objekte an und
+              // schreibt den Zeiger hinein — ein hier belegtes Objekt waere im
+              // selben Augenblick verloren.
+              if (eci >= 0 && self.cg_istStructTyp(eci) == 0) { eci := 0 - 1; }
+              if (eci >= 0) {
+                var fOff: int64 := peek64(ffb + CG_CFIELD_OFF_OFFSET);
+                var fBytes: int64 := peek64(ffb + CG_CFIELD_OFF_BYTES);
+                var nSlots: int64 := fBytes / 8;
+                if (nSlots > 0) {
+                  // Schleife zur LAUFZEIT, nicht entrollt — ein [1000]S haette
+                  // sonst tausend Kopien derselben Befehlsfolge im Code.
+                  // [rsp+8] = Objektzeiger, [rsp] = i
+                  self.cg_pushRax();
+                  self.cg_e8(0x48); self.cg_e8(0x31); self.cg_e8(0xC0);   // xor rax, rax
+                  self.cg_pushRax();
+                  var slotTop: int64 := self.codeLen;
+                  self.cg_movRaxImm(0);    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC7);
+                  self.cg_movRaxImm(4096); self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC6);
+                  self.cg_movRaxImm(3);    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC2);
+                  self.cg_movRaxImm(34);
+                  self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xC2);   // mov r10, rax
+                  self.cg_e8(0x4D); self.cg_e8(0x31); self.cg_e8(0xC0);   // xor r8, r8
+                  self.cg_e8(0x49); self.cg_e8(0xFF); self.cg_e8(0xC8);   // dec r8 → -1
+                  self.cg_e8(0x4D); self.cg_e8(0x31); self.cg_e8(0xC9);   // xor r9, r9
+                  self.cg_movRaxImm(9);
+                  self.cg_e8(0x0F); self.cg_e8(0x05);                     // syscall
+                  // rbx = Objekt, rcx = i, Ziel = [rbx + fOff + rcx*8]
+                  self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x5C); self.cg_e8(0x24); self.cg_e8(0x08);
+                  self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x0C); self.cg_e8(0x24);
+                  self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x84); self.cg_e8(0xCB); self.cg_e32(fOff);
+                  // i := i + 1; solange i < nSlots
+                  self.cg_e8(0x48); self.cg_e8(0xFF); self.cg_e8(0xC1);
+                  self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x0C); self.cg_e8(0x24);
+                  self.cg_e8(0x48); self.cg_e8(0x81); self.cg_e8(0xF9); self.cg_e32(nSlots);
+                  self.cg_e8(0x0F); self.cg_e8(0x8C);                     // jl slotTop
+                  self.cg_e32(slotTop - (self.codeLen + 4));
+                  self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC4); self.cg_e8(0x08);  // add rsp, 8 (i)
+                  self.cg_popRax();                                        // Objektzeiger zurueck
+                }
+              }
+            }
+          }
+          fI := fI + 1;
+        }
+      }
+  }
+
   fn cg_emitNewBump(classIdx: int64) {
     // Ohne Layout ist die Groesse unbekannt — dann bleibt es beim alten Weg
     // mit einer ganzen Seite. Das ist verschwenderisch, aber nie zu klein.
@@ -14461,6 +14529,21 @@ pub type Codegen = class {
     if (self.cg_seq(ep, elen, "int8"c, 4) || self.cg_seq(ep, elen, "i8"c, 2)) { return 1; }
     if (self.cg_seq(ep, elen, "int16"c, 5) || self.cg_seq(ep, elen, "i16"c, 3)) { return 1; }
     if (self.cg_seq(ep, elen, "int32"c, 5) || self.cg_seq(ep, elen, "i32"c, 3)) { return 1; }
+    return 0;
+  }
+
+  // #3383: Ist der Elementtyp eines inline-Array-Feldes f32? Dann liegt dort ein
+  // echtes single (vier Byte); im Register steht ein double (#1127). Dieselbe
+  // Wandlung wie beim skalaren f32-Feld (cg_genFieldLoad / Zuweisung, #2160) --
+  // die Stellen muessen uebereinstimmen. Ohne sie las `v.f[1]` die rohen 32 Bit
+  // als Ganzzahl (0.0 bzw. ein Bitmuster).
+  fn cg_inlineElemIsF32(fieldNode: int64): int64 {
+    var ebox: int64 := alloc(8);
+    var ep: pchar := self.cg_fieldElemTypeNameOf(fieldNode, ebox);
+    var elen: int64 := peek64(ebox);
+    free(ebox, 8);
+    if (ep == 0 as pchar) { return 0; }
+    if (self.cg_seq(ep, elen, "f32"c, 3)) { return 1; }
     return 0;
   }
 
@@ -16579,6 +16662,12 @@ pub type Codegen = class {
       var parentIdx: int64 := self.cg_objClassIdx(innerObj);
       return self.cg_getFieldElemClassIdx(parentIdx, fldName, fldLen);
     }
+    // #3383: `g[i][j]` -- die Basis ist eine ZEILE (`g[i]`) eines `[N][M]S`;
+    // der Elementtyp ist der des Arrays selbst.
+    if (bk == CGN_INDEX) {
+      var rowArr: int64 := self.cg_nc0(baseNode);
+      if (self.cg_nkind(rowArr) == CGN_IDENT) { return self.cg_arrayElemClassIdx(rowArr); }
+    }
     return -1;
   }
 
@@ -16596,7 +16685,7 @@ pub type Codegen = class {
   // Dieselbe Folge steht in cg_genArrayPush; sie liegt hier, damit beide
   // Stellen nicht auseinanderlaufen koennen. `push` findet den Zeiger dann
   // gesetzt vor und ueberspringt seinen eigenen Allokationszweig.
-  fn cg_emitEmptyDynArray() {
+  fn cg_emitEmptyDynArray(schritt: int64) {
     self.cg_e8(0x31); self.cg_e8(0xFF);                                        // xor edi, edi
     self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC6);
     self.cg_e8(0x10); self.cg_e8(0x20); self.cg_e8(0x00); self.cg_e8(0x00);   // mov rsi, (1024+2)*8
@@ -16615,11 +16704,69 @@ pub type Codegen = class {
     // Stelle, die schon beim ERSTEN Anlegen greift; deshalb scheiterte
     // tests/kurzsprung_test.sh auf knappem Adressraum auch ohne jedes Local.
     self.cg_emitMmapGeprueft();
-    self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC1);
-    self.cg_e8(0x00); self.cg_e8(0x04); self.cg_e8(0x00); self.cg_e8(0x00);   // mov rcx, 1024
+    // #3383: Der Block bleibt (1024+2)*8 Byte gross; bei breiteren Elementen
+    // sinkt die Kapazitaet entsprechend (8192 / Schritt), sonst lagen die
+    // Elemente hinter der Belegung.
+    var capAnf: int64 := 1024;
+    if (schritt > 8) { capAnf := 8192 / schritt; if (capAnf < 1) { capAnf := 1; } }
+    self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC1); self.cg_e32(capAnf);   // mov rcx, cap
     self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x08);                      // mov [rax], rcx   (cap)
     self.cg_e8(0x48); self.cg_e8(0x31); self.cg_e8(0xC9);                      // xor rcx, rcx
     self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x48); self.cg_e8(0x08);   // mov [rax+8], rcx (len)
+  }
+
+  // #3383: Groesse eines STRUCT-Elements eines dynamischen Arrays, sonst 0.
+  // Die Elemente liegen INLINE (Schrittweite cg_dynSchritt: Groesse, mindestens
+  // acht); `push` und `a[i] := s` KOPIEREN den Inhalt. Bis hierher galt das nur
+  // fuer Structs > 8 Byte (#3272) und nicht fuer push -- dort stand ein 8-Byte-
+  // Slot mit dem ZEIGER auf die Quelle. Eine Klasse als Element ist eine
+  // Referenz und bleibt 0 (cg_istStructTyp, wie #1646).
+  fn cg_dynElemBytesOfType(elemNode: int64): int64 {
+    if (elemNode < 0 || self.cg_nkind(elemNode) != 60) { return 0; }
+    var ci: int64 := self.cg_findClass(self.cg_nsval(elemNode), self.cg_nslen(elemNode));
+    return self.cg_elemInlineStruct(ci);
+  }
+
+  // Elementtyp von `Array<S>` / `array<S>` (Kind 60, Kind in nc0) und `S[]`
+  // (Kind 61, Element in nc0); Alles andere: 0.
+  fn cg_dynElemBytesOfTypeNode(t: int64): int64 {
+    if (self.cg_typIstDynArray(t) == 0) { return 0; }
+    // `S[]` (Kind 61) traegt das Element in c0, `Array<S>` (Kind 60) in c1 --
+    // wie die Deklaration es bei localTypes liest (cg_nc1(typeNode)).
+    if (self.cg_nkind(t) == 61) { return self.cg_dynElemBytesOfType(self.cg_nc0(t)); }
+    return self.cg_dynElemBytesOfType(self.cg_nc1(t));
+  }
+
+  // Dasselbe fuer ein Local-Array (Typname des Elements steht in localTypes).
+  fn cg_dynElemBytesOfIdent(objNode: int64): int64 {
+    if (self.cg_nkind(objNode) != CGN_IDENT) { return 0; }
+    var lidx: int64 := self.cg_findLocalIdx(self.cg_nsval(objNode), self.cg_nslen(objNode));
+    if (lidx < 0 || peek8(self.localIsArray + lidx) != 1) { return 0; }
+    var tb: int64 := self.localTypes + lidx * CG_LOCTYPE_SZ;
+    var tp: pchar := peek64(tb) as pchar;
+    var tn: int64 := peek64(tb + CG_LOCTYPE_OFF_LEN);
+    if (tp == 0 as pchar || tn <= 0) { return 0; }
+    var ci: int64 := self.cg_findClass(tp, tn);
+    return self.cg_elemInlineStruct(ci);
+  }
+
+  // #3383: Groesse eines Struct-ELEMENTS, das nach Wert behandelt wird (Kopie,
+  // inline im dynamischen Array), sonst 0. Ueber 8 Byte gilt wie bisher
+  // cg_istStructTyp (#3272); bis 8 Byte zusaetzlich die Merkung "als struct
+  // DEKLARIERT" (cg_istWertStruct): eine methodenlose KLASSE hat ebenfalls
+  // Struct-Layout, bleibt aber eine Referenz (#1595/#1646) -- ohne diese
+  // Unterscheidung kopierte `Slots[i] := t` eine kleine Klasse.
+  fn cg_elemInlineStruct(ci: int64): int64 {
+    if (ci < 0 || self.cg_istStructTyp(ci) == 0) { return 0; }
+    var sz: int64 := self.cg_classStructSize(ci);
+    if (sz > 8) { return sz; }
+    if (self.cg_istWertStruct(ci) != 0) { return sz; }
+    return 0;
+  }
+
+  fn cg_dynSchritt(bytes: int64): int64 {
+    if (bytes > 8) { return bytes; }
+    return 8;
   }
 
   // #2078: Den Array-Zeiger fuer push/pop nach rcx laden bzw. rax dorthin
@@ -16695,6 +16842,10 @@ pub type Codegen = class {
 
   fn cg_genArrayPush(objNode: int64, valNode: int64) {
     self.cg_arrZielPruefen(objNode);   // #2078
+    // #3383: Struct-Elemente liegen INLINE -- Schrittweite st, `push` kopiert
+    // den Inhalt (rax = Adresse der Quelle) statt den Zeiger abzulegen.
+    var pshB: int64 := self.cg_dynElemBytesOfIdent(objNode);
+    var pshSt: int64 := self.cg_dynSchritt(pshB);
     // Evaluate value → rax
     self.cg_genExpr(valNode);
     // push rax (save value)
@@ -16708,7 +16859,7 @@ pub type Codegen = class {
     var jnzPos: int64 := self.codeLen;
     self.cg_e32(0);
     // ---- #1177: dieselbe Folge wie bei der Deklaration ----
-    self.cg_emitEmptyDynArray();
+    self.cg_emitEmptyDynArray(pshSt);
     // store rax back to the variable (lokal oder global, #2078)
     self.cg_arrPtrAusRax(objNode);
     // mov rcx, rax
@@ -16750,8 +16901,8 @@ pub type Codegen = class {
     // push rax  (save new_cap) — stack: [rsp+0]=new_cap [rsp+8]=old_ptr [rsp+16]=value
     self.cg_e8(0x50);
     // alloc(new_cap*8+16)
-    // imul rsi, rax, 8
-    self.cg_e8(0x48); self.cg_e8(0x6B); self.cg_e8(0xF0); self.cg_e8(0x08);
+    // imul rsi, rax, st
+    self.cg_e8(0x48); self.cg_e8(0x69); self.cg_e8(0xF0); self.cg_e32(pshSt);
     // add rsi, 16
     self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC6); self.cg_e8(0x10);
     // xor edi, edi
@@ -16789,8 +16940,8 @@ pub type Codegen = class {
     self.cg_e8(0x49); self.cg_e8(0x8D); self.cg_e8(0x73); self.cg_e8(0x10);
     // mov rcx, [r11+8]   (rcx = len)
     self.cg_e8(0x49); self.cg_e8(0x8B); self.cg_e8(0x4B); self.cg_e8(0x08);
-    // imul rcx, rcx, 8   (count in bytes = len * 8)
-    self.cg_e8(0x48); self.cg_e8(0x6B); self.cg_e8(0xC9); self.cg_e8(0x08);
+    // imul rcx, rcx, st  (count in bytes = len * st)
+    self.cg_e8(0x48); self.cg_e8(0x69); self.cg_e8(0xC9); self.cg_e32(pshSt);
     // cld; rep movsb  (rcx, rdi, rsi trashed after)
     self.cg_e8(0xFC); self.cg_e8(0xF3); self.cg_e8(0xA4);
 
@@ -16835,8 +16986,8 @@ pub type Codegen = class {
     //
     // mov rsi, [rcx]     (rsi = old_cap)
     self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x31);
-    // imul rsi, rsi, 8
-    self.cg_e8(0x48); self.cg_e8(0x6B); self.cg_e8(0xF6); self.cg_e8(0x08);
+    // imul rsi, rsi, st
+    self.cg_e8(0x48); self.cg_e8(0x69); self.cg_e8(0xF6); self.cg_e32(pshSt);
     // add rsi, 16
     self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC6); self.cg_e8(0x10);
     // mov eax, 11  (SYS_munmap)
@@ -16864,8 +17015,19 @@ pub type Codegen = class {
     self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x51); self.cg_e8(0x08);
     // lea rsi, [rcx+16]     (rsi = data start)
     self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x71); self.cg_e8(0x10);
+    if (pshB > 0) {
+      // #3383: Inhalt kopieren: rdi = rsi + len*st, rsi = Quelle (rax), n = Groesse
+      self.cg_e8(0x48); self.cg_e8(0x69); self.cg_e8(0xFA); self.cg_e32(pshSt);   // imul rdi, rdx, st
+      self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x3C); self.cg_e8(0x3E);     // lea rdi, [rsi+rdi]
+      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC6);                       // mov rsi, rax
+      self.cg_e8(0x51);                                                           // push rcx
+      self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC1); self.cg_e32(pshB);    // mov rcx, n
+      self.cg_e8(0xFC); self.cg_e8(0xF3); self.cg_e8(0xA4);                       // cld; rep movsb
+      self.cg_e8(0x59);                                                           // pop rcx
+    } else {
     // mov [rsi+rdx*8], rax  (data[len] = value)
     self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x04); self.cg_e8(0xD6);
+    }
     // inc rdx
     self.cg_e8(0x48); self.cg_e8(0xFF); self.cg_e8(0xC2);
     // mov [rcx+8], rdx      ([ptr+8] = len+1)
@@ -18452,66 +18614,7 @@ pub type Codegen = class {
       //
       // Die Objekte entstehen hier, unmittelbar nach dem VMT-Zeiger und VOR
       // dem Konstruktor: der darf die Felder bereits benutzen.
-      if (ciNew >= 0) {
-        var fBase: int64 := self.classLayouts + ciNew * CG_CLASS_SZ;
-        var fFlds: int64 := peek64(fBase + CG_CLASS_OFF_FIELDSPTR);
-        var fCnt:  int64 := peek64(fBase + CG_CLASS_OFF_FIELDCNT);
-        var fI: int64 := 0;
-        while (fI < fCnt && fFlds != 0) {
-          var ffb: int64 := fFlds + fI * CG_CFIELD_SZ;
-          var ffl: int64 := peek64(ffb + CG_CFIELD_OFF_FLAGS);
-          // Bit3 = inline `[N]T`; Elementtyp seit #1493 im Feldeintrag.
-          if (((ffl >> 3) & 1) != 0) {
-            var epP: pchar := peek64(ffb + CG_CFIELD_OFF_ELEMTYPEPTR) as pchar;
-            var epL: int64 := peek64(ffb + CG_CFIELD_OFF_ELEMTYPELEN);
-            if (epP != 0 as pchar && epL > 0) {
-              var eci: int64 := self.cg_findClass(epP, epL);
-              // #1646: Nur STRUCT-Elemente brauchen ein vorbelegtes Objekt je
-              // Slot. Bei Klassenelementen legt der Aufrufer die Objekte an und
-              // schreibt den Zeiger hinein — ein hier belegtes Objekt waere im
-              // selben Augenblick verloren.
-              if (eci >= 0 && self.cg_istStructTyp(eci) == 0) { eci := 0 - 1; }
-              if (eci >= 0) {
-                var fOff: int64 := peek64(ffb + CG_CFIELD_OFF_OFFSET);
-                var fBytes: int64 := peek64(ffb + CG_CFIELD_OFF_BYTES);
-                var nSlots: int64 := fBytes / 8;
-                if (nSlots > 0) {
-                  // Schleife zur LAUFZEIT, nicht entrollt — ein [1000]S haette
-                  // sonst tausend Kopien derselben Befehlsfolge im Code.
-                  // [rsp+8] = Objektzeiger, [rsp] = i
-                  self.cg_pushRax();
-                  self.cg_e8(0x48); self.cg_e8(0x31); self.cg_e8(0xC0);   // xor rax, rax
-                  self.cg_pushRax();
-                  var slotTop: int64 := self.codeLen;
-                  self.cg_movRaxImm(0);    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC7);
-                  self.cg_movRaxImm(4096); self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC6);
-                  self.cg_movRaxImm(3);    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC2);
-                  self.cg_movRaxImm(34);
-                  self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xC2);   // mov r10, rax
-                  self.cg_e8(0x4D); self.cg_e8(0x31); self.cg_e8(0xC0);   // xor r8, r8
-                  self.cg_e8(0x49); self.cg_e8(0xFF); self.cg_e8(0xC8);   // dec r8 → -1
-                  self.cg_e8(0x4D); self.cg_e8(0x31); self.cg_e8(0xC9);   // xor r9, r9
-                  self.cg_movRaxImm(9);
-                  self.cg_e8(0x0F); self.cg_e8(0x05);                     // syscall
-                  // rbx = Objekt, rcx = i, Ziel = [rbx + fOff + rcx*8]
-                  self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x5C); self.cg_e8(0x24); self.cg_e8(0x08);
-                  self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x0C); self.cg_e8(0x24);
-                  self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x84); self.cg_e8(0xCB); self.cg_e32(fOff);
-                  // i := i + 1; solange i < nSlots
-                  self.cg_e8(0x48); self.cg_e8(0xFF); self.cg_e8(0xC1);
-                  self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x0C); self.cg_e8(0x24);
-                  self.cg_e8(0x48); self.cg_e8(0x81); self.cg_e8(0xF9); self.cg_e32(nSlots);
-                  self.cg_e8(0x0F); self.cg_e8(0x8C);                     // jl slotTop
-                  self.cg_e32(slotTop - (self.codeLen + 4));
-                  self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC4); self.cg_e8(0x08);  // add rsp, 8 (i)
-                  self.cg_popRax();                                        // Objektzeiger zurueck
-                }
-              }
-            }
-          }
-          fI := fI + 1;
-        }
-      }
+      self.cg_emitFeldArrayObjekte(ciNew);   // #1636/#3383
 
       // #683: Call ClassName_Create(self, args...) if defined
       // #1624: der Konstruktor darf aus einer Basisklasse stammen.
@@ -18581,6 +18684,11 @@ pub type Codegen = class {
       self.cg_popRbx();                    // rbx = index
       if (rdInlW > 0) {
         self.cg_emitScaledLoadRax(rdInlW, self.cg_inlineElemSigned(self.cg_nc0(ni)));
+        if (rdInlW == 4 && self.cg_inlineElemIsF32(self.cg_nc0(ni)) != 0) {   // #3383
+          self.cg_e8(0x66); self.cg_e8(0x0F); self.cg_e8(0x6E); self.cg_e8(0xC0);                     // movd xmm0, eax
+          self.cg_e8(0xF3); self.cg_e8(0x0F); self.cg_e8(0x5A); self.cg_e8(0xC0);                     // cvtss2sd xmm0, xmm0
+          self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x7E); self.cg_e8(0xC0);   // movq rax, xmm0
+        }
         return;
       }
       var baseNode: int64 := self.cg_nc0(ni);
@@ -18775,7 +18883,13 @@ pub type Codegen = class {
       } else if (isPchar == 1) {
         // movzx rax, byte [rax+rbx]
         self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xB6); self.cg_e8(0x04); self.cg_e8(0x18);
-      } else if (isArray == 1 && arrElemSize > 8 && arrFixedSize == 0) {
+      } else if (isArray == 1 && arrFixedSize == 0
+                 && (arrElemSize > 8 || (self.cg_nkind(baseNode) == CGN_IDENT && arrElemClassIdx >= 0
+                     && self.cg_elemInlineStruct(arrElemClassIdx) > 0))) {
+        // #3383: auch ein Struct bis 8 Byte liegt INLINE (Schrittweite 8) -- bis
+        // dahin las der Zweig unten den Slot als Zeiger. Dieselbe Bedingung wie
+        // beim Schreiben (lhsElemBytes) und bei push (cg_dynElemBytesOfIdent).
+        if (arrElemSize < 8) { arrElemSize := 8; }
         // #1109: NUR fuer `Array<T>` mit Struct-Elementen, die INLINE liegen.
         // Ein `T[N]` belegt N*8 Byte — Zeiger-Slots, wie die Struct-Zuweisung
         // sonst auch: `arr[i] := s` teilt das Objekt mit `s`. Dort muss der
@@ -19451,7 +19565,7 @@ pub type Codegen = class {
         //
         // Die Form ohne Initialisierer (`var a: array;`) bekommt seit #1177
         // dieselbe Struktur; hier fehlte sie.
-        self.cg_emitEmptyDynArray();
+        self.cg_emitEmptyDynArray(8);
       }
 
     } else {
@@ -26577,6 +26691,8 @@ pub type Codegen = class {
         // der bekannte "unbekanntes Feld → Offset 0"-Fall. Das ELEMENT selbst
         // kam korrekt an: `var q: S := arr[0]` las den richtigen Wert.
         var elemTyNode: int64 := self.cg_nc0(typeNode);
+        // #3383: `[N][M]S` -- der Elementtyp steckt eine Ebene tiefer.
+        if (elemTyNode >= 0 && self.cg_nkind(elemTyNode) == 101) { elemTyNode := self.cg_nc0(elemTyNode); }
         if (elemTyNode >= 0 && self.cg_nkind(elemTyNode) == 60) {
           var etn3: pchar := self.cg_nsval(elemTyNode);
           var etl3: int64 := self.cg_nslen(elemTyNode);
@@ -26794,6 +26910,16 @@ pub type Codegen = class {
           // #2133: ein Satz bleibt ein Satz (nicht auspacken).
           if (vdSatz == 2) { self.satzKontext := 1; }
           self.cg_genExpr(init);
+          // #3383: `var a: S[] := [];` -- das leere Literal beginnt mit cap 1024
+          // zu je acht Byte; bei breiteren Struct-Elementen die Kapazitaet
+          // angleichen (derselbe Block, cg_emitEmptyDynArray).
+          if (self.cg_nkind(init) == 100 && self.cg_nc0(init) < 0) {
+            var leSt: int64 := self.cg_dynElemBytesOfTypeNode(typeNode);
+            if (leSt > 8) {
+              self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC1); self.cg_e32(8192 / leSt);   // mov rcx, cap
+              self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x08);                             // mov [rax], rcx
+            }
+          }
           // #1351: `var b: T := a` bei einem Struct legt eine KOPIE an. Bis
           // hierher trug b denselben Zeiger wie a, und `b.x := 5` schrieb in a.
           // Steht rechts ein frisch gebautes Struct, kostet die Kopie nur Zeit;
@@ -26838,7 +26964,7 @@ pub type Codegen = class {
         // #1177: leeres dynamisches Array — dieselbe Struktur, die `push`
         // sonst beim ersten Aufruf anlegt (cap=1024, len=0). `push` findet den
         // Zeiger danach gesetzt vor und ueberspringt seinen Allokationszweig.
-        self.cg_emitEmptyDynArray();
+        self.cg_emitEmptyDynArray(self.cg_dynSchritt(self.cg_dynElemBytesOfTypeNode(typeNode)));   // #3383
       } else {
         // Fixed-size array (int64[N]): heap-allocate N*8 bytes
         var fixedSz: int64 := peek64(self.localArraySize + localIdx * 8);
@@ -26914,6 +27040,7 @@ pub type Codegen = class {
           // Stack: [rsp] = i, [rsp+8] = Basiszeiger. Der syscall zerstoert rcx
           // und r11, deshalb liegt der Zaehler im Speicher und nicht im Register.
           var elemTy2: int64 := self.cg_nc0(typeNode);
+          if (elemTy2 >= 0 && self.cg_nkind(elemTy2) == 101) { elemTy2 := self.cg_nc0(elemTy2); }   // #3383: [N][M]S
           var elemCls: int64 := -1;
           if (elemTy2 >= 0 && self.cg_nkind(elemTy2) == 60) {
             elemCls := self.cg_findClass(self.cg_nsval(elemTy2), self.cg_nslen(elemTy2));
@@ -26999,6 +27126,8 @@ pub type Codegen = class {
             // Kommentar bei cg_emitStructArenaAlloc.
             self.cg_emitStructArenaAlloc((sdoBytes + 7) / 8 * 8);
           }
+          // #3383: Struct-Array-Felder brauchen ihre Objekt-Slots auch ohne `new`.
+          if (sdoCi >= 0) { self.cg_emitFeldArrayObjekte(sdoCi); }
         } else {
           self.cg_zeroRax();
         }
@@ -27537,10 +27666,10 @@ pub type Codegen = class {
             var wCi: int64 := self.cg_findClass(wEp, wEl);
             // #1646: siehe oben — Klassenelemente bleiben Referenzen.
             if (wCi >= 0 && self.cg_istStructTyp(wCi) != 0) {
-              wBytes := self.cg_classStructSize(wCi);
+              wBytes := self.cg_elemInlineStruct(wCi);   // #3383
             }
           }
-          if (wBytes > 8) {
+          if (wBytes > 0) {
             // rax = Feldadresse, rbx = Index, rsi = Quelle
             self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x3C); self.cg_e8(0xD8);  // mov rdi, [rax+rbx*8]
             self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xFF);                    // test rdi, rdi
@@ -27558,6 +27687,11 @@ pub type Codegen = class {
             self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x34); self.cg_e8(0xD8);  // mov [rax+rbx*8], rsi
             cg_patchRel8Wert(self.code, wJmp, self.codeLen - wZeiger);
             return;
+          }
+          if (wrInlW == 4 && self.cg_inlineElemIsF32(self.cg_nc0(lhs)) != 0) {   // #3383
+            self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x6E); self.cg_e8(0xC6); // movq xmm0, rsi
+            self.cg_e8(0xF2); self.cg_e8(0x0F); self.cg_e8(0x5A); self.cg_e8(0xC0);                   // cvtsd2ss xmm0, xmm0
+            self.cg_e8(0x66); self.cg_e8(0x0F); self.cg_e8(0x7E); self.cg_e8(0xC6);                   // movd esi, xmm0
           }
           self.cg_emitScaledStore(wrInlW);
           return;
@@ -27588,6 +27722,19 @@ pub type Codegen = class {
         }
         if (lhsRowInner > 0) {
           self.cg_emitIndexBoundsCheck(lhsRowInner, 0);
+          // #3383: `g[i][j] := s` mit Struct-Elementen KOPIERT den Inhalt in das
+          // Objekt des Slots (wie die feste Form `S[N]`, #1612) statt den Zeiger
+          // abzulegen -- sonst teilen Element und Quelle ein Objekt.
+          var lrEci: int64 := self.cg_arrayElemClassIdx(self.cg_nc0(lhs));
+          if (lrEci >= 0 && self.cg_elemInlineStruct(lrEci) > 0) {
+            self.cg_wertNachRsi(wrWertRdx);                                          // rsi = Quelle
+            self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x3C); self.cg_e8(0xD8);  // mov rdi, [rax+rbx*8]
+            self.cg_e8(0x51);                                                        // push rcx
+            self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC1); self.cg_e32(self.cg_classStructSize(lrEci));  // mov rcx, n
+            self.cg_e8(0xF3); self.cg_e8(0xA4);                                      // rep movsb
+            self.cg_e8(0x59);                                                        // pop rcx
+            return;
+          }
           var wrR0: int64 := self.cg_wertRegNr(wrWertRdx, 6);    // #2349
           self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x04 + wrR0 * 8); self.cg_e8(0xD8); // mov [rax+rbx*8], <wert>
           return;
@@ -27615,7 +27762,7 @@ pub type Codegen = class {
               // Referenz — dort muss der Zeiger in den Slot, sonst verliert
               // das Element seine Identitaet.
               if (wci >= 0 && self.cg_istStructTyp(wci) != 0) {
-                lhsElemBytes := self.cg_classStructSize(wci);
+                lhsElemBytes := self.cg_elemInlineStruct(wci);   // #3383: bis 8 Byte nur echte structs
               }
             }
           }
@@ -27650,7 +27797,7 @@ pub type Codegen = class {
               var wgEL: int64 := peek64(self.globalElemType + wgidx * 16 + 8);
               if (wgEP != 0 as pchar && wgEL > 0) {
                 var wgEC: int64 := self.cg_findClass(wgEP, wgEL);
-                if (wgEC >= 0 && self.cg_istStructTyp(wgEC) != 0) { lhsElemBytes := self.cg_classStructSize(wgEC); }
+                if (wgEC >= 0 && self.cg_istStructTyp(wgEC) != 0) { lhsElemBytes := self.cg_elemInlineStruct(wgEC); }
               }
             }
             if (wgidx >= 0 && peek8(self.globalIsArray + wgidx) == 1) { lhsIsArray := 1; }   // #2078
@@ -27666,7 +27813,9 @@ pub type Codegen = class {
           if (lhsIsArray == 1) {
             var lhsEci: int64 := self.cg_getFieldElemClassIdx(lhsParentCi, lhsFldNm, lhsFldNl);
             if (lhsEci >= 0 && self.cg_istStructTyp(lhsEci) != 0) {
-              lhsElemBytes := self.cg_classStructSize(lhsEci);
+              // #3383: Feld-Arrays bleiben bei `> 8` (Lesepfad: cg_arrayElemClassIdx
+              // meldet fuer FELDER weiter nur Elemente ueber 8 Byte inline).
+              if (self.cg_classStructSize(lhsEci) > 8) { lhsElemBytes := self.cg_classStructSize(lhsEci); }
             }
           }
         }
@@ -27763,18 +27912,18 @@ pub type Codegen = class {
           }
           // movss [rax+rbx*4], xmm0  (F3 0F 11 04 98)
           self.cg_e8(0xF3); self.cg_e8(0x0F); self.cg_e8(0x11); self.cg_e8(0x04); self.cg_e8(0x98);
-        } else if (lhsIsArray == 1 && lhsElemBytes > 8 && lhsFixedSize == 0) {
+        } else if (lhsIsArray == 1 && lhsElemBytes > 0 && lhsFixedSize == 0) {
           // #3272: dynamisches `S[]`/`Array<S>` -- die Elemente liegen INLINE
           // (Lesepfad: Adresse = Kopf + i * Groesse). `a[i] := s` kopiert den
           // Inhalt dorthin; vorher stand der Zeiger auf s im 8-Byte-Slot und
           // der Lesepfad las daraus Muell. Dieselbe Schrittweite wie dort.
           self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xDF);                      // mov rdi, rbx
-          self.cg_e8(0x48); self.cg_e8(0x69); self.cg_e8(0xFF); self.cg_e32(lhsElemBytes);  // imul rdi, rdi, size
+          self.cg_e8(0x48); self.cg_e8(0x69); self.cg_e8(0xFF); self.cg_e32(self.cg_dynSchritt(lhsElemBytes));  // imul rdi, rdi, Schritt (#3383)
           self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x7C); self.cg_e8(0x38); self.cg_e8(0x10);  // lea rdi, [rax+rdi+16]
           self.cg_wertNachRsi(wrWertRdx);                                            // rsi = Quelle
           self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC1); self.cg_e32(lhsElemBytes);  // mov rcx, n
           self.cg_e8(0xF3); self.cg_e8(0xA4);                                        // rep movsb
-        } else if (lhsIsArray == 1 && lhsElemBytes > 8 && lhsFixedSize > 0) {
+        } else if (lhsIsArray == 1 && lhsElemBytes > 0 && lhsFixedSize > 0) {
           // #1612: Struct-Element — den INHALT in das vorhandene Objekt
           // kopieren. Ist der Slot noch leer (kein Objekt angelegt), bleibt es
           // beim Zeiger; das ist besser, als nach Adresse 0 zu schreiben.
@@ -38085,11 +38234,14 @@ pub type Codegen = class {
           // nach der Blockanlage). Bis 1.3.5G wurde der Fall gemeldet (#1256).
           var gElemTy: int64 := self.cg_nc0(gtNode);
           var gElemCls: int64 := 0 - 1;
-          if (gElemTy >= 0 && self.cg_nkind(gElemTy) == 60) {
-            gElemCls := self.cg_ensureStructLayout(self.cg_nsval(gElemTy), self.cg_nslen(gElemTy));
+          // #3383: `[N][M]S` -- der Elementtyp steckt eine Ebene tiefer.
+          var gLeaf: int64 := gElemTy;
+          if (gLeaf >= 0 && self.cg_nkind(gLeaf) == 101) { gLeaf := self.cg_nc0(gLeaf); }
+          if (gLeaf >= 0 && self.cg_nkind(gLeaf) == 60) {
+            gElemCls := self.cg_ensureStructLayout(self.cg_nsval(gLeaf), self.cg_nslen(gLeaf));
             if (gElemCls >= 0) {
-              poke64(self.globalElemType + gIdx * 16,     self.cg_nsval(gElemTy) as int64);
-              poke64(self.globalElemType + gIdx * 16 + 8, self.cg_nslen(gElemTy));
+              poke64(self.globalElemType + gIdx * 16,     self.cg_nsval(gLeaf) as int64);
+              poke64(self.globalElemType + gIdx * 16 + 8, self.cg_nslen(gLeaf));
             }
           }
           if (gRedundant != 0) {
@@ -38124,12 +38276,12 @@ pub type Codegen = class {
           aggKind := 2; aggElems := gN;
           // #3355: je Slot ein Objekt (nur STRUCT-Elemente; eine Klasse ist
           // eine Referenz und beginnt bei null, wie beim Local #1646).
-          if (gElemCls >= 0 && gRow == 0 && self.cg_istStructTyp(gElemCls) != 0) {
+          if (gElemCls >= 0 && self.cg_istStructTyp(gElemCls) != 0) {
             var gObjSz: int64 := (self.cg_classStructSize(gElemCls) + 7) / 8 * 8;
             if (gObjSz <= 0) { gObjSz := 8; }
-            var gObjBlk: int64 := self.cg_reserveData(gN * gObjSz);
+            var gObjBlk: int64 := self.cg_reserveData(gSlots * gObjSz);   // #3383: auch [N][M]S (N*M Objekte)
             var gSl: int64 := 0;
-            while (gSl < gN) {
+            while (gSl < gSlots) {
               self.cg_addPatch(aggBlock + 16 + gSl * 8, gObjBlk + gSl * gObjSz, 0, CG_PATCH_DATA_PTR);
               gSl := gSl + 1;
             }
