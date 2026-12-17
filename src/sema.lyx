@@ -3940,6 +3940,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     var sawDefault: int64 := 0;
     var alleKonst: int64 := 1;   // #1342
     var tcls: int64 := 0;
+    var fmtIdx: int64 := 0 - 1;   // #3425/#3435: Index des @formatstring-Parameters
     var pp: int64 := self.sn_c0(declNi);
     while (pp >= 0) {
       if (pc < 16) {
@@ -3947,6 +3948,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
         var cls: int64 := self._typeClass(ptid);
         if (cls > 0) { tcls := tcls | ((cls + 1) << (pc * 4)); }
       }
+      if (fmtIdx < 0 && (self.sn_iVal(pp) & SEMA_PARAM_FLAG_FORMAT) != 0) { fmtIdx := pc; }
       pc := pc + 1;
       if (self.sn_c1(pp) >= 0) {
         sawDefault := 1;
@@ -3979,6 +3981,11 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     // #3436: Bit 4 — @must_use. Bits 0-3 und 8-15 sind belegt; der Verwerfen-
     // Pruefer (_checkVerworfen) liest genau dieses Bit aus fnSigTab.
     if (self._mustUseAt(declNi) != 0) { flags := flags | 16; }
+    // #3435: Bit 24 (Wert 16777216) "@formatstring-Parameter", Bits 17-23 dessen Index (Wert 16 gehoert @must_use, #3436). Die Tabelle ist das
+    // EINZIGE, was eine importierte Funktion ueber die Modulgrenze hinweg verraet
+    // (_checkFormatstringImport); ohne diese Bits bliebe ein Aufruf aus einem anderen
+    // Modul ungeprueft. Index >= 127 passt nicht in die Bits: dann keine Angabe (fail-open).
+    if (fmtIdx >= 0 && fmtIdx < 127) { flags := flags | 16777216 | (fmtIdx << 17); }
     if (self.fnSigCount >= self.fnSigCap) {
       var nc: int64 := self.fnSigCap * 2;
       if (nc < 64) { nc := 64; }
@@ -6124,6 +6131,23 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     }
   }
 
+  // #3435: Aufruf einer IMPORTIERTEN Funktion mit @formatstring-Parameter. Die Angabe
+  // steht in der Signaturtabelle (_fnRecordSig, Bit 24 + Index in Bits 17-23), nicht
+  // am fremden Knoten. Mehrdeutig (gleicher Name, andere Stelligkeit) -> nicht beurteilt.
+  // sg: Eintrag der Signaturtabelle (oder -1), a0: erstes Argument des Aufrufs.
+  fn _checkFormatstringSig(sg: int64, a0: int64, nm: pchar, nl: int64): void {
+    if (sg < 0) { return; }
+    var b: int64 := self.fnSigTab + sg * 56;
+    var fl: int64 := peek64(b + 32);
+    if ((fl & 16777216) == 0) { return; }
+    var idx: int64 := (fl >> 17) & 127;
+    var rest: int64 := peek64(b + 24) - idx - 1;   // Parameter hinter dem Format
+    var a: int64 := a0;
+    var k: int64 := 0;
+    while (a >= 0 && k < idx) { a := self.sn_next(a); k := k + 1; }
+    if (a >= 0) { self._pruefeFormatLiteral(a, nm, nl, rest); }
+  }
+
   // #3311: Aufruf einer Funktion, deren Parameter mit @formatstring markiert
   // ist. Wie bei SymNodeIdx ueberhaupt gilt: ueber Modulgrenzen kann der Knoten
   // in einem fremden Baum liegen -- dann (Art oder Name stimmen nicht) wird
@@ -6132,8 +6156,13 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     var fi: int64 := self.Lookup(nm, nl);
     if (fi < 0 || self.SymKind(fi) != SYM_FUNC) { return; }
     var fd: int64 := self.SymNodeIdx(fi);
-    if (fd < 0 || self.sn_kind(fd) != SNK_FUNC_DECL) { return; }
-    if (self._strNEq(self.sn_sVal(fd), self.sn_sLen(fd), nm, nl) == 0) { return; }
+    // #3435: Knoten in einer fremden Unit (Index >= eigene Zahl oder anderer Name):
+    // der Signaturtabelle nach dem Namen fragen, sonst bliebe der Aufruf ungeprueft.
+    if (fd < 0 || fd >= self.pNodeCount || self.sn_kind(fd) != SNK_FUNC_DECL
+        || self._strNEq(self.sn_sVal(fd), self.sn_sLen(fd), nm, nl) == 0) {
+      self._checkFormatstringSig(self._fnFindSig(nm, nl), self.sn_c0(callNi), nm, nl);
+      return;
+    }
     var p: int64 := self.sn_c0(fd);
     var idx: int64 := 0;
     while (p >= 0 && self.sn_kind(p) == SNK_PARAM) {
@@ -10430,6 +10459,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     var ac: int64 := 0;
     var aa: int64 := self.sn_c1(callNi);
     while (aa >= 0) { ac := ac + 1; aa := self.sn_next(aa); }
+    self._checkFormatstringMethod(callNi, tNode, mname, mlen);   // #3435
 
     // Weg 1: die Klasse steht in DIESER Datei — dann liegt ihre Methodenliste
     // vor und ist die genauere Auskunft (Vorgabewerte, variadisch).
@@ -10470,6 +10500,19 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     if (ac < peek64(sgBase + 16) || ac > peek64(sgBase + 24)) {
       self._errorNodeName("falsche Argument-Anzahl im Methodenaufruf von", callNi, mname, mlen);
     }
+  }
+
+  // #3435: @formatstring an einer Methode. Die Signatur steht unter "Klasse_Methode" in
+  // der Tabelle, für eine Klasse dieser Datei wie für eine importierte. Vor Weg 1 gerufen,
+  // weil Weg 1 bei einer lokalen Klasse schon zurueckkehrt.
+  fn _checkFormatstringMethod(callNi: int64, tNode: int64, mname: pchar, mlen: int64): void {
+    var mlc: int64 := alloc(8);
+    if (mlc == 0) { return; }
+    var mangled: pchar := self._mangleMethode(self.sn_sVal(tNode), self.sn_sLen(tNode), mname, mlen, mlc);
+    var mangLen: int64 := peek64(mlc);
+    free(mlc, 8);
+    if (mangled == 0 as pchar) { return; }
+    self._checkFormatstringSig(self._fnFindSig(mangled, mangLen), self.sn_c1(callNi), mname, mlen);
   }
 
   fn _checkStaticMethodCall(callNi: int64, typeSi: int64, tname: pchar, tlen: int64): void {
