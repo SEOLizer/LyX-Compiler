@@ -198,5 +198,64 @@ schranke x86_64 - "$T/thr4.lyx" thr4 5000 "5000
 510000" "Wurf: defer genau einmal, Block im try, Array nach der Wurfstelle"
 fi
 
+# ---------------------------------------------------------------- Punkt 1 ----
+# Downcast: ein Objekt ohne VMT traegt keine Kennung, `dispose (b as Gross)` legte den
+# kleinen Block in die Freiliste der GROSSEN Klasse -- das naechste `new Gross` schrieb
+# dann in den Nachbarn. Jetzt kommt ein Block, dessen Groesse der Cast nicht verbuergt,
+# nirgends in eine Freiliste. Gegenseite: Upcast und gleiche Klasse recyceln weiter.
+TYP='type Basis = class { x: int64; fn Create() { self.x := 1; } };
+type Gross = class extends Basis { a: int64; b: int64; c: int64; d: int64; e: int64; fn Create() { self.x := 2; } };
+type Nachbar = class { v: int64; w: int64; fn Create() { self.v := 111; self.w := 222; } };
+'
+KOPF='    var b: Basis := new Basis();
+    var n: Nachbar := new Nachbar();
+'
+FUSS='    var g2: Gross := new Gross();
+    g2.a := 9; g2.b := 9; g2.c := 9; g2.d := 9; g2.e := 9;
+    PrintLn(n.v);
+    PrintLn(n.w);
+    return 0;
+}
+'
+printf '%s' "$TYP" > "$T/dc_var.lyx"; printf 'fn main(): int64 {\n%s    var g: Gross := b as Gross;\n    dispose g;\n%s' "$KOPF" "$FUSS" >> "$T/dc_var.lyx"
+printf '%s' "$TYP" > "$T/dc_cast.lyx"; printf 'fn main(): int64 {\n%s    dispose b as Gross;\n%s' "$KOPF" "$FUSS" >> "$T/dc_cast.lyx"
+printf '%s' "$TYP" > "$T/dc_zuw.lyx"; printf 'fn main(): int64 {\n%s    var g: Gross := new Gross();\n    g := b as Gross;\n    dispose g;\n%s' "$KOPF" "$FUSS" >> "$T/dc_zuw.lyx"
+cat > "$T/dc_auf.lyx" <<EOL
+$TYP
+fn main(): int64 {
+    var d: Gross := new Gross();
+    var a: int64 := d as int64;
+    dispose d as Basis;
+    var n: Basis := new Basis();
+    PrintLn(n as int64 == a);
+    var e: Gross := new Gross();
+    var a2: int64 := e as int64;
+    dispose e;
+    var f: Gross := new Gross();
+    PrintLn(f as int64 == a2);
+    var h: Basis := new Gross();
+    var a3: int64 := h as int64;
+    dispose h;
+    var i: Basis := new Basis();
+    PrintLn(i as int64 == a3);
+    return 0;
+}
+EOL
+for z in x86_64:- arm64:"${QEMU_ARM64:-}" riscv64:"${QEMU_RISCV64:-}"; do
+  tz="${z%%:*}"; em="${z#*:}"
+  if [ "$tz" = x86_64 ]; then [ "$(uname -m)" = "x86_64" ] || continue; em=-; fi
+  if [ -z "$em" ]; then echo "HINWEIS: kein qemu fuer $tz -- Punkt 1 dort nicht gemessen"; continue; fi
+  for n in dc_var:"Cast in Variable" dc_cast:"Cast als Operand" dc_zuw:"Cast in Zuweisung"; do
+    nm="${n%%:*}"; be="${n#*:}"
+    lauf "$tz" "$em" "$T/$nm.lyx" "$nm" || { nok "Downcast $be [$tz]" "$AUS"; continue; }
+    [ "$AUS" = "111
+222" ] && ok "Downcast $be [$tz]: Nachbar unberuehrt" || nok "Downcast $be [$tz]" "Nachbar: '$AUS'"
+  done
+  lauf "$tz" "$em" "$T/dc_auf.lyx" dc_auf || { nok "Upcast [$tz]" "$AUS"; continue; }
+  [ "$AUS" = "true
+true
+true" ] && ok "Upcast/gleiche Klasse/Basisvariable recyceln weiter [$tz]" || nok "Upcast [$tz]" "'$AUS'"
+done
+
 echo "$PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
