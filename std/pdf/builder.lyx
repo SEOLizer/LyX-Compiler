@@ -37,7 +37,7 @@ pub con PDF_DOC_CURFONTIDX:       int64 := 712;   // int64[64]: current font ind
 pub con PDF_DOC_CURFONTSIZE100:   int64 := 1224;  // int64[64]: current font size ×100 per page
 pub con PDF_DOC_CURTEXTCOLOR:     int64 := 1736;  // int64[64]: current text color per page
 //   color encoding: bits 63..48 = r100, bits 47..32 = g100, bits 31..16 = b100
-pub con PDF_DOC_SIZE:             int64 := 4128;  // extended for #3060 (file ID), #3364 (ENCEXT)
+pub con PDF_DOC_SIZE:             int64 := 4144;  // extended for #3060 (file ID), #3364 (ENCEXT)
 
 // Image fields (offsets 2248..2319, within the 4096-byte doc block)
 pub con PDF_INITIAL_IMAGE_CAP:  int64 := 16;
@@ -237,6 +237,8 @@ pub con PDF_DOC_ICCPROFID:        int64 := 4096;  // int64 ICC profile stream PD
 pub con PDF_DOC_OUTINTENTID:      int64 := 4104;  // int64 OutputIntent dict PDF object ID
 pub con PDF_DOC_ENCFID:           int64 := 4112;  // int64* 16-byte file ID (/ID), #3060
 pub con PDF_DOC_ENCEXT:           int64 := 4120;  // int64* 80 Byte: /UE (32) /OE (32) /Perms (16), nur AESV3 (#3364)
+pub con PDF_DOC_ENCURAW:          int64 := 4128;  // int64* 136 Byte: Laenge (8) + Roh-Benutzerkennwort bis 127 Byte (R6, #3377)
+pub con PDF_DOC_ENCORAW:          int64 := 4136;  // int64* 136 Byte: dito Eigentuemerkennwort
 
 // TT font record layout (240 bytes each)
 pub con PDF_TT_DATA:              int64 := 0;    // int64* raw TTF bytes (mmap'd)
@@ -888,6 +890,10 @@ pub fn PdfFree(doc: int64): void {
   if (encExt != 0) { free(encExt, 80); }
   var encFid: int64 := peek64(doc + PDF_DOC_ENCFID);
   if (encFid != 0) { free(encFid, 16); }
+  var encUraw: int64 := peek64(doc + PDF_DOC_ENCURAW);
+  if (encUraw != 0) { free(encUraw, 136); }
+  var encOraw: int64 := peek64(doc + PDF_DOC_ENCORAW);
+  if (encOraw != 0) { free(encOraw, 136); }
 
   // Free form field name/value strings and buffer (WP-PDF-18)
   var formCount6: int64 := peek64(doc + PDF_DOC_FORMCOUNT);
@@ -1179,7 +1185,7 @@ fn _pdfWriteOutlineRoot(out: int64, pos: int64, xrefs: int64, buf: int64, count:
 }
 
 // Write "/PageLabels << /Nums [...] >>" inline into the Catalog dict.
-fn _pdfWritePageLabels(out: int64, pos: int64, buf: int64, count: int64): int64 {
+fn _pdfWritePageLabels(out: int64, pos: int64, buf: int64, count: int64, doc: int64): int64 {
   pos := pdfStr(out, pos, " /PageLabels << /Nums [");
   var li: int64 := 0;
   while (li < count) {
@@ -1198,7 +1204,7 @@ fn _pdfWritePageLabels(out: int64, pos: int64, buf: int64, count: int64): int64 
     }
     if (peek64(lrec + PDF_LABEL_PREFIXBUF) != 0) {
       pos := pdfStr(out, pos, " /P ");
-      pos := _pdfEscStr(out, pos, peek64(lrec + PDF_LABEL_PREFIXBUF));
+      pos := _pdfEscStr(out, pos, peek64(lrec + PDF_LABEL_PREFIXBUF), doc, 1);   // Katalog = Objekt 1
     }
     pos := pdfStr(out, pos, " >>");
     li += 1;
@@ -1386,19 +1392,14 @@ fn _pdfMetaField(out: int64, pos: int64, key: pchar, src: int64, maxLen: int64):
   return pos;
 }
 
-// Write (escaped PDF literal string) from a NUL-terminated raw buffer.
-fn _pdfEscStr(out: int64, pos: int64, src: int64): int64 {
-  poke8(out + pos, 40); pos := pos + 1;
-  var i: int64 := 0;
-  while (1 == 1) {
-    var c: int64 := peek8(src + i);
-    if (c == 0) { break; }
-    if (c == 40 || c == 41 || c == 92) { poke8(out + pos, 92); pos := pos + 1; }
-    poke8(out + pos, c); pos := pos + 1;
-    i += 1;
-  }
-  poke8(out + pos, 41); pos := pos + 1;
-  return pos;
+// Zeichenkette aus einem NUL-terminierten Rohpuffer als PDF-String fuer Objekt
+// objId: maskiertes Literal, bei Verschluesselung verschluesselter Hex-String
+// (#3377: vorher stand sie im Klartext, ein Betrachter entschluesselte Muell).
+// src == 0 ergibt "()".
+fn _pdfEscStr(out: int64, pos: int64, src: int64, doc: int64, objId: int64): int64 {
+  var n: int64 := 0;
+  if (src != 0) { while (peek8(src + n) != 0) { n += 1; } }
+  return _pdfEncStr(out, pos, src, n, doc, objId);
 }
 
 // Map transition type constant to PDF /S name string.
@@ -1417,13 +1418,13 @@ fn _pdfTransName(t: int64): pchar {
 }
 
 // Write " /Dests << /Names [...] >>" — the inner named-dest entry for the /Names dict.
-fn _pdfWriteDestsTree(out: int64, pos: int64, buf: int64, count: int64, pageIds: int64): int64 {
+fn _pdfWriteDestsTree(out: int64, pos: int64, buf: int64, count: int64, pageIds: int64, doc: int64): int64 {
   pos := pdfStr(out, pos, " /Dests << /Names [");
   var ndi: int64 := 0;
   while (ndi < count) {
     var nrec: int64 := buf + ndi * PDF_NAMEDEST_RECSIZE;
     if (ndi > 0) { poke8(out + pos, 32); pos := pos + 1; }
-    pos := _pdfEscStr(out, pos, peek64(nrec + PDF_NAMEDEST_NAMEBUF));
+    pos := _pdfEscStr(out, pos, peek64(nrec + PDF_NAMEDEST_NAMEBUF), doc, 1);
     pos := pdfStr(out, pos, " [");
     pos := pdfRef(out, pos, arrGet(pageIds, peek64(nrec + PDF_NAMEDEST_PAGEIDX)));
     pos := pdfStr(out, pos, " /XYZ null null null]");
@@ -1434,13 +1435,13 @@ fn _pdfWriteDestsTree(out: int64, pos: int64, buf: int64, count: int64, pageIds:
 }
 
 // Write " /EmbeddedFiles << /Names [...] >>" — the inner attachment entry for the /Names dict.
-fn _pdfWriteEmbedTree(out: int64, pos: int64, buf: int64, count: int64, baseId: int64): int64 {
+fn _pdfWriteEmbedTree(out: int64, pos: int64, buf: int64, count: int64, baseId: int64, doc: int64): int64 {
   pos := pdfStr(out, pos, " /EmbeddedFiles << /Names [");
   var ai: int64 := 0;
   while (ai < count) {
     var arec: int64 := buf + ai * PDF_ATTACH_RECSIZE;
     if (ai > 0) { poke8(out + pos, 32); pos := pos + 1; }
-    pos := _pdfEscStr(out, pos, peek64(arec + PDF_ATTACH_NAMEBUF));
+    pos := _pdfEscStr(out, pos, peek64(arec + PDF_ATTACH_NAMEBUF), doc, 1);
     poke8(out + pos, 32); pos := pos + 1;
     pos := pdfRef(out, pos, baseId + ai * 2 + 1);
     ai += 1;
@@ -1697,28 +1698,6 @@ fn _pdfEncryptStream(doc: int64, objId: int64, buf: int64, len: int64): void {
 // #3364: AES (AESV2 = V4/R4, AESV3 = V5/R6)
 // ============================================================================
 
-// Laenge des Kennworts hinter _pdfPadPwd: das kleinste L, ab dem der Rest des
-// 32-Byte-Puffers die Auffuellung ist (32, wenn keiner). R6 rechnet mit dem
-// Kennwort OHNE Auffuellung.
-// shortcut: Kennwoerter ueber 32 Byte werden von PdfSetUserPassword schon gekuerzt
-// (R6 erlaubt 127); ein Kennwort, das auf einen Anfang der Auffuellung endet, wird
-// zu kurz erkannt. Upgrade: Rohkennwort mit Laenge im Dokument ablegen.
-fn _pdfRawPwdLen(padded: int64): int64 {
-  var pad: pchar := _pdfPadStr();
-  var l: int64 := 0;
-  while (l < 32) {
-    var same: int64 := 1;
-    var j: int64 := l;
-    while (j < 32) {
-      if (peek8(padded + j) != (StrCharAt(pad, j - l) & 0xFF)) { same := 0; break; }
-      j += 1;
-    }
-    if (same == 1) { return l; }
-    l += 1;
-  }
-  return 32;
-}
-
 // 1 bei Erfolg: n Zufallsbytes.
 fn _pdfRand(buf: int64, n: int64): int64 {
   if (RandBytesExact(buf, n) == n) { return 1; }
@@ -1798,18 +1777,15 @@ fn _pdfPrepareAes256(doc: int64): void {
   var z: int64 := 0; while (z < 16) { poke8(zeroIv + z, 0); z += 1; }
   if (_pdfRand(fkey, 32) == 0 || _pdfRand(salts, 32) == 0) { return; }
   // salts: Uvalidation 0..7, Ukey 8..15, Ovalidation 16..23, Okey 24..31
-  var upwdBuf: int64 := peek64(doc + PDF_DOC_ENCUPWD);
-  var opwdBuf: int64 := peek64(doc + PDF_DOC_ENCOPWD);
+  // Roh-Kennwoerter (bis 127 Byte); ohne Eigentuemerkennwort gilt das Benutzerkennwort (wie bei R3).
+  var uraw: int64 := peek64(doc + PDF_DOC_ENCURAW);
+  var oraw: int64 := peek64(doc + PDF_DOC_ENCORAW);
   var ul: int64 := 0;
-  var ol: int64 := 0;
-  var ub: int64 := alloc(32); var ob: int64 := alloc(32);
-  if (ub == 0 || ob == 0) { return; }
-  if (upwdBuf != 0) { ul := _pdfRawPwdLen(upwdBuf); var q: int64 := 0; while (q < ul) { poke8(ub + q, peek8(upwdBuf + q)); q += 1; } }
-  ol := ul;
-  var q2: int64 := 0; while (q2 < ul) { poke8(ob + q2, peek8(ub + q2)); q2 += 1; }
-  if (opwdBuf != 0) {   // ohne Eigentuemerkennwort gilt das Benutzerkennwort (wie bei R3)
-    ol := _pdfRawPwdLen(opwdBuf); var q3: int64 := 0; while (q3 < ol) { poke8(ob + q3, peek8(opwdBuf + q3)); q3 += 1; }
-  }
+  var ub: int64 := uraw + 8;
+  if (uraw != 0) { ul := peek64(uraw); }
+  var ol: int64 := ul;
+  var ob: int64 := ub;
+  if (oraw != 0) { ol := peek64(oraw); ob := oraw + 8; }
   // /U = Hash(upw, Uval) + Uval + Ukey ; /UE = AES-256-CBC(Hash(upw, Ukey), fkey)
   _pdfHash2B(ub, ul, salts, 0, 0, work);
   var i: int64 := 0;
@@ -1836,7 +1812,7 @@ fn _pdfPrepareAes256(doc: int64): void {
   poke64(doc + PDF_DOC_ENCUKEY, uKey);
   poke64(doc + PDF_DOC_ENCEXT, ext);
   poke64(doc + PDF_DOC_ENCREADY, 1);
-  free(salts, 32); free(work, 64); free(ik, 32); free(zeroIv, 16); free(ub, 32); free(ob, 32);
+  free(salts, 32); free(work, 64); free(ik, 32); free(zeroIv, 16);
 }
 
 // Verschluesselt len Byte ab src fuer Objekt objId (Strom oder Zeichenkette).
@@ -1898,7 +1874,7 @@ fn _pdfHexAt(out: int64, pos: int64, src: int64, n: int64): int64 {
 
 // Encrypt string bytes and write as hex <..> to output buffer. Returns new pos.
 fn _pdfEncStr(out: int64, pos: int64, src: int64, len: int64, doc: int64, objId: int64): int64 {
-  if (peek64(doc + PDF_DOC_ENCFKEY) != 0 && src != 0 && len > 0) {
+  if (_pdfEncOn(doc) != 0 && src != 0 && len > 0) {
     var lb: int64 := alloc(8);
     if (lb == 0) { return pos; }
     var enc: int64 := _pdfEncBlob(doc, objId, src, len, lb);
@@ -1914,6 +1890,54 @@ fn _pdfEncStr(out: int64, pos: int64, src: int64, len: int64, doc: int64, objId:
   while (fi < len) { var fc: int64 := peek8(src+fi); if(fc==40||fc==41||fc==92){poke8(out+pos,92);pos:=pos+1;} poke8(out+pos,fc);pos:=pos+1;fi:=fi+1; }
   poke8(out+pos, 41); pos:=pos+1;
   return pos;
+}
+
+// 1, wenn dieses Dokument gerade verschluesselt geschrieben wird (#3377).
+fn _pdfEncOn(doc: int64): int64 {
+  if (peek64(doc + PDF_DOC_ENCTYPE) == PDF_ENC_NONE) { return 0; }
+  if (peek64(doc + PDF_DOC_ENCREADY) == 0) { return 0; }
+  if (peek64(doc + PDF_DOC_ENCFKEY) == 0) { return 0; }
+  return 1;
+}
+
+// Laenge von len Strombytes nach der Verschluesselung (RC4 gleich, AES 16 Byte IV
+// plus aufgefuellte Bloecke) -- steht vor den Bytes im /Length (#3377).
+fn _pdfEncLen(doc: int64, len: int64): int64 {
+  if (len <= 0 || _pdfEncOn(doc) == 0) { return len; }
+  if (peek64(doc + PDF_DOC_ENCTYPE) == PDF_ENC_RC4_128) { return len; }
+  return 16 + AESEncryptOutputSize(len);
+}
+
+// Schreibt len Strombytes fuer Objekt objId, verschluesselt wenn aktiv; belegt
+// genau _pdfEncLen Byte. Scheitert die Verschluesselung, stehen Nullbytes gleicher
+// Laenge da -- nie der Klartext (#3364).
+fn _pdfEncBytes(out: int64, pos: int64, doc: int64, objId: int64, src: int64, len: int64): int64 {
+  if (len <= 0) { return pos; }
+  if (_pdfEncOn(doc) == 0) { return pdfBytes(out, pos, src, len); }
+  var lb: int64 := alloc(8);
+  var enc: int64 := 0;
+  if (lb != 0) { enc := _pdfEncBlob(doc, objId, src, len, lb); }
+  if (enc == 0) {
+    var n: int64 := _pdfEncLen(doc, len);
+    var z: int64 := 0; while (z < n) { poke8(out + pos + z, 0); z += 1; }
+    if (lb != 0) { free(lb, 8); }
+    return pos + n;
+  }
+  var el: int64 := peek64(lb);
+  pos := pdfBytes(out, pos, enc, el);
+  free(enc, el); free(lb, 8);
+  return pos;
+}
+
+// Strom, dessen Rumpf schon bei out+bodyPos steht (Laenge erst danach bekannt):
+// schreibt Kopf "<< /Length n >>\nstream\n" nach pos (muss mindestens 48 Byte
+// vor bodyPos liegen), dann den ggf. verschluesselten Rumpf und "\nendstream".
+fn _pdfPutBodyStream(out: int64, pos: int64, doc: int64, objId: int64, bodyPos: int64, bodyLen: int64): int64 {
+  pos := pdfStr(out, pos, "<< /Length ");
+  pos := pdfInt(out, pos, _pdfEncLen(doc, bodyLen));
+  pos := pdfStr(out, pos, " >>\nstream\n");
+  pos := _pdfEncBytes(out, pos, doc, objId, out + bodyPos, bodyLen);
+  return pdfStr(out, pos, "\nendstream");
 }
 
 // PDF standard password padding string (32 bytes, Algorithm 2 step 1).
@@ -2093,21 +2117,33 @@ fn _pdfPrepareEncryption(doc: int64): void {
 // WP-PDF-17: Public API — call before PdfSave
 // ============================================================================
 
-// Set user password (required for opening the document; max 32 bytes).
+// Roh-Kennwort fuer R6 (#3377): ISO 32000-2 erlaubt bis 127 Byte (UTF-8); die
+// aufgefuellte 32-Byte-Form gilt nur fuer R2-R4. Puffer: Laenge (8) + Bytes.
+fn _pdfStoreRawPwd(doc: int64, field: int64, pwd: pchar): void {
+  var b: int64 := peek64(doc + field);
+  if (b == 0) { b := alloc(136); if (b == 0) { return; } poke64(doc + field, b); }
+  var n: int64 := 0;
+  while (n < 127 && peek8(pwd as int64 + n) != 0) { poke8(b + 8 + n, peek8(pwd as int64 + n)); n += 1; }
+  poke64(b, n);
+}
+
+// Set user password (required for opening the document; RC4/AES-128 max 32 bytes, AES-256 max 127).
 pub fn PdfSetUserPassword(doc: int64, pwd: pchar): void {
   if (doc == 0 || pwd == 0) { return; }
   var buf: int64 := peek64(doc + PDF_DOC_ENCUPWD);
   if (buf == 0) { buf := alloc(32); if (buf==0){return;} poke64(doc + PDF_DOC_ENCUPWD, buf); }
   _pdfPadPwd(pwd, buf);  // Algorithmus 2, Schritt 1
+  _pdfStoreRawPwd(doc, PDF_DOC_ENCURAW, pwd);
   poke64(doc + PDF_DOC_ENCREADY, 0);  // invalidate cached keys
 }
 
-// Set owner password (required for editing rights; max 32 bytes).
+// Set owner password (required for editing rights; RC4/AES-128 max 32 bytes, AES-256 max 127).
 pub fn PdfSetOwnerPassword(doc: int64, pwd: pchar): void {
   if (doc == 0 || pwd == 0) { return; }
   var buf: int64 := peek64(doc + PDF_DOC_ENCOPWD);
   if (buf == 0) { buf := alloc(32); if (buf==0){return;} poke64(doc + PDF_DOC_ENCOPWD, buf); }
   _pdfPadPwd(pwd, buf);  // Algorithmus 2, Schritt 1
+  _pdfStoreRawPwd(doc, PDF_DOC_ENCORAW, pwd);
   poke64(doc + PDF_DOC_ENCREADY, 0);
 }
 
@@ -2351,12 +2387,16 @@ pub fn PdfSave(doc: int64, path: pchar): int64 {
   // --- Object 1: Catalog ---
   poke64(xrefs + 1 * 8, pos);
   pos := pdfStr(out, pos, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R");
+  if (encType == PDF_ENC_AES256 && encReady != 0) {
+    // R6 steht nicht in ISO 32000-1: Adobe-Erweiterung Stufe 8 (#3377)
+    pos := pdfStr(out, pos, " /Extensions << /ADBE << /BaseVersion /1.7 /ExtensionLevel 8 >> >>");
+  }
   if (outlineCount > 0) {
     pos := pdfStr(out, pos, " /Outlines ");
     pos := pdfRef(out, pos, outlineRootId);
   }
   if (labelCount > 0) {
-    pos := _pdfWritePageLabels(out, pos, labelBuf, labelCount);
+    pos := _pdfWritePageLabels(out, pos, labelBuf, labelCount, doc);
   }
   if ((viewFlags & PDF_VIEW_FULLSCREEN) != 0) {
     pos := pdfStr(out, pos, " /PageMode /FullScreen");
@@ -2387,10 +2427,10 @@ pub fn PdfSave(doc: int64, path: pchar): int64 {
   if (namedestCount > 0 || attachCount > 0) {
     pos := pdfStr(out, pos, " /Names <<");
     if (namedestCount > 0) {
-      pos := _pdfWriteDestsTree(out, pos, namedestBuf, namedestCount, pageIds);
+      pos := _pdfWriteDestsTree(out, pos, namedestBuf, namedestCount, pageIds, doc);
     }
     if (attachCount > 0) {
-      pos := _pdfWriteEmbedTree(out, pos, attachBuf, attachCount, attachBaseId);
+      pos := _pdfWriteEmbedTree(out, pos, attachBuf, attachCount, attachBaseId, doc);
     }
     pos := pdfStr(out, pos, " >>");
   }
@@ -2474,9 +2514,9 @@ pub fn PdfSave(doc: int64, path: pchar): int64 {
       pos := pdfStr(out, pos, " /ColorSpace /DeviceRGB");
     }
     pos := pdfStr(out, pos, " /BitsPerComponent 8 /Filter /FlateDecode /Length ");
-    pos := pdfInt(out, pos, imgLen);
+    pos := pdfInt(out, pos, _pdfEncLen(doc, imgLen));
     pos := pdfStr(out, pos, " >>\nstream\n");
-    pos := pdfBytes(out, pos, imgBuf, imgLen);
+    pos := _pdfEncBytes(out, pos, doc, imgId, imgBuf, imgLen);
     pos := pdfStr(out, pos, "\nendstream");
     pos := pdfObjFtr(out, pos);
 
@@ -2528,15 +2568,15 @@ pub fn PdfSave(doc: int64, path: pchar): int64 {
     }
     if (xzbuf != 0 && xzlen > 0) {
       pos := pdfStr(out, pos, " /Filter /FlateDecode /Length ");
-      pos := pdfInt(out, pos, xzlen);
+      pos := pdfInt(out, pos, _pdfEncLen(doc, xzlen));
       pos := pdfStr(out, pos, " >>\nstream\n");
-      pos := pdfBytes(out, pos, xzbuf, xzlen);
+      pos := _pdfEncBytes(out, pos, doc, xobjId, xzbuf, xzlen);
       free(xzbuf, zlibMaxOutputSize(xlen));
     } else {
       pos := pdfStr(out, pos, " /Length ");
-      pos := pdfInt(out, pos, xlen);
+      pos := pdfInt(out, pos, _pdfEncLen(doc, xlen));
       pos := pdfStr(out, pos, " >>\nstream\n");
-      if (xbuf != 0 && xlen > 0) { pos := pdfBytes(out, pos, xbuf, xlen); }
+      if (xbuf != 0 && xlen > 0) { pos := _pdfEncBytes(out, pos, doc, xobjId, xbuf, xlen); }
     }
     pos := pdfStr(out, pos, "\nendstream");
     pos := pdfObjFtr(out, pos);
@@ -2633,18 +2673,18 @@ pub fn PdfSave(doc: int64, path: pchar): int64 {
         poke64(xrefs + apYes * 8, pos);
         pos := pdfObjHdr(out, pos, apYes);
         pos := pdfStr(out, pos, "<< /Type /XObject /Subtype /Form /BBox [0 0 1 1] /Length ");
-        pos := pdfInt(out, pos, apYesLen);
+        pos := pdfInt(out, pos, _pdfEncLen(doc, apYesLen));
         pos := pdfStr(out, pos, " >>\nstream\n");
-        pos := pdfStr(out, pos, apYesContent);
+        pos := _pdfEncBytes(out, pos, doc, apYes, apYesContent as int64, apYesLen);
         pos := pdfStr(out, pos, "\nendstream");
         pos := pdfObjFtr(out, pos);
         // Emit /Off AP
         poke64(xrefs + apOff * 8, pos);
         pos := pdfObjHdr(out, pos, apOff);
         pos := pdfStr(out, pos, "<< /Type /XObject /Subtype /Form /BBox [0 0 1 1] /Length ");
-        pos := pdfInt(out, pos, apOffLen);
+        pos := pdfInt(out, pos, _pdfEncLen(doc, apOffLen));
         pos := pdfStr(out, pos, " >>\nstream\n");
-        pos := pdfStr(out, pos, apOffContent);
+        pos := _pdfEncBytes(out, pos, doc, apOff, apOffContent as int64, apOffLen);
         pos := pdfStr(out, pos, "\nendstream");
         pos := pdfObjFtr(out, pos);
       }
@@ -2659,11 +2699,9 @@ pub fn PdfSave(doc: int64, path: pchar): int64 {
       var rgName:  int64 := peek64(rgrec + PDF_RG_NAMEBUF);
       poke64(xrefs + rgObjId * 8, pos);
       pos := pdfObjHdr(out, pos, rgObjId);
-      pos := pdfStr(out, pos, "<< /FT /Btn /Ff 32768 /T (");
-      // Write group name
-      var rgni: int64 := 0;
-      while (1 == 1) { var rgnc: int64 := peek8(rgName+rgni); if (rgnc==0){break;} poke8(out+pos,rgnc); pos:=pos+1; rgni:=rgni+1; }
-      pos := pdfStr(out, pos, ") /V /Off /Kids [");
+      pos := pdfStr(out, pos, "<< /FT /Btn /Ff 32768 /T ");
+      pos := _pdfEscStr(out, pos, rgName, doc, rgObjId);   // #3377: maskiert und verschluesselt
+      pos := pdfStr(out, pos, " /V /Off /Kids [");
       // List all radio button widget refs in this group
       var rbj: int64 := 0;
       while (rbj < formCount) {
@@ -2713,17 +2751,18 @@ pub fn PdfSave(doc: int64, path: pchar): int64 {
       pos := pdfReal100(out, pos, fwy2);
       pos := pdfStr(out, pos, "]");
       // Field name /T
-      pos := pdfStr(out, pos, " /T (");
-      if (fwnam != 0) { var tni: int64 := 0; while(1==1){var tnc:int64:=peek8(fwnam+tni);if(tnc==0){break;}poke8(out+pos,tnc);pos:=pos+1;tni:=tni+1;} }
-      pos := pdfStr(out, pos, ")");
+      pos := pdfStr(out, pos, " /T ");
+      pos := _pdfEscStr(out, pos, fwnam, doc, fwobj);
       // Page reference /P
       pos := pdfStr(out, pos, " /P ");
       pos := pdfRef(out, pos, arrGet(pageIds, fwpg));
       // Type-specific fields
       if (fwtype == PDF_FORM_TEXT) {
-        pos := pdfStr(out, pos, " /DA (/F0 10 Tf 0 g) /V (");
-        if (fwval != 0) { var dvi: int64 := 0; while(1==1){var dvc:int64:=peek8(fwval+dvi);if(dvc==0){break;}poke8(out+pos,dvc);pos:=pos+1;dvi:=dvi+1;} }
-        pos := pdfStr(out, pos, ") /MK << /BC [0 0 0] /BG [1 1 1] >>");
+        pos := pdfStr(out, pos, " /DA ");
+        pos := _pdfEncStr(out, pos, "/F0 10 Tf 0 g"c as int64, 13, doc, fwobj);
+        pos := pdfStr(out, pos, " /V ");
+        pos := _pdfEscStr(out, pos, fwval, doc, fwobj);
+        pos := pdfStr(out, pos, " /MK << /BC [0 0 0] /BG [1 1 1] >>");
       } else if (fwtype == PDF_FORM_CHECKBOX) {
         var checked: int64 := peek64(fwrec + PDF_FORM_FLAGS);
         var apYes:   int64 := peek64(fwrec + PDF_FORM_AP_YES);
@@ -2756,9 +2795,9 @@ pub fn PdfSave(doc: int64, path: pchar): int64 {
           var oip: int64 := fwval;
           var oic: int64 := 0;
           while (oic < itemCount) {
-            pos := pdfStr(out, pos, " (");
-            while (peek8(oip) != 0) { poke8(out+pos, peek8(oip)); pos:=pos+1; oip:=oip+1; }
-            pos := pdfStr(out, pos, ")");
+            poke8(out + pos, 32); pos := pos + 1;
+            pos := _pdfEscStr(out, pos, oip, doc, fwobj);
+            while (peek8(oip) != 0) { oip := oip + 1; }
             oip += 1;  // skip NUL separator
             oic += 1;
           }
@@ -3140,7 +3179,7 @@ pub fn PdfSave(doc: int64, path: pchar): int64 {
       pos := pdfReal100(out, pos, ay2);
       pos := pdfStr(out, pos, "] /Border [0 0 0] /A << /S /URI /URI ");
       if (adata1 != 0) {
-        pos := _pdfEscStr(out, pos, adata1);
+        pos := _pdfEscStr(out, pos, adata1, doc, annotId);
       } else {
         pos := pdfStr(out, pos, "()");
       }
@@ -3157,11 +3196,11 @@ pub fn PdfSave(doc: int64, path: pchar): int64 {
       pos := pdfStr(out, pos, "] /Open false");
       if (adata2 != 0) {
         pos := pdfStr(out, pos, " /T ");
-        pos := _pdfEscStr(out, pos, adata2);
+        pos := _pdfEscStr(out, pos, adata2, doc, annotId);
       }
       if (adata1 != 0) {
         pos := pdfStr(out, pos, " /Contents ");
-        pos := _pdfEscStr(out, pos, adata1);
+        pos := _pdfEscStr(out, pos, adata1, doc, annotId);
       }
     } else if (atype == 3) {
       pos := pdfStr(out, pos, " /Subtype /Link /Rect [");
@@ -3191,7 +3230,7 @@ pub fn PdfSave(doc: int64, path: pchar): int64 {
       poke64(xrefs + (outlineRootId + 1 + oi) * 8, pos);
       pos := pdfObjHdr(out, pos, outlineRootId + 1 + oi);
       pos := pdfStr(out, pos, "<< /Title ");
-      pos := _pdfEscStr(out, pos, peek64(orec + PDF_OUTLINE_TITLEBUF));
+      pos := _pdfEscStr(out, pos, peek64(orec + PDF_OUTLINE_TITLEBUF), doc, outlineRootId + 1 + oi);
       pos := pdfStr(out, pos, " /Parent ");
       if (peek64(orec + PDF_OUTLINE_PARENT) < 0) {
         pos := pdfRef(out, pos, outlineRootId);
@@ -3220,15 +3259,15 @@ pub fn PdfSave(doc: int64, path: pchar): int64 {
     poke64(xrefs + attSId * 8, pos);
     pos := pdfObjHdr(out, pos, attSId);
     pos := pdfStr(out, pos, "<< /Type /EmbeddedFile /Length ");
-    pos := pdfInt(out, pos, attDLen);
+    pos := pdfInt(out, pos, _pdfEncLen(doc, attDLen));
     pos := pdfStr(out, pos, " >>\nstream\n");
-    pos := pdfBytes(out, pos, attData, attDLen);
+    pos := _pdfEncBytes(out, pos, doc, attSId, attData, attDLen);
     pos := pdfStr(out, pos, "\nendstream");
     pos := pdfObjFtr(out, pos);
     poke64(xrefs + attFsId * 8, pos);
     pos := pdfObjHdr(out, pos, attFsId);
     pos := pdfStr(out, pos, "<< /Type /Filespec /F ");
-    pos := _pdfEscStr(out, pos, attName);
+    pos := _pdfEscStr(out, pos, attName, doc, attFsId);
     pos := pdfStr(out, pos, " /EF << /F ");
     pos := pdfRef(out, pos, attSId);
     pos := pdfStr(out, pos, " >> >>");
@@ -3245,7 +3284,7 @@ pub fn PdfSave(doc: int64, path: pchar): int64 {
     poke64(xrefs + lyrObjId * 8, pos);
     pos := pdfObjHdr(out, pos, lyrObjId);
     pos := pdfStr(out, pos, "<< /Type /OCG /Name ");
-    pos := _pdfEscStr(out, pos, lyrName);
+    pos := _pdfEscStr(out, pos, lyrName, doc, lyrObjId);
     pos := pdfStr(out, pos, " >>");
     pos := pdfObjFtr(out, pos);
     lyrI += 1;
@@ -3294,9 +3333,9 @@ pub fn PdfSave(doc: int64, path: pchar): int64 {
     poke64(xrefs + xmpObjId * 8, pos);
     pos := pdfObjHdr(out, pos, xmpObjId);
     pos := pdfStr(out, pos, "<< /Type /Metadata /Subtype /XML /Length ");
-    pos := pdfInt(out, pos, xmpLen);
+    pos := pdfInt(out, pos, _pdfEncLen(doc, xmpLen));
     pos := pdfStr(out, pos, " >>\nstream\n");
-    pos := pdfBytes(out, pos, xmpData, xmpLen);
+    pos := _pdfEncBytes(out, pos, doc, xmpObjId, xmpData, xmpLen);
     pos := pdfStr(out, pos, "\nendstream");
     pos := pdfObjFtr(out, pos);
   }
@@ -3358,11 +3397,11 @@ pub fn PdfSave(doc: int64, path: pchar): int64 {
     var fontData:    int64 := ttData;
     if (subLen > 0) { fontDataLen := subLen; fontData := subBuf; }
     pos := pdfStr(out, pos, "<< /Length ");
-    pos := pdfInt(out, pos, fontDataLen);
+    pos := pdfInt(out, pos, _pdfEncLen(doc, fontDataLen));
     pos := pdfStr(out, pos, " /Length1 ");
     pos := pdfInt(out, pos, fontDataLen);
     pos := pdfStr(out, pos, " >>\nstream\n");
-    pos := pdfBytes(out, pos, fontData, fontDataLen);
+    pos := _pdfEncBytes(out, pos, doc, ttFid, fontData, fontDataLen);
     pos := pdfStr(out, pos, "\nendstream");
     pos := pdfObjFtr(out, pos);
 
@@ -3386,19 +3425,12 @@ pub fn PdfSave(doc: int64, path: pchar): int64 {
     var cmap1: pchar := "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def /CMapName /Adobe-Identity-UCS def /CMapType 2 def 1 begincodespacerange <0000> <FFFF> endcodespacerange "c;
     var cmap2: pchar := "beginbfchar\n"c;
     var cmap3: pchar := "endbfchar\nendcmap CMap currentdict end end\n"c;
-    // Count mappings (glyph→unicode for used glyphs)
-    var mapCount: int64 := 0;
-    if (ttGused != 0) {
-      var gii: int64 := 1;  // skip glyph 0 (notdef)
-      while (gii < ttNG && gii < 65536) {
-        if ((peek8(ttGused + (gii >> 3)) >> (gii & 7)) & 1 != 0) { mapCount := mapCount + 1; }
-        gii += 1;
-      }
-    }
-    var cmapLen: int64 := StrLen(cmap1) + StrLen(cmap2) + mapCount * 24 + StrLen(cmap3);
-    pos := pdfStr(out, pos, "<< /Length ");
-    pos := pdfInt(out, pos, cmapLen);
-    pos := pdfStr(out, pos, " >>\nstream\n");
+    // Rumpf zuerst nach tuBody erzeugen: seine Laenge (und, verschluesselt, die
+    // Strombytes) steht erst danach fest -- die Vorabrechnung mapCount * 24 war
+    // ohnehin zu gross (je Eintrag stehen nur 14 Byte da).
+    var tuHead: int64 := pos;
+    var tuBody: int64 := pos + 64;
+    pos := tuBody;
     pos := pdfStr(out, pos, cmap1);
     pos := pdfStr(out, pos, cmap2);
     // Write glyph→unicode mappings: <glyphId> <unicodeCodepoint>
@@ -3463,13 +3495,17 @@ pub fn PdfSave(doc: int64, path: pchar): int64 {
       }
     }
     pos := pdfStr(out, pos, cmap3);
-    pos := pdfStr(out, pos, "\nendstream");
+    pos := _pdfPutBodyStream(out, tuHead, doc, ttTuId, tuBody, pos - tuBody);
     pos := pdfObjFtr(out, pos);
 
     // CIDFont (CIDFontType2)
     poke64(xrefs + ttCidId * 8, pos);
     pos := pdfObjHdr(out, pos, ttCidId);
-    pos := pdfStr(out, pos, "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /DejaVuSans /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor ");
+    pos := pdfStr(out, pos, "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /DejaVuSans /CIDSystemInfo << /Registry ");
+    pos := _pdfEncStr(out, pos, "Adobe"c as int64, 5, doc, ttCidId);
+    pos := pdfStr(out, pos, " /Ordering ");
+    pos := _pdfEncStr(out, pos, "Identity"c as int64, 8, doc, ttCidId);
+    pos := pdfStr(out, pos, " /Supplement 0 >> /FontDescriptor ");
     pos := pdfRef(out, pos, ttDescId);
     pos := pdfStr(out, pos, " /DW 1000 /CIDToGIDMap /Identity >>");
     pos := pdfObjFtr(out, pos);
