@@ -151,7 +151,7 @@ EOF
 alle_ziele "munmap liefert 0 bei Erfolg und einen Fehler bei schiefer Adresse" "$TMP/rueck.lyx" 42
 
 echo
-echo "--- dispose gibt weiterhin NICHTS frei (wie auf x86) ---"
+echo "--- dispose gibt keinen Systemaufruf ab: das Objekt bleibt lesbar (Freiliste) ---"
 #
 # IRO_FREE kommt auch aus `dispose`, dort ohne Laenge. Die Backends erzeugen
 # dann keinen Systemaufruf — vorher setzten sie einen ab, der nur scheitern
@@ -161,10 +161,12 @@ echo "--- dispose gibt weiterhin NICHTS frei (wie auf x86) ---"
 # Seit #3203 gibt x86 Objekte in eine Freiliste zurueck; ein freigegebenes
 # Objekt bleibt dort bis zum naechsten `new` gleicher Groesse lesbar (nur das
 # erste Wort, das Folgewort der Liste, ist ueberschrieben -- hier liegt `v` auf
-# Offset 8). Wer den IR-Weg freigeben laesst, haelt diesen Fall am besten mit.
+# Offset 8). Seit #3387 haelt auch der IR-Weg die Objekte in einer Freiliste
+# (kein munmap): das erste Wort ist dort ebenfalls das Listenwort, darum steht
+# vor `v` ein Fuellfeld. Der Test misst weiter: kein Systemaufruf, kein Absturz.
 cat > "$TMP/disp.lyx" <<'EOF'
 unit main;
-type K = class { v: int64; };
+type K = class { a: int64; v: int64; };
 fn main(): int64 {
   var k: K := new K();
   k.v := 7;

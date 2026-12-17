@@ -267,11 +267,22 @@ var v: int64 := c.get();                // Instance: instance.method()
 - ✅ **Heap-Allokation**: `new ClassName()` allokiert Klasseninstanzen auf dem Heap
 - ✅ **Konstruktoren mit Argumenten**: `new ClassName(args)` ruft `Create`-Methode auf
 - ✅ **Destruktoren**: `dispose expr` ruft `Destroy()` auf und gibt Speicher frei
-  (nach 1.3.5G, #3203, **nur x86-64**): ein Objekt (Bezeichner oder Cast) einer Klasse bis 512 Byte geht in eine
-  Freiliste seiner Groessenklasse; `new` holt es dort wieder heraus, GENULLT. Groessere Klassen,
-  Feld-/Index-Operanden und die IR-Ziele (arm64, riscv64, lyxos, ...) geben noch nichts zurueck.
+  (nach 1.3.5G #3203, erweitert #3387): ein Objekt einer Klasse (Bezeichner, Cast, Feld `dispose self.next`,
+  Index `dispose liste[i]`, Aufruf `dispose Hole()`) geht in eine Freiliste seiner Groessenklasse; `new` holt es
+  dort wieder heraus, GENULLT. Auf x86-64 sind das 16..512 Byte genau, darueber die Zweierpotenzen bis 1 MiB
+  (`new` rundet dort auf); auf den IR-Zielen (arm64, riscv64, lyxos, wasm32) gibt es jede Groesse bis zur
+  Arena-Grenze. Kein Objekt ueber den Binop-Ausdruck (Ergebnistyp eines ueberladenen Operators ist nicht
+  sicher bestimmbar), und kein Wert-Struct.
+  **Voraussetzung**: die STATISCHE Klasse des Operanden ist die echte Klasse des Objekts oder eine ihrer
+  Basisklassen. Ein Downcast auf eine GROESSERE Klasse als das echte Objekt (`x as Gross`, obwohl `x` ein
+  `Klein` ist) legt den Block in die falsche Groessenklasse -- ein spaeteres `new Gross` bekaeme zu wenig
+  Speicher. Das wird nicht abgefangen: Objekte ohne virtuelle Methode tragen keine Typkennung.
   `dispose` auf einem lokalen Array (`[N]T`, `array<T>`) gibt den Block per munmap frei (nicht auf win64)
-  und setzt die Variable auf 0.
+  und setzt die Variable auf 0. Ein Heap-Array (`[N]T` ab 2 KiB, `array<T>` ohne Startwert), das den Rahmen
+  nicht verlaesst (nur `v[i]`, `len(v)`, `push(v, x)`, `pop(v)`, `dispose v`), wird auch ohne `dispose` am
+  Ende seines Blocks zurueckgegeben (x86-64: auch bei return/break/continue; IR-Ziele: Blockende und return).
+  Die Elementobjekte eines `[N]Klasse` werden NICHT mit freigegeben (ein Slot kann auf ein fremdes Objekt
+  zeigen); sie liegen im Bump-Block in Klassengroesse und lassen sich einzeln mit `dispose a[i]` abgeben.
 - ✅ **super-Keyword**: `super.method()` für Aufruf von Basisklassenmethoden
 - ✅ **Globale Variablen**: `var`/`let` auf Top-Level mit Data-Segment-Speicherung
 - ✅ **Random Builtins**: `Random()` und `RandomSeed()` für Pseudo-Zufallszahlen (LCG)

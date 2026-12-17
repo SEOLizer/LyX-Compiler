@@ -696,21 +696,27 @@ con CG_VEC_BLOCK: int64 := 160;
 // und Abbild muessen dieselbe Zelle sehen, sonst faengt ein Abbild den Wurf
 // eines Wirts mit der falschen Kennung.
 con CG_EXN_TYP: int64 := 168;
-// #3203: data[176..431]: Freilisten von `new`/`dispose`, eine Zelle je
-// Groessenklasse (Objektgroesse / 16 - 1, also 16..512 Byte). Jede Zelle haelt
+// #3203: data[176..519]: Freilisten von `new`/`dispose`, eine Zelle je
+// Groessenklasse (Objektgroesse / 16 - 1, also 16..512 Byte; #3387: dahinter
+// die Zweierpotenzen 1 KiB..1 MiB). Jede Zelle haelt
 // den Kopf einer einfach verketteten Liste freigegebener Objekte (das erste
 // Wort des Objekts ist der Zeiger auf das naechste), 0 = leer, 1 = gesperrt
 // (Treiber haelt die Zelle gerade, siehe cg_emitFreiPop/cg_emitFreiPush).
 // Im reservierten Vorspann, weil sie SCHREIBBAR sind und der Wirt sie mit
 // jedem eingebundenen Abbild teilen muss (#2146 Stufe C3), wie der Bump-Heap.
 con CG_FREI_TAB: int64 := 176;
-con CG_FREI_KLASSEN: int64 := 32;
+// #3387: 32 exakte Klassen (16..512 Byte) und dahinter 11 Zweierpotenz-Klassen
+// (1 KiB..1 MiB): ein groesseres Objekt wird beim `new` UND beim `dispose` auf
+// die naechste Zweierpotenz aufgerundet (cg_freiKlasse), damit der Block der
+// Klasse passt. Vorher kamen Klassen > 512 Byte nie zurueck.
+con CG_FREI_KLASSEN: int64 := 43;
 con CG_FREI_MAX: int64 := 512;
+con CG_FREI_GROSS_MAX: int64 := 1048576;
 // #3202: groesste Nutzlast (Byte) eines `[N]T`, das statt per mmap im Rahmen
 // liegt. Unter einer Seite bleiben, damit unter Windows keine Stapelsonde
 // noetig wird, und klein genug, dass Rekursion den Stapel nicht aufzehrt.
 con CG_FRAME_ARR_MAX: int64 := 2048;
-con CG_RES_DATEN_ENDE: int64 := 432;
+con CG_RES_DATEN_ENDE: int64 := 520;
 
 // #1971: Groesse eines Eintrags in `ress` (siehe Feld).
 pub con CG_RES_SZ: int64 := 56;
@@ -1224,6 +1230,7 @@ pub type Codegen = class {
   conIsU64: int64;     // #2889: 1 = Konstante vom Typ uint64
   localElemNarrow: int64;  // #2889: cg_narrowKindOf des Elementtyps
   localFrameArr:   int64;  // #3202: 1 = das Array `[N]T` liegt im RAHMEN (nicht per mmap)
+  arrPushOk:       int64;  // #3387: 1 = cg_arrFlucht lasse `push(a, x)`/`pop(a)` auf dem Array zu (Freigabe am Blockende)
   curBodyNode:     int64;  // #3202: Rumpf der Funktion, die gerade uebersetzt wird (Fluchtanalyse)
   localElemU64: int64;   // #2889: 1 = Elementtyp des lokalen Arrays ist uint64
   conIsBool: int64;    // #3208: 1 = Konstante vom Typ bool
@@ -13605,6 +13612,11 @@ pub type Codegen = class {
       var rest: int64 := groesse % 16;
       if (rest != 0) { groesse := groesse + (16 - rest); }
     }
+    // #3387: grosse Klassen auf die Zweierpotenz ihrer Freilistenklasse heben
+    // (cg_dispFreiGroesse rechnet dasselbe).
+    var freiK: int64 := 0;
+    if (classIdx >= 0) { freiK := self.cg_freiKlasse(groesse); }
+    if (freiK > 0) { groesse := freiK; }
     // Blockgroesse: 64 KB, oder das Objekt selbst, wenn es groesser ist
     // (auf ganze Seiten aufgerundet).
     var block: int64 := 65536;
@@ -13618,7 +13630,7 @@ pub type Codegen = class {
     // Objekt unbekannter Groesse (4096 Byte, Ausweichfall) geht nie in eine
     // Liste und holt auch keines daraus.
     var freiPD: int64 := 0 - 1;
-    if (classIdx >= 0 && groesse <= CG_FREI_MAX) {
+    if (classIdx >= 0 && freiK > 0) {
       freiPD := self.cg_emitFreiPop(groesse);
     }
     self.cg_emitBumpAtomar(groesse, block);
@@ -13668,6 +13680,14 @@ pub type Codegen = class {
         if (k == CGN_FIELD
             && ((self.cg_nslen(cur) == 3 && self.cg_seq(self.cg_nsval(cur), 3, "len"c, 3))
                 || (self.cg_nslen(cur) == 6 && self.cg_seq(self.cg_nsval(cur), 6, "length"c, 6)))) { erlaubt := 1; }
+        // #3387: fuer die Freigabe am Blockende (cg_arrImplFrei) sind auch
+        // `push(a, x)` und `pop(a)` (und `a.push(x)`) harmlos: push waechst den
+        // Block, gibt den alten selbst frei und schreibt den neuen Zeiger in
+        // den Local -- der Block bleibt der des Locals. Fuer die Rahmenlage
+        // (#3202) bleibt es eine Flucht, dort darf nichts wachsen.
+        if (self.arrPushOk != 0 && k == CGN_CALL && self.cg_nival(cur) <= 1
+            && ((self.cg_nslen(cur) == 4 && self.cg_seq(self.cg_nsval(cur), 4, "push"c, 4))
+                || (self.cg_nslen(cur) == 3 && self.cg_seq(self.cg_nsval(cur), 3, "pop"c, 3)))) { erlaubt := 1; }
         if (erlaubt != 0) {
           c0 := self.cg_nnext(c0);   // weitere Argumente von len(...) (sollte keine geben)
         }
@@ -13706,10 +13726,15 @@ pub type Codegen = class {
     if (op < 0) { return 0; }
     var k: int64 := self.cg_nkind(op);
     // Nur Formen, bei denen cg_exprClassName das Objekt meint und nicht ein
-    // Array von Objekten oder ein Rechenergebnis. Feld und Index gehoeren
-    // nicht dazu, solange nicht gemessen ist, dass sie Elementtypen sauber
-    // trennen (ein Feld `T[]` traegt T als Typnamen).
-    if (k != CGN_IDENT && k != CGN_CAST) { return 0; }
+    // Array von Objekten oder ein Rechenergebnis.
+    // #3387: Feld (`dispose self.next`), Index (`dispose liste[i]`) und Aufruf
+    // (`dispose Hole()`) gehoeren dazu -- gemessen, dass ein Feld `T[]`/`Array<T>`
+    // den Typnamen "Array" und damit KEINE Klasse traegt (cg_getFieldClassIdx),
+    // ein Array-Local schon vorher abgefangen wird (cg_dispArrayLocal) und ein
+    // Wert-Struct unten ausscheidet. Nicht dazu gehoert der Binop: sein
+    // Ergebnistyp (ueberladener Operator) ist nicht der des linken Operanden,
+    // cg_exprClassName raet dort.
+    if (k != CGN_IDENT && k != CGN_CAST && k != CGN_FIELD && k != CGN_INDEX && k != CGN_CALL) { return 0; }
     var ci: int64 := self.cg_exprClassName(op);
     if (ci < 0) { return 0; }
     if (self.cg_istWertStruct(ci) != 0) { return 0; }
@@ -13719,8 +13744,7 @@ pub type Codegen = class {
     if (g < 8) { g := 8; }
     var rest: int64 := g % 16;
     if (rest != 0) { g := g + (16 - rest); }
-    if (g > CG_FREI_MAX) { return 0; }
-    return g;
+    return self.cg_freiKlasse(g);
   }
 
   // #3203: rax = Zeiger auf ein lokales Array (aus cg_genExpr). Block per
@@ -13732,13 +13756,18 @@ pub type Codegen = class {
   // mit dem Rahmen. Element-OBJEKTE eines `[N]Klasse` gehoeren dem Array nicht
   // verlaesslich (Slots koennen auf fremde Objekte zeigen) und bleiben stehen.
   fn cg_emitArrayFrei(op: int64) {
-    var li: int64 := self.cg_findLocalIdx(self.cg_nsval(op), self.cg_nslen(op));
+    self.cg_emitArrayFreiLi(self.cg_findLocalIdx(self.cg_nsval(op), self.cg_nslen(op)));
+  }
+
+  // #3387: derselbe Rumpf ueber den Index des Locals -- die Freigabe am
+  // Blockende (cg_genDeferEintrag) hat keinen Knoten. rax = Zeiger.
+  fn cg_emitArrayFreiLi(li: int64) {
     if (peek8(self.localFrameArr + li) != 0) { return; }
     // win64: dort gibt es fuer munmap keinen Gegenpart (der Rumpf ersetzt mmap
     // durch einen VirtualAlloc-Helfer, #1678) -- ein roher Syscall waere ein
     // Schuss ins Blaue. Dort bleibt es bei der Belegung ohne Freigabe.
     if (self.msAbi != 0) { return; }
-    var off: int64 := self.cg_findLocal(self.cg_nsval(op), self.cg_nslen(op));
+    var off: int64 := peek64(self.locals + li * CG_LOCAL_SZ + CG_LOCAL_OFF_RBPOFF);
     self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);                    // test rax, rax
     var pNull: int64 := self.cg_bumpVor(0x84);                               // jz ueberspringen
     self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x30);                    // mov rsi, [rax]  (cap)
@@ -13755,7 +13784,26 @@ pub type Codegen = class {
   // #3203: Zelle der Freiliste fuer Objekte der Groesse `groesse` (Vielfaches
   // von 16, 16..CG_FREI_MAX).
   fn cg_freiZelle(groesse: int64): int64 {
+    if (groesse > CG_FREI_MAX) {
+      // #3387: Zweierpotenz-Klassen hinter den 32 exakten
+      var gz: int64 := 0;
+      var gp: int64 := 1024;
+      while (gp < groesse) { gp := gp * 2; gz += 1; }
+      return CG_FREI_TAB + (32 + gz) * 8;
+    }
     return CG_FREI_TAB + (groesse / 16 - 1) * 8;
+  }
+
+  // #3387: Groesse der Freilistenklasse fuer ein Objekt von `g` Byte (schon auf
+  // 16 gerundet), 0 = keine Klasse (zu gross). Bis 512 Byte die Groesse selbst,
+  // darueber die naechste Zweierpotenz bis 1 MiB. `new` und `dispose` muessen
+  // dasselbe rechnen -- sonst bekaeme ein neues Objekt einen zu kleinen Block.
+  fn cg_freiKlasse(g: int64): int64 {
+    if (g <= CG_FREI_MAX) { return g; }
+    var p: int64 := 1024;
+    while (p < g) { p := p * 2; }
+    if (p > CG_FREI_GROSS_MAX) { return 0; }
+    return p;
   }
 
   // #3203: ein freigegebenes Objekt der Groesse `groesse` aus der Freiliste
@@ -26855,6 +26903,7 @@ pub type Codegen = class {
       // Die Merkung localIsArray steht hier schon; sie allein sagt aber nichts
       // ueber die Groesse — deshalb zaehlt zusaetzlich, dass keine feste
       // Groesse vermerkt ist (die hat ihren eigenen Zweig weiter unten).
+      var implFrei: int64 := 0;   // #3387: Heap-Array, das am Blockende zurueckgegeben werden darf
       var dynNoInit: int64 := 0;
       if (init < 0 && peek8(self.localIsArray + localIdx) != 0
           && peek64(self.localArraySize + localIdx * 8) == 0) { dynNoInit := 1; }
@@ -26965,6 +27014,7 @@ pub type Codegen = class {
         // sonst beim ersten Aufruf anlegt (cap=1024, len=0). `push` findet den
         // Zeiger danach gesetzt vor und ueberspringt seinen Allokationszweig.
         self.cg_emitEmptyDynArray(self.cg_dynSchritt(self.cg_dynElemBytesOfTypeNode(typeNode)));   // #3383
+        implFrei := 1;   // #3387
       } else {
         // Fixed-size array (int64[N]): heap-allocate N*8 bytes
         var fixedSz: int64 := peek64(self.localArraySize + localIdx * 8);
@@ -27050,18 +27100,10 @@ pub type Codegen = class {
             self.cg_e8(0x48); self.cg_e8(0x31); self.cg_e8(0xC0);  // xor rax, rax
             self.cg_pushRax();                                     // [rsp] = i = 0
             var loopTop: int64 := self.codeLen;
-            // mmap(0, 4096, PROT_RW, MAP_ANON, -1, 0) → rax = Objekt
-            self.cg_movRaxImm(0);    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC7);
-            self.cg_movRaxImm(4096); self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC6);
-            self.cg_movRaxImm(3);    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC2);
-            self.cg_movRaxImm(34);
-            self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xC2);  // mov r10, rax
-            self.cg_e8(0x4D); self.cg_e8(0x31); self.cg_e8(0xC0);  // xor r8, r8
-            self.cg_e8(0x49); self.cg_e8(0xFF); self.cg_e8(0xC8);  // dec r8 → -1
-            self.cg_e8(0x4D); self.cg_e8(0x31); self.cg_e8(0xC9);  // xor r9, r9
-            self.cg_movRaxImm(9);
-            self.cg_e8(0x0F); self.cg_e8(0x05);                     // syscall
-            self.cg_emitMmapGeprueft();   // #2144
+            // #3387: das Objekt kommt aus dem Bump-Block in SEINER Groesse (mit
+            // Freiliste, genullt) -- wie `new`. Bis 1.3.5H war es ein eigener mmap
+            // zu 4096 Byte je Slot: ein `[100]Klasse` kostete 400 KB je Aufruf.
+            self.cg_emitNewBump(elemCls);   // rax = Objekt
             // mov rbx, [rsp+8] (base); mov rcx, [rsp] (i);
             // mov [rbx+rcx*8+16], rax — hinter dem {cap,len}-Kopf
             self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x5C); self.cg_e8(0x24); self.cg_e8(0x08);
@@ -27077,6 +27119,9 @@ pub type Codegen = class {
             self.cg_popRax();                                      // i verwerfen
             self.cg_popRax();                                      // rax = base
           }
+          // #3387: ein Array von Wert-Structs behaelt seinen Block (Zeiger darauf
+          // koennten ueber `x := a[i]` entstehen); sonst am Blockende zurueck.
+          if (elemCls < 0 || self.cg_istWertStruct(elemCls) == 0) { implFrei := 1; }
         } else {
         // WP-10d: auto-allocate struct locals (NK_TYPE_NAME=60, vmtDataOff==-1)
         // #1095: Ein struct-Local wird ohne `new` angelegt. Die Bedingung hing
@@ -27179,6 +27224,7 @@ pub type Codegen = class {
         }
       } else {
         self.cg_storeRax(off);
+        if (implFrei != 0) { self.cg_arrImplFrei(localIdx, name, nlen); }   // #3387
       }
 
     } else if (k == CGN_ASSIGN) {
@@ -28684,6 +28730,53 @@ pub type Codegen = class {
   // Die Argumente kommen wie auf den anderen beiden Wegen (cg_emitDefers,
   // cg_emitDefersDownTo) aus den bei der Anmeldung gesicherten Slots (#1030)
   // -- die drei muessen uebereinstimmen.
+  // #3387: Eintrag der Aufschubliste ausfuehren. >= -1: ein Anweisungsknoten
+  // (`defer`). <= -2: eine VORGEMERKTE FREIGABE des lokalen Arrays mit dem Index
+  // -e - 2 (cg_arrImplFrei) -- sie laeuft an denselben Stellen wie ein `defer`:
+  // Blockende, return, break/continue (loopDeferMark), throw im selben Rahmen.
+  fn cg_genDeferEintrag(e: int64) {
+    if (e <= 0 - 2) {
+      var li: int64 := 0 - e - 2;
+      self.cg_loadRax(peek64(self.locals + li * CG_LOCAL_SZ + CG_LOCAL_OFF_RBPOFF));
+      self.cg_emitArrayFreiLi(li);
+      return;
+    }
+    self.cg_genStmt(e);
+  }
+
+  // #3387: Ein lokales Heap-Array (`[N]T` ab 2 KiB oder `array<T>` ohne
+  // Startwert), das den Rahmen nicht verlaesst (cg_arrFlucht mit push/pop),
+  // wird am Ende seines Blocks zurueckgegeben -- auch bei return, break und
+  // continue. Bis 1.3.5H blieb jeder Block bis zum Programmende belegt:
+  // 100.000 Aufrufe einer Funktion mit `var v: [1000]int64;` kosteten 800 MB.
+  // Ohne `dispose` im Quelltext, denn ein vergessenes ist hier der Normalfall.
+  // Eine ausdrueckliche Freigabe davor ist harmlos: cg_emitArrayFreiLi nullt den
+  // Local, der zweite Lauf sieht null. Nicht erfasst: ein Wurf, der den Rahmen
+  // verlaesst (dort laeuft nur, was der Landepunkt eines `defer` abarbeitet).
+  fn cg_arrImplFrei(localIdx: int64, name: pchar, nlen: int64) {
+    if (self.msAbi != 0 || self.curBodyNode < 0) { return; }
+    self.arrPushOk := 1;
+    var fl: int64 := self.cg_arrFlucht(self.curBodyNode, name, nlen, 0, 0);
+    self.arrPushOk := 0;
+    if (fl != 0) { return; }
+    self.cg_deferEintragAnmelden(0 - localIdx - 2);
+  }
+
+  // Eintrag in die Aufschubliste, samt Landepunkt (#1334) -- wie CGN_DEFER.
+  fn cg_deferEintragAnmelden(e: int64) {
+    if (self.deferCount >= self.deferCap) { self.cg_deferPufferWachsen(); }
+    if (self.deferCount < self.deferCap) {
+      poke64(self.deferBuf + self.deferCount * 8, e);
+      self.deferCount += 1;
+      if (self.deferCount > self.deferMaxCount) { self.deferMaxCount := self.deferCount; }
+      if (self.deferDepthSlot != 0) {
+        self.cg_emitDeferThunk(self.deferCount - 1);
+        self.cg_movRaxImm(self.deferCount);
+        self.cg_storeRax(self.deferDepthSlot);
+      }
+    }
+  }
+
   fn cg_emitDeferThunk(idx: int64) {
     var slot: int64 := peek64(self.deferThunkOff + idx * 8);
     if (slot == 0) {
@@ -28703,7 +28796,7 @@ pub type Codegen = class {
     self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xEC); self.cg_e8(0x08);  // sub rsp,8
     var savedReplay: int64 := self.dfReplay;
     self.dfReplay := 1;
-    self.cg_genStmt(peek64(self.deferBuf + idx * 8));
+    self.cg_genDeferEintrag(peek64(self.deferBuf + idx * 8));
     self.dfReplay := savedReplay;
     self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC4); self.cg_e8(0x08);  // add rsp,8
     self.cg_e8(0xC3);                                            // ret
@@ -28730,7 +28823,7 @@ pub type Codegen = class {
       // setzt dfReplay dort ebenso.
       var savedReplay: int64 := self.dfReplay;
       self.dfReplay := 1;                      // #1030 / #2380
-      self.cg_genStmt(peek64(self.deferBuf + i * 8));
+      self.cg_genDeferEintrag(peek64(self.deferBuf + i * 8));
       self.dfReplay := savedReplay;
       i -= 1;
     }
@@ -28753,7 +28846,7 @@ pub type Codegen = class {
     while (i >= mark) {
       var savedReplay: int64 := self.dfReplay;
       self.dfReplay := 1;                      // #1030
-      self.cg_genStmt(peek64(self.deferBuf + i * 8));
+      self.cg_genDeferEintrag(peek64(self.deferBuf + i * 8));
       self.dfReplay := savedReplay;
       i -= 1;
     }
@@ -38885,6 +38978,7 @@ pub type Codegen = class {
     self.localElemU64     := alloc(self.localCap);   // #2889
     self.localElemNarrow  := alloc(self.localCap);   // #2889
     self.localFrameArr    := alloc(self.localCap);   // #3202
+    self.arrPushOk        := 0;                      // #3387
     self.curBodyNode      := 0 - 1;
     self.localMapStrKey   := alloc(self.localCap);   // #1291
     // WP-3.1: per-local redundant flag

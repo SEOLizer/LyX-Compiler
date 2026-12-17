@@ -1558,6 +1558,13 @@ pub type IRLower = class {
   deferBuf:   int64;
   deferCount: int64;
   deferCap:   int64;
+  // #3387: Freigaben lokaler Arrays am Blockende (siehe _arrImplFrei). Ein Eintrag
+  // in deferBuf ist dann NEGATIV: -(Nummer + 2) in arrFreiTab, je Eintrag
+  // {Slot, Art (1 fest [N]T aus der Freiliste, 2 dynamisch), Groesse}.
+  arrBody:    int64;   // Rumpf der gerade gesenkten Funktion fuer die Fluchtanalyse, -1 = keine
+  arrFreiTab: int64;
+  arrFreiN:   int64;
+  arrFreiCap: int64;
 
   // WP-2.1: Generic monomorphization support
   // Override function name used by _addFunc when lowering a specialization
@@ -1910,6 +1917,10 @@ pub type IRLower = class {
     self.deferCap   := 32;
     self.deferBuf   := alloc(32 * 8);
     self.deferCount := 0;
+    self.arrBody    := 0 - 1;   // #3387
+    self.arrFreiCap := 32;
+    self.arrFreiTab := alloc(32 * 24);
+    self.arrFreiN   := 0;
     // WP-2.1: generics
     self.overrideFuncName    := 0;
     self.overrideFuncNameLen := 0;
@@ -13259,7 +13270,17 @@ pub type IRLower = class {
             var vdP: int64 := 0 - 1;
             // WP-ALIGN: @align(n) → Boundary aus iv-Bits 8+ (n direkt gespeichert); imm der ALLOC.
             var vdAlign: int64 := (self.nodeIVal(stmt) >> 8) & 0xFFFFFF;
-            if vdAlign <= 16 {
+            // #3387: ein Array, das die Funktion nicht verlassen kann, kommt aus der
+            // Freiliste und geht am Blockende dorthin zurueck (_arrFreiAnmelden).
+            var vdImpl: int64 := 0;
+            if vdAlign <= 16 && self.arrBody >= 0 && self._wertStructBytes(self.nodeC0(vdType)) == 0
+               && (16 + vdN * 8) <= 262144
+               && self._arrFlucht(self.arrBody, self.nodeSVal(stmt), self.nodeSLen(stmt), 0, 0, 0) == 0 {
+              vdImpl := 1;
+            }
+            if vdImpl != 0 {
+              vdP := self._objAlloc((16 + vdN * 8 + 15) / 16 * 16);
+            } else if vdAlign <= 16 {
               // #2157: aus der Arena (16-Byte-ausgerichtet) statt mmap je Aufruf.
               vdP := self._arenaAlloc(16 + vdN * 8);
             } else {
@@ -13279,6 +13300,7 @@ pub type IRLower = class {
             var vdEs: int64 := self._wertStructBytes(self.nodeC0(vdType));
             if vdEs > 0 { self._arrFrischeObjekte(vdP, vdN, vdEs); }
             self.irAddInstrDirect(IRO_STORE_LOCAL, vdSlot, vdP, -1, 0);
+            if vdImpl != 0 { self._arrFreiAnmelden(vdSlot, 1, (16 + vdN * 8 + 15) / 16 * 16); }
           }
         }
         // #1835: dasselbe fuer `var r: TStruct;`. Der Array-Fall daneben bekam
@@ -13314,6 +13336,13 @@ pub type IRLower = class {
                     && (self.seq(self.nodeSVal(vdType), self.nodeSLen(vdType), "Array", 5)
                         || self.seq(self.nodeSVal(vdType), self.nodeSLen(vdType), "array", 5)))) {
           self.irAddInstrDirect(IRO_STORE_LOCAL, vdSlot, self._konst(0), -1, 0);
+          // #3387: der Block entsteht erst im ersten push (IRO_ALLOC) und geht am
+          // Blockende zurueck, wenn der Name den Rahmen nicht verlaesst. Dieser
+          // Zweig steht in der else-if-Kette -- dort einhaengen, nicht davor.
+          if self.arrBody >= 0
+             && self._arrFlucht(self.arrBody, self.nodeSVal(stmt), self.nodeSLen(stmt), 0, 0, 1) == 0 {
+            self._arrFreiAnmelden(vdSlot, 2, 0);
+          }
         }
         else if vdType >= 0 {
           var vdSd: int64 := self._typeNodeToDecl(vdType);
@@ -13417,14 +13446,115 @@ pub type IRLower = class {
   // Block Lowering
   // ------------------------------------------------------------------
   
+  // #3387: Eintrag der Aufschubliste senken. >= 0: der Knoten eines `defer`.
+  // < 0: Freigabe eines lokalen Arrays (_arrImplFrei).
+  fn _deferEintrag(e: int64) {
+    if e >= 0 { self.lowerStmt(e); return; }
+    var rec: int64 := self.arrFreiTab + (0 - e - 2) * 24;
+    var slot: int64 := peek64(rec);
+    var art: int64 := peek64(rec + 8);
+    if art == 1 {
+      // festes `[N]T`: der Block kam aus _objAlloc, geht in dieselbe Freiliste
+      self._objFrei(slot, peek64(rec + 16));
+    } else {
+      // dynamisches Array (push): Block aus IRO_ALLOC, Laenge (cap + 2) * 8 steht
+      // im Kopf. Null (nie gepusht) bleibt liegen.
+      var lEnde: int64 := self.genLabel();
+      self.irAddInstrDirect(IRO_BR_FALSE, -1, slot, -1, lEnde);
+      var cap: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_LOAD_FIELD, cap, slot, 0, 0);
+      var cap2: int64 := self._t1Rechnung(IRO_ADD, cap, self._konst(2));
+      var bytes: int64 := self._t1Rechnung(IRO_SHL, cap2, self._konst(3));
+      var fr: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_FREE, fr, slot, bytes, 0);
+      self.irAddInstrDirect(IRO_STORE_LOCAL, slot, self._konst(0), -1, 0);
+      self.irEmitLabel(lEnde);
+    }
+  }
+
+  // #3387: Ein lokales Array, das den Rahmen nicht verlassen kann, wird am Ende
+  // seines Blocks (und bei return) zurueckgegeben -- wie x86 (cg_arrImplFrei,
+  // cg_genDeferEintrag); die beiden muessen uebereinstimmen. Bis 1.3.5H blieb
+  // jedes `var v: [N]T;` in der Arena (48 Byte je Aufruf bei N = 4) und jedes
+  // `array<T>` als mmap-Block bis zum Programmende liegen.
+  // art 1 = festes Array (Groesse = Bytes des Blocks), 2 = dynamisch ohne Startwert.
+  // Nicht erfasst: break/continue und ein Wurf, der die Funktion verlaesst (dort
+  // laeuft die Freigabe nicht) -- das Array bleibt dann wie bisher liegen.
+  fn _arrFreiAnmelden(slot: int64, art: int64, groesse: int64) {
+    if self.arrFreiN >= self.arrFreiCap {
+      var nc: int64 := self.arrFreiCap * 2;
+      var nb: int64 := alloc(nc * 24);
+      memcpy(nb, self.arrFreiTab, self.arrFreiN * 24);
+      self.arrFreiTab := nb;
+      self.arrFreiCap := nc;
+    }
+    var rec: int64 := self.arrFreiTab + self.arrFreiN * 24;
+    poke64(rec, slot);
+    poke64(rec + 8, art);
+    poke64(rec + 16, groesse);
+    if self.deferCount >= self.deferCap {
+      var dc: int64 := self.deferCap * 2;
+      var db: int64 := alloc(dc * 8);
+      memcpy(db, self.deferBuf, self.deferCount * 8);
+      free(self.deferBuf, self.deferCap * 8);
+      self.deferBuf := db; self.deferCap := dc;
+    }
+    poke64(self.deferBuf + self.deferCount * 8, 0 - self.arrFreiN - 2);
+    self.deferCount += 1;
+    self.arrFreiN += 1;
+  }
+
+  // 1 = der Name `nm` kann die Funktion verlassen (oder: nicht sicher), 0 = nein.
+  // Dieselbe Aufzaehlung wie cg_arrFlucht (x86): erlaubt sind `nm[i]`, `len(nm)`,
+  // `nm.len`/`nm.length`, `dispose nm` und -- fuer dynamische Arrays --
+  // `push(nm, x)`/`pop(nm)`; jede andere Stelle, in der der Name vorkommt, ist eine
+  // Flucht, ebenso alles in Lambda, verschachtelter Funktion, asm und unter `@`.
+  fn _arrFlucht(ni: int64, nm: pchar, nl: int64, tiefe: int64, strikt: int64, pushOk: int64): int64 {
+    var cur: int64 := ni;
+    if tiefe > 200 { return 1; }
+    while cur >= 0 {
+      var k: int64 := self.nodeKind(cur);
+      var heisst: int64 := 0;
+      if self.nodeSLen(cur) == nl && (self.nodeSVal(cur) as int64) != 0
+         && self.seq(self.nodeSVal(cur), nl, nm, nl) { heisst := 1; }
+      var st: int64 := strikt;
+      if k == NK_CLOSURE || k == NK_FUNC_DECL || k == NK_ASM { st := 1; }
+      if k == NK_UNOP && self.nodeIVal(cur) == 111 { st := 1; }
+      if heisst != 0 && k != NK_VAR_DECL && k != NK_CON_DECL { return 1; }
+      var c0: int64 := self.nodeC0(cur);
+      var c1: int64 := self.nodeC1(cur);
+      var c2: int64 := self.nodeC2(cur);
+      var c3: int64 := self.nodeC3(cur);
+      if st == 0 && c0 >= 0 && self.nodeKind(c0) == NK_IDENT
+         && self.nodeSLen(c0) == nl && self.seq(self.nodeSVal(c0), nl, nm, nl) {
+        var erlaubt: int64 := 0;
+        if k == NK_INDEX || k == NK_DISPOSE { erlaubt := 1; }
+        if k == NK_CALL && self.nodeIVal(cur) == 0 && self.nodeSLen(cur) == 3
+           && self.seq(self.nodeSVal(cur), 3, "len"c, 3) { erlaubt := 1; }
+        if k == NK_FIELD
+           && ((self.nodeSLen(cur) == 3 && self.seq(self.nodeSVal(cur), 3, "len"c, 3))
+               || (self.nodeSLen(cur) == 6 && self.seq(self.nodeSVal(cur), 6, "length"c, 6))) { erlaubt := 1; }
+        if pushOk != 0 && k == NK_CALL && self.nodeIVal(cur) <= 1
+           && ((self.nodeSLen(cur) == 4 && self.seq(self.nodeSVal(cur), 4, "push"c, 4))
+               || (self.nodeSLen(cur) == 3 && self.seq(self.nodeSVal(cur), 3, "pop"c, 3))) { erlaubt := 1; }
+        if erlaubt != 0 { c0 := self.nodeNext(c0); }
+      }
+      if self._arrFlucht(c0, nm, nl, tiefe + 1, st, pushOk) != 0 { return 1; }
+      if self._arrFlucht(c1, nm, nl, tiefe + 1, st, pushOk) != 0 { return 1; }
+      if self._arrFlucht(c2, nm, nl, tiefe + 1, st, pushOk) != 0 { return 1; }
+      if self._arrFlucht(c3, nm, nl, tiefe + 1, st, pushOk) != 0 { return 1; }
+      cur := self.nodeNext(cur);
+    }
+    return 0;
+  }
+
   // #3159: Aufgeschobene Anweisungen von der obersten bis zur Untergrenze, LIFO,
   // ohne sie abzuraeumen. lowerReturn (Untergrenze 0) und der Ausnahmeweg
   // (Untergrenze = Stand beim Eintritt in den handelnden try) teilen sie.
   fn _deferAbwickeln(untergrenze: int64) {
     var ri: int64 := self.deferCount - 1;
     while (ri >= untergrenze) {
-      var defNode: int64 := peek64(self.deferBuf + ri * 8);
-      self.lowerStmt(defNode);
+      self._deferEintrag(peek64(self.deferBuf + ri * 8));
       ri -= 1;
     }
   }
@@ -13460,8 +13590,7 @@ pub type IRLower = class {
     // WP-2.2-B: emit this block's deferred stmts in LIFO order (normal exit path)
     var di: int64 := self.deferCount - 1;
     while (di >= scopeStart) {
-      var defNode: int64 := peek64(self.deferBuf + di * 8);
-      self.lowerStmt(defNode);
+      self._deferEintrag(peek64(self.deferBuf + di * 8));
       di -= 1;
     }
     // Pop this scope's entries from the stack
@@ -15179,6 +15308,8 @@ pub type IRLower = class {
     }
 
     var body: int64 := self.nodeC2(funcNode);
+    var savedArrBody: int64 := self.arrBody;
+    self.arrBody := body;   // #3387
     if (body >= 0) {
       // #2143: typgeloeschter Rumpf einer generischen Funktion, die einen
       // generischen Typ ueber ihren Typparameter nennt (`Box<T>`) — dafuer
@@ -15195,6 +15326,7 @@ pub type IRLower = class {
         self.lowerBlock(body);
       }
     }
+    self.arrBody := savedArrBody;   // #3387
 
     self.irEmitLabel(self.funcExitLabel);
     // WP-AND-upstream-fix v7: load the return-value slot into x0 right
@@ -21663,6 +21795,7 @@ pub type IRLower = class {
     var sCapN: int64 := self.clCapN;
     var sEnv: int64 := self.clEnvSlot;
     var sDef: int64 := self.deferCount;
+    var sArrB: int64 := self.arrBody;   // #3387
     var sLx: int64 := self.loopExitLabel;
     var sLc: int64 := self.loopContLabel;
 
@@ -21677,6 +21810,7 @@ pub type IRLower = class {
     self.methodParamBase := 0;
     self.curMethodClassType := 0 - 1;
     self.deferCount := 0;
+    self.arrBody := 0 - 1;   // #3387: keine Fluchtanalyse im Lambda-Rumpf -> keine Freigaben
     self.loopExitLabel := 0 - 1;
     self.loopContLabel := 0 - 1;
 
@@ -21727,6 +21861,7 @@ pub type IRLower = class {
     self.clCapN := sCapN;
     self.clEnvSlot := sEnv;
     self.deferCount := sDef;
+    self.arrBody := sArrB;   // #3387
     self.loopExitLabel := sLx;
     self.loopContLabel := sLc;
   }

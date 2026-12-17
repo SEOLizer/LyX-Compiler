@@ -161,6 +161,80 @@ fn main(): int64 {
   return 0;
 }
 EOL
+cat > "$T/arrlok.lyx" <<'EOL'
+fn f(n: int64): int64 {
+    var v: [4]int64;
+    v[0] := n;
+    v[3] := n;
+    return v[0] + v[3];
+}
+fn main(): int64 {
+    var t: int64 := 0;
+    for i := 1 to 2000000 { t := t + f(i); }
+    PrintLn(t);
+    return 0;
+}
+EOL
+cat > "$T/arrdyn.lyx" <<'EOL'
+fn g(n: int64): int64 {
+    var v: array<int64>;
+    push(v, n);
+    push(v, n + 1);
+    return v[0] + v[1];
+}
+fn main(): int64 {
+    var t: int64 := 0;
+    for i := 1 to 100000 { t := t + g(i); }
+    PrintLn(t);
+    return 0;
+}
+EOL
+cat > "$T/arrflucht.lyx" <<'EOL'
+var halt: int64 := 0;
+var rest: int64 := 0;
+fn a(n: int64): int64 { var v: [4]int64; v[0] := n; v[3] := n + 1; halt := v as int64; return 0; }
+fn fuell(p: int64[], n: int64): int64 { p[1] := n; return 0; }
+fn b(n: int64): int64 { var v: [4]int64; fuell(v, n); rest := v as int64; return 0; }
+fn c(n: int64): int64 { var v: array<int64>; push(v, n); push(v, n + 1); return v as int64; }
+fn stoer(): int64 {
+    var q: [4]int64;
+    q[0] := 111; q[1] := 222; q[2] := 333; q[3] := 444;
+    var w: array<int64>;
+    push(w, 555);
+    return q[0] + w[0];
+}
+fn main(): int64 {
+    a(10); b(20);
+    var cp: int64 := c(30);
+    stoer(); stoer();
+    PrintLn(peek64(halt + 16));
+    PrintLn(peek64(halt + 16 + 3 * 8));
+    PrintLn(peek64(rest + 16 + 1 * 8));
+    PrintLn(peek64(cp + 16));
+    PrintLn(peek64(cp + 24));
+    return 0;
+}
+EOL
+cat > "$T/arrwege.lyx" <<'EOL'
+fn f(n: int64): int64 {
+    var i: int64 := 0;
+    while (i < 3) {
+        var v: [4]int64;
+        v[1] := i;
+        i := i + 1;
+    }
+    var w: array<int64>;
+    push(w, 1);
+    if (n % 2 == 0) { return w[0]; }
+    return 2;
+}
+fn main(): int64 {
+    var t: int64 := 0;
+    for i := 1 to 200000 { t := t + f(i); }
+    PrintLn(t);
+    return 0;
+}
+EOL
 WIEDER="true
 1
 0
@@ -179,7 +253,7 @@ spitze() { /usr/bin/time -f "%M" "$@" 2>&1 >/dev/null | tail -1; }
 pruefe() {   # $1 Ziel, $2 Emulator
   local tz="$1" q="$2"
   if [ -z "$q" ]; then nok "$tz: kein Emulator gefunden (qemu-user)"; return; fi
-  for n in schleife wieder destroy gross ohnef; do
+  for n in schleife wieder destroy gross ohnef arrlok arrdyn arrflucht arrwege; do
     bau "$T/$n.lyx" "$tz" "$T/${n}_$tz" || { nok "$tz $n: uebersetzt nicht" "$(grep -i error "$T/${n}_$tz.log" | head -1)"; return; }
   done
   local rss
@@ -190,6 +264,18 @@ pruefe() {   # $1 Ziel, $2 Emulator
   # Gegenprobe: ohne dispose waechst der Speicher (der Test misst also etwas)
   rss=$(spitze "$q" "$T/ohnef_$tz")
   [ "$rss" -gt 1500 ] 2>/dev/null && ok "$tz: ohne dispose waechst der Speicher (${rss} KB)" || nok "$tz: ohne dispose waechst nichts (${rss} KB), Messung blind"
+  rss=$(spitze "$q" "$T/arrlok_$tz")
+  [ "$rss" -lt 16000 ] 2>/dev/null && ok "$tz: 2 Mio Aufrufe mit [4]int64, Spitze ${rss} KB (vorher ~100 MB)" || nok "$tz: lokales [4]int64, Spitze ${rss} KB"
+  got=$("$q" "$T/arrlok_$tz" 2>&1)
+  [ "$got" = "4000002000000" ] && ok "$tz: lokales Array rechnet richtig" || nok "$tz: lokales Array" "$got"
+  rss=$(spitze "$q" "$T/arrdyn_$tz")
+  [ "$rss" -lt 16000 ] 2>/dev/null && ok "$tz: 100.000 x array<int64> mit push, Spitze ${rss} KB (vorher ~800 MB)" || nok "$tz: array<int64>, Spitze ${rss} KB"
+  rss=$(spitze "$q" "$T/arrwege_$tz")
+  [ "$rss" -lt 16000 ] 2>/dev/null && ok "$tz: Schleifenblock und return geben frei, Spitze ${rss} KB" || nok "$tz: Schleifenblock/return, Spitze ${rss} KB"
+  got=$("$q" "$T/arrwege_$tz" 2>&1)
+  [ "$got" = "300000" ] && ok "$tz: arrwege rechnet richtig" || nok "$tz: arrwege" "$got"
+  got=$("$q" "$T/arrflucht_$tz" 2>&1 | tr '\n' ' ')
+  [ "$got" = "10 11 20 30 31 " ] && ok "$tz: ein entkommendes Array bleibt unversehrt (nicht in der Freiliste)" || nok "$tz: entkommendes Array" "$got"
   local got; got=$("$q" "$T/wieder_$tz" 2>&1)
   [ "$got" = "$WIEDER" ] && ok "$tz: Wiederverwendung genullt, Groessenklassen getrennt" || nok "$tz: Wiederverwendung" "$(echo "$got" | tr '\n' ' ')"
   bau "$T/thr.lyx" "$tz" "$T/thr_$tz" || { nok "$tz: thr.lyx uebersetzt nicht" "$(grep -i error "$T/thr_$tz.log" | head -1)"; return; }
