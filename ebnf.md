@@ -1546,34 +1546,33 @@ PowerExpr           = UnaryExpr [ "**" PowerExpr ] ;
 
 UnaryExpr           = ( "+" | "-" | "!" | "not" | "~" | "@" ) UnaryExpr
                     | CastExpr ;
-(* "@" Ident  = Adresse-von (address-of) eines Locals/Params → Slot-Adresse.
+(* "@" Ident  = Adresse-von (address-of) eines Locals/Params/einer Modulvariable.
    Codegen: ELF lea rax,[rbp+off]; LyxOS IRO_LOAD_LOCAL_ADDR (PR #872).
 
-   "Slot-Adresse" bedeutet je nach TYP des Locals zwei verschiedene Dinge,
-   und die Schreibweise unterscheidet sie nicht (#2939):
+   Was `@x` liefert, haengt vom TYP ab (#3358, Entscheidung zu #2939):
 
    - bei einem SKALAREN Local ist der Slot der Speicherort des Wertes, `@x`
      also die Adresse des Wertes;
-   - bei einem Local vom STRUCT- oder KLASSENtyp haelt der Slot einen ZEIGER.
-     `@r` ist dann die Adresse DES ZEIGERS; der Wert liegt bei `peek64(@r)`.
+   - bei einem WERT-STRUCT (Local, Parameter, Modulvariable) ist `@r` die
+     Adresse des BLOCKS, also des ersten Feldes -- die Basisadresse, die man
+     fuer `memcpy`, `poke` oder ein `packed struct` als Registerabbildung
+     braucht. Auf x86-64, arm64 und riscv64 dasselbe. Bis 1.3.5H lieferte x86-64
+     hier die Adresse des Zeigerslots (und der IR-Weg ebenfalls; nur ein
+     zufaellig passender Rahmenaufbau liess `memcpy(@q, @p, n)` dort gehen).
 
-   Gemessen mit lyxc 1.2.62A an `type Reg = packed struct { status: int8;
-   ctrl: int16; }` mit `r.status := 65` und `var skalar: int64 := 67`:
+   Gemessen an `type Reg = packed struct { status: int8; ctrl: int16; }` mit
+   `r.status := 65` und `var skalar: int64 := 67`:
 
      peek8(@skalar)        = 67    <- beim Skalar IST der Slot der Wert
-     peek8(peek64(@r))     = 65    <- status, richtig
-     peek8(@r)             = 208   <- ein Byte des gespeicherten ZEIGERS
+     peek8(@r)             = 65    <- status, der Block
 
-   Wer `@r` als Basisadresse eines Registerblocks nimmt -- die naheliegende
-   Schreibweise bei `packed struct` --, greift also still daneben. Die
-   Basisadresse ist `peek64(@r)`. Die FELDzugriffe (`r.status`) sind davon
-   unberuehrt.
+   Eine KLASSE (Referenztyp) ist davon nicht betroffen: `@c` bleibt die
+   Adresse des Slots, der die Referenz haelt. Eine eigene Form fuer die
+   Slotadresse eines Wert-Structs gibt es nicht; kein Bestand brauchte sie.
+   Die FELDzugriffe (`r.status`) sind unberuehrt.
 
    `@r.status` (Adresse eines FELDES) gibt es nicht: die Regel sieht `@` nur
-   vor `Ident`. Ob `@` bei Struct-Locals direkt auf den Speicherort zeigen
-   soll oder eine eigene Form fuer "Basisadresse dieses Werts" dazukommt, ist
-   offen und in #2939 geführt -- eine Semantikaenderung braucht den Gegenbeleg,
-   dass sich der Bestand nicht auf die heutige Bedeutung stuetzt. *)
+   vor `Ident`. *)
 
 CastExpr            = PostfixExpr [ ( "as" | "as" "?" | "is" ) Type ] ;
 
