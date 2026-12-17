@@ -500,5 +500,32 @@ true" ] && ok "[N]Klasse: Slots tragen frische, genullte Objekte [$tz]" || nok "
 true" ] && ok "[N]Klasse: fremder Slot und herausgegebenes Element bleiben stehen [$tz]" || nok "[N]Klasse: fremde Objekte [$tz]" "'$AUS'"
 done
 
+# ------------------------------------------------- Rahmen-Halt und Aufrufe (x86) ----
+# Der Halt fuer Heap-Arrays darf weder bei `[N]F := [..]` (Startwert, kein Heap) noch neben einem
+# Lambda entstehen: beides stuerzte bei indirekten Aufrufen (7 Argumente, Lambda nach `[2]fn()`) ab.
+if [ "$(uname -m)" = "x86_64" ]; then
+cat > "$T/halt.lyx" <<'EOL'
+type F7 = fn(int64, int64, int64, int64, int64, int64, int64): int64;
+fn f7(a0: int64, a1: int64, a2: int64, a3: int64, a4: int64, a5: int64, a6: int64): int64 { return a0 * 10 + a6; }
+fn rb(): bool { return true; }
+fn rf(): bool { return false; }
+fn main(): int64 {
+  var u6 := fn(a0: int64, a1: int64, a2: int64, a3: int64, a4: int64, a5: int64): int64 { return a0 + a5; };
+  PrintLn(u6(1, 2, 3, 4, 5, 6));
+  var d: [2]F7 := [f7, f7];
+  PrintLn(d[1](1, 2, 3, 4, 5, 6, 7));
+  var t: [2]fn(): bool;
+  t[0] := rb; t[1] := rf;
+  PrintLn(t[0]()); PrintLn(t[1]());
+  return 0;
+}
+EOL
+lauf x86_64 - "$T/halt.lyx" halt
+[ "$AUS" = "7
+17
+true
+false" ] && ok "Halt: Array mit Startwert und Heap-Array neben Lambda, indirekte Aufrufe" || nok "Halt/Lambda" "'$AUS'"
+fi
+
 echo "$PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
