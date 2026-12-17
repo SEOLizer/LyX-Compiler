@@ -110,6 +110,12 @@ FAULTS="$(grep -c 'ring-3 fault' "$SER")"
 if echo "$TEXT" | grep -v -- '--version' | grep -q "lyxc *$WANT"; then
   echo "PASS: lyxc laeuft auf LyxOS und nennt $WANT"; exit 0
 fi
+# Tesseract liest "lyxc" im Terminal gelegentlich als "lyxe" (1.3.6C: dreimal, das Bild
+# und die serielle Konsole zeigten die richtige Zeile). Die serielle Konsole traegt die
+# Ausgabe des Gastprogramms im Klartext; die Datei ist oben schon als die eigene belegt.
+if grep -qx "lyxc $WANT" "$SER" 2>/dev/null; then
+  echo "PASS: lyxc laeuft auf LyxOS und nennt $WANT (serielle Konsole; OCR las: $(echo "$TEXT" | grep -v -- '--version' | grep -m1 -i 'lyx[ce] ' | tr -d '\n'))"; exit 0
+fi
 if [ "$FAULTS" -gt 0 ]; then
   echo "FAIL: lyxc bricht auf LyxOS ab ($FAULTS Ring-3-Fehler auf der seriellen Konsole):"
   grep -m1 -A1 "CR2" "$SER" | sed 's/^/   /'
