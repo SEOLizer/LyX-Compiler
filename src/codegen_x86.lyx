@@ -1890,6 +1890,7 @@ pub type Codegen = class {
   // Aufruf bekommt 0 statt des Wertes.
   localHigh: int64;
   deferLandePatch: int64;   // #1334: Patchstelle der Landepunktadresse
+  deferExnTypSlot: int64;   // #3388: Rahmenplatz fuer die Typkennung des Wurfs im Landepunkt (0 = ohne Typfilter)
 
   // Verschachtelte fn-Deklarationen, die nach der äußeren Funktion emittiert
   // werden. Inline emittiert liefe die äußere Funktion in den Rumpf hinein.
@@ -7515,8 +7516,19 @@ pub type Codegen = class {
         // Wurfstelle; die Fangvariable bekommt ihre eigene Kopie (im Rahmen, wo
         // das Struct selbstenthalten ist), damit der Puffer frei wird.
         if (exn_typisiert != 0 && self.cg_typeIstWertStruct(cvType) != 0) {
+          // #3388: der Block des Wurfs (rax) geht nach dem Kopieren zurueck in die
+          // Freiliste -- nur wenn er aus ihr kam (cg_emitWurfKopieFest, gleiche
+          // Groessenregel).
+          var catchPg: int64 := self.cg_wurfPoolGroesse(self.cg_inlineStructBytes(cvType));
+          if (catchPg > 0) { self.cg_e8(0x50); }               // push rax (Block des Wurfs)
           self.cg_emitStructKopieVon(self.cg_inlineStructBytes(cvType),
                                      self.cg_findClass(self.cg_nsval(cvType), self.cg_nslen(cvType)));
+          if (catchPg > 0) {
+            self.cg_e8(0x5A);                                  // pop rdx (Block)
+            self.cg_e8(0x50);                                  // push rax (Kopie im Rahmen)
+            self.cg_emitFreiPush(catchPg);
+            self.cg_e8(0x58);                                  // pop rax
+          }
         }
       }
       self.cg_storeRax(cvOff);
@@ -7552,16 +7564,47 @@ pub type Codegen = class {
     cg_patchRel32Wert(self.code, pos, self.codeLen - (pos + 4));
   }
 
-  // #3282: Nutzlast eines Struct-Wurfs in einen FESTEN Puffer im Datenbereich
-  // kopieren (je Wurfstelle einer, Groesse = Struct). rax = Quelladresse, danach
-  // rax = Adresse des Puffers. Bis 1.3.5G kam die Kopie aus dem Bump-Bereich
-  // (cg_emitBumpAllocRsi), der nie freigegeben wird: ein Leck je Wurf. Der Fang
-  // uebernimmt den Inhalt sofort in den eigenen Rahmen (cg_catchBindUndRumpf),
-  // der Puffer ist danach wieder frei. Grenze: zwischen Wurf und Fang laufende
-  // defer/finally-Rumpfe, die dieselbe Wurfstelle erneut durchlaufen, ueber-
-  // schreiben die Nutzlast des unterwegs befindlichen Wurfs.
+  // #3388: Groesse der Nutzlast-Klasse eines Struct-Wurfs (auf 16 gerundet), 0 =
+  // zu gross fuer die Freiliste (dann der feste Puffer je Wurfstelle).
+  fn cg_wurfPoolGroesse(bytes: int64): int64 {
+    var g: int64 := bytes;
+    if (g < 8) { g := 8; }
+    var rest: int64 := g % 16;
+    if (rest != 0) { g := g + (16 - rest); }
+    if (g > CG_FREI_MAX) { return 0; }
+    return g;
+  }
+
+  // #3282/#3388: Nutzlast eines Struct-Wurfs kopieren. rax = Quelladresse, danach
+  // rax = Adresse der Kopie.
+  //
+  // Bis 1.3.5G kam die Kopie aus dem Bump-Bereich (ein Leck je Wurf). #3282 gab
+  // ihr einen festen Puffer je Wurfstelle, den der Fang in seinen Rahmen
+  // uebernimmt -- aber ein defer/finally zwischen Wurf und Fang, das dieselbe
+  // Stelle erneut durchlaeuft, ueberschrieb die Nutzlast des unterwegs
+  // befindlichen Wurfs (#3388: statt der Werte des ersten kam der Wurf des
+  // defer an). Jetzt bekommt jeder Wurf einen EIGENEN Block aus der Freiliste
+  // seiner Groessenklasse (#3203, dieselbe wie `new`/`dispose`) oder dem
+  // Bump-Bereich; der Fang gibt ihn nach dem Kopieren in seinen Rahmen zurueck
+  // (cg_catchBindUndRumpf). Mehr als CG_FREI_MAX Byte: der feste Puffer wie bisher
+  // (Grenze #3282 bleibt dort).
   fn cg_emitWurfKopieFest(bytes: int64) {
     var worte: int64 := (bytes + 7) / 8;
+    var pg: int64 := self.cg_wurfPoolGroesse(bytes);
+    if (pg > 0) {
+      self.cg_e8(0x50);                                        // push rax (Quelle)
+      var pfd: int64 := self.cg_emitFreiPop(pg);
+      self.cg_emitBumpAtomar(pg, 65536);
+      self.cg_bumpZiel(pfd);
+      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC7);    // mov rdi, rax (Ziel)
+      self.cg_e8(0x5E);                                        // pop rsi (Quelle)
+      self.cg_e8(0x57);                                        // push rdi
+      self.cg_movRaxImm(worte);
+      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC1);    // mov rcx, rax
+      self.cg_e8(0xF3); self.cg_e8(0x48); self.cg_e8(0xA5);    // rep movsq
+      self.cg_e8(0x58);                                        // pop rax (Block)
+      return;
+    }
     while ((self.dataLen & 7) != 0) { self.cg_edata(0); }
     var off: int64 := self.cg_reserveData(worte * 8);
     self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC6);   // mov rsi, rax (Quelle)
@@ -28325,7 +28368,9 @@ pub type Codegen = class {
       }
       // Generate finally block on catch path (mit dem Typfilter erzeugt
       // cg_catchTyp ihn selbst, an beiden Ausgaengen)
-      if (exn_typisiert == 0 && finallyNi >= 0) {
+      // #3388: Ein try OHNE catch hat keine Klausel, cg_catchTyp lief also nie --
+      // mit dem Typfilter fehlte das finally dann auf dem Wurfweg ganz.
+      if ((exn_typisiert == 0 || self.cg_nc1(ni) < 0) && finallyNi >= 0) {
         self.tryDepth := myTryLevel;                 // #1148, wie oben
         self.cg_genBlock(finallyNi);
         self.tryDepth := myTryLevel + 1;
@@ -28652,6 +28697,9 @@ pub type Codegen = class {
     self.cg_zeroRax();
     self.cg_storeRax(zSlot);
     self.deferLandePatch := landePatch;
+    // #3388: Platz fuer die Typkennung, die der Landepunkt vor den defers sichert.
+    self.deferExnTypSlot := 0;
+    if (exn_typisiert != 0) { self.deferExnTypSlot := self.cg_addLocal("__defer_exnt"c, 12); }
     return zSlot;
   }
 
@@ -28686,6 +28734,13 @@ pub type Codegen = class {
     self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x44); self.cg_e8(0x24); self.cg_e8(0x40); // mov rax,[rsp+64]
     self.cg_emitLeaRcxData(CG_EXN_PTR);
     self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x01);   // mov [rcx], rax
+    // #3388: Die laufende Ausnahme (Wert und Kennung) sichern. Ein defer, das in
+    // diesem Rahmen selbst wirft und faengt, schrieb CG_EXN_VAL um, und der
+    // Weiterwurf unten traegt dann den Wert des defer statt des urspruenglichen
+    // (`defer innen()` mit einem Wurf in innen: der Faenger oben bekam 99 statt 1).
+    // Wert bei [rsp+72] (freier Platz des jmp_buf), Kennung im Rahmen -- wie bei
+    // einem finally (cg_exnSichern).
+    self.cg_exnSichern(1, self.deferExnTypSlot);
     // Defers in LIFO-Reihenfolge, jeder unter der Bedingung "war angemeldet".
     var i: int64 := self.deferMaxCount - 1;
     while (i >= 0) {
@@ -28703,7 +28758,8 @@ pub type Codegen = class {
       poke32(self.code + ueber, self.codeLen - ueber - 4);
       i -= 1;
     }
-    // Weiterwerfen: der Wert steht noch in CG_EXN_VAL. Gibt es keinen
+    self.cg_exnZurueck(1, self.deferExnTypSlot);   // #3388
+    // Weiterwerfen: der Wert steht wieder in CG_EXN_VAL. Gibt es keinen
     // aeusseren Handler mehr, endet der Prozess — wie bei einem `throw` ohne
     // Handler (#1487).
     self.cg_emitLeaRcxData(CG_EXN_PTR);
@@ -38953,6 +39009,7 @@ pub type Codegen = class {
     self.tryDeferMark  := -1;   // #1118
     self.deferDepthSlot := 0;   // #1334
     self.deferLandePatch := 0;
+    self.deferExnTypSlot := 0;   // #3388
     self.deferMaxCount := 0;
     self.tryCap     := 64;      // #1148
     self.trySlotBuf := alloc(self.tryCap * 8);
