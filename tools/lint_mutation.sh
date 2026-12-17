@@ -83,7 +83,7 @@ gen() {
   }
   { z[NR] = $0 }
   END {
-    codes = "1 2 3 4 5 6 7 8 9 10 12 13 14 17 18"
+    codes = "1 2 3 4 5 6 7 8 9 10 12 13 14 17 18 31 32 33 34 35 36 37 38 39 40"
     ncodes = split(codes, cl, " ")
     for (i = 1; i <= NR; i++) {
       line = z[i]
@@ -94,7 +94,7 @@ gen() {
           emit("OFF", i, "W" cl[k] " abgeschaltet", line "@@NL@@    if (code == " cl[k] ") { return; }")
       }
       # LIN / LEN auf Meldestellen (lnt_warn mit Literal-Text)
-      if (line ~ /self\.lnt_warn\([0-9]+, "/) {
+      if (line ~ /self\.lnt_warn\([0-9]+, "/ || line ~ /self\.lnt_w(Text|Name)\([0-9]+, "/) {   # lnt_wText/lnt_wName: #3400..#3408
         if (match(line, /, [A-Za-z_.()0-9]+\);[ \t]*$/)) {
           emit("LIN", i, "Zeile der Meldung = 0", substr(line, 1, RSTART - 1) ", 0);")
         }

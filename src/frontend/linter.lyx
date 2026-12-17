@@ -30,6 +30,13 @@
 //   W026: integer compared with itself (`x == x`)                    [#3396]
 //   W027: expression statement without effect                        [#3396]
 //   W029: write into a string literal (poke8/memcpy/`s[i] :=`)       [#3397]
+//   W031: vorzeichenloser Wert gegen 0 (`u < 0`, `u >= 0`)    [#3400]
+//   W032: totes Schreiben (`x := a; x := b;`)                 [#3401]
+//   W033: verworfenes Ergebnis von alloc/StrNew/StrCopy/...   [#3401]
+//   W034: Code nach `while (true)` ohne break                 [#3404]
+//   W037: peek*/poke* auf das Literal 0 als Adresse           [#3408]
+//   W038: doppeltes free auf dieselbe lokale Variable         [#3408]
+//   W039: Zugriff auf eine lokale Variable nach free          [#3408]
 //
 // MELDENDE REGELN, Gruppe STIL UND MASS (nur mit --warn-all / -Wall):
 //   W003: variable naming (camelCase)
@@ -41,6 +48,16 @@
 //   W018: cyclomatic complexity > 15
 //   W028: condition made of literals only (`if (1 == 1)`)            [#3396]
 //   W030: `0 - x` inside `if (x < 0)` (absolute value, INT64_MIN)    [#3398]
+//   W035: if- und else-Zweig strukturell gleich                [#3404]
+//   W036: Schachtelungstiefe > 5                               [#3404]
+//   W040: zwei aufeinanderfolgende case-Rumpfe gleich          [#3404]
+//
+// #3403: Konfiguration. `-W/-A/-D<code|gruppe>` und `--lint-warn/-allow/-deny=`
+// setzen je Code oder Gruppe eine Ebene (lnt_SetLevel, lnt_SetGroupLevel);
+// `@allow(Wnnn)` vor einer Stelle unterdrueckt dort (der Parser legt die
+// Bereiche ab, lnt_SetAllow setzt sie in Zeilen um). Wirkung in lnt_warn:
+// allow = schweigt UND zaehlt nicht, warn = meldet auch einen Stilcode ohne
+// --warn-all, deny = meldet und bricht die Uebersetzung ab (lyxc.lyx).
 //
 // #2946 hat die Trennung erzwungen: `--lint-only` auf src/lyxc.lyx gab 106
 // Warnungen, davon 77 aus W009 allein. Die acht W001 — das, was man wirklich
@@ -217,7 +234,7 @@ con LNK_CAST:        int64 := 53;
 // #2947: 48 statt 40 — der Satz traegt jetzt auch `isParam` (Versatz 40).
 // `lnt_declVar` bekam das Merkmal seit je als Parameter uebergeben und liess
 // es fallen; ohne Ablage war W002 nicht zu entscheiden.
-con LNT_VAR_SIZE:    int64 := 64;
+con LNT_VAR_SIZE:    int64 := 72;
 // #3397 (W029): 1, solange die Variable nur ihren Anfangswert aus einem
 // String-Literal hat (keine Zuweisung seither). Versatz 56.
 con LNT_VAR_OFF_LIT:   int64 := 56;
@@ -230,6 +247,22 @@ con LNT_VAR_OFF_CLS:   int64 := 48;
 con LNT_CLS_UNBEKANNT: int64 := 0;
 con LNT_CLS_INT:       int64 := 1;
 con LNT_CLS_FLOAT:     int64 := 2;
+// #3400: 1, wenn die Variable mit einem vorzeichenlosen Typ DEKLARIERT ist
+// (Versatz 64). Eigenes Merkmal und keine Typklasse: W012 vergleicht die
+// Klassen beider Seiten, und uint neben int waere dort ein Fehlalarm.
+con LNT_VAR_OFF_UNS:   int64 := 64;
+
+// #3404: Schachtelungstiefe, ab der W036 meldet (Stil). Gezaehlt werden if,
+// while, for (alle Formen), repeat, switch und try; `else if` zaehlt nicht.
+con LNT_MAX_NEST:      int64 := 5;
+
+// #3403: Ebene je Code oder Gruppe. 0 = Vorgabe (Gruppe entscheidet), 1 = allow
+// (schweigt, wird nicht gezaehlt), 2 = warn (meldet, auch ein Stilcode ohne
+// --warn-all), 3 = deny (meldet und bricht die Uebersetzung ab).
+con LNT_LV_VORGABE: int64 := 0;
+con LNT_LV_ALLOW:   int64 := 1;
+con LNT_LV_WARN:    int64 := 2;
+con LNT_LV_DENY:    int64 := 3;
 
 // #2947: W016 ist abgeschaltet (Begruendung an der Aufrufstelle, #1137). Die
 // Abschaltung stand als `if (used == 0 && 0 != 0)`, also als Bedingung, die
@@ -299,6 +332,20 @@ pub type Linter = class {
   absStack:   int64;
   absDepth:   int64;
   cvOk:       int64;
+  // #3403: Konfiguration je Code (cfgCode: 64 Ebenen) und je Gruppe, Zahl der
+  // deny-Meldungen, und die Tabelle der @allow-Bereiche (24 Byte je Eintrag:
+  // Code, erste Zeile, letzte Zeile).
+  cfgCode:    int64;
+  cfgGrp0:    int64;
+  cfgGrp1:    int64;
+  denyCount:  int64;
+  allowTab:   int64;
+  allowN:     int64;
+
+  // #3404: aktuelle Schachtelungstiefe in der Funktion, und ob W036 dort schon
+  // gemeldet hat (eine Meldung je Funktion).
+  nestDepth:  int64;
+  nestWarned: int64;
 
   // ----------------------------------------------------------------
   // Node accessors
@@ -411,6 +458,13 @@ pub type Linter = class {
     // #3398: 105 Treffer in src/ und std/, fast alle Betraege kleiner Werte
     // (Displacements, Zeitversatz), bei denen INT64_MIN nie vorkommt.
     if code == 30 { return LNT_GRUPPE_STIL; }   // 0 - x als Betrag
+    // #3404: W035/W040 (gleiche Zweige) und W036 (Schachtelungstiefe) sind Stil:
+    // im Bestand waren drei der vier W035-Treffer echte Doppelungen, der vierte
+    // (src/parser.lyx, `else if (..) { return 0; } else { return 0; }` mit
+    // Begruendung im Kommentar) eine Absicht -- also nur mit --warn-all.
+    if code == 35 { return LNT_GRUPPE_STIL; }   // if/else gleich
+    if code == 36 { return LNT_GRUPPE_STIL; }   // Schachtelungstiefe
+    if code == 40 { return LNT_GRUPPE_STIL; }   // case-Rumpf gleich
     return LNT_GRUPPE_DEFEKT;
   }
 
@@ -429,13 +483,46 @@ pub type Linter = class {
     free(buf as int64, msgLen + nameLen + 4);
   }
 
+  // #3403: wirksame Ebene eines Codes. Ein Einzelcode schlaegt die Gruppe,
+  // unabhaengig von der Reihenfolge der Schalter.
+  fn lnt_level(code: int64): int64 {
+    var lv: int64 := LNT_LV_VORGABE;
+    if (code >= 0 && code < 64) { lv := peek64(self.cfgCode + code * 8); }
+    if (lv == LNT_LV_VORGABE) {
+      if (self.lnt_gruppe(code) == LNT_GRUPPE_STIL) { lv := self.cfgGrp1; }
+      else { lv := self.cfgGrp0; }
+    }
+    return lv;
+  }
+
+  // #3403: 1, wenn `@allow` den Code an dieser Zeile unterdrueckt.
+  fn lnt_allowedAt(code: int64, line: int64): int64 {
+    var i: int64 := 0;
+    while (i < self.allowN) {
+      var e: int64 := self.allowTab + i * 24;
+      var c: int64 := peek64(e);
+      var hit: int64 := 0;
+      if (c == code) { hit := 1; }
+      if (c == ALLOW_GRUPPE_DEFEKT && self.lnt_gruppe(code) == LNT_GRUPPE_DEFEKT) { hit := 1; }
+      if (c == ALLOW_GRUPPE_STIL && self.lnt_gruppe(code) == LNT_GRUPPE_STIL) { hit := 1; }
+      if (hit != 0 && line >= peek64(e + 8) && line <= peek64(e + 16)) { return 1; }
+      i := i + 1;
+    }
+    return 0;
+  }
+
   fn lnt_warn(code: int64, msg: pchar, msgLen: int64, line: int64) {
     // #2947: unterdrueckte Meldungen werden AUCH NICHT GEZAEHLT. Sonst
     // bricht `--warnings-as-errors` an einer Stilregel ab, die gar nicht
     // ausgegeben wurde — ein Abbruch ohne sichtbaren Grund.
-    if self.lnt_gruppe(code) == LNT_GRUPPE_STIL {
+    // #3403: dasselbe gilt fuer `-A<code>` und `@allow`.
+    var lv: int64 := self.lnt_level(code);
+    if (lv == LNT_LV_ALLOW) { return; }
+    if (lv == LNT_LV_VORGABE && self.lnt_gruppe(code) == LNT_GRUPPE_STIL) {
       if self.warnAll == 0 { return; }
     }
+    if (self.lnt_allowedAt(code, line) != 0) { return; }
+    if (lv == LNT_LV_DENY) { self.denyCount := self.denyCount + 1; }
     write(2, self.srcFile, StrLen(self.srcFile));
     write(2, ":", 1);
     // #1137: Die Zeilennummer ging ueber PrintInt auf STDOUT, waehrend der Rest
@@ -485,6 +572,7 @@ pub type Linter = class {
     poke64(off + LNT_VAR_OFF_PARAM, isParam);   // #2947: fuer W002
     poke64(off + LNT_VAR_OFF_CLS, LNT_CLS_UNBEKANNT);   // #3402: setzt lnt_setLastCls
     poke64(off + LNT_VAR_OFF_LIT, 0);                   // #3397: setzt der VAR_DECL-Zweig
+    poke64(off + LNT_VAR_OFF_UNS, 0);                   // #3400: setzt lnt_setLastUns
     self.varCount := self.varCount + 1;
 
     // W008: Variable shadowing check — if var exists in outer scope, warn
@@ -542,6 +630,13 @@ pub type Linter = class {
   fn lnt_setLastCls(cls: int64) {
     if (self.varCount > 0) {
       poke64(self.lnt_voff(self.varCount - 1) + LNT_VAR_OFF_CLS, cls);
+    }
+  }
+
+  // #3400: Merkmal "vorzeichenlos" der zuletzt angelegten Variable.
+  fn lnt_setLastUns(t: int64) {
+    if (self.varCount > 0 && self.lnt_typeIsUns(t) != 0) {
+      poke64(self.lnt_voff(self.varCount - 1) + LNT_VAR_OFF_UNS, 1);
     }
   }
 
@@ -1056,6 +1151,299 @@ pub type Linter = class {
     }
   }
 
+
+  // ----------------------------------------------------------------
+  // #3400/#3401/#3404/#3408: Regeln W031..W039, die nur den Baum ansehen
+  // ----------------------------------------------------------------
+
+  fn lnt_wText(code: int64, msg: pchar, line: int64) {
+    self.lnt_warn(code, msg, StrLen(msg), line);
+  }
+
+  fn lnt_wName(code: int64, msg: pchar, name: pchar, nameLen: int64, line: int64) {
+    self.lnt_warnName(code, msg, StrLen(msg), name, nameLen, line);
+  }
+
+  // 1, wenn der Typknoten einen vorzeichenlosen Ganzzahltyp nennt (beide
+  // Schreibweisen, wie lnt_typeCls). Ein Alias (`type U = uint64`) bleibt
+  // unbekannt: der Linter hat keine Typpruefung, und schweigen ist sicher.
+  fn lnt_typeIsUns(t: int64): int64 {
+    if (t < 0) { return 0; }
+    if (self.lnt_kind(t) != LNK_TYPE_NAME) { return 0; }
+    var n: pchar := self.lnt_sPtr(t);
+    var l: int64 := self.lnt_sLen(t);
+    if (self.lnt_strEq(n, l, "uint64", 6) || self.lnt_strEq(n, l, "uint32", 6) ||
+        self.lnt_strEq(n, l, "uint16", 6) || self.lnt_strEq(n, l, "uint8", 5) ||
+        self.lnt_strEq(n, l, "u64", 3) || self.lnt_strEq(n, l, "u32", 3) ||
+        self.lnt_strEq(n, l, "u16", 3) || self.lnt_strEq(n, l, "u8", 2)) { return 1; }
+    return 0;
+  }
+
+  // 1, wenn der Ausdruck sicher vorzeichenlos ist: eine lokale Variable oder
+  // ein Parameter mit vorzeichenlosem Typ, oder ein Cast darauf.
+  fn lnt_isUns(ni: int64): int64 {
+    if (ni < 0) { return 0; }
+    var k: int64 := self.lnt_kind(ni);
+    if (k == LNK_IDENT) {
+      var idx: int64 := self.lnt_findVar(self.lnt_sPtr(ni), self.lnt_sLen(ni));
+      if (idx >= 0) { return peek64(self.lnt_voff(idx) + LNT_VAR_OFF_UNS); }
+      return 0;
+    }
+    if (k == LNK_CAST) { return self.lnt_typeIsUns(self.lnt_c1(ni)); }
+    return 0;
+  }
+
+  fn lnt_isZeroLit(ni: int64): int64 {
+    if (ni < 0) { return 0; }
+    if (self.lnt_kind(ni) != LNK_LIT_INT) { return 0; }
+    if (self.lnt_iVal(ni) == 0) { return 1; }
+    return 0;
+  }
+
+  // W031 (#3400): `u < 0` und `0 > u` sind immer falsch, `u >= 0` und `0 <= u`
+  // immer wahr. `u <= 0`, `u > 0` sind echte Aussagen (u == 0) und bleiben still.
+  fn lnt_checkUnsCmp(ni: int64, left: int64, right: int64) {
+    var op: int64 := self.lnt_iVal(ni);
+    if (self.lnt_isUns(left) != 0 && self.lnt_isZeroLit(right) != 0) {
+      if (op == TK_LT) { self.lnt_wText(31, "unsigned value is never < 0, comparison is always false", self.lnt_lineOf(ni)); }
+      if (op == TK_GE) { self.lnt_wText(31, "unsigned value is always >= 0, comparison is always true", self.lnt_lineOf(ni)); }
+    }
+    if (self.lnt_isZeroLit(left) != 0 && self.lnt_isUns(right) != 0) {
+      if (op == TK_GT) { self.lnt_wText(31, "0 > unsigned value is never true, comparison is always false", self.lnt_lineOf(ni)); }
+      if (op == TK_LE) { self.lnt_wText(31, "0 <= unsigned value is always true, comparison is always true", self.lnt_lineOf(ni)); }
+    }
+  }
+
+  // ---- Baumsuche ------------------------------------------------------
+  // EIN Laeufer fuer die Fragen "kommt der Name vor / wird er neu gebunden /
+  // wird er dereferenziert / gibt es ein break / einen Aufruf". Liefert den
+  // ersten Treffer (Knotenindex) oder -1. Die next-Kette der WURZEL wird nicht
+  // abgelaufen, die der Kinder schon. NK_AT_DIRECTIVE traegt in c0 einen Skalar
+  // und wird nicht betreten (KNOTENABDECKUNG).
+  //   Modus 1 = Bezeichner oder Aufrufname      2 = Name neu gebunden / @-Adresse
+  //   Modus 3 = Zugriff ueber den Namen (peek/poke, Index, Feld, Methode)
+  //   Modus 4 = break                           5 = Aufruf / new
+  fn lnt_isMemCall(ni: int64): int64 {
+    // peek8/16/32/64, peek32f, peekf64 und die poke-Gegenstuecke -- dieselbe
+    // Liste wie sema.lyx (Zeilen mit _strNEq "peek8").
+    var n: pchar := self.lnt_sPtr(ni);
+    var l: int64 := self.lnt_sLen(ni);
+    if (self.lnt_strEq(n, l, "peek8", 5) || self.lnt_strEq(n, l, "peek16", 6) ||
+        self.lnt_strEq(n, l, "peek32", 6) || self.lnt_strEq(n, l, "peek64", 6) ||
+        self.lnt_strEq(n, l, "peek32f", 7) || self.lnt_strEq(n, l, "peekf64", 7) ||
+        self.lnt_strEq(n, l, "poke8", 5) || self.lnt_strEq(n, l, "poke16", 6) ||
+        self.lnt_strEq(n, l, "poke32", 6) || self.lnt_strEq(n, l, "poke64", 6) ||
+        self.lnt_strEq(n, l, "poke32f", 7) || self.lnt_strEq(n, l, "pokef64", 7)) { return 1; }
+    return 0;
+  }
+
+  fn lnt_isName(ni: int64, p: pchar, l: int64): int64 {
+    if (ni < 0) { return 0; }
+    if (self.lnt_kind(ni) != LNK_IDENT) { return 0; }
+    if (self.lnt_strEq(self.lnt_sPtr(ni), self.lnt_sLen(ni), p, l)) { return 1; }
+    return 0;
+  }
+
+  fn lnt_walkChain(head: int64, mode: int64, p: pchar, l: int64): int64 {
+    var x: int64 := head;
+    while (x >= 0) {
+      var r: int64 := self.lnt_walk(x, mode, p, l);
+      if (r >= 0) { return r; }
+      x := self.lnt_next(x);
+    }
+    return -1;
+  }
+
+  fn lnt_walk(ni: int64, mode: int64, p: pchar, l: int64): int64 {
+    if (ni < 0) { return -1; }
+    var k: int64 := self.lnt_kind(ni);
+    if (k == LNK_AT_DIRECTIVE) { return -1; }
+    if (mode == 1) {
+      if (self.lnt_isName(ni, p, l) != 0) { return ni; }
+      if (k == LNK_CALL && self.lnt_iVal(ni) == 0 &&
+          self.lnt_strEq(self.lnt_sPtr(ni), self.lnt_sLen(ni), p, l)) { return ni; }
+    }
+    if (mode == 2) {
+      if (k == LNK_ASSIGN && self.lnt_isName(self.lnt_c0(ni), p, l) != 0) { return ni; }
+      if ((k == LNK_VAR_DECL || k == LNK_FOR || k == LNK_FOR_RANGE || k == LNK_TUPLE_VAR_DECL || k == LNK_CATCH) &&
+          self.lnt_strEq(self.lnt_sPtr(ni), self.lnt_sLen(ni), p, l)) { return ni; }
+      if (k == LNK_TUPLE_VAR_DECL && self.lnt_isName(self.lnt_c0(ni), p, l) != 0) { return ni; }
+      if (k == LNK_UNOP && self.lnt_iVal(ni) == TK_AT && self.lnt_isName(self.lnt_c0(ni), p, l) != 0) { return ni; }
+    }
+    if (mode == 3) {
+      if (k == LNK_CALL && self.lnt_iVal(ni) == 0 && self.lnt_isMemCall(ni) != 0) {
+        if (self.lnt_walk(self.lnt_c0(ni), 1, p, l) >= 0) { return ni; }
+      }
+      if ((k == LNK_INDEX || k == LNK_FIELD) && self.lnt_isName(self.lnt_c0(ni), p, l) != 0) { return ni; }
+      if (k == LNK_CALL && self.lnt_iVal(ni) == 1 && self.lnt_isName(self.lnt_c0(ni), p, l) != 0) { return ni; }
+    }
+    if (mode == 4 && k == LNK_BREAK) { return ni; }
+    if (mode == 5 && (k == LNK_CALL || k == LNK_CALL_PTR || k == LNK_NEW)) { return ni; }
+    var r: int64 := self.lnt_walkChain(self.lnt_c0(ni), mode, p, l);
+    if (r >= 0) { return r; }
+    r := self.lnt_walkChain(self.lnt_c1(ni), mode, p, l);
+    if (r >= 0) { return r; }
+    r := self.lnt_walkChain(self.lnt_c2(ni), mode, p, l);
+    if (r >= 0) { return r; }
+    return self.lnt_walkChain(self.lnt_c3(ni), mode, p, l);
+  }
+
+  // ---- W032 (#3401): totes Schreiben -----------------------------------
+  // Zwei aufeinanderfolgende Anweisungen desselben Blocks: `x := a; x := b;`
+  // (oder `var x := a; x := b;`), die zweite rechte Seite liest x nicht und
+  // enthaelt keinen Aufruf (ein Aufruf koennte x ueber einen Zeiger lesen).
+  // Ist die erste rechte Seite ein Aufruf, meldet die Regel nicht: der Aufruf
+  // ist der Zweck, der Wert nur ein Nebenprodukt. x muss lokal sein; Felder,
+  // Indexziele und Modulvariablen sind nicht betroffen. Nur Geschwister im
+  // selben Block -- Schleifen und Verzweigungen sind bewusst ausgenommen.
+  fn lnt_checkDeadStore(a: int64, b: int64) {
+    var ka: int64 := self.lnt_kind(a);
+    if (self.lnt_kind(b) != LNK_ASSIGN) { return; }
+    var tb: int64 := self.lnt_c0(b);
+    if (tb < 0 || self.lnt_kind(tb) != LNK_IDENT) { return; }
+    var n: pchar := self.lnt_sPtr(tb);
+    var nl: int64 := self.lnt_sLen(tb);
+    var rhsA: int64 := -1;
+    if (ka == LNK_ASSIGN) {
+      if (self.lnt_isName(self.lnt_c0(a), n, nl) == 0) { return; }
+      rhsA := self.lnt_c1(a);
+    } else if (ka == LNK_VAR_DECL) {
+      // Eine Kennzeichnung (@redundant, @volatile: iVal != 0) ist Absicht: der
+      // Wert soll geschrieben werden, auch wenn ihn niemand liest.
+      if (self.lnt_iVal(a) != 0) { return; }
+      if (self.lnt_strEq(self.lnt_sPtr(a), self.lnt_sLen(a), n, nl) == 0) { return; }
+      rhsA := self.lnt_c1(a);
+    } else { return; }
+    if (rhsA < 0) { return; }
+    if (nl > 0 && StrCharAt(n, 0) == 95) { return; }   // `_`-Praefix: Absicht, wie bei W001/W002
+    if (self.lnt_findVar(n, nl) < 0) { return; }
+    var rhsB: int64 := self.lnt_c1(b);
+    if (self.lnt_walk(rhsB, 1, n, nl) >= 0) { return; }
+    if (self.lnt_walk(rhsB, 5, n, nl) >= 0) { return; }
+    if (self.lnt_walk(rhsA, 5, n, nl) >= 0) { return; }
+    self.lnt_wName(32, "dead store, value is overwritten before it is read:", n, nl, self.lnt_lineOf(a));
+  }
+
+  // ---- W033 (#3401): verworfenes Ergebnis ------------------------------
+  // Feste Liste von Aufrufen, deren Rueckgabe der einzige Nutzen ist -- ein
+  // Block, den nach dem Aufruf niemand mehr erreicht. Die Liste ist benannt,
+  // nicht geraten (Namensmuster wie "Str*" trafen auch StrAppend/StrSetChar).
+  fn lnt_isAllocCall(ni: int64): int64 {
+    var n: pchar := self.lnt_sPtr(ni);
+    var l: int64 := self.lnt_sLen(ni);
+    if (self.lnt_strEq(n, l, "alloc", 5) || self.lnt_strEq(n, l, "StrNew", 6) ||
+        self.lnt_strEq(n, l, "StrCopy", 7) || self.lnt_strEq(n, l, "StrConcat", 9) ||
+        self.lnt_strEq(n, l, "StrSub", 6) || self.lnt_strEq(n, l, "StrTrim", 7) ||
+        self.lnt_strEq(n, l, "IntToStr", 8) || self.lnt_strEq(n, l, "FloatToStr", 10) ||
+        self.lnt_strEq(n, l, "StrFromInt", 10)) { return 1; }
+    return 0;
+  }
+
+  fn lnt_checkDiscarded(ni: int64) {
+    var c: int64 := self.lnt_c0(ni);
+    if (c < 0 || self.lnt_kind(c) != LNK_CALL || self.lnt_iVal(c) != 0) { return; }
+    if (self.lnt_isAllocCall(c) == 0) { return; }
+    self.lnt_wName(33, "result of allocating call is discarded, the block leaks:", self.lnt_sPtr(c), self.lnt_sLen(c), self.lnt_lineOf(ni));
+  }
+
+  // ---- W034 (#3404): Code nach `while (true)` ohne break -----------------
+  // Jedes break im Rumpf (auch in einer inneren Schleife oder einem switch)
+  // macht die Schleife "moeglicherweise endlich": das kostet Treffer, nie einen
+  // Fehlalarm.
+  fn lnt_isEndless(st: int64): int64 {
+    if (self.lnt_kind(st) != LNK_WHILE) { return 0; }
+    var c: int64 := self.lnt_c0(st);
+    if (c < 0 || self.lnt_kind(c) != LNK_LIT_BOOL || self.lnt_iVal(c) != 1) { return 0; }
+    if (self.lnt_walk(self.lnt_c1(st), 4, "", 0) >= 0) { return 0; }
+    return 1;
+  }
+
+  // ---- W035/W040 (#3404): gleiche Zweige --------------------------------
+  // Strukturgleichheit zweier Teilbaeume: Knotenart, Zahlwert, Text und alle
+  // Kinder samt next-Ketten. Token und Zeilen zaehlen nicht.
+  fn lnt_treeEq(a: int64, b: int64): int64 {
+    if (a < 0 && b < 0) { return 1; }
+    if (a < 0 || b < 0) { return 0; }
+    var k: int64 := self.lnt_kind(a);
+    if (k != self.lnt_kind(b)) { return 0; }
+    if (self.lnt_iVal(a) != self.lnt_iVal(b)) { return 0; }
+    if (self.lnt_strEq(self.lnt_sPtr(a), self.lnt_sLen(a), self.lnt_sPtr(b), self.lnt_sLen(b)) == 0) { return 0; }
+    if (k == LNK_AT_DIRECTIVE) {
+      if (self.lnt_c0(a) == self.lnt_c0(b)) { return 1; }
+      return 0;
+    }
+    if (self.lnt_chainEq(self.lnt_c0(a), self.lnt_c0(b)) == 0) { return 0; }
+    if (self.lnt_chainEq(self.lnt_c1(a), self.lnt_c1(b)) == 0) { return 0; }
+    if (self.lnt_chainEq(self.lnt_c2(a), self.lnt_c2(b)) == 0) { return 0; }
+    return self.lnt_chainEq(self.lnt_c3(a), self.lnt_c3(b));
+  }
+
+  fn lnt_chainEq(a: int64, b: int64): int64 {
+    var x: int64 := a;
+    var y: int64 := b;
+    while (x >= 0 && y >= 0) {
+      if (self.lnt_treeEq(x, y) == 0) { return 0; }
+      x := self.lnt_next(x);
+      y := self.lnt_next(y);
+    }
+    if (x < 0 && y < 0) { return 1; }
+    return 0;
+  }
+
+  // ---- W037 (#3408): Adresse 0 als Literal ------------------------------
+  fn lnt_checkNullAddr(ni: int64) {
+    if (self.lnt_isMemCall(ni) == 0) { return; }
+    var a: int64 := self.lnt_c0(ni);
+    if (self.lnt_isZeroLit(a) == 0) { return; }
+    self.lnt_wName(37, "access to literal address 0 (null pointer) in", self.lnt_sPtr(ni), self.lnt_sLen(ni), self.lnt_lineOf(ni));
+  }
+
+  // ---- W038/W039 (#3408): doppeltes free, Lesen/Schreiben nach free -------
+  // Stufe 1 ohne Datenfluss: `free(p, ..)` als Anweisung auf eine LOKALE
+  // Variable p (auch `free(p as int64, ..)`), danach im selben Block eine
+  // spaetere Geschwisteranweisung, die p erneut freigibt (W038) oder ueber
+  // peek/poke, Index, Feld oder Methode auf p zugreift (W039). Schluss der
+  // Suche ohne Meldung, sobald irgendeine Geschwisteranweisung p neu bindet
+  // (Zuweisung, Neudeklaration, `@p`) -- auch verschachtelt -- oder der Block
+  // verlassen wird (return/break/throw; die Anweisung selbst wird noch geprueft).
+  fn lnt_freeTarget(st: int64): int64 {
+    if (st < 0 || self.lnt_kind(st) != LNK_EXPR_STMT) { return -1; }
+    var c: int64 := self.lnt_c0(st);
+    if (c < 0 || self.lnt_kind(c) != LNK_CALL || self.lnt_iVal(c) != 0) { return -1; }
+    if (self.lnt_strEq(self.lnt_sPtr(c), self.lnt_sLen(c), "free", 4) == 0) { return -1; }
+    var a: int64 := self.lnt_c0(c);
+    if (a >= 0 && self.lnt_kind(a) == LNK_CAST) { a := self.lnt_c0(a); }
+    if (a < 0 || self.lnt_kind(a) != LNK_IDENT) { return -1; }
+    if (self.lnt_findVar(self.lnt_sPtr(a), self.lnt_sLen(a)) < 0) { return -1; }
+    return a;
+  }
+
+  fn lnt_checkFree(st: int64) {
+    var a: int64 := self.lnt_freeTarget(st);
+    if (a < 0) { return; }
+    var n: pchar := self.lnt_sPtr(a);
+    var nl: int64 := self.lnt_sLen(a);
+    var s: int64 := self.lnt_next(st);
+    while (s >= 0) {
+      var k: int64 := self.lnt_kind(s);
+      if (self.lnt_walk(s, 2, n, nl) >= 0) { return; }
+      var b: int64 := self.lnt_freeTarget(s);
+      if (b >= 0 && self.lnt_strEq(self.lnt_sPtr(b), self.lnt_sLen(b), n, nl) != 0) {
+        self.lnt_wName(38, "double free of", n, nl, self.lnt_lineOf(s));
+        return;
+      }
+      var d: int64 := self.lnt_walk(s, 3, n, nl);
+      if (d >= 0) {
+        self.lnt_wName(39, "use after free of", n, nl, self.lnt_lineOf(d));
+        return;
+      }
+      // Der Block wird verlassen: dahinter steht nichts mehr, was p noch sehen
+      // koennte (die Anweisung selbst wurde oben noch geprueft: `return peek64(p);`).
+      if (k == LNK_RETURN || k == LNK_BREAK || k == LNK_THROW) { return; }
+      s := self.lnt_next(s);
+    }
+  }
+
   // ----------------------------------------------------------------
   // Expression traversal
   // ----------------------------------------------------------------
@@ -1083,6 +1471,7 @@ pub type Linter = class {
       if (leftCls != LNT_CLS_UNBEKANNT && rightCls != LNT_CLS_UNBEKANNT && leftCls != rightCls) {
         self.lnt_warn(12, "implicit int/float conversion in binary operation", 49, self.lnt_lineOf(ni));
       }
+      self.lnt_checkUnsCmp(ni, left, right);   // W031 (#3400)
       self.lnt_lintExpr(left);
       self.lnt_lintExpr(right);
       return;
@@ -1118,6 +1507,7 @@ pub type Linter = class {
         if (self.lnt_c0(ni) >= 0 && self.lnt_writesFirstArg(callName, callLen) != 0) {
           self.lnt_checkLitWrite(self.lnt_c0(ni), self.lnt_lineOf(ni));
         }
+        self.lnt_checkNullAddr(ni);   // W037 (#3408)
         // #3406: `f(1)` mit einer lokalen Funktionszeiger-Variable `f` liest
         // `f`; der Aufrufname wurde nie als Lesezugriff gezaehlt, die Variable
         // galt als ungelesen. Gibt es keine solche Variable (freie Funktion),
@@ -1285,7 +1675,26 @@ pub type Linter = class {
   // Statement traversal
   // ----------------------------------------------------------------
 
+  // #3404 (W036): Schachtelungstiefe. Der Zaehler steht in diesem Huellenrumpf,
+  // weil lnt_lintStmt0 an vielen Stellen mit return endet.
   fn lnt_lintStmt(ni: int64) {
+    if (ni < 0) { return; }
+    var k: int64 := self.lnt_kind(ni);
+    var nest: int64 := 0;
+    if (k == LNK_IF || k == LNK_WHILE || k == LNK_FOR || k == LNK_FOR_C || k == LNK_FOR_RANGE ||
+        k == LNK_REPEAT_UNTIL || k == LNK_SWITCH || k == LNK_TRY) { nest := 1; }
+    if (nest != 0) {
+      self.nestDepth := self.nestDepth + 1;
+      if (self.nestDepth > LNT_MAX_NEST && self.nestWarned == 0) {
+        self.nestWarned := 1;
+        self.lnt_wText(36, "nesting depth exceeds 5", self.lnt_lineOf(ni));
+      }
+    }
+    self.lnt_lintStmt0(ni);
+    if (nest != 0) { self.nestDepth := self.nestDepth - 1; }
+  }
+
+  fn lnt_lintStmt0(ni: int64) {
     if (ni < 0) { return; }
     var k: int64 := self.lnt_kind(ni);
 
@@ -1311,6 +1720,7 @@ pub type Linter = class {
                   self.lnt_strEq(self.lnt_sPtr(vt), self.lnt_sLen(vt), "int64", 5))) { okT := 1; }
         if (okT != 0) { self.lnt_setLit(vName, vLen, 1); }
       }
+      self.lnt_setLastUns(self.lnt_c0(ni));   // #3400
       return;
     }
     if (k == LNK_CON_DECL) {
@@ -1359,6 +1769,7 @@ pub type Linter = class {
       if (root >= 0 && self.lnt_pure(root) != 0) {
         self.lnt_warnS(27, "expression statement has no effect", self.lnt_lineOf(ni));
       }
+      self.lnt_checkDiscarded(ni);   // W033 (#3401)
       self.lnt_lintExpr(self.lnt_c0(ni));
       return;
     }
@@ -1398,10 +1809,16 @@ pub type Linter = class {
               self.lnt_warn(14, "empty else block", 16, self.lnt_lineOf(ni));
             }
           } else {
+            // W035 (#3404): beide Zweige gleich. Zwei LEERE Zweige melden W007/W014.
+            if (self.lnt_c0(self.lnt_c1(ni)) >= 0 &&
+                self.lnt_chainEq(self.lnt_c0(self.lnt_c1(ni)), elseStmt) != 0) {
+              self.lnt_wText(35, "if and else branch are identical", self.lnt_lineOf(ni));
+            }
             self.lnt_lintBlock(elseBlock, 0);
           }
         } else {
-          self.lnt_lintStmt(self.lnt_c2(ni));
+          // `else if` ist keine tiefere Schachtelung: ohne den Zaehler-Wrapper.
+          self.lnt_lintStmt0(self.lnt_c2(ni));
         }
       }
       return;
@@ -1514,7 +1931,15 @@ pub type Linter = class {
     if (k == LNK_SWITCH) {
       self.lnt_lintExpr(self.lnt_c0(ni));
       var cas: int64 := self.lnt_c1(ni);
+      var prevCas: int64 := -1;
       while (cas >= 0) {
+        // W040 (#3404): zwei aufeinanderfolgende Faelle mit gleichem, nicht
+        // leerem Rumpf -- Zusammenfuehren, oder einer der beiden ist ein Tippfehler.
+        if (prevCas >= 0 && self.lnt_c1(cas) >= 0 && self.lnt_c0(self.lnt_c1(cas)) >= 0 &&
+            self.lnt_chainEq(self.lnt_c0(self.lnt_c1(prevCas)), self.lnt_c0(self.lnt_c1(cas))) != 0) {
+          self.lnt_wText(40, "case body is identical to the previous case", self.lnt_lineOf(cas));
+        }
+        prevCas := cas;
         if (self.lnt_iVal(cas) == 0) {
           self.lnt_lintExpr(self.lnt_c0(cas));
           self.lnt_checkDupCase(ni, cas);   // W024
@@ -1587,6 +2012,8 @@ pub type Linter = class {
 
     var stmt: int64 := firstStmt;
     var seenReturn: int64 := 0;
+    var seenEndless: int64 := 0;
+    var prevStmt: int64 := -1;
     while (stmt >= 0) {
       // #3393: `exit(1); return 0;` -- ein abschliessendes return hinter exit/panic
       // ist die uebliche Absicherung fuer Uebersetzer, die exit nicht als
@@ -1605,8 +2032,16 @@ pub type Linter = class {
         else { self.lnt_warnS(6, "unreachable code after a block that always leaves", self.lnt_lineOf(stmt)); }
         break;
       }
+      if (seenEndless != 0) {
+        self.lnt_wText(34, "unreachable code after endless loop 'while (true)' without break", self.lnt_lineOf(stmt));
+        break;
+      }
+      if (prevStmt >= 0) { self.lnt_checkDeadStore(prevStmt, stmt); }   // W032 (#3401)
+      self.lnt_checkFree(stmt);                                          // W038/W039 (#3408)
       self.lnt_lintStmt(stmt);
       seenReturn := self.lnt_stmtEndet(stmt);
+      if (self.lnt_isEndless(stmt) != 0) { seenEndless := 1; }
+      prevStmt := stmt;
       stmt := self.lnt_next(stmt);
     }
 
@@ -1659,6 +2094,10 @@ pub type Linter = class {
     var savedVarCount: int64  := self.varCount;
     var savedScopeDepth: int64 := self.scopeDepth;
     var savedFloor: int64 := self.varFloor;
+    var savedNest: int64 := self.nestDepth;      // #3404
+    var savedNestW: int64 := self.nestWarned;
+    self.nestDepth := 0;
+    self.nestWarned := 0;
     self.varFloor := self.varCount;   // #3406: statt varCount := 0, siehe Feld
 
     // #2947: Der Parameter-Geltungsbereich wurde nie AUSGEWERTET. lintFunc
@@ -1675,6 +2114,7 @@ pub type Linter = class {
         self.lnt_declVar(self.lnt_sPtr(param), self.lnt_sLen(param),
                         self.lnt_lineOf(param), 1);
         self.lnt_setLastCls(self.lnt_typeCls(self.lnt_c0(param)));   // #3402
+        self.lnt_setLastUns(self.lnt_c0(param));                     // #3400
         // #2947: Hier stand ein `lnt_markRead` auf JEDEN Parameter. Damit war
         // kein Parameter je ungelesen, und W002 war nicht nur ohne
         // Aufrufstelle, sondern grundsaetzlich unerreichbar. Die Markierung
@@ -1750,6 +2190,8 @@ pub type Linter = class {
     self.varCount   := savedVarCount;
     self.scopeDepth := savedScopeDepth;
     self.varFloor   := savedFloor;
+    self.nestDepth  := savedNest;
+    self.nestWarned := savedNestW;
   }
 
   // #3402: Zeile der schliessenden Klammer eines Blocks. Der Baum kennt nur das
@@ -1971,6 +2413,49 @@ pub type Linter = class {
     self.absStack   := alloc(LNT_ABS_CAP * 16);
     self.absDepth   := 0;
     self.cvOk       := 0;
+
+    // #3403
+    self.cfgCode := alloc(64 * 8);
+    var ci: int64 := 0;
+    while (ci < 64) { poke64(self.cfgCode + ci * 8, LNT_LV_VORGABE); ci := ci + 1; }
+    self.cfgGrp0   := LNT_LV_VORGABE;
+    self.cfgGrp1   := LNT_LV_VORGABE;
+    self.denyCount := 0;
+    self.allowTab  := 0;
+    self.allowN    := 0;
+    self.nestDepth  := 0;
+    self.nestWarned := 0;
+  }
+
+  // #3403: Ebene fuer einen Code (1..63) oder eine Gruppe (0 defekt, 1 stil).
+  pub fn lnt_SetLevel(code: int64, level: int64) {
+    if (code >= 0 && code < 64) { poke64(self.cfgCode + code * 8, level); }
+  }
+
+  pub fn lnt_SetGroupLevel(group: int64, level: int64) {
+    if (group == LNT_GRUPPE_DEFEKT) { self.cfgGrp0 := level; } else { self.cfgGrp1 := level; }
+  }
+
+  pub fn GetDenyCount(): int64 { return self.denyCount; }
+
+  // #3403: Tabelle der @allow-Bereiche des Parsers (Code, erstes Token, letztes
+  // Token je 24 Byte) in Zeilen umsetzen.
+  pub fn lnt_SetAllow(buf: int64, count: int64) {
+    if (count <= 0) { return; }
+    self.allowTab := alloc(count * 24);
+    var i: int64 := 0;
+    while (i < count) {
+      var e: int64 := buf + i * 24;
+      var t0: int64 := peek64(e + 8);
+      var t1: int64 := peek64(e + 16);
+      poke64(self.allowTab + i * 24, peek64(e));
+      poke64(self.allowTab + i * 24 + 8, peek64(self.toks + t0 * LNT_TOK_SIZE + 32));
+      var last: int64 := peek64(self.toks + t1 * LNT_TOK_SIZE + 32);
+      if (t1 < t0) { last := 0 - 1; }
+      poke64(self.allowTab + i * 24 + 16, last);
+      i := i + 1;
+    }
+    self.allowN := count;
   }
 
   // #2947: --warn-all / -Wall setzte bis 1.2.62A nur `self.warnAll` in

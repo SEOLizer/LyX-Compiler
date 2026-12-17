@@ -505,6 +505,11 @@ pub type CompilerConfig = class {
   mapFile: bool;
   warningsAsErrors: bool;
   warnAll: bool;
+  // #3403: Linter-Ebenen je Code/Gruppe (-W/-A/-D, --lint-allow/-warn/-deny).
+  // lintCfg: 64 Ebenen je Code (0 = nicht gesetzt), lintGrpD/lintGrpS je Gruppe.
+  lintCfg: int64;
+  lintGrpD: int64;
+  lintGrpS: int64;
   quiet: bool;
   includePath: int64;
   // #2499: Verzeichnisname der Zielarchitektur, aus LyuArchName. Geht an sema
@@ -794,6 +799,7 @@ pub type CompilerConfig = class {
     self.mapFile := false;
     self.warningsAsErrors := false;
     self.warnAll := false;
+    self.lintCfg := 0; self.lintGrpD := 0; self.lintGrpS := 0;   // #3403
     self.quiet := false;
     self.includePath := 0;
     self.includePathWartet := 0;
@@ -1207,6 +1213,7 @@ pub type CompilerConfig = class {
     self.emitASM := false;
     self.warningsAsErrors := false;
     self.warnAll := false;
+    self.lintCfg := 0; self.lintGrpD := 0; self.lintGrpS := 0;   // #3403
     self.quiet := false;
     self.asmListing := false;
     self.lintOnly := false;
@@ -2025,6 +2032,20 @@ pub type CompilerConfig = class {
       self.warnAll := true;
       return;
     }
+    // #3403: --lint-allow=, --lint-warn=, --lint-deny= mit Liste (Komma): Codes
+    // (W031 oder 31) und die Gruppen defekt/stil.
+    if StrStartsWith(arg, "--lint-allow=") {
+      self._lintListe(1, (arg + 13) as pchar);
+      return;
+    }
+    if StrStartsWith(arg, "--lint-warn=") {
+      self._lintListe(2, (arg + 12) as pchar);
+      return;
+    }
+    if StrStartsWith(arg, "--lint-deny=") {
+      self._lintListe(3, (arg + 12) as pchar);
+      return;
+    }
     if StrCmp(arg, "--dump-lexer"c) == 0 {
       self.dumpLexer := true;
       return;
@@ -2676,8 +2697,73 @@ pub type CompilerConfig = class {
     self.badArg := true;
   }
   
+  // #3403: Ebene `level` (1 allow, 2 warn, 3 deny) fuer eine Liste von Namen,
+  // durch Komma getrennt. Ein Name ist ein Code (`W031`, `031`, `31`) oder eine
+  // Gruppe (`defekt`, `stil`); bei warn zusaetzlich `all` (= --warn-all).
+  // Unbekanntes wird abgewiesen, nicht uebergangen -- ein vertippter Code, der
+  // still nichts tut, ist derselbe stille Default wie ein Schalter ohne Wirkung.
+  // Einzelcode schlaegt Gruppe, unabhaengig von der Reihenfolge; bei zweimal
+  // demselben Ziel gilt die spaetere Angabe.
+  fn _lintListe(level: int64, liste: pchar): void {
+    var p: int64 := liste as int64;
+    var ok: int64 := 1;
+    if self.lintCfg == 0 {
+      self.lintCfg := alloc(64 * 8);
+      var z: int64 := 0;
+      while z < 64 { poke64(self.lintCfg + z * 8, 0); z += 1; }
+    }
+    if peek8(p) == 0 {
+      EPrintStrLn("lyxc: Lint-Schalter ohne Code: erwartet W001..W040, defekt oder stil"c);
+      ok := 0;
+    }
+    while ok != 0 && peek8(p) != 0 {
+      var q: int64 := p;
+      while peek8(q) != 0 && peek8(q) != 44 { q += 1; }
+      var len: int64 := q - p;
+      var code: int64 := 0;
+      if len == 6 && peek8(p) == 100 && peek8(p + 1) == 101 && peek8(p + 2) == 102 && peek8(p + 3) == 101 && peek8(p + 4) == 107 && peek8(p + 5) == 116 {
+        self.lintGrpD := level;                   // "defekt"
+      } else if len == 4 && peek8(p) == 115 && peek8(p + 1) == 116 && peek8(p + 2) == 105 && peek8(p + 3) == 108 {
+        self.lintGrpS := level;                   // "stil"
+      } else if len == 3 && level == 2 && peek8(p) == 97 && peek8(p + 1) == 108 && peek8(p + 2) == 108 {
+        self.warnAll := true;                     // "all"
+      } else {
+        var d: int64 := p;
+        if peek8(d) == 87 { d += 1; }
+        if d < q {
+          while d < q && peek8(d) >= 48 && peek8(d) <= 57 && code < 1000 { code := code * 10 + peek8(d) - 48; d += 1; }
+          if d != q { code := 0; }
+        }
+        if code >= 1 && code <= PARSER_LINT_CODE_MAX {
+          poke64(self.lintCfg + code * 8, level);
+        } else {
+          EPrintStr("lyxc: unbekannter Lint-Code oder -Gruppe '"c);
+          sys_write(2, p as pchar, len);
+          EPrintStrLn("' (erlaubt: W001..W040, defekt, stil)"c);
+          ok := 0;
+        }
+      }
+      p := q;
+      if peek8(p) == 44 { p += 1; }
+    }
+    if ok == 0 { self.badArg := true; return; }
+    // Warn und deny wollen eine Meldung sehen: den Linter einschalten. allow
+    // allein schaltet ihn nicht ein.
+    if level >= 2 { self.enableLint := true; }
+  }
+
   fn parseShortFlags(arg: pchar, argLen: int64): void {   // #1622
     var i: int64 := 1;
+    // #3403: -W<..>, -A<..>, -D<..> (Clippy-Namen): -Wall, -W031, -Astil, -DW006.
+    // Nur als erstes Zeichen der Gruppe -- der Rest gehoert dem Namen.
+    var lc: int64 := peek8(arg + 1);
+    if lc == 87 || lc == 65 || lc == 68 {
+      var lvl: int64 := 2;
+      if lc == 65 { lvl := 1; }
+      if lc == 68 { lvl := 3; }
+      self._lintListe(lvl, (arg + 2) as pchar);
+      return;
+    }
     while i < argLen {
       var c: int64 := peek8(arg + i);
       
@@ -2885,6 +2971,14 @@ pub type CompilerConfig = class {
     // #2947: beide Schalter wurden erkannt, standen aber in keiner Hilfe.
     PrintStrLn("  --warn-all, -Wall      zusaetzlich Stil- und Massregeln melden");
     PrintStrLn("  --warnings-as-errors   Warnungen brechen ab, kein Erzeugnis");
+    // #3403
+    PrintStrLn("  --lint-warn=<c,..>     Code (W031) oder Gruppe (defekt, stil) melden; kurz -W<c>; -Wall = --warn-all");
+    PrintStrLn("  --lint-allow=<c,..>    Code oder Gruppe nicht melden (auch nicht zaehlen); kurz -A<c>");
+    PrintStrLn("  --lint-deny=<c,..>     Code oder Gruppe melden UND abbrechen (Exit 1, kein Erzeugnis); kurz -D<c>");
+    PrintStrLn("                         Einzelcode schlaegt Gruppe; Codes W001..W040. Gruppe defekt meldet");
+    PrintStrLn("                         immer, Gruppe stil nur mit --warn-all oder -Wstil.");
+    PrintStrLn("                         An der Stelle: @allow(W008, stil) vor Funktion, Anweisung oder Block");
+    PrintStrLn("                         (nur diese Stelle); lokale Variablen mit _-Praefix: kein W001.");
     PrintStrLn("  --no-opt               Optimierungen deaktivieren (wie -O0)");
     PrintStrLn("  -O0|-O1|-O2|-O3        Optimierstufe (Standard: -O2)");
     PrintStrLn("                         Die IR-Paesse (Faltung, Kopienweitergabe, Strength Reduction,");
@@ -4011,8 +4105,29 @@ pub type CompilerConfig = class {
       // kommt es an: ohne den Schalter melden nur die Defektkandidaten, mit
       // ihm zusaetzlich Stil und Masse (Gruppen in src/frontend/linter.lyx).
       if self.warnAll { linter.lnt_SetWarnAll(1); }
+      // #3403: Ebenen je Code/Gruppe und die @allow-Bereiche des Parsers.
+      if self.lintGrpD != 0 { linter.lnt_SetGroupLevel(0, self.lintGrpD); }
+      if self.lintGrpS != 0 { linter.lnt_SetGroupLevel(1, self.lintGrpS); }
+      if self.lintCfg != 0 {
+        var lci: int64 := 1;
+        while lci < 64 {
+          var lcl: int64 := peek64(self.lintCfg + lci * 8);
+          if lcl != 0 { linter.lnt_SetLevel(lci, lcl); }
+          lci += 1;
+        }
+      }
+      linter.lnt_SetAllow(parser.allowBuf, parser.allowCount);
       linter.Lint(astRoot);
       lintResult := linter.GetWarnCount();
+      if linter.GetDenyCount() > 0 {
+        // #3403: deny bricht ab wie --warnings-as-errors, aber nur fuer die
+        // Codes, die so eingestellt sind.
+        EPrintStr("error: abgebrochen -- "c);
+        EPrintInt(linter.GetDenyCount());
+        EPrintStrLn(" Warnung(en) mit -D/--lint-deny"c);
+        self.exitCode := 1;
+        return self.exitCode;
+      }
       if self.warningsAsErrors && lintResult > 0 {
         // #2947: Der Abbruch kam ohne eine Zeile Begruendung — im
         // Bauprotokoll sah das aus wie "ein paar Hinweise", und danach

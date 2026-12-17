@@ -1,4 +1,5 @@
 # Regelkatalog W001–W030
+# Regelkatalog W001–W020 (und W031–W040, #3400/#3401/#3403/#3404/#3408)
 
 Stand: gemessen 2026-12-17, `lyxc 1.3.2F`, Revision a5a3a3f98, `linter.lyx`
 unverändert seit #2991. **Vor Gebrauch neu messen** (`scripts/lintprobe.sh examples/*.lyx`);
@@ -37,8 +38,26 @@ Position = Zeile; Spalten gibt es nicht.
 | W028 | Bedingung aus Literalen | S | ja | ja (ohne -Wall schweigt) | if, while | #3396: `if (1 == 1)`; `while` nur wenn konstant FALSCH (konstant wahr = Endlosschleife). Stil: 16 Treffer im Bestand, alle gewollt (sema-Block, Faltungstests) |
 | W029 | Schreiben in ein String-Literal | D | ja | ja | frei | #3397: `poke8/16/32/64`, `memcpy/memset/memmove/MemCopy` (1. Argument, auch `(s as int64) + i`) und `s[i] := ..` auf eine Variable, die nur ihr Literal hat; Neubelegung löscht den Merker. `StrCopy` ist KEIN Schreibziel (kopiert). Bestand: 13 echte (`std/conv.lyx` IntToHex/IntToBin/IntToStrWithSeparator, `std/android/log.lyx:55`) |
 | W030 | `0 - x` im Zweig von `if (x < 0)` | S | ja | ja (ohne -Wall schweigt) | if | #3398: nur then-Zweig, `x < 0` und `0 > x`. Stil: 105 Treffer in src/ und std/, überwiegend kleine Beträge (Displacements); der else-Zweig von `x >= 0` fehlt |
+| W031 | vorzeichenloser Wert gegen 0 (`u < 0`, `u >= 0`, `0 > u`, `0 <= u`) | D | ja | ja | Parameter, lokal, Cast, Methode | #3400, `tests/lint-golden-ln2b/w031_vorzeichenlos.lyx`. Nur Variable/Parameter mit DEKLARIERTEM Typ `uint8..uint64`/`u8..u64` oder ein Cast darauf; ein Alias oder ein Aufrufergebnis ist unbekannt = still. Im Linter, nicht in sema (damit `-A`/`@allow` greifen). Bestand (src, std, tests, examples: 2135 Dateien): 0 Treffer. `u <= 0`, `u > 0`, `i < 0` schweigen |
+| W032 | totes Schreiben (`x := a; x := b;`, `var x := a; x := b;`) | D | ja | ja | frei, Methode, if/while-Block | #3401. Nur ZWEI benachbarte Anweisungen desselben Blocks, lokale Variable, zweite rechte Seite liest x nicht und enthaelt keinen Aufruf, erste rechte Seite ohne Aufruf; `@redundant`/`@volatile` und `_`-Namen schweigen. Meldet an der Zeile des toten Schreibens. Bestand: 9 Treffer, alle echte Doppelungen (u. a. `std/cloud/digitalocean/apps.lyx:103`: erstes Literal ohne `c`-Suffix) |
+| W033 | verworfenes Ergebnis von alloc/StrNew/StrCopy/StrConcat/StrSub/StrTrim/IntToStr/FloatToStr/StrFromInt | D | ja | ja | frei | #3401. Feste benannte Liste, nur freie Aufrufform als Anweisung. Bestand: 0 Treffer |
+| W034 | Code nach `while (true)` ohne break | D | ja | ja | frei, Methode | #3404. Jedes `break` im Rumpf (auch in einer inneren Schleife) schweigt: Treffer verloren, nie Fehlalarm. Bestand: 33 Treffer (nachgestelltes `return` nach Endlosschleife, z. B. `std/db/postgres.lyx`), alle wahr; kein Defekt, aber unerreichbar |
+| W035 | if- und else-Zweig strukturell gleich | S | ja | ja | frei, Methode | #3404. Stil, weil 1 von 4 Bestandstreffern Absicht ist (`src/parser.lyx`: `else if ... { return 0; } else { return 0; }` mit Kommentar). Nicht fuer else-if-Ketten, nicht fuer zwei leere Zweige |
+| W036 | Schachtelungstiefe > 5 | S | ja | ja | frei | #3404. if/while/for(alle Formen)/repeat/switch/try, `else if` zaehlt nicht; eine Meldung je Funktion an der Zeile, die Tiefe 6 erreicht (Grenze 5/6 gemessen). Bestand: 220 Treffer |
+| W037 | `peek*`/`poke*` mit Literal 0 als Adresse | D | ja | ja | frei | #3408 Punkt 1. `a[0]` ist NICHT gemeint (gueltiger Zugriff). Bestand: 0 Treffer |
+| W038 | doppeltes `free` auf dieselbe lokale Variable im selben Block | D | ja | ja | frei, Methode | #3408 Punkt 2. Auch `free(p as int64, ..)`. Schweigt bei Neubindung (Zuweisung, `var`, `@p`, auch verschachtelt) dazwischen, bei Feldern und bei return/break/throw dazwischen. Bestand: 0 Treffer |
+| W039 | peek/poke, Index, Feld, Methode auf eine lokale Variable nach `free` im selben Block | D | ja | ja | frei | #3408 Punkt 2, gleiche Ausnahmen wie W038. Bestand: 0 Treffer |
+| W040 | zwei aufeinanderfolgende switch-Faelle mit gleichem Rumpf | S | ja | ja | switch | #3404. Bestand: 0 Treffer |
+| (W021–W030) | gehoeren Paket LN2a (#3393..#3398) | | | | | W028 (Bedingung aus Literalen) deckt #3404 Punkt 3 (`if (false)`, `if (1 < 2)`) ab, ich habe dafuer keinen eigenen Code vergeben |
 
 Offen/ungemessen: W004/W003 in Methoden,
 Meldungstexte gegen `diagnostic-quality.md`, Generics, Importquellen, Unicode/Tabs.
 Ältere Issues #3402, #3399: erst `gh issue view`, dann am Baum messen.
 `#3399` ist ein **sema/Compiler**-Befund (Literal außerhalb Typbereich), keine Linterregel.
+
+## Konfiguration und Unterdrückung (#3403)
+
+- Schalter: `-W<c>` / `-A<c>` / `-D<c>` bzw. `--lint-warn=` / `--lint-allow=` / `--lint-deny=` mit Liste (Komma). `<c>` ist `W031`, `031` oder `31`, oder die Gruppe `defekt`/`stil`; `-Wall` = `--warn-all` (bis dahin war `-Wall` ein unbekannter Schalter, obwohl `--help` es nannte). Unbekannter Code: Exit 2 mit Meldung. Einzelcode schlägt Gruppe, unabhängig von der Reihenfolge; bei zweimal demselben Ziel gilt die spätere Angabe.
+- `-A`: schweigt und zählt nicht (auch nicht für `--warnings-as-errors`). `-W`/`-D` schalten den Linter ein (kein `--lint` nötig), `-A` allein nicht. `-W<stilcode>` meldet auch ohne `--warn-all`. `-D`: Meldung UND Abbruch (Exit 1, kein Erzeugnis, Zeile „abgebrochen -- N Warnung(en) mit -D/--lint-deny“); ein deny-Code, der nicht vorkommt, bricht nicht ab.
+- `@allow(W007, stil)` vor Deklaration oder Anweisung: der Parser nimmt das Attribut nach dem Lexen aus der Tokenfolge (`_stripAllow`), der Linter unterdrückt die Codes in den Zeilen der folgenden Stelle samt Rumpf. Das Erzeugnis ist bitgleich. Ein Tippfehler im Code (W999) ist ein Parse-Fehler. Nur die Zielstelle schweigt; ein anderer Code an derselben Stelle und die Nachbarfunktion melden weiter (`tests/linter_konfiguration_3403_test.sh`).
+- `_`-Präfix an lokalen Variablen (gemessen): schweigt zu W001, W002, W003, W032. Meldet weiter: W008 (Beschattung) und W009 (nie geändert).

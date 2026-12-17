@@ -370,7 +370,8 @@ FuncAttr            = EnergyAttr
                     | IntegrityAttr
                     | FlightCritAttr
                     | CapabilityAttr
-                    | UsesCallerCap ;
+                    | UsesCallerCap
+                    | AllowAttr ;
 
 EnergyAttr          = "@energy" "(" IntLiteral ")" ;
 
@@ -391,6 +392,16 @@ WcetAttr            = "@wcet" "(" IntLiteral ")" ;   (* Iterationen, 1..16777215
 StackLimitAttr      = "@stack_limit" "(" IntLiteral ")" ;   (* Bytes, 1..16777215 *)
 
 FlightCritAttr      = "@flight_crit" ;
+
+(* #3403: Linterwarnungen an der Stelle unterdruecken. Steht vor einer
+   Deklaration (Funktion, Methode, verschachtelte Funktion, Variable) ODER vor
+   einer Anweisung (if, while, for, Block, ...) und gilt fuer genau diese Stelle
+   samt Rumpf. Der Parser nimmt das Attribut nach dem Lexen aus der Tokenfolge:
+   es erreicht Baum und .lyu nicht, das Erzeugnis ist mit und ohne bitgleich.
+   Ein Name, der mit "W" und einer Ziffer beginnt, aber kein Code W001..W040 ist,
+   wird abgewiesen. *)
+AllowAttr           = "@allow" "(" LintName { "," LintName } ")" ;
+LintName            = "W001" | "W002" | ... | "W040" | "defekt" | "stil" ;
 
 IntegrityAttr       = "@integrity" "(" IntegrityParams ")" ;
 
