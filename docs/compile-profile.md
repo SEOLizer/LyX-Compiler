@@ -164,10 +164,11 @@ Stand dieses Umfangs:
   Entscheidung. In `basic` und `analysis` `not_instrumented`: der Pass läuft
   ununterbrochen, erfasst aber nichts. Auf arm64 und riscv ist er `absent` —
   diesen Pass gibt es dort nicht, er ist nicht bloß stumm;
-- `ir-optimize`: `not_instrumented`. Die acht Pässe entscheiden tatsächlich
-  etwas, melden es aber noch nicht;
-- `inline`: `not_run`. `src/ir_inline.lyx` ist importiert, wird aber nie
-  instanziiert, und `getFuncBodyStart`/`getFuncBodyEnd` liefern fest `0`;
+- `ir-optimize`: `not_instrumented`. Die Pässe entscheiden tatsächlich
+  etwas, melden es aber noch nicht. Sie laufen nur auf den IR-Zielen; auf
+  x86-64 wird Stage 6 nie erreicht (#3144);
+- `inline`: `absent`. Inlining gibt es nicht (#3156): `src/ir_inline.lyx` war ein
+  Rumpf ohne Aufrufer und liegt jetzt in `work/`;
 - `coverage.missing_capabilities` nennt `PHASE_RSS`, `THREAD_CPU_TIME`,
   `CHILD_CPU_TIME`, `CRITICAL_PATH`, `IO_COUNTERS`, `ALLOCATION_COUNTERS` und
   `INPUT_HASHES`. `DECISION_EVENTS` steht dort nur außerhalb von `detailed`.

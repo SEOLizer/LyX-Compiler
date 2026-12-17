@@ -167,13 +167,13 @@ else
 fi
 
 # 8. coverage trennt die vier Zustaende und nennt die nicht gemeldeten Paesse.
-#    inline ist not_run (vorhanden, nicht verdrahtet), nicht absent.
+#    inline ist absent: es gibt keinen Inlining-Pass (#3156, ir_inline.lyx liegt in work/).
 if python3 -I -c "
 import json
 d=json.load(open('$TMP/b_analysis.json'))
 p={x['pass_id']: x for x in d['coverage']['passes']}
 assert p['sema']['timing']=='measured', p['sema']
-assert p['inline']['timing']=='not_run', p['inline']
+assert p['inline']['timing']=='absent', p['inline']
 assert p['vectorize']['decisions']=='not_instrumented', p['vectorize']
 assert p['ir-optimize']['decisions']=='not_instrumented', p['ir-optimize']
 assert 'DECISION_EVENTS' in d['coverage']['missing_capabilities']

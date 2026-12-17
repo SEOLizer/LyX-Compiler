@@ -66,16 +66,15 @@ Ein IR, das du später in jedes Target übersetzen kannst, z.B.:
 
 Du musst nicht gleich SSA machen. Ein *3-Address-Code* reicht erstmal.
 
-**IR-Optimierungen** (v0.5.0):
+**IR-Optimierungen** (v0.5.0) -- laufen auf den IR-Zielen (arm64, riscv64, lyxos, ...), NICHT auf x86-64: dort erzeugt der Codegen direkt aus dem AST und erreicht Stage 6 nie (#3144); `--dump-ir=nach` zeigt den optimierten Stand:
 
 - Constant Folding: Compile-time Auswertung von Konstantenausdrücken
-- Dead Code Elimination: Entfernung von unbenutztem Code
-- Common Subexpression Elimination (CSE): Erkennung von wiederholten Berechnungen
-- Copy Propagation: Ersetzen von Kopien durch ihre Quelle
+- Dead Code Elimination: Entfernung von unbenutztem Code, auch nie gelesener Variablen (nur deklarierte Variablen, nicht Argumentbloecke; #3145)
+- Common Subexpression Elimination (CSE): lokale Wertnummerierung je erweitertem Grundblock; die spaetere Berechnung wird zur Kopie der frueheren (#3144). Nicht ueber Bloecke hinweg (GVN braucht CFG/Dominatoren, #3152)
+- Copy Propagation: ein Lesezugriff auf `a` wird auf die Variable `x` umgelenkt, die denselben Wert haelt (`a := x; b := a`); die alte Fassung suchte IRO_MOVE, das ir_lower nie emittiert (#3145)
 - Strength Reduction: Multiplikation mit einer Zweierpotenz wird zum Linksschieben
   (`x * 2` → `x << 1`). Die Division wird **nicht** reduziert — Rechtsschieben rundet
   ab, Division trunkiert Richtung Null (#2893)
-- Function Inlining: Direktes Einfügen von Funktionsaufrufen
 
 ### 2) Target-Contract (ISA)
 
@@ -116,7 +115,6 @@ lyxc/
     ir.pas
     lower_ast_to_ir.pas
     ir_optimize.pas          IR optimizations (Constant Folding, CSE, DCE, etc.)
-    ir_inlining.pas         Function inlining
   backend/
     backend_intf.pas        (Interfaces)
     x86_64/
@@ -518,7 +516,6 @@ Basisfunktionen: concat/splice später; erstmal: length, compare, to_cstr (wenn 
 - ✅ **Common Subexpression Elimination (CSE)**: Erkennung von wiederholten Berechnungen
 - ✅ **Copy Propagation**: Ersetzen von Kopien durch ihre Quelle
 - ✅ **Strength Reduction**: `x * 2^k` → `x << k`; die Division wird nicht reduziert (#2893)
-- ✅ **Function Inlining**: Direktes Einfügen von Funktionsaufrufen
 - ✅ **CLI-Option --no-opt**: Deaktiviert IR-Optimierungen
 
 ### v0.5.1 — "VMT (Virtual Method Table)"

@@ -480,6 +480,8 @@ Source (.lyx / .lyu)
 +-------------------+
 |    IR Optimizer   |  ← Constant Folding, DCE, CSE,
 +-------------------+     Copy Propagation, Strength Reduction
+                            (nur IR-Ziele: arm64/riscv64/lyxos/...;
+                             x86-64 geht direkt aus dem AST, #3144)
         │
         ▼
 +-------------------------------+
