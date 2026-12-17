@@ -257,5 +257,157 @@ true
 true" ] && ok "Upcast/gleiche Klasse/Basisvariable recyceln weiter [$tz]" || nok "Upcast [$tz]" "'$AUS'"
 done
 
+# ---------------------------------------------------------------- Punkt 5 ----
+# Arrays mit Startwert, `new T[n]`, ausdrueckliches `dispose` (IR), Array-Felder (x86 + IR).
+# Spitzenspeicher je Ziel; dazu die Gegenseite: was die Funktion verlaesst, wird NICHT
+# freigegeben, und ein zweites `dispose` gibt nichts doppelt zurueck.
+cat > "$T/lit.lyx" <<'EOL'
+fn main(): int64 {
+    var s: int64 := 0;
+    for o := 1 to 100000 {
+        var a: array<int64> := [1, 2, 3, 4, 5];
+        var f: [3]int64 := [7, 8, 9];
+        s += a[2] + len(a) + f[1] + len(f);
+    }
+    PrintLn(s);
+    return 0;
+}
+EOL
+cat > "$T/neu.lyx" <<'EOL'
+fn main(): int64 {
+    var s: int64 := 0;
+    for o := 1 to 100000 {
+        var a: array<int64> := new int64[1000];
+        a[5] := o;
+        s += a[5] + len(a);
+    }
+    PrintLn(s);
+    return 0;
+}
+EOL
+cat > "$T/disp.lyx" <<'EOL'
+fn mk(n: int64): array<int64> {
+    var a: array<int64>;
+    push(a, n);
+    return a;
+}
+fn main(): int64 {
+    var s: int64 := 0;
+    for o := 1 to 100000 {
+        var a: array<int64> := new int64[1000];
+        a[5] := o;
+        s += a[5] + len(a);
+        dispose a;
+        dispose a;
+        var b: array<int64> := mk(o);
+        s += len(b) + b[0];
+        dispose b;
+    }
+    PrintLn(s);
+    return 0;
+}
+EOL
+cat > "$T/feld.lyx" <<'EOL'
+type Box = class {
+    items: array<int64>;
+    n: int64;
+    fn Create() { self.n := 1; }
+    fn Close() { dispose self.items; }
+};
+fn main(): int64 {
+    var s: int64 := 0;
+    for o := 1 to 100000 {
+        var b: Box := new Box();
+        var t: array<int64>;
+        push(t, 1); push(t, 2);
+        b.items := t;
+        s += len(b.items);
+        dispose b.items;
+        var c: Box := new Box();
+        var u: array<int64> := new int64[1000];
+        c.items := u;
+        c.Close();
+        dispose b;
+        dispose c;
+    }
+    PrintLn(s);
+    return 0;
+}
+EOL
+cat > "$T/flucht.lyx" <<'EOL'
+fn mk2(n: int64): array<int64> {
+    var a: array<int64> := new int64[1000];
+    a[0] := n; a[999] := n + 1;
+    return a;
+}
+var halde: array<int64>;
+fn merk(n: int64) {
+    var a: array<int64> := new int64[2];
+    a[0] := n; a[1] := n * 2;
+    push(halde, a as int64);
+}
+fn zwei(): int64 {
+    var p: [4]int64;
+    var q: [4]int64;
+    p[0] := 1; q[0] := 2;
+    var r: int64 := p[0] * 10 + q[0];
+    dispose p;
+    dispose p;
+    return r;
+}
+fn main(): int64 {
+    var s: int64 := 0;
+    for i := 1 to 2000 {
+        var t: array<int64> := mk2(i);
+        merk(i);
+        s += t[0] + t[999] + 3 * i + 2;
+        s += zwei();
+    }
+    var h: int64 := 0;
+    for k := 0 to len(halde) - 1 {
+        var e: array<int64> := halde[k] as array<int64>;
+        h += e[1];
+    }
+    PrintLn(s);
+    PrintLn(h);
+    return 0;
+}
+EOL
+cat > "$T/fluchtl.lyx" <<'EOL'
+fn mk(n: int64): array<int64> {
+    var a: array<int64> := [n, n + 1, n + 2];
+    return a;
+}
+fn main(): int64 {
+    var s: int64 := 0;
+    for i := 1 to 2000 {
+        var r: array<int64> := mk(i);
+        s += r[0] + r[2];
+    }
+    PrintLn(s);
+    return 0;
+}
+EOL
+for z in "x86_64 -" "arm64 ${QEMU_ARM64:-}" "riscv64 ${QEMU_RISCV64:-}"; do
+  set -- $z; tz="$1"; em="${2:-}"
+  if [ "$tz" = x86_64 ]; then [ "$(uname -m)" = "x86_64" ] || continue; em=-; fi
+  if [ -z "$em" ]; then echo "HINWEIS: kein qemu fuer $tz -- Punkt 5 dort nicht gemessen"; continue; fi
+  LIMIT=20000; [ "$tz" = x86_64 ] && LIMIT=2000   # x86: Stapelwachstum 5,4 MB soll sichtbar rot werden
+  schranke "$tz" "$em" "$T/lit.lyx" lit $LIMIT "1900000" "Arrays mit Startwert [$tz]"
+  schranke "$tz" "$em" "$T/neu.lyx" neu 20000 "5100050000" "new T[n] ohne dispose [$tz]"
+  schranke "$tz" "$em" "$T/disp.lyx" disp 20000 "10100200000" "ausdrueckliches dispose, doppelt, Aufrufergebnis [$tz]"
+  schranke "$tz" "$em" "$T/feld.lyx" feld 20000 "200000" "dispose auf Array-Feld [$tz]"
+  lauf "$tz" "$em" "$T/flucht.lyx" flucht || { nok "Flucht/Doppelfreigabe [$tz]" "$AUS"; continue; }
+  FL="$AUS"
+  # Erwartung rechnerisch: s = sum_i (i + (i+2) + i + (i+1) + 12) = sum(4i + 15) ; h = sum_i 2i
+  ex1=$(( 5 * 2000 * 2001 / 2 + 15 * 2000 )); ex2=$(( 2 * 2000 * 2001 / 2 ))
+  if [ "$tz" != x86_64 ]; then   # x86 legt ein Literal auf den Stapel: ein Rueckgabewert dort ist ein eigener Befund
+    lauf "$tz" "$em" "$T/fluchtl.lyx" fluchtl
+    [ "$AUS" = "$(( 2 * 2000 * 2001 / 2 + 2 * 2000 ))" ] && ok "Flucht: zurueckgegebenes Literal-Array bleibt heil [$tz]" || nok "Flucht Literal [$tz]" "'$AUS'"
+  fi
+  [ "$FL" = "$ex1
+$ex2" ] && ok "Flucht: zurueckgegebene und abgelegte Arrays bleiben heil, Doppel-dispose frei [$tz]" || nok "Flucht/Doppelfreigabe [$tz]" "'$FL' erwartet '$ex1 $ex2'"
+done
+
 echo "$PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]

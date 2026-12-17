@@ -13855,7 +13855,13 @@ pub type Codegen = class {
     // durch einen VirtualAlloc-Helfer, #1678) -- ein roher Syscall waere ein
     // Schuss ins Blaue. Dort bleibt es bei der Belegung ohne Freigabe.
     if (self.msAbi != 0) { return; }
-    var off: int64 := peek64(self.locals + li * CG_LOCAL_SZ + CG_LOCAL_OFF_RBPOFF);
+    self.cg_emitArrayMunmap(peek64(self.locals + li * CG_LOCAL_SZ + CG_LOCAL_OFF_RBPOFF), 1);
+  }
+
+  // rax = Zeiger auf ein Array (Kopf {cap, len}): Block per munmap zurueckgeben. Null
+  // bleibt liegen. speichern != 0: der Local bei `off` wird danach 0, sonst nur rax
+  // (ein Feld wird nicht gesetzt -- #3419, `dispose self.items`).
+  fn cg_emitArrayMunmap(off: int64, speichern: int64) {
     self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);                    // test rax, rax
     var pNull: int64 := self.cg_bumpVor(0x84);                               // jz ueberspringen
     self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x30);                    // mov rsi, [rax]  (cap)
@@ -13865,8 +13871,49 @@ pub type Codegen = class {
     self.cg_e8(0xB8); self.cg_e32(11);                                       // mov eax, SYS_munmap
     self.cg_e8(0x0F); self.cg_e8(0x05);                                      // syscall
     self.cg_e8(0x31); self.cg_e8(0xC0);                                      // xor eax, eax
-    self.cg_storeRax(off);                                                   // Local := 0
+    if (speichern != 0) { self.cg_storeRax(off); }                           // Local := 0
     self.cg_bumpZiel(pNull);
+  }
+
+  // #3419: `var a := [x, y, z];` legte das Literal mit `sub rsp` auf den Stapel -- in einer
+  // Schleife wuchs er je Durchlauf um 16 + 8 n Byte (100.000 Durchlaeufe mit 5 Elementen:
+  // 5,4 MB), ohne dass je etwas zurueckging. Verlaesst der Name den Rahmen nicht (dieselbe
+  // Fluchtanalyse wie fuer Rahmen-Arrays, cg_arrFlucht ohne push/pop), entsteht das Array
+  // stattdessen an FESTER Stelle im Rahmen und wird je Durchlauf neu beschrieben. 1 = so
+  // erzeugt, rax = Zeiger auf den Kopf {cap, len}; 0 = der Aufrufer erzeugt es wie bisher.
+  // Gleiche Ablage wie der Literal-Zweig in cg_genExpr (Kopf, dann 8 Byte je Element).
+  fn cg_litImRahmen(init: int64, name: pchar, nlen: int64, localIdx: int64): int64 {
+    if (init < 0 || self.cg_nkind(init) != 100 || self.curBodyNode < 0) { return 0; }
+    var cnt: int64 := 0;
+    var el: int64 := self.cg_nc0(init);
+    while (el != -1) { cnt := cnt + 1; el := self.cg_nnext(el); }
+    if (cnt <= 0 || cnt > 256) { return 0; }
+    if (self.cg_arrFlucht(self.curBodyNode, name, nlen, 0, 0) != 0) { return 0; }
+    var off: int64 := self.cg_reserveFrame(16 + cnt * 8);
+    self.cg_movRaxImm(cnt);
+    self.cg_storeRax(off);
+    self.cg_storeRax(off + 8);
+    var i: int64 := 0;
+    el := self.cg_nc0(init);
+    while (el != -1) {
+      self.cg_genExpr(el);
+      self.cg_storeRax(off + 16 + i * 8);
+      i += 1;
+      el := self.cg_nnext(el);
+    }
+    poke8(self.localFrameArr + localIdx, 1);   // dispose gibt einen Rahmenblock nicht zurueck
+    self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x85); self.cg_e32(off);   // lea rax, [rbp+off]
+    return 1;
+  }
+
+  // #3419: Ist der Operand von `dispose` ein ARRAY-FELD (`dispose self.items`, `dispose b.items`)?
+  // Die Klasse des Empfaengers muss bekannt sein und das Feld den Typnamen "Array" tragen
+  // (`Array<T>`, `T[]`, `array<T>`). Nicht erfasst: ein Feld fester Groesse `[N]T`.
+  fn cg_dispArrayFeld(op: int64): int64 {
+    if (op < 0 || self.cg_nkind(op) != CGN_FIELD) { return 0; }
+    var pc: int64 := self.cg_objClassIdx(self.cg_nc0(op));
+    if (pc < 0) { return 0; }
+    return self.cg_isFieldArray(pc, self.cg_nsval(op), self.cg_nslen(op));
   }
 
   // #3203: Zelle der Freiliste fuer Objekte der Groesse `groesse` (Vielfaches
@@ -27110,6 +27157,15 @@ pub type Codegen = class {
       var dynNoInit: int64 := 0;
       if (init < 0 && peek8(self.localIsArray + localIdx) != 0
           && peek64(self.localArraySize + localIdx * 8) == 0) { dynNoInit := 1; }
+      // #3419: `var a: array<T> := new T[n];` -- frischer mmap-Block, gehoert dem Local
+      // (cg_genArrayNewEx), geht am Blockende zurueck, wenn der Name den Rahmen nicht
+      // verlaesst. Inline-Struct-Elemente (> 8 Byte) ausgenommen: dort ist (cap + 2) * 8
+      // nicht die Laenge des Blocks.
+      if (init >= 0 && self.cg_nkind(init) == CGN_NEW && (self.cg_nival(init) & 8) != 0
+          && peek8(self.localIsArray + localIdx) != 0) {
+        var nwCi: int64 := self.cg_findClass(self.cg_nsval(init), self.cg_nslen(init));
+        if (nwCi < 0 || self.cg_istStructTyp(nwCi) == 0 || self.cg_classStructSize(nwCi) <= 8) { implFrei := 1; }
+      }
 
       // #1152: dasselbe fuer eine Map ohne Initialisierung. `var m: Map<int64,
       // int64>;` liess den Slot null, und der erste Schreibzugriff traf die
@@ -27161,7 +27217,7 @@ pub type Codegen = class {
         } else {
           // #2133: ein Satz bleibt ein Satz (nicht auspacken).
           if (vdSatz == 2) { self.satzKontext := 1; }
-          self.cg_genExpr(init);
+          if (self.cg_litImRahmen(init, name, nlen, localIdx) == 0) { self.cg_genExpr(init); }   // #3419
           // #3383: `var a: S[] := [];` -- das leere Literal beginnt mit cap 1024
           // zu je acht Byte; bei breiteren Struct-Elementen die Kapazitaet
           // angleichen (derselbe Block, cg_emitEmptyDynArray).
@@ -28377,11 +28433,13 @@ pub type Codegen = class {
       var dpOp: int64 := self.cg_nc0(ni);
       var dpArr: int64 := self.cg_dispArrayLocal(dpOp);
       var dpFrei: int64 := 0;
-      if (dpArr == 0) { dpFrei := self.cg_dispFreiGroesse(dpOp); }
+      var dpFeld: int64 := 0;
+      if (dpArr == 0) { dpFeld := self.cg_dispArrayFeld(dpOp); }   // #3419
+      if (dpArr == 0 && dpFeld == 0) { dpFrei := self.cg_dispFreiGroesse(dpOp); }
       // #1624: auch hier darf der Destruktor aus einer Basisklasse stammen.
       var dmb: int64 := 0;
       var dmbLen: int64 := 0;
-      if (dispCi >= 0 && dpArr == 0) {
+      if (dispCi >= 0 && dpArr == 0 && dpFeld == 0) {
         var dlc: int64 := alloc(8);
         dmb := self.cg_findInheritedMangled(dispCi, "Destroy"c, 7, dlc);
         dmbLen := peek64(dlc);
@@ -28390,6 +28448,8 @@ pub type Codegen = class {
       self.cg_genExpr(dpOp);   // Empfaenger → rax
       if (dpArr != 0) {
         self.cg_emitArrayFrei(dpOp);
+      } else if (dpFeld != 0) {
+        if (self.msAbi == 0) { self.cg_emitArrayMunmap(0, 0); }   // #3419
       } else {
         var dpSlot: int64 := 0;
         if (dpFrei > 0) {

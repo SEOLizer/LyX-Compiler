@@ -13372,6 +13372,13 @@ pub type IRLower = class {
           vdTemp := self._structKopie(vdTemp, vdWs);
         }
         self.irAddInstrDirect(IRO_STORE_LOCAL, vdSlot, vdTemp, -1, 0);
+        // #3419: ein frisch belegtes Array (Literal, `new T[n]`) geht am Blockende zurueck,
+        // wenn der Name den Rahmen nicht verlaesst -- wie `var a: array<T>;` (art 2).
+        // Aufrufergebnisse bleiben aussen vor: wem der Block gehoert, ist nicht zu sehen.
+        if self.arrBody >= 0 && self._arrFrisch(stmt, vdInit) != 0
+           && self._arrFlucht(self.arrBody, self.nodeSVal(stmt), self.nodeSLen(stmt), 0, 0, 1) == 0 {
+          self._arrFreiAnmelden(vdSlot, 2, 0);
+        }
       } else {
         // #3269: Ohne Startwert ist eine lokale Variable 0 (null bei Zeigern und
         // Klassen) -- wie x86, das den Slot nullt. Der Slot ist ein frisches Temp
@@ -13608,6 +13615,9 @@ pub type IRLower = class {
   // Nicht erfasst: break/continue und ein Wurf, der die Funktion verlaesst (dort
   // laeuft die Freigabe nicht) -- das Array bleibt dann wie bisher liegen.
   fn _arrFreiAnmelden(slot: int64, art: int64, groesse: int64) {
+    // #3419: i386 und arm32 kennen IRO_FREE nicht ("Opcode 113"); seit #3387 scheiterte dort
+    // schon `var a: array<T>;`. Dort bleibt das dynamische Array wie vor #3387 liegen.
+    if art == 2 && self._ilp32() != 0 { return; }
     if self.arrFreiN >= self.arrFreiCap {
       var nc: int64 := self.arrFreiCap * 2;
       var nb: int64 := alloc(nc * 24);
@@ -15004,10 +15014,79 @@ pub type IRLower = class {
     return 0;
   }
 
+  // #3419: Liefert die Deklaration `vd` mit dem Startwert `init` einen frischen, dem Local
+  // gehoerenden IRO_ALLOC-Block mit Kopf {cap,len} und 8-Byte-Slots? Array-Literal oder
+  // `new T[n]`, deklariert als dynamisches/Literal-Array oder ohne Typ. Ein `[N]T`
+  // mit Literal ist ebenso ein Block aus _lowerArrayLit.
+  fn _arrFrisch(vd: int64, init: int64): int64 {
+    if init < 0 { return 0; }
+    var ik: int64 := self.nodeKind(init);
+    if ik == NK_NEW {
+      if (self.nodeIVal(init) & 8) == 0 { return 0; }
+    } else if ik != NK_ARRAY_LIT {
+      return 0;
+    }
+    var tn: int64 := self.nodeC0(vd);
+    if tn >= 0 {
+      if self._istKopfArray(tn) == 0 { return 0; }
+      if self._idxBreiteTyp(self._arrElemTyp(tn)) != 0 { return 0; }   // schmale Slots: Laenge stimmt nicht
+      if self._wertStructBytes(self._arrElemTyp(tn)) > 8 { return 0; }
+    }
+    return 1;
+  }
+
+  // #3419: `dispose a` auf einem ARRAY. Lokales Array mit angemeldeter Freigabe (am
+  // Blockende): dieselbe Freigabe jetzt, der Local danach null -- das Blockende sieht
+  // null und gibt nichts zweimal zurueck. Sonst ein dynamisches Array (Kopf {cap,len},
+  // Block aus IRO_ALLOC, Laenge (cap + 2) * 8): zurueckgeben; Feld, Aufrufergebnis und
+  // Parameter werden dabei NICHT genullt. Ein festes `[N]T` ohne Anmeldung liegt in
+  // der Arena und bleibt liegen. Gibt 1 zurueck, wenn der Operand ein Array war.
+  fn _disposeArray(ptr: int64, ptrTemp: int64): int64 {
+    if self._ilp32() != 0 { return 0; }   // kein IRO_FREE auf i386/arm32 (siehe _arrFreiAnmelden)
+    var tn: int64 := self._exprTypeNode(ptr);
+    if tn < 0 || self._istKopfArray(tn) == 0 { return 0; }
+    var fest: int64 := 0;
+    if self.nodeKind(tn) == NK_TYPE_ARRAY_FIXED { fest := 1; }
+    if self.nodeKind(ptr) == NK_IDENT {
+      var sl: int64 := self._findLocalSlot(self.nodeSVal(ptr), self.nodeSLen(ptr));
+      if sl >= 0 {
+        var i: int64 := self.deferCount - 1;
+        while i >= 0 {
+          var e: int64 := peek64(self.deferBuf + i * 8);
+          if e < 0 && peek64(self.arrFreiTab + (0 - e - 2) * 24) == sl {
+            self._deferEintrag(e);
+            self.irAddInstrDirect(IRO_STORE_LOCAL, sl, self._konst(0), -1, 0);
+            return 1;
+          }
+          i -= 1;
+        }
+        if fest != 0 { return 1; }
+        self._arrBlockFrei(ptrTemp);
+        self.irAddInstrDirect(IRO_STORE_LOCAL, sl, self._konst(0), -1, 0);
+        return 1;
+      }
+    }
+    if fest == 0 { self._arrBlockFrei(ptrTemp); }
+    return 1;
+  }
+
+  // Block eines dynamischen Arrays zurueck (null bleibt liegen): Laenge (cap + 2) * 8.
+  fn _arrBlockFrei(p: int64) {
+    var lEnde: int64 := self.genLabel();
+    self.irAddInstrDirect(IRO_BR_FALSE, -1, p, -1, lEnde);
+    var cap: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_LOAD_FIELD, cap, p, 0, 0);
+    var cap2: int64 := self._t1Rechnung(IRO_ADD, cap, self._konst(2));
+    var bytes: int64 := self._t1Rechnung(IRO_SHL, cap2, self._konst(3));
+    self.irAddInstrDirect(IRO_FREE, self.allocTemp(), p, bytes, 0);
+    self.irEmitLabel(lEnde);
+  }
+
   fn lowerDispose(stmt: int64) {
     var ptr: int64 := self.nodeC0(stmt);
     if (ptr >= 0) {
       var ptrTemp: int64 := self.lowerExpr(ptr);
+      if self._disposeArray(ptr, ptrTemp) != 0 { return; }
       // #2056: 2 = sema konnte es nicht entscheiden (Klasse oder Basis in
       // einem anderen Modul). Dann wird hier aufgeloest und gerufen, WENN es
       // einen Destruktor gibt.
