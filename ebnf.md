@@ -8,6 +8,7 @@
 > vorzeichenbehafteten Ganzzahltypen (`i8`..`i64`) jetzt auch fuer den
 > var-Deklarator, und 20.1 haelt fest, wann Indexzugriffe geprueft werden und
 > wo schmale Ganzzahltypen gekuerzt werden.
+> Neu: `@formatstring` vor einem Parameter (Abschnitt 6, #3311).
 > Bekannte Abweichungen zwischen Grammatik und Compiler stehen in 20.1.
 
 Status: Normativ — verbindliche Fassung. Massgeblich ist ausschliesslich
@@ -573,8 +574,17 @@ FnTypeParam         = Ident [ ":" Ident ] ;
 
 ParamList           = Param { "," Param } ;
 
-Param               = [ "con" ] [ "ref" ] Ident ":" Type [ "=" Expr ] ;
+Param               = { "@formatstring" } [ "con" ] [ "ref" ] Ident ":" Type [ "=" Expr ] ;
 
+(* #3311: `@formatstring` unmittelbar vor einem Parameter markiert ihn als Format
+   im Sinne von StrFormat (%s %d %x %0Nx %%). sema prueft an jedem Aufruf der
+   Funktion ein Zeichenketten-LITERAL an dieser Stelle wie bei StrFormat selbst
+   (#3175): unbekannter Spezifizierer, einzelnes `%`, mehr Platzhalter als
+   Parameter hinter dem Format, `%s` mit Ganzzahl-Konstante, `%d`/`%x` mit
+   Zeichenkette. Kein Literal: nicht entscheidbar, keine Meldung. Nur Aufrufe
+   ueber den Namen einer Funktion derselben Uebersetzung; die Marke an einer
+   importierten Funktion wird (noch) nicht ausgewertet. An einer Funktion
+   bleibt `@formatstring` ein unbekanntes Attribut. *)
 (* #1528: `ref` uebergibt einen STRUCT-Parameter nach Referenz. Ohne `ref` ist
    ein Struct-Parameter ein WERT: die Funktion bekommt beim Eintritt eine
    Kopie, und Aenderungen daran bleiben in der Funktion. Das entspricht der
