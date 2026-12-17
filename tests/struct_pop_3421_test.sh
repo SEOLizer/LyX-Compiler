@@ -7,6 +7,7 @@
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
+. "$(dirname "$0")/lib/qemu.sh"   # #2048: Emulatorname nur dort suchen
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 PASS=0; FAIL=0
 ok() { echo "PASS $1"; PASS=$((PASS+1)); }
@@ -37,7 +38,8 @@ fn main(): int64 {
 }
 LYX
 for t in x86_64 arm64 riscv64; do
-  case $t in arm64) run="qemu-aarch64";; riscv64) run="qemu-riscv64";; *) run="";; esac
+  case $t in arm64) run="$QEMU_ARM64";; riscv64) run="$QEMU_RISCV64";; *) run="";; esac
+  if [ "$t" != x86_64 ] && [ -z "$run" ]; then echo "SKIP $t: kein Emulator (lib/qemu.sh)"; continue; fi
   if [ -n "$run" ] && ! command -v $run >/dev/null; then echo "SKIP $t: $run fehlt"; continue; fi
   if ! "$LYXC" --target=$t --std-path="$ROOT" "$TMP/p.lyx" -o "$TMP/p_$t" >"$TMP/p_$t.log" 2>&1; then no "$t: uebersetzt" "$(grep -iE 'error|lyxc:' "$TMP/p_$t.log" | head -1)"; continue; fi
   ( ulimit -c 0; ulimit -v 4000000; cd "$TMP"; $run "$TMP/p_$t" ) >/dev/null 2>&1; rc=$?

@@ -8,6 +8,7 @@
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
+. "$(dirname "$0")/lib/qemu.sh"   # #2048: Emulatorname nur dort suchen
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 PASS=0; FAIL=0
 ok() { echo "PASS $1"; PASS=$((PASS+1)); }
@@ -23,12 +24,12 @@ fn helper(): int64 { return 5; }
 fn main(): int64 { return 40 + helper(); }
 LYX
 LD=/usr/aarch64-linux-gnu
-if command -v qemu-aarch64 >/dev/null && [ -e $LD/lib/ld-linux-aarch64.so.1 ]; then
+if [ -n "$QEMU_ARM64" ] && [ -e $LD/lib/ld-linux-aarch64.so.1 ]; then
   if "$LYXC" --target=arm64 --std-path="$ROOT" "$TMP/dyn.lyx" -o "$TMP/dyn" >"$TMP/dyn.log" 2>&1; then
-    ( ulimit -c 0; cd "$TMP"; timeout 60 qemu-aarch64 -L $LD "$TMP/dyn" ) >/dev/null 2>&1; rc=$?
+    ( ulimit -c 0; cd "$TMP"; timeout 60 "$QEMU_ARM64" -L $LD "$TMP/dyn" ) >/dev/null 2>&1; rc=$?
     [ "$rc" = 45 ] && ok "arm64 dynamisch: main laeuft (rc 45), nicht der Helfer davor" || no "arm64 dynamisch" "rc $rc statt 45"
   else no "arm64 dynamisch uebersetzt nicht" "$(grep -i error "$TMP/dyn.log" | head -1)"; fi
-else echo "SKIP arm64 dynamisch: qemu-aarch64 oder $LD fehlt"; fi
+else echo "SKIP arm64 dynamisch: QEMU_ARM64 oder $LD fehlt"; fi
 "$LYXC" --target=arm64 --std-path="$ROOT" "$TMP/stat.lyx" -o "$TMP/stat" >/dev/null 2>&1
 "$LYXC" --target=macos-arm64 --std-path="$ROOT" "$TMP/stat.lyx" -o "$TMP/mac" >/dev/null 2>&1
 python3 -I - "$TMP/stat" "$TMP/mac" <<'PY'
