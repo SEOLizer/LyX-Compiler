@@ -327,6 +327,8 @@ pub type Sema = class {
   srcLen:     int64;
   pNodes:     int64;   // Parser.nodes buffer
   pNodeCount: int64;
+  pMuTab:     int64;   // #3436: Parser.muTab der aktiven Arena (Knotenindizes mit @must_use)
+  pMuCount:   int64;
   lyuDeklTiefe: int64;   // #2014/#1971: >0 = Importe einer .lyu-Deklaration werden verarbeitet
   // #2948: >0, waehrend Pass1 ueber eine IMPORTIERTE Unit laeuft. Dieselbe
   // Sema-Instanz fuehrt beide Laeufe; ohne die Unterscheidung meldete der
@@ -1956,6 +1958,21 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     // (std/string.lyx) meint den Nullzeiger, und Adresse und int64 sind in
     // Lyx dasselbe Maschinenwort.
     if (valueNi >= 0 && self.sn_kind(valueNi) == SNK_CAST) { return 0; }
+    // #3224: bool und int64 sind EINE Typklasse; `var c: bool := n;` ging bis
+    // 1.3.6B still durch. Gemessen (2026-12-17, 1804 Dateien in src/ std/ tests/,
+    // jede Init-, Zuweisungs-, Argument- und Rueckgabestelle): 0 Fundstellen.
+    // Deshalb WARNUNG -- nur fuer Bezeichner und Literale, deren Typ sicher
+    // bekannt ist (kein _inferExprType-Raten bei Ausdruecken). Die Bedingung
+    // `if (n)` bleibt ungemeldet: der Bestand nutzt sie an ~6400 Stellen.
+    if ((want == TY_BOOL && got == TY_INT64) || (want == TY_INT64 && got == TY_BOOL)) {
+      if (valueNi >= 0) {
+        var bk: int64 := self.sn_kind(valueNi);
+        if (bk == SNK_IDENT || bk == 40 || bk == 44) {
+          self._warnNode("Wahrheitswert und Ganzzahl werden ineinander umgewandelt; `as` schreiben, wenn gewollt (#3224)"c, valueNi);
+        }
+      }
+      return 0;
+    }
     var cw: int64 := self._typeClass(want);
     var cg: int64 := self._typeClass(got);
     if (cw == 0 || cg == 0) { return 0; }
@@ -2902,6 +2919,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     var n: int64 := cp.GtVorlageEinhaengen(rv);
     self.pNodes := cp.nodes;
     self.pNodeCount := cp.nodeCount;
+    self.pMuTab := cp.muTab; self.pMuCount := cp.muCount;   // #3436
     // #3276: der Parse-Cache haelt Arena, Zaehler und Kopf der Unit vom Zeitpunkt
     // VOR dem Einhaengen; der Codegen liest die Unit von dort.
     if (n > 0 && self.gtCurAktiv != 0) { pcAktualisieren(altNodes, cp.nodes, cp.nodeCount, cp.rootHead); }
@@ -3273,6 +3291,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     // WP-L6: Caps ZUERST extrahieren (vor Pass1) für Pruning-Entscheidung
     var savedSrc:      pchar := self.src;
     var savedNodes:    int64 := self.pNodes;
+    var savedMuTab:    int64 := self.pMuTab;     // #3436
+    var savedMuCount:  int64 := self.pMuCount;
     // #2125: die Knotenzahl gehoert zur Tabelle. Blieb sie die des Haupt-
     // moduls, galt jeder Index jenseits davon als ungueltig — bei einem
     // kleinen Hauptprogramm sah _pushTypeParams die Typparameter der hinteren
@@ -3286,6 +3306,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self.src       := p.src;
     self.pNodes    := p.nodes;
     self.pNodeCount := p.nodeCount;
+    self.pMuTab    := p.muTab;      // #3436
+    self.pMuCount  := p.muCount;
     self.pToks     := p.toks;
     self.pTokCount := p.tokCount;
     self.curFile   := path;
@@ -3377,6 +3399,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       self.src       := savedSrc;
       self.pNodes    := savedNodes;
       self.pNodeCount := savedNodeCnt;
+      self.pMuTab    := savedMuTab;
+      self.pMuCount  := savedMuCount;
       self.pToks     := savedToks;
       self.pTokCount := savedTokCount;
       self.curFile   := savedCurFile;
@@ -3552,6 +3576,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self.src       := savedSrc;
     self.pNodes    := savedNodes;
     self.pNodeCount := savedNodeCnt;
+    self.pMuTab    := savedMuTab;
+    self.pMuCount  := savedMuCount;
     self.pToks     := savedToks;
     self.pTokCount := savedTokCount;
     self.curFile   := savedCurFile;
@@ -3799,6 +3825,24 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     free(vBox, 8);
   }
 
+  // #3399 Rest: Element eines festen Arrays gegen dessen Elementtyp. Der Name
+  // muss eine lokale oder Modul-Variable mit Typknoten T[N] (101) sein; sonst
+  // -1-Kette = kein Urteil (fail-open wie _fixedArraySize).
+  fn _checkElemBereich(lval: int64, valNi: int64): void {
+    if (valNi < 0) { return; }
+    var bNi: int64 := self.sn_c0(lval);
+    if (bNi < 0 || self.sn_kind(bNi) != SNK_IDENT) { return; }
+    var si: int64 := self.Lookup(self.sn_sVal(bNi), self.sn_sLen(bNi));
+    if (si < 0 || self.SymKind(si) != SYM_VAR) { return; }
+    var declNi: int64 := self.SymNodeIdx(si);
+    if (declNi < 0 || self.sn_kind(declNi) != SNK_VAR_DECL) { return; }
+    var typeNi: int64 := self.sn_c0(declNi);
+    if (typeNi < 0 || self.sn_kind(typeNi) != 101) { return; }
+    var elemNi: int64 := self.sn_c0(typeNi);
+    if (elemNi < 0) { return; }
+    self._checkIntKonstBereich(self.ResolveType(elemNi), valNi, valNi);
+  }
+
   // #3405: Breite einer eingebauten Ganzzahl in Bit, 0 = keine (oder unbestimmt).
   fn _intBreite(t: int64): int64 {
     if (t == TY_INT8 || t == TY_UINT8)   { return 8; }
@@ -3876,6 +3920,19 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     return buf as pchar;
   }
 
+  // #3436: Tabelle der @must_use-Knoten der Arena setzen (der Treiber nach Init).
+  fn SetMuTab(tab: int64, n: int64) { self.pMuTab := tab; self.pMuCount := n; }
+
+  // #3436: steht der Knoten in der Tabelle der aktiven Arena?
+  fn _mustUseAt(ni: int64): int64 {
+    var i: int64 := 0;
+    while (i < self.pMuCount) {
+      if (peek64(self.pMuTab + i * 8) == ni) { return 1; }
+      i := i + 1;
+    }
+    return 0;
+  }
+
   fn _fnRecordSig(fname: pchar, fnameLen: int64, declNi: int64) {
     if (declNi < 0) { return; }
     var pc: int64 := 0;
@@ -3919,6 +3976,9 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     }
     // #1342: Bit 2 — alle Vorgabewerte sind Literale, der Codegen setzt sie ein.
     if (alleKonst != 0) { flags := flags | 4; }
+    // #3436: Bit 4 — @must_use. Bits 0-3 und 8-15 sind belegt; der Verwerfen-
+    // Pruefer (_checkVerworfen) liest genau dieses Bit aus fnSigTab.
+    if (self._mustUseAt(declNi) != 0) { flags := flags | 16; }
     if (self.fnSigCount >= self.fnSigCap) {
       var nc: int64 := self.fnSigCap * 2;
       if (nc < 64) { nc := 64; }
@@ -3983,6 +4043,21 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       i := i + 1;
     }
     return 0;
+  }
+
+  // #3436: `f(x);` verwirft den Rueckgabewert. Ist f @must_use, wird das
+  // gemeldet; `discard f(x);` (iVal 1 am Anweisungsknoten) schweigt. Nur der
+  // freie Aufruf ueber den Namen -- Methodenaufrufe (iVal 1 am Aufruf) sind
+  // ein Rest. Warnung, kein Fehler: der Bestand muss erst gemessen werden.
+  fn _checkVerworfen(ni: int64): void {
+    if (self.sn_iVal(ni) != 0) { return; }
+    var cn: int64 := self.sn_c0(ni);
+    if (cn < 0) { return; }
+    if (self.sn_kind(cn) != SNK_CALL || self.sn_iVal(cn) != 0) { return; }
+    var sgi: int64 := self._fnFindSig(self.sn_sVal(cn), self.sn_sLen(cn));
+    if (sgi < 0) { return; }
+    if ((peek64(self.fnSigTab + sgi * 56 + 32) & 16) == 0) { return; }
+    self._warnNodeName("Rueckgabewert von @must_use wird verworfen; ausdruecklich mit `discard` schreiben, wenn gewollt (#3436):"c, cn, self.sn_sVal(cn), self.sn_sLen(cn));
   }
 
   fn _fnFindSig(fname: pchar, fnameLen: int64): int64 {
@@ -6615,6 +6690,9 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     } else if (k == SNK_CON_DECL) {
       self._pushSym(name, nlen, SYM_CON, TY_INT64, ni);
       self._markReadonly();                                   // #1858
+      // #3399 Rest: `con X: uint8 := 300;` kuerzte still. Der Symboltyp bleibt
+      // int64 (Rest: die Typangabe einer con wird nicht zum Symboltyp).
+      if (self.sn_c0(ni) >= 0 && self.sn_c1(ni) >= 0) { self._checkIntKonstBereich(self.ResolveType(self.sn_c0(ni)), self.sn_c1(ni), ni); }
     } else if (k == SNK_TUPLE_VAR_DECL) {
       // #2940: `var a, b := f();` auf MODULEBENE wurde vom Parser angenommen
       // und hier ersatzlos verworfen -- keiner der beiden Namen entstand, und
@@ -7654,6 +7732,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     } else if (k == SNK_CON_DECL) {
       var initNi: int64 := self.sn_c1(ni);
       if (initNi >= 0) { self._checkExpr(initNi); }
+      if (initNi >= 0 && self.sn_c0(ni) >= 0) { self._checkIntKonstBereich(self.ResolveType(self.sn_c0(ni)), initNi, ni); }   // #3399 Rest
       self._pushSym(self.sn_sVal(ni), self.sn_sLen(ni), SYM_CON, TY_INT64, ni);
 
     } else if (k == SNK_ASSIGN) {
@@ -7748,6 +7827,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
         var ftn: int64 := self._inFeldTypKnoten(lval);
         if (ftn >= 0) { self._checkIntKonstBereich(self.ResolveType(ftn), self.sn_c1(ni), self.sn_c1(ni)); }
       }
+      // #3399 Rest: Element eines festen Arrays (`a[i] := 300` mit `var a: uint8[4]`).
+      if (self.sn_kind(lval) == SNK_INDEX) { self._checkElemBereich(lval, self.sn_c1(ni)); }
       // #1082: Zuweisung an eine Variable mit Bereichstyp -- konstante
       // rechte Seite sofort pruefen.
       if (self.sn_kind(lval) == SNK_IDENT) {
@@ -7782,6 +7863,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
 
     } else if (k == SNK_EXPR_STMT) {
       self._checkExpr(self.sn_c0(ni));
+      self._checkVerworfen(ni);   // #3436
 
     } else if (k == SNK_IF) {
       var ifCondNi: int64 := self.sn_c0(ni);
@@ -11796,6 +11878,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self.srcLen     := srcLen;
     self.pNodes     := nodes;
     self.pNodeCount := nodeCount;
+    self.pMuTab     := 0;
+    self.pMuCount   := 0;
     self.lyuDeklTiefe := 0;
     self.pToks      := toks;
     self.pTokCount  := 1000000;

@@ -596,6 +596,11 @@ pub type Parser = class {
   dalCount:    int64;
   dalCap:      int64;
   dalPending:  int64;   // Stufe der gerade gelesenen Annotation, 0 = keine
+  // #3436: @must_use an freien Funktionen. iVal ist voll (Bits 0-63 belegt),
+  // darum wie bei @dal eine Tabelle am Parser: je Eintrag der Knotenindex.
+  muTab:       int64;
+  muCount:     int64;
+  muCap:       int64;
 
   // Recursion depth guard — prevents stack-overflow DoS via deeply nested expressions
   parseDepth: int64;
@@ -1143,6 +1148,7 @@ pub type Parser = class {
   fn _annoArgForm(tokIdx: int64): int64 {
     // wirksam
     if self._tokTextEq(tokIdx, "export"c)          != 0 { return 1; }
+    if self._tokTextEq(tokIdx, "must_use"c)       != 0 { return 1; }   // #3436
     if self._tokTextEq(tokIdx, "packed"c)          != 0 { return 1; }
     if self._tokTextEq(tokIdx, "redundant"c)       != 0 { return 1; }
     if self._tokTextEq(tokIdx, "volatile"c)        != 0 { return 1; }
@@ -1334,6 +1340,32 @@ pub type Parser = class {
   }
 
   pub fn DalAnzahl(): int64 { return self.dalCount; }
+
+  // #3436: @must_use vermerken und abfragen. Der Verwerfen-Pruefer in sema
+  // fragt ueber den Knotenindex; Importe werden mit ihrer eigenen Tabelle
+  // gelesen (sema schaltet pMuOwner beim Import um, wie pNodes).
+  fn _mustUseMerke(ni: int64) {
+    if (self.muCount >= self.muCap) {
+      var nc: int64 := self.muCap * 2;
+      var nb: int64 := alloc(nc * 8);
+      memcpy(nb, self.muTab, self.muCount * 8);
+      self.muTab := nb;
+      self.muCap := nc;
+    }
+    poke64(self.muTab + self.muCount * 8, ni);
+    self.muCount := self.muCount + 1;
+  }
+
+  pub fn MustUse(ni: int64): int64 {
+    var i: int64 := 0;
+    while (i < self.muCount) {
+      if (peek64(self.muTab + i * 8) == ni) { return 1; }
+      i := i + 1;
+    }
+    return 0;
+  }
+
+  pub fn MustUseAnzahl(): int64 { return self.muCount; }
 
   // WP-AND-02 Phase B: map an annotation identifier (after '@') to its flag bit.
   // Unknown annotations return 0 (effectively ignored, preserves WP-BC-54 leniency).
@@ -1588,6 +1620,9 @@ pub type Parser = class {
     self.dalTab     := alloc(self.dalCap * 16);
     self.dalCount   := 0;
     self.dalPending := 0;
+    self.muCap   := 64;                  // #3436
+    self.muTab   := alloc(self.muCap * 8);
+    self.muCount := 0;
 
     self.gtBuf := 0; self.gtN := 0; self.gtCap := 0;   // #2134
     self.grBuf := 0; self.grN := 0; self.grCap := 0;
@@ -3218,6 +3253,21 @@ pub type Parser = class {
       return n;
     }
 
+    // #3436: `discard <Aufruf>;` verwirft den Rueckgabewert ausdruecklich --
+    // das Gegenstueck zu @must_use. Soft-Keyword wie `defer`: hinter dem Wort
+    // folgt ein Bezeichner, was als Anweisung sonst nie zulaessig ist. Der
+    // Knoten traegt iVal 1; sema prueft dann nicht.
+    if (k == TK_IDENT && self._isSoftKw(self.cur, "discard"c) != 0 && self.TokKind(self.cur + 1) == TK_IDENT) {
+      self.Advance();  // consume "discard"
+      var dExpr: int64 := self.ParseExpr();
+      if (self.NKind(dExpr) != NK_CALL) { self._err("discard: nur ein Funktionsaufruf kann den Rueckgabewert verwerfen"c); }
+      self.Match(TK_SEMI);
+      var dn: int64 := self._alloc(NK_EXPR_STMT, ti);
+      self._sc0(dn, dExpr);
+      self._siv(dn, 1);
+      return dn;
+    }
+
     var expr: int64 := self.ParseExpr();
     // #1575: `a = b;` galt hier bis 1.1.0A als Zuweisung (WP-BC-52), die
     // Grammatik sagt aber einen Parse-Fehler zu — und `=` ist in einer
@@ -3620,8 +3670,10 @@ pub type Parser = class {
       var isStackLimit: int64 := self._tokTextEq(self.cur, "stack_limit"c);
       var isWcet:       int64 := self._tokTextEq(self.cur, "wcet"c);
       var isIntegrity:  int64 := self._tokTextEq(self.cur, "integrity"c);   // #1878
+      var isMustUse:    int64 := self._tokTextEq(self.cur, "must_use"c);    // #3436
+      if (isMustUse != 0) { self._err("@must_use: nur an einer freien Funktion (fn) zulaessig"c); }
       var flag:         int64 := self._annoNameToFlag(self.cur);
-      if (flag == 0 && isEnergy == 0 && isStackLimit == 0 && isWcet == 0 && isIntegrity == 0) {
+      if (flag == 0 && isEnergy == 0 && isStackLimit == 0 && isWcet == 0 && isIntegrity == 0 && isMustUse == 0) {
         self._err("unbekanntes Attribut an einer geschachtelten Funktion"c);
       }
       flags := flags | flag;
@@ -4805,6 +4857,9 @@ pub type Parser = class {
               if self.Check(TK_IDENT) != 0 {
                 mIsWcet := self._tokTextEq(self.cur, "wcet"c);
                 mIsIntegrity := self._tokTextEq(self.cur, "integrity"c);
+                if (self._tokTextEq(self.cur, "must_use"c) != 0) {   // #3436
+                  self._err("@must_use: nur an einer freien Funktion (fn) zulaessig, nicht an einer Methode"c);
+                }
                 mFlag := self._annoNameToFlag(self.cur);
                 if (mFlag == ANNO_FLIGHTCRIT) { cMthFc := ANNO_FLIGHTCRIT; }
                 self.Advance();
@@ -7703,6 +7758,7 @@ pub type Parser = class {
       var annoFlags: int64 := 0;
       var isVolatile:  int64 := 0;  // WP-AS-17
       var isRedundant: int64 := 0;  // WP-3.1
+      var isMustUse:   int64 := 0;  // #3436
       self._pendingJniClassOff  := 0;
       self._pendingJniClassLen  := 0;
       self._pendingJniMethodOff := 0;
@@ -7721,6 +7777,7 @@ pub type Parser = class {
           isIntegrity := self._tokTextEq(self.cur, "integrity"c);      // #1878
           if (self._tokTextEq(self.cur, "volatile"c)  != 0) { isVolatile := 1; }   // WP-AS-17
           if (self._tokTextEq(self.cur, "redundant"c) != 0) { isRedundant := 1; }  // WP-3.1
+          if (self._tokTextEq(self.cur, "must_use"c) != 0) { isMustUse := 1; }     // #3436
           flag := self._annoNameToFlag(self.cur);
           annoFlags := annoFlags | flag;
           self.Advance();
@@ -7811,6 +7868,7 @@ pub type Parser = class {
           isIntegrity2 := self._tokTextEq(self.cur, "integrity"c);
           if (self._tokTextEq(self.cur, "volatile"c)  != 0) { isVolatile := 1; }   // WP-AS-17
           if (self._tokTextEq(self.cur, "redundant"c) != 0) { isRedundant := 1; }  // WP-3.1
+          if (self._tokTextEq(self.cur, "must_use"c) != 0) { isMustUse := 1; }     // #3436
           flag2 := self._annoNameToFlag(self.cur);
           annoFlags := annoFlags | flag2;
           self.Advance();
@@ -7862,10 +7920,14 @@ pub type Parser = class {
 
       var k: int64 := self.Peek();
       var decl: int64 := -1;
+      if (isMustUse != 0 && k != TK_FN) {   // #3436
+        self._err("@must_use: nur an einer freien Funktion (fn) zulaessig"c);
+      }
 
       if (k == TK_FN) {
         decl := self.ParseFuncDecl(isPub);
         if decl != -1 {
+          if (isMustUse != 0) { self._mustUseMerke(decl); }   // #3436
           // #1254: Bit 0 NICHT an eine Funktion weiterreichen. ANNO_EXPORT ist
           // Bit 0, und dasselbe Bit heisst an einer freien Funktion "extern"
           // (sema, WP-L5). `@export fn F()` wurde damit zu einem extern fn und
