@@ -14,7 +14,7 @@ chk() { # name, source, instr-regex
   printf "%s" "$2" > "$TMP/t.lyx"
   LYX_STD_PATH="$ROOT/std" "$LYXC" --target=lyxos "$TMP/t.lyx" -o "$TMP/t.lyxnative" >/dev/null 2>&1
   if [ ! -f "$TMP/t.lyxnative" ]; then _f "$1" "kompiliert nicht"; return; fi
-  dd if="$TMP/t.lyxnative" bs=1 skip=4160 count=900 2>/dev/null > "$TMP/tt.bin"
+  dd if="$TMP/t.lyxnative" bs=1 skip=4160 count=4000 2>/dev/null > "$TMP/tt.bin"
   if objdump -D -b binary -m i386:x86-64 -M intel "$TMP/tt.bin" 2>/dev/null | grep -qiE "$3"; then
     echo "PASS $1"; PASS=$((PASS+1))
   else

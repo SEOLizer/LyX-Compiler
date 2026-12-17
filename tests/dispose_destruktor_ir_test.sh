@@ -239,8 +239,9 @@ import bib.ding;
 fn main(): int64 {
   var l: Leer := new Leer();
   l.v := 9;
+  var r: int64 := l.v;   // #3387: vor dispose lesen -- der Block geht in die Freiliste, das erste Wort ist dann das Folgewort
   dispose l;
-  return l.v + gDingSpur;
+  return r + gDingSpur;
 }
 EOF
 alle_ziele "importierte Klasse ohne Destruktor laeuft durch, nichts wird gerufen" "leer.lyx" 9 "$TMP/m"

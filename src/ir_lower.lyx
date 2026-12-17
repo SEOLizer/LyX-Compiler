@@ -11254,6 +11254,134 @@ pub type IRLower = class {
     return p;
   }
 
+  // #3387: Objekte von `new` und `dispose` auf dem IR-Weg (arm64, riscv64,
+  // lyxos, wasm32, ...). Bis 1.3.5H holte `new` je Objekt ein eigenes IRO_ALLOC
+  // (ein mmap, mindestens eine Seite -- 200.000 new/dispose = 807 MB) und
+  // `dispose` gab nichts zurueck. Jetzt dieselbe Bauart wie auf x86
+  // (cg_emitNewBump, cg_emitFreiPop, cg_emitFreiPush; #1836, #3203) -- die
+  // beiden muessen uebereinstimmen:
+  //   * Freiliste je Groessenklasse (16-Byte-Schritte), die Zelle ist eine
+  //     verdeckte Modulvariable `__lyx_frei_<n>`: 0 = leer, 1 = gesperrt,
+  //     sonst der Kopf, das erste Wort eines freien Blocks ist das Folgewort.
+  //     Anders als auf x86 gibt es KEINE Obergrenze der Klassen (die Zellen
+  //     entstehen je benutztem Wert), ein Objekt bis zur Arena-Grenze kommt
+  //     also zurueck.
+  //   * `new`: erst die Liste (der Block wird dabei GENULLT, ebnf.md sagt
+  //     genullte Felder zu), sonst _arenaAlloc.
+  //   * Wo es Atomics gibt (_arenaAtomar) laeuft die Zelle als Sperre wie auf
+  //     x86 (lock cmpxchg -> atomic_cas 251): ein Treiber-Stapel ohne Sperre
+  //     hat das ABA-Problem. Sonst einfache Zugriffe (kein Thread-Pfad).
+  fn _freiZelle(n: int64): int64 {
+    var nm: int64 := alloc(32);
+    var pre: pchar := "__lyx_frei_"c;
+    var i: int64 := 0;
+    while i < 11 { poke8(nm + i, peek8(pre as int64 + i)); i := i + 1; }
+    var ds: int64 := 0;
+    var v: int64 := n;
+    var tmp: int64 := alloc(24);
+    if v == 0 { poke8(tmp, 48); ds := 1; }
+    while v > 0 { poke8(tmp + ds, 48 + v % 10); ds := ds + 1; v := v / 10; }
+    var k: int64 := 0;
+    while k < ds { poke8(nm + 11 + k, peek8(tmp + ds - 1 - k)); k := k + 1; }
+    var g: int64 := self._versteckteGlobale(nm as pchar, 11 + ds);
+    free(tmp, 24);
+    free(nm, 32);
+    return g;
+  }
+
+  // Block der Groesse n (Vielfaches von 16) -- aus der Freiliste, sonst aus
+  // der Arena. Liefert ein Temp, das nur ueber STORE_LOCAL beschrieben wird.
+  fn _objAlloc(n: int64): int64 {
+    var gz: int64 := self._freiZelle(n);
+    var p: int64 := self.allocTemp();
+    var lLeer: int64 := self.genLabel();
+    var lFertig: int64 := self.genLabel();
+    var art: int64 := self._vmtArt();
+    var h: int64 := 0;
+    var aCell: int64 := 0;
+    if self._arenaAtomar() != 0 {
+      aCell := self.allocTemp();
+      self.irAddInstrDirect(IRO_LOAD_GLOBAL_ADDR, aCell, gz, -1, 0);
+      var lOben: int64 := self.genLabel();
+      self.irEmitLabel(lOben);
+      h := self._rufArg(249, aCell, 0 - 1, 0 - 1);                        // atomic_load
+      self.irAddInstrDirect(IRO_BR_FALSE, -1, h, -1, lLeer);               // 0 = leer
+      var eins: int64 := self._konst(1);
+      var gesp: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_CMP_EQ, gesp, h, eins, 0);
+      self.irAddInstrDirect(IRO_BR_TRUE, -1, gesp, -1, lOben);             // gesperrt: warten
+      var alt: int64 := self._rufArg(251, aCell, h, self._konst(1));       // atomic_cas -> alter Wert
+      var gl: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_CMP_EQ, gl, alt, h, 0);
+      self.irEmitBrFalse(gl, lOben);                                       // ein anderer war schneller
+      var nxt: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_LOAD_FIELD, nxt, h, 0, art);               // Folgewort
+      var u: int64 := self._rufArg(250, aCell, nxt, 0 - 1);                // atomic_store: entsperrt
+    } else {
+      h := self.allocTemp();
+      self.irAddInstrDirect(IRO_LOAD_GLOBAL, h, gz, -1, 0);
+      self.irAddInstrDirect(IRO_BR_FALSE, -1, h, -1, lLeer);
+      var nxt2: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_LOAD_FIELD, nxt2, h, 0, art);
+      self.irAddInstrDirect(IRO_STORE_GLOBAL, gz, nxt2, -1, 0);
+    }
+    // Wiederverwendeter Block: nullen (Frischer Arena-Speicher ist schon null).
+    var zi: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_STORE_LOCAL, zi, self._konst(0), -1, 0);
+    var nT: int64 := self._konst(n);
+    var lZ: int64 := self.genLabel();
+    var lZEnde: int64 := self.genLabel();
+    self.irEmitLabel(lZ);
+    var zEnde: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_CMP_LT, zEnde, zi, nT, 0);
+    self.irEmitBrFalse(zEnde, lZEnde);
+    var zAdr: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_ADD, zAdr, h, zi, 0);
+    self.irAddInstrDirect(IRO_STORE_FIELD, 0, self._konst(0), zAdr, 0);   // 8 Byte
+    var zNeu: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_ADD, zNeu, zi, self._konst(8), 0);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, zi, zNeu, -1, 0);
+    self.irEmitJmp(lZ);
+    self.irEmitLabel(lZEnde);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, p, h, -1, 0);
+    self.irEmitJmp(lFertig);
+    self.irEmitLabel(lLeer);
+    var blk: int64 := self._arenaAlloc(n);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, p, blk, -1, 0);
+    self.irEmitLabel(lFertig);
+    return p;
+  }
+
+  // Gegenstueck: Block ptr (nicht null) der Groesse n in die Freiliste legen.
+  fn _objFrei(ptr: int64, n: int64) {
+    var gz: int64 := self._freiZelle(n);
+    var lEnde: int64 := self.genLabel();
+    self.irAddInstrDirect(IRO_BR_FALSE, -1, ptr, -1, lEnde);               // dispose null
+    var art: int64 := self._vmtArt();
+    if self._arenaAtomar() != 0 {
+      var aCell: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_LOAD_GLOBAL_ADDR, aCell, gz, -1, 0);
+      var lOben: int64 := self.genLabel();
+      self.irEmitLabel(lOben);
+      var h: int64 := self._rufArg(249, aCell, 0 - 1, 0 - 1);
+      var gesp: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_CMP_EQ, gesp, h, self._konst(1), 0);
+      self.irAddInstrDirect(IRO_BR_TRUE, -1, gesp, -1, lOben);
+      var alt: int64 := self._rufArg(251, aCell, h, self._konst(1));
+      var gl: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_CMP_EQ, gl, alt, h, 0);
+      self.irEmitBrFalse(gl, lOben);
+      self.irAddInstrDirect(IRO_STORE_FIELD, 0, h, ptr, art);              // Folgewort
+      var u: int64 := self._rufArg(250, aCell, ptr, 0 - 1);                // neuer Kopf, entsperrt
+    } else {
+      var h2: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_LOAD_GLOBAL, h2, gz, -1, 0);
+      self.irAddInstrDirect(IRO_STORE_FIELD, 0, h2, ptr, art);
+      self.irAddInstrDirect(IRO_STORE_GLOBAL, gz, ptr, -1, 0);
+    }
+    self.irEmitLabel(lEnde);
+  }
+
   // #3272: `S[N]` haelt ZEIGER-Slots (ebnf.md, Array mit Struct-Elementtyp);
   // jeder Slot bekommt bei der Deklaration ein frisches Objekt, damit
   // `a[i].x := v` ohne vorheriges Ablegen geht -- wie auf x86 (#1109). Die N
@@ -12696,9 +12824,8 @@ pub type IRLower = class {
       hasVmt := self._tregHasVmtG(g);
       if hasVmt != 0 { sz := sz + self._vmtBytes(); }   // type-id-Slot @ Offset 0
     }
-    var szTemp: int64 := self.allocTemp();
-    self.irAddInstrDirect(IRO_CONST_INT, szTemp, -1, -1, sz);
-    self.irAddInstrDirect(IRO_ALLOC, dest, szTemp, -1, 0);
+    // #3387: aus der Freiliste bzw. der Arena statt je Objekt ein mmap (_objAlloc).
+    dest := self._objAlloc((sz + 15) / 16 * 16);
     if hasVmt != 0 {
       // type-id (= globaler Registry-Index g) nach obj[0] schreiben — Laufzeit-Typ für virtuelle Dispatch.
       var tidTemp: int64 := self.allocTemp();
@@ -14577,7 +14704,23 @@ pub type IRLower = class {
           self.irAddInstrDirect(IRO_CALL, dRes, dIdx, dArgBase, 1);
         }
       }
-      self.irAddInstrDirect(IRO_FREE, -1, ptrTemp, -1, 0);
+      // #3387: ein Objekt einer Klasse (nicht Wert-Struct) kommt in die Freiliste
+      // seiner Groessenklasse, `new` holt es dort wieder heraus. Die Groesse ist
+      // die der STATISCHEN Klasse des Ausdrucks -- wie auf x86 (cg_dispFreiGroesse).
+      // Ist der Ausdruck kein Klassenobjekt (Array, Zeiger), bleibt es beim
+      // bisherigen IRO_FREE ohne Laenge (die Backends geben dann nichts frei).
+      var dFrei: int64 := 0;
+      if self._exprKlasse(ptr) != 0 {
+        var dFg: int64 := self._tregFind(self._ekP, self._ekL);
+        if dFg >= 0 && self._tregStructGroesseG(dFg) == 0 {
+          var dFs: int64 := self._tregSizeG(dFg);
+          if dFs <= 0 { dFs := 8; }
+          if self._tregHasVmtG(dFg) != 0 { dFs := dFs + self._vmtBytes(); }
+          self._objFrei(ptrTemp, (dFs + 15) / 16 * 16);
+          dFrei := 1;
+        }
+      }
+      if dFrei == 0 { self.irAddInstrDirect(IRO_FREE, -1, ptrTemp, -1, 0); }
     }
   }
   
