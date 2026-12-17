@@ -22,7 +22,7 @@
 # Verglichen wird nur der Code im Kopf: andere Codes an denselben Stellen
 # (etwa W007 neben W014) haengen den Test nicht an fremde Defekte.
 #
-# Stilgruppe (W003, W005, W013, W017, W018): zusaetzlich die Gegenprobe OHNE
+# Stilgruppe (W003, W004, W005, W013, W017, W018): zusaetzlich die Gegenprobe OHNE
 # --warn-all — dort muss der Code schweigen (#2947).
 #
 # ROT-Eintraege: der Fall laeuft mit, ein Fehlschlag zaehlt als erwartet. Wird
@@ -40,6 +40,7 @@ cd "$ROOT" || exit 1
 
 declare -A TEXT=(
   [W003]="variable should use camelCase naming"
+  [W004]="function should use PascalCase naming"
   [W005]="constant should use UPPER_CASE || PascalCase naming"
   [W007]="empty block {}"
   [W010]="non-void function has no guaranteed return path"
@@ -49,7 +50,7 @@ declare -A TEXT=(
   [W017]="function exceeds 60 lines"
   [W018]="cyclomatic complexity exceeds 15"
 )
-STIL=" W003 W005 W013 W017 W018 "
+STIL=" W003 W004 W005 W013 W017 W018 "
 
 # lint <datei> [--warn-all]  ->  stderr des Linters
 lint() { ( ulimit -v 8000000; "$LYXC" "$1" --lint-only --std-path="$ROOT" $2 2>&1 >/dev/null ); }
