@@ -477,12 +477,10 @@ pub type CompilerConfig = class {
   enableVerbose: bool;
   dumpLexer: bool;
   dumpParser: bool;
-  dumpSema: bool;
   dumpIR: bool;
   dumpIRMode: int64;   // #2897: 0 = vor Stage 6 (Vorgabe), 1 = nach, 2 = beide
   dumpASM: bool;
   emitASM: bool;
-  dumpList: bool;
   targetEnergy: int64;
   targetCpu: int64;   // #2191
   // #2868: dieselbe Angabe als MASKE. Auf x86 traegt die Stufe (avx2 kann
@@ -525,13 +523,9 @@ pub type CompilerConfig = class {
   win64SyscallsWarnen: int64;   // #2519: 1 = rohe Syscalls im PE nur melden
   gcFunctions: int64;           // #2551: 1 = unerreichbare Funktionen weglassen
   arch: int64;
-  defineMacros: int64;
-  emitRelocs: bool;
-  stripDebug: bool;
   cHeaderFile: int64;  // WP-BC-30: --include <header.h>
 
   // WP-BC-43: trace / profile flags
-  traceEnabled:   bool;
   profileEnabled: bool;
 
   // WP-BC-44: diagnostic flags
@@ -779,12 +773,10 @@ pub type CompilerConfig = class {
     self.enableVerbose := false;
     self.dumpLexer := false;
     self.dumpParser := false;
-    self.dumpSema := false;
     self.dumpIR := false;
     self.dumpIRMode := 0;
     self.dumpASM := false;
     self.emitASM := false;
-    self.dumpList := false;
     self.targetEnergy := 0;
     self.targetCpu := 0;   // #2191: baseline, bis jemand etwas anderes verlangt
     self.targetCpuMaske := 1 << CPUM_BASELINE;   // #2868
@@ -810,11 +802,7 @@ pub type CompilerConfig = class {
     self.win64SyscallsWarnen := 0;   // #2519: Vorgabe = abweisen
     self.gcFunctions := 0;           // #2551: Vorgabe = alles emittieren
     self.arch := 0;
-    self.defineMacros := 0;
-    self.emitRelocs := false;
-    self.stripDebug := false;
     self.cHeaderFile := 0;
-    self.traceEnabled   := false;
     self.profileEnabled := false;
     self.tracePasses    := false;
     self.timeTrace      := 0 as pchar;   // #2174
@@ -1205,7 +1193,6 @@ pub type CompilerConfig = class {
     self.enableVerbose := false;
     self.dumpLexer := false;
     self.dumpParser := false;
-    self.dumpSema := false;
     self.dumpIR := false;
     self.dumpIRMode := 0;
     self.dumpASM := false;
@@ -1218,7 +1205,6 @@ pub type CompilerConfig = class {
     self.mcdcBerichtOn := false;
     self.mcdcFileCnt := 0;
     self.emitASM := false;
-    self.emitRelocs := false;
     self.warningsAsErrors := false;
     self.warnAll := false;
     self.quiet := false;
@@ -5034,8 +5020,24 @@ pub type CompilerConfig = class {
         self.codeStubOff := 56;
         var totalLen2: int64 := 56 + irCodeLen;
         var dynBuf: int64 := alloc(totalLen2);
-        // ADR x0, #56 = 0x100001C0
-        poke8(dynBuf +  0, 0xC0); poke8(dynBuf +  1, 0x01); poke8(dynBuf +  2, 0x00); poke8(dynBuf +  3, 0x10);
+        // ADR x0, #(56 + mainOff). #3425: bis 1.3.6A fest #56 = die ERSTE
+        // emittierte Funktion, nicht `main`; ohne main wurde stillschweigend die
+        // erste Funktion zum Programm. Dieselbe Suche und dieselbe Meldung wie im
+        // statischen Zweig darunter (#3339) -- die beiden muessen uebereinstimmen.
+        var dmMainId: int64 := self._irMainId(irMod);
+        if dmMainId < 0 && !self.emitObj {
+          EPrintStrLn("error: undefined function 'main' -- no codegen implementation found"c);
+          exit(1);
+        }
+        if dmMainId < 0 { dmMainId := 0; }
+        var dmAdr: int64 := 56 + peek64(self.codeFuncAddrs + dmMainId * 8);
+        if dmAdr >= 0x100000 {
+          EPrintStrLn("error: arm64: main liegt mehr als 1 MiB hinter _start (ADR-Reichweite, #3425)."c);
+          exit(1);
+        }
+        var dmInsn: int64 := 0x10000000 | ((dmAdr & 3) << 29) | (((dmAdr >> 2) & 0x7FFFF) << 5);
+        poke8(dynBuf +  0, dmInsn & 0xFF);         poke8(dynBuf +  1, (dmInsn >> 8) & 0xFF);
+        poke8(dynBuf +  2, (dmInsn >> 16) & 0xFF); poke8(dynBuf +  3, (dmInsn >> 24) & 0xFF);
         // LDR x1, [sp] = 0xF94003E1
         poke8(dynBuf +  4, 0xE1); poke8(dynBuf +  5, 0x03); poke8(dynBuf +  6, 0x40); poke8(dynBuf +  7, 0xF9);
         // ADD x2, sp, #8 = 0x910023E2
@@ -5152,6 +5154,23 @@ pub type CompilerConfig = class {
   // #3339: Gibt es im IR-Modul eine Funktion namens main? Dieselbe Namenssuche
   // wie im statischen _start-Zweig von emitARM64 (dort mit eigener Schleife,
   // weil sie die Id braucht).
+  // #3425: Id der Funktion `main` im IR-Modul oder -1.
+  fn _irMainId(irMod: int64): int64 {
+    var fb: int64 := peek64(irMod + IR_MOD_OFF_FUNCBUF);
+    var sb: int64 := peek64(irMod + IR_MOD_OFF_STRBUF);
+    var fc: int64 := peek64(irMod + IR_MOD_OFF_FUNCLEN);
+    var i: int64 := 0;
+    while i < fc {
+      var noff: int64 := peek64(fb + i * IR_FUNC_SIZE);
+      if peek64(fb + i * IR_FUNC_SIZE + IR_FUNC_OFF_NAMELEN) == 4 {
+        if peek8(sb + noff) == 109 && peek8(sb + noff + 1) == 97 &&
+           peek8(sb + noff + 2) == 105 && peek8(sb + noff + 3) == 110 { return i; }
+      }
+      i += 1;
+    }
+    return 0 - 1;
+  }
+
   fn _irHatMain(irMod: int64): bool {
     var fb: int64 := peek64(irMod + IR_MOD_OFF_FUNCBUF);
     var sb: int64 := peek64(irMod + IR_MOD_OFF_STRBUF);
@@ -5187,9 +5206,18 @@ pub type CompilerConfig = class {
       var totalLen: int64 := 16 + irCodeLen;
       var newBuf: int64 := alloc(totalLen);   // #2112: war fest 128 KiB
 
-      // BL main — main at offset 16 (4 instructions forward) = 0x94000004
-      poke8(newBuf + 0,  4);     poke8(newBuf + 1,  0);
-      poke8(newBuf + 2,  0);     poke8(newBuf + 3,  0x94);
+      // BL main -- #3425: bis 1.3.6A fest +16 = die ERSTE emittierte Funktion
+      // (0x94000004), nicht main. Jetzt wie im statischen ARM64-Zweig (#3339):
+      // Offset von main aus der Funktionstabelle, BL bei 0 -> imm26 = (16 + mainOff) / 4.
+      var mcMainId: int64 := self._irMainId(irMod);
+      if mcMainId < 0 { mcMainId := 0; }   // nur --emit=obj ohne main (oben abgewiesen sonst)
+      var mcBl: int64 := (16 + peek64(emitter.getFuncAddrs() + mcMainId * 8)) / 4;
+      if mcBl >= 0x800000 {
+        EPrintStrLn("error: macos-arm64: main liegt mehr als 32 MiB hinter _start (#3425)."c);
+        exit(1);
+      }
+      poke8(newBuf + 0,  mcBl & 0xFF);          poke8(newBuf + 1,  (mcBl >> 8) & 0xFF);
+      poke8(newBuf + 2,  (mcBl >> 16) & 0xFF);  poke8(newBuf + 3,  0x94);
       // MOVZ x16, #1 = 0xD2800030
       poke8(newBuf + 4,  0x30);  poke8(newBuf + 5,  0x00);
       poke8(newBuf + 6,  0x80);  poke8(newBuf + 7,  0xD2);
