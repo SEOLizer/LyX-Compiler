@@ -74,7 +74,9 @@ if len(m) == 1:
     ok(t1 != t2, "zwei VERSCHIEDENE Rumpfadressen (%s / %s)" % (hex(t1), hex(t2)))
 PY
 C=$(python3 -c "
-d=open('$T/a','rb').read(); print(d.count(b'\x0f\xa2'), d.count(b'\x0f\x01\xd0'), d.count(b'\x41\xf7\xc3\x00\x00\x00\x08'))")
+import re
+cpuid=lambda d: len(re.findall(rb'(?<![\xe8\xe9])\x0f\xa2', d, re.S))  # nicht die Verschiebung eines call/jmp rel32 (Layoutzufall, #3434-Lauf)
+d=open('$T/a','rb').read(); print(cpuid(d), d.count(b'\x0f\x01\xd0'), d.count(b'\x41\xf7\xc3\x00\x00\x00\x08'))")
 set -- $C
 if [ "$1" = 2 ] && [ "$2" = 1 ]; then pr ok "Erkennung: cpuid Blatt 1 und 7, xgetbv einmal"
 else pr no "cpuid=$1 xgetbv=$2 (erwartet 2 / 1)"; fi
@@ -96,7 +98,7 @@ if $LYXC --std-path=. "$T/b.lyx" -o "$T/b" >/dev/null 2>&1; then
   [ "$("$T/b")" = "11" ] && pr ok "eine Stufe: Ergebnis richtig" || pr no "eine Stufe: falsch"
   N=$(python3 -c "
 import re; d=open('$T/b','rb').read()
-print(len([h for h in re.finditer(rb'\x48\x8b\x05....\x48\x85\xc0\x75\x05\xe8', d, re.S)]), d.count(b'\x0f\xa2'))")
+print(len([h for h in re.finditer(rb'\x48\x8b\x05....\x48\x85\xc0\x75\x05\xe8', d, re.S)]), len(re.findall(rb'(?<![\xe8\xe9])\x0f\xa2', d, re.S)))")
   set -- $N
   if [ "$1" = 0 ]; then pr ok "eine Stufe: KEIN Verteiler"
   else pr no "eine Stufe: $1 Verteiler -- jedes Programm zahlt fuer nichts"; fi

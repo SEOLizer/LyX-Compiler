@@ -23,8 +23,9 @@ no()  { echo "FAIL $1: $2"; FAIL=$((FAIL+1)); }
 for t in readelf python3; do command -v "$t" >/dev/null 2>&1 || { echo "FAIL Werkzeug fehlt: $t"; exit 1; }; done
 
 echo "=== Stufe qemu: statisches arm64-Erzeugnis unter qemu-aarch64 ==="
-QEMU="$(command -v qemu-aarch64 || true)"
-if [ -z "$QEMU" ]; then no "qemu-aarch64 vorhanden" "fehlt: ohne Ausfuehrung keine Wirkung"
+. "$(dirname "$0")/lib/qemu.sh"
+QEMU="$QEMU_ARM64"
+if [ -z "$QEMU" ]; then no "arm64-Emulator vorhanden" "fehlt: ohne Ausfuehrung keine Wirkung"
 else
   printf 'import std.io;\nfn main(): int64 { PrintLn("HalloVonLyx"); return 0; }\n' > "$TMP/s1.lyx"
   if "$LYXC" --std-path="$ROOT" --target=linux-arm64 "$TMP/s1.lyx" -o "$TMP/s1_arm" >/dev/null 2>&1; then
@@ -34,8 +35,8 @@ d=open('$TMP/s1_arm','rb').read(); print(struct.unpack_from('<H',d,18)[0])")"
     if [ "$em" = "183" ]; then ok "Erzeugnis ist AArch64 (e_machine 183)"
     else no "Erzeugnis ist AArch64 (e_machine 183)" "gemessen e_machine=$em"; fi
     aus="$("$QEMU" "$TMP/s1_arm" 2>&1)"
-    if [ "$aus" = "HalloVonLyx" ]; then ok "qemu-aarch64: Ausgabe HalloVonLyx"
-    else no "qemu-aarch64: Ausgabe HalloVonLyx" "gemessen: $aus"; fi
+    if [ "$aus" = "HalloVonLyx" ]; then ok "arm64-Emulator: Ausgabe HalloVonLyx"
+    else no "arm64-Emulator: Ausgabe HalloVonLyx" "gemessen: $aus"; fi
   else
     no "--target=linux-arm64 uebersetzt" "lyxc scheitert"
   fi
