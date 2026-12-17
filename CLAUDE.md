@@ -137,8 +137,10 @@ EINZELN übersetzen und das Bit am Erzeugnis lesen, statt der Tabelle zu glauben
   `lyx-os`), bootet unter QEMU/KVM und liest `lyxc --version` per OCR aus dem
   Terminal; PASS heißt „der Gast nennt `lyxc <VERSION>`“. Exit 77 = Voraussetzung
   fehlt und ist KEIN Nachweis. Ziel von `make test` ist es nicht (braucht das
-  Abbild und KVM). Stand 2026-12-15: rot, #3239 — der Prozess lädt und endet
-  ohne Ausgabe. Zwei Fallen aus dem Aufbau: das Abbild bringt sein eigenes
+  Abbild und KVM). Stand 2026-12-17: PASS (1.3.6B und 1.3.6C; #3239 ist behoben).
+  Tesseract liest `lyxc` im Terminal gelegentlich als `lyxe`; das Werkzeug prüft
+  deshalb zusätzlich die serielle Konsole (Zeile `lyxc <VERSION>` im Klartext)
+  und hält das Bild mit `KEEP=1` fest — bei Rot zuerst `scr.png` ansehen. Zwei Fallen aus dem Aufbau: das Abbild bringt sein eigenes
   `/bin/lyxc.lbf` mit (eine Kopie nach `::/` lief nie, die ersten Messungen
   haben das alte Programm gemessen); darum prüft das Werkzeug am Kernelprotokoll,
   dass die eigene Datei geladen wurde, und fährt ein Nullprogramm als Gegenprobe.
