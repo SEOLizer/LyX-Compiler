@@ -409,5 +409,96 @@ for z in "x86_64 -" "arm64 ${QEMU_ARM64:-}" "riscv64 ${QEMU_RISCV64:-}"; do
 $ex2" ] && ok "Flucht: zurueckgegebene und abgelegte Arrays bleiben heil, Doppel-dispose frei [$tz]" || nok "Flucht/Doppelfreigabe [$tz]" "'$FL' erwartet '$ex1 $ex2'"
 done
 
+# ---------------------------------------------------------------- Punkt 4 ----
+# Elementobjekte von `[N]Klasse`: x86 belegte sie je Slot und gab sie nie zurueck, die IR-Ziele
+# belegten sie GAR NICHT (`a[i].x := v` faultete). Jetzt frische, genullte Objekte (ohne Create)
+# auf allen Zielen; sie gehen mit dem Array zurueck, wenn der Rumpf jedes Element nur als Basis
+# eines Feldzugriffs benutzt (`a[i].f`). Gegenseite: ein Slot, der auf ein FREMDES Objekt zeigt
+# oder dessen Element als Wert (Argument, Methodenaufruf) herausgegeben wird, bleibt stehen.
+cat > "$T/elm.lyx" <<'EOL'
+type P = class { x: int64; y: int64; fn Create() { self.x := 7; } };
+fn f(i: int64): int64 {
+    var a: [4]P;
+    a[1].y := i;
+    return a[1].y + a[3].x;
+}
+fn g(i: int64): int64 {
+    var a: [3]P;
+    a[2].x := i;
+    var s: int64 := a[2].x + len(a);
+    dispose a;
+    dispose a;
+    return s;
+}
+fn main(): int64 {
+    var s: int64 := 0;
+    for i := 1 to 100000 { s += f(i) + g(i); }
+    PrintLn(s);
+    return 0;
+}
+EOL
+cat > "$T/elw.lyx" <<'EOL'
+type P = class { x: int64; y: int64; fn Create() { self.x := 7; } };
+fn main(): int64 {
+    var a: [3]P;
+    a[1].y := 5;
+    PrintLn(a[0].x);
+    PrintLn(a[1].y);
+    PrintLn(a[2].x);
+    var b: [3]P;
+    PrintLn((a as int64) != (b as int64));
+    return 0;
+}
+EOL
+cat > "$T/elf.lyx" <<'EOL'
+type P = class { x: int64; y: int64;
+    fn Create() { self.x := 7; }
+    fn Merk() { halde := self; } };
+var halde: P;
+fn fremd(o: P): int64 {
+    var a: [3]P;
+    a[0] := o;
+    return a[0].y;
+}
+fn methode(): int64 {
+    var a: [3]P;
+    a[1].Merk();
+    return 0;
+}
+fn main(): int64 {
+    var o: P := new P();
+    o.y := 77;
+    var r: int64 := 0;
+    for i := 1 to 2000 { r += fremd(o); r += methode(); }
+    var q: P := new P();
+    var w: P := new P();
+    var z: P := new P();
+    q.y := 1; w.y := 2; z.y := 3;
+    halde.y := halde.y + 10;
+    PrintLn(r);
+    PrintLn(o.y);
+    PrintLn(halde.y);
+    PrintLn((halde as int64) != (q as int64) && (halde as int64) != (w as int64) && (halde as int64) != (z as int64));
+    return 0;
+}
+EOL
+for z in "x86_64 -" "arm64 ${QEMU_ARM64:-}" "riscv64 ${QEMU_RISCV64:-}"; do
+  set -- $z; tz="$1"; em="${2:-}"
+  if [ "$tz" = x86_64 ]; then [ "$(uname -m)" = "x86_64" ] || continue; em=-; fi
+  if [ -z "$em" ]; then echo "HINWEIS: kein qemu fuer $tz -- Punkt 4 dort nicht gemessen"; continue; fi
+  lauf "$tz" "$em" "$T/elw.lyx" elw || { nok "[N]Klasse: frische Objekte [$tz]" "$AUS"; }
+  [ "$AUS" = "0
+5
+0
+true" ] && ok "[N]Klasse: Slots tragen frische, genullte Objekte [$tz]" || nok "[N]Klasse: frische Objekte [$tz]" "'$AUS'"
+  LIMIT=20000; [ "$tz" = x86_64 ] && LIMIT=5000
+  schranke "$tz" "$em" "$T/elm.lyx" elm $LIMIT "$(( 5000050000 + 5000050000 + 100000 * 3 ))" "[N]Klasse: Elementobjekte gehen mit dem Array zurueck [$tz]"
+  lauf "$tz" "$em" "$T/elf.lyx" elf || { nok "[N]Klasse: fremde Objekte [$tz]" "$AUS"; }
+  [ "$AUS" = "154000
+77
+10
+true" ] && ok "[N]Klasse: fremder Slot und herausgegebenes Element bleiben stehen [$tz]" || nok "[N]Klasse: fremde Objekte [$tz]" "'$AUS'"
+done
+
 echo "$PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]

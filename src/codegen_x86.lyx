@@ -13844,26 +13844,107 @@ pub type Codegen = class {
   // mit dem Rahmen. Element-OBJEKTE eines `[N]Klasse` gehoeren dem Array nicht
   // verlaesslich (Slots koennen auf fremde Objekte zeigen) und bleiben stehen.
   fn cg_emitArrayFrei(op: int64) {
-    self.cg_emitArrayFreiLi(self.cg_findLocalIdx(self.cg_nsval(op), self.cg_nslen(op)));
+    var eigen: int64 := 0;
+    if (self.curBodyNode >= 0 && self.cg_arrElemEigen(self.curBodyNode, self.cg_nsval(op), self.cg_nslen(op), 0) == 0) { eigen := 1; }
+    self.cg_emitArrayFreiLi(self.cg_findLocalIdx(self.cg_nsval(op), self.cg_nslen(op)), eigen);
+  }
+
+  // #3419: Gehoeren die Element-OBJEKTE eines `[N]Klasse` dem Array? Nur, wenn jedes Element
+  // im Rumpf ausschliesslich als Basis eines Feldzugriffs vorkommt (`a[i].x`, lesend und
+  // schreibend): kein Slot wurde neu belegt (`a[i] := o`), und kein Element ist als Wert
+  // (Argument, Zuweisung, Methodenaufruf -- dort kann `self` entweichen) herausgegeben worden.
+  // Ausserdem nur `len(a)`, `a.len`, `dispose a`. 1 = der Name kommt in einer anderen Form
+  // vor (die Objekte bleiben stehen), 0 = die Objekte sind sicher dem Array eigen.
+  fn cg_arrElemEigen(ni: int64, nm: pchar, nl: int64, tiefe: int64): int64 {
+    if (tiefe > 200) { return 1; }
+    var cur: int64 := ni;
+    while (cur >= 0) {
+      var k: int64 := self.cg_nkind(cur);
+      var c0: int64 := self.cg_nc0(cur);
+      var c1: int64 := self.cg_nc1(cur);
+      var c2: int64 := self.cg_nc2(cur);
+      var c3: int64 := self.cg_nc3(cur);
+      if (k == CGN_IDENT && self.cg_nslen(cur) == nl && self.cg_seq(self.cg_nsval(cur), nl, nm, nl)) { return 1; }
+      // `a[i].f`: den Index pruefen, die Basis `a` selbst ist erlaubt
+      if (k == CGN_FIELD && c0 >= 0 && self.cg_nkind(c0) == CGN_INDEX) {
+        var ib: int64 := self.cg_nc0(c0);
+        if (ib >= 0 && self.cg_nkind(ib) == CGN_IDENT && self.cg_nslen(ib) == nl
+            && self.cg_seq(self.cg_nsval(ib), nl, nm, nl)) {
+          if (self.cg_arrElemEigen(self.cg_nc1(c0), nm, nl, tiefe + 1) != 0) { return 1; }
+          c0 := -1;
+        }
+      }
+      // `len(a)`, `dispose a`, `a.len`: die Basis ist erlaubt
+      if (c0 >= 0 && self.cg_nkind(c0) == CGN_IDENT && self.cg_nslen(c0) == nl
+          && self.cg_seq(self.cg_nsval(c0), nl, nm, nl)) {
+        var erl: int64 := 0;
+        if (k == CGN_DISPOSE) { erl := 1; }
+        if (k == CGN_CALL && self.cg_nival(cur) == 0 && self.cg_nslen(cur) == 3
+            && self.cg_seq(self.cg_nsval(cur), 3, "len"c, 3)) { erl := 1; }
+        if (k == CGN_FIELD && ((self.cg_nslen(cur) == 3 && self.cg_seq(self.cg_nsval(cur), 3, "len"c, 3))
+            || (self.cg_nslen(cur) == 6 && self.cg_seq(self.cg_nsval(cur), 6, "length"c, 6)))) { erl := 1; }
+        if (erl != 0) { c0 := self.cg_nnext(c0); }
+      }
+      if (self.cg_arrElemEigen(c0, nm, nl, tiefe + 1) != 0) { return 1; }
+      if (self.cg_arrElemEigen(c1, nm, nl, tiefe + 1) != 0) { return 1; }
+      if (self.cg_arrElemEigen(c2, nm, nl, tiefe + 1) != 0) { return 1; }
+      if (self.cg_arrElemEigen(c3, nm, nl, tiefe + 1) != 0) { return 1; }
+      cur := self.cg_nnext(cur);
+    }
+    return 0;
   }
 
   // #3387: derselbe Rumpf ueber den Index des Locals -- die Freigabe am
   // Blockende (cg_genDeferEintrag) hat keinen Knoten. rax = Zeiger.
-  fn cg_emitArrayFreiLi(li: int64) {
+  fn cg_emitArrayFreiLi(li: int64, eigen: int64) {
     if (peek8(self.localFrameArr + li) != 0) { return; }
     // win64: dort gibt es fuer munmap keinen Gegenpart (der Rumpf ersetzt mmap
     // durch einen VirtualAlloc-Helfer, #1678) -- ein roher Syscall waere ein
     // Schuss ins Blaue. Dort bleibt es bei der Belegung ohne Freigabe.
     if (self.msAbi != 0) { return; }
-    self.cg_emitArrayMunmap(peek64(self.locals + li * CG_LOCAL_SZ + CG_LOCAL_OFF_RBPOFF), 1);
+    // #3419: die Element-Objekte eines `[N]Klasse` (eigen: nur `a[i].f` kommt vor) gehen mit
+    // dem Array in die Freiliste ihrer Klasse zurueck.
+    var objG: int64 := 0;
+    var anz: int64 := peek64(self.localArraySize + li * 8);
+    if (eigen != 0 && anz > 0 && anz <= 0x7FFFFFFF && peek64(self.localArrayRow + li * 8) == 0) {
+      var tb: int64 := self.localTypes + li * CG_LOCTYPE_SZ;
+      var cln: pchar := peek64(tb) as pchar;
+      var clnLen: int64 := peek64(tb + CG_LOCTYPE_OFF_LEN);
+      if (cln != 0 as pchar && clnLen > 0) {
+        var eci: int64 := self.cg_findClass(cln, clnLen);
+        if (eci >= 0 && self.cg_istWertStruct(eci) == 0) {
+          var eg: int64 := self.cg_classStructSize(eci);
+          if (eg < 8) { eg := 8; }
+          if (eg % 16 != 0) { eg := eg + (16 - eg % 16); }
+          objG := self.cg_freiKlasse(eg);   // 0 = zu gross fuer die Listen: Objekte bleiben stehen
+        }
+      }
+    }
+    self.cg_emitArrayMunmap(peek64(self.locals + li * CG_LOCAL_SZ + CG_LOCAL_OFF_RBPOFF), 1, objG, anz);
   }
 
   // rax = Zeiger auf ein Array (Kopf {cap, len}): Block per munmap zurueckgeben. Null
   // bleibt liegen. speichern != 0: der Local bei `off` wird danach 0, sonst nur rax
   // (ein Feld wird nicht gesetzt -- #3419, `dispose self.items`).
-  fn cg_emitArrayMunmap(off: int64, speichern: int64) {
+  fn cg_emitArrayMunmap(off: int64, speichern: int64, objG: int64, anz: int64) {
     self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);                    // test rax, rax
     var pNull: int64 := self.cg_bumpVor(0x84);                               // jz ueberspringen
+    if (objG > 0) {
+      // #3419: Slots 0..anz-1 durchlaufen, jedes Objekt (nicht null) in die Freiliste.
+      // r8 = Basis, r9 = i; cg_emitFreiPush benutzt nur rax, rcx, rdx.
+      self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xC0);                  // mov r8, rax
+      self.cg_e8(0x4D); self.cg_e8(0x31); self.cg_e8(0xC9);                  // xor r9, r9
+      var eTop: int64 := self.codeLen;
+      self.cg_e8(0x4B); self.cg_e8(0x8B); self.cg_e8(0x54); self.cg_e8(0xC8); self.cg_e8(0x10);   // mov rdx, [r8+r9*8+16]
+      self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xD2);                  // test rdx, rdx
+      var eNull: int64 := self.cg_bumpVor(0x84);                             // jz naechster
+      self.cg_emitFreiPush(objG);
+      self.cg_bumpZiel(eNull);
+      self.cg_e8(0x49); self.cg_e8(0xFF); self.cg_e8(0xC1);                  // inc r9
+      self.cg_e8(0x49); self.cg_e8(0x81); self.cg_e8(0xF9); self.cg_e32(anz);   // cmp r9, anz
+      self.cg_bumpZurueck(0x8C, eTop);                                       // jl eTop
+      self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0xC0);                  // mov rax, r8
+    }
     self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x30);                    // mov rsi, [rax]  (cap)
     self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC6); self.cg_e8(0x02);  // add rsi, 2
     self.cg_e8(0x48); self.cg_e8(0xC1); self.cg_e8(0xE6); self.cg_e8(0x03);  // shl rsi, 3
@@ -28449,7 +28530,7 @@ pub type Codegen = class {
       if (dpArr != 0) {
         self.cg_emitArrayFrei(dpOp);
       } else if (dpFeld != 0) {
-        if (self.msAbi == 0) { self.cg_emitArrayMunmap(0, 0); }   // #3419
+        if (self.msAbi == 0) { self.cg_emitArrayMunmap(0, 0, 0, 0); }   // #3419
       } else {
         var dpSlot: int64 := 0;
         if (dpFrei > 0) {
@@ -29048,8 +29129,10 @@ pub type Codegen = class {
   fn cg_genDeferEintrag(e: int64) {
     if (e <= 0 - 2) {
       var li: int64 := 0 - e - 2;
+      var eig: int64 := li / 1048576;   // #3419: Bit 20 aufwaerts = Elementobjekte gehoeren dem Array
+      li := li % 1048576;
       self.cg_loadRax(peek64(self.locals + li * CG_LOCAL_SZ + CG_LOCAL_OFF_RBPOFF));
-      self.cg_emitArrayFreiLi(li);
+      self.cg_emitArrayFreiLi(li, eig);
       return;
     }
     self.cg_genStmt(e);
@@ -29070,7 +29153,9 @@ pub type Codegen = class {
     var fl: int64 := self.cg_arrFlucht(self.curBodyNode, name, nlen, 0, 0);
     self.arrPushOk := 0;
     if (fl != 0) { return; }
-    self.cg_deferEintragAnmelden(0 - localIdx - 2);
+    var eigen: int64 := 0;
+    if (self.cg_arrElemEigen(self.curBodyNode, name, nlen, 0) == 0) { eigen := 1; }   // #3419
+    self.cg_deferEintragAnmelden(0 - (localIdx + eigen * 1048576) - 2);
   }
 
   // Eintrag in die Aufschubliste, samt Landepunkt (#1334) -- wie CGN_DEFER.
