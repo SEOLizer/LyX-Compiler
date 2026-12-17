@@ -49,8 +49,13 @@ declare -A TEXT=(
   [W014]="empty else block"
   [W017]="function exceeds 60 lines"
   [W018]="cyclomatic complexity exceeds 15"
+  [W021]="comparison of a comparison result; 'a >= x & a <= y' parses as 'a >= (x & a) <= y' -- use && / ||"
+  [W022]="division by literal zero"
+  [W023]="shift count outside 0..63"
+  [W024]="duplicate case value"
+  [W027]="expression statement has no effect"
 )
-STIL=" W003 W004 W005 W013 W017 W018 "
+STIL=" W003 W004 W005 W013 W017 W018 W028 W030 "
 
 # lint <datei> [--warn-all]  ->  stderr des Linters
 lint() { ( ulimit -v 8000000; "$LYXC" "$1" --lint-only --std-path="$ROOT" $2 2>&1 >/dev/null ); }
@@ -116,6 +121,15 @@ ${got:-(keine $code-Meldung)}"
       fi ;;
   esac
 done
+
+# #3393-#3398: die Sonden mit `// EXPECT Wnnn` (Skill lyx-linter-test) -- sie
+# vergleichen ALLE Codes einer Datei, nicht nur den im Kopf. Fehlt der Skill
+# (er steht unter dem ignorierten .claude/skills), entfaellt der Teil.
+P="$ROOT/.claude/skills/lyx-linter-test"
+if [ -f "$P/scripts/lintprobe.sh" ]; then
+  pout="$(LYXC="$LYXC" bash "$P/scripts/lintprobe.sh" "$P"/examples/ln2a_*.lyx 2>&1)"
+  if [ $? -eq 0 ]; then ok "Sonden ln2a_*: $(printf '%s' "$pout" | tail -1)"; else no "Sonden ln2a_*" "$(printf '%s' "$pout" | grep -v '^PASS' | head -5)"; fi
+fi
 
 echo "PASS=$PASS FAIL=$FAIL XFAIL=$XFAIL"
 [ "$FAIL" -eq 0 ]
