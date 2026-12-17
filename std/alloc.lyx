@@ -232,12 +232,114 @@ fn _apoolZero(p: int64, n: int64): void {
   while (i < n) { poke64(p + i, 0); i := i + 8; }
 }
 
+// ── pool { } -- Arena je Block (#3342) ───────────────────────────────────────
+//
+// `pool { ... }` ruft am Eintritt AllocPoolBeginn() und am Ende AllocPoolEnde().
+// Dazwischen kommt JEDES alloc()/allocZeroed() -- auch in gerufenen Funktionen --
+// aus einer Arena, die beim Verlassen des Blocks ganz zurueckgegeben wird
+// (munmap). free() auf ein Arenastueck ist ein No-op. Wer einen Zeiger aus der
+// Arena ueber das Blockende hinaus behaelt, hat einen haengenden Zeiger: das ist
+// der Vertrag einer Arena.
+//
+// Nicht erfasst: `new`, Array-Literale, StrNew und mmap -- sie gehen nicht ueber
+// alloc(). Nicht fuer Mehrfadenbetrieb: der Zustand ist prozessweit;
+// AllocPoolBeginn bricht ab, sobald ein Thread gestartet wurde.
+//
+// Aufbau: jeder Chunk beginnt mit {+0 aelterer Chunk, +8 Laenge}; der erste
+// traegt dahinter den Pool-Satz {+0 aeusserer Pool, +8 juengster Chunk,
+// +16 naechste freie Adresse, +24 Ende des juengsten Chunks}. Das Token, das
+// AllocPoolBeginn liefert, ist die Adresse dieses Satzes.
+con APOOL_BLK_CHUNK: int64 := 262144;   // 256 KiB je Arena-Chunk
+var _poolCur: int64 := 0;               // innerster aktiver Pool (Satzadresse), 0 = keiner
+
+fn _poolChunk(bytes: int64): int64 {
+  var c: int64 := mmap(0, bytes, MMAP_PROT_RW, MMAP_ANON, -1, 0);
+  if (c <= 0) { return 0; }
+  poke64(c + 8, bytes);
+  return c;
+}
+
+pub fn AllocPoolBeginn(): int64 {
+  if (AllocNebenlaeufigZahl() != 0) {
+    panic("pool { }: nicht mit Threads benutzbar (std.alloc, #3342)");
+  }
+  var c: int64 := _poolChunk(APOOL_BLK_CHUNK);
+  if (c == 0) { panic("pool { }: kein Speicher fuer die Arena (#3342)"); }
+  var rec: int64 := c + 16;
+  poke64(c, 0);
+  poke64(rec, _poolCur);
+  poke64(rec + 8, c);
+  poke64(rec + 16, rec + 32);
+  poke64(rec + 24, c + APOOL_BLK_CHUNK);
+  _poolCur := rec;
+  return rec;
+}
+
+// Gibt den Pool `tok` UND alle inneren zurueck, die ein uebersprungener Austritt
+// (Ausnahme durch einen Zwischenrahmen) offen liess. Ein Token, das nicht in der
+// Kette steht (schon abgeraeumt), tut nichts.
+pub fn AllocPoolEnde(tok: int64): void {
+  if (tok == 0) { return; }
+  var p: int64 := _poolCur;
+  while (p != 0 && p != tok) { p := peek64(p); }
+  if (p == 0) { return; }
+  while (_poolCur != 0) {
+    var cur: int64 := _poolCur;
+    var aussen: int64 := peek64(cur);
+    var ch: int64 := peek64(cur + 8);
+    // Der Satz liegt im ERSTEN (aeltesten) Chunk: erst die Kette lesen, dann abraeumen.
+    while (ch != 0) {
+      var aelter: int64 := peek64(ch);
+      munmap(ch, peek64(ch + 8));
+      ch := aelter;
+    }
+    _poolCur := aussen;
+    if (cur == tok) { return; }
+  }
+}
+
+// Stueck aus dem innersten Pool; frisch aus MAP_ANONYMOUS, also genullt.
+fn _poolAlloc(size: int64): int64 {
+  var rec: int64 := _poolCur;
+  var gr: int64 := ((size + 15) / 16) * 16;
+  var nxt: int64 := peek64(rec + 16);
+  if (nxt + gr > peek64(rec + 24)) {
+    var bytes: int64 := APOOL_BLK_CHUNK;
+    if (gr + 16 > bytes) { bytes := ((gr + 16 + 4095) / 4096) * 4096; }
+    var c: int64 := _poolChunk(bytes);
+    if (c == 0) { return 0; }
+    poke64(c, peek64(rec + 8));
+    poke64(rec + 8, c);
+    nxt := c + 16;
+    poke64(rec + 24, c + bytes);
+  }
+  poke64(rec + 16, nxt + gr);
+  return nxt;
+}
+
+// Gehoert ptr einem aktiven Pool? Nur gefragt, solange einer aktiv ist.
+fn _poolBesitzt(ptr: int64): int64 {
+  var rec: int64 := _poolCur;
+  while (rec != 0) {
+    var ch: int64 := peek64(rec + 8);
+    while (ch != 0) {
+      if (ptr >= ch && ptr < ch + peek64(ch + 8)) { return 1; }
+      ch := peek64(ch);
+    }
+    rec := peek64(rec);
+  }
+  return 0;
+}
+
 // Anonymer Heap-Speicher — mmap-basiert, kein libc
 pub fn alloc(size: int64): int64 {
   // WP-26: Zero-Alloc-Guard — verhindert Aliasing-Angriff (C-2)
   if size <= 0 { size := 1; }
   // WP-26: Integer-Overflow-Guard — max 1 GB (C-1)
   if size > 1073741824 { return 0; }
+
+  // #3342: innerhalb von pool { } kommt alles aus der Arena des Blocks.
+  if (_poolCur != 0) { return _poolAlloc(size); }
 
   // Grosse Anforderungen unveraendert: ein mmap lohnt sich hier, und free()
   // gibt die Seiten sofort ans System zurueck.
@@ -304,6 +406,8 @@ pub fn allocZeroed(size: int64): int64 {
 pub fn free(ptr: int64, size: int64): void {
   if (ptr == 0) { return; }
   if size <= 0 { size := 1; }
+  // #3342: Arenastuecke gibt der Blockschluss zurueck, nicht free().
+  if (_poolCur != 0 && _poolBesitzt(ptr) != 0) { return; }
   if (size > APOOL_MAX) {
     munmap(ptr, size);
     return;

@@ -1028,20 +1028,33 @@ Statement           = Block
    zwei Werte liefern (siehe Abschnitt 5). Beides steht hier nicht in der
    Grammatik: die Regel nennt die gewollte Form. *)
 
-(* WP-BC-09 / #2952: pool { … } uebersetzt und laeuft, stand aber bis 1.2.62D
-   in keiner Produktion. Gelesen wird ein gewoehnlicher Block (ParseBlock);
-   sema prueft den Rumpf wie einen Block, und ir_lower senkt ihn ueber
-   lowerPool als IRO_POOL_ALLOC / Rumpf / IRO_POOL_FREE.
+(* WP-BC-09 / #2952 / #3342: pool { ... } ist eine ARENA je Block. Gelesen wird
+   ein gewoehnlicher Block (ParseBlock); der Codegen ruft am Eintritt
+   AllocPoolBeginn() und am Blockende AllocPoolEnde(token) aus std.alloc (x86 in
+   CGN_POOL, die IR-Ziele in lowerPool). Dazwischen kommt JEDES alloc()/
+   allocZeroed() -- auch in gerufenen Funktionen -- aus einer Arena, die am Ende
+   des Blocks ganz zurueckgegeben wird (munmap); free() auf ein Arenastueck ist
+   ein No-op. Schachtelung gilt: der innere Block gibt nur seine Arena frei.
+   Gemessen: 20 000 Bloecke zu je 800 KB laufen unter 400 MB Adressraum, dasselbe
+   Programm ohne `pool` nicht (tests/pool_arena_3342_test.sh, x86, arm64, riscv64).
 
-   Semantisch unterscheidet ihn heute NICHTS von einem Block, und das ist
-   gemessen: x86 erzeugt zu CGN_POOL nur den Rumpf ("in bootstrap, pool is a
-   no-op", `codegen_x86.lyx`), lyxos behandelt die beiden Opcodes ausdruecklich
-   als no-op (`emit_lyxos.lyx`), und sonst verbraucht sie kein Backend. Es gibt
-   also keine eigene Speicherverwaltung, keinen Freigabepunkt am Blockende und
-   keine Diagnose. Die Form ist lesbar, aber ohne eigene Zusage — wer sie
-   benutzt, darf von ihr nichts anderes erwarten als von `{ … }`. Deshalb nennt
-   diese Produktion sie, ohne ihr eine Bedeutung zuzuschreiben, die der
-   Uebersetzer nicht einhaelt. *)
+   Grenzen -- sie sind der Vertrag, nicht Zufall:
+   - `pool` braucht `import std.alloc;`; sonst meldet sema es.
+   - Ein Zeiger aus der Arena ist nach dem Blockende ungueltig (Arena-Vertrag).
+   - Erfasst wird nur alloc()/allocZeroed(); `new`, Array-Literale, StrNew und
+     mmap gehen daran vorbei.
+   - Der Block darf nicht per return, throw, `?` oder break/continue aus einer
+     Schleife AUSSERHALB des Blocks verlassen werden -- sema weist es ab, statt
+     die Arena zu verlieren. break/continue in einer Schleife INNERHALB des
+     Blocks sind erlaubt. Eine Ausnahme, die ein gerufener Zwischenrahmen
+     hinausreicht, umgeht AllocPoolEnde; der naechste AllocPoolEnde eines
+     aeusseren Blocks raeumt die liegengebliebene Arena mit ab.
+   - Prozessweit, nicht fuer Threads: AllocPoolBeginn bricht ab, wenn schon ein
+     Thread gestartet wurde.
+   - Ziele ohne Freigabe weisen den Block laut ab: wasm32 (Bump-Heap) und lyxos
+     (munmap ohne Wirkung); i386/arm32 kennen panic nicht, das AllocPoolBeginn
+     braucht. Bis 1.3.5H war es auf x86/lyxos ein wirkungsloser Block und brach
+     auf arm64/riscv64/wasm32 mit "kennt Opcode 115 nicht" ab. *)
 
 PoolStmt            = "pool" Block ;
 

@@ -238,6 +238,7 @@ fi
 # ── #2952: pool und where ───────────────────────────────────────────────────
 A="$(laeuft 'unit main;
 import std.io;
+import std.alloc;   // #3342: pool { } liegt auf std.alloc
 fn main(): int64 { pool { PrintLn(1); } return 0; }')"
 [ "$A" = "1" ] && ok "#2952 'pool { … }' uebersetzt und fuehrt den Rumpf aus" \
                || no "#2952 pool-Programm: '$A', erwartet 1"
