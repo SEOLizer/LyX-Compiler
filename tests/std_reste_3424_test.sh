@@ -25,6 +25,7 @@ other_y=2
 other_x=1
 y=7
 d=5
+v=hello, world
 bad=-1'
     [ "$got" = "$exp" ] && pr ok "yaml_alias: Alias = Wert des Flow-Ankers (Folge, Abbildung, Pfad, Anker in frueherer Zeile)" \
         || pr no "yaml_alias weicht ab: $(echo "$got" | tr '\n' '|')"
@@ -39,8 +40,18 @@ k1x=v2
 sp=v3
 z=3
 n.in=nv
-ohne=MISS'
-    [ "$got" = "$exp" ] && pr ok "yaml_komplex: \"? k\" mit Wert in der Folgezeile (Blatt, verschachtelt, Nachbarschluessel)" \
+ohne=MISS
+keys=7
+<k1>
+<z>
+<k1x>
+<sp>
+<n>
+<fehlt_wert>
+<ohne>
+keys=1
+<in>'
+    [ "$got" = "$exp" ] && pr ok "yaml_komplex: \"? k\" mit Wert in der Folgezeile (Blatt, verschachtelt, Nachbarschluessel; GetKeys ohne Wertzeile)" \
         || pr no "yaml_komplex weicht ab: $(echo "$got" | tr '\n' '|')"
 fi
 
@@ -57,10 +68,16 @@ else
             [ $rc -eq 0 ] && [ "$out" = "save=0" ] && pr ok "PdfFinalizeFont modus $m: Lauf ohne Absturz (rc 0, save=0)" \
                 || pr no "PdfFinalizeFont modus $m: rc=$rc $out"
         done
-        [ "$(pdftotext "$T/s1.pdf" - 2>/dev/null | tr -d '\n \f ')" = "HalloWelt" ] && pr ok "Teilsatz: Text liest sich zurueck" \
-            || pr no "Teilsatz: Text fehlt"
-        [ "$(pdftotext "$T/s2.pdf" - 2>/dev/null | tr -d '\n \f ')" = "HalloWelt" ] && pr ok "zweiter Teilsatz-Aufruf: Text liest sich zurueck" \
-            || pr no "zweiter Aufruf: Text fehlt"
+        # Wirkung am Bild (poppler rendert): Teilsatz und volle Einbettung ergeben dieselben Pixel; ein
+        # kaputter Teilsatz laesst poppler auf eine Ersatzschrift ausweichen. Dazu darf nicht leer sein.
+        if command -v pdftoppm >/dev/null 2>&1 && command -v convert >/dev/null 2>&1; then
+            for m in 0 1 2; do pdftoppm -r 72 -gray -png "$T/s$m.pdf" "$T/r$m" 2>/dev/null; done
+            if cmp -s "$T/r0-1.png" "$T/r1-1.png" && cmp -s "$T/r0-1.png" "$T/r2-1.png"; then
+                ink=$(convert "$T/r0-1.png" -format '%[fx:mean]' info: 2>/dev/null)
+                [ "$(echo "$ink < 0.9999" | bc 2>/dev/null || echo 0)" = 1 ] && pr ok "Teilsatz: Bild wie volle Einbettung, Text gezeichnet (Mittelwert $ink), auch nach zweitem Aufruf" \
+                    || pr no "Teilsatz: Seite leer (Mittelwert $ink)"
+            else pr no "Teilsatz: Bild weicht von voller Einbettung ab"; fi
+        else echo "SKIP pdftoppm/convert fehlt (Bildvergleich)"; fi
         s0=$(stat -c %s "$T/s0.pdf" 2>/dev/null); s1=$(stat -c %s "$T/s1.pdf" 2>/dev/null)
         [ -n "$s0" ] && [ -n "$s1" ] && [ "$s1" -lt "$s0" ] && pr ok "Teilsatz wirkt: $s1 Byte statt $s0 bei voller Einbettung" \
             || pr no "Teilsatz wirkt nicht ($s1 gegen $s0)"
