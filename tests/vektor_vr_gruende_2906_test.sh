@@ -39,6 +39,7 @@ fn main(): int64 {
   var a: int64 := alloc(512);
   var s: int64 := 0;
   var t: int64 := 0;
+  var k: int64 := 1;
   var i: int64 := 0;
 $2
   PrintStrLn("FERTIG"c);
@@ -77,6 +78,28 @@ pruefe kein_aufruf VR_ADDEND_NOT_CALL     '  while (i < n) { s := s + i; i := i 
 pruefe kein_peek   VR_ADDEND_NOT_PEEK     '  while (i < n) { s := s + hilf(i); i := i + 1; }'
 pruefe maske_breit VR_MASK_WRONG_FOR_WIDTH '  while (i < n) { s := s + (peek32(a + i * 4) & 0xFF); i := i + 1; }'
 pruefe zu_lang     VR_BODY_TOO_LONG       '  while (i < n) { s := s + peek32(a + i * 4); t := t + 1; i := i + 1; }'
+pruefe zaehler_n    VR_COUNTER_IS_BOUND    '  while (i < i) { s := s + peek32(a + i * 4); i := i + 1; }'
+pruefe schritt_minus VR_STEP_NOT_PLUS      '  while (i < n) { s := s + peek32(a + i * 4); i := i - 1; }'
+pruefe schritt_var  VR_STEP_NOT_LITERAL    '  while (i < n) { s := s + peek32(a + i * 4); i := i + k; }'
+pruefe schritt_n    VR_STEP_NOT_FROM_COUNTER '  while (i < n) { s := s + peek32(a + i * 4); i := n + 1; }'
+pruefe schritt_ziel VR_STEP_TARGET_NOT_COUNTER '  while (i < n) { s := s + peek32(a + i * 4); t := t + 1; }'
+pruefe beginnt_if   VR_FIRST_NOT_ASSIGN    '  while (i < n) { if (i > 3) { s := 1; } i := i + 1; }'
+pruefe ein_stmt     VR_SECOND_NOT_ASSIGN   '  while (i < n) { s := s + peek8(a + i); }'
+pruefe sammler_i    VR_ACC_IS_COUNTER      '  while (i < n) { i := i + peek8(a + i); i := i + 1; }'
+pruefe sammler_n    VR_ACC_IS_BOUND        '  while (i < n) { n := n + peek8(a + i); i := i + 1; }'
+pruefe maske_null   VR_MASK_ZERO           '  while (i < n) { s := s + (peek32(a + i * 4) & 0); i := i + 1; }'
+pruefe maske_var    VR_MASK_NOT_LITERAL    '  while (i < n) { s := s + (peek32(a + i * 4) & k); i := i + 1; }'
+pruefe basis_n      VR_BASE_IS_BOUND       '  while (i < n) { s := s + peek8(n + i); i := i + 1; }'
+pruefe basis_s      VR_BASE_IS_ACC         '  while (i < n) { s := s + peek8(s + i); i := i + 1; }'
+pruefe helfer_kein_binop VR_HELPER_INIT_NOT_BINOP '  while (i < n) { var o: int64 := 5; s := s + peek8(a + o); i := i + 1; }'
+pruefe helfer_plus  VR_HELPER_INIT_NOT_MUL '  while (i < n) { var o: int64 := i + 1; s := s + peek8(a + o); i := i + 1; }'
+pruefe helfer_t     VR_HELPER_INIT_NOT_COUNTER '  while (i < n) { var o: int64 := t * 4; s := s + peek32(a + o); i := i + 1; }'
+pruefe helfer_kvar  VR_HELPER_FACTOR_NOT_LITERAL '  while (i < n) { var o: int64 := i * k; s := s + peek32(a + o); i := i + 1; }'
+pruefe helfer_drei  VR_HELPER_FACTOR_NOT_1_2_4 '  while (i < n) { var o: int64 := i * 3; s := s + peek32(a + o); i := i + 1; }'
+pruefe helfer_breit VR_PEEK_WIDTH_NOT_FACTOR '  while (i < n) { var o: int64 := i * 2; s := s + peek32(a + o); i := i + 1; }'
+pruefe summe_aufruf VR_SUM_NOT_BINOP       '  while (i < n) { s := peek8(a + i); i := i + 1; }'
+pruefe schritt_konst VR_STEP_NOT_BINOP     '  while (i < n) { s := s + peek8(a + i); i := 5; }'
+pruefe basis_i      VR_BASE_NOT_LOCAL_PLUS_I '  while (i < n) { s := s + peek8(i); i := i + 1; }'
 
 # Gegenfall: wird vektorisiert -> applied, und KEIN VR_-Ablehnungsgrund
 mach positiv '  while (i < n) { s := s + peek8(a + i); i := i + 1; }'

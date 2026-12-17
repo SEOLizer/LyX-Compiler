@@ -175,7 +175,7 @@ p={x['pass_id']: x for x in d['coverage']['passes']}
 assert p['sema']['timing']=='measured', p['sema']
 assert p['inline']['timing']=='absent', p['inline']
 assert p['vectorize']['decisions']=='not_instrumented', p['vectorize']
-assert p['ir-optimize']['decisions']=='not_instrumented', p['ir-optimize']
+assert p['ir-optimize']['decisions']=='absent', p['ir-optimize']   # x86-64: Stage 6 wird nie erreicht (#3144)
 assert 'DECISION_EVENTS' in d['coverage']['missing_capabilities']
 assert d['coverage']['level']=='analysis'
 " 2>"$TMP/p8.log"; then

@@ -68,6 +68,14 @@ fn main(): int64 { return rechne(3, 4); }'
 Q_ADR='fn rechne(x: int64, y: int64): int64 { var a: int64 := x + y; var p: int64 := @x; poke64(p, 100); var b: int64 := x + y; return a * 1000 + b; }
 fn schleife(n: int64): int64 { var s: int64 := 0; var i: int64 := 0; while (i < n) { var t: int64 := i + 1; s := s + t * t + (i + 1); i := i + 1; } return s; }
 fn main(): int64 { return rechne(3, 4) + schleife(5); }'
+# Konstantenfaltung: `3 + 4 + x` -> eine Addition weniger.
+Q_FALT='fn rechne(x: int64): int64 { return 3 + 4 + x; }
+fn main(): int64 { return rechne(5); }'
+# Lambda erfasst x (per Wert), die aeussere Funktion liest x danach nie selbst:
+# die Zuweisung an x darf nicht als tot gelten, und a := x; g(); b := x bleibt richtig.
+Q_CL='fn rechne(n: int64): int64 { var x: int64 := n * 7 + 3; var f := fn(d: int64): int64 { return x + d; }; var y: int64 := n * 7 + 3; return f(5) + y; }
+fn zwei(n: int64): int64 { var x: int64 := n + 1; var g := fn(): int64 { x := x + 2; return x; }; var a: int64 := x; var r: int64 := g(); var b: int64 := x; return r * 100 + a * 10 + b; }
+fn main(): int64 { return rechne(4) + zwei(3); }'
 Q_KOPIE='fn rechne(x: int64): int64 { var a: int64 := x; var b: int64 := a; return b; }
 fn main(): int64 { return rechne(9); }'
 Q_TOT='fn rechne(x: int64, y: int64): int64 { var tot1: int64 := x * y + 17; var tot2: int64 := tot1 * 3; return x; }
@@ -94,6 +102,7 @@ vergleiche "CSE ueber eine Zuweisung hinweg"  "$Q_ZUW"  irAdd 2 1
 # drei Summen: a, b und die Summe a * 10 + b; b darf NICHT zur Kopie von a werden
 vergleiche "GEGENPROBE: x zwischendurch geschrieben, beide Summen bleiben" "$Q_GEGEN" irAdd 3 3
 vergleiche "GEGENPROBE: Adresse von x genommen, beide Summen bleiben" "$Q_ADR" irAdd 3 3
+vergleiche "Konstantenfaltung 3 + 4 + x" "$Q_FALT" irAdd 2 1
 vergleiche "Kopienkette a := x; b := a: Zuweisungen" "$Q_KOPIE" irStoreLocal 3 1
 vergleiche "tote Variablen: Multiplikationen"  "$Q_TOT" irMul 2 0
 vergleiche "tote Variablen: Addition"          "$Q_TOT" irAdd 1 0
@@ -136,6 +145,8 @@ lauf "vier Summen"        "$Q_VIER"  28 klein
 lauf "CSE Zuweisung"      "$Q_ZUW"   49 klein
 lauf "GEGENPROBE Wert"    "$Q_GEGEN" 74 gleich
 lauf "Adresse + Schleife" "$Q_ADR"   6  gleich
+lauf "Konstantenfaltung"  "$Q_FALT"  12 gleich
+lauf "Lambda erfasst x"   "$Q_CL"    199 gleich
 lauf "Kopienkette"        "$Q_KOPIE" 9  klein
 lauf "tote Variablen"     "$Q_TOT"   5  klein
 lauf "Strength Reduction" "$Q_STRK"  40 gleich
@@ -161,6 +172,17 @@ else no "--dump-ir=quark" "rc=$rc: $msg"; fi
 "$LYXC" --dump-ir=nach "$TMP/d.lyx" -o "$TMP/d.x86" > "$TMP/dx.txt" 2>&1
 "$TMP/d.x86" >/dev/null 2>&1; rc=$?
 if [ "$rc" = 49 ]; then ok "x86 --dump-ir=nach: Erzeugnis entsteht und rechnet weiter"; else no "x86 dump nach" "rc=$rc statt 49"; fi
+
+# Compilatprofil: x86-64 hat den IR-Optimierer nicht (absent), die IR-Ziele schon
+for z in x86_64 arm64; do
+  ( cd "$TMP" && "$LYXC" --target=$z --compile-profile=$TMP/pr_$z.json "$TMP/d.lyx" -o "$TMP/pr_$z.bin" >/dev/null 2>&1 )
+  w="$(python3 -I -c "
+import json,sys
+d=json.load(open('$TMP/pr_$z.json'))
+print([x for x in d['coverage']['passes'] if x['pass_id']=='ir-optimize'][0]['decisions'])" 2>&1)"
+  erw=not_instrumented; [ "$z" = x86_64 ] && erw=absent
+  if [ "$w" = "$erw" ]; then ok "Profil ir-optimize [$z] = $erw"; else no "Profil ir-optimize [$z]" "'$w' statt $erw"; fi
+done
 
 echo "ir_passe_wirkung: PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" = 0 ]

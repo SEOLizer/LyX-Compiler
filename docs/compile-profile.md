@@ -164,9 +164,9 @@ Stand dieses Umfangs:
   Entscheidung. In `basic` und `analysis` `not_instrumented`: der Pass läuft
   ununterbrochen, erfasst aber nichts. Auf arm64 und riscv ist er `absent` —
   diesen Pass gibt es dort nicht, er ist nicht bloß stumm;
-- `ir-optimize`: `not_instrumented`. Die Pässe entscheiden tatsächlich
-  etwas, melden es aber noch nicht. Sie laufen nur auf den IR-Zielen; auf
-  x86-64 wird Stage 6 nie erreicht (#3144);
+- `ir-optimize`: auf den IR-Zielen `not_instrumented` — die Pässe entscheiden
+  tatsächlich etwas, melden es aber noch nicht. Auf x86-64 `absent`: der
+  Codegen erzeugt direkt aus dem AST, Stage 6 wird nie erreicht (#3144);
 - `inline`: `absent`. Inlining gibt es nicht (#3156): `src/ir_inline.lyx` war ein
   Rumpf ohne Aufrufer und liegt jetzt in `work/`;
 - `coverage.missing_capabilities` nennt `PHASE_RSS`, `THREAD_CPU_TIME`,
