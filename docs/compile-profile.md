@@ -65,7 +65,7 @@ Verbindliches Verhalten:
 | Fall | Verhalten |
 |---|---|
 | Regulärer Compilerfehler | Teilbericht mit `status.result = "compile_error"`, `completion = "partial"`; der ursprüngliche Exitcode bleibt |
-| Build übersprungen (aktuell) | Bericht mit `result = "up_to_date"`, `completion = "none"`; Zeiten als `NOT_COMPILED` |
+| Build übersprungen | gibt es nicht: jeder Aufruf übersetzt (#3353), `up_to_date` wird nie geschrieben (#3422) |
 | Profilziel nicht beschreibbar | Warnung mit Pfad auf stderr, der erfolgreiche Build bleibt erfolgreich, Exitcode unverändert, kein halber Bericht |
 | Ungültige Profiloption | CLI-Fehler (Exit 2) vor der Übersetzung |
 | SIGKILL, Speichermangel | kein Bericht zugesichert; es wird nicht aus Signalhandlern serialisiert |
