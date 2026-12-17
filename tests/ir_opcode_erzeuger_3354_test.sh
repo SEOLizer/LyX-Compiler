@@ -37,8 +37,22 @@ done < "$TMP/ops.txt"
 ohne=$(wc -l < "$TMP/ohne.txt")
 echo "IRO_*: $gesamt, davon ohne Erzeuger in ir_lower/ir_optimize: $ohne"
 
+# #3434: Opcodes, die durch arithmetische Ableitung entstehen (`iro := iro + K`), zaehlen als
+# erzeugt. Jede Ableitung ist mit einem festen Anker in ir_lower.lyx belegt; fehlt der Anker,
+# bleibt der Opcode erzeugerlos und der Waechter wird rot.
+ABL="$ROOT/tests/ir-opcode-abgeleitet.txt"
+: > "$TMP/abgeleitet.txt"
+while IFS=$'\t' read -r op anker; do
+  case "$op" in ""|\#*) continue;; esac
+  if grep -qF -- "$anker" "$ROOT/src/ir_lower.lyx"; then echo "$op" >> "$TMP/abgeleitet.txt"
+  else echo "FAIL Ableitung fehlt: $op (Anker '$anker' nicht mehr in src/ir_lower.lyx)"; FAIL=$((FAIL+1)); fi
+done < "$ABL"
+sort -u "$TMP/abgeleitet.txt" -o "$TMP/abgeleitet.txt"
 grep -vE '^\s*(#|$)' "$LISTE" | awk '{print $1}' | sort > "$TMP/liste.txt"
-sort "$TMP/ohne.txt" > "$TMP/ohne.s"
+sort "$TMP/ohne.txt" | comm -23 - "$TMP/abgeleitet.txt" > "$TMP/ohne.s"
+# Gegenprobe: ein abgeleiteter Opcode darf nicht zugleich auf der Liste stehen
+dopp=$(comm -12 "$TMP/liste.txt" "$TMP/abgeleitet.txt" | tr '\n' ' ')
+if [ -z "$dopp" ]; then ok "keine Ableitung steht zugleich auf der Liste"; else no "Ableitung zugleich auf der Liste" "$dopp"; fi
 
 neu=$(comm -13 "$TMP/liste.txt" "$TMP/ohne.s" | tr '\n' ' ')
 if [ -z "$neu" ]; then ok "kein Opcode ohne Erzeuger ausserhalb der Liste"; else no "Opcodes ohne Erzeuger, nicht in der Liste" "$neu"; fi
