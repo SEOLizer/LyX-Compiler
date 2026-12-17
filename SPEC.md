@@ -280,7 +280,8 @@ var v: int64 := c.get();                // Instance: instance.method()
   Feld, Aufruf oder Parameter hinweg (dort fehlt eine Groessenkennung im Block).
   `dispose` auf einem lokalen Array (`[N]T`, `array<T>`) gibt den Block per munmap frei (nicht auf win64)
   und setzt die Variable auf 0; `dispose self.items` gibt auch den Block eines Array-FELDES frei (das Feld
-  selbst wird nicht genullt). Auf den IR-Zielen gilt dasselbe (seit #3419; i386/arm32 kennen den Opcode nicht).
+  selbst wird nicht genullt). Auf den IR-Zielen gilt dasselbe (seit #3419; i386/arm32 kennen den Opcode nicht: dort gibt das Wachsen eines `push`-Arrays den alten Block nicht frei, #3430 -- Grenze, bis IRO_FREE dort umgesetzt ist).
+  `sizeof(T)` folgt dem Layout des Ziels: fuer einen Struct MIT Methode meldet x86-64 16 (VMT-Zeiger auf Offset 0, #3219), die IR-Ziele 8. `[N][M]S` (Struct-Elemente) ist auf den IR-Zielen (arm64, riscv64) eine laute Abweisung (#3383) und bleibt es; nur x86-64 uebersetzt es (#3433).
   Ein Heap-Array (`[N]T` ab 2 KiB, `array<T>` ohne Startwert, `new T[n]` und -- auf den IR-Zielen -- ein
   Array-Literal als Startwert), das den Rahmen nicht verlaesst (nur `v[i]`, `len(v)`, `push(v, x)`,
   `pop(v)`, `dispose v`), wird auch ohne `dispose` am Ende seines Blocks zurueckgegeben (x86-64 und IR-Ziele:
@@ -1565,3 +1566,35 @@ gelesen wird sie über `/proc/self/exe`, nicht über eine Adresse.
 **Nur x86-64.** Die IR-Backends (lyxos, arm64, riscv, arm-cm4, xtensa) tragen weder
 Lockstep noch Sweep; dort ist `@integrity` weiterhin wirkungslos — und das ist die
 nächste Lücke derselben Art.
+
+## Entscheidungen zu #3431 und #3432 (Stand 1.3.6B)
+
+- **pool { } und Austrittswege (#3432, Punkt 3).** `return`, `throw`, `break`,
+  `continue` und `?` verlassen den Block nicht; sema weist sie ab (`src/sema.lyx`,
+  #3342). Grund: der Block gibt seine Arena beim Ende frei, ein zurückgegebener
+  Arena-Zeiger würde hängen. Diese Abweisung bleibt bestehen.
+- **Pool und Threads (#3432, Punkt 2).** Der Pool-Stand ist prozessweit
+  (`_poolCur` in `std/alloc.lyx`). `AllocPoolBeginn` bricht mit panic ab, sobald
+  ein Thread gestartet wurde (gemessen: `pool { }` nach `ThreadCreate`/`ThreadJoin`
+  endet mit rc=1 und der Meldung "nicht mit Threads benutzbar"). Ein threadlokaler
+  Stand ist offen: `std.thread` importiert `std.alloc`, ein Rückimport
+  erzeugt einen Zyklus, und `alloc()` müsste den Stand bei jedem Aufruf über die
+  TLS-Tabelle (ein `gettid` je Aufruf) lesen. Das ist ein eigener Entwurf.
+- **Pool erfasst `new`, StrNew und das leere Array (#3432, Punkt 1).** Im Block
+  holen sie den Speicher über `alloc()` (x86 und IR-Weg, `poolDepth`). Nicht
+  umgelenkt: das `mmap`-Builtin mit seinen sechs Argumenten (Dateiabbildungen,
+  feste Adressen würden sonst verfälscht) und `new` für Klassen mit Konstruktor.
+- **Private Typen in Vorlagen (#3431, Punkt 3).** Ein privater Typ, den eine
+  Typvorlage beim Namen nennt, geht in die `.lyu` (`src/lyu_writer.lyx`). Ein Name,
+  den keine Vorlage nennt, bleibt unsichtbar. Offen: ein gleichnamiger eigener Typ
+  des Verbrauchers scheitert bei abweichenden Feldern laut (sema), eine
+  Umbenennung privater Typen beim Export ist ein eigenes Issue.
+- **Lokale `con` neben importierter `con` mit ungleichem Wert (#3431, Punkt 5).**
+  Bewusst erlaubt: die lokale Konstante verdeckt die importierte.
+- **`Set<T>` (#3431, Punkt 5).** Kein Defekt, sondern eine Erweiterung: die Sprache
+  kennt `Set<T>` nicht, #2825 ("Echte Set<T>-Unterstützung") ist offen. Bis dahin
+  bleibt es eine Ablehnung.
+- **Unit-Bäume mit Objektcode (#3432, Punkt 4).** Eine `.lyu` mit Objektcode, die
+  vor dem Fix gebaut wurde, kennt den Stand des `try`/`pool`-Codegens nicht. Für
+  `pool { }` in solchen Units ist `make units-baeume` nach dem Fix nötig. Bis dahin
+  gilt der Stand der alten `.lyu`.

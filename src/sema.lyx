@@ -327,6 +327,8 @@ pub type Sema = class {
   srcLen:     int64;
   pNodes:     int64;   // Parser.nodes buffer
   pNodeCount: int64;
+  pMuTab:     int64;   // #3436: Parser.muTab der aktiven Arena (Knotenindizes mit @must_use)
+  pMuCount:   int64;
   lyuDeklTiefe: int64;   // #2014/#1971: >0 = Importe einer .lyu-Deklaration werden verarbeitet
   // #2948: >0, waehrend Pass1 ueber eine IMPORTIERTE Unit laeuft. Dieselbe
   // Sema-Instanz fuehrt beide Laeufe; ohne die Unterscheidung meldete der
@@ -1956,6 +1958,21 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     // (std/string.lyx) meint den Nullzeiger, und Adresse und int64 sind in
     // Lyx dasselbe Maschinenwort.
     if (valueNi >= 0 && self.sn_kind(valueNi) == SNK_CAST) { return 0; }
+    // #3224: bool und int64 sind EINE Typklasse; `var c: bool := n;` ging bis
+    // 1.3.6B still durch. Gemessen (2026-12-17, 1804 Dateien in src/ std/ tests/,
+    // jede Init-, Zuweisungs-, Argument- und Rueckgabestelle): 0 Fundstellen.
+    // Deshalb WARNUNG -- nur fuer Bezeichner und Literale, deren Typ sicher
+    // bekannt ist (kein _inferExprType-Raten bei Ausdruecken). Die Bedingung
+    // `if (n)` bleibt ungemeldet: der Bestand nutzt sie an ~6400 Stellen.
+    if ((want == TY_BOOL && got == TY_INT64) || (want == TY_INT64 && got == TY_BOOL)) {
+      if (valueNi >= 0) {
+        var bk: int64 := self.sn_kind(valueNi);
+        if (bk == SNK_IDENT || bk == 40 || bk == 44) {
+          self._warnNode("Wahrheitswert und Ganzzahl werden ineinander umgewandelt; `as` schreiben, wenn gewollt (#3224)"c, valueNi);
+        }
+      }
+      return 0;
+    }
     var cw: int64 := self._typeClass(want);
     var cg: int64 := self._typeClass(got);
     if (cw == 0 || cg == 0) { return 0; }
@@ -2902,6 +2919,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     var n: int64 := cp.GtVorlageEinhaengen(rv);
     self.pNodes := cp.nodes;
     self.pNodeCount := cp.nodeCount;
+    self.pMuTab := cp.muTab; self.pMuCount := cp.muCount;   // #3436
     // #3276: der Parse-Cache haelt Arena, Zaehler und Kopf der Unit vom Zeitpunkt
     // VOR dem Einhaengen; der Codegen liest die Unit von dort.
     if (n > 0 && self.gtCurAktiv != 0) { pcAktualisieren(altNodes, cp.nodes, cp.nodeCount, cp.rootHead); }
@@ -3273,6 +3291,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     // WP-L6: Caps ZUERST extrahieren (vor Pass1) für Pruning-Entscheidung
     var savedSrc:      pchar := self.src;
     var savedNodes:    int64 := self.pNodes;
+    var savedMuTab:    int64 := self.pMuTab;     // #3436
+    var savedMuCount:  int64 := self.pMuCount;
     // #2125: die Knotenzahl gehoert zur Tabelle. Blieb sie die des Haupt-
     // moduls, galt jeder Index jenseits davon als ungueltig — bei einem
     // kleinen Hauptprogramm sah _pushTypeParams die Typparameter der hinteren
@@ -3286,6 +3306,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self.src       := p.src;
     self.pNodes    := p.nodes;
     self.pNodeCount := p.nodeCount;
+    self.pMuTab    := p.muTab;      // #3436
+    self.pMuCount  := p.muCount;
     self.pToks     := p.toks;
     self.pTokCount := p.tokCount;
     self.curFile   := path;
@@ -3377,6 +3399,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       self.src       := savedSrc;
       self.pNodes    := savedNodes;
       self.pNodeCount := savedNodeCnt;
+      self.pMuTab    := savedMuTab;
+      self.pMuCount  := savedMuCount;
       self.pToks     := savedToks;
       self.pTokCount := savedTokCount;
       self.curFile   := savedCurFile;
@@ -3552,6 +3576,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self.src       := savedSrc;
     self.pNodes    := savedNodes;
     self.pNodeCount := savedNodeCnt;
+    self.pMuTab    := savedMuTab;
+    self.pMuCount  := savedMuCount;
     self.pToks     := savedToks;
     self.pTokCount := savedTokCount;
     self.curFile   := savedCurFile;
@@ -3799,6 +3825,24 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     free(vBox, 8);
   }
 
+  // #3399 Rest: Element eines festen Arrays gegen dessen Elementtyp. Der Name
+  // muss eine lokale oder Modul-Variable mit Typknoten T[N] (101) sein; sonst
+  // -1-Kette = kein Urteil (fail-open wie _fixedArraySize).
+  fn _checkElemBereich(lval: int64, valNi: int64): void {
+    if (valNi < 0) { return; }
+    var bNi: int64 := self.sn_c0(lval);
+    if (bNi < 0 || self.sn_kind(bNi) != SNK_IDENT) { return; }
+    var si: int64 := self.Lookup(self.sn_sVal(bNi), self.sn_sLen(bNi));
+    if (si < 0 || self.SymKind(si) != SYM_VAR) { return; }
+    var declNi: int64 := self.SymNodeIdx(si);
+    if (declNi < 0 || self.sn_kind(declNi) != SNK_VAR_DECL) { return; }
+    var typeNi: int64 := self.sn_c0(declNi);
+    if (typeNi < 0 || self.sn_kind(typeNi) != 101) { return; }
+    var elemNi: int64 := self.sn_c0(typeNi);
+    if (elemNi < 0) { return; }
+    self._checkIntKonstBereich(self.ResolveType(elemNi), valNi, valNi);
+  }
+
   // #3405: Breite einer eingebauten Ganzzahl in Bit, 0 = keine (oder unbestimmt).
   fn _intBreite(t: int64): int64 {
     if (t == TY_INT8 || t == TY_UINT8)   { return 8; }
@@ -3876,6 +3920,19 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     return buf as pchar;
   }
 
+  // #3436: Tabelle der @must_use-Knoten der Arena setzen (der Treiber nach Init).
+  fn SetMuTab(tab: int64, n: int64) { self.pMuTab := tab; self.pMuCount := n; }
+
+  // #3436: steht der Knoten in der Tabelle der aktiven Arena?
+  fn _mustUseAt(ni: int64): int64 {
+    var i: int64 := 0;
+    while (i < self.pMuCount) {
+      if (peek64(self.pMuTab + i * 8) == ni) { return 1; }
+      i := i + 1;
+    }
+    return 0;
+  }
+
   fn _fnRecordSig(fname: pchar, fnameLen: int64, declNi: int64) {
     if (declNi < 0) { return; }
     var pc: int64 := 0;
@@ -3883,6 +3940,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     var sawDefault: int64 := 0;
     var alleKonst: int64 := 1;   // #1342
     var tcls: int64 := 0;
+    var fmtIdx: int64 := 0 - 1;   // #3425/#3435: Index des @formatstring-Parameters
     var pp: int64 := self.sn_c0(declNi);
     while (pp >= 0) {
       if (pc < 16) {
@@ -3890,6 +3948,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
         var cls: int64 := self._typeClass(ptid);
         if (cls > 0) { tcls := tcls | ((cls + 1) << (pc * 4)); }
       }
+      if (fmtIdx < 0 && (self.sn_iVal(pp) & SEMA_PARAM_FLAG_FORMAT) != 0) { fmtIdx := pc; }
       pc := pc + 1;
       if (self.sn_c1(pp) >= 0) {
         sawDefault := 1;
@@ -3919,6 +3978,14 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     }
     // #1342: Bit 2 — alle Vorgabewerte sind Literale, der Codegen setzt sie ein.
     if (alleKonst != 0) { flags := flags | 4; }
+    // #3436: Bit 4 — @must_use. Bits 0-3 und 8-15 sind belegt; der Verwerfen-
+    // Pruefer (_checkVerworfen) liest genau dieses Bit aus fnSigTab.
+    if (self._mustUseAt(declNi) != 0) { flags := flags | 16; }
+    // #3435: Bit 24 (Wert 16777216) "@formatstring-Parameter", Bits 17-23 dessen Index (Wert 16 gehoert @must_use, #3436). Die Tabelle ist das
+    // EINZIGE, was eine importierte Funktion ueber die Modulgrenze hinweg verraet
+    // (_checkFormatstringImport); ohne diese Bits bliebe ein Aufruf aus einem anderen
+    // Modul ungeprueft. Index >= 127 passt nicht in die Bits: dann keine Angabe (fail-open).
+    if (fmtIdx >= 0 && fmtIdx < 127) { flags := flags | 16777216 | (fmtIdx << 17); }
     if (self.fnSigCount >= self.fnSigCap) {
       var nc: int64 := self.fnSigCap * 2;
       if (nc < 64) { nc := 64; }
@@ -3983,6 +4050,21 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       i := i + 1;
     }
     return 0;
+  }
+
+  // #3436: `f(x);` verwirft den Rueckgabewert. Ist f @must_use, wird das
+  // gemeldet; `discard f(x);` (iVal 1 am Anweisungsknoten) schweigt. Nur der
+  // freie Aufruf ueber den Namen -- Methodenaufrufe (iVal 1 am Aufruf) sind
+  // ein Rest. Warnung, kein Fehler: der Bestand muss erst gemessen werden.
+  fn _checkVerworfen(ni: int64): void {
+    if (self.sn_iVal(ni) != 0) { return; }
+    var cn: int64 := self.sn_c0(ni);
+    if (cn < 0) { return; }
+    if (self.sn_kind(cn) != SNK_CALL || self.sn_iVal(cn) != 0) { return; }
+    var sgi: int64 := self._fnFindSig(self.sn_sVal(cn), self.sn_sLen(cn));
+    if (sgi < 0) { return; }
+    if ((peek64(self.fnSigTab + sgi * 56 + 32) & 16) == 0) { return; }
+    self._warnNodeName("Rueckgabewert von @must_use wird verworfen; ausdruecklich mit `discard` schreiben, wenn gewollt (#3436):"c, cn, self.sn_sVal(cn), self.sn_sLen(cn));
   }
 
   fn _fnFindSig(fname: pchar, fnameLen: int64): int64 {
@@ -6049,6 +6131,23 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     }
   }
 
+  // #3435: Aufruf einer IMPORTIERTEN Funktion mit @formatstring-Parameter. Die Angabe
+  // steht in der Signaturtabelle (_fnRecordSig, Bit 24 + Index in Bits 17-23), nicht
+  // am fremden Knoten. Mehrdeutig (gleicher Name, andere Stelligkeit) -> nicht beurteilt.
+  // sg: Eintrag der Signaturtabelle (oder -1), a0: erstes Argument des Aufrufs.
+  fn _checkFormatstringSig(sg: int64, a0: int64, nm: pchar, nl: int64): void {
+    if (sg < 0) { return; }
+    var b: int64 := self.fnSigTab + sg * 56;
+    var fl: int64 := peek64(b + 32);
+    if ((fl & 16777216) == 0) { return; }
+    var idx: int64 := (fl >> 17) & 127;
+    var rest: int64 := peek64(b + 24) - idx - 1;   // Parameter hinter dem Format
+    var a: int64 := a0;
+    var k: int64 := 0;
+    while (a >= 0 && k < idx) { a := self.sn_next(a); k := k + 1; }
+    if (a >= 0) { self._pruefeFormatLiteral(a, nm, nl, rest); }
+  }
+
   // #3311: Aufruf einer Funktion, deren Parameter mit @formatstring markiert
   // ist. Wie bei SymNodeIdx ueberhaupt gilt: ueber Modulgrenzen kann der Knoten
   // in einem fremden Baum liegen -- dann (Art oder Name stimmen nicht) wird
@@ -6057,8 +6156,13 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     var fi: int64 := self.Lookup(nm, nl);
     if (fi < 0 || self.SymKind(fi) != SYM_FUNC) { return; }
     var fd: int64 := self.SymNodeIdx(fi);
-    if (fd < 0 || self.sn_kind(fd) != SNK_FUNC_DECL) { return; }
-    if (self._strNEq(self.sn_sVal(fd), self.sn_sLen(fd), nm, nl) == 0) { return; }
+    // #3435: Knoten in einer fremden Unit (Index >= eigene Zahl oder anderer Name):
+    // der Signaturtabelle nach dem Namen fragen, sonst bliebe der Aufruf ungeprueft.
+    if (fd < 0 || fd >= self.pNodeCount || self.sn_kind(fd) != SNK_FUNC_DECL
+        || self._strNEq(self.sn_sVal(fd), self.sn_sLen(fd), nm, nl) == 0) {
+      self._checkFormatstringSig(self._fnFindSig(nm, nl), self.sn_c0(callNi), nm, nl);
+      return;
+    }
     var p: int64 := self.sn_c0(fd);
     var idx: int64 := 0;
     while (p >= 0 && self.sn_kind(p) == SNK_PARAM) {
@@ -6615,6 +6719,9 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     } else if (k == SNK_CON_DECL) {
       self._pushSym(name, nlen, SYM_CON, TY_INT64, ni);
       self._markReadonly();                                   // #1858
+      // #3399 Rest: `con X: uint8 := 300;` kuerzte still. Der Symboltyp bleibt
+      // int64 (Rest: die Typangabe einer con wird nicht zum Symboltyp).
+      if (self.sn_c0(ni) >= 0 && self.sn_c1(ni) >= 0) { self._checkIntKonstBereich(self.ResolveType(self.sn_c0(ni)), self.sn_c1(ni), ni); }
     } else if (k == SNK_TUPLE_VAR_DECL) {
       // #2940: `var a, b := f();` auf MODULEBENE wurde vom Parser angenommen
       // und hier ersatzlos verworfen -- keiner der beiden Namen entstand, und
@@ -7654,6 +7761,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     } else if (k == SNK_CON_DECL) {
       var initNi: int64 := self.sn_c1(ni);
       if (initNi >= 0) { self._checkExpr(initNi); }
+      if (initNi >= 0 && self.sn_c0(ni) >= 0) { self._checkIntKonstBereich(self.ResolveType(self.sn_c0(ni)), initNi, ni); }   // #3399 Rest
       self._pushSym(self.sn_sVal(ni), self.sn_sLen(ni), SYM_CON, TY_INT64, ni);
 
     } else if (k == SNK_ASSIGN) {
@@ -7748,6 +7856,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
         var ftn: int64 := self._inFeldTypKnoten(lval);
         if (ftn >= 0) { self._checkIntKonstBereich(self.ResolveType(ftn), self.sn_c1(ni), self.sn_c1(ni)); }
       }
+      // #3399 Rest: Element eines festen Arrays (`a[i] := 300` mit `var a: uint8[4]`).
+      if (self.sn_kind(lval) == SNK_INDEX) { self._checkElemBereich(lval, self.sn_c1(ni)); }
       // #1082: Zuweisung an eine Variable mit Bereichstyp -- konstante
       // rechte Seite sofort pruefen.
       if (self.sn_kind(lval) == SNK_IDENT) {
@@ -7782,6 +7892,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
 
     } else if (k == SNK_EXPR_STMT) {
       self._checkExpr(self.sn_c0(ni));
+      self._checkVerworfen(ni);   // #3436
 
     } else if (k == SNK_IF) {
       var ifCondNi: int64 := self.sn_c0(ni);
@@ -10348,6 +10459,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     var ac: int64 := 0;
     var aa: int64 := self.sn_c1(callNi);
     while (aa >= 0) { ac := ac + 1; aa := self.sn_next(aa); }
+    self._checkFormatstringMethod(callNi, tNode, mname, mlen);   // #3435
 
     // Weg 1: die Klasse steht in DIESER Datei — dann liegt ihre Methodenliste
     // vor und ist die genauere Auskunft (Vorgabewerte, variadisch).
@@ -10388,6 +10500,19 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     if (ac < peek64(sgBase + 16) || ac > peek64(sgBase + 24)) {
       self._errorNodeName("falsche Argument-Anzahl im Methodenaufruf von", callNi, mname, mlen);
     }
+  }
+
+  // #3435: @formatstring an einer Methode. Die Signatur steht unter "Klasse_Methode" in
+  // der Tabelle, für eine Klasse dieser Datei wie für eine importierte. Vor Weg 1 gerufen,
+  // weil Weg 1 bei einer lokalen Klasse schon zurueckkehrt.
+  fn _checkFormatstringMethod(callNi: int64, tNode: int64, mname: pchar, mlen: int64): void {
+    var mlc: int64 := alloc(8);
+    if (mlc == 0) { return; }
+    var mangled: pchar := self._mangleMethode(self.sn_sVal(tNode), self.sn_sLen(tNode), mname, mlen, mlc);
+    var mangLen: int64 := peek64(mlc);
+    free(mlc, 8);
+    if (mangled == 0 as pchar) { return; }
+    self._checkFormatstringSig(self._fnFindSig(mangled, mangLen), self.sn_c1(callNi), mname, mlen);
   }
 
   fn _checkStaticMethodCall(callNi: int64, typeSi: int64, tname: pchar, tlen: int64): void {
@@ -10775,22 +10900,9 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       // demselben Grund wie bei #1090: die volle Rumpfpruefung unten laeuft
       // nur fuer capability-annotierte Klassen, eine Methode ohne `return`
       // liefert aber genauso still 0 wie eine freie Funktion.
-      var rMth: int64 := self.sn_c1(ni);
-      while (rMth >= 0) {
-        if (self.sn_kind(rMth) == SNK_FUNC_DECL) {
-          var mRet: int64 := self.ResolveType(self.sn_c1(rMth));
-          var mBody: int64 := self.sn_c2(rMth);
-          var mAbstract: int64 := (self.sn_iVal(rMth) >> 3) & 1;
-          if (mRet != TY_VOID && mRet != TY_UNKNOWN && mBody >= 0 && mAbstract == 0) {
-            if (self._hasReturnIn(mBody) == 0) {
-              self._errorNodeName("Methode ohne return, Rueckgabetyp verlangt einen Wert"c, rMth, self.sn_sVal(rMth), self.sn_sLen(rMth));
-            } else if (self._rumpfFaelltDurch(mBody) != 0) {
-              self._errorNodeName("Methode hat einen Pfad ohne return: der Rumpf kann sein Ende erreichen, Rueckgabetyp verlangt einen Wert (#3415)"c, rMth, self.sn_sVal(rMth), self.sn_sLen(rMth));
-            }
-          }
-        }
-        rMth := self.sn_next(rMth);
-      }
+      // #3437: Die Frage stellt schon die Funktionspruefung (SNK_FUNC_DECL, oben
+      // bei #1135) fuer jede Methode; hier stand sie ein zweites Mal und meldete
+      // jede Methode ohne return doppelt. Gemessen vor der Aenderung.
 
       // #1090: `static`-Methoden pruefen -- unabhaengig von Annotationen.
       // Die volle Rumpfpruefung unten laeuft aus Ruecksicht auf Altbestand nur
@@ -11796,6 +11908,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self.srcLen     := srcLen;
     self.pNodes     := nodes;
     self.pNodeCount := nodeCount;
+    self.pMuTab     := 0;
+    self.pMuCount   := 0;
     self.lyuDeklTiefe := 0;
     self.pToks      := toks;
     self.pTokCount  := 1000000;

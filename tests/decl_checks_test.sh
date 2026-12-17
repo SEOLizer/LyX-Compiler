@@ -66,7 +66,7 @@ fn main(): int64 { PrintStrLn(F()); return 0; }" "Funktion ohne return"
 # werden (wie bei #1090 fuer `static`).
 fails "Methode ohne return" "$K
 type C = class { v: int64; fn G(): int64 { var y: int64 := 1; } };
-fn main(): int64 { var c: C := new C(); PrintLn(c.G()); return 0; }" "Methode ohne return"
+fn main(): int64 { var c: C := new C(); PrintLn(c.G()); return 0; }" "ohne return"   # #3437: eine Meldung je Methode (vorher doppelt, Wortlaut jetzt einheitlich)
 
 out "void ohne return bleibt zulaessig" "$K
 fn F(): void { PrintStrLn(\"x\"); }

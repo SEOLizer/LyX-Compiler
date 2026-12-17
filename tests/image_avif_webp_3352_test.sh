@@ -3,7 +3,7 @@
 #
 #  - WebP lossless: die Fassade liefert Pixel (rc 1), Eckpixel stimmen mit der Quelle ueberein
 #    (bitgenau; die volle Pruefsumme-Messung steht in webp_vp8l_3042_test.sh).
-#  - WebP lossy (VP8): benannter Rest -- rc 0, Pixelzeiger 0, Masse gelesen. Kein Scheinbild.
+#  - WebP lossy (VP8, #3418): Pixel ueber die Fassade, drei Eckpixel gleich Pillow/libwebp.
 #  - AVIF (ImageMagick): AV1-Dekoder fehlt -- rc 0, Pixelzeiger/-laenge 0 trotz Vorbelegung,
 #    Masse aus ispe richtig. Kein Scheinbild.
 set -uo pipefail
@@ -23,6 +23,8 @@ im = Image.new("RGB", (33, 17))
 im.putdata([((x * 7) % 256, (y * 13) % 256, (x * y) % 256) for y in range(17) for x in range(33)])
 im.save(t + "/ll.webp", lossless=True)
 im.save(t + "/ly.webp", quality=80)
+ly = Image.open(t + "/ly.webp").convert("RGB")
+open(t + "/erwartet_ly.txt", "w").write("%d %d %d\n" % ly.getpixel((0, 0)) + "%d %d %d\n" % ly.getpixel((32, 16)) + "%d %d %d\n" % ly.getpixel((5, 9)))
 im.save(t + "/q.png")
 open(t + "/erwartet_ll.txt", "w").write("%d %d %d\n" % im.getpixel((0, 0)) + "%d %d %d\n" % im.getpixel((32, 16)) + "%d %d %d\n" % im.getpixel((5, 9)))
 PY
@@ -70,7 +72,9 @@ if [ "$(echo "$O" | head -4 | tr '\n' '|')" = "rc=1|w=33 h=17|pixptr0=0|pixlen=2
 else nok "WebP lossless" "$(echo "$O" | tr '\n' '|')"; fi
 
 O="$(run "$TMP/ly.webp")"
-[ "$(echo "$O" | tr '\n' '|')" = "rc=0|w=33 h=17|pixptr0=1|pixlen=0|" ] && ok "WebP lossy (VP8, benannter Rest): rc 0, keine Pixel, Masse 33x17 gelesen" || nok "WebP lossy" "$(echo "$O" | tr '\n' '|')"
+if [ "$(echo "$O" | head -4 | tr '\n' '|')" = "rc=1|w=33 h=17|pixptr0=0|pixlen=2244|" ] && [ "$(echo "$O" | tail -3)" = "$(cat "$TMP/erwartet_ly.txt")" ]; then
+  ok "WebP lossy (VP8): rc 1, 33x17, 2244 Byte, drei Pixel gleich libwebp (Pillow)"
+else nok "WebP lossy" "$(echo "$O" | tr '\n' '|')"; fi
 
 if [ "$HAVE_AVIF" = 1 ]; then
   O="$(run "$TMP/a.avif")"

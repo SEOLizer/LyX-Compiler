@@ -1464,6 +1464,10 @@ pub type IRLower = class {
   // Global function count workaround (since IRModule access is broken across S1/S2)
   // Initialized in init() method
   globalFuncCount: int64;
+  // #3432 (1): Schachtelungstiefe der pool-Bloecke (lowerPool). Im Block holt StrNew
+  // den Puffer ueber alloc() -- sonst erfasst der Block ihn nicht (x86: poolDepth
+  // in codegen_x86.lyx, dieselbe Regel).
+  poolDepth: int64;
   
   // IR Module reference (stored as int64, accessed via helper functions)
   ir: int64;
@@ -1913,6 +1917,7 @@ pub type IRLower = class {
     self.target := 0;  // WSP-05: x86-Default; lyxc überschreibt nach init()
     // Initialize global function count
     self.globalFuncCount := 0;
+    self.poolDepth := 0;   // #3432 (1)
     self.localCount := 0;
     self.paramCount := 0;
     self.labelCount := 0;
@@ -2319,7 +2324,7 @@ pub type IRLower = class {
       exit(1);
     }
     var idx: int64 := self._irAddInstrRaw(op, dest, src1, src2, imm);
-    if (exn_gesehen != 0 && (op == IRO_CALL || op == IRO_CALL_STRUCT || op == IRO_VAR_CALL || op == IRO_CALL_INDIRECT || op == IRO_CALL_EXTERN)) {
+    if (exn_gesehen != 0 && (op == IRO_CALL || op == IRO_CALL_INDIRECT || op == IRO_CALL_EXTERN)) {
       self._exnNachAufruf();
     }
     return idx;
@@ -7111,7 +7116,11 @@ pub type IRLower = class {
         // dort dieselbe Wirkung. Die beiden muessen uebereinstimmen.
         self._warnGroesseKonstNichtPositiv(arg0, "StrNew"c);
         var snSize: int64 := self.lowerExpr(arg0);
-        self.irAddInstrDirect(IRO_ALLOC, dest, snSize, -1, 0);
+        if self.poolDepth > 0 {
+          self._poolAllocIr(snSize, dest);   // #3432 (1)
+        } else {
+          self.irAddInstrDirect(IRO_ALLOC, dest, snSize, -1, 0);
+        }
       }
       return dest;
     }
@@ -10880,6 +10889,21 @@ pub type IRLower = class {
     return self._layoutKern(typeDecl, 0 as pchar, 0, 2);   // #2147
   }
 
+  // #3385: Groesse der Struktur hinter einem Typknoten -- auch, wenn sie in
+  // einer IMPORTIERTEN Unit steht. _typeNodeToDecl sieht nur das eigene Modul;
+  // die Typregistry (_tregFind, #2014) kennt die Importe. Der Anfangswert einer
+  // Modulvariable braucht beides: ohne den Zweig bekam `var g: T;` mit T aus
+  // einer anderen Unit keinen Speicher, und `g.feld := x` schrieb an Adresse
+  // 0 + Feldversatz (SIGSEGV auf arm64 und riscv64, x86 nicht).
+  fn _strukGroesseVonTyp(tn: int64): int64 {
+    var sdG: int64 := self._typeNodeToDecl(tn);
+    if sdG >= 0 { return self.structGroesse(sdG); }
+    if tn >= 0 && self.nodeKind(tn) == NK_TYPE_NAME {
+      return self._tregStructGroesseG(self._tregFind(self.nodeSVal(tn), self.nodeSLen(tn)));
+    }
+    return 0;
+  }
+
   // #2147: Das Speicherbild eines Typs — EINE Rechnung fuer Feldversatz,
   // Ende und Groesse. Dieselben Regeln wie cg_buildStructLayout und
   // cg_classStructSize auf x86 (die muessen uebereinstimmen):
@@ -11425,6 +11449,30 @@ pub type IRLower = class {
 
   // Block der Groesse n (Vielfaches von 16) -- aus der Freiliste, sonst aus
   // der Arena. Liefert ein Temp, das nur ueber STORE_LOCAL beschrieben wird.
+  // #3432 (1): Speicher fuer einen pool-Block auf dem IR-Weg: alloc(n) aus std.alloc
+  // (die Arena des Blocks gibt ihn beim Ende frei), danach genullt wie der mmap-Weg.
+  // n ist ein Temp oder Konstante. Ergebnis in dest.
+  fn _poolAllocIr(n: int64, dest: int64) {
+    var alN: pchar := "alloc";
+    var alI: int64 := self._findFuncIdxStill(alN, 5);
+    if alI < 0 {
+      EPrintStrLn("error: pool { } braucht `import std.alloc;` -- die Arena liegt dort (#3342)"c);
+      exit(1);
+    }
+    var alB: int64 := self._irArgBlock(-1, 1);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, alB, n, -1, 0);
+    self._wantMarkieren(alI);
+    self.irAddInstrDirect(IRO_CALL, dest, alI, alB, 1);
+    // memset(puffer, 0, n) -- Builtin 216, Argumente im Block wie beim memset-Aufruf
+    var zB: int64 := self._irArgBlock(-1, 3);
+    var zNull: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_CONST_INT, zNull, -1, -1, 0);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, zB, dest, -1, 0);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, zB + 1, zNull, -1, 0);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, zB + 2, n, -1, 0);
+    self.irAddInstrDirect(IRO_CALL_BUILTIN, self.allocTemp(), zB, -1, 216);
+  }
+
   fn _objAlloc(n: int64): int64 {
     var gz: int64 := self._freiZelle(n);
     var p: int64 := self.allocTemp();
@@ -13029,7 +13077,11 @@ pub type IRLower = class {
       if hasVmt != 0 { sz := sz + self._vmtBytes(); }   // type-id-Slot @ Offset 0
     }
     // #3387: aus der Freiliste bzw. der Arena statt je Objekt ein mmap (_objAlloc).
-    dest := self._objAlloc((sz + 15) / 16 * 16);
+    if self.poolDepth > 0 {
+      self._poolAllocIr(self._konst((sz + 15) / 16 * 16), dest);   // #3432 (1)
+    } else {
+      dest := self._objAlloc((sz + 15) / 16 * 16);
+    }
     if hasVmt != 0 {
       // type-id (= globaler Registry-Index g) nach obj[0] schreiben — Laufzeit-Typ für virtuelle Dispatch.
       var tidTemp: int64 := self.allocTemp();
@@ -15284,8 +15336,8 @@ pub type IRLower = class {
 
   // WP-BC-09 / #3342: pool { stmt* } → AllocPoolBeginn() (std.alloc, Token in
   // einem Temp), Rumpf, AllocPoolEnde(Token). Bis 1.3.5H standen hier die
-  // Platzhalter IRO_POOL_ALLOC/FREE, die kein Backend umsetzte (arm64: "kennt
-  // Opcode 115 nicht"). Dieselbe Folge wie CGN_POOL in codegen_x86.lyx.
+  // Platzhalter-Opcode IRO_POOL_ALLOC (#3434 entfernt), den kein Backend umsetzte
+  // (arm64: "kennt Opcode 115 nicht"). Dieselbe Folge wie CGN_POOL in codegen_x86.lyx.
   fn lowerPool(stmt: int64) {
     // i386/arm32 kennen IRO_PANIC nicht, das AllocPoolBeginn bei Thread-Betrieb
     // bzw. Speichermangel braucht -- statt "kennt Opcode 121 nicht" die Ursache.
@@ -15313,9 +15365,11 @@ pub type IRLower = class {
     self._wantMarkieren(plBi);
     self.irAddInstrDirect(IRO_CALL, plTok, plBi, plArgs0, 0);
     var bodyNode: int64 := self.nodeC0(stmt);
+    self.poolDepth += 1;   // #3432 (1)
     if (bodyNode >= 0) {
       self.lowerBlock(bodyNode);
     }
+    self.poolDepth -= 1;
     var plArgs1: int64 := self._irArgBlock(-1, 0);
     self.irAddInstrDirect(IRO_STORE_LOCAL, plArgs1, plTok, -1, 0);
     self._wantMarkieren(plEi);
@@ -16938,9 +16992,13 @@ pub type IRLower = class {
     // wie auf x86 (#1619) und beim Local (#1835).
     var sd: int64 := self._typeNodeToDecl(ty);
     if sd >= 0 {
-      if (self.nodeIVal(sd) & 16) != 0 {
+      // #3385: `struct X {...}` (NK_STRUCT_DECL) traegt das Bit 4 nie -- wie beim
+      // Local (#2815) gilt dort "ist Struktur" durch die Art des Knotens.
+      if (self.nodeIVal(sd) & 16) != 0 || self.nodeKind(sd) == NK_STRUCT_DECL {
         if self.structGroesse(sd) > 0 { return 2; }
       }
+    } else if self._strukGroesseVonTyp(ty) > 0 {
+      return 2;   // #3385: Struktur aus einer importierten Unit
     }
     return 0;
   }
@@ -17058,7 +17116,7 @@ pub type IRLower = class {
             // WP-ALIGN: @align(n) wie beim Local.
             ausr := (self.nodeIVal(d) >> 8) & 0xFFFFFF;
           } else {
-            gr := self.structGroesse(self._typeNodeToDecl(ty));
+            gr := self._strukGroesseVonTyp(ty);   // #3385
           }
           if gN >= 0 {
             // #2262: Kopf {cap,len} davor, wie beim Local und auf x86 (#1256);
@@ -18194,8 +18252,13 @@ pub type IRLower = class {
     self.irAddInstrDirect(IRO_MUL, pvOb, pvCap, self._konst(pvSt), 0);
     var pvOb2: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_ADD, pvOb2, pvOb, self._konst(16), 0);
-    var pvFr: int64 := self.allocTemp();
-    self.irAddInstrDirect(IRO_FREE, pvFr, pvP, pvOb2, 0);
+    // #3430: i386/arm32 kennen IRO_FREE nicht ("Opcode 113"). Dort bleibt der alte
+    // Block liegen; shortcut: je Wachstum ein Block, Summe unter dem Endstand,
+    // wieder aufnehmen, sobald IRO_FREE auf i386/arm32 umgesetzt ist.
+    if self._ilp32() == 0 {
+      var pvFr: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_FREE, pvFr, pvP, pvOb2, 0);
+    }
     self.irAddInstrDirect(IRO_STORE_LOCAL, pvP, pvNp, -1, 0);
     self.irEmitLabel(lKein);
     // Wert an Index 2+len, dann len+1; danach den Zeiger ins Ziel zurueck.
@@ -21014,6 +21077,35 @@ pub type IRLower = class {
     var z: int64 := 0;
     while z < 6 { self._lscKonst(b + z, 0); z := z + 1; }
     self._lscKonst(b + 1, op);
+    // #3385 (Punkt 3): sys_futex_wake hat auf Linux die futex2-Form
+    // (uaddr, mask, nr, flags); die Lyx-Bruecke auf LyxOS hat (uaddr, n). Ohne
+    // Unterscheidung wurde die Maske als Weckzahl gesendet (FUTEX_WAKE, -1) und
+    // nr stand in uaddr2, das WAKE ignoriert. Gemessen: qemu -strace zeigte
+    // FUTEX_WAKE,-1 bei Futex2Wake(a, 1). Vier Argumente: nr ist das dritte,
+    // Maske und flags werden ausgewertet, aber nicht gesendet -- FUTEX_WAKE
+    // kennt keine Maske, und die einzige Maske, die sich gleichsetzen laesst,
+    // ist FUTEX_BITSET_MATCH_ANY.
+    var nArg: int64 := 0;
+    var nW: int64 := arg0;
+    while nW >= 0 { nArg := nArg + 1; nW := self.nodeNext(nW); }
+    if op == 1 && nArg == 4 {
+      var a4: int64 := arg0;
+      var t0w: int64 := self.lowerExpr(a4);
+      self.irAddInstrDirect(IRO_STORE_LOCAL, b, t0w, -1, 0);       // uaddr
+      a4 := self.nodeNext(a4);
+      if self._constFaltbar(a4) != 0 && self._constWert(a4) != 4294967295 {
+        EPrintStrLn("lyxc: sys_futex_wake: Maske ungleich FUTEX_BITSET_MATCH_ANY ist nicht abbildbar (FUTEX_WAKE hat keine Maske) -- abgelehnt."c);
+        exit(1);
+      }
+      var tMask: int64 := self.lowerExpr(a4);                       // Maske: nur Auswertung
+      a4 := self.nodeNext(a4);
+      var t1w: int64 := self.lowerExpr(a4);
+      self.irAddInstrDirect(IRO_STORE_LOCAL, b + 2, t1w, -1, 0);   // nr
+      a4 := self.nodeNext(a4);
+      if a4 >= 0 { var tFlags: int64 := self.lowerExpr(a4); }      // flags: nur Auswertung
+      self.irAddInstrDirect(IRO_CALL_BUILTIN, dest, b, -1, LSC_FUTEX);
+      return dest;
+    }
     var a: int64 := arg0;
     if a >= 0 {
       var t0: int64 := self.lowerExpr(a);

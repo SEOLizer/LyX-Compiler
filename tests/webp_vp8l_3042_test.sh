@@ -206,24 +206,28 @@ while read -r name w h len hash; do
   fi
 done < "$TMP/referenz.txt"
 
-# Gegenseite 1: VP8 (lossy) wird NICHT dekodiert und meldet das auch.
-# Ohne diese Probe waere der Test auch von einem Dekoder erfuellt, der fuer
-# jedes Format irgendetwas liefert.
+# Gegenseite 1: VP8 (lossy) wird dekodiert (#3418), Pruefsumme gegen libwebp.
+# Der vollstaendige VP8-Test steht in webp_vp8_3418_test.sh.
 python3 - "$TMP" <<'PYEOF'
 import sys
 from PIL import Image
 T = sys.argv[1]
 Image.new("RGB", (16, 16), (10, 200, 30)).save(f"{T}/lossy.webp", lossless=False, quality=80)
+b = Image.open(f"{T}/lossy.webp").convert("RGBA").tobytes()
+h = 2166136261
+for x in b: h = ((h ^ x) * 16777619) & 0xFFFFFFFF
+open(f"{T}/lossy_ref.txt", "w").write(f"1 16 16 {len(b)} {h}\n")
 PYEOF
 if [ -f "$TMP/lossy.webp" ]; then
   sed "s|ARG_PFAD|\"$TMP/lossy.webp\"c|" "$TMP/dek.lyx" > "$TMP/d_lossy.lyx"
   if (ulimit -v 4000000; "$LYXC" --std-path="$ROOT" "$TMP/d_lossy.lyx" -o "$TMP/d_lossy" > /dev/null 2>&1); then
     got="$( (ulimit -v 4000000; timeout 60 "$TMP/d_lossy") 2>&1 | tail -1 )"
     rc_lossy="${got%% *}"
-    if [ "$rc_lossy" = "0" ]; then
-      ok "Gegenseite: VP8 lossy meldet 0 statt stiller Scheinpixel"
+    # VP8 (#3418) wird dekodiert: Masse, Bytelaenge und Pruefsumme gleich libwebp (Pillow).
+    if [ "$got" = "$(cat "$TMP/lossy_ref.txt")" ]; then
+      ok "Gegenseite: VP8 lossy dekodiert, Pruefsumme gleich libwebp"
     else
-      nok "Gegenseite VP8 lossy" "rc=$rc_lossy, erwartet 0 (Ausgabe: $got)"
+      nok "Gegenseite VP8 lossy" "erwartet '$(cat "$TMP/lossy_ref.txt")', bekommen '$got'"
     fi
   fi
 fi

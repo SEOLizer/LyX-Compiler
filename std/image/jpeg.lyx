@@ -40,7 +40,9 @@ con JCX_BW:           int64 := 10968;  // 4 × Bloecke je Zeile
 con JCX_BH:           int64 := 11000;  // 4 × Blockzeilen
 con JCX_HMAX:         int64 := 11032;
 con JCX_VMAX:         int64 := 11040;
-con JCX_SIZE:         int64 := 11048;
+con JCX_ADOBE:        int64 := 11048;  // #3424: APP14 "Adobe" vorhanden: transform+1 (0 = keiner)
+con JCX_TSEL:         int64 := 11056;  // #3424: je Komponente DC-Tabelle (+0) und AC-Tabelle (+8) aus dem SOS, 4 x 16
+con JCX_SIZE:         int64 := 11120;
 
 // Component field offsets within each 5-int64 slot (40 bytes per component)
 con JCC_ID:   int64 := 0;
@@ -306,11 +308,9 @@ fn jpgDecodeBlock(ctx: int64, buf: int64, bufLen: int64, pBitPos: int64, compIdx
     var qid:  int64 := peek64(comp + JCC_QID);
     var dcPrev: int64 := peek64(comp + JCC_DCPREV);
 
-    // DC table index for this component (comp 0→DC0, others→DC1)
-    var dcTabIdx: int64 := 0;
-    if (compIdx != 0) { dcTabIdx := 1; }
-    var acTabIdx: int64 := 2;
-    if (compIdx != 0) { acTabIdx := 3; }
+    // Tabellen aus dem SOS (#3424): DC liegt auf 0/1, AC auf 2/3 im HTAB
+    var dcTabIdx: int64 := peek64(ctx + JCX_TSEL + compIdx * 16);
+    var acTabIdx: int64 := 2 + peek64(ctx + JCX_TSEL + compIdx * 16 + 8);
 
     var dcHtab: int64 := ctx + JCX_HTAB + dcTabIdx * 2176;
     var acHtab: int64 := ctx + JCX_HTAB + acTabIdx * 2176;
@@ -467,9 +467,24 @@ pub fn JpegMeta(buf: int64, len: int64, img: int64): int64 {
 
 // #3371: Farbumrechnung der drei Ebenen nach RGBA und Ablage im Bild -- fuer
 // Baseline UND progressive (EINE Stelle). Gibt Ebenen und ctx frei.
+// #3424: Abtastwert der Komponente ci bei Bildpunkt (px,py), Ebenen im Raster planeW.
+fn jpgSampleAt(ctx: int64, ci: int64, plane: int64, px: int64, py: int64, planeW: int64): int64 {
+    var h0: int64 := peek64(ctx + JCX_COMP + JCC_H);
+    var v0: int64 := peek64(ctx + JCX_COMP + JCC_V);
+    var hi: int64 := peek64(ctx + JCX_COMP + ci * 40 + JCC_H);
+    var vi: int64 := peek64(ctx + JCX_COMP + ci * 40 + JCC_V);
+    return peek8(plane + (py * vi / v0) * planeW + px * hi / h0);
+}
+
 fn jpgPlanesToImage(ctx: int64, ncomp: int64, w: int64, h: int64, planeW: int64,
-                    plane0: int64, plane1: int64, plane2: int64, planeSz: int64,
+                    plane0: int64, plane1: int64, plane2: int64, plane3: int64, planeSz: int64,
                     img: int64, dbX: int64, dbY: int64, dbE: int64): int64 {
+    // #3424: vier Komponenten mit Adobe-Transform 1 (YCbCr) gibt es nicht -- laut abweisen
+    if (ncomp == 4 && peek64(ctx + JCX_ADOBE) == 2) {
+        jpgFreeCtx(ctx);
+        free(plane0, planeSz); free(plane1, planeSz); free(plane2, planeSz); free(plane3, planeSz);
+        return 0;
+    }
     // Convert to RGBA8
     var pixLen: int64 := w * h * 4;
     var pixels: int64 := alloc(pixLen);
@@ -494,7 +509,7 @@ fn jpgPlanesToImage(ctx: int64, ncomp: int64, w: int64, h: int64, planeW: int64,
                 poke8(dst + 2, jpgClamp(luma));
                 poke8(dst + 3, 255);
             }
-            if (ncomp >= 3) {
+            if (ncomp == 3) {
                 // Chroma upsampling: find chroma coordinates
                 var comp1: int64 := ctx + JCX_COMP + 40;
                 var h1: int64 := peek64(comp1 + JCC_H);
@@ -518,12 +533,36 @@ fn jpgPlanesToImage(ctx: int64, ncomp: int64, w: int64, h: int64, planeW: int64,
                 poke8(dst + 2, b);
                 poke8(dst + 3, 255);
             }
+            if (ncomp == 4) {
+                // #3424: CMYK (Adobe APP14 transform 0) oder YCCK (transform 2). Naive
+                // Umrechnung R = (255-C)(255-K)/255; Gegenprobe gegen ImageMagick im Test.
+                var kc: int64 := peek64(ctx + JCX_ADOBE) - 1;
+                var yc0: int64 := jpgSampleAt(ctx, 0, plane0, px, py, planeW);
+                var yc1: int64 := jpgSampleAt(ctx, 1, plane1, px, py, planeW);
+                var yc2: int64 := jpgSampleAt(ctx, 2, plane2, px, py, planeW);
+                var kk:  int64 := jpgSampleAt(ctx, 3, plane3, px, py, planeW);
+                var ci4: int64 := yc0;  var mi4: int64 := yc1;  var yi4: int64 := yc2;
+                if (kc == 2) {
+                    // YCC -> RGB; die Farbe ist die Gegenfarbe der Tinte (C = 255 - R)
+                    var cbk: int64 := yc1 - 128;
+                    var crk: int64 := yc2 - 128;
+                    ci4 := 255 - jpgClamp(yc0 + (1402 * crk) / 1000);
+                    mi4 := 255 - jpgClamp(yc0 - (344 * cbk) / 1000 - (714 * crk) / 1000);
+                    yi4 := 255 - jpgClamp(yc0 + (1772 * cbk) / 1000);
+                }
+                var kd: int64 := kk;
+                var dst4: int64 := pixels + (py * w + px) * 4;
+                poke8(dst4,     jpgClamp(ci4 * kd / 255));
+                poke8(dst4 + 1, jpgClamp(mi4 * kd / 255));
+                poke8(dst4 + 2, jpgClamp(yi4 * kd / 255));
+                poke8(dst4 + 3, 255);
+            }
             px += 1;
         }
         py += 1;
     }
 
-    free(plane0, planeSz); free(plane1, planeSz); free(plane2, planeSz);
+    free(plane0, planeSz); free(plane1, planeSz); free(plane2, planeSz); free(plane3, planeSz);
     jpgFreeCtx(ctx);   // #3041: erst jetzt -- die Farbumrechnung liest daraus
 
     poke64(img + GRF_OFF_WIDTH,    w);
@@ -761,7 +800,7 @@ fn jpgProgBlock(ctx: int64, raw: int64, rawLen: int64, st: int64, ci: int64, blo
 // 0 Fehler; *endBox = Position des naechsten Markers.
 fn jpgProgScan(ctx: int64, buf: int64, len: int64, sosPos: int64, segLen: int64, endBox: int64): int64 {
     var ns: int64 := peek8(buf + sosPos + 2);
-    if (ns < 1 || ns > 3 || sosPos + segLen > len) { return 0; }
+    if (ns < 1 || ns > 4 || sosPos + segLen > len) { return 0; }
     var ncomp: int64 := peek64(ctx + JCX_NCOMP);
     // je Komponente im Durchgang: Index, DC-Tabelle, AC-Tabelle
     var sel: int64 := alloc(8 * 9);
@@ -878,10 +917,13 @@ fn jpgProgFinish(ctx: int64, img: int64, dbX: int64, dbY: int64, dbE: int64): in
     var plane0: int64 := alloc(planeSz);
     var plane1: int64 := alloc(planeSz);
     var plane2: int64 := alloc(planeSz);
-    if (plane0 == 0 || plane1 == 0 || plane2 == 0) {
+    var plane3: int64 := 0;   // #3424: K-Ebene bei CMYK
+    if (ncomp == 4) { plane3 := alloc(planeSz); }
+    if (plane0 == 0 || plane1 == 0 || plane2 == 0 || (ncomp == 4 && plane3 == 0)) {
         if (plane0 != 0) { free(plane0, planeSz); }
         if (plane1 != 0) { free(plane1, planeSz); }
         if (plane2 != 0) { free(plane2, planeSz); }
+        if (plane3 != 0) { free(plane3, planeSz); }
         jpgFreeCtx(ctx);
         return 0;
     }
@@ -897,6 +939,7 @@ fn jpgProgFinish(ctx: int64, img: int64, dbX: int64, dbY: int64, dbE: int64): in
         var planePtr: int64 := plane0;
         if (ci == 1) { planePtr := plane1; }
         if (ci == 2) { planePtr := plane2; }
+        if (ci == 3) { planePtr := plane3; }
         var by: int64 := 0;
         while (by < bh) {
             var bx: int64 := 0;
@@ -922,7 +965,7 @@ fn jpgProgFinish(ctx: int64, img: int64, dbX: int64, dbY: int64, dbE: int64): in
     }
     free(coeff, 512);
     free(idctOut, 512);
-    return jpgPlanesToImage(ctx, ncomp, w, h, planeW, plane0, plane1, plane2, planeSz, img, dbX, dbY, dbE);
+    return jpgPlanesToImage(ctx, ncomp, w, h, planeW, plane0, plane1, plane2, plane3, planeSz, img, dbX, dbY, dbE);
 }
 
 // ============================================================================
@@ -938,7 +981,14 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
     var ctx: int64 := alloc(JCX_SIZE);
     if (ctx == 0) { return 0; }
     // #3371: die Felder fuer progressive JPEGs ausdruecklich nullen
-    poke64(ctx + JCX_PROG, 0); poke64(ctx + JCX_RI, 0);
+    poke64(ctx + JCX_PROG, 0); poke64(ctx + JCX_RI, 0); poke64(ctx + JCX_ADOBE, 0);
+    // #3424: Standardwahl (Komponente 0 -> Tabelle 0, die anderen -> 1); der SOS ueberschreibt sie
+    var tzi: int64 := 0;
+    while (tzi < 4) {
+        var tzv: int64 := 1; if (tzi == 0) { tzv := 0; }
+        poke64(ctx + JCX_TSEL + tzi * 16, tzv); poke64(ctx + JCX_TSEL + tzi * 16 + 8, tzv);
+        tzi += 1;
+    }
     var zc: int64 := 0;
     while (zc < 4) {
         poke64(ctx + JCX_COEF + zc * 8, 0); poke64(ctx + JCX_BW + zc * 8, 0); poke64(ctx + JCX_BH + zc * 8, 0);
@@ -977,6 +1027,11 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
         } else {
             var segLen: int64 := jpgGet16BE(buf, pos);
             if (mtype == 0xE0) { jpgJfifDichte(buf, pos, segLen, len, dbX, dbY, dbE); }   // #2787
+            // #3424: APP14 "Adobe": Transform-Byte (0 = CMYK, 2 = YCCK) fuer 4-Komponenten-Bilder
+            if (mtype == 0xEE && segLen >= 14 && peek8(buf + pos + 2) == 65 && peek8(buf + pos + 3) == 100
+                && peek8(buf + pos + 4) == 111 && peek8(buf + pos + 5) == 98 && peek8(buf + pos + 6) == 101) {
+                poke64(ctx + JCX_ADOBE, peek8(buf + pos + 13) + 1);
+            }
             if (mtype == 0xC0 || mtype == 0xC2) {
                 // SOF0 (Baseline) / SOF2 (progressive, #3371)
                 h := jpgGet16BE(buf, pos + 3);
@@ -1004,7 +1059,7 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
                 if (mtype == 0xC2) {
                     // Koeffizientenspeicher je Komponente anlegen; mehr als drei Komponenten
                     // (CMYK) und Abtastfaktoren ausserhalb 1..4 werden laut abgewiesen.
-                    if (ncomp < 1 || ncomp > 3 || w < 1 || h < 1) { jpgFreeCtx(ctx); return 0; }
+                    if (ncomp < 1 || ncomp > 4 || w < 1 || h < 1) { jpgFreeCtx(ctx); return 0; }
                     poke64(ctx + JCX_PROG, 1);
                     var hmx: int64 := 1; var vmx: int64 := 1;
                     var pc: int64 := 0;
@@ -1110,6 +1165,19 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
                     pos := nextPos;
                     segLen := 0;
                 } else {
+                // #3424: Tabellenwahl je Komponente aus dem SOS (Td/Ta). Vorher wurde sie aus der
+                // Reihenfolge abgeleitet; ein CMYK-Bild mit K auf Tabelle 0 fiel dann laut aus.
+                var sk: int64 := 0;
+                while (sk < ncs) {
+                    var scid: int64 := peek8(buf + pos + 3 + sk * 2);
+                    var stdta: int64 := peek8(buf + pos + 4 + sk * 2);
+                    var sci: int64 := 0;
+                    while (sci < ncomp && peek64(ctx + JCX_COMP + sci * 40 + JCC_ID) != scid) { sci += 1; }
+                    if (sci >= ncomp || (stdta >> 4) > 1 || (stdta & 15) > 1) { jpgFreeCtx(ctx); return 0; }
+                    poke64(ctx + JCX_TSEL + sci * 16, stdta >> 4);
+                    poke64(ctx + JCX_TSEL + sci * 16 + 8, stdta & 15);
+                    sk += 1;
+                }
                 scanOff := pos + segLen;
                 // Scan runs to next marker or EOI — use rest of buffer
                 scanLen := len - scanOff;
@@ -1173,6 +1241,12 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
         var v1: int64 := peek64(ctx + JCX_COMP + 40 + JCC_V);
         if (h1 > mcuW) { mcuW := h1; }
         if (v1 > mcuH) { mcuH := v1; }
+        if (ncomp == 4) {   // #3424: K-Komponente im selben MCU-Raster
+            var h3: int64 := peek64(ctx + JCX_COMP + 120 + JCC_H);
+            var v3: int64 := peek64(ctx + JCX_COMP + 120 + JCC_V);
+            if (h3 > mcuW) { mcuW := h3; }
+            if (v3 > mcuH) { mcuH := v3; }
+        }
     }
     var mcuBlockW: int64 := mcuW * 8;
     var mcuBlockH: int64 := mcuH * 8;
@@ -1185,10 +1259,13 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
     var plane0: int64 := alloc(planeSz);
     var plane1: int64 := alloc(planeSz);
     var plane2: int64 := alloc(planeSz);
-    if (plane0 == 0 || plane1 == 0 || plane2 == 0) {
+    var plane3: int64 := 0;   // #3424: K-Ebene bei CMYK
+    if (ncomp == 4) { plane3 := alloc(planeSz); }
+    if (plane0 == 0 || plane1 == 0 || plane2 == 0 || (ncomp == 4 && plane3 == 0)) {
         if (plane0 != 0) { free(plane0, planeSz); }
         if (plane1 != 0) { free(plane1, planeSz); }
         if (plane2 != 0) { free(plane2, planeSz); }
+        if (plane3 != 0) { free(plane3, planeSz); }
         free(rawScan, scanLen + 16);
         jpgFreeCtx(ctx);
         return 0;
@@ -1243,6 +1320,7 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
                             var planePtr: int64 := plane0;
                             if (ci == 1) { planePtr := plane1; }
                             if (ci == 2) { planePtr := plane2; }
+                            if (ci == 3) { planePtr := plane3; }
                             var blockX: int64 := (mc * ch + bh) * 8;
                             var blockY: int64 := (mr * cv + bv) * 8;
                             var iy: int64 := 0;
@@ -1286,11 +1364,11 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
     // nach dem letzten Lesezugriff freigegeben.
     if (scanErr != 0) {
         jpgFreeCtx(ctx);
-        free(plane0, planeSz); free(plane1, planeSz); free(plane2, planeSz);
+        free(plane0, planeSz); free(plane1, planeSz); free(plane2, planeSz); free(plane3, planeSz);
         return 0;
     }
 
-    return jpgPlanesToImage(ctx, ncomp, w, h, planeW, plane0, plane1, plane2, planeSz, img, dbX, dbY, dbE);
+    return jpgPlanesToImage(ctx, ncomp, w, h, planeW, plane0, plane1, plane2, plane3, planeSz, img, dbX, dbY, dbE);
 }
 
 // ============================================================================

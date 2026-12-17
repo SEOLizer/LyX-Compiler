@@ -39,3 +39,6 @@ _qemu_finde() {
 QEMU_ARM64="$(_qemu_finde qemu-aarch64-static qemu-aarch64)"
 QEMU_RISCV64="$(_qemu_finde qemu-riscv64-static qemu-riscv64)"
 QEMU_XTENSA="$(_qemu_finde qemu-xtensa-static qemu-xtensa)"
+# #3433: i386 und arm32 (Linux-Benutzermodus) fuer die 32-Bit-Ziele.
+QEMU_I386="$(_qemu_finde qemu-i386-static qemu-i386)"
+QEMU_ARM32="$(_qemu_finde qemu-arm-static qemu-arm)"

@@ -1277,6 +1277,14 @@ pub type Codegen = class {
   // Stand von tryDepth beim Eintritt in den innersten Schleifenrumpf; break
   // und continue raeumen nur die try-Bloecke ab, die sie wirklich verlassen.
   loopTryMark: int64;
+  // #3431 (2): Ebene, ab der der Ausnahme-Handler schon weg ist (-1 = im try-Rumpf,
+  // der Handler steht). Im catch-Rumpf ist das die eigene Ebene: ein `throw` dort
+  // muss deren finally selbst laufen lassen, bevor er zum aeusseren Handler springt.
+  tryFangMark: int64;
+  // #3432 (1): Schachtelungstiefe der pool-Bloecke der laufenden Funktion. Im
+  // Block holen `new`, StrNew und das leere Array den Speicher ueber alloc()
+  // statt aus der Bump-Arena bzw. per mmap -- sonst erfasst der Block sie nicht.
+  poolDepth: int64;
 
   // WP-BC-11: or-pattern body forward jump list (je body, linked list of rel32 positions)
   orBodyHead: int64;
@@ -13633,6 +13641,27 @@ pub type Codegen = class {
   // freigegeben wird, wuchs der Speicher linear mit der Zahl der Aufrufe:
   // 100.000 Verkettungen kosteten 400 MB. Genau derselbe Befund wie bei `new`
   // vor #1836.
+  // #3432 (1): Speicher fuer einen pool-Block: alloc(groesse) aus std.alloc, genullt
+  // (eine Arena gibt wiederverwendeten Speicher). rax = Puffer. Der Aufruf stellt
+  // die Groesse in rdi -- nur bei konstanter Groesse (new, leeres Array).
+  fn cg_emitPoolAlloc(groesse: int64) {
+    self.cg_emitPoolAllocRoh(groesse);
+    self.cg_e8(0x50);                                                         // push rax (Puffer)
+    self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC1); self.cg_e32(groesse); // mov rcx, groesse
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC7);                     // mov rdi, rax
+    self.cg_e8(0x31); self.cg_e8(0xC0);                                       // xor eax, eax
+    self.cg_e8(0xF3); self.cg_e8(0xAA);                                       // rep stosb
+    self.cg_e8(0x58);                                                         // pop rax
+  }
+
+  // Ohne Nullen: rax = Puffer, Inhalt unbestimmt (nur wo der Aufrufer ihn ganz
+  // schreibt, etwa Kopf und Kapazitaet eines leeren Arrays).
+  fn cg_emitPoolAllocRoh(groesse: int64) {
+    self.cg_e8(0xBF); self.cg_e32(groesse);                                   // mov edi, groesse
+    var paPp: int64 := self.cg_emitCall();
+    self.cg_addPatch(paPp, "alloc"c as int64, 5, CG_PATCH_CALL);
+  }
+
   fn cg_emitBumpAllocRsi() {
     // Auf 16 aufrunden, damit die Ausrichtung ueber die Kette erhalten bleibt:
     // rsi := (rsi + 15) & ~15
@@ -13737,6 +13766,12 @@ pub type Codegen = class {
     // Objekt unbekannter Groesse (4096 Byte, Ausweichfall) geht nie in eine
     // Liste und holt auch keines daraus.
     var freiPD: int64 := 0 - 1;
+    if (self.poolDepth > 0) {
+      // #3432 (1): im pool-Block ueber alloc() (Freiliste und Bump-Arena umgehen
+      // den Block). Gleiche Groesse, genullt wie der Bump-Weg.
+      self.cg_emitPoolAlloc(groesse);
+      return;
+    }
     if (classIdx >= 0 && freiK > 0) {
       freiPD := self.cg_emitFreiPop(groesse);
     }
@@ -17026,6 +17061,9 @@ pub type Codegen = class {
   // Stellen nicht auseinanderlaufen koennen. `push` findet den Zeiger dann
   // gesetzt vor und ueberspringt seinen eigenen Allokationszweig.
   fn cg_emitEmptyDynArray(schritt: int64) {
+    // #3432 (1): im pool-Block ueber alloc() statt eines eigenen mmap je Literal;
+    // Kopf und Kapazitaet setzt der Rest unten fuer beide Wege gleich.
+    if (self.poolDepth > 0) { self.cg_emitPoolAllocRoh((1024 + 2) * 8); } else {
     self.cg_e8(0x31); self.cg_e8(0xFF);                                        // xor edi, edi
     self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC6);
     self.cg_e8(0x10); self.cg_e8(0x20); self.cg_e8(0x00); self.cg_e8(0x00);   // mov rsi, (1024+2)*8
@@ -17044,6 +17082,7 @@ pub type Codegen = class {
     // Stelle, die schon beim ERSTEN Anlegen greift; deshalb scheiterte
     // tests/kurzsprung_test.sh auf knappem Adressraum auch ohne jedes Local.
     self.cg_emitMmapGeprueft();
+    }
     // #3383: Der Block bleibt (1024+2)*8 Byte gross; bei breiteren Elementen
     // sinkt die Kapazitaet entsprechend (8192 / Schritt), sonst lagen die
     // Elemente hinter der Belegung.
@@ -17081,13 +17120,30 @@ pub type Codegen = class {
   fn cg_dynElemBytesOfIdent(objNode: int64): int64 {
     if (self.cg_nkind(objNode) != CGN_IDENT) { return 0; }
     var lidx: int64 := self.cg_findLocalIdx(self.cg_nsval(objNode), self.cg_nslen(objNode));
-    if (lidx < 0 || peek8(self.localIsArray + lidx) != 1) { return 0; }
+    // #3433: globales dynamisches Array -- Elementtyp aus globalElemType (gesetzt
+    // in der Deklaration), dieselbe Schrittweite wie beim Local.
+    if (lidx < 0) {
+      var gdI: int64 := self.cg_findGlobalIdx(self.cg_nsval(objNode), self.cg_nslen(objNode));
+      if (gdI < 0 || peek8(self.globalIsArray + gdI) != 1) { return 0; }
+      return self.cg_globalElemInlineBytes(gdI);
+    }
+    if (peek8(self.localIsArray + lidx) != 1) { return 0; }
     var tb: int64 := self.localTypes + lidx * CG_LOCTYPE_SZ;
     var tp: pchar := peek64(tb) as pchar;
     var tn: int64 := peek64(tb + CG_LOCTYPE_OFF_LEN);
     if (tp == 0 as pchar || tn <= 0) { return 0; }
     var ci: int64 := self.cg_findClass(tp, tn);
     return self.cg_elemInlineStruct(ci);
+  }
+
+  // #3433: Inline-Groesse des Struct-Elements eines globalen Arrays gi (Elementtyp
+  // in globalElemType, siehe Deklaration), sonst 0. Dieselbe Rechnung wie
+  // cg_elemInlineStruct fuer Locals -- beide Stellen muessen uebereinstimmen.
+  fn cg_globalElemInlineBytes(gi: int64): int64 {
+    var gtp: pchar := peek64(self.globalElemType + gi * 16) as pchar;
+    var gtl: int64 := peek64(self.globalElemType + gi * 16 + 8);
+    if (gtp == 0 as pchar || gtl <= 0) { return 0; }
+    return self.cg_elemInlineStruct(self.cg_findClass(gtp, gtl));
   }
 
   // #3383: Groesse eines Struct-ELEMENTS, das nach Wert behandelt wird (Kopie,
@@ -19166,7 +19222,20 @@ pub type Codegen = class {
           }
           // #2078: dynamisches globales Array — Kopf ueberspringen, Groesse
           // zur Laufzeit, wie beim Local.
-          if (gidx >= 0 && peek8(self.globalIsArray + gidx) == 1) { isArray := 1; }
+          if (gidx >= 0 && peek8(self.globalIsArray + gidx) == 1) {
+            isArray := 1;
+            // #3433: Struct-Element INLINE -- Elementadresse statt Zeiger-Slot, wie
+            // beim Local (cg_elemInlineStruct entscheidet; Klassen bleiben Referenzen).
+            var gXtp: pchar := peek64(self.globalElemType + gidx * 16) as pchar;
+            var gXtl: int64 := peek64(self.globalElemType + gidx * 16 + 8);
+            if (gXtp != 0 as pchar && gXtl > 0) {
+              var gXci: int64 := self.cg_findClass(gXtp, gXtl);
+              if (self.cg_elemInlineStruct(gXci) > 0) {
+                arrElemClassIdx := gXci;
+                arrElemSize := self.cg_classStructSize(gXci);
+              }
+            }
+          }
         }
       } else if (self.cg_nkind(baseNode) == CGN_FIELD) {
         // Class field: check if it's Array<StructType>
@@ -25493,10 +25562,17 @@ pub type Codegen = class {
       // n Byte und damit weit weniger als der Syscall samt Seitenfehler, den
       // es ersetzt.
       self.cg_e8(0x57);                                             // push rdi (n retten)
-      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xFE);         // mov rsi, rdi
-      // Die Arena ueberschreibt rcx, rdx und im langsamen Weg die
-      // Syscall-Register — rdi gehoert dazu, deshalb liegt n auf dem Stapel.
-      self.cg_emitBumpAllocRsi();                                   // rax = Puffer
+      if (self.poolDepth > 0) {
+        // #3432 (1): im pool-Block ueber alloc() -- der Block gibt nur deren
+        // Speicher beim Ende zurueck. rdi = n bleibt dafuer stehen.
+        var spPp: int64 := self.cg_emitCall();
+        self.cg_addPatch(spPp, "alloc"c as int64, 5, CG_PATCH_CALL);
+      } else {
+        self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xFE);       // mov rsi, rdi
+        // Die Arena ueberschreibt rcx, rdx und im langsamen Weg die
+        // Syscall-Register — rdi gehoert dazu, deshalb liegt n auf dem Stapel.
+        self.cg_emitBumpAllocRsi();                                 // rax = Puffer
+      }
       self.cg_e8(0x59);                                             // pop rcx (n)
       self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC7);         // mov rdi, rax
       self.cg_e8(0x50);                                             // push rax (Puffer retten)
@@ -28293,7 +28369,10 @@ pub type Codegen = class {
                 if (wgEC >= 0 && self.cg_istStructTyp(wgEC) != 0) { lhsElemBytes := self.cg_elemInlineStruct(wgEC); }
               }
             }
-            if (wgidx >= 0 && peek8(self.globalIsArray + wgidx) == 1) { lhsIsArray := 1; }   // #2078
+            if (wgidx >= 0 && peek8(self.globalIsArray + wgidx) == 1) {   // #2078
+              lhsIsArray := 1;
+              lhsElemBytes := self.cg_globalElemInlineBytes(wgidx);   // #3433: Struct-Element wie beim Local
+            }
           }
         } else if (self.cg_nkind(lhsBase) == CGN_FIELD) {
           var lhsInner: int64 := self.cg_nc0(lhsBase);
@@ -28747,8 +28826,14 @@ pub type Codegen = class {
       var savedTryMark: int64 := self.tryDeferMark;
       self.tryDeferMark := self.deferCount;
       var tryMarkHier: int64 := self.deferCount;   // #3419
+      // #3431 (2): im Rumpf steht der Handler; ein throw springt direkt dorthin.
+      var savedFangMark: int64 := self.tryFangMark;
+      self.tryFangMark := -1;
       self.cg_genBlock(self.cg_nc0(ni));
       self.tryDeferMark := savedTryMark;
+      // Ab hier ist der Handler weg (Erfolgs-finally und catch-Rumpf): ein throw
+      // in diesen Bereichen laeuft die eigene Ebene ab (cg_emitTryUnwindDownTo).
+      self.tryFangMark := myTryLevel;
       // Try success: restore old handler
       self.cg_emitLeaRcxData(CG_EXN_PTR);
       self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x44); self.cg_e8(0x24); self.cg_e8(0x40); // mov rax, [rsp+64]
@@ -28820,6 +28905,7 @@ pub type Codegen = class {
       }
       // #1148: Ebene abmelden — ab hier ist der try-Block verlassen.
       self.tryDepth := myTryLevel;
+      self.tryFangMark := savedFangMark;   // #3431 (2)
       // === try_done ===
       poke32(self.code + tryDonePatch, self.codeLen - tryDonePatch - 4);
       // add rsp, 80  — restore stack frame
@@ -28863,6 +28949,13 @@ pub type Codegen = class {
       if (throwEigenerHalt == 0 && self.deferCount > throwDeferMark) {
         self.cg_pushRax();
         self.cg_emitDefersDownTo(throwDeferMark);
+        self.cg_popRax();
+      }
+      // #3431 (2): im catch-Rumpf ist der eigene Handler schon zurueckgesetzt --
+      // das finally dieser Ebene laeuft hier, bevor der Sprung zum aeusseren geht.
+      if (self.tryFangMark >= 0 && self.tryDepth > self.tryFangMark) {
+        self.cg_pushRax();
+        self.cg_emitTryUnwindDownTo(self.tryFangMark);
         self.cg_popRax();
       }
       self.cg_emitLeaRcxData(CG_EXN_VAL);
@@ -28952,7 +29045,9 @@ pub type Codegen = class {
       var poolPp0: int64 := self.cg_emitCall();
       self.cg_addPatch(poolPp0, "AllocPoolBeginn"c as int64, 15, CG_PATCH_CALL);
       self.cg_storeRax(poolSlot);
+      self.poolDepth += 1;   // #3432 (1)
       if (bodyNode >= 0) { self.cg_genStmt(bodyNode); }
+      self.poolDepth -= 1;
       self.cg_loadRax(poolSlot);
       self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC7);   // mov rdi, rax
       var poolPp1: int64 := self.cg_emitCall();
@@ -39057,8 +39152,20 @@ pub type Codegen = class {
         // Merkung: `len(g)` lieferte still 0, `g[0]` las den Slot selbst — also
         // den Zeiger — als Element. Mit Merkung 1 laufen Laenge und Index wie
         // beim lokalen dynamischen Array.
-        if (aggKind == 0 && self.cg_nc1(cur) < 0 && self.cg_typIstDynArray(gtNode) != 0) {
+        // #3433: `:= []` ist derselbe leere Startwert -- ohne die Merkung wusste
+        // push/len/cap nichts vom Array, push schrieb ins Leere (len 0 still).
+        var dynLeer: int64 := self.cg_nc1(cur);
+        if (dynLeer >= 0 && self.cg_nkind(dynLeer) == 100 && self.cg_nc0(dynLeer) < 0) { dynLeer := -1; }
+        if (aggKind == 0 && dynLeer < 0 && self.cg_typIstDynArray(gtNode) != 0) {
           poke8(self.globalIsArray + gIdx, 1);
+          // #3433: Struct-Elementtyp eines `S[]` merken (Schrittweite fuer push/pop/Zuweisung).
+          var dynEl: int64 := self.cg_nc0(gtNode);
+          if (self.cg_nkind(gtNode) == 61 && dynEl >= 0 && self.cg_nkind(dynEl) == 60) {
+            if (self.cg_ensureStructLayout(self.cg_nsval(dynEl), self.cg_nslen(dynEl)) >= 0) {
+              poke64(self.globalElemType + gIdx * 16,     self.cg_nsval(dynEl) as int64);
+              poke64(self.globalElemType + gIdx * 16 + 8, self.cg_nslen(dynEl));
+            }
+          }
         }
 
         // #2150: eine MAP ohne Startwert bekommt ihre leere Map zur Laufzeit,
@@ -39591,6 +39698,8 @@ pub type Codegen = class {
     self.tryFinBuf  := alloc(self.tryCap * 8);
     self.tryDepth   := 0;
     self.loopTryMark := 0;
+    self.tryFangMark := -1;   // #3431 (2)
+    self.poolDepth   := 0;    // #3432 (1)
 
     self.includePath := 0;
 

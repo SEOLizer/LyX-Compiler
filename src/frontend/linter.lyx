@@ -157,6 +157,7 @@ con LNK_UNOP:        int64 := 48;
 con LNK_CALL:        int64 := 49;
 con LNK_INDEX:       int64 := 50;
 con LNK_FIELD:       int64 := 51;
+con LNK_ASM_OPERAND: int64 := 139;   // NK_ASM_OPERAND (#3437: out-Operand schreibt)
 con LNK_NEW:         int64 := 52;
 con LNK_CALL_PTR:    int64 := 133;
 con LNK_TYPE_NAME:   int64 := 60;
@@ -192,7 +193,8 @@ con LNK_CAST:        int64 := 53;
 // ABSTIEG NK_NAMED_ARG NK_ARRAY_LIT NK_MAP_LIT NK_SET_LIT NK_MAP_ENTRY
 // ABSTIEG NK_IN_EXPR NK_IS_EXPR NK_RANGE NK_SAFE_CAST NK_FORMAT_EXPR
 // ABSTIEG NK_NULL_COAL NK_SAFE_INDEX NK_TRY_PROP NK_SUPER_CALL NK_SIMD_NEW
-// ABSTIEG NK_AT_IF NK_ASM NK_ASM_OPERAND NK_ENUM_MEM NK_TYPE_ARRAY_FIXED
+// ABSTIEG NK_AT_IF NK_ASM NK_ENUM_MEM NK_TYPE_ARRAY_FIXED
+// (NK_ASM_OPERAND hat einen eigenen Zweig: `con LNK_ASM_OPERAND`, #3437)
 // ABSTIEG NK_PATTERN_LIT NK_PATTERN_RANGE NK_PATTERN_TUPLE NK_PATTERN_ENUM
 // ABSTIEG NK_PATTERN_STRUCT NK_PATTERN_OR NK_PATTERN_WILD
 //
@@ -775,7 +777,9 @@ pub type Linter = class {
         }
       }
     }
-    if (op == TK_SHL || op == TK_SHR) {
+    // #3437: Rotation (<<< >>>) hat denselben Zaehler wie die Verschiebung;
+    // ohne sie blieb `x <<< 64` stumm.
+    if (op == TK_SHL || op == TK_SHR || op == TK_ROTL || op == TK_ROTR) {
       if (self.lnt_isLitInt(r) != 0) {
         var n: int64 := self.lnt_litIntVal(r);
         if (n < 0 || n > 63) {
@@ -871,6 +875,18 @@ pub type Linter = class {
     var b: int64 := self.lnt_c1(cond);
     if (op == TK_LT && self.lnt_kind(a) == LNK_IDENT && self.lnt_kind(b) == LNK_LIT_INT && self.lnt_iVal(b) == 0) { return a; }
     if (op == TK_GT && self.lnt_kind(b) == LNK_IDENT && self.lnt_kind(a) == LNK_LIT_INT && self.lnt_iVal(a) == 0) { return b; }
+    return -1;
+  }
+
+  // #3437 (W030): im else-Zweig von `if (x >= 0)` / `if (x > 0)` gilt x als
+  // negativ bzw. nicht positiv; der kleinste int64 liegt darin.
+  fn lnt_absGuardElse(cond: int64): int64 {
+    if (cond < 0 || self.lnt_kind(cond) != LNK_BINOP) { return -1; }
+    var op: int64 := self.lnt_iVal(cond);
+    var a: int64 := self.lnt_c0(cond);
+    var b: int64 := self.lnt_c1(cond);
+    if ((op == TK_GE || op == TK_GT) && self.lnt_kind(a) == LNK_IDENT &&
+        self.lnt_kind(b) == LNK_LIT_INT && self.lnt_iVal(b) == 0) { return a; }
     return -1;
   }
 
@@ -1340,6 +1356,9 @@ pub type Linter = class {
   }
 
   fn lnt_checkDiscarded(ni: int64) {
+    // #3436: `discard f(x);` setzt iVal 1 am Anweisungsknoten (parser.lyx) und
+    // verwirft ausdruecklich -- das schweigt wie @must_use-Bestand.
+    if (self.lnt_iVal(ni) == 1) { return; }
     var c: int64 := self.lnt_c0(ni);
     if (c < 0 || self.lnt_kind(c) != LNK_CALL || self.lnt_iVal(c) != 0) { return; }
     if (self.lnt_isAllocCall(c) == 0) { return; }
@@ -1622,6 +1641,13 @@ pub type Linter = class {
     // und mit ihr jeder Lesezugriff darunter. Jetzt wird abgestiegen
     // (lnt_lintChildren); das beseitigt die Falschmeldungen auch fuer
     // kuenftige Knotenarten.
+    // #3437 (W009): ein out(...)-Operand schreibt seine Variable. Der Abstieg
+    // unten markiert sie nur als gelesen; die Schreibmarke kommt zusaetzlich.
+    if (k == LNK_ASM_OPERAND && self.lnt_iVal(ni) == 1 && self.lnt_c0(ni) >= 0 &&
+        self.lnt_kind(self.lnt_c0(ni)) == LNK_IDENT) {
+      var o: int64 := self.lnt_c0(ni);
+      self.lnt_markMutated(self.lnt_sPtr(o), self.lnt_sLen(o));
+    }
     self.lnt_lintChildren(ni);
   }
 
@@ -1732,9 +1758,15 @@ pub type Linter = class {
       var target: int64 := self.lnt_c0(ni);
       var tk: int64 := self.lnt_kind(target);
       
-      if (tk == LNK_IDENT) {
-        var tName: pchar := self.lnt_sPtr(target);
-        var tLen: int64 := self.lnt_sLen(target);
+      // #3437 (W009): `k.f := v` und `a[i] := v` veraendern die Wurzelvariable
+      // k bzw. a. Ohne diesen Abstieg galt sie als nie geaendert.
+      var root: int64 := target;
+      while (root >= 0 && (self.lnt_kind(root) == LNK_FIELD || self.lnt_kind(root) == LNK_INDEX)) {
+        root := self.lnt_c0(root);
+      }
+      if (root >= 0 && self.lnt_kind(root) == LNK_IDENT) {
+        var tName: pchar := self.lnt_sPtr(root);
+        var tLen: int64 := self.lnt_sLen(root);
         self.lnt_markMutated(tName, tLen);
       }
       
@@ -1814,7 +1846,17 @@ pub type Linter = class {
                 self.lnt_chainEq(self.lnt_c0(self.lnt_c1(ni)), elseStmt) != 0) {
               self.lnt_wText(35, "if and else branch are identical", self.lnt_lineOf(ni));
             }
-            self.lnt_lintBlock(elseBlock, 0);
+            // #3437 (W030): else-Zweig von `if (x >= 0)`: x ist negativ.
+            var eg: int64 := self.lnt_absGuardElse(self.lnt_c0(ni));
+            if (eg >= 0 && self.absDepth < LNT_ABS_CAP) {
+              poke64(self.absStack + self.absDepth * 16, self.lnt_sPtr(eg) as int64);
+              poke64(self.absStack + self.absDepth * 16 + 8, self.lnt_sLen(eg));
+              self.absDepth := self.absDepth + 1;
+              self.lnt_lintBlock(elseBlock, 0);
+              self.absDepth := self.absDepth - 1;
+            } else {
+              self.lnt_lintBlock(elseBlock, 0);
+            }
           }
         } else {
           // `else if` ist keine tiefere Schachtelung: ohne den Zaehler-Wrapper.
@@ -1835,6 +1877,7 @@ pub type Linter = class {
       self.lnt_lintExpr(self.lnt_c3(ni));   // #3406: `step k` liest k
       self.lnt_pushScope();
       self.lnt_declVar(self.lnt_sPtr(ni), self.lnt_sLen(ni), self.lnt_lineOf(ni), 0);
+      self.lnt_markMutated(self.lnt_sPtr(ni), self.lnt_sLen(ni));   // #3437: Schleifenvariable setzt der Kopf
       self.lnt_setLastCls(LNT_CLS_INT);
       self.lnt_markRead(self.lnt_sPtr(ni), self.lnt_sLen(ni));
       self.lnt_lintBlock(self.lnt_c2(ni), 0);
@@ -1851,6 +1894,7 @@ pub type Linter = class {
       self.lnt_lintExpr(self.lnt_c1(ni));
       self.lnt_pushScope();
       self.lnt_declVar(self.lnt_sPtr(ni), self.lnt_sLen(ni), self.lnt_lineOf(ni), 0);
+      self.lnt_markMutated(self.lnt_sPtr(ni), self.lnt_sLen(ni));   // #3437: Schleifenvariable setzt der Kopf
       self.lnt_setLastCls(LNT_CLS_INT);
       self.lnt_markRead(self.lnt_sPtr(ni), self.lnt_sLen(ni));
       self.lnt_lintBlock(self.lnt_c2(ni), 0);
@@ -1971,6 +2015,20 @@ pub type Linter = class {
   // ab der naechsten Zeile (der Lexer gibt keine Kommentare her, die Quelle
   // schon). Grenze: `{ // absicht` gefolgt von `}` auf der naechsten Zeile
   // gilt weiter als leer.
+  // #3437: 1, wenn der Kommentar ab Offset q (nach Leerzeichen) KEIN Vermerk
+  // ist. Vermerke sind `EXPECT ...` (lintprobe) und `Wnnn` (Golden-Dateien);
+  // nur sie lassen einen Block leer. Jeder andere Kommentar ist Absicht.
+  fn lnt_istNichtVermerk(q: int64): int64 {
+    var x: int64 := q;
+    while (peek8(self.src as int64 + x) == 32) { x := x + 1; }
+    var s: int64 := self.src as int64 + x;
+    if (peek8(s) == 69 && peek8(s + 1) == 88 && peek8(s + 2) == 80 &&
+        peek8(s + 3) == 69 && peek8(s + 4) == 67 && peek8(s + 5) == 84) { return 0; }
+    if (peek8(s) == 87 && peek8(s + 1) >= 48 && peek8(s + 1) <= 57 &&
+        peek8(s + 2) >= 48 && peek8(s + 2) <= 57 && peek8(s + 3) >= 48 && peek8(s + 3) <= 57) { return 0; }
+    return 1;
+  }
+
   fn lnt_blockWrittenEmpty(ni: int64): int64 {
     var ti: int64 := self.lnt_tokIdx(ni);
     if (ti < 0) { return 0; }
@@ -1984,9 +2042,12 @@ pub type Linter = class {
       var d: int64 := peek8(self.src as int64 + p + 1);
       if (c == 10) { neueZeile := 1; }
       if (c == 47 && d == 42) { return 0; }
-      // Ein `//` hinter der `{` auf DERSELBEN Zeile ist ein Zeilenvermerk
-      // (`if (c) {   // EXPECT W007`), keine Absicht -- der Block bleibt leer.
-      if (c == 47 && d == 47 && neueZeile != 0) { return 0; }
+      // #3437 (W007): ein `//` im Block ist Absicht -- ausser dem Sondenvermerk
+      // `// EXPECT ...` (`if (c) {   // EXPECT W007`), der den Block leer laesst.
+      // Vorher schwieg jeder Kommentar nach einem Zeilenumbruch, und ein
+      // `{ // x` auf der Zeile der `{` meldete W007, obwohl der Block einen
+      // Kommentar traegt.
+      if (c == 47 && d == 47 && (neueZeile != 0 || self.lnt_istNichtVermerk(p + 2) != 0)) { return 0; }
       p := p + 1;
     }
     return 1;
