@@ -84,10 +84,11 @@ kein Betriebssystem brauchen und der Zweig gemeinsam ist (`_builtinOhneOS`).
 | wasm32 | **nein** | nein | nein | nein |
 | arm_cm (Cortex-M) | **nein** | nein | nein | nein |
 | xtensa (ESP32) | **nein** | nein | nein | nein |
-| i386, arm32 | **nein** | nein | nein | nein |
+| i386 | ja (`lock cmpxchg8b`, #3284 F4; nativ gemessen: `atomic_cas` liefert 0, dann 1) | nicht geprueft | nicht geprueft | nicht geprueft |
+| arm32 | ja (`ldrexd`/`strexd`, #3284; Code gelesen, nicht ausgefuehrt: qemu-user lehnt das 32-Bit-Abbild ab) | nicht geprueft | nicht geprueft | nicht geprueft |
 
 Auf den Zielen mit **nein** meldet der Compiler das beim Uebersetzen laut
-(`Builtin-ID 249 ... wird nicht behandelt`); der Stand steht in
+(gemessen: wasm32 `gibt es auf diesem Ziel nicht`, xtensa `ist fuer dieses Backend nicht umgesetzt`, arm_cm meldet ueber den fehlenden Opcode 66 -- laut, aber mit einem irrefuehrenden Text); der Stand steht in
 `tests/builtin-backend-allow.txt` und wird von `tests/backend_abdeckung_test.sh`
 gehalten. Die Luecken sind offen, nicht beabsichtigt: wasm32 braucht die
 Threads-Erweiterung, Cortex-M0/M3 haben kein `LDREX` fuer 64 Bit, und Xtensa kennt
