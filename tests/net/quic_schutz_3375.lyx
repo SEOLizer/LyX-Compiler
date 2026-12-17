@@ -1,0 +1,168 @@
+// tests/net/quic_schutz_3375.lyx -- Gegenprobe zu #3375 (QUIC: Schluesselableitung,
+// Header-Schutz, Paketschutz, Schluesselerneuerung, Replay-Fenster).
+// Von tests/quic_schutz_3375_test.sh uebersetzt und gelaufen. Ausgabe "name=hex".
+// Umgebung: QPKT = Datei mit einem von einer unabhaengigen Implementierung
+// (Python/cryptography) geschuetzten Paket; das Programm oeffnet es.
+import std.io;
+import std.os;
+import std.fs;
+import std.alloc;
+import std.net.quic;
+
+fn hx(p: int64, n: int64): void {
+  var i: int64 := 0;
+  while (i < n) {
+    var b: int64 := peek8(p + i);
+    var hi: int64 := b >> 4; var lo: int64 := b & 15;
+    if (hi < 10) { PrintChar(48 + hi); } else { PrintChar(87 + hi); }
+    if (lo < 10) { PrintChar(48 + lo); } else { PrintChar(87 + lo); }
+    i += 1;
+  }
+}
+fn zeile(name: pchar, p: int64, n: int64): void { PrintStr(name); PrintStr("="c); hx(p, n); PrintStr("\n"c); }
+fn zahl(name: pchar, v: int64): void { PrintStr(name); PrintStr("="c); PrintInt(v); PrintStr("\n"c); }
+
+fn unhex(s: pchar, out: int64): int64 {
+  var n: int64 := StrLen(s) / 2;
+  var i: int64 := 0;
+  while (i < n) {
+    var a: int64 := peek8((s as int64) + i * 2); var b: int64 := peek8((s as int64) + i * 2 + 1);
+    if (a > 57) { a := a - 87; } else { a := a - 48; }
+    if (b > 57) { b := b - 87; } else { b := b - 48; }
+    poke8(out + i, a * 16 + b);
+    i += 1;
+  }
+  return n;
+}
+
+fn main(): int64 {
+  var dcid: int64 := alloc(8);
+  unhex("8394c8f03e515708"c, dcid);
+  var sec: int64 := alloc(32); var key: int64 := alloc(16); var iv: int64 := alloc(12); var hp: int64 := alloc(16);
+
+  // A.1: Initial-Geheimnisse beider Seiten
+  QUICDeriveInitial(dcid, 8, 1, sec, key, iv, hp);
+  zeile("c_secret"c, sec, 32); zeile("c_key"c, key, 16); zeile("c_iv"c, iv, 12); zeile("c_hp"c, hp, 16);
+  var ckey: int64 := alloc(16); var civ: int64 := alloc(12); var chp: int64 := alloc(16);
+  var i: int64 := 0;
+  while (i < 16) { poke8(ckey + i, peek8(key + i)); poke8(chp + i, peek8(hp + i)); i += 1; }
+  i := 0; while (i < 12) { poke8(civ + i, peek8(iv + i)); i += 1; }
+  var ssec: int64 := alloc(32); var skey: int64 := alloc(16); var siv: int64 := alloc(12); var shp: int64 := alloc(16);
+  QUICDeriveInitial(dcid, 8, 0, ssec, skey, siv, shp);
+  zeile("s_secret"c, ssec, 32); zeile("s_key"c, skey, 16); zeile("s_iv"c, siv, 12); zeile("s_hp"c, shp, 16);
+
+  // Schluesselerneuerung (RFC 9001 Anhang A.5 nennt fuer dieses Geheimnis "ku")
+  var s5: int64 := alloc(32); unhex("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b"c, s5);
+  var n5: int64 := alloc(32); QUICNextSecret(s5, n5); zeile("ku"c, n5, 32);
+  var n6: int64 := alloc(32); QUICNextSecret(n5, n6); zeile("ku2"c, n6, 32);
+  var k6: int64 := alloc(16); var iv6: int64 := alloc(12); var hp6: int64 := alloc(16);
+  QUICDeriveKeys(n5, k6, iv6, hp6); zeile("ku_key"c, k6, 16); zeile("ku_iv"c, iv6, 12);
+
+  // Maske (A.2 und A.3)
+  var smp: int64 := alloc(16); var mask: int64 := alloc(8);
+  unhex("d1b1c98dd7689fb8ec11d242b123dc9b"c, smp);
+  QUICHeaderMask(chp, smp, mask); zeile("mask_client"c, mask, 5);
+  unhex("2cd0991cd25b0aac406a5816b6394100"c, smp);
+  QUICHeaderMask(shp, smp, mask); zeile("mask_server"c, mask, 5);
+
+  // Kopfschutz am Kopf aus A.2: Langkopf, PN-Laenge 4 -- Kopf + Muster als Paket
+  var pk: int64 := alloc(64);
+  var hl: int64 := unhex("c300000001088394c8f03e5157080000449e00000002d1b1c98dd7689fb8ec11d242b123dc9b"c, pk);
+  zahl("hp_rc"c, QUICHeaderProtect(pk, hl, 18, 4, chp));
+  zeile("hp_protected"c, pk, 22);
+  zahl("hp_unprot_pnlen"c, QUICHeaderUnprotect(pk, hl, 18, chp));
+  zeile("hp_unprotected"c, pk, 22);
+  // Kurzkopf: nur 5 Bit des ersten Bytes werden maskiert (Bit 5-7 bleiben)
+  var pk2: int64 := alloc(64);
+  var hl2: int64 := unhex("4200bff4d1b1c98dd7689fb8ec11d242b123dc9b0000"c, pk2);   // Kurzkopf, PN 1 Byte? (Bits 0-1 = 2 -> 3 Byte)
+  QUICHeaderProtect(pk2, hl2, 1, 3, chp);
+  zeile("hp_short"c, pk2, 4);
+  // zu kurz: kein Muster
+  zahl("hp_kurz"c, QUICHeaderProtect(pk, 30, 18, 4, chp));
+
+  // PN-Rekonstruktion (RFC 9000 A.3)
+  zahl("pn_rfc"c, QUICDecodePN(2821665002, 39730, 2));   // 0xa82f30ea, 0x9b32 -> 0xa82f9b32 (RFC 9000 A.3)
+  zahl("pn_erste"c, QUICDecodePN(0 - 1, 0, 1));
+  zahl("pn_zurueck"c, QUICDecodePN(512, 250, 1));          // erwartet 513: 250 + 256 = 506 (naeher an 513 als 250)
+  zahl("pn_vor"c, QUICDecodePN(255, 3, 1));                // 256 erwartet; 3 + 256 = 259
+
+  // Paketschutz: Langkopf-Initial wie im Python-Gegenstueck
+  var hdr: int64 := alloc(64);
+  var hdrLen: int64 := unhex("c30000000108"c, hdr);
+  i := 0; while (i < 8) { poke8(hdr + hdrLen + i, peek8(dcid + i)); i += 1; }
+  hdrLen := hdrLen + 8;
+  poke8(hdr + hdrLen, 0); poke8(hdr + hdrLen + 1, 0);          // SCID-Laenge 0, Token-Laenge 0
+  hdrLen := hdrLen + 2;
+  poke8(hdr + hdrLen, 65); poke8(hdr + hdrLen + 1, 52);        // Laenge 0x4134 = 308 (4 + 288 + 16)
+  hdrLen := hdrLen + 2;
+  var pnv: int64 := 305419896;                                 // 0x12345678
+  poke8(hdr + hdrLen, 18); poke8(hdr + hdrLen + 1, 52); poke8(hdr + hdrLen + 2, 86); poke8(hdr + hdrLen + 3, 120);
+  hdrLen := hdrLen + 4;
+  var pl: int64 := alloc(300);
+  i := 0; while (i < 288) { poke8(pl + i, (i * 13 + 5) & 255); i += 1; }
+  var out: int64 := alloc(400);
+  var tot: int64 := QUICPacketSeal(ckey, civ, chp, hdr, hdrLen, 4, pnv, pl, 288, out);
+  zahl("seal_len"c, tot);
+  zeile("seal_pkt"c, out, tot);
+
+  // Oeffnen des Pakets der Gegenstelle (aus Datei)
+  var pf: pchar := env_get("QPKT");
+  var inb: int64 := alloc(1024);
+  var n: int64 := ReadFile(pf, inb as pchar, 1024);
+  var plain: int64 := alloc(1024); var pnc: int64 := alloc(8);
+  var rl: int64 := QUICPacketOpen(ckey, civ, chp, inb, n, 18, 305419776, pnc, plain);   // largest 0x12345600
+  zahl("open_len"c, rl); zahl("open_pn"c, peek64(pnc));
+  var same: int64 := 1; i := 0;
+  while (i < 288) { if (peek8(plain + i) != ((i * 13 + 5) & 255)) { same := 0; } i += 1; }
+  zahl("open_klartext_gleich"c, same);
+
+  // Verfaelschung je Stelle: Kopf (Langkopf-Bit im ersten Byte, Laengenfeld), PN, Chiffrat, Tag
+  var bad: int64 := 0; var pos: int64 := 0;
+  var t: int64 := alloc(1024);
+  while (pos < tot) {
+    i := 0; while (i < tot) { poke8(t + i, peek8(out + i)); i += 1; }
+    poke8(t + pos, peek8(t + pos) ^ 1);
+    var r: int64 := QUICPacketOpen(ckey, civ, chp, t, tot, 18, 305419776, pnc, plain);
+    // Positionen 0..3 (Version) und 5..13 (DCID) und 14..15 sind im geschuetzten Kopf ebenfalls AAD -> abgewiesen;
+    // ein Byte im Kopf-Schutzbereich (1 .. 4 PN-Bytes) verschiebt die PN -> falsche Nonce/AAD -> abgewiesen.
+    if (r >= 0) { bad += 1; PrintStr("angenommen_bei="c); PrintInt(pos); PrintStr("\n"c); }
+    pos += 1;
+  }
+  zahl("verfaelscht_angenommen"c, bad);
+  // Der unversehrte Puffer wird nach dem Test noch angenommen (Gegenprobe)
+  i := 0; while (i < tot) { poke8(t + i, peek8(out + i)); i += 1; }
+  zahl("unversehrt_len"c, QUICPacketOpen(ckey, civ, chp, t, tot, 18, 305419776, pnc, plain));
+  // falscher Schluessel
+  i := 0; while (i < tot) { poke8(t + i, peek8(out + i)); i += 1; }
+  zahl("falscher_schluessel"c, QUICPacketOpen(skey, civ, chp, t, tot, 18, 305419776, pnc, plain));
+  // Nonce: andere PN-Basis (largest weit weg) -> andere volle PN -> Tag scheitert
+  i := 0; while (i < tot) { poke8(t + i, peek8(out + i)); i += 1; }
+  zahl("falsche_pn_basis"c, QUICPacketOpen(ckey, civ, chp, t, tot, 18, 4600387072, pnc, plain));
+
+  // Replay-Fenster
+  var w: int64 := QUICReplayNew();
+  zahl("r_0"c, QUICReplayCheck(w, 0)); zahl("r_0_nochmal"c, QUICReplayCheck(w, 0));
+  zahl("r_1"c, QUICReplayCheck(w, 1)); zahl("r_3"c, QUICReplayCheck(w, 3)); zahl("r_2_spaet_neu"c, QUICReplayCheck(w, 2));
+  zahl("r_2_nochmal"c, QUICReplayCheck(w, 2)); zahl("r_3_nochmal"c, QUICReplayCheck(w, 3));
+  zahl("r_1000"c, QUICReplayCheck(w, 1000)); zahl("r_999"c, QUICReplayCheck(w, 999)); zahl("r_999_nochmal"c, QUICReplayCheck(w, 999));
+  zahl("r_744_zu_alt"c, QUICReplayCheck(w, 744)); zahl("r_745"c, QUICReplayCheck(w, 745)); zahl("r_745_nochmal"c, QUICReplayCheck(w, 745));
+  zahl("r_1000_nochmal"c, QUICReplayCheck(w, 1000));
+  zahl("r_1256"c, QUICReplayCheck(w, 1256));
+  zahl("r_1000_nach_1256"c, QUICReplayCheck(w, 1000));        // 256 zurueck -> zu alt
+  zahl("r_1255_neu_nach_sprung"c, QUICReplayCheck(w, 1255));  // Ring nach dem Sprung wieder frei
+  zahl("r_999_nach_1256"c, QUICReplayCheck(w, 999));
+  zahl("r_neg"c, QUICReplayCheck(w, 0 - 1));
+  zahl("r_gross"c, QUICReplayCheck(w, 100000)); zahl("r_gross_nochmal"c, QUICReplayCheck(w, 100000));
+  zahl("r_1256_nach_gross"c, QUICReplayCheck(w, 1256));
+  QUICReplayFree(w);
+  // Zusammenspiel: dasselbe echte Paket zweimal -- das Tag besteht beide Male, das Fenster nur einmal
+  var w2: int64 := QUICReplayNew();
+  i := 0; while (i < tot) { poke8(t + i, peek8(out + i)); i += 1; }
+  var a1: int64 := QUICPacketOpen(ckey, civ, chp, t, tot, 18, 305419776, pnc, plain);
+  var f1: int64 := QUICReplayCheck(w2, peek64(pnc));
+  i := 0; while (i < tot) { poke8(t + i, peek8(out + i)); i += 1; }
+  var a2: int64 := QUICPacketOpen(ckey, civ, chp, t, tot, 18, 305419776, pnc, plain);
+  var f2: int64 := QUICReplayCheck(w2, peek64(pnc));
+  zahl("paket_1"c, (a1 >= 0) * 10 + f1); zahl("paket_2"c, (a2 >= 0) * 10 + f2);
+  return 0;
+}
