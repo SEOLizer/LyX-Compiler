@@ -1037,7 +1037,7 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
                     }
                 }
             } else if (mtype == 0xDD) {
-                // DRI: Restart-Intervall (nur der progressive Weg wertet es aus)
+                // DRI: Restart-Intervall (progressiv und, seit #3381, auch Baseline)
                 poke64(ctx + JCX_RI, jpgGet16BE(buf, pos + 2));
             } else if (mtype == 0xDB) {
                 // DQT: quantization table(s)
@@ -1131,6 +1131,15 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
     if (rawScan == 0) { jpgFreeCtx(ctx); return 0; }
     var rawLen: int64 := 0;
     var si: int64 := 0;
+    // #3381: Beginn jedes Restart-Abschnitts im entstopften Strom (Eintrag 0 = Beginn). Vorher
+    // wurden die RSTn-Marken nur weggeworfen: kein Byteausrichten, kein Rueckstellen der
+    // DC-Vorhersage -- jedes Baseline-JPEG mit DRI ging ueber die Grenze in Muell und wurde
+    // abgewiesen. Mehr Abschnitte als Marken gibt es nicht: ein Eintrag je RSTn plus der erste.
+    var rsMax: int64 := scanLen / 2 + 2;
+    var rsStart: int64 := alloc(rsMax * 8);
+    if (rsStart == 0) { free(rawScan, scanLen + 16); jpgFreeCtx(ctx); return 0; }
+    var rsCnt: int64 := 1;
+    poke64(rsStart, 0);
     while (si < scanLen) {
         var b: int64 := peek8(buf + scanOff + si);
         poke8(rawScan + rawLen, b);
@@ -1143,6 +1152,7 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
             } else if (bn >= 0xD0 && bn <= 0xD7) {
                 si += 1;  // skip restart marker
                 rawLen -= 1;  // remove the 0xFF we just wrote
+                if (rsCnt < rsMax) { poke64(rsStart + rsCnt * 8, rawLen); rsCnt += 1; }
             } else {
                 rawLen -= 1;  // remove 0xFF — we've hit a marker
                 si := scanLen;  // stop
@@ -1195,9 +1205,23 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
     // Decode all MCUs
     var mr: int64 := 0;
     var scanErr: int64 := 0;
+    var riv: int64 := peek64(ctx + JCX_RI);
+    var mcuNr: int64 := 0;
+    var rsIdx: int64 := 0;
     while (mr < mcuRows && scanErr == 0) {
         var mc: int64 := 0;
         while (mc < mcuCols && scanErr == 0) {
+            // #3381: Restart-Grenze -- naechster Abschnitt, Bitleser ans Byte, DC-Vorhersage 0
+            if (riv > 0 && mcuNr > 0 && mcuNr % riv == 0) {
+                rsIdx += 1;
+                if (rsIdx >= rsCnt) { scanErr := 1; }
+                else {
+                    poke64(pBitPos, peek64(rsStart + rsIdx * 8) * 8);
+                    var rc2: int64 := 0;
+                    while (rc2 < ncomp) { poke64(ctx + JCX_COMP + rc2 * 40 + JCC_DCPREV, 0); rc2 += 1; }
+                }
+            }
+            mcuNr += 1;
             // For each component, decode H×V 8x8 blocks
             var ci: int64 := 0;
             while (ci < ncomp && scanErr == 0) {
@@ -1249,6 +1273,7 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
     free(coeff, 512);
     free(idctOut, 512);
     free(pBitPos, 8);
+    free(rsStart, rsMax * 8);
     free(rawScan, scanLen + 16);
 
     // #3041: Hier stand `free(ctx, JCX_SIZE)`, obwohl die Farbumrechnung
