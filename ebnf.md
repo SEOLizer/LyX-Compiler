@@ -1056,9 +1056,13 @@ Statement           = Block
    - Der Block darf nicht per return, throw, `?` oder break/continue aus einer
      Schleife AUSSERHALB des Blocks verlassen werden -- sema weist es ab, statt
      die Arena zu verlieren. break/continue in einer Schleife INNERHALB des
-     Blocks sind erlaubt. Eine Ausnahme, die ein gerufener Zwischenrahmen
-     hinausreicht, umgeht AllocPoolEnde; der naechste AllocPoolEnde eines
-     aeusseren Blocks raeumt die liegengebliebene Arena mit ab.
+     Blocks sind erlaubt. Ein throw im Block gilt nur dann als gefangen, wenn
+     ein try IM Block ihn faengt (catch ohne Typ, oder eine Klausel mit der
+     Typkennung des Wurfs, #3423); sonst weist sema ab. Eine Ausnahme, die ein
+     gerufener Zwischenrahmen hinausreicht, umgeht AllocPoolEnde; in einem
+     Programm mit `pool` merkt sich jedes try den Stand der Pool-Kette
+     (AllocPoolStand) und gibt am Landepunkt zurueck, was danach angelegt wurde
+     (AllocPoolZurueck, #3423; tests/pool_reste_3423_test.sh).
    - Prozessweit, nicht fuer Threads: AllocPoolBeginn bricht ab, wenn schon ein
      Thread gestartet wurde.
    - Ziele ohne Freigabe weisen den Block laut ab: wasm32 (Bump-Heap) und lyxos
