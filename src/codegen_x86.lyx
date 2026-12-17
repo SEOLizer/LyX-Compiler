@@ -17165,6 +17165,47 @@ pub type Codegen = class {
     poke32(self.code + jmpPos, self.codeLen - jmpPos - 4);
   }
 
+  // #3389: Ist `ni` (CGN_FIELD) ein Feld mit Array-Typ (`T[]` oder `[N]T`)?
+  // Dieselbe Frage wie bei `s.e[0]` -- cg_fieldElemTypeNameOf liest den
+  // Elementtyp aus dem Feldeintrag.
+  fn cg_feldIstArray(ni: int64): int64 {
+    if (self.cg_nkind(ni) != CGN_FIELD) { return 0; }
+    var faBox: int64 := alloc(8);
+    var faTp: pchar := self.cg_fieldElemTypeNameOf(ni, faBox);
+    var r: int64 := 0;
+    if (faTp != 0 as pchar && peek64(faBox) > 0) { r := 1; }
+    free(faBox, 8);
+    return r;
+  }
+
+  // #3389: Elementzahl eines INLINE liegenden `[N]T`-Feldes (Bit 3 der Flags;
+  // die Elementbreite steht in Bits 8..15, die Gesamtbreite in OFF_BYTES), sonst
+  // -1. Ein solches Feld hat KEINEN {cap,len}-Kopf: `len` ist N zur
+  // Uebersetzungszeit, ein Lesen von [p+8] traefe Element 1.
+  fn cg_feldFixN(fieldNi: int64): int64 {
+    if (self.cg_nkind(fieldNi) != CGN_FIELD) { return 0 - 1; }
+    var ci: int64 := self.cg_objClassIdx(self.cg_nc0(fieldNi));
+    if (ci < 0) { return 0 - 1; }
+    var base: int64 := self.classLayouts + ci * CG_CLASS_SZ;
+    var flds: int64 := peek64(base + CG_CLASS_OFF_FIELDSPTR);
+    var cnt:  int64 := peek64(base + CG_CLASS_OFF_FIELDCNT);
+    var flen: int64 := self.cg_nslen(fieldNi);
+    var i: int64 := 0;
+    while (i < cnt) {
+      var fb: int64 := flds + i * CG_CFIELD_SZ;
+      if (peek64(fb + CG_CFIELD_OFF_FIELDLEN) == flen
+          && self.cg_seq(peek64(fb) as pchar, flen, self.cg_nsval(fieldNi), flen)) {
+        var fl: int64 := peek64(fb + CG_CFIELD_OFF_FLAGS);
+        if (((fl >> 3) & 1) == 0) { return 0 - 1; }
+        var w: int64 := (fl >> 8) & 255;
+        if (w <= 0) { return 0 - 1; }
+        return peek64(fb + CG_CFIELD_OFF_BYTES) / w;
+      }
+      i += 1;
+    }
+    return 0 - 1;
+  }
+
   // Generate a field load: evaluates object into rax, then loads field
   fn cg_genFieldLoad(ni: int64) {
     var obj: int64 := self.cg_nc0(ni);
@@ -17203,8 +17244,18 @@ pub type Codegen = class {
       safeJz := self.codeLen;
       self.cg_e32(0);
     }
+    // #3389: `k.items.len` -- das Array ist ein FELD einer Klasse. Bis hierher
+    // kannte nur cg_identIsArray (Local) die Antwort; ein Feld-Array endete in
+    // "#2134 Feld nicht aufloesbar". Gefragt wird dieselbe Stelle wie bei
+    // `s.e[0]` (cg_fieldElemTypeNameOf): hat das Feld einen Elementtyp, ist es
+    // ein Array, und der Kopf {cap,len} liegt wie beim Local am Zeiger.
+    var fldArr: int64 := self.cg_feldIstArray(obj);
+    if (fldArr != 0 && (self.cg_seq(fieldName, fieldLen, "len", 3) || self.cg_seq(fieldName, fieldLen, "length", 6))) {
+      var fixN: int64 := self.cg_feldFixN(obj);
+      if (fixN > 0) { self.cg_movRaxImm(fixN); return; }
+    }
     // Array .length / .data field accessors
-    if (self.cg_identIsArray(obj) != 0) {
+    if (self.cg_identIsArray(obj) != 0 || fldArr != 0) {
       var lenStr:  pchar := "length";
       var dataStr: pchar := "data";
       if (self.cg_seq(fieldName, fieldLen, lenStr, 6)) {
@@ -19938,7 +19989,7 @@ pub type Codegen = class {
   // Typbestimmung wie `Print(p.a)` (bool, f64, pchar, ...). Ein Feld, das selbst
   // ein Aggregat ist (Klasse, Struct, Array), wird als `<Adresse N>` gekennzeichnet.
   // Eine Klasse, die noch nicht belegt ist (Zeiger 0), druckt `<Adresse 0>`.
-  fn cg_inspFelder(argNode: int64, ci: int64) {
+  fn cg_inspFelder(argNode: int64, ci: int64, tiefe: int64) {
     var isStruct: int64 := peek64(self.classLayouts + ci * CG_CLASS_SZ + CG_CLASS_OFF_ISSTRUCT);
     var posNull: int64 := 0 - 1;
     var posEnde: int64 := 0 - 1;
@@ -19983,7 +20034,19 @@ pub type Codegen = class {
       var agg: int64 := 0;
       if (ftl <= 0 || peek64(fb + CG_CFIELD_OFF_ELEMTYPELEN) > 0) { agg := 1; }
       else if (self.cg_findClass(ftp, ftl) >= 0) { agg := 1; }
-      if (agg != 0) {
+      // #3389: ein struct-WERTIGES Feld liegt inline und hat keinen Zeiger, der
+      // null sein koennte -- sein Inhalt wird gedruckt statt `<Adresse N>`. Eine
+      // Klasse bleibt `<Adresse N>`: sie kann auf sich selbst zeigen, und die
+      // Tiefe waere nicht beschraenkt. `tiefe` schuetzt zusaetzlich vor einer
+      // Struct-Schachtelung, die der Typpruefer nicht verbietet.
+      var nci: int64 := 0 - 1;
+      if (agg != 0 && ftl > 0 && peek64(fb + CG_CFIELD_OFF_ELEMTYPELEN) == 0 && tiefe < 4) {
+        nci := self.cg_findClass(ftp, ftl);
+      }
+      if (nci >= 0 && peek64(self.classLayouts + nci * CG_CLASS_SZ + CG_CLASS_OFF_ISSTRUCT) != 0
+          && peek64(self.classLayouts + nci * CG_CLASS_SZ + CG_CLASS_OFF_FIELDCNT) > 0) {
+        self.cg_inspFelder(fk, nci, tiefe + 1);
+      } else if (agg != 0) {
         self.cg_inspText("<Adresse "c, 9);
         self.cg_genExpr(fk);
         self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC7);   // mov rdi, rax
@@ -19995,7 +20058,11 @@ pub type Codegen = class {
       }
       i += 1;
     }
-    self.cg_inspText("}\n"c, 2);
+    if (tiefe > 0) {
+      self.cg_inspText("}"c, 1);   // eingebettet: der Zeilenumbruch kommt vom aeusseren Struct
+    } else {
+      self.cg_inspText("}\n"c, 2);
+    }
     if (posEnde >= 0) { self.cg_patchRel32Hier(posEnde); }
     self.cg_zeroRax();
   }
@@ -20018,8 +20085,44 @@ pub type Codegen = class {
     // #3360: Struct oder Klasse -- Feldinhalt statt Adresse.
     var inCi: int64 := self.cg_inspStrukturIdx(argNode);
     if (inCi >= 0) {
-      self.cg_inspFelder(argNode, inCi);
+      self.cg_inspFelder(argNode, inCi, 0);
       return;
+    }
+    // #3389: festes Array `[N]T` mit Skalar-Elementen -- `[4, 5, 6]` statt der
+    // Adresse. Je Element ein eingeschobener `a[i]`-Knoten, der durch dieselbe
+    // Typbestimmung geht wie `Print(a[i])`. Dynamische Arrays und Maps (Laenge erst
+    // zur Laufzeit) bleiben bei `<Adresse N>`, siehe #3389.
+    if (self.cg_nkind(argNode) == CGN_IDENT && self.cg_identIsArray(argNode) == 2) {
+      var faIdx: int64 := self.cg_findLocalIdx(self.cg_nsval(argNode), self.cg_nslen(argNode));
+      var faN: int64 := peek64(self.localArraySize + faIdx * 8);
+      if (faN > 0 && faN <= 16 && self.cg_arrayElemClassIdx(argNode) < 0) {
+        self.cg_inspText("["c, 1);
+        var faI: int64 := 0;
+        while (faI < faN) {
+          if (faI > 0) { self.cg_inspText(", "c, 2); }
+          var kl: int64 := self.cg_neuerKnoten();
+          var kLo: int64 := self.cg_noff(kl);
+          poke64(kLo + CG_OFF_KIND, CGN_LIT_INT);
+          poke64(kLo + CG_OFF_C0, 0 - 1); poke64(kLo + CG_OFF_C1, 0 - 1);
+          poke64(kLo + CG_OFF_C2, 0 - 1); poke64(kLo + CG_OFF_C3, 0 - 1);
+          poke64(kLo + CG_OFF_NEXT, 0 - 1); poke64(kLo + CG_OFF_TOKIDX, 0);
+          poke64(kLo + CG_OFF_IVAL, faI);
+          poke64(kLo + CG_OFF_SVAL, 0); poke64(kLo + CG_OFF_SLEN, 0); poke64(kLo + CG_OFF_ISPUB, 0);
+          var kx: int64 := self.cg_neuerKnoten();
+          var kXo: int64 := self.cg_noff(kx);
+          poke64(kXo + CG_OFF_KIND, CGN_INDEX);
+          poke64(kXo + CG_OFF_C0, argNode); poke64(kXo + CG_OFF_C1, kl);
+          poke64(kXo + CG_OFF_C2, 0 - 1); poke64(kXo + CG_OFF_C3, 0 - 1);
+          poke64(kXo + CG_OFF_NEXT, 0 - 1); poke64(kXo + CG_OFF_TOKIDX, 0);
+          poke64(kXo + CG_OFF_IVAL, 0);
+          poke64(kXo + CG_OFF_SVAL, 0); poke64(kXo + CG_OFF_SLEN, 0); poke64(kXo + CG_OFF_ISPUB, 0);
+          self.cg_genPrintMulti(kx, 0, 1);
+          faI := faI + 1;
+        }
+        self.cg_inspText("]\n"c, 2);
+        self.cg_zeroRax();
+        return;
+      }
     }
     if (self.cg_inspAggregat(argNode) != 0) {
       self.cg_inspText("<Adresse "c, 9);
@@ -22706,6 +22809,18 @@ pub type Codegen = class {
             self.cg_zeroRax();
           }
         }
+      } else if (lenArgNi >= 0 && self.cg_nkind(lenArgNi) == CGN_FIELD
+                 && self.cg_feldFixN(lenArgNi) > 0) {
+        self.cg_movRaxImm(self.cg_feldFixN(lenArgNi));   // #3389: inline [N]T, kein Kopf
+      } else if (lenArgNi >= 0 && self.cg_nkind(lenArgNi) == CGN_FIELD
+                 && self.cg_feldIstArray(lenArgNi) != 0) {
+        // #3389: `len(k.items)` mit einem Array als Klassenfeld lieferte still 0.
+        // Der Zeiger steht im Feld; vor dem ersten Anlegen ist er 0 -- dann ist
+        // die Laenge 0 (wie bei der globalen Variable, #2078).
+        self.cg_genExpr(lenArgNi);                                              // rax = Array
+        self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);                  // test rax, rax
+        self.cg_e8(0x74); self.cg_e8(0x04);                                    // jz +4
+        self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x40); self.cg_e8(0x08); // mov rax,[rax+8]
       } else {
         self.cg_zeroRax();
       }
@@ -33986,7 +34101,17 @@ pub type Codegen = class {
     self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x06);                    // mov rax,[rsi]
   }
 
+  // #3389: Ein `@overflow_check(...)` IM RUMPF gilt bis zum Ende dieser Funktion,
+  // nicht bis zum Ende der Uebersetzung. Bis 1.3.5H wirkte es auf jede Funktion
+  // danach (auf x86 wie auf dem IR-Weg, lowerFunc). Die Direktive auf Dateiebene
+  // behaelt ihre Bedeutung: ab der Stelle, bis zum Dateiende.
   fn cg_genFuncDecl(ni: int64) {
+    var ovfFn: int64 := self.overflowCheckEnabled;
+    self.cg_genFuncDeclRumpf(ni);
+    self.overflowCheckEnabled := ovfFn;
+  }
+
+  fn cg_genFuncDeclRumpf(ni: int64) {
     var maske: int64 := self.scopeCpuMaske;
     if (self.cg_bitZahl(maske) < 2) { self.cg_genFuncDeclEine(ni); return; }
 
@@ -37874,7 +37999,23 @@ pub type Codegen = class {
         free(nc, 8);
         self.genOvLbl := peek64(m);
         self.genOvLen := peek64(m + CG_GM_OFF_LEN);
+        // #3389: Eine Spezialisierung entsteht SPAET (nach der Datei, die sie
+        // gerufen hat) und erbte bis hierher den Schalterstand des Aufrufers --
+        // `fn g<T>` VOR einem `@overflow_check(true)` brach ab. Es gilt der
+        // Stand an der Deklaration (Textreihenfolge, cg_ovfStandBei) in der
+        // Datei der generischen Funktion; topLevelHead ist oben darauf gesetzt.
+        var svOvf: int64 := self.overflowCheckEnabled;
+        var svOvfIn: int64 := self.ovfDirIn;
+        self.ovfDirIn := 0;
+        var ovfScan2: int64 := self.topLevelHead;
+        while (ovfScan2 != -1) {
+          if (self.cg_nkind(ovfScan2) == CGN_AT_DIRECTIVE && self.cg_nival(ovfScan2) == 1) { self.ovfDirIn := 1; }
+          ovfScan2 := self.cg_nnext(ovfScan2);
+        }
+        self.overflowCheckEnabled := self.cg_ovfStandBei(peek64(gr + CG_GF_OFF_NI));
         self.cg_genFuncDecl(peek64(gr + CG_GF_OFF_NI));
+        self.overflowCheckEnabled := svOvf;
+        self.ovfDirIn := svOvfIn;
         self.cg_genUndo(self.genActBuf, self.genActN);
         self.genActN := 0;
         self.pSrc := svSrc;

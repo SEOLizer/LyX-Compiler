@@ -38,7 +38,7 @@ lauf() {
     riscv) (ulimit -c 0; cd "$TMP"; timeout 60 "$QEMU_RISCV64" "$2" 2>"$TMP/err.txt") ;;
   esac
 }
-ziel_flag() { case "$1" in x86) echo "";; arm64) echo "--target=arm64";; riscv) echo "--target=riscv";; lyxos) echo "--target=lyxos";; esac; }
+ziel_flag() { case "$1" in x86) echo "";; arm64) echo "--target=arm64";; riscv) echo "--target=riscv";; lyxos) echo "--target=lyxos";; i386) echo "--target=i386";; esac; }
 
 # pruefe NAME ERWARTET QUELLE [ZIELE] — Ausgabe muss auf jedem Ziel ERWARTET sein.
 pruefe() {
@@ -426,7 +426,10 @@ import std.io;
 fn main(): int64 { var a: int64 := 1; PrintLn(a + 1); return 0; }'
 PL='import std.io;
 fn main(): int64 { var a: int64 := 1; PrintLn(a + 1); return 0; }'
-warn "overflow_check_lyxos_warnt" lyxos "" "$OV" 1 "@overflow_check wird fuer das Ziel"
+# #3389: lyxos setzt die Pruefung seit #3389 um (IRO_PANIC im Kernel-Aufruf); die
+# Warnung steht nur noch dort, wo es das Ziel nicht kann: i386 (arm32 ebenso).
+warn "overflow_check_i386_warnt" i386 "" "$OV" 1 "@overflow_check wird fuer das Ziel"
+warn "overflow_check_lyxos_still" lyxos "" "$OV" 0 "wird fuer das Ziel"
 warn "overflow_check_x86_still" x86 "" "$OV" 0 "wird fuer das Ziel"
 warn "overflow_check_arm64_still" arm64 "" "$OV" 0 "wird fuer das Ziel"
 warn "overflow_check_riscv_still" riscv "" "$OV" 0 "wird fuer das Ziel"
