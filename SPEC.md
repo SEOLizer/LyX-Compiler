@@ -1594,3 +1594,7 @@ nächste Lücke derselben Art.
 - **`Set<T>` (#3431, Punkt 5).** Kein Defekt, sondern eine Erweiterung: die Sprache
   kennt `Set<T>` nicht, #2825 ("Echte Set<T>-Unterstützung") ist offen. Bis dahin
   bleibt es eine Ablehnung.
+- **Unit-Bäume mit Objektcode (#3432, Punkt 4).** Eine `.lyu` mit Objektcode, die
+  vor dem Fix gebaut wurde, kennt den Stand des `try`/`pool`-Codegens nicht. Für
+  `pool { }` in solchen Units ist `make units-baeume` nach dem Fix nötig. Bis dahin
+  gilt der Stand der alten `.lyu`.
