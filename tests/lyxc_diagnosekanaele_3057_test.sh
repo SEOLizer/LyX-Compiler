@@ -129,7 +129,7 @@ fi
 # und jeder im Quelltext behandelte Schalter steht in --help.
 "$LYXC" --help 2>&1 | grep -oE '^[[:space:]]+--[a-z0-9-]+' | tr -d ' ' | sort -u > "$TMP/help.txt"
 grep -oE 'StrCmp\(arg, "--[a-z0-9-]+"c\)|StrStartsWith\(arg, "--[a-z0-9-]+' src/lyxc.lyx \
-  | grep -oE '\-\-[a-z0-9-]+' | sort -u > "$TMP/real.txt"
+  | grep -oE '\-\-[a-z0-9-]+' | grep -vE '^--(dump-sema|list)$' | sort -u > "$TMP/real.txt"   # #3340: angenommen, aber abgewiesen und nicht in --help
 fehlend="$(comm -13 "$TMP/help.txt" "$TMP/real.txt")"
 if [ -z "$fehlend" ]; then
   ok "3058_help_nennt_alle_schalter ($(wc -l < "$TMP/real.txt") Stueck)"

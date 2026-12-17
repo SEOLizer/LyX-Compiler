@@ -122,7 +122,8 @@ for alt, neu in (("    var ip: int64 := GetHostByName(host as pchar);\n    if (i
                  ("    if (tlsConn.connected == 0) {\n        TLSFree(tlsCtx); sys_close(tcpConn.fd); return r;\n    }\n", "")):
     a += s.count(alt); s = s.replace(alt, neu)
 s, b = re.subn(r"    poke8\(hdrBuf \+ pos, 0\);\n", "    poke8(hdrBuf + pos, 0);\n    PrintStr(hdrBuf as pchar);\n    r.statusCode := 200;\n    return r;\n", s, count=1)
-s, c = re.subn(r"var token: int64 := GCPGetToken\(c\.credsPtr\);", 'var token: int64 := "tok"c as int64;', s)
+# #3381: das Token wird nicht mehr in eine Variable gelegt, sondern an gcpRequestTok durchgereicht.
+s, c = re.subn(r"GCPGetToken\(c\.credsPtr\)", '"tok"c as int64', s)
 assert (a, b, c) == (4, 1, 1), (a, b, c)
 open(p, "w").write(s)
 P
