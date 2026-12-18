@@ -476,6 +476,94 @@ fn jpgSampleAt(ctx: int64, ci: int64, plane: int64, px: int64, py: int64, planeW
     return peek8(plane + (py * vi / v0) * planeW + px * hi / h0);
 }
 
+// #3440: Hochrechnung einer Ebene auf Vollaufloesung wie libjpeg (jdsample.c, Vorgabe
+// "fancy": Dreiecksfilter 3/4 : 1/4, Rundung wie dort). Ratio je Achse 1 oder 2 gegen das
+// Maximum der Komponenten; alles andere liefert 0 und der Aufrufer weist das Bild ab.
+// Ränder: Spalten- und Zeilenrand wiederholen den Randwert (libjpeg-Kontext). Ab
+// Breite 2 (downsampled_width <= 2) ist libjpeg bei h2x Replikation, nicht fancy.
+// Vorher war es naechster Nachbar: CMYK 4:2:0 wich bis 15 Stufen (Mittel 1.7) von libjpeg ab.
+fn jpgFancyS(plane: int64, planeW: int64, x: int64, y: int64): int64 {
+    return peek8(plane + y * planeW + x);
+}
+
+fn jpgFancyFull(ctx: int64, ci: int64, plane: int64, planeW: int64, w: int64, h: int64): int64 {
+    var nc: int64 := peek64(ctx + JCX_NCOMP);
+    var hmax: int64 := 1;
+    var vmax: int64 := 1;
+    var k: int64 := 0;
+    while (k < nc) {
+        var hk: int64 := peek64(ctx + JCX_COMP + k * 40 + JCC_H);
+        var vk: int64 := peek64(ctx + JCX_COMP + k * 40 + JCC_V);
+        if (hk > hmax) { hmax := hk; }
+        if (vk > vmax) { vmax := vk; }
+        k += 1;
+    }
+    var hi: int64 := peek64(ctx + JCX_COMP + ci * 40 + JCC_H);
+    var vi: int64 := peek64(ctx + JCX_COMP + ci * 40 + JCC_V);
+    if (hi <= 0 || vi <= 0 || hmax % hi != 0 || vmax % vi != 0) { return 0; }
+    var rh: int64 := hmax / hi;
+    var rv: int64 := vmax / vi;
+    if (rh > 2 || rv > 2) { return 0; }
+    var cw: int64 := (w * hi + hmax - 1) / hmax;     // downsampled_width (libjpeg)
+    var ch: int64 := (h * vi + vmax - 1) / vmax;     // downsampled_height
+    var out: int64 := alloc(w * h);
+    if (out == 0) { return 0; }
+    var y: int64 := 0;
+    while (y < h) {
+        var sy: int64 := y;
+        var ny: int64 := y;
+        if (rv == 2) {
+            sy := y / 2;
+            if (y % 2 == 0) { ny := sy - 1; } else { ny := sy + 1; }
+            if (ny < 0) { ny := 0; }
+            if (ny > ch - 1) { ny := ch - 1; }
+        }
+        var x: int64 := 0;
+        while (x < w) {
+            var j: int64 := x / 2;
+            var v: int64 := 0;
+            if (rh == 1 && rv == 1) {
+                v := jpgFancyS(plane, planeW, x, y);
+            } else if (rh == 1) {                       // h1v2: Zeile darueber/darunter, Bias 1 bzw. 2
+                var bias: int64 := 1;
+                if (y % 2 == 1) { bias := 2; }
+                v := (3 * jpgFancyS(plane, planeW, x, sy) + jpgFancyS(plane, planeW, x, ny) + bias) >> 2;
+            } else if (cw <= 2) {                       // libjpeg: fancy erst ab Breite 3, sonst Replikation
+                v := jpgFancyS(plane, planeW, j, sy);
+            } else if (rv == 1) {                       // h2v1
+                if (x % 2 == 0) {
+                    if (j == 0) { v := jpgFancyS(plane, planeW, 0, sy); }
+                    else { v := (3 * jpgFancyS(plane, planeW, j, sy) + jpgFancyS(plane, planeW, j - 1, sy) + 1) >> 2; }
+                } else {
+                    if (j == cw - 1) { v := jpgFancyS(plane, planeW, j, sy); }
+                    else { v := (3 * jpgFancyS(plane, planeW, j, sy) + jpgFancyS(plane, planeW, j + 1, sy) + 2) >> 2; }
+                }
+            } else {                                    // h2v2: Spaltensumme t = 3*oben + unten
+                var tj: int64 := 3 * jpgFancyS(plane, planeW, j, sy) + jpgFancyS(plane, planeW, j, ny);
+                if (x % 2 == 0) {
+                    if (j == 0) {
+                        v := (4 * tj + 8) >> 4;
+                    } else {
+                        var tl: int64 := 3 * jpgFancyS(plane, planeW, j - 1, sy) + jpgFancyS(plane, planeW, j - 1, ny);
+                        v := (3 * tj + tl + 8) >> 4;
+                    }
+                } else {
+                    if (j == cw - 1) {
+                        v := (4 * tj + 7) >> 4;
+                    } else {
+                        var tr: int64 := 3 * jpgFancyS(plane, planeW, j + 1, sy) + jpgFancyS(plane, planeW, j + 1, ny);
+                        v := (3 * tj + tr + 7) >> 4;
+                    }
+                }
+            }
+            poke8(out + y * w + x, v);
+            x += 1;
+        }
+        y += 1;
+    }
+    return out;
+}
+
 fn jpgPlanesToImage(ctx: int64, ncomp: int64, w: int64, h: int64, planeW: int64,
                     plane0: int64, plane1: int64, plane2: int64, plane3: int64, planeSz: int64,
                     img: int64, dbX: int64, dbY: int64, dbE: int64): int64 {
@@ -492,6 +580,25 @@ fn jpgPlanesToImage(ctx: int64, ncomp: int64, w: int64, h: int64, planeW: int64,
         jpgFreeCtx(ctx);
         free(plane0, planeSz); free(plane1, planeSz); free(plane2, planeSz);
         return 0;
+    }
+
+    // #3440: CMYK-Ebenen auf Vollaufloesung (libjpeg-fancy), siehe jpgFancyFull
+    var fk0: int64 := 0;  var fk1: int64 := 0;  var fk2: int64 := 0;  var fk3: int64 := 0;
+    if (ncomp == 4) {
+        fk0 := jpgFancyFull(ctx, 0, plane0, planeW, w, h);
+        fk1 := jpgFancyFull(ctx, 1, plane1, planeW, w, h);
+        fk2 := jpgFancyFull(ctx, 2, plane2, planeW, w, h);
+        fk3 := jpgFancyFull(ctx, 3, plane3, planeW, w, h);
+        if (fk0 == 0 || fk1 == 0 || fk2 == 0 || fk3 == 0) {
+            if (fk0 != 0) { free(fk0, w * h); }
+            if (fk1 != 0) { free(fk1, w * h); }
+            if (fk2 != 0) { free(fk2, w * h); }
+            if (fk3 != 0) { free(fk3, w * h); }
+            free(pixels, pixLen);
+            jpgFreeCtx(ctx);
+            free(plane0, planeSz); free(plane1, planeSz); free(plane2, planeSz); free(plane3, planeSz);
+            return 0;
+        }
     }
 
     var py: int64 := 0;
@@ -537,10 +644,10 @@ fn jpgPlanesToImage(ctx: int64, ncomp: int64, w: int64, h: int64, planeW: int64,
                 // #3424: CMYK (Adobe APP14 transform 0) oder YCCK (transform 2). Naive
                 // Umrechnung R = (255-C)(255-K)/255; Gegenprobe gegen ImageMagick im Test.
                 var kc: int64 := peek64(ctx + JCX_ADOBE) - 1;
-                var yc0: int64 := jpgSampleAt(ctx, 0, plane0, px, py, planeW);
-                var yc1: int64 := jpgSampleAt(ctx, 1, plane1, px, py, planeW);
-                var yc2: int64 := jpgSampleAt(ctx, 2, plane2, px, py, planeW);
-                var kk:  int64 := jpgSampleAt(ctx, 3, plane3, px, py, planeW);
+                var yc0: int64 := peek8(fk0 + py * w + px);
+                var yc1: int64 := peek8(fk1 + py * w + px);
+                var yc2: int64 := peek8(fk2 + py * w + px);
+                var kk:  int64 := peek8(fk3 + py * w + px);
                 var ci4: int64 := yc0;  var mi4: int64 := yc1;  var yi4: int64 := yc2;
                 if (kc == 2) {
                     // YCC -> RGB; die Farbe ist die Gegenfarbe der Tinte (C = 255 - R)
@@ -563,6 +670,7 @@ fn jpgPlanesToImage(ctx: int64, ncomp: int64, w: int64, h: int64, planeW: int64,
     }
 
     free(plane0, planeSz); free(plane1, planeSz); free(plane2, planeSz); free(plane3, planeSz);
+    if (ncomp == 4) { free(fk0, w * h); free(fk1, w * h); free(fk2, w * h); free(fk3, w * h); }
     jpgFreeCtx(ctx);   // #3041: erst jetzt -- die Farbumrechnung liest daraus
 
     poke64(img + GRF_OFF_WIDTH,    w);
