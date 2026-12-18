@@ -52,12 +52,23 @@ fn main(): int64 {
   return 0;
 }
 L
-declare -A SOLL=( [a]="11 123 15 219 11 123 " [b]="7 123 123 " )
+cat > "$TMP/c.lyx" <<'L'
+import eins4 as e;
+import std.io;
+fn p(x: int64) { PrintStr(IntToStr(x)); PrintStr(" "); }
+fn Wert(): int64 { return 99; }
+fn main(): int64 {
+  p(e.Wert()); p(Wert());
+  PrintStr("\n");
+  return 0;
+}
+L
+declare -A SOLL=( [c]="11 99 " [a]="11 123 15 219 11 123 " [b]="7 123 123 " )
 # x86 fehlt hier: dort binden Vorgaben und Aufrufe innerhalb einer aliasierten
 # Unit noch falsch (eigener Befund); den einfachen Fall prueft alias_namensraum_3442.
 for t in arm64 riscv; do
   case $t in arm64) tg="--target=arm64"; run="$QEMU_ARM64";; riscv) tg="--target=riscv64"; run="$QEMU_RISCV64";; esac
-  for f in a b; do
+  for f in a b c; do
     if ! ( cd "$TMP" && timeout 300 "$LYXC" --std-path="$ROOT" $tg $f.lyx -o "$TMP/${f}_$t" ) >"$TMP/${f}_$t.log" 2>&1; then
       nok "[$t] $f: uebersetzt nicht: $(tail -3 "$TMP/${f}_$t.log")"; continue; fi
     aus="$( ( ulimit -v 400000; timeout 60 $run "$TMP/${f}_$t" ) 2>&1 | tr -d '\n')"
