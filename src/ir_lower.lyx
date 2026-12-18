@@ -1671,6 +1671,8 @@ pub type IRLower = class {
   _tregCnt:   int64;    // [] nodeCount
   _tregIdx:   int64;    // [] lokaler Node-Index des NK_TYPE_DECL im Modul
   _tregNameP: int64;    // [] absoluter Pointer auf Klassennamen
+  irTypUmbTab: int64;   // #3530: umbenannte private Typen, 48 Byte je Eintrag
+  irTypUmbN:   int64;
   _tregNameL: int64;    // [] Namenslänge
   _tregN:     int64;    // Anzahl Einträge
   _tregCap:   int64;    // Kapazität
@@ -2111,6 +2113,8 @@ self.irAliasRuf := 0;
     while dbI < self.doneCap { poke8(self.doneBuf + dbI, 0); dbI := dbI + 1; }
     self._tregCap := 1024;
     self._tregN := 0;
+    self.irTypUmbTab := alloc(256 * 48);
+    self.irTypUmbN := 0;
     self._resAbstrakt := 0;      // #2728
     self._resAbstrKlP := 0;
     self._resAbstrKlL := 0;
@@ -5774,7 +5778,7 @@ self.irAliasRuf := 0;
           // Der Empfaenger wird in JEDEM Fall ausgewertet — er kann Wirkung
           // haben (`liste.Kopf().ClassName()`).
           var cnSelf: int64 := self.lowerExpr(mcBaseNode);
-          var cnStat: int64 := self.irAddString(mcCName, mcCNameL);
+          var cnStat: int64 := self._irTypKlartext(mcCName as int64, mcCNameL);
           if cnVmt == 0 {
             self.irAddInstrDirect(IRO_CONST_STR, mcDest, -1, -1, cnStat);
             return mcDest;
@@ -5796,8 +5800,8 @@ self.irAliasRuf := 0;
               self.irAddInstrDirect(IRO_CMP_EQ, cnCmp, cnTid, cnC, 0);
               var cnNext: int64 := self.genLabel();
               self.irEmitBrFalse(cnCmp, cnNext);
-              var cnOff: int64 := self.irAddString(peek64(self._tregNameP + cnI * 8) as pchar,
-                                                   peek64(self._tregNameL + cnI * 8));
+              var cnOff: int64 := self._irTypKlartext(peek64(self._tregNameP + cnI * 8),
+                                                      peek64(self._tregNameL + cnI * 8));
               self.irAddInstrDirect(IRO_CONST_STR, mcDest, -1, -1, cnOff);
               self.irEmitJmp(cnEnd);
               self.irEmitLabel(cnNext);
@@ -13410,6 +13414,73 @@ self.irAliasRuf := 0;
   // WP-XMOD-OOP: globales Type-Registry (cross-module type-ids)
   // ==================================================================
 
+  // #3530: Ein privater Typ mit Methoden, dessen Name schon registriert ist
+  // (Hauptmodul zuerst), heisst in SEINER Unit "unit#Name" -- sonst teilen sich
+  // beide Registry-Platz und Methodenmarken "Name_Methode". Dieselbe Regel wie
+  // cg_privTypKollidiert auf x86. Vorgemerkt wird hier, umbenannt in
+  // _irTypUmbAnwenden (der Rumpfdurchgang parst die Unit ein zweites Mal).
+  fn _irTypUmbMerke(d: int64, unitP: int64, unitL: int64) {
+    if unitP == 0 || self.irTypUmbN >= 256 { return; }
+    if self.nodeIsPub(d) != 0 || self.nodeC1(d) < 0 { return; }
+    if (self.nodeIVal(d) & (2 | 32)) != 0 { return; }
+    var nl: int64 := self.nodeSLen(d);
+    if self._tregFind(self.nodeSVal(d), nl) < 0 { return; }
+    var neu: int64 := alloc(unitL + 1 + nl + 1);
+    memcpy(neu, unitP, unitL);
+    poke8(neu + unitL, 35);   // '#'
+    memcpy(neu + unitL + 1, self.nodeSVal(d) as int64, nl);
+    poke8(neu + unitL + 1 + nl, 0);
+    var e: int64 := self.irTypUmbTab + self.irTypUmbN * 48;
+    poke64(e, unitP);
+    poke64(e + 8, unitL);
+    poke64(e + 16, self.nodeSVal(d) as int64);
+    poke64(e + 24, nl);
+    poke64(e + 32, neu);
+    poke64(e + 40, unitL + 1 + nl);
+    self.irTypUmbN := self.irTypUmbN + 1;
+  }
+
+  // #3530: alle Nennungen der vorgemerkten Typen in der AKTUELLEN Knotentabelle.
+  // Bezeichner (`Name.M()`) nur, wenn die Unit keine Variable dieses Namens hat.
+  fn _irTypUmbAnwenden(unitP: int64, unitL: int64) {
+    var i: int64 := 0;
+    while i < self.irTypUmbN {
+      var e: int64 := self.irTypUmbTab + i * 48;
+      i := i + 1;
+      if _irNameGleich(peek64(e) as pchar, peek64(e + 8), unitP as pchar, unitL) != 0 {
+        var ap: pchar := peek64(e + 16) as pchar;
+        var al: int64 := peek64(e + 24);
+        var wert: int64 := 0;
+        var k: int64 := 0;
+        while k < self.nodeCount {
+          var kk: int64 := self.nodeKind(k);
+          if (kk == NK_VAR_DECL || kk == NK_PARAM || kk == NK_CON_DECL)
+             && self.seq(self.nodeSVal(k), self.nodeSLen(k), ap, al) { wert := 1; }
+          k := k + 1;
+        }
+        k := 0;
+        while k < self.nodeCount {
+          var kn: int64 := self.nodeKind(k);
+          if kn == NK_TYPE_NAME || kn == NK_NEW || kn == NK_TYPE_DECL || (kn == NK_IDENT && wert == 0) {
+            if self.seq(self.nodeSVal(k), self.nodeSLen(k), ap, al) {
+              poke64(self.nodeOff(k) + NODE_OFF_SVAL, peek64(e + 32) - (self.src as int64));
+              poke64(self.nodeOff(k) + NODE_OFF_SLEN, peek64(e + 40));
+            }
+          }
+          k := k + 1;
+        }
+      }
+    }
+  }
+
+  // #3530: ClassName() nennt den geschriebenen Namen, nicht "unit#Name".
+  fn _irTypKlartext(np: int64, nl: int64): int64 {
+    var ab: int64 := 0;
+    var i: int64 := 0;
+    while i < nl { if peek8(np + i) == 35 { ab := i + 1; } i := i + 1; }
+    return self.irAddString((np + ab) as pchar, nl - ab);
+  }
+
   // Registriert den NK_TYPE_DECL `idx` des AKTUELLEN Modul-Kontexts (self.src/nodes/nodeCount
   // müssen gesetzt sein). Dedup nach Name (eine Klasse ist in genau einem Modul definiert).
   fn _tregRegister(idx: int64): void {
@@ -17110,6 +17181,14 @@ self.irAliasRuf := 0;
         var svSrc: pchar := self.src; var svNodes: int64 := self.nodes; var svCnt: int64 := self.nodeCount;
         self.src := mSrc as pchar; self.nodes := mNodes; self.nodeCount := mCnt;
         var dc: int64 := mHead;
+        if peek64(wlNurDekl + (wlR - 1) * 8) == 0 {   // #3530, vor dem Registrieren
+          while dc >= 0 {
+            if self.nodeKind(dc) == NK_TYPE_DECL { self._irTypUmbMerke(dc, mTag, mTagL); }
+            dc := self.nodeNext(dc);
+          }
+          self._irTypUmbAnwenden(mTag, mTagL);
+          dc := mHead;
+        }
         while dc >= 0 {
           // WP-XMOD-OOP: jeden NK_TYPE_DECL dieses Moduls global registrieren (stabile type-id).
           if self.nodeKind(dc) == NK_TYPE_DECL { self._tregRegister(dc); }
@@ -17794,6 +17873,7 @@ self.irAliasRuf := 0;
             self.src       := impP.src;
             self.nodes     := impP.nodes;
             self.nodeCount := impP.nodeCount;
+            self._irTypUmbAnwenden(impModName as int64, impModLen);   // #3530
             // #1727: ab hier gilt der Erreichbarkeitsfilter.
             var impSavedModus: int64 := self.nurErreichbar;
             self.nurErreichbar := 1;
