@@ -19,14 +19,22 @@
 #   smtps          SMTP, TLS vom ersten Byte an (465)
 #   smtp_starttls  SMTP, STARTTLS wird mit 220 beantwortet
 #   smtp_starttls_no  STARTTLS wird mit 454 abgewiesen
+#   smtps_auth     SMTP mit AUTH PLAIN (#3491)
+#   smtps_auth_login  nur AUTH LOGIN, PLAIN wird mit 504 abgewiesen
+#   smtp_starttls_auth  STARTTLS; MAIL vor AUTH wird mit 530 abgewiesen
+#   imaps_haengt   IMAP, LOGIN bekommt nie eine Schlusszeile
+#   stumm          antwortet nie
 #
 # Aufruf: mail_tls_server_3456.py MODUS PORTDATEI LOGDATEI CERT KEY
 # Die TLS-Verschluesselung laeuft ueber MemoryBIO, damit die rohen Bytes des
 # Clients mitgeschrieben werden koennen, bevor sie entschluesselt werden.
+import base64
 import socket
 import ssl
 import sys
+import time
 
+USER = b"user@example.com"
 PASS = b"geheim-3456"
 MARKER = b"NACHRICHT-3456"
 RAW = bytearray()
@@ -116,7 +124,7 @@ class Kanal:
 
 
 def imap(k, modus, ctx, log):
-    if modus == "imaps" and not k.handshake(ctx):
+    if modus.startswith("imaps") and not k.handshake(ctx):
         log("TLS fehler=handshake")
         return
     k.send(b"* OK fake imap ready\r\n")
@@ -141,6 +149,8 @@ def imap(k, modus, ctx, log):
             if not k.handshake(ctx):
                 log("TLS fehler=handshake")
                 return
+        elif verb == b"LOGIN" and modus == "imaps_haengt":
+            k.send(b"* OK still working\r\n")  # nie eine Schlusszeile
         elif verb == b"LOGIN":
             log(f"LOGIN_PASS_SEEN={PASS in zeile} tls={k.tls_aktiv()}")
             k.send(tag + b" OK LOGIN completed\r\n")
@@ -152,11 +162,12 @@ def imap(k, modus, ctx, log):
 
 
 def smtp(k, modus, ctx, log):
-    if modus == "smtps" and not k.handshake(ctx):
+    if modus.startswith("smtps") and not k.handshake(ctx):
         log("TLS fehler=handshake")
         return
     k.send(b"220 fake smtp ready\r\n")
     in_daten = False
+    angemeldet = modus != "smtp_starttls_auth"
     while True:
         zeile = k.linie()
         if zeile is None:
@@ -169,8 +180,26 @@ def smtp(k, modus, ctx, log):
             continue
         verb = zeile.split(b" ", 1)[0].upper()
         log(f"CMD {verb.decode(errors='replace')} tls={k.tls_aktiv()}")
-        if verb == b"EHLO":
-            k.send(b"250-fake\r\n250 STARTTLS\r\n")
+        if verb == b"AUTH":
+            teile = zeile.split(b" ")
+            if teile[1] == b"PLAIN" and modus != "smtps_auth_login":
+                gut = base64.b64decode(teile[2], validate=True) == b"\0" + USER + b"\0" + PASS
+            elif teile[1] == b"LOGIN" and modus == "smtps_auth_login":
+                k.send(b"334 VXNlcm5hbWU6\r\n")
+                u = base64.b64decode(k.linie(), validate=True)
+                k.send(b"334 UGFzc3dvcmQ6\r\n")
+                gut = base64.b64decode(k.linie(), validate=True) == PASS and u == USER
+            else:
+                k.send(b"504 mechanism not supported\r\n")
+                continue
+            log(f"AUTH {teile[1].decode()} gut={gut}")
+            angemeldet = angemeldet or gut
+            k.send(b"235 ok\r\n" if gut else b"535 bad credentials\r\n")
+        elif verb == b"EHLO":
+            # Mehrzeilig und in zwei Segmenten: der Client muss bis zur Schlusszeile lesen.
+            k.send(b"250-fake\r\n")
+            time.sleep(0.2)
+            k.send(b"250 STARTTLS\r\n")
         elif verb == b"STARTTLS":
             if modus == "smtp_starttls_no":
                 k.send(b"454 TLS not available\r\n")
@@ -179,6 +208,8 @@ def smtp(k, modus, ctx, log):
             if not k.handshake(ctx):
                 log("TLS fehler=handshake")
                 return
+        elif verb == b"MAIL" and not angemeldet:
+            k.send(b"530 authentication required\r\n")
         elif verb == b"DATA":
             in_daten = True
             k.send(b"354 go ahead\r\n")
@@ -216,7 +247,14 @@ def main():
     conn.settimeout(20)
     k = Kanal(conn)
     try:
-        if modus.startswith("smtp"):
+        if modus == "stumm":  # nimmt an, liest, antwortet nie (auch kein Handschlag)
+            conn.settimeout(60)
+            while True:
+                d = conn.recv(65536)
+                if not d:
+                    break
+                RAW.extend(d)
+        elif modus.startswith("smtp"):
             smtp(k, modus, ctx, log)
         else:
             imap(k, modus, ctx, log)

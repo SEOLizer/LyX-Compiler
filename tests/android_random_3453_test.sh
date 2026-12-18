@@ -60,6 +60,33 @@ else
   fi
 fi
 
+# #3491: Fehlschlag (ulimit -n 3: open() scheitert) liefert keinen stillen Wert 0.
+cat > "$TMP/f.lyx" <<'EOF'
+import std.io;
+import std.android.random;
+import std.result;
+pub fn main(argc: int64, argv: pchar): int64 {
+  var r: ResultInt64 := AndroidRandomTryInt64();
+  if (r.success) { PrintStr("try=true "c); } else { PrintStr("try=false "c); }
+  PrintInt(r.value);
+  PrintStr("\n"c);
+  var v: int64 := AndroidRandomInt64();
+  PrintStr("WEITER\n"c);
+  return 0;
+}
+EOF
+if ! "$LYXC" --std-path=. "$TMP/f.lyx" -o "$TMP/f" > "$TMP/f.log" 2>&1; then
+  nok "uebersetzt nicht -- $(grep -m1 -i error "$TMP/f.log")"
+else
+  OUT="$( (ulimit -c 0; timeout 10 bash -c 'ulimit -n 3; exec "$1"' _ "$TMP/f") 2>&1 )"; RC=$?
+  if grep -q "try=false 0" <<<"$OUT"; then ok "#3491: Try meldet den Fehlschlag"; else nok "#3491: Try (rc=$RC: $OUT)"; fi
+  if [ "$RC" -ne 0 ] && grep -q "nicht lesbar" <<<"$OUT" && ! grep -q WEITER <<<"$OUT"; then
+    ok "#3491: AndroidRandomInt64 bricht ab (rc=$RC)"
+  else
+    nok "#3491: AndroidRandomInt64 lief weiter (rc=$RC: $OUT)"
+  fi
+fi
+
 echo
 echo "--- $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ] || exit 1
