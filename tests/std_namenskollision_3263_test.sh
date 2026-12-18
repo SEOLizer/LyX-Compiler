@@ -18,6 +18,10 @@ set -u
 export LC_ALL=C   # sort und comm muessen dieselbe Ordnung benutzen
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
+# Die Probe uebersetzt alle std-Units in EINEM Aufruf: allein 33 s (2026-12-18), im parallelen Volllauf
+# mehr. Das Vorgabelimit des Guards (60 s) schnitt sie ab und der Test las die abgeschnittene
+# Kollisionsliste als "bekannte Kollision verschwunden" (rot nur unter Last, einmal je Volllauf).
+LYXC_VM_KB=$(( 8 * 1024 * 1024 )); LYXC_TIMEOUT=900
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
 BEKANNT="$(dirname "$0")/std_kollisionen_bekannt.txt"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
@@ -33,6 +37,7 @@ anzahl=$(grep -c '^import ' "$TMP/probe.lyx")
 
 ( cd "$ROOT" && ulimit -v 8000000; timeout 900 "$LYXC" "$TMP/probe.lyx" --std-path=. -o "$TMP/probe" ) > "$TMP/out.txt" 2>&1
 rc=$?
+if [ $rc -eq 124 ]; then no "Probe ($anzahl Units): Zeitueberschreitung -- Kollisionsliste unvollstaendig, kein Urteil"; echo "--- $PASS PASS, $FAIL FAIL"; exit 1; fi
 if [ $rc -ge 128 ]; then no "Probe ($anzahl Units): Absturz rc=$rc"; echo "--- $PASS PASS, $FAIL FAIL"; exit 1; fi
 
 # Gemeldete Kollisionen als "Name A B" mit A<B, sortiert und ohne Dubletten
