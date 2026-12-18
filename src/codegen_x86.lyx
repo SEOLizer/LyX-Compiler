@@ -1999,6 +1999,9 @@ pub type Codegen = class {
 
   // WP-MEM-05: top-level AST head for default-param lookup in cg_genCall
   topLevelHead: int64;
+  cgMainHead: int64;    // #3478: Hauptmodul (Kopf, Knoten, Quelle) fuer cg_privTypKollidiert
+  cgMainNodes: int64;
+  cgMainSrc: pchar;
   // #1252: geordnete Argumentliste eines Aufrufs mit benannten Argumenten UND
   // einer Luecke, die ein Vorgabewert schliesst. Sie entsteht nur fuer diesen
   // Fall; jeder andere Aufruf laeuft weiter ueber die Knotenkette.
@@ -13248,6 +13251,12 @@ pub type Codegen = class {
   }
 
   fn cg_findClass(name: pchar, nameLen: int64): int64 {
+    var pvT: int64 := self.cg_privIdx(name, nameLen);   // #3478
+    if (pvT >= 0) {
+      var pb: int64 := self.cgUnitPrivVTab + pvT * 32;
+      name := peek64(pb + 16) as pchar;
+      nameLen := peek64(pb + 24);
+    }
     // #2176/#2309: letzte Antwort, Schluessel Zeiger + Laenge + classCount.
     // Der Merker bleibt VOR dem Index: er vergleicht drei Maschinenworte und
     // ist damit billiger als jeder Hash ueber den Namen. Er traegt genau den
@@ -15694,8 +15703,12 @@ pub type Codegen = class {
       self.classCap := nc;
     }
     var base: int64 := self.classLayouts + self.classCount * CG_CLASS_SZ;
-    poke64(base,      sName as int64);
-    poke64(base + CG_PATCH_OFF_NAMEPTR,  sLen);
+    var sAb: int64 := sName as int64;
+    var sAbL: int64 := sLen;
+    var sPv: int64 := self.cg_privIdx(sName, sLen);   // #3478
+    if (sPv >= 0) { sAb := peek64(self.cgUnitPrivVTab + sPv * 32 + 16); sAbL := peek64(self.cgUnitPrivVTab + sPv * 32 + 24); }
+    poke64(base,      sAb);
+    poke64(base + CG_PATCH_OFF_NAMEPTR,  sAbL);
     poke64(base + CG_CLASS_OFF_FIELDSPTR, flds);
     poke64(base + CG_CLASS_OFF_FIELDCNT, cnt);
     poke64(base + CG_CLASS_OFF_VMTOFF,   -1);
@@ -21531,6 +21544,31 @@ pub type Codegen = class {
   // Nur die oberste Ebene: ein `var` in einem Rumpf ist ein Local. Die Marke
   // wird einmal gebildet und haengt am Eintrag — die Uebersetzung unten
   // laeuft bei jedem Tabellenzugriff.
+  // #3478: privates, methodenloses Struct einer Unit, dessen Name schon eine andere
+  // Klasse oder ein Typ des Hauptmoduls traegt. Es bekommt dieselbe Unit-Marke wie
+  // private Modulvariablen (cg_findClass uebersetzt) -- sonst gewann das erste Layout
+  // und das eigene `Knoten {a, b}` des Verbrauchers verschwand still.
+  // Typen MIT Methoden behalten den Namen (ihre Sprungmarken heissen nach ihm).
+  fn cg_privTypKollidiert(ni: int64): int64 {
+    var k: int64 := self.cg_nkind(ni);
+    if (k != CGN_STRUCT_DECL && k != CGN_TYPE_DECL) { return 0; }
+    if (peek64(self.cg_noff(ni) + CG_OFF_ISPUB) != 0 || self.cg_nc1(ni) != -1 || self.cg_nc2(ni) >= 0) { return 0; }
+    if (k == CGN_TYPE_DECL && (self.cg_nival(ni) & (2 | 32)) != 0) { return 0; }
+    var nm: pchar := self.cg_nsval(ni);
+    var nl: int64 := self.cg_nslen(ni);
+    if (self.cg_findClassLinear(nm, nl) >= 0) { return 1; }
+    var cur: int64 := self.cgMainHead;
+    while (cur >= 0) {
+      // Knoten des Hauptmoduls liegen in seiner Tabelle, nicht in der laufenden
+      var o: int64 := self.cgMainNodes + cur * 88;
+      var mk: int64 := peek64(o + CG_OFF_KIND);
+      if ((mk == CGN_STRUCT_DECL || mk == CGN_TYPE_DECL) && peek64(o + CG_OFF_SLEN) == nl
+          && self.cg_seq((self.cgMainSrc as int64 + peek64(o + CG_OFF_SVAL)) as pchar, nl, nm, nl) != 0) { return 1; }
+      cur := peek64(o + CG_OFF_NEXT);
+    }
+    return 0;
+  }
+
   fn cg_unitPrivVCollect(head: int64) {
     self.cgUnitPrivVTab := 0;
     self.cgUnitPrivVCnt := 0;
@@ -21539,7 +21577,8 @@ pub type Codegen = class {
     var cur: int64 := head;
     while (cur >= 0) {
       var k: int64 := self.cg_nkind(cur);
-      if ((k == CGN_VAR_DECL || k == CGN_CON_DECL) && peek64(self.cg_noff(cur) + CG_OFF_ISPUB) == 0) { n := n + 1; }
+      if (((k == CGN_VAR_DECL || k == CGN_CON_DECL) && peek64(self.cg_noff(cur) + CG_OFF_ISPUB) == 0)
+          || self.cg_privTypKollidiert(cur) != 0) { n := n + 1; }
       cur := self.cg_nnext(cur);
     }
     if (n == 0) { return; }
@@ -21547,7 +21586,8 @@ pub type Codegen = class {
     cur := head;
     while (cur >= 0) {
       var k2: int64 := self.cg_nkind(cur);
-      if ((k2 == CGN_VAR_DECL || k2 == CGN_CON_DECL) && peek64(self.cg_noff(cur) + CG_OFF_ISPUB) == 0) {
+      if (((k2 == CGN_VAR_DECL || k2 == CGN_CON_DECL) && peek64(self.cg_noff(cur) + CG_OFF_ISPUB) == 0)
+          || self.cg_privTypKollidiert(cur) != 0) {
         var lc: int64 := alloc(8);
         var mk: int64 := self.cg_unitPrivMangle(self.cg_nsval(cur), self.cg_nslen(cur), lc);
         var b: int64 := self.cgUnitPrivVTab + self.cgUnitPrivVCnt * 32;
@@ -41769,6 +41809,7 @@ pub type Codegen = class {
     self.cg_genFsPathSection();    // #1173: fs-Pfad-Strings in Datensektion
     self.cg_emitProxyLoop();       // WP-R11: Proxy-Kind-Loop-Code in Codesektion (vor main)
     var miStartHaupt: int64 := self.miPendN;   // #2136
+    self.cgMainHead := head; self.cgMainNodes := self.pNodes; self.cgMainSrc := self.pSrc;   // #3478
     self.cg_genFile(head);
     // #2136: die Anfangswerte des Hauptmoduls, danach die Sammelfunktion —
     // alle Units sind jetzt eingelesen.
