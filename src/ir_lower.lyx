@@ -12412,6 +12412,10 @@ self.irAliasRuf := 0;
   fn _hasVmt(typeDecl: int64): int64 {
     var tc: int64 := typeDecl;
     while tc >= 0 {
+      // #3475: Klasse einer Vererbungskette -> type-id, auch ohne virtuelle
+      // Methode. Dieselbe Bedingung wie cg_inKette (x86).
+      if self.nodeKind(tc) == NK_TYPE_DECL && (self.nodeIVal(tc) & (16 | 32)) == 0
+         && (self.nodeC2(tc) >= 0 || pKetteHat(self.nodeSVal(tc), self.nodeSLen(tc)) != 0) { return 1; }
       // #1773: Eine Klasse mit `implements` braucht die type-id genauso — der
       // Aufruf ueber den Interface-Typ kennt die wirkliche Klasse nur daraus.
       // Die Methoden brauchen dafuer KEIN `virtual`; die Zusage steckt im
@@ -13382,6 +13386,7 @@ self.irAliasRuf := 0;
     // WP-F64: war STUB (dest uninitialisiert → Garbage bei `x as T`). Jetzt: f64↔int echt
     // konvertieren (FTOI/ITOF), gleiche Repräsentationsklasse = pass-through (int↔int, ptr-casts).
     var src: int64 := self.lowerExpr(self.nodeC0(expr));
+    self._castPruefen(expr, src);   // #3475
     var tt: int64 := self.nodeC1(expr);
     var tgtF64: int64 := 0;
     if tt >= 0 { tgtF64 := self._istGleitTypName(self.nodeSVal(tt), self.nodeSLen(tt)); }
@@ -18303,6 +18308,107 @@ self.irAliasRuf := 0;
     return dest;
   }
   
+  // desc[g] = 1, wenn Registry-Eintrag g das Ziel tg ist oder davon erbt. Die
+  // Basiskette geht ueber den Modulkontext des Eintrags (#1998, wie
+  // _tregHasVmtG): die Basis steht oft in einer anderen Unit. Der Aufrufer
+  // gibt n*8+8 Byte wieder frei.
+  fn _irNachfahren(tg: int64): int64 {
+    var n: int64 := self._tregN;
+    var desc: int64 := alloc(n * 8 + 8);
+    var gi: int64 := 0;
+    while gi < n {
+      var cur: int64 := gi;
+      var dsc: int64 := 0;
+      while cur >= 0 {
+        if cur == tg { dsc := 1; cur := 0 - 1; }
+        else {
+          var sS: pchar := self.src; var sN: int64 := self.nodes; var sC: int64 := self.nodeCount;
+          self.src := peek64(self._tregSrc + cur * 8) as pchar; self.nodes := peek64(self._tregNodes + cur * 8); self.nodeCount := peek64(self._tregCnt + cur * 8);
+          var bpn: int64 := self.nodeC2(peek64(self._tregIdx + cur * 8));
+          var bnP: pchar := 0 as pchar;
+          var bnL: int64 := 0;
+          if bpn >= 0 { bnP := self.nodeSVal(bpn); bnL := self.nodeSLen(bpn); }
+          self.src := sS; self.nodes := sN; self.nodeCount := sC;
+          if bpn < 0 { cur := 0 - 1; } else { cur := self._tregFind(bnP, bnL); }
+        }
+      }
+      poke64(desc + gi * 8, dsc);
+      gi += 1;
+    }
+    return desc;
+  }
+
+  // r := 1, wenn die type-id in obj[0] (v nicht null) zu `desc` gehoert.
+  // Benutzt von `is` und der `as`-Pruefung; x86: cg_emitIstNachfahre.
+  fn _irIstNachfahre(v: int64, desc: int64, r: int64) {
+    var tid: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_LOAD_FIELD, tid, v, 0, 0);
+    var gi: int64 := 0;
+    while gi < self._tregN {
+      if self._tregHasVmtG(gi) != 0 && peek64(desc + gi * 8) != 0 {
+        var cC: int64 := self.allocTemp();
+        self.irAddInstrDirect(IRO_CONST_INT, cC, -1, -1, gi);
+        var cmpT: int64 := self.allocTemp();
+        self.irAddInstrDirect(IRO_CMP_EQ, cmpT, tid, cC, 0);
+        var nxt: int64 := self.genLabel();
+        self.irEmitBrFalse(cmpT, nxt);
+        self.irAddInstrDirect(IRO_CONST_INT, r, -1, -1, 1);
+        self.irEmitLabel(nxt);
+      }
+      gi += 1;
+    }
+  }
+
+  // #3475: `x as K` in einer Vererbungskette prueft zur Laufzeit. Dieselbe
+  // Bedingung wie cg_emitCastPruefung (x86): Upcast, null und Quellen ohne
+  // Klasse bleiben frei. Ziele ohne IRO_PANIC (xtensa, arm-cm) pruefen nicht.
+  fn _castPruefen(expr: int64, v: int64) {
+    if IrOvfZielUnterstuetzt(self.target) == 0 { return; }
+    var tnode: int64 := self.nodeC1(expr);
+    if tnode < 0 { return; }
+    var tg: int64 := self._tregFind(self.nodeSVal(tnode), self.nodeSLen(tnode));
+    if self._tregHasVmtG(tg) == 0 { return; }
+    var recv: int64 := self.nodeC0(expr);
+    var stn: int64 := self._baseTypeNode(recv);
+    var sg: int64 := 0 - 1;
+    if stn >= 0 { sg := self._tregFind(self.nodeSVal(stn), self.nodeSLen(stn)); }
+    else if self._exprKlasse(recv) != 0 { sg := self._tregFind(self._ekP, self._ekL); }
+    if self._tregHasVmtG(sg) == 0 { return; }
+    var desc: int64 := self._irNachfahren(tg);
+    // Upcast: die Quelle ist selbst schon ein Nachfahre des Ziels.
+    var frei: int64 := peek64(desc + sg * 8);
+    if frei == 0 && pKetteHat(self.nodeSVal(tnode), self.nodeSLen(tnode)) == 0 {
+      var sS: pchar := self.src; var sN: int64 := self.nodes; var sC: int64 := self.nodeCount;
+      self.src := peek64(self._tregSrc + tg * 8) as pchar; self.nodes := peek64(self._tregNodes + tg * 8); self.nodeCount := peek64(self._tregCnt + tg * 8);
+      if self.nodeC2(peek64(self._tregIdx + tg * 8)) < 0 { frei := 1; }
+      self.src := sS; self.nodes := sN; self.nodeCount := sC;
+    }
+    if frei == 0 {
+      var done: int64 := self.genLabel();
+      var fehl: int64 := self.genLabel();
+      var zero: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_CONST_INT, zero, -1, -1, 0);
+      var isNull: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_CMP_EQ, isNull, v, zero, 0);
+      var nonNull: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_CMP_EQ, nonNull, isNull, zero, 0);
+      self.irEmitBrFalse(nonNull, done);   // null as K bleibt null
+      var r: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_CONST_INT, r, -1, -1, 0);
+      self._irIstNachfahre(v, desc, r);
+      self.irEmitBrFalse(r, fehl);
+      self.irEmitJmp(done);
+      self.irEmitLabel(fehl);
+      var mt: pchar := "invalid cast\n"c;
+      var moff: int64 := self.irAddString(mt, StrLen(mt));
+      var msg: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_CONST_STR, msg, -1, -1, moff);
+      self.irAddInstrDirect(IRO_PANIC, -1, msg, -1, 0);
+      self.irEmitLabel(done);
+    }
+    free(desc, self._tregN * 8 + 8);
+  }
+
   // #3235: `x is T` auf dem IR-Weg -- dieselbe Antwort wie x86 (cg_genExpr,
   // CGN_IS_EXPR, #1094). Klasse mit type-id im Empfaenger (obj[0], Registry-Index,
   // siehe lowerNew) und Ziel mit type-id: Laufzeitpruefung gegen die Registry,
@@ -18361,31 +18467,8 @@ self.irAliasRuf := 0;
       EPrintStrLn("  Geprueft werden Klassen (zur Laufzeit) und eingebaute Typen (statisch)."c);
       exit(1);
     }
-    // desc[g] = 1, wenn Registry-Eintrag g das Ziel tg ist oder davon erbt. Die
-    // Basiskette geht ueber den Modulkontext des Eintrags (#1998, wie
-    // _tregHasVmtG): die Basis steht oft in einer anderen Unit.
     var n: int64 := self._tregN;
-    var desc: int64 := alloc(n * 8 + 8);
-    var gi: int64 := 0;
-    while gi < n {
-      var cur: int64 := gi;
-      var dsc: int64 := 0;
-      while cur >= 0 {
-        if cur == tg { dsc := 1; cur := 0 - 1; }
-        else {
-          var sS: pchar := self.src; var sN: int64 := self.nodes; var sC: int64 := self.nodeCount;
-          self.src := peek64(self._tregSrc + cur * 8) as pchar; self.nodes := peek64(self._tregNodes + cur * 8); self.nodeCount := peek64(self._tregCnt + cur * 8);
-          var bpn: int64 := self.nodeC2(peek64(self._tregIdx + cur * 8));
-          var bnP: pchar := 0 as pchar;
-          var bnL: int64 := 0;
-          if bpn >= 0 { bnP := self.nodeSVal(bpn); bnL := self.nodeSLen(bpn); }
-          self.src := sS; self.nodes := sN; self.nodeCount := sC;
-          if bpn < 0 { cur := 0 - 1; } else { cur := self._tregFind(bnP, bnL); }
-        }
-      }
-      poke64(desc + gi * 8, dsc);
-      gi += 1;
-    }
+    var desc: int64 := self._irNachfahren(tg);
     var sDesc: int64 := 0;
     if sg >= 0 { sDesc := peek64(desc + sg * 8); }
     // Empfaenger auswerten -- auch im statisch entschiedenen Fall.
@@ -18410,22 +18493,7 @@ self.irAliasRuf := 0;
     self.irEmitBrFalse(nonNull, done);   // null ist nie ein T
     if self._tregHasVmtG(tg) != 0 && self._tregHasVmtG(sg) != 0 {
       // Laufzeitpruefung: obj[0] ist der Registry-Index der tatsaechlichen Klasse.
-      var tid: int64 := self.allocTemp();
-      self.irAddInstrDirect(IRO_LOAD_FIELD, tid, v, 0, 0);
-      gi := 0;
-      while gi < n {
-        if self._tregHasVmtG(gi) != 0 && peek64(desc + gi * 8) != 0 {
-          var cC: int64 := self.allocTemp();
-          self.irAddInstrDirect(IRO_CONST_INT, cC, -1, -1, gi);
-          var cmpT: int64 := self.allocTemp();
-          self.irAddInstrDirect(IRO_CMP_EQ, cmpT, tid, cC, 0);
-          var nxt: int64 := self.genLabel();
-          self.irEmitBrFalse(cmpT, nxt);
-          self.irAddInstrDirect(IRO_CONST_INT, r, -1, -1, 1);
-          self.irEmitLabel(nxt);
-        }
-        gi += 1;
-      }
+      self._irIstNachfahre(v, desc, r);
     } else if sDesc != 0 {
       // Kein polymorpher Fall: die statische Antwort (Vererbungsweg).
       self.irAddInstrDirect(IRO_CONST_INT, r, -1, -1, 1);

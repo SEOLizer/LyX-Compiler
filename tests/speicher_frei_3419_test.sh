@@ -199,10 +199,9 @@ schranke x86_64 - "$T/thr4.lyx" thr4 5000 "5000
 fi
 
 # ---------------------------------------------------------------- Punkt 1 ----
-# Downcast: ein Objekt ohne VMT traegt keine Kennung, `dispose (b as Gross)` legte den
-# kleinen Block in die Freiliste der GROSSEN Klasse -- das naechste `new Gross` schrieb
-# dann in den Nachbarn. Jetzt kommt ein Block, dessen Groesse der Cast nicht verbuergt,
-# nirgends in eine Freiliste. Gegenseite: Upcast und gleiche Klasse recyceln weiter.
+# Downcast: `dispose (b as Gross)` legte den kleinen Block in die Freiliste der GROSSEN
+# Klasse -- das naechste `new Gross` schrieb dann in den Nachbarn. Seit #3475 bricht
+# schon der falsche Cast ab. Gegenseite: Upcast und gleiche Klasse recyceln weiter.
 TYP='type Basis = class { x: int64; fn Create() { self.x := 1; } };
 type Gross = class extends Basis { a: int64; b: int64; c: int64; d: int64; e: int64; fn Create() { self.x := 2; } };
 type Nachbar = class { v: int64; w: int64; fn Create() { self.v := 111; self.w := 222; } };
@@ -247,9 +246,10 @@ for z in x86_64:- arm64:"${QEMU_ARM64:-}" riscv64:"${QEMU_RISCV64:-}"; do
   if [ -z "$em" ]; then echo "HINWEIS: kein qemu fuer $tz -- Punkt 1 dort nicht gemessen"; continue; fi
   for n in dc_var:"Cast in Variable" dc_cast:"Cast als Operand" dc_zuw:"Cast in Zuweisung"; do
     nm="${n%%:*}"; be="${n#*:}"
-    lauf "$tz" "$em" "$T/$nm.lyx" "$nm" || { nok "Downcast $be [$tz]" "$AUS"; continue; }
-    [ "$AUS" = "111
-222" ] && ok "Downcast $be [$tz]: Nachbar unberuehrt" || nok "Downcast $be [$tz]" "Nachbar: '$AUS'"
+    # #3475: der falsche Downcast scheitert jetzt an der Pruefung, bevor
+    # dispose ueberhaupt laeuft.
+    lauf "$tz" "$em" "$T/$nm.lyx" "$nm"
+    echo "$AUS" | grep -qx "invalid cast" && ok "Downcast $be [$tz]: bricht laut ab" || nok "Downcast $be [$tz]" "'$AUS'"
   done
   lauf "$tz" "$em" "$T/dc_auf.lyx" dc_auf || { nok "Upcast [$tz]" "$AUS"; continue; }
   [ "$AUS" = "true
