@@ -1639,6 +1639,17 @@ pub type IRLower = class {
   _redN:        int64;
   _redList:     int64;
   _redBypass:   int64;
+  // #3487: --tmr-sweep=schleife auf arm64/riscv64 (0 = aus, sonst Periode).
+  _tmrPer:      int64;
+  // #3486: --mcdc-laufzeit auf arm64/riscv64. _mcBlob ist die Arena im selben Format wie
+  // auf x86 (doc/mcdc-format.md), _mcMap je Entscheidung (Schluessel, Nummer, Offset, n).
+  _mcOn:        int64;
+  _mcBlob:      int64;
+  _mcLen:       int64;
+  _mcMap:       int64;
+  _mcMapN:      int64;
+  _mcBlobRef:   int64;   // Index der (einzigen) CONST_STR-Anweisung, die am Ende den Blob bekommt
+  _mcPath:      int64;   // <-o>.mcdc (pchar)
   // Queue of pending specializations (#2125: Layout siehe PENDING_REC_*)
   pendingGenBuf:   int64;
   pendingGenCount: int64;
@@ -2059,6 +2070,10 @@ self.irAliasRuf := 0;
     self._redList := alloc(64 * 24);
     self._redN := 0;
     self._redBypass := 0;
+    self._tmrPer := 0;
+    self._mcOn := 0;
+    self._mcMapN := 0;
+    self._mcBlobRef := 0 - 1;
     self.pendingGenCap   := 16;
     self.pendingGenBuf   := alloc(16 * PENDING_REC_SIZE);
     self.pendingGenCount := 0;
@@ -2301,6 +2316,189 @@ self.irAliasRuf := 0;
     return endIdx;
   }
 
+  // #3487: periodischer Sweep, gleiche Zaehlung wie cg_tmrLoopSweep auf x86 (ein Zaehler je
+  // Programm, vor jeder Schleifenbedingung; die beiden muessen uebereinstimmen). Er liest jede
+  // @redundant-Lokale im Gueltigkeitsbereich durch den Voter, der heilt oder abbricht.
+  fn _tmrSweep() {
+    if (self._tmrPer == 0 || self._redN == 0) { return; }
+    var vM: int64 := self.tempCount;
+    var pM: int64 := self._slotTop();
+    var gi: int64 := self._versteckteGlobale("__lyx_tmr_sweep"c, 15);
+    var z: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_LOAD_GLOBAL, z, gi, -1, 0);
+    var z1: int64 := self._t1Rechnung(IRO_ADD, z, self._konst(1));
+    self.irAddInstrDirect(IRO_STORE_GLOBAL, gi, z1, -1, 0);
+    var lSkip: int64 := self.genLabel();
+    self.irEmitBrFalse(self._t1Rechnung(IRO_CMP_EQ, z1, self._konst(self._tmrPer)), lSkip);
+    self.irAddInstrDirect(IRO_STORE_GLOBAL, gi, self._konst(0), -1, 0);
+    var ri: int64 := 0;
+    while (ri < self._redN) {
+      self._redLoad(self.allocTemp(), peek64(self._redList + ri * 24));
+      ri += 1;
+    }
+    self.irEmitLabel(lSkip);
+    self._slotsFrei(vM, pM);
+  }
+
+  // ------------------------------------------------------------------
+  // #3486: MC/DC auf den IR-Zielen. Laufzeit = __lyx_mcdc_* (Lyx-Quelltext, von lyxc an das
+  // Programm angehaengt, src/mcdc_laufzeit.lyx); hier nur die Aufrufe und der Arena-Inhalt.
+  fn _mcRuf(np: pchar, nl: int64, a0: int64, a1: int64, a2: int64, cnt: int64): int64 {
+    var idx: int64 := self._findFuncIdxStill(np, nl);
+    if (idx < 0) { EPrintStr("ir_lower error: MC/DC-Laufzeit fehlt: "c); EPrintStrLn(np); exit(1); }
+    self._wantMarkieren(idx);
+    var base: int64 := self._irArgBlock(-1, cnt);
+    if (cnt > 0) { self.irAddInstrDirect(IRO_STORE_LOCAL, base, a0, -1, 0); }
+    if (cnt > 1) { self.irAddInstrDirect(IRO_STORE_LOCAL, base + 1, a1, -1, 0); }
+    if (cnt > 2) { self.irAddInstrDirect(IRO_STORE_LOCAL, base + 2, a2, -1, 0); }
+    var d: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_CALL, d, idx, base, cnt);
+    return d;
+  }
+
+  // Die Laufzeit selbst wird nicht vermessen und dumpt nicht vor ihrem eigenen exit(3).
+  fn _mcInLaufzeit(): bool {
+    if (self.curFunc < 0 || self.nodeSLen(self.curFunc) < 10) { return false; }
+    return self.seq(self.nodeSVal(self.curFunc), 10, "__lyx_mcdc", 10);
+  }
+
+  fn _mcDumpRuf() {
+    if (self._mcOn != 0 && !self._mcInLaufzeit()) { self._mcRuf("__lyx_mcdc_dump"c, 15, 0, 0, 0, 0); }
+  }
+
+  fn _mcLeaves(n: int64): int64 {
+    if (self.nodeKind(n) == NK_BINOP && (self.nodeIVal(n) == 85 || self.nodeIVal(n) == 86)) {
+      return self._mcLeaves(self.nodeC0(n)) + self._mcLeaves(self.nodeC1(n));
+    }
+    return 1;
+  }
+
+  // Block anlegen (einmal je Entscheidung): Kopf wie cg_mcdcBitmapOf auf x86, ohne
+  // Bedingungsnamen (im Format zulaessig). Liefert den Eintrag in _mcMap.
+  fn _mcBlock(stmt: int64, n: int64): int64 {
+    var key: int64 := self.nodeOff(stmt);
+    var i: int64 := 0;
+    while (i < self._mcMapN) {
+      if (peek64(self._mcMap + i * 32) == key) { return self._mcMap + i * 32; }
+      i += 1;
+    }
+    var nbytes: int64 := 2064;                       // n > 8: Anzahl, Ueberlauf, 256 Zeilen
+    if (n <= 8) { nbytes := (1 << (2 * n + 1)) / 8; if (nbytes < 8) { nbytes := 8; } }
+    var blen: int64 := 64 + nbytes;
+    if (self._mcMapN >= 8192 || self._mcLen + blen + 8 > 1048576) {
+      EPrintStrLn("error: --mcdc-laufzeit: Zeilenarena voll (1 MiB oder 8192 Entscheidungen)"c);
+      exit(1);
+    }
+    var bo: int64 := self._mcBlob + 8 + self._mcLen;   // +8: Laengenfeld vor der Arena
+    var x: int64 := self.nodeC0(stmt);
+    while (x >= 0 && peek64(self.nodeOff(x) + NODE_OFF_SVAL) <= 0 && self.nodeC0(x) >= 0) { x := self.nodeC0(x); }
+    poke32(bo, self._mcMapN);
+    poke32(bo + 4, self._lineOf(x));
+    poke32(bo + 8, n);
+    poke32(bo + 12, blen);
+    var fl: int64 := self.nodeSLen(self.curFunc);
+    if (fl > 47) { fl := 47; }
+    memcpy(bo + 16, self.nodeSVal(self.curFunc) as int64, fl);
+    var e: int64 := self._mcMap + self._mcMapN * 32;
+    poke64(e, key);
+    poke64(e + 8, self._mcMapN);
+    poke64(e + 16, self._mcLen + 64);
+    poke64(e + 24, n);
+    self._mcLen := self._mcLen + blen;
+    self._mcMapN := self._mcMapN + 1;
+    return e;
+  }
+
+  // Bedingung mit Kurzschluss auswerten; acc sammelt je Blatt "ausgewertet" und "wahr".
+  fn _mcVal(node: int64, acc: int64, res: int64, leaf: int64, n: int64): int64 {
+    if (self.nodeKind(node) == NK_BINOP && (self.nodeIVal(node) == 85 || self.nodeIVal(node) == 86)) {
+      var lEnd: int64 := self.genLabel();
+      var nxt: int64 := self._mcVal(self.nodeC0(node), acc, res, leaf, n);
+      var t: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_LOAD_LOCAL, t, res, -1, 0);
+      if (self.nodeIVal(node) == 85) { self.irEmitBrFalse(t, lEnd); }
+      else { self.irAddInstrDirect(IRO_BR_TRUE, -1, t, -1, lEnd); }
+      nxt := self._mcVal(self.nodeC1(node), acc, res, nxt, n);
+      self.irEmitLabel(lEnd);
+      return nxt;
+    }
+    var v: int64 := self._t1Rechnung(IRO_CMP_NEQ, self.lowerExpr(node), self._konst(0));
+    self.irAddInstrDirect(IRO_STORE_LOCAL, res, v, -1, 0);
+    var a: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_LOAD_LOCAL, a, acc, -1, 0);
+    a := self._t1Rechnung(IRO_OR, a, self._konst(1 << leaf));
+    a := self._t1Rechnung(IRO_OR, a, self._t1Rechnung(IRO_MUL, v, self._konst(1 << (n + leaf))));
+    self.irAddInstrDirect(IRO_STORE_LOCAL, acc, a, -1, 0);
+    return leaf + 1;
+  }
+
+  fn _mcZeile(e: int64, acc: int64, ergebnis: int64) {
+    var n: int64 := peek64(e + 24);
+    var a: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_LOAD_LOCAL, a, acc, -1, 0);
+    if (ergebnis != 0) { a := self._t1Rechnung(IRO_OR, a, self._konst(1 << (2 * n))); }
+    self._mcRuf("__lyx_mcdc_rec"c, 14, self._konst(peek64(e + 16)), a, self._konst(n), 3);
+  }
+
+  fn _mcZaehl(off: int64) {
+    self._mcRuf("__lyx_mcdc_inc"c, 14, self._konst(off), 0, 0, 1);
+  }
+
+  fn _mcIf(stmt: int64) {
+    var cond: int64 := self.nodeC0(stmt);
+    var n: int64 := self._mcLeaves(cond);
+    var e: int64 := 0;
+    var id: int64 := 0;
+    var acc: int64 := 0 - 1;
+    var res: int64 := self.allocTemp();
+    if (n <= 31) {
+      e := self._mcBlock(stmt, n);
+      id := peek64(e + 8);
+      self._mcZaehl(id * 16);
+      acc := self.allocTemp();
+      self.irAddInstrDirect(IRO_STORE_LOCAL, acc, self._konst(0), -1, 0);
+      self._mcVal(cond, acc, res, 0, n);
+    } else {
+      // x86 zaehlt hier auch nur (cg_genIf); die Nummer bleibt ohne Block.
+      EPrintStrLn("warning: --mcdc-laufzeit: if-Entscheidung mit mehr als 31 Bedingungen: keine Paarabdeckung und auf diesem Ziel kein Zaehler"c);
+      self.irAddInstrDirect(IRO_STORE_LOCAL, res, self.lowerExpr(cond), -1, 0);
+    }
+    var lElse: int64 := self.genLabel();
+    var lEnd: int64 := self.genLabel();
+    var t: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_LOAD_LOCAL, t, res, -1, 0);
+    self.irEmitBrFalse(t, lElse);
+    if (acc >= 0) { self._mcZeile(e, acc, 1); self._mcZaehl(id * 16 + 8); }
+    if (self.nodeC1(stmt) >= 0) { self.lowerBlock(self.nodeC1(stmt)); }
+    self.irEmitJmp(lEnd);
+    self.irEmitLabel(lElse);
+    if (acc >= 0) { self._mcZeile(e, acc, 0); }
+    var el: int64 := self.nodeC2(stmt);
+    if (el >= 0) {
+      if (self.nodeKind(el) == NK_IF) { self.lowerIf(el); } else { self.lowerBlock(el); }
+    }
+    self.irEmitLabel(lEnd);
+  }
+
+  // Nach dem gesamten Lowering: Arena als Zeichenkette ablegen und in die Laufzeit einsetzen.
+  fn mcdcAbschluss() {
+    if (self._mcOn == 0 || self._mcBlobRef < 0) { return; }
+    poke64(self._mcBlob, self._mcLen);
+    var off: int64 := self.irAddString(self._mcBlob as pchar, 8 + self._mcLen);
+    poke64(peek64(self.ir + IR_MOD_OFF_INSTRBUF) + self._mcBlobRef * 80 + IR_INSTR_OFF_IMMINT, off);
+  }
+
+  fn mcdcStart(path: pchar) {
+    self._mcOn := 1;
+    self._mcPath := path as int64;
+    self._mcBlob := alloc(1048584);
+    var i: int64 := 0;
+    while (i < 1048584) { poke8(self._mcBlob + i, 0); i += 1; }
+    memcpy(self._mcBlob + 8, "LMCDC001"c as int64, 8);
+    self._mcLen := 8;
+    self._mcMap := alloc(8192 * 32);
+  }
+
   fn _redStore(slot: int64, val: int64): int64 {
     var ri: int64 := self._redIdx(slot);
     var sb: int64 := peek64(self._redList + ri * 24 + 8);
@@ -2317,6 +2515,12 @@ self.irAliasRuf := 0;
   // per Ausdruck, Konstruktor, Methode, indirekt) -- daher hier die Merkerpruefung
   // nach dem Aufruf, nicht an einzelnen Aufrufern. Nur Programme mit try/throw.
   fn irAddInstrDirect(op: int64, dest: int64, src1: int64, src2: int64, imm: int64): int64 {
+    // #3486: .mcdc auch beim Ausstieg ueber panic/assert/exit/sys_exit(_group), wie
+    // cg_mcdcVorExit auf x86. Der TMR-Abbruch (_redBypass) ist wie dort ausgenommen.
+    if (self._mcOn != 0 && self._redBypass == 0
+        && (op == IRO_PANIC || (op == IRO_CALL_BUILTIN && (imm == 59 || imm == 60 || imm == 227)))) {
+      self._mcDumpRuf();
+    }
     // #3284 (F6-Vektor): parallel Array (SIMD) gibt es auf 32-Bit-Linux nicht. Laut
     // mit Namen, statt dass das Backend erst mit "Opcode 165" abbricht. TARGET_HAS_*
     // ist dort 0 (der Resolver liefert die Maske des Ziels), kein Vektorpfad wird gewaehlt.
@@ -4945,6 +5149,33 @@ self.irAliasRuf := 0;
     // NK_SUPER_CALL (71) samt `lowerSuperCall` ist toter Altbestand — die
     // Huelle emittierte nichts und wurde nie erreicht, weil der Parser den
     // Knoten gar nicht erzeugt.
+    // #3486: Stubs der angehaengten MC/DC-Laufzeit und die Zaehlerabfragen.
+    if (self._mcOn != 0 && self.nodeC0(expr) < 0 && self.seq(self.nodeSVal(expr), self.nodeSLen(expr), "__lyx_mcdc_blob", 15)) {
+      var bd: int64 := self.allocTemp();
+      self._mcBlobRef := self.irAddInstrDirect(IRO_CONST_STR, bd, -1, -1, 0);
+      return bd;
+    }
+    if (self._mcOn != 0 && self.nodeC0(expr) < 0 && self.seq(self.nodeSVal(expr), self.nodeSLen(expr), "__lyx_mcdc_path", 15)) {
+      var pd: int64 := self.allocTemp();
+      var pp: pchar := self._mcPath as pchar;
+      self.irAddInstrDirect(IRO_CONST_STR, pd, -1, -1, self.irAddString(pp, StrLen(pp)));
+      return pd;
+    }
+    if (self._mcOn != 0 && self.seq(self.nodeSVal(expr), self.nodeSLen(expr), "__lyx_mcdc_mem", 14)) {
+      var sz: int64 := self.lowerExpr(self.nodeC0(expr));
+      var md: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_ALLOC, md, sz, -1, 0);
+      return md;
+    }
+    var mcWas: int64 := 0 - 1;
+    if (self.seq(self.nodeSVal(expr), self.nodeSLen(expr), "McdcAuswertungen", 16)) { mcWas := 0; }
+    if (self.seq(self.nodeSVal(expr), self.nodeSLen(expr), "McdcWahr", 8)) { mcWas := 8; }
+    if (mcWas >= 0) {
+      if (self._mcOn == 0) { EPrintStrLn("error: McdcAuswertungen/McdcWahr brauchen --mcdc-laufzeit"c); exit(1); }
+      if (self.nodeC0(expr) < 0) { EPrintStrLn("error: McdcAuswertungen/McdcWahr: Entscheidungs-Nummer fehlt"c); exit(1); }
+      var mcNr: int64 := self.lowerExpr(self.nodeC0(expr));
+      return self._mcRuf("__lyx_mcdc_read"c, 15, mcNr, self._konst(mcWas), 0, 2);
+    }
     if (self.nodeIVal(expr) == 3) {
       var spDest: int64 := self.allocTemp();
       var spCls:  int64 := self._typeNodeToDecl(self.curMethodClassType);
@@ -13957,6 +14188,7 @@ self.irAliasRuf := 0;
   }
 
   fn lowerBlock(block: int64) {
+    var redStart: int64 := self._redN;
     // WP-2.2-B: save the defer-stack depth for this scope
     var scopeStart: int64 := self.deferCount;
     // #2270: Namen dieses Blocks gelten nur bis zu seinem Ende. Die Suche
@@ -13993,6 +14225,7 @@ self.irAliasRuf := 0;
     // Pop this scope's entries from the stack
     self.deferCount := scopeStart;
     self.localNameCnt := namenStart;   // #2270
+    self._redN := redStart;   // #3487: Slots werden wiederverwendet
   }
   
   // ------------------------------------------------------------------
@@ -14040,6 +14273,12 @@ self.irAliasRuf := 0;
           else { self.lowerBlock(fzE); }
         }
       }
+      self._slotsFrei(vMarke, pMarke);
+      return;
+    }
+
+    if (self._mcOn != 0 && !self._mcInLaufzeit()) {   // #3486
+      self._mcIf(stmt);
       self._slotsFrei(vMarke, pMarke);
       return;
     }
@@ -14129,6 +14368,7 @@ self.irAliasRuf := 0;
 
     // loopLbl:
     self.irEmitLabel(loopLbl);
+    self._tmrSweep();   // #3487
 
     // Condition
     var vMarke: int64 := self.tempCount;   // #2270: wie lowerIf
@@ -14199,6 +14439,7 @@ self.irAliasRuf := 0;
 
     // contLbl: continue jumps to condition evaluation
     self.irEmitLabel(contLbl);
+    self._tmrSweep();   // #3487
 
     var cond: int64 := self.nodeC1(stmt);
     var condTemp: int64 := self.lowerExpr(cond);
@@ -14548,6 +14789,7 @@ self.irAliasRuf := 0;
 
     // loopLbl:
     self.irEmitLabel(loopLbl);
+    self._tmrSweep();   // #3487
 
     // Condition: load var, load limit, compare
     var varTemp: int64 := self.allocTemp();
@@ -14626,6 +14868,7 @@ self.irAliasRuf := 0;
     self._loopMarke(crExit); self._loopMarke(crCont);
 
     self.irEmitLabel(crLoop);
+    self._tmrSweep();   // #3487
     var crVar: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_LOAD_LOCAL, crVar, varSlot, -1, 0);
     var crLimit: int64 := self.lowerExpr(self.nodeC1(stmt));
@@ -14674,6 +14917,7 @@ self.irAliasRuf := 0;
 
     // loopLbl:
     self.irEmitLabel(loopLbl);
+    self._tmrSweep();   // #3487
 
     // Condition (C1)
     var cond: int64 := self.nodeC1(stmt);
@@ -15929,6 +16173,9 @@ self.irAliasRuf := 0;
     self.arrBody := savedArrBody;   // #3387
 
     self.irEmitLabel(self.funcExitLabel);
+    if self._mcOn != 0 && self.irUnitTag == 0 && (self.overrideFuncName as int64) == 0 && self.methodParamBase == 0 {
+      if self.seq(self.nodeSVal(funcNode), self.nodeSLen(funcNode), "main", 4) { self._mcDumpRuf(); }   // #3486
+    }
     // WP-AND-upstream-fix v7: load the return-value slot into x0 right
     // before the epilogue. emitLoadLocal's first action is `LDUR x0,
     // [fp + slotOff(src)]`, and x0 survives the epilogue's MOV-sp /

@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# tests/tmr_sweep_ziele_3487_test.sh -- --tmr-sweep=schleife auf arm64/riscv64 (#3487), unter qemu.
+# Wie tests/tmr_sweep_lokal_3288_test.sh: eine Kopie wird verfaelscht (auf den IR-Zielen liegt B bei
+# @k - 8), eine Schleife laeuft, die Kopie wird DIREKT gelesen. Gegenseiten: ohne Schalter bleibt sie
+# verfaelscht, unter der Periode auch; eine Variable eines beendeten Blocks stoert den Sweep nicht.
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+LYXC="${LYXC:-$ROOT/lyxc}"
+_g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+PASS=0; FAIL=0
+ok() { echo "PASS $1"; PASS=$((PASS+1)); }
+no() { echo "FAIL $1: $2"; FAIL=$((FAIL+1)); }
+
+lauf() { # ZIEL QEMU NAME SCHALTER QUELLE ERWARTET
+  printf '%s\n' "$5" > "$TMP/c.lyx"
+  # shellcheck disable=SC2086
+  if ! "$LYXC" --std-path="$ROOT" --target="$1" $4 "$TMP/c.lyx" -o "$TMP/c.bin" >"$TMP/c.err" 2>&1; then no "$1-$3" "$(grep -h error "$TMP/c.err" | head -1)"; return; fi
+  got="$("$2" "$TMP/c.bin" 2>/dev/null | tr '\n' ' ')"
+  if [ "$got" = "$6 " ]; then ok "$1-$3"; else no "$1-$3" "got='$got' want='$6'"; fi
+}
+
+Q='import src.std.io;
+fn main(): int64 {
+  @redundant var k: int64 := 11;
+  var p: int64 := @k;
+  poke64(p - 8, 5);
+  var i: int64 := 0;
+  while (i < 10) { i += 1; }
+  PrintLn(peek64(p - 8));
+  while (i < 5000) { i += 1; }
+  PrintLn(peek64(p - 8));
+  return 0;
+}'
+# alle Schleifenformen; Periode 7: die siebte Bedingungspruefung heilt
+F='import src.std.io;
+fn main(): int64 {
+  @redundant var k: int64 := 11;
+  var p: int64 := @k;
+  poke64(p - 8, 5);
+  for i := 1 to 20 do { }
+  PrintLn(peek64(p - 8));
+  poke64(p - 8, 5);
+  for j in range(0, 20) { }
+  PrintLn(peek64(p - 8));
+  poke64(p - 8, 5);
+  var n: int64 := 0;
+  repeat { n += 1; } until (n >= 20);
+  PrintLn(peek64(p - 8));
+  return 0;
+}'
+B='import src.std.io;
+fn main(): int64 {
+  if (GetArgC() > 0) {
+    @redundant var inner: int64 := 3;
+    PrintLn(inner + 0);
+  }
+  var a: int64 := 1;
+  var b: int64 := 2;
+  var c: int64 := 3;
+  var i: int64 := 0;
+  while (i < 5000) { i += 1; }
+  PrintLn(a + b * 10 + c * 100);
+  return 0;
+}'
+
+GELAUFEN=0
+for z in arm64:qemu-aarch64 riscv64:qemu-riscv64; do
+  t="${z%:*}"; q="${z#*:}"
+  command -v "$q" >/dev/null || continue
+  GELAUFEN=1
+  lauf "$t" "$q" geheilt "--tmr-sweep=schleife" "$Q" "5 11"
+  lauf "$t" "$q" ohne-schalter "" "$Q" "5 5"
+  lauf "$t" "$q" periode-zu-gross "--tmr-sweep=schleife --tmr-sweep-periode=100000" "$Q" "5 5"
+  lauf "$t" "$q" schleifenformen "--tmr-sweep=schleife --tmr-sweep-periode=7" "$F" "11 11 11"
+  lauf "$t" "$q" schleifenformen-ohne "" "$F" "5 5 5"
+  lauf "$t" "$q" beendeter-block "--tmr-sweep=schleife --tmr-sweep-periode=1" "$B" "3 321"
+done
+[ "$GELAUFEN" = 1 ] || { echo "SKIP: kein qemu"; exit 0; }
+
+# Ziele ohne @redundant bleiben laut abgewiesen
+for t in lyxos arm-cm4; do
+  if "$LYXC" --std-path="$ROOT" --target="$t" --tmr-sweep=schleife "$TMP/c.lyx" -o "$TMP/x.bin" >"$TMP/x.log" 2>&1; then no "$t-laut" "ohne Fehler"
+  elif grep -q 'tmr-sweep=schleife ist nur' "$TMP/x.log"; then ok "$t-laut"; else no "$t-laut" "$(head -c 160 "$TMP/x.log")"; fi
+done
+
+echo "PASS=$PASS FAIL=$FAIL"
+[ "$FAIL" = 0 ]

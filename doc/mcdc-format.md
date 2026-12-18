@@ -1,6 +1,6 @@
 # Paarabdeckungsdatei `.mcdc` (#2943, Teil 2)
 
-Gilt fuer `--mcdc-laufzeit` auf x86-64 (`--target=linux`). Erzeugt beim Programmende
+Gilt fuer `--mcdc-laufzeit` auf x86-64 (`--target=linux`), `arm64` und `riscv64`. Erzeugt beim Programmende
 (Ruecksprung aus `main`, `exit`, `sys_exit`, `sys_exit_group`, `panic`, `assert` und `throw` ohne
 Handler) als `<programm>.mcdc` neben dem Erzeugnis
 (ohne `-o`: `lyx.mcdc`). Auswertung: `lyxc --mcdc-bericht=<datei> a.mcdc b.mcdc ...`.
@@ -27,24 +27,28 @@ Jeder Block (ab Arena-Offset 8, lückenlos, Ende bei `blen == 0`):
 |---|---|---|
 | 0 | u32 | Entscheidungs-Nummer (0..8191), in Erzeugungsreihenfolge |
 | 4 | u32 | Quellzeile der Entscheidung |
-| 8 | u32 | `n` = Zahl der Bedingungen (1..8) |
+| 8 | u32 | `n` = Zahl der Bedingungen (1..31) |
 | 12 | u32 | `blen` = 64 + Bitmapgröße + Namensbereich, auf ein Vielfaches von 8 aufgerundet |
 | 16 | 48 Byte | Funktionsname, NUL-terminiert |
 | 64 | Bitmapgröße | Bitmap |
 | 64 + Bitmapgröße | Rest bis `blen` | Namensbereich: `n` NUL-terminierte Bedingungsnamen in Auswertungsreihenfolge, dann Füllnullen |
 
-Bitmapgröße: `max(8, 2^(2n+1) / 8)` Byte. Der Namensbereich ist neu (#3289). Ein Block ohne ihn
+Bitmapgröße: `max(8, 2^(2n+1) / 8)` Byte für `n` bis 8. Ab 9 Bedingungen steht an ihrer Stelle eine
+Zeilenliste von 2064 Byte: u64 Anzahl, u64 Überlaufmarke, 256 Zeilen zu je u64. Der Namensbereich ist neu (#3289). Ein Block ohne ihn
 (`blen == 64 + Bitmapgröße`, Dateien älterer Übersetzer) bleibt lesbar; der Bericht nennt dann keine Namen.
 Ein Name ist der aus dem Syntaxbaum zurückgerechnete Quelltext der Bedingung, höchstens 39 Zeichen
 (länger: gekürzt auf `..` am Ende). Nicht darstellbare Teile erscheinen als `..`; verschachtelte
 Rechnungen stehen in Klammern, weil der Baum Quellklammern nicht kennt. Der Reservierungsbereich der Arena ist 1 MiB;
 läuft er voll, bricht der Übersetzer des Programms mit Fehler ab (kein stiller Verlust).
-Entscheidungen mit mehr als 8 Bedingungen erhalten **keinen** Block (Bitmap 2^(2n+1) Bit):
-der Übersetzer warnt, und nur der Zähler (Teil 1) läuft für sie.
+Ist die Liste voll, setzt das Programm die Überlaufmarke. Der Bericht meldet dann
+`Zeilenliste voll`. Entscheidungen mit mehr als 31 Bedingungen erhalten keinen Block;
+der Übersetzer warnt.
+
+Auf `arm64` und `riscv64` fehlt der Namensbereich (`blen` ohne Namen).
 
 ## Zeilen
 
-Bit `b` der Bitmap gesetzt bedeutet: es gab eine Auswertung, deren Zustand die Zeile `b` ist:
+Bit `b` der Bitmap gesetzt (oder `b` als Eintrag der Zeilenliste) bedeutet: es gab eine Auswertung, deren Zustand die Zeile `b` ist:
 
 - Bit `i` (0 <= i < n): Bedingung `i` wurde **ausgewertet**;
 - Bit `n + i`: Bedingung `i` hatte den Wert **wahr** (nur sinnvoll, wenn Bit `i` gesetzt ist);
@@ -77,7 +81,10 @@ Eine Bedingung ist **abgedeckt**, wenn ein solches Paar existiert. Sonst meldet 
 
 - Die Zeilennummer ist die des ersten Bedingungsknotens mit Quellversatz; bei mehrzeiligen
   Bedingungen zählt die Zeile des ersten Blattes.
-- Entscheidungen mit mehr als 8 Bedingungen: nur Zähler, keine Paarabdeckung (Warnung beim Übersetzen).
+- Ab 9 Bedingungen hält die Liste höchstens 256 verschiedene Zeilen je Lauf, der Bericht
+  höchstens 4096 je Entscheidung.
+- Entscheidungen mit mehr als 31 Bedingungen: keine Paarabdeckung (Warnung beim Übersetzen). Auf
+  `arm64` und `riscv64` läuft dann auch kein Zähler.
 - Ein Lauf, der über einen Stack-Canary-Abbruch, einen TMR-Abbruch oder ein Signal (SIGSEGV,
   SIGSYS) endet, schreibt keinen Dump: der Programmzustand ist dort nicht vertrauenswürdig.
   Alle anderen Ausstiege schreiben ihn. Ein `sys_exit` eines einzelnen Threads schreibt einen
