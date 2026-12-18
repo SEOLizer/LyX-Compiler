@@ -41,9 +41,9 @@ stehen absichtlich nicht da: der Lauf schreibt sie nach `ergebnis.tsv`.
 
 **Aequivalent (begruendet):**
 
-- 124 x `< 0` -> `<= 0` bzw. `>= 0` -> `> 0` an Knotenindizes: Index 0 ist der
-  zuerst angelegte Knoten (oberste Deklaration) und nie ein Kind. Nach Muster
-  zugeordnet, nicht einzeln gelesen.
+- Vermutlich aequivalent: 124 x `< 0` -> `<= 0` bzw. `>= 0` -> `> 0` an
+  Knotenindizes, falls Index 0 nie ein Kind ist. Nach Muster zugeordnet; weder
+  einzeln gelesen noch die Voraussetzung gemessen.
 - W016 ist abgeschaltet (`LNT_W016_AKTIV`): `lnt_addImport`,
   `lnt_markImportUsed`, `lnt_checkUnusedImports` samt ihren Aufrufen.
 - Laengenpruefungen `len > 0` an Namen: ein Name ist nie leer.

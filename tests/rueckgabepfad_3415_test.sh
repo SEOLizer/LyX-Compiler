@@ -158,6 +158,13 @@ fehlt "generische Klasse, instanziiert" "type Box<T> = class { v: T; fn G(a: int
 fn main(): int64 { var b: Box<int64> := new Box<int64>(); return b.G(0); }"
 fehlt "Lambda: return nur im if" "fn main(): int64 { var f: fn(int64): int64 := fn(a: int64): int64 { if (a > 0) { return 1; } }; return f(0); }"
 
+# Ein unklares Konstrukt, das NICHT auf dem Weg zum Ende liegt, deckt nichts zu.
+fehlt "exit nur in einem Zweig des Gerufenen" "fn Check(c: int64) { if (c == 0) { exit(1); } }
+fn G(a: int64): int64 { Check(a); if (a > 0) { return 1; } }
+$M"
+fehlt "unklare Schleife in einem abgeschlossenen Zweig" "fn G(a: int64): int64 { if (a > 100) { while (a > 0) { return 1; } return 2; } a := a + 1; }
+$M"
+
 # --- #3484: unklar -> kein Fehler (korrekter Code bleibt uebersetzbar), aber W010
 unklar() { # name, quelltext
   printf '%s\n' "$2" > "$TMP/u.lyx"; rm -f "$TMP/u"
