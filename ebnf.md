@@ -1644,6 +1644,7 @@ CastExpr            = PostfixExpr [ ( "as" | "as" "?" | "is" ) Type ] ;
 PostfixExpr         = PrimaryExpr { PostfixSuffix } ;
 
 PostfixSuffix       = IndexSuffix
+                    | SliceSuffix
                     | SafeIndexSuffix
                     | FieldSuffix
                     | SafeFieldSuffix
@@ -1661,11 +1662,48 @@ GenericCallExpr     = Ident "<" TypeArgList ">" "(" [ ArgList ] ")" ;
 
 IndexSuffix         = "[" Expr "]" ;
 
-(* #3168: In der Indexposition steht ein EINZELNER Ausdruck. `a[2..8]` ist kein
-   Teilbereich -- `..` gibt es als Bereichsmuster im match, am Bereichstyp und
-   rechts von `in`. Bis 1.3.4D nahm der Parser den Bereich an: x86 las
-   `a[8]`, arm64 und riscv stuerzten ab. sema meldet ihn jetzt, auch in der
-   offenen Form `a[2..]`. Teilbereiche ohne Kopie fehlen (#3169). *)
+SliceSuffix         = "[" Expr ".." Expr "]" ;
+
+(* Vorrang: `Expr` schliesst den Bereich `lo..hi` ein. Ist der Ausdruck in den
+   Klammern ein geschlossener Bereich, gilt `SliceSuffix`, sonst `IndexSuffix`.
+
+   `a[lo..hi]` (#3169) ist eine ANSICHT auf das Array `a`, keine Kopie. Die
+   offenen Formen `a[lo..]` und `a[..hi]` gibt es nicht. Bis 1.3.4D nahm der
+   Parser den Bereich als Index an: x86 las `a[8]`, arm64 und riscv stuerzten
+   ab (#3168).
+
+   Typ und Aufruf: die Unit muss `std.ansicht` importieren. Der Typ ist
+   `Ansicht<T>`; der Name ist dafuer reserviert.
+
+       var teil: Ansicht<int64> := data[2..8];   // Laenge 7
+       fn verarbeite(d: Ansicht<int64>) { d[0] := 1; }
+       verarbeite(data[2..8]);
+
+   Regeln:
+   - Die Grenzen sind EINSCHLIESSLICH, wie bei `case 0..9` und `int64 range`.
+     `a[2..2]` hat ein Element.
+   - Konstante Grenzen prueft der Compiler: untere Grenze negativ, obere unter
+     der unteren, obere ausserhalb eines Arrays fester Groesse sind Fehler.
+   - Unter `--runtime-checks` pruefen x86-64, arm64 und riscv64 die Erzeugung
+     (`lo >= 0`, `hi >= lo`, `hi < len(a)`) UND den Zugriff `teil[i]` gegen die
+     Laenge der Ansicht. Meldung "index out of bounds", rc 1. Ohne den Schalter
+     wird nicht geprueft; eine verdrehte Grenze ergibt dann die Laenge 0.
+     `@bounds_check` wirkt auf den Zugriff nur auf x86-64 und auf die
+     Erzeugung gar nicht.
+   - Lesen und Schreiben wirken auf das Array. Aliasfreiheit ist NICHT
+     zugesichert: zwei Ansichten duerfen sich ueberlappen.
+   - Schrittweite ist 1 (Verallgemeinerung: std.ndarray, #2905).
+   - Ein eigener Typ namens `Ansicht` ist ein Fehler; `?[`, `cap` und `dispose`
+     gehen auf einer Ansicht nicht.
+   - `a` ist eine benannte Array-Variable oder ein Array-Parameter; T ist eine
+     Ganzzahl, f64, bool, char oder pchar. Nicht: pchar als Basis, Map,
+     `parallel Array`, Felder, Ansicht einer Ansicht, globale Ansicht.
+   - Eine Ansicht braucht die Typangabe, wird nicht neu zugewiesen, nicht in
+     Feld oder Element abgelegt und waechst nicht (`push`/`pop`).
+   - Lebensdauer: `return` einer Ansicht auf ein lokales Array ist ein Fehler,
+     auch ueber eine Variable oder einen Aufruf, der die Ansicht durchreicht.
+     Weitere Wege (roher Zeiger `teil.daten`, Array waechst nach der Erzeugung)
+     prueft niemand. *)
 
 SafeIndexSuffix     = "?[" Expr "]" ;
 
@@ -2162,9 +2200,9 @@ Einzelbefunde sind dort verlinkt.
 | Capability-Argumente, Wirkung | 22 | Der Capability-NAME wird geprueft, der ARGUMENTNAME seit 1.0.13C ebenfalls: ein unbekannter Schluessel (`fs.read(pfad: …)`) und ein Argument an einer Capability, die keine nimmt, werden abgewiesen. Gueltige Schluessel: `path` (fs.*, process.exec), `host`/`port` (network.*), `pin` (hardware.gpio), `bus` (i2c/spi), `cs` (spi), `vendor`/`product` (usb). Der WERT wird jedoch **nicht durchgesetzt** — die Sandbox wirkt als Ja/Nein (seccomp-Syscallfilter plus EINE Landlock-Regel fuer `/`), nicht als Beschraenkung auf den genannten Pfad, Rechner oder Port. Der Compiler meldet das an jedem Argument, statt eine Sicherheitszusage vorzutaeuschen, die es nicht gibt (#1108); die Durchsetzung ist als #1173 geführt. Die PortSpec-Bereichsform (`"host":8000-9000`) parst seit 1.0.13C und wird auf Start <= Ende geprueft. |
 | Schmale Ganzzahltypen, Breite | 7 | `intN`/`uintN` mit N < 64 belegen einen vollen 64-Bit-Slot; gekuerzt wird beim SPEICHERN, vorzeichenbehaftet bei `intN`, vorzeichenlos bei `uintN`. Erfasst sind Initialisierung, Zuweisung, Parameter, Rueckgabe, globale Variablen und der `as`-Cast; Strukturfelder liegen ohnehin in ihrer eigenen Breite. Bis 1.0.11D fand die Kuerzung an KEINER dieser Stellen statt (`var a: int8 := 130` ergab 130 statt -126), und `as int8`/`as int16` kuerzten nur in der kurzen Schreibweise (`as i8`) -- #1151. Ein konstanter Wert, der nicht in die Breite passt, wird gekuerzt und seit #3399 mit einer Warnung gemeldet (Bitmuster der Breite wie `int8 := 0xFF` und `uint32 := 0 - 1` bleiben still); nur Konstanten ueber `_constIntOf` (Literal, `con`, `+ - * <<`), nicht 64 Bit. Eine globale Variable mit BERECHNETER Initialisierung bleibt weiterhin still 0 (#1164). Seit #3436 melden auch typisierte `con` (`con X: uint8 := 300;`) und Elemente fester Arrays (`a[1] := 300` bei `var a: uint8[4]`) dieselbe Warnung; Argumente an Methoden und an importierte Funktionen sind noch nicht erfasst (Rest). |
 | Wahrheitswert und Ganzzahl, Umwandlung | 7 | `bool` und `int64` sind in der Typklasse eins und mischen sich. Seit #3224 meldet der Uebersetzer bei Initialisierung, Zuweisung, Argument und Rueckgabe eine Warnung, wenn der Wert ein Bezeichner oder ein Literal ist (`var c: bool := n;`, `var k: int64 := c;`, `var b: bool := 1;`). Gemessen in src/, std/ und tests/ (1804 Dateien): 0 Fundstellen dieser Art. Die BEDINGUNG `if (n)` / `while (n)` mit einer Ganzzahl bleibt ungemeldet: ~6400 Stellen im Bestand, Entscheidung gegen eine Warnung. Ein Ausdruck (Vergleich, Aufruf ohne sicheren Typ) bleibt ebenfalls still; sichere Typbestimmung fehlt dort. Mit `as` ist die Umwandlung ausdruecklich geschrieben und schweigt. |
-| Indexzugriff, Bereichspruefung | 15 | Ein konstanter Index auf eine Variable mit fester Groesse (`int64[N]` oder ein Array-Literal als Initialisierung) wird zur UEBERSETZUNGSZEIT geprueft und ausserhalb der Grenzen abgewiesen -- ohne Schalter. Berechnete Indizes prueft der erzeugte Code nur unter `--runtime-checks`; dann bricht ein Zugriff ausserhalb mit `panic` ab ("index out of bounds"). Der Vergleich ist vorzeichenLOS, ein negativer Index faellt also in denselben Zweig. `@bounds_check(true)` fordert sie umgekehrt AN und wirkt damit auch OHNE `--runtime-checks`; `@bounds_check(false)` schaltet sie im Geltungsbereich ab, auch WENN die Option gesetzt ist -- die Direktive steht naeher am Code. Bis 1.0.13Q war die Direktive nur in der Richtung `false` wirksam: der Vorgabewert stand auf "an", "angefordert" und "nicht gesetzt" waren nicht zu unterscheiden, und `@bounds_check(true)` erzeugte dieselbe Binary wie gar keine Angabe (#1124). NICHT geprueft wird, wo es keine Laenge gibt: roher Zeiger, `pchar`, Array-Parameter und inline liegende Struct-Felder. Bis 1.0.11D emittierte `--runtime-checks` fuer Indizes gar nichts -- der Zugriff las still den Speicher dahinter (#1156). Nur das x86-64-Backend traegt diese Pruefung; die uebrigen Backends kennen `--runtime-checks` insgesamt nicht. |
+| Indexzugriff, Bereichspruefung | 15 | Ein konstanter Index auf eine Variable mit fester Groesse (`int64[N]` oder ein Array-Literal als Initialisierung) wird zur UEBERSETZUNGSZEIT geprueft und ausserhalb der Grenzen abgewiesen -- ohne Schalter. Berechnete Indizes prueft der erzeugte Code nur unter `--runtime-checks`; dann bricht ein Zugriff ausserhalb mit `panic` ab ("index out of bounds"). Der Vergleich ist vorzeichenLOS, ein negativer Index faellt also in denselben Zweig. `@bounds_check(true)` fordert sie umgekehrt AN und wirkt damit auch OHNE `--runtime-checks`; `@bounds_check(false)` schaltet sie im Geltungsbereich ab, auch WENN die Option gesetzt ist -- die Direktive steht naeher am Code. Bis 1.0.13Q war die Direktive nur in der Richtung `false` wirksam: der Vorgabewert stand auf "an", "angefordert" und "nicht gesetzt" waren nicht zu unterscheiden, und `@bounds_check(true)` erzeugte dieselbe Binary wie gar keine Angabe (#1124). NICHT geprueft wird, wo es keine Laenge gibt: roher Zeiger, `pchar`, Array-Parameter und inline liegende Struct-Felder. Bis 1.0.11D emittierte `--runtime-checks` fuer Indizes gar nichts -- der Zugriff las still den Speicher dahinter (#1156). Nur das x86-64-Backend traegt diese Pruefung; die uebrigen Backends kennen `--runtime-checks` insgesamt nicht. Ausnahme seit #3169: den Zugriff auf eine `Ansicht<T>` und deren Erzeugung pruefen auch arm64 und riscv64 (siehe `SliceSuffix`). |
 | Indexzugriff, Elementtyp | 15 | `s[i]` auf einem `pchar` liest bzw. schreibt das BYTE i (Schrittweite 1, Wert 0..255) -- auf allen Zielen und fuer jede Herkunft des pchar: Variable, Parameter, Modulvariable, Konstante, Feld, Literal, `x as pchar`, Aufruf mit pchar-Rueckgabe. Ein Index auf einen SKALAR (`int64`, `bool`, `char`, `f64` ...) hat keine Bedeutung und wird abgewiesen; ein Byte ist `peek8(p + i)` oder `(p as pchar)[i]`, ein Maschinenwort `peek64(p + i * 8)`. Bis 1.2.15A lief der IR-Weg (arm64, riscv, lyxos) fuer pchar mit 8-Byte-Schrittweite, x86 kannte pchar nur als Bezeichner, und `p[i]` mit `p: int64` lieferte auf x86 den Zeiger selbst, im IR-Weg 8 Byte ab p+8i (#2131). |
-| `--runtime-checks`, Reichweite | 4 | Der Schalter prueft die **Sprachkonstrukte**: die Feldgrenze beim berechneten Indexzugriff (Zeile oben), den Nullzeiger und die Division durch Null. Er prueft NICHT die Grenze eines **Rohzugriffs** ueber `peek8/16/32/64` bzw. `poke8/16/32/64`, und er kann es nicht: eine rohe Adresse traegt keine Grenze mit sich. Gemessen mit 1.2.62E und `--runtime-checks`: `feld[i]` mit `i = 9` auf `int64[4]` bricht mit "index out of bounds" ab (rc 1), `peek64(@feld + 9 * 8)` liefert einen Wert aus dem Speicher dahinter, `poke64(@feld + 9 * 8, 4711)` schreibt still daneben, und erst `peek64(0)` bricht ab ("null pointer") -- die NULLpruefung greift bei `peek` also, die BEREICHSpruefung gibt es dort nicht. Das ist fuer systemnahen Lyx die Regel und nicht die Ausnahme: im Compilerkern selbst stehen **10 795** solche Rohzugriffe (`find src -name '*.lyx'`, 146 Dateien, 152 936 Zeilen -- einer je 14 Zeilen), gegenueber 5 `asm`-Bloecken. Deshalb traegt die Selbstbau-Fixpunktpruefung (gen2 == gen3, `make singularity`) hier so viel Gewicht: sie ist das Mittel, das diese Zugriffsform ueberhaupt erfasst, und zwar vollstaendig und bytegenau. Eine pruefbare Form, die Basis und Laenge zusammen fuehrt, waere ein Sprachvorhaben und gibt es nicht (#2956). |
+| `--runtime-checks`, Reichweite | 4 | Der Schalter prueft die **Sprachkonstrukte**: die Feldgrenze beim berechneten Indexzugriff (Zeile oben), den Nullzeiger und die Division durch Null. Er prueft NICHT die Grenze eines **Rohzugriffs** ueber `peek8/16/32/64` bzw. `poke8/16/32/64`, und er kann es nicht: eine rohe Adresse traegt keine Grenze mit sich. Gemessen mit 1.2.62E und `--runtime-checks`: `feld[i]` mit `i = 9` auf `int64[4]` bricht mit "index out of bounds" ab (rc 1), `peek64(@feld + 9 * 8)` liefert einen Wert aus dem Speicher dahinter, `poke64(@feld + 9 * 8, 4711)` schreibt still daneben, und erst `peek64(0)` bricht ab ("null pointer") -- die NULLpruefung greift bei `peek` also, die BEREICHSpruefung gibt es dort nicht. Das ist fuer systemnahen Lyx die Regel und nicht die Ausnahme: im Compilerkern selbst stehen **10 795** solche Rohzugriffe (`find src -name '*.lyx'`, 146 Dateien, 152 936 Zeilen -- einer je 14 Zeilen), gegenueber 5 `asm`-Bloecken. Deshalb traegt die Selbstbau-Fixpunktpruefung (gen2 == gen3, `make singularity`) hier so viel Gewicht: sie ist das Mittel, das diese Zugriffsform ueberhaupt erfasst, und zwar vollstaendig und bytegenau. Eine pruefbare Form, die Basis und Laenge zusammen fuehrt, gab es bis 1.3.7B nicht (#2956); seit #3169 ist das fuer Ausschnitte eines Arrays die `Ansicht<T>` (siehe `SliceSuffix`). Fuer rohe Adressen gibt es sie weiterhin nicht. |
 | Bereichstyp, Pruefzeitpunkt | 7 | `type X = int64 range LO..HI;` wird geprueft, wo ein Wert den Typ ANNIMMT: Initialisierung, Zuweisung (lokal wie global), Parameter, Rueckgabe und Strukturfeld -- bei Funktionen wie bei Methoden. Steht der Wert zur UEBERSETZUNGSZEIT fest (Literal, `con`, konstanter Ausdruck), meldet der Compiler ihn dort (#1082); sonst prueft der erzeugte Code zur Laufzeit und bricht mit `panic` ab (#1097). Die Laufzeitpruefung haengt NICHT an `--runtime-checks`: der Bereich ist der einzige Inhalt dieses Typs. Grenzen sind einschliesslich, der Vergleich vorzeichenbehaftet. Nicht erfasst: ein Wert, der ueber einen `as`-Cast oder einen Zeiger am Typ vorbei geschrieben wird. |
 
 Behoben seit der letzten Fassung dieses Abschnitts und daher hier entfallen:
