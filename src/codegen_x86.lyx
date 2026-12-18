@@ -14294,7 +14294,9 @@ pub type Codegen = class {
     while (el != -1) { cnt := cnt + 1; el := self.cg_nnext(el); }
     if (cnt <= 0 || cnt > 256) { return 0; }
     if (self.cg_arrFlucht(self.curBodyNode, name, nlen, 0, 0) != 0) { return 0; }
-    var off: int64 := self.cg_reserveFrame(16 + cnt * 8);
+    var lsz: int64 := self.cg_litStructBytes(init);
+    var lst: int64 := self.cg_dynSchritt(lsz);
+    var off: int64 := self.cg_reserveFrame(16 + (cnt * lst + 7) / 8 * 8);
     self.cg_movRaxImm(cnt);
     self.cg_storeRax(off);
     self.cg_storeRax(off + 8);
@@ -14302,7 +14304,12 @@ pub type Codegen = class {
     el := self.cg_nc0(init);
     while (el != -1) {
       self.cg_genExpr(el);
-      self.cg_storeRax(off + 16 + i * 8);
+      if (lsz > 0) {
+        self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0xBD); self.cg_e32(off + 16 + i * lst);  // lea rdi, [rbp+disp]
+        self.cg_emitLitStructKopie(lsz);
+      } else {
+        self.cg_storeRax(off + 16 + i * 8);
+      }
       i += 1;
       el := self.cg_nnext(el);
     }
@@ -14320,11 +14327,27 @@ pub type Codegen = class {
   // darf nicht wirken, deshalb liegt der Blockanfang nie auf einer Seitengrenze (siehe unten).
   // shortcut: Arena-Bloecke werden nie freigegeben (leaken bis Prozessende), bis Eigentum des
   // Rueckgabewerts geregelt ist.
+  // #3528: Elementgroesse eines Array-Literals aus Wert-Structs (inline, wie
+  // cg_elemInlineStruct), sonst 0. Tupel (iv 1) bleiben Zeiger.
+  fn cg_litStructBytes(ni: int64): int64 {
+    if (self.cg_nival(ni) != 0 || self.cg_nc0(ni) == -1) { return 0; }
+    return self.cg_elemInlineStruct(self.cg_exprClassName(self.cg_nc0(ni)));
+  }
+
+  // rsi = rax (Quelle), rdi steht schon auf dem Element.
+  fn cg_emitLitStructKopie(n: int64) {
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC6);                    // mov rsi, rax
+    self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC1); self.cg_e32(n);    // mov rcx, n
+    self.cg_e8(0xF3); self.cg_e8(0xA4);                                      // rep movsb
+  }
+
   fn cg_genArrayLitHeap(ni: int64) {
     var cnt: int64 := 0;
     var el: int64 := self.cg_nc0(ni);
     while (el != -1) { cnt := cnt + 1; el := self.cg_nnext(el); }
-    var bytes: int64 := 16 + cnt * 8;
+    var lsz: int64 := self.cg_litStructBytes(ni);
+    var lst: int64 := self.cg_dynSchritt(lsz);
+    var bytes: int64 := 16 + cnt * lst;
     if (self.poolDepth > 0) { self.cg_emitPoolAllocRoh(bytes); }
     else if (bytes <= 4096) {
       // #3441: Blockanfang nie seitenausgerichtet. Ein munmap (push-Wachstum, dispose) auf
@@ -14360,8 +14383,14 @@ pub type Codegen = class {
     var i: int64 := 0;
     while (el != -1) {
       self.cg_genExprEsc(el);                                                    // verschachtelte Literale ebenso
-      self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x0C); self.cg_e8(0x24);    // mov rcx, [rsp]
-      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x81); self.cg_e32(16 + i * 8);  // mov [rcx+disp], rax
+      if (lsz > 0) {
+        self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x3C); self.cg_e8(0x24);    // mov rdi, [rsp]
+        self.cg_e8(0x48); self.cg_e8(0x81); self.cg_e8(0xC7); self.cg_e32(16 + i * lst);  // add rdi, disp
+        self.cg_emitLitStructKopie(lsz);
+      } else {
+        self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x0C); self.cg_e8(0x24);    // mov rcx, [rsp]
+        self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x81); self.cg_e32(16 + i * 8);  // mov [rcx+disp], rax
+      }
       i += 1;
       el := self.cg_nnext(el);
     }
@@ -17626,16 +17655,15 @@ pub type Codegen = class {
   }
 
   // #3383: Groesse eines Struct-ELEMENTS, das nach Wert behandelt wird (Kopie,
-  // inline im dynamischen Array), sonst 0. Ueber 8 Byte gilt wie bisher
-  // cg_istStructTyp (#3272); bis 8 Byte zusaetzlich die Merkung "als struct
-  // DEKLARIERT" (cg_istWertStruct): eine methodenlose KLASSE hat ebenfalls
-  // Struct-Layout, bleibt aber eine Referenz (#1595/#1646) -- ohne diese
-  // Unterscheidung kopierte `Slots[i] := t` eine kleine Klasse.
+  // inline im dynamischen Array), sonst 0. Als `struct` DEKLARIERTE Typen in jeder
+  // Groesse, auch mit Methoden (#3528; dann haben sie kein Struct-Layout mehr).
+  // Ueber 8 Byte zusaetzlich jedes Struct-Layout (#3272). Eine kleine methodenlose
+  // KLASSE bleibt eine Referenz (#1595/#1646) -- sonst kopierte `Slots[i] := t` sie.
   fn cg_elemInlineStruct(ci: int64): int64 {
-    if (ci < 0 || self.cg_istStructTyp(ci) == 0) { return 0; }
+    if (ci < 0) { return 0; }
     var sz: int64 := self.cg_classStructSize(ci);
-    if (sz > 8) { return sz; }
     if (self.cg_istWertStruct(ci) != 0) { return sz; }
+    if (self.cg_istStructTyp(ci) != 0 && sz > 8) { return sz; }
     return 0;
   }
 
@@ -19602,13 +19630,11 @@ pub type Codegen = class {
         // #3272: Struct-Elementgroesse (> 8 Byte = inline), sonst 8.
         var nuEb: int64 := 8;
         var nuCi: int64 := self.cg_findClass(self.cg_nsval(ni), self.cg_nslen(ni));
-        if (nuCi >= 0 && self.cg_istStructTyp(nuCi) != 0) {
-          var nuSz: int64 := self.cg_classStructSize(nuCi);
-          if (nuSz > 8) { nuEb := nuSz; }
-        }
+        var nuSz: int64 := self.cg_elemInlineStruct(nuCi);
+        if (nuSz > 8) { nuEb := nuSz; }
         self.cg_genArrayNewEx(self.cg_nc1(ni), nurCap, nuEb);
         if (nuEb > 8 && self.cg_hatKennung(nuCi) != 0) { self.cg_emitKennungReihe(nuCi, nuEb); }   // #3475
-        if (nurCap == 0 && nuCi >= 0 && self.cg_istStructTyp(nuCi) == 0) {
+        if (nurCap == 0 && nuCi >= 0 && nuSz == 0) {   // #3528: jede Klasse, auch methodenlos
           self.cg_emitSlotObjekte(nuCi, self.cg_nsval(ni), self.cg_nslen(ni));
         }
         return;
@@ -19919,7 +19945,7 @@ pub type Codegen = class {
         // movzx rax, byte [rax+rbx]
         self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xB6); self.cg_e8(0x04); self.cg_e8(0x18);
       } else if (isArray == 1 && arrFixedSize == 0
-                 && ((arrElemSize > 8 && (arrElemClassIdx < 0 || self.cg_istStructTyp(arrElemClassIdx) != 0))   // Klasse = Zeiger-Slot
+                 && ((arrElemSize > 8 && (arrElemClassIdx < 0 || self.cg_elemInlineStruct(arrElemClassIdx) > 0))   // Klasse = Zeiger-Slot
                      || (self.cg_nkind(baseNode) == CGN_IDENT && arrElemClassIdx >= 0
                      && self.cg_elemInlineStruct(arrElemClassIdx) > 0))) {
         // #3383: auch ein Struct bis 8 Byte liegt INLINE (Schrittweite 8) -- bis
@@ -20552,7 +20578,9 @@ pub type Codegen = class {
       if (cnt > 0) {
         // WP-10.2: cnt*8+16 must fit in int32 (x86 imm32) and must not overflow int64
         if (cnt > 0x1FFFFFFF) { return; }
-        var stackBytes: int64 := cnt * 8 + 16;
+        var lsz: int64 := self.cg_litStructBytes(ni);
+        var lst: int64 := self.cg_dynSchritt(lsz);
+        var stackBytes: int64 := (cnt * lst + 7) / 8 * 8 + 16;
         // sub rsp, stackBytes
         self.cg_e8(0x48); self.cg_e8(0x81); self.cg_e8(0xEC); self.cg_e32(stackBytes);
         // write cap = cnt at [rsp+0]
@@ -20565,8 +20593,11 @@ pub type Codegen = class {
         el := self.cg_nc0(ni);
         while (el != -1) {
           self.cg_genExpr(el);
-          var disp: int64 := 16 + i * 8;
-          if (disp <= 127) {
+          var disp: int64 := 16 + i * lst;
+          if (lsz > 0) {
+            self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0xBC); self.cg_e8(0x24); self.cg_e32(disp);  // lea rdi, [rsp+disp]
+            self.cg_emitLitStructKopie(lsz);
+          } else if (disp <= 127) {
             self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x44); self.cg_e8(0x24); self.cg_e8(disp);
           } else {
             self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x84); self.cg_e8(0x24); self.cg_e32(disp);
@@ -28203,7 +28234,7 @@ pub type Codegen = class {
       if (init >= 0 && self.cg_nkind(init) == CGN_NEW && (self.cg_nival(init) & 8) != 0
           && peek8(self.localIsArray + localIdx) != 0) {
         var nwCi: int64 := self.cg_findClass(self.cg_nsval(init), self.cg_nslen(init));
-        if (nwCi < 0 || self.cg_istStructTyp(nwCi) == 0 || self.cg_classStructSize(nwCi) <= 8) { implFrei := 1; }
+        if (self.cg_elemInlineStruct(nwCi) <= 8) { implFrei := 1; }
       }
 
       // #1152: dasselbe fuer eine Map ohne Initialisierung. `var m: Map<int64,
@@ -29026,9 +29057,7 @@ pub type Codegen = class {
           if (wEp != 0 as pchar && wEl > 0) {
             var wCi: int64 := self.cg_findClass(wEp, wEl);
             // #1646: siehe oben — Klassenelemente bleiben Referenzen.
-            if (wCi >= 0 && self.cg_istStructTyp(wCi) != 0) {
-              wBytes := self.cg_elemInlineStruct(wCi);   // #3383
-            }
+            wBytes := self.cg_elemInlineStruct(wCi);   // #3383
           }
           if (wBytes > 0) {
             // rax = Feldadresse, rbx = Index, rsi = Quelle
@@ -29122,9 +29151,7 @@ pub type Codegen = class {
               // #1646: NUR bei einem Struct kopieren. Eine Klasse ist eine
               // Referenz — dort muss der Zeiger in den Slot, sonst verliert
               // das Element seine Identitaet.
-              if (wci >= 0 && self.cg_istStructTyp(wci) != 0) {
-                lhsElemBytes := self.cg_elemInlineStruct(wci);   // #3383: bis 8 Byte nur echte structs
-              }
+              lhsElemBytes := self.cg_elemInlineStruct(wci);
             }
           }
           // WP-GPU-01: SIMD array store check
@@ -29158,7 +29185,7 @@ pub type Codegen = class {
               var wgEL: int64 := peek64(self.globalElemType + wgidx * 16 + 8);
               if (wgEP != 0 as pchar && wgEL > 0) {
                 var wgEC: int64 := self.cg_findClass(wgEP, wgEL);
-                if (wgEC >= 0 && self.cg_istStructTyp(wgEC) != 0) { lhsElemBytes := self.cg_elemInlineStruct(wgEC); }
+                lhsElemBytes := self.cg_elemInlineStruct(wgEC);
               }
             }
             if (wgidx >= 0 && peek8(self.globalIsArray + wgidx) == 1) {   // #2078
@@ -29176,11 +29203,9 @@ pub type Codegen = class {
           // cg_getFieldElemClassIdx + cg_classStructSize) -- dieselbe Frage.
           if (lhsIsArray == 1) {
             var lhsEci: int64 := self.cg_getFieldElemClassIdx(lhsParentCi, lhsFldNm, lhsFldNl);
-            if (lhsEci >= 0 && self.cg_istStructTyp(lhsEci) != 0) {
-              // #3383: Feld-Arrays bleiben bei `> 8` (Lesepfad: cg_arrayElemClassIdx
-              // meldet fuer FELDER weiter nur Elemente ueber 8 Byte inline).
-              if (self.cg_classStructSize(lhsEci) > 8) { lhsElemBytes := self.cg_classStructSize(lhsEci); }
-            }
+            // #3383: Feld-Arrays bleiben bei `> 8` (Lesepfad: cg_arrayElemClassIdx
+            // meldet fuer FELDER weiter nur Elemente ueber 8 Byte inline).
+            if (self.cg_elemInlineStruct(lhsEci) > 8) { lhsElemBytes := self.cg_elemInlineStruct(lhsEci); }
           }
         }
         // #2131: dieselbe Erweiterung wie im Lesepfad (CGN_INDEX in
@@ -40138,7 +40163,7 @@ pub type Codegen = class {
           aggKind := 2; aggElems := gN;
           // #3355: je Slot ein Objekt (nur STRUCT-Elemente; eine Klasse ist
           // eine Referenz und beginnt bei null, wie beim Local #1646).
-          if (gElemCls >= 0 && self.cg_istStructTyp(gElemCls) != 0) {
+          if (gElemCls >= 0 && (self.cg_istStructTyp(gElemCls) != 0 || self.cg_istWertStruct(gElemCls) != 0)) {   // #3528: auch struct mit fn
             var gObjSz: int64 := (self.cg_classStructSize(gElemCls) + 7) / 8 * 8;
             if (gObjSz <= 0) { gObjSz := 8; }
             var gObjBlk: int64 := self.cg_reserveData(gSlots * gObjSz);   // #3383: auch [N][M]S (N*M Objekte)
