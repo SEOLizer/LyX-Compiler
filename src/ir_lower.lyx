@@ -13891,10 +13891,19 @@ self.irAliasRuf := 0;
         // einem Cast (`puffer as S` liest den Speicher als S) und nicht bei
         // `new` (frischer Speicher) — dieselben Ausnahmen wie auf x86.
         var vdWs: int64 := self._wertStructBytes(self._genSubst(self.nodeC0(stmt)));
+        var vdKf: int64 := 0;
         if vdWs > 0 && self.nodeKind(vdInit) != NK_CAST && self.nodeKind(vdInit) != NK_NEW {
-          vdTemp := self._structKopie(vdTemp, vdWs);
+          vdKf := self._strukFreiWenn(self.arrBody, self._genSubst(self.nodeC0(stmt)), self.nodeSVal(stmt), self.nodeSLen(stmt));
+          if vdKf > 0 {
+            var vdKz: int64 := self._objAlloc(vdKf);
+            self._structKopieNach(vdKz, vdTemp, vdWs);
+            vdTemp := vdKz;
+          } else {
+            vdTemp := self._structKopie(vdTemp, vdWs);
+          }
         }
         self.irAddInstrDirect(IRO_STORE_LOCAL, vdSlot, vdTemp, -1, 0);
+        if vdKf > 0 { self._arrFreiAnmelden(vdSlot, 1, vdKf); }
         // #3419: ein frisch belegtes Array (Literal, `new T[n]`) geht am Blockende zurueck,
         // wenn der Name den Rahmen nicht verlaesst -- wie `var a: array<T>;` (art 2).
         // Aufrufergebnisse bleiben aussen vor: wem der Block gehoert, ist nicht zu sehen.
@@ -14059,8 +14068,12 @@ self.irAliasRuf := 0;
           }
           if vdGr > 0 {
             // #2157: aus der Arena statt eines mmap je Durchlauf.
-            var vdSt: int64 := self._arenaAlloc(vdGr);
+            // #3476: entkommt es nicht, aus der Freiliste und am Blockende dorthin zurueck.
+            var vdFr: int64 := self._strukFreiWenn(self.arrBody, vdType, self.nodeSVal(stmt), self.nodeSLen(stmt));
+            var vdSt: int64 := 0;
+            if vdFr > 0 { vdSt := self._objAlloc(vdFr); } else { vdSt := self._arenaAlloc(vdGr); }
             self.irAddInstrDirect(IRO_STORE_LOCAL, vdSlot, vdSt, -1, 0);
+            if vdFr > 0 { self._arrFreiAnmelden(vdSlot, 1, vdFr); }
           }
         }
       }
@@ -14258,6 +14271,87 @@ self.irAliasRuf := 0;
       cur := self.nodeNext(cur);
     }
     return 0;
+  }
+
+  // #3476: Blockgroesse eines Wert-Structs, das am Blockende zurueckgegeben werden
+  // darf -- alle Felder skalar (ein geschachteltes Struct/Array-Feld gaebe einen
+  // Zeiger ins Innere heraus); 0 = nicht freigeben.
+  fn _strukFreiBytes(tn: int64): int64 {
+    var sz: int64 := self._wertStructBytes(tn);
+    if sz <= 0 || sz > 262144 { return 0; }
+    var nmP: pchar := self.nodeSVal(tn);
+    var nmL: int64 := self.nodeSLen(tn);
+    var d: int64 := self._findTypeDecl(nmP, nmL);
+    var sS: pchar := self.src; var sN: int64 := self.nodes; var sC: int64 := self.nodeCount;
+    if d < 0 {
+      var g: int64 := self._tregFind(nmP, nmL);
+      if g < 0 { return 0; }
+      self.src := peek64(self._tregSrc + g * 8) as pchar; self.nodes := peek64(self._tregNodes + g * 8); self.nodeCount := peek64(self._tregCnt + g * 8);
+      d := peek64(self._tregIdx + g * 8);
+    }
+    var fd: int64 := self.nodeC0(d);
+    while fd >= 0 {
+      var ft: int64 := self.nodeC0(fd);
+      if ft < 0 || self.nodeKind(ft) != NK_TYPE_NAME || self.nodeC1(ft) >= 0
+         || self._skalarName(self.nodeSVal(ft), self.nodeSLen(ft)) == 0 { sz := 0; }
+      fd := self.nodeNext(fd);
+    }
+    self.src := sS; self.nodes := sN; self.nodeCount := sC;
+    return (sz + 15) / 16 * 16;
+  }
+
+  fn _skalarName(n: pchar, l: int64): int64 {
+    var liste: pchar := " int8 int16 int32 int64 uint8 uint16 uint32 uint64 f32 f64 bool pchar char isize usize ";
+    var i: int64 := 0;
+    var z: int64 := StrLen(liste);
+    while i + l + 2 <= z {
+      if peek8(liste as int64 + i) == 32 && peek8(liste as int64 + i + l + 1) == 32
+         && self.seq((liste as int64 + i + 1) as pchar, l, n, l) { return 1; }
+      i += 1;
+    }
+    return 0;
+  }
+
+  // #3476: wie _arrFlucht, fuer ein Wert-Struct: erlaubt sind nur `nm.feld` und
+  // `throw nm` (der typisierte Wurf kopiert); jede andere Nennung ist eine Flucht.
+  fn _strukFlucht(ni: int64, nm: pchar, nl: int64, tiefe: int64, strikt: int64): int64 {
+    var cur: int64 := ni;
+    if tiefe > 200 { return 1; }
+    while cur >= 0 {
+      var k: int64 := self.nodeKind(cur);
+      var st: int64 := strikt;
+      if k == NK_CLOSURE || k == NK_FUNC_DECL || k == NK_ASM { st := 1; }
+      if k == NK_UNOP && self.nodeIVal(cur) == 111 { st := 1; }
+      if self.nodeSLen(cur) == nl && (self.nodeSVal(cur) as int64) != 0
+         && self.seq(self.nodeSVal(cur), nl, nm, nl) && k != NK_VAR_DECL && k != NK_CON_DECL
+         && k != NK_FIELD { return 1; }
+      var c0: int64 := self.nodeC0(cur);
+      // `nm.feld(..)` -- ein Aufruf ueber den Namen kann `self` weiterreichen
+      if k == NK_CALL && c0 >= 0 && self.nodeKind(c0) == NK_FIELD && self._istName(self.nodeC0(c0), nm, nl) != 0 { return 1; }
+      if st == 0 && self._istName(c0, nm, nl) != 0 {
+        if k == NK_FIELD || (k == NK_THROW && exn_typisiert != 0 && self.nodeC1(cur) >= 0) { c0 := self.nodeNext(c0); }
+      }
+      if self._strukFlucht(c0, nm, nl, tiefe + 1, st) != 0 { return 1; }
+      if self._strukFlucht(self.nodeC1(cur), nm, nl, tiefe + 1, st) != 0 { return 1; }
+      if self._strukFlucht(self.nodeC2(cur), nm, nl, tiefe + 1, st) != 0 { return 1; }
+      if self._strukFlucht(self.nodeC3(cur), nm, nl, tiefe + 1, st) != 0 { return 1; }
+      cur := self.nodeNext(cur);
+    }
+    return 0;
+  }
+
+  fn _istName(n: int64, nm: pchar, nl: int64): int64 {
+    if n >= 0 && self.nodeKind(n) == NK_IDENT && self.nodeSLen(n) == nl && self.seq(self.nodeSVal(n), nl, nm, nl) { return 1; }
+    return 0;
+  }
+
+  // #3476: Blockgroesse, wenn das Struct-Local `nm` im Rumpf `body` sicher zurueckgegeben
+  // werden darf, sonst 0 (dann wie bisher aus der Arena).
+  fn _strukFreiWenn(body: int64, tn: int64, nm: pchar, nl: int64): int64 {
+    if body < 0 || tn < 0 { return 0; }
+    var sz: int64 := self._strukFreiBytes(tn);
+    if sz <= 0 || self._strukFlucht(body, nm, nl, 0, 0) != 0 { return 0; }
+    return sz;
   }
 
   // #3159: Aufgeschobene Anweisungen von der obersten bis zur Untergrenze, LIFO,
@@ -15845,7 +15939,12 @@ self.irAliasRuf := 0;
     var thrTn: int64 := self.nodeC1(stmt);
     if (exn_typisiert != 0 && thrTn >= 0) {
       var thrWs: int64 := self._wertStructBytes(thrTn);
-      if (thrWs > 0) { exnTemp := self._structKopie(exnTemp, thrWs); }
+      // #3476: aus der Freiliste -- die Fangklausel gibt die Nutzlast dorthin zurueck.
+      if (thrWs > 0) {
+        var thrZ: int64 := self._objAlloc((thrWs + 15) / 16 * 16);
+        self._structKopieNach(thrZ, exnTemp, thrWs);
+        exnTemp := thrZ;
+      }
     }
     // #2835: mit dem Typfilter traegt der Wurf seine Typkennung (von sema in
     // den Wurfknoten geschrieben). Ohne Filter bleibt der Weg unveraendert.
@@ -16082,6 +16181,7 @@ self.irAliasRuf := 0;
         // #3159: catch (e: T) bindet e nur im catch-Rumpf -- Namensstand sichern.
         var namenVorCatch: int64 := self.localNameCnt;
         var cBody: int64 := self.nodeC0(cn);
+        var catchMark: int64 := self.deferCount;
         if (self.nodeSLen(cn) > 0) {
           var eSlot: int64 := self.allocTemp();
           // #2835 Stufe B: ein Struct-Typ gibt der Fangvariable seinen Typ, damit
@@ -16095,8 +16195,16 @@ self.irAliasRuf := 0;
           var eVal: int64 := self.allocTemp();
           self.irAddInstrDirect(IRO_LOAD_GLOBAL, eVal, self._exnValG(), -1, 0);
           self.irAddInstrDirect(IRO_STORE_LOCAL, eSlot, eVal, -1, 0);
+          // #3476: die Nutzlast-Kopie des Wurfs gehoert der Klausel; bleibt der Name
+          // im Rumpf, geht sie an dessen Ende zurueck (lowerThrow).
+          if (exn_typisiert != 0) {
+            var cFr: int64 := self._strukFreiWenn(cBody, catchTyp, self.nodeSVal(cn), self.nodeSLen(cn));
+            if (cFr > 0) { self._arrFreiAnmelden(eSlot, 1, cFr); }
+          }
         }
         if (cBody >= 0) { self.lowerBlock(cBody); }
+        self._deferAbwickeln(catchMark);
+        self.deferCount := catchMark;
         self.localNameCnt := namenVorCatch;
         self.irEmitJmp(lNorm);
         if (lNext >= 0) { self.irEmitLabel(lNext); }
@@ -16199,6 +16307,7 @@ self.irAliasRuf := 0;
     // cg_narrowLocalSlot auf x86 (#1151). Der Aufrufer reicht 64 Bit; ohne
     // das hielt `fn f(x: int8)` mit f(300) den Wert 300. Slotrechnung wie
     // in lowerAssign und _findLocalSlot (IR_BARG_SLOTS + pidx + self).
+    var npMark: int64 := self.deferCount;   // #3476: Freigaben der Struct-Parameterkopien
     var npP: int64 := self.nodeC0(funcNode);
     var npI: int64 := 0;
     while npP >= 0 {
@@ -16222,8 +16331,16 @@ self.irAliasRuf := 0;
             var npWSl: int64 := IR_BARG_SLOTS + npI + self.methodParamBase;
             var npWT: int64 := self.allocTemp();
             self.irAddInstrDirect(IRO_LOAD_LOCAL, npWT, npWSl, -1, 0);
-            var npWK: int64 := self._structKopie(npWT, npWs);
+            var npFr: int64 := self._strukFreiWenn(self.nodeC2(funcNode), npTy, self.nodeSVal(npP), self.nodeSLen(npP));
+            var npWK: int64 := 0;
+            if npFr > 0 {
+              npWK := self._objAlloc(npFr);
+              self._structKopieNach(npWK, npWT, npWs);
+            } else {
+              npWK := self._structKopie(npWT, npWs);
+            }
             self.irAddInstrDirect(IRO_STORE_LOCAL, npWSl, npWK, -1, 0);
+            if npFr > 0 { self._arrFreiAnmelden(npWSl, 1, npFr); }
           }
         }
         npI += 1;
@@ -16260,6 +16377,8 @@ self.irAliasRuf := 0;
       }
     }
     self.arrBody := savedArrBody;   // #3387
+    self._deferAbwickeln(npMark);   // #3476: Ende ohne return
+    self.deferCount := npMark;
 
     self.irEmitLabel(self.funcExitLabel);
     if self._mcOn != 0 && self.irUnitTag == 0 && (self.overrideFuncName as int64) == 0 && self.methodParamBase == 0 {
