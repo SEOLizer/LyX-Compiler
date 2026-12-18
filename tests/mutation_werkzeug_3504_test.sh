@@ -22,8 +22,8 @@ baum() { find "$ROOT/src" -type f -newer "$T/marke" | head -3; }
 vorher="$(sha256sum "$ROOT/src/codegen_x86.lyx")"
 
 # Funktionsgrenze: alle Mutanten liegen im Rumpf von cg_foldConst
-aus="$(bash "$ROOT/tools/lint_mutation.sh" -w -l "$ROOT/src/codegen_x86.lyx" -f cg_foldConst -o "$T/w" 2>&1)"
-grenze="$(printf '%s\n' "$aus" | sed -n 's/^Bereich cg_foldConst: Zeilen //p')"
+aus="$(bash "$ROOT/tools/lint_mutation.sh" -w -l "$ROOT/src/codegen_x86.lyx" -f cg_foldConstRoh -o "$T/w" 2>&1)"
+grenze="$(printf '%s\n' "$aus" | sed -n 's/^Bereich cg_foldConstRoh: Zeilen //p')"
 if [ -n "$grenze" ] && awk -F'\t' -v a="${grenze%:*}" -v b="${grenze#*:}" '$3 < a || $3 > b { x = 1 } { n[$2] = 1 }
      END { exit !(x == 0 && n["ROR"] && n["RET"] && n["BED"] && n["ARI"]) }' "$T/w/mutanten.tsv"; then
   ok funktionsgrenze
@@ -40,7 +40,7 @@ cat > "$T/faltung.sh" <<EOT
 "\$LYXC" --std-path="$ROOT" "$T/k.lyx" -o "$T/k.bin.\$\$" >/dev/null 2>&1 && [ "\$("$T/k.bin.\$\$")" = 42 ]
 EOT
 
-aus="$(HOST="$LYXC" bash "$ROOT/tools/lint_mutation.sh" -l "$ROOT/src/codegen_x86.lyx" -f cg_foldConst -m "$T/hand.tsv" \
+aus="$(HOST="$LYXC" bash "$ROOT/tools/lint_mutation.sh" -l "$ROOT/src/codegen_x86.lyx" -f cg_foldConstRoh -m "$T/hand.tsv" \
        -t "$T/faltung.sh" -c "$T/korpus" -S -j 2 -o "$T/l" 2>&1)" || no lauf "$aus"
 urteil() { awk -F'\t' -v n="$1" '$1 == n { print $5 }' "$T/l/ergebnis.tsv"; }
 for f in "1 GETOETET mul_getoetet" "2 UEBERLEBT shl_ueberlebt" "3 OHNE_WIRKUNG gleichwertig_ohne_wirkung"; do
