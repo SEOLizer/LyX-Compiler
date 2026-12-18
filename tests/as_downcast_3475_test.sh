@@ -71,6 +71,13 @@ printf '%s\n    var g: Gross := h.b as Gross; g.b := 3;\n%s\n' "$KOPF" "$ende" >
 printf '%s\n    setze(b);\n%s\n' "$KOPF" "$ende" > "$T/param.lyx"
 printf '%s\n    var g: Gross := gib(b) as Gross; g.b := 3;\n%s\n' "$KOPF" "$ende" > "$T/aufruf.lyx"
 printf '%s\n    var g: Gross := b as Gross; g.b := 3;\n%s\n' "$KOPF" "$ende" > "$T/var.lyx"
+# Interface-Downcast zwischen Klassen ausserhalb jeder Kette, unverwandte Klassen.
+IK='type Z = interface { fn Zahl(): int64; };
+type A = class implements Z { a: int64; fn Zahl(): int64 { return 1; } };
+type B = class implements Z { b: int64; fn Zahl(): int64 { return 2; } };
+fn P(v: int64) { PrintLn(v); }'
+printf '%s\nfn main(): int64 { var z: Z := new A(); var y: Z := z as Z; P(y.Zahl()); var a: A := z as A; a.a := 4; P(a.a); var b: B := z as B; b.b := 3; P(b.b); return 0; }\n' "$IK" > "$T/iface.lyx"
+printf '%s\nfn main(): int64 { var a: A := new A(); P(a.Zahl()); P(4); var b: B := a as B; P(b.Zahl()); return 0; }\n' "$IK" > "$T/fremd.lyx"
 SOLL="3
 7
 1
@@ -86,8 +93,9 @@ for z in x86_64:- arm64:"${QEMU_ARM64:-}" riscv64:"${QEMU_RISCV64:-}"; do
   tz="${z%%:*}"; em="${z#*:}"
   if [ "$tz" = x86_64 ]; then [ "$(uname -m)" = "x86_64" ] || continue; em=; fi
   if [ "$tz" != x86_64 ] && [ -z "$em" ]; then echo "HINWEIS: kein qemu fuer $tz"; continue; fi
-  for n in pos feld param aufruf var; do
+  for n in pos feld param aufruf var iface fremd; do
     soll="invalid cast"; [ "$n" = pos ] && soll="$SOLL"
+    case $n in iface|fremd) soll=$'1\n4\ninvalid cast' ;; esac
     if ! "$LYXC" --std-path="$PWD" -I "$T" "$T/$n.lyx" --target="$tz" -o "$T/$n.$tz" > "$T/bau.log" 2>&1; then
       nok "$n [$tz]" "Bau: $(tail -3 "$T/bau.log")"; continue
     fi
