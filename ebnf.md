@@ -1689,8 +1689,8 @@ SliceSuffix         = "[" Expr ".." Expr "]" ;
      (`lo >= 0`, `hi >= lo`, `hi < len(a)`) UND den Zugriff `teil[i]` gegen die
      Laenge der Ansicht. Meldung "index out of bounds", rc 1. Ohne den Schalter
      wird nicht geprueft; eine verdrehte Grenze ergibt dann die Laenge 0.
-     `@bounds_check` wirkt auf den Zugriff nur auf x86-64 und auf die
-     Erzeugung gar nicht.
+     `@bounds_check` wirkt auf den Zugriff wie bei Arrays (seit #3526 auch auf
+     arm64 und riscv64), auf die Erzeugung gar nicht.
    - Lesen und Schreiben wirken auf das Array. Aliasfreiheit ist NICHT
      zugesichert: zwei Ansichten duerfen sich ueberlappen.
    - Schrittweite ist 1 (Verallgemeinerung: std.ndarray, #2905).
@@ -1699,12 +1699,16 @@ SliceSuffix         = "[" Expr ".." Expr "]" ;
    - `a` ist eine benannte Array-Variable oder ein Array-Parameter; T ist eine
      Ganzzahl, f64, bool, char oder pchar. Nicht: pchar als Basis, Map,
      `parallel Array`, Felder, Ansicht einer Ansicht, globale Ansicht.
-   - Eine Ansicht braucht die Typangabe, wird nicht neu zugewiesen, nicht in
-     Feld oder Element abgelegt und waechst nicht (`push`/`pop`).
+   - `var teil := a[lo..hi];` geht ohne Typangabe (#3526), wenn `a` vorher in
+     der Unit als Variable oder Parameter mit Array-Typ deklariert ist.
+   - Eine Ansicht wird nicht neu zugewiesen, nicht in Feld oder Element
+     abgelegt und waechst nicht (`push`/`pop`).
+   - `push`/`append` auf `a` NACH der Ansicht in deren Sichtbereich ist ein
+     Fehler (#3526): das Array wird dabei neu angelegt.
    - Lebensdauer: `return` einer Ansicht auf ein lokales Array ist ein Fehler,
      auch ueber eine Variable oder einen Aufruf, der die Ansicht durchreicht.
-     Weitere Wege (roher Zeiger `teil.daten`, Array waechst nach der Erzeugung)
-     prueft niemand. *)
+     Weitere Wege (roher Zeiger `teil.daten`, `push` in einer aufgerufenen
+     Funktion) prueft niemand. *)
 
 SafeIndexSuffix     = "?[" Expr "]" ;
 

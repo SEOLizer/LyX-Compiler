@@ -154,6 +154,34 @@ for z in $ZIELE; do
   done
 done
 
+# #3526: Typ wird ergaenzt; push VOR der Ansicht und pop danach bleiben erlaubt.
+cat > "$TMP/ohne.lyx" <<'E'
+unit main;
+import std.ansicht;
+fn s(d: Ansicht<int64>): int64 { return d[0] + d[1]; }
+fn p(a: int64[]): int64 { var t := a[1..2]; return s(t); }
+fn main(): int64 {
+  var data: [8]int64; data[2] := 3; data[3] := 4;
+  var teil := data[2..4]; if (len(teil) != 3) { return 1; } if (s(teil) != 7) { return 2; }
+  teil[0] := 9; if (data[2] != 9) { return 3; }
+  let l := data[3..3]; if (l[0] != 4) { return 4; }
+  var f: f64[] := [1.5, 2.5]; var tf := f[0..1]; if (tf[0] + tf[1] != 4.0) { return 5; }
+  var d: int64[] := [0, 5, 6]; if (p(d) != 11) { return 6; }
+  d.push(1); var u := d[0..3]; d.pop(); if (u[1] != 5) { return 7; }
+  return 0;
+}
+E
+# #3526: @bounds_check(true) prueft die Ansicht auch ohne --runtime-checks.
+printf 'unit main;\nimport std.ansicht;\n@bounds_check(true)\nfn lies(d: Ansicht<int64>, i: int64): int64 { return d[i]; }\nfn main(): int64 { var data: int64[16]; var t := data[2..8]; return lies(t, 9); }\n' > "$TMP/bc.lyx"
+for z in $ZIELE; do
+  if bau ohne.lyx "$z" ""; then lauf "$z" >/dev/null 2>&1; rc=$?; [ "$rc" = 0 ] && ok "ohne Typangabe ($z)" || bad "ohne Typangabe ($z): Pruefung $rc"
+  else bad "ohne Typangabe ($z) uebersetzt nicht: $(grep -m2 -i error "$TMP/c.log")"; fi
+  if bau bc.lyx "$z" ""; then out="$(lauf "$z" 2>&1)"; rc=$?
+    if [ "$rc" = 1 ] && case "$out" in *"index out of bounds"*) true;; *) false;; esac; then ok "@bounds_check(true) an der Ansicht ($z)"
+    else bad "@bounds_check(true) ($z): rc $rc '$out'"; fi
+  else bad "bc ($z) uebersetzt nicht"; fi
+done
+
 # --- Grenzen zur Laufzeit, beide Seiten ---------------------------------------
 cat > "$TMP/grenze.lyx" <<'E'
 unit main;
@@ -210,7 +238,10 @@ abgewiesen "data[-1..2]" "negativ" "" "var t: Ansicht<int64> := data[0-1..2];"
 abgewiesen "Rueckgabe l[0..1]" "lokales Array" "fn r(): Ansicht<int64> { var l: int64[4]; return l[0..1]; }" ""
 abgewiesen "Rueckgabe Variable" "lokales Array" "fn r(): Ansicht<int64> { var l: int64[4]; var t: Ansicht<int64> := l[0..1]; return t; }" ""
 abgewiesen "Rueckgabe durchgereicht" "lokales Array" "fn id(t: Ansicht<int64>): Ansicht<int64> { return t; } fn r(): Ansicht<int64> { var l: int64[4]; return id(l[0..1]); }" ""
-abgewiesen "ohne Typangabe" "Typangabe" "" "var t := data[2..8];"
+# #3526: ohne Typangabe geht es, wenn die Basis bekannt ist; sonst Meldung.
+abgewiesen "ohne Typangabe, Basis spaeter global" "Typangabe\|benannten Array" "fn g() { var t := spaet[0..1]; } var spaet: int64[4];" ""
+abgewiesen "push nach Ansicht" "nach einer Ansicht" "" "var d: int64[] := [1,2]; var t := d[0..1]; var i: int64 := 0; while (i < 2) { d.push(i); i := i + 1; }"
+abgewiesen "append nach Ansicht" "nach einer Ansicht" "" "var d: int64[] := [1,2]; var t: Ansicht<int64> := d[0..1]; append(d, 3);"
 abgewiesen "falscher Elementtyp" "anderem Elementtyp" "" "var t: Ansicht<f64> := data[2..8];"
 abgewiesen "falsches Argument" "anderem Elementtyp" "fn g(t: Ansicht<f64>) {}" "g(data[2..8]);"
 abgewiesen "Array statt Ansicht" "Ansicht erwartet" "fn g(t: Ansicht<int64>) {}" "g(data);"
