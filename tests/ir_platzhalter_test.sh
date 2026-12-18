@@ -167,7 +167,7 @@ pruefe "in: Bereich, negative Grenzen, Reihenfolge" "$TMP/in.lyx" "0111110 10 xu
 cat > "$TMP/coal.lyx" <<'EOF'
 var zaehler: int64 := 0;
 fn ersatz(): pchar { zaehler := zaehler + 1; return "ersatz"; }
-fn nix(): pchar { return null; }
+fn nix(): pchar? { return null; }
 fn main(): int64 {
   var a: pchar := "da" ?? ersatz();
   PrintStr(a); PrintStr(" "); PrintInt(zaehler); PrintStr(" ");

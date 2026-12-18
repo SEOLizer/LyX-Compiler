@@ -1648,7 +1648,8 @@ PostfixSuffix       = IndexSuffix
                     | SafeIndexSuffix
                     | FieldSuffix
                     | SafeFieldSuffix
-                    | ErrorPropSuffix ;
+                    | ErrorPropSuffix
+                    | NonNullSuffix ;
 
 (* Ein Aufruf haengt am NAMEN, nicht an einem beliebigen Ausdruck: `f(a, b)`
    und `f<T>(a, b)` sind Primaerausdruecke. Ein Aufruf ueber einen indizierten
@@ -1737,6 +1738,13 @@ SafeFieldSuffix     = "?." Ident ;
    Typ (Nullable-Suffix) oder als Pipe-Platzhalter steht nie hinter einem
    Ausdruck und erreicht diese Regel nicht. *)
 ErrorPropSuffix     = "?" ;
+
+(* `x!` (#2830): Non-Null-Assertion, Bedeutung in §20.3. Der Suffix folgt
+   einem Ausdruck, das praefix-unaere `!` steht davor -- beide Stellen
+   schliessen sich aus. `!=` ist ein eigenes Token und wird zuerst erkannt
+   (`x != y` ist der Vergleich); das Wort `not` ist kein Suffix. In ConstExpr
+   gibt es `x!` nicht. *)
+NonNullSuffix       = "!" ;
 
 PrimaryExpr         = Literal
                     | SelfExpr
@@ -2090,7 +2098,7 @@ Whether a construct is compile-time evaluable is a semantic decision.
 |    13 | `**`                                                       | Right         |
 |    14 | unary `+`, unary `-`, `!`, `not`, `~`                      | Right         |
 |    15 | `as`, `is`                                                 | Left          |
-|    16 | call, generic call, index, safe index, field access, safe field access | Left |
+|    16 | call, generic call, index, safe index, field access, safe field access, postfix `?`, postfix `!` | Left |
 
 `**` steht zwischen `*` und den unaeren Operatoren: `2 * 3 ** 2` ist `2 * 9`,
 `-2 ** 2` dagegen `(-2) ** 2` = 4. Die zweite Festlegung ist die, die der
@@ -2192,7 +2200,7 @@ Einzelbefunde sind dort verlinkt.
 | `&x` (Adress-Operator) | 15 | Gibt es nicht. Ein Ausgabeparameter wird als Zelle uebergeben (`alloc(8)`, danach `peek64`). (#1061) |
 | Builtin-Name in einer IMPORTIERTEN Unit | 15.4 | **Erledigt** seit 1.2.15A: auf x86, arm64 und riscv gewinnt der Builtin (Ausnahmen #1311 und lyxos, siehe 15.4). Bis 1.2.14C nahm der IR-Weg fuer einen Teil der Namen die Unit-Funktion. (#2082, #2103) |
 | Aufruf ueber indizierten Ausdruck | 15 | `handlers[0](a)` ist kein Aufruf -- ein Aufruf haengt am NAMEN. Wird abgewiesen; ein Funktionszeiger wird zuerst einer Variablen zugewiesen. (#1053) |
-| Nullable-Suffix, Pruefung | 7 | `T?` wird geparst und am Typknoten vermerkt, loest aber KEINE zusaetzliche Pruefung aus: ein nicht-nullbarer Typ nimmt weiterhin `null` an, und ein nullbarer wird ohne `?.` ungeprueft dereferenziert. Das Suffix dokumentiert die Absicht, es erzwingt sie nicht. `?.` dagegen prueft zur Laufzeit. (#1092) |
+| Nullable-Suffix, Reichweite der Pruefung | 7 | **Umgesetzt** mit #2830 (Regeln in 20.3); bis 1.3.7B pruefte `T?` nichts. Grenzen: Felder und Methoden IMPORTIERTER Klassen (aus Sicht der rufenden Unit), Aliase, Funktionszeiger-Typen und Builtin-Argumente gelten als unbestimmt (keine Meldung). Eine Verengung eines Feldpfads oder einer Modulvariablen hebt nur eine sichtbare Zuweisung auf, kein Aufruf und kein Alias unter anderem Feldnamen. (#1092, #2830) |
 | Struktur-Literal als Wert | 15 | `P { t: 1, f: 0 }` gibt es nur als MUSTER (§14, StructPattern), nicht als Ausdruck: `var p: P := P { t: 1 };` wird mit "expected expression" abgewiesen. Ein struct-Local wird ohne Initialisierer angelegt und feldweise gefuellt. Die Asymmetrie ist festgehalten, nicht behoben. (#1104) |
 | Attribute ohne Nachweis | 4 | `@critical` wird geparst, in seiner Argumentform geprueft und am Knoten vermerkt -- der Compiler weist die Zusicherung aber **nicht** nach. `@dal` ist seit 1.3.3C (#2918) NICHT mehr darunter: die Stufe steht am Knoten, und die Aufrufkette wird dagegen gehalten (Stufe A und B verlangen einen durchgaengig eingestuften Pfad; kein Ziel darf weniger streng eingestuft sein als sein Aufrufer). Nicht geprueft wird die RICHTIGKEIT der Einstufung -- die kommt aus der System-Sicherheitsbewertung (ARP4754A/ARP4761), nicht aus dem Code. Keine TMR-Verifikation. `@stack_limit` (seit 1.0.14K, #1138), `@wcet` (seit 1.0.14L, #1139), `@flight_crit` (seit 1.0.14M, #1140) und `@integrity` (seit 1.1.15A, #1878) sind NICHT mehr darunter. Sie sind seit #1099 nicht mehr stumm: jedes Vorkommen meldet den fehlenden Nachweis. Wer die Annotation setzt, bekommt sie also als Vermerk, nicht als Beweis. Unbekannte Attributnamen und falsche Argumentformen werden abgewiesen. |
 | Typtest `is`, Reichweite | 15 | Zur LAUFZEIT geprueft wird gegen eine Klasse mit Typzeiger: Klassen mit Methoden und seit #3475 jede Klasse einer Vererbungskette. Eine Klasse OHNE Methode und ausserhalb jeder Kette bekommt struct-Layout und damit keine VMT; dort ist die Antwort der statisch bekannte Vererbungsweg (plus `null`-Probe), und ein zur Laufzeit eingelagerter anderer Typ waere nicht zu sehen. Wo der statische Typ des Empfaengers nicht bestimmbar ist oder der genannte Typ weder Klasse noch eingebauter Typ ist (Alias, Generik), MELDET der Compiler das, statt `false` zu liefern. (#1094) |
@@ -2291,6 +2299,7 @@ Die Meldungen der Laufzeitprüfungen gehen nach stderr.
 | Methode auf `null`, die `self` liest oder `virtual` ist, ohne Schalter | definiert: SIGSEGV, rc 139 | ja | ja | ja |
 | Nichtvirtuelle Methode auf `null`, die `self` nicht anfasst | undefiniert (läuft heute auf allen drei Zielen) | - | - | - |
 | `pchar`-Index über `null`, ohne Schalter | definiert: SIGSEGV, rc 139 | ja | ja | ja |
+| `x!` mit `x` gleich `null` (#2830) | definiert: `null assertion failed`, rc 1 | ja | ja | ja |
 | Null-Dereferenzierung (Feld, Methode mit `self`, Index) mit `--runtime-checks` | definiert: `null pointer`, rc 1 | ja | ja | ja |
 | `peek*`/`poke*` auf Adresse 0 mit `--runtime-checks` | definiert: `null pointer`, rc 1 | ja | ja | ja |
 | Index außerhalb des Feldes mit `--runtime-checks` oder `@bounds_check(true)` | definiert: `index out of bounds`, rc 1 | ja | ja | ja |
@@ -2314,12 +2323,32 @@ Regeln für den Optimierer:
   Ergebnis liest (#3461).
 - Er entfernt und faltet keine Division, die abbrechen würde.
 
-Vorgabe für `T` und `T?` (#2830, noch nicht umgesetzt, siehe 20.1):
+Regeln für `T` und `T?` (#2830):
 
-- `null` in einen Typ `T` ist ein Übersetzungsfehler.
-- `x!` behauptet, dass ein `T?` nicht `null` ist.
-- Den Typ `T` verengen `if x != null`, `if x == null { return }` und `&&`.
-  `match` verengt nicht.
+- `T?` ist an Referenztypen zulässig (Klasse, `pchar`, Array, Alias eines
+  Funktionstyps). An `bool`, Ganzzahl, Gleitkomma, `char`, Enum und
+  Wert-Struct ist es ein Übersetzungsfehler: dort gibt es kein `null`. In
+  `fn(): R?` gehört das `?` zu `R`; ein nullbarer Funktionswert braucht den
+  Alias (`type Cb = fn(): R; var f: Cb?`).
+- `null` und ein `T?`-Wert in einen Typ `T` sind Übersetzungsfehler
+  (Deklaration, Zuweisung, Rückgabe, Argument, Vorgabewert).
+  `e as T` ist der ausdrückliche Weg ohne Prüfung.
+- Feldzugriff, Index und Methodenaufruf auf `T?` sind Übersetzungsfehler.
+  Erlaubt sind `?.` (nur Felder), `??`, `x!` und die Verengung.
+- `a?.f` auf ein Referenz-Feld hat den Typ `FeldTyp?`, `a?[i]` auf
+  Referenz-Elemente ebenso.
+- `x!` behauptet, dass `x` nicht `null` ist. Ist er `null`, bricht das
+  Programm mit `null assertion failed` und rc 1 ab (x86-64, arm64, riscv64,
+  lyxos), unabhängig von `--runtime-checks`; auf wasm32 ist es `unreachable`
+  (die Laufzeit wirft, keine Meldung, wie bei `panic`). Für `@wcet` zählt `x!` wie jeder
+  Ausdruck ohne Schleife.
+- Verengung gilt für eine Variable, einen Parameter oder einen Feldpfad
+  (`a.b`): im then-Zweig von `x != null`, rechts von `&&`, im Rumpf von
+  `while x != null`, und nach `if x == null { return }` (ebenso `throw`,
+  `break`, `continue`, `panic`, `exit`). `||` wirkt entsprechend für die
+  falsche Seite. `match` verengt nicht.
+- Eine Zuweisung eines möglicherweise `null`en Werts hebt die Verengung auf,
+  in einer Schleife ab deren Kopf. Ein nachweislich vorhandener Wert verengt.
 
 # 21. Grammar Completeness Checklist
 
@@ -2345,6 +2374,9 @@ The expression grammar is precedence ordered.
 The constant-expression grammar mirrors runtime expression precedence.
 
 The nullable type suffix is limited to one "?".
+
+The postfix non-null assertion "!" (#2830) follows an expression, the prefix
+"!" precedes one; "!=" is matched first. ConstExpr has no postfix "!".
 
 The lexer disambiguates ".", "..", "...", "?", "??", "?.", "?[", "|", "|>", "|~",
 "*", "**", "*|", "+", "+|", "-", "-|", "<<", "<<<", ">>", and ">>>".

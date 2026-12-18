@@ -13,11 +13,11 @@ cat > "$TMP/feld.lyx" <<'LYX'
 unit main;
 type P = class { x: int64; };
 fn g(): P? { return null; }
-fn main(): int64 { var p: P := g(); var a: int64 := p.x; PrintStr("weiter\n"); return 0; }
+fn main(): int64 { var p: P := g() as P; var a: int64 := p.x; PrintStr("weiter\n"); return 0; }
 LYX
 cat > "$TMP/index.lyx" <<'LYX'
 unit main;
-fn g(): pchar { return null; }
+fn g(): pchar { return null as pchar; }
 fn main(): int64 { var p: pchar := g(); var a: int64 := p[3] as int64; PrintStr("weiter\n"); return 0; }
 LYX
 # Gegenfall: gueltiges Objekt, ebenfalls unbenutzt.

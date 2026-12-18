@@ -91,7 +91,7 @@ fn main(): int64 { var q: IQ := new TQ(); return Drin(q.Hol(0), 5); }' 7
 # Struktur-Zweig nur bei Strukturen: fuer Klassen gibt es den Fall nicht.
 fall "klasse_bleibt_null" \
   'pub type TK = class { a: int64; fn Create(): void { self.a := 5; } };
-fn main(): int64 { var k: TK := null; if (k == null) { return 3; } return 4; }' 3
+fn main(): int64 { var k: TK? := null; if (k == null) { return 3; } return 4; }' 3
 
 # Drei Felder und ein Feld hinter dem ersten: faende die Groessenrechnung nur
 # das erste Feld, schriebe das dritte ueber das Ende hinaus.

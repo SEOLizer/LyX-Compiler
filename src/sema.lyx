@@ -178,6 +178,8 @@ con SNK_FORMAT_EXPR:     int64 := 86;  // WP-BC-13: expr:width[:decimals]
 con SNK_NULL_COAL:       int64 := 87;  // WP-BC-14: x ?? fallback
 con SNK_SAFE_CAST:       int64 := 88;  // WP-BC-14: x as? T optional cast
 con SNK_SAFE_INDEX:      int64 := 140; // #2821: a?[i] -- Element oder null
+con SNK_NOT_NULL:        int64 := 142; // #2830: x!
+con SNK_LIT_NULL:        int64 := 45;  // NK_LIT_NULL
 con SNK_TRY_PROP:        int64 := 141; // #3167: e? -- Fehlerweitergabe (ResultInt64)
 con SNK_REGEX_LIT:       int64 := 89;  // WP-BC-15: r"pattern" regex literal
 con SNK_DIM_DECL:        int64 := 90;  // WP-BC-16: dim dimension declaration
@@ -636,6 +638,9 @@ pub type Sema = class {
   // Abgleich beim `return`.
   curFnRetType: int64;
 curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
+  nlBuf: int64;          // #2830: Verengungen (Pfadknoten, Wurzelsymbol)
+  nlN:   int64;
+  nlCap: int64;
   // #1155: Rumpf der Funktion, die gerade geprueft wird. Die Bereichspruefung
   // ueber ein Array-Literal braucht ihn, um zu sehen, ob die Variable im
   // selben Rumpf waechst (push/append) — dann ist die Literal-Laenge keine
@@ -1850,6 +1855,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       if (ct < 0) { ct := self.sn_c0(ni); }
       return self.ResolveType(ct);
     }
+    if (k == SNK_NOT_NULL) { return self._inferExprType(self.sn_c0(ni)); }   // #2830
     if (k == SNK_TRY_PROP) { return TY_INT64; }   // #3167: der Wert eines ResultInt64
     if (k == SNK_IDENT) {
       var si: int64 := self.Lookup(self.sn_sVal(ni), self.sn_sLen(ni));
@@ -3996,6 +4002,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     var alleKonst: int64 := 1;   // #1342
     var tcls: int64 := 0;
     var tint: int64 := 0;   // #3485: Breite+Vorzeichen je Parameter, s. _intCode
+    var nnBits: int64 := 0;   // #2830: Bits 32-47 Parameter nicht nullbar
     var fmtIdx: int64 := 0 - 1;   // #3425/#3435: Index des @formatstring-Parameters
     var pp: int64 := self.sn_c0(declNi);
     while (pp >= 0) {
@@ -4005,6 +4012,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
         if (cls > 0) { tcls := tcls | ((cls + 1) << (pc * 4)); }
         tint := tint | (self._intCode(ptid) << (pc * 4));
       }
+      if (pc < 16 && self._nlZielNonNull(self.sn_c0(pp)) != 0) { nnBits := nnBits | (1 << (32 + pc)); }   // #2830
       if (fmtIdx < 0 && (self.sn_iVal(pp) & SEMA_PARAM_FLAG_FORMAT) != 0) { fmtIdx := pc; }
       pc := pc + 1;
       if (self.sn_c1(pp) >= 0) {
@@ -4043,6 +4051,9 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     // (_checkFormatstringImport); ohne diese Bits bliebe ein Aufruf aus einem anderen
     // Modul ungeprueft. Index >= 127 passt nicht in die Bits: dann keine Angabe (fail-open).
     if (fmtIdx >= 0 && fmtIdx < 127) { flags := flags | 16777216 | (fmtIdx << 17); }
+    // #2830: Bit 25 = Rueckgabe nullbar, Bits 32-47 = Parameter nicht nullbar.
+    if (self._nlFlag(self.sn_c1(declNi)) != 0) { flags := flags | (1 << 25); }
+    flags := flags | nnBits;
     if (self.fnSigCount >= self.fnSigCap) {
       var nc: int64 := self.fnSigCap * 2;
       if (nc < 64) { nc := 64; }
@@ -6924,6 +6935,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       }
 
     } else if (k == SNK_CALL) {
+      self._nlAufruf(ni);   // #2830
       var isMethod: int64 := self.sn_iVal(ni);
       // #3169: Ansicht erzeugen bzw. an einen Ansichts-Parameter uebergeben.
       var aNm: pchar := self.sn_sVal(ni);
@@ -7274,11 +7286,26 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
         }
         var arg: int64 := self.sn_c0(ni);
         while (arg >= 0) { self._checkExpr(arg); arg := self.sn_next(arg); }
+        self._nlArgs(ni);   // #2830
       }
 
     } else if (k == SNK_BINOP) {
       self._checkExpr(self.sn_c0(ni));
-      self._checkExpr(self.sn_c1(ni));
+      // #2830: die rechte Seite von `&&` / `||` laeuft nur unter der linken.
+      if (self.sn_iVal(ni) == 85 || self.sn_iVal(ni) == 86) {
+        var nlB: int64 := self._nlSichern();
+        var nlW: int64 := 0;
+        if (self.sn_iVal(ni) == 85) { nlW := 1; }
+        self._nlFakten(self.sn_c0(ni), nlW);
+        self._checkExpr(self.sn_c1(ni));
+        self._nlHolen(nlB);
+      } else {
+        self._checkExpr(self.sn_c1(ni));
+      }
+      if (self.sn_iVal(ni) == 70) {
+        if (self._inferExprType(self.sn_c0(ni)) == TY_PCHAR) { self._nlZugriff(self.sn_c0(ni), ni); }
+        if (self._inferExprType(self.sn_c1(ni)) == TY_PCHAR) { self._nlZugriff(self.sn_c1(ni), ni); }
+      }
       self._checkUtypeBinop(ni);   // #1110
       self._checkEnumBinop(ni);    // #1967
       self._checkBinopTypes(ni);   // #1143
@@ -7288,8 +7315,14 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       self._checkExpr(self.sn_c0(ni));
       self._checkVektorUnop(ni);   // #2222
 
+    } else if (k == SNK_NOT_NULL || k == SNK_SAFE_CAST) {
+      self._checkExpr(self.sn_c0(ni));   // #2830
+    } else if (k == SNK_NULL_COAL) {
+      self._checkExpr(self.sn_c0(ni));   // #2830: fehlte hier (nur in _checkStmt)
+      self._checkExpr(self.sn_c1(ni));
     } else if (k == SNK_INDEX) {
       self._checkExpr(self.sn_c0(ni));
+      self._nlZugriff(self.sn_c0(ni), ni);   // #2830
       if (self._pruefeIndexKeinBereich(ni) == 0) { self._checkExpr(self.sn_c1(ni)); }   // #3168
       self._checkIndexBounds(ni);   // #1156
       self._checkIndexBase(ni);     // #2131
@@ -7301,6 +7334,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     } else if (k == SNK_FIELD) {
       // child0 = base object; field name is in sn_sVal (not a symbol ref)
       self._checkExpr(self.sn_c0(ni));
+      if ((self.sn_iVal(ni) & 1) == 0) { self._nlZugriff(self.sn_c0(ni), ni); }   // #2830
       self._checkFieldExists(ni);
       // WP-BC-22: visibility check when inside a class and base is 'self'
       var baseNi: int64 := self.sn_c0(ni);
@@ -7329,6 +7363,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       }
 
     } else if (k == SNK_NEW) {
+      self._nlAufruf(ni);   // #2830: Konstruktorargumente
       // WP-BC-20: error if instantiating abstract class
       var newName: pchar := self.sn_sVal(ni);
       var newLen:  int64 := self.sn_sLen(ni);
@@ -7753,7 +7788,505 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     return 0;
   }
 
+  // ── #2830: Null-Sicherheit fuer T? ─────────────────────────────────────
+  //
+  // Grundsatz (CLAUDE.md, fail-open): gemeldet wird nur, wenn die Quelle
+  // NACHWEISLICH null sein kann (`?` am deklarierten Typ, `null`, `?.` auf ein
+  // Referenzfeld, `?[`) und -- bei Zuweisungen -- das Ziel nachweislich nicht.
+  // Unbestimmt (importierte Klasse, Alias, Builtin) heisst: keine Meldung.
+  //
+  // Verengung: ein Stapel aus (Pfadknoten, Wurzelsymbol). Ein Pfad ist `x` oder
+  // `x.f.g`; Wurzelsymbol -2 = self, -3 = aufgehoben.
+
+  fn _nlFlag(tn: int64): int64 {
+    if (tn < 0 || tn >= self.pNodeCount) { return 0; }
+    var k: int64 := self.sn_kind(tn);
+    if (k != SNK_TYPE_NAME && k != SNK_TYPE_ARRAY && k != 101) { return 0; }
+    return self.sn_iVal(tn) & 1;
+  }
+
+  fn _nlNameGleich(a: int64, b: int64): int64 {
+    if (self._strNEq(self.sn_sVal(a), self.sn_sLen(a), self.sn_sVal(b), self.sn_sLen(b)) != 0) { return 1; }
+    return 0;
+  }
+
+  fn _nlIstSelf(ni: int64): int64 {
+    if (self.sn_kind(ni) == SNK_IDENT && self._strNEq(self.sn_sVal(ni), self.sn_sLen(ni), "self"c, 4) != 0) { return 1; }
+    return 0;
+  }
+
+  // Deklarierter Typknoten einer Variablen / eines Parameters, sonst -1.
+  fn _nlSymTyp(nm: pchar, nl: int64): int64 {
+    var si: int64 := self.Lookup(nm, nl);
+    if (si < 0) { return -1; }
+    var sk: int64 := self.SymKind(si);
+    if (sk != SYM_VAR && sk != SYM_PARAM) { return -1; }
+    var d: int64 := self.SymNodeIdx(si);
+    if (d < 0 || d >= self.pNodeCount) { return -1; }
+    var dk: int64 := self.sn_kind(d);
+    // Dieselbe Arena-Absicherung wie in _inferExprType: der Knoten muss
+    // wirklich diese Deklaration sein (importierte Symbole zeigen fremd).
+    if (dk == SNK_CATCH) {
+      if (self._strNEq(self.sn_sVal(d), self.sn_sLen(d), nm, nl) == 0) { return -1; }
+      return self.sn_c1(d);
+    }
+    if (dk != SNK_VAR_DECL && dk != SNK_PARAM) { return -1; }
+    if (self._strNEq(self.sn_sVal(d), self.sn_sLen(d), nm, nl) == 0) { return -1; }
+    return self.sn_c0(d);
+  }
+
+  // TYPE_DECL / STRUCT_DECL der Unit zu einem Namen, sonst -1 (Alias zaehlt nicht).
+  fn _nlDeklVonName(nm: pchar, nl: int64): int64 {
+    var si: int64 := self.Lookup(nm, nl);
+    if (si < 0) { return -1; }
+    var d: int64 := self.SymNodeIdx(si);
+    if (d < 0 || d >= self.pNodeCount) { return -1; }
+    var dk: int64 := self.sn_kind(d);
+    if (dk != SNK_TYPE_DECL && dk != SNK_STRUCT_DECL) { return -1; }
+    if (self._strNEq(self.sn_sVal(d), self.sn_sLen(d), nm, nl) == 0) { return -1; }
+    var c: int64 := self.sn_c0(d);
+    if (c >= 0 && self.sn_kind(c) != 7) { return -1; }
+    return d;
+  }
+
+  fn _nlKlasse(ni: int64): int64 {
+    if (ni < 0) { return -1; }
+    var k: int64 := self.sn_kind(ni);
+    if (k == SNK_NOT_NULL) { return self._nlKlasse(self.sn_c0(ni)); }
+    if (k == SNK_IDENT && self._nlIstSelf(ni) != 0) { return self.curClassNi; }
+    if (k == SNK_NEW) { return self._nlDeklVonName(self.sn_sVal(ni), self.sn_sLen(ni)); }
+    var tn: int64 := self._nlTypVon(ni);
+    if (tn < 0 || self.sn_kind(tn) != SNK_TYPE_NAME) { return -1; }
+    return self._nlDeklVonName(self.sn_sVal(tn), self.sn_sLen(tn));
+  }
+
+  // FUNC_DECL der Unit, die ein freier Aufruf meint, sonst -1.
+  fn _nlFnDekl(ni: int64): int64 {
+    var si: int64 := self.Lookup(self.sn_sVal(ni), self.sn_sLen(ni));
+    if (si < 0 || self.SymKind(si) != SYM_FUNC) { return -1; }
+    var d: int64 := self.SymNodeIdx(si);
+    if (d < 0 || d >= self.pNodeCount || self.sn_kind(d) != SNK_FUNC_DECL) { return -1; }
+    if (self._strNEq(self.sn_sVal(d), self.sn_sLen(d), self.sn_sVal(ni), self.sn_sLen(ni)) == 0) { return -1; }
+    return d;
+  }
+
+  // Deklarierter Typknoten eines Ausdrucks, -1 = unbestimmt.
+  fn _nlTypVon(ni: int64): int64 {
+    if (ni < 0 || ni >= self.pNodeCount) { return -1; }
+    var k: int64 := self.sn_kind(ni);
+    if (k == SNK_IDENT) { return self._nlSymTyp(self.sn_sVal(ni), self.sn_sLen(ni)); }
+    if (k == SNK_NOT_NULL) { return self._nlTypVon(self.sn_c0(ni)); }
+    if (k == SNK_CAST) { return self.sn_c1(ni); }
+    if (k == SNK_FIELD) {
+      var cls: int64 := self._nlKlasse(self.sn_c0(ni));
+      if (cls < 0) { return -1; }
+      return self._feldTypNodeInDecl(cls, self.sn_sVal(ni), self.sn_sLen(ni));
+    }
+    if (k == SNK_INDEX) {
+      var bt: int64 := self._nlTypVon(self.sn_c0(ni));
+      if (bt < 0) { return -1; }
+      var bk: int64 := self.sn_kind(bt);
+      if (bk != SNK_TYPE_ARRAY && bk != 101) { return -1; }
+      return self.sn_c0(bt);
+    }
+    if (k == SNK_CALL) {
+      if (self.sn_iVal(ni) == 0) {
+        var fd: int64 := self._nlFnDekl(ni);
+        if (fd < 0) { return -1; }
+        return self.sn_c1(fd);
+      }
+      if (self.sn_iVal(ni) == 1) {
+        var mc: int64 := self._nlKlasse(self.sn_c0(ni));
+        if (mc < 0) { return -1; }
+        var md: int64 := self._methodDeclNi(mc, self.sn_sVal(ni), self.sn_sLen(ni));
+        if (md < 0) { return -1; }
+        return self.sn_c1(md);
+      }
+    }
+    return -1;
+  }
+
+  // Referenztyp (pchar, Array, Klasse) -- nur dort unterscheidet sich null von 0.
+  fn _nlIstRef(tn: int64): int64 {
+    if (tn < 0) { return 0; }
+    var k: int64 := self.sn_kind(tn);
+    if (k == SNK_TYPE_ARRAY || k == 101) { return 1; }
+    if (k != SNK_TYPE_NAME) { return 0; }
+    if (self._strNEq(self.sn_sVal(tn), self.sn_sLen(tn), "pchar"c, 5) != 0) { return 1; }
+    if (self._klsIstReferenz(self.sn_sVal(tn), self.sn_sLen(tn)) != 0) { return 1; }
+    return 0;
+  }
+
+  // Nimmt dieses Ziel NACHWEISLICH kein null an?
+  fn _nlZielNonNull(tn: int64): int64 {
+    if (tn < 0 || tn >= self.pNodeCount) { return 0; }
+    if (self._nlFlag(tn) != 0) { return 0; }
+    var k: int64 := self.sn_kind(tn);
+    if (k == SNK_TYPE_ARRAY || k == 101) { return 1; }
+    if (k != SNK_TYPE_NAME) { return 0; }
+    var nm: pchar := self.sn_sVal(tn);
+    var nl: int64 := self.sn_sLen(tn);
+    var si: int64 := self.Lookup(nm, nl);
+    if (si < 0) {
+      if (self.ResolveType(tn) != TY_UNKNOWN) { return 1; }   // eingebauter Typ
+      return 0;
+    }
+    if (self.SymKind(si) == SYM_ENUM) { return 1; }
+    if (self._klsIstReferenz(nm, nl) != 0) { return 1; }
+    if (self._nlDeklVonName(nm, nl) >= 0) { return 1; }
+    return 0;
+  }
+
+  // Kann der Ausdruck null sein? (Verengung eingerechnet.)
+  fn _nlNullbar(ni: int64): int64 {
+    if (ni < 0 || ni >= self.pNodeCount) { return 0; }
+    var k: int64 := self.sn_kind(ni);
+    if (k == SNK_LIT_NULL) { return 1; }
+    if (k == SNK_NOT_NULL) { return 0; }
+    if (k == SNK_CAST) { return self._nlFlag(self.sn_c1(ni)); }
+    if (k == SNK_SAFE_CAST) { return self._nlNullbar(self.sn_c0(ni)); }
+    if (k == SNK_NULL_COAL) { return self._nlNullbar(self.sn_c1(ni)); }
+    if (k == SNK_SAFE_INDEX) {
+      var et: int64 := self._nlTypVon(self.sn_c2(ni));
+      if (self._nlFlag(et) != 0 || self._nlIstRef(et) != 0) { return 1; }
+      return 0;
+    }
+    if (k == SNK_IDENT || k == SNK_FIELD) {
+      if (self.nlN > 0 && self._nlVerengt(ni) != 0) { return 0; }
+      var tn: int64 := self._nlTypVon(ni);
+      if (self._nlFlag(tn) != 0) { return 1; }
+      // KP-4: `a?.f` ist bei einem Referenz-Feld als FeldTyp? typisiert.
+      if (k == SNK_FIELD && (self.sn_iVal(ni) & 1) != 0) { return self._nlIstRef(tn); }
+      return 0;
+    }
+    if (k == SNK_INDEX) { return self._nlFlag(self._nlTypVon(ni)); }
+    if (k == SNK_CALL) {
+      var rt: int64 := self._nlTypVon(ni);
+      if (rt >= 0) { return self._nlFlag(rt); }
+      if (self.sn_iVal(ni) == 0) {
+        var sgi: int64 := self._fnFindSig(self.sn_sVal(ni), self.sn_sLen(ni));
+        if (sgi >= 0) { return (peek64(self.fnSigTab + sgi * 64 + 32) >> 25) & 1; }
+      }
+    }
+    return 0;
+  }
+
+  // ── Verengung ──────────────────────────────────────────────────────────
+
+  fn _nlPfadSym(ni: int64): int64 {
+    if (ni < 0) { return -1; }
+    var k: int64 := self.sn_kind(ni);
+    if (k == SNK_FIELD) { return self._nlPfadSym(self.sn_c0(ni)); }
+    if (k != SNK_IDENT) { return -1; }
+    if (self._nlIstSelf(ni) != 0) { return -2; }
+    var si: int64 := self.Lookup(self.sn_sVal(ni), self.sn_sLen(ni));
+    if (si < 0) { return -1; }
+    var sk: int64 := self.SymKind(si);
+    if (sk != SYM_VAR && sk != SYM_PARAM) { return -1; }
+    return si;
+  }
+
+  fn _nlGleich(a: int64, b: int64): int64 {
+    var fa: int64 := 0;
+    var fb: int64 := 0;
+    if (self.sn_kind(a) == SNK_FIELD) { fa := 1; }
+    if (self.sn_kind(b) == SNK_FIELD) { fb := 1; }
+    if (fa != fb || self._nlNameGleich(a, b) == 0) { return 0; }
+    if (fa != 0) { return self._nlGleich(self.sn_c0(a), self.sn_c0(b)); }
+    return 1;
+  }
+
+  fn _nlVerengt(ni: int64): int64 {
+    var s: int64 := self._nlPfadSym(ni);
+    if (s == -1) { return 0; }
+    var i: int64 := 0;
+    while (i < self.nlN) {
+      if (peek64(self.nlBuf + i * 16 + 8) == s && self._nlGleich(peek64(self.nlBuf + i * 16), ni) != 0) { return 1; }
+      i := i + 1;
+    }
+    return 0;
+  }
+
+  fn _nlPush(ni: int64, s: int64) {
+    if (s == -1) { return; }
+    if (self.nlN >= self.nlCap) {
+      var nc: int64 := self.nlCap * 2;
+      if (nc < 32) { nc := 32; }
+      var nb: int64 := alloc(nc * 16);
+      if (self.nlN > 0) { memcpy(nb, self.nlBuf, self.nlN * 16); }
+      self.nlBuf := nb;
+      self.nlCap := nc;
+    }
+    poke64(self.nlBuf + self.nlN * 16, ni);
+    poke64(self.nlBuf + self.nlN * 16 + 8, s);
+    self.nlN := self.nlN + 1;
+  }
+
+  fn _nlMerke(ni: int64) {
+    self._nlPush(ni, self._nlPfadSym(ni));
+    // `a?.f != null` sagt auch: a ist nicht null.
+    if (self.sn_kind(ni) == SNK_FIELD && (self.sn_iVal(ni) & 1) != 0) { self._nlMerke(self.sn_c0(ni)); }
+  }
+
+  // Zustand sichern / wiederherstellen: [0] = Anzahl, danach die Eintraege.
+  fn _nlSichern(): int64 {
+    var s: int64 := alloc(8 + self.nlN * 16);
+    poke64(s, self.nlN);
+    if (self.nlN > 0) { memcpy(s + 8, self.nlBuf, self.nlN * 16); }
+    return s;
+  }
+
+  fn _nlHolen(s: int64) {
+    self.nlN := peek64(s);
+    if (self.nlN > 0) { memcpy(self.nlBuf, s + 8, self.nlN * 16); }
+  }
+
+  // Zusammenfluss zweier Zweige: nur was in BEIDEN gilt.
+  fn _nlSchnitt(s: int64) {
+    var i: int64 := 0;
+    while (i < self.nlN) {
+      var sym: int64 := peek64(self.nlBuf + i * 16 + 8);
+      var j: int64 := 0;
+      var da: int64 := 0;
+      while (j < peek64(s)) {
+        if (peek64(s + 16 + j * 16) == sym
+            && self._nlGleich(peek64(s + 8 + j * 16), peek64(self.nlBuf + i * 16)) != 0) { da := 1; }
+        j := j + 1;
+      }
+      if (da == 0) { poke64(self.nlBuf + i * 16 + 8, -3); }
+      i := i + 1;
+    }
+  }
+
+  // Zuweisung an `ziel` hebt auf: bei `x` alles unter x, bei `a.f` jeden Pfad
+  // ueber ein Feld f (ein Alias `b.f` koennte dasselbe Objekt treffen).
+  fn _nlAufheben(ziel: int64) {
+    if (self.nlN == 0) { return; }
+    var k: int64 := self.sn_kind(ziel);
+    var s: int64 := -1;
+    if (k == SNK_IDENT) { s := self._nlPfadSym(ziel); }
+    var i: int64 := 0;
+    while (i < self.nlN) {
+      var weg: int64 := 0;
+      if (s != -1 && peek64(self.nlBuf + i * 16 + 8) == s) { weg := 1; }
+      if (k == SNK_FIELD) {
+        var p: int64 := peek64(self.nlBuf + i * 16);
+        while (self.sn_kind(p) == SNK_FIELD) {
+          if (self._nlNameGleich(p, ziel) != 0) { weg := 1; }
+          p := self.sn_c0(p);
+        }
+      }
+      if (weg != 0) { poke64(self.nlBuf + i * 16 + 8, -3); }
+      i := i + 1;
+    }
+  }
+
+  // Vor einer Schleife (und switch/match/try): was darin zugewiesen wird und
+  // null werden koennte, gilt nicht mehr -- die Ruecksprungkante.
+  fn _nlAufhebenIm(ni: int64) {
+    if (self.nlN == 0 || ni < 0 || ni >= self.pNodeCount) { return; }
+    if (self.sn_kind(ni) == SNK_ASSIGN) {
+      var v: int64 := self.sn_c1(ni);
+      var vk: int64 := -1;
+      if (v >= 0) { vk := self.sn_kind(v); }
+      if (vk != SNK_NEW && vk != SNK_NOT_NULL && vk != SNK_LIT_STR_CAP) { self._nlAufheben(self.sn_c0(ni)); }
+    }
+    var c: int64 := 0;
+    while (c < 4) {
+      var g: int64 := peek64(self.sn_off(ni) + NODE_OFF_C0 + c * 8);
+      while (g >= 0 && g < self.pNodeCount) {
+        self._nlAufhebenIm(g);
+        g := self.sn_next(g);
+      }
+      c := c + 1;
+    }
+  }
+
+  // Was folgt aus `cond` == wahr? `&&` (wahr) und `||` (falsch) buendeln.
+  fn _nlFakten(cond: int64, wahr: int64) {
+    if (cond < 0) { return; }
+    var k: int64 := self.sn_kind(cond);
+    if (k == SNK_UNOP && self.sn_iVal(cond) == 87) {   // !
+      self._nlFakten(self.sn_c0(cond), 1 - wahr);
+      return;
+    }
+    if (k != SNK_BINOP) { return; }
+    var op: int64 := self.sn_iVal(cond);
+    var l: int64 := self.sn_c0(cond);
+    var r: int64 := self.sn_c1(cond);
+    if ((op == 85 && wahr != 0) || (op == 86 && wahr == 0)) {
+      self._nlFakten(l, wahr);
+      self._nlFakten(r, wahr);
+      return;
+    }
+    if ((op == 80 && wahr != 0) || (op == 79 && wahr == 0)) {
+      if (self.sn_kind(r) == SNK_LIT_NULL) { self._nlMerke(l); }
+      else if (self.sn_kind(l) == SNK_LIT_NULL) { self._nlMerke(r); }
+    }
+  }
+
+  // Verlaesst die Anweisung den umgebenden Block in jedem Fall?
+  fn _nlEndet(ni: int64): int64 {
+    if (ni < 0) { return 0; }
+    var k: int64 := self.sn_kind(ni);
+    if (k == SNK_RETURN || k == SNK_THROW || k == SNK_BREAK || k == SNK_CONTINUE || k == SNK_PANIC) { return 1; }
+    if (k == SNK_EXPR_STMT) {
+      var e: int64 := self.sn_c0(ni);
+      if (e >= 0 && self.sn_kind(e) == SNK_CALL && self.sn_iVal(e) == 0) {
+        if (self._strNEq(self.sn_sVal(e), self.sn_sLen(e), "exit"c, 4) != 0) { return 1; }
+        if (self._strNEq(self.sn_sVal(e), self.sn_sLen(e), "sys_exit"c, 8) != 0) { return 1; }
+      }
+      return 0;
+    }
+    if (k == SNK_BLOCK) {
+      var s: int64 := self.sn_c0(ni);
+      while (s >= 0) {
+        if (self._nlEndet(s) != 0) { return 1; }
+        s := self.sn_next(s);
+      }
+      return 0;
+    }
+    if (k == SNK_IF && self.sn_c2(ni) >= 0) {
+      if (self._nlEndet(self.sn_c1(ni)) != 0 && self._nlEndet(self.sn_c2(ni)) != 0) { return 1; }
+    }
+    return 0;
+  }
+
+  // ── Meldestellen ───────────────────────────────────────────────────────
+
+  fn _nlWert(zielTn: int64, wert: int64, msg: pchar) {
+    if (wert >= 0 && self._nlZielNonNull(zielTn) != 0 && self._nlNullbar(wert) != 0) {
+      self._errorNode(msg, wert);
+    }
+  }
+
+  fn _nlZugriff(basis: int64, ni: int64) {
+    if (self._nlNullbar(basis) != 0) {
+      self._errorNode("Zugriff auf einen Wert, der null sein kann (T?): erst `if x != null`, `?.`, `??` oder `x!` (#2830)"c, ni);
+    }
+  }
+
+  fn _nlParams(param: int64, arg: int64) {
+    while (param >= 0 && arg >= 0) {
+      self._nlWert(self.sn_c0(param), arg, "Argument kann null sein (T?), der Parameter ist nicht nullbar (#2830)"c);
+      param := self.sn_next(param);
+      arg := self.sn_next(arg);
+    }
+  }
+
+  // Methodenempfaenger, Methodenargumente, Konstruktor, nullbarer fn-Wert.
+  fn _nlAufruf(ni: int64) {
+    var k: int64 := self.sn_kind(ni);
+    if (k == SNK_NEW) {
+      var cls: int64 := self._nlDeklVonName(self.sn_sVal(ni), self.sn_sLen(ni));
+      if (cls >= 0) {
+        var cm: int64 := self._methodDeclNi(cls, "Create"c, 6);
+        if (cm >= 0) { self._nlParams(self.sn_c0(cm), self.sn_c0(ni)); }
+      }
+      return;
+    }
+    if (self.sn_iVal(ni) == 1) {
+      var recv: int64 := self.sn_c0(ni);
+      self._nlZugriff(recv, ni);
+      var mc: int64 := self._nlKlasse(recv);
+      if (mc >= 0) {
+        var md: int64 := self._methodDeclNi(mc, self.sn_sVal(ni), self.sn_sLen(ni));
+        if (md >= 0) { self._nlParams(self.sn_c0(md), self.sn_c1(ni)); }
+      }
+    } else if (self.sn_iVal(ni) == 0) {
+      var tn: int64 := self._nlSymTyp(self.sn_sVal(ni), self.sn_sLen(ni));
+      var verengt: int64 := 0;
+      if (self.nlN > 0 && self._nlFlag(tn) != 0) {
+        var fs: int64 := self.Lookup(self.sn_sVal(ni), self.sn_sLen(ni));
+        var vi: int64 := 0;
+        while (vi < self.nlN) {
+          var vp: int64 := peek64(self.nlBuf + vi * 16);
+          if (peek64(self.nlBuf + vi * 16 + 8) == fs && self.sn_kind(vp) != SNK_FIELD) { verengt := 1; }
+          vi := vi + 1;
+        }
+      }
+      if (self._nlFlag(tn) != 0 && verengt == 0) {
+        self._errorNode("Aufruf ueber einen Funktionswert, der null sein kann (#2830)"c, ni);
+      }
+    }
+  }
+
+  // Argumente eines freien Aufrufs -- NACH dem Umordnen benannter Argumente.
+  fn _nlArgs(ni: int64) {
+    if (self.sn_iVal(ni) != 0) { return; }
+    var fd: int64 := self._nlFnDekl(ni);
+    if (fd >= 0) {
+      // `extern fn` nimmt NULL nach C-Sitte.
+      if ((self.sn_iVal(fd) & 1) == 0) { self._nlParams(self.sn_c0(fd), self.sn_c0(ni)); }
+      return;
+    }
+    var sgi: int64 := self._fnFindSig(self.sn_sVal(ni), self.sn_sLen(ni));
+    if (sgi < 0) { return; }
+    var fl: int64 := peek64(self.fnSigTab + sgi * 64 + 32);
+    if ((fl & 2) != 0) { return; }
+    var a: int64 := self.sn_c0(ni);
+    var i: int64 := 0;
+    while (a >= 0 && i < 16) {
+      if (((fl >> (32 + i)) & 1) != 0 && self._nlNullbar(a) != 0) {
+        self._errorNode("Argument kann null sein (T?), der Parameter ist nicht nullbar (#2830)"c, a);
+      }
+      a := self.sn_next(a);
+      i := i + 1;
+    }
+  }
+
+  // FA-3: `?` nur an Referenztypen -- bei Skalaren ist null von 0 nicht zu
+  // unterscheiden. Dazu die Startwerte der Modulebene.
+  fn _nlModul(head: int64) {
+    var a: int64 := head;
+    while (a >= 0) {
+      var k: int64 := self.sn_kind(a);
+      if (k == SNK_VAR_DECL || k == SNK_CON_DECL) {
+        self._nlWert(self.sn_c0(a), self.sn_c1(a), "Initialisierung: null in einen nicht nullbaren Typ (`T?` schreiben) (#2830)"c);
+      }
+      a := self.sn_next(a);
+    }
+    var i: int64 := 0;
+    while (i < self.pNodeCount) {
+      if (self.sn_kind(i) == SNK_TYPE_NAME && (self.sn_iVal(i) & 1) != 0) {
+        var si: int64 := self.Lookup(self.sn_sVal(i), self.sn_sLen(i));
+        var skalar: int64 := 0;
+        if (si < 0) {
+          var tid: int64 := self.ResolveType(i);
+          if (self._istSkalarTyp(tid) != 0 && tid != TY_PCHAR) { skalar := 1; }
+          if (tid == TY_FLOAT32 || tid == TY_CHAR) { skalar := 1; }
+        } else if (self.SymKind(si) == SYM_ENUM) {
+          skalar := 1;
+        } else {
+          // Wert-Struct dieser Unit: kein null (gemessen: SIGSEGV beim
+          // Kopieren). Importierte bleiben unbeurteilt.
+          var sd: int64 := self._nlDeklVonName(self.sn_sVal(i), self.sn_sLen(i));
+          if (sd >= 0 && (self.sn_kind(sd) == SNK_STRUCT_DECL || (self.sn_iVal(sd) & 16) != 0)) { skalar := 1; }
+        }
+        if (skalar != 0) {
+          self._errorNodeName("`?` ist nur an Referenztypen zulaessig (Klasse, pchar, Array), nicht an (#2830)"c, i, self.sn_sVal(i), self.sn_sLen(i));
+        }
+      }
+      i := i + 1;
+    }
+  }
+
+  // #2830: Schleifen, switch, match, try -- Zweige verengen nur fuer sich.
   fn _checkStmt(ni: int64) {
+    if (ni < 0 || ni >= self.pNodeCount) { return; }
+    var k: int64 := self.sn_kind(ni);
+    if (k == SNK_REPEAT_UNTIL || k == SNK_FOR || k == SNK_FOR_RANGE || k == SNK_FOR_C
+        || k == SNK_SWITCH || k == SNK_TRY || k == SNK_MATCH) {
+      self._nlAufhebenIm(ni);
+      var nlS: int64 := self._nlSichern();
+      self._checkStmtKern(ni);
+      self._nlHolen(nlS);
+      return;
+    }
+    self._checkStmtKern(ni);
+  }
+
+  fn _checkStmtKern(ni: int64) {
     // #2276: Obergrenze wie in _hasReturnChain — c3 einer `extern fn` ist kein Index.
     if (ni < 0 || ni >= self.pNodeCount) { return; }
     var k: int64 := self.sn_kind(ni);
@@ -7825,6 +8358,9 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       }
       self._pruefeKlasseOhneNew(typeNi, initNi, ni);   // #1519
       self._pruefeAnsichtVar(ni, typeNi, initNi);      // #3169
+      self._nlWert(typeNi, initNi, "Initialisierung: der Wert kann null sein, der Typ ist nicht nullbar (`T?`) (#2830)"c);
+      var nlVoll: int64 := 0;
+      if (initNi >= 0 && self._nlFlag(typeNi) != 0 && self._nlNullbar(initNi) == 0) { nlVoll := 1; }
       self._logReason("var-decl", ni, tid);
       if (initNi >= 0) {
         self._checkExpr(initNi);
@@ -7862,6 +8398,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       }
       var varSi: int64 := self.symCount;
       self._pushSym(self.sn_sVal(ni), self.sn_sLen(ni), SYM_VAR, tid, ni);
+      if (nlVoll != 0) { self._nlPush(ni, varSi); }   // #2830
       // #1858: LOKALE `let`/`co`-Bindungen ebenso vermerken. Der erste Anlauf
       // setzte den Vermerk nur im Top-Level-Pass; damit fielen genau die Faelle
       // durch, die tests/*_test.sh seit #1083 bewachen — vier Pruefungen wurden
@@ -7875,6 +8412,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     } else if (k == SNK_CON_DECL) {
       var initNi: int64 := self.sn_c1(ni);
       if (initNi >= 0) { self._checkExpr(initNi); }
+      self._nlWert(self.sn_c0(ni), initNi, "Initialisierung: null in einen nicht nullbaren Typ (`T?` schreiben) (#2830)"c);
       if (initNi >= 0 && self.sn_c0(ni) >= 0) { self._checkIntKonstBereich(self.ResolveType(self.sn_c0(ni)), initNi, ni); }   // #3399 Rest
       self._pushSym(self.sn_sVal(ni), self.sn_sLen(ni), SYM_CON, self._conSymTyp(ni), ni);
 
@@ -7979,6 +8517,14 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       }
       // #3399 Rest: Element eines festen Arrays (`a[i] := 300` mit `var a: uint8[4]`).
       if (self.sn_kind(lval) == SNK_INDEX) { self._checkElemBereich(lval, self.sn_c1(ni)); }
+      // #2830: null nicht in ein T; die Verengung des Ziels folgt dem Wert.
+      var nlZt: int64 := self._nlTypVon(lval);
+      var nlNull: int64 := self._nlNullbar(self.sn_c1(ni));
+      if (nlNull != 0 && self._nlZielNonNull(nlZt) != 0) {
+        self._errorNode("Zuweisung: der Wert kann null sein, das Ziel ist nicht nullbar (`T?`) (#2830)"c, ni);
+      }
+      self._nlAufheben(lval);
+      if (nlNull == 0 && self._nlFlag(nlZt) != 0) { self._nlMerke(lval); }
       // #1082: Zuweisung an eine Variable mit Bereichstyp -- konstante
       // rechte Seite sofort pruefen.
       if (self.sn_kind(lval) == SNK_IDENT) {
@@ -8000,6 +8546,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       if (self._istAnsichtTyp(self.curFnRetNode) != 0 && self._ansLokal(self.sn_c0(ni), 0) != 0) {
         self._errorNode("Rueckgabe einer Ansicht auf ein lokales Array: das Array endet mit der Funktion (#3169)", ni);
       }
+      self._nlWert(self.curFnRetNode, self.sn_c0(ni), "Rueckgabe: der Wert kann null sein, der Rueckgabetyp ist nicht nullbar (#2830)"c);
       // #1135: der zurueckgegebene Wert muss zum Rueckgabetyp passen.
       if (self.sn_c0(ni) >= 0 && self.curFnRetType != TY_UNKNOWN) {
         var retT: int64 := self._inferExprType(self.sn_c0(ni));
@@ -8050,13 +8597,28 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       }
       if ifFolded == 0 {
         self._checkExpr(ifCondNi);
+        // #2830: Verengung je Zweig; danach gilt, was jeder weiterlaufende
+        // Zweig liefert (`if x == null { return }` verengt den Rest).
+        var nlVor: int64 := self._nlSichern();
+        self._nlFakten(ifCondNi, 1);
         self._checkStmt(self.sn_c1(ni));
+        var nlDann: int64 := self._nlSichern();
+        self._nlHolen(nlVor);
+        self._nlFakten(ifCondNi, 0);
         self._checkStmt(self.sn_c2(ni));
+        if (self._nlEndet(self.sn_c1(ni)) == 0) {
+          if (self._nlEndet(self.sn_c2(ni)) != 0) { self._nlHolen(nlDann); }
+          else { self._nlSchnitt(nlDann); }
+        }
       }
 
     } else if (k == SNK_WHILE) {
+      self._nlAufhebenIm(ni);            // #2830
       self._checkExpr(self.sn_c0(ni));   // condition
+      var nlW: int64 := self._nlSichern();
+      self._nlFakten(self.sn_c0(ni), 1);
       self._checkStmt(self.sn_c1(ni));   // body
+      self._nlHolen(nlW);
 
     } else if (k == SNK_REPEAT_UNTIL) {
       self._checkStmt(self.sn_c0(ni));   // body
@@ -9539,6 +10101,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     // Lyx kennt geschachtelte Funktionen).
     var savedRetType: int64 := self.curFnRetType;
     var savedRetNode: int64 := self.curFnRetNode;
+    var nlAussen: int64 := self._nlSichern();   // #2830
+    self.nlN := 0;
     self.curFnRetNode := self.sn_c1(ni);
     self.curFnRetType := self.ResolveType(self.sn_c1(ni));
     var savedFnBody: int64 := self.curFnBody;      // #1155
@@ -9555,6 +10119,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     while (dp >= 0) {
       var dv: int64 := self.sn_c1(dp);
       if (dv >= 0) {
+        self._nlWert(self.sn_c0(dp), dv, "Default-Wert null an einem nicht nullbaren Parameter (#2830)"c);
         if (self._isCompileTimeConst(dv) == 0) {
           self._errorNodeName("Default-Wert muss zur Uebersetzungszeit feststehen", dv, self.sn_sVal(dp), self.sn_sLen(dp));
         }
@@ -9710,6 +10275,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
 
     self.curFnRetType := savedRetType;   // #1135
     self.curFnRetNode := savedRetNode;   // #3167
+    self._nlHolen(nlAussen);             // #2830
     self.curFnBody    := savedFnBody;    // #1155
     self.ansFnStart   := savedAnsFn;     // #3169
     self._popScope();
@@ -12355,6 +12921,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self.boundsCheckEnabled := 1;  // on by default (safety-first)
     self.curFnRetType := TY_UNKNOWN;   // #1135
     self.curFnRetNode := -1;           // #3167
+    self.nlBuf := 0; self.nlN := 0; self.nlCap := 0;   // #2830
     self.curFnBody    := -1;           // #1155: kein Rumpf ausserhalb einer fn
     self.boundsCheckForced  := 0;  // #1124
     self.debugInfoEnabled   := 0;
@@ -12428,6 +12995,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self.privEnforce := 1;
     self.Pass2(head);
     self.privEnforce := 0;
+    self._nlModul(head);                     // #2830
     self._checkDuplicateFuncs(head);         // #1135
     self._checkLokalGegenImport(head, 0);    // #3256
     self._checkDuplicateMembers(head);       // #1668
@@ -12955,6 +13523,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   fn _userIdentMismatch(wantTypeNi: int64, valueNi: int64): int64 {
     // Ein `as`-Cast ist die ausdrueckliche Umwandlung — wie in _typeMismatch.
     if (valueNi >= 0 && self.sn_kind(valueNi) == SNK_CAST) { return 0; }
+    if (valueNi >= 0 && self.sn_kind(valueNi) == SNK_NOT_NULL) { return self._userIdentMismatch(wantTypeNi, self.sn_c0(valueNi)); }   // #2830
     var w: int64 := self.UserTypeSym(wantTypeNi);
     if (w < 0) { return 0; }
     var g: int64 := self._exprUserSym(valueNi);
