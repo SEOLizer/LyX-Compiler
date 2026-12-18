@@ -393,7 +393,10 @@ Fünf Namen haben unter Linux keine 1:1-Entsprechung und werden umgeschrieben.
 Das ist kein Raten, weil der eingesetzte Wert jeweils **feststeht**:
 `access(p,m)` → `faccessat(AT_FDCWD,p,m)`, `dup2(a,n)` → `dup3(a,n,0)`,
 `futex_wait`/`wake`/`requeue` → `futex(uaddr, OP, …)` mit OP aus
-`linux/futex.h`.
+`linux/futex.h` (WAIT_BITSET, WAKE, CMP_REQUEUE). Die Stelligkeit ist auf
+Linux exakt wait 6, wake 4, requeue 4, waitv 5 (#3480); auf LyxOS 2/2/3.
+`Futex2Requeue` (std.thread) bildet `cmpVal` und `nrWake` auf LyxOS selbst nach
+(nicht atomar).
 
 Nicht vergeben: `sys_udp_open`/`sys_udp_close`. Sie sind LyxOS-eigen (dort ein
 einziger Aufruf, unter Linux `socket`+`bind` bzw. `close`) und werden in der
