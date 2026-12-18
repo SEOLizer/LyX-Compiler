@@ -9,7 +9,7 @@ LYXC="${LYXC:-$ROOT/lyxc}"
 . "$ROOT/tests/lib/qemu.sh"
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
 FAIL=0
-printf 'unit k;\npub con IBIG: uint64 := 18446744073709551615;\npub con IKN: int64 := 300 as int8;\n' > "$T/k.lyx"
+printf 'unit k;\npub con IBIG: uint64 := 18446744073709551615;\npub con IKN: int64 := 300 as int8;\npub con ISCHMAL: uint32 := 5;\n' > "$T/k.lyx"
 cat > "$T/p.lyx" <<'LYX'
 con K: int64 := 300 as int8;
 con K2 := 200 as int8;
@@ -22,6 +22,7 @@ con HALB: uint64 := BIG / 2;
 con REST: uint64 := BIG % 10;
 con SCH: uint64 := BIG >> 60;
 var gK: int64 := 300 as int8;
+con GC32: uint32 := 5;
 var gB: bool := BIG > 1;
 import k;
 fn zahl(v: int64) { PrintLn(v); }
@@ -45,11 +46,14 @@ fn main(): int64 {
     if (IBIG > 1) { PrintStr("j\n"); } else { PrintStr("n\n"); }
     var ih: uint64 := IBIG / 2; zahl(ih as int64);
     var ik: int64 := IKN; zahl(ik);
+    con C32: uint32 := 5;
+    var neg: int64 := 0 - 1;
+    wahr(C32 > neg); wahr(GC32 > neg); wahr(ISCHMAL > neg);
     @if (BIG > 1) { PrintStr("atif-j\n"); } @else { PrintStr("atif-n\n"); }
     return 0;
 }
 LYX
-printf '%s\n' j -56 200 200 100 4464 70000 70000 44 -56 4294967295 -56 44 j n j j n j j 9223372036854775807 5 15 9223372036854775807 5 15 j j 9223372036854775807 44 atif-j > "$T/soll"
+printf '%s\n' j -56 200 200 100 4464 70000 70000 44 -56 4294967295 -56 44 j n j j n j j 9223372036854775807 5 15 9223372036854775807 5 15 j j 9223372036854775807 44 n n n atif-j > "$T/soll"
 for z in x86_64 arm64 riscv; do
   emu=""; [ $z = arm64 ] && emu="$QEMU_ARM64"; [ $z = riscv ] && emu="$QEMU_RISCV64"
   [ $z = x86_64 ] || [ -n "$emu" ] || { echo "FAIL qemu fuer $z fehlt"; FAIL=1; continue; }
