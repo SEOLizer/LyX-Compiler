@@ -281,7 +281,7 @@ var v: int64 := c.get();                // Instance: instance.method()
   `dispose` auf einem lokalen Array (`[N]T`, `array<T>`) gibt den Block per munmap frei (nicht auf win64)
   und setzt die Variable auf 0; `dispose self.items` gibt auch den Block eines Array-FELDES frei (das Feld
   selbst wird nicht genullt). Auf den IR-Zielen gilt dasselbe (seit #3419; i386/arm32 kennen den Opcode nicht: dort gibt das Wachsen eines `push`-Arrays den alten Block nicht frei, #3430 -- Grenze, bis IRO_FREE dort umgesetzt ist).
-  `sizeof(T)` folgt dem Layout des Ziels: fuer einen Struct MIT Methode meldet x86-64 16 (VMT-Zeiger auf Offset 0, #3219), die IR-Ziele 8. `[N][M]S` (Struct-Elemente) ist auf den IR-Zielen (arm64, riscv64) eine laute Abweisung (#3383) und bleibt es; nur x86-64 uebersetzt es (#3433).
+  `sizeof(T)` folgt dem Layout des Ziels: fuer einen Struct MIT Methode meldet x86-64 16 (VMT-Zeiger auf Offset 0, #3219), die IR-Ziele 8. `[N][M]S` (Struct-Elemente) uebersetzen seit #3530 auch die IR-Ziele (arm64, riscv64) fuer lokale und globale Variablen; bis dahin wiesen sie es ab (#3383, #3433).
   Ein Heap-Array (`[N]T` ab 2 KiB, `array<T>` ohne Startwert, `new T[n]` und -- auf den IR-Zielen -- ein
   Array-Literal als Startwert), das den Rahmen nicht verlaesst (nur `v[i]`, `len(v)`, `push(v, x)`,
   `pop(v)`, `dispose v`), wird auch ohne `dispose` am Ende seines Blocks zurueckgegeben (x86-64 und IR-Ziele:

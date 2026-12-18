@@ -176,18 +176,7 @@ fn main(): int64 {
 }
 LYX
 
-# --- [N][M]S: nur x86; die IR-Ziele weisen LAUT ab ---------------------------
-x86only() { # name erwartet (Quelle auf stdin)
-  local name="$1" erw="$2"
-  cat > "$TMP/$name.lyx"
-  if ! (cd "$ROOT" && timeout 200 "$LYXC" --std-path="$ROOT" "$TMP/$name.lyx" -o "$TMP/$name.x86" >"$TMP/$name.log" 2>&1); then
-    no "$name x86" "uebersetzt nicht: $(grep -m1 -iE 'error' "$TMP/$name.log")"; return
-  fi
-  local got
-  got=$( cd "$TMP" && timeout 60 "$TMP/$name.x86" 2>&1 | tr '\n' ' ' ); got="${got% }"
-  if [ "$got" = "$erw" ]; then ok "$name x86: $got"; else no "$name x86" "'$got' erwartet '$erw'"; fi
-}
-x86only global_2d_struct '5 6 1 5' <<'LYX'
+fall global_2d_struct '5 6 1 5' <<'LYX'
 type S = struct { x: int64; y: int64; };
 var g: [2][3]S;
 fn main(): int64 {
@@ -203,7 +192,7 @@ fn main(): int64 {
   return 0;
 }
 LYX
-x86only lokal_2d_struct '5 6 1 5 0' <<'LYX'
+fall lokal_2d_struct '5 6 1 5 0' <<'LYX'
 type S = struct { x: int64; y: int64; };
 fn main(): int64 {
   var g: [2][3]S;
