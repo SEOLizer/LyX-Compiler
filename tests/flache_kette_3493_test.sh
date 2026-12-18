@@ -42,5 +42,14 @@ pruefe() {  # $1 = Ziel, $2 = Laeufer
 pruefe x86_64 ""
 pruefe arm64 "${QEMU_ARM64:-fehlt}"
 pruefe riscv "${QEMU_RISCV64:-fehlt}"
+# Die Schranke der Ausdruckstiefe gilt auf allen Zielen gleich (in Bloecken).
+for n in 60000 60001; do
+    python3 -c "print('unit main;\nfn main(): int64 { var v: int64 := 1; { { { var x: int64 := '+'+'.join(['v']*($n+1))+'; } } } return 0; }')" > "s$n.lyx"
+done
+for z in x86_64 arm64 riscv; do
+    if timeout 120 "$LYXC" s60000.lyx --target=$z -o s.bin >/dev/null 2>&1; then ok "schranke $z nimmt 60000"; else nok "schranke $z nimmt 60000"; fi
+    out=$(timeout 120 "$LYXC" s60001.lyx --target=$z -o s.bin 2>&1); rc=$?
+    if [ $rc = 1 ] && echo "$out" | grep -q "60000 Rechenoperatoren"; then ok "schranke $z weist 60001 ab"; else nok "schranke $z weist 60001 ab" "rc=$rc"; fi
+done
 echo "PASS=$PASS FAIL=$FAIL"
 [ $FAIL -eq 0 ]
