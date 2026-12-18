@@ -1101,7 +1101,12 @@ AssignStmt          = LValue ":=" Expr ";" ;
 
 IncDecStmt          = LValue ( "++" | "--" ) ";" ;
 
-(* Compound assignment: `x += y` desugars to `x := x + y` (likewise -= *= /= %=). *)
+(* Compound assignment: `x += y` wirkt wie `x := x + y` (ebenso -= *= /= %=, und
+   `x++` / `x--` wie `x += 1` / `x -= 1`), mit EINEM Unterschied (#3515): das
+   Ziel wird nur einmal ausgewertet. Jeder Aufruf im Index oder in der
+   Objektkette des Ziels (`a[i()] += v`, `obj().f++`, `m[k()] -= 1`) laeuft
+   genau einmal, von links nach rechts, VOR dem Lesen des alten Werts und vor
+   der rechten Seite. Gelesen und geschrieben wird dasselbe Element. *)
 CompoundAssignStmt  = LValue ( "+=" | "-=" | "*=" | "/=" | "%=" ) Expr ";" ;
 
 IfStmt              = "if"

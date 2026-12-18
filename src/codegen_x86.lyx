@@ -997,6 +997,7 @@ pub type Codegen = class {
   // #3493: Merker fuer die rekursiven Typfragen an CGN_BINOP-Knoten (memoTab);
   // memoEpoche steigt, sobald sich Knotenfeld oder Locals-Tabelle aendern.
   memoTab: int64; memoCap: int64; memoEpoche: int64;
+  emTab: int64; emN: int64; emAssign: int64;   // #3515
   memoN: int64; memoB: int64; memoStmt: int64; stmtNr: int64;
   flIdx:   int64;
   frameSize:  int64;   // bytes allocated below rbp (grows with each local)
@@ -19087,6 +19088,13 @@ pub type Codegen = class {
 
   fn cg_genExpr(ni: int64) {
     if (ni < 0) { self.cg_zeroRax(); return; }
+    if (self.emN > 0) {   // #3515: schon ausgewertet
+      var em: int64 := self.emN - 1;
+      while (em >= 0) {
+        if (peek64(self.emTab + em * 16) == ni) { self.cg_loadRax(peek64(self.emTab + em * 16 + 8)); return; }
+        em -= 1;
+      }
+    }
     // #1030: Beim Emittieren eines aufgeschobenen Aufrufs liefern die
     // Argumentknoten den bei der Vormerkung gesicherten Wert.
     if (self.dfReplay != 0) {
@@ -28073,10 +28081,67 @@ pub type Codegen = class {
     self.cg_asmSchreibeAusgaben(self.cg_nc1(ni));   // #1324
   }
 
+  // #3515: `a[i()] += v`. Die Aufrufe im Ziel werden vorab von links nach
+  // rechts ausgewertet und je in einem Rahmenplatz gehalten; cg_genExpr laedt
+  // fuer diese Knoten den Platz, beim Lesen wie beim Schreiben. Dieselbe
+  // Regel wie IRLower._einmalSammeln -- die beiden muessen uebereinstimmen.
+  fn cg_hatAufruf(ni: int64): int64 {
+    if (ni < 0) { return 0; }
+    var k: int64 := self.cg_nkind(ni);
+    if (k == CGN_CALL || k == CGN_MATCH) { return 1; }
+    if (k == CGN_BINOP || k == CGN_INDEX) {
+      if (self.cg_hatAufruf(self.cg_nc0(ni)) != 0) { return 1; }
+      return self.cg_hatAufruf(self.cg_nc1(ni));
+    }
+    if (k == CGN_UNOP || k == CGN_CAST || k == CGN_FIELD || k == CGN_NOT_NULL) {
+      return self.cg_hatAufruf(self.cg_nc0(ni));
+    }
+    return 0;
+  }
+
+  fn cg_einmalMerken(ni: int64) {
+    if (self.cg_hatAufruf(ni) == 0) { return; }
+    if (self.emN >= 16) {
+      EPrintStrLn("error: codegen: mehr als 16 Aufrufe im Ziel einer Verbundzuweisung (#3515)"c);
+      exit(1);
+    }
+    self.cg_genExpr(ni);
+    var slot: int64 := self.cg_addLocal("__einmal"c, 8);
+    self.cg_storeRax(slot);
+    if (self.emTab == 0) { self.emTab := alloc(16 * 16); }
+    poke64(self.emTab + self.emN * 16, ni);
+    poke64(self.emTab + self.emN * 16 + 8, slot);
+    self.emN += 1;
+  }
+
+  fn cg_einmalSammeln(ni: int64) {
+    if (ni < 0) { return; }
+    var k: int64 := self.cg_nkind(ni);
+    if (k == CGN_IDENT) { return; }
+    if (k == CGN_INDEX) {
+      self.cg_einmalSammeln(self.cg_nc0(ni));
+      self.cg_einmalMerken(self.cg_nc1(ni));
+    } else if (k == CGN_FIELD || k == CGN_CAST || k == CGN_NOT_NULL) {
+      self.cg_einmalSammeln(self.cg_nc0(ni));
+    } else {
+      self.cg_einmalMerken(ni);
+    }
+  }
+
   fn cg_genStmt(ni: int64) {
     if (ni < 0) { return; }
     self.stmtNr += 1;   // #3493
     var k: int64 := self.cg_nkind(ni);
+    if (k == CGN_ASSIGN && self.cg_nival(ni) == ASSIGN_VERBUND && self.emAssign != ni + 1) {
+      var emMarke: int64 := self.emN;
+      var emAussen: int64 := self.emAssign;
+      self.cg_einmalSammeln(self.cg_nc0(ni));
+      self.emAssign := ni + 1;
+      self.cg_genStmt(ni);
+      self.emAssign := emAussen;
+      self.emN := emMarke;
+      return;
+    }
 
     if (k == CGN_BLOCK) {
       self.cg_genBlock(ni);
@@ -40662,6 +40727,7 @@ pub type Codegen = class {
 
   fn Init(src: pchar, nodes: int64, toks: int64) {
     self.memoTab := 0; self.memoCap := 0; self.memoEpoche := 0; self.stmtNr := 0;   // #3493
+    self.emTab := 0; self.emN := 0; self.emAssign := 0;
     self.pSrc   := src;
     self.pNodes := nodes;
     self.pToks  := toks;
