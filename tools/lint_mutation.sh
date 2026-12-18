@@ -95,9 +95,9 @@ if [ -z "$TESTS" ]; then
   t() { local x; for x in "$@"; do printf 'tests/%s_test.sh ' "$x"; done; }
   case "$REL" in
     src/frontend/linter.lyx) TESTS="$TESTS_LINT" ;;
-    src/sema.lyx) TESTS="$(t arity_check sema_bereich_3530 sema_intbereich_3399 range_type konstanten_casts_3520 sema_checks type_check)" ;;
-    src/codegen_x86.lyx) TESTS="$(t konstanten_casts_3520 runtime_checks_reichweite_2956 bounds_check overflow_check_breiten_3211_2889 differenz)" ;;
-    src/ir_lower.lyx) TESTS="$(t konstanten_casts_3520 ir_faltbarer_zweig_2513 differenz)" ;;
+    src/sema.lyx) TESTS="$(t at_if_ausdruecke_3504 arity_check sema_bereich_3530 sema_intbereich_3399 range_type konstanten_casts_3520 sema_checks type_check)" ;;
+    src/codegen_x86.lyx) TESTS="$(t konstanten_operatoren_3504 nullpruefung_peekpoke_3504 konstanten_casts_3520 runtime_checks_reichweite_2956 bounds_check overflow_check_breiten_3211_2889 differenz)" ;;
+    src/ir_lower.lyx) TESTS="$(t konstanten_operatoren_3504 konstanten_casts_3520 ir_faltbarer_zweig_2513 differenz)" ;;
     src/ir_optimize.lyx) TESTS="$(t div_konstante_2330 ir_faltbarer_zweig_2513 differenz)" ;;
     *) echo "keine Testauswahl fuer $REL -- mit -t angeben" >&2; exit 2 ;;
   esac
