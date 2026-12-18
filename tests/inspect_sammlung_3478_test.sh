@@ -26,6 +26,7 @@ fn main(): int64 {
   var sl := ["u"c, "v"c];
   Inspect(a); Inspect(s); Inspect(f); Inspect(b); Inspect(n); Inspect(e); Inspect(m); Inspect(k); Inspect(sl);
   show(s, gm);
+  var na: array<array<int64> >; var nb: array<int64>; push(na, nb); Inspect(na);
   push(g, 1); gm[4] := 5; gm[9] := 6;
   Inspect(g); Inspect(gm);
   return 0;
@@ -43,6 +44,7 @@ cat > "$T/soll" <<'EOL'
 [Inspect:sl] [u, v]
 [Inspect:p] [x, y]
 [Inspect:m] {}
+[Inspect:na] <Adresse>
 [Inspect:g] [1]
 [Inspect:gm] {4: 5, 9: 6}
 EOL
@@ -52,7 +54,7 @@ for z in x86_64: arm64:qemu-aarch64 riscv64:qemu-riscv64; do
     [ -n "$q" ] && { command -v $q >/dev/null || { echo "SKIP $ziel: $q fehlt"; continue; }; }
     opt=; [ -n "$q" ] && opt=--target=$ziel
     "$LYXC" --std-path=. $opt "$T/i.lyx" -o "$T/i.$ziel" > "$T/log" 2>&1 || { nok "$ziel Bau" "$(tail -3 "$T/log")"; continue; }
-    $q "$T/i.$ziel" > "$T/aus" 2>&1
+    $q "$T/i.$ziel" 2>&1 | sed 's/<Adresse [0-9]*>/<Adresse>/' > "$T/aus"
     cmp -s "$T/aus" "$T/soll" && ok "$ziel" || nok "$ziel" "$(diff "$T/soll" "$T/aus" | head -8)"
 done
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
