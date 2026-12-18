@@ -71,6 +71,8 @@ fn main(): int64 {
     zeigeXml("xselbst"c, "<config><a/><b>x</b></config>"c);
     zeigeXml("xattr"c, "<config version=\"1\"><name attr='x'>server</name></config>"c);
     zeigeXml("xrootattr"c, "<config version=\"1\"><name>server</name></config>"c);
+    zeigeXml("xmix"c, "<config version=\"1\"><name attr='x'>server</name><port>8080</port></config>"c);
+    zeigeXml("xohneattr"c, "<config><name>server</name><port>8080</port></config>"c);
     zeigeXml("xdekl"c, "<?xml version=\"1.0\"?><a><b>x</b></a>"c);
     zeigeXml("xzweiwurzeln"c, "<b>eins</b><c>zwei</c>"c);
     zeigeXml("xenkel"c, "<a><b><c>tief</c></b></a>"c);
@@ -199,8 +201,10 @@ pruef xleerraum    "rc:2|name:server|port:8080" "#2971 Einrueckung und Zeilenumb
 pruef xblatt       "rc:1|name:server"           "#2971 Blattwurzel ergibt einen Eintrag mit ihrem Text"
 pruef xleer        "rc:1|config:"               "#2971 leeres Element ergibt einen Eintrag mit leerem Text"
 pruef xselbst      "rc:2|a:|b:x"                "#2971 selbstschliessendes Kind zaehlt mit"
-pruef xattr        "rc:0"                       "#3440 Attribute werden abgewiesen (rc 0), nicht still verworfen (vorher rc:1|name:server, #2971)"
-pruef xrootattr    "rc:0"                       "#3440 Attribut am Wurzelelement wird ebenfalls abgewiesen"
+pruef xattr        "rc:3|@version:1|name:server|name/@attr:x" "#3440 Attribute werden Eintraege: Wurzel als @name, Kind als kind/@name (vorher rc:1|name:server)"
+pruef xrootattr    "rc:2|@version:1|name:server" "#3440 Wurzelattribut wird als @version geliefert"
+pruef xmix        "rc:4|@version:1|name:server|name/@attr:x|port:8080" "#3440 Attribute neben Kindern: Elementwerte unveraendert"
+pruef xohneattr   "rc:2|name:server|port:8080" "#3440 Gegenprobe ohne Attribute: dieselben Elementwerte wie in xmix"
 pruef xdekl        "rc:1|b:x"                   "#2971 XML-Deklaration wird uebersprungen"
 pruef xzweiwurzeln "rc:0"                       "#2971 zwei Wurzeln werden abgewiesen" "rc:1 mit 'b'/'eins', '<c>' verschwand still"
 pruef xenkel       "rc:0"                       "#2971 Enkelelemente werden abgewiesen statt als Markup geliefert" "rc:1 mit '<c>tief' als Text"
