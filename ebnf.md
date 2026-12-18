@@ -207,7 +207,7 @@ nicht benutzbar.
 |---|---|---|
 | `asm` | in Anweisungsposition und das naechste Token ist `{` | `ParseStmt`, `_isSoftKw(… "asm") && Peek2() == TK_LBRACE` |
 | `defer` | in Anweisungsposition, gefolgt von etwas, das eine Anweisung beginnen kann | `ParseStmt` |
-| `discard` | in Anweisungsposition, gefolgt von einem Bezeichner (#3436) | `ParseStmt`, `_isSoftKw(… "discard") && TokKind(cur+1) == TK_IDENT` |
+| `discard` | in Anweisungsposition, gefolgt von einem Bezeichner, `super` oder `new` (#3436, #3484) | `ParseStmt`, `_isSoftKw(… "discard") && TokKind(cur+1)` in `TK_IDENT`, `TK_SUPER`, `TK_NEW` |
 | `limit` | unmittelbar hinter der Bedingung eines `while` und gefolgt von `(` | `_isSoftKw(… "limit") && TokKind(cur+1) == TK_LPAREN` |
 | `range` | hinter `in` in einem `for`, sowie in `dim`/`utype` vor `LO..HI` | `Check(TK_IN) && _isSoftKw(cur+1, "range")` |
 | `step` | unmittelbar hinter der oberen Grenze einer Zaehlschleife und vor `do`/`{` (#2832) | `_parseSchrittweite`, `_isSoftKw(cur, "step")` |
