@@ -3,7 +3,7 @@
 # liefert beim Fehltyp null (vorher das Objekt selbst). Beide Seiten: richtiger
 # Typ liefert das Objekt (Schreiben wirkt auf das Original), falscher null;
 # null und Upcast bleiben. Kein `as` im Programm -- `as?` allein muss die
-# Typkennung einschalten. Drei Ziele.
+# Typkennung einschalten. Drei Ziele, dazu ILP32.
 set -u
 cd "$(dirname "$0")/.."
 . "$(dirname "$0")/lib/qemu.sh"
@@ -62,6 +62,27 @@ for z in x86_64:- arm64:"${QEMU_ARM64:-}" riscv64:"${QEMU_RISCV64:-}"; do
   fi
   aus="$($em "$T/p.$tz" 2>&1)"; rc=$?
   if [ "$aus" = "$SOLL" ] && [ "$rc" = 0 ]; then ok "$tz"; else nok "$tz" "rc=$rc '$(echo "$aus" | tr '\n' ' ')'"; fi
+done
+# ILP32: der Typwort-Slot ist 4 Byte breit -- virtueller Aufruf, `is`, `as`, `as?`.
+cat > "$T/v.lyx" <<'EOL'
+type B = class { a: int64; virtual fn W(): int64 { return 1; } };
+type D = class extends B { override fn W(): int64 { return 2; } };
+fn main(): int64 {
+    var b: B := new D(); PrintLn(b.W());
+    var d: D := b as D; PrintLn(d.W());
+    var n: D := new B() as? D; PrintLn((n as int64 == 0) as int64);
+    PrintLn((b is D) as int64);
+    return 0;
+}
+EOL
+for z in linux-i386:"${QEMU_I386:-}" linux-arm32:"${QEMU_ARM32:-}"; do
+  tz="${z%%:*}"; em="${z#*:}"
+  if [ -z "$em" ]; then echo "HINWEIS: kein qemu fuer $tz"; continue; fi
+  if ! "$LYXC" --std-path="$PWD" "$T/v.lyx" --target="$tz" -o "$T/v.$tz" > "$T/bau.log" 2>&1; then
+    nok "$tz" "Bau: $(grep -m3 -i error "$T/bau.log")"; continue
+  fi
+  aus="$($em "$T/v.$tz" 2>&1 | tr '\n' ' ')"
+  if [ "$aus" = "2 2 1 1 " ]; then ok "$tz"; else nok "$tz" "'$aus'"; fi
 done
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" = 0 ]
