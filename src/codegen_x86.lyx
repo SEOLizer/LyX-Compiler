@@ -6000,6 +6000,12 @@ pub type Codegen = class {
         EPrintStrLn("codegen error: Division durch 0 im Anfangswert einer Konstanten (#3460)"c);
         exit(1);
       }
+      // #3520: vorzeichenlose Operanden -- dieselbe Wahl wie zur Laufzeit.
+      if (LyxOpVorzeichen(bop) != 0
+          && (self.cg_isUnsignedExpr(self.cg_nc0(node)) != 0
+              || (bop >= 81 && bop <= 84 && self.cg_isUnsignedExpr(self.cg_nc1(node)) != 0))) {
+        return LyxUBinOp(bop, lv, rv);
+      }
       if (bop == 73) { return lv / rv; }                                  // TK_SLASH
       if (bop == 74) { return lv % rv; }                                  // TK_PERCENT
       if (bop == 89) { return lv ^ rv; }                                  // TK_BITXOR
@@ -6044,17 +6050,21 @@ pub type Codegen = class {
       var zielF: int64 := self.cg_istF64Konstante(node);
       var quelleF: int64 := self.cg_istF64Konstante(cInner);
       if (zielF != 0 && quelleF == 0) { return cg_f64AlsBits(cv as f64); }
+      var ctn2: int64 := self.cg_nc1(node);
+      // #3520: auf die Breite des Ziels kuerzen wie zur Laufzeit --
+      // `con K := 300 as int8` lieferte 300.
+      var ca: int64 := 0;
+      if (ctn2 >= 0) { ca := self.cg_narrowKindOf(self.cg_nsval(ctn2), self.cg_nslen(ctn2)); }
       if (zielF == 0 && quelleF != 0) {
-        var ctn2: int64 := self.cg_nc1(node);
         // Nur in eine Ganzzahl abschneiden; jeder andere Zieltyp (bool, pchar)
         // aus einem Gleitkommawert wird nicht still erraten.
         if (ctn2 >= 0 && cg_istGanzzahlTypName(self.cg_nsval(ctn2), self.cg_nslen(ctn2)) != 0) {
-          return cg_bitsAlsF64(cv) as int64;
+          return self.cg_narrowConst(cg_bitsAlsF64(cv) as int64, ca);
         }
         EPrintStrLn("error: Cast eines Gleitkommawerts in einen Nicht-Ganzzahltyp im Anfangswert einer Konstanten (#2148)."c);
         exit(1);
       }
-      return cv;
+      return self.cg_narrowConst(cv, ca);
     }
     if (k == CGN_FIELD) {
       var ez: int64 := alloc(8);
@@ -6286,6 +6296,10 @@ pub type Codegen = class {
       // bleibt die Rechnung stehen und prueft zur Laufzeit.
       if (self.overflowCheckEnabled != 0
           && self.cg_constOverflow(bop, lv, rv, self.cg_isU64Expr(ni)) != 0) { return 0; }
+      // #3520: vorzeichenlos nicht falten -- der Emitter waehlt die richtige Form.
+      if (LyxOpVorzeichen(bop) != 0
+          && (self.cg_isUnsignedExpr(self.cg_nc0(ni)) != 0
+              || self.cg_isUnsignedExpr(self.cg_nc1(ni)) != 0)) { return 0; }
       if (bop == CGT_PLUS)    { self.foldBuf := lv + rv;  return 1; }
       if (bop == CGT_MINUS)   { self.foldBuf := lv - rv;  return 1; }
       if (bop == CGT_STAR)    { self.foldBuf := lv * rv;  return 1; }
@@ -16825,6 +16839,9 @@ pub type Codegen = class {
         if (gp == 0 as pchar || gl <= 0) { return 0; }
         return self.cg_typeNameIsUnsigned(gp, gl);
       }
+      // #3520: die dritte Herkunft -- `con BIG: uint64` (wie cg_isU64Expr).
+      var ci: int64 := self.cg_findConIdx(nm, nl);
+      if (ci >= 0) { return peek8(self.conIsU64 + ci) as int64; }
       return 0;
     }
     if (k == CGN_CAST) {
@@ -20031,7 +20048,6 @@ pub type Codegen = class {
         // ausgeschrieben und kannte nur die KURZEN Schreibweisen der
         // vorzeichenbehafteten Typen: `x as int8` und `x as int16` kuerzten
         // nichts, `x as i8` schon — obwohl §7 beide als denselben Typ fuehrt.
-        self.cg_emitNarrowRax(self.cg_narrowKindOf(tname, tlen));
         // f64: convert int64 bits in rax to IEEE 754 double via cvtsi2sd
         //
         // #1511: NUR wenn die Quelle eine Ganzzahl ist. Steht links schon ein
@@ -20065,16 +20081,18 @@ pub type Codegen = class {
             self.cg_emitUtypeRange(utCastDst);
           }
         }
-        // R5: f64 → int64: cvttsd2si (truncate-towards-zero)
-        if (self.cg_seq(tname, tlen, "int64", 5) || self.cg_seq(tname, tlen, "i64", 3)) {
-          if (self.cg_isF64Expr(self.cg_nc0(ni)) != 0) {
-            // movq xmm0, rax      (66 48 0F 6E C0)
-            self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x6E); self.cg_e8(0xC0);
-            // cvttsd2si rax, xmm0 (F2 48 0F 2C C0)
-            self.cg_e8(0xF2); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x2C); self.cg_e8(0xC0);
-          }
+        // R5: f64 → Ganzzahl: cvttsd2si (truncate-towards-zero).
+        // #3520: fuer JEDE Ganzzahlbreite, nicht nur int64 -- und VOR dem
+        // Kuerzen. Vorher kuerzte `f as int8` die IEEE-Bits (200.0 -> 0).
+        // Dieselbe Folge wie lowerCast in ir_lower (FTOI, dann _schmalKuerzen).
+        if (cg_istGanzzahlTypName(tname, tlen) != 0 && self.cg_isF64Expr(self.cg_nc0(ni)) != 0) {
+          // movq xmm0, rax      (66 48 0F 6E C0)
+          self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x6E); self.cg_e8(0xC0);
+          // cvttsd2si rax, xmm0 (F2 48 0F 2C C0)
+          self.cg_e8(0xF2); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x2C); self.cg_e8(0xC0);
         }
-        // i64, u64, pchar, bool, char, f32: no-op (already 64-bit in rax)
+        self.cg_emitNarrowRax(self.cg_narrowKindOf(tname, tlen));
+        // pchar, bool, char, f32: no-op (already 64-bit in rax)
       }
 
     } else if (k == CGN_IS_EXPR) {
