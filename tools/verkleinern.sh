@@ -33,7 +33,7 @@ if [ "${1:-}" = --signatur ]; then
   case "$modus" in
     ziele)
       DIFF_FRIST="$VERKL_FRIST" DIFF_FLAGS="-I $VERKL_INC ${opt[*]}" DIFF_EINGABE="$5" bash "$ROOT/tests/differenz_bestand_test.sh" --eins "$prog" |
-        grep -oE 'uebersetzt auf keinem Ziel|(x86|arm64|riscv)-O[02]=(uebersetzt-nicht(\[[^]]*\])?|rc[0-9]+(\+stdout)?)' |
+        grep -oE 'uebersetzt auf keinem Ziel|(x86|arm64|riscv)-O[02]=(uebersetzt-nicht(\[[^]]*\])?|rc[0-9]+(\+stdout)?(\+stderr)?)' |
         sed -E 's/line [0-9]+/line/g' | tr '\n' ' ' ;;
     *)
       (cd "$d" && exec timeout -s KILL "$VERKL_FRIST" "$LYXC" --std-path="$ROOT" -I "$VERKL_INC" "${opt[@]}" "$prog" -o "$d/k.bin") >"$d/k.log" 2>&1
