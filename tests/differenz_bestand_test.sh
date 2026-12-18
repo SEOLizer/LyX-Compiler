@@ -11,6 +11,7 @@
 # Bekannte Abweichungen: tests/known-red.txt, Zeilen "differenz:<Pfad>".
 #
 # Aufruf: differenz_bestand_test.sh [Datei.lyx]...   (Vorgabe: ganze Liste)
+# DIFF_FLAGS (Schalter) und DIFF_EINGABE (stdin): fuer tools/verkleinern.sh.
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
@@ -33,13 +34,13 @@ eins() {
     esac
     for s in -O0 -O2; do
       k="$t/$z$s"; : > "$k.out"; : > "$k.err"
-      if (cd "$ROOT" && "$LYXC" --std-path="$ROOT" -I "$(cd "$ROOT" && realpath "$(dirname "$src")")" $tflag $s "$src" -o "$k.bin") >"$k.log" 2>&1; then
+      if (cd "$ROOT" && "$LYXC" --std-path="$ROOT" -I "$(cd "$ROOT" && realpath "$(dirname "$src")")" $tflag $s ${DIFF_FLAGS:-} "$src" -o "$k.bin") >"$k.log" 2>&1; then
         # Leeres Arbeitsverzeichnis je Zelle: Dateien, die ein Programm anlegt,
         # sieht die naechste Zelle nicht. setsid: ein Signal trifft nur sie.
         mkdir "$k.d"
         (cd "$k.d" && ulimit -c 0 && ulimit -v 4000000 && ulimit -f 20000 &&
           exec env -i HOME="$k.d" PATH=/usr/bin:/bin setsid -w timeout -s KILL "${DIFF_FRIST:-$([ "${DIFF_LANG:-0}" = 1 ] && echo 120 || echo 30)}" \
-            $emu "$k.bin" </dev/null >"$k.out" 2>"$k.err") 2>/dev/null
+            $emu "$k.bin" <"${DIFF_EINGABE:-/dev/null}" >"$k.out" 2>"$k.err") 2>/dev/null
         local rc=$?
         erg+=("$rc $(cksum < <(head -c 1000000 "$k.out") | tr ' ' -) $(grep -av '^qemu: uncaught target signal' "$k.err" | head -c 1000000 | cksum | tr ' ' -)")
       else

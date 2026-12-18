@@ -114,54 +114,9 @@ erzeuge_fest() {
   erzeuge "$1"
 }
 
-# ── Verkleinerer ──────────────────────────────────────────────────────────
-# signatur DATEI -> welche Zellen wie abweichen. Ein Kandidat, der nirgends
-# mehr uebersetzt, hat eine andere Signatur und wird verworfen.
-signatur() {
-  bash "$ROOT/tests/differenz_bestand_test.sh" --eins "$1" |
-    grep -oE 'uebersetzt auf keinem Ziel|(x86|arm64|riscv)-O[02]=(uebersetzt-nicht|rc[0-9]+(\+stdout)?(\+stderr)?)' | tr '\n' ' '
-}
-# interessant DATEI — VERKL_PRUEF ersetzt das Urteil (Selbsttest).
-interessant() {
-  if [ -n "${VERKL_PRUEF:-}" ]; then $VERKL_PRUEF "$1"; else [ "$(signatur "$1")" = "$SOLLSIG" ]; fi
-}
-verkleinere() {
-  local ein="$1" aus="$2" dir n stueck i geaendert
-  dir="$(mktemp -d)"; cp "$ein" "$aus"
-  if [ -z "${VERKL_PRUEF:-}" ]; then
-    SOLLSIG="$(signatur "$ein")"
-    [ -n "$SOLLSIG" ] || { echo "verkleinere: $ein weicht nicht ab" >&2; return 1; }
-  fi
-  # 1) Zeilenbloecke streichen, Blockgroesse halbierend, bis nichts mehr geht.
-  geaendert=1
-  while [ $geaendert = 1 ]; do
-    geaendert=0
-    n=$(wc -l < "$aus")
-    for ((stueck = n/2; stueck >= 1; stueck /= 2)); do
-      i=1
-      while [ $i -le "$(wc -l < "$aus")" ]; do
-        sed "$i,$((i+stueck-1))d" "$aus" > "$dir/k.lyx"
-        if interessant "$dir/k.lyx"; then cp "$dir/k.lyx" "$aus"; geaendert=1
-        else i=$((i+stueck)); fi
-      done
-    done
-    # 2) innerste Klammer "(A op B)" durch A oder B ersetzen.
-    local zeile=1 teil seite neu alt
-    while [ $zeile -le "$(wc -l < "$aus")" ]; do
-      alt="$(sed -n "${zeile}p" "$aus")"
-      while IFS= read -r teil; do
-        [ -n "$teil" ] || continue
-        for seite in 's/^(\([^ ]*\) .*/\1/' 's/.* \([^ ]*\))$/\1/'; do
-          neu="$(sed "$seite" <<<"${teil}")"
-          { head -n $((zeile-1)) "$aus"; printf '%s\n' "${alt/"$teil"/"$neu"}"; tail -n +$((zeile+1)) "$aus"; } > "$dir/k.lyx"
-          if interessant "$dir/k.lyx"; then cp "$dir/k.lyx" "$aus"; geaendert=1; alt="$(sed -n "${zeile}p" "$aus")"; break; fi
-        done
-      done < <(grep -oE '\([A-Za-z0-9_.]+ ([-+*/%&|^]|<<|>>) [A-Za-z0-9_.]+\)' <<<"$alt")
-      zeile=$((zeile+1))
-    done
-  done
-  rm -rf "$dir"
-}
+# Verkleinert wird mit tools/verkleinern.sh (#3495), Urteil: dieselben Zellen
+# weichen gleich ab.
+verkleinere() { bash "$ROOT/tools/verkleinern.sh" -m ziele -o "$2" "$1"; }
 
 case "${1:-}" in
   --erzeuge) erzeuge_fest "$2"; exit 0 ;;
@@ -176,13 +131,9 @@ PASS=0; FAIL=0
 ok() { echo "PASS $1"; PASS=$((PASS+1)); }
 no() { echo "FAIL $1"; FAIL=$((FAIL+1)); }
 
-# Selbstpruefungen: Erzeuger bytegleich, Verkleinerer kuerzt auf das Minimum.
+# Selbstpruefung: Erzeuger bytegleich (Verkleinerer: tests/verkleinern_3495_test.sh).
 bash "$0" --erzeuge 7 > "$TMP/a"; bash "$0" --erzeuge 7 > "$TMP/b"; bash "$0" --erzeuge 8 > "$TMP/c"
 if cmp -s "$TMP/a" "$TMP/b" && ! cmp -s "$TMP/a" "$TMP/c"; then ok "gleicher Startwert bytegleich, anderer verschieden"; else no "Erzeuger nicht wiederholbar"; fi
-printf 'eins\nx := (MARKE + 2);\ndrei\nvier\nfuenf\n' > "$TMP/v.lyx"
-VERKL_PRUEF="grep -q MARKE" verkleinere "$TMP/v.lyx" "$TMP/v.klein"
-[ "$(cat "$TMP/v.klein")" = 'x := MARKE;' ] && ok "Verkleinerer" || no "Verkleinerer: $(cat "$TMP/v.klein")"
-
 VON="${ZUFALL_VON:-1}"
 ANZAHL="${ZUFALL_ANZAHL:-$([ "${ZUFALL_LANG:-0}" = 1 ] && echo 2000 || echo 40)}"
 seq "$VON" $((VON + ANZAHL - 1)) | xargs -P"${DIFF_JOBS:-4}" -I{} bash "$0" --ein-wert {} "$TMP" | sort -n > "$TMP/erg"
