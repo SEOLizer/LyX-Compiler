@@ -745,3 +745,7 @@ Zusage entsteht die LDAXR/STLXR-Schleife (Grundbestand jedes AArch64).
 | ID | Bedeutung | Aufruf | Abdeckung |
 |---|---|---|---|
 | 857 | Linux gettid (asm-generic Nr. 178) | `sys_gettid` auf arm64/riscv (LSC_GETTID) | arm64, riscv; x86 eigener Zweig, lyxos ID 66 |
+| 858 | Linux dup (asm-generic Nr. 23) | `sys_dup` auf arm64/riscv (LSC_DUP, #3518) | arm64, riscv; x86 eigener Zweig, lyxos ID 31 |
+| 859 | Linux sync (Nr. 81) | `sys_sync` auf arm64/riscv (LSC_SYNC, #3518) | arm64, riscv; lyxos ID 34 |
+| 860 | Linux getcwd (Nr. 17) | `sys_getcwd` auf arm64/riscv (LSC_GETCWD, #3518) | arm64, riscv; lyxos ID 37 |
+| 861 | Linux chdir (Nr. 49) | `sys_chdir` auf arm64/riscv (LSC_CHDIR, #3518) | arm64, riscv; lyxos ID 38 |
