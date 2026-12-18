@@ -6,6 +6,7 @@ set -u
 cd "$(dirname "$0")/.."
 LYXC=${LYXC:-./lyxc}
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] && . "$_g"
+. "$(dirname "$0")/lib/qemu.sh"
 PASS=0; FAIL=0
 ok()  { echo "PASS $1"; PASS=$((PASS+1)); }
 nok() { echo "FAIL $1${2:+ -- $2}"; FAIL=$((FAIL+1)); }
@@ -81,7 +82,7 @@ type K = class { a: int64; fn m(): int64 { return self.a; } };
 fn main(): int64 { var x := new K[2]; x[0].a := 1; x[1].a := 3; PrintLn(x[0].a); PrintLn(x[1].a); return 0; }
 EOL
 soll=$'1\n3\n1\n3\n1\n3'
-for z in x86_64: arm64:qemu-aarch64 riscv64:qemu-riscv64; do
+for z in x86_64: arm64:${QEMU_ARM64:-fehlt} riscv64:${QEMU_RISCV64:-fehlt}; do
     ziel=${z%:*}; q=${z#*:}
     [ -z "$q" ] && [ "$(uname -m)" != x86_64 ] && continue
     [ -n "$q" ] && { command -v $q >/dev/null || { echo "SKIP $ziel: $q fehlt"; continue; }; }

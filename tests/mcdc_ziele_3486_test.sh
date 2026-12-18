@@ -6,6 +6,7 @@
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"
+. "$(dirname "$0")/lib/qemu.sh"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 cd "$TMP" || exit 1
 PASS=0; FAIL=0
@@ -13,8 +14,8 @@ ok() { echo "PASS $1"; PASS=$((PASS+1)); }
 no() { echo "FAIL $1: $2"; FAIL=$((FAIL+1)); }
 
 ZIELE="linux"
-command -v qemu-aarch64 >/dev/null && ZIELE="$ZIELE arm64"
-command -v qemu-riscv64 >/dev/null && ZIELE="$ZIELE riscv64"
+[ -n "$QEMU_ARM64" ] && ZIELE="$ZIELE arm64"
+[ -n "$QEMU_RISCV64" ] && ZIELE="$ZIELE riscv64"
 
 cat > p.lyx <<'LYX'
 fn main(): int64 {
@@ -56,7 +57,7 @@ fn main(): int64 {
 LYX
 
 for t in $ZIELE; do
-  Q=""; [ "$t" = arm64 ] && Q=qemu-aarch64; [ "$t" = riscv64 ] && Q=qemu-riscv64
+  Q=""; [ "$t" = arm64 ] && Q=$QEMU_ARM64; [ "$t" = riscv64 ] && Q=$QEMU_RISCV64
   bau() { "$LYXC" --std-path="$ROOT" --target="$t" --mcdc-laufzeit "$1.lyx" -o "$1.$t" >"$1.$t.log" 2>&1 || { no "$t-$1-bau" "$(grep -i error "$1.$t.log" | head -1)"; return 1; }; }
   lauf() { local p="$1" m="$2" a=() k=0; while [ "$k" -lt "$m" ]; do a+=(x); k=$((k+1)); done
     rm -f "$p.$t.mcdc"; $Q "./$p.$t" "${a[@]}" >/dev/null 2>&1; local rc=$?; [ -f "$p.$t.mcdc" ] && cp "$p.$t.mcdc" "$p.$t.$m.run"; return $rc; }

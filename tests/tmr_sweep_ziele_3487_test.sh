@@ -6,6 +6,7 @@
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"
+. "$(dirname "$0")/lib/qemu.sh"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 PASS=0; FAIL=0
 ok() { echo "PASS $1"; PASS=$((PASS+1)); }
@@ -64,7 +65,7 @@ fn main(): int64 {
 }'
 
 GELAUFEN=0
-for z in arm64:qemu-aarch64 riscv64:qemu-riscv64; do
+for z in arm64:${QEMU_ARM64:-fehlt} riscv64:${QEMU_RISCV64:-fehlt}; do
   t="${z%:*}"; q="${z#*:}"
   command -v "$q" >/dev/null || continue
   GELAUFEN=1

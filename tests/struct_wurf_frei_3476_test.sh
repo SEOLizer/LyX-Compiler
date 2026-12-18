@@ -7,6 +7,7 @@ set -u
 cd "$(dirname "$0")/.."
 LYXC=${LYXC:-./lyxc}
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] && . "$_g"
+. "$(dirname "$0")/lib/qemu.sh"
 PASS=0; FAIL=0
 ok()  { echo "PASS $1"; PASS=$((PASS+1)); }
 nok() { echo "FAIL $1${2:+ -- $2}"; FAIL=$((FAIL+1)); }
@@ -72,7 +73,7 @@ fn main(): int64 {
 }
 EOL
 ESC=$'1\n2\n1\n2\n10\n1\n330\n71275\n5'
-for z in arm64:qemu-aarch64 riscv64:qemu-riscv64; do
+for z in arm64:${QEMU_ARM64:-fehlt} riscv64:${QEMU_RISCV64:-fehlt}; do
     ziel=${z%:*}; q=${z#*:}
     command -v $q >/dev/null || { echo "SKIP $ziel: $q fehlt"; continue; }
     for n in thr:45000750000 loc:45000750000 par:1800000 esc; do

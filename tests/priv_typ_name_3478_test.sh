@@ -6,6 +6,7 @@ set -u
 cd "$(dirname "$0")/.."
 LYXC=${LYXC:-./lyxc}; LYXC=$(readlink -f "$LYXC"); ROOT=$PWD
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] && . "$_g"
+. "$(dirname "$0")/lib/qemu.sh"
 PASS=0; FAIL=0
 ok()  { echo "PASS $1"; PASS=$((PASS+1)); }
 nok() { echo "FAIL $1${2:+ -- $2}"; FAIL=$((FAIL+1)); }
@@ -33,7 +34,7 @@ fn main(): int64 {
 }
 EOL
 soll=$'5\n3\n7\n123\n41\n9'
-for z in x86_64: arm64:qemu-aarch64; do
+for z in x86_64: arm64:${QEMU_ARM64:-fehlt}; do
     ziel=${z%:*}; q=${z#*:}
     [ -z "$q" ] && [ "$(uname -m)" != x86_64 ] && continue
     [ -n "$q" ] && { command -v $q >/dev/null || { echo "SKIP $ziel: $q fehlt"; continue; }; }

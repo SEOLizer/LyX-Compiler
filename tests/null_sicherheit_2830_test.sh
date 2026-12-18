@@ -8,6 +8,7 @@
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
+. "$(dirname "$0")/lib/qemu.sh"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 ulimit -c 0
 PASS=0; FAIL=0
@@ -89,7 +90,7 @@ an() {
   for t in x86 arm64 riscv; do
     rm -f "$TMP/c"
     if [ $t = x86 ]; then cmd=""; else
-      cmd=qemu-aarch64; [ $t = riscv ] && cmd=qemu-riscv64
+      cmd=${QEMU_ARM64:-fehlt}; [ $t = riscv ] && cmd=${QEMU_RISCV64:-fehlt}
       command -v $cmd >/dev/null 2>&1 || { echo "SKIP $t: $cmd fehlt"; continue; }
     fi
     if ! "$LYXC" "$TMP/c.lyx" --std-path="$ROOT" $OPT $([ $t != x86 ] && echo --target=$t) -o "$TMP/c" >"$TMP/c.log" 2>&1; then
