@@ -43,5 +43,12 @@ for z in "x86_64:" "arm64:${QEMU_ARM64:-fehlt}" "riscv:${QEMU_RISCV64:-fehlt}"; 
     ist=$($q "$T/$ziel")
     if [ "$ist" = "$soll" ]; then ok "$ziel"; else nok "$ziel" "$ist"; fi
 done
+# Die Rueckgabeflusspruefung (#3415) zaehlt wie der Codegen.
+printf 'unit main;\nfn f(j: int64): int64 { if (j == 7) { return 7; } match j { case 1 => { break; } case _ => { break; } } }\nfn main(): int64 { return f(1); }\n' > "$T/offen.lyx"
+printf 'unit main;\nfn f(): int64 { var j: int64 := 0; while (true) { match j { case 1 => { break; } case _ => { return 0; } } j := j + 1; } }\nfn main(): int64 { return f(); }\n' > "$T/endlos.lyx"
+out=$("$LYXC" "$T/offen.lyx" -o "$T/offen" 2>&1)
+if echo "$out" | grep -q "#3415"; then ok "break im match: Ende erreichbar"; else nok "break im match: Ende erreichbar" "$out"; fi
+out=$("$LYXC" "$T/endlos.lyx" -o "$T/endlos" 2>&1) && ok "break im match verlaesst die Schleife nicht" || nok "break im match verlaesst die Schleife nicht" "$out"
+
 echo "PASS=$PASS FAIL=$FAIL"
 [ $FAIL -eq 0 ]
