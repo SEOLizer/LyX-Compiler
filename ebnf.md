@@ -1278,6 +1278,11 @@ ReturnStmt          = "return" [ Expr ] ";" ;
 
 BreakStmt           = "break" ";" ;
 
+(* #3513: `break` verlaesst die innerste umgebende Schleife, `switch`- ODER
+   `match`-Anweisung. Ein `break` in einem Fallrumpf beendet also nur den
+   `match`, nicht die Schleife darum; `continue` gilt immer der Schleife.
+   Gleich auf allen Zielen. *)
+
 ContinueStmt        = "continue" ";" ;
 
 DeferStmt           = "defer" Statement ;
