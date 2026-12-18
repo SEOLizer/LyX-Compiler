@@ -1323,33 +1323,14 @@ pub type EmitRISCV64 = class {
     // Opcode-Pruefung verschwand der Opcode sogar spurlos, und das Programm
     // bekam einen Zeiger auf nichts.
     //
-    // Verfahren wie im arm64-Backend: die Bytes stehen INLINE im Codestrom,
-    // die Adresse entsteht PC-relativ, und ein Sprung fuehrt darum herum. Das
-    // spart eine eigene Datensektion und funktioniert auf jedem Ladeort.
+    // #3519: Die Bytes stehen im DATENbereich, nicht inline im Codestrom. Wie
+    // auf x86-64 sind Literale damit beschreibbar; im Code-Segment (r-x) gab
+    // jeder Schreibzugriff SIGSEGV und sys_read -14. Bytes und Adresse traegt
+    // emitGlobalsPool nach -- im Relocsatz steht dafuer -(imm+1).
     if op == IRO_CONST_STR {
-      var strBufR: int64 := peek64(self.ir + 32);
-      var spR: int64 := strBufR + imm;
-    // #1968: Die Laenge steht im VORSPANN vor der Zeichenkette (acht Byte bei
-    // off-8, von irAddString gelegt), nicht in der Nullterminierung. `StrLen`
-    // schnitt hier alles ab dem ersten Nullbyte im INHALT ab — bei einer
-    // eingebetteten Datei (#1961) blieb davon ein Bruchstueck plus Fremdbytes
-    // aus dem anschliessenden Speicher. Die Null wird weiterhin MITgeschrieben,
-    // die Laufzeit erwartet sie bei pchar; sie ist nur nicht mehr das Mass.
-      var lenR: int64 := _irStrLenVorspann(strBufR, imm);
-      var totalR: int64 := lenR + 1;                     // mit der abschliessenden 0
-      var padR: int64 := (4 - (totalR & 3)) & 3;         // auf 4 Byte auffuellen
-      var paddedR: int64 := totalR + padR;
-      // AUIPC t0, 0 → t0 = Adresse DIESES Befehls
-      self.rv_e32(0x00000297);
-      // ADDI t0, t0, 12 → hinter AUIPC + ADDI + JAL, also an den Anfang der Bytes
-      self.rv_ADDI(RV_T0, RV_T0, 12);
-      // JAL x0, 4 + paddedR → ueber die Zeichenkette hinweg
-      self.rv_JAL_x0(4 + paddedR);
-      var iR: int64 := 0;
-      while (iR < lenR) { self.rv_e8(peek8(spR + iR)); iR := iR + 1; }
-      self.rv_e8(0);
-      var pR: int64 := 0;
-      while (pR < padR) { self.rv_e8(0); pR := pR + 1; }
+      self.recordGlobalReloc(self.codeLen, 0 - imm - 1);
+      self.rv_e32(0x17 | (RV_T0 << 7));       // AUIPC t0, 0
+      self.rv_ADDI(RV_T0, RV_T0, 0);          // ADDI  t0, t0, 0
       self.rv_storeSlot(dest);
     }
 
@@ -3257,6 +3238,31 @@ pub type EmitRISCV64 = class {
       var ge: int64 := 0;
       while ge < self.extCount { self.rv_e32(0); self.rv_e32(0); ge := ge + 1; }
     }
+    // #3519: Zeichenkettenliterale, je auf 8 Byte ausgerichtet.
+    var strBuf: int64 := peek64(self.ir + 32);
+    var si: int64 := 0;
+    while si < self.globRelocCount {
+      var rec: int64 := self.globRelocBuf + si * 16;
+      var idx: int64 := peek64(rec + 8);
+      if idx < 0 {
+        var imm: int64 := 0 - idx - 1;
+        // #1968: Die Laenge steht im Vorspann, nicht in der Nullterminierung --
+        // eine eingebettete Datei (#1961) enthaelt Nullbytes im Inhalt.
+        var len: int64 := _irStrLenVorspann(strBuf, imm);
+        while (self.codeLen & 7) != 0 { self.rv_e8(0); }
+        var codeOff: int64 := peek64(rec + 0);
+        var delta: int64 := self.codeLen - codeOff;
+        var hi: int64 := (delta + 0x800) >> 12;
+        var lo: int64 := delta - (hi << 12);
+        self.rv_poke32at(codeOff, 0x17 | (RV_T0 << 7) | ((hi & 0xFFFFF) << 12));
+        self.rv_poke32at(codeOff + 4, 0x13 | (RV_T0 << 7) | (RV_T0 << 15) | ((lo & 0xFFF) << 20));
+        var bi: int64 := 0;
+        while bi < len { self.rv_e8(peek8(strBuf + imm + bi)); bi := bi + 1; }
+        self.rv_e8(0);
+      }
+      si := si + 1;
+    }
+    while (self.codeLen & 7) != 0 { self.rv_e8(0); }
   }
 
   // AUIPC traegt die oberen 20 Bit, ADDI die unteren 12 — und weil ADDI sein
@@ -3268,12 +3274,14 @@ pub type EmitRISCV64 = class {
       var rec:     int64 := self.globRelocBuf + i * 16;
       var codeOff: int64 := peek64(rec + 0);
       var gIdx:    int64 := peek64(rec + 8);
-      var target:  int64 := self.globalsOff + gIdx * 8;
-      var delta:   int64 := target - codeOff;
-      var hi:      int64 := (delta + 0x800) >> 12;
-      var lo:      int64 := delta - (hi << 12);
-      self.rv_poke32at(codeOff, 0x17 | (RV_T2 << 7) | ((hi & 0xFFFFF) << 12));
-      self.rv_poke32at(codeOff + 4, 0x13 | (RV_T2 << 7) | (RV_T2 << 15) | ((lo & 0xFFF) << 20));
+      if gIdx >= 0 {   // negativ = Literal, schon in emitGlobalsPool gesetzt
+        var target:  int64 := self.globalsOff + gIdx * 8;
+        var delta:   int64 := target - codeOff;
+        var hi:      int64 := (delta + 0x800) >> 12;
+        var lo:      int64 := delta - (hi << 12);
+        self.rv_poke32at(codeOff, 0x17 | (RV_T2 << 7) | ((hi & 0xFFFFF) << 12));
+        self.rv_poke32at(codeOff + 4, 0x13 | (RV_T2 << 7) | (RV_T2 << 15) | ((lo & 0xFFF) << 20));
+      }
       i := i + 1;
     }
     // #2162: GOT-Ladebefehle — AUIPC t1 / LD t1, dieselbe Teilung.
