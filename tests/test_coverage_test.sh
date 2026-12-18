@@ -59,6 +59,8 @@ is_exempt() {
                                           # und ausgefuehrt wird es von
                                           # tests/wasm32_vektoren_2121_test.sh,
                                           # das im test-Ziel haengt.
+    mutation_korpus/*.lyx)   return 0 ;;  # #3504: Uebersetzungskorpus von tools/lint_mutation.sh,
+                                          # gefahren von mutation_werkzeug_3504 bzw. make mutation.
     lint-golden/*.lyx|lint-golden-ln2b/*.lyx)       return 0 ;;  # #3409: Pruefmuster mit Zeilenmarken,
                                           # kein Test. tests/linter_golden_3409_test.sh
                                           # liest jede Datei und vergleicht die

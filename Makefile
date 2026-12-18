@@ -524,6 +524,13 @@ fuzz-parser: lyxc
 abi-matrix: lyxc
 	@bash tools/abi_matrix.sh $(ABI_MATRIX)
 
+# #3504: Mutationstest am Compiler (lange Laeufe, nicht Teil von `make test`).
+# Schalter ueber MUT_ARGS, z. B. MUT_ARGS="-l src/sema.lyx -f _evalConstExpr -j 2".
+MUT_ARGS ?= -l src/codegen_x86.lyx -f cg_foldConst -j 2
+.PHONY: mutation
+mutation: lyxc
+	@bash tools/lint_mutation.sh $(MUT_ARGS)
+
 .PHONY: test-known-red
 test-known-red: lyxc
 	@fail=0; n=0; nf=0; \
