@@ -1437,11 +1437,32 @@ pub type Linter = class {
     return a;
   }
 
-  fn lnt_checkFree(st: int64) {
+  // #3484 (#3408 Stufe 2): gibt `st` die Variable n auf JEDEM Weg frei --
+  // direkt, oder als if/else (auch else-if), dessen Zweige sie alle freigeben?
+  // shortcut: ein Zweig, der ohne free per return/break endet, zaehlt nicht als
+  // Freigabe; Schleifen, switch, try ebenso (nur Treffer gehen verloren).
+  fn lnt_mustFree(st: int64, n: pchar, nl: int64): int64 {
+    if (st < 0) { return 0; }
+    var k: int64 := self.lnt_kind(st);
+    if (k == LNK_IF) {
+      if (self.lnt_mustFree(self.lnt_c1(st), n, nl) == 0) { return 0; }
+      return self.lnt_mustFree(self.lnt_c2(st), n, nl);
+    }
+    if (k == LNK_BLOCK) {
+      var s: int64 := self.lnt_c0(st);
+      while (s >= 0) {
+        if (self.lnt_mustFree(s, n, nl) != 0) { return 1; }
+        s := self.lnt_next(s);
+      }
+      return 0;
+    }
     var a: int64 := self.lnt_freeTarget(st);
-    if (a < 0) { return; }
-    var n: pchar := self.lnt_sPtr(a);
-    var nl: int64 := self.lnt_sLen(a);
+    if (a >= 0 && self.lnt_strEq(self.lnt_sPtr(a), self.lnt_sLen(a), n, nl) != 0) { return 1; }
+    return 0;
+  }
+
+  // Ab der Geschwisteranweisung hinter `st` (die n freigegeben hat) nach W038/W039 suchen.
+  fn lnt_scanFreed(st: int64, n: pchar, nl: int64) {
     var s: int64 := self.lnt_next(st);
     while (s >= 0) {
       var k: int64 := self.lnt_kind(s);
@@ -1460,6 +1481,68 @@ pub type Linter = class {
       // koennte (die Anweisung selbst wurde oben noch geprueft: `return peek64(p);`).
       if (k == LNK_RETURN || k == LNK_BREAK || k == LNK_THROW) { return; }
       s := self.lnt_next(s);
+    }
+  }
+
+  // #3484 (#3408 Stufe 2, Aliasing): `var q := p;` bzw. `q := p;` im selben Block
+  // vor dem free macht q zum zweiten Namen desselben Blocks -- solange bis zum
+  // free weder p noch q neu gebunden wird.
+  fn lnt_scanAliases(first: int64, st: int64, n: pchar, nl: int64) {
+    var s: int64 := first;
+    while (s >= 0 && s != st) {
+      var k: int64 := self.lnt_kind(s);
+      var dst: pchar := 0 as pchar;
+      var dl: int64 := 0;
+      var src: int64 := -1;
+      if (k == LNK_VAR_DECL) {
+        dst := self.lnt_sPtr(s); dl := self.lnt_sLen(s); src := self.lnt_c1(s);
+      } else if (k == LNK_ASSIGN) {
+        var t: int64 := self.lnt_c0(s);
+        if (t >= 0 && self.lnt_kind(t) == LNK_IDENT) {
+          dst := self.lnt_sPtr(t); dl := self.lnt_sLen(t); src := self.lnt_c1(s);
+        }
+      }
+      if (src >= 0 && self.lnt_kind(src) == LNK_CAST) { src := self.lnt_c0(src); }
+      if (src >= 0 && self.lnt_kind(src) == LNK_IDENT) {
+        var other: pchar := 0 as pchar;
+        var ol: int64 := 0;
+        if (self.lnt_strEq(self.lnt_sPtr(src), self.lnt_sLen(src), n, nl) != 0) { other := dst; ol := dl; }
+        else if (self.lnt_strEq(dst, dl, n, nl) != 0) { other := self.lnt_sPtr(src); ol := self.lnt_sLen(src); }
+        if (ol > 0 && self.lnt_strEq(other, ol, n, nl) == 0 && self.lnt_findVar(other, ol) >= 0) {
+          var m: int64 := self.lnt_next(s);
+          var fest: int64 := 1;
+          while (m >= 0 && m != st) {
+            if (self.lnt_walk(m, 2, n, nl) >= 0 || self.lnt_walk(m, 2, other, ol) >= 0) { fest := 0; }
+            m := self.lnt_next(m);
+          }
+          if (fest != 0) { self.lnt_scanFreed(st, other, ol); }
+        }
+      }
+      s := self.lnt_next(s);
+    }
+  }
+
+  fn lnt_checkFree(first: int64, st: int64) {
+    var a: int64 := self.lnt_freeTarget(st);
+    if (a >= 0) {
+      self.lnt_scanFreed(st, self.lnt_sPtr(a), self.lnt_sLen(a));
+      self.lnt_scanAliases(first, st, self.lnt_sPtr(a), self.lnt_sLen(a));
+      return;
+    }
+    if (self.lnt_kind(st) != LNK_IF) { return; }
+    // Kandidaten: die direkten free-Anweisungen des then-Zweigs.
+    var t: int64 := self.lnt_c1(st);
+    if (t >= 0 && self.lnt_kind(t) == LNK_BLOCK) { t := self.lnt_c0(t); }
+    while (t >= 0) {
+      var b: int64 := self.lnt_freeTarget(t);
+      if (b >= 0) {
+        var n: pchar := self.lnt_sPtr(b);
+        var nl: int64 := self.lnt_sLen(b);
+        if (self.lnt_mustFree(st, n, nl) != 0 && self.lnt_walk(st, 2, n, nl) < 0) {
+          self.lnt_scanFreed(st, n, nl);
+        }
+      }
+      t := self.lnt_next(t);
     }
   }
 
@@ -2121,7 +2204,7 @@ pub type Linter = class {
         break;
       }
       if (prevStmt >= 0) { self.lnt_checkDeadStore(prevStmt, stmt); }   // W032 (#3401)
-      self.lnt_checkFree(stmt);                                          // W038/W039 (#3408)
+      self.lnt_checkFree(firstStmt, stmt);                               // W038/W039 (#3408)
       self.lnt_lintStmt(stmt);
       seenReturn := self.lnt_stmtEndet(stmt);
       if (self.lnt_isEndless(stmt) != 0) { seenEndless := 1; }
