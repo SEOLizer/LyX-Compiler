@@ -1558,6 +1558,7 @@ pub type Codegen = class {
   localIsArray:      int64;
   localElemFloat:    int64;   // #1374: 1 = Elementtyp des Arrays ist f64/f32
   localMapStrKey:    int64;   // #1291: 1 = Map<pchar,V> — Schluessel per Inhalt vergleichen
+  localMapArt:    int64;   // #3478: 1 + Art(K)*8 + Art(V) einer Map, 0 = keine (cg_inspArt)
   localArraySize:    int64;  // WP-BC-51: int64 buffer, stores array length per local (0 = not array)
   // #1230: Zeilenlaenge M eines `[N][M]T`. 0 = eindimensional. Das Layout ist
   // FLACH (N*M Slots hinter einem {cap,len}-Kopf); `m[i]` liefert die Adresse
@@ -2505,6 +2506,9 @@ pub type Codegen = class {
       var mkb: int64 := alloc(nc);              // #1291
       memcpy(mkb, self.localMapStrKey, self.localCount);
       self.localMapStrKey := mkb;
+      var mab: int64 := alloc(nc);              // #3478
+      memcpy(mab, self.localMapArt, self.localCount);
+      self.localMapArt := mab;
       var sb: int64 := alloc(nc * 8);
       i := 0;
       memcpy(sb, self.localArraySize, self.localCount * 8);
@@ -2554,6 +2558,7 @@ pub type Codegen = class {
     poke8(self.localElemNarrow   + self.localCount, 0);   // #2889
     poke8(self.localFrameArr     + self.localCount, 0);   // #3202
     poke8(self.localMapStrKey    + self.localCount, 0);   // #1291
+    poke8(self.localMapArt + self.localCount, 0);   // #3478
     poke64(self.localArraySize   + self.localCount * 8, 0);
     poke64(self.localArrayRow    + self.localCount * 8, 0);   // #1230
     poke8(self.localIsRedundant  + self.localCount, 0);  // WP-3.1
@@ -9241,10 +9246,15 @@ pub type Codegen = class {
   // (c0; der Wertetyp in c1, dieselbe Stelle liest sema in _checkMapKeyType).
   fn cg_markMapStrKey(localIdx: int64, typeNode: int64) {
     if (localIdx < 0 || typeNode < 0) { return; }
+    // #3478: `array<T>` -- Art des Elements fuer Inspect (pchar erkennt `a[i]` nicht selbst)
+    if (self.cg_nkind(typeNode) == 61) { poke8(self.localMapArt + localIdx, self.cg_inspArt(self.cg_nc0(typeNode))); return; }
     if (self.cg_nkind(typeNode) != 60) { return; }
     if (self.cg_seq(self.cg_nsval(typeNode), self.cg_nslen(typeNode), "Map", 3) == 0) { return; }
     var keyTy: int64 := self.cg_nc0(typeNode);
     if (keyTy < 0 || self.cg_nkind(keyTy) != 60) { return; }
+    var kArt: int64 := self.cg_inspArt(keyTy);
+    var vArt: int64 := self.cg_inspArt(self.cg_nc1(typeNode));
+    if (kArt > 0 && vArt > 0) { poke8(self.localMapArt + localIdx, 1 + (kArt - 1) * 8 + (vArt - 1)); }
     if (self.cg_seq(self.cg_nsval(keyTy), self.cg_nslen(keyTy), "pchar", 5) != 0) {
       poke8(self.localMapStrKey + localIdx, 1);
     }
@@ -20608,6 +20618,167 @@ pub type Codegen = class {
   // cg_inferPrintType --, Inspect ging nur nie durch sie. Jetzt ist es
   // dieselbe Ausgabe wie EPrintLn(x) nach dem Praefix. Aggregate werden als
   // Adresse gekennzeichnet, damit sie nicht wie ein Wert aussehen.
+  // #3478: Ausgabeart eines Typknotens: 1 Ganzzahl, 2 pchar, 3 f64, 4 bool, 0 = nicht
+  // skalar (dann bleibt es bei `<Adresse N>`).
+  fn cg_inspArt(tn: int64): int64 {
+    if (tn < 0 || self.cg_nkind(tn) != 60 || self.cg_nc0(tn) >= 0) { return 0; }
+    var p: pchar := self.cg_nsval(tn);
+    var l: int64 := self.cg_nslen(tn);
+    if (self.cg_seq(p, l, "pchar", 5)) { return 2; }
+    if (self.cg_seq(p, l, "f64", 3)) { return 3; }
+    if (self.cg_seq(p, l, "bool", 4)) { return 4; }
+    if (self.cg_seq(p, l, "int64", 5) || self.cg_seq(p, l, "int32", 5) || self.cg_seq(p, l, "int16", 5)
+        || self.cg_seq(p, l, "int8", 4) || self.cg_seq(p, l, "uint64", 6) || self.cg_seq(p, l, "uint32", 6)
+        || self.cg_seq(p, l, "uint16", 6) || self.cg_seq(p, l, "uint8", 5)) { return 1; }
+    return 0;
+  }
+
+  // Typknoten der Modulvariable `ni` in dieser Unit, -1 = keine.
+  fn cg_inspGlobalTyp(ni: int64): int64 {
+    var cur: int64 := self.topLevelHead;
+    while (cur >= 0) {
+      if (self.cg_nkind(cur) == CGN_VAR_DECL && self.cg_nslen(cur) == self.cg_nslen(ni)
+          && self.cg_seq(self.cg_nsval(cur), self.cg_nslen(cur), self.cg_nsval(ni), self.cg_nslen(ni))) { return self.cg_nc0(cur); }
+      cur := self.cg_nnext(cur);
+    }
+    return 0 - 1;
+  }
+
+  // Wert in rax nach Art auf den Fehlerkanal.
+  fn cg_inspRax(art: int64) {
+    if (art == 4) {
+      self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);                  // test rax, rax
+      var pF: int64 := self.cg_bumpVor(0x84);
+      self.cg_inspText("true"c, 4);
+      self.cg_e8(0xE9); var pE: int64 := self.codeLen; self.cg_e32(0);
+      self.cg_bumpZiel(pF);
+      self.cg_inspText("false"c, 5);
+      self.cg_bumpZiel(pE);
+      return;
+    }
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC7);                    // mov rdi, rax
+    if (art == 3) {
+      var ppF: int64 := self.cg_emitCall();
+      self.cg_helferRel32(ppF, CG_H_F64FMT);
+      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC7);                  // mov rdi, rax
+    }
+    var pp: int64 := self.cg_emitCall();
+    if (art == 1) { self.cg_helferRel32(pp, CG_H_EPRINTINT); } else { self.cg_helferRel32(pp, CG_H_EPRINTSTR); }
+  }
+
+  fn cg_inspSchritt(off: int64, oben: int64) {
+    self.cg_loadRax(off);
+    self.cg_e8(0x48); self.cg_e8(0xFF); self.cg_e8(0xC0);                    // inc rax
+    self.cg_storeRax(off);
+    self.cg_e8(0xE9); self.cg_e32(oben - self.codeLen - 4);                  // jmp oben
+  }
+
+  // rax = [off] < [[zeiger] + versatz] ? sonst zum Ende (Rueckgabe: Flickstelle).
+  fn cg_inspBis(off: int64, zeiger: int64, versatz: int64): int64 {
+    self.cg_loadRax(zeiger);
+    self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x48); self.cg_e8(versatz);   // mov rcx, [rax+versatz]
+    self.cg_loadRax(off);
+    self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC8);                    // cmp rax, rcx
+    return self.cg_bumpVor(0x8D);                                            // jge
+  }
+
+  fn cg_inspWennNichtNull(off: int64, text: pchar, len: int64) {
+    self.cg_loadRax(off);
+    self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);                    // test rax, rax
+    var p: int64 := self.cg_bumpVor(0x84);
+    self.cg_inspText(text, len);
+    self.cg_bumpZiel(p);
+  }
+
+  // `[1, 2]`: Schleife ueber einen verdeckten Zaehler, jedes Element als eingeschobener
+  // `a[i]`-Knoten -- Breite und Typ wie bei `Print(a[i])`. Ein nie belegtes Array ist `[]`.
+  fn cg_inspDynArray(argNode: int64, elArt: int64) {
+    var off: int64 := self.cg_reserveFrame(8);
+    var nm: pchar := "__insp_i";
+    var iOff: int64 := self.cg_addLocal(nm, 8);
+    var ki: int64 := self.cg_synKnoten(CGN_IDENT, 0 - 1, 0 - 1, (nm as int64) - (self.pSrc as int64), 8);
+    var kx: int64 := self.cg_synKnoten(CGN_INDEX, argNode, ki, 0, 0);
+    self.cg_genExpr(argNode);
+    self.cg_storeRax(off);
+    self.cg_zeroRax();
+    self.cg_storeRax(iOff);
+    self.cg_inspText("["c, 1);
+    self.cg_loadRax(off);
+    self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);                    // test rax, rax
+    var pNull: int64 := self.cg_bumpVor(0x84);
+    var oben: int64 := self.codeLen;
+    var pEnde: int64 := self.cg_inspBis(iOff, off, 8);                       // len
+    self.cg_inspWennNichtNull(iOff, ", "c, 2);
+    if (elArt == 2) {
+      self.cg_genExpr(kx);
+      self.cg_inspRax(2);
+    } else {
+      self.cg_genPrintMulti(kx, 0, 1);
+    }
+    self.cg_inspSchritt(iOff, oben);
+    self.cg_bumpZiel(pEnde);
+    self.cg_bumpZiel(pNull);
+    self.cg_inspText("]\n"c, 2);
+    self.cg_zeroRax();
+  }
+
+  // `{k: v}` in Tabellenreihenfolge. Kopf {cap, anzahl, eintraege}, Eintrag 32 Byte
+  // {schluessel, wert, hash, belegt} -- wie _lyx_map_set; dieselbe Schleife wie
+  // _inspMap im IR-Weg.
+  fn cg_inspMap(argNode: int64, arten: int64) {
+    var m: int64 := self.cg_reserveFrame(8);
+    var i: int64 := self.cg_reserveFrame(8);
+    var e: int64 := self.cg_reserveFrame(8);
+    var n: int64 := self.cg_reserveFrame(8);
+    self.cg_genExpr(argNode);
+    self.cg_storeRax(m);
+    self.cg_zeroRax();
+    self.cg_storeRax(i);
+    self.cg_storeRax(n);
+    self.cg_inspText("{"c, 1);
+    self.cg_loadRax(m);
+    self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);                    // test rax, rax
+    var pNull: int64 := self.cg_bumpVor(0x84);
+    var oben: int64 := self.codeLen;
+    var pEnde: int64 := self.cg_inspBis(i, m, 0);                            // cap
+    self.cg_loadRax(i);
+    self.cg_e8(0x48); self.cg_e8(0xC1); self.cg_e8(0xE0); self.cg_e8(0x05);  // shl rax, 5
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC1);                    // mov rcx, rax
+    self.cg_loadRax(m);
+    self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x40); self.cg_e8(0x10);  // mov rax, [rax+16]
+    self.cg_e8(0x48); self.cg_e8(0x01); self.cg_e8(0xC8);                    // add rax, rcx
+    self.cg_storeRax(e);
+    self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x40); self.cg_e8(0x18);  // mov rax, [rax+24]
+    self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);
+    var pFrei: int64 := self.cg_bumpVor(0x84);
+    self.cg_inspWennNichtNull(n, ", "c, 2);
+    self.cg_loadRax(e);
+    self.cg_storeRax(n);
+    self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x00);                    // mov rax, [rax]
+    self.cg_inspRax(arten / 8 + 1);
+    self.cg_inspText(": "c, 2);
+    self.cg_loadRax(e);
+    self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x40); self.cg_e8(0x08);  // mov rax, [rax+8]
+    self.cg_inspRax((arten & 7) + 1);
+    self.cg_bumpZiel(pFrei);
+    self.cg_inspSchritt(i, oben);
+    self.cg_bumpZiel(pEnde);
+    self.cg_bumpZiel(pNull);
+    self.cg_inspText("}\n"c, 2);
+    self.cg_zeroRax();
+  }
+
+  fn cg_synKnoten(kind: int64, c0: int64, c1: int64, sval: int64, slen: int64): int64 {
+    var k: int64 := self.cg_neuerKnoten();
+    var o: int64 := self.cg_noff(k);
+    poke64(o + CG_OFF_KIND, kind);
+    poke64(o + CG_OFF_C0, c0); poke64(o + CG_OFF_C1, c1);
+    poke64(o + CG_OFF_C2, 0 - 1); poke64(o + CG_OFF_C3, 0 - 1);
+    poke64(o + CG_OFF_NEXT, 0 - 1); poke64(o + CG_OFF_TOKIDX, 0); poke64(o + CG_OFF_IVAL, 0);
+    poke64(o + CG_OFF_SVAL, sval); poke64(o + CG_OFF_SLEN, slen); poke64(o + CG_OFF_ISPUB, 0);
+    return k;
+  }
+
   fn cg_genInspect(argNode: int64) {
     self.cg_inspText("[Inspect:"c, 9);
     if (self.cg_nkind(argNode) == CGN_IDENT) {
@@ -20656,6 +20827,35 @@ pub type Codegen = class {
         self.cg_inspText("]\n"c, 2);
         self.cg_zeroRax();
         return;
+      }
+    }
+    // #3478: dynamisches Array mit Skalar-Elementen und Map mit Skalar-Schluessel/-Wert.
+    if (self.cg_nkind(argNode) == CGN_IDENT) {
+      var sli: int64 := self.cg_findLocalIdx(self.cg_nsval(argNode), self.cg_nslen(argNode));
+      if (sli >= 0) {
+        if (self.cg_identIsArray(argNode) == 1 && self.cg_arrayElemClassIdx(argNode) < 0) {
+          self.cg_inspDynArray(argNode, peek8(self.localMapArt + sli));
+          return;
+        }
+        if (self.cg_localIsMap(argNode) != 0 && peek8(self.localMapArt + sli) != 0) {
+          self.cg_inspMap(argNode, peek8(self.localMapArt + sli) - 1);
+          return;
+        }
+      } else {
+        // Modulvariable: die Art steht am Typknoten ihrer Deklaration
+        var gt: int64 := self.cg_inspGlobalTyp(argNode);
+        if (gt >= 0 && self.cg_nkind(gt) == 61 && self.cg_inspArt(self.cg_nc0(gt)) != 0) {
+          self.cg_inspDynArray(argNode, self.cg_inspArt(self.cg_nc0(gt)));
+          return;
+        }
+        if (gt >= 0 && self.cg_nkind(gt) == 60 && self.cg_seq(self.cg_nsval(gt), self.cg_nslen(gt), "Map", 3)) {
+          var gk: int64 := self.cg_inspArt(self.cg_nc0(gt));
+          var gv: int64 := self.cg_inspArt(self.cg_nc1(gt));
+          if (gk > 0 && gv > 0) {
+            self.cg_inspMap(argNode, (gk - 1) * 8 + (gv - 1));
+            return;
+          }
+        }
       }
     }
     if (self.cg_inspAggregat(argNode) != 0) {
@@ -27328,6 +27528,11 @@ pub type Codegen = class {
         // lautet nur "Map"; der Schluesseltyp steht im ersten Typargument.
         self.cg_markMapStrKey(localIdx, typeNode);
       }
+      if (typeNode >= 0 && self.cg_nkind(typeNode) == 61) { self.cg_markMapStrKey(localIdx, typeNode); }
+      // #3478: `var a := ["x"c, ..];` -- ohne Typknoten sagt nur das Literal, dass es pchar sind
+      var litI: int64 := self.cg_nc1(ni);
+      if (typeNode < 0 && litI >= 0 && self.cg_nkind(litI) == 100 && self.cg_nc0(litI) >= 0
+          && self.cg_nkind(self.cg_nc0(litI)) == CGN_LIT_STR) { poke8(self.localMapArt + localIdx, 2); }
       // #1003: inline geschriebener fn-Zeigertyp — hat keinen Namen, den die
       // fnAlias-Liste tragen koennte, also am Local selbst vermerken.
       if (typeNode >= 0 && self.cg_nkind(typeNode) == CGN_FN_PTR_NODE) {
@@ -40189,6 +40394,7 @@ pub type Codegen = class {
     self.arrPushOk        := 0;                      // #3387
     self.curBodyNode      := 0 - 1;
     self.localMapStrKey   := alloc(self.localCap);   // #1291
+    self.localMapArt := alloc(self.localCap);
     // WP-3.1: per-local redundant flag
     self.localIsRedundant := alloc(self.localCap);
     self.verifyTmr      := 0;
