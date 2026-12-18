@@ -24,7 +24,9 @@ fn main(): int64 {
   var a: parallel Array<int64> = parallel Array<int64>(5);
   a[0] := 40;
   var d: int64 := a.data as int64;
-  return peek64(d) + a.len - 3;
+  d := 0;
+  d := a.data as int64;
+  return peek64(a.data as int64) + peek64(d) + a.len - 43;
 }
 LYX
 for t in arm64 riscv64; do
@@ -55,7 +57,7 @@ if command -v wine >/dev/null 2>&1; then
     ( cd "$TMP" && WINEDEBUG=-all timeout 60 wine ab.exe ) >/dev/null 2>&1; w=$?
     if [ $l = 134 ] && [ $w = 134 ]; then ok "abort(): linux=134 win64=134"; else nok "abort(): linux=$l win64=$w"; fi
   else nok "ab.lyx uebersetzt nicht: $(tail -2 "$TMP/bau.log")"; fi
-else echo "HINWEIS: wine fehlt -- win64 abort NICHT gemessen"; fi
+else echo "SKIP wine nicht vorhanden -- win64 abort NICHT gemessen"; fi
 echo
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]

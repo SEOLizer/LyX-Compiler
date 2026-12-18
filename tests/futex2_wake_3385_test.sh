@@ -7,8 +7,8 @@
 # auf arm64/riscv64 `FUTEX_WAKE,-1` -- die Maske (0xFFFFFFFF) stand als Weckzahl,
 # die echte Zahl 1 in uaddr2, das WAKE ignoriert. Nach dem Fix `FUTEX_WAKE,1`.
 #
-# Dazu: die LyxOS-Bruecke mit zwei Argumenten bleibt unveraendert (FUTEX_WAKE,7),
-# und eine Maske, die FUTEX_WAKE nicht abbilden kann, wird laut abgewiesen.
+# Dazu: eine Maske, die FUTEX_WAKE nicht abbilden kann, wird laut abgewiesen.
+# (Die 2-Argument-Form ist auf Linux seit #3480 ein Fehler: futex_3480_test.sh.)
 set -uo pipefail
 ulimit -c 0
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

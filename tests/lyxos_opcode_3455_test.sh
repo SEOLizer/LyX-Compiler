@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tests/lyxos_opcode_3455_test.sh — #3455: Der lyxos-Emitter schrieb fuer IR-Opcode 154
-# (IRO_MOVE) kein Muster, sondern 0xCC (INT3) ins Erzeugnis. ir_lower emittiert IRO_MOVE
+# (IRO_MOVE) kein Muster, sondern 0xCC (INT3) ins Erzeugnis. ir_lower emittierte damals IRO_MOVE
 # fuer `a.data` auf ein parallel Array; der Fehler zeigte sich erst beim Ausfuehren auf
 # LyxOS. Gemessen wird die WIRKUNG am Erzeugnis: die Anzahl der 0xCC-Bytes im Programm
 # mit `a.data` muss der Kontrolle ohne diesen Zugriff gleich sein (vorher ein Byte mehr).
