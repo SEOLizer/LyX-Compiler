@@ -1,7 +1,8 @@
 # Paarabdeckungsdatei `.mcdc` (#2943, Teil 2)
 
 Gilt fuer `--mcdc-laufzeit` auf x86-64 (`--target=linux`). Erzeugt beim Programmende
-(Ruecksprung aus `main` und `exit`) als `<programm>.mcdc` neben dem Erzeugnis
+(Ruecksprung aus `main`, `exit`, `sys_exit`, `sys_exit_group`, `panic`, `assert` und `throw` ohne
+Handler) als `<programm>.mcdc` neben dem Erzeugnis
 (ohne `-o`: `lyx.mcdc`). Auswertung: `lyxc --mcdc-bericht=<datei> a.mcdc b.mcdc ...`.
 
 ## Aufbau
@@ -27,11 +28,16 @@ Jeder Block (ab Arena-Offset 8, lückenlos, Ende bei `blen == 0`):
 | 0 | u32 | Entscheidungs-Nummer (0..8191), in Erzeugungsreihenfolge |
 | 4 | u32 | Quellzeile der Entscheidung |
 | 8 | u32 | `n` = Zahl der Bedingungen (1..8) |
-| 12 | u32 | `blen` = 64 + Bitmapgröße |
+| 12 | u32 | `blen` = 64 + Bitmapgröße + Namensbereich, auf ein Vielfaches von 8 aufgerundet |
 | 16 | 48 Byte | Funktionsname, NUL-terminiert |
-| 64 | `blen - 64` Byte | Bitmap |
+| 64 | Bitmapgröße | Bitmap |
+| 64 + Bitmapgröße | Rest bis `blen` | Namensbereich: `n` NUL-terminierte Bedingungsnamen in Auswertungsreihenfolge, dann Füllnullen |
 
-Bitmapgröße: `max(8, 2^(2n+1) / 8)` Byte. Der Reservierungsbereich der Arena ist 1 MiB;
+Bitmapgröße: `max(8, 2^(2n+1) / 8)` Byte. Der Namensbereich ist neu (#3289). Ein Block ohne ihn
+(`blen == 64 + Bitmapgröße`, Dateien älterer Übersetzer) bleibt lesbar; der Bericht nennt dann keine Namen.
+Ein Name ist der aus dem Syntaxbaum zurückgerechnete Quelltext der Bedingung, höchstens 39 Zeichen
+(länger: gekürzt auf `..` am Ende). Nicht darstellbare Teile erscheinen als `..`; verschachtelte
+Rechnungen stehen in Klammern, weil der Baum Quellklammern nicht kennt. Der Reservierungsbereich der Arena ist 1 MiB;
 läuft er voll, bricht der Übersetzer des Programms mit Fehler ab (kein stiller Verlust).
 Entscheidungen mit mehr als 8 Bedingungen erhalten **keinen** Block (Bitmap 2^(2n+1) Bit):
 der Übersetzer warnt, und nur der Zähler (Teil 1) läuft für sie.
@@ -71,10 +77,11 @@ Eine Bedingung ist **abgedeckt**, wenn ein solches Paar existiert. Sonst meldet 
 
 - Die Zeilennummer ist die des ersten Bedingungsknotens mit Quellversatz; bei mehrzeiligen
   Bedingungen zählt die Zeile des ersten Blattes.
-- Bedingungen werden nur als Index in Auswertungsreihenfolge genannt, nicht mit Namen.
 - Entscheidungen mit mehr als 8 Bedingungen: nur Zähler, keine Paarabdeckung (Warnung beim Übersetzen).
-- Ein Lauf, der über `sys_exit`, Panik oder einen Stack-Fehler endet, schreibt keinen Dump.
-  Der reguläre Ausstieg (Ende von `main`, `exit`) schreibt ihn.
+- Ein Lauf, der über einen Stack-Canary-Abbruch, einen TMR-Abbruch oder ein Signal (SIGSEGV,
+  SIGSYS) endet, schreibt keinen Dump: der Programmzustand ist dort nicht vertrauenswürdig.
+  Alle anderen Ausstiege schreiben ihn. Ein `sys_exit` eines einzelnen Threads schreibt einen
+  Zwischenstand, den der Endstand beim Prozessende überschreibt.
 - Scheitert `openat`, endet das Programm mit Status 3 ohne Meldung; ein Programm, das selbst 3
   zurückgibt, ist davon nicht zu unterscheiden.
 - Der Pfad `<programm>.mcdc` gilt relativ zum Arbeitsverzeichnis des Laufs (bei `-o` ist er
