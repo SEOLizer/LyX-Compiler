@@ -385,6 +385,14 @@ pub type Sema = class {
   // (Symbolindizes werden wiederverwendet).
   klsTab:     int64;
   klsCount:   int64;
+  // #3525: Null-Angaben der Felder und Methoden importierter Typen, abgeschrieben
+  // solange die fremde Arena gilt. Eintrag 64 Byte: {Typ ptr,len, Mitglied ptr,len,
+  // Bits, Ergebnistyp ptr,len, Parameter-nicht-nullbar}. Bits: 1 `?`, 2 Referenz,
+  // 4 nimmt kein null, 8 Methode, 16 Element nimmt kein null. Ein "Typknoten"
+  // <= -2 meint den Eintrag -(n+2).
+  nlTab:      int64;
+  nlTabN:     int64;
+  nlTabCap:   int64;
   klsCap:     int64;
   // #3053: Welche IMPORTIERTEN Typen sind Interfaces? Dieselbe Lage und
   // derselbe Grund wie klsTab: die Frage ist nur beantwortbar, solange der
@@ -3517,6 +3525,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
           // #1570: abschreiben, solange der Knoten noch gilt — danach ist die
           // Frage "Klasse mit Methoden?" von aussen nicht mehr zu beantworten.
           self._klsRecord(self.SymName(si), self.SymNameLen(si), importNi);
+          self._nlImpRecord(self.SymName(si), self.SymNameLen(si), importNi);   // #3525
           self._fldRecord(self.SymName(si), self.SymNameLen(si), importNi);   // #1573
           self._mthRecord(self.SymName(si), self.SymNameLen(si), importNi);   // #1710
           self._ifcRecord(self.SymName(si), self.SymNameLen(si), importNi);   // #3053
@@ -4683,6 +4692,147 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       i := i - 1;
     }
     return 0 - 1;
+  }
+
+  // #3525: ein Mitglied (samt Vererbungskette) in nlTab ablegen.
+  fn _nlImpPlatz() {
+    if (self.nlTabN >= self.nlTabCap) {
+      var nc: int64 := self.nlTabCap * 2;
+      if (nc < 64) { nc := 64; }
+      var nb: int64 := alloc(nc * 64);
+      memcpy(nb, self.nlTab, self.nlTabN * 64);
+      self.nlTab := nb;
+      self.nlTabCap := nc;
+    }
+  }
+
+  fn _nlImpEintrag(nm: pchar, nl: int64, mem: int64, tn: int64, bits: int64, params: int64) {
+    self._nlImpPlatz();
+    var b: int64 := self.nlTab + self.nlTabN * 64;
+    var tNm: int64 := 0;
+    var tNl: int64 := 0;
+    if (self._nlFlag(tn) != 0) { bits := bits | 1; }
+    if (self._nlIstRef(tn) != 0) { bits := bits | 2; }
+    if (self._nlZielNonNull(tn) != 0) { bits := bits | 4; }
+    if (tn >= 0 && tn < self.pNodeCount) {
+      var k: int64 := self.sn_kind(tn);
+      if (k == SNK_TYPE_NAME) {
+        tNl := self.sn_sLen(tn);
+        tNm := self._fldKopie(self.sn_sVal(tn), tNl);
+      } else if ((k == SNK_TYPE_ARRAY || k == 101) && self._nlZielNonNull(self.sn_c0(tn)) != 0) {
+        bits := bits | 16;
+      }
+    }
+    poke64(b,      self._fldKopie(nm, nl));
+    poke64(b + 8,  nl);
+    poke64(b + 16, self._fldKopie(self.sn_sVal(mem), self.sn_sLen(mem)));
+    poke64(b + 24, self.sn_sLen(mem));
+    poke64(b + 32, bits);
+    poke64(b + 40, tNm);
+    poke64(b + 48, tNl);
+    poke64(b + 56, params);
+    self.nlTabN := self.nlTabN + 1;
+  }
+
+  fn _nlImpRecord(nm: pchar, nl: int64, declNi: int64) {
+    if (declNi < 0 || nl <= 0 || self.sn_kind(declNi) != SNK_TYPE_DECL) { return; }
+    if ((self.sn_iVal(declNi) & 34) != 0) { return; }   // Alias, Interface
+    var cur: int64 := declNi;
+    var depth: int64 := 0;
+    while (cur >= 0 && depth <= 16) {
+      var f: int64 := self.sn_c0(cur);
+      while (f >= 0) {
+        if (self.sn_kind(f) == 7) { self._nlImpEintrag(nm, nl, f, self.sn_c0(f), 0, 0); }
+        f := self.sn_next(f);
+      }
+      var m: int64 := self.sn_c1(cur);
+      while (m >= 0) {
+        var bitsP: int64 := 0;
+        var pp: int64 := self.sn_c0(m);
+        var i: int64 := 0;
+        while (pp >= 0 && i < 62) {
+          if (self._nlZielNonNull(self.sn_c0(pp)) != 0) { bitsP := bitsP | (1 << i); }
+          pp := self.sn_next(pp);
+          i := i + 1;
+        }
+        self._nlImpEintrag(nm, nl, m, self.sn_c1(m), 8, bitsP);
+        m := self.sn_next(m);
+      }
+      var parentNi: int64 := self.sn_c2(cur);
+      cur := -1;
+      if (parentNi >= 0) {
+        var pSym: int64 := self.Lookup(self.sn_sVal(parentNi), self.sn_sLen(parentNi));
+        if (pSym >= 0) { cur := self.SymNodeIdx(pSym); }
+        // Die Basis ist schon abgeschrieben (Knoten -2): ihre Eintraege kopieren.
+        // Hinter den eigenen, damit die Ableitung zuerst gefunden wird.
+        if (cur < 0) { self._nlImpErbe(nm, nl, self.sn_sVal(parentNi), self.sn_sLen(parentNi)); }
+      }
+      depth := depth + 1;
+    }
+  }
+
+  fn _nlImpErbe(nm: pchar, nl: int64, eNm: pchar, eNl: int64) {
+    var n: int64 := self.nlTabN;
+    var i: int64 := 0;
+    while (i < n) {
+      var b: int64 := self.nlTab + i * 64;
+      if (self._strNEq(peek64(b) as pchar, peek64(b + 8), eNm, eNl) != 0) {
+        self._nlImpPlatz();
+        var z: int64 := self.nlTab + self.nlTabN * 64;
+        memcpy(z, self.nlTab + i * 64, 64);
+        poke64(z,     self._fldKopie(nm, nl));
+        poke64(z + 8, nl);
+        self.nlTabN := self.nlTabN + 1;
+      }
+      i := i + 1;
+    }
+  }
+
+  // Eintrag fuer `Typ.mitglied`, sonst -1. Vorwaerts: die Ableitung steht vorn.
+  fn _nlImpFind(nm: pchar, nl: int64, mem: pchar, memLen: int64, meth: int64): int64 {
+    var i: int64 := 0;
+    while (i < self.nlTabN) {
+      var b: int64 := self.nlTab + i * 64;
+      if (((peek64(b + 32) >> 3) & 1) == meth
+          && self._strNEq(peek64(b + 16) as pchar, peek64(b + 24), mem, memLen) != 0
+          && self._strNEq(peek64(b) as pchar, peek64(b + 8), nm, nl) != 0) { return i; }
+      i := i + 1;
+    }
+    return -1;
+  }
+
+  // Mitglied `ni.sVal` des Ausdrucks `basis`, dessen Typ importiert ist.
+  fn _nlImpMitglied(basis: int64, ni: int64, meth: int64): int64 {
+    if (basis < 0 || self.nlTabN == 0) { return -1; }
+    var nm: pchar := ""c;
+    var nl: int64 := 0;
+    if (self.sn_kind(basis) == SNK_NEW) { nm := self.sn_sVal(basis); nl := self.sn_sLen(basis); }
+    else {
+      var tn: int64 := self._nlTypVon(basis);
+      if (tn <= -2) {
+        var b: int64 := self.nlTab + (0 - tn - 2) * 64;
+        nm := peek64(b + 40) as pchar; nl := peek64(b + 48);
+      } else if (tn >= 0 && self.sn_kind(tn) == SNK_TYPE_NAME) {
+        nm := self.sn_sVal(tn); nl := self.sn_sLen(tn);
+      }
+    }
+    if (nl <= 0) { return -1; }
+    return self._nlImpFind(nm, nl, self.sn_sVal(ni), self.sn_sLen(ni), meth);
+  }
+
+  // Nimmt ein Element des Arraytyps `tn` nachweislich kein null an?
+  fn _nlElemNonNull(tn: int64): int64 {
+    if (tn <= -2) { return (peek64(self.nlTab + (0 - tn - 2) * 64 + 32) >> 4) & 1; }
+    if (tn < 0 || tn >= self.pNodeCount) { return 0; }
+    var k: int64 := self.sn_kind(tn);
+    if (k != SNK_TYPE_ARRAY && k != 101) { return 0; }
+    return self._nlZielNonNull(self.sn_c0(tn));
+  }
+
+  fn _nlElement(arrTn: int64, wert: int64) {
+    if (wert >= 0 && self._nlElemNonNull(arrTn) != 0 && self._nlNullbar(wert) != 0) {
+      self._errorNode("Array-Element: der Wert kann null sein, der Elementtyp ist nicht nullbar (`T?`) (#3525)"c, wert);
+    }
   }
 
   // 1 = bekannter importierter Referenztyp, sonst 0.
@@ -7887,6 +8037,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   // `x.f.g`; Wurzelsymbol -2 = self, -3 = aufgehoben.
 
   fn _nlFlag(tn: int64): int64 {
+    if (tn <= -2) { return peek64(self.nlTab + (0 - tn - 2) * 64 + 32) & 1; }
     if (tn < 0 || tn >= self.pNodeCount) { return 0; }
     var k: int64 := self.sn_kind(tn);
     if (k != SNK_TYPE_NAME && k != SNK_TYPE_ARRAY && k != 101) { return 0; }
@@ -7967,7 +8118,11 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     if (k == SNK_CAST) { return self.sn_c1(ni); }
     if (k == SNK_FIELD) {
       var cls: int64 := self._nlKlasse(self.sn_c0(ni));
-      if (cls < 0) { return -1; }
+      if (cls < 0) {
+        var fi: int64 := self._nlImpMitglied(self.sn_c0(ni), ni, 0);
+        if (fi < 0) { return -1; }
+        return -2 - fi;
+      }
       return self._feldTypNodeInDecl(cls, self.sn_sVal(ni), self.sn_sLen(ni));
     }
     if (k == SNK_INDEX) {
@@ -7985,7 +8140,11 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       }
       if (self.sn_iVal(ni) == 1) {
         var mc: int64 := self._nlKlasse(self.sn_c0(ni));
-        if (mc < 0) { return -1; }
+        if (mc < 0) {
+          var mi: int64 := self._nlImpMitglied(self.sn_c0(ni), ni, 1);
+          if (mi < 0) { return -1; }
+          return -2 - mi;
+        }
         var md: int64 := self._methodDeclNi(mc, self.sn_sVal(ni), self.sn_sLen(ni));
         if (md < 0) { return -1; }
         return self.sn_c1(md);
@@ -7996,6 +8155,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
 
   // Referenztyp (pchar, Array, Klasse) -- nur dort unterscheidet sich null von 0.
   fn _nlIstRef(tn: int64): int64 {
+    if (tn <= -2) { return (peek64(self.nlTab + (0 - tn - 2) * 64 + 32) >> 1) & 1; }
     if (tn < 0) { return 0; }
     var k: int64 := self.sn_kind(tn);
     if (k == SNK_TYPE_ARRAY || k == 101) { return 1; }
@@ -8007,6 +8167,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
 
   // Nimmt dieses Ziel NACHWEISLICH kein null an?
   fn _nlZielNonNull(tn: int64): int64 {
+    if (tn <= -2) { return (peek64(self.nlTab + (0 - tn - 2) * 64 + 32) >> 2) & 1; }
     if (tn < 0 || tn >= self.pNodeCount) { return 0; }
     if (self._nlFlag(tn) != 0) { return 0; }
     var k: int64 := self.sn_kind(tn);
@@ -8051,7 +8212,11 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     if (k == SNK_INDEX) { return self._nlFlag(self._nlTypVon(ni)); }
     if (k == SNK_CALL) {
       var rt: int64 := self._nlTypVon(ni);
-      if (rt >= 0) { return self._nlFlag(rt); }
+      // #3525: `a?.m()` liefert bei null null -- ein Referenz-Ergebnis ist T?.
+      var sr: int64 := self.sn_c0(ni);
+      if (self.sn_iVal(ni) == 1 && sr >= 0 && self.sn_kind(sr) == SNK_NOT_NULL
+          && self.sn_iVal(sr) == 1 && self._nlIstRef(rt) != 0) { return 1; }
+      if (rt != -1) { return self._nlFlag(rt); }
       if (self.sn_iVal(ni) == 0) {
         var sgi: int64 := self._fnFindSig(self.sn_sVal(ni), self.sn_sLen(ni));
         if (sgi >= 0) { return (peek64(self.fnSigTab + sgi * 64 + 32) >> 25) & 1; }
@@ -8244,6 +8409,11 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   // ── Meldestellen ───────────────────────────────────────────────────────
 
   fn _nlWert(zielTn: int64, wert: int64, msg: pchar) {
+    // #3525: `[a, null]` -- jedes Element gegen den Elementtyp.
+    if (wert >= 0 && self.sn_kind(wert) == SNK_ARRAY_LIT) {
+      var e: int64 := self.sn_c0(wert);
+      while (e >= 0) { self._nlElement(zielTn, e); e := self.sn_next(e); }
+    }
     if (wert >= 0 && self._nlZielNonNull(zielTn) != 0 && self._nlNullbar(wert) != 0) {
       self._errorNode(msg, wert);
     }
@@ -8263,6 +8433,20 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     }
   }
 
+  // #3525: Argumente einer importierten Methode (nlTab-Eintrag ei).
+  fn _nlImpArgs(ei: int64, a: int64) {
+    if (ei < 0) { return; }
+    var bitsP: int64 := peek64(self.nlTab + ei * 64 + 56);
+    var i: int64 := 0;
+    while (a >= 0 && i < 62) {
+      if (((bitsP >> i) & 1) != 0 && self._nlNullbar(a) != 0) {
+        self._errorNode("Argument kann null sein (T?), der Parameter ist nicht nullbar (#2830)"c, a);
+      }
+      a := self.sn_next(a);
+      i := i + 1;
+    }
+  }
+
   // Methodenempfaenger, Methodenargumente, Konstruktor, nullbarer fn-Wert.
   fn _nlAufruf(ni: int64) {
     var k: int64 := self.sn_kind(ni);
@@ -8271,6 +8455,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       if (cls >= 0) {
         var cm: int64 := self._methodDeclNi(cls, "Create"c, 6);
         if (cm >= 0) { self._nlParams(self.sn_c0(cm), self.sn_c0(ni)); }
+      } else {
+        self._nlImpArgs(self._nlImpFind(self.sn_sVal(ni), self.sn_sLen(ni), "Create"c, 6, 1), self.sn_c0(ni));
       }
       return;
     }
@@ -8281,6 +8467,12 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       if (mc >= 0) {
         var md: int64 := self._methodDeclNi(mc, self.sn_sVal(ni), self.sn_sLen(ni));
         if (md >= 0) { self._nlParams(self.sn_c0(md), self.sn_c1(ni)); }
+      } else {
+        self._nlImpArgs(self._nlImpMitglied(recv, ni, 1), self.sn_c1(ni));
+        if (self._strNEq(self.sn_sVal(ni), self.sn_sLen(ni), "push"c, 4) != 0
+            || self._strNEq(self.sn_sVal(ni), self.sn_sLen(ni), "append"c, 6) != 0) {
+          self._nlElement(self._nlTypVon(recv), self.sn_c1(ni));
+        }
       }
     } else if (self.sn_iVal(ni) == 0) {
       var tn: int64 := self._nlSymTyp(self.sn_sVal(ni), self.sn_sLen(ni));
@@ -8303,6 +8495,13 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   // Argumente eines freien Aufrufs -- NACH dem Umordnen benannter Argumente.
   fn _nlArgs(ni: int64) {
     if (self.sn_iVal(ni) != 0) { return; }
+    // #3525: freie Form `push(a, v)`.
+    var a0: int64 := self.sn_c0(ni);
+    if (a0 >= 0 && (self._strNEq(self.sn_sVal(ni), self.sn_sLen(ni), "push"c, 4) != 0
+        || self._strNEq(self.sn_sVal(ni), self.sn_sLen(ni), "append"c, 6) != 0)
+        && self._nlElemNonNull(self._nlTypVon(a0)) != 0) {
+      self._nlElement(self._nlTypVon(a0), self.sn_next(a0));
+    }
     var fd: int64 := self._nlFnDekl(ni);
     if (fd >= 0) {
       // `extern fn` nimmt NULL nach C-Sitte.

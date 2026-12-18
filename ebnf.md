@@ -1733,7 +1733,11 @@ FieldSuffix         = "." Ident ;
    {cap,len}-Kopf, und ein `.cap`, das `.len` zurueckgibt, taeuschte den
    fehlenden Kopf vor. Sema weist `.cap` ab, jedes andere Feld ebenfalls. *)
 
-SafeFieldSuffix     = "?." Ident ;
+(* #3525: `a?.m(x)` ruft `m` nur auf, wenn `a` nicht null ist; sonst werden
+   auch die Argumente nicht ausgewertet und das Ergebnis ist null (bei einem
+   Referenz-Ergebnis vom Typ T?). Weil der Empfaenger zweimal gelesen wird,
+   muss er beim Methodenaufruf eine Variable oder Feldkette sein. *)
+SafeFieldSuffix     = "?." Ident [ "(" [ ArgList ] ")" ] ;
 
 (* `e?` (#3167): ist der Wert ein Fehler, kehrt die umgebende Funktion mit
    genau diesem Ergebnis zurueck, sonst liefert der Ausdruck den value-Teil.
