@@ -2149,9 +2149,8 @@ named argument resolution when callee is an imported or builtin function
 
 Betroffen sind Funktionen, Methoden und Lambdas mit einem Rueckgabetyp ungleich
 `void`, auch mit einem generischen `T`. Kann der Rumpf sein Ende **sicher**
-erreichen, meldet der Compiler einen Fehler. Erreicht der Rumpf sein Ende nie
-(`return`, `throw`, `panic`, `exit`, `while (true)` ohne `break`), ist kein
-abschliessendes `return` noetig.
+erreichen, meldet der Compiler einen Fehler. Erreicht der Rumpf sein Ende nie,
+ist hinter dieser Stelle kein `return` noetig.
 
 In diesen Faellen ist der Pfad unklar:
 
@@ -2162,7 +2161,14 @@ In diesen Faellen ist der Pfad unklar:
 - Er fuehrt hinter den Aufruf einer Funktion derselben Unit, die nie normal
   zurueckkehrt.
 
-Bei unklarem Pfad uebersetzt der Compiler, und nur `--lint` meldet W010.
+Ein unklarer Pfad ist nur bei einem generischen Rueckgabetyp `T` und bei
+Lambdas eine Warnung (W010, auch ohne `--lint`).
+
+Bei allen anderen Rueckgabetypen bleibt die Regel von #3415. Schleifen und
+Aufrufe gelten dort als fortlaufend, das ist also ein Fehler. Ein Rumpf ganz
+ohne Ausgang (`return`, `throw`, `panic`, `exit`) ist ebenfalls ein Fehler.
+Ein `asm`-Block oder ein `match` ohne `case _` mit `return` wird nicht
+abgewiesen; `--lint` meldet dort W010.
 
 ## 20.1 Bekannte Abweichungen zwischen Grammatik und Compiler
 
