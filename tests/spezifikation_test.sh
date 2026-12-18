@@ -154,11 +154,15 @@ abw VarDecl.ungueltig "$M"'
 lauf VarDecl.grenz "$M"'
   var x: int64; var b: bool; PrintLn(x); PrintLn(b); return 0; }' "0
 false" 0
+lauf AssignStmt.gueltig "$M"'
+  var x: int64 := 1; x := 2; return x; }' "" 2
 abw AssignStmt.ungueltig "$M"'
   let x: int64 := 1;
   x := 2; return x; }' 3 "assignment to let/co binding"
 lauf ReturnStmt.gueltig "$M"' return 42; }' "" 42
 
+lauf Param.gueltig 'fn f(x: int64): int64 { return x; }
+'"$M"' return f(4); }' "" 4
 abw Param.ungueltig 'fn f(x: Foo): int64 { return 0; }
 '"$M"' return 0; }' 1 "unknown param type"
 # Die Meldung nennt weder den Typ noch die Spalte (#3494, Fehlerkaskade).
@@ -177,31 +181,54 @@ lauf 20.0.endlosschleife 'fn f(): int64 { while true { return 3; } }
 fn main(): int64 { return f(); }' "" 3
 
 # --- 20.1 Bekannte Abweichungen (Vorrang: Parser nimmt an, spaeter gedeutet)
+lauf 20.1.adressoperator.gegen "$M"'
+  var z: int64 := alloc(8) as int64; poke64(z, 5); return peek64(z); }' "" 5
 abw 20.1.adressoperator "$M"'
   var x: int64 := 1; var p: int64 := &x; return 0; }' 2 "expected expression"
+lauf 20.1.strukturliteral.gegen 'type P = struct { t: int64; };
+'"$M"'
+  var p: P; p.t := 1; return p.t; }' "" 1
 abw 20.1.strukturliteral 'type P = struct { t: int64; };
 '"$M"'
   var p: P := P { t: 1 }; return 0; }' 3 "expected expression"
 bekannt 20.1.indizierter-aufruf 'fn g(a: int64): int64 { return a + 1; }
 '"$M"'
   var h: int64[1]; h[0] := g as int64; return h[0](1); }' "2:" "laut 20.1 abgewiesen (heute: der Aufruf laeuft)"
+lauf 20.1.static-feld.gegen 'type A = class { static fn v(): int64 { return 6; } };
+'"$M"' return A.v(); }' "" 6
 abw 20.1.static-feld 'type A = class { static v: int64; };
 '"$M"' return 0; }' 1 "statische Felder"
+lauf 20.1.tupel-geklammert.gegen 'fn z(): (int64, int64) { return (1, 2); }
+'"$M"'
+  var a, b := z(); return a * 10 + b; }' "" 12
 abw 20.1.tupel-geklammert 'fn z(): (int64, int64) { return (1, 2); }
 '"$M"'
   var (a, b) := z(); return 0; }' 3 "expected IDENT"
+lauf 20.1.tupel-drei.gegen 'fn z(): (int64, int64) { return (3, 4); }
+'"$M"'
+  var a, b := z(); return a * 10 + b; }' "" 34
 abw 20.1.tupel-drei 'fn z(): (int64, int64, int64) { return (1, 2, 3); }
 '"$M"' return 0; }' 1 "mehr als zwei Elementen"
+lauf 20.1.set.gegen "$M"'
+  var s: Map<int64, int64>; s[1] := 8; return s[1]; }' "" 8
 abw 20.1.set "$M"'
   var s: Set<int64>; return 0; }' 2 "unknown type"
+lauf 20.1.doppelte-mitglieder.gegen 'type A = class { v: int64; };
+type B = class { v: int64; };
+'"$M"'
+  var b: B := new B(); b.v := 7; return b.v; }' "" 7
 abw 20.1.doppelte-mitglieder 'type A = class {
   v: int64;
   v: int64;
 };
 '"$M"' return 0; }' 3 "Feld 'v' ist in A bereits deklariert"
+lauf 20.1.const-zuweisung.gegen 'con K: int64 := 9;
+'"$M"' return K; }' "" 9
 abw 20.1.const-zuweisung 'con K: int64 := 1;
 '"$M"'
   K := 2; return 0; }' 3 "assignment to con constant"
+lauf 20.1.konstanter-index.gegen "$M"'
+  var a: int64[2]; a[1] := 2; return a[1]; }' "" 2
 abw 20.1.konstanter-index "$M"'
   var a: int64[2]; a[2] := 1; return 0; }' 2 "Index liegt ausserhalb"
 lauf 20.1.enum-werte 'enum E { A = 5, B, C };
@@ -241,6 +268,9 @@ lauf FnDecl.gueltig 'fn add(a: int64, b: int64 = 2): int64 { return a + b; }
 '"$M"'
   PrintLn(add(1)); PrintLn(add(1, 5)); return 0; }' "3
 6" 0
+lauf ArgList.gueltig 'fn add(a: int64, b: int64): int64 { return a + b; }
+'"$M"'
+  return add(1, 2); }' "" 3
 abw ArgList.ungueltig 'fn add(a: int64, b: int64): int64 { return a + b; }
 '"$M"'
   return add(1); }' 3 "falsche Argument-Anzahl"
