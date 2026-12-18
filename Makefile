@@ -494,6 +494,13 @@ test-schnell: lyxc
 # (Schritt 1 von 4 im Issue): 106 Warnungen allein in src/lyxc.lyx, davon 77
 # aus einer Stilregel, waeren als Ziel sofort weggeschaltet und damit
 # schlimmer als nichts. Mit WARN_ALL=1 kommen Stil und Mass dazu.
+# #3501: Fuzz-Abgleich gegen Python-Referenzen mit vielen Startwerten (langer
+# Lauf, nicht Teil von make test; dort laeuft nur der feste Startwert).
+FUZZ_SAATEN ?= 200
+.PHONY: fuzz-std
+fuzz-std: lyxc
+	FUZZ_SAATEN=$(FUZZ_SAATEN) bash tests/lyx_units_fuzz_test.sh
+
 .PHONY: lint
 lint: lyxc
 	@WARN_ALL=$(or $(WARN_ALL),0) bash tools/lint_bestand.sh
