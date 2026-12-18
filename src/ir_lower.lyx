@@ -1814,7 +1814,7 @@ pub type IRLower = class {
   irUnitTag:    int64;
   irUnitTagLen: int64;
   irModHead:    int64;
-  irAliasRuf:   int64;   // #3442: 1 solange ein Namensraum-Aufruf die Vorgaben sucht
+  irAliasRuf:   int64;   // #3442/#3479: Importlisten-Eintrag+1, solange ein Namensraum-Aufruf die Vorgaben sucht
   // Die privaten Funktionsnamen dieser Unit (je 16 B: Zeiger, Laenge), einmal
   // je Modul gebaut — sonst liefe jede Aufrufstelle die Deklarationskette ab,
   // und der IR-Weg ist bei grossen Units ohnehin langsam (#2023).
@@ -4852,7 +4852,12 @@ self.irAliasRuf := 0;
     // fib(n-2) liest n-1 → falsch. emitCall lädt aus argBase (IRO_CALL.src2).
     // #2132: der Block fasst alle Argumente samt Vorgabewerten (die
     // Parameterzahl der Deklaration als Obergrenze), nicht fest acht.
-    var fbVorDecl: int64 := self._callDeclNi(expr);
+    // #3479: ein Namensraum-Aufruf meint die Deklaration SEINER Unit, nie eine
+    // gleichnamige der eigenen. Sofort lesen — Argumente enthalten eigene Aufrufe.
+    var fbRuf: int64 := self.irAliasRuf;
+    self.irAliasRuf := 0;
+    var fbVorDecl: int64 := 0 - 1;
+    if fbRuf == 0 { fbVorDecl := self._callDeclNi(expr); }
     var fbVorN: int64 := 0;
     if fbVorDecl >= 0 {
       var fbVorP: int64 := self.nodeC0(fbVorDecl);
@@ -4865,8 +4870,8 @@ self.irAliasRuf := 0;
     var fbImpBox: int64 := alloc(8);
     poke64(fbImpBox, 0 - 1);
     var fbImpDecl: int64 := 0 - 1;
-    if fbVorDecl < 0 && (self.nodeIVal(expr) == 0 || self.irAliasRuf != 0) {
-      fbImpDecl := self._importFnDecl(self.nodeSVal(expr), self.nodeSLen(expr), fbImpBox);
+    if fbVorDecl < 0 && (self.nodeIVal(expr) == 0 || fbRuf != 0) {
+      fbImpDecl := self._importFnDecl(self.nodeSVal(expr), self.nodeSLen(expr), fbRuf - 1, fbImpBox);
       if fbImpDecl >= 0 { fbVorN := self._importParamZahl(fbImpDecl, peek64(fbImpBox)); }
     }
     var fbArgBase: int64 := self._irArgBlock(arg0, fbVorN);
@@ -4883,7 +4888,8 @@ self.irAliasRuf := 0;
     // WP-MEM-05: fill trailing default params not covered by explicit args
     // #2074: die Deklaration, die der Aufruf meint (_callDeclNi) — nicht die
     // erste gleichnamige irgendwo im Modul.
-    var fbDefNi: int64 := self._callDeclNi(expr);
+    var fbDefNi: int64 := 0 - 1;
+    if fbRuf == 0 { fbDefNi := self._callDeclNi(expr); }
     if fbDefNi >= 0 {
       var fbDP: int64 := self.nodeC0(fbDefNi);
       var fbDSkip: int64 := 0;
@@ -4912,18 +4918,25 @@ self.irAliasRuf := 0;
     return dest;
   }
 
-  // #2147: Freie Funktion `np` in einer importierten Unit suchen. Liefert den
+  // #2147: Freie Funktion `np` in einer importierten Unit suchen. `nur` >= 0:
+  // nur in diesem Eintrag (Namensraum-Aufruf). Sonst zaehlen Units nicht, deren
+  // Fassung unter "unit_name" steht (#3479). Liefert den
   // Knoten (in der Tabelle der Unit) und schreibt deren Index nach box;
   // -1, wenn keine Unit sie deklariert.
-  fn _importFnDecl(np: pchar, nl: int64, box: int64): int64 {
+  fn _importFnDecl(np: pchar, nl: int64, nur: int64, box: int64): int64 {
     var svS: pchar := self.src; var svN: int64 := self.nodes; var svC: int64 := self.nodeCount;
     var gef: int64 := 0 - 1;
     var m: int64 := 0;
+    var doppelt: int64 := 0;
+    if nur < 0 && self._irPubZaehl(np, nl) > 1 { doppelt := 1; }
     while m < self.impLstN && gef < 0 {
+      var d: int64 := peek64(self.impLstHead + m * 8);
+      if nur >= 0 && m != nur { d := 0 - 1; }
+      if doppelt != 0 && self._irUnitAliased(peek64(self.impLstName + m * 8),
+                                            peek64(self.impLstNameLen + m * 8)) != 0 { d := 0 - 1; }
       self.src       := peek64(self.impLstSrc + m * 8) as pchar;
       self.nodes     := peek64(self.impLstNodes + m * 8);
       self.nodeCount := peek64(self.impLstCnt + m * 8);
-      var d: int64 := peek64(self.impLstHead + m * 8);
       while d >= 0 && gef < 0 {
         if self.nodeKind(d) == NK_FUNC_DECL && self.seq(self.nodeSVal(d), self.nodeSLen(d), np, nl) {
           gef := d; poke64(box, m);
@@ -5268,11 +5281,39 @@ self.irAliasRuf := 0;
       // Klassenaufloesung, fand dort keinen Empfaengertyp und emittierte
       // NICHTS: das Ergebnisregister behielt 0 (arm64, riscv64, lyxos; x86
       // war richtig). Sema prueft denselben Vorrang zuerst (#1262).
-      if (self.nodeKind(mcBaseNode) == NK_IDENT
-          && self._irIstImportAlias(self.nodeSVal(mcBaseNode), self.nodeSLen(mcBaseNode)) != 0) {
+      var alImp: int64 := 0 - 1;
+      if self.nodeKind(mcBaseNode) == NK_IDENT {
+        alImp := self._irImportAlias(self.nodeSVal(mcBaseNode), self.nodeSLen(mcBaseNode));
+      }
+      if alImp >= 0 {
         var alNp: pchar := self.nodeSVal(expr);
         var alNl: int64 := self.nodeSLen(expr);
-        var alIdx: int64 := self._findFuncByName(alNp, alNl);
+        var alU: int64 := self.nodeSVal(alImp) as int64;
+        var alUl: int64 := self.nodeSLen(alImp);
+        var alM: int64 := self._irImportEintrag(alU, alUl);
+        var alIdx: int64 := 0 - 1;
+        // #3479: gleichnamige pub-Funktionen — die der aliasierten Unit steht
+        // als "unit_name" im funcBuffer (siehe _irPrivBaue).
+        if self._irPubZaehl(alNp, alNl) > 1 {
+          if alM >= 0 && self.impLstNurDekl != 0 && peek64(self.impLstNurDekl + alM * 8) != 0 {
+            // Code aus einer .lyu: er steht unter dem blanken Namen.
+            EPrintStr("lyxc: der Aufruf '"c);
+            sys_write(2, self.nodeSVal(mcBaseNode) as int64, self.nodeSLen(mcBaseNode));
+            EPrintStr("."c);
+            sys_write(2, alNp as int64, alNl);
+            EPrintStrLn("' ist auf dem IR-Weg nicht eindeutig: die Unit liegt nur als .lyu vor"c);
+            EPrintStrLn("  und eine weitere Unit deklariert denselben Namen (#3479)."c);
+            exit(1);
+          }
+          var alTag: int64 := self.irUnitTag; var alTagL: int64 := self.irUnitTagLen;
+          self.irUnitTag := alU; self.irUnitTagLen := alUl;
+          var alLc: int64 := alloc(8);
+          var alMang: int64 := self._irPrivMangle(alNp as int64, alNl, alLc);
+          alIdx := self._findFuncByName(alMang as pchar, peek64(alLc));
+          free(alLc, 8);
+          self.irUnitTag := alTag; self.irUnitTagLen := alTagL;
+        }
+        if alIdx < 0 { alIdx := self._findFuncByName(alNp, alNl); }
         if alIdx < 0 {
           // Laut statt still: die Funktion fehlt im Erzeugnis.
           EPrintStr("lyxc: im Namensraum '"c);
@@ -5282,25 +5323,8 @@ self.irAliasRuf := 0;
           EPrintStrLn("' nicht (IR-Weg, #3442)."c);
           exit(1);
         }
-        // #3442: Der IR-Weg kennt keinen Namensraum fuer oeffentliche Funktionen
-        // (kein "unit_name" wie bei privaten, #2076). Gibt es den Namen zweimal,
-        // ist der Eintrag nicht eindeutig: laut abbrechen statt die falsche
-        // Fassung zu rufen (`e.Wert()` lief auf arm64 als `z.Wert()`).
-        if self._irPubZaehl(alNp, alNl) > 1 {
-          EPrintStr("lyxc: der Aufruf '"c);
-          sys_write(2, self.nodeSVal(mcBaseNode) as int64, self.nodeSLen(mcBaseNode));
-          EPrintStr("."c);
-          sys_write(2, alNp as int64, alNl);
-          EPrintStrLn("' ist auf dem IR-Weg nicht eindeutig: mehrere Units deklarieren"c);
-          EPrintStrLn("  diese oeffentliche Funktion. Umgehung: --target=linux oder eine"c);
-          EPrintStrLn("  andere Benennung. Folge-Issue (#3442): Namensraum fuer pub-Funktionen."c);
-          exit(1);
-        }
-        // Vorgabewerte: die Deklaration der eindeutigen Funktion (_importFnDecl).
-        self.irAliasRuf := 1;
-        var alR: int64 := self._irRufNutzer(expr, alIdx, self.nodeC1(expr), mcDest);
-        self.irAliasRuf := 0;
-        return alR;
+        self.irAliasRuf := alM + 1;
+        return self._irRufNutzer(expr, alIdx, self.nodeC1(expr), mcDest);
       }
       // WP-A1: obj.field(args), wobei `field` ein Klassen-FELD (Fn-Pointer) ist (keine Methode).
       // → Feld laden (= Fn-Adresse) + IRO_CALL_INDIRECT (plain, KEIN self). Methoden sind keine
@@ -12714,9 +12738,8 @@ self.irAliasRuf := 0;
   }
 
   // #3442: Wie viele Units deklarieren `np` als oeffentliche Funktion mit Rumpf?
-  // Gezaehlt wird jede Unit der Importliste; die Hauptunit nur, wenn sie gerade
-  // gelowert wird (sonst steht sie schon in der Liste). Private Funktionen tragen
-  // den Unit-Namen im funcBuffer und kollidieren nicht.
+  // Gezaehlt wird jede Unit der Importliste (Eintrag 0 ist das Hauptmodul).
+  // Private Funktionen tragen den Unit-Namen und kollidieren nicht.
   fn _irPubZaehl(np: pchar, nl: int64): int64 {
     var n: int64 := 0;
     var svS: pchar := self.src; var svN: int64 := self.nodes; var svC: int64 := self.nodeCount;
@@ -12734,29 +12757,54 @@ self.irAliasRuf := 0;
       m := m + 1;
     }
     self.src := svS; self.nodes := svN; self.nodeCount := svC;
-    if self.irUnitTag == 0 {
-      var d2: int64 := self.irModHead;
-      while d2 >= 0 {
-        if self.nodeKind(d2) == NK_FUNC_DECL && self.nodeIsPub(d2) != 0 && self._istExternDecl(d2) == 0
-           && self.seq(self.nodeSVal(d2), self.nodeSLen(d2), np, nl) { n := n + 1; }
-        d2 := self.nodeNext(d2);
-      }
-    }
     return n;
   }
 
   // #3442: Ist `np` ein Importname (`import M as np;`) der laufenden Unit?
-  // Die Aliasse stehen als c0 an den NK_IMPORT-Knoten der Deklarationskette.
-  fn _irIstImportAlias(np: pchar, nl: int64): int64 {
+  // Liefert den NK_IMPORT-Knoten (Alias als c0), sonst -1.
+  fn _irImportAlias(np: pchar, nl: int64): int64 {
     var d: int64 := self.irModHead;
     while d >= 0 {
       if self.nodeKind(d) == NK_IMPORT && self.nodeC0(d) >= 0 {
         var al: int64 := self.nodeC0(d);
-        if self.seq(self.nodeSVal(al), self.nodeSLen(al), np, nl) { return 1; }
+        if self.seq(self.nodeSVal(al), self.nodeSLen(al), np, nl) { return d; }
       }
       d := self.nodeNext(d);
     }
-    return 0;
+    return 0 - 1;
+  }
+
+  // #3479: Eintrag der Importliste zur Unit `up`, sonst -1.
+  fn _irImportEintrag(up: int64, ul: int64): int64 {
+    var m: int64 := 1;
+    while m < self.impLstN {
+      if self.seq(peek64(self.impLstName + m * 8) as pchar, peek64(self.impLstNameLen + m * 8),
+                  up as pchar, ul) { return m; }
+      m := m + 1;
+    }
+    return 0 - 1;
+  }
+
+  // #3479: Wird die Unit irgendwo mit `as` importiert?
+  fn _irUnitAliased(up: int64, ul: int64): int64 {
+    if ul == 0 { return 0; }
+    var svS: pchar := self.src; var svN: int64 := self.nodes; var svC: int64 := self.nodeCount;
+    var gef: int64 := 0;
+    var m: int64 := 0;
+    while m < self.impLstN && gef == 0 {
+      self.src       := peek64(self.impLstSrc + m * 8) as pchar;
+      self.nodes     := peek64(self.impLstNodes + m * 8);
+      self.nodeCount := peek64(self.impLstCnt + m * 8);
+      var d: int64 := peek64(self.impLstHead + m * 8);
+      while d >= 0 {
+        if self.nodeKind(d) == NK_IMPORT && self.nodeC0(d) >= 0
+           && self.seq(self.nodeSVal(d), self.nodeSLen(d), up as pchar, ul) { gef := 1; }
+        d := self.nodeNext(d);
+      }
+      m := m + 1;
+    }
+    self.src := svS; self.nodes := svN; self.nodeCount := svC;
+    return gef;
   }
 
   // ARM64-OOP: mangled Methoden-Name "Class_method" (null-term. Buffer-Pointer).
@@ -16486,51 +16534,6 @@ self.irAliasRuf := 0;
                 var ip: Parser := new Parser();
                 var ih: int64 := _irParseOderCache(ip, isrc as pchar, nmP, nmL);
                 if ip.hadError == 0 {
-                  // Top-Level-Funktionen dieses Imports registrieren (src=ip.src).
-                  var rsv: pchar := self.src; var rnd: int64 := self.nodes; var rcn: int64 := self.nodeCount;
-                  self.src := ip.src; self.nodes := ip.nodes; self.nodeCount := ip.nodeCount;
-                  // #2076: als diese Unit — private Funktionen unter "unit_name".
-                  var rut: int64 := self.irUnitTag; var rutL: int64 := self.irUnitTagLen;
-                  var rmh: int64 := self.irModHead;
-                  var rpt: int64 := self.irPrivTab; var rpc: int64 := self.irPrivCnt;
-                  self.irUnitTag := nmP as int64; self.irUnitTagLen := nmL; self.irModHead := ih;
-                  self._irPrivBaue(ih);
-                  var fd2: int64 := ih;
-                  while fd2 >= 0 {
-                    if self.nodeKind(fd2) == NK_FUNC_DECL {
-                      var ext2: int64 := 0;
-                      if self._istExternDecl(fd2) != 0 { ext2 := 1; }
-                      if ext2 == 0 {
-                        var nlc2: int64 := alloc(8);
-                        var nnp2: int64 := self._irFnName(fd2, nlc2);
-                        var nnl2: int64 := peek64(nlc2);
-                        free(nlc2, 8);
-                        var noff: int64 := self.irAddString(nnp2 as pchar, nnl2);
-                        self.irAddFunc(noff, nnl2, 0, 0);
-                      }
-                    } else if self.nodeKind(fd2) == NK_TYPE_DECL {
-                      // WP-VMT-lyxos: Methoden importierter Klassen mangled registrieren
-                      // ("Class_method") — sonst scheitert ein Methoden-Call im importierenden
-                      // Modul, das VOR dem Import gelowert wird (Ordering, vgl. StrLen-Pre-Pass).
-                      var mm: int64 := self.nodeC1(fd2);
-                      while mm >= 0 {
-                        if self.nodeKind(mm) == NK_FUNC_DECL {
-                          if self.nodeC2(mm) >= 0 {   // nur mit Body
-                            var mMang: int64 := self._methodMangle(self.nodeSVal(fd2), self.nodeSLen(fd2),
-                                                                   self.nodeSVal(mm), self.nodeSLen(mm));
-                            var mLen:  int64 := self.nodeSLen(fd2) + 1 + self.nodeSLen(mm);
-                            var mOff:  int64 := self.irAddString(mMang as pchar, mLen);
-                            self.irAddFunc(mOff, mLen, 0, 0);
-                          }
-                        }
-                        mm := self.nodeNext(mm);
-                      }
-                    }
-                    fd2 := self.nodeNext(fd2);
-                  }
-                  self.irUnitTag := rut; self.irUnitTagLen := rutL; self.irModHead := rmh;
-                  self.irPrivTab := rpt; self.irPrivCnt := rpc;
-                  self.src := rsv; self.nodes := rnd; self.nodeCount := rcn;
                   // Transitiv enqueuen.
                   if wlW < WLCAP {
                     poke64(wlSrc + wlW * 8, ip.src as int64); poke64(wlNodes + wlW * 8, ip.nodes);
@@ -16555,6 +16558,60 @@ self.irAliasRuf := 0;
       self.impLstName := wlName; self.impLstNameLen := wlNameL;   // #2076
       self.impLstN   := wlW;
       self.impLstNurDekl := wlNurDekl;   // #2014
+      // Funktionen aller Quell-Imports registrieren. Erst HIER: ob eine pub-
+      // Funktion "unit_name" heisst (#3479), steht erst mit der ganzen Liste fest.
+      var rsv: pchar := self.src; var rnd: int64 := self.nodes; var rcn: int64 := self.nodeCount;
+      // #2076: als jeweilige Unit — private Funktionen unter "unit_name".
+      var rut: int64 := self.irUnitTag; var rutL: int64 := self.irUnitTagLen;
+      var rmh: int64 := self.irModHead;
+      var rpt: int64 := self.irPrivTab; var rpc: int64 := self.irPrivCnt;
+      var rm: int64 := 1;
+      while rm < wlW {
+        if peek64(wlNurDekl + rm * 8) == 0 {
+          var ih: int64 := peek64(wlHead + rm * 8);
+          self.src       := peek64(wlSrc + rm * 8) as pchar;
+          self.nodes     := peek64(wlNodes + rm * 8);
+          self.nodeCount := peek64(wlCnt + rm * 8);
+          self.irUnitTag := peek64(wlName + rm * 8); self.irUnitTagLen := peek64(wlNameL + rm * 8);
+          self.irModHead := ih;
+          self._irPrivBaue(ih);
+          var fd2: int64 := ih;
+          while fd2 >= 0 {
+            if self.nodeKind(fd2) == NK_FUNC_DECL {
+              if self._istExternDecl(fd2) == 0 {
+                var nlc2: int64 := alloc(8);
+                var nnp2: int64 := self._irFnName(fd2, nlc2);
+                var nnl2: int64 := peek64(nlc2);
+                free(nlc2, 8);
+                var noff: int64 := self.irAddString(nnp2 as pchar, nnl2);
+                self.irAddFunc(noff, nnl2, 0, 0);
+              }
+            } else if self.nodeKind(fd2) == NK_TYPE_DECL {
+              // WP-VMT-lyxos: Methoden importierter Klassen mangled registrieren
+              // ("Class_method") — sonst scheitert ein Methoden-Call im importierenden
+              // Modul, das VOR dem Import gelowert wird (Ordering, vgl. StrLen-Pre-Pass).
+              var mm: int64 := self.nodeC1(fd2);
+              while mm >= 0 {
+                if self.nodeKind(mm) == NK_FUNC_DECL {
+                  if self.nodeC2(mm) >= 0 {   // nur mit Body
+                    var mMang: int64 := self._methodMangle(self.nodeSVal(fd2), self.nodeSLen(fd2),
+                                                           self.nodeSVal(mm), self.nodeSLen(mm));
+                    var mLen:  int64 := self.nodeSLen(fd2) + 1 + self.nodeSLen(mm);
+                    var mOff:  int64 := self.irAddString(mMang as pchar, mLen);
+                    self.irAddFunc(mOff, mLen, 0, 0);
+                  }
+                }
+                mm := self.nodeNext(mm);
+              }
+            }
+            fd2 := self.nodeNext(fd2);
+          }
+        }
+        rm := rm + 1;
+      }
+      self.irUnitTag := rut; self.irUnitTagLen := rutL; self.irModHead := rmh;
+      self.irPrivTab := rpt; self.irPrivCnt := rpc;
+      self.src := rsv; self.nodes := rnd; self.nodeCount := rcn;
       // #2014: Layouts der .lyu gegen die eigene Rechnung — erst JETZT, wenn
       // alle Typen registriert sind (eine Basisklasse kann aus einer spaeter
       // eingereihten Unit stammen).
@@ -20795,25 +20852,33 @@ self.irAliasRuf := 0;
   // Tabelle (self.nodes) bauen. Der Aufrufer rettet und stellt den alten
   // Stand wieder her. Nur die oberste Ebene: innere Funktionen haben ihre
   // eigene Marke (#2074), Methoden ihre Klassenmarke.
+  //
+  // #3479: In der Tabelle steht auch jede oeffentliche Funktion einer
+  // aliasierten Unit, deren Name ein zweites Mal vorkommt — sie heisst dann
+  // "unit_name" wie eine private. Die nicht aliasierte behaelt den blanken
+  // Namen (sema laesst hoechstens eine zu).
   fn _irPrivBaue(head: int64) {
     self.irPrivTab := 0;
     self.irPrivCnt := 0;
     if self.irUnitTag == 0 { return; }
     var n: int64 := 0;
     var d: int64 := head;
-    while d >= 0 {
-      if self.nodeKind(d) == NK_FUNC_DECL && self.nodeIsPub(d) == 0 && self._istExternDecl(d) == 0 { n := n + 1; }
-      d := self.nodeNext(d);
-    }
+    while d >= 0 { n := n + 1; d := self.nodeNext(d); }
     if n == 0 { return; }
+    var al: int64 := self._irUnitAliased(self.irUnitTag, self.irUnitTagLen);
     self.irPrivTab := alloc(n * 16);
     d := head;
     while d >= 0 {
-      if self.nodeKind(d) == NK_FUNC_DECL && self.nodeIsPub(d) == 0 && self._istExternDecl(d) == 0 {
-        var b: int64 := self.irPrivTab + self.irPrivCnt * 16;
-        poke64(b, self.nodeSVal(d) as int64);
-        poke64(b + 8, self.nodeSLen(d));
-        self.irPrivCnt := self.irPrivCnt + 1;
+      if self.nodeKind(d) == NK_FUNC_DECL && self._istExternDecl(d) == 0 {
+        var nimm: int64 := 0;
+        if self.nodeIsPub(d) == 0 { nimm := 1; }
+        else if al != 0 && self._irPubZaehl(self.nodeSVal(d), self.nodeSLen(d)) > 1 { nimm := 1; }
+        if nimm != 0 {
+          var b: int64 := self.irPrivTab + self.irPrivCnt * 16;
+          poke64(b, self.nodeSVal(d) as int64);
+          poke64(b + 8, self.nodeSLen(d));
+          self.irPrivCnt := self.irPrivCnt + 1;
+        }
       }
       d := self.nodeNext(d);
     }
@@ -21127,7 +21192,7 @@ self.irAliasRuf := 0;
   fn _irFnName(fni: int64, lenCell: int64): int64 {
     var np: int64 := self.nodeSVal(fni) as int64;
     var nl: int64 := self.nodeSLen(fni);
-    if self.nodeIsPub(fni) == 0 && self._irPrivHat(np, nl) != 0 {
+    if self._irPrivHat(np, nl) != 0 {
       return self._irPrivMangle(np, nl, lenCell);
     }
     poke64(lenCell, nl);
