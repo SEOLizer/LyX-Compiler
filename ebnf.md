@@ -284,7 +284,7 @@ TopDecl             = ImportDecl
                     | ModuleDocAttr
                     | Directive ;
 
-ImportDecl          = "import" ImportItem { "," ImportItem } ";" ;
+ImportDecl          = "import" ImportItem { "," ImportItem } [ ";" ] ;
 
 ImportItem          = DotPath
                       [ "as" Ident ]
@@ -357,11 +357,11 @@ Directive           = IoCheckDirective
    die Entscheidung auf "im Rumpf unzulaessig", ist diese Einhaengung auf
    TopDecl einzuengen. *)
 
-IoCheckDirective            = "@io_check" "(" BoolLiteral ")" ";" ;
-OverflowCheckDirective      = "@overflow_check" "(" BoolLiteral ")" ";" ;
-BoundsCheckDirective        = "@bounds_check" "(" BoolLiteral ")" ";" ;
-DebugInfoDirective          = "@debug_info" "(" BoolLiteral ")" ";" ;
-OptimizationLevelDirective  = "@optimization_level" "(" IntLiteral ")" ";" ;
+IoCheckDirective            = "@io_check" "(" BoolLiteral ")" [ ";" ] ;
+OverflowCheckDirective      = "@overflow_check" "(" BoolLiteral ")" [ ";" ] ;
+BoundsCheckDirective        = "@bounds_check" "(" BoolLiteral ")" [ ";" ] ;
+DebugInfoDirective          = "@debug_info" "(" BoolLiteral ")" [ ";" ] ;
+OptimizationLevelDirective  = "@optimization_level" "(" IntLiteral ")" [ ";" ] ;
 
 FuncAttr            = EnergyAttr
                     | DalAttr
@@ -375,7 +375,7 @@ FuncAttr            = EnergyAttr
                     | AllowAttr
                     | MustUseAttr ;
 
-EnergyAttr          = "@energy" "(" IntLiteral ")" ;
+EnergyAttr          = "@energy" "(" IntLiteral ")" [ ";" ] ;
 
 (* #2191: Mindest-CPU ab dieser Stelle fuer die folgenden Funktionen des
    Bereichs. Wie @energy eine eigene Anweisung, kein Funktionsattribut: in
@@ -465,7 +465,7 @@ ConstDecl           = [ Visibility ]
                       Type
                       ":="
                       ConstExpr
-                      ";" ;
+                      [ ";" ] ;
 
 VarDecl             = [ Visibility ]
                       { VarAttr }
@@ -474,7 +474,7 @@ VarDecl             = [ Visibility ]
                       ":"
                       Type
                       [ ":=" Expr ]
-                      ";" ;
+                      [ ";" ] ;
 (* #3269: Eine lokale Variable ohne Startwert (`var x: T;`) ist 0 -- der
    Nullwert ihres Typs. Das gilt auf allen Zielen; der IR-Weg (arm64, riscv,
    wasm32, lyxos, esp32) las vorher den Rest eines frueheren Aufrufs, x86 nullte.
@@ -483,7 +483,7 @@ VarDecl             = [ Visibility ]
 VarKind             = "var" | "let" | "co" ;
 
 TupleVarDecl        = VarKind ( Ident | "_" ) "," ( Ident | "_" )
-                      ":=" Expr ";" ;
+                      ":=" Expr [ ";" ] ;
 
 (* Zerlegung einer Mehrfachrueckgabe. Genau zwei Namen -- die
    Aufrufkonvention traegt zwei Rueckgabewerte (rax, rdx), siehe Abschnitt 7.
@@ -550,7 +550,7 @@ ExternFnDecl        = [ "@cap" "(" CapabilityPath ")"
    jeder Nutzung die ADRESSE des Symbols; sie wird zur Link-Zeit von `ld` aufgelöst
    (z.B. Linker-Skript-Symbole __kernel_start/__kernel_end). Erfordert Ausgabe als
    relocatable Objekt (`--emit=obj`); ohne Objektmodus ist es ein Compile-Fehler. *)
-ExternDataDecl      = "extern" StringLiteral Ident ":" Type ";" ;
+ExternDataDecl      = "extern" StringLiteral Ident ":" Type [ ";" ] ;
 
 TypeParamClause     = "<" TypeParamList ">" ;
 
@@ -627,7 +627,7 @@ ReturnType          = Type | TupleType ;
 # 7. Type Grammar
 
 ```ebnf
-TypeDecl            = [ Visibility ] "type" Ident [ TypeParamClause ] "=" TypeDef ";" ;
+TypeDecl            = [ Visibility ] "type" Ident [ TypeParamClause ] "=" TypeDef [ ";" ] ;
 
 (* #2134: generische Typen. Mit TypeParamClause ist TypeDef nur StructDef,
    FlatStructDef, PackedStructDef oder ClassDef -- kein Interface, kein
@@ -885,9 +885,9 @@ PackedStructDef     = "packed"
                       { PackedField }
                       "}" ;
 
-StructField         = Ident ":" Type ";" ;
+StructField         = Ident ":" Type [ ";" ] ;
 
-PackedField         = Ident ":" Type [ "at" "(" IntLiteral ")" ] ";" ;
+PackedField         = Ident ":" Type [ "at" "(" IntLiteral ")" ] [ ";" ] ;
 ```
 
 `flat` und `packed` sind WEICHE Schluesselwoerter und werden nur unmittelbar
@@ -915,7 +915,7 @@ InterfaceDef        = "interface"
                       { MethodSignature }
                       "}" ;
 
-MethodSignature     = "fn" Ident "(" [ ParamList ] ")" [ ":" ReturnType ] ";" ;
+MethodSignature     = "fn" Ident "(" [ ParamList ] ")" [ ":" ReturnType ] [ ";" ] ;
 
 (* Ein Interface deklariert nur Signaturen -- die Methoden sind ohne Rumpf und
    implizit oeffentlich. `implements` sagt zu, dass die Klasse jede genannte
@@ -934,7 +934,7 @@ FieldDecl           = [ MemberVisibility ]
                       Ident
                       ":"
                       Type
-                      ";" ;
+                      [ ";" ] ;
 
 MethodDecl          = { FuncAttr }
                       [ MemberVisibility ]
@@ -944,7 +944,7 @@ MethodDecl          = { FuncAttr }
                       [ TypeParamClause ]
                       "(" [ ParamList ] ")"
                       [ ":" ReturnType ]
-                      ( Block | ";" ) ;
+                      ( Block | [ ";" ] ) ;
 
 MethodModifier      = "static"
                     | "virtual"
@@ -1097,9 +1097,9 @@ Statement           = Block
 
 PoolStmt            = "pool" Block ;
 
-AssignStmt          = LValue ":=" Expr ";" ;
+AssignStmt          = LValue ":=" Expr [ ";" ] ;
 
-IncDecStmt          = LValue ( "++" | "--" ) ";" ;
+IncDecStmt          = LValue ( "++" | "--" ) [ ";" ] ;
 
 (* Compound assignment: `x += y` wirkt wie `x := x + y` (ebenso -= *= /= %=, und
    `x++` / `x--` wie `x += 1` / `x -= 1`), mit EINEM Unterschied (#3515): das
@@ -1107,7 +1107,7 @@ IncDecStmt          = LValue ( "++" | "--" ) ";" ;
    Objektkette des Ziels (`a[i()] += v`, `obj().f++`, `m[k()] -= 1`) laeuft
    genau einmal, von links nach rechts, VOR dem Lesen des alten Werts und vor
    der rechten Seite. Gelesen und geschrieben wird dasselbe Element. *)
-CompoundAssignStmt  = LValue ( "+=" | "-=" | "*=" | "/=" | "%=" ) Expr ";" ;
+CompoundAssignStmt  = LValue ( "+=" | "-=" | "*=" | "/=" | "%=" ) Expr [ ";" ] ;
 
 IfStmt              = "if"
                       "(" Expr ")"
@@ -1168,6 +1168,7 @@ ForCStyleStmt       = "for"
                       [ Expr ]
                       ";"
                       [ ForStep ]
+                      [ ";" ]
                       [ "do" ]
                       Block ;
 
@@ -1177,7 +1178,7 @@ RepeatStmt          = "repeat"
                       Block
                       "until"
                       "(" Expr ")"
-                      ";" ;
+                      [ ";" ] ;
 
 SwitchStmt          = "switch"
                       "(" Expr ")"
@@ -1272,23 +1273,23 @@ TryStmt             = "try"
      (arm-cm4, esp32) haben keinen Allokator und weisen das laut ab. Ein Wurf
      ohne bestimmbaren Typ (z. B. Aufruf) wird mit Typfilter laut abgewiesen. *)
 
-ThrowStmt           = "throw" Expr ";" ;
+ThrowStmt           = "throw" Expr [ ";" ] ;
 
 (* Findet der Wurf keinen Handler, endet das Programm mit 1. Auf den IR-Zielen
    ist das der Abbruch ueber IRO_THROW (bis 1.0.16G erzeugte `throw` dort gar
    keinen Code und war ein No-op, #1281). Auf xtensa wird der unbehandelte
    `throw` laut gemeldet (#3159): dort fehlt eine gepruefte Trap-Kodierung. *)
 
-ReturnStmt          = "return" [ Expr ] ";" ;
+ReturnStmt          = "return" [ Expr ] [ ";" ] ;
 
-BreakStmt           = "break" ";" ;
+BreakStmt           = "break" [ ";" ] ;
 
 (* #3513: `break` verlaesst die innerste umgebende Schleife, `switch`- ODER
    `match`-Anweisung. Ein `break` in einem Fallrumpf beendet also nur den
    `match`, nicht die Schleife darum; `continue` gilt immer der Schleife.
    Gleich auf allen Zielen. *)
 
-ContinueStmt        = "continue" ";" ;
+ContinueStmt        = "continue" [ ";" ] ;
 
 DeferStmt           = "defer" Statement ;
 
@@ -1307,14 +1308,32 @@ AsmStmt             = "asm" "{" { StringLiteral }
 AsmOperandList      = AsmOperand { "," AsmOperand } ;
 AsmOperand          = ( "out" | "in" ) "(" StringLiteral "," Expr ")" ;
 
-ExprStmt            = Expr ";" ;
+ExprStmt            = Expr [ ";" ] ;
 
 (* #3436: `discard` verwirft den Rueckgabewert eines Aufrufs ausdruecklich.
    Gegenstueck zu @must_use. Nur ein Funktionsaufruf ist zulaessig; ein
    anderer Ausdruck wird abgewiesen. Der Knoten ist ein ExprStmt mit
    iVal 1; die Verwerfen-Pruefung der Sema schweigt dort. *)
-DiscardStmt         = "discard" Expr ";" ;
+DiscardStmt         = "discard" Expr [ ";" ] ;
 ```
+
+## 12.0 Semikolon (#3514)
+
+`[ ";" ]` in einer Regel heisst: der Compiler nimmt die Form mit und ohne
+Semikolon an.
+
+**Pflicht** (ohne `;` abgewiesen, `expected ;`): `DimDecl`, `UtypeDecl` und
+beide Trenner im Kopf von `ForCStyleStmt`.
+
+**Ueberlesen statt Pflicht:** Bei `UnitDecl` und `ExternFnDecl` liest der
+Parser beliebige Token still bis zum naechsten `;`. Die Regeln nennen die
+gemeinte Form; die Abweichung steht in Abschnitt 20.1.
+
+Ein Zeilenumbruch hat keine Bedeutung. Ohne `;` liest der Parser den Ausdruck
+weiter, solange das naechste Token ihn fortsetzen kann: `var x: int64 := 5`
+gefolgt von `-1;` ergibt 4. `return` ohne Wert braucht `;` oder `}` dahinter,
+sonst wird das Folgende zum Rueckgabewert -- auch in einer Funktion ohne
+Rueckgabetyp. Ein `;` allein ist keine Anweisung und wird abgewiesen.
 
 ## 12.2 Inline-Assembly Rule (WSP-05)
 
@@ -2215,6 +2234,7 @@ Einzelbefunde sind dort verlinkt.
 
 | Konstrukt | Abschnitt | Verhalten |
 |---|---|---|
+| `;` nach `UnitDecl`, `ExternFnDecl` | 3, 6 | Fehlt es, liest der Parser still bis zum naechsten `;`. `unit main x y z` wird angenommen; steht hinter einer `extern fn` ohne `;` eine `con`, verschwindet sie ohne Meldung (rc 0, solange niemand sie nennt). Gemessen in tests/semikolon_ebnf_3514_test.sh. (#3514) |
 | Bindendes Muster | 14 | `case x =>` (jeden Wert annehmen und an den Namen binden) ist **nicht umgesetzt und auch nicht vorgesehen**. Ein blanker Bezeichner ist ein VERWEIS auf eine Konstante, ein Enum-Mitglied oder eine lokale Variable; beide Lesarten zugleich gehen nicht, und auf der Verweis-Lesart beruhen die Enum-Muster. Wer jeden Wert annehmen will, schreibt `case _`. (#1024) |
 | `Set<T>` | 7 | Als Wort reserviert, von der Semantikpruefung nicht aufgeloest (`unknown type in var decl`). |
 | `in {…}` mit pchar / in ConstExpr | 15, 17 | **Erledigt** mit T1 (#2811): Ein Mengenliteral mit Zeichenketten wurde beim ANLEGEN ueber den Inhalt gehasht, bei der ABFRAGE aber ueber die Adresse verglichen -- `land in {"DE","AT"}` war fuer `land = "DE"` falsch, ohne Meldung. Und in einem `con`-Anfangswert fiel `in` durch den Catch-all der Konstantenfaltung und wurde still 0, also immer `false`. Beides ist jetzt auf x86 UND auf dem IR-Weg gemessen; der binaere Catch-all meldet seitdem, statt 0 zu liefern. |
