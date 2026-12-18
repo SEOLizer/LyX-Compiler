@@ -13801,6 +13801,60 @@ pub type Codegen = class {
   // `new T()` und fuer `var q: T;` ohne `new` -- bis #3383 legte nur der
   // CGN_NEW-Pfad die Objekte an, ein `var q: Q;` mit Struct-Array-Feld
   // schrieb durch eine Null (SIGSEGV).
+  // Frisches Objekt OHNE Create: rax = Zeiger. Gemeinsam fuer `new T` und die
+  // Slots von `new K[n]`.
+  fn cg_emitNeuObjekt(ciNew: int64, tname: pchar, tlen: int64) {
+    self.cg_emitNewBump(ciNew);
+    var isStructNew: int64 := 0;
+    if (ciNew >= 0) {
+      var vmtChk: int64 := peek64(self.classLayouts + ciNew * CG_CLASS_SZ + CG_CLASS_OFF_VMTOFF);
+      if (vmtChk == -1 && self.cg_classHasVmt(ciNew) == 0) { isStructNew := 1; }
+    }
+    if (isStructNew == 0) {
+      // WP-10a: rax = object ptr; write VMT pointer at [rax+0]
+      // mov rcx, imm64 (placeholder = 0, patched later with VMT vaddr)
+      self.cg_e8(0x48); self.cg_e8(0xB9);
+      var vmtPatchPos: int64 := self.codeLen;
+      self.cg_e64(0);                                         // 8-byte placeholder
+      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x08); // mov [rax], rcx
+      // Record patch: fill in VMT address for this class at vmtPatchPos
+      self.cg_addVmtPatch(vmtPatchPos, tname, tlen);
+    }
+
+    // #1636: Ein inline liegendes `[N]Struct`-FELD hat Zeiger-Slots — so
+    // legt der Deklarationspfad ein `[N]Struct` seit #1109 an, und der
+    // Lesepfad laedt entsprechend den Zeiger. Fuer ein FELD hat sie nie
+    // jemand gefuellt: die Slots blieben 0, und `c.items[0].x := 10`
+    // schrieb nach Adresse 0. Eine LOKALE Variable desselben Typs
+    // funktionierte, weil sie ihre Objekte bekommt — dieselbe Sorte Luecke
+    // wie #1109 selbst, nur eine Ebene weiter.
+    //
+    // Die Objekte entstehen hier, unmittelbar nach dem VMT-Zeiger und VOR
+    // dem Konstruktor: der darf die Felder bereits benutzen.
+    self.cg_emitFeldArrayObjekte(ciNew);   // #1636/#3383
+  }
+
+  // `new K[n]` mit Klassenelementen: der Lesepfad (Index, cg_istStructTyp == 0)
+  // laedt aus jedem Slot einen ZEIGER -- die beiden muessen uebereinstimmen.
+  // Also bekommt jeder Slot ein frisches Objekt, ohne Create, wie `[N]Klasse`.
+  // rax = Kopfzeiger rein und raus; [rsp] = i, [rsp+8] = Kopf.
+  fn cg_emitSlotObjekte(ci: int64, tname: pchar, tlen: int64) {
+    self.cg_pushRax();
+    self.cg_e8(0x48); self.cg_e8(0x31); self.cg_e8(0xC0);      // xor rax, rax
+    self.cg_pushRax();
+    var top: int64 := self.codeLen;
+    self.cg_emitNeuObjekt(ci, tname, tlen);
+    self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x5C); self.cg_e8(0x24); self.cg_e8(0x08);   // mov rbx, [rsp+8]
+    self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x0C); self.cg_e8(0x24);                     // mov rcx, [rsp]
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x44); self.cg_e8(0xCB); self.cg_e8(0x10);   // mov [rbx+rcx*8+16], rax
+    self.cg_e8(0x48); self.cg_e8(0xFF); self.cg_e8(0xC1);                                       // inc rcx
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x0C); self.cg_e8(0x24);                     // mov [rsp], rcx
+    self.cg_e8(0x48); self.cg_e8(0x3B); self.cg_e8(0x0B);                                       // cmp rcx, [rbx]  (cap = n)
+    self.cg_e8(0x0F); self.cg_e8(0x8C); self.cg_e32(top - (self.codeLen + 4));                  // jl top
+    self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC4); self.cg_e8(0x08);                     // add rsp, 8
+    self.cg_popRax();
+  }
+
   fn cg_emitFeldArrayObjekte(ciNew: int64) {
       if (ciNew >= 0) {
         var fBase: int64 := self.classLayouts + ciNew * CG_CLASS_SZ;
@@ -19429,6 +19483,9 @@ pub type Codegen = class {
         }
         self.cg_genArrayNewEx(self.cg_nc1(ni), nurCap, nuEb);
         if (nuEb > 8 && self.cg_hatKennung(nuCi) != 0) { self.cg_emitKennungReihe(nuCi, nuEb); }   // #3475
+        if (nurCap == 0 && nuCi >= 0 && self.cg_istStructTyp(nuCi) == 0) {
+          self.cg_emitSlotObjekte(nuCi, self.cg_nsval(ni), self.cg_nslen(ni));
+        }
         return;
       }
       // #1506: `new T` ohne Klammern. Bei einer Klasse ist das `new T()` — der
@@ -19445,34 +19502,7 @@ pub type Codegen = class {
       var tname: pchar := self.cg_nsval(ni);
       var tlen:  int64 := self.cg_nslen(ni);
       var ciNew: int64 := self.cg_findClass(tname, tlen);
-      self.cg_emitNewBump(ciNew);
-      var isStructNew: int64 := 0;
-      if (ciNew >= 0) {
-        var vmtChk: int64 := peek64(self.classLayouts + ciNew * CG_CLASS_SZ + CG_CLASS_OFF_VMTOFF);
-        if (vmtChk == -1 && self.cg_classHasVmt(ciNew) == 0) { isStructNew := 1; }
-      }
-      if (isStructNew == 0) {
-        // WP-10a: rax = object ptr; write VMT pointer at [rax+0]
-        // mov rcx, imm64 (placeholder = 0, patched later with VMT vaddr)
-        self.cg_e8(0x48); self.cg_e8(0xB9);
-        var vmtPatchPos: int64 := self.codeLen;
-        self.cg_e64(0);                                         // 8-byte placeholder
-        self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x08); // mov [rax], rcx
-        // Record patch: fill in VMT address for this class at vmtPatchPos
-        self.cg_addVmtPatch(vmtPatchPos, tname, tlen);
-      }
-
-      // #1636: Ein inline liegendes `[N]Struct`-FELD hat Zeiger-Slots — so
-      // legt der Deklarationspfad ein `[N]Struct` seit #1109 an, und der
-      // Lesepfad laedt entsprechend den Zeiger. Fuer ein FELD hat sie nie
-      // jemand gefuellt: die Slots blieben 0, und `c.items[0].x := 10`
-      // schrieb nach Adresse 0. Eine LOKALE Variable desselben Typs
-      // funktionierte, weil sie ihre Objekte bekommt — dieselbe Sorte Luecke
-      // wie #1109 selbst, nur eine Ebene weiter.
-      //
-      // Die Objekte entstehen hier, unmittelbar nach dem VMT-Zeiger und VOR
-      // dem Konstruktor: der darf die Felder bereits benutzen.
-      self.cg_emitFeldArrayObjekte(ciNew);   // #1636/#3383
+      self.cg_emitNeuObjekt(ciNew, tname, tlen);
 
       // #683: Call ClassName_Create(self, args...) if defined
       // #1624: der Konstruktor darf aus einer Basisklasse stammen.
