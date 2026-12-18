@@ -517,6 +517,13 @@ lint: lyxc
 fuzz-parser: lyxc
 	@bash tools/fuzz_parser.sh -l -n $(or $(FUZZ_N),20000) -s $(or $(FUZZ_START),1)
 
+# #3505: die volle ABI-Matrix gegen C (x86/arm64/riscv/win64), Laufzeit ueber
+# zehn Minuten — darum nicht in `test` (dort nur tests/abi_matrix_test.sh).
+# ABI_MATRIX="-z x86 -n 200 -s 7" reicht Optionen durch.
+.PHONY: abi-matrix
+abi-matrix: lyxc
+	@bash tools/abi_matrix.sh $(ABI_MATRIX)
+
 .PHONY: test-known-red
 test-known-red: lyxc
 	@fail=0; n=0; nf=0; \
