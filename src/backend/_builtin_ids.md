@@ -739,3 +739,9 @@ Zeilen in `tests/builtin-backend-allow.txt` sind der gemessene Abdeckungsstand.
 
 arm64 nimmt die LSE-Ein-Befehl-Formen nur mit `--target-cpu=+lse`; ohne die
 Zusage entsteht die LDAXR/STLXR-Schleife (Grundbestand jedes AArch64).
+
+## 857 — gettid auf arm64/riscv (#3477)
+
+| ID | Bedeutung | Aufruf | Abdeckung |
+|---|---|---|---|
+| 857 | Linux gettid (asm-generic Nr. 178) | `sys_gettid` auf arm64/riscv (LSC_GETTID) | arm64, riscv; x86 eigener Zweig, lyxos ID 66 |

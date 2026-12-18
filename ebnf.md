@@ -1073,8 +1073,10 @@ Statement           = Block
    Grenzen -- sie sind der Vertrag, nicht Zufall:
    - `pool` braucht `import std.alloc;`; sonst meldet sema es.
    - Ein Zeiger aus der Arena ist nach dem Blockende ungueltig (Arena-Vertrag).
-   - Erfasst wird nur alloc()/allocZeroed(); `new`, Array-Literale, StrNew und
-     mmap gehen daran vorbei.
+   - Erfasst werden alloc()/allocZeroed() (auch in gerufenen Funktionen) sowie
+     `new`, Array-Literale und StrNew, die im Block selbst stehen (#3432). Was
+     eine gerufene Funktion per `new`/Literal/StrNew anlegt, und jedes mmap,
+     geht daran vorbei.
    - Der Block darf nicht per return, throw, `?` oder break/continue aus einer
      Schleife AUSSERHALB des Blocks verlassen werden -- sema weist es ab, statt
      die Arena zu verlieren. break/continue in einer Schleife INNERHALB des
@@ -1085,8 +1087,9 @@ Statement           = Block
      Programm mit `pool` merkt sich jedes try den Stand der Pool-Kette
      (AllocPoolStand) und gibt am Landepunkt zurueck, was danach angelegt wurde
      (AllocPoolZurueck, #3423; tests/pool_reste_3423_test.sh).
-   - Prozessweit, nicht fuer Threads: AllocPoolBeginn bricht ab, wenn schon ein
-     Thread gestartet wurde.
+   - Je Faden (#3477, Linux x86-64/arm64/riscv64): jeder Faden sieht nur seine
+     eigenen Bloecke. Auf den anderen Zielen bricht AllocPoolBeginn ab, wenn
+     schon ein Thread gestartet wurde.
    - Ziele ohne Freigabe weisen den Block laut ab: wasm32 (Bump-Heap) und lyxos
      (munmap ohne Wirkung); i386/arm32 kennen panic nicht, das AllocPoolBeginn
      braucht. Bis 1.3.5H war es auf x86/lyxos ein wirkungsloser Block und brach
