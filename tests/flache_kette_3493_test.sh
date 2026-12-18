@@ -19,6 +19,10 @@ kette() {  # $1 = Glieder
     python3 -c "print('unit main;\nfn main(): int64 { var v: int64 := 1; var x: int64 := '+'+'.join(['v']*$1)+'; return x & 1; }')" > "k$1.lyx"
 }
 kette 2000; kette 32000
+# Vorzeichenkette: dieselbe Messung, die Merker muessen auch NK_UNOP decken.
+for n in 2000 32000; do
+    python3 -c "print('unit main;\nfn main(): int64 { var v: int64 := 1; var x: int64 := '+'- '*$n+'v; return x & 1; }')" > "u$n.lyx"
+done
 # ms; 1 bei Fehlschlag oder Zeitueberschreitung (rc)
 ms() { local a=$(date +%s%N); timeout 120 "$LYXC" "$@" >/dev/null 2>&1 || return 1; echo $(( ($(date +%s%N) - a) / 1000000 )); }
 for art in "--target=x86_64" "--target=arm64" "--target=riscv" "--lint-only"; do
@@ -26,6 +30,10 @@ for art in "--target=x86_64" "--target=arm64" "--target=riscv" "--lint-only"; do
     g=$(ms k32000.lyx $art -o k.bin) || { nok "$art gross" "uebersetzt nicht"; continue; }
     [ "$k" -lt 100 ] && k=100
     if [ "$g" -le $(( k * 48 )) ]; then ok "$art ${k}ms -> ${g}ms"; else nok "$art" "${k}ms -> ${g}ms"; fi
+    k=$(ms u2000.lyx $art -o k.bin) || { nok "unaer $art klein" "uebersetzt nicht"; continue; }
+    g=$(ms u32000.lyx $art -o k.bin) || { nok "unaer $art gross" "uebersetzt nicht"; continue; }
+    [ "$k" -lt 100 ] && k=100
+    if [ "$g" -le $(( k * 48 )) ]; then ok "unaer $art ${k}ms -> ${g}ms"; else nok "unaer $art" "${k}ms -> ${g}ms"; fi
 done
 # Summe aus 4097 VARIABLEN: alle Ziele nehmen sie an und rechnen richtig.
 python3 -c "
