@@ -18,8 +18,9 @@
 #   -v KB      Speicherdeckel je Versuch (Vorgabe 4000000)
 # Umgebung: LYXC (Vorgabe <repo>/lyxc).
 #
-# shortcut: das Programm wird in einem Temp-Verzeichnis gekuerzt; Importe aus
-# dem Verzeichnis des Originals findet nur meldung/lauf (per -I), ziele nicht.
+# Gekuerzt wird in einem Temp-Verzeichnis; -I zeigt auf das des Originals.
+# ziele urteilt nach der Mehrheit: sind alle drei Ziele gleich falsch, ist das
+# kein Fehler -- dann -p mit der erwarteten Ausgabe.
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export LYXC="${LYXC:-$ROOT/lyxc}"
@@ -31,7 +32,7 @@ if [ "${1:-}" = --signatur ]; then
   mapfile -t opt < "$4"
   case "$modus" in
     ziele)
-      DIFF_FRIST="$VERKL_FRIST" DIFF_FLAGS="${opt[*]}" DIFF_EINGABE="$5" bash "$ROOT/tests/differenz_bestand_test.sh" --eins "$prog" |
+      DIFF_FRIST="$VERKL_FRIST" DIFF_FLAGS="-I $VERKL_INC ${opt[*]}" DIFF_EINGABE="$5" bash "$ROOT/tests/differenz_bestand_test.sh" --eins "$prog" |
         grep -oE 'uebersetzt auf keinem Ziel|(x86|arm64|riscv)-O[02]=(uebersetzt-nicht(\[[^]]*\])?|rc[0-9]+(\+stdout)?)' |
         sed -E 's/line [0-9]+/line/g' | tr '\n' ' ' ;;
     *)
@@ -86,21 +87,22 @@ versuche() {
   cp "$D/cur.lyx" "$D/k.lyx"; cp "$D/cur.opt" "$D/k.opt"; cp "$D/cur.ein" "$D/k.ein"
   cp "$2" "$D/k.$1"
   # Schon Verworfenes nicht erneut fahren: Haenger kosten die volle Frist.
-  local schluessel="$(cat "$D/k.lyx")|$(cat "$D/k.opt")|$(cat "$D/k.ein")"
+  local schluessel="$(<"$D/k.lyx")|$(<"$D/k.opt")|$(<"$D/k.ein")"
   [ -z "${NEIN[$schluessel]:-}" ] || return 1
   VERSUCHE=$((VERSUCHE+1))
   urteil || { NEIN[$schluessel]=1; return 1; }
   cp "$2" "$D/cur.$1"; GEAENDERT=1
 }
-zeilen_von() { wc -l < "$D/cur.$1"; }
+# Ohne Unterprozess: steht in jeder Schleifenbedingung. -> $N
+zeilen_von() { local z; mapfile -t z < "$D/cur.$1"; N=${#z[@]}; }
 
 # Zeilenbloecke streichen, Blockgroesse halbierend.
 ddmin() {
   local art=$1 n stueck i
-  n=$(zeilen_von $art)
+  zeilen_von $art; n=$N
   for ((stueck = (n+1)/2; stueck >= 1; stueck /= 2)); do
     i=1
-    while [ $i -le "$(zeilen_von $art)" ]; do
+    while zeilen_von $art; [ $i -le $N ]; do
       sed "$i,$((i+stueck-1))d" "$D/cur.$art" > "$D/neu"
       versuche $art "$D/neu" || i=$((i+stueck))
     done
@@ -109,8 +111,9 @@ ddmin() {
 # Ganze Klammerbloecke (Deklarationen, if/while) streichen oder nur die Huelle
 # entfernen. Aeussere stehen vor den inneren.
 bloecke() {
-  local i=1 j
-  while [ $i -le "$(zeilen_von lyx)" ]; do
+  local i=1 j z
+  while mapfile -t z < "$D/cur.lyx"; [ $i -le ${#z[@]} ]; do
+    [[ ${z[i-1]} == *\{* ]] || { i=$((i+1)); continue; }
     j=$(awk -v s=$i 'NR<s{next} { z=$0; gsub(/"([^"\\]|\\.)*"|'\''([^'\''\\]|\\.)*'\''|\/\/.*/,"",z)
           t += gsub(/\{/,"{",z) - gsub(/\}/,"}",z) }
           NR==s && t<=0 {exit} NR>s && t<=0 {print NR; exit}' "$D/cur.lyx")
@@ -127,9 +130,10 @@ bloecke() {
 ATOM='[A-Za-z0-9_.]+(\[[A-Za-z0-9_]+\])?'
 OPER='(==|!=|<=|>=|&&|\|\||<<|>>|[-+*/%&|^<>])'
 ausdruecke() {
-  local z=1 alt teil neu
-  while [ $z -le "$(zeilen_von lyx)" ]; do
-    alt="$(sed -n "${z}p" "$D/cur.lyx")"
+  local z=1 alt teil neu alle
+  while mapfile -t alle < "$D/cur.lyx"; [ $z -le ${#alle[@]} ]; do
+    alt="${alle[z-1]}"
+    [[ $alt =~ [-+*/%\&|^\<\>=\(]|return ]] || { z=$((z+1)); continue; }
     while IFS=$'\t' read -r teil neu; do
       [ -n "$teil" ] && [ "$teil" != "$neu" ] && [[ "$alt" == *"$teil"* ]] || continue
       { head -n $((z-1)) "$D/cur.lyx"; printf '%s\n' "${alt/"$teil"/"$neu"}"; tail -n +$((z+1)) "$D/cur.lyx"; } > "$D/neu"
