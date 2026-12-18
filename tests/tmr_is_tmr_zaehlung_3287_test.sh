@@ -40,4 +40,13 @@ zaehl upgrade-wirkt 'import src.std.io; fn main(): int64 { var k: int64 := 7; tm
 printf 'import src.std.io; fn main(): int64 { fn is_tmr(x: int64): int64 { return 42; } PrintLn(is_tmr(3)); return 0; }\n' > "$TMP/n.lyx"
 if "$LYXC" --std-path="$ROOT" "$TMP/n.lyx" -o "$TMP/n" >/dev/null 2>&1 && [ "$("$TMP/n")" = "42" ]; then ok verdeckung-innere-funktion; else no verdeckung-innere-funktion "nicht 42"; fi
 
+# #3287 Punkt 2 (Rueckweg ueber einen Zeiger): hinfaellig, weil JEDES @x auf die Variable in der
+# Funktion das Upgrade laut abweist -- vor wie nach dem Aufruf. Der Test haelt die Ablehnung fest.
+for v in 'var x: int64 := 7; tmr_upgrade(x); var p: int64 := @x; poke64(p, 9); return x;' \
+         'var x: int64 := 7; var p: int64 := @x; poke64(p, 9); tmr_upgrade(x); return x;'; do
+  printf 'fn main(): int64 { %s }\n' "$v" > "$TMP/a.lyx"
+  if "$LYXC" --std-path="$ROOT" "$TMP/a.lyx" -o "$TMP/a" >/dev/null 2>"$TMP/a.err"; then no adresse-abgewiesen "uebersetzt ohne Fehler"
+  elif grep -q "mit @x angesprochen" "$TMP/a.err"; then ok adresse-abgewiesen; else no adresse-abgewiesen "andere Meldung"; fi
+done
+
 echo "$PASS PASS, $FAIL FAIL"; [ "$FAIL" -eq 0 ]
