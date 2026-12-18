@@ -46,12 +46,23 @@ def relais(s, zielport, log):
         if not bereit:
             break
         for sock in bereit:
-            daten = sock.recv(65536)
+            # Ein Gegenueber, das mit RST schliesst (Client schliesst mit ungelesenen Daten), ist hier ein
+            # Ende der Verbindung, kein Fehler des Relais: sonst fehlt die WIRE-Zeile und der Test meldet
+            # "Mitschnitt" (CI 2026-12-18, ConnectionResetError in recv).
+            try:
+                daten = sock.recv(65536)
+            except (ConnectionResetError, BrokenPipeError):
+                daten = b""
             if not daten:
-                offen.remove(sock)
+                if sock in offen:
+                    offen.remove(sock)
                 continue
             draht += daten
-            (ziel if sock is client else client).sendall(daten)
+            try:
+                (ziel if sock is client else client).sendall(daten)
+            except (ConnectionResetError, BrokenPipeError):
+                if sock in offen:
+                    offen.remove(sock)
     log.write(f"WIRE bytes={len(draht)} passwort-im-draht={PASSWORT in draht}\n")
     client.close()
     ziel.close()
