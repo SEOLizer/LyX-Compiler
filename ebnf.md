@@ -1966,9 +1966,12 @@ NewExpr             = "new" Type "(" [ ArgList ] ")"
    vergessene Feld die Pruefung auf 0. #1848 macht die Zusicherung
    verbindlich; der lyxos-Zweig nullt seither selbst.
 
-   Ausnahme (#3476): hat die Klasse `T` Methoden (eigene oder geerbte), traegt
+   Ausnahme (#3476/#3528): ist `T` eine Klasse (mit oder ohne Methoden), traegt
    bei `new T[n]` jeder Slot ein frisches, genulltes Objekt ohne `Create`, wie bei
-   `[N]T`.
+   `[N]T`; eine methodenlose Klasse ueber 8 Byte liegt auf x86-64 wie ein Struct
+   inline. Gehen die Objekte mit einem lokalen Array zurueck (nur `a[i].f` im
+   Rumpf, nur skalare Felder, keine Basisklasse auf arm64/riscv64), ist das von
+   aussen nicht sichtbar (#3527).
 
    Auf freistehenden Zielen (arm-cm…, esp32…) gibt es `new` NICHT: kein
    Betriebssystem, kein Allokator, keine Quelle fuer Speicher, der den Aufruf

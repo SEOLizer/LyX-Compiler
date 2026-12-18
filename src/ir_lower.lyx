@@ -14488,6 +14488,13 @@ self.irAliasRuf := 0;
         // Aufrufergebnisse bleiben aussen vor: wem der Block gehoert, ist nicht zu sehen.
         if self.arrBody >= 0 && self._arrFrisch(stmt, vdInit) != 0
            && self._arrFlucht(self.arrBody, self.nodeSVal(stmt), self.nodeSLen(stmt), 0, 0, 1) == 0 {
+          // #3527: die von `new K[n]` angelegten Objekte gehoeren dem Array, wenn nur
+          // `a[i].f` vorkommt (kein `a[i]` als Wert, kein `a[i] := o`).
+          if self.nodeKind(vdInit) == NK_NEW && (self.nodeIVal(vdInit) & 40) == 8
+             && self._arrElemEigen(self.arrBody, self.nodeSVal(stmt), self.nodeSLen(stmt), 0) == 0 {
+            self.arrFreiObjG := self._neuObjektBytes(self.nodeSVal(vdInit), self.nodeSLen(vdInit));
+            self.arrFreiObjN := -1;
+          }
           self._arrFreiAnmelden(vdSlot, 2, 0);
         }
       } else {
@@ -14733,6 +14740,57 @@ self.irAliasRuf := 0;
   
   // #3387: Eintrag der Aufschubliste senken. >= 0: der Knoten eines `defer`.
   // < 0: Freigabe eines lokalen Arrays (_arrImplFrei).
+  // #3419/#3527: Elementobjekte eines Arrays (rec+24 = Blockgroesse, rec+32 = Zahl,
+  // -1 = cap aus dem Kopf) in ihre Freiliste.
+  fn _elemObjekteFrei(rec: int64, slot: int64) {
+    var oG: int64 := peek64(rec + 24);
+    if oG <= 0 { return; }
+    var oN: int64 := peek64(rec + 32);
+    var oEnde: int64 := self.genLabel();
+    self.irAddInstrDirect(IRO_BR_FALSE, -1, slot, -1, oEnde);
+    var oI: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_STORE_LOCAL, oI, self._konst(0), -1, 0);
+    var oTop: int64 := self.genLabel();
+    var oAus: int64 := self.genLabel();
+    self.irEmitLabel(oTop);
+    var oIv: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_LOAD_LOCAL, oIv, oI, -1, 0);
+    var oZ: int64 := 0;
+    if oN < 0 {
+      oZ := self.allocTemp();
+      self.irAddInstrDirect(IRO_LOAD_FIELD, oZ, slot, 0, 0);
+    } else { oZ := self._konst(oN); }
+    self.irEmitBrFalse(self._t1Rechnung(IRO_CMP_LT, oIv, oZ), oAus);
+    var oEl: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_LOAD_IDX, oEl, slot, self._t1Rechnung(IRO_ADD, oIv, self._konst(2)), 0);
+    self._objFrei(oEl, oG);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, oI, self._t1Rechnung(IRO_ADD, oIv, self._konst(1)), -1, 0);
+    self.irEmitJmp(oTop);
+    self.irEmitLabel(oAus);
+    self.irEmitLabel(oEnde);
+  }
+
+  // #3527: Blockgroesse der Elementobjekte von `new nm[n]`, die mit dem Array zurueck
+  // duerfen: Klasse dieser Unit ohne Basis, nur skalare Felder (ein Zeiger ins Innere
+  // ueberlebte sonst). 0 = nicht. Groesse wie in _arrKlassenObjekte.
+  fn _neuObjektBytes(nm: pchar, nl: int64): int64 {
+    var d: int64 := self._findTypeDecl(nm, nl);
+    if d < 0 || self.nodeC2(d) >= 0 || self._inlineElemBytes(nm, nl) != 0 { return 0; }
+    var fd: int64 := self.nodeC0(d);
+    while fd >= 0 {
+      var ft: int64 := self.nodeC0(fd);
+      if ft < 0 || self.nodeKind(ft) != NK_TYPE_NAME || self.nodeC1(ft) >= 0
+         || self._skalarName(self.nodeSVal(ft), self.nodeSLen(ft)) == 0 { return 0; }
+      fd := self.nodeNext(fd);
+    }
+    var g: int64 := self._tregFind(nm, nl);
+    if g < 0 { return 0; }
+    var sz: int64 := self._tregSizeG(g);
+    if sz <= 0 { sz := 8; }
+    if self._tregHasVmtG(g) != 0 { sz := sz + self._vmtBytes(); }
+    return (sz + 15) / 16 * 16;
+  }
+
   fn _deferEintrag(e: int64) {
     if e >= 0 { self.lowerStmt(e); return; }
     var rec: int64 := self.arrFreiTab + (0 - e - 2) * 40;
@@ -14740,32 +14798,12 @@ self.irAliasRuf := 0;
     var art: int64 := peek64(rec + 8);
     if art == 1 {
       // festes `[N]T`: der Block kam aus _objAlloc, geht in dieselbe Freiliste
-      // #3419: bei `[N]Klasse`, deren Elementobjekte dem Array gehoeren, zuerst diese
-      var oG: int64 := peek64(rec + 24);
-      if oG > 0 {
-        var oN: int64 := peek64(rec + 32);
-        var oEnde: int64 := self.genLabel();
-        self.irAddInstrDirect(IRO_BR_FALSE, -1, slot, -1, oEnde);
-        var oI: int64 := self.allocTemp();
-        self.irAddInstrDirect(IRO_STORE_LOCAL, oI, self._konst(0), -1, 0);
-        var oTop: int64 := self.genLabel();
-        var oAus: int64 := self.genLabel();
-        self.irEmitLabel(oTop);
-        var oIv: int64 := self.allocTemp();
-        self.irAddInstrDirect(IRO_LOAD_LOCAL, oIv, oI, -1, 0);
-        self.irEmitBrFalse(self._t1Rechnung(IRO_CMP_LT, oIv, self._konst(oN)), oAus);
-        var oEl: int64 := self.allocTemp();
-        self.irAddInstrDirect(IRO_LOAD_IDX, oEl, slot, self._t1Rechnung(IRO_ADD, oIv, self._konst(2)), 0);
-        self._objFrei(oEl, oG);
-        self.irAddInstrDirect(IRO_STORE_LOCAL, oI, self._t1Rechnung(IRO_ADD, oIv, self._konst(1)), -1, 0);
-        self.irEmitJmp(oTop);
-        self.irEmitLabel(oAus);
-        self.irEmitLabel(oEnde);
-      }
+      self._elemObjekteFrei(rec, slot);
       self._objFrei(slot, peek64(rec + 16));
     } else {
       // dynamisches Array (push): Block aus IRO_ALLOC, Laenge (cap + 2) * 8 steht
       // im Kopf. Null (nie gepusht) bleibt liegen.
+      self._elemObjekteFrei(rec, slot);   // #3527: `new K[n]`
       var lEnde: int64 := self.genLabel();
       self.irAddInstrDirect(IRO_BR_FALSE, -1, slot, -1, lEnde);
       var cap: int64 := self.allocTemp();
