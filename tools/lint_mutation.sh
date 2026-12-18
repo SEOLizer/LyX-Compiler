@@ -39,7 +39,7 @@
 #     -j  parallele Arbeiter            (Default: 4)
 #     -o  Ausgabeverzeichnis            (Default: $TMPDIR/lint_mutation)
 #     -n  hoechstens n Mutanten, -s ab Nummer s (zum Ausprobieren)
-#     -r  nur die Ueberlebenden eines frueheren Laufs erneut fahren (gleicher Linter
+#     -r  alles nicht Getoetete eines frueheren Laufs erneut fahren (gleicher Linter
 #         und gleiche Mutantennummern; nach neuen Tests, ohne alles zu wiederholen)
 #     -w  nur die Mutantenliste schreiben, nichts bauen
 #     -f  nur diese Funktionen (Leerzeichen getrennt); Zeilenbereiche werden genannt
@@ -96,7 +96,7 @@ if [ -z "$TESTS" ]; then
   case "$REL" in
     src/frontend/linter.lyx) TESTS="$TESTS_LINT" ;;
     src/sema.lyx) TESTS="$(t at_if_ausdruecke_3504 arity_check sema_bereich_3530 sema_intbereich_3399 range_type konstanten_casts_3520 sema_checks type_check)" ;;
-    src/codegen_x86.lyx) TESTS="$(t konstanten_operatoren_3504 nullpruefung_peekpoke_3504 konstanten_casts_3520 runtime_checks_reichweite_2956 bounds_check overflow_check_breiten_3211_2889 differenz)" ;;
+    src/codegen_x86.lyx) TESTS="$(t konstanten_operatoren_3504 faltung_erzeugnis_3504 nullpruefung_peekpoke_3504 konstanten_casts_3520 runtime_checks_reichweite_2956 bounds_check overflow_check_breiten_3211_2889 differenz)" ;;
     src/ir_lower.lyx) TESTS="$(t konstanten_operatoren_3504 konstanten_casts_3520 ir_faltbarer_zweig_2513 differenz)" ;;
     src/ir_optimize.lyx) TESTS="$(t div_konstante_2330 ir_faltbarer_zweig_2513 differenz)" ;;
     *) echo "keine Testauswahl fuer $REL -- mit -t angeben" >&2; exit 2 ;;
@@ -111,6 +111,8 @@ if [ -z "$OPS" ]; then
 fi
 if [ -z "$KORPUS" ] && [ "$IST_LINTER" = 0 ]; then KORPUS="$ROOT/tests/differenz $ROOT/tests/mutation_korpus"; fi
 [ "$IST_LINTER" = 1 ] && SELBST=0
+# Frist je Test: differenz_test braucht Minuten, ein Linter-Test nicht.
+[ -n "${TEST_TIMEOUT:-}" ] || TEST_TIMEOUT=$([ "$IST_LINTER" = 1 ] && echo 60 || echo 900)
 CHK_RE="${CHK_RE:-(_error|_errorNode|_errorNodeName|_errType|_errBinop|_check[A-Za-z0-9_]*|_irVerlange|cg_emit[A-Za-z0-9]*Pr[u]?e?f[A-Za-z]*|cg_emit[A-Za-z]*Check|cg_[A-Za-z]*Pruefen)}"
 
 # Zeilenbereiche der Funktionen (-f): "von:bis", Klammern ausserhalb von Text gezaehlt
@@ -311,7 +313,7 @@ baue() {
 fahre_tests() {
   local lyxc="$1" t rc
   for t in $TESTS; do
-    ( cd "$ROOT" && ulimit -v 8000000 && LYXC="$lyxc" timeout "${TEST_TIMEOUT:-60}" bash "$t" >/dev/null 2>&1 ); rc=$?
+    ( cd "$ROOT" && ulimit -v 8000000 && LYXC="$lyxc" timeout "$TEST_TIMEOUT" bash "$t" >/dev/null 2>&1 ); rc=$?
     if [ "$rc" -ne 0 ]; then echo "$(basename "$t") rc=$rc"; return 0; fi
   done
   return 0
@@ -408,8 +410,8 @@ if [ -n "$KORPUS" ]; then
 fi
 
 awk -F'\t' -v s="$START" -v n="$MAXN" '$1 >= s && $1 < s + n' "$OUT/mutanten.tsv" > "$OUT/auswahl.tsv"
-if [ -n "$REST" ]; then   # nur die Ueberlebenden des frueheren Laufs
-  awk -F'\t' 'NR == FNR { if ($5 == "UEBERLEBT") u[$1] = 1; next } ($1 in u)' "$REST" "$OUT/auswahl.tsv" > "$OUT/auswahl.r" \
+if [ -n "$REST" ]; then   # alles nicht Getoetete des frueheren Laufs
+  awk -F'\t' 'NR == FNR { if ($5 != "GETOETET" && $5 != "UNGUELTIG") u[$1] = 1; next } ($1 in u)' "$REST" "$OUT/auswahl.tsv" > "$OUT/auswahl.r" \
     && mv "$OUT/auswahl.r" "$OUT/auswahl.tsv"
 fi
 : > "$OUT/ergebnis.tsv"

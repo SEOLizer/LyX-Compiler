@@ -82,3 +82,20 @@ Datei und haengt unter `@if` oder einer Direktive als `c0` an deren Knoten
 eine Deklaration oder Direktive bezeichnet. Fuer Ausdrucks- und
 Anweisungsindizes ist das eine Folgerung, nicht je Mutante nachgewiesen.
 
+
+### Einordnung der 20 neuen Ueberlebenden (lnt_mustFree bis lnt_checkFree)
+
+- **Aequivalent, Index ist nie 0** (Anweisung, Teilausdruck oder Fund von
+  `lnt_walk`; Knoten 0 ist immer eine Deklaration der obersten Ebene): alle
+  `< 0` -> `<= 0` und `>= 0` -> `> 0` (17 Mutanten).
+- **Aequivalent:** `ol > 0` -> `ol >= 0` (bei `ol == 0` liefert `lnt_findVar`
+  keinen Treffer).
+- **Vermutlich aequivalent, nicht gemessen:** `&&` -> `||` am `LNK_BLOCK`-Test
+  in `lnt_checkFree` (ein then-Zweig ist immer ein Block).
+- **Offen:** `&&` -> `||` am `LNK_IDENT`-Test der Alias-Quelle in
+  `lnt_scanAliases` (braeuchte eine lokale Variable mit dem Namen der
+  aufgerufenen Funktion).
+
+Die alten 198 sind nicht neu je Stelle eingeordnet. Die Sonden
+`mut_erstknoten_*.lyx` haben keine davon getoetet; getoetet haben nur
+`mut_namen_rein.lyx` und `mut_litziel.lyx` (je eine).
