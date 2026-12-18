@@ -92,15 +92,17 @@ ERW_SUM="66"
 ERW_PUSH="4
 44"
 
+. "$ROOT/tests/lib/qemu.sh"
+
 lauf() { # quelle ziel(x86_64|arm64) -> setzt AUS
   local q="$1" t="$2" b="$TMP/$(basename "$1" .lyx).$2"
   if ! ( cd "$TMP" && timeout 120 "$LYXC" --std-path="$ROOT" --target="$t" "$q" -o "$b" ) >"$b.log" 2>&1; then
     AUS="BAU: $(grep -m1 -i 'error\|lyxc:' "$b.log")"; return 1; fi
-  if [ "$t" = arm64 ]; then AUS="$(timeout 20 qemu-aarch64 "$b" 2>&1)"; else AUS="$(timeout 20 "$b" 2>&1)"; fi
+  if [ "$t" = arm64 ]; then AUS="$(timeout 20 "$QEMU_ARM64" "$b" 2>&1)"; else AUS="$(timeout 20 "$b" 2>&1)"; fi
 }
 
 for t in x86_64 arm64; do
-  if [ "$t" = arm64 ] && ! command -v qemu-aarch64 >/dev/null 2>&1; then
+  if [ "$t" = arm64 ] && [ -z "$QEMU_ARM64" ]; then
     echo "SKIP arm64: qemu-aarch64 fehlt"; continue
   fi
   if lauf "$TMP/lit.lyx" "$t"; then

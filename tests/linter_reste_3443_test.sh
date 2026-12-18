@@ -119,7 +119,8 @@ fn g<T>(x: T): T {
 fn main(): int64 { var r: int64 := g(3); return r; }
 EOF
 out="$( ( ulimit -v 8000000; "$LYXC" tret_t.lyx --lint-only --std-path="$ROOT" 2>&1 ) )"
-if printf '%s\n' "$out" | grep -q "sema error.*Funktion ohne return"; then ok "tret_t_ohne_return_sema_fehler"; else no "tret_t_ohne_return_sema_fehler" "keine Meldung: $out"; fi
+# T ohne return bleibt W010 (tests/rueckgabepfad_3415_test.sh legt das fest); ob sema abweisen soll, ist offen.
+if printf '%s\n' "$out" | grep -q "W010"; then ok "tret_t_ohne_return_w010"; else no "tret_t_ohne_return_w010" "keine Meldung: $out"; fi
 
 cat > tret_ok.lyx <<'EOF'
 fn h<T>(x: T): T {
