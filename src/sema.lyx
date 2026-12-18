@@ -438,6 +438,11 @@ pub type Sema = class {
   fnSigTab:   int64;
   fnSigCount: int64;
   fnSigCap:   int64;
+  // #3530: Bereichstypen der Parameter je fnSigTab-Eintrag, 32 Byte
+  // {Eintrag, Parameter, lo, hi} -- die 64-Byte-Eintraege sind voll.
+  fnRngTab:   int64;
+  fnRngCnt:   int64;
+  fnRngCap:   int64;
   symCount: int64;
   // #1701: Besuchsliste fuer die transitive @flight_crit-Pruefung. Ohne sie
   // laeuft eine gegenseitige Rekursion (A ruft B, B ruft A) endlos.
@@ -3972,7 +3977,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     var i: int64 := 0;
     while (i < self.fnSigCount) {
       var o: int64 := self.fnSigTab + i * 64;
-      if (peek64(o + 56) != peek64(b + 56)
+      if ((peek64(o + 56) != peek64(b + 56) || self._fnRangeGleich(i, sgi) == 0)
           && self._strNEq(peek64(o) as pchar, peek64(o + 8), peek64(b) as pchar, peek64(b + 8))) { return; }
       i := i + 1;
     }
@@ -3989,9 +3994,61 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       if (c == 5) { t := TY_UINT16; }
       if (c == 6) { t := TY_UINT32; }
       if (c != 0) { self._checkIntKonstBereich(t, a, a); }
+      // #3530: Bereichstyp am importierten Parameter, wie _checkRangeAssign.
+      var rg: int64 := self._fnRange(sgi, p);
+      if (rg != 0) {
+        var vb: int64 := alloc(8);
+        if (self._constIntOf(a, vb) != 0 && (peek64(vb) < peek64(rg + 16) || peek64(vb) > peek64(rg + 24))) {
+          self._errorNode("Wert liegt ausserhalb des Bereichs des Typs", a);
+        }
+        free(vb, 8);
+      }
       a := self.sn_next(a);
       p := p + 1;
     }
+  }
+
+  fn _fnRecordRange(sgi: int64, pidx: int64, typeNi: int64) {
+    var bx: int64 := alloc(16);
+    if (self._rangeBounds(typeNi, bx, bx + 8) != 0) {
+      if (self.fnRngCnt >= self.fnRngCap) {
+        var nb: int64 := alloc(self.fnRngCap * 64);
+        memcpy(nb, self.fnRngTab, self.fnRngCnt * 32);
+        self.fnRngTab := nb;
+        self.fnRngCap := self.fnRngCap * 2;
+      }
+      var e: int64 := self.fnRngTab + self.fnRngCnt * 32;
+      poke64(e, sgi);
+      poke64(e + 8, pidx);
+      poke64(e + 16, peek64(bx));
+      poke64(e + 24, peek64(bx + 8));
+      self.fnRngCnt := self.fnRngCnt + 1;
+    }
+    free(bx, 16);
+  }
+
+  // #3530: Eintrag (Parameter `pidx` von fnSigTab-Zeile `sgi`) oder 0.
+  fn _fnRange(sgi: int64, pidx: int64): int64 {
+    var i: int64 := 0;
+    while (i < self.fnRngCnt) {
+      var e: int64 := self.fnRngTab + i * 32;
+      if (peek64(e) == sgi && peek64(e + 8) == pidx) { return e; }
+      i := i + 1;
+    }
+    return 0;
+  }
+
+  // #3530: dieselben Bereiche? Sonst wird ein Doppelname nicht beurteilt.
+  fn _fnRangeGleich(a: int64, b: int64): int64 {
+    var p: int64 := 0;
+    while (p < 16) {
+      var x: int64 := self._fnRange(a, p);
+      var y: int64 := self._fnRange(b, p);
+      if ((x == 0) != (y == 0)) { return 0; }
+      if (x != 0 && (peek64(x + 16) != peek64(y + 16) || peek64(x + 24) != peek64(y + 24))) { return 0; }
+      p := p + 1;
+    }
+    return 1;
   }
 
   fn _fnRecordSig(fname: pchar, fnameLen: int64, declNi: int64) {
@@ -4012,6 +4069,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
         if (cls > 0) { tcls := tcls | ((cls + 1) << (pc * 4)); }
         tint := tint | (self._intCode(ptid) << (pc * 4));
       }
+      self._fnRecordRange(self.fnSigCount, pc, self.sn_c0(pp));   // #3530
       if (pc < 16 && self._nlZielNonNull(self.sn_c0(pp)) != 0) { nnBits := nnBits | (1 << (32 + pc)); }   // #2830
       if (fmtIdx < 0 && (self.sn_iVal(pp) & SEMA_PARAM_FLAG_FORMAT) != 0) { fmtIdx := pc; }
       pc := pc + 1;
@@ -4494,6 +4552,33 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       tiefe := tiefe + 1;
     }
     return -1;
+  }
+
+  // #3530: auch geerbte Methoden stehen unter "Kind_Methode" in der
+  // Signaturtabelle -- ueber die Unit-Grenze ist die Elternkette nicht lesbar.
+  fn _fnRecordGeerbt(declNi: int64, cls: pchar, clsLen: int64) {
+    var cur: int64 := declNi;
+    var tiefe: int64 := 0;
+    while (tiefe < 32) {
+      var pNi: int64 := self.sn_c2(cur);
+      if (pNi < 0) { return; }
+      var pSym: int64 := self.Lookup(self.sn_sVal(pNi), self.sn_sLen(pNi));
+      if (pSym < 0) { return; }
+      cur := self.SymNodeIdx(pSym);
+      if (cur < 0 || self.sn_kind(cur) != SNK_TYPE_DECL) { return; }
+      var m: int64 := self.sn_c1(cur);
+      while (m >= 0) {
+        if (self.sn_kind(m) == SNK_FUNC_DECL
+            && self._methodOwnerNi(declNi, self.sn_sVal(m), self.sn_sLen(m)) == cur) {
+          var lc: int64 := alloc(8);
+          var mnm: pchar := self._mangleMethode(cls, clsLen, self.sn_sVal(m), self.sn_sLen(m), lc);
+          if (mnm != 0 as pchar) { self._fnRecordSig(mnm, peek64(lc), m); }
+          free(lc, 8);
+        }
+        m := self.sn_next(m);
+      }
+      tiefe := tiefe + 1;
+    }
   }
 
   // Der Deklarationsknoten der Methode selbst, oder -1.
@@ -6752,6 +6837,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
         }
         mth1 := self.sn_next(mth1);
       }
+      self._fnRecordGeerbt(ni, name, nlen);   // #3530
     } else if (k == SNK_ENUM_DECL) {
       self._pushSym(name, nlen, SYM_ENUM, TY_USER, ni);
       // Register enum members as int64 constants
@@ -7412,6 +7498,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
                 while (ca >= 0) { cac := cac + 1; ca := self.sn_next(ca); }
                 if (cac < cpcMin || cac > cpc) {
                   self._errorNodeName("falsche Argument-Anzahl fuer den Konstruktor von", ni, newName, newLen);
+                } else {
+                  self._checkArgBereiche(self.sn_c0(cm), self.sn_c0(ni));   // #3530
                 }
               }
               cm := 0 - 1;
@@ -11266,6 +11354,17 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   // #1806, #1812).
   //
   // Rueckgabe: 1 = Methode gefunden und geurteilt, 0 = nicht gefunden.
+  // #3443/#3530: konstante Argumente gegen Bereichstyp und Breite der
+  // Parameter einer Methode oder eines Konstruktors in DIESER Datei.
+  fn _checkArgBereiche(pp: int64, a: int64): void {
+    while (pp >= 0 && a >= 0) {
+      self._checkRangeAssign(self.sn_c0(pp), a, a);
+      self._checkIntKonstBereich(self.ResolveType(self.sn_c0(pp)), a, a);
+      pp := self.sn_next(pp);
+      a := self.sn_next(a);
+    }
+  }
+
   fn _methodArityGegenKlasse(callNi: int64, cDecl: int64, mname: pchar, mlen: int64, ac: int64): int64 {
     if (cDecl < 0) { return 0; }
     if (self.sn_kind(cDecl) != SNK_TYPE_DECL) { return 0; }
@@ -11290,13 +11389,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
           // #3443 (#3399 Rest): konstante Argumente gegen den Bereich des Parameters,
           // wie bei freien Funktionen -- hier, weil die Methode in DIESER Datei steht.
           // Gleiche Stellen wie bei _checkIntKonstBereich im Aufruf freier Funktionen.
-          var bpP: int64 := self.sn_c0(mth);
-          var bpA: int64 := self.sn_c1(callNi);
-          while (bpP >= 0 && bpA >= 0) {
-            self._checkIntKonstBereich(self.ResolveType(self.sn_c0(bpP)), bpA, bpA);
-            bpP := self.sn_next(bpP);
-            bpA := self.sn_next(bpA);
-          }
+          self._checkArgBereiche(self.sn_c0(mth), self.sn_c1(callNi));
         }
         return 1;
       }
@@ -11344,6 +11437,11 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       // #2673: dieselbe Rechnung wie _checkSelfMethodArity -- die beiden
       // muessen uebereinstimmen, deshalb steht sie nur einmal da.
       var cDecl: int64 := self.SymNodeIdx(tsi);
+      // #3530: geerbte Methode -- gegen die Klasse, die sie deklariert.
+      if (cDecl >= 0 && self.sn_kind(cDecl) == SNK_TYPE_DECL) {
+        var own: int64 := self._methodOwnerNi(cDecl, mname, mlen);
+        if (own >= 0) { cDecl := own; }
+      }
       if (self._methodArityGegenKlasse(callNi, cDecl, mname, mlen, ac) != 0) { return; }
     }
 
@@ -12836,6 +12934,9 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self.fnSigCap   := 64;
     self.fnSigTab   := alloc(self.fnSigCap * 64);
     self.fnSigCount := 0;
+    self.fnRngCap := 16;
+    self.fnRngTab := alloc(self.fnRngCap * 32);
+    self.fnRngCnt := 0;
 
     self.scopeCap   := 64;
     self.scopes     := alloc(self.scopeCap * 8);
