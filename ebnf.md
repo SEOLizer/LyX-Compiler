@@ -1697,7 +1697,8 @@ SliceSuffix         = "[" Expr ".." Expr "]" ;
    - Ein eigener Typ namens `Ansicht` ist ein Fehler; `?[`, `cap` und `dispose`
      gehen auf einer Ansicht nicht.
    - `a` ist eine benannte Array-Variable oder ein Array-Parameter; T ist eine
-     Ganzzahl, f64, bool, char oder pchar. Nicht: pchar als Basis, Map,
+     Ganzzahl, f64, f32, bool, char, pchar oder eine Klasse mit Methoden
+     (#3526). Nicht: Struct und methodenlose Klasse als T, pchar als Basis, Map,
      `parallel Array`, Felder, Ansicht einer Ansicht, globale Ansicht.
    - `var teil := a[lo..hi];` geht ohne Typangabe (#3526), wenn `a` vorher in
      der Unit als Variable oder Parameter mit Array-Typ deklariert ist.

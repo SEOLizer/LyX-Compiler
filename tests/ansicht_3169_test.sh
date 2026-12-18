@@ -182,6 +182,51 @@ for z in $ZIELE; do
   else bad "bc ($z) uebersetzt nicht"; fi
 done
 
+# --- #3526: Klassen- und f32-Elemente ------------------------------------------
+cat > "$TMP/kw.lyx" <<'E'
+unit kw;
+pub type K = class { n: int64; pub fn get(): int64 { return self.n; } };
+E
+cat > "$TMP/kv.lyx" <<'E'
+unit main;
+import std.ansicht;
+import kw;
+type C = class { v: int64; w: int64; pub fn sum(): int64 { return self.v + self.w; } };
+fn lies(t: Ansicht<C>): int64 { return t[0].v * 100 + t[1].sum(); }
+fn setz(t: Ansicht<C>, c: C) { t[0] := c; t[1].w := 77; }
+fn f(t: Ansicht<f32>): f64 { t[0] := 2; return t[0] + t[1]; }
+fn main(): int64 {
+  var ca: C[]; var i: int64 := 0;
+  while (i < 4) { var c: C := new C(); c.v := i; c.w := 10; ca.push(c); i := i + 1; }
+  var t := ca[1..2];
+  if (t[0].v != 1) { return 1; }
+  if (t[1].sum() != 12) { return 2; }
+  if (lies(t) != 112) { return 3; }
+  t[0].v := 9; if (ca[1].v != 9) { return 4; }
+  setz(t, ca[3]); if (ca[1].v != 3) { return 5; } if (ca[2].w != 77) { return 6; }
+  var cf: [3]C; var d: C := new C(); d.v := 5; d.w := 1; cf[1] := d; cf[2] := ca[3];
+  var u: Ansicht<C> := cf[1..2];
+  if (u[0].sum() != 6 || u[1].v != 3) { return 7; }
+  u[1] := d; if (cf[2].v != 5) { return 8; }
+  var g: [4]f32; g[1] := 1.5; g[2] := 2.25;
+  var tg := g[1..2]; if (tg[0] + tg[1] != 3.75) { return 9; }
+  tg[1] := 0.5; if (g[2] != 0.5) { return 10; }
+  var x: f64 := tg[0]; if (x != 1.5) { return 11; }
+  if (f(tg) != 2.5) { return 12; }
+  if (g[1] != 2.0) { return 13; }
+  var gd: f32[] := [1.5, 2.5, 4.5]; var td := gd[1..2]; if (td[0] + td[1] != 7.0) { return 14; }
+  var k: K := new K(); k.n := 4; var ks: K[]; ks.push(k); var tk := ks[0..0]; if (tk[0].get() != 4) { return 15; }
+  return 0;
+}
+E
+for z in $ZIELE; do
+  for fl in "" --runtime-checks; do
+    if bau kv.lyx "$z" "$fl"; then lauf "$z" >/dev/null 2>&1; rc=$?
+      [ "$rc" = 0 ] && ok "Klassen-/f32-Ansicht ($z $fl)" || bad "Klassen-/f32-Ansicht ($z $fl): Pruefung $rc"
+    else bad "Klassen-/f32-Ansicht ($z $fl) uebersetzt nicht: $(grep -m2 -i error "$TMP/c.log")"; fi
+  done
+done
+
 # --- Grenzen zur Laufzeit, beide Seiten ---------------------------------------
 cat > "$TMP/grenze.lyx" <<'E'
 unit main;
@@ -240,6 +285,8 @@ abgewiesen "Rueckgabe Variable" "lokales Array" "fn r(): Ansicht<int64> { var l:
 abgewiesen "Rueckgabe durchgereicht" "lokales Array" "fn id(t: Ansicht<int64>): Ansicht<int64> { return t; } fn r(): Ansicht<int64> { var l: int64[4]; return id(l[0..1]); }" ""
 # #3526: ohne Typangabe geht es, wenn die Basis bekannt ist; sonst Meldung.
 abgewiesen "ohne Typangabe, Basis spaeter global" "Typangabe\|benannten Array" "fn g() { var t := spaet[0..1]; } var spaet: int64[4];" ""
+abgewiesen "Struct-Element" "Structs nicht" "type S = struct { a: int64; };" "var s: S[4]; var t := s[0..1];"
+abgewiesen "Klasse ohne Methoden" "Structs nicht" "type C = class { a: int64; };" "var s: C[]; var t := s[0..1];"
 abgewiesen "push nach Ansicht" "nach einer Ansicht" "" "var d: int64[] := [1,2]; var t := d[0..1]; var i: int64 := 0; while (i < 2) { d.push(i); i := i + 1; }"
 abgewiesen "append nach Ansicht" "nach einer Ansicht" "" "var d: int64[] := [1,2]; var t: Ansicht<int64> := d[0..1]; append(d, 3);"
 abgewiesen "falscher Elementtyp" "anderem Elementtyp" "" "var t: Ansicht<f64> := data[2..8];"
