@@ -2221,15 +2221,17 @@ Die Meldungen der Laufzeitprüfungen gehen nach stderr.
 |---|---|---|---|---|
 | Feld lesen oder schreiben über `null`, ohne Schalter | definiert: SIGSEGV, rc 139 | ja | ja | ja |
 | Methode auf `null`, die `self` liest oder `virtual` ist, ohne Schalter | definiert: SIGSEGV, rc 139 | ja | ja | ja |
-| Nichtvirtuelle Methode auf `null`, die `self` nicht anfasst, ohne Schalter | definiert: läuft | ja | ja | ja |
+| Nichtvirtuelle Methode auf `null`, die `self` nicht anfasst | undefiniert (läuft heute auf allen drei Zielen) | - | - | - |
 | `pchar`-Index über `null`, ohne Schalter | definiert: SIGSEGV, rc 139 | ja | ja | ja |
 | Null-Dereferenzierung (Feld, Methode mit `self`, Index) mit `--runtime-checks` | definiert: `null pointer`, rc 1 | Ist: rc 139 (#3470) | Ist: rc 139 (#3470) | Ist: rc 139 (#3470) |
 | `peek*`/`poke*` auf Adresse 0 mit `--runtime-checks` | definiert: `null pointer`, rc 1 | ja | Ist: rc 139 (#3470) | Ist: rc 139 (#3470) |
 | Index außerhalb des Feldes mit `--runtime-checks` oder `@bounds_check(true)` | definiert: `index out of bounds`, rc 1 | ja | Ist: läuft weiter (#3470) | Ist: läuft weiter (#3470) |
 | Index außerhalb des Feldes ohne Prüfung | undefiniert | - | - | - |
-| Ganzzahlige Division oder Modulo durch 0 | definiert: SIGFPE, rc 136 | ja | ja | ja |
-| `MIN / -1` und `MIN % -1` (64 Bit) | definiert: SIGFPE, rc 136 | ja | ja | ja |
-| `MIN / -1` in einem Konstantenwert (`con`) | definiert: Übersetzungsfehler | ja | ja | ja |
+| Ganzzahlige Division oder Modulo durch 0, ohne `--runtime-checks` | definiert: SIGFPE, rc 136 | ja | ja | ja |
+| `MIN / -1` und `MIN % -1` (64 Bit), ohne `--runtime-checks` | definiert: SIGFPE, rc 136 | ja | ja | ja |
+| Division oder Modulo durch 0 mit `--runtime-checks` | definiert: `division by zero`, rc 1 | ja | Ist: rc 136 (#3470) | Ist: rc 136 (#3470) |
+| `MIN / -1` mit `--runtime-checks` | definiert: `lyxc: division overflow`, rc 1 | ja | Ist: rc 136 (#3470) | Ist: rc 136 (#3470) |
+| Division durch 0 und `MIN / -1` in einem Konstantenwert (`con`) | definiert: Übersetzungsfehler | ja | ja | ja |
 | Überlauf von `+`, `-`, `*` ohne `@overflow_check` | definiert: Zweierkomplement-Umlauf | ja | ja | ja |
 | Schiebeweite < 0 oder >= 64 | definiert: Weite modulo 64 | ja | ja | ja |
 | Variable ohne Startwert (lokal, global, Objektfeld) | definiert: 0, `false`, `null` | ja | ja | ja |

@@ -91,6 +91,15 @@ hat_muster() { # name, datei, hexmuster (little endian, wie im Code)
   else no "$1" "Muster $3 fehlt im erzeugten Code"; fi
 }
 
+# Die Sprungweiten der uebrigen Zusicherungen (assertNotZero) bleiben geprueft:
+# arm64 CBNZ x0, +16 ueber MOV/MOV/SVC; riscv BNE t0, x0 genau hinter das ecall
+# (#2105: +12 traf das ecall selbst).
+printf 'fn z(b: int64): int64 { assertNotZero(b); return b; }\nfn main(): int64 { return z(1) - 1; }\n' > "$TMP/anz.lyx"
+"$LYXC" --std-path="$ROOT" "$TMP/anz.lyx" --target=arm64 -o "$TMP/z_arm64" >/dev/null 2>&1
+"$LYXC" --std-path="$ROOT" "$TMP/anz.lyx" --target=riscv -o "$TMP/z_riscv" >/dev/null 2>&1
+hat_muster "arm64: CBNZ ueberspringt den Abbruch" "$TMP/z_arm64" "800000b5"
+hat_muster "riscv: BNE +16 ueberspringt li/li/ecall genau" "$TMP/z_riscv" "63980200130510009308d00573000000"
+
 # arm64/riscv seit #3460: die Pruefung steckt im Divisionsbefehl selbst und
 # bricht mit SIGFPE ab. Muster: CMN x1,#1 (B100043F) bzw. SLLI t2,t2,63.
 hat_muster "arm64: Division prueft den Divisor" "$TMP/d_arm64" "3f0400b1"
