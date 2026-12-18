@@ -53,14 +53,43 @@ cat > "$T/leer.lyx" <<'EOL'
 type K = class { a: int64; };
 fn main(): int64 { var x: array<K> := new K[2]; if (x[1] == null) { PrintLn(1); } else { PrintLn(0); } return 0; }
 EOL
+# Methode NUR in der Basis: x86 (cg_istStructTyp) und IR (_tregHatMethodeG)
+# entscheiden getrennt, ob belegt wird -- hier koennten sie auseinanderlaufen.
+arten nurbasis 'type B = class { z: int64; fn g(): int64 { return 0; } }; type K = class extends B { a: int64; fn m(): int64 { return self.a; } };'
+sed -i 's/fn m(): int64 { return self.a; } };$/};/; s/p\[1\]\.m()/p[1].a/' "$T/nurbasis.lyx"
+# `a[i] := o` in Local, Parameter, Global und Feld (Klasse > 8 Byte)
+cat > "$T/zuw.lyx" <<'EOL'
+type K = class { a: int64; b: int64; virtual fn m(): int64 { return self.a; } };
+var g: array<K>;
+fn f(p: array<K>, o: K) { p[0] := o; PrintLn(p[0].a); PrintLn(p[1].a); PrintLn(p[0].m()); }
+fn main(): int64 {
+    var o: K := new K(); o.a := 5;
+    var x: array<K> := new K[2]; f(x, o);
+    var y: array<K> := new K[2]; y[0] := o; PrintLn(y[0].a); PrintLn(y[1].a); PrintLn(y[0].m());
+    g := new K[2]; g[0] := o; PrintLn(g[0].a); PrintLn(g[1].a); PrintLn(g[0].m());
+    return 0;
+}
+EOL
+cat > "$T/feld.lyx" <<'EOL'
+type K = class { a: int64; b: int64; virtual fn m(): int64 { return self.a; } };
+type H = class { x: array<K>; };
+fn main(): int64 { var h: H := new H(); h.x := new K[2]; var o: K := new K(); o.a := 5; h.x[0] := o; PrintLn(h.x[0].a); PrintLn(h.x[1].a); PrintLn(h.x[0].m()); return 0; }
+EOL
+# abgeleiteter Typ (`var x := new K[2]`): arm64/riscv64 weisen ihn mit #2134 ab, auch ohne diesen Fix
+cat > "$T/inferiert.lyx" <<'EOL'
+type K = class { a: int64; fn m(): int64 { return self.a; } };
+fn main(): int64 { var x := new K[2]; x[0].a := 1; x[1].a := 3; PrintLn(x[0].a); PrintLn(x[1].a); return 0; }
+EOL
 soll=$'1\n3\n1\n3\n1\n3'
 for z in x86_64: arm64:qemu-aarch64 riscv64:qemu-riscv64; do
     ziel=${z%:*}; q=${z#*:}
     [ -z "$q" ] && [ "$(uname -m)" != x86_64 ] && continue
     [ -n "$q" ] && { command -v $q >/dev/null || { echo "SKIP $ziel: $q fehlt"; continue; }; }
     opt=; [ -n "$q" ] && opt=--target=$ziel
-    for n in methode virtuell abgeleitet geerbt struktur gross leer; do
-        case $n in gross) s=$'8\n0\n8\n0\n7';; leer) s=1;; *) s=$soll;; esac
+    extra=; [ -z "$q" ] && extra="feld inferiert"
+    for n in methode virtuell abgeleitet geerbt nurbasis struktur zuw gross leer $extra; do
+        case $n in gross) s=$'8\n0\n8\n0\n7';; leer) s=1;; zuw) s=$'5\n0\n5\n5\n0\n5\n5\n0\n5';;
+                   feld) s=$'5\n0\n5';; inferiert) s=$'1\n3';; *) s=$soll;; esac
         "$LYXC" --std-path=. $opt "$T/$n.lyx" -o "$T/$n.$ziel" > "$T/log" 2>&1 || { nok "$ziel $n Bau" "$(grep -i error "$T/log")"; continue; }
         aus="$(timeout 30 $q "$T/$n.$ziel" 2>&1)"; rc=$?
         [ "$aus" = "$s" ] && [ $rc -eq 0 ] && ok "$ziel $n" || nok "$ziel $n" "rc=$rc '$(echo $aus)'"

@@ -1957,6 +1957,10 @@ NewExpr             = "new" Type "(" [ ArgList ] ")"
    vergessene Feld die Pruefung auf 0. #1848 macht die Zusicherung
    verbindlich; der lyxos-Zweig nullt seither selbst.
 
+   Ausnahme (#3476): hat die Klasse `T` Methoden (eigene oder geerbte), traegt
+   bei `new T[n]` jeder Slot ein frisches, genulltes Objekt ohne `Create`, wie bei
+   `[N]T`.
+
    Auf freistehenden Zielen (arm-cm…, esp32…) gibt es `new` NICHT: kein
    Betriebssystem, kein Allokator, keine Quelle fuer Speicher, der den Aufruf
    ueberlebt. Der Uebersetzer meldet das (#1783 fuer arm-cm, #1848 fuer
