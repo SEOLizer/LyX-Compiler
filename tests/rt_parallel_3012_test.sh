@@ -44,34 +44,46 @@ XG="$("$PROBE" for 8 0 200001 | wert xor)"
 if [ "$XG" != "$X1" ]; then ok "Gegenprobe: andere Eingabegroesse ergibt andere Pruefsumme"
 else nok "Gegenprobe: gleiche Pruefsumme bei verschiedener Eingabe"; fi
 
-# 2. Korngroesse: Suchlauf, Median von 7
-med() { sort -n | awk '{v[NR]=$1} END {print v[int((NR+1)/2)]}'; }
-zeit() { # Korn -> ms, 8 Arbeiter, 2^23 Eintraege (Laufzeit ~100 ms: Aufloesung unter 5 %)
+# 2. Korngroesse: Auto gegen beste Handwahl. Die Schwelle kommt aus dem gemessenen
+#    Rauschboden der Maschine (A/A-Paare), nicht aus einer Pauschale. Mikrosekunden,
+#    weil 1 ms bei rund 100 ms schon 1 % waere.
+med() { sort -g | awk '{v[NR]=$1} END {print v[int((NR+1)/2)]}'; }
+zeit() { # Korn -> us, 8 Arbeiter, 2^23 Eintraege
   local s e
   s=$(date +%s%N); "$PROBE" for 8 "$1" 8388608 >/dev/null; e=$(date +%s%N)
-  echo $(( (e - s) / 1000000 ))
+  echo $(( (e - s) / 1000 ))
 }
-# Verschachtelte Runden (A/B-Paare statt Bloecke): je Runde alle Kandidaten
-# nacheinander, so hebt sich Drift der Maschine fuer alle gleich auf.
+RUNDEN=9
 KANDIDATEN="0 256 2048 8192 16384 65536"
+# A/B-Paare: je Runde alle Kandidaten nacheinander; die Reihenfolge wechselt von
+# Runde zu Runde, damit eine Drift der Maschine nie immer dieselbe Konfiguration trifft.
 : > "$TMP/runden.txt"
-for r in 1 2 3 4 5 6 7; do
-  for k in $KANDIDATEN; do
-    echo "$k $(zeit "$k")" >> "$TMP/runden.txt"
-  done
+for r in $(seq $RUNDEN); do
+  L="$KANDIDATEN"; [ $((r % 2)) -eq 0 ] && L="$(printf '%s\n' $KANDIDATEN | tac | tr '\n' ' ')"
+  for k in $L; do echo "$k $(zeit "$k")" >> "$TMP/runden.txt"; done
 done
+# Rauschboden: A/A-Paare (dieselbe Konfiguration zweimal hintereinander). Median des
+# relativen Abstands je Paar. Die Schwelle ist 5 % plus dieser Rauschboden; die Mediane
+# ueber RUNDEN Runden sind ruhiger als ein einzelnes Paar, die Schwelle liegt also auf
+# der sicheren Seite.
+: > "$TMP/aa.txt"
+for r in $(seq $RUNDEN); do echo "$(zeit 0) $(zeit 0)" >> "$TMP/aa.txt"; done
+RAUSCH="$(awk '$1>0 && $2>0 { print ($1>$2) ? $1/$2-1 : $2/$1-1 }' "$TMP/aa.txt" | med)"
+SCHWELLE="$(awk -v r="$RAUSCH" 'BEGIN { printf "%.4f", 0.05 + r }')"
+SCHWELLE_PCT="$(awk -v s="$SCHWELLE" 'BEGIN { printf "%.1f", 100 * s }')"
 BEST=""; BESTK=""
 for k in $KANDIDATEN; do
+  [ "$k" = "0" ] && continue
   M="$(awk -v k="$k" '$1==k{print $2}' "$TMP/runden.txt" | med)"
-  echo "  korn=$k median=${M}ms"
-  if [ "$k" != "0" ] && { [ -z "$BEST" ] || [ "$M" -lt "$BEST" ]; }; then BEST="$M"; BESTK="$k"; fi
+  echo "  korn=$k median=${M}us"
+  if [ -z "$BEST" ] || [ "$M" -lt "$BEST" ]; then BEST="$M"; BESTK="$k"; fi
 done
 AUTO="$(awk '$1==0{print $2}' "$TMP/runden.txt" | med)"
-echo "  korn=auto median=${AUTO}ms (beste Handwahl: korn=$BESTK ${BEST}ms)"
-if [ -n "$AUTO" ] && [ -n "$BEST" ] && [ $((AUTO * 100)) -le $((BEST * 105)) ]; then
-  ok "automatische Korngroesse ${AUTO} ms, hoechstens 5 % hinter der besten Handwahl (${BEST} ms, korn=$BESTK)"
+echo "  korn=auto median=${AUTO}us (beste Handwahl: korn=$BESTK ${BEST}us; Rauschboden ${RAUSCH}, Schwelle ${SCHWELLE_PCT} %)"
+if [ -n "$AUTO" ] && [ -n "$BEST" ] && awk -v a="$AUTO" -v b="$BEST" -v s="$SCHWELLE" 'BEGIN { exit !(a <= b * (1 + s)) }'; then
+  ok "automatische Korngroesse ${AUTO} us, hoechstens ${SCHWELLE_PCT} % hinter der besten Handwahl (${BEST} us, korn=$BESTK)"
 else
-  nok "automatische Korngroesse ${AUTO} ms liegt mehr als 5 % hinter ${BEST} ms (korn=$BESTK)"
+  nok "automatische Korngroesse ${AUTO} us liegt mehr als ${SCHWELLE_PCT} % hinter ${BEST} us (korn=$BESTK)"
 fi
 
 # 3. Reduktion: N-unabhaengig bei nicht assoziativer Verknuepfung
