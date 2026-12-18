@@ -451,10 +451,12 @@ test-lyx: lyxc
 test-lyx-integration: lyxc
 	@$(TESTRUNNER) tests/run_lyx_tests.sh
 
-# #3499: langer Lauf, nicht in `make test`; dort laeuft je eine kurze Auswahl.
-.PHONY: test-grenzmatrix
+# #3499/#3506: lange Laeufe, nicht in `make test`; dort laeuft je eine kurze Auswahl.
+.PHONY: test-grenzmatrix test-erschoepfend
 test-grenzmatrix: lyxc
 	@GRENZ_LANG=1 bash tests/grenzmatrix_test.sh
+test-erschoepfend: lyxc
+	@ERSCHOEPF_LANG=1 bash tests/erschoepfend_test.sh
 
 # Die .sh-Eintraege aus tests/known-red.txt. Sie laufen, ihr Fehlschlag ist
 # erwartet und bricht nichts ab — aber wenn einer wieder gruen wird, wird
