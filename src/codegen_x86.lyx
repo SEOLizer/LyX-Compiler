@@ -14122,6 +14122,66 @@ pub type Codegen = class {
     return 1;
   }
 
+  // Ein Literal, dessen Zeiger die Funktion verlaesst (`return [..]`, oder ein Name, der das
+  // Array zurueckgibt), darf nicht auf den Stapel: der Rahmen ist nach dem Ruecksprung tot.
+  // Es entsteht als eigener Block, Laenge 16 + 8 n (cap = len = n) -- genau die Laenge, die
+  // cg_emitArrayFreiLi beim Freigeben errechnet. Gleiche Herkunft wie _lowerArrayLit (IR-Weg).
+  // shortcut: je Aufruf ein eigener mmap (eine Seite, 100000 Aufrufe = 400 MB gemessen), wie
+  // `new T[n]` auf x86; der IR-Weg nimmt alloc() (wenige Bytes). Upgrade, sobald die Freigabe
+  // der Rueckgabe an der Aufrufstelle geregelt ist (Eigentum des Rueckgabewerts).
+  fn cg_genArrayLitHeap(ni: int64) {
+    var cnt: int64 := 0;
+    var el: int64 := self.cg_nc0(ni);
+    while (el != -1) { cnt := cnt + 1; el := self.cg_nnext(el); }
+    var bytes: int64 := 16 + cnt * 8;
+    if (self.poolDepth > 0) { self.cg_emitPoolAllocRoh(bytes); } else {
+      self.cg_e8(0x31); self.cg_e8(0xFF);                                        // xor edi, edi
+      self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC6); self.cg_e32(bytes);  // mov rsi, bytes
+      self.cg_e8(0xBA); self.cg_e8(0x03); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00); // mov edx, PROT_RW
+      self.cg_e8(0xB8); self.cg_e8(0x22); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00); // mov eax, MAP_ANON|PRIVATE
+      self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xC2);                      // mov r10, rax
+      self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC0);
+      self.cg_e8(0xFF); self.cg_e8(0xFF); self.cg_e8(0xFF); self.cg_e8(0xFF);   // mov rax, -1
+      self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xC0);                      // mov r8, rax
+      self.cg_e8(0x45); self.cg_e8(0x31); self.cg_e8(0xC9);                      // xor r9d, r9d
+      self.cg_e8(0xB8); self.cg_e8(0x09); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00); // mov eax, SYS_mmap
+      self.cg_e8(0x0F); self.cg_e8(0x05);                                        // syscall
+      self.cg_emitMmapGeprueft();
+    }
+    self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC1); self.cg_e32(cnt);      // mov rcx, cnt
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x08);                        // mov [rax], rcx     (cap)
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x48); self.cg_e8(0x08);      // mov [rax+8], rcx   (len)
+    self.cg_pushRax();                                                           // Zeiger ueber die Elementauswertung
+    el := self.cg_nc0(ni);
+    var i: int64 := 0;
+    while (el != -1) {
+      self.cg_genExprEsc(el);                                                    // verschachtelte Literale ebenso
+      self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x0C); self.cg_e8(0x24);    // mov rcx, [rsp]
+      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x81); self.cg_e32(16 + i * 8);  // mov [rcx+disp], rax
+      i += 1;
+      el := self.cg_nnext(el);
+    }
+    self.cg_popRax();
+  }
+
+  // Ausdruck, dessen Wert die Funktion verlaesst: ein Literal geht auf den Block, alles andere
+  // wie cg_genExpr. Leeres Literal und Tupel fallen durch (eigene Wege).
+  fn cg_genExprEsc(e: int64) {
+    if (e >= 0 && self.cg_nkind(e) == 100 && self.cg_nc0(e) != -1) { self.cg_genArrayLitHeap(e); return; }
+    self.cg_genExpr(e);
+  }
+
+  // Initialisierer einer lokalen Variable: ein Literal, dessen Name den Rahmen verlaesst,
+  // wird Block (cg_genArrayLitHeap); sonst wie bisher.
+  fn cg_genInitEsc(init: int64, name: pchar, nlen: int64) {
+    if (init >= 0 && self.cg_nkind(init) == 100 && self.cg_nc0(init) != -1 && self.curBodyNode >= 0
+        && self.cg_arrFlucht(self.curBodyNode, name, nlen, 0, 0) != 0) {
+      self.cg_genArrayLitHeap(init);
+      return;
+    }
+    self.cg_genExpr(init);
+  }
+
   // #3419: Ist der Operand von `dispose` ein ARRAY-FELD (`dispose self.items`, `dispose b.items`)?
   // Die Klasse des Empfaengers muss bekannt sein und das Feld den Typnamen "Array" tragen
   // (`Array<T>`, `T[]`, `array<T>`). Nicht erfasst: ein Feld fester Groesse `[N]T`.
@@ -27534,7 +27594,7 @@ pub type Codegen = class {
         } else {
           // #2133: ein Satz bleibt ein Satz (nicht auspacken).
           if (vdSatz == 2) { self.satzKontext := 1; }
-          if (self.cg_litImRahmen(init, name, nlen, localIdx) == 0) { self.cg_genExpr(init); }   // #3419
+          if (self.cg_litImRahmen(init, name, nlen, localIdx) == 0) { self.cg_genInitEsc(init, name, nlen); }   // #3419
           // #3383: `var a: S[] := [];` -- das leere Literal beginnt mit cap 1024
           // zu je acht Byte; bei breiteren Struct-Elementen die Kapazitaet
           // angleichen (derselbe Block, cg_emitEmptyDynArray).
@@ -28648,7 +28708,7 @@ pub type Codegen = class {
         // WP-AS-10: save return value around defer emission
         if (expr >= 0) {
           if (self.curFnRetFnWert != 0) { self.cg_genAlsSatz(expr); }        // #2133
-          else { self.cg_genExpr(expr); }
+          else { self.cg_genExprEsc(expr); }
           self.cg_retToF64(expr);                                            // #2004
           if (self.lockstepActive != 0) { self.cg_lockstepPruefe(expr); }   // #1878
           self.cg_pushRax();
@@ -28663,7 +28723,7 @@ pub type Codegen = class {
           // #2133: ueber die Rueckgabegrenze geht ein Funktionswert als Satz
           // (siehe "Funktionswerte" bei cg_localRufArt).
           if (self.curFnRetFnWert != 0) { self.cg_genAlsSatz(expr); }
-          else { self.cg_genExpr(expr); }
+          else { self.cg_genExprEsc(expr); }
           self.cg_retToF64(expr);                                            // #2004
           // #1878: derselbe Vergleich wie im defer-Zweig darueber — die
           // beiden muessen uebereinstimmen, sonst haengt der Nachweis am
