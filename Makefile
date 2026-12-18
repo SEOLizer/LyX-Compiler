@@ -505,6 +505,11 @@ fuzz-std: lyxc
 lint: lyxc
 	@WARN_ALL=$(or $(WARN_ALL),0) bash tools/lint_bestand.sh
 
+# #3496: langer Fuzzlauf ueber Lexer und Parser (nicht Teil von make test).
+.PHONY: fuzz-parser
+fuzz-parser: lyxc
+	@bash tools/fuzz_parser.sh -l -n $(or $(FUZZ_N),20000) -s $(or $(FUZZ_START),1)
+
 .PHONY: test-known-red
 test-known-red: lyxc
 	@fail=0; n=0; nf=0; \
