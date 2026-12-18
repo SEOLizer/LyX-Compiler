@@ -6,13 +6,19 @@
 //
 // Usage:
 //   import std.net.imap;
-//   var imap: IMAPConn := IMAPConnect("imap.example.com", 143);
+//   var imap: IMAPConn := IMAPConnectTLS("imap.example.com", 993, TLSInit(), "imap.example.com");
+//   // oder: IMAPConnectSTARTTLS("imap.example.com", 143, TLSInit(), "imap.example.com")
 //   IMAPLogin(imap, "user", "pass");
 //   var mailbox: IMAPMailbox := IMAPSelect(imap, "INBOX");
 //   PrintInt(mailbox.exists);  // Number of messages
 //   var msg: IMAPMessage := IMAPFetch(imap, 1);  // Fetch message 1
 //   IMAPLogout(imap);
 //   IMAPClose(imap);
+//
+// #3456: IMAPLogin sendet nur ueber TLS (IMAPS oder STARTTLS). Eine Verbindung
+// ohne Handschlag (IMAPConnect) lehnt LOGIN ab, ohne etwas zu senden. Scheitert
+// der Handschlag oder verweigert der Server STARTTLS, ist der Socket zu und die
+// Verbindung nicht verbunden: nie ein Rueckfall auf Klartext.
 @capabilities([fs.read, network.tcp.bind, network.tcp.connect, network.udp.connect])
 
 unit std.net.imap;
@@ -20,6 +26,7 @@ unit std.net.imap;
 import std.net.socket;
 import std.net.dns;
 import std.net.types;
+import std.net.tls;
 
 // IMAP port constants
 pub con IMAP_PORT: int64 := 143;
@@ -44,9 +51,12 @@ pub con FETCH_UID: int64 := 6;
 
 // IMAP connection wrapper
 pub type IMAPConn = struct {
-  conn: TCPConn;       // Underlying TCP connection
+  conn: TCPConn;       // Underlying TCP connection (bleibt erstes Feld, siehe #1886)
   connected: int64;    // 1 if connected and greeting received
   cmdTag: int64;       // Command sequence counter
+  tls: int64;          // 1 wenn der TLS-Handschlag steht (#3456)
+  tlsCtx: TLSContext;  // Vertrauensanker (nur bei tls == 1)
+  tlsConn: TLSConn;    // TLS-Sitzung (nur bei tls == 1)
 };
 
 // IMAP mailbox info
@@ -77,6 +87,23 @@ pub type IMAPFetchResponse = struct {
   rawSize: int64;      // Raw response size
 };
 
+// Einziger Lese- und Schreibweg der Unit (#3456): ueber TLS, sobald der
+// Handschlag steht, sonst im Klartext. Nach einem Fehler gibt es keinen
+// Rueckfall, weil tls == 1 nur nach erfolgreichem Handschlag gesetzt wird.
+fn _imapLese(conn: IMAPConn, buf: int64, n: int64): int64 {
+  if (conn.tls == 1) {
+    return TLSRead(conn.tlsConn, buf, n);
+  }
+  return TCPConnRead(conn.conn, buf as pchar, n);
+}
+
+fn _imapSchreibe(conn: IMAPConn, buf: int64, n: int64): int64 {
+  if (conn.tls == 1) {
+    return TLSWrite(conn.tlsConn, buf, n);
+  }
+  return TCPConnWrite(conn.conn, buf as pchar, n);
+}
+
 // Read IMAP response line
 // Returns pointer to response line (null-terminated), or 0 on error
 // Caller must free with munmap
@@ -85,17 +112,17 @@ pub fn IMAPReadLine(conn: IMAPConn): int64 {
   var pos: int64;
   var n: int64;
   var c: int64;
-  
+
   buf := mmap(0, 4096, PROT_RW, MAP_ANON, FD_NONE, 0);
   if (buf == 0) {
     return 0;
   }
-  
+
   pos := 0;
-  
-  // Read until \n
+
+  // Read until \n (ein Byte je Aufruf: nichts hinter der Zeile wird verbraucht)
   while (pos < 4095) {
-    n := TCPConnRead(conn.conn, buf + pos, 1);
+    n := _imapLese(conn, buf + pos, 1);
     if (n <= 0) {
       break;
     }
@@ -138,7 +165,7 @@ pub fn IMAPSendCmd(conn: IMAPConn, cmd: int64, len: int64): int64 {
   poke8(cmdBuf + len, 13);
   poke8(cmdBuf + len + 1, 10);
   
-  n := TCPConnWrite(conn.conn, cmdBuf as pchar, len + 2);
+  n := _imapSchreibe(conn, cmdBuf, len + 2);
   munmap(cmdBuf, len + 2);
   
   return n;
@@ -406,62 +433,164 @@ pub fn IMAPExtractNumber(line: int64, keyword: int64): int64 {
   return -1;
 }
 
-// Connect to IMAP server
-// host: hostname (e.g., "imap.example.com")
-// port: port number (143 or 993)
-// Returns IMAPConn, caller must call IMAPClose()
-pub fn IMAPConnect(host: int64, port: int64): IMAPConn {
+// Oeffnet nur den TCP-Socket (DNS + connect). fd < 0 bei Fehler.
+fn _imapTcpAuf(host: int64, port: int64): IMAPConn {
   var iconn: IMAPConn;
   var conn: TCPConn;
   var ip: int64;
-  var greeting: int64;
-  
+
   iconn.conn.fd := -1;
   iconn.connected := 0;
   iconn.cmdTag := 1;
-  
-  // Resolve hostname
+  iconn.tls := 0;
+
   ip := GetHostByName(host as pchar);
   if (ip == 0) {
     return iconn;
   }
-  
-  // Connect TCP
+
   conn := TCPConnect(ip, port);
   if (conn.fd < 0) {
     return iconn;
   }
-  
+
   TCPConnSetNodelay(conn, true);
   iconn.conn := conn;
-  
-  // Read server greeting (* OK ...)
-  //
-  // #1886: Hier stand `IMAPReadLine(conn)` — `conn` ist aber eine TCPConn,
-  // erwartet wird eine IMAPConn. Es fiel nicht auf, weil TCPConn das ERSTE
-  // Feld von IMAPConn ist: `conn.conn` traf bei Offset 0 zufaellig den
-  // richtigen Deskriptor. Gefunden hat es die Typidentitaetspruefung aus
-  // #1886; richtig ist `iconn`, das eine Zeile darueber gefuellt wird.
-  greeting := IMAPReadLine(iconn);
+  return iconn;
+}
+
+// Liest die Begruessung (* OK ...). Scheitert sie, wird der Socket geschlossen.
+fn _imapBegruessung(iconn: IMAPConn): IMAPConn {
+  var greeting: int64;
+  var ok: IMAPConn := iconn;
+
+  // #1886: erwartet wird eine IMAPConn, nicht die TCPConn darin.
+  greeting := IMAPReadLine(ok);
   if (greeting == 0) {
-    TCPConnClose(conn);
-    iconn.conn.fd := -1;
-    return iconn;
+    _imapZu(ok);
+    return ok;
   }
-  
+
   // Verify greeting starts with "* OK"
   if (peek8(greeting) == 42 && peek8(greeting + 1) == 32 &&
       peek8(greeting + 2) == 79 && peek8(greeting + 3) == 75) {
-    iconn.connected := 1;
+    ok.connected := 1;
   }
-  
+
   munmap(greeting, 4096);
-  
-  if (iconn.connected == 0) {
-    TCPConnClose(conn);
-    iconn.conn.fd := -1;
+
+  if (ok.connected == 0) {
+    _imapZu(ok);
   }
-  
+  return ok;
+}
+
+// Schliesst den Socket: danach ist nichts mehr im Klartext erreichbar (#3456).
+fn _imapZu(ref iconn: IMAPConn) {
+  TCPConnClose(iconn.conn);
+  iconn.conn.fd := -1;
+  iconn.connected := 0;
+  iconn.tls := 0;
+}
+
+// TLS-Handschlag auf dem bestehenden Socket (#3456). Gelingt er nicht, wird der
+// Socket geschlossen: ein Aufrufer, der den Rueckgabewert ignoriert, sendet
+// danach nichts. Rueckgabe 0 bei Erfolg, -1 bei Fehler.
+fn _imapHandschlag(ref iconn: IMAPConn, ctx: TLSContext, hostname: pchar): int64 {
+  if (ctx.initialized != 1 || (hostname as int64) == 0) {
+    TLSFree(ctx);
+    _imapZu(iconn);
+    return -1;
+  }
+  var tc: TLSConn := TLSConnect(ctx, iconn.conn.fd, hostname);
+  if (tc.connected != 1) {
+    TLSFree(ctx);
+    _imapZu(iconn);
+    return -1;
+  }
+  iconn.tls := 1;
+  iconn.tlsCtx := ctx;
+  iconn.tlsConn := tc;
+  return 0;
+}
+
+// Liest eine getaggte Antwort (Zeile mit "A..."), ohne das Byte dahinter zu
+// verbrauchen. Rueckgabe IMAP_OK, IMAP_NO, IMAP_BAD oder IMAP_ERROR.
+fn _imapAntwortTag(ref iconn: IMAPConn): int64 {
+  var i: int64 := 0;
+  while (i < 64) {
+    var line: int64 := IMAPReadLine(iconn);
+    if (line == 0) {
+      return IMAP_ERROR;
+    }
+    if (peek8(line) == 65) {
+      var r: int64 := IMAPParseResponse(line);
+      munmap(line, 4096);
+      return r;
+    }
+    munmap(line, 4096);
+    i += 1;
+  }
+  return IMAP_ERROR;
+}
+
+// Connect to IMAP server (Klartext, Port 143). LOGIN lehnt diese Verbindung ab.
+// host: hostname (e.g., "imap.example.com")
+// port: port number (143)
+// Returns IMAPConn, caller must call IMAPClose()
+pub fn IMAPConnect(host: int64, port: int64): IMAPConn {
+  var iconn: IMAPConn := _imapTcpAuf(host, port);
+  if (iconn.conn.fd < 0) {
+    return iconn;
+  }
+  return _imapBegruessung(iconn);
+}
+
+// IMAPS (Port 993, implizites TLS): Handschlag direkt nach dem TCP-Aufbau,
+// dann die Begruessung ueber TLS. ctx: TLSInit() (System-Store) oder
+// TLSInitMitStore(...). hostname: Name fuer die Zertifikatspruefung.
+// Scheitert etwas, ist die Verbindung nicht verbunden (connected == 0).
+pub fn IMAPConnectTLS(host: int64, port: int64, ctx: TLSContext, hostname: pchar): IMAPConn {
+  var iconn: IMAPConn := _imapTcpAuf(host, port);
+  if (iconn.conn.fd < 0) {
+    return iconn;
+  }
+  if (_imapHandschlag(iconn, ctx, hostname) != 0) {
+    return iconn;
+  }
+  return _imapBegruessung(iconn);
+}
+
+// STARTTLS (Port 143): Begruessung im Klartext, dann STARTTLS. Der Server
+// muss mit OK antworten; NO, BAD oder ein Fehler schliessen den Socket, bevor
+// irgendein weiterer Befehl gesendet wird. Danach TLS-Handschlag, ohne neue
+// Begruessung (RFC 3501 6.2.1).
+pub fn IMAPConnectSTARTTLS(host: int64, port: int64, ctx: TLSContext, hostname: pchar): IMAPConn {
+  var iconn: IMAPConn := _imapTcpAuf(host, port);
+  if (iconn.conn.fd < 0) {
+    return iconn;
+  }
+  iconn := _imapBegruessung(iconn);
+  if (iconn.connected == 0) {
+    return iconn;
+  }
+  var tagged: int64 = IMAPBuildTaggedCmd(iconn, "STARTTLS"c as pchar);
+  if (tagged == 0) {
+    _imapZu(iconn);
+    return iconn;
+  }
+  IMAPSendCmd(iconn, tagged, IMAPStrLen(tagged));
+  munmap(tagged, 1024);
+  var st: int64 := _imapAntwortTag(iconn);
+  iconn.cmdTag := iconn.cmdTag + 1;
+  if (st != IMAP_OK) {
+    _imapZu(iconn);
+    return iconn;
+  }
+  if (_imapHandschlag(iconn, ctx, hostname) != 0) {
+    return iconn;
+  }
+  iconn.connected := 1;
   return iconn;
 }
 
@@ -476,6 +605,10 @@ pub fn IMAPLogin(ref conn: IMAPConn, user: int64, pass: int64): int64 {
   var respLine: int64;
   
   if (conn.connected == 0) {
+    return IMAP_ERROR;
+  }
+  // #3456: Zugangsdaten nur ueber TLS. Ohne Handschlag wird nichts gesendet.
+  if (conn.tls != 1) {
     return IMAP_ERROR;
   }
   
@@ -983,6 +1116,10 @@ pub fn IMAPList(ref conn: IMAPConn, reference: int64, pattern: int64): int64 {
 
 // Close IMAP connection
 pub fn IMAPClose(conn: IMAPConn) {
+  if (conn.tls == 1) {
+    TLSClose(conn.tlsConn);
+    TLSFree(conn.tlsCtx);
+  }
   if (conn.conn.fd >= 0) {
     TCPConnClose(conn.conn);
   }
