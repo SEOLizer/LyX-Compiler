@@ -2100,8 +2100,8 @@ ABI layout rules
 packed and flat struct memory layout
 range-type runtime checking
 unit-type conversion semantics
-overflow behavior
-nullability type rules
+overflow behavior (festgelegt in 20.3)
+nullability type rules (Vorgabe in 20.3)
 visibility and module export rules
 default parameter value evaluation order and scoping
 named argument resolution when callee is an imported or builtin function
@@ -2205,6 +2205,51 @@ gehoert aufgeschrieben: Schweigen liest sich an dieser Stelle wie eine Zusage
 
 Die Anforderungen, gegen die sich die Safety-Mittel einzeln pruefen lassen,
 stehen in `doc/anforderungen-safety.md` (#2921).
+
+## 20.3 Verhalten bei Null-, Grenz- und Randfaellen (#3460)
+
+Die Tabelle gilt für x86-64, arm64 und riscv64 unter Linux. Für die anderen
+Ziele legt sie nichts fest.
+
+„definiert" bedeutet: Jedes der drei Ziele zeigt dieses Verhalten, mit `-O0`
+und mit `-O2`. „undefiniert" bedeutet: Ein Programm darf sich nicht darauf
+verlassen. „Ist" nennt Abweichungen; das Issue dazu steht dabei.
+
+Die Meldungen der Laufzeitprüfungen gehen nach stderr.
+
+| Fall | Verhalten | x86-64 | arm64 | riscv64 |
+|---|---|---|---|---|
+| Feld lesen oder schreiben über `null`, ohne Schalter | definiert: SIGSEGV, rc 139 | ja | ja | ja |
+| Methode auf `null`, die `self` liest oder `virtual` ist, ohne Schalter | definiert: SIGSEGV, rc 139 | ja | ja | ja |
+| Nichtvirtuelle Methode auf `null`, die `self` nicht anfasst, ohne Schalter | definiert: läuft | ja | ja | ja |
+| `pchar`-Index über `null`, ohne Schalter | definiert: SIGSEGV, rc 139 | ja | ja | ja |
+| Null-Dereferenzierung (Feld, Methode mit `self`, Index) mit `--runtime-checks` | definiert: `null pointer`, rc 1 | Ist: rc 139 (#3470) | Ist: rc 139 (#3470) | Ist: rc 139 (#3470) |
+| `peek*`/`poke*` auf Adresse 0 mit `--runtime-checks` | definiert: `null pointer`, rc 1 | ja | Ist: rc 139 (#3470) | Ist: rc 139 (#3470) |
+| Index außerhalb des Feldes mit `--runtime-checks` oder `@bounds_check(true)` | definiert: `index out of bounds`, rc 1 | ja | Ist: läuft weiter (#3470) | Ist: läuft weiter (#3470) |
+| Index außerhalb des Feldes ohne Prüfung | undefiniert | - | - | - |
+| Ganzzahlige Division oder Modulo durch 0 | definiert: SIGFPE, rc 136 | ja | ja | ja |
+| `MIN / -1` und `MIN % -1` (64 Bit) | definiert: SIGFPE, rc 136 | ja | ja | ja |
+| `MIN / -1` in einem Konstantenwert (`con`) | definiert: Übersetzungsfehler | ja | ja | ja |
+| Überlauf von `+`, `-`, `*` ohne `@overflow_check` | definiert: Zweierkomplement-Umlauf | ja | ja | ja |
+| Schiebeweite < 0 oder >= 64 | definiert: Weite modulo 64 | ja | ja | ja |
+| Variable ohne Startwert (lokal, global, Objektfeld) | definiert: 0, `false`, `null` | ja | ja | ja |
+| Auswertungsreihenfolge: Operanden, Aufruf mit höchstens 6 Argumentwörtern (`self` zählt mit) | definiert: links nach rechts | ja | ja | ja |
+| Auswertungsreihenfolge bei `a[i] := v` | definiert: erst `v`, dann `i` | ja | ja | ja |
+| Auswertungsreihenfolge bei mehr als 6 Argumentwörtern | undefiniert (gemessen: x86-64 wertet ab dem 7. Wort zuerst aus) | - | - | - |
+| Rohzugriff `peek*`/`poke*` | undefiniert bei ungültiger Adresse; ohne Prüfung. Prüfbare Form: #3169 | - | - | - |
+
+Regeln für den Optimierer:
+
+- Er entfernt keinen Zugriff, der abbrechen würde, auch wenn niemand das
+  Ergebnis liest (#3461).
+- Er entfernt und faltet keine Division, die abbrechen würde.
+
+Vorgabe für `T` und `T?` (#2830, noch nicht umgesetzt, siehe 20.1):
+
+- `null` in einen Typ `T` ist ein Übersetzungsfehler.
+- `x!` behauptet, dass ein `T?` nicht `null` ist.
+- Den Typ `T` verengen `if x != null`, `if x == null { return }` und `&&`.
+  `match` verengt nicht.
 
 # 21. Grammar Completeness Checklist
 

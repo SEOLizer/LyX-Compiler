@@ -42,6 +42,7 @@ printf 'fn main(): int64 { var a: int64 := 10; var b: int64 := 2; return a / b; 
 # esp32 seit #1789 mit dabei: die Basis-ISA hat keinen Divisionsbefehl, also
 # eine Softwareroutine — damit auf JEDEM Xtensa-Kern richtig und nicht nur auf
 # denen mit der optionalen DIV32-Erweiterung.
+. "$(dirname "$0")/lib/qemu.sh"
 for t in arm64 riscv arm-cm4 esp32; do
   rm -f "$TMP/d_$t"
   if "$LYXC" --std-path="$ROOT" "$TMP/div.lyx" --target=$t -o "$TMP/d_$t" >/dev/null 2>&1; then
@@ -90,15 +91,25 @@ hat_muster() { # name, datei, hexmuster (little endian, wie im Code)
   else no "$1" "Muster $3 fehlt im erzeugten Code"; fi
 }
 
-# arm64: CBNZ x0, +16 (B5000080) springt ueber MOV/MOV/SVC.
-hat_muster "arm64: CBNZ ueberspringt den Abbruch" "$TMP/d_arm64" "800000b5"
-# riscv: BNE t0, x0, +16 (00029863), unmittelbar gefolgt von li a0,1 /
-# li a7,93 / ecall — der Sprung landet also genau HINTER dem ecall.
-# #2105: Bis 1.2.13G stand hier "BNE +12 springt ueber LI/LI/ecall" und das
-# Muster 00029663. Das stimmte nicht: +12 trifft das ecall SELBST, und der
-# Test bestaetigte genau den Fehler, weil er nur das Vorhandensein des
-# Musters pruefte. Jetzt der ganze Block — Weite und Laenge muessen passen.
-hat_muster "riscv: BNE +16 ueberspringt li/li/ecall genau" "$TMP/d_riscv" "63980200130510009308d00573000000"
+# arm64/riscv seit #3460: die Pruefung steckt im Divisionsbefehl selbst und
+# bricht mit SIGFPE ab. Muster: CMN x1,#1 (B100043F) bzw. SLLI t2,t2,63.
+hat_muster "arm64: Division prueft den Divisor" "$TMP/d_arm64" "3f0400b1"
+hat_muster "riscv: Division prueft MIN / -1"    "$TMP/d_riscv" "9393f303"
+
+# Wirkung: durch 0 und MIN / -1 enden mit rc 136 wie auf x86-64.
+printf 'fn d(a: int64, b: int64): int64 { return a / b; }\nfn main(): int64 { return d(10, 0); }\n' > "$TMP/f0.lyx"
+printf 'fn d(a: int64, b: int64): int64 { return a %% b; }\nfn main(): int64 { return d(0x8000000000000000, 0 - 1); }\n' > "$TMP/fm.lyx"
+for t in arm64 riscv; do
+  [ $t = arm64 ] && emu="$QEMU_ARM64" || emu="$QEMU_RISCV64"
+  if [ -z "$emu" ]; then no "$t: rc 136" "qemu fehlt"; continue; fi
+  for f in f0 fm; do
+    rm -f "$TMP/$f"
+    "$LYXC" --std-path="$ROOT" "$TMP/$f.lyx" --target=$t -o "$TMP/$f" >/dev/null 2>&1
+    (exec timeout 30 "$emu" "$TMP/$f") >/dev/null 2>&1; rc=$?
+    if [ $rc -eq 136 ]; then ok "$t: $f bricht mit SIGFPE ab"
+    else no "$t: $f bricht mit SIGFPE ab" "rc=$rc, erwartet 136"; fi
+  done
+done
 # arm-cm4: BNE +0 (D100) gefolgt von BKPT #0 (BE00).
 hat_muster "arm-cm4: BNE gefolgt von BKPT"        "$TMP/d_arm-cm4" "00d100be"
 
@@ -151,8 +162,8 @@ printf 'fn main(): int64 { var a: int64 := 10; var b: int64 := 2; return a + b; 
 rm -f "$TMP/a_arm64"
 "$LYXC" --std-path="$ROOT" "$TMP/add.lyx" --target=arm64 -o "$TMP/a_arm64" >/dev/null 2>&1
 if [ -f "$TMP/a_arm64" ]; then
-  if od -An -tx1 "$TMP/a_arm64" | tr -d ' \n' | grep -q "800000b5"; then
-    no "ohne Division keine Zusicherung im Code" "CBNZ-Muster auch ohne Division vorhanden"
+  if od -An -tx1 "$TMP/a_arm64" | tr -d ' \n' | grep -q "3f0400b1"; then
+    no "ohne Division keine Zusicherung im Code" "Pruefmuster auch ohne Division vorhanden"
   else
     ok "ohne Division keine Zusicherung im Code"
   fi
