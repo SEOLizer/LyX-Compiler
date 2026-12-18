@@ -219,6 +219,13 @@ sbom:
 
 test: lyxc
 	@bash tests/run_parallel.sh
+# #3535: die langen Differenz- und Zufallslaeufe (Bestand mit "lang:"-Eintraegen,
+# 2000 Startwerte). Braucht qemu fuer arm64/riscv64; laeuft bewusst nicht in `test`.
+# DIFF_FRIST (Sekunden je Zelle), ZUFALL_VON/ZUFALL_ANZAHL stellen den Lauf ein.
+.PHONY: test-differenz-lang
+test-differenz-lang: lyxc
+	@DIFF_LANG=1 $(TESTRUNNER) tests/differenz_bestand_test.sh
+	@ZUFALL_LANG=1 $(TESTRUNNER) tests/differenz_zufall_test.sh
 test-lyxos: lyxc
 	@echo "=== LyxOS Integrations-Kompilierungstest ==="
 	@for f in \

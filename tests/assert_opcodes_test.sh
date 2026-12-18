@@ -91,14 +91,23 @@ hat_muster() { # name, datei, hexmuster (little endian, wie im Code)
   else no "$1" "Muster $3 fehlt im erzeugten Code"; fi
 }
 
-# Die Sprungweiten der uebrigen Zusicherungen (assertNotZero) bleiben geprueft:
-# arm64 CBNZ x0, +16 ueber MOV/MOV/SVC; riscv BNE t0, x0 genau hinter das ecall
-# (#2105: +12 traf das ecall selbst).
+# assertNotZero auf arm64/riscv64: seit #3535 bedingter Sprung + IRO_PANIC mit
+# Meldung (vorher stummer Abbruch im Backend-Rumpf). Gemessen wird die WIRKUNG,
+# beide Seiten: 0 bricht mit Meldung ab, 1 laeuft durch.
 printf 'fn z(b: int64): int64 { assertNotZero(b); return b; }\nfn main(): int64 { return z(1) - 1; }\n' > "$TMP/anz.lyx"
-"$LYXC" --std-path="$ROOT" "$TMP/anz.lyx" --target=arm64 -o "$TMP/z_arm64" >/dev/null 2>&1
-"$LYXC" --std-path="$ROOT" "$TMP/anz.lyx" --target=riscv -o "$TMP/z_riscv" >/dev/null 2>&1
-hat_muster "arm64: CBNZ ueberspringt den Abbruch" "$TMP/z_arm64" "800000b5"
-hat_muster "riscv: BNE +16 ueberspringt li/li/ecall genau" "$TMP/z_riscv" "63980200130510009308d00573000000"
+printf 'fn z(b: int64): int64 { assertNotZero(b); return b; }\nfn main(): int64 { return z(0); }\n' > "$TMP/anz0.lyx"
+for t in arm64 riscv; do
+  [ $t = arm64 ] && emu="$QEMU_ARM64" || emu="$QEMU_RISCV64"
+  if [ -z "$emu" ]; then no "$t: assertNotZero" "qemu fehlt"; continue; fi
+  rm -f "$TMP/z1" "$TMP/z0"
+  "$LYXC" --std-path="$ROOT" "$TMP/anz.lyx" --target=$t -o "$TMP/z1" >/dev/null 2>&1
+  "$LYXC" --std-path="$ROOT" "$TMP/anz0.lyx" --target=$t -o "$TMP/z0" >/dev/null 2>&1
+  (exec timeout 30 "$emu" "$TMP/z1") >/dev/null 2>&1; rc=$?
+  if [ $rc -eq 0 ]; then ok "$t: assertNotZero(1) laeuft durch"; else no "$t: assertNotZero(1)" "rc=$rc"; fi
+  meld="$( (exec timeout 30 "$emu" "$TMP/z0") 2>&1 >/dev/null )"; rc=$?
+  if [ $rc -eq 1 ] && [ "$meld" = "zero value" ]; then ok "$t: assertNotZero(0) bricht mit Meldung ab"
+  else no "$t: assertNotZero(0)" "rc=$rc meldung='$meld'"; fi
+done
 
 # arm64/riscv seit #3460: die Pruefung steckt im Divisionsbefehl selbst und
 # bricht mit SIGFPE ab. Muster: CMN x1,#1 (B100043F) bzw. SLLI t2,t2,63.

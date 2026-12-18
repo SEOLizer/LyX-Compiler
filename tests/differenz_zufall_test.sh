@@ -119,7 +119,7 @@ erzeuge_fest() {
 # mehr uebersetzt, hat eine andere Signatur und wird verworfen.
 signatur() {
   bash "$ROOT/tests/differenz_bestand_test.sh" --eins "$1" |
-    grep -oE 'uebersetzt auf keinem Ziel|(x86|arm64|riscv)-O[02]=(uebersetzt-nicht|rc[0-9]+(\+stdout)?)' | tr '\n' ' '
+    grep -oE 'uebersetzt auf keinem Ziel|(x86|arm64|riscv)-O[02]=(uebersetzt-nicht|rc[0-9]+(\+stdout)?(\+stderr)?)' | tr '\n' ' '
 }
 # interessant DATEI — VERKL_PRUEF ersetzt das Urteil (Selbsttest).
 interessant() {

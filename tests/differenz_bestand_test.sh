@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # tests/differenz_bestand_test.sh — Differenzlauf ueber den Bestand (#3464):
 # jede Datei aus examples/ und tests/lyx/ fuer x86-64, arm64 und riscv, je -O0
-# und -O2. Verglichen werden stdout (bytegenau) und Exit-Code der sechs Zellen
-# untereinander; Sollwert ist das haeufigste Ergebnis. Dieselbe Zellen-Bauart
+# und -O2. Verglichen werden stdout, stderr (bytegenau) und Exit-Code der sechs
+# Zellen untereinander; Sollwert ist das haeufigste Ergebnis. Dieselbe Zellen-Bauart
 # wie tests/differenz_test.sh (Korpus mit festem Sollwert).
 #
 # Liste tests/differenz_bestand.txt: "<Pfad>" wird verglichen,
@@ -32,7 +32,7 @@ eins() {
       riscv) tflag=--target=riscv; emu="$QEMU_RISCV64" ;;
     esac
     for s in -O0 -O2; do
-      k="$t/$z$s"; : > "$k.out"
+      k="$t/$z$s"; : > "$k.out"; : > "$k.err"
       if (cd "$ROOT" && "$LYXC" --std-path="$ROOT" -I "$(cd "$ROOT" && realpath "$(dirname "$src")")" $tflag $s "$src" -o "$k.bin") >"$k.log" 2>&1; then
         # Leeres Arbeitsverzeichnis je Zelle: Dateien, die ein Programm anlegt,
         # sieht die naechste Zelle nicht. setsid: ein Signal trifft nur sie.
@@ -40,7 +40,8 @@ eins() {
         (cd "$k.d" && ulimit -c 0 && ulimit -v 4000000 && ulimit -f 20000 &&
           exec env -i HOME="$k.d" PATH=/usr/bin:/bin setsid -w timeout -s KILL "${DIFF_FRIST:-$([ "${DIFF_LANG:-0}" = 1 ] && echo 120 || echo 30)}" \
             $emu "$k.bin" </dev/null >"$k.out" 2>"$k.err") 2>/dev/null
-        erg+=("$? $(cksum < <(head -c 1000000 "$k.out"))")
+        local rc=$?
+        erg+=("$rc $(cksum < <(head -c 1000000 "$k.out") | tr ' ' -) $(grep -av '^qemu: uncaught target signal' "$k.err" | head -c 1000000 | cksum | tr ' ' -)")
       else
         erg+=(bau)
       fi
@@ -61,7 +62,10 @@ eins() {
       ab+=" ${namen[i]}=uebersetzt-nicht[$(grep -ahm1 -i 'error\|kann\|Opcode\|lyxc_guard' "$t/${namen[i]}.log" | cut -c1-90)]"
     else
       ab+=" ${namen[i]}=rc${erg[i]%% *}"
-      [ "${erg[i]#* }" = "${soll#* }" ] || ab+="+stdout"
+      local r o e sr so se
+      read -r r o e <<<"${erg[i]}"; read -r sr so se <<<"$soll"
+      [ "$o" = "$so" ] || ab+="+stdout"
+      [ "$e" = "$se" ] || ab+="+stderr"
     fi
   done
   rm -rf "$t"
