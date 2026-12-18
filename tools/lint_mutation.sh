@@ -157,7 +157,7 @@ baue() {
 fahre_tests() {
   local lyxc="$1" t rc
   for t in $TESTS; do
-    ( cd "$ROOT" && ulimit -v 8000000 && LYXC="$lyxc" timeout 300 bash "$t" >/dev/null 2>&1 ); rc=$?
+    ( cd "$ROOT" && ulimit -v 8000000 && LYXC="$lyxc" timeout "${TEST_TIMEOUT:-60}" bash "$t" >/dev/null 2>&1 ); rc=$?
     if [ "$rc" -ne 0 ]; then echo "$(basename "$t") rc=$rc"; return 0; fi
   done
   return 0
