@@ -37,6 +37,7 @@ fn main(): int64 {
     var o: Basis := k;
     var z: Kind := o as Kind;
     PrintLn(z.b); PrintLn(lies(o));
+    var n: Kind := new Basis() as? Kind; PrintLn((n as int64 == 0) as int64);
     return 0;
 }
 EOL
@@ -69,7 +70,7 @@ for z in x86_64:- arm64:"${QEMU_ARM64:-}" riscv64:"${QEMU_RISCV64:-}"; do
   done
   for n in erbt ohne unitas falsch; do
     case $n in
-      erbt)   soll=$'7\n5'; src=0 ;;
+      erbt)   soll=$'7\n5\n1'; src=0 ;;
       ohne)   soll=9; src=0 ;;
       unitas) soll=$'3\n6'; src=0 ;;
       falsch) soll="invalid cast"; src=1 ;;
