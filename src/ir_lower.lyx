@@ -2793,6 +2793,142 @@ self.irAliasRuf := 0;
     self.irAddInstrDirect(IRO_BR_FALSE, -1, cond, -1, labelId);
   }
 
+  // #3517: Name eines profile_enter/leave wie auf x86 (Literal ohne
+  // Anfuehrungszeichen, sonst der Bezeichner, sonst "?"). Laenge nach lenCell.
+  fn _profName(a: int64, lenCell: int64): pchar {
+    if a >= 0 && self.nodeKind(a) == NK_LIT_STR {
+      var off: int64 := self._strLitInternieren(a);
+      var p: int64 := peek64(self.ir + IR_MOD_OFF_STRBUF) + off;
+      var n: int64 := peek64(p - 8);
+      var kopie: int64 := alloc(n + 1);
+      memcpy(kopie, p, n);
+      poke64(lenCell, n);
+      return kopie as pchar;
+    }
+    if a >= 0 && self.nodeKind(a) == NK_IDENT {
+      poke64(lenCell, self.nodeSLen(a));
+      return self.nodeSVal(a);
+    }
+    poke64(lenCell, 1);
+    return "?"c;
+  }
+
+  // Versteckte Globale je Name: art 'c' Aufrufe, 't' Summe, 's' Startzeit.
+  fn _profGlob(art: int64, n: pchar, l: int64): int64 {
+    var b: int64 := alloc(l + 16);
+    memcpy(b, "__lyx_prof_?_"c as int64, 13);
+    poke8(b + 11, art);
+    memcpy(b + 13, n as int64, l);
+    return self._versteckteGlobale(b as pchar, l + 13);
+  }
+
+  // Monotone Zeit in Nanosekunden (clock_gettime). x86 zaehlt Takte (rdtsc),
+  // deshalb nennt der Bericht hier "ns".
+  fn _profJetzt(): int64 {
+    var g: int64 := self._versteckteGlobale("__lyx_prof_ts"c, 13);
+    var h: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_LOAD_GLOBAL, h, g, -1, 0);
+    var lDa: int64 := self.genLabel();
+    self.irAddInstrDirect(IRO_BR_TRUE, -1, h, -1, lDa);
+    var sz: int64 := self._konst(16);
+    var neu: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_ALLOC, neu, sz, -1, 0);
+    self.irAddInstrDirect(IRO_STORE_GLOBAL, g, neu, -1, 0);
+    self.irEmitLabel(lDa);
+    var p: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_LOAD_GLOBAL, p, g, -1, 0);
+    var b: int64 := self.tempCount;
+    self.allocTemp(); self.allocTemp();
+    self._lscKonst(b, 1);   // CLOCK_MONOTONIC
+    self.irAddInstrDirect(IRO_STORE_LOCAL, b + 1, p, -1, 0);
+    var r: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_CALL_BUILTIN, r, b, -1, LSC_CLOCK_GETTIME);
+    var sek: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_LOAD_IDX, sek, p, self._konst(0), 0);
+    var nsek: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_LOAD_IDX, nsek, p, self._konst(1), 0);
+    return self._t1Rechnung(IRO_ADD, self._t1Rechnung(IRO_MUL, sek, self._konst(1000000000)), nsek);
+  }
+
+  fn _profMessen(a: int64, ende: int64) {
+    var lc: int64 := alloc(8);
+    var n: pchar := self._profName(a, lc);
+    var l: int64 := peek64(lc);
+    var gs: int64 := self._profGlob(115, n, l);
+    var jetzt: int64 := self._profJetzt();
+    if ende == 0 { self.irAddInstrDirect(IRO_STORE_GLOBAL, gs, jetzt, -1, 0); return; }
+    var start: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_LOAD_GLOBAL, start, gs, -1, 0);
+    var gt: int64 := self._profGlob(116, n, l);
+    var alt: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_LOAD_GLOBAL, alt, gt, -1, 0);
+    self.irAddInstrDirect(IRO_STORE_GLOBAL, gt, self._t1Rechnung(IRO_ADD, alt, self._t1Rechnung(IRO_SUB, jetzt, start)), -1, 0);
+    var gc: int64 := self._profGlob(99, n, l);
+    var c: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_LOAD_GLOBAL, c, gc, -1, 0);
+    self.irAddInstrDirect(IRO_STORE_GLOBAL, gc, self._t1Rechnung(IRO_ADD, c, self._konst(1)), -1, 0);
+  }
+
+  // Alle Namen aller Module: der Bericht kann vor den Messstellen gesenkt werden.
+  // shortcut: Reihenfolge des Quelltexts, x86 sortiert nach Summe (#2259).
+  fn _profBericht() {
+    var svS: pchar := self.src;
+    var svN: int64 := self.nodes;
+    var svC: int64 := self.nodeCount;
+    var gesehen: int64 := alloc(256 * 16);
+    var zahl: int64 := 0;
+    var m: int64 := 0 - 1;   // -1 = die gerade gesenkte Unit
+    while m < self.impLstN {
+      if m >= 0 {
+        self.src       := peek64(self.impLstSrc + m * 8) as pchar;
+        self.nodes     := peek64(self.impLstNodes + m * 8);
+        self.nodeCount := peek64(self.impLstCnt + m * 8);
+      }
+      var i: int64 := 0;
+      while i < self.nodeCount {
+        if self.nodeKind(i) == NK_CALL && self.nodeIVal(i) == 0
+           && self.seq(self.nodeSVal(i), self.nodeSLen(i), "profile_enter", 13) {
+          var lc: int64 := alloc(8);
+          var n: pchar := self._profName(self.nodeC0(i), lc);
+          var l: int64 := peek64(lc);
+          var k: int64 := 0;
+          while k < zahl && !(self.seq(peek64(gesehen + k * 16) as pchar, peek64(gesehen + k * 16 + 8), n, l)) { k := k + 1; }
+          if k == zahl {
+            if zahl >= 256 { EPrintStrLn("error: mehr als 256 profile_enter-Namen"c); exit(1); }
+            poke64(gesehen + k * 16, n as int64);
+            poke64(gesehen + k * 16 + 8, l);
+            zahl := zahl + 1;
+          }
+        }
+        i := i + 1;
+      }
+      m := m + 1;
+    }
+    self.src := svS; self.nodes := svN; self.nodeCount := svC;
+    var e: int64 := 0;
+    while e < zahl {
+      var n: pchar := peek64(gesehen + e * 16) as pchar;
+      var l: int64 := peek64(gesehen + e * 16 + 8);
+      var c: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_LOAD_GLOBAL, c, self._profGlob(99, n, l), -1, 0);
+      var t: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_LOAD_GLOBAL, t, self._profGlob(116, n, l), -1, 0);
+      var lLeer: int64 := self.genLabel();
+      self.irEmitBrFalse(c, lLeer);
+      self._inspText("[PROFILE] "c, 10);
+      self._inspText(n, l);
+      self._inspText(": "c, 2);
+      self._inspZahl(c);
+      self._inspText(" calls, "c, 8);
+      self._inspZahl(t);
+      self._inspText(" ns total, "c, 11);
+      self._inspZahl(self._t1Rechnung(IRO_DIV, t, c));
+      self._inspText(" ns avg\n"c, 8);
+      self.irEmitLabel(lLeer);
+      e := e + 1;
+    }
+  }
+
   // #3127: Bausteine fuer Inspect -- Ausgabe ueber den Fehlerkanal. Dieselben
   // Builtins wie EPrintStr (13, Laenge -1 = bis zur Null) und EPrintInt
   // (#2266: IntToStr 16, StrLen 15, write(2, ...) 223; lyxos id 234).
@@ -6106,17 +6242,21 @@ self.irAliasRuf := 0;
       return dest;
     }
 
-    // WP-BC-40: Profiling builtins — x86_64 handles these in codegen; IR path emits NOPs
+    // WP-BC-40: Profiling. #3517: die Linux-Ziele bauen Zaehler und Bericht aus
+    // IR-Bausteinen; IRO_PROFILE_* bleibt fuer lyxos, dort meldet das Backend.
     if (self.seq(fname, fnlen, "profile_enter", 13)) {
-      self.irAddInstrDirect(IRO_PROFILE_ENTER, -1, -1, -1, 0);
+      if (self._zielIstLyxos() == 0) { self._profMessen(arg0, 0); }
+      else { self.irAddInstrDirect(IRO_PROFILE_ENTER, -1, -1, -1, 0); }
       return dest;
     }
     if (self.seq(fname, fnlen, "profile_leave", 13)) {
-      self.irAddInstrDirect(IRO_PROFILE_LEAVE, -1, -1, -1, 0);
+      if (self._zielIstLyxos() == 0) { self._profMessen(arg0, 1); }
+      else { self.irAddInstrDirect(IRO_PROFILE_LEAVE, -1, -1, -1, 0); }
       return dest;
     }
     if (self.seq(fname, fnlen, "profile_report", 14)) {
-      self.irAddInstrDirect(IRO_PROFILE_REPORT, -1, -1, -1, 0);
+      if (self._zielIstLyxos() == 0) { self._profBericht(); }
+      else { self.irAddInstrDirect(IRO_PROFILE_REPORT, -1, -1, -1, 0); }
       return dest;
     }
 
