@@ -30,7 +30,13 @@ gegenprobe "alles angenommen" 'exit 0' 'FAIL leer: angenommen'
 # Ein markierter Befund deckt nur sein Symptom: Absturz auf dem Nullbyte ist rot,
 # und eine behobene Sonde meldet die veraltete Markierung.
 gegenprobe "Signal auf markierter Sonde" '[ "$(tr -cd "\000" < p.lyx | wc -c)" = 0 ] || kill -SEGV $$; echo error; exit 1' 'FAIL nullbyte: Signal' 0
-gegenprobe "veraltete Markierung" 'echo error; exit 1' 'FAIL nullbyte: Markierung #3492 veraltet' 0
+# Kein fester Befund ist mehr markiert (#3492 behoben): Markierung in einer Kopie
+# setzen, die neben dem Original liegt (ROOT haengt am Pfad).
+M="$ROOT/tools/.fuzz_parser_marke.$$.sh"; trap 'rm -rf "$TMP" "$M"' EXIT
+sed 's/sonde nullbyte$/sonde nullbyte "#0" angenommen/' "$F" > "$M"
+F_ECHT="$F"; F="$M"
+gegenprobe "veraltete Markierung" 'echo error; exit 1' 'FAIL nullbyte: Markierung #0 veraltet' 0
+F="$F_ECHT"
 gegenprobe "ohne Meldung" 'exit 1' 'keine Meldung'
 
 # Gleicher Startwert, gleiche Eingabe.

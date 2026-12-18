@@ -68,10 +68,10 @@ feste_sonden() {
   { u; echo 'fn main(: int64 { return 0; }'; } > "$T/p.lyx"; sonde kopf-kaputt
   { u; printf 'fn main(): int64 { return 0'; } > "$T/p.lyx"; sonde abgeschnitten
   { u; printf 'fn main(): int64 { var s: pchar := "ab'; } > "$T/p.lyx"; sonde zeichenkette-am-ende
-  { u; printf 'fn main(): int64 { var s: pchar := "ab;\n return 0; }\n'; } > "$T/p.lyx"; sonde zeichenkette-offen "#3492" angenommen
-  { u; printf "fn main(): int64 { var c: int64 := 'a;\\n return 0; }\\n"; } > "$T/p.lyx"; sonde zeichen-offen "#3492" angenommen
-  { u; printf 'fn main(): int64 { return 0; }\n/* offen\nfn x( {{{\n'; } > "$T/p.lyx"; sonde kommentar-offen "#3492" angenommen
-  { u; printf 'fn main(): int64 { return 0; }\n\0fn kaputt( {{{\n'; } > "$T/p.lyx"; sonde nullbyte "#3492" angenommen
+  { u; printf 'fn main(): int64 { var s: pchar := "ab;\n return 0; }\n'; } > "$T/p.lyx"; sonde zeichenkette-offen
+  { u; printf "fn main(): int64 { var c: int64 := 'a;\\n return 0; }\\n"; } > "$T/p.lyx"; sonde zeichen-offen
+  { u; printf 'fn main(): int64 { return 0; }\n/* offen\nfn x( {{{\n'; } > "$T/p.lyx"; sonde kommentar-offen
+  { u; printf 'fn main(): int64 { return 0; }\n\0fn kaputt( {{{\n'; } > "$T/p.lyx"; sonde nullbyte
   { u; printf 'fn main(): int64 { return '; rep 100000 '('; printf 1; rep 100000 ')'; echo '; }'; } > "$T/p.lyx"; sonde rund-100000
   { u; printf 'fn main(): int64 { return '; rep 100000 '['; echo '1; }'; } > "$T/p.lyx"; sonde eckig-100000
   { u; printf 'fn main(): int64 { '; rep 100000 '{'; echo ' return 0; }'; } > "$T/p.lyx"; sonde block-offen-100000
