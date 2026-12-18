@@ -275,7 +275,6 @@ WERKZEUGE=(
   "lbfdump|$ROOT/src/tools/lbf_dump.lyx"
   "lbfimport|$ROOT/src/tools/lbf_import.lyx"
   "lbfloader|$ROOT/src/tools/lbf_loader.lyx"
-  "lbfrun|$ROOT/src/tools/lbf_run.lyx"
   "lyxcpu|$ROOT/src/tools/lyx_cpu.lyx"
   "cpufeatures|$ROOT/src/tools/cpu_features_dump.lyx"
   "lpm|$LPM_SRC/main.lyx"
@@ -523,7 +522,7 @@ backend_bauen() {
     echo "lyxc $VERSION, Backend $name, gebaut am $DATUM aus Commit $COMMIT."
     echo
     echo "1) Compiler, Standardbibliothek, Beispiele und die Werkzeuge aus"
-    echo "   diesem Repository (lbfdump, lbfimport, lbfloader, lbfrun, lyxcpu,"
+    echo "   diesem Repository (lbfdump, lbfimport, lbfloader, lyxcpu,"
     echo "   cpufeatures)"
     echo
     echo "   Lyx Proprietary & Community License (LPCL), Version 1.0 (2026)"
@@ -701,7 +700,7 @@ stammt aus dem PCI-ID-Projekt und hat wieder eine andere —
 
 Neben dem Compiler liegen die Hilfswerkzeuge, ebenfalls fuer $target gebaut:
 \`lbfdump\` (LBF/LYX!-Container lesen und pruefen), \`lbfimport\`,
-\`lbfloader\`, \`lbfrun\`, \`lyxcpu\`, \`cpufeatures\` und der Paketmanager
+\`lbfloader\`, \`lyxcpu\`, \`cpufeatures\` und der Paketmanager
 \`lpm\`. Welche davon fuer dieses Ziel uebersetzt haben, steht mit Groesse
 bzw. Fehlergrund in \`WERKZEUGE-STATUS.txt\`.
 
