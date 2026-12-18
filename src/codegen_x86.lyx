@@ -994,6 +994,10 @@ pub type Codegen = class {
   flCnt:   int64;
   flBase:  int64;
   flGen:   int64;
+  // #3493: Merker fuer die rekursiven Typfragen an CGN_BINOP-Knoten (memoTab);
+  // memoEpoche steigt, sobald sich Knotenfeld oder Locals-Tabelle aendern.
+  memoTab: int64; memoCap: int64; memoEpoche: int64;
+  memoN: int64; memoB: int64; memoStmt: int64; stmtNr: int64;
   flIdx:   int64;
   frameSize:  int64;   // bytes allocated below rbp (grows with each local)
   structArenaOff:  int64;   // #1580/#1595: Datenoffset des Bump-Bereichs, -1 = ungenutzt
@@ -4497,6 +4501,14 @@ pub type Codegen = class {
   // Covers: string literals, pchar-typed locals, known string-returning builtins,
   // and + binops where either operand is pchar (enabling chaining).
   fn cg_isPcharExpr(ni: int64): int64 {
+    var m: int64 := self.cg_memoHat(ni, 1);
+    if (m != 0) { return peek64(m); }
+    var v: int64 := self.cg_isPcharExprRoh(ni);
+    self.cg_memoSetze(ni, 1, v);
+    return v;
+  }
+
+  fn cg_isPcharExprRoh(ni: int64): int64 {
     if (ni >= 0 && self.cg_nkind(ni) == CGN_NOT_NULL) { return self.cg_isPcharExpr(self.cg_nc0(ni)); }   // #2830: x! hat den Typ von x
     if (ni < 0) { return 0; }
     var k: int64 := self.cg_nkind(ni);
@@ -6270,7 +6282,15 @@ pub type Codegen = class {
     return self.cg_foldConst(ni);
   }
 
+  // #3493: gemerkt wird nur "nicht faltbar" -- ein Erfolg setzt foldBuf.
   fn cg_foldConst(ni: int64): int64 {
+    if (self.cg_memoHat(ni, 3) != 0) { return 0; }
+    var r: int64 := self.cg_foldConstRoh(ni);
+    if (r == 0) { self.cg_memoSetze(ni, 3, 0); }
+    return r;
+  }
+
+  fn cg_foldConstRoh(ni: int64): int64 {
     if (ni < 0) { return 0; }
     // #1499: GLEITKOMMA wird hier nicht gefaltet. Die Faltung rechnet
     // ganzzahlig; auf zwei f64-Konstanten losgelassen, teilte sie deren
@@ -9688,6 +9708,14 @@ pub type Codegen = class {
   // #2310: Mantel um cg_isF64ExprKern. Er beantwortet die Frage aus dem
   // Merker, wenn derselbe Knoten bei GLEICHER Lage schon gefragt wurde.
   fn cg_isF64Expr(ni: int64): int64 {
+    var m: int64 := self.cg_memoHat(ni, 5);   // #3493
+    if (m != 0) { return peek64(m); }
+    var v: int64 := self.cg_isF64ExprGecacht(ni);
+    self.cg_memoSetze(ni, 5, v);
+    return v;
+  }
+
+  fn cg_isF64ExprGecacht(ni: int64): int64 {
     if ni < 0 { return 0; }
     if (self.zlF4Tab == 0) { return self.cg_isF64ExprKern(ni); }
     var h: int64 := ni * 2654435761;
@@ -9971,6 +9999,14 @@ pub type Codegen = class {
   // arithmetic operator overload, whose result class is its left operand's class
   // (the Vec+Vec→Vec convention). Comparison overloads yield bool, not a class.
   fn cg_exprClassName(ni: int64): int64 {
+    var m: int64 := self.cg_memoHat(ni, 4);   // #3493
+    if (m != 0) { return peek64(m); }
+    var v: int64 := self.cg_exprClassNameRoh(ni);
+    self.cg_memoSetze(ni, 4, v);
+    return v;
+  }
+
+  fn cg_exprClassNameRoh(ni: int64): int64 {
     if (ni >= 0 && self.cg_nkind(ni) == CGN_NOT_NULL) { return self.cg_exprClassName(self.cg_nc0(ni)); }   // #2830: x! hat den Typ von x
     if (ni < 0) { return 0 - 1; }
     var k: int64 := self.cg_nkind(ni);
@@ -10397,7 +10433,58 @@ pub type Codegen = class {
   // wurde, und eine Verknuepfung zweier solcher. Bei allem anderen wird
   // VORSICHTSHALBER 1 geliefert, wo es um das Entkommen geht: lieber eine
   // Arena, die nicht zuruecksetzt, als eine, die zu frueh zuruecksetzt.
+  // #3493: die rekursiven Typfragen und die Konstantenfaltung steigen den
+  // ganzen Teilbaum ab und werden an jedem Knoten gefragt -- quadratisch bei
+  // flachen Ketten (dieselbe Bauart wie Sema._memoFach; die beiden muessen
+  // uebereinstimmen). Liefert den Eintrag {Epoche, Gueltigkeitsbits, 6 Werte}
+  // oder 0 (kein Rechenknoten). Indizes ab CG_INL_BASIS liegen in einem
+  // zweiten Knotenfeld und werden nicht gemerkt.
+  fn cg_memo(ni: int64): int64 {
+    if (ni < 0 || ni >= (1 << 30) || self.cg_nkind(ni) != CGN_BINOP) { return 0; }
+    // Je Anweisung neu: innerhalb eines Ausdrucks kommen nur versteckte
+    // Hilfslocals dazu, die keinen Namen des Programms umbinden.
+    if (self.pNodes != self.memoN || self.localBase != self.memoB || self.stmtNr != self.memoStmt) {
+      self.memoN := self.pNodes; self.memoB := self.localBase; self.memoStmt := self.stmtNr;
+      self.memoEpoche += 1;
+    }
+    if (ni >= self.memoCap) {
+      var nc: int64 := ni * 2 + 1024;
+      var nt: int64 := alloc(nc * 64);
+      var i: int64 := 0;
+      while (i < nc * 8) { poke64(nt + i * 8, 0); i := i + 1; }
+      self.memoTab := nt;
+      self.memoCap := nc;
+    }
+    var e: int64 := self.memoTab + ni * 64;
+    if (peek64(e) != self.memoEpoche + 1) {   // +1: genullt ist ungueltig
+      poke64(e, self.memoEpoche + 1);
+      poke64(e + 8, 0);
+    }
+    return e;
+  }
+
+  fn cg_memoHat(ni: int64, fach: int64): int64 {
+    var e: int64 := self.cg_memo(ni);
+    if (e == 0 || (peek64(e + 8) & (1 << fach)) == 0) { return 0; }
+    return e + 16 + fach * 8;
+  }
+
+  fn cg_memoSetze(ni: int64, fach: int64, v: int64) {
+    var e: int64 := self.cg_memo(ni);   // neu geholt: die Tabelle kann gewachsen sein
+    if (e == 0) { return; }
+    poke64(e + 16 + fach * 8, v);
+    poke64(e + 8, peek64(e + 8) | (1 << fach));
+  }
+
   fn cg_istSimdAusdruck(ni: int64): int64 {
+    var m: int64 := self.cg_memoHat(ni, 0);
+    if (m != 0) { return peek64(m); }
+    var v: int64 := self.cg_istSimdAusdruckRoh(ni);
+    self.cg_memoSetze(ni, 0, v);
+    return v;
+  }
+
+  fn cg_istSimdAusdruckRoh(ni: int64): int64 {
     if (ni >= 0 && self.cg_nkind(ni) == CGN_NOT_NULL) { return self.cg_istSimdAusdruck(self.cg_nc0(ni)); }   // #2830: x! hat den Typ von x
     if (ni < 0) { return 0; }
     var k: int64 := self.cg_nkind(ni);
@@ -16692,6 +16779,14 @@ pub type Codegen = class {
   // ueber DENSELBEN Ausdruck und muessen zusammen wachsen. Wer eine neue
   // Herkunft anlegt, traegt sie in BEIDE ein.
   fn cg_utypeOfExpr(ni: int64): int64 {
+    var m: int64 := self.cg_memoHat(ni, 2);
+    if (m != 0) { return peek64(m); }
+    var v: int64 := self.cg_utypeOfExprRoh(ni);
+    self.cg_memoSetze(ni, 2, v);
+    return v;
+  }
+
+  fn cg_utypeOfExprRoh(ni: int64): int64 {
     if (ni >= 0 && self.cg_nkind(ni) == CGN_NOT_NULL) { return self.cg_utypeOfExpr(self.cg_nc0(ni)); }   // #2830: x! hat den Typ von x
     if (ni < 0) { return 0 - 1; }
     var k: int64 := self.cg_nkind(ni);
@@ -22510,6 +22605,7 @@ pub type Codegen = class {
     // sonst wuerde seine Rechnung mehrfach ausgefuehrt.
     var st: int64 := self.cg_nc0(self.cg_nc2(fni));
     if (st < 0) { return 0; }
+    var vorab: int64 := 0;
     while (st >= 0 && self.cg_nkind(st) == CGN_VAR_DECL) {
       var ini: int64 := self.cg_nc1(st);
       if (ini < 0) { return 0; }
@@ -22529,6 +22625,10 @@ pub type Codegen = class {
         pq := self.cg_nnext(pq);
       }
       var rest: int64 := self.cg_nnext(st);
+      // #3493: je Local der ganze Rest -- quadratisch. Einbettbar sind nur
+      // kurze Ruempfe; 64 liegt weit darueber.
+      vorab += 1;
+      if (vorab > 64) { return 0; }
       if (self.cg_inlZaehl(rest, vn, vl) != 1) { return 0; }
       st := rest;
     }
@@ -27975,6 +28075,7 @@ pub type Codegen = class {
 
   fn cg_genStmt(ni: int64) {
     if (ni < 0) { return; }
+    self.stmtNr += 1;   // #3493
     var k: int64 := self.cg_nkind(ni);
 
     if (k == CGN_BLOCK) {
@@ -40560,6 +40661,7 @@ pub type Codegen = class {
   // ------------------------------------------------------------------
 
   fn Init(src: pchar, nodes: int64, toks: int64) {
+    self.memoTab := 0; self.memoCap := 0; self.memoEpoche := 0; self.stmtNr := 0;   // #3493
     self.pSrc   := src;
     self.pNodes := nodes;
     self.pToks  := toks;
