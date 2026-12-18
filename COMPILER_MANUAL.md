@@ -469,7 +469,7 @@ Windows portiert.
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `Inspect(x)` | `any → void` | Runtime debug output to stderr: `[Inspect:name] value`. Formatted by type like `EPrintLn` — integers decimal, `bool` as `true`/`false`, `pchar` as text, `f64`/`f32` as decimal. Arrays, maps and structs print `<Adresse N>` (the head address, marked as such). Same output on x86-64, arm64, riscv64, win64; `name` is `?` for anything but a plain variable (#3127, #3128) |
+| `Inspect(x)` | `any → void` | Runtime debug output to stderr: `[Inspect:name] value`. Formatted by type like `EPrintLn` — integers decimal, `bool` as `true`/`false`, `pchar` as text, `f64`/`f32` as decimal. Structs and classes print their fields (`{a=1, b=0}`); arrays print `[1, 2]` and maps `{k: v}` (table order) when elements, keys and values are scalar. Fixed arrays are listed up to 16 elements. Everything else prints `<Adresse N>` (the head address, marked as such). Same output on x86-64, arm64, riscv64, win64; `name` is `?` for anything but a plain variable (#3127, #3128) |
 
 ### 4.3 Random
 

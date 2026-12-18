@@ -393,7 +393,10 @@ Fünf Namen haben unter Linux keine 1:1-Entsprechung und werden umgeschrieben.
 Das ist kein Raten, weil der eingesetzte Wert jeweils **feststeht**:
 `access(p,m)` → `faccessat(AT_FDCWD,p,m)`, `dup2(a,n)` → `dup3(a,n,0)`,
 `futex_wait`/`wake`/`requeue` → `futex(uaddr, OP, …)` mit OP aus
-`linux/futex.h`.
+`linux/futex.h` (WAIT_BITSET, WAKE, CMP_REQUEUE). Die Stelligkeit ist auf
+Linux exakt wait 6, wake 4, requeue 4, waitv 5 (#3480); auf LyxOS 2/2/3.
+`Futex2Requeue` (std.thread) bildet `cmpVal` und `nrWake` auf LyxOS selbst nach
+(nicht atomar).
 
 Nicht vergeben: `sys_udp_open`/`sys_udp_close`. Sie sind LyxOS-eigen (dort ein
 einziger Aufruf, unter Linux `socket`+`bind` bzw. `close`) und werden in der
@@ -736,3 +739,9 @@ Zeilen in `tests/builtin-backend-allow.txt` sind der gemessene Abdeckungsstand.
 
 arm64 nimmt die LSE-Ein-Befehl-Formen nur mit `--target-cpu=+lse`; ohne die
 Zusage entsteht die LDAXR/STLXR-Schleife (Grundbestand jedes AArch64).
+
+## 857 — gettid auf arm64/riscv (#3477)
+
+| ID | Bedeutung | Aufruf | Abdeckung |
+|---|---|---|---|
+| 857 | Linux gettid (asm-generic Nr. 178) | `sys_gettid` auf arm64/riscv (LSC_GETTID) | arm64, riscv; x86 eigener Zweig, lyxos ID 66 |

@@ -12,7 +12,7 @@
 #
 # Gemessen wird am ERZEUGNIS: qemu -strace zeigt jeden Systemaufruf. Im guten
 # Fall darf es kein write auf einen anderen Deskriptor als 1 geben; im
-# verletzten Fall muss das Programm mit 1 abbrechen.
+# verletzten Fall muss das Programm mit 1 abbrechen (Division: 136, #3460).
 set -uo pipefail
 ulimit -c 0
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -50,7 +50,7 @@ fn main(): int64 { PrintLn(IntToStr(teile(84, 2))); return 0; }' "42|" 0
 
 pruefe "Division durch 0 bricht ab" 'import std.io;
 fn teile(a: int64, b: int64): int64 { return a / b; }
-fn main(): int64 { PrintLn("vor"); PrintLn(IntToStr(teile(1, 0))); PrintLn("nach"); return 0; }' "vor|" 1
+fn main(): int64 { PrintLn("vor"); PrintLn(IntToStr(teile(1, 0))); PrintLn("nach"); return 0; }' "vor|" 136
 
 pruefe "assertBounds im Bereich" 'import std.io;
 fn pruefe(i: int64, n: int64): int64 { assertBounds(i, n); return i; }

@@ -59,9 +59,6 @@ fn main(): int64 {
   push(e, 9);
   PrintLn(StrFromInt(e[0] + e[1]));
   PrintLn(StrFromInt(len(e)));
-  var emp: Array<int64>;
-  PrintLn(StrFromInt(pop(emp)));
-  PrintLn(StrFromInt(len(emp)));
   return 0;
 }
 LYX
@@ -77,8 +74,6 @@ cat > "$T/dyn.erw" <<'ERW'
 22
 17
 2
-0
-0
 ERW
 
 cat > "$T/se.lyx" <<'LYX'

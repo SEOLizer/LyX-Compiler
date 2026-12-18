@@ -4,9 +4,8 @@
 #      `b: int64 = 5` ergibt 6. Vorher Muell auf x86 und arm64 (x86: Vorgabe unter
 #      der Marke "m_addd" gesucht; IR: Vorgabe nur bei Aufruf ohne Namensraum).
 #   B. Gleichnamige oeffentliche Funktionen zweier Units (`e.Wert()`, `z.Wert()`):
-#      x86 richtig (11 22). Auf dem IR-Weg (arm64, riscv64) gibt es keinen Namensraum
-#      fuer oeffentliche Funktionen; der Aufruf bricht beim Uebersetzen LAUT ab,
-#      statt die falsche Fassung zu rufen (vorher "11 11").
+#      11 22 auf x86, arm64 und riscv64 (#3479: der IR-Weg
+#      nennt die Fassung der aliasierten Unit "unit_name").
 #   C. lyxos emitAlloc: die Fehlschlagspruefung steht am Erzeugnis (Bytemuster
 #      `mov rax,rdx; test rax,rax; jnz +12; mov edi,1; mov eax,60; syscall`).
 #      Vorher 0 Treffer. Kein Lauf: der LyxOS-Kern braucht KVM und das Abbild.
@@ -45,11 +44,10 @@ if ( cd "$TMP" && timeout 300 "$LYXC" --std-path="$ROOT" c.lyx -o "$TMP/c_x86" )
   if [ "$aus" = "11 22" ]; then ok "[x86] e.Wert() und z.Wert() = 11 22"; else nok "[x86] '$aus' statt '11 22'"; fi
 else nok "[x86] uebersetzt nicht"; fi
 for t in arm64 riscv; do
-  if ( cd "$TMP" && timeout 300 "$LYXC" --std-path="$ROOT" $(tg_of $t) c.lyx -o "$TMP/c_$t" ) >"$TMP/c_$t.log" 2>&1; then
-    nok "[$t] Namensraum-Kollision uebersetzt (falsche Fassung moeglich)"
-  elif grep -q "nicht eindeutig" "$TMP/c_$t.log"; then
-    ok "[$t] Namensraum-Kollision bricht beim Uebersetzen laut ab"
-  else nok "[$t] Abbruch ohne Meldung: $(head -c 200 "$TMP/c_$t.log")"; fi
+  if ! ( cd "$TMP" && timeout 300 "$LYXC" --std-path="$ROOT" $(tg_of $t) c.lyx -o "$TMP/c_$t" ) >"$TMP/c_$t.log" 2>&1; then
+    nok "[$t] gleichnamige pub-Funktionen uebersetzen nicht (#3479)"; continue; fi
+  aus="$( ( ulimit -v 400000; timeout 60 $(run_of $t) "$TMP/c_$t" ) 2>&1 | tr -d '\n')"
+  if [ "$aus" = "11 22" ]; then ok "[$t] e.Wert() und z.Wert() = 11 22"; else nok "[$t] '$aus' statt '11 22'"; fi
 done
 
 # C. lyxos: Fehlschlagspruefung am Erzeugnis

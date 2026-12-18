@@ -1,6 +1,6 @@
-# Lyx 1.3.7B — Canonical EBNF Grammar
+# Lyx 1.3.7C — Canonical EBNF Grammar
 
-> Stand 2026-12-18, gegen lyxc 1.3.7B geprueft. Die Keyword-Liste in
+> Stand 2026-12-18, gegen lyxc 1.3.7C geprueft. Die Keyword-Liste in
 > Abschnitt 2.1 wurde Wort fuer Wort gegen den Compiler verifiziert; die
 > Typgrammatik in Abschnitt 7 ist um Funktions- und Methodenzeiger ergaenzt,
 > und die match-Produktion in Abschnitt 12 entspricht jetzt dem Parser.
@@ -207,7 +207,7 @@ nicht benutzbar.
 |---|---|---|
 | `asm` | in Anweisungsposition und das naechste Token ist `{` | `ParseStmt`, `_isSoftKw(… "asm") && Peek2() == TK_LBRACE` |
 | `defer` | in Anweisungsposition, gefolgt von etwas, das eine Anweisung beginnen kann | `ParseStmt` |
-| `discard` | in Anweisungsposition, gefolgt von einem Bezeichner (#3436) | `ParseStmt`, `_isSoftKw(… "discard") && TokKind(cur+1) == TK_IDENT` |
+| `discard` | in Anweisungsposition, gefolgt von einem Bezeichner, `super` oder `new` (#3436, #3484) | `ParseStmt`, `_isSoftKw(… "discard") && TokKind(cur+1)` in `TK_IDENT`, `TK_SUPER`, `TK_NEW` |
 | `limit` | unmittelbar hinter der Bedingung eines `while` und gefolgt von `(` | `_isSoftKw(… "limit") && TokKind(cur+1) == TK_LPAREN` |
 | `range` | hinter `in` in einem `for`, sowie in `dim`/`utype` vor `LO..HI` | `Check(TK_IN) && _isSoftKw(cur+1, "range")` |
 | `step` | unmittelbar hinter der oberen Grenze einer Zaehlschleife und vor `do`/`{` (#2832) | `_parseSchrittweite`, `_isSoftKw(cur, "step")` |
@@ -1073,8 +1073,10 @@ Statement           = Block
    Grenzen -- sie sind der Vertrag, nicht Zufall:
    - `pool` braucht `import std.alloc;`; sonst meldet sema es.
    - Ein Zeiger aus der Arena ist nach dem Blockende ungueltig (Arena-Vertrag).
-   - Erfasst wird nur alloc()/allocZeroed(); `new`, Array-Literale, StrNew und
-     mmap gehen daran vorbei.
+   - Erfasst werden alloc()/allocZeroed() (auch in gerufenen Funktionen) sowie
+     `new`, Array-Literale und StrNew, die im Block selbst stehen (#3432). Was
+     eine gerufene Funktion per `new`/Literal/StrNew anlegt, und jedes mmap,
+     geht daran vorbei.
    - Der Block darf nicht per return, throw, `?` oder break/continue aus einer
      Schleife AUSSERHALB des Blocks verlassen werden -- sema weist es ab, statt
      die Arena zu verlieren. break/continue in einer Schleife INNERHALB des
@@ -1085,8 +1087,9 @@ Statement           = Block
      Programm mit `pool` merkt sich jedes try den Stand der Pool-Kette
      (AllocPoolStand) und gibt am Landepunkt zurueck, was danach angelegt wurde
      (AllocPoolZurueck, #3423; tests/pool_reste_3423_test.sh).
-   - Prozessweit, nicht fuer Threads: AllocPoolBeginn bricht ab, wenn schon ein
-     Thread gestartet wurde.
+   - Je Faden (#3477, Linux x86-64/arm64/riscv64): jeder Faden sieht nur seine
+     eigenen Bloecke. Auf den anderen Zielen bricht AllocPoolBeginn ab, wenn
+     schon ein Thread gestartet wurde.
    - Ziele ohne Freigabe weisen den Block laut ab: wasm32 (Bump-Heap) und lyxos
      (munmap ohne Wirkung); i386/arm32 kennen panic nicht, das AllocPoolBeginn
      braucht. Bis 1.3.5H war es auf x86/lyxos ein wirkungsloser Block und brach
@@ -1641,10 +1644,12 @@ CastExpr            = PostfixExpr [ ( "as" | "as" "?" | "is" ) Type ] ;
 PostfixExpr         = PrimaryExpr { PostfixSuffix } ;
 
 PostfixSuffix       = IndexSuffix
+                    | SliceSuffix
                     | SafeIndexSuffix
                     | FieldSuffix
                     | SafeFieldSuffix
-                    | ErrorPropSuffix ;
+                    | ErrorPropSuffix
+                    | NonNullSuffix ;
 
 (* Ein Aufruf haengt am NAMEN, nicht an einem beliebigen Ausdruck: `f(a, b)`
    und `f<T>(a, b)` sind Primaerausdruecke. Ein Aufruf ueber einen indizierten
@@ -1658,11 +1663,48 @@ GenericCallExpr     = Ident "<" TypeArgList ">" "(" [ ArgList ] ")" ;
 
 IndexSuffix         = "[" Expr "]" ;
 
-(* #3168: In der Indexposition steht ein EINZELNER Ausdruck. `a[2..8]` ist kein
-   Teilbereich -- `..` gibt es als Bereichsmuster im match, am Bereichstyp und
-   rechts von `in`. Bis 1.3.4D nahm der Parser den Bereich an: x86 las
-   `a[8]`, arm64 und riscv stuerzten ab. sema meldet ihn jetzt, auch in der
-   offenen Form `a[2..]`. Teilbereiche ohne Kopie fehlen (#3169). *)
+SliceSuffix         = "[" Expr ".." Expr "]" ;
+
+(* Vorrang: `Expr` schliesst den Bereich `lo..hi` ein. Ist der Ausdruck in den
+   Klammern ein geschlossener Bereich, gilt `SliceSuffix`, sonst `IndexSuffix`.
+
+   `a[lo..hi]` (#3169) ist eine ANSICHT auf das Array `a`, keine Kopie. Die
+   offenen Formen `a[lo..]` und `a[..hi]` gibt es nicht. Bis 1.3.4D nahm der
+   Parser den Bereich als Index an: x86 las `a[8]`, arm64 und riscv stuerzten
+   ab (#3168).
+
+   Typ und Aufruf: die Unit muss `std.ansicht` importieren. Der Typ ist
+   `Ansicht<T>`; der Name ist dafuer reserviert.
+
+       var teil: Ansicht<int64> := data[2..8];   // Laenge 7
+       fn verarbeite(d: Ansicht<int64>) { d[0] := 1; }
+       verarbeite(data[2..8]);
+
+   Regeln:
+   - Die Grenzen sind EINSCHLIESSLICH, wie bei `case 0..9` und `int64 range`.
+     `a[2..2]` hat ein Element.
+   - Konstante Grenzen prueft der Compiler: untere Grenze negativ, obere unter
+     der unteren, obere ausserhalb eines Arrays fester Groesse sind Fehler.
+   - Unter `--runtime-checks` pruefen x86-64, arm64 und riscv64 die Erzeugung
+     (`lo >= 0`, `hi >= lo`, `hi < len(a)`) UND den Zugriff `teil[i]` gegen die
+     Laenge der Ansicht. Meldung "index out of bounds", rc 1. Ohne den Schalter
+     wird nicht geprueft; eine verdrehte Grenze ergibt dann die Laenge 0.
+     `@bounds_check` wirkt auf den Zugriff nur auf x86-64 und auf die
+     Erzeugung gar nicht.
+   - Lesen und Schreiben wirken auf das Array. Aliasfreiheit ist NICHT
+     zugesichert: zwei Ansichten duerfen sich ueberlappen.
+   - Schrittweite ist 1 (Verallgemeinerung: std.ndarray, #2905).
+   - Ein eigener Typ namens `Ansicht` ist ein Fehler; `?[`, `cap` und `dispose`
+     gehen auf einer Ansicht nicht.
+   - `a` ist eine benannte Array-Variable oder ein Array-Parameter; T ist eine
+     Ganzzahl, f64, bool, char oder pchar. Nicht: pchar als Basis, Map,
+     `parallel Array`, Felder, Ansicht einer Ansicht, globale Ansicht.
+   - Eine Ansicht braucht die Typangabe, wird nicht neu zugewiesen, nicht in
+     Feld oder Element abgelegt und waechst nicht (`push`/`pop`).
+   - Lebensdauer: `return` einer Ansicht auf ein lokales Array ist ein Fehler,
+     auch ueber eine Variable oder einen Aufruf, der die Ansicht durchreicht.
+     Weitere Wege (roher Zeiger `teil.daten`, Array waechst nach der Erzeugung)
+     prueft niemand. *)
 
 SafeIndexSuffix     = "?[" Expr "]" ;
 
@@ -1696,6 +1738,13 @@ SafeFieldSuffix     = "?." Ident ;
    Typ (Nullable-Suffix) oder als Pipe-Platzhalter steht nie hinter einem
    Ausdruck und erreicht diese Regel nicht. *)
 ErrorPropSuffix     = "?" ;
+
+(* `x!` (#2830): Non-Null-Assertion, Bedeutung in §20.3. Der Suffix folgt
+   einem Ausdruck, das praefix-unaere `!` steht davor -- beide Stellen
+   schliessen sich aus. `!=` ist ein eigenes Token und wird zuerst erkannt
+   (`x != y` ist der Vergleich); das Wort `not` ist kein Suffix. In ConstExpr
+   gibt es `x!` nicht. *)
+NonNullSuffix       = "!" ;
 
 PrimaryExpr         = Literal
                     | SelfExpr
@@ -1908,6 +1957,10 @@ NewExpr             = "new" Type "(" [ ArgList ] ")"
    vergessene Feld die Pruefung auf 0. #1848 macht die Zusicherung
    verbindlich; der lyxos-Zweig nullt seither selbst.
 
+   Ausnahme (#3476): hat die Klasse `T` Methoden (eigene oder geerbte), traegt
+   bei `new T[n]` jeder Slot ein frisches, genulltes Objekt ohne `Create`, wie bei
+   `[N]T`.
+
    Auf freistehenden Zielen (arm-cm…, esp32…) gibt es `new` NICHT: kein
    Betriebssystem, kein Allokator, keine Quelle fuer Speicher, der den Aufruf
    ueberlebt. Der Uebersetzer meldet das (#1783 fuer arm-cm, #1848 fuer
@@ -2049,7 +2102,7 @@ Whether a construct is compile-time evaluable is a semantic decision.
 |    13 | `**`                                                       | Right         |
 |    14 | unary `+`, unary `-`, `!`, `not`, `~`                      | Right         |
 |    15 | `as`, `is`                                                 | Left          |
-|    16 | call, generic call, index, safe index, field access, safe field access | Left |
+|    16 | call, generic call, index, safe index, field access, safe field access, postfix `?`, postfix `!` | Left |
 
 `**` steht zwischen `*` und den unaeren Operatoren: `2 * 3 ** 2` ist `2 * 9`,
 `-2 ** 2` dagegen `(-2) ** 2` = 4. Die zweite Festlegung ist die, die der
@@ -2097,12 +2150,37 @@ ABI layout rules
 packed and flat struct memory layout
 range-type runtime checking
 unit-type conversion semantics
-overflow behavior
-nullability type rules
+overflow behavior (festgelegt in 20.3)
+nullability type rules (Vorgabe in 20.3)
 visibility and module export rules
 default parameter value evaluation order and scoping
 named argument resolution when callee is an imported or builtin function
 ```
+
+## 20.0 Rueckgabepfad (#3415, #3484)
+
+Betroffen sind Funktionen, Methoden und Lambdas mit einem Rueckgabetyp ungleich
+`void`, auch mit einem generischen `T`. Kann der Rumpf sein Ende **sicher**
+erreichen, meldet der Compiler einen Fehler. Erreicht der Rumpf sein Ende nie,
+ist hinter dieser Stelle kein `return` noetig.
+
+In diesen Faellen ist der Pfad unklar:
+
+- Er fuehrt durch einen `asm`-Block.
+- Er fuehrt durch eine Schleife mit nicht konstanter Bedingung, die `return`
+  oder `throw` enthaelt.
+- Er fuehrt durch ein `match` ohne `case _`, dessen Zweige alle enden.
+- Er fuehrt hinter den Aufruf einer Funktion derselben Unit, die nie normal
+  zurueckkehrt.
+
+Ein unklarer Pfad ist nur bei einem generischen Rueckgabetyp `T` und bei
+Lambdas eine Warnung (W010, auch ohne `--lint`).
+
+Bei allen anderen Rueckgabetypen bleibt die Regel von #3415. Schleifen und
+Aufrufe gelten dort als fortlaufend, das ist also ein Fehler. Ein Rumpf ganz
+ohne Ausgang (`return`, `throw`, `panic`, `exit`) ist ebenfalls ein Fehler.
+Ein `asm`-Block oder ein `match` ohne `case _` mit `return` wird nicht
+abgewiesen; `--lint` meldet dort W010.
 
 ## 20.1 Bekannte Abweichungen zwischen Grammatik und Compiler
 
@@ -2126,10 +2204,12 @@ Einzelbefunde sind dort verlinkt.
 | `&x` (Adress-Operator) | 15 | Gibt es nicht. Ein Ausgabeparameter wird als Zelle uebergeben (`alloc(8)`, danach `peek64`). (#1061) |
 | Builtin-Name in einer IMPORTIERTEN Unit | 15.4 | **Erledigt** seit 1.2.15A: auf x86, arm64 und riscv gewinnt der Builtin (Ausnahmen #1311 und lyxos, siehe 15.4). Bis 1.2.14C nahm der IR-Weg fuer einen Teil der Namen die Unit-Funktion. (#2082, #2103) |
 | Aufruf ueber indizierten Ausdruck | 15 | `handlers[0](a)` ist kein Aufruf -- ein Aufruf haengt am NAMEN. Wird abgewiesen; ein Funktionszeiger wird zuerst einer Variablen zugewiesen. (#1053) |
-| Nullable-Suffix, Pruefung | 7 | `T?` wird geparst und am Typknoten vermerkt, loest aber KEINE zusaetzliche Pruefung aus: ein nicht-nullbarer Typ nimmt weiterhin `null` an, und ein nullbarer wird ohne `?.` ungeprueft dereferenziert. Das Suffix dokumentiert die Absicht, es erzwingt sie nicht. `?.` dagegen prueft zur Laufzeit. (#1092) |
+| Nullable-Suffix, Reichweite der Pruefung | 7 | **Umgesetzt** mit #2830 (Regeln in 20.3); bis 1.3.7B pruefte `T?` nichts. Grenzen: Felder und Methoden IMPORTIERTER Klassen (aus Sicht der rufenden Unit), Aliase, Funktionszeiger-Typen und Builtin-Argumente gelten als unbestimmt (keine Meldung). Eine Verengung eines Feldpfads oder einer Modulvariablen hebt nur eine sichtbare Zuweisung auf, kein Aufruf und kein Alias unter anderem Feldnamen. (#1092, #2830) |
 | Struktur-Literal als Wert | 15 | `P { t: 1, f: 0 }` gibt es nur als MUSTER (§14, StructPattern), nicht als Ausdruck: `var p: P := P { t: 1 };` wird mit "expected expression" abgewiesen. Ein struct-Local wird ohne Initialisierer angelegt und feldweise gefuellt. Die Asymmetrie ist festgehalten, nicht behoben. (#1104) |
 | Attribute ohne Nachweis | 4 | `@critical` wird geparst, in seiner Argumentform geprueft und am Knoten vermerkt -- der Compiler weist die Zusicherung aber **nicht** nach. `@dal` ist seit 1.3.3C (#2918) NICHT mehr darunter: die Stufe steht am Knoten, und die Aufrufkette wird dagegen gehalten (Stufe A und B verlangen einen durchgaengig eingestuften Pfad; kein Ziel darf weniger streng eingestuft sein als sein Aufrufer). Nicht geprueft wird die RICHTIGKEIT der Einstufung -- die kommt aus der System-Sicherheitsbewertung (ARP4754A/ARP4761), nicht aus dem Code. Keine TMR-Verifikation. `@stack_limit` (seit 1.0.14K, #1138), `@wcet` (seit 1.0.14L, #1139), `@flight_crit` (seit 1.0.14M, #1140) und `@integrity` (seit 1.1.15A, #1878) sind NICHT mehr darunter. Sie sind seit #1099 nicht mehr stumm: jedes Vorkommen meldet den fehlenden Nachweis. Wer die Annotation setzt, bekommt sie also als Vermerk, nicht als Beweis. Unbekannte Attributnamen und falsche Argumentformen werden abgewiesen. |
-| Typtest `is`, Reichweite | 15 | Zur LAUFZEIT geprueft wird nur gegen eine Klasse MIT Methoden -- nur die traegt einen Typzeiger. Eine Klasse OHNE Methode bekommt struct-Layout und damit keine VMT; dort ist die Antwort der statisch bekannte Vererbungsweg (plus `null`-Probe), und ein zur Laufzeit eingelagerter anderer Typ waere nicht zu sehen. Wo der statische Typ des Empfaengers nicht bestimmbar ist oder der genannte Typ weder Klasse noch eingebauter Typ ist (Alias, Generik), MELDET der Compiler das, statt `false` zu liefern. (#1094) |
+| Typtest `is`, Reichweite | 15 | Zur LAUFZEIT geprueft wird gegen eine Klasse mit Typzeiger: Klassen mit Methoden und seit #3475 jede Klasse einer Vererbungskette, sobald das Programm ein `as` auf eine Klasse dieser Art enthaelt (sonst bleibt das Layout unveraendert). Eine Klasse OHNE Methode und ausserhalb davon bekommt struct-Layout und damit keine VMT; dort ist die Antwort der statisch bekannte Vererbungsweg (plus `null`-Probe), und ein zur Laufzeit eingelagerter anderer Typ waere nicht zu sehen. Wo der statische Typ des Empfaengers nicht bestimmbar ist oder der genannte Typ weder Klasse noch eingebauter Typ ist (Alias, Generik), MELDET der Compiler das, statt `false` zu liefern. (#1094) |
+| Cast `as` auf eine Klasse | 15 | `x as K`, wobei K eine Klasse mit Typzeiger ist (Methoden oder Vererbungskette; methodenlose Kettenklassen behalten ihr Verhalten ohne `new` und bekommen nur die Kennung) und x eine Klasse oder ein Interface, das nicht selbst schon K oder ein Nachfahre ist, wird zur LAUFZEIT geprueft (immer, ohne Schalter): ist das Objekt kein K, bricht das Programm mit `invalid cast` und rc 1 ab. `null` bleibt `null`. NICHT geprueft: Quellen ohne Klassentyp (`int64`, `pchar`), Interface-Ziele, Ziele ohne Typzeiger und die Zielplattformen xtensa/arm-cm (dort still, wie bei `pop`). Vorher schrieb der falsche Downcast still in ein fremdes Objekt (#3475). |
+| `pop` auf leerem Array | 15 | `pop(a)` bzw. `a.pop()` auf einem leeren oder nie angelegten dynamischen Array bricht immer (ohne Schalter) mit `pop from empty array` und rc 1 ab; bis 1.3.7B lieferte es still 0. Ausgenommen die Ziele xtensa/arm-cm (dort weiter 0) (#3478). |
 | Doppelte Mitglieder | 9 | Seit 1.1.3G (#1668): zwei gleichnamige Mitglieder in DERSELBEN Klasse werden abgewiesen — zwei Methoden, zwei Felder, oder ein Feld und eine Methode. Lyx kennt keine Ueberladung, es koennte also nur eines gelten. Die Meldung nennt beide Zeilen. In verschiedenen Klassen ist derselbe Name erlaubt, ebenso `override` in einer Ableitung. Fuer freie Funktionen auf Modulebene gilt dasselbe seit #1135. |
 | `ClassName()` | 15 | Seit 1.1.3D (#1670): `obj.ClassName()` liefert den Klassennamen als `pchar`. Bei einer Klasse MIT Methoden dynamisch ueber den Typzeiger — eine als Basisklasse deklarierte Variable meldet die tatsaechliche Klasse. Eine Klasse OHNE Methoden traegt keinen Typzeiger; dort ist es der statische Name. Ein Empfaenger ohne bestimmbaren Klassentyp wird gemeldet. Weitergehende Typinformation zur Laufzeit (Feld- und Methodennamen) gibt es NICHT. |
 | `static` an Feldern | 9 | `static fn` gibt es (Aufruf ueber den Typnamen, `self` darin abgewiesen). `static` an einem FELD wird abgewiesen: der Zugriff hiesse `A.v`, und diese Schreibweise bezeichnet in Lyx bereits den Byte-OFFSET des Feldes -- std/string.lyx nutzt sie so (`StringBuilder.capacity`). Welche Bedeutung gelten soll, ist eine Sprachentscheidung. Eine Klassenkonstante wird als `con` auf Modulebene geschrieben. (#1090) |
@@ -2146,7 +2226,7 @@ Einzelbefunde sind dort verlinkt.
 | `@stack_limit`, Nachweis | 4 | Die Schranke wird in BYTES angegeben und in zwei Teilen geprueft: der Codegen haelt die RAHMENGROESSE der Funktion dagegen (er kennt sie, wenn er `sub rsp, imm32` patcht), und eine Funktion mit dem Attribut darf nicht rekursiv sein -- ohne nachweisbare Aufruftiefe ist der Gesamtverbrauch unbeschraenkt. Der Aufrufgraph erkennt auch INDIREKTE Zyklen. Beides sind harte Fehler. Nicht erfasst: der Verbrauch der AUFGERUFENEN Funktionen (Summe entlang der Aufrufkette) und dynamisch angeforderter Speicher. Zu beachten: ein lokales `[N]T` mit Skalar-Elementen und hoechstens 2048 Byte Nutzlast, das die Funktion nicht verlassen kann (nur `v[i]`, `len(v)`, `dispose v`; kein Argument, keine Rueckgabe, keine Zuweisung, kein `@`, kein Lambda), liegt nach 1.3.5G (#3202) im Rahmen und zaehlt hier mit. Jedes andere Array (gross, `array<T>`, entkommend, mehrdimensional, Struct-Elemente) bekommt weiterhin einen Heap-Block; der Slot haelt den Zeiger, der Rahmen waechst nur um 8 Byte je Variable. Der Heap-Block geht mit `dispose v;` zurueck (munmap, nicht auf win64) und seit #3387 auch OHNE `dispose` am Ende des Blocks, wenn das Array den Rahmen nicht verlaesst (zusaetzlich zu den obigen Formen sind `push(v, x)` und `pop(v)` erlaubt). Bis 1.0.14J war das Attribut ein blosser Vermerk (#1099, #1138). |
 | `@wcet`, Nachweis | 4 | Die Schranke zaehlt ITERATIONEN, nicht Zyklen: eine Zyklenzahl braeuchte ein Mikroarchitekturmodell, jede Zahl in einer Kostentabelle waere erfunden und damit ein Beweisanschein. Gezaehlt wird kumulativ -- eine Schleife mit Schranke B, in deren Rumpf I Iterationen stecken, traegt B * (1 + I) bei; zwei geschachtelte Zehnerschleifen ergeben 110. Abzaehlbar sind `for ... to`/`downto` und `for i in a..b` mit literalen Grenzen, `for i in range(A, B)`, `while (c) limit(N)` (§12) und `while (i < C)` mit literalem Startwert des Zaehlers, konstanter Grenze und GENAU EINER Fortschaltung `i := i + K`, K > 0. Alles andere ist in einer `@wcet`-Funktion ein harter FEHLER, kein stiller Durchlass: berechnete Schleifengrenzen, `repeat/until`, das C-artige `for`, Rekursion (auch indirekt, ueber den Aufrufgraphen) und der Aufruf einer Funktion ohne eigene Schranke. Traegt der Gerufene selbst ein `@wcet`, geht dessen N in die Summe ein. Kostenfrei sind allein die Speicher-Builtins `peek8/16/32/64`, `poke8/16/32/64` und `exit` -- sie erzeugen geradlinigen Code; die Liste steht in `src/frontend/wcet.lyx`. Importierte Funktionen liegen nicht vor und sind damit nicht nachweisbar, `PrintLn` eingeschlossen. Gilt auch fuer METHODEN. Bis 1.0.14K war das Attribut ein blosser Vermerk (#1099, #1139). |
 | `@flight_crit`, Wirkung | 4 | Schaltet die SSE-Ausnahmen fuer *invalid* (MXCSR-Bit 7) und *divide-by-zero* (Bit 9) frei: der Prolog der annotierten Funktion sichert MXCSR und loescht die beiden Masken, der Epilog schreibt den alten Wert zurueck. Eine entstehende NaN und eine Division durch Null loesen damit SIGFPE aus statt still weiterzulaufen; eine Inf aus einem UEBERLAUF dagegen NICHT -- sie setzt Bit 10, und das bleibt maskiert (#2929: bis 1.3.3B sagte dieser Satz "NaN oder Inf" zu und widersprach damit dem Nachsatz im selben Absatz; gemessen gab `1.0e300 * 1.0e300` unter dem Attribut `inf` und Exit 0, waehrend `1.0 / 0.0` mit 134 endete); der Compiler gibt den passenden Handler mit (`__lyx_fc_handler`, eingehaengt in `main`), der `panic: FPU-Ausnahme (NaN/Inf oder Division durch 0) unter @flight_crit in \`NAME\`` meldet und mit 134 endet. Steht beim Eintritt KEINE `@flight_crit`-Funktion auf dem Stapel (der Handler haengt an `main` und faengt jeden SIGFPE des Programms), lautet die Meldung ohne Attributnennung `panic: FPU-Ausnahme (NaN/Inf oder Division durch 0)` -- bis 1.3.3B nannte sie `@flight_crit` mit leerem Namen (#2929). **Reichweite: dynamisch.** MXCSR ist THREAD-Zustand -- ab dem Eintritt gilt der Trap auch fuer alles, was die Funktion RUFT, bis sie zurueckkehrt; ein Maskieren vor jedem Aufruf wuerde die Zusage an der ersten Funktionsgrenze enden lassen. Gilt auch fuer METHODEN. Nicht erfasst: Ueberlauf (Bit 10), Unterlauf (Bit 11) und Ungenauigkeit (Bit 12) bleiben maskiert -- zugesagt sind NaN und Inf, nicht jede IEEE-Ausnahme. Ganzzahlige Division durch 0 (#DE) loest denselben SIGFPE aus und wird vom Handler mitgemeldet; deshalb nennt der Text beide Anlaesse. Bis 1.0.14L war das Attribut ein blosser Vermerk (#1099, #1140). |
-| `@redundant`, Reichweite und Pruefung | 4 | Die Variable wird DREIFACH abgelegt (TMR): drei Zellen hintereinander, Lesen ueber die Mehrheitsentscheidung, Schreiben in alle drei. Der Voter HEILT dabei die Minderheit -- eine verfaelschte Kopie wird ueberstimmt und korrigiert. Gilt seit 1.0.15A auch fuer GLOBALE Variablen (drei Datenzellen im Abstand 4096 Byte, Anfangswert in allen dreien; #2916); bis dahin wirkte das Attribut auf Modulebene gar nicht: acht Byte, kein Voter, kein Hinweis (#1141). Die Adresse-von-Form `@x` liefert die Adresse EINER Kopie und umgeht damit den Voter; ein Schreibzugriff darueber geht beim naechsten Mehrheitsentscheid verloren. Das wird gemeldet -- unter `--verify-tmr` als Fehler, sonst als Warnung. `--verify-tmr` druckt ausserdem die Bilanz (Variablen, gevotete Lesezugriffe, dreifache Schreibzugriffe, Umgehungen) und schlaegt mit Exit 1 fehl, sobald ein Zugriff am Voter vorbeigeht; eine Bilanz ohne Fehlschlag waere nur ein Bericht. Ausdruecklich NICHT zugesagt (#2916): Lokale Kopien liegen im Rahmen weiterhin direkt hintereinander (rbp-16, rbp-8, rbp+0); ein Speicherdefekt, der zwei benachbarte Bytes trifft, kann dort zwei Kopien zugleich verfaelschen. Eine Trennung wuerde die Rahmengroesse aendern, die `@stack_limit` zusagt. `is_tmr(x)` (#2909): eine Konstante zur Uebersetzungszeit, 1 fuer eine @redundant-Variable, sonst 0; x muss ein Bezeichner sein, ein Ausdruck wird laut abgelehnt. `tmr_upgrade(x);` (#2909) macht eine lokale skalare Variable nachtraeglich zu @redundant: eine Anweisung auf Oberebene des Funktionsrumpfs, nur x86-64, nicht in Schleife oder Zweig, nicht bei `@x` auf die Variable. Ab dieser Stelle liegen drei Kopien im Rahmen, der alte Platz ist durch den Namen nicht mehr erreichbar. Globale Variablen werden nicht hochgestuft, Die Pruefung ungeschuetzter Weitergabe ist unter `--verify-tmr` umgesetzt (#2909 Abnahme 3, ohne Typattribut): `return k;` und jeder Aufruf mit dem blossen Namen als Argument sind ein Fehler mit Quellzeile (Exit 1); `is_tmr` und `tmr_upgrade` sind ausgenommen. Ohne den Schalter wird nichts davon geprueft. Globale Variablen werden nicht hochgestuft. `TmrGekippt()` (#2911): Anzahl der globalen @redundant-Variablen mit abweichenden Kopien, nur lesend (keine Heilung, kein Zaehler); nur x86, auf arm64/riscv laut abgelehnt. |
+| `@redundant`, Reichweite und Pruefung | 4 | Die Variable wird DREIFACH abgelegt (TMR): drei Zellen hintereinander, Lesen ueber die Mehrheitsentscheidung, Schreiben in alle drei. Der Voter HEILT dabei die Minderheit -- eine verfaelschte Kopie wird ueberstimmt und korrigiert. Gilt seit 1.0.15A auch fuer GLOBALE Variablen (drei Datenzellen im Abstand 4096 Byte, Anfangswert in allen dreien; #2916); bis dahin wirkte das Attribut auf Modulebene gar nicht: acht Byte, kein Voter, kein Hinweis (#1141). Die Adresse-von-Form `@x` liefert die Adresse EINER Kopie und umgeht damit den Voter; ein Schreibzugriff darueber geht beim naechsten Mehrheitsentscheid verloren. Das wird gemeldet -- unter `--verify-tmr` als Fehler, sonst als Warnung. `--verify-tmr` druckt ausserdem die Bilanz (Variablen, gevotete Lesezugriffe, dreifache Schreibzugriffe, Umgehungen) und schlaegt mit Exit 1 fehl, sobald ein Zugriff am Voter vorbeigeht; eine Bilanz ohne Fehlschlag waere nur ein Bericht. Ausdruecklich NICHT zugesagt (#2916): Lokale Kopien liegen im Rahmen weiterhin direkt hintereinander (rbp-16, rbp-8, rbp+0); ein Speicherdefekt, der zwei benachbarte Bytes trifft, kann dort zwei Kopien zugleich verfaelschen. Eine Trennung wuerde die Rahmengroesse aendern, die `@stack_limit` zusagt. `is_tmr(x)` (#2909): eine Konstante zur Uebersetzungszeit, 1 fuer eine @redundant-Variable, sonst 0; x muss ein Bezeichner sein, ein Ausdruck wird laut abgelehnt. `tmr_upgrade(x);` (#2909) macht eine lokale skalare Variable nachtraeglich zu @redundant: eine Anweisung auf Oberebene des Funktionsrumpfs, nur x86-64, nicht in Schleife oder Zweig, nicht bei `@x` auf die Variable. Ab dieser Stelle liegen drei Kopien im Rahmen, der alte Platz ist durch den Namen nicht mehr erreichbar. Sprachregel (#3487): `tmr_upgrade` wirkt nur auf lokale Variablen. Eine globale Variable ist fuer alle Funktionen von Anfang an sichtbar; sie wird deshalb mit `@redundant` deklariert, sonst wird der Aufruf abgelehnt. Die Pruefung ungeschuetzter Weitergabe ist unter `--verify-tmr` umgesetzt (#2909 Abnahme 3, ohne Typattribut): `return k;` und jeder Aufruf mit dem blossen Namen als Argument sind ein Fehler mit Quellzeile (Exit 1); `is_tmr` und `tmr_upgrade` sind ausgenommen. Ohne den Schalter wird nichts davon geprueft. `TmrGekippt()` (#2911): Anzahl der globalen @redundant-Variablen mit abweichenden Kopien, nur lesend (keine Heilung, kein Zaehler); nur x86, auf arm64/riscv laut abgelehnt. |
 | Binaere Operatoren, Typen | 15 | Die Operanden von `+ - * / %` und `^ & \| << >>` werden auf ihre Typen geprueft: `bool` ist dort keine Ganzzahl (`true + 1` ergab 2) und `pchar` kein Rechenwert (`"abc" * 2`). Die Meldung nennt den Operator und beide Typen. ZUGELASSEN bleibt, was die Sprache umgesetzt hat: die VERKETTUNG `pchar + pchar` (der Codegen emittiert dafuer StrConcat), die ZEIGERARITHMETIK `pchar + int64` und `pchar - int64` (auch `int64 + pchar`; `peek8(src + i)` steht im Bestand an 807 Stellen) und die BOOLESCHE ALGEBRA `^`, `&`, `\|` auf zwei Wahrheitswerten. Geurteilt wird nur, wenn BEIDE Typen bestimmt sind. Vergleiche bleiben unberuehrt. (#1143) |
 | `Print`/`PrintLn`, Typbestimmung | 15 | Der Drucker waehlt die Ausgaberoutine zur UEBERSETZUNGSZEIT (`cg_inferPrintType`): Zeichenkette, Gleitkomma, Wahrheitswert, sonst Ganzzahl. Eine VERKETTUNG als Argument fiel bis 1.0.15A durch und wurde als Zahl ausgegeben -- `PrintLn("Wert: " + IntToStr(7))` druckte die Adresse. Die Verkettung selbst war dabei immer richtig; nur ihre Einstufung fehlte (#1143). Ein Aufruf wird seit #1058 ueber den deklarierten Rueckgabetyp beziehungsweise die Liste der Zeichenketten-Builtins eingestuft. |
 | Benannte Argumente, Auswertungsreihenfolge | 15.1 | `F(b: 2, a: 1)` ordnet richtig zu, wertet die Argumente aber in PARAMETERREIHENFOLGE aus, nicht in der geschriebenen. Bei Seiteneffekten in den Argumenten ist das sichtbar. Wo die Deklaration nicht herangezogen werden kann (importiert, extern, variadisch, generisch, Builtin), werden benannte Argumente ABGEWIESEN statt stillschweigend positionell genommen. (#1087) |
@@ -2157,9 +2237,9 @@ Einzelbefunde sind dort verlinkt.
 | Capability-Argumente, Wirkung | 22 | Der Capability-NAME wird geprueft, der ARGUMENTNAME seit 1.0.13C ebenfalls: ein unbekannter Schluessel (`fs.read(pfad: …)`) und ein Argument an einer Capability, die keine nimmt, werden abgewiesen. Gueltige Schluessel: `path` (fs.*, process.exec), `host`/`port` (network.*), `pin` (hardware.gpio), `bus` (i2c/spi), `cs` (spi), `vendor`/`product` (usb). Der WERT wird jedoch **nicht durchgesetzt** — die Sandbox wirkt als Ja/Nein (seccomp-Syscallfilter plus EINE Landlock-Regel fuer `/`), nicht als Beschraenkung auf den genannten Pfad, Rechner oder Port. Der Compiler meldet das an jedem Argument, statt eine Sicherheitszusage vorzutaeuschen, die es nicht gibt (#1108); die Durchsetzung ist als #1173 geführt. Die PortSpec-Bereichsform (`"host":8000-9000`) parst seit 1.0.13C und wird auf Start <= Ende geprueft. |
 | Schmale Ganzzahltypen, Breite | 7 | `intN`/`uintN` mit N < 64 belegen einen vollen 64-Bit-Slot; gekuerzt wird beim SPEICHERN, vorzeichenbehaftet bei `intN`, vorzeichenlos bei `uintN`. Erfasst sind Initialisierung, Zuweisung, Parameter, Rueckgabe, globale Variablen und der `as`-Cast; Strukturfelder liegen ohnehin in ihrer eigenen Breite. Bis 1.0.11D fand die Kuerzung an KEINER dieser Stellen statt (`var a: int8 := 130` ergab 130 statt -126), und `as int8`/`as int16` kuerzten nur in der kurzen Schreibweise (`as i8`) -- #1151. Ein konstanter Wert, der nicht in die Breite passt, wird gekuerzt und seit #3399 mit einer Warnung gemeldet (Bitmuster der Breite wie `int8 := 0xFF` und `uint32 := 0 - 1` bleiben still); nur Konstanten ueber `_constIntOf` (Literal, `con`, `+ - * <<`), nicht 64 Bit. Eine globale Variable mit BERECHNETER Initialisierung bleibt weiterhin still 0 (#1164). Seit #3436 melden auch typisierte `con` (`con X: uint8 := 300;`) und Elemente fester Arrays (`a[1] := 300` bei `var a: uint8[4]`) dieselbe Warnung; Argumente an Methoden und an importierte Funktionen sind noch nicht erfasst (Rest). |
 | Wahrheitswert und Ganzzahl, Umwandlung | 7 | `bool` und `int64` sind in der Typklasse eins und mischen sich. Seit #3224 meldet der Uebersetzer bei Initialisierung, Zuweisung, Argument und Rueckgabe eine Warnung, wenn der Wert ein Bezeichner oder ein Literal ist (`var c: bool := n;`, `var k: int64 := c;`, `var b: bool := 1;`). Gemessen in src/, std/ und tests/ (1804 Dateien): 0 Fundstellen dieser Art. Die BEDINGUNG `if (n)` / `while (n)` mit einer Ganzzahl bleibt ungemeldet: ~6400 Stellen im Bestand, Entscheidung gegen eine Warnung. Ein Ausdruck (Vergleich, Aufruf ohne sicheren Typ) bleibt ebenfalls still; sichere Typbestimmung fehlt dort. Mit `as` ist die Umwandlung ausdruecklich geschrieben und schweigt. |
-| Indexzugriff, Bereichspruefung | 15 | Ein konstanter Index auf eine Variable mit fester Groesse (`int64[N]` oder ein Array-Literal als Initialisierung) wird zur UEBERSETZUNGSZEIT geprueft und ausserhalb der Grenzen abgewiesen -- ohne Schalter. Berechnete Indizes prueft der erzeugte Code nur unter `--runtime-checks`; dann bricht ein Zugriff ausserhalb mit `panic` ab ("index out of bounds"). Der Vergleich ist vorzeichenLOS, ein negativer Index faellt also in denselben Zweig. `@bounds_check(true)` fordert sie umgekehrt AN und wirkt damit auch OHNE `--runtime-checks`; `@bounds_check(false)` schaltet sie im Geltungsbereich ab, auch WENN die Option gesetzt ist -- die Direktive steht naeher am Code. Bis 1.0.13Q war die Direktive nur in der Richtung `false` wirksam: der Vorgabewert stand auf "an", "angefordert" und "nicht gesetzt" waren nicht zu unterscheiden, und `@bounds_check(true)` erzeugte dieselbe Binary wie gar keine Angabe (#1124). NICHT geprueft wird, wo es keine Laenge gibt: roher Zeiger, `pchar`, Array-Parameter und inline liegende Struct-Felder. Bis 1.0.11D emittierte `--runtime-checks` fuer Indizes gar nichts -- der Zugriff las still den Speicher dahinter (#1156). Nur das x86-64-Backend traegt diese Pruefung; die uebrigen Backends kennen `--runtime-checks` insgesamt nicht. |
+| Indexzugriff, Bereichspruefung | 15 | Ein konstanter Index auf eine Variable mit fester Groesse (`int64[N]` oder ein Array-Literal als Initialisierung) wird zur UEBERSETZUNGSZEIT geprueft und ausserhalb der Grenzen abgewiesen -- ohne Schalter. Berechnete Indizes prueft der erzeugte Code nur unter `--runtime-checks`; dann bricht ein Zugriff ausserhalb mit `panic` ab ("index out of bounds"). Der Vergleich ist vorzeichenLOS, ein negativer Index faellt also in denselben Zweig. `@bounds_check(true)` fordert sie umgekehrt AN und wirkt damit auch OHNE `--runtime-checks`; `@bounds_check(false)` schaltet sie im Geltungsbereich ab, auch WENN die Option gesetzt ist -- die Direktive steht naeher am Code. Bis 1.0.13Q war die Direktive nur in der Richtung `false` wirksam: der Vorgabewert stand auf "an", "angefordert" und "nicht gesetzt" waren nicht zu unterscheiden, und `@bounds_check(true)` erzeugte dieselbe Binary wie gar keine Angabe (#1124). NICHT geprueft wird, wo es keine Laenge gibt: roher Zeiger, `pchar`, Array-Parameter. Inline liegende Felder `[N]T` eines Objekts werden seit #3470 geprueft. Bis 1.0.11D emittierte `--runtime-checks` fuer Indizes gar nichts -- der Zugriff las still den Speicher dahinter (#1156). Die Pruefung erzeugen x86-64 und seit #3470 arm64, riscv64, lyxos und wasm32 (Reichweite: 20.3). Die Pruefungen an einer `Ansicht<T>` (Zugriff und Erzeugung, #3169) stehen beim Abschnitt `SliceSuffix`. |
 | Indexzugriff, Elementtyp | 15 | `s[i]` auf einem `pchar` liest bzw. schreibt das BYTE i (Schrittweite 1, Wert 0..255) -- auf allen Zielen und fuer jede Herkunft des pchar: Variable, Parameter, Modulvariable, Konstante, Feld, Literal, `x as pchar`, Aufruf mit pchar-Rueckgabe. Ein Index auf einen SKALAR (`int64`, `bool`, `char`, `f64` ...) hat keine Bedeutung und wird abgewiesen; ein Byte ist `peek8(p + i)` oder `(p as pchar)[i]`, ein Maschinenwort `peek64(p + i * 8)`. Bis 1.2.15A lief der IR-Weg (arm64, riscv, lyxos) fuer pchar mit 8-Byte-Schrittweite, x86 kannte pchar nur als Bezeichner, und `p[i]` mit `p: int64` lieferte auf x86 den Zeiger selbst, im IR-Weg 8 Byte ab p+8i (#2131). |
-| `--runtime-checks`, Reichweite | 4 | Der Schalter prueft die **Sprachkonstrukte**: die Feldgrenze beim berechneten Indexzugriff (Zeile oben), den Nullzeiger und die Division durch Null. Er prueft NICHT die Grenze eines **Rohzugriffs** ueber `peek8/16/32/64` bzw. `poke8/16/32/64`, und er kann es nicht: eine rohe Adresse traegt keine Grenze mit sich. Gemessen mit 1.2.62E und `--runtime-checks`: `feld[i]` mit `i = 9` auf `int64[4]` bricht mit "index out of bounds" ab (rc 1), `peek64(@feld + 9 * 8)` liefert einen Wert aus dem Speicher dahinter, `poke64(@feld + 9 * 8, 4711)` schreibt still daneben, und erst `peek64(0)` bricht ab ("null pointer") -- die NULLpruefung greift bei `peek` also, die BEREICHSpruefung gibt es dort nicht. Das ist fuer systemnahen Lyx die Regel und nicht die Ausnahme: im Compilerkern selbst stehen **10 795** solche Rohzugriffe (`find src -name '*.lyx'`, 146 Dateien, 152 936 Zeilen -- einer je 14 Zeilen), gegenueber 5 `asm`-Bloecken. Deshalb traegt die Selbstbau-Fixpunktpruefung (gen2 == gen3, `make singularity`) hier so viel Gewicht: sie ist das Mittel, das diese Zugriffsform ueberhaupt erfasst, und zwar vollstaendig und bytegenau. Eine pruefbare Form, die Basis und Laenge zusammen fuehrt, waere ein Sprachvorhaben und gibt es nicht (#2956). |
+| `--runtime-checks`, Reichweite | 4 | Der Schalter prueft die **Sprachkonstrukte**: die Feldgrenze beim berechneten Indexzugriff (Zeile oben), den Nullzeiger und die Division durch Null. Er prueft NICHT die Grenze eines **Rohzugriffs** ueber `peek8/16/32/64` bzw. `poke8/16/32/64`, und er kann es nicht: eine rohe Adresse traegt keine Grenze mit sich. Gemessen mit 1.2.62E und `--runtime-checks`: `feld[i]` mit `i = 9` auf `int64[4]` bricht mit "index out of bounds" ab (rc 1), `peek64(@feld + 9 * 8)` liefert einen Wert aus dem Speicher dahinter, `poke64(@feld + 9 * 8, 4711)` schreibt still daneben, und erst `peek64(0)` bricht ab ("null pointer") -- die NULLpruefung greift bei `peek` also, die BEREICHSpruefung gibt es dort nicht. Das ist fuer systemnahen Lyx die Regel und nicht die Ausnahme: im Compilerkern selbst stehen **10 795** solche Rohzugriffe (`find src -name '*.lyx'`, 146 Dateien, 152 936 Zeilen -- einer je 14 Zeilen), gegenueber 5 `asm`-Bloecken. Deshalb traegt die Selbstbau-Fixpunktpruefung (gen2 == gen3, `make singularity`) hier so viel Gewicht: sie ist das Mittel, das diese Zugriffsform ueberhaupt erfasst, und zwar vollstaendig und bytegenau. Eine pruefbare Form, die Basis und Laenge zusammen fuehrt, gab es bis 1.3.7B nicht (#2956); seit #3169 ist das fuer Ausschnitte eines Arrays die `Ansicht<T>` (siehe `SliceSuffix`). Fuer rohe Adressen gibt es sie weiterhin nicht. |
 | Bereichstyp, Pruefzeitpunkt | 7 | `type X = int64 range LO..HI;` wird geprueft, wo ein Wert den Typ ANNIMMT: Initialisierung, Zuweisung (lokal wie global), Parameter, Rueckgabe und Strukturfeld -- bei Funktionen wie bei Methoden. Steht der Wert zur UEBERSETZUNGSZEIT fest (Literal, `con`, konstanter Ausdruck), meldet der Compiler ihn dort (#1082); sonst prueft der erzeugte Code zur Laufzeit und bricht mit `panic` ab (#1097). Die Laufzeitpruefung haengt NICHT an `--runtime-checks`: der Bereich ist der einzige Inhalt dieses Typs. Grenzen sind einschliesslich, der Vergleich vorzeichenbehaftet. Nicht erfasst: ein Wert, der ueber einen `as`-Cast oder einen Zeiger am Typ vorbei geschrieben wird. |
 
 Behoben seit der letzten Fassung dieses Abschnitts und daher hier entfallen:
@@ -2201,6 +2281,79 @@ gehoert aufgeschrieben: Schweigen liest sich an dieser Stelle wie eine Zusage
 Die Anforderungen, gegen die sich die Safety-Mittel einzeln pruefen lassen,
 stehen in `doc/anforderungen-safety.md` (#2921).
 
+## 20.3 Verhalten bei Null-, Grenz- und Randfaellen (#3460)
+
+Die Tabelle gilt für x86-64, arm64 und riscv64 unter Linux. Für die anderen
+Ziele legt sie nichts fest. Die Laufzeitprüfungen erzeugt der Compiler auch für lyxos und
+wasm32. lyxos und wasm32 sind nicht Teil des Differenztests. wasm32 bricht mit
+`unreachable` ab, der Meldungstext erscheint dort nicht. Für xtensa, arm-cm und
+die 32-Bit-Linux-Ziele warnt der Compiler, dass er die Prüfungen nicht erzeugt.
+Ein nie angelegtes dynamisches Feld ist leer: Ein Indexzugriff darauf meldet
+`index out of bounds`, nicht `null pointer`.
+
+„definiert" bedeutet: Jedes der drei Ziele zeigt dieses Verhalten, mit `-O0`
+und mit `-O2`. „undefiniert" bedeutet: Ein Programm darf sich nicht darauf
+verlassen. „Ist" nennt Abweichungen; das Issue dazu steht dabei.
+
+Die Meldungen der Laufzeitprüfungen gehen nach stderr.
+
+| Fall | Verhalten | x86-64 | arm64 | riscv64 |
+|---|---|---|---|---|
+| Feld lesen oder schreiben über `null`, ohne Schalter | definiert: SIGSEGV, rc 139 | ja | ja | ja |
+| Methode auf `null`, die `self` liest oder `virtual` ist, ohne Schalter | definiert: SIGSEGV, rc 139 | ja | ja | ja |
+| Nichtvirtuelle Methode auf `null`, die `self` nicht anfasst | undefiniert (läuft heute auf allen drei Zielen) | - | - | - |
+| `pchar`-Index über `null`, ohne Schalter | definiert: SIGSEGV, rc 139 | ja | ja | ja |
+| `x!` mit `x` gleich `null` (#2830) | definiert: `null assertion failed`, rc 1 | ja | ja | ja |
+| Null-Dereferenzierung (Feld, Methode mit `self`, Index) mit `--runtime-checks` | definiert: `null pointer`, rc 1 | ja | ja | ja |
+| `peek*`/`poke*` auf Adresse 0 mit `--runtime-checks` | definiert: `null pointer`, rc 1 | ja | ja | ja |
+| Index außerhalb des Feldes mit `--runtime-checks` oder `@bounds_check(true)` | definiert: `index out of bounds`, rc 1 | ja | ja | ja |
+| Index außerhalb des Feldes ohne Prüfung | undefiniert | - | - | - |
+| Ganzzahlige Division oder Modulo durch 0, ohne `--runtime-checks` | definiert: SIGFPE, rc 136 | ja | ja | ja |
+| `MIN / -1` und `MIN % -1` (64 Bit), ohne `--runtime-checks` | definiert: SIGFPE, rc 136 | ja | ja | ja |
+| Division oder Modulo durch 0 mit `--runtime-checks` | definiert: `division by zero`, rc 1 | ja | ja | ja |
+| `MIN / -1` mit `--runtime-checks` | definiert: `lyxc: division overflow`, rc 1 | ja | ja | ja |
+| Division durch 0 und `MIN / -1` in einem Konstantenwert (`con`) | definiert: Übersetzungsfehler | ja | ja | ja |
+| Überlauf von `+`, `-`, `*` ohne `@overflow_check` | definiert: Zweierkomplement-Umlauf | ja | ja | ja |
+| Schiebeweite < 0 oder >= 64 | definiert: Weite modulo 64 | ja | ja | ja |
+| Variable ohne Startwert (lokal, global, Objektfeld) | definiert: 0, `false`, `null` | ja | ja | ja |
+| Auswertungsreihenfolge: Operanden, Aufruf mit höchstens 6 Argumentwörtern (`self` zählt mit) | definiert: links nach rechts | ja | ja | ja |
+| Auswertungsreihenfolge bei `a[i] := v` | definiert: erst `v`, dann `i` | ja | ja | ja |
+| Auswertungsreihenfolge bei mehr als 6 Argumentwörtern | undefiniert (gemessen: x86-64 wertet ab dem 7. Wort zuerst aus) | - | - | - |
+| Rohzugriff `peek*`/`poke*` | undefiniert bei ungültiger Adresse; ohne Prüfung. Prüfbare Form: #3169 | - | - | - |
+
+Regeln für den Optimierer:
+
+- Er entfernt keinen Zugriff, der abbrechen würde, auch wenn niemand das
+  Ergebnis liest (#3461).
+- Er entfernt und faltet keine Division, die abbrechen würde.
+
+Regeln für `T` und `T?` (#2830):
+
+- `T?` ist an Referenztypen zulässig (Klasse, `pchar`, Array, Alias eines
+  Funktionstyps). An `bool`, Ganzzahl, Gleitkomma, `char`, Enum und
+  Wert-Struct ist es ein Übersetzungsfehler: dort gibt es kein `null`. In
+  `fn(): R?` gehört das `?` zu `R`; ein nullbarer Funktionswert braucht den
+  Alias (`type Cb = fn(): R; var f: Cb?`).
+- `null` und ein `T?`-Wert in einen Typ `T` sind Übersetzungsfehler
+  (Deklaration, Zuweisung, Rückgabe, Argument, Vorgabewert).
+  `e as T` ist der ausdrückliche Weg ohne Prüfung.
+- Feldzugriff, Index und Methodenaufruf auf `T?` sind Übersetzungsfehler.
+  Erlaubt sind `?.` (nur Felder), `??`, `x!` und die Verengung.
+- `a?.f` auf ein Referenz-Feld hat den Typ `FeldTyp?`, `a?[i]` auf
+  Referenz-Elemente ebenso.
+- `x!` behauptet, dass `x` nicht `null` ist. Ist er `null`, bricht das
+  Programm mit `null assertion failed` und rc 1 ab (x86-64, arm64, riscv64,
+  lyxos), unabhängig von `--runtime-checks`; auf wasm32 ist es `unreachable`
+  (die Laufzeit wirft, keine Meldung, wie bei `panic`). Für `@wcet` zählt `x!` wie jeder
+  Ausdruck ohne Schleife.
+- Verengung gilt für eine Variable, einen Parameter oder einen Feldpfad
+  (`a.b`): im then-Zweig von `x != null`, rechts von `&&`, im Rumpf von
+  `while x != null`, und nach `if x == null { return }` (ebenso `throw`,
+  `break`, `continue`, `panic`, `exit`). `||` wirkt entsprechend für die
+  falsche Seite. `match` verengt nicht.
+- Eine Zuweisung eines möglicherweise `null`en Werts hebt die Verengung auf,
+  in einer Schleife ab deren Kopf. Ein nachweislich vorhandener Wert verengt.
+
 # 21. Grammar Completeness Checklist
 
 ```text
@@ -2225,6 +2378,9 @@ The expression grammar is precedence ordered.
 The constant-expression grammar mirrors runtime expression precedence.
 
 The nullable type suffix is limited to one "?".
+
+The postfix non-null assertion "!" (#2830) follows an expression, the prefix
+"!" precedes one; "!=" is matched first. ConstExpr has no postfix "!".
 
 The lexer disambiguates ".", "..", "...", "?", "??", "?.", "?[", "|", "|>", "|~",
 "*", "**", "*|", "+", "+|", "-", "-|", "<<", "<<<", ">>", and ">>>".

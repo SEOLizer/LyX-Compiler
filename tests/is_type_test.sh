@@ -223,7 +223,7 @@ fn main(): int64 {
 out "null ist kein T und stuerzt nicht ab" 'import std.io;
 type A = class { v: int64; };
 fn main(): int64 {
-    var a: A := null;
+    var a: A := null as A;
     if (a is A) { PrintLn("wahr"); } else { PrintLn("falsch"); }
     PrintLn("weiter");
     return 0;
@@ -379,7 +379,7 @@ fn main(): int64 {
     if (mk() is A) { PrintLn("1"); } else { PrintLn("0"); }
     if (mk() is B) { PrintLn("1"); } else { PrintLn("0"); }
     PrintLn(IntToStr(n));
-    var nb: B := null;
+    var nb: B := null as B;
     if (nb is A) { PrintLn("1"); } else { PrintLn("0"); }
     return 0;
 }' '1

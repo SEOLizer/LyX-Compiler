@@ -153,7 +153,7 @@ lauf "#1619: Lazy-Init ueber eine globale Klassenvariable" \
 gebaut
 7' 'import std.io;
 type T = class { tag: int64; }
-var g: T := null;
+var g: T := null as T;
 fn Hol(): T {
   if (g == 0) { PrintLn("null"); g := new T(); g.tag := 7; PrintLn("gebaut"); }
   return g;
@@ -164,7 +164,7 @@ lauf "#1619: lokale Klassenvariable mit null beginnt bei null" \
 'lokal null' 'import std.io;
 type T = class { tag: int64; }
 fn main(): int64 {
-  var l: T := null;
+  var l: T := null as T;
   if (l == 0) { PrintLn("lokal null"); } else { PrintLn("lokal NICHT null"); }
   return 0;
 }'

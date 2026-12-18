@@ -2,7 +2,7 @@
 
 > A self-hosting systems programming language focused on native code generation, predictable performance, minimal runtime dependencies, and built-in capability-based security.
 
-![Version](https://img.shields.io/badge/version-v1.3.7B-blue)
+![Version](https://img.shields.io/badge/version-v1.3.7C-blue)
 ![Status](https://img.shields.io/badge/status-self--hosting-success)
 ![Platform](https://img.shields.io/badge/linux-x86__64-success)
 ![Platform](https://img.shields.io/badge/linux-arm64-success)
@@ -559,7 +559,7 @@ Two binary formats are used:
 
 | Format | Magic | Purpose |
 |--------|-------|---------|
-| **LBF-IR** | `LBF\0` | IR opcode bytecode — emitted via `--emit=lbf` (for testing/simulation) |
+| **LBF-IR** | `LBF\0` | IR opcode bytecode — emitted via `--emit=lbf` (no interpreter ships with the compiler) |
 | **LBF-Nativ** | `LYX!` | Native x86-64/ARM64 machine code, 4 KB page-aligned, CRC32C-protected blocks — production format. A native loader (`lbf_run`) validates and executes a `LYX!` file in-process (mmap RWX + jump, no ELF intermediate). |
 
 ### Implementation Status
@@ -568,7 +568,7 @@ Two binary formats are used:
 
 | Area | Work Packages | Status |
 |------|---------------|--------|
-| LBF-IR serialiser + interpreter (`lbf_run`) | LX-00, LX-24 | ✅ Done |
+| LBF-IR serialiser | LX-00, LX-24 | ✅ Done |
 | Target registration, entry point, I/O, memory | LX-01 – LX-05 | ✅ Done |
 | VFS, I/O devices, poll | LX-06, LX-07 | ✅ Done |
 | Network syscalls (0x0600–0x0609) | LX-08 | ✅ Done |
@@ -599,11 +599,10 @@ Two binary formats are used:
 | LX-35 | `lbf-dump` inspection tool | ✅ Done |
 | LX-36 | Lifecycle descriptor | ✅ Done |
 
-Compile and run a LyxOS program today (via the IR interpreter):
+Compile a LyxOS program to a native `LYX!` file:
 
 ```bash
-lyxc --target=lyxos --emit=lbf prog.lyx -o prog.lbf
-lbf_run prog.lbf
+lyxc --target=lyxos prog.lyx -o prog.lbf
 ```
 
 ---

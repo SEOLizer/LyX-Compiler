@@ -122,14 +122,7 @@ ${got:-(keine $code-Meldung)}"
   esac
 done
 
-# #3393-#3398: die Sonden mit `// EXPECT Wnnn` (Skill lyx-linter-test) -- sie
-# vergleichen ALLE Codes einer Datei, nicht nur den im Kopf. Fehlt der Skill
-# (er steht unter dem ignorierten .claude/skills), entfaellt der Teil.
-P="$ROOT/.claude/skills/lyx-linter-test"
-if [ -f "$P/scripts/lintprobe.sh" ]; then
-  pout="$(LYXC="$LYXC" bash "$P/scripts/lintprobe.sh" "$P"/examples/ln2a_*.lyx 2>&1)"
-  if [ $? -eq 0 ]; then ok "Sonden ln2a_*: $(printf '%s' "$pout" | tail -1)"; else no "Sonden ln2a_*" "$(printf '%s' "$pout" | grep -v '^PASS' | head -5)"; fi
-fi
+# Die Sonden des Skills lyx-linter-test fahren in tests/linter_sonden_3458_test.sh.
 
 echo "PASS=$PASS FAIL=$FAIL XFAIL=$XFAIL"
 [ "$FAIL" -eq 0 ]

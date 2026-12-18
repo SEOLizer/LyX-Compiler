@@ -142,6 +142,9 @@ var _apoolThreads: int64 := 0;
 pub fn AllocNebenlaeufigAnmelden(): void {
   @if (TARGET_IS_X86_64 != 0 || TARGET_IS_ARM64 != 0 || TARGET_IS_RISCV64 != 0) {
     var vorher: int64 := atomic_fetch_add(@_apoolThreads, 1);
+    // #3477: der erste Aufrufer ist der einzige Faden -- ein offener Pool in
+    // Zeile 0 ist seiner und bekommt jetzt seine echte tid (s. AllocPoolBeginn).
+    if (vorher == 0 && _poolAktiv != 0) { poke64(_poolTab, _poolTid()); }
   } @else {
     // Siehe die Weiche unten: ohne Atomics gibt es auf diesem Ziel keine
     // Threads, also auch nichts anzumelden.
@@ -241,52 +244,139 @@ fn _apoolZero(p: int64, n: int64): void {
 // Arena ueber das Blockende hinaus behaelt, hat einen haengenden Zeiger: das ist
 // der Vertrag einer Arena.
 //
-// Nicht erfasst: `new`, Array-Literale, StrNew und mmap -- sie gehen nicht ueber
-// alloc(). Nicht fuer Mehrfadenbetrieb: der Zustand ist prozessweit;
-// AllocPoolBeginn bricht ab, sobald ein Thread gestartet wurde.
+// Ueber alloc() laufen auch `new`, Array-Literale und StrNew, die LEXIKALISCH
+// im Block stehen (#3432), nicht die in gerufenen Funktionen; mmap nie.
+//
+// #3477: Der Stand ist je Faden. Jeder Faden mit offenem Pool hat eine Zeile
+// {tid, innerster Pool} in _poolTab. Solange kein zweiter Faden angemeldet ist,
+// ist es ohne gettid immer Zeile 0.
 //
 // Aufbau: jeder Chunk beginnt mit {+0 aelterer Chunk, +8 Laenge}; der erste
 // traegt dahinter den Pool-Satz {+0 aeusserer Pool, +8 juengster Chunk,
-// +16 naechste freie Adresse, +24 Ende des juengsten Chunks}. Das Token, das
+// +16 naechste freie Adresse, +24 Ende des juengsten Chunks, +32 belegtes Ende
+// des ersten Chunks, sobald ein weiterer folgt}. Das Token, das
 // AllocPoolBeginn liefert, ist die Adresse dieses Satzes.
 con APOOL_BLK_CHUNK: int64 := 262144;   // 256 KiB je Arena-Chunk
-var _poolCur: int64 := 0;               // innerster aktiver Pool (Satzadresse), 0 = keiner
+con APOOL_THREADS:   int64 := 256;      // gleichzeitige Faeden mit offenem Pool
+con APOOL_SPARE_MAX: int64 := 16384;    // bis hierher lohnt Nullen statt neu abbilden
+var _poolTab:   int64 := 0;             // APOOL_THREADS Zeilen zu 16 Byte
+var _poolAktiv: int64 := 0;             // Faeden mit offenem Pool; 0 = alloc/free wie ohne pool
+var _poolSpare: int64 := 0;             // #3477: ein genullter Chunk fuer den naechsten Block
+
+fn _poolTid(): int64 {
+  @if (TARGET_LINUX != 0 && (TARGET_IS_X86_64 != 0 || TARGET_IS_ARM64 != 0 || TARGET_IS_RISCV64 != 0)) {
+    return sys_gettid();
+  } @else {
+    return 1;   // ohne gettid weist AllocPoolBeginn den Mehrfadenbetrieb ab
+  }
+}
+
+// Zelle "innerster Pool" des laufenden Fadens, 0 = er hat keinen.
+// shortcut: im Mehrfadenbetrieb ein gettid-Syscall je alloc, solange irgendein
+// Pool offen ist; ein TLS-Register, falls das je messbar stoert.
+fn _poolZelle(): int64 {
+  if (_poolAktiv == 0) { return 0; }
+  if (AllocNebenlaeufigZahl() == 0) { return _poolTab + 8; }
+  var tid: int64 := _poolTid();
+  var z: int64 := _poolTab;
+  while (z < _poolTab + APOOL_THREADS * 16) {
+    if (peek64(z) == tid) { return z + 8; }
+    z := z + 16;
+  }
+  return 0;
+}
+
+fn _poolTop(): int64 {
+  var z: int64 := _poolZelle();
+  if (z == 0) { return 0; }
+  return peek64(z);
+}
 
 fn _poolChunk(bytes: int64): int64 {
-  var c: int64 := mmap(0, bytes, MMAP_PROT_RW, MMAP_ANON, -1, 0);
+  var c: int64 := 0;
+  if (bytes == APOOL_BLK_CHUNK) {
+    _apoolSperren();
+    c := _poolSpare;
+    _poolSpare := 0;
+    _apoolFreigeben();
+  }
+  if (c == 0) { c := mmap(0, bytes, MMAP_PROT_RW, MMAP_ANON, -1, 0); }
   if (c <= 0) { return 0; }
   poke64(c + 8, bytes);
   return c;
 }
 
 pub fn AllocPoolBeginn(): int64 {
-  if (AllocNebenlaeufigZahl() != 0) {
-    panic("pool { }: nicht mit Threads benutzbar (std.alloc, #3342)");
+  @if (TARGET_LINUX == 0) {
+    if (AllocNebenlaeufigZahl() != 0) {
+      panic("pool { }: auf diesem Ziel nicht mit Threads benutzbar (std.alloc, #3477)");
+    }
   }
   var c: int64 := _poolChunk(APOOL_BLK_CHUNK);
   if (c == 0) { panic("pool { }: kein Speicher fuer die Arena (#3342)"); }
   var rec: int64 := c + 16;
+  // Ohne zweiten Faden kein gettid je Block (6 us bei 1 Mio. Bloecken): der
+  // Platzhalter 1 wird bei AllocNebenlaeufigAnmelden ersetzt.
+  var tid: int64 := 1;
+  if (AllocNebenlaeufigZahl() != 0) { tid := _poolTid(); }
+  _apoolSperren();
+  if (_poolTab == 0) {
+    var t: int64 := mmap(0, APOOL_THREADS * 16, MMAP_PROT_RW, MMAP_ANON, -1, 0);
+    if (t <= 0) { panic("pool { }: kein Speicher fuer die Arena (#3342)"); }
+    _poolTab := t;
+  }
+  var z: int64 := _poolZelle();
+  if (z == 0) {
+    var f: int64 := _poolTab;
+    while (f < _poolTab + APOOL_THREADS * 16 && peek64(f) != 0) { f := f + 16; }
+    if (f >= _poolTab + APOOL_THREADS * 16) { panic("pool { }: mehr als 256 Faeden mit offenem Pool (#3477)"); }
+    poke64(f, tid);
+    z := f + 8;
+    _poolAktiv := _poolAktiv + 1;
+  }
   poke64(c, 0);
-  poke64(rec, _poolCur);
+  poke64(rec, peek64(z));
   poke64(rec + 8, c);
-  poke64(rec + 16, rec + 32);
+  poke64(rec + 16, rec + 48);
   poke64(rec + 24, c + APOOL_BLK_CHUNK);
-  _poolCur := rec;
+  poke64(z, rec);
+  _apoolFreigeben();
   return rec;
 }
 
-// Gibt den innersten Pool samt seiner Chunks zurueck.
-fn _poolFreiTop() {
-  var cur: int64 := _poolCur;
+// Gibt den innersten Pool des Fadens samt seiner Chunks zurueck (Zelle z).
+fn _poolFreiTop(z: int64) {
+  _apoolSperren();   // free() anderer Faeden laeuft die Ketten ab
+  var cur: int64 := peek64(z);
   var aussen: int64 := peek64(cur);
   var ch: int64 := peek64(cur + 8);
+  var juengster: int64 := ch;
   // Der Satz liegt im ERSTEN (aeltesten) Chunk: erst die Kette lesen, dann abraeumen.
   while (ch != 0) {
     var aelter: int64 := peek64(ch);
-    munmap(ch, peek64(ch + 8));
+    var bytes: int64 := peek64(ch + 8);
+    var ende: int64 := 0;
+    if (aelter == 0) {
+      ende := peek64(cur + 32);
+      if (ch == juengster) { ende := peek64(cur + 16); }
+    }
+    if (aelter == 0 && bytes == APOOL_BLK_CHUNK && _poolSpare == 0 && ende - ch <= APOOL_SPARE_MAX) {
+      // #3477: den ersten Chunk behalten statt munmap+mmap je Block. Genullt wird
+      // nur das Belegte -- alloc() sagt genullten Speicher zu. Bei viel Belegtem
+      // ist frisches mmap billiger als das Nullen von Hand.
+      _apoolZero(ch, ende - ch);
+      _poolSpare := ch;
+    } else {
+      munmap(ch, bytes);
+    }
     ch := aelter;
   }
-  _poolCur := aussen;
+  poke64(z, aussen);
+  if (aussen == 0) {
+    poke64(z - 8, 0);
+    _poolAktiv := _poolAktiv - 1;
+  }
+  _apoolFreigeben();
 }
 
 // Gibt den Pool `tok` UND alle inneren zurueck, die ein uebersprungener Austritt
@@ -294,12 +384,14 @@ fn _poolFreiTop() {
 // Kette steht (schon abgeraeumt), tut nichts.
 pub fn AllocPoolEnde(tok: int64): void {
   if (tok == 0) { return; }
-  var p: int64 := _poolCur;
+  var z: int64 := _poolZelle();
+  if (z == 0) { return; }
+  var p: int64 := peek64(z);
   while (p != 0 && p != tok) { p := peek64(p); }
   if (p == 0) { return; }
-  while (_poolCur != 0) {
-    var cur: int64 := _poolCur;
-    _poolFreiTop();
+  while (peek64(z) != 0) {
+    var cur: int64 := peek64(z);
+    _poolFreiTop(z);
     if (cur == tok) { return; }
   }
 }
@@ -307,7 +399,7 @@ pub fn AllocPoolEnde(tok: int64): void {
 // #3423 (1): Stand der Pool-Kette (innerster Pool, 0 = keiner). Ein try merkt ihn
 // beim Eintritt (der Codegen ruft das, nur in Programmen mit `pool`).
 pub fn AllocPoolStand(): int64 {
-  return _poolCur;
+  return _poolTop();
 }
 
 // #3423 (1): beim Landepunkt eines catch/finally alle Pools zurueckgeben, die nach
@@ -315,17 +407,18 @@ pub fn AllocPoolStand(): int64 {
 // ueber einen Zwischenrahmen hinweg offen blieben. `stand` selbst bleibt. Steht er
 // nicht (mehr) in der Kette, tut es nichts -- nie mehr abraeumen als angelegt wurde.
 pub fn AllocPoolZurueck(stand: int64): void {
+  var z: int64 := _poolZelle();
+  if (z == 0) { return; }
   if (stand != 0) {
-    var p: int64 := _poolCur;
+    var p: int64 := peek64(z);
     while (p != 0 && p != stand) { p := peek64(p); }
     if (p == 0) { return; }
   }
-  while (_poolCur != 0 && _poolCur != stand) { _poolFreiTop(); }
+  while (peek64(z) != 0 && peek64(z) != stand) { _poolFreiTop(z); }
 }
 
 // Stueck aus dem innersten Pool; frisch aus MAP_ANONYMOUS, also genullt.
-fn _poolAlloc(size: int64): int64 {
-  var rec: int64 := _poolCur;
+fn _poolAlloc(rec: int64, size: int64): int64 {
   var gr: int64 := ((size + 15) / 16) * 16;
   var nxt: int64 := peek64(rec + 16);
   if (nxt + gr > peek64(rec + 24)) {
@@ -342,8 +435,12 @@ fn _poolAlloc(size: int64): int64 {
     } @else {
       if (c == 0) { return 0; }
     }
-    poke64(c, peek64(rec + 8));
+    _apoolSperren();
+    var alt: int64 := peek64(rec + 8);
+    if (peek64(alt) == 0) { poke64(rec + 32, nxt); }
+    poke64(c, alt);
     poke64(rec + 8, c);
+    _apoolFreigeben();
     nxt := c + 16;
     poke64(rec + 24, c + bytes);
   }
@@ -351,18 +448,25 @@ fn _poolAlloc(size: int64): int64 {
   return nxt;
 }
 
-// Gehoert ptr einem aktiven Pool? Nur gefragt, solange einer aktiv ist.
+// Gehoert ptr einem aktiven Pool (irgendeines Fadens)? Nur gefragt, solange einer offen ist.
 fn _poolBesitzt(ptr: int64): int64 {
-  var rec: int64 := _poolCur;
-  while (rec != 0) {
-    var ch: int64 := peek64(rec + 8);
-    while (ch != 0) {
-      if (ptr >= ch && ptr < ch + peek64(ch + 8)) { return 1; }
-      ch := peek64(ch);
+  var gefunden: int64 := 0;
+  _apoolSperren();
+  var z: int64 := _poolTab;
+  while (gefunden == 0 && z < _poolTab + APOOL_THREADS * 16) {
+    var rec: int64 := peek64(z + 8);
+    while (gefunden == 0 && rec != 0) {
+      var ch: int64 := peek64(rec + 8);
+      while (ch != 0) {
+        if (ptr >= ch && ptr < ch + peek64(ch + 8)) { gefunden := 1; }
+        ch := peek64(ch);
+      }
+      rec := peek64(rec);
     }
-    rec := peek64(rec);
+    z := z + 16;
   }
-  return 0;
+  _apoolFreigeben();
+  return gefunden;
 }
 
 // Anonymer Heap-Speicher — mmap-basiert, kein libc
@@ -373,7 +477,10 @@ pub fn alloc(size: int64): int64 {
   if size > 1073741824 { return 0; }
 
   // #3342: innerhalb von pool { } kommt alles aus der Arena des Blocks.
-  if (_poolCur != 0) { return _poolAlloc(size); }
+  if (_poolAktiv != 0) {
+    var rec: int64 := _poolTop();
+    if (rec != 0) { return _poolAlloc(rec, size); }
+  }
 
   // Grosse Anforderungen unveraendert: ein mmap lohnt sich hier, und free()
   // gibt die Seiten sofort ans System zurueck.
@@ -441,7 +548,7 @@ pub fn free(ptr: int64, size: int64): void {
   if (ptr == 0) { return; }
   if size <= 0 { size := 1; }
   // #3342: Arenastuecke gibt der Blockschluss zurueck, nicht free().
-  if (_poolCur != 0 && _poolBesitzt(ptr) != 0) { return; }
+  if (_poolAktiv != 0 && _poolBesitzt(ptr) != 0) { return; }
   if (size > APOOL_MAX) {
     munmap(ptr, size);
     return;

@@ -24,7 +24,7 @@ PASS=0; FAIL=0
 ok() { echo "PASS $1"; PASS=$((PASS+1)); }
 no() { echo "FAIL $1: $2"; FAIL=$((FAIL+1)); }
 cd "$ROOT" || exit 1
-MSG="Pfad ohne return"
+MSG="ohne return"
 
 # --- Seite 1: vollstaendige Pfade uebersetzen und liefern den richtigen Wert --
 cat > "$TMP/ok.lyx" <<'LYX'
@@ -132,13 +132,9 @@ fehlt "try: catch laeuft durch" "fn G(a: int64): int64 { try { return 1; } catch
 $M"
 fehlt "while(true) mit break" "fn G(a: int64): int64 { if (a > 100) { return 1; } while (true) { if (a > 3) { break; } a := a + 1; } }
 $M"
-fehlt "while mit Bedingung" "fn G(a: int64): int64 { while (a < 3) { return 1; } }
-$M"
 fehlt "switch ohne default" "fn G(a: int64): int64 { switch (a) { case 1: { return 1; } case 2: { return 2; } } }
 $M"
 fehlt "switch: Fall mit break" "fn G(a: int64): int64 { switch (a) { case 1: { break; } default: { return 2; } } }
-$M"
-fehlt "for-Schleife" "fn G(a: int64): int64 { for i := 0 to 3 { return i; } }
 $M"
 fehlt "verschachtelte Funktion: return nur im if" "fn main(): int64 {
   fn inner(a: int64): int64 { if (a > 0) { return 1; } }
@@ -150,9 +146,62 @@ fehlt "geschachtelt: inneres if ohne else" "fn G(a: int64): int64 { if (a > 0) {
 $M"
 fehlt "if/else: ein Zweig ohne return" "fn G(a: int64): int64 { if (a > 0) { a := 1; } else { return 2; } }
 $M"
-fehlt "andere Funktion mit exit-Namen zaehlt nicht" "fn Fatal(): int64 { exit(1); return 0; }
+
+# #3484: auch generisches T (Funktion, Methode, generische Klasse) und Lambdas
+fehlt "generisches T ohne return" "fn G<T>(x: T): T { var y: int64 := 1; }
+fn main(): int64 { return G(3); }"
+fehlt "generisches T: return nur im if" "fn G<T>(x: T, a: int64): T { if (a > 0) { return x; } }
+$M"
+fehlt "generische Methode" "type K = class { v: int64; fn G<T>(x: T): T { var y: int64 := 1; } };
+$M"
+fehlt "generische Klasse, instanziiert" "type Box<T> = class { v: T; fn G(a: int64): T { if (a > 0) { return self.v; } } };
+fn main(): int64 { var b: Box<int64> := new Box<int64>(); return b.G(0); }"
+fehlt "Lambda: return nur im if" "fn main(): int64 { var f: fn(int64): int64 := fn(a: int64): int64 { if (a > 0) { return 1; } }; return f(0); }"
+
+# Ein unklares Konstrukt, das NICHT auf dem Weg zum Ende liegt, deckt nichts zu.
+fehlt "exit nur in einem Zweig des Gerufenen" "fn Check(c: int64) { if (c == 0) { exit(1); } }
+fn G(a: int64): int64 { Check(a); if (a > 0) { return 1; } }
+$M"
+fehlt "unklare Schleife in einem abgeschlossenen Zweig" "fn G(a: int64): int64 { if (a > 100) { while (a > 0) { return 1; } return 2; } a := a + 1; }
+$M"
+
+# --- #3484: nichts wird schwaecher als vor #3484 (alt Fehler -> neu Fehler) ----
+fehlt "while mit Bedingung" "fn G(a: int64): int64 { while (a < 3) { return 1; } }
+$M"
+fehlt "while mit Variable" "fn main(): int64 { var t: bool := true; while (t) { return 0; } }"
+fehlt "Methode: while mit Bedingung" "type K = class { v: int64; fn G(a: int64): int64 { while (a < 3) { return 1; } } };
+$M"
+fehlt "for-Schleife mit festen Grenzen" "fn G(a: int64): int64 { for i := 0 to 3 { return i; } }
+$M"
+fehlt "exit-Huelle" "fn Fatal() { exit(1); }
 fn G(a: int64): int64 { if (a > 0) { return 1; } Fatal(); }
 $M"
+fehlt "nur asm-Block" "fn G(): int64 { asm { \"nop\" } }
+$M"
+fehlt "while(true) ohne return" "fn G(): int64 { while (true) { } }
+$M"
+
+# --- #3484: neu geprueft (T, Lambda) und unklar -> Warnung auch OHNE --lint ----
+unklar() { # name, quelltext
+  printf '%s\n' "$2" > "$TMP/u.lyx"; rm -f "$TMP/u"
+  m="$("$LYXC" --std-path="$ROOT" "$TMP/u.lyx" -o "$TMP/u" 2>&1)"; rc=$?
+  if [ $rc -ne 0 ] || [ ! -f "$TMP/u" ]; then no "$1" "rc=$rc: $(printf '%s' "$m" | grep -a error | head -2)"; return; fi
+  case "$m" in *"nicht ausgeschlossen"*W010*) ok "$1" ;; *) no "$1" "keine Warnung: $m" ;; esac
+}
+unklar "T: while mit Bedingung" "fn G<T>(a: T): T { while (a < 3) { return a; } }
+fn main(): int64 { return G(3); }"
+unklar "T: match ohne case _" "fn G<T>(a: T): T { match a { case 1 => { return a; } } }
+fn main(): int64 { return G(1); }"
+unklar "T: asm-Block" "fn G<T>(a: T): T { asm { \"nop\" } }
+fn main(): int64 { G(1); return 0; }"
+unklar "T: exit-Huelle" "fn Fatal() { exit(1); }
+fn G<T>(a: T): T { if (a > 0) { return a; } Fatal(); }
+fn main(): int64 { return G(1); }"
+unklar "Lambda: while mit Bedingung" "fn main(): int64 { var f: fn(int64): int64 := fn(a: int64): int64 { while (a < 3) { return 1; } }; return f(0) - 1; }"
+# Sicher ohne Ende: weder Fehler noch Warnung
+printf 'fn G<T>(a: T): T { while (true) { } }\n%s\n' "$M" > "$TMP/w.lyx"
+m="$("$LYXC" --std-path="$ROOT" "$TMP/w.lyx" -o "$TMP/w" 2>&1)"; rc=$?
+case "$rc:$m" in 0:*W010*) no "T: while(true)" "Warnung: $m" ;; 0:*) ok "T: while(true): kein Fehler, keine Warnung" ;; *) no "T: while(true)" "rc=$rc $m" ;; esac
 
 # --- Seite 3: Linter W010 (#3413/#3407) an den Sonden -------------------------
 P="$ROOT/.claude/skills/lyx-linter-test"

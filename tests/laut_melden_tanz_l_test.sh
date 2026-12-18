@@ -9,7 +9,7 @@
 # Rueckgabewert des Erzeugnisses gemessen, nicht "Datei entsteht".
 #
 #   #3116  @jni ohne Anfuehrungszeichen        -> Parse error, nicht Symbol "nativeAdd"
-#   #3168  data[2..8] in Indexposition          -> sema error statt data[8] (x86) / SIGSEGV (IR)
+#   #3168  data[2..] / data[2..8] als Ganzzahl   -> sema error statt data[8] (x86) / SIGSEGV (IR)
 #   #3170  einfangendes Lambda in Zuweisung     -> codegen error statt rc 139, x86 UND arm64/riscv
 #   #3175  StrFormat Format/Argumente           -> sema error statt rc 139 / stiller Text
 #   #3180  fn f<T: I> Einschraenkung            -> sema error statt stilles Verwerfen
@@ -89,17 +89,19 @@ if [ -f "$TMP/jni_ok.so" ] && grep -aq 'Java_com_example_MyClass_nativeAdd' "$TM
 else bad "#3116 richtige Schreibweise: Symbol Java_com_example_MyClass_nativeAdd fehlt ($(grep -m1 -iE 'error' "$TMP/jni_ok.log" | cut -c1-100))"; fi
 
 # --- #3168 -------------------------------------------------------------------
+# Der geschlossene Bereich ist seit #3169 eine Ansicht (tests/ansicht_3169_test.sh).
+# Er darf nicht still als Ganzzahl durchgehen.
 for t in linux arm64 riscv64; do
 quelle bereich <<'E'
 unit main;
+import std.ansicht;
 fn main(): int64 {
   var data: [16]int64;
-  data[2] := 5; data[8] := 9;
   var x: int64 := data[2..8];
   return x;
 }
 E
-abgewiesen bereich "$t" "Bereich in Indexposition" "#3168 data[2..8] wird gemeldet ($t)"
+abgewiesen bereich "$t" "Ansicht braucht eine Typangabe" "#3168/#3169 data[2..8] in int64 wird gemeldet ($t)"
 done
 quelle bereich_offen <<'E'
 unit main;

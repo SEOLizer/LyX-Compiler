@@ -23,6 +23,13 @@ import std.net.socket;
 import std.net.dns;
 import std.net.types;
 import std.net.tls;
+import std.base64;
+
+// Zeitlimit je Lese-/Schreibvorgang und fuer den Verbindungsaufbau, auch im
+// TLS-Handschlag (#3491). Nach dem Verbinden aenderbar:
+// TCPConnSetRecvTimeout(conn.conn, sek, 0). Ein -1 nach Ablauf ist endgueltig:
+// eine verspaetete Antwort bliebe in der Leitung, also SMTPClose.
+pub con SMTP_TIMEOUT_S: int64 := 10;
 
 // SMTP port constants
 pub con SMTP_PORT: int64 := 25;
@@ -69,35 +76,36 @@ fn _smtpSchreibe(conn: SMTPConn, buf: int64, n: int64): int64 {
   return TCPConnWrite(conn.conn, buf as pchar, n);
 }
 
-// Read SMTP response line
-// Returns response code (first 3 digits), or -1 on error
-// buf must be at least 512 bytes
+// Liest eine vollstaendige Antwort Zeile fuer Zeile bis zur Schlusszeile
+// ("250 ..." statt "250-..."), ohne ein Byte dahinter zu verbrauchen. Vor dem
+// STARTTLS-Handschlag ist das wichtig: ein Byte, das der Server nach der
+// Antwort schickt, darf nicht im Klartext gelesen werden. buf fasst mindestens
+// 512 Byte und enthaelt danach die Schlusszeile. Rueckgabe: ihr Code, -1 bei
+// Fehler, Verbindungsende oder Zeitablauf.
 pub fn SMTPReadResponse(conn: SMTPConn, buf: int64): int64 {
-  var n: int64;
-  var code: int64;
-  var i: int64;
-  var c: int64;
-  
-  n := _smtpLese(conn, buf, 511);
-  if (n <= 0) {
-    return -1;
-  }
-  
-  // Null-terminate
-  poke8(buf + n, 0);
-  
-  // Parse 3-digit response code
-  code := 0;
-  i := 0;
-  while (i < 3 && i < n) {
-    c := peek8(buf + i);
-    if (c >= 48 && c <= 57) {
-      code := code * 10 + (c - 48);
+  var zeilen: int64 := 0;
+  while (zeilen < 64) {
+    var pos: int64 := 0;
+    var fertig: bool := false;
+    while (pos < 511 && !fertig) {
+      if (_smtpLese(conn, buf + pos, 1) <= 0) {
+        return -1;
+      }
+      if (peek8(buf + pos) == 10) {
+        fertig := true;
+      }
+      pos := pos + 1;
     }
-    i += 1;
+    poke8(buf + pos, 0);
+    if (!fertig || pos < 4) {
+      return -1;
+    }
+    if (peek8(buf + 3) != 45) {
+      return (peek8(buf) - 48) * 100 + (peek8(buf + 1) - 48) * 10 + (peek8(buf + 2) - 48);
+    }
+    zeilen := zeilen + 1;
   }
-  
-  return code;
+  return -1;
 }
 
 // Send SMTP command string (adds CRLF)
@@ -417,8 +425,12 @@ fn _smtpTcpAuf(host: int64, port: int64): SMTPConn {
     return sconn;
   }
 
-  conn := TCPConnect(ip, port);
+  conn := TCPConnectMitZeitlimit(ip, port, SMTP_TIMEOUT_S * 1000);
   if (conn.fd < 0) {
+    return sconn;
+  }
+  if (TCPConnSetRecvTimeout(conn, SMTP_TIMEOUT_S, 0) != 0) {
+    TCPConnClose(conn);
     return sconn;
   }
 
@@ -456,44 +468,15 @@ fn _smtpHandschlag(ref sconn: SMTPConn, ctx: TLSContext, hostname: pchar): int64
   return 0;
 }
 
-// Liest eine vollstaendige Antwort Zeile fuer Zeile bis zur Schlusszeile
-// ("250 ..." statt "250-..."), ohne ein Byte dahinter zu verbrauchen. Vor dem
-// STARTTLS-Handschlag ist das wichtig: ein Byte, das der Server nach der
-// Antwort schickt, darf nicht im Klartext gelesen werden. Rueckgabe: Code der
-// Schlusszeile, -1 bei Fehler.
+// SMTPReadResponse mit eigenem Puffer.
 fn _smtpAntwort(ref sconn: SMTPConn): int64 {
-  var zeilen: int64 := 0;
-  while (zeilen < 64) {
-    var buf: int64 := mmap(0, 512, PROT_RW, MAP_ANON, FD_NONE, 0);
-    if (buf == 0) {
-      return -1;
-    }
-    var pos: int64 := 0;
-    var fertig: bool := false;
-    while (pos < 511 && !fertig) {
-      var n: int64 := _smtpLese(sconn, buf + pos, 1);
-      if (n <= 0) {
-        munmap(buf, 512);
-        return -1;
-      }
-      if (peek8(buf + pos) == 10) {
-        fertig := true;
-      }
-      pos := pos + 1;
-    }
-    if (!fertig || pos < 4) {
-      munmap(buf, 512);
-      return -1;
-    }
-    var code: int64 := (peek8(buf) - 48) * 100 + (peek8(buf + 1) - 48) * 10 + (peek8(buf + 2) - 48);
-    var schluss: bool := peek8(buf + 3) != 45;
-    munmap(buf, 512);
-    if (schluss) {
-      return code;
-    }
-    zeilen := zeilen + 1;
+  var buf: int64 := mmap(0, 512, PROT_RW, MAP_ANON, FD_NONE, 0);
+  if (buf == 0) {
+    return -1;
   }
-  return -1;
+  var code: int64 := SMTPReadResponse(sconn, buf);
+  munmap(buf, 512);
+  return code;
 }
 
 // Connect to SMTP server (Klartext, Port 25/587). Ohne TLS-Handschlag.
@@ -620,6 +603,74 @@ pub fn SMTPEhlo(conn: SMTPConn, hostname: int64): int64 {
   code := SMTPReadResponse(conn, respBuf);
   munmap(respBuf, 512);
   
+  return code;
+}
+
+// Schickt eine Zeile und liest die Antwort.
+fn _smtpFrage(ref conn: SMTPConn, cmd: int64, len: int64): int64 {
+  if (SMTPSendCmd(conn, cmd, len) != len + 2) {
+    return -1;
+  }
+  return _smtpAntwort(conn);
+}
+
+con SMTP_AUTH_FELD: int64 := 255;    // laengster Benutzer bzw. laengstes Passwort
+con SMTP_AUTH_PUFFER: int64 := 2048; // roh ab 0, Befehlszeile ab 1024
+
+// AUTH PLAIN (RFC 4616), bei 504 AUTH LOGIN. w zeigt auf SMTP_AUTH_PUFFER
+// genullte Byte; ul/pl sind geprueft.
+fn _smtpAuth(ref conn: SMTPConn, w: int64, user: int64, ul: int64, pass: int64, pl: int64): int64 {
+  var zeile: int64 := w + 1024;
+  var i: int64 := 0;
+  // NUL user NUL pass; die Nullbytes stehen schon im Puffer.
+  while (i < ul) { poke8(w + 1 + i, peek8(user + i)); i += 1; }
+  i := 0;
+  while (i < pl) { poke8(w + 2 + ul + i, peek8(pass + i)); i += 1; }
+  var kopf: int64 := "AUTH PLAIN "c as int64;
+  i := 0;
+  while (i < 11) { poke8(zeile + i, peek8(kopf + i)); i += 1; }
+  var n: int64 := EncodeBytes(w as pchar, ul + pl + 2, (zeile + 11) as pchar);
+  var code: int64 := _smtpFrage(conn, zeile, 11 + n);
+  if (code != 504) {
+    return code;
+  }
+  code := _smtpFrage(conn, "AUTH LOGIN"c as int64, 10);
+  if (code != SMTP_AUTH_CONTINUE) {
+    return code;
+  }
+  n := EncodeBytes(user as pchar, ul, zeile as pchar);
+  code := _smtpFrage(conn, zeile, n);
+  if (code != SMTP_AUTH_CONTINUE) {
+    return code;
+  }
+  n := EncodeBytes(pass as pchar, pl, zeile as pchar);
+  return _smtpFrage(conn, zeile, n);
+}
+
+// Anmeldung (#3491); sendet vorher EHLO. Zugangsdaten gehen nur ueber TLS:
+// ohne Handschlag wird nichts gesendet. user/pass: nullterminiert, 1 bis 255
+// bzw. 0 bis 255 Byte; laengere werden abgewiesen, nicht gekuerzt.
+// Rueckgabe: SMTP_AUTH_SUCCESS (235), sonst der Code des Servers oder -1.
+pub fn SMTPAuth(ref conn: SMTPConn, user: int64, pass: int64): int64 {
+  if (conn.connected == 0 || conn.tls != 1 || user == 0 || pass == 0) {
+    return -1;
+  }
+  var ul: int64 := SMTPStrLen(user);
+  var pl: int64 := SMTPStrLen(pass);
+  if (ul < 1 || ul > SMTP_AUTH_FELD || pl > SMTP_AUTH_FELD) {
+    return -1;
+  }
+  if (SMTPEhlo(conn, 0) != SMTP_OK) {
+    return -1;
+  }
+  var w: int64 := mmap(0, SMTP_AUTH_PUFFER, PROT_RW, MAP_ANON, FD_NONE, 0);
+  if (w <= 0) {
+    return -1;
+  }
+  var code: int64 := _smtpAuth(conn, w, user, ul, pass, pl);
+  var i: int64 := 0;
+  while (i < SMTP_AUTH_PUFFER) { poke8(w + i, 0); i += 1; }  // Passwort loeschen
+  munmap(w, SMTP_AUTH_PUFFER);
   return code;
 }
 

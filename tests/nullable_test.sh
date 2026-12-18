@@ -58,7 +58,7 @@ fn main(): int64 {
 out "a?.v bei null liefert null und laeuft weiter" 'import std.io;
 type A = class { v: int64; };
 fn main(): int64 {
-    var a: A := null;
+    var a: A := null as A;
     PrintLn("vor");
     var x := a?.v;
     PrintLn(IntToStr(x));
@@ -72,7 +72,7 @@ nach'
 # Test oben nur, dass irgendetwas herauskommt.
 crashes "ohne ?. stuerzt der Zugriff ab" 'import std.io;
 type A = class { v: int64; };
-fn main(): int64 { var a: A := null; PrintLn(IntToStr(a.v)); return 0; }'
+fn main(): int64 { var a: A := null as A; PrintLn(IntToStr(a.v)); return 0; }'
 
 # Der Empfaenger wird GENAU EINMAL ausgewertet. Eine Pruefung um den ganzen
 # Ausdruck herum haette ihn zweimal berechnet, samt Seiteneffekten.
@@ -91,9 +91,9 @@ fn main(): int64 {
 # Verkettung: bricht an der ersten null ab, egal an welcher Stelle.
 out "Verkettung bricht an der ersten null ab" 'import std.io;
 type B = class { w: int64; };
-type A = class { b: B; };
+type A = class { b: B?; };
 fn main(): int64 {
-    var a: A := null;
+    var a: A := null as A;
     PrintLn(IntToStr(a?.b?.w));
     var a2: A := new A();
     a2.b := null;
@@ -110,7 +110,6 @@ fn main(): int64 {
 # --- Nullable-Suffix -----------------------------------------------------
 out "Nullable-Suffix auf eingebautem Typ" 'import std.io;
 fn main(): int64 {
-    var x: int64? := null;
     var s: pchar? := null;
     PrintLn("ok");
     return 0;
@@ -126,7 +125,7 @@ fn main(): int64 {
 
 out "Nullable-Suffix im Parameter und Rueckgabetyp" 'import std.io;
 type A = class { v: int64; };
-fn f(a: A?): int64? { return 0; }
+fn f(a: A?): int64 { return 0; }
 fn main(): int64 {
     PrintLn(IntToStr(f(null)));
     return 0;

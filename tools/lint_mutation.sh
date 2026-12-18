@@ -23,8 +23,7 @@
 #                          [-n max] [-s start] [-r ergebnis.tsv] [-w]
 #     -l  zu mutierende Datei           (Default: src/frontend/linter.lyx)
 #     -t  Tests, Leerzeichen getrennt, in dieser Reihenfolge; der erste rote
-#         beendet den Mutanten (Default: die vier Tests aus #3409, dann Golden
-#         und Knotenabdeckung)
+#         beendet den Mutanten (Default: alle Linter-Tests samt Sonden)
 #     -j  parallele Arbeiter            (Default: 4)
 #     -o  Ausgabeverzeichnis            (Default: $TMPDIR/lint_mutation)
 #     -n  hoechstens n Mutanten, -s ab Nummer s (zum Ausprobieren)
@@ -46,7 +45,7 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LINTER="src/frontend/linter.lyx"
-TESTS="tests/lint_output_test.sh tests/linter_klassenmethoden_2958_test.sh tests/linter_schalter_2946_2947_test.sh tests/diagnose_hinweise_2948_test.sh tests/linter_golden_3409_test.sh tests/linter_knotenabdeckung_3406_test.sh"
+TESTS="tests/lint_output_test.sh tests/linter_klassenmethoden_2958_test.sh tests/linter_schalter_2946_2947_test.sh tests/diagnose_hinweise_2948_test.sh tests/linter_golden_3409_test.sh tests/linter_knotenabdeckung_3406_test.sh tests/linter_ln2b_golden_test.sh tests/linter_grenzen_3437_test.sh tests/linter_konfiguration_3403_test.sh tests/linter_reste_3443_test.sh tests/linter_sonden_3458_test.sh"
 J=4; OUT="${TMPDIR:-/tmp}/lint_mutation"; MAXN=999999; START=1; NURLISTE=0; REST=""
 while getopts "l:t:j:o:n:s:r:w" o; do
   case "$o" in l) LINTER="$OPTARG";; t) TESTS="$OPTARG";; j) J="$OPTARG";; o) OUT="$OPTARG";;
@@ -157,7 +156,7 @@ baue() {
 fahre_tests() {
   local lyxc="$1" t rc
   for t in $TESTS; do
-    ( cd "$ROOT" && ulimit -v 8000000 && LYXC="$lyxc" timeout 300 bash "$t" >/dev/null 2>&1 ); rc=$?
+    ( cd "$ROOT" && ulimit -v 8000000 && LYXC="$lyxc" timeout "${TEST_TIMEOUT:-60}" bash "$t" >/dev/null 2>&1 ); rc=$?
     if [ "$rc" -ne 0 ]; then echo "$(basename "$t") rc=$rc"; return 0; fi
   done
   return 0

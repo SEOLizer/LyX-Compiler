@@ -91,6 +91,7 @@ pub con NK_ASM_OPERAND: int64 := 139;
 // Konstantenpruefung, utype-Algebra, Vektorerkennung) ohne eine zweite Liste,
 // die man nachziehen muesste.
 pub con NK_SAFE_INDEX:   int64 := 140;  // a?[i]         (#2821)
+pub con NK_NOT_NULL:     int64 := 142;  // x!  (#2830) Non-Null-Assertion
 pub con NK_TRY_PROP:     int64 := 141;  // e?            (#3167) Fehlerweitergabe eines Result-Werts
 
 // WP-14: Generic type nodes
@@ -352,6 +353,67 @@ con GI_MAX:           int64 := 4096;
 // sema, x86 und der IR-Weg
 // lesen eine importierte Unit je mit einem eigenen Parser; die anfordernde
 // Unit ist dabei immer vorher gelesen (sie nennt den Import).
+// #3475: Namen aller Klassen, von denen irgendwo geerbt wird (`extends P`).
+// Jede Klasse einer Vererbungskette traegt eine Typkennung an obj[0]; eine
+// Wurzel weiss aus ihrer eigenen Deklaration nicht, dass sie eine ist (auch
+// eine andere Unit kann ableiten). Sema parst alle Importe vor dem Codegen,
+// die Liste ist also vor dem ersten Layout vollstaendig. Gelesen von
+// cg_inKette (codegen_x86) und _inKette (ir_lower). Knoten: next, Zeiger, Laenge.
+// shortcut: eine .lyu, deren Basis erst im Verbraucher beerbt wird, weicht im
+// Layout ab (der Layoutabgleich meldet es) -- dann .lyu-Vermerk noetig.
+var _pKetteKopf: int64 := 0;
+// Ebenso alle Interface-Namen: `x as I` wird nicht geprueft.
+var _pIfaceKopf: int64 := 0;
+// Typkennung nur, wenn das Programm ein `as` auf eine Klasse einer Kette
+// enthaelt: sonst bleibt jedes Layout wie ohne die Pruefung.
+var _pKindKopf: int64 := 0;
+var _pAsKopf: int64 := 0;
+var _pKetteAn: int64 := 0;
+
+pub fn pKetteAktiv(): int64 { return _pKetteAn; }
+
+// art: 0 = Elternname, 1 = Name der Ableitung, 2 = Ziel eines `as`.
+fn _pKetteName(art: int64, p: int64, l: int64) {
+  if (art == 0) { _pKetteKopf := _pNameMerke(_pKetteKopf, p, l); }
+  if (art == 1) { _pKindKopf := _pNameMerke(_pKindKopf, p, l); }
+  if (art == 2) {
+    _pAsKopf := _pNameMerke(_pAsKopf, p, l);
+    if (_pNameIn(_pKetteKopf, p as pchar, l) != 0 || _pNameIn(_pKindKopf, p as pchar, l) != 0) { _pKetteAn := 1; }
+    return;
+  }
+  if (_pNameIn(_pAsKopf, p as pchar, l) != 0) { _pKetteAn := 1; }
+}
+
+fn _pNameIn(k: int64, p: pchar, l: int64): int64 {
+  while (k != 0) {
+    if (peek64(k + 16) == l) {
+      var q: int64 := peek64(k + 8);
+      var i: int64 := 0;
+      while (i < l) {
+        if (peek8(q + i) != peek8(p as int64 + i)) { break; }
+        i += 1;
+      }
+      if (i == l) { return 1; }
+    }
+    k := peek64(k);
+  }
+  return 0;
+}
+
+pub fn pKetteHat(p: pchar, l: int64): int64 { return _pNameIn(_pKetteKopf, p, l); }
+pub fn pIfaceHat(p: pchar, l: int64): int64 { return _pNameIn(_pIfaceKopf, p, l); }
+
+fn _pNameMerke(kopf: int64, p: int64, l: int64): int64 {
+  if (_pNameIn(kopf, p as pchar, l) != 0) { return kopf; }
+  var k: int64 := alloc(24 + l);
+  var i: int64 := 0;
+  while (i < l) { poke8(k + 24 + i, peek8(p + i)); i += 1; }
+  poke64(k, kopf);
+  poke64(k + 8, k + 24);
+  poke64(k + 16, l);
+  return k;
+}
+
 var _gtFremdBuf: int64 := 0;
 var _gtFremdN:   int64 := 0;
 var _gtFremdCap: int64 := 0;
@@ -403,6 +465,10 @@ pub var exn_typisiert: int64 := 0;
 // Ausnahme ueber einen Zwischenrahmen offen liess (AllocPoolZurueck). Ohne pool
 // bleibt der Code der try-Bloecke unveraendert.
 pub var pool_benutzt: int64 := 0;
+
+// #3169: --runtime-checks. Gesetzt von lyxc.lyx; der Parser waehlt danach den
+// geprueften Ansichts-Konstruktor, ir_lower prueft den Ansichtszugriff.
+pub var gAnsichtPruefen: int64 := 0;
 
 // Token field offsets (size = 40)
 pub con TOK_OFF_START: int64 := 8;
@@ -2055,6 +2121,10 @@ pub type Parser = class {
       var n: int64 := self._alloc(NK_TYPE_NAME, ti);
       self._ssv(n, nameStart, nameLen);
       self.Advance();
+      // #3169: ohne Elementtyp laese der Zugriff jedes Element als int64.
+      if (self.Check(TK_LT) == 0 && self._gtSeq(self.src + nameStart, nameLen, "Ansicht"c, 7) != 0) {
+        self._err("Ansicht braucht den Elementtyp: Ansicht<T> (#3169)"c);
+      }
       // Handle generic arguments: Name<T>
       if (self.Check(TK_LT) != 0) {
         self.Advance();
@@ -2079,7 +2149,10 @@ pub type Parser = class {
         // Arrays als Bezeichner (das Schluesselwort `array` hat einen eigenen
         // Zweig oben); ihr Elementtyp in c1 wird vom Codegen gelesen
         // (src/sema.lyx `syms: Array<SymRecord>`).
-        if (self._gtSeq(self.src + nameStart, nameLen, "Array"c, 5) == 0) {
+        // #3169: `Ansicht<T>` ist die Struktur aus std.ansicht; T steht nur in
+        // c1 (Elementtyp), es entsteht keine Instanz.
+        if (self._gtSeq(self.src + nameStart, nameLen, "Array"c, 5) == 0
+            && self._gtSeq(self.src + nameStart, nameLen, "Ansicht"c, 7) == 0) {
           self._gtRefAdd(n, targs);
         }
       }
@@ -2451,6 +2524,13 @@ pub type Parser = class {
         self._ssv(sfn, self._tokOff(sfTok), self._tokLen(sfTok));
         self._siv(sfn, 1);
         base := sfn;
+      } else if (self.Check(TK_NOT) != 0 && peek8(self.src + self._tokOff(self.cur)) == 33) {
+        // #2830: Postfix `x!` (nicht das Wort `not`; `!=` ist ein eigenes Token).
+        var nti: int64 := self.cur;
+        self.Advance();
+        var nnn: int64 := self._alloc(NK_NOT_NULL, nti);
+        self._sc0(nnn, base);
+        base := nnn;
       } else if (self.Check(TK_QUEST) != 0) {
         // #3167: Postfix `e?` -- ist der Result-Wert ein Fehler, kehrt die
         // Funktion mit ihm zurueck, sonst liefert `e?` den Wert. Die Stellen,
@@ -2487,8 +2567,24 @@ pub type Parser = class {
         self.Advance();
         var idx: int64 := self.ParseExpr();
         self.Expect(TK_RBRACK);
-        var n: int64 := self._alloc(NK_INDEX, ti);
-        self._sc0(n, base); self._sc1(n, idx);
+        var n: int64 := -1;
+        // #3169: `a[lo..hi]` ist eine Ansicht: ein Aufruf in std.ansicht mit
+        // (a, lo, hi). Der offene Bereich `a[lo..]` bleibt NK_INDEX und wird
+        // von sema gemeldet.
+        if (idx >= 0 && self.NKind(idx) == NK_RANGE && self.NChild0(idx) >= 0 && self.NChild1(idx) >= 0) {
+          var vName: pchar := "_ansicht_neu"c;
+          if (gAnsichtPruefen != 0) { vName := "_ansicht_neu_p"c; }
+          var lo: int64 := self.NChild0(idx);
+          var hi: int64 := self.NChild1(idx);
+          self._sn(base, lo); self._sn(lo, hi); self._sn(hi, -1);
+          n := self._alloc(NK_CALL, ti);
+          self._ssv(n, (vName as int64) - (self.src as int64), StrLen(vName));
+          self._siv(n, 0);
+          self._sc0(n, base);
+        } else {
+          n := self._alloc(NK_INDEX, ti);
+          self._sc0(n, base); self._sc1(n, idx);
+        }
         base := n;
         // #1053: `ausdruck[i](...)` ist kein Aufruf — ein Aufruf haengt am
         // NAMEN. Bisher lief das stillschweigend schief: mit EINEM Argument
@@ -2523,6 +2619,7 @@ pub type Parser = class {
           base := n;
         } else {
           var targetType: int64 := self.ParseType();
+          _pKetteName(2, self.src as int64 + peek64(self._noff(targetType) + NODE_OFF_SVAL), peek64(self._noff(targetType) + NODE_OFF_SLEN));   // #3475
           var n: int64 := self._alloc(NK_CAST, ti);
           self._sc0(n, base);      // source expression
           self._sc1(n, targetType); // target type
@@ -3257,7 +3354,9 @@ pub type Parser = class {
     // das Gegenstueck zu @must_use. Soft-Keyword wie `defer`: hinter dem Wort
     // folgt ein Bezeichner, was als Anweisung sonst nie zulaessig ist. Der
     // Knoten traegt iVal 1; sema prueft dann nicht.
-    if (k == TK_IDENT && self._isSoftKw(self.cur, "discard"c) != 0 && self.TokKind(self.cur + 1) == TK_IDENT) {
+    // #3484: auch `discard super.M()` und `discard new K().M()` (Schluesselwoerter, TK_NEW=51).
+    if (k == TK_IDENT && self._isSoftKw(self.cur, "discard"c) != 0 &&
+        (self.TokKind(self.cur + 1) == TK_IDENT || self.TokKind(self.cur + 1) == TK_SUPER || self.TokKind(self.cur + 1) == 51)) {
       self.Advance();  // consume "discard"
       var dExpr: int64 := self.ParseExpr();
       if (self.NKind(dExpr) != NK_CALL) { self._err("discard: nur ein Funktionsaufruf kann den Rueckgabewert verwerfen"c); }
@@ -4368,6 +4467,15 @@ pub type Parser = class {
     return 0;
   }
 
+  // #3169: Die Backends erkennen die Ansicht am Typnamen; ein eigener Typ
+  // gleichen Namens bekaeme still deren Bedeutung. Ausgenommen ist allein die
+  // Unit mit dem deklarierten Namen std.ansicht.
+  fn _pruefeAnsichtName(nameTok: int64): void {
+    if (self._tokTextEq(nameTok, "Ansicht"c) == 0) { return; }
+    if (self._gtSeq(self.src + self._unitNameOff, self._unitNameLen, "std.ansicht"c, 11) != 0) { return; }
+    self._err("der Typname `Ansicht` ist fuer std.ansicht reserviert (#3169)"c);
+  }
+
   fn ParseStructDecl(isPub: int64): int64 {
     var ti: int64 := self.cur;
     self.Advance();
@@ -4375,6 +4483,7 @@ pub type Parser = class {
     self.Expect(TK_IDENT);
     var n: int64 := self._alloc(NK_STRUCT_DECL, ti);
     self._ssv(n, self._tokOff(nameTok), self._tokLen(nameTok));
+    self._pruefeAnsichtName(nameTok);
     self._spub(n, isPub);
     self.Expect(TK_LBRACE);
     var head: int64 := -1;
@@ -4740,6 +4849,7 @@ pub type Parser = class {
     self.Expect(TK_IDENT);
     var n: int64 := self._alloc(NK_TYPE_DECL, ti);
     self._ssv(n, self._tokOff(nameTok), self._tokLen(nameTok));
+    self._pruefeAnsichtName(nameTok);
     self._spub(n, isPub);
     // #2134: `type Box<T, U> = class|struct {...}`
     var gtRec: int64 := 0 - 1;
@@ -4766,6 +4876,8 @@ pub type Parser = class {
           var pn: int64 := self._alloc(NK_TYPE_NAME, self.cur);
           self._sc2(n, pn);
           self._ssv(pn, self._tokOff(self.cur), self._tokLen(self.cur));
+          _pKetteName(0, self.src as int64 + self._tokOff(self.cur), self._tokLen(self.cur));   // #3475
+          _pKetteName(1, self.src as int64 + self._tokOff(nameTok), self._tokLen(nameTok));
           self.Advance();
           // #2134: `extends Box<int64>` — die Elternklasse waere eine Instanz,
           // deren Layout und VMT beim Lesen dieser Zeile noch nicht feststehen.
@@ -4955,6 +5067,7 @@ pub type Parser = class {
       } else if (self.Check(TK_IFACE) != 0) {
         // WP-16: interface declaration
         self._siv(n, self.NIVal(n) | TYPE_FLAG_INTERFACE);   // #1133
+        _pIfaceKopf := _pNameMerke(_pIfaceKopf, self.src as int64 + self._tokOff(nameTok), self._tokLen(nameTok));   // #3475
         self.Advance();
         if (self.Check(TK_LBRACE) != 0) {
           self.Advance();
@@ -8165,6 +8278,7 @@ pub type Parser = class {
     if (k == NK_SET_LIT)        { return "SET_LIT"; }
     if (k == NK_IN_EXPR)        { return "IN_EXPR"; }
     if (k == NK_SAFE_INDEX)     { return "SAFE_INDEX"; }
+    if (k == NK_NOT_NULL)       { return "NOT_NULL"; }
     if (k == NK_TRY_PROP)       { return "TRY_PROP"; }
     if (k == NK_MAP_ENTRY)      { return "MAP_ENTRY"; }
     if (k == NK_FOR)         { return "FOR"; }
@@ -8226,6 +8340,15 @@ pub fn LyxLsr(v: int64, k: int64): int64 {
   if (k >= 64) { return 0; }
   var m: int64 := (1 << (64 - k)) - 1;
   return (v >> k) & m;
+}
+
+// #3460: MIN / -1 und MIN % -1 haben kein Ergebnis. Keine Faltung darf sie
+// rechnen (idiv risse den Compiler mit SIGFPE mit). Gelesen von cg_foldConst,
+// cg_evalConExpr, sema, ir_lower und ir_optimize.
+pub fn LyxDivUeberlauf(a: int64, b: int64): int64 {
+  if (b != 0 - 1) { return 0; }
+  if (a != 0x8000000000000000) { return 0; }
+  return 1;
 }
 
 // #2820: Rotation auf 64 Bit, Weite modulo 64 (wie die CPU sie maskiert).

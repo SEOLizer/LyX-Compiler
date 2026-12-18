@@ -4,7 +4,7 @@
 Erwartung kommt aus (a) Sprachdefinition (`ebnf.md`, `SPEC.md`, `DATATYPES.md`), (b) dokumentierter Regelabsicht (Kopf von `linter.lyx`), (c) gebauter Sonde mit bekannter Wahrheit. **Nie** aus der aktuellen Linterausgabe (sonst Selbstbestätigung). Ist die Absicht unklar → Klärungsfrage, Status INCONCLUSIVE.
 
 ## Sonde (Clang-`-verify`-Prinzip)
-`// EXPECT Wnnn [Wmmm]` auf der Diagnosezeile; ohne EXPECT = Negativprobe. `lintprobe.sh` vergleicht die Menge (Zeile, Code), Doppelmeldungen zählen. `// FLAGS:` Schalter, `// KNOWN: #n` roter Befund. Nur Zeilen — Spalten gibt der Linter nicht aus (Lücke für Spaltenprüfung, siehe diagnostic-quality.md).
+`// EXPECT Wnnn [Wmmm]` auf der Diagnosezeile; ohne EXPECT = Negativprobe. `lintprobe.sh` vergleicht die Menge (Zeile, Code), Doppelmeldungen zählen. `// FLAGS:` Schalter, `// KNOWN: #n ZEILE:Wnnn` (Zeile 1-3) bekannter roter Befund: deckt nur die genannten Paare. Uebersetzungsfehler, fehlende Datei und rc != 0 sind UNSUPPORTED, nie PASS. Nur Zeilen — Spalten gibt der Linter nicht aus (Lücke für Spaltenprüfung, siehe diagnostic-quality.md).
 Text prüfen zusätzlich: `lyxc ... 2>&1 | grep ':ZEILE: Wnnn '` und vollständigen Wortlaut vergleichen (Längenfehler #1137).
 
 ## Kontextmatrix (je Regel durchgehen, Lücken notieren)
@@ -30,3 +30,39 @@ Strukturorientiert, grammatikgesteuert aus `ebnf.md`; Seed und Parameter im Date
 
 ## Bewertung bestehender Tests
 Je Testdatei fragen: wäre er **vor** dem Fix rot gewesen? Invariantentest (nur „irgendeine Warnung")? Setzt er eine Lücke voraus? Läuft er (in `tests/liste-parallel.txt`)? Golden-Dateien `tests/regression/lint/*.lyx` haben für W010/W012/W013/W014/W017/W018 **keinen** Test (nachgemessen: Dateien enthalten nur W001/2/3/4/6/7/8/9-Fälle) — prüfen, ob noch aktuell.
+
+## Mutationslauf #3484: Stand und Ueberlebende
+
+Gemessen 2026-12-18 mit `tools/lint_mutation.sh` am `linter.lyx` von df0f6844e
+(933 Mutanten, 1 uebersetzt nicht). Zehn Linter-Tests: 669 getoetet, 263
+ueberlebt. Mit den Sonden `examples/mut_*.lyx`: 731 getoetet (78,4 %), 201
+ueberlebt. LIN, LEN, OFF und NUM sind vollstaendig getoetet. Zeilenangaben
+stehen absichtlich nicht da: der Lauf schreibt sie nach `ergebnis.tsv`.
+
+**Aequivalent (begruendet):**
+
+- Vermutlich aequivalent: 124 x `< 0` -> `<= 0` bzw. `>= 0` -> `> 0` an
+  Knotenindizes, falls Index 0 nie ein Kind ist. Nach Muster zugeordnet; weder
+  einzeln gelesen noch die Voraussetzung gemessen.
+- W016 ist abgeschaltet (`LNT_W016_AKTIV`): `lnt_addImport`,
+  `lnt_markImportUsed`, `lnt_checkUnusedImports` samt ihren Aufrufen.
+- Laengenpruefungen `len > 0` an Namen: ein Name ist nie leer.
+- `lnt_treeEq`/`lnt_chainEq`: fehlt ein Teilbaum, liefert auch der Vergleich mit
+  dem Waechterknoten "ungleich".
+- `lnt_checkChain`: ein dritter Durchlauf und vertauschte Seiten melden dasselbe.
+- `lnt_checkConName`: die abweichenden Faelle verlangen ein Zeichen, das zugleich
+  Kleinbuchstabe und Grossbuchstabe ist.
+- `lnt_lintExpr` (Literale haben keine Kinder), `lnt_lintChildren` c3 (nur
+  C-Schleife und Funktion, beide gesondert behandelt), `lnt_lintMatchCase` (ein
+  Muster enthaelt keinen pruefbaren Ausdruck), `lnt_lintFunc` self (`self` ist
+  als Parametername verboten), Rekursionsstapel (W019 gibt es nicht).
+- Grenzen der Schaltertabelle (`lnt_level`, `lnt_SetLevel`, `lnt_Init`): Code 0
+  und 64 kommen nicht vor.
+
+**Nicht bewiesen, offen:** Kappen bei Schachtelung und Bereichen
+(`lnt_declVar`, `lnt_pushScope`, `lnt_popScope`, `absDepth`), `@`-Direktive im
+Zweigvergleich, verschachtelte Musterbindung, Waechter fuer Zuweisungsziele in
+`lnt_lintStmt0`, Raender des Kommentar-Scans (W007), `@if`-Beschneidung,
+`@allow` ueber genau ein Token (`lnt_SetAllow`) sowie die uebrigen
+`||`/`&&`-Waechter auf Knotenart (nur bei zufaellig passendem Namen oder
+Operator unterscheidbar).

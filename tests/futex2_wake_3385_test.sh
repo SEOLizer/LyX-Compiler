@@ -7,8 +7,8 @@
 # auf arm64/riscv64 `FUTEX_WAKE,-1` -- die Maske (0xFFFFFFFF) stand als Weckzahl,
 # die echte Zahl 1 in uaddr2, das WAKE ignoriert. Nach dem Fix `FUTEX_WAKE,1`.
 #
-# Dazu: die LyxOS-Bruecke mit zwei Argumenten bleibt unveraendert (FUTEX_WAKE,7),
-# und eine Maske, die FUTEX_WAKE nicht abbilden kann, wird laut abgewiesen.
+# Dazu: eine Maske, die FUTEX_WAKE nicht abbilden kann, wird laut abgewiesen.
+# (Die 2-Argument-Form ist auf Linux seit #3480 ein Fehler: futex_3480_test.sh.)
 set -uo pipefail
 ulimit -c 0
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -32,15 +32,6 @@ fn main(): int64 {
   return 0;
 }
 LYX
-cat > "$TMP/zwei.lyx" <<'LYX'
-fn main(): int64 {
-  var a: int64 := mmap(0, 4096, 3, 34, -1, 0);
-  poke32(a, 0);
-  var w: int64 := sys_futex_wake(a, 7);
-  PrintLn(w);
-  return 0;
-}
-LYX
 cat > "$TMP/maske.lyx" <<'LYX'
 fn main(): int64 {
   var a: int64 := mmap(0, 4096, 3, 34, -1, 0);
@@ -55,11 +46,7 @@ for t in arm64 riscv64; do
   if ! "$LYXC" --std-path="$ROOT" --target=$t wake.lyx -o wake.$t >"wake.$t.clog" 2>&1; then
     nok "wake fuer $t uebersetzt nicht"; continue
   fi
-  if ! "$LYXC" --std-path="$ROOT" --target=$t zwei.lyx -o zwei.$t >/dev/null 2>&1; then
-    nok "zwei fuer $t uebersetzt nicht"; continue
-  fi
 done
-"$LYXC" --std-path="$ROOT" --target=arm64 zwei.lyx -o zwei.arm64 >/dev/null 2>&1
 
 # Kernelrand: die Argumente des FUTEX_WAKE-Aufrufs.
 wire() { (ulimit -v 2000000; "$1" -strace "$2" 2>&1 >/dev/null | grep -o 'FUTEX_WAKE,[-0-9]*' | head -1); }
@@ -69,9 +56,6 @@ for pair in "arm64:qemu:$QEMU_ARM64" "riscv64:qemu:$QEMU_RISCV64"; do
   w="$(wire "$q" "$TMP/wake.$t")"
   if [ "$w" = "FUTEX_WAKE,1" ]; then ok "$t: Futex2Wake(a, 1) erreicht den Kernel als FUTEX_WAKE,1"
   else nok "$t: Futex2Wake(a, 1) erreicht den Kernel als '$w' (erwartet FUTEX_WAKE,1)"; fi
-  z="$(wire "$q" "$TMP/zwei.$t")"
-  if [ "$z" = "FUTEX_WAKE,7" ]; then ok "$t: LyxOS-Form sys_futex_wake(a, 7) unveraendert FUTEX_WAKE,7"
-  else nok "$t: LyxOS-Form erreicht den Kernel als '$z' (erwartet FUTEX_WAKE,7)"; fi
 done
 
 # Maske, die FUTEX_WAKE nicht abbildet: laut abgelehnt, nicht still gesendet.

@@ -221,6 +221,7 @@ for n in "${ALLE[@]}"; do
   a="$(lyxos_args "$n")" || continue          # lyxos kennt ihn nicht -> nicht zielgebunden
   uebersetzt "$n" "" "$a" && continue          # x86 kennt ihn auch -> zielneutral
   grep -q "gibt es nur mit --target=lyxos" "$TMP/u.log" && continue   # Gate (kann nicht sein, s.o.)
+  grep -q "erwartet auf Linux genau" "$TMP/u.log" && continue        # #3480: x86 kennt ihn, nur andere Stelligkeit
   nachzutragen="$nachzutragen $n"
 done
 if [ -z "$nachzutragen" ]; then

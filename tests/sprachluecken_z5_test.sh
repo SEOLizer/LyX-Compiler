@@ -148,7 +148,7 @@ type K = class {
   fn Hol(): int64 { return self.a; }
 };
 fn main(): int64 {
-  var k: K := null;
+  var k: K? := null;
   PrintLn("ok");
   return 0;
 }' "ok"

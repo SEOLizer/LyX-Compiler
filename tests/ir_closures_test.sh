@@ -129,9 +129,9 @@ fn main(): int64 {
     i := i + 1;
   }
   PrintInt(summe); PrintLn("");
-  // Ohne return: liefert 0. Lambda-Ergebnis als Argument eines Lambdas.
+  // Lambda-Ergebnis als Argument eines Lambdas. (Ohne return ist seit #3484 ein Fehler.)
   var z: int64 := 3;
-  var tu := fn(): int64 { PrintInt(z); PrintLn(""); };
+  var tu := fn(): int64 { PrintInt(z); PrintLn(""); return 0; };
   PrintInt(tu()); PrintLn("");
   var plusz := fn(x: int64): int64 { return x + z; };
   PrintInt(plusz(plusz(1))); PrintLn("");

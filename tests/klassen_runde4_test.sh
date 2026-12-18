@@ -95,7 +95,7 @@ lauf "#1629: 0 laesst sich lokal, global, als Startwert und als Rueckgabe schrei
 lokal ist null
 global ist null' 'import std.io;
 type T = class { v: int64; }
-var g: T := null;
+var g: T? := null;
 fn Frei(): T { return 0; }
 fn main(): int64 {
   if (Frei() == 0) { PrintLn("frei ist null"); }
@@ -197,7 +197,7 @@ EOF
 cat > "$TMP/kette.lyx" <<'EOF'
 import Demo.Mod2;
 import std.io;
-var g: TOuter := null;
+var g: TOuter? := null;
 fn main(): int64 {
   g := new TOuter();
   g.Item(0).SetS("x"c);
