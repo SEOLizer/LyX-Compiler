@@ -35,7 +35,7 @@ Letzte Messung:    2026-12-13, lyxc 1.3.2D        ← Abschnitte 2 und 4
 | Android-Stdlib: `std/android/{log, jni, asset, sensor, input, native_window, looper, native_activity, app_glue, gles2, manifest_gen, random, restrictions, ioctl, zip_writer, apk_builder}` | ✅ |
 | AndroidManifest.xml-Generator + Pure-Lyx ZIP-Writer + APK-Builder | ✅ |
 | `make singularity` (S3 == S4 bit-identisch) | ✅ über alle 22 Commits |
-| Externe Library-Calls via PLT (libandroid, libGLESv2, libEGL, …) | ❌ [#3110](https://github.com/SEOLizer/LyX-Compiler/issues/3110) — **einziger verbliebener Blocker** |
+| Externe Library-Calls via PLT (libandroid, libGLESv2, libEGL, …) | ❌ [#3110](https://github.com/SEOLizer/LyX-Compiler/issues/3110) — **nicht mehr der einzige Blocker**: ein Android-Programm ohne `--shared` hat keine Sektionskoepfe (`e_shentsize` 0, Messung 2026-12-18 mit readelf; bionic meldet `unsupported e_shentsize: 0x0`) |
 | String-Literals in eigener `.rodata`-Section | ❌ [#3113](https://github.com/SEOLizer/LyX-Compiler/issues/3113) — aber **kein Blocker**: die Literale liegen in `.text` und funktionieren (unter `qemu-aarch64` nachgewiesen) |
 | NDK / Emulator End-to-End-Loadtest | ❌ [#3115](https://github.com/SEOLizer/LyX-Compiler/issues/3115) — **Werkzeuge sind lokal vorhanden**, es fehlt der Testaufbau |
 | `@jni` prüft seine Argumente nicht | ❌ [#3116](https://github.com/SEOLizer/LyX-Compiler/issues/3116) — unquotiert (`class=com.example.X`) wird kommentarlos angenommen und das Mangling verworfen |

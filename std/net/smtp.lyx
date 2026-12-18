@@ -22,6 +22,7 @@ unit std.net.smtp;
 import std.net.socket;
 import std.net.dns;
 import std.net.types;
+import std.net.tls;
 
 // SMTP port constants
 pub con SMTP_PORT: int64 := 25;
@@ -38,8 +39,11 @@ pub con SMTP_AUTH_SUCCESS: int64 := 235;
 
 // SMTP connection wrapper
 pub type SMTPConn = struct {
-  conn: TCPConn;       // Underlying TCP connection
+  conn: TCPConn;       // Underlying TCP connection (bleibt erstes Feld)
   connected: int64;    // 1 if connected and greeting received
+  tls: int64;          // 1 wenn der TLS-Handschlag steht (#3456)
+  tlsCtx: TLSContext;  // Vertrauensanker (nur bei tls == 1)
+  tlsConn: TLSConn;    // TLS-Sitzung (nur bei tls == 1)
 };
 
 // SMTP email structure
@@ -50,6 +54,21 @@ pub type SMTPEmail = struct {
   body: int64;         // Pointer to body text (pchar)
 };
 
+// Einziger Lese- und Schreibweg der Unit (#3456): TLS nach dem Handschlag, sonst Klartext.
+fn _smtpLese(conn: SMTPConn, buf: int64, n: int64): int64 {
+  if (conn.tls == 1) {
+    return TLSRead(conn.tlsConn, buf, n);
+  }
+  return TCPConnRead(conn.conn, buf as pchar, n);
+}
+
+fn _smtpSchreibe(conn: SMTPConn, buf: int64, n: int64): int64 {
+  if (conn.tls == 1) {
+    return TLSWrite(conn.tlsConn, buf, n);
+  }
+  return TCPConnWrite(conn.conn, buf as pchar, n);
+}
+
 // Read SMTP response line
 // Returns response code (first 3 digits), or -1 on error
 // buf must be at least 512 bytes
@@ -59,7 +78,7 @@ pub fn SMTPReadResponse(conn: SMTPConn, buf: int64): int64 {
   var i: int64;
   var c: int64;
   
-  n := TCPConnRead(conn.conn, buf as pchar, 511);
+  n := _smtpLese(conn, buf, 511);
   if (n <= 0) {
     return -1;
   }
@@ -107,7 +126,7 @@ pub fn SMTPSendCmd(conn: SMTPConn, cmd: int64, len: int64): int64 {
   poke8(cmdBuf + len + 1, 10);  // \n
   
   // Send
-  n := TCPConnWrite(conn.conn, cmdBuf as pchar, len + 2);
+  n := _smtpSchreibe(conn, cmdBuf, len + 2);
   munmap(cmdBuf, len + 2);
   
   return n;
@@ -383,54 +402,188 @@ pub fn SMTPBuildMessage(email: SMTPEmail): int64 {
   return buf;
 }
 
-// Connect to SMTP server
-// host: hostname (e.g., "smtp.example.com")
-// port: port number (25 or 587)
-// Returns SMTPConn, caller must call SMTPClose()
-pub fn SMTPConnect(host: int64, port: int64): SMTPConn {
+// Oeffnet nur den TCP-Socket (DNS + connect). fd < 0 bei Fehler.
+fn _smtpTcpAuf(host: int64, port: int64): SMTPConn {
   var sconn: SMTPConn;
   var conn: TCPConn;
   var ip: int64;
-  var respBuf: int64;
-  var code: int64;
-  
+
   sconn.conn.fd := -1;
   sconn.connected := 0;
-  
-  // Resolve hostname
+  sconn.tls := 0;
+
   ip := GetHostByName(host as pchar);
   if (ip == 0) {
     return sconn;
   }
-  
-  // Connect TCP
+
   conn := TCPConnect(ip, port);
   if (conn.fd < 0) {
     return sconn;
   }
-  
+
   // Enable TCP_NODELAY
   TCPConnSetNodelay(conn, true);
-  
   sconn.conn := conn;
-  
+  return sconn;
+}
+
+// Schliesst den Socket: danach ist nichts mehr im Klartext erreichbar (#3456).
+fn _smtpZu(ref sconn: SMTPConn) {
+  TCPConnClose(sconn.conn);
+  sconn.conn.fd := -1;
+  sconn.connected := 0;
+  sconn.tls := 0;
+}
+
+// TLS-Handschlag auf dem bestehenden Socket (#3456). Scheitert er, wird der
+// Socket geschlossen. Rueckgabe 0 bei Erfolg, -1 bei Fehler.
+fn _smtpHandschlag(ref sconn: SMTPConn, ctx: TLSContext, hostname: pchar): int64 {
+  if (ctx.initialized != 1 || (hostname as int64) == 0) {
+    TLSFree(ctx);
+    _smtpZu(sconn);
+    return -1;
+  }
+  var tc: TLSConn := TLSConnect(ctx, sconn.conn.fd, hostname);
+  if (tc.connected != 1) {
+    TLSFree(ctx);
+    _smtpZu(sconn);
+    return -1;
+  }
+  sconn.tls := 1;
+  sconn.tlsCtx := ctx;
+  sconn.tlsConn := tc;
+  return 0;
+}
+
+// Liest eine vollstaendige Antwort Zeile fuer Zeile bis zur Schlusszeile
+// ("250 ..." statt "250-..."), ohne ein Byte dahinter zu verbrauchen. Vor dem
+// STARTTLS-Handschlag ist das wichtig: ein Byte, das der Server nach der
+// Antwort schickt, darf nicht im Klartext gelesen werden. Rueckgabe: Code der
+// Schlusszeile, -1 bei Fehler.
+fn _smtpAntwort(ref sconn: SMTPConn): int64 {
+  var zeilen: int64 := 0;
+  while (zeilen < 64) {
+    var buf: int64 := mmap(0, 512, PROT_RW, MAP_ANON, FD_NONE, 0);
+    if (buf == 0) {
+      return -1;
+    }
+    var pos: int64 := 0;
+    var fertig: bool := false;
+    while (pos < 511 && !fertig) {
+      var n: int64 := _smtpLese(sconn, buf + pos, 1);
+      if (n <= 0) {
+        munmap(buf, 512);
+        return -1;
+      }
+      if (peek8(buf + pos) == 10) {
+        fertig := true;
+      }
+      pos := pos + 1;
+    }
+    if (!fertig || pos < 4) {
+      munmap(buf, 512);
+      return -1;
+    }
+    var code: int64 := (peek8(buf) - 48) * 100 + (peek8(buf + 1) - 48) * 10 + (peek8(buf + 2) - 48);
+    var schluss: bool := peek8(buf + 3) != 45;
+    munmap(buf, 512);
+    if (schluss) {
+      return code;
+    }
+    zeilen := zeilen + 1;
+  }
+  return -1;
+}
+
+// Connect to SMTP server (Klartext, Port 25/587). Ohne TLS-Handschlag.
+// host: hostname (e.g., "smtp.example.com")
+// port: port number (25 or 587)
+// Returns SMTPConn, caller must call SMTPClose()
+pub fn SMTPConnect(host: int64, port: int64): SMTPConn {
+  var sconn: SMTPConn := _smtpTcpAuf(host, port);
+  if (sconn.conn.fd < 0) {
+    return sconn;
+  }
+
   // Read server greeting (220 ...)
-  respBuf := mmap(0, 512, PROT_RW, MAP_ANON, FD_NONE, 0);
+  var respBuf: int64 := mmap(0, 512, PROT_RW, MAP_ANON, FD_NONE, 0);
   if (respBuf == 0) {
-    TCPConnClose(conn);
-    sconn.conn.fd := -1;
+    _smtpZu(sconn);
     return sconn;
   }
-  
-  code := SMTPReadResponse(sconn, respBuf);
+  var code: int64 = SMTPReadResponse(sconn, respBuf);
   munmap(respBuf, 512);
-  
+
   if (code != SMTP_READY) {
-    TCPConnClose(conn);
-    sconn.conn.fd := -1;
+    _smtpZu(sconn);
     return sconn;
   }
-  
+
+  sconn.connected := 1;
+  return sconn;
+}
+
+// SMTPS (Port 465, implizites TLS): Handschlag direkt nach dem TCP-Aufbau, dann
+// die Begruessung ueber TLS. ctx: TLSInit() oder TLSInitMitStore(...).
+// Scheitert etwas, ist connected == 0 und der Socket zu (#3456).
+pub fn SMTPConnectTLS(host: int64, port: int64, ctx: TLSContext, hostname: pchar): SMTPConn {
+  var sconn: SMTPConn := _smtpTcpAuf(host, port);
+  if (sconn.conn.fd < 0) {
+    return sconn;
+  }
+  if (_smtpHandschlag(sconn, ctx, hostname) != 0) {
+    return sconn;
+  }
+  var respBuf: int64 := mmap(0, 512, PROT_RW, MAP_ANON, FD_NONE, 0);
+  if (respBuf == 0) {
+    _smtpZu(sconn);
+    return sconn;
+  }
+  var code: int64 = SMTPReadResponse(sconn, respBuf);
+  munmap(respBuf, 512);
+  if (code != SMTP_READY) {
+    _smtpZu(sconn);
+    return sconn;
+  }
+  sconn.connected := 1;
+  return sconn;
+}
+
+// STARTTLS (Port 587 o. 25): Begruessung, EHLO, STARTTLS im Klartext; nur eine
+// 220 als Antwort auf STARTTLS erlaubt den Handschlag. Jede andere Antwort
+// schliesst den Socket. Nach dem Handschlag ist der Verkehr verschluesselt;
+// die Sitzung braucht danach ein neues EHLO (RFC 3207), das SMTPSend selbst
+// sendet.
+pub fn SMTPConnectSTARTTLS(host: int64, port: int64, ctx: TLSContext, hostname: pchar): SMTPConn {
+  var sconn: SMTPConn := _smtpTcpAuf(host, port);
+  if (sconn.conn.fd < 0) {
+    return sconn;
+  }
+  if (_smtpAntwort(sconn) != SMTP_READY) {
+    _smtpZu(sconn);
+    return sconn;
+  }
+  var ehlo: int64 = SMTPBuildEhlo(0);
+  if (ehlo == 0) {
+    _smtpZu(sconn);
+    return sconn;
+  }
+  SMTPSendCmd(sconn, ehlo, SMTPStrLen(ehlo));
+  munmap(ehlo, 256);
+  if (_smtpAntwort(sconn) != SMTP_OK) {
+    _smtpZu(sconn);
+    return sconn;
+  }
+  var starttls: int64 = "STARTTLS"c as int64;
+  SMTPSendCmd(sconn, starttls, 8);
+  if (_smtpAntwort(sconn) != SMTP_READY) {
+    _smtpZu(sconn);
+    return sconn;
+  }
+  if (_smtpHandschlag(sconn, ctx, hostname) != 0) {
+    return sconn;
+  }
   sconn.connected := 1;
   return sconn;
 }
@@ -563,7 +716,7 @@ pub fn SMTPSendMessage(conn: SMTPConn, email: SMTPEmail): int64 {
   msgLen := SMTPStrLen(msgBuf);
   
   // Send message
-  TCPConnWrite(conn.conn, msgBuf as pchar, msgLen);
+  _smtpSchreibe(conn, msgBuf, msgLen);
   munmap(msgBuf, 8192);
   
   // Read response
@@ -644,6 +797,10 @@ pub fn SMTPQuit(conn: SMTPConn): int64 {
 
 // Close SMTP connection
 pub fn SMTPClose(conn: SMTPConn) {
+  if (conn.tls == 1) {
+    TLSClose(conn.tlsConn);
+    TLSFree(conn.tlsCtx);
+  }
   if (conn.conn.fd >= 0) {
     TCPConnClose(conn.conn);
   }

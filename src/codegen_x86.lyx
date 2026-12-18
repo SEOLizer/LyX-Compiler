@@ -1580,6 +1580,7 @@ pub type Codegen = class {
   verifyTmr:     int64;   // 1 = --verify-tmr
   tmrSweepFn:    int64;   // #2923: 1 = --tmr-sweep=funktion (Sweep am Funktionseintritt)
   tmrSweepLoop:  int64;   // #2923: 1 = --tmr-sweep=schleife (Sweep je CG_TMR_SWEEP_PERIOD Durchlaeufe)
+  tmrSweepPeriod: int64; // --tmr-sweep-periode=N: Durchlaeufe je Sweep (0 = CG_TMR_SWEEP_PERIOD)
   tmrSweepCnt:   int64;   // #2923: Datenoffset des Durchlaufzaehlers
   tmrSweepCntOn: int64;   // #2923: 1, sobald der Zaehler angelegt ist
   tmrUpgNest:    int64;   // #2909: 1 = tmr_upgrade-Rumpf enthaelt eine Verschachtelung/einen Abschluss
@@ -3036,10 +3037,11 @@ pub type Codegen = class {
   }
 
   // #2923: periodischer Sweep (--tmr-sweep=schleife). Vor jeder Bedingung einer Schleife:
-  // Durchlaufzaehler (Datenzelle) um eins verringern; bei 0 neu auf CG_TMR_SWEEP_PERIOD
-  // setzen und den Sweep laufen lassen. Ohne Schalter oder ohne globale @redundant-
-  // Variable kein Code. Vektorisierte Schleifen (#2194) laufen OHNE Sweep: ihre skalare
-  // Fassung steht dahinter und traegt die Pruefung nicht. Kein Signal, kein Handler:
+  // Durchlaufzaehler (Datenzelle) um eins verringern; bei 0 neu auf die Periode
+  // (--tmr-sweep-periode, Standard CG_TMR_SWEEP_PERIOD) setzen und den Sweep laufen lassen.
+  // Ohne Schalter oder ohne globale @redundant-Variable kein Code. Vektorisierte Schleifen
+  // (#2194) sweepen am Eintritt der Vektorfassung (cg_genWhile, #3447), nicht je Block: die
+  // skalare Fassung steht dahinter und wird dort uebersprungen. Kein Signal, kein Handler:
   // der Sweep laeuft synchron zwischen zwei Anweisungen.
   fn cg_tmrLoopSweep() {
     if (self.tmrSweepLoop == 0) { return; }
@@ -3059,11 +3061,13 @@ pub type Codegen = class {
       lsLok += 1;
     }
     if (lsHat == 0) { return; }
+    var lsPer: int64 := self.tmrSweepPeriod;
+    if (lsPer == 0) { lsPer := CG_TMR_SWEEP_PERIOD; }
     if (self.tmrSweepCntOn == 0) {
       self.tmrSweepCntOn := 1;
       self.tmrSweepCnt := self.dataLen;
       var lsK: int64 := 0;
-      while (lsK < 8) { self.cg_edata((CG_TMR_SWEEP_PERIOD >> (lsK * 8)) & 255); lsK += 1; }
+      while (lsK < 8) { self.cg_edata((lsPer >> (lsK * 8)) & 255); lsK += 1; }
     }
     var lsP: int64 := 0;
     self.cg_e8(0x4C); self.cg_e8(0x8B); self.cg_e8(0x1D);        // mov r11,[rip+Z]
@@ -3072,7 +3076,7 @@ pub type Codegen = class {
     self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0x1D);        // mov [rip+Z],r11
     lsP := self.codeLen; self.cg_e32(0); self.cg_addPatch(lsP, self.tmrSweepCnt, 0, CG_PATCH_STR);
     var jSk: int64 := self.cg_tmrJcc32(0x85);                    // jnz skip (noch nicht 0)
-    self.cg_e8(0x41); self.cg_e8(0xBB); self.cg_e32(CG_TMR_SWEEP_PERIOD);   // mov r11d, PERIOD
+    self.cg_e8(0x41); self.cg_e8(0xBB); self.cg_e32(lsPer);      // mov r11d, PERIOD (<= 2^31-1, Parser)
     self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0x1D);        // mov [rip+Z],r11
     lsP := self.codeLen; self.cg_e32(0); self.cg_addPatch(lsP, self.tmrSweepCnt, 0, CG_PATCH_STR);
     if (lsGlob != 0) {
@@ -14118,6 +14122,81 @@ pub type Codegen = class {
     return 1;
   }
 
+  // Ein Literal, dessen Zeiger die Funktion verlaesst (`return [..]`, oder ein Name, der das
+  // Array zurueckgibt), darf nicht auf den Stapel: der Rahmen ist nach dem Ruecksprung tot.
+  // Es entsteht als eigener Block, Laenge 16 + 8 n (cap = len = n) -- genau die Laenge, die
+  // cg_emitArrayFreiLi beim Freigeben errechnet. Gleiche Herkunft wie _lowerArrayLit (IR-Weg).
+  // Bis 4096 Byte aus der Bump-Arena (wenige Bytes je Aufruf, gemessen 100000 Aufrufe = 3 MB);
+  // groesser per mmap. Die Arena gibt nichts zurueck: ein Freigeben (munmap) auf diesen Block
+  // darf nicht wirken, deshalb liegt der Blockanfang nie auf einer Seitengrenze (siehe unten).
+  // shortcut: Arena-Bloecke werden nie freigegeben (leaken bis Prozessende), bis Eigentum des
+  // Rueckgabewerts geregelt ist.
+  fn cg_genArrayLitHeap(ni: int64) {
+    var cnt: int64 := 0;
+    var el: int64 := self.cg_nc0(ni);
+    while (el != -1) { cnt := cnt + 1; el := self.cg_nnext(el); }
+    var bytes: int64 := 16 + cnt * 8;
+    if (self.poolDepth > 0) { self.cg_emitPoolAllocRoh(bytes); }
+    else if (bytes <= 4096) {
+      // #3441: Blockanfang nie seitenausgerichtet. Ein munmap (push-Wachstum, dispose) auf
+      // diese Adresse liefert dann EINVAL und tut nichts -- sonst gaebe er die Seite frei,
+      // in der andere Arena-Bloecke liegen. 8 Byte mehr anfordern, bei (p & 4095) == 0 um 8
+      // weiterschieben; das Ergebnis ist die Adresse, die der Aufrufer benutzt und freigibt.
+      self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC6); self.cg_e32(bytes + 8);  // mov rsi, bytes+8
+      self.cg_emitBumpAllocRsi();                                                  // rax = Block
+      self.cg_e8(0x48); self.cg_e8(0xA9); self.cg_e32(4095);                       // test rax, 4095
+      var pAusger: int64 := self.cg_bumpVor(0x85);                                 // jne: nicht ausgerichtet
+      self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC0); self.cg_e8(0x08);      // add rax, 8
+      self.cg_bumpZiel(pAusger);
+    }
+    else {
+      self.cg_e8(0x31); self.cg_e8(0xFF);                                        // xor edi, edi
+      self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC6); self.cg_e32(bytes);  // mov rsi, bytes
+      self.cg_e8(0xBA); self.cg_e8(0x03); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00); // mov edx, PROT_RW
+      self.cg_e8(0xB8); self.cg_e8(0x22); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00); // mov eax, MAP_ANON|PRIVATE
+      self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xC2);                      // mov r10, rax
+      self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC0);
+      self.cg_e8(0xFF); self.cg_e8(0xFF); self.cg_e8(0xFF); self.cg_e8(0xFF);   // mov rax, -1
+      self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xC0);                      // mov r8, rax
+      self.cg_e8(0x45); self.cg_e8(0x31); self.cg_e8(0xC9);                      // xor r9d, r9d
+      self.cg_e8(0xB8); self.cg_e8(0x09); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00); // mov eax, SYS_mmap
+      self.cg_e8(0x0F); self.cg_e8(0x05);                                        // syscall
+      self.cg_emitMmapGeprueft();
+    }
+    self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC1); self.cg_e32(cnt);      // mov rcx, cnt
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x08);                        // mov [rax], rcx     (cap)
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x48); self.cg_e8(0x08);      // mov [rax+8], rcx   (len)
+    self.cg_pushRax();                                                           // Zeiger ueber die Elementauswertung
+    el := self.cg_nc0(ni);
+    var i: int64 := 0;
+    while (el != -1) {
+      self.cg_genExprEsc(el);                                                    // verschachtelte Literale ebenso
+      self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x0C); self.cg_e8(0x24);    // mov rcx, [rsp]
+      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x81); self.cg_e32(16 + i * 8);  // mov [rcx+disp], rax
+      i += 1;
+      el := self.cg_nnext(el);
+    }
+    self.cg_popRax();
+  }
+
+  // Ausdruck, dessen Wert die Funktion verlaesst: ein Literal geht auf den Block, alles andere
+  // wie cg_genExpr. Leeres Literal und Tupel fallen durch (eigene Wege).
+  fn cg_genExprEsc(e: int64) {
+    if (e >= 0 && self.cg_nkind(e) == 100 && self.cg_nc0(e) != -1) { self.cg_genArrayLitHeap(e); return; }
+    self.cg_genExpr(e);
+  }
+
+  // Initialisierer einer lokalen Variable: ein Literal, dessen Name den Rahmen verlaesst,
+  // wird Block (cg_genArrayLitHeap); sonst wie bisher.
+  fn cg_genInitEsc(init: int64, name: pchar, nlen: int64) {
+    if (init >= 0 && self.cg_nkind(init) == 100 && self.cg_nc0(init) != -1 && self.curBodyNode >= 0
+        && self.cg_arrFlucht(self.curBodyNode, name, nlen, 0, 0) != 0) {
+      self.cg_genArrayLitHeap(init);
+      return;
+    }
+    self.cg_genExpr(init);
+  }
+
   // #3419: Ist der Operand von `dispose` ein ARRAY-FELD (`dispose self.items`, `dispose b.items`)?
   // Die Klasse des Empfaengers muss bekannt sein und das Feld den Typnamen "Array" tragen
   // (`Array<T>`, `T[]`, `array<T>`). Nicht erfasst: ein Feld fester Groesse `[N]T`.
@@ -22150,12 +22229,18 @@ pub type Codegen = class {
     }
 
     var aliasArgs: int64 := 0 - 1;
+    // #3442: Vorgabewerte werden unter dem NAMEN der Funktion gesucht (defTab),
+    // nicht unter der Marke "m_name" des Namensraums.
+    var defNameP: pchar := fname;
+    var defNameL: int64 := fnlen;
     if (isMethod == 1) {
       var arecv: int64 := self.cg_nc0(ni);
       if (arecv >= 0 && self.cg_nkind(arecv) == CGN_IDENT) {
         var arn: pchar := self.cg_nsval(arecv);
         var arl: int64 := self.cg_nslen(arecv);
         if (self.cg_isAlias(arn, arl) != 0) {
+          defNameP := fname;
+          defNameL := fnlen;
           var alc: int64 := alloc(8);
           var amb: int64 := self.cg_mangleInto(arn, arl, fname, fnlen, alc);
           fname     := amb as pchar;
@@ -22578,7 +22663,7 @@ pub type Codegen = class {
           var dpn: int64 := self.cg_nc0(cgDefFuncNi);
           while (dpn >= 0) { dpc += 1; dpn := self.cg_nnext(dpn); }
           if (dpc > dExpl) { dVorgabe := 1; }
-        } else if (isMethod == 0 && self.cg_findDefault(fname, fnlen, dExpl) >= 0) {
+        } else if (isMethod == 0 && self.cg_findDefault(defNameP, defNameL, dExpl) >= 0) {
           dVorgabe := 1;
         }
         if (dVorgabe == 0 && dLetzteNicht + 1 < dExpl) {
@@ -22649,7 +22734,7 @@ pub type Codegen = class {
         var dpi: int64 := argc;
         var weiter: int64 := 1;
         while (weiter == 1) {
-          var di: int64 := self.cg_findDefault(fname, fnlen, dpi);
+          var di: int64 := self.cg_findDefault(defNameP, defNameL, dpi);
           if (di < 0) { weiter := 0; }
           if (di >= 0) {
             var db: int64 := self.defTab + di * 48;
@@ -27524,7 +27609,7 @@ pub type Codegen = class {
         } else {
           // #2133: ein Satz bleibt ein Satz (nicht auspacken).
           if (vdSatz == 2) { self.satzKontext := 1; }
-          if (self.cg_litImRahmen(init, name, nlen, localIdx) == 0) { self.cg_genExpr(init); }   // #3419
+          if (self.cg_litImRahmen(init, name, nlen, localIdx) == 0) { self.cg_genInitEsc(init, name, nlen); }   // #3419
           // #3383: `var a: S[] := [];` -- das leere Literal beginnt mit cap 1024
           // zu je acht Byte; bei breiteren Struct-Elementen die Kapazitaet
           // angleichen (derselbe Block, cg_emitEmptyDynArray).
@@ -28638,7 +28723,7 @@ pub type Codegen = class {
         // WP-AS-10: save return value around defer emission
         if (expr >= 0) {
           if (self.curFnRetFnWert != 0) { self.cg_genAlsSatz(expr); }        // #2133
-          else { self.cg_genExpr(expr); }
+          else { self.cg_genExprEsc(expr); }
           self.cg_retToF64(expr);                                            // #2004
           if (self.lockstepActive != 0) { self.cg_lockstepPruefe(expr); }   // #1878
           self.cg_pushRax();
@@ -28653,7 +28738,7 @@ pub type Codegen = class {
           // #2133: ueber die Rueckgabegrenze geht ein Funktionswert als Satz
           // (siehe "Funktionswerte" bei cg_localRufArt).
           if (self.curFnRetFnWert != 0) { self.cg_genAlsSatz(expr); }
-          else { self.cg_genExpr(expr); }
+          else { self.cg_genExprEsc(expr); }
           self.cg_retToF64(expr);                                            // #2004
           // #1878: derselbe Vergleich wie im defer-Zweig darueber — die
           // beiden muessen uebereinstimmen, sonst haengt der Nachweis am
@@ -31985,17 +32070,21 @@ pub type Codegen = class {
     var vmUeber: int64 := 0 - 1;
     var vmKasten: int64 := alloc(168);
     var vsKasten: int64 := alloc(144);  // #2360 Scheibe C; #2415: +wertKn  // #2350: Art/Wert/Objekt-/Feldversatz der Schranke; #2363: [88..104] Basisknoten der drei Zeiger; #2375: [112] Kopiermarke; #2378: [120..160] Objekt-/Feldversatz je Zeiger
-    if (self.cg_vmErkennen(ni, vmKasten) != 0) { vmUeber := self.cg_vmEmit(vmKasten); }
+    // #3447 Punkt 3: Eine vektorisierte Schleife laeuft in der Vektorfassung, die skalare
+    // Schleife wird uebersprungen -- ihr Sweep (cg_tmrLoopSweep vor jeder Bedingung) faellt
+    // dann weg. Darum ein Sweep am EINTRITT jeder Vektorfassung, vor dem ersten Register.
+    // Die Vektorfassung selbst hat keinen Sweep je Block (Kern belegt die Register dort).
+    if (self.cg_vmErkennen(ni, vmKasten) != 0) { self.cg_tmrLoopSweep(); vmUeber := self.cg_vmEmit(vmKasten); }
     // #2335: sonst vielleicht eine Reduktion. Die beiden Formen schliessen
     // sich aus — die eine schreibt in ein Feld, die andere in ein Local —,
     // deshalb wird nur gefragt, wenn die erste nicht gegriffen hat.
-    else if (self.cg_vrErkennen(ni, vmKasten) != 0) { vmUeber := self.cg_vrEmit(vmKasten); }
+    else if (self.cg_vrErkennen(ni, vmKasten) != 0) { self.cg_tmrLoopSweep(); vmUeber := self.cg_vrEmit(vmKasten); }
     // #2360 Scheibe C: sonst vielleicht eine Suchschleife, die sich
     // vorspulen laesst. Sie schliesst die beiden anderen Formen aus (ihr
     // Rumpf beginnt mit `if`, nicht mit einer Ablage), und sie braucht
     // KEINEN Sprung ueber die skalare Fassung — das Vorspulen steht davor
     // und die skalare Schleife laeuft danach mit dem vorgespulten `i`.
-    else if (self.cg_vsErkennen(ni, vsKasten) != 0) { self.cg_vsEmit(vsKasten); }
+    else if (self.cg_vsErkennen(ni, vsKasten) != 0) { self.cg_tmrLoopSweep(); self.cg_vsEmit(vsKasten); }   // #3447 Punkt 3
     var U:              int64 := self.cg_unrollFactor();
     var savedBreakHead: int64 := self.curBreakHead;
     var savedContHead:  int64 := self.curContHead;
