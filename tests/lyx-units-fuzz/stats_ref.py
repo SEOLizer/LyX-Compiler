@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 # Referenz zu stats_fuzz.lyx. Ganzzahlig: Mittel und Varianz schneiden gegen
 # null ab, die Varianz ist die der Grundgesamtheit um das abgeschnittene Mittel,
-# der Median ist das obere mittlere Element.
+# der Median ist das obere mittlere Element. std/stats.lyx dokumentiert diesen
+# Vertrag NICHT: die Referenz haelt fuer Median und Varianz das heutige
+# Verhalten fest.
 import sys, math
 def div(a, b): return abs(a) // b if a >= 0 else -(abs(a) // b)
 z = [l.split() for l in open(sys.argv[1]) if l.strip()]

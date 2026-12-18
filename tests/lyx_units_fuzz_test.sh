@@ -115,13 +115,15 @@ fi
 
 # Gegenprobe: ein verfaelschtes Ergebnis muss die Referenz rot machen.
 timeout 120 "$TMP/sort" >"$TMP/sort.out" 2>&1
-sed '0,/^S [^ ]/s/^S \([^ ]*\)/S 9\1/' "$TMP/sort.out" >"$TMP/sort.kaputt"
-if cmp -s "$TMP/sort.out" "$TMP/sort.kaputt"; then
-  echo "FAIL gegenprobe: nichts verfaelscht"; fail=$((fail + 1))
-elif python3 "$DIR/sort_ref.py" "$TMP/sort.kaputt" >/dev/null 2>&1; then
-  echo "FAIL gegenprobe: verfaelschte Sortierung gilt als richtig"; fail=$((fail + 1))
+# Zwei verschiedene Werte der ersten S-Zeile mit >= 2 verschiedenen Werten
+# tauschen: gueltige Zahlen, gleiche Menge, falsche Ordnung.
+awk '!t && $1=="S" { for (i=3;i<=NF;i++) if ($i != $2) { x=$2; $2=$i; $i=x; t=1; break } } 1' \
+  "$TMP/sort.out" >"$TMP/sort.kaputt"
+out="$(python3 "$DIR/sort_ref.py" "$TMP/sort.kaputt" 2>&1)"; rc=$?
+if [ "$rc" != 0 ] && grep -q '^Abweichung' <<<"$out" && ! grep -q Traceback <<<"$out"; then
+  echo "PASS gegenprobe (vertauschte Werte als Abweichung erkannt)"; pass=$((pass + 1))
 else
-  echo "PASS gegenprobe (verfaelschter Wert erkannt)"; pass=$((pass + 1))
+  echo "FAIL gegenprobe: rc=$rc $(head -n2 <<<"$out")"; fail=$((fail + 1))
 fi
 
 echo "----"

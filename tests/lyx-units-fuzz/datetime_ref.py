@@ -7,9 +7,15 @@ for l in open(sys.argv[1]):
     if not v: continue
     n += 1
     y, mo, tg, h, mi, s = v[:6]
-    d = datetime.datetime(y, mo, tg, h, mi, s)
+    try:
+        d = datetime.datetime(y, mo, tg, h, mi, s)
+    except ValueError:
+        if v[6] != 0:
+            fehler += 1
+            if fehler <= 3: print("Abweichung: IsValidDate(%d,%d,%d) wahr" % (y, mo, tg))
+        continue
     iso = d.isocalendar()
-    soll = [calendar.timegm(d.timetuple()), y, mo, tg, h, mi, s,
+    soll = [1, calendar.timegm(d.timetuple()), y, mo, tg, h, mi, s,
             d.isoweekday() % 7, d.timetuple().tm_yday, iso[1], iso[0]]
     if v[6:] != soll:
         fehler += 1

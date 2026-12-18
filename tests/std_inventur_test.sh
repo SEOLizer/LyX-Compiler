@@ -8,7 +8,7 @@
 #
 # Rot, wenn: eine Unit unter std/ keine Zeile hat; eine Zeile keine Unit mehr
 # hat; eine belegte Art keinen Test nennt; ein genannter Test fehlt oder die
-# Unit nicht importiert.
+# Unit weder direkt noch ueber eine Import-Stufe erreicht.
 #
 # Aufruf: std_inventur_test.sh [wurzel inventur.tsv]
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -20,6 +20,14 @@ import glob, os, re, sys, collections
 wurzel, tsv = sys.argv[1], sys.argv[2]
 units = {p[len(wurzel)+1:-4].replace('/', '.') for p in glob.glob(wurzel + '/std/**/*.lyx', recursive=True)}
 fehler, gesehen, zahl = [], set(), collections.Counter()
+def importe(p):
+    return set(re.findall(r'\bimport\s+(std(?:\.\w+)+)', open(p, errors='replace').read()))
+def erreicht(p):  # direkt oder ueber eine Stufe (std.math leitet an std.libm)
+    s = importe(p)
+    for x in list(s):
+        q = os.path.join(wurzel, x.replace('.', '/') + '.lyx')
+        if os.path.isfile(q): s |= importe(q)
+    return s
 for l in open(tsv, encoding='utf-8'):
     if l.startswith('#'): continue
     z = l.rstrip('\n').split('\t')
@@ -36,7 +44,7 @@ for l in open(tsv, encoding='utf-8'):
     for t in tests.split(','):
         p = os.path.join(wurzel, t)
         if not os.path.isfile(p): fehler.append('TEST FEHLT %s: %s' % (u, t))
-        elif not re.search(r'\bimport\s+%s(?![\w.])' % re.escape(u), open(p, errors='replace').read()):
+        elif u not in erreicht(p):
             fehler.append('KEIN IMPORT %s: %s' % (u, t))
 for u in sorted(units - gesehen): fehler.append('FEHLT %s' % u)
 for f in fehler: print(f)
