@@ -578,6 +578,15 @@ test-lyxos-abgleich:
 	fi; \
 	exit $$rc
 
+# Metamorphe Tests (#3498): tools/emi.sh ueber tests/differenz und EMI_SEEDS
+# Zufallsprogramme (#3465). Langer Lauf, nicht Teil von `make test` (dort nur
+# tests/emi_test.sh).
+#   make emi            make emi EMI_SEEDS=200 EMI_JOBS=4
+EMI_SEEDS ?= 20
+.PHONY: emi
+emi: lyxc
+	bash tools/emi.sh -z $(EMI_SEEDS) tests/differenz
+
 .PHONY: test-messung
 # #2666: Die Zeitmessungen gebuendelt auf einer RUHIGEN Maschine fahren.
 #
