@@ -4,7 +4,9 @@
 # Aufruf danach ueberschreibt die Elemente. Gemessen wird der WERT, nicht das Vorhandensein:
 #   Fall 1: `return [11, 22, 33];`                    (Literal direkt)
 #   Fall 2: `var a: array<int64> := [..]; return a;`  (Name verlaesst den Rahmen)
-# Beide je auf x86-64 und arm64 (qemu-aarch64, gleicher IR-Weg, dort war es schon richtig).
+#   Fall 3: push auf das zurueckgegebene Array (Blockanfang darf nicht munmap-bar sein)
+#   Fall 4: 100000 Aufrufe mit Literal-Rueckgabe -- Speicherspitze (Arena statt Seite je Aufruf)
+# Fall 1/2 je auf x86-64 und arm64 (qemu-aarch64, gleicher IR-Weg, dort war es schon richtig).
 # Gegenseite: ein Literal, das nur als Argument dient, bleibt auf dem Stapel und ist richtig.
 set -uo pipefail
 ulimit -c 0
@@ -55,10 +57,40 @@ fn main(): int64 {
     return 0;
 }
 EOF
+cat > "$TMP/push.lyx" <<EOF
+fn Mach(): array<int64> {
+    return [11, 22, 33];
+}
+fn main(): int64 {
+    var r: array<int64> := Mach();
+    push(r, 44);
+    PrintLn(len(r));
+    PrintLn(r[3]);
+    return 0;
+}
+EOF
+# Speicher: 100000 Aufrufe, je ein zurueckgegebenes Paar. Ohne Arena je eine Seite (400 MB),
+# mit Arena wenige MB. Die Schranke misst die Wirkung, nicht die Ausgabe.
+cat > "$TMP/rss.lyx" <<EOF
+fn Paar(i: int64): array<int64> {
+    return [i, i + 1];
+}
+fn main(): int64 {
+    var s: int64 := 0;
+    for i := 1 to 100000 {
+        var r: array<int64> := Paar(i);
+        s += r[1];
+    }
+    PrintLn(s);
+    return 0;
+}
+EOF
 ERW_LIT="11
 22
 33"
 ERW_SUM="66"
+ERW_PUSH="4
+44"
 
 lauf() { # quelle ziel(x86_64|arm64) -> setzt AUS
   local q="$1" t="$2" b="$TMP/$(basename "$1" .lyx).$2"
@@ -79,10 +111,23 @@ for t in x86_64 arm64; do
     if [ "$AUS" = "$ERW_LIT" ]; then ok "$t: var a := [..]; return a liefert 11 22 33 nach Stoer()"
     else nok "$t: var a + return a: Ausgabe '$(echo $AUS)' erwartet '11 22 33'"; fi
   else nok "$t: var a + return a: $AUS"; fi
+  if lauf "$TMP/push.lyx" "$t"; then
+    if [ "$AUS" = "$ERW_PUSH" ]; then ok "$t: push auf das Ergebnis (len 4, r[3] 44)"
+    else nok "$t: push auf das Ergebnis: Ausgabe '$(echo $AUS)' erwartet '4 44'"; fi
+  else nok "$t: push auf das Ergebnis: $AUS"; fi
   if lauf "$TMP/arg.lyx" "$t"; then
     if [ "$AUS" = "$ERW_SUM" ]; then ok "$t: Literal als Argument (Stapel) bleibt richtig: 66"
     else nok "$t: Literal als Argument: Ausgabe '$AUS' erwartet 66"; fi
   else nok "$t: Literal als Argument: $AUS"; fi
+  if [ "$t" = x86_64 ]; then
+    if lauf "$TMP/rss.lyx" "$t"; then
+      r="$( { /usr/bin/time -f '@@%M' "$TMP/rss.x86_64"; } 2>&1 )"
+      kb="$(echo "$r" | sed -n 's/^@@//p' | tail -1)"; out="$(echo "$r" | grep -v '^@@')"
+      if [ "$out" = "5000150000" ] && [ -n "$kb" ] && [ "$kb" -lt 50000 ]; then
+        ok "$t: 100000 Aufrufe mit Literal-Rueckgabe: Spitze ${kb} KB (Schranke 50000 KB, vorher 400000)"
+      else nok "$t: Literal-Rueckgabe in Schleife: Ausgabe '$out', Spitze ${kb} KB (Schranke 50000 KB)"; fi
+    else nok "$t: Literal-Rueckgabe in Schleife: $AUS"; fi
+  fi
 done
 
 echo
