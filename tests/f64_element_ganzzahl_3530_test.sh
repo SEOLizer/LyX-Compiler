@@ -48,5 +48,16 @@ fn main(): int64 {
 E
 pruef "Ganzzahl an Gleitkommaelement" f.lyx
 
+# int64-VARIABLE an ein Gleitkommaelement: Fehler wie beim skalaren `x := n`;
+# mit `as f64` und als Literal weiter erlaubt (oben bzw. hier).
+for st in "a[1] := n" "s.f[1] := n" "g[1][1] := n" "h[1] := n" "p[0] := n"; do
+  printf 'unit main;\ntype S = struct { f: f64[4]; };\nfn q(p: f64[], n: int64) { var a: f64[4]; var s: S; var g: [2][2]f64; var h: f32[2]; %s; }\nfn main(): int64 { return 0; }\n' "$st" > "$TMP/n.lyx"
+  if ( cd "$TMP" && "$LYXC" n.lyx --std-path="$ROOT" -o "$TMP/n.bin" ) >"$TMP/c.log" 2>&1; then echo "FAIL $st wird angenommen"; FAIL=$((FAIL+1))
+  elif grep -q "erwartet, int64 gegeben" "$TMP/c.log"; then echo "PASS $st abgewiesen"; PASS=$((PASS+1))
+  else echo "FAIL $st: $(grep -m1 -i error "$TMP/c.log")"; FAIL=$((FAIL+1)); fi
+done
+printf 'unit main;\nfn main(): int64 { var n: int64 := 7; var a: f64[4]; a[2] := n as f64; if (a[2] != 7.0) { return 1; } return 0; }\n' > "$TMP/as.lyx"
+pruef "n as f64 am Element" as.lyx
+
 echo "PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" = 0 ]
