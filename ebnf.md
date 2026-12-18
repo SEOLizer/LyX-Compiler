@@ -2328,9 +2328,8 @@ Die Meldungen der Laufzeitprüfungen gehen nach stderr.
 | Überlauf von `+`, `-`, `*` ohne `@overflow_check` | definiert: Zweierkomplement-Umlauf | ja | ja | ja |
 | Schiebeweite < 0 oder >= 64 | definiert: Weite modulo 64 | ja | ja | ja |
 | Variable ohne Startwert (lokal, global, Objektfeld) | definiert: 0, `false`, `null` | ja | ja | ja |
-| Auswertungsreihenfolge: Operanden, Aufruf mit höchstens 6 Argumentwörtern (`self` zählt mit) | definiert: links nach rechts | ja | ja | ja |
+| Auswertungsreihenfolge: Operanden, Aufrufargumente (`self` zuerst) | definiert: links nach rechts | ja | ja | ja |
 | Auswertungsreihenfolge bei `a[i] := v` | definiert: erst `v`, dann `i` | ja | ja | ja |
-| Auswertungsreihenfolge bei mehr als 6 Argumentwörtern | undefiniert (gemessen: x86-64 wertet ab dem 7. Wort zuerst aus) | - | - | - |
 | Rohzugriff `peek*`/`poke*` | undefiniert bei ungültiger Adresse; ohne Prüfung. Prüfbare Form: #3169 | - | - | - |
 
 Regeln für den Optimierer:
