@@ -22,6 +22,10 @@
 
 import src.parser;
 
+// #3484: 1 = asm-Block und match ohne `case _` gelten als Durchfall. Nur der
+// Linter setzt das (W010: unklar), sema nie (kein Fehler auf Verdacht).
+pub var fl_unsicherAlsDurch: int64 := 0;
+
 fn fl_kind(nodes: int64, i: int64): int64 { return peek64(nodes + i * PARSER_NODE_SIZE); }
 fn fl_c0(nodes: int64, i: int64): int64   { return peek64(nodes + i * PARSER_NODE_SIZE + NODE_OFF_C0); }
 fn fl_c1(nodes: int64, i: int64): int64   { return peek64(nodes + i * PARSER_NODE_SIZE + NODE_OFF_C1); }
@@ -133,7 +137,7 @@ fn fl_anweisungFaelltDurch(nodes: int64, src: int64, ni: int64): int64 {
   // Ende erreicht wird, entscheidet die umgebende Schleife (fl_hatBreak).
   if (k == NK_BREAK || k == NK_CONTINUE) { return 0; }
   // fail-open: ein asm-Block kann ret/jmp enthalten, wir sehen nicht hinein.
-  if (k == NK_ASM) { return 0; }
+  if (k == NK_ASM) { return fl_unsicherAlsDurch; }
   if (k == NK_BLOCK || k == NK_POOL) {
     var b: int64 := ni;
     if (k == NK_POOL) { b := fl_c0(nodes, ni); if (b < 0) { return 1; } }
@@ -247,6 +251,7 @@ fn fl_hatContinue(nodes: int64, ni: int64): int64 {
 fn fl_matchFaelltDurch(nodes: int64, src: int64, ni: int64): int64 {
   var cs: int64 := fl_c1(nodes, ni);
   if (cs < 0) { return 1; }
+  if (fl_unsicherAlsDurch != 0 && fl_matchOhneRest(nodes, ni) != 0) { return 1; }
   while (cs >= 0) {
     var body: int64 := fl_c1(nodes, cs);
     if (body < 0) { return 1; }
@@ -257,6 +262,86 @@ fn fl_matchFaelltDurch(nodes: int64, src: int64, ni: int64): int64 {
       if (fl_beendet(nodes, src, body) == 0) { return 1; }
     }
     cs := fl_next(nodes, cs);
+  }
+  return 0;
+}
+
+// match ohne `case _` (ohne Waechter): ob alle Werte abgedeckt sind, weiss die
+// Flussanalyse nicht.
+fn fl_matchOhneRest(nodes: int64, ni: int64): int64 {
+  var cs: int64 := fl_c1(nodes, ni);
+  while (cs >= 0) {
+    var p: int64 := fl_c0(nodes, cs);
+    if (p >= 0 && fl_kind(nodes, p) == NK_PATTERN_WILD && fl_c2(nodes, cs) < 0) { return 0; }
+    cs := fl_next(nodes, cs);
+  }
+  return 1;
+}
+
+// Sucht im Teilbaum `ni` samt Geschwistern. mode 1: return/throw; mode 2:
+// exit/sys_exit/panic. Geschachtelte Funktionen zaehlen nicht.
+fn fl_enthaelt(nodes: int64, src: int64, count: int64, ni: int64, mode: int64): int64 {
+  var cur: int64 := ni;
+  while (cur >= 0 && cur < count) {
+    var k: int64 := fl_kind(nodes, cur);
+    if (k != NK_FUNC_DECL && k != NK_CLOSURE) {
+      if (mode == 1 && (k == NK_RETURN || k == NK_THROW)) { return 1; }
+      if (mode == 2 && (k == NK_PANIC || fl_beendet(nodes, src, cur) != 0)) { return 1; }
+      if (fl_enthaelt(nodes, src, count, fl_c0(nodes, cur), mode) != 0) { return 1; }
+      if (fl_enthaelt(nodes, src, count, fl_c1(nodes, cur), mode) != 0) { return 1; }
+      if (fl_enthaelt(nodes, src, count, fl_c2(nodes, cur), mode) != 0) { return 1; }
+      if (fl_enthaelt(nodes, src, count, fl_c3(nodes, cur), mode) != 0) { return 1; }
+    }
+    cur := fl_next(nodes, cur);
+  }
+  return 0;
+}
+
+// Heisst eine Funktion/Methode dieser Arena wie der Aufruf `call` und kann sie
+// das Programm beenden? shortcut: eine Stufe tief und nur dieselbe Unit; ein
+// Wrapper um einen Wrapper oder ein importierter gilt als zurueckkehrend.
+fn fl_rufKannBeenden(nodes: int64, src: int64, count: int64, call: int64): int64 {
+  var sl: int64 := peek64(nodes + call * PARSER_NODE_SIZE + NODE_OFF_SLEN);
+  var so: int64 := peek64(nodes + call * PARSER_NODE_SIZE + NODE_OFF_SVAL);
+  var i: int64 := 0;
+  while (i < count) {
+    if (fl_kind(nodes, i) == NK_FUNC_DECL && peek64(nodes + i * PARSER_NODE_SIZE + NODE_OFF_SLEN) == sl) {
+      var o: int64 := peek64(nodes + i * PARSER_NODE_SIZE + NODE_OFF_SVAL);
+      var j: int64 := 0;
+      while (j < sl && peek8(src + o + j) == peek8(src + so + j)) { j := j + 1; }
+      // c2 einer extern fn ist kein Rumpf; fl_enthaelt prueft die Grenze selbst.
+      if (j == sl && fl_enthaelt(nodes, src, count, fl_c2(nodes, i), 2) != 0) { return 1; }
+    }
+    i := i + 1;
+  }
+  return 0;
+}
+
+// #3484: 1, wenn sich nicht SICHER sagen laesst, ob der Rumpf `ni` sein Ende
+// erreicht: asm, Schleife mit nicht konstanter Bedingung und return darin,
+// match ohne `case _`, Aufruf einer Funktion, die beenden kann. sema meldet
+// dann keinen Fehler (W010 bleibt Sache des Linters).
+pub fn fl_unklar(nodes: int64, src: int64, count: int64, ni: int64): int64 {
+  var cur: int64 := ni;
+  while (cur >= 0 && cur < count) {
+    var k: int64 := fl_kind(nodes, cur);
+    if (k != NK_FUNC_DECL && k != NK_CLOSURE) {
+      if (k == NK_ASM) { return 1; }
+      var schleife: int64 := 0;
+      if (k == NK_WHILE && fl_immerWahr(nodes, fl_c0(nodes, cur)) == 0) { schleife := 1; }
+      if (k == NK_FOR || k == NK_FOR_C || k == NK_FOR_RANGE || k == NK_REPEAT_UNTIL) { schleife := 1; }
+      if (schleife != 0 && (fl_enthaelt(nodes, src, count, fl_c0(nodes, cur), 1) != 0 ||
+          fl_enthaelt(nodes, src, count, fl_c1(nodes, cur), 1) != 0 ||
+          fl_enthaelt(nodes, src, count, fl_c2(nodes, cur), 1) != 0 ||
+          fl_enthaelt(nodes, src, count, fl_c3(nodes, cur), 1) != 0)) { return 1; }
+      if (k == NK_MATCH && fl_matchOhneRest(nodes, cur) != 0) { return 1; }
+      if (k == NK_CALL && fl_rufKannBeenden(nodes, src, count, cur) != 0) { return 1; }
+      if (fl_unklar(nodes, src, count, fl_c0(nodes, cur)) != 0) { return 1; }
+      if (fl_unklar(nodes, src, count, fl_c1(nodes, cur)) != 0) { return 1; }
+      if (fl_unklar(nodes, src, count, fl_c2(nodes, cur)) != 0) { return 1; }
+      if (fl_unklar(nodes, src, count, fl_c3(nodes, cur)) != 0) { return 1; }
+    }
+    cur := fl_next(nodes, cur);
   }
   return 0;
 }

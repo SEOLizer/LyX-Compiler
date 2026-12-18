@@ -17,7 +17,7 @@ Position = Zeile; Spalten gibt es nicht.
 | W007 | leerer Block | D | ja | ja | if, while, Funktion | meldet nur Blöcke, die im Quelltext leer stehen: ein von sema entfernter `@if`-Zweig (#3414) und ein Block mit Kommentar (`/* .. */`, oder `//` ab der nächsten Zeile) schweigen (#3402) |
 | W008 | Shadowing | D | ja | – | frei, Methode | funktioniert |
 | W009 | var nie geändert | S | ja | ja | frei | funktioniert (Text nennt Namen) |
-| W010 | kein Rückgabepfad | D | ja | ja | frei, Methode | funktioniert; **meldet auch bei `return` (#3407) als 1. Anweisung + totem Code** (`examples/w010_fp_dead_code.lyx`) |
+| W010 | kein Rückgabepfad | D | ja | ja | frei, Methode | erreicht nur die unklaren Faelle (#3484): asm, Schleifenbedingung nicht konstant, `match` ohne `case _`, Aufruf einer beendenden Funktion; sichere Faelle weist sema ab |
 | W011 | Formatstring | – | – | – | – | nicht umgesetzt (0 Aufrufstellen) |
 | W012 | implizite int/float-Konversion | D | ja | ja | frei | meldet, wo die Typklasse beider Seiten feststeht (Literal, Variable mit Ganzzahl-/f32/f64-Typ, Cast); Aufrufe/Felder unbekannt = still (#3402) |
 | W013 | float→int-Cast | S | ja | ja | frei | Ziel int8..uint64/i8..u64 UND Quelle sicher Gleitkomma (#3402); Gruppe S, weil jeder Treffer im Bestand eine gewollte Rundung ist |
@@ -49,6 +49,8 @@ Position = Zeile; Spalten gibt es nicht.
 | W039 | peek/poke, Index, Feld, Methode auf eine lokale Variable nach `free` im selben Block | D | ja | ja | frei | #3408 Punkt 2, gleiche Ausnahmen wie W038. Bestand: 0 Treffer |
 | W040 | zwei aufeinanderfolgende switch-Faelle mit gleichem Rumpf | S | ja | ja | switch | #3404. Bestand: 0 Treffer |
 | (W021–W030) | gehoeren Paket LN2a (#3393..#3398) | | | | | W028 (Bedingung aus Literalen) deckt #3404 Punkt 3 (`if (false)`, `if (1 < 2)`) ab, ich habe dafuer keinen eigenen Code vergeben |
+
+Entschieden (#3484): jeder SICHER fehlende Rueckgabepfad ist ein sema-Fehler (auch generisches `T`, Lambdas); W010 bleibt fuer die unklaren Faelle (ebnf.md 20.0). `a[0]` ist ein gueltiger Elementzugriff und meldet nicht als Nullzugriff.
 
 Offen/ungemessen: W004/W003 in Methoden,
 Meldungstexte gegen `diagnostic-quality.md`, Generics, Importquellen, Unicode/Tabs.

@@ -2145,6 +2145,20 @@ default parameter value evaluation order and scoping
 named argument resolution when callee is an imported or builtin function
 ```
 
+## 20.0 Rueckgabepfad (#3415, #3484)
+
+Hat eine Funktion, Methode oder ein Lambda einen Rueckgabetyp ungleich `void`
+(auch einen generischen `T`) und kann der Rumpf sein Ende **sicher** erreichen,
+ist das ein Compilerfehler. Ein Rumpf, der sein Ende nie erreicht
+(`return`, `throw`, `panic`, `exit`, `while (true)` ohne `break`), braucht kein
+abschliessendes `return`.
+
+Laesst es sich nicht sicher sagen, uebersetzt der Compiler, und nur `--lint`
+meldet W010: `asm`-Block; Schleife mit nicht konstanter Bedingung und `return`
+oder `throw` darin; `match` ohne `case _`; Aufruf einer Funktion derselben Unit,
+die `exit` oder `panic` enthaelt. Laeuft ein solcher Pfad doch bis ans Ende,
+ist der Rueckgabewert 0.
+
 ## 20.1 Bekannte Abweichungen zwischen Grammatik und Compiler
 
 Stellen, an denen der Parser mehr annimmt, als der Rest der Werkzeugkette
