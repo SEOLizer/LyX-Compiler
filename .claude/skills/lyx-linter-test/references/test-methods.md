@@ -4,7 +4,7 @@
 Erwartung kommt aus (a) Sprachdefinition (`ebnf.md`, `SPEC.md`, `DATATYPES.md`), (b) dokumentierter Regelabsicht (Kopf von `linter.lyx`), (c) gebauter Sonde mit bekannter Wahrheit. **Nie** aus der aktuellen Linterausgabe (sonst Selbstbestätigung). Ist die Absicht unklar → Klärungsfrage, Status INCONCLUSIVE.
 
 ## Sonde (Clang-`-verify`-Prinzip)
-`// EXPECT Wnnn [Wmmm]` auf der Diagnosezeile; ohne EXPECT = Negativprobe. `lintprobe.sh` vergleicht die Menge (Zeile, Code), Doppelmeldungen zählen. `// FLAGS:` Schalter, `// KNOWN: #n` roter Befund. Nur Zeilen — Spalten gibt der Linter nicht aus (Lücke für Spaltenprüfung, siehe diagnostic-quality.md).
+`// EXPECT Wnnn [Wmmm]` auf der Diagnosezeile; ohne EXPECT = Negativprobe. `lintprobe.sh` vergleicht die Menge (Zeile, Code), Doppelmeldungen zählen. `// FLAGS:` Schalter, `// KNOWN: #n ZEILE:Wnnn` (Zeile 1-3) bekannter roter Befund: deckt nur die genannten Paare. Uebersetzungsfehler, fehlende Datei und rc != 0 sind UNSUPPORTED, nie PASS. Nur Zeilen — Spalten gibt der Linter nicht aus (Lücke für Spaltenprüfung, siehe diagnostic-quality.md).
 Text prüfen zusätzlich: `lyxc ... 2>&1 | grep ':ZEILE: Wnnn '` und vollständigen Wortlaut vergleichen (Längenfehler #1137).
 
 ## Kontextmatrix (je Regel durchgehen, Lücken notieren)

@@ -72,7 +72,7 @@ Kleiner Auftrag ⇒ kein Vollaudit.
 - **Fremdmeldung an der Originalquelle prüfen**; Minimalnachbau kann das
   Problem verlieren.
 - **Kein Test darf eine offene Lücke voraussetzen**: bekannte Rote mit
-  `// KNOWN: #Issue` markieren, nicht entfernen.
+  `// KNOWN: #Issue ZEILE:Wnnn` markieren, nicht entfernen.
 - Eingaben und Ausgaben nie raten: Eine nicht ausgeführte Sonde ist nie PASS.
 - Linter-Quelle **nicht** ändern, außer der Auftrag verlangt den Fix; Mutation
   nie im Arbeitsbaum des Nutzers (`git worktree`/Kopie im Scratchpad).
