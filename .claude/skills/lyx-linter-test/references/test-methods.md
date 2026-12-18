@@ -66,3 +66,19 @@ Zweigvergleich, verschachtelte Musterbindung, Waechter fuer Zuweisungsziele in
 `@allow` ueber genau ein Token (`lnt_SetAllow`) sowie die uebrigen
 `||`/`&&`-Waechter auf Knotenart (nur bei zufaellig passendem Namen oder
 Operator unterscheidbar).
+
+## Nachmessung #3533 (1.3.7C)
+
+`linter.lyx` hat seit der Messung oben 982 statt 933 Mutanten. Die 201
+Ueberlebenden wurden ueber den Zeilentext zugeordnet (200 Treffer) und nur
+gegen `linter_sonden_3458_test.sh` gefahren: 2 getoetet, 198 ueberlebt. Die 52
+Mutanten neuer Zeilen: erst 30 getoetet (alle Linter-Tests), mit
+`mut_w038_rein.lyx` 32; 20 ueberleben.
+
+**Korrektur:** Knoten 0 kann ein Kind sein. Er ist die erste Deklaration der
+Datei und haengt unter `@if` oder einer Direktive als `c0` an deren Knoten
+(gemessen mit instrumentiertem Parser ueber 513 Dateien: 2 Treffer, beide
+`_sc0`). Die `< 0`-Mutanten sind also nur dort aequivalent, wo der Index nie
+eine Deklaration oder Direktive bezeichnet. Fuer Ausdrucks- und
+Anweisungsindizes ist das eine Folgerung, nicht je Mutante nachgewiesen.
+
