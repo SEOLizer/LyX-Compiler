@@ -405,7 +405,8 @@ con CGN_FIELD_DECL: int64 := 7;
 // Je Klasse ein eigener, weil der Schluessel von cg_findField nicht der Name
 // allein ist, sondern (Klasse, Name): zwei Klassen duerfen dasselbe Feld
 // haben, und sie haben verschiedene Versaetze.
-con CG_CLASS_SZ:           int64 := 112;
+con CG_CLASS_SZ:           int64 := 120;
+con CG_CLASS_OFF_TAG:      int64 := 112;  // #3475: VMT-Datenoffset + 1 eines Struct-Layouts mit Kennung, 0 = keine
 con CG_CLASS_OFF_FLDIDX:   int64 := 96;
 // #2316: dasselbe fuer die METHODENLISTE der Klasse (cg_findMethodOwner
 // laeuft sie je Klasse der Vererbungskette ab).
@@ -3983,7 +3984,7 @@ pub type Codegen = class {
       // aussen vor — eine globale Klassenvariable ist nicht Teil von #1256.
       var isStructDecl: int64 := 0;
       if (k == CGN_STRUCT_DECL) { isStructDecl := 1; }
-      if (k == CGN_TYPE_DECL && (self.cg_nival(cur) & 2) == 0 && self.cg_nc1(cur) == -1 && self.cg_inKette(cur) == 0) {
+      if (k == CGN_TYPE_DECL && (self.cg_nival(cur) & 2) == 0 && self.cg_nc1(cur) == -1) {
         isStructDecl := 1;
       }
       if (isStructDecl != 0) {
@@ -4030,16 +4031,17 @@ pub type Codegen = class {
     return (self.cg_nival(ni) >> 4) & 1;
   }
 
-  // #3475: Klasse einer Vererbungskette -> Klassenlayout mit Typkennung (VMT)
-  // an obj[0], auch ohne Methoden. Dieselbe Bedingung wie IRLower._inKette.
+  // #3475: Klasse einer Vererbungskette, deren Struct-Layout eine Typkennung an
+  // obj[0] bekommt (CG_CLASS_OFF_TAG). Sie BLEIBT in allem sonst struct-artig
+  // (VMTOFF -1: Anlage ohne `new`, Kopie, inline). Wie IRLower._hasVmt.
   fn cg_inKette(ni: int64): int64 {
+    if (pKetteAktiv() == 0) { return 0; }
     if (self.cg_nkind(ni) != CGN_TYPE_DECL || (self.cg_nival(ni) & (16 | 32)) != 0) { return 0; }
     if (self.cg_nc2(ni) >= 0) { return 1; }
     return pKetteHat(self.cg_nsval(ni), self.cg_nslen(ni));
   }
 
   fn cg_istStructDecl(ni: int64): int64 {
-    if (self.cg_inKette(ni) != 0) { return 0; }
     var k: int64 := self.cg_nkind(ni);
     if (k == CGN_STRUCT_DECL) { return 1; }
     if (k == CGN_TYPE_DECL && (self.cg_nival(ni) & 2) == 0 && (self.cg_nival(ni) & 32) == 0
@@ -4235,17 +4237,26 @@ pub type Codegen = class {
     if ((self.cg_nival(cur) & 2) != 0)  { return 0; }
     if ((self.cg_nival(cur) & 32) != 0) { return 0; }
     if (self.cg_nc1(cur) != -1) { return 0; }
-    if (self.cg_inKette(cur) == 0 && self.cg_nc2(cur) < 0) { return 0; }
+    if (self.cg_nc2(cur) < 0)   { return 0; }
     return 1;
   }
 
   // #2607: WELCHES Layout -- dieselbe Entscheidung wie im Hauptdurchlauf, und
-  // zwar an EINER Stelle. Methodenlos und ausserhalb jeder Vererbungskette:
-  // Struct-Layout (Felder ab 0, kein VMT-Platz), sonst Klassenlayout.
+  // zwar an EINER Stelle. Eine methodenlose Klasse auf einer VMT-freien Basis
+  // bekommt weiterhin das Struct-Layout (Felder ab 0, kein VMT-Platz); sie
+  // hier anders zu vermessen als dort hiesse, jedem ihrer Felder einen anderen
+  // Versatz zu geben, je nachdem welcher Durchlauf zuerst kam.
   fn cg_layoutBauenFuer(cur: int64) {
     if ((self.cg_nival(cur) & 32) != 0) { self.cg_buildClassLayout(cur); return; }
-    if (self.cg_nc1(cur) != -1 || self.cg_inKette(cur) != 0) {
-      self.cg_buildClassLayout(cur); return;
+    if (self.cg_nc1(cur) != -1)         { self.cg_buildClassLayout(cur); return; }
+    var par: int64 := self.cg_nc2(cur);
+    if (par >= 0) {
+      var pi: int64 := self.cg_findClass(self.cg_nsval(par), self.cg_nslen(par));
+      if (pi >= 0) {
+        if (peek64(self.classLayouts + pi * CG_CLASS_SZ + CG_CLASS_OFF_VMTSLOTS) > 0) {
+          self.cg_buildClassLayout(cur); return;
+        }
+      }
     }
     self.cg_buildStructLayout(cur);
   }
@@ -6962,6 +6973,7 @@ pub type Codegen = class {
       if (classIdx >= 0) {
         var cb: int64 := self.classLayouts + classIdx * CG_CLASS_SZ;
         var vmtDataOff: int64 := peek64(cb + CG_CLASS_OFF_VMTOFF);
+        if (vmtDataOff == -1) { vmtDataOff := peek64(cb + CG_CLASS_OFF_TAG) - 1; }   // #3475
         if (self.sharedLib != 0) {
           // #2124: In einer .so waere die absolute Adresse eine Relocation im
           // Code — eine Text-Relocation, die bionic ab API 23 ablehnt. Der
@@ -13831,6 +13843,7 @@ pub type Codegen = class {
                   self.cg_e8(0x4D); self.cg_e8(0x31); self.cg_e8(0xC9);   // xor r9, r9
                   self.cg_movRaxImm(9);
                   self.cg_e8(0x0F); self.cg_e8(0x05);                     // syscall
+                  if (self.cg_hatKennung(eci) != 0) { self.cg_emitKennung(eci); }   // #3475
                   // rbx = Objekt, rcx = i, Ziel = [rbx + fOff + rcx*8]
                   self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x5C); self.cg_e8(0x24); self.cg_e8(0x08);
                   self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x0C); self.cg_e8(0x24);
@@ -15533,6 +15546,7 @@ pub type Codegen = class {
     poke64(base + CG_CLASS_OFF_METHCNT,  declCnt);
     poke64(base + CG_CLASS_OFF_FLDIDX, 0);   // #2316: noch kein Feldindex
     poke64(base + CG_CLASS_OFF_MTHIDX, 0);   // #2316: noch kein Methodenindex
+    poke64(base + CG_CLASS_OFF_TAG, 0);
     self.classCount += 1;
     self.cg_trackTempBuf(declList, (declCnt + 1) * 16);
     // Track temporary field array for later cleanup (BUG-02)
@@ -15638,6 +15652,18 @@ pub type Codegen = class {
       pfS := pfS + 1;
     }
     while ((offset & 7) != 0) { offset := offset + 1; }
+    // #3475: Kennung an obj[0], Felder dahinter. VMT ohne Methodenplaetze, davor
+    // der Namenszeiger wie im Klassenlayout (#1670).
+    var tag: int64 := 0;
+    if (self.cg_inKette(ni) != 0) {
+      if (offset < 8) { offset := 8; }
+      var tagName: int64 := self.cg_addNameData(sName, sLen);
+      var tagCell: int64 := self.cg_reserveData(8);
+      self.cg_addPatch(tagCell, tagName, 0, CG_PATCH_DATA_PTR);
+      tag := self.dataLen + 1;
+      var te: int64 := 0;
+      while (te < 8) { self.cg_edata(0); te := te + 1; }
+    }
     var i: int64 := parentFieldCnt;
     tmp := fieldNode;
     while (tmp != -1) {
@@ -15793,6 +15819,7 @@ pub type Codegen = class {
     poke64(base + CG_CLASS_OFF_METHCNT,  sDeclCnt);
     poke64(base + CG_CLASS_OFF_FLDIDX, 0);   // #2316: noch kein Feldindex
     poke64(base + CG_CLASS_OFF_MTHIDX, 0);   // #2316: noch kein Methodenindex
+    poke64(base + CG_CLASS_OFF_TAG, tag);
     self.classCount += 1;
     self.cg_trackTempBuf(sDeclList, (sDeclCnt + 1) * 16);
     // Track temporary field array for later cleanup (BUG-02)
@@ -17206,10 +17233,47 @@ pub type Codegen = class {
     poke32(self.code + okJ, self.codeLen - okJ - 4);
   }
 
+  // #3475: rax = frisch angelegtes Objekt; VMT-Zeiger nach [rax] (rcx frei).
+  fn cg_emitKennung(ci: int64) {
+    self.cg_e8(0x48); self.cg_e8(0xB9);                     // mov rcx, imm64
+    var vp: int64 := self.codeLen;
+    self.cg_e64(0);
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x08);   // mov [rax], rcx
+    var cb: int64 := self.classLayouts + ci * CG_CLASS_SZ;
+    self.cg_addVmtPatch(vp, peek64(cb) as pchar, peek64(cb + CG_CLASS_OFF_NAMELEN));
+  }
+
+  // #3475: hat dieses Struct-Layout eine Kennung? Jede Stelle, die ein Objekt
+  // anlegt (Local, new, [N]T, Feld, Global, new T[n]), muss sie schreiben.
+  fn cg_hatKennung(ci: int64): int64 {
+    if (ci < 0) { return 0; }
+    if (peek64(self.classLayouts + ci * CG_CLASS_SZ + CG_CLASS_OFF_TAG) != 0) { return 1; }
+    return 0;
+  }
+
+  // #3475: rax = frisches Array mit inline liegenden Elementen ({cap,len} davor);
+  // Kennung in jedes der cap Elemente. rax bleibt erhalten.
+  fn cg_emitKennungReihe(ci: int64, schritt: int64) {
+    self.cg_e8(0x4C); self.cg_e8(0x8B); self.cg_e8(0x00);                        // mov r8, [rax]
+    self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x50); self.cg_e8(0x10);      // lea rdx, [rax+16]
+    self.cg_e8(0x48); self.cg_e8(0xB9);                                          // mov rcx, imm64
+    var vp: int64 := self.codeLen;
+    self.cg_e64(0);
+    var cb: int64 := self.classLayouts + ci * CG_CLASS_SZ;
+    self.cg_addVmtPatch(vp, peek64(cb) as pchar, peek64(cb + CG_CLASS_OFF_NAMELEN));
+    self.cg_e8(0x4D); self.cg_e8(0x85); self.cg_e8(0xC0);                        // test r8, r8
+    self.cg_e8(0x74); self.cg_e8(15);                                            // jz Ende
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x0A);                        // mov [rdx], rcx
+    self.cg_e8(0x48); self.cg_e8(0x81); self.cg_e8(0xC2); self.cg_e32(schritt);  // add rdx, schritt
+    self.cg_e8(0x49); self.cg_e8(0xFF); self.cg_e8(0xC8);                        // dec r8
+    self.cg_e8(0xEB); self.cg_e8(0xEC);                                          // jmp test
+  }
+
   // #1094: Hat die Klasse eine VMT? Ein `struct` hat keine — an [obj+0] liegt
   // dann das erste Feld, und ein Vergleich dort waere Unsinn.
   fn cg_classHasVmt(ci: int64): int64 {
     if (ci < 0) { return 0; }
+    if (peek64(self.classLayouts + ci * CG_CLASS_SZ + CG_CLASS_OFF_TAG) != 0) { return 1; }
     if (peek64(self.classLayouts + ci * CG_CLASS_SZ + CG_CLASS_OFF_VMTOFF) == -1) { return 0; }
     return 1;
   }
@@ -19364,6 +19428,7 @@ pub type Codegen = class {
           if (nuSz > 8) { nuEb := nuSz; }
         }
         self.cg_genArrayNewEx(self.cg_nc1(ni), nurCap, nuEb);
+        if (nuEb > 8 && self.cg_hatKennung(nuCi) != 0) { self.cg_emitKennungReihe(nuCi, nuEb); }   // #3475
         return;
       }
       // #1506: `new T` ohne Klammern. Bei einer Klasse ist das `new T()` — der
@@ -19384,7 +19449,7 @@ pub type Codegen = class {
       var isStructNew: int64 := 0;
       if (ciNew >= 0) {
         var vmtChk: int64 := peek64(self.classLayouts + ciNew * CG_CLASS_SZ + CG_CLASS_OFF_VMTOFF);
-        if (vmtChk == -1) { isStructNew := 1; }
+        if (vmtChk == -1 && self.cg_classHasVmt(ciNew) == 0) { isStructNew := 1; }
       }
       if (isStructNew == 0) {
         // WP-10a: rax = object ptr; write VMT pointer at [rax+0]
@@ -28157,6 +28222,9 @@ pub type Codegen = class {
             // Freiliste, genullt) -- wie `new`. Bis 1.3.5H war es ein eigener mmap
             // zu 4096 Byte je Slot: ein `[100]Klasse` kostete 400 KB je Aufruf.
             self.cg_emitNewBump(elemCls);   // rax = Objekt
+            // #3475: auch ohne `new` angelegte Elemente brauchen Kennung bzw.
+            // VMT-Zeiger (virtuelle Klasse in [N][M]T hatte bisher keinen).
+            if (self.cg_classHasVmt(elemCls) != 0) { self.cg_emitKennung(elemCls); }
             // mov rbx, [rsp+8] (base); mov rcx, [rsp] (i);
             // mov [rbx+rcx*8+16], rax — hinter dem {cap,len}-Kopf
             self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x5C); self.cg_e8(0x24); self.cg_e8(0x08);
@@ -28224,6 +28292,7 @@ pub type Codegen = class {
             // Kommentar bei cg_emitStructArenaAlloc.
             self.cg_emitStructArenaAlloc((sdoBytes + 7) / 8 * 8);
           }
+          if (self.cg_hatKennung(sdoCi) != 0) { self.cg_emitKennung(sdoCi); }   // #3475
           // #3383: Struct-Array-Felder brauchen ihre Objekt-Slots auch ohne `new`.
           if (sdoCi >= 0) { self.cg_emitFeldArrayObjekte(sdoCi); }
         } else {
@@ -39706,9 +39775,16 @@ pub type Codegen = class {
         } else {
         // NK_TYPE_DECL: class if it has methods (nc1 != -1), struct otherwise
         var hasMethods: int64 := self.cg_nc1(cur);
-        // #3475: auch eine methodenlose Klasse einer Vererbungskette braucht
-        // Klassenlayout (Typkennung an obj[0]).
-        var forceClass: int64 := self.cg_inKette(cur);
+        // WP-BC-L2: a method-less class that `extends` a class WITH a vtable must
+        // also be class-layout, so it inherits the vtable pointer + slots.
+        var forceClass: int64 := 0;
+        var tdParent: int64 := self.cg_nc2(cur);
+        if (tdParent >= 0) {
+          var tdPi: int64 := self.cg_findClass(self.cg_nsval(tdParent), self.cg_nslen(tdParent));
+          if (tdPi >= 0) {
+            if (peek64(self.classLayouts + tdPi * CG_CLASS_SZ + CG_CLASS_OFF_VMTSLOTS) > 0) { forceClass := 1; }
+          }
+        }
         if ((self.cg_nival(cur) & 32) != 0) {
           // #1133: Interface. Es bekommt ein Klassen-Layout, damit der Aufruf
           // ueber den Interface-Typ die Slotnummer findet — aber KEINE
@@ -39875,6 +39951,9 @@ pub type Codegen = class {
             var gSl: int64 := 0;
             while (gSl < gSlots) {
               self.cg_addPatch(aggBlock + 16 + gSl * 8, gObjBlk + gSl * gObjSz, 0, CG_PATCH_DATA_PTR);
+              if (self.cg_hatKennung(gElemCls) != 0) {   // #3475
+                self.cg_addPatch(gObjBlk + gSl * gObjSz, peek64(self.classLayouts + gElemCls * CG_CLASS_SZ + CG_CLASS_OFF_TAG) - 1, 0, CG_PATCH_DATA_PTR);
+              }
               gSl := gSl + 1;
             }
           }
