@@ -196,7 +196,10 @@ vektor_suche_2360|tests/vektor_suche_2360_test.sh
 semarti|tests/semarti_mvp_test.sh
 semarti/attr|tests/semarti_attribut_test.sh
 record_2421|tests/record_2421_test.sh
-differenz|tests/differenz_test.sh"
+differenz|tests/differenz_test.sh
+kombi|tests/kombi_test.sh
+kombi/bekannt|tests/kombi_test.sh
+kombi/einheiten|tests/kombi_test.sh"
 
 covered_dirs=""
 # Aussage 5: die Laeuferlisten zaehlen nur, solange ihr Laeufer gefahren wird.
