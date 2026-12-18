@@ -51,13 +51,15 @@ fn main(): int64 {
   return 0;
 }
 EOL
+sed '1{h;d}; 2{G}' "$T/b.lyx" > "$T/c.lyx"   # Importreihenfolge gedreht
+soll_c='7 123 123 '
 soll_a='11 123 15 219 11 123 8111 '
 soll_b='7 123 123 '
 for z in x86_64: arm64:${QEMU_ARM64:-fehlt} riscv64:${QEMU_RISCV64:-fehlt}; do
     ziel=${z%:*}; q=${z#*:}
     [ -n "$q" ] && { command -v $q >/dev/null || { echo "SKIP $ziel: $q fehlt"; continue; }; }
     opt=; [ -n "$q" ] && opt=--target=$ziel
-    for f in a b; do
+    for f in a b c; do
         (cd "$T" && "$LYXC" --std-path="$ROOT" -I . $opt $f.lyx -o $f.$ziel) > "$T/log" 2>&1 || { nok "$ziel $f Bau" "$(grep -i error "$T/log")"; continue; }
         aus="$($q "$T/$f.$ziel" 2>&1)"; s=soll_$f
         [ "$aus" = "${!s}" ] && ok "$ziel $f" || nok "$ziel $f" "'$aus' statt '${!s}'"
