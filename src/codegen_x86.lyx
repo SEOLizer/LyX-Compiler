@@ -17567,6 +17567,14 @@ pub type Codegen = class {
 
   // Dasselbe fuer ein Local-Array (Typname des Elements steht in localTypes).
   fn cg_dynElemBytesOfIdent(objNode: int64): int64 {
+    if (self.cg_nkind(objNode) == CGN_FIELD) {   // #3522
+      var ebox: int64 := alloc(8);
+      var ep: pchar := self.cg_fieldElemTypeNameOf(objNode, ebox);
+      var elen: int64 := peek64(ebox);
+      free(ebox, 8);
+      if (ep == 0 as pchar) { return 0; }
+      return self.cg_elemInlineStruct(self.cg_findClass(ep, elen));
+    }
     if (self.cg_nkind(objNode) != CGN_IDENT) { return 0; }
     var lidx: int64 := self.cg_findLocalIdx(self.cg_nsval(objNode), self.cg_nslen(objNode));
     // #3433: globales dynamisches Array -- Elementtyp aus globalElemType (gesetzt
@@ -17622,7 +17630,36 @@ pub type Codegen = class {
   // stuerzte das Programm ab, und `array<F>` sprang nach Adresse 0.
   // Jede andere Form (Feld, Ausdruck) wird abgewiesen, statt in einen fremden
   // Rahmen zu schreiben.
+  // #3522: Feld `obj.arr` vom DYNAMISCHEN Array-Typ (`T[]`/`Array<T>`; das
+  // inline liegende `[N]T` traegt Bit 3 und waechst nicht). Das Objekt wird
+  // zweimal ausgewertet (lesen, zurueckschreiben), darum nur Ketten ohne
+  // Seiteneffekt -- alles andere bleibt bei der Meldung von cg_arrZielPruefen.
+  fn cg_feldIstDynArray(ni: int64): int64 {
+    if (ni < 0 || self.cg_nkind(ni) != CGN_FIELD) { return 0; }
+    if (self.cg_ketteRein(self.cg_nc0(ni)) == 0) { return 0; }
+    var box: int64 := alloc(8);
+    var tp: pchar := self.cg_fieldTypeNameOf(ni, box);
+    var tl: int64 := peek64(box);
+    free(box, 8);
+    if (tp == 0 as pchar || self.cg_seq(tp, tl, "Array"c, 5) == 0) { return 0; }
+    if (self.cg_feldFixN(ni) >= 0) { return 0; }
+    return 1;
+  }
+
+  fn cg_ketteRein(ni: int64): int64 {
+    if (ni < 0) { return 0; }
+    var k: int64 := self.cg_nkind(ni);
+    if (k == CGN_IDENT || k == CGN_LIT_INT) { return 1; }
+    if (k == CGN_FIELD || k == CGN_NOT_NULL) { return self.cg_ketteRein(self.cg_nc0(ni)); }
+    if (k == CGN_INDEX) {
+      if (self.cg_ketteRein(self.cg_nc1(ni)) == 0) { return 0; }
+      return self.cg_ketteRein(self.cg_nc0(ni));
+    }
+    return 0;
+  }
+
   fn cg_arrZielPruefen(objNode: int64) {
+    if (self.cg_feldIstDynArray(objNode) != 0) { return; }   // #3522
     if (self.cg_nkind(objNode) == CGN_IDENT) {
       if (self.cg_findLocal(self.cg_nsval(objNode), self.cg_nslen(objNode)) != 0) { return; }
       var zg: int64 := self.cg_findGlobalIdx(self.cg_nsval(objNode), self.cg_nslen(objNode));
@@ -17645,6 +17682,11 @@ pub type Codegen = class {
     exit(1);
   }
   fn cg_arrPtrNachRcx(objNode: int64) {
+    if (self.cg_nkind(objNode) == CGN_FIELD) {   // #3522
+      self.cg_genExpr(objNode);                                // rax = Zeiger
+      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC1);    // mov rcx, rax
+      return;
+    }
     var an: pchar := self.cg_nsval(objNode);
     var al: int64 := self.cg_nslen(objNode);
     var off: int64 := self.cg_findLocal(an, al);
@@ -17664,6 +17706,16 @@ pub type Codegen = class {
     self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC1);        // mov rcx, rax
   }
   fn cg_arrPtrAusRax(objNode: int64) {
+    if (self.cg_nkind(objNode) == CGN_FIELD) {   // #3522: obj.feld := rax; rax bleibt
+      var foff: int64 := self.cg_findField(self.cg_objClassIdx(self.cg_nc0(objNode)),
+                                           self.cg_nsval(objNode), self.cg_nslen(objNode));
+      self.cg_pushRax();
+      self.cg_genExpr(self.cg_nc0(objNode));                   // rax = Objekt
+      self.cg_popRsi();
+      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xB0); self.cg_e32(foff);   // mov [rax+off], rsi
+      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xF0);    // mov rax, rsi
+      return;
+    }
     var an: pchar := self.cg_nsval(objNode);
     var al: int64 := self.cg_nslen(objNode);
     var off: int64 := self.cg_findLocal(an, al);
@@ -22964,10 +23016,10 @@ pub type Codegen = class {
       var arrObj: int64 := self.cg_nc0(ni);
       // #2830: `a!.push(v)` -- pruefen, dann in `a` selbst schreiben.
       if (self.cg_identIsArray(self.cg_ohneNN(arrObj)) != 0) { arrObj := self.cg_pruefeUndOhneNN(arrObj); }
-      if (self.cg_identIsArray(arrObj) != 0) {
+      if (self.cg_identIsArray(arrObj) != 0 || self.cg_feldIstDynArray(arrObj) != 0) {
         var pushStr: pchar := "push";
         var popStr:  pchar := "pop";
-        if (self.cg_seq(fname, fnlen, pushStr, 4)) {
+        if (self.cg_seq(fname, fnlen, pushStr, 4) || self.cg_seq(fname, fnlen, "append"c, 6)) {
           self.cg_genArrayPush(arrObj, argNode);
           return;
         } else if (self.cg_seq(fname, fnlen, popStr, 3)) {
