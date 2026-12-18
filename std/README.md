@@ -1402,7 +1402,7 @@ HTML utilities for web applications.
 ## std/xml.lyx
 
 XML parser and generator. Lesen und Schreiben sind nicht symmetrisch: `ParseString` und
-`XMLToArray` liefern keine Attribute; gelesen werden sie ueber `GetRootAttribute`
+`XMLToArray` weist Tags mit Attributen ab (Ergebnis 0, #3440) und liefert keine Attribute; gelesen werden sie ueber `GetRootAttribute`
 (Wurzel, #3346) und `GetElementAttribute` (beliebiges Element, #3368).
 
 ### Types
@@ -1412,7 +1412,7 @@ XML parser and generator. Lesen und Schreiben sind nicht symmetrisch: `ParseStri
 - `ParseString(input, output: pchar): int64` - Parse XML
 - `GetRootAttribute(input, name, output: pchar, outMax: int64): int64` - Attribut des Wurzelelements (Name exakt); Laenge des Werts, 0 leer, -1 fehlt, -2 Puffer zu klein, -3 unbekannte Entity, -4 Fehler im Starttag (#3346)
 - `GetElementAttribute(input, path, name, output: pchar, outMax: int64): int64` - Attribut eines beliebigen Elements; `path` = Elementnamen ab der Wurzel mit `/` (`root/list/item`), letztes Glied optional `[n]` (n ab 1, Dokumentreihenfolge); wie GetRootAttribute, dazu -5 = Element nicht gefunden (#3368)
-- `XMLToArray(xml, output: pchar, outMax: int64): int64` - XML in eine flache Folge von Name/Text-Paaren; Zahl der Eintraege, 0 ungueltig, -1 Puffer zu klein (#2971)
+- `XMLToArray(xml, output: pchar, outMax: int64): int64` - XML in eine flache Folge von Name/Text-Paaren; Zahl der Eintraege, 0 ungueltig oder mit Attributen (#3440), -1 Puffer zu klein (#2971)
 
 ### Generation
 - `WriteDeclaration(output, version, encoding: pchar): int64` - XML declaration
