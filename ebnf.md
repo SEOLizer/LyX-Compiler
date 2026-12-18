@@ -2247,7 +2247,11 @@ stehen in `doc/anforderungen-safety.md` (#2921).
 ## 20.3 Verhalten bei Null-, Grenz- und Randfaellen (#3460)
 
 Die Tabelle gilt für x86-64, arm64 und riscv64 unter Linux. Für die anderen
-Ziele legt sie nichts fest.
+Ziele legt sie nichts fest. Die Laufzeitprüfungen erzeugt der Compiler auch für lyxos und
+wasm32 (dort nicht Teil des Differenztests). Für xtensa, arm-cm und die
+32-Bit-Linux-Ziele warnt er, dass er sie nicht erzeugt. Abweichung: Ein nie
+beschriebenes lokales dynamisches Feld meldet bei einem Indexzugriff auf
+x86-64 `index out of bounds`, auf arm64 und riscv64 `null pointer` (beide rc 1).
 
 „definiert" bedeutet: Jedes der drei Ziele zeigt dieses Verhalten, mit `-O0`
 und mit `-O2`. „undefiniert" bedeutet: Ein Programm darf sich nicht darauf
@@ -2261,14 +2265,14 @@ Die Meldungen der Laufzeitprüfungen gehen nach stderr.
 | Methode auf `null`, die `self` liest oder `virtual` ist, ohne Schalter | definiert: SIGSEGV, rc 139 | ja | ja | ja |
 | Nichtvirtuelle Methode auf `null`, die `self` nicht anfasst | undefiniert (läuft heute auf allen drei Zielen) | - | - | - |
 | `pchar`-Index über `null`, ohne Schalter | definiert: SIGSEGV, rc 139 | ja | ja | ja |
-| Null-Dereferenzierung (Feld, Methode mit `self`, Index) mit `--runtime-checks` | definiert: `null pointer`, rc 1 | Ist: rc 139 (#3470) | Ist: rc 139 (#3470) | Ist: rc 139 (#3470) |
-| `peek*`/`poke*` auf Adresse 0 mit `--runtime-checks` | definiert: `null pointer`, rc 1 | ja | Ist: rc 139 (#3470) | Ist: rc 139 (#3470) |
-| Index außerhalb des Feldes mit `--runtime-checks` oder `@bounds_check(true)` | definiert: `index out of bounds`, rc 1 | ja | Ist: läuft weiter (#3470) | Ist: läuft weiter (#3470) |
+| Null-Dereferenzierung (Feld, Methode mit `self`, Index) mit `--runtime-checks` | definiert: `null pointer`, rc 1 | ja | ja | ja |
+| `peek*`/`poke*` auf Adresse 0 mit `--runtime-checks` | definiert: `null pointer`, rc 1 | ja | ja | ja |
+| Index außerhalb des Feldes mit `--runtime-checks` oder `@bounds_check(true)` | definiert: `index out of bounds`, rc 1 | ja | ja | ja |
 | Index außerhalb des Feldes ohne Prüfung | undefiniert | - | - | - |
 | Ganzzahlige Division oder Modulo durch 0, ohne `--runtime-checks` | definiert: SIGFPE, rc 136 | ja | ja | ja |
 | `MIN / -1` und `MIN % -1` (64 Bit), ohne `--runtime-checks` | definiert: SIGFPE, rc 136 | ja | ja | ja |
-| Division oder Modulo durch 0 mit `--runtime-checks` | definiert: `division by zero`, rc 1 | ja | Ist: rc 136 (#3470) | Ist: rc 136 (#3470) |
-| `MIN / -1` mit `--runtime-checks` | definiert: `lyxc: division overflow`, rc 1 | ja | Ist: rc 136 (#3470) | Ist: rc 136 (#3470) |
+| Division oder Modulo durch 0 mit `--runtime-checks` | definiert: `division by zero`, rc 1 | ja | ja | ja |
+| `MIN / -1` mit `--runtime-checks` | definiert: `lyxc: division overflow`, rc 1 | ja | ja | ja |
 | Division durch 0 und `MIN / -1` in einem Konstantenwert (`con`) | definiert: Übersetzungsfehler | ja | ja | ja |
 | Überlauf von `+`, `-`, `*` ohne `@overflow_check` | definiert: Zweierkomplement-Umlauf | ja | ja | ja |
 | Schiebeweite < 0 oder >= 64 | definiert: Weite modulo 64 | ja | ja | ja |
