@@ -540,6 +540,14 @@ test-versionsvergleich: lyxc
 test-ressourcen: lyxc
 	@RES_ZIELE="x86 arm64 riscv" bash tools/ressourcen.sh
 
+.PHONY: test-zustand
+test-zustand: lyxc
+	@ZUSTAND_SAATEN="$$(seq 1 $(or $(SAATEN),50))" bash tools/zustandstest.sh
+
+.PHONY: test-zustand-mutation
+test-zustand-mutation: lyxc
+	@bash tools/zustand_mutation.sh
+
 .PHONY: test-known-red
 test-known-red: lyxc
 	@fail=0; n=0; nf=0; \
