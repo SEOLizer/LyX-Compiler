@@ -4,7 +4,7 @@
 # der Rest der Datei nicht gelesen. Gegenseite: geschlossene Faelle uebersetzen.
 set -u
 cd "$(dirname "$0")/.."
-LYXC=$(realpath "${LYXC:-./lyxc}")
+LYXC="${LYXC:-./lyxc}"; LYXC=$(realpath "$LYXC")
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] && . "$_g"
 PASS=0; FAIL=0
 ok()  { echo "PASS $1"; PASS=$((PASS+1)); }

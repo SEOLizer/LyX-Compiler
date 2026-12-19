@@ -222,8 +222,8 @@ test: lyxc
 # #3535: die langen Differenz- und Zufallslaeufe (Bestand mit "lang:"-Eintraegen,
 # 2000 Startwerte). Braucht qemu fuer arm64/riscv64; laeuft bewusst nicht in `test`.
 # DIFF_FRIST (Sekunden je Zelle), ZUFALL_VON/ZUFALL_ANZAHL stellen den Lauf ein.
-.PHONY: test-differenz-lang
-test-differenz-lang: lyxc
+.PHONY: differenz-lang
+differenz-lang: lyxc
 	@DIFF_LANG=1 $(TESTRUNNER) tests/differenz_bestand_test.sh
 	@ZUFALL_LANG=1 $(TESTRUNNER) tests/differenz_zufall_test.sh
 test-lyxos: lyxc
@@ -452,10 +452,10 @@ test-lyx-integration: lyxc
 	@$(TESTRUNNER) tests/run_lyx_tests.sh
 
 # #3499/#3506: lange Laeufe, nicht in `make test`; dort laeuft je eine kurze Auswahl.
-.PHONY: test-grenzmatrix test-erschoepfend
-test-grenzmatrix: lyxc
+.PHONY: grenzmatrix-lang erschoepfend-lang
+grenzmatrix-lang: lyxc
 	@GRENZ_LANG=1 bash tests/grenzmatrix_test.sh
-test-erschoepfend: lyxc
+erschoepfend-lang: lyxc
 	@ERSCHOEPF_LANG=1 bash tests/erschoepfend_test.sh
 
 # Die .sh-Eintraege aus tests/known-red.txt. Sie laufen, ihr Fehlschlag ist
@@ -532,20 +532,20 @@ mutation: lyxc
 	@bash tools/lint_mutation.sh $(MUT_ARGS)
 
 # Lange Laeufe der Testwerkzeuge (#3500, #3509, #3507) -- nicht Teil von `test`.
-.PHONY: test-versionsvergleich
-test-versionsvergleich: lyxc
+.PHONY: versionsvergleich-lang
+versionsvergleich-lang: lyxc
 	@VV_LANG=$(or $(VV_LANG),1) bash tools/versionsvergleich.sh
 
-.PHONY: test-ressourcen
-test-ressourcen: lyxc
+.PHONY: ressourcen-lang
+ressourcen-lang: lyxc
 	@RES_ZIELE="x86 arm64 riscv" bash tools/ressourcen.sh
 
-.PHONY: test-zustand
-test-zustand: lyxc
+.PHONY: zustand-lang
+zustand-lang: lyxc
 	@ZUSTAND_SAATEN="$$(seq 1 $(or $(SAATEN),50))" bash tools/zustandstest.sh
 
-.PHONY: test-zustand-mutation
-test-zustand-mutation: lyxc
+.PHONY: zustand-mutation
+zustand-mutation: lyxc
 	@bash tools/zustand_mutation.sh
 
 .PHONY: test-known-red

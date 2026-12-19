@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tests/ressourcen_test.sh — Ressourcenpruefung (#3509), kurzer Lauf auf x86-64
 # mit Gegenprobe: ohne die FREIGABE-Zeile MUSS dasselbe Programm rot sein.
-# Alle Ziele: make test-ressourcen.
+# Alle Ziele: make ressourcen-lang.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
 . "$ROOT/tests/lib/lyxc_guard.sh"

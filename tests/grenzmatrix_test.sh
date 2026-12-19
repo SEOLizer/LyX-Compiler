@@ -3,7 +3,7 @@
 # arm64 und riscv, je -O0/-O2 (#3499). Erzeuger: tests/lib/grenz_matrix.py.
 #
 #   grenzmatrix_test.sh                 kurze Auswahl mit Gegenproben
-#   GRENZ_LANG=1 grenzmatrix_test.sh    ganze Matrix (make test-grenzmatrix),
+#   GRENZ_LANG=1 grenzmatrix_test.sh    ganze Matrix (make grenzmatrix-lang),
 #                                       Zellenliste in build/grenzmatrix/zellen.tsv
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

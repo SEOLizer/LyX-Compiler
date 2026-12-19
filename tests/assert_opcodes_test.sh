@@ -167,7 +167,11 @@ pruefe_sprung() { # name, datei, arch
   else no "$1" "Sprungweite passt nicht zur Zeichenkette"; fi
 }
 pruefe_sprung "arm64: Sprung ueberspringt die Zeichenkette genau"   "$TMP/s_arm64"   a64
-pruefe_sprung "riscv: Sprung ueberspringt die Zeichenkette genau"   "$TMP/s_riscv"   rv
+# riscv legt Literale seit #3519 in den Datenbereich (kein Sprung mehr):
+# gemessen wird die Ausgabe.
+. "$(dirname "$0")/lib/qemu.sh"
+if [ "$(timeout 30 "$QEMU_RISCV64" "$TMP/s_riscv" 2>&1)" = hallo ]; then ok "riscv: Zeichenkette kommt unversehrt an"
+else no "riscv: Zeichenkette kommt unversehrt an" "Ausgabe weicht ab oder qemu fehlt"; fi
 pruefe_sprung "arm-cm4: Sprung ueberspringt die Zeichenkette genau" "$TMP/s_arm-cm4" cm
 
 # ===========================================================================

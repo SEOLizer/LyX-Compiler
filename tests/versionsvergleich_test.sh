@@ -2,7 +2,7 @@
 # tests/versionsvergleich_test.sh — tools/versionsvergleich.sh (#3500), kurzer
 # Lauf mit Gegenprobe: eine absichtlich geaenderte Semantik (Huelle um lyxc, die
 # "+ 1" als "+ 2" uebersetzt) MUSS als Abweichung gemeldet werden, mit Eintrag
-# in der Liste als gewollt. Langer Lauf: make test-versionsvergleich.
+# in der Liste als gewollt. Langer Lauf: make versionsvergleich-lang.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
 . "$ROOT/tests/lib/lyxc_guard.sh"

@@ -4,7 +4,7 @@
 # beschrieben wurde (vorher: 2 Aufrufe, aus a[1] gelesen, in a[2] geschrieben).
 set -u
 cd "$(dirname "$0")/.."
-LYXC=$(realpath "${LYXC:-./lyxc}")
+LYXC="${LYXC:-./lyxc}"; LYXC=$(realpath "$LYXC")
 ROOT=$PWD
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] && . "$_g"
 . "$(dirname "$0")/lib/qemu.sh"

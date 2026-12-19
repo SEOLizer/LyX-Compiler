@@ -6,7 +6,7 @@
 set -u
 cd "$(dirname "$0")/.."
 ROOT=$PWD
-LYXC=$(realpath "${LYXC:-./lyxc}")
+LYXC="${LYXC:-./lyxc}"; LYXC=$(realpath "$LYXC")
 _g="$ROOT/tests/lib/lyxc_guard.sh"; [ -f "$_g" ] && . "$_g"
 PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); }

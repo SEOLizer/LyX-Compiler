@@ -171,18 +171,15 @@ else
 fi
 
 # GEGENPROBE zur Aufzaehlung: ein f64-Ausdruck darf NICHT als Ganzzahl
-# durchrutschen. Genau davor warnt der Kommentar an der Fundstelle — die
-# Rekursion darf nicht zu "alles, was ich nicht erkenne, ist eine Zahl" werden.
-cat > "$TMP/f64.lyx" <<'EOF'
-unit f;
-import std.io;
-pub fn zeig(x: f64) { Print((x * 2.0) + 1.0); }
-EOF
-if ( cd "$ROOT" && timeout 120 "$LYXC" --std-path="$ROOT" --compile-unit --target=arm64 "$TMP/f64.lyx" -o /dev/null ) >"$TMP/f64.log" 2>&1; then
-  nok "ein f64-Ausdruck ging als Ganzzahl durch — die Rekursion raet"
-else
-  ok "f64 in verschachteltem Ausdruck wird weiterhin abgewiesen"
-fi
+# durchrutschen. Seit #3523 wird er ausgegeben -- gemessen wird der WERT.
+printf 'import std.io;\nfn zeig(x: f64) { Print((x * 2.0) + 1.0); }\nfn main(): int64 { zeig(3.0); return 0; }\n' > "$TMP/f64.lyx"
+for ziel in x86_64 arm64 riscv; do
+  if lauf "$ziel" "$TMP/f64.lyx" "$TMP/f64.$ziel" && [ "$(cat "$TMP/f64.$ziel")" = "7.000000" ]; then
+    ok "$ziel: f64 im verschachtelten Ausdruck bleibt f64 (7.000000)"
+  else
+    nok "$ziel: f64-Ausdruck falsch: [$(cat "$TMP/f64.$ziel" 2>/dev/null)]"
+  fi
+done
 
 echo
 echo "--- #2025/#2031: Print mit mehreren Argumenten, und Zahlen auf riscv ---"

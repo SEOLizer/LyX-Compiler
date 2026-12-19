@@ -45,8 +45,8 @@ Messstand 2026-12-19, 8 Kerne (Last durch Parallelarbeit), `DIFF_JOBS=2`:
 100 Programme 35 s, 1000 Programme 291 s (0,29 s je Programm). `make
 fuzz-parser` 1000 Mutationen 42 s. `make abi-matrix ABI_MATRIX="-z x86 -n 100
 -s 7"` 2 min, `make emi EMI_SEEDS=1` 10 min (das meiste ist `tests/differenz`),
-`make test-versionsvergleich` 2,5-3,5 min, `make test-grenzmatrix` 3 min,
-`make test-differenz-lang ZUFALL_ANZAHL=3` 2 min, `make mutation` (2 Mutanten)
+`make versionsvergleich-lang` 2,5-3,5 min, `make grenzmatrix-lang` 3 min,
+`make differenz-lang ZUFALL_ANZAHL=3` 2 min, `make mutation` (2 Mutanten)
 4 min. Die Mengen der Tabelle über den gemessenen sind nicht gefahren.
 
 Mengen der übrigen Erzeuger je Art (`make`-Ziele aus der Bestandskarte):

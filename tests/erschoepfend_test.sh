@@ -5,7 +5,7 @@
 #
 #   erschoepfend_test.sh                      kurze Auswahl mit Gegenprobe
 #   ERSCHOEPF_LANG=1 erschoepfend_test.sh     alle 8-Bit-Paare, 16-Bit-Stichprobe
-#                                             (make test-erschoepfend)
+#                                             (make erschoepfend-lang)
 #   ERSCHOEPF_FILTER=int8_add ...             Langlauf auf passende Namen begrenzen
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

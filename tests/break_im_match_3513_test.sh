@@ -3,7 +3,7 @@
 # den match (x86-64 tat das, arm64/riscv verliessen die Schleife).
 set -u
 cd "$(dirname "$0")/.."
-LYXC=$(realpath "${LYXC:-./lyxc}")
+LYXC="${LYXC:-./lyxc}"; LYXC=$(realpath "$LYXC")
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] && . "$_g"
 . "$(dirname "$0")/lib/qemu.sh"
 PASS=0; FAIL=0

@@ -2,7 +2,7 @@
 # tests/zustand_test.sh — zustandsbasierte Tests (#3507) ueber x86-64/arm64/riscv
 # mit Gegenproben: gleiche Saat = gleiche Spur, andere Saat = andere Spur, und ein
 # beim Wachstum verlorenes Element MUSS das Modell melden. Echter Compilerfehler:
-# make test-zustand-mutation.
+# make zustand-mutation.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
 . "$ROOT/tests/lib/lyxc_guard.sh"
