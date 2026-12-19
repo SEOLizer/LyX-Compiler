@@ -1743,6 +1743,9 @@ SliceSuffix         = "[" Expr ".." Expr "]" ;
      Ganzzahl, f64, f32, bool, char, pchar oder eine Klasse mit Methoden
      (#3526). Nicht: Struct und methodenlose Klasse als T, pchar als Basis, Map,
      `parallel Array`, Felder, Ansicht einer Ansicht, globale Ansicht.
+   - Ein Parameter `array` OHNE Elementtyp nimmt nur Ganzzahl-Elemente an. Ein
+     Argument mit anderem oder nicht bestimmbarem Elementtyp wird abgewiesen;
+     `array<T>` am Parameter angeben (#3599).
    - Sprachregel (Entscheidung zu #3583): Ansichten ueber Elemente mit
      Struct-Typ oder ueber methodenlose Klassen bleiben abgewiesen, fuer `T[]`
      wie fuer `[N]T`. Dort waere die Schrittweite die Groesse von T (Struct-
@@ -1757,8 +1760,11 @@ SliceSuffix         = "[" Expr ".." Expr "]" ;
      Fehler (#3526): das Array wird dabei neu angelegt.
    - Lebensdauer: `return` einer Ansicht auf ein lokales Array ist ein Fehler,
      auch ueber eine Variable oder einen Aufruf, der die Ansicht durchreicht.
-     Weitere Wege (roher Zeiger `teil.daten`, `push` in einer aufgerufenen
-     Funktion) prueft niemand. *)
+     Ein Aufruf, der (auch ueber andere Funktionen) ein Array per `push`/`append`
+     vergroessert, wird abgewiesen, wenn dafuer in der aufrufenden Funktion eine
+     Ansicht auf dieses Argument lebt (#3582). Die Pruefung ist konservativ:
+     ein push auf einen nicht lokal deklarierten Namen zaehlt. Weitere Wege
+     (roher Zeiger `teil.daten`) prueft niemand. *)
 
 SafeIndexSuffix     = "?[" Expr "]" ;
 
