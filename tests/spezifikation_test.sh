@@ -42,7 +42,7 @@ abw() { # marke, quelle, zeile, text
 
 # Bekannte Abweichung: haelt das HEUTIGE Verhalten fest und wird rot, sobald es
 # sich aendert -- dann die Zeile durch `lauf`/`abw` mit dem Sollwert ersetzen.
-declare -A ISSUE=([NullCoalesceExpr.ausfuehrung]="#3569" [20.1.indizierter-aufruf]="#3570")
+declare -A ISSUE=([NullCoalesceExpr.ausfuehrung]="#3569")
 bekannt() { # marke, quelle, "rc:stdout" heute, soll
   if bau "$2"; then got="$(cd "$TMP" && timeout 20 ./c 2>/dev/null)"; ist="$?:$got"
   else ist="c$?:"; fi
