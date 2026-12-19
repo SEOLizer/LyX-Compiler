@@ -26,13 +26,13 @@ else nok t499 "499 Ebenen nicht uebersetzt/gelaufen"; fi
 
 tief 501 > t501.lyx
 out=$("$LYXC" t501.lyx -o t501.bin 2>&1); rc=$?
-if [ $rc -eq 1 ] && echo "$out" | grep -qF "Bloecke zu tief verschachtelt"; then ok t501
+if [ $rc -eq 1 ] && echo "$out" | grep -qF "Blockverschachtelung zu tief"; then ok t501
 else nok t501 "rc=$rc"; fi
 
 # Der Fall aus dem Fund: 2000000 Ebenen unter dem Speicherlimit des Fuzz-Laufs
 tief 2000000 > t2m.lyx
 out=$( (ulimit -v 4000000; "$LYXC" t2m.lyx -o t2m.bin 2>&1); echo "rc=$?" ); rc=${out##*rc=}
-if [ "$rc" = "1" ] && echo "$out" | grep -qF "Bloecke zu tief verschachtelt"; then ok block-2000000
+if [ "$rc" = "1" ] && echo "$out" | grep -qF "Blockverschachtelung zu tief"; then ok block-2000000
 else nok block-2000000 "rc=$rc (Signal waere >= 128)"; fi
 
 echo "PASS=$PASS FAIL=$FAIL"

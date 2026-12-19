@@ -1051,6 +1051,11 @@ UtypeRangeModifier  = "range" NumericFactor ".." NumericFactor
 
 ```ebnf
 Block               = "{" { Statement } "}" ;
+(* #3539: Hoechstens 500 Blockebenen ineinander. Darueber meldet der Parser
+   "Blockverschachtelung zu tief" und ueberliest den Block, statt lyxc zum
+   Stacküberlauf zu bringen. Dieselbe Grenze gilt fuer Klammern (ParseExprPrec),
+   fuer else-if-Glieder je Kette und fuer Indexglieder je Ausdruck. Die tiefste
+   Verschachtelung im Bestand (src/, std/) liegt bei 15 Ebenen. *)
 
 Statement           = Block
                     | Directive
@@ -1725,6 +1730,7 @@ PostfixSuffix       = IndexSuffix
                     | NonNullSuffix ;
 
 IndexCallSuffix     = IndexSuffix "(" [ ArgList ] ")" ;   (* #1505 *)
+(* #3539: Indexglieder je Ausdruck hoechstens 500 (siehe Block). *)
 
 (* Ein Aufruf haengt am NAMEN, nicht an einem beliebigen Ausdruck: `f(a, b)`
    und `f<T>(a, b)` sind Primaerausdruecke. Ein Aufruf ueber einen indizierten

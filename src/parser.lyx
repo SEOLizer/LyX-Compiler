@@ -719,10 +719,10 @@ pub type Parser = class {
 
   // Recursion depth guard — prevents stack-overflow DoS via deeply nested expressions
   parseDepth: int64;
-  // #3560: dasselbe fuer verschachtelte Bloecke (ParseBlock -> ParseStmt -> ParseBlock).
-  // Ohne Deckel lief der Stack in den Adressraum, ein Speicherlimit beendete
-  // den Compiler mit SIGSEGV ohne Meldung.
+  // #3539: Tiefe der Blockverschachtelung und Laenge einer else-if-Kette. Beide
+  // wachsen im Parser und in sema/codegen rekursiv mit (siehe _parseIf, ParseBlock).
   blockDepth: int64;
+  elseIfDepth: int64;
 
   // #2134: generische TYPEN (`type Box<T> = class {...}`). Instanziiert wird
   // hier im Parser, am Ende von Parse(): je Typargument-Kombination eine Kopie
@@ -2564,7 +2564,17 @@ pub type Parser = class {
   fn ParsePostfix(): int64 {
     var base: int64 := self.ParsePrimary();
     var stop: int64 := 0;
+    // #3539: Indexglieder je Ausdruck. Jedes `[..]` wird ein Knoten, und sema
+    // laeuft rekursiv darueber; ab 500 wird der Rest ohne Rekursion ueberlesen.
+    var ixGlieder: int64 := 0;
     while (stop == 0) {
+      if (self.Check(TK_LBRACK) != 0 && ixGlieder >= 500) {
+        self._err("Indexkette zu lang (hoechstens 500 Glieder je Ausdruck)"c);
+        self._skipEckige();
+        stop := 1;
+        continue;
+      }
+      if (self.Check(TK_LBRACK) != 0) { ixGlieder += 1; }
       if (self.Check(TK_DOT) != 0) {
         var ti: int64 := self.cur;
         self.Advance();
@@ -3562,7 +3572,19 @@ pub type Parser = class {
     self._sc1(n, self.ParseBlock());
     if (self.Match(TK_ELSE) != 0) {
       // WP-1.3-A: else if (...) is valid — recursive _parseIf handles its own block check
-      if (self.Check(TK_IF) != 0) { self._sc2(n, self._parseIf()); }
+      if (self.Check(TK_IF) != 0 && self.elseIfDepth >= 500) {
+        // #3539: sema und codegen laufen rekursiv ueber die Kette; ab 100000
+        // Gliedern stuerzte lyxc mit SIGSEGV ab. Der Rest wird ohne Rekursion
+        // ueberlesen, die Meldung bleibt.
+        self._err("else-if-Kette zu lang (hoechstens 500 Glieder)"c);
+        self._skipIfKette();
+        return n;
+      }
+      if (self.Check(TK_IF) != 0) {
+        self.elseIfDepth += 1;
+        self._sc2(n, self._parseIf());
+        self.elseIfDepth -= 1;
+      }
       else {
         // WP-1.3-A: plain else-branch must also be a block { ... }
         if (self.Check(TK_LBRACE) == 0) {
@@ -3781,26 +3803,22 @@ pub type Parser = class {
       else { self._sn(tail, cn); tail := cn; }
     }
     self.Expect(TK_RBRACE);
+    self.blockDepth -= 1;
     self._sc1(n, head);
     return n;
   }
 
   fn ParseBlock(): int64 {
     var ti: int64 := self.cur;
-    self.blockDepth += 1;
-    if self.blockDepth > 500 {
-      self._err("Bloecke zu tief verschachtelt (max 500 Ebenen)"c);
-      // Bis zur passenden Klammer ueberspringen, ohne weiter rekursiv zu parsen.
-      var tief: int64 := 0;
-      while (self.Check(TK_EOF) == 0) {
-        if (self.Check(TK_LBRACE) != 0) { tief := tief + 1; }
-        else if (self.Check(TK_RBRACE) != 0) { tief := tief - 1; }
-        self.Advance();
-        if (tief == 0) { break; }
-      }
-      self.blockDepth -= 1;
+    // #3539: Jede Ebene kostet Stapel in ParseBlock/ParseStmt und spaeter in
+    // sema und codegen. Die tiefste Verschachtelung im Bestand (src/, std/) liegt
+    // bei 15 Ebenen; die Grenze gilt wie die der Klammern in ParseExprPrec (500).
+    if (self.blockDepth >= 500) {
+      self._err("Blockverschachtelung zu tief (hoechstens 500 Ebenen)"c);
+      self._skipBraces();
       return self._alloc(NK_BLOCK, ti);
     }
+    self.blockDepth += 1;
     self.Expect(TK_LBRACE);
     var n: int64 := self._alloc(NK_BLOCK, ti);
     var head: int64 := -1;
@@ -5700,6 +5718,36 @@ pub type Parser = class {
                    | (sig_fmask << 32) | (sig_fret << 48) | (sig_iret << 50) | (sig_fweit << 53));
     self.Match(TK_SEMI);
     return n;
+  }
+
+  // #3539: Ueberschuessige else-if-Glieder ohne Rekursion ueberlesen. Steht ab
+  // dem aktuellen Token `if (...) { ... }`, danach optional `else if` oder `else`.
+  fn _skipIfKette() {
+    while (true) {
+      if (self.Check(TK_IF) != 0) { self.Advance(); }
+      while (self.Check(TK_LBRACE) == 0 && self.Check(TK_EOF) == 0) { self.Advance(); }
+      self._skipBraces();
+      if (self.Check(TK_ELSE) == 0) { return; }
+      self.Advance();
+      if (self.Check(TK_IF) == 0) {
+        if (self.Check(TK_LBRACE) != 0) { self._skipBraces(); }
+        return;
+      }
+    }
+  }
+
+  // #3539: Ueberschuessige Indexglieder `[ ... ]` ohne Rekursion ueberlesen.
+  fn _skipEckige() {
+    while (self.Check(TK_LBRACK) != 0) {
+      self.Advance();
+      var tiefe: int64 := 1;
+      while (tiefe > 0 && self.Check(TK_EOF) == 0) {
+        var k: int64 := self.Peek();
+        if (k == TK_LBRACK) { tiefe := tiefe + 1; }
+        else if (k == TK_RBRACK) { tiefe := tiefe - 1; }
+        self.Advance();
+      }
+    }
   }
 
   fn _skipBraces() {
