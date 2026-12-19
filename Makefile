@@ -531,6 +531,11 @@ MUT_ARGS ?= -l src/codegen_x86.lyx -f cg_foldConstRoh -j 2
 mutation: lyxc
 	@bash tools/lint_mutation.sh $(MUT_ARGS)
 
+# Lange Laeufe der Testwerkzeuge (#3500, #3509, #3507) -- nicht Teil von `test`.
+.PHONY: test-versionsvergleich
+test-versionsvergleich: lyxc
+	@VV_LANG=$(or $(VV_LANG),1) bash tools/versionsvergleich.sh
+
 .PHONY: test-known-red
 test-known-red: lyxc
 	@fail=0; n=0; nf=0; \
