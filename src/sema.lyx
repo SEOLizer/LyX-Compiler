@@ -7333,6 +7333,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
             if (aFd >= 0 && self.sn_kind(aFd) == SNK_FUNC_DECL
                 && self._strNEq(self.sn_sVal(aFd), self.sn_sLen(aFd), self.sn_sVal(ni), self.sn_sLen(ni))) {
               self._pruefeAnsichtArgs(ni, aFd);
+              self._pruefeUntypedArrayArgs(ni, aFd);   // #3599
+              self._pruefeAnsichtPushAufruf(ni, aFd);  // #3582
             }
           }
         }
@@ -11081,6 +11083,127 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
         a := self.sn_next(a);
       }
     }
+    return 0;
+  }
+
+  // #3582: Ein Aufruf, der (auch transitiv) ein Array per push/append vergroessert
+  // -- ein Parameter oder ein globales Array --, darf nicht ein Array bekommen,
+  // auf das in dieser Funktion noch eine Ansicht gebildet wurde. Die Meldung ist
+  // die des direkten push (#3526). Konservativ: jeder push/append auf einen Namen,
+  // der nicht lokal deklariert ist, zaehlt. Nur fuer Argumente, die eine Ansicht
+  // in dieser Funktion haben, wird das Aufrufziel geprueft.
+  fn _pruefeAnsichtPushAufruf(ni: int64, fd: int64) {
+    if (self.curFnBody < 0) { return; }
+    var a: int64 := self.sn_c0(ni);
+    while (a >= 0) {
+      if (self.sn_kind(a) == SNK_IDENT
+          && self._fnWalk(self.curFnBody, 3, self.sn_sVal(a), self.sn_sLen(a), 0, self.sn_tokIdx(ni), 0) != 0
+          && self._fnGrows(fd, 0) != 0) {
+        self._errorNode("push/append nach einer Ansicht auf dasselbe Array: das Array wird dabei neu angelegt, die Ansicht zeigte ins Leere (#3526)", ni);
+      }
+      a := self.sn_next(a);
+    }
+  }
+
+  // Waechst die Funktion fd ein Array (Parameter oder global) per push/append,
+  // direkt oder ueber freie Aufrufe? Tiefe begrenzt gegen Rekursion.
+  fn _fnGrows(fd: int64, tiefe: int64): int64 {
+    if (fd < 0 || tiefe > 24 || self.sn_kind(fd) != SNK_FUNC_DECL) { return 0; }
+    var body: int64 := self.sn_c2(fd);
+    if (body < 0) { return 0; }
+    return self._fnWalk(body, 1, 0 as pchar, 0, fd, 0, tiefe);
+  }
+
+  // Ein Durchlauf ueber einen Funktionskoerper. mode 1: push/append auf einen
+  // Namen, der Parameter oder nicht lokal ist, bzw. freier Aufruf eines solchen
+  // Waechsters. mode 2: Deklaration von nm. mode 3: Ansicht auf nm, deren
+  // Deklaration vor Token tok steht.
+  fn _fnWalk(ni: int64, mode: int64, nm: pchar, nl: int64, fd: int64, tok: int64, tiefe: int64): int64 {
+    var cur: int64 := ni;
+    while (cur >= 0 && cur < self.pNodeCount) {
+      if (self.sn_kind(cur) == SNK_AT_DIRECTIVE) { cur := self.sn_next(cur); continue; }
+      var k: int64 := self.sn_kind(cur);
+      if (mode == 2 && k == SNK_VAR_DECL && self._strNEq(self.sn_sVal(cur), self.sn_sLen(cur), nm, nl)) { return 1; }
+      if (mode == 3 && k == SNK_VAR_DECL && self.sn_tokIdx(cur) < tok) {
+        var vi: int64 := self.sn_c1(cur);
+        if (vi >= 0 && self._istAnsichtNeu(vi) != 0 && self.sn_c0(vi) >= 0
+            && self.sn_kind(self.sn_c0(vi)) == SNK_IDENT
+            && self._strNEq(self.sn_sVal(self.sn_c0(vi)), self.sn_sLen(self.sn_c0(vi)), nm, nl)) { return 1; }
+      }
+      if (mode == 1 && k == SNK_CALL) {
+        var cn: pchar := self.sn_sVal(cur);
+        var cl: int64 := self.sn_sLen(cur);
+        if (self._strNEq(cn, cl, "push"c, 4) || self._strNEq(cn, cl, "append"c, 6)) {
+          var rv: int64 := self.sn_c0(cur);
+          if (rv >= 0 && self.sn_kind(rv) == SNK_IDENT) {
+            var nameP: int64 := self._paramIst(fd, self.sn_sVal(rv), self.sn_sLen(rv));
+            if (nameP != 0 || self._fnWalk(self.sn_c2(fd), 2, self.sn_sVal(rv), self.sn_sLen(rv), fd, 0, tiefe) == 0) { return 1; }
+          }
+        }
+        if (self.sn_iVal(cur) == 0) {
+          var csi: int64 := self.Lookup(cn, cl);
+          if (csi >= 0 && self.SymKind(csi) == SYM_FUNC) {
+            var fd2: int64 := self.SymNodeIdx(csi);
+            if (fd2 != fd && self._fnGrows(fd2, tiefe + 1) != 0) { return 1; }
+          }
+        }
+      }
+      if (self._fnWalk(self.sn_c0(cur), mode, nm, nl, fd, tok, tiefe) != 0) { return 1; }
+      if (self._fnWalk(self.sn_c1(cur), mode, nm, nl, fd, tok, tiefe) != 0) { return 1; }
+      if (self._fnWalk(self.sn_c2(cur), mode, nm, nl, fd, tok, tiefe) != 0) { return 1; }
+      if (self._fnWalk(self.sn_c3(cur), mode, nm, nl, fd, tok, tiefe) != 0) { return 1; }
+      cur := self.sn_next(cur);
+    }
+    return 0;
+  }
+
+  // Ist name ein Parameter der Funktion fd?
+  fn _paramIst(fd: int64, name: pchar, nl: int64): int64 {
+    if (fd < 0) { return 0; }
+    var p: int64 := self.sn_c0(fd);
+    while (p >= 0) {
+      if (self.sn_kind(p) == SNK_PARAM && self._strNEq(self.sn_sVal(p), self.sn_sLen(p), name, nl)) { return 1; }
+      p := self.sn_next(p);
+    }
+    return 0;
+  }
+
+  // #3599: Ein Parameter `array` OHNE Elementtyp nimmt Ganzzahl-Elemente an (so
+  // uebersetzt ihn der Codegen). Ein Argument, dessen Elementtyp nicht Ganzzahl
+  // ist oder sich nicht bestimmen laesst, wuerde dort still als Zahl gelesen:
+  // Zeichenketten als Adresse, f64 als Bitmuster. Also hier laut abweisen.
+  fn _pruefeUntypedArrayArgs(ni: int64, fd: int64) {
+    var pm: int64 := self.sn_c0(fd);
+    var a: int64 := self.sn_c0(ni);
+    while (pm >= 0 && a >= 0) {
+      var pt: int64 := self.sn_c0(pm);
+      if (pt >= 0 && self.sn_kind(pt) == SNK_TYPE_ARRAY && self.sn_c0(pt) < 0) {
+        if (self._arrElemIstGanzzahl(a) == 0) {
+          self._errorNode("Parameter `array` ohne Elementtyp nimmt nur Ganzzahl-Elemente an; das Argument hat einen anderen oder nicht bestimmbaren Elementtyp -- Parameter als array<T> deklarieren (#3599)", a);
+        }
+      }
+      pm := self.sn_next(pm);
+      a := self.sn_next(a);
+    }
+  }
+
+  // #3599: 1, wenn das Argument-Array sicher Ganzzahl-Elemente hat (Literal ohne
+  // Zeichenketten/Fliesskomma, Variable mit Ganzzahl- oder ohne Elementtyp).
+  fn _arrElemIstGanzzahl(a: int64): int64 {
+    if (a < 0) { return 0; }
+    if (self.sn_kind(a) == SNK_ARRAY_LIT) {
+      var e: int64 := self.sn_c0(a);
+      if (e >= 0 && (self.sn_kind(e) == 42 || self.sn_kind(e) == 41)) { return 0; }
+      return 1;
+    }
+    if (self.sn_kind(a) != SNK_IDENT) { return 0; }
+    var d: int64 := self._ansDeklTyp(a);
+    if (d < 0 || (self.sn_kind(d) != SNK_TYPE_ARRAY && self.sn_kind(d) != 101)) { return 0; }
+    var et: int64 := self.sn_c0(d);
+    if (et < 0) { return 1; }
+    var t: int64 := self.ResolveType(et);
+    if (t == TY_INT64 || t == TY_INT32 || t == TY_INT16 || t == TY_INT8 ||
+        t == TY_UINT64 || t == TY_UINT32 || t == TY_UINT16 || t == TY_UINT8) { return 1; }
     return 0;
   }
 
