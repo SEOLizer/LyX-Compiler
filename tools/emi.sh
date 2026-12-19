@@ -164,7 +164,7 @@ forme() {
         while (match(rm, /[A-Za-z_][A-Za-z0-9_]*/)) {
           w = substr(rm, RSTART, RLENGTH); vor = substr(rm, RSTART - 1, RSTART > 1 ? 1 : 0)
           o = o substr(r, 1, RSTART - 1)
-          if ((w in VARN) && !(w in FELD) && vor != "." && vor !~ /[0-9]/) { o = o w "_umbenannt"; k++ } else o = o substr(r, RSTART, RLENGTH)
+          if ((w in VARN) && !(w in FELD) && vor != "." && vor != "\"" && vor !~ /[0-9]/) { o = o w "_umbenannt"; k++ } else o = o substr(r, RSTART, RLENGTH)
           r = substr(r, RSTART + RLENGTH); rm = substr(rm, RSTART + RLENGTH)
         }
         s = o r

@@ -24,5 +24,9 @@ if ! EMI_UMF=schleife bash "$ROOT/tools/emi.sh" "$TMP/leer.lyx" > "$TMP/c" 2>&1 
    grep -q '^FAIL schleife: aendert nirgends' "$TMP/c"
 then ok "Gegenprobe: wirkungslose Umformung gemeldet"; else no "Gegenprobe wirkungslos"; cat "$TMP/c"; fi
 
+# umbenennen darf das c-String-Suffix ("x"c) nicht als Variable c umbenennen.
+if EMI_UMF=umbenennen bash "$ROOT/tools/emi.sh" "$ROOT/tests/differenz/args_reihenfolge.lyx" > "$TMP/d" 2>&1
+then ok "umbenennen laesst \"..\"c stehen"; else no "c-Suffix"; cat "$TMP/d"; fi
+
 echo "--- $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
