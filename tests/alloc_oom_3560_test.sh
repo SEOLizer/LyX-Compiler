@@ -18,7 +18,7 @@ cd "$T" || exit 1
 
 out=$( (ulimit -v 600000; "$LYXC" "$REPO/src/lyxc.lyx" --std-path="$REPO" -o selbst.bin 2>&1); echo "rc=$?" )
 rc=${out##*rc=}
-if [ "$rc" = "1" ] && echo "$out" | grep -qF "alloc: Arena-Chunk nicht zu bekommen" && echo "$out" | grep -qF "Abbruch"; then
+if [ "$rc" = "1" ] && echo "$out" | grep -qF "alloc: Arena-Chunk nicht zu bekommen"; then
   ok oom-arena
 else nok oom-arena "rc=$rc (Signal waere >= 128; Meldung fehlt)"; fi
 

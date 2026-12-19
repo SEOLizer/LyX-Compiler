@@ -8,6 +8,7 @@
 #                                             (make erschoepfend-lang)
 #   ERSCHOEPF_FILTER=int8_add ...             Langlauf auf passende Namen begrenzen
 
+. "$(dirname "$0")/lib/qemu.sh"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
 . "$ROOT/tests/lib/lyxc_guard.sh"
@@ -37,8 +38,8 @@ bool_con() {
   done
   wert="$("$TMP/bc.x86_64")"
   if [ "$ist" = " x86_64=ja arm64=ja riscv=ja" ] && [ "$wert" = 1 ]; then
-    if command -v qemu-aarch64 >/dev/null && [ "$(qemu-aarch64 "$TMP/bc.arm64")" != 1 ]; then no "con mit as bool: arm64 unter qemu"; return; fi
-    if command -v qemu-riscv64 >/dev/null && [ "$(qemu-riscv64 "$TMP/bc.riscv")" != 1 ]; then no "con mit as bool: riscv unter qemu"; return; fi
+    if [ -n "$QEMU_ARM64" ] && [ "$("$QEMU_ARM64" "$TMP/bc.arm64")" != 1 ]; then no "con mit as bool: arm64 unter qemu"; return; fi
+    if [ -n "$QEMU_RISCV64" ] && [ "$("$QEMU_RISCV64" "$TMP/bc.riscv")" != 1 ]; then no "con mit as bool: riscv unter qemu"; return; fi
     ok "con mit as bool: (x != 0) auf allen Zielen (#3566, #3567)"
   else no "con mit as bool:$ist, x86 ergab '$wert' (erwartet 1 je Ziel)"; fi
 }

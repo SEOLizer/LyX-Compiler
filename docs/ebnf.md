@@ -68,7 +68,7 @@ IntLiteral          = DecimalLiteral
                     | BinaryLiteral
                     | OctalLiteral ;
 
-Hinweise zu den Ganzzahlliteralen (#3538, #3571):
+(* Hinweise zu den Ganzzahlliteralen (#3538, #3571):
 
 - Wertebereich: Ein Ganzzahlliteral ist hoechstens 2^64-1 (18446744073709551615).
   Darueber meldet der Lexer einen Fehler (rc != 0); der Wert laeuft nicht mehr
@@ -78,7 +78,7 @@ Hinweise zu den Ganzzahlliteralen (#3538, #3571):
   `(`, `,`, `=`, `return`, einem Operator). Nach einem Operanden sind sie Rest
   bzw. UND: `a %3` ist Rest, `13 &6` ist UND (ergibt 4), `x as int64 &6` ist
   UND. Operanden-Ende sind Bezeichner, Zahl, Zeichenkette, Zeichen, true,
-  false, null, `)`, `]`, `}` und die Typworte.
+  false, null, `)`, `]`, `}` und die Typworte. *)
 
 FloatLiteral        = Digit { Digit | "_" }
                       "."
@@ -575,6 +575,8 @@ ExternFnDecl        = [ "@cap" "(" CapabilityPath ")"
                       [ ":" Type ]
                       "link"
                       StringLiteral
+                      [ "grant" ( CapabilityList | CapabilityPath ) ]
+                      [ "restrict" ( CapabilityList | CapabilityPath ) ]
                       [ ";" ] ;
 (* #3575: Das `;` ist optional (#3514). Die Deklaration endet mit dem
    Linkstring; danach liest der Parser keinen Code mehr ueber. *)
