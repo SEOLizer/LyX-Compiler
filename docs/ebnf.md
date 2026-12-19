@@ -1779,7 +1779,9 @@ FieldSuffix         = "." Ident ;
 (* #3525: `a?.m(x)` ruft `m` nur auf, wenn `a` nicht null ist; sonst werden
    auch die Argumente nicht ausgewertet und das Ergebnis ist null (bei einem
    Referenz-Ergebnis vom Typ T?). Weil der Empfaenger zweimal gelesen wird,
-   muss er beim Methodenaufruf eine Variable oder Feldkette sein. *)
+   muss er beim Methodenaufruf ein Lesepfad ohne Nebenwirkung sein: Variable,
+   Feldkette oder Element `a[i]` mit Name oder Ganzzahl als Index (#3596).
+   Ein Aufruf als Empfaenger (`f()?.m()`) wird laut abgewiesen. *)
 SafeFieldSuffix     = "?." Ident [ "(" [ ArgList ] ")" ] ;
 
 (* `e?` (#3167): ist der Wert ein Fehler, kehrt die umgebende Funktion mit
