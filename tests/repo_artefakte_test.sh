@@ -60,7 +60,7 @@ fi
 
 # Was .gitignore ausschliesst, darf nicht trotzdem im Index stehen (Protokolle,
 # Testbinaerdateien, Mediendateien). .claude/ ist bewusst per -f eingecheckt.
-n="$(git ls-files -ci --exclude-standard -- . ':!.claude')"
+n="$(git ls-files -ci --exclude-per-directory=.gitignore -- . ':!.claude')"
 if [ -z "$n" ]; then
   echo "PASS keine ignorierte Datei ist getrackt"
   PASS=$((PASS+1))

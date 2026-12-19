@@ -27,7 +27,7 @@ Use `tests/liste-seriell.txt` for timing tests, self-builds and fixed ports.
 ## Code
 
 - Implement changes completely. Do not add stubs.
-- Make default branches fail with an error message.
+- Catch-all and default cases must fail with an error message.
 - Grammar changes must also update [docs/ebnf.md](docs/ebnf.md).
 
 The detailed working rules (German) are in [CLAUDE.md](CLAUDE.md).
