@@ -27,12 +27,14 @@ ROT=0; BEKANNT=0; FAELLE=0
 
 # Eigener Generator statt $RANDOM: derselbe Startwert, dieselben Bytes.
 rnd() { Z=$(( (Z * 1103515245 + 12345) & 0x7fffffff )); R=$(( (Z >> 8) % $1 )); }
+# Unter "ulimit -c 0" (harte Grenze) darf prlimit nicht anheben und braeche jeden Lauf ab.
+KERN="prlimit --core=1"; [ "$(ulimit -H -c)" != 0 ] || KERN=
 # rep N TEXT — N-mal TEXT (ohne / und &).
 rep() { head -c "$1" /dev/zero | tr '\0' x | sed "s/x/$2/g"; }
 
 # lauf — uebersetzt $T/p.lyx; setzt RC und $T/log.
 lauf() {
-  (cd "$T" && ulimit -v "$MEM" && exec prlimit --core=1 timeout -s KILL "$FRIST" "$LYXC" --std-path="$ROOT" p.lyx -o aus) </dev/null >"$T/log" 2>&1
+  (cd "$T" && ulimit -v "$MEM" && exec $KERN timeout -s KILL "$FRIST" "$LYXC" --std-path="$ROOT" p.lyx -o aus) </dev/null >"$T/log" 2>&1
   RC=$?
   FAELLE=$((FAELLE+1))
 }
@@ -79,9 +81,9 @@ feste_sonden() {
   { u; printf 'fn main(): int64 { return '; rep 100000 A; echo '; }'; } > "$T/p.lyx"; sonde name-100000
   { u; printf 'fn main(): int64 { return \xc3\xa4\xf0\x9f\x92\xa5; }\n'; } > "$T/p.lyx"; sonde unicode
 }
-# Teuer: unaere Kette ist quadratisch, tiefe Bloecke sprengen den Speicher.
+# Teuer: lange unaere Kette (Tiefendeckel #3493), tiefe Bloecke sprengen den Speicher.
 lange_sonden() {
-  { u; printf 'fn main(): int64 { return '; rep 100000 '- '; echo '1; }'; } > "$T/p.lyx"; sonde unaer-100000 "#3559" Frist
+  { u; printf 'fn main(): int64 { return '; rep 100000 '- '; echo '1; }'; } > "$T/p.lyx"; sonde unaer-100000
   { u; printf 'fn main(): int64 { '; rep 2000000 '{'; rep 2000000 '}'; echo ' return x; }'; } > "$T/p.lyx"; sonde block-2000000 "#3560" Signal
 }
 

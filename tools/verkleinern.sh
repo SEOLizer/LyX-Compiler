@@ -73,7 +73,9 @@ if [ -n "$EIN" ]; then cp "$EIN" "$D/cur.ein" || exit 2; else : > "$D/cur.ein"; 
 
 # core=1: die einzige Grenze, bei der der Kern auch eine core_pattern-Pipe
 # (systemd-coredump) auslaesst; sonst kostet jeder Absturz Sekunden.
-gedeckelt() { (ulimit -v "$MEM"; exec prlimit --core=1 timeout -s KILL "$AUSSEN" "$@") 2>/dev/null; }
+# Unter "ulimit -c 0" (harte Grenze) darf prlimit nicht anheben und braeche jeden Lauf ab.
+KERN="prlimit --core=1"; [ "$(ulimit -H -c)" != 0 ] || KERN=
+gedeckelt() { (ulimit -v "$MEM"; exec $KERN timeout -s KILL "$AUSSEN" "$@") 2>/dev/null; }
 signatur() { gedeckelt bash "$ROOT/tools/verkleinern.sh" --signatur "$MODUS" "$D/k.lyx" "$D/k.opt" "$D/k.ein" </dev/null; }
 urteil() {
   if [ -n "$PRUEF" ]; then gedeckelt "$PRUEF" "$D/k.lyx" "$D/k.opt" "$D/k.ein" >/dev/null </dev/null

@@ -36,7 +36,9 @@ n=$(wc -l < "$TMP/gross.lyx")
 [ "$n" -ge 100 ] && ok "Ausgangsfall hat $n Zeilen" || no "Ausgangsfall nur $n Zeilen"
 
 # rc_von DATEI — uebersetzen und laufen lassen
-rc_von() { "$LYXC" --std-path="$ROOT" "$1" -o "$TMP/bin" >/dev/null 2>&1 || { echo bau; return; }; prlimit --core=1 "$TMP/bin" >/dev/null 2>&1; echo $?; }
+# Unter "ulimit -c 0" (harte Grenze) darf prlimit nicht anheben.
+KERN="prlimit --core=1"; [ "$(ulimit -H -c)" != 0 ] || KERN=
+rc_von() { "$LYXC" --std-path="$ROOT" "$1" -o "$TMP/bin" >/dev/null 2>&1 || { echo bau; return; }; $KERN "$TMP/bin" >/dev/null 2>&1; echo $?; }
 
 printf '1\n2\n3\n' > "$TMP/ein"
 if bash "$V" -m lauf -s "-O0 -O2" -e "$TMP/ein" -o "$TMP/klein.lyx" "$TMP/gross.lyx" 2>"$TMP/log"; then
