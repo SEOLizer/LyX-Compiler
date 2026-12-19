@@ -278,13 +278,17 @@ eine DeferStmt, und `defer;` ist ein Lesezugriff auf die Variable.
 ```ebnf
 Program             = { ModuleDocAttr } [ UnitDecl ] { TopDecl } EOF ;
 
-UnitDecl            = [ IntegrityAttr ] "unit" [ DotPath ] ";" ;
+UnitDecl            = [ IntegrityAttr ] "unit" [ DotPath ] [ ";" ] ;
+(* #3575: Das `;` ist optional (#3514). Der Name endet mit dem letzten
+   Bezeichner, der Parser liest danach keinen weiteren Code mehr ein. *)
 
 DotPath             = Ident { "." Ident } ;
 
 TopDecl             = ImportDecl
                     | ConstDecl
                     | VarDecl
+                    | [ Visibility ] StaticDecl
+                    | ResourceDecl
                     | FnDecl
                     | ExternFnDecl
                     | ExternDataDecl
@@ -295,6 +299,20 @@ TopDecl             = ImportDecl
                     | LfdFormDecl
                     | ModuleDocAttr
                     | Directive ;
+
+(* #3577: `static` als Modul- und Anweisungsvariable (WP-BC-60). Ohne Typ
+   ist der Wert der Ausdruck; `=` steht gleichwertig neben `:=`. Das Wort
+   `wraps` nach dem Typ ist ein weiches Schluesselwort (Abschnitt 2.2). Am
+   Feld ist `static` NICHT erlaubt (Abschnitt 20.1). *)
+StaticDecl          = "static" Ident
+                      [ ":" Type [ "wraps" ] ]
+                      [ ( ":=" | "=" ) Expr ]
+                      [ ";" ] ;
+
+(* #3577: `@resource("name", "pfad");` auf Modulebene (#1961 Stufe 2). Fehlt
+   die Datei, meldet der Uebersetzer `@resource: Datei nicht lesbar`. *)
+ResourceDecl        = "@resource" "(" StringLiteral "," StringLiteral ")"
+                      [ ";" ] ;
 
 ImportDecl          = "import" ImportItem { "," ImportItem } [ ";" ] ;
 
@@ -401,7 +419,9 @@ DalLevel            = "A" | "B" | "C" | "D" | "E" ;
 
 CriticalAttr        = "@critical" ;
 
-WcetAttr            = "@wcet" "(" IntLiteral ")" ;   (* Iterationen, 1..16777215 *)
+WcetAttr            = "@wcet" "(" IntLiteral ")" ;   (* Iterationen, 1..16777215.
+   #3577: nur als Funktions- oder Methodenattribut (FuncAttr). Als Anweisung
+   oder vor einer Schleife meldet der Uebersetzer `undefined function 'wcet'`. *)
 
 StackLimitAttr      = "@stack_limit" "(" IntLiteral ")" ;   (* Bytes, 1..16777215 *)
 
@@ -555,7 +575,9 @@ ExternFnDecl        = [ "@cap" "(" CapabilityPath ")"
                       [ ":" Type ]
                       "link"
                       StringLiteral
-                      ";" ;
+                      [ ";" ] ;
+(* #3575: Das `;` ist optional (#3514). Die Deklaration endet mit dem
+   Linkstring; danach liest der Parser keinen Code mehr ueber. *)
 
 (* WSP-07: externes Daten-Symbol. Der Linkage-String steht DIREKT nach `extern`
    (Unterscheidung von ExternFnDecl, wo `fn` folgt). Der Bezeichner liefert an
@@ -943,8 +965,9 @@ MethodSignature     = "fn" Ident "(" [ ParamList ] ")" [ ":" ReturnType ] [ ";" 
 ClassMember         = FieldDecl
                     | MethodDecl ;
 
+(* #3577: `static` an einem Feld gibt es nicht: der Parser weist es ab
+   (Abschnitt 20.1). Die Form steht hier nicht mehr in der Grammatik. *)
 FieldDecl           = [ MemberVisibility ]
-                      [ "static" ]
                       Ident
                       ":"
                       Type
@@ -1033,8 +1056,10 @@ Statement           = Block
                     | Directive
                     | ConstDecl
                     | VarDecl
+                    | StaticDecl
                     | TupleVarDecl
                     | NestedFnDecl
+                    | EnergyAttr
                     | AssignStmt
                     | IncDecStmt
                     | CompoundAssignStmt
@@ -1295,6 +1320,10 @@ ThrowStmt           = "throw" Expr [ ";" ] ;
    `throw` laut gemeldet (#3159): dort fehlt eine gepruefte Trap-Kodierung. *)
 
 ReturnStmt          = "return" [ Expr ] [ ";" ] ;
+(* #3576: In einer Funktion OHNE Rueckgabetyp ist `return` ohne Wert gemeint,
+   wenn das `;` fehlt. Der Ausdruck in der Folgezeile wird dort NICHT als
+   Rueckgabewert gelesen: der Parser meldet "`;` fehlt nach `return`". Mit
+   Rueckgabetyp bleibt der Umbruch gueltig. *)
 
 BreakStmt           = "break" [ ";" ] ;
 
@@ -1691,14 +1720,18 @@ PostfixSuffix       = IndexSuffix
                     | SafeIndexSuffix
                     | FieldSuffix
                     | SafeFieldSuffix
+                    | IndexCallSuffix
                     | ErrorPropSuffix
                     | NonNullSuffix ;
 
+IndexCallSuffix     = IndexSuffix "(" [ ArgList ] ")" ;   (* #1505 *)
+
 (* Ein Aufruf haengt am NAMEN, nicht an einem beliebigen Ausdruck: `f(a, b)`
    und `f<T>(a, b)` sind Primaerausdruecke. Ein Aufruf ueber einen indizierten
-   Ausdruck -- `handlers[0](a, b)` -- ist NICHT vorgesehen und wird abgewiesen;
-   ein Funktionszeiger wird zuerst einer Variablen zugewiesen und ueber diese
-   aufgerufen. Der Methodenaufruf `obj.m(a, b)` steht bei FieldSuffix. *)
+   Ausdruck -- `handlers[0](a, b)` -- ist seit #1505 ein Aufruf ueber den
+   berechneten Zeiger (IndexCallSuffix). Gemeint ist ein Element vom
+   Funktionszeigertyp; ein Element anderer Art ist eine Luecke (Abschnitt
+   20.1, #3570). Der Methodenaufruf `obj.m(a, b)` steht bei FieldSuffix. *)
 
 CallExpr            = Ident "(" [ ArgList ] ")" ;
 
@@ -2262,7 +2295,7 @@ Einzelbefunde sind dort verlinkt.
 
 | Konstrukt | Abschnitt | Verhalten |
 |---|---|---|
-| `;` nach `UnitDecl`, `ExternFnDecl` | 3, 6 | Fehlt es, liest der Parser still bis zum naechsten `;`. `unit main x y z` wird angenommen; steht hinter einer `extern fn` ohne `;` eine `con`, verschwindet sie ohne Meldung (rc 0, solange niemand sie nennt). Gemessen in tests/semikolon_ebnf_3514_test.sh. (#3514) |
+| `;` nach `UnitDecl`, `ExternFnDecl` | 3, 6 | **Erledigt** mit #3575: Das `;` ist optional (#3514). Der Unitname und der Linkstring beenden die Deklaration; der Parser liest danach keinen Code mehr ueber. Vor #3575 schluckte der Scan alles bis zum naechsten `;` -- eine `con` nach `unit m1` ohne `;` verschwand still. Gemessen in tests/unit_extern_semikolon_test.sh. |
 | Bindendes Muster | 14 | `case x =>` (jeden Wert annehmen und an den Namen binden) ist **nicht umgesetzt und auch nicht vorgesehen**. Ein blanker Bezeichner ist ein VERWEIS auf eine Konstante, ein Enum-Mitglied oder eine lokale Variable; beide Lesarten zugleich gehen nicht, und auf der Verweis-Lesart beruhen die Enum-Muster. Wer jeden Wert annehmen will, schreibt `case _`. (#1024) |
 | `Set<T>` | 7 | Als Wort reserviert, von der Semantikpruefung nicht aufgeloest (`unknown type in var decl`). |
 | `in {…}` mit pchar / in ConstExpr | 15, 17 | **Erledigt** mit T1 (#2811): Ein Mengenliteral mit Zeichenketten wurde beim ANLEGEN ueber den Inhalt gehasht, bei der ABFRAGE aber ueber die Adresse verglichen -- `land in {"DE","AT"}` war fuer `land = "DE"` falsch, ohne Meldung. Und in einem `con`-Anfangswert fiel `in` durch den Catch-all der Konstantenfaltung und wurde still 0, also immer `false`. Beides ist jetzt auf x86 UND auf dem IR-Weg gemessen; der binaere Catch-all meldet seitdem, statt 0 zu liefern. |
@@ -2273,7 +2306,7 @@ Einzelbefunde sind dort verlinkt.
 | `new T[n]` (Heap-Array) | 15 | **Erledigt** -- die Produktion ist nachgezogen: `NewExpr` fuehrt seit 1.0.16G beide Formen. Die Zeile stand hier, solange der Parser mehr konnte als die Grammatik nannte (nachgemessen mit 1.1.6E: `new uint8[n]` und `new int64[4]` belegen Speicher, auch mit zur Laufzeit bestimmter Groesse). Sie bleibt als Standvermerk stehen; eine Abweichung ist es nicht mehr. |
 | `&x` (Adress-Operator) | 15 | Gibt es nicht. Ein Ausgabeparameter wird als Zelle uebergeben (`alloc(8)`, danach `peek64`). (#1061) |
 | Builtin-Name in einer IMPORTIERTEN Unit | 15.4 | **Erledigt** seit 1.2.15A: auf x86, arm64 und riscv gewinnt der Builtin (Ausnahmen #1311 und lyxos, siehe 15.4). Bis 1.2.14C nahm der IR-Weg fuer einen Teil der Namen die Unit-Funktion. (#2082, #2103) |
-| Aufruf ueber indizierten Ausdruck | 15 | `handlers[0](a)` ist kein Aufruf -- ein Aufruf haengt am NAMEN. Wird abgewiesen; ein Funktionszeiger wird zuerst einer Variablen zugewiesen. (#1053) |
+| Aufruf ueber indizierten Ausdruck | 15 | `tabelle[i](a)` ist seit #1505 ein Aufruf ueber den berechneten Zeiger und in Gebrauch (Feld vom Funktionszeigertyp, tests/indexed_call_reject_test.sh). Die Ablehnung, die hier stand, gilt nicht mehr. **Luecke (#3570, Rest):** ein Element OHNE Funktionszeigertyp (`var h: int64[1]; h[0](1)`) wird nicht abgewiesen; der Wert laeuft als Adresse. Die Pruefung der Elementart fehlt im Uebersetzer. (#1053, #1505) |
 | Nullable-Suffix, Reichweite der Pruefung | 7 | **Umgesetzt** mit #2830 (Regeln in 20.3); bis 1.3.7B pruefte `T?` nichts. Grenzen: Felder und Methoden IMPORTIERTER Klassen (aus Sicht der rufenden Unit), Aliase, Funktionszeiger-Typen und Builtin-Argumente gelten als unbestimmt (keine Meldung). Eine Verengung eines Feldpfads oder einer Modulvariablen hebt nur eine sichtbare Zuweisung auf, kein Aufruf und kein Alias unter anderem Feldnamen. (#1092, #2830) |
 | Struktur-Literal als Wert | 15 | `P { t: 1, f: 0 }` gibt es nur als MUSTER (§14, StructPattern), nicht als Ausdruck: `var p: P := P { t: 1 };` wird mit "expected expression" abgewiesen. Ein struct-Local wird ohne Initialisierer angelegt und feldweise gefuellt. Die Asymmetrie ist festgehalten, nicht behoben. (#1104) |
 | Attribute ohne Nachweis | 4 | `@critical` wird geparst, in seiner Argumentform geprueft und am Knoten vermerkt -- der Compiler weist die Zusicherung aber **nicht** nach. `@dal` ist seit 1.3.3C (#2918) NICHT mehr darunter: die Stufe steht am Knoten, und die Aufrufkette wird dagegen gehalten (Stufe A und B verlangen einen durchgaengig eingestuften Pfad; kein Ziel darf weniger streng eingestuft sein als sein Aufrufer). Nicht geprueft wird die RICHTIGKEIT der Einstufung -- die kommt aus der System-Sicherheitsbewertung (ARP4754A/ARP4761), nicht aus dem Code. Keine TMR-Verifikation. `@stack_limit` (seit 1.0.14K, #1138), `@wcet` (seit 1.0.14L, #1139), `@flight_crit` (seit 1.0.14M, #1140) und `@integrity` (seit 1.1.15A, #1878) sind NICHT mehr darunter. Sie sind seit #1099 nicht mehr stumm: jedes Vorkommen meldet den fehlenden Nachweis. Wer die Annotation setzt, bekommt sie also als Vermerk, nicht als Beweis. Unbekannte Attributnamen und falsche Argumentformen werden abgewiesen. |
