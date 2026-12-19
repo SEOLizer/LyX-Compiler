@@ -93,7 +93,7 @@ echo "--- eine private Funktion mit Builtin-Namen geht vor (#1388, #2082) ---"
 # mit dem blanken Namen — eine private Funktion steht dort seit #2076 als
 # "unit_name", der Builtin haette gewonnen.
 #
-# Seit 1.2.13E auf allen drei Zielen (#2082, ebnf.md §15.4): bis dahin nahm
+# Seit 1.2.13E auf allen drei Zielen (#2082, docs/ebnf.md §15.4): bis dahin nahm
 # x86 auch hier den Builtin.
 cat > "$TMP/m/bib/sl.lyx" <<'EOF'
 unit bib.sl;

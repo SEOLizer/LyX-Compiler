@@ -9,7 +9,7 @@
 # zaehlte die Kinder als NUTZLAST. `payloadCnt` wurde damit 1, landete in der
 # oberen Haelfte des gepackten Ergebnisses ({Wert unten, Nutzlastgroesse oben}),
 # und der Tag blieb der Positionsindex. Eine Nutzlast gibt es in der
-# Deklaration gar nicht — `EnumMember = Ident [ "=" IntLiteral ]` (ebnf.md §10);
+# Deklaration gar nicht — `EnumMember = Ident [ "=" IntLiteral ]` (docs/ebnf.md §10);
 # die Musterform `Ok(wert)` wird beim `match` aufgeloest.
 #
 # Geprueft wird der WERT. Ein Test auf Uebersetzbarkeit waere immer gruen

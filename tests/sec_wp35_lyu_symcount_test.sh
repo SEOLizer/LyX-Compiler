@@ -256,7 +256,7 @@ import msg_check;
 fn main(): int64 { return 0; }
 LYXEOF
 OUT17=$("$LYXC" "$TMP/t17.lyx" -I "$TMP" -o "$TMP/t17" 2>&1) || true
-if echo "$OUT17" | grep -q "symCount"; then
+if grep -q "symCount" <<< "$OUT17"; then   # keine Pipe: pipefail + grep -q = SIGPIPE
   _pass 17
 else
   _fail 17 "Fehlermeldung enthält nicht 'symCount'. Out: $OUT17"

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tests/storage_class_test.sh — #1083: Speicherklassen `let` und `co`.
 #
-# `ebnf.md` §5 kennt drei Speicherklassen: `VarKind = "var" | "let" | "co"`.
+# `docs/ebnf.md` §5 kennt drei Speicherklassen: `VarKind = "var" | "let" | "co"`.
 # Der Lexer führte `co` als reserviertes Wort, der Parser nahm es aber nirgends
 # an — es war damit in BEIDEN Rollen unbrauchbar: nicht als Speicherklasse
 # (Parse-Fehler) und, weil reserviert, auch nicht als Bezeichner.

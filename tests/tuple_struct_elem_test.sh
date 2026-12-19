@@ -124,7 +124,7 @@ out "gemischt: pchar im Tupel" "$K
 fn F(): (pchar, int64) { return (\"hi\"c, 7); }
 fn main(): int64 { var s, n := F(); PrintStr(s); PrintLn(n); return 0; }" 'hi7'
 
-# --- Stelligkeit: genau zwei (ebnf.md §7, §20.1) -------------------------
+# --- Stelligkeit: genau zwei (docs/ebnf.md §7, §20.1) -------------------------
 # Die Grammatik nannte bis 1.0.13P beliebig viele Elemente, der Compiler wies
 # ab drei ab. Jetzt sagen beide dasselbe; die Meldung bleibt.
 fails "drei Elemente werden abgewiesen" "$K

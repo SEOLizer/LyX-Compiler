@@ -183,7 +183,7 @@ Suffix auf `A`. Der **Suffix** zählt die Kompilate innerhalb des Tages —
   ein Bump erzeugt also einen neuen Fixpunkt — umgekehrt ist `singularity`
   sofort wieder rot.
 - Vier lebende Stellen (Makefile, README-Badge, vier Strings in `lyxc.lyx`,
-  ebnf.md-Kopf); `tests/version_consistency_test.sh` hält sie zusammen.
+  docs/ebnf.md-Kopf); `tests/version_consistency_test.sh` hält sie zusammen.
   **Historische Angaben bleiben stehen** — „bis 1.0.11D war das so" nennt
   einen Zeitpunkt.
 - **Verbleibende Fehlschläge gegen den Vorgängerstand belegen**, statt sie als
@@ -245,7 +245,7 @@ Suffix auf `A`. Der **Suffix** zählt die Kompilate innerhalb des Tages —
   Merge Status prüfen und mit Ursache, Fix und Nachweis schließen.
 - **Issue mit falscher Prämisse: schließen und neu aufsetzen**, nicht
   korrigiert offenlassen — wer später sucht, liest den Titel.
-- Versionsbump umfasst `ebnf.md` bei Grammatikänderungen, aber **historische
+- Versionsbump umfasst `docs/ebnf.md` bei Grammatikänderungen, aber **historische
   Angaben bleiben stehen** (Rückblicke, Standvermerke unter `work/`).
 - `gh` kann keine Dateien unter `/tmp` oder dem Scratchpad lesen → Text inline
   statt `--body-file`.
@@ -253,7 +253,7 @@ Suffix auf `A`. Der **Suffix** zählt die Kompilate innerhalb des Tages —
 ## Sprachen und Toolchain
 
 Welche Sprachen und Werkzeuge in diesem Baum vorkommen duerfen und woran jeder
-Bestand haengt, steht in `doc/sprachen-und-toolchain.md` (#2957). Kurz: Lyx und
+Bestand haengt, steht in `docs/sprachen-und-toolchain.md` (#2957). Kurz: Lyx und
 Shell sind Kernbestand und laufen in der CI; jeder andere Bestand ist
 **gebaut und getestet**, **nur Quelle ohne Bau** (dann auch nicht ausgeliefert)
 oder **archiviert** — „ausgeliefert, aber ungeprueft" ist kein zulaessiger

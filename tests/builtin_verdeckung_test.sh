@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tests/builtin_verdeckung_test.sh — #2082: eine Funktion der EIGENEN Unit
-# verdeckt den gleichnamigen Builtin, auf allen drei Zielen (ebnf.md §15.4).
+# verdeckt den gleichnamigen Builtin, auf allen drei Zielen (docs/ebnf.md §15.4).
 #
 # Bis 1.2.13D rechneten die Ziele verschieden: `fn StrLen(p: pchar): int64
 # { return 99; }` ergab auf x86 3 (Builtin), auf arm64/riscv 99. Umgekehrt

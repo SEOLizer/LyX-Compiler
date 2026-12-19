@@ -13,7 +13,7 @@
 # einen Filter erfuellt werden, der alles durchlaesst — und genau das waere das
 # Gegenteil von dem, was hier abgesichert wird.
 #
-# Massstab ist capabilities.md:
+# Massstab ist docs/capabilities.md:
 #   fs.create — "Neue Dateien und Verzeichnisse anlegen"
 #   fs.delete — "Dateien und Verzeichnisse loeschen"
 #   fs.meta   — "Metadaten LESEN (stat, Verzeichnislisting)"

@@ -79,7 +79,7 @@ ist eingecheckt, Stage 1 liegt im getrennten Bestand `lyx-pascal`.
 `make singularity` belegt damit **Selbstkonsistenz**, nicht Herkunft.
 `make seed-pruefen` haelt den Seed gegen `src/lyxc_bootstrap.sha256`.
 Was nachpruefbar ist und was zur vollstaendigen Kette fehlt, steht in
-[BOOTSTRAP.md](BOOTSTRAP.md) (#2955).
+[docs/BOOTSTRAP.md](docs/BOOTSTRAP.md) (#2955).
 
 ---
 
@@ -433,7 +433,7 @@ lyxc demo.lpf --target=linux      # a switch on the command line wins
 ```
 
 Relative paths count from the directory of the `.lpf`, so the same project
-builds the same thing from anywhere. See COMPILER_MANUAL.md §3.3.
+builds the same thing from anywhere. See docs/COMPILER_MANUAL.md §3.3.
 
 ---
 
@@ -504,8 +504,8 @@ Source (.lyx / .lyu)
 ### Linux (x86-64)
 
 ```bash
-git clone https://github.com/SEOLizer/Lyx.git
-cd Lyx
+git clone https://github.com/SEOLizer/LyX-Compiler.git
+cd LyX-Compiler
 make            # same as: make build
 ```
 
@@ -533,7 +533,7 @@ same source), but the resulting hash differs from the anchored fixpoint.
 
 ```bash
 make test      # unit + compiler tests
-make e2e       # integration tests
+make test-lyx  # Lyx test suite
 ```
 
 ---
@@ -640,7 +640,7 @@ the compiler accepts but does not prove says so (#2936):
   no consumer for it beyond the two parser sites that recognise the name.
 - `@wcet(iterations)` — an upper bound on **loop iterations**, not on cycles. A cycle count
   would need a microarchitecture model, and any number in such a cost table would be
-  invented — see `ebnf.md` §20.1. WCET in cycles has to be established externally.
+  invented — see `docs/ebnf.md` §20.1. WCET in cycles has to be established externally.
 - Triple Modular Redundancy — **x86-64 only**. On arm64/riscv/lyxos `@redundant` currently
   yields an ordinary variable without a voter and `--verify-tmr` stays silent (#2913); the
   voter has no error state for a three-way disagreement (#2912).
@@ -693,6 +693,20 @@ The score is informational: **it does not block the build** (#2936). A program s
 nothing to opt out of. What *does* block the build are the individual checks — an
 unchecked class-3 `extern fn` without `system.unsafe.format_string`, or an import without
 a `grant` matching the module declaration.
+
+---
+
+## Documentation
+
+- [User Guide](docs/USER_GUIDE.md)
+- [Compiler Manual](docs/COMPILER_MANUAL.md)
+- [Language Specification](docs/SPEC.md) and [Grammar](docs/ebnf.md)
+- [Data Types](docs/DATATYPES.md)
+- [Changelog](CHANGELOG.md)
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) and [SECURITY.md](SECURITY.md).
 
 ---
 

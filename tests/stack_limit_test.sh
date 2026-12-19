@@ -13,7 +13,7 @@
 #      erkennt auch INDIREKTE Zyklen; er wird nur gebaut, wenn das Attribut im
 #      Programm ueberhaupt vorkommt.
 #
-# Die Schranke ist in BYTES angegeben (ebnf.md §4). Das ist die Einheit, in der
+# Die Schranke ist in BYTES angegeben (docs/ebnf.md §4). Das ist die Einheit, in der
 # der Compiler rechnet; eine Angabe ohne Einheit waere sonst mehrdeutig.
 #
 # ACHTUNG bei den Erwartungen: ein `var puffer: int64[4096]` liegt in Lyx NICHT

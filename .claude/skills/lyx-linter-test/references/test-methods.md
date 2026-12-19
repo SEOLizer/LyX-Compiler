@@ -1,7 +1,7 @@
 # Testverfahren
 
 ## Orakel
-Erwartung kommt aus (a) Sprachdefinition (`ebnf.md`, `SPEC.md`, `DATATYPES.md`), (b) dokumentierter Regelabsicht (Kopf von `linter.lyx`), (c) gebauter Sonde mit bekannter Wahrheit. **Nie** aus der aktuellen Linterausgabe (sonst Selbstbestätigung). Ist die Absicht unklar → Klärungsfrage, Status INCONCLUSIVE.
+Erwartung kommt aus (a) Sprachdefinition (`docs/ebnf.md`, `docs/SPEC.md`, `docs/DATATYPES.md`), (b) dokumentierter Regelabsicht (Kopf von `linter.lyx`), (c) gebauter Sonde mit bekannter Wahrheit. **Nie** aus der aktuellen Linterausgabe (sonst Selbstbestätigung). Ist die Absicht unklar → Klärungsfrage, Status INCONCLUSIVE.
 
 ## Sonde (Clang-`-verify`-Prinzip)
 `// EXPECT Wnnn [Wmmm]` auf der Diagnosezeile; ohne EXPECT = Negativprobe. `lintprobe.sh` vergleicht die Menge (Zeile, Code), Doppelmeldungen zählen. `// FLAGS:` Schalter, `// KNOWN: #n ZEILE:Wnnn` (Zeile 1-3) bekannter roter Befund: deckt nur die genannten Paare. Uebersetzungsfehler, fehlende Datei und rc != 0 sind UNSUPPORTED, nie PASS. Nur Zeilen — Spalten gibt der Linter nicht aus (Lücke für Spaltenprüfung, siehe diagnostic-quality.md).
@@ -23,7 +23,7 @@ Transformationen, die den Regelbefund erhalten: Bezeichner umbenennen (Stilregel
 Aus einer sauberen Sonde gezielt Fehler erzeugen (Rückgabe löschen → sema-Fehler „Funktion ohne return“, seit #3415 kein W010 mehr, gemessen 2026-12-17; Variable nicht lesen → W001; zweites `return` → W006). Erwartung ist die Mutation selbst, daher echtes Orakel.
 
 ## Fuzzing (nur nach Bedarf)
-Strukturorientiert, grammatikgesteuert aus `ebnf.md`; Seed und Parameter im Dateinamen/Kopf speichern. Orakel nur über Metamorphik, Programm-Mutation oder „kein Absturz/Timeout". Immer `ulimit -v` + `timeout` (Disassembler-Absturz #1370 riss eine fremde Konsole mit). Minimieren per Halbieren (Zeilen/Blöcke). Unterscheide: Compilerabsturz, Linterabsturz (rc ≥ 128), falsche, fehlende Diagnose. Zufallsprogramm ohne Orakel ist kein Test.
+Strukturorientiert, grammatikgesteuert aus `docs/ebnf.md`; Seed und Parameter im Dateinamen/Kopf speichern. Orakel nur über Metamorphik, Programm-Mutation oder „kein Absturz/Timeout". Immer `ulimit -v` + `timeout` (Disassembler-Absturz #1370 riss eine fremde Konsole mit). Minimieren per Halbieren (Zeilen/Blöcke). Unterscheide: Compilerabsturz, Linterabsturz (rc ≥ 128), falsche, fehlende Diagnose. Zufallsprogramm ohne Orakel ist kein Test.
 
 ## Korpus-Gegenprobe (False Positives im Realcode)
 `WARN_ALL=1 make lint` bzw. `tools/lint_bestand.sh`; Stichprobe der Treffer an der Quelle lesen und als echt/Fehlalarm klassifizieren. Zählen allein beweist nichts. Gemessen 2026-12-17: `src/lyxc.lyx` 8×W001, 14×W002, 1×W006.

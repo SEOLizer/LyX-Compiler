@@ -20,7 +20,7 @@
 # tests/sprache_z16_test.sh.
 #
 # Dieselbe Lücke traf den generischen Aufruf in eckiger Schreibweise
-# `max[int64](10, 20)` — ebnf.md führte ihn fälschlich, der Compiler kannte nur
+# `max[int64](10, 20)` — docs/ebnf.md führte ihn fälschlich, der Compiler kannte nur
 # `max<int64>(10, 20)`. Die Grammatik ist mit #1053 richtiggestellt.
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

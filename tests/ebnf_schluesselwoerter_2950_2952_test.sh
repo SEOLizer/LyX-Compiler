@@ -3,15 +3,15 @@
 #
 # Drei Befunde des Syntax-Audits (work/syntax-audit.md S-1, S-2, S-3, S-5, S-6):
 #
-#   #2950 Die Top-Level-Aufzaehlung in ebnf.md kannte die form-Deklaration
+#   #2950 Die Top-Level-Aufzaehlung in docs/ebnf.md kannte die form-Deklaration
 #         nicht, obwohl sie uebersetzt; "form" kam in keiner Produktion vor.
-#         Die Grammatik, die es gibt (lfd-ebnf.md), beschreibt den ANDEREN der
+#         Die Grammatik, die es gibt (docs/lfd-ebnf.md), beschreibt den ANDEREN der
 #         beiden LFD-Leser, und "signal" steht in keinem von beiden.
 #   #2951 Zwei Listen weicher Schluesselwoerter in derselben Datei (6 vs. 20),
 #         die mit der Ueberschrift war die unvollstaendige, und die Begruendung
 #         "der Lexer kennt sie" trifft fuer 19 von 20 nicht zu. Zehn der zwanzig
 #         Woerter kommen im Quellbaum gar nicht vor.
-#   #2952 pool { } uebersetzte ohne Produktion in ebnf.md; `where` war
+#   #2952 pool { } uebersetzte ohne Produktion in docs/ebnf.md; `where` war
 #         reserviert und halb gebaut (Parser+sema, kein Codegen) und in sieben
 #         gemessenen Positionen unerreichbar.
 #
@@ -29,7 +29,7 @@ PASS=0; FAIL=0
 ok() { echo "PASS $1"; PASS=$((PASS+1)); }
 no() { echo "FAIL $1"; FAIL=$((FAIL+1)); }
 
-# Die 69 reservierten Woerter aus ebnf.md 2.1.
+# Die 69 reservierten Woerter aus docs/ebnf.md 2.1.
 # T1: `between` (#2810) und `overlaps` (#2812) kamen dazu.
 RESERVIERT="abstract and array as assert between overlaps break case catch class co con continue
 default dim dispose do downto else enum extends extern false finally fn for if
@@ -37,7 +37,7 @@ implements import in interface is let Map match new not null or override panic
 parallel pool private protected pub public repeat return RingBuffer self Set
 signal static struct super switch throw to true try type unit until utype var
 virtual while"
-# Weiche Woerter aus ebnf.md 2.2 plus die Sonderfaelle char/where/value und die
+# Weiche Woerter aus docs/ebnf.md 2.2 plus die Sonderfaelle char/where/value und die
 # zehn Woerter, die die alte Liste faelschlich fuehrte.
 # `step` steht seit #2832 in dieser Gruppe: es ist an EINER Stelle Syntax
 # (hinter der oberen Grenze einer Zaehlschleife) und bleibt ueberall sonst
@@ -73,13 +73,13 @@ fn main(): int64 { return f(1); }"; then
     rfehler=$((rfehler+1))
   fi
 done
-if [ "$rzahl" -eq 69 ]; then ok "#2951 ebnf.md 2.1 fuehrt 67 Woerter (die Zahl in der Einleitung stimmt)"
+if [ "$rzahl" -eq 69 ]; then ok "#2951 docs/ebnf.md 2.1 fuehrt 67 Woerter (die Zahl in der Einleitung stimmt)"
 else no "#2951 die Liste in diesem Test hat $rzahl Woerter, 2.1 nennt 69"; fi
 if [ "$rfehler" -eq 0 ]; then ok "#2951 alle 67 Woerter aus 2.1 werden als Parametername abgewiesen"
 else no "#2951 $rfehler Wort/Woerter aus 2.1 sind doch Bezeichner"; fi
 
 # Gegenprobe: 2.1 nennt genau die Woerter der Lexertabelle plus self.
-DOC="$(awk '/^## 2.1 Reserved Keywords/,/^Zwei Sonderfaelle/' "$ROOT/ebnf.md" \
+DOC="$(awk '/^## 2.1 Reserved Keywords/,/^Zwei Sonderfaelle/' "$ROOT/docs/ebnf.md" \
        | sed -n '/^```text/,/^```/p' | grep -v '^```' | tr ' ' '\n' | grep -v '^$' | sort)"
 DOCZAHL="$(printf '%s\n' "$DOC" | wc -l)"
 if [ "$DOCZAHL" -eq 69 ]; then ok "#2951 der Textblock in 2.1 enthaelt 69 Woerter"
@@ -214,25 +214,25 @@ import std.io;
 fn main(): int64 { var form: int64 := 3; PrintLn(form); return 0; }' \
   && ok "#2950 'form' ausserhalb der Top-Level-Stelle bleibt ein Bezeichner" \
   || no "#2950 'form' als Variable abgewiesen"
-grep -q '^LfdFormDecl  *=' "$ROOT/ebnf.md" \
-  && ok "#2950 ebnf.md definiert LfdFormDecl" || no "#2950 ebnf.md hat keine LfdFormDecl-Produktion"
-grep -q 'LfdFormDecl' <<< "$(awk '/^TopDecl  *=/,/;$/' "$ROOT/ebnf.md")" \
+grep -q '^LfdFormDecl  *=' "$ROOT/docs/ebnf.md" \
+  && ok "#2950 docs/ebnf.md definiert LfdFormDecl" || no "#2950 docs/ebnf.md hat keine LfdFormDecl-Produktion"
+grep -q 'LfdFormDecl' <<< "$(awk '/^TopDecl  *=/,/;$/' "$ROOT/docs/ebnf.md")" \
   && ok "#2950 die TopDecl-Aufzaehlung nennt LfdFormDecl" \
   || no "#2950 LfdFormDecl haengt in keiner Aufzaehlung -- definiert, aber nicht erreichbar"
-grep -q 'lfd-ebnf.md' "$ROOT/ebnf.md" \
-  && ok "#2950 ebnf.md nennt lfd-ebnf.md als Begleitgrammatik" || no "#2950 ebnf.md nennt lfd-ebnf.md nicht"
-grep -q 'src/parser.lyx' "$ROOT/lfd-ebnf.md" \
-  && ok "#2950 lfd-ebnf.md nennt, fuer welchen der zwei Leser sie gilt" \
-  || no "#2950 lfd-ebnf.md benennt den zweiten Leser nicht"
+grep -q 'lfd-ebnf.md' "$ROOT/docs/ebnf.md" \
+  && ok "#2950 docs/ebnf.md nennt docs/lfd-ebnf.md als Begleitgrammatik" || no "#2950 docs/ebnf.md nennt docs/lfd-ebnf.md nicht"
+grep -q 'src/parser.lyx' "$ROOT/docs/lfd-ebnf.md" \
+  && ok "#2950 docs/lfd-ebnf.md nennt, fuer welchen der zwei Leser sie gilt" \
+  || no "#2950 docs/lfd-ebnf.md benennt den zweiten Leser nicht"
 # Die Abweichung selbst: 'signal' steht im Quellparser und in keinem der beiden
 # anderen Orte. Faellt diese Messung, ist die Abweichung aufgeloest und der
-# Hinweis in lfd-ebnf.md muss weg -- der Test wird dann absichtlich rot.
+# Hinweis in docs/lfd-ebnf.md muss weg -- der Test wird dann absichtlich rot.
 S_SRC="$(grep -c 'TK_SIGNAL' "$ROOT/src/parser.lyx")"
 S_STD="$(grep -ci 'signal' "$ROOT/std/lfd_parser.lyx")"
 if [ "$S_SRC" -gt 0 ] && [ "$S_STD" -eq 0 ]; then
-  ok "#2950 'signal' liest nur src/parser.lyx ($S_SRC Stellen), std/lfd_parser.lyx nicht -- in lfd-ebnf.md als Abweichung vermerkt"
+  ok "#2950 'signal' liest nur src/parser.lyx ($S_SRC Stellen), std/lfd_parser.lyx nicht -- in docs/lfd-ebnf.md als Abweichung vermerkt"
 else
-  no "#2950 die signal-Lage hat sich geaendert (src=$S_SRC, std=$S_STD): lfd-ebnf.md nachziehen"
+  no "#2950 die signal-Lage hat sich geaendert (src=$S_SRC, std=$S_STD): docs/lfd-ebnf.md nachziehen"
 fi
 
 # ── #2952: pool und where ───────────────────────────────────────────────────
@@ -242,9 +242,9 @@ import std.alloc;   // #3342: pool { } liegt auf std.alloc
 fn main(): int64 { pool { PrintLn(1); } return 0; }')"
 [ "$A" = "1" ] && ok "#2952 'pool { … }' uebersetzt und fuehrt den Rumpf aus" \
                || no "#2952 pool-Programm: '$A', erwartet 1"
-grep -q '^PoolStmt  *=' "$ROOT/ebnf.md" && ok "#2952 ebnf.md definiert PoolStmt" \
-                                        || no "#2952 ebnf.md hat keine PoolStmt-Produktion"
-grep -q 'PoolStmt' <<< "$(awk '/^Statement  *=/,/;$/' "$ROOT/ebnf.md")" \
+grep -q '^PoolStmt  *=' "$ROOT/docs/ebnf.md" && ok "#2952 docs/ebnf.md definiert PoolStmt" \
+                                        || no "#2952 docs/ebnf.md hat keine PoolStmt-Produktion"
+grep -q 'PoolStmt' <<< "$(awk '/^Statement  *=/,/;$/' "$ROOT/docs/ebnf.md")" \
   && ok "#2952 die Statement-Aufzaehlung nennt PoolStmt" \
   || no "#2952 PoolStmt haengt in keiner Aufzaehlung"
 A="$(laeuft 'unit main;
@@ -279,13 +279,13 @@ for sym in TK_WHERE NK_WHERE SNK_WHERE TK_VALUE; do
 done
 
 # ── #2951: die zweite Liste ist weg ─────────────────────────────────────────
-if grep -q 'start step then value widget wraps' "$ROOT/ebnf.md"; then
-  no "#2951 die zweite Liste weicher Woerter steht noch in ebnf.md"
+if grep -q 'start step then value widget wraps' "$ROOT/docs/ebnf.md"; then
+  no "#2951 die zweite Liste weicher Woerter steht noch in docs/ebnf.md"
 else
-  ok "#2951 ebnf.md fuehrt die weichen Woerter nur noch an einer Stelle"
+  ok "#2951 docs/ebnf.md fuehrt die weichen Woerter nur noch an einer Stelle"
 fi
-if grep -q 'WEICHE Schluesselwoerter: der Lexer kennt sie' "$ROOT/ebnf.md"; then
-  no "#2951 die falsche Begruendung 'der Lexer kennt sie' steht noch in ebnf.md"
+if grep -q 'WEICHE Schluesselwoerter: der Lexer kennt sie' "$ROOT/docs/ebnf.md"; then
+  no "#2951 die falsche Begruendung 'der Lexer kennt sie' steht noch in docs/ebnf.md"
 else
   ok "#2951 die Begruendung 'der Lexer kennt sie' ist richtiggestellt"
 fi
@@ -315,7 +315,7 @@ else no "#2951 $OHNE der neun Woerter kommen doch vor -- 2.2 nachziehen"; fi
 grep -q 'fn _parseSchrittweite' "$ROOT/src/parser.lyx" \
   && ok "#2832 'step' hat eine benannte Stelle im Parser (_parseSchrittweite)" \
   || no "#2832 'step' steht in 2.2, hat aber keine Stelle im Parser"
-grep -q '| `step` |' "$ROOT/ebnf.md" \
+grep -q '| `step` |' "$ROOT/docs/ebnf.md" \
   && ok "#2832 'step' steht in der Tabelle der weichen Woerter (2.2)" \
   || no "#2832 'step' fehlt in der Tabelle der weichen Woerter"
 

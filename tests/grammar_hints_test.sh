@@ -3,7 +3,7 @@
 #
 # Fünf Meldungen, die alle aus derselben Quelle stammen: gemessen wurde gegen
 # eine ALTE Fassung der Grammatik (lyx-os/doku/ebnf.md, Version v0.9.3A,
-# "Status: Draft"). Verbindlich ist ebnf.md in diesem Repository — sie trägt
+# "Status: Draft"). Verbindlich ist docs/ebnf.md in diesem Repository — sie trägt
 # die Compiler-Version und ist gegen den Compiler geprüft.
 #
 # Die Sprachmittel gibt es, nur anders geschrieben:

@@ -30,7 +30,7 @@ ok() { echo "PASS $1"; PASS=$((PASS+1)); }
 no() { echo "FAIL $1: $2"; FAIL=$((FAIL+1)); }
 
 # --- #2937: die drei Koepfe ------------------------------------------------
-for f in VERIFICATION_REPORT.md COMPILER_MANUAL.md USER_GUIDE.md; do
+for f in docs/VERIFICATION_REPORT.md docs/COMPILER_MANUAL.md docs/USER_GUIDE.md; do
   if grep -qE '^\| \*\*Status\*\* \| Released \|' "$f"; then
     no "#2937 $f: Status nicht mehr 'Released'" "die alte Kopfzeile steht wieder da"
   else
@@ -49,7 +49,7 @@ for f in VERIFICATION_REPORT.md COMPILER_MANUAL.md USER_GUIDE.md; do
 done
 
 # Der tote Verweis auf eine Datei, die es nie gab.
-if grep -q 'aerospace-todo.md' USER_GUIDE.md; then
+if grep -q 'aerospace-todo.md' docs/USER_GUIDE.md; then
   no "#2937 USER_GUIDE: kein Verweis auf aerospace-todo.md" "der Verweis steht wieder da (die Datei existiert nicht)"
 else
   ok "#2937 USER_GUIDE: kein Verweis auf aerospace-todo.md"
@@ -63,7 +63,7 @@ fi
 # #2936, #2937 und #2939 zitieren sie alle drei -- geprueft am 2026-12-09, sie
 # ist in diesem Baum nicht vorhanden. Ein Verweis darauf waere genau der
 # Fehler, der hier behoben wird (toter Verweis auf aerospace-todo.md).
-for f in VERIFICATION_REPORT.md COMPILER_MANUAL.md USER_GUIDE.md README.md; do
+for f in docs/VERIFICATION_REPORT.md docs/COMPILER_MANUAL.md docs/USER_GUIDE.md README.md; do
   if grep -q 'do178c-audit.md' "$f" && [ ! -f work/do178c-audit.md ]; then
     no "#2937 $f verweist nicht ins Leere" "nennt work/do178c-audit.md, die Datei fehlt"
   else

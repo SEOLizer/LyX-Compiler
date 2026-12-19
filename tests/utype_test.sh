@@ -600,7 +600,7 @@ fn main(): int64 {
 # ── #1962: abgeleitete Dimensionen werden GERECHNET ───────────────────────
 #
 # `dim Resistance = Voltage / ElectricCurrent;` wurde geparst, angenommen —
-# und nie ausgewertet. ebnf.md sagte es woertlich: "NICHT gerechnet werden
+# und nie ausgewertet. docs/ebnf.md sagte es woertlich: "NICHT gerechnet werden
 # abgeleitete Dimensionen ... das Ergebnis gilt als dimensionslos". Die Zeile
 # sah nach einer Zusicherung aus und lieferte keine.
 #

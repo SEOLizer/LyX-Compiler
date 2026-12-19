@@ -13,7 +13,7 @@
 # stehen und verdeckte fuer den Rest der Funktion die gleichnamige aeussere
 # Variable — gedruckt wurde also die Schleifenvariable. Betroffen waren ALLE
 # VIER for-Formen (`in a..b`, `:= a to b`, C-artig, `in range(n)`), nicht nur
-# die gemeldete. Festgelegt gilt die blockweise Lesart (ebnf.md): das
+# die gemeldete. Festgelegt gilt die blockweise Lesart (docs/ebnf.md): das
 # aeussere i bleibt, was es war.
 #
 # Gemessen wird der WERT nach der Schleife auf x86_64, arm64 und riscv —

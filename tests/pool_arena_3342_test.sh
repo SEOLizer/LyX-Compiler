@@ -146,7 +146,7 @@ for t in wasm32 lyxos i386 arm32; do
 done
 
 # Doku
-grep -q 'AllocPoolBeginn' ebnf.md && ok "#3342 ebnf.md nennt die Arena" || no "#3342 ebnf.md nennt die Arena" "fehlt"
+grep -q 'AllocPoolBeginn' docs/ebnf.md && ok "#3342 docs/ebnf.md nennt die Arena" || no "#3342 docs/ebnf.md nennt die Arena" "fehlt"
 echo "---"
 echo "PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ] || exit 1

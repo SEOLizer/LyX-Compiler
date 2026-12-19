@@ -2,7 +2,7 @@
 """Gitter und korrekt gerundete Sollwerte fuer tests/libm_ulp_test.lyx (#2900).
 
   libm_ulp.py            erzeugt tests/data/libm/ulp.kat mit den Schranken aus
-                         doc/libm-genauigkeit.md bzw. SCHRANKEN unten
+                         docs/libm-genauigkeit.md bzw. SCHRANKEN unten
 Zeile: "<kennung> <x-bits> <y-bits> <soll-bits> <schranke>" (hex, 16 Stellen).
 Sollwerte aus mpmath (60 Stellen), auf f64 gerundet.
 """

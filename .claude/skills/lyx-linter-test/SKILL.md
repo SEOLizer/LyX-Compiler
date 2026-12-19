@@ -39,7 +39,7 @@ Kleiner Auftrag ⇒ kein Vollaudit.
    nachmessen**, nicht übernehmen.
 2. **Sonden.** Je Regel ein Paar *positiv* (`// EXPECT Wnnn` auf der
    Diagnosezeile) und *negativ* (verdächtig aussehend, aber korrekt, ohne
-   EXPECT). Muster in `examples/`. Syntax **nur** aus Parser, `ebnf.md`,
+   EXPECT). Muster in `examples/`. Syntax **nur** aus Parser, `docs/ebnf.md`,
    `tests/` und laufenden Beispielen ableiten (Skill `lyx-dev`): `:=`
    Zuweisung, `==` Vergleich, `as` für Casts, Typnamen `int64`/`uint8`/`f64`,
    keine Zeiger-Syntax. Scheitert eine Sonde schon vor dem Linter, ist sie
@@ -83,8 +83,8 @@ Kleiner Auftrag ⇒ kein Vollaudit.
 
 ## Unbekannte Semantik / fehlende Werkzeuge
 
-Sprachregel nicht belegbar → nicht erraten: in `ebnf.md`, `SPEC.md`,
-`DATATYPES.md`, DokuWiki nachsehen, sonst als offene Frage melden und Sonde
+Sprachregel nicht belegbar → nicht erraten: in `docs/ebnf.md`, `docs/SPEC.md`,
+`docs/DATATYPES.md`, DokuWiki nachsehen, sonst als offene Frage melden und Sonde
 als INCONCLUSIVE führen. Kein `qemu`/`gh`/Netz → im Bericht nennen, was
 ungeprüft blieb.
 

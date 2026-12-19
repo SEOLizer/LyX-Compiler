@@ -6,7 +6,7 @@
 # (300 mod 256); `var b: int8 := a;` mit a: int64 blieb stumm. _checkRangeAssign
 # kannte nur DEKLARIERTE Bereichstypen, nie die Breite der eingebauten Typen.
 #
-# Entscheidung: WARNUNG statt Fehler. ebnf.md (Schmale Ganzzahltypen, Breite,
+# Entscheidung: WARNUNG statt Fehler. docs/ebnf.md (Schmale Ganzzahltypen, Breite,
 # #1151) legt fest, dass ein nicht passender konstanter Wert gekuerzt wird;
 # tests/int_width_test.sh pinnt `uint8 := 300` -> 44. Die Kuerzung bleibt also
 # bitgleich -- neu ist nur, dass sie gemeldet wird. Hier wird deshalb BEIDES
@@ -37,7 +37,7 @@ laeuft() {
     3405)   case "$m" in *"#3405"*) ok "$1" ;; *) no "$1" "keine #3405-Meldung" ;; esac ;;
   esac
 }
-# Eine Konstante ausserhalb der Breite: WARNUNG (ebnf.md legt die Kuerzung fest,
+# Eine Konstante ausserhalb der Breite: WARNUNG (docs/ebnf.md legt die Kuerzung fest,
 # tests/int_width_test.sh pinnt sie) -- gemessen wird beides: die Meldung UND
 # der unveraenderte, gekuerzte Wert. $3 = Wert, den die Kuerzung liefert.
 kuerzt() {
