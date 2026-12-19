@@ -1743,6 +1743,12 @@ SliceSuffix         = "[" Expr ".." Expr "]" ;
      Ganzzahl, f64, f32, bool, char, pchar oder eine Klasse mit Methoden
      (#3526). Nicht: Struct und methodenlose Klasse als T, pchar als Basis, Map,
      `parallel Array`, Felder, Ansicht einer Ansicht, globale Ansicht.
+   - Sprachregel (Entscheidung zu #3583): Ansichten ueber Elemente mit
+     Struct-Typ oder ueber methodenlose Klassen bleiben abgewiesen, fuer `T[]`
+     wie fuer `[N]T`. Dort waere die Schrittweite die Groesse von T (Struct-
+     Elemente liegen inline, #3383), und `v[i].feld` braucht den Elementtyp auf
+     allen drei Zielen. Das ist nicht im Umfang von #3526; die Abweisung kommt
+     laut aus sema, auf allen Zielen gleich.
    - `var teil := a[lo..hi];` geht ohne Typangabe (#3526), wenn `a` vorher in
      der Unit als Variable oder Parameter mit Array-Typ deklariert ist.
    - Eine Ansicht wird nicht neu zugewiesen, nicht in Feld oder Element
