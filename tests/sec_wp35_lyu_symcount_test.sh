@@ -21,7 +21,7 @@ FAIL=0
 _pass() { echo "PASS $1"; PASS=$((PASS+1)); }
 _fail() { echo "FAIL $1: $2"; FAIL=$((FAIL+1)); }
 
-# Erzeugt eine minimale gültige v1-.lyu-Datei mit gegebenem symCount
+# Erzeugt eine minimale gültige v3-.lyu-Datei mit gegebenem symCount
 # Format: magic(4) + version(2) + arch(1) + flags(1) + ulen(2) + name + symCount(4) + offsets(16)
 make_lyu() {
   local path="$1" sym_count="$2"
@@ -29,26 +29,29 @@ make_lyu() {
 import sys, struct
 path, sc = sys.argv[1], int(sys.argv[2])
 data  = b'LYU\x00'
-data += struct.pack('<H', 1) + b'\x00\x00'  # version=1, arch=0, flags=0
+data += struct.pack('<H', 3) + b'\x00\x00'  # version=3, arch=0, flags=0
 data += struct.pack('<H', 4) + b'test'       # unit name "test"
+data += struct.pack('<HHH', 0, 0, 0)        # v2+: Beschreibung, Autor, Copyright (leer)
 data += struct.pack('<I', sc)                # symCount
 data += b'\x00' * 16                        # 4 × u32 offset placeholders
 open(path, 'wb').write(data)
 PYEOF
 }
 
-# Erzeugt eine v1-.lyu mit einem gültigen Symbol (kind=1=FUNC, typeHash=0, typeInfo="")
+# Erzeugt eine v3-.lyu mit einem gültigen Symbol (kind=1=FUNC, typeHash=0, typeInfo="")
 make_lyu_with_sym() {
   local path="$1" sym_name="$2"
   python3 - "$path" "$sym_name" << 'PYEOF'
 import sys, struct
 path, name = sys.argv[1], sys.argv[2].encode()
 data  = b'LYU\x00'
-data += struct.pack('<H', 1) + b'\x00\x00'
+data += struct.pack('<H', 3) + b'\x00\x00'
 data += struct.pack('<H', 4) + b'test'
+data += struct.pack('<HHH', 0, 0, 0)
 data += struct.pack('<I', 1)     # symCount=1
 data += b'\x00' * 16             # offset placeholders
 data += struct.pack('<H', len(name)) + name  # nameLen + name
+data += struct.pack('<HHH', 0, 0, 0)        # v2+: Beschreibung, Autor, Copyright (leer)
 data += b'\x01'                  # kind = SYM_FUNC
 data += struct.pack('<I', 0)     # typeHash
 data += struct.pack('<H', 0)     # tiLen = 0

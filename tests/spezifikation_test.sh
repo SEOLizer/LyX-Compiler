@@ -42,8 +42,7 @@ abw() { # marke, quelle, zeile, text
 
 # Bekannte Abweichung: haelt das HEUTIGE Verhalten fest und wird rot, sobald es
 # sich aendert -- dann die Zeile durch `lauf`/`abw` mit dem Sollwert ersetzen.
-declare -A ISSUE=([PowerExpr.ungueltig]="#3568" [NullCoalesceExpr.ausfuehrung]="#3569" [20.1.indizierter-aufruf]="#3570"
-  [BinaryLiteral.grenz]="#3571" [OctalLiteral.grenz]="#3571")
+declare -A ISSUE=([NullCoalesceExpr.ausfuehrung]="#3569")
 bekannt() { # marke, quelle, "rc:stdout" heute, soll
   if bau "$2"; then got="$(cd "$TMP" && timeout 20 ./c 2>/dev/null)"; ist="$?:$got"
   else ist="c$?:"; fi
@@ -87,8 +86,10 @@ abw MultiplicativeExpr.ungueltig "$M"'
   var x: int64 := "abc" * 2; return x; }' 2 "Operator *: pchar"
 lauf PowerExpr.gueltig "$M"'
   PrintLn(2 ** 3 ** 2); return 0; }' "512" 0
-bekannt PowerExpr.ungueltig "$M"'
-  var x: f64 := 2.0 ** 0.5; return 0; }' "c70:" "rc 1 und Zeilenangabe (heute: rc 70, Meldung ohne Zeile)"
+abw PowerExpr.ungueltig "$M"'
+  var x: f64 := 2.0 ** 0.5; return 0; }' 2 "ganzzahligen Exponenten"
+lauf PowerExpr.f64-basis "$M"'
+  var x: f64 := 2.0 ** 3; PrintLn(x); return 0; }' "8.000000" 0
 lauf ShiftExpr.gueltig "$M"'
   PrintLn(1 << 4); PrintLn((0 - 16) >> 2); return 0; }' "16
 -4" 0
@@ -167,9 +168,9 @@ lauf Param.gueltig 'fn f(x: int64): int64 { return x; }
 '"$M"' return f(4); }' "" 4
 abw Param.ungueltig 'fn f(x: Foo): int64 { return 0; }
 '"$M"' return 0; }' 1 "unknown param type"
-# Die Meldung nennt weder den Typ noch die Spalte (#3494, Fehlerkaskade).
-if grep -q Foo "$TMP/c.log"; then no Param.diagnose "Meldung nennt jetzt den Typ -- Zusicherung nachziehen"
-else echo "XFAIL Param.diagnose (#3572): Soll Typname 'Foo' und Spalte in der Meldung"; fi
+# #3572: die Meldung nennt den Typ (Spalte: offener Rest, sema kennt keine Quelltextspalte).
+if grep -q "unknown param type 'Foo'" "$TMP/c.log"; then ok Param.diagnose
+else no Param.diagnose "Meldung ohne Typname: $(tail -n1 "$TMP/c.log")"; fi
 
 # --- 20.0 Rueckgabepfad ---------------------------------------------------
 abw 20.0.ohne-return 'fn f(): int64 {
@@ -193,9 +194,13 @@ lauf 20.1.strukturliteral.gegen 'type P = struct { t: int64; };
 abw 20.1.strukturliteral 'type P = struct { t: int64; };
 '"$M"'
   var p: P := P { t: 1 }; return 0; }' 3 "expected expression"
-bekannt 20.1.indizierter-aufruf 'fn g(a: int64): int64 { return a + 1; }
+abw 20.1.indizierter-aufruf 'fn g(a: int64): int64 { return a + 1; }
 '"$M"'
-  var h: int64[1]; h[0] := g as int64; return h[0](1); }' "2:" "laut 20.1 abgewiesen (heute: der Aufruf laeuft)"
+  var h: int64[1]; h[0] := g as int64; return h[0](1); }' 3 "kein Funktionszeiger"
+lauf 20.1.indizierter-aufruf.gegen 'type H = fn(int64): int64;
+fn g(a: int64): int64 { return a + 1; }
+'"$M"'
+  var arr: [2]H; arr[0] := g; return arr[0](41); }' "" 42
 lauf 20.1.static-feld.gegen 'type A = class { static fn v(): int64 { return 6; } };
 '"$M"' return A.v(); }' "" 6
 abw 20.1.static-feld 'type A = class { static v: int64; };
@@ -301,16 +306,55 @@ lauf HexLiteral.gueltig "$M"'
 16" 0
 lauf BinaryLiteral.gueltig "$M"'
   PrintLn(0b101); return 0; }' "5" 0
-bekannt BinaryLiteral.grenz "$M"'
-  PrintLn(%11); return 0; }' "c1:" "3 (Grammatik nennt % als Praefix)"
+lauf BinaryLiteral.grenz "$M"'
+  PrintLn(%11); return 0; }' "3" 0
 lauf OctalLiteral.gueltig "$M"'
   PrintLn(0o17); return 0; }' "15" 0
-bekannt OctalLiteral.grenz "$M"'
-  PrintLn(&10); return 0; }' "c1:" "8 (Grammatik nennt & als Praefix)"
+lauf OctalLiteral.grenz "$M"'
+  PrintLn(&10); return 0; }' "8" 0
 lauf DecimalLiteral.gueltig "$M"'
   PrintLn(1_000_000); return 0; }' "1000000" 0
 lauf EscapeSequence.gueltig "$M"'
   PrintLn("a\tb\\c"); return 0; }' 'a	b\c' 0
+
+# --- Konstanten: Zyklen (#3537) --------------------------------------------
+# Zyklen werden gemeldet (vorher rc 0 mit einem Wert aus halber Rechnung);
+# kreisfreie Vorwaerts- und Mehrfachbezuege bleiben gueltig.
+abw Konst.zyklus "con A: int64 := B + 1;
+con B: int64 := A + 1;
+fn main(): int64 { return A; }" 1 "zyklische Konstante"
+abw Konst.selbstbezug "con A: int64 := A + 1;
+fn main(): int64 { return A; }" 1 "zyklische Konstante"
+abw Konst.dreiring "con A: int64 := B; con B: int64 := C; con C: int64 := A;
+fn main(): int64 { return A; }" 1 "zyklische Konstante"
+lauf Konst.vorwaerts "con A: int64 := B; con B: int64 := C; con C: int64 := 5;
+fn main(): int64 { PrintLn(A); return 0; }" "5" 0
+
+# --- sizeof eingebauter Typen (#3574) -------------------------------------
+# sizeof(int32) ist die Feldbreite im Layout (4), nicht der Vorgabewert 8;
+# @if und Laufzeit rechnen dieselbe Zahl. Ein unbekannter Name ist laut.
+lauf Sizeof.primitiv-laufzeit "$M"'
+  return sizeof(int32) + sizeof(int16) * 10 + sizeof(uint8) * 100; }' "" 124
+lauf Sizeof.primitiv-if '@if(sizeof(int32) == 4) { con W: int64 := 1; } @else { con W: int64 := 2; }
+'"$M"' return W; }' "" 1
+abw Sizeof.unbekannt '@if(sizeof(Foo) == 8) { con W: int64 := 1; }
+fn main(): int64 { return 0; }' 1 "sizeof eines unbekannten Typs"
+
+# --- x as bool (#3567): (x != 0) fuer jede Ganzzahlbreite -----------------
+lauf CastExpr.bool-ganzzahl "$M"'
+  var a: int64 := 256; var c: uint64 := 4294967296; var d: int64 := 0 - 1;
+  var n8: int8 := 4; var n32: int32 := 0; var z: int64 := 0;
+  PrintLn((2 as bool) as int64); PrintLn((a as bool) as int64); PrintLn((c as bool) as int64);
+  PrintLn((d as bool) as int64); PrintLn((n8 as bool) as int64); PrintLn((n32 as bool) as int64);
+  PrintLn((z as bool) as int64); return 0; }' "1
+1
+1
+1
+1
+0
+0" 0
+lauf CastExpr.bool-konst 'con K: int64 := (2 as bool) as int64;
+'"$M"' PrintLn(K); return 0; }' "1" 0
 
 echo "---"
 echo "PASS=$PASS FAIL=$FAIL"

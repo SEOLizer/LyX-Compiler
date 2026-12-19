@@ -392,6 +392,9 @@ con CG_PATCH_SZ:          int64 := 32;
 con CG_PATCH_OFF_NAMEPTR: int64 := 8;
 con CG_PATCH_OFF_NAMELEN: int64 := 16;
 con CG_PATCH_OFF_KIND:    int64 := 24;
+// #3607 (Rest): Im Rumpf einer Klasseninstanz `Name<...>` gerufen -- nur dort darf
+// der Rueckfall ueber die .lyu-Namen greifen (cg_lyuPrivAlt). Bit im Kind-Feld.
+con CG_PATCH_VORLAGE:     int64 := 65536;
 
 con CGN_TYPE_DECL:  int64 := 10;
 con CGN_METHOD_PTR: int64 := 129;  // B2: method(...): R fat-pointer-Typ-Node
@@ -1728,6 +1731,28 @@ pub type Codegen = class {
   // Unit hat aber kein `main` — der Einsprungpunkt, den Init vorsorglich
   // emittiert, bleibt hier ohne Ziel und darf deshalb nicht als Fehler gelten.
   unitCheckMode: int64;
+  // #3607 (Rest): Marke der Unit, die --compile-unit gerade uebersetzt (Zeiger
+  // und Laenge des Namens, cuTagL 0 = keine). Ihre NICHT-oeffentlichen Funktionen
+  // und Klassen mit Methoden bekommen die Unit-Marke, wie es ein Importeur schon
+  // tut -- das Objektabbild ist sonst fuer jeden Namensgleichen eine Kollision.
+  cuTagP: int64;
+  cuTagL: int64;
+  // 1 beim Uebersetzen einer Unit zu .lyu (Marke fuer jede private Klasse mit
+  // Methoden, ohne Kollisionspruefung).
+  cgMarkAlles: int64;
+  // #3607: Ursprungswerte (Knotenindex, Name-Versatz, Laenge) der Klassen, deren
+  // Name die Unit-Marke traegt. Die Marke steht im Knoten der Unit -- den liest
+  // danach der IR-Weg, also wird sie nach dem x86-Lauf zurueckgeschrieben.
+  cgMarkUndo: int64;
+  cgMarkUndoN: int64;
+  // #3607 (Rest): Private Namen der importierten .lyu-Units (Symbolverzeichnis),
+  // je Eintrag 32 Byte: Name, Namenlaenge, Marke, Markenlaenge. Eine Vorlage aus der
+  // .lyu (Klasse<T>) wird im Verbraucher in dessen eigenen Baum kopiert und dort
+  // ohne Unit-Kontext gerufen -- der Aufruf wird beim Binden ueber diese Liste auf
+  // die Marke gebracht, und nur wenn genau eine .lyu den Namen privat fuehrt.
+  cgLyuPrivBuf: int64;
+  cgLyuPrivN: int64;
+  cgLyuPrivCap: int64;
   // #2014 Stufen 2–4: 1, solange eine Unit aus den DEKLARATIONEN einer .lyu
   // verarbeitet wird (LyuReader.LyrDeklText). Ihre Funktionen und Methoden
   // haben dann keinen Rumpf — der Code fehlt auf x86 bis Stufe 5. Es entsteht
@@ -2162,7 +2187,7 @@ pub type Codegen = class {
   // #2146 Stufe C2c: Herkunftswechsel im Datenbereich vermerken.
   fn cg_dOrigVermerk() {
     var fremd: int64 := 0;
-    if (self.cgUnitTag != 0) { fremd := 1; }
+    if (self.cgUnitTag != 0 && self.cgUnitTag != self.cuTagP as int64) { fremd := 1; }   // #3607: nur Units ausser der eigenen (beim --compile-unit) sind fremd
     if (self.dOrigCount > 0) {
       if (peek64(self.dOrig + (self.dOrigCount - 1) * 16 + 8) == fremd) { return; }
     }
@@ -3810,7 +3835,12 @@ pub type Codegen = class {
     var voll: pchar := self.cg_embedPfad(pf, pfLen, pbox);
     var vollLen: int64 := peek64(pbox);
     free(pbox, 8);
-    self.cg_resEintragen(self.cgUnitTag, self.cgUnitTagLen, nm, nmLen, voll, vollLen, 0, 0);
+    // #3607: Die eigene Unit des --compile-unit traegt eine Marke nur fuer private
+    // Namen; ihre Ressourcen bleiben unvorgesetzt wie bisher (sonst zaehlt der
+    // Import-Pfad sie doppelt).
+    var resTag: int64 := self.cgUnitTag;
+    if (resTag == self.cuTagP as int64) { resTag := 0; }
+    self.cg_resEintragen(resTag, self.cgUnitTagLen, nm, nmLen, voll, vollLen, 0, 0);
   }
 
   // #1971: Ressource aus einer importierten .lyu — die Bytes liegen schon vor.
@@ -4581,7 +4611,7 @@ pub type Codegen = class {
       return 0;
     }
     // Ein `x as pchar` sagt es ausdruecklich.
-    if (k == CGN_CAST) {
+    if (k == CGN_CAST || k == CGN_SAFE_CAST) {
       var ctn2: int64 := self.cg_nc1(ni);
       if (ctn2 >= 0) {
         if (self.cg_seq(self.cg_nsval(ctn2), self.cg_nslen(ctn2), "pchar", 5)) { return 1; }
@@ -5358,7 +5388,7 @@ pub type Codegen = class {
     poke8(self.labelIsFn + self.labelCount, 0);   // #2146: Vorgabe "kein Funktionsanfang"
     // #2146 Stufe C: Herkunft. 1, solange eine importierte Unit erzeugt wird.
     var fremd: int64 := 0;
-    if (self.cgUnitTag != 0) { fremd := 1; }
+    if (self.cgUnitTag != 0 && self.cgUnitTag != self.cuTagP as int64) { fremd := 1; }   // #3607: nur Units ausser der eigenen (beim --compile-unit) sind fremd
     poke8(self.labelFremd + self.labelCount, fremd);
     self.lbHx := self.cg_hxEin(self.lbHx, self.labels, CG_LABEL_SZ, CG_LABEL_OFF_NAMELEN, self.labelCount);   // #2175
     self.labelCount += 1;
@@ -5940,7 +5970,7 @@ pub type Codegen = class {
     // aber eine rohe Ganzzahl, und die Faltung las sie als IEEE-Bits (still 0).
     // Dieselbe Frage beantwortet cg_isF64Expr fuer den Laufzeitweg — die
     // beiden muessen uebereinstimmen.
-    if (self.cg_nkind(node) == CGN_CAST) {
+    if (self.cg_nkind(node) == CGN_CAST || self.cg_nkind(node) == CGN_SAFE_CAST) {
       var ctn: int64 := self.cg_nc1(node);
       if (ctn < 0) { return 0; }
       return self.cg_isFloatTypeName(self.cg_nsval(ctn), self.cg_nslen(ctn));
@@ -6096,6 +6126,13 @@ pub type Codegen = class {
       // `con K := 300 as int8` lieferte 300.
       var ca: int64 := 0;
       if (ctn2 >= 0) { ca := self.cg_narrowKindOf(self.cg_nsval(ctn2), self.cg_nslen(ctn2)); }
+      // #3567: `x as bool` ist (x != 0), fuer jede Ganzzahlbreite -- nicht die
+      // Breite kuerzen, sondern auf 0/1 abbilden. Dieselbe Rechnung wie im
+      // Laufzeitweg (cg_emitBoolRax) und in ir_lower.lowerCast.
+      if (zielF == 0 && quelleF == 0 && ctn2 >= 0 && self.cg_seq(self.cg_nsval(ctn2), self.cg_nslen(ctn2), "bool"c, 4) != 0) {
+        if (cv != 0) { return 1; }
+        return 0;
+      }
       if (zielF == 0 && quelleF != 0) {
         // Nur in eine Ganzzahl abschneiden; jeder andere Zieltyp (bool, pchar)
         // aus einem Gleitkommawert wird nicht still erraten.
@@ -6158,6 +6195,8 @@ pub type Codegen = class {
         if (soArg >= 0) {
           var soName: pchar := self.cg_nsval(soArg);
           var soLen:  int64 := self.cg_nslen(soArg);
+          var soBw: int64 := BuiltinTypBreite(soName, soLen);   // #3574: sizeof(int32) ist 4
+          if (soBw > 0) { soSize := soBw; }
           var soClassIdx: int64 := self.cg_findClass(soName, soLen);
           if (soClassIdx >= 0) {
             var soCb: int64 := self.classLayouts + soClassIdx * CG_CLASS_SZ;
@@ -6388,6 +6427,13 @@ pub type Codegen = class {
   // For CG_PATCH_STR: namePtr = dataOff (int64 cast as ptr), nameLen = 0
   // ------------------------------------------------------------------
 
+  // #3607: enthaelt ein Klassenname ein '<' (Instanz eines generischen Typs)?
+  fn cg_nameHatLt(nm: pchar, nl: int64): int64 {
+    var i: int64 := 0;
+    while (i < nl) { if (peek8(nm as int64 + i) == 60) { return 1; } i += 1; }
+    return 0;
+  }
+
   fn cg_addPatch(codeOff: int64, namePtr: int64, nlen: int64, kind: int64) {
     if (self.patchCount >= self.patchCap) {
       var nc: int64 := self.patchCap * 2;
@@ -6400,7 +6446,13 @@ pub type Codegen = class {
     poke64(base,      codeOff);
     poke64(base + CG_PATCH_OFF_NAMEPTR,  namePtr);
     poke64(base + CG_PATCH_OFF_NAMELEN, nlen);
-    poke64(base + CG_PATCH_OFF_KIND, kind);
+    // #3607: Aufruf aus einem Vorlagenrumpf (Klasse mit '<' im Namen) traegt das Bit.
+    var kindGesp: int64 := kind;
+    if (kind == CG_PATCH_CALL && self.curClassName as int64 != 0
+        && self.cg_nameHatLt(self.curClassName, self.curClassNameLen) != 0) {
+      kindGesp := kind + CG_PATCH_VORLAGE;
+    }
+    poke64(base + CG_PATCH_OFF_KIND, kindGesp);
     self.patchCount += 1;
   }
 
@@ -6870,9 +6922,17 @@ pub type Codegen = class {
       var codeOff: int64 := peek64(base);
       var namePtr: int64 := peek64(base + CG_PATCH_OFF_NAMEPTR);
       var nlen:    int64 := peek64(base + CG_PATCH_OFF_NAMELEN);
-      var kind:    int64 := peek64(base + CG_PATCH_OFF_KIND);
+      var kindRoh: int64 := peek64(base + CG_PATCH_OFF_KIND);
+      var kind:    int64 := kindRoh & (CG_PATCH_VORLAGE - 1);
+      var vorlage: int64 := kindRoh & CG_PATCH_VORLAGE;
       if (kind == CG_PATCH_CALL) {
         var targetOff: int64 := self.cg_findLabel(namePtr as pchar, nlen);
+        if (targetOff < 0 && vorlage != 0) {
+          var altLen: int64 := alloc(8);
+          var altP: pchar := self.cg_lyuPrivAlt(namePtr as pchar, nlen, altLen);
+          if (altP as int64 != 0) { targetOff := self.cg_findLabel(altP, peek64(altLen)); }
+          free(altLen, 8);
+        }
         if (targetOff >= 0) {
           var rel32: int64 := targetOff - codeOff - 4;
           poke32(self.code + codeOff, rel32);
@@ -8594,7 +8654,21 @@ pub type Codegen = class {
     return erg;
   }
 
+  // #3606: `alias.f(..)` ist ein Methodenaufruf (nival 1) mit dem Namensraum als
+  // Empfaenger, kein Klassenaufruf. Die Registries (Rueckgabetyp, f64) fuehren
+  // Funktionen unter dem NACKTEN Namen -- so wie cg_registerSigUnter sie eintraegt --,
+  // also wird der Aufruf wie ein freier gefragt. Dieselbe Erkennung wie in cg_genCall.
+  fn cg_istAliasAufruf(ni: int64): int64 {
+    if (self.cg_nival(ni) != 1) { return 0; }
+    var recv: int64 := self.cg_nc0(ni);
+    if (recv < 0 || self.cg_nkind(recv) != CGN_IDENT) { return 0; }
+    return self.cg_isAlias(self.cg_nsval(recv), self.cg_nslen(recv));
+  }
+
   fn cg_callRetTypeIs(ni: int64, tname: pchar, tlen: int64): int64 {
+    if (self.cg_istAliasAufruf(ni) != 0) {
+      return self.cg_funcRetTypeIs(self.cg_nsval(ni), self.cg_nslen(ni), tname, tlen);
+    }
     var fpLc: int64 := alloc(8);   // #2044: Marke der inneren Funktion, sonst der Name
     var fp: pchar := self.cg_callName(ni, fpLc);
     var fl: int64 := peek64(fpLc);
@@ -9550,7 +9624,7 @@ pub type Codegen = class {
       if (op == CGT_LT || op == CGT_LE || op == CGT_GT || op == CGT_GE) { return 1; }
       return 0;
     }
-    if (k == CGN_CAST) {
+    if (k == CGN_CAST || k == CGN_SAFE_CAST) {
       var ctn: int64 := self.cg_nc1(ni);
       if (ctn >= 0 && self.cg_seq(self.cg_nsval(ctn), self.cg_nslen(ctn), "bool", 4)) { return 1; }
       return 0;
@@ -9830,6 +9904,9 @@ pub type Codegen = class {
       // Nach dem nackten Namen zu suchen waere die bequeme Abkuerzung und
       // zugleich eine Rechtevergabe zu weit: eine gleichnamige Methode einer
       // anderen Klasse mit int64-Rueckgabe wuerde dann als f64 gelten.
+      // #3606: `alias.f(..)` ist kein Klassenaufruf -- nackter Name wie beim freien
+      // Aufruf (dieselbe Auskunft wie in cg_callRetTypeIs).
+      if (self.cg_istAliasAufruf(ni) != 0) { return self.cg_isF64Func(self.cg_nsval(ni), self.cg_nslen(ni)); }
       if (self.cg_nival(ni) == 1) {
         var mRecv: int64 := self.cg_nc0(ni);
         var mCls:  int64 := self.cg_exprClassName(mRecv);
@@ -9888,7 +9965,7 @@ pub type Codegen = class {
     // A cast `x as f64` yields an f64. Without this, a binop whose operands are
     // both `... as f64` casts was treated as int64 and used integer division on
     // the raw IEEE-754 bit patterns (e.g. (a as f64)/(b as f64) => garbage).
-    if k == CGN_CAST {
+    if (k == CGN_CAST || k == CGN_SAFE_CAST) {
       var tn: int64 := self.cg_nc1(ni);
       if tn >= 0 {
         return self.cg_isFloatTypeName(self.cg_nsval(tn), self.cg_nslen(tn));
@@ -10014,7 +10091,7 @@ pub type Codegen = class {
     // #1588: derselbe Fall wie in cg_objClassIdx — hier haengt der
     // METHODENAUFRUF daran. Ohne diesen Zweig wurde `(a as Basis).Zeige()`
     // ungemangelt emittiert und scheiterte mit "undefined function 'Zeige'".
-    if (k == CGN_CAST) {
+    if (k == CGN_CAST || k == CGN_SAFE_CAST) {
       var ecT: int64 := self.cg_nc1(ni);
       if (ecT < 0) { return 0 - 1; }
       return self.cg_findClass(self.cg_nsval(ecT), self.cg_nslen(ecT));
@@ -10077,6 +10154,12 @@ pub type Codegen = class {
       }
       if (self.cg_nival(ni) == 1) {
         var recvCi: int64 := self.cg_exprClassName(self.cg_nc0(ni));
+        // #3595: `P.neu()` -- der Empfaenger ist der Klassenname (statischer
+        // Aufruf), kein Local. Dieselbe Rechnung wie in _exprTypeNode (ir_lower.lyx).
+        var recvN: int64 := self.cg_nc0(ni);
+        if (recvCi < 0 && recvN >= 0 && self.cg_nkind(recvN) == CGN_IDENT) {
+          recvCi := self.cg_findClass(self.cg_nsval(recvN), self.cg_nslen(recvN));
+        }
         if (recvCi < 0) { return 0 - 1; }
         // #1621: auch hier die Vererbungskette hoch — die Registry kennt die
         // Methode unter der Klasse, die sie deklariert.
@@ -16809,7 +16892,7 @@ pub type Codegen = class {
     // anderen Einheit. Die Quelleinheit steht am Ausdruck darunter, die
     // Zieleinheit am Typknoten — massgeblich ist hier das ZIEL, denn der
     // Cast-Ausdruck traegt die Einheit, in die er umwandelt.
-    if (k == CGN_CAST) {
+    if (k == CGN_CAST || k == CGN_SAFE_CAST) {
       var tn: int64 := self.cg_nc1(ni);
       if (tn >= 0) { return self.cg_utypeOfTypeNode(tn); }
       return 0 - 1;
@@ -17031,7 +17114,7 @@ pub type Codegen = class {
       if (ci >= 0) { if (peek8(self.conIsU64 + ci) != 0) { return 1; } }
       return 0;
     }
-    if (k == CGN_CAST) {
+    if (k == CGN_CAST || k == CGN_SAFE_CAST) {
       var tn: int64 := self.cg_nc1(ni);
       if (tn >= 0 && self.cg_nkind(tn) == 60) {
         return self.cg_typeNameIsUnsigned(self.cg_nsval(tn), self.cg_nslen(tn));
@@ -17058,7 +17141,7 @@ pub type Codegen = class {
       if (self.cg_isU64Expr(self.cg_nc0(ni)) != 0) { return 1; }
       return self.cg_isU64Expr(self.cg_nc1(ni));
     }
-    if (k == CGN_CAST) {
+    if (k == CGN_CAST || k == CGN_SAFE_CAST) {
       var ctn: int64 := self.cg_nc1(ni);
       if (ctn >= 0 && self.cg_typeNameIsU64(self.cg_nsval(ctn), self.cg_nslen(ctn)) != 0) { return 1; }
       return 0;
@@ -17380,7 +17463,7 @@ pub type Codegen = class {
     if (k == CGN_LIT_BOOL)  { self.stnLen := 4; return "bool"c;  }
     if (k == CGN_LIT_CHAR)  { self.stnLen := 4; return "char"c;  }
     // `x as T` und `new T` nennen ihren Typ selbst.
-    if (k == CGN_CAST) {
+    if (k == CGN_CAST || k == CGN_SAFE_CAST) {
       var tn2: int64 := self.cg_nc1(ni);
       if (tn2 < 0) { return 0 as pchar; }
       self.stnLen := self.cg_nslen(tn2);
@@ -17569,20 +17652,29 @@ pub type Codegen = class {
     var tn: int64 := self.cg_nc1(ni);
     if (tn < 0) { return; }
     var tgt: int64 := self.cg_findClass(self.cg_nsval(tn), self.cg_nslen(tn));
-    if (self.cg_classHasVmt(tgt) == 0 || self.cg_istWertStruct(tgt) != 0) { return; }
+    if (tgt < 0 || self.cg_istWertStruct(tgt) != 0) { return; }
     if (pIfaceHat(self.cg_nsval(tn), self.cg_nslen(tn)) != 0) { return; }
     var op: int64 := self.cg_nc0(ni);
     var src: int64 := self.cg_exprClassName(op);
     // #3524: `new K() as X` pruefte x86 nicht (der IR-Weg schon): cg_exprClassName kennt `new` nicht.
     if (self.cg_nkind(op) == CGN_NEW && (self.cg_nival(op) & 8) == 0) { src := self.cg_findClass(self.cg_nsval(op), self.cg_nslen(op)); }
-    if (self.cg_classHasVmt(src) == 0 || self.cg_istWertStruct(src) != 0
-        || self.cg_isDescendantClass(src, tgt) != 0) { return; }
+    if (src < 0 || self.cg_istWertStruct(src) != 0 || self.cg_isDescendantClass(src, tgt) != 0) { return; }
+    // #3609: Eine Klasse ohne Kennung (weder Kette noch virtuelle Methode noch
+    // `implements`) hat keine Kennung an obj[0]; ein Objekt, das darauf zeigt,
+    // ist genau diese Klasse. Ist sie nicht das Ziel und hat auch das Ziel keine
+    // Kennung, ist der Cast ein Fehltyp -- ohne Kennung gibt es dafuer keinen
+    // Vergleich, also entscheidet die Zusicherung allein. Interface-Quelle ohne
+    // VMT bleibt ungeprueft wie zuvor.
+    var srcCb: int64 := self.classLayouts + src * CG_CLASS_SZ;
+    if (self.cg_classHasVmt(src) == 0 && pIfaceHat(peek64(srcCb) as pchar, peek64(srcCb + CG_CLASS_OFF_NAMELEN)) != 0) { return; }
+    var mitKennung: int64 := 0;
+    if (self.cg_classHasVmt(src) != 0 && self.cg_classHasVmt(tgt) != 0) { mitKennung := 1; }
     self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);   // test rax, rax
     self.cg_e8(0x0F); self.cg_e8(0x84);                     // jz .ok
     var nullJ: int64 := self.codeLen;
     self.cg_e32(0);
     self.cg_e8(0x4D); self.cg_e8(0x31); self.cg_e8(0xC0);   // xor r8, r8
-    self.cg_emitIstNachfahre(tgt);
+    if (mitKennung != 0) { self.cg_emitIstNachfahre(tgt); }
     self.cg_e8(0x4D); self.cg_e8(0x85); self.cg_e8(0xC0);   // test r8, r8
     self.cg_e8(0x0F); self.cg_e8(0x85);                     // jnz .ok
     var okJ: int64 := self.codeLen;
@@ -17917,7 +18009,8 @@ pub type Codegen = class {
   // Seiteneffekt -- alles andere bleibt bei der Meldung von cg_arrZielPruefen.
   fn cg_feldIstDynArray(ni: int64): int64 {
     if (ni < 0 || self.cg_nkind(ni) != CGN_FIELD) { return 0; }
-    if (self.cg_ketteRein(self.cg_nc0(ni)) == 0) { return 0; }
+    // #3582: die Basis darf ein Aufruf sein (`f().arr`); cg_genArrayPush wertet sie einmal aus.
+    if (self.cg_ketteRein(self.cg_nc0(ni)) == 0 && self.cg_nkind(self.cg_nc0(ni)) != CGN_CALL) { return 0; }
     var box: int64 := alloc(8);
     var tp: pchar := self.cg_fieldTypeNameOf(ni, box);
     var tl: int64 := peek64(box);
@@ -18018,7 +18111,19 @@ pub type Codegen = class {
     return 0;
   }
 
+  // #3582: `f().arr.push(x)` -- die Basis `f()` wird EINMAL ausgewertet (wie bei
+  // `?.`, #3596); Wert und Feldzugriff lesen danach den Slot. arm64/riscv tun das
+  // schon (gemessen: f() einmal je Aufruf).
   fn cg_genArrayPush(objNode: int64, valNode: int64) {
+    var emMPush: int64 := self.emN;
+    if (objNode >= 0 && self.cg_nkind(objNode) == CGN_FIELD && self.cg_nurLesbar(self.cg_nc0(objNode)) == 0) {
+      self.cg_einmalFest(self.cg_nc0(objNode));
+    }
+    self.cg_genArrayPushRoh(objNode, valNode);
+    self.emN := emMPush;
+  }
+
+  fn cg_genArrayPushRoh(objNode: int64, valNode: int64) {
     self.cg_arrZielPruefen(objNode);   // #2078
     // #3383: Struct-Elemente liegen INLINE -- Schrittweite st, `push` kopiert
     // den Inhalt (rax = Adresse der Quelle) statt den Zeiger abzulegen.
@@ -19808,14 +19913,24 @@ pub type Codegen = class {
       // (dieselbe Rechnung wie in lowerExpr; die beiden muessen uebereinstimmen).
       var sr: int64 := self.cg_nc0(ni);
       var sjz: int64 := -1;
+      var emMarkeSafe: int64 := self.emN;
       if (self.cg_nival(ni) == 1 && sr >= 0 && self.cg_nkind(sr) == CGN_NOT_NULL && self.cg_nival(sr) == 1) {
-        self.cg_genExpr(self.cg_nc0(sr));
+        var sbase: int64 := self.cg_nc0(sr);
+        // #3596: Empfaenger, der kein Lesepfad ist (`f()?.m()`), wird genau EINMAL
+        // ausgewertet: Wert in einen Hilfsslot, der Aufruf liest ihn ueber die
+        // Einmal-Tabelle (cg_genExpr). Die Tabelle wird nach dem Aufruf zurueckgesetzt.
+        if (self.cg_nurLesbar(sbase) == 0) {
+          self.cg_einmalFest(sbase);
+        } else {
+          self.cg_genExpr(sbase);
+        }
         self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);       // test rax, rax
         self.cg_e8(0x0F); self.cg_e8(0x84);                         // jz rel32
         sjz := self.codeLen;
         self.cg_e8(0); self.cg_e8(0); self.cg_e8(0); self.cg_e8(0);
       }
       self.cg_genCall(ni);
+      self.emN := emMarkeSafe;
       if (sjz >= 0) { poke32(self.code + sjz, self.codeLen - sjz - 4); }
 
     } else if (k == CGN_CALL_PTR) {
@@ -20287,7 +20402,15 @@ pub type Codegen = class {
           self.cg_e8(0xF2); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x2C); self.cg_e8(0xC0);
         }
         self.cg_emitNarrowRax(self.cg_narrowKindOf(tname, tlen));
-        // pchar, bool, char, f32: no-op (already 64-bit in rax)
+        // #3567: `x as bool` ist (x != 0). Vorher blieb rax unveraendert, und
+        // `2 as bool` ergab 2. f64-Quellen bleiben wie bisher (Gleitkommawerte
+        // werden nicht still als Ganzzahl gelesen).
+        if (self.cg_seq(tname, tlen, "bool"c, 4) != 0 && self.cg_isF64Expr(self.cg_nc0(ni)) == 0) {
+          self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);   // test rax, rax
+          self.cg_e8(0x0F); self.cg_e8(0x95); self.cg_e8(0xC0);   // setne al
+          self.cg_e8(0x0F); self.cg_e8(0xB6); self.cg_e8(0xC0);   // movzx eax, al
+        }
+        // pchar, char, f32: no-op (already 64-bit in rax)
       }
 
     } else if (k == CGN_IS_EXPR) {
@@ -20940,7 +21063,7 @@ pub type Codegen = class {
     // den Cast-Knoten nicht. Ein Cast ist die ausdrueckliche Angabe des
     // Aufrufers, welchen Typ der Wert hat — sie darf nicht die einzige Form
     // sein, die ignoriert wird.
-    if (k == CGN_CAST) {
+    if (k == CGN_CAST || k == CGN_SAFE_CAST) {
       var ctn: int64 := self.cg_nc1(argNi);
       if (ctn >= 0) {
         var ctp: pchar := self.cg_nsval(ctn);
@@ -22068,6 +22191,45 @@ pub type Codegen = class {
   }
 
   // #1655: Einen privaten Funktionsnamen der laufenden Unit vormerken.
+  // #3607 (Rest): eine private Funktion einer importierten .lyu vermerken.
+  fn cg_lyuPrivMerke(nm: pchar, nl: int64, tag: pchar, tagL: int64) {
+    if (self.cgLyuPrivN >= self.cgLyuPrivCap) {
+      var neuCap: int64 := self.cgLyuPrivCap * 2;
+      var neuBuf: int64 := alloc(neuCap * 32);
+      memcpy(neuBuf, self.cgLyuPrivBuf, self.cgLyuPrivN * 32);
+      free(self.cgLyuPrivBuf, self.cgLyuPrivCap * 32);
+      self.cgLyuPrivBuf := neuBuf;
+      self.cgLyuPrivCap := neuCap;
+    }
+    var e: int64 := self.cgLyuPrivBuf + self.cgLyuPrivN * 32;
+    poke64(e, nm as int64); poke64(e + 8, nl);
+    poke64(e + 16, tag as int64); poke64(e + 24, tagL);
+    self.cgLyuPrivN := self.cgLyuPrivN + 1;
+  }
+
+  // #3607 (Rest): Marke-Name eines Aufrufs, den die Unit selbst nicht fuehrt, ueber
+  // die vermerkten .lyu-Namen. 0, wenn keine .lyu ihn privat fuehrt; ein Name, den
+  // mehrere .lyu privat fuehren, ist mehrdeutig und bricht ab.
+  fn cg_lyuPrivAlt(nm: pchar, nl: int64, lenCell: int64): pchar {
+    var found: int64 := -1;
+    var i: int64 := 0;
+    while (i < self.cgLyuPrivN) {
+      var e: int64 := self.cgLyuPrivBuf + i * 32;
+      if (self.cg_seq(peek64(e) as pchar, peek64(e + 8), nm, nl) != 0) {
+        if (found >= 0) {
+          EPrintStr("error: '"c); sys_write(2, nm, nl);
+          EPrintStrLn("' ist in mehreren .lyu-Units privat -- der Aufruf ist mehrdeutig (#3607)"c);
+          exit(1);
+        }
+        found := i;
+      }
+      i := i + 1;
+    }
+    if (found < 0) { return 0 as pchar; }
+    var f: int64 := self.cgLyuPrivBuf + found * 32;
+    return self.cg_mangleInto(peek64(f + 16) as pchar, peek64(f + 24), nm, nl, lenCell) as pchar;
+  }
+
   fn cg_unitPrivAdd(nm: pchar, nl: int64) {
     if (self.cgUnitPrivCnt >= self.cgUnitPrivCap) {
       var nc: int64 := self.cgUnitPrivCap * 2;
@@ -22152,8 +22314,14 @@ pub type Codegen = class {
     var k: int64 := self.cg_nkind(ni);
     if (k != CGN_STRUCT_DECL && k != CGN_TYPE_DECL) { return 0; }
     if (peek64(self.cg_noff(ni) + CG_OFF_ISPUB) != 0) { return 0; }
-    if (self.cg_nc2(ni) >= 0 && self.cg_nc1(ni) == -1) { return 0; }
+    // #3607: auch eine abgeleitete Klasse ohne eigene Methoden zaehlt. Sonst traf
+    // `b.M()` bei gleichnamigen Klassen die Basis der ERSTEN Unit (gemessen: 22 statt 122).
     // Methoden aus einer .lyu heissen im Objektabbild wie deklariert.
+    // #3607 (Rest): Eine private Klasse MIT Methoden einer .lyu (Deklaration oder
+    // eigene Unit beim Uebersetzen) bekommt die Marke immer: ihre Marken sind im
+    // Abbild fest, und ein Importeur sieht sie nur als Deklaration.
+    if (k == CGN_TYPE_DECL && self.cg_nc1(ni) != -1 && (self.cgNurDekl != 0 || self.cgMarkAlles != 0)
+        && (self.cg_nival(ni) & (2 | 32)) == 0) { return 1; }
     if (self.cg_nc1(ni) != -1 && (k != CGN_TYPE_DECL || self.cgNurDekl != 0)) { return 0; }
     if (k == CGN_TYPE_DECL && (self.cg_nival(ni) & (2 | 32)) != 0) { return 0; }
     var nm: pchar := self.cg_nsval(ni);
@@ -22169,6 +22337,19 @@ pub type Codegen = class {
       cur := peek64(o + CG_OFF_NEXT);
     }
     return 0;
+  }
+
+  // #3607: den Namen der markierten Klassen zuruecksetzen (siehe cgMarkUndo).
+  pub fn cgMarkZurueck() {
+    var i: int64 := 0;
+    while (i < self.cgMarkUndoN) {
+      var ub: int64 := self.cgMarkUndo + i * 24;
+      var o: int64 := self.cg_noff(peek64(ub));
+      poke64(o + CG_OFF_SVAL, peek64(ub + 8));
+      poke64(o + CG_OFF_SLEN, peek64(ub + 16));
+      i := i + 1;
+    }
+    self.cgMarkUndoN := 0;
   }
 
   fn cg_unitPrivVCollect(head: int64) {
@@ -22205,6 +22386,17 @@ pub type Codegen = class {
         // Namen der DEKLARATION -- sie traegt deshalb selbst die Unit-Marke.
         // Nennungen ("Knoten") uebersetzt cg_findClass.
         if (k2 == CGN_TYPE_DECL && self.cg_nc1(cur) != -1) {
+          if (self.cgMarkAlles != 0) {
+            if (self.cgMarkUndoN >= 4096) {
+              EPrintStrLn("error: codegen: zu viele private Klassen mit Methoden in einer Unit (#3607)"c);
+              exit(1);
+            }
+            var ub: int64 := self.cgMarkUndo + self.cgMarkUndoN * 24;
+            poke64(ub, cur);
+            poke64(ub + 8, peek64(self.cg_noff(cur) + CG_OFF_SVAL));
+            poke64(ub + 16, peek64(self.cg_noff(cur) + CG_OFF_SLEN));
+            self.cgMarkUndoN := self.cgMarkUndoN + 1;
+          }
           poke64(self.cg_noff(cur) + CG_OFF_SVAL, mk - (self.pSrc as int64));
           poke64(self.cg_noff(cur) + CG_OFF_SLEN, peek64(lc));
         }
@@ -27827,6 +28019,8 @@ pub type Codegen = class {
       if (soArg >= 0) {
         var soName: pchar := self.cg_nsval(soArg);
         var soLen:  int64 := self.cg_nslen(soArg);
+        var soBw: int64 := BuiltinTypBreite(soName, soLen);   // #3574: sizeof(int32) ist 4
+        if (soBw > 0) { soSize := soBw; }
         var soClassIdx: int64 := self.cg_findClass(soName, soLen);
         if (soClassIdx >= 0) {
           var soCb: int64 := self.classLayouts + soClassIdx * CG_CLASS_SZ;
@@ -28095,6 +28289,40 @@ pub type Codegen = class {
     }
     if (k == CGN_UNOP || k == CGN_CAST || k == CGN_FIELD || k == CGN_NOT_NULL) {
       return self.cg_hatAufruf(self.cg_nc0(ni));
+    }
+    return 0;
+  }
+
+  // #3596/#3582: Wertet ni EINMAL aus (rax) und haelt den Wert in einem Hilfsslot;
+  // cg_genExpr(ni) liest ab jetzt den Slot. Der Aufrufer setzt emN danach zurueck.
+  fn cg_einmalFest(ni: int64) {
+    var sslot: int64 := self.cg_addLocal("__einmal2"c, 9);
+    self.cg_genExpr(ni);
+    self.cg_storeRax(sslot);
+    if (self.emTab == 0) { self.emTab := alloc(16 * 16); }
+    if (self.emN >= 16) {
+      EPrintStrLn("error: codegen: mehr als 16 Aufrufe im Ziel einer Verbundzuweisung (#3515)"c);
+      exit(1);
+    }
+    poke64(self.emTab + self.emN * 16, ni);
+    poke64(self.emTab + self.emN * 16 + 8, sslot);
+    self.emN += 1;
+  }
+
+  // #3596: Lesepfad ohne Nebenwirkung (Name, Feld, Element mit Name/Ganzzahl, `!`):
+  // darf bei `a?.m()` zweimal ausgewertet werden. Dieselbe Regel wie _nurLesbarePfad
+  // im Parser und in ir_lower.
+  fn cg_nurLesbar(ni: int64): int64 {
+    if (ni < 0) { return 0; }
+    var k: int64 := self.cg_nkind(ni);
+    if (k == CGN_IDENT) { return 1; }
+    if (k == CGN_FIELD || k == CGN_NOT_NULL) { return self.cg_nurLesbar(self.cg_nc0(ni)); }
+    if (k == CGN_INDEX) {
+      var ix: int64 := self.cg_nc1(ni);
+      if (ix < 0) { return 0; }
+      var ik: int64 := self.cg_nkind(ix);
+      if (ik != CGN_IDENT && ik != CGN_LIT_INT) { return 0; }
+      return self.cg_nurLesbar(self.cg_nc0(ni));
     }
     return 0;
   }
@@ -28373,6 +28601,18 @@ pub type Codegen = class {
             if (ik == CGN_LIT_STR)   { self.cg_setLocalType(localIdx, "pchar"c, 5); }
             if (ik == CGN_LIT_FLOAT) { self.cg_setLocalType(localIdx, "f64"c,   3); }
             if (ik == CGN_LIT_BOOL)  { self.cg_setLocalType(localIdx, "bool"c,  4); }
+            // #3608: `x as T` und `x as? T` mit eingebautem Ziel tragen den Zieltyp T
+            // (Klassenziele stehen oben). Ohne den Typ fiele der Wert als Ganzzahl aus
+            // (`var q := 2.5 as f64; q * 2.0`). Gleiche Auskunft wie _exprTypeNode im IR-Weg.
+            if (ik == CGN_CAST || ik == CGN_SAFE_CAST) {
+              var sqT: int64 := self.cg_nc1(infInit);
+              if (sqT >= 0 && self.cg_findClass(self.cg_nsval(sqT), self.cg_nslen(sqT)) < 0) {
+                self.cg_setLocalType(localIdx, self.cg_nsval(sqT), self.cg_nslen(sqT));
+              }
+            }
+            // #3610: `var x := BIG` / `var x := e as uint64` -- der Startwert
+            // ist uint64, also ist es das Local auch (Shift, Vergleich, Teilung).
+            if (self.cg_isU64Expr(infInit) != 0) { self.cg_setLocalType(localIdx, "uint64"c, 6); }
             // Muster 4: new T() -> T
             if (ik == CGN_NEW) {
               var nwName: pchar := self.cg_nsval(infInit);
@@ -36536,7 +36776,7 @@ pub type Codegen = class {
         // auch Code in einem Anfangswert unter seccomp/landlock laeuft, und
         // vor dem ersten Befehl des Rumpfs. Nur main des Hauptmoduls; in
         // einer Bibliothek ruft __lyx_so_init (cg_soEmitInit).
-        if (self.cgUnitTag == 0 && self.sharedLib == 0 && self.miMainFertig == 0) {
+        if ((self.cgUnitTag == 0 || self.cgUnitTag == self.cuTagP as int64) && self.sharedLib == 0 && self.miMainFertig == 0) {
           if (self.cg_miMainBraucht(ni) != 0) {
             self.cg_e8(0xE8);                                   // call __lyx_modinit
             var ppMi: int64 := self.codeLen;
@@ -39213,6 +39453,26 @@ pub type Codegen = class {
     self.cgUnitPrivCnt := 0;
     self.cg_unitPrivCollect(head, 0);
     self.cg_unitPrivVCollect(head);   // #2097/#2099
+    // #3607 (Rest): Eine private Funktion, die eine Vorlage der .lyu nennt, steht
+    // im Symbolverzeichnis der .lyu ohne Deklaration (der Deklarationstext traegt
+    // nur das oeffentliche Gesicht). Konstanten und Aufzaehlungen bleiben aussen. Sie
+    // wird vermerkt; cg_patchAll bringt den Aufruf ueber die Marke ans Ziel, wenn der
+    // Name ohne Marke kein Ziel hat (eine oeffentliche Funktion hat ihre Marke).
+    if (cgAusLyu != 0) {
+      var plNm: int64 := alloc(8); var plNl: int64 := alloc(8); var plLs: int64 := alloc(8);
+      var plSi: int64 := 0;
+      while (plSi < lyuRdr.symCount) {
+        if (lyuRdr.LyrSymAt(plSi, plNm, plNl, plLs)) {
+          var plP: pchar := peek64(plNm) as pchar;
+          var plL: int64 := peek64(plNl);
+          if (self.cg_findConIdx(plP, plL) < 0 && self.cg_findEnum(plP, plL) < 0) {
+            self.cg_lyuPrivMerke(plP, plL, modName as pchar, nameLen);
+          }
+        }
+        plSi += 1;
+      }
+      free(plNm, 8); free(plNl, 8); free(plLs, 8);
+    }
 
     // #2044: Die Marken-Eintraege dieser Unit gelten nur, solange ihre
     // Knotentabelle aktiv ist (Schluessel: pNodes + Knoten). Danach werden sie
@@ -39384,24 +39644,26 @@ pub type Codegen = class {
       if (self.gfN > 0) { memcpy(nb, self.gfRecs, self.gfN * CG_GF_SZ); }
       self.gfRecs := nb; self.gfCap := nc;
     }
-    // Ende des Knotenbereichs: der Parser legt den Funktionsknoten VOR allen
-    // Kindern an, und die Deklarationen der Unit folgen einander. Der
-    // naechste Deklarationsknoten mit groesserem Index begrenzt den Bereich.
-    var ende: int64 := self.pNodeCount;
-    var c: int64 := head;
-    while (c != -1) {
-      if (c > fd && c < ende) { ende := c; }
-      c := self.cg_nnext(c);
-    }
+    // Ende des Knotenbereichs = hoechster Index im Teilbaum von fd, plus eins.
+    // Die Grenze "naechster Deklarationsknoten" war falsch: eine Klasse hinter
+    // der Funktion hat ihre Methoden unter ihrem eigenen Knoten, die lagen dann
+    // im Bereich der Funktion und wurden bei der Spezialisierung umgeschrieben (#3547).
+    var ende: int64 := fd + 1;
+    var ke: int64 := self.cg_genSubMax(self.cg_nc0(fd));
+    if (ke + 1 > ende) { ende := ke + 1; }
+    ke := self.cg_genSubMax(self.cg_nc1(fd));
+    if (ke + 1 > ende) { ende := ke + 1; }
+    ke := self.cg_genSubMax(self.cg_nc2(fd));
+    if (ke + 1 > ende) { ende := ke + 1; }
+    ke := self.cg_genSubMax(self.cg_nc3(fd));
+    if (ke + 1 > ende) { ende := ke + 1; }
     var tpN: int64 := 0;
     var tp: int64 := self.cg_nc3(fd);
     while (tp >= 0) { tpN += 1; tp := self.cg_nnext(tp); }
+    // Innere Funktion = fn-Deklaration IM Rumpf, nicht im Indexbereich: die
+    // Klasse hinter der Funktion liegt mit ihren Methoden in ihm (#3547).
     var innen: int64 := 0;
-    var k: int64 := fd + 1;
-    while (k < ende) {
-      if (self.cg_nkind(k) == CGN_FUNC_DECL) { innen := 1; }
-      k += 1;
-    }
+    if (self.cg_nestHatRumpf(fd) != 0) { innen := self.cg_genRumpfHatFn(self.cg_nc2(fd)); }
     var lc: int64 := alloc(8);
     var lbl: pchar := self.cg_topFnLabel(fd, lc);
     var r: int64 := self.gfRecs + self.gfN * CG_GF_SZ;
@@ -39428,6 +39690,46 @@ pub type Codegen = class {
     poke64(r + CG_GF_OFF_HEAD, head);
     poke64(r + CG_GF_OFF_NESTED, innen);
     self.gfN += 1;
+  }
+
+  // Hoechster Knotenindex im Teilbaum der Liste ab `ni` (Geschwister eingeschlossen),
+  // -1 bei leerer Liste. @-Direktiven haben in c0 einen Wert, keinen Knoten.
+  fn cg_genSubMax(ni: int64): int64 {
+    var m: int64 := 0 - 1;
+    var cur: int64 := ni;
+    while (cur >= 0 && cur < self.pNodeCount) {
+      if (cur > m) { m := cur; }
+      if (self.cg_nkind(cur) != CGN_AT_DIRECTIVE) {
+        var s: int64 := self.cg_genSubMax(self.cg_nc0(cur));
+        if (s > m) { m := s; }
+        s := self.cg_genSubMax(self.cg_nc1(cur));
+        if (s > m) { m := s; }
+        s := self.cg_genSubMax(self.cg_nc2(cur));
+        if (s > m) { m := s; }
+        s := self.cg_genSubMax(self.cg_nc3(cur));
+        if (s > m) { m := s; }
+      }
+      cur := self.cg_nnext(cur);
+    }
+    return m;
+  }
+
+  // Enthaelt der Knoten `ni` (samt Geschwistern) eine fn-Deklaration? Dieselbe
+  // Wanderung wie cg_nestWalkOne: Kanten ueber Kinder und Geschwister, @-Direktiven
+  // ausgenommen. Aufruf mit dem Rumpf eines Funktionsknotens.
+  fn cg_genRumpfHatFn(ni: int64): int64 {
+    var cur: int64 := ni;
+    while (cur >= 0) {
+      var k: int64 := self.cg_nkind(cur);
+      if (k == CGN_FUNC_DECL) { return 1; }
+      if (k != CGN_AT_DIRECTIVE) {
+        if (self.cg_genRumpfHatFn(self.cg_nc0(cur)) != 0) { return 1; }
+        if (self.cg_genRumpfHatFn(self.cg_nc1(cur)) != 0) { return 1; }
+        if (self.cg_genRumpfHatFn(self.cg_nc2(cur)) != 0) { return 1; }
+      }
+      cur := self.cg_nnext(cur);
+    }
+    return 0;
   }
 
   // Ein Feld, dessen Versatz sich nicht bestimmen laesst. Drei Lagen:
@@ -41108,6 +41410,14 @@ pub type Codegen = class {
     self.lastAnonName    := 0;
     self.lastAnonNameLen := 0;
     self.unitCheckMode   := 0;
+    self.cuTagP := 0;
+    self.cuTagL := 0;
+    self.cgMarkAlles := 0;
+    self.cgMarkUndo := alloc(4096 * 24);
+    self.cgLyuPrivCap := 64;
+    self.cgLyuPrivBuf := alloc(self.cgLyuPrivCap * 32);
+    self.cgLyuPrivN := 0;
+    self.cgMarkUndoN := 0;
     self.miPendCap := 16;                                     // #2136
     self.miPendBuf := alloc(self.miPendCap * 8);
     self.miPendN   := 0;
@@ -42445,6 +42755,13 @@ pub type Codegen = class {
     self.cg_emitProxyLoop();       // WP-R11: Proxy-Kind-Loop-Code in Codesektion (vor main)
     var miStartHaupt: int64 := self.miPendN;   // #2136
     self.cgMainHead := head; self.cgMainNodes := self.pNodes; self.cgMainSrc := self.pSrc;   // #3478
+    // #3607 (Rest): die Unit einer .lyu markiert ihre privaten Namen wie ein Importeur.
+    if (self.cuTagL > 0) {
+      self.cgUnitTag := self.cuTagP as int64; self.cgUnitTagLen := self.cuTagL;
+      self.cgMarkAlles := 1;
+      self.cg_unitPrivCollect(head, 0);
+      self.cg_unitPrivVCollect(head);
+    }
     self.cg_genFile(head);
     // #2136: die Anfangswerte des Hauptmoduls, danach die Sammelfunktion —
     // alle Units sind jetzt eingelesen.

@@ -22,6 +22,7 @@ import src.security.ffi_validator;
 import src.security.cap_stripper;
 import src.lyu_reader;   // #2014: Deklarationen einer .lyu (LyrDeklText/LyrDeklHat)
 import src.backend.lyxos.lyxos_builtins;   // #2549: die erzeugten Kernel-Builtinnamen
+import src.backend.builtin_typen;          // #3574: Breite eingebauter Typen (sizeof, Feldlayout)
 
 // #2148: Leise Auswertung fuer _evalConstExpr. Ist _semaKonstStill gesetzt,
 // meldet ein nicht faltbarer Ausdruck (etwa ein f64-Vergleich, den sema nicht
@@ -31,6 +32,9 @@ import src.backend.lyxos.lyxos_builtins;   // #2549: die erzeugten Kernel-Builti
 // `con A: bool := X <= 2.0; ... if (A)` mit "@if: non-constant expression".
 var _semaKonstStill: int64 := 0;
 var _semaKonstFehl: int64 := 0;
+// #3537: Tiefe der Konstantenaufloesung -- ein Zyklus (A := B; B := A) endet sonst
+// im Stackueberlauf, gemeldet wird er erst spaeter von _checkKonstZyklen.
+var _semaKonstTiefe: int64 := 0;
 
 // ============================================================================
 // Symbol kinds
@@ -249,6 +253,8 @@ con RECHENTIEFE_MAX: int64 := 60000;   // #3493
 con SNK_UNOP:        int64 := 48;
 con SNK_CALL:        int64 := 49;
 con SNK_INDEX:       int64 := 50;
+con SNK_FIELD_DECL:   int64 := 7;    // NK_FIELD_DECL (parser.lyx)
+con SNK_CALL_PTR:    int64 := 133;  // #1505: Aufruf ueber berechneten Zeiger `tabelle[i](args)`; c0 = Ausdruck, c1 = Argumente
 con SNK_FIELD:       int64 := 51;
 con SNK_ARRAY_LIT:   int64 := 100;  // #2075: auch `(e1, e2)` — der Parser baut daraus ein Array-Literal
 con SNK_NEW:         int64 := 52;
@@ -581,6 +587,11 @@ pub type Sema = class {
   // Wie symAliasPtr ein PARALLELES Feld: SEMA_SYM_SIZE haengt an mehreren
   // Rechnungen und bleibt unangetastet.
   symReadonly: int64;
+  // #3610: Wert einer Ganzzahlkonstante je Symbol, beim Eintragen in ITS Knotentabelle
+  // ausgerechnet. _lookupConst liest den Knoten sonst in der Tabelle des Aufrufers, und
+  // eine importierte Konstante ergab dort still 0 (`@if (X)` nahm den @else-Zweig).
+  symKonstWert: int64;   // 8 Byte je Symbol
+  symKonstOk:   int64;   // 1 Byte je Symbol: 1 = Wert gueltig
   curAlias:    int64;   // Alias des gerade verarbeiteten Imports, 0 = keiner
   curAliasLen: int64;
 
@@ -765,6 +776,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   fn sn_set_c0(i: int64, val: int64) { poke64(self.sn_off(i) + NODE_OFF_C0, val); }
   // #2835: Typkennung eines Wurfs (Wurfknoten) bzw. einer typisierten catch-Klausel.
   fn sn_set_iVal(i: int64, val: int64) { poke64(self.sn_off(i) + NODE_OFF_IVAL, val); }
+  fn sn_set_kind(i: int64, val: int64) { poke64(self.sn_off(i), val); }
   // #2835 Stufe B: Typknoten der Wurfnutzlast (c1 am Wurfknoten).
   fn sn_set_c1(i: int64, val: int64) { poke64(self.sn_off(i) + NODE_OFF_C1, val); }
 
@@ -970,6 +982,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self.syms[self.symCount].nodeIdx    := nodeIdx;
     self.syms[self.symCount].isVolatile := 0;
     if (self.symCount < self.privCap) { poke8(self.symReadonly + self.symCount, 0); }   // #1858
+    if (self.symCount < self.privCap) { poke8(self.symKonstOk + self.symCount, 0); }     // #3610
     if (self.symCount < self.privCap) {   // #1262
       poke64(self.symAliasPtr + self.symCount * 8, self.curAlias);
       poke64(self.symAliasLen + self.symCount * 8, self.curAliasLen);
@@ -1876,6 +1889,9 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       if (ct < 0) { ct := self.sn_c0(ni); }
       return self.ResolveType(ct);
     }
+    // #3608: `x as? T` hat zur Typbestimmung den Zieltyp T (Klasse: NK_CAST
+    // iVal 1, eingebaut: NK_SAFE_CAST). Der Quelltyp gilt nicht.
+    if (k == SNK_SAFE_CAST) { return self.ResolveType(self.sn_c1(ni)); }
     if (k == SNK_NOT_NULL) { return self._inferExprType(self.sn_c0(ni)); }   // #2830
     if (k == SNK_TRY_PROP) { return TY_INT64; }   // #3167: der Wert eines ResultInt64
     if (k == SNK_IDENT) {
@@ -2085,11 +2101,32 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self._errorNode(buf as pchar, ni);
   }
 
+  // #3550: Die Groesse `[M]T` / `T[M]` mit einer Konstanten M wird hier zum
+  // Literal (Knoten wird in place zu NK_LIT_INT). Codegen und IR-Weg lesen nur
+  // ein Literal; ein Name blieb dort stumm bei Groesse 0 (x86) bzw. wurde nicht
+  // uebersetzt (arm64, riscv). Nur Konstanten mit positivem Wert werden
+  // uebernommen; alles andere ist laut zu melden, nicht still als 0 zu nehmen.
+  fn _foldKonstArrSize(typeNi: int64) {
+    var szNi: int64 := self.sn_c1(typeNi);
+    if (szNi < 0 || self.sn_kind(szNi) != SNK_IDENT) { return; }
+    var nm: pchar := self.sn_sVal(szNi);
+    var nl: int64 := self.sn_sLen(szNi);
+    var si: int64 := self.Lookup(nm, nl);
+    if (si < 0 || self.SymKind(si) != SYM_CON) { return; }
+    var v: int64 := self._lookupConst(nm, nl);
+    if (v <= 0) {
+      self._errorNode("Arraygroesse ist keine positive Konstante"c, szNi);
+      return;
+    }
+    self.sn_set_kind(szNi, 40);   // NK_LIT_INT
+    self.sn_set_iVal(szNi, v);
+  }
+
   fn ResolveType(typeNi: int64): int64 {
     if (typeNi < 0) { return TY_VOID; }
     var k: int64 := self.sn_kind(typeNi);
     if (k == SNK_TYPE_ARRAY) { return TY_ARRAY; }
-    if (k == 101) { return TY_ARRAY; }   // WP-BC-51: NK_TYPE_ARRAY_FIXED T[N]
+    if (k == 101) { self._foldKonstArrSize(typeNi); return TY_ARRAY; }   // WP-BC-51: NK_TYPE_ARRAY_FIXED T[N]
     // WP-BC-17: RingBuffer<T> type
     if (k == SNK_TYPE_RINGBUF) { return TY_RING_BUFFER; }
     // WP-BC-18: parallel Array<T> type
@@ -2775,7 +2812,19 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       if (typeId == TY_UNKNOWN) { typeId := TY_USER; }
       var beschrieben: bool := false;
       if (nurUnbeschrieben != 0) { beschrieben := rdr.LyrDeklHat(namePtr, nameLen); }
-      if (!beschrieben) { self._pushSym(namePtr, nameLen, symKind, typeId, -2); }
+      if (!beschrieben) {
+        // #3610: Eine importierte Ganzzahlkonstante traegt ihren WERT im Symbol.
+        // Ohne den blieb `@if (X)` still beim @else-Zweig. Text (Art 1/2) bleibt wie bisher.
+        var kwW: int64 := alloc(8); var kwA: int64 := alloc(8);
+        if (symKind == SYM_CON && rdr.LyrKonWert(namePtr, nameLen, kwW, kwA) && peek64(kwA) == 0) {
+          var kTyp: int64 := typeId;
+          if (kTyp == TY_UNKNOWN || kTyp == TY_USER) { kTyp := TY_INT64; }
+          self.InjectConTyp(namePtr, nameLen, peek64(kwW), kTyp);
+        } else {
+          self._pushSym(namePtr, nameLen, symKind, typeId, -2);
+        }
+        free(kwW, 8); free(kwA, 8);
+      }
       si += 1;
     }
   }
@@ -2947,13 +2996,14 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     var rv: int64 := GvSuche(modName, modLen);
     if (rv == 0) { return; }
     var altNodes: int64 := cp.nodes;
+    var a: int64 := cp.GtAliasEinhaengen(rv);   // #3584: Array-Aliase der Unit
     var n: int64 := cp.GtVorlageEinhaengen(rv);
     self.pNodes := cp.nodes;
     self.pNodeCount := cp.nodeCount;
     self.pMuTab := cp.muTab; self.pMuCount := cp.muCount;   // #3436
     // #3276: der Parse-Cache haelt Arena, Zaehler und Kopf der Unit vom Zeitpunkt
     // VOR dem Einhaengen; der Codegen liest die Unit von dort.
-    if (n > 0 && self.gtCurAktiv != 0) { pcAktualisieren(altNodes, cp.nodes, cp.nodeCount, cp.rootHead); }
+    if ((n > 0 || a > 0) && self.gtCurAktiv != 0) { pcAktualisieren(altNodes, cp.nodes, cp.nodeCount, cp.rootHead); }
     if (cp.hadError != 0) {
       self.hadError   := 1;
       self.errorCount += 1;
@@ -3630,24 +3680,41 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   // WP-CS-06: @if constant-folding helpers
   // ------------------------------------------------------------------
 
+  // #3610: Den Wert einer Konstante beim Eintragen ausrechnen, solange ihr Knoten in der
+  // aktiven Tabelle steht. Nicht faltbar (Text, f64, unbekannter Name) = kein Wert.
+  fn _konstWertMerken(si: int64, initNi: int64) {
+    if (si < 0 || si >= self.privCap || initNi < 0) { return; }
+    var alt: int64 := _semaKonstStill;
+    _semaKonstStill := 1; _semaKonstFehl := 0;
+    var v: int64 := self._evalConstExpr(initNi);
+    var fehl: int64 := _semaKonstFehl;
+    _semaKonstStill := alt; _semaKonstFehl := 0;
+    if (fehl != 0) { return; }
+    poke64(self.symKonstWert + si * 8, v);
+    poke8(self.symKonstOk + si, 1);
+  }
+
   fn _lookupConst(name: pchar, nlen: int64): int64 {
     var si: int64 := self.Lookup(name, nlen);
     if (si < 0) { return 0; }
     if (self.SymKind(si) != SYM_CON) { return 0; }
+    if (si < self.privCap && peek8(self.symKonstOk + si) != 0) { return peek64(self.symKonstWert + si * 8); }
     var nodeIdx: int64 := self.SymNodeIdx(si);
     if (self.IsInjCon(nodeIdx) != 0) { return self.InjConValue(nodeIdx); }
     if (nodeIdx < 0) { return 0; }
     var initNi: int64 := self.sn_c1(nodeIdx);
     if (initNi < 0) { return 0; }
-    return self._evalConstExpr(initNi);
+    if (_semaKonstTiefe >= 64) { _semaKonstFehl := 1; return 0; }
+    _semaKonstTiefe := _semaKonstTiefe + 1;
+    var kv: int64 := self._evalConstExpr(initNi);
+    _semaKonstTiefe := _semaKonstTiefe - 1;
+    return kv;
   }
 
   // BUG-5: compute compile-time size of a class or struct by name
   fn _sizeofType(name: pchar, nlen: int64): int64 {
-    if self._strNEq(name, nlen, "int64"c, 5) { return 8; }
-    if self._strNEq(name, nlen, "bool"c,  4) { return 8; }
-    if self._strNEq(name, nlen, "f64"c,   3) { return 8; }
-    if self._strNEq(name, nlen, "pchar"c, 5) { return 8; }
+    var pbw: int64 := BuiltinTypBreite(name, nlen);   // #3574: int32 war 8
+    if pbw > 0 { return pbw; }
     var si: int64 := self.Lookup(name, nlen);
     if si < 0 { return 8; }
     var nodeIdx: int64 := self.SymNodeIdx(si);
@@ -5430,6 +5497,17 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     }
   }
 
+  // #3568: `**` mit reellem Exponenten. Der Codegen meldet das erst beim Erzeugen,
+  // ohne Zeile und mit rc 70; hier kommt es mit Zeile und rc 1. Dieselbe Pruefung
+  // wie cg_genPow und ir_lower._t1Potenz -- die drei muessen uebereinstimmen.
+  // Die beiden Abbrueche dort bleiben als Sicherung, wo sema den Typ nicht kennt.
+  fn _checkPotenz(ni: int64): void {
+    if (self.sn_iVal(ni) != TK_POW) { return; }
+    if (self._inferExprType(self.sn_c1(ni)) == TY_FLOAT64) {
+      self._errorNode("`**` verlangt einen ganzzahligen Exponenten -- fuer einen reellen PowF64 aus std/math nehmen (#2822)."c, ni);
+    }
+  }
+
   fn _checkBinopTypes(ni: int64): void {
     var bop: int64 := self.sn_iVal(ni);
     var arith: int64 := 0;
@@ -6926,6 +7004,19 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       }
       return self._lookupConst(idNm, idNl);
     }
+    if (k == SNK_CAST) {
+      // #3610: `7 as int64` ist ein konstanter Wert. Nur die Ganzzahlziele, deren
+      // Breite 64 Bit ist -- eine schmale Breite wuerde gekuerzt, das bleibt laut.
+      var ctn: int64 := self.sn_c1(ni);
+      if (ctn >= 0 && self.sn_kind(ctn) == SNK_TYPE_NAME) {
+        var ctp: pchar := self.sn_sVal(ctn);
+        var ctl: int64 := self.sn_sLen(ctn);
+        if (self._strNEq(ctp, ctl, "int64", 5) || self._strNEq(ctp, ctl, "i64", 3)
+            || self._strNEq(ctp, ctl, "uint64", 6) || self._strNEq(ctp, ctl, "u64", 3)) {
+          return self._evalConstExpr(self.sn_c0(ni));
+        }
+      }
+    }
     if (k == SNK_UNOP) {
       var uop: int64 := self.sn_iVal(ni);
       var cv: int64 := self._evalConstExpr(self.sn_c0(ni));
@@ -6977,6 +7068,13 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       if self._strNEq(self.sn_sVal(ni), self.sn_sLen(ni), "sizeof"c, 6) {
         var argNi: int64 := self.sn_c0(ni);
         if argNi >= 0 {
+          // #3574: ein Name, der weder eingebaut noch bekannt ist, ergab still 8.
+          if (BuiltinTypBreite(self.sn_sVal(argNi), self.sn_sLen(argNi)) == 0
+              && self.Lookup(self.sn_sVal(argNi), self.sn_sLen(argNi)) < 0) {
+            if (_semaKonstStill != 0) { _semaKonstFehl := 1; return 0; }
+            self._errorNodeName("@if: sizeof eines unbekannten Typs", argNi, self.sn_sVal(argNi), self.sn_sLen(argNi));
+            return 0;
+          }
           return self._sizeofType(self.sn_sVal(argNi), self.sn_sLen(argNi));
         }
       }
@@ -7129,6 +7227,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       self._pushSym(name, nlen, SYM_GENERIC_FUNC, TY_VOID, ni);
     } else if (k == SNK_CON_DECL) {
       self._pushSym(name, nlen, SYM_CON, self._conSymTyp(ni), ni);
+      self._konstWertMerken(self.symCount - 1, self.sn_c1(ni));   // #3610
       self._markReadonly();                                   // #1858
       // #3399 Rest: `con X: uint8 := 300;` kuerzte still.
       if (self.sn_c0(ni) >= 0 && self.sn_c1(ni) >= 0) { self._checkIntKonstBereich(self.ResolveType(self.sn_c0(ni)), self.sn_c1(ni), ni); }
@@ -7294,6 +7393,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
             if (aFd >= 0 && self.sn_kind(aFd) == SNK_FUNC_DECL
                 && self._strNEq(self.sn_sVal(aFd), self.sn_sLen(aFd), self.sn_sVal(ni), self.sn_sLen(ni))) {
               self._pruefeAnsichtArgs(ni, aFd);
+              self._pruefeUntypedArrayArgs(ni, aFd);   // #3599
+              self._pruefeAnsichtPushAufruf(ni, aFd);  // #3582
             }
           }
         }
@@ -7621,8 +7722,17 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
             }
           }
         }
+        // #3574: `sizeof(int32)` -- der Name nach sizeof ist ein Typ, kein Wert.
         var arg: int64 := self.sn_c0(ni);
-        while (arg >= 0) { self._checkExpr(arg); arg := self.sn_next(arg); }
+        var sizeofAufruf: int64 := 0;
+        if (self._strNEq(nm, nl, "sizeof"c, 6)) { sizeofAufruf := 1; }
+        while (arg >= 0) {
+          if (sizeofAufruf == 0 || self.sn_kind(arg) != SNK_IDENT
+              || BuiltinTypBreite(self.sn_sVal(arg), self.sn_sLen(arg)) == 0) {
+            self._checkExpr(arg);
+          }
+          arg := self.sn_next(arg);
+        }
         self._nlArgs(ni);   // #2830
       }
 
@@ -7657,6 +7767,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       self._checkUtypeBinop(ni);   // #1110
       self._checkEnumBinop(ni);    // #1967
       self._checkBinopTypes(ni);   // #1143
+      self._checkPotenz(ni);       // #3568
       self._checkVektorBinop(ni);  // #2222
       self.rechenTiefe -= 1;
 
@@ -7679,6 +7790,21 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     } else if (k == SNK_NULL_COAL) {
       self._checkExpr(self.sn_c0(ni));   // #2830: fehlte hier (nur in _checkStmt)
       self._checkExpr(self.sn_c1(ni));
+    } else if (k == SNK_CALL_PTR) {
+      // #3570: Basis und Argumente wurden hier bisher gar nicht geprueft.
+      // `f[T](a)` (generischer Aufruf in falscher Schreibweise) ist Sache des
+      // Codegens (dort die bekannte Meldung); die Typangabe ist kein Ausdruck.
+      var cpB: int64 := self.sn_c0(ni);
+      var cpFn: int64 := 0;
+      if (cpB >= 0 && self.sn_kind(cpB) == SNK_INDEX && self.sn_c0(cpB) >= 0
+          && self.sn_kind(self.sn_c0(cpB)) == SNK_IDENT) {
+        var cpSi: int64 := self.Lookup(self.sn_sVal(self.sn_c0(cpB)), self.sn_sLen(self.sn_c0(cpB)));
+        if (cpSi >= 0 && self.SymKind(cpSi) == SYM_FUNC) { cpFn := 1; }
+      }
+      if (cpFn == 0) { self._checkExpr(cpB); }
+      var cpArg: int64 := self.sn_c1(ni);
+      while (cpArg >= 0) { self._checkExpr(cpArg); cpArg := self.sn_next(cpArg); }
+      self._pruefeZeigerAufruf(ni);
     } else if (k == SNK_INDEX) {
       self._checkExpr(self.sn_c0(ni));
       self._nlZugriff(self.sn_c0(ni), ni);   // #2830
@@ -8644,6 +8770,58 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       a := self.sn_next(a);
       i := i + 1;
     }
+  }
+
+  // #3537: zyklische Konstanten. Der Codegen rechnet die Startwerte in zwei
+  // Durchlaeufen (cg_collectCons); ein Kreis liefert dort einen Wert aus dem
+  // halb berechneten Zustand -- still, rc 0. Hier wird jede Konstante der Unit
+  // gemeldet, deren Startwert ueber andere Konstanten dieser Unit zu ihr selbst
+  // zurueckfuehrt. Die Tiefe ist durch die Anzahl der Konstanten begrenzt, damit
+  // ein Kreis, der nicht ueber die gepruefte Konstante laeuft, nicht endlos laeuft.
+  fn _checkKonstZyklen(head: int64) {
+    var anz: int64 := 0;
+    var c: int64 := head;
+    while (c >= 0) {
+      if (self.sn_kind(c) == SNK_CON_DECL) { anz += 1; }
+      c := self.sn_next(c);
+    }
+    c := head;
+    while (c >= 0) {
+      if (self.sn_kind(c) == SNK_CON_DECL && self._konstFuehrtZu(c, self.sn_c1(c), head, anz) != 0) {
+        self._errorNodeName("zyklische Konstante: der Startwert fuehrt wieder zu ihr (#3537)"c, c, self.sn_sVal(c), self.sn_sLen(c));
+      }
+      c := self.sn_next(c);
+    }
+  }
+
+  // Erreicht der Ausdruck ni ueber Namen von Konstanten DIESER Unit das Ziel?
+  // Symbole aus importierten Units haben Knoten aus fremden Baeumen -- nur
+  // Knoten aus der Liste head werden betreten.
+  fn _konstFuehrtZu(ziel: int64, ni: int64, head: int64, tiefe: int64): int64 {
+    if (ni < 0 || tiefe <= 0) { return 0; }
+    if (self.sn_kind(ni) == SNK_IDENT) {
+      var si: int64 := self.Lookup(self.sn_sVal(ni), self.sn_sLen(ni));
+      if (si >= 0 && self.SymKind(si) == SYM_CON) {
+        var d: int64 := self.SymNodeIdx(si);
+        if (d == ziel) { return 1; }
+        if (d >= 0 && self._istKnotenDerListe(d, head) != 0 && self.sn_c1(d) >= 0) {
+          if (self._konstFuehrtZu(ziel, self.sn_c1(d), head, tiefe - 1) != 0) { return 1; }
+        }
+      }
+      return 0;
+    }
+    if (self._konstFuehrtZu(ziel, self.sn_c0(ni), head, tiefe) != 0) { return 1; }
+    if (self._konstFuehrtZu(ziel, self.sn_c1(ni), head, tiefe) != 0) { return 1; }
+    return self._konstFuehrtZu(ziel, self.sn_c2(ni), head, tiefe);
+  }
+
+  fn _istKnotenDerListe(d: int64, head: int64): int64 {
+    var c: int64 := head;
+    while (c >= 0) {
+      if (c == d) { return 1; }
+      c := self.sn_next(c);
+    }
+    return 0;
   }
 
   // FA-3: `?` nur an Referenztypen -- bei Skalaren ist null von 0 nicht zu
@@ -10610,7 +10788,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       var typeNi: int64 := self.sn_c0(param);
       var tid:    int64 := self.ResolveType(typeNi);
       if (tid == TY_UNKNOWN && self._isTypeParamRef(typeNi) == 0) {
-        self._errorNode("unknown param type", param);
+        // #3572: der Typname gehoert in die Meldung (Spalte: Rest, Quelltextspalte fehlt in sema)
+        self._errorNodeName("unknown param type", param, self.sn_sVal(typeNi), self.sn_sLen(typeNi));
         self._hinweisFremdeInstanz();   // #2151
       }
       self._logReason("param"c, param, tid);
@@ -10908,6 +11087,43 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     return 0 - 1;
   }
 
+  // #3570: `basis[i](args)` ruft ueber einen Funktionszeiger im Element. Ist der
+  // Elementtyp des Arrays bestimmbar und KEIN Funktionstyp (Ganzzahl, Gleitkomma,
+  // bool, pchar, char, Array, Struct/Enum/Klasse), weist sema den Aufruf ab.
+  // Unbestimmbar (importierte Aliase, Ausdruecke ohne Deklaration) bleibt wie
+  // bisher: kein Befund. Der Rest steht in ebnf.md 20.1.
+  fn _pruefeZeigerAufruf(ni: int64) {
+    var basis: int64 := self.sn_c0(ni);
+    if (basis < 0 || self.sn_kind(basis) != SNK_INDEX) { return; }
+    var et: int64 := self._elemTypKnoten(self.sn_c0(basis), 0);
+    if (et < 0) { return; }
+    var ek: int64 := self.sn_kind(et);
+    if (ek == SNK_FN_PTR || ek == SNK_METHOD_PTR) { return; }
+    var ty: int64 := self.ResolveType(et);
+    var kein: int64 := 0;
+    if (ty == TY_BOOL || ty == TY_INT64 || ty == TY_INT32 || ty == TY_INT16 || ty == TY_INT8) { kein := 1; }
+    if (ty == TY_UINT64 || ty == TY_UINT32 || ty == TY_UINT16 || ty == TY_UINT8) { kein := 1; }
+    if (ty == TY_FLOAT64 || ty == TY_FLOAT32 || ty == TY_PCHAR || ty == TY_CHAR || ty == TY_ARRAY) { kein := 1; }
+    if (ek == SNK_TYPE_NAME) {
+      // Struct, Enum oder Klasse der eigenen Unit ist ein Nicht-Funktionstyp; ein
+      // Alias, dessen Ziel nicht bekannt ist, bleibt unbestimmt.
+      var si: int64 := self.Lookup(self.sn_sVal(et), self.sn_sLen(et));
+      if (si >= 0) {
+        var d: int64 := self.SymNodeIdx(si);
+        if (d >= 0 && (self.sn_kind(d) == SNK_STRUCT_DECL || self.sn_kind(d) == SNK_CLASS_DECL || self.sn_kind(d) == SNK_ENUM_DECL)) { kein := 1; }
+        // Ein Typ-Deklarationsknoten traegt in c0 entweder das Ziel eines Alias
+        // (`type H = fn(...)`) oder die Felder eines struct/class (SNK_FIELD_DECL,
+        // oder -1 ohne Felder). Ohne Alias-Ziel ist es also ein Verbundtyp.
+        if (d >= 0 && self.sn_kind(d) == SNK_TYPE_DECL) {
+          var at: int64 := self.sn_c0(d);
+          if (at < 0 || self.sn_kind(at) == SNK_FIELD_DECL) { kein := 1; }
+        }
+      }
+    }
+    if (kein == 0) { return; }
+    self._errorNode("Aufruf ueber ein Element, das kein Funktionszeiger ist: der Elementtyp des Arrays ist kein fn-Typ (#3570, ebnf.md 20.1)"c, ni);
+  }
+
   // #3526: Klasse mit Methoden = Referenz, 8 Byte je Element wie ein
   // Skalar. Structs (und methodenlose Klassen) liegen in `T[]` inline, in
   // `[N]T` als Zeiger -- zwei Ablagen unter einem Ansichtstyp, darum nicht.
@@ -10979,6 +11195,127 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
         a := self.sn_next(a);
       }
     }
+    return 0;
+  }
+
+  // #3582: Ein Aufruf, der (auch transitiv) ein Array per push/append vergroessert
+  // -- ein Parameter oder ein globales Array --, darf nicht ein Array bekommen,
+  // auf das in dieser Funktion noch eine Ansicht gebildet wurde. Die Meldung ist
+  // die des direkten push (#3526). Konservativ: jeder push/append auf einen Namen,
+  // der nicht lokal deklariert ist, zaehlt. Nur fuer Argumente, die eine Ansicht
+  // in dieser Funktion haben, wird das Aufrufziel geprueft.
+  fn _pruefeAnsichtPushAufruf(ni: int64, fd: int64) {
+    if (self.curFnBody < 0) { return; }
+    var a: int64 := self.sn_c0(ni);
+    while (a >= 0) {
+      if (self.sn_kind(a) == SNK_IDENT
+          && self._fnWalk(self.curFnBody, 3, self.sn_sVal(a), self.sn_sLen(a), 0, self.sn_tokIdx(ni), 0) != 0
+          && self._fnGrows(fd, 0) != 0) {
+        self._errorNode("push/append nach einer Ansicht auf dasselbe Array: das Array wird dabei neu angelegt, die Ansicht zeigte ins Leere (#3526)", ni);
+      }
+      a := self.sn_next(a);
+    }
+  }
+
+  // Waechst die Funktion fd ein Array (Parameter oder global) per push/append,
+  // direkt oder ueber freie Aufrufe? Tiefe begrenzt gegen Rekursion.
+  fn _fnGrows(fd: int64, tiefe: int64): int64 {
+    if (fd < 0 || tiefe > 24 || self.sn_kind(fd) != SNK_FUNC_DECL) { return 0; }
+    var body: int64 := self.sn_c2(fd);
+    if (body < 0) { return 0; }
+    return self._fnWalk(body, 1, 0 as pchar, 0, fd, 0, tiefe);
+  }
+
+  // Ein Durchlauf ueber einen Funktionskoerper. mode 1: push/append auf einen
+  // Namen, der Parameter oder nicht lokal ist, bzw. freier Aufruf eines solchen
+  // Waechsters. mode 2: Deklaration von nm. mode 3: Ansicht auf nm, deren
+  // Deklaration vor Token tok steht.
+  fn _fnWalk(ni: int64, mode: int64, nm: pchar, nl: int64, fd: int64, tok: int64, tiefe: int64): int64 {
+    var cur: int64 := ni;
+    while (cur >= 0 && cur < self.pNodeCount) {
+      if (self.sn_kind(cur) == SNK_AT_DIRECTIVE) { cur := self.sn_next(cur); continue; }
+      var k: int64 := self.sn_kind(cur);
+      if (mode == 2 && k == SNK_VAR_DECL && self._strNEq(self.sn_sVal(cur), self.sn_sLen(cur), nm, nl)) { return 1; }
+      if (mode == 3 && k == SNK_VAR_DECL && self.sn_tokIdx(cur) < tok) {
+        var vi: int64 := self.sn_c1(cur);
+        if (vi >= 0 && self._istAnsichtNeu(vi) != 0 && self.sn_c0(vi) >= 0
+            && self.sn_kind(self.sn_c0(vi)) == SNK_IDENT
+            && self._strNEq(self.sn_sVal(self.sn_c0(vi)), self.sn_sLen(self.sn_c0(vi)), nm, nl)) { return 1; }
+      }
+      if (mode == 1 && k == SNK_CALL) {
+        var cn: pchar := self.sn_sVal(cur);
+        var cl: int64 := self.sn_sLen(cur);
+        if (self._strNEq(cn, cl, "push"c, 4) || self._strNEq(cn, cl, "append"c, 6)) {
+          var rv: int64 := self.sn_c0(cur);
+          if (rv >= 0 && self.sn_kind(rv) == SNK_IDENT) {
+            var nameP: int64 := self._paramIst(fd, self.sn_sVal(rv), self.sn_sLen(rv));
+            if (nameP != 0 || self._fnWalk(self.sn_c2(fd), 2, self.sn_sVal(rv), self.sn_sLen(rv), fd, 0, tiefe) == 0) { return 1; }
+          }
+        }
+        if (self.sn_iVal(cur) == 0) {
+          var csi: int64 := self.Lookup(cn, cl);
+          if (csi >= 0 && self.SymKind(csi) == SYM_FUNC) {
+            var fd2: int64 := self.SymNodeIdx(csi);
+            if (fd2 != fd && self._fnGrows(fd2, tiefe + 1) != 0) { return 1; }
+          }
+        }
+      }
+      if (self._fnWalk(self.sn_c0(cur), mode, nm, nl, fd, tok, tiefe) != 0) { return 1; }
+      if (self._fnWalk(self.sn_c1(cur), mode, nm, nl, fd, tok, tiefe) != 0) { return 1; }
+      if (self._fnWalk(self.sn_c2(cur), mode, nm, nl, fd, tok, tiefe) != 0) { return 1; }
+      if (self._fnWalk(self.sn_c3(cur), mode, nm, nl, fd, tok, tiefe) != 0) { return 1; }
+      cur := self.sn_next(cur);
+    }
+    return 0;
+  }
+
+  // Ist name ein Parameter der Funktion fd?
+  fn _paramIst(fd: int64, name: pchar, nl: int64): int64 {
+    if (fd < 0) { return 0; }
+    var p: int64 := self.sn_c0(fd);
+    while (p >= 0) {
+      if (self.sn_kind(p) == SNK_PARAM && self._strNEq(self.sn_sVal(p), self.sn_sLen(p), name, nl)) { return 1; }
+      p := self.sn_next(p);
+    }
+    return 0;
+  }
+
+  // #3599: Ein Parameter `array` OHNE Elementtyp nimmt Ganzzahl-Elemente an (so
+  // uebersetzt ihn der Codegen). Ein Argument, dessen Elementtyp nicht Ganzzahl
+  // ist oder sich nicht bestimmen laesst, wuerde dort still als Zahl gelesen:
+  // Zeichenketten als Adresse, f64 als Bitmuster. Also hier laut abweisen.
+  fn _pruefeUntypedArrayArgs(ni: int64, fd: int64) {
+    var pm: int64 := self.sn_c0(fd);
+    var a: int64 := self.sn_c0(ni);
+    while (pm >= 0 && a >= 0) {
+      var pt: int64 := self.sn_c0(pm);
+      if (pt >= 0 && self.sn_kind(pt) == SNK_TYPE_ARRAY && self.sn_c0(pt) < 0) {
+        if (self._arrElemIstGanzzahl(a) == 0) {
+          self._errorNode("Parameter `array` ohne Elementtyp nimmt nur Ganzzahl-Elemente an; das Argument hat einen anderen oder nicht bestimmbaren Elementtyp -- Parameter als array<T> deklarieren (#3599)", a);
+        }
+      }
+      pm := self.sn_next(pm);
+      a := self.sn_next(a);
+    }
+  }
+
+  // #3599: 1, wenn das Argument-Array sicher Ganzzahl-Elemente hat (Literal ohne
+  // Zeichenketten/Fliesskomma, Variable mit Ganzzahl- oder ohne Elementtyp).
+  fn _arrElemIstGanzzahl(a: int64): int64 {
+    if (a < 0) { return 0; }
+    if (self.sn_kind(a) == SNK_ARRAY_LIT) {
+      var e: int64 := self.sn_c0(a);
+      if (e >= 0 && (self.sn_kind(e) == 42 || self.sn_kind(e) == 41)) { return 0; }
+      return 1;
+    }
+    if (self.sn_kind(a) != SNK_IDENT) { return 0; }
+    var d: int64 := self._ansDeklTyp(a);
+    if (d < 0 || (self.sn_kind(d) != SNK_TYPE_ARRAY && self.sn_kind(d) != 101)) { return 0; }
+    var et: int64 := self.sn_c0(d);
+    if (et < 0) { return 1; }
+    var t: int64 := self.ResolveType(et);
+    if (t == TY_INT64 || t == TY_INT32 || t == TY_INT16 || t == TY_INT8 ||
+        t == TY_UINT64 || t == TY_UINT32 || t == TY_UINT16 || t == TY_UINT8) { return 1; }
     return 0;
   }
 
@@ -11933,23 +12270,10 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   // Uses direct string comparison with token-accurate lengths (without null terminator).
   fn _semFieldTypeSize(typeNi: int64): int64 {
     if (typeNi < 0) { return 8; }
-    var tn: pchar := self.sn_sVal(typeNi);
-    var tl: int64 := self.sn_sLen(typeNi);
-    // 1-byte: int8, u8, char
-    if (tl == 4 && self._strNEq(tn, tl, "int8"c, 4)) { return 1; }
-    if (tl == 2 && self._strNEq(tn, tl, "u8"c,   2)) { return 1; }
-    if (tl == 5 && self._strNEq(tn, tl, "uint8"c, 5)) { return 1; }
-    if (tl == 4 && self._strNEq(tn, tl, "char"c, 4)) { return 1; }
-    // 2-byte: int16, u16
-    if (tl == 5 && self._strNEq(tn, tl, "int16"c, 5)) { return 2; }
-    if (tl == 3 && self._strNEq(tn, tl, "u16"c,   3)) { return 2; }
-    if (tl == 6 && self._strNEq(tn, tl, "uint16"c, 6)) { return 2; }
-    // 4-byte: int32, u32, f32
-    if (tl == 5 && self._strNEq(tn, tl, "int32"c, 5)) { return 4; }
-    if (tl == 3 && self._strNEq(tn, tl, "u32"c,   3)) { return 4; }
-    if (tl == 6 && self._strNEq(tn, tl, "uint32"c, 6)) { return 4; }
-    if (tl == 3 && self._strNEq(tn, tl, "f32"c,   3)) { return 4; }
-    return 8;  // int64, u64, f64, pchar, bool, structs: 8 bytes
+    // #3574: dieselbe Tabelle wie sizeof (BuiltinTypBreite); Nicht-Eingebaute und Structs: 8.
+    var bw: int64 := BuiltinTypBreite(self.sn_sVal(typeNi), self.sn_sLen(typeNi));
+    if (bw > 0) { return bw; }
+    return 8;
   }
 
   // WP-A3: ConstExpr, monotonicity, and O(n²) overlap check for at(offset) fields.
@@ -12386,6 +12710,15 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     poke64(self.injConValues + self.injConCount * 8, val);
     var _len: int64 := StrLen(name);
     self._pushSym(name, _len, SYM_CON, TY_INT64, 0 - (self.injConCount + 3));
+    self.injConCount += 1;
+  }
+
+  // #3610: Ganzzahlkonstante mit Wert und Typ -- wie InjectConInt, aber mit dem
+  // Typ, den der Symbolabschnitt einer importierten Unit nennt.
+  pub fn InjectConTyp(name: pchar, nlen: int64, val: int64, typ: int64): void {
+    if (self.injConCount >= self.injConCap) { self._growInjCons(); }
+    poke64(self.injConValues + self.injConCount * 8, val);
+    self._pushSym(name, nlen, SYM_CON, typ, 0 - (self.injConCount + 3));
     self.injConCount += 1;
   }
 
@@ -13364,6 +13697,10 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self.symReadonly := alloc(self.privCap);        // #1858
     var rz: int64 := 0;
     while (rz < self.privCap) { poke8(self.symReadonly + rz, 0); rz := rz + 1; }
+    self.symKonstWert := alloc(self.privCap * 8);   // #3610
+    self.symKonstOk   := alloc(self.privCap);
+    var kz: int64 := 0;
+    while (kz < self.privCap) { poke8(self.symKonstOk + kz, 0); kz := kz + 1; }
     self.privFlags  := alloc(self.privCap);
     self.privModPtr := alloc(self.privCap * 8);
     self.privModLen := alloc(self.privCap * 8);
@@ -13478,6 +13815,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self.Pass2(head);
     self.privEnforce := 0;
     self._nlModul(head);                     // #2830
+    self._checkKonstZyklen(head);            // #3537
     self._checkDuplicateFuncs(head);         // #1135
     self._checkLokalGegenImport(head, 0);    // #3256
     self._checkDuplicateMembers(head);       // #1668

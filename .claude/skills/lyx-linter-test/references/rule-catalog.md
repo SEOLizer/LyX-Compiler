@@ -8,14 +8,14 @@ Position = Zeile; Spalten gibt es nicht.
 
 | Code | Regel | Gr. | Positiv | Negativ | Kontexte gemessen | Ergebnis |
 |---|---|---|---|---|---|---|
-| W001 | ungelesene Variable | D | ja | ja | frei, Methode, while | funktioniert; Text nennt den Namen (`unused variable 'x'`, #3402); Rümpfe aller Konstrukte werden besucht (#3406); im toten Code nach `return` keine Meldung (#3407) |
-| W002 | ungelesener Parameter | D | ja | ja | frei, Methode | funktioniert; Text nennt den Namen (#3402) |
+| W001 | ungelesene Variable | D | ja | ja | frei, Methode, while | funktioniert; Text nennt den Namen (`unused variable 'x'`, #3402); Rümpfe aller Konstrukte werden besucht (#3406); im toten Code nach `return` keine Meldung (#3407); Geltungstiefe ueber 63 Bloecke bleibt richtig (#3578) |
+| W002 | ungelesener Parameter | D | ja | ja | frei, Methode | funktioniert; Text nennt den Namen (#3402); Parameter ohne Rumpf (Schnittstellenmethode) melden nicht (#3580) |
 | W003 | Variablenname camelCase | S | ja | ja (ohne -Wall schweigt) | frei | funktioniert |
 | W004 | Funktionsname PascalCase | S | ja | – | frei | funktioniert; Methoden nicht gemessen |
 | W005 | Konstantenname | S | ja (lokal und Modulebene) | ja | lokal, Modulebene | funktioniert seit #3410/#3411 (Lint() führt LNK_CON_DECL; auch in einem gewählten `@if`-Zweig) |
 | W006 | toter Code hinter return/break/continue/throw/exit/panic, hinter `if/else` mit beidseitigem Abschluss und hinter einem Block, der verlässt | D | ja | ja | frei, Methode, while | #3393: der Text nennt den Auslöser (`after break statement` …). Bewusst still: `exit(1); return 0;` (letztes `return` hinter exit/panic: Absicherung für Übersetzer ohne Kenntnis von exit, 40 Stellen im Bestand), `asm`-Block und gewählter `@if`-Zweig (Ziel-abhängig), `while (true)` ohne `break` (nicht enthalten). Probe `examples/ln2a_w006_abschluss.lyx` |
 | W007 | leerer Block | D | ja | ja | if, while, Funktion | meldet nur Blöcke, die im Quelltext leer stehen: ein von sema entfernter `@if`-Zweig (#3414) und ein Block mit Kommentar (`/* .. */`, oder `//` ab der nächsten Zeile) schweigen (#3402) |
-| W008 | Shadowing | D | ja | – | frei, Methode | funktioniert |
+| W008 | Shadowing | D | ja | – | frei, Methode | funktioniert; ein Feldname im Struct-Muster `P { t: 3 }` ist keine Bindung (#3579) |
 | W009 | var nie geändert | S | ja | ja | frei | funktioniert (Text nennt Namen) |
 | W010 | kein Rückgabepfad | D | ja | ja | frei, Methode | erreicht nur, was sema nicht abweist (#3484): unklare Faelle bei generischem `T`, sowie `asm`/`match` ohne `case _` mit `return` bei festen Typen (docs/ebnf.md 20.0) |
 | W011 | Formatstring | – | – | – | – | nicht umgesetzt (0 Aufrufstellen) |
@@ -45,7 +45,7 @@ Position = Zeile; Spalten gibt es nicht.
 | W035 | if- und else-Zweig strukturell gleich | S | ja | ja | frei, Methode | #3404. Stil, weil 1 von 4 Bestandstreffern Absicht ist (`src/parser.lyx`: `else if ... { return 0; } else { return 0; }` mit Kommentar). Nicht fuer else-if-Ketten, nicht fuer zwei leere Zweige |
 | W036 | Schachtelungstiefe > 5 | S | ja | ja | frei | #3404. if/while/for(alle Formen)/repeat/switch/try, `else if` zaehlt nicht; eine Meldung je Funktion an der Zeile, die Tiefe 6 erreicht (Grenze 5/6 gemessen). Bestand: 220 Treffer |
 | W037 | `peek*`/`poke*` mit Literal 0 als Adresse | D | ja | ja | frei | #3408 Punkt 1. `a[0]` ist NICHT gemeint (gueltiger Zugriff). Bestand: 0 Treffer |
-| W038 | doppeltes `free` auf dieselbe lokale Variable im selben Block | D | ja | ja | frei, Methode | #3408 Punkt 2. Auch `free(p as int64, ..)`. Schweigt bei Neubindung (Zuweisung, `var`, `@p`, auch verschachtelt) dazwischen, bei Feldern und bei return/break/throw dazwischen. #3484: auch nach Freigabe auf jedem Zweig eines `if`/`else` und ueber einen Alias `var q := p;` / `q := p;` im selben Block. Nicht gedeckt: Funktionsgrenzen, Alias aus aeusserem Block oder ueber Feld/Element, Schleifen/switch/try. Bestand: 0 Treffer |
+| W038 | doppeltes `free` auf dieselbe lokale Variable im selben Block | D | ja | ja | frei, Methode | #3408 Punkt 2. Auch `free(p as int64, ..)`. Schweigt bei Neubindung (Zuweisung, `var`, `@p`, auch verschachtelt) dazwischen, bei Feldern und bei return/break/throw dazwischen. #3484: auch nach Freigabe auf jedem Zweig eines `if`/`else` und ueber einen Alias `var q := p;` / `q := p;` im selben Block. #3581: Funktionsgrenzen innerhalb der Datei: eine freie Funktion, die ihren Parameter auf jedem Weg freigibt (Vorlauf, Bits je Parameter), und ein Aufruf `W(a)` gibt `a` frei. Nicht gedeckt: Funktionen anderer Units, Methoden, Aufruf mit Namen doppelt im Baum, Freigabe nach return/throw in der Funktion, Alias aus aeusserem Block oder ueber Feld/Element, Schleifen/switch/try. Text nennt die aufgerufene Funktion nicht (Rest). Bestand: 0 Treffer |
 | W039 | peek/poke, Index, Feld, Methode auf eine lokale Variable nach `free` im selben Block | D | ja | ja | frei | #3408 Punkt 2, gleiche Ausnahmen wie W038. Bestand: 0 Treffer |
 | W040 | zwei aufeinanderfolgende switch-Faelle mit gleichem Rumpf | S | ja | ja | switch | #3404. Bestand: 0 Treffer |
 | (W021–W030) | gehoeren Paket LN2a (#3393..#3398) | | | | | W028 (Bedingung aus Literalen) deckt #3404 Punkt 3 (`if (false)`, `if (1 < 2)`) ab, ich habe dafuer keinen eigenen Code vergeben |

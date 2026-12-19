@@ -617,6 +617,8 @@ pub type Parser = class {
 
   // Error state
   hadError: int64;
+  // #3576: 1 im Rumpf einer Funktion OHNE Rueckgabetyp (ParseFuncDecl/ParseNestedFuncAnno)
+  _fnOhneRet: int64;
 
   // WP-1.2: set to 1 inside const-expression contexts (con decl, @if, array size)
   inConstExpr: int64;
@@ -717,6 +719,10 @@ pub type Parser = class {
 
   // Recursion depth guard — prevents stack-overflow DoS via deeply nested expressions
   parseDepth: int64;
+  // #3539: Tiefe der Blockverschachtelung und Laenge einer else-if-Kette. Beide
+  // wachsen im Parser und in sema/codegen rekursiv mit (siehe _parseIf, ParseBlock).
+  blockDepth: int64;
+  elseIfDepth: int64;
 
   // #2134: generische TYPEN (`type Box<T> = class {...}`). Instanziiert wird
   // hier im Parser, am Ende von Parse(): je Typargument-Kombination eine Kopie
@@ -1908,6 +1914,14 @@ pub type Parser = class {
     return n;
   }
 
+  // #3550: Beginnt mit Token k ein Elementtyp (Grundtyp oder Name)?
+  fn _istPrefixElemTyp(k: int64): int64 {
+    if (k == TK_IDENT || k == TK_UINT8 || k == TK_INT8 || k == TK_INT16 || k == TK_INT32 ||
+        k == TK_INT64 || k == TK_UINT16 || k == TK_UINT32 || k == TK_UINT64 ||
+        k == TK_F32 || k == TK_F64 || k == TK_CHAR_TYPE) { return 1; }
+    return 0;
+  }
+
   fn _parseArrayTypeSuffix(n: int64, ti: int64): int64 {
     if (self.Check(TK_LBRACK) != 0) {
       self.Advance();
@@ -2039,7 +2053,13 @@ pub type Parser = class {
       // WP-BC-L4: [N]T fixed-size array (prefix form). A tuple element type never
       // starts with an integer literal, so a leading number disambiguates cleanly.
       // Produces the same NK_TYPE_ARRAY_FIXED node as the T[N] suffix form.
-      if (self.Check(TK_INT) != 0) {
+      // #3550: `[M]u8` mit einer Konstanten M. Ein einzelner Name in Klammern
+      // ist sonst ein Einer-Tupel `[T]`; Unterschied: hier folgt ein Elementtyp.
+      var konstGroesse: int64 := 0;
+      if (self.Check(TK_IDENT) != 0 && self.Peek2() == TK_RBRACK && self._istPrefixElemTyp(self.Peek3()) != 0) {
+        konstGroesse := 1;
+      }
+      if (self.Check(TK_INT) != 0 || konstGroesse != 0) {
         var sizeExpr: int64 := self.ParseExpr();
         // #1082: siehe _parseArrayTypeSuffix -- auch hier ist ein Bereich
         // keine Groesse.
@@ -2089,7 +2109,7 @@ pub type Parser = class {
       // WP-14: Parse generic type arguments: Array<int64>, Map<String, i32>
       if (self.Match(TK_LT) != 0) {
         self._sc0(n, self.ParseType());
-        self.Expect(TK_GT);
+        self._gtExpectGt();
       }
       return n;
     }
@@ -2102,7 +2122,7 @@ pub type Parser = class {
         var kt: int64 := self.ParseType();
         self.Match(TK_COMMA);
         var vt: int64 := self.ParseType();
-        self.Expect(TK_GT);
+        self._gtExpectGt();
         self._sc0(n, kt);
         self._sc1(n, vt);
       }
@@ -2114,7 +2134,7 @@ pub type Parser = class {
       self._ssv(n, self._tokOff(ti), self._tokLen(ti));  // store "Set"
       if (self.Match(TK_LT) != 0) {
         self._sc0(n, self.ParseType());
-        self.Expect(TK_GT);
+        self._gtExpectGt();
       }
       return n;
     }
@@ -2124,7 +2144,7 @@ pub type Parser = class {
       var n: int64 := self._alloc(NK_TYPE_RINGBUF, ti);
       if (self.Match(TK_LT) != 0) {
         self._sc0(n, self.ParseType());
-        self.Expect(TK_GT);
+        self._gtExpectGt();
       }
       return n;
     }
@@ -2145,7 +2165,7 @@ pub type Parser = class {
       if (gotArray != 0) {
         if (self.Match(TK_LT) != 0) {
           self._sc0(n, self.ParseType());
-          self.Expect(TK_GT);
+          self._gtExpectGt();
         }
         // optionally consume "(size)" in type position: parallel Array<T>(N)
         if (self.Match(TK_LPAREN) != 0) {
@@ -2544,7 +2564,17 @@ pub type Parser = class {
   fn ParsePostfix(): int64 {
     var base: int64 := self.ParsePrimary();
     var stop: int64 := 0;
+    // #3539: Indexglieder je Ausdruck. Jedes `[..]` wird ein Knoten, und sema
+    // laeuft rekursiv darueber; ab 500 wird der Rest ohne Rekursion ueberlesen.
+    var ixGlieder: int64 := 0;
     while (stop == 0) {
+      if (self.Check(TK_LBRACK) != 0 && ixGlieder >= 500) {
+        self._err("Indexkette zu lang (hoechstens 500 Glieder je Ausdruck)"c);
+        self._skipEckige();
+        stop := 1;
+        continue;
+      }
+      if (self.Check(TK_LBRACK) != 0) { ixGlieder += 1; }
       if (self.Check(TK_DOT) != 0) {
         var ti: int64 := self.cur;
         self.Advance();
@@ -2578,11 +2608,8 @@ pub type Parser = class {
           // #3525: `a?.m(x)` -- Methodenaufruf, dessen Empfaenger ein NK_NOT_NULL mit
           // iv 1 ist: die Backends pruefen ihn und ueberspringen den Aufruf bei null.
           // Er wird dafuer zweimal gelesen, also nur Namen/Feldketten.
-          var rk: int64 := base;
-          while (rk >= 0 && self.NKind(rk) == NK_FIELD) { rk := self.NChild0(rk); }
-          if (rk < 0 || self.NKind(rk) != NK_IDENT) {
-            self._err("`?.` mit Methodenaufruf verlangt links eine Variable oder Feldkette (#3525)"c);
-          }
+          // #3596: jeder Empfaenger ist erlaubt; der Codegen wertet einen Nicht-Lesepfad
+          // einmal aus (cg_einmal / _einmalFest).
           self.Advance();
           var sr: int64 := self._alloc(NK_NOT_NULL, sti);
           self._sc0(sr, base);
@@ -2696,15 +2723,12 @@ pub type Parser = class {
           // #3524: `as? Klasse` ist derselbe Cast wie `as` (NK_CAST, iVal 1) und
           // liefert beim Fehltyp null statt abzubrechen -- so gelten Klassen-
           // aufloesung, Layout und Kopierregeln ohne zweite Aufzaehlung.
-          // Eingebaute Ziele bleiben Durchreichen (NK_SAFE_CAST).
+          // #3608: Eingebaute Ziele wandeln wie `x as T` (NK_CAST ohne iVal 1),
+          // nicht mehr durchreichen -- `n as? f64` druckt 3.000000, nicht die Bits.
           var n: int64 := 0;
-          if (_irEingebautId(tnp as pchar, tnl) != 0) {
-            n := self._alloc(NK_SAFE_CAST, ti);
-          } else {
-            _pKetteName(2, tnp, tnl);
-            n := self._alloc(NK_CAST, ti);
-            self._siv(n, 1);
-          }
+          _pKetteName(2, tnp, tnl);
+          n := self._alloc(NK_CAST, ti);
+          if (_irEingebautId(tnp as pchar, tnl) == 0) { self._siv(n, 1); }   // nur Klassenziele: null statt Abbruch
           self._sc0(n, base); self._sc1(n, targetType);
           base := n;
         } else {
@@ -2843,7 +2867,7 @@ pub type Parser = class {
       }
       if (gotArr != 0 && self.Match(TK_LT) != 0) {
         self._sc0(n, self.ParseType());
-        self.Expect(TK_GT);
+        self._gtExpectGt();
       }
       self.Expect(TK_LPAREN);
       self._sc1(n, self.ParseExpr());
@@ -3172,7 +3196,7 @@ pub type Parser = class {
         ttail := ta;
       }
     }
-    self.Expect(TK_GT);
+    self._gtExpectGt();
     return targs;
   }
 
@@ -3193,6 +3217,12 @@ pub type Parser = class {
       self.Advance();
       var n: int64 := self._alloc(NK_RETURN, ti);
       if (self.Check(TK_SEMI) == 0 && self.Check(TK_RBRACE) == 0) {
+        // #3576: In einer Prozedur ist `return` ohne Wert gemeint, wenn das
+        // Ende der Zeile fehlt. Der Wert in der Folgezeile wuerde sonst still
+        // zum Rueckgabewert (Zeilenumbruch ist in Lyx bedeutungslos).
+        if (self._fnOhneRet != 0 && self.TokLine(self.cur) != self.TokLine(ti)) {
+          self._err("`;` fehlt nach `return` -- die Funktion hat keinen Rueckgabetyp, der Wert steht in der Folgezeile"c);
+        }
         self._sc0(n, self.ParseExpr());
       }
       self.Match(TK_SEMI);
@@ -3542,7 +3572,19 @@ pub type Parser = class {
     self._sc1(n, self.ParseBlock());
     if (self.Match(TK_ELSE) != 0) {
       // WP-1.3-A: else if (...) is valid — recursive _parseIf handles its own block check
-      if (self.Check(TK_IF) != 0) { self._sc2(n, self._parseIf()); }
+      if (self.Check(TK_IF) != 0 && self.elseIfDepth >= 500) {
+        // #3539: sema und codegen laufen rekursiv ueber die Kette; ab 100000
+        // Gliedern stuerzte lyxc mit SIGSEGV ab. Der Rest wird ohne Rekursion
+        // ueberlesen, die Meldung bleibt.
+        self._err("else-if-Kette zu lang (hoechstens 500 Glieder)"c);
+        self._skipIfKette();
+        return n;
+      }
+      if (self.Check(TK_IF) != 0) {
+        self.elseIfDepth += 1;
+        self._sc2(n, self._parseIf());
+        self.elseIfDepth -= 1;
+      }
       else {
         // WP-1.3-A: plain else-branch must also be a block { ... }
         if (self.Check(TK_LBRACE) == 0) {
@@ -3767,6 +3809,15 @@ pub type Parser = class {
 
   fn ParseBlock(): int64 {
     var ti: int64 := self.cur;
+    // #3539: Jede Ebene kostet Stapel in ParseBlock/ParseStmt und spaeter in
+    // sema und codegen. Die tiefste Verschachtelung im Bestand (src/, std/) liegt
+    // bei 15 Ebenen; die Grenze gilt wie die der Klammern in ParseExprPrec (500).
+    if (self.blockDepth >= 500) {
+      self._err("Blockverschachtelung zu tief (hoechstens 500 Ebenen)"c);
+      self._skipBraces();
+      return self._alloc(NK_BLOCK, ti);
+    }
+    self.blockDepth += 1;
     self.Expect(TK_LBRACE);
     var n: int64 := self._alloc(NK_BLOCK, ti);
     var head: int64 := -1;
@@ -3798,6 +3849,7 @@ pub type Parser = class {
     }
     self.Expect(TK_RBRACE);
     self._sc0(n, head);
+    self.blockDepth -= 1;
     return n;
   }
 
@@ -3844,9 +3896,12 @@ pub type Parser = class {
     self.Expect(TK_LPAREN);
     self._sc0(n, self._parseParamList());
     self.Expect(TK_RPAREN);
-    if (self.Match(TK_COLON) != 0) { self._sc1(n, self.ParseType()); }
+    var fnOhneRetAlt: int64 := self._fnOhneRet;
+    self._fnOhneRet := 1;
+    if (self.Match(TK_COLON) != 0) { self._sc1(n, self.ParseType()); self._fnOhneRet := 0; }
     if (annoFlags != 0) { self._siv(n, annoFlags); }   // #1261
     self._sc2(n, self.ParseBlock());
+    self._fnOhneRet := fnOhneRetAlt;
     return n;
   }
 
@@ -4129,6 +4184,11 @@ pub type Parser = class {
               self._sc0(fpatNode, fpat);  // inner pattern
               if (fhead == -1) { fhead := fpatNode; ftail := fpatNode; }
               else { self._sn(ftail, fpatNode); ftail := fpatNode; }
+            } else {
+              // #3536: weder Feldname noch `,`/`}` -- ohne Vorschub drehte die
+              // Schleife endlos (`case A { x: 1 ; }`). Laut melden, Token verbrauchen.
+              self._err("Struct-Muster: erwartet ein Feldname, `,` oder `}`"c);
+              self.Advance();
             }
             if (self.Match(TK_COMMA) != 0) { continue; }
             if (self.Check(TK_RBRACE) != 0) { break; }
@@ -4278,6 +4338,28 @@ pub type Parser = class {
     self._sc0(decl, at);
   }
 
+  // #3599: `var a: array := ["ab"]` und `var a := [1.5]`: der Elementtyp steht
+  // im Literal. Ohne ihn las PrintLn(a[i]) ein String-Element als Zahl (die
+  // Adresse) und ein f64-Element als Bitmuster. Ergaenzt wird nur bei
+  // Zeichenketten- und Fliesskomma-Literalen; Ganzzahl-Arrays bleiben wie sie sind.
+  fn _typAusArrayLit(decl: int64) {
+    var init: int64 := self.NChild1(decl);
+    if (init < 0 || self.NKind(init) != NK_ARRAY_LIT) { return; }
+    var tn: int64 := self.NChild0(decl);
+    if (tn >= 0 && (self.NKind(tn) != NK_TYPE_ARRAY || self.NChild0(tn) >= 0)) { return; }
+    var e1: int64 := self.NChild0(init);
+    if (e1 < 0) { return; }
+    var en: pchar := "f64"c;
+    var enl: int64 := 3;
+    if (self.NKind(e1) == NK_LIT_STR) { en := "pchar"c; enl := 5; }
+    else if (self.NKind(e1) != NK_LIT_FLOAT) { return; }
+    var el: int64 := self._alloc(NK_TYPE_NAME, self.cur);
+    self._ssv(el, (en as int64) - (self.src as int64), enl);
+    var at: int64 := self._alloc(NK_TYPE_ARRAY, self.cur);
+    self._sc0(at, el);
+    self._sc0(decl, at);
+  }
+
   fn ParseVarDecl(isPub: int64): int64 {
     var ti: int64 := self.cur;
     self.Advance();
@@ -4313,6 +4395,7 @@ pub type Parser = class {
     else if (self.Match(TK_EQ1) != 0) { self._sc1(n, self.ParseExpr()); }
     self._ansichtTypErgaenzen(n);
     self._typAusNew(n);
+    self._typAusArrayLit(n);
     self._pruefeParallelOhneInit(n);
     self.Match(TK_SEMI);
     return n;
@@ -4406,6 +4489,7 @@ pub type Parser = class {
     self._siv(n, self.NIVal(n) | VAR_FLAG_READONLY);
     self._ansichtTypErgaenzen(n);
     self._typAusNew(n);
+    self._typAusArrayLit(n);
     self._pruefeParallelOhneInit(n);
     self.Match(TK_SEMI);
     return n;
@@ -4574,7 +4658,7 @@ pub type Parser = class {
           ttail := tp2;
         }
       }
-      self.Expect(TK_GT);
+      self._gtExpectGt();
       // Store type params in child3 (c3)
       self._sc3(n, tparams);
     }
@@ -4587,8 +4671,11 @@ pub type Parser = class {
     self.Expect(TK_LPAREN);
     self._sc0(n, self._parseParamList());
     self.Expect(TK_RPAREN);
-    if (self.Match(TK_COLON) != 0) { self._sc1(n, self.ParseType()); }
+    var fnOhneRetAlt: int64 := self._fnOhneRet;
+    self._fnOhneRet := 1;
+    if (self.Match(TK_COLON) != 0) { self._sc1(n, self.ParseType()); self._fnOhneRet := 0; }
     if (self.Check(TK_LBRACE) != 0) { self._sc2(n, self.ParseBlock()); }
+    self._fnOhneRet := fnOhneRetAlt;
     // #2143: generische Funktion mit ihrem Knotenbereich vormerken.
     if (self.NChild3(n) >= 0 && self.NKind(self.NChild3(n)) == NK_TYPE_PARAM) {
       if (self.gfN >= self.gfCap) {
@@ -5398,6 +5485,21 @@ pub type Parser = class {
     return 0;
   }
 
+  // #3575: Unitname = IDENT ( "." IDENT )*. Mehr wird nicht verbraucht, damit ein
+  // fehlendes `;` nach `unit` den Code danach nicht mitfrisst. Gibt den Index des
+  // letzten Namensteils zurueck, -1 ohne Namen.
+  fn _parseUnitName(): int64 {
+    if (self.Check(TK_IDENT) == 0) { return 0 - 1; }
+    var letzter: int64 := self.cur;
+    self.Advance();
+    while (self.Check(TK_DOT) != 0 && self.Peek2() == TK_IDENT) {
+      self.Advance();
+      letzter := self.cur;
+      self.Advance();
+    }
+    return letzter;
+  }
+
   fn _parseExternDecl(): int64 {
     var ti: int64 := self.cur;
     self.Advance();
@@ -5477,8 +5579,11 @@ pub type Parser = class {
     var sig_depth:    int64 := 0;    // Klammertiefe
     var sig_inParams: int64 := 0;    // innerhalb äußerster ()
     var sig_pastLink: int64 := 0;    // nach 'link' Keyword nicht mehr scannen
+    // #3575: Die Deklaration endet mit dem Linkstring, `;` ist optional (#3514).
+    // Ohne diesen Abbruch fraß der Scan alles bis zum naechsten `;`.
+    var sig_linkEnde: int64 := 0;
 
-    while (self.Check(TK_SEMI) == 0 && self.Check(TK_EOF) == 0) {
+    while (self.Check(TK_SEMI) == 0 && self.Check(TK_EOF) == 0 && sig_linkEnde == 0) {
       var tk: int64 := self.TokKind(self.cur);
 
       // Signatur-Scan (nur vor 'link')
@@ -5587,8 +5692,22 @@ pub type Parser = class {
         if (sLen >= 2) {
           self._sc3(n, ((sLen - 2) << 32) | (sOff + 1));
         }
+        if (sig_pastLink != 0) { sig_linkEnde := 1; }
       }
       self.Advance();
+    }
+    // Hinter dem Linkstring stehen noch `grant`/`restrict` -- mitlesen, sonst
+    // waeren sie eine unerwartete Deklaration (Faehigkeiten: Liste oder Pfad).
+    while (sig_linkEnde != 0 && self.Check(TK_IDENT) != 0
+           && (self._tokTextEq(self.cur, "grant"c) != 0 || self._tokTextEq(self.cur, "restrict"c) != 0)) {
+      self.Advance();
+      if (self.Check(TK_LBRACK) != 0) {
+        while (self.Check(TK_RBRACK) == 0 && self.Check(TK_EOF) == 0) { self.Advance(); }
+        self.Expect(TK_RBRACK);
+      } else {
+        self.Expect(TK_IDENT);
+        while (self.Match(TK_DOT) != 0) { self.Advance(); }
+      }
     }
     // #1179: ebnf.md Abschnitt 6 fuehrt die link-Klausel als PFLICHTteil einer
     // externen Deklaration. Der Parser nahm sie auch ohne an — und dann wurde
@@ -5611,6 +5730,36 @@ pub type Parser = class {
                    | (sig_fmask << 32) | (sig_fret << 48) | (sig_iret << 50) | (sig_fweit << 53));
     self.Match(TK_SEMI);
     return n;
+  }
+
+  // #3539: Ueberschuessige else-if-Glieder ohne Rekursion ueberlesen. Steht ab
+  // dem aktuellen Token `if (...) { ... }`, danach optional `else if` oder `else`.
+  fn _skipIfKette() {
+    while (true) {
+      if (self.Check(TK_IF) != 0) { self.Advance(); }
+      while (self.Check(TK_LBRACE) == 0 && self.Check(TK_EOF) == 0) { self.Advance(); }
+      self._skipBraces();
+      if (self.Check(TK_ELSE) == 0) { return; }
+      self.Advance();
+      if (self.Check(TK_IF) == 0) {
+        if (self.Check(TK_LBRACE) != 0) { self._skipBraces(); }
+        return;
+      }
+    }
+  }
+
+  // #3539: Ueberschuessige Indexglieder `[ ... ]` ohne Rekursion ueberlesen.
+  fn _skipEckige() {
+    while (self.Check(TK_LBRACK) != 0) {
+      self.Advance();
+      var tiefe: int64 := 1;
+      while (tiefe > 0 && self.Check(TK_EOF) == 0) {
+        var k: int64 := self.Peek();
+        if (k == TK_LBRACK) { tiefe := tiefe + 1; }
+        else if (k == TK_RBRACK) { tiefe := tiefe - 1; }
+        self.Advance();
+      }
+    }
   }
 
   fn _skipBraces() {
@@ -6035,7 +6184,7 @@ pub type Parser = class {
         else if (k == TK_STATIC) { decl := self.ParseStaticDecl(isPub); }
         else if (k == TK_UNIT) {
           self.Advance();
-          while (self.Peek() != TK_SEMI && self.Peek() != TK_EOF) { self.Advance(); }
+          self._parseUnitName();
           self.Match(TK_SEMI);
         }
         else {
@@ -6567,7 +6716,7 @@ pub type Parser = class {
       cnt += 1;
       if (self.Match(TK_COMMA) == 0) { break; }
     }
-    self.Expect(TK_GT);
+    self._gtExpectGt();
     if (cnt == 0) { self._err("#2134: leere Typparameterliste"c); return 0 - 1; }
     if (self.gtN >= self.gtCap) {
       var nc: int64 := self.gtCap * 2;
@@ -6971,6 +7120,97 @@ pub type Parser = class {
     var t: int64 := self.rootHead;
     while (self.NNext(t) >= 0) { t := self.NNext(t); }
     self._sn(t, base);
+  }
+
+  // #3584: Array-Aliase EINER ANDEREN Unit (`pub type T = int64[3]`) in diese
+  // Unit einsetzen. rv ist das Register der Quell-Unit (GvRegistriere); Knoten
+  // und Namen liegen dort in Arena und Quelltext der Quelle. Die Nennung wird
+  // wie in _arrayAliaseEinsetzen umgestellt, ihr Array-Kind aber aus KOPIEN der
+  // Teilbaeume (Element, Groesse) -- Namen zeigen als Versatz zu self.src weiter
+  // auf den Quelltext der Quelle (wie _gtKlonAus). Eine eigene Deklaration
+  // gleichen Namens gewinnt; nicht-pub Aliase sind nicht sichtbar.
+  // Gibt die Anzahl umgestellter Nennungen zurueck.
+  fn GtAliasEinhaengen(rv: int64): int64 {
+    var sN: int64 := peek64(rv + 16);
+    var sS: int64 := peek64(rv + 24);
+    var sNc: int64 := peek64(rv + 80);
+    var cnt: int64 := 0;
+    var d: int64 := 0;
+    while (d < sNc && self.hadError == 0) {
+      var sd: int64 := sN + d * PARSER_NODE_SIZE;
+      var sz: int64 := peek64(sd + NODE_OFF_C0);
+      if (peek64(sd) == NK_TYPE_DECL && (peek64(sd + NODE_OFF_IVAL) & 2) != 0
+          && peek64(sd + NODE_OFF_ISPUB) != 0 && sz >= 0) {
+        var zk: int64 := peek64(sN + sz * PARSER_NODE_SIZE);
+        if (zk == NK_TYPE_ARRAY || zk == NK_TYPE_ARRAY_FIXED) {
+          var an: pchar := (sS + peek64(sd + NODE_OFF_SVAL)) as pchar;
+          var al: int64 := peek64(sd + NODE_OFF_SLEN);
+          if (self._aliasLokal(an, al) == 0) {
+            cnt += self._aliasEinsetzen(an, al, sN, sS, sz);
+          }
+        }
+      }
+      d += 1;
+    }
+    return cnt;
+  }
+
+  fn _aliasLokal(an: pchar, al: int64): int64 {
+    var i: int64 := 0;
+    while (i < self.nodeCount) {
+      var k: int64 := self.NKind(i);
+      if ((k == NK_TYPE_DECL || k == NK_STRUCT_DECL) && self._gtSeq(self.NSVal(i), self.NSLen(i), an, al) != 0) {
+        return 1;
+      }
+      i += 1;
+    }
+    return 0;
+  }
+
+  // Alle Nennungen `an` (ohne Typargumente) auf den Array-Knoten z der Quelle
+  // umstellen. Nur die Knoten bis zur Zaehlung vor dem Einsetzen werden geprueft,
+  // die Kopien selbst nicht.
+  fn _aliasEinsetzen(an: pchar, al: int64, sN: int64, sS: int64, z: int64): int64 {
+    var cnt: int64 := 0;
+    var nmax: int64 := self.nodeCount;
+    var n: int64 := 0;
+    while (n < nmax) {
+      if (self.NKind(n) == NK_TYPE_NAME && self.NChild1(n) < 0
+          && self._gtSeq(self.NSVal(n), self.NSLen(n), an, al) != 0) {
+        var zs: int64 := sN + z * PARSER_NODE_SIZE;
+        var nullbar: int64 := self.NIVal(n) & 1;
+        var c0: int64 := self._aliasKlon(sN, sS, peek64(zs + NODE_OFF_C0));
+        var c1: int64 := self._aliasKlon(sN, sS, peek64(zs + NODE_OFF_C1));
+        poke64(self._noff(n), peek64(zs));
+        self._sc0(n, c0);
+        self._sc1(n, c1);
+        self._siv(n, peek64(zs + NODE_OFF_IVAL) | nullbar);
+        cnt += 1;
+      }
+      n += 1;
+    }
+    return cnt;
+  }
+
+  // Kopie des Teilbaums idx aus der Arena sN (Quelltext sS) in diese Arena.
+  // -1 bleibt -1. Knoten-Kinder werden rekursiv kopiert.
+  fn _aliasKlon(sN: int64, sS: int64, idx: int64): int64 {
+    if (idx < 0) { return 0 - 1; }
+    var s: int64 := sN + idx * PARSER_NODE_SIZE;
+    var ni: int64 := self._alloc(NK_INVALID, 0);
+    var d: int64 := self._noff(ni);
+    memcpy(d, s, PARSER_NODE_SIZE);
+    poke64(d + NODE_OFF_NEXT, 0 - 1);
+    if (peek64(d + NODE_OFF_SLEN) > 0) {
+      poke64(d + NODE_OFF_SVAL, peek64(s + NODE_OFF_SVAL) + sS - (self.src as int64));
+    }
+    var f: int64 := NODE_OFF_C0;
+    while (f <= NODE_OFF_C3) {
+      var c: int64 := self._aliasKlon(sN, sS, peek64(s + f));
+      poke64(self._noff(ni) + f, c);
+      f += 8;
+    }
+    return ni;
   }
 
   // Fremdnennungen aus dem Register, die diese Wurzel-Unit betreffen:
@@ -7849,7 +8089,8 @@ pub type Parser = class {
   // jede Nennung hier EINMAL durch den Array-Knoten des Alias ersetzt. Laeuft,
   // bis sich nichts mehr aendert (Alias auf Alias); ein Kreis hat keinen
   // Array-Koerper und bleibt stehen.
-  // shortcut: nur Aliase DERSELBEN Unit -- der Parser kennt die Importe nicht.
+  // Aliase DERSELBEN Unit. Aliase importierter Units setzt GtAliasEinhaengen ein
+  // (#3584, aus sema nach jedem Import).
   fn _arrayAliaseEinsetzen() {
     var weiter: int64 := 1;
     while (weiter != 0) {
@@ -8343,16 +8584,12 @@ pub type Parser = class {
         // sieht, und wäre allein nicht übersetzbar.
         if (self._unitNameLen == 0 && self.TokKind(self.cur) == TK_IDENT) {
           self._unitNameOff := self._tokOff(self.cur);
-          var letzterTok: int64 := self.cur;
-          while (self.Peek() != TK_SEMI && self.Peek() != TK_EOF) {
-            letzterTok := self.cur;
-            self.Advance();
-          }
           // Der Name kann punktiert sein (`std.semarti.wert`): die Länge
           // reicht vom ersten Bezeichner bis zum Ende des letzten.
+          var letzterTok: int64 := self._parseUnitName();
           self._unitNameLen := (self._tokOff(letzterTok) + self._tokLen(letzterTok)) - self._unitNameOff;
         } else {
-          while (self.Peek() != TK_SEMI && self.Peek() != TK_EOF) { self.Advance(); }
+          self._parseUnitName();
         }
         self.Match(TK_SEMI);
       }

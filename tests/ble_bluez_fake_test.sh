@@ -101,10 +101,20 @@ def gatt_client(sender):
     sys.stdout.flush()
     os._exit(0)
 
+def stoer(conn, ziel):
+    # Unicast-Signal an den Lyx-Absender VOR der Antwort: so kommt es im Strom vor der Antwort an
+    # (#3622). Ein Client, der die erste Nachricht als Antwort liest, liest dann das Signal.
+    m = dbus.lowlevel.SignalMessage("/org/bluez/hci0", "org.freedesktop.DBus.Properties", "PropertiesChanged")
+    m.set_destination(ziel)
+    m.append("org.bluez.Adapter1", dbus.Dictionary({}, signature="sv"), dbus.Array([], signature="s"),
+             signature="sa{sv}as")
+    conn.send_message(m)
+
 class Bluez(dbus.service.Object):
-    @dbus.service.method("org.bluez.LEAdvertisingManager1", in_signature="oa{sv}")
-    def RegisterAdvertisement(self, path, opts):
+    @dbus.service.method("org.bluez.LEAdvertisingManager1", in_signature="oa{sv}", sender_keyword="sender")
+    def RegisterAdvertisement(self, path, opts, sender=None):
         ADV.add(str(path))
+        stoer(self.connection, sender)
         log("ADV_REG %s" % path)
 
     @dbus.service.method("org.bluez.LEAdvertisingManager1", in_signature="o")
@@ -112,10 +122,15 @@ class Bluez(dbus.service.Object):
         ADV.discard(str(path))
         log("ADV_UNREG %s remaining=%d" % (path, len(ADV)))
 
-    @dbus.service.method("org.bluez.GattManager1", in_signature="oa{sv}", sender_keyword="sender")
-    def RegisterApplication(self, path, opts, sender=None):
+    # Antwort verzoegert (300 ms): der Client schickt seine Aufrufe, waehrend Lyx noch auf die
+    # Antwort wartet. Ohne Stapel gingen sie dann verloren (#3622, deterministisch).
+    @dbus.service.method("org.bluez.GattManager1", in_signature="oa{sv}", sender_keyword="sender",
+                         async_callbacks=("reply_handler", "error_handler"))
+    def RegisterApplication(self, path, opts, reply_handler, error_handler, sender=None):
         log("GATT_REG %s" % path)
+        stoer(self.connection, sender)
         threading.Thread(target=gatt_client, args=(sender,), daemon=True).start()
+        GLib.timeout_add(300, lambda: (reply_handler(), False)[1])
 
 bus = dbus.bus.BusConnection(ADDR, mainloop=None)
 name = dbus.service.BusName("org.bluez", bus=bus)
@@ -174,7 +189,8 @@ for _ in $(seq 1 40); do grep -q '^DONE' "$TMP/fake.log" 2>/dev/null && break; s
 log="$(cat "$TMP/fake.log" 2>/dev/null)"
 
 # 1) Werbung: registriert, dann vom Fake entfernt
-printf '%s\n' "$log" | grep -q '^ADV_UNREG /com/lyx/adv remaining=0$' && printf '%s\n' "$got" | grep -q '^unreg=0$' \
+printf '%s\n' "$log" | grep -q '^ADV_UNREG /com/lyx/adv remaining=0$' && printf '%s\n' "$got" | grep -q '^reg=0$' \
+  && printf '%s\n' "$got" | grep -q '^unreg=0$' \
   && ok "BleAdvertisementUnregister: UnregisterAdvertisement kommt an, Werbung aus dem Baum entfernt, Ruckgabe 0" \
   || nok "BleAdvertisementUnregister: Fake-Log [$(printf '%s' "$log" | grep ADV | tr '\n' ' ')], Lyx [$(printf '%s' "$got" | grep unreg=)]"
 
@@ -193,7 +209,7 @@ printf '%s\n' "$log" | grep -q '^W1 ok$' && printf '%s\n' "$log" | grep -q '^R1b
 printf '%s\n' "$log" | grep -q '^R9 org.freedesktop.DBus.Error.UnknownObject$' \
   && ok "GATT unbekannte Charakteristik (char9): Fehlerantwort UnknownObject" \
   || nok "GATT char9: [$(printf '%s' "$log" | grep '^R9')]"
-printf '%s\n' "$got" | grep -q '^h=1$' && [ "$(printf '%s\n' "$got" | grep -c '^h=1$')" -eq 4 ] \
+printf '%s\n' "$got" | grep -q '^gatt=0$' && printf '%s\n' "$got" | grep -q '^h=1$' && [ "$(printf '%s\n' "$got" | grep -c '^h=1$')" -eq 4 ] \
   && printf '%s\n' "$got" | grep -q '^h=2$' && printf '%s\n' "$got" | grep -q '^h=-1$' \
   && ok "GATT-Ruckgaben je Aufruf: Read 1, Write 2, unbekannt -1" \
   || nok "GATT-Ruckgaben: [$(printf '%s' "$got" | tr '\n' ' ')]"

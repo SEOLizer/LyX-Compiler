@@ -42,6 +42,15 @@ fn main(): int64 {
   return 0;
 }
 LYX
+# d.lyx: direkter Aufruf des privaten Namens aus dem Hauptprogramm -- der Rueckfall
+# gilt nur im Rumpf einer Vorlagenklasse, also bleibt auch dieser Aufruf ein Fehler.
+cat > "$TMP/d.lyx" <<'LYX'
+import vl;
+fn main(): int64 {
+  PrintLn(StrFromInt(geheim(1)));
+  return 0;
+}
+LYX
 cat > "$TMP/n.lyx" <<'LYX'
 import vl;
 fn main(): int64 {
@@ -54,7 +63,7 @@ SOLL="104|7|"
 for t in linux arm64 riscv; do
   case $t in linux) tg=""; run=();; arm64) tg="--target=arm64"; run=("$QEMU_ARM64");; riscv) tg="--target=riscv64"; run=("$QEMU_RISCV64");; esac
   T="$TMP/$t"; mkdir -p "$T"
-  cp "$TMP/u/vl.lyx" "$TMP/p.lyx" "$TMP/n.lyx" "$T/"
+  cp "$TMP/u/vl.lyx" "$TMP/p.lyx" "$TMP/n.lyx" "$TMP/d.lyx" "$T/"
   if ! "$LYXC" --std-path="$ROOT" $tg --with-objcode --compile-unit "$TMP/u/vl.lyx" -o "$T/vl.lyu" >"$T/b.log" 2>&1; then
     nok "[$t] .lyu-Bau scheitert: $(grep -h -m1 -i error "$T/b.log")"; continue
   fi
@@ -71,6 +80,9 @@ for t in linux arm64 riscv; do
   if ( cd "$T/l" && "$LYXC" --std-path="$ROOT" $tg n.lyx -o "$T/l/n.bin" ) >"$T/n.log" 2>&1; then
     nok "[$t] ungenannter privater Name ist aus der .lyu sichtbar"
   else ok "[$t] ungenannter privater Name bleibt unsichtbar"; fi
+  if ( cd "$T/l" && "$LYXC" --std-path="$ROOT" $tg d.lyx -o "$T/l/d.bin" ) >"$T/d.log" 2>&1; then
+    nok "[$t] direkter Aufruf des privaten Namens aus main uebersetzt"
+  else ok "[$t] direkter Aufruf des privaten Namens aus main bleibt Fehler"; fi
 done
 
 echo "$PASS PASS, $FAIL FAIL"

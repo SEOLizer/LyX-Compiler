@@ -1048,7 +1048,7 @@ pub fn _irUebernehmeLyu(irMod: int64, d: int64, size: int64, labelBase: int64,
   var abschnittVer: int64 := _irU32(d, p); p := p + 4;
   // #2538: Fassung 2. Die Zahl steht in lyu_writer als LYU_IR_VER -- zwei
   // Aufzaehlungen derselben Sache, beide muessen mit.
-  if (abschnittVer != 3) {
+  if (abschnittVer != 4) {
     // Eine Fassung, die dieser Compiler nicht kennt, wird NICHT geraten.
     EPrintStr("lyxc: .lyu: unbekannte Fassung des IR-Abschnitts: "c);
     EPrintInt(abschnittVer);
@@ -1575,6 +1575,9 @@ pub type IRLower = class {
   // erzeugen — die Knotenarena gehoert dem Parser —, deshalb eine Spalte
   // neben localTypeBuf. Sie waechst MIT ihr (siehe _regLocal).
   localF64Buf: int64;
+  // #3610: Merkwert "vorzeichenlos 64 Bit" je Local OHNE Typangabe (`var x := BIG`).
+  // Spalte neben localF64Buf, waechst mit ihr (siehe _regLocal).
+  localU64Buf: int64;
   // ARM64-OOP statische Methoden: in einer Methode = 1 (self belegt Slot 0, explizite
   // Params verschieben sich um +1), sonst 0. curMethodClassType = NK_TYPE_NAME-Node der
   // umgebenden Klasse (für `self.field`-Auflösung) oder -1.
@@ -1878,6 +1881,12 @@ pub type IRLower = class {
   // Funktionen zweier Units auf einen Eintrag.
   irUnitTag:    int64;
   irUnitTagLen: int64;
+  // #3607 (Rest): private Namen der importierten .lyu-Units aus deren Symboltabelle
+  // (32 Byte je Eintrag: Name, Laenge, Marke, Markenlaenge) -- spiegelbildlich zu
+  // cgLyuPrivBuf auf x86 (codegen_x86.lyx, cg_lyuPrivAlt).
+  irLyuPrivBuf: int64;
+  irLyuPrivN: int64;
+  irMarkAlles: int64;   // #3607: 1 beim --compile-unit (Marke fuer private Klassen mit Methoden)
   irModHead:    int64;
   irAliasRuf:   int64;   // #3442/#3479: Importlisten-Eintrag+1, solange ein Namensraum-Aufruf die Vorgaben sucht
   // Die privaten Funktionsnamen dieser Unit (je 16 B: Zeiger, Laenge), einmal
@@ -2007,6 +2016,7 @@ pub type IRLower = class {
     self.localNameBuf := alloc(32 * 24);
     self.localTypeBuf := alloc(32 * 8);
     self.localF64Buf := alloc(32 * 8);   // #2287
+    self.localU64Buf := alloc(32 * 8);   // #3610
     self.localNameCnt := 0;
     self.methodParamBase    := 0;
     self.curMethodClassType := 0 - 1;
@@ -2153,6 +2163,8 @@ self.irAliasRuf := 0;
     self.modInitBuf := alloc(self.modInitCap * 16);
     self.modInitN := 0;
     self.irResListe := alloc(24);   // #1971
+    self.irLyuPrivBuf := alloc(8192 * 32);   // #3607 (Rest): s. irLyuPrivBuf
+    self.irLyuPrivN := 0;
     poke64(self.irResListe, 0); poke64(self.irResListe + 8, 0); poke64(self.irResListe + 16, 0);
     self.irResAktiv := 0;
     self.irResGlob := 0 - 1;
@@ -3451,6 +3463,23 @@ self.irAliasRuf := 0;
     return 0;
   }
 
+  // #3596: Lesepfad ohne Nebenwirkung (Name, Feld, Element mit Name/Ganzzahl, `!`).
+  // Dieselbe Regel wie _nurLesbarePfad (Parser) und cg_nurLesbar (x86).
+  fn _nurLesbar(ni: int64): int64 {
+    if ni < 0 { return 0; }
+    var k: int64 := self.nodeKind(ni);
+    if k == NK_IDENT { return 1; }
+    if k == NK_FIELD || k == NK_NOT_NULL { return self._nurLesbar(self.nodeC0(ni)); }
+    if k == NK_INDEX {
+      var ix: int64 := self.nodeC1(ni);
+      if ix < 0 { return 0; }
+      var ik: int64 := self.nodeKind(ix);
+      if ik != NK_IDENT && ik != NK_LIT_INT { return 0; }
+      return self._nurLesbar(self.nodeC0(ni));
+    }
+    return 0;
+  }
+
   fn _einmalMerken(ni: int64) {
     if (self._hatAufruf(ni) == 0) { return; }
     if (self.emN >= 16) {
@@ -3780,7 +3809,26 @@ self.irAliasRuf := 0;
         var sres: int64 := self.allocTemp();
         self.irAddInstrDirect(IRO_STORE_LOCAL, sres, self._konst(0), -1, 0);
         var send: int64 := self.genLabel();
-        var sb: int64 := self.lowerExpr(self.nodeC0(sr));
+        var sbase: int64 := self.nodeC0(sr);
+        // #3596: kein Lesepfad (`f()?.m()`): einmal auswerten, der Aufruf liest
+        // den Wert ueber die Einmal-Tabelle (emTab, wie #3515).
+        if self._nurLesbar(sbase) == 0 {
+          var emMarkeS: int64 := self.emN;
+          var sb0: int64 := self.lowerExpr(sbase);
+          if self.emTab == 0 { self.emTab := alloc(16 * 16); }
+          if self.emN >= 16 {
+            EPrintStrLn("ir_lower error: mehr als 16 Aufrufe im Ziel einer Verbundzuweisung (#3515)"c);
+            exit(1);
+          }
+          poke64(self.emTab + self.emN * 16, sbase);
+          poke64(self.emTab + self.emN * 16 + 8, sb0);
+          self.emN += 1;
+          self.irAddInstrDirect(IRO_BR_FALSE, -1, sb0, -1, send);
+          var sdN: int64 := self.lowerCall(expr);
+          self.emN := emMarkeS;
+          return _irSicherEnde(self, sdN, sres, send);
+        }
+        var sb: int64 := self.lowerExpr(sbase);
         self.irAddInstrDirect(IRO_BR_FALSE, -1, sb, -1, send);
         var sd: int64 := self.lowerCall(expr);
         return _irSicherEnde(self, sd, sres, send);
@@ -4091,6 +4139,20 @@ self.irAliasRuf := 0;
   //   5. Die eingebauten Gleitkommaquellen — nur, wenn keine
   //      Benutzerfunktion den Namen traegt (dann gilt 1.).
   // Was keiner dieser Wege kennt, ist hier "nicht f64" — wie bisher.
+  // #3606: Ist der Rueckgabetyp der Funktion `d` aus Importeintrag `m` ein Gleitkomma-Typ?
+  // Der Typknoten liegt in der Knotentabelle der Unit, also dort lesen.
+  fn _importRetF64(d: int64, m: int64): int64 {
+    var svS: pchar := self.src; var svN: int64 := self.nodes; var svC: int64 := self.nodeCount;
+    self.src       := peek64(self.impLstSrc + m * 8) as pchar;
+    self.nodes     := peek64(self.impLstNodes + m * 8);
+    self.nodeCount := peek64(self.impLstCnt + m * 8);
+    var r: int64 := 0;
+    var rt: int64 := self.nodeC1(d);
+    if rt >= 0 && self.nodeKind(rt) == NK_TYPE_NAME { r := self._istGleitTypName(self.nodeSVal(rt), self.nodeSLen(rt)); }
+    self.src := svS; self.nodes := svN; self.nodeCount := svC;
+    return r;
+  }
+
   fn _f64Herkunft(nd: int64): int64 {
     var k: int64 := self.nodeKind(nd);
     var tn: int64 := self._exprTypeNode(nd);
@@ -4117,6 +4179,21 @@ self.irAliasRuf := 0;
       return r;
     }
     if k != NK_CALL { return 0; }
+    // #3606: `alias.f(..)` ist kein Klassenaufruf. Der Rueckgabetyp steht in der
+    // Funktionsdeklaration der aliasierten Unit (Importliste, wie _importFnDecl).
+    var alRecv: int64 := self.nodeC0(nd);
+    if alRecv >= 0 && self.nodeKind(alRecv) == NK_IDENT {
+      var alImp: int64 := self._irImportAlias(self.nodeSVal(alRecv), self.nodeSLen(alRecv));
+      if alImp >= 0 {
+        var alM: int64 := self._irImportEintrag(self.nodeSVal(alImp) as int64, self.nodeSLen(alImp));
+        if alM >= 0 {
+          var alBox: int64 := alloc(8);
+          var alD: int64 := self._importFnDecl(self.nodeSVal(nd), self.nodeSLen(nd), alM, alBox);
+          free(alBox, 8);
+          if alD >= 0 { return self._importRetF64(alD, alM); }
+        }
+      }
+    }
     if self._exprKlasse(nd) != 0 { return self._istGleitTypName(self._ekP, self._ekL); }
     var cp: pchar := self.nodeSVal(nd);
     var cl: int64 := self.nodeSLen(nd);
@@ -6728,6 +6805,15 @@ self.irAliasRuf := 0;
     // vorhandene Stelle unten — sie fuellt auch die nicht genannten
     // Vorgabewerte (WP-MEM-05). Ein eigener Aufrufzweig daneben waere die
     // zweite Stelle, die man beim naechsten Mal vergisst nachzuziehen.
+    // #3607 (Rest): Vorlagenrumpf ruft eine private Funktion seiner .lyu -- ohne
+    // eigene Funktion gleichen Namens auf die Marke umbenennen (s. _irLyuPrivAlt).
+    if nlTreffer < 0 && nlLokal == 0 && self._irInVorlage()
+        && self._findFuncIdxStill(fname, fnlen) < 0 {
+      var altLc: int64 := alloc(8);
+      var altP: int64 := self._irLyuPrivAlt(fname, fnlen, altLc);
+      if altP != 0 { fname := altP as pchar; fnlen := peek64(altLc); }
+      free(altLc, 8);
+    }
     var fbUserBuf: int64 := peek64(self.ir + IR_MOD_OFF_FUNCBUF);
     var fbUserStr: int64 := peek64(self.ir + IR_MOD_OFF_STRBUF);
     var fbUserCnt: int64 := peek64(self.ir + IR_MOD_OFF_FUNCLEN);
@@ -11299,7 +11385,9 @@ self.irAliasRuf := 0;
       var szf: int64 := 8;
       if arg0 >= 0 {
         var szDecl: int64 := self._findTypeDecl(self.nodeSVal(arg0), self.nodeSLen(arg0));
-        if szDecl >= 0 { var ts: int64 := self._typeSizeOf(szDecl); if ts > 0 { szf := ts; } }
+        var szBw: int64 := BuiltinTypBreite(self.nodeSVal(arg0), self.nodeSLen(arg0));   // #3574
+        if szBw > 0 { szf := szBw; }
+        else if szDecl >= 0 { var ts: int64 := self._typeSizeOf(szDecl); if ts > 0 { szf := ts; } }
         else {
           // #2014: Typ aus einem anderen Modul (oder einer .lyu) — dieselbe
           // Rechnung im Kontext seines Moduls statt still 8.
@@ -12904,6 +12992,43 @@ self.irAliasRuf := 0;
     poke64(self.localF64Buf + (self.localNameCnt - 1) * 8, 1);
   }
 
+  // #3610: Hat ein Startwert ohne Typangabe den Typ uint64? Dieselben Faelle wie
+  // cg_isU64Expr in codegen_x86.lyx: Arithmetik und Bitoperationen (70-74, 90, 91,
+  // 93, 94) fragen die Operanden, sonst gilt der ermittelte Typ (Local, Konstante,
+  // Cast, Aufruf, Feld, Element). Vergleiche (79-84) sind bool und zaehlen nicht.
+  fn _irIstU64Init(nd: int64): int64 {
+    if nd < 0 { return 0; }
+    if self.nodeKind(nd) == NK_NOT_NULL { return self._irIstU64Init(self.nodeC0(nd)); }
+    if self.nodeKind(nd) == NK_BINOP {
+      var op: int64 := self.nodeIVal(nd);
+      var arith: int64 := 0;
+      if (op >= 70 && op <= 74) || op == 90 || op == 91 || op == 93 || op == 94 { arith := 1; }
+      if arith == 0 { return 0; }
+      if self._irIstU64Init(self.nodeC0(nd)) != 0 { return 1; }
+      return self._irIstU64Init(self.nodeC1(nd));
+    }
+    if self._irVorzeichenlos(nd) == 2 { return 1; }
+    var tn: int64 := self._exprTypeNode(nd);
+    if tn < 0 || self.nodeKind(tn) != NK_TYPE_NAME { return 0; }
+    var tp: pchar := self.nodeSVal(tn);
+    var tl: int64 := self.nodeSLen(tn);
+    if self.seq(tp, tl, "u64", 3) || self.seq(tp, tl, "uint64", 6) { return 1; }
+    return 0;
+  }
+
+  // #3610: Ist dieses Local ohne Typangabe als uint64 vermerkt? Dieselbe Spalten-
+  // Lage wie _localIstF64; _irVorzeichenlos fragt beides ab.
+  fn _localIstU64(idp: pchar, idl: int64): int64 {
+    var li: int64 := self._localIdx(idp, idl);
+    if li < 0 { return 0; }
+    return peek64(self.localU64Buf + li * 8);
+  }
+
+  fn _regLocalU64() {
+    if self.localNameCnt <= 0 { return; }
+    poke64(self.localU64Buf + (self.localNameCnt - 1) * 8, 1);
+  }
+
   fn _localTypeNode(idp: pchar, idl: int64): int64 {
     var idPtrL: int64 := (idp) as int64;
     var liT: int64 := self._localIdx(idp, idl);
@@ -13559,6 +13684,21 @@ self.irAliasRuf := 0;
     if (self.nodeIVal(d) & (2 | 32)) != 0 { return; }
     var nl: int64 := self.nodeSLen(d);
     if self._tregFind(self.nodeSVal(d), nl) < 0 { return; }
+    self._irTypUmbEintragen(d, unitP, unitL);
+  }
+
+  // #3607 (Rest): wie _irTypUmbMerke, aber OHNE Kollisionspruefung -- eine private
+  // Klasse mit Methoden einer .lyu (beim Uebersetzen und als Deklaration beim
+  // Einbinden) traegt die Marke immer, weil ihre Marken im Abbild fest sind.
+  fn _irTypUmbMerkeAlles(d: int64, unitP: int64, unitL: int64) {
+    if unitP == 0 || self.irTypUmbN >= 256 { return; }
+    if self.nodeIsPub(d) != 0 || self.nodeC1(d) < 0 { return; }
+    if (self.nodeIVal(d) & (2 | 32)) != 0 { return; }
+    self._irTypUmbEintragen(d, unitP, unitL);
+  }
+
+  fn _irTypUmbEintragen(d: int64, unitP: int64, unitL: int64) {
+    var nl: int64 := self.nodeSLen(d);
     var neu: int64 := alloc(unitL + 1 + nl + 1);
     memcpy(neu, unitP, unitL);
     poke8(neu + unitL, 35);   // '#'
@@ -14108,6 +14248,11 @@ self.irAliasRuf := 0;
       var d2: int64 := self.allocTemp();
       self.irAddInstrDirect(IRO_FTOI, d2, src, -1, 0);     // f64 → int (Trunkierung)
       return self._schmalKuerzen(d2, self._genSubst(tt));
+    }
+    // #3567: `x as bool` ist (x != 0) -- fuer jede Ganzzahlbreite. Vorher kuerzte
+    // der Weg unten auf die Breite eines bool (256 -> 0) bzw. liess den Wert stehen.
+    if tt >= 0 && self.nodeKind(tt) == NK_TYPE_NAME && self.seq(self.nodeSVal(tt), self.nodeSLen(tt), "bool", 4) {
+      return self._t1Rechnung(IRO_CMP_NEQ, src, self._konst(0));
     }
     return self._schmalKuerzen(src, self._genSubst(tt));   // int → int / ptr-cast
   }
@@ -14822,6 +14967,10 @@ self.irAliasRuf := 0;
         // Typknoten (`var d1 := dreifach(3)`)
         else if self.nodeKind(vdInit) == NK_CALL { vdTyp := self._clErgebnisTyp(vdInit); }
       }
+      // #3610: die Vorzeichenfrage des Startwerts VOR dem Eintragen, sonst
+      // koennte ein gleichnamiges altes Local die Antwort geben.
+      var vdU64: int64 := 0;
+      if (vdTyp < 0 && vdInit >= 0) { vdU64 := self._irIstU64Init(vdInit); }
       self._regLocal(peek64(self.nodeOff(stmt) + NODE_OFF_SVAL), self.nodeSLen(stmt), vdSlot, vdTyp);
       // #2287: Ohne Typangabe den Gleitkommafall vermerken. _isF64Expr kennt
       // die eingebauten Quellen (sqrt, peekf64, peek32f, fAdd…) schon; ohne
@@ -14830,6 +14979,7 @@ self.irAliasRuf := 0;
       if (vdTyp < 0 && vdInit >= 0) {
         if (self._isF64Expr(vdInit) != 0) { self._regLocalF64(); }
       }
+      if (vdU64 != 0) { self._regLocalU64(); }   // #3610
       self._clVarMerken(stmt, vdSlot);   // #2108: Satz oder duenner Zeiger?
     }
     // #2020: eine verschachtelte `fn` als Anweisung. Hier entsteht NICHTS —
@@ -15588,6 +15738,9 @@ self.irAliasRuf := 0;
       var fb: int64 := alloc(nc * 8);        // #2287: dieselbe Groesse, dasselbe Wachsen
       memcpy(fb, self.localF64Buf, self.localNameCnt * 8);
       self.localF64Buf := fb;
+      var ub: int64 := alloc(nc * 8);        // #3610: dieselbe Groesse, dasselbe Wachsen
+      memcpy(ub, self.localU64Buf, self.localNameCnt * 8);
+      self.localU64Buf := ub;
       self.localNameCap := nc;
     }
     var rec: int64 := self.localNameBuf + self.localNameCnt * 24;
@@ -15596,6 +15749,7 @@ self.irAliasRuf := 0;
     poke64(rec + LOCAL_REC_OFF_SLOT, slot);
     poke64(self.localTypeBuf + self.localNameCnt * 8, typNi);
     poke64(self.localF64Buf + self.localNameCnt * 8, 0);   // #2287: Vorgabe "kein f64"
+    poke64(self.localU64Buf + self.localNameCnt * 8, 0);   // #3610: Vorgabe "nicht u64"
     self.localNameCnt += 1;
   }
 
@@ -17252,6 +17406,16 @@ self.irAliasRuf := 0;
     var lmSavedPT: int64 := self.irPrivTab;
     var lmSavedPC: int64 := self.irPrivCnt;
     self.irModHead := decls;
+    // #3607 (Rest): Compile-Unit-Lauf einer .lyu -- ihre privaten Klassen mit
+    // Methoden tragen die Unit-Marke immer (siehe _irTypUmbMerkeAlles).
+    if self.irMarkAlles != 0 && self.irUnitTag != 0 {
+      var mdc: int64 := decls;
+      while mdc >= 0 {
+        if self.nodeKind(mdc) == NK_TYPE_DECL { self._irTypUmbMerkeAlles(mdc, self.irUnitTag, self.irUnitTagLen); }
+        mdc := self.nodeNext(mdc);
+      }
+      self._irTypUmbAnwenden(self.irUnitTag, self.irUnitTagLen);
+    }
     self._irPrivBaue(decls);
     // WP-AND-upstream-fix v9: forward-reference pre-pass.
     // Register every top-level NK_FUNC_DECL name in funcBuffer with a
@@ -17392,6 +17556,15 @@ self.irAliasRuf := 0;
           }
           self._irTypUmbAnwenden(mTag, mTagL);
           dc := mHead;
+        } else {
+          // #3607 (Rest): die Marken einer .lyu sind fest (Objektabbild) -- jede
+          // private Klasse mit Methoden traegt sie, auch ohne Kollision.
+          while dc >= 0 {
+            if self.nodeKind(dc) == NK_TYPE_DECL { self._irTypUmbMerkeAlles(dc, mTag, mTagL); }
+            dc := self.nodeNext(dc);
+          }
+          self._irTypUmbAnwenden(mTag, mTagL);
+          dc := mHead;
         }
         while dc >= 0 {
           // WP-XMOD-OOP: jeden NK_TYPE_DECL dieses Moduls global registrieren (stabile type-id).
@@ -17483,6 +17656,16 @@ self.irAliasRuf := 0;
                 if (nlBuf != 0 && nlSz > 0 && wlW < WLCAP && dkSchon == 0) {
                   var dkR: LyuReader := new LyuReader();
                   if (dkR.LyrInit(nlBuf, nlSz)) {
+                    // #3607 (Rest): Symbolnamen der .lyu merken (s. _irLyuPrivAlt).
+                    var slNb: int64 := alloc(24);
+                    var slI: int64 := 0;
+                    while slI < dkR.symCount {
+                      if (dkR.LyrSymAt(slI, slNb, slNb + 8, slNb + 16)) {
+                        self._irLyuPrivMerke(peek64(slNb) as pchar, peek64(slNb + 8), nmP, nmL);
+                      }
+                      slI += 1;
+                    }
+                    free(slNb, 24);
                     var dkLB: int64 := alloc(8);
                     var dkTxt: int64 := dkR.LyrDeklText(dkLB);
                     if (dkTxt != 0) {
@@ -19368,7 +19551,9 @@ self.irAliasRuf := 0;
     var tnode: int64 := self.nodeC1(expr);
     if tnode < 0 { return v; }
     var tg: int64 := self._tregFind(self.nodeSVal(tnode), self.nodeSLen(tnode));
-    if self._tregHasVmtG(tg) == 0 || pIfaceHat(self.nodeSVal(tnode), self.nodeSLen(tnode)) != 0 { return v; }
+    // #3609: ein Ziel OHNE Kennung wird ebenfalls geprueft (siehe unten); Wert-Struct bleibt frei.
+    if tg < 0 || self._wertStructBytesName(self.nodeSVal(tnode), self.nodeSLen(tnode)) != 0 { return v; }
+    if pIfaceHat(self.nodeSVal(tnode), self.nodeSLen(tnode)) != 0 { return v; }
     var recv: int64 := self.nodeC0(expr);
     var sg: int64 := 0 - 1;
     // #3534: `new K()` und Aufrufe in eine andere Unit (.lyu) zuerst ueber den
@@ -19382,7 +19567,11 @@ self.irAliasRuf := 0;
       else if self._exprKlasse(recv) != 0 { sg := self._tregFind(self._ekP, self._ekL); }
     }
     // Ein Interface als Quelle traegt selbst kein _hasVmt, der Implementierer dahinter schon.
-    if self._tregHasVmtG(sg) == 0 && self._tregIsIfaceG(sg) == 0 { return v; }
+    // #3609: eine Klasse OHNE Kennung als Quelle ist genau diese Klasse (kein
+    // Nachfahre moeglich); sie wird geprueft, nur Wert-Structs bleiben frei.
+    if sg < 0 || (self._tregHasVmtG(sg) == 0 && self._tregIsIfaceG(sg) == 0 && self._tregIstWertG(sg) != 0) { return v; }
+    var sgKenn: int64 := self._tregHasVmtG(sg);
+    var tgKenn: int64 := self._tregHasVmtG(tg);
     var erg: int64 := v;
     var desc: int64 := self._irNachfahren(tg);
     // Upcast: die Quelle ist selbst schon ein Nachfahre des Ziels.
@@ -19403,7 +19592,9 @@ self.irAliasRuf := 0;
       self.irEmitBrFalse(nonNull, done);   // null as K bleibt null
       var r: int64 := self.allocTemp();
       self.irAddInstrDirect(IRO_CONST_INT, r, -1, -1, 0);
-      self._irIstNachfahre(v, desc, r);
+      // Ohne Kennung auf einer Seite gibt es nichts am Objekt zu vergleichen:
+      // r bleibt 0, der Cast ist fehlgeschlagen (#3609).
+      if tgKenn != 0 && (sgKenn != 0 || self._tregIsIfaceG(sg) != 0) { self._irIstNachfahre(v, desc, r); }
       self.irEmitBrFalse(r, fehl);
       self.irEmitJmp(done);
       self.irEmitLabel(fehl);
@@ -19420,6 +19611,19 @@ self.irAliasRuf := 0;
     }
     free(desc, self._tregN * 8 + 8);
     return erg;
+  }
+
+  // #3609: Ist die Klasse g eine Wert-Struct (keine Referenz)? Dieselbe Auskunft
+  // wie _wertStructBytesName, nach Registry-Index; der Kontext wird dafuer umgeschaltet.
+  fn _tregIstWertG(g: int64): int64 {
+    if g < 0 { return 0; }
+    var sS: pchar := self.src; var sN: int64 := self.nodes; var sC: int64 := self.nodeCount;
+    self.src := peek64(self._tregSrc + g * 8) as pchar; self.nodes := peek64(self._tregNodes + g * 8); self.nodeCount := peek64(self._tregCnt + g * 8);
+    var d: int64 := peek64(self._tregIdx + g * 8);
+    var r: int64 := 0;
+    if self._wertStructBytesName(self.nodeSVal(d), self.nodeSLen(d)) != 0 { r := 1; }
+    self.src := sS; self.nodes := sN; self.nodeCount := sC;
+    return r;
   }
 
   // #3235: `x is T` auf dem IR-Weg -- dieselbe Antwort wie x86 (cg_genExpr,
@@ -21419,7 +21623,7 @@ self.irAliasRuf := 0;
       // gelesen. Ohne diesen Zweig ist eine Konstante der Form
       // `con H: int64 := "..."c as int64` im IR-Weg nicht benutzbar: sie
       // uebersetzt, aber jede Ausgabe ihres Textes scheitert.
-      else if (pnK == NK_CAST) {
+      else if (pnK == NK_CAST || pnK == NK_SAFE_CAST) {   // #3608: as? T traegt T
         var pnCt: int64 := self.nodeC1(nd);
         if pnCt >= 0 {
           var pnCp: pchar := self.nodeSVal(pnCt);
@@ -21636,7 +21840,7 @@ self.irAliasRuf := 0;
       if bo >= 79 && bo <= 84 { return 1; }
       return 0;
     }
-    if k == NK_CAST {
+    if (k == NK_CAST || k == NK_SAFE_CAST) {   // #3608
       var ct: int64 := self.nodeC1(nd);
       if ct >= 0 && self.seq(self.nodeSVal(ct), self.nodeSLen(ct), "bool", 4) { return 1; }
       return 0;
@@ -22112,7 +22316,7 @@ self.irAliasRuf := 0;
                 var pu: int64 := 0;
                 if pty >= 0 {
                   if _irSchmalArt(self.nodeSVal(pty), self.nodeSLen(pty)) % 2 == 0 && _irSchmalArt(self.nodeSVal(pty), self.nodeSLen(pty)) != 0 { pu := 1; }
-                  if self.seq(self.nodeSVal(pty), self.nodeSLen(pty), "uint64", 6) || self.seq(self.nodeSVal(pty), self.nodeSLen(pty), "u64", 3) { pu := 1; }
+                  if self.seq(self.nodeSVal(pty), self.nodeSLen(pty), "uint64", 6) || self.seq(self.nodeSVal(pty), self.nodeSLen(pty), "u64", 3) { pu := 2; }   // #3610: 2 = 64 Bit
                 }
                 poke64(b + 24, pu);
                 self.irPubConCnt := self.irPubConCnt + 1;
@@ -22360,6 +22564,63 @@ self.irAliasRuf := 0;
     poke64(lenCell, nl);
     if self._irPrivVHat(np, nl) == 0 { return np; }
     return self._irPrivMangle(np, nl, lenCell);
+  }
+
+  // #3607 (Rest): eine private Funktion einer importierten .lyu vermerken.
+  fn _irLyuPrivMerke(nm: pchar, nl: int64, tag: pchar, tagL: int64) {
+    if self.irLyuPrivN >= 8192 {
+      EPrintStrLn("lyxc: zu viele private Namen aus .lyu-Symboltabellen (#3607)"c);
+      exit(1);
+    }
+    var e: int64 := self.irLyuPrivBuf + self.irLyuPrivN * 32;
+    poke64(e, nm as int64); poke64(e + 8, nl);
+    poke64(e + 16, tag as int64); poke64(e + 24, tagL);
+    self.irLyuPrivN := self.irLyuPrivN + 1;
+  }
+
+  // #3607 (Rest): "Marke_Name" fuer einen Aufruf, den die Unit nicht fuehrt -- nur
+  // wenn genau eine .lyu den Namen privat fuehrt (0 sonst; mehrdeutig bricht ab).
+  // Gegenstueck: cg_lyuPrivAlt (codegen_x86.lyx).
+  fn _irLyuPrivAlt(nm: pchar, nl: int64, lenCell: int64): int64 {
+    var found: int64 := -1;
+    var i: int64 := 0;
+    while i < self.irLyuPrivN {
+      var e: int64 := self.irLyuPrivBuf + i * 32;
+      if self.seq(peek64(e) as pchar, peek64(e + 8), nm, nl) {
+        if found >= 0 {
+          Print("lyxc: '"c);
+          var mk: int64 := 0;
+          while mk < nl { PrintChar(StrCharAt(nm, mk)); mk := mk + 1; }
+          PrintLn("' ist in mehreren .lyu-Units privat -- der Aufruf ist mehrdeutig (#3607)"c);
+          exit(1);
+        }
+        found := i;
+      }
+      i += 1;
+    }
+    if found < 0 { return 0; }
+    var f: int64 := self.irLyuPrivBuf + found * 32;
+    var tl: int64 := peek64(f + 24);
+    var buf: int64 := alloc(tl + 1 + nl + 1);
+    memcpy(buf, peek64(f + 16), tl);
+    poke8(buf + tl, 95);   // '_'
+    memcpy(buf + tl + 1, nm as int64, nl);
+    poke8(buf + tl + 1 + nl, 0);
+    poke64(lenCell, tl + 1 + nl);
+    return buf;
+  }
+
+  // #3607 (Rest): Rumpf einer Klasseninstanz `Name<...>` (Vorlage) -- nur dort greift
+  // der Rueckfall. Gegenstueck: cg_nameHatLt (codegen_x86.lyx).
+  fn _irInVorlage(): bool {
+    var c: int64 := self.curMethodClassType;
+    if c < 0 { return false; }
+    var i: int64 := 0;
+    while i < self.nodeSLen(c) {
+      if peek8(self.nodeSVal(c) as int64 + i) == 60 { return true; }
+      i += 1;
+    }
+    return false;
   }
 
   // "unit_name" — derselbe Trenner wie cg_mangleInto auf x86.
@@ -22885,6 +23146,12 @@ self.irAliasRuf := 0;
     if k == NK_CAST {
       var cft: int64 := self.nodeC1(nd);
       if cft < 0 || self.nodeKind(cft) != NK_TYPE_NAME { return 0; }
+      // #3567: `x as bool` ist (x != 0) -- wie cg_evalConExpr auf x86. Aus einer
+      // Gleitkommakonstante nicht still erraten (dort ist es ein Fehler).
+      if self.seq(self.nodeSVal(cft), self.nodeSLen(cft), "bool", 4) {
+        if self._f64Faltbar(self.nodeC0(nd)) != 0 { return 0; }
+        return self._constFaltbar(self.nodeC0(nd));
+      }
       if _irIstGanzzahlTyp(self.nodeSVal(cft), self.nodeSLen(cft)) == 0 { return 0; }
       if self._f64Faltbar(self.nodeC0(nd)) != 0 { return 1; }
       return self._constFaltbar(self.nodeC0(nd));
@@ -22990,6 +23257,11 @@ self.irAliasRuf := 0;
       // #2148: siehe _constFaltbar.
       // #3520: auf die Breite kuerzen wie _schmalKuerzen zur Laufzeit.
       var cwt: int64 := self.nodeC1(nd);
+      if self.seq(self.nodeSVal(cwt), self.nodeSLen(cwt), "bool", 4) {   // #3567: (x != 0)
+        if self._f64Faltbar(self.nodeC0(nd)) != 0 { return 0; }
+        if self._constWert(self.nodeC0(nd)) != 0 { return 1; }
+        return 0;
+      }
       var cwa: int64 := _irSchmalArt(self.nodeSVal(cwt), self.nodeSLen(cwt));
       if self._f64Faltbar(self.nodeC0(nd)) != 0 {
         return _irSchmalKonst(_irBitsAlsF64(self._f64Wert(self.nodeC0(nd))) as int64, cwa);
@@ -23097,15 +23369,18 @@ self.irAliasRuf := 0;
   // IR-Zielen verschieden: ein Bezeichner mit deklariertem Typ (Local,
   // Parameter, Modulvariable) und ein `as`-Cast. Alles andere gilt als
   // vorzeichenbehaftet; das erhaelt das Vorzeichen und ist die Vorgabe von
-  // int64. Die Typnamen wie cg_typeNameIsUnsigned.
+  // int64. Die Typnamen wie cg_typeNameIsUnsigned. Ergebnis 2 = 64 Bit
+  // (uint64/u64), 1 = schmalere vorzeichenlose Breite (#3610).
   fn _irVorzeichenlos(nd: int64): int64 {
     if (nd >= 0 && self.nodeKind(nd) == NK_NOT_NULL) { return self._irVorzeichenlos(self.nodeC0(nd)); }   // #2830: x! hat den Typ von x
     if nd < 0 { return 0; }
     var k: int64 := self.nodeKind(nd);
     var tn: int64 := 0 - 1;
-    if k == NK_CAST { tn := self.nodeC1(nd); }
+    if (k == NK_CAST || k == NK_SAFE_CAST) { tn := self.nodeC1(nd); }   // #3608
     else if k == NK_IDENT {
       tn := self._localTypeNode(self.nodeSVal(nd), self.nodeSLen(nd));
+      // #3610: ein Local ohne Typangabe, dessen Startwert uint64 war.
+      if tn < 0 && self._localIstU64(self.nodeSVal(nd), self.nodeSLen(nd)) != 0 { return 2; }
       // #3520: oeffentliche Konstante einer importierten Unit.
       if tn < 0 {
         var pc: int64 := self._irPubConFind(self.nodeSVal(nd) as int64, self.nodeSLen(nd));
@@ -23118,7 +23393,7 @@ self.irAliasRuf := 0;
     if (self.seq(tp, tl, "u8", 2)  || self.seq(tp, tl, "uint8", 5))  { return 1; }
     if (self.seq(tp, tl, "u16", 3) || self.seq(tp, tl, "uint16", 6)) { return 1; }
     if (self.seq(tp, tl, "u32", 3) || self.seq(tp, tl, "uint32", 6)) { return 1; }
-    if (self.seq(tp, tl, "u64", 3) || self.seq(tp, tl, "uint64", 6)) { return 1; }
+    if (self.seq(tp, tl, "u64", 3) || self.seq(tp, tl, "uint64", 6)) { return 2; }   // #3610: 2 = 64 Bit
     return 0;
   }
 
@@ -23473,6 +23748,9 @@ self.irAliasRuf := 0;
     if nd < 0 { return 0 - 1; }
     var k: int64 := self.nodeKind(nd);
     if k == NK_NOT_NULL { return self._exprTypeNode(self.nodeC0(nd)); }   // #2830
+    // #3608: `x as? T` (eingebautes Ziel) hat zur Typbestimmung den Zieltyp T,
+    // wie `as? Klasse` (NK_CAST, c1) -- die beiden muessen uebereinstimmen.
+    if k == NK_SAFE_CAST { return self.nodeC1(nd); }
 
     if k == NK_IDENT {
       // `self` in einer Methode → umgebende Klasse.
@@ -23526,6 +23804,11 @@ self.irAliasRuf := 0;
     if k == NK_CALL {
       if self.nodeIVal(nd) == 1 {
         var cd: int64 := self._typeNodeToDecl(self._exprTypeNode(self.nodeC0(nd)));
+        // #3595: `P.neu()` -- der Empfaenger ist der Klassenname selbst (statischer
+        // Aufruf), kein Local. Ohne diesen Zweig war `P.neu().hallo()` unbestimmt.
+        if cd < 0 && self.nodeC0(nd) >= 0 && self.nodeKind(self.nodeC0(nd)) == NK_IDENT {
+          cd := self._findTypeDecl(self.nodeSVal(self.nodeC0(nd)), self.nodeSLen(self.nodeC0(nd)));
+        }
         if cd < 0 { return 0 - 1; }
         return self._methodRetTypeIn(cd, self.nodeSVal(nd), self.nodeSLen(nd));
       }

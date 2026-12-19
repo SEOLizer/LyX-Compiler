@@ -84,7 +84,7 @@ feste_sonden() {
 # Teuer: lange unaere Kette (Tiefendeckel #3493), tiefe Bloecke sprengen den Speicher.
 lange_sonden() {
   { u; printf 'fn main(): int64 { return '; rep 100000 '- '; echo '1; }'; } > "$T/p.lyx"; sonde unaer-100000
-  { u; printf 'fn main(): int64 { '; rep 2000000 '{'; rep 2000000 '}'; echo ' return x; }'; } > "$T/p.lyx"; sonde block-2000000 "#3560" Signal
+  { u; printf 'fn main(): int64 { '; rep 2000000 '{'; rep 2000000 '}'; echo ' return x; }'; } > "$T/p.lyx"; sonde block-2000000
 }
 
 # ── Mutationen ────────────────────────────────────────────────────────────

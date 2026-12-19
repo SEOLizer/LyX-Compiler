@@ -156,7 +156,7 @@ for q, vals in QUELLEN.items():
         hol = "ka != 0" if q == "bool" else f"ka as {q}"
         rt = f"fn rt(ka: int64): int64 {{\n  var x: {q} := {hol};\n  var y: {ziel} := x as {ziel};\n  return y as int64;\n}}\n"
         name = f"cast_{q}_{ziel}"
-        if ziel != "bool":  # con-Deklaration mit `as bool` weisen arm64/riscv ab: Probe im Testskript
+        if ziel != "bool":  # con-Deklaration mit `as bool`: Probe in tests/erschoepfend_test.sh (bool_con)
             kopf += "".join(f"con r{i}: int64 := (k{i} as {ziel}) as int64;\n" for i in range(len(vals)))
         ko = "".join(f"  p(\"cast {q}>{ziel}\"c, {lit('int64', int(v))}, 0, r{i});\n"
                      for i, v in enumerate(vals))

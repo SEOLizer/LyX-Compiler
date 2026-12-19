@@ -251,6 +251,58 @@ fn _lexMatchKw(src: pchar, start: int64, len: int64, kw: pchar): int64 {
   return 1;
 }
 
+// #3538: ein Literal ueber 2^64-1 lief still ueber (18446744073709551623 wurde 7).
+// Vergleich der signifikanten Ziffern (ohne fuehrende Nullen und '_') mit der
+// groessten Ziffernfolge der Basis; 1 = ueberlaeuft.
+fn _lexUeberlauf(src: pchar, von: int64, bis: int64, base: int64): int64 {
+  var grenze: pchar := "18446744073709551615"c;
+  if (base == 16) { grenze := "FFFFFFFFFFFFFFFF"c; }
+  if (base == 2) { grenze := "1111111111111111111111111111111111111111111111111111111111111111"c; }
+  if (base == 8) { grenze := "1777777777777777777777"c; }
+  var i: int64 := von;
+  while (i < bis) {
+    var ch0: int64 := StrCharAt(src, i);
+    if (ch0 != 48 && ch0 != 95) { break; }
+    i := i + 1;
+  }
+  var n: int64 := 0;
+  var j: int64 := i;
+  while (j < bis) {
+    if (StrCharAt(src, j) != 95) { n := n + 1; }
+    j := j + 1;
+  }
+  var gl: int64 := StrLen(grenze);
+  if (n > gl) { return 1; }
+  if (n < gl) { return 0; }
+  var k: int64 := i;
+  var m: int64 := 0;
+  while (k < bis) {
+    var dc: int64 := StrCharAt(src, k);
+    if (dc != 95) {
+      var d: int64 := _lexDigitVal(dc);
+      var g: int64 := _lexDigitVal(StrCharAt(grenze, m));
+      if (d > g) { return 1; }
+      if (d < g) { return 0; }
+      m := m + 1;
+    }
+    k := k + 1;
+  }
+  return 0;
+}
+
+// #3571: %11 und &10 sind Praefixe, nur wo ein Operand beginnen kann
+// (nicht nach Operand-Ende: dort ist % der Rest und & das UND).
+fn _lexPraefixStelle(prev: int64, c: int64, nxt: int64): int64 {
+  if (prev == TK_INT || prev == TK_FLOAT || prev == TK_IDENT || prev == TK_STRING || prev == TK_CHAR) { return 0; }
+  if (prev == TK_TRUE || prev == TK_FALSE || prev == TK_NULL) { return 0; }
+  if (prev == TK_RPAREN || prev == TK_RBRACK || prev == TK_RBRACE) { return 0; }
+  // Typwort als Operand-Ende: `x as int64 &6` ist UND, kein Literal
+  if (prev >= TK_INT8 && prev <= TK_CHAR_TYPE) { return 0; }
+  if (prev == TK_F32 || prev == TK_F64) { return 0; }
+  if (c == 37) { return _lexIsValidDigit(nxt, 2); }
+  return _lexIsValidDigit(nxt, 8);
+}
+
 fn _lexLookupKw(src: pchar, start: int64, len: int64): int64 {
   if (len == 2) {
     if (_lexMatchKw(src, start, len, "fn") != 0)  { return TK_FN; }
@@ -538,7 +590,14 @@ pub type Lexer = class {
     var base: int64 := 10;
     var c: int64 := self.Cur();
 
-    if (c == 48 && self.pos + 1 < self.srcLen) {
+    // #3571: %11 (Binaer) und &10 (Oktal) als Praefixe nach docs/ebnf.md
+    if (c == 37) {
+      base := 2;
+      self.Adv();
+    } else if (c == 38) {
+      base := 8;
+      self.Adv();
+    } else if (c == 48 && self.pos + 1 < self.srcLen) {
       var nxt: int64 := self.Pk1();
       if (nxt == 120 || nxt == 88) {
         base := 16;
@@ -555,6 +614,7 @@ pub type Lexer = class {
       }
     }
 
+    var digStart: int64 := self.pos;
     while (self.pos < self.srcLen) {
       var ch: int64 := StrCharAt(self.src, self.pos);
       if (ch == 95) {
@@ -579,6 +639,7 @@ pub type Lexer = class {
           var pk: int64 := StrCharAt(self.src, self.pos + 1);
           if (_lexIsAlpha(pk) != 0) {
             // Dot followed by identifier start — INT token, leave dot unconsumed
+            if (_lexUeberlauf(self.src, digStart, self.pos, base) != 0) { self._melde("Ganzzahlliteral ueber 64 Bit (uint64) hinaus"c, self.line); }
             self.tokLen := self.pos - self.tokStart;
             self.kind := TK_INT;
             return;
@@ -620,6 +681,7 @@ pub type Lexer = class {
       }
     }
 
+    if (_lexUeberlauf(self.src, digStart, self.pos, base) != 0) { self._melde("Ganzzahlliteral ueber 64 Bit (uint64) hinaus"c, self.line); }
     self.tokLen := self.pos - self.tokStart;
     self.kind := TK_INT;
   }
@@ -690,6 +752,11 @@ pub type Lexer = class {
 
     var c: int64 := self.Cur();
 
+    if ((c == 37 || c == 38) && _lexPraefixStelle(self.kind, c, self.Pk1()) != 0) {
+      self.ReadNum();
+      return;
+    }
+
     if (_lexIsAlpha(c) != 0) {
       if (c == 114 && self.Pk1() == 34) {
         self.tokStart := self.pos;
@@ -731,12 +798,15 @@ pub type Lexer = class {
       self.tokStart := self.pos;
       self.Adv();
       self.tokIVal := 0;
+      var dollarStart: int64 := self.pos;
       while (self.pos < self.srcLen) {
         var hc: int64 := StrCharAt(self.src, self.pos);
         if (_lexIsValidDigit(hc, 16) == 0) { break; }
         self.tokIVal := self.tokIVal * 16 + _lexDigitVal(hc);
         self.Adv();
       }
+      // #3538: zweite Stelle, dieselbe Ueberlaufpruefung wie bei ReadNum
+      if (_lexUeberlauf(self.src, dollarStart, self.pos, 16) != 0) { self._melde("Ganzzahlliteral ueber 64 Bit (uint64) hinaus"c, self.line); }
       self.tokLen := self.pos - self.tokStart;
       self.kind := TK_INT;
       return;

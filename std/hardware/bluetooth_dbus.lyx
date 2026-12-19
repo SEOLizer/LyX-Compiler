@@ -91,6 +91,104 @@ fn _dbus_align8(pos: int64): int64 {
   return (pos + 7) & (0 - 8);
 }
 
+// Liest genau want Bytes nach buf (Teillesungen werden nachgelesen). Rueckgabe: gelesene
+// Bytes; kleiner als want bei Verbindungsende oder Fehler.
+fn _dbus_lese_genau(fd: int64, buf: int64, want: int64): int64 {
+  var got: int64 := 0;
+  while (got < want) {
+    var r: int64 := sys_read(fd, buf + got, want - got);
+    if (r == -4) { r := 0; }   // EINTR: nochmal lesen
+    else if (r <= 0) { return got; }
+    got := got + r;
+  }
+  return got;
+}
+
+// Stapel fuer Aufrufe, die waehrend des Wartens auf eine Antwort eintreffen (FIFO). Ein
+// Dienst (GattServer) wartet selbst auf eine Antwort (RegisterApplication), waehrend BlueZ
+// schon GetManagedObjects/ReadValue an ihn schickt; ohne Stapel gingen diese Aufrufe verloren
+// (#3622). Speicher je Stapel: DBUS_STAPEL_N x DBUS_STAPEL_CAP Bytes, einmal angelegt.
+con DBUS_STAPEL_N:   int64 := 8;
+con DBUS_STAPEL_CAP: int64 := 4096;
+var dbusStapelP:    int64 := 0;
+var dbusStapelLenP: int64 := 0;
+var dbusStapelKopf: int64 := 0;
+var dbusStapelZahl: int64 := 0;
+var dbusStapelFd:   int64 := -1;   // Verbindung, zu der der Stapel gehoert (ein Stapel je Verbindung)
+
+// Legt eine Nachricht hinten an den Stapel. -1 wenn voll oder zu gross (laut, kein Verwerfen).
+fn _dbus_stapel_lege(fd: int64, buf: int64, n: int64): int64 {
+  if (dbusStapelP == 0) {
+    dbusStapelP := alloc(DBUS_STAPEL_N * DBUS_STAPEL_CAP);
+    dbusStapelLenP := alloc(DBUS_STAPEL_N * 8);
+    if (dbusStapelP == 0 || dbusStapelLenP == 0) { return -1; }
+  }
+  if (dbusStapelZahl > 0 && dbusStapelFd != fd) { return -1; }   // zweite Verbindung: laut, nicht mischen
+  if (dbusStapelZahl >= DBUS_STAPEL_N || n > DBUS_STAPEL_CAP) { return -1; }
+  if (dbusStapelZahl == 0) { dbusStapelFd := fd; }
+  var idx: int64 := dbusStapelKopf + dbusStapelZahl;
+  if (idx >= DBUS_STAPEL_N) { idx := idx - DBUS_STAPEL_N; }
+  var dst: int64 := dbusStapelP + idx * DBUS_STAPEL_CAP;
+  var i: int64 := 0;
+  while (i < n) { poke8(dst + i, peek8(buf + i)); i += 1; }
+  poke64(dbusStapelLenP + idx * 8, n);
+  dbusStapelZahl := dbusStapelZahl + 1;
+  return 0;
+}
+
+// Holt die aelteste Nachricht vom Stapel. 0 wenn leer; -1 wenn sie nicht in cap passt.
+fn _dbus_stapel_hole(fd: int64, buf: int64, cap: int64): int64 {
+  if (dbusStapelZahl == 0 || dbusStapelFd != fd) { return 0; }
+  var n: int64 := peek64(dbusStapelLenP + dbusStapelKopf * 8);
+  if (n > cap) { return -1; }
+  var src: int64 := dbusStapelP + dbusStapelKopf * DBUS_STAPEL_CAP;
+  var i: int64 := 0;
+  while (i < n) { poke8(buf + i, peek8(src + i)); i += 1; }
+  dbusStapelKopf := dbusStapelKopf + 1;
+  if (dbusStapelKopf >= DBUS_STAPEL_N) { dbusStapelKopf := 0; }
+  dbusStapelZahl := dbusStapelZahl - 1;
+  return n;
+}
+
+// Liest GENAU EINE D-Bus-Nachricht vom Socket nach buf: erst den 16-Byte-Kopf, dann den Rest
+// laut Feldlaenge und Body-Laenge. Rueckgabe: Gesamtlaenge; -1 bei Verbindungsende, Fehler
+// oder wenn die Nachricht nicht in cap passt. Ein Stream-Socket kann Kopf und Rest getrennt
+// liefern oder mehrere Nachrichten zusammen; ein Lesen "bis zum Puffer" verliert dann die
+// Nachrichtengrenze (unter Last gemessen, #3622).
+fn _dbus_lese_roh(fd: int64, buf: int64, cap: int64): int64 {
+  if (_dbus_lese_genau(fd, buf, 16) != 16) { return -1; }
+  var fl: int64 := peek8(buf + 12) | (peek8(buf + 13) << 8) |
+                    (peek8(buf + 14) << 16) | (peek8(buf + 15) << 24);
+  var bl: int64 := peek8(buf + 4) | (peek8(buf + 5) << 8) |
+                    (peek8(buf + 6) << 16) | (peek8(buf + 7) << 24);
+  var total: int64 := _dbus_align8(16 + fl) + bl;
+  if (total < 16 || total > cap) { return -1; }
+  if (_dbus_lese_genau(fd, buf + 16, total - 16) != total - 16) { return -1; }
+  return total;
+}
+
+// Naechste Nachricht: erst der Stapel, dann das Socket. Rueckgabe wie _dbus_lese_roh.
+pub fn DbusLeseNachricht(fd: int64, buf: int64, cap: int64): int64 {
+  var s: int64 := _dbus_stapel_hole(fd, buf, cap);
+  if (s != 0) { return s; }
+  return _dbus_lese_roh(fd, buf, cap);
+}
+
+// Liest bis zur naechsten Antwort (METHOD_RETURN oder ERROR). Aufrufe werden auf den Stapel
+// gelegt, Signale verworfen (sie sind keine Antwort auf den eigenen Aufruf; #3622: ein
+// NameAcquired-Signal wurde als Antwort auf RegisterAdvertisement gelesen).
+// Rueckgabe: Gesamtlaenge der Antwort in buf (Typ in buf+1); -1 bei Fehler.
+pub fn DbusLeseAntwort(fd: int64, buf: int64, cap: int64): int64 {
+  var n: int64 := _dbus_lese_roh(fd, buf, cap);
+  while (n >= 16 && peek8(buf + 1) != DBUS_TYPE_METHOD_RETURN && peek8(buf + 1) != DBUS_TYPE_ERROR) {
+    if (peek8(buf + 1) == DBUS_TYPE_METHOD_CALL) {
+      if (_dbus_stapel_lege(fd, buf, n) != 0) { return -1; }
+    }
+    n := _dbus_lese_roh(fd, buf, cap);
+  }
+  return n;
+}
+
 // Schreibt uint32 little-endian nach buf+pos, gibt pos+4 zurück
 fn _dbus_w32(buf: int64, pos: int64, v: int64): int64 {
   poke8(buf + pos,     v & 0xFF);
@@ -263,7 +361,7 @@ pub fn BlueZCallObjArg(fd: int64, serial: int64,
 // ============================================================================
 fn _dbus_recv_reply(fd: int64, buf: int64, maxLen: int64,
                     outBody: int64, outBodyLen: int64): int64 {
-  var n: int64 := sys_read(fd, buf, maxLen);
+  var n: int64 := DbusLeseAntwort(fd, buf, maxLen);
   if (n < 16) { return 0; }
 
   var msgType: int64 := peek8(buf + 1);
@@ -553,7 +651,7 @@ pub fn BlueZGetManagedObjects(fd: int64, outBuf: int64, maxLen: int64): int64 {
   sys_write(fd, msgBuf, msgLen);
   free(msgBuf, 1024);
 
-  var n: int64 := sys_read(fd, outBuf, maxLen);
+  var n: int64 := DbusLeseAntwort(fd, outBuf, maxLen);
   return n;
 }
 

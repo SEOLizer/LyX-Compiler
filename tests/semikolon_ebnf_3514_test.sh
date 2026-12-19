@@ -78,8 +78,8 @@ wahlfrei continue '2' 'unit main;\nimport std.io;\n\nfn main(): int64 {\nvar i: 
 wahlfrei throw '4' 'unit main;\nimport std.io;\n\nfn main(): int64 {\ntry { throw 4§ } catch (e: int64) { PrintInt(e); }\n  return 0;\n}\n'
 wahlfrei ausdruck '12' 'unit main;\nimport std.io;\n\nfn main(): int64 {\nPrintInt(1)§\n PrintInt(2);\n  return 0;\n}\n'
 wahlfrei discard '1' 'unit main;\nimport std.io;\nfn h(): int64 { return 1; }\nfn main(): int64 {\ndiscard h()§\n PrintInt(1);\n  return 0;\n}\n'
-schluckt extern_fn '9' 'unit main;\nimport std.io;\n@cap(sys.proc.info)\nextern fn getpid(): int64 link "libc.so.6"§\nfn h(): int64 { return 9; }\nfn main(): int64 {\nPrintInt(h());\n  return 0;\n}\n'
-schluckt unit '5' 'unit main§\ncon A: int64 := 5;\nfn main(): int64 { PrintInt(A); return 0; }\n'
+wahlfrei extern_fn '9' 'unit main;\nimport std.io;\n@cap(sys.proc.info)\nextern fn getpid(): int64 link "libc.so.6"§\nfn h(): int64 { return 9; }\nfn main(): int64 {\nPrintInt(h());\n  return 0;\n}\n'
+wahlfrei unit_con '5' 'unit main§\ncon A: int64 := 5;\nfn main(): int64 { PrintInt(A); return 0; }\n'
 wahlfrei for_c_schritt '012' 'unit main;\nimport std.io;\n\nfn main(): int64 {\nfor i := 0; i < 3; i++§ { PrintInt(i); }\n  return 0;\n}\n'
 wahlfrei match_fall '1' 'unit main;\nimport std.io;\n\nfn main(): int64 {\nvar i: int64 := 1; match i { case 1 => PrintInt(1)§ case _ => PrintInt(2)§ }\n  return 0;\n}\n'
 wahlfrei cpu '1' 'unit main;\nimport std.io;\n@cpu(baseline)§\nfn main(): int64 {\nPrintInt(1);\n  return 0;\n}\n'
@@ -89,18 +89,19 @@ wahlfrei assert '1' 'unit main;\nimport std.io;\n\nfn main(): int64 {\nassert(1 
 wahlfrei panic '1' 'unit main;\nimport std.io;\n\nfn main(): int64 {\nif (0 == 1) { panic("x")§ }\n PrintInt(1);\n  return 0;\n}\n'
 # `@energy(N)` vor einer Funktion.
 wahlfrei energy_top '1' 'unit main;\nimport std.io;\n@energy(3)§\nfn main(): int64 { PrintInt(1); return 0; }\n'
-# Ueberlesen (20.1): Ist-Zustand eines Defekts, aendert sich mit dessen Fix.
-[ "$(lauf 'unit main x y z§\nimport std.io;\nfn main(): int64 { PrintStr("ok"); return 0; }\n' ";")" = ok ] && ok || nok "unit ueberliest nicht mehr"
+# #3575: Ein Name aus mehreren Teilen ohne `;` ist ein Name; der Rest wird laut
+# abgewiesen statt uebergangen (vorher schluckte der Scan `x y z` bis zum `;`).
+if lauf 'unit main x y z§\nimport std.io;\nfn main(): int64 { PrintStr("ok"); return 0; }\n' "" >/dev/null 2>&1; then nok "unit main x y z ohne ; angenommen"; else ok; fi
 # Die Grammatik selbst: je Regel traegt sie die gemessene Form.
 regel() { awk -v n="$1" '$0 ~ "^"n" +=" {f=1} f {l=$0; sub(/ *\(\*.*/,"",l); print l; if (l ~ /;$/ && l !~ /";"$/) exit}' "$EBNF"; }
 for r in ImportDecl IoCheckDirective OverflowCheckDirective BoundsCheckDirective DebugInfoDirective \
          OptimizationLevelDirective CpuDirective EnergyAttr ConstDecl VarDecl TupleVarDecl ExternDataDecl \
          TypeDecl StructField PackedField MethodSignature FieldDecl MethodDecl EnumDecl LfdMember \
          MatchCase AssignStmt IncDecStmt CompoundAssignStmt ForCStyleStmt RepeatStmt ThrowStmt ReturnStmt \
-         BreakStmt ContinueStmt ExprStmt DiscardStmt; do
+         BreakStmt ContinueStmt ExprStmt DiscardStmt UnitDecl ExternFnDecl; do
     regel $r | grep -qF '[ ";" ]' && ok || nok "ebnf $r ohne [ \";\" ]"
 done
-for r in DimDecl UtypeDecl UnitDecl ExternFnDecl ForCStyleStmt; do
+for r in DimDecl UtypeDecl ForCStyleStmt; do
     regel $r | sed 's/\[ ";" \]//g' | grep -qF '";"' && ok || nok "ebnf $r ohne Pflicht-;"
 done
 # Ein Zeilenumbruch trennt nicht: ohne `;` geht der Ausdruck weiter.

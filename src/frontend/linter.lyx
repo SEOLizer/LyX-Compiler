@@ -139,6 +139,7 @@ con LNK_TUPLE_VAR_DECL: int64 := 78;
 con LNK_MATCH:       int64 := 64;
 con LNK_MATCH_CASE:  int64 := 65;
 con LNK_PATTERN_BIND: int64 := 68;
+con LNK_PATTERN_STRUCT: int64 := 76;   // = NK_PATTERN_STRUCT (parser.lyx)
 con LNK_CLOSURE:     int64 := 54;
 // #2958: stand bis 1.2.62B auf 33 -- das ist NK_FINALLY. NK_THROW ist 34.
 // Die Folge war still: `throw e;` wurde als Anweisung nicht erkannt, der
@@ -197,7 +198,8 @@ con LNK_CAST:        int64 := 53;
 // ABSTIEG NK_AT_IF NK_ASM NK_ENUM_MEM NK_TYPE_ARRAY_FIXED
 // (NK_ASM_OPERAND hat einen eigenen Zweig: `con LNK_ASM_OPERAND`, #3437)
 // ABSTIEG NK_PATTERN_LIT NK_PATTERN_RANGE NK_PATTERN_TUPLE NK_PATTERN_ENUM
-// ABSTIEG NK_PATTERN_STRUCT NK_PATTERN_OR NK_PATTERN_WILD
+// ABSTIEG NK_PATTERN_OR NK_PATTERN_WILD
+// (NK_PATTERN_STRUCT hat einen eigenen Zweig: `con LNK_PATTERN_STRUCT`, #3579)
 //
 // NK_CONTINUE und NK_PANIC (#3393) haben eine `con LNK_*`: lnt_stmtEndet kennt sie
 //   als Abschluss eines Blocks; im Abstieg sind es Blaetter ohne Kinder.
@@ -280,6 +282,7 @@ con LNT_GRUPPE_DEFEKT: int64 := 0;
 con LNT_GRUPPE_STIL:   int64 := 1;
 con LNT_SCOPE_CAP:   int64 := 64;
 con LNT_ABS_CAP:     int64 := 16;
+con LNT_FN_STRIDE:   int64 := 40;   // #3581: Eintrag von fnTab, s. lnt_computeFrees
 con LNT_VAR_CAP_INI: int64 := 128;
 
 // ============================================================================
@@ -313,6 +316,10 @@ pub type Linter = class {
 
   // Scope stack
   scopeStack: int64;
+  scopeCap:   int64;   // #3578: Kapazitaet des Stapels, wächst mit der Tiefe
+  // #3581: freie Funktionen der Datei und ihre freigegebenen Parameter (Bits)
+  fnTab:      int64;
+  fnCount:    int64;
   scopeDepth: int64;
 
   // Function tracking (for recursion detection)
@@ -568,7 +575,9 @@ pub type Linter = class {
     self.varCap := newCap;
   }
 
-  fn lnt_declVar(namePtr: pchar, nameLen: int64, line: int64, isParam: int64) {
+  // Tragt den Namen in die Variablentabelle ein, ohne Meldung (#3581: auch der
+  // Vorlauf der Freigaben legt Parameter so an).
+  fn lnt_addVar(namePtr: pchar, nameLen: int64, line: int64, isParam: int64) {
     if (self.varCount >= self.varCap) { self.lnt_growVars(); }
     var off: int64 := self.lnt_voff(self.varCount);
     poke64(off,      namePtr as int64);
@@ -582,14 +591,16 @@ pub type Linter = class {
     poke64(off + LNT_VAR_OFF_UNS, 0);                   // #3400: setzt lnt_setLastUns
     self.varCount := self.varCount + 1;
     self.clsEpoche += 1;
+  }
+
+  fn lnt_declVar(namePtr: pchar, nameLen: int64, line: int64, isParam: int64) {
+    self.lnt_addVar(namePtr, nameLen, line, isParam);
 
     // W008: Variable shadowing check — if var exists in outer scope, warn
     // Check if this name exists beyond the current scope boundary
     if (self.scopeDepth > 0) {
       var scopeStart: int64 := 0;
-      if (self.scopeDepth - 1 < LNT_SCOPE_CAP) {
-        scopeStart := peek64(self.scopeStack + (self.scopeDepth - 1) * 8);
-      }
+      scopeStart := peek64(self.scopeStack + (self.scopeDepth - 1) * 8);
       var j: int64 := scopeStart - 1;
       while (j >= self.varFloor) {
         var vName: pchar := peek64(self.lnt_voff(j)) as pchar;
@@ -1085,20 +1096,31 @@ pub type Linter = class {
   // Scope management
   // ----------------------------------------------------------------
 
-  fn lnt_pushScope() {
-    if (self.scopeDepth < LNT_SCOPE_CAP) {
-      poke64(self.scopeStack + self.scopeDepth * 8, self.varCount);
+  // #3578: der Stapel wächst mit der Schachtelung. Eine feste Kappe ließ ab
+  // Tiefe LNT_SCOPE_CAP die Grenzen weg; popScope las dann 0 und hielt die
+  // ganze Tabelle für einen Block, also verschwanden Namen der äußeren Blöcke.
+  fn lnt_growScopes() {
+    var nc: int64 := self.scopeCap * 2;
+    var ns: int64 := alloc(nc * 8);
+    var i: int64 := 0;
+    while (i < self.scopeDepth) {
+      poke64(ns + i * 8, peek64(self.scopeStack + i * 8));
+      i := i + 1;
     }
+    self.scopeStack := ns;
+    self.scopeCap := nc;
+  }
+
+  fn lnt_pushScope() {
+    if (self.scopeDepth >= self.scopeCap) { self.lnt_growScopes(); }
+    poke64(self.scopeStack + self.scopeDepth * 8, self.varCount);
     self.scopeDepth := self.scopeDepth + 1;
   }
 
   fn lnt_popScope() {
     self.scopeDepth := self.scopeDepth - 1;
     if (self.scopeDepth < 0) { self.scopeDepth := 0; return; }
-    var savedCount: int64 := 0;
-    if (self.scopeDepth < LNT_SCOPE_CAP) {
-      savedCount := peek64(self.scopeStack + self.scopeDepth * 8);
-    }
+    var savedCount: int64 := peek64(self.scopeStack + self.scopeDepth * 8);
     var i: int64 := savedCount;
     while (i < self.varCount) {
       var isRead: int64    := peek64(self.lnt_voff(i) + 16);
@@ -1454,11 +1476,175 @@ pub type Linter = class {
   // Suche ohne Meldung, sobald irgendeine Geschwisteranweisung p neu bindet
   // (Zuweisung, Neudeklaration, `@p`) -- auch verschachtelt -- oder der Block
   // verlassen wird (return/break/throw; die Anweisung selbst wird noch geprueft).
-  fn lnt_freeTarget(st: int64): int64 {
+
+  // #3581 (Entwurf work/linter-freigabe-ueber-funktionsgrenzen.md): Parameter,
+  // die eine freie Funktion dieser Datei auf JEDEM Weg freigibt. Ein Vorlauf
+  // (lnt_computeFrees) setzt je Eintrag ein Bit pro solchem Parameter; ein Aufruf
+  // gibt dann das Argument frei, und W038/W039 greifen wie bei free().
+  // Eintrag (LNT_FN_STRIDE Byte): Knoten, Namenszeiger, Namenslaenge, Anzahl
+  // gleichnamiger Funktionen im Baum, Bits (Bit i = Argument i).
+
+  // Freie Funktionen der Modulkette (@if-Zweige wie in lnt_lintTop). mode 0 zaehlt,
+  // mode 1 traegt ein.
+  fn lnt_gatherFuncs(head: int64, mode: int64) {
+    var ni: int64 := head;
+    while (ni >= 0) {
+      var k: int64 := self.lnt_kind(ni);
+      if (k == LNK_FUNC_DECL) {
+        if (mode == 1) {
+          var e: int64 := self.fnTab + self.fnCount * LNT_FN_STRIDE;
+          poke64(e,      ni);
+          poke64(e + 8,  self.lnt_sPtr(ni) as int64);
+          poke64(e + 16, self.lnt_sLen(ni));
+          poke64(e + 24, 0);
+          poke64(e + 32, 0);
+        }
+        self.fnCount := self.fnCount + 1;
+      }
+      if (k == LNK_BLOCK) { self.lnt_gatherFuncs(self.lnt_c0(ni), mode); }
+      ni := self.lnt_next(ni);
+    }
+  }
+
+  // Zaehlt je Eintrag alle Funktionsknoten des Baums mit gleichem Namen
+  // (Methoden und verschachtelte eingeschlossen): ein Aufruf `W(a)` waere sonst
+  // mehrdeutig, und dann setzt der Vorlauf kein Bit.
+  fn lnt_countFuncNames() {
+    var x: int64 := 0;
+    while (x < self.nodeAnzahl) {
+      if (self.lnt_kind(x) == LNK_FUNC_DECL) {
+        var i: int64 := 0;
+        while (i < self.fnCount) {
+          var e: int64 := self.fnTab + i * LNT_FN_STRIDE;
+          if (self.lnt_strEq(self.lnt_sPtr(x), self.lnt_sLen(x), peek64(e + 8) as pchar, peek64(e + 16)) != 0) {
+            poke64(e + 24, peek64(e + 24) + 1);
+          }
+          i := i + 1;
+        }
+      }
+      x := x + 1;
+    }
+  }
+
+  // Vorlauf vor dem Lint: Bits fuer alle freien Funktionen, bis sich keines mehr
+  // aendert. Bits kommen nur hinzu, darum endet die Schleife.
+  fn lnt_computeFrees(head: int64) {
+    self.fnCount := 0;
+    self.lnt_gatherFuncs(head, 0);
+    if (self.fnCount == 0) { return; }
+    self.fnTab := alloc(self.fnCount * LNT_FN_STRIDE);
+    self.fnCount := 0;
+    self.lnt_gatherFuncs(head, 1);
+    self.lnt_countFuncNames();
+    var changed: int64 := 1;
+    while (changed != 0) {
+      changed := 0;
+      var i: int64 := 0;
+      while (i < self.fnCount) {
+        if (self.lnt_freeParams(self.fnTab + i * LNT_FN_STRIDE) != 0) { changed := 1; }
+        i := i + 1;
+      }
+    }
+  }
+
+  // Setzt die Bits eines Eintrags; liefert 1, wenn eines neu dazukam. Die Parameter
+  // liegen fuer die Pruefung in der Variablentabelle, danach wird sie zurueckgesetzt.
+  fn lnt_freeParams(e: int64): int64 {
+    if (peek64(e + 24) != 1) { return 0; }
+    var fnode: int64 := peek64(e);
+    var savedVars: int64 := self.varCount;
+    var p: int64 := self.lnt_c0(fnode);
+    while (p >= 0) {
+      if (self.lnt_kind(p) == LNK_PARAM) {
+        self.lnt_addVar(self.lnt_sPtr(p), self.lnt_sLen(p), self.lnt_lineOf(p), 1);
+      }
+      p := self.lnt_next(p);
+    }
+    var got: int64 := 0;
+    var pi: int64 := 0;
+    p := self.lnt_c0(fnode);
+    while (p >= 0) {
+      if (self.lnt_kind(p) == LNK_PARAM) {
+        if (pi < 62) {
+          var bit: int64 := 1 << pi;
+          if ((peek64(e + 32) & bit) == 0 && self.lnt_paramFreed(fnode, self.lnt_sPtr(p), self.lnt_sLen(p)) != 0) {
+            poke64(e + 32, peek64(e + 32) | bit);
+            got := 1;
+          }
+        }
+        pi := pi + 1;
+      }
+      p := self.lnt_next(p);
+    }
+    self.varCount := savedVars;
+    return got;
+  }
+
+  // Entwurf, Bedingungen 1-3: eine Anweisung des Rumpfs gibt n frei, und davor
+  // bindet keine Anweisung n neu und verlaesst die Funktion nichts (auch nicht
+  // verschachtelt). Konservativ: was daran scheitert, wird uebersehen, nicht gemeldet.
+  fn lnt_paramFreed(fnode: int64, n: pchar, nl: int64): int64 {
+    var body: int64 := self.lnt_c2(fnode);
+    if (body < 0 || self.lnt_kind(body) != LNK_BLOCK) { return 0; }
+    var s: int64 := self.lnt_c0(body);
+    while (s >= 0) {
+      if (self.lnt_walk(s, 2, n, nl) >= 0 || self.lnt_hasExit(s) != 0) { return 0; }
+      if (self.lnt_mustFree(s, n, nl) != 0) { return 1; }
+      s := self.lnt_next(s);
+    }
+    return 0;
+  }
+
+  // return oder throw in ni oder darunter (die Funktion verlassen).
+  fn lnt_hasExit(ni: int64): int64 {
+    if (ni < 0) { return 0; }
+    var k: int64 := self.lnt_kind(ni);
+    if (k == LNK_AT_DIRECTIVE) { return 0; }   // wie lnt_walk: Direktivknoten haben keine Kinder dieser Art
+    if (k == LNK_RETURN || k == LNK_THROW) { return 1; }
+    if (self.lnt_exitChain(self.lnt_c0(ni)) != 0) { return 1; }
+    if (self.lnt_exitChain(self.lnt_c1(ni)) != 0) { return 1; }
+    if (self.lnt_exitChain(self.lnt_c2(ni)) != 0) { return 1; }
+    return self.lnt_exitChain(self.lnt_c3(ni));
+  }
+
+  fn lnt_exitChain(x: int64): int64 {
+    while (x >= 0) {
+      if (self.lnt_hasExit(x) != 0) { return 1; }
+      x := self.lnt_next(x);
+    }
+    return 0;
+  }
+
+  // Eintrag der freien Funktion, die der Aufruf c trifft; 0 wenn keine. Ohne
+  // freigegebenen Parameter (Bits 0) bringt der Eintrag nichts: der Name wird
+  // dann gar nicht erst verglichen (das kostete bei grossen Dateien die Laufzeit).
+  fn lnt_freeFunc(c: int64): int64 {
+    var i: int64 := 0;
+    while (i < self.fnCount) {
+      var e: int64 := self.fnTab + i * LNT_FN_STRIDE;
+      if (peek64(e + 24) == 1 && peek64(e + 32) != 0 && self.lnt_strEq(self.lnt_sPtr(c), self.lnt_sLen(c), peek64(e + 8) as pchar, peek64(e + 16)) != 0) {
+        return e;
+      }
+      i := i + 1;
+    }
+    return 0;
+  }
+
+  // Die k-te Variable, die Anweisung st freigibt (-1: keine weitere). Direkt
+  // `free(p, ..)` (auch `free(p as int64, ..)`) oder ein Aufruf einer freien
+  // Funktion, deren Argument an dieser Stelle freigegeben wird. Nur lokale
+  // Variablen zaehlen.
+  fn lnt_freeArg(st: int64, k: int64): int64 {
     if (st < 0 || self.lnt_kind(st) != LNK_EXPR_STMT) { return -1; }
     var c: int64 := self.lnt_c0(st);
     if (c < 0 || self.lnt_kind(c) != LNK_CALL || self.lnt_iVal(c) != 0) { return -1; }
-    if (self.lnt_strEq(self.lnt_sPtr(c), self.lnt_sLen(c), "free", 4) == 0) { return -1; }
+    if (self.lnt_strEq(self.lnt_sPtr(c), self.lnt_sLen(c), "free", 4) != 0) { return self.lnt_freeDirect(c, k); }
+    return self.lnt_freeOfCall(c, k);
+  }
+
+  // Das Argument von `free(p, ..)`: nur k = 0, nur eine lokale Variable.
+  fn lnt_freeDirect(c: int64, k: int64): int64 {
+    if (k != 0) { return -1; }
     var a: int64 := self.lnt_c0(c);
     if (a >= 0 && self.lnt_kind(a) == LNK_CAST) { a := self.lnt_c0(a); }
     if (a < 0 || self.lnt_kind(a) != LNK_IDENT) { return -1; }
@@ -1466,10 +1652,42 @@ pub type Linter = class {
     return a;
   }
 
-  // #3484 (#3408 Stufe 2): gibt `st` die Variable n auf JEDEM Weg frei --
-  // direkt, oder als if/else (auch else-if), dessen Zweige sie alle freigeben?
-  // shortcut: ein Zweig, der ohne free per return/break endet, zaehlt nicht als
-  // Freigabe; Schleifen, switch, try ebenso (nur Treffer gehen verloren).
+  // Die k-te Argument-Variable eines Aufrufs einer freien Funktion mit Bit.
+  fn lnt_freeOfCall(c: int64, k: int64): int64 {
+    var e: int64 := self.lnt_freeFunc(c);
+    if (e == 0) { return -1; }
+    var bits: int64 := peek64(e + 32);
+    var seen: int64 := 0;
+    var j: int64 := 0;
+    var arg: int64 := self.lnt_c0(c);
+    while (arg >= 0) {
+      if (j < 62 && (bits & (1 << j)) != 0) {
+        var x: int64 := arg;
+        if (self.lnt_kind(x) == LNK_CAST) { x := self.lnt_c0(x); }
+        if (x >= 0 && self.lnt_kind(x) == LNK_IDENT && self.lnt_findVar(self.lnt_sPtr(x), self.lnt_sLen(x)) >= 0) {
+          if (seen == k) { return x; }
+          seen := seen + 1;
+        }
+      }
+      j := j + 1;
+      arg := self.lnt_next(arg);
+    }
+    return -1;
+  }
+
+  // Gibt st den Namen n frei (direkt oder ueber den Aufruf einer freien Funktion)?
+  fn lnt_freesName(st: int64, n: pchar, nl: int64): int64 {
+    var k: int64 := 0;
+    var a: int64 := self.lnt_freeArg(st, 0);
+    while (a >= 0) {
+      if (self.lnt_strEq(self.lnt_sPtr(a), self.lnt_sLen(a), n, nl) != 0) { return 1; }
+      k := k + 1;
+      a := self.lnt_freeArg(st, k);
+    }
+    return 0;
+  }
+
+  // Gibt st den Namen n auf jedem Weg frei? (Entwurf: nur if/else und Block.)
   fn lnt_mustFree(st: int64, n: pchar, nl: int64): int64 {
     if (st < 0) { return 0; }
     var k: int64 := self.lnt_kind(st);
@@ -1485,9 +1703,7 @@ pub type Linter = class {
       }
       return 0;
     }
-    var a: int64 := self.lnt_freeTarget(st);
-    if (a >= 0 && self.lnt_strEq(self.lnt_sPtr(a), self.lnt_sLen(a), n, nl) != 0) { return 1; }
-    return 0;
+    return self.lnt_freesName(st, n, nl);
   }
 
   // Ab der Geschwisteranweisung hinter `st` (die n freigegeben hat) nach W038/W039 suchen.
@@ -1496,8 +1712,7 @@ pub type Linter = class {
     while (s >= 0) {
       var k: int64 := self.lnt_kind(s);
       if (self.lnt_walk(s, 2, n, nl) >= 0) { return; }
-      var b: int64 := self.lnt_freeTarget(s);
-      if (b >= 0 && self.lnt_strEq(self.lnt_sPtr(b), self.lnt_sLen(b), n, nl) != 0) {
+      if (self.lnt_freesName(s, n, nl) != 0) {
         self.lnt_wName(38, "double free of", n, nl, self.lnt_lineOf(s));
         return;
       }
@@ -1552,24 +1767,29 @@ pub type Linter = class {
   }
 
   fn lnt_checkFree(first: int64, st: int64) {
-    var a: int64 := self.lnt_freeTarget(st);
-    if (a >= 0) {
+    var k: int64 := 0;
+    var a: int64 := self.lnt_freeArg(st, 0);
+    while (a >= 0) {
       self.lnt_scanFreed(st, self.lnt_sPtr(a), self.lnt_sLen(a));
       self.lnt_scanAliases(first, st, self.lnt_sPtr(a), self.lnt_sLen(a));
-      return;
+      k := k + 1;
+      a := self.lnt_freeArg(st, k);
     }
     if (self.lnt_kind(st) != LNK_IF) { return; }
-    // Kandidaten: die direkten free-Anweisungen des then-Zweigs.
+    // Kandidaten: die Freigaben (direkt oder ueber einen Aufruf) des then-Zweigs.
     var t: int64 := self.lnt_c1(st);
     if (t >= 0 && self.lnt_kind(t) == LNK_BLOCK) { t := self.lnt_c0(t); }
     while (t >= 0) {
-      var b: int64 := self.lnt_freeTarget(t);
-      if (b >= 0) {
+      var j: int64 := 0;
+      var b: int64 := self.lnt_freeArg(t, 0);
+      while (b >= 0) {
         var n: pchar := self.lnt_sPtr(b);
         var nl: int64 := self.lnt_sLen(b);
         if (self.lnt_mustFree(st, n, nl) != 0 && self.lnt_walk(st, 2, n, nl) < 0) {
           self.lnt_scanFreed(st, n, nl);
         }
+        j := j + 1;
+        b := self.lnt_freeArg(t, j);
       }
       t := self.lnt_next(t);
     }
@@ -1799,12 +2019,27 @@ pub type Linter = class {
   fn lnt_declPatternBinds(p: int64) {
     var x: int64 := p;
     while (x >= 0) {
-      if (self.lnt_kind(x) == LNK_PATTERN_BIND && self.lnt_sLen(x) > 0) {
-        self.lnt_declVar(self.lnt_sPtr(x), self.lnt_sLen(x), self.lnt_lineOf(x), 1);
-        self.lnt_markRead(self.lnt_sPtr(x), self.lnt_sLen(x));
+      if (self.lnt_kind(x) == LNK_PATTERN_STRUCT) {
+        // #3579: der Name eines Feldmusters (`P { t: 3 }`) ist der Feldname,
+        // keine Bindung. Gebunden wird nur, was im Feldmuster selbst steht.
+        self.lnt_declFieldPatternBinds(self.lnt_c0(x));
+      } else {
+        if (self.lnt_kind(x) == LNK_PATTERN_BIND && self.lnt_sLen(x) > 0) {
+          self.lnt_declVar(self.lnt_sPtr(x), self.lnt_sLen(x), self.lnt_lineOf(x), 1);
+          self.lnt_markRead(self.lnt_sPtr(x), self.lnt_sLen(x));
+        }
+        self.lnt_declPatternBinds(self.lnt_c0(x));
       }
-      self.lnt_declPatternBinds(self.lnt_c0(x));
       self.lnt_declPatternBinds(self.lnt_c1(x));
+      x := self.lnt_next(x);
+    }
+  }
+
+  // Kette der Feldmuster eines Struct-Musters: je Feld nur das Feldmuster selbst.
+  fn lnt_declFieldPatternBinds(f: int64) {
+    var x: int64 := f;
+    while (x >= 0) {
+      self.lnt_declPatternBinds(self.lnt_c0(x));
       x := self.lnt_next(x);
     }
   }
@@ -2311,6 +2546,9 @@ pub type Linter = class {
                         self.lnt_lineOf(param), 1);
         self.lnt_setLastCls(self.lnt_typeCls(self.lnt_c0(param)));   // #3402
         self.lnt_setLastUns(self.lnt_c0(param));                     // #3400
+        // #3580: ohne Rumpf (Methode einer Schnittstelle, extern) gibt es
+        // nichts zu benutzen; der Parameter ist dort Vertrag, keine Bindung.
+        if (body < 0) { self.lnt_markRead(self.lnt_sPtr(param), self.lnt_sLen(param)); }
         // #2947: Hier stand ein `lnt_markRead` auf JEDEN Parameter. Damit war
         // kein Parameter je ungelesen, und W002 war nicht nur ohne
         // Aufrufstelle, sondern grundsaetzlich unerreichbar. Die Markierung
@@ -2532,6 +2770,7 @@ pub type Linter = class {
   // ----------------------------------------------------------------
 
   pub fn Lint(head: int64) {
+    self.lnt_computeFrees(head);   // #3581: vor dem Lint, damit auch weiter unten stehende Funktionen gelten
     self.lnt_lintTop(head);
     // W016: Check for unused imports after all functions are linted
     self.lnt_checkUnusedImports();
@@ -2607,7 +2846,9 @@ pub type Linter = class {
     self.clsEpoche += 1;
     self.varFloor := 0;
 
-    self.scopeStack := alloc(LNT_SCOPE_CAP * 8);
+    self.scopeCap := LNT_SCOPE_CAP;
+    self.fnTab := 0; self.fnCount := 0;
+    self.scopeStack := alloc(self.scopeCap * 8);
     self.scopeDepth := 0;
 
     self.funcCount := 0;
