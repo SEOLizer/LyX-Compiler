@@ -68,6 +68,18 @@ IntLiteral          = DecimalLiteral
                     | BinaryLiteral
                     | OctalLiteral ;
 
+Hinweise zu den Ganzzahlliteralen (#3538, #3571):
+
+- Wertebereich: Ein Ganzzahlliteral ist hoechstens 2^64-1 (18446744073709551615).
+  Darueber meldet der Lexer einen Fehler (rc != 0); der Wert laeuft nicht mehr
+  still um. Die Grenze gilt fuer alle Basen: 0x, 0b/%, 0o/&, $ (immer Hex-Praefix) und Dezimal.
+- Praefixe % und &: Die Grammatik nennt sie als Literalpraefixe. Der Lexer
+  wertet sie nur dort als Praefix, wo ein Operand beginnen kann (nach
+  `(`, `,`, `=`, `return`, einem Operator). Nach einem Operanden sind sie Rest
+  bzw. UND: `a %3` ist Rest, `13 &6` ist UND (ergibt 4), `x as int64 &6` ist
+  UND. Operanden-Ende sind Bezeichner, Zahl, Zeichenkette, Zeichen, true,
+  false, null, `)`, `]`, `}` und die Typworte.
+
 FloatLiteral        = Digit { Digit | "_" }
                       "."
                       Digit { Digit | "_" } ;
