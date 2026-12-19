@@ -314,6 +314,19 @@ lauf DecimalLiteral.gueltig "$M"'
 lauf EscapeSequence.gueltig "$M"'
   PrintLn("a\tb\\c"); return 0; }' 'a	b\c' 0
 
+# --- Konstanten: Zyklen (#3537) --------------------------------------------
+# Zyklen werden gemeldet (vorher rc 0 mit einem Wert aus halber Rechnung);
+# kreisfreie Vorwaerts- und Mehrfachbezuege bleiben gueltig.
+abw Konst.zyklus "con A: int64 := B + 1;
+con B: int64 := A + 1;
+fn main(): int64 { return A; }" 1 "zyklische Konstante"
+abw Konst.selbstbezug "con A: int64 := A + 1;
+fn main(): int64 { return A; }" 1 "zyklische Konstante"
+abw Konst.dreiring "con A: int64 := B; con B: int64 := C; con C: int64 := A;
+fn main(): int64 { return A; }" 1 "zyklische Konstante"
+lauf Konst.vorwaerts "con A: int64 := B; con B: int64 := C; con C: int64 := 5;
+fn main(): int64 { PrintLn(A); return 0; }" "5" 0
+
 echo "---"
 echo "PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ] || exit 1
