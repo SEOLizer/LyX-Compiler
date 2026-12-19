@@ -69,7 +69,7 @@ if [ "${KOMBI_NUR:-}" != waechter ]; then
   # Ein leerer oder abgebrochener Lauf darf nicht gruen sein.
   soll=$(ls "$K"/*.lyx "$K"/bekannt/*.lyx | wc -l)
   [ "$(wc -l < "$TMP/erg")" = "$soll" ] && [ $gruen -gt 0 ] || no "nicht jedes Programm hat ein Urteil"
-  ok "$gruen Zellen auf allen Zielen richtig, $rot bekannte Defekte (#TODO) weiter rot"
+  ok "$gruen Zellen auf allen Zielen richtig, $rot bekannte Defekte (je Datei mit Issue) weiter rot"
 fi
 
 echo "--- $PASS PASS, $FAIL FAIL"

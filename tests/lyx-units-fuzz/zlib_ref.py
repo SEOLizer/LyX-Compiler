@@ -18,7 +18,7 @@ for l in open(sys.argv[1]):
             fehler += 1
             print("schmutziger Ausgabepuffer geht jetzt: Fuelle(aus, ..) und diesen Zweig entfernen")
         else:
-            print("XFAIL (#TODO): Kompressat in einen nicht genullten Puffer ist kaputt")
+            print("XFAIL (#3563): Kompressat in einen nicht genullten Puffer ist kaputt")
         continue
     ein = bytes.fromhex(f[0])
     try:

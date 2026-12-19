@@ -22,7 +22,7 @@ anzahl() { grep -c "^$1"$'\t' "$2/zellen.tsv"; }
 
 # Zellen ohne Sollwert, deren Ziele bekanntermassen verschieden rechnen:
 # Gleitkomma -> Ganzzahl ausserhalb des Bereichs (NaN, Inf, zu gross), ebnf.md
-# legt nichts fest. #TODO (Issue legt der Integrator an).
+# legt nichts fest. #3565.
 BEKANNT='^cast\.f(32|64)\.(int32\.(nan|inf|ueber_i64)|int64\.(nan|inf|ueber_i64)) '
 
 # vergleich PROGRAMM... — dieselbe Ausgabe auf allen sechs Zellen? Abweichende
@@ -51,7 +51,7 @@ vergleich() {
     ab="$(grep -Ev "$BEKANNT" "$TMP/ab")"
     if [ -n "$ab" ]; then no "$name: Ziele weichen von x86-64 -O0 ab:"; head -20 <<<"$ab" | sed 's/^/    /'
     elif [[ $name != gleit_* ]]; then ok "$name: alle Ziele gleich"
-    elif [ -s "$TMP/ab" ]; then ok "$name: gleich bis auf $(cut -d' ' -f1 "$TMP/ab" | sort -u | wc -l) bekannte Zellen (#TODO)"
+    elif [ -s "$TMP/ab" ]; then ok "$name: gleich bis auf $(cut -d' ' -f1 "$TMP/ab" | sort -u | wc -l) bekannte Zellen (#3565)"
     else no "$name: bekannte Abweichung besteht nicht mehr, BEKANNT streichen"; fi
   done
 }

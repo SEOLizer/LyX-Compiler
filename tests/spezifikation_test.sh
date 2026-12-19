@@ -42,10 +42,12 @@ abw() { # marke, quelle, zeile, text
 
 # Bekannte Abweichung: haelt das HEUTIGE Verhalten fest und wird rot, sobald es
 # sich aendert -- dann die Zeile durch `lauf`/`abw` mit dem Sollwert ersetzen.
+declare -A ISSUE=([PowerExpr.ungueltig]="#3568" [NullCoalesceExpr.ausfuehrung]="#3569" [20.1.indizierter-aufruf]="#3570"
+  [BinaryLiteral.grenz]="#3571" [OctalLiteral.grenz]="#3571")
 bekannt() { # marke, quelle, "rc:stdout" heute, soll
   if bau "$2"; then got="$(cd "$TMP" && timeout 20 ./c 2>/dev/null)"; ist="$?:$got"
   else ist="c$?:"; fi
-  if [[ "$ist" == $3 ]]; then echo "XFAIL $1 (#TODO): Soll $4"
+  if [[ "$ist" == $3 ]]; then echo "XFAIL $1 (${ISSUE[$1]}): Soll $4"
   else no "$1" "Verhalten geaendert: '$ist' statt '$3' -- Soll $4 pruefen, Eintrag anpassen"; fi
 }
 
@@ -167,7 +169,7 @@ abw Param.ungueltig 'fn f(x: Foo): int64 { return 0; }
 '"$M"' return 0; }' 1 "unknown param type"
 # Die Meldung nennt weder den Typ noch die Spalte (#3494, Fehlerkaskade).
 if grep -q Foo "$TMP/c.log"; then no Param.diagnose "Meldung nennt jetzt den Typ -- Zusicherung nachziehen"
-else echo "XFAIL Param.diagnose (#TODO): Soll Typname 'Foo' und Spalte in der Meldung"; fi
+else echo "XFAIL Param.diagnose (#3572): Soll Typname 'Foo' und Spalte in der Meldung"; fi
 
 # --- 20.0 Rueckgabepfad ---------------------------------------------------
 abw 20.0.ohne-return 'fn f(): int64 {

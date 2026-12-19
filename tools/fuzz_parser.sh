@@ -81,9 +81,8 @@ feste_sonden() {
 }
 # Teuer: unaere Kette ist quadratisch, tiefe Bloecke sprengen den Speicher.
 lange_sonden() {
-  # shortcut: #TODO-Platzhalter, bis die Issues angelegt sind.
-  { u; printf 'fn main(): int64 { return '; rep 100000 '- '; echo '1; }'; } > "$T/p.lyx"; sonde unaer-100000 "#TODO-unaer-quadratisch" Frist
-  { u; printf 'fn main(): int64 { '; rep 2000000 '{'; rep 2000000 '}'; echo ' return x; }'; } > "$T/p.lyx"; sonde block-2000000 "#TODO-speicher-signal" Signal
+  { u; printf 'fn main(): int64 { return '; rep 100000 '- '; echo '1; }'; } > "$T/p.lyx"; sonde unaer-100000 "#3559" Frist
+  { u; printf 'fn main(): int64 { '; rep 2000000 '{'; rep 2000000 '}'; echo ' return x; }'; } > "$T/p.lyx"; sonde block-2000000 "#3560" Signal
 }
 
 # ── Mutationen ────────────────────────────────────────────────────────────

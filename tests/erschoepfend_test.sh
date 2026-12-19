@@ -26,7 +26,7 @@ ziele() {
     if [ "$u" = gleich ]; then ok "$(basename "$f"): alle Ziele gleich"; else no "$(basename "$f"): $u"; fi
   done
 }
-# Bekannte Abweichung #TODO: `con r: int64 := (k as bool) as int64;` rechnet
+# Bekannte Abweichung #3566: `con r: int64 := (k as bool) as int64;` rechnet
 # x86-64 (Wert wie zur Laufzeit), arm64 und riscv weisen es ab. Muss so bleiben,
 # bis die Probe streichen kann; die gl_-Programme nehmen dort die Ausdrucksform.
 bool_con() {
@@ -36,7 +36,7 @@ bool_con() {
     if "$LYXC" --std-path="$ROOT" --target=$t "$TMP/bc.lyx" -o "$TMP/bc.$t" >/dev/null 2>&1; then ist+=" $t=ja"; else ist+=" $t=nein"; fi
   done
   if [ "$ist" = " x86_64=ja arm64=nein riscv=nein" ] && [ "$("$TMP/bc.x86_64")" = 2 ]; then
-    ok "con mit as bool: bekannte Abweichung (#TODO) unveraendert"
+    ok "con mit as bool: bekannte Abweichung (#3566) unveraendert"
   else no "con mit as bool:$ist — Probe und bool-Sonderfall in erschoepfend.py nachziehen"; fi
 }
 bool_con
