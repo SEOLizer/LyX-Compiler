@@ -582,6 +582,11 @@ pub type Sema = class {
   // Wie symAliasPtr ein PARALLELES Feld: SEMA_SYM_SIZE haengt an mehreren
   // Rechnungen und bleibt unangetastet.
   symReadonly: int64;
+  // #3610: Wert einer Ganzzahlkonstante je Symbol, beim Eintragen in ITS Knotentabelle
+  // ausgerechnet. _lookupConst liest den Knoten sonst in der Tabelle des Aufrufers, und
+  // eine importierte Konstante ergab dort still 0 (`@if (X)` nahm den @else-Zweig).
+  symKonstWert: int64;   // 8 Byte je Symbol
+  symKonstOk:   int64;   // 1 Byte je Symbol: 1 = Wert gueltig
   curAlias:    int64;   // Alias des gerade verarbeiteten Imports, 0 = keiner
   curAliasLen: int64;
 
@@ -972,6 +977,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self.syms[self.symCount].nodeIdx    := nodeIdx;
     self.syms[self.symCount].isVolatile := 0;
     if (self.symCount < self.privCap) { poke8(self.symReadonly + self.symCount, 0); }   // #1858
+    if (self.symCount < self.privCap) { poke8(self.symKonstOk + self.symCount, 0); }     // #3610
     if (self.symCount < self.privCap) {   // #1262
       poke64(self.symAliasPtr + self.symCount * 8, self.curAlias);
       poke64(self.symAliasLen + self.symCount * 8, self.curAliasLen);
@@ -2798,7 +2804,19 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       if (typeId == TY_UNKNOWN) { typeId := TY_USER; }
       var beschrieben: bool := false;
       if (nurUnbeschrieben != 0) { beschrieben := rdr.LyrDeklHat(namePtr, nameLen); }
-      if (!beschrieben) { self._pushSym(namePtr, nameLen, symKind, typeId, -2); }
+      if (!beschrieben) {
+        // #3610: Eine importierte Ganzzahlkonstante traegt ihren WERT im Symbol.
+        // Ohne den blieb `@if (X)` still beim @else-Zweig. Text (Art 1/2) bleibt wie bisher.
+        var kwW: int64 := alloc(8); var kwA: int64 := alloc(8);
+        if (symKind == SYM_CON && rdr.LyrKonWert(namePtr, nameLen, kwW, kwA) && peek64(kwA) == 0) {
+          var kTyp: int64 := typeId;
+          if (kTyp == TY_UNKNOWN || kTyp == TY_USER) { kTyp := TY_INT64; }
+          self.InjectConTyp(namePtr, nameLen, peek64(kwW), kTyp);
+        } else {
+          self._pushSym(namePtr, nameLen, symKind, typeId, -2);
+        }
+        free(kwW, 8); free(kwA, 8);
+      }
       si += 1;
     }
   }
@@ -3653,10 +3671,25 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   // WP-CS-06: @if constant-folding helpers
   // ------------------------------------------------------------------
 
+  // #3610: Den Wert einer Konstante beim Eintragen ausrechnen, solange ihr Knoten in der
+  // aktiven Tabelle steht. Nicht faltbar (Text, f64, unbekannter Name) = kein Wert.
+  fn _konstWertMerken(si: int64, initNi: int64) {
+    if (si < 0 || si >= self.privCap || initNi < 0) { return; }
+    var alt: int64 := _semaKonstStill;
+    _semaKonstStill := 1; _semaKonstFehl := 0;
+    var v: int64 := self._evalConstExpr(initNi);
+    var fehl: int64 := _semaKonstFehl;
+    _semaKonstStill := alt; _semaKonstFehl := 0;
+    if (fehl != 0) { return; }
+    poke64(self.symKonstWert + si * 8, v);
+    poke8(self.symKonstOk + si, 1);
+  }
+
   fn _lookupConst(name: pchar, nlen: int64): int64 {
     var si: int64 := self.Lookup(name, nlen);
     if (si < 0) { return 0; }
     if (self.SymKind(si) != SYM_CON) { return 0; }
+    if (si < self.privCap && peek8(self.symKonstOk + si) != 0) { return peek64(self.symKonstWert + si * 8); }
     var nodeIdx: int64 := self.SymNodeIdx(si);
     if (self.IsInjCon(nodeIdx) != 0) { return self.InjConValue(nodeIdx); }
     if (nodeIdx < 0) { return 0; }
@@ -6958,6 +6991,19 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       }
       return self._lookupConst(idNm, idNl);
     }
+    if (k == SNK_CAST) {
+      // #3610: `7 as int64` ist ein konstanter Wert. Nur die Ganzzahlziele, deren
+      // Breite 64 Bit ist -- eine schmale Breite wuerde gekuerzt, das bleibt laut.
+      var ctn: int64 := self.sn_c1(ni);
+      if (ctn >= 0 && self.sn_kind(ctn) == SNK_TYPE_NAME) {
+        var ctp: pchar := self.sn_sVal(ctn);
+        var ctl: int64 := self.sn_sLen(ctn);
+        if (self._strNEq(ctp, ctl, "int64", 5) || self._strNEq(ctp, ctl, "i64", 3)
+            || self._strNEq(ctp, ctl, "uint64", 6) || self._strNEq(ctp, ctl, "u64", 3)) {
+          return self._evalConstExpr(self.sn_c0(ni));
+        }
+      }
+    }
     if (k == SNK_UNOP) {
       var uop: int64 := self.sn_iVal(ni);
       var cv: int64 := self._evalConstExpr(self.sn_c0(ni));
@@ -7168,6 +7214,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       self._pushSym(name, nlen, SYM_GENERIC_FUNC, TY_VOID, ni);
     } else if (k == SNK_CON_DECL) {
       self._pushSym(name, nlen, SYM_CON, self._conSymTyp(ni), ni);
+      self._konstWertMerken(self.symCount - 1, self.sn_c1(ni));   // #3610
       self._markReadonly();                                   // #1858
       // #3399 Rest: `con X: uint8 := 300;` kuerzte still.
       if (self.sn_c0(ni) >= 0 && self.sn_c1(ni) >= 0) { self._checkIntKonstBereich(self.ResolveType(self.sn_c0(ni)), self.sn_c1(ni), ni); }
@@ -12601,6 +12648,15 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self.injConCount += 1;
   }
 
+  // #3610: Ganzzahlkonstante mit Wert und Typ -- wie InjectConInt, aber mit dem
+  // Typ, den der Symbolabschnitt einer importierten Unit nennt.
+  pub fn InjectConTyp(name: pchar, nlen: int64, val: int64, typ: int64): void {
+    if (self.injConCount >= self.injConCap) { self._growInjCons(); }
+    poke64(self.injConValues + self.injConCount * 8, val);
+    self._pushSym(name, nlen, SYM_CON, typ, 0 - (self.injConCount + 3));
+    self.injConCount += 1;
+  }
+
   // WP-CS-05: inject a bool compile-time constant (e.g. TARGET_LINUX).
   pub fn InjectConBool(name: pchar, val: bool): void {
     var ival: int64 := 0;
@@ -13576,6 +13632,10 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self.symReadonly := alloc(self.privCap);        // #1858
     var rz: int64 := 0;
     while (rz < self.privCap) { poke8(self.symReadonly + rz, 0); rz := rz + 1; }
+    self.symKonstWert := alloc(self.privCap * 8);   // #3610
+    self.symKonstOk   := alloc(self.privCap);
+    var kz: int64 := 0;
+    while (kz < self.privCap) { poke8(self.symKonstOk + kz, 0); kz := kz + 1; }
     self.privFlags  := alloc(self.privCap);
     self.privModPtr := alloc(self.privCap * 8);
     self.privModLen := alloc(self.privCap * 8);
