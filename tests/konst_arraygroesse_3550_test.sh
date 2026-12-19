@@ -22,5 +22,23 @@ out="$(cd "$ROOT" && "$LYXC" --std-path="$ROOT" "$TMP/null.lyx" -o "$TMP/null.bi
 if [ $rc = 1 ] && grep -q "keine positive Konstante" <<<"$out"; then ok "con M := 0 als Groesse: laut abgewiesen"
 else no "con M := 0 als Groesse: rc=$rc, Meldung fehlt"; fi
 
+# Klassen- und Struct-Feld: dort lief der Feldtyp nicht durch ResolveType (len 0).
+printf 'unit main;\ncon M: int64 := 3;\ntype K = class { f: int64[M]; fn x(): int64 { return 0; } };\ntype S = struct { f: [M]u8; };\nfn main(): int64 { var k: K := new K(); var s: S; k.f[2] := 5; s.f[2] := 7; PrintInt(len(k.f)); PrintStr(" "); PrintInt(len(s.f)); PrintStr(" "); PrintInt(k.f[2] + s.f[2]); return 0; }\n' > "$TMP/feld.lyx"
+if (cd "$ROOT" && "$LYXC" --std-path="$ROOT" "$TMP/feld.lyx" -o "$TMP/feld.bin") >/dev/null 2>&1 &&
+   [ "$("$TMP/feld.bin")" = "3 3 12" ]; then ok "con-Groesse in Klassen- und Struct-Feld"
+else no "con-Groesse in Klassen- und Struct-Feld"; fi
+
+# Importierte Klasse mit Konstante der Unit als Feldgroesse, aus Quelle und aus .lyu.
+printf 'unit u;\npub con N: int64 := 3;\npub type U = class { f: int64[N]; pub fn x(): int64 { return 0; } };\n' > "$TMP/u.lyx"
+printf 'import u;\nfn main(): int64 { var k: U := new U(); k.f[2] := 5; PrintInt(len(k.f)); PrintStr(" "c); PrintInt(k.f[2]); return 0; }\n' > "$TMP/m.lyx"
+if (cd "$ROOT" && "$LYXC" --std-path="$ROOT" -I "$TMP" "$TMP/m.lyx" -o "$TMP/m.bin") >/dev/null 2>&1 &&
+   [ "$("$TMP/m.bin")" = "3 5" ]; then ok "con-Groesse in importierter Klasse (Quelle)"
+else no "con-Groesse in importierter Klasse (Quelle)"; fi
+rm -f "$TMP/m.bin"
+if (cd "$TMP" && "$LYXC" --std-path="$ROOT" --compile-unit u.lyx -o u.lyu) >/dev/null 2>&1 && mv "$TMP/u.lyx" "$TMP/u.weg" &&
+   (cd "$ROOT" && "$LYXC" --std-path="$ROOT" -I "$TMP" "$TMP/m.lyx" -o "$TMP/m.bin") >/dev/null 2>&1 &&
+   [ "$("$TMP/m.bin")" = "3 5" ]; then ok "con-Groesse in importierter Klasse (.lyu)"
+else no "con-Groesse in importierter Klasse (.lyu)"; fi
+
 echo "--- $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
