@@ -39,5 +39,11 @@ rot known_zu_breit "^FAIL.*ausserhalb von KNOWN" bash "$RUN" "$T/known.lyx"
 printf '// KNOWN: #1 9:W001\nfn main(): int64 { return 0; }\n' > "$T/stale.lyx"
 rot known_veraltet "^STALE_KNOWN" bash "$RUN" "$T/stale.lyx"
 
+# #3533: lintprobe vergleicht nur Zeile und Code; der Name im Text hinter `+`/`-` hier.
+out="$("$LYXC" --std-path="$ROOT" --lint-only --warn-all "$P/examples/mut_litziel.lyx" 2>&1)"
+for v in s t; do
+  if printf '%s\n' "$out" | grep -q "W029 write into a string literal via '$v'"; then ok "W029 nennt '$v'"; else no "W029 nennt '$v'" "$out"; fi
+done
+
 echo "PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]
