@@ -34,6 +34,9 @@ F+=("kette_richtig|var g: Gross := new Gross(); g.a := 3; var bb: Basis := g; va
 F+=("kette_falsch|var b: Basis := new Basis(); var k: Gross := b as Gross; PrintLn(k.a);||1")
 F+=("f64_as_typ|var q := 2.5 as? f64; PrintLn(q * 2.0);|5.000000|0")
 F+=("pchar_as_typ|var s: pchar := \"abc\"; var t: pchar := s as? pchar; PrintLn(t);|abc|0")
+F+=("builtin_n_as_f64|var n: int64 := 3; PrintLn(n as? f64);|3.000000|0")
+F+=("builtin_f_as_int64|var f: f64 := 2.5; PrintLn(f as? int64);|2|0")
+F+=("builtin_bool|var b: bool := 2 as? bool; PrintLn(b);|true|0")
 F+=("klasse_as_typ|var g: Gross := new Gross(); g.b := 7; var bb: Basis := g; PrintLn((bb as? Gross).b);|7|0")
 
 # Prueft ein Programm: $1 Binary, $2 Emulator, $3 Sollausgabe, $4 Sollrc.
