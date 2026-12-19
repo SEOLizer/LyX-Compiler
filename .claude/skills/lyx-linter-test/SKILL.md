@@ -11,6 +11,8 @@ Meldungstext** gemessen sind. Eine `lnt_warn(...)`-Zeile im Quelltext ist keine
 funktionierende Regel (#2947: sechs von zwanzig Codes hatten keine Aufrufstelle;
 #3402: W013/W017 haben eine und feuern trotzdem nie).
 
+Sprachsemantik und Codegen (kein Linter): Skill `lyx-language-verification`.
+
 ## Umfang aus dem Auftrag ableiten
 
 | Auftrag | Tun |
