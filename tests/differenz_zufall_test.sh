@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tests/differenz_zufall_test.sh — Zufallsprogramme mit definiertem Verhalten
-# (ebnf.md §20.3) ueber x86-64/arm64/riscv, je -O0/-O2 (#3465). Der Vergleich
+# (docs/ebnf.md §20.3) ueber x86-64/arm64/riscv, je -O0/-O2 (#3465). Der Vergleich
 # ist der von tests/differenz_bestand_test.sh (--eins).
 #
 #   differenz_zufall_test.sh                  kurzer Lauf, feste Startwerte 1..40

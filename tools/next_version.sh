@@ -14,14 +14,14 @@
 #   1.0.13A  = naechster Tag mit einem Build, erstes Kompilat
 #
 # Warum ueberhaupt ein Skript: die Version steht an FUENF lebenden Stellen
-# (Makefile, README-Badge, vier Strings in src/lyxc.lyx, Kopf von ebnf.md, die
+# (Makefile, README-Badge, vier Strings in src/lyxc.lyx, Kopf von docs/ebnf.md, die
 # .TH-Kopfzeile von man/lyxc.1 samt gepackter Paketkopie und das Version-Feld
 # in lyx-compiler/DEBIAN/control).
 # Von Hand gepflegt laufen die auseinander; `tests/version_consistency_test.sh`
 # faengt das ab, aber besser gar nicht erst entstehen lassen.
 #
 # HISTORISCHE Angaben bleiben unberuehrt. Saetze wie „bis 1.0.11D war das so"
-# in sema.lyx, ebnf.md §20.1 oder unter work/ beschreiben einen Zeitpunkt;
+# in sema.lyx, docs/ebnf.md §20.1 oder unter work/ beschreiben einen Zeitpunkt;
 # mitzuziehen wuerde sie falsch machen. Das Skript fasst deshalb nur die fuenf
 # bekannten Stellen an, nicht jedes Vorkommen der Zeichenkette. In man/lyxc.1
 # heisst das: nur die .TH-Kopfzeile, nicht der Kommentar darueber, der den
@@ -41,7 +41,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MAKEFILE="$ROOT/Makefile"
 README="$ROOT/README.md"
 LYXC="$ROOT/src/lyxc.lyx"
-EBNF="$ROOT/ebnf.md"
+EBNF="$ROOT/docs/ebnf.md"
 MAN="$ROOT/man/lyxc.1"                                    # #1766
 CONTROL="$ROOT/lyx-compiler/DEBIAN/control"               # #1955
 MANPKG="$ROOT/lyx-compiler/usr/share/man/man1/lyxc.1.gz"  # #1766

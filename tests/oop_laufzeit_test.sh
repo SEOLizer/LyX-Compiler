@@ -90,7 +90,7 @@ run "virtuell_mit_override" \
   'pub type TB = class { fn Create() {} virtual fn W(): int64 { return 1; } } pub type TA = class extends TB { fn Create() {} override fn W(): int64 { return 2; } } fn main(): int64 { var o: TB := new TA(); return o.W(); }' 2
 
 # Interface: die implementierende Methode braucht KEIN `virtual` — die Zusage
-# steckt im `implements` (ebnf.md §Interfaces).
+# steckt im `implements` (docs/ebnf.md §Interfaces).
 run "interface_einfach" \
   'pub type IWert = interface { fn Hole(): int64; } pub type TWert = class implements IWert { a: int64; b: int64; fn Create() { self.a := 42; self.b := 7; } fn Hole(): int64 { return self.a + self.b; } } fn Mach(): IWert { return new TWert() as IWert; } fn main(): int64 { var w: IWert := Mach(); return w.Hole(); }' 49
 # Zwei Klassen an einem Interface: der Aufruf muss die richtige treffen.

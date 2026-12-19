@@ -268,7 +268,7 @@ fn criticalCounter(): int64 {
 
 #### LCBS Annotations (`@capabilities`, `@uses_caller_cap`, `@cap`)
 
-These annotations are part of the Lyx Capability-Based Security (LCBS) system. See `doc/capabilities.md` for the full reference.
+These annotations are part of the Lyx Capability-Based Security (LCBS) system. See `docs/capabilities.md` for the full reference.
 
 An `extern fn` whose symbol the compiler cannot classify needs a capability annotation (FFI sandbox, fail-closed). The standard library is exempt as the binding layer — but only units that were actually read from the authoritative library tree: `--std-path` / `LYX_STD_PATH` if set, otherwise the installation (`/usr/include/lyx/units`). The unit name alone (`std.*`, `src.*`) or a directory called `std/` next to the program does not grant this trust (since 1.2.20D, #2202). When compiling from a checkout of the library itself, name it: `--std-path=.`.
 

@@ -83,7 +83,7 @@ fn main(): int64 {
 # Ausgewertet wird in PARAMETERREIHENFOLGE, nicht in der geschriebenen. Das
 # ist eine Festlegung, keine Nebenwirkung: die Argumentliste wird auf die
 # Parameterreihenfolge umgehaengt, und der Codegen laeuft sie von vorn ab.
-# ebnf.md §20.1 haelt die Regel fest. Geprueft wird sie ueber einen
+# docs/ebnf.md §20.1 haelt die Regel fest. Geprueft wird sie ueber einen
 # Seiteneffekt — am WEG statt am Ergebnis, sonst bliebe sie unbelegt.
 out "Auswertung folgt der Parameterreihenfolge" 'import std.io;
 var log: pchar := ""c;

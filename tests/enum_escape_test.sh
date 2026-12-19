@@ -15,7 +15,7 @@
 # #1285: Eine unbekannte Escape-Sequenz wurde zum blossen Zeichen: aus
 # "A\x42C" wurde "Ax42C". Das hatte ein echtes Opfer — std/crt.lyx baut seine
 # Farbausgabe auf "\x1b[…m" auf und lieferte den sichtbaren Text "x1b[31m"
-# statt der ANSI-Sequenz. `\xHH` ist jetzt umgesetzt (und in ebnf.md §1
+# statt der ANSI-Sequenz. `\xHH` ist jetzt umgesetzt (und in docs/ebnf.md §1
 # nachgetragen), alles Uebrige wird gemeldet.
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

@@ -3,7 +3,7 @@
 #
 # Die Maschinerie war vollständig da — Tupel-Rückgabetyp, Rückgabe zweier
 # Werte, Entpacken über `var a, b := f()` —, aber nur in ECKIGEN Klammern
-# (`[int64, int64]`). `ebnf.md` §7 (TupleType) und §15 (TupleExpr) schreiben
+# (`[int64, int64]`). `docs/ebnf.md` §7 (TupleType) und §15 (TupleExpr) schreiben
 # RUNDE, und die Dokumentation ebenso. Damit scheiterte jedes Beispiel aus der
 # Doku, obwohl die Umsetzung darunter funktionierte.
 #
@@ -14,7 +14,7 @@
 # nur über die runde Form hätte nicht gezeigt, ob die eckige noch trägt.
 #
 # NICHT unterstützt und bewusst nicht ergänzt: `var (q, r) := f()` mit
-# Klammern. `ebnf.md` §12 (TupleUnpackStmt) schreibt die Form OHNE Klammern
+# Klammern. `docs/ebnf.md` §12 (TupleUnpackStmt) schreibt die Form OHNE Klammern
 # vor; die geklammerte steht nur in der DokuWiki. Der Test hält das fest,
 # damit die Doku die richtige Form übernehmen kann.
 
@@ -124,7 +124,7 @@ fn main(): int64 {
   return 0;
 }' '6'
 
-# Die geklammerte Entpackform ist NICHT spezifiziert (ebnf.md §12 kennt sie
+# Die geklammerte Entpackform ist NICHT spezifiziert (docs/ebnf.md §12 kennt sie
 # ohne Klammern) und wird abgewiesen — die DokuWiki fuehrt sie faelschlich.
 rejects "geklammerte Entpackform nicht spezifiziert" 'import std.io;
 fn dm(a: int64, b: int64): (int64, int64) { return (a / b, a % b); }

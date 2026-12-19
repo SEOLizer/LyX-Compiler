@@ -78,7 +78,7 @@ runs "Blockrumpf mit Zuweisung"        "$PRE fn main(): int64 { var r: int64 := 
 runs "Block als Ausdruck: letzte Anweisung ist der Wert" "$PRE fn main(): int64 { var v: int64 := match 1 { case 1 => { set(1); set(42) } case _ => 0; }; return v; }" 42
 runs "Blockrumpf mit Waechter"         "$PRE fn main(): int64 { var r: int64 := 0; match 5 { case 5 if 1 == 1 => { r := 42; } case _ => { r := 1; } } return r; }" 42
 
-# Qualifizierte Enum-Muster: ebnf.md §14 fuehrt EnumPattern = Ident "." Ident.
+# Qualifizierte Enum-Muster: docs/ebnf.md §14 fuehrt EnumPattern = Ident "." Ident.
 runs "qualifiziertes Enum-Muster"      "$PRE fn main(): int64 { g_hit := 0; match C.G { case C.R => set(10); case C.G => set(42); case C.B => set(12); } return g_hit; }" 42
 runs "qualifiziert und blank gemischt" "$PRE fn main(): int64 { g_hit := 0; match C.B { case R => set(10); case C.B => set(42); case _ => set(9); } return g_hit; }" 42
 

@@ -27,7 +27,7 @@ SPEC_STATUS = "Arbeitsentwurf, ohne normativen Status, nicht freigegeben"
 # aber ohne automatischen Treffer (Fehlalarme überwögen, KTD-019).
 UNMATCHED_ALTERNATIVES = {"Recht", "aus", "an", "aktiv", "erreichbar", "Link"}
 
-# Geschützte Eigennamen dieses Projekts (CLAUDE.md, doc/sprachen-und-toolchain.md).
+# Geschützte Eigennamen dieses Projekts (CLAUDE.md, docs/sprachen-und-toolchain.md).
 PROJECT_PROTECTED = ["Lyx", "lyxc", "LyxOS", "aurum", "Claude Code", "KTD"]
 
 GROUPS = {  # Abschnitt im Katalog -> (Kennung, Kurzname)

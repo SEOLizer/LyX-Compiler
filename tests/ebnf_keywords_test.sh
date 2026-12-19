@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# tests/ebnf_keywords_test.sh — Keyword-Liste in ebnf.md gegen den Compiler.
+# tests/ebnf_keywords_test.sh — Keyword-Liste in docs/ebnf.md gegen den Compiler.
 #
-# ebnf.md trug lange die Version 0.9.5B und war entsprechend abgedriftet: 19
+# docs/ebnf.md trug lange die Version 0.9.5B und war entsprechend abgedriftet: 19
 # reservierte Woerter fehlten (darunter `type`, `in`, `is`, `pool`, `parallel`,
 # `interface`), und fuenf gelistete waren gar nicht reserviert (`Self`, `flat`,
 # `packed`, `check`, `limit`). Wer sich auf die Doku verliess, stiess erst beim
 # Uebersetzen darauf — und die Fehlermeldung nennt den Bezeichner nicht einmal,
 # sondern scheitert an der naechsten Konstruktion (siehe LX-27, `pool`).
 #
-# Der Test prueft jedes in ebnf.md gelistete Wort direkt am Compiler: als
+# Der Test prueft jedes in docs/ebnf.md gelistete Wort direkt am Compiler: als
 # Variablenname eingesetzt muss ein reserviertes Wort einen Fehler ausloesen,
 # ein nicht gelistetes darf es nicht. Damit kann die Liste nicht mehr
 # unbemerkt von der Sprache abweichen.
@@ -18,9 +18,9 @@ LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 
-# Reserviert laut ebnf.md, Abschnitt 2.1
+# Reserviert laut docs/ebnf.md, Abschnitt 2.1
 # Zeilenumbrueche zu Leerzeichen: der Mustervergleich unten sucht " wort ".
-DOC_KW=$(awk '/^## 2\.1 Reserved Keywords/,/^Zwei Sonderfaelle/' "$ROOT/ebnf.md" \
+DOC_KW=$(awk '/^## 2\.1 Reserved Keywords/,/^Zwei Sonderfaelle/' "$ROOT/docs/ebnf.md" \
          | sed -n '/^```text$/,/^```$/p' | sed '1d;$d' | tr '\n' ' ')
 
 # Im Lexer eingetragen (Quelle der Wahrheit fuer die Vollstaendigkeit)
@@ -38,7 +38,7 @@ fails=0; checked=0
 for kw in $DOC_KW; do
   checked=$((checked+1))
   if [ "$(is_reserved "$kw")" -eq 0 ]; then
-    echo "FAIL '$kw' steht in ebnf.md 2.1, ist aber als Bezeichner verwendbar"
+    echo "FAIL '$kw' steht in docs/ebnf.md 2.1, ist aber als Bezeichner verwendbar"
     fails=$((fails+1))
   fi
 done
@@ -49,14 +49,14 @@ for kw in $LEX_KW; do
   case " $DOC_KW " in *" $kw "*) continue ;; esac
   [ "$kw" = "char" ] && continue
   if [ "$(is_reserved "$kw")" -eq 1 ]; then
-    echo "FAIL '$kw' ist reserviert, fehlt aber in ebnf.md 2.1"
+    echo "FAIL '$kw' ist reserviert, fehlt aber in docs/ebnf.md 2.1"
     fails=$((fails+1))
   fi
 done
 
 if [ "$fails" -eq 0 ]; then
-  echo "PASS ebnf.md 2.1: $checked Keywords, alle gegen den Compiler bestaetigt"
+  echo "PASS docs/ebnf.md 2.1: $checked Keywords, alle gegen den Compiler bestaetigt"
   exit 0
 fi
-echo "Ergebnis: $fails Abweichung(en) zwischen ebnf.md und Compiler"
+echo "Ergebnis: $fails Abweichung(en) zwischen docs/ebnf.md und Compiler"
 exit 1

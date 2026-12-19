@@ -2,7 +2,7 @@
 # tests/ebnf_struktur_test.sh — #2931, #2932, #2933, #2934, #2935.
 #
 # Fuenf Befunde einer Runde, eine Ursache: die Grammatik wurde als Text
-# gepflegt, nicht als Aufzaehlung. Abschnitt 19 von ebnf.md fordert selbst
+# gepflegt, nicht als Aufzaehlung. Abschnitt 19 von docs/ebnf.md fordert selbst
 # "Every referenced nonterminal SHALL be defined exactly once" -- geprueft hat
 # das niemand, und so standen in 1.2.61F ein undefiniertes Nichtterminal
 # (CapabilitiesAttr, #2931), vier Doppeldefinitionen (HexDigit/RangeBound
@@ -25,11 +25,11 @@ PASS=0; FAIL=0
 ok() { echo "PASS $1"; PASS=$((PASS+1)); }
 no() { echo "FAIL $1: $2"; FAIL=$((FAIL+1)); }
 
-# --- Teil 1: Struktur von ebnf.md ------------------------------------------
+# --- Teil 1: Struktur von docs/ebnf.md ------------------------------------------
 # Startregeln und Regeln, die absichtlich nur beschreibend dastehen, stehen in
 # AUSNAHMEN. Wer hier etwas eintraegt, nennt den Grund -- eine stillschweigend
 # gewachsene Ausnahmeliste macht die Pruefung wieder wertlos (CLAUDE.md).
-python3 "$ROOT/tests/lib/ebnf_regeln.py" "$ROOT/ebnf.md" > "$TMP/struktur.txt"
+python3 "$ROOT/tests/lib/ebnf_regeln.py" "$ROOT/docs/ebnf.md" > "$TMP/struktur.txt"
 anz="$(grep -c '^' "$TMP/struktur.txt")"
 regeln="$(sed -n '1s/^REGELN //p' "$TMP/struktur.txt")"
 if [ "$anz" -eq 1 ]; then
@@ -47,9 +47,9 @@ fi
 
 # Die Falle aus #2932 selbst: ein `*` unmittelbar vor `)` in Kommentarprosa
 # schliesst den Kommentar. Nach Zielnamen wie arm-cm*/esp32* gehoert kein `)`.
-if grep -n '(\*' -A0 "$ROOT/ebnf.md" >/dev/null && grep -nE '[A-Za-z0-9_-]\*\)' "$ROOT/ebnf.md" \
+if grep -n '(\*' -A0 "$ROOT/docs/ebnf.md" >/dev/null && grep -nE '[A-Za-z0-9_-]\*\)' "$ROOT/docs/ebnf.md" \
      | grep -vE '^\s*[0-9]+:\s*\*\)' | grep -q .; then
-  no "2932-sternfalle" "$(grep -nE '[A-Za-z0-9_-]\*\)' "$ROOT/ebnf.md" | head -3 | tr '\n' '; ')"
+  no "2932-sternfalle" "$(grep -nE '[A-Za-z0-9_-]\*\)' "$ROOT/docs/ebnf.md" | head -3 | tr '\n' '; ')"
 else
   ok "2932-sternfalle"
 fi

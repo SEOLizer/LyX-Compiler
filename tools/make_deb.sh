@@ -55,7 +55,7 @@ DOC_DST="$PKG_DIR/usr/share/doc/lyx-compiler"
 # gar keine Lyx-Units, und mit der Entscheidung "kein Quellcode im Paket" fiel
 # es aus dem Paket. #2957: der Bestand ist seit 1.2.62E ganz ausgegliedert
 # (eigenes Repo mit eigener CI), weil ihn hier kein Ziel baute und kein Test
-# prüfte; siehe doc/sprachen-und-toolchain.md.
+# prüfte; siehe docs/sprachen-und-toolchain.md.
 QUELLEN=(std data)
 
 ARCH=""

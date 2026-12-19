@@ -2321,7 +2321,7 @@ gehoert aufgeschrieben: Schweigen liest sich an dieser Stelle wie eine Zusage
 | **Unabhaengigkeit der Verifikation** | DO-178C fordert ab DAL C punktuell und ab DAL B/A breit Unabhaengigkeit zwischen Erstellung und Verifikation (Tabellen A-3..A-7, Spalte "with independence"). Im heutigen Arbeitsablauf dieses Baums ist sie nicht gegeben. Das ist keine Code-Frage, aber der Punkt, der eine Zertifizierung zuerst stoppt. |
 
 Die Anforderungen, gegen die sich die Safety-Mittel einzeln pruefen lassen,
-stehen in `doc/anforderungen-safety.md` (#2921).
+stehen in `docs/anforderungen-safety.md` (#2921).
 
 ## 20.3 Verhalten bei Null-, Grenz- und Randfaellen (#3460)
 

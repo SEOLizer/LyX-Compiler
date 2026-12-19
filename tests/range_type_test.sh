@@ -3,7 +3,7 @@
 #
 # Zwei Befunde lagen zusammen:
 #
-#   1. Die in ebnf.md §7 (RangeTypeDef) und in der Dokumentation verwendete
+#   1. Die in docs/ebnf.md §7 (RangeTypeDef) und in der Dokumentation verwendete
 #      Form `type X = int64 range 0..100;` parste nicht.
 #   2. `type X = int64[0..100];` übersetzte fehlerfrei und liess Werte
 #      ausserhalb des Bereichs kommentarlos durch. Das war kein Bereichstyp,
@@ -21,7 +21,7 @@
 #
 # NICHT abgedeckt und bewusst nicht behauptet: Laufzeitprüfung berechneter
 # Werte sowie Parameter, Rückgaben und Strukturfelder. Siehe den Kopf von
-# ebnf.md §20.1 und das Folge-Issue.
+# docs/ebnf.md §20.1 und das Folge-Issue.
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"

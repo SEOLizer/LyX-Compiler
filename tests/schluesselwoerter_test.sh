@@ -1,8 +1,8 @@
 #!/bin/bash
-# #1653 — reservierte Woerter: Liste in ebnf.md und Meldung im Parser
+# #1653 — reservierte Woerter: Liste in docs/ebnf.md und Meldung im Parser
 #
 # Der Test haelt die Grammatik am Compiler fest. Ohne ihn verrottet die Liste
-# in ebnf.md beim naechsten neuen Schluesselwort, und niemand merkt es —
+# in docs/ebnf.md beim naechsten neuen Schluesselwort, und niemand merkt es —
 # genau der Zustand, aus dem #1653 entstanden ist.
 #
 # Geprueft wird beides in beide Richtungen:
@@ -17,13 +17,13 @@ PASS=0; FAIL=0
 ok()  { echo "PASS: $1"; PASS=$((PASS+1)); }
 bad() { echo "FAIL: $1"; FAIL=$((FAIL+1)); }
 
-# Die harten Woerter aus der Keyword-Produktion in ebnf.md lesen.
-hart=$(awk '/^Keyword           =/,/;$/' ebnf.md | grep -oE '"[a-z_]+"' | tr -d '"' | sort -u)
+# Die harten Woerter aus der Keyword-Produktion in docs/ebnf.md lesen.
+hart=$(awk '/^Keyword           =/,/;$/' docs/ebnf.md | grep -oE '"[a-z_]+"' | tr -d '"' | sort -u)
 anzahl=$(echo "$hart" | wc -w)
 if [ "$anzahl" -lt 50 ]; then
-  bad "Keyword-Produktion in ebnf.md gefunden (nur $anzahl Woerter)"
+  bad "Keyword-Produktion in docs/ebnf.md gefunden (nur $anzahl Woerter)"
 else
-  ok "Keyword-Produktion in ebnf.md gefunden ($anzahl Woerter)"
+  ok "Keyword-Produktion in docs/ebnf.md gefunden ($anzahl Woerter)"
 fi
 
 # Die weichen aus der Tabelle in Abschnitt 2.2. #2951: bis 1.2.62D stand die
@@ -35,7 +35,7 @@ fi
 # Die Endmarke darf NICHT '^## ' sein: die Startzeile passt selbst darauf, der
 # Bereich endet dann sofort und die Tabelle bleibt ungelesen (gemessen: 1 Wort
 # statt 8).
-weich=$( (awk '/^## 2.2 Soft Keywords/,/^# 3\. Program Structure/' ebnf.md \
+weich=$( (awk '/^## 2.2 Soft Keywords/,/^# 3\. Program Structure/' docs/ebnf.md \
             | grep -oE '^\| `[a-z]+`' | grep -oE '[a-z]+'
           echo char) | sort -u)
 weichN=$(echo "$weich" | wc -w)

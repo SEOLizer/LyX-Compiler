@@ -723,7 +723,7 @@ anderer Schnitt, keine Luecke.
 
 ## Bereich 240, 246 ... 252 — Pause, Fences, Atomics (#3090, #3179, #3178, #3191)
 
-Semantik, SEQ_CST-Zusage und Fence-Abbildung je Ziel: `doc/atomics.md`. Die
+Semantik, SEQ_CST-Zusage und Fence-Abbildung je Ziel: `docs/atomics.md`. Die
 Zeilen in `tests/builtin-backend-allow.txt` sind der gemessene Abdeckungsstand.
 
 | ID | Bedeutung | Aufruf | Abdeckung |

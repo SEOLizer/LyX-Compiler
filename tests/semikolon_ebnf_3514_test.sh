@@ -11,7 +11,7 @@ _g="$ROOT/tests/lib/lyxc_guard.sh"; [ -f "$_g" ] && . "$_g"
 PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); }
 nok() { echo "FAIL $1${2:+ -- $2}"; FAIL=$((FAIL+1)); }
-EBNF=${EBNF:-$ROOT/ebnf.md}
+EBNF=${EBNF:-$ROOT/docs/ebnf.md}
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 ulimit -v 8000000 2>/dev/null; ulimit -c 0 2>/dev/null
 lauf() {  # $1 = Quelle mit §, $2 = ";" oder ""; Ausgabe: stdout des Programms

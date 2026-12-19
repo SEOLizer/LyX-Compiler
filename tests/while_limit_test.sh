@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tests/while_limit_test.sh — #1103: `while (c) limit(N) { ... }`.
 #
-# Die Produktion steht in ebnf.md §12 (WhileStmt), der Parser wies sie ab:
+# Die Produktion steht in docs/ebnf.md §12 (WhileStmt), der Parser wies sie ab:
 # „expected {, got IDENT 'limit'". Zugleich hält §2.1 fest, dass `limit` KEIN
 # reserviertes Wort ist — beides zusammen machte die Produktion unerfüllbar.
 #
@@ -197,7 +197,7 @@ fn main(): int64 {
     return 0;
 }' '12'
 
-# --- repeat/until fuehrt limit nicht (ebnf.md §12) -----------------------
+# --- repeat/until fuehrt limit nicht (docs/ebnf.md §12) -----------------------
 # Vorher stand `limit` dort in Ausdrucksposition und die Meldung lautete
 # „undefined function 'limit'" — sie nannte die Ursache nicht.
 rejects "limit an repeat/until nennt den Grund" 'import std.io;

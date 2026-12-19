@@ -58,6 +58,17 @@ else
   FAIL=$((FAIL+1))
 fi
 
+# Was .gitignore ausschliesst, darf nicht trotzdem im Index stehen (Protokolle,
+# Testbinaerdateien, Mediendateien). .claude/ ist bewusst per -f eingecheckt.
+n="$(git ls-files -ci --exclude-per-directory=.gitignore -- . ':!.claude')"
+if [ -z "$n" ]; then
+  echo "PASS keine ignorierte Datei ist getrackt"
+  PASS=$((PASS+1))
+else
+  echo "FAIL getrackt trotz Ignore-Regel:"; echo "$n"
+  FAIL=$((FAIL+1))
+fi
+
 echo
 echo "--- $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]

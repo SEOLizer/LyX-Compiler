@@ -16,7 +16,7 @@
 # schliesst, ohne die Doku nachzuziehen.
 #
 # Wenn eine pruefbare Form kommt (Basis und Laenge zusammen, siehe #2956), wird
-# dieser Test absichtlich rot: dann gehoeren Erwartung, --help und ebnf.md 20.1
+# dieser Test absichtlich rot: dann gehoeren Erwartung, --help und docs/ebnf.md 20.1
 # in einem Zug nachgezogen.
 
 set -u
@@ -113,7 +113,7 @@ if bau roh "$ROH" --runtime-checks; then
   if [ "$RC" = "0" ] && printf '%s' "$A" | grep -q "rohzugriff-durch"; then
     ok "#2956 peek64/poke64 weit hinter dem Feld laufen mit --runtime-checks durch -- die Grenze eines Rohzugriffs wird NICHT geprueft"
   else
-    no "#2956 der Rohzugriff bricht jetzt ab (rc=$RC, '$A') -- wenn das gewollt ist: --help und ebnf.md 20.1 nachziehen und diese Erwartung umdrehen"
+    no "#2956 der Rohzugriff bricht jetzt ab (rc=$RC, '$A') -- wenn das gewollt ist: --help und docs/ebnf.md 20.1 nachziehen und diese Erwartung umdrehen"
   fi
 else
   no "#2956 das Rohzugriffsprogramm uebersetzt nicht: $(grep -iE 'error' "$TMP/roh.log" | head -1)"
@@ -131,7 +131,7 @@ else
   no "#2956 das Nullprogramm uebersetzt nicht: $(grep -iE 'error' "$TMP/nullfall.log" | head -1)"
 fi
 
-# ── Die Zusage in --help und in ebnf.md muss die Reichweite nennen ─────────
+# ── Die Zusage in --help und in docs/ebnf.md muss die Reichweite nennen ─────────
 H="$( cd "$ROOT" && "$LYXC" --help 2>&1 )"
 printf '%s' "$H" | grep -q -- '--runtime-checks' \
   && ok "--help nennt --runtime-checks" || no "--help nennt --runtime-checks nicht"
@@ -140,12 +140,12 @@ if printf '%s' "$H" | grep -qiE 'peek.*poke|poke'; then
 else
   no "--help benennt die Reichweite nicht -- der Satz liest sich als Zusage ueber Speicherzugriffe"
 fi
-grep -q 'runtime-checks`, Reichweite' "$ROOT/ebnf.md" \
-  && ok "ebnf.md 20.1 fuehrt die Reichweite als eigene Zeile" \
-  || no "ebnf.md 20.1 fuehrt die Reichweite nicht"
-grep -q 'make singularity' "$ROOT/ebnf.md" \
-  && ok "ebnf.md nennt die Fixpunktpruefung als das Mittel, das die Rohzugriffe erfasst" \
-  || no "ebnf.md nennt die Fixpunktpruefung an dieser Stelle nicht"
+grep -q 'runtime-checks`, Reichweite' "$ROOT/docs/ebnf.md" \
+  && ok "docs/ebnf.md 20.1 fuehrt die Reichweite als eigene Zeile" \
+  || no "docs/ebnf.md 20.1 fuehrt die Reichweite nicht"
+grep -q 'make singularity' "$ROOT/docs/ebnf.md" \
+  && ok "docs/ebnf.md nennt die Fixpunktpruefung als das Mittel, das die Rohzugriffe erfasst" \
+  || no "docs/ebnf.md nennt die Fixpunktpruefung an dieser Stelle nicht"
 
 # Die Zahl aus der Doku gegen den Baum: sie darf nicht verrotten. Geprueft wird
 # die Groessenordnung, nicht die letzte Stelle -- eine exakte Zahl waere nach
@@ -155,7 +155,7 @@ ROHZAHL="$(find "$ROOT/src" -name '*.lyx' -exec grep -hoE '\b(peek|poke)(8|16|32
 if [ "$ROHZAHL" -gt 8000 ] && [ "$ROHZAHL" -lt 20000 ]; then
   ok "der Compilerkern nutzt weiter zehntausend Rohzugriffe ($ROHZAHL in $DATEIEN Dateien) -- die Begruendung der Doku gilt"
 else
-  no "der Compilerkern nutzt $ROHZAHL Rohzugriffe -- die Zahl in ebnf.md 20.1 (10 795) nachmessen"
+  no "der Compilerkern nutzt $ROHZAHL Rohzugriffe -- die Zahl in docs/ebnf.md 20.1 (10 795) nachmessen"
 fi
 
 echo

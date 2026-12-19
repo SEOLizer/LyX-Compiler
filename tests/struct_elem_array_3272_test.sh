@@ -7,7 +7,7 @@
 # der Groesse), und `a[i] := s` legte die ADRESSE von s in einen 8-Byte-Slot
 # statt den Inhalt an die Elementadresse zu kopieren. Die feste Form
 # `var a: Punkt[2]; a[1].x := 3` faultete auf arm64/riscv, weil der IR-Weg die
-# Zeiger-Slots nicht mit frischen Objekten belegte (ebnf.md, x86 #1109).
+# Zeiger-Slots nicht mit frischen Objekten belegte (docs/ebnf.md, x86 #1109).
 # #3270: `items: int64[]` als KLASSENFELD wurde auf x86 nicht als Array
 # erkannt (nur `Array<T>`), `self.items[i] := x` meldete #2131.
 # #3355: ein globales `[N]S` wurde gemeldet (#1256); jetzt liegen die N

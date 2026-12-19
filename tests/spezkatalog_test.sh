@@ -61,7 +61,7 @@ PY
 
 if [ $# -eq 2 ]; then pruefe "$1" "$2"; exit; fi
 
-E="$ROOT/ebnf.md"; K="$ROOT/tests/spezifikationskatalog.tsv"; FAIL=0
+E="$ROOT/docs/ebnf.md"; K="$ROOT/tests/spezifikationskatalog.tsv"; FAIL=0
 if pruefe "$E" "$K"; then echo "PASS katalog"; else echo "FAIL katalog"; FAIL=1; fi
 
 # Gegenprobe: jeder kuenstliche Fehler muss mit SEINER Meldung rot werden.

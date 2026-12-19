@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# test_compile_units.sh — übersetzt JEDE Unit-Quelle mit --compile-unit.
+# compile_units_sweep.sh — übersetzt JEDE Unit-Quelle mit --compile-unit.
 #
 # Bis 2026-07-31 lief die Schleife über "$STD_DIR"/*.lyx — also nur die oberste
 # Ebene. Der Sweep meldete 92 OK / 0 failed, während std/cloud/, std/lyxvision/,
@@ -14,7 +14,7 @@
 #
 # Ein Absturz (SIGSEGV=139, abort=134, …) im Kind beendet dieses Skript nicht.
 
-ROOT="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="$ROOT/lyxc"
 OUT_DIR="/tmp/lyu_test_out"
 LOG_FILE="/tmp/lyu_test_results.txt"

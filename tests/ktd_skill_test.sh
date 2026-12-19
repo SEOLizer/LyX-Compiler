@@ -3,7 +3,7 @@
 #
 # Faehrt .claude/skills/technical-documentation/tests/test_ktd_skill.py unter
 # ulimit -v (neuer Code beim ersten Lauf, siehe CLAUDE.md). Der Pruefer ist ein
-# Werkzeug fuer Dokumentation, kein Produktcode (doc/sprachen-und-toolchain.md).
+# Werkzeug fuer Dokumentation, kein Produktcode (docs/sprachen-und-toolchain.md).
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SKILL="$ROOT/.claude/skills/technical-documentation"

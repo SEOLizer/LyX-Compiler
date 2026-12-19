@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tests/nullable_test.sh — #1092: Safe-Access `?.` und Nullable-Suffix `T?`.
 #
-# Beides steht in ebnf.md (§15 SafeFieldSuffix, §7 `Type = PrimaryType [ "?" ]`),
+# Beides steht in docs/ebnf.md (§15 SafeFieldSuffix, §7 `Type = PrimaryType [ "?" ]`),
 # der Lexer unterschied `?.` längst von `?` und `??` — nur der Parser nahm es
 # nirgends an.
 #

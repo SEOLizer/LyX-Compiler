@@ -25,7 +25,7 @@
 # die beiden Zeitpunkte unterscheidet.
 #
 # Geprueft wird der WERT, nicht die Uebersetzbarkeit, und die Reihenfolge
-# gleich mit (LIFO beim Verlassen des Rahmens, ebnf.md:983).
+# gleich mit (LIFO beim Verlassen des Rahmens, docs/ebnf.md:983).
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"

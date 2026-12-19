@@ -2,15 +2,15 @@
 # tests/doku_verweise_test.sh — #2957, Teil 3.
 #
 # Prueft, dass jede in einer Markdown-Datei genannte Repo-Datei existiert.
-# Anlass: `COMPILER_MANUAL.md` nannte `AGENTS.md` und `selfhosted.md`, beide
+# Anlass: `docs/COMPILER_MANUAL.md` nannte `AGENTS.md` und `selfhosted.md`, beide
 # gibt es nicht — von zwei geprueften Verweisen waren zwei tot (der erste Fall
 # war `aerospace-todo.md`, #2937). Ein toter Verweis in der Doku kostet den
 # Leser den Weg und faellt sonst nie auf.
 #
 # Erfasst werden zwei Schreibweisen: `**name.md**` (die Form der
-# Verweislisten in COMPILER_MANUAL.md und USER_GUIDE.md) und
+# Verweislisten in docs/COMPILER_MANUAL.md und docs/USER_GUIDE.md) und
 # `[text](pfad.md)`. Gesucht wird relativ zur nennenden Datei, im
-# Wurzelverzeichnis und in `doc/`.
+# Wurzelverzeichnis und in `docs/`.
 #
 # Ausgenommen sind `CHANGELOG.md` und `work/**`: das sind Rueckblicke und
 # Standvermerke, die einen ZEITPUNKT nennen, und die Projektregeln halten
@@ -29,7 +29,7 @@ mds = [p for p in subprocess.run(['git','ls-files','*.md'], capture_output=True,
        if p and not aus.match(p)]
 
 def vorhanden(ref, d):
-    for k in (ref, os.path.join(d, ref), os.path.join('doc', ref)):
+    for k in (ref, os.path.join(d, ref), os.path.join('docs', ref)):
         if os.path.exists(k):
             return True
     return False
