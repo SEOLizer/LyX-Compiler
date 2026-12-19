@@ -38,7 +38,9 @@ if [ ! -x "$LYXC" ]; then
 fi
 
 # Einheiten, fuer die es ein Fuzz-Programm UND eine Referenz gibt.
-UNITS="bits bignum graph grid i128 money sparse"
+UNITS="bits bignum graph grid i128 money sparse sort datetime stats zlib"
+# #3501: diese nehmen den Startwert als argv[1] (make fuzz-std faehrt mehrere).
+SAAT_UNITS="sort datetime stats zlib"
 
 pass=0
 fail=0
@@ -95,6 +97,34 @@ for u in $UNITS; do
     fail=$((fail + 1))
   fi
 done
+
+# #3501: weitere Startwerte (make fuzz-std). FUZZ_SAATEN=N faehrt 1..N.
+if [ "${FUZZ_SAATEN:-0}" -gt 0 ]; then
+  for u in $SAAT_UNITS; do
+    for saat in $(seq 1 "$FUZZ_SAATEN"); do
+      if timeout 120 "$TMP/$u" "$saat" >"$TMP/$u.out" 2>&1 \
+         && out=$(timeout 120 python3 "$DIR/${u}_ref.py" "$TMP/$u.out" 2>&1); then
+        pass=$((pass + 1))
+      else
+        echo "FAIL $u Saat $saat: $(printf '%s' "$out" | head -n3)"; fail=$((fail + 1))
+      fi
+    done
+    echo "$u: $FUZZ_SAATEN Startwerte gelaufen"
+  done
+fi
+
+# Gegenprobe: ein verfaelschtes Ergebnis muss die Referenz rot machen.
+timeout 120 "$TMP/sort" >"$TMP/sort.out" 2>&1
+# Zwei verschiedene Werte der ersten S-Zeile mit >= 2 verschiedenen Werten
+# tauschen: gueltige Zahlen, gleiche Menge, falsche Ordnung.
+awk '!t && $1=="S" { for (i=3;i<=NF;i++) if ($i != $2) { x=$2; $2=$i; $i=x; t=1; break } } 1' \
+  "$TMP/sort.out" >"$TMP/sort.kaputt"
+out="$(python3 "$DIR/sort_ref.py" "$TMP/sort.kaputt" 2>&1)"; rc=$?
+if [ "$rc" != 0 ] && grep -q '^Abweichung' <<<"$out" && ! grep -q Traceback <<<"$out"; then
+  echo "PASS gegenprobe (vertauschte Werte als Abweichung erkannt)"; pass=$((pass + 1))
+else
+  echo "FAIL gegenprobe: rc=$rc $(head -n2 <<<"$out")"; fail=$((fail + 1))
+fi
 
 echo "----"
 echo "Fuzz-Abgleich: $pass gruen, $fail rot"

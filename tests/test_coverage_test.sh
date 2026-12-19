@@ -47,6 +47,9 @@ is_exempt() {
     run_snapshot_tests.sh)   return 0 ;;  # Runner fuer tests/snapshot/
     run_external_compile.sh) return 0 ;;  # Runner der externen Suite
     test_coverage_test.sh)   return 0 ;;  # dieses Skript
+    ressourcen/*.lyx)        return 0 ;;  # #3509: Vorlagen mit @N@, erst
+                                          # tools/ressourcen.sh macht daraus
+                                          # ein Programm (ressourcen_test.sh).
     cloud_3331_3349.lyx)     return 0 ;;  # #3331/#3349: Pruefprogramm, vom Shell-Test
                                           # tests/cloud_3331_3349_test.sh gefahren. Keine
                                           # Suite: der Suite-Runner urteilt nur nach der
@@ -59,6 +62,8 @@ is_exempt() {
                                           # und ausgefuehrt wird es von
                                           # tests/wasm32_vektoren_2121_test.sh,
                                           # das im test-Ziel haengt.
+    mutation_korpus/*.lyx)   return 0 ;;  # #3504: Uebersetzungskorpus von tools/lint_mutation.sh,
+                                          # gelesen von tools/lint_mutation.sh, at_if_ausdruecke_3504 und konstanten_operatoren_3504.
     lint-golden/*.lyx|lint-golden-ln2b/*.lyx)       return 0 ;;  # #3409: Pruefmuster mit Zeilenmarken,
                                           # kein Test. tests/linter_golden_3409_test.sh
                                           # liest jede Datei und vergleicht die
@@ -196,7 +201,11 @@ vektor_suche_2360|tests/vektor_suche_2360_test.sh
 semarti|tests/semarti_mvp_test.sh
 semarti/attr|tests/semarti_attribut_test.sh
 record_2421|tests/record_2421_test.sh
-differenz|tests/differenz_test.sh"
+differenz|tests/differenz_test.sh
+emi|tests/emi_test.sh
+kombi|tests/kombi_test.sh
+kombi/bekannt|tests/kombi_test.sh
+kombi/einheiten|tests/kombi_test.sh"
 
 covered_dirs=""
 # Aussage 5: die Laeuferlisten zaehlen nur, solange ihr Laeufer gefahren wird.

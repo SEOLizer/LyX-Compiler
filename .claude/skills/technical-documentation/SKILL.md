@@ -1,7 +1,7 @@
 ---
 name: technical-documentation
 description: Erstellt, überarbeitet und prüft technische Dokumentation für andere Menschen nach Kontrolliertem Technischem Deutsch (KTD, Spezifikation 0.2) und gleicht sie mit dem Quellcode ab. Immer verwenden, wenn Dokumentation geschrieben oder geändert wird - auch mitten in einer Programmieraufgabe. README, Installationsanleitung, Benutzerhandbuch, Entwicklerdokumentation, API-Dokumentation, Architekturübersicht, Betriebshandbuch, Troubleshooting, Tutorial, Lernmaterial, Changelog, Release Notes, Entscheidungsdokument, Onboarding, Doku-Kommentare im Code. Auch bei "Dokumentation erstellen", "README schreiben", "Anleitung überarbeiten", "technische Anleitung", "Dokumentation prüfen", documentation, technical writing, user guide, developer guide, documentation review, write docs, update the README.
-allowed-tools: Read, Grep, Glob, Bash, Edit, Write
+allowed-tools: Read, Grep, Glob
 ---
 
 # Technische Dokumentation nach KTD

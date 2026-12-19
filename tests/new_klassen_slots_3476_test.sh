@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tests/new_klassen_slots_3476_test.sh -- `new K[n]` mit Klassenelementen (#3476):
 # der Lesepfad laedt je Slot einen ZEIGER, `new K[n]` legte aber nur genullte
-# Slots an (x86 und IR: SIGSEGV). Gegenseite: methodenlose Klassen bleiben null.
+# Slots an (x86 und IR: SIGSEGV). #3528: auch methodenlose Klassen werden belegt.
 set -u
 cd "$(dirname "$0")/.."
 LYXC=${LYXC:-./lyxc}
@@ -89,7 +89,7 @@ for z in x86_64: arm64:${QEMU_ARM64:-fehlt} riscv64:${QEMU_RISCV64:-fehlt}; do
     opt=; [ -n "$q" ] && opt=--target=$ziel
     extra=; [ -z "$q" ] && extra="feld inferiert"
     for n in methode virtuell abgeleitet geerbt nurbasis struktur zuw gross leer $extra; do
-        case $n in gross) s=$'8\n0\n8\n0\n7';; leer) s=1;; zuw) s=$'5\n0\n5\n5\n0\n5\n5\n0\n5';;
+        case $n in gross) s=$'8\n0\n8\n0\n7';; leer) s=0;; zuw) s=$'5\n0\n5\n5\n0\n5\n5\n0\n5';;
                    feld) s=$'5\n0\n5';; inferiert) s=$'1\n3';; *) s=$soll;; esac
         "$LYXC" --std-path=. $opt "$T/$n.lyx" -o "$T/$n.$ziel" > "$T/log" 2>&1 || { nok "$ziel $n Bau" "$(grep -i error "$T/log")"; continue; }
         aus="$(timeout 30 $q "$T/$n.$ziel" 2>&1)"; rc=$?

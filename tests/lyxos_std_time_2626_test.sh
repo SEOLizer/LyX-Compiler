@@ -108,6 +108,8 @@ else
   if ( cd "$TMP/bau" && timeout 900 "$LYXC" --target=lyxos -I "$LYU" \
          zeit.lyx -o "$TMP/lyu.lbf" ) > "$TMP/l.log" 2>&1; then
     pruefe_erzeugnis "installierte .lyu" "$TMP/lyu.lbf"
+  elif grep -q "unbekannte Fassung" "$TMP/l.log"; then
+    echo "    SKIP: $LYU stammt von einem aelteren Compiler (andere IR-Fassung)"
   else
     no "uebersetzt gegen die installierten .lyu" "$(grep -m1 -iE 'error|sema' "$TMP/l.log")"
   fi

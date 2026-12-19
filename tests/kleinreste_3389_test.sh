@@ -114,7 +114,7 @@ E1
     if grep -q "wird fuer das Ziel" "$TMP/$1.log"; then bad "#3359 wasm32 $1: Warnung steht noch da"; fi
   }
   wasmfall wasm_gut 'var a: int64 := big(); var b: int64 := a - 1; PrintLn("gut"c); return 3;' 'gut|[ergebnis 3]'
-  wasmfall wasm_schlecht 'var a: int64 := big(); var c: int64 := a + 1; PrintLn("nach"c); return 4;' '[TRAP]'
+  wasmfall wasm_schlecht 'var a: int64 := big(); var c: int64 := a + 1; PrintLn("nach"c); return 4;' 'lyxc: integer overflow detected|[TRAP]'   # #3525: Meldung jetzt auch auf wasm32
 else
   echo "SKIP wasm32 (kein node) -- NICHT gemessen"
 fi

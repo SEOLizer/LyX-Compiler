@@ -21,8 +21,8 @@ LYXC_LICENSE_REQUIRED ?= 0
 UNITS_SRC := $(shell find std  -name "*.lyx" | sort)
 DATA_SRC  := $(shell find data -name "*.lyx" | sort)
 
-VERSION   := 1.3.7C
-VERSION_DATE := 2026-12-18
+VERSION   := 1.3.8A
+VERSION_DATE := 2026-12-19
 # Laeufer der Testskripte. Vorgabe `bash`, also der Normalbetrieb. Ein Vorsatz
 # laesst sich darueber einhaengen, ohne eine der 674 Aufrufzeilen anzufassen:
 #
@@ -219,6 +219,13 @@ sbom:
 
 test: lyxc
 	@bash tests/run_parallel.sh
+# #3535: die langen Differenz- und Zufallslaeufe (Bestand mit "lang:"-Eintraegen,
+# 2000 Startwerte). Braucht qemu fuer arm64/riscv64; laeuft bewusst nicht in `test`.
+# DIFF_FRIST (Sekunden je Zelle), ZUFALL_VON/ZUFALL_ANZAHL stellen den Lauf ein.
+.PHONY: differenz-lang
+differenz-lang: lyxc
+	@DIFF_LANG=1 $(TESTRUNNER) tests/differenz_bestand_test.sh
+	@ZUFALL_LANG=1 $(TESTRUNNER) tests/differenz_zufall_test.sh
 test-lyxos: lyxc
 	@echo "=== LyxOS Integrations-Kompilierungstest ==="
 	@for f in \
@@ -444,6 +451,13 @@ test-lyx: lyxc
 test-lyx-integration: lyxc
 	@$(TESTRUNNER) tests/run_lyx_tests.sh
 
+# #3499/#3506: lange Laeufe, nicht in `make test`; dort laeuft je eine kurze Auswahl.
+.PHONY: grenzmatrix-lang erschoepfend-lang
+grenzmatrix-lang: lyxc
+	@GRENZ_LANG=1 bash tests/grenzmatrix_test.sh
+erschoepfend-lang: lyxc
+	@ERSCHOEPF_LANG=1 bash tests/erschoepfend_test.sh
+
 # Die .sh-Eintraege aus tests/known-red.txt. Sie laufen, ihr Fehlschlag ist
 # erwartet und bricht nichts ab — aber wenn einer wieder gruen wird, wird
 # DIESES Ziel rot, damit der Eintrag verschwindet statt zu veralten.
@@ -487,9 +501,52 @@ test-schnell: lyxc
 # (Schritt 1 von 4 im Issue): 106 Warnungen allein in src/lyxc.lyx, davon 77
 # aus einer Stilregel, waeren als Ziel sofort weggeschaltet und damit
 # schlimmer als nichts. Mit WARN_ALL=1 kommen Stil und Mass dazu.
+# #3501: Fuzz-Abgleich gegen Python-Referenzen mit vielen Startwerten (langer
+# Lauf, nicht Teil von make test; dort laeuft nur der feste Startwert).
+FUZZ_SAATEN ?= 200
+.PHONY: fuzz-std
+fuzz-std: lyxc
+	FUZZ_SAATEN=$(FUZZ_SAATEN) bash tests/lyx_units_fuzz_test.sh
+
 .PHONY: lint
 lint: lyxc
 	@WARN_ALL=$(or $(WARN_ALL),0) bash tools/lint_bestand.sh
+
+# #3496: langer Fuzzlauf ueber Lexer und Parser (nicht Teil von make test).
+.PHONY: fuzz-parser
+fuzz-parser: lyxc
+	@bash tools/fuzz_parser.sh -l -n $(or $(FUZZ_N),20000) -s $(or $(FUZZ_START),1)
+
+# #3505: die volle ABI-Matrix gegen C (x86/arm64/riscv/win64), Laufzeit ueber
+# zehn Minuten — darum nicht in `test` (dort nur tests/abi_matrix_test.sh).
+# ABI_MATRIX="-z x86 -n 200 -s 7" reicht Optionen durch.
+.PHONY: abi-matrix
+abi-matrix: lyxc
+	@bash tools/abi_matrix.sh $(ABI_MATRIX)
+
+# #3504: Mutationstest am Compiler (lange Laeufe, nicht Teil von `make test`).
+# Schalter ueber MUT_ARGS, z. B. MUT_ARGS="-l src/sema.lyx -f _evalConstExpr -j 2".
+MUT_ARGS ?= -l src/codegen_x86.lyx -f cg_foldConstRoh -j 2
+.PHONY: mutation
+mutation: lyxc
+	@bash tools/lint_mutation.sh $(MUT_ARGS)
+
+# Lange Laeufe der Testwerkzeuge (#3500, #3509, #3507) -- nicht Teil von `test`.
+.PHONY: versionsvergleich-lang
+versionsvergleich-lang: lyxc
+	@VV_LANG=$(or $(VV_LANG),1) bash tools/versionsvergleich.sh
+
+.PHONY: ressourcen-lang
+ressourcen-lang: lyxc
+	@RES_ZIELE="x86 arm64 riscv" bash tools/ressourcen.sh
+
+.PHONY: zustand-lang
+zustand-lang: lyxc
+	@ZUSTAND_SAATEN="$$(seq 1 $(or $(SAATEN),50))" bash tools/zustandstest.sh
+
+.PHONY: zustand-mutation
+zustand-mutation: lyxc
+	@bash tools/zustand_mutation.sh
 
 .PHONY: test-known-red
 test-known-red: lyxc
@@ -558,6 +615,15 @@ test-lyxos-abgleich:
 	  exit 0; \
 	fi; \
 	exit $$rc
+
+# Metamorphe Tests (#3498): tools/emi.sh ueber tests/differenz und EMI_SEEDS
+# Zufallsprogramme (#3465). Langer Lauf, nicht Teil von `make test` (dort nur
+# tests/emi_test.sh).
+#   make emi            make emi EMI_SEEDS=200 EMI_JOBS=4
+EMI_SEEDS ?= 20
+.PHONY: emi
+emi: lyxc
+	bash tools/emi.sh -z $(EMI_SEEDS) tests/differenz
 
 .PHONY: test-messung
 # #2666: Die Zeitmessungen gebuendelt auf einer RUHIGEN Maschine fahren.

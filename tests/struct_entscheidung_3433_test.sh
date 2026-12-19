@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # tests/struct_entscheidung_3433_test.sh — #3433 Punkt 1 und 4 (Entscheidungen).
 #
-#   Punkt 1: `[N][M]S` bleibt auf den IR-Zielen (arm64, riscv64) eine LAUTE Abweisung
-#            (#3383): der Uebersetzer bricht mit Meldung ab und schreibt kein Programm.
-#            x86-64 kann es und liefert den Wert. Gemessen wird beides.
+#   Punkt 1: `[N][M]S` liefert auf x86-64, arm64 und riscv64 den Wert. Die frueher
+#            entschiedene Abweisung auf den IR-Zielen (#3383) ist mit #3530 entfallen.
 #   Punkt 4: `sizeof(T)` fuer einen Struct MIT Methode. x86-64 legt das Klassenlayout
 #            an (VMT-Zeiger auf Offset 0, #3219) und meldet 16; die IR-Ziele legen kein
 #            VMT-Feld an und melden 8. Das ist je Ziel das tatsaechliche Layout -- kein
@@ -55,15 +54,12 @@ fn main(): int64 {
   return 0;
 }
 LYX
-for t in arm64 riscv64; do
-  rm -f "$TMP/md_$t"
-  "$LYXC" --target=$t --std-path="$ROOT" "$TMP/mdim.lyx" -o "$TMP/md_$t" >"$TMP/md_$t.log" 2>&1; rc=$?
-  if [ "$rc" != 0 ] && [ ! -e "$TMP/md_$t" ] && grep -q "#3383" "$TMP/md_$t.log"; then
-    ok "[N][M]S auf $t: laute Abweisung (#3383), kein Programm"
-  else no "[N][M]S auf $t" "rc $rc, Programm entstanden oder keine Meldung (#3383)"; fi
+for t in x86_64 arm64 riscv64; do
+  run="$(emu $t)"
+  [ "$t" != x86_64 ] && [ -z "$run" ] && continue
+  if "$LYXC" --target=$t --std-path="$ROOT" "$TMP/mdim.lyx" -o "$TMP/md_$t" >"$TMP/md_$t.log" 2>&1 && [ "$($run "$TMP/md_$t" 2>&1)" = 7 ]; then
+    ok "[N][M]S auf $t: Wert 7"
+  else no "[N][M]S auf $t" "Uebersetzung oder Wert falsch"; fi
 done
-if "$LYXC" --target=x86_64 --std-path="$ROOT" "$TMP/mdim.lyx" -o "$TMP/md_x" >"$TMP/md_x.log" 2>&1 && [ "$("$TMP/md_x" 2>&1)" = 7 ]; then
-  ok "[N][M]S auf x86_64: Wert 7"
-else no "[N][M]S auf x86_64" "Uebersetzung oder Wert falsch"; fi
 
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"; [ "$FAIL" -eq 0 ]

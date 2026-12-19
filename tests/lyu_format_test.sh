@@ -231,20 +231,29 @@ fi
 if grep -q "sema error" "$TMP/oq_x86_64.log"; then nok "sema meldet am korrekten Programm"
 else ok "sema: korrektes Programm ohne Meldung gegen die .lyu"; fi
 
-echo "--- Layout: eine .lyu fuer das andere Backend wird erkannt ---"
-# TFlach hat keine virtuelle Methode: x86 legt ihre Felder ab +8, der IR-Weg ab 0.
-baue arm64 "$TMP/lyu_x86_64" "$TMP/px.lyx" "$TMP/kx"
-if [ ! -f "$TMP/kx" ] && grep -q "Layout von 'TFlach' weicht ab" "$TMP/kx.log"; then
-  ok "x86-.lyu auf arm64: Layoutabweichung gemeldet, kein Erzeugnis"
-else
-  nok "x86-.lyu auf arm64: nicht gemeldet ($(grep -m1 -iE 'error|Layout' "$TMP/kx.log"))"
-fi
-baue x86_64 "$TMP/lyu_arm64" "$TMP/px.lyx" "$TMP/ka"
-if [ ! -f "$TMP/ka" ] && grep -q "Layout von 'TFlach' weicht ab" "$TMP/ka.log"; then
-  ok "arm64-.lyu auf x86: Layoutabweichung gemeldet, kein Erzeugnis"
-else
-  nok "arm64-.lyu auf x86: nicht gemeldet ($(grep -m1 -iE 'error|Layout' "$TMP/ka.log"))"
-fi
+echo "--- Layout: beide Backends rechnen gleich, eine abweichende Datei wird erkannt ---"
+# #3534: eine `pub` Klasse aus einer .lyu traegt auf x86 UND im IR-Weg das
+# Typwort -- die .lyu des anderen Backends passt deshalb im Layout.
+for paar in arm64:x86_64 x86_64:arm64; do
+  z="${paar%%:*}"; von="${paar#*:}"
+  baue "$z" "$TMP/lyu_$von" "$TMP/px.lyx" "$TMP/k_$z"
+  got="$(lauf "$z" "$TMP/k_$z")"
+  if [ "$got" = "$SOLL_X" ]; then ok "$von-.lyu auf $z: gleiches Layout, Ausgabe stimmt"
+  else nok "$von-.lyu auf $z: '$got'"; fi
+done
+# Der Waechter: Groesse und Typwort von TFlach in der Datei auf das Layout ohne
+# Typwort zurueckgedreht (16 B, Flag 0), wie es ein aelterer Erzeuger schrieb.
+cp -r "$TMP/lyu_x86_64" "$TMP/lyu_alt"
+off="$(LC_ALL=C grep -abo -P 'TFlach\x00\x00\x00\x00\x18\x00\x00\x00\x01' "$TMP/lyu_alt/demo/bib.lyu" | head -1 | cut -d: -f1)"
+printf '\x10\x00\x00\x00\x00' | dd of="$TMP/lyu_alt/demo/bib.lyu" bs=1 seek=$(( ${off:-0} + 10 )) conv=notrunc 2>/dev/null
+for z in x86_64 arm64; do
+  baue "$z" "$TMP/lyu_alt" "$TMP/px.lyx" "$TMP/alt_$z"
+  if [ -n "$off" ] && [ ! -f "$TMP/alt_$z" ] && grep -q "Layout von 'TFlach' weicht ab" "$TMP/alt_$z.log"; then
+    ok "abweichende .lyu auf $z: gemeldet, kein Erzeugnis"
+  else
+    nok "abweichende .lyu auf $z: nicht gemeldet ($(grep -m1 -iE 'error|Layout' "$TMP/alt_$z.log"))"
+  fi
+done
 
 echo "--- --unit-info nennt Typnamen und Layout ---"
 info="$( cd "$ROOT" && timeout 60 "$LYXC" --unit-info "$TMP/lyu_x86_64/demo/bib.lyu" 2>&1 )"

@@ -33,7 +33,7 @@ pruefe() {  # name, quelltext, soll-ausgabe, soll-rc
   fi
   ( timeout 30 "$QEMU_RISCV64" "$TMP/p" >"$TMP/out" 2>/dev/null ); local rc=$?
   local aus; aus="$(tr '\n' '|' < "$TMP/out")"
-  local fremd; fremd="$(timeout 30 "$QEMU_RISCV64" -strace "$TMP/p" 2>&1 >/dev/null | grep -oE 'write\([0-9]+' | grep -v 'write(1$' | sort -u | tr '\n' ' ')"
+  local fremd; fremd="$(timeout 30 "$QEMU_RISCV64" -strace "$TMP/p" 2>&1 >/dev/null | grep -oE 'write\([0-9]+' | grep -v 'write(1$' | { [ "$4" = 0 ] && cat || grep -v 'write(2$'; } | sort -u | tr '\n' ' ')"
   if [ "$aus" != "$3" ] || [ "$rc" != "$4" ]; then nok "$1: [$aus] rc=$rc statt [$3] rc=$4"
   elif [ -n "$fremd" ]; then nok "$1: fremder Systemaufruf: $fremd"
   else ok "$1: [$aus] rc=$rc, kein fremder write"; fi

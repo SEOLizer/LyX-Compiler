@@ -26,7 +26,7 @@ PASS=0; FAIL=0
 ulimit -c 0 2>/dev/null
 pr() { if [ "$1" = ok ]; then PASS=$((PASS+1)); echo "PASS $2"; else FAIL=$((FAIL+1)); echo "FAIL $2"; fi; }
 
-echo "--- 1. Der Abschnitt nennt Fassung 2 und traegt kaum noch Nullbytes ---"
+echo "--- 1. Der Abschnitt nennt Fassung 3 und traegt kaum noch Nullbytes ---"
 ( cd "$ROOT" && timeout 300 "$LYXC" --std-path="$ROOT" --target=lyxos \
     --compile-unit std/io.lyx -o "$TMP/io.lyu" ) >"$TMP/io.log" 2>&1
 if [ -s "$TMP/io.lyu" ]; then
@@ -42,7 +42,7 @@ print("LEN", len(d))
 PY
   ver=$(awk '/^VER/{print $2}' "$TMP/mess.txt")
   nul=$(awk '/^NUL/{print $2}' "$TMP/mess.txt")
-  [ "$ver" = "2" ] && pr ok "LYIR nennt Fassung 2" || pr no "LYIR nennt Fassung '$ver'"
+  [ "$ver" = "3" ] && pr ok "LYIR nennt Fassung 3" || pr no "LYIR nennt Fassung '$ver'"
   # Fassung 1 lag bei 72,4 %. Die Schwelle ist bewusst grob: geprueft wird die
   # GROESSENORDNUNG, nicht eine Zahl, die bei jeder IR-Aenderung wandert.
   if [ -n "$nul" ] && python3 -c "import sys; sys.exit(0 if float('$nul') < 40.0 else 1)"; then
