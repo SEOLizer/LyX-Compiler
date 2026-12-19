@@ -26,18 +26,21 @@ ziele() {
     if [ "$u" = gleich ]; then ok "$(basename "$f"): alle Ziele gleich"; else no "$(basename "$f"): $u"; fi
   done
 }
-# Bekannte Abweichung #3566: `con r: int64 := (k as bool) as int64;` rechnet
-# x86-64 (Wert wie zur Laufzeit), arm64 und riscv weisen es ab. Muss so bleiben,
-# bis die Probe streichen kann; die gl_-Programme nehmen dort die Ausdrucksform.
+# #3566/#3567: `con r: int64 := (k as bool) as int64;` rechnet auf allen Zielen
+# (x != 0). Vorher rechnete x86-64 mit 2 und arm64/riscv wiesen es ab. Die
+# Laufzeit-Gegenprobe (qemu) laeuft, wo qemu da ist.
 bool_con() {
-  local t ist=""
+  local t ist="" wert
   printf 'con k: int64 := 2;\ncon r: int64 := (k as bool) as int64;\nfn main(): int64 { PrintInt(r); return 0; }\n' > "$TMP/bc.lyx"
   for t in x86_64 arm64 riscv; do
     if "$LYXC" --std-path="$ROOT" --target=$t "$TMP/bc.lyx" -o "$TMP/bc.$t" >/dev/null 2>&1; then ist+=" $t=ja"; else ist+=" $t=nein"; fi
   done
-  if [ "$ist" = " x86_64=ja arm64=nein riscv=nein" ] && [ "$("$TMP/bc.x86_64")" = 2 ]; then
-    ok "con mit as bool: bekannte Abweichung (#3566) unveraendert"
-  else no "con mit as bool:$ist — Probe und bool-Sonderfall in erschoepfend.py nachziehen"; fi
+  wert="$("$TMP/bc.x86_64")"
+  if [ "$ist" = " x86_64=ja arm64=ja riscv=ja" ] && [ "$wert" = 1 ]; then
+    if command -v qemu-aarch64 >/dev/null && [ "$(qemu-aarch64 "$TMP/bc.arm64")" != 1 ]; then no "con mit as bool: arm64 unter qemu"; return; fi
+    if command -v qemu-riscv64 >/dev/null && [ "$(qemu-riscv64 "$TMP/bc.riscv")" != 1 ]; then no "con mit as bool: riscv unter qemu"; return; fi
+    ok "con mit as bool: (x != 0) auf allen Zielen (#3566, #3567)"
+  else no "con mit as bool:$ist, x86 ergab '$wert' (erwartet 1 je Ziel)"; fi
 }
 bool_con
 

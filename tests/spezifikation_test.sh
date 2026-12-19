@@ -337,6 +337,22 @@ lauf Sizeof.primitiv-if '@if(sizeof(int32) == 4) { con W: int64 := 1; } @else { 
 abw Sizeof.unbekannt '@if(sizeof(Foo) == 8) { con W: int64 := 1; }
 fn main(): int64 { return 0; }' 1 "sizeof eines unbekannten Typs"
 
+# --- x as bool (#3567): (x != 0) fuer jede Ganzzahlbreite -----------------
+lauf CastExpr.bool-ganzzahl "$M"'
+  var a: int64 := 256; var c: uint64 := 4294967296; var d: int64 := 0 - 1;
+  var n8: int8 := 4; var n32: int32 := 0; var z: int64 := 0;
+  PrintLn((2 as bool) as int64); PrintLn((a as bool) as int64); PrintLn((c as bool) as int64);
+  PrintLn((d as bool) as int64); PrintLn((n8 as bool) as int64); PrintLn((n32 as bool) as int64);
+  PrintLn((z as bool) as int64); return 0; }' "1
+1
+1
+1
+1
+0
+0" 0
+lauf CastExpr.bool-konst 'con K: int64 := (2 as bool) as int64;
+'"$M"' PrintLn(K); return 0; }' "1" 0
+
 echo "---"
 echo "PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ] || exit 1
