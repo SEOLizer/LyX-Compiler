@@ -105,7 +105,7 @@ nicht in diesem Repo; Punkte 2 und 3 haengen daran.
 ## Verwandte Stellen
 
 * `README.md`, Abschnitt „Bootstrap Chain" — die Kette in Kurzform
-* `doc/sprachen-und-toolchain.md` — welche Sprachen und Werkzeuge im Baum
+* `docs/sprachen-und-toolchain.md` — welche Sprachen und Werkzeuge im Baum
   zulaessig sind (#2957)
 * #2954 — die CI-Eingaben (Actions, pip, apt) sind nicht gepinnt; solange das
   so ist, ist „Lauf X war gruen" nicht reproduzierbar, selbst wenn der

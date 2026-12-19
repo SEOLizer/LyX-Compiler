@@ -11,7 +11,7 @@
 # DEKLARIERTE Typ statt der Wert. Ein Lambda ohne Einfangen ist jetzt eine
 # gewöhnliche Funktion; mit Einfangen wird der Übergang gemeldet.
 #
-# #1250: `case (1, 2)` steht in ebnf.md §14 und wurde mit `expected =>, got (`
+# #1250: `case (1, 2)` steht in docs/ebnf.md §14 und wurde mit `expected =>, got (`
 # abgewiesen — die Meldung nannte die Klammer statt der fehlenden Sache. Ein
 # Tupel-Ausdruck hat dieselbe Ablage wie ein Array-Literal ({cap,len}-Kopf,
 # dann die Elemente); das Muster prüft deshalb Länge und Elemente.

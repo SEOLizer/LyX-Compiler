@@ -104,7 +104,7 @@ fn main(): int64 {
 # Deklaration ueberschreibt die 0.
 # Im Schleifenkoerper wird die Deklaration je Durchlauf ausgefuehrt: jeder
 # Durchlauf beginnt mit 0, auch nachdem der vorige 5 zugewiesen hat. Gemessen
-# auf x86 und arm64 gleich (0 0); das ist die Aussage, die ebnf.md trifft.
+# auf x86 und arm64 gleich (0 0); das ist die Aussage, die docs/ebnf.md trifft.
 out "Schleifenkoerper: jeder Durchlauf beginnt mit 0" 'import std.io;
 fn main(): int64 {
   var i: int64 := 0;

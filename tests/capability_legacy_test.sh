@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tests/capability_legacy_test.sh — #1340, Schritt 1: das Legacy-Gate.
 #
-# README.md:179 und capabilities.md:21 sagen zu: ohne `@capabilities` laeuft ein
+# README.md:179 und docs/capabilities.md:21 sagen zu: ohne `@capabilities` laeuft ein
 # Programm ohne jede Einschraenkung. Zwei Stellen hielten sich nicht daran und
 # behandelten "gar nicht annotiert" wie "@capabilities([])":
 #

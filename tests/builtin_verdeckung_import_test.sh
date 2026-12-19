@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tests/builtin_verdeckung_import_test.sh — #2103: eine Funktion einer
 # IMPORTIERTEN Unit mit Builtin-Namen verdeckt den Builtin nicht — auf allen
-# Zielen dieselbe Regel (ebnf.md §15.4: nur die eigene Unit verdeckt).
+# Zielen dieselbe Regel (docs/ebnf.md §15.4: nur die eigene Unit verdeckt).
 #
 # Bis 1.2.14C entschied auf dem IR-Weg die Reihenfolge in lowerCall: Builtins
 # vor der Funktionssuche gewannen (sqrt), die dahinter verloren (peek8,

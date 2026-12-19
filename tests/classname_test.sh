@@ -7,7 +7,7 @@
 # mit einer rein statischen Antwort gruen — und die waere der eigentliche
 # Defekt.
 #
-# Dazu die Grenze aus ebnf.md 20.1: eine Klasse OHNE Methoden bekommt
+# Dazu die Grenze aus docs/ebnf.md 20.1: eine Klasse OHNE Methoden bekommt
 # struct-Layout und traegt keinen Typzeiger; dort ist der statische Name die
 # richtige Antwort.
 set -u

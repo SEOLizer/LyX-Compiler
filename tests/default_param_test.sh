@@ -93,7 +93,7 @@ rejects "zu viele Argumente" 'fn G(a: int64, b: int64 = 5): int64 { return a + b
 fn main(): int64 { return G(1, 2, 3); }' "falsche Argument-Anzahl"
 
 # --- Default-Werte muessen zur Uebersetzungszeit feststehen --------------
-# ebnf.md §15.1. Der Codegen wertet den Ausdruck an JEDER Aufrufstelle aus;
+# docs/ebnf.md §15.1. Der Codegen wertet den Ausdruck an JEDER Aufrufstelle aus;
 # ein nicht-konstanter Default liefe also bei jedem Aufruf erneut, samt
 # Seiteneffekten — vor dieser Pruefung lieferten zwei Aufrufe 1 und 2.
 rejects "nicht-konstanter Default" 'import std.io;

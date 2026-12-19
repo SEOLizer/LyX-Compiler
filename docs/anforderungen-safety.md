@@ -117,7 +117,7 @@ Nicht messbar am Host oder bewusst ausserhalb (benannt, nicht stillschweigend):
 | SR-MCDC-01 | Gezaehlt werden Entscheidungen und ihre Bedingungen; `&&`/`\|\|` zaehlen je Bedingung, nicht als eine. | `tests/cli_schalter_z6_test.sh` (#1524) |
 | SR-MCDC-02 | Gemeldet wird die untere Schranke n+1 fuer die Zahl der Testfaelle. | `tests/cli_schalter_z6_test.sh` |
 | SR-MCDC-03 | Es wird **nichts** instrumentiert und nichts zur Laufzeit gemessen; die erreichte Abdeckung liefert das Werkzeug nicht (#2917). | `USER_GUIDE.md` 4.1, `COMPILER_MANUAL.md` 6.2 
-| SR-MCDCL-00 | Die erreichte MC/DC-Abdeckung (Zaehler, Zusammenfuehrung ueber Laeufe, Bericht der nicht abgedeckten Paare) ist als eigenes Mittel zu erbringen; die Anforderungen SR-MCDCL-* entstehen mit ihm. | Teil 1 (Zaehler) `tests/mcdc_laufzeit_2943_test.sh`; Teil 2 (Paare, Vereinigung, Pruefsumme) `tests/mcdc_paare_2943_test.sh`, Format `doc/mcdc-format.md`. Offen: Qualifikation |
+| SR-MCDCL-00 | Die erreichte MC/DC-Abdeckung (Zaehler, Zusammenfuehrung ueber Laeufe, Bericht der nicht abgedeckten Paare) ist als eigenes Mittel zu erbringen; die Anforderungen SR-MCDCL-* entstehen mit ihm. | Teil 1 (Zaehler) `tests/mcdc_laufzeit_2943_test.sh`; Teil 2 (Paare, Vereinigung, Pruefsumme) `tests/mcdc_paare_2943_test.sh`, Format `docs/mcdc-format.md`. Offen: Qualifikation |
 
 ## Werkzeug-Betriebsanforderungen MC/DC (#2943) — nicht qualifiziert
 

@@ -2,7 +2,7 @@
 # tests/oop_super_abstract_test.sh — #1091: `super.M()` und blockloses
 # `abstract fn F(): T;`.
 #
-# Beide sind in ebnf.md spezifiziert (§15 SuperExpr, §9 „Block durch ';'
+# Beide sind in docs/ebnf.md spezifiziert (§15 SuperExpr, §9 „Block durch ';'
 # ersetzt") und wurden vom Parser abgewiesen. Vererbung war damit nutzbar,
 # aber das übliche Muster „erweitern statt ersetzen" nicht ausdrückbar.
 #

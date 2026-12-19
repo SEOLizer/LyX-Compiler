@@ -2,7 +2,7 @@
 # tests/diagnose_hinweise_2948_test.sh — #2948: zwei fehlende Hinweise.
 #
 # 1. Eine eigene Funktion verdeckt ein Builtin gleichen Namens VOLLSTAENDIG
-#    (ebnf.md 15.4, #2082) -- das ist festgelegt und gewollt. Zwei Absaetze
+#    (docs/ebnf.md 15.4, #2082) -- das ist festgelegt und gewollt. Zwei Absaetze
 #    weiter in derselben Festlegung steht die Asymmetrie: eine Funktion einer
 #    IMPORTIERTEN Unit verdeckt den Builtin NICHT (#2103). Derselbe Quelltext
 #    bedeutet damit etwas anderes, je nachdem wo er steht; wer eine Funktion
@@ -84,13 +84,13 @@ esac
 if [ -x "$TMP/u/haupt.bin" ]; then
   W2="$(cd "$TMP/u" && ./haupt.bin 2>&1)"
   if [ "$W2" = "3" ]; then ok "#2948 Asymmetrie belegt: importiert liefert 3 (Builtin)"
-  else no "#2948 Asymmetrie" "erwartet 3 (Builtin), bekommen '$W2' -- stimmt die Festlegung aus ebnf.md 15.4 noch?"; fi
+  else no "#2948 Asymmetrie" "erwartet 3 (Builtin), bekommen '$W2' -- stimmt die Festlegung aus docs/ebnf.md 15.4 noch?"; fi
 else
   no "#2948 Asymmetrie" "die importierte Fassung uebersetzt nicht"
 fi
 
 # ------------------------------------------- 1c. ohne Rumpf kein Hinweis
-# `extern fn` verdeckt nichts -- die Verdeckung haengt am RUMPF (ebnf.md 15.4).
+# `extern fn` verdeckt nichts -- die Verdeckung haengt am RUMPF (docs/ebnf.md 15.4).
 cat > "$TMP/ohnerumpf.lyx" <<'LYX'
 extern "c" fn StrLen(s: pchar): int64;
 fn main(): int64 { return 0; }

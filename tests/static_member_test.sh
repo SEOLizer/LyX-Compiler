@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tests/static_member_test.sh — #1090: `static` an Klassenmitgliedern.
 #
-# `ebnf.md` §9 führt `static` sowohl als Methoden-Modifier als auch für Felder.
+# `docs/ebnf.md` §9 führt `static` sowohl als Methoden-Modifier als auch für Felder.
 # Der Parser lehnte beides mit „expected IDENT, got static" ab.
 #
 # Bei den METHODEN fehlte nur das Wort: der Aufruf über den Typnamen — `A.F()`

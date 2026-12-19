@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tests/lfd_grammatik_test.sh — #1397.
 #
-# `lfd-ebnf.md` (v0.1.0) und `std/lfd_parser.lyx` beschrieben zwei verschiedene
+# `docs/lfd-ebnf.md` (v0.1.0) und `std/lfd_parser.lyx` beschrieben zwei verschiedene
 # Sprachen: die Grammatikdatei großgeschriebene Schlüsselwörter (`Form`,
 # `Layout`, `Button`), einen Bezeichner je Element, eine `Format:`-Kopfzeile und
 # Widget-Typen, die es nie gab. Wer sich an die Datei hielt, bekam
@@ -136,11 +136,11 @@ pruef "#1397: Kopfzeile und webview bleiben ausgeschlossen" "ausgeschlossen: " "
 # Die Datei selbst
 # ===========================================================================
 
-SPEC="$ROOT/lfd-ebnf.md"
+SPEC="$ROOT/docs/lfd-ebnf.md"
 if [ ! -f "$SPEC" ]; then
-  no "#1397: lfd-ebnf.md vorhanden" "Datei fehlt"
+  no "#1397: docs/lfd-ebnf.md vorhanden" "Datei fehlt"
 else
-  ok "#1397: lfd-ebnf.md vorhanden"
+  ok "#1397: docs/lfd-ebnf.md vorhanden"
 
   # Die alten, nie umgesetzten Formen duerfen nicht wieder als GRAMMATIK
   # dastehen. Erwaehnt werden sie in Abschnitt 8 ausdruecklich als

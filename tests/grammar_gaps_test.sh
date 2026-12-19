@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# tests/grammar_gaps_test.sh — #1104: vier Konstrukte, die ebnf.md nicht führte.
+# tests/grammar_gaps_test.sh — #1104: vier Konstrukte, die docs/ebnf.md nicht führte.
 #
 # Umgekehrte Richtung zu #1084/#1103: dort versprach die Grammatik zu viel,
-# hier zu wenig. Weil ebnf.md die maßgebliche Referenz für den Doku-Abgleich
+# hier zu wenig. Weil docs/ebnf.md die maßgebliche Referenz für den Doku-Abgleich
 # ist, wird Fehlendes dort fälschlich als Doku-Fehler eingestuft.
 #
 # Beim Nachmessen fiel auf, dass Punkt 1 des Issues auf einer falschen Prämisse
@@ -38,7 +38,7 @@ rejects() { # name, quelltext, erwartete meldung
   else echo "FAIL $1: nicht abgewiesen — '$(echo "$got" | tail -1)'"; FAIL=$((FAIL+1)); fi
 }
 
-# --- 1. Struct-Muster (ebnf.md §14) --------------------------------------
+# --- 1. Struct-Muster (docs/ebnf.md §14) --------------------------------------
 # Der Befund: das Muster passte IMMER. Zwei Fehler uebereinander — der Sprung
 # bei einem nicht passenden Feld ging auf die naechste Anweisung statt zum
 # naechsten Fall, und der Vergleich lief ohnehin nie an (der Parser legt den
@@ -137,7 +137,7 @@ fn main(): int64 {
     return 0;
 }' "expected expression"
 
-# --- 2. and / or / not (ebnf.md §15, §18) --------------------------------
+# --- 2. and / or / not (docs/ebnf.md §15, §18) --------------------------------
 out "and, or, not rechnen richtig" 'import std.io;
 fn main(): int64 {
     var t: bool := true;
@@ -177,7 +177,7 @@ or
 and
 1'
 
-# --- 3. public als Synonym fuer pub (ebnf.md §9) -------------------------
+# --- 3. public als Synonym fuer pub (docs/ebnf.md §9) -------------------------
 out "public an Funktion und Klassenmitglied" 'import std.io;
 public fn F(): int64 { return 1; }
 type A = class { public v: int64; fn G(): int64 { return self.v; } };

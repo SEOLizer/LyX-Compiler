@@ -60,11 +60,11 @@ else
   no "seed-pruefen haengt an keinem Ziel -- der Abgleich laeuft in keinem Lauf"
 fi
 
-[ -f BOOTSTRAP.md ] && ok "BOOTSTRAP.md haelt die Herkunft der Kette fest" \
-                    || no "BOOTSTRAP.md fehlt"
-grep -q 'Selbstkonsistenz' BOOTSTRAP.md 2>/dev/null \
-  && ok "BOOTSTRAP.md benennt, was singularity belegt und was nicht" \
-  || no "BOOTSTRAP.md sagt nicht, was der Fixpunkt NICHT belegt"
+[ -f docs/BOOTSTRAP.md ] && ok "docs/BOOTSTRAP.md haelt die Herkunft der Kette fest" \
+                    || no "docs/BOOTSTRAP.md fehlt"
+grep -q 'Selbstkonsistenz' docs/BOOTSTRAP.md 2>/dev/null \
+  && ok "docs/BOOTSTRAP.md benennt, was singularity belegt und was nicht" \
+  || no "docs/BOOTSTRAP.md sagt nicht, was der Fixpunkt NICHT belegt"
 
 echo
 echo "--- $PASS PASS, $FAIL FAIL"

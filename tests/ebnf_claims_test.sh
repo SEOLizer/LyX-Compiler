@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tests/ebnf_claims_test.sh — #1232, #1234 und #1245.
 #
-# ebnf.md sagte an drei Stellen etwas anderes zu, als der Compiler traegt. Das
+# docs/ebnf.md sagte an drei Stellen etwas anderes zu, als der Compiler traegt. Das
 # ist keine Kleinigkeit: wer nachschlaegt, richtet sich danach. In einem der
 # Faelle hatte sich der Bestand bereits nach dem Compiler gerichtet und schrieb
 # ueberall Bloecke, waehrend die Grammatik eine Anweisungsfolge versprach.
@@ -50,23 +50,23 @@ rejects() { # name, quelltext, erwartete meldung
 # Ohne diese Pruefungen koennte der Text wieder auseinanderlaufen, ohne dass
 # es jemandem auffaellt.
 
-grep -q 'SwitchCase          = "case" ConstExpr ":" Block ;' "$ROOT/ebnf.md" \
-  && ok "ebnf.md: SwitchCase verlangt einen Block" \
-  || no "ebnf.md SwitchCase" "Regel nicht wie erwartet"
+grep -q 'SwitchCase          = "case" ConstExpr ":" Block ;' "$ROOT/docs/ebnf.md" \
+  && ok "docs/ebnf.md: SwitchCase verlangt einen Block" \
+  || no "docs/ebnf.md SwitchCase" "Regel nicht wie erwartet"
 
-grep -q 'ConstExpr                 = ConstNullCoalesceExpr ;' "$ROOT/ebnf.md" \
-  && ok "ebnf.md: ConstExpr ohne Pipe" \
-  || no "ebnf.md ConstExpr" "Regel nicht wie erwartet"
+grep -q 'ConstExpr                 = ConstNullCoalesceExpr ;' "$ROOT/docs/ebnf.md" \
+  && ok "docs/ebnf.md: ConstExpr ohne Pipe" \
+  || no "docs/ebnf.md ConstExpr" "Regel nicht wie erwartet"
 
-if grep -qE '^CheckExpr|^VerifyIntegrityCall' "$ROOT/ebnf.md"; then
-  no "ebnf.md BuiltinCall" "check/VerifyIntegrity stehen noch als Regel"
+if grep -qE '^CheckExpr|^VerifyIntegrityCall' "$ROOT/docs/ebnf.md"; then
+  no "docs/ebnf.md BuiltinCall" "check/VerifyIntegrity stehen noch als Regel"
 else
-  ok "ebnf.md: check und VerifyIntegrity sind nicht mehr verzeichnet"
+  ok "docs/ebnf.md: check und VerifyIntegrity sind nicht mehr verzeichnet"
 fi
 
-grep -q 'Visibility          = ( "pub" | "public" ) ;' "$ROOT/ebnf.md" \
-  && ok "ebnf.md: Visibility kennt public" \
-  || no "ebnf.md Visibility" "Regel nicht wie erwartet"
+grep -q 'Visibility          = ( "pub" | "public" ) ;' "$ROOT/docs/ebnf.md" \
+  && ok "docs/ebnf.md: Visibility kennt public" \
+  || no "docs/ebnf.md Visibility" "Regel nicht wie erwartet"
 
 # --- #1232a: case verlangt einen Block -----------------------------------
 

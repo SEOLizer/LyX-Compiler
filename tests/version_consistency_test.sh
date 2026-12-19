@@ -5,11 +5,11 @@
 # Die Version steht an SECHS Stellen, und keine davon leitet sich aus einer
 # anderen ab: Makefile (traegt auch den .deb-Namen), README-Badge, vier Strings
 # in src/lyxc.lyx (--version, --help, Bootstrap-Zeile, Copyright-Banner), der
-# Kopf von ebnf.md, die .TH-Kopfzeile von man/lyxc.1 (#1766 — sie fehlte
+# Kopf von docs/ebnf.md, die .TH-Kopfzeile von man/lyxc.1 (#1766 — sie fehlte
 # hier, und tools/next_version.sh zog sie nicht mit; gemerkt hat es erst
 # tests/manpage_test.sh, also `make test` nach jedem Bump) und das Feld
 # `Version:` in lyx-compiler/DEBIAN/control. Von Hand gepflegt laufen die
-# auseinander — ebnf.md stand beim Bump auf 1.0.12A noch auf 1.0.11C, zwei
+# auseinander — docs/ebnf.md stand beim Bump auf 1.0.12A noch auf 1.0.11C, zwei
 # Versionen hinter dem Compiler.
 #
 # DEBIAN/control kam als sechste dazu, weil es die einzige Stelle war, die
@@ -81,11 +81,11 @@ check src/lyxc.lyx "Bootstrap-Zeile" \
 check src/lyxc.lyx "Copyright-Banner" \
   "$(sed -n 's/.*PrintStr("lyxc \([0-9A-Za-z.]*\) -- Copyright.*/\1/p' "$ROOT/src/lyxc.lyx" | head -1)"
 
-check ebnf.md "Titel" \
-  "$(sed -n '1s/^# Lyx \([0-9A-Za-z.]*\) .*/\1/p' "$ROOT/ebnf.md")"
+check docs/ebnf.md "Titel" \
+  "$(sed -n '1s/^# Lyx \([0-9A-Za-z.]*\) .*/\1/p' "$ROOT/docs/ebnf.md")"
 
-check ebnf.md "Standvermerk" \
-  "$(sed -n 's/.*gegen lyxc \([0-9A-Za-z.]*\) geprueft.*/\1/p' "$ROOT/ebnf.md" | head -1)"
+check docs/ebnf.md "Standvermerk" \
+  "$(sed -n 's/.*gegen lyxc \([0-9A-Za-z.]*\) geprueft.*/\1/p' "$ROOT/docs/ebnf.md" | head -1)"
 
 # #1766: die .TH-Kopfzeile der Handbuchseite.
 check man/lyxc.1 ".TH-Kopfzeile" \

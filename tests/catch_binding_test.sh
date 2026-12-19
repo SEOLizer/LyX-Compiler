@@ -2,7 +2,7 @@
 # tests/catch_binding_test.sh — #1147: der geworfene Wert ist im catch lesbar.
 #
 # Bis 1.0.15A war er es in KEINER Schreibweise:
-#   a) `catch (e: int64)` — die Form aus ebnf.md §12 — wies der Parser ab
+#   a) `catch (e: int64)` — die Form aus docs/ebnf.md §12 — wies der Parser ab
 #      ("expected ), got :"),
 #   b) `catch (e)` parste, band aber nichts ("undefined symbol 'e'"),
 #   c) gab es aussen ein gleichnamiges `e`, uebersetzte es und lief -- und las

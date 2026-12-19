@@ -1,6 +1,6 @@
 #!/bin/bash
 # tests/atomics_3090_test.sh -- #3090, #3179, #3178, #3191, #3341: Atomics, Fences
-# und Barrieren auf arm64 und riscv64 (Referenz: doc/atomics.md).
+# und Barrieren auf arm64 und riscv64 (Referenz: docs/atomics.md).
 #
 # Vorher fehlten atomic_load/store/cas/fetch_add, fence_*, cpu_pause auf arm64
 # und riscv64 ganz (std.thread nicht uebersetzbar), mem_barrier/inst_barrier auf

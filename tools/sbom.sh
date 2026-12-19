@@ -136,7 +136,7 @@ if os.path.exists(req):
 # ── Vertrauensanker ───────────────────────────────────────────────────────
 if os.path.exists('src/lyxc_bootstrap'):
     komp('application', 'lyxc_bootstrap', 'Fixpunkt des aktuellen Quellstands',
-         'BOOTSTRAP.md', ['LPCL'], 'src/lyxc_bootstrap',
+         'docs/BOOTSTRAP.md', ['LPCL'], 'src/lyxc_bootstrap',
          'Eigenbestand, aber im Checkout nicht nachfahrbar erzeugt: Stage 1 liegt '
          'im getrennten Bestand lyx-pascal (#2955). Deshalb hier gefuehrt.')
 

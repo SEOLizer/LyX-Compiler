@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tests/struct_layout_test.sh — #1084: `flat struct` und `packed struct`.
 #
-# `ebnf.md` §8 führt drei Struct-Formen; der Parser kannte nur die einfache.
+# `docs/ebnf.md` §8 führt drei Struct-Formen; der Parser kannte nur die einfache.
 # `flat` und `packed` sind laut §2.1 ausdrücklich NICHT reserviert — sie werden
 # deshalb als weiche Schlüsselwörter erkannt, und zwar nur unmittelbar vor
 # `struct`. Als Bezeichner bleiben sie nutzbar; das prüft dieser Test mit.

@@ -5,14 +5,14 @@
 # #3202: jede Ausfuehrung von `var v: [4]int64;` holte einen eigenen mmap-Block
 #        (eine Seite) und gab ihn nie zurueck: 2 Mio Aufrufe = 8 GB.
 # #3203: `dispose` rief nur Destroy; der Speicher blieb bis zum Programmende
-#        belegt (SPEC.md sagt Freigabe zu). new/dispose in einer Schleife
+#        belegt (docs/SPEC.md sagt Freigabe zu). new/dispose in einer Schleife
 #        wuchs unbegrenzt.
 #
 # GEMESSEN WIRD DIE WIRKUNG, nicht das Vorhandensein eines Befehls:
 #   * Spitzenspeicher unter `ulimit -v` ueber viele Aufrufe (vorher 8 GB bzw.
 #     156 MB, jetzt unter 4 MB),
 #   * Wiederverwendung: dieselbe Adresse kommt zurueck, und zwar GENULLT
-#     (ebnf.md sagt genullte Felder zu, #1848),
+#     (docs/ebnf.md sagt genullte Felder zu, #1848),
 #   * BEIDE SEITEN: ein Array, das die Funktion verlassen kann, bleibt auf dem
 #     Haufen (sonst laege es in einem gefallenen Rahmen), und ein Objekt einer
 #     anderen Groessenklasse bekommt NICHT den freigegebenen Block.

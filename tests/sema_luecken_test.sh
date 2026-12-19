@@ -16,7 +16,7 @@
 #      Speicherauszug — der fehlende Wert wird aus dem Register gelesen, in
 #      dem gerade etwas anderes steht.
 #
-#   3. #1952: `@integrity` vor `unit`. SPEC.md nannte beide Modi einen No-op;
+#   3. #1952: `@integrity` vor `unit`. docs/SPEC.md nannte beide Modi einen No-op;
 #      gemessen wirkt `scrubbed` und `software_lockstep` wird abgewiesen. Das
 #      ist begruendet — hier festgehalten, damit es so bleibt.
 set -uo pipefail

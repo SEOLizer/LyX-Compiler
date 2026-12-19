@@ -97,8 +97,8 @@ for t in linux arm64 riscv; do
 done
 
 # Die Doku muss die Entscheidung nennen.
-if grep -q 'ist `@r` die' ebnf.md && grep -q 'Adresse des BLOCKS' ebnf.md; then ok "#3358 ebnf.md nennt den Block"
-else no "#3358 ebnf.md nennt den Block" "Absatz zu '@' Ident fehlt"; fi
+if grep -q 'ist `@r` die' docs/ebnf.md && grep -q 'Adresse des BLOCKS' docs/ebnf.md; then ok "#3358 docs/ebnf.md nennt den Block"
+else no "#3358 docs/ebnf.md nennt den Block" "Absatz zu '@' Ident fehlt"; fi
 
 echo "---"
 echo "PASS=$PASS FAIL=$FAIL"
