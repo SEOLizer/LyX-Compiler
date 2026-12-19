@@ -327,6 +327,16 @@ fn main(): int64 { return A; }" 1 "zyklische Konstante"
 lauf Konst.vorwaerts "con A: int64 := B; con B: int64 := C; con C: int64 := 5;
 fn main(): int64 { PrintLn(A); return 0; }" "5" 0
 
+# --- sizeof eingebauter Typen (#3574) -------------------------------------
+# sizeof(int32) ist die Feldbreite im Layout (4), nicht der Vorgabewert 8;
+# @if und Laufzeit rechnen dieselbe Zahl. Ein unbekannter Name ist laut.
+lauf Sizeof.primitiv-laufzeit "$M"'
+  return sizeof(int32) + sizeof(int16) * 10 + sizeof(uint8) * 100; }' "" 124
+lauf Sizeof.primitiv-if '@if(sizeof(int32) == 4) { con W: int64 := 1; } @else { con W: int64 := 2; }
+'"$M"' return W; }' "" 1
+abw Sizeof.unbekannt '@if(sizeof(Foo) == 8) { con W: int64 := 1; }
+fn main(): int64 { return 0; }' 1 "sizeof eines unbekannten Typs"
+
 echo "---"
 echo "PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ] || exit 1
