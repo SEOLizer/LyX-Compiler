@@ -42,8 +42,7 @@ abw() { # marke, quelle, zeile, text
 
 # Bekannte Abweichung: haelt das HEUTIGE Verhalten fest und wird rot, sobald es
 # sich aendert -- dann die Zeile durch `lauf`/`abw` mit dem Sollwert ersetzen.
-declare -A ISSUE=([NullCoalesceExpr.ausfuehrung]="#3569" [20.1.indizierter-aufruf]="#3570"
-  [BinaryLiteral.grenz]="#3571" [OctalLiteral.grenz]="#3571")
+declare -A ISSUE=([NullCoalesceExpr.ausfuehrung]="#3569" [20.1.indizierter-aufruf]="#3570")
 bekannt() { # marke, quelle, "rc:stdout" heute, soll
   if bau "$2"; then got="$(cd "$TMP" && timeout 20 ./c 2>/dev/null)"; ist="$?:$got"
   else ist="c$?:"; fi
@@ -303,12 +302,12 @@ lauf HexLiteral.gueltig "$M"'
 16" 0
 lauf BinaryLiteral.gueltig "$M"'
   PrintLn(0b101); return 0; }' "5" 0
-bekannt BinaryLiteral.grenz "$M"'
-  PrintLn(%11); return 0; }' "c1:" "3 (Grammatik nennt % als Praefix)"
+lauf BinaryLiteral.grenz "$M"'
+  PrintLn(%11); return 0; }' "3" 0
 lauf OctalLiteral.gueltig "$M"'
   PrintLn(0o17); return 0; }' "15" 0
-bekannt OctalLiteral.grenz "$M"'
-  PrintLn(&10); return 0; }' "c1:" "8 (Grammatik nennt & als Praefix)"
+lauf OctalLiteral.grenz "$M"'
+  PrintLn(&10); return 0; }' "8" 0
 lauf DecimalLiteral.gueltig "$M"'
   PrintLn(1_000_000); return 0; }' "1000000" 0
 lauf EscapeSequence.gueltig "$M"'
