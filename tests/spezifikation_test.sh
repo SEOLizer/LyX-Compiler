@@ -42,7 +42,7 @@ abw() { # marke, quelle, zeile, text
 
 # Bekannte Abweichung: haelt das HEUTIGE Verhalten fest und wird rot, sobald es
 # sich aendert -- dann die Zeile durch `lauf`/`abw` mit dem Sollwert ersetzen.
-declare -A ISSUE=([PowerExpr.ungueltig]="#3568" [NullCoalesceExpr.ausfuehrung]="#3569" [20.1.indizierter-aufruf]="#3570"
+declare -A ISSUE=([NullCoalesceExpr.ausfuehrung]="#3569" [20.1.indizierter-aufruf]="#3570"
   [BinaryLiteral.grenz]="#3571" [OctalLiteral.grenz]="#3571")
 bekannt() { # marke, quelle, "rc:stdout" heute, soll
   if bau "$2"; then got="$(cd "$TMP" && timeout 20 ./c 2>/dev/null)"; ist="$?:$got"
@@ -87,8 +87,10 @@ abw MultiplicativeExpr.ungueltig "$M"'
   var x: int64 := "abc" * 2; return x; }' 2 "Operator *: pchar"
 lauf PowerExpr.gueltig "$M"'
   PrintLn(2 ** 3 ** 2); return 0; }' "512" 0
-bekannt PowerExpr.ungueltig "$M"'
-  var x: f64 := 2.0 ** 0.5; return 0; }' "c70:" "rc 1 und Zeilenangabe (heute: rc 70, Meldung ohne Zeile)"
+abw PowerExpr.ungueltig "$M"'
+  var x: f64 := 2.0 ** 0.5; return 0; }' 2 "ganzzahligen Exponenten"
+lauf PowerExpr.f64-basis "$M"'
+  var x: f64 := 2.0 ** 3; PrintLn(x); return 0; }' "8.000000" 0
 lauf ShiftExpr.gueltig "$M"'
   PrintLn(1 << 4); PrintLn((0 - 16) >> 2); return 0; }' "16
 -4" 0
