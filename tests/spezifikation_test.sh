@@ -194,9 +194,13 @@ lauf 20.1.strukturliteral.gegen 'type P = struct { t: int64; };
 abw 20.1.strukturliteral 'type P = struct { t: int64; };
 '"$M"'
   var p: P := P { t: 1 }; return 0; }' 3 "expected expression"
-bekannt 20.1.indizierter-aufruf 'fn g(a: int64): int64 { return a + 1; }
+abw 20.1.indizierter-aufruf 'fn g(a: int64): int64 { return a + 1; }
 '"$M"'
-  var h: int64[1]; h[0] := g as int64; return h[0](1); }' "2:" "laut 20.1 abgewiesen (heute: der Aufruf laeuft)"
+  var h: int64[1]; h[0] := g as int64; return h[0](1); }' 3 "kein Funktionszeiger"
+lauf 20.1.indizierter-aufruf.gegen 'type H = fn(int64): int64;
+fn g(a: int64): int64 { return a + 1; }
+'"$M"'
+  var arr: [2]H; arr[0] := g; return arr[0](41); }' "" 42
 lauf 20.1.static-feld.gegen 'type A = class { static fn v(): int64 { return 6; } };
 '"$M"' return A.v(); }' "" 6
 abw 20.1.static-feld 'type A = class { static v: int64; };

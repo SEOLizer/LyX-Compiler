@@ -253,6 +253,8 @@ con RECHENTIEFE_MAX: int64 := 60000;   // #3493
 con SNK_UNOP:        int64 := 48;
 con SNK_CALL:        int64 := 49;
 con SNK_INDEX:       int64 := 50;
+con SNK_FIELD_DECL:   int64 := 7;    // NK_FIELD_DECL (parser.lyx)
+con SNK_CALL_PTR:    int64 := 133;  // #1505: Aufruf ueber berechneten Zeiger `tabelle[i](args)`; c0 = Ausdruck, c1 = Argumente
 con SNK_FIELD:       int64 := 51;
 con SNK_ARRAY_LIT:   int64 := 100;  // #2075: auch `(e1, e2)` — der Parser baut daraus ein Array-Literal
 con SNK_NEW:         int64 := 52;
@@ -7787,6 +7789,21 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     } else if (k == SNK_NULL_COAL) {
       self._checkExpr(self.sn_c0(ni));   // #2830: fehlte hier (nur in _checkStmt)
       self._checkExpr(self.sn_c1(ni));
+    } else if (k == SNK_CALL_PTR) {
+      // #3570: Basis und Argumente wurden hier bisher gar nicht geprueft.
+      // `f[T](a)` (generischer Aufruf in falscher Schreibweise) ist Sache des
+      // Codegens (dort die bekannte Meldung); die Typangabe ist kein Ausdruck.
+      var cpB: int64 := self.sn_c0(ni);
+      var cpFn: int64 := 0;
+      if (cpB >= 0 && self.sn_kind(cpB) == SNK_INDEX && self.sn_c0(cpB) >= 0
+          && self.sn_kind(self.sn_c0(cpB)) == SNK_IDENT) {
+        var cpSi: int64 := self.Lookup(self.sn_sVal(self.sn_c0(cpB)), self.sn_sLen(self.sn_c0(cpB)));
+        if (cpSi >= 0 && self.SymKind(cpSi) == SYM_FUNC) { cpFn := 1; }
+      }
+      if (cpFn == 0) { self._checkExpr(cpB); }
+      var cpArg: int64 := self.sn_c1(ni);
+      while (cpArg >= 0) { self._checkExpr(cpArg); cpArg := self.sn_next(cpArg); }
+      self._pruefeZeigerAufruf(ni);
     } else if (k == SNK_INDEX) {
       self._checkExpr(self.sn_c0(ni));
       self._nlZugriff(self.sn_c0(ni), ni);   // #2830
@@ -11067,6 +11084,43 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     if (k == SNK_FIELD) { return self._ansElemTyp(self._inFeldTypKnoten(basis)); }
     if (k == SNK_INDEX) { return self._ansElemTyp(self._elemTypKnoten(self.sn_c0(basis), tiefe + 1)); }
     return 0 - 1;
+  }
+
+  // #3570: `basis[i](args)` ruft ueber einen Funktionszeiger im Element. Ist der
+  // Elementtyp des Arrays bestimmbar und KEIN Funktionstyp (Ganzzahl, Gleitkomma,
+  // bool, pchar, char, Array, Struct/Enum/Klasse), weist sema den Aufruf ab.
+  // Unbestimmbar (importierte Aliase, Ausdruecke ohne Deklaration) bleibt wie
+  // bisher: kein Befund. Der Rest steht in ebnf.md 20.1.
+  fn _pruefeZeigerAufruf(ni: int64) {
+    var basis: int64 := self.sn_c0(ni);
+    if (basis < 0 || self.sn_kind(basis) != SNK_INDEX) { return; }
+    var et: int64 := self._elemTypKnoten(self.sn_c0(basis), 0);
+    if (et < 0) { return; }
+    var ek: int64 := self.sn_kind(et);
+    if (ek == SNK_FN_PTR || ek == SNK_METHOD_PTR) { return; }
+    var ty: int64 := self.ResolveType(et);
+    var kein: int64 := 0;
+    if (ty == TY_BOOL || ty == TY_INT64 || ty == TY_INT32 || ty == TY_INT16 || ty == TY_INT8) { kein := 1; }
+    if (ty == TY_UINT64 || ty == TY_UINT32 || ty == TY_UINT16 || ty == TY_UINT8) { kein := 1; }
+    if (ty == TY_FLOAT64 || ty == TY_FLOAT32 || ty == TY_PCHAR || ty == TY_CHAR || ty == TY_ARRAY) { kein := 1; }
+    if (ek == SNK_TYPE_NAME) {
+      // Struct, Enum oder Klasse der eigenen Unit ist ein Nicht-Funktionstyp; ein
+      // Alias, dessen Ziel nicht bekannt ist, bleibt unbestimmt.
+      var si: int64 := self.Lookup(self.sn_sVal(et), self.sn_sLen(et));
+      if (si >= 0) {
+        var d: int64 := self.SymNodeIdx(si);
+        if (d >= 0 && (self.sn_kind(d) == SNK_STRUCT_DECL || self.sn_kind(d) == SNK_CLASS_DECL || self.sn_kind(d) == SNK_ENUM_DECL)) { kein := 1; }
+        // Ein Typ-Deklarationsknoten traegt in c0 entweder das Ziel eines Alias
+        // (`type H = fn(...)`) oder die Felder eines struct/class (SNK_FIELD_DECL,
+        // oder -1 ohne Felder). Ohne Alias-Ziel ist es also ein Verbundtyp.
+        if (d >= 0 && self.sn_kind(d) == SNK_TYPE_DECL) {
+          var at: int64 := self.sn_c0(d);
+          if (at < 0 || self.sn_kind(at) == SNK_FIELD_DECL) { kein := 1; }
+        }
+      }
+    }
+    if (kein == 0) { return; }
+    self._errorNode("Aufruf ueber ein Element, das kein Funktionszeiger ist: der Elementtyp des Arrays ist kein fn-Typ (#3570, ebnf.md 20.1)"c, ni);
   }
 
   // #3526: Klasse mit Methoden = Referenz, 8 Byte je Element wie ein
