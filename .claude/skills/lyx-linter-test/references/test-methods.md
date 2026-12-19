@@ -135,8 +135,14 @@ Nummern und Zeilen gelten nur fuer diesen Stand von `linter.lyx`.
   heutigen Allokationsfolge wird der Nachbar nie gelesen oder vor dem Lesen neu
   beschrieben. Das ist keine Aequivalenz: eine andere Folge macht ihn sichtbar.
 - **E**: einzeln begruendet, siehe unten.
-- **OFFEN** (1): Nr. 90 schreibt bei `ni == clsCap` 16 Byte hinter `clsTab`. Ein
-  Programm, das die Wirkung zeigt, fehlt; 13 Varianten blieben unauffaellig.
+- **GETOETET** (1, #3581): Nr. 90 schreibt bei `ni == clsCap` 16 Byte hinter
+  `clsTab`, in die naechste Arena-Allokation (die Variablentabelle). Sonde
+  `examples/mut_cls_90.lyx`: der Mutant stuerzt ab (rc 139), der Linter nicht.
+  Aufbau: die erste verschachtelte Rechnung (Knoten 9) legt die Kapazitaet
+  2*9+1024 = 1042 fest; der Operand Knoten 1042 ist der Grenzfall, und die
+  Variablentabelle liegt direkt dahinter. Die Knotennummern folgen der
+  Parserreihenfolge: verschiebt sich Knoten 9 oder die Zahl der Knoten davor,
+  geht die Sonde ins Leere und muss neu gebaut werden (`--dump-parser`).
 
 ### Einzelbegruendungen (E)
 
