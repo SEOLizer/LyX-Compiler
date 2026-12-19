@@ -746,7 +746,9 @@ FixedArrayType      = "[" ConstExpr "]" Type
                     | Type "[" ConstExpr "]" ;
 
 (* Beide Schreibweisen ergeben denselben Typ; die Groesse ist eine Konstante,
-   ein Bereich (`int64[0..100]`) wird abgewiesen. GENAU EINE Verschachtelung
+   ein Bereich (`int64[0..100]`) wird abgewiesen. Eine Konstante ist ein
+   Literal oder der Name eines `con` mit positivem Wert (#3550); `[M]u8` und
+   `int64[M]` ergeben dieselbe Groesse M. GENAU EINE Verschachtelung
    ist umgesetzt: `[N][M]T` liegt FLACH -- N*M Slots hinter einem
    `{cap,len}`-Kopf --, `m[i]` liefert die ADRESSE der Zeile i und `m[i][j]`
    liest von dort mit Schrittweite 8. Beide Indizes werden unter
