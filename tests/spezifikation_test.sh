@@ -167,9 +167,9 @@ lauf Param.gueltig 'fn f(x: int64): int64 { return x; }
 '"$M"' return f(4); }' "" 4
 abw Param.ungueltig 'fn f(x: Foo): int64 { return 0; }
 '"$M"' return 0; }' 1 "unknown param type"
-# Die Meldung nennt weder den Typ noch die Spalte (#3494, Fehlerkaskade).
-if grep -q Foo "$TMP/c.log"; then no Param.diagnose "Meldung nennt jetzt den Typ -- Zusicherung nachziehen"
-else echo "XFAIL Param.diagnose (#3572): Soll Typname 'Foo' und Spalte in der Meldung"; fi
+# #3572: die Meldung nennt den Typ (Spalte: offener Rest, sema kennt keine Quelltextspalte).
+if grep -q "unknown param type 'Foo'" "$TMP/c.log"; then ok Param.diagnose
+else no Param.diagnose "Meldung ohne Typname: $(tail -n1 "$TMP/c.log")"; fi
 
 # --- 20.0 Rueckgabepfad ---------------------------------------------------
 abw 20.0.ohne-return 'fn f(): int64 {
