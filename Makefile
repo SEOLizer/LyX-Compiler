@@ -536,6 +536,10 @@ mutation: lyxc
 test-versionsvergleich: lyxc
 	@VV_LANG=$(or $(VV_LANG),1) bash tools/versionsvergleich.sh
 
+.PHONY: test-ressourcen
+test-ressourcen: lyxc
+	@RES_ZIELE="x86 arm64 riscv" bash tools/ressourcen.sh
+
 .PHONY: test-known-red
 test-known-red: lyxc
 	@fail=0; n=0; nf=0; \

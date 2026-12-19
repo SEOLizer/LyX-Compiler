@@ -47,6 +47,9 @@ is_exempt() {
     run_snapshot_tests.sh)   return 0 ;;  # Runner fuer tests/snapshot/
     run_external_compile.sh) return 0 ;;  # Runner der externen Suite
     test_coverage_test.sh)   return 0 ;;  # dieses Skript
+    ressourcen/*.lyx)        return 0 ;;  # #3509: Vorlagen mit @N@, erst
+                                          # tools/ressourcen.sh macht daraus
+                                          # ein Programm (ressourcen_test.sh).
     cloud_3331_3349.lyx)     return 0 ;;  # #3331/#3349: Pruefprogramm, vom Shell-Test
                                           # tests/cloud_3331_3349_test.sh gefahren. Keine
                                           # Suite: der Suite-Runner urteilt nur nach der
