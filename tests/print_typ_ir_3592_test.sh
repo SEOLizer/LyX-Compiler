@@ -42,17 +42,19 @@ pub type Imp = class {
 };
 EOF
 
+. "$ROOT/tests/lib/qemu.sh"
+
 # fall NAME ERWARTET  -- das Programm steht in $TMP/prog.lyx
 fall() {
   local name="$1" erwartet="$2" ziel lauf out rc
   for ziel in x86 arm64 riscv64; do
     local tflag="" runner=""
     case "$ziel" in
-      arm64)   tflag="--target=arm64";   runner="qemu-aarch64" ;;
-      riscv64) tflag="--target=riscv64"; runner="qemu-riscv64" ;;
+      arm64)   tflag="--target=arm64";   runner="$QEMU_ARM64" ;;
+      riscv64) tflag="--target=riscv64"; runner="$QEMU_RISCV64" ;;
     esac
-    if [ -n "$runner" ] && ! command -v "$runner" >/dev/null 2>&1; then
-      echo "SKIP $name/$ziel: $runner fehlt"; SKIP=$((SKIP+1)); continue
+    if [ "$ziel" != x86 ] && [ -z "$runner" ]; then
+      echo "SKIP $name/$ziel: qemu fehlt"; SKIP=$((SKIP+1)); continue
     fi
     rm -f "$TMP/prog.bin"
     ( cd "$TMP" && "$LYXC" --std-path="$ROOT" prog.lyx $tflag -o prog.bin ) >"$TMP/uebersetz.log" 2>&1

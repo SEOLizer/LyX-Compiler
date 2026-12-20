@@ -42,8 +42,9 @@ if [ $rc2 = 0 ] && [ "$("$TMP/con.bin")" = "$(printf '1\n0')" ]; then ok "con-In
 else no "con-Initialisierer (rc=$rc2): $(tr '\n' ' ' < "$TMP/log2")"; fi
 
 # Gegenmessung auf den IR-Zielen (arm64, riscv) unter qemu; ohne qemu entfaellt sie.
-if command -v qemu-aarch64 >/dev/null && command -v qemu-riscv64 >/dev/null; then
-  for pr in "linux-arm64 qemu-aarch64" "linux-riscv64 qemu-riscv64"; do
+. "$ROOT/tests/lib/qemu.sh"
+if [ -n "$QEMU_ARM64" ] && [ -n "$QEMU_RISCV64" ]; then
+  for pr in "linux-arm64 $QEMU_ARM64" "linux-riscv64 $QEMU_RISCV64"; do
     set -- $pr
     (cd "$ROOT" && "$LYXC" --std-path="$ROOT" --target=$1 "$TMP/lauf.lyx" -o "$TMP/lauf.$1") >"$TMP/log3" 2>&1; rc3=$?
     if [ $rc3 = 0 ] && [ "$(timeout 20 $2 "$TMP/lauf.$1")" = "$(printf '1\n0\n0\n1\n1\n1\n0')" ]; then ok "$1 unter $2: gleiche Werte"
