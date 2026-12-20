@@ -101,6 +101,30 @@ for ziel in x86_64 arm64 riscv64; do
   [ "$ist" = "1012 1004 11 2 14 8" ] || fail "$ziel: Methoden '$ist'"
 done
 
+# Speicher: 600000 Uebergaben blanker Funktionen duerfen nicht je einen Satz
+# belegen (ein Merkplatz je Stelle). Ohne ihn braucht der Lauf ueber 2 GB.
+cat > "$TMP/m.lyx" <<'LYX'
+var summe: int64 := 0;
+fn dbl(x: int64): int64 { return x*2; }
+fn tri(x: int64): int64 { return x*3; }
+fn Wende(g: closure(int64): int64, v: int64): int64 { return g(v); }
+fn Mk(n: int64): fn(int64): int64 { if (n == 0) { return dbl; } return tri; }
+fn main(): int64 {
+  var i := 0;
+  while (i < 200000) {
+    summe := summe + Wende(dbl, 1) + Wende(tri, 1);
+    var f := Mk(i % 2);
+    summe := summe + f(1);
+    i := i + 1;
+  }
+  PrintInt(summe); PrintStr("\n");
+  return 0;
+}
+LYX
+(cd "$TMP" && "$LYXC" m.lyx --std-path="$ROOT" -o m >m.log 2>&1) || fail "m.lyx uebersetzt nicht"
+ist="$(ulimit -v 100000; timeout 20 "$TMP/m")"; rc=$?
+[ $rc = 0 ] && [ "$ist" = 1500000 ] || fail "Speicher: rc=$rc '$ist'"
+
 # Satz -> fn(...): zur Laufzeit laut (rc 1, kein Signal, kein Wert).
 cat > "$TMP/r.lyx" <<'LYX'
 fn W(g: fn(int64): int64): int64 { return g(1); }
