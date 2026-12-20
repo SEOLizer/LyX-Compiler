@@ -897,6 +897,10 @@ pub type Parser = class {
   // _stripAllow schiebt die Tokenfolge danach zusammen.
   qualBuf:    int64;
   qualCount:  int64;
+  // #2834: Default-Methoden der Interfaces, je 16 Byte: Methodenknoten, Ende
+  ifdBuf: int64;
+  ifdN:   int64;
+  ifdCap: int64;
 
   // ------------------------------------------------------------------
   // Token array helpers
@@ -2445,6 +2449,7 @@ pub type Parser = class {
     self.deklCap := 64; self.deklN := 0; self.dekl := alloc(64 * 8); self.mapopsNoetig := 0;
     self.allowBuf := 0; self.allowCount := 0; self.allowCap := 0;   // #3403
     self.qualBuf := 0; self.qualCount := 0;   // #2833
+    self.ifdBuf := 0; self.ifdN := 0; self.ifdCap := 0;   // #2834
 
     // WP-AND-02 Phase B2: JNI side-table init (initially small).
     self.jniCap   := 16;
@@ -6769,12 +6774,13 @@ pub type Parser = class {
             } else if (self.Check(TK_FN) != 0) {
               self.methKwOk := 1;
               var m: int64 := self.ParseFuncDecl(1);  // interface methods are implicitly public
+              if (self.NChild2(m) >= 0) { self._ifdMerken(m, self.nodeCount); }   // #2834
               if (iMthHead == -1) { iMthHead := m; iMthTail := m; }
               else { self._sn(iMthTail, m); iMthTail := m; }
             } else if (self.Check(TK_SEMI) != 0) {
               self.Advance();
             } else {
-              self._err("interface: erwartet fn oder }"c);
+              self._err("interface: erwartet fn oder } (Felder in Interfaces gibt es nicht, #2834)"c);
               self.Advance();               // MUSS vorruecken, sonst haengt es
             }
           }
@@ -9711,6 +9717,139 @@ pub type Parser = class {
     return nh;
   }
 
+  // ------------------------------------------------------------------
+  // #2834: Default-Methoden. Jede Klasse, die `implements I` zusagt und die
+  // Methode weder selbst noch ueber eine Elternklasse hat, bekommt eine KOPIE
+  // des Rumpfs als eigene Methode. Damit gelten Selektor-Slot, override,
+  // @wcet und alle Backends wie fuer handgeschriebene Methoden, und `self`
+  // bindet an die konkrete Klasse. Grenze: nur innerhalb einer Unit -- sema
+  // weist den importierten Fall ab.
+  // ------------------------------------------------------------------
+
+  fn _ifdMerken(m: int64, ende: int64) {
+    if (self.ifdN >= self.ifdCap) {
+      var nc: int64 := self.ifdCap * 2 + 8;
+      var nb: int64 := alloc(nc * 16);
+      if (self.ifdN > 0) { memcpy(nb, self.ifdBuf, self.ifdN * 16); }
+      self.ifdBuf := nb;
+      self.ifdCap := nc;
+    }
+    poke64(self.ifdBuf + self.ifdN * 16, m);
+    poke64(self.ifdBuf + self.ifdN * 16 + 8, ende);
+    self.ifdN := self.ifdN + 1;
+  }
+
+  fn _ifdTyp(head: int64, p: pchar, l: int64): int64 {
+    var d: int64 := head;
+    while (d >= 0) {
+      if (self.NKind(d) == NK_TYPE_DECL && self._gtSeq(self.NSVal(d), self.NSLen(d), p, l) != 0) { return d; }
+      d := self.NNext(d);
+    }
+    return 0 - 1;
+  }
+
+  fn _ifdMethode(cls: int64, p: pchar, l: int64): int64 {
+    var m: int64 := self.NChild1(cls);
+    while (m >= 0) {
+      if (self.NKind(m) == NK_FUNC_DECL && self._gtSeq(self.NSVal(m), self.NSLen(m), p, l) != 0) { return m; }
+      m := self.NNext(m);
+    }
+    return 0 - 1;
+  }
+
+  // 1 = eine Elternklasse hat die Methode, 0 = sicher nicht,
+  // 2 = die Kette verlaesst diese Unit (nicht entscheidbar).
+  fn _ifdGeerbt(head: int64, cls: int64, p: pchar, l: int64): int64 {
+    var par: int64 := self.NChild2(cls);
+    var tiefe: int64 := 0;
+    while (par >= 0 && tiefe < 64) {
+      var pd: int64 := self._ifdTyp(head, self.NSVal(par), self.NSLen(par));
+      if (pd < 0) { return 2; }
+      if (self._ifdMethode(pd, p, l) >= 0) { return 1; }
+      par := self.NChild2(pd);
+      tiefe := tiefe + 1;
+    }
+    return 0;
+  }
+
+  fn _ifdKopie(k: int64): int64 {
+    var start: int64 := peek64(self.ifdBuf + k * 16);
+    var end: int64 := peek64(self.ifdBuf + k * 16 + 8);
+    var base: int64 := self.nodeCount;
+    var i: int64 := 0;
+    while (i < end - start) { self._alloc(NK_INVALID, 0); i := i + 1; }
+    memcpy(self._noff(base), self._noff(start), (end - start) * PARSER_NODE_SIZE);
+    i := 0;
+    while (i < end - start) {
+      var f: int64 := NODE_OFF_C0;
+      while (f <= NODE_OFF_NEXT) {
+        var v: int64 := peek64(self._noff(base + i) + f);
+        if (v >= start && v < end) { poke64(self._noff(base + i) + f, v - start + base); }
+        f := f + 8;
+      }
+      i := i + 1;
+    }
+    self._sn(base, 0 - 1);
+    return base;
+  }
+
+  // Index in ifdBuf zum Methodenknoten m, sonst -1.
+  fn _ifdIndex(m: int64): int64 {
+    var k: int64 := 0;
+    while (k < self.ifdN) {
+      if (peek64(self.ifdBuf + k * 16) == m) { return k; }
+      k := k + 1;
+    }
+    return 0 - 1;
+  }
+
+  fn _ifdEinsetzen(head: int64) {
+    // Eltern vor Kindern ist nicht noetig: _ifdGeerbt sieht eine noch nicht
+    // bediente Elternklasse ohne die Methode, das Kind bekaeme dann dieselbe
+    // Kopie -- gleiches Verhalten.
+    var c: int64 := head;
+    while (c >= 0 && self.hadError == 0) {
+      if (self.NKind(c) != NK_TYPE_DECL || (self.NIVal(c) & TYPE_FLAG_INTERFACE) != 0 || self.NChild3(c) < 0) {
+        c := self.NNext(c);
+        continue;
+      }
+      var eigene: int64 := self.nodeCount;   // ab hier: in dieser Klasse eingesetzt
+      var iref: int64 := self.NChild3(c);
+      while (iref >= 0) {
+        var ifd: int64 := self._ifdTyp(head, self.NSVal(iref), self.NSLen(iref));
+        var m: int64 := 0 - 1;
+        if (ifd >= 0 && (self.NIVal(ifd) & TYPE_FLAG_INTERFACE) != 0) { m := self.NChild1(ifd); }
+        while (m >= 0 && self.hadError == 0) {
+          var k: int64 := self._ifdIndex(m);
+          if (k >= 0) {
+            var p: pchar := self.NSVal(m);
+            var l: int64 := self.NSLen(m);
+            var da: int64 := self._ifdMethode(c, p, l);
+            if (da >= eigene) {
+              self._gtErr(c, "#2834: zwei Interfaces liefern eine Default-Methode gleichen Namens, die Klasse muss sie selbst definieren: "c, p, l);
+            } else if (da < 0) {
+              var g: int64 := self._ifdGeerbt(head, c, p, l);
+              if (g == 2) {
+                self._gtErr(c, "#2834: Default-Methode in einer Klasse mit importierter Elternklasse, die Methode selbst definieren: "c, p, l);
+              } else if (g == 0) {
+                var neu: int64 := self._ifdKopie(k);
+                var t: int64 := self.NChild1(c);
+                if (t < 0) { self._sc1(c, neu); }
+                else {
+                  while (self.NNext(t) >= 0) { t := self.NNext(t); }
+                  self._sn(t, neu);
+                }
+              }
+            }
+          }
+          m := self.NNext(m);
+        }
+        iref := self.NNext(iref);
+      }
+      c := self.NNext(c);
+    }
+  }
+
   fn Parse(): int64 {
     if (self.lyuDekl != 0) { pKetteOeffentlichAn(); }   // #3534
     _gtIdNext := _gtIdNext + 1;   // #3160: Kennung dieses Parsers
@@ -10189,6 +10328,7 @@ pub type Parser = class {
       self._sn(im, gtKopf);
       gtKopf := im;
     }
+    if (self.ifdN > 0 && self.hadError == 0) { self._ifdEinsetzen(gtKopf); }   // #2834
     self.rootHead := gtKopf;                      // #3160
     return gtKopf;
   }
