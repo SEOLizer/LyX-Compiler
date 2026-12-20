@@ -61,17 +61,11 @@ bekannt() { # "ziel weg signatur" klasse detail
     # Struct-Callbacks sind durchweg kaputt und verschieben auch die Skalare
     # daneben: hier gibt es kein engeres Fehlerbild.
     *" struct-c-cb "*) echo "#3553-callback-struct" ;;
-    # LP64: uint32 gehoert vorzeichenerweitert ins Register. erwartet==bekam,
-    # weil gcc sich auf die Erweiterung verlaesst und nur der Vergleich kippt.
-    # #3558: lyx-c ist behoben (Parameter sign-erweitert); c-so-Rueckgabe offen.
-    "riscv c-so uint32 "*)
-      [[ $d =~ typ=uint32\ erwartet=([0-9]+)\ bekam=([0-9]+) ]] && [ "${BASH_REMATCH[1]}" = "${BASH_REMATCH[2]}" ] && echo "#3558-riscv-uint32" ;;
     *) return 1 ;;
   esac
 }
 # Zeile : Ziele : Weg — fuer die Meldung ungenutzter Zeilen
-TAGS=("#3551-ffi-struct:x86 arm64 riscv win64:struct" "#3553-callback-struct:x86 arm64 riscv win64:struct"
-  "#3558-riscv-uint32:riscv:c-so")
+TAGS=("#3551-ffi-struct:x86 arm64 riscv win64:struct" "#3553-callback-struct:x86 arm64 riscv win64:struct")
 
 # ── Erzeuger ──────────────────────────────────────────────────────────────
 rnd() { Z=$(( (Z * 1103515245 + 12345) & 0x7fffffff )); R=$(( (Z >> 16) % $1 )); }
