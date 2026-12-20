@@ -2029,6 +2029,9 @@ C-Layout ist (`struct T {..}` mit schmalen Feldern), ein verschachteltes Struct,
 das als Zeiger liegt, ein Struct-Name ueber einen Typalias und mehr als 24
 Parameter. Ein `bool`-Feld ist 8 Byte breit (C: `long long`). Alle anderen Ziele
 weisen ein Struct nach Wert weiterhin ab; dort `^T` verwenden.
+Dieselbe Klassifikation gilt fuer Callbacks auf x86-64 und win64 (#3553): ein
+Lyx-Funktionsname an einem `fn(...)`-Parameter darf Structs nach Wert nehmen und
+liefern. `--shared`-Exporte mit Struct nach Wert bleiben abgewiesen (#2124).
 ```
 
 Bis 1.2.13D galt das je Ziel verschieden: x86 nahm immer den Builtin,
