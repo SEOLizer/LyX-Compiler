@@ -768,6 +768,7 @@ PrimaryType         = BuiltinType
                     | TensorType
                     | TupleType
                     | MapType
+                    | SetType
                     | FnPtrType
                     | MethodPtrType ;
 
@@ -950,9 +951,23 @@ MapType             = "Map" "<" Type "," Type ">" ;
    `expr:breite` (§13) und wurde zur MENGE, deren Zweig jeden Wert auf 1 setzt.
    `delete m[k]` und `for k, v in m`: siehe §12 (#2831). *)
 
-(* `Set` ist als Wort reserviert, `Set<T>` wird von der Semantikpruefung aber
-   nicht aufgeloest ("unknown type in var decl"). Die Form ist fuer spaeter
-   vorgesehen und hier bewusst nicht als gueltige Produktion gefuehrt. *)
+SetType             = "Set" "<" Type ">" ;
+
+(* #2825: Menge. ELEMENTTYPEN T: Ganzzahlen, `bool`, `char`, Enums; alles andere
+   (auch `pchar`, `f32`/`f64`, Structs, Typparameter) weist die Semantikpruefung ab.
+   ANLAGE: `var s: Set<T>;` ist leer; `:= {a, b}` oder `:= {}`. Doppelte Werte
+   zaehlen einmal. `var s := {a, b};` ist ebenfalls eine Menge.
+   OPERATIONEN: `x in s` (bool), `s.add(x)` (true, wenn x neu war), `s.remove(x)` (true, wenn x
+   enthalten war), `len(s)`. Kein Index `s[x]`, keine Iteration, keine
+   Vereinigung/Schnitt/Differenz/Teilmenge.
+   LAUFZEIT: Hashtabelle wie Map (mmap, waechst bei 3/4, schrumpft nicht).
+   `add`, `remove` und `in` sind in `@wcet`-Funktionen abgewiesen.
+   ZIELE: x86-64, arm64, riscv64, wasm32, win64 ausgefuehrt; i386/arm32 haben
+   keine Map-Laufzeit und brechen laut ab.
+   GRENZEN: eine Menge als Feld eines Structs/einer Klasse oder als
+   Array-Element muss vor dem ersten Zugriff zugewiesen werden (wie Map);
+   `add`/`remove`/`len` auf Feldern eines IMPORTIERTEN Typs und auf
+   importierten Modulvariablen wird nicht erkannt (Abbruch beim Uebersetzen). *)
 
 (* #3273: `Map`, `Set` und `RingBuffer` sind als METHODENname (`fn Set(...)` im
    Klassen-, Struct- oder Interface-Rumpf) und nach dem Punkt (`q.Set(...)`)
@@ -2433,7 +2448,7 @@ Einzelbefunde sind dort verlinkt.
 | `num`, `@accuracy`, `@numeric` | 2.2, 4 | Gelesen und geprueft, aber **kein Rechenweg ist freigegeben**: jede Verwendung wird abgewiesen (NUM001 ohne Profil, sonst NUM005). Ein importierter Typ namens `num` wird nicht von dem kontextabhaengigen `num` unterschieden. (#3648, Epic #3646) |
 | `;` nach `UnitDecl`, `ExternFnDecl` | 3, 6 | **Erledigt** mit #3575: Das `;` ist optional (#3514). Der Unitname und der Linkstring beenden die Deklaration; der Parser liest danach keinen Code mehr ueber. Vor #3575 schluckte der Scan alles bis zum naechsten `;` -- eine `con` nach `unit m1` ohne `;` verschwand still. Gemessen in tests/unit_extern_semikolon_test.sh. |
 | Bindendes Muster | 14 | `case x =>` (jeden Wert annehmen und an den Namen binden) ist **nicht umgesetzt und auch nicht vorgesehen**. Ein blanker Bezeichner ist ein VERWEIS auf eine Konstante, ein Enum-Mitglied oder eine lokale Variable; beide Lesarten zugleich gehen nicht, und auf der Verweis-Lesart beruhen die Enum-Muster. Wer jeden Wert annehmen will, schreibt `case _`. (#1024) |
-| `Set<T>` | 7 | Als Wort reserviert, von der Semantikpruefung nicht aufgeloest (`unknown type in var decl`). |
+| `Set<T>` | 7 | Seit #2825 benutzbar (§7). `T` nur ganzzahlig, `bool`, `char`, Enum; keine Iteration, keine Mengenoperationen. |
 | `in {…}` mit pchar / in ConstExpr | 15, 17 | **Erledigt** mit T1 (#2811): Ein Mengenliteral mit Zeichenketten wurde beim ANLEGEN ueber den Inhalt gehasht, bei der ABFRAGE aber ueber die Adresse verglichen -- `land in {"DE","AT"}` war fuer `land = "DE"` falsch, ohne Meldung. Und in einem `con`-Anfangswert fiel `in` durch den Catch-all der Konstantenfaltung und wurde still 0, also immer `false`. Beides ist jetzt auf x86 UND auf dem IR-Weg gemessen; der binaere Catch-all meldet seitdem, statt 0 zu liefern. |
 | `**` mit reellem Exponenten | 15 | `2.0 ** 0.5` gibt es NICHT: der Exponent von `**` ist immer ganzzahlig (#2822). Fuer einen reellen Exponenten steht `PowF64` in std/math.lyx. Die Grenze ist gemeldet, nicht still: ein f64-Exponent bricht die Uebersetzung ab. |
 | `?[…]` auf pchar oder `parallel Array` | 15 | `a?[i]` (#2821) verlangt eine Basis mit Laenge -- Array mit `{cap,len}`-Kopf oder feste Groesse. Auf einem pchar, einem rohen Zeiger oder einem `parallel Array<T>` wird es GEMELDET: dort gibt es keinen Bereich, den der Operator pruefen koennte. Ebenso ein Index mit Seiteneffekt, der fuer Pruefung und Zugriff zweimal liefe. |
@@ -2652,6 +2667,7 @@ CONSTANT stride, in both the ":=" form and the "in" form (#2832).
 
 The collection forms `for x in S`, `for k, v in m` and the statement
 `delete m[k]` are rewritten by the parser into existing nodes (#3172, #2831).
+PrimaryType includes SetType (#2825); it introduces no recursion beyond Type.
 ```
 
 End of canonical grammar.

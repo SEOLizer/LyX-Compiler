@@ -217,9 +217,9 @@ lauf 20.1.tupel-drei.gegen 'fn z(): (int64, int64) { return (3, 4); }
 abw 20.1.tupel-drei 'fn z(): (int64, int64, int64) { return (1, 2, 3); }
 '"$M"' return 0; }' 1 "mehr als zwei Elementen"
 lauf 20.1.set.gegen "$M"'
-  var s: Map<int64, int64>; s[1] := 8; return s[1]; }' "" 8
+  var s: Set<int64>; s.add(8); s.add(8); if (8 in s) { return len(s); } return 0; }' "" 1
 abw 20.1.set "$M"'
-  var s: Set<int64>; return 0; }' 2 "unknown type"
+  var s: Set<pchar>; return 0; }' 2 "Set<T>"
 lauf 20.1.doppelte-mitglieder.gegen 'type A = class { v: int64; };
 type B = class { v: int64; };
 '"$M"'

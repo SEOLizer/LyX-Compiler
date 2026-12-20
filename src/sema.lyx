@@ -1956,6 +1956,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
         }
         return TY_UNKNOWN;
       }
+      if (self.sn_iVal(ni) == 4 || self.sn_iVal(ni) == 5) { return TY_BOOL; }   // #2825: s.add/s.remove
+      if (self.sn_iVal(ni) == 6) { return TY_INT64; }                           // #2825: len(<Set>)
       if (self.sn_iVal(ni) != 0) { return TY_UNKNOWN; }
       var fi: int64 := self.Lookup(self.sn_sVal(ni), self.sn_sLen(ni));
       if (fi < 0) { return TY_UNKNOWN; }
@@ -2204,6 +2206,14 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     if (k == SNK_TYPE_PARAM) { return TY_TYPE_PARAM; }
     // WP-14: Generic instantiation with type arguments
     if (k == SNK_TYPE_NAME && self.sn_c1(typeNi) >= 0) { return TY_GENERIC_INST; }
+    // #2825: Set<T> -- zur Laufzeit eine Map mit Wert 1. T wird hier geprueft, damit
+    // jede Typposition (Variable, Parameter, Feld, Rueckgabe) dieselbe Antwort gibt.
+    if (self._istSetTyp(typeNi) != 0) {
+      if (self._setElemOk(self.sn_c0(typeNi)) == 0) {
+        self._errorNode("Set<T>: T muss ganzzahlig, bool, char oder ein Enum sein (#2825)"c, typeNi);
+      }
+      return TY_GENERIC_INST;
+    }
     if (k != SNK_TYPE_NAME)  { return TY_UNKNOWN; }
     var nm: pchar  := self.sn_sVal(typeNi);
     var nl: int64  := self.sn_sLen(typeNi);
@@ -3992,6 +4002,99 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   }
 
   // #1082: Konstante gegen die Grenzen eines Bereichstyps pruefen.
+  // #2825: Set<T>.
+  fn _istSetTyp(tn: int64): int64 {
+    if (tn < 0 || tn >= self.pNodeCount || self.sn_kind(tn) != SNK_TYPE_NAME) { return 0; }
+    if (self._strNEq(self.sn_sVal(tn), self.sn_sLen(tn), "Set"c, 3) == 0) { return 0; }
+    if (self.sn_c0(tn) < 0) { return 0; }
+    return 1;
+  }
+
+  fn _setElemOk(el: int64): int64 {
+    if (el < 0 || self.sn_kind(el) != SNK_TYPE_NAME) { return 0; }
+    var si: int64 := self.Lookup(self.sn_sVal(el), self.sn_sLen(el));
+    if (si >= 0 && self.SymKind(si) == SYM_ENUM) { return 1; }
+    var t: int64 := self.ResolveType(el);
+    if (t == TY_INT64 || t == TY_INT32 || t == TY_INT16 || t == TY_INT8 || t == TY_UINT64 || t == TY_UINT32
+        || t == TY_UINT16 || t == TY_UINT8 || t == TY_BOOL || t == TY_CHAR) { return 1; }
+    return 0;
+  }
+
+  // Ist der Ausdruck eine Menge? Typknoten `Set<T>` oder ein Local ohne Typangabe,
+  // das mit einem Mengenliteral angelegt wurde (`var s := {1, 2};`).
+  fn _istSetWert(ni: int64): int64 {
+    if (ni < 0) { return 0; }
+    if (self._istSetTyp(self._nlTypVon(ni)) != 0) { return 1; }
+    if (self.sn_kind(ni) != SNK_IDENT) { return 0; }
+    var si: int64 := self.Lookup(self.sn_sVal(ni), self.sn_sLen(ni));
+    if (si < 0 || self.SymKind(si) != SYM_VAR) { return 0; }
+    var d: int64 := self.SymNodeIdx(si);
+    if (d < 0 || self.sn_kind(d) != SNK_VAR_DECL || self.sn_c0(d) >= 0) { return 0; }
+    if (self.sn_c1(d) >= 0 && self.sn_kind(self.sn_c1(d)) == SNK_SET_LIT) { return 1; }
+    return 0;
+  }
+
+  // Ein Element, das in eine Menge soll (`add`, `remove`, `in`, Literal).
+  fn _checkSetElem(e: int64) {
+    var t: int64 := self._inferExprType(e);
+    if (t == TY_PCHAR || t == TY_FLOAT64 || t == TY_FLOAT32 || t == TY_ARRAY) {
+      self._errorNode("Set<T>: das Element muss ganzzahlig, bool, char oder ein Enum sein (#2825)"c, e);
+    }
+  }
+
+  // Startwert bzw. neuer Wert einer Menge: Literal `{..}`, `{}` oder eine Menge.
+  fn _checkSetInit(v: int64) {
+    var k: int64 := self.sn_kind(v);
+    if (k == SNK_SET_LIT) {
+      var el: int64 := self.sn_c0(v);
+      while (el >= 0) { self._checkSetElem(el); el := self.sn_next(el); }
+      return;
+    }
+    if (k == SNK_MAP_LIT && self.sn_c0(v) < 0) { return; }   // `{}`
+    // Unbestimmt (importiert) heisst: keine Meldung.
+    if (self._istSetWert(v) == 0 && (self._nlTypVon(v) >= 0 || (k >= 40 && k <= 44) || k == SNK_MAP_LIT
+        || k == SNK_ARRAY_LIT || k == SNK_BINOP || k == SNK_UNOP)) {
+      self._errorNode("Set<T>: erwartet wird {a, b}, {} oder eine Menge (#2825)"c, v);
+    }
+  }
+
+  // `s.add(x)`, `s.remove(x)`, `len(s)` werden hier markiert (iVal 4/5/6); die
+  // Backends entscheiden nur noch an der Marke, nie am Typ.
+  fn _setAufruf(ni: int64): int64 {
+    var iv: int64 := self.sn_iVal(ni);
+    var nm: pchar := self.sn_sVal(ni);
+    var nl: int64 := self.sn_sLen(ni);
+    var rcv: int64 := self.sn_c0(ni);
+    if (iv == 0) {
+      if (self._strNEq(nm, nl, "len"c, 3) == 0 || self._istSetWert(rcv) == 0) { return 0; }
+      self.sn_set_iVal(ni, 6);
+      self._checkExpr(rcv);
+      return 1;
+    }
+    if (iv == 1) {
+      if (self._istSetWert(rcv) == 0) { return 0; }
+      var add: int64 := self._strNEq(nm, nl, "add"c, 3);
+      if (add == 0 && self._strNEq(nm, nl, "remove"c, 6) == 0) {
+        self._errorNodeName("Set<T> kennt nur add(x) und remove(x) (#2825)"c, ni, nm, nl);
+        return 1;
+      }
+      self.sn_set_iVal(ni, 5);
+      if (add != 0) { self.sn_set_iVal(ni, 4); }
+    } else if (iv != 4 && iv != 5) {
+      if (iv == 6) { self._checkExpr(rcv); return 1; }
+      return 0;
+    }
+    self._checkExpr(rcv);
+    var a: int64 := self.sn_c1(ni);
+    if (a < 0 || self.sn_next(a) >= 0) {
+      self._errorNode("Set<T>: add/remove verlangen genau ein Argument (#2825)"c, ni);
+      return 1;
+    }
+    self._checkExpr(a);
+    self._checkSetElem(a);
+    return 1;
+  }
+
   // #1152/#1205: Schluesseltyp einer Map pruefen. Zugelassen ist, was die
   // Laufzeit wirklich vergleichen kann: ganzzahlige Schluessel. Alles andere
   // wird abgewiesen, statt es uebersetzen und danach still danebengreifen zu
@@ -6943,7 +7046,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     if (tk != SNK_TYPE_NAME) { return 0; }
     var tn: pchar := self.sn_sVal(typeNi);
     var tl: int64 := self.sn_sLen(typeNi);
-    if (self._strNEq(tn, tl, "Map"c, 3) != 0) { return 0; }
+    if (self._strNEq(tn, tl, "Map"c, 3) != 0 || self._strNEq(tn, tl, "Set"c, 3) != 0) { return 0; }
     if (self._strNEq(tn, tl, "array"c, 5) != 0) { return 1; }
     var cl: int64 := self._typeClass(self.ResolveType(typeNi));
     if (cl == 1 || cl == 2 || cl == 3) {
@@ -7549,6 +7652,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       }
 
     } else if (k == SNK_CALL) {
+      if (self._setAufruf(ni) != 0) { return; }   // #2825
       self._nlAufruf(ni);   // #2830
       var isMethod: int64 := self.sn_iVal(ni);
       // #3169: Ansicht erzeugen bzw. an einen Ansichts-Parameter uebergeben.
@@ -7990,6 +8094,9 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       if (self._pruefeIndexKeinBereich(ni) == 0) { self._checkExpr(self.sn_c1(ni)); }   // #3168
       self._checkIndexBounds(ni);   // #1156
       self._checkIndexBase(ni);     // #2131
+      if (self._istSetWert(self.sn_c0(ni)) != 0) {
+        self._errorNode("Set<T> hat keinen Index -- `x in s`, s.add(x), s.remove(x) (#2825)"c, ni);
+      }
 
     } else if (k == SNK_MATCH) {
       // match als Ausdruck: dieselbe Pruefung wie in Anweisungsposition.
@@ -8261,6 +8368,10 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
         self._checkExpr(self.sn_c1(inR));
       } else {
         self._checkExpr(inR);
+        if (self._istSetWert(inR) != 0) {
+          self.sn_set_iVal(ni, 1);   // wcet: Sondierschleife ohne Schranke
+          self._checkSetElem(self.sn_c0(ni));
+        }
         // #3190: Was weder Bereich noch Wertemenge ist, behandelt der Codegen
         // als Map. Ein Array, eine Zahl oder eine Zeichenkette stuerzte dort
         // zur Laufzeit ab.
@@ -9160,6 +9271,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       self._logReason("var-decl", ni, tid);
       if (initNi >= 0) {
         self._checkExpr(initNi);
+        if (self._istSetTyp(typeNi) != 0) { self._checkSetInit(initNi); }   // #2825
         // #1135: der Wert muss zum deklarierten Typ passen.
         var initT: int64 := self._inferExprType(initNi);
         // #2151: eine void-Funktion liefert keinen Wert. Bis 1.2.16C ging
@@ -9230,6 +9342,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       // fehlerfrei, und beide Codewege liessen die Zuweisung still fallen —
       // ihre Kette kennt nur diese drei Arten und hatte kein `else`.
       var lvk: int64 := self.sn_kind(lval);
+      if (self.sn_c1(ni) >= 0 && self._istSetWert(lval) != 0) { self._checkSetInit(self.sn_c1(ni)); }   // #2825
       if (lvk == SNK_ARRAY_LIT) {
         self._errorNode("Tupelform ist kein Zuweisungsziel -- entpackt wird mit `var a, b := f();` (#2075)"c, ni);
       } else if (lvk != SNK_IDENT && lvk != SNK_FIELD && lvk != SNK_INDEX) {
