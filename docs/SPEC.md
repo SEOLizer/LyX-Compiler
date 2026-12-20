@@ -66,11 +66,11 @@ Ein IR, das du später in jedes Target übersetzen kannst, z.B.:
 
 Du musst nicht gleich SSA machen. Ein *3-Address-Code* reicht erstmal.
 
-**IR-Optimierungen** (v0.5.0) -- laufen auf den IR-Zielen (arm64, riscv64, lyxos, ...), NICHT auf x86-64: dort erzeugt der Codegen direkt aus dem AST und erreicht Stage 6 nie (#3144); `--dump-ir=nach` zeigt den optimierten Stand:
+**IR-Optimierungen** (v0.5.0) -- laufen auf den IR-Zielen (arm64, riscv64, lyxos, ...), NICHT auf x86-64: dort erzeugt der Codegen direkt aus dem AST und erreicht Stage 6 nie (#3144); `--dump-ir=nach` zeigt den optimierten Stand, `--dump-cfg` dessen Grundbloecke, Kanten, Dominatoren und natuerliche Schleifen (#3152; noch von keinem Pass benutzt):
 
 - Constant Folding: Compile-time Auswertung von Konstantenausdrücken
 - Dead Code Elimination: Entfernung von unbenutztem Code, auch nie gelesener Variablen (nur deklarierte Variablen, nicht Argumentbloecke; #3145)
-- Common Subexpression Elimination (CSE): lokale Wertnummerierung je erweitertem Grundblock; die spaetere Berechnung wird zur Kopie der frueheren (#3144). Nicht ueber Bloecke hinweg (GVN braucht CFG/Dominatoren, #3152)
+- Common Subexpression Elimination (CSE): lokale Wertnummerierung je erweitertem Grundblock; die spaetere Berechnung wird zur Kopie der frueheren (#3144). Nicht ueber Bloecke hinweg (GVN: #3426)
 - Copy Propagation: ein Lesezugriff auf `a` wird auf die Variable `x` umgelenkt, die denselben Wert haelt (`a := x; b := a`); die alte Fassung suchte IRO_MOVE, das ir_lower nie emittiert (#3145)
 - Strength Reduction: Multiplikation mit einer Zweierpotenz wird zum Linksschieben
   (`x * 2` → `x << 1`). Die Division wird **nicht** reduziert — Rechtsschieben rundet
