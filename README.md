@@ -543,6 +543,7 @@ make test-lyx  # Lyx test suite
 | Pass | Description |
 |------|-------------|
 | Constant Folding | Evaluates constant expressions at compile time (including negative constants) |
+| Sparse Conditional Constant Propagation | Carries constants through variables and across blocks; a branch whose condition is known makes its other arm unreachable, and the dead arm is removed together with jumps to the next instruction and unused labels (IR targets only, #3153) |
 | Dead Code Elimination | Removes instructions whose results are never used |
 | Common Subexpression Elimination | Deduplicates identical computations within a basic block |
 | Copy Propagation | Eliminates redundant copy temporaries |
