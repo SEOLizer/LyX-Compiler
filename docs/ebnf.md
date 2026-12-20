@@ -2018,6 +2018,14 @@ A call by a bare name resolves in this order:
 A function of the current unit therefore shadows a builtin of the same
 name completely -- on every target, regardless of the argument count.
 An `extern fn` declaration has no body and does not shadow a builtin.
+
+Struct-Werte an einer `extern fn` (#3551): Ein Struct wird als ZEIGER uebergeben,
+also als Parameter `^T` geschrieben. Ein Struct NACH WERT -- als Parameter `p: T`
+oder als Rueckgabe `: T` -- weist der Compiler laut ab, auf jedem Ziel. Die
+Meldung nennt #3551. Bis die Umsetzung je Ziel (SysV, Win64, AAPCS64, LP64D)
+steht, gilt diese Abweisung; danach gilt die Regel fuer Parameter und Rueckgabe
+gleich. Ein Name, der auf einen Struct-Typ ueber einen Alias zeigt, wird heute
+NICHT erkannt (Rest in #3551).
 ```
 
 Bis 1.2.13D galt das je Ziel verschieden: x86 nahm immer den Builtin,
