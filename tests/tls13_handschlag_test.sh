@@ -22,6 +22,7 @@
 # `speicher-je-verbindung` im Erwartungsblock ist eine ZAHL und kein
 # Richtwert: sie waechst, sobald Felder im Verbindungszustand dazukommen.
 # Wer sie nachzieht, rechnet die Differenz vorher gegen die neuen Felder --
+# 145440 -> 235552 sind die groesseren Puffer fuer ML-DSA-Ketten (#3028);
 # 136448 -> 145440 sind die Hybrid-Felder und das groessere ClientHello (#3025),
 # 136256 -> 136448 sind die 192 Byte der 0-RTT-Felder (#2578). Eine
 # Differenz, die sich nicht erklaeren laesst, heisst dass zwei Felder
@@ -373,7 +374,7 @@ unbekannte-wurzel -6
 keine-wurzel -11
 gekipptes-byte -5
 verfaelschter-record -5
-speicher-je-verbindung 145440
+speicher-je-verbindung 235552
 SOLLEOF
 
 if ! ( ulimit -v 4000000; timeout 300 "$TMP/s" > "$TMP/ist.txt" 2>"$TMP/err.txt" ); then
