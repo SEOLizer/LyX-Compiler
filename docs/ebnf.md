@@ -224,6 +224,7 @@ nicht benutzbar.
 | `range` | hinter `in` in einem `for`, sowie in `dim`/`utype` vor `LO..HI` | `Check(TK_IN) && _isSoftKw(cur+1, "range")` |
 | `step` | unmittelbar hinter der oberen Grenze einer Zaehlschleife und vor `do`/`{` (#2832) | `_parseSchrittweite`, `_isSoftKw(cur, "step")` |
 | `wraps` | wie `range`, in `dim`/`utype` vor `LO..HI`; setzt zusaetzlich Umlauf | `_isSoftKw(… "wraps")` |
+| `num` | in Typposition innerhalb eines Funktionsrumpfs, sofern die Datei keinen eigenen Typ `num` erklaert (#3648; ausserhalb eines Rumpfs Fehler) | `ParseType`, `_numEnde` |
 | `form` | als **erstes** Token einer Top-Level-Deklaration | `parseDecl`, `k == TK_IDENT && _tokTextEq(… "form")` |
 | `widget` | als erstes Token eines Elements im Rumpf von `form` oder `layout` | `_parseLfdForm` / `_parseLfdLayout` |
 | `layout` | ebenso | ebenso |
@@ -298,6 +299,7 @@ TopDecl             = ImportDecl
                     | UtypeDecl
                     | LfdFormDecl
                     | ModuleDocAttr
+                    | NumericDirective
                     | Directive ;
 
 (* #3577: `static` als Modul- und Anweisungsvariable (WP-BC-60). Ohne Typ
@@ -403,7 +405,9 @@ FuncAttr            = EnergyAttr
                     | CapabilityAttr
                     | UsesCallerCap
                     | AllowAttr
-                    | MustUseAttr ;
+                    | MustUseAttr
+                    | AccuracyAttr
+                    | NumericAttr ;
 
 EnergyAttr          = "@energy" "(" IntLiteral ")" [ ";" ] ;
 
@@ -434,6 +438,25 @@ FlightCritAttr      = "@flight_crit" ;
    Fehler. Importierte Funktionen tragen es ueber die Deklaration in der
    .lyu (Flag bit0 der Signatur). *)
 MustUseAttr         = "@must_use" ;
+
+(* #3648: numerische Praezision (Epic #3646). Gelesen und geprueft, aber noch
+   KEIN Rechenweg ist freigegeben: jede Verwendung wird abgewiesen
+   (NUM001 ohne Profil, sonst NUM005). Beide nur an einer freien Funktion der
+   obersten Ebene, vor oder nach `pub`. `NumericAttr ";"` ist die Direktive der
+   Unit und steht vor der ersten Funktion (nicht nach `pub`). Rangfolge:
+   Funktion vor Unit. abs und rel: endlich, nichtnegativ, mindestens eines
+   positiv; kein Schluessel doppelt. *)
+AccuracyAttr        = "@accuracy" "(" AccuracyParam [ "," AccuracyParam ] [ "," ] ")" ;
+AccuracyParam       = ( "abs" | "rel" ) ":" ( IntLiteral | FloatLiteral ) ;
+
+NumericAttr         = "@numeric" "(" NumericParam { "," NumericParam } [ "," ] ")" ;
+NumericParam        = "mode" ":" ( "precision" | "adaptive" | "fixed" )
+                    | ( "bits" | "max_bits" | "width" | "frac" ) ":" IntLiteral ;
+(* Je Modus genau diese Schluessel:
+   precision: bits = 24 | 53
+   adaptive:  bits = 24, max_bits = 53
+   fixed:     width = 32, frac = 0..31 *)
+NumericDirective    = NumericAttr ";" ;
 
 (* #3403: Linterwarnungen an der Stelle unterdruecken. Steht vor einer
    Deklaration (Funktion, Methode, verschachtelte Funktion, Variable) ODER vor
@@ -2331,6 +2354,7 @@ Einzelbefunde sind dort verlinkt.
 
 | Konstrukt | Abschnitt | Verhalten |
 |---|---|---|
+| `num`, `@accuracy`, `@numeric` | 2.2, 4 | Gelesen und geprueft, aber **kein Rechenweg ist freigegeben**: jede Verwendung wird abgewiesen (NUM001 ohne Profil, sonst NUM005). Ein importierter Typ namens `num` wird nicht von dem kontextabhaengigen `num` unterschieden. (#3648, Epic #3646) |
 | `;` nach `UnitDecl`, `ExternFnDecl` | 3, 6 | **Erledigt** mit #3575: Das `;` ist optional (#3514). Der Unitname und der Linkstring beenden die Deklaration; der Parser liest danach keinen Code mehr ueber. Vor #3575 schluckte der Scan alles bis zum naechsten `;` -- eine `con` nach `unit m1` ohne `;` verschwand still. Gemessen in tests/unit_extern_semikolon_test.sh. |
 | Bindendes Muster | 14 | `case x =>` (jeden Wert annehmen und an den Namen binden) ist **nicht umgesetzt und auch nicht vorgesehen**. Ein blanker Bezeichner ist ein VERWEIS auf eine Konstante, ein Enum-Mitglied oder eine lokale Variable; beide Lesarten zugleich gehen nicht, und auf der Verweis-Lesart beruhen die Enum-Muster. Wer jeden Wert annehmen will, schreibt `case _`. (#1024) |
 | `Set<T>` | 7 | Als Wort reserviert, von der Semantikpruefung nicht aufgeloest (`unknown type in var decl`). |
