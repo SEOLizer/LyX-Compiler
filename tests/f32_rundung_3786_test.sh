@@ -2,7 +2,7 @@
 # tests/f32_rundung_3786_test.sh — #3786: `x as f32` rundet auf f32-Genauigkeit.
 # Vorher blieb 16777217.0 als f32 16777217 (Zahl lief unveraendert als f64 weiter).
 # Geprueft: Laufzeit (f64- und Ganzzahlquelle, Alias), Konstante,
-# Modulvariable; Gegenseite: `as f64` rundet NICHT.
+# Modulvariable (x86-64, arm64, riscv64, wasm32); Gegenseite: `as f64` rundet NICHT.
 set -uo pipefail
 ulimit -c 0
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -45,6 +45,22 @@ for z in x86_64 arm64 riscv64; do
   got="$($emu "$TMP/r.$z" 2>&1)"
   if [ "$got" = "$WANT" ]; then ok "$z"; else nok "$z: '$got' statt '$WANT'"; fi
 done
+
+NODE="$(command -v node || command -v nodejs)"
+if [ -z "$NODE" ]; then nok "node fehlt -- wasm32 nicht gemessen"
+elif ! ( cd "$ROOT" && "$LYXC" --target=wasm32 "$TMP/r.lyx" --std-path="$ROOT" -o "$TMP/r.wasm" ) >"$TMP/w.log" 2>&1; then
+  nok "wasm32 uebersetzt nicht: $(grep -m1 -i error "$TMP/w.log")"
+else
+  cat > "$TMP/wirt.mjs" <<'JS'
+import fs from 'fs';
+let mem; const dec = new TextDecoder();
+const env = { write:(fd,p,l)=>{process.stdout.write(dec.decode(new Uint8Array(mem.buffer,p,l)));}, random:(p,l)=>l, exit:(c)=>{process.exit(c);} };
+const inst = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])), {env});
+mem = inst.exports.memory; inst.exports.main();
+JS
+  got="$("$NODE" "$TMP/wirt.mjs" "$TMP/r.wasm" 2>&1)"
+  if [ "$got" = "$WANT" ]; then ok wasm32; else nok "wasm32: '$got' statt '$WANT'"; fi
+fi
 
 echo "--- $PASS PASS, $FAIL FAIL"
 [ "$FAIL" = 0 ]
