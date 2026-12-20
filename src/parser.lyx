@@ -527,7 +527,7 @@ con GF_FLAG_DONE: int64 := 2;
 // gtBuf (32) und Anzahl (40), grBuf (48) und Anzahl (56), giBuf (64) und
 // Anzahl (72) -- die Instanzen, die die Unit selbst angelegt hat -- und die
 // Knotenzahl (80, #3275: Suche des Interfaces in der Unit der Vorlage).
-con GV_REC_SZ:    int64 := 96;   // + Knotenzahl (80)
+con GV_REC_SZ:    int64 := 112;  // + Knotenzahl (80), #2834: ifdBuf (88), ifdN (96), rootHead (104)
 var _gvBuf: int64 := 0;
 var _gvN:   int64 := 0;
 var _gvCap: int64 := 0;
@@ -949,6 +949,11 @@ pub type Parser = class {
   ifdBuf: int64;
   ifdN:   int64;
   ifdCap: int64;
+  // #2834: eingesetzte Default-Kopien, je 24 Byte: Kopie, Herkunft (Arena der
+  // Quell-Unit, 0 = diese Unit), Methodenknoten dort.
+  ifkBuf: int64;
+  ifkN:   int64;
+  ifkCap: int64;
 
   // ------------------------------------------------------------------
   // Token array helpers
@@ -2507,6 +2512,7 @@ pub type Parser = class {
     self.allowBuf := 0; self.allowCount := 0; self.allowCap := 0;   // #3403
     self.qualBuf := 0; self.qualCount := 0;   // #2833
     self.ifdBuf := 0; self.ifdN := 0; self.ifdCap := 0;   // #2834
+    self.ifkBuf := 0; self.ifkN := 0; self.ifkCap := 0;
 
     // WP-AND-02 Phase B2: JNI side-table init (initially small).
     self.jniCap   := 16;
@@ -10736,6 +10742,162 @@ pub type Parser = class {
     return 0 - 1;
   }
 
+  // Kopie neu an die Methodenkette der Klasse c haengen und ihre Herkunft merken.
+  fn _ifkAnhaengen(c: int64, neu: int64, herkunft: int64, m: int64) {
+    var t: int64 := self.NChild1(c);
+    if (t < 0) { self._sc1(c, neu); }
+    else {
+      while (self.NNext(t) >= 0) { t := self.NNext(t); }
+      self._sn(t, neu);
+    }
+    if (self.ifkN >= self.ifkCap) {
+      var nc: int64 := self.ifkCap * 2 + 8;
+      var nb: int64 := alloc(nc * 24);
+      if (self.ifkN > 0) { memcpy(nb, self.ifkBuf, self.ifkN * 24); }
+      self.ifkBuf := nb;
+      self.ifkCap := nc;
+    }
+    var e: int64 := self.ifkBuf + self.ifkN * 24;
+    poke64(e, neu); poke64(e + 8, herkunft); poke64(e + 16, m);
+    self.ifkN := self.ifkN + 1;
+  }
+
+  // Index in ifkBuf zum Knoten ni, -1 = selbst geschrieben.
+  fn _ifkIndex(ni: int64): int64 {
+    var k: int64 := 0;
+    while (k < self.ifkN) {
+      if (peek64(self.ifkBuf + k * 24) == ni) { return k; }
+      k := k + 1;
+    }
+    return 0 - 1;
+  }
+
+  // Deklaration des Namens auf oberster Ebene der Quell-Unit rv, -1 = keine.
+  fn _ifdFremdDekl(rv: int64, p: pchar, l: int64): int64 {
+    var sN: int64 := peek64(rv + 16);
+    var sS: int64 := peek64(rv + 24);
+    var d: int64 := peek64(rv + 104);
+    while (d >= 0) {
+      var nd: int64 := sN + d * PARSER_NODE_SIZE;
+      var k: int64 := peek64(nd);
+      if ((k == NK_FUNC_DECL || k == NK_CON_DECL || k == NK_VAR_DECL || k == NK_TYPE_DECL
+           || k == NK_ENUM_DECL || k == NK_UTYPE_DECL || k == NK_DIM_DECL)
+          && self._gtSeq((sS + peek64(nd + NODE_OFF_SVAL)) as pchar, peek64(nd + NODE_OFF_SLEN), p, l) != 0) { return d; }
+      d := peek64(nd + NODE_OFF_NEXT);
+    }
+    return 0 - 1;
+  }
+
+  // Den Methodenbereich start..ende der Quell-Unit rv in diese Unit kopieren.
+  // Namen zeigen weiter auf den Quelltext der Quelle (wie _gtKlonAus), der
+  // Tokenindex ist der der Klasse.
+  fn _ifdKlonAus(rv: int64, start: int64, ende: int64, tokIdx: int64): int64 {
+    var sN: int64 := peek64(rv + 16);
+    var sS: int64 := peek64(rv + 24);
+    var base: int64 := self.nodeCount;
+    var i: int64 := 0;
+    while (i < ende - start) { self._alloc(NK_INVALID, 0); i += 1; }
+    i := 0;
+    while (i < ende - start) {
+      var s: int64 := sN + (start + i) * PARSER_NODE_SIZE;
+      var d: int64 := self._noff(base + i);
+      memcpy(d, s, PARSER_NODE_SIZE);
+      var f: int64 := NODE_OFF_C0;
+      while (f <= NODE_OFF_NEXT) {
+        var v: int64 := peek64(d + f);
+        if (v >= start && v < ende) { poke64(d + f, v - start + base); } else { poke64(d + f, 0 - 1); }
+        f := f + 8;
+      }
+      poke64(d + NODE_OFF_TOKIDX, tokIdx);
+      if (peek64(d + NODE_OFF_SLEN) > 0) {
+        poke64(d + NODE_OFF_SVAL, peek64(s + NODE_OFF_SVAL) + sS - (self.src as int64));
+      }
+      i += 1;
+    }
+    return base;
+  }
+
+  // Ein Name im kopierten Rumpf bindet in DIESER Unit. Er darf dort nichts
+  // anderes treffen als in der Unit des Interface.
+  fn _ifdNamenPruefen(rv: int64, base: int64, len: int64, c: int64) {
+    var sN: int64 := peek64(rv + 16);
+    var q: int64 := 0;
+    while (q < len && self.hadError == 0) {
+      var k: int64 := self.NKind(base + q);
+      var frei: int64 := 0;
+      if (k == NK_IDENT || k == NK_TYPE_NAME || k == NK_NEW) { frei := 1; }
+      if (k == NK_CALL && self.NIVal(base + q) != 1 && self.NIVal(base + q) != 3) { frei := 1; }
+      if (frei != 0 && self.NSLen(base + q) > 0) {
+        var p: pchar := self.NSVal(base + q);
+        var l: int64 := self.NSLen(base + q);
+        if (self._gtLokalIn(base, len, p, l) == 0) {
+          var sd: int64 := self._ifdFremdDekl(rv, p, l);
+          if (self._gtTopName(self.rootHead, p, l) != 0) {
+            self._gtErr(c, "#2834: ein Name der importierten Default-Methode ist in dieser Unit selbst deklariert und wuerde dort gebunden: "c, p, l);
+          } else if (sd >= 0 && peek64(sN + sd * PARSER_NODE_SIZE + NODE_OFF_ISPUB) == 0) {
+            self._gtErr(c, "#2834: die importierte Default-Methode nutzt eine private Deklaration ihrer Unit, pub machen: "c, p, l);
+          }
+        }
+      }
+      q += 1;
+    }
+  }
+
+  // #2834: Default-Methoden der oeffentlichen Interfaces der Unit rv (Register,
+  // GvRegistriere) in die Klassen DIESER Unit einsetzen. Liefert die Anzahl.
+  fn IfdImportEinhaengen(rv: int64): int64 {
+    var sN: int64 := peek64(rv + 16);
+    var sS: int64 := peek64(rv + 24);
+    var fB: int64 := peek64(rv + 88);
+    var fN: int64 := peek64(rv + 96);
+    if (fN == 0) { return 0; }
+    var n: int64 := 0;
+    var c: int64 := self.rootHead;
+    while (c >= 0 && self.hadError == 0) {
+      var iref: int64 := 0 - 1;
+      if (self.NKind(c) == NK_TYPE_DECL && (self.NIVal(c) & TYPE_FLAG_INTERFACE) == 0) { iref := self.NChild3(c); }
+      while (iref >= 0 && self.hadError == 0) {
+        var ifd: int64 := 0 - 1;
+        if (self._ifdTyp(self.rootHead, self.NSVal(iref), self.NSLen(iref)) < 0) {
+          ifd := self._ifdFremdDekl(rv, self.NSVal(iref), self.NSLen(iref));
+        }
+        var m: int64 := 0 - 1;
+        if (ifd >= 0) {
+          var idn: int64 := sN + ifd * PARSER_NODE_SIZE;
+          if (peek64(idn) == NK_TYPE_DECL && (peek64(idn + NODE_OFF_IVAL) & TYPE_FLAG_INTERFACE) != 0
+              && peek64(idn + NODE_OFF_ISPUB) != 0) { m := peek64(idn + NODE_OFF_C1); }
+        }
+        while (m >= 0 && self.hadError == 0) {
+          var mn: int64 := sN + m * PARSER_NODE_SIZE;
+          var k: int64 := 0;
+          while (k < fN && peek64(fB + k * 16) != m) { k += 1; }
+          if (k < fN) {
+            var p: pchar := (sS + peek64(mn + NODE_OFF_SVAL)) as pchar;
+            var l: int64 := peek64(mn + NODE_OFF_SLEN);
+            var da: int64 := self._ifdMethode(c, p, l);
+            if (da >= 0) {
+              var h: int64 := self._ifkIndex(da);
+              if (h >= 0 && (peek64(self.ifkBuf + h * 24 + 8) != sN || peek64(self.ifkBuf + h * 24 + 16) != m)) {
+                self._gtErr(c, "#2834: zwei Interfaces liefern eine Default-Methode gleichen Namens, die Klasse muss sie selbst definieren: "c, p, l);
+              }
+            } else if (self._ifdGeerbt(self.rootHead, c, p, l) == 0) {
+              var ende: int64 := peek64(fB + k * 16 + 8);
+              var neu: int64 := self._ifdKlonAus(rv, m, ende, peek64(self._noff(c) + NODE_OFF_TOKIDX));
+              self._sn(neu, 0 - 1);
+              self._ifdNamenPruefen(rv, neu, ende - m, c);
+              self._ifkAnhaengen(c, neu, sN, m);
+              n += 1;
+            }
+          }
+          m := peek64(mn + NODE_OFF_NEXT);
+        }
+        iref := self.NNext(iref);
+      }
+      c := self.NNext(c);
+    }
+    return n;
+  }
+
   fn _ifdEinsetzen(head: int64) {
     // Eltern vor Kindern ist nicht noetig: _ifdGeerbt sieht eine noch nicht
     // bediente Elternklasse ohne die Methode, das Kind bekaeme dann dieselbe
@@ -10765,13 +10927,7 @@ pub type Parser = class {
               if (g == 2) {
                 self._gtErr(c, "#2834: Default-Methode in einer Klasse mit importierter Elternklasse, die Methode selbst definieren: "c, p, l);
               } else if (g == 0) {
-                var neu: int64 := self._ifdKopie(k);
-                var t: int64 := self.NChild1(c);
-                if (t < 0) { self._sc1(c, neu); }
-                else {
-                  while (self.NNext(t) >= 0) { t := self.NNext(t); }
-                  self._sn(t, neu);
-                }
+                self._ifkAnhaengen(c, self._ifdKopie(k), 0, m);
               }
             }
           }
@@ -11853,6 +12009,7 @@ pub fn GvRegistriere(nm: pchar, nl: int64, p: Parser) {
   poke64(r + 48, p.grBuf); poke64(r + 56, p.grN);
   poke64(r + 64, p.giBuf); poke64(r + 72, p.giN);
   poke64(r + 80, p.nodeCount);   // #3275
+  poke64(r + 88, p.ifdBuf); poke64(r + 96, p.ifdN); poke64(r + 104, p.rootHead);   // #2834
   _gvN := _gvN + 1;
 }
 
