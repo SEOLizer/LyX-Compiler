@@ -114,6 +114,20 @@ fall "super_auf_nicht_ueberschriebene_methode" \
 pub type TA = class extends TB { fn Create(): void { } override fn W(): int64 { return super.Nur(); } };
 fn main(): int64 { var d: TA := new TA(); return d.W(); }' 9
 
+# #3791: `var q, g := super.M()` -- die Elementtypen der Tupelrueckgabe waren auf
+# dem IR-Weg unbestimmt ("Feld nicht aufloesbar", g als Ganzzahl). 9*10 + 2.5*4 = 100.
+fall "super_tupel_elementtypen" \
+  'pub type P = class { a: int64; b: int64; };
+pub type TB = class {
+  fn Create(): void { }
+  virtual fn M(): (P, f64) { var p: P := new P(); p.b := 9; var f: f64 := 2.5; return (p, f); }
+};
+pub type TA = class extends TB {
+  fn Create(): void { }
+  fn Lauf(): int64 { var q, g := super.M(); return q.b * 10 + ((g * 4.0) as int64); }
+};
+fn main(): int64 { var d: TA := new TA(); return d.Lauf(); }' 100
+
 # lyxos: nicht ausfuehrbar (LBF-Lader fuehrt unter Linux aus, rax statt rdx),
 # also am ERZEUGNIS gemessen: es muss ueberhaupt eine Datei entstehen — vorher
 # brach die Uebersetzung ab und es entstand keine.
