@@ -4406,6 +4406,7 @@ self.irAliasRuf := 0;
       if self.seq(cp, cl, "sqrt", 4) || self.seq(cp, cl, "peekf64", 7) { return 1; }
       if self.seq(cp, cl, "fma", 3) { return 1; }   // #2403: liefert f64
       if self.seq(cp, cl, "peek32f", 7) { return 1; }   // #2160: liefert den Wert als double
+      if self.seq(cp, cl, "f16_to_f32", 10) || self.seq(cp, cl, "bf16_to_f32", 11) { return 1; }   // #2887
       if self.seq(cp, cl, "fFloor", 6) || self.seq(cp, cl, "fCeil", 5) || self.seq(cp, cl, "fRound", 6) { return 1; }   // #2160 (#1720: roundsd)
       if self.seq(cp, cl, "fAdd", 4) || self.seq(cp, cl, "fSub", 4) { return 1; }
       if self.seq(cp, cl, "fMul", 4) || self.seq(cp, cl, "fDiv", 4) { return 1; }
@@ -6335,6 +6336,103 @@ self.irAliasRuf := 0;
     var t: int64 := self.tempCount; self.allocTemp();
     self.irAddInstrDirect(op, t, a, b, 0);
     return t;
+  }
+
+  // #2887: f16/bf16-Konversion aus vorhandenen IR-Operationen -- eine Fassung
+  // fuer alle IR-Ziele, keine neue Builtin-ID. Dieselbe Rechnung wie die
+  // Bloecke f16_to_f32 usw. in codegen_x86; beide muessen bitgleich sein.
+  fn _f16Op(op: int64, a: int64, b: int64): int64 {
+    var d: int64 := self.allocTemp();
+    self.irAddInstrDirect(op, d, a, b, 0);
+    return d;
+  }
+  fn _f16K(op: int64, a: int64, k: int64): int64 { return self._f16Op(op, a, self._konst(k)); }
+  // w = 0/1: liefert a bei 1, sonst b.
+  fn _f16Wahl(w: int64, a: int64, b: int64): int64 {
+    var m: int64 := self._f16Op(IRO_SUB, self._konst(0), w);
+    return self._f16Op(IRO_XOR, b, self._f16Op(IRO_AND, self._f16Op(IRO_XOR, a, b), m));
+  }
+  fn _f16Arg(arg0: int64): int64 {
+    var t: int64 := self.target;
+    var ok: int64 := 0;
+    if t == 0 || t == LYX_TC_X86_64 || t == LYX_TC_MACOS_X86_64 || t == LYX_TC_WINDOWS_X86_64 || t == LYX_TC_ANDROID_X86_64 { ok := 1; }
+    if t == LYX_TC_ARM64 || t == LYX_TC_MACOS_ARM64 || t == LYX_TC_WINDOWS_ARM64 || t == LYX_TC_ANDROID_ARM64 { ok := 1; }
+    if t == LYX_TC_RISCV64 || t == LYX_TC_LINUX_RISCV64 || t == LYX_TC_WASM32 { ok := 1; }
+    if ok == 0 {
+      EPrintStrLn("error: f16/bf16-Konversion gibt es auf diesem Ziel nicht (x86-64, arm64, riscv64, wasm32) (#2887)."c);
+      exit(1);
+    }
+    return self.lowerExpr(arg0);
+  }
+  // Ganzzahlargument an f32_to_*: umwandeln wie bei einem f32-Parameter.
+  fn _f16ArgF64(arg0: int64): int64 {
+    return self._nachGleit(self._f16Arg(arg0), arg0, 1);
+  }
+  // f32-Bits -> f64-Bits. Inf/NaN ganzzahlig: fcvt auf RISC-V ersetzt jedes
+  // NaN durch das kanonische und verlaere Vorzeichen und Nutzlast.
+  fn _f16Weiten(u: int64): int64 {
+    var normal: int64 := self._f16Op(IRO_F32_ZU_F64, u, -1);
+    var mant: int64 := self._f16K(IRO_AND, u, 0x7FFFFF);
+    var sonder: int64 := self._f16Op(IRO_OR, self._f16K(IRO_SHL, self._f16K(IRO_AND, u, 0x80000000), 32), self._konst(0x7FF0000000000000));
+    sonder := self._f16Op(IRO_OR, sonder, self._f16K(IRO_SHL, mant, 29));
+    sonder := self._f16Op(IRO_OR, sonder, self._f16K(IRO_SHL, self._f16K(IRO_CMP_NEQ, mant, 0), 51));
+    var istSonder: int64 := self._f16K(IRO_CMP_EQ, self._f16K(IRO_AND, u, 0x7F800000), 0x7F800000);
+    return self._f16Wahl(istSonder, sonder, normal);
+  }
+  // f64-Bits -> f32-Bits, NaN aus demselben Grund ganzzahlig.
+  fn _f16Verengen(x: int64): int64 {
+    var normal: int64 := self._f16K(IRO_AND, self._f16Op(IRO_F64_ZU_F32, x, -1), 0xFFFFFFFF);
+    var nan: int64 := self._f16Op(IRO_OR, self._f16K(IRO_AND, self._f16K(IRO_SHR, x, 32), 0x80000000), self._konst(0x7FC00000));
+    nan := self._f16Op(IRO_OR, nan, self._f16K(IRO_AND, self._f16K(IRO_SHR, x, 29), 0x3FFFFF));
+    var istNan: int64 := self._f16K(IRO_CMP_UGT, self._f16K(IRO_AND, x, 0x7FFFFFFFFFFFFFFF), 0x7FF0000000000000);
+    return self._f16Wahl(istNan, nan, normal);
+  }
+  fn _bf16Lesen(arg0: int64): int64 {
+    var h: int64 := self._f16Arg(arg0);
+    var u: int64 := self._f16K(IRO_SHL, self._f16K(IRO_AND, h, 0xFFFF), 16);
+    return self._f16Weiten(u);
+  }
+  fn _bf16Schreiben(arg0: int64): int64 {
+    var u: int64 := self._f16Verengen(self._f16ArgF64(arg0));
+    var hoch: int64 := self._f16K(IRO_SHR, u, 16);
+    var r: int64 := self._f16Op(IRO_ADD, self._f16K(IRO_ADD, u, 0x7FFF), self._f16K(IRO_AND, hoch, 1));
+    r := self._f16K(IRO_SHR, r, 16);
+    var istNan: int64 := self._f16K(IRO_CMP_UGT, self._f16K(IRO_AND, u, 0x7FFFFFFF), 0x7F800000);
+    return self._f16Wahl(istNan, self._f16K(IRO_OR, hoch, 0x40), r);
+  }
+  fn _f16Lesen(arg0: int64): int64 {
+    var h: int64 := self._f16Arg(arg0);
+    var vz: int64 := self._f16K(IRO_SHL, self._f16K(IRO_AND, h, 0x8000), 16);
+    var em: int64 := self._f16K(IRO_AND, h, 0x7FFF);
+    var schub: int64 := self._f16K(IRO_SHL, em, 13);
+    var hochStufe: int64 := self._f16Op(IRO_MUL, self._f16K(IRO_CMP_GE, em, 0x7C00), self._konst(0x38000000));
+    var n: int64 := self._f16Op(IRO_ADD, self._f16K(IRO_ADD, schub, 0x38000000), hochStufe);
+    var normal: int64 := self._f16Weiten(self._f16Op(IRO_OR, vz, n));
+    // Subnormal und Null: (2^-14 * (1 + em/1024)) - 2^-14 = em * 2^-24, exakt.
+    var sub: int64 := self._f16Op(IRO_FSUB, self._f16Op(IRO_F32_ZU_F64, self._f16K(IRO_ADD, schub, 0x38800000), -1),
+                                  self._f16Op(IRO_F32_ZU_F64, self._konst(0x38800000), -1));
+    sub := self._f16Op(IRO_OR, sub, self._f16K(IRO_SHL, vz, 32));
+    return self._f16Wahl(self._f16K(IRO_CMP_LT, em, 0x400), sub, normal);
+  }
+  fn _f16Schreiben(arg0: int64): int64 {
+    var u: int64 := self._f16Verengen(self._f16ArgF64(arg0));
+    var vz: int64 := self._f16K(IRO_AND, self._f16K(IRO_SHR, u, 16), 0x8000);
+    var a: int64 := self._f16K(IRO_AND, u, 0x7FFFFFFF);
+    // normaler Bereich
+    var n: int64 := self._f16Op(IRO_ADD, self._f16K(IRO_SUB, a, 0x38000000 - 0xFFF), self._f16K(IRO_AND, self._f16K(IRO_SHR, a, 13), 1));
+    n := self._f16K(IRO_SHR, n, 13);
+    // subnormal: Schiebeweite 126 - e, gedeckelt bei 25 (Ergebnis dann 0)
+    var s: int64 := self._f16Op(IRO_SUB, self._konst(126), self._f16K(IRO_SHR, a, 23));
+    s := self._f16Wahl(self._f16K(IRO_CMP_UGT, s, 25), self._konst(25), s);
+    var m: int64 := self._f16K(IRO_OR, self._f16K(IRO_AND, a, 0x7FFFFF), 0x800000);
+    var d: int64 := self._f16Op(IRO_ADD, m, self._f16K(IRO_SHR, self._f16Op(IRO_SHL, self._konst(1), s), 1));
+    d := self._f16Op(IRO_ADD, self._f16K(IRO_SUB, d, 1), self._f16K(IRO_AND, self._f16Op(IRO_SHR, m, s), 1));
+    d := self._f16Op(IRO_SHR, d, s);
+    var r: int64 := self._f16Wahl(self._f16K(IRO_CMP_LT, a, 0x38800000), d, n);
+    r := self._f16Wahl(self._f16K(IRO_CMP_GE, a, 0x477FF000), self._konst(0x7C00), r);
+    var nan: int64 := self._f16K(IRO_OR, self._f16K(IRO_AND, self._f16K(IRO_SHR, a, 13), 0x3FF), 0x7E00);
+    r := self._f16Wahl(self._f16K(IRO_CMP_UGT, a, 0x7F800000), nan, r);
+    return self._f16Op(IRO_OR, vz, r);
   }
 
   fn lowerCall(expr: int64): int64 {
@@ -11275,6 +11373,10 @@ self.irAliasRuf := 0;
       var kf64Id: int64 := 264; if self.target != 14 { kf64Id := 205; }   // #2265 (war 254 = cpu_xgetbv), #2266: poke64
       _irNullPruefeSlot(self, kf64B); self.irAddInstrDirect(IRO_CALL_BUILTIN, dest, kf64B, -1, kf64Id); return dest;
     }
+    if (self.seq(fname, fnlen, "f16_to_f32", 10)) { return self._f16Lesen(arg0); }
+    if (self.seq(fname, fnlen, "bf16_to_f32", 11)) { return self._bf16Lesen(arg0); }
+    if (self.seq(fname, fnlen, "f32_to_f16", 10)) { return self._f16Schreiben(arg0); }
+    if (self.seq(fname, fnlen, "f32_to_bf16", 11)) { return self._bf16Schreiben(arg0); }
     if (self.seq(fname, fnlen, "peek32f", 7)) {
       var p32fB: int64 := self.tempCount; var p32fR: int64 := 0; while p32fR < 4 { self.allocTemp(); p32fR := p32fR + 1; }
       if arg0 >= 0 { var t: int64 := self.lowerExpr(arg0); self.irAddInstrDirect(IRO_STORE_LOCAL, p32fB, t, -1, 0); }

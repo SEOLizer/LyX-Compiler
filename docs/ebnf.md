@@ -447,6 +447,13 @@ EnergyAttr          = "@energy" "(" IntLiteral ")" [ ";" ] ;
 CpuDirective        = "@cpu" "(" CpuLevel ")" [ ";" ] ;
 CpuLevel            = "baseline" | "sse4" | "avx2" | "avx512"
                     | "bmi1" | "bmi2" | "adx" | "fma" ;
+CpuDirective        = "@cpu" "(" CpuName { "," CpuName } ")" [ ";" ] ;
+CpuName             = CpuLevel | CpuFeature ;
+CpuLevel            = "baseline" | "sse4" | "avx2" | "avx512" ;
+CpuFeature          = "bmi1" | "bmi2" | "adx" | "f16c"
+                    | "+" Ident ;
+(* "+" Ident: die ARM-/RISC-V-Namen aus src/backend/cpu_merkmale.lyx.
+   bmi1/bmi2/adx/f16c stehen nicht zusammen mit mehr als einer Stufe. *)
 
 DalAttr             = "@dal" "(" DalLevel ")" ;
 DalLevel            = "A" | "B" | "C" | "D" | "E" ;
@@ -2333,6 +2340,26 @@ The rule holds on every target. Until 1.2.11F it was implemented only on the
 x86-64 fast path; on the IR targets (arm64, riscv, lyxos) every operator kept
 its built-in meaning even on class operands.
 ```
+
+---
+
+## 15.3a f16/bf16 als Ablageformat (#2887)
+
+```text
+f16_to_f32(bits: int64): f32     bf16_to_f32(bits: int64): f32
+f32_to_f16(x: f32): int64        f32_to_bf16(x: f32): int64
+```
+
+`bits` ist das 16-Bit-Muster in den unteren Bits; das Ergebnis der
+`f32_to_*`-Formen ebenso. Ein f64-Argument wird erst auf f32 und dann auf 16 Bit
+gerundet, beide Male zur naechsten geraden Zahl. NaN bleibt NaN mit seinem
+Vorzeichen und wird still (quiet). Eine Arithmetik in f16/bf16 gibt es nicht,
+und `f16`/`bf16` sind keine Typnamen. Ziele: x86-64, arm64, riscv64 und wasm32, dazu
+die macOS-, Windows- und Android-Formen von x86-64 und arm64. Gemessen sind
+Linux x86-64, win64 (wine), arm64 und riscv64 (qemu) und wasm32 (node); die
+uebrigen Formen sind angenommen und nicht gemessen. Andere Ziele weisen ab. Auf x86-64 verwendet der Uebersetzer VCVTPH2PS und
+VCVTPS2PH nur unter der Zusage `f16c` (`@cpu` oder `--target-cpu`), sonst
+rechnet er ganzzahlig -- mit denselben Ergebnissen.
 
 ---
 
