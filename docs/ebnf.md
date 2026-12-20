@@ -584,12 +584,14 @@ ConstDecl           = [ Visibility ]
 
    Traegt eine solche `con` einen Typ, ist er int64, bool oder [N]int64.
 
-   `con T: [N]int64 := ...` ist ein Feld, nur auf oberster Ebene. Auf x86-64
-   und win64 stehen die Werte im Datenbereich; auf arm64, riscv64, wasm32 und
-   lyxos fuellt die Startfunktion der Unit das Feld mit den fertigen Werten.
-   `T := x` und `T[i] := x` werden gemeldet; ein Schreiben ueber
-   einen Alias (`var a := T; a[i] := x`) wird NICHT erkannt. `pub` ist an einem
-   Konstantenfeld nicht erlaubt. *)
+   `con T: [N]int64 := ...` ist ein Feld, nur auf oberster Ebene, auch mit
+   `pub`. Die Werte stehen im Datenbereich des Erzeugnisses; auf arm64,
+   riscv64, wasm32, lyxos, i386 und arm32 traegt die Startfunktion nur seine
+   Adresse ein. `T := x` und
+   `T[i] := x` werden gemeldet; ein Schreiben ueber einen Alias
+   (`var a := T; a[i] := x`) wird NICHT erkannt. Eine `.lyu` ohne Quelltext
+   liefert die Namen eines `pub`-Feldes nicht: die Uebersetzung bricht mit
+   einer Meldung ab. *)
 
 VarDecl             = [ Visibility ]
                       { VarAttr }

@@ -8523,6 +8523,8 @@ self.irAliasRuf := 0;
           if laSz >= 0 && self.nodeKind(laSz) == NK_LIT_INT { laN := self.nodeIVal(laSz); laArt := 1; }
         } else if self._fremdDynFeld(arg0) != 0 {   // #3522
           laArt := 2;
+        } else if laT < 0 && self.nodeKind(arg0) == NK_IDENT && self._fremdArrInfo(arg0) != 0 {
+          laArt := 2;   // #3174: fremdes Modul-Array, Laenge im Kopf
         } else if laT >= 0 && self.nodeKind(laT) == NK_TYPE_ARRAY {
           laArt := 2;
         } else if laT >= 0 && self.nodeKind(laT) == 93 {   // NK_TYPE_PARALLEL
@@ -17789,6 +17791,9 @@ self.irAliasRuf := 0;
           // legte der Zweig darunter die ADRESSE von s in einen 8-Byte-Slot.
           var aiTn: int64 := self._exprTypeNode(self.nodeC0(target));
           var aiDynSg: int64 := self._arrStructElemGroesse(aiTn);
+          if aiTn < 0 && self.nodeKind(self.nodeC0(target)) == NK_IDENT && self._fremdArrInfo(self.nodeC0(target)) != 0 {
+            aiDynSg := self._fremdArrSg;   // #3174
+          }
           var aiFixSg: int64 := 0;
           if aiTn >= 0 && self.nodeKind(aiTn) == NK_TYPE_ARRAY_FIXED && aiInl == 0 {
             aiFixSg := self._wertStructBytes(self.nodeC0(aiTn));
@@ -19943,6 +19948,37 @@ self.irAliasRuf := 0;
     return 0;
   }
 
+  // #3174: `con NAME: [N]int64` auf oberster Ebene (der Parser macht daraus eine
+  // `var` mit VAR_FLAG_KONSTFELD und lauter Literalen). Auch auf ILP32: Kopf und
+  // Plaetze sind dort ebenfalls acht Byte breit.
+  fn _istDatenFeld(d: int64): int64 {
+    if self.nodeKind(d) == NK_VAR_DECL && (self.nodeIVal(d) & VAR_FLAG_KONSTFELD) != 0 { return 1; }
+    return 0;
+  }
+
+  // Der Block {cap, len, Elemente} geht in die Zeichenkettentabelle (auf acht
+  // ausgerichtet, Nullbytes erlaubt); die Modulvariable bekommt seine Adresse.
+  fn _datenFeldBinden(d: int64) {
+    var lit: int64 := self.nodeC1(d);
+    var n: int64 := 0;
+    var el: int64 := self.nodeC0(lit);
+    while el >= 0 { n += 1; el := self.nodeNext(el); }
+    var blob: int64 := alloc(16 + n * 8);
+    poke64(blob, n);
+    poke64(blob + 8, n);
+    var i: int64 := 0;
+    el := self.nodeC0(lit);
+    while el >= 0 {
+      poke64(blob + 16 + i * 8, self.nodeIVal(el));
+      i += 1; el := self.nodeNext(el);
+    }
+    var off: int64 := self.irAddString(blob as pchar, 16 + n * 8);
+    free(blob, 16 + n * 8);
+    var t: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_CONST_STR, t, -1, -1, off);
+    self.irAddInstrDirect(IRO_STORE_GLOBAL, self._irGlobalIdx(self.nodeSVal(d) as int64, self.nodeSLen(d)), t, -1, 0);
+  }
+
   // Die Anfangswerte einer Unit als Funktion `__lyx_modinit_<n>`, in
   // Deklarationsreihenfolge. Gerufen am Ende von lowerModule — mit den
   // Knotentabellen, der Unit-Kennung und dem Privatverzeichnis DIESER Unit,
@@ -20020,10 +20056,19 @@ self.irAliasRuf := 0;
     self.funcExitLabel := self.genLabel();
     self.funcInstrStart := peek64(self.ir + IR_MOD_OFF_INSTRLEN);
 
+    // #3174: Konstantenfelder stehen fertig im Datenbereich -- zur Laufzeit
+    // bleibt nur ihre Adresse einzutragen, und zwar VOR allen anderen
+    // Anfangswerten der Unit (auf x86 stehen sie schon beim Laden).
+    d := decls;
+    while d >= 0 {
+      if self._istDatenFeld(d) != 0 { self._datenFeldBinden(d); }
+      d := self.nodeNext(d);
+    }
+
     d := decls;
     while d >= 0 {
       var art: int64 := self._modVarLaufzeit(d);
-      if art != 0 {
+      if art != 0 && self._istDatenFeld(d) == 0 {
         // curFunc muss ein Knoten sein: die Namensaufloesung liest seine
         // Parameterkette (c0). Die Deklaration selbst hat keine — ihr c0 ist
         // der Typknoten, kein NK_PARAM, also findet die Suche nichts.
@@ -24880,9 +24925,7 @@ self.irAliasRuf := 0;
     if k == NK_UNOP {
       var uo: int64 := self.nodeIVal(nd);
       var v:  int64 := self._constWert(self.nodeC0(nd));
-      if uo == 71 { return 0 - v; }
-      if uo == 92 { return 0 - v - 1; }        // ~v als Zweierkomplement
-      if uo == 87 { if v == 0 { return 1; } return 0; }
+      if LyxKonstUnBekannt(uo) != 0 { return LyxKonstUnop(uo, v); }
       return 0;
     }
     if k == NK_BINOP {
@@ -24912,43 +24955,21 @@ self.irAliasRuf := 0;
         if (bo == 73 || bo == 74) && b == 0 { self._constDiv0(); }
         return LyxUBinOp(bo, a, b);
       }
-      if bo == 79 { if a == b { return 1; } return 0; }
-      if bo == 80 { if a != b { return 1; } return 0; }
-      if bo == 81 { if a <  b { return 1; } return 0; }
-      if bo == 82 { if a <= b { return 1; } return 0; }
-      if bo == 83 { if a >  b { return 1; } return 0; }
-      if bo == 84 { if a >= b { return 1; } return 0; }
-      if bo == 70 { return a + b; }
-      if bo == 71 { return a - b; }
-      if bo == 72 { return a * b; }
       // Division durch 0 wird NICHT gefaltet — _constFaltbar hat das nicht
       // gesehen, also faellt es hier auf, statt still 0 zu liefern.
-      if (bo == 73 || bo == 74) && LyxDivUeberlauf(a, b) != 0 {
+      // Gerechnet in EINER Tabelle mit x86 und dem Compilezeit-Auswerter (#3174).
+      var kf: int64 := LyxKonstFehler(bo, a, b);
+      if kf == LYX_KONST_DIVMIN {
         EPrintStrLn("error: MIN / -1 im Anfangswert einer Konstanten (#3460)."c);
         exit(1);
       }
-      if bo == 73 { if b == 0 { self._constDiv0(); } return a / b; }
-      if bo == 74 { if b == 0 { self._constDiv0(); } return a % b; }
-      if bo == 89 { return a ^ b; }
-      if bo == 90 { return a & b; }
-      if bo == 91 { return a | b; }
-      if bo == 93 { return a << b; }
-      if bo == 94 { return a >> b; }
-      // T1: dieselbe Quelle wie cg_foldConst/cg_evalConExpr auf x86
-      // (src/parser.lyx) -- die Ergebnisse muessen uebereinstimmen.
-      if bo == 193 { return LyxRotL(a, b); }       // <<<  (#2820)
-      if bo == 194 { return LyxRotR(a, b); }       // >>>  (#2820)
-      if bo == 195 { return LyxSattAdd(a, b); }    // +|   (#2817)
-      if bo == 196 { return LyxSattSub(a, b); }    // -|   (#2817)
-      if bo == 197 { return LyxSattMul(a, b); }    // *|   (#2817)
-      if bo == 192 {                                // **   (#2822)
-        if b < 0 {
-          EPrintStrLn("error: `**` mit negativem Exponenten in einem Konstantenausdruck (#2822)."c);
-          exit(1);
-        }
-        return LyxPotenz(a, b);
+      if kf == LYX_KONST_DIV0 { self._constDiv0(); }
+      if kf == LYX_KONST_POWNEG {
+        EPrintStrLn("error: `**` mit negativem Exponenten in einem Konstantenausdruck (#2822)."c);
+        exit(1);
       }
-      return 0;
+      if kf != LYX_KONST_OK { return 0; }
+      return LyxKonstBinop(bo, a, b);
     }
     if k == NK_IN_EXPR { return self._constInWert(nd); }
     if k == NK_CAST {
@@ -25439,7 +25460,12 @@ self.irAliasRuf := 0;
   // (hinter {cap,len}), sonst unveraendert (roher Zeiger).
   fn _elemBasis(baseNode: int64, base: int64): int64 {
     if self._zeilenLaenge(baseNode) > 0 { return base; }   // #3530: Zeilenadresse, kein Kopf
-    if self._istKopfArray(self._exprTypeNode(baseNode)) == 0 { return base; }
+    var tn: int64 := self._exprTypeNode(baseNode);
+    if self._istKopfArray(tn) == 0 {
+      // #3174: `pub var` einer fremden Unit -- wie der Lesezweig in lowerIndex.
+      if tn >= 0 || self.nodeKind(baseNode) != NK_IDENT { return base; }
+      if self._fremdArrInfo(baseNode) == 0 { self._lyuOhneTyp(baseNode); return base; }
+    }
     var c16: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_CONST_INT, c16, -1, -1, 16);
     var b16: int64 := self.allocTemp();
@@ -25780,6 +25806,7 @@ self.irAliasRuf := 0;
     self._fremdArrKopf := 0;
     self._fremdArrDyn := 0;
     if nd < 0 { return 0; }
+    if self.nodeKind(nd) == NK_IDENT { return self._fremdModArrInfo(nd); }   // #3174
     if self.nodeKind(nd) != NK_FIELD { return 0; }
     var fp: pchar := self.nodeSVal(nd);
     var fl: int64 := self.nodeSLen(nd);
@@ -25802,6 +25829,95 @@ self.irAliasRuf := 0;
     self._fremdArrKopf := kp;
     self._fremdArrDyn := dy;
     return 1;
+  }
+
+  // #3174: eine `.lyu` ohne Quelltext beschreibt eine `pub var` mit Feldtyp
+  // nicht -- nur ihr Name steht im IR. Ob ein Kopf davor liegt, ist dann
+  // unbekannt; bis hierher las der Index still um zwei Plaetze versetzt.
+  fn _lyuOhneTyp(nd: int64) {
+    if self.irLyuSeenN == 0 { return; }
+    var np: pchar := self.nodeSVal(nd);
+    var nl: int64 := self.nodeSLen(nd);
+    if self._localIdx(np, nl) >= 0 || self._clCapIdx(np, nl) >= 0
+       || self._irGlobalIdx(np as int64, nl) < 0 || self._conStrFind(np, nl) >= 0 { return; }
+    var svS: pchar := self.src; var svN: int64 := self.nodes; var svC: int64 := self.nodeCount;
+    var u: int64 := 0;
+    var da: int64 := 0;
+    while u < self.impLstN && da == 0 {
+      self.src       := peek64(self.impLstSrc + u * 8) as pchar;
+      self.nodes     := peek64(self.impLstNodes + u * 8);
+      self.nodeCount := peek64(self.impLstCnt + u * 8);
+      var i: int64 := 0;
+      while i < self.nodeCount && da == 0 {
+        var k: int64 := self.nodeKind(i);
+        if (k == NK_VAR_DECL || k == NK_CON_DECL) && self.nodeSLen(i) == nl {
+          // np zeigt in den Quelltext der eigenen Unit, self.src ist getauscht --
+          // der Vergleich liest beide ueber ihre Zeiger.
+          if _irNameGleich(self.nodeSVal(i), nl, np, nl) != 0 { da := 1; }
+        }
+        i += 1;
+      }
+      u += 1;
+    }
+    self.src := svS; self.nodes := svN; self.nodeCount := svC;
+    if da != 0 { return; }
+    EPrintStr("lyxc: --target="c);
+    EPrintStr(self._targetName());
+    EPrintStr(": Index auf die Modulvariable '"c);
+    sys_write(2, np as int64, nl);
+    EPrintStrLn("' aus einer .lyu, die ihren Typ nicht beschreibt -- die Quelle der Unit mitgeben (#3174)."c);
+    exit(1);
+  }
+
+  // #3174: die vierte Herkunft eines Array-Namens nach Local, Parameter und
+  // eigener Modulvariable (_localTypeNode): die `pub var` einer IMPORTIERTEN
+  // Unit. Ihr Typknoten liegt in deren Knotentabelle, deshalb nicht als Knoten
+  // zurueck, sondern als Antwort (wie _fremdArrInfo fuer Felder). Ohne sie
+  // fehlte der {cap,len}-Kopf, und `U_T[i]` las um zwei Plaetze versetzt.
+  fn _fremdModArrInfo(nd: int64): int64 {
+    var np: pchar := self.nodeSVal(nd);
+    var nl: int64 := self.nodeSLen(nd);
+    if self._localTypeNode(np, nl) >= 0 || self._localIdx(np, nl) >= 0
+       || self._clCapIdx(np, nl) >= 0 || self._irPrivVHat(np as int64, nl) != 0 { return 0; }
+    var eigen: int64 := 0;
+    while eigen < self.nodeCount {   // eine eigene Deklaration ohne Typ verdeckt den Import
+      var ek: int64 := self.nodeKind(eigen);
+      if (ek == NK_VAR_DECL || ek == NK_CON_DECL) && self.nodeSLen(eigen) == nl
+         && _irNameGleich(self.nodeSVal(eigen), nl, np, nl) != 0 { return 0; }
+      eigen += 1;
+    }
+    var svS: pchar := self.src; var svN: int64 := self.nodes; var svC: int64 := self.nodeCount;
+    var da: int64 := 0;
+    var u: int64 := 1;
+    while u < self.impLstN && da == 0 {
+      self.src       := peek64(self.impLstSrc + u * 8) as pchar;
+      self.nodes     := peek64(self.impLstNodes + u * 8);
+      self.nodeCount := peek64(self.impLstCnt + u * 8);
+      var top: int64 := peek64(self.impLstHead + u * 8);
+      while top >= 0 && da == 0 {
+        var d: int64 := top;
+        var kette: int64 := 0;   // 1: Kinderliste eines gewaehlten @if-Zweigs
+        if self.nodeKind(top) == NK_BLOCK { d := self.nodeC0(top); kette := 1; }
+        while d >= 0 && da == 0 {
+          if self.nodeKind(d) == NK_VAR_DECL && self.nodeIsPub(d) != 0 && self.nodeSLen(d) == nl
+             && _irNameGleich(self.nodeSVal(d), nl, np, nl) != 0 {
+            var tn: int64 := self.nodeC0(d);
+            if tn < 0 { tn := self.nodeC1(d); }
+            if tn >= 0 && self._istKopfArray(tn) != 0 {
+              self._fremdArrSg := self._arrStructElemGroesse(tn);
+              self._fremdArrKopf := 1;
+              self._fremdArrDyn := self._istDynArrayTn(tn);
+              da := 1;
+            }
+          }
+          if kette != 0 { d := self.nodeNext(d); } else { d := 0 - 1; }
+        }
+        top := self.nodeNext(top);
+      }
+      u += 1;
+    }
+    self.src := svS; self.nodes := svN; self.nodeCount := svC;
+    return da;
   }
 
   // #3493: jeder Rechenknoten fragt seine linke Seite, und die steigt die
