@@ -1,0 +1,903 @@
+// src/tools/lyxref.lyx — Referenzinterpreter Stufe 1 (#3466, #3467)
+// Entwurf und Teilmenge: docs/referenzinterpreter.md
+//
+// Aufruf: lyxref [--runtime-checks] datei.lyx
+// rc: Exit-Code des Programms; 2 = Parser/sema lehnt ab;
+//     120 = nicht unterstuetzt (stderr beginnt mit "lyxref: nicht unterstuetzt")
+// Die Konstanten tragen das Praefix LR_: auf arm64/riscv ueberschreibt eine Wurzel-Konstante sonst die gleichnamige
+// Konstante einer importierten Unit.
+//
+// Ausgefuehrt wird der AST nach sema. Keine Rechenroutine aus Codegen oder
+// Faltung: Breiten, Vorzeichen, Division und Schiebebefehle stehen hier selbst.
+unit main;
+
+import src.lexer;
+import src.parser;
+import src.sema;
+
+con LR_RC_FRONTEND: int64 := 2;
+con LR_RC_NICHT:    int64 := 120;
+
+// Typen: Index in die Typtabelle. 1..11 sind fest.
+con LR_TY_I8: int64 := 1;
+con LR_TY_I16: int64 := 2;
+con LR_TY_I32: int64 := 3;
+con LR_TY_I64: int64 := 4;
+con LR_TY_U8: int64 := 5;
+con LR_TY_U16: int64 := 6;
+con LR_TY_U32: int64 := 7;
+con LR_TY_U64: int64 := 8;
+con LR_TY_BOOL: int64 := 9;
+con LR_TY_CHAR: int64 := 10;
+con LR_TY_STR: int64 := 11;
+con LR_TY_VOID: int64 := 12;
+
+con LR_K_SKALAR: int64 := 0;
+con LR_K_STRUCT: int64 := 1;
+con LR_K_FELD: int64 := 2;
+
+con LR_MAXTYP: int64 := 512;
+con LR_MAXSYM: int64 := 8192;
+con LR_MAXFN: int64 := 1024;
+con LR_MAXTIEFE: int64 := 2000;
+
+con LR_SIG_BREAK: int64 := 1;
+con LR_SIG_CONT: int64 := 2;
+con LR_SIG_RET: int64 := 3;
+
+var nodes: int64;
+var src: int64;
+var rtChecks: int64;
+
+var tyKind: int64[512];
+var tyElem: int64[512];
+var tyLen: int64[512];
+var tyDecl: int64[512];
+var tyAnz: int64;
+
+var symName: int64[8192];
+var symNLen: int64[8192];
+var symTyp: int64[8192];
+var symWert: int64;   // alloc-Block, damit ein Platz eine Adresse hat
+var symRO: int64[8192];
+var symAnz: int64;
+var symGlobal: int64;   // Ende der Modulsymbole
+var symBasis: int64;    // Beginn des aktuellen Rahmens
+
+var fnKnoten: int64[1024];
+var fnAnz: int64;
+var tdKnoten: int64[512];
+var tdTyp: int64[512];
+var tdAnz: int64;
+
+var gTyp: int64;        // statischer Typ des zuletzt ausgewerteten Ausdrucks
+var gSig: int64;
+var gRet: int64;
+var gRetTyp: int64;
+var gTiefe: int64;
+
+// ── Knotenzugriff ────────────────────────────────────────────────────────
+fn feld(n: int64, off: int64): int64 { return peek64(nodes + n * PARSER_NODE_SIZE + off); }
+fn art(n: int64): int64 { return feld(n, 0); }
+fn c0(n: int64): int64 { return feld(n, NODE_OFF_C0); }
+fn c1(n: int64): int64 { return feld(n, NODE_OFF_C1); }
+fn c2(n: int64): int64 { return feld(n, NODE_OFF_C2); }
+fn c3(n: int64): int64 { return feld(n, NODE_OFF_C3); }
+fn nachf(n: int64): int64 { return feld(n, NODE_OFF_NEXT); }
+fn iv(n: int64): int64 { return feld(n, NODE_OFF_IVAL); }
+fn sv(n: int64): int64 { return src + feld(n, NODE_OFF_SVAL); }
+fn sl(n: int64): int64 { return feld(n, NODE_OFF_SLEN); }
+
+fn gleich(a: int64, al: int64, b: int64, bl: int64): bool {
+  if (al != bl) { return false; }
+  var i: int64 := 0;
+  while (i < al) {
+    if (peek8(a + i) != peek8(b + i)) { return false; }
+    i := i + 1;
+  }
+  return true;
+}
+fn istName(n: int64, t: pchar): bool { return gleich(sv(n), sl(n), t as int64, StrLen(t)); }
+
+// ── Abbrueche ────────────────────────────────────────────────────────────
+fn nicht(was: pchar, n: int64) {
+  EPrintStr("lyxref: nicht unterstuetzt: "c);
+  EPrintStr(was);
+  if (n >= 0) { EPrintStr(" (Knotenart "c); EPrintInt(art(n)); EPrintStr(")"c); }
+  EPrintStr("\n"c);
+  exit(LR_RC_NICHT);
+}
+fn abbruch(meldung: pchar) {
+  EPrintStr(meldung);
+  exit(1);
+}
+fn sigfpe() { exit(136); }
+
+fn frontendAb() {
+  EPrintStr("lyxref: Frontend lehnt ab\n"c);
+  exit(LR_RC_FRONTEND);
+}
+
+// ── Rechnen ──────────────────────────────────────────────────────────────
+fn minI64(): int64 { return 0x8000000000000000; }
+// vorzeichenlos kleiner: gekipptes Vorzeichenbit, signierter Vergleich
+fn kleinerU(a: int64, b: int64): bool { return (a ^ minI64()) < (b ^ minI64()); }
+fn shrLogisch(a: int64, n: int64): int64 {
+  if (n == 0) { return a; }
+  var maske: int64 := (1 << (64 - n)) - 1;
+  return (a >> n) & maske;
+}
+var gRest: int64;
+fn divU(a: int64, b: int64): int64 {
+  var q: int64 := 0;
+  var r: int64 := 0;
+  var i: int64 := 63;
+  while (i >= 0) {
+    var ueber: bool := r < 0;          // Bit 63 faellt beim Schieben heraus
+    r := (r << 1) | (shrLogisch(a, i) & 1);
+    if (ueber || !kleinerU(r, b)) { r := r - b; q := q | (1 << i); }
+    i := i - 1;
+  }
+  gRest := r;
+  return q;
+}
+
+fn kuerze(v: int64, t: int64): int64 {
+  if (t == LR_TY_I8)  { var x: int64 := v & 0xFF; if (x > 127) { x := x - 256; } return x; }
+  if (t == LR_TY_I16) { var y: int64 := v & 0xFFFF; if (y > 32767) { y := y - 65536; } return y; }
+  if (t == LR_TY_I32) { var z: int64 := v & 0xFFFFFFFF; if (z > 2147483647) { z := z - 4294967296; } return z; }
+  if (t == LR_TY_U8 || t == LR_TY_CHAR) { return v & 0xFF; }
+  if (t == LR_TY_U16) { return v & 0xFFFF; }
+  if (t == LR_TY_U32) { return v & 0xFFFFFFFF; }
+  if (t == LR_TY_BOOL) { if (v != 0) { return 1; } return 0; }
+  return v;
+}
+fn istGanz(t: int64): bool { return (t >= LR_TY_I8 && t <= LR_TY_U64) || t == LR_TY_CHAR; }
+fn istUTyp(t: int64): bool { return t >= LR_TY_U8 && t <= LR_TY_U64; }
+
+// ── Typen ────────────────────────────────────────────────────────────────
+fn neuerTyp(art_: int64, elem: int64, anzahl: int64, decl: int64): int64 {
+  if (tyAnz >= LR_MAXTYP) { nicht("zu viele Typen"c, -1); }
+  tyKind[tyAnz] := art_;
+  tyElem[tyAnz] := elem;
+  tyLen[tyAnz] := anzahl;
+  tyDecl[tyAnz] := decl;
+  tyAnz := tyAnz + 1;
+  return tyAnz - 1;
+}
+
+fn namensTyp(n: int64): int64 {
+  if (istName(n, "int64"c))  { return LR_TY_I64; }
+  if (istName(n, "int32"c))  { return LR_TY_I32; }
+  if (istName(n, "int16"c))  { return LR_TY_I16; }
+  if (istName(n, "int8"c))   { return LR_TY_I8; }
+  if (istName(n, "uint64"c)) { return LR_TY_U64; }
+  if (istName(n, "uint32"c)) { return LR_TY_U32; }
+  if (istName(n, "uint16"c)) { return LR_TY_U16; }
+  if (istName(n, "uint8"c))  { return LR_TY_U8; }
+  if (istName(n, "i64"c))    { return LR_TY_I64; }
+  if (istName(n, "i32"c))    { return LR_TY_I32; }
+  if (istName(n, "i16"c))    { return LR_TY_I16; }
+  if (istName(n, "i8"c))     { return LR_TY_I8; }
+  if (istName(n, "u64"c))    { return LR_TY_U64; }
+  if (istName(n, "u32"c))    { return LR_TY_U32; }
+  if (istName(n, "u16"c))    { return LR_TY_U16; }
+  if (istName(n, "u8"c))     { return LR_TY_U8; }
+  if (istName(n, "bool"c))   { return LR_TY_BOOL; }
+  if (istName(n, "char"c))   { return LR_TY_CHAR; }
+  if (istName(n, "pchar"c))  { return LR_TY_STR; }
+  if (istName(n, "void"c))   { return LR_TY_VOID; }
+  var i: int64 := 0;
+  while (i < tdAnz) {
+    var d: int64 := tdKnoten[i];
+    if (gleich(sv(n), sl(n), sv(d), sl(d))) {
+      if (tdTyp[i] == 0) { tdTyp[i] := neuerTyp(LR_K_STRUCT, 0, 0, d); }
+      return tdTyp[i];
+    }
+    i := i + 1;
+  }
+  nicht("Typname"c, n);
+  return 0;
+}
+
+fn typVon(n: int64): int64 {
+  if (n < 0) { nicht("fehlende Typangabe"c, -1); }
+  if (art(n) == NK_TYPE_NAME) {
+    if (iv(n) != 0 || c1(n) >= 0 || c2(n) >= 0) { nicht("nullbarer, generischer oder qualifizierter Typ"c, n); }
+    return namensTyp(n);
+  }
+  if (art(n) == NK_TYPE_ARRAY_FIXED) {
+    var g: int64 := c1(n);
+    if (g < 0 || art(g) != NK_LIT_INT || iv(g) < 0 || iv(g) > 1000000) { nicht("Feldgroesse ohne Literal"c, n); }
+    var e: int64 := typVon(c0(n));
+    if (tyKind[e] == LR_K_FELD) { nicht("mehrdimensionales Feld"c, n); }
+    return neuerTyp(LR_K_FELD, e, iv(g), 0);
+  }
+  nicht("Typform"c, n);
+  return 0;
+}
+
+fn structFelder(t: int64): int64 { return c0(tyDecl[t]); }
+fn feldAnzahl(t: int64): int64 {
+  var f: int64 := structFelder(t);
+  var z: int64 := 0;
+  while (f >= 0) { z := z + 1; f := nachf(f); }
+  return z;
+}
+
+// Nullwert eines Typs (§20.3: Variable ohne Startwert ist 0)
+fn nullWert(t: int64): int64 {
+  if (tyKind[t] == LR_K_SKALAR) {
+    if (t == LR_TY_STR || t == LR_TY_VOID) { nicht("pchar ohne Startwert"c, -1); }
+    return 0;
+  }
+  var z: int64 := tyLen[t];
+  if (tyKind[t] == LR_K_STRUCT) { z := feldAnzahl(t); }
+  var p: int64 := alloc(z * 8 + 8);
+  if (p <= 0) { nicht("kein Speicher"c, -1); }
+  var f: int64 := -1;
+  if (tyKind[t] == LR_K_STRUCT) { f := structFelder(t); }
+  var i: int64 := 0;
+  while (i < z) {
+    var et: int64 := tyElem[t];
+    if (tyKind[t] == LR_K_STRUCT) {
+      if (art(f) != NK_FIELD_DECL || iv(f) != 0) { nicht("Struct-Feld mit Zusatz"c, f); }
+      et := typVon(c0(f));
+      if (tyKind[et] == LR_K_FELD) { nicht("Feld in Struct"c, f); }
+      f := nachf(f);
+    }
+    poke64(p + i * 8, nullWert(et));
+    i := i + 1;
+  }
+  return p;
+}
+
+// Wertkopie eines Structs (#3530)
+fn kopie(v: int64, t: int64): int64 {
+  var z: int64 := feldAnzahl(t);
+  var p: int64 := alloc(z * 8 + 8);
+  if (p <= 0) { nicht("kein Speicher"c, -1); }
+  var f: int64 := structFelder(t);
+  var i: int64 := 0;
+  while (i < z) {
+    var et: int64 := typVon(c0(f));
+    var w: int64 := peek64(v + i * 8);
+    if (tyKind[et] == LR_K_STRUCT) { w := kopie(w, et); }
+    poke64(p + i * 8, w);
+    f := nachf(f);
+    i := i + 1;
+  }
+  return p;
+}
+
+// Wert vom Typ `von` in einen Platz vom Typ `nach` legen
+fn anpassen(v: int64, von: int64, nach: int64, n: int64): int64 {
+  if (tyKind[nach] == LR_K_STRUCT) {
+    if (von != nach) { nicht("Struct-Zuweisung mit anderem Typ"c, n); }
+    return kopie(v, nach);
+  }
+  if (tyKind[nach] == LR_K_FELD || tyKind[von] != LR_K_SKALAR) { nicht("Feld oder Struct als Wert"c, n); }
+  if (von == LR_TY_VOID) { nicht("Wert eines Aufrufs ohne Ergebnis"c, n); }
+  if ((nach == LR_TY_STR) != (von == LR_TY_STR)) { nicht("Zeichenkette als Zahl"c, n); }
+  return kuerze(v, nach);
+}
+
+// ── Symbole ──────────────────────────────────────────────────────────────
+fn neuSym(name: int64, len: int64, t: int64, w: int64, ro: int64) {
+  if (symAnz >= LR_MAXSYM) { nicht("zu viele Variablen"c, -1); }
+  symName[symAnz] := name;
+  symNLen[symAnz] := len;
+  symTyp[symAnz] := t;
+  poke64(symWert + symAnz * 8, w);
+  symRO[symAnz] := ro;
+  symAnz := symAnz + 1;
+}
+fn suche(n: int64): int64 {
+  var i: int64 := symAnz - 1;
+  while (i >= symBasis) {
+    if (gleich(sv(n), sl(n), symName[i], symNLen[i])) { return i; }
+    i := i - 1;
+  }
+  i := symGlobal - 1;
+  while (i >= 0) {
+    if (gleich(sv(n), sl(n), symName[i], symNLen[i])) { return i; }
+    i := i - 1;
+  }
+  nicht("unbekannter Name"c, n);
+  return 0;
+}
+
+// ── Plaetze (LValue): Adresse eines 8-Byte-Fachs ─────────────────────────
+var gPlatzTyp: int64;
+fn platz(n: int64): int64 {
+  var k: int64 := art(n);
+  if (k == NK_IDENT) {
+    var s: int64 := suche(n);
+    gPlatzTyp := symTyp[s];
+    return symWert + s * 8;
+  }
+  if (k == NK_FIELD) {
+    if (iv(n) != 0) { nicht("?."c, n); }
+    var basis: int64 := werte(c0(n));
+    var bt: int64 := gTyp;
+    if (tyKind[bt] != LR_K_STRUCT) { nicht("Feldzugriff auf Nicht-Struct"c, n); }
+    var f: int64 := structFelder(bt);
+    var i: int64 := 0;
+    while (f >= 0) {
+      if (gleich(sv(n), sl(n), sv(f), sl(f))) {
+        gPlatzTyp := typVon(c0(f));
+        return basis + i * 8;
+      }
+      f := nachf(f);
+      i := i + 1;
+    }
+    nicht("unbekanntes Feld"c, n);
+  }
+  if (k == NK_INDEX) {
+    var b: int64 := werte(c0(n));
+    var t: int64 := gTyp;
+    if (tyKind[t] != LR_K_FELD) { nicht("Index auf Nicht-Feld"c, n); }
+    var ix: int64 := werte(c1(n));
+    if (!istGanz(gTyp)) { nicht("Index ohne Ganzzahl"c, n); }
+    if (!kleinerU(ix, tyLen[t])) {
+      if (rtChecks != 0) { abbruch("index out of bounds\n"c); }
+      nicht("undefiniert: Index ausserhalb des Feldes ohne Pruefung"c, n);
+    }
+    gPlatzTyp := tyElem[t];
+    return b + ix * 8;
+  }
+  nicht("Zuweisungsziel"c, n);
+  return 0;
+}
+
+// ── Ausdruecke ───────────────────────────────────────────────────────────
+fn hexWert(c: int64): int64 {
+  if (c >= 48 && c <= 57) { return c - 48; }
+  if (c >= 97 && c <= 102) { return c - 87; }
+  if (c >= 65 && c <= 70) { return c - 55; }
+  nicht("\\x ohne zwei Hexziffern"c, -1);
+  return 0;
+}
+// Zeichenkettenliteral dekodieren -> nullterminierter Puffer
+fn literal(n: int64): int64 {
+  var s: int64 := sv(n);
+  var i: int64 := 1;
+  var ende: int64 := sl(n) - 1;
+  if (peek8(s + sl(n) - 1) == 99) { ende := ende - 1; }
+  if (peek8(s) != 34) { nicht("Zeichenkettenform"c, n); }
+  var p: int64 := alloc(sl(n) + 1);
+  var z: int64 := 0;
+  while (i < ende) {
+    var ch: int64 := peek8(s + i) & 255;
+    if (ch == 92) {
+      var e: int64 := peek8(s + i + 1);
+      i := i + 2;
+      if (e == 110) { ch := 10; }
+      else if (e == 114) { ch := 13; }
+      else if (e == 116) { ch := 9; }
+      else if (e == 92 || e == 34 || e == 39) { ch := e; }
+      else if (e == 120 || e == 88) {
+        ch := hexWert(peek8(s + i)) * 16 + hexWert(peek8(s + i + 1));
+        i := i + 2;
+      } else { nicht("Escape-Folge"c, n); }
+      if (ch == 0) { nicht("Nullbyte in Zeichenkette"c, n); }
+    } else { i := i + 1; }
+    poke8(p + z, ch);
+    z := z + 1;
+  }
+  poke8(p + z, 0);
+  return p;
+}
+
+// Vorzeichenlos rechnet nur eine Variable mit uint-Typ oder ein `as uintN`
+// (ebnf.md §20.1 "Rechtsshift, Vorzeichen"); Feld, Element und Aufruf nicht.
+fn uBlatt(n: int64, t: int64): bool {
+  var k: int64 := art(n);
+  return (k == NK_IDENT || k == NK_CAST) && istUTyp(t);
+}
+
+fn teile(a: int64, b: int64, u: bool, rest: bool): int64 {
+  if (b == 0) {
+    if (rtChecks != 0) {
+      if (rest) { abbruch("modulo by zero\n"c); }
+      abbruch("division by zero\n"c);
+    }
+    sigfpe();
+  }
+  if (u) {
+    var q: int64 := divU(a, b);
+    if (rest) { return gRest; }
+    return q;
+  }
+  if (b == -1 && a == minI64()) {
+    if (rtChecks != 0) { abbruch("lyxc: division overflow\n"c); }
+    sigfpe();
+  }
+  if (rest) { return a % b; }
+  return a / b;
+}
+
+fn binop(n: int64): int64 {
+  var op: int64 := iv(n);
+  var a: int64 := werte(c0(n));
+  var ta: int64 := gTyp;
+  if (op == TK_AND || op == TK_OR) {
+    if (ta != LR_TY_BOOL) { nicht("&& / || ohne bool"c, n); }
+    gTyp := LR_TY_BOOL;
+    if (op == TK_AND && a == 0) { return 0; }
+    if (op == TK_OR && a != 0) { return 1; }
+    var r: int64 := werte(c1(n));
+    if (gTyp != LR_TY_BOOL) { nicht("&& / || ohne bool"c, n); }
+    return r;
+  }
+  var b: int64 := werte(c1(n));
+  var tb: int64 := gTyp;
+  var ua: bool := uBlatt(c0(n), ta);
+  var u: bool := ua || uBlatt(c1(n), tb);
+  if (op == TK_EQ2 || op == TK_NEQ) {
+    if (!(istGanz(ta) && istGanz(tb)) && !(ta == LR_TY_BOOL && tb == LR_TY_BOOL)) { nicht("Vergleich dieser Typen"c, n); }
+    gTyp := LR_TY_BOOL;
+    if ((a == b) == (op == TK_EQ2)) { return 1; }
+    return 0;
+  }
+  if (!istGanz(ta) || !istGanz(tb)) { nicht("Operator auf Nicht-Ganzzahl"c, n); }
+  if (op >= TK_LT && op <= TK_GE) {
+    gTyp := LR_TY_BOOL;
+    var x: int64 := a;
+    var y: int64 := b;
+    if (u) { x := a ^ minI64(); y := b ^ minI64(); }
+    var w: bool := false;
+    if (op == TK_LT) { w := x < y; }
+    if (op == TK_LE) { w := x <= y; }
+    if (op == TK_GT) { w := x > y; }
+    if (op == TK_GE) { w := x >= y; }
+    if (w) { return 1; }
+    return 0;
+  }
+  gTyp := LR_TY_I64;
+  if (op == TK_PLUS)    { return a + b; }
+  if (op == TK_MINUS)   { return a - b; }
+  if (op == TK_STAR)    { return a * b; }
+  if (op == TK_SLASH)   { return teile(a, b, ua, false); }
+  if (op == TK_PERCENT) { return teile(a, b, ua, true); }
+  if (op == TK_BITAND)  { return a & b; }
+  if (op == TK_BITOR)   { return a | b; }
+  if (op == TK_BITXOR)  { return a ^ b; }
+  if (op == TK_SHL)     { return a << (b & 63); }
+  if (op == TK_SHR) {
+    if (ua) { return shrLogisch(a, b & 63); }
+    return a >> (b & 63);
+  }
+  nicht("Operator"c, n);
+  return 0;
+}
+
+fn druckeWert(v: int64, t: int64, n: int64) {
+  if (t == LR_TY_STR) { PrintStr(v as pchar); return; }
+  if (t == LR_TY_BOOL) { if (v != 0) { PrintStr("true"c); } else { PrintStr("false"c); } return; }
+  if (istGanz(t)) { PrintInt(v); return; }
+  nicht("Ausgabe dieses Typs"c, n);
+}
+
+fn einArg(n: int64): int64 {
+  var a: int64 := c0(n);
+  if (a < 0 || nachf(a) >= 0) { nicht("Builtin mit genau einem Argument"c, n); }
+  return werte(a);
+}
+
+fn aufruf(n: int64): int64 {
+  if (iv(n) != 0) { nicht("Methoden-, generischer oder super-Aufruf"c, n); }
+  var i: int64 := 0;
+  var fd: int64 := -1;
+  while (i < fnAnz) {
+    var d: int64 := fnKnoten[i];
+    if (gleich(sv(n), sl(n), sv(d), sl(d))) { fd := d; }
+    i := i + 1;
+  }
+  if (fd < 0) {
+    if (istName(n, "PrintInt"c)) {
+      var v: int64 := einArg(n);
+      if (!istGanz(gTyp)) { nicht("PrintInt ohne Ganzzahl"c, n); }
+      PrintInt(v); gTyp := LR_TY_VOID; return 0;
+    }
+    if (istName(n, "PrintStr"c)) {
+      var s: int64 := einArg(n);
+      if (gTyp != LR_TY_STR) { nicht("PrintStr ohne Zeichenkette"c, n); }
+      PrintStr(s as pchar); gTyp := LR_TY_VOID; return 0;
+    }
+    if (istName(n, "Print"c) || istName(n, "PrintLn"c)) {
+      var w: int64 := einArg(n);
+      druckeWert(w, gTyp, n);
+      if (sl(n) == 7) { PrintStr("\n"c); }
+      gTyp := LR_TY_VOID; return 0;
+    }
+    if (istName(n, "exit"c)) { exit(einArg(n) & 255); }
+    nicht("Builtin oder importierte Funktion"c, n);
+  }
+
+  if (c3(fd) >= 0) { nicht("generische Funktion"c, fd); }
+  if (iv(fd) != 0 || c2(fd) < 0) { nicht("Funktion mit Attribut oder ohne Rumpf"c, fd); }
+  if (gTiefe >= LR_MAXTIEFE) { nicht("Rekursionstiefe"c, n); }
+
+  // erst alle Argumente (links nach rechts) im Rahmen des Aufrufers
+  var werteP: int64 := alloc(64 * 8);
+  var typP: int64 := alloc(64 * 8);
+  var p: int64 := c0(fd);
+  var a: int64 := c0(n);
+  var z: int64 := 0;
+  while (p >= 0) {
+    if (a < 0 || art(a) == NK_NAMED_ARG || z >= 64) { nicht("Argumentliste"c, n); }
+    if (iv(p) != 0 && iv(p) != PARAM_FLAG_CON) { nicht("Parameter mit Zusatz"c, p); }
+    var pt: int64 := typVon(c0(p));
+    var av: int64 := werte(a);
+    poke64(werteP + z * 8, anpassen(av, gTyp, pt, a));
+    poke64(typP + z * 8, pt);
+    z := z + 1;
+    p := nachf(p);
+    a := nachf(a);
+  }
+  if (a >= 0) { nicht("zu viele Argumente"c, n); }
+
+  var altBasis: int64 := symBasis;
+  var altAnz: int64 := symAnz;
+  var altRet: int64 := gRetTyp;
+  gRetTyp := LR_TY_VOID;
+  if (c1(fd) >= 0) { gRetTyp := typVon(c1(fd)); }
+  p := c0(fd);
+  var j: int64 := 0;
+  symBasis := symAnz;
+  while (j < z) {
+    neuSym(sv(p), sl(p), peek64(typP + j * 8), peek64(werteP + j * 8), 0);
+    p := nachf(p);
+    j := j + 1;
+  }
+  gTiefe := gTiefe + 1;
+  gRet := 0;
+  fuehre(c2(fd));
+  gTiefe := gTiefe - 1;
+  if (gSig != 0 && gSig != LR_SIG_RET) { nicht("break/continue ausserhalb einer Schleife"c, fd); }
+  if (gRetTyp != LR_TY_VOID && gSig != LR_SIG_RET) { nicht("Funktionsende ohne return"c, fd); }
+  gSig := 0;
+  symBasis := altBasis;
+  symAnz := altAnz;
+  gTyp := gRetTyp;
+  gRetTyp := altRet;
+  return gRet;
+}
+
+fn werte(n: int64): int64 {
+  if (n < 0) { nicht("fehlender Ausdruck"c, -1); }
+  var k: int64 := art(n);
+  if (k == NK_LIT_INT)  { gTyp := LR_TY_I64; return iv(n); }
+  if (k == NK_LIT_BOOL) { gTyp := LR_TY_BOOL; return iv(n); }
+  if (k == NK_LIT_CHAR) { gTyp := LR_TY_CHAR; return iv(n); }
+  if (k == NK_LIT_STR)  { gTyp := LR_TY_STR; return literal(n); }
+  if (k == NK_IDENT || k == NK_FIELD || k == NK_INDEX) {
+    var p: int64 := platz(n);
+    gTyp := gPlatzTyp;
+    return peek64(p);
+  }
+  if (k == NK_BINOP) { return binop(n); }
+  if (k == NK_UNOP) {
+    var v: int64 := werte(c0(n));
+    if (iv(n) == TK_MINUS && istGanz(gTyp)) { gTyp := LR_TY_I64; return 0 - v; }
+    if (iv(n) == TK_BITNOT && istGanz(gTyp)) { gTyp := LR_TY_I64; return v ^ -1; }
+    if (iv(n) == TK_NOT && gTyp == LR_TY_BOOL) { return v ^ 1; }
+    nicht("unaerer Operator"c, n);
+  }
+  if (k == NK_CAST) {
+    if (iv(n) != 0) { nicht("as?"c, n); }
+    var x: int64 := werte(c0(n));
+    var von: int64 := gTyp;
+    var nach: int64 := typVon(c1(n));
+    if (!(istGanz(von) || von == LR_TY_BOOL) || !(istGanz(nach) || nach == LR_TY_BOOL)) { nicht("Umwandlung"c, n); }
+    gTyp := nach;
+    return kuerze(x, nach);
+  }
+  if (k == NK_CALL) { return aufruf(n); }
+  nicht("Ausdruck"c, n);
+  return 0;
+}
+
+fn bedingung(n: int64): bool {
+  var v: int64 := werte(n);
+  if (gTyp != LR_TY_BOOL && !istGanz(gTyp)) { nicht("Bedingung dieses Typs"c, n); }
+  return v != 0;
+}
+
+// ── Anweisungen ──────────────────────────────────────────────────────────
+fn deklariere(n: int64) {
+  var istCon: bool := art(n) == NK_CON_DECL;
+  var zusatz: int64 := 0;
+  if (!istCon) { zusatz := iv(n); }
+  if (zusatz != 0 && zusatz != VAR_FLAG_READONLY) { nicht("Variable mit Zusatz"c, n); }
+  var t: int64 := 0;
+  if (c0(n) >= 0) { t := typVon(c0(n)); }
+  var w: int64 := 0;
+  var ini: int64 := c1(n);
+  if (ini < 0) {
+    if (t == 0) { nicht("Variable ohne Typ und Startwert"c, n); }
+    w := nullWert(t);
+  } else if (art(ini) == NK_ARRAY_LIT) {
+    if (t == 0 || tyKind[t] != LR_K_FELD || iv(ini) != 0) { nicht("Feldliteral"c, n); }
+    w := nullWert(t);
+    var e: int64 := c0(ini);
+    var i: int64 := 0;
+    while (e >= 0) {
+      if (i >= tyLen[t]) { nicht("Feldliteral zu lang"c, n); }
+      var ev: int64 := werte(e);
+      poke64(w + i * 8, anpassen(ev, gTyp, tyElem[t], e));
+      e := nachf(e);
+      i := i + 1;
+    }
+    if (i != tyLen[t]) { nicht("Feldliteral kuerzer als das Feld"c, n); }
+  } else {
+    var v: int64 := werte(ini);
+    if (t == 0) {
+      t := gTyp;
+      if (tyKind[t] == LR_K_FELD) { nicht("Feld ohne Typangabe"c, n); }
+    }
+    w := anpassen(v, gTyp, t, n);
+  }
+  var ro: int64 := 0;
+  if (istCon || zusatz != 0) { ro := 1; }
+  neuSym(sv(n), sl(n), t, w, ro);
+}
+
+fn zuweisen(n: int64) {
+  var ziel: int64 := c0(n);
+  var quelle: int64 := c1(n);
+  // #20.3: erst der Wert, dann der Index
+  if (iv(n) == ASSIGN_VERBUND && art(ziel) == NK_INDEX) {
+    var ixk: int64 := art(c1(ziel));
+    if (ixk != NK_LIT_INT && ixk != NK_IDENT) { nicht("Verbundzuweisung mit berechnetem Index"c, n); }
+  }
+  var v: int64 := werte(quelle);
+  var tv: int64 := gTyp;
+  var p: int64 := platz(ziel);
+  if (art(ziel) == NK_IDENT && symRO[suche(ziel)] != 0) { nicht("Zuweisung an schreibgeschuetzte Variable"c, n); }
+  poke64(p, anpassen(v, tv, gPlatzTyp, n));
+}
+
+// Schleifenrumpf; true = Schleife verlassen
+fn rumpfEnde(): bool {
+  if (gSig == LR_SIG_BREAK) { gSig := 0; return true; }
+  if (gSig == LR_SIG_CONT) { gSig := 0; return false; }
+  return gSig == LR_SIG_RET;
+}
+
+fn zaehlschleife(n: int64) {
+  var anfang: int64 := werte(c0(n));
+  if (!istGanz(gTyp)) { nicht("Schleifengrenze"c, n); }
+  var marke: int64 := symAnz;
+  var s: int64 := symAnz;
+  neuSym(sv(n), sl(n), LR_TY_I64, anfang, 0);
+  var schritt: int64 := 1;
+  var runter: bool := false;
+  var excl: bool := art(n) == NK_FOR_RANGE;
+  if (!excl) {
+    runter := iv(n) == 1;
+    if (c3(n) >= 0) {
+      if (art(c3(n)) != NK_LIT_INT) { nicht("step ohne Literal"c, n); }
+      schritt := iv(c3(n));
+      if (schritt <= 0) { nicht("step <= 0"c, n); }
+    }
+  }
+  while (true) {
+    // die Grenze wird je Durchlauf ausgewertet (gemessen, ebnf.md schweigt)
+    var g: int64 := werte(c1(n));
+    var i: int64 := peek64(symWert + s * 8);
+    if (excl) { if (i >= g) { break; } }
+    else if (runter) { if (i < g) { break; } }
+    else { if (i > g) { break; } }
+    fuehre(c2(n));
+    if (rumpfEnde()) { break; }
+    i := peek64(symWert + s * 8);
+    var j: int64 := i + schritt;
+    if (runter) { j := i - schritt; }
+    // Umlauf am Rand des Wertebereichs ist nicht festgelegt
+    if ((runter && j > i) || (!runter && j < i)) { nicht("undefiniert: Schleifenzaehler laeuft um"c, n); }
+    poke64(symWert + s * 8, j);
+  }
+  symAnz := marke;
+}
+
+fn schalter(n: int64) {
+  var v: int64 := werte(c0(n));
+  if (!istGanz(gTyp)) { nicht("switch ohne Ganzzahl"c, n); }
+  var f: int64 := c1(n);
+  var sonst: int64 := -1;
+  var treffer: int64 := -1;
+  while (f >= 0 && treffer < 0) {
+    if (iv(f) != 0) { sonst := f; }
+    else {
+      var w: int64 := werte(c0(f));
+      if (w == v) { treffer := f; }
+    }
+    f := nachf(f);
+  }
+  if (treffer < 0) { treffer := sonst; }
+  if (treffer >= 0) {
+    fuehre(c1(treffer));
+    if (gSig == LR_SIG_BREAK) { gSig := 0; }
+  }
+}
+
+fn fuehre(n: int64) {
+  if (n < 0) { return; }
+  var k: int64 := art(n);
+  if (k == NK_BLOCK) {
+    var marke: int64 := symAnz;
+    var s: int64 := c0(n);
+    while (s >= 0 && gSig == 0) { fuehre(s); s := nachf(s); }
+    symAnz := marke;
+    return;
+  }
+  if (k == NK_VAR_DECL || k == NK_CON_DECL) { deklariere(n); return; }
+  if (k == NK_ASSIGN) { zuweisen(n); return; }
+  if (k == NK_EXPR_STMT) { werte(c0(n)); return; }
+  if (k == NK_IF) {
+    if (bedingung(c0(n))) { fuehre(c1(n)); } else { fuehre(c2(n)); }
+    return;
+  }
+  if (k == NK_WHILE) {
+    if (c2(n) >= 0) { nicht("while limit"c, n); }
+    while (bedingung(c0(n))) {
+      fuehre(c1(n));
+      if (rumpfEnde()) { break; }
+    }
+    return;
+  }
+  if (k == NK_REPEAT_UNTIL) {
+    if (c2(n) >= 0) { nicht("repeat limit"c, n); }
+    while (true) {
+      fuehre(c0(n));
+      if (rumpfEnde()) { break; }
+      if (bedingung(c1(n))) { break; }
+    }
+    return;
+  }
+  if (k == NK_FOR || k == NK_FOR_RANGE) { zaehlschleife(n); return; }
+  if (k == NK_FOR_C) {
+    var m: int64 := symAnz;
+    var ini: int64 := c0(n);
+    var a: int64 := werte(c1(ini));
+    if (!istGanz(gTyp)) { nicht("Schleifenstart"c, n); }
+    neuSym(sv(ini), sl(ini), LR_TY_I64, a, 0);
+    while (true) {
+      if (c1(n) >= 0 && !bedingung(c1(n))) { break; }
+      fuehre(c3(n));
+      if (rumpfEnde()) { break; }
+      fuehre(c2(n));
+    }
+    symAnz := m;
+    return;
+  }
+  if (k == NK_SWITCH) { schalter(n); return; }
+  if (k == NK_BREAK) { gSig := LR_SIG_BREAK; return; }
+  if (k == NK_CONTINUE) { gSig := LR_SIG_CONT; return; }
+  if (k == NK_RETURN) {
+    gRet := 0;
+    if (c0(n) >= 0) {
+      var v: int64 := werte(c0(n));
+      if (gRetTyp == LR_TY_VOID) { nicht("return mit Wert ohne Rueckgabetyp"c, n); }
+      gRet := anpassen(v, gTyp, gRetTyp, n);
+    }
+    gSig := LR_SIG_RET;
+    return;
+  }
+  if (k == NK_ASSERT) {
+    if (!bedingung(c0(n))) { abbruch("assertion failed\n"c); }
+    return;
+  }
+  if (k == NK_PANIC) {
+    var t: int64 := werte(c0(n));
+    if (gTyp != LR_TY_STR) { nicht("panic ohne Zeichenkette"c, n); }
+    abbruch(t as pchar);
+  }
+  nicht("Anweisung"c, n);
+}
+
+// ── Module ───────────────────────────────────────────────────────────────
+fn lade(kopf: int64) {
+  // erst Typen und Funktionen: sie duerfen vor der Deklaration benutzt werden
+  var n: int64 := kopf;
+  while (n >= 0) {
+    var k: int64 := art(n);
+    if (k == NK_FUNC_DECL) {
+      if (fnAnz >= LR_MAXFN) { nicht("zu viele Funktionen"c, n); }
+      fnKnoten[fnAnz] := n;
+      fnAnz := fnAnz + 1;
+    } else if (k == NK_STRUCT_DECL || (k == NK_TYPE_DECL && iv(n) == STRUCT_FLAG_ISSTRUCT && c1(n) < 0 && c0(n) >= 0 && art(c0(n)) == NK_FIELD_DECL)) {
+      if (tdAnz >= 512) { nicht("zu viele Structs"c, n); }
+      tdKnoten[tdAnz] := n;
+      tdTyp[tdAnz] := 0;
+      tdAnz := tdAnz + 1;
+    } else if (k != NK_VAR_DECL && k != NK_CON_DECL) {
+      nicht("Deklaration auf Modulebene"c, n);
+    }
+    n := nachf(n);
+  }
+  n := kopf;
+  while (n >= 0) {
+    if (art(n) == NK_VAR_DECL || art(n) == NK_CON_DECL) {
+      // berechnete Startwerte globaler Variablen sind nicht festgelegt (#1164)
+      var ini: int64 := c1(n);
+      if (ini >= 0 && art(ini) == NK_UNOP && iv(ini) == TK_MINUS) { ini := c0(ini); }
+      if (ini >= 0 && art(ini) != NK_LIT_INT && art(ini) != NK_LIT_BOOL && art(ini) != NK_LIT_CHAR) { nicht("globaler Startwert ohne Literal"c, n); }
+      deklariere(n);
+      symGlobal := symAnz;
+    }
+    n := nachf(n);
+  }
+  symBasis := symAnz;
+}
+
+fn main(argc: int64, argv: pchar): int64 {
+  var datei: pchar := 0 as pchar;
+  var i: int64 := 1;
+  while (i < argc) {
+    var a: pchar := peek64(argv + i * 8) as pchar;
+    if (gleich(a as int64, StrLen(a), "--runtime-checks"c as int64, 16)) { rtChecks := 1; }
+    else { datei := a; }
+    i := i + 1;
+  }
+  if (datei == 0 as pchar) { EPrintStr("Aufruf: lyxref [--runtime-checks] datei.lyx\n"c); return LR_RC_FRONTEND; }
+  var quelle: pchar := FileReadAll(datei);
+  if (quelle == 0 as pchar) { EPrintStr("lyxref: Datei nicht lesbar\n"c); return LR_RC_FRONTEND; }
+
+  var parser: Parser := new Parser();
+  parser.Init(quelle, StrLen(quelle));
+  var wurzel: int64 := parser.Parse();
+  if (parser.hadError != 0) { frontendAb(); }
+  nodes := parser.nodes;
+  src := quelle as int64;
+
+  // Importe gehoeren nicht zu Stufe 1 -- vor sema, die sie sonst laedt
+  var d: int64 := wurzel;
+  while (d >= 0) {
+    if (art(d) == NK_IMPORT) { nicht("import"c, d); }
+    d := nachf(d);
+  }
+
+  var sema: Sema := new Sema();
+  var qlen: int64 := StrLen(quelle);
+  sema.Init(quelle, qlen, parser.nodes, parser.nodeCount, parser.toks);
+  sema.SetMuTab(parser.muTab, parser.muCount);
+  sema.gtRoot := parser;
+  sema.gtRootAktiv := 1;
+  // Hinweise und Fehler von sema gehoeren nicht in die Ausgabe des Programms
+  // (die stderr-Bytes werden verglichen); die Meldung selbst zeigt lyxc.
+  var altOut: int64 := sys_dup(1);
+  var altErr: int64 := sys_dup(2);
+  var nul: int64 := open("/dev/null"c, 1, 0);
+  sys_dup2(nul, 1);
+  sys_dup2(nul, 2);
+  var semaRc: int64 := sema.Check(wurzel);
+  sys_dup2(altOut, 1);
+  sys_dup2(altErr, 2);
+  close(altOut);
+  close(altErr);
+  close(nul);
+  if (semaRc != 0) { frontendAb(); }
+  nodes := parser.nodes;
+
+  // Typtabelle: die festen Skalare belegen 0..12
+  tyAnz := 13;
+  symWert := alloc(LR_MAXSYM * 8);
+  lade(wurzel);
+  var j: int64 := 0;
+  while (j < fnAnz) {
+    var f: int64 := fnKnoten[j];
+    if (istName(f, "main"c)) {
+      if (c0(f) >= 0 || c3(f) >= 0 || iv(f) != 0) { nicht("main mit Parametern oder Attribut"c, f); }
+      gRetTyp := LR_TY_I64;
+      gSig := 0;
+      fuehre(c2(f));
+      exit(gRet & 255);
+    }
+    j := j + 1;
+  }
+  nicht("kein main"c, -1);
+  return LR_RC_NICHT;
+}
