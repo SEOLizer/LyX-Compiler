@@ -166,6 +166,23 @@ ab() { # name deklaration meldung
   elif grep -q "$3" "$T/$1.log"; then ok "$1: abgewiesen"
   else nok "$1: $(grep -m1 error "$T/$1.log")"; fi
 }
+# Gegenseite: Aliase, die KEIN Struct benennen, bleiben auf jedem Ziel zulaessig.
+cat > "$T/frei.lyx" <<'EOL'
+type B = struct { a: int64; };
+type H = int64;
+type F = fn(int64): int64;
+@cap(system.ffi)
+extern fn gp(p: ^B): int64 link "l.so";
+@cap(system.ffi)
+extern fn dp(p: ^H, q: H): H link "l.so";
+@cap(system.ffi)
+extern fn ap(f: F): H link "l.so";
+fn main(): int64 { return 0; }
+EOL
+for z in x86_64 arm64 riscv64; do
+  if (cd "$T" && "$LYXC" --target=$z --std-path="$ROOT" frei.lyx -o frei) >"$T/frei.log" 2>&1; then ok "$z: Nicht-Struct-Aliase uebersetzen"
+  else nok "$z: $(grep -m1 error "$T/frei.log")"; fi
+done
 ab alias 'type R = struct { a: int64; }; type S = R;' "Typalias" R
 ab methode 'type S = struct { a: int64; fn m(): int64 { return 1; } };' "#3551"
 ab layout 'struct S { a: int8; b: int8; };' "C-Layout"
