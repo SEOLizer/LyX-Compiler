@@ -708,7 +708,7 @@ Type                = PrimaryType [ "?" ] ;
 
 PrimaryType         = BuiltinType
                     | GenericTypeRef
-                    | Ident
+                    | [ Ident "." ] Ident
                     | ArrayType
                     | ParallelArrayType
                     | TensorType
@@ -753,7 +753,10 @@ BaseIntType         = "int8"  | "i8"
    Import-Alias, nicht ueber den Modulnamen. `import std.math as m;` legt die
    Unit in einen eigenen Namensraum; ihre Symbole heissen dann `m.Clamp64(...)`
    und sind UNQUALIFIZIERT NICHT mehr sichtbar. Ohne Alias bleibt es beim
-   flachen Namensraum.
+   flachen Namensraum. Ein Typ aus der Unit steht genauso: `var t: m.T` (#3634).
+   Der Name muss unter dem Alias existieren; `Unitname.T` ohne Alias ist laut
+   abgewiesen, und ein Typname, den zwei Units tragen, ist ebenfalls laut
+   abgewiesen (der Codegen bindet Typen nach dem Namen).
 
    `Modul::Name` ist weiterhin ungueltig, und auch `std.math.Clamp64(...)` ist
    es -- ein Punktpfad bezeichnet eine Datei, keinen Namensraum. Bis 1.0.18E
