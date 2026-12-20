@@ -3,6 +3,7 @@
 # Speichermangel und bricht mit gesetztem AllocAbbruchBeiMangel() AUCH auf den
 # Zielen ab, die kein EPrint/exit haben (i386, arm32, wasm32, arm64 ...).
 #
+# Ziele: x86-64, i386, arm32, arm64 (qemu), win64 (wine).
 # Gemessen wird die Wirkung am Erzeugnis: Ausgabe (Meldung), Rueckgabe und Exit-Code.
 #   mit AllocAbbruchBeiMangel:  Meldung mit Groesse, rc != 0 (laut), keine Ausgabe danach
 #   ohne:                       Meldung, Ausgabe 0, rc 0 (Fehlerwert, Aufrufer prueft)
@@ -53,12 +54,13 @@ lauf() { # ziel emu name -> setzt AUS, RC
   ERR="$(cat "$TMP/err.txt")"
 }
 
-for ziel in x86 i386 arm32 arm64; do
+for ziel in x86 i386 arm32 arm64 win64; do
   case "$ziel" in
     x86)   emu="";;
     i386)  emu="$(command -v qemu-i386 || true)";;
     arm32) emu="$(command -v qemu-arm || true)";;
     arm64) emu="$QEMU_ARM64";;
+    win64) emu="$(command -v wine || true)";;
   esac
   [ "$ziel" = x86 ] || [ -n "$emu" ] || { echo "HINWEIS: kein Emulator fuer $ziel, uebersprungen"; continue; }
   if [ "$ziel" = x86 ]; then tgt=x86; else tgt="$ziel"; fi
