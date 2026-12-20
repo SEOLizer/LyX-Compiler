@@ -64,6 +64,23 @@ if command -v "$Q" >/dev/null 2>&1 && "$LYXC" "$TMP/push.lyx" --target=arm64 --s
     # die Anlage rundet auf 16; freigegeben wird cap*24+16
     [ -n "$u" ] && [ $((m - u)) -ge 0 ] && [ $((m - u)) -lt 16 ] && ok "arm64 push gibt die volle Laenge zurueck" || no "arm64 push: belegt $m, frei $u"
 else echo "SKIP arm64 push"; fi
+# verschachteltes Struct: kein Teil-munmap (Block bleibt), Werte stimmen
+sed 's/^type S = .*$/type I = struct { x: int64; y: int64; };\ntype S = struct { a: int64; i: I; };/' "$TMP/push.lyx" > "$TMP/nest.lyx"
+if command -v "$Q" >/dev/null 2>&1 && "$LYXC" "$TMP/nest.lyx" --target=arm64 --std-path="$ROOT" -o "$TMP/ne" >"$TMP/log" 2>&1; then
+    "$Q" -strace "$TMP/ne" > "$TMP/st" 2>&1
+    z="$(grep 'mmap(NULL,' "$TMP/st" | tail -1)"
+    m="$(echo "$z" | grep -o 'mmap(NULL,[0-9]*' | cut -d, -f2)"
+    a="$(echo "$z" | grep -o '0x[0-9a-f]*$')"
+    u="$(grep -o "munmap($a,[0-9]*" "$TMP/st" | tail -1 | cut -d, -f2)"
+    # der letzte Block bleibt ganz liegen oder geht ganz zurueck
+    [ -n "$a" ] && { [ -z "$u" ] || [ $((m - u)) -lt 16 ]; } && ok "arm64 verschachtelt: keine Teilfreigabe" || no "arm64 verschachtelt: belegt $m, frei $u"
+else echo "SKIP arm64 verschachtelt"; fi
+# Bindung eines inline liegenden Klassen-Elements wird abgewiesen, Struct und Kopie nicht
+printf 'type K = class { a: int64; b: int64; };\nfn main(): int64 { var arr: K[] := new K[2]; var w: K := new K(); w := arr[0]; return 0; }\n' > "$TMP/bind.lyx"
+if "$LYXC" "$TMP/bind.lyx" --std-path="$ROOT" -o "$TMP/bi" >"$TMP/log" 2>&1; then no "w := arr[0] angenommen"
+elif grep -q '#3798' "$TMP/log"; then ok "w := arr[0] gemeldet"; else no "w := arr[0]: andere Meldung"; fi
+printf 'type S = struct { a: int64; b: int64; };\ntype K = class { a: int64; b: int64; };\nfn main(): int64 { var s: S[] := new S[2]; var t: S; t := s[0]; var arr: K[] := new K[2]; arr[0].a := 5; arr[1] := arr[0]; var z: K := arr[1]; var v: int64 := z.a; PrintLn(v); return 0; }\n' > "$TMP/kop.lyx"
+if "$LYXC" "$TMP/kop.lyx" --std-path="$ROOT" -o "$TMP/ko" >"$TMP/log" 2>&1 && [ "$("$TMP/ko")" = 5 ]; then ok "Kopierformen bleiben"; else no "Kopierformen"; fi
 lauf x86_64 ""
 lauf arm64 "${QEMU_ARM64:-qemu-aarch64}"
 lauf riscv64 "${QEMU_RISCV64:-qemu-riscv64}"
