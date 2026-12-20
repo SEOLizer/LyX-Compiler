@@ -1,7 +1,7 @@
 # Gegenstelle fuer tests/quic_3417_test.sh (#3417): aioquic-Echo-Server.
 # Aufruf: quic_3417_server.py <verzeichnis> <modus>
 # Schreibt ca.der/fremd.der nach <verzeichnis>, meldet "PORT n" und je Ereignis
-# eine Zeile. Modus: any | aes128 | aes256 | chacha | verlust | falschid | kein0rtt
+# eine Zeile. Modus: any | aes128 | aes256 | chacha | verlust | korrupt | falschid | kein0rtt
 import asyncio, datetime, random, sys
 
 from aioquic.asyncio import QuicConnectionProtocol, serve
@@ -73,7 +73,8 @@ class Echo(QuicConnectionProtocol):
 
 
 class Verlust(asyncio.DatagramProtocol):
-    """Reicht Datagramme weiter und verwirft in beide Richtungen jedes fuenfte."""
+    """Reicht Datagramme weiter; verwirft ("verlust") bzw. verfaelscht
+    ("korrupt") in beide Richtungen jedes fuenfte."""
 
     def __init__(self, ziel):
         self.ziel, self.auf, self.klient, self.n = ziel, None, None, [0, 0]
@@ -81,16 +82,21 @@ class Verlust(asyncio.DatagramProtocol):
     def connection_made(self, t):
         self.t = t
 
-    def _weiter(self, richtung):
+    def _weiter(self, richtung, data):
         self.n[richtung] += 1
-        if self.n[richtung] % 5 == 2:
-            melde("verworfen", richtung)
-            return False
-        return True
+        if self.n[richtung] % 5 != 2:
+            return data
+        if MODUS == "korrupt":
+            melde("verfaelscht", richtung)
+            i = random.randrange(len(data) // 2, len(data))
+            return data[:i] + bytes([data[i] ^ 0x40]) + data[i + 1:]
+        melde("verworfen", richtung)
+        return None
 
     def datagram_received(self, data, addr):
         self.klient = addr
-        if self._weiter(0):
+        data = self._weiter(0, data)
+        if data:
             self.auf.sendto(data)
 
 
@@ -99,7 +105,8 @@ class Rueck(asyncio.DatagramProtocol):
         self.vorn = vorn
 
     def datagram_received(self, data, addr):
-        if self.vorn._weiter(1):
+        data = self.vorn._weiter(1, data)
+        if data:
             self.vorn.t.sendto(data, self.vorn.klient)
 
 
@@ -121,7 +128,7 @@ async def main():
                          session_ticket_handler=lambda t: tickets.__setitem__(t.ticket, t),
                          session_ticket_fetcher=holen)
     port = server._transport.get_extra_info("sockname")[1]
-    if MODUS == "verlust":
+    if MODUS in ("verlust", "korrupt"):
         loop = asyncio.get_running_loop()
         vorn = Verlust(port)
         t, _ = await loop.create_datagram_endpoint(lambda: vorn, local_addr=("127.0.0.1", 0))

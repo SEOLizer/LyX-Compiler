@@ -389,7 +389,12 @@ pub fn QUICBuildConnectionClose(errorCode: int64, reason: pchar): int64 {   // #
 // Paketschutz je Cipher-Suite (RFC 9001 5) -- Primitive aus std.crypto
 // ============================================================================
 
-fn _qHashLen(suite: int64): int64 { if (suite == 0x1302) { return 48; } return 32; }
+fn _qHashLen(suite: int64): int64 {
+  if (suite == 0x1301 || suite == 0x1303) { return 32; }
+  if (suite == 0x1302) { return 48; }
+  panic("QUIC: unbekannte Cipher-Suite");
+  return 0;
+}
 
 fn _qKeyLen(suite: int64): int64 {
   if (suite == 0x1301) { return 16; }
@@ -402,6 +407,7 @@ fn _qKeyLen(suite: int64): int64 {
 fn _qHpPlan(suite: int64, hp: int64, rk240: int64) {
   if (suite == 0x1301) { AES128KeyExpand(hp as pchar, rk240 as pchar); }
   else if (suite == 0x1302) { AES256KeyExpand(hp as pchar, rk240 as pchar); }
+  else if (suite != 0x1303) { panic("QUIC: unbekannte Cipher-Suite"); }
 }
 
 // Maske aus 16 Byte Muster: AES-ECB (5.4.3) bzw. ChaCha20 (5.4.4).
@@ -413,8 +419,8 @@ fn _qMaske(suite: int64, hp: int64, rk: int64, muster: int64, out5: int64) {
   } else {
     var i: int64 := 0;
     while (i < 16) { poke8(blk + i, peek8(muster + i)); i += 1; }
-    var runden: int64 := 10;
-    if (suite == 0x1302) { runden := 14; }
+    var runden: int64 := 14;
+    if (_qKeyLen(suite) == 16) { runden := 10; }
     AESEncryptBlockWithKey(blk as pchar, rk as pchar, runden);
   }
   var k: int64 := 0;
@@ -699,8 +705,13 @@ con Q_DATAGRAMM:  int64 := 1200;
 con Q_STUECK:     int64 := 1100;    // Nutzdaten je CRYPTO-/STREAM-Frame
 con Q_CRX:        int64 := 16384;   // CRYPTO-Empfang je Ebene
 con Q_CTX:        int64 := 8192;    // CRYPTO-Sendung je Ebene
+con Q_TLSAUS:     int64 := 8448;    // eine Nachricht bis Q_CTX samt Stufe
 con Q_MAXDATEN:   int64 := 524288;
 con Q_PTO_MS:     int64 := 200;
+// RFC 9001 6.6: AES-GCM hoechstens 2^23 Pakete je Schluessel. Erneuert wird bei
+// der Haelfte; gelingt das nicht, endet die Verbindung mit AEAD_LIMIT_REACHED.
+con Q_AEAD_ERNEUERN: int64 := 4194304;
+con Q_AEAD_GRENZE:   int64 := 8388608;
 
 type QSchluessel = class {
   suite: int64;
@@ -769,6 +780,7 @@ type QV = class {
   fruehZustand: int64; // 0 nicht angeboten, 1 laeuft, 2 angenommen, 3 abgelehnt
   mAlt: int64; mStream: int64; mStreams: int64;   // gemerkte Grenzen (0-RTT)
   paket: int64; klar: int64; rahmen: int64;       // Kratzpuffer
+  tlsAus: int64;                                   // Ausgabe von std.net.tls13
 };
 
 // Fehlerwerte in QUICConn.rc
@@ -1302,16 +1314,16 @@ fn _qTls(v: QV) {
     }
     var rc: int64 := TlsSchritt(v.tls);
     // Ausgabe: [Stufe][Handschlagnachricht]*
-    var aus: int64 := v.paket;
+    var aus: int64 := v.tlsAus;
     var rest: int64 := 0;
     var m: int64 := 1;
     while (m > 0) {
-      m := TlsAusgabe(v.tls, aus + rest, 2048 - rest);
+      m := TlsAusgabe(v.tls, aus + rest, Q_TLSAUS - rest);
       rest += m;
       var p: int64 := 0;
       while (rest - p >= 5) {
         var hl: int64 := 4 + (peek8(aus + p + 2) << 16) + (peek8(aus + p + 3) << 8) + peek8(aus + p + 4);
-        if (hl > 2000) { _qProtokoll(v, QUIC_ERR_INTERNAL_ERROR); return; }
+        if (hl > Q_CTX) { _qProtokoll(v, QUIC_ERR_CRYPTO_BUFFER_EXCEEDED); return; }
         if (rest - p < 1 + hl) { break; }
         var te: QEbene := _qEbene(v, peek8(aus + p));
         if (te.txLen + hl > Q_CTX) { _qProtokoll(v, QUIC_ERR_CRYPTO_BUFFER_EXCEEDED); return; }
@@ -1600,6 +1612,19 @@ fn _qRahmen(v: QV, ebene: int64, b: int64, ende: int64) {
   if (elicit) { _qRaum(v, raum).ackOffen := 1; }
 }
 
+fn _qVnEcht(v: QV, b: int64, ende: int64): bool {
+  var p: int64 := 5;
+  if (peek8(b + p) != QUIC_CONN_ID_LEN || p + 1 + QUIC_CONN_ID_LEN >= ende) { return false; }
+  if (CTMemEqual(b + p + 1, v.scid, QUIC_CONN_ID_LEN) != -1) { return false; }
+  p += 1 + QUIC_CONN_ID_LEN;
+  p += 1 + peek8(b + p);
+  while (p + 4 <= ende) {
+    if (peek8(b + p) == 0 && peek8(b + p + 1) == 0 && peek8(b + p + 2) == 0 && peek8(b + p + 3) == 1) { return false; }
+    p += 4;
+  }
+  return true;
+}
+
 // Ein Paket ab b (ende = Datagrammende). Rueckgabe: Laenge des Pakets im
 // Datagramm, 0 = Rest verwerfen.
 fn _qPaket(v: QV, b: int64, ende: int64, klar: int64): int64 {
@@ -1612,6 +1637,9 @@ fn _qPaket(v: QV, b: int64, ende: int64, klar: int64): int64 {
   var scidLen: int64 := 0;
   if ((erstes & 128) != 0) {
     if (peek8(b + 1) == 0 && peek8(b + 2) == 0 && peek8(b + 3) == 0 && peek8(b + 4) == 0) {
+      // RFC 9000 6.2: nach dem ersten verarbeiteten Paket verwerfen, und
+      // ebenso, wenn die Liste unsere Version nennt. Nur mit unserer ID ernst.
+      if (v.dcidFest == 1 || !_qVnEcht(v, b, ende)) { return 0; }
       _qFehler(v, QUIC_CONN_ERR_NICHT_UNTERSTUETZT); v.zu := 1; return 0;
     }
     if (peek8(b + 1) != 0 || peek8(b + 2) != 0 || peek8(b + 3) != 0 || peek8(b + 4) != 1) { return 0; }
@@ -1728,6 +1756,10 @@ fn _qPumpe(v: QV, warteMs: int64) {
   _qTls(v);
   _qSpuelen(v);
   if (v.zu == 0) { _qZeit(v); }
+  if (v.zu == 0 && v.r2.naechste - v.phasePN >= Q_AEAD_ERNEUERN && !_qErneuern(v)
+      && v.r2.naechste - v.phasePN >= Q_AEAD_GRENZE - 1024) {
+    _qProtokoll(v, QUIC_ERR_AEAD_LIMIT_REACHED);
+  }
 }
 
 // ── Aufbau und Abbau ───────────────────────────────────────────────────────
@@ -1774,7 +1806,7 @@ fn _qNeu(ip: int64, port: int64, cfg: int64): QV {
   v.ptoMs := Q_PTO_MS; v.zuletzt := NowMs(); v.idleMs := 30000; v.empfangenUm := v.zuletzt;
   v.peerCode := 0 - 1; v.tlsAlert := 0 - 1; v.fruehZustand := 0;
   v.mAlt := 0; v.mStream := 0; v.mStreams := 0;
-  v.paket := _qNull(2048); v.klar := _qNull(2048); v.rahmen := _qNull(2048);
+  v.paket := _qNull(2048); v.klar := _qNull(2048); v.rahmen := _qNull(2048); v.tlsAus := _qNull(Q_TLSAUS);
   v.tls := TlsNeu(cfg);
   var sock: UDPSocket := UDPSocketNew();
   v.fd := sock.fd;
@@ -1824,7 +1856,7 @@ fn _qFrei(v: QV) {
   if (v.fd >= 0) { var sock: UDPSocket; sock.fd := v.fd; UDPSocketClose(sock); }
   free(v.dcid, 20); free(v.scid, 8); free(v.erstDcid, 8); free(v.tp, 128); free(v.peerTp, 1024);
   free(v.gesendet, Q_GESENDET * 64); free(v.s0, Q_STREAMS * 8);
-  free(v.paket, 2048); free(v.klar, 2048); free(v.rahmen, 2048);
+  free(v.paket, 2048); free(v.klar, 2048); free(v.rahmen, 2048); free(v.tlsAus, Q_TLSAUS);
   dispose v;
 }
 
@@ -2034,7 +2066,10 @@ pub fn QUICPump(conn: QUICConn, ms: int64) {
 // vor HANDSHAKE_DONE oder ehe ein Paket der laufenden Phase bestaetigt ist.
 pub fn QUICKeyUpdate(conn: QUICConn): bool {
   if (conn.connected == 0) { return false; }
-  var v: QV := _qvon(conn.h);
+  return _qErneuern(_qvon(conn.h));
+}
+
+fn _qErneuern(v: QV): bool {
   if (v.zu == 1 || v.bestaetigt == 0 || v.phaseBest == 0 || v.rxPhase != v.phase) { return false; }
   var tx: QSchluessel := _qsNaechste(v.e2.schreiben);
   _qsFrei(v.e2.schreiben);

@@ -88,6 +88,18 @@ srv "^verworfen" "Verlust: der Stoerer hat wirklich verworfen"
 chk gross 1 "Verlust: 200000 Byte bitgleich (Wiederholung)"
 chk stream2 1 "Verlust: zweiter Stream bitgleich"
 
+lauf korrupt x
+chk connected 1 "Verfaelschung (jedes 5. Datagramm): Handschlag"
+srv "^verfaelscht 0" "Verfaelschung: Richtung Server gestoert"
+srv "^verfaelscht 1" "Verfaelschung: Richtung Client gestoert"
+chk gross 1 "Verfaelschung: 200000 Byte bitgleich (verfaelschte Pakete verworfen)"
+chk stream2 1 "Verfaelschung: zweiter Stream bitgleich"
+
+lauf aes128 s
+chk gross 1 "ohne AES-Hardware: AES-128 bitgleich"
+lauf aes256 s
+chk gross 1 "ohne AES-Hardware: AES-256 bitgleich"
+
 lauf any x fremd
 chk connected 0 "fremde Vertrauenswurzel: abgewiesen"
 chk rc -303 "fremde Vertrauenswurzel: TLS-Fehler"
