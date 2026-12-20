@@ -33,8 +33,9 @@
 //   Rollen           Client und Server
 //   Cipher-Suites    TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384,
 //                    TLS_CHACHA20_POLY1305_SHA256
-//   Schluesseltausch X25519 und secp256r1, je Rolle ueber TlsConfigGruppen
-//                    waehlbar; passt der Anteil des Clients nicht, schickt
+//   Schluesseltausch X25519MLKEM768 (hybrid, quantenresistent, #3025),
+//                    X25519, secp256r1, secp384r1, je Rolle ueber
+//                    TlsConfigGruppen waehlbar; passt der Anteil des Clients nicht, schickt
 //                    der Server einen HelloRetryRequest
 //   Signaturen       ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256/384/512,
 //                    ed25519 — je mit eigener Signatur und Pruefung
@@ -84,6 +85,7 @@ import std.crypto.hkdf;
 import std.crypto.aesgcm;
 import std.crypto.chacha20poly1305;
 import std.crypto.x25519;
+import std.crypto.pqc.mlkem;
 import std.crypto.ec;
 import std.crypto.rand;
 import std.crypto.ct;
@@ -146,7 +148,7 @@ pub fn TlsFehlerText(rc: int64): pchar {
     if (rc == -1) { return "Record oder Handschlagnachricht nicht lesbar"c; }
     if (rc == -2) { return "Gegenseite bietet TLS 1.3 nicht an"c; }
     if (rc == -3) { return "keine gemeinsame Cipher-Suite"c; }
-    if (rc == -4) { return "keine gemeinsame Schluesselgruppe (nur X25519)"c; }
+    if (rc == -4) { return "keine gemeinsame Schluesselgruppe"c; }
     if (rc == -5) { return "Entschluesselung fehlgeschlagen (Tag falsch)"c; }
     if (rc == -6) { return "Zertifikatskette nicht gueltig"c; }
     if (rc == -7) { return "CertificateVerify falsch"c; }
@@ -173,6 +175,11 @@ con CS_CHACHA20_SHA256:     int64 := 0x1303;
 con GRP_X25519:    int64 := 0x001d;
 con GRP_SECP256R1: int64 := 0x0017;
 con GRP_SECP384R1: int64 := 0x0018;
+// Hybrid (draft-ietf-tls-ecdhe-mlkem, #3025). Anteil und Geheimnis sind
+// ML-KEM-768 ZUERST, X25519 danach -- umgekehrt zu std.crypto.pqc.hybrid.
+con GRP_X25519MLKEM768: int64 := 0x11EC;
+con KEM_CLIENT_LEN: int64 := 1216;   // ek 1184 || x25519 32
+con KEM_SERVER_LEN: int64 := 1120;   // ct 1088 || x25519 32
 // Die Bitmaske dafuer (C_GRUPPEN) definiert std.net.tls_config.
 
 // Record-Typen
@@ -341,8 +348,8 @@ con O_HS:   int64 := 67472;
 // Der Client muss sein ClientHello aufbewahren: der Transkript-Hash haengt an
 // der Cipher-Suite, und die kennt er erst mit dem ServerHello. Darum wird das
 // ClientHello hier abgelegt und erst danach in den Hash gegeben.
-con O_CH:   int64 := 92048;
-con B_CH:   int64 := 2048;
+con O_CH:   int64 := 137248;    // hinter dem Kopf-Anhang, siehe V_SIZE
+con B_CH:   int64 := 4096;      // ein Hybrid-Anteil allein hat 1216 Byte
 
 // Kratzspeicher der Verbindung. Nach TlsNeu wird NICHTS mehr belegt: jede
 // Funktion, die einen Zwischenpuffer braucht, nimmt ihr Stueck hier. Das
@@ -439,7 +446,6 @@ con B_CERT:   int64 := 8192;
 con V_EC_SK:      int64 := 130944;   // bis 48 Byte Skalar
 con V_EC_PK:      int64 := 130992;   // bis 97 Byte eigener Punkt
 con V_EC_PEER:    int64 := 131096;   // bis 97 Byte Punkt der Gegenseite
-con V_SHARED:     int64 := 131200;   // bis 48 Byte gemeinsames Geheimnis
 con V_SHAREDLEN:  int64 := 131248;   // dessen tatsaechliche Laenge
 con V_PEERALERT:  int64 := 131768;   // Alertnummer der Gegenseite, -1 = keiner
 con V_PEERALERTST: int64 := 131776;  // deren Stufe (1 warning, 2 fatal)
@@ -538,8 +544,14 @@ con Q_ALERT:   int64 := 40;   // erster eigener Alert, -1 = keiner
 con Q_GROESSE: int64 := 48;
 con EXT_QUIC_TP: int64 := 57;
 
-con V_SIZE:   int64 := 132352;
-con O_RSAKEY: int64 := 132352;
+// Hybrid-Austausch (#3025).
+con V_KEM_PK:   int64 := 132352;   // 1216 Byte eigener Anteil
+con V_KEM_DK:   int64 := 133568;   // 2400 Byte ML-KEM-Entschluesselungsschluessel
+con V_KEM_PEER: int64 := 135968;   // 1216 Byte Anteil der Gegenseite
+con V_SHARED:   int64 := 137184;   // bis 64 Byte gemeinsames Geheimnis
+// 137248..141343: ClientHello (O_CH).
+con V_SIZE:   int64 := 141344;
+con O_RSAKEY: int64 := 141344;
 
 pub fn TlsSpeicherBedarf(): int64 {
     // #2579: zwei X509-Saetze und ein OCSP-Satz. Der zweite Satz ist der
@@ -616,6 +628,9 @@ pub fn TlsFrei(c: int64): void {
     // Schluessel und Geheimnisse nicht im Speicher liegen lassen.
     SecureZero(c + V_SEC_HS, V_KOPF - V_SEC_HS);
     if (peek64(c + V_QUIC) != 0) { free(peek64(c + V_QUIC), Q_GROESSE); }
+    SecureZero(c + V_EC_SK, 48);
+    SecureZero(c + V_KEM_DK, 2400);
+    SecureZero(c + V_SHARED, 64);
     free(c, TlsSpeicherBedarf());
 }
 
@@ -1776,16 +1791,38 @@ fn suiteSetzen(c: int64, suite: int64): bool {
     return false;
 }
 
-// Erlaubte Gruppen der Konfiguration; 0 heisst alle drei.
-// Bit 0 = x25519, Bit 1 = secp256r1, Bit 2 = secp384r1.
+// Erlaubte Gruppen der Konfiguration; 0 heisst alle vier.
+// Bit 0 = x25519, Bit 1 = secp256r1, Bit 2 = secp384r1, Bit 3 = X25519MLKEM768.
 fn gruppenMaske(c: int64): int64 {
     var m: int64 := TlsCfgGruppen(peek64(c + V_CFG));
-    if (m == 0) { return 7; }
+    if (m == 0) { return 15; }
     return m;
 }
 
-// Laenge des key_share-Anteils einer Gruppe im Protokoll.
-fn gruppenRohLen(grp: int64): int64 { return TkGruppenRohLen(grp); }
+// Laenge des eigenen key_share-Anteils bzw. dessen der Gegenseite. Beim
+// Hybrid haengt sie an der Rolle, sonst sind beide gleich.
+fn gruppenEigenLen(c: int64, grp: int64): int64 {
+    if (grp == GRP_X25519MLKEM768) {
+        if (peek64(c + V_ROLLE) == 1) { return KEM_SERVER_LEN; }
+        return KEM_CLIENT_LEN;
+    }
+    return TkGruppenRohLen(grp);
+}
+
+fn gruppenPeerLen(c: int64, grp: int64): int64 {
+    if (grp == GRP_X25519MLKEM768) {
+        if (peek64(c + V_ROLLE) == 1) { return KEM_CLIENT_LEN; }
+        return KEM_SERVER_LEN;
+    }
+    return TkGruppenRohLen(grp);
+}
+
+// Wohin der Anteil der Gegenseite kommt -- EINE Stelle fuer beide Rollen.
+fn gruppenPeerZiel(c: int64, grp: int64): int64 {
+    if (grp == GRP_X25519MLKEM768) { return c + V_KEM_PEER; }
+    if (gruppenKurve(grp) >= 0) { return c + V_EC_PEER; }
+    return c + V_PEER_PK;
+}
 
 // Die Kurvenkennung von std.crypto.ec zur Gruppenkennung des Protokolls.
 // -1 heisst "keine Weierstrass-Kurve" (also x25519).
@@ -1801,8 +1838,12 @@ fn gruppenGeheimLen(grp: int64): int64 { return TkGruppenGeheimLen(grp); }
 // einem HelloRetryRequest oder handshake_failure, und die Gegenseite erfuhr
 // nicht, dass ihr Anteil kaputt war (16 Faelle in tlsfuzzers
 // test-tls13-ecdhe-curves, #2096).
-fn ksEintragPruefen(grp: int64, roh: int64, rohLen: int64): int64 {
-    if (rohLen != gruppenRohLen(grp)) { return E_PARAM; }
+fn ksEintragPruefen(c: int64, grp: int64, roh: int64, rohLen: int64): int64 {
+    if (rohLen != gruppenPeerLen(c, grp)) { return E_PARAM; }
+    // FIPS 203 §7.2: der Server MUSS den Kapselungsschluessel pruefen.
+    if (grp == GRP_X25519MLKEM768 && peek64(c + V_ROLLE) == 1) {
+        if (!MLKEMPublicKeyOk(roh, 3)) { return E_PARAM; }
+    }
     var kurve: int64 := gruppenKurve(grp);
     if (kurve >= 0) {
         // Unkomprimiert, also 0x04 || X || Y. Komprimierte Punkte sind in
@@ -1823,6 +1864,7 @@ fn gruppeErlaubt(c: int64, grp: int64): bool {
     if (grp == GRP_X25519) { return (m & 1) != 0; }
     if (grp == GRP_SECP256R1) { return (m & 2) != 0; }
     if (grp == GRP_SECP384R1) { return (m & 4) != 0; }
+    if (grp == GRP_X25519MLKEM768) { return (m & 8) != 0; }
     return false;
 }
 
@@ -1830,15 +1872,20 @@ fn gruppeErlaubt(c: int64, grp: int64): bool {
 // Gruppen durchprobieren — vorher stand die Reihenfolge an drei Stellen als
 // `while (wg < 2)` mit einer if-Kette, und eine neue Gruppe haette in alle
 // drei muessen.
-con GRP_ANZAHL: int64 := 3;
+con GRP_ANZAHL: int64 := 4;
 
-fn gruppeNachRang(i: int64): int64 { return TkGruppeNachRang(i); }
+// Hybrid zuerst; die klassischen Raenge teilt sich die Unit mit DTLS.
+fn gruppeNachRang(i: int64): int64 {
+    if (i == 0) { return GRP_X25519MLKEM768; }
+    return TkGruppeNachRang(i - 1);
+}
 
 // Eigenes Paar fuer die gewaehlte Gruppe erzeugen. Wird bei HRR ein zweites
 // Mal mit einer anderen Gruppe aufgerufen.
 fn gruppenPaar(c: int64): bool {
     var grp: int64 := peek64(c + V_GRUPPE);
     var kurve: int64 := gruppenKurve(grp);
+    if (grp == GRP_X25519MLKEM768) { return hybridPaar(c); }
     if (kurve >= 0) {
         var fb: int64 := EcFieldBytes(kurve);
         var x: int64 := pScr(c) + S_ECX;
@@ -1861,12 +1908,51 @@ fn gruppenPaar(c: int64): bool {
     return true;
 }
 
+// X25519MLKEM768: der Client erzeugt beide Schluesselpaare; der Server
+// kapselt gegen den bereits gelesenen Client-Anteil (V_KEM_PEER) und legt
+// ss_mlkem gleich in die erste Haelfte von V_SHARED.
+fn hybridPaar(c: int64): bool {
+    var seed: int64 := pScr(c) + S_K1;      // 128 Byte bis S_K3
+    var server: bool := peek64(c + V_ROLLE) == 1;
+    var xPos: int64 := 1184;
+    if (server) {
+        if (RandBytesExact(seed, 32) != 32) { return false; }
+        MLKEMEncapsulate(c + V_KEM_PEER, 3, seed, c + V_KEM_PK, c + V_SHARED);
+        xPos := 1088;
+    } else {
+        if (RandBytesExact(seed, 64) != 64) { return false; }
+        MLKEMKeyGen(seed, 3, c + V_KEM_PK, c + V_KEM_DK);
+    }
+    SecureZero(seed, 64);
+    if (RandBytesExact(seed, 32) != 32) { return false; }
+    X25519KeyGen(seed, c + V_EPH_PK, c + V_EPH_SK);
+    SecureZero(seed, 32);
+    var i: int64 := 0;
+    while (i < 32) {
+        poke8(c + V_KEM_PK + xPos + i, peek8(c + V_EPH_PK + i));
+        i += 1;
+    }
+    return true;
+}
+
+// Geheimnis = ss_mlkem || ss_x25519, unverarbeitet in den Key Schedule.
+fn hybridGeheimnis(c: int64): bool {
+    var xPos: int64 := 1184;                  // Server liest den Client-Anteil
+    if (peek64(c + V_ROLLE) != 1) {
+        MLKEMDecapsulate(c + V_KEM_DK, 3, c + V_KEM_PEER, c + V_SHARED);
+        xPos := 1088;
+    }
+    // Nullfall der X25519-Haelfte bricht ab wie bei der Gruppe x25519.
+    return X25519SharedSecret(c + V_EPH_SK, c + V_KEM_PEER + xPos, c + V_SHARED + 32);
+}
+
 // Laenge des eigenen oeffentlichen Anteils in der gewaehlten Gruppe.
 fn gruppenPkLen(c: int64): int64 {
-    return gruppenRohLen(peek64(c + V_GRUPPE));
+    return gruppenEigenLen(c, peek64(c + V_GRUPPE));
 }
 
 fn gruppenPk(c: int64): int64 {
+    if (peek64(c + V_GRUPPE) == GRP_X25519MLKEM768) { return c + V_KEM_PK; }
     if (gruppenKurve(peek64(c + V_GRUPPE)) >= 0) { return c + V_EC_PK; }
     return c + V_EPH_PK;
 }
@@ -1878,6 +1964,7 @@ fn gruppenGeheimnis(c: int64): bool {
     var grp0: int64 := peek64(c + V_GRUPPE);
     poke64(c + V_SHAREDLEN, gruppenGeheimLen(grp0));
     var kurve: int64 := gruppenKurve(grp0);
+    if (grp0 == GRP_X25519MLKEM768) { return hybridGeheimnis(c); }
     if (kurve >= 0) {
         if ((peek8(c + V_EC_PEER) & 0xFF) != 4) { return false; }
         var fb: int64 := EcFieldBytes(kurve);
@@ -2013,12 +2100,7 @@ fn clientHelloBauen(c: int64, zweites: bool): int64 {
     // Die ERLAUBNIS bleibt hier (sie haengt an der Vorgabe), die Byte
     // schreibt std.net.tls_kern. Uebergeben wird eine Maske in der
     // Rangfolge: Bit i gehoert zu Rang i.
-    var grMaske: int64 := 0;
-    var rg1: int64 := 0;
-    while (rg1 < GRP_ANZAHL) {
-        if (gruppeErlaubt(c, gruppeNachRang(rg1))) { grMaske := grMaske | (1 << rg1); }
-        rg1 := rg1 + 1;
-    }
+    var grMaske: int64 := gruppenMaske(c) & 15;
     p := TkExtSupportedGroups(buf, p, grMaske);
     // key_share: ein Anteil, in der Gruppe aus V_GRUPPE. Bietet der Server
     // sie nicht an, kommt ein HelloRetryRequest — darum reicht einer.
@@ -2800,7 +2882,7 @@ fn serverHelloLesen(c: int64, pos: int64, len: int64): int64 {
     var roh: int64 := 0;
     if (ks < 0) { return E_GRUPPE; }
     var grp: int64 := r16(ks, 0);
-    roh := gruppenRohLen(grp);
+    roh := gruppenPeerLen(c, grp);
     if (roh == 0 || !gruppeErlaubt(c, grp)) { return E_GRUPPE; }
     // Der Server darf nur die Gruppe nehmen, zu der wir einen Anteil
     // geschickt haben.
@@ -2809,10 +2891,9 @@ fn serverHelloLesen(c: int64, pos: int64, len: int64): int64 {
     // Dieselbe Pruefung wie auf der Serverseite (ksEintragPruefen) — die
     // beiden muessen uebereinstimmen, sonst nimmt eine Rolle an, was die
     // andere abweist.
-    var pr2: int64 := ksEintragPruefen(grp, ks + 4, roh);
+    var pr2: int64 := ksEintragPruefen(c, grp, ks + 4, roh);
     if (pr2 != 0) { return pr2; }
-    var ziel: int64 := c + V_PEER_PK;
-    if (gruppenKurve(grp) >= 0) { ziel := c + V_EC_PEER; }
+    var ziel: int64 := gruppenPeerZiel(c, grp);
     i := 0;
     while (i < roh) { poke8(ziel + i, peek8(ks + 4 + i)); i := i + 1; }
     return 0;
@@ -2914,11 +2995,10 @@ fn clientHelloLesen(c: int64, pos: int64, len: int64): int64 {
                 var grp: int64 := r16(ks, r);
                 var kl: int64 := r16(ks, r + 2);
                 if (grp == wunschG) {
-                    var pr: int64 := ksEintragPruefen(grp, ks + r + 4, kl);
+                    var pr: int64 := ksEintragPruefen(c, grp, ks + r + 4, kl);
                     if (pr != 0) { return pr; }
                     poke64(c + V_GRUPPE, wunschG);
-                    var ziel: int64 := c + V_PEER_PK;
-                    if (gruppenKurve(wunschG) >= 0) { ziel := c + V_EC_PEER; }
+                    var ziel: int64 := gruppenPeerZiel(c, wunschG);
                     var j: int64 := 0;
                     while (j < kl) { poke8(ziel + j, peek8(ks + r + 4 + j)); j := j + 1; }
                     habe := true;
@@ -3464,8 +3544,12 @@ fn verteilerClient(c: int64): int64 {
     var c12: int64 := Tls12Neu(cfg);
     if (c12 == 0) { return E_KONFIG; }
     var grp: int64 := peek64(c + V_GRUPPE);
+    var epk: int64 := gruppenPk(c);
+    // TLS 1.2 kennt keine Hybridgruppe: weitergereicht wird ihre
+    // X25519-Haelfte.
+    if (grp == GRP_X25519MLKEM768) { grp := GRP_X25519; epk := c + V_EPH_PK; }
     if (!Tls12UebernehmenClient(c12, c + V_RANDOM, grp, c + V_EPH_SK,
-                                gruppenPk(c), pCh(c), peek64(c + V_CHLEN))) {
+                                epk, pCh(c), peek64(c + V_CHLEN))) {
         Tls12Frei(c12);
         return E_VERSION;
     }

@@ -249,6 +249,10 @@ fn main(): int64 {
   TlsConfigAlpn(cfg, alpn as int64, StrLen(alpn));
   TlsConfigZeit(cfg, 1800000000);
   if (nurP256 > 0) { TlsConfigGruppen(cfg, TlsGruppeSecp256r1()); }
+  // "hyb": NUR X25519MLKEM768 (#3025).
+  if (GetArgC() > 2) {
+    if (StrCharAt(GetArg(2) as pchar, 0) == 104) { TlsConfigGruppen(cfg, TlsGruppeX25519MLKEM768()); }
+  }
   // Zweites Argument: Client-Zertifikat verlangen (mTLS)
   if (GetArgC() > 3) {
     var trust: int64 := alloc(16);
@@ -386,6 +390,10 @@ fn main(): int64 {
   TlsConfigZeit(cfg, 1800000000);
   if (mtls > 0) { TlsConfigKette(cfg, kette, 1, dCk, lCk); }
   if (nurP256 > 0) { TlsConfigGruppen(cfg, TlsGruppeSecp256r1()); }
+  // "hyb": NUR X25519MLKEM768 (#3025).
+  if (GetArgC() > 2) {
+    if (StrCharAt(GetArg(2) as pchar, 0) == 104) { TlsConfigGruppen(cfg, TlsGruppeX25519MLKEM768()); }
+  }
 
   var conn: TCPConn := TCPConnect(0x7F000001, port);
   var c: int64 := TlsNeu(cfg);
@@ -664,6 +672,51 @@ for modus in ohne mit; do
   pruefe "Client gegen s_server, $modus Client-Zertifikat" "$ok"
   if [ "$ok" != 1 ]; then echo "  lyx: $(tr '\n' ' ' < "$TMP/cli_$modus.txt")"; fi
 done
+
+# --- 4. #3025: X25519MLKEM768 gegen OpenSSL, beide Richtungen ---
+# name, srv-Argument, s_client -groups, Muster im Server, Muster bei openssl
+hybServer() {
+  p="$(freierPort)"; PORT=$((PORT+1))
+  ( ulimit -v 4000000 -c 0; timeout 30 "$TMP/srv" "$p" "$2" > "$TMP/hs.txt" 2>&1 ) &
+  warteAufPort "$p" 20 || echo "  HINWEIS: Server lauscht nach 20 s nicht auf $p"
+  printf 'GET / HTTP/1.0\r\n\r\n' | timeout 25 openssl s_client -connect "127.0.0.1:$p" -ign_eof \
+     -groups "$3" -servername nexus.example -CAfile "$TMP/certs/tlsca.pem" -tls1_3 \
+     > "$TMP/hc.txt" 2>&1
+  wait
+  ok=1
+  grep -q "$4" "$TMP/hs.txt" || ok=0
+  grep -q "$5" "$TMP/hc.txt" || ok=0
+  pruefe "$1" "$ok"
+  [ "$ok" = 1 ] || { echo "  lyx: $(tr '\n' ' ' < "$TMP/hs.txt")"; grep -E 'group|alert' "$TMP/hc.txt" | sed 's/^/    /'; }
+}
+if openssl list -tls1_3 -tls-groups 2>/dev/null | grep -q X25519MLKEM768; then
+  hybServer "Server gegen s_client, nur Hybrid" ec X25519MLKEM768 "gruppe 4588" "group: X25519MLKEM768"
+  hybServer "Server gegen s_client, HRR auf Hybrid" hyb "X25519:X25519MLKEM768" "gruppe 4588" "Lyx TLS 1.3"
+  hybServer "Server gegen s_client, nur x25519 (Bestand)" ec x25519 "gruppe 29" "Lyx TLS 1.3"
+  hybServer "Server nur Hybrid, s_client ohne: E_GRUPPE" hyb x25519 "FEHLER -4" "group: <NULL>"
+
+  # name, s_server -groups, cli-Argument, Muster beim Client
+  hybClient() {
+    p="$(freierPort)"; PORT=$((PORT+1))
+    rm -f "$TMP/fifo_h"; mkfifo "$TMP/fifo_h"
+    openssl s_server -accept "$p" -cert "$TMP/certs/tlssrv.pem" -key "$TMP/certs/tlssrvkey.pem" \
+      -groups "$2" -tls1_3 -alpn http/1.1 < "$TMP/fifo_h" > "$TMP/os_h.txt" 2>&1 &
+    spid=$!
+    ( printf 'pong aus openssl\n'; sleep 8 ) > "$TMP/fifo_h" &
+    warteAufPort "$p" 20 || echo "  HINWEIS: s_server lauscht nach 20 s nicht auf $p"
+    ( ulimit -v 4000000 -c 0; timeout 25 "$TMP/cli" "$p" "$3" ) > "$TMP/cli_h.txt" 2>&1
+    kill "$spid" 2>/dev/null
+    ok=1
+    for m in "${@:4}"; do grep -q "$m" "$TMP/cli_h.txt" || ok=0; done
+    pruefe "$1" "$ok"
+    [ "$ok" = 1 ] || echo "  lyx: $(tr '\n' ' ' < "$TMP/cli_h.txt")"
+  }
+  hybClient "Client gegen s_server, Hybrid" X25519MLKEM768 ec "gruppe 4588" "antwort 17 pong aus openssl"
+  hybClient "Client gegen s_server, nur x25519: HRR" x25519 ec "gruppe 29" "antwort 17 pong aus openssl"
+  hybClient "Client nur Hybrid, s_server ohne: sauberer Fehler" x25519 hyb "FEHLER "
+else
+  echo "SKIP X25519MLKEM768: openssl kennt die Gruppe nicht ($OSSLV)"
+fi
 
 # --- 5. Schluesselarten: unser Server mit RSA- und Ed25519-Zertifikat ---
 for satz in "rsa rsaca rsa.example" "ed edca ed.example"; do

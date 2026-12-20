@@ -148,6 +148,9 @@ fn main(): int64 {
   TlsConfigNeu(cfg, 2);
   TlsConfigKettePruefen(cfg, 0);
   TlsConfigZeit(cfg, 1800000000);
+  // Das gefaelschte ServerHello nennt x25519; ohne die Beschraenkung boete der
+  // Client X25519MLKEM768 an (#3025), und alle vier Faelle gaeben -4.
+  TlsConfigGruppen(cfg, TlsGruppeX25519());
 
   var puf: int64 := alloc(4096);
   var fall: int64 := 0;
