@@ -119,4 +119,21 @@ weist iface.feld "Felder in Interfaces gibt es nicht" 'type I = interface { x: i
 weist iface.is-ohne-klasse "braucht eine Klasse oder ein Interface" "$I"'fn main(): int64 { var x: int64 := 1; if (x is I) { return 1; } return 0; }\n'
 # FA-8: die eingesetzte Kopie traegt keine Schranke -- laut, nicht geraten
 weist iface.wcet-ohne-schranke "hat selbst kein @wcet" "$I"'type A = class implements I { @wcet(100) fn B(): int64 { return 4; } };\n@wcet(1000)\nfn f(i: I): int64 { return i.D(); }\nfn main(): int64 { var a: A := new A(); return f(a); }\n'
+# FA-8: ein Aufruf zaehlt die groesste Schranke aller Fassungen, gleich welche
+# Reihenfolge. Ohne das galt die erste im Baum.
+X='type X = class implements I { @wcet(1) fn B(): int64 { return 1; } };\n'
+Y='type Y = class { fn B(): int64 { var i: int64 := 0; var n: int64 := 100000; while (i < n) { i := i + 1; } return i; } };\n'
+S='type I = interface { fn B(): int64; };\n'
+weist iface.wcet-fremde-fassung "jede Fassung dieses Namens" "$S$X$Y"'@wcet(10)\nfn f(y: Y): int64 { return y.B(); }\nfn main(): int64 { return f(new Y()); }\n'
+Z='type Z = class implements I { @wcet(1000) fn B(): int64 { var i: int64 := 0; while (i < 1000) { i := i + 1; } return i; } };\n'
+weist iface.wcet-groesste-schranke "verletzt" "$X$Z"'@wcet(10)\nfn f(i: I): int64 { return i.B(); }\nfn main(): int64 { return f(new Z()); }\n'"$S"
+lauf iface.wcet-signatur-und-is 3 x86_64 "$S$X"'type W = class implements I { @wcet(2) fn B(): int64 { return 3; } };\n@wcet(2)\nfn f(i: I): int64 { if (i is W) { return i.B(); } return 0; }\nfn main(): int64 { return f(new W()); }\n'
+D='type I = interface { fn B(): int64; @wcet(20) fn D(): int64 { var s: int64 := 0; var i: int64 := 0; while (i < 4) { s := s + self.B(); i := i + 1; } return s; } };\n'
+K='type A = class implements I { @wcet(1) fn B(): int64 { return 4; } };\n@wcet(20)\nfn f(i: I): int64 { return i.D(); }\nfn main(): int64 { var a: A := new A(); return f(a); }\n'
+lauf iface.wcet-default 16 x86_64 "$D$K"
+weist iface.wcet-default-verletzt "verletzt" "${D/wcet(20)/wcet(3)}$K"
+weist iface.wcet-signatur "ohne Rumpf" 'type I = interface { @wcet(3) fn B(): int64; };\nfn main(): int64 { return 0; }\n'
+weist iface.wcet-rekursion "rekursiv" "$S"'type X = class implements I { @wcet(5) fn B(): int64 { return 1; } };\ntype R = class { @wcet(5) fn B(): int64 { return self.B(); } };\n@wcet(50)\nfn f(r: R): int64 { return r.B(); }\nfn main(): int64 { return 0; }\n'
+printf 'unit w;\npub type Q = class { fn B(): int64 { return 1; } };\n' > "$TMP/w.lyx"
+weist iface.wcet-import "importierten Unit" 'import w;\n'"$S$X"'@wcet(10)\nfn f(q: Q): int64 { return q.B(); }\nfn main(): int64 { return 0; }\n'
 exit $FAIL
