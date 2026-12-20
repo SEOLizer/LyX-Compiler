@@ -23871,6 +23871,8 @@ pub type Codegen = class {
     var fnlen: int64 := self.cg_nslen(ni);
     var isMethod: int64 := self.cg_nival(ni);
 
+    if ((isMethod & 255) == 7) { self.cg_genEnumNeu(ni); return; }   // #3164
+
     // #2247: Wunsch nach dem vorzeichenlosen peek32 aufnehmen und SOFORT
     // loeschen — er gilt nur fuer diesen Aufruf und darf nicht in die
     // Auswertung der Argumente durchsickern (`peek32(peek32(x) & 0xFFFFFFFF)`).
@@ -35077,6 +35079,28 @@ pub type Codegen = class {
     self.localCount := savedLocals;
   }
 
+  // #3164: Nutzlast-Enum-Wert erzeugen (Kodierung: sema._enumNeu): genullter
+  // Block {Marke, Feld0, …} in der Groesse der groessten Variante, rax = Zeiger.
+  // Dieselbe Rechnung wie IRLower._irEnumNeu -- beide muessen uebereinstimmen.
+  fn cg_genEnumNeu(ni: int64) {
+    var iv: int64 := self.cg_nival(ni);
+    self.cg_emitPoolAlloc(8 + 8 * (iv >> 48));
+    self.cg_e8(0x48); self.cg_e8(0xB9); self.cg_e64((iv >> 8) & 0xFFFFFFFF);  // mov rcx, marke
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x08);                      // mov [rax], rcx
+    self.cg_pushRax();
+    var a: int64 := self.cg_nc0(ni);
+    var off: int64 := 8;
+    while (a != -1) {
+      self.cg_genExpr(a);
+      self.cg_popRbx();
+      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x83); self.cg_e32(off);  // mov [rbx+off], rax
+      self.cg_e8(0x53);                                                        // push rbx
+      off := off + 8;
+      a := self.cg_nnext(a);
+    }
+    self.cg_popRax();
+  }
+
   fn cg_genMatch(ni: int64) {
     // c0 = discriminant expression, c1 = cases (next-linked)
     // Allocate a temp local to hold the subject value
@@ -35379,81 +35403,43 @@ pub type Codegen = class {
         if (tGuard >= 0) { poke32(self.code + tGuard, self.codeLen - tGuard - 4); }
 
       } else if (patKind == CGN_PATTERN_ENUM) {
-        // BUG-08: Enum payload pattern: Ok(value) or Err(msg)
-        // sval = enum variant name, c0 = binding pattern for payload
-        var varName: pchar := self.cg_nsval(patNode);
-        var varLen: int64 := self.cg_nslen(patNode);
-
-        // Find the variant tag across all enums
-        var foundTag: int64 := -1;
-        var payloadSize: int64 := 0;
-        var ei: int64 := 0;
-        while (ei < self.enumCount) {
-          var tagInfo: int64 := self.cg_findEnumVariant(ei, varName, varLen);
-          if (tagInfo >= 0) {
-            foundTag := tagInfo & 0xFFFFFFFF;
-            payloadSize := tagInfo >> 32;
-            break;
+        // #3164: Muster eines Nutzlast-Enums (sema._nutzBinden): iVal = Marke,
+        // Kinder = Bindungen mit Typknoten in c0. Subjekt = Zeiger auf
+        // {Marke, Feld0, …}. Nur sema erzeugt gueltige Knoten dieser Art.
+        self.cg_loadRax(matchOff);
+        self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x00);                  // mov rax,[rax]
+        self.cg_e8(0x48); self.cg_e8(0xB9); self.cg_e64(self.cg_nival(patNode)); // mov rcx, marke
+        self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC8);                  // cmp rax, rcx
+        self.cg_e8(0x0F); self.cg_e8(0x85); self.cg_e32(0 - 1);                // jne -> naechster Fall
+        var enFail: int64 := self.codeLen - 4;
+        var enLocals: int64 := self.localCount;
+        var bindPat: int64 := self.cg_nc0(patNode);
+        var payOff: int64 := 8;
+        while (bindPat != -1) {
+          if (self.cg_nslen(bindPat) > 0) {
+            var bindTy: int64 := self.cg_nc0(bindPat);
+            var bindOff: int64 := self.cg_addLocal(self.cg_nsval(bindPat), self.cg_nslen(bindPat));
+            self.cg_setLocalType(self.localCount - 1, self.cg_nsval(bindTy), self.cg_nslen(bindTy));
+            self.cg_loadRax(matchOff);
+            self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x80); self.cg_e32(payOff); // mov rax,[rax+off]
+            self.cg_storeRax(bindOff);
           }
-          ei += 1;
+          payOff := payOff + 8;
+          bindPat := self.cg_nnext(bindPat);
         }
-
-        if (foundTag >= 0) {
-          // Load subject value (tag is in lower 32 bits)
-          self.cg_loadRax(matchOff);
-          self.cg_pushRax();  // save subject for payload extraction
-
-          // Compare subject tag with variant tag
-          // mov rax, subject_tag (already in rax)
-          // cmp rax, foundTag
-          self.cg_e8(0x48); self.cg_e8(0x3D);
-          self.cg_e32(foundTag);
-          // jne skip_case
-          self.cg_e8(0x0F); self.cg_e8(0x85);
-          var jnePos: int64 := self.codeLen;
-          self.cg_e32(0);
-
-          // Tags match — extract payload bindings if present
-          var bindPat: int64 := self.cg_nc0(patNode);
-          var bindIdx: int64 := 0;
-          while (bindPat != -1) {
-            var bindName: pchar := self.cg_nsval(bindPat);
-            var bindLen: int64 := self.cg_nslen(bindPat);
-            // Payload is at subject + 8 (after tag) + bindIdx * 8
-            self.cg_popRax();
-            self.cg_pushRax();
-            // mov rax, [rax + 8 + bindIdx*8]
-            var payOff: int64 := 8 + bindIdx * 8;
-            if (payOff <= 127) {
-              self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x40);
-              self.cg_e8(payOff);
-            } else {
-              self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x80);
-              self.cg_e32(payOff);
-            }
-            // Store payload value in local variable
-            var bindLocalOff: int64 := self.cg_addLocal(bindName, bindLen);
-            self.cg_storeRax(bindLocalOff);
-            self.cg_pushRax();  // restore subject for next binding
-            bindIdx += 1;
-            bindPat := self.cg_nnext(bindPat);
-          }
-          self.cg_popRax();  // discard saved subject
-
-          // Execute case body
-          self.cg_genMatchBody(bodyNode);
-          // Implicit jmp to match_end
-          self.cg_e8(0xE9);
-          var bp: int64 := self.codeLen;
-          self.cg_e32(self.curBreakHead);
-          self.curBreakHead := bp;
-
-          // Patch jne to next case
-          poke32(self.code + jnePos, self.codeLen - jnePos - 4);
-        } else {
-          // Unknown variant — treat as wildcard/default
-          defaultCaseNode := caseCur;
+        if (guardNode >= 0) {
+          self.cg_genSprungWennFalsch(guardNode);
+          var enGuard: int64 := self.codeLen;
+          self.cg_e32(enFail);
+          enFail := enGuard;
         }
+        self.cg_genMatchBody(bodyNode);
+        self.cg_e8(0xE9);
+        var bp: int64 := self.codeLen;
+        self.cg_e32(self.curBreakHead);
+        self.curBreakHead := bp;
+        self.cg_patchList(enFail, self.codeLen);
+        self.localCount := enLocals;
       } else if (patKind == CGN_PATTERN_RANGE) {
         // #1113: `case lo..hi =>` bzw. `case lo.. =>`. Zwei Vergleiche statt
         // einem — die OR-Liste waere bei `0..500` 501 Alternativen, und eine

@@ -1092,8 +1092,24 @@ EnumDecl            = [ Visibility ]
 
 EnumBody            = EnumMember { "," EnumMember } [ "," ] ;
 
-EnumMember          = Ident [ "=" IntLiteral ] ;
+EnumMember          = Ident [ "(" Type { "," Type } ")" ] [ "=" IntLiteral ] ;
 ```
+
+**Nutzlast (#3164).** Traegt mindestens eine Variante eine Typliste, ist das
+Enum eine Tagged Union. Ein Wert entsteht durch `Ok(41)`, `E.Ok(41)`, `Nix`
+oder `E.Nix` und ist ein Zeiger auf einen Block aus Marke und so vielen
+8-Byte-Feldern, wie die groesste Variante braucht. Der Block wird wie bei `new`
+angefordert und nicht selbsttaetig freigegeben. Regeln:
+
+* Erlaubte Feldtypen: `int64`, `uint64`, `f64`, `bool`, `pchar` und Enums.
+* Ein ausdruecklicher Variantenwert ist ein Ganzzahlliteral in
+  0..4294967295; Variantennamen sind programmweit eindeutig.
+* Ausgewertet wird mit `match` (Abschnitt 14). Das Subjekt ist eine Variable,
+  ein Parameter oder eine Bindung, die als dieses Enum deklariert ist.
+* Nicht umgesetzt und als Fehler gemeldet: Vergleichsoperatoren, `switch`,
+  Erzeugung auf Modulebene, Deklaration in einer importierten Unit.
+* Ein nie zugewiesenes Feld vom Typ eines solchen Enums ist 0; ein `match`
+  darauf endet mit einem Speicherzugriffsfehler.
 
 ---
 
@@ -1626,7 +1642,15 @@ RangePattern        = RangeBound ".." [ RangeBound ] ;
 
 IdentPattern        = Ident ;
 
-EnumPattern         = Ident "." Ident ;   (* z. B. Color.Green *)
+EnumPattern         = [ Ident "." ] Ident "(" PayloadBinding { "," PayloadBinding } ")"
+                    | Ident "." Ident ;   (* z. B. Ok(v), Color.Green *)
+
+PayloadBinding      = Ident | "_" ;
+
+(* #3164: INNERHALB der Klammern steht nie ein Verweis, sondern immer ein
+   Bindungsname (oder `_`). Die Zahl der Bindungen ist die Zahl der Felder der
+   Variante. Ein Zweig mit Guard zaehlt bei der Vollstaendigkeitspruefung eines
+   Enums mit Nutzlast nicht. *)
 
 (* Erreichbar sind: LiteralPattern, WildcardPattern, IdentPattern (aufgeloest
    ueber Konstanten und Enum-Mitglieder), EnumPattern in qualifizierter Form
@@ -2512,7 +2536,7 @@ Einzelbefunde sind dort verlinkt.
 | Rechtsshift, Vorzeichen | 15 | `>>` zieht auf einem vorzeichenBEHAFTETEN Typ das Vorzeichenbit nach (arithmetisch, `SAR`) und fuellt auf einem vorzeichenLOSEN mit Nullen auf (`SHR`) -- massgeblich ist der LINKE Operand. Erkannt wird der Typ, wo er ohne Aufwand feststeht: eine Variable mit deklariertem Typ (lokal oder global) und der `as`-Cast; alles andere gilt als vorzeichenbehaftet. `(x as uint64) >> n` ist damit der ausdrueckliche Weg zum logischen Shift, den Rotationen und Konstante-Zeit-Idiome brauchen. Bis 1.0.13R fuellte `>>` IMMER mit Nullen auf: `-8 >> 1` ergab 9223372036854775804 statt -4, und weil das Ergebnis riesig positiv ist, folgte meist ein Speicher- oder Indexfehler statt einer Meldung (#1125). Der Shift-BETRAG wird wie in der Hardware auf 6 Bit maskiert -- `1 << 64` ergibt `1`, nicht `0`. |
 | `in` als Operator | 15 | `x in a..b` prueft die Zugehoerigkeit zu einem Bereich, Grenzen EINSCHLIESSLICH wie beim Bereichsmuster in `match` und beim Bereichstyp; ein offenes Ende (`a..`) ist nach oben unbeschraenkt. Steht rechts kein Bereich, gilt weiterhin die Woerterbuch-Zugehoerigkeit (`schluessel in map`). Bis 1.0.13S lief JEDES `in` in den Woerterbuch-Zweig: `_lyx_map_has` bekam als "Map" das, was der Bereichsknoten hinterliess -- kein Zeiger, sondern die obere Grenze, waehrend die untere unbalanciert auf dem Stack blieb. Der Ausdruck uebersetzte und stuerzte zur Laufzeit ab (#1129). |
 | for-Laufvariable, Sichtbarkeit | 9 | Die Laufvariable einer for-Schleife ist BLOCKWEISE, in allen vier Formen (`for i in a..b`, `for i := a to b` / `downto`, die C-artige `for i := a; bed; schritt` und `for i in range(n)`). Sie gilt nur im Rumpf; nach der Schleife ist der Name wieder das, was er davor war -- eine gleichnamige AEUSSERE Variable behaelt ihren Wert (`var i := 40; for i in 0..3 { }` laesst `i` auf 40). Gibt es keine aeussere Variable, ist der Name nach der Schleife unbekannt und sema weist ihn ab. Bis 1.2.21D traf das nur die IR-Ziele: der x86-Codegen liess den Eintrag der Laufvariable in der Lokalenliste stehen, sodass sie die aeussere Variable fuer den REST der Funktion verdeckte -- derselbe Quelltext gab je nach Ziel 4 oder 40 aus (#2277). Die Bereichsgrenzen unterscheiden sich dabei: `a..b` ist einschliesslich, `range(n)` laeuft bis `n-1`. |
-| Enum-Werte | 10 | Ein Mitglied ohne eigenen Wert zaehlt vom vorigen weiter, beginnend bei 0; ein ausdruecklicher Wert setzt den Zaehler neu (`A = 5, B, C` ergibt 5, 6, 7 — wie in C). Der Wert muss zur UEBERSETZUNGSZEIT feststehen (Literal, `con`, konstanter Ausdruck) und im Bereich 0..4294967295 liegen: Wert und Nutzlastgroesse teilen sich intern eine int64 (Wert unten, Groesse oben), ein negativer oder groesserer Wert liefe in die obere Haelfte. Beides wird gemeldet. Bis 1.0.14A wurde der angegebene Wert VERWORFEN: der Wertausdruck haengt am Mitglied als Kind und wurde als Nutzlast gezaehlt, womit `E.A` bei `A = 10` den Wert 2^32 + 0 lieferte -- auch dann, wenn der angegebene Wert der impliziten Zaehlung entsprach (#1131, #1157). Eine Nutzlast gibt es in der Deklaration nicht; die Musterform `Ok(wert)` wird beim `match` aufgeloest. |
+| Enum-Werte | 10 | Ein Mitglied ohne eigenen Wert zaehlt vom vorigen weiter, beginnend bei 0; ein ausdruecklicher Wert setzt den Zaehler neu (`A = 5, B, C` ergibt 5, 6, 7 — wie in C). Der Wert muss zur UEBERSETZUNGSZEIT feststehen (Literal, `con`, konstanter Ausdruck) und im Bereich 0..4294967295 liegen: Wert und Nutzlastgroesse teilen sich intern eine int64 (Wert unten, Groesse oben), ein negativer oder groesserer Wert liefe in die obere Haelfte. Beides wird gemeldet. Bis 1.0.14A wurde der angegebene Wert VERWORFEN: der Wertausdruck haengt am Mitglied als Kind und wurde als Nutzlast gezaehlt, womit `E.A` bei `A = 10` den Wert 2^32 + 0 lieferte -- auch dann, wenn der angegebene Wert der impliziten Zaehlung entsprach (#1131, #1157). Fuer Enums mit Nutzlast siehe Abschnitt 10 (#3164). |
 | Speicherklassen, Schreibschutz | 11 | Eine Zuweisung an `let`, `co`, einen `con`-PARAMETER und seit 1.0.14C auch an eine `con`-Deklaration wird abgewiesen -- in jeder Form (`:=`, `+=`, `++`, `--`) und in beiden Geltungsbereichen. Bis 1.0.14B fiel die con-Deklaration durch, und das Ergebnis hing vom Ort ab: eine LOKALE `con` liess sich tatsaechlich aendern, bei einer GLOBALEN verpuffte die Zuweisung, weil der Wert als Immediate im Code steht. Derselbe Quelltext tat also je nach Geltungsbereich etwas anderes, gemeldet wurde nichts (#1132). |
 | Interfaces, Dispatch | 9 | Ein Aufruf ueber eine Variable vom Interface-Typ laeuft ueber die VMT und trifft die Methode der WIRKLICHEN Klasse; die implementierende Methode braucht kein `virtual`. Umgesetzt ueber Selektoren: die Namen aller in Interfaces deklarierten Methoden bekommen je einen festen Slot, den JEDE Klasse an derselben Stelle fuehrt -- nur so trifft der Aufruf, der bloss das Interface kennt, dieselbe Stelle. Mehrere Interfaces an einer Klasse, Vererbung und die Mischung mit `virtual`/`override` sind damit abgedeckt. Bis 1.0.14C wurde das Interface als gewoehnliche Klasse registriert und fuer jede seiner Methoden ein LEERER Rumpf erzeugt, der 0 zurueckgab -- genau den rief der Aufruf ueber die Schnittstelle (#1133). Was ein Interface NICHT hat: Felder, Standardimplementierungen und einen Typtest `is` gegen den Interface-Namen. |
 | Statische Pruefungen, Reichweite | 20 | Geprueft werden Namen, Stelligkeit und -- seit 1.0.14F/G -- Typen bei Initialisierung, Zuweisung, `return` und Argumenten, dazu die fehlende Rueckgabe, der doppelt vergebene Name im selben Block und die doppelt deklarierte Funktion im selben Modul. Die Typableitung kennt Literale, Variablen mit deklariertem Typ, den `as`-Cast und den Rueckgabetyp einer im selben Lauf deklarierten Funktion; alles andere (Builtins, Importiertes, Feld- und Indexzugriffe, Methodenaufrufe) gilt als unbestimmt und wird NICHT gemeldet. Zwei Muster bleiben ausdruecklich zugelassen: der `as`-Cast (er IST die Umwandlung) und die Null in einem `pchar`-Ziel (Nullzeiger). Eine Zeichenkette in einem GANZZAHL-Ziel war bis 1.0.14H ebenfalls zugelassen, weil `int64` in der stdlib durchgehend als Zeigertyp diente; das ist mit #1221 aufgeraeumt (470 Stellen in 16 Dateien tragen jetzt `pchar`), und seit 1.0.14I wird auch diese Richtung gemeldet. Arithmetik auf `pchar` bleibt ebenfalls zulaessig: `pchar` IST ein Zeiger, `peek8(src + i)` ist die uebliche zeichenweise Iteration. Die return-Pruefung ist KEINE Flussanalyse -- sie meldet nur, wenn im Rumpf gar kein Ausgang (`return`, `throw`, `panic`, `exit`) vorkommt. (#1135) |
