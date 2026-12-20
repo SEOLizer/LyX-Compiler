@@ -75,7 +75,7 @@ fn main(): int64 {
     for j := 0 to 5 limit(1) { } exhausted { if (i == 0) { continue; } if (i == 2) { break; } }
     z(i);
   }
-  switch (1) { case 1: { while (true) limit(1) { } exhausted { break; } z(99); break; } default: { break; } }
+  while (true) limit(1) { } exhausted { var w: int64 := 1; switch (w) { case 1: { break; } default: { break; } } }
   z(f());
   return 0;
 }" "1 7 "
@@ -94,7 +94,37 @@ fn main(): int64 { z(g()); for i := 0 to 9 limit(UG) { } exhausted { x(); } retu
 aus "exhausted und limit bleiben Bezeichner" "$H
 fn main(): int64 { var exhausted: int64 := 1; var limit: int64 := 2; exhausted := exhausted + limit; z(exhausted); return 0; }" "3 "
 
+# Jede Form: break im N-ten Durchlauf (kein Block), continue zaehlt, als innere
+# Schleife geschachtelt. Rumpf haengt jeweils hinter dem Zaehler j = 0,1,2,...
+declare -A K R
+K[while]='var j: int64 := 0; while (j < 9) limit(3)';   R[while]='j := j + 1;'
+K[forto]='for j := 0 to 8 limit(3)';                    R[forto]=''
+K[forin]='for j in 0..8 limit(3)';                      R[forin]=''
+K[range]='for j in range(9) limit(3)';                  R[range]=''
+K[cstil]='for j := 0; j < 9; j++ limit(3)';             R[cstil]=''
+K[downto]='for j := 8 downto 0 limit(3)';               R[downto]=''
+for f in while forto forin range cstil downto repeat; do
+  if [ $f = repeat ]; then
+    BR='var j: int64 := 0; repeat { if (j == 2) { break; } z(j); j := j + 1; } until (j > 8) limit(3) exhausted { x(); }'
+    CO='var j: int64 := 0; repeat { j := j + 1; if (j > 0) { continue; } } until (j > 8) limit(3) exhausted { x(); }'
+  else
+    v='j'; [ $f = downto ] && v='8 - j'
+    BR="${K[$f]} { if ($v == 2) { break; } z($v); ${R[$f]} } exhausted { x(); }"
+    CO="${K[$f]} { ${R[$f]} continue; } exhausted { x(); }"
+  fi
+  aus "$f break im N-ten, continue, geschachtelt" "$H
+fn a() { $BR }
+fn b() { $CO }
+fn d() { for i := 0 to 1 { $BR $(printf ' ') } }
+fn main(): int64 { a(); PrintStr(\"| \"); b(); PrintStr(\"| \"); d(); return 0; }" "0 1 | E | 0 1 0 1 "
+done
+
+aus "C-artig mit leerem Schritt" "$H
+fn main(): int64 { var n: int64 := 9; for i := 0; i < n; limit(3) { z(i); n := n - 1; } exhausted { x(); } return 0; }" "0 0 0 E "
+
 M='fn main(): int64 {'
+weist "break im Block, Schleife steht nur in einem switch" "$M switch (1) { case 1: { while (true) limit(1) { } exhausted { break; } break; } default: { break; } } return 0; }" "ohne umgebende Schleife"
+weist "geschachtelte fn erbt die Schleife nicht" "$M while (true) limit(1) { fn h() { while (true) limit(1) { } exhausted { break; } } } return 0; }" "ohne umgebende Schleife"
 weist "exhausted ohne limit (while)" "$M var i: int64 := 0; while (i < 1) { i := 1; } exhausted { } return 0; }" "verlangt eine Schranke"
 weist "exhausted ohne limit (for)"   "$M for i := 0 to 1 { } exhausted { } return 0; }" "verlangt eine Schranke"
 weist "exhausted ohne limit (repeat)" "$M repeat { } until (true) exhausted { } return 0; }" "verlangt eine Schranke"

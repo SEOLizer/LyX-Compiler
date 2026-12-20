@@ -1303,7 +1303,9 @@ ExhaustedBlock      = "exhausted" Block ;
    des Rumpfes und die Laufvariable sind im Block nicht sichtbar; `break` und
    `continue` darin meinen die UMGEBENDE Schleife (ohne sie: Fehler; `break`
    darf auch einen umgebenden `switch` verlassen). `exhausted` ohne `limit`
-   ist ein Fehler, ebenso `limit(0)` an `repeat`. *)
+   ist ein Fehler, ebenso `limit(0)` an `repeat`. Ein Funktions- oder
+   Lambda-Rumpf liegt in keiner umgebenden Schleife. Im C-artigen `for` mit
+   leerem Schritt beginnt `limit(` die Schranke, nicht einen Aufruf. *)
 
 ForStmt             = ForRangeStmt
                     | ForCStyleStmt ;
