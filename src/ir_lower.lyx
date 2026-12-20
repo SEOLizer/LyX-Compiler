@@ -1578,6 +1578,10 @@ pub type IRLower = class {
   // #3610: Merkwert "vorzeichenlos 64 Bit" je Local OHNE Typangabe (`var x := BIG`).
   // Spalte neben localF64Buf, waechst mit ihr (siehe _regLocal).
   localU64Buf: int64;
+  // Druckart je Local OHNE Typknoten (0 Ganzzahl, 1 pchar, 2 f64, 3 bool; -1 offen).
+  // Dritte Spalte neben localTypeBuf: `var n := 5`, `var t := s`, Laufvariablen
+  // von `for ... to/downto/range`. _printArt liest sie, wenn der Typknoten fehlt.
+  localArtBuf: int64;
   // ARM64-OOP statische Methoden: in einer Methode = 1 (self belegt Slot 0, explizite
   // Params verschieben sich um +1), sonst 0. curMethodClassType = NK_TYPE_NAME-Node der
   // umgebenden Klasse (für `self.field`-Auflösung) oder -1.
@@ -2017,6 +2021,7 @@ pub type IRLower = class {
     self.localTypeBuf := alloc(32 * 8);
     self.localF64Buf := alloc(32 * 8);   // #2287
     self.localU64Buf := alloc(32 * 8);   // #3610
+    self.localArtBuf := alloc(32 * 8);
     self.localNameCnt := 0;
     self.methodParamBase    := 0;
     self.curMethodClassType := 0 - 1;
@@ -3746,7 +3751,7 @@ self.irAliasRuf := 0;
         // irPubConTab (#2107). Hier fehlte genau diese zweite Stelle.
         var pcIdx: int64 := self._irPubConFind(idPtrL, idLen);
         if pcIdx >= 0 {
-          self.irAddInstrDirect(IRO_CONST_INT, dest, -1, -1, peek64(self.irPubConTab + pcIdx * 32 + 16));
+          self.irAddInstrDirect(IRO_CONST_INT, dest, -1, -1, peek64(self.irPubConTab + pcIdx * 40 + 16));
           return dest;
         }
         // #2127: Enum-Element ohne Typpraefix (`Rot`, `tkEof`). Auf x86 steht
@@ -4890,6 +4895,23 @@ self.irAliasRuf := 0;
     // wasm32, arm_cm und xtensa dasselbe wie x86, ohne eine Zeile Emitter.
     if op == 192 || op == 193 || op == 194 || op == 195 || op == 196 || op == 197 {
       return self._t1Operator(expr, op);
+    }
+    // #3592: `pchar + pchar` ist die VERKETTUNG (ebnf: Operanden von `+`, Zeile
+    // 2341; der Codegen emittiert StrConcat). Bis hier wurden die Zeiger addiert --
+    // `var r: pchar := a + "x"` lief auf arm64/riscv ins Leere, x86 verkettete.
+    // `pchar + int64` bleibt Zeigerrechnung (unveraendert unten). Die Argumente
+    // gehen wie bei StrConcat in einen eigenen Block (#2028).
+    if op == 70 && self._istPcharTeil(self.nodeC0(expr)) != 0 && self._istPcharTeil(self.nodeC1(expr)) != 0 {
+      var kaA: int64 := self.lowerExpr(self.nodeC0(expr));
+      var kaB: int64 := self.lowerExpr(self.nodeC1(expr));
+      var kaBlk: int64 := self.tempCount;
+      self.allocTemp();
+      self.allocTemp();
+      self.irAddInstrDirect(IRO_STORE_LOCAL, kaBlk, kaA, -1, 0);
+      self.irAddInstrDirect(IRO_STORE_LOCAL, kaBlk + 1, kaB, -1, 0);
+      var kaDest: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_CALL_BUILTIN, kaDest, kaBlk, -1, 7);
+      return kaDest;
     }
     var t1: int64 := self.lowerExpr(self.nodeC0(expr));
     var t2: int64 := self.lowerExpr(self.nodeC1(expr));
@@ -13057,6 +13079,60 @@ self.irAliasRuf := 0;
     poke64(self.localU64Buf + (self.localNameCnt - 1) * 8, 1);
   }
 
+  // Druckart (0 Ganzzahl, 1 pchar, 2 f64, 3 bool) fuer das ZULETZT eingetragene
+  // Local ohne Typknoten vermerken; -1 = offen. Die Spalte gehoert zu _printArt.
+  fn _regLocalArt(art: int64) {
+    if self.localNameCnt <= 0 { return; }
+    poke64(self.localArtBuf + (self.localNameCnt - 1) * 8, art);
+  }
+
+  // Druckart eines Locals ohne Typknoten (-1 = unbekannt oder kein Local).
+  fn _localArt(idp: pchar, idl: int64): int64 {
+    var li: int64 := self._localIdx(idp, idl);
+    if li < 0 { return 0 - 1; }
+    return peek64(self.localArtBuf + li * 8);
+  }
+
+  // #3593: Druckart eines Bezeichners OHNE Typknoten: ein Local (_localArt) oder eine
+  // Konstante einer IMPORTIERTEN Unit. Zeichenketten stehen in der Zeichenketten-
+  // Tabelle (_conStrFind), Zahl/bool/f64 in irPubConTab (Spalte +32). -1 = offen.
+  fn _identArtOhneTyp(idp: pchar, idl: int64): int64 {
+    var la: int64 := self._localArt(idp, idl);
+    if la >= 0 { return la; }
+    if self._conStrFind(idp, idl) >= 0 { return 1; }
+    var pc: int64 := self._irPubConFind(idp as int64, idl);
+    if pc >= 0 { return peek64(self.irPubConTab + pc * 40 + 32); }
+    return 0 - 1;
+  }
+
+  // Druckart eines Startwerts ohne Typangabe (`var v := ...`). Dieselbe Auskunft
+  // wie _printArt am Ausdruck; ein Zeichenkettenliteral und ein f64-Literal
+  // kennt _printArt selbst nicht.
+  fn _untypedArt(nd: int64): int64 {
+    if nd < 0 { return 0 - 1; }
+    if self.nodeKind(nd) == NK_LIT_STR { return 1; }
+    if self.nodeKind(nd) == NK_LIT_FLOAT { return 2; }
+    return self._printArt(nd);
+  }
+
+  // Ist eine Seite einer Verkettung/Auswahl ein pchar? Zeichenkettenliteral oder
+  // ein Ausdruck, den _printArt als pchar einstuft. Ohne Knoten: nein.
+  fn _istPcharTeil(nd: int64): int64 {
+    if nd < 0 { return 0; }
+    if self.nodeKind(nd) == NK_LIT_STR { return 1; }
+    if self._printArt(nd) == 1 { return 1; }
+    return 0;
+  }
+
+  // #3593: `Farbe.Rot` -- ein Enum-Element (Basis ist der Typname, kein Local).
+  fn _istEnumMitglied(nd: int64): int64 {
+    var bn: int64 := self.nodeC0(nd);
+    if bn < 0 || self.nodeKind(bn) != NK_IDENT { return 0; }
+    if self._findLocalSlot(self.nodeSVal(bn), self.nodeSLen(bn)) >= 0 { return 0; }
+    if self._irEnumFind(self.nodeSVal(bn) as int64, self.nodeSLen(bn), self.nodeSVal(nd) as int64, self.nodeSLen(nd)) >= 0 { return 1; }
+    return 0;
+  }
+
   fn _localTypeNode(idp: pchar, idl: int64): int64 {
     var idPtrL: int64 := (idp) as int64;
     var liT: int64 := self._localIdx(idp, idl);
@@ -14994,12 +15070,19 @@ self.irAliasRuf := 0;
         // das Ergebnis eines Aufrufs, wenn es ein Funktionswert ist — sein
         // Typknoten (`var d1 := dreifach(3)`)
         else if self.nodeKind(vdInit) == NK_CALL { vdTyp := self._clErgebnisTyp(vdInit); }
+        // #3594: `var s := new S()` -- der Typ ist die Klasse (wie x86 Muster 4, cg_genVarDecl).
+        // Ohne ihn fand ein Aufruf `s.m()` keinen Typ: auf arm64/riscv ein Absturz.
+        else if self.nodeKind(vdInit) == NK_NEW { vdTyp := self._exprTypeNode(vdInit); }
       }
       // #3610: die Vorzeichenfrage des Startwerts VOR dem Eintragen, sonst
       // koennte ein gleichnamiges altes Local die Antwort geben.
       var vdU64: int64 := 0;
       if (vdTyp < 0 && vdInit >= 0) { vdU64 := self._irIstU64Init(vdInit); }
+      // Druckart VOR dem Eintragen, aus demselben Grund (`var s := s`).
+      var vdArt: int64 := 0 - 1;
+      if (vdTyp < 0 && vdInit >= 0) { vdArt := self._untypedArt(vdInit); }
       self._regLocal(peek64(self.nodeOff(stmt) + NODE_OFF_SVAL), self.nodeSLen(stmt), vdSlot, vdTyp);
+      self._regLocalArt(vdArt);
       // #2287: Ohne Typangabe den Gleitkommafall vermerken. _isF64Expr kennt
       // die eingebauten Quellen (sqrt, peekf64, peek32f, fAdd…) schon; ohne
       // diesen Vermerk war die Auskunft fuer den NAMEN danach nicht mehr zu
@@ -15782,6 +15865,9 @@ self.irAliasRuf := 0;
       var ub: int64 := alloc(nc * 8);        // #3610: dieselbe Groesse, dasselbe Wachsen
       memcpy(ub, self.localU64Buf, self.localNameCnt * 8);
       self.localU64Buf := ub;
+      var ab: int64 := alloc(nc * 8);        // dieselbe Groesse, dasselbe Wachsen
+      memcpy(ab, self.localArtBuf, self.localNameCnt * 8);
+      self.localArtBuf := ab;
       self.localNameCap := nc;
     }
     var rec: int64 := self.localNameBuf + self.localNameCnt * 24;
@@ -15791,6 +15877,7 @@ self.irAliasRuf := 0;
     poke64(self.localTypeBuf + self.localNameCnt * 8, typNi);
     poke64(self.localF64Buf + self.localNameCnt * 8, 0);   // #2287: Vorgabe "kein f64"
     poke64(self.localU64Buf + self.localNameCnt * 8, 0);   // #3610: Vorgabe "nicht u64"
+    poke64(self.localArtBuf + self.localNameCnt * 8, 0 - 1);   // Vorgabe "Druckart offen"
     self.localNameCnt += 1;
   }
 
@@ -15981,6 +16068,7 @@ self.irAliasRuf := 0;
 
     // Register var name → slot in localNameBuf (Laufvariable: kein Typknoten)
     self._regLocal(peek64(self.nodeOff(stmt) + NODE_OFF_SVAL), self.nodeSLen(stmt), varSlot, 0 - 1);
+    self._regLocalArt(0);   // Laufvariable ist eine Ganzzahl (to, downto)
 
     // Init: varSlot = start
     var startTemp: int64 := self.lowerExpr(self.nodeC0(stmt));
@@ -16063,6 +16151,7 @@ self.irAliasRuf := 0;
   fn lowerCallRange(stmt: int64) {
     var varSlot: int64 := self.allocTemp();
     self._regLocal(peek64(self.nodeOff(stmt) + NODE_OFF_SVAL), self.nodeSLen(stmt), varSlot, 0 - 1);
+    self._regLocalArt(0);   // range(...): Ganzzahl
 
     var crStart: int64 := self.lowerExpr(self.nodeC0(stmt));
     self.irAddInstrDirect(IRO_STORE_LOCAL, varSlot, crStart, -1, 0);
@@ -21727,6 +21816,8 @@ self.irAliasRuf := 0;
           }
           else if (pnLk == NK_IDENT) {
             var pnLt: int64 := self._localTypeNode(self.nodeSVal(pnL), self.nodeSLen(pnL));
+            // #3593: ohne Typknoten zaehlt die Druckart des Locals (`var n := 5; n + 1`).
+            if pnLt < 0 && self._identArtOhneTyp(self.nodeSVal(pnL), self.nodeSLen(pnL)) == 0 { pnArt := 0; }
             if pnLt >= 0 {
               // ABWEICHUNG, und zwar gewollt: hier zaehlt NUR der Ganzzahlfall.
               // Ein Binop, dessen linkes Blatt ein pchar ist, ist keine
@@ -21738,6 +21829,18 @@ self.irAliasRuf := 0;
             }
           }
         }
+        // #3592: `a + "x"` ist eine VERKETTUNG, wenn BEIDE Seiten pchar sind (lowerBinOp,
+        // wie x86 in der Druckauskunft: cg_inferPrintType). `s + 1` bleibt Zahl dort.
+        // Steht NACH dem Abstieg. Vorher scheiterte `PrintLn(a + "x")` auf arm64/riscv.
+        if (self.nodeIVal(nd) == 70 && self._istPcharTeil(self.nodeC0(nd)) != 0 && self._istPcharTeil(self.nodeC1(nd)) != 0) {
+          pnArt := 1;
+        }
+      }
+      // #3569: `s ?? "leer"` -- das Ergebnis ist ein pchar, wenn eine Seite es ist
+      // (lowerExpr: NK_NULL_COAL liefert den Wert der Seite, die gilt). Dieselbe
+      // Auskunft wie CGN_NULL_COAL in cg_isPcharExprRoh (codegen_x86.lyx).
+      else if (pnK == NK_NULL_COAL) {
+        if (self._istPcharTeil(self.nodeC0(nd)) != 0 || self._istPcharTeil(self.nodeC1(nd)) != 0) { pnArt := 1; }
       }
       else if (pnK == NK_IDENT) {
         var pnTn: int64 := self._localTypeNode(self.nodeSVal(nd), self.nodeSLen(nd));
@@ -21745,6 +21848,11 @@ self.irAliasRuf := 0;
           var pnTp: pchar := self.nodeSVal(pnTn);
           var pnTl: int64 := self.nodeSLen(pnTn);
           pnArt := self._printArtVonTypname(pnTp, pnTl);
+        }
+        // Ohne Typknoten: die Druckart, die beim Eintragen aus dem Startwert kam
+        // (`var n := 5`, `var t := s`, Laufvariable). Vorrang vor den Konstanten.
+        else if (self._identArtOhneTyp(self.nodeSVal(nd), self.nodeSLen(nd)) >= 0) {
+          pnArt := self._identArtOhneTyp(self.nodeSVal(nd), self.nodeSLen(nd));
         }
         // #3284: eingebaute Konstante (TARGET_HAS_*, TARGET_IS_*, PROT_*, OS_*) --
         // alle ganzzahlig, derselbe Resolver wie beim Wert (_irEingebauteKonst).
@@ -21763,6 +21871,9 @@ self.irAliasRuf := 0;
       // die Vererbungskette mit (_fieldTypeNodeIn) — beides waere hier von
       // Hand nachgebaut worden, also eine zweite Stelle.
       else if (pnK == NK_FIELD && self._lenFeldArray(nd) != 0) { pnArt := 0; }   // #3361: Laenge
+      // #3593: `Farbe.Rot` -- Element eines Enums ist eine Ganzzahl (dieselbe
+      // Aufloesung wie lowerExpr: _irEnumFind, ein gleichnamiges Local verdeckt).
+      else if (pnK == NK_FIELD && self._istEnumMitglied(nd) != 0) { pnArt := 0; }
       else if (pnK == NK_FIELD) {
         var pnFt: int64 := self._exprTypeNode(nd);
         if pnFt >= 0 { pnArt := self._printArtVonTypname(self.nodeSVal(pnFt), self.nodeSLen(pnFt)); }
@@ -21847,6 +21958,18 @@ self.irAliasRuf := 0;
           if pnArt < 0 {
             if BuiltinLiefertF64(pnCn, pnCl) != 0 { pnArt := 2; }
             else if BuiltinLiefertGanzzahl(pnCn, pnCl) != 0 { pnArt := 0; }
+          }
+          // #3593 (zustand): `pop(a)` gibt das ELEMENT des Arrays zurueck (IR: lowerDynArrayPop).
+          // Seine Art steht im Typ des Arrays. Ohne Elementtyp (`array<int64>` ohne Angabe)
+          // gilt die Ganzzahl, wie beim Element selbst (#3516).
+          if pnArt < 0 && self.seq(pnCn, pnCl, "pop", 3) && self.nodeC0(nd) >= 0 {
+            var pnAt: int64 := self._exprTypeNode(self.nodeC0(nd));
+            var pnEl: int64 := self._arrElemTyp(pnAt);
+            if pnEl >= 0 && self.nodeKind(pnEl) == NK_TYPE_NAME {
+              pnArt := self._printArtVonTypname(self.nodeSVal(pnEl), self.nodeSLen(pnEl));
+            } else if pnEl < 0 && pnAt >= 0 && self.nodeKind(pnAt) == NK_TYPE_ARRAY && self.nodeC0(pnAt) < 0 {
+              pnArt := 0;
+            }
           }
         }
       }
@@ -22321,7 +22444,7 @@ self.irAliasRuf := 0;
   // faltbar und wird am Ort seiner Verwendung gemeldet wie bisher.
   fn _irPubConSammle() {
     self.irPubConCap := 256;
-    self.irPubConTab := alloc(self.irPubConCap * 32);
+    self.irPubConTab := alloc(self.irPubConCap * 40);
     self.irPubConCnt := 0;
     var svSrc: pchar := self.src; var svNodes: int64 := self.nodes; var svCnt: int64 := self.nodeCount;
     var runde: int64 := 0;
@@ -22341,11 +22464,11 @@ self.irAliasRuf := 0;
               if iv >= 0 && self._constFaltbar(iv) != 0 {
                 if self.irPubConCnt >= self.irPubConCap {
                   var nc: int64 := self.irPubConCap * 2;
-                  var nb: int64 := alloc(nc * 32);
-                  memcpy(nb, self.irPubConTab, self.irPubConCnt * 32);
+                  var nb: int64 := alloc(nc * 40);
+                  memcpy(nb, self.irPubConTab, self.irPubConCnt * 40);
                   self.irPubConTab := nb; self.irPubConCap := nc;
                 }
-                var b: int64 := self.irPubConTab + self.irPubConCnt * 32;
+                var b: int64 := self.irPubConTab + self.irPubConCnt * 40;
                 // Der Name zeigt in den Quelltext der Unit; ihr Parser lebt
                 // bis zum Ende der Uebersetzung (impLst haelt ihn fest).
                 poke64(b, self.nodeSVal(d) as int64);
@@ -22360,6 +22483,16 @@ self.irAliasRuf := 0;
                   if self.seq(self.nodeSVal(pty), self.nodeSLen(pty), "uint64", 6) || self.seq(self.nodeSVal(pty), self.nodeSLen(pty), "u64", 3) { pu := 2; }   // #3610: 2 = 64 Bit
                 }
                 poke64(b + 24, pu);
+                // #3593: Druckart der importierten Konstante (0 Ganzzahl, 2 f64, 3 bool).
+                // Am Typknoten der Unit, sonst am Literal; die Unit-Knoten sind hier
+                // nicht die des Aufrufers, darum keine _printArt-Auskunft.
+                var pa: int64 := 0;
+                if pty >= 0 {
+                  if self.seq(self.nodeSVal(pty), self.nodeSLen(pty), "bool", 4) { pa := 3; }
+                  if self.seq(self.nodeSVal(pty), self.nodeSLen(pty), "f64", 3) || self.seq(self.nodeSVal(pty), self.nodeSLen(pty), "f32", 3) { pa := 2; }
+                } else if self.nodeKind(iv) == NK_LIT_BOOL { pa := 3; }
+                else if self.nodeKind(iv) == NK_LIT_FLOAT { pa := 2; }
+                poke64(b + 32, pa);
                 self.irPubConCnt := self.irPubConCnt + 1;
                 neu := 1;
               }
@@ -22490,7 +22623,7 @@ self.irAliasRuf := 0;
   fn _irPubConFind(np: int64, nl: int64): int64 {
     var i: int64 := 0;
     while i < self.irPubConCnt {
-      var b: int64 := self.irPubConTab + i * 32;
+      var b: int64 := self.irPubConTab + i * 40;
       if self.seq(peek64(b) as pchar, peek64(b + 8), np as pchar, nl) { return i; }
       i := i + 1;
     }
@@ -23209,7 +23342,7 @@ self.irAliasRuf := 0;
       // #2107: aus dem Verzeichnis der oeffentlichen Konstanten — _constFaltbar
       // hat vorher geprueft, dass der Name dort steht.
       var pci: int64 := self._irPubConFind(self.nodeSVal(nd) as int64, self.nodeSLen(nd));
-      if pci >= 0 { return peek64(self.irPubConTab + pci * 32 + 16); }
+      if pci >= 0 { return peek64(self.irPubConTab + pci * 40 + 16); }
       // #2127: dieselbe Reihenfolge wie _constFaltbar.
       var cwE: int64 := self._irEnumFind(0, 0, self.nodeSVal(nd) as int64, self.nodeSLen(nd));
       if cwE >= 0 { return peek64(self.irEnumTab + cwE * 48 + 16); }
@@ -23425,7 +23558,7 @@ self.irAliasRuf := 0;
       // #3520: oeffentliche Konstante einer importierten Unit.
       if tn < 0 {
         var pc: int64 := self._irPubConFind(self.nodeSVal(nd) as int64, self.nodeSLen(nd));
-        if pc >= 0 { return peek64(self.irPubConTab + pc * 32 + 24); }
+        if pc >= 0 { return peek64(self.irPubConTab + pc * 40 + 24); }
       }
     }
     if tn < 0 { return 0; }
