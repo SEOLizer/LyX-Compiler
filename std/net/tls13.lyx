@@ -33,10 +33,12 @@
 //   Rollen           Client und Server
 //   Cipher-Suites    TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384,
 //                    TLS_CHACHA20_POLY1305_SHA256
-//   Schluesseltausch X25519 und secp256r1, je Rolle ueber TlsConfigGruppen
-//                    waehlbar; passt der Anteil des Clients nicht, schickt
+//   Schluesseltausch X25519MLKEM768 (hybrid, quantenresistent, #3025),
+//                    X25519, secp256r1, secp384r1, je Rolle ueber
+//                    TlsConfigGruppen waehlbar; passt der Anteil des Clients nicht, schickt
 //                    der Server einen HelloRetryRequest
-//   Signaturen       ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256/384/512,
+//   Signaturen       mldsa44/65/87 (#3028), ecdsa_secp256r1_sha256,
+//                    ecdsa_secp384r1_sha384, rsa_pss_rsae_sha256/384/512,
 //                    ed25519 — je mit eigener Signatur und Pruefung
 //   Erweiterungen    supported_versions, supported_groups, key_share,
 //                    server_name (SNI), application_layer_protocol_negotiation,
@@ -84,6 +86,8 @@ import std.crypto.hkdf;
 import std.crypto.aesgcm;
 import std.crypto.chacha20poly1305;
 import std.crypto.x25519;
+import std.crypto.pqc.mlkem;
+import std.crypto.pqc.mldsa;
 import std.crypto.ec;
 import std.crypto.rand;
 import std.crypto.ct;
@@ -146,7 +150,7 @@ pub fn TlsFehlerText(rc: int64): pchar {
     if (rc == -1) { return "Record oder Handschlagnachricht nicht lesbar"c; }
     if (rc == -2) { return "Gegenseite bietet TLS 1.3 nicht an"c; }
     if (rc == -3) { return "keine gemeinsame Cipher-Suite"c; }
-    if (rc == -4) { return "keine gemeinsame Schluesselgruppe (nur X25519)"c; }
+    if (rc == -4) { return "keine gemeinsame Schluesselgruppe"c; }
     if (rc == -5) { return "Entschluesselung fehlgeschlagen (Tag falsch)"c; }
     if (rc == -6) { return "Zertifikatskette nicht gueltig"c; }
     if (rc == -7) { return "CertificateVerify falsch"c; }
@@ -173,6 +177,11 @@ con CS_CHACHA20_SHA256:     int64 := 0x1303;
 con GRP_X25519:    int64 := 0x001d;
 con GRP_SECP256R1: int64 := 0x0017;
 con GRP_SECP384R1: int64 := 0x0018;
+// Hybrid (draft-ietf-tls-ecdhe-mlkem, #3025). Anteil und Geheimnis sind
+// ML-KEM-768 ZUERST, X25519 danach -- umgekehrt zu std.crypto.pqc.hybrid.
+con GRP_X25519MLKEM768: int64 := 0x11EC;
+con KEM_CLIENT_LEN: int64 := 1216;   // ek 1184 || x25519 32
+con KEM_SERVER_LEN: int64 := 1120;   // ct 1088 || x25519 32
 // Die Bitmaske dafuer (C_GRUPPEN) definiert std.net.tls_config.
 
 // Record-Typen
@@ -328,21 +337,21 @@ con V_KOPF:       int64 := 1936;   // Ende des Kopfteils
 // (test-tls13-record-layer-limits, #2096) hat das an Finished-Nachrichten
 // maximaler Groesse gezeigt. 24576 laesst einen vollen Record und einen
 // angefangenen zweiten zu.
-con B_IN:   int64 := 20480;
-con B_OUT:  int64 := 20480;
+con B_IN:   int64 := 32768;
+con B_OUT:  int64 := 32768;
 con B_APP:  int64 := 24576;
-con B_HS:   int64 := 24576;
+con B_HS:   int64 := 32768;
 
 // Die Puffer liegen hinter dem Kopf, auf 64 ausgerichtet angefuegt.
 con O_IN:   int64 := 1936;
-con O_OUT:  int64 := 22416;
+con O_OUT:  int64 := 141344;
 con O_APP:  int64 := 42896;
-con O_HS:   int64 := 67472;
+con O_HS:   int64 := 174112;
 // Der Client muss sein ClientHello aufbewahren: der Transkript-Hash haengt an
 // der Cipher-Suite, und die kennt er erst mit dem ServerHello. Darum wird das
 // ClientHello hier abgelegt und erst danach in den Hash gegeben.
-con O_CH:   int64 := 92048;
-con B_CH:   int64 := 2048;
+con O_CH:   int64 := 137248;    // hinter dem Kopf-Anhang, siehe V_SIZE
+con B_CH:   int64 := 4096;      // ein Hybrid-Anteil allein hat 1216 Byte
 
 // Kratzspeicher der Verbindung. Nach TlsNeu wird NICHTS mehr belegt: jede
 // Funktion, die einen Zwischenpuffer braucht, nimmt ihr Stueck hier. Das
@@ -411,16 +420,18 @@ con S_ECY:   int64 := 2712;      // bis 48 Byte Y des ECDH-Punktes
 // der Bereich ist darum auf 3584 gewachsen.
 
 con O_REC:  int64 := 97680;      // 17408 Byte Recordzusammenbau
-con O_MSG:  int64 := 115088;      // 8192 Byte Nachrichtenzusammenbau
-con B_MSG:  int64 := 8192;
+con O_MSG:  int64 := 206880;      // 24576 Byte Nachrichtenzusammenbau
+con B_MSG:  int64 := 24576;
 // Das Zertifikat der Gegenseite wird HIERHER kopiert, bevor es gelesen wird.
 // Der X509-Satz haelt nur Positionen in seinem DER-Puffer; stand dieser
 // Puffer im Empfangsbereich, zeigte der Satz nach dem naechsten Record auf
 // fremde Byte. Gemessen: mit ECDSA und Ed25519 fiel es nicht auf (die
 // folgende CertificateVerify-Nachricht ist kurz), mit RSA wurde der Modulus
 // ueberschrieben und die Pruefung lehnte den eigenen Partner ab.
-con O_CERT:   int64 := 123280;      // 8192 Byte Blattzertifikat
-con B_CERT:   int64 := 8192;
+con O_CERT:   int64 := 67472;       // 12288 Byte Blattzertifikat
+con B_CERT:   int64 := 12288;
+// Bis #3028 lag O_CERT bei 123280 und reichte bis 131471 -- ueber die
+// V_EC_*-Felder ab 130944 hinweg.
 // Dahinter der RSA-Schluessel der eigenen Seite; seine Groesse kommt aus der
 // Unit, darum als Summe in TlsSpeicherBedarf.
 
@@ -439,7 +450,6 @@ con B_CERT:   int64 := 8192;
 con V_EC_SK:      int64 := 130944;   // bis 48 Byte Skalar
 con V_EC_PK:      int64 := 130992;   // bis 97 Byte eigener Punkt
 con V_EC_PEER:    int64 := 131096;   // bis 97 Byte Punkt der Gegenseite
-con V_SHARED:     int64 := 131200;   // bis 48 Byte gemeinsames Geheimnis
 con V_SHAREDLEN:  int64 := 131248;   // dessen tatsaechliche Laenge
 con V_PEERALERT:  int64 := 131768;   // Alertnummer der Gegenseite, -1 = keiner
 con V_PEERALERTST: int64 := 131776;  // deren Stufe (1 warning, 2 fatal)
@@ -526,8 +536,27 @@ con V_CCSGES:     int64 := 132328;
 // V_SIZE ist um die 0-RTT-Felder gewachsen (#2578). O_RSAKEY MUSS gleich
 // V_SIZE bleiben — stand es davor, lag der RSA-Modulus auf den neuen
 // Feldern.
-con V_SIZE:   int64 := 132352;
-con O_RSAKEY: int64 := 132352;
+// #3417: QUIC-Betrieb (RFC 9001). 0 = TLS ueber Records, sonst Zeiger auf den
+// QUIC-Satz (Q_*, angelegt von TlsQuicEin, frei in TlsFrei).
+con V_QUIC:   int64 := 132336;
+con Q_TP:      int64 := 0;    // eigene Transportparameter (Zeiger des Aufrufers)
+con Q_TPLEN:   int64 := 8;
+con Q_PEER:    int64 := 16;   // Puffer fuer die der Gegenseite
+con Q_PEERCAP: int64 := 24;
+con Q_PEERLEN: int64 := 32;   // -1 = keine empfangen
+con Q_ALERT:   int64 := 40;   // erster eigener Alert, -1 = keiner
+con Q_GROESSE: int64 := 48;
+con EXT_QUIC_TP: int64 := 57;
+
+// Hybrid-Austausch (#3025).
+con V_KEM_PK:   int64 := 132352;   // 1216 Byte eigener Anteil
+con V_KEM_DK:   int64 := 133568;   // 2400 Byte ML-KEM-Entschluesselungsschluessel
+con V_KEM_PEER: int64 := 135968;   // 1216 Byte Anteil der Gegenseite
+con V_SHARED:   int64 := 137184;   // bis 64 Byte gemeinsames Geheimnis
+// 137248..141343: ClientHello (O_CH).
+// 141344..231455: O_OUT, O_HS, O_MSG (#3028).
+con V_SIZE:   int64 := 231456;
+con O_RSAKEY: int64 := 231456;
 
 pub fn TlsSpeicherBedarf(): int64 {
     // #2579: zwei X509-Saetze und ein OCSP-Satz. Der zweite Satz ist der
@@ -588,6 +617,7 @@ pub fn TlsNeu(cfg: int64): int64 {
     poke64(c + V_TKTEDMAX, 0);
     poke64(c + V_TKTAUSZEIT, 0);
     poke64(c + V_CCSGES, 0);
+    poke64(c + V_QUIC, 0);
     poke64(c + V_PEERCERT, c + V_SIZE + RsaSchluesselGroesse());
     if (TlsCfgRolle(cfg) == 1) {
         poke64(c + V_ZUSTAND, Z_WARTE_CH);
@@ -602,6 +632,10 @@ pub fn TlsFrei(c: int64): void {
     if (peek64(c + V_12) != 0) { Tls12Frei(peek64(c + V_12)); poke64(c + V_12, 0); }
     // Schluessel und Geheimnisse nicht im Speicher liegen lassen.
     SecureZero(c + V_SEC_HS, V_KOPF - V_SEC_HS);
+    if (peek64(c + V_QUIC) != 0) { free(peek64(c + V_QUIC), Q_GROESSE); }
+    SecureZero(c + V_EC_SK, 48);
+    SecureZero(c + V_KEM_DK, 2400);
+    SecureZero(c + V_SHARED, 64);
     free(c, TlsSpeicherBedarf());
 }
 
@@ -1183,6 +1217,8 @@ fn ticketLesen(c: int64, pos: int64, len: int64): int64 {
                 var m: int64 := 0;
                 var q: int64 := 0;
                 while (q < 4) { m := (m << 8) | (peek8(edp + q) & 0xFF); q := q + 1; }
+                // #3417 (RFC 9001 4.6.1): in QUIC nur 0xffffffff.
+                if (peek64(c + V_QUIC) != 0 && m != 0xFFFFFFFF) { return E_PARAM; }
                 poke64(c + V_TKTEDMAX, m);
             }
         }
@@ -1393,6 +1429,19 @@ fn aeadOeffnen(c: int64, nonce: int64, aad: int64, aadLen: int64,
 // Einen Record schreiben. Bei gesetzter Schreibstufe wird verschluesselt und
 // der aeussere Typ ist application_data (§5.2).
 fn recordSenden(c: int64, typ: int64, daten: int64, len: int64): int64 {
+    var q: int64 := peek64(c + V_QUIC);
+    if (q != 0) {
+        // #3417 (RFC 9001 4): keine Records. Handschlagnachrichten gehen mit
+        // ihrer Verschluesselungsstufe hinaus, ein Alert wird CONNECTION_CLOSE.
+        if (typ == RT_ALERT) {
+            if (peek64(q + Q_ALERT) < 0) { poke64(q + Q_ALERT, peek8(daten + 1) & 0xFF); }
+            return 0;
+        }
+        if (typ != RT_HANDSHAKE) { return E_ABLAUF; }
+        var rcq: int64 := outByte(c, peek64(c + V_KRYPT_SCHR));
+        if (rcq != 0) { return rcq; }
+        return outAnhaengen(c, daten, len);
+    }
     if (peek64(c + V_KRYPT_SCHR) == 0) {
         if (peek64(c + V_OUTPOS) + 5 + len > B_OUT) { return E_PUFFER; }
         var rc: int64 := outByte(c, typ);
@@ -1681,7 +1730,16 @@ fn hsSendenRoh(c: int64, typ: int64, rumpf: int64, len: int64, hashen: bool,
         while (i < p) { poke8(pCh(c) + i, peek8(n + i)); i := i + 1; }
         poke64(c + V_CHLEN, p);
     }
-    return recordSenden(c, RT_HANDSHAKE, n, p);
+    // Eine Nachricht ueber 2^14 Byte braucht mehrere Records (§5.1).
+    var off: int64 := 0;
+    while (off < p) {
+        var teil: int64 := p - off;
+        if (teil > 16384) { teil := 16384; }
+        var rc: int64 := recordSenden(c, RT_HANDSHAKE, n + off, teil);
+        if (rc != 0) { return rc; }
+        off := off + teil;
+    }
+    return 0;
 }
 
 // Ein ClientHello mit PSK-Binder senden (#2577, RFC 8446 §4.2.11.2).
@@ -1747,16 +1805,38 @@ fn suiteSetzen(c: int64, suite: int64): bool {
     return false;
 }
 
-// Erlaubte Gruppen der Konfiguration; 0 heisst alle drei.
-// Bit 0 = x25519, Bit 1 = secp256r1, Bit 2 = secp384r1.
+// Erlaubte Gruppen der Konfiguration; 0 heisst alle vier.
+// Bit 0 = x25519, Bit 1 = secp256r1, Bit 2 = secp384r1, Bit 3 = X25519MLKEM768.
 fn gruppenMaske(c: int64): int64 {
     var m: int64 := TlsCfgGruppen(peek64(c + V_CFG));
-    if (m == 0) { return 7; }
+    if (m == 0) { return 15; }
     return m;
 }
 
-// Laenge des key_share-Anteils einer Gruppe im Protokoll.
-fn gruppenRohLen(grp: int64): int64 { return TkGruppenRohLen(grp); }
+// Laenge des eigenen key_share-Anteils bzw. dessen der Gegenseite. Beim
+// Hybrid haengt sie an der Rolle, sonst sind beide gleich.
+fn gruppenEigenLen(c: int64, grp: int64): int64 {
+    if (grp == GRP_X25519MLKEM768) {
+        if (peek64(c + V_ROLLE) == 1) { return KEM_SERVER_LEN; }
+        return KEM_CLIENT_LEN;
+    }
+    return TkGruppenRohLen(grp);
+}
+
+fn gruppenPeerLen(c: int64, grp: int64): int64 {
+    if (grp == GRP_X25519MLKEM768) {
+        if (peek64(c + V_ROLLE) == 1) { return KEM_CLIENT_LEN; }
+        return KEM_SERVER_LEN;
+    }
+    return TkGruppenRohLen(grp);
+}
+
+// Wohin der Anteil der Gegenseite kommt -- EINE Stelle fuer beide Rollen.
+fn gruppenPeerZiel(c: int64, grp: int64): int64 {
+    if (grp == GRP_X25519MLKEM768) { return c + V_KEM_PEER; }
+    if (gruppenKurve(grp) >= 0) { return c + V_EC_PEER; }
+    return c + V_PEER_PK;
+}
 
 // Die Kurvenkennung von std.crypto.ec zur Gruppenkennung des Protokolls.
 // -1 heisst "keine Weierstrass-Kurve" (also x25519).
@@ -1772,8 +1852,12 @@ fn gruppenGeheimLen(grp: int64): int64 { return TkGruppenGeheimLen(grp); }
 // einem HelloRetryRequest oder handshake_failure, und die Gegenseite erfuhr
 // nicht, dass ihr Anteil kaputt war (16 Faelle in tlsfuzzers
 // test-tls13-ecdhe-curves, #2096).
-fn ksEintragPruefen(grp: int64, roh: int64, rohLen: int64): int64 {
-    if (rohLen != gruppenRohLen(grp)) { return E_PARAM; }
+fn ksEintragPruefen(c: int64, grp: int64, roh: int64, rohLen: int64): int64 {
+    if (rohLen != gruppenPeerLen(c, grp)) { return E_PARAM; }
+    // FIPS 203 §7.2: der Server MUSS den Kapselungsschluessel pruefen.
+    if (grp == GRP_X25519MLKEM768 && peek64(c + V_ROLLE) == 1) {
+        if (!MLKEMPublicKeyOk(roh, 3)) { return E_PARAM; }
+    }
     var kurve: int64 := gruppenKurve(grp);
     if (kurve >= 0) {
         // Unkomprimiert, also 0x04 || X || Y. Komprimierte Punkte sind in
@@ -1794,6 +1878,7 @@ fn gruppeErlaubt(c: int64, grp: int64): bool {
     if (grp == GRP_X25519) { return (m & 1) != 0; }
     if (grp == GRP_SECP256R1) { return (m & 2) != 0; }
     if (grp == GRP_SECP384R1) { return (m & 4) != 0; }
+    if (grp == GRP_X25519MLKEM768) { return (m & 8) != 0; }
     return false;
 }
 
@@ -1801,15 +1886,20 @@ fn gruppeErlaubt(c: int64, grp: int64): bool {
 // Gruppen durchprobieren — vorher stand die Reihenfolge an drei Stellen als
 // `while (wg < 2)` mit einer if-Kette, und eine neue Gruppe haette in alle
 // drei muessen.
-con GRP_ANZAHL: int64 := 3;
+con GRP_ANZAHL: int64 := 4;
 
-fn gruppeNachRang(i: int64): int64 { return TkGruppeNachRang(i); }
+// Hybrid zuerst; die klassischen Raenge teilt sich die Unit mit DTLS.
+fn gruppeNachRang(i: int64): int64 {
+    if (i == 0) { return GRP_X25519MLKEM768; }
+    return TkGruppeNachRang(i - 1);
+}
 
 // Eigenes Paar fuer die gewaehlte Gruppe erzeugen. Wird bei HRR ein zweites
 // Mal mit einer anderen Gruppe aufgerufen.
 fn gruppenPaar(c: int64): bool {
     var grp: int64 := peek64(c + V_GRUPPE);
     var kurve: int64 := gruppenKurve(grp);
+    if (grp == GRP_X25519MLKEM768) { return hybridPaar(c); }
     if (kurve >= 0) {
         var fb: int64 := EcFieldBytes(kurve);
         var x: int64 := pScr(c) + S_ECX;
@@ -1832,12 +1922,60 @@ fn gruppenPaar(c: int64): bool {
     return true;
 }
 
+// X25519MLKEM768: der Client erzeugt beide Schluesselpaare; der Server
+// kapselt gegen den bereits gelesenen Client-Anteil (V_KEM_PEER) und legt
+// ss_mlkem gleich in die erste Haelfte von V_SHARED.
+fn hybridPaar(c: int64): bool {
+    var seed: int64 := pScr(c) + S_K1;      // 128 Byte bis S_K3
+    var server: bool := peek64(c + V_ROLLE) == 1;
+    var xPos: int64 := 1184;
+    if (server) {
+        if (RandBytesExact(seed, 32) != 32) { return false; }
+        MLKEMEncapsulate(c + V_KEM_PEER, 3, seed, c + V_KEM_PK, c + V_SHARED);
+        xPos := 1088;
+    } else {
+        if (RandBytesExact(seed, 64) != 64) { return false; }
+        MLKEMKeyGen(seed, 3, c + V_KEM_PK, c + V_KEM_DK);
+    }
+    SecureZero(seed, 64);
+    if (RandBytesExact(seed, 32) != 32) { return false; }
+    X25519KeyGen(seed, c + V_EPH_PK, c + V_EPH_SK);
+    SecureZero(seed, 32);
+    var i: int64 := 0;
+    while (i < 32) {
+        poke8(c + V_KEM_PK + xPos + i, peek8(c + V_EPH_PK + i));
+        i += 1;
+    }
+    return true;
+}
+
+// Geheimnis = ss_mlkem || ss_x25519, unverarbeitet in den Key Schedule.
+fn hybridGeheimnis(c: int64): bool {
+    var xPos: int64 := 1184;                  // Server liest den Client-Anteil
+    if (peek64(c + V_ROLLE) != 1) {
+        MLKEMDecapsulate(c + V_KEM_DK, 3, c + V_KEM_PEER, c + V_SHARED);
+        xPos := 1088;
+    }
+    // Nullfall der X25519-Haelfte bricht ab wie bei der Gruppe x25519.
+    return X25519SharedSecret(c + V_EPH_SK, c + V_KEM_PEER + xPos, c + V_SHARED + 32);
+}
+
+// Hat der Client neben dem Hybrid auch einen x25519-Anteil gesendet? Nur im
+// ersten ClientHello: nach einem HRR steht genau EIN Anteil (§4.1.2). Der
+// x25519-Schluessel ist derselbe wie in der Hybridhaelfte, was der
+// Hybrid-Entwurf innerhalb eines ClientHello zulaesst.
+fn zweiterAnteil(c: int64): bool {
+    return peek64(c + V_GRUPPE) == GRP_X25519MLKEM768 && peek64(c + V_HRR) == 0
+        && gruppeErlaubt(c, GRP_X25519);
+}
+
 // Laenge des eigenen oeffentlichen Anteils in der gewaehlten Gruppe.
 fn gruppenPkLen(c: int64): int64 {
-    return gruppenRohLen(peek64(c + V_GRUPPE));
+    return gruppenEigenLen(c, peek64(c + V_GRUPPE));
 }
 
 fn gruppenPk(c: int64): int64 {
+    if (peek64(c + V_GRUPPE) == GRP_X25519MLKEM768) { return c + V_KEM_PK; }
     if (gruppenKurve(peek64(c + V_GRUPPE)) >= 0) { return c + V_EC_PK; }
     return c + V_EPH_PK;
 }
@@ -1849,6 +1987,7 @@ fn gruppenGeheimnis(c: int64): bool {
     var grp0: int64 := peek64(c + V_GRUPPE);
     poke64(c + V_SHAREDLEN, gruppenGeheimLen(grp0));
     var kurve: int64 := gruppenKurve(grp0);
+    if (grp0 == GRP_X25519MLKEM768) { return hybridGeheimnis(c); }
     if (kurve >= 0) {
         if ((peek8(c + V_EC_PEER) & 0xFF) != 4) { return false; }
         var fb: int64 := EcFieldBytes(kurve);
@@ -1938,14 +2077,20 @@ fn clientHelloBauen(c: int64, zweites: bool): int64 {
 
     var p: int64 := w16(buf, 0, 0x0303);                 // legacy_version
     p := wBytes(buf, p, c + V_RANDOM, 32);
-    p := wByte(buf, p, 32);
-    p := wBytes(buf, p, c + V_SESSID, 32);
+    // #3417: QUIC verbietet den Kompatibilitaetsmodus, die session_id ist leer.
+    var quic: int64 := peek64(c + V_QUIC);
+    if (quic != 0) {
+        p := wByte(buf, p, 0);
+    } else {
+        p := wByte(buf, p, 32);
+        p := wBytes(buf, p, c + V_SESSID, 32);
+    }
     // Cipher-Suites. Mit freigeschaltetem TLS 1.2 kommen dessen Suiten
     // dahinter: ein 1.3-Server nimmt eine der ersten drei, ein Server ohne
     // 1.3 eine der hinteren. EIN ClientHello fuer beide Versionen, weil das
     // Transkript an den gesendeten Byte haengt und zwei verschiedene
     // ClientHellos nicht zusammenpassen wuerden.
-    var mit12: bool := TlsCfgErlaubt12(cfg) && !zweites;
+    var mit12: bool := TlsCfgErlaubt12(cfg) && !zweites && quic == 0;
     if (mit12) {
         p := w16(buf, p, 18);
         p := w16(buf, p, CS_AES128_GCM_SHA256);
@@ -1978,17 +2123,16 @@ fn clientHelloBauen(c: int64, zweites: bool): int64 {
     // Die ERLAUBNIS bleibt hier (sie haengt an der Vorgabe), die Byte
     // schreibt std.net.tls_kern. Uebergeben wird eine Maske in der
     // Rangfolge: Bit i gehoert zu Rang i.
-    var grMaske: int64 := 0;
-    var rg1: int64 := 0;
-    while (rg1 < GRP_ANZAHL) {
-        if (gruppeErlaubt(c, gruppeNachRang(rg1))) { grMaske := grMaske | (1 << rg1); }
-        rg1 := rg1 + 1;
-    }
+    var grMaske: int64 := gruppenMaske(c) & 15;
     p := TkExtSupportedGroups(buf, p, grMaske);
-    // key_share: ein Anteil, in der Gruppe aus V_GRUPPE. Bietet der Server
-    // sie nicht an, kommt ein HelloRetryRequest — darum reicht einer.
+    // key_share: ein Anteil in der Gruppe aus V_GRUPPE, beim Hybrid dazu
+    // x25519. Bietet der Server keine davon an, kommt ein HRR.
     var pkLen: int64 := gruppenPkLen(c);
-    p := TkExtKeyShareCh(buf, p, peek64(c + V_GRUPPE), gruppenPk(c), pkLen);
+    if (zweiterAnteil(c)) {
+        p := TkExtKeyShareChHybrid(buf, p, gruppenPk(c), pkLen, c + V_EPH_PK);
+    } else {
+        p := TkExtKeyShareCh(buf, p, peek64(c + V_GRUPPE), gruppenPk(c), pkLen);
+    }
     // signature_algorithms (RFC 8446 §4.2.3), in unserer Vorliebe:
     // ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384,
     // rsa_pss_rsae_sha256/384/512, ed25519.
@@ -2003,7 +2147,10 @@ fn clientHelloBauen(c: int64, zweites: bool): int64 {
     poke64(sl + 24, 0x0805);     // rsa_pss_rsae_sha384
     poke64(sl + 32, 0x0806);     // rsa_pss_rsae_sha512
     poke64(sl + 40, 0x0807);     // ed25519
-    p := TkExtSigAlgs(buf, p, sl, 6);
+    poke64(sl + 48, 0x0905);     // mldsa65
+    poke64(sl + 56, 0x0906);     // mldsa87
+    poke64(sl + 64, 0x0904);     // mldsa44
+    p := TkExtSigAlgs(buf, p, sl, 9);
     // #2579: status_request (RFC 6066 Paragraph 8, Typ 5). NUR wenn die
     // Vorgabe das Pruefen ueberhaupt will -- eine Erweiterung anzubieten und
     // die Antwort dann wegzuwerfen waere eine Zusage ohne Deckung, und die
@@ -2026,6 +2173,11 @@ fn clientHelloBauen(c: int64, zweites: bool): int64 {
     var alpnLen: int64 := TlsCfgAlpnLen(cfg);
     if (TlsCfgAlpn(cfg) != 0 && alpnLen > 0) {
         p := TkExtAlpn(buf, p, TlsCfgAlpn(cfg), alpnLen);
+    }
+    if (quic != 0) {
+        p := w16(buf, p, EXT_QUIC_TP);
+        p := w16(buf, p, peek64(quic + Q_TPLEN));
+        p := wBytes(buf, p, peek64(quic + Q_TP), peek64(quic + Q_TPLEN));
     }
 
     // Die Zutaten, die TLS 1.2 braucht: ohne sie lehnt die 1.2-Maschine den
@@ -2101,6 +2253,10 @@ fn clientHelloBauen(c: int64, zweites: bool): int64 {
         p := wByte(buf, p, hlT);
         var z: int64 := 0;
         while (z < hlT) { p := wByte(buf, p, 0); z := z + 1; }
+    } else if (quic != 0) {
+        // #3417: ohne psk_key_exchange_modes schickt der Server kein Ticket
+        // (RFC 8446 4.2.9) -- und ohne Ticket gibt es spaeter kein 0-RTT.
+        p := TkExtPskModes(buf, p);
     }
 
     w16(buf, extLenPos, p - extStart);
@@ -2227,8 +2383,11 @@ fn certRequestSenden(c: int64): int64 {
     p += 2;
     var extStart: int64 := p;
     // signature_algorithms ist Pflicht in CertificateRequest (§4.3.2)
-    p := w16(buf, p, 13); p := w16(buf, p, 14);
-    p := w16(buf, p, 12);
+    p := w16(buf, p, 13); p := w16(buf, p, 20);
+    p := w16(buf, p, 18);
+    p := w16(buf, p, 0x0905);
+    p := w16(buf, p, 0x0906);
+    p := w16(buf, p, 0x0904);
     p := w16(buf, p, 0x0403);
     p := w16(buf, p, 0x0503);
     p := w16(buf, p, 0x0804);
@@ -2263,7 +2422,7 @@ fn certSenden(c: int64): int64 {
     // + 3 (Laenge der OCSPResponse) + die Antwort selbst.
     if (ocsp != 0) { gesamt += 8 + ocspLen; }
 
-    if (gesamt + 16 > 4000) { return E_PUFFER; }
+    if (gesamt + 16 > B_MSG - 4096) { return E_PUFFER; }
     var buf: int64 := pMsg(c) + 4096;
     var p: int64 := wByte(buf, 0, 0);                     // request_context leer
     p := w24(buf, p, gesamt);
@@ -2441,6 +2600,10 @@ fn eigeneSchluesselart(c: int64): int64 {
     if (RsaPrivAusPkcs8(der, len, pRsa(c))) { return 3; }
     if (RsaPrivAusPkcs1(der, len, pRsa(c))) { return 3; }
     if (Ed25519PrivAusPkcs8(der, len, pScr(c) + S_SEED)) { return 4; }
+    var stufe: int64 := PkeyLiesMldsa(der, len, 0);
+    if (stufe == 44) { return 8; }
+    if (stufe == 65) { return 9; }
+    if (stufe == 87) { return 10; }
     return 0;
 }
 
@@ -2464,6 +2627,8 @@ fn eigeneSchemata(art: int64, out: int64): int64 {
         return 3;
     }
     if (art == 4) { poke64(out, 0x0807); return 1; }
+    // ML-DSA: die Art ist die Schluesselart aus std.crypto.x509 (8..10).
+    if (art >= 8 && art <= 10) { poke64(out, 0x0904 + art - 8); return 1; }
     return 0;
 }
 
@@ -2583,6 +2748,23 @@ fn certVerifySenden(c: int64, serverRolle: bool): int64 {
         return hsSenden(c, HS_CERT_VERIFY, mb, p3);
     }
 
+    // ML-DSA (draft-ietf-tls-mldsa): rein, leerer Kontext.
+    if (art >= 8) {
+        var sk: int64 := alloc(MLDSA87_SK);
+        var sigM: int64 := alloc(MLDSA87_SIG);
+        var stufe: int64 := PkeyLiesMldsa(aktKey(c), aktKeyLen(c), sk);
+        var nM: int64 := 0;
+        if (stufe != 0) { nM := MLDSASign(sk, stufe, inhalt, len, sigM); }
+        SecureZero(sk, MLDSA87_SK);
+        free(sk, MLDSA87_SK);
+        var mbM: int64 := pMsg(c) + 4096;
+        var pM: int64 := 0;
+        if (nM > 0) { pM := TkCvRumpf(mbM, 0, schema, sigM, nM); }
+        free(sigM, MLDSA87_SIG);
+        if (nM <= 0) { return E_SIGNATUR; }
+        return hsSenden(c, HS_CERT_VERIFY, mbM, pM);
+    }
+
     // Ed25519 signiert den Inhalt selbst, ohne Vorhash.
     var seed: int64 := scr + S_SEED;
     Ed25519Sign(seed, inhalt, len, sigBuf);
@@ -2621,6 +2803,7 @@ fn ccsDummySenden(c: int64): int64 {
     // dort hinaus (siehe serverClientHello), und der Aufruf hinter dem
     // ServerHello darf es dann nicht wiederholen.
     if (peek64(c + V_CCSGES) == 1) { return 0; }
+    if (peek64(c + V_QUIC) != 0) { return 0; }       // #3417: kein CCS in QUIC (RFC 9001 8.4)
     poke64(c + V_CCSGES, 1);
     var pos: int64 := peek64(c + V_OUTPOS);
     if (pos + 6 > B_OUT) { return E_PUFFER; }
@@ -2738,6 +2921,7 @@ fn serverHelloLesen(c: int64, pos: int64, len: int64): int64 {
         if (!gruppeErlaubt(c, neu)) { return E_HRR; }
         // Dieselbe Gruppe erneut zu verlangen ist nach §4.1.4 verboten.
         if (neu == peek64(c + V_GRUPPE)) { return E_HRR; }
+        if (neu == GRP_X25519 && zweiterAnteil(c)) { return E_HRR; }
         poke64(c + V_GRUPPE, neu);
         // Cookie mitnehmen, falls eines dabei ist.
         poke64(c + V_COOKIELEN, 0);
@@ -2755,7 +2939,10 @@ fn serverHelloLesen(c: int64, pos: int64, len: int64): int64 {
     var roh: int64 := 0;
     if (ks < 0) { return E_GRUPPE; }
     var grp: int64 := r16(ks, 0);
-    roh := gruppenRohLen(grp);
+    // Der Server hat den zweiten Anteil genommen: ab hier gilt x25519, das
+    // Schluesselpaar steht schon in V_EPH_*.
+    if (grp == GRP_X25519 && zweiterAnteil(c)) { poke64(c + V_GRUPPE, GRP_X25519); }
+    roh := gruppenPeerLen(c, grp);
     if (roh == 0 || !gruppeErlaubt(c, grp)) { return E_GRUPPE; }
     // Der Server darf nur die Gruppe nehmen, zu der wir einen Anteil
     // geschickt haben.
@@ -2764,10 +2951,9 @@ fn serverHelloLesen(c: int64, pos: int64, len: int64): int64 {
     // Dieselbe Pruefung wie auf der Serverseite (ksEintragPruefen) — die
     // beiden muessen uebereinstimmen, sonst nimmt eine Rolle an, was die
     // andere abweist.
-    var pr2: int64 := ksEintragPruefen(grp, ks + 4, roh);
+    var pr2: int64 := ksEintragPruefen(c, grp, ks + 4, roh);
     if (pr2 != 0) { return pr2; }
-    var ziel: int64 := c + V_PEER_PK;
-    if (gruppenKurve(grp) >= 0) { ziel := c + V_EC_PEER; }
+    var ziel: int64 := gruppenPeerZiel(c, grp);
     i := 0;
     while (i < roh) { poke8(ziel + i, peek8(ks + 4 + i)); i := i + 1; }
     return 0;
@@ -2869,11 +3055,10 @@ fn clientHelloLesen(c: int64, pos: int64, len: int64): int64 {
                 var grp: int64 := r16(ks, r);
                 var kl: int64 := r16(ks, r + 2);
                 if (grp == wunschG) {
-                    var pr: int64 := ksEintragPruefen(grp, ks + r + 4, kl);
+                    var pr: int64 := ksEintragPruefen(c, grp, ks + r + 4, kl);
                     if (pr != 0) { return pr; }
                     poke64(c + V_GRUPPE, wunschG);
-                    var ziel: int64 := c + V_PEER_PK;
-                    if (gruppenKurve(wunschG) >= 0) { ziel := c + V_EC_PEER; }
+                    var ziel: int64 := gruppenPeerZiel(c, wunschG);
                     var j: int64 := 0;
                     while (j < kl) { poke8(ziel + j, peek8(ks + r + 4 + j)); j := j + 1; }
                     habe := true;
@@ -3234,6 +3419,18 @@ fn certVerifyLesen(c: int64, pos: int64, len: int64, gegenseiteIstServer: bool):
         return 0;
     }
 
+    if (schema >= 0x0904 && schema <= 0x0906) {
+        // Schema und Schluesselart muessen dieselbe Stufe nennen.
+        if (keyAlg != schema - 0x0904 + 8) { return E_UNTERSTUETZT; }
+        var stufe: int64 := 44;
+        var pkSoll: int64 := MLDSA44_PK;
+        if (schema == 0x0905) { stufe := 65; pkSoll := MLDSA65_PK; }
+        if (schema == 0x0906) { stufe := 87; pkSoll := MLDSA87_PK; }
+        if (kLen != pkSoll) { return E_UNTERSTUETZT; }
+        if (MLDSAVerify(kPos, stufe, inhalt, l, sig, sigLen) != 1) { return E_SIGNATUR; }
+        return 0;
+    }
+
     // Alles andere — darunter rsa_pkcs1_*, das RFC 8446 §4.2.3 fuer
     // CertificateVerify ausdruecklich verbietet — wird abgewiesen.
     return E_UNTERSTUETZT;
@@ -3396,7 +3593,7 @@ fn verteilerServer(c: int64): int64 {
 // es nicht 0x0304, uebernimmt die 1.2-Maschine den angefangenen Handschlag.
 fn verteilerClient(c: int64): int64 {
     var cfg: int64 := peek64(c + V_CFG);
-    if (!TlsCfgErlaubt12(cfg)) { return 0; }
+    if (!TlsCfgErlaubt12(cfg) || peek64(c + V_QUIC) != 0) { return 0; }
     var tp: int64 := pScr(c) + S_TP;
     var pp: int64 := pScr(c) + S_PP;
     var lp: int64 := pScr(c) + S_LP;
@@ -3419,8 +3616,12 @@ fn verteilerClient(c: int64): int64 {
     var c12: int64 := Tls12Neu(cfg);
     if (c12 == 0) { return E_KONFIG; }
     var grp: int64 := peek64(c + V_GRUPPE);
+    var epk: int64 := gruppenPk(c);
+    // TLS 1.2 kennt keine Hybridgruppe: weitergereicht wird ihre
+    // X25519-Haelfte.
+    if (grp == GRP_X25519MLKEM768) { grp := GRP_X25519; epk := c + V_EPH_PK; }
     if (!Tls12UebernehmenClient(c12, c + V_RANDOM, grp, c + V_EPH_SK,
-                                gruppenPk(c), pCh(c), peek64(c + V_CHLEN))) {
+                                epk, pCh(c), peek64(c + V_CHLEN))) {
         Tls12Frei(c12);
         return E_VERSION;
     }
@@ -3488,7 +3689,7 @@ fn fehlerSetzen(c: int64, rc: int64): int64 {
 }
 
 fn clientStart(c: int64): int64 {
-    if (!eigeneWerte(c, true)) { return fehlerSetzen(c, E_KONFIG); }
+    if (!eigeneWerte(c, peek64(c + V_QUIC) == 0)) { return fehlerSetzen(c, E_KONFIG); }
     var rc: int64 := clientHelloSenden(c);
     if (rc != 0) { return fehlerSetzen(c, rc); }
 
@@ -3568,7 +3769,7 @@ fn clientServerHello(c: int64): int64 {
     // keys"), und zwischen ServerHello und EncryptedExtensions sendet der
     // Client nichts. Umgestellt wird entweder beim Ablehnen oder nach dem
     // end_of_early_data — beide Stellen stehen in clientHandschlag.
-    if (peek64(c + V_EDZUSTAND) != 1) {
+    if (peek64(c + V_EDZUSTAND) != 1 || peek64(c + V_QUIC) != 0) {
         if (!schreibSchluessel(c, c + V_SEC_CHS, 1)) { return fehlerSetzen(c, E_KONFIG); }
     }
     poke64(c + V_ZUSTAND, Z_WARTE_HS);
@@ -3588,6 +3789,24 @@ fn clientHandschlag(c: int64): int64 {
         var len: int64 := peek64(lp);
 
         if (typ == HS_EE) {
+            var qe: int64 := peek64(c + V_QUIC);
+            if (qe != 0) {
+                // #3417 (RFC 9001 8.2): ohne Transportparameter abbrechen.
+                var tpp: int64 := extSuchen(pos, 0, len, EXT_QUIC_TP, el);
+                if (tpp < 0) {
+                    alertSenden(c, 2, 109);                  // missing_extension
+                    return fehlerSetzen(c, E_FORMAT);
+                }
+                if (peek64(el) > peek64(qe + Q_PEERCAP)) { return fehlerSetzen(c, E_PUFFER); }
+                var z3: int64 := 0;
+                while (z3 < peek64(el)) { poke8(peek64(qe + Q_PEER) + z3, peek8(tpp + z3)); z3 += 1; }
+                poke64(qe + Q_PEERLEN, peek64(el));
+                // RFC 9001 8.1: ohne ausgehandeltes ALPN keine Verbindung.
+                if (extSuchen(pos, 0, len, 16, el) < 0) {
+                    alertSenden(c, 2, 120);                  // no_application_protocol
+                    return fehlerSetzen(c, E_ABLAUF);
+                }
+            }
             // ALPN-Auswahl des Servers uebernehmen
             var ap: int64 := extSuchen(pos, 0, len, 16, el);
             if (ap >= 0 && peek64(el) >= 4) {
@@ -3649,7 +3868,9 @@ fn clientHandschlag(c: int64): int64 {
             // (§4.4.1 zaehlt sie zwischen EncryptedExtensions und dem
             // Finished des Clients auf); wer sie auslaesst, rechnet ein
             // anderes verify_data als der Server.
-            if (peek64(c + V_EDZUSTAND) == 2 && peek64(c + V_EOEDGES) == 0) {
+            // #3417: QUIC kennt kein end_of_early_data (RFC 9001 8.3).
+            if (peek64(c + V_EDZUSTAND) == 2 && peek64(c + V_EOEDGES) == 0
+                && peek64(c + V_QUIC) == 0) {
                 var leerE: int64 := pScr(c) + S_K1;
                 var rcE: int64 := hsSenden(c, HS_EOED, leerE, 0);
                 if (rcE != 0) { return fehlerSetzen(c, rcE); }
@@ -4227,7 +4448,7 @@ fn secretFortschreiben(c: int64, secret: int64): bool {
 pub fn TlsKeyUpdateSenden(c: int64, anfordern: bool): int64 {
     // TLS 1.2 kennt kein KeyUpdate; dort gaebe es nur Renegotiation, und
     // die wird abgewiesen.
-    if (peek64(c + V_12) != 0) { return E_UNTERSTUETZT; }
+    if (peek64(c + V_12) != 0 || peek64(c + V_QUIC) != 0) { return E_UNTERSTUETZT; }
     if (peek64(c + V_ZUSTAND) != Z_FERTIG) { return E_ABLAUF; }
     var b: int64 := pScr(c) + S_KOPF;
     if (anfordern) { poke8(b, 1); } else { poke8(b, 0); }
@@ -4250,6 +4471,8 @@ fn nachHandschlag(c: int64): int64 {
         var pos: int64 := peek64(pp);
         var len: int64 := peek64(lp);
         if (typ == HS_KEY_UPDATE) {
+            // #3417 (RFC 9001 6): QUIC erneuert Schluessel ueber die Key-Phase.
+            if (peek64(c + V_QUIC) != 0) { alertSenden(c, 2, 10); return E_ABLAUF; }
             if (len != 1) { return E_FORMAT; }
             var anf: int64 := peek8(pos) & 0xFF;
             // §4.6.3: ein anderer Wert als 0 oder 1 MUSS illegal_parameter
@@ -4361,4 +4584,81 @@ pub fn TlsSchliessen(c: int64): void {
         poke64(c + V_CLOSEGESENDET, 1);
     }
     poke64(c + V_ZUSTAND, Z_ZU);
+}
+
+// ---------------------------------------------------------------------------
+// #3417: QUIC-Betrieb (RFC 9001) -- nur Clientrolle
+//
+// TlsSchritt und TlsAusgabe bleiben. Die Ausgabe ist eine Folge
+// [Stufe 1 Byte][Handschlagnachricht], Stufe 0 Initial, 1 Handshake.
+// Eingang geht ueber TlsQuicFuetter statt TlsFuetter.
+// ---------------------------------------------------------------------------
+
+// Vor dem ersten TlsSchritt. `tp` muss so lange leben wie die Verbindung.
+pub fn TlsQuicEin(c: int64, tp: int64, tpLen: int64, peer: int64, peerCap: int64): bool {
+    if (peek64(c + V_ZUSTAND) != Z_START || peek64(c + V_QUIC) != 0) { return false; }
+    if (!TlsCfgErlaubt13(peek64(c + V_CFG))) { return false; }
+    var q: int64 := alloc(Q_GROESSE);
+    if (q == 0) { return false; }
+    poke64(q + Q_TP, tp); poke64(q + Q_TPLEN, tpLen);
+    poke64(q + Q_PEER, peer); poke64(q + Q_PEERCAP, peerCap);
+    poke64(q + Q_PEERLEN, 0 - 1); poke64(q + Q_ALERT, 0 - 1);
+    poke64(c + V_QUIC, q);
+    return true;
+}
+
+pub fn TlsQuicPeerTpLen(c: int64): int64 { return peek64(peek64(c + V_QUIC) + Q_PEERLEN); }
+pub fn TlsQuicAlert(c: int64): int64 { return peek64(peek64(c + V_QUIC) + Q_ALERT); }
+
+// Stufe, auf der die naechsten CRYPTO-Byte erwartet werden: 0, 1 oder 2.
+pub fn TlsQuicLeseStufe(c: int64): int64 { return peek64(c + V_KRYPT_LESE); }
+
+// CRYPTO-Byte der Stufe `stufe` in Reihenfolge uebernehmen. Rueckgabe: Zahl der
+// uebernommenen Byte (0: andere Stufe oder Puffer voll), sonst ein Fehlercode.
+// Danach TlsSchritt rufen.
+pub fn TlsQuicFuetter(c: int64, stufe: int64, buf: int64, len: int64): int64 {
+    if (peek64(c + V_QUIC) == 0) { return E_KONFIG; }
+    if (peek64(c + V_ZUSTAND) == Z_FEHLER) { return peek64(c + V_FEHLER); }
+    if (stufe != peek64(c + V_KRYPT_LESE)) { return 0; }
+    var gelesen: int64 := peek64(c + V_HSGELESEN);
+    var rest: int64 := peek64(c + V_HSPOS) - gelesen;
+    if (gelesen > 0) {
+        var k: int64 := 0;
+        while (k < rest) { poke8(pHs(c) + k, peek8(pHs(c) + gelesen + k)); k += 1; }
+        poke64(c + V_HSGELESEN, 0);
+        poke64(c + V_HSPOS, rest);
+    }
+    var n: int64 := len;
+    if (n > B_HS - rest) { n := B_HS - rest; }
+    var i: int64 := 0;
+    while (i < n) { poke8(pHs(c) + rest + i, peek8(buf + i)); i += 1; }
+    poke64(c + V_HSPOS, rest + n);
+    // Nach dem Handschlag (NewSessionTicket) ruft TlsSchritt nichts mehr.
+    if (peek64(c + V_ZUSTAND) == Z_FERTIG) {
+        var rc: int64 := nachHandschlag(c);
+        if (rc < 0) { return fehlerSetzen(c, rc); }
+    }
+    return n;
+}
+
+// Verkehrsgeheimnis einer Stufe: 1 Handshake, 2 Anwendung, 3 0-RTT (nur
+// eigene Senderichtung). `senden` = eigene Richtung. Rueckgabe: Laenge
+// (32 oder 48), 0 = liegt nicht vor. Der Aufrufer fragt erst, wenn die Stufe
+// erreicht ist (TlsQuicLeseStufe bzw. TlsFruehZustand).
+pub fn TlsQuicSecret(c: int64, stufe: int64, senden: bool, out: int64): int64 {
+    var src: int64 := 0;
+    var hl: int64 := peek64(c + V_HASHLEN);
+    if (stufe == 1) {
+        if (senden) { src := c + V_SEC_CHS; } else { src := c + V_SEC_SHS; }
+    } else if (stufe == 2) {
+        if (senden) { src := c + V_SEC_CAP; } else { src := c + V_SEC_SAP; }
+    } else if (stufe == 3 && senden) {
+        src := c + V_SEC_CET;
+        hl := peek64(c + V_TKTHL);
+    } else {
+        return 0;
+    }
+    var i: int64 := 0;
+    while (i < hl) { poke8(out + i, peek8(src + i)); i += 1; }
+    return hl;
 }

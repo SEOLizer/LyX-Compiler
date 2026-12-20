@@ -1,0 +1,487 @@
+// std/ndarray.lyx — reelle f64-Tensoren mit eigenen Schrittweiten (#2905)
+//
+// Ein Tensor ist ein Deskriptor im Speicher des Aufrufers (NdDescSize() Byte):
+// Datenadresse, Rang (0..8), Form und Schrittweiten in ELEMENTEN. Die
+// Schrittweiten werden nicht aus der Form hergeleitet; Transponieren, Permutieren,
+// Ausschnitt und Dehnen sind deshalb Ansichten ohne Kopie. Spaltenweises
+// Layout ist eine Schrittweitenbelegung (NdInitStrided).
+//
+// Die komplexe Schwester ist std/tensor.lyx: NdStrides/offset entsprechen
+// TenStrides/TenFlatIndex/TenUnflatten dort (zeilenweise, letzte Achse am
+// schnellsten) — die beiden muessen uebereinstimmen.
+//
+// Keine Funktion belegt Speicher. Formfehler liefern false (bzw. -1) und lassen
+// die Ausgabedaten unberuehrt; es gibt KEIN implizites Broadcasting.
+// Ausgabedaten duerfen bei NdContract/NdEinsum keinen Eingang ueberlappen.
+// Die Adresse in Daten und Schrittweiten wird nicht gegen eine Puffergroesse
+// geprueft.
+
+@description("Real f64 tensors with strided views, explicit broadcasting, contraction and einsum")
+@author("Andreas Röne")
+@copyright("2026 Andreas Röne")
+unit std.ndarray;
+
+con ND_MAXRANG: int64 := 8;
+con _SHAPE: int64 := 16;
+con _STRIDE: int64 := 80;
+
+pub fn NdDescSize(): int64 { return 144; }
+
+pub fn NdData(d: int64): int64 { return peek64(d); }
+pub fn NdRank(d: int64): int64 { return peek64(d + 8); }
+pub fn NdDim(d: int64, k: int64): int64 { return peek64(d + _SHAPE + k * 8); }
+pub fn NdStride(d: int64, k: int64): int64 { return peek64(d + _STRIDE + k * 8); }
+
+fn _kopf(d: int64, data: int64, rank: int64): void {
+  poke64(d, data);
+  poke64(d + 8, rank);
+}
+
+fn _achse(d: int64, k: int64, n: int64, stride: int64): void {
+  poke64(d + _SHAPE + k * 8, n);
+  poke64(d + _STRIDE + k * 8, stride);
+}
+
+pub fn NdSize(d: int64): int64 {
+  var n: int64 := 1;
+  var k: int64 := 0;
+  while (k < NdRank(d)) { n := n * NdDim(d, k); k := k + 1; }
+  return n;
+}
+
+fn _formOk(shape: int64, rank: int64): bool {
+  if (rank < 0 || rank > ND_MAXRANG) { return false; }
+  var k: int64 := 0;
+  while (k < rank) {
+    if (peek64(shape + k * 8) < 1) { return false; }
+    k := k + 1;
+  }
+  return true;
+}
+
+// Zusammenhaengender, zeilenweiser Tensor ueber data.
+pub fn NdInit(d: int64, data: int64, shape: int64, rank: int64): bool {
+  if (!_formOk(shape, rank)) { return false; }
+  _kopf(d, data, rank);
+  var schritt: int64 := 1;
+  var k: int64 := rank - 1;
+  while (k >= 0) {
+    var n: int64 := peek64(shape + k * 8);
+    _achse(d, k, n, schritt);
+    schritt := schritt * n;
+    k := k - 1;
+  }
+  return true;
+}
+
+pub fn NdInitStrided(d: int64, data: int64, shape: int64, strides: int64, rank: int64): bool {
+  if (!_formOk(shape, rank)) { return false; }
+  _kopf(d, data, rank);
+  var k: int64 := 0;
+  while (k < rank) {
+    _achse(d, k, peek64(shape + k * 8), peek64(strides + k * 8));
+    k := k + 1;
+  }
+  return true;
+}
+
+// Elementversatz des flach (zeilenweise) gezaehlten Elements i.
+fn _versatz(d: int64, i: int64): int64 {
+  var rest: int64 := i;
+  var off: int64 := 0;
+  var k: int64 := NdRank(d) - 1;
+  while (k >= 0) {
+    var n: int64 := NdDim(d, k);
+    off := off + (rest % n) * NdStride(d, k);
+    rest := rest / n;
+    k := k - 1;
+  }
+  return off;
+}
+
+fn _lies(d: int64, i: int64): f64 { return peekf64(NdData(d) + _versatz(d, i) * 8); }
+fn _schreib(d: int64, i: int64, v: f64): void { pokef64(NdData(d) + _versatz(d, i) * 8, v); }
+
+fn _imBereich(d: int64, idx: int64): int64 {
+  var off: int64 := 0;
+  var k: int64 := 0;
+  while (k < NdRank(d)) {
+    var i: int64 := peek64(idx + k * 8);
+    if (i < 0 || i >= NdDim(d, k)) { panic("std.ndarray: Index ausserhalb der Form"c); }
+    off := off + i * NdStride(d, k);
+    k := k + 1;
+  }
+  return off;
+}
+
+// idx: NdRank(d) int64-Werte. Ein Index ausserhalb der Form bricht ab.
+pub fn NdGet(d: int64, idx: int64): f64 {
+  return peekf64(NdData(d) + _imBereich(d, idx) * 8);
+}
+
+pub fn NdSet(d: int64, idx: int64, v: f64): void {
+  pokef64(NdData(d) + _imBereich(d, idx) * 8, v);
+}
+
+// ── Ansichten (out darf nicht src sein) ──────────────────────────────────────
+
+// Achse k der Ansicht ist Achse perm[k] von src.
+pub fn NdPermute(src: int64, perm: int64, out: int64): bool {
+  var r: int64 := NdRank(src);
+  var gesehen: int64 := 0;
+  var k: int64 := 0;
+  while (k < r) {
+    var p: int64 := peek64(perm + k * 8);
+    if (p < 0 || p >= r) { return false; }
+    if ((gesehen & (1 << p)) != 0) { return false; }
+    gesehen := gesehen | (1 << p);
+    k := k + 1;
+  }
+  _kopf(out, NdData(src), r);
+  k := 0;
+  while (k < r) {
+    var q: int64 := peek64(perm + k * 8);
+    _achse(out, k, NdDim(src, q), NdStride(src, q));
+    k := k + 1;
+  }
+  return true;
+}
+
+// Achsenreihenfolge umgekehrt.
+pub fn NdTranspose(src: int64, out: int64): bool {
+  var r: int64 := NdRank(src);
+  _kopf(out, NdData(src), r);
+  var k: int64 := 0;
+  while (k < r) {
+    _achse(out, k, NdDim(src, r - 1 - k), NdStride(src, r - 1 - k));
+    k := k + 1;
+  }
+  return true;
+}
+
+// Elemente start, start+step, ... (anzahl Stueck) der Achse; step darf negativ
+// sein, nicht 0.
+pub fn NdSlice(src: int64, achse: int64, start: int64, anzahl: int64, step: int64, out: int64): bool {
+  var r: int64 := NdRank(src);
+  if (achse < 0 || achse >= r) { return false; }
+  var n: int64 := NdDim(src, achse);
+  if (anzahl < 1 || anzahl > n || step == 0) { return false; }
+  if (start < 0 || start >= n) { return false; }
+  if (step > n || step < 0 - n) {
+    if (anzahl != 1) { return false; }
+  }
+  var ende: int64 := start + (anzahl - 1) * step;
+  if (anzahl > 1 && (ende < 0 || ende >= n)) { return false; }
+  _kopf(out, NdData(src) + start * NdStride(src, achse) * 8, r);
+  var k: int64 := 0;
+  while (k < r) {
+    _achse(out, k, NdDim(src, k), NdStride(src, k));
+    k := k + 1;
+  }
+  _achse(out, achse, anzahl, step * NdStride(src, achse));
+  return true;
+}
+
+// Zeilenweise dicht? Achsen der Laenge 1 zaehlen nicht.
+pub fn NdIsContiguous(d: int64): bool {
+  var schritt: int64 := 1;
+  var k: int64 := NdRank(d) - 1;
+  while (k >= 0) {
+    if (NdDim(d, k) != 1 && NdStride(d, k) != schritt) { return false; }
+    schritt := schritt * NdDim(d, k);
+    k := k - 1;
+  }
+  return true;
+}
+
+// Kopiert die Ansicht zeilenweise nach outData (NdSize(src) Werte) und
+// beschreibt das Ergebnis in out.
+pub fn NdMaterialize(src: int64, outData: int64, out: int64): bool {
+  var r: int64 := NdRank(src);
+  var n: int64 := NdSize(src);
+  var i: int64 := 0;
+  while (i < n) {
+    pokef64(outData + i * 8, _lies(src, i));
+    i := i + 1;
+  }
+  return NdInit(out, outData, src + _SHAPE, r);
+}
+
+// ── Broadcasting ─────────────────────────────────────────────────────────────
+
+// Gemeinsame Form (von hinten ausgerichtet; je Achse gleich oder 1) nach
+// outShape (Platz fuer 8). Rueckgabe: Rang, -1 bei unvertraeglichen Formen.
+pub fn NdBroadcastShapes(a: int64, b: int64, outShape: int64): int64 {
+  var ra: int64 := NdRank(a);
+  var rb: int64 := NdRank(b);
+  var r: int64 := ra;
+  if (rb > r) { r := rb; }
+  var k: int64 := 1;
+  while (k <= r) {
+    var x: int64 := 1;
+    var y: int64 := 1;
+    if (k <= ra) { x := NdDim(a, ra - k); }
+    if (k <= rb) { y := NdDim(b, rb - k); }
+    if (x != y && x != 1 && y != 1) { return 0 - 1; }
+    if (x == 1) { x := y; }
+    poke64(outShape + (r - k) * 8, x);
+    k := k + 1;
+  }
+  return r;
+}
+
+// Ansicht von src in der Form shape; gedehnte Achsen haben Schrittweite 0.
+// Nicht in diese Ansicht schreiben: viele Indizes teilen sich ein Element.
+pub fn NdBroadcastTo(src: int64, shape: int64, rank: int64, out: int64): bool {
+  var rs: int64 := NdRank(src);
+  if (!_formOk(shape, rank) || rank < rs) { return false; }
+  var vor: int64 := rank - rs;
+  var k: int64 := vor;
+  while (k < rank) {
+    var n: int64 := NdDim(src, k - vor);
+    if (n != 1 && n != peek64(shape + k * 8)) { return false; }
+    k := k + 1;
+  }
+  _kopf(out, NdData(src), rank);
+  k := 0;
+  while (k < rank) {
+    var schritt: int64 := 0;
+    if (k >= vor && NdDim(src, k - vor) == peek64(shape + k * 8)) {
+      schritt := NdStride(src, k - vor);
+    }
+    _achse(out, k, peek64(shape + k * 8), schritt);
+    k := k + 1;
+  }
+  return true;
+}
+
+// ── elementweise (alle drei Formen identisch) ────────────────────────────────
+
+fn _gleicheForm(a: int64, b: int64): bool {
+  if (NdRank(a) != NdRank(b)) { return false; }
+  var k: int64 := 0;
+  while (k < NdRank(a)) {
+    if (NdDim(a, k) != NdDim(b, k)) { return false; }
+    k := k + 1;
+  }
+  return true;
+}
+
+fn _elementweise(a: int64, b: int64, out: int64, art: int64): bool {
+  if (!_gleicheForm(a, b) || !_gleicheForm(a, out)) { return false; }
+  var n: int64 := NdSize(a);
+  var i: int64 := 0;
+  while (i < n) {
+    var x: f64 := _lies(a, i);
+    var y: f64 := _lies(b, i);
+    if (art == 0) { _schreib(out, i, x + y); }
+    else if (art == 1) { _schreib(out, i, x - y); }
+    else { _schreib(out, i, x * y); }
+    i := i + 1;
+  }
+  return true;
+}
+
+pub fn NdAdd(a: int64, b: int64, out: int64): bool { return _elementweise(a, b, out, 0); }
+pub fn NdSub(a: int64, b: int64, out: int64): bool { return _elementweise(a, b, out, 1); }
+pub fn NdMul(a: int64, b: int64, out: int64): bool { return _elementweise(a, b, out, 2); }
+
+// ── Kontraktion ──────────────────────────────────────────────────────────────
+//
+// Achsenlisten liegen als 4-Bit-Felder in einem int64 (Rang <= 8), damit der
+// Kern ohne Speicher auskommt. Ausgabeachse k des Ergebnisses
+// [freie Achsen von a, freie Achsen von b] (wie TenContract) steht in out an
+// Position ziel[k].
+
+fn _n4(l: int64, i: int64): int64 { return (l >> (i * 4)) & 15; }
+
+fn _kontrahiere(a: int64, b: int64, achsA: int64, achsB: int64, n: int64,
+                out: int64, ziel: int64): bool {
+  var ra: int64 := NdRank(a);
+  var rb: int64 := NdRank(b);
+  var maskeA: int64 := 0;
+  var maskeB: int64 := 0;
+  var summen: int64 := 1;
+  var c: int64 := 0;
+  while (c < n) {
+    var ia: int64 := _n4(achsA, c);
+    var ib: int64 := _n4(achsB, c);
+    if (ia >= ra || ib >= rb) { return false; }
+    if ((maskeA & (1 << ia)) != 0 || (maskeB & (1 << ib)) != 0) { return false; }
+    maskeA := maskeA | (1 << ia);
+    maskeB := maskeB | (1 << ib);
+    if (NdDim(a, ia) != NdDim(b, ib)) { return false; }
+    summen := summen * NdDim(a, ia);
+    c := c + 1;
+  }
+  var ro: int64 := ra + rb - 2 * n;
+  if (ro > ND_MAXRANG || NdRank(out) != ro) { return false; }
+
+  // freie Achsen und Form der Ausgabe pruefen
+  var freiA: int64 := 0;
+  var freiB: int64 := 0;
+  var na: int64 := 0;
+  var nb: int64 := 0;
+  var k: int64 := 0;
+  while (k < ra) {
+    if ((maskeA & (1 << k)) == 0) {
+      if (NdDim(out, _n4(ziel, na)) != NdDim(a, k)) { return false; }
+      freiA := freiA | (k << (na * 4));
+      na := na + 1;
+    }
+    k := k + 1;
+  }
+  k := 0;
+  while (k < rb) {
+    if ((maskeB & (1 << k)) == 0) {
+      if (NdDim(out, _n4(ziel, na + nb)) != NdDim(b, k)) { return false; }
+      freiB := freiB | (k << (nb * 4));
+      nb := nb + 1;
+    }
+    k := k + 1;
+  }
+
+  var anzahl: int64 := NdSize(out);
+  var o: int64 := 0;
+  while (o < anzahl) {
+    // flachen Index der Ausgabe auf die freien Achsen von a und b verteilen
+    var rest: int64 := o;
+    var offA: int64 := 0;
+    var offB: int64 := 0;
+    var offO: int64 := 0;
+    k := ro - 1;
+    while (k >= 0) {
+      var p: int64 := _n4(ziel, k);
+      var laenge: int64 := NdDim(out, p);
+      var i: int64 := rest % laenge;
+      rest := rest / laenge;
+      offO := offO + i * NdStride(out, p);
+      if (k < na) { offA := offA + i * NdStride(a, _n4(freiA, k)); }
+      else { offB := offB + i * NdStride(b, _n4(freiB, k - na)); }
+      k := k - 1;
+    }
+
+    var acc: f64 := 0.0;
+    var s: int64 := 0;
+    while (s < summen) {
+      var r2: int64 := s;
+      var pa: int64 := offA;
+      var pb: int64 := offB;
+      c := n - 1;
+      while (c >= 0) {
+        var m: int64 := NdDim(a, _n4(achsA, c));
+        var j: int64 := r2 % m;
+        r2 := r2 / m;
+        pa := pa + j * NdStride(a, _n4(achsA, c));
+        pb := pb + j * NdStride(b, _n4(achsB, c));
+        c := c - 1;
+      }
+      var x: f64 := peekf64(NdData(a) + pa * 8);
+      var y: f64 := peekf64(NdData(b) + pb * 8);
+      acc := acc + x * y;
+      s := s + 1;
+    }
+    pokef64(NdData(out) + offO * 8, acc);
+    o := o + 1;
+  }
+  return true;
+}
+
+// Kontraktion ueber die Achsenpaare (axesA[i], axesB[i]), i < n. out muss die
+// Form [freie Achsen von a, freie Achsen von b] haben (Skalar: Rang 0).
+pub fn NdContract(a: int64, b: int64, axesA: int64, axesB: int64, n: int64, out: int64): bool {
+  if (n < 0 || n > NdRank(a) || n > NdRank(b)) { return false; }
+  var la: int64 := 0;
+  var lb: int64 := 0;
+  var i: int64 := 0;
+  while (i < n) {
+    var x: int64 := peek64(axesA + i * 8);
+    var y: int64 := peek64(axesB + i * 8);
+    if (x < 0 || x >= ND_MAXRANG || y < 0 || y >= ND_MAXRANG) { return false; }
+    la := la | (x << (i * 4));
+    lb := lb | (y << (i * 4));
+    i := i + 1;
+  }
+  return _kontrahiere(a, b, la, lb, n, out, 1985229328);   // 0x76543210
+}
+
+// ── Einsum ───────────────────────────────────────────────────────────────────
+
+// Position des Zeichens c in spec[von..bis), -1 wenn nicht darin.
+fn _wo(spec: int64, von: int64, bis: int64, c: int64): int64 {
+  var i: int64 := von;
+  while (i < bis) {
+    if (peek8(spec + i) == c) { return i - von; }
+    i := i + 1;
+  }
+  return 0 - 1;
+}
+
+// Ende der Buchstabenfolge ab i; -1, wenn ein Buchstabe darin doppelt ist oder
+// sie laenger als 8 ist.
+fn _folge(spec: int64, i: int64): int64 {
+  var j: int64 := i;
+  while (peek8(spec + j) >= 97 && peek8(spec + j) <= 122) {
+    if (_wo(spec, i, j, peek8(spec + j)) >= 0) { return 0 - 1; }
+    j := j + 1;
+    if (j - i > ND_MAXRANG) { return 0 - 1; }
+  }
+  return j;
+}
+
+// "ij,jk->ik": zwei Operanden, Indizes a..z. Jeder Index steht genau zweimal:
+// in beiden Eingaben (dann wird darueber summiert) oder in einer Eingabe und
+// der Ausgabe. Alles andere — Spur, Summe ueber einen Einzelindex, Index in
+// allen dreien, leere Angabe — liefert false. Eine Zerlegung auf NdContract,
+// kein schnellerer Kern.
+pub fn NdEinsum(spec: pchar, a: int64, b: int64, out: int64): bool {
+  if (spec == 0) { return false; }
+  var s: int64 := spec as int64;
+  if (peek8(s) == 0) { return false; }
+  var e1: int64 := _folge(s, 0);
+  if (e1 < 0 || peek8(s + e1) != 44) { return false; }              // ','
+  var b2: int64 := e1 + 1;
+  var e2: int64 := _folge(s, b2);
+  if (e2 < 0 || peek8(s + e2) != 45 || peek8(s + e2 + 1) != 62) { return false; }   // "->"
+  var b3: int64 := e2 + 2;
+  var e3: int64 := _folge(s, b3);
+  if (e3 < 0 || peek8(s + e3) != 0) { return false; }
+  if (e1 != NdRank(a) || e2 - b2 != NdRank(b) || e3 - b3 != NdRank(out)) { return false; }
+
+  var achsA: int64 := 0;
+  var achsB: int64 := 0;
+  var ziel: int64 := 0;
+  var n: int64 := 0;
+  var frei: int64 := 0;
+  var i: int64 := 0;
+  while (i < e1) {
+    var c: int64 := peek8(s + i);
+    var inB: int64 := _wo(s, b2, e2, c);
+    var inO: int64 := _wo(s, b3, e3, c);
+    if (inB >= 0) {
+      if (inO >= 0) { return false; }
+      achsA := achsA | (i << (n * 4));
+      achsB := achsB | (inB << (n * 4));
+      n := n + 1;
+    } else {
+      if (inO < 0) { return false; }
+      ziel := ziel | (inO << (frei * 4));
+      frei := frei + 1;
+    }
+    i := i + 1;
+  }
+  i := b2;
+  while (i < e2) {
+    var d: int64 := peek8(s + i);
+    if (_wo(s, 0, e1, d) < 0) {
+      var o2: int64 := _wo(s, b3, e3, d);
+      if (o2 < 0) { return false; }
+      ziel := ziel | (o2 << (frei * 4));
+      frei := frei + 1;
+    }
+    i := i + 1;
+  }
+  // Ausgabeindex, der in keiner Eingabe vorkommt
+  if (frei != e3 - b3) { return false; }
+  return _kontrahiere(a, b, achsA, achsB, n, out, ziel);
+}

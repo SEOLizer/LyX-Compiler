@@ -1,0 +1,136 @@
+// Gegenprobe zu #3417, gestartet von tests/quic_3417_test.sh gegen aioquic.
+// Aufruf: quic <port> <ca.der> <modus>. Ausgabe: Zeilen "name=wert".
+
+import std.fs;
+import std.time;
+import std.net.quic;
+import std.net.dns;
+import std.net.tls_config;
+import std.crypto.aes;
+import std.crypto.aesgcm;
+
+fn zeile(name: pchar, wert: int64) { Print(name); Print("="); PrintInt(wert); Print("\n"); }
+
+// Vorhersagbare, nicht periodische Nutzdaten.
+fn muster(p: int64, n: int64, saat: int64) {
+  var i: int64 := 0;
+  var x: int64 := saat;
+  while (i < n) { x := (x * 1103515245 + 12345) & 0x7FFFFFFF; poke8(p + i, (x >> 16) & 255); i += 1; }
+}
+
+// Schreibt n Byte, liest sie zurueck. 1 = bitgleich.
+fn echo(s: QUICStream, n: int64, saat: int64, fin: bool): int64 {
+  var aus: int64 := alloc(n);
+  var ein: int64 := alloc(n + 16);
+  muster(aus, n, saat);
+  var geschrieben: int64 := 0;
+  var gelesen: int64 := 0;
+  var bis: int64 := NowMs() + 30000;
+  while (gelesen < n && NowMs() < bis) {
+    // In Stuecken: die Echos muessen zwischendurch abgeholt werden.
+    if (geschrieben < n) {
+      var m: int64 := n - geschrieben;
+      if (m > 16384) { m := 16384; }
+      if (QUICStreamWrite(s, aus + geschrieben, m) != m) { return 0 - 1; }
+      geschrieben += m;
+      if (geschrieben == n && fin) { QUICCloseStream(s); }
+    }
+    var r: int64 := QUICStreamRead(s, ein + gelesen, n - gelesen);
+    if (r < 0) { return r; }
+    gelesen += r;
+  }
+  if (gelesen != n) { return 0; }
+  var i: int64 := 0;
+  while (i < n) { if (peek8(aus + i) != peek8(ein + i)) { return 0; } i += 1; }
+  return 1;
+}
+
+fn endeGelesen(s: QUICStream): int64 {
+  var b: int64 := alloc(16);
+  var bis: int64 := NowMs() + 5000;
+  while (NowMs() < bis) {
+    var r: int64 := QUICStreamRead(s, b, 16);
+    if (r != 0) { return r; }
+  }
+  return 0;
+}
+
+fn main(): int64 {
+  var port: int64 := StrToInt(GetArg(1) as pchar);
+  var modus: int64 := peek8(GetArg(3));
+  // "s": AES und GHASH ohne Hardwarebefehle (Header- und Paketschutz).
+  if (modus == 's') { AESForceSoftware(1); AesGcmNurSoftware(1); }
+  var ca: int64 := alloc(4096);
+  var caLen: int64 := ReadFile(GetArg(2) as pchar, ca as pchar, 4096);
+  var trust: int64 := alloc(16);
+  poke64(trust, ca); poke64(trust + 8, caLen);
+  var cfg: int64 := alloc(TlsConfigGroesse());
+  TlsConfigNeu(cfg, 2);
+  TlsConfigTrust(cfg, trust, 1);
+  var host: pchar := "localhost"c;
+  if (modus == 'n') { host := "anderer.name"c; }
+  TlsConfigHost(cfg, host as int64, StrLen(host));
+  var alpn: pchar := "hq-interop"c;
+  TlsConfigAlpn(cfg, alpn as int64, StrLen(alpn));
+  TlsConfigZeit(cfg, NowMs() / 1000);
+  var ip: int64 := GetHostByName("127.0.0.1" as pchar);
+
+  var conn: QUICConn := QUICConnectTls(ip, port, cfg, 10000);
+  zeile("rc", conn.rc);
+  zeile("connected", conn.connected);
+  zeile("alert", QUICTlsAlert(conn));
+  if (conn.connected == 0) { QUICDisconnect(conn); return 0; }
+  zeile("suite", QUICSuite(conn));
+
+  var s: QUICStream := QUICOpenStream(conn);
+  zeile("kurz", echo(s, 300, 1, false));
+  if (modus == 'k') {                       // Schluesselerneuerung, beide Richtungen
+    var i: int64 := 0;
+    while (i < 100 && !QUICKeyUpdate(conn)) { QUICPump(conn, 10); i += 1; }
+    zeile("ku_phase", QUICKeyPhase(conn));
+    zeile("nach_ku", echo(s, 3000, 2, false));
+    var t: pchar := "SERVER-KU"c;
+    QUICStreamWrite(s, t as int64, 9);
+    var b: int64 := alloc(64);
+    var n: int64 := 0;
+    i := 0;
+    while (n < 9 && i < 50) { var r: int64 := QUICStreamRead(s, b + n, 64 - n); if (r > 0) { n += r; } i += 1; }
+    zeile("server_ku_echo", n);
+    zeile("nach_server_ku", echo(s, 3000, 3, false));
+    zeile("phase_nach_server_ku", QUICKeyPhase(conn));
+  }
+  zeile("gross", echo(s, 200000, 4, true));       // ueber Sende- und Flussfenster
+  zeile("fin", endeGelesen(s));
+  var s2: QUICStream := QUICOpenStream(conn);
+  zeile("stream2_id", s2.streamId);
+  zeile("stream2", echo(s2, 5000, 5, true));
+
+  if (modus == 'r') {                       // Sitzung merken, mit 0-RTT neu verbinden
+    var sitz: int64 := alloc(400);
+    var sl: int64 := 0;
+    var i2: int64 := 0;
+    while (sl == 0 && i2 < 100) { QUICPump(conn, 10); sl := QUICSitzungExport(conn, sitz, 400); i2 += 1; }
+    zeile("sitzung", sl);
+    QUICDisconnect(conn);
+    var frueh: int64 := alloc(2000);
+    muster(frueh, 2000, 6);
+    var c2: QUICConn := QUICConnectFrueh(ip, port, cfg, sitz, sl, frueh, 2000, 10000);
+    zeile("rc2", c2.rc);
+    zeile("frueh", QUICFruehZustand(c2));
+    var fs: QUICStream := QUICFruehStream(c2);
+    var ein: int64 := alloc(4096);
+    var n2: int64 := 0;
+    var bis: int64 := NowMs() + 5000;
+    while (n2 < 2000 && NowMs() < bis) { var r2: int64 := QUICStreamRead(fs, ein + n2, 2000 - n2); if (r2 < 0) { break; } n2 += r2; }
+    var gleich: int64 := 1;
+    if (n2 != 2000) { gleich := 0; }
+    var k: int64 := 0;
+    while (k < n2) { if (peek8(ein + k) != peek8(frueh + k)) { gleich := 0; } k += 1; }
+    zeile("frueh_echo", gleich);
+    zeile("nach_frueh", echo(fs, 3000, 7, true));
+    QUICDisconnect(c2);
+    return 0;
+  }
+  QUICDisconnect(conn);
+  return 0;
+}

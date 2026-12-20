@@ -1,0 +1,286 @@
+// std/fixed.lyx — binaeres Festkomma (Q-Format) fuer Ziele ohne FPU (#2891)
+//
+// Ein Q-Format ist ein int64 plus die Uebereinkunft ueber die Bruchbits q:
+// der Wert ist v / 2^q. Kein Sprachtyp; q steht im Funktionsnamen (feste
+// Formate, Schiebeweite konstant) oder ist Parameter (freie Skala, 0..62).
+// Dezimales Festkomma fuer Geld ist std.money, nicht diese Einheit.
+//
+// Ueberlauf schlaegt nirgends um: alles SAETTIGT an der Grenze des Formats
+// (int64 bei freier Skala, int16/int32 bei den festen). Division durch null,
+// Wurzel aus einer negativen Zahl, NaN und q ausserhalb 0..62 brechen mit
+// panic ab — dafuer gibt es keinen sinnvollen Wert.
+//
+// Gerundet wird zur naechsten Stufe, die Haelfte nach +unendlich:
+// (a*b + 2^(q-1)) >> q. Abschneiden erzeugt einen Gleichanteil von -1/2 LSB je
+// Multiplikation; wer es trotzdem will, nimmt FixMulTruncQ.
+//
+// Bis auf FixFromF64/FixToF64 rechnet nichts in Gleitkomma.
+
+@description("Binary fixed point (Q15, Q31, Q16.16, free Q) with rounding, saturation and 128 bit intermediates")
+@author("Andreas Röne")
+@copyright("2026 Andreas Röne")
+unit std.fixed;
+
+import std.alloc;
+import std.i128;
+import std.sat;
+
+fn _pruefQ(q: int64): void {
+  if (q < 0 || q > 62) { panic("std.fixed: q ausserhalb 0..62"c); }
+}
+
+// logisches Rechtsschieben, n in 1..63
+fn _shru(x: int64, n: int64): int64 {
+  var t: int64 := (x >> 1) & 9223372036854775807;
+  return t >> (n - 1);
+}
+
+fn _ult(a: int64, b: int64): bool {
+  var sb: int64 := 1 << 63;
+  return (a ^ sb) < (b ^ sb);
+}
+
+// Drei 128-Bit-Kratzbereiche fuer die Division, einmal belegt.
+var _fxBuf: int64 := 0;
+
+fn _buf(): int64 {
+  if (_fxBuf == 0) { _fxBuf := alloc(48); }
+  return _fxBuf;
+}
+
+// ── Konversion ───────────────────────────────────────────────────────────────
+
+pub fn FixFromF64(x: f64, q: int64): int64 {
+  _pruefQ(q);
+  var eins: int64 := 1 << q;
+  var t: f64 := x * (eins as f64);
+  if (t != t) { panic("std.fixed: FixFromF64(NaN)"c); }
+  var grenze: f64 := 9223372036854775807.0;
+  if (t >= grenze) { return SatI64Max(); }
+  if (t <= 0.0 - grenze) { return SatI64Min(); }
+  var i: int64 := t as int64;
+  var rest: f64 := t - (i as f64);
+  if (rest >= 0.5) { return i + 1; }
+  if (rest < 0.0 - 0.5) { return i - 1; }
+  return i;
+}
+
+pub fn FixToF64(v: int64, q: int64): f64 {
+  _pruefQ(q);
+  var eins: int64 := 1 << q;
+  return (v as f64) / (eins as f64);
+}
+
+pub fn FixFromInt(n: int64, q: int64): int64 {
+  _pruefQ(q);
+  if (n > (SatI64Max() >> q)) { return SatI64Max(); }
+  if (n < (SatI64Min() >> q)) { return SatI64Min(); }
+  return n << q;
+}
+
+// Ganzzahlanteil, zur Null hin abgeschnitten (-1,5 -> -1).
+pub fn FixToInt(v: int64, q: int64): int64 {
+  _pruefQ(q);
+  var g: int64 := v >> q;
+  var maske: int64 := (1 << q) - 1;
+  if (v < 0 && (v & maske) != 0) { g := g + 1; }
+  return g;
+}
+
+// ── freie Skala ──────────────────────────────────────────────────────────────
+
+pub fn FixAdd(a: int64, b: int64): int64 { return SatAdd(a, b); }
+pub fn FixSub(a: int64, b: int64): int64 { return SatSub(a, b); }
+
+// Volles 128-Bit-Produkt (std.i128), danach um q schieben.
+fn _mulQ(a: int64, b: int64, q: int64, runden: bool): int64 {
+  _pruefQ(q);
+  var hi: int64 := I128MulHiS(a, b);
+  var lo: int64 := a * b;
+  var res: int64 := lo;
+  var oben: int64 := hi;
+  if (q > 0) {
+    if (runden) {
+      var nl: int64 := lo + (1 << (q - 1));
+      if (_ult(nl, lo)) { hi := hi + 1; }
+      lo := nl;
+    }
+    res := _shru(lo, q) | (hi << (64 - q));
+    oben := hi >> q;
+  }
+  // Passt in int64 genau dann, wenn alles darueber Vorzeichenfortsetzung ist.
+  if (oben != (res >> 63)) {
+    if (hi < 0) { return SatI64Min(); }
+    return SatI64Max();
+  }
+  return res;
+}
+
+pub fn FixMulQ(a: int64, b: int64, q: int64): int64 { return _mulQ(a, b, q, true); }
+
+// Abschneidend (Richtung -unendlich): nur wo eine Gegenstelle genau das
+// verlangt. In rueckgekoppelten Filtern summiert sich der Fehler auf.
+pub fn FixMulTruncQ(a: int64, b: int64, q: int64): int64 { return _mulQ(a, b, q, false); }
+
+// (a << q) / b, zur naechsten Stufe gerundet (Haelfte weg von der Null).
+pub fn FixDivQ(a: int64, b: int64, q: int64): int64 {
+  _pruefQ(q);
+  if (b == 0) { panic("std.fixed: Division durch null"c); }
+  var neg: bool := false;
+  var ua: int64 := a;
+  var ub: int64 := b;
+  if (a < 0) { ua := 0 - a; neg := true; }   // INT64_MIN bleibt: vorzeichenlos 2^63
+  if (b < 0) { ub := 0 - b; neg := !neg; }
+  var num: int64 := _buf();
+  var den: int64 := num + 16;
+  var quo: int64 := num + 32;
+  var hi: int64 := 0;
+  if (q > 0) { hi := _shru(ua, 64 - q); }
+  var lo: int64 := ua << q;
+  var nl: int64 := lo + _shru(ub, 1);
+  if (_ult(nl, lo)) { hi := hi + 1; }
+  I128Set(num, hi, nl);
+  I128Set(den, 0, ub);
+  I128DivRemU(num, den, quo, 0);
+  var w: int64 := I128Lo(quo);
+  if (I128Hi(quo) != 0 || w < 0) {
+    if (neg) { return SatI64Min(); }
+    return SatI64Max();
+  }
+  if (neg) { return 0 - w; }
+  return w;
+}
+
+pub fn FixRecipQ(v: int64, q: int64): int64 {
+  _pruefQ(q);
+  return FixDivQ(1 << q, v, q);
+}
+
+// sqrt(v / 2^q) * 2^q = isqrt(v << q), gerundet. Bit fuer Bit statt Newton:
+// 63 Schritte, keine Abbruchbedingung, die verfehlt werden kann.
+pub fn FixSqrtQ(v: int64, q: int64): int64 {
+  _pruefQ(q);
+  if (v < 0) { panic("std.fixed: Wurzel aus negativer Zahl"c); }
+  var nh: int64 := 0;
+  if (q > 0) { nh := _shru(v, 64 - q); }
+  var nl: int64 := v << q;
+  var r: int64 := 0;
+  var bit: int64 := 62;
+  while (bit >= 0) {
+    var t: int64 := r | (1 << bit);
+    var th: int64 := I128MulHiU(t, t);
+    var tl: int64 := t * t;
+    if (th < nh || (th == nh && !_ult(nl, tl))) { r := t; }
+    bit := bit - 1;
+  }
+  // N - r^2 > r heisst: sqrt(N) liegt ueber r + 1/2.
+  var sl: int64 := r * r;
+  var dl: int64 := nl - sl;
+  var dh: int64 := nh - I128MulHiU(r, r);
+  if (_ult(nl, sl)) { dh := dh - 1; }
+  if (dh != 0 || _ult(r, dl)) { r := r + 1; }
+  return r;
+}
+
+// ── feste Formate ────────────────────────────────────────────────────────────
+//
+// Die Operanden werden auf das Format geklemmt; damit passt das Produkt
+// (hoechstens 2^62) in int64 und braucht keine 128-Bit-Rechnung.
+
+pub fn FixSatAddQ15(a: int64, b: int64): int64 { return SatToI16(SatToI16(a) + SatToI16(b)); }
+pub fn FixSatSubQ15(a: int64, b: int64): int64 { return SatToI16(SatToI16(a) - SatToI16(b)); }
+pub fn FixSatAddQ31(a: int64, b: int64): int64 { return SatToI32(SatToI32(a) + SatToI32(b)); }
+pub fn FixSatSubQ31(a: int64, b: int64): int64 { return SatToI32(SatToI32(a) - SatToI32(b)); }
+// Q16.16 ist wie Q31 ein int32-Format.
+pub fn FixSatAddQ16_16(a: int64, b: int64): int64 { return FixSatAddQ31(a, b); }
+pub fn FixSatSubQ16_16(a: int64, b: int64): int64 { return FixSatSubQ31(a, b); }
+
+// -1,0 * -1,0 ist in Q15/Q31 nicht darstellbar und saettigt auf 1 - 1 LSB.
+pub fn FixQ15Mul(a: int64, b: int64): int64 {
+  return SatToI16((SatToI16(a) * SatToI16(b) + 16384) >> 15);
+}
+
+pub fn FixQ31Mul(a: int64, b: int64): int64 {
+  return SatToI32((SatToI32(a) * SatToI32(b) + 1073741824) >> 31);
+}
+
+pub fn FixQ16_16Mul(a: int64, b: int64): int64 {
+  return SatToI32((SatToI32(a) * SatToI32(b) + 32768) >> 16);
+}
+
+pub fn FixSatMulQ15(a: int64, b: int64): int64 { return FixQ15Mul(a, b); }
+pub fn FixSatMulQ31(a: int64, b: int64): int64 { return FixQ31Mul(a, b); }
+pub fn FixSatMulQ16_16(a: int64, b: int64): int64 { return FixQ16_16Mul(a, b); }
+
+// ── Ausgabe ──────────────────────────────────────────────────────────────────
+
+// Dezimaldarstellung mit `stellen` Nachkommastellen, die Haelfte weg von der
+// Null. Der Aufrufer gibt den Puffer mit free(p, stellen + 40) zurueck.
+pub fn FixToStr(v: int64, q: int64, stellen: int64): pchar {
+  _pruefQ(q);
+  if (stellen < 0) { panic("std.fixed: FixToStr mit negativer Stellenzahl"c); }
+  var out: int64 := alloc(stellen + 40);
+  var mag: int64 := v;
+  if (v < 0) { mag := 0 - v; }               // INT64_MIN: vorzeichenlos 2^63
+  var ganz: int64 := mag;
+  var rest: int64 := 0;
+  if (q > 0) {
+    ganz := _shru(mag, q);
+    rest := mag & ((1 << q) - 1);
+  }
+
+  // Ziffern ab out+21 aufbauen, davor Platz fuer Uebertrag und Vorzeichen.
+  var kopf: int64 := out + 21;
+  var start: int64 := kopf;
+  var weiter: bool := true;
+  while (weiter) {
+    var z10: int64 := _shru(ganz, 1) / 5;    // ganz vorzeichenlos / 10
+    start := start - 1;
+    poke8(start, 48 + ganz - z10 * 10);
+    ganz := z10;
+    weiter := ganz != 0;
+  }
+
+  var ende: int64 := kopf;
+  if (stellen > 0) {
+    poke8(ende, 46);
+    ende := ende + 1;
+    var i: int64 := 0;
+    while (i < stellen) {
+      var ziffer: int64 := 0;
+      if (q > 0) {
+        var hi: int64 := I128MulHiU(rest, 10);
+        var lo: int64 := rest * 10;
+        ziffer := _shru(lo, q) | (hi << (64 - q));
+        rest := lo & ((1 << q) - 1);
+      }
+      poke8(ende, 48 + ziffer);
+      ende := ende + 1;
+      i := i + 1;
+    }
+  }
+  poke8(ende, 0);
+
+  if (q > 0 && rest >= (1 << (q - 1))) {
+    var p: int64 := ende - 1;
+    var trag: bool := true;
+    while (trag && p >= start) {
+      var c: int64 := peek8(p);
+      if (c == 57) { poke8(p, 48); }
+      else if (c != 46) { poke8(p, c + 1); trag := false; }
+      p := p - 1;
+    }
+    if (trag) { start := start - 1; poke8(start, 49); }
+  }
+  if (v < 0) { start := start - 1; poke8(start, 45); }
+
+  // nach vorn ruecken (Quelle liegt hinter dem Ziel)
+  var k: int64 := 0;
+  var ch: int64 := 1;
+  while (ch != 0) {
+    ch := peek8(start + k);
+    poke8(out + k, ch);
+    k := k + 1;
+  }
+  return out as pchar;
+}

@@ -279,14 +279,20 @@ pub con NK_EMBED:        int64 := 134;
 // der TYP die Form, und der Parser nimmt nichts anderes an als Zahlen.
 pub con NK_TYPE_TENSOR:  int64 := 137;
 
-// #2791: Elementtypen eines Tensors. Genau diese vier, weil genau sie der
-// StableHLO-Weg auf TPU traegt; bf16-Multiplikation mit f32-Akkumulation ist
-// dort der native Hochleistungspfad. Jeder andere Name wird gemeldet -- ein
+// #2791/#2806: Elementtypen eines Tensors. bf16-Multiplikation mit
+// f32-Akkumulation ist auf TPU der native Hochleistungspfad; i1 traegt das
+// Ergebnis eines Vergleichs. Jeder andere Name wird gemeldet -- ein
 // stiller Ersatz durch f32 waere eine Falschaussage ueber die Rechnung.
 pub con TEN_ELEM_BF16: int64 := 1;
 pub con TEN_ELEM_F32:  int64 := 2;
 pub con TEN_ELEM_I8:   int64 := 3;
 pub con TEN_ELEM_I32:  int64 := 4;
+pub con TEN_ELEM_I1:   int64 := 5;
+pub con TEN_ELEM_F16:  int64 := 6;
+pub con TEN_ELEM_F64:  int64 := 7;
+pub con TEN_ELEM_U8:   int64 := 8;
+pub con TEN_ELEM_U16:  int64 := 9;
+pub con TEN_ELEM_U32:  int64 := 10;
 // #3085: war 75 und damit DOPPELT belegt -- NK_PATTERN_ENUM traegt dieselbe
 // Nummer. Getragen hat das bisher nur, weil die Kontexte getrennt sind (diese
 // Deklaration steht auf Modulebene, das Pattern in einem match-Zweig); im
@@ -565,6 +571,20 @@ pub con JNI_REC_OFF_METHODLEN: int64 := 32;
 // Stored as a bitfield in the iVal slot of NK_FUNC_DECL nodes.
 // iVal is otherwise unused for FUNC_DECL, so this is non-invasive.
 // ============================================================================
+// #3706: Zielarten eines Attributs (Bitmaske in _annoZielMaske / _annoZiel).
+con AZ_FN:       int64 := 1;     // freie Funktion
+con AZ_METHODE:  int64 := 2;     // Methode in einer Klasse
+con AZ_NESTED:   int64 := 4;     // geschachtelte Funktion
+con AZ_EXTERN:   int64 := 8;     // extern fn
+con AZ_KLASSE:   int64 := 16;    // type X = class
+con AZ_STRUCT:   int64 := 32;    // struct / type X = struct
+con AZ_VAR:      int64 := 64;    // var / let / co / static
+con AZ_UNIT:     int64 := 128;   // unit-Kopf
+con AZ_IMPORT:   int64 := 256;   // import
+con AZ_IFBLOCK:  int64 := 512;   // Zusatz: Deklaration in einem @if-Block
+con AZ_SONST:    int64 := 1024;  // alles uebrige: type-Alias, enum, con, dim ...
+con AZ_FELD:     int64 := 2048;  // Klassenfeld
+
 pub con ANNO_EXPORT:         int64 := 1;   // @export
 pub con ANNO_JNI:            int64 := 2;   // @jni
 pub con ANNO_PACKED:         int64 := 4;   // @packed
@@ -779,6 +799,25 @@ pub type Parser = class {
   muTab:       int64;
   muCount:     int64;
   muCap:       int64;
+
+  // #3648: num, @accuracy, @numeric. Profil als Zahl: Modus 1..3 | a<<8 | b<<16
+  // (precision: a=bits; adaptive: a=bits, b=max_bits; fixed: a=width, b=frac).
+  // Je Eintrag der Tabelle: [0]=Funktionsknoten [8]=Profil [16]=Zeile des
+  // @numeric [24]=Zeile des @accuracy (0 = fehlt). Zeile 0 heisst ueberall
+  // "nicht vorhanden". Noch gibt es KEINEN freigegebenen Rechenweg: _numEnde
+  // weist jeden Eintrag ab. NUM-03 gibt dort den ersten frei.
+  numTab:       int64;
+  numCount:     int64;
+  numCap:       int64;
+  numProf:      int64;   // vorgemerktes @numeric der folgenden Funktion
+  numProfLine:  int64;
+  numAccLine:   int64;   // vorgemerktes @accuracy
+  numUnitProf:  int64;   // @numeric(...); der Unit
+  numUnitLine:  int64;
+  numFnCount:   int64;   // gesehene Funktionen (Direktive nur davor)
+  numInBody:    int64;   // Schachtelungstiefe in Funktionsruempfen
+  numUses:      int64;   // Vorkommen des Typs num
+  numOutLine:   int64;   // erstes num ausserhalb eines Rumpfes
 
   // Recursion depth guard — prevents stack-overflow DoS via deeply nested expressions
   parseDepth: int64;
@@ -1327,6 +1366,212 @@ pub type Parser = class {
     return self._tokTextEq(tokIdx, keyword);
   }
 
+  // ── #3648: num, @accuracy, @numeric ──────────────────────────────────────
+  fn _numMeld(zeile: int64, msg: pchar) {
+    if (self.hadError != 0) { return; }
+    self.hadError := 1;
+    EPrintStr("Parse error at line "c);
+    EPrintInt(zeile);
+    EPrintStr(": "c);
+    EPrintStr(msg);
+    EPrintStr("\n"c);
+  }
+
+  fn _istNumAttr(tokIdx: int64): int64 {
+    if (self._tokTextEq(tokIdx, "accuracy"c) != 0) { return 1; }
+    if (self._tokTextEq(tokIdx, "numeric"c) != 0) { return 1; }
+    return 0;
+  }
+
+  // Dezimalkonstante ohne Vorzeichen, endlich. Liefert 0 = ungueltig,
+  // 1 = null, 2 = positiv.
+  fn _numKonst(t: int64): int64 {
+    if (self.TokKind(t) != TK_INT && self.TokKind(t) != TK_FLOAT) { return 0; }
+    var s: pchar := self.src + self._tokOff(t);
+    var n: int64 := self._tokLen(t);
+    var i: int64 := 0;
+    var positiv: int64 := 0;
+    var ex: int64 := 0;
+    var inEx: int64 := 0;
+    while (i < n) {
+      var c: int64 := peek8(s + i);
+      if (c == 101 || c == 69) { inEx := 1; }
+      else if (c >= 48 && c <= 57) {
+        if (inEx != 0) { if (ex < 100000) { ex := ex * 10 + c - 48; } }
+        else if (c != 48) { positiv := 1; }
+      }
+      else if (c != 46 && c != 43 && c != 45 && c != 95) { return 0; }   // 0x.., 0b..
+      i := i + 1;
+    }
+    if (ex > 300) { return 0; }
+    return 1 + positiv;
+  }
+
+  // @accuracy(abs: A, rel: R) bzw. @numeric(mode: ...)[;]. cur steht auf dem
+  // Namen, '@' ist verbraucht.
+  fn _parseNumAttr(nachPub: int64) {
+    var nameTok: int64 := self.cur;
+    var zeile: int64 := self.TokLine(nameTok);
+    var istAcc: int64 := self._tokTextEq(nameTok, "accuracy"c);
+    self.Advance();
+    if (self.Match(TK_LPAREN) == 0) { self._err("@accuracy/@numeric: '(' erwartet"c); return; }
+    var absS: int64 := 0; var relS: int64 := 0;
+    var mode: int64 := 0; var bits: int64 := -1; var maxb: int64 := -1;
+    var width: int64 := -1; var frac: int64 := -1;
+    while (self.Check(TK_RPAREN) == 0 && self.hadError == 0) {
+      var key: int64 := self.cur;
+      self.Advance();
+      if (self.Match(TK_COLON) == 0) { self._err("@accuracy/@numeric: 'schluessel: wert' erwartet"c); return; }
+      var val: int64 := self.cur;
+      if (istAcc != 0) {
+        var isAbs: int64 := self._tokTextEq(key, "abs"c);
+        if (isAbs == 0 && self._tokTextEq(key, "rel"c) == 0) { self._err("@accuracy: unbekannter Schluessel (abs, rel)"c); return; }
+        if ((isAbs != 0 && absS != 0) || (isAbs == 0 && relS != 0)) { self._err("@accuracy: Schluessel doppelt"c); return; }
+        var k: int64 := self._numKonst(val);
+        if (k == 0) { self._err("@accuracy: endliche, nichtnegative Dezimalkonstante erwartet"c); return; }
+        if (isAbs != 0) { absS := k; } else { relS := k; }
+      } else if (self._tokTextEq(key, "mode"c) != 0) {
+        if (mode != 0) { self._err("@numeric: Schluessel doppelt"c); return; }
+        if (self._tokTextEq(val, "precision"c) != 0) { mode := 1; }
+        else if (self._tokTextEq(val, "adaptive"c) != 0) { mode := 2; }
+        else if (self._tokTextEq(val, "fixed"c) != 0) { mode := 3; }
+        else { self._err("@numeric: mode muss precision, adaptive oder fixed sein"c); return; }
+      } else {
+        if (self.TokKind(val) != TK_INT) { self._err("@numeric: Ganzzahl erwartet"c); return; }
+        var v: int64 := self.TokIVal(val);
+        var doppelt: int64 := 0;
+        if (self._tokTextEq(key, "bits"c) != 0) { if (bits >= 0) { doppelt := 1; } bits := v; }
+        else if (self._tokTextEq(key, "max_bits"c) != 0) { if (maxb >= 0) { doppelt := 1; } maxb := v; }
+        else if (self._tokTextEq(key, "width"c) != 0) { if (width >= 0) { doppelt := 1; } width := v; }
+        else if (self._tokTextEq(key, "frac"c) != 0) { if (frac >= 0) { doppelt := 1; } frac := v; }
+        else { self._err("@numeric: unbekannter Schluessel (mode, bits, max_bits, width, frac)"c); return; }
+        if (doppelt != 0) { self._err("@numeric: Schluessel doppelt"c); return; }
+      }
+      self.Advance();
+      if (self.Match(TK_COMMA) == 0) { break; }
+    }
+    self.Expect(TK_RPAREN);
+    if (self.hadError != 0) { return; }
+    if (istAcc != 0) {
+      if (absS != 2 && relS != 2) { self._numMeld(zeile, "@accuracy: mindestens abs oder rel muss positiv sein"c); return; }
+      if (self.Check(TK_SEMI) != 0) { self._numMeld(zeile, "@accuracy gilt nur an einer Funktion, nicht fuer die Unit"c); return; }
+      if (self.numAccLine != 0) { self._numMeld(zeile, "@accuracy doppelt an einer Funktion"c); return; }
+      self.numAccLine := zeile;
+      return;
+    }
+    var passt: int64 := 0;
+    var prof: int64 := 0;
+    if (mode == 1 && width < 0 && frac < 0 && maxb < 0 && (bits == 24 || bits == 53)) { passt := 1; prof := 1 | (bits << 8); }
+    if (mode == 2 && width < 0 && frac < 0 && bits == 24 && maxb == 53) { passt := 1; prof := 2 | (bits << 8) | (maxb << 16); }
+    if (mode == 3 && bits < 0 && maxb < 0 && width == 32 && frac >= 0 && frac <= 31) { passt := 1; prof := 3 | (width << 8) | (frac << 16); }
+    if (passt == 0) {
+      self._numMeld(zeile, "@numeric: unpassende oder fehlende Parameter (precision: bits 24|53; adaptive: bits 24, max_bits 53; fixed: width 32, frac 0..31)"c);
+      return;
+    }
+    if (self.Check(TK_SEMI) != 0) {
+      self.Advance();
+      if (nachPub != 0 || self.numFnCount != 0 || self.numProf != 0 || self.numAccLine != 0) {
+        self._numMeld(zeile, "@numeric(...); gehoert in den Kopf der Unit, vor die erste Funktion"c);
+        return;
+      }
+      if (self.numUnitLine != 0) {
+        self._numMeld(zeile, "NUM001: zweite @numeric-Direktive der Unit"c);
+        EPrintStr("  erste Fundstelle: Zeile "c); EPrintInt(self.numUnitLine); EPrintStr("\n"c);
+        return;
+      }
+      self.numUnitProf := prof;
+      self.numUnitLine := zeile;
+      return;
+    }
+    if (self.numProfLine != 0) {
+      self._numMeld(zeile, "NUM001: zweites @numeric an derselben Funktion"c);
+      EPrintStr("  erste Fundstelle: Zeile "c); EPrintInt(self.numProfLine); EPrintStr("\n"c);
+      return;
+    }
+    self.numProf := prof;
+    self.numProfLine := zeile;
+  }
+
+  // Ein Attribut ohne folgende freie Funktion.
+  fn _numOhneFn() {
+    var z: int64 := self.numAccLine;
+    if (z == 0) { z := self.numProfLine; }
+    if (z != 0) { self._numMeld(z, "@accuracy/@numeric: nur an einer freien Funktion (fn) zulaessig"c); }
+  }
+
+  fn _numMerke(ni: int64, prof: int64, profLine: int64, accLine: int64) {
+    if (self.numCount >= self.numCap) {
+      var nc: int64 := self.numCap * 2;
+      if (nc < 8) { nc := 8; }
+      var nb: int64 := alloc(nc * 32);
+      if (self.numCount > 0) { memcpy(nb, self.numTab, self.numCount * 32); }
+      self.numTab := nb;
+      self.numCap := nc;
+    }
+    var base: int64 := self.numTab + self.numCount * 32;
+    poke64(base, ni);
+    poke64(base + 8, prof);
+    poke64(base + 16, profLine);
+    poke64(base + 24, accLine);
+    self.numCount := self.numCount + 1;
+  }
+
+  // `num` ist nur kontextabhaengig: erklaert die Datei selbst einen Typ
+  // dieses Namens, meint `num` diesen. shortcut: ein IMPORTIERTER Typ `num`
+  // wird nicht erkannt (es gibt keinen im Bestand); bei Bedarf nach sema.
+  fn _numEigenerTyp(): int64 {
+    var i: int64 := 1;
+    while (self.TokKind(i) != TK_EOF) {
+      if (self.TokKind(i) == TK_IDENT && self._tokTextEq(i, "num"c) != 0) {
+        var v: int64 := self.TokKind(i - 1);
+        if (v == TK_TYPE || v == TK_STRUCT || v == TK_ENUM) { return 1; }
+        if (self._tokTextEq(i - 1, "class"c) != 0 || self._tokTextEq(i - 1, "interface"c) != 0) { return 1; }
+      }
+      i := i + 1;
+    }
+    return 0;
+  }
+
+  // Rangfolge Funktion > Unit; ohne Profil NUM001, sonst NUM005.
+  fn _numEnde() {
+    if (self.numCount == 0 && self.numOutLine == 0 && self.numUnitLine == 0) { return; }
+    var eigen: int64 := self._numEigenerTyp();
+    if (eigen == 0 && self.numOutLine != 0) {
+      self._numMeld(self.numOutLine, "NUM005: `num` ist nur lokal in Funktionsruempfen zulaessig"c);
+      return;
+    }
+    var i: int64 := 0;
+    while (i < self.numCount) {
+      var base: int64 := self.numTab + i * 32;
+      var ni: int64 := peek64(base);
+      var prof: int64 := peek64(base + 8);
+      var zeile: int64 := peek64(base + 16);
+      var accLine: int64 := peek64(base + 24);
+      var woher: pchar := "Funktion"c;
+      if (zeile == 0) { prof := self.numUnitProf; zeile := self.numUnitLine; woher := "Unit"c; }
+      // Eintrag nur aus `num`-Nutzung eines eigenen Typs: nichts zu pruefen.
+      if (!(eigen != 0 && accLine == 0 && peek64(base + 16) == 0)) {
+        var fnZeile: int64 := self.TokLine(self.NTokIdx(ni));
+        if (zeile == 0) {
+          self._numMeld(fnZeile, "NUM001: `num`/@accuracy ohne Profil (@numeric an der Funktion oder @numeric(...); der Unit)"c);
+          return;
+        }
+        self._numMeld(fnZeile, "NUM005: der Zielpfad unterstuetzt num/@accuracy/@numeric noch nicht"c);
+        EPrintStr("  Profil: "c);
+        var m: int64 := prof & 255;
+        if (m == 1) { EPrintStr("precision bits="c); EPrintInt((prof >> 8) & 255); }
+        if (m == 2) { EPrintStr("adaptive bits="c); EPrintInt((prof >> 8) & 255); EPrintStr(" max_bits="c); EPrintInt(prof >> 16); }
+        if (m == 3) { EPrintStr("fixed width="c); EPrintInt((prof >> 8) & 255); EPrintStr(" frac="c); EPrintInt(prof >> 16); }
+        EPrintStr(" ("c); EPrintStr(woher); EPrintStr(", Zeile "c); EPrintInt(zeile); EPrintStr(")\n"c);
+        return;
+      }
+      i := i + 1;
+    }
+    if (self.numUnitLine != 0 && self.numCount == 0) {
+      self._numMeld(self.numUnitLine, "NUM005: @numeric wird auf keinem Zielpfad unterstuetzt"c);
+    }
+  }
+
   // #1099: Argumentform eines Attributs.
   //   0 = unbekanntes Attribut
   //   1 = ohne Argument
@@ -1380,6 +1625,151 @@ pub type Parser = class {
     return 0;
   }
 
+  // #3706: Woran ein Attribut WIRKT -- nicht, woran es geschrieben werden
+  // koennte. 0 = an keiner Deklaration (nur Anweisung oder Listenmodifikator).
+  // -1 = hier nicht geprueft: unbekannt (#1099) bzw. eigene Meldung (#3436).
+  // Zweite Aufzaehlung zu _annoArgForm: ein neues Attribut gehoert in beide.
+  fn _annoZielMaske(tokIdx: int64): int64 {
+    if self._tokTextEq(tokIdx, "export"c)          != 0 { return AZ_FN; }
+    if self._tokTextEq(tokIdx, "jni"c)             != 0 { return AZ_FN; }
+    if self._tokTextEq(tokIdx, "operation"c)       != 0 { return AZ_FN; }
+    if self._tokTextEq(tokIdx, "lifecycle"c)       != 0 { return AZ_FN; }
+    if self._tokTextEq(tokIdx, "dal"c)             != 0 { return AZ_FN; }   // an Methoden ging die Stufe an die NAECHSTE Funktion
+    if self._tokTextEq(tokIdx, "critical"c)        != 0 { return AZ_FN | AZ_METHODE; }
+    if self._tokTextEq(tokIdx, "energy"c)          != 0 { return AZ_FN | AZ_NESTED; }
+    if self._tokTextEq(tokIdx, "stack_limit"c)     != 0 { return AZ_FN | AZ_NESTED; }
+    if self._tokTextEq(tokIdx, "wcet"c)            != 0 { return AZ_FN | AZ_METHODE | AZ_NESTED; }
+    if self._tokTextEq(tokIdx, "flight_crit"c)     != 0 { return AZ_FN | AZ_METHODE | AZ_NESTED; }
+    if self._tokTextEq(tokIdx, "integrity"c)       != 0 { return AZ_FN | AZ_METHODE | AZ_NESTED | AZ_UNIT; }
+    if self._tokTextEq(tokIdx, "capabilities"c)    != 0 { return AZ_FN | AZ_METHODE | AZ_EXTERN | AZ_KLASSE | AZ_UNIT | AZ_IMPORT; }
+    if self._tokTextEq(tokIdx, "uses_caller_cap"c) != 0 { return AZ_FN | AZ_METHODE; }
+    if self._tokTextEq(tokIdx, "cap"c)             != 0 { return AZ_EXTERN; }
+    if self._tokTextEq(tokIdx, "packed"c)          != 0 { return AZ_STRUCT; }
+    if self._tokTextEq(tokIdx, "volatile"c)        != 0 { return AZ_VAR; }
+    if self._tokTextEq(tokIdx, "redundant"c)       != 0 { return AZ_VAR; }
+    if self._tokTextEq(tokIdx, "align"c)           != 0 { return AZ_VAR; }
+    // Am struct und am Klassenfeld aendert keines der beiden ein Byte (gemessen).
+    // little_endian sagt dort das Wahre und bleibt; big_endian waere still falsch.
+    // Am struct-FELD wirken beide -- eigener Parserweg.
+    if self._tokTextEq(tokIdx, "little_endian"c)   != 0 { return AZ_STRUCT | AZ_FELD; }
+    // Rein beschreibend, ebnf.md fuehrt ModuleDocAttr auch als TopDecl.
+    if self._tokTextEq(tokIdx, "description"c)     != 0 { return 0 - 1; }
+    if self._tokTextEq(tokIdx, "author"c)          != 0 { return 0 - 1; }
+    if self._tokTextEq(tokIdx, "copyright"c)       != 0 { return 0 - 1; }
+    if self._tokTextEq(tokIdx, "version"c)         != 0 { return 0 - 1; }
+    if self._tokTextEq(tokIdx, "must_use"c)        != 0 { return 0 - 1; }
+    if self._annoArgForm(tokIdx) == 0 { return 0 - 1; }
+    return 0;   // fastpath (nur Capability-Liste), big_endian (nur struct-Feld), Direktiven
+  }
+
+  fn _zielName(ziel: int64): pchar {
+    if (ziel & AZ_FN) != 0      { return "eine Funktion"c; }
+    if (ziel & AZ_METHODE) != 0 { return "eine Methode"c; }
+    if (ziel & AZ_NESTED) != 0  { return "eine geschachtelte Funktion"c; }
+    if (ziel & AZ_EXTERN) != 0  { return "eine extern-Deklaration"c; }
+    if (ziel & AZ_KLASSE) != 0  { return "eine Klasse"c; }
+    if (ziel & AZ_STRUCT) != 0  { return "ein struct"c; }
+    if (ziel & AZ_VAR) != 0     { return "eine Variable"c; }
+    if (ziel & AZ_UNIT) != 0    { return "den unit-Kopf"c; }
+    if (ziel & AZ_IMPORT) != 0  { return "einen import"c; }
+    if (ziel & AZ_FELD) != 0    { return "ein Klassenfeld"c; }
+    return "diese Deklaration (type-Alias, enum, con o. ae.)"c;
+  }
+
+  fn _zielErlaubt(maske: int64) {
+    if maske == 0 { EPrintStr(" Anweisungen oder Capability-Listen"c); return; }
+    if (maske & AZ_FN) != 0      { EPrintStr(" Funktionen"c); }
+    if (maske & AZ_METHODE) != 0 { EPrintStr(" Methoden"c); }
+    if (maske & AZ_NESTED) != 0  { EPrintStr(" geschachtelte-Funktionen"c); }
+    if (maske & AZ_EXTERN) != 0  { EPrintStr(" extern"c); }
+    if (maske & AZ_KLASSE) != 0  { EPrintStr(" Klassen"c); }
+    if (maske & AZ_STRUCT) != 0  { EPrintStr(" struct"c); }
+    if (maske & AZ_VAR) != 0     { EPrintStr(" Variablen"c); }
+    if (maske & AZ_UNIT) != 0    { EPrintStr(" unit"c); }
+    if (maske & AZ_IMPORT) != 0  { EPrintStr(" import"c); }
+    if (maske & AZ_FELD) != 0    { EPrintStr(" Felder"c); }
+  }
+
+  // #3706: Zielart der Deklaration ab self.cur. Bei `type` entscheidet, was
+  // hinter dem `=` steht (class, struct, sonst Alias).
+  fn _zielHier(): int64 {
+    var k: int64 := self.Peek();
+    if (k == TK_FN)     { return AZ_FN; }
+    if (k == TK_EXTERN) { return AZ_EXTERN; }
+    if (k == TK_STRUCT) { return AZ_STRUCT; }
+    if (k == TK_VAR || k == TK_LET || k == TK_CO || k == TK_STATIC) { return AZ_VAR; }
+    if (k == TK_UNIT)   { return AZ_UNIT; }
+    if (k == TK_IMPORT) { return AZ_IMPORT; }
+    if (k != TK_TYPE)   { return AZ_SONST; }
+    var i: int64 := self.cur;
+    while (self.TokKind(i) != TK_EQ1 && self.TokKind(i) != TK_SEMI && self.TokKind(i) != TK_EOF) { i := i + 1; }
+    i := i + 1;
+    if (self.TokKind(i) == TK_ABSTRACT) { i := i + 1; }
+    if (self.TokKind(i) == TK_CLASS)    { return AZ_KLASSE; }
+    if (self.TokKind(i) == TK_STRUCT)   { return AZ_STRUCT; }
+    if (self.TokKind(i + 1) == TK_STRUCT && (self._isSoftKw(i, "flat"c) != 0 || self._isSoftKw(i, "packed"c) != 0)) { return AZ_STRUCT; }
+    return AZ_SONST;
+  }
+
+  fn _nurAussenWirksam(tokIdx: int64): int64 {
+    if self._tokTextEq(tokIdx, "dal"c)         != 0 { return 1; }
+    if self._tokTextEq(tokIdx, "stack_limit"c) != 0 { return 1; }
+    if self._tokTextEq(tokIdx, "wcet"c)        != 0 { return 1; }
+    if self._tokTextEq(tokIdx, "integrity"c)   != 0 { return 1; }
+    if self._tokTextEq(tokIdx, "jni"c)         != 0 { return 1; }
+    if self._tokTextEq(tokIdx, "operation"c)   != 0 { return 1; }
+    if self._tokTextEq(tokIdx, "must_use"c)    != 0 { return 1; }
+    if self._tokTextEq(tokIdx, "volatile"c)    != 0 { return 1; }
+    if self._tokTextEq(tokIdx, "redundant"c)   != 0 { return 1; }
+    if self._tokTextEq(tokIdx, "align"c)       != 0 { return 1; }
+    return 0;
+  }
+
+  // #3706: die EINE Zielpruefung. Laeuft die Attributkette ab Token `von` bis
+  // self.cur ab (auch `pub` dazwischen) und weist ab, was am Ziel nicht wirkt.
+  // Gemeldet wird die Zeile des Attributs.
+  fn _annoZiel(von: int64, ziel: int64) {
+    var i: int64 := von;
+    while (i < self.cur) {
+      if (self.TokKind(i) == TK_AT && self.TokKind(i + 1) == TK_IDENT) {
+        var maske: int64 := self._annoZielMaske(i + 1);
+        // _parseTopDeclBody traegt diese Attribute nicht weiter (`@dal` ging an
+        // die naechste Funktion hinter dem Block): abweisen statt verwerfen.
+        if ((ziel & AZ_IFBLOCK) != 0 && self._nurAussenWirksam(i + 1) != 0 && self.hadError == 0) {
+          self.hadError := 1;
+          EPrintStr("Parse error at line "c);
+          EPrintInt(self.TokLine(i + 1));
+          EPrintStr(": @"c);
+          self._printTokTextErr(i + 1);
+          EPrintStr(" ist in einem @if-Block nicht umgesetzt (#3706)\n"c);
+        }
+        if (maske >= 0 && (maske & ziel) == 0 && self.hadError == 0) {
+          self.hadError := 1;
+          EPrintStr("Parse error at line "c);
+          EPrintInt(self.TokLine(i + 1));
+          EPrintStr(": @"c);
+          self._printTokTextErr(i + 1);
+          EPrintStr(" gilt nur fuer"c);
+          self._zielErlaubt(maske);
+          EPrintStr(", nicht fuer "c);
+          EPrintStr(self._zielName(ziel));
+          EPrintStr(" (#3706)\n"c);
+        }
+        i := i + 2;
+      } else if (self.TokKind(i) == TK_LPAREN) {
+        var tiefe: int64 := 1;
+        i := i + 1;
+        while (tiefe > 0 && i < self.cur) {
+          if (self.TokKind(i) == TK_LPAREN) { tiefe := tiefe + 1; }
+          else if (self.TokKind(i) == TK_RPAREN) { tiefe := tiefe - 1; }
+          i := i + 1;
+        }
+      } else {
+        i := i + 1;
+      }
+    }
+  }
+
   // #1099: Attribute, deren Zusicherung der Compiler NICHT nachweist. Sie
   // werden angenommen und gemeldet -- ein stillschweigend wirkungsloses
   // Safety-Attribut ist schlechter als keines, weil es einen Nachweis
@@ -1424,6 +1814,10 @@ pub type Parser = class {
   fn _checkAnno(tokIdx: int64) {
     if (self.TokKind(tokIdx) != TK_IDENT) { return; }
     var form: int64 := self._annoArgForm(tokIdx);
+    if (form == 0 && self._istNumAttr(tokIdx) != 0) {   // #3648
+      self._err("@accuracy/@numeric: nur an einer freien Funktion der obersten Ebene zulaessig"c);
+      return;
+    }
     if (form == 0) {
       self._err("unbekanntes Attribut"c);
       EPrintStr("  @"c);                             // #3057: stderr
@@ -1816,6 +2210,10 @@ pub type Parser = class {
     self.muCap   := 64;                  // #3436
     self.muTab   := alloc(self.muCap * 8);
     self.muCount := 0;
+    self.numTab := 0; self.numCount := 0; self.numCap := 0;   // #3648
+    self.numProf := 0; self.numProfLine := 0; self.numAccLine := 0;
+    self.numUnitProf := 0; self.numUnitLine := 0; self.numFnCount := 0;
+    self.numInBody := 0; self.numUses := 0; self.numOutLine := 0;
 
     self.gtBuf := 0; self.gtN := 0; self.gtCap := 0;   // #2134
     self.grBuf := 0; self.grN := 0; self.grCap := 0;
@@ -2067,7 +2465,13 @@ pub type Parser = class {
     if (k == TK_F32)   { return TEN_ELEM_F32; }
     if (k == TK_INT8)  { return TEN_ELEM_I8; }
     if (k == TK_INT32) { return TEN_ELEM_I32; }
+    if (k == TK_F64)    { return TEN_ELEM_F64; }
+    if (k == TK_UINT8)  { return TEN_ELEM_U8; }
+    if (k == TK_UINT16) { return TEN_ELEM_U16; }
+    if (k == TK_UINT32) { return TEN_ELEM_U32; }
     if (k == TK_IDENT && self._tokTextEq(t, "bf16"c) != 0) { return TEN_ELEM_BF16; }
+    if (k == TK_IDENT && self._tokTextEq(t, "f16"c) != 0)  { return TEN_ELEM_F16; }
+    if (k == TK_IDENT && self._tokTextEq(t, "i1"c) != 0)   { return TEN_ELEM_I1; }
     return 0;
   }
 
@@ -2096,7 +2500,7 @@ pub type Parser = class {
       } else {
         elem := self._tensorElemCode(self.cur);
         if (elem == 0) {
-          self._err("Tensor-Elementtyp erwartet: bf16, f32, i8 oder i32"c);
+          self._err("Tensor-Elementtyp erwartet: i1, bf16, f16, f32, f64, i8, i32, u8, u16 oder u32"c);
           // Bis zur schliessenden Klammer weiter, damit nicht jede folgende
           // Zeile eine Folgemeldung erzeugt.
           while (self.Check(TK_RBRACK) == 0 && self.Check(TK_EOF) == 0) { self.Advance(); }
@@ -2305,6 +2709,11 @@ pub type Parser = class {
       // #3169: ohne Elementtyp laese der Zugriff jedes Element als int64.
       if (self.Check(TK_LT) == 0 && self._gtSeq(self.src + nameStart, nameLen, "Ansicht"c, 7) != 0) {
         self._err("Ansicht braucht den Elementtyp: Ansicht<T> (#3169)"c);
+      }
+      // #3648: der kontextabhaengige Typ `num`.
+      if (nameLen == 3 && self.NChild2(n) < 0 && self._tokTextEq(ti, "num"c) != 0) {
+        self.numUses := self.numUses + 1;
+        if (self.numInBody == 0 && self.numOutLine == 0) { self.numOutLine := self.TokLine(ti); }
       }
       // Handle generic arguments: Name<T>
       if (self.Check(TK_LT) != 0) {
@@ -3018,8 +3427,22 @@ pub type Parser = class {
       } else {
         self.Expect(TK_IDENT);
       }
+      // #3789: `new alias.T` (wie `alias.T` in Typposition, #3634). sval = T, der
+      // Alias haengt als NK_TYPE_NAME in c3, sema prueft ihn mit ResolveType.
+      var nQual: int64 := 0 - 1;
+      if (self.TokKind(nameTok) == TK_IDENT && self.Check(TK_DOT) != 0 && self.Peek2() == TK_IDENT) {
+        var nAl: int64 := self._alloc(NK_IDENT, nameTok);
+        self._ssv(nAl, self._tokOff(nameTok), self._tokLen(nameTok));
+        self.Advance();
+        nameTok := self.cur;
+        self.Advance();
+        nQual := self._alloc(NK_TYPE_NAME, nameTok);
+        self._ssv(nQual, self._tokOff(nameTok), self._tokLen(nameTok));
+        self._sc2(nQual, nAl);
+      }
       var n: int64 := self._alloc(NK_NEW, ti);
       self._ssv(n, self._tokOff(nameTok), self._tokLen(nameTok));
+      if (nQual >= 0) { self._sc3(n, nQual); }
       // #2134: `new Box<int64>()` — Typargumente in c2, aufgeloest in
       // _gtExpand (dort wird der Name zu "Box<int64>" und c2 wieder -1).
       if (self.Check(TK_LT) != 0 && self.TokKind(nameTok) == TK_IDENT) {
@@ -3368,6 +3791,14 @@ pub type Parser = class {
     }
     // WP-CS-04: @io_check / @overflow_check at statement level
     if (k == TK_AT && self.Peek2() == TK_IDENT) {
+      // #3648: ohne diesen Zweig wurde `@numeric(mode: ...)` als Aufruf
+      // gelesen. Die Form `name(schluessel:` hat nur das Attribut; `@f(x)`
+      // als Ausdruck bleibt.
+      if (self._istNumAttr(self.cur + 1) != 0 && self.TokKind(self.cur + 2) == TK_LPAREN
+          && self.TokKind(self.cur + 4) == TK_COLON) {
+        self._err("@accuracy/@numeric: nur an einer freien Funktion der obersten Ebene zulaessig"c);
+        return -1;
+      }
       if (self._tokTextEq(self.cur + 1, "io_check"c) != 0) {
         self.Advance();  // consume @
         return self._parseAtDirective(0);
@@ -3962,7 +4393,9 @@ pub type Parser = class {
       // ANWEISUNG bleibt damit unberuehrt.
       if (self.Check(TK_AT) != 0 && self.TokKind(self.cur + 1) == TK_IDENT
           && self._atChainEndsInFn() != 0) {
+        var azN: int64 := self.cur;
         var annoF: int64 := self._parseNestedFnAnnos();
+        self._annoZiel(azN, AZ_NESTED);   // #3706
         var afnode: int64 := self.ParseNestedFuncAnno(annoF);
         if (afnode >= 0) {
           if (head == -1) { head := afnode; tail := afnode; }
@@ -4750,6 +5183,14 @@ pub type Parser = class {
   fn ParseFuncDecl(isPub: int64): int64 {
     var ti: int64 := self.cur;
     self.Advance();
+    // #3648: vorgemerkte Attribute gehoeren DIESER Funktion, nicht einer
+    // geschachtelten darin.
+    var numP: int64 := self.numProf;
+    var numPL: int64 := self.numProfLine;
+    var numAL: int64 := self.numAccLine;
+    self.numProf := 0; self.numProfLine := 0; self.numAccLine := 0;
+    self.numFnCount := self.numFnCount + 1;
+    var numVor: int64 := self.numUses;
     var nameTok: int64 := self.cur;
     if (self.methKwOk != 0) { self._ExpectMemberName(); } else { self.Expect(TK_IDENT); }   // #3273
     self.methKwOk := 0;
@@ -4814,7 +5255,10 @@ pub type Parser = class {
     var fnTupAlt: int64 := self._fnTupRet;
     self._fnTupRet := 0;
     if (self.NChild1(n) >= 0 && self.NKind(self.NChild1(n)) == NK_TYPE_TUPLE) { self._fnTupRet := 1; }
+    self.numInBody := self.numInBody + 1;   // #3648
     if (self.Check(TK_LBRACE) != 0) { self._sc2(n, self.ParseBlock()); }
+    self.numInBody := self.numInBody - 1;
+    if (numPL != 0 || numAL != 0 || self.numUses != numVor) { self._numMerke(n, numP, numPL, numAL); }
     self._fnTupRet := fnTupAlt;
     self._fnOhneRet := fnOhneRetAlt;
     // #2143: generische Funktion mit ihrem Knotenbereich vormerken.
@@ -5260,6 +5704,9 @@ pub type Parser = class {
         }
         // c3 = interface names (implements)
         if (self.Check(TK_IMPLS) != 0) {
+          // #3789: `implements` in einer Ableitung gibt ihr eine VMT; die Basis muss
+          // dieselbe Entscheidung treffen (sonst x@0 dort, x@8 hier). Wie #3542.
+          if (peek64(self._noff(n) + NODE_OFF_C2) >= 0) { _pKetteAn := 1; }
           self.Advance();
           var ihead: int64 := -1;
           var itail: int64 := -1;
@@ -5340,6 +5787,7 @@ pub type Parser = class {
             // eine Methode das Attribut, ohne dass der Codegen es je saehe —
             // dritte Stelle derselben Aufzaehlung (frei, `pub`, Methode).
             var cMthIntegrity: int64 := 0;
+            var azM: int64 := self.cur;   // #3706
             while self.Check(TK_AT) != 0 {
               self.Advance();
               var mFlag: int64 := 0;
@@ -5383,6 +5831,8 @@ pub type Parser = class {
                 }
               }
             }
+            if (self.Check(TK_FN) != 0) { self._annoZiel(azM, AZ_METHODE); }   // #3706
+            else { self._annoZiel(azM, AZ_FELD); }
             if (self.Check(TK_FN) != 0) {
               self.methKwOk := 1;
               var cm: int64 := self.ParseFuncDecl(cPub);
@@ -6285,6 +6735,7 @@ pub type Parser = class {
         decl := self._parseAtEnergy();
       } else {
         var isEnergy: int64 := 0;
+        var azIf: int64 := self.cur;   // #3706
         while (self.Check(TK_AT) != 0) {
           self.Advance();
           flag := 0;
@@ -6362,6 +6813,7 @@ pub type Parser = class {
           }
         }
         k := self.Peek();
+        self._annoZiel(azIf, self._zielHier() | AZ_IFBLOCK);   // #3706
         if (k == TK_FN) {
           decl := self.ParseFuncDecl(isPub);
           // #1254: wie oben — Bit 0 (ANNO_EXPORT) bleibt draussen, sonst gilt
@@ -8513,6 +8965,7 @@ pub type Parser = class {
       self._pendingJniClassLen  := 0;
       self._pendingJniMethodOff := 0;
       self._pendingJniMethodLen := 0;
+      var azTop: int64 := self.cur;   // #3706
       while (self.Check(TK_AT) != 0) {
         self.Advance();  // consume @
         var flag: int64 := 0;
@@ -8520,6 +8973,10 @@ pub type Parser = class {
         var isStackLimit: int64 := 0;   // #1138
         var isWcet: int64 := 0;         // #1139
         var isIntegrity: int64 := 0;    // #1878
+        if (self.Check(TK_IDENT) != 0 && self._istNumAttr(self.cur) != 0) {
+          self._parseNumAttr(0);   // #3648
+          continue;
+        }
         if (self.Check(TK_IDENT) != 0) {
           isEnergy := self._tokTextEq(self.cur, "energy"c);
           isStackLimit := self._tokTextEq(self.cur, "stack_limit"c);   // #1138
@@ -8613,6 +9070,10 @@ pub type Parser = class {
         var flag2: int64 := 0;
         var isEnergy2: int64 := 0;
         var isIntegrity2: int64 := 0;   // #1878
+        if (self.Check(TK_IDENT) != 0 && self._istNumAttr(self.cur) != 0) {
+          self._parseNumAttr(1);   // #3648
+          continue;
+        }
         if (self.Check(TK_IDENT) != 0) {
           isEnergy2 := self._tokTextEq(self.cur, "energy"c);
           isIntegrity2 := self._tokTextEq(self.cur, "integrity"c);
@@ -8670,9 +9131,11 @@ pub type Parser = class {
 
       var k: int64 := self.Peek();
       var decl: int64 := -1;
+      self._annoZiel(azTop, self._zielHier());   // #3706
       if (isMustUse != 0 && k != TK_FN) {   // #3436
         self._err("@must_use: nur an einer freien Funktion (fn) zulaessig"c);
       }
+      if (k != TK_FN) { self._numOhneFn(); }   // #3648
 
       if (k == TK_FN) {
         decl := self.ParseFuncDecl(isPub);
@@ -8827,16 +9290,9 @@ pub type Parser = class {
       //      Alle anderen Flags der Deklaration gingen dabei verloren.
       //
       // `@volatile` ist laut ebnf.md ein VarAttr. An etwas anderem gehoert es
-      // gemeldet, nicht stillschweigend umgedeutet.
-      if (isVolatile != 0 && decl >= 0) {
-        if (self.NKind(decl) == NK_VAR_DECL) {
-          self._siv(decl, self.NIVal(decl) | VAR_FLAG_VOLATILE);
-        } else {
-          self._err("@volatile gilt nur fuer Variablen"c);
-          PrintStrLn("  Es steht hier an einer anderen Deklaration (z. B. einer Funktion)."c);
-          PrintStrLn("  Gemeint ist meist der ZUGRIFF: ein volatiles Feld/eine volatile"c);
-          PrintStrLn("  Variable, nicht die Funktion, die darauf zugreift."c);
-        }
+      // gemeldet, nicht stillschweigend umgedeutet -- seit #3706 in _annoZiel.
+      if (isVolatile != 0 && decl >= 0 && self.NKind(decl) == NK_VAR_DECL) {
+        self._siv(decl, self.NIVal(decl) | VAR_FLAG_VOLATILE);
       }
       // WP-3.1: apply @redundant flag to var decl
       if (isRedundant != 0 && decl >= 0) { self._siv(decl, self.NIVal(decl) | VAR_FLAG_REDUNDANT); }
@@ -8866,6 +9322,7 @@ pub type Parser = class {
 
     }
 
+    self._numEnde();   // #3648
     if (self.hadError != 0) { return head; }
     self._arrayAliaseEinsetzen();   // #3512 -- vor _gtExpand: Vorlagen werden schon ersetzt geklont
     var gtKopf: int64 := self._gtExpand(head);   // #2134

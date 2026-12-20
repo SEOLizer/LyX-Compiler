@@ -145,8 +145,8 @@ accepts "@packed an einer Struktur" 'import std.io;
 type P = struct { a: int64; b: int64; };
 fn main(): int64 { return 0; }'
 
-accepts "@big_endian an einer Struktur" 'import std.io;
-@big_endian
+accepts "@little_endian an einer Struktur" 'import std.io;
+@little_endian
 type P = struct { a: int64; };
 fn main(): int64 { return 0; }'
 

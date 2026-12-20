@@ -69,6 +69,13 @@ ausgabe "negativ"   'fn main(): int64 { PrintInt(0-42); PrintLn(""c); return 0; 
 # Speicherzugriffe: RAM schreiben und als Zeichenkette ausgeben.
 ausgabe "ram_schreiben" 'fn main(): int64 { var b: int64 := 0x20001800; poke8(b, 65); poke8(b+1, 66); poke8(b+2, 0); var s: pchar := b as pchar; PrintLn(s); return 0; }' "AB"
 
+# #3799: PrintStr mit Literal, pchar-Variable und ueber std.io (gemeldet als stiller
+# No-op; die Ausgabe kommt an). Zeilenende noetig, siehe oben.
+ausgabe "printstr_literal" 'fn main(): int64 { PrintStr("lit\n"c); exit(0); return 0; }' "lit"
+ausgabe "printstr_variable" 'fn main(): int64 { var s: pchar := "var\n"c; PrintStr(s); exit(0); return 0; }' "var"
+ausgabe "printstr_std_io" 'import std.io;
+fn main(): int64 { PrintStr("io\n"c); exit(0); return 0; }' "io"
+
 # exit(): SYS_EXIT beendet den Lauf, statt in der Endlosschleife zu haengen.
 # Geprueft wird, dass die Ausgabe davor ankommt und qemu von selbst zurueckkehrt.
 ausgabe "exit_beendet" 'fn main(): int64 { PrintLn("fertig"c); exit(0); return 0; }' "fertig"

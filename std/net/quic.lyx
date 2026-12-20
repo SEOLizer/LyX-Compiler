@@ -1,28 +1,22 @@
-// Lyx QUIC Module - RFC 9000 (QUIC v1) Protocol Framework
+// Lyx QUIC Module - RFC 9000/9001 (QUIC v1)
 //
-// Stand: Die PAKETEBENE ist umgesetzt — AES-128-GCM-Paketschutz mit geprueftem
-// Tag (verfaelschte Pakete werden verworfen), Nonce je Paket aus einem
-// Paketnummern-Zaehler (RFC 9001 Abschnitt 5.3). Der VERBINDUNGSAUFBAU ist
-// NICHT umgesetzt: QUICConnect weist jeden Aufruf mit
-// QUIC_CONN_ERR_KEIN_HANDSHAKE ab und sendet nichts. Folge-Issue: TLS-1.3-
-// Handschlag in CRYPTO-Frames (getrennte Client- und Server-Schluessel fuer
-// Handshake und 1-RTT aus dem TLS-Verlauf), Transportparameter, 0-RTT,
-// Congestion-Control, Connection-Migration.
+// Stand (#3417): Client mit TLS-1.3-Handschlag ueber std.net.tls13 in
+// CRYPTO-Frames, Transportparametern, den Suiten AES-128-GCM, AES-256-GCM und
+// ChaCha20-Poly1305, bidirektionalen Streams mit Flusskontrolle, ACK und
+// Wiederholung, Schluesselerneuerung und 0-RTT. Gemessen gegen aioquic
+// (tests/quic_3417_test.sh).
 //
-// #3375 umgesetzt und gegen RFC 9001 Anhang A gemessen (QUICDeriveInitial,
-// QUICDeriveKeys, QUICNextSecret = Schluesselerneuerung, QUICHeaderProtect/
-// -Unprotect, QUICPacketSeal/-Open nach RFC 9001, QUICDecodePN, Replay-Fenster
-// QUICReplay*): nur AES-128-GCM; sie haengen noch nicht am Stream-Pfad unten
-// (der nutzt einen vereinfachten Kurzkopf ohne Verbindungs-ID und ohne Schutz
-// des Kopfes) und noch nicht am Verbindungsaufbau.
+// Nicht enthalten: Serverrolle, Retry, Versionsaushandlung, Staukontrolle
+// (RFC 9002), Verbindungsmigration, unidirektionale und vom Server geoeffnete
+// Streams, HTTP/3.
 //
-// Verwendung (sobald der Handschlag existiert):
+// Verwendung:
 //   import std.net.quic;
-//   var conn: QUICConn := QUICConnect("server.example.com", 443);   // derzeit abweisend
+//   var conn: QUICConn := QUICConnectTls(ip, 443, cfg, 5000);   // cfg: tls_config
 //   var stream: QUICStream := QUICOpenStream(conn);
 //   QUICStreamWrite(stream, data, len);
-//   var n: int64 := QUICStreamRead(stream, buf, bufsize);
-//   QUICCloseStream(stream);
+//   QUICCloseStream(stream);                                     // FIN
+//   var n: int64 := QUICStreamRead(stream, buf, bufsize);        // -2 = Ende
 //   QUICDisconnect(conn);
 @capabilities([fs.read, network.tcp.bind, network.tcp.connect, network.udp.connect])
 
@@ -33,6 +27,14 @@ import std.net.socket;
 import std.net.dns;
 import std.net.types;
 import std.crypto.aesgcm;
+import std.crypto.aes;
+import std.crypto.chacha20poly1305;
+import std.crypto.hkdf;
+import std.crypto.rand;
+import std.crypto.ct;
+import std.time;
+import std.net.tls13;
+import std.net.tls_config;
 
 // QUIC port (typically same as HTTPS)
 pub con QUIC_PORT: int64 := 443;
@@ -98,12 +100,6 @@ pub con QUIC_ERR_NO_VIABLE_PATH: int64 := $10;
 pub con QUIC_MAX_PACKET_SIZE: int64 := 1452;
 pub con QUIC_MIN_INITIAL_SIZE: int64 := 1200;
 
-// Kurzkopf-Paket (RFC 9000 17.3, RFC 9001 5.3): [0x43][PN 4 Byte][Chiffrat][Tag 16]
-pub con QUIC_SHORT_HDR: int64 := $43;      // Kurzkopf, PN-Laenge 4 (Bits 0-1 = 3), Key-Phase 0
-pub con QUIC_HDR_LEN: int64 := 5;          // Kopf mit PN; geht als AAD in den Tag ein
-pub con QUIC_TAG_LEN: int64 := 16;
-pub con QUIC_PN_MAX: int64 := 4294967296;  // 2^32: danach liefe eine 4-Byte-PN ueber
-
 // Grund einer Abweisung (QUICConn.rc). Negativ, damit sie sich nicht mit den
 // QUIC-Transportfehlercodes mischen.
 pub con QUIC_CONN_ERR_KEIN_HANDSHAKE: int64 := -301;
@@ -111,34 +107,19 @@ pub con QUIC_CONN_ERR_KEIN_HANDSHAKE: int64 := -301;
 // QUIC connection ID length
 pub con QUIC_CONN_ID_LEN: int64 := 8;
 
-// QUIC connection — extended with crypto key storage
+// Verbindung: Griff auf den Zustand, connected, rc (0 oder QUIC_CONN_ERR_*).
 pub type QUICConn = struct {
-  sock: UDPSocket;         // UDP socket
-  connected: int64;        // 1 if connection established
-  localConnId: int64;      // Pointer to local connection ID (8 bytes)
-  remoteConnId: int64;     // Pointer to remote connection ID (8 bytes)
-  nextStreamId: int64;     // Next stream ID to allocate
-  packetNumber: int64;     // Current packet number
-  serverIp: int64;         // Resolved server IP
-  serverPort: int64;       // Server port
-  clientKey: int64;        // Pointer to 16-byte AEAD key
-  clientIV: int64;         // Pointer to 12-byte IV
-  clientHP: int64;         // Pointer to 16-byte header-protection key
-  rc: int64;               // 0 oder QUIC_CONN_ERR_* (Grund der Abweisung)
+  h: int64;
+  connected: int64;
+  rc: int64;
 };
 
-// QUIC stream — extended with network and crypto info for independent use
+// Stream: Griff auf die Verbindung und die Nummer darin; state 0 = abgewiesen.
 pub type QUICStream = struct {
-  conn: int64;             // Reserved (not used, kept for ABI)
-  streamId: int64;         // Stream identifier
-  state: int64;            // 0 = closed, 1 = open
-  offset: int64;           // Byte offset sent so far (also serves as packet counter)
-  sockFd: int64;           // Socket fd copied from conn
-  serverIp: int64;         // Server IP copied from conn
-  serverPort: int64;       // Server port copied from conn
-  keyPtr: int64;           // Pointer to encryption key (from conn)
-  ivPtr: int64;            // Pointer to IV (from conn)
-  pnCell: int64;           // Zaehler der Verbindung (8 Byte, alloc): PN-Quelle, von allen Streams geteilt
+  h: int64;
+  index: int64;
+  streamId: int64;
+  state: int64;
 };
 
 // QUIC packet header (utility struct)
@@ -405,686 +386,102 @@ pub fn QUICBuildConnectionClose(errorCode: int64, reason: pchar): int64 {   // #
 }
 
 // ============================================================================
-// Crypto Primitives — SHA-256 / HMAC / HKDF / AES-128 / AES-128-GCM
+// Paketschutz je Cipher-Suite (RFC 9001 5) -- Primitive aus std.crypto
 // ============================================================================
 
-// ROTR32: rotate 32-bit value x right by n bits
-fn _qROR32(x: int64, n: int64): int64 {
-  return ((x >> n) | (x << (32 - n))) & 4294967295;
+fn _qHashLen(suite: int64): int64 {
+  if (suite == 0x1301 || suite == 0x1303) { return 32; }
+  if (suite == 0x1302) { return 48; }
+  panic("QUIC: unbekannte Cipher-Suite");
+  return 0;
 }
 
-// SHA-256 block compression: updates state[8*int64] with 64-byte block, using K[64*int64]
-fn _qSHA256Block(state: int64, block: int64, K: int64) {
-  var Wbuf: int64 := alloc(512);
-  if (Wbuf == 0) { return; }
-
-  // Load W[0..15] from block (big-endian 32-bit words)
-  var i: int64 := 0;
-  while (i < 16) {
-    var b0: int64 := peek8(block + i*4 + 0);
-    var b1: int64 := peek8(block + i*4 + 1);
-    var b2: int64 := peek8(block + i*4 + 2);
-    var b3: int64 := peek8(block + i*4 + 3);
-    poke64(Wbuf + i*8, b0*16777216 + b1*65536 + b2*256 + b3);
-    i += 1;
-  }
-
-  // Expand W[16..63]
-  i := 16;
-  while (i < 64) {
-    var w15: int64 := peek64(Wbuf + (i-15)*8);
-    var w2: int64  := peek64(Wbuf + (i-2)*8);
-    var w16: int64 := peek64(Wbuf + (i-16)*8);
-    var w7: int64  := peek64(Wbuf + (i-7)*8);
-    var sig0: int64 := (_qROR32(w15, 7) ^ _qROR32(w15, 18) ^ (w15 >> 3)) & 4294967295;
-    var sig1: int64 := (_qROR32(w2, 17) ^ _qROR32(w2, 19) ^ (w2 >> 10)) & 4294967295;
-    poke64(Wbuf + i*8, (sig1 + w7 + sig0 + w16) & 4294967295);
-    i += 1;
-  }
-
-  // Load working variables from state
-  var sha_a: int64 := peek64(state + 0);
-  var sha_b: int64 := peek64(state + 8);
-  var sha_c: int64 := peek64(state + 16);
-  var sha_d: int64 := peek64(state + 24);
-  var sha_e: int64 := peek64(state + 32);
-  var sha_f: int64 := peek64(state + 40);
-  var sha_g: int64 := peek64(state + 48);
-  var sha_h: int64 := peek64(state + 56);
-
-  // 64 compression rounds
-  var ri: int64 := 0;
-  while (ri < 64) {
-    var ki: int64 := peek64(K + ri*8);
-    var wi: int64 := peek64(Wbuf + ri*8);
-    var S1: int64 := (_qROR32(sha_e, 6) ^ _qROR32(sha_e, 11) ^ _qROR32(sha_e, 25)) & 4294967295;
-    var ch: int64 := ((sha_e & sha_f) ^ ((4294967295 ^ sha_e) & sha_g)) & 4294967295;
-    var t1: int64 := (sha_h + S1 + ch + ki + wi) & 4294967295;
-    var S0: int64 := (_qROR32(sha_a, 2) ^ _qROR32(sha_a, 13) ^ _qROR32(sha_a, 22)) & 4294967295;
-    var maj: int64 := ((sha_a & sha_b) ^ (sha_a & sha_c) ^ (sha_b & sha_c)) & 4294967295;
-    var t2: int64 := (S0 + maj) & 4294967295;
-    sha_h := sha_g;
-    sha_g := sha_f;
-    sha_f := sha_e;
-    sha_e := (sha_d + t1) & 4294967295;
-    sha_d := sha_c;
-    sha_c := sha_b;
-    sha_b := sha_a;
-    sha_a := (t1 + t2) & 4294967295;
-    ri += 1;
-  }
-
-  // Add working variables back to state
-  poke64(state + 0,  (peek64(state + 0)  + sha_a) & 4294967295);
-  poke64(state + 8,  (peek64(state + 8)  + sha_b) & 4294967295);
-  poke64(state + 16, (peek64(state + 16) + sha_c) & 4294967295);
-  poke64(state + 24, (peek64(state + 24) + sha_d) & 4294967295);
-  poke64(state + 32, (peek64(state + 32) + sha_e) & 4294967295);
-  poke64(state + 40, (peek64(state + 40) + sha_f) & 4294967295);
-  poke64(state + 48, (peek64(state + 48) + sha_g) & 4294967295);
-  poke64(state + 56, (peek64(state + 56) + sha_h) & 4294967295);
-
-  free(Wbuf, 512);
+fn _qKeyLen(suite: int64): int64 {
+  if (suite == 0x1301) { return 16; }
+  if (suite == 0x1302 || suite == 0x1303) { return 32; }
+  panic("QUIC: unbekannte Cipher-Suite");
+  return 0;
 }
 
-// SHA-256: input (inLen bytes) → out32 (32-byte hash)
-fn _qSHA256(input: int64, inLen: int64, out32: int64) {
-  // SHA-256 K constants (RFC 6234)
-  var K: int64 := alloc(512);
-  if (K == 0) { return; }
-  poke64(K+0,   1116352408); poke64(K+8,   1899447441); poke64(K+16,  3049323471); poke64(K+24,  3921009573);
-  poke64(K+32,  961987163);  poke64(K+40,  1508970993); poke64(K+48,  2453635748); poke64(K+56,  2870763221);
-  poke64(K+64,  3624381080); poke64(K+72,  310598401);  poke64(K+80,  607225278);  poke64(K+88,  1426881987);
-  poke64(K+96,  1925078388); poke64(K+104, 2162078206); poke64(K+112, 2614888103); poke64(K+120, 3248222580);
-  poke64(K+128, 3835390401); poke64(K+136, 4022224774); poke64(K+144, 264347078);  poke64(K+152, 604807628);
-  poke64(K+160, 770255983);  poke64(K+168, 1249150122); poke64(K+176, 1555081692); poke64(K+184, 1996064986);
-  poke64(K+192, 2554220882); poke64(K+200, 2821834349); poke64(K+208, 2952996808); poke64(K+216, 3210313671);
-  poke64(K+224, 3336571891); poke64(K+232, 3584528711); poke64(K+240, 113926993);  poke64(K+248, 338241895);
-  poke64(K+256, 666307205);  poke64(K+264, 773529912);  poke64(K+272, 1294757372); poke64(K+280, 1396182291);
-  poke64(K+288, 1695183700); poke64(K+296, 1986661051); poke64(K+304, 2177026350); poke64(K+312, 2456956037);
-  poke64(K+320, 2730485921); poke64(K+328, 2820302411); poke64(K+336, 3259730800); poke64(K+344, 3345764771);
-  poke64(K+352, 3516065817); poke64(K+360, 3600352804); poke64(K+368, 4094571909); poke64(K+376, 275423344);
-  poke64(K+384, 430227734);  poke64(K+392, 506948616);  poke64(K+400, 659060556);  poke64(K+408, 883997877);
-  poke64(K+416, 958139571);  poke64(K+424, 1322822218); poke64(K+432, 1537002063); poke64(K+440, 1747873779);
-  poke64(K+448, 1955562222); poke64(K+456, 2024104815); poke64(K+464, 2227730452); poke64(K+472, 2361852424);
-  poke64(K+480, 2428436474); poke64(K+488, 2756734187); poke64(K+496, 3204031479); poke64(K+504, 3329325298);
+// AES-Rundenschluessel des Header-Schutzes; bei ChaCha20 gibt es keine.
+fn _qHpPlan(suite: int64, hp: int64, rk240: int64) {
+  if (suite == 0x1301) { AES128KeyExpand(hp as pchar, rk240 as pchar); }
+  else if (suite == 0x1302) { AES256KeyExpand(hp as pchar, rk240 as pchar); }
+  else if (suite != 0x1303) { panic("QUIC: unbekannte Cipher-Suite"); }
+}
 
-  // SHA-256 initial hash values (square roots of first 8 primes)
-  var state: int64 := alloc(64);
-  if (state == 0) { free(K, 512); return; }
-  poke64(state+0,  1779033703); poke64(state+8,  3144134277);
-  poke64(state+16, 1013904242); poke64(state+24, 2773480762);
-  poke64(state+32, 1359893119); poke64(state+40, 2600822924);
-  poke64(state+48, 528734635);  poke64(state+56, 1541459225);
-
-  // Padding: input || 0x80 || zeros || bit_length (8 bytes BE)
-  var padLen: int64 := inLen + 1;
-  var rem: int64 := padLen - (padLen / 64) * 64;
-  if (rem <= 56) {
-    padLen := padLen + (56 - rem);
+// Maske aus 16 Byte Muster: AES-ECB (5.4.3) bzw. ChaCha20 (5.4.4).
+fn _qMaske(suite: int64, hp: int64, rk: int64, muster: int64, out5: int64) {
+  var blk: int64 := alloc(64);
+  if (suite == 0x1303) {
+    var zaehler: int64 := peek8(muster) | (peek8(muster + 1) << 8) | (peek8(muster + 2) << 16) | (peek8(muster + 3) << 24);
+    ChaCha20Block(hp, zaehler, muster + 4, blk);
   } else {
-    padLen := padLen + (120 - rem);
+    var i: int64 := 0;
+    while (i < 16) { poke8(blk + i, peek8(muster + i)); i += 1; }
+    var runden: int64 := 14;
+    if (_qKeyLen(suite) == 16) { runden := 10; }
+    AESEncryptBlockWithKey(blk as pchar, rk as pchar, runden);
   }
-  padLen += 8;
+  var k: int64 := 0;
+  while (k < 5) { poke8(out5 + k, peek8(blk + k)); k += 1; }
+  free(blk, 64);
+}
 
-  var padded: int64 := alloc(padLen);
-  if (padded == 0) { free(state, 64); free(K, 512); return; }
+// Kopfschutz anwenden; das Muster liegt 4 Byte hinter dem PN-Anfang.
+fn _qHpAnwenden(suite: int64, hp: int64, rk: int64, pkt: int64, pnOffset: int64, pnLen: int64) {
+  var mask: int64 := alloc(8);
+  _qMaske(suite, hp, rk, pkt + pnOffset + 4, mask);
+  _qHPXor(pkt, pnOffset, pnLen, mask);
+  free(mask, 8);
+}
 
+// Kopfschutz aufheben; Rueckgabe PN-Laenge (steht erst danach im ersten Byte).
+// Der Aufrufer hat pnOffset + 4 + 16 <= Paketlaenge geprueft.
+fn _qHpEntfernen(suite: int64, hp: int64, rk: int64, pkt: int64, pnOffset: int64): int64 {
+  var mask: int64 := alloc(8);
+  _qMaske(suite, hp, rk, pkt + pnOffset + 4, mask);
+  var low: int64 := 31;
+  if ((peek8(pkt) & 128) != 0) { low := 15; }
+  var first: int64 := peek8(pkt) ^ (peek8(mask) & low);
+  var pnLen: int64 := (first & 3) + 1;
+  poke8(pkt, first);
   var i: int64 := 0;
-  while (i < inLen) {
-    poke8(padded + i, peek8(input + i));
-    i += 1;
-  }
-  poke8(padded + inLen, 128);
-
-  var bitLen: int64 := inLen * 8;
-  var lp: int64 := padLen - 8;
-  poke8(padded + lp + 0, (bitLen >> 56) & 255);
-  poke8(padded + lp + 1, (bitLen >> 48) & 255);
-  poke8(padded + lp + 2, (bitLen >> 40) & 255);
-  poke8(padded + lp + 3, (bitLen >> 32) & 255);
-  poke8(padded + lp + 4, (bitLen >> 24) & 255);
-  poke8(padded + lp + 5, (bitLen >> 16) & 255);
-  poke8(padded + lp + 6, (bitLen >> 8)  & 255);
-  poke8(padded + lp + 7,  bitLen        & 255);
-
-  var numBlocks: int64 := padLen / 64;
-  i := 0;
-  while (i < numBlocks) {
-    _qSHA256Block(state, padded + i*64, K);
-    i += 1;
-  }
-  free(padded, padLen);
-  free(K, 512);
-
-  // Output 8 big-endian 32-bit words
-  i := 0;
-  while (i < 8) {
-    var word: int64 := peek64(state + i*8);
-    poke8(out32 + i*4 + 0, (word >> 24) & 255);
-    poke8(out32 + i*4 + 1, (word >> 16) & 255);
-    poke8(out32 + i*4 + 2, (word >> 8)  & 255);
-    poke8(out32 + i*4 + 3,  word        & 255);
-    i += 1;
-  }
-  free(state, 64);
+  while (i < pnLen) { poke8(pkt + pnOffset + i, peek8(pkt + pnOffset + i) ^ peek8(mask + 1 + i)); i += 1; }
+  free(mask, 8);
+  return pnLen;
 }
 
-// HMAC-SHA256: HMAC(key, msg) → out32 (32 bytes)
-fn _qHMACSHA256(key: int64, keyLen: int64, msg: int64, msgLen: int64, out32: int64) {
-  var k: int64 := alloc(64);
-  if (k == 0) { return; }
-
+// IV XOR PN (RFC 9001 5.3): PN als 8 Byte big-endian rechtsbuendig in 12 Byte.
+fn _qNonce(iv12: int64, pn: int64, out12: int64) {
   var i: int64 := 0;
-  while (i < 64) { poke8(k + i, 0); i := i + 1; }
-
-  if (keyLen > 64) {
-    _qSHA256(key, keyLen, k);
-  } else {
-    i := 0;
-    while (i < keyLen) { poke8(k + i, peek8(key + i)); i := i + 1; }
-  }
-
-  // Inner: HMAC-inner = (key^ipad) || msg
-  var iMsgLen: int64 := 64 + msgLen;
-  var iMsg: int64 := alloc(iMsgLen);
-  if (iMsg == 0) { free(k, 64); return; }
+  while (i < 12) { poke8(out12 + i, peek8(iv12 + i)); i += 1; }
   i := 0;
-  while (i < 64) { poke8(iMsg + i, peek8(k + i) ^ 54); i := i + 1; }  // 0x36 = 54
-  i := 0;
-  while (i < msgLen) { poke8(iMsg + 64 + i, peek8(msg + i)); i := i + 1; }
-
-  var inner: int64 := alloc(32);
-  if (inner == 0) { free(iMsg, iMsgLen); free(k, 64); return; }
-  _qSHA256(iMsg, iMsgLen, inner);
-  free(iMsg, iMsgLen);
-
-  // Outer: (key^opad) || inner
-  var oMsg: int64 := alloc(96);
-  if (oMsg == 0) { free(inner, 32); free(k, 64); return; }
-  i := 0;
-  while (i < 64) { poke8(oMsg + i, peek8(k + i) ^ 92); i := i + 1; }  // 0x5C = 92
-  i := 0;
-  while (i < 32) { poke8(oMsg + 64 + i, peek8(inner + i)); i := i + 1; }
-
-  _qSHA256(oMsg, 96, out32);
-  free(oMsg, 96);
-  free(inner, 32);
-  free(k, 64);
+  while (i < 8) { poke8(out12 + 11 - i, peek8(out12 + 11 - i) ^ ((pn >> (i * 8)) & 255)); i += 1; }
 }
 
-// HKDF-Extract (RFC 5869): PRK = HMAC(salt, IKM)
-fn _qHKDFExtract(salt: int64, saltLen: int64, ikm: int64, ikmLen: int64, out32: int64) {
-  _qHMACSHA256(salt, saltLen, ikm, ikmLen, out32);
+// out bekommt len Byte Chiffrat und 16 Byte Tag.
+fn _qSiegeln(suite: int64, key: int64, iv: int64, pn: int64, aad: int64, aadLen: int64,
+             pt: int64, len: int64, out: int64): bool {
+  var nonce: int64 := alloc(12);
+  _qNonce(iv, pn, nonce);
+  var ok: bool := false;
+  if (suite == 0x1303) { ok := ChaChaPolySeal(key, nonce, aad, aadLen, pt, len, out, out + len); }
+  else { ok := AesGcmSeal(key, _qKeyLen(suite), nonce, 12, aad, aadLen, pt, len, out, out + len, 16); }
+  free(nonce, 12);
+  return ok;
 }
 
-// HKDF-Expand (RFC 5869): expand PRK using info to produce outLen bytes
-fn _qHKDFExpand(prk: int64, info: int64, infoLen: int64, outLen: int64, out: int64) {
-  var T: int64 := alloc(32);
-  if (T == 0) { return; }
-  var mBufSize: int64 := 33 + infoLen;
-  var mBuf: int64 := alloc(mBufSize);
-  if (mBuf == 0) { free(T, 32); return; }
-
-  var pos: int64 := 0;
-  var round: int64 := 1;
-  var done: bool := false;
-
-  while (!done) {
-    var mLen: int64 := 0;
-    if (round > 1) {
-      var ji: int64 := 0;
-      while (ji < 32) { poke8(mBuf + ji, peek8(T + ji)); ji := ji + 1; }
-      mLen := 32;
-    }
-    var ji2: int64 := 0;
-    while (ji2 < infoLen) {
-      poke8(mBuf + mLen + ji2, peek8(info + ji2));
-      ji2 += 1;
-    }
-    mLen += infoLen;
-    poke8(mBuf + mLen, round);
-    mLen += 1;
-
-    _qHMACSHA256(prk, 32, mBuf, mLen, T);
-
-    var copy: int64 := 32;
-    if (pos + copy > outLen) { copy := outLen - pos; }
-    var ji3: int64 := 0;
-    while (ji3 < copy) {
-      poke8(out + pos + ji3, peek8(T + ji3));
-      ji3 += 1;
-    }
-    pos += copy;
-
-    if (pos >= outLen) {
-      done := true;
-    } else {
-      round += 1;
-    }
-  }
-
-  free(mBuf, mBufSize);
-  free(T, 32);
-}
-
-// HKDF-Expand-Label (TLS 1.3, RFC 8446 §7.1)
-// info = uint16(outLen) || uint8(6+labelLen) || "tls13 " || label || uint8(0)
-fn _qHKDFExpandLabel(prk: int64, label: int64, labelLen: int64, outLen: int64, out: int64) {
-  var infoLen: int64 := 10 + labelLen;
-  var info: int64 := alloc(infoLen);
-  if (info == 0) { return; }
-
-  poke8(info + 0, (outLen >> 8) & 255);
-  poke8(info + 1, outLen & 255);
-  poke8(info + 2, 6 + labelLen);
-  // "tls13 "
-  poke8(info + 3, 116); poke8(info + 4, 108); poke8(info + 5, 115);
-  poke8(info + 6, 49);  poke8(info + 7, 51);  poke8(info + 8, 32);
-  // label bytes
-  var li: int64 := 0;
-  while (li < labelLen) {
-    poke8(info + 9 + li, peek8(label + li));
-    li += 1;
-  }
-  poke8(info + 9 + labelLen, 0);  // context length = 0
-
-  _qHKDFExpand(prk, info, infoLen, outLen, out);
-  free(info, infoLen);
-}
-
-// AES-128 key expansion
-// roundKeys must be 432 bytes: [0..175] = key schedule, [176..431] = S-box
-fn _qAESKeyExpand(key: int64, roundKeys: int64) {
-  var sbox: int64 := roundKeys + 176;
-
-  // Build GF(2^8) exp and log tables for S-box construction
-  var expTab: int64 := alloc(256);
-  var logTab: int64 := alloc(256);
-  if (expTab == 0) {
-    if (logTab != 0) { free(logTab, 256); }
-    return;
-  }
-  if (logTab == 0) { free(expTab, 256); return; }
-
-  // Generator g=3: exp[i] = 3^i in GF(2^8), multiply by 3 = xtime(x) XOR x
-  var val: int64 := 1;
-  var ei: int64 := 0;
-  while (ei < 255) {
-    poke8(expTab + ei, val);
-    poke8(logTab + val, ei);
-    var xt: int64 := (val << 1) & 255;
-    if ((val & 128) != 0) { xt := xt ^ 27; }
-    val := xt ^ val;
-    ei += 1;
-  }
-  poke8(expTab + 255, 1);
-
-  // Build AES S-box: S[0]=0x63, S[i]=affine(inv(i))
-  poke8(sbox + 0, 99);
-  var si: int64 := 1;
-  while (si < 256) {
-    var lg: int64 := peek8(logTab + si);
-    var inv: int64 := peek8(expTab + 255 - lg);
-    var r1: int64 := ((inv << 1) | (inv >> 7)) & 255;
-    var r2: int64 := ((inv << 2) | (inv >> 6)) & 255;
-    var r3: int64 := ((inv << 3) | (inv >> 5)) & 255;
-    var r4: int64 := ((inv << 4) | (inv >> 4)) & 255;
-    poke8(sbox + si, (inv ^ r1 ^ r2 ^ r3 ^ r4 ^ 99) & 255);
-    si += 1;
-  }
-  free(expTab, 256);
-  free(logTab, 256);
-
-  // Copy 16-byte key to W[0..3]
-  var i: int64 := 0;
-  while (i < 16) { poke8(roundKeys + i, peek8(key + i)); i := i + 1; }
-
-  // Rcon values for rounds 1..10
-  var rcon: int64 := alloc(10);
-  if (rcon == 0) { return; }
-  poke8(rcon+0, 1); poke8(rcon+1, 2); poke8(rcon+2, 4); poke8(rcon+3, 8); poke8(rcon+4, 16);
-  poke8(rcon+5, 32); poke8(rcon+6, 64); poke8(rcon+7, 128); poke8(rcon+8, 27); poke8(rcon+9, 54);
-
-  // Generate W[4..43] (10 round keys × 4 words)
-  i := 4;
-  while (i < 44) {
-    var b0: int64 := peek8(roundKeys + (i-1)*4 + 0);
-    var b1: int64 := peek8(roundKeys + (i-1)*4 + 1);
-    var b2: int64 := peek8(roundKeys + (i-1)*4 + 2);
-    var b3: int64 := peek8(roundKeys + (i-1)*4 + 3);
-
-    if ((i & 3) == 0) {
-      // RotWord
-      var tmp: int64 := b0;
-      b0 := b1; b1 := b2; b2 := b3; b3 := tmp;
-      // SubWord
-      b0 := peek8(sbox + b0); b1 := peek8(sbox + b1);
-      b2 := peek8(sbox + b2); b3 := peek8(sbox + b3);
-      // XOR Rcon
-      b0 := b0 ^ peek8(rcon + (i/4) - 1);
-    }
-
-    var w4: int64 := (i-4)*4;
-    poke8(roundKeys + i*4 + 0, b0 ^ peek8(roundKeys + w4 + 0));
-    poke8(roundKeys + i*4 + 1, b1 ^ peek8(roundKeys + w4 + 1));
-    poke8(roundKeys + i*4 + 2, b2 ^ peek8(roundKeys + w4 + 2));
-    poke8(roundKeys + i*4 + 3, b3 ^ peek8(roundKeys + w4 + 3));
-
-    i += 1;
-  }
-  free(rcon, 10);
-}
-
-// AES-128 block encryption (ECB): roundKeys[432], inBlock[16] → outBlock[16]
-fn _qAESEncBlock(roundKeys: int64, inBlock: int64, outBlock: int64) {
-  var sbox: int64 := roundKeys + 176;
-  var state: int64 := alloc(16);
-  if (state == 0) { return; }
-
-  var i: int64 := 0;
-  while (i < 16) { poke8(state + i, peek8(inBlock + i)); i := i + 1; }
-
-  // AddRoundKey (round 0)
-  i := 0;
-  while (i < 16) {
-    poke8(state + i, peek8(state + i) ^ peek8(roundKeys + i));
-    i += 1;
-  }
-
-  var round: int64 := 1;
-  while (round <= 10) {
-    var rk: int64 := roundKeys + round * 16;
-
-    // SubBytes
-    i := 0;
-    while (i < 16) {
-      poke8(state + i, peek8(sbox + peek8(state + i)));
-      i += 1;
-    }
-
-    // ShiftRows (in-place, column-major: state[col*4+row])
-    // Row 1: shift left 1 (indices 1,5,9,13)
-    var t1: int64 := peek8(state + 1);
-    poke8(state + 1, peek8(state + 5)); poke8(state + 5, peek8(state + 9));
-    poke8(state + 9, peek8(state + 13)); poke8(state + 13, t1);
-    // Row 2: shift left 2 (indices 2,6,10,14)
-    var t2a: int64 := peek8(state + 2);
-    var t2b: int64 := peek8(state + 6);
-    poke8(state + 2, peek8(state + 10)); poke8(state + 6, peek8(state + 14));
-    poke8(state + 10, t2a); poke8(state + 14, t2b);
-    // Row 3: shift left 3 = shift right 1 (indices 3,7,11,15)
-    var t3: int64 := peek8(state + 15);
-    poke8(state + 15, peek8(state + 11)); poke8(state + 11, peek8(state + 7));
-    poke8(state + 7, peek8(state + 3)); poke8(state + 3, t3);
-
-    // MixColumns (skip in final round 10)
-    if (round < 10) {
-      var col: int64 := 0;
-      while (col < 4) {
-        var s0: int64 := peek8(state + col*4 + 0);
-        var s1: int64 := peek8(state + col*4 + 1);
-        var s2: int64 := peek8(state + col*4 + 2);
-        var s3: int64 := peek8(state + col*4 + 3);
-        var xt0: int64 := (s0 << 1) & 255;
-        if ((s0 & 128) != 0) { xt0 := xt0 ^ 27; }
-        var xt1: int64 := (s1 << 1) & 255;
-        if ((s1 & 128) != 0) { xt1 := xt1 ^ 27; }
-        var xt2: int64 := (s2 << 1) & 255;
-        if ((s2 & 128) != 0) { xt2 := xt2 ^ 27; }
-        var xt3: int64 := (s3 << 1) & 255;
-        if ((s3 & 128) != 0) { xt3 := xt3 ^ 27; }
-        // 2*s0^3*s1^s2^s3, s0^2*s1^3*s2^s3, s0^s1^2*s2^3*s3, 3*s0^s1^s2^2*s3
-        poke8(state + col*4 + 0, (xt0 ^ (xt1^s1) ^ s2 ^ s3) & 255);
-        poke8(state + col*4 + 1, (s0 ^ xt1 ^ (xt2^s2) ^ s3) & 255);
-        poke8(state + col*4 + 2, (s0 ^ s1 ^ xt2 ^ (xt3^s3)) & 255);
-        poke8(state + col*4 + 3, ((xt0^s0) ^ s1 ^ s2 ^ xt3) & 255);
-        col += 1;
-      }
-    }
-
-    // AddRoundKey
-    i := 0;
-    while (i < 16) {
-      poke8(state + i, peek8(state + i) ^ peek8(rk + i));
-      i += 1;
-    }
-    round += 1;
-  }
-
-  i := 0;
-  while (i < 16) { poke8(outBlock + i, peek8(state + i)); i := i + 1; }
-  free(state, 16);
-}
-
-// AES-128 CTR-mode stream cipher
-fn _qAESCTR(roundKeys: int64, iv12: int64, initCtr: int64, input: int64, inputLen: int64, output: int64) {
-  var ctrBlock: int64 := alloc(16);
-  var encBlock: int64 := alloc(16);
-  if (ctrBlock == 0) {
-    if (encBlock != 0) { free(encBlock, 16); }
-    return;
-  }
-  if (encBlock == 0) { free(ctrBlock, 16); return; }
-
-  var ctr: int64 := initCtr;
-  var pos: int64 := 0;
-
-  while (pos < inputLen) {
-    var ci: int64 := 0;
-    while (ci < 12) { poke8(ctrBlock + ci, peek8(iv12 + ci)); ci := ci + 1; }
-    poke8(ctrBlock + 12, (ctr >> 24) & 255);
-    poke8(ctrBlock + 13, (ctr >> 16) & 255);
-    poke8(ctrBlock + 14, (ctr >> 8)  & 255);
-    poke8(ctrBlock + 15,  ctr        & 255);
-
-    _qAESEncBlock(roundKeys, ctrBlock, encBlock);
-
-    var blockLen: int64 := 16;
-    if (pos + 16 > inputLen) { blockLen := inputLen - pos; }
-
-    var bi: int64 := 0;
-    while (bi < blockLen) {
-      poke8(output + pos + bi, peek8(input + pos + bi) ^ peek8(encBlock + bi));
-      bi += 1;
-    }
-    pos += blockLen;
-    ctr += 1;
-  }
-
-  free(ctrBlock, 16);
-  free(encBlock, 16);
-}
-
-// GF(2^128) multiply Xbuf by Hbuf in-place (GCM polynomial)
-// Modulus R = 0xE1 || 0...0 (128 bits)
-fn _qGCMMul(Xbuf: int64, Hbuf: int64) {
-  var Z: int64 := alloc(16);
-  var V: int64 := alloc(16);
-  if (Z == 0) {
-    if (V != 0) { free(V, 16); }
-    return;
-  }
-  if (V == 0) { free(Z, 16); return; }
-
-  // Z = 0 (from mmap), V = H
-  var j: int64 := 0;
-  while (j < 16) { poke8(V + j, peek8(Hbuf + j)); j := j + 1; }
-
-  var i: int64 := 0;
-  while (i < 128) {
-    // Check bit i of X (MSBit first): byte = i/8, bit = 7 - (i mod 8)
-    var byteIdx: int64 := i / 8;
-    var bitPos: int64 := 7 - (i - (i / 8) * 8);
-    var xBit: int64 := (peek8(Xbuf + byteIdx) >> bitPos) & 1;
-
-    if (xBit != 0) {
-      j := 0;
-      while (j < 16) {
-        poke8(Z + j, peek8(Z + j) ^ peek8(V + j));
-        j += 1;
-      }
-    }
-
-    // Save LSBit of V (byte 15, bit 0) before shift
-    var vLSB: int64 := peek8(V + 15) & 1;
-
-    // Right-shift V by 1 bit (MSBit ← 0)
-    var carry: int64 := 0;
-    j := 0;
-    while (j < 16) {
-      var b: int64 := peek8(V + j);
-      poke8(V + j, ((carry * 128) | (b >> 1)) & 255);
-      carry := b & 1;
-      j += 1;
-    }
-
-    // If LSBit of V was 1: XOR with R = 0xE1 || 0...
-    if (vLSB != 0) {
-      poke8(V + 0, peek8(V + 0) ^ 225);  // 0xE1 = 225
-    }
-    i += 1;
-  }
-
-  j := 0;
-  while (j < 16) { poke8(Xbuf + j, peek8(Z + j)); j := j + 1; }
-  free(Z, 16);
-  free(V, 16);
-}
-
-// GHASH: compute GCM authentication tag over AAD + ciphertext
-fn _qGHASH(H: int64, aad: int64, aadLen: int64, ct: int64, ctLen: int64, out16: int64) {
-  var X: int64 := alloc(16);
-  var block: int64 := alloc(16);
-  if (X == 0) {
-    if (block != 0) { free(block, 16); }
-    return;
-  }
-  if (block == 0) { free(X, 16); return; }
-
-  // Process AAD blocks
-  var pos: int64 := 0;
-  while (pos < aadLen) {
-    var j: int64 := 0;
-    while (j < 16) { poke8(block + j, 0); j := j + 1; }
-    var bLen: int64 := 16;
-    if (pos + 16 > aadLen) { bLen := aadLen - pos; }
-    j := 0;
-    while (j < bLen) { poke8(block + j, peek8(aad + pos + j)); j := j + 1; }
-    j := 0;
-    while (j < 16) { poke8(X + j, peek8(X + j) ^ peek8(block + j)); j := j + 1; }
-    _qGCMMul(X, H);
-    pos += 16;
-  }
-
-  // Process ciphertext blocks
-  pos := 0;
-  while (pos < ctLen) {
-    var j2: int64 := 0;
-    while (j2 < 16) { poke8(block + j2, 0); j2 := j2 + 1; }
-    var bLen2: int64 := 16;
-    if (pos + 16 > ctLen) { bLen2 := ctLen - pos; }
-    j2 := 0;
-    while (j2 < bLen2) { poke8(block + j2, peek8(ct + pos + j2)); j2 := j2 + 1; }
-    j2 := 0;
-    while (j2 < 16) { poke8(X + j2, peek8(X + j2) ^ peek8(block + j2)); j2 := j2 + 1; }
-    _qGCMMul(X, H);
-    pos += 16;
-  }
-
-  // Length block: [aadLen*8 as 64-bit BE][ctLen*8 as 64-bit BE]
-  var aBits: int64 := aadLen * 8;
-  var cBits: int64 := ctLen * 8;
-  var j3: int64 := 0;
-  while (j3 < 16) { poke8(block + j3, 0); j3 := j3 + 1; }
-  poke8(block + 0,  (aBits >> 56) & 255); poke8(block + 1,  (aBits >> 48) & 255);
-  poke8(block + 2,  (aBits >> 40) & 255); poke8(block + 3,  (aBits >> 32) & 255);
-  poke8(block + 4,  (aBits >> 24) & 255); poke8(block + 5,  (aBits >> 16) & 255);
-  poke8(block + 6,  (aBits >> 8)  & 255); poke8(block + 7,   aBits        & 255);
-  poke8(block + 8,  (cBits >> 56) & 255); poke8(block + 9,  (cBits >> 48) & 255);
-  poke8(block + 10, (cBits >> 40) & 255); poke8(block + 11, (cBits >> 32) & 255);
-  poke8(block + 12, (cBits >> 24) & 255); poke8(block + 13, (cBits >> 16) & 255);
-  poke8(block + 14, (cBits >> 8)  & 255); poke8(block + 15,  cBits        & 255);
-  j3 := 0;
-  while (j3 < 16) { poke8(X + j3, peek8(X + j3) ^ peek8(block + j3)); j3 := j3 + 1; }
-  _qGCMMul(X, H);
-
-  j3 := 0;
-  while (j3 < 16) { poke8(out16 + j3, peek8(X + j3)); j3 := j3 + 1; }
-  free(X, 16);
-  free(block, 16);
-}
-
-// AES-128-GCM seal: encrypt + authenticate
-// Returns mmap'd (ptLen+16) buffer: ciphertext || tag. Caller must free(result, ptLen+16).
-// Returns 0 on failure.
-fn _qAES128GCMSeal(key16: int64, iv12: int64, aad: int64, aadLen: int64, pt: int64, ptLen: int64): int64 {
-  var outSize: int64 := ptLen + 16;
-  var out: int64 := alloc(outSize);
-  if (out == 0) { return 0; }
-
-  var roundKeys: int64 := alloc(432);
-  if (roundKeys == 0) { free(out, outSize); return 0; }
-  _qAESKeyExpand(key16, roundKeys);
-
-  // H = AES(key, 0^128)
-  var zeroB: int64 := alloc(16);
-  var H: int64 := alloc(16);
-  if (zeroB == 0) {
-    if (H != 0) { free(H, 16); }
-    free(roundKeys, 432); free(out, outSize); return 0;
-  }
-  if (H == 0) { free(zeroB, 16); free(roundKeys, 432); free(out, outSize); return 0; }
-  _qAESEncBlock(roundKeys, zeroB, H);
-  free(zeroB, 16);
-
-  // CTR-encrypt plaintext → out[0..ptLen-1]
-  if (ptLen > 0) {
-    _qAESCTR(roundKeys, iv12, 2, pt, ptLen, out);
-  }
-
-  // GHASH over AAD + ciphertext → ghashBuf
-  var ghashBuf: int64 := alloc(16);
-  if (ghashBuf == 0) { free(H, 16); free(roundKeys, 432); free(out, outSize); return 0; }
-  _qGHASH(H, aad, aadLen, out, ptLen, ghashBuf);
-  free(H, 16);
-
-  // E(key, IV||0x00000001) for tag encryption (J0)
-  var j0: int64 := alloc(16);
-  var encJ0: int64 := alloc(16);
-  if (j0 == 0) {
-    if (encJ0 != 0) { free(encJ0, 16); }
-    free(ghashBuf, 16); free(roundKeys, 432); free(out, outSize); return 0;
-  }
-  if (encJ0 == 0) {
-    free(j0, 16); free(ghashBuf, 16); free(roundKeys, 432); free(out, outSize); return 0;
-  }
-  var jj: int64 := 0;
-  while (jj < 12) { poke8(j0 + jj, peek8(iv12 + jj)); jj := jj + 1; }
-  poke8(j0 + 12, 0); poke8(j0 + 13, 0); poke8(j0 + 14, 0); poke8(j0 + 15, 1);
-  _qAESEncBlock(roundKeys, j0, encJ0);
-  free(j0, 16);
-  free(roundKeys, 432);
-
-  // Tag = GHASH ^ E(key, J0), stored at out[ptLen..ptLen+15]
-  jj := 0;
-  while (jj < 16) {
-    poke8(out + ptLen + jj, peek8(ghashBuf + jj) ^ peek8(encJ0 + jj));
-    jj += 1;
-  }
-  free(ghashBuf, 16);
-  free(encJ0, 16);
-
-  return out;
-}
-
-// Write QUIC v1 Initial salt (RFC 9001 §5.2)
-fn _qGetInitSalt(out20: int64) {
-  poke8(out20+0,  56);  poke8(out20+1,  118); poke8(out20+2,  44);  poke8(out20+3,  247);
-  poke8(out20+4,  245); poke8(out20+5,  89);  poke8(out20+6,  52);  poke8(out20+7,  179);
-  poke8(out20+8,  77);  poke8(out20+9,  23);  poke8(out20+10, 154); poke8(out20+11, 230);
-  poke8(out20+12, 164); poke8(out20+13, 200); poke8(out20+14, 12);  poke8(out20+15, 173);
-  poke8(out20+16, 204); poke8(out20+17, 187); poke8(out20+18, 127); poke8(out20+19, 10);
+// ct: len Byte Chiffrat, direkt dahinter das Tag.
+fn _qOeffnen(suite: int64, key: int64, iv: int64, pn: int64, aad: int64, aadLen: int64,
+             ct: int64, len: int64, pt: int64): bool {
+  var nonce: int64 := alloc(12);
+  _qNonce(iv, pn, nonce);
+  var ok: bool := false;
+  if (suite == 0x1303) { ok := ChaChaPolyOpen(key, nonce, aad, aadLen, ct, len, ct + len, pt); }
+  else { ok := AesGcmOpen(key, _qKeyLen(suite), nonce, 12, aad, aadLen, ct, len, ct + len, 16, pt); }
+  free(nonce, 12);
+  return ok;
 }
 
 // ============================================================================
@@ -1092,17 +489,23 @@ fn _qGetInitSalt(out20: int64) {
 // ============================================================================
 // Nach RFC 9001 (QUIC-TLS) und RFC 9000 Anhang A.3, gemessen gegen die Vektoren
 // aus RFC 9001 Anhang A und eine unabhaengige Implementierung
-// (tests/quic_schutz_3375_test.sh). NUR AES-128-GCM / AES-128-Header-Schutz
-// (TLS_AES_128_GCM_SHA256); ChaCha20-Poly1305 ist nicht umgesetzt. Diese Bausteine
-// haengen NICHT am Verbindungsaufbau: QUICConnect weist weiter ab, solange der
-// TLS-1.3-Handschlag in CRYPTO-Frames fehlt (siehe Kopf dieser Datei).
+// (tests/quic_schutz_3375_test.sh). Diese oeffentlichen Formen sind AES-128
+// (Initial); die Verbindung unten nimmt die suitenabhaengigen oben.
 
 // Ein Verkehrsgeheimnis (32 Byte) -> Paketschluessel (16), IV (12), HP-Schluessel
 // (16) nach RFC 9001 5.1: HKDF-Expand-Label "quic key" / "quic iv" / "quic hp".
 pub fn QUICDeriveKeys(secret32: int64, outKey16: int64, outIV12: int64, outHP16: int64) {
-  _qHKDFExpandLabel(secret32, "quic key" as int64, 8, 16, outKey16);
-  _qHKDFExpandLabel(secret32, "quic iv" as int64, 7, 12, outIV12);
-  _qHKDFExpandLabel(secret32, "quic hp" as int64, 7, 16, outHP16);
+  HkdfExpandLabel(32, secret32, 32, "quic key"c as int64, 8, 0, 0, outKey16, 16);
+  HkdfExpandLabel(32, secret32, 32, "quic iv"c as int64, 7, 0, 0, outIV12, 12);
+  HkdfExpandLabel(32, secret32, 32, "quic hp"c as int64, 7, 0, 0, outHP16, 16);
+}
+// Write QUIC v1 Initial salt (RFC 9001 §5.2)
+fn _qGetInitSalt(out20: int64) {
+  poke8(out20+0,  56);  poke8(out20+1,  118); poke8(out20+2,  44);  poke8(out20+3,  247);
+  poke8(out20+4,  245); poke8(out20+5,  89);  poke8(out20+6,  52);  poke8(out20+7,  179);
+  poke8(out20+8,  77);  poke8(out20+9,  23);  poke8(out20+10, 154); poke8(out20+11, 230);
+  poke8(out20+12, 164); poke8(out20+13, 200); poke8(out20+14, 12);  poke8(out20+15, 173);
+  poke8(out20+16, 204); poke8(out20+17, 187); poke8(out20+18, 127); poke8(out20+19, 10);
 }
 
 // Initial-Geheimnis einer Seite aus der Ziel-Verbindungs-ID des ersten Initial
@@ -1118,11 +521,11 @@ pub fn QUICDeriveInitial(dcid: int64, dcidLen: int64, client: int64,
     return;
   }
   _qGetInitSalt(salt);
-  _qHKDFExtract(salt, 20, dcid, dcidLen, init);
+  HkdfExtract(32, salt, 20, dcid, dcidLen, init);
   if (client == 1) {
-    _qHKDFExpandLabel(init, "client in" as int64, 9, 32, outSecret32);
+    HkdfExpandLabel(32, init, 32, "client in"c as int64, 9, 0, 0, outSecret32, 32);
   } else {
-    _qHKDFExpandLabel(init, "server in" as int64, 9, 32, outSecret32);
+    HkdfExpandLabel(32, init, 32, "server in"c as int64, 9, 0, 0, outSecret32, 32);
   }
   QUICDeriveKeys(outSecret32, outKey16, outIV12, outHP16);
   free(salt, 20);
@@ -1131,28 +534,19 @@ pub fn QUICDeriveInitial(dcid: int64, dcidLen: int64, client: int64,
 
 // Schluesselerneuerung (RFC 9001 6.1): naechstes Geheimnis = HKDF-Expand-Label(
 // secret, "quic ku", "", 32). Der HP-Schluessel bleibt bei der Erneuerung
-// unveraendert (RFC 9001 6.1: nur Paketschluessel und IV wechseln) -- darum
-// leitet der Aufrufer aus dem neuen Geheimnis nur "quic key" und "quic iv" neu ab
-// (QUICDeriveKeys liefert zusaetzlich einen HP, der zu IGNORIEREN ist).
+// unveraendert -- der Aufrufer leitet aus dem neuen Geheimnis nur "quic key" und
+// "quic iv" neu ab (den HP aus QUICDeriveKeys IGNORIEREN).
 pub fn QUICNextSecret(secret32: int64, out32: int64) {
-  _qHKDFExpandLabel(secret32, "quic ku" as int64, 7, 32, out32);
+  HkdfExpandLabel(32, secret32, 32, "quic ku"c as int64, 7, 0, 0, out32, 32);
 }
 
 // Header-Schutz-Maske (RFC 9001 5.4.3): AES-128-ECB(hp, sample) -> erste 5 Byte.
 pub fn QUICHeaderMask(hp16: int64, sample16: int64, outMask5: int64) {
-  var rk: int64 := alloc(432);
-  var blk: int64 := alloc(16);
-  if (rk == 0 || blk == 0) {
-    if (rk != 0) { free(rk, 432); }
-    if (blk != 0) { free(blk, 16); }
-    return;
-  }
-  _qAESKeyExpand(hp16, rk);
-  _qAESEncBlock(rk, sample16, blk);
-  var i: int64 := 0;
-  while (i < 5) { poke8(outMask5 + i, peek8(blk + i)); i += 1; }
-  free(rk, 432);
-  free(blk, 16);
+  var rk: int64 := alloc(240);
+  _qHpPlan(0x1301, hp16, rk);
+  _qMaske(0x1301, hp16, rk, sample16, outMask5);
+  SecureZero(rk, 240);
+  free(rk, 240);
 }
 
 // Wendet die Maske an (Schutz UND Aufhebung sind dieselbe Rechnung): erstes Byte
@@ -1210,14 +604,6 @@ pub fn QUICDecodePN(largest: int64, truncated: int64, pnLen: int64): int64 {
   return candidate;
 }
 
-// IV XOR PN (RFC 9001 5.3): PN als 8 Byte big-endian rechtsbuendig in 12 Byte.
-fn _qNonce(iv12: int64, pn: int64, out12: int64) {
-  var i: int64 := 0;
-  while (i < 12) { poke8(out12 + i, peek8(iv12 + i)); i += 1; }
-  i := 0;
-  while (i < 8) { poke8(out12 + 11 - i, peek8(out12 + 11 - i) ^ ((pn >> (i * 8)) & 255)); i += 1; }
-}
-
 // Paketschutz (RFC 9001 5.3 + 5.4): hdr/hdrLen ist der UNGESCHUETZTE Kopf bis
 // einschliesslich der PN (pnLen Byte am Ende, auch in Bits 0-1 des ersten Bytes
 // kodiert), pn die volle Paketnummer. Schreibt Kopf || Chiffrat || Tag, mit
@@ -1227,17 +613,9 @@ fn _qNonce(iv12: int64, pn: int64, out12: int64) {
 pub fn QUICPacketSeal(key16: int64, iv12: int64, hp16: int64, hdr: int64, hdrLen: int64, pnLen: int64,
                       pn: int64, payload: int64, payloadLen: int64, out: int64): int64 {
   if (pnLen < 1 || pnLen > 4 || hdrLen < pnLen || payloadLen < 4 - pnLen) { return 0 - 1; }
-  var nonce: int64 := alloc(12);
-  if (nonce == 0) { return 0 - 1; }
-  _qNonce(iv12, pn, nonce);
-  var sealed: int64 := _qAES128GCMSeal(key16, nonce, hdr, hdrLen, payload, payloadLen);
-  free(nonce, 12);
-  if (sealed == 0) { return 0 - 1; }
   var i: int64 := 0;
   while (i < hdrLen) { poke8(out + i, peek8(hdr + i)); i += 1; }
-  i := 0;
-  while (i < payloadLen + 16) { poke8(out + hdrLen + i, peek8(sealed + i)); i += 1; }
-  free(sealed, payloadLen + 16);
+  if (!_qSiegeln(0x1301, key16, iv12, pn, hdr, hdrLen, payload, payloadLen, out + hdrLen)) { return 0 - 1; }
   var total: int64 := hdrLen + payloadLen + 16;
   if (QUICHeaderProtect(out, total, hdrLen - pnLen, pnLen, hp16) != 0) { return 0 - 1; }
   return total;
@@ -1260,13 +638,7 @@ pub fn QUICPacketOpen(key16: int64, iv12: int64, hp16: int64, pkt: int64, pktLen
   var i: int64 := 0;
   while (i < pnLen) { tr := (tr << 8) | peek8(pkt + pnOffset + i); i += 1; }
   var pn: int64 := QUICDecodePN(largest, tr, pnLen);
-  var nonce: int64 := alloc(12);
-  if (nonce == 0) { return 0 - 1; }
-  _qNonce(iv12, pn, nonce);
-  var echt: bool := AesGcmOpen(key16, 16, nonce, 12, pkt, hdrLen, pkt + hdrLen, ctLen,
-                               pkt + hdrLen + ctLen, 16, out);
-  free(nonce, 12);
-  if (echt == false) { return 0 - 1; }
+  if (!_qOeffnen(0x1301, key16, iv12, pn, pkt, hdrLen, pkt + hdrLen, ctLen, out)) { return 0 - 1; }
   poke64(pnOut, pn);
   return ctLen;
 }
@@ -1315,269 +687,1441 @@ pub fn QUICReplayCheck(w: int64, pn: int64): int64 {
 }
 
 // ============================================================================
-// Public Transport Functions
+// Verbindung (#3417): Client nach RFC 9000/9001
 // ============================================================================
+//
+// Ebenen: 0 Initial, 1 Handshake, 2 1-RTT, 3 0-RTT (teilt den Nummernraum mit 2).
+// Der TLS-1.3-Handschlag laeuft in std.net.tls13 (TlsQuicEin/TlsQuicFuetter).
+//
+// Nicht enthalten: Serverrolle, Retry, Versionsaushandlung (beide brechen mit
+// QUIC_CONN_ERR_NICHT_UNTERSTUETZT ab), Staukontrolle (RFC 9002), Migration.
+// shortcut: feste Sendegrenze statt Staukontrolle -- nur fuer kurze Wege; vor
+// Massentransfer ueber fremde Netze RFC 9002 nachziehen.
 
-// Verbindungsaufbau. NICHT umgesetzt: der TLS-1.3-Handschlag in QUIC (Handshake-
-// Nachrichten in CRYPTO-Frames, Transportparameter, Schluessel fuer Initial,
-// Handshake und 1-RTT) und der Header-Schutz. Ohne Handschlag gibt es keine
-// Schluessel, die eine Gegenstelle bestaetigt hat. Darum weist jeder Aufruf
-// laut ab (conn.rc == QUIC_CONN_ERR_KEIN_HANDSHAKE, Text: QUICFehlerText),
-// bevor ein Socket geoeffnet oder ein Paket gesendet wird. Es gibt keinen
-// Betrieb mit selbst abgeleiteten Schluesseln.
-pub fn QUICConnect(host: int64, port: int64): QUICConn {
+con Q_PUFFER:     int64 := 65536;   // Sende- und Empfangsring je Stream
+con Q_STREAMS:    int64 := 8;
+con Q_GESENDET:   int64 := 128;     // Eintraege der Tabelle unbestaetigter Pakete
+con Q_DATAGRAMM:  int64 := 1200;
+con Q_STUECK:     int64 := 1100;    // Nutzdaten je CRYPTO-/STREAM-Frame
+con Q_CRX:        int64 := 16384;   // CRYPTO-Empfang je Ebene
+con Q_CTX:        int64 := 8192;    // CRYPTO-Sendung je Ebene
+con Q_TLSAUS:     int64 := 8448;    // eine Nachricht bis Q_CTX samt Stufe
+con Q_MAXDATEN:   int64 := 524288;
+con Q_PTO_MS:     int64 := 200;
+// RFC 9001 6.6: AES-GCM hoechstens 2^23 Pakete je Schluessel. Erneuert wird bei
+// der Haelfte; gelingt das nicht, endet die Verbindung mit AEAD_LIMIT_REACHED.
+con Q_AEAD_ERNEUERN: int64 := 4194304;
+con Q_AEAD_GRENZE:   int64 := 8388608;
+
+type QSchluessel = class {
+  suite: int64;
+  geheim: int64;     // 48 Byte
+  key: int64;        // 32
+  iv: int64;         // 12
+  hp: int64;         // 32
+  hpRk: int64;       // 240: AES-Rundenschluessel des HP
+};
+
+type QRaum = class {
+  naechste: int64;   // naechste eigene Paketnummer
+  groesste: int64;   // groesste empfangene, -1 = keine
+  replay: int64;
+  ackOffen: int64;
+  groessteBest: int64;   // groesste von der Gegenseite bestaetigte
+};
+
+type QEbene = class {
+  lesen: QSchluessel;    // 0 = keine
+  schreiben: QSchluessel;
+  rxBuf: int64; rxDa: int64; rxGeliefert: int64;
+  txBuf: int64; txLen: int64; txGesendet: int64;
+};
+
+type QS = class {
+  id: int64;
+  txBuf: int64; txAck: int64; txLen: int64; txSent: int64; txBest: int64;
+  finSoll: int64; finWeg: int64; finBest: int64;
+  maxData: int64;
+  rxBuf: int64; rxDa: int64; rxGelesen: int64; rxEnde: int64; rxMax: int64; rxFinal: int64;
+  reset: int64;
+};
+
+type QV = class {
+  fd: int64; ip: int64; port: int64;
+  tls: int64;
+  rc: int64;
+  zu: int64;           // Verbindung beendet
+  bestaetigt: int64;   // HANDSHAKE_DONE
+  tlsFertig: int64;
+  dcid: int64; dcidLen: int64;
+  scid: int64;
+  erstDcid: int64;
+  dcidFest: int64;     // Antwort-SCID uebernommen
+  tp: int64; tpLen: int64;
+  peerTp: int64; peerTpGelesen: int64;
+  e0: QEbene; e1: QEbene; e2: QEbene; e3: QEbene;
+  r0: QRaum; r1: QRaum; r2: QRaum;
+  // 1-RTT-Schluesselgenerationen (RFC 9001 6)
+  phase: int64;        // Phase der eigenen Senderichtung
+  rxPhase: int64;      // Phase der Leseschluessel in e2
+  rxNaechste: QSchluessel;
+  rxAlt: QSchluessel;
+  phaseAb: int64;      // erste empfangene PN der aktuellen Phase
+  phasePN: int64;      // erste gesendete PN der aktuellen Phase
+  phaseBest: int64;    // ein Paket der Phase wurde bestaetigt
+  gesendet: int64;     // Q_GESENDET * 8 int64
+  s0: int64;           // Streams: Q_STREAMS * int64 (QS as int64)
+  sN: int64;
+  maxDataPeer: int64; datenGesendet: int64;
+  maxStreamsPeer: int64; maxStreamDataPeer: int64;
+  rxSumme: int64; rxGelesen: int64; rxMaxData: int64; fensterNeu: int64;
+  ptoMs: int64; zuletzt: int64; idleMs: int64; empfangenUm: int64;
+  peerCode: int64; tlsAlert: int64;
+  fruehZustand: int64; // 0 nicht angeboten, 1 laeuft, 2 angenommen, 3 abgelehnt
+  mAlt: int64; mStream: int64; mStreams: int64;   // gemerkte Grenzen (0-RTT)
+  paket: int64; klar: int64; rahmen: int64;       // Kratzpuffer
+  tlsAus: int64;                                   // Ausgabe von std.net.tls13
+};
+
+// Fehlerwerte in QUICConn.rc
+pub con QUIC_CONN_ERR_ZEIT: int64 := -302;
+pub con QUIC_CONN_ERR_TLS: int64 := -303;
+pub con QUIC_CONN_ERR_PROTOKOLL: int64 := -304;
+pub con QUIC_CONN_ERR_GEGENSTELLE: int64 := -305;
+pub con QUIC_CONN_ERR_NICHT_UNTERSTUETZT: int64 := -306;
+pub con QUIC_CONN_ERR_NETZ: int64 := -307;
+
+fn _qvon(h: int64): QV { return h as QV; }
+
+fn _qsNeu(suite: int64): QSchluessel {
+  var k: QSchluessel := new QSchluessel();
+  k.suite := suite;
+  k.geheim := alloc(48); k.key := alloc(32); k.iv := alloc(12); k.hp := alloc(32); k.hpRk := alloc(240);
+  return k;
+}
+
+fn _qsFrei(k: QSchluessel) {
+  if ((k as int64) == 0) { return; }
+  SecureZero(k.geheim, 48); SecureZero(k.key, 32); SecureZero(k.iv, 12);
+  SecureZero(k.hp, 32); SecureZero(k.hpRk, 240);
+  free(k.geheim, 48); free(k.key, 32); free(k.iv, 12); free(k.hp, 32); free(k.hpRk, 240);
+  dispose k;
+}
+
+// Aus k.geheim die Paketschluessel; mitHp = false bei der Schluesselerneuerung.
+fn _qsAbleiten(k: QSchluessel, mitHp: bool): bool {
+  var hl: int64 := _qHashLen(k.suite);
+  var kl: int64 := _qKeyLen(k.suite);
+  if (!HkdfExpandLabel(hl, k.geheim, hl, "quic key"c as int64, 8, 0, 0, k.key, kl)) { return false; }
+  if (!HkdfExpandLabel(hl, k.geheim, hl, "quic iv"c as int64, 7, 0, 0, k.iv, 12)) { return false; }
+  if (!mitHp) { return true; }
+  if (!HkdfExpandLabel(hl, k.geheim, hl, "quic hp"c as int64, 7, 0, 0, k.hp, kl)) { return false; }
+  _qHpPlan(k.suite, k.hp, k.hpRk);
+  return true;
+}
+
+// Naechste Generation: "quic ku"; der HP-Schluessel bleibt (RFC 9001 6.1).
+fn _qsNaechste(alt: QSchluessel): QSchluessel {
+  var k: QSchluessel := _qsNeu(alt.suite);
+  var hl: int64 := _qHashLen(alt.suite);
+  HkdfExpandLabel(hl, alt.geheim, hl, "quic ku"c as int64, 7, 0, 0, k.geheim, hl);
+  _qsAbleiten(k, false);
+  var i: int64 := 0;
+  while (i < 32) { poke8(k.hp + i, peek8(alt.hp + i)); i += 1; }
+  i := 0;
+  while (i < 240) { poke8(k.hpRk + i, peek8(alt.hpRk + i)); i += 1; }
+  return k;
+}
+
+fn _qNull(n: int64): int64 {
+  var p: int64 := alloc(n);
+  if (p == 0) { panic("QUIC: kein Speicher"); }
+  var i: int64 := 0;
+  while (i < n) { poke8(p + i, 0); i += 1; }
+  return p;
+}
+
+fn _qRaumNeu(): QRaum {
+  var r: QRaum := new QRaum();
+  r.naechste := 0; r.groesste := 0 - 1; r.replay := QUICReplayNew(); r.ackOffen := 0; r.groessteBest := 0 - 1;
+  return r;
+}
+
+fn _qEbeneNeu(): QEbene {
+  var e: QEbene := new QEbene();
+  e.lesen := 0 as QSchluessel; e.schreiben := 0 as QSchluessel;
+  e.rxBuf := _qNull(Q_CRX); e.rxDa := _qNull(Q_CRX); e.rxGeliefert := 0;
+  e.txBuf := _qNull(Q_CTX); e.txLen := 0; e.txGesendet := 0;
+  return e;
+}
+
+fn _qEbeneFrei(e: QEbene) {
+  _qsFrei(e.lesen); _qsFrei(e.schreiben);
+  free(e.rxBuf, Q_CRX); free(e.rxDa, Q_CRX); free(e.txBuf, Q_CTX);
+  dispose e;
+}
+
+fn _qEbene(v: QV, l: int64): QEbene {
+  if (l == 0) { return v.e0; }
+  if (l == 1) { return v.e1; }
+  if (l == 3) { return v.e3; }
+  return v.e2;
+}
+
+fn _qRaum(v: QV, l: int64): QRaum {
+  if (l == 0) { return v.r0; }
+  if (l == 1) { return v.r1; }
+  return v.r2;
+}
+
+fn _qFehler(v: QV, rc: int64) {
+  if (v.rc == 0) { v.rc := rc; }
+}
+
+// ── Tabelle der unbestaetigten Pakete ──────────────────────────────────────
+// Eintrag (8 x int64): belegt, Ebene, PN, Art (1 CRYPTO, 2 STREAM, 3 Fenster), Offset,
+// Laenge, Stream-Index, FIN.
+fn _qEintrag(v: QV, i: int64): int64 { return v.gesendet + i * 64; }
+
+fn _qMerke(v: QV, ebene: int64, pn: int64, art: int64, off: int64, len: int64, si: int64, fin: int64): bool {
+  var i: int64 := 0;
+  while (i < Q_GESENDET) {
+    var e: int64 := _qEintrag(v, i);
+    if (peek64(e) == 0) {
+      poke64(e, 1); poke64(e + 8, ebene); poke64(e + 16, pn); poke64(e + 24, art);
+      poke64(e + 32, off); poke64(e + 40, len); poke64(e + 48, si); poke64(e + 56, fin);
+      // Nur ack-pflichtige Pakete stellen den PTO neu -- sonst schieben reine
+      // ACKs die Wiederholung endlos hinaus.
+      v.zuletzt := NowMs();
+      return true;
+    }
+    i += 1;
+  }
+  return false;
+}
+
+fn _qFreiePlaetze(v: QV): int64 {
+  var n: int64 := 0;
+  var i: int64 := 0;
+  while (i < Q_GESENDET) { if (peek64(_qEintrag(v, i)) == 0) { n += 1; } i += 1; }
+  return n;
+}
+
+fn _qRaumVon(ebene: int64): int64 { if (ebene == 3) { return 2; } return ebene; }
+
+// Alle Eintraege eines Nummernraums verwerfen (Schluessel abgelegt).
+fn _qTabelleRaeumen(v: QV, ebene: int64) {
+  var i: int64 := 0;
+  while (i < Q_GESENDET) {
+    var e: int64 := _qEintrag(v, i);
+    if (peek64(e) == 1 && peek64(e + 8) == ebene) { poke64(e, 0); }
+    i += 1;
+  }
+}
+
+// ── Senden ─────────────────────────────────────────────────────────────────
+
+fn _qKopie(z: int64, q: int64, n: int64) {
+  var i: int64 := 0;
+  while (i < n) { poke8(z + i, peek8(q + i)); i += 1; }
+}
+
+// ACK-Frame aus dem Replay-Ring (die letzten 256 PNs) nach buf. Rueckgabe: Laenge.
+fn _qAckBauen(r: QRaum, buf: int64): int64 {
+  if (r.groesste < 0) { return 0; }
+  var bereiche: int64 := alloc(16 * 8);     // (oben, unten) je Bereich
+  var n: int64 := 0;
+  var pn: int64 := r.groesste;
+  var unten: int64 := r.groesste - 255;
+  if (unten < 0) { unten := 0; }
+  while (pn >= unten && n < 8) {
+    while (pn >= unten && peek8(r.replay + 16 + (pn & 255)) == 0) { pn -= 1; }
+    if (pn >= unten) {
+      poke64(bereiche + n * 16, pn);
+      while (pn >= unten && peek8(r.replay + 16 + (pn & 255)) != 0) { pn -= 1; }
+      poke64(bereiche + n * 16 + 8, pn + 1);
+      n += 1;
+    }
+  }
+  var p: int64 := 0;
+  poke8(buf, QUIC_FRAME_ACK); p := 1;
+  p += QUICWriteVarint(buf, p, peek64(bereiche));
+  p += QUICWriteVarint(buf, p, 0);
+  p += QUICWriteVarint(buf, p, n - 1);
+  p += QUICWriteVarint(buf, p, peek64(bereiche) - peek64(bereiche + 8));
+  var i: int64 := 1;
+  while (i < n) {
+    p += QUICWriteVarint(buf, p, peek64(bereiche + i * 16 - 8) - peek64(bereiche + i * 16) - 2);
+    p += QUICWriteVarint(buf, p, peek64(bereiche + i * 16) - peek64(bereiche + i * 16 + 8));
+    i += 1;
+  }
+  free(bereiche, 16 * 8);
+  return p;
+}
+
+// Ein Datagramm mit einem Paket der Ebene. frames/len: fertige Frames; ein
+// faelliges ACK des Raums geht voran (nicht in 0-RTT). Rueckgabe: PN, -1 Fehler.
+fn _qSende(v: QV, ebene: int64, frames: int64, len: int64): int64 {
+  var e: QEbene := _qEbene(v, ebene);
+  var k: QSchluessel := e.schreiben;
+  if ((k as int64) == 0 || v.zu == 1) { return 0 - 1; }
+  var r: QRaum := _qRaum(v, _qRaumVon(ebene));
+  var nutz: int64 := v.klar;
+  var nl: int64 := 0;
+  if (r.ackOffen == 1 && ebene != 3) { nl := _qAckBauen(r, nutz); r.ackOffen := 0; }
+  _qKopie(nutz + nl, frames, len);
+  nl += len;
+  if (nl == 0) { return 0 - 1; }
+
+  var h: int64 := v.paket;
+  var p: int64 := 0;
+  var lenPos: int64 := 0;
+  if (ebene == 2) {
+    poke8(h, $43 + v.phase * 4);
+    p := 1;
+    _qKopie(h + p, v.dcid, v.dcidLen); p += v.dcidLen;
+  } else {
+    var typ: int64 := 0;
+    if (ebene == 1) { typ := 2; }
+    if (ebene == 3) { typ := 1; }
+    poke8(h, $C3 + typ * 16);
+    poke8(h + 1, 0); poke8(h + 2, 0); poke8(h + 3, 0); poke8(h + 4, 1);
+    poke8(h + 5, v.dcidLen);
+    p := 6;
+    _qKopie(h + p, v.dcid, v.dcidLen); p += v.dcidLen;
+    poke8(h + p, QUIC_CONN_ID_LEN); p += 1;
+    _qKopie(h + p, v.scid, QUIC_CONN_ID_LEN); p += QUIC_CONN_ID_LEN;
+    if (ebene == 0) { poke8(h + p, 0); p += 1; }      // Token-Laenge
+    lenPos := p;
+    p += 2;
+  }
+  var pn: int64 := r.naechste;
+  r.naechste := pn + 1;
+  poke8(h + p, (pn >> 24) & 255); poke8(h + p + 1, (pn >> 16) & 255);
+  poke8(h + p + 2, (pn >> 8) & 255); poke8(h + p + 3, pn & 255);
+  p += 4;
+  // Datagramme mit Initial sind mindestens 1200 Byte gross (RFC 9000 14.1).
+  if (ebene == 0) {
+    while (p + nl + 16 < Q_DATAGRAMM) { poke8(nutz + nl, 0); nl += 1; }
+  }
+  if (lenPos != 0) {
+    var l: int64 := 4 + nl + 16;
+    poke8(h + lenPos, 64 + (l >> 8)); poke8(h + lenPos + 1, l & 255);
+  }
+  if (!_qSiegeln(k.suite, k.key, k.iv, pn, h, p, nutz, nl, h + p)) { return 0 - 1; }
+  var total: int64 := p + nl + 16;
+  _qHpAnwenden(k.suite, k.hp, k.hpRk, h, p - 4, 4);
+  var sock: UDPSocket;
+  sock.fd := v.fd;
+  UDPSocketSendToAddr(sock, h, total, v.ip, v.port);
+  // Ab dem ersten Handshake-Paket sind die Initial-Schluessel abgelegt
+  // (RFC 9001 4.9.1).
+  if (ebene == 1 && (v.e0.schreiben as int64) != 0) {
+    _qsFrei(v.e0.schreiben); v.e0.schreiben := 0 as QSchluessel;
+    _qsFrei(v.e0.lesen); v.e0.lesen := 0 as QSchluessel;
+    _qTabelleRaeumen(v, 0);
+  }
+  return pn;
+}
+
+fn _qStream(v: QV, i: int64): QS { return peek64(v.s0 + i * 8) as QS; }
+
+// CRYPTO-Frame [off, off+n) der Ebene senden und vermerken.
+fn _qSendeCrypto(v: QV, l: int64, off: int64, n: int64): bool {
+  var f: int64 := v.rahmen;
+  var p: int64 := 1;
+  poke8(f, QUIC_FRAME_CRYPTO);
+  p += QUICWriteVarint(f, p, off);
+  p += QUICWriteVarint(f, p, n);
+  _qKopie(f + p, _qEbene(v, l).txBuf + off, n);
+  var pn: int64 := _qSende(v, l, f, p + n);
+  if (pn < 0) { return false; }
+  _qMerke(v, l, pn, 1, off, n, 0, 0);
+  return true;
+}
+
+fn _qSendeStream(v: QV, l: int64, si: int64, off: int64, n: int64, fin: int64): bool {
+  var s: QS := _qStream(v, si);
+  var f: int64 := v.rahmen;
+  poke8(f, $0E + fin);          // STREAM mit Offset und Laenge
+  var p: int64 := 1;
+  p += QUICWriteVarint(f, p, s.id);
+  p += QUICWriteVarint(f, p, off);
+  p += QUICWriteVarint(f, p, n);
+  var i: int64 := 0;
+  while (i < n) { poke8(f + p + i, peek8(s.txBuf + ((off + i) & (Q_PUFFER - 1)))); i += 1; }
+  var pn: int64 := _qSende(v, l, f, p + n);
+  if (pn < 0) { return false; }
+  _qMerke(v, l, pn, 2, off, n, si, fin);
+  return true;
+}
+
+// Fensteraktualisierungen (MAX_DATA, MAX_STREAM_DATA).
+fn _qFenster(v: QV) {
+  if (v.fensterNeu == 0 || (v.e2.schreiben as int64) == 0) { return; }
+  v.fensterNeu := 0;
+  var f: int64 := v.rahmen;
+  poke8(f, QUIC_FRAME_MAX_DATA);
+  var p: int64 := 1;
+  v.rxMaxData := v.rxGelesen + Q_MAXDATEN;
+  p += QUICWriteVarint(f, p, v.rxMaxData);
+  var i: int64 := 0;
+  while (i < v.sN) {
+    var s: QS := _qStream(v, i);
+    s.rxMax := s.rxGelesen + Q_PUFFER;
+    poke8(f + p, QUIC_FRAME_MAX_STREAM_DATA); p += 1;
+    p += QUICWriteVarint(f, p, s.id);
+    p += QUICWriteVarint(f, p, s.rxMax);
+    i += 1;
+  }
+  var pn: int64 := _qSende(v, 2, f, p);
+  // Ein verlorenes MAX_DATA laesst die Gegenseite sonst fuer immer stehen.
+  if (pn >= 0) { _qMerke(v, 2, pn, 3, 0, 0, 0, 0); }
+}
+
+// Alles Faellige senden.
+fn _qSpuelen(v: QV) {
+  if (v.zu == 1) { return; }
+  var l: int64 := 0;
+  while (l < 3) {
+    var e: QEbene := _qEbene(v, l);
+    while ((e.schreiben as int64) != 0 && e.txGesendet < e.txLen && _qFreiePlaetze(v) > 0) {
+      var n: int64 := e.txLen - e.txGesendet;
+      if (n > Q_STUECK) { n := Q_STUECK; }
+      if (!_qSendeCrypto(v, l, e.txGesendet, n)) { break; }
+      e.txGesendet := e.txGesendet + n;
+    }
+    l += 1;
+  }
+  // Stream-Daten: 1-RTT nach dem Handschlag, sonst 0-RTT.
+  var sl: int64 := 0 - 1;
+  if (v.tlsFertig == 1) { sl := 2; }
+  else if (v.fruehZustand == 1) { sl := 3; }
+  if (sl >= 0) {
+    var i: int64 := 0;
+    while (i < v.sN) {
+      var s: QS := _qStream(v, i);
+      var weiter: bool := true;
+      while (weiter) {
+        weiter := false;
+        var n: int64 := s.txLen - s.txSent;
+        if (n > Q_STUECK) { n := Q_STUECK; }
+        if (n > s.maxData - s.txSent) { n := s.maxData - s.txSent; }
+        if (n > v.maxDataPeer - v.datenGesendet) { n := v.maxDataPeer - v.datenGesendet; }
+        if (n < 0) { n := 0; }
+        var fin: int64 := 0;
+        if (s.finSoll == 1 && s.txSent + n == s.txLen) { fin := 1; }
+        if ((n > 0 || (fin == 1 && s.finWeg == 0)) && _qFreiePlaetze(v) > 8) {
+          if (_qSendeStream(v, sl, i, s.txSent, n, fin)) {
+            s.txSent := s.txSent + n;
+            v.datenGesendet := v.datenGesendet + n;
+            if (fin == 1) { s.finWeg := 1; }
+            weiter := true;
+          }
+        }
+      }
+      i += 1;
+    }
+  }
+  _qFenster(v);
+  l := 0;
+  while (l < 3) {
+    if (_qRaum(v, l).ackOffen == 1 && (_qEbene(v, l).schreiben as int64) != 0) {
+      _qSende(v, l, v.rahmen, 0);
+    }
+    l += 1;
+  }
+}
+
+// Erneut senden, was im Eintrag steht (neue PN); der Eintrag wird frei.
+fn _qNochmal(v: QV, i: int64) {
+  var e: int64 := _qEintrag(v, i);
+  var l: int64 := peek64(e + 8);
+  var art: int64 := peek64(e + 24);
+  var off: int64 := peek64(e + 32);
+  var n: int64 := peek64(e + 40);
+  var si: int64 := peek64(e + 48);
+  var fin: int64 := peek64(e + 56);
+  poke64(e, 0);
+  if (art == 1) { _qSendeCrypto(v, l, off, n); return; }
+  if (art == 3) { v.fensterNeu := 1; return; }
+  if (art == 2) {
+    var s: QS := _qStream(v, si);
+    // Schon bestaetigte Daten sind aus dem Ring gewandert.
+    if (off + n <= s.txAck && (fin == 0 || s.finBest == 1)) { return; }
+    var lv: int64 := l;
+    if (lv == 3 && v.tlsFertig == 1) { lv := 2; }
+    _qSendeStream(v, lv, si, off, n, fin);
+  }
+}
+
+// Zeitgeber: unbestaetigte Pakete nach PTO wiederholen (RFC 9002 6.2).
+fn _qZeit(v: QV) {
+  var jetzt: int64 := NowMs();
+  if (jetzt - v.empfangenUm > v.idleMs) { _qFehler(v, QUIC_CONN_ERR_ZEIT); v.zu := 1; return; }
+  if (jetzt - v.zuletzt < v.ptoMs) { return; }
+  var alt: int64 := alloc(Q_GESENDET * 8);
+  var n: int64 := 0;
+  var i: int64 := 0;
+  while (i < Q_GESENDET) {
+    if (peek64(_qEintrag(v, i)) == 1) { poke64(alt + n * 8, i); n += 1; }
+    i += 1;
+  }
+  i := 0;
+  while (i < n && i < 16) { _qNochmal(v, peek64(alt + i * 8)); i += 1; }
+  free(alt, Q_GESENDET * 8);
+  // Im Handschlag auch ohne offene Daten ein PING (RFC 9002 6.2.2.1).
+  if (n == 0 && v.bestaetigt == 0) {
+    var l: int64 := 0;
+    if ((v.e1.schreiben as int64) != 0) { l := 1; }
+    if ((_qEbene(v, l).schreiben as int64) != 0) {
+      poke8(v.rahmen, QUIC_FRAME_PING);
+      _qSende(v, l, v.rahmen, 1);
+    }
+  }
+  v.zuletzt := jetzt;
+  if (n > 0 || v.bestaetigt == 0) {
+    v.ptoMs := v.ptoMs * 2;
+    if (v.ptoMs > 3200) { v.ptoMs := 3200; }
+  }
+}
+
+// CONNECTION_CLOSE auf der hoechsten verfuegbaren Ebene (RFC 9000 10.2).
+fn _qSchliesse(v: QV, code: int64) {
+  if (v.zu == 1) { return; }
+  var f: int64 := v.rahmen;
+  poke8(f, QUIC_FRAME_CONNECTION_CLOSE);
+  var p: int64 := 1;
+  p += QUICWriteVarint(f, p, code);
+  p += QUICWriteVarint(f, p, 0);
+  p += QUICWriteVarint(f, p, 0);
+  // Solange nicht bestaetigt, auf jeder vorhandenen Ebene (10.2.3).
+  if ((v.e2.schreiben as int64) != 0 && v.tlsFertig == 1) { _qSende(v, 2, f, p); }
+  if (v.bestaetigt == 0) {
+    if ((v.e1.schreiben as int64) != 0) { _qSende(v, 1, f, p); }
+    if ((v.e0.schreiben as int64) != 0) { _qSende(v, 0, f, p); }
+  }
+  v.zu := 1;
+}
+
+fn _qProtokoll(v: QV, code: int64) {
+  _qFehler(v, QUIC_CONN_ERR_PROTOKOLL);
+  _qSchliesse(v, code);
+}
+
+// ── TLS ────────────────────────────────────────────────────────────────────
+
+fn _qSchluesselAusTls(v: QV, stufe: int64, senden: bool): QSchluessel {
+  var suite: int64 := TlsSuite(v.tls);
+  if (stufe == 3) { suite := TlsTicketSuite(v.tls); }
+  var k: QSchluessel := _qsNeu(suite);
+  if (TlsQuicSecret(v.tls, stufe, senden, k.geheim) == 0 || !_qsAbleiten(k, true)) {
+    _qsFrei(k);
+    _qFehler(v, QUIC_CONN_ERR_TLS);
+    return 0 as QSchluessel;
+  }
+  return k;
+}
+
+fn _qTpWert(b: int64, pos: int64, n: int64): int64 {
+  if (n < 1 || QUICVarintSize(b, pos) != n) { return 0 - 1; }
+  return QUICReadVarint(b, pos);
+}
+
+// Transportparameter der Gegenseite pruefen und uebernehmen (RFC 9000 7.3, 18).
+fn _qTpLesen(v: QV): bool {
+  var b: int64 := v.peerTp;
+  var len: int64 := TlsQuicPeerTpLen(v.tls);
+  var p: int64 := 0;
+  var odcid: bool := false;
+  var isc: bool := false;
+  var maxData: int64 := 0;
+  var maxSD: int64 := 0;
+  var maxS: int64 := 0;
+  var gesehen: int64 := 0;
+  while (p < len) {
+    var id: int64 := _qLies(b, len, @p);
+    var n: int64 := _qLies(b, len, @p);
+    if (id < 0 || n < 0 || n > len - p) { return false; }
+    if (id < 32) {
+      if ((gesehen & (1 << id)) != 0) { return false; }
+      gesehen := gesehen | (1 << id);
+    }
+    if (id == 0) {
+      if (n != 8) { return false; }
+      odcid := CTMemEqual(b + p, v.erstDcid, n) == -1;
+      if (!odcid) { return false; }
+    } else if (id == $0F) {
+      if (n != v.dcidLen) { return false; }
+      isc := CTMemEqual(b + p, v.dcid, n) == -1;
+      if (!isc) { return false; }
+    } else if (id == $10) {
+      return false;                     // retry_source_connection_id ohne Retry
+    } else if (id == 1) {
+      var idle: int64 := _qTpWert(b, p, n);
+      if (idle > 0 && idle < v.idleMs) { v.idleMs := idle; }
+    } else if (id == 4) {
+      maxData := _qTpWert(b, p, n);
+    } else if (id == 6) {
+      maxSD := _qTpWert(b, p, n);
+    } else if (id == 8) {
+      maxS := _qTpWert(b, p, n);
+    }
+    p += n;
+  }
+  if (!odcid || !isc || maxData < 0 || maxSD < 0 || maxS < 0) { return false; }
+  // Angenommenes 0-RTT: die Gegenseite darf die Grenzen nicht senken (7.4.1).
+  if (v.fruehZustand == 2 && (maxData < v.mAlt || maxSD < v.mStream || maxS < v.mStreams)) { return false; }
+  v.maxDataPeer := maxData;
+  v.maxStreamDataPeer := maxSD;
+  v.maxStreamsPeer := maxS;
+  var i: int64 := 0;
+  while (i < v.sN) {
+    var s: QS := _qStream(v, i);
+    if (maxSD > s.maxData || v.fruehZustand != 2) { s.maxData := maxSD; }
+    i += 1;
+  }
+  return true;
+}
+
+// Abgelehntes 0-RTT: alles Gesendete geht in 1-RTT erneut hinaus.
+fn _qFruehVerworfen(v: QV) {
+  _qTabelleRaeumen(v, 3);
+  var i: int64 := 0;
+  while (i < v.sN) {
+    var s: QS := _qStream(v, i);
+    s.txSent := 0; s.finWeg := 0;
+    i += 1;
+  }
+  v.datenGesendet := 0;
+}
+
+// Handschlag vorantreiben: CRYPTO-Byte fuettern, Ausgabe einreihen, Schluessel ziehen.
+fn _qTls(v: QV) {
+  if (v.zu == 1 || v.rc != 0) { return; }
+  var runde: bool := true;
+  while (runde) {
+    runde := false;
+    var stufe: int64 := TlsQuicLeseStufe(v.tls);
+    var e: QEbene := _qEbene(v, stufe);
+    var n: int64 := 0;
+    var o: int64 := e.rxGeliefert;
+    while (o + n < Q_CRX && peek8(e.rxDa + o + n) != 0) { n += 1; }
+    if (n > 0) {
+      var rn: int64 := TlsQuicFuetter(v.tls, stufe, e.rxBuf + o, n);
+      if (rn < 0) { _qTlsFehler(v); return; }
+      e.rxGeliefert := o + rn;
+    }
+    var rc: int64 := TlsSchritt(v.tls);
+    // Ausgabe: [Stufe][Handschlagnachricht]*
+    var aus: int64 := v.tlsAus;
+    var rest: int64 := 0;
+    var m: int64 := 1;
+    while (m > 0) {
+      m := TlsAusgabe(v.tls, aus + rest, Q_TLSAUS - rest);
+      rest += m;
+      var p: int64 := 0;
+      while (rest - p >= 5) {
+        var hl: int64 := 4 + (peek8(aus + p + 2) << 16) + (peek8(aus + p + 3) << 8) + peek8(aus + p + 4);
+        if (hl > Q_CTX) { _qProtokoll(v, QUIC_ERR_CRYPTO_BUFFER_EXCEEDED); return; }
+        if (rest - p < 1 + hl) { break; }
+        var te: QEbene := _qEbene(v, peek8(aus + p));
+        if (te.txLen + hl > Q_CTX) { _qProtokoll(v, QUIC_ERR_CRYPTO_BUFFER_EXCEEDED); return; }
+        _qKopie(te.txBuf + te.txLen, aus + p + 1, hl);
+        te.txLen := te.txLen + hl;
+        p += 1 + hl;
+      }
+      var k: int64 := 0;
+      while (k < rest - p) { poke8(aus + k, peek8(aus + p + k)); k += 1; }
+      rest -= p;
+    }
+    if (rc < 0) { _qTlsFehler(v); return; }
+
+    if ((v.e1.lesen as int64) == 0 && TlsQuicLeseStufe(v.tls) >= 1 && v.tlsFertig == 0) {
+      v.e1.lesen := _qSchluesselAusTls(v, 1, false);
+      v.e1.schreiben := _qSchluesselAusTls(v, 1, true);
+      runde := true;
+    }
+    if (v.tlsFertig == 0 && TlsFertig(v.tls)) {
+      v.tlsFertig := 1;
+      v.e2.lesen := _qSchluesselAusTls(v, 2, false);
+      v.e2.schreiben := _qSchluesselAusTls(v, 2, true);
+      _qsFrei(v.e3.schreiben); v.e3.schreiben := 0 as QSchluessel;
+      if (v.fruehZustand == 1) {
+        if (TlsFruehAngenommen(v.tls) == 1) { v.fruehZustand := 2; }
+        else { v.fruehZustand := 3; _qFruehVerworfen(v); }
+      }
+      if (v.rc != 0) { return; }
+      v.rxNaechste := _qsNaechste(v.e2.lesen);
+      if (!_qTpLesen(v)) { _qProtokoll(v, QUIC_ERR_TRANSPORT_PARAMETER_ERROR); return; }
+    }
+    if (TlsQuicLeseStufe(v.tls) != stufe) { runde := true; }
+  }
+}
+
+fn _qTlsFehler(v: QV) {
+  var a: int64 := TlsQuicAlert(v.tls);
+  if (a < 0) { a := 80; }
+  v.tlsAlert := a;
+  _qFehler(v, QUIC_CONN_ERR_TLS);
+  _qSchliesse(v, $100 + a);            // CRYPTO_ERROR (RFC 9001 4.8)
+}
+
+// ── Empfang ────────────────────────────────────────────────────────────────
+
+// Varint mit Grenzpruefung; -1 bei abgeschnittener Eingabe.
+fn _qLies(b: int64, ende: int64, pos: int64): int64 {
+  var p: int64 := peek64(pos);
+  if (p >= ende) { return 0 - 1; }
+  var n: int64 := QUICVarintSize(b, p);
+  if (p + n > ende) { return 0 - 1; }
+  poke64(pos, p + n);
+  return QUICReadVarint(b, p);
+}
+
+// Bestaetigung eines Bereichs [unten, oben] im Raum.
+fn _qBestaetigt(v: QV, raum: int64, unten: int64, oben: int64) {
+  var i: int64 := 0;
+  while (i < Q_GESENDET) {
+    var e: int64 := _qEintrag(v, i);
+    if (peek64(e) == 1 && _qRaumVon(peek64(e + 8)) == raum) {
+      var pn: int64 := peek64(e + 16);
+      if (pn >= unten && pn <= oben) {
+        poke64(e, 0);
+        if (peek64(e + 24) == 2) {
+          var s: QS := _qStream(v, peek64(e + 48));
+          var o: int64 := peek64(e + 32);
+          var k: int64 := 0;
+          while (k < peek64(e + 40)) {
+            if (o + k >= s.txAck) { poke8(s.txBest + ((o + k) & (Q_PUFFER - 1)), 1); }
+            k += 1;
+          }
+          while (s.txAck < s.txLen && peek8(s.txBest + (s.txAck & (Q_PUFFER - 1))) != 0) {
+            poke8(s.txBest + (s.txAck & (Q_PUFFER - 1)), 0);
+            s.txAck := s.txAck + 1;
+          }
+          if (peek64(e + 56) == 1) { s.finBest := 1; }
+        }
+      }
+    }
+    i += 1;
+  }
+  if (raum == 2 && oben >= v.phasePN) { v.phaseBest := 1; }
+}
+
+fn _qAckLesen(v: QV, raum: int64, b: int64, ende: int64, pos: int64, ecn: bool): bool {
+  var largest: int64 := _qLies(b, ende, pos);
+  var delay: int64 := _qLies(b, ende, pos);
+  var anzahl: int64 := _qLies(b, ende, pos);
+  var erst: int64 := _qLies(b, ende, pos);
+  if (largest < 0 || delay < 0 || anzahl < 0 || erst < 0 || erst > largest) { return false; }
+  var r: QRaum := _qRaum(v, raum);
+  if (largest >= r.naechste) { return false; }      // nie gesendet
+  _qBestaetigt(v, raum, largest - erst, largest);
+  var unten: int64 := largest - erst;
+  var i: int64 := 0;
+  while (i < anzahl) {
+    var gap: int64 := _qLies(b, ende, pos);
+    var bl: int64 := _qLies(b, ende, pos);
+    if (gap < 0 || bl < 0) { return false; }
+    var oben: int64 := unten - gap - 2;
+    unten := oben - bl;
+    if (unten < 0) { return false; }
+    _qBestaetigt(v, raum, unten, oben);
+    i += 1;
+  }
+  if (ecn) {
+    i := 0;
+    while (i < 3) { if (_qLies(b, ende, pos) < 0) { return false; } i += 1; }
+  }
+  if (largest > r.groessteBest) { r.groessteBest := largest; v.ptoMs := Q_PTO_MS; }
+  // Paketschwelle (RFC 9002 6.1.1): 3 spaetere bestaetigt -> verloren.
+  i := 0;
+  while (i < Q_GESENDET) {
+    var e: int64 := _qEintrag(v, i);
+    if (peek64(e) == 1 && _qRaumVon(peek64(e + 8)) == raum && peek64(e + 16) + 3 <= r.groessteBest) {
+      _qNochmal(v, i);
+    }
+    i += 1;
+  }
+  return true;
+}
+
+fn _qCryptoLesen(v: QV, ebene: int64, b: int64, ende: int64, pos: int64): bool {
+  var off: int64 := _qLies(b, ende, pos);
+  var n: int64 := _qLies(b, ende, pos);
+  if (off < 0 || n < 0 || n > ende - peek64(pos)) { return false; }
+  var e: QEbene := _qEbene(v, ebene);
+  // Linear, kein Ring: mehr als Q_CRX Byte je Ebene (Handschlag samt Tickets)
+  // sind CRYPTO_BUFFER_EXCEEDED.
+  if (off + n > Q_CRX) { return false; }
+  var i: int64 := 0;
+  while (i < n) {
+    if (off + i >= e.rxGeliefert) {
+      poke8(e.rxBuf + off + i, peek8(b + peek64(pos) + i));
+      poke8(e.rxDa + off + i, 1);
+    }
+    i += 1;
+  }
+  poke64(pos, peek64(pos) + n);
+  return true;
+}
+
+// STREAM-Frame. Rueckgabe: 0 gut, sonst der QUIC-Fehlercode.
+fn _qStreamLesen(v: QV, typ: int64, b: int64, ende: int64, pos: int64): int64 {
+  var id: int64 := _qLies(b, ende, pos);
+  var off: int64 := 0;
+  if ((typ & 4) != 0) { off := _qLies(b, ende, pos); }
+  var n: int64 := 0;
+  if ((typ & 2) != 0) { n := _qLies(b, ende, pos); }
+  else { n := ende - peek64(pos); }
+  if (id < 0 || off < 0 || n < 0 || n > ende - peek64(pos)) { return QUIC_ERR_FRAME_ENCODING_ERROR; }
+  var daten: int64 := b + peek64(pos);
+  poke64(pos, peek64(pos) + n);
+  var i: int64 := 0;
+  while (i < v.sN && _qStream(v, i).id != id) { i += 1; }
+  // Wir erlauben der Gegenseite keine eigenen Streams und kennen keine anderen.
+  if (i >= v.sN) { return QUIC_ERR_STREAM_STATE_ERROR; }
+  var s: QS := _qStream(v, i);
+  var bis: int64 := off + n;
+  if (bis > s.rxMax) { return QUIC_ERR_FLOW_CONTROL_ERROR; }
+  if (s.rxFinal >= 0 && (bis > s.rxFinal || ((typ & 1) != 0 && bis != s.rxFinal))) { return QUIC_ERR_FINAL_SIZE_ERROR; }
+  if ((typ & 1) != 0) {
+    if (bis < s.rxEnde) { return QUIC_ERR_FINAL_SIZE_ERROR; }
+    s.rxFinal := bis;
+  }
+  if (bis > s.rxEnde) {
+    v.rxSumme := v.rxSumme + (bis - s.rxEnde);
+    s.rxEnde := bis;
+    if (v.rxSumme > v.rxMaxData) { return QUIC_ERR_FLOW_CONTROL_ERROR; }
+  }
+  var k: int64 := 0;
+  while (k < n) {
+    if (off + k >= s.rxGelesen) {
+      poke8(s.rxBuf + ((off + k) & (Q_PUFFER - 1)), peek8(daten + k));
+      poke8(s.rxDa + ((off + k) & (Q_PUFFER - 1)), 1);
+    }
+    k += 1;
+  }
+  return 0;
+}
+
+// Frames eines entschluesselten Pakets (RFC 9000 12.4). Unbekanntes bricht ab.
+fn _qRahmen(v: QV, ebene: int64, b: int64, ende: int64) {
+  var raum: int64 := _qRaumVon(ebene);
+  var pos: int64 := 0;
+  var elicit: bool := false;
+  if (ende == 0) { _qProtokoll(v, QUIC_ERR_PROTOCOL_VIOLATION); return; }
+  while (pos < ende && v.zu == 0) {
+    var typ: int64 := _qLies(b, ende, @pos);
+    var gut: bool := true;
+    if (typ < 0) { _qProtokoll(v, QUIC_ERR_FRAME_ENCODING_ERROR); return; }
+    if (ebene != 2 && typ != 0 && typ != 1 && typ != 2 && typ != 3 && typ != 6 && typ != $1C) {
+      _qProtokoll(v, QUIC_ERR_PROTOCOL_VIOLATION); return;
+    }
+    if (typ != 0 && typ != 2 && typ != 3 && typ != $1C && typ != $1D) { elicit := true; }
+    if (typ == 0 || typ == 1) {
+    } else if (typ == 2 || typ == 3) {
+      gut := _qAckLesen(v, raum, b, ende, @pos, typ == 3);
+    } else if (typ == 4) {                       // RESET_STREAM
+      var id4: int64 := _qLies(b, ende, @pos);
+      var c4: int64 := _qLies(b, ende, @pos);
+      var f4: int64 := _qLies(b, ende, @pos);
+      gut := id4 >= 0 && c4 >= 0 && f4 >= 0;
+      var i4: int64 := 0;
+      while (i4 < v.sN) { if (_qStream(v, i4).id == id4) { _qStream(v, i4).reset := 1; } i4 += 1; }
+    } else if (typ == 5) {                       // STOP_SENDING
+      var id5: int64 := _qLies(b, ende, @pos);
+      var c5: int64 := _qLies(b, ende, @pos);
+      gut := id5 >= 0 && c5 >= 0;
+      var i5: int64 := 0;
+      while (i5 < v.sN) {
+        var s5: QS := _qStream(v, i5);
+        if (s5.id == id5) { s5.finSoll := 0; s5.txLen := s5.txSent; }
+        i5 += 1;
+      }
+    } else if (typ == 6) {
+      if (!_qCryptoLesen(v, ebene, b, ende, @pos)) { _qProtokoll(v, QUIC_ERR_CRYPTO_BUFFER_EXCEEDED); return; }
+    } else if (typ == 7) {                       // NEW_TOKEN: nur ueberlesen
+      var tl: int64 := _qLies(b, ende, @pos);
+      gut := tl > 0 && tl <= ende - pos;
+      pos += tl;
+    } else if (typ >= 8 && typ <= 15) {
+      var fc: int64 := _qStreamLesen(v, typ, b, ende, @pos);
+      if (fc != 0) { _qProtokoll(v, fc); return; }
+    } else if (typ == $10) {
+      var md: int64 := _qLies(b, ende, @pos);
+      gut := md >= 0;
+      if (md > v.maxDataPeer) { v.maxDataPeer := md; }
+    } else if (typ == $11) {
+      var id11: int64 := _qLies(b, ende, @pos);
+      var m11: int64 := _qLies(b, ende, @pos);
+      gut := id11 >= 0 && m11 >= 0;
+      var i11: int64 := 0;
+      while (i11 < v.sN) {
+        var s11: QS := _qStream(v, i11);
+        if (s11.id == id11 && m11 > s11.maxData) { s11.maxData := m11; }
+        i11 += 1;
+      }
+    } else if (typ == $12 || typ == $13) {
+      var ms: int64 := _qLies(b, ende, @pos);
+      gut := ms >= 0;
+      if (typ == $12 && ms > v.maxStreamsPeer) { v.maxStreamsPeer := ms; }
+    } else if (typ == $14 || typ == $16 || typ == $17 || typ == $19) {
+      gut := _qLies(b, ende, @pos) >= 0;
+    } else if (typ == $15) {
+      gut := _qLies(b, ende, @pos) >= 0 && _qLies(b, ende, @pos) >= 0;
+    } else if (typ == $18) {                     // NEW_CONNECTION_ID
+      var seq: int64 := _qLies(b, ende, @pos);
+      var ret: int64 := _qLies(b, ende, @pos);
+      gut := seq >= 0 && ret >= 0 && ret <= seq && pos < ende;
+      if (gut) {
+        var cl: int64 := peek8(b + pos);
+        gut := cl >= 1 && cl <= 20 && pos + 1 + cl + 16 <= ende;
+        pos += 1 + cl + 16;
+        // Wechsel der Verbindungs-ID ist nicht umgesetzt.
+        if (gut && ret > 0) { _qFehler(v, QUIC_CONN_ERR_NICHT_UNTERSTUETZT); _qSchliesse(v, QUIC_ERR_INTERNAL_ERROR); return; }
+      }
+    } else if (typ == $1A) {                     // PATH_CHALLENGE
+      gut := pos + 8 <= ende;
+      if (gut) {
+        var f: int64 := v.rahmen;
+        poke8(f, QUIC_FRAME_PATH_RESPONSE);
+        _qKopie(f + 1, b + pos, 8);
+        // b ist der Puffer von _qPumpe, nicht v.klar, das _qSende beschreibt.
+        _qSende(v, 2, f, 9);
+        pos += 8;
+      }
+    } else if (typ == $1C || typ == $1D) {
+      var code: int64 := _qLies(b, ende, @pos);
+      v.peerCode := code;
+      _qFehler(v, QUIC_CONN_ERR_GEGENSTELLE);
+      v.zu := 1;
+      return;
+    } else if (typ == $1E) {
+      v.bestaetigt := 1;
+      _qsFrei(v.e1.schreiben); v.e1.schreiben := 0 as QSchluessel;
+      _qsFrei(v.e1.lesen); v.e1.lesen := 0 as QSchluessel;
+      _qTabelleRaeumen(v, 1);
+    } else {
+      _qProtokoll(v, QUIC_ERR_FRAME_ENCODING_ERROR);
+      return;
+    }
+    if (!gut) { _qProtokoll(v, QUIC_ERR_FRAME_ENCODING_ERROR); return; }
+  }
+  if (elicit) { _qRaum(v, raum).ackOffen := 1; }
+}
+
+fn _qVnEcht(v: QV, b: int64, ende: int64): bool {
+  var p: int64 := 5;
+  if (peek8(b + p) != QUIC_CONN_ID_LEN || p + 1 + QUIC_CONN_ID_LEN >= ende) { return false; }
+  if (CTMemEqual(b + p + 1, v.scid, QUIC_CONN_ID_LEN) != -1) { return false; }
+  p += 1 + QUIC_CONN_ID_LEN;
+  p += 1 + peek8(b + p);
+  while (p + 4 <= ende) {
+    if (peek8(b + p) == 0 && peek8(b + p + 1) == 0 && peek8(b + p + 2) == 0 && peek8(b + p + 3) == 1) { return false; }
+    p += 4;
+  }
+  return true;
+}
+
+// Ein Paket ab b (ende = Datagrammende). Rueckgabe: Laenge des Pakets im
+// Datagramm, 0 = Rest verwerfen.
+fn _qPaket(v: QV, b: int64, ende: int64, klar: int64): int64 {
+  if (ende < 25) { return 0; }
+  var erstes: int64 := peek8(b);
+  var ebene: int64 := 2;
+  var pnOff: int64 := 0;
+  var total: int64 := ende;
+  var scidPos: int64 := 0;
+  var scidLen: int64 := 0;
+  if ((erstes & 128) != 0) {
+    if (peek8(b + 1) == 0 && peek8(b + 2) == 0 && peek8(b + 3) == 0 && peek8(b + 4) == 0) {
+      // RFC 9000 6.2: nach dem ersten verarbeiteten Paket verwerfen, und
+      // ebenso, wenn die Liste unsere Version nennt. Nur mit unserer ID ernst.
+      if (v.dcidFest == 1 || !_qVnEcht(v, b, ende)) { return 0; }
+      _qFehler(v, QUIC_CONN_ERR_NICHT_UNTERSTUETZT); v.zu := 1; return 0;
+    }
+    if (peek8(b + 1) != 0 || peek8(b + 2) != 0 || peek8(b + 3) != 0 || peek8(b + 4) != 1) { return 0; }
+    var p: int64 := 5;
+    var dl: int64 := peek8(b + p); p += 1;
+    if (dl != QUIC_CONN_ID_LEN || p + dl >= ende || CTMemEqual(b + p, v.scid, dl) != -1) { return 0; }
+    p += dl;
+    scidLen := peek8(b + p); p += 1;
+    if (scidLen > 20 || p + scidLen > ende) { return 0; }
+    scidPos := b + p;
+    p += scidLen;
+    var typ: int64 := (erstes >> 4) & 3;
+    if (typ == 3) {
+      // Retry: nicht umgesetzt. Nur vor der ersten Antwort ernst nehmen (17.2.5.2).
+      if (v.dcidFest == 0) { _qFehler(v, QUIC_CONN_ERR_NICHT_UNTERSTUETZT); v.zu := 1; }
+      return 0;
+    }
+    if (typ == 1) { return 0; }                  // 0-RTT sendet nur der Client
+    ebene := 0;
+    if (typ == 2) { ebene := 1; }
+    if (ebene == 0) {
+      var tl: int64 := _qLies(b, ende, @p);
+      if (tl < 0 || tl > ende - p) { return 0; }
+      p += tl;
+    }
+    var lg: int64 := _qLies(b, ende, @p);
+    if (lg < 0 || lg > ende - p) { return 0; }
+    pnOff := p;
+    total := p + lg;
+  } else {
+    if ((erstes & 64) == 0 || CTMemEqual(b + 1, v.scid, QUIC_CONN_ID_LEN) != -1) { return 0; }
+    pnOff := 1 + QUIC_CONN_ID_LEN;
+  }
+  var e: QEbene := _qEbene(v, ebene);
+  if ((e.lesen as int64) == 0 || pnOff + 4 + 16 > total) { return total; }
+  if (ebene == 2 && v.tlsFertig == 0) { return total; }
+  var k: QSchluessel := e.lesen;
+  var pnLen: int64 := _qHpEntfernen(k.suite, k.hp, k.hpRk, b, pnOff);
+  var hdr: int64 := pnOff + pnLen;
+  var ct: int64 := total - hdr - 16;
+  if (ct < 0) { return total; }
+  var tr: int64 := 0;
+  var i: int64 := 0;
+  while (i < pnLen) { tr := (tr << 8) | peek8(b + pnOff + i); i += 1; }
+  var r: QRaum := _qRaum(v, ebene);
+  var pn: int64 := QUICDecodePN(r.groesste, tr, pnLen);
+
+  // Schluesselphase (RFC 9001 6): andere Phase -> alte oder naechste Generation.
+  var wechsel: bool := false;
+  if (ebene == 2 && ((peek8(b) >> 2) & 1) != v.rxPhase) {
+    if ((v.rxAlt as int64) != 0 && pn < v.phaseAb) { k := v.rxAlt; }
+    else { k := v.rxNaechste; wechsel := true; }
+  }
+  if (!_qOeffnen(k.suite, k.key, k.iv, pn, b, hdr, b + hdr, ct, klar)) { return total; }
+  var low: int64 := 24;
+  if (ebene != 2) { low := 12; }
+  if ((peek8(b) & low) != 0) { _qProtokoll(v, QUIC_ERR_PROTOCOL_VIOLATION); return 0; }
+  if (wechsel) {
+    // Antwortet die Gegenseite auf unseren Wechsel, steht die Senderichtung
+    // schon auf der neuen Phase; leitet sie selbst einen ein, ziehen wir mit.
+    v.rxPhase := v.rxPhase ^ 1;
+    if (v.rxPhase != v.phase) {
+      var tx: QSchluessel := _qsNaechste(v.e2.schreiben);
+      _qsFrei(v.e2.schreiben);
+      v.e2.schreiben := tx;
+      v.phase := v.phase ^ 1;
+      v.phasePN := v.r2.naechste;
+      v.phaseBest := 0;
+    }
+    _qsFrei(v.rxAlt);
+    v.rxAlt := v.e2.lesen;
+    v.e2.lesen := v.rxNaechste;
+    v.rxNaechste := _qsNaechste(v.e2.lesen);
+    v.phaseAb := pn;
+  }
+  if (QUICReplayCheck(r.replay, pn) != 1) { return total; }
+  if (pn > r.groesste) { r.groesste := pn; }
+  v.empfangenUm := NowMs();
+  if (ebene != 2 && v.dcidFest == 0) {
+    _qKopie(v.dcid, scidPos, scidLen);
+    v.dcidLen := scidLen;
+    v.dcidFest := 1;
+  }
+  _qRahmen(v, ebene, klar, ct);
+  return total;
+}
+
+// Ein Schritt: bis zu `warteMs` auf Datagramme warten, verarbeiten, senden.
+fn _qPumpe(v: QV, warteMs: int64) {
+  if (v.zu == 1) { return; }
+  var dg: int64 := alloc(2048);
+  var klar: int64 := alloc(2048);
+  var sock: UDPSocket;
+  sock.fd := v.fd;
+  var warte: int64 := warteMs;
+  var runden: int64 := 0;
+  while (v.zu == 0 && runden < 64 && SocketCanRead(v.fd, warte) > 0) {
+    var von: int64 := 0;
+    var vport: int64 := 0;
+    var n: int64 := UDPSocketRecv(sock, dg, 2048, @von, @vport);
+    if (n <= 0) { break; }
+    var off: int64 := 0;
+    var l: int64 := 1;
+    while (l > 0 && off < n && v.zu == 0) {
+      l := _qPaket(v, dg + off, n - off, klar);
+      off += l;
+      _qTls(v);
+    }
+    warte := 0;
+    runden += 1;
+  }
+  free(dg, 2048);
+  free(klar, 2048);
+  _qTls(v);
+  _qSpuelen(v);
+  if (v.zu == 0) { _qZeit(v); }
+  if (v.zu == 0 && v.r2.naechste - v.phasePN >= Q_AEAD_ERNEUERN && !_qErneuern(v)
+      && v.r2.naechste - v.phasePN >= Q_AEAD_GRENZE - 1024) {
+    _qProtokoll(v, QUIC_ERR_AEAD_LIMIT_REACHED);
+  }
+}
+
+// ── Aufbau und Abbau ───────────────────────────────────────────────────────
+
+fn _qStreamNeu(v: QV): int64 {
+  if (v.sN >= Q_STREAMS || v.sN >= v.maxStreamsPeer) { return 0 - 1; }
+  var s: QS := new QS();
+  s.id := v.sN * 4;
+  s.txBuf := _qNull(Q_PUFFER); s.txBest := _qNull(Q_PUFFER); s.txAck := 0; s.txLen := 0; s.txSent := 0;
+  s.finSoll := 0; s.finWeg := 0; s.finBest := 0;
+  s.maxData := v.maxStreamDataPeer;
+  s.rxBuf := _qNull(Q_PUFFER); s.rxDa := _qNull(Q_PUFFER); s.rxGelesen := 0; s.rxEnde := 0;
+  s.rxMax := Q_PUFFER; s.rxFinal := 0 - 1; s.reset := 0;
+  poke64(v.s0 + v.sN * 8, s as int64);
+  v.sN := v.sN + 1;
+  return v.sN - 1;
+}
+
+fn _qTpSchreiben(t: int64, id: int64, wert: int64): int64 {
+  var p: int64 := QUICWriteVarint(t, 0, id);
+  var n: int64 := 1;
+  if (wert >= 1073741824) { n := 8; }
+  else if (wert >= 16384) { n := 4; }
+  else if (wert >= 64) { n := 2; }
+  p += QUICWriteVarint(t, p, n);
+  p += QUICWriteVarint(t, p, wert);
+  return p;
+}
+
+fn _qNeu(ip: int64, port: int64, cfg: int64): QV {
+  var v: QV := new QV();
+  v.rc := 0; v.zu := 0; v.bestaetigt := 0; v.tlsFertig := 0; v.dcidFest := 0;
+  v.ip := ip; v.port := port;
+  v.dcid := _qNull(20); v.dcidLen := 8; v.scid := _qNull(8); v.erstDcid := _qNull(8);
+  v.tp := _qNull(128); v.peerTp := _qNull(1024);
+  v.e0 := _qEbeneNeu(); v.e1 := _qEbeneNeu(); v.e2 := _qEbeneNeu(); v.e3 := _qEbeneNeu();
+  v.r0 := _qRaumNeu(); v.r1 := _qRaumNeu(); v.r2 := _qRaumNeu();
+  v.phase := 0; v.rxPhase := 0; v.rxNaechste := 0 as QSchluessel; v.rxAlt := 0 as QSchluessel;
+  v.phaseAb := 0; v.phasePN := 0; v.phaseBest := 0;
+  v.gesendet := _qNull(Q_GESENDET * 64);
+  v.s0 := _qNull(Q_STREAMS * 8); v.sN := 0;
+  v.maxDataPeer := 0; v.datenGesendet := 0; v.maxStreamsPeer := 0; v.maxStreamDataPeer := 0;
+  v.rxSumme := 0; v.rxGelesen := 0; v.rxMaxData := Q_MAXDATEN; v.fensterNeu := 0;
+  v.ptoMs := Q_PTO_MS; v.zuletzt := NowMs(); v.idleMs := 30000; v.empfangenUm := v.zuletzt;
+  v.peerCode := 0 - 1; v.tlsAlert := 0 - 1; v.fruehZustand := 0;
+  v.mAlt := 0; v.mStream := 0; v.mStreams := 0;
+  v.paket := _qNull(2048); v.klar := _qNull(2048); v.rahmen := _qNull(2048); v.tlsAus := _qNull(Q_TLSAUS);
+  v.tls := TlsNeu(cfg);
+  var sock: UDPSocket := UDPSocketNew();
+  v.fd := sock.fd;
+  if (v.tls == 0 || v.fd < 0) { _qFehler(v, QUIC_CONN_ERR_NETZ); return v; }
+  if (RandBytesExact(v.erstDcid, 8) != 8 || RandBytesExact(v.scid, 8) != 8) { _qFehler(v, QUIC_CONN_ERR_NETZ); return v; }
+  _qKopie(v.dcid, v.erstDcid, 8);
+
+  // Eigene Transportparameter (RFC 9000 18.2). Keine Streams der Gegenseite.
+  var t: int64 := v.tp;
+  var p: int64 := _qTpSchreiben(t, 1, v.idleMs);
+  p += _qTpSchreiben(t + p, 3, 1452);
+  p += _qTpSchreiben(t + p, 4, Q_MAXDATEN);
+  p += _qTpSchreiben(t + p, 5, Q_PUFFER);
+  p += _qTpSchreiben(t + p, 8, 0);
+  p += _qTpSchreiben(t + p, 9, 0);
+  p += QUICWriteVarint(t, p, $0F);
+  p += QUICWriteVarint(t, p, 8);
+  _qKopie(t + p, v.scid, 8);
+  v.tpLen := p + 8;
+  if (!TlsQuicEin(v.tls, v.tp, v.tpLen, v.peerTp, 1024)) { _qFehler(v, QUIC_CONN_ERR_TLS); return v; }
+
+  var c: QSchluessel := _qsNeu(0x1301);
+  var s: QSchluessel := _qsNeu(0x1301);
+  QUICDeriveInitial(v.erstDcid, 8, 1, c.geheim, c.key, c.iv, c.hp);
+  QUICDeriveInitial(v.erstDcid, 8, 0, s.geheim, s.key, s.iv, s.hp);
+  _qHpPlan(0x1301, c.hp, c.hpRk);
+  _qHpPlan(0x1301, s.hp, s.hpRk);
+  v.e0.schreiben := c;
+  v.e0.lesen := s;
+  return v;
+}
+
+fn _qFrei(v: QV) {
+  var i: int64 := 0;
+  while (i < v.sN) {
+    var s: QS := _qStream(v, i);
+    SecureZero(s.txBuf, Q_PUFFER); SecureZero(s.rxBuf, Q_PUFFER);
+    free(s.txBuf, Q_PUFFER); free(s.txBest, Q_PUFFER); free(s.rxBuf, Q_PUFFER); free(s.rxDa, Q_PUFFER);
+    dispose s;
+    i += 1;
+  }
+  _qEbeneFrei(v.e0); _qEbeneFrei(v.e1); _qEbeneFrei(v.e2); _qEbeneFrei(v.e3);
+  _qsFrei(v.rxNaechste); _qsFrei(v.rxAlt);
+  QUICReplayFree(v.r0.replay); QUICReplayFree(v.r1.replay); QUICReplayFree(v.r2.replay);
+  dispose v.r0; dispose v.r1; dispose v.r2;
+  if (v.tls != 0) { TlsFrei(v.tls); }
+  if (v.fd >= 0) { var sock: UDPSocket; sock.fd := v.fd; UDPSocketClose(sock); }
+  free(v.dcid, 20); free(v.scid, 8); free(v.erstDcid, 8); free(v.tp, 128); free(v.peerTp, 1024);
+  free(v.gesendet, Q_GESENDET * 64); free(v.s0, Q_STREAMS * 8);
+  free(v.paket, 2048); free(v.klar, 2048); free(v.rahmen, 2048); free(v.tlsAus, Q_TLSAUS);
+  dispose v;
+}
+
+// ── Oeffentliche Schnittstelle ─────────────────────────────────────────────
+
+fn _qLeer(rc: int64): QUICConn {
   var conn: QUICConn;
-  conn.sock.fd := -1; conn.connected := 0; conn.localConnId := 0; conn.remoteConnId := 0;
-  conn.nextStreamId := 0; conn.packetNumber := 0;
-  conn.serverIp := 0; conn.serverPort := 0;
-  conn.clientKey := 0; conn.clientIV := 0; conn.clientHP := 0;
-  conn.rc := QUIC_CONN_ERR_KEIN_HANDSHAKE;
+  conn.h := 0; conn.connected := 0; conn.rc := rc;
   return conn;
 }
 
-// Meldung zu einem QUICConn.rc-Wert.
-pub fn QUICFehlerText(rc: int64): pchar {
-  if (rc == QUIC_CONN_ERR_KEIN_HANDSHAKE) {
-    return "QUIC: TLS-1.3-Handschlag nicht umgesetzt, Verbindung abgewiesen"c;
-  }
-  if (rc == 0) { return "QUIC: kein Fehler"c; }
-  return "QUIC: unbekannter Fehlerwert"c;
+// Ohne TLS-Vorgabe (Vertrauensliste, Name, ALPN) keine Verbindung: diese Form
+// weist jeden Aufruf ab, bevor ein Socket geoeffnet wird. QUICConnectTls nehmen.
+pub fn QUICConnect(host: int64, port: int64): QUICConn {
+  return _qLeer(QUIC_CONN_ERR_KEIN_HANDSHAKE);
 }
 
-// Open a new bidirectional stream on an established connection
-pub fn QUICOpenStream(ref conn: QUICConn): QUICStream {
+// Wartet, bis HANDSHAKE_DONE da ist, ein Fehler eintritt oder die Zeit um ist.
+fn _qWarteAufbau(v: QV, zeitMs: int64): QUICConn {
+  var bis: int64 := NowMs() + zeitMs;
+  while (v.zu == 0 && v.rc == 0 && v.bestaetigt == 0 && NowMs() < bis) { _qPumpe(v, 20); }
+  var conn: QUICConn := _qLeer(v.rc);
+  if (v.rc == 0 && v.bestaetigt == 0) { conn.rc := QUIC_CONN_ERR_ZEIT; _qSchliesse(v, QUIC_ERR_NO_ERROR); }
+  conn.h := v as int64;               // bleibt fuer die Fehlerauskunft bestehen
+  if (conn.rc == 0) { conn.connected := 1; }
+  return conn;
+}
+
+fn _qCfgTaugt(cfg: int64): bool {
+  return cfg != 0 && TlsCfgRolle(cfg) == 2 && TlsCfgAlpnLen(cfg) > 0 && TlsCfgErlaubt13(cfg);
+}
+
+// Client-Verbindung zu ip:port. cfg: std.net.tls_config mit Vertrauensliste,
+// Name, ALPN (Pflicht) und Uhrzeit. QUICDisconnect auch nach einem Fehler rufen.
+pub fn QUICConnectTls(ip: int64, port: int64, cfg: int64, zeitMs: int64): QUICConn {
+  if (!_qCfgTaugt(cfg)) { return _qLeer(QUIC_CONN_ERR_KEIN_HANDSHAKE); }
+  var v: QV := _qNeu(ip, port, cfg);
+  if (v.rc == 0) { _qTls(v); _qSpuelen(v); }
+  return _qWarteAufbau(v, zeitMs);
+}
+
+// Sitzung fuer eine spaetere Verbindung: Ticket, PSK und die gemerkten Grenzen
+// der Gegenseite. Die Byte sind GEHEIM. Rueckgabe: Laenge, 0 = (noch) kein
+// Ticket oder `cap` zu klein (400 genuegt).
+pub fn QUICSitzungExport(conn: QUICConn, out: int64, cap: int64): int64 {
+  if (conn.h == 0) { return 0; }
+  var v: QV := _qvon(conn.h);
+  if (v.tls == 0 || TlsTicketDa(v.tls) == 0 || cap < 400) { return 0; }
+  var tl: int64 := TlsTicketRoh(v.tls, out + 80, 128);
+  var hl: int64 := TlsTicketPsk(v.tls, out + 208, 48);
+  if (tl == 0 || hl == 0) { return 0; }
+  poke64(out, tl); poke64(out + 8, hl); poke64(out + 16, TlsTicketSuite(v.tls));
+  poke64(out + 24, TlsTicketAgeAdd(v.tls)); poke64(out + 32, TlsTicketZeit(v.tls));
+  poke64(out + 40, TlsTicketFruehMax(v.tls));
+  poke64(out + 48, v.maxDataPeer); poke64(out + 56, v.maxStreamDataPeer); poke64(out + 64, v.maxStreamsPeer);
+  poke64(out + 72, 1);                 // Fassung
+  return 256;
+}
+
+// Wiederaufnahme mit 0-RTT: `len` Byte gehen schon mit dem ersten Flug auf
+// Stream 0 hinaus. Lehnt der Server 0-RTT ab, gehen sie nach dem Handschlag
+// erneut hinaus (QUICFruehZustand == 3). ACHTUNG: 0-RTT-Daten kann ein
+// Angreifer wiederholen (RFC 9001 9.2) -- nur wiederholbare Anfragen.
+pub fn QUICConnectFrueh(ip: int64, port: int64, cfg: int64, sitzung: int64, sitzungLen: int64,
+                        data: int64, len: int64, zeitMs: int64): QUICConn {
+  if (!_qCfgTaugt(cfg) || sitzung == 0 || sitzungLen != 256 || peek64(sitzung + 72) != 1) {
+    return _qLeer(QUIC_CONN_ERR_KEIN_HANDSHAKE);
+  }
+  if (len < 0 || len > Q_PUFFER) { return _qLeer(QUIC_CONN_ERR_NICHT_UNTERSTUETZT); }
+  TlsConfigFrueheDaten(cfg, Q_MAXDATEN);
+  var v: QV := _qNeu(ip, port, cfg);
+  if (v.rc != 0) { return _qWarteAufbau(v, 0); }
+  if (!TlsTicketEinsetzen(v.tls, sitzung + 80, peek64(sitzung), sitzung + 208, peek64(sitzung + 8),
+                          peek64(sitzung + 16), peek64(sitzung + 24), peek64(sitzung + 32))) {
+    _qFehler(v, QUIC_CONN_ERR_TLS);
+    return _qWarteAufbau(v, 0);
+  }
+  TlsTicketFruehMaxEinsetzen(v.tls, peek64(sitzung + 40));
+  v.mAlt := peek64(sitzung + 48); v.mStream := peek64(sitzung + 56); v.mStreams := peek64(sitzung + 64);
+  _qTls(v);                            // ClientHello; danach steht der fruehe Schluessel
+  if (v.rc == 0 && TlsFruehZustand(v.tls) == 1) {
+    v.e3.schreiben := _qSchluesselAusTls(v, 3, true);
+    v.fruehZustand := 1;
+    v.maxDataPeer := v.mAlt; v.maxStreamDataPeer := v.mStream; v.maxStreamsPeer := v.mStreams;
+  }
+  _qSpuelen(v);
+  // Stream 0 mit den fruehen Daten (ohne 0-RTT: nach dem Handschlag).
+  var si: int64 := 0 - 1;
+  if (v.fruehZustand == 1) {
+    si := _qStreamNeu(v);
+    if (si >= 0) { _qPuffern(v, si, data, len); _qSpuelen(v); }
+  }
+  var conn: QUICConn := _qWarteAufbau(v, zeitMs);
+  if (conn.rc == 0 && si < 0) {
+    si := _qStreamNeu(v);
+    if (si >= 0) { _qPuffern(v, si, data, len); _qSpuelen(v); }
+  }
+  return conn;
+}
+
+// 0 nicht angeboten, 2 angenommen, 3 abgelehnt.
+pub fn QUICFruehZustand(conn: QUICConn): int64 {
+  if (conn.h == 0) { return 0; }
+  return _qvon(conn.h).fruehZustand;
+}
+
+fn _qPuffern(v: QV, si: int64, data: int64, len: int64) {
+  var s: QS := _qStream(v, si);
+  var i: int64 := 0;
+  while (i < len) { poke8(s.txBuf + ((s.txLen + i) & (Q_PUFFER - 1)), peek8(data + i)); i += 1; }
+  s.txLen := s.txLen + len;
+}
+
+fn _qStreamLeer(): QUICStream {
   var stream: QUICStream;
-  stream.conn := 0; stream.streamId := 0; stream.state := 0; stream.offset := 0;
-  stream.sockFd := -1; stream.serverIp := 0; stream.serverPort := 0;
-  stream.keyPtr := 0; stream.ivPtr := 0; stream.pnCell := 0;
-
-  if (conn.connected == 0) { return stream; }
-
-  stream.streamId := conn.nextStreamId;
-  conn.nextStreamId += 4;  // bidi streams: 0, 4, 8, ...
-  stream.state := 1;
-  stream.sockFd := conn.sock.fd;
-  stream.serverIp := conn.serverIp;
-  stream.serverPort := conn.serverPort;
-  stream.keyPtr := conn.clientKey;
-  stream.ivPtr := conn.clientIV;
-
+  stream.h := 0; stream.index := 0; stream.streamId := 0; stream.state := 0;
   return stream;
 }
 
-// Paketbau fuer einen Stream (#3325). Zaehler und Nonce:
-//   PN = naechster Wert von pnCell (8 Byte, je Verbindung, von allen Streams geteilt)
-//   Nonce = IV XOR PN (PN auf 12 Byte linksbuendig, big-endian), RFC 9001 Abschnitt 5.3
-//   Kopf  = [0x43][PN 4 Byte big-endian]  — Kurzkopf, PN-Laenge 4, Key-Phase 0
-//   AAD   = der ganze Kopf (5 Byte), damit ein verfaelschter Kopf am Tag scheitert
-// Bei 2^32 wird abgebrochen: eine 4-Byte-PN liefe ueber, der Schluessel muesste
-// vorher erneuert werden. Gibt 0 zurueck, wenn kein Paket entstanden ist.
-fn _quicSealPacket(stream: QUICStream, frame: int64, ptLen: int64): int64 {
-  var pn: int64 := peek64(stream.pnCell);
-  if (pn >= QUIC_PN_MAX) { return 0; }
-  poke64(stream.pnCell, pn + 1);
-
-  var hdr: int64 := alloc(QUIC_HDR_LEN);
-  var nonce: int64 := alloc(12);
-  if (hdr == 0 || nonce == 0) {
-    if (hdr != 0) { free(hdr, QUIC_HDR_LEN); }
-    if (nonce != 0) { free(nonce, 12); }
-    return 0;
-  }
-  poke8(hdr, QUIC_SHORT_HDR);
-  var j: int64 := 0;
-  while (j < 4) { poke8(hdr + 1 + j, (pn >> ((3 - j) * 8)) & 255); j += 1; }
-
-  var k: int64 := 0;
-  while (k < 12) { poke8(nonce + k, peek8(stream.ivPtr + k)); k += 1; }
-  j := 0;
-  while (j < 4) { poke8(nonce + 8 + j, peek8(nonce + 8 + j) ^ peek8(hdr + 1 + j)); j += 1; }
-
-  var sealed: int64 := _qAES128GCMSeal(stream.keyPtr, nonce, hdr, QUIC_HDR_LEN, frame, ptLen);
-  free(nonce, 12);
-  if (sealed == 0) { free(hdr, QUIC_HDR_LEN); return 0; }
-
-  var pktLen: int64 := QUIC_HDR_LEN + ptLen + QUIC_TAG_LEN;
-  var pkt: int64 := alloc(pktLen);
-  if (pkt == 0) {
-    free(sealed, ptLen + QUIC_TAG_LEN); free(hdr, QUIC_HDR_LEN);
-    return 0;
-  }
-  var q: int64 := 0;
-  while (q < QUIC_HDR_LEN) { poke8(pkt + q, peek8(hdr + q)); q += 1; }
-  q := 0;
-  while (q < ptLen + QUIC_TAG_LEN) { poke8(pkt + QUIC_HDR_LEN + q, peek8(sealed + q)); q += 1; }
-  free(sealed, ptLen + QUIC_TAG_LEN);
-  free(hdr, QUIC_HDR_LEN);
-  return pkt;
+fn _qStreamGriff(conn: QUICConn, si: int64): QUICStream {
+  var stream: QUICStream := _qStreamLeer();
+  stream.h := conn.h; stream.index := si; stream.streamId := si * 4; stream.state := 1;
+  return stream;
 }
 
-// Schreibt Daten als STREAM-Frame in ein Paket. stream.offset rueckt um len vor.
+// Neuer bidirektionaler Stream (hoechstens 8 je Verbindung). state == 0: abgewiesen.
+pub fn QUICOpenStream(ref conn: QUICConn): QUICStream {
+  if (conn.connected == 0) { return _qStreamLeer(); }
+  var si: int64 := _qStreamNeu(_qvon(conn.h));
+  if (si < 0) { return _qStreamLeer(); }
+  return _qStreamGriff(conn, si);
+}
+
+// Griff auf Stream 0 einer mit QUICConnectFrueh aufgebauten Verbindung.
+pub fn QUICFruehStream(conn: QUICConn): QUICStream {
+  if (conn.connected == 0 || _qvon(conn.h).sN < 1) { return _qStreamLeer(); }
+  return _qStreamGriff(conn, 0);
+}
+
+// Schreibt `len` Byte. Blockiert (mit Pumpen), solange der Sendering voll ist.
+// Rueckgabe: len, -1 bei beendeter Verbindung oder abgeschlossenem Stream.
 pub fn QUICStreamWrite(ref stream: QUICStream, data: int64, len: int64): int64 {
-  if (stream.state == 0) { return -1; }
-  if (len <= 0) { return 0; }
-  if (stream.keyPtr == 0) { return -1; }
-  if (stream.ivPtr == 0) { return -1; }
-  if (stream.pnCell == 0) { return -1; }
-
-  // Frame-Laenge: Typbyte + Stream-ID + Offset + Laenge (Varints) + Daten
-  var ptLen: int64 := 1;  // frame type byte
-  if (stream.streamId < 64) { ptLen := ptLen + 1; }
-  else if (stream.streamId < 16384) { ptLen := ptLen + 2; }
-  else { ptLen := ptLen + 4; }
-  if (stream.offset < 64) { ptLen := ptLen + 1; }
-  else if (stream.offset < 16384) { ptLen := ptLen + 2; }
-  else { ptLen := ptLen + 4; }
-  if (len < 64) { ptLen := ptLen + 1; }
-  else if (len < 16384) { ptLen := ptLen + 2; }
-  else { ptLen := ptLen + 4; }
-  ptLen += len;
-
-  var frame: int64 := alloc(ptLen);
-  if (frame == 0) { return -1; }
-
-  var fpos: int64 := 0;
-  poke8(frame + fpos, QUIC_FRAME_STREAM_BASE + 4 + 2);  // type: OFF|LEN set
-  fpos += 1;
-  fpos := fpos + QUICWriteVarint(frame, fpos, stream.streamId);
-  fpos := fpos + QUICWriteVarint(frame, fpos, stream.offset);
-  fpos := fpos + QUICWriteVarint(frame, fpos, len);
-  var di: int64 := 0;
-  while (di < len) { poke8(frame + fpos + di, peek8(data + di)); di := di + 1; }
-
-  var pkt: int64 := _quicSealPacket(stream, frame, ptLen);
-  free(frame, ptLen);
-  if (pkt == 0) { return -1; }
-
-  var pktLen: int64 := QUIC_HDR_LEN + ptLen + QUIC_TAG_LEN;
-  var sendSock: UDPSocket;
-  sendSock.fd := stream.sockFd;
-  UDPSocketSendToAddr(sendSock, pkt, pktLen, stream.serverIp, stream.serverPort);
-  free(pkt, pktLen);
-
-  stream.offset := stream.offset + len;
+  if (stream.state == 0) { return 0 - 1; }
+  var v: QV := _qvon(stream.h);
+  var s: QS := _qStream(v, stream.index);
+  if (s.finSoll == 1) { return 0 - 1; }
+  var pos: int64 := 0;
+  var bis: int64 := NowMs() + v.idleMs;
+  while (pos < len) {
+    if (v.zu == 1 || NowMs() > bis) { return 0 - 1; }
+    var n: int64 := Q_PUFFER - (s.txLen - s.txAck);
+    if (n > len - pos) { n := len - pos; }
+    if (n > 0) { _qPuffern(v, stream.index, data + pos, n); pos += n; _qSpuelen(v); }
+    else { _qPumpe(v, 10); }
+  }
+  _qPumpe(v, 0);
   return len;
 }
 
-// Liest ein Paket vom Stream. Rueckgabe: Zahl der Nutzbytes, 0 wenn kein Paket
-// da ist, -1 wenn ein Paket verworfen wurde (zu kurz oder Tag falsch). Bei
-// verworfenem Paket gelangt kein Klartext in buf.
+// Liest bis zu `bufsize` Byte; wartet hoechstens 100 ms. Rueckgabe: Zahl der
+// Byte, 0 = noch nichts, -2 = Ende des Streams (FIN gelesen), -1 = Fehler oder
+// Stream von der Gegenseite abgebrochen.
 pub fn QUICStreamRead(stream: QUICStream, buf: int64, bufsize: int64): int64 {
-  if (stream.state == 0) { return -1; }
-  if (stream.sockFd < 0) { return -1; }
-  if (stream.keyPtr == 0) { return -1; }
-  if (stream.ivPtr == 0) { return -1; }
-
-  var recvBuf: int64 := alloc(QUIC_MAX_PACKET_SIZE);
-  if (recvBuf == 0) { return -1; }
-
-  var recvSock: UDPSocket;
-  recvSock.fd := stream.sockFd;
-  var n: int64 := UDPSocketRecv(recvSock, recvBuf, QUIC_MAX_PACKET_SIZE, 0, 0);
-  if (n <= 0) { free(recvBuf, QUIC_MAX_PACKET_SIZE); return 0; }
-  if (n < QUIC_HDR_LEN + QUIC_TAG_LEN) { free(recvBuf, QUIC_MAX_PACKET_SIZE); return -1; }
-
-  // [Kopf 5][Chiffrat ctLen][Tag 16]; Nonce wie beim Schreiben aus der PN im Kopf
-  var ctLen: int64 := n - QUIC_HDR_LEN - QUIC_TAG_LEN;
-  var nonce: int64 := alloc(12);
-  if (nonce == 0) { free(recvBuf, QUIC_MAX_PACKET_SIZE); return -1; }
-  var ni: int64 := 0;
-  while (ni < 12) { poke8(nonce + ni, peek8(stream.ivPtr + ni)); ni := ni + 1; }
-  var j: int64 := 0;
-  while (j < 4) { poke8(nonce + 8 + j, peek8(nonce + 8 + j) ^ peek8(recvBuf + 1 + j)); j += 1; }
-
-  var plaintext: int64 := alloc(ctLen + 1);   // +1: alloc(0) ist kein gueltiger Puffer
-  if (plaintext == 0) { free(nonce, 12); free(recvBuf, QUIC_MAX_PACKET_SIZE); return -1; }
-
-  var echt: bool := AesGcmOpen(stream.keyPtr, 16, nonce, 12,
-                               recvBuf, QUIC_HDR_LEN,
-                               recvBuf + QUIC_HDR_LEN, ctLen,
-                               recvBuf + QUIC_HDR_LEN + ctLen, QUIC_TAG_LEN,
-                               plaintext);
-  free(nonce, 12);
-  if (echt == false) {
-    free(plaintext, ctLen + 1); free(recvBuf, QUIC_MAX_PACKET_SIZE);
-    return -1;
-  }
-
-  // Parse STREAM frame from decrypted plaintext
-  var result: int64 := 0;
-  var pos: int64 := 0;
-  if (pos < ctLen) {
-    var frameType: int64 := peek8(plaintext + pos);
-    pos += 1;
-    if (((frameType & 248) == 8) && (pos < ctLen)) {  // STREAM frame 0x08-0x0F
-      // Stream ID (skip)
-      pos := pos + QUICVarintSize(plaintext, pos);
-      // Offset (skip if present)
-      if (((frameType >> 2) & 1) != 0) {
-        pos := pos + QUICVarintSize(plaintext, pos);
-      }
-      // Data length
-      var dataLen: int64 := ctLen - pos;
-      if (((frameType >> 1) & 1) != 0) {
-        dataLen := QUICReadVarint(plaintext, pos);
-        pos := pos + QUICVarintSize(plaintext, pos);
-      }
-      if (dataLen > bufsize) { dataLen := bufsize; }
-      if (dataLen > ctLen - pos) { dataLen := ctLen - pos; }
-      var di: int64 := 0;
-      while (di < dataLen) {
-        poke8(buf + di, peek8(plaintext + pos + di));
-        di += 1;
-      }
-      result := dataLen;
+  if (stream.state == 0) { return 0 - 1; }
+  var v: QV := _qvon(stream.h);
+  var s: QS := _qStream(v, stream.index);
+  var runde: int64 := 0;
+  while (runde < 2) {
+    var n: int64 := 0;
+    while (n < bufsize && peek8(s.rxDa + ((s.rxGelesen + n) & (Q_PUFFER - 1))) != 0 && s.rxGelesen + n < s.rxEnde) {
+      poke8(buf + n, peek8(s.rxBuf + ((s.rxGelesen + n) & (Q_PUFFER - 1))));
+      poke8(s.rxDa + ((s.rxGelesen + n) & (Q_PUFFER - 1)), 0);
+      n += 1;
     }
+    if (n > 0) {
+      s.rxGelesen := s.rxGelesen + n;
+      v.rxGelesen := v.rxGelesen + n;
+      if (s.rxMax - s.rxGelesen < Q_PUFFER / 2 || v.rxMaxData - v.rxGelesen < Q_MAXDATEN / 2) {
+        v.fensterNeu := 1;
+        _qSpuelen(v);
+      }
+      return n;
+    }
+    if (s.reset == 1) { return 0 - 1; }
+    if (s.rxFinal >= 0 && s.rxGelesen == s.rxFinal) { return 0 - 2; }
+    if (v.zu == 1) { return 0 - 1; }
+    if (runde == 0) { _qPumpe(v, 100); }
+    runde += 1;
   }
-
-  free(plaintext, ctLen + 1);
-  free(recvBuf, QUIC_MAX_PACKET_SIZE);
-  return result;
+  return 0;
 }
 
-// Close stream: send encrypted RESET_STREAM frame
+// Schliesst die eigene Senderichtung (FIN).
 pub fn QUICCloseStream(stream: QUICStream) {
   if (stream.state == 0) { return; }
-  if (stream.keyPtr == 0) { return; }
-  if (stream.ivPtr == 0) { return; }
-  if (stream.pnCell == 0) { return; }
-
-  // Build RESET_STREAM frame
-  var frameBuf: int64 := alloc(32);
-  if (frameBuf == 0) { return; }
-  var fpos: int64 := 0;
-  poke8(frameBuf + fpos, QUIC_FRAME_RESET_STREAM); fpos := fpos + 1;
-  fpos := fpos + QUICWriteVarint(frameBuf, fpos, stream.streamId);
-  fpos := fpos + QUICWriteVarint(frameBuf, fpos, QUIC_ERR_NO_ERROR);
-  fpos := fpos + QUICWriteVarint(frameBuf, fpos, stream.offset);
-
-  var pkt: int64 := _quicSealPacket(stream, frameBuf, fpos);
-  free(frameBuf, 32);
-  if (pkt == 0) { return; }
-
-  var pktLen: int64 := QUIC_HDR_LEN + fpos + QUIC_TAG_LEN;
-  var sendSock: UDPSocket;
-  sendSock.fd := stream.sockFd;
-  UDPSocketSendToAddr(sendSock, pkt, pktLen, stream.serverIp, stream.serverPort);
-  free(pkt, pktLen);
+  var v: QV := _qvon(stream.h);
+  _qStream(v, stream.index).finSoll := 1;
+  _qSpuelen(v);
 }
 
-// Disconnect from QUIC server
+// Verbindung bedienen (ACKs, Wiederholungen, NewSessionTicket), bis zu ms warten.
+pub fn QUICPump(conn: QUICConn, ms: int64) {
+  if (conn.h != 0) { _qPumpe(_qvon(conn.h), ms); }
+}
+
+// Schluesselerneuerung einleiten (RFC 9001 6.1). false, solange nicht erlaubt:
+// vor HANDSHAKE_DONE oder ehe ein Paket der laufenden Phase bestaetigt ist.
+pub fn QUICKeyUpdate(conn: QUICConn): bool {
+  if (conn.connected == 0) { return false; }
+  return _qErneuern(_qvon(conn.h));
+}
+
+fn _qErneuern(v: QV): bool {
+  if (v.zu == 1 || v.bestaetigt == 0 || v.phaseBest == 0 || v.rxPhase != v.phase) { return false; }
+  var tx: QSchluessel := _qsNaechste(v.e2.schreiben);
+  _qsFrei(v.e2.schreiben);
+  v.e2.schreiben := tx;
+  v.phase := v.phase ^ 1;
+  v.phasePN := v.r2.naechste;
+  v.phaseBest := 0;
+  return true;
+}
+
+// Zahl der Phasenbit-Stellung der eigenen Senderichtung (0/1).
+pub fn QUICKeyPhase(conn: QUICConn): int64 {
+  if (conn.h == 0) { return 0; }
+  return _qvon(conn.h).phase;
+}
+
+// Ausgehandelte TLS-Suite (0x1301..0x1303), 0 ohne Handschlag.
+pub fn QUICSuite(conn: QUICConn): int64 {
+  if (conn.h == 0 || _qvon(conn.h).tlsFertig == 0) { return 0; }
+  return TlsSuite(_qvon(conn.h).tls);
+}
+
+// TLS-Alert, mit dem DIESE Seite abgebrochen hat, -1 = keiner.
+pub fn QUICTlsAlert(conn: QUICConn): int64 {
+  if (conn.h == 0) { return 0 - 1; }
+  return _qvon(conn.h).tlsAlert;
+}
+
+// Fehlercode aus dem CONNECTION_CLOSE der Gegenseite, -1 = keiner.
+pub fn QUICPeerFehler(conn: QUICConn): int64 {
+  if (conn.h == 0) { return 0 - 1; }
+  return _qvon(conn.h).peerCode;
+}
+
+// Verbindung schliessen und alles freigeben.
 pub fn QUICDisconnect(ref conn: QUICConn) {
-  if (conn.connected == 1) {
-    var frame: int64 := QUICBuildConnectionClose(QUIC_ERR_NO_ERROR, "Normal close");
-    if (frame != 0) {
-      UDPSocketSendToAddr(conn.sock, frame, 64, conn.serverIp, conn.serverPort);
-      free(frame, 64);
-    }
-    conn.connected := 0;
-  }
-
-  if (conn.clientHP  != 0) { free(conn.clientHP,  16); }
-  if (conn.clientIV  != 0) { free(conn.clientIV,  12); }
-  if (conn.clientKey != 0) { free(conn.clientKey, 16); }
-  if (conn.localConnId  != 0) { free(conn.localConnId,  QUIC_CONN_ID_LEN); }
-  if (conn.remoteConnId != 0) { free(conn.remoteConnId, QUIC_CONN_ID_LEN); }
-
-  UDPSocketClose(conn.sock);
+  if (conn.h == 0) { conn.connected := 0; return; }
+  var v: QV := _qvon(conn.h);
+  _qSchliesse(v, QUIC_ERR_NO_ERROR);
+  _qFrei(v);
+  conn.h := 0;
+  conn.connected := 0;
+}
+// Meldung zu einem QUICConn.rc-Wert.
+pub fn QUICFehlerText(rc: int64): pchar {
+  if (rc == 0) { return "QUIC: kein Fehler"c; }
+  if (rc == QUIC_CONN_ERR_KEIN_HANDSHAKE) { return "QUIC: ohne brauchbare TLS-Vorgabe abgewiesen (QUICConnectTls, ALPN Pflicht)"c; }
+  if (rc == QUIC_CONN_ERR_ZEIT) { return "QUIC: Zeit ueberschritten"c; }
+  if (rc == QUIC_CONN_ERR_TLS) { return "QUIC: TLS-Handschlag gescheitert"c; }
+  if (rc == QUIC_CONN_ERR_PROTOKOLL) { return "QUIC: Protokollfehler der Gegenseite"c; }
+  if (rc == QUIC_CONN_ERR_GEGENSTELLE) { return "QUIC: von der Gegenseite geschlossen"c; }
+  if (rc == QUIC_CONN_ERR_NICHT_UNTERSTUETZT) { return "QUIC: verlangt Nicht-Umgesetztes (Retry, Versionsaushandlung, ID-Wechsel)"c; }
+  if (rc == QUIC_CONN_ERR_NETZ) { return "QUIC: Socket oder Zufallsquelle"c; }
+  return "QUIC: unbekannter Fehlerwert"c;
 }

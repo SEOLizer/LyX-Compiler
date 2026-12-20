@@ -1967,6 +1967,7 @@ pub type IRLower = class {
   irMarkAlles: int64;   // #3607: 1 beim --compile-unit (Marke fuer private Klassen mit Methoden)
   irModHead:    int64;
   irAliasRuf:   int64;   // #3442/#3479: Importlisten-Eintrag+1, solange ein Namensraum-Aufruf die Vorgaben sucht
+  irExGleitMask: int64;   // #3793: fn(...)-Parameter, deren C-Typ Gleitkomma/Struct nennt
   irExFnMask:   int64;   // #3552: fn(...)-Parameter (Bit i) des gerade aufgebauten extern-Aufrufs; _irArgsLegen liest und leert sie
   // Die privaten Funktionsnamen dieser Unit (je 16 B: Zeiger, Laenge), einmal
   // je Modul gebaut — sonst liefe jede Aufrufstelle die Deklarationskette ab,
@@ -4116,6 +4117,19 @@ self.irAliasRuf := 0;
   // Anweisung (dieselbe Bauart wie Codegen.cg_memoFach und Sema._memoFach).
   fn _isF64Expr(expr: int64): int64 {
     if (expr < 0 || (self.nodeKind(expr) != NK_BINOP && self.nodeKind(expr) != NK_UNOP)) { return self._isF64ExprRoh(expr); }
+    var e: int64 := self._memoPlatz(expr);
+    var ep: int64 := self.memoEpoche + 1;   // +1: genullte Tabelle ist ungueltig
+    if (peek64(e) == ep) { return peek64(e + 8); }
+    var v: int64 := self._isF64ExprRoh(expr);
+    e := self.memoTab + expr * 16;          // die Tabelle kann gewachsen sein
+    poke64(e, ep);
+    poke64(e + 8, v);
+    return v;
+  }
+
+  // Platz {Epoche, Wert} eines Knotens; Rechen- (_isF64Expr) und Aufrufknoten
+  // (_exprTypeNode, #3787) sind disjunkt und teilen sich die Tabelle.
+  fn _memoPlatz(expr: int64): int64 {
     if (self.nodes != self.memoN || self.curFunc != self.memoF || self.stmtNr != self.memoStmt) {
       self.memoN := self.nodes; self.memoF := self.curFunc; self.memoStmt := self.stmtNr;
       self.memoEpoche += 1;
@@ -4128,14 +4142,7 @@ self.irAliasRuf := 0;
       self.memoTab := nt;
       self.memoCap := nc;
     }
-    var e: int64 := self.memoTab + expr * 16;
-    var ep: int64 := self.memoEpoche + 1;   // +1: genullte Tabelle ist ungueltig
-    if (peek64(e) == ep) { return peek64(e + 8); }
-    var v: int64 := self._isF64ExprRoh(expr);
-    e := self.memoTab + expr * 16;          // die Tabelle kann gewachsen sein
-    poke64(e, ep);
-    poke64(e + 8, v);
-    return v;
+    return self.memoTab + expr * 16;
   }
 
   fn _isF64ExprRoh(expr: int64): int64 {
@@ -4225,6 +4232,28 @@ self.irAliasRuf := 0;
     self.nodes := peek64(self._tregNodes + g * 8);
     self.nodeCount := peek64(self._tregCnt + g * 8);
     var r: int64 := self._aliasGleit(peek64(self._tregIdx + g * 8), tiefe);
+    self.src := sS; self.nodes := sN; self.nodeCount := sC;
+    return r;
+  }
+
+  // #3786: f32 beim Namen oder ueber eine Alias-Kette -- dort rundet `as`.
+  // Dieselbe Frage wie cg_isF32TypeName auf x86.
+  fn _istF32TypName(p: pchar, l: int64, tiefe: int64): int64 {
+    if p == 0 as pchar || l <= 0 { return 0; }
+    if self.seq(p, l, "f32", 3) { return 1; }
+    if tiefe >= 16 || self._artVonTypname(p, l) >= 0 { return 0; }
+    var g: int64 := self._tregFind(p, l);
+    if g < 0 { return 0; }
+    var sS: pchar := self.src; var sN: int64 := self.nodes; var sC: int64 := self.nodeCount;
+    self.src := peek64(self._tregSrc + g * 8) as pchar;
+    self.nodes := peek64(self._tregNodes + g * 8);
+    self.nodeCount := peek64(self._tregCnt + g * 8);
+    var td: int64 := peek64(self._tregIdx + g * 8);
+    var r: int64 := 0;
+    if (self.nodeIVal(td) & 2) != 0 {
+      var z: int64 := self.nodeC0(td);
+      if z >= 0 && self.nodeKind(z) == NK_TYPE_NAME { r := self._istF32TypName(self.nodeSVal(z), self.nodeSLen(z), tiefe + 1); }
+    }
     self.src := sS; self.nodes := sN; self.nodeCount := sC;
     return r;
   }
@@ -5544,11 +5573,16 @@ self.irAliasRuf := 0;
     // #3552: nur der Aufruf, der die Maske gesetzt hat, liest sie -- verschachtelte Aufrufe in den Argumenten sehen 0.
     var fnm: int64 := self.irExFnMask;
     self.irExFnMask := 0;
+    var gm: int64 := self.irExGleitMask;
+    self.irExGleitMask := 0;
     while a >= 0 {
       // #2555: ein Array-Literal als Argument nimmt die Elementbreite des
       // Parametertyps, damit Aufrufer und Callee dieselbe Schrittweite rechnen.
       var t: int64 := 0 - 1;
-      if pi < 8 && ((fnm >> pi) & 1) != 0 { t := self._irCbHuelle(a); }
+      if pi < 8 && ((fnm >> pi) & 1) != 0 {
+        if ((gm >> pi) & 1) != 0 { self._irCbPruefeWert(a); }
+        t := self._irCbHuelle(a);
+      }
       if t < 0 {
         t := self._lowerArg(decl, pi, a);
         t := self._argNachGleit(decl, pi, a, t);   // #2219
@@ -5565,8 +5599,50 @@ self.irAliasRuf := 0;
   // der Name eine Funktion dieser Einheit, liefert das eine Adresse der C-ABI-
   // Huelle (IRO_FUNC_ADDR, imm = hsig<<1|1; hsig wie beim Export: Anzahl,
   // Gleitkommaklassen, Rueckgabe). Ohne Gleitkomma bleibt der Lyx-Eintrag wie
-  // bisher. Was die Huelle nicht uebersetzt, wird laut abgewiesen. Eine Funktion
-  // einer importierten Einheit wird abgewiesen, wie es x86 (cg_cbEmitAlle) tut.
+  // bisher. Was die Huelle nicht uebersetzt, wird laut abgewiesen.
+  // #3793: dieselbe Regel wie Codegen.cg_cbPruefeWert.
+  fn _irCbPruefeWert(a: int64) {
+    var k: int64 := self.nodeKind(a);
+    if k == NK_IDENT {
+      var lc: int64 := alloc(8);
+      var np: pchar := self._irRufName(a, lc);
+      var nl: int64 := peek64(lc);
+      free(lc, 8);
+      if self._findLocalSlot(np, nl) < 0 && self._findFuncByName(np, nl) >= 0 { return; }
+    } else if k != NK_FIELD && k != NK_INDEX { return; }
+    EPrintStrLn("codegen error: Funktions-Variable oder -Feld an einem fn(...)-Parameter einer extern-Funktion (Gleitkomma oder Struct) ist nicht umgesetzt (#3793); Funktionsnamen uebergeben oder den Parameter als int64 deklarieren");
+    exit(1);
+  }
+
+  // Bit i: der Typtext von Parameter i (i < 7) nennt Gleitkomma oder ein Struct.
+  // self.src muss die Quelle der deklarierenden Unit sein.
+  fn _irCbTextMaske(es: int64): int64 {
+    if es == 0 { return 0; }
+    var m: int64 := 0;
+    var i: int64 := 0;
+    while i < 7 {
+      var v: int64 := peek64(es + ES_P0 + i * 8);
+      var p: int64 := self.src as int64 + (v & 0xFFFFFFFF);
+      var len: int64 := v >> 32;
+      var a: int64 := 0;
+      var z: int64 := 0;
+      while v != 0 && z <= len {
+        var c: int64 := 0;
+        if z < len { c := peek8(p + z); }
+        var wort: bool := (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95;
+        if !wort {
+          var w: pchar := (p + a) as pchar;
+          if z > a && (self.seq(w, z - a, "f64", 3) || self.seq(w, z - a, "f32", 3)
+                       || self._wertStructBytesName(w, z - a) > 0) { m := m | (1 << i); }
+          a := z + 1;
+        }
+        z += 1;
+      }
+      i += 1;
+    }
+    return m;
+  }
+
   fn _irCbHuelle(a: int64): int64 {
     if self.nodeKind(a) != NK_IDENT { return 0 - 1; }
     var lc: int64 := alloc(8);
@@ -5576,18 +5652,67 @@ self.irAliasRuf := 0;
     if self._findLocalSlot(np, nl) >= 0 { return 0 - 1; }
     var fid: int64 := self._findFuncByName(np, nl);
     if fid < 0 { return 0 - 1; }
-    var dn: int64 := 0 - 1;
+    // #3793: Funktion einer importierten Unit -- Knoten und Quelle ihrer Unit
+    // einsetzen, die Huelle entsteht wie fuer eine eigene Funktion.
+    var box: int64 := alloc(8);
+    if self._ownFuncDecl(np, nl) < 0 && self._importFnDecl(np, nl, 0 - 1, box) >= 0 {
+      var m: int64 := peek64(box);
+      var sS: pchar := self.src; var sN: int64 := self.nodes; var sC: int64 := self.nodeCount;
+      self.src := peek64(self.impLstSrc + m * 8) as pchar; self.nodes := peek64(self.impLstNodes + m * 8); self.nodeCount := peek64(self.impLstCnt + m * 8);
+      var t2: int64 := self._irCbHuelleIn(np, nl, fid);
+      self.src := sS; self.nodes := sN; self.nodeCount := sC;
+      return t2;
+    }
+    return self._irCbHuelleIn(np, nl, fid);
+  }
+
+  // FUNC_DECL (kein extern) dieses Namens in der aktiven Knotentabelle, sonst -1.
+  fn _ownFuncDecl(np: pchar, nl: int64): int64 {
     var k: int64 := 0;
-    while k < self.nodeCount && dn < 0 {
+    while k < self.nodeCount {
       if self.nodeKind(k) == NK_FUNC_DECL && (self.nodeIVal(k) & 1) == 0
-         && self.nodeSLen(k) == nl && self.seq(self.nodeSVal(k), nl, np, nl) { dn := k; }
+         && self.nodeSLen(k) == nl && self.seq(self.nodeSVal(k), nl, np, nl) { return k; }
       k += 1;
     }
+    return 0 - 1;
+  }
+
+  fn _irCbHuelleIn(np: pchar, nl: int64, fid: int64): int64 {
+    var dn: int64 := self._ownFuncDecl(np, nl);
     if dn < 0 {
       EPrintStr("codegen error: Funktion `"); sys_write(2, np as int64, nl);
-      EPrintStrLn("` als fn-Argument an eine extern-Funktion: nur Funktionen dieser Einheit sind umgesetzt (#3552, Rest)");
+      EPrintStrLn("` als fn-Argument an eine extern-Funktion: keine Deklaration gefunden (#3793)");
       exit(1);
     }
+    var box: int64 := alloc(8);
+    var hsig: int64 := self._irHuelleSig(dn, np, nl, box);
+    if hsig < 0 { return 0 - 1; }
+    var blob: int64 := peek64(box);
+    var t: int64 := self.allocTemp();
+    var fIdx: int64 := self.irAddInstrDirect(IRO_FUNC_ADDR, t, fid, -1, (hsig << 1) | 1);
+    if blob >= 0 { poke64(peek64(self.ir + IR_MOD_OFF_INSTRBUF) + fIdx * IR_INSTR_SIZE + IR_INSTR_OFF_STROFF, blob); }
+    return t;
+  }
+
+  // #3802: Huellensignatur eines --shared-Exports mit Struct nach Wert (dieselbe
+  // wie beim Callback); -1, wenn kein Struct vorkommt. blobBox: Struct-Saetze.
+  pub fn ExportHuelle(np: pchar, nl: int64, blobBox: int64): int64 {
+    var dn: int64 := self._ownFuncDecl(np, nl);
+    if dn < 0 { return 0 - 1; }
+    // Nur mit Struct: sonst gelten die Meldungen des skalaren Exportwegs.
+    var hatS: bool := self._wertStructBytes(self.nodeC1(dn)) > 0;
+    var p: int64 := self.nodeC0(dn);
+    while p >= 0 {
+      if self._wertStructBytes(self.nodeC0(p)) > 0 { hatS := true; }
+      p := self.nodeNext(p);
+    }
+    if !hatS { return 0 - 1; }
+    return self._irHuelleSig(dn, np, nl, blobBox);
+  }
+
+  // Signatur der C-ABI-Huelle fuer `dn` (-1: Lyx-Eintrag passt schon).
+  fn _irHuelleSig(dn: int64, np: pchar, nl: int64, blobBox: int64): int64 {
+    poke64(blobBox, 0 - 1);
     var n: int64 := 0;
     var arten: int64 := 0;
     var hatF: int64 := 0;
@@ -5642,10 +5767,8 @@ self.irAliasRuf := 0;
       free(bl, 8 * (n + 2));
     }
     free(satz, 8 * 17);
-    var t: int64 := self.allocTemp();
-    var fIdx: int64 := self.irAddInstrDirect(IRO_FUNC_ADDR, t, fid, -1, (hsig << 1) | 1);
-    if blob >= 0 { poke64(peek64(self.ir + IR_MOD_OFF_INSTRBUF) + fIdx * IR_INSTR_SIZE + IR_INSTR_OFF_STROFF, blob); }
-    return t;
+    poke64(blobBox, blob);
+    return hsig;
   }
 
   // Klasse eines Callback-Typs fuer die Huelle: 0 Ganzzahl oder Zeiger, 1 f64,
@@ -6093,9 +6216,6 @@ self.irAliasRuf := 0;
     // ueber die VMT: sonst riefe `super.F()` in einem `override fn F()` sich
     // selbst, endlos. Dieselbe Zusicherung wie im x86-Codegen bei Marke 3.
     //
-    // NK_SUPER_CALL (71) samt `lowerSuperCall` ist toter Altbestand — die
-    // Huelle emittierte nichts und wurde nie erreicht, weil der Parser den
-    // Knoten gar nicht erzeugt.
     // #3486: Stubs der angehaengten MC/DC-Laufzeit und die Zaehlerabfragen.
     if (self._mcOn != 0 && self.nodeC0(expr) < 0 && self.seq(self.nodeSVal(expr), self.nodeSLen(expr), "__lyx_mcdc_blob", 15)) {
       var bd: int64 := self.allocTemp();
@@ -7423,6 +7543,7 @@ self.irAliasRuf := 0;
     var exLibVorabLen: int64 := 0;
     var exSigVorab: int64 := 0;
     var exSaetVorab: int64 := 0 - 1;   // #3551: Struct-Saetze der Import-Deklaration (in ihrer Unit gebildet)
+    var exGleitVorab: int64 := 0;
     if exNi < 0 && self.impLstN > 0 {
       var exSaveS: pchar := self.src;
       var exSaveN: int64 := self.nodes;
@@ -7493,6 +7614,7 @@ self.irAliasRuf := 0;
             exLibVorabLen := exLl;
             exSigVorab    := ExtSigIvStreng(self.nodes, exS2);   // #2140, #3551: aus DERSELBEN Tabelle
             exSaetVorab   := self._irExternSaetze(ExtSigFind(ExtSigTab(self.nodes), exS2));
+            exGleitVorab  := self._irCbTextMaske(ExtSigFind(ExtSigTab(self.nodes), exS2));
             if exSigVorab < 0 {
               EPrintStr("codegen error: extern fn '"c); sys_write(2, fname as int64, fnlen);
               EPrintStrLn("' ohne Signaturtabelle (#3551)"c);
@@ -7518,6 +7640,7 @@ self.irAliasRuf := 0;
       // f64 in ein x-Register, waehrend der Callee d0 las.
       var exSig: int64 := 0;
       var exSaet: int64 := 0 - 1;   // #3551: Struct-Saetze (-1 = keine)
+      var exGleit: int64 := exGleitVorab;   // #3793
       if exLibVorab >= 0 {
         // Aus einem Import. exNi ist ein Index in DESSEN Knotentabelle und
         // darf hier nicht mehr gelesen werden — self.nodes ist laengst wieder
@@ -7535,6 +7658,7 @@ self.irAliasRuf := 0;
           exit(70);
         }
         exSaet      := self._irExternSaetze(ExtSigFind(ExtSigTab(self.nodes), exNi));
+        exGleit     := self._irCbTextMaske(ExtSigFind(ExtSigTab(self.nodes), exNi));
         var exLibPacked: int64 := self.nodeC3(exNi);
         var exLibOff: int64 := exLibPacked & 0xFFFFFFFF;
         exLibLen    := (exLibPacked >> 32) & 0xFFFFFFFF;
@@ -7546,6 +7670,7 @@ self.irAliasRuf := 0;
       // gingen nicht.
       var exB: int64 := self._irArgBlock(arg0, 0);
       self.irExFnMask := (exSig >> 1) & 0x7F;   // #3552: Bit 1+i der extern-Signatur, i < 7 (parser.lyx)
+      self.irExGleitMask := exGleit;
       var exArgCnt: int64 := self._irArgsLegen(arg0, exB, 0, self._callDeclNi(expr));
       // #3551: Hat der Aufruf Structs nach Wert, bekommt der Befehl den Satz-Blob
       // (STROFF, siehe _irExternSaetze). Eine Rueckgabe als Struct bekommt ihren
@@ -12201,6 +12326,8 @@ self.irAliasRuf := 0;
       _feld2DPruefe(self, r2J, self._feld2DRowM(r2F));
       var r2D: int64 := self.allocTemp();
       var r2T: int64 := self._inlLeafTyp(self._exprTypeNode(r2F));
+      var r2S: int64 := self._wertStructBytes(r2T);
+      if r2S > 0 { return self._inlElemAdr(r2Z, r2J, r2S); }   // #3797: Struct-Element = Adresse
       var r2A: int64 := self._inlSchmalArt(r2T);
       if r2A != 0 {
         self._inlLadeSchmal(r2D, self._inlElemAdr(r2Z, r2J, r2A & 255), r2A, self._tnIstF32(r2T));
@@ -12694,12 +12821,12 @@ self.irAliasRuf := 0;
         anz := anz * zM;
       }
       var ew: int64 := self._aggrElemBytes(self._inlLeafTyp(tn));
-      // #3588: [N][M] nur fuer Skalar-Elemente. Ein Strukturelement hat weder hier noch
-      // beim Zugriff eine Umsetzung (x86 meldet #2134); still falsche Bytes waeren schlimmer.
+      // #3588/#3797: [N][M] fuer Skalare und Wert-Structs; Klassen-Elemente haben keine
+      // Umsetzung, still falsche Bytes waeren schlimmer.
       if self.nodeKind(self.nodeC0(tn)) == NK_TYPE_ARRAY_FIXED {
         var leafT: int64 := self._inlLeafTyp(tn);
-        if leafT < 0 || self.nodeKind(leafT) != NK_TYPE_NAME || self._istSkalarTypName(leafT) == 0 {
-          EPrintStrLn("lyxc: [N][M]-Feld mit Nicht-Skalar-Elementen (Struktur) ist auf diesem Ziel nicht umgesetzt (#3588)"c);
+        if leafT < 0 || self.nodeKind(leafT) != NK_TYPE_NAME || (self._istSkalarTypName(leafT) == 0 && self._wertStructBytes(leafT) <= 0) {
+          EPrintStrLn("lyxc: [N][M]-Feld: Elementtyp ist weder Skalar noch Wert-Struct (#3588)"c);
           exit(1);
         }
       }
@@ -15027,7 +15154,16 @@ self.irAliasRuf := 0;
       if srcF64 == 0 {
         var d1: int64 := self.allocTemp();
         self.irAddInstrDirect(IRO_ITOF, d1, src, -1, 0);   // int → f64
-        return d1;
+        src := d1;
+      }
+      // #3786: `x as f32` rundet auf f32-Genauigkeit (intern weiter f64).
+      var tnG: int64 := self._genSubst(tt);
+      if self._istF32TypName(self.nodeSVal(tnG), self.nodeSLen(tnG), 0) != 0 {
+        var bits: int64 := self.allocTemp();
+        self.irAddInstrDirect(IRO_F64_ZU_F32, bits, src, -1, 0);
+        var rund: int64 := self.allocTemp();
+        self.irAddInstrDirect(IRO_F32_ZU_F64, rund, bits, -1, 0);
+        return rund;
       }
       return src;   // f64 → f64
     }
@@ -15997,12 +16133,30 @@ self.irAliasRuf := 0;
     self.arrFreiN += 1;
   }
 
-  // #3591: Schrittweite (Blockgroesse je Element) eines INLINE liegenden Elements einer
-  // methodlosen Klasse im dynamischen Array; 0, wenn die Elemente Zeiger sind.
+  // #3591/#3798: Schrittweite (Blockgroesse je Element) eines INLINE liegenden Elements
+  // ueber 8 Byte (methodlose Klasse oder Struct mit nur Grundtyp-Feldern) im
+  // dynamischen Array, auch ohne Startwert (push). Sonst 0: Laenge (cap + 2) * 8.
   fn _arrInlineSchritt(tn: int64): int64 {
     var st: int64 := self._arrStructElemGroesse(tn);
-    if st <= 8 || self._arrIstWertElem(tn) != 0 { return 0; }
+    if st <= 8 { return 0; }
+    if self._arrIstWertElem(tn) != 0 && self._nurSkalarFelder(self._arrElemTyp(tn)) == 0 { return 0; }
     return st;
+  }
+
+  // #3798: 1 = Struct aus der eigenen Unit mit nur eingebauten Grundtypen als Feldern
+  // (wie cg_structSelbstEnthalten): kein `a[i].f` liefert dann einen Zeiger in den Block.
+  fn _nurSkalarFelder(et: int64): int64 {
+    if et < 0 || self.nodeKind(et) != NK_TYPE_NAME { return 0; }
+    var d: int64 := self._findTypeDecl(self.nodeSVal(et), self.nodeSLen(et));
+    if d < 0 { return 0; }
+    var fd: int64 := self.nodeC0(d);
+    while fd >= 0 {
+      var ft: int64 := self.nodeC0(fd);
+      if ft < 0 || self.nodeKind(ft) != NK_TYPE_NAME || self.nodeC1(ft) >= 0
+         || self._skalarName(self.nodeSVal(ft), self.nodeSLen(ft)) == 0 { return 0; }
+      fd := self.nodeNext(fd);
+    }
+    return 1;
   }
 
   fn _arrIstWertElem(tn: int64): int64 {
@@ -16016,6 +16170,10 @@ self.irAliasRuf := 0;
   // ins Leere. Erlaubt: `nm[i].f`, `nm[i] := x`, `var z: K := nm[i]` (Kopie).
   // Wert-Structs bleiben wie bisher (#3589 kopiert sie beim Ruecklauf).
   fn _arrInlineFreiOk(tn: int64, nm: pchar, nl: int64): int64 {
+    // #3798: Wert-Struct > 8 Byte mit Aggregatfeld: Block bleibt (wie x86), statt
+    // ohne Entweich-Pruefung mit der Skalar-Laenge (cap + 2) * 8 teilweise zurueckzugehen.
+    var fEt: int64 := self._arrElemTyp(tn);
+    if self._arrStructElemGroesse(tn) > 8 && self._arrIstWertElem(tn) != 0 && self._nurSkalarFelder(fEt) == 0 { return 0; }
     if self._arrInlineSchritt(tn) == 0 { return 1; }
     if self.arrBody < 0 { return 0; }
     if self._arrInlineEntweicht(self.arrBody, nm, nl, 0) != 0 { return 0; }
@@ -16883,6 +17041,10 @@ self.irAliasRuf := 0;
           var tvCd: int64 := self._typeNodeToDecl(self._exprTypeNode(self.nodeC0(initExpr)));
           if tvCd >= 0 { tvRt := self._methodRetTypeIn(tvCd, self.nodeSVal(initExpr), self.nodeSLen(initExpr)); }
         }
+        else if self.nodeIVal(initExpr) == 3 {   // #3791: `super.M()` hat keinen Empfaenger -- M ab der Elternklasse
+          var tvSd: int64 := self._superElternDecl();
+          if tvSd >= 0 { tvRt := self._methodRetTypeIn(tvSd, self.nodeSVal(initExpr), self.nodeSLen(initExpr)); }
+        }
         if tvD < 0 && self.nodeIVal(initExpr) == 2 {   // #3511: aus anderer Unit
           tvTyp0 := self._genImpElem(initExpr, 0);
           tvTyp1 := self._genImpElem(initExpr, 1);
@@ -17517,10 +17679,15 @@ self.irAliasRuf := 0;
         // #3588: Elementtyp = Skalar der Zeile (nicht `[M]T`): nur der trägt Gleitkomma,
         // Schmal-Kürzung und Breite.
         var s2T: int64 := self._inlLeafTyp(self._exprTypeNode(self._feld2DFeld(target)));
-        valTemp := self._nachGleit(valTemp, val, self._tnGleit(s2T));
-        valTemp := self._elemKuerzenT(valTemp, s2T, val);
+        var s2S: int64 := self._wertStructBytes(s2T);
+        if s2S == 0 {
+          valTemp := self._nachGleit(valTemp, val, self._tnGleit(s2T));
+          valTemp := self._elemKuerzenT(valTemp, s2T, val);
+        }
         var s2A: int64 := self._inlSchmalArt(s2T);
-        if s2A != 0 {
+        if s2S > 0 {   // #3797: Struct-Element wird kopiert
+          self._structKopieNach(self._inlElemAdr(s2Z, s2J, s2S), valTemp, s2S);
+        } else if s2A != 0 {
           self._inlSpeicherSchmal(valTemp, self._inlElemAdr(s2Z, s2J, s2A & 255), s2A, self._tnIstF32(s2T));
         } else {
           self.irAddInstrDirect(IRO_STORE_IDX, s2J, valTemp, s2Z, self._idxBreiteTyp(s2T));
@@ -17812,7 +17979,9 @@ self.irAliasRuf := 0;
     if tn >= 0 {
       if self._istKopfArray(tn) == 0 { return 0; }
       if self._idxBreiteTyp(self._arrElemTyp(tn)) != 0 { return 0; }   // schmale Slots: Laenge stimmt nicht
-      if self._wertStructBytes(self._arrElemTyp(tn)) > 8 { return 0; }
+      // #3798: Wert-Structs > 8 Byte nur mit rein skalaren Feldern (wie x86).
+      var fEt: int64 := self._arrElemTyp(tn);
+      if self._wertStructBytes(fEt) > 8 && self._nurSkalarFelder(fEt) == 0 { return 0; }
     }
     return 1;
   }
@@ -20577,41 +20746,6 @@ self.irAliasRuf := 0;
     // Emit: tmp = load objTemp[0]  (VMT pointer)
     // Emit: methodPtr = load tmp[methodOffset * 8]
     // Emit: call methodPtr(objTemp, args...)
-    return dest;
-  }
-  
-  // Static method call (no VMT lookup)
-  fn lowerStaticCall(expr: int64): int64 {
-    // Function name is in C0
-    var funcNameOff: int64 := self.nodeIVal(self.nodeC0(expr));
-    
-    // Arguments in C1
-    var curArg: int64 := self.nodeC1(expr);
-    while (curArg >= 0) {
-      self.lowerExpr(curArg);
-      curArg := self.nodeNext(curArg);
-    }
-    
-    var dest: int64 := self.allocTemp();
-    
-    // Emit: call funcName(objTemp, args...)
-    return dest;
-  }
-  
-  // super.method() call
-  fn lowerSuperCall(expr: int64): int64 {
-    // Similar to static call but uses parent class VMT
-    var methodOffset: int64 := self.nodeIVal(self.nodeC0(expr));
-    
-    var curArg: int64 := self.nodeC1(expr);
-    while (curArg >= 0) {
-      self.lowerExpr(curArg);
-      curArg := self.nodeNext(curArg);
-    }
-    
-    var dest: int64 := self.allocTemp();
-    
-    // Emit: call parentVMT[methodOffset](self, args...)
     return dest;
   }
   
@@ -25036,7 +25170,21 @@ self.irAliasRuf := 0;
     self.irAddInstrDirect(IRO_STORE_IDX, i1, nT, p, 0);
   }
 
+  // #3787: je Aufrufknoten gemerkt -- a.M().M() stieg sonst an jedem Glied die
+  // ganze Empfaengerkette ab (mit je einer Typsuche ueber alle Knoten).
   fn _exprTypeNode(nd: int64): int64 {
+    if nd < 0 || self.nodeKind(nd) != NK_CALL { return self._exprTypeNodeRoh(nd); }
+    var e: int64 := self._memoPlatz(nd);
+    var ep: int64 := self.memoEpoche + 1;
+    if peek64(e) == ep { return peek64(e + 8); }
+    var v: int64 := self._exprTypeNodeRoh(nd);
+    e := self.memoTab + nd * 16;
+    poke64(e, ep);
+    poke64(e + 8, v);
+    return v;
+  }
+
+  fn _exprTypeNodeRoh(nd: int64): int64 {
     if nd < 0 { return 0 - 1; }
     var k: int64 := self.nodeKind(nd);
     if k == NK_NOT_NULL { return self._exprTypeNode(self.nodeC0(nd)); }   // #2830

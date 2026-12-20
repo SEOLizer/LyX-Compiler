@@ -1,0 +1,813 @@
+// std/f128.lyx — IEEE 754 binary128 in Software (#2888, Stufe 1)
+//
+// 1 Vorzeichen, 15 Exponentenbits, 112 Mantissenbits (113 wirksam). Ein Wert
+// sind 16 Byte beim Aufrufer: lo bei +0, hi bei +8 (Layout von __float128 auf
+// little-endian). Uebergabe ueber Adressen wie in std.i128; `out` darf einer
+// der Operanden sein.
+//
+// Gerechnet wird ganzzahlig, gerundet an genau EINER Stelle (_packe): zur
+// naechsten geraden Zahl. Die Verfahren sind die von std.fma, aber auf 256 Bit:
+// das Produkt zweier 113-Bit-Mantissen hat 226 Bit und passt nicht in dessen
+// 192-Bit-Werk.
+//
+// NaN: jede Operation liefert dasselbe stille NaN (0x7FFF8000...0), Nutzlast
+// und Vorzeichen werden nicht durchgereicht. Keine Ausnahmeflags, kein anderer
+// Rundungsmodus (#2867).
+//
+// Nicht wiedereintrittsfaehig (globale Kratzbereiche).
+
+@description("IEEE 754 binary128 in software: add, sub, mul, div, sqrt, compare, exact decimal conversion")
+@author("Andreas Röne")
+@copyright("2026 Andreas Röne")
+unit std.f128;
+
+import std.alloc;
+import std.i128;
+
+// ── 256-Bit-Werk: vier int64-Bitmuster, Wort 0 ist das niedrigste ────────────
+
+var _f1Buf: int64 := 0;
+
+// Kratzbereiche: A(0) B(32) R(64) T(96) V(128) und 16 Byte fuer f64-Bits.
+fn _k(): int64 {
+  if (_f1Buf == 0) { _f1Buf := alloc(192); }
+  return _f1Buf;
+}
+
+fn _shru(x: int64, n: int64): int64 {
+  if (n <= 0) { return x; }
+  if (n >= 64) { return 0; }
+  var t: int64 := (x >> 1) & 9223372036854775807;
+  return t >> (n - 1);
+}
+
+fn _ult(a: int64, b: int64): bool {
+  var sb: int64 := 1 << 63;
+  return (a ^ sb) < (b ^ sb);
+}
+
+fn _g(w: int64, i: int64): int64 { return peek64(w + i * 8); }
+fn _s(w: int64, i: int64, v: int64): void { poke64(w + i * 8, v); }
+
+fn wSet(w: int64, w1: int64, w0: int64): void {
+  _s(w, 0, w0); _s(w, 1, w1); _s(w, 2, 0); _s(w, 3, 0);
+}
+
+fn wCopy(d: int64, a: int64): void {
+  var i: int64 := 0;
+  while (i < 4) { _s(d, i, _g(a, i)); i := i + 1; }
+}
+
+fn wNull(w: int64): bool {
+  return (_g(w, 0) | _g(w, 1) | _g(w, 2) | _g(w, 3)) == 0;
+}
+
+// Addiert v ab Wort i, mit Uebertrag nach oben.
+fn wAddWort(w: int64, i: int64, v: int64): void {
+  var k: int64 := i;
+  var u: int64 := v;
+  while (k < 4 && u != 0) {
+    var alt: int64 := _g(w, k);
+    var neu: int64 := alt + u;
+    _s(w, k, neu);
+    u := 0;
+    if (_ult(neu, alt)) { u := 1; }
+    k := k + 1;
+  }
+}
+
+fn wAdd(d: int64, a: int64): void {
+  var i: int64 := 0;
+  while (i < 4) { wAddWort(d, i, _g(a, i)); i := i + 1; }
+}
+
+// d := d - a, Vorbedingung d >= a.
+fn wSub(d: int64, a: int64): void {
+  var borg: int64 := 0;
+  var i: int64 := 0;
+  while (i < 4) {
+    var x: int64 := _g(d, i);
+    var y: int64 := _g(a, i);
+    var neu: int64 := x - y - borg;
+    if (_ult(x, y) || (x == y && borg != 0)) { borg := 1; } else { borg := 0; }
+    _s(d, i, neu);
+    i := i + 1;
+  }
+}
+
+fn wKleiner(a: int64, b: int64): bool {
+  var i: int64 := 3;
+  while (i >= 0) {
+    if (_g(a, i) != _g(b, i)) { return _ult(_g(a, i), _g(b, i)); }
+    i := i - 1;
+  }
+  return false;
+}
+
+fn wShl(w: int64, n: int64): void {
+  var ganz: int64 := n >> 6;
+  var r: int64 := n & 63;
+  var i: int64 := 3;
+  while (i >= 0) {
+    var v: int64 := 0;
+    if (i - ganz >= 0) { v := _g(w, i - ganz) << r; }
+    if (r != 0 && i - ganz - 1 >= 0) { v := v | _shru(_g(w, i - ganz - 1), 64 - r); }
+    _s(w, i, v);
+    i := i - 1;
+  }
+}
+
+// Rechts um n; true, wenn dabei gesetzte Bits herausfallen.
+fn wShr(w: int64, n: int64): bool {
+  if (n <= 0) { return false; }
+  if (n >= 256) {
+    var rest: bool := !wNull(w);
+    wSet(w, 0, 0);
+    return rest;
+  }
+  var ganz: int64 := n >> 6;
+  var r: int64 := n & 63;
+  var raus: int64 := 0;
+  var i: int64 := 0;
+  while (i < ganz) { raus := raus | _g(w, i); i := i + 1; }
+  if (r != 0) { raus := raus | (_g(w, ganz) & ((1 << r) - 1)); }
+  i := 0;
+  while (i < 4) {
+    var v: int64 := 0;
+    if (i + ganz < 4) { v := _shru(_g(w, i + ganz), r); }
+    if (r != 0 && i + ganz + 1 < 4) { v := v | (_g(w, i + ganz + 1) << (64 - r)); }
+    _s(w, i, v);
+    i := i + 1;
+  }
+  return raus != 0;
+}
+
+fn wBit(w: int64, i: int64): int64 {
+  return _shru(_g(w, i >> 6), i & 63) & 1;
+}
+
+// Index des hoechsten gesetzten Bits, -1 wenn null.
+fn wTop(w: int64): int64 {
+  var i: int64 := 3;
+  while (i >= 0) {
+    var v: int64 := _g(w, i);
+    if (v != 0) {
+      var b: int64 := 63;
+      while ((_shru(v, b) & 1) == 0) { b := b - 1; }
+      return i * 64 + b;
+    }
+    i := i - 1;
+  }
+  return 0 - 1;
+}
+
+// ── die eine Rundung ─────────────────────────────────────────────────────────
+
+// Der Wert ist (-1)^sign * (w + Rest) * 2^exp2 mit 0 <= Rest < 1, Rest != 0
+// genau wenn `klebe`. Ergebnis im Format mit p wirksamen Mantissenbits und
+// eb Exponentenbits als Bitmuster nach w. w wird ueberschrieben.
+fn _packe(w: int64, sign: int64, exp2: int64, klebe: bool, p: int64, eb: int64): void {
+  var bias: int64 := (1 << (eb - 1)) - 1;
+  var emin: int64 := 1 - bias;
+  var maxFeld: int64 := (1 << eb) - 1;
+  var top: int64 := wTop(w);
+  if (top >= 0) {
+    var e: int64 := top + exp2;
+    if (e < emin) { e := emin; }
+    var shift: int64 := e - (p - 1) - exp2;
+    var rbit: int64 := 0;
+    var rest: bool := klebe;
+    if (shift > 0) {
+      if (shift <= 256) { rbit := wBit(w, shift - 1); }
+      var unter: int64 := _k() + 96;
+      wCopy(unter, w);
+      // alles unter dem Rundungsbit
+      if (shift <= 256) {
+        wShl(unter, 257 - shift);
+        if (!wNull(unter)) { rest := true; }
+      } else {
+        rest := true;
+      }
+      wShr(w, shift);
+    } else {
+      wShl(w, 0 - shift);
+    }
+    if (rbit != 0 && (rest || (_g(w, 0) & 1) != 0)) { wAddWort(w, 0, 1); }
+    var basis: int64 := e - emin;
+    if (basis >= maxFeld - 1) {
+      wSet(w, 0, maxFeld);
+      wShl(w, p - 1);
+    } else {
+      // Das Fuehrungsbit zaehlt im Exponentenfeld als 1; ein Rundungsuebertrag
+      // (auch von subnormal nach normal) laeuft von selbst richtig hoch.
+      var feld: int64 := _k() + 96;
+      wSet(feld, 0, basis);
+      wShl(feld, p - 1);
+      wAdd(w, feld);
+      wSet(feld, 0, maxFeld);
+      wShl(feld, p - 1);
+      if (!wKleiner(w, feld)) { wCopy(w, feld); }
+    }
+  }
+  if (sign != 0) {
+    var vz: int64 := _k() + 96;
+    wSet(vz, 0, 1);
+    wShl(vz, p - 1 + eb);
+    wAdd(w, vz);
+  }
+}
+
+// ── Zerlegen ─────────────────────────────────────────────────────────────────
+
+fn _feld(x: int64): int64 { return _shru(peek64(x + 8), 48) & 32767; }
+fn _hiM(x: int64): int64 { return peek64(x + 8) & 281474976710655; }      // 2^48-1
+
+pub fn F128SignBit(x: int64): bool { return peek64(x + 8) < 0; }
+pub fn F128IsNaN(x: int64): bool { return _feld(x) == 32767 && (_hiM(x) | peek64(x)) != 0; }
+pub fn F128IsInf(x: int64): bool { return _feld(x) == 32767 && (_hiM(x) | peek64(x)) == 0; }
+pub fn F128IsZero(x: int64): bool { return _feld(x) == 0 && (_hiM(x) | peek64(x)) == 0; }
+pub fn F128IsSubnormal(x: int64): bool { return _feld(x) == 0 && (_hiM(x) | peek64(x)) != 0; }
+
+fn _sign(x: int64): int64 { return _shru(peek64(x + 8), 63); }
+
+// Mantisse eines endlichen Werts nach w; Rueckgabe: Gewicht ihres Bits 0.
+fn _mant(x: int64, w: int64): int64 {
+  var f: int64 := _feld(x);
+  var hi: int64 := _hiM(x);
+  if (f == 0) { f := 1; } else { hi := hi | (1 << 48); }
+  wSet(w, hi, peek64(x));
+  return f - 16383 - 112;
+}
+
+// Fuehrungsbit auf 112 schieben (w != 0), Exponent nachfuehren.
+fn _normiere(w: int64, e: int64): int64 {
+  var s: int64 := 112 - wTop(w);
+  wShl(w, s);
+  return e - s;
+}
+
+fn _aus(out: int64, w: int64): void {
+  poke64(out, _g(w, 0));
+  poke64(out + 8, _g(w, 1));
+}
+
+fn _setze(out: int64, hi: int64): void {
+  poke64(out, 0);
+  poke64(out + 8, hi);
+}
+
+fn _nan(out: int64): void { _setze(out, 9223231299366420480); }          // 0x7FFF8<<44
+fn _inf(out: int64, sign: int64): void { _setze(out, 9223090561878065152 | (sign << 63)); }
+fn _null(out: int64, sign: int64): void { _setze(out, sign << 63); }
+
+pub fn F128Copy(a: int64, out: int64): void {
+  poke64(out, peek64(a));
+  poke64(out + 8, peek64(a + 8));
+}
+
+pub fn F128Neg(a: int64, out: int64): void {
+  poke64(out, peek64(a));
+  poke64(out + 8, peek64(a + 8) ^ (1 << 63));
+}
+
+pub fn F128Abs(a: int64, out: int64): void {
+  poke64(out, peek64(a));
+  poke64(out + 8, peek64(a + 8) & 9223372036854775807);
+}
+
+// ── Grundrechnung ────────────────────────────────────────────────────────────
+
+fn _addiere(a: int64, b: int64, out: int64, bNeg: int64): void {
+  if (F128IsNaN(a) || F128IsNaN(b)) { _nan(out); return; }
+  var sa: int64 := _sign(a);
+  var sb: int64 := _sign(b) ^ bNeg;
+  if (F128IsInf(a)) {
+    if (F128IsInf(b) && sa != sb) { _nan(out); return; }
+    _inf(out, sa);
+    return;
+  }
+  if (F128IsInf(b)) { _inf(out, sb); return; }
+
+  var wa: int64 := _k();
+  var wb: int64 := _k() + 32;
+  var ea: int64 := _mant(a, wa);
+  var eb: int64 := _mant(b, wb);
+  if (ea < eb) {
+    var tw: int64 := wa; wa := wb; wb := tw;
+    var te: int64 := ea; ea := eb; eb := te;
+    var ts: int64 := sa; sa := sb; sb := ts;
+  }
+  // Der groessere Exponent nach Bit 130+: Platz fuer den Uebertrag oben und
+  // fuer den anderen Summanden unten.
+  wShl(wa, 130);
+  var d: int64 := ea - eb;
+  var klebe: bool := false;
+  if (d <= 130) { wShl(wb, 130 - d); }
+  else { klebe := wShr(wb, d - 130); }
+
+  if (sa == sb) {
+    wAdd(wa, wb);
+  } else {
+    if (wKleiner(wa, wb)) {
+      var tw2: int64 := wa; wa := wb; wb := tw2;
+      sa := sb;
+    }
+    wSub(wa, wb);
+    if (klebe) {
+      // wahrer Wert = wa - (wb + Rest) = (wa - wb - 1) + (1 - Rest)
+      var eins: int64 := _k() + 96;
+      wSet(eins, 0, 1);
+      wSub(wa, eins);
+    }
+    if (wNull(wa) && !klebe) { _null(out, 0); return; }     // x + (-x) = +0
+  }
+  _packe(wa, sa, ea - 130, klebe, 113, 15);
+  _aus(out, wa);
+}
+
+pub fn F128Add(a: int64, b: int64, out: int64): void { _addiere(a, b, out, 0); }
+pub fn F128Sub(a: int64, b: int64, out: int64): void { _addiere(a, b, out, 1); }
+
+pub fn F128Mul(a: int64, b: int64, out: int64): void {
+  if (F128IsNaN(a) || F128IsNaN(b)) { _nan(out); return; }
+  var s: int64 := _sign(a) ^ _sign(b);
+  if (F128IsInf(a) || F128IsInf(b)) {
+    if (F128IsZero(a) || F128IsZero(b)) { _nan(out); return; }
+    _inf(out, s);
+    return;
+  }
+  var wa: int64 := _k();
+  var wb: int64 := _k() + 32;
+  var r: int64 := _k() + 64;
+  var e: int64 := _mant(a, wa);
+  e := e + _mant(b, wb);
+  wSet(r, 0, 0);
+  var i: int64 := 0;
+  while (i < 2) {
+    var j: int64 := 0;
+    while (j < 2) {
+      var x: int64 := _g(wa, i);
+      var y: int64 := _g(wb, j);
+      wAddWort(r, i + j, x * y);
+      wAddWort(r, i + j + 1, I128MulHiU(x, y));
+      j := j + 1;
+    }
+    i := i + 1;
+  }
+  if (wNull(r)) { _null(out, s); return; }
+  _packe(r, s, e, false, 113, 15);
+  _aus(out, r);
+}
+
+// Schriftliche Division, ein Bit je Schritt: fest 117 Schritte.
+pub fn F128Div(a: int64, b: int64, out: int64): void {
+  if (F128IsNaN(a) || F128IsNaN(b)) { _nan(out); return; }
+  var s: int64 := _sign(a) ^ _sign(b);
+  if (F128IsInf(a)) {
+    if (F128IsInf(b)) { _nan(out); return; }
+    _inf(out, s);
+    return;
+  }
+  if (F128IsInf(b)) { _null(out, s); return; }
+  if (F128IsZero(b)) {
+    if (F128IsZero(a)) { _nan(out); return; }
+    _inf(out, s);
+    return;
+  }
+  if (F128IsZero(a)) { _null(out, s); return; }
+
+  var rest: int64 := _k();
+  var nenner: int64 := _k() + 32;
+  var q: int64 := _k() + 64;
+  var ea: int64 := _mant(a, rest);
+  var eb: int64 := _mant(b, nenner);
+  ea := _normiere(rest, ea);
+  eb := _normiere(nenner, eb);
+  wSet(q, 0, 0);
+  var i: int64 := 0;
+  while (i < 117) {
+    wShl(q, 1);
+    if (!wKleiner(rest, nenner)) {
+      wSub(rest, nenner);
+      wAddWort(q, 0, 1);
+    }
+    wShl(rest, 1);
+    i := i + 1;
+  }
+  _packe(q, s, ea - eb - 116, !wNull(rest), 113, 15);
+  _aus(out, q);
+}
+
+// Ziffernweise Wurzel (ein Ergebnisbit je Bitpaar), fest 128 Schritte.
+pub fn F128Sqrt(a: int64, out: int64): void {
+  if (F128IsNaN(a)) { _nan(out); return; }
+  if (F128IsZero(a)) { F128Copy(a, out); return; }           // sqrt(-0) = -0
+  if (F128SignBit(a)) { _nan(out); return; }
+  if (F128IsInf(a)) { _inf(out, 0); return; }
+
+  var n: int64 := _k();
+  var rest: int64 := _k() + 32;
+  var res: int64 := _k() + 64;
+  var probe: int64 := _k() + 128;
+  var e: int64 := _mant(a, n);
+  e := _normiere(n, e);
+  if ((e & 1) != 0) { wShl(n, 1); e := e - 1; }
+  wShl(n, 120);
+  wSet(rest, 0, 0);
+  wSet(res, 0, 0);
+  var i: int64 := 127;
+  while (i >= 0) {
+    wShl(rest, 2);
+    wAddWort(rest, 0, wBit(n, 2 * i + 1) * 2 + wBit(n, 2 * i));
+    wCopy(probe, res);
+    wShl(probe, 2);
+    wAddWort(probe, 0, 1);
+    wShl(res, 1);
+    if (!wKleiner(rest, probe)) {
+      wSub(rest, probe);
+      wAddWort(res, 0, 1);
+    }
+    i := i - 1;
+  }
+  _packe(res, 0, (e >> 1) - 60, !wNull(rest), 113, 15);
+  _aus(out, res);
+}
+
+// ── Vergleich ────────────────────────────────────────────────────────────────
+
+// totalOrder nach IEEE 754: -NaN < -inf < ... < -0 < +0 < ... < inf < NaN
+pub fn F128TotalOrder(a: int64, b: int64): int64 {
+  var sa: int64 := _sign(a);
+  var sb: int64 := _sign(b);
+  if (sa != sb) {
+    if (sa != 0) { return 0 - 1; }
+    return 1;
+  }
+  var ah: int64 := peek64(a + 8);
+  var bh: int64 := peek64(b + 8);
+  var al: int64 := peek64(a);
+  var bl: int64 := peek64(b);
+  if (ah == bh && al == bl) { return 0; }
+  var kleiner: bool := _ult(al, bl);
+  if (ah != bh) { kleiner := _ult(ah, bh); }
+  if (sa != 0) { kleiner := !kleiner; }
+  if (kleiner) { return 0 - 1; }
+  return 1;
+}
+
+// wie FeqCompare: -1, 0, 1; NaN gegen NaN 0, NaN gegen Zahl 2; -0 == +0.
+pub fn F128Compare(a: int64, b: int64): int64 {
+  if (F128IsNaN(a)) {
+    if (F128IsNaN(b)) { return 0; }
+    return 2;
+  }
+  if (F128IsNaN(b)) { return 2; }
+  if (F128IsZero(a) && F128IsZero(b)) { return 0; }
+  return F128TotalOrder(a, b);
+}
+
+// ── f64 ──────────────────────────────────────────────────────────────────────
+
+// Aus dem Bitmuster, damit auch Ziele ohne FPU herankommen.
+pub fn F128FromF64Bits(bits: int64, out: int64): void {
+  var s: int64 := _shru(bits, 63);
+  var f: int64 := _shru(bits, 52) & 2047;
+  var m: int64 := bits & 4503599627370495;
+  if (f == 2047) {
+    if (m != 0) { _nan(out); return; }
+    _inf(out, s);
+    return;
+  }
+  if (f == 0) { f := 1; } else { m := m | (1 << 52); }
+  var w: int64 := _k();
+  wSet(w, 0, m);
+  _packe(w, s, f - 1075, false, 113, 15);
+  _aus(out, w);
+}
+
+pub fn F128ToF64Bits(a: int64): int64 {
+  if (F128IsNaN(a)) { return 9221120237041090560; }
+  if (F128IsInf(a)) { return 9218868437227405312 | (_sign(a) << 63); }
+  var w: int64 := _k();
+  var e: int64 := _mant(a, w);
+  if (wNull(w)) { return _sign(a) << 63; }
+  _packe(w, _sign(a), e, false, 53, 11);
+  return _g(w, 0);
+}
+
+pub fn F128FromF64(x: f64, out: int64): void {
+  var p: int64 := _k() + 160;
+  pokef64(p, x);
+  F128FromF64Bits(peek64(p), out);
+}
+
+pub fn F128ToF64(a: int64): f64 {
+  var b: int64 := F128ToF64Bits(a);
+  var p: int64 := _k() + 160;
+  poke64(p, b);
+  return peekf64(p);
+}
+
+// ── Dezimaltext: exakt ueber eine kleine Langzahl (32-Bit-Glieder) ───────────
+
+con _BN_MAX: int64 := 4096;            // 131072 Bit
+con _ZIFFERN_MAX: int64 := 12000;      // mehr braucht keine Rundung auf 113 Bit
+var _bn: int64 := 0;
+var _bnN: int64 := 0;
+
+fn bnStart(): void {
+  if (_bn == 0) { _bn := alloc(_BN_MAX * 8); }
+  _bnN := 0;
+}
+
+// bn := bn * m + a, m und a unter 2^31
+fn bnMulAdd(m: int64, a: int64): void {
+  var trag: int64 := a;
+  var i: int64 := 0;
+  while (i < _bnN) {
+    var t: int64 := peek64(_bn + i * 8) * m + trag;
+    poke64(_bn + i * 8, t & 4294967295);
+    trag := t >> 32;
+    i := i + 1;
+  }
+  while (trag != 0) {
+    if (_bnN >= _BN_MAX) { panic("std.f128: Langzahl zu klein"c); }
+    poke64(_bn + _bnN * 8, trag & 4294967295);
+    _bnN := _bnN + 1;
+    trag := trag >> 32;
+  }
+}
+
+// bn := bn / d, Rueckgabe Rest; d unter 2^31
+fn bnDiv(d: int64): int64 {
+  var r: int64 := 0;
+  var i: int64 := _bnN - 1;
+  while (i >= 0) {
+    var t: int64 := (r << 32) | peek64(_bn + i * 8);
+    poke64(_bn + i * 8, t / d);
+    r := t % d;
+    i := i - 1;
+  }
+  while (_bnN > 0 && peek64(_bn + (_bnN - 1) * 8) == 0) { _bnN := _bnN - 1; }
+  return r;
+}
+
+fn bnBits(): int64 {
+  if (_bnN == 0) { return 0; }
+  var v: int64 := peek64(_bn + (_bnN - 1) * 8);
+  var n: int64 := 0;
+  while (v != 0) { v := v >> 1; n := n + 1; }
+  return (_bnN - 1) * 32 + n;
+}
+
+fn bnShl(n: int64): void {
+  var k: int64 := n;
+  while (k >= 30) { bnMulAdd(1073741824, 0); k := k - 30; }
+  if (k > 0) { bnMulAdd(1 << k, 0); }
+}
+
+// Die obersten 240 Bit (oder alle) nach w; Rueckgabe: Zahl der darunter
+// liegenden Bits. _bnKlebe meldet, ob dort etwas steht.
+var _bnKlebe: bool := false;
+
+fn bnNachW(w: int64): int64 {
+  var ab: int64 := bnBits() - 240;
+  if (ab < 0) { ab := 0; }
+  wSet(w, 0, 0);
+  _bnKlebe := false;
+  var teil: int64 := _k() + 96;
+  var i: int64 := 0;
+  while (i < _bnN) {
+    var v: int64 := peek64(_bn + i * 8);
+    var pos: int64 := i * 32 - ab;
+    if (pos >= 0) {
+      wSet(teil, 0, v);
+      wShl(teil, pos);
+      wAdd(w, teil);
+    } else if (pos > 0 - 32) {
+      var weg: int64 := 0 - pos;
+      if ((v & ((1 << weg) - 1)) != 0) { _bnKlebe := true; }
+      wSet(teil, 0, v >> weg);
+      wAdd(w, teil);
+    } else {
+      if (v != 0) { _bnKlebe := true; }
+    }
+    i := i + 1;
+  }
+  return ab;
+}
+
+// Vergleicht ab s+i ohne Gross-/Kleinschreibung mit `wort` samt Ende.
+fn _ist(s: int64, wort: pchar): bool {
+  var i: int64 := 0;
+  var w: int64 := wort as int64;
+  var c: int64 := 1;
+  while (c != 0) {
+    c := peek8(s + i);
+    if (c >= 65 && c <= 90) { c := c + 32; }
+    if (c != peek8(w + i)) { return false; }
+    i := i + 1;
+  }
+  return true;
+}
+
+// [+-] ( Ziffern [. Ziffern] [e [+-] Ziffern] | inf | nan ), korrekt gerundet.
+// false bei allem anderen; out bleibt dann unberuehrt.
+pub fn F128FromStr(s: pchar, out: int64): bool {
+  if (s == 0) { return false; }
+  var p: int64 := s as int64;
+  var neg: int64 := 0;
+  if (peek8(p) == 45) { neg := 1; p := p + 1; }
+  else if (peek8(p) == 43) { p := p + 1; }
+  if (_ist(p, "inf"c)) { _inf(out, neg); return true; }
+  if (_ist(p, "nan"c)) { _nan(out); return true; }
+
+  bnStart();
+  var gesehen: bool := false;
+  var punkt: bool := false;
+  var klebe: bool := false;
+  var zahl: int64 := 0;               // uebernommene Ziffern ab der ersten != 0
+  var k: int64 := 0;                  // Zehnerexponent
+  var c: int64 := peek8(p);
+  while ((c >= 48 && c <= 57) || (c == 46 && !punkt)) {
+    if (c == 46) { punkt := true; }
+    else {
+      gesehen := true;
+      if (punkt) { k := k - 1; }
+      if (zahl < _ZIFFERN_MAX) {
+        if (zahl > 0 || c != 48) {
+          bnMulAdd(10, c - 48);
+          zahl := zahl + 1;
+        }
+      } else {
+        k := k + 1;
+        if (c != 48) { klebe := true; }
+      }
+    }
+    p := p + 1;
+    c := peek8(p);
+  }
+  if (!gesehen) { return false; }
+  if (c == 101 || c == 69) {
+    p := p + 1;
+    var eneg: bool := false;
+    if (peek8(p) == 45) { eneg := true; p := p + 1; }
+    else if (peek8(p) == 43) { p := p + 1; }
+    c := peek8(p);
+    if (c < 48 || c > 57) { return false; }
+    var e: int64 := 0;
+    while (c >= 48 && c <= 57) {
+      if (e < 100000000) { e := e * 10 + c - 48; }
+      p := p + 1;
+      c := peek8(p);
+    }
+    if (eneg) { k := k - e; } else { k := k + e; }
+  }
+  if (c != 0) { return false; }
+
+  if (zahl == 0) { _null(out, neg); return true; }
+  if (zahl + k > 5000) { _inf(out, neg); return true; }
+  if (zahl + k < 0 - 5000) { _null(out, neg); return true; }
+
+  var w: int64 := _k();
+  var exp2: int64 := 0;
+  if (k >= 0) {
+    var i: int64 := 0;
+    while (i < k) { bnMulAdd(10, 0); i := i + 1; }
+  } else {
+    // D / 10^m = (D << sh) / 5^m * 2^(-sh-m), mit mindestens 130 Quotientbits
+    var m: int64 := 0 - k;
+    var sh: int64 := m * 233 / 100 + 140 - bnBits();
+    if (sh < 0) { sh := 0; }
+    bnShl(sh);
+    var rest: int64 := m;
+    while (rest >= 13) {
+      if (bnDiv(1220703125) != 0) { klebe := true; }     // 5^13
+      rest := rest - 13;
+    }
+    while (rest > 0) {
+      if (bnDiv(5) != 0) { klebe := true; }
+      rest := rest - 1;
+    }
+    exp2 := 0 - sh - m;
+  }
+  exp2 := exp2 + bnNachW(w);
+  if (_bnKlebe) { klebe := true; }
+  _packe(w, neg, exp2, klebe, 113, 15);
+  _aus(out, w);
+  return true;
+}
+
+fn _kopiere(buf: int64, pos: int64, s: pchar): int64 {
+  var i: int64 := 0;
+  var q: int64 := s as int64;
+  while (peek8(q + i) != 0) {
+    poke8(buf + pos + i, peek8(q + i));
+    i := i + 1;
+  }
+  poke8(buf + pos + i, 0);
+  return pos + i;
+}
+
+// Wie "%.35Qe" von libquadmath: 36 signifikante Stellen (genug fuer den
+// bitgleichen Rundlauf), exakt gerundet, Haelfte zur geraden Ziffer.
+// buf braucht 48 Byte; Rueckgabe: Laenge ohne NUL, -1 wenn buf zu klein.
+pub fn F128ToStr(x: int64, buf: int64, bufLen: int64): int64 {
+  if (bufLen < 48) { return 0 - 1; }
+  if (F128IsNaN(x)) { return _kopiere(buf, 0, "nan"c); }
+  var pos: int64 := 0;
+  if (F128SignBit(x)) { poke8(buf, 45); pos := 1; }
+  if (F128IsInf(x)) { return _kopiere(buf, pos, "inf"c); }
+
+  var w: int64 := _k();
+  var e: int64 := _mant(x, w);
+
+  // x = bn * 10^zehn, exakt: M*2^e = (M*5^-e) * 10^e fuer e < 0
+  bnStart();
+  var i: int64 := 112;
+  while (i >= 0) {
+    bnMulAdd(2, wBit(w, i));
+    i := i - 1;
+  }
+  var zehn: int64 := 0;
+  if (_bnN != 0) {
+    if (e >= 0) {
+      bnShl(e);
+    } else {
+      var m: int64 := 0 - e;
+      while (m >= 13) { bnMulAdd(1220703125, 0); m := m - 13; }
+      while (m > 0) { bnMulAdd(5, 0); m := m - 1; }
+      zehn := e;
+    }
+  }
+
+  // Dezimalziffern, niederwertigste zuerst
+  var dz: int64 := alloc(16384);
+  var n: int64 := 0;
+  while (_bnN != 0) {
+    var r: int64 := bnDiv(1000000000);
+    var j: int64 := 0;
+    while (j < 9) {
+      poke8(dz + n, r % 10);
+      r := r / 10;
+      n := n + 1;
+      j := j + 1;
+    }
+  }
+  while (n > 0 && peek8(dz + n - 1) == 0) { n := n - 1; }
+
+  var kopf: int64 := alloc(48);             // 36 Ziffern, vorderste zuerst
+  i := 0;
+  while (i < 36) {
+    var z: int64 := 0;
+    if (n - 1 - i >= 0) { z := peek8(dz + n - 1 - i); }
+    poke8(kopf + i, z);
+    i := i + 1;
+  }
+  var dexp: int64 := 0;
+  if (n > 0) { dexp := n - 1 + zehn; }
+
+  if (n > 36) {
+    var erste: int64 := peek8(dz + n - 37);
+    var unten: bool := false;
+    i := 0;
+    while (i < n - 37) {
+      if (peek8(dz + i) != 0) { unten := true; }
+      i := i + 1;
+    }
+    if (erste > 5 || (erste == 5 && (unten || (peek8(kopf + 35) & 1) != 0))) {
+      i := 35;
+      while (i >= 0 && peek8(kopf + i) == 9) { poke8(kopf + i, 0); i := i - 1; }
+      if (i >= 0) { poke8(kopf + i, peek8(kopf + i) + 1); }
+      else { poke8(kopf, 1); dexp := dexp + 1; }
+    }
+  }
+
+  poke8(buf + pos, 48 + peek8(kopf));
+  pos := pos + 1;
+  poke8(buf + pos, 46);
+  pos := pos + 1;
+  i := 1;
+  while (i < 36) {
+    poke8(buf + pos, 48 + peek8(kopf + i));
+    pos := pos + 1;
+    i := i + 1;
+  }
+  poke8(buf + pos, 101);
+  pos := pos + 1;
+  if (dexp < 0) { poke8(buf + pos, 45); dexp := 0 - dexp; }
+  else { poke8(buf + pos, 43); }
+  pos := pos + 1;
+  var teiler: int64 := 1000;
+  while (teiler >= 1) {
+    if (dexp >= teiler || teiler <= 10) {
+      poke8(buf + pos, 48 + (dexp / teiler) % 10);
+      pos := pos + 1;
+    }
+    teiler := teiler / 10;
+  }
+  poke8(buf + pos, 0);
+  free(dz, 16384);
+  free(kopf, 48);
+  return pos;
+}

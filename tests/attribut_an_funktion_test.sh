@@ -84,10 +84,11 @@ fn main(): int64 { return F(1); }'
 
 # Weitere Attribute, die schon vorher durchgingen — Gegenprobe, dass der Fix
 # ihnen nichts genommen hat.
-uebersetzt "redundant_an_funktion" \
+# #3706: @redundant ist ein VarAttr und wird an einer Funktion abgewiesen.
+meldet "redundant_an_funktion" \
   '@redundant
 fn F(x: int64): int64 { return x + 1; }
-fn main(): int64 { return F(1); }'
+fn main(): int64 { return F(1); }' "@redundant gilt nur fuer Variablen"
 uebersetzt "flight_crit_an_funktion" \
   '@flight_crit
 fn F(x: int64): int64 { return x + 1; }
@@ -105,7 +106,7 @@ fn main(): int64 { return irgendwas(1); }' "FFI-Sandbox"
 meldet "ffi_sandbox_greift_auch_mit_export" \
   '@export
 extern fn irgendwas2(a: int64): int64 link "libfremd.so";
-fn main(): int64 { return 0; }' "FFI-Sandbox"
+fn main(): int64 { return 0; }' "@export gilt nur fuer Funktionen"   # #3706
 
 # Mit Capability-Angabe geht es durch und ruft wirklich in die libc.
 printf '@cap(system.exit)\nextern fn strlen(s: pchar): int64 link "libc.so.6";\nfn main(): int64 { return strlen("abcd"c); }\n' > "$TMP/c.lyx"

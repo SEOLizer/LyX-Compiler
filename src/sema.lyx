@@ -5538,7 +5538,13 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   // Liefert die Adresse des Fachs `fach` (0..2) oder 0 (kein Rechenknoten);
   // Fachinhalt: Wert, davor in [-8] das Gueltigkeitsbit.
   fn _memoFach(ni: int64, fach: int64): int64 {
-    if (ni < 0 || (self.sn_kind(ni) != SNK_BINOP && self.sn_kind(ni) != SNK_UNOP)) { return 0; }
+    if (ni < 0) { return 0; }
+    // #3787: Fach 3 gehoert allein den Aufrufknoten (Typ aus _nlTypVon), Fach 0..2
+    // den Rechenknoten; die Knotenarten sind disjunkt, Fach 3 liegt auf Platz 0.
+    if (fach == 3) {
+      if (self.sn_kind(ni) != SNK_CALL) { return 0; }
+      fach := 0;
+    } else if (self.sn_kind(ni) != SNK_BINOP && self.sn_kind(ni) != SNK_UNOP) { return 0; }
     if (ni >= self.memoCap) {
       var nc: int64 := self.pNodeCount * 2;
       if (nc <= ni) { nc := ni * 2 + 64; }
@@ -7418,6 +7424,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       if (self.symCount - 1 < self.privCap && (self.sn_kind(typeNi) == SNK_TYPE_ARRAY || self.sn_kind(typeNi) == 101) && self.sn_c0(typeNi) >= 0) {
         poke64(self.symElemTy + (self.symCount - 1) * 8, self.ResolveType(self.sn_c0(typeNi)));
         poke8(self.symElemOk + self.symCount - 1, 1);
+        if (self._elemIstKeinFn(self.sn_c0(typeNi)) != 0) { poke8(self.symElemOk + self.symCount - 1, 2); }
       }
       self._checkIntKonstBereich(tid, self.sn_c1(ni), self.sn_c1(ni));   // #3399: Modulvariable
       if (self._istAnsichtTyp(typeNi) != 0) { self._errorNode("globale Ansicht gibt es nicht (#3169)", ni); }
@@ -7565,6 +7572,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
                 && self._strNEq(self.sn_sVal(aFd), self.sn_sLen(aFd), self.sn_sVal(ni), self.sn_sLen(ni))) {
               self._pruefeAnsichtArgs(ni, aFd);
               self._pruefeUntypedArrayArgs(ni, aFd);   // #3599
+              self._pruefeStructArrayArgs(ni, aFd);    // #3796
               self._pruefeFeldArrayArgs(ni, aFd);              self._pruefeAnsichtPushAufruf(ni, aFd);  // #3582
             }
           }
@@ -8020,6 +8028,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
 
     } else if (k == SNK_NEW) {
       self._nlAufruf(ni);   // #2830: Konstruktorargumente
+      if (self.sn_c3(ni) >= 0) { self.ResolveType(self.sn_c3(ni)); }   // #3789: `new alias.T`
       // WP-BC-20: error if instantiating abstract class
       var newName: pchar := self.sn_sVal(ni);
       var newLen:  int64 := self.sn_sLen(ni);
@@ -8544,8 +8553,21 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   }
 
   // Deklarierter Typknoten eines Ausdrucks, -1 = unbestimmt.
+  // #3787: je Aufrufknoten gemerkt (wie _istVektor) -- a.M().M() stieg sonst
+  // an jedem Glied die ganze Empfaengerkette ab.
   fn _nlTypVon(ni: int64): int64 {
     if (ni < 0 || ni >= self.pNodeCount) { return -1; }
+    var m: int64 := self._memoFach(ni, 3);
+    if (m == 0) { return self._nlTypVonRoh(ni); }
+    if (peek64(m - 8) != 0) { return peek64(m); }
+    var v: int64 := self._nlTypVonRoh(ni);
+    m := self._memoFach(ni, 3);
+    poke64(m, v);
+    poke64(m - 8, 1);
+    return v;
+  }
+
+  fn _nlTypVonRoh(ni: int64): int64 {
     var k: int64 := self.sn_kind(ni);
     if (k == SNK_IDENT) { return self._nlSymTyp(self.sn_sVal(ni), self.sn_sLen(ni)); }
     if (k == SNK_NOT_NULL) { return self._nlTypVon(self.sn_c0(ni)); }
@@ -9200,6 +9222,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       } else if (self._ansElemVon(self.sn_c1(ni)) >= 0) {
         self._errorNode("eine Ansicht laesst sich nicht in Variable, Feld oder Element ablegen (#3169)", ni);
       }
+      self._pruefeElemBindung(lval, self.sn_c1(ni));   // #3798
       // #2075: Das ZIEL einer Zuweisung muss etwas sein, in das sich
       // schreiben laesst — ein Name, ein Feld oder ein Element (ebnf §12,
       // AssignStmt = LValue ":=" Expr). Geprueft wurde das nie: `(a, b) :=
@@ -11334,32 +11357,10 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     return 0 - 1;
   }
 
-  // #3570: `basis[i](args)` ruft ueber einen Funktionszeiger im Element. Ist der
-  // Elementtyp des Arrays bestimmbar und KEIN Funktionstyp (Ganzzahl, Gleitkomma,
-  // bool, pchar, char, Array, Struct/Enum/Klasse), weist sema den Aufruf ab.
-  // Unbestimmbar (importierte Aliase, Ausdruecke ohne Deklaration) bleibt wie
-  // bisher: kein Befund. Der Rest steht in ebnf.md 20.1.
-  fn _pruefeZeigerAufruf(ni: int64) {
-    var basis: int64 := self.sn_c0(ni);
-    if (basis < 0 || self.sn_kind(basis) != SNK_INDEX) { return; }
-    var et: int64 := self._elemTypKnoten(self.sn_c0(basis), 0);
-    if (et < 0) {
-      // #3632: Basis ist eine Modulvariable aus einer importierten Unit -- ihr
-      // Elementtyp steht im Symbol (symElemTy), nicht im Knoten.
-      var ib: int64 := self.sn_c0(basis);
-      if (ib < 0 || self.sn_kind(ib) != SNK_IDENT) { return; }
-      var isi: int64 := self.Lookup(self.sn_sVal(ib), self.sn_sLen(ib));
-      if (isi < 0 || isi >= self.privCap || self.SymKind(isi) != SYM_VAR || peek8(self.symElemOk + isi) == 0) { return; }
-      var ity: int64 := peek64(self.symElemTy + isi * 8);
-      if (ity == TY_BOOL || ity == TY_INT64 || ity == TY_INT32 || ity == TY_INT16 || ity == TY_INT8 ||
-          ity == TY_UINT64 || ity == TY_UINT32 || ity == TY_UINT16 || ity == TY_UINT8 ||
-          ity == TY_FLOAT64 || ity == TY_FLOAT32 || ity == TY_PCHAR || ity == TY_CHAR || ity == TY_ARRAY) {
-        self._errorNode("Aufruf ueber ein Element, das kein Funktionszeiger ist: der Elementtyp des importierten Arrays ist kein fn-Typ (#3632, ebnf.md 20.1)"c, ni);
-      }
-      return;
-    }
+  // #3570/#3796: 1 = Elementtyp ist sicher kein Funktionstyp (unbestimmt = 0).
+  fn _elemIstKeinFn(et: int64): int64 {
     var ek: int64 := self.sn_kind(et);
-    if (ek == SNK_FN_PTR || ek == SNK_METHOD_PTR) { return; }
+    if (ek == SNK_FN_PTR || ek == SNK_METHOD_PTR) { return 0; }
     var ty: int64 := self.ResolveType(et);
     var kein: int64 := 0;
     if (ty == TY_BOOL || ty == TY_INT64 || ty == TY_INT32 || ty == TY_INT16 || ty == TY_INT8) { kein := 1; }
@@ -11381,7 +11382,35 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
         }
       }
     }
-    if (kein == 0) { return; }
+    return kein;
+  }
+
+  // #3570: `basis[i](args)` ruft ueber einen Funktionszeiger im Element. Ist der
+  // Elementtyp des Arrays bestimmbar und KEIN Funktionstyp (Ganzzahl, Gleitkomma,
+  // bool, pchar, char, Array, Struct/Enum/Klasse), weist sema den Aufruf ab.
+  // Unbestimmbar (importierte Aliase, Ausdruecke ohne Deklaration) bleibt wie
+  // bisher: kein Befund. Der Rest steht in ebnf.md 20.1.
+  fn _pruefeZeigerAufruf(ni: int64) {
+    var basis: int64 := self.sn_c0(ni);
+    if (basis < 0 || self.sn_kind(basis) != SNK_INDEX) { return; }
+    var et: int64 := self._elemTypKnoten(self.sn_c0(basis), 0);
+    if (et < 0) {
+      // #3632: Basis ist eine Modulvariable aus einer importierten Unit -- ihr
+      // Elementtyp steht im Symbol (symElemTy), nicht im Knoten.
+      var ib: int64 := self.sn_c0(basis);
+      if (ib < 0 || self.sn_kind(ib) != SNK_IDENT) { return; }
+      var isi: int64 := self.Lookup(self.sn_sVal(ib), self.sn_sLen(ib));
+      if (isi < 0 || isi >= self.privCap || self.SymKind(isi) != SYM_VAR || peek8(self.symElemOk + isi) == 0) { return; }
+      var ity: int64 := peek64(self.symElemTy + isi * 8);
+      // #3796: Struct/Enum/Klasse der fremden Unit, beim Eintragen entschieden.
+      if (peek8(self.symElemOk + isi) == 2 || ity == TY_BOOL || ity == TY_INT64 || ity == TY_INT32 || ity == TY_INT16 || ity == TY_INT8 ||
+          ity == TY_UINT64 || ity == TY_UINT32 || ity == TY_UINT16 || ity == TY_UINT8 ||
+          ity == TY_FLOAT64 || ity == TY_FLOAT32 || ity == TY_PCHAR || ity == TY_CHAR || ity == TY_ARRAY) {
+        self._errorNode("Aufruf ueber ein Element, das kein Funktionszeiger ist: der Elementtyp des importierten Arrays ist kein fn-Typ (#3632, ebnf.md 20.1)"c, ni);
+      }
+      return;
+    }
+    if (self._elemIstKeinFn(et) == 0) { return; }
     self._errorNode("Aufruf ueber ein Element, das kein Funktionszeiger ist: der Elementtyp des Arrays ist kein fn-Typ (#3570, ebnf.md 20.1)"c, ni);
   }
 
@@ -11575,6 +11604,68 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       pm := self.sn_next(pm);
       a := self.sn_next(a);
     }
+  }
+
+  // #3796: Bei Struct-Elementen haelt `T[N]` ZEIGER-Slots, `T[]`/`array<T>` die
+  // Elemente INLINE (ebnf.md, Array mit Struct-Elementtyp). Die eine Form an einen
+  // Parameter der anderen zu geben las still Adressen bzw. stuerzte ab.
+  fn _pruefeStructArrayArgs(ni: int64, fd: int64) {
+    var pm: int64 := self.sn_c0(fd);
+    var a: int64 := self.sn_c0(ni);
+    while (pm >= 0 && a >= 0) {
+      var pt: int64 := self.sn_c0(pm);
+      var d: int64 := self._ansDeklTyp(a);
+      var pe: int64 := self._ansElemTyp(pt);
+      if (d >= 0 && pe >= 0 && self._ansElemTyp(d) >= 0 && self._elemLiegtInline(pe) != 0
+          && (self.sn_kind(pt) == 101) != (self.sn_kind(d) == 101)) {
+        self._errorNode("Array mit Struct-Elementen: feste Form T[N] (Zeiger je Element) und dynamische Form T[]/array<T> (Elemente inline) sind nicht austauschbar -- Parameter und Argument in derselben Form deklarieren (#3796)", a);
+      }
+      pm := self.sn_next(pm);
+      a := self.sn_next(a);
+    }
+  }
+
+  // #3798: `z := arr[i]` band `z` an die Stelle im dynamischen Array (methodenlose
+  // Klasse ueber 8 Byte); nach einem push zeigte es auf freigegebenen Speicher. Die
+  // Deklaration `var z: K := arr[i]` kopiert, `arr[j] := arr[i]` ebenso.
+  fn _pruefeElemBindung(lval: int64, val: int64) {
+    if (val < 0 || lval < 0 || self.sn_kind(val) != SNK_INDEX) { return; }
+    if (self.sn_kind(lval) != SNK_IDENT && self.sn_kind(lval) != SNK_FIELD) { return; }
+    var tn: int64 := self._ansDeklTyp(self.sn_c0(val));
+    if (tn < 0 || self.sn_kind(tn) == 101) { return; }
+    var et: int64 := self._ansElemTyp(tn);
+    if (et < 0 || self._elemLiegtInline(et) == 0) { return; }
+    var si: int64 := self.Lookup(self.sn_sVal(et), self.sn_sLen(et));
+    var d: int64 := self.SymNodeIdx(si);
+    if (self.sn_kind(d) == SNK_STRUCT_DECL || (self.sn_iVal(d) & 16) != 0) { return; }   // Struct: kopiert
+    self._errorNode("Zuweisung eines inline liegenden Array-Elements bindet an das Array (nach push ungueltig) -- mit `var z: K := arr[i]` kopieren (#3798)", val);
+  }
+
+  // #3796: Liegt ein Element dieses Typs im dynamischen Array inline? Struct immer,
+  // methodenlose Klasse ab 9 Byte (#3591). Dieselbe Regel wie cg_elemInlineStruct
+  // (x86) und IRLower._arrStructElemGroesse -- die drei muessen uebereinstimmen.
+  fn _elemLiegtInline(et: int64): int64 {
+    if (self.sn_kind(et) != SNK_TYPE_NAME) { return 0; }
+    var si: int64 := self.Lookup(self.sn_sVal(et), self.sn_sLen(et));
+    if (si < 0 || (self.SymKind(si) != SYM_STRUCT && self.SymKind(si) != SYM_TYPE)) { return 0; }
+    var d: int64 := self.SymNodeIdx(si);
+    if (d < 0 || self.sn_sLen(d) != self.sn_sLen(et)
+        || self._strNEq(self.sn_sVal(d), self.sn_sLen(d), self.sn_sVal(et), self.sn_sLen(et)) == 0) { return 0; }
+    var iv: int64 := self.sn_iVal(d);
+    if (self.sn_kind(d) == SNK_STRUCT_DECL || (iv & 16) != 0) { return 1; }
+    if ((iv & (2 | 32)) != 0 || self.sn_c1(d) >= 0 || self.sn_c2(d) >= 0) { return 0; }
+    var bytes: int64 := 0;
+    var f: int64 := self.sn_c0(d);
+    while (f >= 0) {
+      var t: int64 := 0;
+      if (self.sn_c0(f) >= 0) { t := self.ResolveType(self.sn_c0(f)); }
+      if (t == TY_INT8 || t == TY_UINT8 || t == TY_BOOL || t == TY_CHAR) { bytes += 1; }
+      else if (t == TY_INT16 || t == TY_UINT16) { bytes += 2; }
+      else if (t == TY_INT32 || t == TY_UINT32 || t == TY_FLOAT32) { bytes += 4; }
+      else { bytes += 8; }
+      f := self.sn_next(f);
+    }
+    return bytes > 8;
   }
 
   // #3599: 1, wenn das Argument-Array sicher Ganzzahl-Elemente hat (Literal ohne

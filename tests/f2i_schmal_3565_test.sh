@@ -7,7 +7,8 @@
 # 2^64, +-Inf, NaN, -0.0 -- und die Ausgabe gegen ein Referenzmodell gehalten, das
 # in Python gerechnet wird (nicht vom Compiler). Geprueft wird die Laufzeitwandlung
 # (Variable) und die Konstantenfaltung (`con K := x as T`) getrennt, je auf
-# x86-64 nativ, arm64 und riscv64 unter qemu, wasm32 unter node.
+# x86-64 nativ, arm64 und riscv64 unter qemu, wasm32 unter node; lyxos (#3800) nur
+# Laufzeitwandlung, ausgefuehrt ueber den LBF-Lader unter Linux (nicht auf dem Geraet).
 #
 # Vorher (Stand 80ab91f6c): der 64-Bit-Wert wurde gesaettigt und DANACH auf die
 # Breite gekuerzt (`1e36 as int8` ergab -1 statt 127), uint64 saettigte auf 2^63-1
@@ -67,10 +68,8 @@ LIT = [
 # Laufzeit-Sonderwerte: Lyx-Variable, Python-Wert
 SPEZIAL = [("vnan", float("nan")), ("vinf", float("inf")), ("vninf", float("-inf")), ("vnzero", -0.0)]
 
-# f32-Spalten nur fuer Werte, die als f32 EXAKT sind. Lyx rundet einen f64-Wert beim
-# Wandeln nach f32 nicht auf die f32-Genauigkeit (`16777217.0 as f32` bleibt 16777217),
-# das ist ein eigener Befund (Rest in #3565). Der Test misst die Saettigung der
-# f32-Quelle daher nur dort, wo Runden keine Rolle spielt.
+# f32-Spalten nur fuer Werte, die als f32 EXAKT sind: der Test misst die Saettigung,
+# das Runden von `as f32` misst tests/f32_rundung_3786_test.sh (#3786).
 def exakt32(x):
     return math.isnan(x) or math.isinf(x) or f32(x) == x
 
@@ -129,6 +128,28 @@ for j in range(len(LIT)):
 K.append("    return 0;\n}")
 open(f"{out}/konst.lyx", "w").write("\n".join(K) + "\n")
 open(f"{out}/konst.want", "w").write("\n".join(konst_expect) + "\n")
+
+# --- lyxos (#3800): nicht druckend, sondern selbstpruefend. main gibt 77 zurueck, wenn
+# alle Werte dem Modell entsprechen, sonst die Zeilennummer (1..) der ersten Abweichung.
+# Ausgefuehrt ueber den lokalen LBF-Lader (nur Ganzzahl-Rueckgabe, kein Allokieren).
+def lit(v): return str(v) if v > -2**63 else "(0 - 9223372036854775807 - 1)"
+X = L[:L.index("fn row(f: f64, w: int64): int64 {")]
+rows = [(nm, py) for nm, py in SPEZIAL] + [(lx, eval(py)) for lx, py in LIT]
+for k, (_, py) in enumerate(rows):
+    X.append(f"fn r{k}(f: f64): int64 {{")
+    for i, v in enumerate(rowvals(py)[:8]):
+        X.append(f"    if (c{i}(f) != {lit(v)}) {{ return {k+1}; }}")
+    if exakt32(py):
+        X.append("    var g: f32 := f as f32;")
+        for i, v in enumerate(rowvals(py)[8:]):
+            X.append(f"    if (g{i}(g) != {lit(v)}) {{ return {k+1}; }}")
+    X.append("    return 0;\n}")
+X += [s for s in L[L.index("fn main(): int64 {"):] if s.startswith(("fn main", "    var "))]
+X.append("    var e: int64 := 0;")
+for k, (lx, _) in enumerate(rows):
+    X.append(f"    e := r{k}({lx}); if (e != 0) {{ return e; }}")
+X.append("    return 77;\n}")
+open(f"{out}/lyxos.lyx", "w").write("\n".join(X) + "\n")
 PY
 python3 "$TMP/gen.py" "$TMP" || { echo "FAIL Referenzmodell nicht erzeugt"; exit 1; }
 
@@ -167,6 +188,17 @@ for z in x86_64 arm64 riscv64 wasm32; do
     fi
   done
 done
+
+# lyxos (#3800): Erzeugnis ueber den lokalen LBF-Lader ausfuehren.
+printf 'import src.tools.lbf.loader;\nfn main(): int64 { lbf_run("%s/lyxos.lbf"c); return 111; }' "$TMP" > "$TMP/run.lyx"
+if ! ( cd "$ROOT" && "$LYXC" --target=lyxos "$TMP/lyxos.lyx" --std-path="$ROOT" -o "$TMP/lyxos.lbf" ) >"$TMP/lyxos.log" 2>&1; then
+  nok "lyxos uebersetzt nicht: $(grep -m1 -i error "$TMP/lyxos.log")"
+elif ! ( cd "$ROOT" && "$LYXC" "$TMP/run.lyx" --std-path="$ROOT" -I "$ROOT" -o "$TMP/run" ) >"$TMP/run.log" 2>&1; then
+  nok "lyxos Lader uebersetzt nicht: $(grep -m1 -i error "$TMP/run.log")"
+else
+  "$TMP/run" >/dev/null 2>&1; rc=$?
+  if [ "$rc" = 77 ]; then ok "lyxos laufz (ausgefuehrt ueber LBF-Lader)"; else nok "lyxos laufz: rc=$rc statt 77 (rc<77: erste abweichende Zeile)"; fi
+fi
 
 echo "--- $PASS PASS, $FAIL FAIL"
 [ "$FAIL" = 0 ]

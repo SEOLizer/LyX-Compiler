@@ -9,8 +9,8 @@
 #   - keine ABWEICHUNG und kein FEHLER auf arm64 und riscv64,
 #   - die Zellen struct-lyx-c (Lyx ruft C mit Struct) und struct-c-cb (C ruft
 #     Lyx-Callback mit Struct) sind getragen, also weder abgewiesen noch offen,
-#   - die Zellen struct-c-so (#3555, Exporte mit Struct) bleiben laut abgewiesen
-#     und benannt, sie duerfen nicht still verschwinden.
+#   - die Zellen struct-c-so (#3802, Exporte mit Struct) werden getragen
+#     (vorher laut abgewiesen, #3555).
 # Rot vor dem Fix: struct-lyx-c und struct-c-cb sind dort NICHT GETRAGEN.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
@@ -35,10 +35,8 @@ for z in arm64 riscv; do
   else ok "$z: struct-lyx-c getragen (#3551)"; fi
   if grep -qE "^NICHT GETRAGEN $z struct-c-cb " <<<"$aus"; then nok "$z: struct-c-cb NICHT getragen (#3553)"
   else ok "$z: struct-c-cb getragen (#3553)"; fi
-  if grep -qE "^NICHT GETRAGEN $z struct-c-so " <<<"$aus"; then
-    if grep -E "^NICHT GETRAGEN $z struct-c-so " <<<"$aus" | grep -q "nicht umgesetzt"; then ok "$z: struct-c-so laut abgewiesen (Rest #3555)"
-    else nok "$z: struct-c-so ohne laute Abweisung"; fi
-  else nok "$z: struct-c-so ohne Meldung — Rest #3555 darf nicht verschwinden"; fi
+  if grep -qE "^NICHT GETRAGEN $z struct-c-so " <<<"$aus"; then nok "$z: struct-c-so NICHT getragen (#3802)"
+  else ok "$z: struct-c-so getragen (#3802)"; fi
 done
 
 echo "PASS=$PASS FAIL=$FAIL"

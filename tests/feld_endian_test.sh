@@ -48,7 +48,7 @@ unit main;
 import std.io;
 type C = class {
   @little_endian x: int32;
-  @big_endian    y: int32;
+  y: int32;
   fn Summe(): int64 { return 3; }
 };
 fn main(): int64 { var o: C := new C(); PrintInt(o.Summe()); PrintLn(""c); return 0; }

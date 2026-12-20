@@ -1,6 +1,6 @@
-# Lyx 1.3.9A — Canonical EBNF Grammar
+# Lyx 1.3.9B — Canonical EBNF Grammar
 
-> Stand 2026-12-20, gegen lyxc 1.3.9A geprueft. Die Keyword-Liste in
+> Stand 2026-12-20, gegen lyxc 1.3.9B geprueft. Die Keyword-Liste in
 > Abschnitt 2.1 wurde Wort fuer Wort gegen den Compiler verifiziert; die
 > Typgrammatik in Abschnitt 7 ist um Funktions- und Methodenzeiger ergaenzt,
 > und die match-Produktion in Abschnitt 12 entspricht jetzt dem Parser.
@@ -224,6 +224,7 @@ nicht benutzbar.
 | `range` | hinter `in` in einem `for`, sowie in `dim`/`utype` vor `LO..HI` | `Check(TK_IN) && _isSoftKw(cur+1, "range")` |
 | `step` | unmittelbar hinter der oberen Grenze einer Zaehlschleife und vor `do`/`{` (#2832) | `_parseSchrittweite`, `_isSoftKw(cur, "step")` |
 | `wraps` | wie `range`, in `dim`/`utype` vor `LO..HI`; setzt zusaetzlich Umlauf | `_isSoftKw(… "wraps")` |
+| `num` | in Typposition innerhalb eines Funktionsrumpfs, sofern die Datei keinen eigenen Typ `num` erklaert (#3648; ausserhalb eines Rumpfs Fehler) | `ParseType`, `_numEnde` |
 | `form` | als **erstes** Token einer Top-Level-Deklaration | `parseDecl`, `k == TK_IDENT && _tokTextEq(… "form")` |
 | `widget` | als erstes Token eines Elements im Rumpf von `form` oder `layout` | `_parseLfdForm` / `_parseLfdLayout` |
 | `layout` | ebenso | ebenso |
@@ -298,6 +299,7 @@ TopDecl             = ImportDecl
                     | UtypeDecl
                     | LfdFormDecl
                     | ModuleDocAttr
+                    | NumericDirective
                     | Directive ;
 
 (* #3577: `static` als Modul- und Anweisungsvariable (WP-BC-60). Ohne Typ
@@ -403,7 +405,9 @@ FuncAttr            = EnergyAttr
                     | CapabilityAttr
                     | UsesCallerCap
                     | AllowAttr
-                    | MustUseAttr ;
+                    | MustUseAttr
+                    | AccuracyAttr
+                    | NumericAttr ;
 
 EnergyAttr          = "@energy" "(" IntLiteral ")" [ ";" ] ;
 
@@ -434,6 +438,25 @@ FlightCritAttr      = "@flight_crit" ;
    Fehler. Importierte Funktionen tragen es ueber die Deklaration in der
    .lyu (Flag bit0 der Signatur). *)
 MustUseAttr         = "@must_use" ;
+
+(* #3648: numerische Praezision (Epic #3646). Gelesen und geprueft, aber noch
+   KEIN Rechenweg ist freigegeben: jede Verwendung wird abgewiesen
+   (NUM001 ohne Profil, sonst NUM005). Beide nur an einer freien Funktion der
+   obersten Ebene, vor oder nach `pub`. `NumericAttr ";"` ist die Direktive der
+   Unit und steht vor der ersten Funktion (nicht nach `pub`). Rangfolge:
+   Funktion vor Unit. abs und rel: endlich, nichtnegativ, mindestens eines
+   positiv; kein Schluessel doppelt. *)
+AccuracyAttr        = "@accuracy" "(" AccuracyParam [ "," AccuracyParam ] [ "," ] ")" ;
+AccuracyParam       = ( "abs" | "rel" ) ":" ( IntLiteral | FloatLiteral ) ;
+
+NumericAttr         = "@numeric" "(" NumericParam { "," NumericParam } [ "," ] ")" ;
+NumericParam        = "mode" ":" ( "precision" | "adaptive" | "fixed" )
+                    | ( "bits" | "max_bits" | "width" | "frac" ) ":" IntLiteral ;
+(* Je Modus genau diese Schluessel:
+   precision: bits = 24 | 53
+   adaptive:  bits = 24, max_bits = 53
+   fixed:     width = 32, frac = 0..31 *)
+NumericDirective    = NumericAttr ";" ;
 
 (* #3403: Linterwarnungen an der Stelle unterdruecken. Steht vor einer
    Deklaration (Funktion, Methode, verschachtelte Funktion, Variable) ODER vor
@@ -484,6 +507,36 @@ Ein Attributname ausserhalb dieser Mengen ist ein Fehler, ebenso ein
 fehlendes, ueberzaehliges oder falsch getipptes Argument (#1099). Welche
 Attribute eine Wirkung haben und welche nur vermerkt werden, steht in
 Abschnitt 20.1.
+
+Zielpruefung (#3706): Ein Attribut an einer Deklaration, an der es nicht wirkt,
+ist ein Fehler (Meldung mit Attribut, Ziel und Zeile). Die Produktionen oben
+sagen, wo ein Attribut stehen darf; diese Tabelle schraenkt sie ein.
+
+| Attribut | zulaessiges Ziel |
+| --- | --- |
+| `@export` `@jni` `@operation` `@lifecycle` `@dal` | freie Funktion |
+| `@critical` | freie Funktion, Methode |
+| `@energy` `@stack_limit` | freie und geschachtelte Funktion |
+| `@wcet` `@flight_crit` | freie und geschachtelte Funktion, Methode |
+| `@integrity` | wie `@wcet`, dazu `unit` (`scrubbed`) |
+| `@capabilities` | Funktion, Methode, extern, `type X = class`, `unit`, `import` |
+| `@uses_caller_cap` | Funktion, Methode |
+| `@cap` | extern |
+| `@packed` | `struct` |
+| `@little_endian` | `struct`, Feld |
+| `@big_endian` | nur `struct`-Feld |
+| `@volatile` `@redundant` `@align` | Variable |
+| `@description` `@author` `@copyright` `@version` | beschreibend, nicht geprueft |
+| `@fastpath` | nur in der Capability-Liste |
+
+`@energy`, `@cpu`, `@io_check`, `@overflow_check`, `@bounds_check`,
+`@debug_info` und `@optimization_level` als erstes Attribut auf oberster Ebene
+sind eigene Anweisungen und gelten fuer das Folgende. In einer Attributkette
+ist von ihnen nur `@energy` an einer Funktion zulaessig.
+
+In einem `@if`-Block auf oberster Ebene sind `@dal`, `@stack_limit`, `@wcet`,
+`@integrity`, `@jni`, `@operation`, `@must_use`, `@volatile`, `@redundant` und
+`@align` nicht umgesetzt und werden abgewiesen.
 
 ---
 
@@ -787,12 +840,14 @@ FixedArrayType      = "[" ConstExpr "]" Type
 
 TensorType          = "Tensor" "[" IntLiteral { "," IntLiteral } "," TensorElemType "]" ;
 
-TensorElemType      = "bf16" | "f32" | "i8" | "i32" ;
+TensorElemType      = "i1" | "bf16" | "f16" | "f32" | "f64"
+                    | "i8" | "i32" | "u8" | "u16" | "u32" ;
 
 (* #2791: Tensortyp mit STATISCHER Form, nur mit `--target=stablehlo`. Die
    Dimensionen sind Zahlliterale, der letzte Eintrag ist der Elementtyp:
    `Tensor[128,256,bf16]`. Rang 0 gibt es nicht, und eine Dimension <= 0 wird
-   gemeldet.
+   gemeldet. `i1` ist der Ergebnistyp der Vergleiche `== != < <= > >=`
+   (#2806); gerechnet wird darauf nicht, nur `And`/`Or`/`Not`/`Select`.
 
    WARUM NUR LITERALE. Das Erzeugnis dieses Ziels ist StableHLO-Text; eine
    unbeschraenkte dynamische Dimension laesst libtpu abort() rufen und nimmt
@@ -908,7 +963,7 @@ MapType             = "Map" "<" Type "," Type ">" ;
 # 8. Structs
 
 ```ebnf
-StructDef           = [ EndianAttr ]
+StructDef           = [ "@little_endian" ]
                       "struct"
                       "{"
                       { StructField }
@@ -926,7 +981,7 @@ PackedStructDef     = "packed"
                       { PackedField }
                       "}" ;
 
-StructField         = Ident ":" Type [ ";" ] ;
+StructField         = [ EndianAttr ] Ident ":" Type [ ";" ] ;
 
 PackedField         = Ident ":" Type [ "at" "(" IntLiteral ")" ] [ ";" ] ;
 ```
@@ -2031,8 +2086,11 @@ Struct-Name ueber einen Typalias und mehr als 24 Parameter. Ein `bool`-Feld ist
 8 Byte breit (C: `long long`). Alle anderen Ziele weisen ein Struct nach Wert ab;
 dort `^T` verwenden. Dieselbe Klassifikation gilt fuer Callbacks (#3553): ein
 Lyx-Funktionsname an einem `fn(...)`-Parameter darf Structs nach Wert nehmen und
-liefern. Exporte (`@export`, `--shared`) mit Struct nach Wert bleiben abgewiesen
-(#2124, #3555).
+liefern, auch aus einer importierten Unit (#3793). Eine Funktions-Variable oder ein
+Feld traegt keinen C-ABI-Eintrag: unter win64 werden sie dort immer abgewiesen,
+sonst, wenn der deklarierte `fn(...)`-Typ Gleitkomma oder ein Struct nennt.
+Exporte (`@export`, `--shared`) tragen Structs nach Wert auf x86-64, arm64 und
+riscv64 nach derselben Klassifikation (#3802).
 ```
 
 Bis 1.2.13D galt das je Ziel verschieden: x86 nahm immer den Builtin,
@@ -2329,6 +2387,7 @@ Einzelbefunde sind dort verlinkt.
 
 | Konstrukt | Abschnitt | Verhalten |
 |---|---|---|
+| `num`, `@accuracy`, `@numeric` | 2.2, 4 | Gelesen und geprueft, aber **kein Rechenweg ist freigegeben**: jede Verwendung wird abgewiesen (NUM001 ohne Profil, sonst NUM005). Ein importierter Typ namens `num` wird nicht von dem kontextabhaengigen `num` unterschieden. (#3648, Epic #3646) |
 | `;` nach `UnitDecl`, `ExternFnDecl` | 3, 6 | **Erledigt** mit #3575: Das `;` ist optional (#3514). Der Unitname und der Linkstring beenden die Deklaration; der Parser liest danach keinen Code mehr ueber. Vor #3575 schluckte der Scan alles bis zum naechsten `;` -- eine `con` nach `unit m1` ohne `;` verschwand still. Gemessen in tests/unit_extern_semikolon_test.sh. |
 | Bindendes Muster | 14 | `case x =>` (jeden Wert annehmen und an den Namen binden) ist **nicht umgesetzt und auch nicht vorgesehen**. Ein blanker Bezeichner ist ein VERWEIS auf eine Konstante, ein Enum-Mitglied oder eine lokale Variable; beide Lesarten zugleich gehen nicht, und auf der Verweis-Lesart beruhen die Enum-Muster. Wer jeden Wert annehmen will, schreibt `case _`. (#1024) |
 | `Set<T>` | 7 | Als Wort reserviert, von der Semantikpruefung nicht aufgeloest (`unknown type in var decl`). |
@@ -2369,10 +2428,10 @@ Einzelbefunde sind dort verlinkt.
 | Benannte Argumente, Auswertungsreihenfolge | 15.1 | `F(b: 2, a: 1)` ordnet richtig zu, wertet die Argumente aber in PARAMETERREIHENFOLGE aus, nicht in der geschriebenen. Bei Seiteneffekten in den Argumenten ist das sichtbar. Wo die Deklaration nicht herangezogen werden kann (importiert, extern, variadisch, generisch, Builtin), werden benannte Argumente ABGEWIESEN statt stillschweigend positionell genommen. (#1087) |
 | Einheitentypen, Semantik | 11 | `utype N: Dim = Faktor` wirkt: bei Zuweisung zwischen Einheiten DERSELBEN Dimension rechnet der Compiler mit dem Faktorverhaeltnis um — erst multiplizieren, dann ganzzahlig teilen, `Km` nach `M` also exakt, `M` nach `Km` abschneidend wie die Ganzzahldivision sonst. Die DIMENSION wird geprueft: Zuweisung ueber Dimensionsgrenzen, Addition zweier Dimensionen und das Verrechnen mit einer dimensionslosen Zahl werden abgewiesen. Erlaubt bleiben ein Literal als Wert (`var a: Km := 2`), die Skalierung mit einer Zahl (`a * 3` behaelt die Einheit) und der `as`-Cast als bewusster Fluchtweg. `range LO..HI` bricht ausserhalb mit `panic` ab, `wraps LO..HI` rechnet in den Bereich zurueck; Grenzen einschliesslich, konstante Werte meldet der Compiler sofort. Bis 1.0.13D war `utype` ein Typalias mit dekorativem Faktor, und `range`/`wraps` parsten gar nicht (#1110). NICHT gerechnet werden abgeleitete Dimensionen: `dim Speed = Meter / Second` wird angenommen, aber `laenge / zeit` ergibt keine `Speed` — das Ergebnis gilt als dimensionslos, und `utype`-Werte sind ganzzahlig. |
 | Array als Funktionsparameter | 6 | `fn F(a: int64[4])` uebergibt den ZEIGER auf die Ablage: der Callee liest und schreibt denselben Speicher, eine Zuweisung darin ist beim Aufrufer sichtbar. Die deklarierte Groesse wird mitgenommen, `len(a)` liefert sie, und die Bereichspruefung unter `--runtime-checks` (#1156) greift auch hier. Gilt fuer alle Uebergabewege: Register, Stack (ab dem siebten Argument) und Methodenparameter. Bis 1.0.13F fehlte im Callee die Merkung "das ist ein Array" — der Indexzugriff fiel in den Zweig fuer einen rohen Zeiger, lieferte lesend eine Adresse und schrieb ins Leere (#1115). Die Schreibweise `array[T]` ist als Parametertyp weiterhin nicht zugelassen. |
-| Array mit Struct-/Klassen-Elementtyp | 7 | `T[N]` haelt ZEIGER-Slots: `arr[i] := s` KOPIERT den Inhalt von `s` in das Objekt des Slots (x86 seit #1612, IR-Ziele seit #3272), und `arr[i].feld := x` wirkt danach nur auf das Element, nicht auf `s`. Die Slots werden bei der Deklaration mit frischen Objekten belegt — ein `arr[0].v := 42` braucht also kein vorheriges `new`, genau wie ein `var s: S;` seit WP-10d angelegt wird. Belegt werden `16 + N*8` Byte: die 16 sind der `{cap,len}`-Kopf, den der Indexzugriff ueberspringt. Bis 1.0.13C wurde der Elementtyp am Local nicht vermerkt, `arr[0].v` bekam Feldoffset -1 und lieferte still `0`; ausserdem wurden nur `N*8` Byte angefordert, die Zugriffe lagen also um einen Kopf verschoben dahinter (#1109). Das gilt fuer die FESTE Form `T[N]` auf allen Zielen (x86, arm64, riscv; auf den IR-Zielen seit #3272). Ein DYNAMISCHES `T[]`/`Array<T>` mit Struct-Elementen haelt die Elemente dagegen INLINE (Schrittweite = Structgroesse, mindestens 8 Byte; ein Struct bis 8 Byte belegt einen Slot): `new T[n]` belegt n*Schritt, `a[i] := s` und `a.push(s)` kopieren den Inhalt (auch bei `struct` mit Methoden und im Array-Literal, #3528), `a[i]` ist die Elementadresse (#3272; `push` und Structs bis 8 Byte seit #3383; ein Struct-Element ueber 8 KiB ist fuer `push` auf ein leer angelegtes Array nicht vorgesehen). Ein mehrdimensionales `[N][M]T` als lokale oder globale Variable uebersetzen x86-64, arm64 und riscv64 (auch mit Struct-Elementen: N*M Objekte, `g[i][j] := s` kopiert). Bis #3530 wiesen die IR-Ziele es ab (#3383). Ein `array[T]`, `Array<T>` oder `T[]` OHNE Initialisierung wird seit 1.0.13H ebenfalls belegt: leer, mit `{cap,len}`-Kopf (`len` = 0). `len(a)` liefert damit 0 statt auf eine Null zu treffen, und ein Schreibzugriff kommt an; `push` findet den Zeiger gesetzt vor und legt nicht erneut an. Bis 1.0.13G war die Variable null, und nur `push` legte an — beim ERSTEN Aufruf (#1177). |
+| Array mit Struct-/Klassen-Elementtyp | 7 | `T[N]` haelt ZEIGER-Slots: `arr[i] := s` KOPIERT den Inhalt von `s` in das Objekt des Slots (x86 seit #1612, IR-Ziele seit #3272), und `arr[i].feld := x` wirkt danach nur auf das Element, nicht auf `s`. Die Slots werden bei der Deklaration mit frischen Objekten belegt — ein `arr[0].v := 42` braucht also kein vorheriges `new`, genau wie ein `var s: S;` seit WP-10d angelegt wird. Belegt werden `16 + N*8` Byte: die 16 sind der `{cap,len}`-Kopf, den der Indexzugriff ueberspringt. Bis 1.0.13C wurde der Elementtyp am Local nicht vermerkt, `arr[0].v` bekam Feldoffset -1 und lieferte still `0`; ausserdem wurden nur `N*8` Byte angefordert, die Zugriffe lagen also um einen Kopf verschoben dahinter (#1109). Als Parameter sind die feste Form (`T[N]`) und die dynamische (`T[]`, `array<T>`) mit Struct-Elementen nicht austauschbar: die Elemente liegen verschieden, sema weist die gemischte Uebergabe ab (#3796). Zuweisung aus einem Element (#3798), gemessen mit 1.3.9A: Bei einem Struct-Element kopieren `var z: S := arr[i]` und `z := arr[i]`. Eine methodenlose Klasse ueber 8 Byte im dynamischen Array kopiert nur die Deklaration `var z: K := arr[i]`. Die Zuweisung `z := arr[i]` an eine Variable oder ein Feld weist sema ab: sie band an die Stelle im Array, die ein `push` freigeben kann. `new S[n]` geht am Blockende zurueck, wenn das Array und kein Element als Wert den Block verlaesst. Bei Structs ueber 8 Byte gilt das nur, wenn alle Felder eingebaute Grundtypen sind. Das gilt fuer die FESTE Form `T[N]` auf allen Zielen (x86, arm64, riscv; auf den IR-Zielen seit #3272). Ein DYNAMISCHES `T[]`/`Array<T>` mit Struct-Elementen haelt die Elemente dagegen INLINE (Schrittweite = Structgroesse, mindestens 8 Byte; ein Struct bis 8 Byte belegt einen Slot): `new T[n]` belegt n*Schritt, `a[i] := s` und `a.push(s)` kopieren den Inhalt (auch bei `struct` mit Methoden und im Array-Literal, #3528), `a[i]` ist die Elementadresse (#3272; `push` und Structs bis 8 Byte seit #3383; ein Struct-Element ueber 8 KiB ist fuer `push` auf ein leer angelegtes Array nicht vorgesehen). Ein mehrdimensionales `[N][M]T` als lokale oder globale Variable uebersetzen x86-64, arm64 und riscv64 (auch mit Struct-Elementen: N*M Objekte, `g[i][j] := s` kopiert). Ein `[N][M]T`-Feld in einem Struct oder einer Klasse haelt die Elemente inline, auch mit Wert-Struct-Elementen (#3797); Klassen-Elemente sind nicht umgesetzt und werden beim Feldzugriff abgewiesen; Structs mit Methoden weist x86-64 dort ab. Bis #3530 wiesen die IR-Ziele es ab (#3383). Ein `array[T]`, `Array<T>` oder `T[]` OHNE Initialisierung wird seit 1.0.13H ebenfalls belegt: leer, mit `{cap,len}`-Kopf (`len` = 0). `len(a)` liefert damit 0 statt auf eine Null zu treffen, und ein Schreibzugriff kommt an; `push` findet den Zeiger gesetzt vor und legt nicht erneut an. Bis 1.0.13G war die Variable null, und nur `push` legte an — beim ERSTEN Aufruf (#1177). |
 | Aggregate auf Modulebene | 10 | Ein globales `[N]T` oder ein globales Struct passt nicht in den 8-Byte-Slot der Variablen. Es bekommt seit 1.0.16G einen eigenen Block im Datenbereich -- `{cap,len}`-Kopf plus `N*8` Byte beim Array, die Feldgroesse beim Struct --, der Slot traegt einen ZEIGER darauf; das ist dieselbe Form, die ein Local zur Laufzeit per mmap anlegt, nur schon zur Uebersetzungszeit. Damit wirken `q[0] := 3`, `s.x := 3`, `len(q)` und ein Array-Literal als Startwert auch auf Modulebene, und der Typ darf UNTER der Variablen deklariert stehen (das Layout wird vorgezogen). Bis 1.0.16G blieb der Slot 0: `q[0] := 3` schrieb nach Adresse 16 und stuerzte ab, `s.x := 3` verpuffte still, und ein Array-Literal als Startwert fiel ersatzlos weg -- der zugehoerige Test druckte 0/0/0 und galt trotzdem als gruen (#1256, #1299). Struct-Elemente in einem globalen `[N]S` gehen nach 1.3.5G (#3355): die N Objekte liegen zusammenhaengend im Datenbereich, jeder Slot zeigt auf eins (bis dahin gemeldet, #1256). Nicht umgesetzt und deshalb GEMELDET: `@redundant` auf einem Aggregat und eine Elementzahl, die keine Konstante zwischen 1 und 33554431 ist. |
 | Capability-Argumente, Wirkung | 22 | Der Capability-NAME wird geprueft, der ARGUMENTNAME seit 1.0.13C ebenfalls: ein unbekannter Schluessel (`fs.read(pfad: …)`) und ein Argument an einer Capability, die keine nimmt, werden abgewiesen. Gueltige Schluessel: `path` (fs.*, process.exec), `host`/`port` (network.*), `pin` (hardware.gpio), `bus` (i2c/spi), `cs` (spi), `vendor`/`product` (usb). Der WERT wird jedoch **nicht durchgesetzt** — die Sandbox wirkt als Ja/Nein (seccomp-Syscallfilter plus EINE Landlock-Regel fuer `/`), nicht als Beschraenkung auf den genannten Pfad, Rechner oder Port. Der Compiler meldet das an jedem Argument, statt eine Sicherheitszusage vorzutaeuschen, die es nicht gibt (#1108); die Durchsetzung ist als #1173 geführt. Die PortSpec-Bereichsform (`"host":8000-9000`) parst seit 1.0.13C und wird auf Start <= Ende geprueft. |
-| Gleitkomma nach Ganzzahl | 7 | `f as T` und `fToInt(f)` saettigen (#3565). `f as T` saettigt auf den ZIELTYP `T`: ein Wert ueber dem Bereich ergibt die groesste, einer darunter die kleinste Zahl von `T`; `NaN` ergibt `0`. Das gilt fuer `int8`, `uint8`, `int16`, `uint16`, `int32`, `uint32`, `int64` und `uint64` und fuer f64- und f32-Quellen. `uint64` saettigt nach oben auf 2^64-1, nicht auf 2^63-1; ein negativer Wert ergibt 0. `fToInt(f)` saettigt auf `int64`. Gemessen mit `tests/f2i_schmal_3565_test.sh` auf x86-64 nativ, arm64 und riscv64 unter qemu und wasm32 unter node, jeweils in der Laufzeit und in der Konstantenfaltung (`con K := x as T`), gegen ein Referenzmodell. Nicht gemessen: lyxos (die Sattigung ist dort nachgebaut, nicht ausgefuehrt). xtensa und arm-cm haben kein Gleitkommabackend und reichen den Wert unveraendert durch (#2160). Bis zu dieser Fassung wurde der 64-Bit-Wert zuerst gesaettigt und danach auf die Breite gekuerzt: `1e36 as int8` ergab -1 statt 127, und `uint64` saettigte auf 2^63-1. Bis 1.3.8B lieferte x86-64 fuer NaN, +1e36, -1e36 und +inf jeweils -2^63, riscv64 NaN als 2^63-1. Offen (Rest): Lyx rundet einen f64-Wert beim Wandeln nach `f32` nicht auf die f32-Genauigkeit (`16777217.0` bleibt als `f32` 16777217). Das ist nicht Teil dieser Regel; der Test nimmt f32-Quellen daher nur fuer exakt darstellbare Werte. |
+| Gleitkomma nach Ganzzahl | 7 | `f as T` und `fToInt(f)` saettigen (#3565). `f as T` saettigt auf den ZIELTYP `T`: ein Wert ueber dem Bereich ergibt die groesste, einer darunter die kleinste Zahl von `T`; `NaN` ergibt `0`. Das gilt fuer `int8`, `uint8`, `int16`, `uint16`, `int32`, `uint32`, `int64` und `uint64` und fuer f64- und f32-Quellen. `uint64` saettigt nach oben auf 2^64-1, nicht auf 2^63-1; ein negativer Wert ergibt 0. `fToInt(f)` saettigt auf `int64`. Gemessen mit `tests/f2i_schmal_3565_test.sh` auf x86-64 nativ, arm64 und riscv64 unter qemu und wasm32 unter node, jeweils in der Laufzeit und in der Konstantenfaltung (`con K := x as T`), gegen ein Referenzmodell. lyxos (#3800): die Laufzeitwandlung laeuft im selben Test ueber den lokalen LBF-Lader unter Linux; auf dem Geraet und in der Konstantenfaltung ist lyxos nicht gemessen. xtensa und arm-cm haben kein Gleitkommabackend und reichen den Wert unveraendert durch (#2160). Bis zu dieser Fassung wurde der 64-Bit-Wert zuerst gesaettigt und danach auf die Breite gekuerzt: `1e36 as int8` ergab -1 statt 127, und `uint64` saettigte auf 2^63-1. Bis 1.3.8B lieferte x86-64 fuer NaN, +1e36, -1e36 und +inf jeweils -2^63, riscv64 NaN als 2^63-1. Der Cast `x as f32` (auch ueber einen Alias) rundet auf die f32-Genauigkeit, zur Laufzeit und in Konstanten (#3786, `tests/f32_rundung_3786_test.sh`): `16777217.0 as f32` ergibt 16777216. Ohne Cast rundet ein `f32`-Local, -Parameter oder -Rueckgabewert nicht; der Wert wird dort als f64 gefuehrt (#1127). Auf lyxos ist die Rundung nicht gemessen; xtensa und arm-cm runden nicht. |
 | Schmale Ganzzahltypen, Breite | 7 | `intN`/`uintN` mit N < 64 belegen einen vollen 64-Bit-Slot; gekuerzt wird beim SPEICHERN, vorzeichenbehaftet bei `intN`, vorzeichenlos bei `uintN`. Erfasst sind Initialisierung, Zuweisung, Parameter, Rueckgabe, globale Variablen und der `as`-Cast; Strukturfelder liegen ohnehin in ihrer eigenen Breite. Bis 1.0.11D fand die Kuerzung an KEINER dieser Stellen statt (`var a: int8 := 130` ergab 130 statt -126), und `as int8`/`as int16` kuerzten nur in der kurzen Schreibweise (`as i8`) -- #1151. Ein konstanter Wert, der nicht in die Breite passt, wird gekuerzt und seit #3399 mit einer Warnung gemeldet (Bitmuster der Breite wie `int8 := 0xFF` und `uint32 := 0 - 1` bleiben still); nur Konstanten ueber `_constIntOf` (Literal, `con`, `+ - * <<`), nicht 64 Bit. Eine globale Variable mit BERECHNETER Initialisierung bleibt weiterhin still 0 (#1164). Seit #3436 melden auch typisierte `con` (`con X: uint8 := 300;`) und Elemente fester Arrays (`a[1] := 300` bei `var a: uint8[4]`) dieselbe Warnung; Argumente an Methoden und an importierte Funktionen sind noch nicht erfasst (Rest). |
 | Wahrheitswert und Ganzzahl, Umwandlung | 7 | `bool` und `int64` sind in der Typklasse eins und mischen sich. Seit #3224 meldet der Uebersetzer bei Initialisierung, Zuweisung, Argument und Rueckgabe eine Warnung, wenn der Wert ein Bezeichner oder ein Literal ist (`var c: bool := n;`, `var k: int64 := c;`, `var b: bool := 1;`). Gemessen in src/, std/ und tests/ (1804 Dateien): 0 Fundstellen dieser Art. Die BEDINGUNG `if (n)` / `while (n)` mit einer Ganzzahl bleibt ungemeldet: ~6400 Stellen im Bestand, Entscheidung gegen eine Warnung. Ein Ausdruck (Vergleich, Aufruf ohne sicheren Typ) bleibt ebenfalls still; sichere Typbestimmung fehlt dort. Mit `as` ist die Umwandlung ausdruecklich geschrieben und schweigt. Festgelegt (#3567): `x as bool` ist `x != 0` fuer jede Ganzzahlbreite und auf allen Zielen -- `2 as bool` und `256 as bool` ergeben `true`, `(0 as bool) as int64` ergibt 0. Bis #3567 ergab `2 as bool` in einer Rueckgabe den Wert 2, und `256 as bool` ergab 0. Aus einer Gleitkommazahl gilt `x as bool` ist `x != 0.0` (#3631): NaN ergibt `true`, `-0.0` ergibt `false`, auf allen Zielen, fuer Laufzeit- und Konstantenoperand. |
 | Indexzugriff, Bereichspruefung | 15 | Ein konstanter Index auf eine Variable mit fester Groesse (`int64[N]` oder ein Array-Literal als Initialisierung) wird zur UEBERSETZUNGSZEIT geprueft und ausserhalb der Grenzen abgewiesen -- ohne Schalter. Berechnete Indizes prueft der erzeugte Code nur unter `--runtime-checks`; dann bricht ein Zugriff ausserhalb mit `panic` ab ("index out of bounds"). Der Vergleich ist vorzeichenLOS, ein negativer Index faellt also in denselben Zweig. `@bounds_check(true)` fordert sie umgekehrt AN und wirkt damit auch OHNE `--runtime-checks`; `@bounds_check(false)` schaltet sie im Geltungsbereich ab, auch WENN die Option gesetzt ist -- die Direktive steht naeher am Code. Bis 1.0.13Q war die Direktive nur in der Richtung `false` wirksam: der Vorgabewert stand auf "an", "angefordert" und "nicht gesetzt" waren nicht zu unterscheiden, und `@bounds_check(true)` erzeugte dieselbe Binary wie gar keine Angabe (#1124). NICHT geprueft wird, wo es keine Laenge gibt: roher Zeiger, `pchar`, Array-Parameter. Inline liegende Felder `[N]T` eines Objekts werden seit #3470 geprueft. Bis 1.0.11D emittierte `--runtime-checks` fuer Indizes gar nichts -- der Zugriff las still den Speicher dahinter (#1156). Die Pruefung erzeugen x86-64 und seit #3470 arm64, riscv64, lyxos und wasm32 (Reichweite: 20.3). Die Pruefungen an einer `Ansicht<T>` (Zugriff und Erzeugung, #3169) stehen beim Abschnitt `SliceSuffix`. |

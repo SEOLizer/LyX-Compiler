@@ -460,7 +460,7 @@ con CG_CFIELD_OFF_TYPENAMELEN:  int64 := 32;
 con CG_CFIELD_OFF_ELEMTYPEPTR:  int64 := 48;
 con CG_CFIELD_OFF_ELEMTYPELEN:  int64 := 56;
 con CG_CFIELD_OFF_FLAGS:     int64 := 40;
-con CG_CFIELD_OFF_RETSTRUCT:  int64 := 72;   // #3603: Struct-Rueckgabe-Bytes eines Funktionsfelds, 0 sonst
+con CG_CFIELD_OFF_RETSTRUCT:  int64 := 72;   // #3603/#3790: Name des Rueckgabetyps eines Funktionsfelds (Satz {ptr,len}), 0 sonst
 
 con CG_VMT_PATCH_SZ:          int64 := 24;
 con CG_VMT_PATCH_OFF_CLASSPTR: int64 := 8;
@@ -903,6 +903,15 @@ fn cg_zlJetztNs(): int64 {
   var r: int64 := peek64(ts) * 1000000000 + peek64(ts + 8);
   free(ts, 16);
   return r;
+}
+
+// #3786: f64-Bitmuster auf f32-Genauigkeit gerundet (fuer die Faltung).
+fn cg_f32Runden(bits: int64): int64 {
+  var p: int64 := alloc(8);
+  poke32f(p, cg_bitsAlsF64(bits));
+  var r: f64 := peek32f(p);
+  free(p, 8);
+  return cg_f64AlsBits(r);
 }
 
 fn cg_istGanzzahlTypName(tp: pchar, tl: int64): int64 {
@@ -1925,6 +1934,8 @@ pub type Codegen = class {
   // #3552/#3554: Argumentknoten, an denen ein Funktionsname an einen fn(...)-
   // Parameter eines extern-Aufrufs geht (cg_cbSammle); die Huellen entstehen am Ende.
   cbTab:             int64;
+  cbUTab:            int64;   // #3793: {Quelle, Knoten, Zahl, Kopf} je importierter Unit
+  cbUCount:          int64;
   cbCount:           int64;
   cgKeinErrno:       int64;  // #2838: 1 = Ziel ohne Linux-errno (macOS): zweiter Wert eines Syscalls laut abweisen
   // #2765: Architekturebene der .lyu, die dieser Lauf einbinden DARF. Vorher
@@ -6232,8 +6243,14 @@ pub type Codegen = class {
       var cv: int64 := self.cg_evalConExpr(cInner);
       var zielF: int64 := self.cg_istF64Konstante(node);
       var quelleF: int64 := self.cg_istF64Konstante(cInner);
-      if (zielF != 0 && quelleF == 0) { return cg_f64AlsBits(cv as f64); }
       var ctn2: int64 := self.cg_nc1(node);
+      if (zielF != 0) {
+        var fb: int64 := cv;
+        if (quelleF == 0) { fb := cg_f64AlsBits(cv as f64); }
+        // #3786: wie zur Laufzeit auf f32 runden.
+        if (ctn2 >= 0 && self.cg_isF32TypeName(self.cg_nsval(ctn2), self.cg_nslen(ctn2), 0) != 0) { fb := cg_f32Runden(fb); }
+        return fb;
+      }
       // #3520: auf die Breite des Ziels kuerzen wie zur Laufzeit --
       // `con K := 300 as int8` lieferte 300.
       var ca: int64 := 0;
@@ -9524,6 +9541,18 @@ pub type Codegen = class {
     return self.cg_typeRetStructBytes(self.cg_nc1(typeNode));
   }
 
+  // #3790: Name des Rueckgabetyps eines Funktionsfelds. Die Groesse wird erst beim
+  // Aufruf bestimmt: beim Layout-Bau kann die Struct noch ohne Layout sein (0).
+  fn cg_fnPtrRetName(typeNode: int64): int64 {
+    if (typeNode < 0 || self.cg_nkind(typeNode) != CGN_FN_PTR_NODE) { return 0; }
+    var r: int64 := self.cg_nc1(typeNode);
+    if (r < 0 || self.cg_nkind(r) != 60) { return 0; }
+    var box: int64 := alloc(16);
+    poke64(box, self.cg_nsval(r) as int64);
+    poke64(box + 8, self.cg_nslen(r));
+    return box;
+  }
+
   // #3603: Groesse, wenn der Typknoten r (ein Rueckgabetyp) eine Wert-Struct nennt.
   fn cg_typeRetStructBytes(r: int64): int64 {
     if (r < 0 || self.cg_nkind(r) != 60) { return 0; }
@@ -9564,6 +9593,19 @@ pub type Codegen = class {
     poke64(b, np as int64); poke64(b + 8, nl);
     poke64(b + 16, zp as int64); poke64(b + 24, zl);
     self.wertAliasCount += 1;
+  }
+
+  // #3786: f32 beim Namen oder ueber eine Alias-Kette -- dort rundet `as`.
+  // Dieselbe Frage wie _istF32TypName in ir_lower; die beiden muessen
+  // uebereinstimmen.
+  fn cg_isF32TypeName(tp: pchar, tln: int64, tiefe: int64): int64 {
+    if (self.cg_seq(tp, tln, "f32"c, 3) != 0) { return 1; }
+    var ai: int64 := self.cg_aliasIdx(tp, tln);
+    if (ai >= 0 && tiefe < 16) {
+      var ab: int64 := self.wertAliasList + ai * 32;
+      return self.cg_isF32TypeName(peek64(ab + 16) as pchar, peek64(ab + 24), tiefe + 1);
+    }
+    return 0;
   }
 
   // #2161: Eintrag des Alias `name` oder -1.
@@ -10752,10 +10794,13 @@ pub type Codegen = class {
   // ganzen Teilbaum ab und werden an jedem Knoten gefragt -- quadratisch bei
   // flachen Ketten (dieselbe Bauart wie Sema._memoFach; die beiden muessen
   // uebereinstimmen). Liefert den Eintrag {Epoche, Gueltigkeitsbits, 6 Werte}
-  // oder 0 (kein Rechenknoten). Indizes ab CG_INL_BASIS liegen in einem
+  // oder 0 (kein Rechen- oder Aufrufknoten). #3787: in Aufrufknoten steht nur
+  // Fach 4 (Klasse) -- a.M().M() stieg sonst je Glied die ganze Kette ab. Indizes ab CG_INL_BASIS liegen in einem
   // zweiten Knotenfeld und werden nicht gemerkt.
   fn cg_memo(ni: int64): int64 {
-    if (ni < 0 || ni >= (1 << 30) || (self.cg_nkind(ni) != CGN_BINOP && self.cg_nkind(ni) != CGN_UNOP)) { return 0; }
+    if (ni < 0 || ni >= (1 << 30)) { return 0; }
+    var mk: int64 := self.cg_nkind(ni);
+    if (mk != CGN_BINOP && mk != CGN_UNOP && mk != CGN_CALL) { return 0; }
     // Je Anweisung neu: innerhalb eines Ausdrucks kommen nur versteckte
     // Hilfslocals dazu, die keinen Namen des Programms umbinden.
     if (self.pNodes != self.memoN || self.localBase != self.memoB || self.stmtNr != self.memoStmt) {
@@ -10779,12 +10824,14 @@ pub type Codegen = class {
   }
 
   fn cg_memoHat(ni: int64, fach: int64): int64 {
+    if (fach != 4 && ni >= 0 && ni < (1 << 30) && self.cg_nkind(ni) == CGN_CALL) { return 0; }
     var e: int64 := self.cg_memo(ni);
     if (e == 0 || (peek64(e + 8) & (1 << fach)) == 0) { return 0; }
     return e + 16 + fach * 8;
   }
 
   fn cg_memoSetze(ni: int64, fach: int64, v: int64) {
+    if (fach != 4 && ni >= 0 && ni < (1 << 30) && self.cg_nkind(ni) == CGN_CALL) { return; }
     var e: int64 := self.cg_memo(ni);   // neu geholt: die Tabelle kann gewachsen sein
     if (e == 0) { return; }
     poke64(e + 16 + fach * 8, v);
@@ -14032,7 +14079,9 @@ pub type Codegen = class {
       var fb: int64 := flds + i * CG_CFIELD_SZ;
       var n: int64 := peek64(fb + CG_CFIELD_OFF_FIELDLEN);
       if (n == fieldLen && self.cg_seq(peek64(fb) as pchar, n, fieldName, fieldLen)) {
-        return peek64(fb + CG_CFIELD_OFF_RETSTRUCT);
+        var rn: int64 := peek64(fb + CG_CFIELD_OFF_RETSTRUCT);
+        if (rn == 0) { return 0; }
+        return self.cg_nameRetStructBytes(peek64(rn) as pchar, peek64(rn + 8));
       }
       i += 1;
     }
@@ -16195,7 +16244,7 @@ pub type Codegen = class {
         poke64(fb + CG_CFIELD_OFF_TYPENAMEPTR, 0);
         poke64(fb + CG_CFIELD_OFF_TYPENAMELEN, 0);
       }
-      poke64(fb + CG_CFIELD_OFF_RETSTRUCT, self.cg_fnPtrRetStructBytes(ftypeNode));   // #3603
+      poke64(fb + CG_CFIELD_OFF_RETSTRUCT, self.cg_fnPtrRetName(ftypeNode));   // #3790
       // WP-4.1-B: store big_endian flag + type width at fb+40
       var beFlag: int64 := (self.cg_nival(tmp) >> 1) & 1;  // bit 1 of field iVal
       var tWidth: int64 := self.cg_typeSize(ftypeNode);
@@ -16261,7 +16310,9 @@ pub type Codegen = class {
     // kommen die Selektoren ueber dessen Liste mit, sie stehen dort ebenfalls
     // vorn.
     var selBase: int64 := 0;
-    if (pIdx < 0) { selBase := self.ifaceSelCount; }
+    // #3789: Eine Basis ohne VMT-Plaetze (methodenlose Kennungs-Basis) bringt die
+    // Selektoren nicht mit; die Ableitung muss sie selbst anlegen.
+    if (pIdx < 0 || parentSlotCount == 0) { selBase := self.ifaceSelCount; }
 
     // Count own virtual methods that are new (not overriding a parent slot)
     var ownMethodCount: int64 := 0;
@@ -16599,7 +16650,7 @@ pub type Codegen = class {
         poke64(fb + CG_CFIELD_OFF_TYPENAMEPTR, 0);
         poke64(fb + CG_CFIELD_OFF_TYPENAMELEN, 0);
       }
-      poke64(fb + CG_CFIELD_OFF_RETSTRUCT, self.cg_fnPtrRetStructBytes(ftypeNode));   // #3603
+      poke64(fb + CG_CFIELD_OFF_RETSTRUCT, self.cg_fnPtrRetName(ftypeNode));   // #3790
       // WP-4.1-B: store big_endian flag + type width at fb+40
       var beFlag2: int64 := (self.cg_nival(tmp) >> 1) & 1;
       var tWidth2: int64 := self.cg_typeSize(ftypeNode);
@@ -18460,6 +18511,13 @@ pub type Codegen = class {
     if (bk == CGN_INDEX) {
       var rowArr: int64 := self.cg_nc0(baseNode);
       if (self.cg_nkind(rowArr) == CGN_IDENT) { return self.cg_arrayElemClassIdx(rowArr); }
+      // #3797: `h.m[i][j]` -- nur Wert-Structs ohne Methoden liegen dort inline. Klassen
+      // und Structs mit Methoden bleiben unaufgeloest (#2134, laut) statt zu faulten.
+      if (self.cg_nkind(rowArr) == CGN_FIELD) {
+        var fk: int64 := self.cg_arrayElemClassIdx(rowArr);
+        if (fk >= 0 && self.cg_istWertStruct(fk) != 0
+            && peek64(self.classLayouts + fk * CG_CLASS_SZ + CG_CLASS_OFF_METHCNT) == 0) { return fk; }
+      }
     }
     return -1;
   }
@@ -21009,6 +21067,13 @@ pub type Codegen = class {
           self.cg_e8(0xF2); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x2A); self.cg_e8(0xC0);
           // movq rax, xmm0      (66 48 0F 7E C0)
           self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x7E); self.cg_e8(0xC0);
+        }
+        // #3786: `x as f32` rundet auf f32-Genauigkeit (intern weiter f64).
+        if (self.cg_isF32TypeName(tname, tlen, 0) != 0) {
+          self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x6E); self.cg_e8(0xC0);  // movq xmm0, rax
+          self.cg_e8(0xF2); self.cg_e8(0x0F); self.cg_e8(0x5A); self.cg_e8(0xC0);                   // cvtsd2ss
+          self.cg_e8(0xF3); self.cg_e8(0x0F); self.cg_e8(0x5A); self.cg_e8(0xC0);                   // cvtss2sd
+          self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x7E); self.cg_e8(0xC0);  // movq rax, xmm0
         }
         // #1963: Ein Cast zwischen zwei EINHEITEN derselben Dimension ist eine
         // UMRECHNUNG, keine Umdeutung — `a as Km` meint dieselbe Strecke in
@@ -29437,9 +29502,11 @@ pub type Codegen = class {
       if (init >= 0 && self.cg_nkind(init) == CGN_NEW && (self.cg_nival(init) & 8) != 0
           && peek8(self.localIsArray + localIdx) != 0) {
         var nwCi: int64 := self.cg_findClass(self.cg_nsval(init), self.cg_nslen(init));
-        // #3591: ein Wert-Struct > 8 Byte behaelt seinen Block (#3387); eine methodlose
-        // Klasse ueber 8 Byte liegt inline, und ihr Block (cap*Schritt+16) geht zurueck.
-        if (self.cg_elemInlineStruct(nwCi) <= 8 || self.cg_istWertStruct(nwCi) == 0) { implFrei := 1; }
+        // #3591/#3798: inline liegende Elemente gehen mit Block cap*Schritt+16 zurueck
+        // (cg_arrImplFrei behaelt ihn, wenn `a[i]` als Wert entweicht). Wert-Structs > 8 Byte
+        // mit nicht rein skalaren Feldern behalten ihn (`a[i].f` zeigte in den Block).
+        if (self.cg_elemInlineStruct(nwCi) <= 8 || self.cg_istWertStruct(nwCi) == 0
+            || self.cg_structSelbstEnthalten(nwCi, 0) != 0) { implFrei := 1; }
       }
 
       // #1152: dasselbe fuer eine Map ohne Initialisierung. `var m: Map<int64,
@@ -40302,6 +40369,7 @@ pub type Codegen = class {
     var nurDeklSaved: int64 := self.cgNurDekl;   // #2014
     self.cgNurDekl := cgAusLyu;
     self.cg_genFile(head);
+    self.cg_cbUnitMerke(head);   // #3793
     // Was noch vorgemerkt ist, gehoert zu DIESEN Knoten — jetzt erzeugen,
     // nicht spaeter unter der Tabelle des einbindenden Moduls.
     self.cg_flushNested();
@@ -42121,6 +42189,7 @@ pub type Codegen = class {
     self.structArenaOff     := 0 - 1;   // #1580/#1595
     self.msAbi              := 0;  // #1674: SysV, sofern nicht win64
     self.cbTab              := alloc(256 * 8);
+    self.cbUTab := alloc(512 * 32); self.cbUCount := 0;
     self.cbCount            := 0;
     self.debugInfoEnabled   := 0;
     self.optLevel           := 2;
@@ -44885,7 +44954,7 @@ pub type Codegen = class {
   // #3552/#3554: Argumentknoten sammeln. Steht an einem fn(...)-Parameter eines
   // extern-Aufrufs (Bit 1+i der extern-Signatur, parser.lyx) ein Lyx-Funktionsname,
   // ruft C die Funktion -- und C erwartet das C-ABI, der Lyx-Eintrag nicht.
-  // Andere Ausdruecke (Variablen) bleiben unveraendert: Rest im Bericht.
+  // Andere Ausdruecke bleiben unveraendert, siehe cg_cbPruefeWert (#3793).
   fn cg_cbSammle(exd: int64, argNode: int64) {
     var declIv: int64 := peek64(self.externDecls + exd * CG_EXTERN_SZ + CG_EXTERN_OFF_NODE);
     if (declIv < 0) { return; }
@@ -44893,6 +44962,7 @@ pub type Codegen = class {
     var i: int64 := 0;
     // Bit 1+i der extern-Signatur (parser.lyx, #3552): fn-Parameter i < 7; ab 7 weist der Parser ab.
     while (cur != -1 && i < 7) {
+      if (((declIv >> (1 + i)) & 1) != 0) { self.cg_cbPruefeWert(exd, i, cur); }
       if (((declIv >> (1 + i)) & 1) != 0 && self.cg_nkind(cur) == CGN_IDENT) {
         if (self.cg_isDeclaredFunc(self.cg_nsval(cur), self.cg_nslen(cur)) != 0
             && self.cg_findLocalIdx(self.cg_nsval(cur), self.cg_nslen(cur)) < 0) {
@@ -44907,6 +44977,91 @@ pub type Codegen = class {
       cur := self.cg_nnext(cur);
       i := i + 1;
     }
+  }
+
+  fn cg_cbUnitMerke(head: int64) {
+    if (self.cbUCount >= 512) { return; }   // shortcut: Callback aus Unit 513+ meldet laut (nicht gefunden)
+    var r: int64 := self.cbUTab + self.cbUCount * 32;
+    poke64(r, self.pSrc as int64); poke64(r + 8, self.pNodes);
+    poke64(r + 16, self.pNodeCount); poke64(r + 24, head);
+    self.cbUCount := self.cbUCount + 1;
+  }
+
+  // Funktion mit Rumpf dieses Namens in der Kette ab `head` der aktiven Unit.
+  fn cg_cbSucheFn(head: int64, nm: pchar, nl: int64): int64 {
+    var cur: int64 := head;
+    while (cur != -1) {
+      if (self.cg_nkind(cur) == CGN_FUNC_DECL && self.cg_soIstExtern(cur) == 0
+          && self.cg_seq(self.cg_nsval(cur), self.cg_nslen(cur), nm, nl)) { return cur; }
+      cur := self.cg_nnext(cur);
+    }
+    return -1;
+  }
+
+  // #3793: Variable, Feld oder Element an einem fn(...)-Parameter traegt den
+  // Lyx-Eintrag. Unter win64 ist der nie MS-ABI, sonst passt er nicht, wenn der
+  // deklarierte C-Typ Gleitkomma oder Struct nennt -> laut statt still falsch.
+  // Ganzzahl-Signaturen bleiben (auch zum Durchreichen eines C-Zeigers).
+  fn cg_cbPruefeWert(exd: int64, i: int64, arg: int64) {
+    var k: int64 := self.cg_nkind(arg);
+    if (k == CGN_IDENT) {
+      if (self.cg_findLocalIdx(self.cg_nsval(arg), self.cg_nslen(arg)) < 0
+          && self.cg_isDeclaredFunc(self.cg_nsval(arg), self.cg_nslen(arg)) != 0) { return; }
+    } else if (k != CGN_FIELD && k != CGN_INDEX) { return; }
+    var b: int64 := self.externDecls + exd * CG_EXTERN_SZ;
+    var nm: pchar := peek64(b) as pchar;
+    var nl: int64 := peek64(b + CG_EXTERN_OFF_NAMELEN);
+    if (self.msAbi == 0 && self.cg_cbTextBrauchtHuelle(nm, nl, i) == 0) { return; }
+    EPrintStrLn("codegen error: Funktions-Variable oder -Feld an einem fn(...)-Parameter einer extern-Funktion (Gleitkomma, Struct oder win64) ist nicht umgesetzt (#3793); Funktionsnamen uebergeben oder den Parameter als int64 deklarieren"c);
+    exit(1);
+  }
+
+  // Nennt der Typtext von Parameter `i` der extern fn `nm` Gleitkomma oder ein
+  // Struct? Gesucht wird in der eigenen Unit, dann in den importierten.
+  fn cg_cbTextBrauchtHuelle(nm: pchar, nl: int64, i: int64): int64 {
+    var svSrc: pchar := self.pSrc;
+    var svNodes: int64 := self.pNodes;
+    var svCnt: int64 := self.pNodeCount;
+    var head: int64 := self.topLevelHead;
+    var u: int64 := 0;
+    var erg: int64 := 0 - 1;
+    while (erg < 0 && u <= self.cbUCount) {
+      if (u > 0) {
+        var r: int64 := self.cbUTab + (u - 1) * 32;
+        self.pSrc := peek64(r) as pchar; self.pNodes := peek64(r + 8); self.pNodeCount := peek64(r + 16);
+        head := peek64(r + 24);
+      }
+      var cur: int64 := head;
+      while (cur != -1 && erg < 0) {
+        if (self.cg_nkind(cur) == CGN_FUNC_DECL && self.cg_soIstExtern(cur) != 0
+            && self.cg_seq(self.cg_nsval(cur), self.cg_nslen(cur), nm, nl)) {
+          erg := 0;
+          var es: int64 := ExtSigFind(ExtSigTab(self.pNodes), cur);
+          if (es != 0) {
+            var v: int64 := peek64(es + ES_P0 + i * 8);
+            var p: int64 := self.pSrc as int64 + (v & 0xFFFFFFFF);
+            var len: int64 := v >> 32;
+            var a: int64 := 0;
+            var z: int64 := 0;
+            while (z <= len) {
+              var c: int64 := 0;
+              if (z < len) { c := peek8(p + z); }
+              var wort: bool := (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95;
+              if (!wort) {
+                if (z > a && self.cg_abiArt((p + a) as pchar, z - a) != 0 - 1) { erg := 1; }
+                a := z + 1;
+              }
+              z += 1;
+            }
+          }
+        }
+        cur := self.cg_nnext(cur);
+      }
+      u += 1;
+    }
+    self.pSrc := svSrc; self.pNodes := svNodes; self.pNodeCount := svCnt;
+    if (erg < 0) { return 0; }
+    return erg;
   }
 
   fn cg_cbIstKnoten(ni: int64): int64 {
@@ -44953,21 +45108,42 @@ pub type Codegen = class {
         j += 1;
       }
       if (dup == 0) {
-        var fni: int64 := -1;
-        var cur: int64 := head;
-        while (cur != -1 && fni < 0) {
-          if (self.cg_nkind(cur) == CGN_FUNC_DECL && self.cg_seq(self.cg_nsval(cur), self.cg_nslen(cur), nm, nl)) { fni := cur; }
-          cur := self.cg_nnext(cur);
-        }
+        var fni: int64 := self.cg_cbSucheFn(head, nm, nl);
+        var svSrc: pchar := self.pSrc;
+        var svNodes: int64 := self.pNodes;
+        var svCnt: int64 := self.pNodeCount;
         if (fni < 0) {
-          // Funktion einer importierten Einheit: ihr Knoten liegt nicht in dieser Einheit
-          EPrintStr("codegen error: Funktion `"c);
-          sys_write(2, nm as int64, nl);
-          EPrintStrLn("` als fn-Argument an eine extern-Funktion: nur Funktionen dieser Einheit sind umgesetzt (#3552, Rest)"c);
-          exit(1);
+          // #3793: Funktion einer importierten Unit -- in ihrem Kontext erzeugen.
+          var u: int64 := 0;
+          var treffer: int64 := -1;
+          while (u < self.cbUCount) {
+            var r: int64 := self.cbUTab + u * 32;
+            self.pSrc := peek64(r) as pchar; self.pNodes := peek64(r + 8); self.pNodeCount := peek64(r + 16);
+            var d: int64 := self.cg_cbSucheFn(peek64(r + 24), nm, nl);
+            self.pSrc := svSrc; self.pNodes := svNodes; self.pNodeCount := svCnt;
+            if (d >= 0) {
+              if (treffer >= 0) {
+                EPrintStr("codegen error: Funktion `"c);
+                sys_write(2, nm as int64, nl);
+                EPrintStrLn("` als fn-Argument: in mehreren Units deklariert, nicht eindeutig (#3793)"c);
+                exit(1);
+              }
+              treffer := u; fni := d;
+            }
+            u += 1;
+          }
+          if (treffer < 0) {
+            EPrintStr("codegen error: Funktion `"c);
+            sys_write(2, nm as int64, nl);
+            EPrintStrLn("` als fn-Argument an eine extern-Funktion: keine Deklaration gefunden (#3793)"c);
+            exit(1);
+          }
+          var rt: int64 := self.cbUTab + treffer * 32;
+          self.pSrc := peek64(rt) as pchar; self.pNodes := peek64(rt + 8); self.pNodeCount := peek64(rt + 16);
         }
         if (self.msAbi != 0) { self.cg_cbEmitMs(fni); }
         else { self.cg_soEmitHuelle(fni, 1); }
+        self.pSrc := svSrc; self.pNodes := svNodes; self.pNodeCount := svCnt;
       }
       i += 1;
     }
@@ -45167,14 +45343,13 @@ pub type Codegen = class {
     var fnlen: int64 := self.cg_nslen(ni);
     if (self.cg_findLabel(fname, fnlen) < 0) { self.cg_soMeldeFn(ni, "keine Funktionsmarke (#2124)."c); }
     var retTy: int64 := self.cg_nc1(ni);
-    // #3553: Struct nach Wert nur in der Callback-Huelle (cb); --shared bleibt bei #2124.
+    // #3553/#3802: Struct nach Wert in Callback- wie in Export-Huellen.
     var rci: int64 := 0 - 1;
     var rsz: int64 := 0;
     var rbits: int64 := 0;
     var retMem: int64 := 0;   // C liefert den Zielzeiger in rdi
     var hid: int64 := 0;      // die Lyx-Funktion erwartet einen (wie cg_fnRetStructBytes)
     if (self.cg_typeIstWertStruct(retTy) != 0) {
-      if (cb == 0) { self.cg_soMeldeFn(ni, "Struct-Rueckgabe nach Wert ist an der C-Schnittstelle nicht umgesetzt (#2124)."c); }
       rci := self.cg_findClass(self.cg_nsval(retTy), self.cg_nslen(retTy));
       rsz := self.cg_classStructSize(rci);
       rbits := self.cg_abiBits(rci, 0);
@@ -45199,7 +45374,6 @@ pub type Codegen = class {
       var pt: int64 := self.cg_nc0(p);
       var art: int64 := 0 - 1 - self.cg_soKlasse(pt);
       if (self.cg_typeIstWertStruct(pt) != 0) {
-        if (cb == 0) { self.cg_soMeldeFn(ni, "Struct-Parameter nach Wert sind an der C-Schnittstelle nicht umgesetzt (#2124)."c); }
         art := self.cg_findClass(self.cg_nsval(pt), self.cg_nslen(pt));
       }
       poke64(kl + i * 8, art);

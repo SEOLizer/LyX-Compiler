@@ -128,19 +128,13 @@ pub type EmitARM64 = class {
 
   // WP-AND-02 Phase C: shared-library mode toggle and dynamic-relocation buffer.
   // When isSharedLib != 0, emitLoadGlobal / emitStoreGlobal use PC-relative
-  // literal-pool loads instead of MOVZ/MOVK chains, and each pool slot is
-  // recorded as an R_AARCH64_RELATIVE entry for runtime fix-up by the loader.
-  // relocBuf holds Elf64_Rela records (24 bytes each).
+  // literal-pool loads instead of MOVZ/MOVK chains.
   isSharedLib:     int64;
-  relocBuf:        int64;
-  relocCount:      int64;
-  relocCap:        int64;
 
   // WP-AND-upstream-fix v5: separate tracking for IRO_LOAD_GLOBAL slots.
   // Records are 16 bytes: {slotCodeOff:i64, globalIdx:i64}. writeELFSharedLib
   // patches each slot to the global's .data address and emits the matching
-  // R_AARCH64_RELATIVE entry. Kept apart from relocBuf so global slots
-  // don't collide with non-global PIC relocations.
+  // R_AARCH64_RELATIVE entry.
   globalRelocBuf:    int64;
   globalRelocCount:  int64;
   globalRelocCap:    int64;
@@ -173,7 +167,7 @@ pub type EmitARM64 = class {
 
   // #3611: Zeichenkettenliterale liegen NICHT mehr im Code (R-X), sondern in
   // einem Pool, den der ELF-Schreiber in das beschreibbare RW-Segment legt.
-  // litPool == 1 schaltet das ein (nur emitARM64 im ELF-Weg; macOS und
+  // litPool == 1 schaltet das ein (ELF und Windows-PE; macOS und
   // Windows lassen es aus). Der Pool wird als Bytes gesammelt, je Literal
   // merkt litRecBuf {ADRP-Offset, Poolversatz} (16 Byte); gebacken wird in
   // writeELF, writeELFExecDynamic und writeELFSharedLib mit _a64PatchAdrp.
@@ -260,9 +254,6 @@ pub type EmitARM64 = class {
 
     // WP-AND-02 Phase C: dynamic-reloc state. Buffer grows on demand.
     self.isSharedLib := 0;
-    self.relocCap    := 32;
-    self.relocBuf    := alloc(self.relocCap * 24);
-    self.relocCount  := 0;
 
     // WP-AND-upstream-fix v5: global-load slot tracking (16 bytes/entry).
     self.globalRelocCap   := 32;
@@ -1230,10 +1221,8 @@ pub type EmitARM64 = class {
     self.isSharedLib := flag;
   }
 
-  fn getRelocBuf(): int64   { return self.relocBuf; }
   fn getGotCallBuf(): int64   { return self.gotCallBuf; }     // #2117
   fn getGotCallCount(): int64 { return self.gotCallCount; }   // #2117
-  fn getRelocCount(): int64 { return self.relocCount; }
 
   // -------------------------------------------------------------------------
   // Top-level emit
@@ -2825,7 +2814,7 @@ pub type EmitARM64 = class {
       while pp < pad { self._litByte(0); pp := pp + 1; }
       return;
     }
-    // Ohne litPool (macOS, Windows-PE, .o): Bytes inline im Code, wie bisher.
+    // Ohne litPool (nur macOS, #3792): Bytes inline im Code.
     // ADR x0, #8  — the string begins 8 bytes (ADR + B) after this ADR.
     self.emit32(0x10000040);
     // B over the inline string: (4 + padded) bytes ahead of this B.
@@ -6464,7 +6453,7 @@ pub type EmitARM64 = class {
     self.emit32(0x14000000);                   // B ueber die Huelle -- nachgetragen
     var start: int64 := 0;
     if satzBlob >= 0 {
-      start := self.emitHuelleStrukt(funcId, hsig & 255, (hsig >> 8) & 65535, (hsig >> 32) & 3, satzBlob);
+      start := self.emitHuelleStrukt(funcId, hsig & 255, (hsig >> 8) & 65535, (hsig >> 32) & 3, satzBlob, 1);
     } else {
       start := self.emitHuelleKern(funcId, hsig & 255, (hsig >> 8) & 65535, (hsig >> 32) & 3, 1);
     }
@@ -6484,7 +6473,7 @@ pub type EmitARM64 = class {
   // Eine Struct-Rueckgabe kommt als Zeiger aus dem Lyx-Eintrag und wird nach
   // AAPCS64 in x0/x1 bzw. d/s-Registern geliefert; ueber 16 Byte in den Speicher,
   // auf den C in x8 zeigt (x8 wird im Rahmen gesichert).
-  fn emitHuelleStrukt(funcId: int64, n: int64, arten: int64, rueck: int64, satzBlob: int64): int64 {
+  fn emitHuelleStrukt(funcId: int64, n: int64, arten: int64, rueck: int64, satzBlob: int64, fester: int64): int64 {
     var strBuf: int64 := peek64(self.ir + 32);
     var retE: int64 := peek64(strBuf + satzBlob) & 0xFFFFFFFF;
     // Einteilung der C-Parameter: Art 0 Ganzzahl-Reg, 1 f64-Reg, 2 f32-Reg, 3 Struct-Platz,
@@ -6620,10 +6609,7 @@ pub type EmitARM64 = class {
       if i >= 8 { self.emit32(0xF9000000 | ((i - 8) << 10) | (31 << 5) | 9); }                           // STR x9, [sp, #8(i-8)]
       i += 1;
     }
-    // BL Lyx-Eintrag (Patch auf funcId)
-    var blOff: int64 := self.codeLen;
-    self.emit32(0x94000000);                   // BL -- nachgetragen
-    self.addPatch(blOff, funcId, PATCH_BL, 0);
+    self._emitHuelleBl(funcId, fester);
     // Rueckgabe
     if retE != 0 {
       if self._a64IstHfa(strBuf, retE) != 0 {
@@ -6666,6 +6652,19 @@ pub type EmitARM64 = class {
     self.emit32(0xA8C17BFD);                   // LDP x29, x30, [sp], #16
     self.emit32(0xD65F03C0);                   // RET
     return start;
+  }
+
+  // BL zum Lyx-Eintrag. fester == 1: Patch (waehrend emit(), Ziel vorwaerts
+  // moeglich), 0: nach emit(), die Adresse steht schon fest.
+  fn _emitHuelleBl(funcId: int64, fester: int64) {
+    if fester != 0 {
+      var blOff: int64 := self.codeLen;
+      self.emit32(0x94000000);                 // BL -- nachgetragen
+      self.addPatch(blOff, funcId, PATCH_BL, 0);
+    } else {
+      var ziel: int64 := peek64(self.funcAddrs + funcId * 8);
+      self.emit32(0x94000000 | (((ziel - self.codeLen) >> 2) & 0x3FFFFFF));
+    }
   }
 
   // fester == 1: BL ueber Patch (Ziel vorwaerts moeglich), 0: Ziel steht schon fest.
@@ -6711,15 +6710,7 @@ pub type EmitARM64 = class {
       i := i + 1;
     }
     free(quelle, 8 * 8);
-    // BL Rumpf
-    if fester != 0 {
-      var blOff: int64 := self.codeLen;
-      self.emit32(0x94000000);                 // BL -- nachgetragen
-      self.addPatch(blOff, funcId, PATCH_BL, 0);
-    } else {
-      var ziel: int64 := peek64(self.funcAddrs + funcId * 8);
-      self.emit32(0x94000000 | (((ziel - self.codeLen) >> 2) & 0x3FFFFFF));
-    }
+    self._emitHuelleBl(funcId, fester);
     if rueck == 1 { self.emit32(0x9E670000); }                     // FMOV d0, x0
     if rueck == 2 {
       self.emit32(0x9E670000);                                     // FMOV d0, x0

@@ -72,7 +72,17 @@ OVMF_VARS="$(dirname "$OVMF_CODE")/$(basename "$OVMF_CODE" | sed 's/CODE/VARS/')
 # Quota, die `df` nicht zeigt und die sich mit den Nachbarsitzungen teilt --
 # darum wird der Platz GETASTET und nicht gerechnet.
 TMP="$(mktemp -d)" || skip "kein Kratzverzeichnis"
-trap 'rm -rf "$TMP"' EXIT
+# #3788: ein roter Lauf hebt serielle Ausgaben, QEMU-/Bauprotokolle und die
+# Nutzlasten auf (ohne die Abbilder); vorher loeschte der Trap alles.
+beleg_und_raeumen() {
+  if [ "$FAIL" != "0" ]; then
+    local ziel="${LYXOS_GERAET_BELEG:-$ROOT/build/lyxos-geraet-fehl}/$(date +%Y%m%d-%H%M%S)-$$"
+    mkdir -p "$ziel" && cp "$TMP"/*.txt "$TMP"/*.log "$TMP"/*.lbf "$ziel"/ 2>/dev/null
+    echo "Belege: $ziel"
+  fi
+  rm -rf "$TMP"
+}
+trap beleg_und_raeumen EXIT
 if ! dd if=/dev/zero of="$TMP/platz" bs=1M count=400 status=none 2>/dev/null; then
   rm -f "$TMP/platz"
   skip "weniger als 400 MB Luft -- das Abbild (256 MB) plus data.img (64 MB) passt nicht"
@@ -92,8 +102,12 @@ fahre() {
   mcopy -o -i "$TMP/disk.img@@1048576" "$lbf" ::/vega.elf 2>"$TMP/mcopy.log" || return 92
   [ "$(mtype -i "$TMP/disk.img@@1048576" ::/vega.elf 2>/dev/null | head -c4)" = "LYX!" ] || return 93
   : > "$ziel"
+  # #3788: -smp 1. Der LyxOS-Kern serialisiert die serielle Leitung nicht
+  # zwischen den Kernen: mit -smp 4 mischten sich die Meldungen der Nebenkerne
+  # zeichenweise in die Marken (5 von 12 Laeufen Start- oder Endmarke zerrissen,
+  # mit -smp 1 0 von 13). Dieser Test misst Uebersetzer und Lader, nicht SMP.
   timeout "$GRENZE" qemu-system-x86_64 \
-      $KVM -smp 4 -machine pc -m 512M \
+      $KVM -smp 1 -machine pc -m 512M \
       -drive if=pflash,format=raw,unit=0,file="$OVMF_CODE",readonly=on \
       -drive if=pflash,format=raw,unit=1,file="$TMP/vars.fd" \
       -drive file="$TMP/disk.img",format=raw,if=ide,index=0 \
@@ -144,7 +158,7 @@ if grep -q 'LYXOS-PROBE-START-7F3A' "$TMP/s0.txt"; then
   ok "Stufe 0: das Programm ist auf dem Geraet angelaufen"
 else
   no "Stufe 0: Anlauf" "Startmarke fehlt"
-  echo "  letzte Zeilen:"; tail -5 "$TMP/s0.txt" | sed 's/^/    /'; ende
+  echo "  serielle Ausgabe vollstaendig:"; sed 's/^/    /' "$TMP/s0.txt"; ende
 fi
 if grep -q 'LYXOS-PROBE-SUMME 500500' "$TMP/s0.txt"; then
   ok "Stufe 0: gerechnet wurde auf dem Geraet, und richtig (1..1000 = 500500)"
@@ -195,7 +209,7 @@ if grep -q '^fails 0' "$TMP/s1.txt"; then
 else
   gef="$(grep -m1 '^fails' "$TMP/s1.txt" || echo '(keine fails-Zeile)')"
   no "Stufe 1: RFC 8448" "$gef"
-  echo "  letzte Zeilen der Geraeteausgabe:"; tail -6 "$TMP/s1.txt" | sed 's/^/    /'
+  echo "  serielle Ausgabe vollstaendig:"; sed 's/^/    /' "$TMP/s1.txt"
 fi
 for marke in 'x25519-geheimnis-client ok' 'master-secret ok' 'verify-data ok' 'gekippter-record-abgewiesen 1'; do
   if grep -q "$marke" "$TMP/s1.txt"; then
