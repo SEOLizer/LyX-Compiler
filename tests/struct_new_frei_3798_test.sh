@@ -54,6 +54,16 @@ lauf() {   # <ziel> <emulator>
         [ "$rc" = 0 ] && [ "$out" = "$(printf '11\n22')" ] && ok "$t entweichende Elemente gueltig" || no "$t entweicht rc=$rc: $out"
     else no "$t entweicht baut nicht"; fi
 }
+# push auf `var a: S[];` (IR): freigegebene Laenge = belegte Laenge
+printf 'type S = struct { a: int64; b: int64; c: int64; };\nfn main(): int64 { var arr: S[]; var s: S; s.a := 1; var i: int64 := 0; while (i < 2000) { arr.push(s); i := i + 1; } var v: int64 := arr[1999].a; PrintLn(v); return 0; }\n' > "$TMP/push.lyx"
+Q="${QEMU_ARM64:-qemu-aarch64}"
+if command -v "$Q" >/dev/null 2>&1 && "$LYXC" "$TMP/push.lyx" --target=arm64 --std-path="$ROOT" -o "$TMP/pu" >"$TMP/log" 2>&1; then
+    "$Q" -strace "$TMP/pu" > "$TMP/st" 2>&1
+    m="$(grep -o 'mmap(NULL,[0-9]*' "$TMP/st" | tail -1 | cut -d, -f2)"
+    u="$(grep -o 'munmap([0-9a-fx]*,[0-9]*' "$TMP/st" | tail -1 | cut -d, -f2)"
+    # die Anlage rundet auf 16; freigegeben wird cap*24+16
+    [ -n "$u" ] && [ $((m - u)) -ge 0 ] && [ $((m - u)) -lt 16 ] && ok "arm64 push gibt die volle Laenge zurueck" || no "arm64 push: belegt $m, frei $u"
+else echo "SKIP arm64 push"; fi
 lauf x86_64 ""
 lauf arm64 "${QEMU_ARM64:-qemu-aarch64}"
 lauf riscv64 "${QEMU_RISCV64:-qemu-riscv64}"

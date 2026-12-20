@@ -36,5 +36,8 @@ gemischt "$S" 'P[]'      '[2]P'
 gemischt "$S" 'P[2]'     'P[] := new P[2]'
 gemischt "$K" 'P[]'      'P[2]'
 gemischt "$K" 'P[2]'     'P[] := new P[2]'
+# methodenlose Klasse bis 8 Byte ist in beiden Formen eine Referenz -- keine Meldung
+printf 'type P = class { a: f32; b: bool; c: char; };\nfn n(x: P[]): int64 { return len(x); }\nfn main(): int64 { var ar: P[2]; PrintLn(n(ar)); return 0; }\n' > "$TMP/p.lyx"
+if "$LYXC" "$TMP/p.lyx" --std-path="$ROOT" -o "$TMP/bin" >"$TMP/log" 2>&1; then ok "Klasse 6 Byte nicht abgewiesen"; else no "Klasse 6 Byte abgewiesen"; fi
 echo "array_struct_param_3796: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" = 0 ]
