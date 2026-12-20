@@ -24,6 +24,14 @@ ok()  { echo "PASS $1"; PASS=$((PASS+1)); }
 nok() { echo "FAIL $1"; FAIL=$((FAIL+1)); }
 BPID=""; SPID=""
 aufraeumen() {
+  # #3645: Bei Fehlschlag das Protokoll des Fakes ins Testprotokoll, auf jedem Austrittspfad
+  # (auch "Fake startet nicht" und Absturz). Der Exitcode des Fakes steht vor dem Kill fest.
+  if [ "$FAIL" -ne 0 ] && [ -f "$TMP/fake.out" ]; then
+    echo "--- fake.out (Fake-BlueZ, Ausgabe und Abbruchgrund):"
+    sed 's/^/    /' "$TMP/fake.out" | tail -80
+    if [ -n "$SPID" ] && kill -0 "$SPID" 2>/dev/null; then echo "    Fake laeuft noch"
+    elif [ -n "$SPID" ]; then wait "$SPID" 2>/dev/null; echo "    Fake beendet, rc=$?"; fi
+  fi
   [ -n "$SPID" ] && kill "$SPID" 2>/dev/null
   [ -n "$BPID" ] && kill "$BPID" 2>/dev/null
   rm -rf "$TMP"
@@ -140,7 +148,9 @@ GLib.MainLoop().run()
 PYEOF
 
 rm -f "$TMP/fake.log"
-python3 "$TMP/fake_bluez.py" "$ADDR" "$TMP/fake.log" >"$TMP/fake.out" 2>&1 &
+# #3645: PYTHONFAULTHANDLER druckt bei SIGABRT/SIGSEGV den Python-Stack nach fake.out (der
+# Abbruch aus dem Lauf des Parallelbestands war dort nicht zu erkennen).
+PYTHONFAULTHANDLER=1 python3 "$TMP/fake_bluez.py" "$ADDR" "$TMP/fake.log" >"$TMP/fake.out" 2>&1 &
 SPID=$!
 for _ in $(seq 1 40); do grep -q BEREIT "$TMP/fake.log" 2>/dev/null && break; sleep 0.25; done
 if ! grep -q BEREIT "$TMP/fake.log" 2>/dev/null; then

@@ -1128,7 +1128,7 @@ pub type EmitRISCV64 = class {
     // Signatur der Deklaration (parser._parseExternFn).
     if op == IRO_CALL_EXTERN {
       self.rv_callExtern(src1, src2, imm, dest, self.getInstrField(idx, IR_INSTR_OFF_SRC3),
-                         self.getInstrField(idx, IR_INSTR_OFF_IMMFLOAT));
+                         self.getInstrField(idx, IR_INSTR_OFF_IMMFLOAT), self.getInstrField(idx, IR_INSTR_OFF_STROFF));
     }
     // #1806: Aufruf ueber einen Funktionszeiger. Die Argumente liegen wie beim
     // gewoehnlichen Aufruf, die Zieladresse steht in einem Slot.
@@ -1151,7 +1151,9 @@ pub type EmitRISCV64 = class {
     }
     // #1806: Adresse einer Funktion als Wert. Erst muss `add` als ZAHL
     // entstehen, bevor `f(a, b)` sie indirekt rufen kann.
-    if op == IRO_FUNC_ADDR {
+    // #3552: imm != 0 -- Funktionsname an einem fn(...)-Parameter einer extern-Funktion: C-ABI-Huelle.
+    if op == IRO_FUNC_ADDR && (imm & 1) != 0 { self.rv_cbHuelle(src1, imm >> 1, dest, self.getInstrField(idx, IR_INSTR_OFF_STROFF)); }
+    if op == IRO_FUNC_ADDR && (imm & 1) == 0 {
       var faOff: int64 := self.codeLen;
       self.rv_e32(0x17 | (RV_T0 << 7));          // AUIPC t0, 0 — nachgetragen
       self.rv_ADDI(RV_T0, RV_T0, 0);             // ADDI  t0, t0, 0 — nachgetragen
@@ -1250,7 +1252,12 @@ pub type EmitRISCV64 = class {
     }
     if op == IRO_FTOI {
       self.rv_FLD(0, RV_FP, self.slotOff(src1));
-      self.rv_FCVT_L_D(RV_T0, 0);             // t0 = (int64) f0, abgeschnitten
+      self.rv_FCVT_L_D(RV_T0, 0);             // t0 = (int64) f0, abgeschnitten, saettigend
+      // #3565: NaN -> 0 (FCVT liefert dafuer INT64_MAX). feq.d t1, f0, f0 gibt 1 je
+      // geordnetem Wert; t1 := -t1 (Maske), t0 &= t1.
+      self.rv_e32(0x53 | (RV_T1 << 7) | (2 << 12) | (0 << 15) | (0 << 20) | (0x51 << 25));   // FEQ.D t1, f0, f0
+      self.rv_e32(0x33 | (RV_T1 << 7) | (0 << 15) | (RV_T1 << 20) | (0x20 << 25));           // SUB t1, zero, t1
+      self.rv_e32(0x33 | (RV_T0 << 7) | (7 << 12) | (RV_T0 << 15) | (RV_T1 << 20));          // AND t0, t0, t1
       self.rv_storeSlot(dest);
     }
     // #1764: Gleitkomma-Rechnung ueber f0/f1. Zwischen Laden und Speichern
@@ -3783,10 +3790,264 @@ pub type EmitRISCV64 = class {
       self.rv_FMV_D_X(0, RV_A0);
       self.rv_e32(0x53 | (10 << 7) | (1 << 20) | (0x20 << 25));           // FCVT.S.D fa0, ft0
     }
+    // #3558: uint32-Rueckgabe (Bit 2, nur Callback-Huellen): C erwartet sign-erweitert (LP64).
+    if (rueck & 4) != 0 {
+      self.rv_SLLI(RV_A0, RV_A0, 32);
+      self.rv_e32(0x13 | (RV_A0 << 7) | (5 << 12) | (RV_A0 << 15) | ((0x400 | 32) << 20));   // SRAI 32
+    }
     self.rv_LD(RV_RA, RV_SP, 0);
     self.rv_ADDI(RV_SP, RV_SP, 16);
     self.rv_RET();
     return start;
+  }
+  // #3553: Huelle mit Struct-Parametern und Struct-Rueckgabe (LP64D, C -> Lyx).
+  // Blob und Klassen wie bei arm64 (_irCbHuelle): Eintrag 0 die Rueckgabe, dann je
+  // Parameter ein Eintrag (Satz, Klasse 0/1/2/3). Die Huelle rettet ra, a0..a7 und
+  // fa0..fa7 in den Rahmen, baut jedes Struct in seinen Platz (Worte aus a, Blaetter
+  // aus fa/a) und reicht dem Lyx-Eintrag einen Zeiger darauf. Parameter auf dem
+  // Stapel stehen im Aufruferrahmen (sp + Rahmen + Versatz). Rueckgabe-Struct: der
+  // Lyx-Eintrag liefert einen Zeiger in a0; die Blaetter gehen nach fa0/fa1 bzw.
+  // a0/a1; ueber 16 Byte in den Speicher, den C in a0 vorgibt (im Rahmen gesichert).
+  fn rv_emitHuelleStrukt(funcId: int64, n: int64, rueck: int64, satzBlob: int64): int64 {
+    var strBuf: int64 := peek64(self.ir + 32);
+    // Ausgehende Stapelargumente (Lyx-Parameter ab dem neunten) liegen ganz unten im Rahmen
+    var oa: int64 := 0;
+    if n > 8 { oa := (n - 8) * 8; }
+    if (oa & 15) != 0 { oa += 8; }
+    var retE: int64 := peek64(strBuf + satzBlob) & 0xFFFFFFFF;
+    var retPtr: int64 := 0;
+    if retE != 0 && peek64(strBuf + retE) > 16 { retPtr := 1; }
+    // Rahmen: 0 ra, 16.. a0..a7 (8 je), 80.. fa0..fa7, ab 144 die Struct-Plaetze
+    var pArt: int64 := alloc(8 * (n + 1));
+    var pR:   int64 := alloc(8 * (n + 1));
+    var pO:   int64 := alloc(8 * (n + 1));
+    var pW:   int64 := alloc(8 * (n + 1));
+    var gi: int64 := retPtr;
+    var fi: int64 := 0;
+    var sa: int64 := 0;
+    var frame: int64 := 144 + oa;
+    var i: int64 := 0;
+    while i < n {
+      var e: int64 := peek64(strBuf + satzBlob + (i + 1) * 8);
+      var sat: int64 := e & 0xFFFFFFFF;
+      var kl: int64 := e >> 32;
+      if sat == 0 {
+        if kl == 0 {
+          if gi < 8 { poke64(pArt + i * 8, 0); poke64(pR + i * 8, gi); gi += 1; }
+          else { poke64(pArt + i * 8, 6); poke64(pR + i * 8, sa); sa += 8; }
+        } else if fi < 8 {
+          poke64(pArt + i * 8, kl); poke64(pR + i * 8, fi); fi += 1;
+        } else if gi < 8 {
+          EPrintStrLn("error: riscv: Callback mit Struct: Gleitkommawert im Ganzzahlregister (#3553, Rest)."c); exit(1);
+        } else {
+          EPrintStrLn("error: riscv: Callback mit Struct: Gleitkommawert auf dem Stapel (#3553, Rest)."c); exit(1);
+        }
+      } else {
+        var sz: int64 := peek64(strBuf + sat);
+        var k4: int64 := self._rvKlasse(strBuf, sat);
+        if k4 == 0 {
+          if gi < 8 { poke64(pArt + i * 8, 5); poke64(pR + i * 8, gi); gi += 1; }
+          else { poke64(pArt + i * 8, 10); poke64(pR + i * 8, sa); sa += 8; }
+        } else if (k4 == 1 && fi < 8) {
+          poke64(pArt + i * 8, 9); poke64(pR + i * 8, fi); poke64(pO + i * 8, frame); frame += 8; fi += 1;
+        } else if (k4 == 2 && fi + 2 <= 8) {
+          poke64(pArt + i * 8, 14); poke64(pR + i * 8, fi); poke64(pO + i * 8, frame); frame += 16; fi += 2;
+        } else if (k4 == 3 && fi < 8 && gi < 8) {
+          poke64(pArt + i * 8, 13); poke64(pR + i * 8, fi); poke64(pW + i * 8, gi); poke64(pO + i * 8, frame); frame += 16; fi += 1; gi += 1;
+        } else {
+          var wd: int64 := (sz + 7) / 8;
+          if gi + wd <= 8 {
+            poke64(pArt + i * 8, 11); poke64(pR + i * 8, gi); poke64(pW + i * 8, wd); poke64(pO + i * 8, frame);
+            frame += wd * 8; gi += wd;
+          } else {
+            poke64(pArt + i * 8, 12); poke64(pR + i * 8, sa); poke64(pW + i * 8, sz); sa += wd * 8;
+          }
+        }
+      }
+      i += 1;
+    }
+    if (frame & 15) != 0 { frame += 8; }
+    if frame > 2032 { EPrintStrLn("error: riscv: Callback mit Struct-Parametern: Rahmen ueber 2 KB (#3553)."c); exit(1); }
+    var start: int64 := self.codeLen;
+    self.rv_ADDI(RV_SP, RV_SP, 0 - frame);
+    self.rv_SD(RV_RA, RV_SP, oa);
+    // f32 in Registern auf f64 bringen (scalar), dann alle Register retten
+    i := 0;
+    while i < n {
+      if peek64(pArt + i * 8) == 2 { var q: int64 := peek64(pR + i * 8); self.rv_e32(0x53 | ((10 + q) << 7) | ((10 + q) << 15) | (0x21 << 25)); }
+      i += 1;
+    }
+    var r: int64 := 0;
+    while r < 8 {
+      self.rv_SD(RV_A0 + r, RV_SP, oa + 16 + r * 8);
+      self.rv_FSD(10 + r, RV_SP, oa + 80 + r * 8);
+      r += 1;
+    }
+    // Struct-Plaetze fuellen (Quellen: Rettungsplatz der Register)
+    i := 0;
+    while i < n {
+      var ar: int64 := peek64(pArt + i * 8);
+      var sat2: int64 := (peek64(strBuf + satzBlob + (i + 1) * 8)) & 0xFFFFFFFF;
+      if sat2 != 0 && ar >= 9 && ar <= 14 {
+        var sz2: int64 := peek64(strBuf + sat2);
+        var ob: int64 := peek64(pO + i * 8);
+        var rr: int64 := peek64(pR + i * 8);
+        if ar == 9 {
+          // ein fp-Blatt: Blatt 0 aus fa_rr
+          self._rvBlattAusFp(strBuf, sat2, 0, oa + 80 + rr * 8, ob);
+        }
+        if ar == 14 {
+          self._rvBlattAusFp(strBuf, sat2, 0, oa + 80 + rr * 8, ob);
+          self._rvBlattAusFp(strBuf, sat2, 1, oa + 80 + (rr + 1) * 8, ob);
+        }
+        if ar == 13 {
+          var k0: int64 := 0;
+          while k0 < 2 {
+            if self._rvSatzArt(strBuf, sat2, k0) != 0 { self._rvBlattAusFp(strBuf, sat2, k0, oa + 80 + rr * 8, ob); }
+            else { self._rvBlattAusGp(strBuf, sat2, k0, oa + 16 + peek64(pW + i * 8) * 8, ob); }
+            k0 += 1;
+          }
+        }
+        if ar == 11 {
+          // Worte aus a_rr.. ins Speicherbild (Rest-Bytes einzeln)
+          var w: int64 := 0;
+          while w * 8 < sz2 {
+            var nb: int64 := sz2 - w * 8;
+            if nb >= 8 { self.rv_LD(RV_T0, RV_SP, oa + 16 + (rr + w) * 8); self.rv_SD(RV_T0, RV_SP, ob + w * 8); }
+            else {
+              var j: int64 := 0;
+              while j < nb {
+                self.rv_LD(RV_T0, RV_SP, oa + 16 + (rr + w) * 8);
+                self.rv_SRLI_T0(j * 8);
+                self.rv_SB(RV_T0, RV_SP, ob + w * 8 + j);
+                j += 1;
+              }
+            }
+            w += 1;
+          }
+        }
+      }
+      i += 1;
+    }
+    // Lyx-Parameter: die ersten acht nach a0..a7, ab dem neunten auf den Stapel (wie LP64D)
+    i := 0;
+    while i < n {
+      var ar2: int64 := peek64(pArt + i * 8);
+      var rr2: int64 := peek64(pR + i * 8);
+      var ob2: int64 := peek64(pO + i * 8);
+      var dr: int64 := RV_A0 + i;
+      if i >= 8 { dr := RV_T0; }
+      if ar2 == 0 { self.rv_LD(dr, RV_SP, oa + 16 + rr2 * 8); }
+      else if ar2 == 1 || ar2 == 2 { self.rv_LD(dr, RV_SP, oa + 80 + rr2 * 8); }
+      else if ar2 == 5 { self.rv_LD(dr, RV_SP, oa + 16 + rr2 * 8); }
+      else if ar2 == 6 { self.rv_LD(dr, RV_SP, frame + rr2); }
+      else if ar2 == 10 { self.rv_LD(dr, RV_SP, frame + rr2); }
+      else if ar2 == 9 || ar2 == 14 || ar2 == 11 || ar2 == 13 { self.rv_ADDI(dr, RV_SP, ob2); }
+      else if ar2 == 12 { self.rv_ADDI(dr, RV_SP, frame + rr2); }
+      if i >= 8 { self.rv_SD(RV_T0, RV_SP, (i - 8) * 8); }
+      i += 1;
+    }
+    // BL: AUIPC ra + JALR ra (Patch)
+    var callOff: int64 := self.codeLen;
+    self.rv_e32(0x17 | (RV_RA << 7));                                     // AUIPC ra, 0
+    self.rv_e32(0x67 | (RV_RA << 7) | (RV_RA << 15));                     // JALR ra, 0(ra)
+    self.addPatch(callOff, funcId, RV_PATCH_BL, 0);
+    // Rueckgabe
+    if retE != 0 {
+      self.rv_MV(RV_T1, RV_A0);
+      if retPtr != 0 {
+        // Kopie in den Speicher, den C in a0 vorgegeben hat (im Rahmen bei 16)
+        self.rv_LD(RV_T2, RV_SP, oa + 16);
+        var k2: int64 := 0;
+        var szr: int64 := peek64(strBuf + retE);
+        while k2 + 8 <= szr { self.rv_LD(RV_T0, RV_T1, k2); self.rv_SD(RV_T0, RV_T2, k2); k2 += 8; }
+        while k2 < szr { self.rv_LBU(RV_T0, RV_T1, k2); self.rv_SB(RV_T0, RV_T2, k2); k2 += 1; }
+      } else {
+        var kr: int64 := self._rvKlasse(strBuf, retE);
+        var nr: int64 := peek64(strBuf + retE + 8);
+        if kr == 4 {
+          self.rv_LD(RV_A0 + 1, RV_T1, 8);                       // a1 zuerst (a0 ist die Basis)
+          self.rv_LD(RV_A0, RV_T1, 0);
+        } else {
+          var k3: int64 := 0;
+          var fn3: int64 := 0;
+          var gn3: int64 := 0;
+          while k3 < nr {
+            var off3: int64 := self._rvSatzLeaf(strBuf, retE, k3);
+            if self._rvSatzArt(strBuf, retE, k3) != 0 {
+              self._rvLadeBlatt(strBuf, retE, k3, 10 + fn3, RV_T1);
+              fn3 += 1;
+            } else {
+              gn3 += 1;
+            }
+            k3 += 1;
+          }
+          // Ganzzahlblatt zuletzt (a0 wird gebraucht): nur bei Klasse 3
+          k3 := 0;
+          while k3 < nr {
+            if self._rvSatzArt(strBuf, retE, k3) == 0 { self._rvLadeBlatt(strBuf, retE, k3, RV_A0, RV_T1); }
+            k3 += 1;
+          }
+        }
+      }
+    } else if rueck == 1 { self.rv_FMV_D_X(10, RV_A0); }
+    else if rueck == 2 {
+      self.rv_FMV_D_X(0, RV_A0);
+      self.rv_e32(0x53 | (10 << 7) | (1 << 20) | (0x20 << 25));           // FCVT.S.D fa0, ft0
+    }
+    self.rv_LD(RV_RA, RV_SP, oa);
+    self.rv_ADDI(RV_SP, RV_SP, frame);
+    self.rv_RET();
+    return start;
+  }
+
+  // Ein fp-Blatt aus einem Rettungsplatz (Bitmuster bei sp+src) in den Struct-Platz bei sp+ob.
+  fn _rvBlattAusFp(strBuf: int64, satz: int64, k: int64, src: int64, ob: int64) {
+    var off: int64 := self._rvSatzLeaf(strBuf, satz, k);
+    if self._rvSatzBreite(strBuf, satz, k) == 8 {
+      self.rv_LD(RV_T0, RV_SP, src); self.rv_SD(RV_T0, RV_SP, ob + off);
+    } else {
+      self.rv_LD(RV_T0, RV_SP, src); self.rv_SW(RV_T0, RV_SP, ob + off);
+    }
+  }
+
+  // Ein Ganzzahlblatt aus einem Rettungsplatz in den Struct-Platz bei sp+ob, exakt breit.
+  fn _rvBlattAusGp(strBuf: int64, satz: int64, k: int64, src: int64, ob: int64) {
+    var off: int64 := self._rvSatzLeaf(strBuf, satz, k);
+    var w: int64 := self._rvSatzBreite(strBuf, satz, k);
+    self.rv_LD(RV_T0, RV_SP, src);
+    if w == 1 { self.rv_SB(RV_T0, RV_SP, ob + off); }
+    else if w == 2 { self.rv_SH(RV_T0, RV_SP, ob + off); }
+    else if w == 4 { self.rv_SW(RV_T0, RV_SP, ob + off); }
+    else { self.rv_SD(RV_T0, RV_SP, ob + off); }
+  }
+
+  // SRLI t0, t0, sh
+  fn rv_SRLI_T0(sh: int64) {
+    self.rv_e32(0x13 | (RV_T0 << 7) | (5 << 12) | (RV_T0 << 15) | (sh << 20));
+  }
+
+  // #3551: Aufruf nach LP64D mit Structs. Bau: siehe rv_structCall.
+  // #3552: Huelle inline vor der Stelle des Verweises. JAL x0 springt ueber sie,
+  // AUIPC/ADDI bringen ihre Adresse nach dest (der Aufruf der Lyx-Funktion ist
+  // per RV_PATCH_BL nachgetragen, das Ziel kann vorwaerts liegen).
+  fn rv_cbHuelle(funcId: int64, hsig: int64, dest: int64, satzBlob: int64) {
+    var skip: int64 := self.codeLen;
+    self.rv_e32(0);                                                       // JAL x0, Huelle-Ende -- nachgetragen
+    var start: int64 := 0;
+    if satzBlob >= 0 {
+      start := self.rv_emitHuelleStrukt(funcId, hsig & 255, (hsig >> 32) & 7, satzBlob);
+    } else {
+      start := self.rv_emitSoHuelle(funcId, hsig & 255, (hsig >> 8) & 65535, (hsig >> 32) & 7);
+    }
+    var d: int64 := self.codeLen - skip;
+    self.rv_poke32at(skip, 0x6F | ((d & 0x100000) << 11) | ((d & 0x7FE) << 20) | ((d & 0x800) << 9) | (d & 0xFF000));
+    var r: int64 := start - self.codeLen;                                 // AUIPC-Versatz: negativ
+    var hi: int64 := (r + 0x800) >> 12;
+    var lo: int64 := r - (hi << 12);
+    self.rv_e32(0x17 | (RV_T0 << 7) | ((hi & 0xFFFFF) << 12));           // AUIPC t0, hi
+    self.rv_ADDI(RV_T0, RV_T0, lo);                                       // ADDI t0, t0, lo
+    self.rv_storeSlot(dest);
   }
   pub fn getExternBuf(): int64 { return self.extBuf; }
   pub fn getExternCount(): int64 { return self.extCount; }
@@ -3839,10 +4100,315 @@ pub type EmitRISCV64 = class {
     self.rv_e32(0x53 | (RV_T0 << 7) | (0x70 << 25));         // FMV.X.W t0, ft0
   }
 
-  fn rv_callExtern(argCount: int64, libStrOff: int64, nameStrOff: int64, dest: int64, argBase: int64, sig: int64) {
+  // #3551: Structs nach Wert an extern fn, LP64D. Blob und Saetze: siehe
+  // arm64 (_irExternSaetze in ir_lower): je Parameter ein Eintrag, niedrige 32 Bit
+  // Satz (0 = kein Struct), hohe 32 Bit Klasse (0 Ganzzahl, 1 f64, 2 f32, 3 Struct).
+  //
+  // Einteilung (psABI LP64D, Struct-Fall): ueber 2*XLEN (16 Byte) als Zeiger auf
+  // eine Kopie; ein Blatt Gleitkomma in einem fa-Register; zwei Gleitkommablaetter
+  // in zwei fa-Registern; ein Gleitkommablatt und ein Ganzzahlblatt in je einem
+  // fa- und einem a-Register; sonst Ganzzahl-Worte in a-Registern. Passt ein Struct
+  // nicht mehr in die Register, geht es ganz auf den Stapel (Register bleiben frei).
+  // Rueckgabe bis 16 Byte in a0/a1 bzw. fa0/fa1; groesser: Zeiger in a0, den der
+  // Aufrufer vorgibt (alle Argumente rutschen um eins).
+  fn _rvSatzLeaf(strBuf: int64, satz: int64, k: int64): int64 { return peek32(strBuf + satz + 16 + k * 8); }
+  fn _rvSatzArt(strBuf: int64, satz: int64, k: int64): int64 { return peek8(strBuf + satz + 16 + k * 8 + 4); }
+  fn _rvSatzBreite(strBuf: int64, satz: int64, k: int64): int64 { return peek8(strBuf + satz + 16 + k * 8 + 5); }
+
+  // Klasse eines Structs: 0 Zeiger (ueber 16 Byte), 1 ein fp-Blatt, 2 zwei fp-Blaetter,
+  // 3 ein fp- und ein Ganzzahlblatt, 4 Ganzzahl-Worte.
+  fn _rvKlasse(strBuf: int64, satz: int64): int64 {
+    var sz: int64 := peek64(strBuf + satz);
+    if sz > 16 { return 0; }
+    var n: int64 := peek64(strBuf + satz + 8);
+    var nf: int64 := 0;
+    var k: int64 := 0;
+    while k < n { if self._rvSatzArt(strBuf, satz, k) != 0 { nf += 1; } k += 1; }
+    if n == 1 && nf == 1 { return 1; }
+    if n == 2 && nf == 2 { return 2; }
+    if n == 2 && nf == 1 { return 3; }
+    return 4;
+  }
+
+  // Lade-/Speicherbefehl fuer ein Blatt: Ganzzahl exakt breit (LBU/LHU/LWU/LD), Gleitkomma FLW/FLD.
+  fn _rvLadeBlatt(strBuf: int64, satz: int64, k: int64, reg: int64, base: int64) {
+    var off: int64 := self._rvSatzLeaf(strBuf, satz, k);
+    var art: int64 := self._rvSatzArt(strBuf, satz, k);
+    if art == 2 { self.rv_FLD(reg, base, off); }
+    else if art == 1 { self.rv_e32(0x07 | (reg << 7) | (2 << 12) | (base << 15) | (off << 20)); }   // FLW
+    else {
+      var w: int64 := self._rvSatzBreite(strBuf, satz, k);
+      if w == 1 { self.rv_LBU(reg, base, off); }
+      else if w == 2 { self.rv_LHU(reg, base, off); }
+      else if w == 4 { self.rv_LWU(reg, base, off); }
+      else { self.rv_LD(reg, base, off); }
+    }
+  }
+
+  // Kopiert ein Struct (Zeiger in t1) an Stapelversatz dst (sp-relativ). Benutzt t2.
+  fn _rvStruktKopie(size: int64, dst: int64) {
+    var k: int64 := 0;
+    while k + 8 <= size {
+      self.rv_LD(RV_T2, RV_T1, k);
+      self.rv_SD(RV_T2, RV_SP, dst + k);
+      k += 8;
+    }
+    while k < size {
+      self.rv_LBU(RV_T2, RV_T1, k);
+      self.rv_SB(RV_T2, RV_SP, dst + k);
+      k += 1;
+    }
+  }
+
+  // Aufruf mit Struct-Argumenten (siehe rv_callExtern). Plan in zwei Durchgaengen wie arm64.
+  fn rv_structCall(argCount: int64, libStrOff: int64, np: int64, nl: int64, dest: int64, argBase: int64, sig: int64, strBuf: int64, satzBlob: int64) {
+    if argBase < 0 {
+      EPrintStrLn("error: riscv: Struct nach Wert an extern fn ohne Argumentblock (#3551)."c);
+      exit(1);
+    }
+    var rb: int64 := argBase;
+    var pArt: int64 := alloc(8 * (argCount + 1));   // Art: 0 a-Reg, 1 fa-Reg, 2 Stapel Ganzzahl, 3 Stapel f32, 4 Stapel f64,
+    var pA: int64 := alloc(8 * (argCount + 1));     //   5 Struct in Registern, 6 Struct auf Stapel, 7 Zeiger (a-Reg), 8 Zeiger (Stapel),
+    var pB: int64 := alloc(8 * (argCount + 1));     //   9 Struct fp/Ganzzahl-Mix, 10 fa-Paar Struct (ein Blatt je Register)
+    var pK: int64 := alloc(8 * (argCount + 1));     // Struct-Klasse (0..4), Kopie-Nummer bei Zeigern
+    var pW: int64 := alloc(8 * (argCount + 1));     // Worte bzw. Groesse
+    var cSz: int64 := alloc(8 * (argCount + 1));
+    var cOff: int64 := alloc(8 * (argCount + 1));
+    var pC2: int64 := alloc(8 * (argCount + 1));    // Kopie-Nummer je Zeiger-Argument
+    var nKop: int64 := 0;
+    // Hidden-Rueckgabezeiger: a0
+    var retSat: int64 := peek64(strBuf + satzBlob) & 0xFFFFFFFF;
+    var gi: int64 := 0;
+    if retSat != 0 && peek64(strBuf + retSat) > 16 { gi := 1; }
+    var fi: int64 := 0;
+    var nsaa: int64 := 0;
+    var i: int64 := 0;
+    while i < argCount {
+      var e: int64 := 0;
+      if i < ES_PMAX { e := peek64(strBuf + satzBlob + (i + 1) * 8); }
+      var satz: int64 := e & 0xFFFFFFFF;
+      var c: int64 := e >> 32;
+      if satz == 0 {
+        if c == 0 {
+          if gi < 8 { poke64(pArt + i * 8, 0); poke64(pA + i * 8, gi); gi += 1; }
+          else { poke64(pArt + i * 8, 2); poke64(pA + i * 8, nsaa); nsaa += 8; }
+        } else if fi < 8 {
+          poke64(pArt + i * 8, 1); poke64(pA + i * 8, fi); poke64(pB + i * 8, c == 2); fi += 1;
+        } else if gi < 8 {
+          poke64(pArt + i * 8, 11); poke64(pA + i * 8, gi); poke64(pB + i * 8, c == 2); gi += 1;   // Gleitkomma im Ganzzahlregister
+        } else {
+          poke64(pArt + i * 8, 3 + (c == 2)); poke64(pA + i * 8, nsaa); nsaa += 8;
+        }
+      } else {
+        var sz: int64 := peek64(strBuf + satz);
+        var kl: int64 := self._rvKlasse(strBuf, satz);
+        poke64(pK + i * 8, kl);
+        if kl == 0 {
+          poke64(pW + i * 8, sz);
+          poke64(cSz + nKop * 8, (sz + 7) / 8 * 8);
+          poke64(pC2 + i * 8, nKop);
+          nKop += 1;
+          if gi < 8 { poke64(pArt + i * 8, 7); poke64(pA + i * 8, gi); gi += 1; }
+          else { poke64(pArt + i * 8, 8); poke64(pA + i * 8, nsaa); nsaa += 8; }
+        } else if kl == 1 && fi < 8 {
+          poke64(pArt + i * 8, 9); poke64(pA + i * 8, fi); poke64(pB + i * 8, satz); fi += 1;
+        } else if kl == 2 && fi + 2 <= 8 {
+          poke64(pArt + i * 8, 10); poke64(pA + i * 8, fi); poke64(pB + i * 8, satz); fi += 2;
+        } else if kl == 3 && fi < 8 && gi < 8 {
+          poke64(pArt + i * 8, 12); poke64(pA + i * 8, fi); poke64(pB + i * 8, satz); poke64(pW + i * 8, gi); fi += 1; gi += 1;
+        } else {
+          // Ganzzahl-Worte, sonst Stapel (mit Kopie in der Ganzzahl-Reihe)
+          var wd: int64 := (sz + 7) / 8;
+          if gi + wd <= 8 {
+            poke64(pArt + i * 8, 5); poke64(pA + i * 8, gi); poke64(pB + i * 8, satz); poke64(pW + i * 8, wd); gi += wd;
+          } else {
+            poke64(pArt + i * 8, 6); poke64(pA + i * 8, nsaa); poke64(pB + i * 8, satz); poke64(pW + i * 8, sz);
+            nsaa += (sz + 7) / 8 * 8;
+          }
+        }
+      }
+      i += 1;
+    }
+    // Kopien hinter den Stapelargumenten
+    var kOff: int64 := nsaa;
+    var k: int64 := 0;
+    while k < nKop { poke64(cOff + k * 8, kOff); kOff += peek64(cSz + k * 8); k += 1; }
+    var stBytes: int64 := kOff;
+    if (stBytes & 15) != 0 { stBytes := stBytes + 8; }
+    if stBytes > 2032 {
+      EPrintStr("error: riscv: extern fn '"c); sys_write(2, np, nl);
+      EPrintStrLn("': mehr als 2 KB Stapelargumente werden nicht erzeugt (#2162)."c);
+      exit(1);
+    }
+    if stBytes > 0 { self.rv_ADDI(RV_SP, RV_SP, 0 - stBytes); }
+    // Befehle
+    i := 0;
+    while i < argCount {
+      var art: int64 := peek64(pArt + i * 8);
+      var ra: int64 := peek64(pA + i * 8);
+      var e2: int64 := 0;
+      if i < ES_PMAX { e2 := peek64(strBuf + satzBlob + (i + 1) * 8); }
+      var satz2: int64 := e2 & 0xFFFFFFFF;
+      if satz2 == 0 {
+        if art == 0 {
+          self.rv_loadSlot(rb + i);
+          if i < 8 && ((sig >> (54 + i)) & 1) != 0 {
+            self.rv_SLLI(RV_T0, RV_T0, 32);
+            self.rv_e32(0x13 | (RV_T0 << 7) | (5 << 12) | (RV_T0 << 15) | ((0x400 | 32) << 20));   // SRAI 32
+          }
+          self.rv_MV(RV_A0 + ra, RV_T0);
+        } else if art == 1 {
+          self.rv_FLD(10 + ra, RV_FP, self.slotOff(rb + i));
+          if peek64(pB + i * 8) != 0 { self.rv_e32(0x53 | ((10 + ra) << 7) | ((10 + ra) << 15) | (1 << 20) | (0x20 << 25)); }   // FCVT.S.D fa_ra, fa_ra
+        } else if art == 11 {
+          self.rv_loadSlot(rb + i);
+          if peek64(pB + i * 8) != 0 { self.rv_t0ZuSingle(); }
+          self.rv_MV(RV_A0 + ra, RV_T0);
+        } else if art == 2 {
+          self.rv_loadSlot(rb + i);
+          self.rv_SD(RV_T0, RV_SP, ra);
+        } else if art == 3 || art == 4 {
+          self.rv_loadSlot(rb + i);
+          if art == 3 { self.rv_t0ZuSingle(); }
+          self.rv_SD(RV_T0, RV_SP, ra);
+        }
+      }
+      i += 1;
+    }
+    // Structs und Kopien (Zeiger in t1 aus dem Argumentslot)
+    i := 0;
+    while i < argCount {
+      var e3: int64 := 0;
+      if i < ES_PMAX { e3 := peek64(strBuf + satzBlob + (i + 1) * 8); }
+      var satz3: int64 := e3 & 0xFFFFFFFF;
+      var art3: int64 := peek64(pArt + i * 8);
+      var ra3: int64 := peek64(pA + i * 8);
+      if satz3 != 0 {
+        var kl3: int64 := peek64(pK + i * 8);
+        var sz3: int64 := peek64(strBuf + satz3);
+        self.rv_LD(RV_T1, RV_FP, self.slotOff(rb + i));
+        if art3 == 6 { self._rvStruktKopie(sz3, ra3); }
+        if art3 == 8 {
+          var kk8: int64 := peek64(pC2 + i * 8);
+          self._rvStruktKopie(sz3, peek64(cOff + kk8 * 8));
+        }
+        if art3 == 7 {
+          var kk7: int64 := peek64(pC2 + i * 8);
+          self._rvStruktKopie(sz3, peek64(cOff + kk7 * 8));
+          self.rv_ADDI(RV_A0 + ra3, RV_SP, peek64(cOff + kk7 * 8));
+        }
+        if art3 == 8 {
+          var kk8b: int64 := peek64(pC2 + i * 8);
+          self.rv_ADDI(RV_T2, RV_SP, peek64(cOff + kk8b * 8));
+          self.rv_SD(RV_T2, RV_SP, ra3);
+        }
+        if art3 == 5 {
+          // Worte (Speicherbild) in a-Register; Rest-Bytes einzeln
+          {
+            var w: int64 := 0;
+            while w < peek64(pW + i * 8) {
+              var reg: int64 := ra3 + w;
+              if (w + 1) * 8 <= sz3 { self.rv_LD(RV_A0 + reg, RV_T1, w * 8); }
+              else {
+                self.rv_LI(RV_A0 + reg, 0);
+                var j: int64 := 0;
+                while w * 8 + j < sz3 {
+                  self.rv_LBU(RV_T2, RV_T1, w * 8 + j);
+                  self.rv_SLLI(RV_T2, RV_T2, j * 8);
+                  self.rv_OR(RV_A0 + reg, RV_A0 + reg, RV_T2);
+                  j += 1;
+                }
+              }
+              w += 1;
+            }
+          }
+        }
+        if art3 == 9 { self._rvLadeBlatt(strBuf, satz3, 0, 10 + ra3, RV_T1); }
+        if art3 == 10 {
+          self._rvLadeBlatt(strBuf, satz3, 0, 10 + ra3, RV_T1);
+          self._rvLadeBlatt(strBuf, satz3, 1, 10 + ra3 + 1, RV_T1);
+        }
+        if art3 == 12 {
+          var gr: int64 := peek64(pW + i * 8);
+          var k0: int64 := 0;
+          while k0 < 2 {
+            if self._rvSatzArt(strBuf, satz3, k0) != 0 { self._rvLadeBlatt(strBuf, satz3, k0, 10 + ra3, RV_T1); }
+            else { self._rvLadeBlatt(strBuf, satz3, k0, RV_A0 + gr, RV_T1); }
+            k0 += 1;
+          }
+        }
+      }
+      i += 1;
+    }
+    // Hidden-Rueckgabezeiger
+    if retSat != 0 && peek64(strBuf + retSat) > 16 {
+      self.rv_LD(RV_A0, RV_FP, self.slotOff(dest));
+    }
+    var lp: int64 := strBuf + libStrOff;
+    self.rv_ladeGot(self.rv_externIdx(np, nl, lp, StrLen(lp as pchar)));
+    self.rv_e32(0x67 | (RV_RA << 7) | (RV_T1 << 15));          // JALR ra, 0(t1)
+    if stBytes > 0 { self.rv_ADDI(RV_SP, RV_SP, stBytes); }
+    if retSat != 0 && peek64(strBuf + retSat) <= 16 {
+      self.rv_structRet(strBuf, retSat, dest);
+    } else if retSat == 0 {
+      self.rv_scalarRueck(sig, dest);   // gleiche Rueckgabe wie im Ganzzahl-/Gleitkommaweg
+    }
+  }
+
+  // Rueckgabe eines Structs bis 16 Byte in den Speicher, auf den dest zeigt.
+  fn rv_structRet(strBuf: int64, satz: int64, dest: int64) {
+    var kl: int64 := self._rvKlasse(strBuf, satz);
+    var sz: int64 := peek64(strBuf + satz);
+    self.rv_LD(RV_T1, RV_FP, self.slotOff(dest));
+    var n: int64 := peek64(strBuf + satz + 8);
+    if kl == 4 {
+      var w: int64 := 0;
+      while w * 8 < sz {
+        var nb: int64 := sz - w * 8;
+        if nb >= 8 { self.rv_SD(RV_A0 + w, RV_T1, w * 8); }
+        else {
+          var j: int64 := 0;
+          while j < nb {
+            self.rv_e32(0x13 | (RV_T2 << 7) | (5 << 12) | ((RV_A0 + w) << 15) | ((j * 8) << 20));   // SRLI t2, a_w, 8j
+            self.rv_SB(RV_T2, RV_T1, w * 8 + j);
+            j += 1;
+          }
+        }
+        w += 1;
+      }
+      return;
+    }
+    // Gleitkomma-Blaetter: fa0 zuerst, dann fa1; Ganzzahlblatt aus a0
+    var fnext: int64 := 0;
+    var gnext: int64 := 0;
+    var k: int64 := 0;
+    while k < n {
+      var off: int64 := self._rvSatzLeaf(strBuf, satz, k);
+      if self._rvSatzArt(strBuf, satz, k) != 0 {
+        if self._rvSatzArt(strBuf, satz, k) == 2 { self.rv_FSD(10 + fnext, RV_T1, off); }
+        else { self.rv_e32(0x27 | ((off & 0x1F) << 7) | (2 << 12) | (RV_T1 << 15) | ((10 + fnext) << 20) | (((off >> 5) & 0x7F) << 25)); }   // FSW
+        fnext += 1;
+      } else {
+        var w2: int64 := self._rvSatzBreite(strBuf, satz, k);
+        if w2 == 1 { self.rv_SB(RV_A0 + gnext, RV_T1, off); }
+        else if w2 == 2 { self.rv_SH(RV_A0 + gnext, RV_T1, off); }
+        else if w2 == 4 { self.rv_SW(RV_A0 + gnext, RV_T1, off); }
+        else { self.rv_SD(RV_A0 + gnext, RV_T1, off); }
+        gnext += 1;
+      }
+      k += 1;
+    }
+  }
+
+  fn rv_callExtern(argCount: int64, libStrOff: int64, nameStrOff: int64, dest: int64, argBase: int64, sig: int64, satzBlob: int64) {
     var strBuf: int64 := peek64(self.ir + 32);
     var np: int64 := strBuf + nameStrOff;
     var nl: int64 := StrLen(np as pchar);
+    // #3551: Struct nach Wert -- eigener Weg (LP64D, Rahmen mit Kopien); die Klassen kommen aus dem Blob.
+    if satzBlob >= 0 {
+      self.rv_structCall(argCount, libStrOff, np, nl, dest, argBase, sig, strBuf, satzBlob);
+      return;
+    }
     if ((sig >> 53) & 1) != 0 {
       EPrintStr("error: riscv: extern fn '"c); sys_write(2, np, nl);
       EPrintStrLn("': Gleitkommaparameter ab dem neunten sind nicht umgesetzt (#2162)."c);
@@ -3893,6 +4459,12 @@ pub type EmitRISCV64 = class {
       } else {
         self.rv_loadSlot(rb + i);
         if c == 2 { self.rv_t0ZuSingle(); }
+        // #3558: uint32-Parameter sind auf dem Weg zum C-Aufruf sign-erweitert (LP64-ABI).
+        // Lyx haelt sie null-erweitert; ohne diesen Schritt sah C den falschen Wert.
+        if i < 8 && ((sig >> (54 + i)) & 1) != 0 {
+          self.rv_SLLI(RV_T0, RV_T0, 32);
+          self.rv_e32(0x13 | (RV_T0 << 7) | (5 << 12) | (RV_T0 << 15) | ((0x400 | 32) << 20));   // SRAI 32
+        }
         if nI < 8 {
           self.rv_MV(RV_A0 + nI, RV_T0);
           nI := nI + 1;
@@ -3907,7 +4479,11 @@ pub type EmitRISCV64 = class {
     self.rv_ladeGot(self.rv_externIdx(np, nl, lp, StrLen(lp as pchar)));
     self.rv_e32(0x67 | (RV_RA << 7) | (RV_T1 << 15));          // JALR ra, 0(t1)
     if stBytes > 0 { self.rv_ADDI(RV_SP, RV_SP, stBytes); }
-    // Rueckgabe: fa0 (f64/f32) oder a0, schmale Ganzzahlen auf 64 Bit.
+    self.rv_scalarRueck(sig, dest);
+  }
+
+  // Rueckgabe: fa0 (f64/f32) oder a0, schmale Ganzzahlen auf 64 Bit (#3551: auch fuer den Struct-Aufruf).
+  fn rv_scalarRueck(sig: int64, dest: int64) {
     var fret: int64 := (sig >> 48) & 3;
     if fret == 1 {
       self.rv_FMV_X_D(RV_T0, 10);
@@ -4070,13 +4646,15 @@ pub type RiscvLinuxBackend = class {
     var nOff4: int64 := 0;
     var nOff5: int64 := 0;
     var nOff6: int64 := 0;
+    var nOff7: int64 := 0;
     var nSec: int64 := 3;
     if lay != 0 {
       nOff3 := o - strOff; o := self.rlb_nameSchreiben(buf, o, ".dynsym"c);
       nOff4 := o - strOff; o := self.rlb_nameSchreiben(buf, o, ".dynstr"c);
       nOff5 := o - strOff; o := self.rlb_nameSchreiben(buf, o, ".hash"c);
       nOff6 := o - strOff; o := self.rlb_nameSchreiben(buf, o, ".dynamic"c);
-      nSec := 7;
+      nOff7 := o - strOff; o := self.rlb_nameSchreiben(buf, o, ".text"c);
+      nSec := 8;
     }
     var strSize: int64 := o - strOff;
     while (o & 7) != 0 { poke8(buf + o, 0); o := o + 1; }
@@ -4137,6 +4715,16 @@ pub type RiscvLinuxBackend = class {
       poke32(s6 + 40, 4);                            // sh_link: .dynstr
       poke64(s6 + 48, 8);
       poke64(s6 + 56, 16);
+      // #3626: Die Exporte zeigen mit st_shndx auf DIESEN Abschnitt (SHNDX_TEXT). Bis
+      // 1.3.8B zeigte st_shndx = 1 auf .riscv.attributes (nicht ladbar, kein Code).
+      var s7: int64 := buf + shOff + 448;            // .text
+      poke32(s7 + 0, nOff7);
+      poke32(s7 + 4, 1);                             // SHT_PROGBITS
+      poke64(s7 + 8, 6);                             // SHF_ALLOC | SHF_EXECINSTR
+      poke64(s7 + 16, peek64(lay + 64));
+      poke64(s7 + 24, peek64(lay + 64));
+      poke64(s7 + 32, peek64(lay + 72));
+      poke64(s7 + 48, 4);
     }
     poke64(buf + 40, shOff);                         // e_shoff
     poke16(buf + 58, 64);                            // e_shentsize
@@ -4441,7 +5029,7 @@ pub type RiscvLinuxBackend = class {
       poke32(sy, peek64(nameOff + k * 8));
       poke8(sy + 4, 0x12);                                   // STB_GLOBAL | STT_FUNC
       if k > nE {
-        poke16(sy + 6, 1);                                   // definiert (kein SHN_UNDEF/SHN_ABS)
+        poke16(sy + 6, 7);                                   // Abschnitt .text = Index 7 (#3626, rlb_attributAnhang)
         poke64(sy + 8, codeFileOffset + peek64(expBuf + (k - 1 - nE) * 24 + 16));
       }
       k := k + 1;
@@ -4490,11 +5078,12 @@ pub type RiscvLinuxBackend = class {
     }
     poke64(dp, 30); poke64(dp + 8, 8);         dp := dp + 16;   // DT_FLAGS = DF_BIND_NOW
     poke64(dp, 0);  poke64(dp + 8, 0);                          // DT_NULL
-    var lay: int64 := alloc(64);                   // #3615: Lage der dynamischen Tabellen
+    var lay: int64 := alloc(80);                   // #3615: Lage der dynamischen Tabellen
     poke64(lay, dynsymOff); poke64(lay + 8, nSym); poke64(lay + 16, dynstrOff); poke64(lay + 24, dsLen);
     poke64(lay + 32, hashOff); poke64(lay + 40, hashSize); poke64(lay + 48, dynOff); poke64(lay + 56, dynSize);
+    poke64(lay + 64, codeFileOffset); poke64(lay + 72, codeSize);   // #3626: .text
     var gesamt: int64 := self.rlb_attributAnhang(buf, fileSize, lay);   // #2879
-    free(lay, 64);
+    free(lay, 80);
     EmitWriteFile(path, buf, gesamt);
     free(buf, fileSize + 1024);
   }

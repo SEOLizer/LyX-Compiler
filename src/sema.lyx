@@ -221,6 +221,8 @@ con SNK_NETWORK_TARGET_CAP: int64 := 113; // NK_NETWORK_TARGET — sOff/sLen=add
 con SEMA_PARAM_FLAG_CON: int64 := 1;  // WP-AS-13: mirrors PARAM_FLAG_CON from parser
 con SEMA_PARAM_FLAG_REF: int64 := 2;  // #1528: mirrors PARAM_FLAG_REF from parser
 con SEMA_PARAM_FLAG_FORMAT: int64 := 4;  // #3311: mirrors PARAM_FLAG_FORMAT from parser
+con SEMA_STRUCT_FLAG_PACKED: int64 := 1;        // #3636: mirrors STRUCT_FLAG_PACKED from parser (NK_STRUCT_DECL.iv bit 0)
+con SEMA_FIELD_FLAG_PACKED_OFFSET: int64 := 1;  // #3636: mirrors FIELD_FLAG_PACKED_OFFSET from parser (NK_FIELD_DECL.iv bit 0)
 
 // WP-L7: @uses_caller_cap Registry-Konstanten
 // UCC-Eintragsformat: namePtr(8) + nameLen(8) + capCount(8) + capId[0..7](8*8) = 88 Bytes
@@ -291,6 +293,7 @@ con NODE_OFF_SLEN:   int64 := 72;
 
 // Token field offsets (SEMA_TOK_SIZE = 40)
 con TOK_OFF_LINE: int64 := 32;
+con TOK_OFF_START_SEMA: int64 := 8;   // #3635: Quelloffset des Tokens (parser.lyx TOK_OFF_START)
 
 // Generic instantiation cache entry (64 bytes)
 con GENINST_SIZE:         int64 := 64;
@@ -491,6 +494,7 @@ pub type Sema = class {
 
   // Diagnostics
   hadError:   int64;
+  errCol:     int64;   // #3635: Spalte der naechsten Meldung (0 = keine), gesetzt von _errorNode
   // #1745: Ein Import, der nicht geparst werden konnte. Danach ist die
   // Symboltabelle unvollstaendig, und jede Meldung ueber "unbekannten Typ"
   // oder "undefinierte Funktion" waere geraten statt gemessen.
@@ -519,6 +523,10 @@ pub type Sema = class {
   importedMods:  int64;
   importedCount: int64;
   importedCap:   int64;
+  // #3634: Import-Aliase je importierender Datei. Eintrag 40 Byte: alias, aliasLen,
+  // modName, modLen, Datei des importierenden Moduls (Zeiger auf den Dateinamen).
+  impAliasTab:   int64;
+  impAliasN:     int64;
   // #2174: Zeitlinie (--time-trace)
   zlAktiv: int64;
   zlImpNs: int64;    // Zeit in _sema_processImport (aeusserste Ebene)
@@ -592,6 +600,14 @@ pub type Sema = class {
   // eine importierte Konstante ergab dort still 0 (`@if (X)` nahm den @else-Zweig).
   symKonstWert: int64;   // 8 Byte je Symbol
   symKonstOk:   int64;   // 1 Byte je Symbol: 1 = Wert gueltig
+  // #3642: Rueckgabetyp je FUNKTIONSSYMBOL (die Signaturtabelle kennt nur den Namen,
+  // und gleichnamige Funktionen zweier Units teilen ihn). symRetOk 1 = eingetragen.
+  symRetTy:     int64;
+  symRetOk:     int64;
+  // #3632: Elementtyp je MODULVARIABLE mit Array-Typ (ihre Deklaration liegt in einer
+  // importierten Arena und ist von hier aus nicht erreichbar). symElemOk 1 = eingetragen.
+  symElemTy:    int64;
+  symElemOk:    int64;
   curAlias:    int64;   // Alias des gerade verarbeiteten Imports, 0 = keiner
   curAliasLen: int64;
 
@@ -624,6 +640,7 @@ pub type Sema = class {
   includePath: int64;   // extra include dirs (pchar, ':'-getrennt), 0 = nicht gesetzt
   paketPfade:  int64;   // Projektdatei (*.lpf): "name=pfad:name=pfad", 0 = keine
   stdPath:     int64;  // stdlib root override (pchar), 0 = not set
+  ffiStruktZiel: int64; // #3551: 1 = Ziel traegt Struct nach Wert an extern fn (arm64, riscv64), 0 = laut abweisen
   // #2518: Wurzel der vierten Aufloesestufe (Installationspfad). 0 = die
   // eingebaute. Ueberschreibbar NUR fuer die Aufloesung -- die
   // Herkunftsbewertung (src/herkunft.lyx) bleibt auf der festen Konstante,
@@ -983,6 +1000,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self.syms[self.symCount].isVolatile := 0;
     if (self.symCount < self.privCap) { poke8(self.symReadonly + self.symCount, 0); }   // #1858
     if (self.symCount < self.privCap) { poke8(self.symKonstOk + self.symCount, 0); }     // #3610
+    if (self.symCount < self.privCap) { poke8(self.symElemOk + self.symCount, 0); }     // #3632: Indizes werden wiederverwendet
     if (self.symCount < self.privCap) {   // #1262
       poke64(self.symAliasPtr + self.symCount * 8, self.curAlias);
       poke64(self.symAliasLen + self.symCount * 8, self.curAliasLen);
@@ -1216,11 +1234,22 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   // Error reporting
   // ------------------------------------------------------------------
 
+  // #3635: Spalte (1-basiert) eines Tokens: Abstand zum vorigen Zeilenumbruch in
+  // der Quelle, die gerade gilt. 0, wenn das Token nicht bekannt ist.
+  fn _spalteVon(tokIdx: int64): int64 {
+    if (tokIdx < 0 || tokIdx >= self.pTokCount) { return 0; }
+    var off: int64 := peek64(self.pToks + tokIdx * SEMA_TOK_SIZE + TOK_OFF_START_SEMA);
+    var c: int64 := 0;
+    while (off - c > 0 && StrCharAt(self.src, off - c - 1) != 10) { c += 1; }
+    return c + 1;
+  }
+
   fn _error(msg: pchar, line: int64) {
     if self.errColl != 0 {
       // WP-KI-02: route to ErrorCollector instead of text output
       var ec: ErrorCollector := self.errColl as ErrorCollector;
       ec.EcAdd(1, 0, self.curFile, line, msg);
+      self.errCol := 0;
     } else {
       // #3057: Diagnosen gehen auf stderr -- bis 1.3.2D standen sema- und
       // Parse-Meldungen auf stdout, waehrend LCBS-Audit und Schalterfehler
@@ -1234,7 +1263,9 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       EPrintInt(line);
       EPrintStr("): ");
       EPrintStr(msg);
+      if (self.errCol > 0) { EPrintStr(" [Spalte "); EPrintInt(self.errCol); EPrintStr("]"); }
       EPrintStr("\n");
+      self.errCol := 0;
     }
     self.hadError   := 1;
     self.errorCount += 1;
@@ -1359,6 +1390,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     if (tokIdx >= 0 && tokIdx < self.pTokCount) {
       line := self.sn_tokLine(tokIdx);
     }
+    self.errCol := self._spalteVon(tokIdx);
     self._error(msg, line);
   }
 
@@ -1382,6 +1414,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       ec.EcAdd(1, 0, self.curFile, line, tbuf as pchar);
       free(tbuf, mlen + nameLen + 5);
     } else {
+      self.errCol := self._spalteVon(tokIdx);         // #3635
       if self.curFile != 0 as pchar {                 // #3057: stderr
         EPrintStr(self.curFile);
         EPrintStr(": ");
@@ -1392,7 +1425,10 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       EPrintStr(msg);
       EPrintStr(" '");
       sys_write(2, name as int64, nameLen);
-      EPrintStr("'\n");
+      EPrintStr("'");
+      if (self.errCol > 0) { EPrintStr(" [Spalte "); EPrintInt(self.errCol); EPrintStr("]"); }
+      EPrintStr("\n");
+      self.errCol := 0;
       // #1340: Wurden Module wegen fehlender Capabilities entfernt, fehlen
       // ihre Symbole — und der Fehler erscheint als "undefined function", also
       // an der Nutzung statt an der Ursache. Der Hinweis nennt die Ursache,
@@ -1907,6 +1943,19 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     if (k == SNK_CALL) {
       // Nur der Aufruf einer FREIEN, hier deklarierten Funktion. Ein
       // Methodenaufruf (iVal != 0) und alles Importierte bleibt unbestimmt.
+      // #3642: `alias.f(..)` (iVal 1, Empfaenger = Namensraum) -- der Rueckgabetyp
+      // des Symbols, das der Alias meint. Gleichnamige Funktionen anderer Units
+      // sind dabei nicht im Spiel.
+      if (self.sn_iVal(ni) == 1) {
+        var arcv: int64 := self.sn_c0(ni);
+        if (arcv >= 0 && self.sn_kind(arcv) == SNK_IDENT && self.IsImportAlias(self.sn_sVal(arcv), self.sn_sLen(arcv)) != 0) {
+          var asi: int64 := self.LookupInAlias(self.sn_sVal(arcv), self.sn_sLen(arcv), self.sn_sVal(ni), self.sn_sLen(ni));
+          if (asi >= 0 && asi < self.privCap && self.SymKind(asi) == SYM_FUNC && peek8(self.symRetOk + asi) != 0) {
+            return peek64(self.symRetTy + asi * 8);
+          }
+        }
+        return TY_UNKNOWN;
+      }
       if (self.sn_iVal(ni) != 0) { return TY_UNKNOWN; }
       var fi: int64 := self.Lookup(self.sn_sVal(ni), self.sn_sLen(ni));
       if (fi < 0) { return TY_UNKNOWN; }
@@ -2122,6 +2171,21 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self.sn_set_iVal(szNi, v);
   }
 
+  // #3634: Wie viele Typ-Symbole (Struct, Enum, Typ) tragen diesen Namen? Mehr
+  // als eines heißt: der Codegen wuerde den Namen an das erste binden.
+  fn _typNameMehrfach(nm: pchar, nl: int64): int64 {
+    var n: int64 := 0;
+    var i: int64 := 0;
+    while (i < self.symCount) {
+      var sk: int64 := self.SymKind(i);
+      if (sk == SYM_TYPE || sk == SYM_STRUCT || sk == SYM_ENUM) {
+        if (self.SymNameLen(i) == nl && self._strNEq(self.SymName(i), nl, nm, nl)) { n += 1; }
+      }
+      i += 1;
+    }
+    return n;
+  }
+
   fn ResolveType(typeNi: int64): int64 {
     if (typeNi < 0) { return TY_VOID; }
     var k: int64 := self.sn_kind(typeNi);
@@ -2174,7 +2238,28 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     if (self._strNEq(nm, nl, "f32",     3)) { return TY_FLOAT32; }
     if (self._strNEq(nm, nl, "char",    4)) { return TY_CHAR;    }
     // Look up user-defined type (struct / enum / type alias)
-    var si: int64 := self.Lookup(nm, nl);
+    // #3634: `alias.T` sucht T unter dem Alias, nie unter dem bloßen Namen. Der
+    // Codegen bindet Typen nach dem Namen; darum wird ein Name, den zwei Units
+    // tragen, laut abgewiesen statt still an die erste Unit zu fallen.
+    var si: int64 := -1;
+    if (self.sn_c2(typeNi) >= 0) {
+      var qa: int64 := self.sn_c2(typeNi);
+      if (self.IsImportAlias(self.sn_sVal(qa), self.sn_sLen(qa)) == 0) {
+        self._errorNodeName("kein Modulalias: ein Unitname kann nicht vorangestellt werden (#3634)"c, typeNi, nm, nl);
+        return TY_UNKNOWN;
+      }
+      si := self.LookupInAlias(self.sn_sVal(qa), self.sn_sLen(qa), nm, nl);
+      if (si < 0) {
+        self._errorNodeName("kein Typ dieses Namens unter dem Modulalias (#3634)"c, typeNi, nm, nl);
+        return TY_UNKNOWN;
+      }
+      if (self._typNameMehrfach(nm, nl) > 1) {
+        self._errorNodeName("gleichnamiger Typ in zwei Units, Modulalias bindet nicht eindeutig (#3634)"c, typeNi, nm, nl);
+        return TY_UNKNOWN;
+      }
+    } else {
+      si := self.Lookup(nm, nl);
+    }
     if (si >= 0) {
       var sk: int64 := self.SymKind(si);
       // #1238: Ein Typ-ALIAS traegt seinen Grundtyp im Symbol (siehe die
@@ -3057,6 +3142,39 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
         }
       }
     }
+    // #3634: Ein Alias gilt je importierender Unit. Zwei Imports mit demselben
+    // Alias auf verschiedene Units machen `k.F()` mehrdeutig; vorher gewann der
+    // erste still. Wer dieselbe Unit zweimal importiert, ist kein Widerspruch.
+    if (myAlias != 0) {
+      var ai: int64 := 0;
+      while (ai < self.impAliasN) {
+        var ae: int64 := self.impAliasTab + ai * 40;
+        if (peek64(ae + 32) == self.curFile as int64
+            && self._strNEq(peek64(ae) as pchar, peek64(ae + 8), myAlias as pchar, myAliasLen)
+            && self._strNEq(peek64(ae + 16) as pchar, peek64(ae + 24), modName, modLen) == 0) {
+          EPrintStr("sema error: Alias '"c); sys_write(2, myAlias, myAliasLen);
+          EPrintStr("' ist in dieser Unit doppelt belegt: '"c); sys_write(2, peek64(ae + 16), peek64(ae + 24));
+          EPrintStr("' und '"c); sys_write(2, modName as int64, modLen);
+          EPrintStrLn("' (#3634)"c);
+          self.hadError   := 1;
+          self.errorCount += 1;
+        }
+        ai := ai + 1;
+      }
+      if (self.impAliasN < 256) {
+        var ne: int64 := self.impAliasTab + self.impAliasN * 40;
+        poke64(ne,      myAlias);
+        poke64(ne + 8,  myAliasLen);
+        poke64(ne + 16, modName as int64);
+        poke64(ne + 24, modLen);
+        poke64(ne + 32, self.curFile as int64);
+        self.impAliasN := self.impAliasN + 1;
+      } else {
+        EPrintStrLn("sema error: zu viele Importe mit Alias (Grenze 256, #3634)"c);
+        self.hadError   := 1;
+        self.errorCount += 1;
+      }
+    }
     if (self._sema_hasImported(modName, modLen) != 0) { return; }
     self._sema_markImported(modName, modLen);
 
@@ -3536,6 +3654,9 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     // fehlenden zwei kamen als Stapelinhalt an. Bei `pub fn` griff die
     // Mehrdeutigkeitspruefung, bei privaten fiel alles durch.
     self._checkDuplicateFuncs(head);
+    // #3637: zyklische Konstanten auch in der importierten Unit (die Pruefung am
+    // Wurzelmodul, #3537, sieht deren Knoten nicht).
+    self._checkKonstZyklen(head);
     // #2151: ebenso doppelte Felder/Methoden in den Typen einer importierten
     // Unit. Bis 1.2.16C nur im Wurzelmodul (#1668) — eine zweite Methode
     // gleichen Namens in einer stdlib-Klasse war toter Text, die erste galt.
@@ -3657,6 +3778,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     // BUG-3: type-check function bodies in imported module
     // #2014: Deklarationen aus einer .lyu haben keine Rumpfe — nichts zu pruefen.
     if (semaAusLyu == 0) { self.Pass2(head); }
+    self._foldFeldGroessen(head);   // #3550: Felder `int64[M]` importierter Typen
 
     self.ffiTrusted := savedTrust;
     self.ffiHerkunftFremd := savedFremd;
@@ -3711,7 +3833,37 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     return kv;
   }
 
+  // #3636: Diese Rechnung kennt nur das gerade Layout (jedes Feld 8 Bytes). Ein
+  // @packed-Struct, ein at(offset)-Feld oder ein Feld als Struct/Array (inline)
+  // rechnet nur die Codegen-Fassung (cg_classStructSize). Hier 0 -- der Aufrufer
+  // meldet das laut, statt im @if still den falschen Zweig zu waehlen.
+  fn _sizeofFlach(decl: int64): int64 {
+    var kd: int64 := self.sn_kind(decl);
+    if kd == SNK_STRUCT_DECL && (self.sn_iVal(decl) & SEMA_STRUCT_FLAG_PACKED) != 0 { return 0; }
+    var fld: int64 := self.sn_c0(decl);
+    while fld >= 0 {
+      if self.sn_kind(fld) == 7 {
+        if (self.sn_iVal(fld) & SEMA_FIELD_FLAG_PACKED_OFFSET) != 0 { return 0; }
+        var ft: int64 := self.sn_c0(fld);
+        if ft >= 0 {
+          var fk: int64 := self.sn_kind(ft);
+          if fk == SNK_TYPE_ARRAY || fk == 101 { return 0; }
+          if BuiltinTypBreite(self.sn_sVal(ft), self.sn_sLen(ft)) == 0 && fk == SNK_TYPE_NAME {
+            var fsi: int64 := self.Lookup(self.sn_sVal(ft), self.sn_sLen(ft));
+            if fsi < 0 { return 0; }
+            var fnode: int64 := self.SymNodeIdx(fsi);
+            if fnode < 0 { return 0; }
+            if self.sn_kind(fnode) == SNK_STRUCT_DECL { return 0; }
+          }
+        }
+      }
+      fld := self.sn_next(fld);
+    }
+    return 1;
+  }
+
   // BUG-5: compute compile-time size of a class or struct by name
+  // Liefert -1, wenn das Layout nicht flach ist (siehe _sizeofFlach).
   fn _sizeofType(name: pchar, nlen: int64): int64 {
     var pbw: int64 := BuiltinTypBreite(name, nlen);   // #3574: int32 war 8
     if pbw > 0 { return pbw; }
@@ -3720,6 +3872,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     var nodeIdx: int64 := self.SymNodeIdx(si);
     if nodeIdx < 0 { return 8; }
     var kk: int64 := self.sn_kind(nodeIdx);
+    if (kk == SNK_TYPE_DECL || kk == SNK_STRUCT_DECL) && self._sizeofFlach(nodeIdx) == 0 { return -1; }
     if kk == SNK_TYPE_DECL {
       var fieldCnt: int64 := 0;
       var tmp: int64 := self.sn_c0(nodeIdx);
@@ -4174,7 +4327,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       pp := self.sn_next(pp);
     }
     var flags: int64 := 0;
-    if (((self.sn_iVal(declNi) >> 24) & 1) != 0) { flags := flags | 1; }
+    if (((ExtSigIv(self.pNodes, declNi, self.sn_iVal(declNi)) >> 24) & 1) != 0) { flags := flags | 1; }   // #3551: Signatur aus der Tabelle
     if ((self.sn_iVal(declNi) & 1) != 0)         { flags := flags | 2; }
     // #2134: Anzahl der Typparameter (Bits 8-15) und Bit 3 "generisch". Die
     // Pruefung eines Aufrufs `f<A, B>(...)` braucht sie auch fuer eine
@@ -7075,7 +7228,13 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
             self._errorNodeName("@if: sizeof eines unbekannten Typs", argNi, self.sn_sVal(argNi), self.sn_sLen(argNi));
             return 0;
           }
-          return self._sizeofType(self.sn_sVal(argNi), self.sn_sLen(argNi));
+          var szT: int64 := self._sizeofType(self.sn_sVal(argNi), self.sn_sLen(argNi));
+          if (szT < 0) {   // #3636: Layout, das diese Rechnung nicht kennt -- laut, nicht 16 statt 8
+            if (_semaKonstStill != 0) { _semaKonstFehl := 1; return 0; }
+            self._errorNodeName("@if: sizeof eines Typs mit @packed, at(offset) oder Feld als Struct/Array ist im @if nicht rechenbar (#3636)", argNi, self.sn_sVal(argNi), self.sn_sLen(argNi));
+            return 0;
+          }
+          return szT;
         }
       }
       if (_semaKonstStill != 0) { _semaKonstFehl := 1; }                 // #2148
@@ -7151,6 +7310,13 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
         }
       }
       self._pushSym(name, nlen, SYM_FUNC, TY_VOID, ni);
+      var rtSi: int64 := self.symCount - 1;   // #3642: Rueckgabetyp dieses Symbols
+      if (rtSi < self.privCap) {
+        var rtTyp: int64 := TY_UNKNOWN;
+        if (self.sn_c1(ni) >= 0) { rtTyp := self.ResolveType(self.sn_c1(ni)); }
+        poke64(self.symRetTy + rtSi * 8, rtTyp);
+        poke8(self.symRetOk + rtSi, 1);
+      }
       self._fnRecordSig(name, nlen, ni);   // #1264
     } else if (k == SNK_STRUCT_DECL) {
       self._pushSym(name, nlen, SYM_STRUCT, TY_USER, ni);
@@ -7248,6 +7414,11 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       var typeNi: int64 := self.sn_c0(ni);
       var tid:    int64 := self.ResolveType(typeNi);
       self._pushSym(name, nlen, SYM_VAR, tid, ni);
+      // #3632: Elementtyp merken, solange der Knoten erreichbar ist (Import-Arena).
+      if (self.symCount - 1 < self.privCap && (self.sn_kind(typeNi) == SNK_TYPE_ARRAY || self.sn_kind(typeNi) == 101) && self.sn_c0(typeNi) >= 0) {
+        poke64(self.symElemTy + (self.symCount - 1) * 8, self.ResolveType(self.sn_c0(typeNi)));
+        poke8(self.symElemOk + self.symCount - 1, 1);
+      }
       self._checkIntKonstBereich(tid, self.sn_c1(ni), self.sn_c1(ni));   // #3399: Modulvariable
       if (self._istAnsichtTyp(typeNi) != 0) { self._errorNode("globale Ansicht gibt es nicht (#3169)", ni); }
       // #1858: `let`/`co` binden einmal. Die Auskunft steht im Knoten und wird
@@ -7394,7 +7565,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
                 && self._strNEq(self.sn_sVal(aFd), self.sn_sLen(aFd), self.sn_sVal(ni), self.sn_sLen(ni))) {
               self._pruefeAnsichtArgs(ni, aFd);
               self._pruefeUntypedArrayArgs(ni, aFd);   // #3599
-              self._pruefeAnsichtPushAufruf(ni, aFd);  // #3582
+              self._pruefeFeldArrayArgs(ni, aFd);              self._pruefeAnsichtPushAufruf(ni, aFd);  // #3582
             }
           }
         }
@@ -7545,7 +7716,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
             // (importierte stdlib) bleibt ungeprüft, aber ohne False-Positives.
             if (declNi >= 0 && self.sn_kind(declNi) == SNK_FUNC_DECL
                 && self._strNEq(self.sn_sVal(declNi), self.sn_sLen(declNi), nm, nl)) {
-              var variadic: int64 := (self.sn_iVal(declNi) >> 24) & 1;
+              var variadic: int64 := (ExtSigIv(self.pNodes, declNi, self.sn_iVal(declNi)) >> 24) & 1;   // #3551
               // extern fn (iVal bit0, FFI) hat abweichende/loose Param-Struktur → nicht prüfen.
               // Nur reguläre Lyx-Funktionen checken.
               var isExtern: int64 := self.sn_iVal(declNi) & 1;
@@ -7880,7 +8051,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
           while (cm >= 0) {
             if (self.sn_kind(cm) == SNK_FUNC_DECL &&
                 self._strNEq(self.sn_sVal(cm), self.sn_sLen(cm), "Create"c, 6) != 0) {
-              var cVariadic: int64 := (self.sn_iVal(cm) >> 24) & 1;
+              var cVariadic: int64 := (ExtSigIv(self.pNodes, cm, self.sn_iVal(cm)) >> 24) & 1;   // #3551
               if (cVariadic == 0) {
                 var cpc: int64 := 0;
                 var cpcMin: int64 := 0;
@@ -7977,8 +8148,18 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
         self._pushSym(self.sn_sVal(param), self.sn_sLen(param), SYM_PARAM, tid, param);
         param := self.sn_next(param);
       }
+      // #3603: `return` im Lambda gilt dem Rueckgabetyp DES LAMBDAS (c1), nicht dem der
+      // umgebenden Funktion. Bisher wurde er gegen den der Umgebung geprueft: ein Lambda mit
+      // Struct-Rueckgabe in einer int64-Funktion wurde als Fehler abgewiesen.
+      var savedClRet: int64 := self.curFnRetType;
+      var savedClNode: int64 := self.curFnRetNode;
+      self.curFnRetNode := self.sn_c1(ni);
+      if (self.sn_c1(ni) >= 0) { self.curFnRetType := self.ResolveType(self.sn_c1(ni)); }
+      else { self.curFnRetType := TY_UNKNOWN; }
       var body: int64 := self.sn_c2(ni);
       if (body >= 0) { self._checkStmt(body); }
+      self.curFnRetType := savedClRet;
+      self.curFnRetNode := savedClNode;
       // #3484: dieselbe Frage wie bei Funktionen.
       if (body >= 0 && self.sn_c1(ni) >= 0 && self.ResolveType(self.sn_c1(ni)) != TY_VOID) {
         self._pruefeRueckgabepfad(ni, body, 1, "fn"c, 2);
@@ -8232,10 +8413,14 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   fn _declaredInCurrentScope(name: pchar, nameLen: int64): int64 {
     if (self.scopeDepth <= 0) { return 0; }
     var from: int64 := peek64(self.scopes + (self.scopeDepth - 1) * 8);
-    var i: int64 := from;
-    while (i < self.symCount) {
+    // #3612: nur die Hash-Kette des Namens durchlaufen, nicht alle Symbole der
+    // Ebene -- das war je Deklaration linear, also ueber eine Funktion mit vielen
+    // Locals quadratisch. Die Kette ist absteigend: sobald ein Index unter
+    // `from` faellt, liegt kein Gleichnamiger mehr in dieser Ebene.
+    var i: int64 := peek64(self.symHHead + self._symHash(name, nameLen) * 8);
+    while (i >= from) {
       if (self._strNEq(self.SymName(i), self.SymNameLen(i), name, nameLen) != 0) { return 1; }
-      i := i + 1;
+      i := peek64(self.symHNext + i * 8);
     }
     return 0;
   }
@@ -9994,10 +10179,72 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   // WP-L5: Prüft extern fn-Deklarationen auf FFI-Sicherheitsklasse.
   // Wird in _checkFuncDecl aufgerufen wenn iVal & 1 == 1 und c3 != -1 (extern fn).
   // SEC-BUG-01: Prüft zusätzlich das link-Zielsymbol gegen Blacklist (Aliasing-Schutz).
+  // #3551: Liegt in der Signatur einer extern fn ein Struct nach Wert (Name ohne ^, der eine
+  // Strukturdeklaration ist)? Parameter 0..ES_PMAX-1 und die Rueckgabe (ES_RET).
+  // 0 = nein, 1 = Struct, 2 = Alias auf ein Struct.
+  // Ziel mit umgesetzter C-ABI fuer Structs: x86-64 (SysV) und Win64 (codegen_x86.cg_abiRuf).
+  fn _externStruktZielTraegt(): int64 {
+    if (self.lyuArch == 0) { return 0; }
+    var a: pchar := self.lyuArch as pchar;
+    if (StrEquals(a, "x86_64"c) != 0 || StrEquals(a, "x86_64_win"c) != 0) { return 1; }
+    return 0;
+  }
+  fn _externStruktNachWert(ni: int64): int64 {
+    var es: int64 := ExtSigFind(ExtSigTab(self.pNodes), ni);
+    if (es == 0) { return 0; }
+    var k: int64 := 0;
+    while (k <= ES_PMAX) {
+      var v: int64 := 0;
+      if (k < ES_PMAX) { v := peek64(es + ES_P0 + k * 8); } else { v := peek64(es + ES_RET); }
+      if (v != 0) {
+        var tp: pchar := (self.src as int64 + (v & 0xFFFFFFFF)) as pchar;
+        if (peek8(tp as int64) != 94) {                       // kein ^ davor
+          var si: int64 := self.Lookup(tp, v >> 32);
+          if (si >= 0) {
+            var d: int64 := self.SymNodeIdx(si);
+            // `type X = struct {...}` ist ein TYPE_DECL, dessen c0 der Strukturrumpf (Art 7) ist
+            if (d >= 0 && d < self.pNodeCount && self.sn_kind(d) == SNK_STRUCT_DECL) { return 1; }
+            if (d >= 0 && d < self.pNodeCount && self.sn_kind(d) == SNK_TYPE_DECL) {
+              var rumpf: int64 := self.sn_c0(d);
+              if (rumpf >= 0 && self.sn_kind(rumpf) == 7) { return 1; }
+              var tiefe: int64 := 0;                           // `type A = S;`
+              while (rumpf >= 0 && tiefe < 8) {
+                var ai: int64 := self.Lookup(self.sn_sVal(rumpf), self.sn_sLen(rumpf));
+                if (ai < 0) { break; }
+                var ad: int64 := self.SymNodeIdx(ai);
+                if (ad < 0 || ad >= self.pNodeCount) { break; }
+                if (self.sn_kind(ad) == SNK_STRUCT_DECL) { return 2; }
+                if (self.sn_kind(ad) != SNK_TYPE_DECL) { break; }
+                rumpf := self.sn_c0(ad);
+                if (rumpf >= 0 && self.sn_kind(rumpf) == 7) { return 2; }
+                tiefe += 1;
+              }
+            }
+          }
+        }
+      }
+      k += 1;
+    }
+    return 0;
+  }
+
   fn _checkExternFn(ni: int64): void {
-    var iVal:    int64 := self.sn_iVal(ni);
+    var iVal:    int64 := ExtSigIvStreng(self.pNodes, ni);   // #3551: Signatur aus der Tabelle
     var name:    pchar := self.sn_sVal(ni);
     var nameLen: int64 := self.sn_sLen(ni);
+    if (iVal < 0) { self._errorNode("extern fn ohne Signaturtabelle (#3551)"c, ni); return; }
+    // #3551: Struct nach Wert in Parameter oder Rueckgabe ist an extern fn noch nicht
+    // umgesetzt. Der Codegen wuerde nur den Zeiger uebergeben (falsche Werte, Absturz), also
+    // hier laut. Zeiger ^T ist die unterstuetzte Form.
+    var snw: int64 := self._externStruktNachWert(ni);
+    if (snw == 2) {
+      self._errorNode("extern fn: Struct nach Wert ueber einen Typalias ist nicht umgesetzt (#3551); den Strukturnamen verwenden"c, ni);
+      return;
+    }
+    if (snw != 0 && self._externStruktZielTraegt() == 0 && self.ffiStruktZiel == 0) {
+      self._errorNode("extern fn: Struct nach Wert als Parameter oder Rueckgabe ist noch nicht umgesetzt (#3551); Zeiger ^T verwenden"c, ni);
+      return;
+    }
 
     // Signatur-Info aus iVal entpacken (WP-L5: Parser speichert dort)
     var pcharCount: int64 := (iVal >> 8) & 0xFF;
@@ -11096,7 +11343,21 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     var basis: int64 := self.sn_c0(ni);
     if (basis < 0 || self.sn_kind(basis) != SNK_INDEX) { return; }
     var et: int64 := self._elemTypKnoten(self.sn_c0(basis), 0);
-    if (et < 0) { return; }
+    if (et < 0) {
+      // #3632: Basis ist eine Modulvariable aus einer importierten Unit -- ihr
+      // Elementtyp steht im Symbol (symElemTy), nicht im Knoten.
+      var ib: int64 := self.sn_c0(basis);
+      if (ib < 0 || self.sn_kind(ib) != SNK_IDENT) { return; }
+      var isi: int64 := self.Lookup(self.sn_sVal(ib), self.sn_sLen(ib));
+      if (isi < 0 || isi >= self.privCap || self.SymKind(isi) != SYM_VAR || peek8(self.symElemOk + isi) == 0) { return; }
+      var ity: int64 := peek64(self.symElemTy + isi * 8);
+      if (ity == TY_BOOL || ity == TY_INT64 || ity == TY_INT32 || ity == TY_INT16 || ity == TY_INT8 ||
+          ity == TY_UINT64 || ity == TY_UINT32 || ity == TY_UINT16 || ity == TY_UINT8 ||
+          ity == TY_FLOAT64 || ity == TY_FLOAT32 || ity == TY_PCHAR || ity == TY_CHAR || ity == TY_ARRAY) {
+        self._errorNode("Aufruf ueber ein Element, das kein Funktionszeiger ist: der Elementtyp des importierten Arrays ist kein fn-Typ (#3632, ebnf.md 20.1)"c, ni);
+      }
+      return;
+    }
     var ek: int64 := self.sn_kind(et);
     if (ek == SNK_FN_PTR || ek == SNK_METHOD_PTR) { return; }
     var ty: int64 := self.ResolveType(et);
@@ -11293,6 +11554,23 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
         if (self._arrElemIstGanzzahl(a) == 0) {
           self._errorNode("Parameter `array` ohne Elementtyp nimmt nur Ganzzahl-Elemente an; das Argument hat einen anderen oder nicht bestimmbaren Elementtyp -- Parameter als array<T> deklarieren (#3599)", a);
         }
+      }
+      pm := self.sn_next(pm);
+      a := self.sn_next(a);
+    }
+  }
+
+  // Ein Feld (`h.a`) als Argument fuer einen Array-Parameter. Das Array
+  // liegt im Struct inline; der Parameter erwartet den Kopf eines eigenen Arrays.
+  // Gemessen: rc 0 beim Uebersetzen, Speicherzugriffsfehler (rc 139) beim Lauf. Also
+  // laut abweisen, bis die Uebergabe eines inline-Arrays eigens umgesetzt ist.
+  fn _pruefeFeldArrayArgs(ni: int64, fd: int64) {
+    var pm: int64 := self.sn_c0(fd);
+    var a: int64 := self.sn_c0(ni);
+    while (pm >= 0 && a >= 0) {
+      var pt: int64 := self.sn_c0(pm);
+      if (pt >= 0 && self.sn_kind(pt) == SNK_TYPE_ARRAY && self.sn_kind(a) == SNK_FIELD) {
+        self._errorNode("Feld als Argument fuer einen Array-Parameter wird nicht uebergeben: das Array liegt inline im Struct. Ueber eine lokale Array-Variable uebergeben", a);
       }
       pm := self.sn_next(pm);
       a := self.sn_next(a);
@@ -12085,7 +12363,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     while (mth >= 0) {
       if (self.sn_kind(mth) == SNK_FUNC_DECL
           && self._strNEq(self.sn_sVal(mth), self.sn_sLen(mth), mname, mlen)) {
-        if (((self.sn_iVal(mth) >> 24) & 1) != 0) { return 1; }   // variadisch
+        if (((ExtSigIv(self.pNodes, mth, self.sn_iVal(mth)) >> 24) & 1) != 0) { return 1; }   // variadisch (#3551: Tabelle)
         var pc: int64 := 0;
         var pcMin: int64 := 0;
         var sawDefault: int64 := 0;
@@ -13656,6 +13934,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self.scopeDepth := 0;
 
     self.hadError   := 0;
+    self.errCol     := 0;   // #3635
     self.importParseFehler := 0;
     self.hasCapAttr := 0;
     self.errorCount := 0;
@@ -13673,6 +13952,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self.zlLkA := 0; self.zlLkT := 0;
     self.importedMods  := alloc(self.importedCap * 16);
     self.importedCount := 0;
+    self.impAliasTab   := alloc(256 * 40);   // #3634
+    self.impAliasN     := 0;
 
     // #1028: Register der exportierten Symbole
     self.expSymCap   := 256;
@@ -13699,6 +13980,14 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     while (rz < self.privCap) { poke8(self.symReadonly + rz, 0); rz := rz + 1; }
     self.symKonstWert := alloc(self.privCap * 8);   // #3610
     self.symKonstOk   := alloc(self.privCap);
+    self.symRetTy     := alloc(self.privCap * 8);   // #3642
+    self.symRetOk     := alloc(self.privCap);
+    self.symElemTy    := alloc(self.privCap * 8);   // #3632
+    self.symElemOk    := alloc(self.privCap);
+    var etz: int64 := 0;
+    while (etz < self.privCap) { poke8(self.symElemOk + etz, 0); etz := etz + 1; }
+    var rtz: int64 := 0;
+    while (rtz < self.privCap) { poke8(self.symRetOk + rtz, 0); rtz := rtz + 1; }
     var kz: int64 := 0;
     while (kz < self.privCap) { poke8(self.symKonstOk + kz, 0); kz := kz + 1; }
     self.privFlags  := alloc(self.privCap);
@@ -13819,6 +14108,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self._checkDuplicateFuncs(head);         // #1135
     self._checkLokalGegenImport(head, 0);    // #3256
     self._checkDuplicateMembers(head);       // #1668
+    self._foldFeldGroessen(head);            // #3550
     self._checkCapabilityInheritance(head);  // WP-L3
     self._buildCapGraph(head, "<root>"c, 6); // WP-L4
     self.capStripper.PrintReport();          // WP-L6: Pruning-Report
@@ -13968,6 +14258,26 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       c := self.sn_next(c);
     }
     return 0 - 1;
+  }
+
+  // #3550: Feldtypen laufen nicht durch ResolveType -- `int64[M]` in Klasse und
+  // Struct blieb dort bei Groesse 0. Dieselbe Faltung wie fuer Locals und Globals.
+  fn _foldFeldGroessen(head: int64) {
+    var t: int64 := head;
+    while (t >= 0) {
+      var k: int64 := self.sn_kind(t);
+      if (k == SNK_TYPE_DECL || k == SNK_STRUCT_DECL) {
+        var f: int64 := self.sn_c0(t);
+        while (f >= 0) {
+          if (self.sn_kind(f) == 7) {
+            var ft: int64 := self.sn_c0(f);
+            if (ft >= 0 && self.sn_kind(ft) == 101) { self._foldKonstArrSize(ft); }
+          }
+          f := self.sn_next(f);
+        }
+      }
+      t := self.sn_next(t);
+    }
   }
 
   fn _checkDuplicateMembers(head: int64) {

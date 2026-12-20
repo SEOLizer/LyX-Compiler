@@ -20,13 +20,9 @@ no() { echo "FAIL $1"; FAIL=$((FAIL+1)); }
 gen() { python3 -I "$ROOT/tests/lib/grenz_matrix.py" "$@" || { echo "FAIL Erzeuger"; exit 1; }; }
 anzahl() { grep -c "^$1"$'\t' "$2/zellen.tsv"; }
 
-# Zellen ohne Sollwert, deren Ziele bekanntermassen verschieden rechnen:
-# Gleitkomma -> Ganzzahl ausserhalb des Bereichs (NaN, Inf, zu gross), ebnf.md
-# legt nichts fest. #3565.
-BEKANNT='^cast\.f(32|64)\.(int32\.(nan|inf|ueber_i64)|int64\.(nan|inf|ueber_i64)) '
-
 # vergleich PROGRAMM... — dieselbe Ausgabe auf allen sechs Zellen? Abweichende
-# Zeilen nennen die Zelle. Bekannte Abweichungen muessen abweichen.
+# Zeilen nennen die Zelle. Auch Gleitkomma -> Ganzzahl ausserhalb des
+# Bereichs ist seit #3565 festgelegt (saettigend) und wird verglichen.
 vergleich() {
   local f z s t emu tflag name ab
   for f in "$@"; do
@@ -48,11 +44,8 @@ vergleich() {
         diff "$TMP/x86-O0.out" "$t.out" | sed -n "s/^> \(.*\)/\1 [$z$s]/p" >> "$TMP/ab"
       done
     done
-    ab="$(grep -Ev "$BEKANNT" "$TMP/ab")"
-    if [ -n "$ab" ]; then no "$name: Ziele weichen von x86-64 -O0 ab:"; head -20 <<<"$ab" | sed 's/^/    /'
-    elif [[ $name != gleit_* ]]; then ok "$name: alle Ziele gleich"
-    elif [ -s "$TMP/ab" ]; then ok "$name: gleich bis auf $(cut -d' ' -f1 "$TMP/ab" | sort -u | wc -l) bekannte Zellen (#3565)"
-    else no "$name: bekannte Abweichung besteht nicht mehr, BEKANNT streichen"; fi
+    if [ -s "$TMP/ab" ]; then no "$name: Ziele weichen von x86-64 -O0 ab:"; head -20 "$TMP/ab" | sed 's/^/    /'
+    else ok "$name: alle Ziele gleich"; fi
   done
 }
 

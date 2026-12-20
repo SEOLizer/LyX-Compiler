@@ -16,7 +16,7 @@ in `references/bestandskarte.md`; die Köpfe der Skripte sind maßgeblich.
    `git rev-parse --short HEAD` notieren. Während eines Laufs nicht bauen.
 2. **Vorhandenes zuerst auswerten**, sonst wird Bekanntes neu gemeldet:
    - `tests/known-red.txt` (auch Zeilen `differenz:<Pfad>`)
-   - `tests/kombi/bekannt/*.lyx` - offene Defekte, müssen rot sein
+   - `tests/kombi/bekannt/` (`.lyx`-Dateien) - offene Defekte, müssen rot sein
    - `tests/ressourcen/bekannt.txt`, `tests/versionsvergleich_gewollt.txt`
    - `tests/spezifikationskatalog.tsv` - Spalten mit `LUECKE` und `XFAIL:`
    - vorhandene Protokolle unter `build/`, falls ein Lauf sie erzeugt hat

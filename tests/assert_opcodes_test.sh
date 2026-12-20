@@ -166,10 +166,11 @@ pruefe_sprung() { # name, datei, arch
   if python3 "$ROOT/tests/lib/pruefe_sprung.py" "$2" "$3"; then ok "$1"
   else no "$1" "Sprungweite passt nicht zur Zeichenkette"; fi
 }
-pruefe_sprung "arm64: Sprung ueberspringt die Zeichenkette genau"   "$TMP/s_arm64"   a64
-# riscv legt Literale seit #3519 in den Datenbereich (kein Sprung mehr):
-# gemessen wird die Ausgabe.
+# riscv (#3519) und arm64 (#3611) legen Literale in den Datenbereich (kein
+# Sprung mehr): gemessen wird die Ausgabe.
 . "$(dirname "$0")/lib/qemu.sh"
+if [ "$(timeout 30 "$QEMU_ARM64" "$TMP/s_arm64" 2>&1)" = hallo ]; then ok "arm64: Zeichenkette kommt unversehrt an"
+else no "arm64: Zeichenkette kommt unversehrt an" "Ausgabe weicht ab oder qemu fehlt"; fi
 if [ "$(timeout 30 "$QEMU_RISCV64" "$TMP/s_riscv" 2>&1)" = hallo ]; then ok "riscv: Zeichenkette kommt unversehrt an"
 else no "riscv: Zeichenkette kommt unversehrt an" "Ausgabe weicht ab oder qemu fehlt"; fi
 pruefe_sprung "arm-cm4: Sprung ueberspringt die Zeichenkette genau" "$TMP/s_arm-cm4" cm

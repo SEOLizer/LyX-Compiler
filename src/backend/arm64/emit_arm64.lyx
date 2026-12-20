@@ -171,11 +171,29 @@ pub type EmitARM64 = class {
   gotCallCount: int64;
   gotCallCap:   int64;
 
+  // #3611: Zeichenkettenliterale liegen NICHT mehr im Code (R-X), sondern in
+  // einem Pool, den der ELF-Schreiber in das beschreibbare RW-Segment legt.
+  // litPool == 1 schaltet das ein (nur emitARM64 im ELF-Weg; macOS und
+  // Windows lassen es aus). Der Pool wird als Bytes gesammelt, je Literal
+  // merkt litRecBuf {ADRP-Offset, Poolversatz} (16 Byte); gebacken wird in
+  // writeELF, writeELFExecDynamic und writeELFSharedLib mit _a64PatchAdrp.
+  litPool:      int64;
+  litBuf:       int64;
+  litLen:       int64;
+  litCap:       int64;
+  litRecBuf:    int64;
+  litRecCount:  int64;
+  litRecCap:    int64;
+
   // WP-D2: Windows target mode — replaces Linux syscalls with BL placeholders
   // that WinARM64Backend resolves to Windows API helper stubs after emit().
   // winPatchBuf holds 16-byte records: {codeOffset:i64, helperId:i64}.
   // Helper IDs: 1=PrintStr, 2=PrintInt, 3=Exit, 4=Alloc, 5=Free.
   winMode:       int64;
+  // #3600: 1 = Mach-O arm64 (macos-arm64). Die Linux-Nummern in x8 sind dort falsch;
+  // jeder Syscall-Befehl wird ein brk statt svc (siehe _emitSvc).
+  macMode:       int64;
+  macSvcCount:   int64;
   divFalle:      int64;   // #3460: 1 = Linux-Kern, DIV/MOD brechen mit SIGFPE ab
   // #2868: die zugesagten CPU-Merkmale als MASKE (Bits aus cpu_merkmale).
   // AArch64-Merkmale sind kein aufsteigender Satz von Stufen wie auf x86 --
@@ -254,6 +272,15 @@ pub type EmitARM64 = class {
     self.gotCallBuf   := alloc(self.gotCallCap * 16);
     self.gotCallCount := 0;
 
+    // #3611: Literal-Pool, siehe Felder oben. Aus, bis der ELF-Weg es setzt.
+    self.litPool      := 0;
+    self.litCap       := 256;
+    self.litBuf       := alloc(self.litCap);
+    self.litLen       := 0;
+    self.litRecCap    := 16;
+    self.litRecBuf    := alloc(self.litRecCap * 16);
+    self.litRecCount  := 0;
+
     self.externCap   := 64;
     self.externBuf   := alloc(self.externCap * 32);
     self.externCount := 0;
@@ -263,6 +290,8 @@ pub type EmitARM64 = class {
 
     // WP-D2: Windows mode — off by default
     self.winMode       := 0;
+    self.macMode       := 0;
+    self.macSvcCount   := 0;
     self.cpuMaske      := 1 << CPUM_BASELINE;   // #2868: nur der Grundbestand
     self.lebendBuf     := 0;   // #2451: ohne Angabe wird nichts weggelassen
     self.winPatchCap   := 64;
@@ -284,6 +313,28 @@ pub type EmitARM64 = class {
 
   // WP-D2: Windows mode helpers
   pub fn setWinMode(m: int64) { self.winMode := m; }
+  pub fn setMacMode(m: int64) { self.macMode := m; }
+  pub fn getMacSvcCount(): int64 { return self.macSvcCount; }
+
+  // #3600: jeder Syscall-Befehl. Auf Mach-O arm64 steht in x8 eine LINUX-Nummer, und
+  // der Kern (svc #0x80, Nummer in x16) wuerde ein fremdes BSD-Ziel ausfuehren. Bis
+  // die BSD-Umsetzung steht, bricht das Programm dort mit brk #0x3600 laut ab
+  // (vergleiche mxw_abbruch). Ohne Mach-O bleibt es svc #0.
+  fn _emitSvc() {
+    if self.macMode != 0 {
+      self.macSvcCount := self.macSvcCount + 1;
+      self.emit32(0xD426C000);   // brk #0x3600
+    } else {
+      self.emit32(0xD4000001);   // svc #0
+    }
+  }
+
+  // #3611: Literale in den RW-Pool statt in den Code (nur ELF-Schreiber).
+  pub fn setLitPool(m: int64) { self.litPool := m; }
+  pub fn getLitBuf(): int64      { return self.litBuf; }
+  pub fn getLitLen(): int64      { return self.litLen; }
+  pub fn getLitRecBuf(): int64   { return self.litRecBuf; }
+  pub fn getLitRecCount(): int64 { return self.litRecCount; }
 
   // #2868: Zusage setzen. Ohne Aufruf bleibt es beim Grundbestand -- also
   // genau bei dem, was jedes AArch64 hat.
@@ -1096,7 +1147,7 @@ pub type EmitARM64 = class {
       return;
     }
     self.emitMovImmReg(ARM64_X8, SYS_EXIT);
-    self.emit32(0xD4000001);   // SVC #0
+    self._emitSvc();   // SVC #0
   }
 
   // #2795: Rohspeicher ueber x1 Byte, Ergebnis in x0. Unter Windows
@@ -1119,7 +1170,7 @@ pub type EmitARM64 = class {
     self.emitMovImmReg(ARM64_X4, -1);   // fd
     self.emitMovImmReg(ARM64_X5, 0);    // offset
     self.emitMovImmReg(ARM64_X8, SYS_MMAP);
-    self.emit32(0xD4000001);            // SVC #0
+    self._emitSvc();            // SVC #0
     self.emitMmapGeprueft();            // #2144
   }
 
@@ -1183,28 +1234,6 @@ pub type EmitARM64 = class {
   fn getGotCallBuf(): int64   { return self.gotCallBuf; }     // #2117
   fn getGotCallCount(): int64 { return self.gotCallCount; }   // #2117
   fn getRelocCount(): int64 { return self.relocCount; }
-
-  // WP-AND-02 Phase C: append an Elf64_Rela record. r_info packs (sym_idx<<32)|type.
-  // For R_AARCH64_RELATIVE (1027) the symbol index is 0 and addend = base-relative
-  // address that the loader writes back into *(load_base + r_offset).
-  fn _recordRelocation(offset: int64, info: int64, addend: int64) {
-    if (self.relocCount >= self.relocCap) {
-      var newCap: int64 := self.relocCap * 2;
-      var nb: int64 := alloc(newCap * 24);
-      var i: int64 := 0;
-      while i < self.relocCount * 24 {
-        poke8(nb + i, peek8(self.relocBuf + i));
-        i := i + 1;
-      }
-      self.relocBuf := nb;
-      self.relocCap := newCap;
-    }
-    var off: int64 := self.relocBuf + self.relocCount * 24;
-    poke64(off +  0, offset);
-    poke64(off +  8, info);
-    poke64(off + 16, addend);
-    self.relocCount := self.relocCount + 1;
-  }
 
   // -------------------------------------------------------------------------
   // Top-level emit
@@ -1653,8 +1682,8 @@ pub type EmitARM64 = class {
     if op == IRO_CALL         { self.emitCall(src1, src2, imm, dest); }
     if op == IRO_CALL_BUILTIN { self.emitBuiltinCall(imm, src1, dest); }
     if op == IRO_CALL_INDIRECT { self.emitCallIndirect(src1, src2, imm, dest); }   // #2132: src2 = argBase
-    if op == IRO_FUNC_ADDR { self.emitFuncAddr(src1, dest); }
-    if op == IRO_CALL_EXTERN  { self.emitCallExtern(src1, src2, imm, dest, self.getInstrField(idx, IR_INSTR_OFF_SRC3), self.getInstrField(idx, IR_INSTR_OFF_IMMFLOAT)); }   // #2132: src3 = argBase; #2140: immFloat = Signatur
+    if op == IRO_FUNC_ADDR { self.emitFuncAddr(src1, dest, imm, self.getInstrField(idx, IR_INSTR_OFF_STROFF)); }
+    if op == IRO_CALL_EXTERN  { self.emitCallExtern(src1, src2, imm, dest, self.getInstrField(idx, IR_INSTR_OFF_SRC3), self.getInstrField(idx, IR_INSTR_OFF_IMMFLOAT), self.getInstrField(idx, IR_INSTR_OFF_STROFF)); }   // #2132: src3 = argBase; #2140: immFloat = Signatur; #3551: strOff = Struct-Blob
     if op == IRO_CONST_STR    { self.emitConstStr(imm, dest); }
 
     // --- Control flow ---
@@ -1763,7 +1792,7 @@ pub type EmitARM64 = class {
       self.emit32(0x17FFFFFD);  // B -3        (→ LOOP)
       self.emit32(0xD2800040);  // [WRITE] MOVZ x0,#2      (fd=stderr)
       self.emit32(0xD2800808);  // MOVZ x8,#64             (SYS_write)
-      self.emit32(0xD4000001);  // SVC #0
+      self._emitSvc();  // SVC #0
     }
     if op == IRO_PANIC {
       self._emitAbbruchEins();   // #2795
@@ -1779,7 +1808,7 @@ pub type EmitARM64 = class {
       else if imm == 6  { self.emit32(0xD5033FDF); }  // isb (sy)
       else if imm == 7  { self.emit32(0xD5033F9F); }  // dsb sy
       else if imm == 8  { self.emit32(0xD5033FBF); }  // dmb sy
-      else if imm == 9  { self.emit32(0xD4000001); }  // svc #0
+      else if imm == 9  { self._emitSvc(); }  // svc #0
       else if imm == 10 { self.emit32(0xD4200000); }  // brk #0
       else if imm == 11 { self.emit32(0xD4400000); }  // hlt #0
       else if imm == 12 { self.emit32(0xD65F03C0); }  // ret
@@ -1823,13 +1852,13 @@ pub type EmitARM64 = class {
     self.emit32(0x54000007);                 // B.VC ok
     self._winZielNach(p0, 1, 0xB4000001);
     self.emitMovImmReg(ARM64_X8, 172);       // getpid
-    self.emit32(0xD4000001);
+    self._emitSvc();
     self.emitMovImmReg(ARM64_X1, 8);         // SIGFPE
     self.emitMovImmReg(ARM64_X8, 129);       // kill
-    self.emit32(0xD4000001);
+    self._emitSvc();
     self.emitMovImmReg(ARM64_X0, 136);
     self.emitMovImmReg(ARM64_X8, SYS_EXIT_GROUP);
-    self.emit32(0xD4000001);
+    self._emitSvc();
     self._winZielNach(p1, 1, 0x54000001);
     self._winZielNach(p2, 1, 0x54000007);
   }
@@ -2224,7 +2253,10 @@ pub type EmitARM64 = class {
   // entstehen, bevor `f(a, b)` sie indirekt rufen kann. Bis 1.1.10G fehlte der
   // Opcode hier; der Aufruf kam nur deshalb nie so weit, weil die
   // Namensaufloesung vorher scheiterte (#1806).
-  fn emitFuncAddr(funcId: int64, dest: int64) {
+  fn emitFuncAddr(funcId: int64, dest: int64, imm: int64, satzBlob: int64) {
+    // #3552: imm != 0 -- Funktionsname an einem fn(...)-Parameter einer extern-
+    // Funktion: C ruft ueber die C-ABI-Huelle (Kette hsig = imm >> 1), nicht ueber den Lyx-Eintrag.
+    if (imm & 1) != 0 { self.emitCbHuelle(funcId, imm >> 1, dest, satzBlob); return; }
     var patchOff: int64 := self.codeLen;
     self.emit32(0x10000009);        // ADR x9, #0 — Platzhalter, wird nachgetragen
     self.addPatch(patchOff, funcId, PATCH_ADR, 9);
@@ -2258,18 +2290,23 @@ pub type EmitARM64 = class {
   // dort zaehlen Ganzzahlen und Gleitkommawerte getrennt, x0..x7 und d0..d7.
   // `pow(2.0, 10.0)` bekam in d0/d1, was zufaellig darin lag, und das
   // Ergebnis wurde aus x0 statt d0 gelesen.
-  fn emitCallExtern(argCount: int64, libStrOff: int64, nameStrOff: int64, dest: int64, argBase: int64, sig: int64) {
+  fn emitCallExtern(argCount: int64, libStrOff: int64, nameStrOff: int64, dest: int64, argBase: int64, sig: int64, satzBlob: int64) {
     var strBuf: int64 := peek64(self.ir + 32);
     var namePtr: int64 := strBuf + nameStrOff;
     var nameLen: int64 := StrLen(namePtr as pchar);
     var stBytes: int64 := 0;
-    if ((sig >> 53) & 1) != 0 {
+    // #3551: Struct nach Wert -- eigener Weg fuer Argumente und Rueckgabe (nur ELF, siehe sema)
+    var istStrukt: int64 := 0;
+    if satzBlob >= 0 { istStrukt := 1; }
+    if ((sig >> 53) & 1) != 0 && istStrukt == 0 {
       EPrintStr("error: arm64: extern fn '"c); sys_write(2, namePtr, nameLen);
       EPrintStrLn("': Gleitkommaparameter ab dem neunten sind nicht umgesetzt (#2140)."c);
       EPrintStrLn("  Die Signaturmaske der Deklaration reicht ueber acht Parameter; dahinter ist die Klasse unbekannt."c);
       exit(1);
     }
-    if ((sig >> 32) & 0xFFFF) == 0 {
+    if istStrukt != 0 {
+      stBytes := self._a64StructArgs(argBase, argCount, (sig >> 32) & 0xFFFF, strBuf, satzBlob, dest);
+    } else if ((sig >> 32) & 0xFFFF) == 0 {
       // Nur Ganzzahlen und Zeiger: die Lyx-Reihe IST die AAPCS64-Reihe.
       stBytes := self._a64StapelArgs(argBase, argCount);
       self._a64RegArgs(argBase, argCount);
@@ -2315,7 +2352,9 @@ pub type EmitARM64 = class {
     // #2117, .so: ADRP x9 + LDR x9,[x9,#lo12] auf den GOT-Platz im
     // RW-Segment; writeELFSharedLib legt ihn an, setzt R_AARCH64_GLOB_DAT
     // darauf und traegt die Distanz hier nach. Kein Platz im Code.
-    if self.isSharedLib != 0 {
+    // #3611: dasselbe fuer das Programm mit `extern fn` (writeELFExecDynamic):
+    // der GOT-Platz liegt im RW-Segment, nicht mehr als .quad im Code.
+    if self.winMode == 0 {
       if self.gotCallCount >= self.gotCallCap {
         var gnc: int64 := self.gotCallCap * 2;
         var gnb: int64 := alloc(gnc * 16);
@@ -2330,6 +2369,7 @@ pub type EmitARM64 = class {
       self.emit32(0xF9400129);        // LDR  x9, [x9, #0]      (nachgetragen)
       self.emit32(0xD63F0120);        // BLR x9
       if stBytes > 0 { self.emit32(0x910003FF | (stBytes << 10)); }   // #2132: ADD sp, sp, #stBytes
+      if istStrukt != 0 && (peek64(strBuf + satzBlob) & 0xFFFFFFFF) != 0 { self._a64StructRet(strBuf, satzBlob, dest); return; }   // #3551
       self._a64FfiRueckgabe(sig);     // #2140
       self.emitStur(ARM64_X0, ARM64_X29, self.slotOff(dest));
       return;
@@ -2364,17 +2404,6 @@ pub type EmitARM64 = class {
       self.emitStur(ARM64_X0, ARM64_X29, self.slotOff(dest));
       return;
     }
-    // Inline GOT slot: LDR x9,[pc+8]; B +12; .quad 0; BLR x9
-    // ld.so writes the resolved symbol address into the .quad (GLOB_DAT).
-    var slotOff: int64 := self.codeLen + 8;
-    self.emit32(0x58000040 | 9);    // LDR x9, [pc+8]
-    self.emit32(0x14000003);        // B +12
-    self.emit64(0);                  // GOT slot (filled by loader)
-    self._recordRelocation(slotOff, ((externIdx + 1) << 32) | 1025, 0);  // R_AARCH64_GLOB_DAT
-    self.emit32(0xD63F0120);        // BLR x9
-    if stBytes > 0 { self.emit32(0x910003FF | (stBytes << 10)); }   // #2132: ADD sp, sp, #stBytes
-    self._a64FfiRueckgabe(sig);     // #2140
-    self.emitStur(ARM64_X0, ARM64_X29, self.slotOff(dest));
   }
 
   // #2140: Argumente eines FFI-Aufrufs mit Gleitkommaparametern nach AAPCS64.
@@ -2466,6 +2495,300 @@ pub type EmitARM64 = class {
     if iw == 6 { self.emit32(0x2A0003E0); }                    // MOV  w0, w0
   }
 
+  // #3551: Structs nach Wert an extern fn, AAPCS64. Der Blob (ir_lower,
+  // _irExternSaetze) steht im IR-Stringpuffer: u64 Rueckgabesatz, dann je
+  // Parameter u64 Satz (0 = kein Struct). Ein Satz: u64 Groesse, u64 Blattzahl,
+  // je Blatt 8 Byte (u32 Versatz, u8 Art 0/1 f32/2 f64, u8 Breite). Das
+  // Speicherbild ist das des Lyx-Structs; das Argument ist sein Zeiger.
+  //
+  // Einteilung (AAPCS64 C.1-C.13 fuer Structs): HFA (1-4 Blaetter einer
+  // Gleitkommaart, lueckenlos) in s/d-Register; sonst bis 16 Byte in x-Register
+  // Wort fuer Wort, und zwar nur ganz (NGRN+Worte <= 8), sonst ganz auf den
+  // Stapel; ueber 16 Byte ein Zeiger auf eine Kopie im Aufrufrahmen. Die
+  // Kopie liegt im Stapelbereich des Aufrufs; der Zeiger geht in ein x-Register
+  // (oder auf den Stapel, wenn keines mehr frei ist).
+  //
+  // Nicht umgesetzt und laut (Rest von #3551): ein Gleitkommawert auf dem
+  // Stapel bei einem Struct-Aufruf, ein Struct-Argument, dessen Stapelplatz
+  // ausgerichtet sein muesste (nur Ausrichtung 8).
+  fn _a64SatzLeaf(strBuf: int64, satz: int64, k: int64): int64 {
+    return peek32(strBuf + satz + 16 + k * 8);
+  }
+  fn _a64SatzArt(strBuf: int64, satz: int64, k: int64): int64 {
+    return peek8(strBuf + satz + 16 + k * 8 + 4);
+  }
+  fn _a64SatzBreite(strBuf: int64, satz: int64, k: int64): int64 {
+    return peek8(strBuf + satz + 16 + k * 8 + 5);
+  }
+
+  // HFA? 1 wenn 1-4 Blaetter gleicher Gleitkommaart lueckenlos liegen.
+  fn _a64IstHfa(strBuf: int64, satz: int64): int64 {
+    var n: int64 := peek64(strBuf + satz + 8);
+    if n < 1 || n > 4 { return 0; }
+    var art: int64 := self._a64SatzArt(strBuf, satz, 0);
+    if art == 0 { return 0; }
+    var w: int64 := self._a64SatzBreite(strBuf, satz, 0);
+    var k: int64 := 0;
+    while k < n {
+      if self._a64SatzArt(strBuf, satz, k) != art { return 0; }
+      if self._a64SatzLeaf(strBuf, satz, k) != self._a64SatzLeaf(strBuf, satz, 0) + k * w { return 0; }
+      k += 1;
+    }
+    return 1;
+  }
+
+  // Kopiert ein Struct (Zeiger im Argumentslot) an Stapelversatz dst (sp-relativ).
+  // Ganze Worte LDR/STR, Rest Byte fuer Byte. Benutzt x9, x10.
+  fn _a64StruktKopieStapel(rb: int64, slot: int64, size: int64, dst: int64) {
+    self.emitLdur(ARM64_X10, ARM64_X29, self.slotOff(rb + slot));
+    var k: int64 := 0;
+    while k + 8 <= size {
+      self.emit32(0xF9400000 | ((k / 8) << 10) | (10 << 5) | 9);          // LDR x9, [x10, #k]
+      self.emit32(0xF9000000 | (((dst + k) / 8) << 10) | (31 << 5) | 9);  // STR x9, [sp, #dst+k]
+      k += 8;
+    }
+    while k < size {
+      self.emit32(0x39400000 | (k << 10) | (10 << 5) | 9);                // LDRB w9, [x10, #k]
+      self.emit32(0x39000000 | ((dst + k) << 10) | (31 << 5) | 9);        // STRB w9, [sp, #dst+k]
+      k += 1;
+    }
+  }
+
+  // Zieht die Struct-Argumente in ihre Register und in den Stapelbereich.
+  // Liefert die Stapelbytes (wie _a64FfiArgs). Der Plan wird in zwei Durchgaengen
+  // gebildet: erst die Stapelgroesse (Kopien hinter den Stapelargumenten), dann
+  // die Befehle.
+  fn _a64StructArgs(argBase: int64, argCount: int64, fmask: int64, strBuf: int64, blob: int64, dest: int64): int64 {
+    if argBase < 0 {
+      EPrintStrLn("error: arm64: Struct nach Wert an extern fn ohne Argumentblock (#3551)."c);
+      exit(1);
+    }
+    // Plan je Argument: Art, Register oder Stapelversatz, Zusatz
+    var pArt: int64 := alloc(8 * (argCount + 1));
+    var pA: int64 := alloc(8 * (argCount + 1));
+    var pB: int64 := alloc(8 * (argCount + 1));
+    var pC: int64 := alloc(8 * (argCount + 1));
+    var cSz: int64 := alloc(8 * (argCount + 1));   // Kopien hinter den Stapelargumenten: Groesse
+    var cOff: int64 := alloc(8 * (argCount + 1));  // ... und Versatz
+    var nKop: int64 := 0;
+    var gi: int64 := 0;
+    var fi: int64 := 0;
+    var nsaa: int64 := 0;
+    var i: int64 := 0;
+    while i < argCount {
+      var satz: int64 := 0;
+      var c: int64 := 0;   // Klasse: 0 Ganzzahl, 1 f64, 2 f32 (aus dem Blob, nicht aus der 8-Parameter-Maske)
+      if i < ES_PMAX {
+        var e: int64 := peek64(strBuf + blob + (i + 1) * 8);
+        satz := e & 0xFFFFFFFF;
+        c := e >> 32;
+      }
+      if satz == 0 {
+        if c == 0 {
+          if gi < 8 { poke64(pArt + i * 8, 0); poke64(pA + i * 8, gi); gi += 1; }
+          else { poke64(pArt + i * 8, 2); poke64(pA + i * 8, nsaa); poke64(pB + i * 8, 0); nsaa += 8; }
+        } else {
+          if fi < 8 { poke64(pArt + i * 8, 1); poke64(pA + i * 8, fi); poke64(pB + i * 8, c == 2); fi += 1; }
+          else {
+            // Gleitkomma ueber die acht FP-Register hinaus: Stapelplatz (8 Byte, f32 unten)
+            poke64(pArt + i * 8, 8 + (c == 2)); poke64(pA + i * 8, nsaa); nsaa += 8;
+          }
+        }
+      } else {
+        var sz: int64 := peek64(strBuf + satz);
+        var hfa: int64 := self._a64IstHfa(strBuf, satz);
+        if hfa != 0 && fi + peek64(strBuf + satz + 8) <= 8 {
+          poke64(pArt + i * 8, 4); poke64(pA + i * 8, fi); poke64(pB + i * 8, peek64(strBuf + satz + 8));
+          fi += peek64(strBuf + satz + 8);
+        } else if hfa == 0 && sz <= 16 && gi + (sz + 7) / 8 <= 8 {
+          poke64(pArt + i * 8, 3); poke64(pA + i * 8, gi); poke64(pB + i * 8, (sz + 7) / 8);
+          gi += (sz + 7) / 8;
+        } else if sz <= 16 || hfa != 0 {
+          // Ganz auf den Stapel; NGRN ist danach verbraucht (C.11).
+          if hfa == 0 { gi := 8; }
+          poke64(pArt + i * 8, 5); poke64(pA + i * 8, nsaa); poke64(pB + i * 8, sz);
+          nsaa += (sz + 7) / 8 * 8;
+        } else {
+          // Ueber 16 Byte: Zeiger auf eine Kopie im Aufrufrahmen (C.14/C.15)
+          poke64(pC + i * 8, nKop);
+          poke64(cSz + nKop * 8, (sz + 7) / 8 * 8);
+          nKop += 1;
+          if gi < 8 { poke64(pArt + i * 8, 6); poke64(pA + i * 8, gi); gi += 1; }
+          else { poke64(pArt + i * 8, 7); poke64(pA + i * 8, nsaa); nsaa += 8; }
+        }
+      }
+      i += 1;
+    }
+    // Kopien hinter den Stapelargumenten
+    var kOff: int64 := nsaa;
+    var k: int64 := 0;
+    while k < nKop { poke64(cOff + k * 8, kOff); kOff += peek64(cSz + k * 8); k += 1; }
+    var stBytes: int64 := kOff;
+    if (stBytes & 15) != 0 { stBytes := stBytes + 8; }
+    if stBytes > 4095 {
+      EPrintStrLn("error: arm64: Struct-Aufruf mit mehr als 4 KB Stapelbereich (#3551)."c);
+      exit(1);
+    }
+    if stBytes > 0 { self.emit32(0xD10003FF | (stBytes << 10)); }        // SUB sp, sp, #stBytes
+    // Befehle: Kopien zuerst (sie benutzen x9/x10), dann die Register
+    i := 0;
+    while i < argCount {
+      var satz2: int64 := 0;
+      if i < ES_PMAX { satz2 := peek64(strBuf + blob + (i + 1) * 8) & 0xFFFFFFFF; }
+      var art: int64 := peek64(pArt + i * 8);
+      if satz2 != 0 && art == 5 {
+        self._a64StruktKopieStapel(argBase, i, peek64(pB + i * 8), peek64(pA + i * 8));
+      }
+      if satz2 != 0 && (art == 6 || art == 7) {
+        var kk: int64 := peek64(pC + i * 8);
+        self._a64StruktKopieStapel(argBase, i, peek64(strBuf + satz2), peek64(cOff + kk * 8));
+        if art == 6 { self.emit32(0x910003E0 | (peek64(cOff + kk * 8) << 10) | (peek64(pA + i * 8))); }   // ADD x_r, sp, #off
+        else { self.emit32(0x910003E9 | (peek64(cOff + kk * 8) << 10));                              // ADD x9, sp, #off
+               self.emit32(0xF9000000 | ((peek64(pA + i * 8) / 8) << 10) | (31 << 5) | 9); }             // STR x9, [sp, #A]
+      }
+      i += 1;
+    }
+    i := 0;
+    while i < argCount {
+      var satz3: int64 := 0;
+      if i < ES_PMAX { satz3 := peek64(strBuf + blob + (i + 1) * 8) & 0xFFFFFFFF; }
+      var art3: int64 := peek64(pArt + i * 8);
+      var ra: int64 := peek64(pA + i * 8);
+      if satz3 == 0 {
+        if art3 == 0 { self.emitLdur(ra, ARM64_X29, self.slotOff(argBase + i)); }
+        else if art3 == 1 {
+          self.emitLdur(ARM64_X9, ARM64_X29, self.slotOff(argBase + i));
+          self.emit32(0x9E670000 | (ARM64_X9 << 5) | ra);              // FMOV d_ra, x9
+          if peek64(pB + i * 8) != 0 { self.emit32(0x1E624000 | (ra << 5) | ra); }   // FCVT s_ra, d_ra
+        } else if art3 == 2 {
+          self.emitLdur(ARM64_X9, ARM64_X29, self.slotOff(argBase + i));
+          self.emit32(0xF9000000 | ((ra / 8) << 10) | (31 << 5) | ARM64_X9);      // STR x9, [sp, #ra]
+        } else if art3 == 8 {
+          self.emitLdur(ARM64_X9, ARM64_X29, self.slotOff(argBase + i));          // f64 auf dem Stapel
+          self.emit32(0xF9000000 | ((ra / 8) << 10) | (31 << 5) | ARM64_X9);      // STR x9, [sp, #ra]
+        } else {
+          self.emitLdur(ARM64_X9, ARM64_X29, self.slotOff(argBase + i));          // f32 auf dem Stapel: unten die Einfach-Genauigkeit
+          self.emit32(0x9E670000 | (ARM64_X9 << 5) | ARM64_X9);                    // FMOV d9, x9
+          self.emit32(0x1E624000 | (ARM64_X9 << 5) | ARM64_X9);                    // FCVT s9, d9
+          self.emit32(0x1E260000 | (ARM64_X9 << 5) | ARM64_X9);                    // FMOV w9, s9
+          self.emit32(0xB9000000 | ((ra / 4) << 10) | (31 << 5) | ARM64_X9);      // STR w9, [sp, #ra]
+        }
+      } else if art3 == 3 {
+        var words: int64 := peek64(pB + i * 8);
+        var sz3: int64 := peek64(strBuf + satz3);
+        self.emitLdur(ARM64_X10, ARM64_X29, self.slotOff(argBase + i));
+        var w: int64 := 0;
+        while w < words {
+          var reg: int64 := ra + w;
+          var nb: int64 := sz3 - w * 8;
+          if nb >= 8 {
+            self.emit32(0xF9400000 | (w << 10) | (10 << 5) | reg);                 // LDR x_reg, [x10, #8w]
+          } else {
+            self.emit32(0xD2800000 | reg);                                          // MOVZ x_reg, #0
+            var j: int64 := 0;
+            while j < nb {
+              self.emit32(0x39400000 | ((w * 8 + j) << 10) | (10 << 5) | 9);       // LDRB w9, [x10, #8w+j]
+              self.emit32(0xAA000000 | (9 << 16) | ((j * 8) << 10) | (reg << 5) | reg);   // ORR x_reg, x_reg, x9, LSL #8j
+              j += 1;
+            }
+          }
+          w += 1;
+        }
+      } else if art3 == 4 {
+        var m: int64 := 0;
+        var n4: int64 := peek64(pB + i * 8);
+        self.emitLdur(ARM64_X10, ARM64_X29, self.slotOff(argBase + i));
+        while m < n4 {
+          var off4: int64 := self._a64SatzLeaf(strBuf, satz3, m);
+          if self._a64SatzBreite(strBuf, satz3, m) == 8 {
+            self.emit32(0xFD400000 | ((off4 / 8) << 10) | (10 << 5) | (ra + m));   // LDR d_(ra+m), [x10, #off]
+          } else {
+            self.emit32(0xBD400000 | ((off4 / 4) << 10) | (10 << 5) | (ra + m));   // LDR s_(ra+m), [x10, #off]
+          }
+          m += 1;
+        }
+      } else if art3 == 5 {
+        // schon kopiert
+      } else if art3 == 6 {
+        // Zeiger schon in x_ra (ADD oben)
+      } else if art3 == 7 {
+        // Zeiger schon auf dem Stapel (STR oben)
+      }
+      i += 1;
+    }
+    // Ergebnis-Struct, das ueber 16 Byte geht: Zeiger auf den Speicher in x8 (AAPCS64 C.13)
+    var retSat: int64 := peek64(strBuf + blob) & 0xFFFFFFFF;
+    if ((retSat != 0) && (peek64(strBuf + retSat) > 16) && self._a64IstHfa(strBuf, retSat) == 0) {
+      self.emitLdur(ARM64_X8, ARM64_X29, self.slotOff(dest));
+    }
+    return stBytes;
+  }
+
+  // #3551: Rueckgabe eines Structs nach dem Aufruf. dest traegt den Zeiger auf
+  // den Speicher (ir_lower hat ihn vor dem Aufruf angelegt). HFA aus s0..s3/d0..d3,
+  // sonst x0/x1 Wort fuer Wort; ueber 16 Byte hat der Aufruf in x8 geschrieben.
+  fn _a64StructRet(strBuf: int64, blob: int64, dest: int64) {
+    var satz: int64 := peek64(strBuf + blob) & 0xFFFFFFFF;
+    var sz: int64 := peek64(strBuf + satz);
+    self.emitLdur(ARM64_X10, ARM64_X29, self.slotOff(dest));
+    if self._a64IstHfa(strBuf, satz) != 0 {
+      var m: int64 := 0;
+      var n: int64 := peek64(strBuf + satz + 8);
+      while m < n {
+        var off: int64 := self._a64SatzLeaf(strBuf, satz, m);
+        if self._a64SatzBreite(strBuf, satz, m) == 8 {
+          self.emit32(0xFD000000 | ((off / 8) << 10) | (10 << 5) | m);      // STR d_m, [x10, #off]
+        } else {
+          self.emit32(0xBD000000 | ((off / 4) << 10) | (10 << 5) | m);      // STR s_m, [x10, #off]
+        }
+        m += 1;
+      }
+      return;
+    }
+    if sz > 16 { return; }   // Speicher hat der Aufruf ueber x8 gefuellt
+    var k: int64 := 0;
+    while k * 8 < sz {
+      var nb: int64 := sz - k * 8;
+      if nb >= 8 {
+        self.emit32(0xF9000000 | (k << 10) | (10 << 5) | k);                      // STR x_k, [x10, #8k]
+      } else {
+        var j: int64 := 0;
+        while j < nb {
+          self.emit32(0xD340FC00 | ((j * 8) << 16) | (k << 5) | 9);                // LSR x9, x_k, #8j
+          self.emit32(0x39000000 | ((k * 8 + j) << 10) | (10 << 5) | 9);          // STRB w9, [x10, #8k+j]
+          j += 1;
+        }
+      }
+      k += 1;
+    }
+  }
+
+  // #3611: ein Byte an den Literal-Pool anhaengen (waechst bei Bedarf).
+  fn _litByte(b: int64) {
+    if self.litLen >= self.litCap {
+      var nc: int64 := self.litCap * 2;
+      var nb: int64 := alloc(nc);
+      memcpy(nb, self.litBuf, self.litLen);
+      self.litBuf := nb; self.litCap := nc;
+    }
+    poke8(self.litBuf + self.litLen, b);
+    self.litLen := self.litLen + 1;
+  }
+
+  // #3611: {ADRP-Offset im Code, Versatz im Pool} je Literal, 16 Byte.
+  fn _litRecord(instrOff: int64, poolOff: int64) {
+    if self.litRecCount >= self.litRecCap {
+      var nc: int64 := self.litRecCap * 2;
+      var nb: int64 := alloc(nc * 16);
+      memcpy(nb, self.litRecBuf, self.litRecCount * 16);
+      self.litRecBuf := nb; self.litRecCap := nc;
+    }
+    var rec: int64 := self.litRecBuf + self.litRecCount * 16;
+    poke64(rec, instrOff);
+    poke64(rec + 8, poolOff);
+    self.litRecCount := self.litRecCount + 1;
+  }
+
   // IRO_CONST_STR: load the runtime address of a string literal into `dest`.
   // The string bytes are embedded inline in the code stream (jumped over by a
   // B) and addressed PC-relatively with ADR — no data section, relocation or
@@ -2484,6 +2807,25 @@ pub type EmitARM64 = class {
     var total: int64 := len + 1;                 // include NUL
     var pad: int64 := (4 - (total & 3)) & 3;     // pad to 4-byte boundary
     var padded: int64 := total + pad;
+    // #3611: Mit litPool (ELF-Schreiber) liegt die Zeichenkette NICHT im Code
+    // (R-X, schreibgeschuetzt -- StrSetChar auf ein Literal gab SIGSEGV). Sie
+    // wandert in den Pool, den der Schreiber ins RW-Segment legt; hier steht
+    // ADRP x9 + ADD x9,x9,#lo12, nachgetragen wie _emitGlobalAddrX9 im
+    // .so-Modus. Die Befehlsworte gehoeren zu _a64PatchAdrp (Reg. x9).
+    if self.litPool != 0 {
+      var poolOff: int64 := self.litLen;
+      self._litRecord(self.codeLen, poolOff);
+      self.emit32(0x90000009);       // ADRP x9, 0      (nachgetragen)
+      self.emit32(0x91000129);       // ADD  x9, x9, #0 (nachgetragen)
+      self.emitStur(9, ARM64_X29, self.slotOff(dest));
+      var pi: int64 := 0;
+      while pi < len { self._litByte(peek8(sp + pi)); pi := pi + 1; }
+      self._litByte(0);
+      var pp: int64 := 0;
+      while pp < pad { self._litByte(0); pp := pp + 1; }
+      return;
+    }
+    // Ohne litPool (macOS, Windows-PE, .o): Bytes inline im Code, wie bisher.
     // ADR x0, #8  — the string begins 8 bytes (ADR + B) after this ADR.
     self.emit32(0x10000040);
     // B over the inline string: (4 + padded) bytes ahead of this B.
@@ -2752,7 +3094,7 @@ pub type EmitARM64 = class {
       self.emit32(0x17FFFFFD);  // B -3        (→ LOOP)
       self.emitMovImmReg(ARM64_X0, 1);   // [WRITE] fd = stdout
       self.emitMovImmReg(ARM64_X8, SYS_WRITE);
-      self.emit32(0xD4000001);  // SVC #0
+      self._emitSvc();  // SVC #0
     } else if id == 2 {
       // PrintInt(n): int64 → Dezimal-ASCII nach stdout, OHNE Newline (PrintIntLn macht \n).
       // ARM64-FIX: vorher write(x0=intwert, müll, müll) → EBADF, leer. Jetzt inline itoa+write
@@ -2795,7 +3137,7 @@ pub type EmitARM64 = class {
       self.emit32(0xAA0903E1);  // instr30: MOV x1,x9
       self.emit32(0xD2800020);  // instr31: MOVZ x0,#1  (fd=stdout)
       self.emit32(0xD2800808);  // instr32: MOVZ x8,#64 (SYS_WRITE)
-      self.emit32(0xD4000001);  // instr33: SVC #0
+      self._emitSvc();  // instr33: SVC #0
       self.emit32(0x910083FF);  // instr34: ADD sp,sp,#32
     } else if id == 210 {
       // #1769: memcpy(dst, src, len) — byteweise, Rueckgabe ist dst (bleibt in
@@ -2845,7 +3187,7 @@ pub type EmitARM64 = class {
       self.emitLdur(ARM64_X2, ARM64_X29, self.slotOff(rwB + 2));  // len
       if (id == 222) { self.emitMovImmReg(ARM64_X8, SYS_READ); }
       if (id == 223) { self.emitMovImmReg(ARM64_X8, SYS_WRITE); }
-      self.emit32(0xD4000001);  // SVC #0
+      self._emitSvc();  // SVC #0
     } else if id == 233 {
       // #2796: nanosleep(ts, rem). ir_lower setzt `nanosleep` und
       // `sys_nanosleep` auf diese Id; behandelt wurde sie nur von codegen_x86
@@ -2867,7 +3209,7 @@ pub type EmitARM64 = class {
       self.emitLdur(ARM64_X0, ARM64_X29, self.slotOff(nsB));
       self.emitLdur(ARM64_X1, ARM64_X29, self.slotOff(nsB + 1));
       self.emitMovImmReg(ARM64_X8, 101);
-      self.emit32(0xD4000001);  // SVC #0
+      self._emitSvc();  // SVC #0
     } else if id == 228 || id == 231 || id == 232 {
       // #2260: lseek(fd, off, whence) / pipe(fds) / truncate(pfad, laenge) —
       // ir_lower legt sie als 228/231/232 ab (Gruppe fxId). Fehlten im
@@ -2888,12 +3230,12 @@ pub type EmitARM64 = class {
         self.emitMovImmReg(ARM64_X1, 0);
         self.emitMovImmReg(ARM64_X8, 59);
       }
-      self.emit32(0xD4000001);  // SVC #0
+      self._emitSvc();  // SVC #0
     } else if id == 3 {
       // Exit
       self.emitLdur(ARM64_X0, ARM64_X29, self.slotOff(0));
       self.emitMovImmReg(ARM64_X8, SYS_EXIT);
-      self.emit32(0xD4000001);
+      self._emitSvc();
     } else if id == 10 {
       // WP-GPIO-1: mem_barrier() -> DMB SY. #3341: bis 1.3.5G stand hier
       // 0xBF3F03D5 -- die BYTEFOLGE als Wort geschrieben; emit32 schreibt
@@ -2959,7 +3301,7 @@ pub type EmitARM64 = class {
       self.emitLdur(ARM64_X2, ARM64_X29, self.slotOff(opB + 1));    // flags
       self.emitLdur(ARM64_X3, ARM64_X29, self.slotOff(opB + 2));    // mode
       self.emitMovImmReg(ARM64_X8, SYS_OPEN);                       // 56 = openat
-      self.emit32(0xD4000001);                                      // SVC #0
+      self._emitSvc();                                      // SVC #0
     } else if id == 17 {
       // #2110: GetArgC — die argv-Zeiger ab x28 bis zum abschliessenden NULL
       // zaehlen (argv[argc] ist NULL). Dieselbe Rechnung wie in
@@ -3011,7 +3353,7 @@ pub type EmitARM64 = class {
       // als lyxc selbst getpid benutzte. Dieselbe Rechnung wie in
       // riscv_linux.lyx -- die beiden muessen uebereinstimmen.
       self.emitMovImmReg(ARM64_X8, 172);                             // getpid
-      self.emit32(0xD4000001);                                       // SVC #0
+      self._emitSvc();                                       // SVC #0
     } else if id == 70 {
       // #2651: sys_getrandom(buf, len, flags) -- generische Linux-ABI 278
       // (aarch64 und riscv64 teilen die Nummer, belegt aus
@@ -3035,7 +3377,7 @@ pub type EmitARM64 = class {
       self.emitLdur(ARM64_X1, ARM64_X29, self.slotOff(1));           // len
       self.emitLdur(ARM64_X2, ARM64_X29, self.slotOff(2));           // flags
       self.emitMovImmReg(ARM64_X8, 278);                             // getrandom
-      self.emit32(0xD4000001);                                       // SVC #0
+      self._emitSvc();                                       // SVC #0
     } else if id == 221 || id == 224 || id == 225 || id == 226 || id == 227 {
       // #2104: close / rename / unlink / mkdir / exit. ir_lower vergibt die
       // IDs seit der LyxOS-Gruppe A fuer ALLE IR-Ziele; der Linux-Zweig kannte
@@ -3069,7 +3411,7 @@ pub type EmitARM64 = class {
           self.emitMovImmReg(ARM64_X8, 34);                          // mkdirat
         }
       }
-      self.emit32(0xD4000001);                                       // SVC #0
+      self._emitSvc();                                       // SVC #0
     } else if id == 400 || id == 401 || id == 402 {
       // #2037: fFloor / fCeil / fRound. arm64 hat dafuer eigene Befehle —
       // FRINTM (gegen minus unendlich), FRINTP (gegen plus unendlich) und
@@ -3100,7 +3442,7 @@ pub type EmitARM64 = class {
         lscI := lscI + 1;
       }
       self.emitMovImmReg(ARM64_X8, LinuxSysNr(id));
-      self.emit32(0xD4000001);   // SVC #0
+      self._emitSvc();   // SVC #0
       if id == LSC_CLONE { self._emitCloneKindRahmen(); }
     } else if id == 403 {
       // #1776: FloatToStr(v) — Zeiger auf den Text.
@@ -3129,7 +3471,7 @@ pub type EmitARM64 = class {
       if id == 545 { pfFd := 2; }                // #2042: EPrintFloat -> stderr
       self.emitMovImmReg(ARM64_X0, pfFd);
       self.emitMovImmReg(ARM64_X8, SYS_WRITE);
-      self.emit32(0xD4000001);                   // SVC #0
+      self._emitSvc();                   // SVC #0
     } else if id >= 255 && id <= 262 {
       self.emitBitBuiltin(id, argBase);   // #2190, #2177
     // #2460: mulhi/umulhi. AArch64 hat beide als eigene Befehle (SMULH/UMULH),
@@ -4568,7 +4910,7 @@ pub type EmitARM64 = class {
       self.emit32(0x17FFFFFD);  // B -3        (→ LOOP)
       self.emit32(0xD2800040);  // [WRITE] MOVZ x0,#2      (fd=stderr)
       self.emit32(0xD2800808);  // MOVZ x8,#64             (SYS_write)
-      self.emit32(0xD4000001);  // SVC #0
+      self._emitSvc();  // SVC #0
     } else if id == 407 {
       // #2103: StrTrim — an Ort und Stelle, wie emitStrTrim auf lyxos (die
       // beiden muessen uebereinstimmen): Leerraum (' ', \t, \r, \n) vorn
@@ -4759,7 +5101,7 @@ pub type EmitARM64 = class {
       self.emitLdur(ARM64_X0, ARM64_X29, self.slotOff(0));   // Status
       if id == 59 { self.emitMovImmReg(ARM64_X8, SYS_EXIT); }
       else        { self.emitMovImmReg(ARM64_X8, SYS_EXIT_GROUP); }
-      self.emit32(0xD4000001);   // SVC #0
+      self._emitSvc();   // SVC #0
     } else if id == 14 {
       // #1388: Zeilenumbruch auf stderr (EPrintStrLn/EPrintLn).
       self.emit32(0xD10043FF);  // SUB sp,sp,#16
@@ -4769,7 +5111,7 @@ pub type EmitARM64 = class {
       self.emit32(0xD2800022);  // MOVZ x2,#1
       self.emit32(0xD2800040);  // MOVZ x0,#2
       self.emit32(0xD2800808);  // MOVZ x8,#64
-      self.emit32(0xD4000001);  // SVC #0
+      self._emitSvc();  // SVC #0
       self.emit32(0x910043FF);  // ADD sp,sp,#16
     } else {
       // #1037: bis hierher fiel jede nicht behandelte ID STILL durch — es wurde
@@ -5083,10 +5425,10 @@ pub type EmitARM64 = class {
     self.emit32(0xD2800040);   // MOVZ x0, #2 (stderr)
     self.emit32(0xD2800542);   // MOVZ x2, #42
     self.emit32(0xD2800808);   // MOVZ x8, #64 (write)
-    self.emit32(0xD4000001);   // SVC #0
+    self._emitSvc();   // SVC #0
     self.emit32(0xD2800020);   // MOVZ x0, #1
     self.emit32(0xD2800BC8);   // MOVZ x8, #94 (exit_group)
-    self.emit32(0xD4000001);   // SVC #0
+    self._emitSvc();   // SVC #0
     // "Speicheranforderung fehlgeschlagen (mmap)\n" + 2 Byte Fuellung = 11 Worte
     var m: pchar := "Speicheranforderung fehlgeschlagen (mmap)\n";
     var i: int64 := 0;
@@ -5215,7 +5557,7 @@ pub type EmitARM64 = class {
     self.emit32(0x92800004);   // MOVN x4, #0      fd = -1
     self.emit32(0xD2800005);   // MOVZ x5, #0
     self.emitMovImmReg(ARM64_X8, SYS_MMAP);
-    self.emit32(0xD4000001);   // SVC #0 -> x0 = Blockanfang
+    self._emitSvc();   // SVC #0 -> x0 = Blockanfang
     self.emitMmapGeprueft();
     }
     self.emit32(0x8B110002);   // ADD x2, x0, x17    (neues Ende)
@@ -5264,7 +5606,7 @@ pub type EmitARM64 = class {
     self.emitLdur(ARM64_X0, ARM64_X29, self.slotOff(ptrSlot));
     self.emitLdur(ARM64_X1, ARM64_X29, self.slotOff(lenSlot));
     self.emitMovImmReg(ARM64_X8, SYS_MUNMAP);
-    self.emit32(0xD4000001);
+    self._emitSvc();
     if destSlot >= 0 { self.emitStur(ARM64_X0, ARM64_X29, self.slotOff(destSlot)); }
   }
 
@@ -6110,6 +6452,224 @@ pub type EmitARM64 = class {
   // noch ungelesene), danach kommen die Gleitkommawerte aus d/s in die Luecken.
   // Liefert den Codeversatz der Huelle (das Symbol zeigt dorthin).
   fn emitSoHuelle(funcId: int64, n: int64, arten: int64, rueck: int64): int64 {
+    return self.emitHuelleKern(funcId, n, arten, rueck, 0);
+  }
+
+  // #3552: Huelle fuer einen Funktionsnamen an einem fn(...)-Parameter einer
+  // extern-Funktion, inline vor der Stelle des Verweises. B springt ueber die
+  // Huelle, ADR bringt ihre Adresse nach dest. Die Huelle ruft den Lyx-Eintrag
+  // per BL-Patch auf (der steht erst am Ende fest, das Ziel kann vorwaerts liegen).
+  fn emitCbHuelle(funcId: int64, hsig: int64, dest: int64, satzBlob: int64) {
+    var bOff: int64 := self.codeLen;
+    self.emit32(0x14000000);                   // B ueber die Huelle -- nachgetragen
+    var start: int64 := 0;
+    if satzBlob >= 0 {
+      start := self.emitHuelleStrukt(funcId, hsig & 255, (hsig >> 8) & 65535, (hsig >> 32) & 3, satzBlob);
+    } else {
+      start := self.emitHuelleKern(funcId, hsig & 255, (hsig >> 8) & 65535, (hsig >> 32) & 3, 1);
+    }
+    self.poke32at(bOff, 0x14000000 | (((self.codeLen - bOff) / 4) & 0x3FFFFFF));
+    var d: int64 := start - self.codeLen;      // ADR-Versatz: negativ, 21 Bit
+    self.emit32(0x10000009 | ((d & 3) << 29) | (((d >> 2) & 0x7FFFF) << 5));   // ADR x9, Huelle
+    self.emitStur(ARM64_X9, ARM64_X29, self.slotOff(dest));
+  }
+
+  // #3553: Huelle mit Struct-Parametern und Struct-Rueckgabe (AAPCS64, C -> Lyx).
+  // Blob (ir_lower, _irCbHuelle): Eintrag 0 die Rueckgabe, dann je Parameter
+  // ein Eintrag (niedrige 32 Bit Satz, hohe 32 Bit Klasse 0/1/2/3). Die Huelle
+  // rettet x0..x7 und d0..d7 in den Rahmen; Struct-Parameter in Registern werden
+  // in ihren Rahmenplatz gebaut, und dem Lyx-Eintrag geht ein Zeiger darauf.
+  // Parameter auf dem Stapel werden aus dem Aufruferrahmen gelesen (x29+16+Versatz);
+  // ein Struct dort wird durch seinen Zeiger im Aufruferrahmen uebergeben.
+  // Eine Struct-Rueckgabe kommt als Zeiger aus dem Lyx-Eintrag und wird nach
+  // AAPCS64 in x0/x1 bzw. d/s-Registern geliefert; ueber 16 Byte in den Speicher,
+  // auf den C in x8 zeigt (x8 wird im Rahmen gesichert).
+  fn emitHuelleStrukt(funcId: int64, n: int64, arten: int64, rueck: int64, satzBlob: int64): int64 {
+    var strBuf: int64 := peek64(self.ir + 32);
+    var retE: int64 := peek64(strBuf + satzBlob) & 0xFFFFFFFF;
+    // Einteilung der C-Parameter: Art 0 Ganzzahl-Reg, 1 f64-Reg, 2 f32-Reg, 3 Struct-Platz,
+    // 4 HFA-Platz, 5 Zeiger auf Struct (Reg), 6 Ganzzahl auf dem Stapel, 7 f64 auf dem Stapel,
+    // 8 f32 auf dem Stapel, 9 Struct auf dem Stapel (Zeiger ins Aufruferfeld), 10 Zeiger auf dem Stapel
+    var pArt: int64 := alloc(8 * (n + 1));
+    var pR:   int64 := alloc(8 * (n + 1));   // Register bzw. Stapelversatz
+    var pO:   int64 := alloc(8 * (n + 1));   // Rahmenversatz des Platzes
+    var pW:   int64 := alloc(8 * (n + 1));   // Worte bzw. Blattzahl
+    var gi: int64 := 0;
+    var fi: int64 := 0;
+    var sa: int64 := 0;                      // Stapelversatz im Aufruferrahmen
+    // Ausgehende Stapelargumente fuer den Lyx-Eintrag (Parameter ab dem neunten) liegen ganz unten
+    var oa: int64 := 0;
+    if n > 8 { oa := (n - 8) * 8; }
+    if (oa & 15) != 0 { oa += 8; }
+    var frame: int64 := 136 + oa;            // oa Ausgehend, dann 0..127 Register, 128 x8
+    var i: int64 := 0;
+    while i < n {
+      var e: int64 := peek64(strBuf + satzBlob + (i + 1) * 8);
+      var sat: int64 := e & 0xFFFFFFFF;
+      var kl: int64 := e >> 32;
+      if sat == 0 {
+        if kl == 0 {
+          if gi < 8 { poke64(pArt + i * 8, 0); poke64(pR + i * 8, gi); gi += 1; }
+          else { poke64(pArt + i * 8, 6); poke64(pR + i * 8, sa); sa += 8; }
+        } else {
+          if fi < 8 { poke64(pArt + i * 8, kl); poke64(pR + i * 8, fi); fi += 1; }
+          else { poke64(pArt + i * 8, 7 + (kl == 2)); poke64(pR + i * 8, sa); sa += 8; }
+        }
+      } else {
+        var sz: int64 := peek64(strBuf + sat);
+        if self._a64IstHfa(strBuf, sat) != 0 {
+          var nh: int64 := peek64(strBuf + sat + 8);
+          if fi + nh <= 8 {
+            poke64(pArt + i * 8, 4); poke64(pR + i * 8, fi); poke64(pW + i * 8, nh); poke64(pO + i * 8, frame);
+            frame += (sz + 7) / 8 * 8; fi += nh;
+          } else {
+            poke64(pArt + i * 8, 9); poke64(pR + i * 8, sa); poke64(pW + i * 8, sz); sa += (sz + 7) / 8 * 8;
+          }
+        } else if sz <= 16 {
+          var wd: int64 := (sz + 7) / 8;
+          if gi + wd <= 8 {
+            poke64(pArt + i * 8, 3); poke64(pR + i * 8, gi); poke64(pW + i * 8, wd); poke64(pO + i * 8, frame);
+            frame += wd * 8; gi += wd;
+          } else {
+            gi := 8;
+            poke64(pArt + i * 8, 9); poke64(pR + i * 8, sa); poke64(pW + i * 8, sz); sa += wd * 8;
+          }
+        } else {
+          if gi < 8 { poke64(pArt + i * 8, 5); poke64(pR + i * 8, gi); gi += 1; }
+          else { poke64(pArt + i * 8, 10); poke64(pR + i * 8, sa); sa += 8; }
+        }
+      }
+      i += 1;
+    }
+    // Rueckgabe-Struct: Speicher ueber x8 (groesser als 16 Byte, keine HFA)
+    var retRahmen: int64 := 0;
+    if retE != 0 && peek64(strBuf + retE) > 16 && self._a64IstHfa(strBuf, retE) == 0 { retRahmen := 1; }
+    if (frame & 15) != 0 { frame += 8; }
+    if frame > 4095 { EPrintStrLn("error: arm64: Callback mit Struct-Parametern: Rahmen ueber 4 KB (#3553)."c); exit(1); }
+    var start: int64 := self.codeLen;
+    self.emit32(0xA9BF7BFD);                   // STP x29, x30, [sp, #-16]!
+    self.emit32(0x910003FD);                   // MOV x29, sp
+    self.emit32(0xD10003FF | (frame << 10));   // SUB sp, sp, #frame
+    // f32-Gleitkommaparameter in Registern auf f64 bringen, bevor die Register gerettet werden
+    // (Struct-Glieder nicht: sie bleiben einfache Genauigkeit).
+    i := 0;
+    while i < n {
+      if peek64(pArt + i * 8) == 2 { var q: int64 := peek64(pR + i * 8); self.emit32(0x1E22C000 | (q << 5) | q); }
+      i += 1;
+    }
+    var r: int64 := 0;
+    while r < 8 {
+      self.emit32(0xF9000000 | (((oa / 8) + r) << 10) | (31 << 5) | r);                  // STR x_r, [sp, #oa+8r]
+      self.emit32(0xFD000000 | (((oa / 8) + 8 + r) << 10) | (31 << 5) | r);              // STR d_r, [sp, #oa+64+8r]
+      r += 1;
+    }
+    self.emit32(0xF9000000 | (((oa + 128) / 8) << 10) | (31 << 5) | 8);                   // STR x8, [sp, #oa+128]
+    // Struct-Plaetze aus den gesicherten Registern fuellen (Stapelstruktur: Zeiger ins Aufruferfeld)
+    i := 0;
+    while i < n {
+      var ar: int64 := peek64(pArt + i * 8);
+      if ar == 3 || ar == 4 {
+        var sat2: int64 := peek64(strBuf + satzBlob + (i + 1) * 8) & 0xFFFFFFFF;
+        var ob: int64 := peek64(pO + i * 8);
+        var rr: int64 := peek64(pR + i * 8);
+        if ar == 3 {
+          var w: int64 := 0;
+          while w < peek64(pW + i * 8) {
+            self.emit32(0xF9400000 | (((oa / 8) + rr + w) << 10) | (31 << 5) | 9);  // LDR x9, [sp, #oa+8(rr+w)]
+            self.emit32(0xF9000000 | (((ob + w * 8) / 8) << 10) | (31 << 5) | 9);   // STR x9, [sp, #Ziel+8w]
+            w += 1;
+          }
+        } else {
+          var m: int64 := 0;
+          while m < peek64(pW + i * 8) {
+            var off: int64 := self._a64SatzLeaf(strBuf, sat2, m);
+            if self._a64SatzBreite(strBuf, sat2, m) == 8 {
+              self.emit32(0xF9400000 | (((oa / 8) + 8 + rr + m) << 10) | (31 << 5) | 9);   // LDR x9, [sp, #oa+64+8(rr+m)]
+              self.emit32(0xF9000000 | (((ob + off) / 8) << 10) | (31 << 5) | 9);   // STR x9, [sp, #Ziel]
+            } else {
+              self.emit32(0xB9400000 | (((oa + 64 + 8 * (rr + m)) / 4) << 10) | (31 << 5) | 9); // LDR w9, [sp, #oa+64+8(rr+m)] (niedrige 4 Byte)
+              self.emit32(0xB9000000 | (((ob + off) / 4) << 10) | (31 << 5) | 9);   // STR w9, [sp, #Ziel]
+            }
+            m += 1;
+          }
+        }
+      }
+      i += 1;
+    }
+    // Lyx-Parameter: die ersten acht nach x0..x7, ab dem neunten auf den Stapel (Lyx-Reihe wie AAPCS64)
+    i := 0;
+    while i < n {
+      var ar2: int64 := peek64(pArt + i * 8);
+      var rr2: int64 := peek64(pR + i * 8);
+      var dst: int64 := i;
+      if i >= 8 { dst := 9; }
+      if ar2 == 0 { self.emit32(0xF9400000 | (((oa / 8) + rr2) << 10) | (31 << 5) | dst); }                      // LDR x_dst, [sp, #oa+8r]
+      else if ar2 == 1 || ar2 == 2 { self.emit32(0xF9400000 | (((oa / 8) + 8 + rr2) << 10) | (31 << 5) | dst); } // LDR x_dst, [sp, #oa+64+8q]
+      else if ar2 == 5 { self.emit32(0xF9400000 | (((oa / 8) + rr2) << 10) | (31 << 5) | dst); }                   // Zeiger aus dem Register
+      else if ar2 == 6 || ar2 == 7 { self.emit32(0xF9400000 | (((16 + rr2) / 8) << 10) | (29 << 5) | dst); }     // LDR x_dst, [x29, #16+Stapel]
+      else if ar2 == 8 {
+        // f32 auf dem Stapel: die unteren 4 Byte sind das Einfach-Format; Lyx haelt f64-Bits
+        self.emit32(0xB9400000 | (((16 + rr2) / 4) << 10) | (29 << 5) | 9);                              // LDR w9, [x29, #16+Stapel]
+        self.emit32(0x1E270000 | (9 << 5) | 9);                                                          // FMOV s9, w9
+        self.emit32(0x1E22C000 | (9 << 5) | 9);                                                          // FCVT d9, s9
+        self.emit32(0x9E660000 | (9 << 5) | dst);                                                        // FMOV x_dst, d9
+      }
+      else if ar2 == 3 || ar2 == 4 { self.emit32(0x910003E0 | (peek64(pO + i * 8) << 10) | dst); }       // ADD x_dst, sp, #Rahmenplatz
+      else if ar2 == 9 { self.emit32(0x910003A0 | ((16 + rr2) << 10) | dst); }                           // ADD x_dst, x29, #16+Stapel (Struct im Aufruferfeld)
+      else if ar2 == 10 { self.emit32(0xF9400000 | (((16 + rr2) / 8) << 10) | (29 << 5) | dst); }        // LDR x_dst, [x29, #16+Stapel] (Zeiger)
+      if i >= 8 { self.emit32(0xF9000000 | ((i - 8) << 10) | (31 << 5) | 9); }                           // STR x9, [sp, #8(i-8)]
+      i += 1;
+    }
+    // BL Lyx-Eintrag (Patch auf funcId)
+    var blOff: int64 := self.codeLen;
+    self.emit32(0x94000000);                   // BL -- nachgetragen
+    self.addPatch(blOff, funcId, PATCH_BL, 0);
+    // Rueckgabe
+    if retE != 0 {
+      if self._a64IstHfa(strBuf, retE) != 0 {
+        // x0 zeigt auf den Speicher des Lyx-Eintrags: Blaetter nach d/s
+        var m2: int64 := 0;
+        while m2 < peek64(strBuf + retE + 8) {
+          var off2: int64 := self._a64SatzLeaf(strBuf, retE, m2);
+          if self._a64SatzBreite(strBuf, retE, m2) == 8 { self.emit32(0xFD400000 | ((off2 / 8) << 10) | (0 << 5) | m2); }
+          else { self.emit32(0xBD400000 | ((off2 / 4) << 10) | (0 << 5) | m2); }
+          m2 += 1;
+        }
+      } else {
+        var sz2: int64 := peek64(strBuf + retE);
+        if retRahmen != 0 {
+          // Kopie in den C-Speicher: x10 := x8 aus dem Rahmen, x9 Wort, Rest Byte fuer Byte
+          self.emit32(0xF9400000 | (((oa + 128) / 8) << 10) | (31 << 5) | 10);     // LDR x10, [sp, #oa+128]
+          var k2: int64 := 0;
+          while k2 + 8 <= sz2 {
+            self.emit32(0xF9400000 | ((k2 / 8) << 10) | (0 << 5) | 9);             // LDR x9, [x0, #k]
+            self.emit32(0xF9000000 | ((k2 / 8) << 10) | (10 << 5) | 9);            // STR x9, [x10, #k]
+            k2 += 8;
+          }
+          while k2 < sz2 {
+            self.emit32(0x39400000 | (k2 << 10) | (0 << 5) | 9);                   // LDRB w9, [x0, #k]
+            self.emit32(0x39000000 | (k2 << 10) | (10 << 5) | 9);                  // STRB w9, [x10, #k]
+            k2 += 1;
+          }
+        } else {
+          // bis 16 Byte: x1 aus dem zweiten Wort, dann x0 (x0 ist Basis)
+          if sz2 > 8 { self.emit32(0xF9400000 | (1 << 10) | (0 << 5) | 1); }     // LDR x1, [x0, #8]
+          self.emit32(0xF9400000 | (0 << 10) | (0 << 5) | 0);                     // LDR x0, [x0, #0]
+        }
+      }
+    } else if rueck == 1 { self.emit32(0x9E670000); }                             // FMOV d0, x0
+    else if rueck == 2 {
+      self.emit32(0x9E670000);                                     // FMOV d0, x0
+      self.emit32(0x1E624000);                                     // FCVT s0, d0
+    }
+    self.emit32(0x910003BF);                   // MOV sp, x29
+    self.emit32(0xA8C17BFD);                   // LDP x29, x30, [sp], #16
+    self.emit32(0xD65F03C0);                   // RET
+    return start;
+  }
+
+  // fester == 1: BL ueber Patch (Ziel vorwaerts moeglich), 0: Ziel steht schon fest.
+  fn emitHuelleKern(funcId: int64, n: int64, arten: int64, rueck: int64, fester: int64): int64 {
     if n > 8 {
       // #3615: die Meldung nennt Zahl und Ursache (Gleitkomma-Export ueber acht Parameter hinaus)
       EPrintStr("error: arm64 --shared: exportierte Funktion mit "c); EPrintInt(n);
@@ -6152,8 +6712,14 @@ pub type EmitARM64 = class {
     }
     free(quelle, 8 * 8);
     // BL Rumpf
-    var ziel: int64 := peek64(self.funcAddrs + funcId * 8);
-    self.emit32(0x94000000 | (((ziel - self.codeLen) >> 2) & 0x3FFFFFF));
+    if fester != 0 {
+      var blOff: int64 := self.codeLen;
+      self.emit32(0x94000000);                 // BL -- nachgetragen
+      self.addPatch(blOff, funcId, PATCH_BL, 0);
+    } else {
+      var ziel: int64 := peek64(self.funcAddrs + funcId * 8);
+      self.emit32(0x94000000 | (((ziel - self.codeLen) >> 2) & 0x3FFFFFF));
+    }
     if rueck == 1 { self.emit32(0x9E670000); }                     // FMOV d0, x0
     if rueck == 2 {
       self.emit32(0x9E670000);                                     // FMOV d0, x0

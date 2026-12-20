@@ -42,7 +42,7 @@ abw() { # marke, quelle, zeile, text
 
 # Bekannte Abweichung: haelt das HEUTIGE Verhalten fest und wird rot, sobald es
 # sich aendert -- dann die Zeile durch `lauf`/`abw` mit dem Sollwert ersetzen.
-declare -A ISSUE=([NullCoalesceExpr.ausfuehrung]="#3569")
+declare -A ISSUE=()
 bekannt() { # marke, quelle, "rc:stdout" heute, soll
   if bau "$2"; then got="$(cd "$TMP" && timeout 20 ./c 2>/dev/null)"; ist="$?:$got"
   else ist="c$?:"; fi
@@ -107,8 +107,8 @@ lauf LogicalOrExpr.gueltig 'fn f(): bool { PrintLn("f"); return true; }
   if true || f() { PrintLn("ende"); } return 0; }' "ende" 0
 lauf NullCoalesceExpr.gueltig "$M"'
   var s: pchar? := null; var u: pchar := s ?? "leer"; PrintLn(u); return 0; }' "leer" 0
-bekannt NullCoalesceExpr.ausfuehrung "$M"'
-  var s: pchar? := null; PrintLn(s ?? "leer"); return 0; }' "0:[0-9]*" "PrintLn gibt den Text aus (heute: die Adresse)"
+lauf NullCoalesceExpr.ausfuehrung "$M"'
+  var s: pchar? := null; PrintLn(s ?? "leer"); return 0; }' "leer" 0   # #3569: war die Adresse
 lauf CastExpr.gueltig "$M"'
   PrintLn(300 as uint8); return 0; }' "44" 0
 

@@ -3,6 +3,9 @@
 # `con K := 300 as int8` blieb 300, und `con BIG: uint64 := max` verglich,
 # teilte und schob vorzeichenbehaftet (auch importiert und in @if). Gemessen
 # werden die WERTE auf drei Zielen und zwei Optimierungsstufen.
+# #3565: Gleitkomma nach Ganzzahl saettigt auf den ZIELTYP (200.0 as int8 = 127,
+# 70000.0 as int16 = 32767), nicht mehr umgebrochen. Die vier Gleitkomma-Erwartungen
+# sind auf diese Entscheidung umgestellt; die Ganzzahl-Casts (200 as int8 = -56) bleiben.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
 . "$ROOT/tests/lib/lyxc_guard.sh"
@@ -53,7 +56,7 @@ fn main(): int64 {
     return 0;
 }
 LYX
-printf '%s\n' j -56 200 200 100 4464 70000 70000 44 -56 4294967295 -56 44 j n j j n j j 9223372036854775807 5 15 9223372036854775807 5 15 j j 9223372036854775807 44 n n n atif-j > "$T/soll"
+printf '%s\n' n 127 200 200 100 32767 70000 70000 44 -56 4294967295 127 44 j n j j n j j 9223372036854775807 5 15 9223372036854775807 5 15 j j 9223372036854775807 44 n n n atif-j > "$T/soll"
 for z in x86_64 arm64 riscv; do
   emu=""; [ $z = arm64 ] && emu="$QEMU_ARM64"; [ $z = riscv ] && emu="$QEMU_RISCV64"
   [ $z = x86_64 ] || [ -n "$emu" ] || { echo "FAIL qemu fuer $z fehlt"; FAIL=1; continue; }

@@ -56,35 +56,11 @@ bekannt() { # "ziel weg signatur" klasse detail
   [[ $d =~ ^pos=([0-9]+|ret)\ typ=f(32|64) ]] && gleit=1
   [[ $z == *f32* || $z == *f64* ]] || { [ $absturz = 1 ] && [[ $z == *" c-cb "* && $z != "win64 "* ]] && return 1; }
   case "$z" in
-    # win64: ein Funktionszeiger erwartet seine Argumente in SysV-Registern
-    "win64 c-cb "*) echo "#3554-win64-callback" ;;
-    # Lyx-Funktionszeiger an C: f32/f64 kommen nicht nach C-ABI an
-    *" c-cb "*) [ $((gleit|absturz)) = 1 ] && echo "#3552-callback-float" ;;
-    # extern fn uebergibt ein Struct nach Wert als Zeiger
-    *" struct-lyx-c "*) [ $((feld|absturz)) = 1 ] && echo "#3551-ffi-struct" ;;
-    # Struct-Callbacks sind durchweg kaputt und verschieben auch die Skalare
-    # daneben: hier gibt es kein engeres Fehlerbild.
-    *" struct-c-cb "*) echo "#3553-callback-struct" ;;
-    # arm64/riscv nehmen Struct-Exporte an (x86 weist sie ab, #2124)
-    "arm64 struct-c-so "*|"riscv struct-c-so "*) { [ $((feld|absturz)) = 1 ] || [[ $d == *";pos=ret.f"* ]]; } && echo "#3555-shared-struct" ;;
-    # Vorgabewerte einer importierten Funktion mit mehr als sechs Argumenten:
-    # zwei Fehlerbilder (alles verschoben bzw. erst hinten falsch)
-    "x86 modul-vorgabe "*|"win64 modul-vorgabe "*)
-      case $d in "pos=0 "*) echo "#3556-modul-vorgabe-verschoben" ;;
-        "pos="[0-9]" "*|"pos="1[0-9]" "*) [[ $d =~ ^pos=([0-9]+) ]] && [ ${BASH_REMATCH[1]} -ge 6 ] && echo "#3557-modul-vorgabe-hinten" ;;
-        *) return 1 ;; esac ;;
-    # LP64: uint32 gehoert vorzeichenerweitert ins Register. erwartet==bekam,
-    # weil gcc sich auf die Erweiterung verlaesst und nur der Vergleich kippt.
-    "riscv lyx-c "*|"riscv c-so uint32 "*)
-      [[ $d =~ typ=uint32\ erwartet=([0-9]+)\ bekam=([0-9]+) ]] && [ "${BASH_REMATCH[1]}" = "${BASH_REMATCH[2]}" ] && echo "#3558-riscv-uint32" ;;
     *) return 1 ;;
   esac
 }
-# Zeile : Ziele : Weg — fuer die Meldung ungenutzter Zeilen
-TAGS=("#3554-win64-callback:win64:c-cb" "#3552-callback-float:x86 arm64 riscv:c-cb"
-  "#3551-ffi-struct:x86 arm64 riscv win64:struct" "#3553-callback-struct:x86 arm64 riscv win64:struct"
-  "#3555-shared-struct:arm64 riscv:struct" "#3556-modul-vorgabe-verschoben:x86 win64:modul"
-  "#3557-modul-vorgabe-hinten:x86 win64:modul" "#3558-riscv-uint32:riscv:lyx-c")
+# Zeile : Ziele : Weg — fuer die Meldung ungenutzter Zeilen. Zur Zeit ist nichts bekannt.
+TAGS=()
 
 # ── Erzeuger ──────────────────────────────────────────────────────────────
 rnd() { Z=$(( (Z * 1103515245 + 12345) & 0x7fffffff )); R=$(( (Z >> 16) % $1 )); }

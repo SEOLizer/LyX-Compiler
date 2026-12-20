@@ -26,6 +26,12 @@ for z in arm64 riscv; do
   if grep -qE "^$z: OK=[1-9][0-9]* ABWEICHUNG=0 FEHLER=0" <<<"$aus"; then ok "$z gemessen"
   else nok "$z NICHT gemessen"; fi
 done
+# #3616: Fehlt der Cross-gcc, bleibt die C-Seite NICHT GEMESSEN, und die Summe oben
+# waere trotzdem gruen. Die C-Seite je Ziel darf deshalb nicht unvermerkt ausfallen.
+for z in arm64 riscv; do
+  if grep -qE "^NICHT GEMESSEN $z" <<<"$aus"; then nok "$z: C-Seite NICHT GEMESSEN (Cross-gcc fehlt)"
+  else ok "$z: C-Seite gemessen"; fi
+done
 
 # Stapelplaetze: neun int64, C erwartet vorn ein Argument mehr — auch hinter
 # den sechs Registern muss jede Position einzeln gemeldet werden.

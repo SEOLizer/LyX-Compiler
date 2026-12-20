@@ -14,11 +14,11 @@ for l in open(sys.argv[1]):
             ok = zlib.decompress(bytes.fromhex(f[1])) == b"hallo hallo hallo"
         except zlib.error:
             ok = False
-        if ok:
+        # #3563 behoben: das Kompressat in einen mit 0xFF vorbelegten Puffer
+        # muss Pythons zlib zum Original entpacken.
+        if not ok:
             fehler += 1
-            print("schmutziger Ausgabepuffer geht jetzt: Fuelle(aus, ..) und diesen Zweig entfernen")
-        else:
-            print("XFAIL (#3563): Kompressat in einen nicht genullten Puffer ist kaputt")
+            print("Abweichung: Kompressat in einen nicht genullten Puffer (#3563)")
         continue
     ein = bytes.fromhex(f[0])
     try:
