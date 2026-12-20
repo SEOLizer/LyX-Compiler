@@ -77,8 +77,8 @@ fn main(): int64 {
   return 0;
 }
 EOL
-# statischer Aufruf am umbenannten Typ: nur x86 (der IR-Weg liefert fuer statische
-# Methoden auch ohne Kollision 0, eigener Befund)
+# statischer Aufruf am umbenannten Typ, auf allen drei Zielen (#3801); super.Art() am
+# umbenannten Typ misst der Fall w ueber Kind.Zett.
 cat > "$T/s/ut.lyx" <<'EOL'
 type K = class { x: int64; static fn Zahl(): int64 { return 4; } };
 pub fn Statik(): int64 { return K.Zahl(); }
@@ -97,7 +97,6 @@ for z in x86_64: arm64:${QEMU_ARM64:-fehlt} riscv64:${QEMU_RISCV64:-fehlt}; do
     [ -n "$q" ] && { command -v $q >/dev/null || { echo "SKIP $ziel: $q fehlt"; continue; }; }
     opt=; [ -n "$q" ] && opt=--target=$ziel
     for f in u w s; do
-        [ $f = s ] && [ -n "$q" ] && continue
         (cd "$T/$f" && "$LYXC" --std-path="$ROOT" -I . $opt m.lyx -o m.$ziel) > "$T/log" 2>&1 || { nok "$ziel $f Bau" "$(grep -i error "$T/log")"; continue; }
         aus="$($q "$T/$f/m.$ziel" 2>&1)"; s=soll_$f
         [ "$aus" = "${!s}" ] && ok "$ziel $f" || nok "$ziel $f" "'$aus'"
