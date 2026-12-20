@@ -210,6 +210,16 @@ pub con VAR_FLAG_REDUNDANT_REG:   int64 := 16; // #2924: @redundant(register) �
 // Gilt fuer `let` und `co` (ebnf.md §5, VarKind). `let` trug den Schutz bis
 // 1.0.11D nur im Namen: eine Zuweisung danach ging kommentarlos durch.
 pub con VAR_FLAG_READONLY:        int64 := 8;
+// #3174: aus `con NAME: [N]int64 := ...` -- eine `var` mit festem Inhalt, in die
+// sema nicht schreiben laesst.
+pub con VAR_FLAG_KONSTFELD:       int64 := 32;
+
+// #3174: Grenzen der Auswertung zur Uebersetzungszeit.
+con KF_MAX_SCHRITTE: int64 := 10000000;   // ausgewertete Knoten je `con`
+con KF_MAX_ELEMENTE: int64 := 1048576;    // Feldelemente je `con`
+con KF_MAX_TIEFE:    int64 := 200;        // Aufruf- und Ausdrucksschachtelung
+con KF_MAX_LOCALS:   int64 := 4096;
+con KF_ENV_SZ:       int64 := 48;         // Name, Laenge, Wert, istFeld, gesetzt, -
 // #1095: NK_TYPE_DECL.iv bit 4 — mit dem Schluesselwort `struct` deklariert.
 // Ein struct MIT Methoden bekommt Klassen-Layout (VMT), ist aber weiterhin ein
 // struct: eine lokale Variable davon wird ohne `new` angelegt. Ohne diese
@@ -702,6 +712,26 @@ pub type Parser = class {
 
   // WP-1.2: set to 1 inside const-expression contexts (con decl, @if, array size)
   inConstExpr: int64;
+
+  // #3174: Compilezeit-Auswertung von Funktionsaufrufen in `con`.
+  inConDecl: int64;    // 1, solange der Wert einer `con` gelesen wird
+  kfRuf:     int64;    // der gelesene Wert enthaelt einen Aufruf
+  kfListe:   int64;    // vorgemerkte con-Knoten
+  kfN:       int64;
+  kfCap:     int64;
+  kfKopf:    int64;    // erste Deklaration der Unit
+  kfEnv:     int64;
+  kfEnvN:    int64;
+  kfBasis:   int64;    // ab hier sind Namen sichtbar (Funktionsrahmen)
+  kfSchritte: int64;
+  kfElemente: int64;
+  kfTiefe:   int64;
+  kfFehler:  int64;
+  kfSignal:  int64;    // 0 weiter, 1 return, 2 break, 3 continue
+  kfRet:     int64;
+  kfRetFeld: int64;
+  kfFeld:    int64;    // der letzte Ausdruckswert ist ein Feld
+  kfUeberlauf: int64;  // Unit traegt @overflow_check(true)
 
   // #1152: 1, waehrend der SCHLUESSEL eines `{...}`-Literals gelesen wird.
   // Ohne das gewann die Format-Schreibweise `expr:breite` (WP-BC-13) den
@@ -2424,6 +2454,10 @@ pub type Parser = class {
     self.src    := s;
     self.srcLen := n;
 
+    self.inConDecl := 0; self.kfRuf := 0;   // #3174
+    self.kfListe := 0; self.kfN := 0; self.kfCap := 0;
+    self.kfFehler := 0; self.kfUeberlauf := 0;
+
     self.tokCap   := 2048;
     self.toks     := alloc(self.tokCap * PARSER_TOK_SIZE);
     self.tokCount := 0;
@@ -3941,6 +3975,7 @@ pub type Parser = class {
           (self.Peek3() == TK_GT || self.Peek3() == TK_COMMA)) {
         var typeArgsN: int64 := self._parseTypeArgs();
         if (self.Check(100) != 0) {  // TK_LPAREN — it's a generic call
+          if (self.inConDecl != 0) { self._err("con: generische Funktionen werden zur Uebersetzungszeit nicht ausgewertet (#3174)"c); }
           self.Advance();
           var n: int64 := self._alloc(NK_CALL, ti);
           self._ssv(n, self._tokOff(ti), self._tokLen(ti));
@@ -3958,8 +3993,14 @@ pub type Parser = class {
       if (self.Check(100) != 0) {  // TK_LPAREN=100
         // WP-1.2: function calls forbidden in const expressions,
         // except sizeof(Type) which is a compile-time constant.
-        if (self.inConstExpr != 0 && self._tokTextEq(ti, "sizeof"c) == 0) {
-          self._err("function call not allowed in const expression"c);
+        // #3174: im Wert einer `con` wird der Aufruf am Ende von Parse()
+        // ausgewertet und durch sein Ergebnis ersetzt; an den anderen
+        // Konstantenstellen bleibt er verboten.
+        if (self._tokTextEq(ti, "sizeof"c) == 0) {
+          if (self.inConDecl != 0) { self.kfRuf := 1; }
+          else if (self.inConstExpr != 0) {
+            self._err("function call not allowed in const expression"c);
+          }
         }
         self.Advance();
         var n: int64 := self._alloc(NK_CALL, ti);
@@ -4106,6 +4147,512 @@ pub type Parser = class {
     }
     self._gtExpectGt();
     return targs;
+  }
+
+  // ==================================================================
+  // #3174: `con` mit Funktionsaufruf -- Auswertung am Ende von Parse()
+  //
+  // Ergebnis ist immer ein LITERAL (oder eine Liste von Literalen) im Baum;
+  // sema und alle Backends sehen keinen Aufruf mehr. Gerechnet wird mit int64
+  // und bool; die Sonderoperatoren kommen aus denselben pub-Funktionen wie in
+  // cg_evalConExpr (codegen_x86) und _constWert (ir_lower) -- die muessen
+  // uebereinstimmen. Alles, was hier nicht steht, wird gemeldet.
+  // ==================================================================
+  fn _kfIstGanzTyp(t: int64): int64 {
+    if (t < 0 || self.NKind(t) != NK_TYPE_NAME) { return 0; }
+    if (self._gtSeq(self.NSVal(t), self.NSLen(t), "int64"c, 5) != 0) { return 1; }
+    return self._gtSeq(self.NSVal(t), self.NSLen(t), "i64"c, 3);
+  }
+
+  fn _kfIstFeldTyp(t: int64): int64 {
+    if (t < 0 || self.NKind(t) != NK_TYPE_ARRAY_FIXED) { return 0; }
+    return self._kfIstGanzTyp(self.NChild0(t));
+  }
+
+  fn _kfIstBoolTyp(t: int64): int64 {
+    if (t < 0 || self.NKind(t) != NK_TYPE_NAME) { return 0; }
+    return self._gtSeq(self.NSVal(t), self.NSLen(t), "bool"c, 4);
+  }
+
+  fn _kfVormerken(n: int64) {
+    if (self.kfN >= self.kfCap) {
+      var neu: int64 := self.kfCap * 2 + 16;
+      var p: int64 := alloc(neu * 8);
+      if (self.kfN > 0) { memcpy(p, self.kfListe, self.kfN * 8); }
+      self.kfListe := p;
+      self.kfCap := neu;
+    }
+    poke64(self.kfListe + self.kfN * 8, n);
+    self.kfN += 1;
+  }
+
+  fn _kfErr(ni: int64, msg: pchar): int64 {
+    if (self.kfFehler == 0) {
+      self.kfFehler := 1;
+      var alt: int64 := self.cur;
+      self.cur := self.NTokIdx(ni);
+      self._err(msg);
+      self.cur := alt;
+    }
+    return 0;
+  }
+
+  // Deklaration eines Namens auf oberster Ebene; -2: mehrfach vorhanden.
+  fn _kfOben(name: pchar, len: int64, kind: int64): int64 {
+    var cur: int64 := self.kfKopf;
+    var hit: int64 := 0 - 1;
+    while (cur >= 0) {
+      var k: int64 := self.NKind(cur);
+      if (kind == NK_CON_DECL && k == NK_VAR_DECL && (self.NIVal(cur) & VAR_FLAG_KONSTFELD) != 0) { k := NK_CON_DECL; }
+      if (k == kind && self._gtSeq(self.NSVal(cur), self.NSLen(cur), name, len) != 0) {
+        if (hit >= 0) { return 0 - 2; }
+        hit := cur;
+      }
+      cur := self.NNext(cur);
+    }
+    return hit;
+  }
+
+  fn _kfIstOben(n: int64): int64 {
+    var cur: int64 := self.kfKopf;
+    while (cur >= 0) {
+      if (cur == n) { return 1; }
+      cur := self.NNext(cur);
+    }
+    return 0;
+  }
+
+  fn _kfHatAufruf(nd: int64, tiefe: int64): int64 {
+    if (nd < 0 || tiefe > KF_MAX_TIEFE) { return 0; }
+    if (self.NKind(nd) == NK_CALL) { return 1; }
+    if (self.NKind(nd) == NK_ARRAY_LIT) {
+      var el: int64 := self.NChild0(nd);
+      while (el >= 0) {
+        if (self._kfHatAufruf(el, tiefe + 1) != 0) { return 1; }
+        el := self.NNext(el);
+      }
+      return 0;
+    }
+    if (self.NKind(nd) == NK_BINOP) {
+      if (self._kfHatAufruf(self.NChild0(nd), tiefe + 1) != 0) { return 1; }
+      return self._kfHatAufruf(self.NChild1(nd), tiefe + 1);
+    }
+    if (self.NKind(nd) == NK_UNOP || self.NKind(nd) == NK_CAST) { return self._kfHatAufruf(self.NChild0(nd), tiefe + 1); }
+    return 0;
+  }
+
+  // Eine `con` innerhalb eines Blocks: jeder Name, den sie nennt, muss in der
+  // ganzen Unit eindeutig sein -- sonst naehme die Auswertung still die
+  // Deklaration der obersten Ebene, obwohl eine lokale sie verdeckt.
+  fn _kfEindeutig(nd: int64, tiefe: int64) {
+    if (nd < 0 || tiefe > KF_MAX_TIEFE || self.kfFehler != 0) { return; }
+    var k: int64 := self.NKind(nd);
+    if (k == NK_IDENT || k == NK_CALL) {
+      var nm: pchar := self.NSVal(nd);
+      var nl: int64 := self.NSLen(nd);
+      var treffer: int64 := 0;
+      var i: int64 := 0;
+      while (i < self.nodeCount) {
+        var ik: int64 := self.NKind(i);
+        if ((ik == NK_VAR_DECL || ik == NK_CON_DECL || ik == NK_PARAM || ik == NK_FUNC_DECL)
+            && self._gtSeq(self.NSVal(i), self.NSLen(i), nm, nl) != 0) { treffer += 1; }
+        i += 1;
+      }
+      if (treffer > 1) { self._kfErr(nd, "con in einem Block: genannter Name ist in dieser Unit mehrfach deklariert (#3174)"c); }
+    }
+    var c: int64 := self.NChild0(nd);
+    while (c >= 0) { self._kfEindeutig(c, tiefe + 1); c := self.NNext(c); }
+    if (k == NK_BINOP) { self._kfEindeutig(self.NChild1(nd), tiefe + 1); }
+  }
+
+  // ---- Variablen ----
+  fn _kfDef(ni: int64, wert: int64, istFeld: int64, gesetzt: int64) {
+    if (self.kfEnvN >= KF_MAX_LOCALS) { self._kfErr(ni, "con: zu viele Variablen in der Auswertung (#3174)"c); return; }
+    var e: int64 := self.kfEnv + self.kfEnvN * KF_ENV_SZ;
+    poke64(e,      self.NSVal(ni) as int64);
+    poke64(e + 8,  self.NSLen(ni));
+    poke64(e + 16, wert);
+    poke64(e + 24, istFeld);
+    poke64(e + 32, gesetzt);
+    self.kfEnvN += 1;
+  }
+
+  fn _kfSuche(name: pchar, len: int64): int64 {
+    var i: int64 := self.kfEnvN - 1;
+    while (i >= self.kfBasis) {
+      var e: int64 := self.kfEnv + i * KF_ENV_SZ;
+      if (self._gtSeq(peek64(e) as pchar, peek64(e + 8), name, len) != 0) { return e; }
+      i := i - 1;
+    }
+    return 0;
+  }
+
+  // ---- Felder: [n][n Werte][n Merker "gesetzt"] ----
+  fn _kfFeldNeu(ni: int64, n: int64): int64 {
+    if (n < 1 || n > KF_MAX_ELEMENTE || self.kfElemente + n > KF_MAX_ELEMENTE) {
+      return self._kfErr(ni, "con: Speichergrenze der Auswertung ueberschritten (hoechstens 1048576 Feldelemente, #3174)"c);
+    }
+    self.kfElemente += n;
+    var f: int64 := alloc(8 + n * 16);
+    poke64(f, n);
+    var i: int64 := 0;
+    while (i < n) { poke64(f + 8 + i * 8, 0); poke64(f + 8 + (n + i) * 8, 0); i += 1; }
+    return f;
+  }
+
+  fn _kfElement(ni: int64, nurLesen: int64): int64 {
+    var bas: int64 := self.NChild0(ni);
+    if (bas < 0 || self.NKind(bas) != NK_IDENT) { return self._kfErr(ni, "con: Index nur auf ein lokales Feld (#3174)"c); }
+    var e: int64 := self._kfSuche(self.NSVal(bas), self.NSLen(bas));
+    if (e == 0 || peek64(e + 24) == 0) { return self._kfErr(ni, "con: Index nur auf ein lokales Feld (#3174)"c); }
+    var f: int64 := peek64(e + 16);
+    var i: int64 := self._kfZahl(self.NChild1(ni));
+    if (self.kfFehler != 0 || f == 0) { return 0; }
+    var n: int64 := peek64(f);
+    if (i < 0 || i >= n) { return self._kfErr(ni, "con: Feldindex ausserhalb der Grenzen (#3174)"c); }
+    if (nurLesen != 0 && peek64(f + 8 + (n + i) * 8) == 0) {
+      return self._kfErr(ni, "con: Feldelement wird gelesen, bevor es geschrieben ist (#3174)"c);
+    }
+    return f + 8 + i * 8;
+  }
+
+  // ---- Ausdruecke ----
+  fn _kfZahl(nd: int64): int64 {
+    var v: int64 := self._kfAusdruck(nd);
+    if (self.kfFeld != 0) { self.kfFeld := 0; return self._kfErr(nd, "con: ein Feld steht, wo ein Wert erwartet wird (#3174)"c); }
+    return v;
+  }
+
+  fn _kfAusdruck(nd: int64): int64 {
+    self.kfFeld := 0;
+    if (self.kfFehler != 0 || nd < 0) { return 0; }
+    self.kfSchritte += 1;
+    if (self.kfSchritte > KF_MAX_SCHRITTE) {
+      return self._kfErr(nd, "con: Schrittgrenze der Auswertung ueberschritten (10000000) -- Endlosschleife? (#3174)"c);
+    }
+    self.kfTiefe += 1;
+    if (self.kfTiefe > KF_MAX_TIEFE) {
+      return self._kfErr(nd, "con: Aufrufe zu tief geschachtelt (Rekursion oder zyklische Konstante, #3174)"c);
+    }
+    var v: int64 := self._kfKnoten(nd);
+    self.kfTiefe := self.kfTiefe - 1;
+    return v;
+  }
+
+  fn _kfKnoten(nd: int64): int64 {
+    var k: int64 := self.NKind(nd);
+    if (k == NK_LIT_INT || k == NK_LIT_BOOL || k == NK_LIT_CHAR) { return self.NIVal(nd); }
+    if (k == NK_IDENT) {
+      var e: int64 := self._kfSuche(self.NSVal(nd), self.NSLen(nd));
+      if (e != 0) {
+        if (peek64(e + 32) == 0) { return self._kfErr(nd, "con: Variable wird gelesen, bevor sie geschrieben ist (#3174)"c); }
+        self.kfFeld := peek64(e + 24);
+        return peek64(e + 16);
+      }
+      var d: int64 := self._kfOben(self.NSVal(nd), self.NSLen(nd), NK_CON_DECL);
+      if (d < 0 || self.NKind(d) != NK_CON_DECL) {
+        return self._kfErr(nd, "con: zur Uebersetzungszeit sind nur eigene Variablen und skalare Konstanten dieser Unit lesbar (#3174)"c);
+      }
+      var basis: int64 := self.kfBasis;
+      self.kfBasis := self.kfEnvN;
+      var w: int64 := self._kfZahl(self.NChild1(d));
+      self.kfBasis := basis;
+      return w;
+    }
+    if (k == NK_UNOP) {
+      var uo: int64 := self.NIVal(nd);
+      var a: int64 := self._kfZahl(self.NChild0(nd));
+      if (uo == TK_MINUS)  { return 0 - a; }
+      if (uo == TK_BITNOT) { return 0 - a - 1; }
+      if (uo == TK_NOT)    { if (a == 0) { return 1; } return 0; }
+      return self._kfErr(nd, "con: unaerer Operator wird zur Uebersetzungszeit nicht ausgewertet (#3174)"c);
+    }
+    if (k == NK_BINOP) { return self._kfBinop(nd); }
+    if (k == NK_INDEX) {
+      var p: int64 := self._kfElement(nd, 1);
+      if (p == 0) { return 0; }
+      return peek64(p);
+    }
+    if (k == NK_CAST) {
+      var t: int64 := self.NChild1(nd);
+      var c: int64 := self._kfZahl(self.NChild0(nd));
+      if (self._kfIstGanzTyp(t) != 0) { return c; }
+      if (self._kfIstBoolTyp(t) != 0) { if (c != 0) { return 1; } return 0; }
+      return self._kfErr(nd, "con: zur Uebersetzungszeit nur Umwandlung nach int64 oder bool (#3174)"c);
+    }
+    if (k == NK_ARRAY_LIT) {
+      var n: int64 := 0;
+      var el: int64 := self.NChild0(nd);
+      while (el >= 0) { n += 1; el := self.NNext(el); }
+      var f: int64 := self._kfFeldNeu(nd, n);
+      if (f == 0) { return 0; }
+      el := self.NChild0(nd);
+      var i: int64 := 0;
+      while (el >= 0) {
+        poke64(f + 8 + i * 8, self._kfZahl(el));
+        poke64(f + 8 + (n + i) * 8, 1);
+        i += 1; el := self.NNext(el);
+      }
+      self.kfFeld := 1;
+      return f;
+    }
+    if (k == NK_CALL) { return self._kfAufruf(nd); }
+    return self._kfErr(nd, "con: dieser Ausdruck laesst sich nicht zur Uebersetzungszeit auswerten (Gleitkomma, Zeichenkette, Zeiger, Feldzugriff, ... #3174)"c);
+  }
+
+  fn _kfBinop(nd: int64): int64 {
+    var bo: int64 := self.NIVal(nd);
+    var a: int64 := self._kfZahl(self.NChild0(nd));
+    if (bo == TK_AND) { if (a == 0) { return 0; } if (self._kfZahl(self.NChild1(nd)) != 0) { return 1; } return 0; }
+    if (bo == TK_OR)  { if (a != 0) { return 1; } if (self._kfZahl(self.NChild1(nd)) != 0) { return 1; } return 0; }
+    var b: int64 := self._kfZahl(self.NChild1(nd));
+    if (self.kfFehler != 0) { return 0; }
+    var r: int64 := 0;
+    var ueber: int64 := 0;
+    if (bo == TK_PLUS) {
+      r := a + b;
+      if (((a ^ r) & (b ^ r)) < 0) { ueber := 1; }
+    } else if (bo == TK_MINUS) {
+      r := a - b;
+      if (((a ^ b) & (a ^ r)) < 0) { ueber := 1; }
+    } else if (bo == TK_STAR) {
+      r := a * b;
+      if (a == (0 - 1)) { if (b != 0 && b == 0 - b) { ueber := 1; } }
+      else if (a != 0) { if (r / a != b) { ueber := 1; } }
+    } else if (bo == TK_SLASH || bo == TK_PERCENT) {
+      if (b == 0) { return self._kfErr(nd, "con: Division durch 0 in der Auswertung (#3174)"c); }
+      if (LyxDivUeberlauf(a, b) != 0) { return self._kfErr(nd, "con: MIN / -1 in der Auswertung (#3174)"c); }
+      if (bo == TK_SLASH) { return a / b; }
+      return a % b;
+    }
+    else if (bo == TK_BITXOR) { return a ^ b; }
+    else if (bo == TK_BITAND) { return a & b; }
+    else if (bo == TK_BITOR)  { return a | b; }
+    else if (bo == TK_SHL)    { return a << b; }
+    else if (bo == TK_SHR)    { return a >> b; }
+    else if (bo == TK_EQ2) { if (a == b) { return 1; } return 0; }
+    else if (bo == TK_NEQ) { if (a != b) { return 1; } return 0; }
+    else if (bo == TK_LT)  { if (a <  b) { return 1; } return 0; }
+    else if (bo == TK_LE)  { if (a <= b) { return 1; } return 0; }
+    else if (bo == TK_GT)  { if (a >  b) { return 1; } return 0; }
+    else if (bo == TK_GE)  { if (a >= b) { return 1; } return 0; }
+    else if (bo == TK_ROTL)     { return LyxRotL(a, b); }
+    else if (bo == TK_ROTR)     { return LyxRotR(a, b); }
+    else if (bo == TK_SATPLUS)  { return LyxSattAdd(a, b); }
+    else if (bo == TK_SATMINUS) { return LyxSattSub(a, b); }
+    else if (bo == TK_SATSTAR)  { return LyxSattMul(a, b); }
+    else if (bo == TK_POW) {
+      if (b < 0) { return self._kfErr(nd, "con: `**` mit negativem Exponenten (#2822)"c); }
+      return LyxPotenz(a, b);
+    }
+    else { return self._kfErr(nd, "con: Operator wird zur Uebersetzungszeit nicht ausgewertet (#3174)"c); }
+    if (ueber != 0 && self.kfUeberlauf != 0) {
+      return self._kfErr(nd, "con: integer overflow in der Auswertung (@overflow_check, #3174)"c);
+    }
+    return r;
+  }
+
+  fn _kfAufruf(nd: int64): int64 {
+    if (self.NIVal(nd) != 0) { return self._kfErr(nd, "con: generischer Aufruf wird nicht ausgewertet (#3174)"c); }
+    var fnd: int64 := self._kfOben(self.NSVal(nd), self.NSLen(nd), NK_FUNC_DECL);
+    if (fnd == 0 - 2) { return self._kfErr(nd, "con: ueberladene Funktion, Aufruf nicht eindeutig (#3174)"c); }
+    if (fnd < 0 || self.NChild2(fnd) < 0 || self.NChild3(fnd) >= 0) {
+      return self._kfErr(nd, "con: zur Uebersetzungszeit sind nur nicht-generische Funktionen mit Rumpf aus derselben Unit aufrufbar -- keine Builtins, Syscalls, alloc, extern oder importierte Funktionen (#3174)"c);
+    }
+    var rt: int64 := self.NChild1(fnd);
+    if (self._kfIstGanzTyp(rt) == 0 && self._kfIstBoolTyp(rt) == 0 && self._kfIstFeldTyp(rt) == 0) {
+      return self._kfErr(nd, "con: Rueckgabetyp muss int64, bool oder [N]int64 sein (#3174)"c);
+    }
+    // Argumente im Rahmen des Rufers auswerten, dann als Parameter binden.
+    var werte: int64 := alloc(64 * 8);
+    var n: int64 := 0;
+    var ar: int64 := self.NChild0(nd);
+    var pa: int64 := self.NChild0(fnd);
+    while (ar >= 0 && pa >= 0 && n < 64) {
+      var pt: int64 := self.NChild0(pa);
+      if (self._kfIstGanzTyp(pt) == 0 && self._kfIstBoolTyp(pt) == 0) {
+        return self._kfErr(nd, "con: Parameter muessen int64 oder bool sein (#3174)"c);
+      }
+      poke64(werte + n * 8, self._kfZahl(ar));
+      n += 1; ar := self.NNext(ar); pa := self.NNext(pa);
+    }
+    if (ar >= 0 || pa >= 0) { return self._kfErr(nd, "con: Zahl der Argumente passt nicht zur Funktion (#3174)"c); }
+    if (self.kfFehler != 0) { return 0; }
+    var basis: int64 := self.kfBasis;
+    var tiefe: int64 := self.kfEnvN;
+    self.kfBasis := self.kfEnvN;
+    pa := self.NChild0(fnd);
+    var i: int64 := 0;
+    while (i < n) { self._kfDef(pa, peek64(werte + i * 8), 0, 1); pa := self.NNext(pa); i += 1; }
+    free(werte, 64 * 8);
+    self._kfStmt(self.NChild2(fnd));
+    self.kfEnvN := tiefe;
+    self.kfBasis := basis;
+    if (self.kfSignal != 1) { return self._kfErr(nd, "con: Funktion endet ohne `return` mit Wert (#3174)"c); }
+    self.kfSignal := 0;
+    self.kfFeld := self.kfRetFeld;
+    return self.kfRet;
+  }
+
+  // ---- Anweisungen ----
+  fn _kfStmt(st: int64) {
+    if (self.kfFehler != 0 || st < 0) { return; }
+    self.kfSchritte += 1;
+    if (self.kfSchritte > KF_MAX_SCHRITTE) {
+      self._kfErr(st, "con: Schrittgrenze der Auswertung ueberschritten (10000000) -- Endlosschleife? (#3174)"c);
+      return;
+    }
+    var k: int64 := self.NKind(st);
+    if (k == NK_BLOCK) {
+      var tiefe: int64 := self.kfEnvN;
+      var s: int64 := self.NChild0(st);
+      while (s >= 0 && self.kfSignal == 0 && self.kfFehler == 0) { self._kfStmt(s); s := self.NNext(s); }
+      self.kfEnvN := tiefe;
+    } else if (k == NK_VAR_DECL || k == NK_CON_DECL) {
+      var t: int64 := self.NChild0(st);
+      var ini: int64 := self.NChild1(st);
+      if (k == NK_VAR_DECL && (self.NIVal(st) & (VAR_FLAG_VOLATILE | VAR_FLAG_WRAPS | VAR_FLAG_REDUNDANT | VAR_FLAG_REDUNDANT_REG)) != 0) {
+        self._kfErr(st, "con: volatile, wraps und redundante Variablen werden nicht ausgewertet (#3174)"c);
+      } else if (t >= 0 && self._kfIstGanzTyp(t) == 0 && self._kfIstBoolTyp(t) == 0 && self._kfIstFeldTyp(t) == 0) {
+        self._kfErr(st, "con: lokale Variablen muessen int64, bool oder [N]int64 sein (#3174)"c);
+      } else if (self._kfIstFeldTyp(t) != 0) {
+        var f: int64 := 0;
+        if (ini < 0) { f := self._kfFeldNeu(st, self._kfZahl(self.NChild1(t))); }
+        else if (self.NKind(ini) == NK_ARRAY_LIT || self.NKind(ini) == NK_CALL) {
+          f := self._kfAusdruck(ini);
+          if (self.kfFehler == 0 && (self.kfFeld == 0 || peek64(f) != self._kfZahl(self.NChild1(t)))) {
+            self._kfErr(st, "con: Feldlaenge passt nicht zum Typ (#3174)"c);
+          }
+        } else { self._kfErr(st, "con: ein Feld laesst sich nicht aus einem anderen Feld kopieren (#3174)"c); }
+        self._kfDef(st, f, 1, 1);
+      } else if (ini < 0) {
+        self._kfDef(st, 0, 0, 0);
+      } else {
+        var w: int64 := self._kfAusdruck(ini);
+        if (self.kfFeld != 0 && self.NKind(ini) == NK_IDENT) { self._kfErr(st, "con: ein Feld laesst sich nicht aus einem anderen Feld kopieren (#3174)"c); }
+        self._kfDef(st, w, self.kfFeld, 1);
+      }
+    } else if (k == NK_ASSIGN) {
+      var z: int64 := self.NChild0(st);
+      if (self.NKind(z) == NK_INDEX) {
+        var w2: int64 := self._kfZahl(self.NChild1(st));
+        var p: int64 := self._kfElement(z, 0);
+        if (p != 0 && self.kfFehler == 0) {
+          poke64(p, w2);
+          var fe: int64 := self._kfSuche(self.NSVal(self.NChild0(z)), self.NSLen(self.NChild0(z)));
+          var f2: int64 := peek64(fe + 16);
+          poke64(p + peek64(f2) * 8, 1);
+        }
+      } else if (self.NKind(z) == NK_IDENT) {
+        var e: int64 := self._kfSuche(self.NSVal(z), self.NSLen(z));
+        if (e == 0 || peek64(e + 24) != 0) { self._kfErr(st, "con: Zuweisung nur an lokale Variablen und Feldelemente (#3174)"c); }
+        else {
+          var w3: int64 := self._kfZahl(self.NChild1(st));
+          poke64(e + 16, w3);
+          poke64(e + 32, 1);
+        }
+      } else { self._kfErr(st, "con: Zuweisung nur an lokale Variablen und Feldelemente (#3174)"c); }
+    } else if (k == NK_IF) {
+      var c: int64 := self._kfZahl(self.NChild0(st));
+      if (c != 0) { self._kfStmt(self.NChild1(st)); }
+      else { self._kfStmt(self.NChild2(st)); }
+    } else if (k == NK_WHILE) {
+      if (self.NChild2(st) >= 0) { self._kfErr(st, "con: while mit limit(N) wird nicht ausgewertet (#3174)"c); return; }
+      while (self.kfFehler == 0 && self._kfZahl(self.NChild0(st)) != 0) {
+        self._kfStmt(self.NChild1(st));
+        if (self.kfSignal == 2) { self.kfSignal := 0; break; }
+        if (self.kfSignal == 3) { self.kfSignal := 0; }
+        if (self.kfSignal != 0) { break; }
+      }
+    } else if (k == NK_RETURN) {
+      if (self.NChild0(st) < 0) { self._kfErr(st, "con: `return` ohne Wert (#3174)"c); return; }
+      var rv: int64 := self._kfAusdruck(self.NChild0(st));
+      self.kfRet := rv;
+      self.kfRetFeld := self.kfFeld;
+      self.kfSignal := 1;
+    } else if (k == NK_BREAK) { self.kfSignal := 2; }
+    else if (k == NK_CONTINUE) { self.kfSignal := 3; }
+    else if (k == NK_EXPR_STMT) { self._kfAusdruck(self.NChild0(st)); }
+    else { self._kfErr(st, "con: diese Anweisung wird zur Uebersetzungszeit nicht ausgewertet (nur var, :=, if, while, return, break, continue; #3174)"c); }
+  }
+
+  fn _kfLiteral(d: int64, wert: int64, istBool: int64): int64 {
+    var k: int64 := NK_LIT_INT;
+    if (istBool != 0) { k := NK_LIT_BOOL; }
+    var n: int64 := self._alloc(k, self.NTokIdx(d));
+    self._siv(n, wert);
+    return n;
+  }
+
+  fn _kfEine(d: int64) {
+    self.kfEnvN := 0; self.kfBasis := 0; self.kfSchritte := 0;
+    self.kfElemente := 0; self.kfTiefe := 0; self.kfSignal := 0; self.kfFeld := 0;
+    var t: int64 := self.NChild0(d);
+    var ini: int64 := self.NChild1(d);
+    var oben: int64 := self._kfIstOben(d);
+    if (oben == 0 && self._kfHatAufruf(ini, 0) != 0) { self._kfEindeutig(ini, 0); }
+    if (self._kfIstFeldTyp(t) != 0) {
+      // Lokal mit reinen Literalen: bleibt wie bisher (Aufbau zur Laufzeit).
+      if (oben == 0 && self._kfHatAufruf(ini, 0) == 0) { return; }
+      if (oben == 0) { self._kfErr(d, "con: ein Konstantenfeld gibt es nur auf oberster Ebene (#3174)"c); return; }
+      // Auf den IR-Zielen liest ein Zugriff auf das Feld einer FREMDEN Unit um
+      // den Arraykopf versetzt (gilt heute auch fuer `pub var`).
+      if (self.NIsPub(d) != 0) { self._kfErr(d, "con: ein Konstantenfeld kann nicht `pub` sein -- ueber eine Funktion der Unit lesen (#3174)"c); return; }
+      var f: int64 := self._kfAusdruck(ini);
+      var n: int64 := self._kfZahl(self.NChild1(t));
+      self.kfFeld := 0;
+      if (self.kfFehler != 0) { return; }
+      var istF: int64 := 0;
+      if (self.NKind(ini) == NK_ARRAY_LIT || self.NKind(ini) == NK_CALL) { istF := 1; }
+      if (istF == 0 || peek64(f) != n) { self._kfErr(d, "con: Wert ist kein Feld der angegebenen Laenge (#3174)"c); return; }
+      var lit: int64 := self._alloc(NK_ARRAY_LIT, self.NTokIdx(d));
+      var vor: int64 := 0 - 1;
+      var i: int64 := 0;
+      while (i < n) {
+        if (peek64(f + 8 + (n + i) * 8) == 0) { self._kfErr(d, "con: nicht alle Feldelemente sind geschrieben (#3174)"c); return; }
+        var el: int64 := self._kfLiteral(d, peek64(f + 8 + i * 8), 0);
+        if (vor < 0) { self._sc0(lit, el); } else { self._sn(vor, el); }
+        vor := el;
+        i += 1;
+      }
+      self._sc1(d, lit);
+      poke64(self._noff(d), NK_VAR_DECL);
+      self._siv(d, self.NIVal(d) | VAR_FLAG_READONLY | VAR_FLAG_KONSTFELD);
+      return;
+    }
+    // Schmale Typen, uint64, f64, pchar: das eingesetzte Literal wuerde dort
+    // ungekuerzt bzw. als falsches Bitmuster gelesen.
+    if (t >= 0 && self._kfIstGanzTyp(t) == 0 && self._kfIstBoolTyp(t) == 0) {
+      self._kfErr(d, "con mit Funktionsaufruf: Typ muss int64, bool oder [N]int64 sein (#3174)"c);
+      return;
+    }
+    var w: int64 := self._kfZahl(ini);
+    if (self.kfFehler != 0) { return; }
+    var istBool: int64 := self._kfIstBoolTyp(t);
+    if (t < 0 && self.NKind(ini) == NK_CALL) {
+      var fnd: int64 := self._kfOben(self.NSVal(ini), self.NSLen(ini), NK_FUNC_DECL);
+      istBool := self._kfIstBoolTyp(self.NChild1(fnd));
+    }
+    self._sc1(d, self._kfLiteral(d, w, istBool));
+  }
+
+  fn _kfAlle(kopf: int64) {
+    self.kfKopf := kopf;
+    self.kfEnv := alloc(KF_MAX_LOCALS * KF_ENV_SZ);
+    var i: int64 := 0;
+    while (i < self.nodeCount) {
+      if (self.NKind(i) == NK_AT_DIRECTIVE && self.NIVal(i) == AT_DIR_OVF_CHECK) {
+        var v: int64 := self.NChild0(i);
+        if (v > 0) { self.kfUeberlauf := 1; }
+      }
+      i += 1;
+    }
+    var j: int64 := 0;
+    while (j < self.kfN && self.kfFehler == 0 && self.hadError == 0) {
+      self._kfEine(peek64(self.kfListe + j * 8));
+      j += 1;
+    }
+    self.kfN := 0;
   }
 
   // ==================================================================
@@ -5936,12 +6483,19 @@ pub type Parser = class {
     if (self.Match(TK_ASSIGN) != 0) {
       // WP-1.2: const expressions forbid function calls and closures
       var prevConst: int64 := self.inConstExpr;
+      var prevDecl: int64 := self.inConDecl;
+      var prevRuf: int64 := self.kfRuf;
       self.inConstExpr := 1;
+      self.inConDecl := 1;
+      self.kfRuf := 0;
       self._sc1(n, self.ParseExpr());
       if (self.NKind(self.NChild1(n)) == NK_STRUCT_LIT) {   // #2826 KP-3
         self._err("con: ein Struktur-Literal ist kein konstanter Ausdruck -- `var` auf Modulebene nehmen"c);
       }
       self.inConstExpr := prevConst;
+      self.inConDecl := prevDecl;
+      if (self.kfRuf != 0 || self._kfIstFeldTyp(self.NChild0(n)) != 0) { self._kfVormerken(n); }
+      self.kfRuf := prevRuf;
     }
     self.Match(TK_SEMI);
     return n;
@@ -10323,6 +10877,7 @@ pub type Parser = class {
     }
 
     self._numEnde();   // #3648
+    if (self.hadError == 0 && self.kfN > 0) { self._kfAlle(head); }   // #3174
     if (self.hadError != 0) { return head; }
     self._arrayAliaseEinsetzen();   // #3512 -- vor _gtExpand: Vorlagen werden schon ersetzt geklont
     if (self.qualCount > 0 && self.hadError == 0) { self._qualAnhaengen(); }   // #2833

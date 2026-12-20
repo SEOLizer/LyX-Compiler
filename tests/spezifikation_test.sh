@@ -265,9 +265,9 @@ fn F(a: int64, b: int64) { PrintLn(a * 10 + b); }
 lauf ConstDecl.gueltig 'con K: int64 := 2 + 3 * 4;
 '"$M"'
   PrintLn(K); return 0; }' "14" 0
-abw ConstDecl.ungueltig 'fn g(): int64 { return 1; }
+abw ConstDecl.ungueltig 'fn g(): int64 { return alloc(8); }
 con K: int64 := g();
-'"$M"' return 0; }' 2 "not allowed in const expression"
+'"$M"' return 0; }' 1 "keine Builtins"
 lauf EnumDecl.gueltig 'enum E { A, B, C };
 '"$M"'
   PrintLn(E.C); return 0; }' "2" 0

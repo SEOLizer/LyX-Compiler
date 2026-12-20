@@ -571,6 +571,26 @@ ConstDecl           = [ Visibility ]
                       ConstExpr
                       [ ";" ] ;
 
+(* #3174: Ruft der Wert einer `con` eine Funktion, wird sie zur
+   Uebersetzungszeit ausgewertet; im Erzeugnis steht nur das Ergebnis.
+   Ausgewertet werden nicht-generische Funktionen mit Rumpf aus derselben
+   Unit; Parameter int64 oder bool; Ergebnis int64, bool oder [N]int64;
+   lokale Variablen int64, bool oder [N]int64. Anweisungen: var, con, :=, if,
+   while, return, break, continue, Aufruf. Alles andere (Builtins, Syscalls,
+   alloc, asm, Gleitkomma, Zeichenketten, globale var, for, switch) wird
+   gemeldet. Grenzen je Konstante: 10000000 Schritte, 1048576 Feldelemente,
+   Schachtelung 200. In einer `con` innerhalb eines Blocks muss jeder dort
+   genannte Name in der Unit eindeutig sein.
+
+   Traegt eine solche `con` einen Typ, ist er int64, bool oder [N]int64.
+
+   `con T: [N]int64 := ...` ist ein Feld, nur auf oberster Ebene. Auf x86-64
+   und win64 stehen die Werte im Datenbereich; auf arm64, riscv64, wasm32 und
+   lyxos fuellt die Startfunktion der Unit das Feld mit den fertigen Werten.
+   `T := x` und `T[i] := x` werden gemeldet; ein Schreiben ueber
+   einen Alias (`var a := T; a[i] := x`) wird NICHT erkannt. `pub` ist an einem
+   Konstantenfeld nicht erlaubt. *)
+
 VarDecl             = [ Visibility ]
                       { VarAttr }
                       VarKind
@@ -2417,7 +2437,10 @@ ConstSafeFieldSuffix      = "?." Ident ;
 ConstPrimaryExpr          = Literal
                           | Ident
                           | ConstTupleExpr
+                          | ConstArrayExpr
                           | "(" ConstExpr ")" ;
+
+ConstArrayExpr            = "[" ConstExpr { "," ConstExpr } "]" ;
 
 ConstTupleExpr            = "(" ConstExpr "," ConstExpr { "," ConstExpr } ")" ;
 
