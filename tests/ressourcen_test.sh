@@ -12,7 +12,7 @@ FAIL=0
 
 RES_ZIELE=x86 bash "$ROOT/tools/ressourcen.sh" || FAIL=1
 
-for p in alloc_free:vmhwm datei:fds klasse_virtuell:vmhwm; do
+for p in alloc_free:vmhwm datei:fds klasse_virtuell:vmhwm klasse_flucht:vmhwm; do
   sed '/\/\/ FREIGABE/d' "$ROOT/tests/ressourcen/${p%:*}.lyx" > "$TMP/ohne_${p%:*}.lyx"
   if out="$(RES_ZIELE=x86 bash "$ROOT/tools/ressourcen.sh" "$TMP/ohne_${p%:*}.lyx")" ||
      ! grep -q "waechst mit der Wiederholung.* ${p#*:} " <<<"$out"; then
