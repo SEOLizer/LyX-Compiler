@@ -1915,6 +1915,10 @@ pub type Codegen = class {
   // SysV-Form: ein Aufruf OHNE Argumente ging gut, jeder MIT Argumenten kam
   // falsch an (lstrlenA("abc") lieferte 7 statt 3).
   msAbi:             int64;
+  // #3552/#3554: Argumentknoten, an denen ein Funktionsname an einen fn(...)-
+  // Parameter eines extern-Aufrufs geht (cg_cbSammle); die Huellen entstehen am Ende.
+  cbTab:             int64;
+  cbCount:           int64;
   cgKeinErrno:       int64;  // #2838: 1 = Ziel ohne Linux-errno (macOS): zweiter Wert eines Syscalls laut abweisen
   // #2765: Architekturebene der .lyu, die dieser Lauf einbinden DARF. Vorher
   // stand an der Einbindestelle die Konstante CG_LYU_ARCH_X86_64 fest, und das
@@ -19960,7 +19964,7 @@ pub type Codegen = class {
           if (goffC >= 0) { self.cg_emitGlobalRead(name, nlen, goffC); }   // #1141
           else if (self.cg_hasConVal(name, nlen) != 0) { self.cg_emitConLoad(name, nlen); }
           else if (self.cg_findExternDataIdx(name, nlen) >= 0) { self.cg_emitExternDataAddr(name, nlen); }
-          else if (self.cg_isDeclaredFunc(name, nlen) != 0) { self.cg_emitFuncAddr(name, nlen); }
+          else if (self.cg_isDeclaredFunc(name, nlen) != 0) { self.cg_emitFuncRef(ni, name, nlen); }
           else { self.cg_identUnaufgeloest(name, nlen); }
         }
       } else {
@@ -19988,7 +19992,7 @@ pub type Codegen = class {
             } else if (self.cg_findExternDataIdx(name, nlen) >= 0) {
               self.cg_emitExternDataAddr(name, nlen);
             } else if (self.cg_isDeclaredFunc(name, nlen) != 0) {
-              self.cg_emitFuncAddr(name, nlen);
+              self.cg_emitFuncRef(ni, name, nlen);
             } else {
               self.cg_identUnaufgeloest(name, nlen);
             }
@@ -20002,7 +20006,7 @@ pub type Codegen = class {
           } else if (self.cg_findExternDataIdx(name, nlen) >= 0) {
             self.cg_emitExternDataAddr(name, nlen);
           } else if (self.cg_isDeclaredFunc(name, nlen) != 0) {
-            self.cg_emitFuncAddr(name, nlen);
+            self.cg_emitFuncRef(ni, name, nlen);
           } else {
             self.cg_identUnaufgeloest(name, nlen);
           }
@@ -24170,6 +24174,11 @@ pub type Codegen = class {
     var isStaticCall: int64 := 0;
     var cur: int64 := argNode;
     while (cur != -1) { argc := argc + 1; cur := self.cg_nnext(cur); }
+    // #3552/#3554: Funktionsnamen an fn(...)-Parametern eines extern-Aufrufs merken
+    if (isMethod == 0 && self.cg_findLocalIdx(fname, fnlen) < 0) {
+      var cbExd: int64 := self.cg_findExternDecl(fname, fnlen);
+      if (cbExd >= 0) { self.cg_cbSammle(cbExd, argNode); }
+    }
 
     // #1249: Ein Lambda als ARGUMENT landet immer in einem `fn(...)`-Parameter
     // — eine andere Form, es entgegenzunehmen, gibt es nicht. Faengt es etwas
@@ -41961,6 +41970,8 @@ pub type Codegen = class {
     self.cgLyuArchDir       := 0;       // #2499: setzt lyxc
     self.structArenaOff     := 0 - 1;   // #1580/#1595
     self.msAbi              := 0;  // #1674: SysV, sofern nicht win64
+    self.cbTab              := alloc(256 * 8);
+    self.cbCount            := 0;
     self.debugInfoEnabled   := 0;
     self.optLevel           := 2;
 
@@ -43444,6 +43455,8 @@ pub type Codegen = class {
       self.cg_soEmitHuellen(head);
       self.cg_soEmitInit();
     }
+    // #3552/#3554: Huellen fuer Funktionsnamen an fn(...)-Parametern extern-Aufrufe
+    self.cg_cbEmitAlle(head);
     // #2198: Der Erkennungsblock ist CODE und muss deshalb VOR die
     // Seitenauffuellung. Stand er danach, lag er hinter der Codeseite und
     // damit im RW-Segment: die Seite wird NX abgebildet, und der `call` aus
@@ -44280,11 +44293,230 @@ pub type Codegen = class {
           poke64(self.soExpTab + self.soExpCount * 16, cur);
           poke64(self.soExpTab + self.soExpCount * 16 + 8, self.codeLen);
           self.soExpCount := self.soExpCount + 1;
-          self.cg_soEmitHuelle(cur);
+          self.cg_soEmitHuelle(cur, 0);
         }
       }
       cur := self.cg_nnext(cur);
     }
+  }
+
+  // #3552/#3554: Argumentknoten sammeln. Steht an einem fn(...)-Parameter eines
+  // extern-Aufrufs (Bit 1+i der extern-Signatur, parser.lyx) ein Lyx-Funktionsname,
+  // ruft C die Funktion -- und C erwartet das C-ABI, der Lyx-Eintrag nicht.
+  // Andere Ausdruecke (Variablen) bleiben unveraendert: Rest im Bericht.
+  fn cg_cbSammle(exd: int64, argNode: int64) {
+    var declIv: int64 := peek64(self.externDecls + exd * CG_EXTERN_SZ + CG_EXTERN_OFF_NODE);
+    if (declIv < 0) { return; }
+    var cur: int64 := argNode;
+    var i: int64 := 0;
+    // Bit 1+i der extern-Signatur (parser.lyx, #3552): fn-Parameter i < 7; ab 7 weist der Parser ab.
+    while (cur != -1 && i < 7) {
+      if (((declIv >> (1 + i)) & 1) != 0 && self.cg_nkind(cur) == CGN_IDENT) {
+        if (self.cg_isDeclaredFunc(self.cg_nsval(cur), self.cg_nslen(cur)) != 0
+            && self.cg_findLocalIdx(self.cg_nsval(cur), self.cg_nslen(cur)) < 0) {
+          if (self.cbCount >= 256) {
+            EPrintStrLn("codegen error: mehr als 256 Funktionsnamen als fn-Argument an extern-Funktionen (#3552)"c);
+            exit(1);
+          }
+          poke64(self.cbTab + self.cbCount * 8, cur);
+          self.cbCount := self.cbCount + 1;
+        }
+      }
+      cur := self.cg_nnext(cur);
+      i := i + 1;
+    }
+  }
+
+  fn cg_cbIstKnoten(ni: int64): int64 {
+    var i: int64 := 0;
+    while (i < self.cbCount) {
+      if (peek64(self.cbTab + i * 8) == ni) { return 1; }
+      i += 1;
+    }
+    return 0;
+  }
+
+  // Funktionsname als Wert: an einem fn(...)-Parameter eines extern-Aufrufs die
+  // Huelle (#3552/#3554), sonst der Lyx-Eintrag wie bisher.
+  fn cg_emitFuncRef(ni: int64, name: pchar, nlen: int64) {
+    if (self.cg_cbIstKnoten(ni) != 0) { self.cg_cbAdresse(name, nlen); }
+    else { self.cg_emitFuncAddr(name, nlen); }
+  }
+
+  // Adresse der Huelle `__lyx_cb_huelle_<Name>` statt des Lyx-Eintrags.
+  fn cg_cbAdresse(name: pchar, nlen: int64) {
+    var hlLen: int64 := 16 + nlen;
+    var hl: int64 := alloc(hlLen + 1);
+    memcpy(hl, "__lyx_cb_huelle_"c as int64, 16);
+    memcpy(hl + 16, name as int64, nlen);
+    poke8(hl + hlLen, 0);
+    self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x05);   // lea rax, [rip+Huelle]
+    var pos: int64 := self.codeLen;
+    self.cg_e32(0);
+    self.cg_addPatch(pos, hl, hlLen, CG_PATCH_CALL);
+  }
+
+  // Huellen fuer alle gesammelten Funktionsnamen dieser Einheit; danach leer.
+  fn cg_cbEmitAlle(head: int64) {
+    var i: int64 := 0;
+    while (i < self.cbCount) {
+      var argNi: int64 := peek64(self.cbTab + i * 8);
+      var nm: pchar := self.cg_nsval(argNi);
+      var nl: int64 := self.cg_nslen(argNi);
+      var dup: int64 := 0;
+      var j: int64 := 0;
+      while (j < i) {
+        var o: int64 := peek64(self.cbTab + j * 8);
+        if (self.cg_seq(self.cg_nsval(o), self.cg_nslen(o), nm, nl)) { dup := 1; }
+        j += 1;
+      }
+      if (dup == 0) {
+        var fni: int64 := -1;
+        var cur: int64 := head;
+        while (cur != -1 && fni < 0) {
+          if (self.cg_nkind(cur) == CGN_FUNC_DECL && self.cg_seq(self.cg_nsval(cur), self.cg_nslen(cur), nm, nl)) { fni := cur; }
+          cur := self.cg_nnext(cur);
+        }
+        if (fni < 0) {
+          // Funktion einer importierten Einheit: ihr Knoten liegt nicht in dieser Einheit
+          EPrintStr("codegen error: Funktion `"c);
+          sys_write(2, nm as int64, nl);
+          EPrintStrLn("` als fn-Argument an eine extern-Funktion: nur Funktionen dieser Einheit sind umgesetzt (#3552, Rest)"c);
+          exit(1);
+        }
+        if (self.msAbi != 0) { self.cg_cbEmitMs(fni); }
+        else { self.cg_soEmitHuelle(fni, 1); }
+      }
+      i += 1;
+    }
+    self.cbCount := 0;
+  }
+
+  // #3554: Huelle fuer win64. Die Microsoft-x64-Konvention gibt Argument i nach
+  // seiner POSITION: Ganzzahl in rcx/rdx/r8/r9, Gleitkomma in xmm0..xmm3; ab dem
+  // fuenften Argument liegt es bei E+40+8(i-4) auf dem Stapel (E = rsp beim
+  // Eintritt, 32 Byte Schattenspeicher davor). rdi, rsi und xmm6..xmm15 sind dort
+  // callee-saved, Lyx-Code klobbert sie -- die Huelle sichert sie mit.
+  // Rahmen: 8 push, dann sub rsp, A; A = 8 mod 16 haelt den Aufruf ausgerichtet.
+  //   [rsp + 0 .. 8k)        Stapelargumente fuer Lyx (k = n-6)
+  //   [rsp + S .. S+32)      rcx rdx r8 r9 (S = 8k)
+  //   [rsp + S+32 .. S+64)   xmm0..xmm3 (je die unteren 8 Byte)
+  //   [rsp + S+64 .. S+224)  xmm6..xmm15 (je 16 Byte)
+  // Argument i liegt danach bei rsp + S+8i (GP i<4), S+32+8i (xmm i<4),
+  // rsp + 104 + A + 8(i-4) (Stapel i>=4).
+  fn cg_cbEmitMs(ni: int64) {
+    var fname: pchar := self.cg_nsval(ni);
+    var fnlen: int64 := self.cg_nslen(ni);
+    if (self.cg_findLabel(fname, fnlen) < 0) { self.cg_soMeldeFn(ni, "keine Funktionsmarke (#3554)."c); }
+    var retTy: int64 := self.cg_nc1(ni);
+    if (self.cg_typeIstWertStruct(retTy) != 0) {
+      self.cg_soMeldeFn(ni, "Struct-Rueckgabe nach Wert ist an der C-Schnittstelle nicht umgesetzt (#3553)."c);
+    }
+    var n: int64 := 0;
+    var p: int64 := self.cg_nc0(ni);
+    while (p != -1) { n := n + 1; p := self.cg_nnext(p); }
+    var kl: int64 := alloc((n + 1) * 8);
+    var k: int64 := 0;
+    if (n > 6) { k := n - 6; }
+    var S: int64 := 8 * k;
+    var A: int64 := S + 224;
+    // Marke der Huelle: cg_cbAdresse verweist darauf
+    var hlLen: int64 := 16 + fnlen;
+    var hl: int64 := alloc(hlLen + 1);
+    memcpy(hl, "__lyx_cb_huelle_"c as int64, 16);
+    memcpy(hl + 16, fname as int64, fnlen);
+    poke8(hl + hlLen, 0);
+    self.cg_addLabel(hl as pchar, hlLen, 0);
+    if ((A & 15) == 0) { A := A + 8; }
+    p := self.cg_nc0(ni);
+    var i: int64 := 0;
+    while (p != -1) {
+      var pt: int64 := self.cg_nc0(p);
+      if (self.cg_typeIstWertStruct(pt) != 0) {
+        self.cg_soMeldeFn(ni, "Struct-Parameter nach Wert sind an der C-Schnittstelle nicht umgesetzt (#3553)."c);
+      }
+      poke64(kl + i * 8, self.cg_soKlasse(pt));
+      i := i + 1;
+      p := self.cg_nnext(p);
+    }
+
+    // push rbx; rbp; r12..r15; rdi; rsi  (MS-callee-saved), dann sub rsp, A
+    self.cg_e8(0x53); self.cg_e8(0x55);
+    self.cg_e8(0x41); self.cg_e8(0x54); self.cg_e8(0x41); self.cg_e8(0x55);
+    self.cg_e8(0x41); self.cg_e8(0x56); self.cg_e8(0x41); self.cg_e8(0x57);
+    self.cg_e8(0x57); self.cg_e8(0x56);
+    self.cg_e8(0x48); self.cg_e8(0x81); self.cg_e8(0xEC); self.cg_e32(A);
+
+    // Eingangsregister sichern: rcx rdx r8 r9 (Position 0..3), xmm0..3, xmm6..15
+    var g: int64 := 0;
+    while (g < 4) {                                  // mov [rsp+S+8g], <MS-Reg g>
+      var r: int64 := self.cg_msIntReg(g);
+      if (r >= 8) { self.cg_e8(0x4C); } else { self.cg_e8(0x48); }
+      self.cg_e8(0x89);
+      self.cg_soRspDisp(r, S + 8 * g);
+      g := g + 1;
+    }
+    var x: int64 := 0;
+    while (x < 4) {                                  // movq [rsp+S+32+8x], xmm_x
+      self.cg_e8(0x66); self.cg_e8(0x0F); self.cg_e8(0xD6);
+      self.cg_soRspDisp(x, S + 32 + 8 * x);
+      x := x + 1;
+    }
+    x := 6;
+    while (x < 16) {                                 // movups [rsp+S+64+16(x-6)], xmm_x
+      if (x >= 8) { self.cg_e8(0x44); }
+      self.cg_e8(0x0F); self.cg_e8(0x11);
+      self.cg_soRspDisp(x, S + 64 + 16 * (x - 6));
+      x := x + 1;
+    }
+
+    // Argumente in die Lyx-Reihe: Position i -> i-te Ganzzahlposition (rdi..r9, dann Stapel)
+    i := 0;
+    while (i < n) {
+      var c: int64 := peek64(kl + i * 8);
+      var src: int64 := 104 + A + 8 * (i - 4);
+      if (i < 4) {
+        if (c == 0) { src := S + 8 * i; } else { src := S + 32 + 8 * i; }
+      }
+      if (c == 2) {
+        self.cg_e8(0xF3); self.cg_e8(0x0F); self.cg_e8(0x5A); self.cg_soRspDisp(0, src);   // cvtss2sd xmm0, [src]
+        self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x7E); self.cg_e8(0xC0);  // movq rax, xmm0
+      } else {
+        self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_soRspDisp(0, src);                     // mov rax, [src]
+      }
+      if (i < 6) {
+        var rz: int64 := self.cg_ffiIntReg(i);
+        if (rz >= 8) { self.cg_e8(0x49); } else { self.cg_e8(0x48); }
+        self.cg_e8(0x89); self.cg_e8(0xC0 | (rz & 7));                                    // mov <GP i>, rax
+      } else {
+        self.cg_e8(0x48); self.cg_e8(0x89); self.cg_soRspDisp(0, 8 * (i - 6));            // mov [rsp+8(i-6)], rax
+      }
+      i := i + 1;
+    }
+    self.cg_e8(0xE8);                                // call <Lyx-Funktion>
+    var pc: int64 := self.codeLen;
+    self.cg_e32(0);
+    self.cg_addPatch(pc, fname as int64, fnlen, CG_PATCH_CALL);
+    var rk: int64 := self.cg_soKlasse(retTy);
+    if (rk != 0) {
+      self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x6E); self.cg_e8(0xC0);  // movq xmm0, rax
+      if (rk == 2) { self.cg_e8(0xF2); self.cg_e8(0x0F); self.cg_e8(0x5A); self.cg_e8(0xC0); }  // cvtsd2ss xmm0, xmm0
+    }
+
+    // xmm6..xmm15 zurueck, Rahmen abbauen, Register zurueck, ret
+    x := 6;
+    while (x < 16) {
+      if (x >= 8) { self.cg_e8(0x44); }
+      self.cg_e8(0x0F); self.cg_e8(0x10);            // movups xmm_x, [rsp+S+64+16(x-6)]
+      self.cg_soRspDisp(x, S + 64 + 16 * (x - 6));
+      x := x + 1;
+    }
+    self.cg_e8(0x48); self.cg_e8(0x81); self.cg_e8(0xC4); self.cg_e32(A);   // add rsp, A
+    self.cg_e8(0x5E); self.cg_e8(0x5F);                                     // pop rsi; pop rdi
+    self.cg_e8(0x41); self.cg_e8(0x5F); self.cg_e8(0x41); self.cg_e8(0x5E);
+    self.cg_e8(0x41); self.cg_e8(0x5D); self.cg_e8(0x41); self.cg_e8(0x5C);
+    self.cg_e8(0x5D); self.cg_e8(0x5B);                                     // pop rbp; pop rbx
+    self.cg_e8(0xC3);
   }
 
   fn cg_soMeldeFn(ni: int64, was: pchar) {
@@ -44319,7 +44551,9 @@ pub type Codegen = class {
   //   [rsp + S .. S+48)      rdi rsi rdx rcx r8 r9   (S = 8k)
   //   [rsp + S+48 .. S+112)  xmm0..xmm7
   //   [rsp + 56+A + 8c]      c-tes Stapelargument des Aufrufers
-  fn cg_soEmitHuelle(ni: int64) {
+  // cb = 1: Huelle fuer einen Funktionsnamen an einem extern-Parameter (#3552);
+  // sie traegt das Praefix __lyx_cb_huelle_ und landet nicht in der Exporttabelle.
+  fn cg_soEmitHuelle(ni: int64, cb: int64) {
     var fname: pchar := self.cg_nsval(ni);
     var fnlen: int64 := self.cg_nslen(ni);
     if (self.cg_findLabel(fname, fnlen) < 0) { self.cg_soMeldeFn(ni, "keine Funktionsmarke (#2124)."c); }
@@ -44367,7 +44601,8 @@ pub type Codegen = class {
     // der zuletzt erzeugten Funktion zu (DWARF-Bereich bis zur naechsten Marke).
     var hlLen: int64 := 16 + fnlen;
     var hl: int64 := alloc(hlLen + 1);
-    memcpy(hl, "__lyx_so_huelle_"c as int64, 16);
+    if (cb != 0) { memcpy(hl, "__lyx_cb_huelle_"c as int64, 16); }
+    else { memcpy(hl, "__lyx_so_huelle_"c as int64, 16); }
     memcpy(hl + 16, fname as int64, fnlen);
     poke8(hl + hlLen, 0);
     self.cg_addLabel(hl as pchar, hlLen, 0);
