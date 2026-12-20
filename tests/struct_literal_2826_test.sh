@@ -88,6 +88,8 @@ done
 
 HDR='type P = struct { t: int64; s: pchar; };
 type F = struct { f: f64; };
+type K = int64 range 0..100;
+type R = struct { r: K; };
 type C = class { t: int64; };'
 weist() { # name, anweisung, meldung
   printf '%s\nfn main(): int64 { %s return 0; }\n' "$HDR" "$2" > "$TMP/n.lyx"
@@ -107,6 +109,8 @@ weist "int64 ins pchar-Feld"            'var p: P; p.s := 5;'                  "
 weist "Klassenfeld"                     'var c: C := new C(); c.t := "x"c;'    "int64 erwartet, pchar"
 weist "Cast-Feld ueber Array"           'var a: P[2]; a[1].t := "x"c;'         "int64 erwartet, pchar"
 weist "int-Variable ins f64-Feld"       'var p: F; var i: int64 := 3; p.f := i;' "f64 erwartet, int64"
+weist "Bereichstyp-Feld (Literal)"      'var p: R := R { r: 200 };'            "ausserhalb des Bereichs"
+weist "Bereichstyp-Feld"                'var p: R; p.r := 200;'                "ausserhalb des Bereichs"
 weist "con"               'con K: P := P { t: 1 };'          "kein konstanter Ausdruck"
 
 # Gegenprobe: 0 als Nullzeiger, `as`, Ganzzahlliteral ins f64-Feld bleiben erlaubt.
