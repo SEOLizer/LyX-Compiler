@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # tests/sammlung_schleife_3172_test.sh — #3172/#2831: `for x in S`,
+# Laufzeit der Map-Schleife und von `delete`: std.mapops (#3172, #2831), vom Parser importiert.
 # `for k, v in m`, `delete m[k]` auf x86-64, arm64 und riscv64.
 #
 # Gemessen wird gegen die Indexschleife und ein Referenzfeld, nicht gegen eine

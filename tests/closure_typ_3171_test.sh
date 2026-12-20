@@ -11,6 +11,7 @@
 set -uo pipefail
 ulimit -c 0
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/tests/lib/qemu.sh"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
@@ -59,9 +60,9 @@ SOLL="15 15 14 15105 15 105 15 8 42 11 15 14 11 2 115 5 "
 : closure.gueltig
 for ziel in x86_64 arm64 riscv64; do
   q=""; t=""
-  [ $ziel = arm64 ] && { q=qemu-aarch64; t=--target=arm64; }
-  [ $ziel = riscv64 ] && { q=qemu-riscv64; t=--target=riscv64; }
-  if [ -n "$q" ] && ! command -v $q >/dev/null; then echo "SKIP: $q fehlt"; continue; fi
+  [ $ziel = arm64 ] && { q="${QEMU_ARM64:-qemu-fehlt}"; t=--target=arm64; }
+  [ $ziel = riscv64 ] && { q="${QEMU_RISCV64:-qemu-fehlt}"; t=--target=riscv64; }
+  if [ -n "$q" ] && ! command -v "$q" >/dev/null; then echo "SKIP: $q fehlt"; continue; fi
   if ! (cd "$TMP" && "$LYXC" p.lyx --std-path="$ROOT" $t -o p_$ziel > p_$ziel.log 2>&1); then
     fail "$ziel: uebersetzt nicht: $(grep -im3 error "$TMP/p_$ziel.log")"; continue; fi
   ist="$(timeout 20 $q "$TMP/p_$ziel")"; rc=$?
@@ -93,9 +94,9 @@ fn main(): int64 {
 LYX
 for ziel in x86_64 arm64 riscv64; do
   q=""; t=""
-  [ $ziel = arm64 ] && { q=qemu-aarch64; t=--target=arm64; }
-  [ $ziel = riscv64 ] && { q=qemu-riscv64; t=--target=riscv64; }
-  if [ -n "$q" ] && ! command -v $q >/dev/null; then continue; fi
+  [ $ziel = arm64 ] && { q="${QEMU_ARM64:-qemu-fehlt}"; t=--target=arm64; }
+  [ $ziel = riscv64 ] && { q="${QEMU_RISCV64:-qemu-fehlt}"; t=--target=riscv64; }
+  if [ -n "$q" ] && ! command -v "$q" >/dev/null; then continue; fi
   if ! (cd "$TMP" && "$LYXC" e.lyx --std-path="$ROOT" $t -o e_$ziel > e_$ziel.log 2>&1); then fail "$ziel: e.lyx uebersetzt nicht"; continue; fi
   ist="$(timeout 20 $q "$TMP/e_$ziel")"
   [ "$ist" = "1012 1004 11 2 14 8" ] || fail "$ziel: Methoden '$ist'"

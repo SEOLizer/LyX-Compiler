@@ -3,6 +3,7 @@
 # Ausgabe (Durchlaeufe und Block), nicht nur der Rueckgabewert. Je Form:
 # noetig sind N-1, N und N+1 Durchlaeufe; break im N-ten; continue; Schachtelung.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/tests/lib/qemu.sh"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
@@ -11,9 +12,9 @@ ok()  { echo "PASS $1"; PASS=$((PASS+1)); }
 bad() { echo "FAIL $1"; FAIL=$((FAIL+1)); }
 
 ZIELE="linux"
-command -v qemu-aarch64 >/dev/null && ZIELE="$ZIELE arm64"
-command -v qemu-riscv64 >/dev/null && ZIELE="$ZIELE riscv64"
-lauf() { case "$1" in arm64) qemu-aarch64 "$2";; riscv64) qemu-riscv64 "$2";; *) "$2";; esac; }
+command -v ${QEMU_ARM64:-qemu-fehlt} >/dev/null && ZIELE="$ZIELE arm64"
+command -v ${QEMU_RISCV64:-qemu-fehlt} >/dev/null && ZIELE="$ZIELE riscv64"
+lauf() { case "$1" in arm64) ${QEMU_ARM64:-qemu-fehlt} "$2";; riscv64) ${QEMU_RISCV64:-qemu-fehlt} "$2";; *) "$2";; esac; }
 baue() { printf '%s\n' "$1" > "$TMP/c.lyx"; rm -f "$TMP/c"; shift
   "$LYXC" --std-path="$ROOT" -I "$TMP" "$@" "$TMP/c.lyx" -o "$TMP/c" >"$TMP/log" 2>&1; }
 aus() { # name, quelltext, erwartete ausgabe, erwarteter rc

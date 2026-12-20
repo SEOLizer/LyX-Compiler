@@ -3,6 +3,7 @@
 # WIRKUNG (gelesene/geschriebene Werte) auf x86-64 und, falls qemu da ist, arm64 und
 # riscv64; dazu je jede abgelehnte Form mit ihrer Meldung.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/tests/lib/qemu.sh"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
@@ -68,8 +69,8 @@ WANT="542 43 4444 8 991 -251 5 200-56 hallo null ne 44 44 0 5-76 42 "
 for name in werte-linux werte-linux-arm64 werte-linux-riscv64; do
   t=${name#werte-}
   q=""
-  [ $t = linux-arm64 ] && q=qemu-aarch64
-  [ $t = linux-riscv64 ] && q=qemu-riscv64
+  [ $t = linux-arm64 ] && q=${QEMU_ARM64:-qemu-fehlt}
+  [ $t = linux-riscv64 ] && q=${QEMU_RISCV64:-qemu-fehlt}
   [ -n "$q" ] && ! command -v $q >/dev/null && { echo "SKIP $t: $q fehlt"; continue; }
   if ! "$LYXC" --std-path="$ROOT" -I "$TMP" --target=$t "$TMP/p.lyx" -o "$TMP/p.$t" >"$TMP/p.err" 2>&1; then no "$name" "$(grep -h error "$TMP/p.err" | head -1)"; continue; fi
   got="$($q "$TMP/p.$t" | tr '\n' ' ')"

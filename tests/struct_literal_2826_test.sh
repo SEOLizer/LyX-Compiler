@@ -5,6 +5,7 @@
 # in Schreibreihenfolge, je Ziel (x86-64, arm64/riscv64 unter qemu); dazu die
 # Abweisungen. Vor dem Fix: "expected expression" an jeder Stelle.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/tests/lib/qemu.sh"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
@@ -80,7 +81,7 @@ lauf() { # name, ziel, qemu
 }
 for p in lit glob; do
   lauf $p "" ""
-  for z in arm64:qemu-aarch64 riscv64:qemu-riscv64; do
+  for z in arm64:${QEMU_ARM64:-qemu-fehlt} riscv64:${QEMU_RISCV64:-qemu-fehlt}; do
     if command -v "${z#*:}" >/dev/null; then lauf $p "${z%:*}" "${z#*:}"; else echo "SKIP $p ${z%:*}: kein ${z#*:}"; fi
   done
 done

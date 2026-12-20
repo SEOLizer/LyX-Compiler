@@ -2,6 +2,7 @@
 # #2825: Set<T> -- Werte und Wirkung auf x86-64, arm64 und riscv64.
 # Vor dem Fix: `unknown type in var decl 'Set'`.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/tests/lib/qemu.sh"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
@@ -83,8 +84,8 @@ lauf() { # ziel, emulator
   if [ "$rc" = 0 ] && [ "$got" = "$SOLL" ]; then ok "$1"; else no "$1" "rc=$rc '$got'"; fi
 }
 lauf x86_64 ""
-lauf arm64 qemu-aarch64
-lauf riscv64 qemu-riscv64
+lauf arm64 ${QEMU_ARM64:-qemu-fehlt}
+lauf riscv64 ${QEMU_RISCV64:-qemu-fehlt}
 
 # Menge ueber Unitgrenzen: Rueckgabe, Parameter, importierte Modulvariable.
 mkdir -p "$TMP/u"
@@ -141,7 +142,7 @@ wert() { # marke, quelle, rc, text, [ziel, emulator]
   if [ "$rc" = "$3" ] && [ "$got" = "$4" ]; then ok "$1"; else no "$1" "rc=$rc '$got'"; fi
 }
 F1='type B = struct { s: Set<int64>; }; fn main(): int64 { var b: B;'
-for z in "x86_64 " "arm64 qemu-aarch64" "riscv qemu-riscv64"; do
+for z in "x86_64 " "arm64 ${QEMU_ARM64:-qemu-fehlt}" "riscv ${QEMU_RISCV64:-qemu-fehlt}"; do
   set -- $z
   wert "leer-add-$1" "$F1 b.s.add(1); return 0; }" 1 "Set<T> nicht initialisiert" "$1" "$2"
   wert "leer-len-$1" "$F1 return len(b.s); }" 1 "Set<T> nicht initialisiert" "$1" "$2"

@@ -5,6 +5,7 @@
 # arm64/riscv64 (qemu) und aus importierter Unit. Vor dem Fix: "match-Muster ist
 # weder Konstante noch lokale Variable".
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/tests/lib/qemu.sh"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
@@ -118,7 +119,7 @@ lauf() { # name, ziel, qemu
 lauf voll "" ""
 lauf skalar "" ""
 lauf imp "" ""
-for z in arm64:qemu-aarch64 riscv64:qemu-riscv64; do
+for z in arm64:${QEMU_ARM64:-qemu-fehlt} riscv64:${QEMU_RISCV64:-qemu-fehlt}; do
   if command -v "${z#*:}" >/dev/null; then
     lauf skalar "${z%:*}" "${z#*:}"; lauf imp "${z%:*}" "${z#*:}"
   else echo "SKIP ${z%:*}: kein ${z#*:}"; fi

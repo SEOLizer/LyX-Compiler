@@ -7,6 +7,7 @@
 # Ablehnung dessen, was nicht zur Uebersetzungszeit laufen darf.
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/tests/lib/qemu.sh"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
@@ -20,8 +21,8 @@ lauf() {
   shift 2
   for z in "$@"; do
     q=""
-    [ "$z" = arm64 ] && q=qemu-aarch64
-    [ "$z" = riscv64 ] && q=qemu-riscv64
+    [ "$z" = arm64 ] && q=${QEMU_ARM64:-qemu-fehlt}
+    [ "$z" = riscv64 ] && q=${QEMU_RISCV64:-qemu-fehlt}
     if [ -n "$q" ] && ! command -v "$q" >/dev/null; then echo "SKIP $name/$z: $q fehlt"; continue; fi
     rm -f "$TMP/p"
     if [ "$z" = x86_64 ]; then "$LYXC" --std-path="$ROOT" "$TMP/p.lyx" -o "$TMP/p" >"$TMP/log" 2>&1
