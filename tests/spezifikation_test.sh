@@ -188,12 +188,12 @@ lauf 20.1.adressoperator.gegen "$M"'
   var z: int64 := alloc(8) as int64; poke64(z, 5); return peek64(z); }' "" 5
 abw 20.1.adressoperator "$M"'
   var x: int64 := 1; var p: int64 := &x; return 0; }' 2 "expected expression"
-lauf 20.1.strukturliteral.gegen 'type P = struct { t: int64; };
+lauf StructLiteralExpr.gueltig 'type P = struct { t: int64; };
 '"$M"'
-  var p: P; p.t := 1; return p.t; }' "" 1
-abw 20.1.strukturliteral 'type P = struct { t: int64; };
+  var p: P := P { t: 1 }; return p.t; }' "" 1
+abw StructLiteralExpr.ungueltig 'type P = struct { t: int64; };
 '"$M"'
-  var p: P := P { t: 1 }; return 0; }' 3 "expected expression"
+  var p: P := P { z: 1 }; return 0; }' 3 "unknown field"
 abw 20.1.indizierter-aufruf 'fn g(a: int64): int64 { return a + 1; }
 '"$M"'
   var h: int64[1]; h[0] := g as int64; return h[0](1); }' 3 "kein Funktionszeiger"

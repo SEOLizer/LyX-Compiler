@@ -1994,7 +1994,28 @@ PrimaryExpr         = Literal
                     | DisposeExpr
                     | LambdaExpr
                     | TupleExpr
+                    | StructLiteralExpr
                     | "(" Expr ")" ;
+
+StructLiteralExpr   = Ident "{" [ FieldInit { "," FieldInit } [ "," ] ] "}" ;
+
+FieldInit           = Ident ":" Expr ;
+
+(* #2826 (bis 1.3.9B gab es die Form nur als Muster, `var p: P := P { t: 1 };`
+   endete mit "expected expression").
+
+   ABGRENZUNG: `Ident {` ist nur dann ein Literal, wenn `Ident ":"` folgt --
+   ein Block beginnt nie so. Das leere `P {}` wird nur unmittelbar nach `:=`,
+   `return`, `(`, `,` oder `[` als Literal gelesen; sonst ist `{}` ein Block.
+
+   SEMANTIK: das Literal steht fuer `var L: P;` gefolgt von `L.f := e;` je Feld
+   in SCHREIBREIHENFOLGE. Weggelassene Felder sind damit mit Null belegt, ein
+   doppelt genanntes Feld ist ein Fehler, Feld- und Typpruefung sind die der
+   Zuweisung (heutige Luecke: ein unpassender Feldtyp wird wie bei `p.f := e`
+   nicht gemeldet). Ziele kopieren den Wert wie bei jedem struct-Ausdruck.
+   Zulaessig sind `struct`, `flat struct` und `packed struct`; Klassen,
+   unbekannte Namen und generische Typen mit Argumenten nicht. Als Startwert
+   einer Modulvariablen (`var`) zulaessig, in `con` nicht. *)
 
 LambdaExpr          = "fn" "(" [ ParamList ] ")" [ ":" Type ] Block ;
 
@@ -2464,7 +2485,6 @@ Einzelbefunde sind dort verlinkt.
 | Builtin-Name in einer IMPORTIERTEN Unit | 15.4 | **Erledigt** seit 1.2.15A: auf x86, arm64 und riscv gewinnt der Builtin (Ausnahmen #1311 und lyxos, siehe 15.4). Bis 1.2.14C nahm der IR-Weg fuer einen Teil der Namen die Unit-Funktion. (#2082, #2103) |
 | Aufruf ueber indizierten Ausdruck | 15 | `tabelle[i](a)` ist seit #1505 ein Aufruf ueber den berechneten Zeiger (IndexCallSuffix) und fuer Arrays von Funktionszeigern gedacht. Ist der Elementtyp aus der Deklaration bestimmbar (Variable, Parameter oder Feld mit `[N]T` bzw. `T[]`) und KEIN Funktionstyp -- Ganzzahl, Gleitkomma, bool, pchar, char, Array, eigener Struct-, Enum- oder Klassentyp --, weist sema den Aufruf mit Zeile ab (#3570, tests/indexed_call_elem_3570_test.sh). Ein Alias auf `fn(...)` und die Inline-Form gelten als Funktionstyp. Unbestimmt bleibt der Fall, wenn das Element aus einer importierten Unit stammt oder die Basis keine Deklaration hat; dort laeuft der Aufruf wie bisher, und das ist die verbleibende Luecke. (#1053, #1505) |
 | Nullable-Suffix, Reichweite der Pruefung | 7 | **Umgesetzt** mit #2830 (Regeln in 20.3); bis 1.3.7B pruefte `T?` nichts. Grenzen: Felder und Methoden IMPORTIERTER Klassen (aus Sicht der rufenden Unit), Aliase, Funktionszeiger-Typen und Builtin-Argumente gelten als unbestimmt (keine Meldung). Eine Verengung eines Feldpfads oder einer Modulvariablen hebt nur eine sichtbare Zuweisung auf, kein Aufruf und kein Alias unter anderem Feldnamen. (#1092, #2830) |
-| Struktur-Literal als Wert | 15 | `P { t: 1, f: 0 }` gibt es nur als MUSTER (§14, StructPattern), nicht als Ausdruck: `var p: P := P { t: 1 };` wird mit "expected expression" abgewiesen. Ein struct-Local wird ohne Initialisierer angelegt und feldweise gefuellt. Die Asymmetrie ist festgehalten, nicht behoben. (#1104) |
 | Attribute ohne Nachweis | 4 | `@critical` wird geparst, in seiner Argumentform geprueft und am Knoten vermerkt -- der Compiler weist die Zusicherung aber **nicht** nach. `@dal` ist seit 1.3.3C (#2918) NICHT mehr darunter: die Stufe steht am Knoten, und die Aufrufkette wird dagegen gehalten (Stufe A und B verlangen einen durchgaengig eingestuften Pfad; kein Ziel darf weniger streng eingestuft sein als sein Aufrufer). Nicht geprueft wird die RICHTIGKEIT der Einstufung -- die kommt aus der System-Sicherheitsbewertung (ARP4754A/ARP4761), nicht aus dem Code. Keine TMR-Verifikation. `@stack_limit` (seit 1.0.14K, #1138), `@wcet` (seit 1.0.14L, #1139), `@flight_crit` (seit 1.0.14M, #1140) und `@integrity` (seit 1.1.15A, #1878) sind NICHT mehr darunter. Sie sind seit #1099 nicht mehr stumm: jedes Vorkommen meldet den fehlenden Nachweis. Wer die Annotation setzt, bekommt sie also als Vermerk, nicht als Beweis. Unbekannte Attributnamen und falsche Argumentformen werden abgewiesen. |
 | Typtest `is`, Reichweite | 15 | Zur LAUFZEIT geprueft wird gegen eine Klasse mit Typzeiger: Klassen mit Methoden und seit #3475 jede Klasse einer Vererbungskette, sobald das Programm ein `as` auf eine Klasse dieser Art enthaelt (sonst bleibt das Layout unveraendert). Eine Klasse OHNE Methode und ausserhalb davon bekommt struct-Layout und damit keine VMT; dort ist die Antwort der statisch bekannte Vererbungsweg (plus `null`-Probe), und ein zur Laufzeit eingelagerter anderer Typ waere nicht zu sehen. Wo der statische Typ des Empfaengers nicht bestimmbar ist oder der genannte Typ weder Klasse noch eingebauter Typ ist (Alias, Generik), MELDET der Compiler das, statt `false` zu liefern. (#1094) |
 | Cast `as` auf eine Klasse | 15 | `x as K`, wobei K eine Klasse mit Typzeiger ist (Methoden oder Vererbungskette; methodenlose Kettenklassen behalten ihr Verhalten ohne `new` und bekommen nur die Kennung) und x eine Klasse oder ein Interface, das nicht selbst schon K oder ein Nachfahre ist, wird zur LAUFZEIT geprueft (immer, ohne Schalter): ist das Objekt kein K, bricht das Programm mit `invalid cast` und rc 1 ab. `null` bleibt `null`. Ein Interface als Ziel (`x as I`) wird ebenfalls zur Laufzeit geprueft: erfuellt ist I, wenn die Klasse des Objekts oder eine Vorfahrin `implements I` zusagt; ein Interface als Quelle zaehlt ueber sein Objekt (#3639). NICHT geprueft: Quellen ohne Klassentyp (`int64`, `pchar`). Auf den Zielplattformen xtensa/arm-cm bricht ein `as` auf ein Interface beim Uebersetzen laut ab, weil dort keine Pruefung existiert. Ein Ziel ohne Typzeiger (Klasse ohne Kette, ohne virtuelle Methode, ohne `implements`) bricht bei jedem Nicht-null-Objekt ab, das nicht genau K ist; eine Quelle ohne Typzeiger ist genau ihre Klasse und ist daher ebenso zu pruefen (#3609). Vorher schrieb der falsche Downcast still in ein fremdes Objekt (#3475). `x as? K` liefert beim Fehltyp null und hat den Typ K. Ein eingebautes Ziel wandelt bei `x as? T` genau wie bei `x as T` (kein Durchreichen der Bits), und der Ergebnistyp ist T (#3608). |

@@ -94,6 +94,7 @@ pub con NK_ASM_OPERAND: int64 := 139;
 // Konstantenpruefung, utype-Algebra, Vektorerkennung) ohne eine zweite Liste,
 // die man nachziehen muesste.
 pub con NK_SAFE_INDEX:   int64 := 140;  // a?[i]         (#2821)
+pub con NK_STRUCT_LIT:   int64 := 143;  // T { f: e, .. } (#2826): c0 = Anweisungskette, c1 = Ergebnisname
 pub con NK_NOT_NULL:     int64 := 142;  // x!  (#2830) Non-Null-Assertion
 pub con NK_TRY_PROP:     int64 := 141;  // e?            (#3167) Fehlerweitergabe eines Result-Werts
 
@@ -3307,6 +3308,79 @@ pub type Parser = class {
     return base;
   }
 
+  // #2826: `Name {` ist nur dann ein Struktur-Literal, wenn `Feld :` folgt -- ein
+  // Block beginnt nie so, also bleiben `if flag {` und `match v { case` unberuehrt.
+  // Das leere `Name {}` zaehlt nur nach Token, hinter denen kein Block beginnt
+  // (`:=`, `return`, `(`, `,`, `[`).
+  fn _istStructLit(): int64 {
+    if (self.Check(TK_LBRACE) == 0) { return 0; }
+    if (self.TokKind(self.cur + 1) == TK_IDENT && self.TokKind(self.cur + 2) == TK_COLON) { return 1; }
+    if (self.TokKind(self.cur + 1) != TK_RBRACE || self.cur < 2) { return 0; }
+    var vor: int64 := self.TokKind(self.cur - 2);
+    if (vor == TK_ASSIGN || vor == TK_RETURN || vor == TK_LPAREN || vor == TK_COMMA || vor == TK_LBRACK) { return 1; }
+    return 0;
+  }
+
+  // #2826: das Literal wird zu dem, was man von Hand schriebe -- `var L: T;` und je
+  // Feld `L.f := e;` in Schreibreihenfolge. Nullbelegung weggelassener Felder,
+  // Feld- und Typpruefung, Wertsemantik und alle Ziele kommen damit von dort.
+  // L ist der Quelltext des Literals: je Verschachtelung verschieden, und sema
+  // wie Codegen geben ihm einen eigenen Sichtbereich.
+  fn _parseStructLit(ti: int64): int64 {
+    var n: int64 := self._alloc(NK_STRUCT_LIT, ti);
+    self._ssv(n, self._tokOff(ti), self._tokLen(ti));
+    self.Advance();   // '{'
+    var fOff: int64[] := [];
+    var fLen: int64[] := [];
+    var werte: int64[] := [];
+    while (self.Check(TK_RBRACE) == 0 && self.Check(TK_EOF) == 0) {
+      var fo: int64 := self._tokOff(self.cur);
+      var fl: int64 := self._tokLen(self.cur);
+      var fti: int64 := self.cur;
+      self.Expect(TK_IDENT);
+      self.Expect(TK_COLON);
+      var i: int64 := 0;
+      while (i < len(fOff)) {
+        if (self._gtSeq((self.src as int64 + fOff[i]) as pchar, fLen[i], (self.src as int64 + fo) as pchar, fl) != 0) {
+          self._err("Struktur-Literal: Feld doppelt angegeben"c);
+        }
+        i += 1;
+      }
+      var vor: int64 := self.cur;
+      push(fOff, fo); push(fLen, fl); push(werte, self.ParseExpr());
+      if (self.Match(TK_COMMA) == 0 || self.cur == vor) { break; }
+    }
+    var nameEnde: int64 := self._tokOff(self.cur) + 1;
+    self.Expect(TK_RBRACE);
+    var nOff: int64 := self._tokOff(ti);
+    var nLen: int64 := nameEnde - nOff;
+    var decl: int64 := self._alloc(NK_VAR_DECL, ti);
+    self._ssv(decl, nOff, nLen);
+    var typ: int64 := self._alloc(NK_TYPE_NAME, ti);
+    self._ssv(typ, self._tokOff(ti), self._tokLen(ti));
+    self._sc0(decl, typ);
+    var letzte: int64 := decl;
+    var k: int64 := 0;
+    while (k < len(fOff)) {
+      var bas: int64 := self._alloc(NK_IDENT, ti);
+      self._ssv(bas, nOff, nLen);
+      var ziel: int64 := self._alloc(NK_FIELD, ti);
+      self._sc0(ziel, bas);
+      self._ssv(ziel, fOff[k], fLen[k]);
+      var zuw: int64 := self._alloc(NK_ASSIGN, ti);
+      self._sc0(zuw, ziel);
+      self._sc1(zuw, werte[k]);
+      self._sn(letzte, zuw);
+      letzte := zuw;
+      k += 1;
+    }
+    var erg: int64 := self._alloc(NK_IDENT, ti);
+    self._ssv(erg, nOff, nLen);
+    self._sc0(n, decl);
+    self._sc1(n, erg);
+    return n;
+  }
+
   fn ParsePrimary(): int64 {
     var ti: int64 := self.cur;
     var k: int64 := self.Peek();
@@ -3611,6 +3685,7 @@ pub type Parser = class {
         self.Expect(101);  // TK_RPAREN=101
         return n;
       }
+      if (self._istStructLit() != 0) { return self._parseStructLit(ti); }
       var n: int64 := self._alloc(NK_IDENT, ti);
       self._ssv(n, self._tokOff(ti), self._tokLen(ti));
       return n;
@@ -5196,6 +5271,13 @@ pub type Parser = class {
   // Stufen ihn wie den geschriebenen sehen (die IR-Ziele brachen mit #2134 ab).
   fn _typAusNew(decl: int64) {
     var init: int64 := self.NChild1(decl);
+    // #2826: `var x := T { .. }` bekommt den Typ T, sonst hiesse x nur "Adresse".
+    if (self.NChild0(decl) < 0 && init >= 0 && self.NKind(init) == NK_STRUCT_LIT) {
+      var lt: int64 := self._alloc(NK_TYPE_NAME, self.cur);
+      self._ssv(lt, (self.NSVal(init) as int64) - (self.src as int64), self.NSLen(init));
+      self._sc0(decl, lt);
+      return;
+    }
     if (self.NChild0(decl) >= 0 || init < 0 || self.NKind(init) != NK_NEW || (self.NIVal(init) & 8) == 0) { return; }
     var el: int64 := self._alloc(NK_TYPE_NAME, self.cur);
     self._ssv(el, (self.NSVal(init) as int64) - (self.src as int64), self.NSLen(init));
@@ -5412,6 +5494,9 @@ pub type Parser = class {
       var prevConst: int64 := self.inConstExpr;
       self.inConstExpr := 1;
       self._sc1(n, self.ParseExpr());
+      if (self.NKind(self.NChild1(n)) == NK_STRUCT_LIT) {   // #2826 KP-3
+        self._err("con: ein Struktur-Literal ist kein konstanter Ausdruck -- `var` auf Modulebene nehmen"c);
+      }
       self.inConstExpr := prevConst;
     }
     self.Match(TK_SEMI);
