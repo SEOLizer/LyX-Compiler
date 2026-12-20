@@ -19,7 +19,7 @@ for t in x86_64 arm64 riscv64; do
   if ! (ulimit -v 1000000; timeout 8 "$LYXC" "$T/k.lyx" $zt --std-path="$ROOT" -o "$T/k.$t") >"$T/log" 2>&1; then
     echo "FAIL $t: Uebersetzung sprengt 1 GB / 8 s"; FAIL=1; continue
   fi
-  case $t in x86_64) run="" ;; arm64) run=qemu-aarch64 ;; riscv64) run=qemu-riscv64 ;; esac
+  case $t in x86_64) run="" ;; arm64) run="${QEMU_ARM64:-false}" ;; riscv64) run="${QEMU_RISCV64:-false}" ;; esac
   if [ -n "$run" ] && ! command -v $run >/dev/null; then echo "SKIP $t: $run fehlt"; continue; fi
   $run "$T/k.$t"; rc=$?
   if [ $rc -eq 0 ]; then echo "PASS $t"; else echo "FAIL $t: rc=$rc"; FAIL=1; fi

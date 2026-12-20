@@ -21,11 +21,12 @@ fn main(): int64 {
 EOL
 sed -i '1i import std.io;' "$T/l.lyx"
 "$LYXC" "$T/l.lyx" --target=arm64 --emit=obj --std-path="$ROOT" -o "$T/obj" >"$T/log" 2>&1 || { echo "FAIL emit=obj: Uebersetzung"; exit 1; }
-if command -v qemu-aarch64 >/dev/null; then
-  out=$(qemu-aarch64 "$T/obj"); rc=$?
+. "$ROOT/tests/lib/qemu.sh"
+if [ -n "$QEMU_ARM64" ]; then
+  out=$("$QEMU_ARM64" "$T/obj"); rc=$?
   if [ "$rc" = 7 ] && [ "$out" = "Zauberwort" ]; then echo "PASS emit=obj: Literal beschreibbar"
   else echo "FAIL emit=obj: rc=$rc Ausgabe=$out"; FAIL=1; fi
-else echo "SKIP emit=obj: qemu-aarch64 fehlt"; fi
+else echo "SKIP emit=obj: qemu fuer arm64 fehlt"; fi
 "$LYXC" "$T/l.lyx" --target=windows-arm64 --std-path="$ROOT" -o "$T/w.exe" >"$T/log" 2>&1 || { echo "FAIL windows-arm64: Uebersetzung"; cat "$T/log"; exit 1; }
 python3 -I - "$T/w.exe" <<'EOP' || FAIL=1
 import struct,sys

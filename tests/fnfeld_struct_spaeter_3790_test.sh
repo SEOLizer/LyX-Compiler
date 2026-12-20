@@ -36,8 +36,8 @@ pruefe() {   # <name> <quelle> <ziel> <emulator>
 }
 for n in lokal fremd; do
     pruefe "$n" "$TMP/$n.lyx" x86_64 ""
-    pruefe "$n" "$TMP/$n.lyx" arm64 "${QEMU_ARM64:-qemu-aarch64}"
-    pruefe "$n" "$TMP/$n.lyx" riscv64 "${QEMU_RISCV64:-qemu-riscv64}"
+    pruefe "$n" "$TMP/$n.lyx" arm64 "${QEMU_ARM64:-false}"
+    pruefe "$n" "$TMP/$n.lyx" riscv64 "${QEMU_RISCV64:-false}"
 done
 # Unit nur noch als .lyu (ohne Quelle)
 "$LYXC" "$TMP/ik.lyx" --compile-unit --std-path="$ROOT" -o "$TMP/ik.lyu" >"$TMP/log" 2>&1 || no "lyu baut nicht"

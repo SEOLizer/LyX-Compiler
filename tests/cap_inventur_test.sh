@@ -3,6 +3,7 @@
 # Messung am Erzeugnis (seccomp/Landlock/CAPS) setzt UND setzt nicht.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
+export LYXC
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 PASS=0; FAIL=0
@@ -22,8 +23,8 @@ if ! ROOT="$TMP/b" python3 -I "$W" statisch >"$TMP/o" 2>&1 && grep -q 'ohne-name
 if ! command -v strace >/dev/null 2>&1; then
   echo "SKIP Messung: strace fehlt"; echo "== cap_inventur: $PASS PASS, $FAIL FAIL (Messung NICHT gefahren)"; [ "$FAIL" = 0 ]; exit
 fi
-if LYXC="$LYXC" python3 -I "$W" pruefen >"$TMP/p" 2>&1; then ok "pruefen: $(tail -1 "$TMP/p")"; else nein "pruefen: $(cat "$TMP/p")"; fi
-LYXC="$LYXC" python3 -I "$W" tabelle >"$TMP/t" 2>&1 || nein "tabelle"
+if python3 -I "$W" pruefen >"$TMP/p" 2>&1; then ok "pruefen: $(tail -1 "$TMP/p")"; else nein "pruefen: $(cat "$TMP/p")"; fi
+python3 -I "$W" tabelle >"$TMP/t" 2>&1 || nein "tabelle"
 zeile() { grep -F "| \`$1\` |" "$TMP/t" | head -1 | awk -F'|' -v s="$2" '{print $s}'; }
 hat()   { if zeile "$1" "$2" | grep -qE -- "$3"; then ok "$1: $3"; else nein "$1 ohne $3: $(zeile "$1" "$2")"; fi; }
 nicht() { if zeile "$1" "$2" | grep -qE -- "$3"; then nein "$1 darf $3 nicht setzen"; else ok "$1 ohne $3"; fi; }

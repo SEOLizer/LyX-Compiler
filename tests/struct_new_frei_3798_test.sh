@@ -56,7 +56,7 @@ lauf() {   # <ziel> <emulator>
 }
 # push auf `var a: S[];` (IR): freigegebene Laenge = belegte Laenge
 printf 'type S = struct { a: int64; b: int64; c: int64; };\nfn main(): int64 { var arr: S[]; var s: S; s.a := 1; var i: int64 := 0; while (i < 2000) { arr.push(s); i := i + 1; } var v: int64 := arr[1999].a; PrintLn(v); return 0; }\n' > "$TMP/push.lyx"
-Q="${QEMU_ARM64:-qemu-aarch64}"
+Q="${QEMU_ARM64:-false}"
 if command -v "$Q" >/dev/null 2>&1 && "$LYXC" "$TMP/push.lyx" --target=arm64 --std-path="$ROOT" -o "$TMP/pu" >"$TMP/log" 2>&1; then
     "$Q" -strace "$TMP/pu" > "$TMP/st" 2>&1
     m="$(grep -o 'mmap(NULL,[0-9]*' "$TMP/st" | tail -1 | cut -d, -f2)"
@@ -82,7 +82,7 @@ elif grep -q '#3798' "$TMP/log"; then ok "w := arr[0] gemeldet"; else no "w := a
 printf 'type S = struct { a: int64; b: int64; };\ntype K = class { a: int64; b: int64; };\nfn main(): int64 { var s: S[] := new S[2]; var t: S; t := s[0]; var arr: K[] := new K[2]; arr[0].a := 5; arr[1] := arr[0]; var z: K := arr[1]; var v: int64 := z.a; PrintLn(v); return 0; }\n' > "$TMP/kop.lyx"
 if "$LYXC" "$TMP/kop.lyx" --std-path="$ROOT" -o "$TMP/ko" >"$TMP/log" 2>&1 && [ "$("$TMP/ko")" = 5 ]; then ok "Kopierformen bleiben"; else no "Kopierformen"; fi
 lauf x86_64 ""
-lauf arm64 "${QEMU_ARM64:-qemu-aarch64}"
-lauf riscv64 "${QEMU_RISCV64:-qemu-riscv64}"
+lauf arm64 "${QEMU_ARM64:-false}"
+lauf riscv64 "${QEMU_RISCV64:-false}"
 echo "struct_new_frei_3798: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" = 0 ]

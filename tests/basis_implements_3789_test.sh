@@ -61,8 +61,8 @@ lauf() {   # <ziel> <emulator>
     else no "$t new k.S baut nicht: $(grep -m1 -E 'error|lyxc:' "$TMP/log")"; fi
 }
 lauf x86_64 ""
-lauf arm64 "${QEMU_ARM64:-qemu-aarch64}"
-lauf riscv64 "${QEMU_RISCV64:-qemu-riscv64}"
+lauf arm64 "${QEMU_ARM64:-false}"
+lauf riscv64 "${QEMU_RISCV64:-false}"
 
 if "$LYXC" "$TMP/nix.lyx" --std-path="$ROOT" -I "$TMP" -o "$TMP/nixbin" >"$TMP/log" 2>&1; then no "new k.Nix angenommen"
 elif grep -q 'kein Typ dieses Namens' "$TMP/log"; then ok "new k.Nix gemeldet"
