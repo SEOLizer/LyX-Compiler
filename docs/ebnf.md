@@ -1787,6 +1787,9 @@ SliceSuffix         = "[" Expr ".." Expr "]" ;
    - Ein Parameter `array` OHNE Elementtyp nimmt nur Ganzzahl-Elemente an. Ein
      Argument mit anderem oder nicht bestimmbarem Elementtyp wird abgewiesen;
      `array<T>` am Parameter angeben (#3599).
+   Das gilt auch fuer Felder (`h.a`) und Aufrufergebnisse (`F()`): deren
+     Elementtyp ist nicht sicher bestimmbar, also werden sie abgewiesen. Bewusst
+     strikt (#3630); Test: tests/untyped_array_param_3630_test.sh.
    - Sprachregel (Entscheidung zu #3583): Ansichten ueber Elemente mit
      Struct-Typ oder ueber methodenlose Klassen bleiben abgewiesen, fuer `T[]`
      wie fuer `[N]T`. Dort waere die Schrittweite die Groesse von T (Struct-
