@@ -6251,7 +6251,11 @@ pub type Codegen = class {
         // Nur in eine Ganzzahl abschneiden; jeder andere Zieltyp (pchar)
         // aus einem Gleitkommawert wird nicht still erraten.
         if (ctn2 >= 0 && cg_istGanzzahlTypName(self.cg_nsval(ctn2), self.cg_nslen(ctn2)) != 0) {
-          return self.cg_narrowConst(cg_bitsAlsF64(cv) as int64, ca);
+          // #3565: sattigen auf den Zieltyp wie zur Laufzeit (cg_f64NachGanz). Vorher
+          // wurde hier abgeschnitten: `con K := 1e36 as int8` ergab 0.
+          var kG: int64 := ca;
+          if (self.cg_seq(self.cg_nsval(ctn2), self.cg_nslen(ctn2), "uint64"c, 6) != 0 || self.cg_seq(self.cg_nsval(ctn2), self.cg_nslen(ctn2), "u64"c, 3) != 0) { kG := 7; }
+          return self.cg_f64NachGanz(cg_bitsAlsF64(cv), kG);
         }
         EPrintStrLn("error: Cast eines Gleitkommawerts in einen Nicht-Ganzzahltyp im Anfangswert einer Konstanten (#2148)."c);
         exit(1);
@@ -17728,6 +17732,45 @@ pub type Codegen = class {
     }
   }
 
+  // #3565: Grenzen des Zieltyps fuer die Gleitkomma-Sattigung. Dieselben Grenzen wie
+  // _irSchmalHi/_irSchmalLo (ir_lower) -- die beiden muessen uebereinstimmen.
+  fn cg_narrowHi(kind: int64): int64 {
+    if (kind == 1) { return 127; }
+    if (kind == 2) { return 255; }
+    if (kind == 3) { return 32767; }
+    if (kind == 4) { return 65535; }
+    if (kind == 5) { return 2147483647; }
+    if (kind == 6) { return 4294967295; }
+    return 9223372036854775807;   // kind 0: int64
+  }
+  fn cg_narrowLo(kind: int64): int64 {
+    if (kind == 1) { return 0 - 128; }
+    if (kind == 3) { return 0 - 32768; }
+    if (kind == 5) { return 0 - 2147483648; }
+    if (kind == 2 || kind == 4 || kind == 6) { return 0; }
+    return 0 - 9223372036854775807 - 1;   // kind 0: int64
+  }
+
+  // #3565: Gleitkommawert -> Ganzzahl in der Konstantenfaltung (con-Anfangswert). Dieselbe
+  // Rechnung wie die Laufzeit: NaN -> 0, Sattigung auf die Grenzen des Zieltyps, sonst
+  // Trunkierung. kind 7 ist uint64. Alle Ausserbereichsfaelle stehen als Vergleich davor;
+  // der Compiler verlaesst sich nicht auf sein eigenes `as` fuer Werte ausserhalb des
+  // Bereichs (dieses ist erst in der Generation nach dem Bau richtig, siehe #3565).
+  fn cg_f64NachGanz(x: f64, kind: int64): int64 {
+    if (x != x) { return 0; }
+    if (kind == 7) {
+      if (x >= 18446744073709551616.0) { return -1; }   // 2^64-1 als Bitmuster
+      if (x <= 0.0) { return 0; }
+      if (x >= 9223372036854775808.0) { return ((x - 9223372036854775808.0) as int64) + (0 - 9223372036854775807 - 1); }
+      return x as int64;
+    }
+    var hi: int64 := self.cg_narrowHi(kind);
+    var lo: int64 := self.cg_narrowLo(kind);
+    if (x >= (hi as f64)) { return hi; }
+    if (x <= (lo as f64)) { return lo; }
+    return x as int64;
+  }
+
   // Dieselbe Kuerzung zur Uebersetzungszeit, fuer Werte, die ohne Codeerzeugung
   // in den Datenbereich gehen (globale Literal-Initialisierung).
   fn cg_narrowConst(v: int64, kind: int64): int64 {
@@ -20988,7 +21031,12 @@ pub type Codegen = class {
         if (cg_istGanzzahlTypName(tname, tlen) != 0 && self.cg_isF64Expr(self.cg_nc0(ni)) != 0) {
           // movq xmm0, rax      (66 48 0F 6E C0)
           self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x6E); self.cg_e8(0xC0);
-          self.cg_emitF2iSat();   // #3565: saettigen, NaN -> 0 (cvttsd2si darin)
+          if (self.cg_seq(tname, tlen, "uint64"c, 6) != 0 || self.cg_seq(tname, tlen, "u64"c, 3) != 0) {
+            self.cg_emitF2iU64();   // #3565: uint64 saettigt nach 2^64-1
+          } else {
+            self.cg_emitF2iSat();   // #3565: saettigen, NaN -> 0 (cvttsd2si darin)
+            self.cg_emitF2iKlemme(self.cg_narrowKindOf(tname, tlen));   // #3565: auf den ZIELTYP klemmen
+          }
         }
         self.cg_emitNarrowRax(self.cg_narrowKindOf(tname, tlen));
         // #3567: `x as bool` ist (x != 0). Vorher blieb rax unveraendert, und
@@ -31691,6 +31739,41 @@ pub type Codegen = class {
     self.cg_e8(0xEB); var pEnd: int64 := self.codeLen; self.cg_e8(0);            // jmp end
     cg_patchRel8(self.code, pNan, self.codeLen);
     self.cg_e8(0x31); self.cg_e8(0xC0);                                          // xor eax, eax (NaN -> 0)
+    cg_patchRel8(self.code, pEnd, self.codeLen);
+  }
+
+  // #3565: rax (von cg_emitF2iSat, auf 64 Bit gesaettigt) auf die Grenzen des Zieltyps
+  // klemmen, ohne Verzweigung: cmov gegen hi, dann gegen lo. Signed vergleichen ist
+  // richtig, denn rax liegt im int64-Bereich. Dieselbe Rechnung wie _schmalSaettigen
+  // (ir_lower) -- die beiden muessen uebereinstimmen.
+  fn cg_emitF2iKlemme(kind: int64) {
+    if (kind == 0) { return; }
+    self.cg_e8(0x48); self.cg_e8(0xB9); self.cg_e64(self.cg_narrowHi(kind));   // movabs rcx, hi
+    self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC8);                      // cmp rax, rcx
+    self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x4F); self.cg_e8(0xC1);   // cmovg rax, rcx
+    self.cg_e8(0x48); self.cg_e8(0xB9); self.cg_e64(self.cg_narrowLo(kind));   // movabs rcx, lo
+    self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC8);                      // cmp rax, rcx
+    self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x4C); self.cg_e8(0xC1);   // cmovl rax, rcx
+  }
+
+  // #3565: f64 -> uint64, Wert in xmm0, Ergebnis in rax. x >= 2^63: FTOI(x - 2^63) + INT64_MIN
+  // (mod 2^64) -- fuer x >= 2^64 ergibt das 2^64-1. Darunter FTOI(x), x < 0 -> 0 (cmov).
+  // Dieselbe Rechnung wie _f2iU64 (ir_lower).
+  fn cg_emitF2iU64() {
+    self.cg_e8(0x48); self.cg_e8(0xB9); self.cg_e64(4890909195324358656);   // movabs rcx, 2^63 (0x43E0000000000000)
+    self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x6E); self.cg_e8(0xC9);   // movq xmm1, rcx
+    self.cg_e8(0x66); self.cg_e8(0x0F); self.cg_e8(0x2E); self.cg_e8(0xC1);   // ucomisd xmm0, xmm1 (NaN: CF=1)
+    self.cg_e8(0x73); var pBig: int64 := self.codeLen; self.cg_e8(0);         // jae big (x >= 2^63)
+    self.cg_emitF2iSat();
+    self.cg_e8(0x31); self.cg_e8(0xC9);                                        // xor ecx, ecx
+    self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC8);                      // cmp rax, rcx
+    self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x4C); self.cg_e8(0xC1);   // cmovl rax, rcx (x < 0 -> 0)
+    self.cg_e8(0xEB); var pEnd: int64 := self.codeLen; self.cg_e8(0);         // jmp end
+    cg_patchRel8(self.code, pBig, self.codeLen);
+    self.cg_e8(0xF2); self.cg_e8(0x0F); self.cg_e8(0x5C); self.cg_e8(0xC1);   // subsd xmm0, xmm1 (x - 2^63)
+    self.cg_emitF2iSat();
+    self.cg_e8(0x48); self.cg_e8(0xB9); self.cg_e64(0 - 9223372036854775807 - 1);   // movabs rcx, INT64_MIN
+    self.cg_e8(0x48); self.cg_e8(0x01); self.cg_e8(0xC8);                      // add rax, rcx
     cg_patchRel8(self.code, pEnd, self.codeLen);
   }
 

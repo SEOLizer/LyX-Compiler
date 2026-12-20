@@ -1543,6 +1543,44 @@ fn _irSchmalKonst(v: int64, art: int64): int64 {
   return (m ^ vz) - vz;
 }
 
+// #3565: Grenzen der schmalen Breiten fuer die Sattigung einer Gleitkommawandlung.
+// Nur fuer art 1..6 aufrufen. Dieselben Grenzen wie cg_narrowHi/cg_narrowLo (x86).
+fn _irSchmalHi(art: int64): int64 {
+  if (art == 1) { return 127; }
+  if (art == 2) { return 255; }
+  if (art == 3) { return 32767; }
+  if (art == 4) { return 65535; }
+  if (art == 5) { return 2147483647; }
+  return 4294967295;   // art 6
+}
+// #3565: Gleitkomma-Konstante (IEEE-Bits) -> Ganzzahl fuer `con K := x as T`, gesaettigt
+// auf den Zieltyp. art 0 = int64, 1..6 schmale Breiten, 7 = uint64. Dieselbe Rechnung wie
+// cg_f64NachGanz (codegen_x86) -- die beiden muessen uebereinstimmen. Alle Ausserbereichs-
+// faelle stehen als Vergleich davor, nicht als `as int64` auf einem Wert ausserhalb des
+// Bereichs.
+fn _irF64NachGanz(bits: int64, art: int64): int64 {
+  var x: f64 := _irBitsAlsF64(bits);
+  if (x != x) { return 0; }
+  if (art == 7) {
+    if (x >= 18446744073709551616.0) { return -1; }   // 2^64-1 als Bitmuster
+    if (x <= 0.0) { return 0; }
+    if (x >= 9223372036854775808.0) { return ((x - 9223372036854775808.0) as int64) + (0 - 9223372036854775807 - 1); }
+    return x as int64;
+  }
+  var hi: int64 := 9223372036854775807;
+  var lo: int64 := 0 - 9223372036854775807 - 1;
+  if (art != 0) { hi := _irSchmalHi(art); lo := _irSchmalLo(art); }
+  if (x >= (hi as f64)) { return hi; }
+  if (x <= (lo as f64)) { return lo; }
+  return x as int64;
+}
+fn _irSchmalLo(art: int64): int64 {
+  if (art == 1) { return 0 - 128; }
+  if (art == 3) { return 0 - 32768; }
+  if (art == 5) { return 0 - 2147483648; }
+  return 0;            // vorzeichenlos: 2, 4, 6
+}
+
 pub type IRLower = class {
   // Global function count workaround (since IRModule access is broken across S1/S2)
   // Initialized in init() method
@@ -4461,6 +4499,38 @@ self.irAliasRuf := 0;
     var s: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_SUB, s, x, vT, 0);
     return s;
+  }
+
+  // #3565: f64 -> schmale Ganzzahl. v0 ist FTOI (auf 64 Bit saettigend, NaN -> 0).
+  // Klemmen ohne Verzweigung: c=(v>hi); v+=c*(hi-v); c=(v<lo); v+=c*(lo-v). Exakt
+  // unter Modulo 2^64 (die Vergleiche gelten dem Wert vor der Korrektur). Dieselbe
+  // Rechnung wie cg_emitF2iKlemme (x86) -- die beiden muessen uebereinstimmen.
+  fn _schmalSaettigen(v0: int64, art: int64): int64 {
+    var hi: int64 := _irSchmalHi(art);
+    var lo: int64 := _irSchmalLo(art);
+    var cHi: int64 := self._t1Rechnung(IRO_CMP_GT, v0, self._konst(hi));
+    var v1: int64 := self._t1Rechnung(IRO_ADD, v0, self._t1Rechnung(IRO_MUL, cHi, self._t1Rechnung(IRO_SUB, self._konst(hi), v0)));
+    var cLo: int64 := self._t1Rechnung(IRO_CMP_LT, v1, self._konst(lo));
+    return self._t1Rechnung(IRO_ADD, v1, self._t1Rechnung(IRO_MUL, cLo, self._t1Rechnung(IRO_SUB, self._konst(lo), v1)));
+  }
+
+  // #3565: f64 -> uint64, ohne Verzweigung. t = FTOI(x) saettigt nach oben auf
+  // INT64_MAX. Fuer x >= 2^63 ist das Ergebnis u = FTOI(x - 2^63) + INT64_MIN (mod
+  // 2^64); fuer x >= 2^64 ergibt das 2^64-1 (= -1 als Bitmuster). Unterhalb 2^63
+  // gilt r = t. Ein t < 0 (x < 0, -Inf) wird 0; NaN ist t = 0 und big = 0.
+  // Dieselbe Rechnung wie cg_emitF2iU64 (x86) -- die beiden muessen uebereinstimmen.
+  fn _f2iU64(src: int64): int64 {
+    var c63: int64 := self._konst(4890909195324358656);   // 2^63 als f64-Bits 0x43E0000000000000
+    var big: int64 := self._t1Rechnung(IRO_FCMP_GE, src, c63);
+    var t: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_FTOI, t, src, -1, 0);
+    var x2: int64 := self._t1Rechnung(IRO_FSUB, src, c63);
+    var u0: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_FTOI, u0, x2, -1, 0);
+    var u: int64 := self._t1Rechnung(IRO_ADD, u0, self._konst(0 - 9223372036854775807 - 1));
+    var r: int64 := self._t1Rechnung(IRO_ADD, t, self._t1Rechnung(IRO_MUL, big, self._t1Rechnung(IRO_SUB, u, t)));
+    var keep: int64 := self._t1Rechnung(IRO_CMP_GE, t, self._konst(0));
+    return self._t1Rechnung(IRO_MUL, keep, r);
   }
 
   // #3234: Element eines schmalen Arrays (`[N]u8`, `u16[]`, `int32[]`) beim
@@ -14799,9 +14869,20 @@ self.irAliasRuf := 0;
       return self._t1Rechnung(IRO_FCMP_NEQ, src, self._konst(0));
     }
     if srcF64 != 0 {
+      var tnF: int64 := self._genSubst(tt);
+      // #3565: uint64 saettigt nach OBEN auf 2^64-1 (nicht auf 2^63-1).
+      if tnF >= 0 && self.nodeKind(tnF) == NK_TYPE_NAME && (self.seq(self.nodeSVal(tnF), self.nodeSLen(tnF), "uint64", 6) || self.seq(self.nodeSVal(tnF), self.nodeSLen(tnF), "u64", 3)) {
+        return self._f2iU64(src);
+      }
       var d2: int64 := self.allocTemp();
-      self.irAddInstrDirect(IRO_FTOI, d2, src, -1, 0);     // f64 → int (Trunkierung)
-      return self._schmalKuerzen(d2, self._genSubst(tt));
+      self.irAddInstrDirect(IRO_FTOI, d2, src, -1, 0);     // f64 → int (Trunkierung, saettigend auf 64 Bit)
+      // #3565: schmale Breite saettigt auf [lo,hi] des ZIELTYPS, nicht auf 64 Bit
+      // und danach kuerzen (`1e36 as int8` ergab -1 statt 127).
+      if tnF >= 0 && self.nodeKind(tnF) == NK_TYPE_NAME {
+        var artF: int64 := _irSchmalArt(self.nodeSVal(tnF), self.nodeSLen(tnF));
+        if artF != 0 { return self._schmalSaettigen(d2, artF); }
+      }
+      return self._schmalKuerzen(d2, tnF);
     }
     // #3567: `x as bool` ist (x != 0) -- fuer jede Ganzzahlbreite. Vorher kuerzte
     // der Weg unten auf die Breite eines bool (256 -> 0) bzw. liess den Wert stehen.
@@ -24286,7 +24367,10 @@ self.irAliasRuf := 0;
       }
       var cwa: int64 := _irSchmalArt(self.nodeSVal(cwt), self.nodeSLen(cwt));
       if self._f64Faltbar(self.nodeC0(nd)) != 0 {
-        return _irSchmalKonst(_irBitsAlsF64(self._f64Wert(self.nodeC0(nd))) as int64, cwa);
+        // #3565: Gleitkomma -> Ganzzahl saettigt auf den Zieltyp (wie zur Laufzeit).
+        var cwU: int64 := cwa;
+        if self.seq(self.nodeSVal(cwt), self.nodeSLen(cwt), "uint64", 6) || self.seq(self.nodeSVal(cwt), self.nodeSLen(cwt), "u64", 3) { cwU := 7; }
+        return _irF64NachGanz(self._f64Wert(self.nodeC0(nd)), cwU);
       }
       return _irSchmalKonst(self._constWert(self.nodeC0(nd)), cwa);
     }
