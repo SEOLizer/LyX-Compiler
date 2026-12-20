@@ -221,6 +221,8 @@ con SNK_NETWORK_TARGET_CAP: int64 := 113; // NK_NETWORK_TARGET — sOff/sLen=add
 con SEMA_PARAM_FLAG_CON: int64 := 1;  // WP-AS-13: mirrors PARAM_FLAG_CON from parser
 con SEMA_PARAM_FLAG_REF: int64 := 2;  // #1528: mirrors PARAM_FLAG_REF from parser
 con SEMA_PARAM_FLAG_FORMAT: int64 := 4;  // #3311: mirrors PARAM_FLAG_FORMAT from parser
+con SEMA_STRUCT_FLAG_PACKED: int64 := 1;        // #3636: mirrors STRUCT_FLAG_PACKED from parser (NK_STRUCT_DECL.iv bit 0)
+con SEMA_FIELD_FLAG_PACKED_OFFSET: int64 := 1;  // #3636: mirrors FIELD_FLAG_PACKED_OFFSET from parser (NK_FIELD_DECL.iv bit 0)
 
 // WP-L7: @uses_caller_cap Registry-Konstanten
 // UCC-Eintragsformat: namePtr(8) + nameLen(8) + capCount(8) + capId[0..7](8*8) = 88 Bytes
@@ -3536,6 +3538,9 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     // fehlenden zwei kamen als Stapelinhalt an. Bei `pub fn` griff die
     // Mehrdeutigkeitspruefung, bei privaten fiel alles durch.
     self._checkDuplicateFuncs(head);
+    // #3637: zyklische Konstanten auch in der importierten Unit (die Pruefung am
+    // Wurzelmodul, #3537, sieht deren Knoten nicht).
+    self._checkKonstZyklen(head);
     // #2151: ebenso doppelte Felder/Methoden in den Typen einer importierten
     // Unit. Bis 1.2.16C nur im Wurzelmodul (#1668) — eine zweite Methode
     // gleichen Namens in einer stdlib-Klasse war toter Text, die erste galt.
@@ -3711,7 +3716,37 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     return kv;
   }
 
+  // #3636: Diese Rechnung kennt nur das gerade Layout (jedes Feld 8 Bytes). Ein
+  // @packed-Struct, ein at(offset)-Feld oder ein Feld als Struct/Array (inline)
+  // rechnet nur die Codegen-Fassung (cg_classStructSize). Hier 0 -- der Aufrufer
+  // meldet das laut, statt im @if still den falschen Zweig zu waehlen.
+  fn _sizeofFlach(decl: int64): int64 {
+    var kd: int64 := self.sn_kind(decl);
+    if kd == SNK_STRUCT_DECL && (self.sn_iVal(decl) & SEMA_STRUCT_FLAG_PACKED) != 0 { return 0; }
+    var fld: int64 := self.sn_c0(decl);
+    while fld >= 0 {
+      if self.sn_kind(fld) == 7 {
+        if (self.sn_iVal(fld) & SEMA_FIELD_FLAG_PACKED_OFFSET) != 0 { return 0; }
+        var ft: int64 := self.sn_c0(fld);
+        if ft >= 0 {
+          var fk: int64 := self.sn_kind(ft);
+          if fk == SNK_TYPE_ARRAY || fk == 101 { return 0; }
+          if BuiltinTypBreite(self.sn_sVal(ft), self.sn_sLen(ft)) == 0 && fk == SNK_TYPE_NAME {
+            var fsi: int64 := self.Lookup(self.sn_sVal(ft), self.sn_sLen(ft));
+            if fsi < 0 { return 0; }
+            var fnode: int64 := self.SymNodeIdx(fsi);
+            if fnode < 0 { return 0; }
+            if self.sn_kind(fnode) == SNK_STRUCT_DECL { return 0; }
+          }
+        }
+      }
+      fld := self.sn_next(fld);
+    }
+    return 1;
+  }
+
   // BUG-5: compute compile-time size of a class or struct by name
+  // Liefert -1, wenn das Layout nicht flach ist (siehe _sizeofFlach).
   fn _sizeofType(name: pchar, nlen: int64): int64 {
     var pbw: int64 := BuiltinTypBreite(name, nlen);   // #3574: int32 war 8
     if pbw > 0 { return pbw; }
@@ -3720,6 +3755,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     var nodeIdx: int64 := self.SymNodeIdx(si);
     if nodeIdx < 0 { return 8; }
     var kk: int64 := self.sn_kind(nodeIdx);
+    if (kk == SNK_TYPE_DECL || kk == SNK_STRUCT_DECL) && self._sizeofFlach(nodeIdx) == 0 { return -1; }
     if kk == SNK_TYPE_DECL {
       var fieldCnt: int64 := 0;
       var tmp: int64 := self.sn_c0(nodeIdx);
@@ -7075,7 +7111,13 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
             self._errorNodeName("@if: sizeof eines unbekannten Typs", argNi, self.sn_sVal(argNi), self.sn_sLen(argNi));
             return 0;
           }
-          return self._sizeofType(self.sn_sVal(argNi), self.sn_sLen(argNi));
+          var szT: int64 := self._sizeofType(self.sn_sVal(argNi), self.sn_sLen(argNi));
+          if (szT < 0) {   // #3636: Layout, das diese Rechnung nicht kennt -- laut, nicht 16 statt 8
+            if (_semaKonstStill != 0) { _semaKonstFehl := 1; return 0; }
+            self._errorNodeName("@if: sizeof eines Typs mit @packed, at(offset) oder Feld als Struct/Array ist im @if nicht rechenbar (#3636)", argNi, self.sn_sVal(argNi), self.sn_sLen(argNi));
+            return 0;
+          }
+          return szT;
         }
       }
       if (_semaKonstStill != 0) { _semaKonstFehl := 1; }                 // #2148
