@@ -674,6 +674,12 @@ pub type CompilerConfig = class {
   armExternCount:   int64;
   armGotCallBuf:    int64;   // #2117: externe Aufrufe einer .so (ADRP+LDR auf .got)
   armGotCallCount:  int64;
+  // #3611: Literal-Pool des arm64-ELF-Wegs (Bytes; Literalsaetze {ADRP-Offset, Poolversatz}).
+  // Die drei Schreiber (writeELF, writeELFExecDynamic, writeELFSharedLib) legen ihn ins RW-Segment.
+  litPoolBuf:       int64;
+  litPoolLen:       int64;
+  litRecBuf:        int64;
+  litRecCount:      int64;
 
 
   // WP-AND-upstream-fix v5: global-load slot tracking. globalRelocBuf records
@@ -882,6 +888,10 @@ pub type CompilerConfig = class {
     self.globalRelocBuf   := 0;
     self.armGotCallBuf    := 0;   // #2117
     self.armGotCallCount  := 0;
+    self.litPoolBuf       := 0;   // #3611
+    self.litPoolLen       := 0;
+    self.litRecBuf        := 0;
+    self.litRecCount      := 0;
     self.globalRelocCount := 0;
     self.irModulePtr      := 0;
     self.androidApiLevel  := ANDROID_API_DEFAULT;
@@ -5316,6 +5326,8 @@ pub type CompilerConfig = class {
       emitter.init(irMod);
       emitter.setCpuMaske(self.targetCpuMaske);   // #2868
       emitter.divFalle := 1;                      // #3460 (Linux, Android)
+      // #3611: Literale in den RW-Pool. Nur der ELF-Weg (kein .o) hat die Schreiber dafuer.
+      if !self.emitObj { emitter.setLitPool(1); }
       // WP-AND-02 Phase C: enable PIC global access + relocation recording.
       if self.outputType == OUTPUT_TYPE_SHARED_LIB {
         emitter.setSharedLib(1);
@@ -5356,6 +5368,10 @@ pub type CompilerConfig = class {
       self.armExternCount   := emitter.getExternCount();
       self.armGotCallBuf    := emitter.getGotCallBuf();     // #2117
       self.armGotCallCount  := emitter.getGotCallCount();
+      self.litPoolBuf       := emitter.getLitBuf();          // #3611
+      self.litPoolLen       := emitter.getLitLen();
+      self.litRecBuf        := emitter.getLitRecBuf();
+      self.litRecCount      := emitter.getLitRecCount();
       self.irModulePtr      := irMod;
       // WP-AND-03: harvest prologue-length table + function count for DWARF CFI.
       self.codeFuncPrologueLen := emitter.getFuncPrologueLen();
@@ -5430,17 +5446,18 @@ pub type CompilerConfig = class {
         poke8(dynBuf + 20, 0x05); poke8(dynBuf + 21, 0x00); poke8(dynBuf + 22, 0x80); poke8(dynBuf + 23, 0xD2);
         // ADD x6, sp, #0 = 0x910003E6  (MOV x6, sp)
         poke8(dynBuf + 24, 0xE6); poke8(dynBuf + 25, 0x03); poke8(dynBuf + 26, 0x00); poke8(dynBuf + 27, 0x91);
-        // LDR x8, [pc, #20] = 0x580000A8  (loads GOT at offset 48)
+        // LDR x8, [pc, #20] = 0x580000A8  (laedt die GOT-Platz-Adresse aus Offset 48)
         poke8(dynBuf + 28, 0xA8); poke8(dynBuf + 29, 0x00); poke8(dynBuf + 30, 0x00); poke8(dynBuf + 31, 0x58);
+        // LDR x8, [x8] = 0xF9400108 -- die Funktionsadresse aus dem GOT-Platz (#3611:
+        // der Platz liegt im RW-Segment, der Lader fuellt ihn per GLOB_DAT)
+        poke8(dynBuf + 32, 0x08); poke8(dynBuf + 33, 0x01); poke8(dynBuf + 34, 0x40); poke8(dynBuf + 35, 0xF9);
         // BLR x8 = 0xD63F0100
-        poke8(dynBuf + 32, 0x00); poke8(dynBuf + 33, 0x01); poke8(dynBuf + 34, 0x3F); poke8(dynBuf + 35, 0xD6);
+        poke8(dynBuf + 36, 0x00); poke8(dynBuf + 37, 0x01); poke8(dynBuf + 38, 0x3F); poke8(dynBuf + 39, 0xD6);
         // MOVZ x8, #93 = 0xD2800BA8 (fallback exit)
-        poke8(dynBuf + 36, 0xA8); poke8(dynBuf + 37, 0x0B); poke8(dynBuf + 38, 0x80); poke8(dynBuf + 39, 0xD2);
+        poke8(dynBuf + 40, 0xA8); poke8(dynBuf + 41, 0x0B); poke8(dynBuf + 42, 0x80); poke8(dynBuf + 43, 0xD2);
         // SVC #0 = 0xD4000001
-        poke8(dynBuf + 40, 0x01); poke8(dynBuf + 41, 0x00); poke8(dynBuf + 42, 0x00); poke8(dynBuf + 43, 0xD4);
-        // NOP = 0xD503201F (padding for 8-byte GOT alignment)
-        poke8(dynBuf + 44, 0x1F); poke8(dynBuf + 45, 0x20); poke8(dynBuf + 46, 0x03); poke8(dynBuf + 47, 0xD5);
-        // GOT slot for __libc_start_main (offset 48, 8 bytes zero — filled by loader)
+        poke8(dynBuf + 44, 0x01); poke8(dynBuf + 45, 0x00); poke8(dynBuf + 46, 0x00); poke8(dynBuf + 47, 0xD4);
+        // Literal (Offset 48): ADRESSE des GOT-Platzes, setzt writeELFExecDynamic
         poke64(dynBuf + 48, 0);
         // Copy IR code after stub
         memcpy(dynBuf + 56, irCodeBuf, irCodeLen);
@@ -6476,7 +6493,7 @@ pub type CompilerConfig = class {
   fn writeELFExecDynamic(path: pchar, code: int64, size: int64): bool {
     var baseVA: int64 := 0x400000;
     var codeFileOff: int64 := 4096;
-    var interpOff: int64 := 232;     // after ELF hdr (64) + 3 phdrs (3*56)
+    var interpOff: int64 := 288;     // after ELF hdr (64) + 4 phdrs (4*56), #3611
     var interpStr: pchar := "/lib/ld-linux-aarch64.so.1";
     // #2149: Android laedt ueber /system/bin/linker64 — mit dem glibc-Lader
     // als PT_INTERP startete kein android-arm64-Programm mit extern fn.
@@ -6600,10 +6617,23 @@ pub type CompilerConfig = class {
     var nchain: int64 := nExt + lsmExtra + 1;
     var hashSize: int64 := (3 + nchain) * 4;
     var relaOff: int64 := ((hashOff + hashSize + 7) >> 3) << 3;
-    var relaSize: int64 := (self.relocCount + lsmExtra) * 24;
-    var dynOff: int64 := relaOff + relaSize;
+    var relaSize: int64 := (nExt + lsmExtra) * 24;   // #3611: je Extern-Symbol ein GLOB_DAT
+    // #3611: Das RW-Segment beginnt auf eigener Seite: .dynamic, GOT (je Extern-
+    // Symbol ein Platz, dahinter der __libc_start_main-Platz), Literal-Pool,
+    // Modulvariablen. Vorher lag alles in EINEM Segment mit RWX (W^X verletzt).
+    // Das RW-Segment beginnt auf der naechsten 64-KiB-Grenze (p_align 0x10000):
+    // ein Binder, der jedes PT_LOAD auf 64 KiB rundet, wuerde sonst beide
+    // Segmente auf dieselbe Fenstergrenze legen (MAP_FIXED_NOREPLACE: EEXIST).
+    var roEnd: int64 := relaOff + relaSize;
+    var rwOff: int64 := ((roEnd + 65535) >> 16) << 16;
+    var dynOff: int64 := rwOff;
     var dynCount: int64 := uniqCount + libcNeededExtra + 11;
     var dynSize: int64 := dynCount * 16;
+    var gotOffD: int64 := dynOff + dynSize;
+    var gotSizeD: int64 := (nExt + lsmExtra) * 8;
+    var litLenD: int64 := 0;
+    litLenD := self.litPoolLen;
+    var litOffD: int64 := gotOffD + gotSizeD;
     // #2140: Modulvariablen. Der Emitter laedt ihre Adresse aus einem Slot im
     // Code (_emitGlobalAddrX9), der hier auf die absolute VA gebacken werden
     // muss — dieselbe Rechnung wie im statischen Zweig von writeELF (die
@@ -6613,9 +6643,7 @@ pub type CompilerConfig = class {
     // ist es erst, als ein solches Erzeugnis unter einem Binder lief.
     var gblCountD: int64 := 0;
     if self.irModulePtr != 0 { gblCountD := peek64(self.irModulePtr + IR_MOD_OFF_GLOBALLEN); }
-    var gblOffD: int64 := ((dynOff + dynSize + 7) >> 3) << 3;
-    // #2157: eigene Seite, wie im statischen Schreiber (dort begruendet).
-    if gblCountD > 0 { gblOffD := ((gblOffD + 4095) >> 12) << 12; }
+    var gblOffD: int64 := ((litOffD + litLenD + 7) >> 3) << 3;
     var fileSize: int64 := gblOffD + gblCountD * 8;
 
     var buf: int64 := alloc(fileSize);
@@ -6632,14 +6660,14 @@ pub type CompilerConfig = class {
     poke32(buf + 48, 0);
     poke16(buf + 52, 64);
     poke16(buf + 54, 56);
-    poke16(buf + 56, 3);             // e_phnum
+    poke16(buf + 56, 4);             // e_phnum (#3611: vier, mit dem RW-Segment)
     poke16(buf + 58, 0); poke16(buf + 60, 0); poke16(buf + 62, 0);
 
     // program headers
     var ph: int64 := buf + 64;
-    poke32(ph, 1); poke32(ph + 4, 7);                                   // PT_LOAD, RWX
+    poke32(ph, 1); poke32(ph + 4, 5);                                   // PT_LOAD, R-X (#3611: kein RWX)
     poke64(ph + ELF64_PHDR_OFF_OFFSET, 0); poke64(ph + ELF64_PHDR_OFF_VADDR, baseVA); poke64(ph + ELF64_PHDR_OFF_PADDR, baseVA);
-    poke64(ph + ELF64_PHDR_OFF_FILESZ, fileSize); poke64(ph + ELF64_PHDR_OFF_MEMSZ, fileSize); poke64(ph + ELF64_PHDR_OFF_ALIGN, 0x10000);
+    poke64(ph + ELF64_PHDR_OFF_FILESZ, roEnd); poke64(ph + ELF64_PHDR_OFF_MEMSZ, roEnd); poke64(ph + ELF64_PHDR_OFF_ALIGN, 0x10000);
     var ph2: int64 := buf + 120;
     poke32(ph2, 3); poke32(ph2 + 4, 4);                                 // PT_INTERP, R
     poke64(ph2 + ELF64_PHDR_OFF_OFFSET, interpOff); poke64(ph2 + ELF64_PHDR_OFF_VADDR, baseVA + interpOff); poke64(ph2 + ELF64_PHDR_OFF_PADDR, baseVA + interpOff);
@@ -6648,12 +6676,17 @@ pub type CompilerConfig = class {
     poke32(ph3, 2); poke32(ph3 + 4, 6);                                 // PT_DYNAMIC, RW
     poke64(ph3 + ELF64_PHDR_OFF_OFFSET, dynOff); poke64(ph3 + ELF64_PHDR_OFF_VADDR, baseVA + dynOff); poke64(ph3 + ELF64_PHDR_OFF_PADDR, baseVA + dynOff);
     poke64(ph3 + ELF64_PHDR_OFF_FILESZ, dynSize); poke64(ph3 + ELF64_PHDR_OFF_MEMSZ, dynSize); poke64(ph3 + ELF64_PHDR_OFF_ALIGN, 8);
+    // #3611: PT_LOAD RW ab rwOff (.dynamic, GOT, Literal-Pool, Modulvariablen)
+    var ph4: int64 := buf + 232;
+    poke32(ph4, 1); poke32(ph4 + 4, 6);
+    poke64(ph4 + ELF64_PHDR_OFF_OFFSET, rwOff); poke64(ph4 + ELF64_PHDR_OFF_VADDR, baseVA + rwOff); poke64(ph4 + ELF64_PHDR_OFF_PADDR, baseVA + rwOff);
+    poke64(ph4 + ELF64_PHDR_OFF_FILESZ, fileSize - rwOff); poke64(ph4 + ELF64_PHDR_OFF_MEMSZ, fileSize - rwOff); poke64(ph4 + ELF64_PHDR_OFF_ALIGN, 0x10000);
 
     // .interp
     var ii: int64 := 0;
     memcpy(buf + interpOff, interpStr as int64, interpLen);
 
-    // code (inline GOT slots stay 0; the loader fills them via GLOB_DAT)
+    // code: keine GOT-Plaetze mehr im Code (#3611), der Lader fuellt RW-GOT
     var ci: int64 := 0;
     memcpy(buf + codeFileOff, code, size);
 
@@ -6684,23 +6717,25 @@ pub type CompilerConfig = class {
     poke32(buf + hashOff, 1);
     poke32(buf + hashOff + 4, nchain);
 
-    // .rela.dyn — GLOB_DAT relocs harvested from the emitter; r_offset = slot VA
+    // .rela.dyn — je Extern-Symbol ein GLOB_DAT auf seinen GOT-Platz im RW-Segment
+    // (#3611; dieselbe Zuordnung wie der .so-Schreiber: Symbol i = dynsym i+1).
     var ri: int64 := 0;
-    while ri < self.relocCount {
-      var src: int64 := self.relocBuf + ri * 24;
+    while ri < nExt {
       var ra: int64 := buf + relaOff + ri * 24;
-      poke64(ra, 0x401000 + self.codeStubOff + peek64(src));   // r_offset (slot VA)
-      poke64(ra + 8, peek64(src + ELF64_RELA_OFF_INFO));                          // r_info (sym<<32|GLOB_DAT)
-      poke64(ra + 16, peek64(src + ELF64_RELA_OFF_ADDEND));                        // r_addend
+      poke64(ra, baseVA + gotOffD + ri * 8);      // r_offset (GOT-Platz)
+      poke64(ra + 8, ((ri + 1) << 32) | 1025);    // r_info (sym<<32 | GLOB_DAT)
+      poke64(ra + 16, 0);                          // r_addend
       ri += 1;
     }
     // WP-A5: RELA for __libc_start_main GOT slot (stub+48 = VA 0x401030)
     if self.arm64LibcStartMainUsed {
-      var lsmRa: int64 := buf + relaOff + self.relocCount * 24;
+      var lsmRa: int64 := buf + relaOff + nExt * 24;
       var lsmSymIdx: int64 := nExt + 1;
       var lsmRInfo: int64 := lsmSymIdx << 32;
       lsmRInfo := lsmRInfo | 0x401;         // R_AARCH64_GLOB_DAT
-      poke64(lsmRa,      0x401030);          // r_offset: GOT slot at stub offset 48
+      poke64(lsmRa,      baseVA + gotOffD + nExt * 8);   // r_offset: __libc_start_main-Platz (#3611)
+      // Der _start-Stub holt die Adresse dieses Platzes aus seinem Literal (Offset 48).
+      poke64(buf + codeFileOff + 48, baseVA + gotOffD + nExt * 8);
       poke64(lsmRa + 8,  lsmRInfo);          // r_info
       poke64(lsmRa + 16, 0);                 // r_addend = 0
     }
@@ -6743,6 +6778,23 @@ pub type CompilerConfig = class {
         griD += 1;
       }
     }
+    // #3611: Literal-Pool ins RW-Segment; ADRP+ADD der Literale und ADRP+LDR der
+    // externen Aufrufe richten sich auf ihre Plaetze (Dateioffset == VA-Versatz).
+    if litLenD > 0 {
+      memcpy(buf + litOffD, self.litPoolBuf, litLenD);
+      var lriD: int64 := 0;
+      while lriD < self.litRecCount {
+        var lrecD: int64 := self.litRecBuf + lriD * 16;
+        self._a64PatchAdrp(buf, codeFileOff + self.codeStubOff + peek64(lrecD), litOffD + peek64(lrecD + 8), 0);
+        lriD += 1;
+      }
+    }
+    var gciD: int64 := 0;
+    while gciD < self.armGotCallCount {
+      var gcrD: int64 := self.armGotCallBuf + gciD * 16;
+      self._a64PatchAdrp(buf, codeFileOff + self.codeStubOff + peek64(gcrD + 0), gotOffD + peek64(gcrD + 8) * 8, 1);
+      gciD += 1;
+    }
 
     // #2179: ueber EmitWriteFile (src/emit_write.lyx, #1682) — dieselbe Stelle
     // wie fuer alle anderen Ziele. Hier stand `result != 0`: FileWriteAll
@@ -6776,6 +6828,10 @@ pub type CompilerConfig = class {
     if gblIsArm && self.irModulePtr != 0 {
       gblCount := peek64(self.irModulePtr + IR_MOD_OFF_GLOBALLEN);
     }
+    // #3611: Literal-Pool (Zeichenketten) im selben RW-Segment wie die Modulvariablen.
+    var litLen: int64 := 0;
+    if gblIsArm { litLen := self.litPoolLen; }
+    var rwUsed: bool := gblIsArm && (gblCount > 0 || litLen > 0);
     var gblFileOff: int64 := ((codeFileOffset + size + 7) / 8) * 8;
     // #2157: Die Modulvariablen auf eine EIGENE Seite. Lagen sie in der
     // letzten Codeseite, war jeder Schreibzugriff ein Schreiben in Code —
@@ -6783,9 +6839,11 @@ pub type CompilerConfig = class {
     // 100 000 Zuweisungen an eine Globale 5,5 s), und ein echter Kern muss
     // die Zeile zwischen Daten- und Befehlscache abgleichen. Die Arena der
     // Struct-Belegung schreibt zwei Globale je Belegung.
-    if gblIsArm && gblCount > 0 { gblFileOff := ((codeFileOffset + size + 4095) / 4096) * 4096; }
+    if rwUsed { gblFileOff := ((codeFileOffset + size + 4095) / 4096) * 4096; }
     var gblSize:    int64 := gblCount * 8;
-    var elfSize: int64 := gblFileOff + gblSize;
+    var litFileOff: int64 := gblFileOff + gblSize;   // #3611: Pool hinter den Modulvariablen
+    var rwLen:      int64 := gblSize + litLen;
+    var elfSize: int64 := litFileOff + litLen;
 
     var fd: int64 := open(path, 577, 493);
     if fd == -1 { return false; }
@@ -6852,7 +6910,7 @@ pub type CompilerConfig = class {
     // e_phentsize (offset 54): 56
     poke16(elfBuf + 54, 56);
     // e_phnum (offset 56): 1 PT_LOAD, bei Modulvariablen 2 (#3611, siehe unten)
-    var armGblSeg: bool := gblIsArm && gblCount > 0;
+    var armGblSeg: bool := rwUsed;
     if armGblSeg { poke16(elfBuf + 56, 2); } else { poke16(elfBuf + 56, 1); }
     // e_shentsize (offset 58): 0
     poke16(elfBuf + 58, 0);
@@ -6882,8 +6940,8 @@ pub type CompilerConfig = class {
       poke64(elfBuf + ph, gblFileOff); ph := ph + 8;
       poke64(elfBuf + ph, loadVA + (gblFileOff - codeFileOffset)); ph := ph + 8;
       poke64(elfBuf + ph, loadVA + (gblFileOff - codeFileOffset)); ph := ph + 8;
-      poke64(elfBuf + ph, gblSize); ph := ph + 8;
-      poke64(elfBuf + ph, gblSize); ph := ph + 8;
+      poke64(elfBuf + ph, rwLen); ph := ph + 8;
+      poke64(elfBuf + ph, rwLen); ph := ph + 8;
       poke64(elfBuf + ph, 4096);                   // p_align
     }
 
@@ -6906,6 +6964,18 @@ pub type CompilerConfig = class {
         var slotFileOff: int64 := codeFileOffset + self.codeStubOff + slotCodeOff;
         poke64(elfBuf + slotFileOff, gblVABase + gIdx * 8);
         gri += 1;
+      }
+    }
+    // #3611: Literale in den Pool (RW) kopieren und die ADRP+ADD-Paare darauf
+    // richten. Der Code liegt bei codeFileOffset + codeStubOff (wie die Slots oben).
+    if litLen > 0 {
+      memcpy(elfBuf + litFileOff, self.litPoolBuf, litLen);
+      var lri: int64 := 0;
+      while lri < self.litRecCount {
+        var lrec: int64 := self.litRecBuf + lri * 16;
+        var lAt: int64 := codeFileOffset + self.codeStubOff + peek64(lrec);
+        self._a64PatchAdrp(elfBuf, lAt, litFileOff + peek64(lrec + 8), 0);
+        lri += 1;
       }
     }
 
@@ -7095,7 +7165,16 @@ pub type CompilerConfig = class {
     var globalsOff: int64 := relroEnd;
     var globalsSize: int64 := globalCount * 8;
     if hasGlobals != 0 { globalsOff := ((relroEnd + pageSize - 1) / pageSize) * pageSize; }
+    // #3611: Literal-Pool hinter den Modulvariablen, auf einer EIGENEN Seite --
+    // ein Pool direkt hinter RELRO laege auf der RELRO-Seite und wuerde nach dem
+    // Laden schreibgeschuetzt (bionic rundet das RELRO-Ende auf die Seite auf).
+    var litLenS: int64 := self.litPoolLen;
+    var litOffS: int64 := 0;
     var loadEnd:    int64 := globalsOff + globalsSize;
+    if litLenS > 0 {
+      litOffS := ((globalsOff + globalsSize + pageSize - 1) / pageSize) * pageSize;
+      loadEnd := litOffS + litLenS;
+    }
 
     // .shstrtab und Section-Header hinter allem Geladenen.
     var shstrOff:   int64 := loadEnd;
@@ -7297,6 +7376,16 @@ pub type CompilerConfig = class {
         dgi += 1;
       }
     }
+    // #3611: Literal-Pool (Zeichenketten) und die ADRP+ADD-Paare darauf.
+    if litLenS > 0 {
+      memcpy(buf + litOffS, self.litPoolBuf, litLenS);
+      var lriS: int64 := 0;
+      while lriS < self.litRecCount {
+        var lrecS: int64 := self.litRecBuf + lriS * 16;
+        self._a64PatchAdrp(buf, codeOff + peek64(lrecS), litOffS + peek64(lrecS + 8), 0);
+        lriS += 1;
+      }
+    }
 
     // ---- .eh_frame (WP-AND-03) ----
     // Ein CIE fuer die arm64-Konventionen, je Funktion ein FDE, Ende mit
@@ -7448,12 +7537,14 @@ pub type CompilerConfig = class {
   // #2117: ADRP x9 (bei `at`) und den Folgebefehl (bei at+4) auf das Ziel
   // `target` richten. zweiter == 0: ADD x9,x9,#lo12; == 1: LDR x9,[x9,#lo12]
   // (64-Bit-Zugriff, lo12 in Achteln). Adressen sind Dateioffsets == VAs.
-  // Dieselbe Folge legt emit_arm64 an (_emitGlobalAddrX9, emitCallExtern im
-  // .so-Modus) — die Befehlsworte dort und die Masken hier gehoeren zusammen.
+  // #3611: Dieselbe Folge nutzen alle ELF-Schreiber fuer Literale (zweiter 0)
+  // und GOT-Plaetze (zweiter 1); emit_arm64 legt sie an (_emitGlobalAddrX9,
+  // emitConstStr, emitCallExtern) -- die Befehlsworte dort und die Masken hier
+  // gehoeren zusammen. Verankert auf Reg. x9.
   fn _a64PatchAdrp(buf: int64, at: int64, target: int64, zweiter: int64) {
     var seiten: int64 := (target >> 12) - (at >> 12);
     if seiten < (0 - 1048576) || seiten > 1048575 {
-      EPrintStrLn("error: --shared: ADRP-Distanz ueber 4 GiB (#2117)."c);
+      EPrintStrLn("error: arm64: ADRP-Distanz ueber 4 GiB (#2117)."c);
       exit(1);
     }
     var lo: int64 := seiten & 3;
@@ -7464,7 +7555,7 @@ pub type CompilerConfig = class {
       poke32(buf + at + 4, 0x91000129 | (lo12 << 10));
     } else {
       if (lo12 & 7) != 0 {
-        EPrintStrLn("error: --shared: GOT-Platz nicht 8-Byte-ausgerichtet (#2117)."c);
+        EPrintStrLn("error: arm64: GOT-Platz nicht 8-Byte-ausgerichtet (#2117)."c);
         exit(1);
       }
       poke32(buf + at + 4, 0xF9400129 | ((lo12 >> 3) << 10));

@@ -171,6 +171,20 @@ pub type EmitARM64 = class {
   gotCallCount: int64;
   gotCallCap:   int64;
 
+  // #3611: Zeichenkettenliterale liegen NICHT mehr im Code (R-X), sondern in
+  // einem Pool, den der ELF-Schreiber in das beschreibbare RW-Segment legt.
+  // litPool == 1 schaltet das ein (nur emitARM64 im ELF-Weg; macOS und
+  // Windows lassen es aus). Der Pool wird als Bytes gesammelt, je Literal
+  // merkt litRecBuf {ADRP-Offset, Poolversatz} (16 Byte); gebacken wird in
+  // writeELF, writeELFExecDynamic und writeELFSharedLib mit _a64PatchAdrp.
+  litPool:      int64;
+  litBuf:       int64;
+  litLen:       int64;
+  litCap:       int64;
+  litRecBuf:    int64;
+  litRecCount:  int64;
+  litRecCap:    int64;
+
   // WP-D2: Windows target mode — replaces Linux syscalls with BL placeholders
   // that WinARM64Backend resolves to Windows API helper stubs after emit().
   // winPatchBuf holds 16-byte records: {codeOffset:i64, helperId:i64}.
@@ -258,6 +272,15 @@ pub type EmitARM64 = class {
     self.gotCallBuf   := alloc(self.gotCallCap * 16);
     self.gotCallCount := 0;
 
+    // #3611: Literal-Pool, siehe Felder oben. Aus, bis der ELF-Weg es setzt.
+    self.litPool      := 0;
+    self.litCap       := 256;
+    self.litBuf       := alloc(self.litCap);
+    self.litLen       := 0;
+    self.litRecCap    := 16;
+    self.litRecBuf    := alloc(self.litRecCap * 16);
+    self.litRecCount  := 0;
+
     self.externCap   := 64;
     self.externBuf   := alloc(self.externCap * 32);
     self.externCount := 0;
@@ -305,6 +328,13 @@ pub type EmitARM64 = class {
       self.emit32(0xD4000001);   // svc #0
     }
   }
+
+  // #3611: Literale in den RW-Pool statt in den Code (nur ELF-Schreiber).
+  pub fn setLitPool(m: int64) { self.litPool := m; }
+  pub fn getLitBuf(): int64      { return self.litBuf; }
+  pub fn getLitLen(): int64      { return self.litLen; }
+  pub fn getLitRecBuf(): int64   { return self.litRecBuf; }
+  pub fn getLitRecCount(): int64 { return self.litRecCount; }
 
   // #2868: Zusage setzen. Ohne Aufruf bleibt es beim Grundbestand -- also
   // genau bei dem, was jedes AArch64 hat.
@@ -1204,28 +1234,6 @@ pub type EmitARM64 = class {
   fn getGotCallBuf(): int64   { return self.gotCallBuf; }     // #2117
   fn getGotCallCount(): int64 { return self.gotCallCount; }   // #2117
   fn getRelocCount(): int64 { return self.relocCount; }
-
-  // WP-AND-02 Phase C: append an Elf64_Rela record. r_info packs (sym_idx<<32)|type.
-  // For R_AARCH64_RELATIVE (1027) the symbol index is 0 and addend = base-relative
-  // address that the loader writes back into *(load_base + r_offset).
-  fn _recordRelocation(offset: int64, info: int64, addend: int64) {
-    if (self.relocCount >= self.relocCap) {
-      var newCap: int64 := self.relocCap * 2;
-      var nb: int64 := alloc(newCap * 24);
-      var i: int64 := 0;
-      while i < self.relocCount * 24 {
-        poke8(nb + i, peek8(self.relocBuf + i));
-        i := i + 1;
-      }
-      self.relocBuf := nb;
-      self.relocCap := newCap;
-    }
-    var off: int64 := self.relocBuf + self.relocCount * 24;
-    poke64(off +  0, offset);
-    poke64(off +  8, info);
-    poke64(off + 16, addend);
-    self.relocCount := self.relocCount + 1;
-  }
 
   // -------------------------------------------------------------------------
   // Top-level emit
@@ -2339,7 +2347,9 @@ pub type EmitARM64 = class {
     // #2117, .so: ADRP x9 + LDR x9,[x9,#lo12] auf den GOT-Platz im
     // RW-Segment; writeELFSharedLib legt ihn an, setzt R_AARCH64_GLOB_DAT
     // darauf und traegt die Distanz hier nach. Kein Platz im Code.
-    if self.isSharedLib != 0 {
+    // #3611: dasselbe fuer das Programm mit `extern fn` (writeELFExecDynamic):
+    // der GOT-Platz liegt im RW-Segment, nicht mehr als .quad im Code.
+    if self.winMode == 0 {
       if self.gotCallCount >= self.gotCallCap {
         var gnc: int64 := self.gotCallCap * 2;
         var gnb: int64 := alloc(gnc * 16);
@@ -2388,17 +2398,6 @@ pub type EmitARM64 = class {
       self.emitStur(ARM64_X0, ARM64_X29, self.slotOff(dest));
       return;
     }
-    // Inline GOT slot: LDR x9,[pc+8]; B +12; .quad 0; BLR x9
-    // ld.so writes the resolved symbol address into the .quad (GLOB_DAT).
-    var slotOff: int64 := self.codeLen + 8;
-    self.emit32(0x58000040 | 9);    // LDR x9, [pc+8]
-    self.emit32(0x14000003);        // B +12
-    self.emit64(0);                  // GOT slot (filled by loader)
-    self._recordRelocation(slotOff, ((externIdx + 1) << 32) | 1025, 0);  // R_AARCH64_GLOB_DAT
-    self.emit32(0xD63F0120);        // BLR x9
-    if stBytes > 0 { self.emit32(0x910003FF | (stBytes << 10)); }   // #2132: ADD sp, sp, #stBytes
-    self._a64FfiRueckgabe(sig);     // #2140
-    self.emitStur(ARM64_X0, ARM64_X29, self.slotOff(dest));
   }
 
   // #2140: Argumente eines FFI-Aufrufs mit Gleitkommaparametern nach AAPCS64.
@@ -2490,6 +2489,32 @@ pub type EmitARM64 = class {
     if iw == 6 { self.emit32(0x2A0003E0); }                    // MOV  w0, w0
   }
 
+  // #3611: ein Byte an den Literal-Pool anhaengen (waechst bei Bedarf).
+  fn _litByte(b: int64) {
+    if self.litLen >= self.litCap {
+      var nc: int64 := self.litCap * 2;
+      var nb: int64 := alloc(nc);
+      memcpy(nb, self.litBuf, self.litLen);
+      self.litBuf := nb; self.litCap := nc;
+    }
+    poke8(self.litBuf + self.litLen, b);
+    self.litLen := self.litLen + 1;
+  }
+
+  // #3611: {ADRP-Offset im Code, Versatz im Pool} je Literal, 16 Byte.
+  fn _litRecord(instrOff: int64, poolOff: int64) {
+    if self.litRecCount >= self.litRecCap {
+      var nc: int64 := self.litRecCap * 2;
+      var nb: int64 := alloc(nc * 16);
+      memcpy(nb, self.litRecBuf, self.litRecCount * 16);
+      self.litRecBuf := nb; self.litRecCap := nc;
+    }
+    var rec: int64 := self.litRecBuf + self.litRecCount * 16;
+    poke64(rec, instrOff);
+    poke64(rec + 8, poolOff);
+    self.litRecCount := self.litRecCount + 1;
+  }
+
   // IRO_CONST_STR: load the runtime address of a string literal into `dest`.
   // The string bytes are embedded inline in the code stream (jumped over by a
   // B) and addressed PC-relatively with ADR — no data section, relocation or
@@ -2508,6 +2533,25 @@ pub type EmitARM64 = class {
     var total: int64 := len + 1;                 // include NUL
     var pad: int64 := (4 - (total & 3)) & 3;     // pad to 4-byte boundary
     var padded: int64 := total + pad;
+    // #3611: Mit litPool (ELF-Schreiber) liegt die Zeichenkette NICHT im Code
+    // (R-X, schreibgeschuetzt -- StrSetChar auf ein Literal gab SIGSEGV). Sie
+    // wandert in den Pool, den der Schreiber ins RW-Segment legt; hier steht
+    // ADRP x9 + ADD x9,x9,#lo12, nachgetragen wie _emitGlobalAddrX9 im
+    // .so-Modus. Die Befehlsworte gehoeren zu _a64PatchAdrp (Reg. x9).
+    if self.litPool != 0 {
+      var poolOff: int64 := self.litLen;
+      self._litRecord(self.codeLen, poolOff);
+      self.emit32(0x90000009);       // ADRP x9, 0      (nachgetragen)
+      self.emit32(0x91000129);       // ADD  x9, x9, #0 (nachgetragen)
+      self.emitStur(9, ARM64_X29, self.slotOff(dest));
+      var pi: int64 := 0;
+      while pi < len { self._litByte(peek8(sp + pi)); pi := pi + 1; }
+      self._litByte(0);
+      var pp: int64 := 0;
+      while pp < pad { self._litByte(0); pp := pp + 1; }
+      return;
+    }
+    // Ohne litPool (macOS, Windows-PE, .o): Bytes inline im Code, wie bisher.
     // ADR x0, #8  — the string begins 8 bytes (ADR + B) after this ADR.
     self.emit32(0x10000040);
     // B over the inline string: (4 + padded) bytes ahead of this B.
