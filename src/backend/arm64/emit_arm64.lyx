@@ -1653,7 +1653,7 @@ pub type EmitARM64 = class {
     if op == IRO_CALL         { self.emitCall(src1, src2, imm, dest); }
     if op == IRO_CALL_BUILTIN { self.emitBuiltinCall(imm, src1, dest); }
     if op == IRO_CALL_INDIRECT { self.emitCallIndirect(src1, src2, imm, dest); }   // #2132: src2 = argBase
-    if op == IRO_FUNC_ADDR { self.emitFuncAddr(src1, dest); }
+    if op == IRO_FUNC_ADDR { self.emitFuncAddr(src1, dest, imm); }
     if op == IRO_CALL_EXTERN  { self.emitCallExtern(src1, src2, imm, dest, self.getInstrField(idx, IR_INSTR_OFF_SRC3), self.getInstrField(idx, IR_INSTR_OFF_IMMFLOAT)); }   // #2132: src3 = argBase; #2140: immFloat = Signatur
     if op == IRO_CONST_STR    { self.emitConstStr(imm, dest); }
 
@@ -2224,7 +2224,10 @@ pub type EmitARM64 = class {
   // entstehen, bevor `f(a, b)` sie indirekt rufen kann. Bis 1.1.10G fehlte der
   // Opcode hier; der Aufruf kam nur deshalb nie so weit, weil die
   // Namensaufloesung vorher scheiterte (#1806).
-  fn emitFuncAddr(funcId: int64, dest: int64) {
+  fn emitFuncAddr(funcId: int64, dest: int64, imm: int64) {
+    // #3552: imm != 0 -- Funktionsname an einem fn(...)-Parameter einer extern-
+    // Funktion: C ruft ueber die C-ABI-Huelle (Kette hsig = imm >> 1), nicht ueber den Lyx-Eintrag.
+    if (imm & 1) != 0 { self.emitCbHuelle(funcId, imm >> 1, dest); return; }
     var patchOff: int64 := self.codeLen;
     self.emit32(0x10000009);        // ADR x9, #0 — Platzhalter, wird nachgetragen
     self.addPatch(patchOff, funcId, PATCH_ADR, 9);
@@ -6110,6 +6113,25 @@ pub type EmitARM64 = class {
   // noch ungelesene), danach kommen die Gleitkommawerte aus d/s in die Luecken.
   // Liefert den Codeversatz der Huelle (das Symbol zeigt dorthin).
   fn emitSoHuelle(funcId: int64, n: int64, arten: int64, rueck: int64): int64 {
+    return self.emitHuelleKern(funcId, n, arten, rueck, 0);
+  }
+
+  // #3552: Huelle fuer einen Funktionsnamen an einem fn(...)-Parameter einer
+  // extern-Funktion, inline vor der Stelle des Verweises. B springt ueber die
+  // Huelle, ADR bringt ihre Adresse nach dest. Die Huelle ruft den Lyx-Eintrag
+  // per BL-Patch auf (der steht erst am Ende fest, das Ziel kann vorwaerts liegen).
+  fn emitCbHuelle(funcId: int64, hsig: int64, dest: int64) {
+    var bOff: int64 := self.codeLen;
+    self.emit32(0x14000000);                   // B ueber die Huelle -- nachgetragen
+    var start: int64 := self.emitHuelleKern(funcId, hsig & 255, (hsig >> 8) & 65535, (hsig >> 32) & 3, 1);
+    self.poke32at(bOff, 0x14000000 | (((self.codeLen - bOff) / 4) & 0x3FFFFFF));
+    var d: int64 := start - self.codeLen;      // ADR-Versatz: negativ, 21 Bit
+    self.emit32(0x10000009 | ((d & 3) << 29) | (((d >> 2) & 0x7FFFF) << 5));   // ADR x9, Huelle
+    self.emitStur(ARM64_X9, ARM64_X29, self.slotOff(dest));
+  }
+
+  // fester == 1: BL ueber Patch (Ziel vorwaerts moeglich), 0: Ziel steht schon fest.
+  fn emitHuelleKern(funcId: int64, n: int64, arten: int64, rueck: int64, fester: int64): int64 {
     if n > 8 {
       // #3615: die Meldung nennt Zahl und Ursache (Gleitkomma-Export ueber acht Parameter hinaus)
       EPrintStr("error: arm64 --shared: exportierte Funktion mit "c); EPrintInt(n);
@@ -6152,8 +6174,14 @@ pub type EmitARM64 = class {
     }
     free(quelle, 8 * 8);
     // BL Rumpf
-    var ziel: int64 := peek64(self.funcAddrs + funcId * 8);
-    self.emit32(0x94000000 | (((ziel - self.codeLen) >> 2) & 0x3FFFFFF));
+    if fester != 0 {
+      var blOff: int64 := self.codeLen;
+      self.emit32(0x94000000);                 // BL -- nachgetragen
+      self.addPatch(blOff, funcId, PATCH_BL, 0);
+    } else {
+      var ziel: int64 := peek64(self.funcAddrs + funcId * 8);
+      self.emit32(0x94000000 | (((ziel - self.codeLen) >> 2) & 0x3FFFFFF));
+    }
     if rueck == 1 { self.emit32(0x9E670000); }                     // FMOV d0, x0
     if rueck == 2 {
       self.emit32(0x9E670000);                                     // FMOV d0, x0

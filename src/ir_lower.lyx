@@ -1929,6 +1929,7 @@ pub type IRLower = class {
   irMarkAlles: int64;   // #3607: 1 beim --compile-unit (Marke fuer private Klassen mit Methoden)
   irModHead:    int64;
   irAliasRuf:   int64;   // #3442/#3479: Importlisten-Eintrag+1, solange ein Namensraum-Aufruf die Vorgaben sucht
+  irExFnMask:   int64;   // #3552: fn(...)-Parameter (Bit i) des gerade aufgebauten extern-Aufrufs; _irArgsLegen liest und leert sie
   // Die privaten Funktionsnamen dieser Unit (je 16 B: Zeiger, Laenge), einmal
   // je Modul gebaut — sonst liefe jede Aufrufstelle die Deklarationskette ab,
   // und der IR-Weg ist bei grossen Units ohnehin langsam (#2023).
@@ -2147,6 +2148,7 @@ pub type IRLower = class {
     self.nmScopeCnt := 0;
     self.irUnitTag := 0;
 self.irAliasRuf := 0;
+    self.irExFnMask := 0;
     self.irUnitTagLen := 0;
     self.irModHead := 0 - 1;
     self.irPrivTab := 0;
@@ -5466,17 +5468,93 @@ self.irAliasRuf := 0;
     var i: int64 := start;
     var a: int64 := arg0;
     var pi: int64 := 0;
+    // #3552: nur der Aufruf, der die Maske gesetzt hat, liest sie -- verschachtelte Aufrufe in den Argumenten sehen 0.
+    var fnm: int64 := self.irExFnMask;
+    self.irExFnMask := 0;
     while a >= 0 {
       // #2555: ein Array-Literal als Argument nimmt die Elementbreite des
       // Parametertyps, damit Aufrufer und Callee dieselbe Schrittweite rechnen.
-      var t: int64 := self._lowerArg(decl, pi, a);
-      t := self._argNachGleit(decl, pi, a, t);   // #2219
+      var t: int64 := 0 - 1;
+      if pi < 8 && ((fnm >> pi) & 1) != 0 { t := self._irCbHuelle(a); }
+      if t < 0 {
+        t := self._lowerArg(decl, pi, a);
+        t := self._argNachGleit(decl, pi, a, t);   // #2219
+      }
       self.irAddInstrDirect(IRO_STORE_LOCAL, base + i, t, -1, 0);
       i := i + 1;
       pi := pi + 1;
       a := self.nodeNext(a);
     }
     return i;
+  }
+
+  // #3552: Funktionsname an einem fn(...)-Parameter eines extern-Aufrufs. Ist
+  // der Name eine Funktion dieser Einheit, liefert das eine Adresse der C-ABI-
+  // Huelle (IRO_FUNC_ADDR, imm = hsig<<1|1; hsig wie beim Export: Anzahl,
+  // Gleitkommaklassen, Rueckgabe). Ohne Gleitkomma bleibt der Lyx-Eintrag wie
+  // bisher. Was die Huelle nicht uebersetzt, wird laut abgewiesen. Eine Funktion
+  // einer importierten Einheit wird abgewiesen, wie es x86 (cg_cbEmitAlle) tut.
+  fn _irCbHuelle(a: int64): int64 {
+    if self.nodeKind(a) != NK_IDENT { return 0 - 1; }
+    var lc: int64 := alloc(8);
+    var np: pchar := self._irRufName(a, lc);
+    var nl: int64 := peek64(lc);
+    free(lc, 8);
+    if self._findLocalSlot(np, nl) >= 0 { return 0 - 1; }
+    var fid: int64 := self._findFuncByName(np, nl);
+    if fid < 0 { return 0 - 1; }
+    var dn: int64 := 0 - 1;
+    var k: int64 := 0;
+    while k < self.nodeCount && dn < 0 {
+      if self.nodeKind(k) == NK_FUNC_DECL && (self.nodeIVal(k) & 1) == 0
+         && self.nodeSLen(k) == nl && self.seq(self.nodeSVal(k), nl, np, nl) { dn := k; }
+      k += 1;
+    }
+    if dn < 0 {
+      EPrintStr("codegen error: Funktion `"); sys_write(2, np as int64, nl);
+      EPrintStrLn("` als fn-Argument an eine extern-Funktion: nur Funktionen dieser Einheit sind umgesetzt (#3552, Rest)");
+      exit(1);
+    }
+    var n: int64 := 0;
+    var arten: int64 := 0;
+    var hatF: int64 := 0;
+    var p: int64 := self.nodeC0(dn);
+    while p >= 0 {
+      var kl: int64 := self._irCbKlasse(self.nodeC0(p), np, nl);
+      if kl != 0 { hatF := 1; }
+      if n < 8 { arten := arten | ((kl & 3) << (n * 2)); }
+      n += 1;
+      p := self.nodeNext(p);
+    }
+    var rk: int64 := self._irCbKlasse(self.nodeC1(dn), np, nl);
+    if rk != 0 { hatF := 1; }
+    if hatF == 0 { return 0 - 1; }
+    if n > 8 { self._irCbNichtUmgesetzt(np, nl, "Gleitkomma ueber acht Parameter hinaus"); }
+    var hsig: int64 := n | (arten << 8) | (rk << 32);
+    var t: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_FUNC_ADDR, t, fid, -1, (hsig << 1) | 1);
+    return t;
+  }
+
+  // Klasse eines Callback-Typs fuer die Huelle: 0 Ganzzahl oder Zeiger, 1 f64,
+  // 2 f32. Gleitkomma erkennt _tnGleit wie _argNachGleit (#2219). Ein Alias auf
+  // Gleitkomma wird laut abgewiesen, weil seine Breite hier nicht bestimmt wird.
+  // Ein Wert-Struct ist #3553 und wird ebenfalls laut abgewiesen.
+  fn _irCbKlasse(tn: int64, np: pchar, nl: int64): int64 {
+    if tn < 0 { return 0; }
+    if self._wertStructBytes(tn) > 0 { self._irCbNichtUmgesetzt(np, nl, "Struct nach Wert (#3553)"); }
+    if self._tnGleit(tn) == 0 { return 0; }
+    if self.seq(self.nodeSVal(tn), self.nodeSLen(tn), "f64", 3) { return 1; }
+    if self.seq(self.nodeSVal(tn), self.nodeSLen(tn), "f32", 3) { return 2; }
+    self._irCbNichtUmgesetzt(np, nl, "Gleitkomma-Alias (#3552, Rest)");
+    return 0;
+  }
+
+  fn _irCbNichtUmgesetzt(np: pchar, nl: int64, was: pchar) {
+    EPrintStr("codegen error: Funktion `"); sys_write(2, np as int64, nl);
+    EPrintStr("` als Callback an eine extern-Funktion: "); EPrintStr(was);
+    EPrintStrLn(" ist nicht umgesetzt.");
+    exit(1);
   }
 
   // #2103: Aufruf der Nutzerfunktion fbUserIdx (aus lowerCall herausgeloest,
@@ -7233,6 +7311,7 @@ self.irAliasRuf := 0;
       // Slot i — `cfn(1, g(2))` ueberschrieb die 1 —, und mehr als acht
       // gingen nicht.
       var exB: int64 := self._irArgBlock(arg0, 0);
+      self.irExFnMask := (exSig >> 1) & 0x7F;   // #3552: Bit 1+i der extern-Signatur, i < 7 (parser.lyx)
       var exArgCnt: int64 := self._irArgsLegen(arg0, exB, 0, self._callDeclNi(expr));
       var exIdx: int64 := self.irAddInstrDirect(IRO_CALL_EXTERN, dest, exArgCnt, exLibStrOff, exNameStrOff);
       poke64(peek64(self.ir + IR_MOD_OFF_INSTRBUF) + exIdx * IR_INSTR_SIZE + IR_INSTR_OFF_SRC3, exB);

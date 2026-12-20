@@ -56,9 +56,6 @@ bekannt() { # "ziel weg signatur" klasse detail
   [[ $d =~ ^pos=([0-9]+|ret)\ typ=f(32|64) ]] && gleit=1
   [[ $z == *f32* || $z == *f64* ]] || { [ $absturz = 1 ] && [[ $z == *" c-cb "* && $z != "win64 "* ]] && return 1; }
   case "$z" in
-    # Lyx-Funktionszeiger an C: f32/f64 kommen nicht nach C-ABI an
-    # arm64/riscv: Gleitkomma-Callbacks noch ohne Huelle (#3552, Rest); x86 und win64 sind gemessen
-    "arm64 c-cb "*|"riscv c-cb "*) [ $((gleit|absturz)) = 1 ] && echo "#3552-callback-float" ;;
     # extern fn uebergibt ein Struct nach Wert als Zeiger
     *" struct-lyx-c "*) [ $((feld|absturz)) = 1 ] && echo "#3551-ffi-struct" ;;
     # Struct-Callbacks sind durchweg kaputt und verschieben auch die Skalare
@@ -73,8 +70,7 @@ bekannt() { # "ziel weg signatur" klasse detail
   esac
 }
 # Zeile : Ziele : Weg — fuer die Meldung ungenutzter Zeilen
-TAGS=("#3552-callback-float:arm64 riscv:c-cb"
-  "#3551-ffi-struct:x86 arm64 riscv win64:struct" "#3553-callback-struct:x86 arm64 riscv win64:struct"
+TAGS=("#3551-ffi-struct:x86 arm64 riscv win64:struct" "#3553-callback-struct:x86 arm64 riscv win64:struct"
   "#3558-riscv-uint32:riscv:c-so")
 
 # ── Erzeuger ──────────────────────────────────────────────────────────────
