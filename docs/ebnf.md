@@ -218,6 +218,7 @@ nicht benutzbar.
 | Wort | wird Syntax, wenn | Stelle im Parser |
 |---|---|---|
 | `asm` | in Anweisungsposition und das naechste Token ist `{` | `ParseStmt`, `_isSoftKw(… "asm") && Peek2() == TK_LBRACE` |
+| `delete` | in Anweisungsposition, gefolgt von einem Bezeichner und `[` (#2831) | `ParseStmt`, `_isSoftKw(… "delete") && TokKind(cur+1) == TK_IDENT && TokKind(cur+2) == TK_LBRACK` |
 | `defer` | in Anweisungsposition, gefolgt von etwas, das eine Anweisung beginnen kann | `ParseStmt` |
 | `discard` | in Anweisungsposition, gefolgt von einem Bezeichner, `super` oder `new` (#3436, #3484) | `ParseStmt`, `_isSoftKw(… "discard") && TokKind(cur+1)` in `TK_IDENT`, `TK_SUPER`, `TK_NEW` |
 | `limit` | unmittelbar hinter der Bedingung eines `while` und gefolgt von `(` | `_isSoftKw(… "limit") && TokKind(cur+1) == TK_LPAREN` |
@@ -947,7 +948,7 @@ MapType             = "Map" "<" Type "," Type ">" ;
    Schreiben stuerzte ab, `in` war immer falsch. Die falschen WERTE kamen aus
    dem Parser — `{5: 100}` verlor den Doppelpunkt an die Format-Schreibweise
    `expr:breite` (§13) und wurde zur MENGE, deren Zweig jeden Wert auf 1 setzt.
-   NICHT umgesetzt sind `delete m[k]` und `for k, v in m` (#1152). *)
+   `delete m[k]` und `for k, v in m`: siehe §12 (#2831). *)
 
 (* `Set` ist als Wort reserviert, `Set<T>` wird von der Semantikpruefung aber
    nicht aufgeloest ("unknown type in var decl"). Die Form ist fuer spaeter
@@ -1140,6 +1141,7 @@ Statement           = Block
                     | BreakStmt
                     | ContinueStmt
                     | DeferStmt
+                    | DeleteStmt
                     | AsmStmt
                     | PoolStmt
                     | DiscardStmt
@@ -1237,13 +1239,54 @@ ForStmt             = ForRangeStmt
                     | ForCStyleStmt ;
 
 ForRangeStmt        = "for"
-                      Ident
-                      ( ":=" Expr ( "to" | "downto" ) Expr [ ForSchritt ]
-                      | "in" Expr ".." Expr [ ForSchritt ]
-                      | "in" Expr "downto" Expr [ ForSchritt ]
-                      | "in" "range" "(" Expr [ "," Expr ] ")" )
+                      ( Ident
+                        ( ":=" Expr ( "to" | "downto" ) Expr [ ForSchritt ]
+                        | "in" Expr ".." Expr [ ForSchritt ]
+                        | "in" Expr "downto" Expr [ ForSchritt ]
+                        | "in" "range" "(" Expr [ "," Expr ] ")"
+                        | "in" Ident )
+                      | Ident "," Ident "in" Ident )
                       [ "do" ]
                       Block ;
+
+DeleteStmt          = "delete" Ident "[" Expr "]" [ ";" ] ;
+
+(* #3172 / #2831: Schleifen ueber eingebaute Sammlungen.
+
+   `for x in S`     S ist eine Variable vom Typ `T[N]`, `[N]T`, `array<T>` oder
+                    `array[T]` (eindimensional, Elementtyp angegeben).
+   `for k, v in m`  m ist eine Variable vom Typ `Map<K,V>`. ZWEI Namen heissen
+                    immer Schluessel und Wert; eine Form Index+Wert fuer Arrays
+                    (`for i, s in scores`) gibt es nicht und wird abgewiesen.
+   `delete m[k]`    entfernt den Eintrag zu k; fehlt k, geschieht nichts. Es ist
+                    eine Anweisung ohne Wert. Erlaubt ueberall, wo auch
+                    `m[k] := v` erlaubt ist (auch an einer mit `let` gebundenen Map).
+
+   AUFLOESUNG. S und m muessen ein Name sein, dessen Deklaration (Local,
+   Parameter, Modulvariable) VOR der Schleife in derselben Datei steht. Felder,
+   Aufrufergebnisse, Teilbereiche, importierte Globale und Typaliase werden
+   abgewiesen; zuerst in eine Variable mit ausgeschriebenem Typ legen.
+
+   WERT. x, k und v sind Kopien wie bei `var x: T := S[i]` (bei Structs der
+   Inhalt). Zuweisen ist erlaubt und aendert die Sammlung nicht. Sie gelten nur
+   im Rumpf. `break` und `continue` wirken wie in jeder Zaehlschleife.
+
+   REIHENFOLGE. Arrays in Indexfolge. Die Folge einer Map ist nicht zugesichert.
+   Die Durchlaufzahl steht beim Eintritt fest; eine leere Sammlung laeuft
+   nullmal.
+
+   VERAENDERN IM RUMPF. Abgewiesen werden: eine Zuweisung an S bzw. m, `push`
+   und `pop` auf S, `delete m[...]`, und jedes Schreiben in m ausser `m[k]` mit
+   dem unveraenderten Schleifenschluessel (sonst koennte die Map wachsen).
+   Geprueft wird nur der direkte Zugriff. Aendert eine gerufene Funktion oder
+   ein zweiter Name die Sammlung, ist undefiniert, welche Elemente die Schleife
+   noch besucht.
+
+   @wcet. `T[N]` ist nachweisbar. Bei `array<T>` und `Map` haengt die
+   Durchlaufzahl an der Laufzeit; die Analyse meldet „nicht nachweisbar".
+
+   IMPORT. Map-Schleife und `delete` rufen `std.mapops`; der Compiler importiert
+   die Unit selbst. `for c in s` ueber `pchar` ist nicht Teil der Sprache. *)
 
 ForSchritt          = "step" ConstExpr ;
 
@@ -2395,7 +2438,7 @@ Einzelbefunde sind dort verlinkt.
 | `**` mit reellem Exponenten | 15 | `2.0 ** 0.5` gibt es NICHT: der Exponent von `**` ist immer ganzzahlig (#2822). Fuer einen reellen Exponenten steht `PowF64` in std/math.lyx. Die Grenze ist gemeldet, nicht still: ein f64-Exponent bricht die Uebersetzung ab. |
 | `?[…]` auf pchar oder `parallel Array` | 15 | `a?[i]` (#2821) verlangt eine Basis mit Laenge -- Array mit `{cap,len}`-Kopf oder feste Groesse. Auf einem pchar, einem rohen Zeiger oder einem `parallel Array<T>` wird es GEMELDET: dort gibt es keinen Bereich, den der Operator pruefen koennte. Ebenso ein Index mit Seiteneffekt, der fuer Pruefung und Zugriff zweimal liefe. |
 | Rotation auf schmalen Typen | 15 | `<<<` und `>>>` (#2820) rotieren auf 64 Bit, auch wenn der Operand als `uint8` deklariert ist -- schmalere Typen liegen in Lyx in einem 64-Bit-Slot, und `<<`/`>>` halten es genauso. Eine Rotation in der DEKLARIERTEN Breite gibt es nicht. |
-| `Map<K,V>` | 14 | Benutzbar seit 1.0.15A (#1152/#1205): Literal, `m[k]` lesen und schreiben, `k in m`, `len(m)`, Deklaration ohne Initialisierung. Schluessel nur ganzzahlig — ein `pchar`-Schluessel wuerde ueber die Adresse verglichen und wird abgewiesen (#1291). Ein fehlender Schluessel liefert 0. `delete m[k]` und `for k, v in m` gibt es nicht. |
+| `Map<K,V>` | 14 | Benutzbar seit 1.0.15A (#1152/#1205): Literal, `m[k]` lesen und schreiben, `k in m`, `len(m)`, Deklaration ohne Initialisierung. Schluessel nur ganzzahlig — ein `pchar`-Schluessel wuerde ueber die Adresse verglichen und wird abgewiesen (#1291). Ein fehlender Schluessel liefert 0. `delete m[k]` und `for k, v in m` seit #2831 (§12). |
 | `new T[n]` (Heap-Array) | 15 | **Erledigt** -- die Produktion ist nachgezogen: `NewExpr` fuehrt seit 1.0.16G beide Formen. Die Zeile stand hier, solange der Parser mehr konnte als die Grammatik nannte (nachgemessen mit 1.1.6E: `new uint8[n]` und `new int64[4]` belegen Speicher, auch mit zur Laufzeit bestimmter Groesse). Sie bleibt als Standvermerk stehen; eine Abweichung ist es nicht mehr. |
 | `&x` (Adress-Operator) | 15 | Gibt es nicht. Ein Ausgabeparameter wird als Zelle uebergeben (`alloc(8)`, danach `peek64`). (#1061) |
 | Builtin-Name in einer IMPORTIERTEN Unit | 15.4 | **Erledigt** seit 1.2.15A: auf x86, arm64 und riscv gewinnt der Builtin (Ausnahmen #1311 und lyxos, siehe 15.4). Bis 1.2.14C nahm der IR-Weg fuer einen Teil der Namen die Unit-Funktion. (#2082, #2103) |
@@ -2606,6 +2649,9 @@ outside the bounds.
 
 ForStmt carries a direction ("to" | "downto") and an optional "step" with a
 CONSTANT stride, in both the ":=" form and the "in" form (#2832).
+
+The collection forms `for x in S`, `for k, v in m` and the statement
+`delete m[k]` are rewritten by the parser into existing nodes (#3172, #2831).
 ```
 
 End of canonical grammar.

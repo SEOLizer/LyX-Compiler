@@ -824,6 +824,12 @@ pub type Parser = class {
   // #3539: Tiefe der Blockverschachtelung und Laenge einer else-if-Kette. Beide
   // wachsen im Parser und in sema/codegen rekursiv mit (siehe _parseIf, ParseBlock).
   blockDepth: int64;
+  // #3172/#2831: sichtbare Deklarationen (VAR_DECL/PARAM) -- `for x in S` und
+  // `delete m[k]` werden schon hier aufgeloest, weil ir_lower Units selbst parst.
+  dekl:       int64;
+  deklN:      int64;
+  deklCap:    int64;
+  mapopsNoetig: int64;   // synthetisches `import std.mapops`
   elseIfDepth: int64;
 
   // #2134: generische TYPEN (`type Box<T> = class {...}`). Instanziiert wird
@@ -2162,6 +2168,7 @@ pub type Parser = class {
     self.cur      := 0;
     self.hadError := 0;
     self.lyuDekl  := 0;   // #2014
+    self.deklCap := 64; self.deklN := 0; self.dekl := alloc(64 * 8); self.mapopsNoetig := 0;
     self.allowBuf := 0; self.allowCount := 0; self.allowCap := 0;   // #3403
 
     // WP-AND-02 Phase B2: JNI side-table init (initially small).
@@ -2603,6 +2610,16 @@ pub type Parser = class {
     if (self.Check(TK_ARRAY) != 0) {
       self.Advance();
       var n: int64 := self._alloc(NK_TYPE_ARRAY, ti);
+      // #3172: `array[T]` (ebnf ArrayType) ist `array<T>`. Vorher blieb `[T]`
+      // stehen und wurde als eigene Anweisung gelesen -- auf arm64/riscv64
+      // brach das ab, auf x86 blieb der Elementtyp unbekannt.
+      if (self.Check(TK_LBRACK) != 0 && self.TokKind(self.cur + 2) == TK_RBRACK
+          && self.TokKind(self.cur + 1) != TK_INT) {
+        self.Advance();
+        self._sc0(n, self.ParseType());
+        self.Expect(TK_RBRACK);
+        return n;
+      }
       // WP-14: Parse generic type arguments: Array<int64>, Map<String, i32>
       if (self.Match(TK_LT) != 0) {
         self._sc0(n, self.ParseType());
@@ -3765,6 +3782,8 @@ pub type Parser = class {
     if (k == TK_CO)     { return self.ParseLetDecl(0); }
     if (k == TK_CON)    { return self.ParseConDecl(0); }
     if (k == TK_STATIC) { return self.ParseStaticDecl(0); }  // WP-BC-60
+    if (k == TK_IDENT && self._isSoftKw(ti, "delete"c) != 0 && self.TokKind(ti + 1) == TK_IDENT
+        && self.TokKind(ti + 2) == TK_LBRACK) { return self._parseDelete(); }   // #2831
     if (k == TK_RETURN) {
       self.Advance();
       var n: int64 := self._alloc(NK_RETURN, ti);
@@ -4203,11 +4222,281 @@ pub type Parser = class {
     return n;
   }
 
+  // ------------------------------------------------------------------
+  // #3172/#2831: Sammlungsschleifen und `delete m[k]` als Umschreibung in
+  // vorhandene Knoten -- damit kennt sie jedes Ziel ohne eigenen Codegen.
+  // ------------------------------------------------------------------
+  fn _merkDekl(n: int64) {
+    if (self.deklN >= self.deklCap) {
+      var nb: int64 := alloc(self.deklCap * 16);
+      memcpy(nb, self.dekl, self.deklCap * 8);
+      self.dekl := nb;
+      self.deklCap := self.deklCap * 2;
+    }
+    poke64(self.dekl + self.deklN * 8, n);
+    self.deklN += 1;
+  }
+
+  fn _paramsVergessen() {
+    while (self.deklN > 0) {
+      if (self.NKind(peek64(self.dekl + (self.deklN - 1) * 8)) != NK_PARAM) { return; }
+      self.deklN -= 1;
+    }
+  }
+
+  // Typknoten der sichtbaren Deklaration des Namens im Token `tok`, sonst -1.
+  fn _deklTyp(tok: int64): int64 {
+    var nm: pchar := self.src + self._tokOff(tok);
+    var i: int64 := self.deklN - 1;
+    while (i >= 0) {
+      var d: int64 := peek64(self.dekl + i * 8);
+      if (self._gtSeq(self.NSVal(d), self.NSLen(d), nm, self._tokLen(tok)) != 0) { return self.NChild0(d); }
+      i := i - 1;
+    }
+    return 0 - 1;
+  }
+
+  fn _istTyp(tn: int64, name: pchar, len: int64): int64 {
+    if (tn < 0 || self.NKind(tn) != NK_TYPE_NAME) { return 0; }
+    return self._gtSeq(self.NSVal(tn), self.NSLen(tn), name, len);
+  }
+
+  // Name aus einem festen Text (wie _ansichtTypErgaenzen).
+  fn _synName(k: int64, ti: int64, name: pchar): int64 {
+    var n: int64 := self._alloc(k, ti);
+    self._ssv(n, (name as int64) - (self.src as int64), StrLen(name));
+    return n;
+  }
+
+  // Name aus den Token a..b: mit Leerzeichen, also nie ein Bezeichner des Programms.
+  fn _synBereich(k: int64, ti: int64, a: int64, b: int64): int64 {
+    var n: int64 := self._alloc(k, ti);
+    self._ssv(n, self._tokOff(a), self._tokOff(b) + self._tokLen(b) - self._tokOff(a));
+    return n;
+  }
+
+  fn _synIdent(ti: int64, tok: int64): int64 { return self._synBereich(NK_IDENT, ti, tok, tok); }
+
+  fn _synZahl(ti: int64, v: int64): int64 {
+    var n: int64 := self._alloc(NK_LIT_INT, ti);
+    self._siv(n, v);
+    return n;
+  }
+
+  // Aufruf mit bis zu drei Argumenten (-1 = keines).
+  fn _synRuf(ti: int64, name: pchar, a0: int64, a1: int64, a2: int64): int64 {
+    var c: int64 := self._synName(NK_CALL, ti, name);
+    self._siv(c, 0);
+    self._sc0(c, a0);
+    if (a1 >= 0) { self._sn(a0, a1); }
+    if (a2 >= 0) { self._sn(a1, a2); }
+    return c;
+  }
+
+  fn _synCast(ti: int64, wert: int64, typ: int64): int64 {
+    var n: int64 := self._alloc(NK_CAST, ti);
+    self._sc0(n, wert);
+    self._sc1(n, typ);
+    return n;
+  }
+
+  // Map-Zeiger als int64 fuer die Helfer in std/mapops.lyx.
+  fn _synMapZahl(ti: int64, mTok: int64): int64 {
+    return self._synCast(ti, self._synIdent(ti, mTok), self._synName(NK_TYPE_NAME, ti, "int64"c));
+  }
+
+  // Veraendert der Rumpf (Token von..bis) die durchlaufene Sammlung? Geprueft
+  // wird nur der direkte Zugriff; ueber eine gerufene Funktion oder einen
+  // zweiten Namen ist es undefiniert (ebnf.md §12).
+  fn _rumpfPruefen(von: int64, bis: int64, sTok: int64, kTok: int64, istMap: int64) {
+    var sn: pchar := self.src + self._tokOff(sTok);
+    var sl: int64 := self._tokLen(sTok);
+    var kGeschrieben: int64 := 0;
+    var schluesselSchreib: int64 := 0;
+    var i: int64 := von;
+    while (i < bis) {
+      if (self.TokKind(i) == TK_IDENT && self.TokKind(i - 1) != TK_DOT) {
+        if (kTok >= 0 && self._gtSeq(self.src + self._tokOff(i), self._tokLen(i), self.src + self._tokOff(kTok), self._tokLen(kTok)) != 0
+            && self._istZuweisung(i + 1) != 0) { kGeschrieben := 1; }
+        if (self._gtSeq(self.src + self._tokOff(i), self._tokLen(i), sn, sl) != 0) {
+          if (self._istZuweisung(i + 1) != 0) {
+            self._err("die durchlaufene Sammlung darf im Schleifenrumpf nicht neu zugewiesen werden (#3172)"c);
+          }
+          if (istMap == 0 && self.TokKind(i - 1) == TK_LPAREN
+              && (self._tokTextEq(i - 2, "push"c) != 0 || self._tokTextEq(i - 2, "pop"c) != 0)) {
+            self._err("push/pop auf das durchlaufene Array ist im Schleifenrumpf nicht erlaubt (#3172)"c);
+          }
+          if (istMap != 0 && self._tokTextEq(i - 1, "delete"c) != 0) {
+            self._err("delete auf die durchlaufene Map ist im Schleifenrumpf nicht erlaubt (#2831)"c);
+          }
+          if (istMap != 0 && self.TokKind(i + 1) == TK_LBRACK) {
+            var tiefe: int64 := 0;
+            var j: int64 := i + 1;
+            while (j < bis) {
+              if (self.TokKind(j) == TK_LBRACK) { tiefe += 1; }
+              if (self.TokKind(j) == TK_RBRACK) { tiefe -= 1; if (tiefe == 0) { break; } }
+              j += 1;
+            }
+            if (self._istZuweisung(j + 1) != 0) {
+              if (j == i + 3 && self._gtSeq(self.src + self._tokOff(i + 2), self._tokLen(i + 2), self.src + self._tokOff(kTok), self._tokLen(kTok)) != 0) {
+                schluesselSchreib := 1;
+              } else {
+                self._err("in `for k, v in m` darf nur `m[k]` mit dem Schleifenschluessel k beschrieben werden, sonst kann die Map wachsen (#2831)"c);
+              }
+            }
+          }
+        }
+      }
+      i += 1;
+    }
+    if (kGeschrieben != 0 && schluesselSchreib != 0) {
+      self._err("`m[k] := ...` im Rumpf und zugleich eine Zuweisung an k: die Map koennte wachsen (#2831)"c);
+    }
+  }
+
+  fn _istZuweisung(i: int64): int64 {
+    var k: int64 := self.TokKind(i);
+    if (k == TK_MINUS && self.TokKind(i + 1) == TK_MINUS) { return 1; }
+    if (k == TK_ASSIGN || k == TK_EQ1 || k == TK_PLUSPLUS) { return 1; }
+    if (k >= TK_PLUSEQ && k <= TK_PERCENTEQ) { return 1; }
+    return 0;
+  }
+
+  // `var <tok>: typ := init` vor die Anweisungen des Rumpfs setzen.
+  fn _synVar(ti: int64, tok: int64, typ: int64, init: int64): int64 {
+    var d: int64 := self._synBereich(NK_VAR_DECL, ti, tok, tok);
+    self._sc0(d, typ);
+    self._sc1(d, init);
+    return d;
+  }
+
+  fn _synSchleife(ti: int64, name: int64, stop: int64, body: int64): int64 {
+    var rn: int64 := self._alloc(NK_FOR_RANGE, ti);
+    self._ssv(rn, peek64(self._noff(name) + NODE_OFF_SVAL), self.NSLen(name));
+    self._sc0(rn, self._synZahl(ti, 0));
+    self._sc1(rn, stop);
+    self._sc2(rn, body);
+    return rn;
+  }
+
+  fn _parseForArray(ti: int64, varTok: int64): int64 {
+    self.Advance();   // 'in'
+    var sTok: int64 := self.cur;
+    self.Advance();
+    var tn: int64 := self._deklTyp(sTok);
+    var et: int64 := 0 - 1;
+    var groesse: int64 := 0 - 1;
+    if (tn >= 0 && self.NKind(tn) == NK_TYPE_ARRAY) {
+      et := self.NChild0(tn);
+    } else if (tn >= 0 && self.NKind(tn) == NK_TYPE_ARRAY_FIXED) {
+      et := self.NChild0(tn);
+      groesse := self.NChild1(tn);
+    }
+    if (et < 0 || self.NKind(et) == NK_TYPE_ARRAY || self.NKind(et) == NK_TYPE_ARRAY_FIXED) {
+      self._err("for ... in erwartet einen Bereich a..b, `a downto b`, range(...) oder eine zuvor in dieser Datei deklarierte Variable vom Typ T[N] oder array<T> mit Elementtyp, eindimensional (#3172)"c);
+      return self._alloc(NK_BLOCK, ti);
+    }
+    self.Match(TK_DO);
+    var von: int64 := self.cur;
+    var body: int64 := self.ParseBlock();
+    self._rumpfPruefen(von, self.cur, sTok, 0 - 1, 0);
+    // Index heisst wie der Text des Schleifenkopfs.
+    var lauf: int64 := self._synBereich(NK_IDENT, ti, varTok - 1, sTok);
+    if (groesse < 0) { groesse := self._synRuf(ti, "len"c, self._synIdent(ti, sTok), 0 - 1, 0 - 1); }
+    var ix: int64 := self._alloc(NK_INDEX, ti);
+    self._sc0(ix, self._synIdent(ti, sTok));
+    self._sc1(ix, self._synBereich(NK_IDENT, ti, varTok - 1, sTok));
+    var d: int64 := self._synVar(ti, varTok, et, ix);
+    self._sn(d, self.NChild0(body));
+    self._sc0(body, d);
+    return self._synSchleife(ti, lauf, groesse, body);
+  }
+
+  fn _parseForMap(ti: int64, kTok: int64): int64 {
+    self.Advance();   // ','
+    var vTok: int64 := self.cur;
+    self.Expect(TK_IDENT);
+    self.Expect(TK_IN);
+    var mTok: int64 := self.cur;
+    self.Expect(TK_IDENT);
+    if (self._gtSeq(self.src + self._tokOff(kTok), self._tokLen(kTok), self.src + self._tokOff(vTok), self._tokLen(vTok)) != 0) {
+      self._err("for k, v in m: die beiden Schleifenvariablen brauchen verschiedene Namen (#2831)"c);
+    }
+    var tn: int64 := self._deklTyp(mTok);
+    if (self._istTyp(tn, "Map"c, 3) == 0 || self.NChild0(tn) < 0 || self.NChild1(tn) < 0) {
+      self._err("for k, v in m: m muss eine zuvor in dieser Datei deklarierte Variable vom Typ Map<K,V> sein; Index und Wert eines Arrays gibt es nicht (#2831)"c);
+      return self._alloc(NK_BLOCK, ti);
+    }
+    self.Match(TK_DO);
+    var von: int64 := self.cur;
+    var body: int64 := self.ParseBlock();
+    self._rumpfPruefen(von, self.cur, mTok, kTok, 1);
+    self.mapopsNoetig := 1;
+    var lauf: int64 := self._synBereich(NK_IDENT, ti, kTok - 1, mTok);
+    var kRuf: int64 := self._synRuf(ti, "_lyx_map_key"c, self._synMapZahl(ti, mTok),
+                                    self._synBereich(NK_IDENT, ti, kTok - 1, mTok), 0 - 1);
+    var dk: int64 := self._synVar(ti, kTok, self.NChild0(tn), self._synCast(ti, kRuf, self.NChild0(tn)));
+    var ix: int64 := self._alloc(NK_INDEX, ti);
+    self._sc0(ix, self._synIdent(ti, mTok));
+    self._sc1(ix, self._synIdent(ti, kTok));
+    var dv: int64 := self._synVar(ti, vTok, self.NChild1(tn), ix);
+    self._sn(dk, dv);
+    self._sn(dv, self.NChild0(body));
+    self._sc0(body, dk);
+    var wenn: int64 := self._alloc(NK_IF, ti);
+    self._sc0(wenn, self._synRuf(ti, "_lyx_map_used"c, self._synMapZahl(ti, mTok),
+                                 self._synBereich(NK_IDENT, ti, kTok - 1, mTok), 0 - 1));
+    self._sc1(wenn, body);
+    var aussen: int64 := self._alloc(NK_BLOCK, ti);
+    self._sc0(aussen, wenn);
+    var stop: int64 := self._synRuf(ti, "_lyx_map_cap"c, self._synMapZahl(ti, mTok), 0 - 1, 0 - 1);
+    return self._synSchleife(ti, lauf, stop, aussen);
+  }
+
+  // `delete m[k];` -- `delete` ist weich: erkannt nur vor zwei Namen/`[`.
+  fn _parseDelete(): int64 {
+    var ti: int64 := self.cur;
+    self.Advance();
+    var mTok: int64 := self.cur;
+    self.Expect(TK_IDENT);
+    self.Expect(TK_LBRACK);
+    var key: int64 := self.ParseExpr();
+    self.Expect(TK_RBRACK);
+    self.Match(TK_SEMI);
+    var tn: int64 := self._deklTyp(mTok);
+    if (self._istTyp(tn, "Map"c, 3) == 0 || self.NChild0(tn) < 0) {
+      self._err("delete m[k]: m muss eine zuvor in dieser Datei deklarierte Variable vom Typ Map<K,V> sein (#2831)"c);
+      return self._alloc(NK_BLOCK, ti);
+    }
+    self.mapopsNoetig := 1;
+    // `var <delete m>: K := k` -- sema prueft damit den Schluesseltyp.
+    var dk: int64 := self._synBereich(NK_VAR_DECL, ti, mTok - 1, mTok);
+    self._sc0(dk, self.NChild0(tn));
+    self._sc1(dk, key);
+    var str: int64 := self._istTyp(self.NChild0(tn), "pchar"c, 5);
+    var kz: int64 := self._synCast(ti, self._synBereich(NK_IDENT, ti, mTok - 1, mTok),
+                                   self._synName(NK_TYPE_NAME, ti, "int64"c));
+    var ruf: int64 := self._synRuf(ti, "_lyx_map_delete"c, self._synMapZahl(ti, mTok), kz, self._synZahl(ti, str));
+    var st: int64 := self._alloc(NK_EXPR_STMT, ti);
+    self._sc0(st, ruf);
+    self._sn(dk, st);
+    var b: int64 := self._alloc(NK_BLOCK, ti);
+    self._sc0(b, dk);
+    return b;
+  }
+
   fn _parseFor(): int64 {
     var ti: int64 := self.cur;
     self.Advance();
     var varTok: int64 := self.cur;
     self.Expect(TK_IDENT);
+
+    // #3172/#2831: `for x in S` (Array) und `for k, v in m` (Map).
+    if (self.Check(TK_COMMA) != 0) { return self._parseForMap(ti, varTok); }
+    if (self.Check(TK_IN) != 0 && self.TokKind(self.cur + 1) == TK_IDENT
+        && (self.TokKind(self.cur + 2) == TK_LBRACE || self.TokKind(self.cur + 2) == TK_DO)) {
+      return self._parseForArray(ti, varTok);
+    }
 
     // WP-1.1-A: for i in range([start,] stop) { }
     if (self.Check(TK_IN) != 0 && self._isSoftKw(self.cur + 1, "range"c) != 0) {
@@ -4382,6 +4671,7 @@ pub type Parser = class {
       return self._alloc(NK_BLOCK, ti);
     }
     self.blockDepth += 1;
+    var deklMarke: int64 := self.deklN;
     self.Expect(TK_LBRACE);
     var n: int64 := self._alloc(NK_BLOCK, ti);
     var head: int64 := -1;
@@ -4396,13 +4686,17 @@ pub type Parser = class {
         var azN: int64 := self.cur;
         var annoF: int64 := self._parseNestedFnAnnos();
         self._annoZiel(azN, AZ_NESTED);   // #3706
+        var dmA: int64 := self.deklN;
         var afnode: int64 := self.ParseNestedFuncAnno(annoF);
+        self.deklN := dmA;
         if (afnode >= 0) {
           if (head == -1) { head := afnode; tail := afnode; }
           else { self._sn(tail, afnode); tail := afnode; }
         }
       } else if (self.Check(TK_FN) != 0) {
+        var dmF: int64 := self.deklN;
         var fnode: int64 := self.ParseNestedFunc();
+        self.deklN := dmF;
         if (fnode >= 0) {
           if (head == -1) { head := fnode; tail := fnode; }
           else { self._sn(tail, fnode); tail := fnode; }
@@ -4416,6 +4710,8 @@ pub type Parser = class {
     self.Expect(TK_RBRACE);
     self._sc0(n, head);
     self.blockDepth -= 1;
+    self.deklN := deklMarke;
+    if (self.blockDepth == 0) { self._paramsVergessen(); }
     return n;
   }
 
@@ -4967,6 +5263,7 @@ pub type Parser = class {
     self._typAusNew(n);
     self._typAusArrayLit(n);
     self._pruefeParallelOhneInit(n);
+    self._merkDekl(n);
     self.Match(TK_SEMI);
     return n;
   }
@@ -5025,6 +5322,7 @@ pub type Parser = class {
     if (self.Match(TK_ASSIGN) != 0) { self._sc1(n, self.ParseExpr()); }
     else if (self.Match(TK_EQ1) != 0) { self._sc1(n, self.ParseExpr()); }
     self._pruefeParallelOhneInit(n);
+    self._merkDekl(n);
     self.Match(TK_SEMI);
     return n;
   }
@@ -5061,6 +5359,7 @@ pub type Parser = class {
     self._typAusNew(n);
     self._typAusArrayLit(n);
     self._pruefeParallelOhneInit(n);
+    self._merkDekl(n);
     self.Match(TK_SEMI);
     return n;
   }
@@ -5154,6 +5453,7 @@ pub type Parser = class {
     }
     var n: int64 := self._alloc(NK_PARAM, ti);
     self._ssv(n, self._tokOff(nameTok), self._tokLen(nameTok));
+    self._merkDekl(n);
     self.Expect(TK_COLON);
     self._sc0(n, self.ParseType());
     var pflags: int64 := 0;
@@ -5170,6 +5470,7 @@ pub type Parser = class {
   }
 
   fn _parseParamList(): int64 {
+    if (self.blockDepth == 0) { self._paramsVergessen(); }
     if (self.Check(TK_RPAREN) != 0) { return -1; }
     var head: int64 := self._parseParam();
     var tail: int64 := head;
@@ -9326,6 +9627,12 @@ pub type Parser = class {
     if (self.hadError != 0) { return head; }
     self._arrayAliaseEinsetzen();   // #3512 -- vor _gtExpand: Vorlagen werden schon ersetzt geklont
     var gtKopf: int64 := self._gtExpand(head);   // #2134
+    // #2831: die Helfer fuer Map-Schleife und `delete` mitbringen.
+    if (self.mapopsNoetig != 0 && gtKopf >= 0) {
+      var im: int64 := self._synName(NK_IMPORT, 0, "std.mapops"c);
+      self._sn(im, gtKopf);
+      gtKopf := im;
+    }
     self.rootHead := gtKopf;                      // #3160
     return gtKopf;
   }
