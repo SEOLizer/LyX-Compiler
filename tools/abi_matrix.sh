@@ -67,12 +67,6 @@ bekannt() { # "ziel weg signatur" klasse detail
     *" struct-c-cb "*) echo "#3553-callback-struct" ;;
     # arm64/riscv nehmen Struct-Exporte an (x86 weist sie ab, #2124)
     "arm64 struct-c-so "*|"riscv struct-c-so "*) { [ $((feld|absturz)) = 1 ] || [[ $d == *";pos=ret.f"* ]]; } && echo "#3555-shared-struct" ;;
-    # Vorgabewerte einer importierten Funktion mit mehr als sechs Argumenten:
-    # zwei Fehlerbilder (alles verschoben bzw. erst hinten falsch)
-    "x86 modul-vorgabe "*|"win64 modul-vorgabe "*)
-      case $d in "pos=0 "*) echo "#3556-modul-vorgabe-verschoben" ;;
-        "pos="[0-9]" "*|"pos="1[0-9]" "*) [[ $d =~ ^pos=([0-9]+) ]] && [ ${BASH_REMATCH[1]} -ge 6 ] && echo "#3557-modul-vorgabe-hinten" ;;
-        *) return 1 ;; esac ;;
     # LP64: uint32 gehoert vorzeichenerweitert ins Register. erwartet==bekam,
     # weil gcc sich auf die Erweiterung verlaesst und nur der Vergleich kippt.
     # #3558: lyx-c ist behoben (Parameter sign-erweitert); c-so-Rueckgabe offen.
@@ -84,8 +78,8 @@ bekannt() { # "ziel weg signatur" klasse detail
 # Zeile : Ziele : Weg — fuer die Meldung ungenutzter Zeilen
 TAGS=("#3554-win64-callback:win64:c-cb" "#3552-callback-float:x86 arm64 riscv:c-cb"
   "#3551-ffi-struct:x86 arm64 riscv win64:struct" "#3553-callback-struct:x86 arm64 riscv win64:struct"
-  "#3555-shared-struct:arm64 riscv:struct" "#3556-modul-vorgabe-verschoben:x86 win64:modul"
-  "#3557-modul-vorgabe-hinten:x86 win64:modul" "#3558-riscv-uint32:riscv:c-so")
+  "#3555-shared-struct:arm64 riscv:struct"
+  "#3558-riscv-uint32:riscv:c-so")
 
 # ── Erzeuger ──────────────────────────────────────────────────────────────
 rnd() { Z=$(( (Z * 1103515245 + 12345) & 0x7fffffff )); R=$(( (Z >> 16) % $1 )); }
