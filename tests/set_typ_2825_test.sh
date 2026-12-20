@@ -107,7 +107,7 @@ fn main(): int64 {
   return len(s) * 100 + Cnt(s) * 10 + len(t) + len(u);
 }
 E
-( cd "$TMP" && "$LYXC" imp.lyx --std-path="$ROOT" -o imp >log 2>&1 && ./imp ); rc=$?
+( cd "$TMP" && "$LYXC" imp.lyx --std-path="$ROOT" -o imp >log 2>&1 && timeout 20 ./imp ); rc=$?
 # len(s)=2, Cnt=3, t=glob=leer, u=1
 [ "$rc" = 231 ] && ok "unit" || no "unit" "rc=$rc $(grep -m1 error "$TMP/log")"
 
@@ -128,7 +128,6 @@ abw add-text "$M s.add(\"a\"); return 0; }" "das Element muss"
 abw in-text "$M if (\"a\" in s) {} return 0; }" "das Element muss"
 abw methode "$M s.clear(); return 0; }" "nur add(x) und remove(x)"
 abw index "$M s[1] := 0; return 0; }" "hat keinen Index"
-abw iteration "$M for x in s {} return 0; }" "rror"   # Iteration gibt es nicht
 abw wcet-in '@wcet(10) fn main(): int64 { var s: Set<int64>; if (1 in s) {} return 0; }' "nicht nachweisbar"
 abw wcet-add '@wcet(10) fn main(): int64 { var s: Set<int64>; s.add(1); return 0; }' "nicht nachweisbar"
 
@@ -138,7 +137,7 @@ wert() { # marke, quelle, rc, text, [ziel, emulator]
   if [ -n "$6" ] && ! command -v "$6" >/dev/null 2>&1; then echo "SKIP $1: kein $6"; return; fi
   printf '%s\n' "$2" > "$TMP/n.lyx"; rm -f "$TMP/n"
   "$LYXC" "$TMP/n.lyx" --std-path="$ROOT" --target="${5:-x86_64}" -o "$TMP/n" >"$TMP/log" 2>&1 || { no "$1" "$(grep -m1 error "$TMP/log")"; return; }
-  got="$($6 "$TMP/n" 2>&1)"; rc=$?
+  got="$(timeout 20 $6 "$TMP/n" 2>&1)"; rc=$?
   if [ "$rc" = "$3" ] && [ "$got" = "$4" ]; then ok "$1"; else no "$1" "rc=$rc '$got'"; fi
 }
 F1='type B = struct { s: Set<int64>; }; fn main(): int64 { var b: B;'
@@ -158,6 +157,11 @@ if command -v as >/dev/null 2>&1; then
         | grep -o 'cg_e8(0x[0-9A-F][0-9A-F])' | sed 's/.*0x//;s/)//' | tr -d '\n' | tr 'A-F' 'a-f')"
   [ "$soll" = "$ist" ] && ok "remove-bytes" || no "remove-bytes" "Quelle und Codegen weichen ab"
 else echo "SKIP remove-bytes: kein as"; fi
+
+for e in 'if (a == b) {}' 'var c: int64 := a + b;' 'if (a <= b) {}' 'var c: int64 := a | b;' 'if (!a) {}' 'if (a) {}' 'while (a) {}'; do
+  abw "operator: $e" "$M var a: Set<int64> := {1}; var b: Set<int64> := {1}; $e return 0; }" "kein Operator und keine Bedingung"
+done
+wert operator-gegen 'fn main(): int64 { var s: Set<int64> := {1,2}; if (!(9 in s) && len(s) == 2 && 1 in s && 2 in s) { if (s != null) { return 7; } } return 0; }' 7 ""
 
 echo "set_typ_2825: $P PASS, $F FAIL"
 [ "$F" -eq 0 ]

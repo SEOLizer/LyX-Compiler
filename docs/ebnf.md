@@ -959,11 +959,15 @@ SetType             = "Set" "<" Type ">" ;
    zaehlen einmal. `var s := {a, b};` ist ebenfalls eine Menge.
    OPERATIONEN: `x in s` (bool), `s.add(x)` (true, wenn x neu war), `s.remove(x)` (true, wenn x
    enthalten war), `len(s)`. Kein Index `s[x]`, keine Iteration, keine
-   Vereinigung/Schnitt/Differenz/Teilmenge.
+   Vereinigung/Schnitt/Differenz/Teilmenge. Operatoren auf einer Menge und eine
+   Menge als Bedingung werden abgewiesen; erlaubt ist `== null` / `!= null`.
+   Zuweisung und Parameteruebergabe teilen dieselbe Menge (Referenz, wie Map).
    LAUFZEIT: Hashtabelle wie Map (mmap, waechst bei 3/4, schrumpft nicht).
    `add`, `remove` und `in` sind in `@wcet`-Funktionen abgewiesen.
-   ZIELE: x86-64, arm64, riscv64, wasm32, win64 ausgefuehrt; i386/arm32 haben
-   keine Map-Laufzeit und brechen laut ab.
+   ZIELE: ausgefuehrt auf x86-64, arm64, riscv64, wasm32, win64. Uebersetzt,
+   nicht ausgefuehrt: windows-arm64, macOS, android-arm64, lyxos, lyxos-kernel.
+   Laut abgewiesen: i386, arm32 (keine Map-Laufzeit), arm_cm, esp32 (kein
+   alloc), android-x86_64 ohne --shared, stablehlo/mlir.
    GRENZEN: eine Menge als Feld eines Structs/einer Klasse oder als
    Array-Element muss vor dem ersten Zugriff zugewiesen werden; sonst bricht
    `add`/`remove`/`len`/`in` mit "Set<T> nicht initialisiert" ab. Kein `?.`;
