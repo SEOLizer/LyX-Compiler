@@ -1586,6 +1586,8 @@ pub type Codegen = class {
   fnWertFnCap:           int64;
   curFnRetFnWert:        int64;   // 1 = die gerade erzeugte Funktion gibt einen Funktionswert zurueck
   satzLocalJe:           int64;   // 1 = irgendein Local wurde schon als Satz vermerkt (Abkuerzung)
+  satzPlatzJe:           int64;   // #3171: 1 = es gibt ein `closure`-Feld oder -Array (Abkuerzung)
+  satzPlatzAktiv:        int64;   // #3171: Knoten, dessen Laden gerade erzeugt wird
   // #2245: 1 = diese Funktion traegt einen Stack-Canary. Gesetzt VOR dem
   // Prolog aus cg_funcBrauchtCanary(ni); Prolog und Epilog lesen dasselbe
   // Feld — die beiden muessen uebereinstimmen, sonst prueft der Epilog einen
@@ -4976,6 +4978,61 @@ pub type Codegen = class {
     return 1;
   }
 
+  // #3171: Ist der Typknoten `closure(...)`? (Feld: Bit5 der Feldflags.)
+  fn cg_typIstSatzTyp(tn: int64): int64 {
+    if (tn >= 0 && self.cg_nkind(tn) == CGN_FN_PTR_NODE && (self.cg_nival(tn) & 2) != 0) {
+      self.satzPlatzJe := 1;
+      return 1;
+    }
+    return 0;
+  }
+
+  // #3171: Feld oder Element, das einen Satz haelt (`closure` in Struct, Klasse
+  // oder `[N]closure`-Local; localIsFnPtr == 3). Wie _clSatzPlatz (ir_lower).
+  fn cg_istSatzPlatz(ni: int64): int64 {
+    if (self.satzPlatzJe == 0 || ni < 0) { return 0; }
+    var k: int64 := self.cg_nkind(ni);
+    if (k == CGN_FIELD) {
+      var ci: int64 := self.cg_objClassIdx(self.cg_nc0(ni));
+      return (self.cg_getFieldBigEndian(ci, self.cg_nsval(ni), self.cg_nslen(ni)) >> 5) & 1;
+    }
+    if (k == CGN_INDEX) {
+      var b: int64 := self.cg_nc0(ni);
+      if (b < 0 || self.cg_nkind(b) != CGN_IDENT) { return 0; }
+      var li: int64 := self.cg_findLocalIdx(self.cg_nsval(b), self.cg_nslen(b));
+      if (li < 0) { li := self.cg_capOuterIdx(self.cg_nsval(b), self.cg_nslen(b)); }
+      if (li >= 0 && peek8(self.localIsFnPtr + li) == 3) { return 1; }
+    }
+    return 0;
+  }
+
+  // #3171: rax = geladener Satz; 0 = nie belegt -> laut statt SIGSEGV.
+  fn cg_emitSatzLeerPruefen() {
+    self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);                     // test rax, rax
+    self.cg_e8(0x0F); self.cg_e8(0x85);                                       // jnz .ok
+    var jOk: int64 := self.codeLen;
+    self.cg_e32(0);
+    var msgOff: int64 := self.cg_emitCStrData("Laufzeitfehler: unbelegtes closure-Feld/-Element gelesen (#3171)\n"c);
+    self.cg_emitLeaRdiData(msgOff);
+    self.cg_emitPanicBody();
+    poke32(self.code + jOk, self.codeLen - jOk - 4);
+  }
+
+  // #3171: Aufruf ueber einen Satz aus einem Feld/Element. Der Satz wandert in
+  // ein verdecktes Local (eintrittsfest), dann gilt derselbe Weg wie beim
+  // Satz-Local (cg_genFnWertRuf).
+  fn cg_genPlatzRuf(platz: int64, argNode: int64, sret: int64) {
+    var saved: int64 := self.localCount;
+    self.satzKontext := 1;
+    self.cg_genExpr(platz);
+    var idx: int64 := self.localCount;
+    var unused: int64 := self.cg_addLocal("__clruf"c, 7);
+    var off: int64 := peek64(self.locals + idx * CG_LOCAL_SZ + CG_LOCAL_OFF_RBPOFF);
+    self.cg_storeRax(off);
+    self.cg_genFnWertRuf(argNode, 0, off, 2, sret);
+    self.localCount := saved;
+  }
+
   fn cg_hatClosureParam(fni: int64): int64 {
     var p: int64 := self.cg_nc0(fni);
     while (p >= 0) {
@@ -5250,6 +5307,7 @@ pub type Codegen = class {
   fn cg_istSatzWert(ni: int64): int64 {
     if (ni < 0) { return 0; }
     var k: int64 := self.cg_nkind(ni);
+    if (k == CGN_FIELD || k == CGN_INDEX) { return self.cg_istSatzPlatz(ni); }   // #3171
     if (k == CGN_IDENT) {
       if (self.satzLocalJe == 0) { return 0; }
       var idx: int64 := self.cg_findLocalIdx(self.cg_nsval(ni), self.cg_nslen(ni));
@@ -16256,7 +16314,7 @@ pub type Codegen = class {
       // #1513: Bit4 = Struct als Feld, liegt inline (gilt auch in Klassen).
       var inlStr: int64 := 0;
       if (inlN == 0 && self.cg_typeIstInlineStruct(ftypeNode) != 0) { inlStr := 1; }
-      poke64(fb + CG_CFIELD_OFF_FLAGS, beFlag | (tWidth << 8) | (isMth << 1) | (self.cg_typeIsSignedNarrow(ftypeNode) << 2) | (inlBit << 3) | (inlStr << 4) | (inlM << 16));
+      poke64(fb + CG_CFIELD_OFF_FLAGS, beFlag | (tWidth << 8) | (isMth << 1) | (self.cg_typeIsSignedNarrow(ftypeNode) << 2) | (inlBit << 3) | (inlStr << 4) | (self.cg_typIstSatzTyp(ftypeNode) << 5) | (inlM << 16));
       // #1052: ein inline `[N]T`-Feld belegt N * Elementbreite, nicht 8 Byte.
       // Ohne das ueberlappte das Folgefeld die Arraydaten.
       // #3588: `[N][M]T` belegt N * M * Elementbreite.
@@ -16655,7 +16713,7 @@ pub type Codegen = class {
       // #1513: Bit4 = das Feld ist selbst ein Struct und liegt inline.
       var inlStr2: int64 := 0;
       if (inlN2 == 0 && self.cg_typeIstInlineStruct(ftypeNode) != 0) { inlStr2 := 1; }
-      poke64(fb + CG_CFIELD_OFF_FLAGS, beFlag2 | (tWidth2 << 8) | (isMth2 << 1) | (self.cg_typeIsSignedNarrow(ftypeNode) << 2) | (inlBit2 << 3) | (inlStr2 << 4) | (inlM2 << 16));
+      poke64(fb + CG_CFIELD_OFF_FLAGS, beFlag2 | (tWidth2 << 8) | (isMth2 << 1) | (self.cg_typeIsSignedNarrow(ftypeNode) << 2) | (inlBit2 << 3) | (inlStr2 << 4) | (self.cg_typIstSatzTyp(ftypeNode) << 5) | (inlM2 << 16));
       // WP-4.1-A: field stride
       // #1052: inline `[N]T` belegt N * Elementbreite — auch ungepackt.
       var breite2: int64 := 8;
@@ -20036,6 +20094,20 @@ pub type Codegen = class {
       }
     }
 
+    // #3171: Satz aus Feld/Element laden, auf 0 pruefen, ggf. auspacken.
+    if (self.satzPlatzJe != 0 && (k == CGN_FIELD || k == CGN_INDEX) && self.satzPlatzAktiv != ni
+        && self.cg_istSatzPlatz(ni) != 0) {
+      var platzGew: int64 := self.satzKontext;
+      self.satzKontext := 0;
+      var alt: int64 := self.satzPlatzAktiv;
+      self.satzPlatzAktiv := ni;
+      self.cg_genExpr(ni);
+      self.satzPlatzAktiv := alt;
+      self.cg_emitSatzLeerPruefen();
+      if (platzGew == 0) { self.cg_emitSatzAuspacken(); }
+      return;
+    }
+
     if (k == CGN_STRUCT_LIT) { self.cg_genStructLit(ni); return; }   // #2826
 
     if (k == CGN_ALS_SATZ) {
@@ -20770,6 +20842,10 @@ pub type Codegen = class {
             exit(1);
           }
         }
+      }
+      if (self.cg_istSatzPlatz(cpBasis) != 0) {   // #3171
+        self.cg_genPlatzRuf(cpBasis, self.cg_nc1(ni), 0);
+        return;
       }
       // #2084: sechs Register, Rest Stapel — wie beim direkten Aufruf.
       var cpN: int64 := self.cg_argAnzahl(self.cg_nc1(ni));
@@ -24467,6 +24543,11 @@ pub type Codegen = class {
       var fpClassIdx: int64 := self.cg_objClassIdx(fpObj);
       if (fpClassIdx >= 0) {
         var fpOff: int64 := self.cg_findField(fpClassIdx, fname, fnlen);
+        if (fpOff >= 0 && ((self.cg_getFieldBigEndian(fpClassIdx, fname, fnlen) >> 5) & 1) != 0) {   // #3171
+          var feld: int64 := self.cg_synKnoten(CGN_FIELD, fpObj, 0 - 1, (fname as int64) - (self.pSrc as int64), fnlen);
+          self.cg_genPlatzRuf(feld, argNode, self.cg_feldRetStructBytes(fpClassIdx, fname, fnlen));
+          return;
+        }
         if (fpOff >= 0 && self.cg_fieldIsMethodType(fpClassIdx, fname, fnlen) != 0) {
           // B2: fat-call. Feld = Pointer auf heap-{code,data}. self=data→rdi (wie Methode),
           // explizite Args→rsi,rdx,... call code. argNode = cg_nc1 (isMethod==1).
@@ -29393,6 +29474,16 @@ pub type Codegen = class {
           "als Wert einer Variablen mit `fn(...)`-Typ"c);
         }
       }
+      // #3171: `var a: [N]closure(..)` -- die Elemente halten Saetze.
+      if (typeNode >= 0 && self.cg_arrayFixedCount(typeNode) > 0
+          && self.cg_typIstSatzTyp(self.cg_nc0(typeNode)) != 0) {
+        poke8(self.localIsFnPtr + localIdx, 3);
+        self.satzLocalJe := 1;
+        if (self.cg_nc1(ni) >= 0 || self.cg_fnPtrRetStructBytes(self.cg_nc0(typeNode)) > 0) {
+          EPrintStrLn("codegen error: `[N]closure`-Array ohne Initialisierer und ohne Struct-Rueckgabe (#3171)"c);
+          exit(1);
+        }
+      }
       // #1249: `var f := fn(x: int64): int64 { … };` OHNE Typangabe. Faengt das
       // Lambda nichts ein, ist sein Wert seit 1.0.16I die blanke Codeadresse —
       // dann muss auch der Aufruf ueber diesen Namen duenn sein.
@@ -30109,6 +30200,7 @@ pub type Codegen = class {
           if (cl3Idx < 0) { cl3Idx := self.cg_capOuterIdx(self.cg_nsval(lhs), self.cg_nslen(lhs)); }
           if (cl3Idx >= 0 && peek8(self.localIsFnPtr + cl3Idx) == 2) { cl3Satz := 1; }
         }
+        if (self.cg_istSatzPlatz(lhs) != 0) { cl3Satz := 1; }   // #3171
         if (cl3Satz == 0) {
           self.cg_rejectCapturingClosure(rhs, "als Wert einer Zuweisung an ein Ziel mit `fn(...)`-Typ (Variable, Feld, Element, #3170)"c);
         }
@@ -30289,8 +30381,9 @@ pub type Codegen = class {
           } else {
             self.cg_storeRax(off);
           }
-        } else if (self.closureEnvPtrOff != 0) {
-          // WP-02: closure inner fn — write back to env buffer
+        } else if (self.closureEnvPtrOff != 0 && self.cg_findClosureCap(name, nlen) >= 0) {
+          // WP-02: closure inner fn — write back to env buffer. Nur fuer
+          // Erfassungen: eine Modulvariable faellt in den Zweig darunter (#3171).
           var capIdx2: int64 := self.cg_findClosureCap(name, nlen);
           if (capIdx2 >= 0) {
             // push rax (rhs value)
@@ -30343,7 +30436,10 @@ pub type Codegen = class {
         var fieldLen:  int64 := self.cg_nslen(lhs);
         var classIdx: int64 := self.cg_objClassIdx(obj);
         // B2: method-typed Feld + RHS = method-Referenz (obj2.Method) → fat pointer {code,data}.
-        if (classIdx >= 0 && self.cg_nkind(rhs) == CGN_FIELD
+        if (self.cg_istSatzPlatz(lhs) != 0) {   // #3171: Feld haelt einen Satz
+          if (self.cg_isMethodRefExpr(rhs) != 0) { self.cg_genMethodTypedValue(rhs); }
+          else { self.cg_genAlsSatz(rhs); }
+        } else if (classIdx >= 0 && self.cg_nkind(rhs) == CGN_FIELD
             && self.cg_fieldIsMethodType(classIdx, fieldName, fieldLen) != 0) {
           self.cg_genMethodRef(rhs);
         } else {
@@ -30495,8 +30591,13 @@ pub type Codegen = class {
 
       } else if (self.cg_nkind(lhs) == CGN_INDEX) {
         // arr[i] := rhs — three-way dispatch (same as CGN_INDEX read)
+        if (self.cg_istSatzPlatz(lhs) != 0) {   // #3171: `[N]closure`-Element
+          if (self.cg_isMethodRefExpr(rhs) != 0) { self.cg_genMethodTypedValue(rhs); }
+          else { self.cg_genAlsSatz(rhs); }
+        } else {
         self.cg_genExpr(rhs);              // rax = value
         if (self.cg_nkind(rhs) != CGN_LIT_NULL) { self.cg_emitElemWertKopie(self.cg_nc0(lhs)); }
+        }
         // #3421: `v.f[0] := 2` an ein f32-/f64-Feldelement: die Ganzzahl muss erst nach
         // f64 (der Speicherweg wandelt f64 -> f32, siehe cvtsd2ss unten); sonst
         // landete ihr Bitmuster als denormale Zahl im Feld. Dieselbe Abgrenzung
@@ -42403,6 +42504,7 @@ pub type Codegen = class {
     self.capErzCount           := 0;
     self.localBase             := 0;
     self.satzKontext           := 0;               // #2133
+    self.satzPlatzJe := 0; self.satzPlatzAktiv := 0 - 1;   // #3171
     self.fnWertFnCap           := 16;
     self.fnWertFnList          := alloc(self.fnWertFnCap * CG_FW_SZ);   // cg_registerFnWertKandidat
     self.fnWertFnCount         := 0;

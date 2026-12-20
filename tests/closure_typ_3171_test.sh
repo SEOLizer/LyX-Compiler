@@ -102,6 +102,73 @@ for ziel in x86_64 arm64 riscv64; do
   [ "$ist" = "1012 1004 11 2 14 8" ] || fail "$ziel: Methoden '$ist'"
 done
 
+# Struct-/Klassenfeld und `[N]closure`-Element (Rest von #3171). Gezaehlt wird
+# ueber eine Modulvariable, die der Rumpf schreibt (der Seiteneffekt belegt
+# zugleich: ein einfangendes Lambda darf Modulvariablen schreiben).
+cat > "$TMP/flib.lyx" <<'LYX'
+unit flib;
+pub type Cb = struct { g: closure(int64): int64; };
+pub type Box = class { h: closure(int64): int64; };
+pub fn Ruf(c: Cb, v: int64): int64 { return c.g(v); }
+LYX
+cat > "$TMP/f.lyx" <<'LYX'
+import flib;
+type S = struct { g: closure(int64): int64; };
+type K = class { h: closure(int64): int64; f: int64; fn Ruf(v: int64): int64 { return self.h(v); } };
+var zaehl: int64 := 0;
+fn dbl(x: int64): int64 { return x*2; }
+fn Mach(n: int64): closure(int64): int64 { return fn(x: int64): int64 { zaehl := zaehl + 1; return x + n; }; }
+fn W(g: closure(int64): int64, v: int64): int64 { return g(v); }
+fn Stoer(a: int64): int64 { var b: int64[64]; var i: int64 := 0; while (i < 64) { b[i] := a + i; i := i + 1; } return b[63]; }
+fn FuelleS(): S { var s: S; s.g := Mach(10); return s; }
+fn zahl(v: int64) { PrintInt(v); PrintStr(" "); }
+fn main(): int64 {
+  var s: S; var t: S;
+  s.g := Mach(10); t.g := Mach(100);
+  zahl(s.g(5)); zahl(t.g(5)); zahl(s.g(5));
+  var x: int64 := Stoer(1) + Stoer(2);
+  zahl(s.g(5));
+  var f := s.g; zahl(f(1));
+  zahl(W(s.g, 2));
+  t.g := s.g; zahl(t.g(3));
+  s.g := dbl; zahl(s.g(4)); zahl(W(s.g, 4));
+  var off := 7;
+  s.g := fn(x: int64): int64 { return x + off; }; zahl(s.g(1));
+  var r: S := FuelleS(); zahl(r.g(2));
+  var k := new K(); k.h := Mach(1000); zahl(k.h(1)); zahl(k.Ruf(2));
+  var a: [3]closure(int64): int64;
+  a[0] := Mach(10); a[1] := Mach(100); a[2] := dbl;
+  var i: int64 := 0;
+  while (i < 3) { zahl(a[i](5)); i := i + 1; }
+  zahl(W(a[0], 1)); var e := a[1]; zahl(e(1));
+  var u := fn(v: int64): int64 { return a[2](v) + s.g(v); }; zahl(u(1));
+  var p: fn(int64): int64 := a[2]; zahl(p(8));
+  var c: Cb := Cb { g: fn(v: int64): int64 { return v + off; } };
+  zahl(Ruf(c, 1));
+  var b := new Box(); b.h := c.g; zahl(b.h(3));
+  zahl(zaehl);
+  return 0;
+}
+LYX
+FSOLL="15 105 15 15 11 12 13 8 8 8 12 1001 1002 15 105 10 11 101 10 16 8 10 14 "
+printf 'fn main(): int64 { var a: [2]closure(int64): int64; PrintInt(a[1](1)); return 0; }\n' > "$TMP/l1.lyx"
+printf 'type S = struct { g: closure(int64): int64; };\nfn main(): int64 { var s: S; var f := s.g; PrintInt(f(1)); return 0; }\n' > "$TMP/l2.lyx"
+for ziel in x86_64 arm64 riscv64; do
+  q=""; t=""
+  [ $ziel = arm64 ] && { q="${QEMU_ARM64:-qemu-fehlt}"; t=--target=arm64; }
+  [ $ziel = riscv64 ] && { q="${QEMU_RISCV64:-qemu-fehlt}"; t=--target=riscv64; }
+  if [ -n "$q" ] && ! command -v "$q" >/dev/null; then continue; fi
+  if ! (cd "$TMP" && "$LYXC" f.lyx --std-path="$ROOT" -I . $t -o f_$ziel > f_$ziel.log 2>&1); then
+    fail "$ziel: f.lyx uebersetzt nicht: $(grep -im3 error "$TMP/f_$ziel.log")"; continue; fi
+  ist="$(timeout 20 $q "$TMP/f_$ziel")"; rc=$?
+  [ $rc = 0 ] && [ "$ist" = "$FSOLL" ] || fail "$ziel: Feld/Element rc=$rc '$ist'"
+  for l in l1 l2; do   # unbelegt: laut, kein Signal
+    (cd "$TMP" && "$LYXC" $l.lyx --std-path="$ROOT" $t -o $l >$l.log 2>&1) || { fail "$ziel: $l uebersetzt nicht"; continue; }
+    ist="$(timeout 20 $q "$TMP/$l" 2>&1)"; rc=$?
+    [ $rc = 1 ] && case "$ist" in *unbelegtes*) true;; *) false;; esac || fail "$ziel: $l rc=$rc '$ist'"
+  done
+done
+
 # Speicher: 600000 Uebergaben blanker Funktionen duerfen nicht je einen Satz
 # belegen (ein Merkplatz je Stelle). Ohne ihn braucht der Lauf ueber 2 GB.
 cat > "$TMP/m.lyx" <<'LYX'
@@ -146,8 +213,12 @@ weise_ab() { # name, erwartete Meldung, Quelltext
 M='fn main(): int64 { return 0; }'
 weise_ab "Literal an fn(...)" "#1249" 'fn W(g: fn(int64): int64, h: closure(int64): int64): int64 { return g(1); }
 fn main(): int64 { var o := 3; return W(fn(x: int64): int64 { return x+o; }, fn(x: int64): int64 { return x; }); }'
-weise_ab "Feld" "#3171" "type S = struct { g: closure(int64): int64; }; $M"
-weise_ab "Array" "#3171" "fn main(): int64 { var a: array<closure(int64): int64>[2]; return 0; }"
+weise_ab "Array-Feld" "#3171" "type S = struct { g: [2]closure(int64): int64; }; $M"
+weise_ab "Array mit Literal" "#3171" 'fn dbl(x: int64): int64 { return x; }
+fn main(): int64 { var a: [1]closure(int64): int64 := [dbl]; return 0; }'
+weise_ab "Feld fn(...) nimmt kein Einfangen" "#3170" 'type S = struct { g: fn(int64): int64; };
+fn main(): int64 { var s: S; var o := 1; s.g := fn(x: int64): int64 { return x+o; }; return 0; }'
+weise_ab "dynamisches Array" "#3171" "fn main(): int64 { var a: array<closure(int64): int64>[2]; return 0; }"
 weise_ab "Modulvariable" "#3171" "var g: closure(int64): int64; $M"
 weise_ab "Typalias" "#3171" "type C = closure(int64): int64; $M"
 weise_ab "extern" "#3171" "extern fn q(g: closure(int64): int64): int64 link \"libc.so.6\"; $M"

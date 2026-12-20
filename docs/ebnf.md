@@ -980,11 +980,15 @@ ClosureType         = "closure" "(" [ FnPtrParams ] ")" [ ":" Type ] ;
    nackte Adresse (FFI, Tabellen); ein Satz mit Umgebung an `fn(...)` wird
    weiter abgewiesen (Literal beim Uebersetzen, Variable zur Laufzeit).
 
-   ERLAUBT nur an: Parameter einer Funktion oder Methode, lokale Variable,
-   Rueckgabetyp. Alles andere weist die Uebersetzung ab: Struct-/Klassenfeld,
-   Array-Element, Modulvariable, Typalias, `extern fn`, Parameter eines
-   Lambdas oder einer generischen Funktion, Methoden importierter Klassen, die
-   Funktion selbst als Wert.
+   ERLAUBT an: Parameter einer Funktion oder Methode, lokale Variable,
+   Rueckgabetyp, Struct-/Klassenfeld und Element eines lokalen Arrays fester
+   Groesse (`var a: [N]closure(..)`, ohne Initialisierer). Aufruf direkt:
+   `s.g(x)`, `a[i](x)`. Ein nie belegtes Feld/Element zu lesen bricht zur
+   Laufzeit mit Meldung ab. Alles andere weist die Uebersetzung ab:
+   dynamisches Array, Array als Feld, Modulvariable, Typalias, `extern fn`,
+   Parameter eines Lambdas oder einer generischen Funktion, Methoden
+   importierter Klassen, die Funktion selbst als Wert. Eine Methodenreferenz
+   in Feld/Element gibt es nur auf x86-64.
 
    LEBENSDAUER: die Umgebung liegt auf dem Heap, sie ueberlebt die Funktion,
    die sie angelegt hat. Niemand gibt sie frei. EINFANGEN bleibt by value. *)

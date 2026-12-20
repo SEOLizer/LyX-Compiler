@@ -1968,6 +1968,7 @@ pub type IRLower = class {
   // einen Satz liefern (nicht auspacken). clVdSatz: Entscheidung der gerade
   // gesenkten Variablendeklaration (fuer _clVarMerken).
   clSatzKontext: int64; clVdSatz: int64;
+  clPlatzAktiv: int64;   // #3171: Knoten+1, dessen Laden gerade gesenkt wird
   // #2133: Verzeichnis der Deklarationen mit Funktionstyp-Rueckgabe ueber
   // alle Module (_clDeclFnWert), gebaut je Importstand.
   clFwBuf: int64; clFwN: int64; clFwCap: int64; clFwStand: int64;
@@ -3657,10 +3658,29 @@ self.irAliasRuf := 0;
     }
     
     var k: int64 := self.nodeKind(expr);
+    // #3171: `a[i](args)` auf `[N]closure`.
+    if k == NK_CALL_PTR && self._clSatzPlatz(self.nodeC0(expr)) != 0 {
+      self.clSatzKontext := 1;
+      var cpS: int64 := self.lowerExpr(self.nodeC0(expr));
+      return self._clRufSatz(cpS, self.nodeC1(expr), self.allocTemp());
+    }
     if (k == NK_STRUCT_LIT) {   // #2826: wie cg_genStructLit (codegen_x86.lyx)
       var slS: int64 := self.nodeC0(expr);
       while (slS >= 0) { self.lowerStmt(slS); slS := self.nodeNext(slS); }
       return self.lowerExpr(self.nodeC1(expr));
+    }
+
+    // #3171: Satz aus Feld/Element laden, auf 0 pruefen, ggf. auspacken.
+    if (k == NK_FIELD || k == NK_INDEX) && self.clPlatzAktiv != expr + 1 && self._clSatzPlatz(expr) != 0 {
+      var platzGew: int64 := self.clSatzKontext;
+      self.clSatzKontext := 0;
+      var alt: int64 := self.clPlatzAktiv;
+      self.clPlatzAktiv := expr + 1;
+      var sz: int64 := self.lowerExpr(expr);
+      self.clPlatzAktiv := alt;
+      self._clLeerPruefen(sz);
+      if platzGew == 0 { return self._clAuspacken(sz); }
+      return sz;
     }
 
     // #2133: ein Satz {Code, Umgebung} an einer Stelle, die eine Adresse
@@ -6421,6 +6441,14 @@ self.irAliasRuf := 0;
       var fpName: pchar := self.nodeSVal(expr);
       var fpNameL: int64 := self.nodeSLen(expr);
       var fpOff: int64 := self._instanceFieldOffset(mcBaseNode, fpName, fpNameL);
+      if fpOff >= 0 && self._fieldIsClosure(mcBaseNode, fpName, fpNameL) != 0 {   // #3171
+        var cfBase: int64 := self.lowerExpr(mcBaseNode);
+        _irNullPruefe(self, cfBase);
+        var cfS: int64 := self.allocTemp();
+        self.irAddInstrDirect(IRO_LOAD_FIELD, cfS, cfBase, fpOff, 0);
+        self._clLeerPruefen(cfS);
+        return self._clRufSatz(cfS, self.nodeC1(expr), mcDest);
+      }
       if fpOff >= 0 && self._fieldIsMethodType(mcBaseNode, fpName, fpNameL) != 0 {
         // B2 fat-call: p=[base+off]; code=[p+0]; self=data=[p+8]→slot0; Args→slot1..; CALL_INDIRECT.
         var mfBase: int64 := self.lowerExpr(mcBaseNode);
@@ -15795,6 +15823,7 @@ self.irAliasRuf := 0;
         // (wie x86 codegen). 8 Byte/Element (emitLoadIdx/StoreIdx nutzen LSL#3).
         var vdType: int64 := self._genSubst(self.nodeC0(stmt));   // #3527: `var q: T;` im Generic
         if vdType >= 0 && self.nodeKind(vdType) == NK_TYPE_ARRAY_FIXED {
+          if self._clTypIstClosure(self.nodeC0(vdType)) != 0 { self._clArrayMerken(stmt, vdSlot); }   // #3171
           var vdSzNode: int64 := self.nodeC1(vdType);
           var vdN: int64 := 0;
           if vdSzNode >= 0 && self.nodeKind(vdSzNode) == NK_LIT_INT {
@@ -17485,6 +17514,14 @@ self.irAliasRuf := 0;
       // Struct-Feld, Array-Element -- traegt nur eine Adresse; der Aufruf
       // sprang mitten in den Satz (SIGSEGV, keine Meldung). Dieselbe Regel wie
       // bei der Deklaration (_clVarMerken) und beim Argument (_clArgsPruefen).
+      if asgSatz == 0 && self._clSatzPlatz(target) != 0 { asgSatz := 1; }   // #3171
+      // #3171: eine Methodenreferenz traegt self vorn, der IR-Satzaufruf die
+      // Umgebung hinten -- laut statt Sprung ins Leere.
+      if asgSatz != 0 && self.nodeKind(val) == NK_FIELD && self._clSatzPlatz(target) != 0
+         && self._instanceFieldOffset(self.nodeC0(val), self.nodeSVal(val), self.nodeSLen(val)) < 0 {
+        EPrintStrLn("codegen error: Methodenreferenz in einem closure-Feld/-Element ist auf diesem Ziel nicht umgesetzt (#3171)"c);
+        exit(1);
+      }
       if asgSatz == 0 && self.nodeKind(val) == NK_CLOSURE {
         if self._clErfasst(val) > 0 {
           EPrintStrLn("codegen error: einfangendes Lambda als Wert einer Zuweisung an ein Ziel mit `fn(...)`-Typ (Variable, Feld, Element, #3170)"c);
@@ -21782,6 +21819,7 @@ self.irAliasRuf := 0;
           if ls >= 0 {
             typ := self._localTypeNode(np, nl);
             satz := self._clIstFett(ls);   // #2133: Darstellung mitnehmen
+            if satz == 0 && self._clIstArray(ls) != 0 { satz := 2; }   // #3171
           } else if k == NK_IDENT && self._clIstSelf(np, nl) != 0 {
             typ := self.curMethodClassType;
           } else {
@@ -21789,7 +21827,7 @@ self.irAliasRuf := 0;
             if ci < 0 { nimm := 0; }
             else {
               typ := peek64(self.clCapP + ci * 32 + 16);
-              satz := self._clCapSatz(ci);
+              satz := peek64(self.clCapP + ci * 32 + 24);   // 1 Satz, 2 Array (#3171)
             }
           }
         }
@@ -26446,6 +26484,99 @@ self.irAliasRuf := 0;
     return 0;
   }
 
+  // #3171: `var a: [N]closure(..)` -- in clFettBuf mit Versatz 2^32 vermerkt,
+  // damit der Name selbst kein Satz ist.
+  fn _clArrayMerken(stmt: int64, slot: int64) {
+    if self.nodeC1(stmt) >= 0 || self._wertStructBytes(self.nodeC1(self.nodeC0(self.nodeC0(stmt)))) != 0 {
+      EPrintStrLn("codegen error: `[N]closure`-Array ohne Initialisierer und ohne Struct-Rueckgabe (#3171)"c);
+      exit(1);
+    }
+    self._clFettAnhaengen(slot + 4294967296);
+  }
+
+  fn _clIstArray(slot: int64): int64 {
+    if slot < 0 { return 0; }
+    return self._clFettHat(slot + 4294967296);
+  }
+
+  fn _clFettHat(wert: int64): int64 {
+    var i: int64 := 0;
+    while i < self.clFettN {
+      var e: int64 := self.clFettBuf + i * 16;
+      if peek64(e) == self.curFunc && peek64(e + 8) == wert { return 1; }
+      i := i + 1;
+    }
+    return 0;
+  }
+
+  fn _clFettAnhaengen(wert: int64) {
+    if self.clFettCap == 0 {
+      self.clFettCap := 16;
+      self.clFettBuf := alloc(self.clFettCap * 16);
+    }
+    if self.clFettN >= self.clFettCap {
+      var nc: int64 := self.clFettCap * 2;
+      var nb: int64 := alloc(nc * 16);
+      memcpy(nb, self.clFettBuf, self.clFettN * 16);
+      self.clFettBuf := nb; self.clFettCap := nc;
+    }
+    var e: int64 := self.clFettBuf + self.clFettN * 16;
+    poke64(e, self.curFunc); poke64(e + 8, wert);
+    self.clFettN := self.clFettN + 1;
+  }
+
+  // #3171: Ist das Feld `fp` von baseNode vom Typ `closure`? Aufbau wie
+  // _fieldIsMethodType (auch importierte Typen).
+  fn _fieldIsClosure(baseNode: int64, fp: pchar, fl: int64): int64 {
+    var decl: int64 := self._baseClassDecl(baseNode);
+    if decl >= 0 { return self._clTypIstClosure(self._fieldTypeNodeIn(decl, fp, fl)); }
+    var tn: int64 := self._baseTypeNode(baseNode);
+    if tn < 0 { return 0; }
+    var g: int64 := self._tregFind(self.nodeSVal(tn), self.nodeSLen(tn));
+    if g < 0 { return 0; }
+    var sS: pchar := self.src; var sN: int64 := self.nodes; var sC: int64 := self.nodeCount;
+    self.src := peek64(self._tregSrc + g * 8) as pchar;
+    self.nodes := peek64(self._tregNodes + g * 8);
+    self.nodeCount := peek64(self._tregCnt + g * 8);
+    var r: int64 := self._clTypIstClosure(self._fieldTypeNodeIn(peek64(self._tregIdx + g * 8), fp, fl));
+    self.src := sS; self.nodes := sN; self.nodeCount := sC;
+    return r;
+  }
+
+  // #3171: Feld oder Element, das einen Satz haelt. Wie cg_istSatzPlatz (x86).
+  fn _clSatzPlatz(expr: int64): int64 {
+    if expr < 0 { return 0; }
+    var k: int64 := self.nodeKind(expr);
+    if k == NK_FIELD { return self._fieldIsClosure(self.nodeC0(expr), self.nodeSVal(expr), self.nodeSLen(expr)); }
+    if k == NK_INDEX {
+      var b: int64 := self.nodeC0(expr);
+      if b < 0 || self.nodeKind(b) != NK_IDENT { return 0; }
+      var np: pchar := self.nodeSVal(b);
+      var nl: int64 := self.nodeSLen(b);
+      var s: int64 := self._findLocalSlot(np, nl);
+      if s >= 0 { return self._clIstArray(s); }
+      var ci: int64 := self._clCapIdx(np, nl);
+      if ci >= 0 && peek64(self.clCapP + ci * 32 + 24) == 2 { return 1; }
+    }
+    return 0;
+  }
+
+  // #3171: Satz-Temp == 0 (nie belegt) -> laut statt SIGSEGV.
+  fn _clLeerPruefen(satz: int64) {
+    var nullT: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_CONST_INT, nullT, -1, -1, 0);
+    var gleich: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_CMP_EQ, gleich, satz, nullT, 0);
+    var lOk: int64 := self.genLabel();
+    self.irEmitBrFalse(gleich, lOk);
+    var txt: pchar := "Laufzeitfehler: unbelegtes closure-Feld/-Element gelesen (#3171)"c;
+    var mOff: int64 := self.irAddString(txt, StrLen(txt));
+    var msg: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_CONST_STR, msg, -1, -1, mOff);
+    self.irAddInstrDirect(IRO_PANIC, -1, msg, -1, 0);
+    self.irEmitLabel(lOk);
+  }
+
   // Haelt Slot `slot` der laufenden Funktion einen Satz {Code, Umgebung}?
   fn _clIstFett(slot: int64): int64 {
     if self._clParamClosure(slot) != 0 { return 1; }
@@ -26758,7 +26889,8 @@ self.irAliasRuf := 0;
   // gerade bleiben.
   fn _clCapSatz(ci: int64): int64 {
     if ci < 0 { return 0; }
-    return peek64(self.clCapP + ci * 32 + 24);
+    if peek64(self.clCapP + ci * 32 + 24) != 1 { return 0; }   // 2 = [N]closure (#3171)
+    return 1;
   }
 
   // Liefert der Ausdruck einen Satz? Bezeichner eines Satz-Locals oder einer
@@ -26776,6 +26908,7 @@ self.irAliasRuf := 0;
       return 0;
     }
     if k == NK_CALL { return self._clRufLiefertFnWert(expr); }
+    if k == NK_FIELD || k == NK_INDEX { return self._clSatzPlatz(expr); }   // #3171
     return 0;
   }
 
