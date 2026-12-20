@@ -855,6 +855,7 @@ pub type Parser = class {
   numUses:      int64;   // Vorkommen des Typs num
   // #3171: `closure(...)` ist nur an Parameter, lokaler Variable und Rueckgabe erlaubt.
   closureTypOk: int64;
+  scopeTiefe: int64;   // #3173: >0 im Block von `scope e { .. }` (`spawn` nur dort)
   closureLokal: int64;
   numOutLine:   int64;   // erstes num ausserhalb eines Rumpfes
 
@@ -5037,6 +5038,12 @@ pub type Parser = class {
     if (k == TK_IF)     { return self._parseIf(); }
     if (k == TK_WHILE)  { return self._parseWhile(); }
     if (k == TK_FOR)    { return self._parseFor(); }
+    if (k == TK_PARALLEL && self.TokKind(self.cur + 1) == TK_FOR) { return self._parseParallelFor(); }
+    // #3173: `scope e { .. spawn f; .. }` -- weiche Woerter (`scope`, `spawn`).
+    if (k == TK_IDENT && self.TokKind(self.cur + 1) == TK_IDENT && self.TokKind(self.cur + 2) == TK_LBRACE
+        && self._tokTextEq(self.cur, "scope"c) != 0) { return self._parseScope(); }
+    if (self.scopeTiefe > 0 && k == TK_IDENT && (self.TokKind(self.cur + 1) == TK_IDENT || self.TokKind(self.cur + 1) == TK_FN)
+        && self._tokTextEq(self.cur, "spawn"c) != 0) { return self._parseSpawn(); }
     if (k == TK_REPEAT) { return self._parseRepeatUntil(); }
     if (k == TK_SWITCH) {
       self.switchTiefe += 1;
@@ -5893,6 +5900,98 @@ pub type Parser = class {
     var fLim: int64 := self._parseLimit();
     var fBody: int64 := self._schleifenRumpf();
     return self._schrankeFertig(n, ti, fBody, fLim);
+  }
+
+  // #3146: `parallel for i := a to b do Rumpf` wird zum Bibliotheksaufruf
+  // `RtParallelForCl(a, b, fn(i: int64) Rumpf)` (std.rt.muster). Sema prueft
+  // am Lambda (iVal 1), dass der Rumpf nichts verliert und nicht ausbricht.
+  fn _parseParallelFor(): int64 {
+    var ti: int64 := self.cur;
+    self.Advance();  // parallel
+    self.Advance();  // for
+    var varTok: int64 := self.cur;
+    self.Expect(TK_IDENT);
+    if (self.Match(TK_ASSIGN) == 0) { self._err("parallel for: erwartet `i := a to b` (#3146)"c); }
+    var von: int64 := self.ParseExpr();
+    if (self.Match(TK_TO) == 0) { self._err("parallel for: nur aufsteigend `to`, kein downto/in (#3146)"c); }
+    var bis: int64 := self.ParseExpr();
+    if (self._parseSchrittweite() >= 0) { self._err("parallel for: keine Schrittweite (#3146)"c); }
+    self.Match(TK_DO);
+    var rumpf: int64 := self._schleifenRumpf();
+    var typ: int64 := self._alloc(NK_TYPE_NAME, ti);
+    self._pzSynth(typ, "int64"c);
+    var par: int64 := self._alloc(NK_PARAM, varTok);
+    self._ssv(par, self._tokOff(varTok), self._tokLen(varTok));
+    self._sc0(par, typ);
+    var lam: int64 := self._alloc(NK_CLOSURE, ti);
+    self._siv(lam, 1);
+    self._sc0(lam, par);
+    self._sc2(lam, rumpf);
+    var call: int64 := self._alloc(NK_CALL, ti);
+    self._pzSynth(call, "RtParallelForCl"c);
+    self._sc0(call, von);
+    self._sn(von, bis);
+    self._sn(bis, lam);
+    var n: int64 := self._alloc(NK_EXPR_STMT, ti);
+    self._sc0(n, call);
+    return n;
+  }
+
+  fn _nameKnoten(kind: int64, name: pchar, ti: int64): int64 {
+    var n: int64 := self._alloc(kind, ti);
+    self._pzSynth(n, name);
+    return n;
+  }
+
+  // #3173: `scope e { R }` wird zu `{ var s: LyxScope := ScopeNew(); R; e := ScopeJoin(s); }`
+  // (std.scope). Sema weist am Block (iVal 3173) jedes Verlassen ohne Join ab.
+  fn _parseScope(): int64 {
+    var ti: int64 := self.cur;
+    self.Advance();  // scope
+    var errTok: int64 := self.cur;
+    self.Advance();  // Fehlervariable
+    self.scopeTiefe += 1;
+    var block: int64 := self.ParseBlock();
+    self.scopeTiefe -= 1;
+    var typ: int64 := self._nameKnoten(NK_TYPE_NAME, "LyxScope"c, ti);
+    var decl: int64 := self._nameKnoten(NK_VAR_DECL, "__lyxscope"c, ti);
+    self._sc0(decl, typ);
+    self._sc1(decl, self._nameKnoten(NK_CALL, "ScopeNew"c, ti));
+    var ziel: int64 := self._alloc(NK_IDENT, errTok);
+    self._ssv(ziel, self._tokOff(errTok), self._tokLen(errTok));
+    var join: int64 := self._nameKnoten(NK_CALL, "ScopeJoin"c, ti);
+    self._sc0(join, self._nameKnoten(NK_IDENT, "__lyxscope"c, ti));
+    var zu: int64 := self._alloc(NK_ASSIGN, ti);
+    self._sc0(zu, ziel);
+    self._sc1(zu, join);
+    var letzte: int64 := self.NChild0(block);
+    if (letzte < 0) { self._sc0(block, decl); self._sn(decl, zu); }
+    else {
+      while (self.NNext(letzte) >= 0) { letzte := self.NNext(letzte); }
+      self._sn(letzte, zu);
+      self._sn(decl, self.NChild0(block));
+      self._sc0(block, decl);
+    }
+    self._siv(block, 3173);
+    return block;
+  }
+
+  fn _parseSpawn(): int64 {
+    var ti: int64 := self.cur;
+    self.Advance();  // spawn
+    var aufgabe: int64 := self.ParseExpr();
+    if (self.NKind(aufgabe) == NK_CLOSURE) {
+      if (self.NChild1(aufgabe) < 0) { self._err("spawn: die Aufgabe liefert den Fehlerwert, also `fn(): int64` (#3173)"c); }
+      self._siv(aufgabe, 2);   // Schreibpruefung wie parallel for
+    }
+    self.Match(TK_SEMI);
+    var s: int64 := self._nameKnoten(NK_IDENT, "__lyxscope"c, ti);
+    var call: int64 := self._nameKnoten(NK_CALL, "ScopeSpawn"c, ti);
+    self._sc0(call, s);
+    self._sn(s, aufgabe);
+    var n: int64 := self._alloc(NK_EXPR_STMT, ti);
+    self._sc0(n, call);
+    return n;
   }
 
   // #2832: `step K` hinter dem Bereich einer Zaehlschleife. `step` ist ein

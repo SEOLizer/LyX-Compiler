@@ -1243,6 +1243,9 @@ Statement           = Block
                     | IfStmt
                     | WhileStmt
                     | ForStmt
+                    | ParallelForStmt
+                    | ScopeStmt
+                    | SpawnStmt
                     | RepeatStmt
                     | SwitchStmt
                     | MatchStmt
@@ -1377,6 +1380,34 @@ ForRangeStmt        = "for"
                       | Ident "," Ident "in" Ident )
                       [ "do" ]
                       LoopRumpf ;
+
+ParallelForStmt     = "parallel" "for" Ident ":=" Expr "to" Expr [ "do" ] Block ;
+
+(* #3146: Thread-Parallelitaet ueber std.rt (`import std.rt.muster;` noetig).
+   Wird zum Aufruf `RtParallelForCl(a, b, fn(i: int64) Block)`; a..b
+   EINSCHLIESSLICH wie bei `for`. Kehrt zurueck, wenn alle Aufrufe fertig sind.
+   NICHT die SIMD-Form `parallel Array<T>(n)` (Ausdruck/Typ, Datenparallelitaet
+   in einem Faden); `parallel for` beginnt eine Anweisung.
+   Der Rumpf ist ein Lambda: aeussere Locals sind by value erfasst. Daher
+   abgewiesen: Schreiben (`:=`, `+=`, `++`), `@`, `push`/`pop` auf ein
+   aeusseres Local sowie `return`, `break`, `continue`, `throw`, die den Rumpf
+   verlassen. Modulvariablen (mit atomic_*) und Elemente/Felder sind geteilt.
+   Kein `downto`, kein `step`. std.rt traegt nur x86-64; anderswo bricht das
+   Programm mit Meldung ab. *)
+
+ScopeStmt           = "scope" Ident Block ;
+SpawnStmt           = "spawn" Expr [ ";" ] ;
+
+(* #3173: strukturierte Nebenlaeufigkeit (`import std.scope;` noetig). `scope`
+   und `spawn` sind weiche Woerter; `spawn` gilt nur im Block eines `scope`.
+   Ident ist eine vorhandene int64-Variable: sie erhaelt nach dem Block den
+   ersten Fehlerwert in Startreihenfolge (0 = keiner). Expr ist ein
+   `closure(): int64`; ein Lambda braucht `: int64`. Am Blockende wartet das
+   Programm auf ALLE Aufgaben. `return`/`break`/`continue`/`throw` aus dem
+   Block sind abgewiesen (sie uebersprangen das Warten); eine Ausnahme aus
+   einem GERUFENEN Code durchquert den Block ohne Warten. Je Aufgabe ein
+   Thread (std.thread). Fehler sind Rueckgabewerte: ein Signal im Thread
+   (Division durch null) beendet weiter den Prozess. *)
 
 DeleteStmt          = "delete" Ident "[" Expr "]" [ ";" ] ;
 

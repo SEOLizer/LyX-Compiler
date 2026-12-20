@@ -500,6 +500,7 @@ pub type Sema = class {
   scopes:     int64;
   scopeDepth: int64;
   scopeCap:   int64;
+  parGrenze:  int64;   // #3146: >0 im Rumpf eines `parallel for`
 
   // Diagnostics
   hadError:   int64;
@@ -8058,6 +8059,12 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     }
     if ((k == SNK_IDENT || k == SNK_FIELD || k == SNK_CALL) && self._enumNeu(ni) != 0) { return; }   // #3164
     self._ptrVerbote(ni, k);   // #2813
+    // #3146: push/pop bewegen den Datenzeiger -- an der Kopie ginge das verloren.
+    if (k == SNK_CALL && self.parGrenze != 0
+        && (self._strNEq(self.sn_sVal(ni), self.sn_sLen(ni), "push"c, 4) || self._strNEq(self.sn_sVal(ni), self.sn_sLen(ni), "pop"c, 3)
+            || self._strNEq(self.sn_sVal(ni), self.sn_sLen(ni), "append"c, 6))) {
+      self._pruefeParSchreiben(self.sn_c0(ni), ni);
+    }
     if (k == SNK_IDENT) {
       var nm: pchar := self.sn_sVal(ni);
       var nl: int64 := self.sn_sLen(ni);
@@ -8518,6 +8525,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       self.rechenTiefe -= 1;
 
     } else if (k == SNK_UNOP) {
+      // #3146: `@x` eines aeusseren Locals zeigt im Rumpf auf die Kopie.
+      if (self.parGrenze != 0 && self.sn_iVal(ni) == TK_AT) { self._pruefeParSchreiben(self.sn_c0(ni), ni); }
       // #3493: dieselbe Schranke wie bei SNK_BINOP.
       self.rechenTiefe += 1;
       if (self.rechenTiefe > RECHENTIEFE_MAX) {
@@ -8720,6 +8729,17 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     } else if (k == SNK_CLOSURE) {
       // WP-02: anonymous function expression: fn(params): rettype { body }
       // c0 = param list, c1 = return type, c2 = body block
+      // #3146: iVal 1 = Rumpf eines `parallel for`. parGrenze trennt die
+      // Locals der umgebenden Funktion (kopiert erfasst) von den eigenen.
+      var savedPar: int64 := self.parGrenze;
+      if (self.sn_iVal(ni) == 1 || self.sn_iVal(ni) == 2) {
+        self.parGrenze := self.symCount;
+      }
+      if (self.sn_iVal(ni) == 1) {
+        if (self._poolAustritt(self.sn_c2(ni), 0, 0, 0) >= 0) {
+          self._errorNode("parallel for: return/break/continue/throw verlaesst den Rumpf nicht (#3146)"c, ni);
+        }
+      }
       self._pushScope();
       var param: int64 := self.sn_c0(ni);
       while (param >= 0) {
@@ -8745,6 +8765,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
         self._pruefeRueckgabepfad(ni, body, 1, "fn"c, 2);
       }
       self._popScope();
+      self.parGrenze := savedPar;
 
     } else if (k == SNK_FN_PTR) {
       // Function pointer literal — check function reference
@@ -8911,6 +8932,17 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       i := i + 1;
     }
     return 0;
+  }
+
+  // #3146: Im Rumpf eines `parallel for` ist ein Local der umgebenden Funktion
+  // eine KOPIE -- Schreiben ginge still verloren. Modulvariablen (unter
+  // scopes[0]) und Array-/Feldelemente sind geteilt und bleiben erlaubt.
+  fn _pruefeParSchreiben(ziel: int64, ni: int64) {
+    if (self.parGrenze == 0 || ziel < 0 || self.sn_kind(ziel) != SNK_IDENT) { return; }
+    var si: int64 := self.Lookup(self.sn_sVal(ziel), self.sn_sLen(ziel));
+    if (si >= peek64(self.scopes) && si < self.parGrenze) {
+      self._errorNodeName("parallel for/spawn: Schreiben auf eine Variable ausserhalb des Rumpfs ginge verloren (Kopie); Modulvariable mit atomic_* oder ein Array nutzen (#3146):"c, ni, self.sn_sVal(ziel), self.sn_sLen(ziel));
+    }
   }
 
   fn _poolAustritt(ni: int64, schleife: int64, sw: int64, tr: int64): int64 {
@@ -9677,8 +9709,12 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     var k: int64 := self.sn_kind(ni);
 
     if (k == SNK_BLOCK) {
+      // #3173: Block von `scope e { .. }` -- jedes Verlassen uebersprange ScopeJoin.
+      if (self.sn_iVal(ni) == 3173 && self._poolAustritt(self.sn_c0(ni), 0, 0, 0) >= 0) {
+        self._errorNode("scope: return/break/continue/throw verlaesst den Block ohne Warten auf die Aufgaben (#3173)"c, ni);
+      }
       // #3201: vom Parser erzeugter Block einer Schleife mit `limit(N)`.
-      if (self.sn_iVal(ni) != 0) {
+      if (self.sn_iVal(ni) != 0 && self.sn_iVal(ni) != 3173) {
         var lb: int64 := alloc(8);
         var ln: int64 := self.sn_c1(ni);
         if (ln >= 0 && self._constIntOf(ln, lb) == 0) {
@@ -9838,6 +9874,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       } else if (lvk != SNK_IDENT && lvk != SNK_FIELD && lvk != SNK_INDEX) {
         self._errorNode("Zuweisungsziel muss ein Name, ein Feld oder ein Element sein (#2075)"c, ni);
       }
+      self._pruefeParSchreiben(lval, ni);
       if (self.sn_kind(lval) == SNK_IDENT) {
         var si: int64 := self.Lookup(self.sn_sVal(lval), self.sn_sLen(lval));
         if (si >= 0 && self.SymKind(si) == SYM_PARAM) {
@@ -14709,6 +14746,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self.scopeCap   := 64;
     self.scopes     := alloc(self.scopeCap * 8);
     self.scopeDepth := 0;
+    self.parGrenze := 0;
 
     self.hadError   := 0;
     self.errCol     := 0;   // #3635
