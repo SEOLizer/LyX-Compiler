@@ -215,5 +215,12 @@ printf '%s\n' "$got" | grep -q '^gatt=0$' && printf '%s\n' "$got" | grep -q '^h=
   || nok "GATT-Ruckgaben: [$(printf '%s' "$got" | tr '\n' ' ')]"
 
 printf '%s\n' "$log" | grep -q '^CLIENT-FEHLER' && nok "Client-Fehler: $(printf '%s' "$log" | grep CLIENT-FEHLER)"
+# #3645: Bricht der Fake ab (dbus-python-Assertion), steht die Ursache nur in fake.out.
+# Bei Fehlschlag das Protokoll des Fakes mit ins Testprotokoll (der Fake-Exitcode fehlt sonst).
+if [ "$FAIL" -ne 0 ]; then
+  echo "--- fake.out (Fake-BlueZ, Ausgabe und Abbruchgrund):"
+  sed 's/^/    /' "$TMP/fake.out" 2>/dev/null | tail -80
+  if kill -0 "$SPID" 2>/dev/null; then echo "    Fake laeuft noch"; else wait "$SPID" 2>/dev/null; echo "    Fake beendet, rc=$?"; fi
+fi
 echo "--- $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
