@@ -26,6 +26,7 @@ import src.emit_write;
 import src.backend.builtin_namen;   // #3158: Namen je Builtin-ID fuer die Meldung   // #1968: _irStrLenVorspann
 import src.backend.win_arm64;   // #2795: WAB_API_* -- EINE Tabelle fuer die Importe
 import src.backend.linux_syscalls;   // #2021
+import src.magie;   // #2893
 import src.backend.cpu_merkmale;   // #2868: Merkmalsmaske aus --target-cpu/@cpu
 pub con ARM64_X0:  int64 := 0;
 pub con ARM64_X1:  int64 := 1;
@@ -1550,6 +1551,7 @@ pub type EmitARM64 = class {
     // #2655
     if (op == IRO_CMP_ULT || op == IRO_CMP_ULE || op == IRO_CMP_UGT || op == IRO_CMP_UGE) { return 1; }
     if (op == IRO_CONST_INT || op == IRO_CONST_STR || op == IRO_DIV) { return 1; }
+    if (op == IRO_DIV_K || op == IRO_MOD_K) { return 1; }   // #2893
     if (op == IRO_FADD || op == IRO_FDIV || op == IRO_FMUL || op == IRO_FNEG) { return 1; }
     // #1339: die FCMP-Familie — ohne sie gibt es keine Gleitkomma-Verzweigung.
     if (op == IRO_FCMP_EQ || op == IRO_FCMP_NEQ || op == IRO_FCMP_LT) { return 1; }
@@ -1606,6 +1608,9 @@ pub type EmitARM64 = class {
     if op == IRO_MUL { self.emitMul(src1, src2, dest); }
     if op == IRO_DIV { self.emitSdiv(src1, src2, dest); }
     if op == IRO_MOD { self.emitMod(src1, src2, dest); }
+    if op == IRO_DIV_K || op == IRO_MOD_K {   // #2893
+      self.emitDivKonst(src1, self.getInstrImmInt(idx), dest, op == IRO_MOD_K);
+    }
     if op == IRO_NEG { self.emitNeg(src1, dest); }
 
     // --- Bitwise ---
@@ -1869,6 +1874,55 @@ pub type EmitARM64 = class {
     self.emit32(0x9AC00C00 | (ARM64_X1 << 16) | (ARM64_X0 << 5) | ARM64_X2);
     // MSUB x0, x2, x1, x0  ; x0 = x0 - x2*x1
     self.emit32(0x9B018000 | (ARM64_X1 << 16) | (ARM64_X0 << 10) | (ARM64_X2 << 5) | ARM64_X0);
+    self.emitStur(ARM64_X0, ARM64_X29, self.slotOff(dest));
+  }
+
+  // #2893: x0 = n / d bzw. n % d fuer d >= 2 ohne SDIV (Division gegen null).
+  // Zweierpotenz: n um (2^k-1) vorspannen, wenn negativ, dann ASR. Sonst
+  // LyxMagieVz (dieselbe Rechnung wie cg_divKonstante auf x86).
+  fn emitDivKonst(src1: int64, d: int64, dest: int64, istMod: bool) {
+    self.emitLdur(ARM64_X0, ARM64_X29, self.slotOff(src1));
+    var z: int64 := alloc(16);
+    if (d & (d - 1)) == 0 {
+      var k: int64 := 0;
+      while ((1 << k) < d) { k := k + 1; }
+      self.emit32(0x9340FC00 | (63 << 16) | (ARM64_X0 << 5) | ARM64_X1);   // asr x1, x0, #63
+      self.emit32(0x8B400000 | (ARM64_X1 << 16) | ((64 - k) << 10) | (ARM64_X0 << 5) | ARM64_X1);   // add x1, x0, x1, lsr #(64-k)
+      self.emit32(0x9340FC00 | (k << 16) | (ARM64_X1 << 5) | ARM64_X2);    // asr x2, x1, #k
+      if istMod {
+        // sub x0, x0, x2, lsl #k
+        self.emit32(0xCB000000 | (ARM64_X2 << 16) | (k << 10) | (ARM64_X0 << 5) | ARM64_X0);
+      } else {
+        self.emit32(0xAA0003E0 | (ARM64_X2 << 16) | ARM64_X0);             // mov x0, x2
+      }
+    } else if LyxMagieVz(d, z, z + 8) != 0 {
+      var m: int64 := peek64(z);
+      var s: int64 := peek64(z + 8);
+      self.emitMovImmReg(ARM64_X1, m);
+      self.emit32(0x9B407C00 | (ARM64_X1 << 16) | (ARM64_X0 << 5) | ARM64_X2);   // smulh x2, x0, x1
+      if m < 0 {
+        self.emit32(0x8B000000 | (ARM64_X0 << 16) | (ARM64_X2 << 5) | ARM64_X2); // add x2, x2, x0
+      }
+      if s > 0 { self.emit32(0x9340FC00 | (s << 16) | (ARM64_X2 << 5) | ARM64_X2); } // asr x2, x2, #s
+      // add x2, x2, x0, lsr #63
+      self.emit32(0x8B400000 | (ARM64_X0 << 16) | (63 << 10) | (ARM64_X2 << 5) | ARM64_X2);
+      if istMod {
+        self.emitMovImmReg(ARM64_X1, d);
+        // msub x0, x2, x1, x0
+        self.emit32(0x9B008000 | (ARM64_X1 << 16) | (ARM64_X0 << 10) | (ARM64_X2 << 5) | ARM64_X0);
+      } else {
+        self.emit32(0xAA0003E0 | (ARM64_X2 << 16) | ARM64_X0);
+      }
+    } else {
+      // d > 2^62: die Magie gilt nicht. d >= 2 kann weder 0 noch -1 sein.
+      self.emitMovImmReg(ARM64_X1, d);
+      self.emit32(0x9AC00C00 | (ARM64_X1 << 16) | (ARM64_X0 << 5) | ARM64_X2);   // sdiv x2, x0, x1
+      if istMod {
+        self.emit32(0x9B008000 | (ARM64_X1 << 16) | (ARM64_X0 << 10) | (ARM64_X2 << 5) | ARM64_X0);
+      } else {
+        self.emit32(0xAA0003E0 | (ARM64_X2 << 16) | ARM64_X0);
+      }
+    }
     self.emitStur(ARM64_X0, ARM64_X29, self.slotOff(dest));
   }
 
