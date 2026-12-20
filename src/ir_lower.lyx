@@ -1664,6 +1664,10 @@ pub type IRLower = class {
   // `nm.feld` ist dann ein Zeiger ins Objekt, kein Wert -- Flucht. Gesetzt von
   // _strukFreiWenn, nur dort gelesen.
   strukArrFeld: int64;
+  // #3589: Knoten, der in der Fluchtanalyse UEBERSPRUNGEN wird -- das Struct-Argument
+  // `g(nm)` einer freien Funktion ohne ref-Parameter (der Gerufene kopiert es).
+  // -1 = keiner. Nur von _strukFlucht gesetzt und zurueckgesetzt.
+  strukSkip: int64;
   // #3419: Je Schleifen-/switch-Marke (Label) der Stand von deferCount beim Eintritt.
   // break/continue wickeln bis dorthin ab (Paare {Label, Stand}, nie geleert --
   // Labels sind je Uebersetzung eindeutig).
@@ -14987,6 +14991,9 @@ self.irAliasRuf := 0;
         var vdKf: int64 := 0;
         if vdWs > 0 && self.nodeKind(vdInit) != NK_CAST && self.nodeKind(vdInit) != NK_NEW {
           vdKf := self._strukFreiWenn(self.arrBody, self._genSubst(self.nodeC0(stmt)), self.nodeSVal(stmt), self.nodeSLen(stmt));
+          // #3589: das Ergebnis eines Aufrufs ist der frische Block aus dem Rueckgabepfad
+          // (lowerReturn); nach dem Kopieren gehoert er niemandem mehr.
+          var vdRet: int64 := vdTemp;
           if vdKf > 0 {
             var vdKz: int64 := self._objAlloc(vdKf);
             self._structKopieNach(vdKz, vdTemp, vdWs);
@@ -14994,6 +15001,7 @@ self.irAliasRuf := 0;
           } else {
             vdTemp := self._structKopie(vdTemp, vdWs);
           }
+          if self.nodeKind(vdInit) == NK_CALL { self._objFrei(vdRet, (vdWs + 15) / 16 * 16); }
         }
         self.irAddInstrDirect(IRO_STORE_LOCAL, vdSlot, vdTemp, -1, 0);
         if vdKf > 0 { self._arrFreiAnmelden(vdSlot, 1, vdKf); }
@@ -15481,11 +15489,48 @@ self.irAliasRuf := 0;
 
   // #3476: wie _arrFlucht, fuer ein Wert-Struct: erlaubt sind nur `nm.feld` und
   // `throw nm` (der typisierte Wurf kopiert); jede andere Nennung ist eine Flucht.
+  // #3589: 1 = genau EINE freie Funktion dieses Namens im Modul, ohne ref-Parameter.
+  // Dann kopiert der Gerufene jedes Struct-Argument beim Eintritt (npWK), und der
+  // Aufrufer behaelt seinen Speicher. Anderes (Methode, Import, mehrdeutig): 0.
+  fn _keinRefFunk(np: pchar, nl: int64): int64 {
+    var n: int64 := 0;
+    var ok: int64 := 1;
+    var i: int64 := 0;
+    while i < self.nodeCount {
+      if self.nodeKind(i) == NK_FUNC_DECL && self.nodeSLen(i) == nl && self.seq(self.nodeSVal(i), nl, np, nl) {
+        n += 1;
+        var p: int64 := self.nodeC0(i);
+        while p >= 0 {
+          if (self.nodeIVal(p) & PARAM_FLAG_REF) != 0 { ok := 0; }
+          p := self.nodeNext(p);
+        }
+      }
+      i += 1;
+    }
+    if n != 1 { return 0; }
+    return ok;
+  }
+
+  fn _nameArgZahl(a: int64, nm: pchar, nl: int64): int64 {
+    var n: int64 := 0;
+    var x: int64 := a;
+    while x >= 0 { if self._istName(x, nm, nl) != 0 { n += 1; } x := self.nodeNext(x); }
+    return n;
+  }
+
+  fn _nameArgErste(a: int64, nm: pchar, nl: int64): int64 {
+    var x: int64 := a;
+    while x >= 0 { if self._istName(x, nm, nl) != 0 { return x; } x := self.nodeNext(x); }
+    return 0 - 1;
+  }
+
   fn _strukFlucht(ni: int64, nm: pchar, nl: int64, tiefe: int64, strikt: int64): int64 {
     var cur: int64 := ni;
     if tiefe > 200 { return 1; }
     while cur >= 0 {
       var k: int64 := self.nodeKind(cur);
+      // #3589: das uebersprungene Struct-Argument (siehe _keinRefFunk)
+      if cur == self.strukSkip { cur := self.nodeNext(cur); continue; }
       var st: int64 := strikt;
       if k == NK_CLOSURE || k == NK_FUNC_DECL || k == NK_ASM { st := 1; }
       if k == NK_UNOP && self.nodeIVal(cur) == 111 { st := 1; }
@@ -15493,6 +15538,18 @@ self.irAliasRuf := 0;
          && self.seq(self.nodeSVal(cur), nl, nm, nl) && k != NK_VAR_DECL && k != NK_CON_DECL
          && k != NK_FIELD { return 1; }
       var c0: int64 := self.nodeC0(cur);
+      var skipSave: int64 := self.strukSkip;
+      // #3589: `g(nm)` mit genau einem Vorkommen des Namens bei einer freien Funktion ohne
+      // ref-Parameter ist kein Entkommen; nur dieser eine Argumentknoten wird uebersprungen.
+      if k == NK_CALL && st == 0 && self._keinRefFunk(self.nodeSVal(cur), self.nodeSLen(cur)) != 0
+         && self._nameArgZahl(c0, nm, nl) == 1 {
+        self.strukSkip := self._nameArgErste(c0, nm, nl);
+      }
+      // #3589: `return nm` kopiert in den Rueckgabeblock (lowerReturn) -- keine Flucht.
+      if k == NK_RETURN && st == 0 && c0 >= 0 && self._istName(c0, nm, nl) != 0 {
+        cur := self.nodeNext(cur);
+        continue;
+      }
       // #3590: `nm.feld[i]` greift in das inline Array zu und ist kein Entkommen;
       // der Index wird normal geprueft, das Feld selbst nicht.
       if k == NK_INDEX && c0 >= 0 && self.nodeKind(c0) == NK_FIELD && self._istName(self.nodeC0(c0), nm, nl) != 0 {
@@ -15518,6 +15575,7 @@ self.irAliasRuf := 0;
       if skip1 == 0 && self._strukFlucht(self.nodeC1(cur), nm, nl, tiefe + 1, st) != 0 { return 1; }
       if self._strukFlucht(self.nodeC2(cur), nm, nl, tiefe + 1, st) != 0 { return 1; }
       if self._strukFlucht(self.nodeC3(cur), nm, nl, tiefe + 1, st) != 0 { return 1; }
+      self.strukSkip := skipSave;
       cur := self.nodeNext(cur);
     }
     return 0;
@@ -15534,6 +15592,7 @@ self.irAliasRuf := 0;
     if body < 0 || tn < 0 { return 0; }
     var sz: int64 := self._strukFreiBytes(tn);
     if sz <= 0 { return 0; }
+    self.strukSkip := 0 - 1;
     if self._strukFlucht(body, nm, nl, 0, 0) != 0 { return 0; }
     return sz;
   }
@@ -16473,6 +16532,19 @@ self.irAliasRuf := 0;
           // #2160: `return 2500;` in einer Funktion mit Gleitkomma-Rueckgabe —
           // wie cg_retToF64 auf x86 (#2004); die beiden muessen uebereinstimmen.
           retTemp := self._nachGleit(retTemp, retVal, self._tnGleit(self._genSubst(self.nodeC1(self.curFunc))));
+        }
+      }
+      // #3589: ein Struct-Ergebnis wird in einen FRISCHEN Block kopiert, den der
+      // Aufrufer besitzt (`var q: S := f()` gibt ihn nach dem Kopieren frei). So darf
+      // der Rueckgabewert nie auf Speicher des Rumpfs zeigen, der mit dem Rahmen /
+      // Blockende faellt -- und `return p` ist keine Flucht mehr (_strukFlucht).
+      if self.curFunc >= 0 && (self.nodeKind(self.curFunc) == NK_FUNC_DECL || self.nodeKind(self.curFunc) == NK_CLOSURE)
+         && self._clTypIstFnWert(self.nodeC1(self.curFunc)) == 0 {
+        var rtSz: int64 := self._wertStructBytes(self._genSubst(self.nodeC1(self.curFunc)));
+        if rtSz > 0 {
+          var rtK: int64 := self._objAlloc((rtSz + 15) / 16 * 16);
+          self._structKopieNach(rtK, retTemp, rtSz);
+          retTemp := rtK;
         }
       }
       self.irAddInstrDirect(IRO_STORE_LOCAL, self.retValTemp, retTemp, -1, 0);
