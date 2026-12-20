@@ -256,6 +256,44 @@ for Z in arm64 riscv; do
   if [ -f "$T/$Z.txt" ] && cmp -s <(grep -E '^(HASH|GITTER)' "$T/x86_64.txt") <(grep -E '^(HASH|GITTER)' "$T/$Z.txt"); then ok "$Z: Ergebnisse gleich x86-64"; else nok "$Z: Pruefsumme weicht von x86-64 ab"; fi
 done
 
+# win64: derselbe Kern unter wine (PE, andere ABI drumherum).
+if command -v wine > /dev/null 2>&1; then
+  if "$LYXC" --std-path=. --target=win64 "$T/v.lyx" -o "$T/v.exe" > "$T/c.win" 2>&1; then
+    WINEDEBUG=-all timeout 300 wine "$T/v.exe" 2>/dev/null | tr -d '\r' > "$T/win.txt"
+    if grep -q '^ALL PASS' "$T/win.txt" && cmp -s <(grep -E '^(HASH|GITTER|KERN)' "$T/x86_64.txt") <(grep -E '^(HASH|GITTER|KERN)' "$T/win.txt"); then ok "win64: wie x86-64"; else nok "win64" "$(grep -m3 FAIL "$T/win.txt" | tr '\n' ' ')"; fi
+  else nok "win64: uebersetzt nicht" "$(grep -m3 -i error "$T/c.win" | tr '\n' ' ')"; fi
+else echo "SKIP win64: kein wine"; fi
+
+# wasm32: kein Kern, keine Dateien im Modul -- kleine Probe (n=7) gegen x86-64.
+if command -v node > /dev/null 2>&1; then
+cat > "$T/w.lyx" <<'LYX'
+import std.io;
+import std.alloc;
+import std.mathx;
+import std.vlibm;
+fn main(): int64 {
+  var e: int64 := alloc(64); var a: int64 := alloc(64); var op: int64 := 0; var bad: int64 := 0;
+  while (op < 3) {
+    var i: int64 := 0;
+    while (i < 7) { pokef64(e + i * 8, (i as f64) * 1.3 - 3.5); i := i + 1; }
+    if (op == 0) { v_sin_f64(e, a, 7); }
+    if (op == 1) { v_cos_f64(e, a, 7); }
+    if (op == 2) { v_exp_f64(e, a, 7); }
+    i := 0;
+    while (i < 7) { PrintInt(peek64(a + i * 8)); PrintLn(""c); i := i + 1; }
+    op := op + 1;
+  }
+  return 0;
+}
+LYX
+  awk '/^cat > "\$TMP\/wirt.mjs"/{f=1;next} f&&/^EOF$/{exit} f' tests/wasm32_2121_test.sh > "$T/wirt.mjs"
+  if "$LYXC" --std-path=. "$T/w.lyx" -o "$T/w_x" > "$T/c.w" 2>&1 && "$LYXC" --std-path=. --target=wasm32 "$T/w.lyx" -o "$T/w.wasm" >> "$T/c.w" 2>&1; then
+    "$T/w_x" > "$T/w.ref"
+    (ulimit -v unlimited 2>/dev/null; node "$T/wirt.mjs" "$T/w.wasm" main) > "$T/w.wasm.txt" 2>&1
+    if [ "$(wc -l < "$T/w.ref")" = 21 ] && cmp -s "$T/w.ref" "$T/w.wasm.txt"; then ok "wasm32: wie x86-64"; else nok "wasm32: Abweichung" "$(head -2 "$T/w.wasm.txt" | tr '\n' ' ')"; fi
+  else nok "wasm32: uebersetzt nicht" "$(grep -m3 -i error "$T/c.w" | tr '\n' ' ')"; fi
+else echo "SKIP wasm32: kein node"; fi
+
 # lyxos: die Kernbytes stehen im Abbild (dieselben wie x86-64).
 if "$LYXC" --std-path=. --target=lyxos "$T/v.lyx" -o "$T/v_lyxos" > "$T/c.lyxos" 2>&1; then
   xxd -p "$T/v_lyxos" | tr -d '\n' > "$T/ly.hex"; xxd -p "$T/v_x86_64" | tr -d '\n' > "$T/x.hex"

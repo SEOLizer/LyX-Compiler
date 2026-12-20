@@ -17,6 +17,7 @@ Lizenznachweis (#2953).
 |---|---|---|---|
 | **Lyx** (`.lyx`) | Compiler (`src/**`), Standardbibliothek (`std/**`), Beispiele, Lyx-Tests | fuenf CI-Gruppen (`test`, `messung`, `lyx`, `lyxos`, `schnappschuss`) | Kernbestand |
 | **Shell** (`.sh`, bash) | Testrunner und Werkzeuge (`tests/**`, `tools/**`) | `make test` ueber `tests/run_parallel.sh` | Kernbestand |
+| **Assembler** (GNU as, `.s`, x86-64) | Quelle der eingebetteten Maschinencode-Kerne `src/backend/vlibm_*.s` (#2901); die erzeugten Bytes liegen in `src/backend/vlibm_kern.lyx`, der Bau braucht kein `as` | `tests/vlibm_2901_test.sh` (Ausfuehrung; Abgleich `.s` gegen Bytes mit `as`/`objcopy`/`readelf`) ueber `make test` | Kernbestand, Erzeuger `tools/gen_vlibm_kern.sh` |
 | **Python 3** | Pruefschritte in Tests, wo Shell zu umstaendlich wird (z. B. `tests/doku_verweise_test.sh`) | mit dem jeweiligen Test | nur als Hilfsmittel IN einem Test, nie als Produktcode |
 | **Python 3** (Dokumentationswerkzeug) | KTD-Pruefer des Skills `technical-documentation` (`.claude/skills/technical-documentation/scripts/`) | `tests/ktd_skill_test.sh` ueber `make test` | Werkzeug fuer Dokumentation, nicht ausgeliefert, nicht Produktcode |
 | **Pascal/Delphi** (`.pas`) | nur noch `lyx-pascal` (Seed-Compiler, historisch, eigenes Repo) | nicht in diesem Baum | — |
