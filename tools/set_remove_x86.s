@@ -1,3 +1,13 @@
+# tools/set_remove_x86.s — Quelle von `s.remove(x)` auf Set<T> (#2825)
+#
+# Die Bytes in codegen_x86.lyx (cg_setOp) sind aus dieser Datei assembliert und
+# werden an der Aufrufstelle eingesetzt (keine Versaetze, daher kein .org):
+#
+#   as --64 -o set.o tools/set_remove_x86.s
+#   objcopy -O binary --only-section=.text set.o set.bin
+#
+# tests/set_typ_2825_test.sh vergleicht die Bytes. Dieselbe Rechnung wie
+# ir_lower._setRemove -- die beiden muessen uebereinstimmen.
 # rdi = Set, rsi = Element -> rax = 1 (entfernt) / 0 (nicht vorhanden)
 .intel_syntax noprefix
 .text

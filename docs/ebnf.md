@@ -965,7 +965,8 @@ SetType             = "Set" "<" Type ">" ;
    ZIELE: x86-64, arm64, riscv64, wasm32, win64 ausgefuehrt; i386/arm32 haben
    keine Map-Laufzeit und brechen laut ab.
    GRENZEN: eine Menge als Feld eines Structs/einer Klasse oder als
-   Array-Element muss vor dem ersten Zugriff zugewiesen werden (wie Map);
+   Array-Element muss vor dem ersten Zugriff zugewiesen werden; sonst bricht
+   `add`/`remove`/`len`/`in` mit "Set<T> nicht initialisiert" ab. Kein `?.`;
    `add`/`remove`/`len` auf Feldern eines IMPORTIERTEN Typs und auf
    importierten Modulvariablen wird nicht erkannt (Abbruch beim Uebersetzen). *)
 

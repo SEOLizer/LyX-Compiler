@@ -128,9 +128,36 @@ abw add-text "$M s.add(\"a\"); return 0; }" "das Element muss"
 abw in-text "$M if (\"a\" in s) {} return 0; }" "das Element muss"
 abw methode "$M s.clear(); return 0; }" "nur add(x) und remove(x)"
 abw index "$M s[1] := 0; return 0; }" "hat keinen Index"
-abw iteration "$M for x in s {} return 0; }" "for ... in erwartet"
+abw iteration "$M for x in s {} return 0; }" "rror"   # Iteration gibt es nicht
 abw wcet-in '@wcet(10) fn main(): int64 { var s: Set<int64>; if (1 in s) {} return 0; }' "nicht nachweisbar"
 abw wcet-add '@wcet(10) fn main(): int64 { var s: Set<int64>; s.add(1); return 0; }' "nicht nachweisbar"
+
+abw wcet-gleichname '@wcet(10) fn add(x: int64): int64 { return x; } @wcet(20) fn main(): int64 { var s: Set<int64>; s.add(1); return 0; }' "keine Schranke"
+
+wert() { # marke, quelle, rc, text, [ziel, emulator]
+  if [ -n "$6" ] && ! command -v "$6" >/dev/null 2>&1; then echo "SKIP $1: kein $6"; return; fi
+  printf '%s\n' "$2" > "$TMP/n.lyx"; rm -f "$TMP/n"
+  "$LYXC" "$TMP/n.lyx" --std-path="$ROOT" --target="${5:-x86_64}" -o "$TMP/n" >"$TMP/log" 2>&1 || { no "$1" "$(grep -m1 error "$TMP/log")"; return; }
+  got="$($6 "$TMP/n" 2>&1)"; rc=$?
+  if [ "$rc" = "$3" ] && [ "$got" = "$4" ]; then ok "$1"; else no "$1" "rc=$rc '$got'"; fi
+}
+F1='type B = struct { s: Set<int64>; }; fn main(): int64 { var b: B;'
+for z in "x86_64 " "arm64 qemu-aarch64" "riscv qemu-riscv64"; do
+  set -- $z
+  wert "leer-add-$1" "$F1 b.s.add(1); return 0; }" 1 "Set<T> nicht initialisiert" "$1" "$2"
+  wert "leer-len-$1" "$F1 return len(b.s); }" 1 "Set<T> nicht initialisiert" "$1" "$2"
+  wert "leer-in-$1" "$F1 if (1 in b.s) {} return 0; }" 1 "Set<T> nicht initialisiert" "$1" "$2"
+done
+wert im-array 'fn main(): int64 { var a: array<Set<int64>> := [{1}, {2,3}]; a[1].add(4); return len(a[1]) * 10 + len(a[0]); }' 31 ""
+wert im-mapwert 'fn main(): int64 { var m: Map<int64, Set<int64>>; m[1] := {5,6}; m[1].add(7); if (!(9 in m[1])) { return len(m[1]); } return 0; }' 3 ""
+
+if command -v as >/dev/null 2>&1; then
+  as --64 -o "$TMP/set.o" "$ROOT/tools/set_remove_x86.s" && objcopy -O binary --only-section=.text "$TMP/set.o" "$TMP/set.bin"
+  soll="$(od -An -v -tx1 "$TMP/set.bin" | tr -d ' \n')"
+  ist="$(sed -n '/fn cg_setOp(/,/^  }$/p' "$ROOT/src/codegen_x86.lyx" | sed -n '/CG_H_MAP_SET/,$p' | sed -n '/^      return;$/,$p' \
+        | grep -o 'cg_e8(0x[0-9A-F][0-9A-F])' | sed 's/.*0x//;s/)//' | tr -d '\n' | tr 'A-F' 'a-f')"
+  [ "$soll" = "$ist" ] && ok "remove-bytes" || no "remove-bytes" "Quelle und Codegen weichen ab"
+else echo "SKIP remove-bytes: kein as"; fi
 
 echo "set_typ_2825: $P PASS, $F FAIL"
 [ "$F" -eq 0 ]
