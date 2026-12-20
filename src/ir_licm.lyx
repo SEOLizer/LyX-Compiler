@@ -1,0 +1,491 @@
+// ==================================================================
+// #3154: Schleifenpass der IR -- Loop-Invariant Code Motion (LICM)
+// ==================================================================
+// Ein Befehl in einer Schleife, der in jeder Runde dasselbe rechnet, steht
+// danach einmal vor ihr. Gehoben wird nur, was
+//   * keine Nebenwirkung hat und nicht abbrechen kann (kein Speicherzugriff,
+//     kein Aufruf; DIV/MOD nur durch eine Konstante ausser 0 und -1) --
+//     damit ist es auch bei null Runden harmlos (n = 0: der Befehl lief vorher
+//     nie und laeuft jetzt einmal, ohne etwas zu bewirken);
+//   * nur Operanden hat, die ausserhalb der Schleife definiert sind oder
+//     selbst gehoben werden;
+//   * ein Laden einer deklarierten Variablen ist, die in der Schleife nirgends
+//     geschrieben wird und deren Adresse nie genommen ist (dieselbe Frage wie
+//     ir_optimize._einfachVar -- die Statistik kommt von dort).
+//
+// WOHIN: vor den Kopf der Schleife. Ein Praeheader-BLOCK gibt es dort nicht,
+// angelegt wird er auch nicht (das braeuchte einen neuen Befehl und damit
+// einen Eingriff in die Funktionstabelle): Befehle werden nur UMGESTELLT, die
+// Funktion behaelt ihre Befehlszahl. Eingefuegt wird an der einzigen Eintritts-
+// kante der Schleife -- vor dem Kopflabel, wenn der einzige Vorgaenger von
+// aussen durchfaellt (auch aus einem bedingten Sprung, `if (c) { while ... }`),
+// vor dem JMP, wenn er springt. Eine Schleife mit zwei Eintrittskanten, oder
+// deren einzige ein bedingter Sprung auf den Kopf ist, bleibt unberuehrt.
+//
+// REGISTERZUTEILUNG der Backends (#2270): Temps teilen sich physische Slots,
+// ein Wert, der ueber die Anweisung hinaus lebt, wuerde vom naechsten Temp
+// ueberschrieben. Jeder gehobene Temp bekommt deshalb einen EIGENEN Slot
+// (map[t] = neuer physischer Slot, rel[t] = -1) -- die Rahmengroesse waechst
+// um die Zahl der gehobenen Befehle. Auf diesen Zielen liegen ohnehin alle
+// Temps im Rahmen; ein Register, das zu knapp wuerde, gibt es dort nicht.
+//
+// Geschachtelte Schleifen: innere zuerst; ein Befehl, den die innere Schleife
+// vor sich gehoben hat, ist fuer die aeussere ein Kandidat wie jeder andere
+// und wandert weiter, wenn er dort ebenfalls invariant ist.
+//
+// Reichweite: nur auf den IR-Zielen (Stage 6, siehe ir_optimize.lyx). x86-64
+// geht nicht durch die IR (#3144, #2893).
+
+import src.ir;
+import src.ir_cfg;
+import src.std.alloc;
+
+pub type IrLicm = class {
+  ir:      IRModule;
+  cfg:     IrCfg;
+  du:      IrDefUse;
+  von:     int64;
+  bis:     int64;
+  slotRec: int64;
+  stD:     int64;
+  stS:     int64;
+  stO:     int64;
+  tabu:    int64;
+  mx:      int64;
+  // Puffer wachsen nur (die Arena gibt nichts zurueck).
+  kap:     int64;   // Platz je Befehl
+  zl:      int64;   // je Befehl (i-von): Index, VOR dem er eingefuegt wird; -1 = bleibt
+  inv:     int64;   // Bytes je Befehl: invariant in der laufenden Schleife
+  mv:      int64;   // ... wird gehoben
+  bad:     int64;   // ... darf nicht gehoben werden (Konstante mit fremder Verwendung)
+  ins:     int64;   // ... Einfuegepunkt
+  lblKap:  int64;
+  lblBits: int64;
+  umKap:   int64;   // Platz je Befehl im Umordnungsbereich
+  ord:     int64;
+  bnd:     int64;
+  rec:     int64;
+  side:    int64;
+
+  fn init() {
+    self.cfg := new IrCfg();
+    self.kap := 0;
+    self.lblKap := 0;
+    self.umKap := 0;
+  }
+
+  // ------------------------------------------------------------------
+  // Operandenfelder: DIE Aufzaehlung der hebbaren Opcodes
+  // ------------------------------------------------------------------
+  // 0 = nicht hebbar, sonst Zahl der Temp-Operanden (src1, src2). Eine
+  // POSITIVLISTE: ein Opcode, der hier fehlt, bleibt, wo er ist. DIV/MOD
+  // stehen mit zwei Operanden drin und werden in _pruefe zusaetzlich auf
+  // eine sichere Konstante als Teiler geprueft.
+  fn _stelligkeit(op: int64): int64 {
+    if (op == IRO_ADD || op == IRO_SUB || op == IRO_MUL || op == IRO_DIV || op == IRO_MOD) { return 2; }
+    if (op == IRO_FADD || op == IRO_FSUB || op == IRO_FMUL || op == IRO_FDIV) { return 2; }
+    if (op >= IRO_CMP_EQ && op <= IRO_CMP_GE) { return 2; }
+    if (op >= IRO_CMP_ULT && op <= IRO_CMP_UGE) { return 2; }
+    if (op >= IRO_FCMP_EQ && op <= IRO_FCMP_GE) { return 2; }
+    if (op == IRO_AND || op == IRO_OR || op == IRO_XOR || op == IRO_BITAND) { return 2; }
+    if (op == IRO_SHL || op == IRO_SHR || op == IRO_SAR) { return 2; }
+    if (op == IRO_NEG || op == IRO_FNEG || op == IRO_NOT || op == IRO_BITNOT) { return 1; }
+    if (op == IRO_FTOI || op == IRO_ITOF || op == IRO_FSQRT || op == IRO_MOVE) { return 1; }
+    if (op == IRO_F64_ZU_F32 || op == IRO_F32_ZU_F64) { return 1; }
+    return 0;
+  }
+
+  fn _callMode(i: int64): int64 {
+    return peek64(self.ir.instrBuffer + i * IR_INSTR_SIZE + 72);
+  }
+
+  // Dieselbe Frage wie IROptimize._istTemp / _einfachVar (dort steht die
+  // Begruendung); die Statistik reicht ir_optimize herein.
+  fn _istTemp(id: int64): bool {
+    if (id <= 0 || id > self.mx) { return false; }
+    if (peek64(self.stD + id * 8) != 1 || peek64(self.stS + id * 8) != 0) { return false; }
+    return !self._deklariert(id);
+  }
+
+  fn _deklariert(id: int64): bool {
+    if (self.slotRec == 0 || id < 0) { return false; }
+    if (id >= peek64(self.slotRec + IR_SLOT_OFF_VIRT)) { return false; }
+    return peek8(peek64(self.slotRec + IR_SLOT_OFF_DECL) + id) != 0;
+  }
+
+  fn _einfachVar(id: int64): bool {
+    if (id < 0 || id > self.mx || self.tabu != 0) { return false; }
+    if (!self._deklariert(id)) { return false; }
+    return peek64(self.stD + id * 8) == 0 && peek64(self.stO + id * 8) == 0;
+  }
+
+  // ------------------------------------------------------------------
+  // Einstieg: Zahl der umgestellten Befehle der Funktion [von, bis)
+  // ------------------------------------------------------------------
+  // Der Aufrufer setzt vorher ir, du, von, bis, slotRec, stD, stS, stO, tabu, mx
+  // (zehn Parameter waeren mehr, als die Aufrufkonvention sicher traegt).
+  fn laufe(): int64 {
+    var von: int64 := self.von;
+    var bis: int64 := self.bis;
+    var m: IRModule := self.ir;
+    if (self.tabu != 0 || bis - von < 4) { return 0; }
+    // Ohne Rueckwaertssprung gibt es keine Schleife -- und keinen Graphen zu bauen.
+    if (!self._hatRueckkante()) { return 0; }
+    self.cfg.baue(m, von, bis);
+    if (self.cfg.lN == 0) { return 0; }
+    self._puffer(bis - von);
+    var i: int64 := 0;
+    while (i < bis - von) {
+      poke64(self.zl + i * 8, -1);
+      poke8(self.ins + i, 0);
+      i += 1;
+    }
+    // Innere zuerst: aufsteigend nach Blockzahl (eine echt eingeschachtelte
+    // Schleife hat weniger Bloecke als die umgebende).
+    var nL: int64 := self.cfg.lN;
+    var gross: int64 := alloc(nL * 8);
+    var fertig: int64 := alloc(nL);
+    var l: int64 := 0;
+    while (l < nL) {
+      var z: int64 := 0;
+      var b: int64 := 0;
+      while (b < self.cfg.n) { if (self.cfg.imRumpf(l, b)) { z += 1; } b += 1; }
+      poke64(gross + l * 8, z);
+      poke8(fertig + l, 0);
+      l += 1;
+    }
+    var rund: int64 := 0;
+    while (rund < nL) {
+      var best: int64 := -1;
+      l := 0;
+      while (l < nL) {
+        if (peek8(fertig + l) == 0) {
+          if (best < 0 || peek64(gross + l * 8) < peek64(gross + best * 8)) { best := l; }
+        }
+        l += 1;
+      }
+      poke8(fertig + best, 1);
+      self._schleife(best);
+      rund += 1;
+    }
+    var gehoben: int64 := 0;
+    i := 0;
+    while (i < bis - von) {
+      if (peek64(self.zl + i * 8) >= 0) { gehoben += 1; }
+      i += 1;
+    }
+    if (gehoben == 0) { return 0; }
+    self._anwenden();
+    return gehoben;
+  }
+
+  // Springt irgendein JMP/BR auf ein Label, das vor ihm steht? Eine Tabelle
+  // der Labelnummern im Bereich [kleinste, groesste]; ist der Bereich
+  // unverhaeltnismaessig breit, gilt "ja" -- der Graph entscheidet dann.
+  fn _hatRueckkante(): bool {
+    var lo: int64 := 0 - 1;
+    var hi: int64 := 0 - 1;
+    var i: int64 := self.von;
+    while (i < self.bis) {
+      var op: int64 := self.ir.getInstrOp(i);
+      if (op == IRO_LABEL || op == IRO_JMP || op == IRO_BR_TRUE || op == IRO_BR_FALSE) {
+        var x: int64 := self.ir.getInstrImmInt(i);
+        if (lo < 0 || x < lo) { lo := x; }
+        if (x > hi) { hi := x; }
+      }
+      i += 1;
+    }
+    if (lo < 0) { return false; }
+    var w: int64 := hi - lo + 1;
+    if (w > 4 * (self.bis - self.von) + 4096) { return true; }
+    if (w + 1 > self.lblKap) {
+      self.lblKap := 2 * (w + 1);
+      self.lblBits := alloc(self.lblKap);
+    }
+    var k: int64 := 0;
+    while (k < w) { poke8(self.lblBits + k, 0); k += 1; }
+    i := self.von;
+    while (i < self.bis) {
+      var o: int64 := self.ir.getInstrOp(i);
+      if (o == IRO_LABEL) { poke8(self.lblBits + self.ir.getInstrImmInt(i) - lo, 1); }
+      else if (o == IRO_JMP || o == IRO_BR_TRUE || o == IRO_BR_FALSE) {
+        if (peek8(self.lblBits + self.ir.getInstrImmInt(i) - lo) != 0) { return true; }
+      }
+      i += 1;
+    }
+    return false;
+  }
+
+  fn _puffer(n: int64) {
+    if (n + 2 > self.kap) {
+      self.kap := 2 * (n + 2);
+      self.zl := alloc(self.kap * 8);
+      self.inv := alloc(self.kap);
+      self.mv := alloc(self.kap);
+      self.bad := alloc(self.kap);
+      self.ins := alloc(self.kap);
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Eine Schleife
+  // ------------------------------------------------------------------
+  fn _einfuegepunkt(l: int64): int64 {
+    var c: IrCfg := self.cfg;
+    var h: int64 := c.kopf(l);
+    var p: int64 := -1;
+    var zahl: int64 := 0;
+    var k: int64 := 0;
+    while (k < c.vorZahl(h)) {
+      var v: int64 := c.vorgaenger(h, k);
+      if (c.erreichbar(v) && !c.imRumpf(l, v)) { p := v; zahl += 1; }
+      k += 1;
+    }
+    if (zahl != 1) { return -1; }
+    var letzt: int64 := c.ende(p) - 1;
+    var op: int64 := self.ir.getInstrOp(letzt);
+    var pt: int64 := -1;
+    if (op == IRO_JMP) {
+      if (c.blockVon(c._ziel(letzt)) != h) { return -1; }
+      pt := letzt;
+    } else {
+      // bedingter Sprung AUF den Kopf: die Kante ist der Sprung, nicht der Durchfall
+      if (op == IRO_BR_TRUE || op == IRO_BR_FALSE) {
+        if (c.blockVon(c._ziel(letzt)) == h) { return -1; }
+      }
+      if (c.ende(p) != c.erster(h)) { return -1; }
+      pt := c.erster(h);
+    }
+    // Alles, was gehoben wird, steht HINTER dem Einfuegepunkt.
+    var b: int64 := 0;
+    while (b < c.n) {
+      if (c.imRumpf(l, b) && c.erster(b) < pt) { return -1; }
+      b += 1;
+    }
+    return pt;
+  }
+
+  fn _imRumpf(l: int64, i: int64): bool {
+    return self.cfg.imRumpf(l, self.cfg.blockVon(i));
+  }
+
+  // Ist Operand t (ein Temp) am Befehl i invariant?
+  fn _operandInv(t: int64, l: int64, pt: int64): bool {
+    if (t < 0 || t > self.mx) { return false; }
+    if (!self._istTemp(t)) { return false; }
+    var f: int64 := self.du.ersteDef(t);
+    if (f < 0) { return false; }
+    var d: int64 := f / 4;
+    if (self._imRumpf(l, d)) { return peek8(self.inv + d - self.von) != 0; }
+    return d < pt;
+  }
+
+  fn _pruefe(i: int64, l: int64, pt: int64): bool {
+    var op: int64 := self.ir.getInstrOp(i);
+    var d: int64 := self.ir.getInstrDest(i);
+    if (d <= 0 || d > self.mx) { return false; }   // entfernter Befehl, Rueckgabeslot
+    if (peek8(self.bad + i - self.von) != 0) { return false; }
+    if (!self._istTemp(d)) { return false; }
+    // Das Ergebnis braucht einen eigenen physischen Slot (_anwenden).
+    if (self.slotRec != 0 && d >= peek64(self.slotRec + IR_SLOT_OFF_VIRT)) { return false; }
+    if (op == IRO_CONST_INT) { return true; }
+    if (op == IRO_LOAD_LOCAL) {
+      if (self._callMode(i) != 0) { return false; }   // @volatile u. a.
+      var v: int64 := self.ir.getInstrSrc1(i);
+      if (!self._einfachVar(v)) { return false; }
+      var f: int64 := self.du.ersteDef(v);
+      while (f >= 0) {
+        if (self._imRumpf(l, f / 4)) { return false; }
+        f := self.du.naechste(f);
+      }
+      return true;
+    }
+    var n: int64 := self._stelligkeit(op);
+    if (n == 0) { return false; }
+    if (!self._operandInv(self.ir.getInstrSrc1(i), l, pt)) { return false; }
+    if (n == 2 && !self._operandInv(self.ir.getInstrSrc2(i), l, pt)) { return false; }
+    if (op == IRO_DIV || op == IRO_MOD) {
+      // Bricht bei 0 und bei MIN / -1 ab: nur durch eine Konstante ausser beiden.
+      var cd: int64 := self.du.ersteDef(self.ir.getInstrSrc2(i)) / 4;
+      if (self.ir.getInstrOp(cd) != IRO_CONST_INT) { return false; }
+      var cv: int64 := self.ir.getInstrImmInt(cd);
+      if (cv == 0 || cv == -1) { return false; }
+    }
+    return true;
+  }
+
+  fn _schleife(l: int64) {
+    var pt: int64 := self._einfuegepunkt(l);
+    if (pt < 0) { return; }
+    var n: int64 := self.bis - self.von;
+    var i: int64 := 0;
+    while (i < n) { poke8(self.bad + i, 0); i += 1; }
+    var versuch: int64 := 0;
+    while (versuch < 8) {
+      i := 0;
+      while (i < n) { poke8(self.inv + i, 0); poke8(self.mv + i, 0); i += 1; }
+      // Aufsteigend: ein Operand ist vor seiner Verwendung entschieden.
+      i := self.von;
+      while (i < self.bis) {
+        if (self._imRumpf(l, i)) {
+          if (self._pruefe(i, l, pt)) { poke8(self.inv + i - self.von, 1); }
+        }
+        i += 1;
+      }
+      // Wurzeln: invariante Rechnungen. Ein blosses Laden oder eine Konstante
+      // zieht nur mit, was eine Wurzel braucht.
+      i := self.bis - 1;
+      while (i >= self.von) {
+        if (peek8(self.inv + i - self.von) != 0) {
+          var op: int64 := self.ir.getInstrOp(i);
+          if (op != IRO_CONST_INT && op != IRO_LOAD_LOCAL) { poke8(self.mv + i - self.von, 1); }
+          if (peek8(self.mv + i - self.von) != 0) { self._operandenMit(i, l); }
+        }
+        i -= 1;
+      }
+      // Eine Konstante, die auch ein Befehl BLEIBENDER liest, bliebe in der
+      // Schleife ohne Definition (die Backends falten Konstanten am Befehl):
+      // dann hebt der Pass sie nicht -- und mit ihr nicht die Rechnung.
+      var strittig: bool := false;
+      i := self.von;
+      while (i < self.bis) {
+        if (peek8(self.mv + i - self.von) != 0 && self.ir.getInstrOp(i) == IRO_CONST_INT) {
+          var f: int64 := self.du.ersteNutzung(self.ir.getInstrDest(i));
+          while (f >= 0) {
+            if (peek8(self.mv + f / 4 - self.von) == 0) {
+              poke8(self.bad + i - self.von, 1);
+              strittig := true;
+            }
+            f := self.du.naechste(f);
+          }
+        }
+        i += 1;
+      }
+      if (!strittig) {
+        i := self.von;
+        while (i < self.bis) {
+          if (peek8(self.mv + i - self.von) != 0) {
+            poke64(self.zl + (i - self.von) * 8, pt);
+            poke8(self.ins + pt - self.von, 1);
+          }
+          i += 1;
+        }
+        return;
+      }
+      versuch += 1;
+    }
+    // Nicht zur Ruhe gekommen: diese Schleife bleibt, wie sie ist.
+  }
+
+  // Die Operanddefinitionen eines gehobenen Befehls ziehen mit.
+  fn _operandenMit(i: int64, l: int64) {
+    var op: int64 := self.ir.getInstrOp(i);
+    var n: int64 := self._stelligkeit(op);
+    if (n >= 1) { self._mitDef(self.ir.getInstrSrc1(i), l); }
+    if (n >= 2) { self._mitDef(self.ir.getInstrSrc2(i), l); }
+  }
+
+  fn _mitDef(t: int64, l: int64) {
+    var f: int64 := self.du.ersteDef(t);
+    if (f < 0) { return; }
+    var d: int64 := f / 4;
+    if (self._imRumpf(l, d)) { poke8(self.mv + d - self.von, 1); }
+  }
+
+  // ------------------------------------------------------------------
+  // Umstellen: ein Durchgang, ein Satz Befehle
+  // ------------------------------------------------------------------
+  fn _anwenden() {
+    var n: int64 := self.bis - self.von;
+    var pmin: int64 := self.bis;
+    var qmax: int64 := self.von;
+    var i: int64 := 0;
+    while (i < n) {
+      if (peek8(self.ins + i) != 0 && self.von + i < pmin) { pmin := self.von + i; }
+      if (peek64(self.zl + i * 8) >= 0 && self.von + i > qmax) { qmax := self.von + i; }
+      i += 1;
+    }
+    var m: int64 := qmax - pmin + 1;
+    if (m + 2 > self.umKap) {
+      self.umKap := 2 * (m + 2);
+      self.ord := alloc(self.umKap * 8);
+      self.bnd := alloc(self.umKap * 8);
+      self.rec := alloc(self.umKap * IR_INSTR_SIZE);
+      self.side := alloc(self.umKap * 8);
+    }
+
+    // neue Reihenfolge; bnd[x] = wo die Grenze VOR dem alten Befehl x landet
+    var aus: int64 := 0;
+    var x: int64 := pmin;
+    while (x <= qmax) {
+      poke64(self.bnd + (x - pmin) * 8, pmin + aus);
+      if (peek8(self.ins + x - self.von) != 0) {
+        var j: int64 := x + 1;
+        while (j <= qmax) {
+          if (peek64(self.zl + (j - self.von) * 8) == x) { poke64(self.ord + aus * 8, j); aus += 1; }
+          j += 1;
+        }
+      }
+      if (peek64(self.zl + (x - self.von) * 8) < 0) { poke64(self.ord + aus * 8, x); aus += 1; }
+      x += 1;
+    }
+    if (aus != m) {
+      PrintStr("ir_licm: Umordnung ist keine Permutation\n"c);
+      exit(1);
+    }
+    // Eine Grenze vor einem gehobenen Befehl liegt vor dem naechsten bleibenden.
+    poke64(self.bnd + m * 8, qmax + 1);
+    x := qmax;
+    while (x >= pmin) {
+      if (peek64(self.zl + (x - self.von) * 8) >= 0) {
+        poke64(self.bnd + (x - pmin) * 8, peek64(self.bnd + (x - pmin + 1) * 8));
+      }
+      x -= 1;
+    }
+
+    // Slots: Freigabegrenzen der bleibenden Temps mitziehen, gehobene Temps
+    // bekommen einen eigenen physischen Slot.
+    if (self.slotRec != 0) {
+      var virt: int64 := peek64(self.slotRec + IR_SLOT_OFF_VIRT);
+      var relT: int64 := peek64(self.slotRec + IR_SLOT_OFF_REL);
+      var t: int64 := 0;
+      while (t < virt) {
+        var r: int64 := peek64(relT + t * 8);
+        if (r >= pmin && r <= qmax) { poke64(relT + t * 8, peek64(self.bnd + (r - pmin) * 8)); }
+        t += 1;
+      }
+      var mapT: int64 := peek64(self.slotRec + IR_SLOT_OFF_MAP);
+      i := 0;
+      while (i < n) {
+        if (peek64(self.zl + i * 8) >= 0) {
+          var dst: int64 := self.ir.getInstrDest(self.von + i);
+          var anz: int64 := peek64(self.slotRec + IR_SLOT_OFF_ANZ);
+          poke64(mapT + dst * 8, anz);
+          poke64(self.slotRec + IR_SLOT_OFF_ANZ, anz + 1);
+          poke64(relT + dst * 8, -1);
+        }
+        i += 1;
+      }
+    }
+
+    // Befehle samt Seitentabellen umkopieren
+    var buf: int64 := self.ir.instrBuffer;
+    var k: int64 := 0;
+    while (k < m) {
+      var q: int64 := peek64(self.ord + k * 8);
+      memcpy(self.rec + k * IR_INSTR_SIZE, buf + q * IR_INSTR_SIZE, IR_INSTR_SIZE);
+      k += 1;
+    }
+    memcpy(buf + pmin * IR_INSTR_SIZE, self.rec, m * IR_INSTR_SIZE);
+    if (self.ir.srcLineBuf != 0) {
+      k := 0;
+      while (k < m) { poke64(self.side + k * 8, peek64(self.ir.srcLineBuf + peek64(self.ord + k * 8) * 8)); k += 1; }
+      memcpy(self.ir.srcLineBuf + pmin * 8, self.side, m * 8);
+    }
+    if (self.ir.astNodeBuf != 0) {
+      k := 0;
+      while (k < m) { poke64(self.side + k * 8, peek64(self.ir.astNodeBuf + peek64(self.ord + k * 8) * 8)); k += 1; }
+      memcpy(self.ir.astNodeBuf + pmin * 8, self.side, m * 8);
+    }
+  }
+}
