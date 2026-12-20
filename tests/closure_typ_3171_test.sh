@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# tests/closure_typ_3171_test.sh — #3171: `closure(T): R`, der Typ fuer
+# einfangende Lambdas (Satz {Code, Umgebung}).
+#
+# Gemessen wird die Ausgabe auf x86_64, arm64 und riscv64 (qemu) gegen den
+# festen Sollwert: Uebergabe (Funktion, Methode, importierte Funktion, Lambda,
+# blanke Funktion), zwei Umgebungen nebeneinander, Lebensdauer nach zwei
+# weiteren Rahmen, Aufrufzaehler. Gegenseite: was nur eine Adresse traegt
+# (`fn(...)`), weist weiter ab (#1249), und die nicht umgesetzten Formen weisen
+# beim Uebersetzen ab.
+set -uo pipefail
+ulimit -c 0
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+LYXC="${LYXC:-$ROOT/lyxc}"
+_g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+FAIL=0
+fail() { echo "FAIL: $*"; FAIL=1; }
+
+cat > "$TMP/cllib.lyx" <<'LYX'
+unit cllib;
+pub fn LibRuf(g: closure(int64): int64, v: int64): int64 { return g(v); }
+LYX
+cat > "$TMP/p.lyx" <<'LYX'
+import cllib;
+var gz: int64 := 0;
+fn Wende(g: closure(int64): int64, v: int64): int64 { gz := gz + 1; return g(v); }
+fn Zwei(g: closure(int64): int64, h: closure(int64): int64): int64 { return g(5) * 1000 + h(5); }
+fn dbl(x: int64): int64 { return x*2; }
+fn Mach(n: int64): closure(int64): int64 { return fn(x: int64): int64 { return x + n; }; }
+fn Weiter(g: closure(int64): int64): int64 { return Wende(g, 1); }
+fn Stoer(a: int64): int64 { var b: int64[64]; var i: int64 := 0; while (i < 64) { b[i] := a + i; i := i + 1; } return b[63]; }
+type K = class { n: int64; fn Ruf(g: closure(int64): int64): int64 { return g(self.n); } };
+fn zahl(v: int64) { PrintInt(v); PrintStr(" "); }
+fn main(): int64 {
+  var offset := 10;
+  var f := fn(x: int64): int64 { return x + offset; };
+  zahl(Wende(f, 5));
+  zahl(Wende(fn(x: int64): int64 { return x + offset; }, 5));
+  zahl(Wende(dbl, 7));
+  zahl(Zwei(Mach(10), Mach(100)));
+  var a: closure(int64): int64 := Mach(10);
+  var b: closure(int64): int64 := Mach(100);
+  var c: closure(int64): int64 := dbl;
+  var x: int64 := Stoer(1) + Stoer(2);
+  zahl(a(5)); zahl(b(5)); zahl(a(5)); zahl(c(4));
+  a := dbl; zahl(a(21));
+  a := f; zahl(Weiter(a));
+  offset := 0; zahl(Wende(f, 5));
+  var k := new K(); k.n := 4; zahl(k.Ruf(f));
+  zahl(LibRuf(f, 1)); zahl(LibRuf(dbl, 1));
+  var kette := fn(g: int64): int64 { return f(g) + 100; };
+  zahl(LibRuf(kette, 5));
+  zahl(gz);
+  return 0;
+}
+LYX
+SOLL="15 15 14 15105 15 105 15 8 42 11 15 14 11 2 115 5 "
+: closure.gueltig
+for ziel in x86_64 arm64 riscv64; do
+  q=""; t=""
+  [ $ziel = arm64 ] && { q=qemu-aarch64; t=--target=arm64; }
+  [ $ziel = riscv64 ] && { q=qemu-riscv64; t=--target=riscv64; }
+  if [ -n "$q" ] && ! command -v $q >/dev/null; then echo "SKIP: $q fehlt"; continue; fi
+  if ! (cd "$TMP" && "$LYXC" p.lyx --std-path="$ROOT" $t -o p_$ziel > p_$ziel.log 2>&1); then
+    fail "$ziel: uebersetzt nicht: $(grep -im3 error "$TMP/p_$ziel.log")"; continue; fi
+  ist="$(timeout 20 $q "$TMP/p_$ziel")"; rc=$?
+  [ $rc = 0 ] && [ "$ist" = "$SOLL" ] || fail "$ziel: rc=$rc Ausgabe '$ist' statt '$SOLL'"
+done
+
+# Methoden: virtuell mit super, statisch, ueber ein Interface.
+cat > "$TMP/e.lyx" <<'LYX'
+type B = class { n: int64; virtual fn M(g: closure(int64): int64): int64 { return g(self.n); }
+  static fn S(g: closure(int64): int64): int64 { return g(1); } };
+type D = class extends B { override fn M(g: closure(int64): int64): int64 { return super.M(g) + 1000; } };
+type I = interface { fn Q(g: closure(int64): int64): int64; };
+type C = class implements I { fn Q(g: closure(int64): int64): int64 { return g(4); } };
+fn dbl(x: int64): int64 { return x*2; }
+fn main(): int64 {
+  var o := 10;
+  var f := fn(x: int64): int64 { return x + o; };
+  var d := new D(); d.n := 2;
+  var b: B := d;
+  PrintInt(b.M(f)); PrintStr(" ");
+  PrintInt(d.M(dbl)); PrintStr(" ");
+  PrintInt(B.S(f)); PrintStr(" ");
+  PrintInt(B.S(dbl)); PrintStr(" ");
+  var q: I := new C();
+  PrintInt(q.Q(f)); PrintStr(" ");
+  PrintInt(q.Q(dbl)); PrintStr("\n");
+  return 0;
+}
+LYX
+for ziel in x86_64 arm64 riscv64; do
+  q=""; t=""
+  [ $ziel = arm64 ] && { q=qemu-aarch64; t=--target=arm64; }
+  [ $ziel = riscv64 ] && { q=qemu-riscv64; t=--target=riscv64; }
+  if [ -n "$q" ] && ! command -v $q >/dev/null; then continue; fi
+  if ! (cd "$TMP" && "$LYXC" e.lyx --std-path="$ROOT" $t -o e_$ziel > e_$ziel.log 2>&1); then fail "$ziel: e.lyx uebersetzt nicht"; continue; fi
+  ist="$(timeout 20 $q "$TMP/e_$ziel")"
+  [ "$ist" = "1012 1004 11 2 14 8" ] || fail "$ziel: Methoden '$ist'"
+done
+
+# Satz -> fn(...): zur Laufzeit laut (rc 1, kein Signal, kein Wert).
+cat > "$TMP/r.lyx" <<'LYX'
+fn W(g: fn(int64): int64): int64 { return g(1); }
+fn C(g: closure(int64): int64): int64 { return W(g); }
+fn main(): int64 { var o := 3; PrintInt(C(fn(x: int64): int64 { return x+o; })); return 0; }
+LYX
+(cd "$TMP" && "$LYXC" r.lyx --std-path="$ROOT" -o r >r.log 2>&1) || fail "r.lyx uebersetzt nicht"
+ist="$("$TMP/r" 2>/dev/null)"; rc=$?
+[ $rc = 1 ] && case "$ist" in *4*) false;; *) true;; esac || fail "Satz an fn(...): rc=$rc '$ist'"
+
+# Uebersetzung muss abweisen, mit Meldung.
+: closure.ungueltig
+weise_ab() { # name, erwartete Meldung, Quelltext
+  printf '%s\n' "$3" > "$TMP/n.lyx"
+  if (cd "$TMP" && "$LYXC" n.lyx --std-path="$ROOT" -o n >n.log 2>&1); then fail "$1: angenommen"
+  elif ! grep -q "$2" "$TMP/n.log"; then fail "$1: andere Meldung: $(head -3 "$TMP/n.log")"; fi
+}
+M='fn main(): int64 { return 0; }'
+weise_ab "Literal an fn(...)" "#1249" 'fn W(g: fn(int64): int64, h: closure(int64): int64): int64 { return g(1); }
+fn main(): int64 { var o := 3; return W(fn(x: int64): int64 { return x+o; }, fn(x: int64): int64 { return x; }); }'
+weise_ab "Feld" "#3171" "type S = struct { g: closure(int64): int64; }; $M"
+weise_ab "Array" "#3171" "fn main(): int64 { var a: array<closure(int64): int64>[2]; return 0; }"
+weise_ab "Modulvariable" "#3171" "var g: closure(int64): int64; $M"
+weise_ab "Typalias" "#3171" "type C = closure(int64): int64; $M"
+weise_ab "extern" "#3171" "extern fn q(g: closure(int64): int64): int64 link \"libc.so.6\"; $M"
+weise_ab "generisch" "#3171" "fn G<T>(g: closure(int64): int64, v: T): int64 { return 0; } $M"
+weise_ab "Lambda-Parameter" "#3171" 'fn main(): int64 { var h := fn(g: closure(int64): int64): int64 { return g(1); }; return 0; }'
+weise_ab "als Wert" "#3171" 'fn W(g: closure(int64): int64): int64 { return g(1); }
+fn main(): int64 { var p := W; return 0; }'
+# `closure` bleibt ein gewoehnlicher Name.
+: closure.grenz
+printf 'fn main(): int64 { var closure := 3; PrintInt(closure); return 0; }\n' > "$TMP/w.lyx"
+(cd "$TMP" && "$LYXC" w.lyx --std-path="$ROOT" -o w >w.log 2>&1) && [ "$("$TMP/w")" = 3 ] || fail "closure als Name"
+
+[ $FAIL = 0 ] && echo "PASS: closure-Typ (#3171)"
+exit $FAIL

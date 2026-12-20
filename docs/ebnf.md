@@ -808,6 +808,7 @@ PrimaryType         = BuiltinType
                     | MapType
                     | SetType
                     | FnPtrType
+                    | ClosureType
                     | MethodPtrType ;
 
 GenericTypeRef      = Ident "<" TypeArgList ">" ;   (* #2134, siehe TypeDecl *)
@@ -962,6 +963,23 @@ TupleType           = "(" Type "," Type ")" ;
    Abschnitt 16 (#2932), hier zweimal. *)
 
 FnPtrType           = "fn" "(" [ FnPtrParams ] ")" [ ":" Type ] ;
+
+ClosureType         = "closure" "(" [ FnPtrParams ] ")" [ ":" Type ] ;
+
+(* #3171: `closure` ist ein weiches Wort, nur unmittelbar vor `(` in
+   Typposition. Der Wert ist ein Satz {Code, Umgebung}; er nimmt einfangende
+   und nicht einfangende Lambdas und Funktionsnamen auf. `fn(...)` bleibt die
+   nackte Adresse (FFI, Tabellen); ein Satz mit Umgebung an `fn(...)` wird
+   weiter abgewiesen (Literal beim Uebersetzen, Variable zur Laufzeit).
+
+   ERLAUBT nur an: Parameter einer Funktion oder Methode, lokale Variable,
+   Rueckgabetyp. Alles andere weist die Uebersetzung ab: Struct-/Klassenfeld,
+   Array-Element, Modulvariable, Typalias, `extern fn`, Parameter eines
+   Lambdas oder einer generischen Funktion, Methoden importierter Klassen, die
+   Funktion selbst als Wert.
+
+   LEBENSDAUER: die Umgebung liegt auf dem Heap, sie ueberlebt die Funktion,
+   die sie angelegt hat. Niemand gibt sie frei. EINFANGEN bleibt by value. *)
 
 MethodPtrType       = "method" "(" [ FnPtrParams ] ")" [ ":" Type ] ;
 
