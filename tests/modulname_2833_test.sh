@@ -61,6 +61,10 @@ lauf modulname.zuweisung-new 14 x86_64 'import glob;\nfn main(): int64 { glob::g
 weist modulname.allow-nicht-pub "line 3): Modul 'geo' exportiert kein 'privat'" 'import geo;\n@allow(W001)\nfn main(): int64 { return geo::privat(); }\n'
 weist modulname.verdeckt-methode "deklariert selbst den Namen" 'import geo;\ntype A = class { fn zwei(): int64 { return 1; } };\nfn main(): int64 { return geo::zwei(); }\n'
 weist modulname.verdeckt-andere-funktion "deklariert selbst den Namen" 'import geo;\nfn f() { var K: int64 := 1; }\nfn main(): int64 { return geo::K; }\n'
+printf 'unit gg;\npub type Box<T> = class { v: T; fn Init() { self.v := 3 as T; } };\npub fn id<T>(x: T): T { return x; }\n' > "$TMP/gg.lyx"
+lauf modulname.generisch 7 x86_64 'import gg;\nfn main(): int64 { var b: gg::Box<int64> := new gg::Box<int64>(); b.Init(); return b.v + gg::id<int64>(4); }\n'
+# FA-4/FA-10: nur die Exportpruefung faengt den Namen eines FREMDEN Moduls
+weist modulname.fremdes-modul "exportiert kein 'doppelt'" 'import geo;\nimport mitte;\nfn main(): int64 { return geo::doppelt(); }\n'
 weist modulname.nicht-pub "exportiert kein 'privat'" 'import geo;\nfn main(): int64 { return geo::privat(); }\n'
 weist modulname.unbekanntes-symbol "exportiert kein 'nix'" 'import geo;\nfn main(): int64 { return geo::nix; }\n'
 weist modulname.unbekanntes-modul "kein importiertes Modul" 'fn main(): int64 { return geo::K; }\n'
