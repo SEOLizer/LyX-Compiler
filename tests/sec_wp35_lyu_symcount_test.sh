@@ -29,7 +29,7 @@ make_lyu() {
 import sys, struct
 path, sc = sys.argv[1], int(sys.argv[2])
 data  = b'LYU\x00'
-data += struct.pack('<H', 3) + b'\x00\x00'  # version=3, arch=0, flags=0
+data += struct.pack('<H', 4) + b'\x00\x00'  # version=4, arch=0, flags=0
 data += struct.pack('<H', 4) + b'test'       # unit name "test"
 data += struct.pack('<HHH', 0, 0, 0)        # v2+: Beschreibung, Autor, Copyright (leer)
 data += struct.pack('<I', sc)                # symCount
@@ -45,7 +45,7 @@ make_lyu_with_sym() {
 import sys, struct
 path, name = sys.argv[1], sys.argv[2].encode()
 data  = b'LYU\x00'
-data += struct.pack('<H', 3) + b'\x00\x00'
+data += struct.pack('<H', 4) + b'\x00\x00'
 data += struct.pack('<H', 4) + b'test'
 data += struct.pack('<HHH', 0, 0, 0)
 data += struct.pack('<I', 1)     # symCount=1

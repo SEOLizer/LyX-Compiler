@@ -42,8 +42,9 @@ LYX
 
 # 1) Die .lyu beschreibt die Bindung samt Bibliothek.
 INFO="$("$LYXC" --unit-info "$T/nur/ff/zahl.lyu" 2>&1)"
-if printf '%s' "$INFO" | grep -q 'extern fn atoi() link "libc.so.6";'; then
-  pr ok "die .lyu beschreibt 'extern fn atoi() link \"libc.so.6\"'"
+# #3551: die Signatur steht mit in der Beschreibung (Fassung 4)
+if printf '%s' "$INFO" | grep -q 'extern fn atoi(s: pchar): int64 link "libc.so.6";'; then
+  pr ok "die .lyu beschreibt 'extern fn atoi(s: pchar): int64 link \"libc.so.6\"'"
 else
   pr no "keine extern-Beschreibung: $(printf '%s' "$INFO" | grep -i extern | head -2)"
 fi
