@@ -12098,6 +12098,8 @@ self.irAliasRuf := 0;
     if r == 0 {
       var d: int64 := self._findTypeDecl(tnP, tnL);
       if d >= 0 && (self.nodeKind(d) == NK_STRUCT_DECL || (self.nodeIVal(d) & 16) != 0) { r := self.structGroesse(d); }
+      // #3591: methodlose Klasse ueber 8 Byte liegt inline (wie _arrStructElemGroesse).
+      if d >= 0 && r == 0 && self._istMethodlosDecl(d) != 0 && self.structGroesse(d) > 8 { r := self.structGroesse(d); }
     }
     return r;
   }
@@ -14988,6 +14990,12 @@ self.irAliasRuf := 0;
         // einem Cast (`puffer as S` liest den Speicher als S) und nicht bei
         // `new` (frischer Speicher) — dieselben Ausnahmen wie auf x86.
         var vdWs: int64 := self._wertStructBytes(self._genSubst(self.nodeC0(stmt)));
+        // #3591: `var z: K := arr[i]` mit inline liegendem Element (methodlose Klasse)
+        // kopiert wie ein Struct -- sonst ist z ein Alias ins Array (x86 dasselbe).
+        if vdWs == 0 && self.nodeKind(vdInit) == NK_INDEX && self.nodeC0(vdInit) >= 0
+           && self.nodeKind(self.nodeC0(vdInit)) == NK_IDENT {
+          vdWs := self._arrStructElemGroesse(self._pushZielTyp(self.nodeC0(vdInit)));
+        }
         var vdKf: int64 := 0;
         if vdWs > 0 && self.nodeKind(vdInit) != NK_CAST && self.nodeKind(vdInit) != NK_NEW {
           vdKf := self._strukFreiWenn(self.arrBody, self._genSubst(self.nodeC0(stmt)), self.nodeSVal(stmt), self.nodeSLen(stmt));
@@ -15009,7 +15017,8 @@ self.irAliasRuf := 0;
         // wenn der Name den Rahmen nicht verlaesst -- wie `var a: array<T>;` (art 2).
         // Aufrufergebnisse bleiben aussen vor: wem der Block gehoert, ist nicht zu sehen.
         if self.arrBody >= 0 && self._arrFrisch(stmt, vdInit) != 0
-           && self._arrFlucht(self.arrBody, self.nodeSVal(stmt), self.nodeSLen(stmt), 0, 0, 1) == 0 {
+           && self._arrFlucht(self.arrBody, self.nodeSVal(stmt), self.nodeSLen(stmt), 0, 0, 1) == 0
+           && self._arrInlineFreiOk(self._genSubst(self.nodeC0(stmt)), self.nodeSVal(stmt), self.nodeSLen(stmt)) != 0 {
           // #3527: die von `new K[n]` angelegten Objekte gehoeren dem Array, wenn nur
           // `a[i].f` vorkommt (kein `a[i]` als Wert, kein `a[i] := o`).
           if self.nodeKind(vdInit) == NK_NEW && (self.nodeIVal(vdInit) & 40) == 8
@@ -15017,7 +15026,7 @@ self.irAliasRuf := 0;
             self.arrFreiObjG := self._neuObjektBytes(self.nodeSVal(vdInit), self.nodeSLen(vdInit));
             self.arrFreiObjN := -1;
           }
-          self._arrFreiAnmelden(vdSlot, 2, 0);
+          self._arrFreiAnmelden(vdSlot, 2, self._arrInlineSchritt(self._genSubst(self.nodeC0(stmt))));
         }
       } else {
         // #3269: Ohne Startwert ist eine lokale Variable 0 (null bei Zeigern und
@@ -15136,8 +15145,9 @@ self.irAliasRuf := 0;
           // Blockende zurueck, wenn der Name den Rahmen nicht verlaesst. Dieser
           // Zweig steht in der else-if-Kette -- dort einhaengen, nicht davor.
           if self.arrBody >= 0
-             && self._arrFlucht(self.arrBody, self.nodeSVal(stmt), self.nodeSLen(stmt), 0, 0, 1) == 0 {
-            self._arrFreiAnmelden(vdSlot, 2, 0);
+             && self._arrFlucht(self.arrBody, self.nodeSVal(stmt), self.nodeSLen(stmt), 0, 0, 1) == 0
+             && self._arrInlineFreiOk(vdType, self.nodeSVal(stmt), self.nodeSLen(stmt)) != 0 {
+            self._arrFreiAnmelden(vdSlot, 2, self._arrInlineSchritt(vdType));
           }
         }
         else if vdType >= 0 {
@@ -15347,8 +15357,14 @@ self.irAliasRuf := 0;
       self.irAddInstrDirect(IRO_BR_FALSE, -1, slot, -1, lEnde);
       var cap: int64 := self.allocTemp();
       self.irAddInstrDirect(IRO_LOAD_FIELD, cap, slot, 0, 0);
-      var cap2: int64 := self._t1Rechnung(IRO_ADD, cap, self._konst(2));
-      var bytes: int64 := self._t1Rechnung(IRO_SHL, cap2, self._konst(3));
+      // #3591: Inline-Elemente (Schritt in groesse) -- Block = cap*Schritt+16, wie die Anlage.
+      var bytes: int64 := 0;
+      if peek64(rec + 16) > 8 {
+        bytes := self._t1Rechnung(IRO_ADD, self._t1Rechnung(IRO_MUL, cap, self._konst(peek64(rec + 16))), self._konst(16));
+      } else {
+        var cap2: int64 := self._t1Rechnung(IRO_ADD, cap, self._konst(2));
+        bytes := self._t1Rechnung(IRO_SHL, cap2, self._konst(3));
+      }
       var fr: int64 := self.allocTemp();
       self.irAddInstrDirect(IRO_FREE, fr, slot, bytes, 0);
       self.irAddInstrDirect(IRO_STORE_LOCAL, slot, self._konst(0), -1, 0);
@@ -15393,6 +15409,68 @@ self.irAliasRuf := 0;
     poke64(self.deferBuf + self.deferCount * 8, 0 - self.arrFreiN - 2);
     self.deferCount += 1;
     self.arrFreiN += 1;
+  }
+
+  // #3591: Schrittweite (Blockgroesse je Element) eines INLINE liegenden Elements einer
+  // methodlosen Klasse im dynamischen Array; 0, wenn die Elemente Zeiger sind.
+  fn _arrInlineSchritt(tn: int64): int64 {
+    var st: int64 := self._arrStructElemGroesse(tn);
+    if st <= 8 || self._arrIstWertElem(tn) != 0 { return 0; }
+    return st;
+  }
+
+  fn _arrIstWertElem(tn: int64): int64 {
+    if self._wertStructBytes(self._arrElemTyp(tn)) > 0 { return 1; }
+    return 0;
+  }
+
+  // #3591: Darf der Block eines dynamischen Arrays mit inline liegenden Elementen einer
+  // methodlosen Klasse am Blockende zurueckgehen? Nein, wenn ein `nm[i]` als Wert
+  // herausgegeben wird (return, Argument, Zuweisung): dann zeigte die Referenz danach
+  // ins Leere. Erlaubt: `nm[i].f`, `nm[i] := x`, `var z: K := nm[i]` (Kopie).
+  // Wert-Structs bleiben wie bisher (#3589 kopiert sie beim Ruecklauf).
+  fn _arrInlineFreiOk(tn: int64, nm: pchar, nl: int64): int64 {
+    if self._arrInlineSchritt(tn) == 0 { return 1; }
+    if self.arrBody < 0 { return 0; }
+    if self._arrInlineEntweicht(self.arrBody, nm, nl, 0) != 0 { return 0; }
+    return 1;
+  }
+
+  fn _arrInlineEntweicht(ni: int64, nm: pchar, nl: int64, tiefe: int64): int64 {
+    if tiefe > 200 { return 1; }
+    var cur: int64 := ni;
+    while cur >= 0 {
+      var k: int64 := self.nodeKind(cur);
+      var c0: int64 := self.nodeC0(cur);
+      var c1: int64 := self.nodeC1(cur);
+      var kindBasis: int64 := 0;
+      var declKopie: int64 := 0;
+      if (k == NK_FIELD || k == NK_ASSIGN) && c0 >= 0 && self.nodeKind(c0) == NK_INDEX
+         && self._indexAufName(c0, nm, nl) != 0 {
+        kindBasis := 1;
+        if self._arrInlineEntweicht(self.nodeC1(c0), nm, nl, tiefe + 1) != 0 { return 1; }
+        if k == NK_ASSIGN && self._arrInlineEntweicht(c1, nm, nl, tiefe + 1) != 0 { return 1; }
+      }
+      if k == NK_VAR_DECL && c1 >= 0 && self.nodeKind(c1) == NK_INDEX && self._indexAufName(c1, nm, nl) != 0 {
+        declKopie := 1;
+        if self._arrInlineEntweicht(self.nodeC1(c1), nm, nl, tiefe + 1) != 0 { return 1; }
+      }
+      if kindBasis == 0 && declKopie == 0 && self._indexAufName(cur, nm, nl) != 0 { return 1; }
+      if kindBasis == 0 && self._arrInlineEntweicht(c0, nm, nl, tiefe + 1) != 0 { return 1; }
+      if declKopie == 0 && self._arrInlineEntweicht(c1, nm, nl, tiefe + 1) != 0 { return 1; }
+      if self._arrInlineEntweicht(self.nodeC2(cur), nm, nl, tiefe + 1) != 0 { return 1; }
+      if self._arrInlineEntweicht(self.nodeC3(cur), nm, nl, tiefe + 1) != 0 { return 1; }
+      cur := self.nodeNext(cur);
+    }
+    return 0;
+  }
+
+  fn _indexAufName(ix: int64, nm: pchar, nl: int64): int64 {
+    if ix < 0 || self.nodeKind(ix) != NK_INDEX { return 0; }
+    var b: int64 := self.nodeC0(ix);
+    if b < 0 || self.nodeKind(b) != NK_IDENT { return 0; }
+    if self.nodeSLen(b) == nl && self.seq(self.nodeSVal(b), nl, nm, nl) { return 1; }
+    return 0;
   }
 
   // 1 = der Name `nm` kann die Funktion verlassen (oder: nicht sicher), 0 = nein.
@@ -24141,15 +24219,30 @@ self.irAliasRuf := 0;
     var et: int64 := self._arrElemTyp(tn);
     if et < 0 { return 0; }
     var ed: int64 := self._typeNodeToDecl(et);
-    if ed < 0 || (self.nodeIVal(ed) & 16) == 0 { return 0; }
+    if ed < 0 { return 0; }
+    var wert: int64 := self.nodeIVal(ed) & 16;
+    // #3591: eine METHODLOSE Klasse ueber 8 Byte liegt im dynamischen Array
+    // INLINE und wird beim push kopiert (wie x86 cg_elemInlineStruct). Ohne
+    // Methoden und ohne Wert-Flag bleibt sie Referenz.
+    if wert == 0 && self._istMethodlosDecl(ed) == 0 { return 0; }
     var g: int64 := self.structGroesse(ed);
     if g > 8 { return g; }
     // #3383: auch ein Struct bis 8 Byte liegt INLINE -- Schrittweite acht, der
     // Slot IST das Element. Bis hierher fiel es in den Zeigerpfad (`a[i] := s`
     // legte die Adresse ab, x86 ebenso). Dieselbe Bedingung wie auf x86
     // (cg_dynSchritt / lhsElemBytes > 0); die beiden muessen uebereinstimmen.
-    if g > 0 { return 8; }
+    // Eine methodlose Klasse bis 8 Byte bleibt Referenz (x86: sz > 8).
+    if g > 0 && wert != 0 { return 8; }
     return 0;
+  }
+
+  // #3591: Klasse ohne Methoden, ohne Vererbung und ohne `implements` -- auf x86
+  // liegt sie als Struct (VMTOFF -1, cg_istStructDecl). Dieselbe Bedingung.
+  fn _istMethodlosDecl(d: int64): int64 {
+    if d < 0 || self.nodeKind(d) != NK_TYPE_DECL { return 0; }
+    if (self.nodeIVal(d) & (2 | 32)) != 0 { return 0; }
+    if self.nodeC1(d) != -1 || self.nodeC2(d) != -1 { return 0; }
+    return 1;
   }
 
   // #3530: `[N][M]T` liegt flach -- {cap,len}-Kopf, dann N*M Slots zu 8 Byte,

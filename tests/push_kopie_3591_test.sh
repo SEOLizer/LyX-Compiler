@@ -4,9 +4,8 @@
 # der WERT nach dem Aendern des Quellobjekts, nach dispose und nach Folgeallokationen
 # (kein use-after-free), sowie die Ablehnung von `dispose arr[i]` (das Element hat
 # keinen eigenen Block; Segfault vorher).
-# Ziel: x86-64 nativ. arm64/riscv64 haben noch Referenz-Semantik fuer methodlose
-# Klassen im dynamischen Array (`new K[n]` braucht dort dasselbe Layout, sonst
-# bricht tests/new_klassen_3528_test.sh); die Angleichung ist offen (#3591).
+# Ziele: x86-64, arm64, riscv64 (unter qemu). Vor dem Angleichen (IR-Weg) hielten
+# arm64/riscv64 Referenz-Semantik: Wert 7 9 statt 1 1 (HEAD-Compiler, gemessen).
 set -uo pipefail
 ulimit -c 0
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -69,7 +68,7 @@ fn main(): int64 {
 }
 LYX
 
-for ziel in x86; do
+for ziel in x86 arm64 riscv64; do
   case "$ziel" in x86) emu=""; tf="--target=x86_64";; arm64) emu="$QEMU_ARM64"; tf="--target=arm64";; riscv64) emu="$QEMU_RISCV64"; tf="--target=riscv64";; esac
   [ "$ziel" = x86 ] || [ -n "$emu" ] || { echo "HINWEIS: kein Emulator fuer $ziel, uebersprungen"; continue; }
   if "$LYXC" --std-path="$ROOT" $tf "$TMP/wert.lyx" -o "$TMP/wert.$ziel" >"$TMP/log.$ziel" 2>&1; then

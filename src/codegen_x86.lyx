@@ -14653,6 +14653,71 @@ pub type Codegen = class {
     return 0;
   }
 
+  // #3591: Wird ein INLINE liegendes Element `a[i]` als Wert benutzt (Argument, Rueckgabe,
+  // Zuweisung, Deklaration), so koennte eine Referenz darauf entweichen. Erlaubt sind nur
+  // `a[i].f` (lesend und schreibend) und `a[i] := x` (kopiert in den Slot). 1 = entweicht
+  // oder unklar; `push(a, x)` und `len(a)` sind keine Elementnutzung.
+  fn cg_arrElemWertEntweicht(ni: int64, nm: pchar, nl: int64, tiefe: int64): int64 {
+    if (tiefe > 200) { return 1; }
+    var cur: int64 := ni;
+    while (cur >= 0) {
+      var k: int64 := self.cg_nkind(cur);
+      var c0: int64 := self.cg_nc0(cur);
+      var c1: int64 := self.cg_nc1(cur);
+      var c2: int64 := self.cg_nc2(cur);
+      var c3: int64 := self.cg_nc3(cur);
+      var kindBasis: int64 := 0;   // c0 ist `a[i]` und darf verwendet werden
+      var declKopie: int64 := 0;   // `var z: K := a[i]`: Kopie des Elements (#3591)
+      if (k == CGN_VAR_DECL && c1 >= 0 && self.cg_nkind(c1) == CGN_INDEX && self.cg_nkind(self.cg_nc0(c1)) == CGN_IDENT
+          && self.cg_nslen(self.cg_nc0(c1)) == nl && self.cg_seq(self.cg_nsval(self.cg_nc0(c1)), nl, nm, nl)) {
+        declKopie := 1;
+        if (self.cg_arrElemWertEntweicht(self.cg_nc1(c1), nm, nl, tiefe + 1) != 0) { return 1; }
+      }
+      if ((k == CGN_FIELD || k == CGN_ASSIGN) && c0 >= 0 && self.cg_nkind(c0) == CGN_INDEX
+          && self.cg_nkind(self.cg_nc0(c0)) == CGN_IDENT && self.cg_nslen(self.cg_nc0(c0)) == nl
+          && self.cg_seq(self.cg_nsval(self.cg_nc0(c0)), nl, nm, nl)) {
+        kindBasis := 1;
+        if (self.cg_arrElemWertEntweicht(self.cg_nc1(c0), nm, nl, tiefe + 1) != 0) { return 1; }
+        if (k == CGN_ASSIGN) { if (self.cg_arrElemWertEntweicht(c1, nm, nl, tiefe + 1) != 0) { return 1; } }
+      }
+      if (kindBasis == 0 && declKopie == 0 && k == CGN_INDEX && c0 >= 0 && self.cg_nkind(c0) == CGN_IDENT
+          && self.cg_nslen(c0) == nl && self.cg_seq(self.cg_nsval(c0), nl, nm, nl)) { return 1; }
+      if (kindBasis == 0) {
+        if (self.cg_arrElemWertEntweicht(c0, nm, nl, tiefe + 1) != 0) { return 1; }
+      } else if (k == CGN_FIELD) {
+        // Feldzugriff: nur der Index zaehlt, der ist oben geprueft
+      }
+      if (declKopie == 0 && self.cg_arrElemWertEntweicht(c1, nm, nl, tiefe + 1) != 0) { return 1; }
+      if (self.cg_arrElemWertEntweicht(c2, nm, nl, tiefe + 1) != 0) { return 1; }
+      if (self.cg_arrElemWertEntweicht(c3, nm, nl, tiefe + 1) != 0) { return 1; }
+      cur := self.cg_nnext(cur);
+    }
+    return 0;
+  }
+
+  // #3591: Liegen die Elemente eines dynamischen Local-Arrays INLINE (Struct, auch <= 8 Byte,
+  // oder methodlose Klasse ueber 8 Byte)? 1 = ja.
+  fn cg_arrInlineLocal(li: int64): int64 {
+    if (peek64(self.localArraySize + li * 8) != 0) { return 0; }
+    var tb: int64 := self.localTypes + li * CG_LOCTYPE_SZ;
+    var cln: pchar := peek64(tb) as pchar;
+    var clnLen: int64 := peek64(tb + CG_LOCTYPE_OFF_LEN);
+    if (cln == 0 as pchar || clnLen <= 0) { return 0; }
+    if (self.cg_elemInlineStruct(self.cg_findClass(cln, clnLen)) > 0) { return 1; }
+    return 0;
+  }
+
+  // #3591: Schrittweite der Elemente eines dynamischen Arrays, das INLINE liegt
+  // (Struct oder methodlose Klasse ueber 8 Byte): Block = cap*Schritt+16. Sonst 8.
+  fn cg_arrSchrittLocal(li: int64): int64 {
+    if (peek64(self.localArraySize + li * 8) != 0) { return 8; }
+    var tb: int64 := self.localTypes + li * CG_LOCTYPE_SZ;
+    var cln: pchar := peek64(tb) as pchar;
+    var clnLen: int64 := peek64(tb + CG_LOCTYPE_OFF_LEN);
+    if (cln == 0 as pchar || clnLen <= 0) { return 8; }
+    return self.cg_dynSchritt(self.cg_elemInlineStruct(self.cg_findClass(cln, clnLen)));
+  }
+
   // #3387: derselbe Rumpf ueber den Index des Locals -- die Freigabe am
   // Blockende (cg_genDeferEintrag) hat keinen Knoten. rax = Zeiger.
   fn cg_emitArrayFreiLi(li: int64, eigen: int64) {
@@ -14675,7 +14740,9 @@ pub type Codegen = class {
       var clnLen: int64 := peek64(tb + CG_LOCTYPE_OFF_LEN);
       if (cln != 0 as pchar && clnLen > 0) {
         var eci: int64 := self.cg_findClass(cln, clnLen);
-        if (eci >= 0 && self.cg_istWertStruct(eci) == 0 && (anz > 0 || self.cg_nurKleineFelder(eci) != 0)) {
+        // #3591: ein INLINE liegendes Element (methodlose Klasse) hat kein eigenes Objekt
+        if (eci >= 0 && self.cg_istWertStruct(eci) == 0 && self.cg_elemInlineStruct(eci) == 0
+            && (anz > 0 || self.cg_nurKleineFelder(eci) != 0)) {
           var eg: int64 := self.cg_classStructSize(eci);
           if (eg < 8) { eg := 8; }
           if (eg % 16 != 0) { eg := eg + (16 - eg % 16); }
@@ -14683,7 +14750,7 @@ pub type Codegen = class {
         }
       }
     }
-    self.cg_emitArrayMunmap(peek64(self.locals + li * CG_LOCAL_SZ + CG_LOCAL_OFF_RBPOFF), 1, objG, anz);
+    self.cg_emitArrayMunmap(peek64(self.locals + li * CG_LOCAL_SZ + CG_LOCAL_OFF_RBPOFF), 1, objG, anz, self.cg_arrSchrittLocal(li));
   }
 
   // #3527: kein Feld ueber 8 Byte und kein Inline-Array -- sonst koennte ein Zeiger
@@ -14704,7 +14771,7 @@ pub type Codegen = class {
   // rax = Zeiger auf ein Array (Kopf {cap, len}): Block per munmap zurueckgeben. Null
   // bleibt liegen. speichern != 0: der Local bei `off` wird danach 0, sonst nur rax
   // (ein Feld wird nicht gesetzt -- #3419, `dispose self.items`).
-  fn cg_emitArrayMunmap(off: int64, speichern: int64, objG: int64, anz: int64) {
+  fn cg_emitArrayMunmap(off: int64, speichern: int64, objG: int64, anz: int64, schritt: int64) {
     self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);                    // test rax, rax
     var pNull: int64 := self.cg_bumpVor(0x84);                               // jz ueberspringen
     if (objG > 0) {
@@ -14734,8 +14801,14 @@ pub type Codegen = class {
       self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0xC0);                  // mov rax, r8
     }
     self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x30);                    // mov rsi, [rax]  (cap)
-    self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC6); self.cg_e8(0x02);  // add rsi, 2
-    self.cg_e8(0x48); self.cg_e8(0xC1); self.cg_e8(0xE6); self.cg_e8(0x03);  // shl rsi, 3
+    if (schritt > 8) {
+      // #3591: Inline-Elemente -- Block = cap*Schritt+16, wie Anlage und Wachstum.
+      self.cg_e8(0x48); self.cg_e8(0x69); self.cg_e8(0xF6); self.cg_e32(schritt);   // imul rsi, rsi, Schritt
+      self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC6); self.cg_e8(0x10);       // add rsi, 16
+    } else {
+      self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC6); self.cg_e8(0x02);  // add rsi, 2
+      self.cg_e8(0x48); self.cg_e8(0xC1); self.cg_e8(0xE6); self.cg_e8(0x03);  // shl rsi, 3
+    }
     self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC7);                    // mov rdi, rax
     self.cg_e8(0xB8); self.cg_e32(11);                                       // mov eax, SYS_munmap
     self.cg_e8(0x0F); self.cg_e8(0x05);                                      // syscall
@@ -18079,10 +18152,16 @@ pub type Codegen = class {
   fn cg_emitEmptyDynArray(schritt: int64) {
     // #3432 (1): im pool-Block ueber alloc() statt eines eigenen mmap je Literal;
     // Kopf und Kapazitaet setzt der Rest unten fuer beide Wege gleich.
+    // #3591: Blocklaenge = cap*Schritt+16 (Kapazitaet siehe unten); das Freigeben
+    // (cg_emitArrayMunmap) rechnet genau so. Fuer Schritt 8 bleibt es (1024+2)*8.
+    var capAnf: int64 := 1024;
+    if (schritt > 8) { capAnf := 8192 / schritt; if (capAnf < 1) { capAnf := 1; } }
+    var initLen: int64 := (1024 + 2) * 8;
+    if (schritt > 8) { initLen := 16 + capAnf * schritt; }
     if (self.poolDepth > 0) { self.cg_emitPoolAllocRoh((1024 + 2) * 8); } else {
     self.cg_e8(0x31); self.cg_e8(0xFF);                                        // xor edi, edi
     self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC6);
-    self.cg_e8(0x10); self.cg_e8(0x20); self.cg_e8(0x00); self.cg_e8(0x00);   // mov rsi, (1024+2)*8
+    self.cg_e32(initLen);                                                      // mov rsi, Blocklaenge
     self.cg_e8(0xBA); self.cg_e8(0x03); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00); // mov edx, PROT_RW
     self.cg_e8(0xB8); self.cg_e8(0x22); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00); // mov eax, MAP_ANON|PRIVATE
     self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xC2);                      // mov r10, rax
@@ -18102,8 +18181,6 @@ pub type Codegen = class {
     // #3383: Der Block bleibt (1024+2)*8 Byte gross; bei breiteren Elementen
     // sinkt die Kapazitaet entsprechend (8192 / Schritt), sonst lagen die
     // Elemente hinter der Belegung.
-    var capAnf: int64 := 1024;
-    if (schritt > 8) { capAnf := 8192 / schritt; if (capAnf < 1) { capAnf := 1; } }
     self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC1); self.cg_e32(capAnf);   // mov rcx, cap
     self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x08);                      // mov [rax], rcx   (cap)
     self.cg_e8(0x48); self.cg_e8(0x31); self.cg_e8(0xC9);                      // xor rcx, rcx
@@ -28990,7 +29067,9 @@ pub type Codegen = class {
       if (init >= 0 && self.cg_nkind(init) == CGN_NEW && (self.cg_nival(init) & 8) != 0
           && peek8(self.localIsArray + localIdx) != 0) {
         var nwCi: int64 := self.cg_findClass(self.cg_nsval(init), self.cg_nslen(init));
-        if (self.cg_elemInlineStruct(nwCi) <= 8) { implFrei := 1; }
+        // #3591: ein Wert-Struct > 8 Byte behaelt seinen Block (#3387); eine methodlose
+        // Klasse ueber 8 Byte liegt inline, und ihr Block (cap*Schritt+16) geht zurueck.
+        if (self.cg_elemInlineStruct(nwCi) <= 8 || self.cg_istWertStruct(nwCi) == 0) { implFrei := 1; }
       }
 
       // #1152: dasselbe fuer eine Map ohne Initialisierung. `var m: Map<int64,
@@ -30339,7 +30418,7 @@ pub type Codegen = class {
       if (dpArr != 0) {
         self.cg_emitArrayFrei(dpOp);
       } else if (dpFeld != 0) {
-        if (self.msAbi == 0) { self.cg_emitArrayMunmap(0, 0, 0, 0); }   // #3419
+        if (self.msAbi == 0) { self.cg_emitArrayMunmap(0, 0, 0, 0, 8); }   // #3419
       } else {
         var dpSlot: int64 := 0;
         if (dpFrei > 0) {
@@ -31036,6 +31115,9 @@ pub type Codegen = class {
     self.arrPushOk := 0;
     if (fl != 0) { return; }
     var eigen: int64 := 0;
+    // #3591: ein inline liegendes Element darf nicht als Wert herausgegeben sein
+    // (`f(a[i])`, `return a[i]`): dann zeigte eine Referenz nach der Freigabe ins Leere.
+    if (self.cg_arrInlineLocal(localIdx) != 0 && self.cg_arrElemWertEntweicht(self.curBodyNode, name, nlen, 0) != 0) { return; }
     if (self.cg_arrElemEigen(self.curBodyNode, name, nlen, 0) == 0) { eigen := 1; }   // #3419
     if (eigen == 1 && self.arrNeuObjekte != 0) { eigen := 2; }                        // #3527
     self.cg_deferEintragAnmelden(0 - (localIdx + eigen * 1048576) - 2);
