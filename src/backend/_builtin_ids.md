@@ -753,3 +753,5 @@ Zusage entsteht die LDAXR/STLXR-Schleife (Grundbestand jedes AArch64).
 | 863 | #2890 gesaettigte 16-Bit-Rechnung, 8 Bahnen | `v_sub_i16s(a, b, ziel)` | wie 587 (x86 und lyxos `psubsw`; arm64/riscv/arm-cm/xtensa entfaltet ir_lower in peek16/poke16) | #2890 |
 | 864 | #2890 gesaettigte 16-Bit-Rechnung, 8 Bahnen | `v_add_u16s(a, b, ziel)` | wie 587 (x86 und lyxos `paddusw`; arm64/riscv/arm-cm/xtensa entfaltet ir_lower in peek16/poke16) | #2890 |
 | 865 | #2890 gesaettigte 16-Bit-Rechnung, 8 Bahnen | `v_sub_u16s(a, b, ziel)` | wie 587 (x86 und lyxos `psubusw`; arm64/riscv/arm-cm/xtensa entfaltet ir_lower in peek16/poke16) | #2890 |
+| 866 | #2901 gepackter Schnellweg sin/cos (std/vlibm.lyx) | `v_trig_kern_f64(ein, aus, n, op)` -> gerechnete Elemente | x86 (codegen_x86) und lyxos mit den Bytes aus src/backend/vlibm_trig.s; alle uebrigen Ziele liefern 0 (ir_lower), std/vlibm rechnet dann skalar | #2901 |
+| 867 | #2901 gepackter Schnellweg exp | `v_exp_kern_f64(ein, aus, n)` | wie 866, src/backend/vlibm_exp.s | #2901 |
