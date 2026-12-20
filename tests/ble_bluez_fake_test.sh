@@ -24,6 +24,14 @@ ok()  { echo "PASS $1"; PASS=$((PASS+1)); }
 nok() { echo "FAIL $1"; FAIL=$((FAIL+1)); }
 BPID=""; SPID=""
 aufraeumen() {
+  # #3645: Bei Fehlschlag das Protokoll des Fakes ins Testprotokoll, auf jedem Austrittspfad
+  # (auch "Fake startet nicht" und Absturz). Der Exitcode des Fakes steht vor dem Kill fest.
+  if [ "$FAIL" -ne 0 ] && [ -f "$TMP/fake.out" ]; then
+    echo "--- fake.out (Fake-BlueZ, Ausgabe und Abbruchgrund):"
+    sed 's/^/    /' "$TMP/fake.out" | tail -80
+    if [ -n "$SPID" ] && kill -0 "$SPID" 2>/dev/null; then echo "    Fake laeuft noch"
+    elif [ -n "$SPID" ]; then wait "$SPID" 2>/dev/null; echo "    Fake beendet, rc=$?"; fi
+  fi
   [ -n "$SPID" ] && kill "$SPID" 2>/dev/null
   [ -n "$BPID" ] && kill "$BPID" 2>/dev/null
   rm -rf "$TMP"
@@ -215,12 +223,5 @@ printf '%s\n' "$got" | grep -q '^gatt=0$' && printf '%s\n' "$got" | grep -q '^h=
   || nok "GATT-Ruckgaben: [$(printf '%s' "$got" | tr '\n' ' ')]"
 
 printf '%s\n' "$log" | grep -q '^CLIENT-FEHLER' && nok "Client-Fehler: $(printf '%s' "$log" | grep CLIENT-FEHLER)"
-# #3645: Bricht der Fake ab (dbus-python-Assertion), steht die Ursache nur in fake.out.
-# Bei Fehlschlag das Protokoll des Fakes mit ins Testprotokoll (der Fake-Exitcode fehlt sonst).
-if [ "$FAIL" -ne 0 ]; then
-  echo "--- fake.out (Fake-BlueZ, Ausgabe und Abbruchgrund):"
-  sed 's/^/    /' "$TMP/fake.out" 2>/dev/null | tail -80
-  if kill -0 "$SPID" 2>/dev/null; then echo "    Fake laeuft noch"; else wait "$SPID" 2>/dev/null; echo "    Fake beendet, rc=$?"; fi
-fi
 echo "--- $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
