@@ -61,6 +61,9 @@ pub con NK_UNOP:      int64 := 48;
 pub con NK_CALL:      int64 := 49;
 // #2837: iVal eines NK_CAST aus `p^` (1 = `as?`). sema liest denselben Wert.
 pub con CAST_DEREF:   int64 := 2;
+con CAST_SPEICHERN: int64 := 4;   // `p^ := v` auf ^f32/^f64, sema liest denselben Wert
+con PZ_F32: int64 := 40;   // _zeigerBreite: Gleitkomma-Ziel (keine Bytebreite)
+con PZ_F64: int64 := 80;
 pub con NK_INDEX:     int64 := 50;
 pub con NK_FIELD:     int64 := 51;
 pub con NK_NEW:       int64 := 52;
@@ -874,6 +877,7 @@ pub type Parser = class {
   pzN:      int64;
   pzCap:    int64;
   pzGlobal: int64;   // Saetze der Modulebene (Untergrenze beim Zuruecksetzen)
+  atOhneAs: int64;   // #2813: ParsePostfix hinter `@` nimmt kein `as`
   elseIfDepth: int64;
   // #3201: Verschachtelung fuer break/continue im `exhausted`-Block und
   // laufende Nummer der erzeugten Zaehler.
@@ -2555,7 +2559,7 @@ pub type Parser = class {
     self.numInBody := 0; self.numUses := 0; self.numOutLine := 0;
 
     self.gtBuf := 0; self.gtN := 0; self.gtCap := 0;   // #2134
-    self.pzBuf := 0; self.pzN := 0; self.pzCap := 0; self.pzGlobal := 0;   // #2837
+    self.pzBuf := 0; self.pzN := 0; self.pzCap := 0; self.pzGlobal := 0; self.atOhneAs := 0;   // #2837
     self.grBuf := 0; self.grN := 0; self.grCap := 0;
     self.giBuf := 0; self.giN := 0; self.giCap := 0;
     self.gtHead := 0 - 1;   // #2143
@@ -2865,18 +2869,28 @@ pub type Parser = class {
 
   // ---- #2837: Zeiger-Umschreibung ----
 
-  fn _pzMerke(nameNode: int64, typ: int64) {
+  fn _pzMerke(nameNode: int64, typ: int64) { self._pzSatz(nameNode, typ, 0); }
+
+  // Modulebene: Rueckgabetyp einer freien Funktion (art 1), Felder eines Typs (art 2).
+  fn _pzGlobalMerke(nameNode: int64, typ: int64, art: int64) {
+    self.pzN := self.pzGlobal;
+    self._pzSatz(nameNode, typ, art);
+    self.pzGlobal := self.pzN;
+  }
+
+  fn _pzSatz(nameNode: int64, typ: int64, art: int64) {
     if (self.pzN >= self.pzCap) {
       var nc: int64 := self.pzCap * 2;
       if (nc < 64) { nc := 64; }
-      var nb: int64 := alloc(nc * 24);
-      if (self.pzN > 0) { memcpy(nb, self.pzBuf, self.pzN * 24); }
+      var nb: int64 := alloc(nc * 32);
+      if (self.pzN > 0) { memcpy(nb, self.pzBuf, self.pzN * 32); }
       self.pzBuf := nb; self.pzCap := nc;
     }
-    var r: int64 := self.pzBuf + self.pzN * 24;
+    var r: int64 := self.pzBuf + self.pzN * 32;
     poke64(r,      self.NSVal(nameNode) as int64);
     poke64(r + 8,  self.NSLen(nameNode));
     poke64(r + 16, typ);
+    poke64(r + 24, art);
     self.pzN += 1;
   }
 
@@ -2893,23 +2907,59 @@ pub type Parser = class {
     return StrCharAt(self.NSVal(t), 0) == 94;   // '^'
   }
 
-  // Zeigertyp eines Ausdrucks, -1 wenn er syntaktisch keiner ist.
-  fn _zeigerTypVon(e: int64): int64 {
-    var k: int64 := self.NKind(e);
-    if (k == NK_CAST && self._istZeigerTyp(self.NChild1(e))) { return self.NChild1(e); }
-    if (k != NK_IDENT) { return 0 - 1; }
+  // Funktionsrueckgabe und Feldliste einer Top-Level-Deklaration merken.
+  fn _pzDeklTop(d: int64) {
+    if (d < 0) { return; }
+    var k: int64 := self.NKind(d);
+    if (k == NK_FUNC_DECL) { self._pzGlobalMerke(d, self.NChild1(d), 1); }
+    else if (k == NK_TYPE_DECL || k == NK_STRUCT_DECL) { self._pzGlobalMerke(d, self.NChild0(d), 2); }
+  }
+
+  // Letzter Satz dieses Namens und dieser Art; liefert dessen Typknoten.
+  fn _pzSuche(nm: pchar, nl: int64, art: int64): int64 {
     var i: int64 := self.pzN - 1;
-    var nm: pchar := self.NSVal(e);
-    var nl: int64 := self.NSLen(e);
     while (i >= 0) {
-      var r: int64 := self.pzBuf + i * 24;
-      if (peek64(r + 8) == nl && self._gtSeq(peek64(r) as pchar, nl, nm, nl) != 0) {
-        var t: int64 := peek64(r + 16);
-        if (self._istZeigerTyp(t)) { return t; }
-        return 0 - 1;
+      var r: int64 := self.pzBuf + i * 32;
+      if (peek64(r + 24) == art && peek64(r + 8) == nl && self._gtSeq(peek64(r) as pchar, nl, nm, nl) != 0) {
+        return peek64(r + 16);
       }
       i := i - 1;
     }
+    return 0 - 1;
+  }
+
+  // Syntaktisch sichtbarer Typknoten eines Ausdrucks, -1 wenn unbekannt: Variable,
+  // Parameter, Cast, freie Funktion, Feld und Element -- jeweils nur, was in
+  // DIESER Unit VOR der Stelle deklariert ist (sema loest spaeter nichts nach).
+  fn _pzTypVon(e: int64): int64 {
+    if (e < 0) { return 0 - 1; }
+    var k: int64 := self.NKind(e);
+    if (k == NK_CAST) { return self.NChild1(e); }
+    if (k == NK_IDENT) { return self._pzSuche(self.NSVal(e), self.NSLen(e), 0); }
+    if (k == NK_CALL && self.NIVal(e) == 0) { return self._pzSuche(self.NSVal(e), self.NSLen(e), 1); }
+    if (k == NK_INDEX) {
+      var at: int64 := self._pzTypVon(self.NChild0(e));
+      if (at < 0 || self.NKind(at) == NK_TYPE_NAME) { return 0 - 1; }
+      return self.NChild0(at);
+    }
+    if (k == NK_FIELD) {
+      var bt: int64 := self._pzTypVon(self.NChild0(e));
+      if (bt < 0 || self.NKind(bt) != NK_TYPE_NAME) { return 0 - 1; }
+      var f: int64 := self._pzSuche(self.NSVal(bt), self.NSLen(bt), 2);
+      while (f >= 0) {
+        if (self.NSLen(f) == self.NSLen(e) && self._gtSeq(self.NSVal(f), self.NSLen(f), self.NSVal(e), self.NSLen(e)) != 0) {
+          return self.NChild0(f);
+        }
+        f := self.NNext(f);
+      }
+    }
+    return 0 - 1;
+  }
+
+  // Zeigertyp eines Ausdrucks, -1 wenn er syntaktisch keiner ist.
+  fn _zeigerTypVon(e: int64): int64 {
+    var t: int64 := self._pzTypVon(e);
+    if (self._istZeigerTyp(t)) { return t; }
     return 0 - 1;
   }
 
@@ -2927,7 +2977,9 @@ pub type Parser = class {
         || self._pzName(s, l, "u32"c)) { return 4; }
     if (self._pzName(s, l, "int64"c) || self._pzName(s, l, "i64"c) || self._pzName(s, l, "uint64"c)
         || self._pzName(s, l, "u64"c) || self._pzName(s, l, "pchar"c)) { return 8; }
-    if (self._pzName(s, l, "f32"c) || self._pzName(s, l, "f64"c) || self._pzName(s, l, "void"c)) { return 0 - 1; }
+    if (self._pzName(s, l, "f32"c)) { return PZ_F32; }
+    if (self._pzName(s, l, "f64"c)) { return PZ_F64; }
+    if (self._pzName(s, l, "void"c)) { return 0 - 1; }
     return 0;
   }
 
@@ -2948,7 +3000,7 @@ pub type Parser = class {
     var w: int64 := self._zeigerBreite(inner);
     var val: int64 := base;
     if (w < 0) {
-      self._err("p^: ^f32, ^f64 und ^void sind nicht dereferenzierbar (#2813)"c);
+      self._err("p^: ^void ist nicht dereferenzierbar (#2813)"c);
     } else if (w == 0) {
       if (self.Check(TK_DOT) == 0) { self._err("p^ auf Struct/Klasse/Enum: nur Feldzugriff `p^.feld` (#2813)"c); }
     } else {
@@ -2957,6 +3009,8 @@ pub type Parser = class {
       if (w == 1) { self._pzSynth(val, "peek8"c); }
       else if (w == 2) { self._pzSynth(val, "peek16"c); }
       else if (w == 4) { self._pzSynth(val, "peek32"c); }
+      else if (w == PZ_F32) { self._pzSynth(val, "peek32f"c); }
+      else if (w == PZ_F64) { self._pzSynth(val, "peekf64"c); }
       else { self._pzSynth(val, "peek64"c); }
     }
     var c: int64 := self._alloc(NK_CAST, ti);
@@ -2978,7 +3032,18 @@ pub type Parser = class {
     if (w == 1) { self._pzSynth(call, "poke8"c); }
     else if (w == 2) { self._pzSynth(call, "poke16"c); }
     else if (w == 4) { self._pzSynth(call, "poke32"c); }
+    else if (w == PZ_F32) { self._pzSynth(call, "poke32f"c); }
+    else if (w == PZ_F64) { self._pzSynth(call, "pokef64"c); }
     else { self._pzSynth(call, "poke64"c); }
+    // Gleitkommaziel: pokef64 legt das Wort roh ab. Der Wert wird wie bei `s.f := e`
+    // gewandelt; sema prueft durch diesen Knoten hindurch (CAST_SPEICHERN).
+    if (w == PZ_F32 || w == PZ_F64) {
+      var cv: int64 := self._alloc(NK_CAST, ti);
+      self._sc0(cv, rhs);
+      self._sc1(cv, inner);
+      self._siv(cv, CAST_SPEICHERN);
+      rhs := cv;
+    }
     self._sn(self.NChild0(call), rhs);
     self._sc3(call, inner);
     var n: int64 := self._alloc(NK_EXPR_STMT, ti);
@@ -3569,13 +3634,21 @@ pub type Parser = class {
       self.Advance();
       var n: int64 := self._alloc(NK_UNOP, ti);
       self._siv(n, TK_AT);
-      self._sc0(n, self.ParsePrimary());
+      // #2813: Postfix gehoert zum Operanden (`@s.f`, `@a[i]`, `@p^`); `as` bleibt aussen.
+      self.atOhneAs := 1;   // `@x as T` bleibt wie bisher ein Fehler: `(@x) as T`
+      var x: int64 := self.ParsePostfix();
+      // `@p^` ist p selbst: die Dereferenzierung wird wieder abgestreift.
+      if (x >= 0 && self.NKind(x) == NK_CAST && self.NIVal(x) == CAST_DEREF
+          && self.NKind(self.NChild0(x)) == NK_CALL) { return self.NChild0(self.NChild0(x)); }
+      self._sc0(n, x);
       return n;
     }
     return self.ParsePostfix();
   }
 
   fn ParsePostfix(): int64 {
+    var ohneAs: int64 := self.atOhneAs;   // nur dieser Operand, nicht die Ausdruecke darin
+    self.atOhneAs := 0;
     var base: int64 := self.ParsePrimary();
     var stop: int64 := 0;
     // #3539: Indexglieder je Ausdruck. Jedes `[..]` wird ein Knoten, und sema
@@ -3600,7 +3673,7 @@ pub type Parser = class {
         }
         var nx: int64 := self.TokKind(self.cur + 1);
         if (nx == TK_SEMI || nx == TK_RPAREN || nx == TK_COMMA || nx == TK_ASSIGN || nx == TK_DOT) {
-          self._err("p^: hier ist kein Zeiger sichtbar (Variable/Parameter vom Typ ^T oder `x as ^T`; sonst erst an eine ^T-Variable binden)"c);
+          self._err("p^: hier ist kein Zeiger sichtbar (Variable, Parameter, Feld oder freie Funktion vom Typ ^T aus dieser Unit, oder `x as ^T`; sonst erst an eine ^T-Variable binden)"c);
           self.Advance();
           continue;
         }
@@ -3741,7 +3814,7 @@ pub type Parser = class {
           self.Expect(TK_RPAREN);
           base := cpn;
         }
-      } else if (self.Check(TK_AS) != 0) {
+      } else if (self.Check(TK_AS) != 0 && ohneAs == 0) {
         var ti: int64 := self.cur;
         self.Advance();
         // WP-BC-14: as? optional cast vs normal as cast
@@ -8459,6 +8532,7 @@ pub type Parser = class {
           self.Advance();
         }
       }
+      self._pzDeklTop(decl);   // #2837: `f()^`, `s.f^`
       if (decl >= 0) {
         if (head == -1) { head := decl; tail := decl; }
         else { self._sn(tail, decl); tail := decl; }
@@ -11047,6 +11121,7 @@ pub type Parser = class {
         self._pendingUsesCapAttr := 0 - 1;
       }
 
+      self._pzDeklTop(decl);   // #2837: `f()^`, `s.f^`
       if (decl >= 0) {
         if (head < 0) { head := decl; }
         else { self._sn(tail, decl); }
