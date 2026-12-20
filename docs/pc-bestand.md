@@ -15,7 +15,7 @@ Jeder Befund ist ein Kandidat für ein eigenes Issue.
 - Nicht mitgezählt sind je Aufruf die Rücksprungadresse (8 Byte) und das gesicherte `rbp` (8 Byte).
   Auch `push`-Befehle im Rumpf fehlen, darunter die Argumente ab dem siebten.
   Gegenüber Konzept 3.2 ist die Zahl deshalb eine Untergrenze.
-- An einer Methode wird `@stack_limit` angenommen und nicht geprüft. `@wcet` wird dort geprüft.
+- An einer Methode wird `@stack_limit` seit #3706 abgewiesen. Vorher wurde es angenommen und nicht geprüft. `@wcet` wird dort geprüft.
 - `--static-analysis` meldet für `var a: int64[32]` „ca. 8 Byte Rahmen“. Der Rahmen belegt 320 Byte.
 - `docs/ebnf.md` sagt, der Verbrauch der gerufenen Funktionen sei nicht erfasst.
   Gemessen wird die Kette gebildet (1696 = 1664 + 32).
@@ -39,7 +39,7 @@ Jeder Befund ist ein Kandidat für ein eigenes Issue.
 | @stack_limit negativ: Rekursion | abgewiesen | error: f: @stack_limit ist mit Rekursion nicht nachweisbar -- die Aufruftiefe ist unbeschraenkt |
 | @stack_limit negativ: Kette | abgewiesen | error: f: @stack_limit(1024) verletzt -- die Aufrufkette belegt 1728 Byte |
 | @stack_limit negativ: Builtin im Rumpf | uebersetzt |  |
-| @stack_limit an Methode, Rahmen zu gross | uebersetzt |  |
+| @stack_limit an Methode, Rahmen zu gross | abgewiesen | Parse error at line 1: @stack_limit gilt nur fuer Funktionen geschachtelte-Funktionen, nicht fuer eine Methode (#3706) |
 | @wcet positiv | uebersetzt |  |
 | @wcet negativ: Schranke ueberschritten | abgewiesen | error: f: @wcet(9) verletzt -- der Rumpf laeuft bis zu 10 Iterationen |
 | @wcet negativ: unbekannte Grenze | abgewiesen | error: f: @wcet ist nicht nachweisbar -- die Grenzen der for-Schleife sind nicht konstant |

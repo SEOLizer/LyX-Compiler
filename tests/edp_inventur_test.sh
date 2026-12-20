@@ -11,5 +11,5 @@ fehlt() { grep '^| ' "$TMP/o" | grep -vxF -f "$1"; }   # Zeilen der Messung, die
 if ab="$(fehlt "$D")"; then echo "FAIL Dokument weicht ab: $ab"; exit 1; fi
 echo "PASS Messung steht im Dokument"
 # Gegenprobe: ein verfaelschter Messwert im Dokument muss auffallen.
-sed 's/^\(| @stack_limit(64) an Methode.*\)uebersetzt/\1abgewiesen/' "$D" > "$TMP/falsch.md"
+sed 's/^\(| @stack_limit(64) an Methode.*\)abgewiesen/\1uebersetzt/' "$D" > "$TMP/falsch.md"
 if fehlt "$TMP/falsch.md" >/dev/null; then echo "PASS verfaelschtes Dokument wird gemeldet"; else echo "FAIL Gegenprobe blind"; exit 1; fi

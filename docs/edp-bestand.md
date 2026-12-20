@@ -34,7 +34,7 @@ Dieselbe Seite führt weitere veraltete Angaben: `@stack_limit` ohne Arrays im R
 Jeder Befund ist ein Kandidat für ein eigenes Issue.
 
 - Die meisten Attribute werden an `struct`, Typalias (#3706) und globaler Variable kommentarlos angenommen.
-- `@stack_limit` an einer Methode prüft nichts. Vor einem `struct` prüft es ebenfalls nichts.
+- `@stack_limit` an einer Methode und vor einem `struct` wird seit #3706 abgewiesen. Vorher wurde es angenommen und nicht geprüft.
 - `@wcet` vor globaler Variable oder Alias prüft nichts.
 - Vor einer Anweisung melden viele Attribute `undefined function` oder `undefined symbol` statt des Ortsfehlers.
 - `@jni` an `fn` meldet „kennt nur class und method“, ein Feld meldet nur `expected IDENT, got @`.
@@ -131,13 +131,13 @@ Fehlerschluessel:
 | Sonde (Rumpf verletzt die Schranke) | Ergebnis |
 |---|---|
 | @stack_limit(64) an fn | abgewiesen (Zusage greift oder Ort ist gesperrt): error: f: @stack_limit(64) verletzt -- der Rahmen belegt 304 Byte |
-| @stack_limit(64) an Methode | **uebersetzt**, keine Pruefung |
+| @stack_limit(64) an Methode | abgewiesen (Zusage greift oder Ort ist gesperrt): Parse error at line 1: @stack_limit gilt nur fuer Funktionen geschacht |
 | @stack_limit(64) als Anweisung | abgewiesen (Zusage greift oder Ort ist gesperrt): sema error (line 1): undefined function 'stack_limit' |
-| @stack_limit(64) vor struct | **uebersetzt**, keine Pruefung |
+| @stack_limit(64) vor struct | abgewiesen (Zusage greift oder Ort ist gesperrt): Parse error at line 1: @stack_limit gilt nur fuer Funktionen geschacht |
 | @wcet(1) an fn | abgewiesen (Zusage greift oder Ort ist gesperrt): error: f: @wcet(1) verletzt -- der Rumpf laeuft bis zu 10 Iterationen |
 | @wcet(1) an Methode | abgewiesen (Zusage greift oder Ort ist gesperrt): error: f: @wcet(1) verletzt -- der Rumpf laeuft bis zu 10 Iterationen |
-| @wcet(1) vor globaler Variable | **uebersetzt**, keine Pruefung |
-| @wcet(1) vor Alias | **uebersetzt**, keine Pruefung |
+| @wcet(1) vor globaler Variable | abgewiesen (Zusage greift oder Ort ist gesperrt): Parse error at line 1: @wcet gilt nur fuer Funktionen Methoden geschac |
+| @wcet(1) vor Alias | abgewiesen (Zusage greift oder Ort ist gesperrt): Parse error at line 1: @wcet gilt nur fuer Funktionen Methoden geschac |
 
 ## Verarbeitung im Quelltext
 
