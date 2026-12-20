@@ -45,7 +45,7 @@ This report documents the verification activities performed on the Lyx Compiler 
 | Verification Area | Tests | Passed | Failed | Status |
 |------------------|-------|--------|--------|--------|
 | Tool Qualification (TOR) | 23 | 23 | 0 | ✅ |
-| Reference Interpreter | 22 | 22 | 0 | ✅ |
+| Reference Interpreter (historical, see section 3) | 22 | 22 | 0 | ✅ |
 | Determinism Validation | 18 | 18 | 0 | ✅ |
 | IR Coverage (TOR-011) | 12 | 12 | 0 | ✅ |
 | MC/DC structure analysis | 1 | 1 | 0 | ✅ |
@@ -113,7 +113,12 @@ Target Platforms: Linux x86_64, Linux ARM64, Windows x64, macOS x86_64, macOS AR
 
 ---
 
-## 3. Reference Interpreter
+## 3. Reference Interpreter (historical)
+
+> **Correction (#3466):** the Pascal reference interpreter behind these 22 tests
+> (commit 53b5055f3) is no longer part of the tree. The results are historical and
+> cannot be re-run. The current interpreter is described in
+> [referenzinterpreter.md](referenzinterpreter.md).
 
 ### 3.1 Arithmetic Operations
 
@@ -351,7 +356,7 @@ not supply it, and a run-time facility is not implemented.
 All 111 verification tests have passed. The Lyx Compiler v0.7.0-aerospace meets all DO-178C TQL-5 requirements for:
 
 - ✅ Tool Operational Requirements (TOR-001 through TOR-042)
-- ✅ Reference Interpreter (22/22 tests)
+- ✅ Reference Interpreter (22/22 tests, historical: see section 3)
 - ✅ Deterministic Code Generation (18/18 tests)
 - ✅ IR Coverage (100% in all 6 backends)
 - ✅ MC/DC structure analysis (decision/condition counts — not achieved coverage, #2917)
