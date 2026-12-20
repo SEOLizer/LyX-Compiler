@@ -188,7 +188,6 @@ fi
 # ihrer extern-Deklarationen die Abweisung ausloeste -- win64 konnte sie,
 # windows-arm64 nicht. Genau der Rueckstand, um den es in #2170 geht.
 cat > "$TMP/swin.lyx" <<'LYX'
-@cap(system.ffi)
 import std.net.socket_win;
 fn main(): int64 {
   var rc: int64 := WinsockInit();

@@ -34,8 +34,7 @@ $M"
 for a in '@fastpath' '@redundant' '@align(16)' '@dal(A)' '@wcet(1)' '@stack_limit(64)' '@flight_crit' \
          '@export' '@big_endian' '@little_endian' '@packed' '@volatile' '@jni(class="a.B", method="m")' '@critical' \
          '@capabilities([process.exit])' '@uses_caller_cap([process.exit])' '@cap(process.exit)' \
-         '@integrity(mode: scrubbed)' '@description("x")'; do
-  # @description ist in der ERSTEN Deklaration Modulkopf -- hier steht eine davor.
+         '@integrity(mode: scrubbed)'; do
   nein alias "$a" 3 "unit t;
 con K: int64 := 1;
 %A type P = pchar;
@@ -53,7 +52,10 @@ $M"
 nein struct '@export' 2 "unit t;
 %A struct S { a: int64; }
 $M"
-ja struct '@big_endian' "unit t;
+nein struct '@big_endian' 2 "unit t;
+%A struct S { a: int64; }
+$M"
+ja struct '@little_endian' "unit t;
 %A struct S { a: int64; }
 $M"
 ja klassenfeld '@little_endian' "unit t;
@@ -61,8 +63,13 @@ type C = class {
   %A a: int32;
 };
 $M"
-ja import-cap '@cap(system.ffi)' "%A
-import std.net.socket_win;
+nein klassenfeld '@big_endian' 3 "unit t;
+type C = class {
+  %A a: int32;
+};
+$M"
+nein import-cap '@cap(system.exit)' 1 "%A
+import std.io;
 $M"
 nein enum '@packed' 2 "unit t;
 %A enum E { A, B }
@@ -108,6 +115,17 @@ nein wenn-block '@packed' 3 "unit t;
 }
 $M"
 
+# Im @if-Block traegt der Parser diese nicht weiter.
+for a in '@dal(A)' '@stack_limit(16)' '@wcet(5)' '@integrity(mode: software_lockstep)'; do
+  if bau "unit t;
+@if (1 == 1) {
+  $a fn F() {}
+}
+$M"; then nok "wenn-block $a: angenommen"
+  elif grep -q "line 3: .*in einem @if-Block nicht umgesetzt" "$TMP/aus"; then ok
+  else nok "wenn-block $a: $(grep -m1 -i error "$TMP/aus")"; fi
+done
+
 # Gegenprobe: am zulaessigen Ziel.
 FN="unit t;
 %A
@@ -132,7 +150,8 @@ $M"
 ja unit-kopf '@description("x") @author("y")' "%A
 unit t;
 $M"
-ja erste '@version("1")' "%A
+ja beschreibend '@version("1")' "unit t;
+%A con K: int64 := 1;
 $M"
 ja capability-unit '@capabilities([process.exit])' "%A
 unit t;

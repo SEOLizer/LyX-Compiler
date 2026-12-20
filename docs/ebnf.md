@@ -521,17 +521,22 @@ sagen, wo ein Attribut stehen darf; diese Tabelle schraenkt sie ein.
 | `@integrity` | wie `@wcet`, dazu `unit` (`scrubbed`) |
 | `@capabilities` | Funktion, Methode, extern, `type X = class`, `unit`, `import` |
 | `@uses_caller_cap` | Funktion, Methode |
-| `@cap` | extern, `import` |
+| `@cap` | extern |
 | `@packed` | `struct` |
-| `@big_endian` `@little_endian` | `struct`, Feld |
+| `@little_endian` | `struct`, Feld |
+| `@big_endian` | nur `struct`-Feld |
 | `@volatile` `@redundant` `@align` | Variable |
-| `@description` `@author` `@copyright` `@version` | `unit`, `import`, erste Deklaration |
+| `@description` `@author` `@copyright` `@version` | beschreibend, nicht geprueft |
 | `@fastpath` | nur in der Capability-Liste |
 
 `@energy`, `@cpu`, `@io_check`, `@overflow_check`, `@bounds_check`,
 `@debug_info` und `@optimization_level` als erstes Attribut auf oberster Ebene
 sind eigene Anweisungen und gelten fuer das Folgende. In einer Attributkette
 ist von ihnen nur `@energy` an einer Funktion zulaessig.
+
+In einem `@if`-Block auf oberster Ebene sind `@dal`, `@stack_limit`, `@wcet`,
+`@integrity`, `@jni`, `@operation`, `@must_use`, `@volatile`, `@redundant` und
+`@align` nicht umgesetzt und werden abgewiesen.
 
 ---
 
@@ -958,7 +963,7 @@ MapType             = "Map" "<" Type "," Type ">" ;
 # 8. Structs
 
 ```ebnf
-StructDef           = [ EndianAttr ]
+StructDef           = [ "@little_endian" ]
                       "struct"
                       "{"
                       { StructField }
@@ -976,7 +981,7 @@ PackedStructDef     = "packed"
                       { PackedField }
                       "}" ;
 
-StructField         = Ident ":" Type [ ";" ] ;
+StructField         = [ EndianAttr ] Ident ":" Type [ ";" ] ;
 
 PackedField         = Ident ":" Type [ "at" "(" IntLiteral ")" ] [ ";" ] ;
 ```
