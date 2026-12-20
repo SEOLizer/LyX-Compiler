@@ -2738,6 +2738,9 @@ self.irAliasRuf := 0;
     poke64(instrBuf + off + IR_INSTR_OFF_SRC2, src2);
     poke64(instrBuf + off + IR_INSTR_OFF_SRC3, -1);
     poke64(instrBuf + off + IR_INSTR_OFF_IMMINT, imm);
+    // #3553: STROFF -1 = kein Blob. Die Hull-Pfade auf arm64/riscv lesen es fuer FUNC_ADDR;
+    // ohne diese Vorbelegung lag dort ein Rest und die Struct-Huelle lief fuer Skalare.
+    poke64(instrBuf + off + IR_INSTR_OFF_STROFF, -1);
 
     // WP-BC-47: populate provenance side table using raw pointer access
     // (Field access via self.irModule.xxx gives wrong values; use peek/poke directly)
@@ -5588,13 +5591,32 @@ self.irAliasRuf := 0;
     var n: int64 := 0;
     var arten: int64 := 0;
     var hatF: int64 := 0;
+    // #3553: Blob hinter dem Huellenbefehl, wenn ein Struct vorkommt: Eintrag 0 die
+    // Rueckgabe (0 = keine), dann je Parameter ein Eintrag. Ein Eintrag: niedrige 32
+    // Bit Struct-Satz (0 = kein Struct), hohe 32 Bit Klasse (0 Ganzzahl, 1 f64, 2 f32, 3 Struct).
+    var satz: int64 := alloc(8 * 17);
+    var hatS: int64 := 0;
+    var rtS: int64 := 0;
     var p: int64 := self.nodeC0(dn);
     while p >= 0 {
-      var kl: int64 := self._irCbKlasse(self.nodeC0(p), np, nl);
+      var tn: int64 := self.nodeC0(p);
+      var kl: int64 := self._irCbKlasse(tn, np, nl);
       if kl != 0 { hatF := 1; }
       if n < 8 { arten := arten | ((kl & 3) << (n * 2)); }
+      if n >= 16 { self._irCbNichtUmgesetzt(np, nl, "mehr als sechzehn Parameter"); }
+      poke64(satz + (n + 1) * 8, kl << 32);
+      if self._wertStructBytes(tn) > 0 {
+        poke64(satz + (n + 1) * 8, self._irStructSatz(self.nodeSVal(tn), self.nodeSLen(tn)) | (3 << 32));
+        hatS := 1;
+        hatF := 1;
+      }
       n += 1;
       p := self.nodeNext(p);
+    }
+    if self._wertStructBytes(self.nodeC1(dn)) > 0 {
+      rtS := self._irStructSatz(self.nodeSVal(self.nodeC1(dn)), self.nodeSLen(self.nodeC1(dn))) | (3 << 32);
+      hatS := 1;
+      hatF := 1;
     }
     var rk: int64 := self._irCbKlasse(self.nodeC1(dn), np, nl);
     if rk != 0 { hatF := 1; }
@@ -5606,10 +5628,23 @@ self.irAliasRuf := 0;
     if rtn >= 0 && self.nodeKind(rtn) == NK_TYPE_NAME
        && self.seq(self.nodeSVal(rtn), self.nodeSLen(rtn), "uint32", 6) { rv32 := 1; }
     if hatF == 0 && rv32 == 0 { return 0 - 1; }
-    if n > 8 { self._irCbNichtUmgesetzt(np, nl, "Gleitkomma ueber acht Parameter hinaus"); }
+    // Ohne Struct bleibt es bei acht Gleitkommaparametern (hsig traegt nur acht Klassen).
+    if hatS == 0 && n > 8 { self._irCbNichtUmgesetzt(np, nl, "Gleitkomma ueber acht Parameter hinaus"); }
     var hsig: int64 := n | (arten << 8) | ((rk | (rv32 << 2)) << 32);
+    // #3553: der Blob am Befehl (Anzahl steht in hsig; siehe oben)
+    var blob: int64 := 0 - 1;
+    if hatS != 0 {
+      var bl: int64 := alloc(8 * (n + 2));
+      poke64(bl, rtS);
+      var q: int64 := 0;
+      while q < n { poke64(bl + (q + 1) * 8, peek64(satz + (q + 1) * 8)); q += 1; }
+      blob := self.irAddString(bl as pchar, 8 * (n + 1));
+      free(bl, 8 * (n + 2));
+    }
+    free(satz, 8 * 17);
     var t: int64 := self.allocTemp();
-    self.irAddInstrDirect(IRO_FUNC_ADDR, t, fid, -1, (hsig << 1) | 1);
+    var fIdx: int64 := self.irAddInstrDirect(IRO_FUNC_ADDR, t, fid, -1, (hsig << 1) | 1);
+    if blob >= 0 { poke64(peek64(self.ir + IR_MOD_OFF_INSTRBUF) + fIdx * IR_INSTR_SIZE + IR_INSTR_OFF_STROFF, blob); }
     return t;
   }
 
@@ -5619,12 +5654,119 @@ self.irAliasRuf := 0;
   // Ein Wert-Struct ist #3553 und wird ebenfalls laut abgewiesen.
   fn _irCbKlasse(tn: int64, np: pchar, nl: int64): int64 {
     if tn < 0 { return 0; }
-    if self._wertStructBytes(tn) > 0 { self._irCbNichtUmgesetzt(np, nl, "Struct nach Wert (#3553)"); }
+    // #3553: ein Struct-Parameter ist ein Zeiger im Lyx-Eintrag; _irCbHuelle reicht seinen Satz durch.
+    if self._wertStructBytes(tn) > 0 { return 0; }
     if self._tnGleit(tn) == 0 { return 0; }
     if self.seq(self.nodeSVal(tn), self.nodeSLen(tn), "f64", 3) { return 1; }
     if self.seq(self.nodeSVal(tn), self.nodeSLen(tn), "f32", 3) { return 2; }
     self._irCbNichtUmgesetzt(np, nl, "Gleitkomma-Alias (#3552, Rest)");
     return 0;
+  }
+
+  // #3551: Struct-Satz fuer den Struct-Typ `np` (Struct nach Wert an extern fn
+  // und an einem Callback, #3553). Ein Satz im IR-Stringpuffer: u64 Groesse,
+  // u64 Blattzahl, je Blatt 8 Byte (u32 Versatz, u8 Art, u8 Breite). Blatt =
+  // ein Skalar des Speicherbilds in Feldreihenfolge; Art 0 Ganzzahl/Zeiger,
+  // 1 f32, 2 f64. Ein Feld, das kein Skalar ist (Struct, Feld, Zeiger-Typ
+  // mit Aggregat), wird laut abgewiesen. Liefert den Stringversatz, -1 wenn
+  // `np` kein Struct nach Wert ist.
+  fn _irStructSatz(np: pchar, nl: int64): int64 {
+    var sz: int64 := self._wertStructBytesName(np, nl);
+    if sz <= 0 { return 0 - 1; }
+    var d: int64 := self._findTypeDecl(np, nl);
+    if d >= 0 { return self._irSatzVon(d, sz); }
+    // Import: Quelle und Knoten der deklarierenden Unit einsetzen (wie _wertStructBytesName).
+    var g: int64 := self._tregFind(np, nl);
+    var sS: pchar := self.src; var sN: int64 := self.nodes; var sC: int64 := self.nodeCount;
+    self.src := peek64(self._tregSrc + g * 8) as pchar; self.nodes := peek64(self._tregNodes + g * 8); self.nodeCount := peek64(self._tregCnt + g * 8);
+    var r: int64 := self._irSatzVon(peek64(self._tregIdx + g * 8), sz);
+    self.src := sS; self.nodes := sN; self.nodeCount := sC;
+    return r;
+  }
+
+  fn _irSatzVon(d: int64, sz: int64): int64 {
+    var n: int64 := 0;
+    var fd: int64 := self.nodeC0(d);
+    while fd >= 0 { n += 1; fd := self.nodeNext(fd); }
+    var len: int64 := 16 + n * 8;
+    var buf: int64 := alloc(len);
+    poke64(buf, sz);
+    poke64(buf + 8, n);
+    var k: int64 := 0;
+    fd := self.nodeC0(d);
+    while fd >= 0 {
+      var tn: int64 := self.nodeC0(fd);
+      if tn < 0 || self.nodeKind(tn) != NK_TYPE_NAME {
+        EPrintStr("codegen error: Struct nach Wert an extern fn/Callback: Feld `"); sys_write(2, self.nodeSVal(fd) as int64, self.nodeSLen(fd));
+        EPrintStrLn("` ist kein Skalar -- Struct-Felder und Aggregate sind nicht umgesetzt (#3551, Rest).");
+        exit(1);
+      }
+      if self._wertStructBytes(tn) > 0 {
+        EPrintStr("codegen error: Struct nach Wert an extern fn/Callback: Feld `"); sys_write(2, self.nodeSVal(fd) as int64, self.nodeSLen(fd));
+        EPrintStrLn("` ist ein Struct -- verschachtelte Structs sind nicht umgesetzt (#3551, Rest).");
+        exit(1);
+      }
+      var art: int64 := 0;
+      var w: int64 := self.fieldTypeSize(tn);
+      if self._tnGleit(tn) != 0 {
+        if self.seq(self.nodeSVal(tn), self.nodeSLen(tn), "f32", 3) { art := 1; w := 4; }
+        else if self.seq(self.nodeSVal(tn), self.nodeSLen(tn), "f64", 3) { art := 2; w := 8; }
+        else {
+          EPrintStrLn("codegen error: Struct nach Wert an extern fn/Callback: Gleitkomma-Alias als Feldtyp ist nicht umgesetzt (#3551, Rest).");
+          exit(1);
+        }
+      }
+      if w != 1 && w != 2 && w != 4 && w != 8 {
+        EPrintStrLn("codegen error: Struct nach Wert an extern fn/Callback: Feldbreite nicht umgesetzt (#3551, Rest).");
+        exit(1);
+      }
+      var off: int64 := self._layoutKern(d, self.nodeSVal(fd), self.nodeSLen(fd), 0);
+      var e: int64 := buf + 16 + k * 8;
+      poke8(e, off & 255); poke8(e + 1, (off >> 8) & 255); poke8(e + 2, (off >> 16) & 255); poke8(e + 3, (off >> 24) & 255);
+      poke8(e + 4, art); poke8(e + 5, w); poke8(e + 6, 0); poke8(e + 7, 0);
+      k += 1;
+      fd := self.nodeNext(fd);
+    }
+    var r: int64 := self.irAddString(buf as pchar, len);
+    free(buf, len);
+    return r;
+  }
+
+  // #3551: Struct-Saetze eines extern-Aufrufs aus seiner Signaturtabelle (ES_*).
+  // Blob im IR-Stringpuffer: u64 Rueckgabe-Eintrag, dann je Parameter u64 Eintrag.
+  // Ein Eintrag: niedrige 32 Bit = Stringversatz des Satzes (0 = kein Struct),
+  // hohe 32 Bit = Klasse des Arguments (0 Ganzzahl/Zeiger, 1 f64, 2 f32, 3 Struct).
+  // Die Klasse kommt aus dem Typtext und ersetzt die 8-Parameter-Maske, wo
+  // der Aufruf ein Struct hat. Liefert den Versatz des Blobs, -1 wenn kein
+  // Parameter und keine Rueckgabe ein Struct ist.
+  // `es` ist der Satz aus ExtSigFind; Quelle und Knoten muessen die der
+  // deklarierenden Unit sein.
+  fn _irExternSaetze(es: int64): int64 {
+    if es == 0 { return 0 - 1; }
+    var buf: int64 := alloc(8 * (ES_PMAX + 2));
+    var any: int64 := 0;
+    var k: int64 := 0;
+    while k <= ES_PMAX {
+      var packed: int64 := 0;
+      if k < ES_PMAX { packed := peek64(es + ES_P0 + k * 8); } else { packed := peek64(es + ES_RET); }
+      var r: int64 := 0;
+      if packed != 0 {
+        var tp: pchar := (self.src as int64 + (packed & 0xFFFFFFFF)) as pchar;
+        // ^T ist ein Zeiger, kein Struct nach Wert
+        if peek8(tp as int64) != 94 {
+          var sat: int64 := self._irStructSatz(tp, packed >> 32);
+          if sat >= 0 { r := sat | (3 << 32); any := 1; }
+          else if self.seq(tp, packed >> 32, "f64", 3) { r := 1 << 32; }
+          else if self.seq(tp, packed >> 32, "f32", 3) { r := 2 << 32; }
+        }
+      }
+      if k < ES_PMAX { poke64(buf + (k + 1) * 8, r); } else { poke64(buf, r); }
+      k += 1;
+    }
+    if any == 0 { free(buf, 8 * (ES_PMAX + 2)); return 0 - 1; }
+    var off: int64 := self.irAddString(buf as pchar, 8 * (ES_PMAX + 2));
+    free(buf, 8 * (ES_PMAX + 2));
+    return off;
   }
 
   fn _irCbNichtUmgesetzt(np: pchar, nl: int64, was: pchar) {
@@ -7280,6 +7422,7 @@ self.irAliasRuf := 0;
     var exLibVorab: int64 := 0 - 1;
     var exLibVorabLen: int64 := 0;
     var exSigVorab: int64 := 0;
+    var exSaetVorab: int64 := 0 - 1;   // #3551: Struct-Saetze der Import-Deklaration (in ihrer Unit gebildet)
     if exNi < 0 && self.impLstN > 0 {
       var exSaveS: pchar := self.src;
       var exSaveN: int64 := self.nodes;
@@ -7349,6 +7492,7 @@ self.irAliasRuf := 0;
             exLibVorab    := self.irAddString((self.src as int64 + exLo) as pchar, exLl);
             exLibVorabLen := exLl;
             exSigVorab    := ExtSigIvStreng(self.nodes, exS2);   // #2140, #3551: aus DERSELBEN Tabelle
+            exSaetVorab   := self._irExternSaetze(ExtSigFind(ExtSigTab(self.nodes), exS2));
             if exSigVorab < 0 {
               EPrintStr("codegen error: extern fn '"c); sys_write(2, fname as int64, fnlen);
               EPrintStrLn("' ohne Signaturtabelle (#3551)"c);
@@ -7373,6 +7517,7 @@ self.irAliasRuf := 0;
       // bis 1.2.16A trug IRO_CALL_EXTERN keinen Typ, und arm64 legte jedes
       // f64 in ein x-Register, waehrend der Callee d0 las.
       var exSig: int64 := 0;
+      var exSaet: int64 := 0 - 1;   // #3551: Struct-Saetze (-1 = keine)
       if exLibVorab >= 0 {
         // Aus einem Import. exNi ist ein Index in DESSEN Knotentabelle und
         // darf hier nicht mehr gelesen werden — self.nodes ist laengst wieder
@@ -7381,6 +7526,7 @@ self.irAliasRuf := 0;
         exLibStrOff := exLibVorab;
         exLibLen    := exLibVorabLen;
         exSig       := exSigVorab;
+        exSaet      := exSaetVorab;
       } else {
         exSig := ExtSigIvStreng(self.nodes, exNi);   // #3551: Satz der Deklaration
         if exSig < 0 {
@@ -7388,6 +7534,7 @@ self.irAliasRuf := 0;
           EPrintStrLn("' ohne Signaturtabelle (#3551)"c);
           exit(70);
         }
+        exSaet      := self._irExternSaetze(ExtSigFind(ExtSigTab(self.nodes), exNi));
         var exLibPacked: int64 := self.nodeC3(exNi);
         var exLibOff: int64 := exLibPacked & 0xFFFFFFFF;
         exLibLen    := (exLibPacked >> 32) & 0xFFFFFFFF;
@@ -7400,10 +7547,24 @@ self.irAliasRuf := 0;
       var exB: int64 := self._irArgBlock(arg0, 0);
       self.irExFnMask := (exSig >> 1) & 0x7F;   // #3552: Bit 1+i der extern-Signatur, i < 7 (parser.lyx)
       var exArgCnt: int64 := self._irArgsLegen(arg0, exB, 0, self._callDeclNi(expr));
+      // #3551: Hat der Aufruf Structs nach Wert, bekommt der Befehl den Satz-Blob
+      // (STROFF, siehe _irExternSaetze). Eine Rueckgabe als Struct bekommt ihren
+      // Speicher schon hier: dest traegt den Zeiger darauf, der Befehl fuellt ihn.
+      var exSaetOff: int64 := exSaet;
+      if exSaetOff >= 0 {
+        var exSb: int64 := peek64(self.ir + IR_MOD_OFF_STRBUF);
+        var exRetSat: int64 := peek64(exSb + exSaetOff) & 0xFFFFFFFF;
+        if exRetSat > 0 {
+          var exRetSz: int64 := peek64(exSb + exRetSat);
+          var exRetBuf: int64 := self._objAlloc((exRetSz + 15) / 16 * 16);
+          self.irAddInstrDirect(IRO_STORE_LOCAL, dest, exRetBuf, -1, 0);
+        }
+      }
       var exIdx: int64 := self.irAddInstrDirect(IRO_CALL_EXTERN, dest, exArgCnt, exLibStrOff, exNameStrOff);
       poke64(peek64(self.ir + IR_MOD_OFF_INSTRBUF) + exIdx * IR_INSTR_SIZE + IR_INSTR_OFF_SRC3, exB);
       // #2140: das Gleitkommafeld ist bei CALL_EXTERN sonst unbenutzt.
       poke64(peek64(self.ir + IR_MOD_OFF_INSTRBUF) + exIdx * IR_INSTR_SIZE + IR_INSTR_OFF_IMMFLOAT, exSig);
+      poke64(peek64(self.ir + IR_MOD_OFF_INSTRBUF) + exIdx * IR_INSTR_SIZE + IR_INSTR_OFF_STROFF, exSaetOff);
       return dest;
     }
 

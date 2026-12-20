@@ -2019,19 +2019,20 @@ A function of the current unit therefore shadows a builtin of the same
 name completely -- on every target, regardless of the argument count.
 An `extern fn` declaration has no body and does not shadow a builtin.
 
-Struct-Werte an einer `extern fn` (#3551): Auf x86-64 (SysV) und win64 geht ein
-Struct NACH WERT -- als Parameter `p: T` oder als Rueckgabe `: T` -- nach der
-C-ABI des Ziels an C: SysV je Achtbyte in GP- oder SSE-Register (ueber 16 Byte
-oder unausgerichtet: Stapel bzw. verdeckter Zeiger), win64 bei 1/2/4/8 Byte im
-Register, sonst als Zeiger auf eine Kopie. `^T` bleibt die Zeigerform. Laut
-abgewiesen werden: Struct mit Methoden oder Vererbung, ein Layout, das nicht das
-C-Layout ist (`struct T {..}` mit schmalen Feldern), ein verschachteltes Struct,
-das als Zeiger liegt, ein Struct-Name ueber einen Typalias und mehr als 24
-Parameter. Ein `bool`-Feld ist 8 Byte breit (C: `long long`). Alle anderen Ziele
-weisen ein Struct nach Wert weiterhin ab; dort `^T` verwenden.
-Dieselbe Klassifikation gilt fuer Callbacks auf x86-64 und win64 (#3553): ein
+Struct-Werte an einer `extern fn` (#3551): Auf x86-64 (SysV), win64, arm64 und
+riscv64 geht ein Struct NACH WERT -- als Parameter `p: T` oder als Rueckgabe `: T`
+-- nach der C-ABI des Ziels an C: SysV je Achtbyte in GP- oder SSE-Register (ueber
+16 Byte oder unausgerichtet: Stapel bzw. verdeckter Zeiger), win64 bei 1/2/4/8
+Byte im Register, sonst als Zeiger auf eine Kopie, arm64 und riscv64 nach AAPCS64
+bzw. LP64D. `^T` bleibt die Zeigerform. Laut abgewiesen werden: Struct mit
+Methoden oder Vererbung, ein Layout, das nicht das C-Layout ist (`struct T {..}`
+mit schmalen Feldern), ein verschachteltes Struct, das als Zeiger liegt, ein
+Struct-Name ueber einen Typalias und mehr als 24 Parameter. Ein `bool`-Feld ist
+8 Byte breit (C: `long long`). Alle anderen Ziele weisen ein Struct nach Wert ab;
+dort `^T` verwenden. Dieselbe Klassifikation gilt fuer Callbacks (#3553): ein
 Lyx-Funktionsname an einem `fn(...)`-Parameter darf Structs nach Wert nehmen und
-liefern. `--shared`-Exporte mit Struct nach Wert bleiben abgewiesen (#2124).
+liefern. Exporte (`@export`, `--shared`) mit Struct nach Wert bleiben abgewiesen
+(#2124, #3555).
 ```
 
 Bis 1.2.13D galt das je Ziel verschieden: x86 nahm immer den Builtin,
