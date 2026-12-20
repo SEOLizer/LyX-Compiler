@@ -282,7 +282,7 @@ con LNT_GRUPPE_DEFEKT: int64 := 0;
 con LNT_GRUPPE_STIL:   int64 := 1;
 con LNT_SCOPE_CAP:   int64 := 64;
 con LNT_ABS_CAP:     int64 := 16;
-con LNT_FN_STRIDE:   int64 := 40;   // #3581: Eintrag von fnTab, s. lnt_computeFrees
+con LNT_FN_STRIDE:   int64 := 56;   // #3581: Eintrag von fnTab, s. lnt_computeFrees
 con LNT_VAR_CAP_INI: int64 := 128;
 
 // ============================================================================
@@ -320,6 +320,10 @@ pub type Linter = class {
   // #3581: freie Funktionen der Datei und ihre freigegebenen Parameter (Bits)
   fnTab:      int64;
   fnCount:    int64;
+  // #3803: Funktion und Klasse, in deren Rumpf gerade geschaut wird -- daraus
+  // folgt der statische Typ eines Empfaengers `x.M(..)`.
+  freeFn:     int64;
+  freeCls:    int64;
   scopeDepth: int64;
 
   // Function tracking (for recursion detection)
@@ -1504,7 +1508,8 @@ pub type Linter = class {
   // (lnt_computeFrees) setzt je Eintrag ein Bit pro solchem Parameter; ein Aufruf
   // gibt dann das Argument frei, und W038/W039 greifen wie bei free().
   // Eintrag (LNT_FN_STRIDE Byte): Knoten, Namenszeiger, Namenslaenge, Anzahl
-  // gleichnamiger Funktionen im Baum, Bits (Bit i = Argument i).
+  // gleichnamiger Funktionen im Baum, Bits (Bit i = Argument i), Klassenknoten
+  // (0 = freie Funktion, #3803).
 
   // Freie Funktionen der Modulkette (@if-Zweige wie in lnt_lintTop). mode 0 zaehlt,
   // mode 1 traegt ein.
@@ -1520,12 +1525,74 @@ pub type Linter = class {
           poke64(e + 16, self.lnt_sLen(ni));
           poke64(e + 24, 0);
           poke64(e + 32, 0);
+          poke64(e + 40, 0);
         }
         self.fnCount := self.fnCount + 1;
       }
       if (k == LNK_BLOCK) { self.lnt_gatherFuncs(self.lnt_c0(ni), mode); }
+      if ((k == LNK_TYPE_DECL || k == LNK_CLASS_DECL) && self.lnt_c2(ni) < 0) { self.lnt_gatherMethods(ni, mode); }
       ni := self.lnt_next(ni);
     }
+  }
+
+  // #3803: Methoden, deren Ziel zur Uebersetzungszeit feststeht: nicht
+  // virtual/override/abstract (iVal Bits 1-3), Klasse ohne Basisklasse (c2,
+  // sonst koennte ein geerbter virtueller Platz greifen). Dann ruft `x.M()` die
+  // Methode des DEKLARIERTEN Typs von x, auch wenn x eine Ableitung haelt.
+  fn lnt_gatherMethods(cls: int64, mode: int64) {
+    var m: int64 := self.lnt_c1(cls);
+    while (m >= 0) {
+      if (self.lnt_kind(m) == LNK_FUNC_DECL && (self.lnt_iVal(m) & 14) == 0) {
+        if (mode == 1) {
+          var e: int64 := self.fnTab + self.fnCount * LNT_FN_STRIDE;
+          poke64(e,      m);
+          poke64(e + 8,  self.lnt_sPtr(m) as int64);
+          poke64(e + 16, self.lnt_sLen(m));
+          poke64(e + 24, 1);
+          poke64(e + 32, 0);
+          poke64(e + 40, cls);
+        }
+        self.fnCount := self.fnCount + 1;
+      }
+      m := self.lnt_next(m);
+    }
+  }
+
+  // Typname aller Deklarationen (Parameter, var) von n in der Kette ab x:
+  // -1 = keine, Typknoten = eindeutig, -2 = widerspruechlich oder unbekannt.
+  fn lnt_declType(x: int64, n: pchar, nl: int64, bisher: int64): int64 {
+    while (x >= 0) {
+      var k: int64 := self.lnt_kind(x);
+      if ((k == LNK_PARAM || k == LNK_VAR_DECL) && self.lnt_strEq(self.lnt_sPtr(x), self.lnt_sLen(x), n, nl) != 0) {
+        var ty: int64 := self.lnt_c0(x);
+        if (ty < 0 || self.lnt_kind(ty) != LNK_TYPE_NAME) { return -2; }
+        if (bisher >= 0 && self.lnt_strEq(self.lnt_sPtr(ty), self.lnt_sLen(ty), self.lnt_sPtr(bisher), self.lnt_sLen(bisher)) == 0) { return -2; }
+        bisher := ty;
+      }
+      if (k != LNK_AT_DIRECTIVE) {
+        bisher := self.lnt_declType(self.lnt_c0(x), n, nl, bisher);
+        bisher := self.lnt_declType(self.lnt_c1(x), n, nl, bisher);
+        bisher := self.lnt_declType(self.lnt_c2(x), n, nl, bisher);
+        bisher := self.lnt_declType(self.lnt_c3(x), n, nl, bisher);
+      }
+      if (bisher == -2) { return -2; }
+      x := self.lnt_next(x);
+    }
+    return bisher;
+  }
+
+  // Ist cls die Klasse, die der Empfaenger r des Methodenaufrufs bezeichnet?
+  // `self`, ein Parameter/Local mit diesem Typ, oder der Klassenname selbst.
+  fn lnt_empfaengerIst(r: int64, cls: int64): int64 {
+    if (r < 0 || self.lnt_kind(r) != LNK_IDENT || self.freeFn < 0) { return 0; }
+    var n: pchar := self.lnt_sPtr(r);
+    var nl: int64 := self.lnt_sLen(r);
+    if (self.lnt_strEq(n, nl, "self", 4) != 0) { if (self.freeCls == cls) { return 1; } return 0; }
+    var ty: int64 := self.lnt_declType(self.lnt_c0(self.freeFn), n, nl, -1);
+    if (ty != -2) { ty := self.lnt_declType(self.lnt_c2(self.freeFn), n, nl, ty); }
+    if (ty == -2) { return 0; }
+    if (ty >= 0) { n := self.lnt_sPtr(ty); nl := self.lnt_sLen(ty); }
+    return self.lnt_strEq(n, nl, self.lnt_sPtr(cls), self.lnt_sLen(cls));
   }
 
   // Zaehlt je Eintrag alle Funktionsknoten des Baums mit gleichem Namen
@@ -1538,7 +1605,7 @@ pub type Linter = class {
         var i: int64 := 0;
         while (i < self.fnCount) {
           var e: int64 := self.fnTab + i * LNT_FN_STRIDE;
-          if (self.lnt_strEq(self.lnt_sPtr(x), self.lnt_sLen(x), peek64(e + 8) as pchar, peek64(e + 16)) != 0) {
+          if (peek64(e + 40) == 0 && self.lnt_strEq(self.lnt_sPtr(x), self.lnt_sLen(x), peek64(e + 8) as pchar, peek64(e + 16)) != 0) {
             poke64(e + 24, peek64(e + 24) + 1);
           }
           i := i + 1;
@@ -1575,6 +1642,8 @@ pub type Linter = class {
     if (peek64(e + 24) != 1) { return 0; }
     var fnode: int64 := peek64(e);
     var savedVars: int64 := self.varCount;
+    self.freeFn := fnode;
+    self.freeCls := peek64(e + 40);
     var p: int64 := self.lnt_c0(fnode);
     while (p >= 0) {
       if (self.lnt_kind(p) == LNK_PARAM) {
@@ -1599,6 +1668,8 @@ pub type Linter = class {
       p := self.lnt_next(p);
     }
     self.varCount := savedVars;
+    self.freeFn := -1;
+    self.freeCls := 0;
     return got;
   }
 
@@ -1641,11 +1712,14 @@ pub type Linter = class {
   // freigegebenen Parameter (Bits 0) bringt der Eintrag nichts: der Name wird
   // dann gar nicht erst verglichen (das kostete bei grossen Dateien die Laufzeit).
   fn lnt_freeFunc(c: int64): int64 {
+    var methode: int64 := self.lnt_iVal(c);
     var i: int64 := 0;
     while (i < self.fnCount) {
       var e: int64 := self.fnTab + i * LNT_FN_STRIDE;
-      if (peek64(e + 24) == 1 && peek64(e + 32) != 0 && self.lnt_strEq(self.lnt_sPtr(c), self.lnt_sLen(c), peek64(e + 8) as pchar, peek64(e + 16)) != 0) {
-        return e;
+      var cls: int64 := peek64(e + 40);
+      if (peek64(e + 24) == 1 && peek64(e + 32) != 0 && (cls != 0) == (methode != 0) && self.lnt_strEq(self.lnt_sPtr(c), self.lnt_sLen(c), peek64(e + 8) as pchar, peek64(e + 16)) != 0) {
+        if (methode == 0) { return e; }
+        if (self.lnt_empfaengerIst(self.lnt_c0(c), cls) != 0) { return e; }
       }
       i := i + 1;
     }
@@ -1659,8 +1733,8 @@ pub type Linter = class {
   fn lnt_freeArg(st: int64, k: int64): int64 {
     if (st < 0 || self.lnt_kind(st) != LNK_EXPR_STMT) { return -1; }
     var c: int64 := self.lnt_c0(st);
-    if (c < 0 || self.lnt_kind(c) != LNK_CALL || self.lnt_iVal(c) != 0) { return -1; }
-    if (self.lnt_strEq(self.lnt_sPtr(c), self.lnt_sLen(c), "free", 4) != 0) { return self.lnt_freeDirect(c, k); }
+    if (c < 0 || self.lnt_kind(c) != LNK_CALL || self.lnt_iVal(c) > 1) { return -1; }
+    if (self.lnt_iVal(c) == 0 && self.lnt_strEq(self.lnt_sPtr(c), self.lnt_sLen(c), "free", 4) != 0) { return self.lnt_freeDirect(c, k); }
     return self.lnt_freeOfCall(c, k);
   }
 
@@ -1682,6 +1756,7 @@ pub type Linter = class {
     var seen: int64 := 0;
     var j: int64 := 0;
     var arg: int64 := self.lnt_c0(c);
+    if (self.lnt_iVal(c) != 0) { arg := self.lnt_c1(c); }   // c0 = Empfaenger
     while (arg >= 0) {
       if (j < 62 && (bits & (1 << j)) != 0) {
         var x: int64 := arg;
@@ -1703,8 +1778,8 @@ pub type Linter = class {
   fn lnt_freeCallOf(st: int64): int64 {
     if (st < 0 || self.lnt_kind(st) != LNK_EXPR_STMT) { return -1; }
     var c: int64 := self.lnt_c0(st);
-    if (c < 0 || self.lnt_kind(c) != LNK_CALL || self.lnt_iVal(c) != 0) { return -1; }
-    if (self.lnt_strEq(self.lnt_sPtr(c), self.lnt_sLen(c), "free", 4) != 0) { return -1; }
+    if (c < 0 || self.lnt_kind(c) != LNK_CALL || self.lnt_iVal(c) > 1) { return -1; }
+    if (self.lnt_iVal(c) == 0 && self.lnt_strEq(self.lnt_sPtr(c), self.lnt_sLen(c), "free", 4) != 0) { return -1; }
     return c;
   }
 
@@ -2574,6 +2649,8 @@ pub type Linter = class {
     var savedFloor: int64 := self.varFloor;
     var savedNest: int64 := self.nestDepth;      // #3404
     var savedNestW: int64 := self.nestWarned;
+    var savedFreeFn: int64 := self.freeFn;       // #3803
+    self.freeFn := ni;
     self.nestDepth := 0;
     self.nestWarned := 0;
     self.varFloor := self.varCount;   // #3406: statt varCount := 0, siehe Feld
@@ -2676,6 +2753,7 @@ pub type Linter = class {
     self.varFloor   := savedFloor;
     self.nestDepth  := savedNest;
     self.nestWarned := savedNestW;
+    self.freeFn := savedFreeFn;
   }
 
   // #3402: Zeile der schliessenden Klammer eines Blocks. Der Baum kennt nur das
@@ -2868,7 +2946,10 @@ pub type Linter = class {
       // im Baum: 3545 Methoden gegen 780 freie Funktionen in src/.
       // src/parser.lyx lintete "sauber", weil dort gar nichts geprueft wurde.
       if (k == LNK_TYPE_DECL || k == LNK_CLASS_DECL) {
+        self.freeCls := 0;
+        if (self.lnt_c2(ni) < 0) { self.freeCls := ni; }   // #3803
         self.lnt_lintMembers(self.lnt_c1(ni));
+        self.freeCls := 0;
       }
 
       ni := self.lnt_next(ni);
@@ -2895,6 +2976,7 @@ pub type Linter = class {
 
     self.scopeCap := LNT_SCOPE_CAP;
     self.fnTab := 0; self.fnCount := 0;
+    self.freeFn := -1; self.freeCls := 0;
     self.scopeStack := alloc(self.scopeCap * 8);
     self.scopeDepth := 0;
 

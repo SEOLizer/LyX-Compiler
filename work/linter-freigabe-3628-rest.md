@@ -14,14 +14,17 @@ Bezug: #3628, Entwurf `work/linter-freigabe-ueber-funktionsgrenzen.md` (#3581).
 
 ## Nicht umgesetzt, mit Begruendung
 
-### Methoden (`obj.M(a)`, `self.M(a)`)
+### Methoden (`obj.M(a)`, `self.M(a)`) — seit #3803 teilweise umgesetzt
 
-Nicht sicher machbar im Linter. Eine Methode kann in einer Unterklasse ueberschrieben
-werden, und die Unterklasse kann in einer anderen Unit stehen. Der Linter sieht nur die
-Eingabedatei. Ein Bit fuer `M` wuerde dann eine falsche Meldung erzeugen, wenn die
-ueberschreibende Methode nicht freigibt. Das verletzt das Ziel des Entwurfs ("Eine falsche
-Meldung ist es nicht"). Die Aufloesung braucht den dynamischen Typ, also Sema mit Typen
-ueber Units. Offene Entscheidung aus dem Entwurf bleibt: "Ob sie nach `sema` gehoert".
+Umgesetzt, wenn das Ziel zur Uebersetzungszeit feststeht: Methode nicht
+`virtual`/`override`/`abstract`, Klasse bzw. struct ohne Basisklasse, Empfaenger
+ist `self`, ein Parameter oder eine lokale Variable mit genau diesem deklarierten
+Typ oder der Klassenname. Gemessen: ein Aufruf ueber den Basistyp ruft die
+nicht-virtuelle Basismethode auch dann, wenn das Objekt eine Ableitung mit
+`override` ist. Test: `tests/linter_freigabe_methode_3803_test.sh`.
+
+Offen: virtuelle Methoden, Klassen mit Basisklasse (auch geerbte Methoden),
+Empfaenger aus Feld, Ausdruck, globaler Variable oder `?.`.
 
 ### Fremde Units
 
