@@ -2056,8 +2056,10 @@ Struct-Name ueber einen Typalias und mehr als 24 Parameter. Ein `bool`-Feld ist
 8 Byte breit (C: `long long`). Alle anderen Ziele weisen ein Struct nach Wert ab;
 dort `^T` verwenden. Dieselbe Klassifikation gilt fuer Callbacks (#3553): ein
 Lyx-Funktionsname an einem `fn(...)`-Parameter darf Structs nach Wert nehmen und
-liefern. Exporte (`@export`, `--shared`) mit Struct nach Wert bleiben abgewiesen
-(#2124, #3555).
+liefern, auch aus einer importierten Unit (#3793). Eine Funktions-VARIABLE mit
+Gleitkomma oder Struct in der Signatur an einem solchen Parameter wird abgewiesen.
+Exporte (`@export`, `--shared`) tragen Structs nach Wert auf x86-64, arm64 und
+riscv64 nach derselben Klassifikation (#3802).
 ```
 
 Bis 1.2.13D galt das je Ziel verschieden: x86 nahm immer den Builtin,
