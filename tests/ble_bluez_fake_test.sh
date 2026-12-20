@@ -148,7 +148,9 @@ GLib.MainLoop().run()
 PYEOF
 
 rm -f "$TMP/fake.log"
-python3 "$TMP/fake_bluez.py" "$ADDR" "$TMP/fake.log" >"$TMP/fake.out" 2>&1 &
+# #3645: PYTHONFAULTHANDLER druckt bei SIGABRT/SIGSEGV den Python-Stack nach fake.out (der
+# Abbruch aus dem Lauf des Parallelbestands war dort nicht zu erkennen).
+PYTHONFAULTHANDLER=1 python3 "$TMP/fake_bluez.py" "$ADDR" "$TMP/fake.log" >"$TMP/fake.out" 2>&1 &
 SPID=$!
 for _ in $(seq 1 40); do grep -q BEREIT "$TMP/fake.log" 2>/dev/null && break; sleep 0.25; done
 if ! grep -q BEREIT "$TMP/fake.log" 2>/dev/null; then
