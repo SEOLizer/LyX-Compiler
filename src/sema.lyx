@@ -169,6 +169,7 @@ con SNK_PATTERN_WILD:  int64 := 67;
 con SNK_PATTERN_BIND:  int64 := 68;
 con SNK_PATTERN_ENUM:   int64 := 75;  // WP-15: enum payload pattern
 con SNK_PATTERN_STRUCT: int64 := 76;  // WP-15: struct destructure pattern
+con SNK_PATTERN_TUPLE:  int64 := 132;  // = NK_PATTERN_TUPLE
 con SNK_REPEAT_UNTIL:    int64 := 77;  // WP-BC-04: repeat { body } until (cond)
 con SNK_TUPLE_VAR_DECL:  int64 := 78;  // WP-BC-05: var a, b := fn()
 con SNK_MAP_LIT:         int64 := 79;  // WP-BC-06: { key: val, ... }
@@ -9220,6 +9221,19 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   }
 
   // #2830: Schleifen, switch, match, try -- Zweige verengen nur fuer sich.
+  // #2827: eine Bindung anlegen; zweimal derselbe Name im selben Muster ist ein Fehler.
+  fn _bindeMuster(ni: int64, typ: int64, armMarke: int64) {
+    var nm: pchar := self.sn_sVal(ni);
+    var nl: int64 := self.sn_sLen(ni);
+    if (self.Lookup(nm, nl) >= armMarke) {
+      self._errorNodeName("match: Name im Muster doppelt gebunden"c, ni, nm, nl);
+      return;
+    }
+    self._pushSym(nm, nl, SYM_VAR, typ, ni);
+    var bi: int64 := self.symCount - 1;   // #2827 KP-2: Bindung ist unveraenderlich
+    if (bi < self.privCap) { poke8(self.symReadonly + bi, 1); }
+  }
+
   fn _checkStmt(ni: int64) {
     if (ni < 0 || ni >= self.pNodeCount) { return; }
     var k: int64 := self.sn_kind(ni);
@@ -9757,23 +9771,46 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       var mc: int64 := self.sn_c1(ni);
       var caseCount: int64 := 0;
       var hasWildcard: int64 := 0;
+      var fangAlles: int64 := 0;   // #2827: unbewachte Bindung gesehen
       while (mc >= 0) {
         var patNode: int64 := self.sn_c0(mc);
         var bodyNode: int64 := self.sn_c1(mc);
         var guardNode: int64 := self.sn_c2(mc);
-        if (guardNode >= 0) { self._checkExpr(guardNode); }
+        if (fangAlles != 0) {
+          self._errorNode("match: Zweig nicht erreichbar -- davor faengt eine Bindung jeden Wert (#2827)"c, patNode);
+        }
+        // #2827: je Arm ein Sichtbereich; Bindungen gelten in Guard und Rumpf.
+        self._pushScope();
+        var armMarke: int64 := self.symCount;
         var patKind: int64 := self.sn_kind(patNode);
+        // Ein blanker, nirgends sichtbarer Name BINDET; ein sichtbarer Name bleibt
+        // der Verweis, der er war (dieselbe Regel wie cg_genMatch / lowerMatch).
+        if (patKind == SNK_PATTERN_LIT && self.sn_sLen(patNode) > 0 && self.sn_iVal(patNode) == 0
+            && self.Lookup(self.sn_sVal(patNode), self.sn_sLen(patNode)) < 0) {
+          self.sn_set_kind(patNode, SNK_PATTERN_BIND);
+          patKind := SNK_PATTERN_BIND;
+        }
         if (patKind == SNK_PATTERN_OR) {
           var lp: int64 := self.sn_c0(patNode);
           var rp: int64 := self.sn_c1(patNode);
           if (lp >= 0) { self._checkExpr(lp); }
           if (rp >= 0) { self._checkExpr(rp); }
+        } else if (patKind == SNK_PATTERN_TUPLE) {
+          var tel: int64 := self.sn_c0(patNode);
+          while (tel >= 0) {
+            if (self.sn_kind(tel) == SNK_IDENT) {
+              var tsn: int64 := self.Lookup(self.sn_sVal(tel), self.sn_sLen(tel));
+              if (tsn < 0 || tsn >= armMarke) { self.sn_set_kind(tel, SNK_PATTERN_BIND); }
+            }
+            if (self.sn_kind(tel) == SNK_PATTERN_BIND) { self._bindeMuster(tel, TY_UNKNOWN, armMarke); }
+            tel := self.sn_next(tel);
+          }
         } else if (patKind == SNK_PATTERN_WILD) {
           hasWildcard := 1;
         } else if (patKind == SNK_PATTERN_BIND) {
-          var innerPat: int64 := self.sn_c0(patNode);
-          if (innerPat >= 0) { self._checkStmt(innerPat); }
+          self._bindeMuster(patNode, self._inferExprType(discrim), armMarke);
           hasWildcard := 1;  // binding pattern covers all values
+          if (guardNode < 0) { fangAlles := 1; }
         } else if (patKind == SNK_PATTERN_ENUM) {
           var variantName: pchar := self.sn_sVal(patNode);
           var variantLen: int64 := self.sn_sLen(patNode);
@@ -9785,6 +9822,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
           } else {
             self._errorNodeName("enum pattern: variant not found"c, patNode, variantName, variantLen);
           }
+          if (self.sn_c0(patNode) >= 0) { self._bindeMuster(self.sn_c0(patNode), TY_UNKNOWN, armMarke); }
         } else if (patKind == SNK_PATTERN_STRUCT) {
           var structTypeName: pchar := self.sn_sVal(patNode);
           var structTypeLen: int64 := self.sn_sLen(patNode);
@@ -9806,11 +9844,11 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
           while (fieldPat >= 0) {
             var inner: int64 := self.sn_c0(fieldPat);
             var isBind: int64 := 0;
-            if (inner >= 0 && self.sn_kind(inner) == SNK_IDENT) {
-              var bn: pchar := self.sn_sVal(inner);
-              var bl: int64 := self.sn_sLen(inner);
-              if (self.Lookup(bn, bl) < 0) {
-                self._pushSym(bn, bl, SYM_VAR, TY_INT64, inner);
+            if (inner >= 0 && (self.sn_kind(inner) == SNK_IDENT || self.sn_kind(inner) == SNK_PATTERN_BIND)) {
+              var bsi: int64 := self.Lookup(self.sn_sVal(inner), self.sn_sLen(inner));
+              if (bsi < 0 || bsi >= armMarke || self.sn_kind(inner) == SNK_PATTERN_BIND) {
+                self.sn_set_kind(inner, SNK_PATTERN_BIND);
+                self._bindeMuster(inner, TY_UNKNOWN, armMarke);
                 isBind := 1;
               }
             }
@@ -9818,7 +9856,9 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
             fieldPat := self.sn_next(fieldPat);
           }
         }
+        if (guardNode >= 0) { self._checkExpr(guardNode); }
         self._checkStmt(bodyNode);
+        self._popScope();
         caseCount += 1;
         mc := self.sn_next(mc);
       }

@@ -35009,6 +35009,43 @@ pub type Codegen = class {
     self.localCount := saved;
   }
 
+  // #2827: blanker Name ohne sichtbare Deklaration (dieselbe Regel wie sema).
+  fn cg_musterBindet(ni: int64): int64 {
+    var nm: pchar := self.cg_nsval(ni);
+    var nl: int64 := self.cg_nslen(ni);
+    if (nl <= 0 || (nl == 1 && StrCharAt(nm, 0) == 95)) { return 0; }
+    if (self.cg_findLocalIdx(nm, nl) >= 0 || self.cg_hasConVal(nm, nl) != 0
+        || self.cg_findGlobalIdx(nm, nl) >= 0) { return 0; }
+    return 1;
+  }
+
+  // #2827: `var <name>: <typ> := <quelle>;` -- Breite, Typ und Kopie wie jede Deklaration.
+  fn cg_genBindung(nameNode: int64, typName: pchar, typLen: int64, quelle: int64) {
+    var tn: int64 := self.cg_synKnoten(60, 0 - 1, 0 - 1, (typName as int64) - (self.pSrc as int64), typLen);
+    var dl: int64 := self.cg_synKnoten(CGN_VAR_DECL, tn, quelle,
+      (self.cg_nsval(nameNode) as int64) - (self.pSrc as int64), self.cg_nslen(nameNode));
+    self.cg_genStmt(dl);
+  }
+
+  // #2827: statischer Typname des match-Subjekts.
+  fn cg_musterSubjektTyp(subj: int64): pchar {
+    var tp: pchar := self.cg_staticTypeName(subj);
+    if (tp != 0 as pchar && self.stnLen > 0) { return tp; }
+    if (self.cg_isF64Expr(subj) != 0)  { self.stnLen := 3; return "f64"c; }
+    if (self.cg_isPcharExpr(subj) != 0) { self.stnLen := 5; return "pchar"c; }
+    if (self.cg_isBoolExpr(subj) != 0)  { self.stnLen := 4; return "bool"c; }
+    self.stnLen := 5; return "int64"c;
+  }
+
+  // #2827: bedingter Arm (Muster hat bereits gepasst); liefert die Sprungstelle oder -1.
+  fn cg_musterGuard(guardNode: int64): int64 {
+    if (guardNode < 0) { return 0 - 1; }
+    self.cg_genSprungWennFalsch(guardNode);   // #2114
+    var pos: int64 := self.codeLen;
+    self.cg_e32(0);
+    return pos;
+  }
+
   // #1024: Rumpf eines match-Falls emittieren. Ein Ausdruck laesst seinen Wert
   // in rax; ein BLOCK wird als Anweisungsfolge erzeugt und liefert den Wert
   // seiner letzten Anweisung, sofern das ein Ausdruck ist — sonst 0. Damit
@@ -35045,6 +35082,10 @@ pub type Codegen = class {
     // Allocate a temp local to hold the subject value
     var matchVar: pchar := "__match__";
     var matchOff: int64 := self.cg_addLocal(matchVar, 8);
+    var subjTp: pchar := self.cg_musterSubjektTyp(self.cg_nc0(ni));
+    var subjTl: int64 := self.stnLen;
+    self.cg_setLocalType(self.localCount - 1, subjTp, subjTl);
+    var subjKnoten: int64 := self.cg_synKnoten(CGN_IDENT, 0 - 1, 0 - 1, (matchVar as int64) - (self.pSrc as int64), 8);
     self.cg_genExpr(self.cg_nc0(ni));
     self.cg_storeRax(matchOff);
 
@@ -35066,6 +35107,10 @@ pub type Codegen = class {
       var bodyNode: int64 := self.cg_nc1(caseCur);
       var guardNode: int64 := self.cg_nc2(caseCur);
       var patKind: int64 := self.cg_nkind(patNode);
+      var armLocals: int64 := self.localCount;   // #2827: Bindungen nur in diesem Arm
+      // Importierte Units laufen nicht durch sema: dort steht die Bindung noch als PATTERN_LIT.
+      if (patKind == 66 && self.cg_nslen(patNode) > 0 && self.cg_nival(patNode) == 0
+          && self.cg_musterBindet(patNode) != 0) { patKind := 68; }
 
       // WP-BC-11: or-pattern — try each alternative; if any matches, jmp to body
       if (patKind == CGN_PATTERN_OR) {
@@ -35135,6 +35180,16 @@ pub type Codegen = class {
           // unerreichbar und darf ihn nicht verdraengen.
           if (defaultCaseNode == -1) { defaultCaseNode := caseCur; }
         }
+      } else if (patKind == 68) {
+        // #2827: `case x =>` -- faengt alles; der Arm steht an seiner Stelle.
+        self.cg_genBindung(patNode, subjTp, subjTl, subjKnoten);
+        var bGuard: int64 := self.cg_musterGuard(guardNode);
+        self.cg_genMatchBody(bodyNode);
+        self.cg_e8(0xE9);
+        var bpB: int64 := self.codeLen;
+        self.cg_e32(self.curBreakHead);
+        self.curBreakHead := bpB;
+        if (bGuard >= 0) { poke32(self.code + bGuard, self.codeLen - bGuard - 4); }
       } else if (patKind == CGN_PATTERN_STRUCT) {
         // WP-15 / #1104: Struktur-Muster `case P { t: 1, f: 0 } =>`.
         //
@@ -35172,16 +35227,12 @@ pub type Codegen = class {
             EPrintStr("'\n"c);
             exit(1);
           }
-          // Feldwert laden: rax = [struct + fldOff]
-          self.cg_loadRax(matchOff);
-          if (fldOff == 0) {
-            self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x00);
-          } else if (fldOff <= 127) {
-            self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x40); self.cg_e8(fldOff);
-          } else {
-            self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x80); self.cg_e32(fldOff);
-          }
+          // #2827: Feld wie `s.feld` lesen -- Breite, packed und f64 wie dort.
+          var fldKnoten: int64 := self.cg_synKnoten(CGN_FIELD, subjKnoten, 0 - 1,
+            (fieldName as int64) - (self.pSrc as int64), fieldLen);
           var innerKind: int64 := self.cg_nkind(innerPat);
+          if (innerKind == CGN_IDENT && self.cg_musterBindet(innerPat) != 0) { innerKind := 68; }
+          if (innerKind != 68) { self.cg_genExpr(fldKnoten); }
           var cmpVal: int64 := 0;
           var doCmp: int64 := 0;
           if (innerKind == CGN_LIT_INT) {
@@ -35196,11 +35247,25 @@ pub type Codegen = class {
               // dieselbe Lesart wie beim Enum-Muster (#1024).
               cmpVal := self.cg_findConVal(inm, inl); doCmp := 1;
             } else {
-              // sonst: Bindung, das Feld wird an den Namen gebunden
-              var bindOff: int64 := self.cg_addLocal(inm, inl);
-              self.cg_storeRax(bindOff);
-              doCmp := 0;
+              // #2827: lokale oder Modulvariable -- mit ihrem Wert vergleichen.
+              self.cg_e8(0x50);                                     // push rax (Feld)
+              self.cg_genExpr(innerPat);
+              self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC1); // mov rcx, rax
+              self.cg_e8(0x58);                                     // pop rax
+              doCmp := 2;
             }
+          } else if (innerKind == 68) {
+            var fTl: int64 := alloc(8);
+            var fTp: pchar := self.cg_fieldTypeNameIn(structOff, fieldName, fieldLen, fTl);
+            var fTln: int64 := peek64(fTl);
+            free(fTl, 8);
+            if (fTp == 0 as pchar || fTln <= 0 || self.cg_seq(fTp, fTln, "Array", 5) || self.cg_seq(fTp, fTln, "Map", 3)) {
+              EPrintStr("error: match: Feld ohne bindbaren Typ (Array/Map): '"c);
+              sys_write(2, fieldName as int64, fieldLen);
+              EPrintStrLn("'"c);
+              exit(1);
+            }
+            self.cg_genBindung(innerPat, fTp, fTln, fldKnoten);
           } else if (innerKind == CGN_PATTERN_WILD) {
             doCmp := 0;
           } else {
@@ -35208,7 +35273,7 @@ pub type Codegen = class {
             exit(1);
           }
           if (doCmp != 0) {
-            self.cg_e8(0x48); self.cg_e8(0xB9); self.cg_e64(cmpVal);   // mov rcx, wert
+            if (doCmp == 1) { self.cg_e8(0x48); self.cg_e8(0xB9); self.cg_e64(cmpVal); }   // mov rcx, wert
             self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC8);      // cmp rax, rcx
             self.cg_e8(0x0F); self.cg_e8(0x85);                        // jne -> naechster Fall
             self.cg_e32(failHead);
@@ -35217,6 +35282,7 @@ pub type Codegen = class {
           fieldPat := self.cg_nnext(fieldPat);
         }
         // Alle Felder passen: Rumpf, dann ans Ende des match.
+        var sGuard: int64 := self.cg_musterGuard(guardNode);
         self.cg_genMatchBody(bodyNode);
         self.cg_e8(0xE9);
         var bp2: int64 := self.codeLen;
@@ -35225,6 +35291,7 @@ pub type Codegen = class {
         // Fehlschlaege springen HIERHER -- an den naechsten Fall, nicht auf
         // die naechste Anweisung.
         self.cg_patchList(failHead, self.codeLen);
+        if (sGuard >= 0) { poke32(self.code + sGuard, self.codeLen - sGuard - 4); }
 
       } else if (patKind == CGN_PATTERN_TUPLE) {
         // #1250: `case (1, 2)`. Ein Tupel-Ausdruck `(a, b)` ist in Lyx
@@ -35252,19 +35319,32 @@ pub type Codegen = class {
           var teVal: int64 := 0;
           if (teKind == CGN_PATTERN_LIT) {
             teVal := self.cg_nival(tupElem); teCmp := 1;
+          } else if (teKind == 68 || (teKind == CGN_IDENT && self.cg_musterBindet(tupElem) != 0)) {
+            // #2827: Element binden. Typ nur bekannt, wenn das Subjekt selbst ein Literal ist.
+            var elTp: pchar := "int64"c;
+            var elTl: int64 := 5;
+            var subjN: int64 := self.cg_nc0(ni);
+            if (self.cg_nkind(subjN) == 100) {
+              var lit: int64 := self.cg_nc0(subjN);
+              var li2: int64 := 0;
+              while (lit >= 0 && li2 < tupIdx) { lit := self.cg_nnext(lit); li2 += 1; }
+              if (lit >= 0) { elTp := self.cg_musterSubjektTyp(lit); elTl := self.stnLen; }
+            }
+            var bOff: int64 := self.cg_addLocal(self.cg_nsval(tupElem), self.cg_nslen(tupElem));
+            self.cg_setLocalType(self.localCount - 1, elTp, elTl);
+            self.cg_loadRax(matchOff);
+            self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x80); self.cg_e32(16 + tupIdx * 8);
+            self.cg_storeRax(bOff);
           } else if (teKind == CGN_IDENT) {
             var teNm: pchar := self.cg_nsval(tupElem);
             var teNl: int64 := self.cg_nslen(tupElem);
             if (self.cg_hasConVal(teNm, teNl) != 0) {
               teVal := self.cg_findConVal(teNm, teNl); teCmp := 1;
             } else {
-              // Wie beim Struktur- und beim Bezeichner-Muster: ein blanker
-              // Name ist ein VERWEIS. Benennt er nichts, wird das gemeldet —
-              // eine Bindung gibt es in Mustern nicht (ebnf.md 14).
-              EPrintStr("error: unbekannter Name im Tupel-Muster: '"c);
-              sys_write(2, teNm as int64, teNl);
-              EPrintStrLn("'"c);
-              exit(1);
+              // #2827: lokale oder Modulvariable -- mit ihrem Wert vergleichen.
+              self.cg_genExpr(tupElem);
+              self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC1); // mov rcx, rax
+              teCmp := 2;
             }
           } else if (teKind == CGN_PATTERN_WILD) {
             teCmp := 0;
@@ -35281,7 +35361,7 @@ pub type Codegen = class {
             } else {
               self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x80); self.cg_e32(teOff);
             }
-            self.cg_e8(0x48); self.cg_e8(0xB9); self.cg_e64(teVal);              // mov rcx, wert
+            if (teCmp == 1) { self.cg_e8(0x48); self.cg_e8(0xB9); self.cg_e64(teVal); }   // mov rcx, wert
             self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC8);                // cmp rax, rcx
             self.cg_e8(0x0F); self.cg_e8(0x85); self.cg_e32(tupFail);            // jne -> naechster Fall
             tupFail := self.codeLen - 4;
@@ -35289,12 +35369,14 @@ pub type Codegen = class {
           tupIdx := tupIdx + 1;
           tupElem := self.cg_nnext(tupElem);
         }
+        var tGuard: int64 := self.cg_musterGuard(guardNode);
         self.cg_genMatchBody(bodyNode);
         self.cg_e8(0xE9);
         var bpTup: int64 := self.codeLen;
         self.cg_e32(self.curBreakHead);
         self.curBreakHead := bpTup;
         self.cg_patchList(tupFail, self.codeLen);
+        if (tGuard >= 0) { poke32(self.code + tGuard, self.codeLen - tGuard - 4); }
 
       } else if (patKind == CGN_PATTERN_ENUM) {
         // BUG-08: Enum payload pattern: Ok(value) or Err(msg)
@@ -35427,12 +35509,11 @@ pub type Codegen = class {
           } else if (self.cg_hasConVal(patName, patLen) != 0) {
             // Konstante oder Enum-Mitglied
             self.cg_movRaxImm(self.cg_findConVal(patName, patLen));
+          } else if (self.cg_findGlobalIdx(patName, patLen) >= 0) {
+            self.cg_genExpr(self.cg_synKnoten(CGN_IDENT, 0 - 1, 0 - 1, (patName as int64) - (self.pSrc as int64), patLen));
           } else {
-            // Weder lokale Variable noch Konstante: frueher wurde hier still 0
-            // geladen, das Muster verglich also gegen 0 und traf praktisch nie.
-            // Bindende Muster (`case x =>`, die jeden Wert annehmen und binden)
-            // sind nicht umgesetzt -- ein blanker Bezeichner muss deshalb eine
-            // Konstante, ein Enum-Mitglied oder eine lokale Variable benennen.
+            // Nur noch der qualifizierte Name (`case C.Nix`): bindet nie, also
+            // muss er etwas benennen; still 0 zu laden traefe praktisch nie.
             EPrintStr("error: codegen: match-Muster ist weder Konstante noch "c);
             EPrintStr("lokale Variable: "c);
             var pc: int64 := 0;
@@ -35465,6 +35546,7 @@ pub type Codegen = class {
         poke32(self.code + jnePos, self.codeLen - jnePos - 4);
         if (guardFail2 >= 0) { poke32(self.code + guardFail2, self.codeLen - guardFail2 - 4); }
       }
+      self.localCount := armLocals;
       caseCur := self.cg_nnext(caseCur);
     }
 

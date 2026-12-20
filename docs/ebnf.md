@@ -1633,12 +1633,25 @@ EnumPattern         = Ident "." Ident ;   (* z. B. Color.Green *)
    (`Color.Green`), Guards und Or-Muster -- letztere auch mit Bezeichnern auf
    beiden Seiten.
 
-   NICHT umgesetzt: BINDENDE Bezeichner-Muster. Ein blanker Bezeichner ist ein
-   VERWEIS auf eine Konstante, ein Enum-Mitglied oder eine lokale Variable --
-   nicht ein Name, an den der Wert gebunden wird. Beide Lesarten zugleich gehen
-   nicht, und die Verweis-Lesart ist die, auf der Enum-Muster beruhen. Benennt
-   der Bezeichner nichts, wird das gemeldet. Wer jeden Wert annehmen will,
-   schreibt `case _`.
+   BINDENDE Muster (#2827; bis 1.3.9B waren sie nicht umgesetzt). Die Regel
+   ist die Sichtbarkeit: benennt ein blanker Bezeichner eine sichtbare
+   Variable, `con` oder ein Enum-Mitglied, ist er ein VERWEIS und wird
+   verglichen wie bisher; benennt er nichts, BINDET er den Wert. Ein
+   qualifizierter Name (`Color.Green`) bindet nie. Damit verdeckt eine Bindung
+   nie etwas; ein vertippter Konstantenname wird zur Bindung und faellt auf,
+   sobald danach noch ein Zweig steht (siehe unten).
+
+   Binden duerfen: das Muster selbst (`case x =>`), Teilmuster eines Tupels
+   und Feldmuster eines `struct` (`case P { t: x } =>`). Die Bindung traegt den
+   Typ des Werts bzw. Felds (struct-Werte als Kopie); Tupelelemente sind
+   `int64`, ausser das Subjekt ist ein Tupel-Literal. Array- und Map-Felder
+   sind nicht bindbar und werden abgewiesen. Sie gilt nur in Guard und Rumpf
+   ihres Zweigs, ist UNVERAENDERLICH, und derselbe Name zweimal in einem Muster
+   ist ein Fehler. Ein unbewachtes `case x =>` faengt jeden Wert: es zaehlt fuer
+   Vollstaendigkeit und Rueckgabepfade wie `case _`, und jeder Zweig dahinter
+   wird als nicht erreichbar abgewiesen. In Oder-Mustern gibt es keine
+   Bindung. Auf arm64/riscv64 ist nur `case x =>` umgesetzt; Tupel- und
+   Strukturmuster weisen dort laut ab (#1825).
 
    Ein qualifiziertes Enum-Muster wird ueber den MITGLIEDSnamen aufgeloest --
    Enum-Mitglieder liegen in einer flachen Konstantentabelle. Der Typname davor
@@ -1656,8 +1669,8 @@ TuplePattern        = "(" Pattern "," Pattern { "," Pattern } ")" ;
 (* Umgesetzt seit 1.0.16I (#1250). Geprueft wird zuerst die LAENGE -- ein
    Muster mit zwei Teilen passt nicht auf ein dreielementiges Tupel --, dann
    Element fuer Element. Teilmuster sind ein Ganzzahlliteral (auch negativ),
-   ein `con`- oder Enum-Name oder `_`; ein blanker Name ist auch hier ein
-   VERWEIS und keine Bindung, wie im uebrigen Abschnitt. Beliebig viele
+   ein sichtbarer Name (Verweis), ein unbekannter Name (Bindung, #2827) oder
+   `_`. Beliebig viele
    Teilmuster sind zulaessig, weil der Tupel-Ausdruck die Ablage eines
    Array-Literals hat; die Zweierschranke aus TupleType gilt nur fuer
    RUECKGABEwerte. Bis 1.0.16I fehlte das Muster ganz und die Meldung lautete
@@ -1681,8 +1694,8 @@ FieldPattern        = Ident ":" ( IntLiteral | Ident | "_" ) ;
    ohnehin nie an. Ein `match` mit mehreren Struktur-Fallen nahm damit stets
    den ersten -- ohne Meldung.
 
-   Die geschweifte Form ist ein MUSTER, kein Wert: `var p: P := P { t: 1 };`
-   gibt es nicht (siehe Abschnitt 20.1). *)
+   Als WERT ist dieselbe geschweifte Form seit #2826 ein Struktur-Literal
+   (Abschnitt 15, StructLiteralExpr). *)
 ```
 
 ---
@@ -2475,6 +2488,7 @@ Einzelbefunde sind dort verlinkt.
 | `;` nach `UnitDecl`, `ExternFnDecl` | 3, 6 | **Erledigt** mit #3575: Das `;` ist optional (#3514). Der Unitname und der Linkstring beenden die Deklaration; der Parser liest danach keinen Code mehr ueber. Vor #3575 schluckte der Scan alles bis zum naechsten `;` -- eine `con` nach `unit m1` ohne `;` verschwand still. Gemessen in tests/unit_extern_semikolon_test.sh. |
 | Bindendes Muster | 14 | `case x =>` (jeden Wert annehmen und an den Namen binden) ist **nicht umgesetzt und auch nicht vorgesehen**. Ein blanker Bezeichner ist ein VERWEIS auf eine Konstante, ein Enum-Mitglied oder eine lokale Variable; beide Lesarten zugleich gehen nicht, und auf der Verweis-Lesart beruhen die Enum-Muster. Wer jeden Wert annehmen will, schreibt `case _`. (#1024) |
 | `Set<T>` | 7 | Seit #2825 benutzbar (§7). `T` nur ganzzahlig, `bool`, `char`, Enum; keine Iteration, keine Mengenoperationen. |
+| `Set<T>` | 7 | Als Wort reserviert, von der Semantikpruefung nicht aufgeloest (`unknown type in var decl`). |
 | `in {…}` mit pchar / in ConstExpr | 15, 17 | **Erledigt** mit T1 (#2811): Ein Mengenliteral mit Zeichenketten wurde beim ANLEGEN ueber den Inhalt gehasht, bei der ABFRAGE aber ueber die Adresse verglichen -- `land in {"DE","AT"}` war fuer `land = "DE"` falsch, ohne Meldung. Und in einem `con`-Anfangswert fiel `in` durch den Catch-all der Konstantenfaltung und wurde still 0, also immer `false`. Beides ist jetzt auf x86 UND auf dem IR-Weg gemessen; der binaere Catch-all meldet seitdem, statt 0 zu liefern. |
 | `**` mit reellem Exponenten | 15 | `2.0 ** 0.5` gibt es NICHT: der Exponent von `**` ist immer ganzzahlig (#2822). Fuer einen reellen Exponenten steht `PowF64` in std/math.lyx. Die Grenze ist gemeldet, nicht still: ein f64-Exponent bricht die Uebersetzung ab. |
 | `?[…]` auf pchar oder `parallel Array` | 15 | `a?[i]` (#2821) verlangt eine Basis mit Laenge -- Array mit `{cap,len}`-Kopf oder feste Groesse. Auf einem pchar, einem rohen Zeiger oder einem `parallel Array<T>` wird es GEMELDET: dort gibt es keinen Bereich, den der Operator pruefen koennte. Ebenso ein Index mit Seiteneffekt, der fuer Pruefung und Zugriff zweimal liefe. |

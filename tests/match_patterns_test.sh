@@ -90,9 +90,10 @@ runs "Or mit Bezeichnern, rechts"      "$PRE fn main(): int64 { g_hit := 0; matc
 runs "Or mit Bezeichnern, kein Treffer" "$PRE fn main(): int64 { g_hit := 0; match C.G { case R | B => set(9); case _ => set(42); } return g_hit; }" 42
 runs "Or qualifiziert"                 "$PRE fn main(): int64 { g_hit := 0; match C.B { case C.R | C.B => set(42); case _ => set(9); } return g_hit; }" 42
 
-# Ein blankes Bezeichner-Muster, das nichts benennt, ist ein Fehler statt
-# stillschweigend nie zu treffen. Bindende Muster gibt es (noch) nicht.
-printf 'fn main(): int64 { match 7 { case unbekannt => 1; } return 0; }' > "$TMP/b.lyx"
+# Ein QUALIFIZIERTES Muster, das nichts benennt, ist ein Fehler statt
+# stillschweigend nie zu treffen. Ein blanker unbekannter Name bindet seit #2827
+# (tests/match_bindung_2827_test.sh).
+printf 'enum E { A }\nfn main(): int64 { match 7 { case E.unbekannt => 1; } return 0; }' > "$TMP/b.lyx"
 out=$(cd "$ROOT" && "$LYXC" "$TMP/b.lyx" -o "$TMP/b" 2>&1)
 if echo "$out" | grep -q "weder Konstante noch lokale Variable"; then
   ok "unbekanntes Muster wird gemeldet"
