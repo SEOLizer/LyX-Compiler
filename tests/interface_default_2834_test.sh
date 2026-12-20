@@ -80,6 +80,36 @@ printf 'unit u;\npub type I = interface { fn B(): int64; fn D(): int64 { return 
 lauf iface.default-in-unit 7 x86_64 'import u;\nfn main(): int64 { var a: A := new A(); return a.D(); }\n'
 lauf iface.import-ueberschrieben 3 x86_64 'import u;\ntype Z = class implements I { fn B(): int64 { return 1; } fn D(): int64 { return 3; } };\nfn main(): int64 { var i: I := new Z(); return i.D(); }\n'
 
+# Bindung ohne `virtual`: ueber eine Klasse statisch, ueber das Interface die
+# wirkliche Klasse. F ueberschreibt Basis ohne virtual -> die geerbte Kopie von
+# Doppelt ruft A.Basis (6); mit virtual/override ruft sie die Ueberschreibung.
+cat > "$TMP/s.lyx" <<'E'
+type I = interface { fn Basis(): int64; fn Doppelt(): int64 { return self.Basis() * 2; } };
+type A = class implements I { fn Basis(): int64 { return 3; } };
+type F = class extends A { fn Basis(): int64 { return 9; } };
+type V = class implements I { virtual fn Basis(): int64 { return 3; } };
+type W = class extends V { override fn Basis(): int64 { return 9; } };
+type X = class extends W { override fn Basis(): int64 { return 11; } };
+type B = class { fn Basis(): int64 { return 1; } fn S(): int64 { return self.Basis(); } };
+type G = class extends B { fn Basis(): int64 { return 2; } };
+fn gib(i: I): int64 { return i.Doppelt(); }
+fn main(): int64 {
+  var f: F := new F(); var w: V := new W(); var x: V := new X(); var a: A := f; var i: I := f;
+  var g: B := new G();
+  if (gib(f) != 6) { return 1; }
+  if (gib(w) != 18) { return 2; }
+  if (gib(x) != 22) { return 3; }
+  if (a.Basis() != 3) { return 4; }
+  if (i.Basis() != 9) { return 5; }
+  if (f.Basis() != 9) { return 6; }
+  if (w.Basis() != 9) { return 7; }
+  if (g.Basis() != 1) { return 8; }
+  if (g.S() != 1) { return 9; }
+  return 42;
+}
+E
+for z in x86_64 arm64 riscv; do lauf "iface.bindung.$z" 42 $z "$(cat "$TMP/s.lyx")"; done
+
 weist iface.import-ohne-eigene "nicht ueber Unit-Grenzen" 'import u;\ntype Z = class implements I { fn B(): int64 { return 1; } };\nfn main(): int64 { return 0; }\n'
 printf 'unit v;\nimport u;\npub type Y = class implements I { fn B(): int64 { return 1; } };\n' > "$TMP/v.lyx"
 weist iface.import-ohne-eigene-in-unit "nicht ueber Unit-Grenzen" 'import v;\nfn main(): int64 { return 0; }\n'
