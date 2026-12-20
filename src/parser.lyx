@@ -892,6 +892,11 @@ pub type Parser = class {
   allowBuf:   int64;
   allowCount: int64;
   allowCap:   int64;
+  // #2833: qualifizierte Namen (Modul::Name), je 24 Byte: Name-Offset,
+  // Namenslaenge, Pfad-Offset des Imports. Offsets, keine Tokenindizes --
+  // _stripAllow schiebt die Tokenfolge danach zusammen.
+  qualBuf:    int64;
+  qualCount:  int64;
 
   // ------------------------------------------------------------------
   // Token array helpers
@@ -1044,6 +1049,7 @@ pub type Parser = class {
       EPrintStrLn(lx.fehler);
     }
     dispose lx;
+    self._qualStrip();    // #2833 -- vor @allow: dessen Eintraege sind Tokenindizes
     self._stripAllow();   // #3403
   }
 
@@ -1184,6 +1190,267 @@ pub type Parser = class {
         poke64(ent + 16, self._allowEnde(peek64(ent + 8)));
         e := e + 1;
       }
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // #2833: `Modul::Name`. Aufgeloest wird auf der Tokenfolge, damit jede
+  // Position (Ausdruck, Typ, LValue, new, Muster) ohne eigene Regel gilt:
+  //   Alias (`import a.m as k;`)  `k::x`  wird zu `k.x`  (bestehender Weg)
+  //   ohne Alias  `m::x` / `a::m::x`  wird zu `x` im flachen Namensraum
+  // Dass der blanke Name auch wirklich das Symbol DIESES Moduls ist, sichern
+  // zwei Pruefungen: keine gleichnamige Deklaration in dieser Datei (hier) und
+  // `pub`-Export des Moduls (sema, Liste in NK_IMPORT.c3). Zwei Module mit
+  // gleichem Exportnamen weist #1028 ab.
+  // ------------------------------------------------------------------
+
+  // Meldung mit Zeile des Tokens i: <msg> 'text(i)'
+  fn _qualErr(i: int64, msg: pchar) {
+    self.hadError := 1;
+    EPrintStr("Parse error at line "c);
+    EPrintInt(self.TokLine(i));
+    EPrintStr(": "c);
+    EPrintStr(msg);
+    EPrintStr(" '"c);
+    self._printTokTextErr(i);
+    EPrintStrLn("'"c);
+  }
+
+  // 1, wenn die Token i und i+1 ein `::` (ohne Zwischenraum) bilden.
+  fn _qualDoppelpunkt(i: int64): int64 {
+    if (self.TokKind(i) != TK_COLON || self.TokKind(i + 1) != TK_COLON) { return 0; }
+    if (self.TokStart(i + 1) != self.TokStart(i) + 1) { return 0; }
+    return 1;
+  }
+
+  fn _qualGleich(a: int64, al: int64, b: int64, bl: int64): int64 {
+    if (al != bl) { return 0; }
+    var i: int64 := 0;
+    while (i < al) {
+      if (peek8(self.src + a + i) != peek8(self.src + b + i)) { return 0; }
+      i := i + 1;
+    }
+    return 1;
+  }
+
+  // Vergleicht die Qualifizierer-Kette ab Token q (n Segmente) mit dem
+  // Punktpfad [po, po+pl). n == 1 passt auch auf das letzte Segment.
+  fn _qualPasst(q: int64, n: int64, po: int64, pl: int64): int64 {
+    var last: int64 := po;
+    var i: int64 := 0;
+    while (i < pl) {
+      if (peek8(self.src + po + i) == 46) { last := po + i + 1; }
+      i := i + 1;
+    }
+    if (n == 1) { return self._qualGleich(self.TokStart(q), self.TokLen(q), last, po + pl - last); }
+    var pos: int64 := po;
+    var k: int64 := 0;
+    while (k < n) {
+      var t: int64 := q + k * 3;
+      var l: int64 := self.TokLen(t);
+      if (pos + l > po + pl) { return 0; }
+      if (self._qualGleich(self.TokStart(t), l, pos, l) == 0) { return 0; }
+      pos := pos + l;
+      if (k < n - 1) {
+        if (pos >= po + pl || peek8(self.src + pos) != 46) { return 0; }
+        pos := pos + 1;
+      }
+      k := k + 1;
+    }
+    if (pos != po + pl) { return 0; }
+    return 1;
+  }
+
+  // Eintrag 32 Byte: Pfad-Offset, Pfadlaenge, Alias-Offset, Aliaslaenge.
+  // Wildcard-Importe bezeichnen ein Verzeichnis, keinen Namensraum.
+  fn _qualImporte(tab: int64, max: int64): int64 {
+    var n: int64 := 0;
+    var i: int64 := 0;
+    while (i < self.tokCount) {
+      if (self.TokKind(i) != TK_IMPORT) { i := i + 1; continue; }
+      i := i + 1;
+      while (self.TokKind(i) == TK_IDENT && n < max) {
+        var first: int64 := i;
+        var ende: int64 := i;
+        var stern: int64 := 0;
+        i := i + 1;
+        while (self.TokKind(i) == TK_DOT) {
+          if (self.TokKind(i + 1) == TK_IDENT) { ende := i + 1; i := i + 2; }
+          else { stern := 1; i := i + 2; break; }
+        }
+        var e: int64 := tab + n * 32;
+        poke64(e, self.TokStart(first));
+        poke64(e + 8, self.TokStart(ende) + self.TokLen(ende) - self.TokStart(first));
+        poke64(e + 16, 0);
+        poke64(e + 24, 0);
+        if (self.TokKind(i) == TK_AS && self.TokKind(i + 1) == TK_IDENT) {
+          poke64(e + 16, self.TokStart(i + 1));
+          poke64(e + 24, self.TokLen(i + 1));
+          i := i + 2;
+        }
+        if (stern == 0) { n := n + 1; }
+        // grant [..] / restrict [..] ueberlesen bis zur naechsten Unit
+        var tiefe: int64 := 0;
+        while (self.TokKind(i) != TK_EOF) {
+          var k: int64 := self.TokKind(i);
+          if (k == TK_LBRACK) { tiefe := tiefe + 1; }
+          else if (k == TK_RBRACK) { tiefe := tiefe - 1; }
+          else if (tiefe == 0) {
+            if (k != TK_IDENT) { break; }
+            if (self._tokTextEq(i, "grant"c) == 0 && self._tokTextEq(i, "restrict"c) == 0) { break; }
+          }
+          i := i + 1;
+        }
+        if (self.TokKind(i) != TK_COMMA) { break; }
+        i := i + 1;
+      }
+    }
+    return n;
+  }
+
+  fn _qualStrip() {
+    var da: int64 := 0;
+    var i: int64 := 1;
+    while (i < self.tokCount && da == 0) {
+      da := self._qualDoppelpunkt(i);
+      i := i + 1;
+    }
+    if (da == 0) { return; }
+
+    var imp: int64 := alloc(512 * 32);
+    var nImp: int64 := self._qualImporte(imp, 512);
+    self.qualBuf := alloc(self.tokCount * 24);
+    self.qualCount := 0;
+    var n: int64 := self.tokCount;
+    var rd: int64 := 0;
+    var wr: int64 := 0;
+    while (rd < n) {
+      if (self.TokKind(rd) == TK_IDENT && self._qualDoppelpunkt(rd + 1) != 0) {
+        // Kette `a::b::name`: seg Qualifizierer, danach der Name.
+        var seg: int64 := 1;
+        while (self.TokKind(rd + seg * 3) == TK_IDENT && self._qualDoppelpunkt(rd + seg * 3 + 1) != 0) {
+          seg := seg + 1;
+        }
+        var nm: int64 := rd + seg * 3;
+        if (self.TokKind(nm) != TK_IDENT) {
+          self._qualErr(rd, "nach '::' wird ein Name erwartet, Qualifizierer"c);
+          return;
+        }
+        var treffer: int64 := 0 - 1;
+        var anzahl: int64 := 0;
+        var alsAlias: int64 := 0;
+        var nurMitAlias: int64 := 0;
+        var k: int64 := 0;
+        while (k < nImp) {
+          var e: int64 := imp + k * 32;
+          if (peek64(e + 24) != 0) {
+            if (seg == 1 && self._qualGleich(self.TokStart(rd), self.TokLen(rd), peek64(e + 16), peek64(e + 24)) != 0) {
+              treffer := k; anzahl := anzahl + 1; alsAlias := 1;
+            } else if (self._qualPasst(rd, seg, peek64(e), peek64(e + 8)) != 0) {
+              nurMitAlias := 1;
+            }
+          } else if (self._qualPasst(rd, seg, peek64(e), peek64(e + 8)) != 0) {
+            // dieselbe Unit zweimal importiert ist kein Widerspruch
+            if (treffer < 0 || self._qualGleich(peek64(imp + treffer * 32), peek64(imp + treffer * 32 + 8), peek64(e), peek64(e + 8)) == 0) {
+              anzahl := anzahl + 1;
+            }
+            treffer := k;
+          }
+          k := k + 1;
+        }
+        if (anzahl == 0) {
+          if (nurMitAlias != 0) { self._qualErr(rd, "Modul ist mit Alias importiert, nur Alias::Name gilt, nicht"c); }
+          else { self._qualErr(rd, "kein importiertes Modul (Enum-Varianten heissen Enum.Variante):"c); }
+          return;
+        }
+        if (anzahl > 1) { self._qualErr(rd, "mehrdeutiger Modulname, vollen Pfad oder Alias verwenden:"c); return; }
+        if (alsAlias != 0) {
+          if (wr != rd) { memcpy(self._toff(wr), self._toff(rd), PARSER_TOK_SIZE); }
+          wr := wr + 1;
+          memcpy(self._toff(wr), self._toff(rd + 1), PARSER_TOK_SIZE);
+          poke64(self._toff(wr), TK_DOT);
+          wr := wr + 1;
+          rd := rd + 3;
+          continue;
+        }
+        var q: int64 := self.qualBuf + self.qualCount * 24;
+        poke64(q, self.TokStart(nm));
+        poke64(q + 8, self.TokLen(nm));
+        poke64(q + 16, peek64(imp + treffer * 32));
+        self.qualCount := self.qualCount + 1;
+        rd := nm;
+      }
+      if (wr != rd) { memcpy(self._toff(wr), self._toff(rd), PARSER_TOK_SIZE); }
+      wr := wr + 1;
+      rd := rd + 1;
+    }
+    self.tokCount := wr;
+    self._qualVerdeckt();
+  }
+
+  // FA-4/FA-10: `m::x` darf nie an ein gleichnamiges x DIESER Datei fallen.
+  // shortcut: dateiweit statt je Gueltigkeitsbereich; lockern, wenn die
+  // Aufloesung in sema den Qualifizierer je Knoten kennt.
+  fn _qualVerdeckt() {
+    var i: int64 := 1;
+    while (i < self.tokCount) {
+      if (self.TokKind(i) != TK_IDENT) { i := i + 1; continue; }
+      var p: int64 := self.TokKind(i - 1);
+      var dekl: int64 := 0;
+      if (p == TK_VAR || p == TK_LET || p == TK_CO || p == TK_CON || p == TK_FN
+          || p == TK_FOR || p == TK_TYPE || p == TK_ENUM) { dekl := 1; }
+      if (p == TK_LPAREN || p == TK_COMMA) {
+        if (self.TokKind(i + 1) == TK_COLON) { dekl := 1; }   // Parameter
+        var j: int64 := i - 1;   // var (a, b) und case Ok(x)
+        while (j > 1 && (self.TokKind(j) == TK_COMMA || self.TokKind(j) == TK_IDENT)) { j := j - 1; }
+        if (self.TokKind(j) == TK_LPAREN) {
+          var v: int64 := self.TokKind(j - 1);
+          if (v == TK_VAR || v == TK_LET || v == TK_CO) { dekl := 1; }
+          if (v == TK_IDENT && j >= 2 && self.TokKind(j - 2) == TK_CASE) { dekl := 1; }
+        }
+      }
+      if (dekl != 0) {
+        var k: int64 := 0;
+        while (k < self.qualCount) {
+          var q: int64 := self.qualBuf + k * 24;
+          if (self._qualGleich(self.TokStart(i), self.TokLen(i), peek64(q), peek64(q + 8)) != 0) {
+            self._qualErr(i, "Modul::Name: diese Datei deklariert selbst den Namen"c);
+            return;
+          }
+          k := k + 1;
+        }
+      }
+      i := i + 1;
+    }
+  }
+
+  // Die qualifiziert verlangten Namen an ihren NK_IMPORT haengen (c3, Kette
+  // aus NK_IDENT): sema prueft den Export dort, wo die Unit gelesen wird.
+  fn _qualAnhaengen() {
+    var ende: int64 := self.nodeCount;
+    var ni: int64 := 0;
+    while (ni < ende) {
+      if (self.NKind(ni) == NK_IMPORT) {
+        var po: int64 := peek64(self._noff(ni) + NODE_OFF_SVAL);
+        var head: int64 := 0 - 1;
+        var tail: int64 := 0 - 1;
+        var k: int64 := 0;
+        while (k < self.qualCount) {
+          var q: int64 := self.qualBuf + k * 24;
+          if (peek64(q + 16) == po) {
+            // Token zum Offset (aufsteigend sortiert) -- traegt die Zeile
+            var t: int64 := 0;
+            while (t < self.tokCount - 1 && self.TokStart(t) < peek64(q)) { t := t + 1; }
+            var id: int64 := self._alloc(NK_IDENT, t);
+            self._ssv(id, peek64(q), peek64(q + 8));
+            if (head < 0) { head := id; } else { self._sn(tail, id); }
+            tail := id;
+          }
+          k := k + 1;
+        }
+        if (head >= 0) { self._sc3(ni, head); }
+      }
+      ni := ni + 1;
     }
   }
 
@@ -2177,6 +2444,7 @@ pub type Parser = class {
     self.lyuDekl  := 0;   // #2014
     self.deklCap := 64; self.deklN := 0; self.dekl := alloc(64 * 8); self.mapopsNoetig := 0;
     self.allowBuf := 0; self.allowCount := 0; self.allowCap := 0;   // #3403
+    self.qualBuf := 0; self.qualCount := 0;   // #2833
 
     // WP-AND-02 Phase B2: JNI side-table init (initially small).
     self.jniCap   := 16;
@@ -9913,6 +10181,7 @@ pub type Parser = class {
     self._numEnde();   // #3648
     if (self.hadError != 0) { return head; }
     self._arrayAliaseEinsetzen();   // #3512 -- vor _gtExpand: Vorlagen werden schon ersetzt geklont
+    if (self.qualCount > 0 && self.hadError == 0) { self._qualAnhaengen(); }   // #2833
     var gtKopf: int64 := self._gtExpand(head);   // #2134
     // #2831: die Helfer fuer Map-Schleife und `delete` mitbringen.
     if (self.mapopsNoetig != 0 && gtKopf >= 0) {
