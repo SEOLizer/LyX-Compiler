@@ -15861,6 +15861,91 @@ pub type Codegen = class {
     return n;
   }
 
+  // #3588: Zeilenlaenge M eines inline `[N][M]T`-Typknotens, 0 bei `[N]T`. Eine
+  // Zeile ohne festes M ist ein Fehler: das Layout braucht die Zahl.
+  fn cg_inlRowM(typeNode: int64): int64 {
+    if (typeNode < 0 || self.cg_nkind(typeNode) != 101) { return 0; }
+    var rowN: int64 := self.cg_nc0(typeNode);
+    if (rowN < 0 || self.cg_nkind(rowN) != 101) { return 0; }
+    var m: int64 := self.cg_arrayFixedCount(rowN);
+    if (m <= 0) {
+      EPrintStrLn("codegen error: Zeilenlaenge eines [N][M]-Struct-Feldes muss eine Konstante > 0 sein (#3588)"c);
+      exit(1);
+    }
+    return m;
+  }
+
+  // #3588: Elementtyp eines inline `[N]T` bzw. `[N][M]T` (bei 2D der Skalar der Zeile).
+  fn cg_inlLeaf(typeNode: int64): int64 {
+    var e: int64 := self.cg_nc0(typeNode);
+    if (self.cg_inlRowM(typeNode) > 0) { return self.cg_nc0(e); }
+    return e;
+  }
+
+  // #3588: Feldeintrag (Layoutzeile) eines FIELD-Knotens, 0 wenn nicht gefunden.
+  fn cg_feldCfieldFb(fieldNi: int64): int64 {
+    if (fieldNi < 0 || self.cg_nkind(fieldNi) != CGN_FIELD) { return 0; }
+    var ci: int64 := self.cg_objClassIdx(self.cg_nc0(fieldNi));
+    if (ci < 0) { return 0; }
+    var base: int64 := self.classLayouts + ci * CG_CLASS_SZ;
+    var flds: int64 := peek64(base + CG_CLASS_OFF_FIELDSPTR);
+    var cnt:  int64 := peek64(base + CG_CLASS_OFF_FIELDCNT);
+    var flen: int64 := self.cg_nslen(fieldNi);
+    var i: int64 := 0;
+    while (i < cnt) {
+      var fb: int64 := flds + i * CG_CFIELD_SZ;
+      if (peek64(fb + CG_CFIELD_OFF_FIELDLEN) == flen
+          && self.cg_seq(peek64(fb) as pchar, flen, self.cg_nsval(fieldNi), flen)) { return fb; }
+      i += 1;
+    }
+    return 0;
+  }
+
+  // #3588: Zeilenlaenge M des FIELD-Knotens (Bits 16..31 des Feldflags), 0 bei `[N]T`.
+  fn cg_feldRowM(fieldNi: int64): int64 {
+    var fb: int64 := self.cg_feldCfieldFb(fieldNi);
+    if (fb == 0) { return 0; }
+    return (peek64(fb + CG_CFIELD_OFF_FLAGS) >> 16) & 0xFFFF;
+  }
+
+  // #3588: `h.m[i][j]` -- das FIELD-Knoten von `h.m`, wenn ni ein Zugriff auf ein
+  // inline [N][M]T-Feld ist, sonst 0.
+  fn cg_feld2DField(ni: int64): int64 {
+    if (ni < 0 || self.cg_nkind(ni) != CGN_INDEX) { return 0; }
+    var zeile: int64 := self.cg_nc0(ni);
+    if (zeile < 0 || self.cg_nkind(zeile) != CGN_INDEX) { return 0; }
+    var f: int64 := self.cg_nc0(zeile);
+    if (self.cg_feldRowM(f) > 0) { return f; }
+    return 0;
+  }
+
+  // #3588: Ein Zugriff `h.m[i]` (eine Zeile) auf ein [N][M]-Feld ist kein Wert.
+  // Der 1-dimensionale Pfad wuerde sonst mit Elementbreite und N*M rechnen.
+  fn cg_pruefe1DFeld(fieldNi: int64) {
+    if (self.cg_feldRowM(fieldNi) > 0) {
+      EPrintStrLn("codegen error: Zeile h.m[i] eines [N][M]-Struct-Feldes ist kein Wert -- Elemente h.m[i][j] angeben (#3588)"c);
+      exit(1);
+    }
+  }
+
+  // #3588: rax = i*M + j fuer `h.m[i][j]` (ni). Jede Dimension wird fuer sich
+  // gegen ihre Schranke geprueft: j = M liefe sonst in die naechste Zeile.
+  fn cg_emitFlat2D(ni: int64, field: int64) {
+    var m2: int64 := self.cg_feldRowM(field);
+    var n2: int64 := self.cg_feldFixN(field) / m2;
+    self.cg_genExpr(self.cg_nc1(self.cg_nc0(ni)));   // rax = i
+    self.cg_pushRax();
+    self.cg_genExpr(self.cg_nc1(ni));                 // rax = j
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC3);   // mov rbx, rax   (j)
+    self.cg_e8(0x58);                                 // pop rax        (i)
+    self.cg_e8(0x48); self.cg_e8(0x93);               // xchg rax, rbx  -> rbx = i
+    self.cg_emitIndexBoundsCheck(n2, 0);
+    self.cg_e8(0x48); self.cg_e8(0x93);               // xchg rax, rbx  -> rbx = j, rax = i
+    self.cg_emitIndexBoundsCheck(m2, 0);
+    self.cg_e8(0x48); self.cg_e8(0x69); self.cg_e8(0xC0); self.cg_e32(m2);   // imul rax, rax, M
+    self.cg_e8(0x48); self.cg_e8(0x01); self.cg_e8(0xD8);                   // add rax, rbx
+  }
+
   // #1052: Elementbreite eines INLINE-Array-Feldes (`items: [4]int64`), sonst 0.
   // Abgegrenzt von cg_isFieldArray, das ausschliesslich `Array<T>` erkennt —
   // eine Heap-Struktur mit 16-Byte-Kopf. Ein inline geschriebenes Array liegt
@@ -16037,14 +16122,16 @@ pub type Codegen = class {
       // #1052: `feld: [N]T` liegt INLINE im Objekt. Bit3 kennzeichnet das, die
       // Breite in Bits 8..15 ist dann die ELEMENTbreite.
       var inlN: int64 := self.cg_arrayFixedCount(ftypeNode);
+      var inlM: int64 := 0;   // #3588: Zeilenlaenge bei [N][M]T
       if (inlN > 0) {
-        tWidth := self.cg_typeSize(self.cg_nc0(ftypeNode));
+        inlM := self.cg_inlRowM(ftypeNode);
+        tWidth := self.cg_typeSize(self.cg_inlLeaf(ftypeNode));
         // #1493: Auch bei einem inline `[N]T`-Feld den ELEMENTTYP vermerken.
         // Bis hierher stand er nur bei `Array<T>` — deshalb wusste
         // `b.kids[0].x` nicht, WELCHE Klasse dort liegt, fand kein Feld `x`
         // und lieferte still 0. Mit skalaren Elementen fiel es nicht auf: die
         // brauchen keinen Klassenbezug.
-        var inlElem: int64 := self.cg_nc0(ftypeNode);
+        var inlElem: int64 := self.cg_inlLeaf(ftypeNode);
         if (inlElem >= 0 && self.cg_nkind(inlElem) == 60) {
           poke64(fb + CG_CFIELD_OFF_ELEMTYPEPTR, self.cg_nsval(inlElem) as int64);
           poke64(fb + CG_CFIELD_OFF_ELEMTYPELEN, self.cg_nslen(inlElem));
@@ -16055,11 +16142,16 @@ pub type Codegen = class {
       // #1513: Bit4 = Struct als Feld, liegt inline (gilt auch in Klassen).
       var inlStr: int64 := 0;
       if (inlN == 0 && self.cg_typeIstInlineStruct(ftypeNode) != 0) { inlStr := 1; }
-      poke64(fb + CG_CFIELD_OFF_FLAGS, beFlag | (tWidth << 8) | (isMth << 1) | (self.cg_typeIsSignedNarrow(ftypeNode) << 2) | (inlBit << 3) | (inlStr << 4));
+      poke64(fb + CG_CFIELD_OFF_FLAGS, beFlag | (tWidth << 8) | (isMth << 1) | (self.cg_typeIsSignedNarrow(ftypeNode) << 2) | (inlBit << 3) | (inlStr << 4) | (inlM << 16));
       // #1052: ein inline `[N]T`-Feld belegt N * Elementbreite, nicht 8 Byte.
       // Ohne das ueberlappte das Folgefeld die Arraydaten.
+      // #3588: `[N][M]T` belegt N * M * Elementbreite.
       var breite: int64 := 8;
-      if (inlN > 0) { breite := inlN * tWidth; }
+      if (inlN > 0) {
+        var inlMul: int64 := 1;
+        if (inlM > 0) { inlMul := inlM; }
+        breite := inlN * inlMul * tWidth;
+      }
       else if (inlStr != 0) { breite := self.cg_inlineStructBytes(ftypeNode); }
       poke64(fb + CG_CFIELD_OFF_BYTES, breite);
       offset := offset + breite;
@@ -16415,9 +16507,11 @@ pub type Codegen = class {
       // #1038: Bit2 = vorzeichenbehafteter Schmaltyp, siehe cg_buildClassLayout.
       // #1052: siehe cg_buildClassLayout — inline `[N]T`-Feld.
       var inlN2: int64 := self.cg_arrayFixedCount(ftypeNode);
+      var inlM2: int64 := 0;   // #3588: Zeilenlaenge bei [N][M]T
       if (inlN2 > 0) {
-        tWidth2 := self.cg_typeSize(self.cg_nc0(ftypeNode));
-        var inlElem2: int64 := self.cg_nc0(ftypeNode);   // #1493
+        inlM2 := self.cg_inlRowM(ftypeNode);
+        tWidth2 := self.cg_typeSize(self.cg_inlLeaf(ftypeNode));
+        var inlElem2: int64 := self.cg_inlLeaf(ftypeNode);   // #1493
         if (inlElem2 >= 0 && self.cg_nkind(inlElem2) == 60) {
           poke64(fb + CG_CFIELD_OFF_ELEMTYPEPTR, self.cg_nsval(inlElem2) as int64);
           poke64(fb + CG_CFIELD_OFF_ELEMTYPELEN, self.cg_nslen(inlElem2));
@@ -16428,12 +16522,14 @@ pub type Codegen = class {
       // #1513: Bit4 = das Feld ist selbst ein Struct und liegt inline.
       var inlStr2: int64 := 0;
       if (inlN2 == 0 && self.cg_typeIstInlineStruct(ftypeNode) != 0) { inlStr2 := 1; }
-      poke64(fb + CG_CFIELD_OFF_FLAGS, beFlag2 | (tWidth2 << 8) | (isMth2 << 1) | (self.cg_typeIsSignedNarrow(ftypeNode) << 2) | (inlBit2 << 3) | (inlStr2 << 4));
+      poke64(fb + CG_CFIELD_OFF_FLAGS, beFlag2 | (tWidth2 << 8) | (isMth2 << 1) | (self.cg_typeIsSignedNarrow(ftypeNode) << 2) | (inlBit2 << 3) | (inlStr2 << 4) | (inlM2 << 16));
       // WP-4.1-A: field stride
       // #1052: inline `[N]T` belegt N * Elementbreite — auch ungepackt.
       var breite2: int64 := 8;
       if (inlN2 > 0) {
-        breite2 := inlN2 * tWidth2;
+        var inlMul2: int64 := 1;
+        if (inlM2 > 0) { inlMul2 := inlM2; }
+        breite2 := inlN2 * inlMul2 * tWidth2;
       } else if (inlStr2 != 0) {
         breite2 := self.cg_inlineStructBytes(ftypeNode);
       } else if (isPacked != 0 || natAlign != 0) {
@@ -18679,6 +18775,10 @@ pub type Codegen = class {
         if (((fl >> 3) & 1) == 0) { return 0 - 1; }
         var w: int64 := (fl >> 8) & 255;
         if (w <= 0) { return 0 - 1; }
+        // #3588: `.len` eines [N][M]T-Feldes ist N (Zeilenzahl), nicht N*M: die Bytes
+        // durch Zeilenlaenge M (Bits 16.. der Flags) und Elementbreite teilen.
+        var flM: int64 := fl >> 16;
+        if (flM > 0) { return peek64(fb + CG_CFIELD_OFF_BYTES) / (w * flM); }
         return peek64(fb + CG_CFIELD_OFF_BYTES) / w;
       }
       i += 1;
@@ -20356,11 +20456,27 @@ pub type Codegen = class {
       }
 
     } else if (k == CGN_INDEX) {
+      // #3588: `h.m[i][j]` auf einem inline [N][M]T-Feld: Index i*M+j, Basis Feldadresse.
+      var rd2F: int64 := self.cg_feld2DField(ni);
+      if (rd2F != 0) {
+        self.cg_emitFlat2D(ni, rd2F);
+        self.cg_pushRax();
+        var rd2W: int64 := self.cg_emitInlineArrayAddr(rd2F);
+        self.cg_popRbx();
+        self.cg_emitScaledLoadRax(rd2W, self.cg_inlineElemSigned(rd2F));
+        if (rd2W == 4 && self.cg_inlineElemIsF32(rd2F) != 0) {
+          self.cg_e8(0x66); self.cg_e8(0x0F); self.cg_e8(0x6E); self.cg_e8(0xC0);
+          self.cg_e8(0xF3); self.cg_e8(0x0F); self.cg_e8(0x5A); self.cg_e8(0xC0);
+          self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x7E); self.cg_e8(0xC0);
+        }
+        return;
+      }
       // arr[i]: nc0=arr, nc1=index
       // Eval index first, push; then eval arr; pop index into rbx
       self.cg_genExpr(self.cg_nc1(ni));   // rax = index
       self.cg_pushRax();
       // #1052: inline `[N]T`-Feld — Adresse statt Inhalt laden.
+      if (self.cg_nkind(self.cg_nc0(ni)) == CGN_FIELD) { self.cg_pruefe1DFeld(self.cg_nc0(ni)); }   // #3588
       var rdInlW: int64 := self.cg_emitInlineArrayAddr(self.cg_nc0(ni));
       if (rdInlW == 0) { self.cg_genExpr(self.cg_nc0(ni)); }   // rax = array ptr
       self.cg_popRbx();                    // rbx = index
@@ -29822,7 +29938,11 @@ pub type Codegen = class {
         // #3530: dasselbe fuer Elemente von Array-Variablen/-Parametern/-Globalen
         // (`var f: [4]f64; f[1] := 2`) -- cg_isF64Expr kennt deren Elementtyp
         // vom Lesen her.
-        if (self.cg_istSicherGanz(rhs) != 0 && (self.cg_feldElemIstGleitkomma(self.cg_nc0(lhs)) != 0
+        // #3588: Elementbasis fuer `h.m[i][j]` ist das Feld selbst (dort steht die Elementart).
+        var wrInl2: int64 := self.cg_feld2DField(lhs);
+        var wrElemBasis: int64 := self.cg_nc0(lhs);
+        if (wrInl2 != 0) { wrElemBasis := wrInl2; }
+        if (self.cg_istSicherGanz(rhs) != 0 && (self.cg_feldElemIstGleitkomma(wrElemBasis) != 0
             || (self.cg_isF64Expr(lhs) != 0 && self.cg_istParallelBasis(self.cg_nc0(lhs)) == 0))) {
           self.cg_emitRaxIntToF64();
         }
@@ -29869,6 +29989,7 @@ pub type Codegen = class {
         if (wrIdxDirekt != 0) {
           if (self.cg_isF64Expr(rhs) != 0) { wrIdxDirekt := 0; }
         }
+        if (wrInl2 != 0) { wrIdxDirekt := 0; }   // #3588: der Index ist dort i*M+j, nicht ein Local
         // Der Wert darf nur dann in rdx warten, wenn auch der Index ohne
         // Auswertung auskommt — sonst laeuft zwischen beiden ein cg_genExpr,
         // das rdx ueberschreiben darf.
@@ -29879,13 +30000,15 @@ pub type Codegen = class {
           self.cg_pushRax();
         }
         if (wrIdxDirekt == 0) {
-          self.cg_genExpr(self.cg_nc1(lhs)); // rax = index
+          if (wrInl2 != 0) { self.cg_emitFlat2D(lhs, wrInl2); }   // #3588: rax = i*M+j
+          else { self.cg_genExpr(self.cg_nc1(lhs)); }              // rax = index
           self.cg_pushRax();
         }
         // #1052: inline `[N]T`-Feld — Adresse statt Inhalt. Vorher wurde der
         // FELDINHALT als Zieladresse genommen (bei genulltem Speicher also 0),
         // was jeden Schreibzugriff zum Segfault machte.
-        var wrInlW: int64 := self.cg_emitInlineArrayAddr(self.cg_nc0(lhs));
+        if (wrInl2 == 0 && self.cg_nkind(self.cg_nc0(lhs)) == CGN_FIELD) { self.cg_pruefe1DFeld(self.cg_nc0(lhs)); }   // #3588
+        var wrInlW: int64 := self.cg_emitInlineArrayAddr(wrElemBasis);
         if (wrInlW == 0) { self.cg_genExpr(self.cg_nc0(lhs)); }  // rax = array ptr
         // rbx = Index: aus dem Register-Local oder vom Stapel. Danach ist der
         // Zustand in BEIDEN Faellen derselbe (rax = Basis, rbx = Index, Wert
@@ -29894,14 +30017,14 @@ pub type Codegen = class {
         self.cg_popRbx();                  // rbx = index
         }
         if (wrInlW > 0) {
-          self.cg_emitIndexBoundsCheck(self.cg_feldFixN(self.cg_nc0(lhs)), 0);   // #3470
+          self.cg_emitIndexBoundsCheck(self.cg_feldFixN(wrElemBasis), 0);   // #3470
           self.cg_wertNachRsi(wrWertRdx);  // rsi = Wert (#2349)
           // #1612/#1636: Bei einem Feld mit Struct-Elementen halten die Slots
           // Zeiger (seit #1636 auch wirklich gefuellte). `c.items[i] := s`
           // darf den Zeiger nicht ueberschreiben, sonst teilen Element und
           // Quelle dasselbe Objekt.
           var wLc: int64 := alloc(8);
-          var wEp: pchar := self.cg_fieldElemTypeNameOf(self.cg_nc0(lhs), wLc);
+          var wEp: pchar := self.cg_fieldElemTypeNameOf(wrElemBasis, wLc);
           var wEl: int64 := peek64(wLc);
           free(wLc, 8);
           var wBytes: int64 := 0;
@@ -29929,7 +30052,7 @@ pub type Codegen = class {
             cg_patchRel8Wert(self.code, wJmp, self.codeLen - wZeiger);
             return;
           }
-          if (wrInlW == 4 && self.cg_inlineElemIsF32(self.cg_nc0(lhs)) != 0) {   // #3383
+          if (wrInlW == 4 && self.cg_inlineElemIsF32(wrElemBasis) != 0) {   // #3383
             self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x6E); self.cg_e8(0xC6); // movq xmm0, rsi
             self.cg_e8(0xF2); self.cg_e8(0x0F); self.cg_e8(0x5A); self.cg_e8(0xC0);                   // cvtsd2ss xmm0, xmm0
             self.cg_e8(0x66); self.cg_e8(0x0F); self.cg_e8(0x7E); self.cg_e8(0xC6);                   // movd esi, xmm0

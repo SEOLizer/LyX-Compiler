@@ -712,6 +712,13 @@ fn _irGrenzPruefe(lw: IRLower, baseNode: int64, base: int64, idx: int64) {
   _irVerlange(lw, lw._t1Rechnung(IRO_CMP_ULT, idx, len), "index out of bounds\n"c);
 }
 
+// #3588: Grenze je Dimension eines inline [N][M]T-Feldes; dieselben Schalter wie
+// _irGrenzPruefe (ohne sie entsteht kein Vergleich).
+fn _feld2DPruefe(lw: IRLower, idx: int64, n: int64) {
+  if _irBndZiel == 0 || _irBndAn == 0 || (_irRtc == 0 && _irBndErzw == 0) { return; }
+  _irVerlange(lw, lw._t1Rechnung(IRO_CMP_ULT, idx, lw._konst(n)), "index out of bounds\n"c);
+}
+
 // #3236/#3359: Ziele, deren Backend die Pruefung umsetzt. Alle fuenf laufen ueber
 // emit_arm64/riscv_linux; was IRO_PANIC dort emittiert, steht in der Binary.
 // Die uebrigen bleiben bei der Warnung aus lyxc.lyx.
@@ -4461,7 +4468,12 @@ self.irAliasRuf := 0;
   // Wie cg_emitElemPruefen auf x86 -- die beiden muessen uebereinstimmen.
   fn _elemKuerzen(t: int64, arrNode: int64, valNode: int64): int64 {
     if t < 0 || arrNode < 0 { return t; }
-    var ekTn: int64 := self._arrElemTyp(self._exprTypeNode(arrNode));
+    return self._elemKuerzenT(t, self._arrElemTyp(self._exprTypeNode(arrNode)), valNode);
+  }
+
+  // #3588: Kürzung auf einen gegebenen Elementtyp (Skalar), s. _elemKuerzen.
+  fn _elemKuerzenT(t: int64, ekTn: int64, valNode: int64): int64 {
+    if t < 0 { return t; }
     if ekTn < 0 || self.nodeKind(ekTn) != NK_TYPE_NAME { return t; }
     if _irSchmalArt(self.nodeSVal(ekTn), self.nodeSLen(ekTn)) == 0 { return t; }
     _irOvfSchmal(self, t, ekTn, valNode);   // #3359
@@ -11853,6 +11865,22 @@ self.irAliasRuf := 0;
       self.irAddInstrDirect(IRO_CALL_BUILTIN, pcDest, pcB, -1, 200);   // peek8
       return pcDest;
     }
+    // #3588: `h.m[i][j]` auf einem inline [N][M]T-Feld: Zeilenadresse, dann das Element.
+    var r2F: int64 := self._feld2DFeld(expr);
+    if r2F >= 0 {
+      var r2Z: int64 := self._feld2DZeile(self.nodeC0(expr));
+      var r2J: int64 := self.lowerExpr(self.nodeC1(expr));
+      _feld2DPruefe(self, r2J, self._feld2DRowM(r2F));
+      var r2D: int64 := self.allocTemp();
+      var r2T: int64 := self._inlLeafTyp(self._exprTypeNode(r2F));
+      var r2A: int64 := self._inlSchmalArt(r2T);
+      if r2A != 0 {
+        self._inlLadeSchmal(r2D, self._inlElemAdr(r2Z, r2J, r2A & 255), r2A, self._tnIstF32(r2T));
+      } else {
+        self.irAddInstrDirect(IRO_LOAD_IDX, r2D, r2Z, r2J, self._idxBreiteTyp(r2T));
+      }
+      return r2D;
+    }
     // #3530: ein `[N][M]T`-FELD liegt ohne {cap,len}-Kopf im Objekt; die Zeile
     // kennt auch x86 nicht (#2131). Bis hierher faultete es zur Laufzeit.
     if self.nodeKind(self.nodeC0(expr)) == NK_FIELD {
@@ -11934,7 +11962,16 @@ self.irAliasRuf := 0;
     }
     // ARM64-FIX: war Stub. base = Array-Pointer (aus IRO_ALLOC), idx = Index.
     // emitLoadIdx: LDR dest, [base, idx, LSL #3] (8-Byte-Elemente).
-    self.irAddInstrDirect(IRO_LOAD_IDX, dest, base, idx, self._idxBreite(self.nodeC0(expr)));   // #2555
+    // #3588: schmales Element eines inline Feldes mit seiner Breite lesen (s. _inlSchmalArt).
+    var ixA: int64 := 0;
+    if self._feldInlineElemBytes(self.nodeC0(expr)) > 0 {
+      ixA := self._inlSchmalArt(self._arrElemTyp(self._exprTypeNode(self.nodeC0(expr))));
+    }
+    if ixA != 0 {
+      self._inlLadeSchmal(dest, self._inlElemAdr(base, idx, ixA & 255), ixA, self._tnIstF32(self._arrElemTyp(self._exprTypeNode(self.nodeC0(expr)))));
+    } else {
+      self.irAddInstrDirect(IRO_LOAD_IDX, dest, base, idx, self._idxBreite(self.nodeC0(expr)));   // #2555
+    }
     return dest;
   }
 
@@ -12086,6 +12123,9 @@ self.irAliasRuf := 0;
       var fo: int64 := off;
       if natAlign != 0 {
         var a: int64 := w;
+        // #3588: Ausrichtung eines inline Feldes ist die Ausrichtung seines Elements,
+        // nicht seine Gesamtbreite (`[6]int8` ausgerichtet auf 6 gab Versatz 12 statt 8).
+        if inlW > 0 { a := self._inlineFeldAlign(self.nodeC0(fd)); }
         if a < 1 { a := 1; }
         if a > 8 { a := 8; }
         var vor: int64 := fo % a;
@@ -12257,6 +12297,57 @@ self.irAliasRuf := 0;
     return 0;
   }
 
+  // #3588: Schmales Skalar-Element (int8..uint32) eines inline Feldes -> seine Feldart
+  // (Breite | vorzeichen<<8), sonst 0. Auf LP64 gehen IRO_LOAD_IDX/STORE_IDX immer acht
+  // Byte weit (Schrittweite 8); das Feld liegt aber mit Elementbreite (wie x86). Darum
+  // wird dort die Adresse selbst gerechnet und mit der Feldart geladen/gespeichert.
+  // ILP32 kennt die Breite schon am IDX-Befehl und bleibt dabei.
+  fn _inlSchmalArt(elemTn: int64): int64 {
+    if self._ilp32() != 0 { return 0; }
+    if elemTn < 0 || self.nodeKind(elemTn) != NK_TYPE_NAME { return 0; }
+    if self._tnIstF32(elemTn) != 0 { return 4; }   // f32: vier Byte, Wert wird gewandelt (#2160)
+    if _irSchmalArt(self.nodeSVal(elemTn), self.nodeSLen(elemTn)) == 0 { return 0; }
+    return self._feldArtVon(elemTn);
+  }
+
+  // #3588: schmales Element laden / speichern. f32 wird beim Laden nach f64 geweitet
+  // und beim Speichern vorher nach f32 gekuerzt -- wie bei Skalarfeldern (#2160).
+  fn _inlLadeSchmal(dest: int64, adr: int64, art: int64, istF32: int64) {
+    if istF32 != 0 {
+      var roh: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_LOAD_FIELD, roh, adr, 0, art);
+      self.irAddInstrDirect(IRO_F32_ZU_F64, dest, roh, -1, 0);
+      return;
+    }
+    self.irAddInstrDirect(IRO_LOAD_FIELD, dest, adr, 0, art);
+  }
+  fn _inlSpeicherSchmal(val: int64, adr: int64, art: int64, istF32: int64) {
+    var v: int64 := val;
+    if istF32 != 0 {
+      v := self.allocTemp();
+      self.irAddInstrDirect(IRO_F64_ZU_F32, v, val, -1, 0);
+    }
+    self.irAddInstrDirect(IRO_STORE_FIELD, 0, v, adr, art);
+  }
+
+  // #3588: Adresse Element idx eines inline Feldes mit Elementbreite w: base + idx*w.
+  fn _inlElemAdr(base: int64, idx: int64, w: int64): int64 {
+    return self._t1Rechnung(IRO_ADD, base, self._t1Rechnung(IRO_MUL, idx, self._konst(w)));
+  }
+
+  // #3588: Ausrichtung eines inline liegenden Feldes -- dieselbe Regel wie
+  // codegen_x86 (fAlign im Layout): Skalar-Element = seine Breite, sonst 8.
+  // Ein `[N][M]T` hat als Zeile ein Aggregat, also 8 (wie x86 dort).
+  fn _inlineFeldAlign(tn: int64): int64 {
+    if tn >= 0 && self.nodeKind(tn) == NK_TYPE_ARRAY_FIXED {
+      var z: int64 := self.nodeC0(tn);
+      if z >= 0 && self.nodeKind(z) == NK_TYPE_NAME && self._istSkalarTypName(z) != 0 {
+        return self.fieldTypeSize(z);
+      }
+    }
+    return 8;
+  }
+
   fn _inlineFeldBytes(tn: int64): int64 {
     if tn < 0 { return 0; }
     if self.nodeKind(tn) == NK_TYPE_ARRAY_FIXED {
@@ -12265,7 +12356,25 @@ self.irAliasRuf := 0;
       if self.nodeKind(anzN) != NK_LIT_INT { return 0; }
       var anz: int64 := self.nodeIVal(anzN);
       if anz <= 0 { return 0; }
-      var ew: int64 := self._aggrElemBytes(self.nodeC0(tn));
+      // #3588: `[N][M]T` belegt N*M Elemente der Breite von T (wie x86, cg_inlRowM).
+      if self.nodeKind(self.nodeC0(tn)) == NK_TYPE_ARRAY_FIXED {
+        var zM: int64 := self._tn2DRowM(tn);
+        if zM <= 0 {
+          EPrintStrLn("lyxc: Zeilenlaenge eines [N][M]-Struct-Feldes muss eine Konstante > 0 sein (#3588)"c);
+          exit(1);
+        }
+        anz := anz * zM;
+      }
+      var ew: int64 := self._aggrElemBytes(self._inlLeafTyp(tn));
+      // #3588: [N][M] nur fuer Skalar-Elemente. Ein Strukturelement hat weder hier noch
+      // beim Zugriff eine Umsetzung (x86 meldet #2134); still falsche Bytes waeren schlimmer.
+      if self.nodeKind(self.nodeC0(tn)) == NK_TYPE_ARRAY_FIXED {
+        var leafT: int64 := self._inlLeafTyp(tn);
+        if leafT < 0 || self.nodeKind(leafT) != NK_TYPE_NAME || self._istSkalarTypName(leafT) == 0 {
+          EPrintStrLn("lyxc: [N][M]-Feld mit Nicht-Skalar-Elementen (Struktur) ist auf diesem Ziel nicht umgesetzt (#3588)"c);
+          exit(1);
+        }
+      }
       if ew <= 0 { return 0; }
       return anz * ew;
     }
@@ -12281,6 +12390,53 @@ self.irAliasRuf := 0;
   // sonst 0. Gefragt wird am TYPKNOTEN des Feldes, nicht am Ausdruck: der
   // Feldname bezeichnet bei einem Inline-Aggregat die ADRESSE und nicht einen
   // Zeiger, den man laden koennte (so haelt es cg_emitInlineArrayAddr).
+  // #3588: M eines Typknotens `[N][M]T` (Zeile = Feldtyp `[M]T`), sonst 0.
+  fn _tn2DRowM(tn: int64): int64 {
+    if tn < 0 || self.nodeKind(tn) != NK_TYPE_ARRAY_FIXED { return 0; }
+    var z: int64 := self.nodeC0(tn);
+    if z < 0 || self.nodeKind(z) != NK_TYPE_ARRAY_FIXED { return 0; }
+    var g: int64 := self.nodeC1(z);
+    if g < 0 || self.nodeKind(g) != NK_LIT_INT { return 0; }
+    return self.nodeIVal(g);
+  }
+
+  // #3588: Elementtyp (Skalar) eines `[N]T` bzw. `[N][M]T`.
+  fn _inlLeafTyp(tn: int64): int64 {
+    var z: int64 := self.nodeC0(tn);
+    if self._tn2DRowM(tn) > 0 { return self.nodeC0(z); }
+    return z;
+  }
+
+  // #3588: M des FIELD-Knotens nd, wenn sein Feld ein inline [N][M]T ist, sonst 0.
+  fn _feld2DRowM(nd: int64): int64 {
+    if nd < 0 || self.nodeKind(nd) != NK_FIELD { return 0; }
+    return self._tn2DRowM(self._exprTypeNode(nd));
+  }
+
+  // #3588: FIELD-Knoten von `h.m[i][j]`, wenn expr so ein Zugriff ist, sonst -1.
+  fn _feld2DFeld(expr: int64): int64 {
+    if expr < 0 || self.nodeKind(expr) != NK_INDEX { return 0 - 1; }
+    var z: int64 := self.nodeC0(expr);
+    if z < 0 || self.nodeKind(z) != NK_INDEX { return 0 - 1; }
+    var f: int64 := self.nodeC0(z);
+    if self._feld2DRowM(f) <= 0 { return 0 - 1; }
+    return f;
+  }
+
+  // #3588: Adresse der Zeile `h.m[i]` (rowNd): Feldadresse + i*M*w; prueft i gegen N.
+  fn _feld2DZeile(rowNd: int64): int64 {
+    var fld: int64 := self.nodeC0(rowNd);
+    var m: int64 := self._feld2DRowM(fld);
+    var fT: int64 := self._exprTypeNode(fld);
+    var n: int64 := self.nodeIVal(self.nodeC1(fT));
+    var w: int64 := self._aggrElemBytes(self._inlLeafTyp(fT));
+    var base: int64 := self.lowerExpr(fld);
+    var i: int64 := self.lowerExpr(self.nodeC1(rowNd));
+    _feld2DPruefe(self, i, n);
+    var off: int64 := self._t1Rechnung(IRO_MUL, i, self._konst(m * w));
+    return self._t1Rechnung(IRO_ADD, base, off);
+  }
+
   fn _feldInlineElemBytes(baseNode: int64): int64 {
     return self._feldAggrBytes(baseNode, 0);
   }
@@ -12331,7 +12487,7 @@ self.irAliasRuf := 0;
     if self.nodeKind(ftn) == NK_TYPE_ARRAY_FIXED {
       if art == 2 { return 0; }
       if art == 1 { return self._wertStructBytes(self.nodeC0(ftn)); }
-      return self._aggrElemBytes(self.nodeC0(ftn));
+      return self._aggrElemBytes(self._inlLeafTyp(ftn));   // #3588: bei [N][M]T der Skalar
     }
     if art == 1 { return 0; }
     if self.nodeKind(ftn) != NK_TYPE_NAME { return 0; }
@@ -17004,7 +17160,28 @@ self.irAliasRuf := 0;
         self.irAddInstrDirect(IRO_STORE_LOCAL, pwB + 1, valTemp, -1, 0);
         self.irAddInstrDirect(IRO_CALL_BUILTIN, pwDest, pwB, -1, 203);   // poke8
       }
+      else if (self.nodeKind(target) == NK_INDEX && self._feld2DFeld(target) >= 0) {
+        // #3588: `h.m[i][j] := v` auf einem inline [N][M]T-Feld (wie der Lesepfad).
+        var s2Z: int64 := self._feld2DZeile(self.nodeC0(target));
+        var s2J: int64 := self.lowerExpr(self.nodeC1(target));
+        _feld2DPruefe(self, s2J, self._feld2DRowM(self._feld2DFeld(target)));
+        // #3588: Elementtyp = Skalar der Zeile (nicht `[M]T`): nur der trägt Gleitkomma,
+        // Schmal-Kürzung und Breite.
+        var s2T: int64 := self._inlLeafTyp(self._exprTypeNode(self._feld2DFeld(target)));
+        valTemp := self._nachGleit(valTemp, val, self._tnGleit(s2T));
+        valTemp := self._elemKuerzenT(valTemp, s2T, val);
+        var s2A: int64 := self._inlSchmalArt(s2T);
+        if s2A != 0 {
+          self._inlSpeicherSchmal(valTemp, self._inlElemAdr(s2Z, s2J, s2A & 255), s2A, self._tnIstF32(s2T));
+        } else {
+          self.irAddInstrDirect(IRO_STORE_IDX, s2J, valTemp, s2Z, self._idxBreiteTyp(s2T));
+        }
+      }
       else if (self.nodeKind(target) == NK_INDEX) {
+        if self.nodeKind(self.nodeC0(target)) == NK_FIELD && self._feld2DRowM(self.nodeC0(target)) > 0 {
+          EPrintStrLn("lyxc: Zeile h.m[i] eines [N][M]-Struct-Feldes ist kein Wert -- Elemente h.m[i][j] angeben (#3588)"c);
+          exit(1);
+        }
         var aiSimd: int64 := self._isSimdExpr(self.nodeC0(target));
         var aiBase: int64 := self.lowerExpr(self.nodeC0(target));
         var aiIdx:  int64 := self.lowerExpr(self.nodeC1(target));
@@ -17093,7 +17270,13 @@ self.irAliasRuf := 0;
             // Bitmuster als denormale Zahl im Feld.
             valTemp := self._nachGleit(valTemp, val, self._tnGleit(self._arrElemTyp(self._exprTypeNode(self.nodeC0(target)))));
             valTemp := self._elemKuerzen(valTemp, self.nodeC0(target), val);   // #3234
-            self.irAddInstrDirect(IRO_STORE_IDX, aiIdx, valTemp, aiBase, self._idxBreite(self.nodeC0(target)));   // #2555
+            // #3588: schmales Element mit seiner Breite (LP64-IDX schriebe acht Byte).
+            var aiSA: int64 := self._inlSchmalArt(self._arrElemTyp(self._exprTypeNode(self.nodeC0(target))));
+            if aiSA != 0 {
+              self._inlSpeicherSchmal(valTemp, self._inlElemAdr(aiBase, aiIdx, aiSA & 255), aiSA, self._tnIstF32(self._arrElemTyp(self._exprTypeNode(self.nodeC0(target)))));
+            } else {
+              self.irAddInstrDirect(IRO_STORE_IDX, aiIdx, valTemp, aiBase, self._idxBreite(self.nodeC0(target)));   // #2555
+            }
           } else {
             // #2262: hinter den {cap,len}-Kopf, wie beim Lesen (lowerIndex).
             aiBase := self._elemBasis(self.nodeC0(target), aiBase);
