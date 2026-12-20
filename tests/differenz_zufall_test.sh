@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # tests/differenz_zufall_test.sh — Zufallsprogramme mit definiertem Verhalten
 # (docs/ebnf.md §20.3) ueber x86-64/arm64/riscv, je -O0/-O2 (#3465). Der Vergleich
-# ist der von tests/differenz_bestand_test.sh (--eins).
+# ist der von tests/differenz_bestand_test.sh (--eins); der Sollwert kommt vom
+# Referenzinterpreter (src/tools/lyxref.lyx, #3468).
 #
 #   differenz_zufall_test.sh                  kurzer Lauf, feste Startwerte 1..40
 #   ZUFALL_LANG=1 differenz_zufall_test.sh    langer Lauf, Startwerte 1..2000
@@ -123,7 +124,7 @@ case "${1:-}" in
   --verkleinere) verkleinere "$(realpath "$2")" "$(realpath "$2").klein.lyx" && cat "$2.klein.lyx"; exit ;;
   --ein-wert)  # ein Startwert, fuer xargs: "<N> <Urteil>"
     erzeuge_fest "$2" > "$3/z$2.lyx"
-    echo "$2 $(bash "$ROOT/tests/differenz_bestand_test.sh" --eins "$3/z$2.lyx" | cut -f2)"; exit 0 ;;
+    echo "$2 $(bash "$ROOT/tests/differenz_bestand_test.sh" --eins "$3/z$2.lyx" | cut -f2,3)"; exit 0 ;;
 esac
 
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
@@ -134,12 +135,41 @@ no() { echo "FAIL $1"; FAIL=$((FAIL+1)); }
 # Selbstpruefung: Erzeuger bytegleich (Verkleinerer: tests/verkleinern_3495_test.sh).
 bash "$0" --erzeuge 7 > "$TMP/a"; bash "$0" --erzeuge 7 > "$TMP/b"; bash "$0" --erzeuge 8 > "$TMP/c"
 if cmp -s "$TMP/a" "$TMP/b" && ! cmp -s "$TMP/a" "$TMP/c"; then ok "gleicher Startwert bytegleich, anderer verschieden"; else no "Erzeuger nicht wiederholbar"; fi
+. "$ROOT/tests/lib/lyxref.sh"
+lyxref_seed "$TMP/lyxref" || exit 1
+export DIFF_ORAKEL="$TMP/lyxref"
+
+# Selbstpruefung Orakel (#3468): ein Compiler, der auf allen drei Zielen
+# dasselbe Falsche baut (hier: `^` als `|`), MUSS gefunden werden.
+cat > "$TMP/mutant" <<'MUT'
+#!/usr/bin/env bash
+args=()
+for a in "$@"; do
+  case "$a" in *.lyx) sed 's/ \^ / | /g' "$a" > "$a.mut.lyx"; a="$a.mut.lyx" ;; esac
+  args+=("$a")
+done
+exec "$ECHT_LYXC" "${args[@]}"
+MUT
+chmod +x "$TMP/mutant"
+printf 'fn x(a: int64): int64 { return a ^ 3; }\nfn main(): int64 { PrintInt(x(5)); return 0; }\n' > "$TMP/mut.lyx"
+m="$(ECHT_LYXC="$LYXC" LYXC="$TMP/mutant" bash "$ROOT/tests/differenz_bestand_test.sh" --eins "$TMP/mut.lyx")"
+if grep -q 'weicht vom Interpreter ab (rc0, 0 von 6 stimmen)' <<<"$m"; then ok "Orakel findet drei einig falsche Ziele"
+else no "Orakel findet die Mutation nicht: $m"; fi
+m="$(bash "$ROOT/tests/differenz_bestand_test.sh" --eins "$TMP/mut.lyx")"
+if grep -q $'\tgleich\torakel-ja' <<<"$m"; then ok "Orakel bestaetigt den echten Compiler"; else no "Gegenprobe: $m"; fi
+
 VON="${ZUFALL_VON:-1}"
 ANZAHL="${ZUFALL_ANZAHL:-$([ "${ZUFALL_LANG:-0}" = 1 ] && echo 2000 || echo 40)}"
 seq "$VON" $((VON + ANZAHL - 1)) | xargs -P"${DIFF_JOBS:-4}" -I{} bash "$0" --ein-wert {} "$TMP" | sort -n > "$TMP/erg"
 [ "$(wc -l < "$TMP/erg")" = "$ANZAHL" ] || no "nicht jeder Startwert hat ein Urteil"
 ab=0
-while read -r n urteil; do
+# "Nicht unterstuetzt" ist kein PASS: gezaehlt, und eine Untergrenze verhindert,
+# dass ein Interpreter ohne Urteile gruen ist.
+ohne=$(grep -c 'orakel-ohne' "$TMP/erg")
+echo "--- Orakel: $((ANZAHL - ohne)) mit Urteil, $ohne ohne Urteil (nicht unterstuetzt)"
+[ $(( (ANZAHL - ohne) * 2 )) -ge "$ANZAHL" ] || no "$ohne von $ANZAHL Programmen ohne Urteil des Interpreters"
+while IFS=$' \t' read -r n urteil; do
+  urteil="${urteil%$'\t'orakel-*}"
   [ "$urteil" = gleich ] && continue
   ab=$((ab+1)); no "Startwert $n $urteil"
   [ $ab -le 3 ] || continue   # Verkleinern kostet Minuten

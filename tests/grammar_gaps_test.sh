@@ -128,14 +128,14 @@ fn main(): int64 {
     match (p) { case P { zz: 1 } => { return 1; } case _ => { return 0; } }
 }' "unbekanntes Feld im Struktur-Muster"
 
-# Die Asymmetrie aus dem Issue: als MUSTER gueltig, als WERT nicht.
-# Festgehalten, damit die Doku sich darauf verlassen kann (§20.1).
-rejects "Struct-Literal als Wert bleibt ungueltig" 'import std.io;
+# #2826: als Wert gibt es das Literal seit 1.3.9B+ (tests/struct_literal_2826_test.sh).
+out "Struct-Literal als Wert" 'import std.io;
 type P = struct { t: int64; f: int64; };
 fn main(): int64 {
     var p: P := P { t: 1, f: 0 };
+    PrintInt(p.t); PrintInt(p.f);
     return 0;
-}' "expected expression"
+}' "10"
 
 # --- 2. and / or / not (docs/ebnf.md §15, §18) --------------------------------
 out "and, or, not rechnen richtig" 'import std.io;

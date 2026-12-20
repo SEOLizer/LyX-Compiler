@@ -731,7 +731,7 @@ compiler/
 - ARM Cortex-M Safety Backend with MPU, Fault-Handlers, Stack-Canary
 - ESP32 Safety Features: Watchdog, Brownout, Flash-Verify, MPU, Stack-Canary
 - 100% IR Coverage in all 7 backends (TOR-011 validated)
-- Reference Interpreter for compiler verification (22/22 tests)
+- Reference Interpreter for compiler verification (22/22 tests; removed since, see [referenzinterpreter.md](referenzinterpreter.md), #3466)
 - Deterministic code generation validated (18/18 tests)
 
 ### v0.6.0-aerospace (2026-03-30)

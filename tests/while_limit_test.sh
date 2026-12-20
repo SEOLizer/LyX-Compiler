@@ -197,15 +197,14 @@ fn main(): int64 {
     return 0;
 }' '12'
 
-# --- repeat/until fuehrt limit nicht (docs/ebnf.md §12) -----------------------
-# Vorher stand `limit` dort in Ausdrucksposition und die Meldung lautete
-# „undefined function 'limit'" — sie nannte die Ursache nicht.
-rejects "limit an repeat/until nennt den Grund" 'import std.io;
+# --- repeat/until traegt seit #3201 eine Schranke ----------------------------
+panics "limit an repeat/until wird durchgesetzt" 'import std.io;
 fn main(): int64 {
     var i: int64 := 0;
-    repeat { i := i + 1; } until (i > 3) limit(10);
+    repeat { i := i + 1; } until (i > 30) limit(10);
+    PrintLn("nie");
     return 0;
-}' "gibt es nur an while"
+}'
 
 # --- Gegenprobe: while ohne limit unveraendert ---------------------------
 out "while ohne limit unveraendert" 'import std.io;

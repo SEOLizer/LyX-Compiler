@@ -188,12 +188,12 @@ lauf 20.1.adressoperator.gegen "$M"'
   var z: int64 := alloc(8) as int64; poke64(z, 5); return peek64(z); }' "" 5
 abw 20.1.adressoperator "$M"'
   var x: int64 := 1; var p: int64 := &x; return 0; }' 2 "expected expression"
-lauf 20.1.strukturliteral.gegen 'type P = struct { t: int64; };
+lauf StructLiteralExpr.gueltig 'type P = struct { t: int64; };
 '"$M"'
-  var p: P; p.t := 1; return p.t; }' "" 1
-abw 20.1.strukturliteral 'type P = struct { t: int64; };
+  var p: P := P { t: 1 }; return p.t; }' "" 1
+abw StructLiteralExpr.ungueltig 'type P = struct { t: int64; };
 '"$M"'
-  var p: P := P { t: 1 }; return 0; }' 3 "expected expression"
+  var p: P := P { z: 1 }; return 0; }' 3 "unknown field"
 abw 20.1.indizierter-aufruf 'fn g(a: int64): int64 { return a + 1; }
 '"$M"'
   var h: int64[1]; h[0] := g as int64; return h[0](1); }' 3 "kein Funktionszeiger"
@@ -217,9 +217,9 @@ lauf 20.1.tupel-drei.gegen 'fn z(): (int64, int64) { return (3, 4); }
 abw 20.1.tupel-drei 'fn z(): (int64, int64, int64) { return (1, 2, 3); }
 '"$M"' return 0; }' 1 "mehr als zwei Elementen"
 lauf 20.1.set.gegen "$M"'
-  var s: Map<int64, int64>; s[1] := 8; return s[1]; }' "" 8
+  var s: Set<int64>; s.add(8); s.add(8); if (8 in s) { return len(s); } return 0; }' "" 1
 abw 20.1.set "$M"'
-  var s: Set<int64>; return 0; }' 2 "unknown type"
+  var s: Set<pchar>; return 0; }' 2 "Set<T>"
 lauf 20.1.doppelte-mitglieder.gegen 'type A = class { v: int64; };
 type B = class { v: int64; };
 '"$M"'
@@ -265,9 +265,9 @@ fn F(a: int64, b: int64) { PrintLn(a * 10 + b); }
 lauf ConstDecl.gueltig 'con K: int64 := 2 + 3 * 4;
 '"$M"'
   PrintLn(K); return 0; }' "14" 0
-abw ConstDecl.ungueltig 'fn g(): int64 { return 1; }
+abw ConstDecl.ungueltig 'fn g(): int64 { return alloc(8); }
 con K: int64 := g();
-'"$M"' return 0; }' 2 "not allowed in const expression"
+'"$M"' return 0; }' 1 "keine Builtins"
 lauf EnumDecl.gueltig 'enum E { A, B, C };
 '"$M"'
   PrintLn(E.C); return 0; }' "2" 0
