@@ -384,7 +384,8 @@ Directive           = IoCheckDirective
    aber nirgends eingehaengt. `Directive` ist die richtige Stelle, weil sie
    sowohl in TopDecl als auch in Statement vorkommt, und genau das nimmt der
    Uebersetzer an (gemessen mit 1.2.61F: `@cpu(avx2)` auf Modulebene und im
-   Funktionsrumpf uebersetzen beide, beide ueber _parseAtCpu). Was die
+   Funktionsrumpf uebersetzen beide, beide ueber _parseAtCpu). Stand
+   1.2.61F, seit #2942 ueberholt: Was die
    Direktive im RUMPF bedeuten soll, ist damit noch nicht entschieden: heute
    hebt sie die Stufe programmweit und bis zum Ende der Uebersetzung an, auch
    fuer Funktionen, die nichts zusagen (#2942, am Erzeugnis gemessen). Faellt
@@ -423,7 +424,9 @@ EnergyAttr          = "@energy" "(" IntLiteral ")" [ ";" ] ;
    auf sie folgen, bis zur naechsten @cpu-Direktive oder zum Dateiende.
    Funktionen davor bleiben unberuehrt. Sie wirkt ueber keine Dateigrenze:
    weder aus einer Unit in den Importeur noch vom Importeur in die Unit.
-   `@cpu(baseline)` beendet den Bereich (es gilt wieder --target-cpu). *)
+   `@cpu(baseline)` beendet den Bereich (es gilt wieder --target-cpu).
+   Das beschreibt x86-64. Auf arm64/riscv64 wertet der Uebersetzer die
+   Direktive auf oberster Ebene nicht aus; dort gilt --target-cpu. *)
 CpuDirective        = "@cpu" "(" CpuLevel ")" [ ";" ] ;
 CpuLevel            = "baseline" | "sse4" | "avx2" | "avx512" ;
 
