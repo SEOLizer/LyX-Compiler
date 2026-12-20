@@ -119,6 +119,17 @@ if [ "${1:-}" = "--nurzaehlen" ]; then
   exit 0
 fi
 
+# #3794: ein zweiter Lauf auf demselben Verzeichnis loeschte die Protokolle des
+# ersten. Die Sperre liegt NEBEN dem Verzeichnis (darin wuerde sie mitgeloescht).
+# fd 9 wird an die Kinder nicht weitergegeben (9>&-): ein von einem Test
+# zurueckgelassener Dienst hielte die Sperre sonst ueber den Lauf hinaus.
+mkdir -p "$(dirname "$LOGDIR")"
+exec 9>"${LOGDIR%/}.lock"
+if ! flock -n 9; then
+  echo "FEHLER: in $LOGDIR schreibt schon ein Lauf. Warten oder TEST_LOGDIR=<anderes> setzen." >&2
+  exit 1
+fi
+
 # Erst HIER aufraeumen, nicht im Kopf: jeder Kindprozess durchlaeuft dieses
 # Skript ebenfalls (Modus --einer, oben). Stand das Loeschen vor der Abzweigung,
 # raeumte das erste Kind das Verzeichnis unter seinen Geschwistern weg -- in der
@@ -136,7 +147,7 @@ liste_lesen tests/liste-parallel.txt > "$LOGDIR/.parallel"
 n_p=$(grep -c . "$LOGDIR/.parallel")
 echo "=== parallel: $n_p Tests"
 # -I{} haelt eine Zeile zusammen; der Aufruf kann Argumente tragen.
-xargs -a "$LOGDIR/.parallel" -P "$JOBS" -I{} "$0" --einer {}
+xargs -a "$LOGDIR/.parallel" -P "$JOBS" -I{} "$0" --einer {} 9>&-
 
 # --- 2) Serieller Topf, auf ruhiger Maschine --------------------------------
 # Diese Tests duerfen nicht nebenlaeufig urteilen; der Grund steht je Zeile in
@@ -172,7 +183,7 @@ fi
 n_s=0
 while IFS= read -r aufruf; do
   n_s=$((n_s+1))
-  "$0" --einer "$aufruf"
+  "$0" --einer "$aufruf" 9>&-
   [ -e "$LOGDIR/.abbruch" ] && { echo "ABBRUCH (TEST_FAILFAST=1)"; break; }
 done < <(liste_lesen tests/liste-seriell.txt)
 echo "=== seriell durch: $n_s"
