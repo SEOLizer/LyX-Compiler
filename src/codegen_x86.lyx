@@ -1898,6 +1898,8 @@ pub type Codegen = class {
   // Stufe es nicht deckt, statt etwas Plausibles zu emittieren.
   cgCpuStufe:   int64;
   cgCpuBmi:     int64;   // #2863: globale BMI-Zusage aus --target-cpu (Bit 4 bmi1, 5 bmi2)
+  fnFpReassoc:  int64;   // #2894: @fp_reassoc(true) der laufenden Funktion
+  fnFpContract: int64;   // #2894: @fp_contract(true) der laufenden Funktion
   fnCpuBmi:     int64;   // #2863: wirksame BMI-Zusage der laufenden Funktion
   scopeCpuBmi:  int64;   // #2863: BMI-Zusage aus @cpu im Rumpf/auf oberster Ebene
   fnCpuStufe:   int64;   // wirksame Stufe der laufenden Funktion
@@ -31644,6 +31646,8 @@ pub type Codegen = class {
       var kind: int64 := self.cg_nival(ni);
       var val:  int64 := self.cg_nc0(ni);
       if (kind == 0) { self.ioCheckEnabled       := val; }
+      if (kind == AT_DIR_FP_REASSOC)  { self.fnFpReassoc  := val; }   // #2894
+      if (kind == AT_DIR_FP_CONTRACT) { self.fnFpContract := val; }   // #2894
       if (kind == 1) { self.overflowCheckEnabled := val; }
       if (kind == 2) { self.boundsCheckEnabled   := val; }  // WP-AS-04
       if (kind == 2) { self.boundsCheckForced    := val; }  // #1124
@@ -31656,7 +31660,7 @@ pub type Codegen = class {
       self.scopeCpuStufe := self.cg_nival(ni) & 255;
       self.fnCpuStufe    := self.cg_nival(ni) & 255;
       self.scopeCpuMaske := (self.cg_nival(ni) >> 8) & 15;
-      self.scopeCpuBmi   := (self.cg_nival(ni) >> 8) & 112;   // #2863, #2862 (ADX = 64)
+      self.scopeCpuBmi   := (self.cg_nival(ni) >> 8) & 240;   // #2863, #2862 (ADX = 64), #2895 (FMA = 128)
       self.fnCpuBmi      := self.cgCpuBmi | self.scopeCpuBmi;
     } else if (k == CGN_AT_ENERGY) {  // WP-EN-04: @energy(N); statement override
       self.fnEnergyLevel := self.cg_nival(ni);
@@ -33566,6 +33570,352 @@ pub type Codegen = class {
     return 1;
   }
 
+  // ------------------------------------------------------------------
+  // #2894 Teil B2 / #2895: GLEITKOMMA-Vektorisierung.
+  //
+  //   while (i < n) { pokeF(c + i*W, peekF(a + i*W) OP peekF(b + i*W)); i := i + 1; }
+  //   ... pokeF(c + i*W, peekF(a..) * peekF(b..) +|- peekF(d..))        (#2895)
+  //   while (i < n) { s := s + peekF(a + i*W) [* peekF(b + i*W)]; i := i + 1; }
+  //
+  // peekF/pokeF = peekf64/pokef64 (W=8) oder peek32f/poke32f (W=4), s: f64.
+  //
+  // ZUSAGEN. Elementweise + - * / ist bitgleich zur skalaren Fassung (bei f32
+  // rechnet die skalare in f64 und rundet beim Ablegen; ein einzelner f32-Schritt
+  // rundet damit genauso). a*b+c bei f64 ohne Freigabe: MULPD+ADDPD, bitgleich.
+  // Bei f32 waeren MULPS+ADDPS eine ANDERE Zahl als skalar -- darum nur unter
+  // @fp_contract (VFMADD, mit fma-Zusage), sonst skalar. Die Reduktion ordnet um
+  // und braucht @fp_reassoc.
+  //
+  // BAHNEN DER REDUKTION: f64 -> 2 Teilsummen, f32 -> 4 (in f64 gefuehrt, die
+  // Genauigkeit sinkt also nicht). Die Bahnenzahl ist Teil des Ergebnisses:
+  // wer sie aendert (AVX), aendert Zahlen.
+  //
+  // Die Vektorschleife laeuft nur ueber ganze Bloecke ab dem AKTUELLEN i und
+  // schreibt i fort; den Rest und jeden Ausstieg erledigt die unveraenderte
+  // skalare Schleife dahinter. Kein Restcode, keine zweite Rechnung.
+  //
+  // Kasten: [0] aOff [8] bOff [16] cOff (Ziel, 0 = Reduktion) [24] dOff
+  // (0 = keine dritte Quelle) [32] iOff [40] Breite [48] Operator
+  // [56] nArt [64] nLit [72] nOff [80] sOff [88] zweiter Operator (FMA: +/-)
+  // Die Schranke wird selbst geladen (cg_vmSchrankeNachRax hat ein anderes Layout).
+  fn cg_vfLadeBreite(ni: int64): int64 {
+    if (ni < 0 || self.cg_nkind(ni) != CGN_CALL) { return 0; }
+    var w: int64 := 0;
+    if (self.cg_seq(self.cg_nsval(ni), self.cg_nslen(ni), "peekf64"c, 7) != 0) { w := 8; }
+    if (self.cg_seq(self.cg_nsval(ni), self.cg_nslen(ni), "peek32f"c, 7) != 0) { w := 4; }
+    if (w == 0) { return 0; }
+    var a: int64 := self.cg_nc0(ni);
+    if (a < 0 || self.cg_nnext(a) != -1) { return 0; }
+    return w;
+  }
+
+  // Rahmenversatz der Basis einer Lesung `peekF(basis + i*W)`, sonst 0.
+  fn cg_vfBasis(ni: int64, iOff: int64, breite: int64): int64 {
+    if (self.cg_vfLadeBreite(ni) != breite) { return 0; }
+    var off: int64 := self.cg_vmBasisVon(self.cg_nc0(ni), iOff, breite, ""c, 0);
+    if (off == iOff) { return 0; }
+    return off;
+  }
+
+  fn cg_vfErkennen(ni: int64, kasten: int64): int64 {
+    self.cpVmNi := ni;
+    if (self.debugMode != 0 || self.debugInfoEnabled != 0) { return 0; }
+    var bed: int64 := self.cg_nc0(ni);
+    if (bed < 0 || self.cg_nkind(bed) != CGN_BINOP || self.cg_nival(bed) != CGT_LT) { return 0; }
+    var iOff: int64 := self.cg_vmIdentOff(self.cg_nc0(bed));
+    if (iOff == 0) { return 0; }
+    var nArt: int64 := 0;
+    var nLit: int64 := 0;
+    var nOff: int64 := self.cg_vmIdentOff(self.cg_nc1(bed));
+    if (nOff == 0) {
+      var nk: int64 := self.cg_nc1(bed);
+      if (nk < 0 || self.cg_nkind(nk) != CGN_LIT_INT) { return 0; }
+      nArt := 1;
+      nLit := self.cg_nival(nk);
+    }
+    if (nArt == 0 && nOff == iOff) { return 0; }
+    var rumpf: int64 := self.cg_nc1(ni);
+    if (rumpf < 0 || self.cg_nkind(rumpf) != CGN_BLOCK) { return 0; }
+    var s1: int64 := self.cg_nc0(rumpf);
+    if (s1 < 0) { return 0; }
+    var s2: int64 := self.cg_nnext(s1);
+    if (s2 < 0 || self.cg_nkind(s2) != CGN_ASSIGN || self.cg_nnext(s2) != -1) { return 0; }
+    if (self.cg_vmIdentOff(self.cg_nc0(s2)) != iOff) { return 0; }
+    var inc: int64 := self.cg_nc1(s2);
+    if (inc < 0 || self.cg_nkind(inc) != CGN_BINOP || self.cg_nival(inc) != CGT_PLUS) { return 0; }
+    if (self.cg_vmIdentOff(self.cg_nc0(inc)) != iOff) { return 0; }
+    var eins: int64 := self.cg_nc1(inc);
+    if (eins < 0 || self.cg_nkind(eins) != CGN_LIT_INT || self.cg_nival(eins) != 1) { return 0; }
+
+    var aOff: int64 := 0;
+    var bOff: int64 := 0;
+    var cOff: int64 := 0;
+    var dOff: int64 := 0;
+    var sOff: int64 := 0;
+    var breite: int64 := 0;
+    var op: int64 := CGT_PLUS;
+    var op2: int64 := 0;
+
+    if (self.cg_nkind(s1) == CGN_EXPR_STMT) {
+      // ---- elementweise ----
+      var ruf: int64 := self.cg_nc0(s1);
+      if (ruf < 0 || self.cg_nkind(ruf) != CGN_CALL) { return 0; }
+      if (self.cg_seq(self.cg_nsval(ruf), self.cg_nslen(ruf), "pokef64"c, 7) != 0) { breite := 8; }
+      if (self.cg_seq(self.cg_nsval(ruf), self.cg_nslen(ruf), "poke32f"c, 7) != 0) { breite := 4; }
+      if (breite == 0) { return 0; }
+      var adr: int64 := self.cg_nc0(ruf);
+      if (adr < 0) { return 0; }
+      var wert: int64 := self.cg_nnext(adr);
+      if (wert < 0 || self.cg_nnext(wert) != -1) { return 0; }
+      cOff := self.cg_vmBasisVon(adr, iOff, breite, ""c, 0);
+      if (cOff == 0 || cOff == iOff) { return self._vmNein("VF_STORE_BASE_NOT_LOCAL"c); }
+      if (self.cg_nkind(wert) != CGN_BINOP) { return self._vmNein("VF_VALUE_NOT_BINOP"c); }
+      op := self.cg_nival(wert);
+      var lN: int64 := self.cg_nc0(wert);
+      var rN: int64 := self.cg_nc1(wert);
+      if (lN >= 0 && self.cg_nkind(lN) == CGN_BINOP && self.cg_nival(lN) == CGT_STAR
+          && (op == CGT_PLUS || op == CGT_MINUS)) {
+        // (a*b) +|- d
+        op2 := op;
+        op := CGT_STAR;
+        dOff := self.cg_vfBasis(rN, iOff, breite);
+        if (dOff == 0) { return self._vmNein("VF_LOAD_NOT_PLAIN"c); }
+        rN := self.cg_nc1(lN);
+        lN := self.cg_nc0(lN);
+      }
+      if (op != CGT_PLUS && op != CGT_MINUS && op != CGT_STAR && op != CGT_SLASH) { return self._vmNein("VF_OP_NOT_VECTORIZABLE"c); }
+      aOff := self.cg_vfBasis(lN, iOff, breite);
+      bOff := self.cg_vfBasis(rN, iOff, breite);
+      if (aOff == 0 || bOff == 0) { return self._vmNein("VF_LOAD_NOT_PLAIN"c); }
+      if (op2 != 0 && breite == 4 && (self.fnFpContract == 0 || self.cg_bmiHat(1 << CPUM_X86_FMA) == 0)) {
+        if (self.fnFpContract == 0) { return self._vmNein("FMA_CONTRACT_NOT_PERMITTED"c); }
+        return self._vmNein("NO_FMA_FOR_F32"c);
+      }
+    } else if (self.cg_nkind(s1) == CGN_ASSIGN) {
+      // ---- Reduktion ----
+      var summe: int64 := self.cg_nc1(s1);
+      if (summe < 0 || self.cg_nkind(summe) != CGN_BINOP || self.cg_nival(summe) != CGT_PLUS) { return 0; }
+      var glied: int64 := self.cg_nc1(summe);
+      if (glied < 0) { return 0; }
+      var zweiN: int64 := 0 - 1;
+      if (self.cg_nkind(glied) == CGN_BINOP && self.cg_nival(glied) == CGT_STAR) {
+        zweiN := self.cg_nc1(glied);
+        glied := self.cg_nc0(glied);
+      }
+      breite := self.cg_vfLadeBreite(glied);
+      if (breite == 0) { return 0; }
+      sOff := self.cg_vmIdentOff(self.cg_nc0(s1));
+      if (sOff == 0 || sOff == iOff || (nArt == 0 && sOff == nOff)) { return self._vmNein("VF_ACC_NOT_LOCAL"c); }
+      if (self.cg_vmIdentOff(self.cg_nc0(summe)) != sOff) { return self._vmNein("VF_SUM_LEFT_NOT_ACC"c); }
+      if (self.cg_isF64Expr(self.cg_nc0(s1)) == 0) { return self._vmNein("VF_ACC_NOT_F64"c); }
+      aOff := self.cg_vfBasis(glied, iOff, breite);
+      if (aOff == 0 || aOff == sOff) { return self._vmNein("VF_LOAD_NOT_PLAIN"c); }
+      if (zweiN >= 0) {
+        bOff := self.cg_vfBasis(zweiN, iOff, breite);
+        if (bOff == 0 || bOff == sOff) { return self._vmNein("VF_LOAD_NOT_PLAIN"c); }
+        op := CGT_STAR;
+      }
+      if (self.fnFpReassoc == 0) { return self._vmNein("FP_REDUCTION_NOT_PERMITTED"c); }
+    } else {
+      return 0;
+    }
+    poke64(kasten,      aOff);
+    poke64(kasten + 8,  bOff);
+    poke64(kasten + 16, cOff);
+    poke64(kasten + 24, dOff);
+    poke64(kasten + 32, iOff);
+    poke64(kasten + 40, breite);
+    poke64(kasten + 48, op);
+    poke64(kasten + 56, nArt);
+    poke64(kasten + 64, nLit);
+    poke64(kasten + 72, nOff);
+    poke64(kasten + 80, sOff);
+    poke64(kasten + 88, op2);
+    return 1;
+  }
+
+  // SSE-Befehl 0F <opc> mit Praefix 66 bei f64 (dbl != 0), xmm<d> op= xmm<s>.
+  fn cg_vfRR(dbl: int64, opc: int64, d: int64, s: int64) {
+    if (dbl != 0) { self.cg_e8(0x66); }
+    self.cg_e8(0x0F); self.cg_e8(opc); self.cg_e8(0xC0 | (d << 3) | s);
+  }
+
+  // Zugriff xmm<reg> <-> [basis + rax]; basis 0 = rdi, 1 = rsi, 2 = rdx,
+  // 3 = r8. opc 0x10 laden, 0x11 speichern, 0x5A cvtps2pd. plus = Versatz 8.
+  fn cg_vfMem(dbl: int64, opc: int64, reg: int64, basis: int64, plus: int64) {
+    if (dbl != 0) { self.cg_e8(0x66); }
+    if (basis == 3) { self.cg_e8(0x41); }
+    self.cg_e8(0x0F); self.cg_e8(opc);
+    var rm: int64 := 0x07;                      // [rax + rdi]
+    if (basis == 1) { rm := 0x06; }             // [rsi + rax]
+    if (basis == 2) { rm := 0x02; }             // [rdx + rax]
+    if (basis == 3) { rm := 0x00; }             // [r8 + rax]
+    var sib: int64 := rm;
+    if (basis == 3) { sib := 0x00; }
+    var mod: int64 := 0;
+    if (plus != 0) { mod := 0x40; }
+    self.cg_e8(mod | (reg << 3) | 0x04);
+    self.cg_e8(sib);
+    if (plus != 0) { self.cg_e8(plus); }
+  }
+
+  fn cg_vfEmit(kasten: int64) {
+    var aOff: int64 := peek64(kasten);
+    var bOff: int64 := peek64(kasten + 8);
+    var cOff: int64 := peek64(kasten + 16);
+    var dOff: int64 := peek64(kasten + 24);
+    var iOff: int64 := peek64(kasten + 32);
+    var breite: int64 := peek64(kasten + 40);
+    var op: int64 := peek64(kasten + 48);
+    var sOff: int64 := peek64(kasten + 80);
+    var op2: int64 := peek64(kasten + 88);
+    var dbl: int64 := 0;
+    if (breite == 8) { dbl := 1; }
+    var v: int64 := 16 / breite;                // Elemente je Block
+    var schub: int64 := 2;
+    if (dbl != 0) { schub := 3; }
+    var fma: int64 := 0;
+    if (op2 != 0 && self.fnFpContract != 0 && self.cg_bmiHat(1 << CPUM_X86_FMA) != 0) { fma := 1; }
+
+    // rdi = a, rsi = b, rdx = c, r8 = d (nur, was vorhanden ist)
+    if (dOff != 0) { self.cg_loadRax(dOff); self.cg_e8(0x50); }
+    if (cOff != 0) { self.cg_loadRax(cOff); self.cg_e8(0x50); }
+    if (bOff != 0) { self.cg_loadRax(bOff); self.cg_e8(0x50); }
+    self.cg_loadRax(aOff); self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC7);   // mov rdi, rax
+    if (bOff != 0) { self.cg_e8(0x5E); }                                           // pop rsi
+    if (cOff != 0) { self.cg_e8(0x5A); }                                           // pop rdx
+    if (dOff != 0) { self.cg_e8(0x41); self.cg_e8(0x58); }                         // pop r8
+    // r10 = n, r9 = i
+    if (peek64(kasten + 56) == 1) { self.cg_movRaxImm(peek64(kasten + 64)); }
+    else                          { self.cg_loadRax(peek64(kasten + 72)); }
+    self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xC2);                          // mov r10, rax
+    self.cg_loadRax(iOff);
+    self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xC1);                          // mov r9, rax
+    // Ausstiege VOR jeder Vektorarbeit: i < 0, n - i < v (auch n < 0).
+    self.cg_e8(0x4D); self.cg_e8(0x85); self.cg_e8(0xC9);                          // test r9, r9
+    self.cg_e8(0x0F); self.cg_e8(0x88);                                            // js raus
+    var j1: int64 := self.codeLen; self.cg_e32(0);
+    self.cg_e8(0x49); self.cg_e8(0x83); self.cg_e8(0xFA); self.cg_e8(v);           // cmp r10, v
+    self.cg_e8(0x0F); self.cg_e8(0x8C);                                            // jl raus
+    var j2: int64 := self.codeLen; self.cg_e32(0);
+    self.cg_e8(0x49); self.cg_e8(0x83); self.cg_e8(0xEA); self.cg_e8(v);           // sub r10, v
+    self.cg_e8(0x4D); self.cg_e8(0x39); self.cg_e8(0xD1);                          // cmp r9, r10
+    self.cg_e8(0x0F); self.cg_e8(0x8F);                                            // jg raus
+    var j3: int64 := self.codeLen; self.cg_e32(0);
+
+    // Ueberlappung Ziel gegen JEDE Quelle (a, b, d): [c, c+len) und [x, x+len)
+    // getrennt, sonst skalar. r10 traegt noch n - v; len = n * W in r11.
+    var j4: int64 := 0 - 1;
+    var j5: int64 := 0 - 1;
+    var j6: int64 := 0 - 1;
+    if (cOff != 0) {
+      self.cg_e8(0x4D); self.cg_e8(0x8D); self.cg_e8(0x5A); self.cg_e8(v);         // lea r11, [r10+v]
+      self.cg_e8(0x49); self.cg_e8(0xC1); self.cg_e8(0xE3); self.cg_e8(schub);     // shl r11, schub
+      j4 := self.cg_vfGetrennt(0);
+      j5 := self.cg_vfGetrennt(1);
+      if (dOff != 0) { j6 := self.cg_vfGetrennt(3); }
+    } else {
+      // -0.0 ist das neutrale Element der Addition (auch fuer s = -0.0).
+      self.cg_vfRR(1, 0x76, 3, 3);                                                 // pcmpeqd xmm3, xmm3
+      self.cg_e8(0x66); self.cg_e8(0x0F); self.cg_e8(0x73); self.cg_e8(0xF3); self.cg_e8(0x3F);  // psllq xmm3, 63
+      self.cg_vfRR(1, 0x28, 4, 3);                                                 // movapd xmm4, xmm3
+    }
+
+    var top: int64 := self.codeLen;
+    self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0xC8);                          // mov rax, r9
+    self.cg_e8(0x48); self.cg_e8(0xC1); self.cg_e8(0xE0); self.cg_e8(schub);       // shl rax, schub
+    if (cOff == 0) {
+      if (dbl != 0) {
+        self.cg_vfMem(1, 0x10, 0, 0, 0);                                           // movupd xmm0, a
+        if (bOff != 0) { self.cg_vfMem(1, 0x10, 1, 1, 0); self.cg_vfRR(1, 0x59, 0, 1); }
+        self.cg_vfRR(1, 0x58, 3, 0);                                               // addpd xmm3, xmm0
+      } else {
+        // f32: in f64 weiterrechnen wie die skalare Fassung, 4 Bahnen.
+        self.cg_vfMem(0, 0x5A, 0, 0, 0);                                           // cvtps2pd xmm0, a
+        self.cg_vfMem(0, 0x5A, 2, 0, 8);                                           // cvtps2pd xmm2, a+8
+        if (bOff != 0) {
+          self.cg_vfMem(0, 0x5A, 1, 1, 0); self.cg_vfRR(1, 0x59, 0, 1);
+          self.cg_vfMem(0, 0x5A, 1, 1, 8); self.cg_vfRR(1, 0x59, 2, 1);
+        }
+        self.cg_vfRR(1, 0x58, 3, 0);
+        self.cg_vfRR(1, 0x58, 4, 2);
+      }
+    } else {
+      self.cg_vfMem(dbl, 0x10, 0, 0, 0);                                           // xmm0 = a
+      self.cg_vfMem(dbl, 0x10, 1, 1, 0);                                           // xmm1 = b
+      if (op2 != 0) { self.cg_vfMem(dbl, 0x10, 2, 3, 0); }                         // xmm2 = d
+      if (fma != 0) {
+        // vfmadd213/vfmsub213: xmm0 = xmm1 * xmm0 +|- xmm2
+        self.cg_e8(0xC4); self.cg_e8(0xE2);
+        if (dbl != 0) { self.cg_e8(0xF1); } else { self.cg_e8(0x71); }
+        if (op2 == CGT_PLUS) { self.cg_e8(0xA8); } else { self.cg_e8(0xAA); }
+        self.cg_e8(0xC2);
+      } else {
+        var opc: int64 := 0x58;
+        if (op == CGT_MINUS) { opc := 0x5C; }
+        if (op == CGT_STAR)  { opc := 0x59; }
+        if (op == CGT_SLASH) { opc := 0x5E; }
+        self.cg_vfRR(dbl, opc, 0, 1);
+        if (op2 == CGT_PLUS)  { self.cg_vfRR(dbl, 0x58, 0, 2); }
+        if (op2 == CGT_MINUS) { self.cg_vfRR(dbl, 0x5C, 0, 2); }
+      }
+      self.cg_vfMem(dbl, 0x11, 0, 2, 0);                                           // c = xmm0
+    }
+    self.cg_e8(0x49); self.cg_e8(0x83); self.cg_e8(0xC1); self.cg_e8(v);           // add r9, v
+    // #2339: cmp+jle darf keine 32-Byte-Grenze queren (JCC-Erratum); gemessen
+    // kostete das im FMA-Kern Faktor 1,9. Fuellung VOR den Rumpf.
+    top := top + self.cg_rumpfAusrichten(top, 9);
+    self.cg_e8(0x4D); self.cg_e8(0x39); self.cg_e8(0xD1);                          // cmp r9, r10
+    self.cg_e8(0x0F); self.cg_e8(0x8E);                                            // jle top
+    var jt: int64 := self.codeLen; self.cg_e32(0);
+    poke32(self.code + jt, top - jt - 4);
+
+    self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0xC8);                          // mov rax, r9
+    self.cg_storeRax(iOff);
+    if (cOff == 0) {
+      if (dbl == 0) { self.cg_vfRR(1, 0x58, 3, 4); }                               // addpd xmm3, xmm4
+      self.cg_vfRR(1, 0x28, 0, 3);                                                 // movapd xmm0, xmm3
+      self.cg_vfRR(1, 0x15, 0, 0);                                                 // unpckhpd xmm0, xmm0
+      self.cg_e8(0xF2); self.cg_e8(0x0F); self.cg_e8(0x58); self.cg_e8(0xD8);      // addsd xmm3, xmm0
+      self.cg_loadRax(sOff);
+      self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x6E); self.cg_e8(0xC0);  // movq xmm0, rax
+      self.cg_e8(0xF2); self.cg_e8(0x0F); self.cg_e8(0x58); self.cg_e8(0xC3);      // addsd xmm0, xmm3
+      self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x7E); self.cg_e8(0xC0);  // movq rax, xmm0
+      self.cg_storeRax(sOff);
+    }
+    poke32(self.code + j1, self.codeLen - j1 - 4);
+    poke32(self.code + j2, self.codeLen - j2 - 4);
+    poke32(self.code + j3, self.codeLen - j3 - 4);
+    if (j4 >= 0) { poke32(self.code + j4, self.codeLen - j4 - 4); }
+    if (j5 >= 0) { poke32(self.code + j5, self.codeLen - j5 - 4); }
+    if (j6 >= 0) { poke32(self.code + j6, self.codeLen - j6 - 4); }
+    if (self.cpDecAktiv != 0) {
+      if (cOff == 0) { self._cpDecAdd("VF_APPLIED_SUM"c, 1); }
+      else { self._cpDecAdd("VECTOR_APPLIED_ALIAS_CHECKED_AT_RUNTIME"c, 1); }
+    }
+  }
+
+  // Sprung in die skalare Fassung, wenn Ziel (rdx) und Quelle `basis` sich
+  // ueberlappen; Laenge in r11. Flickstelle zurueck.
+  fn cg_vfGetrennt(basis: int64): int64 {
+    // rax = c + len ; rax <= x -> getrennt
+    self.cg_e8(0x4A); self.cg_e8(0x8D); self.cg_e8(0x04); self.cg_e8(0x1A);        // lea rax, [rdx+r11]
+    if (basis == 0) { self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xF8); }      // cmp rax, rdi
+    if (basis == 1) { self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xF0); }      // cmp rax, rsi
+    if (basis == 3) { self.cg_e8(0x4C); self.cg_e8(0x39); self.cg_e8(0xC0); }      // cmp rax, r8
+    self.cg_e8(0x0F); self.cg_e8(0x86);                                            // jbe ok
+    var jOk: int64 := self.codeLen; self.cg_e32(0);
+    // rax = x + len ; rax > c -> skalar
+    if (basis == 0) { self.cg_e8(0x4A); self.cg_e8(0x8D); self.cg_e8(0x04); self.cg_e8(0x1F); }  // lea rax, [rdi+r11]
+    if (basis == 1) { self.cg_e8(0x4A); self.cg_e8(0x8D); self.cg_e8(0x04); self.cg_e8(0x1E); }  // lea rax, [rsi+r11]
+    if (basis == 3) { self.cg_e8(0x4B); self.cg_e8(0x8D); self.cg_e8(0x04); self.cg_e8(0x18); }  // lea rax, [r8+r11]
+    self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xD0);                          // cmp rax, rdx
+    self.cg_e8(0x0F); self.cg_e8(0x87);                                            // ja skalar
+    var jNein: int64 := self.codeLen; self.cg_e32(0);
+    poke32(self.code + jOk, self.codeLen - jOk - 4);
+    return jNein;
+  }
+
   // #2350: Die Schranke nach rax -- aus dem Rahmenplatz oder als Literal.
   // BEIDE Lesestellen im Vektorweg gehen hierueber, damit nicht eine von
   // ihnen die neue Herkunft verpasst. Genau diese Fehlerart ist im Projekt
@@ -34557,6 +34907,8 @@ pub type Codegen = class {
     // sich aus — die eine schreibt in ein Feld, die andere in ein Local —,
     // deshalb wird nur gefragt, wenn die erste nicht gegriffen hat.
     else if (self.cg_vrErkennen(ni, vmKasten) != 0) { self.cg_tmrLoopSweep(); vmUeber := self.cg_vrEmit(vmKasten); }
+    // #2894/#2895: Gleitkomma. Setzt i fort; die skalare Schleife laeuft danach.
+    else if (self.cg_vfErkennen(ni, vmKasten) != 0) { self.cg_tmrLoopSweep(); self.cg_vfEmit(vmKasten); }
     // #2360 Scheibe C: sonst vielleicht eine Suchschleife, die sich
     // vorspulen laesst. Sie schliesst die beiden anderen Formen aus (ihr
     // Rumpf beginnt mit `if`, nicht mit einer Ablage), und sie braucht
@@ -37841,6 +38193,8 @@ pub type Codegen = class {
     }
     // #2863: BMI-Zusage der Funktion = global (CLI) oder aus ihrem Bereich.
     self.fnCpuBmi := self.cgCpuBmi | self.scopeCpuBmi;
+    self.fnFpReassoc  := 0;   // #2894: die Direktiven am Rumpfanfang setzen sie
+    self.fnFpContract := 0;
 
     // Reset locals
     self.localCount := 0;
@@ -42347,7 +42701,7 @@ pub type Codegen = class {
         self.scopeCpuStufe := self.cg_nival(cur) & 255;        // #2198
         self.fnCpuStufe    := self.cg_nival(cur) & 255;
         self.scopeCpuMaske := (self.cg_nival(cur) >> 8) & 15;
-        self.scopeCpuBmi   := (self.cg_nival(cur) >> 8) & 112;   // #2863, #2862 (ADX = 64)
+        self.scopeCpuBmi   := (self.cg_nival(cur) >> 8) & 240;   // #2863, #2862 (ADX = 64), #2895 (FMA = 128)
       } else if (k == CGN_AT_ENERGY) {  // WP-EN-04: top-level @energy(N)
         // #1162: als Quelltext-Stand vermerken, nicht nur als aktuelle Stufe —
         // genFunc bestimmt die Stufe je Funktion neu und verwarf den Wert
