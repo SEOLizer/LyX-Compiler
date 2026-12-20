@@ -14,9 +14,10 @@
 # Exit 77 = qemu/binutils fehlen.
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/tests/lib/qemu.sh"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"
-for t in qemu-aarch64 qemu-riscv64 aarch64-linux-gnu-objdump riscv64-linux-gnu-objdump python3; do
+for t in ${QEMU_ARM64:-qemu-fehlt} ${QEMU_RISCV64:-qemu-fehlt} aarch64-linux-gnu-objdump riscv64-linux-gnu-objdump python3; do
   command -v "$t" >/dev/null || { echo "SKIP: $t fehlt"; exit 77; }
 done
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT

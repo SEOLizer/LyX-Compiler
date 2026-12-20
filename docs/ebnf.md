@@ -444,16 +444,13 @@ EnergyAttr          = "@energy" "(" IntLiteral ")" [ ";" ] ;
    `@cpu(baseline)` beendet den Bereich (es gilt wieder --target-cpu).
    Das beschreibt x86-64. Auf arm64/riscv64 wertet der Uebersetzer die
    Direktive auf oberster Ebene nicht aus; dort gilt --target-cpu. *)
-CpuDirective        = "@cpu" "(" CpuLevel ")" [ ";" ] ;
-CpuLevel            = "baseline" | "sse4" | "avx2" | "avx512"
-                    | "bmi1" | "bmi2" | "adx" | "fma" ;
 CpuDirective        = "@cpu" "(" CpuName { "," CpuName } ")" [ ";" ] ;
 CpuName             = CpuLevel | CpuFeature ;
 CpuLevel            = "baseline" | "sse4" | "avx2" | "avx512" ;
-CpuFeature          = "bmi1" | "bmi2" | "adx" | "f16c"
+CpuFeature          = "bmi1" | "bmi2" | "adx" | "fma" | "f16c"
                     | "+" Ident ;
 (* "+" Ident: die ARM-/RISC-V-Namen aus src/backend/cpu_merkmale.lyx.
-   bmi1/bmi2/adx/f16c stehen nicht zusammen mit mehr als einer Stufe. *)
+   bmi1/bmi2/adx/fma/f16c stehen nicht zusammen mit mehr als einer Stufe. *)
 
 DalAttr             = "@dal" "(" DalLevel ")" ;
 DalLevel            = "A" | "B" | "C" | "D" | "E" ;
@@ -1410,7 +1407,7 @@ ParallelForStmt     = "parallel" "for" Ident ":=" Expr "to" Expr [ "do" ] Block 
    Der Rumpf ist ein Lambda: aeussere Locals sind by value erfasst. Daher
    abgewiesen: Schreiben (`:=`, `+=`, `++`), `@`, `push`/`pop` auf ein
    aeusseres Local sowie `return`, `break`, `continue`, `throw`, die den Rumpf
-   verlassen. Modulvariablen (mit atomic_*) und Elemente/Felder sind geteilt.
+   verlassen. Modulvariablen (ueber die atomic-Builtins) und Elemente/Felder sind geteilt.
    Kein `downto`, kein `step`. std.rt traegt nur x86-64; anderswo bricht das
    Programm mit Meldung ab. *)
 

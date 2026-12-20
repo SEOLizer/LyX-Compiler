@@ -7,6 +7,7 @@
 # damit ein gleich langes, aber verschobenes Fenster auffaellt.
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/tests/lib/qemu.sh"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
@@ -221,12 +222,12 @@ PY
 done
 
 # Referenz ausserhalb des x86-Backends (arm64 vektorisiert nicht).
-if command -v qemu-aarch64 >/dev/null 2>&1; then
+if command -v ${QEMU_ARM64:-qemu-fehlt} >/dev/null 2>&1; then
   if (cd "$TMP" && timeout 300 "$LYXC" --std-path="$ROOT" --target=arm64 s.lyx -o arm >arm.log 2>&1) \
-     && timeout 120 qemu-aarch64 "$TMP/arm" >"$TMP/arm.out" 2>&1 && cmp -s "$TMP/o0.out" "$TMP/arm.out"; then
+     && timeout 120 ${QEMU_ARM64:-qemu-fehlt} "$TMP/arm" >"$TMP/arm.out" 2>&1 && cmp -s "$TMP/o0.out" "$TMP/arm.out"; then
     ok "arm64 (qemu) wie x86 skalar"
   else no "arm64" "$(diff "$TMP/o0.out" "$TMP/arm.out" 2>&1 | head -6)"; fi
-else echo "SKIP arm64: qemu-aarch64 fehlt"; fi
+else echo "SKIP arm64: ${QEMU_ARM64:-qemu-fehlt} fehlt"; fi
 
 echo "=== PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ] || exit 1

@@ -8,6 +8,7 @@
 # _cvtsh_ss/_cvtss_sh, gcc __bf16); sie steht unten und rechnet sie nach,
 # wo gcc und F16C vorhanden sind.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/tests/lib/qemu.sh"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
@@ -135,7 +136,7 @@ bau k.lyx x && werte "x86-64 ohne Zusage" "$TMP/x" || no "x86-64 baut nicht"
 if bau k.lyx f --target-cpu=f16c; then
   if grep -qw f16c /proc/cpuinfo; then werte "x86-64 mit f16c" "$TMP/f"; else echo "SKIP: Host ohne F16C"; fi
 else no "--target-cpu=f16c baut nicht"; fi
-for z in "arm64 qemu-aarch64" "riscv qemu-riscv64"; do
+for z in "arm64 ${QEMU_ARM64:-qemu-fehlt}" "riscv ${QEMU_RISCV64:-qemu-fehlt}"; do
   set -- $z
   if ! command -v "$2" >/dev/null; then echo "SKIP: $2 fehlt"
   elif bau k.lyx "$1" --target="$1"; then werte "$1" "$2" "$TMP/$1"; else no "$1 baut nicht"; fi
@@ -196,7 +197,7 @@ fn main(): int64 {
 }
 EOF
 for t in "" --target=arm64; do
-  r=qemu-aarch64; [ -z "$t" ] && r=env
+  r=${QEMU_ARM64:-qemu-fehlt}; [ -z "$t" ] && r=env
   command -v $r >/dev/null || continue
   bau typ.lyx typ $t && [ "$($r "$TMP/typ")" = 2116256 ] && ok "angenommene Formen ${t:-x86-64}" || no "angenommene Formen ${t:-x86-64}"
 done
