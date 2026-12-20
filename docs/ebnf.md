@@ -2147,8 +2147,9 @@ FieldInit           = Ident ":" Expr ;
    SEMANTIK: das Literal steht fuer `var L: P;` gefolgt von `L.f := e;` je Feld
    in SCHREIBREIHENFOLGE. Weggelassene Felder sind damit mit Null belegt, ein
    doppelt genanntes Feld ist ein Fehler, Feld- und Typpruefung sind die der
-   Zuweisung (heutige Luecke: ein unpassender Feldtyp wird wie bei `p.f := e`
-   nicht gemeldet). Ziele kopieren den Wert wie bei jedem struct-Ausdruck.
+   Zuweisung: der Wert muss zum
+   Feldtyp passen, wie bei `p.f := e` (#2826). Luecke: der Startwert einer
+   MODULvariablen wird gar nicht typgeprueft. Ziele kopieren den Wert wie bei jedem struct-Ausdruck.
    Zulaessig sind `struct`, `flat struct` und `packed struct`; Klassen,
    unbekannte Namen und generische Typen mit Argumenten nicht. Als Startwert
    einer Modulvariablen (`var`) zulaessig, in `con` nicht. *)
