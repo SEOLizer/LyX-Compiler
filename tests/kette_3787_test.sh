@@ -7,6 +7,7 @@ LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] && . "$_g"
 . "$ROOT/tests/lib/qemu.sh" 2>/dev/null
 FAIL=0
+ulimit -c 0
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
 N=12800   # 12800 % 256 = 0, darum +7
 { echo 'type K = struct { v: int64; fn M(): K { var r: K; r.v := self.v + 1; return r; } };'

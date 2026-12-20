@@ -9,6 +9,7 @@ LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] && . "$_g"
 FAIL=0
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+ulimit -c 0
 cat > "$T/l.lyx" <<'EOL'
 var g: int64 := 7;
 fn main(): int64 {
