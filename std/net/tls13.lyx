@@ -526,6 +526,18 @@ con V_CCSGES:     int64 := 132328;
 // V_SIZE ist um die 0-RTT-Felder gewachsen (#2578). O_RSAKEY MUSS gleich
 // V_SIZE bleiben — stand es davor, lag der RSA-Modulus auf den neuen
 // Feldern.
+// #3417: QUIC-Betrieb (RFC 9001). 0 = TLS ueber Records, sonst Zeiger auf den
+// QUIC-Satz (Q_*, angelegt von TlsQuicEin, frei in TlsFrei).
+con V_QUIC:   int64 := 132336;
+con Q_TP:      int64 := 0;    // eigene Transportparameter (Zeiger des Aufrufers)
+con Q_TPLEN:   int64 := 8;
+con Q_PEER:    int64 := 16;   // Puffer fuer die der Gegenseite
+con Q_PEERCAP: int64 := 24;
+con Q_PEERLEN: int64 := 32;   // -1 = keine empfangen
+con Q_ALERT:   int64 := 40;   // erster eigener Alert, -1 = keiner
+con Q_GROESSE: int64 := 48;
+con EXT_QUIC_TP: int64 := 57;
+
 con V_SIZE:   int64 := 132352;
 con O_RSAKEY: int64 := 132352;
 
@@ -588,6 +600,7 @@ pub fn TlsNeu(cfg: int64): int64 {
     poke64(c + V_TKTEDMAX, 0);
     poke64(c + V_TKTAUSZEIT, 0);
     poke64(c + V_CCSGES, 0);
+    poke64(c + V_QUIC, 0);
     poke64(c + V_PEERCERT, c + V_SIZE + RsaSchluesselGroesse());
     if (TlsCfgRolle(cfg) == 1) {
         poke64(c + V_ZUSTAND, Z_WARTE_CH);
@@ -602,6 +615,7 @@ pub fn TlsFrei(c: int64): void {
     if (peek64(c + V_12) != 0) { Tls12Frei(peek64(c + V_12)); poke64(c + V_12, 0); }
     // Schluessel und Geheimnisse nicht im Speicher liegen lassen.
     SecureZero(c + V_SEC_HS, V_KOPF - V_SEC_HS);
+    if (peek64(c + V_QUIC) != 0) { free(peek64(c + V_QUIC), Q_GROESSE); }
     free(c, TlsSpeicherBedarf());
 }
 
@@ -1183,6 +1197,8 @@ fn ticketLesen(c: int64, pos: int64, len: int64): int64 {
                 var m: int64 := 0;
                 var q: int64 := 0;
                 while (q < 4) { m := (m << 8) | (peek8(edp + q) & 0xFF); q := q + 1; }
+                // #3417 (RFC 9001 4.6.1): in QUIC nur 0xffffffff.
+                if (peek64(c + V_QUIC) != 0 && m != 0xFFFFFFFF) { return E_PARAM; }
                 poke64(c + V_TKTEDMAX, m);
             }
         }
@@ -1393,6 +1409,19 @@ fn aeadOeffnen(c: int64, nonce: int64, aad: int64, aadLen: int64,
 // Einen Record schreiben. Bei gesetzter Schreibstufe wird verschluesselt und
 // der aeussere Typ ist application_data (§5.2).
 fn recordSenden(c: int64, typ: int64, daten: int64, len: int64): int64 {
+    var q: int64 := peek64(c + V_QUIC);
+    if (q != 0) {
+        // #3417 (RFC 9001 4): keine Records. Handschlagnachrichten gehen mit
+        // ihrer Verschluesselungsstufe hinaus, ein Alert wird CONNECTION_CLOSE.
+        if (typ == RT_ALERT) {
+            if (peek64(q + Q_ALERT) < 0) { poke64(q + Q_ALERT, peek8(daten + 1) & 0xFF); }
+            return 0;
+        }
+        if (typ != RT_HANDSHAKE) { return E_ABLAUF; }
+        var rcq: int64 := outByte(c, peek64(c + V_KRYPT_SCHR));
+        if (rcq != 0) { return rcq; }
+        return outAnhaengen(c, daten, len);
+    }
     if (peek64(c + V_KRYPT_SCHR) == 0) {
         if (peek64(c + V_OUTPOS) + 5 + len > B_OUT) { return E_PUFFER; }
         var rc: int64 := outByte(c, typ);
@@ -1938,14 +1967,20 @@ fn clientHelloBauen(c: int64, zweites: bool): int64 {
 
     var p: int64 := w16(buf, 0, 0x0303);                 // legacy_version
     p := wBytes(buf, p, c + V_RANDOM, 32);
-    p := wByte(buf, p, 32);
-    p := wBytes(buf, p, c + V_SESSID, 32);
+    // #3417: QUIC verbietet den Kompatibilitaetsmodus, die session_id ist leer.
+    var quic: int64 := peek64(c + V_QUIC);
+    if (quic != 0) {
+        p := wByte(buf, p, 0);
+    } else {
+        p := wByte(buf, p, 32);
+        p := wBytes(buf, p, c + V_SESSID, 32);
+    }
     // Cipher-Suites. Mit freigeschaltetem TLS 1.2 kommen dessen Suiten
     // dahinter: ein 1.3-Server nimmt eine der ersten drei, ein Server ohne
     // 1.3 eine der hinteren. EIN ClientHello fuer beide Versionen, weil das
     // Transkript an den gesendeten Byte haengt und zwei verschiedene
     // ClientHellos nicht zusammenpassen wuerden.
-    var mit12: bool := TlsCfgErlaubt12(cfg) && !zweites;
+    var mit12: bool := TlsCfgErlaubt12(cfg) && !zweites && quic == 0;
     if (mit12) {
         p := w16(buf, p, 18);
         p := w16(buf, p, CS_AES128_GCM_SHA256);
@@ -2027,6 +2062,11 @@ fn clientHelloBauen(c: int64, zweites: bool): int64 {
     if (TlsCfgAlpn(cfg) != 0 && alpnLen > 0) {
         p := TkExtAlpn(buf, p, TlsCfgAlpn(cfg), alpnLen);
     }
+    if (quic != 0) {
+        p := w16(buf, p, EXT_QUIC_TP);
+        p := w16(buf, p, peek64(quic + Q_TPLEN));
+        p := wBytes(buf, p, peek64(quic + Q_TP), peek64(quic + Q_TPLEN));
+    }
 
     // Die Zutaten, die TLS 1.2 braucht: ohne sie lehnt die 1.2-Maschine den
     // Handschlag ab (Extended Master Secret ist dort Pflicht).
@@ -2101,6 +2141,10 @@ fn clientHelloBauen(c: int64, zweites: bool): int64 {
         p := wByte(buf, p, hlT);
         var z: int64 := 0;
         while (z < hlT) { p := wByte(buf, p, 0); z := z + 1; }
+    } else if (quic != 0) {
+        // #3417: ohne psk_key_exchange_modes schickt der Server kein Ticket
+        // (RFC 8446 4.2.9) -- und ohne Ticket gibt es spaeter kein 0-RTT.
+        p := TkExtPskModes(buf, p);
     }
 
     w16(buf, extLenPos, p - extStart);
@@ -2621,6 +2665,7 @@ fn ccsDummySenden(c: int64): int64 {
     // dort hinaus (siehe serverClientHello), und der Aufruf hinter dem
     // ServerHello darf es dann nicht wiederholen.
     if (peek64(c + V_CCSGES) == 1) { return 0; }
+    if (peek64(c + V_QUIC) != 0) { return 0; }       // #3417: kein CCS in QUIC (RFC 9001 8.4)
     poke64(c + V_CCSGES, 1);
     var pos: int64 := peek64(c + V_OUTPOS);
     if (pos + 6 > B_OUT) { return E_PUFFER; }
@@ -3396,7 +3441,7 @@ fn verteilerServer(c: int64): int64 {
 // es nicht 0x0304, uebernimmt die 1.2-Maschine den angefangenen Handschlag.
 fn verteilerClient(c: int64): int64 {
     var cfg: int64 := peek64(c + V_CFG);
-    if (!TlsCfgErlaubt12(cfg)) { return 0; }
+    if (!TlsCfgErlaubt12(cfg) || peek64(c + V_QUIC) != 0) { return 0; }
     var tp: int64 := pScr(c) + S_TP;
     var pp: int64 := pScr(c) + S_PP;
     var lp: int64 := pScr(c) + S_LP;
@@ -3488,7 +3533,7 @@ fn fehlerSetzen(c: int64, rc: int64): int64 {
 }
 
 fn clientStart(c: int64): int64 {
-    if (!eigeneWerte(c, true)) { return fehlerSetzen(c, E_KONFIG); }
+    if (!eigeneWerte(c, peek64(c + V_QUIC) == 0)) { return fehlerSetzen(c, E_KONFIG); }
     var rc: int64 := clientHelloSenden(c);
     if (rc != 0) { return fehlerSetzen(c, rc); }
 
@@ -3568,7 +3613,7 @@ fn clientServerHello(c: int64): int64 {
     // keys"), und zwischen ServerHello und EncryptedExtensions sendet der
     // Client nichts. Umgestellt wird entweder beim Ablehnen oder nach dem
     // end_of_early_data — beide Stellen stehen in clientHandschlag.
-    if (peek64(c + V_EDZUSTAND) != 1) {
+    if (peek64(c + V_EDZUSTAND) != 1 || peek64(c + V_QUIC) != 0) {
         if (!schreibSchluessel(c, c + V_SEC_CHS, 1)) { return fehlerSetzen(c, E_KONFIG); }
     }
     poke64(c + V_ZUSTAND, Z_WARTE_HS);
@@ -3588,6 +3633,24 @@ fn clientHandschlag(c: int64): int64 {
         var len: int64 := peek64(lp);
 
         if (typ == HS_EE) {
+            var qe: int64 := peek64(c + V_QUIC);
+            if (qe != 0) {
+                // #3417 (RFC 9001 8.2): ohne Transportparameter abbrechen.
+                var tpp: int64 := extSuchen(pos, 0, len, EXT_QUIC_TP, el);
+                if (tpp < 0) {
+                    alertSenden(c, 2, 109);                  // missing_extension
+                    return fehlerSetzen(c, E_FORMAT);
+                }
+                if (peek64(el) > peek64(qe + Q_PEERCAP)) { return fehlerSetzen(c, E_PUFFER); }
+                var z3: int64 := 0;
+                while (z3 < peek64(el)) { poke8(peek64(qe + Q_PEER) + z3, peek8(tpp + z3)); z3 += 1; }
+                poke64(qe + Q_PEERLEN, peek64(el));
+                // RFC 9001 8.1: ohne ausgehandeltes ALPN keine Verbindung.
+                if (extSuchen(pos, 0, len, 16, el) < 0) {
+                    alertSenden(c, 2, 120);                  // no_application_protocol
+                    return fehlerSetzen(c, E_ABLAUF);
+                }
+            }
             // ALPN-Auswahl des Servers uebernehmen
             var ap: int64 := extSuchen(pos, 0, len, 16, el);
             if (ap >= 0 && peek64(el) >= 4) {
@@ -3649,7 +3712,9 @@ fn clientHandschlag(c: int64): int64 {
             // (§4.4.1 zaehlt sie zwischen EncryptedExtensions und dem
             // Finished des Clients auf); wer sie auslaesst, rechnet ein
             // anderes verify_data als der Server.
-            if (peek64(c + V_EDZUSTAND) == 2 && peek64(c + V_EOEDGES) == 0) {
+            // #3417: QUIC kennt kein end_of_early_data (RFC 9001 8.3).
+            if (peek64(c + V_EDZUSTAND) == 2 && peek64(c + V_EOEDGES) == 0
+                && peek64(c + V_QUIC) == 0) {
                 var leerE: int64 := pScr(c) + S_K1;
                 var rcE: int64 := hsSenden(c, HS_EOED, leerE, 0);
                 if (rcE != 0) { return fehlerSetzen(c, rcE); }
@@ -4227,7 +4292,7 @@ fn secretFortschreiben(c: int64, secret: int64): bool {
 pub fn TlsKeyUpdateSenden(c: int64, anfordern: bool): int64 {
     // TLS 1.2 kennt kein KeyUpdate; dort gaebe es nur Renegotiation, und
     // die wird abgewiesen.
-    if (peek64(c + V_12) != 0) { return E_UNTERSTUETZT; }
+    if (peek64(c + V_12) != 0 || peek64(c + V_QUIC) != 0) { return E_UNTERSTUETZT; }
     if (peek64(c + V_ZUSTAND) != Z_FERTIG) { return E_ABLAUF; }
     var b: int64 := pScr(c) + S_KOPF;
     if (anfordern) { poke8(b, 1); } else { poke8(b, 0); }
@@ -4250,6 +4315,8 @@ fn nachHandschlag(c: int64): int64 {
         var pos: int64 := peek64(pp);
         var len: int64 := peek64(lp);
         if (typ == HS_KEY_UPDATE) {
+            // #3417 (RFC 9001 6): QUIC erneuert Schluessel ueber die Key-Phase.
+            if (peek64(c + V_QUIC) != 0) { alertSenden(c, 2, 10); return E_ABLAUF; }
             if (len != 1) { return E_FORMAT; }
             var anf: int64 := peek8(pos) & 0xFF;
             // §4.6.3: ein anderer Wert als 0 oder 1 MUSS illegal_parameter
@@ -4361,4 +4428,81 @@ pub fn TlsSchliessen(c: int64): void {
         poke64(c + V_CLOSEGESENDET, 1);
     }
     poke64(c + V_ZUSTAND, Z_ZU);
+}
+
+// ---------------------------------------------------------------------------
+// #3417: QUIC-Betrieb (RFC 9001) -- nur Clientrolle
+//
+// TlsSchritt und TlsAusgabe bleiben. Die Ausgabe ist eine Folge
+// [Stufe 1 Byte][Handschlagnachricht], Stufe 0 Initial, 1 Handshake.
+// Eingang geht ueber TlsQuicFuetter statt TlsFuetter.
+// ---------------------------------------------------------------------------
+
+// Vor dem ersten TlsSchritt. `tp` muss so lange leben wie die Verbindung.
+pub fn TlsQuicEin(c: int64, tp: int64, tpLen: int64, peer: int64, peerCap: int64): bool {
+    if (peek64(c + V_ZUSTAND) != Z_START || peek64(c + V_QUIC) != 0) { return false; }
+    if (!TlsCfgErlaubt13(peek64(c + V_CFG))) { return false; }
+    var q: int64 := alloc(Q_GROESSE);
+    if (q == 0) { return false; }
+    poke64(q + Q_TP, tp); poke64(q + Q_TPLEN, tpLen);
+    poke64(q + Q_PEER, peer); poke64(q + Q_PEERCAP, peerCap);
+    poke64(q + Q_PEERLEN, 0 - 1); poke64(q + Q_ALERT, 0 - 1);
+    poke64(c + V_QUIC, q);
+    return true;
+}
+
+pub fn TlsQuicPeerTpLen(c: int64): int64 { return peek64(peek64(c + V_QUIC) + Q_PEERLEN); }
+pub fn TlsQuicAlert(c: int64): int64 { return peek64(peek64(c + V_QUIC) + Q_ALERT); }
+
+// Stufe, auf der die naechsten CRYPTO-Byte erwartet werden: 0, 1 oder 2.
+pub fn TlsQuicLeseStufe(c: int64): int64 { return peek64(c + V_KRYPT_LESE); }
+
+// CRYPTO-Byte der Stufe `stufe` in Reihenfolge uebernehmen. Rueckgabe: Zahl der
+// uebernommenen Byte (0: andere Stufe oder Puffer voll), sonst ein Fehlercode.
+// Danach TlsSchritt rufen.
+pub fn TlsQuicFuetter(c: int64, stufe: int64, buf: int64, len: int64): int64 {
+    if (peek64(c + V_QUIC) == 0) { return E_KONFIG; }
+    if (peek64(c + V_ZUSTAND) == Z_FEHLER) { return peek64(c + V_FEHLER); }
+    if (stufe != peek64(c + V_KRYPT_LESE)) { return 0; }
+    var gelesen: int64 := peek64(c + V_HSGELESEN);
+    var rest: int64 := peek64(c + V_HSPOS) - gelesen;
+    if (gelesen > 0) {
+        var k: int64 := 0;
+        while (k < rest) { poke8(pHs(c) + k, peek8(pHs(c) + gelesen + k)); k += 1; }
+        poke64(c + V_HSGELESEN, 0);
+        poke64(c + V_HSPOS, rest);
+    }
+    var n: int64 := len;
+    if (n > B_HS - rest) { n := B_HS - rest; }
+    var i: int64 := 0;
+    while (i < n) { poke8(pHs(c) + rest + i, peek8(buf + i)); i += 1; }
+    poke64(c + V_HSPOS, rest + n);
+    // Nach dem Handschlag (NewSessionTicket) ruft TlsSchritt nichts mehr.
+    if (peek64(c + V_ZUSTAND) == Z_FERTIG) {
+        var rc: int64 := nachHandschlag(c);
+        if (rc < 0) { return fehlerSetzen(c, rc); }
+    }
+    return n;
+}
+
+// Verkehrsgeheimnis einer Stufe: 1 Handshake, 2 Anwendung, 3 0-RTT (nur
+// eigene Senderichtung). `senden` = eigene Richtung. Rueckgabe: Laenge
+// (32 oder 48), 0 = liegt nicht vor. Der Aufrufer fragt erst, wenn die Stufe
+// erreicht ist (TlsQuicLeseStufe bzw. TlsFruehZustand).
+pub fn TlsQuicSecret(c: int64, stufe: int64, senden: bool, out: int64): int64 {
+    var src: int64 := 0;
+    var hl: int64 := peek64(c + V_HASHLEN);
+    if (stufe == 1) {
+        if (senden) { src := c + V_SEC_CHS; } else { src := c + V_SEC_SHS; }
+    } else if (stufe == 2) {
+        if (senden) { src := c + V_SEC_CAP; } else { src := c + V_SEC_SAP; }
+    } else if (stufe == 3 && senden) {
+        src := c + V_SEC_CET;
+        hl := peek64(c + V_TKTHL);
+    } else {
+        return 0;
+    }
+    var i: int64 := 0;
+    while (i < hl) { poke8(out + i, peek8(src + i)); i += 1; }
+    return hl;
 }

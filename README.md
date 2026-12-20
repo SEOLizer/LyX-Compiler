@@ -295,7 +295,7 @@ The standard library is written entirely in Lyx. All modules are available as so
 | `std.net.dns` | DNS resolver |
 | `std.net.smtp` | SMTP client |
 | `std.net.mqtt` | MQTT 3.1.1 / 5.0 |
-| `std.net.quic` | QUIC transport |
+| `std.net.quic` | QUIC v1 client (TLS 1.3, streams, key update, 0-RTT); no server role, no congestion control |
 | `std.net.ssh` | SSH client |
 | `std.net.telnet` | Telnet client |
 | `std.net.ntp` | NTP time sync |

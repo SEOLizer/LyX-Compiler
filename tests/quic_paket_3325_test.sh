@@ -1,14 +1,8 @@
 #!/usr/bin/env bash
-# tests/quic_paket_3325_test.sh — std.net.quic: Paketschutz, Nonce, Abweisung (#3325).
+# tests/quic_paket_3325_test.sh — std.net.quic: QUICConnect ohne TLS-Vorgabe (#3325).
 #
-# Vorher: QUICStreamRead entschluesselte per CTR und pruefte kein Tag; die
-# Nonce wurde nie fortgeschrieben (offset blieb 0) und die Paketnummer war ein
-# Byte. QUICConnect schickte ein Initial mit leerem CRYPTO-Frame.
-# Gemessen in beiden Richtungen:
-#   A1  unversehrtes Paket wird angenommen, Inhalt bitgleich;
-#   A2  je ein verfaelschtes Byte in Kopf, PN, Chiffrat und Tag wird abgewiesen;
-#   A3  1000 Pakete ueber zwei Streams einer Verbindung: PN 0..999, eindeutig;
-#   A4  QUICConnect weist ab, sendet nichts, liefert eine Meldung.
+# QUICConnect (ohne Vertrauensliste, Name, ALPN) weist ab, sendet nichts und
+# liefert eine Meldung. Der Verbindungsaufbau selbst: tests/quic_3417_test.sh.
 # Loopback-UDP auf ephemerem Port (bind 0).
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -30,9 +24,6 @@ out="$(ulimit -v 4000000; timeout 60 "$TMP/quic" 2>&1)"
 rc=$?
 [ "$rc" -ge 128 ] && no "Lauf" "rc=$rc (Signal)"
 
-grep -q "^A1 unversehrt angenommen: OK$"                                  <<<"$out" && ok "A1 unversehrtes Paket angenommen (Gegenseite)" || no "A1" "$out"
-grep -q "^A2 verfaelschtes Byte (Kopf/PN/Chiffrat/Tag) abgewiesen: OK$"   <<<"$out" && ok "A2 Kopf/PN/Chiffrat/Tag verfaelscht -> abgewiesen" || no "A2" "$out"
-grep -q "^A3 1000 Pakete, Paketnummern fortlaufend und eindeutig: OK$"            <<<"$out" && ok "A3 1000 Nonces (PN) eindeutig ueber zwei Streams" || no "A3" "$out"
 grep -q "^A4 QUICConnect abgewiesen: OK$"                                 <<<"$out" && ok "A4 QUICConnect weist mit Fehlerwert ab" || no "A4 Abweisung" "$out"
 grep -q "^A4 nichts gesendet: OK$"                                        <<<"$out" && ok "A4 QUICConnect sendet nichts" || no "A4 Sendung" "$out"
 grep -q "^A4 Meldung vorhanden: OK$"                                      <<<"$out" && ok "A4 Fehlermeldung vorhanden" || no "A4 Meldung" "$out"
