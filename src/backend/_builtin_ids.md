@@ -749,3 +749,7 @@ Zusage entsteht die LDAXR/STLXR-Schleife (Grundbestand jedes AArch64).
 | 859 | Linux sync (Nr. 81) | `sys_sync` auf arm64/riscv (LSC_SYNC, #3518) | arm64, riscv; lyxos ID 34 |
 | 860 | Linux getcwd (Nr. 17) | `sys_getcwd` auf arm64/riscv (LSC_GETCWD, #3518) | arm64, riscv; lyxos ID 37 |
 | 861 | Linux chdir (Nr. 49) | `sys_chdir` auf arm64/riscv (LSC_CHDIR, #3518) | arm64, riscv; lyxos ID 38 |
+| 862 | #2890 gesaettigte 16-Bit-Rechnung, 8 Bahnen | `v_add_i16s(a, b, ziel)` | wie 587 (x86 und lyxos `paddsw`; arm64/riscv/arm-cm/xtensa entfaltet ir_lower in peek16/poke16) | #2890 |
+| 863 | #2890 gesaettigte 16-Bit-Rechnung, 8 Bahnen | `v_sub_i16s(a, b, ziel)` | wie 587 (x86 und lyxos `psubsw`; arm64/riscv/arm-cm/xtensa entfaltet ir_lower in peek16/poke16) | #2890 |
+| 864 | #2890 gesaettigte 16-Bit-Rechnung, 8 Bahnen | `v_add_u16s(a, b, ziel)` | wie 587 (x86 und lyxos `paddusw`; arm64/riscv/arm-cm/xtensa entfaltet ir_lower in peek16/poke16) | #2890 |
+| 865 | #2890 gesaettigte 16-Bit-Rechnung, 8 Bahnen | `v_sub_u16s(a, b, ziel)` | wie 587 (x86 und lyxos `psubusw`; arm64/riscv/arm-cm/xtensa entfaltet ir_lower in peek16/poke16) | #2890 |
