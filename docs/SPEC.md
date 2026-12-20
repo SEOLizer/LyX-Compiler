@@ -70,7 +70,9 @@ Du musst nicht gleich SSA machen. Ein *3-Address-Code* reicht erstmal.
 
 - Constant Folding: Compile-time Auswertung von Konstantenausdrücken
 - Dead Code Elimination: Entfernung von unbenutztem Code, auch nie gelesener Variablen (nur deklarierte Variablen, nicht Argumentbloecke; #3145)
-- Common Subexpression Elimination (CSE): lokale Wertnummerierung je erweitertem Grundblock; die spaetere Berechnung wird zur Kopie der frueheren (#3144). Nicht ueber Bloecke hinweg (GVN: #3426)
+- Common Subexpression Elimination (CSE): lokale Wertnummerierung je erweitertem Grundblock; die spaetere Berechnung wird zur Kopie der frueheren (#3144). Ueber Bloecke hinweg arbeitet der GVN-Pass (#3426, `src/ir_gvn.lyx`)
+- Wertnummerierung ueber Grundbloecke (GVN, #3426): wandert den Dominatorbaum ab. Ein Ausdruck, den ein dominierender Block schon berechnet hat, wird zur Kopie; ebenso ein Lesezugriff `LOAD_FIELD`, `LOAD_IDX` oder `LOAD_GLOBAL`, solange kein Schreibzugriff, Aufruf oder Zusammenfluss dazwischen liegt. Jeder Wert kennt mehrere Variablen, die ihn halten. Ein volatile-Lesezugriff und `peek*` (ein Aufruf) werden nie zusammengelegt. Der Pass laeuft einmal je Funktion und nicht in Funktionen mit asm-Bloecken
+- Gleitkomma-Faltung (#3426): `+ - * /`, Negation, Vergleiche, `ITOF` und `FTOI` auf Konstanten. Nicht gefaltet werden NaN im Eingang oder Ergebnis (das Bitmuster haengt am Ziel) und `FTOI` ausserhalb von +-4e18
 - Copy Propagation: ein Lesezugriff auf `a` wird auf die Variable `x` umgelenkt, die denselben Wert haelt (`a := x; b := a`); die alte Fassung suchte IRO_MOVE, das ir_lower nie emittiert (#3145)
 - Strength Reduction: Multiplikation mit einer Zweierpotenz wird zum Linksschieben
   (`x * 2` → `x << 1`). Die Division wird **nicht** reduziert — Rechtsschieben rundet
