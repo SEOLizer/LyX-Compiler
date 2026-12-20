@@ -37,7 +37,13 @@ lauf() {  # ziel kennzeichen(--profile|leer) name -> stdout nach $TMP/$name
   timeout 60 $emu "$TMP/$name" > "$TMP/$name.out" 2>&1; echo "rc=$?" >> "$TMP/$name.out"
 }
 
-for ziel in arm64 riscv; do
+# #3795: der Hilfetext nennt die Ziele, die oben und unten gemessen werden.
+"$LYXC" --help 2>&1 | grep -q -- '--profile .*(x86-64, arm64, riscv64)$' \
+  && ok "--help nennt x86-64, arm64, riscv64" || nok "--help: Zielangabe zu --profile falsch"
+if (cd "$ROOT" && "$LYXC" --std-path="$ROOT" --target=lyxos --profile "$TMP/p.lyx" -o "$TMP/l") >/dev/null 2>&1; then
+  nok "lyxos nimmt --profile an -- Hilfetext nachziehen"; else ok "lyxos (nicht genannt) weist --profile ab"; fi
+
+for ziel in x86 arm64 riscv; do
   lauf "$ziel" --profile "$ziel.prof" || { nok "$ziel: Uebersetzung mit --profile"; continue; }
   out="$(cat "$TMP/$ziel.prof.out")"
   if echo "$out" | grep -q '^499500 ' && echo "$out" | grep -q '\[PROFILE\] main: 1 calls, '; then
