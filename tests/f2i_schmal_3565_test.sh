@@ -67,10 +67,8 @@ LIT = [
 # Laufzeit-Sonderwerte: Lyx-Variable, Python-Wert
 SPEZIAL = [("vnan", float("nan")), ("vinf", float("inf")), ("vninf", float("-inf")), ("vnzero", -0.0)]
 
-# f32-Spalten nur fuer Werte, die als f32 EXAKT sind. Lyx rundet einen f64-Wert beim
-# Wandeln nach f32 nicht auf die f32-Genauigkeit (`16777217.0 as f32` bleibt 16777217),
-# das ist ein eigener Befund (Rest in #3565). Der Test misst die Saettigung der
-# f32-Quelle daher nur dort, wo Runden keine Rolle spielt.
+# f32-Spalten nur fuer Werte, die als f32 EXAKT sind: der Test misst die Saettigung,
+# das Runden von `as f32` misst tests/f32_rundung_3786_test.sh (#3786).
 def exakt32(x):
     return math.isnan(x) or math.isinf(x) or f32(x) == x
 
