@@ -408,7 +408,11 @@ con CGN_FIELD_DECL: int64 := 7;
 // Je Klasse ein eigener, weil der Schluessel von cg_findField nicht der Name
 // allein ist, sondern (Klasse, Name): zwei Klassen duerfen dasselbe Feld
 // haben, und sie haben verschiedene Versaetze.
-con CG_CLASS_SZ:           int64 := 120;
+con CG_CLASS_SZ:           int64 := 136;
+// #3639: die Interfaces, die die Klasse mit `implements` zusagt -- Liste aus
+// {ptr:8, len:8} der Namen, IFACECNT Eintraege. Vorfahren werden ueber PARENTIDX gefragt.
+con CG_CLASS_OFF_IFACELIST: int64 := 120;
+con CG_CLASS_OFF_IFACECNT:  int64 := 128;
 con CG_CLASS_OFF_TAG:      int64 := 112;  // #3475: VMT-Datenoffset + 1 eines Struct-Layouts mit Kennung, 0 = keine
 con CG_CLASS_OFF_FLDIDX:   int64 := 96;
 // #2316: dasselbe fuer die METHODENLISTE der Klasse (cg_findMethodOwner
@@ -16311,6 +16315,22 @@ pub type Codegen = class {
     poke64(base + CG_CLASS_OFF_FLDIDX, 0);   // #2316: noch kein Feldindex
     poke64(base + CG_CLASS_OFF_MTHIDX, 0);   // #2316: noch kein Methodenindex
     poke64(base + CG_CLASS_OFF_TAG, 0);
+    // #3639: `implements`-Liste der Klasse (c3 des Deklarationsknotens).
+    var ifCnt: int64 := 0;
+    var ifN: int64 := self.cg_nc3(ni);
+    while (ifN >= 0) { ifCnt += 1; ifN := self.cg_nnext(ifN); }
+    var ifList: int64 := alloc((ifCnt + 1) * 16);
+    ifN := self.cg_nc3(ni);
+    var ifI: int64 := 0;
+    while (ifN >= 0) {
+      poke64(ifList + ifI * 16,     self.cg_nsval(ifN) as int64);
+      poke64(ifList + ifI * 16 + 8, self.cg_nslen(ifN));
+      ifI += 1;
+      ifN := self.cg_nnext(ifN);
+    }
+    poke64(base + CG_CLASS_OFF_IFACELIST, ifList);
+    poke64(base + CG_CLASS_OFF_IFACECNT,  ifCnt);
+    self.cg_trackTempBuf(ifList, (ifCnt + 1) * 16);
     self.classCount += 1;
     self.cg_trackTempBuf(declList, (declCnt + 1) * 16);
     // Track temporary field array for later cleanup (BUG-02)
@@ -16588,6 +16608,8 @@ pub type Codegen = class {
     poke64(base + CG_CLASS_OFF_FLDIDX, 0);   // #2316: noch kein Feldindex
     poke64(base + CG_CLASS_OFF_MTHIDX, 0);   // #2316: noch kein Methodenindex
     poke64(base + CG_CLASS_OFF_TAG, tag);
+    poke64(base + CG_CLASS_OFF_IFACELIST, 0);   // #3639: Structs tragen kein `implements`
+    poke64(base + CG_CLASS_OFF_IFACECNT, 0);
     self.classCount += 1;
     self.cg_trackTempBuf(sDeclList, (sDeclCnt + 1) * 16);
     // Track temporary field array for later cleanup (BUG-02)
@@ -18013,9 +18035,10 @@ pub type Codegen = class {
   fn cg_emitCastPruefung(ni: int64) {
     var tn: int64 := self.cg_nc1(ni);
     if (tn < 0) { return; }
+    // #3639: Interface-Ziel eigener Pruefung (VMT gegen die Implementierer).
+    if (pIfaceHat(self.cg_nsval(tn), self.cg_nslen(tn)) != 0) { self.cg_emitCastIfacePruefung(ni, self.cg_nsval(tn), self.cg_nslen(tn)); return; }
     var tgt: int64 := self.cg_findClass(self.cg_nsval(tn), self.cg_nslen(tn));
     if (tgt < 0 || self.cg_istWertStruct(tgt) != 0) { return; }
-    if (pIfaceHat(self.cg_nsval(tn), self.cg_nslen(tn)) != 0) { return; }
     var op: int64 := self.cg_nc0(ni);
     var src: int64 := self.cg_exprClassName(op);
     // #3524: `new K() as X` pruefte x86 nicht (der IR-Weg schon): cg_exprClassName kennt `new` nicht.
@@ -18042,6 +18065,92 @@ pub type Codegen = class {
     var okJ: int64 := self.codeLen;
     self.cg_e32(0);
     if (self.cg_nival(ni) == 1) {   // #3524: `as?` -- Fehltyp liefert null
+      self.cg_e8(0x31); self.cg_e8(0xC0);                   // xor eax, eax
+      poke32(self.code + nullJ, self.codeLen - nullJ - 4);
+      poke32(self.code + okJ, self.codeLen - okJ - 4);
+      return;
+    }
+    var msgOff: int64 := self.dataLen;
+    var msg: pchar := "invalid cast\n"c;
+    var mi: int64 := 0;
+    while (mi < StrLen(msg)) { self.cg_edata(StrCharAt(msg, mi)); mi := mi + 1; }
+    self.cg_edata(0);
+    self.cg_emitLeaRdiData(msgOff);
+    self.cg_emitPanicBody();
+    poke32(self.code + nullJ, self.codeLen - nullJ - 4);
+    poke32(self.code + okJ, self.codeLen - okJ - 4);
+  }
+
+  // #3639: Erfuellt die Klasse ci das Interface (Name ifN) -- sie selbst oder eine
+  // Vorfahrin sagt es mit `implements` zu? Gleiche Kette wie cg_isDescendantClass.
+  fn cg_classImplementiert(ci: int64, ifN: pchar, ifL: int64): int64 {
+    var cur: int64 := ci;
+    while (cur >= 0) {
+      var cb: int64 := self.classLayouts + cur * CG_CLASS_SZ;
+      var ifs: int64 := peek64(cb + CG_CLASS_OFF_IFACELIST);
+      var cnt: int64 := peek64(cb + CG_CLASS_OFF_IFACECNT);
+      var k: int64 := 0;
+      while (k < cnt) {
+        if (self.cg_seq(peek64(ifs + k * 16) as pchar, peek64(ifs + k * 16 + 8), ifN, ifL) != 0) { return 1; }
+        k += 1;
+      }
+      cur := peek64(cb + CG_CLASS_OFF_PARENTIDX);
+    }
+    return 0;
+  }
+
+  // #3639: r8 := 1, wenn das Objekt in rax (nicht null) von einer Klasse mit VMT
+  // stammt, die das Interface erfuellt. Vergleich wie cg_emitIstNachfahre.
+  fn cg_emitIstImplementiert(ifN: pchar, ifL: int64) {
+    self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x08);   // mov rcx, [rax]
+    var ci: int64 := 0;
+    while (ci < self.classCount) {
+      if (self.cg_classHasVmt(ci) != 0 && self.cg_classImplementiert(ci, ifN, ifL) != 0) {
+        var cb: int64 := self.classLayouts + ci * CG_CLASS_SZ;
+        var cnp: pchar := peek64(cb) as pchar;
+        var cnl: int64 := peek64(cb + CG_PATCH_OFF_NAMEPTR);
+        self.cg_e8(0x48); self.cg_e8(0xBA);                 // mov rdx, imm64
+        var vp: int64 := self.codeLen;
+        self.cg_e64(0);
+        self.cg_addVmtPatch(vp, cnp, cnl);
+        self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xD1); // cmp rcx, rdx
+        self.cg_e8(0x75); self.cg_e8(0x07);                   // jne +7
+        self.cg_e8(0x49); self.cg_e8(0xC7); self.cg_e8(0xC0); // mov r8, 1
+        self.cg_e32(1);
+      }
+      ci += 1;
+    }
+  }
+
+  // #3639: `x as I` auf ein Interface. Erfuellt ist I, wenn die Klasse des Objekts
+  // oder eine Vorfahrin `implements I` zusagt. Eine Quelle, die I statisch
+  // erfuellt, bleibt frei. Eine Klasse OHNE VMT ist genau diese Klasse (#3609) und
+  // erfuellt I dann nicht; ein Vergleich am Objekt entfaellt. null bleibt null.
+  // `as?` liefert beim Fehltyp null. Gegenstueck: IRLower._castPruefen.
+  fn cg_emitCastIfacePruefung(ni: int64, ifN: pchar, ifL: int64) {
+    var op: int64 := self.cg_nc0(ni);
+    var src: int64 := self.cg_exprClassName(op);
+    if (self.cg_nkind(op) == CGN_NEW && (self.cg_nival(op) & 8) == 0) { src := self.cg_findClass(self.cg_nsval(op), self.cg_nslen(op)); }
+    var ohneVmt: int64 := 0;
+    if (src >= 0) {
+      var scb: int64 := self.classLayouts + src * CG_CLASS_SZ;
+      var srcIf: int64 := pIfaceHat(peek64(scb) as pchar, peek64(scb + CG_CLASS_OFF_NAMELEN));
+      // Ein Interface als Quelle hat keine Klasse mit VMT, der Implementierer dahinter schon.
+      if (srcIf == 0 && self.cg_classHasVmt(src) == 0) { ohneVmt := 1; }
+      if (srcIf != 0 && self.cg_seq(peek64(scb) as pchar, peek64(scb + CG_CLASS_OFF_NAMELEN), ifN, ifL) != 0) { return; }
+    }
+    if (src >= 0 && self.cg_classImplementiert(src, ifN, ifL) != 0) { return; }
+    self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);   // test rax, rax
+    self.cg_e8(0x0F); self.cg_e8(0x84);                     // jz .ok  (null)
+    var nullJ: int64 := self.codeLen;
+    self.cg_e32(0);
+    self.cg_e8(0x4D); self.cg_e8(0x31); self.cg_e8(0xC0);   // xor r8, r8
+    if (ohneVmt == 0) { self.cg_emitIstImplementiert(ifN, ifL); }
+    self.cg_e8(0x4D); self.cg_e8(0x85); self.cg_e8(0xC0);   // test r8, r8
+    self.cg_e8(0x0F); self.cg_e8(0x85);                     // jnz .ok
+    var okJ: int64 := self.codeLen;
+    self.cg_e32(0);
+    if (self.cg_nival(ni) == 1) {   // `as?` -- Fehltyp liefert null
       self.cg_e8(0x31); self.cg_e8(0xC0);                   // xor eax, eax
       poke32(self.code + nullJ, self.codeLen - nullJ - 4);
       poke32(self.code + okJ, self.codeLen - okJ - 4);
