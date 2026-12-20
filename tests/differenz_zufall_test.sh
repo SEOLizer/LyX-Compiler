@@ -163,11 +163,11 @@ ANZAHL="${ZUFALL_ANZAHL:-$([ "${ZUFALL_LANG:-0}" = 1 ] && echo 2000 || echo 40)}
 seq "$VON" $((VON + ANZAHL - 1)) | xargs -P"${DIFF_JOBS:-4}" -I{} bash "$0" --ein-wert {} "$TMP" | sort -n > "$TMP/erg"
 [ "$(wc -l < "$TMP/erg")" = "$ANZAHL" ] || no "nicht jeder Startwert hat ein Urteil"
 ab=0
-# "Nicht unterstuetzt" ist kein PASS: die erzeugten Programme liegen ganz in
-# der Teilmenge des Interpreters.
+# "Nicht unterstuetzt" ist kein PASS: gezaehlt, und eine Untergrenze verhindert,
+# dass ein Interpreter ohne Urteile gruen ist.
 ohne=$(grep -c 'orakel-ohne' "$TMP/erg")
 echo "--- Orakel: $((ANZAHL - ohne)) mit Urteil, $ohne ohne Urteil (nicht unterstuetzt)"
-[ "$ohne" = 0 ] || no "$ohne Programme ohne Urteil des Interpreters"
+[ $(( (ANZAHL - ohne) * 2 )) -ge "$ANZAHL" ] || no "$ohne von $ANZAHL Programmen ohne Urteil des Interpreters"
 while IFS=$' \t' read -r n urteil; do
   urteil="${urteil%$'\t'orakel-*}"
   [ "$urteil" = gleich ] && continue

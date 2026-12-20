@@ -67,28 +67,40 @@ Unterstützt:
 - `if`, `while`, `repeat`, `for` in allen Schreibweisen, `switch`, `break`, `continue`, `return`
 - Funktionen mit Rekursion (bis 2000 Ebenen)
 - Structs ohne Methoden (Wertsemantik), feste eindimensionale Felder
-- `Print`, `PrintLn`, `PrintInt`, `PrintStr`, `exit`, `panic`, `assert`
+- `Print`, `PrintLn`, `Println`, `PrintInt`, `PrintStr`, `EPrint`, `EPrintLn`,
+  `EPrintInt`, `EPrintStr`, `EPrintStrLn`, `exit`, `panic`, `assert`
 - Zeichenkettenliterale als Ausgabe
 - Verhalten nach `ebnf.md` §20.3 für Division, Index und Überlauf
 
 Nicht unterstützt (rc 120), Beispiele: `import`, Klassen, Enums, Generics,
 Tupel, `defer`, Ausnahmen, `f32`/`f64`, dynamische und mehrdimensionale Felder,
-Felder in Structs, Funktionswerte, `peek`/`poke`, `match`, benannte Argumente,
+Felder in Structs, `PrintChar`, `PrintBool`, `EPrintBool`, `PrintFloat`, `Printf`,
+Funktionswerte, `peek`/`poke`, `match`, benannte Argumente,
 Annotationen.
 
 Ebenfalls rc 120 bei undefiniertem Verhalten: Index außerhalb ohne Prüfung.
 
-## Festlegungen, zu denen `ebnf.md` schweigt
+## Grenzen des Urteils
 
-Diese Regeln sind am Erzeugnis gemessen (x86-64, arm64, riscv64). Sie sind
-keine Sprachentscheidung.
+`lyxref` übernimmt keine Regel nur deshalb, weil der Compiler so rechnet. Wo
+keine Quelle das Verhalten festlegt, endet er mit rc 120.
 
-- Vorzeichenlos rechnen `>>`, `/`, `%` und Vergleiche nur bei einer Variable
-  mit `uint`-Typ oder bei `as uintN`. Feld, Element und Aufrufergebnis rechnen
-  mit Vorzeichen. `ebnf.md` §20.1 nennt das nur für `>>`.
-- `for i := a to b` wertet `b` in jedem Durchlauf neu aus.
-- Die Zuweisung eines Felds an ein Feld teilt den Speicher. `lyxref` weist sie
-  deshalb ab, statt eine Semantik zu wählen.
+- `>>` rechnet vorzeichenlos nur bei einer Variable mit `uint`-Typ oder
+  `as uintN` (`ebnf.md` §20.1).
+- `/`, `%` und Ordnungsvergleiche rechnen auf einer solchen Variable oder
+  `as uintN` vorzeichenlos (#1352, #2655).
+- Kommt ein `uint64`-Wert mit gesetztem Bit 63 aus Feld, Element, Aufruf oder
+  Rechnung, gibt es für diese Operatoren kein Urteil.
+- Die Grenze einer `for`-Schleife darf keinen Aufruf enthalten und sich nicht
+  ändern. `ebnf.md` sagt nicht, wann sie ausgewertet wird.
+- Die Zuweisung eines Felds an ein Feld weist `lyxref` ab.
+
+**Offener Verdacht:** x86-64, arm64 und riscv64 teilen und vergleichen ein
+`uint64`-Feld vorzeichenbehaftet. Mit `s.d := 0 - 1` ergibt `s.d / 2` den
+Wert 0.
+
+Der Seed schützt das Orakel nur vor Fehlern, die neuer sind als er. Nach dem
+nächsten Verankern erbt es sie.
 
 ## Im Differenztest
 
@@ -102,7 +114,7 @@ weicht vom Interpreter ab (rc0, 0 von 6 stimmen): x86-O0=rc0+stdout ...
 
 Ohne Urteil gilt die Mehrheit der sechs Zellen. Die Datei zählt dann unter
 "ohne Urteil", nie als bestätigt. Die Zufallsprogramme müssen alle ein Urteil
-haben.
+haben oder gezählt werden; mindestens die Hälfte braucht ein Urteil.
 
 ## Ausbau
 

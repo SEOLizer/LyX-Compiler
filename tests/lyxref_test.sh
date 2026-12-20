@@ -59,8 +59,23 @@ fall "Feld als Wert (Alias)" 120 "$M" 'fn main(): int64 { var a: int64[2]; var b
 fall "Index ausserhalb ohne Pruefung" 120 "$M: undefiniert" 'fn main(): int64 { var a: int64[2]; var i: int64 := 2; return a[i]; }'
 fall "Index ausserhalb mit Pruefung" 1 'index out of bounds' 'fn main(): int64 { var a: int64[2]; var i: int64 := 2; return a[i]; }' --runtime-checks
 fall "Endlosrekursion" 120 "$M: Rekursionstiefe" 'fn f(n: int64): int64 { return f(n + 1); } fn main(): int64 { return f(0); }'
+fall "uint64-Feld teilen ohne Regel" 120 "$M: Vorzeichen" 'type S = struct { d: uint64; }; fn main(): int64 { var s: S; s.d := 0 - 1; PrintInt(s.d / 2); return 0; }'
+fall "uint64-Element vergleichen ohne Regel" 120 "$M: Vorzeichen" 'fn main(): int64 { var f: uint64[1]; f[0] := 0 - 1; if (f[0] > 1) { return 1; } return 0; }'
+fall "Aufruf in der Schleifengrenze" 120 "$M: Aufruf" 'fn g(): int64 { return 2; } fn main(): int64 { for i := 0 to g() { } return 0; }'
+fall "Schleifengrenze aendert sich" 120 "$M: Schleifengrenze" 'fn main(): int64 { var n: int64 := 2; for i := 0 to n { n := 5; } return 0; }'
 fall "Division durch null" 136 '' 'fn main(): int64 { var n: int64 := 0; return 7 / n; }'
 fall "Frontend lehnt ab" 2 'lyxref: Frontend lehnt ab' 'fn main(): int64 { return gibtesnicht; }'
+
+# x86- und arm64-Bau muessen auch auf Zufallsprogrammen bytegleich urteilen
+# (Gegenmittel gegen einen Compilerfehler im Interpreter, #3466).
+ab=0
+for n in 1 2 3 4 5 6 7 8; do
+  bash "$ROOT/tests/differenz_zufall_test.sh" --erzeuge $n > "$TMP/z.lyx"
+  lauf x86 "$TMP/z.lyx"; a=$?; mv "$TMP/out" "$TMP/out.x86"
+  lauf arm64 "$TMP/z.lyx"; b=$?
+  [ $a = $b ] && cmp -s "$TMP/out" "$TMP/out.x86" || ab=$((ab+1))
+done
+if [ $ab = 0 ]; then ok "x86 und arm64 bytegleich auf 8 Zufallsprogrammen"; else no "x86 != arm64 auf $ab Programmen"; fi
 
 echo "--- $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
