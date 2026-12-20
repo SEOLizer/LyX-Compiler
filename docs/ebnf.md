@@ -508,6 +508,31 @@ fehlendes, ueberzaehliges oder falsch getipptes Argument (#1099). Welche
 Attribute eine Wirkung haben und welche nur vermerkt werden, steht in
 Abschnitt 20.1.
 
+Zielpruefung (#3706): Ein Attribut an einer Deklaration, an der es nicht wirkt,
+ist ein Fehler (Meldung mit Attribut, Ziel und Zeile). Die Produktionen oben
+sagen, wo ein Attribut stehen darf; diese Tabelle schraenkt sie ein.
+
+| Attribut | zulaessiges Ziel |
+| --- | --- |
+| `@export` `@jni` `@operation` `@lifecycle` `@dal` | freie Funktion |
+| `@critical` | freie Funktion, Methode |
+| `@energy` `@stack_limit` | freie und geschachtelte Funktion |
+| `@wcet` `@flight_crit` | freie und geschachtelte Funktion, Methode |
+| `@integrity` | wie `@wcet`, dazu `unit` (`scrubbed`) |
+| `@capabilities` | Funktion, Methode, extern, `type X = class`, `unit`, `import` |
+| `@uses_caller_cap` | Funktion, Methode |
+| `@cap` | extern, `import` |
+| `@packed` | `struct` |
+| `@big_endian` `@little_endian` | `struct`, Feld |
+| `@volatile` `@redundant` `@align` | Variable |
+| `@description` `@author` `@copyright` `@version` | `unit`, `import`, erste Deklaration |
+| `@fastpath` | nur in der Capability-Liste |
+
+`@energy`, `@cpu`, `@io_check`, `@overflow_check`, `@bounds_check`,
+`@debug_info` und `@optimization_level` als erstes Attribut auf oberster Ebene
+sind eigene Anweisungen und gelten fuer das Folgende. In einer Attributkette
+ist von ihnen nur `@energy` an einer Funktion zulaessig.
+
 ---
 
 # 5. Declarations
