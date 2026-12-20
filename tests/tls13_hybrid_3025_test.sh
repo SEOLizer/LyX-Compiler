@@ -81,11 +81,17 @@ fn lauf(name: pchar, mS: int64, mC: int64, kaputt: int64): int64 {
   var puf: int64 := alloc(32768);
   var erg: int64 := -98;
   var chNr: int64 := 0;
+  var chZahl: int64 := 0;      // gesendete ClientHellos: 2 heisst HRR
   var runden: int64 := 0;
   while (runden < 40 && erg == -98) {
     var rcC: int64 := TlsSchritt(cl);
     if (rcC < 0) { erg := rcC; }
     var n: int64 := TlsAusgabe(cl, puf, 32768);
+    var r: int64 := 0;
+    while (r + 6 <= n) {
+      if ((peek8(puf+r) & 255) == 22 && (peek8(puf+r+5) & 255) == 1) { chZahl := chZahl + 1; }
+      r := r + 5 + (peek8(puf+r+3) & 255) * 256 + (peek8(puf+r+4) & 255);
+    }
     if (n > 0 && chNr == 0) {
       // 0x11EC, Anteilslaenge 1216 = 0x04C0
       var at: int64 := suche(puf, n, 0x11, 0xEC, 0x04, 0xC0);
@@ -114,6 +120,7 @@ fn lauf(name: pchar, mS: int64, mC: int64, kaputt: int64): int64 {
     var gleich: int64 := 0;
     if (g == 12 && (peek8(ein) & 255) == 104 && (peek8(ein+11) & 255) == 100) { gleich := 1; }
     Print(" daten "); PrintInt(gleich);
+    Print(" ch "); PrintInt(chZahl);
   }
   PrintLn("");
   TlsFrei(sv); TlsFrei(cl);
@@ -159,13 +166,13 @@ echo "rc=$?"; cat "$TMP/aus"
 PASS=0; FAIL=0
 pruefe() { if grep -qx "$1" "$TMP/aus"; then PASS=$((PASS+1)); else echo "FAIL fehlt: $1"; FAIL=$((FAIL+1)); fi; }
 pruefe "vorgabe ch-anteil-11ec 1"
-pruefe "vorgabe rc 0 gruppe 4588 4588 daten 1"
-pruefe "nur-hybrid rc 0 gruppe 4588 4588 daten 1"
+pruefe "vorgabe rc 0 gruppe 4588 4588 daten 1 ch 1"
+pruefe "nur-hybrid rc 0 gruppe 4588 4588 daten 1 ch 1"
 pruefe "klassisch ch-anteil-11ec 0"
-pruefe "klassisch rc 0 gruppe 29 29 daten 1"
-pruefe "server-klassisch rc 0 gruppe 29 29 daten 1"
+pruefe "klassisch rc 0 gruppe 29 29 daten 1 ch 1"
+pruefe "server-klassisch rc 0 gruppe 29 29 daten 1 ch 1"
 pruefe "ohne-gemeinsame rc -4"
-pruefe "hrr-p256 rc 0 gruppe 23 23 daten 1"
+pruefe "hrr-p256 rc 0 gruppe 23 23 daten 1 ch 2"
 pruefe "ek-kaputt rc -19"
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" = 0 ]

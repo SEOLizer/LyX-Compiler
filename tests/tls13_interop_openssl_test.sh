@@ -700,20 +700,24 @@ if openssl list -tls1_3 -tls-groups 2>/dev/null | grep -q X25519MLKEM768; then
     p="$(freierPort)"; PORT=$((PORT+1))
     rm -f "$TMP/fifo_h"; mkfifo "$TMP/fifo_h"
     openssl s_server -accept "$p" -cert "$TMP/certs/tlssrv.pem" -key "$TMP/certs/tlssrvkey.pem" \
-      -groups "$2" -tls1_3 -alpn http/1.1 < "$TMP/fifo_h" > "$TMP/os_h.txt" 2>&1 &
+      -groups "$2" -tls1_3 -alpn http/1.1 -msg < "$TMP/fifo_h" > "$TMP/os_h.txt" 2>&1 &
     spid=$!
     ( printf 'pong aus openssl\n'; sleep 8 ) > "$TMP/fifo_h" &
     warteAufPort "$p" 20 || echo "  HINWEIS: s_server lauscht nach 20 s nicht auf $p"
     ( ulimit -v 4000000 -c 0; timeout 25 "$TMP/cli" "$p" "$3" ) > "$TMP/cli_h.txt" 2>&1
     kill "$spid" 2>/dev/null
     ok=1
-    for m in "${@:4}"; do grep -q "$m" "$TMP/cli_h.txt" || ok=0; done
+    for m in "${@:5}"; do grep -q "$m" "$TMP/cli_h.txt" || ok=0; done
+    # ClientHellos am Server gezaehlt: 2 heisst HelloRetryRequest. 0 = egal.
+    ch="$(grep -c '^<<<.*, ClientHello' "$TMP/os_h.txt")"
+    [ "$4" = 0 ] || [ "$ch" = "$4" ] || { ok=0; echo "  ClientHellos: $ch statt $4"; }
     pruefe "$1" "$ok"
     [ "$ok" = 1 ] || echo "  lyx: $(tr '\n' ' ' < "$TMP/cli_h.txt")"
   }
-  hybClient "Client gegen s_server, Hybrid" X25519MLKEM768 ec "gruppe 4588" "antwort 17 pong aus openssl"
-  hybClient "Client gegen s_server, nur x25519: HRR" x25519 ec "gruppe 29" "antwort 17 pong aus openssl"
-  hybClient "Client nur Hybrid, s_server ohne: sauberer Fehler" x25519 hyb "FEHLER "
+  hybClient "Client gegen s_server, Hybrid" X25519MLKEM768 ec 1 "gruppe 4588" "antwort 17 pong aus openssl"
+  hybClient "Client gegen s_server, nur P-256: HRR" prime256v1 ec 2 "gruppe 23" "antwort 17 pong aus openssl"
+  hybClient "Client gegen s_server, nur x25519: ohne HRR" x25519 ec 1 "gruppe 29" "antwort 17 pong aus openssl"
+  hybClient "Client nur Hybrid, s_server ohne: sauberer Fehler" x25519 hyb 0 "FEHLER "
 else
   echo "SKIP X25519MLKEM768: openssl kennt die Gruppe nicht ($OSSLV)"
 fi
