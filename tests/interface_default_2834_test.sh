@@ -87,4 +87,6 @@ weist iface.zwei-defaults "zwei Interfaces" "$I"'type J = interface { fn D(): in
 weist iface.abstrakt-fehlt "class missing interface method 'B'" "$I"'type A = class implements I { fn x(): int64 { return 0; } };\nfn main(): int64 { return 0; }\n'
 weist iface.feld "Felder in Interfaces gibt es nicht" 'type I = interface { x: int64; };\nfn main(): int64 { return 0; }\n'
 weist iface.is-ohne-klasse "braucht eine Klasse oder ein Interface" "$I"'fn main(): int64 { var x: int64 := 1; if (x is I) { return 1; } return 0; }\n'
+# FA-8: die eingesetzte Kopie traegt keine Schranke -- laut, nicht geraten
+weist iface.wcet-ohne-schranke "hat selbst kein @wcet" "$I"'type A = class implements I { @wcet(100) fn B(): int64 { return 4; } };\n@wcet(1000)\nfn f(i: I): int64 { return i.D(); }\nfn main(): int64 { var a: A := new A(); return f(a); }\n'
 exit $FAIL
