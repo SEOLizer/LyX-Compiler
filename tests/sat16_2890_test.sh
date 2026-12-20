@@ -160,6 +160,25 @@ for Z in arm64 riscv; do
   fi
 done
 
+# Weitere Ziele mit eigener Senkung: i386 (nativ), wasm32 (node), win64 (wine).
+vergleiche() { # ziel aufruf...
+  if "$LYXC" --std-path=. --target=$1 "$T/s.lyx" -o "$T/s_$1" > "$T/c.$1" 2>&1; then
+    "${@:2}" 2>/dev/null | tr -d '\r' > "$T/$1.txt"
+    if cmp -s "$T/x86.txt" "$T/$1.txt"; then ok "$1: bytegleich zu x86"; else nok "$1: Abweichung" "$(grep -m3 FAIL "$T/$1.txt" | tr '\n' ' ')"; fi
+  else
+    nok "$1: uebersetzt nicht" "$(grep -m3 -i error "$T/c.$1" | tr '\n' ' ')"
+  fi
+}
+vergleiche linux-i386 "$T/s_linux-i386"
+if command -v node > /dev/null 2>&1; then
+  awk '/^cat > "\$TMP\/wirt.mjs"/{f=1;next} f&&/^EOF$/{exit} f' tests/wasm32_2121_test.sh > "$T/wirt.mjs"
+  # node braucht mehr Adressraum als der Deckel aus lyxc_guard zulaesst.
+  vergleiche wasm32 bash -c 'ulimit -v unlimited 2>/dev/null; exec node "$1" "$2" main' _ "$T/wirt.mjs" "$T/s_wasm32"
+else echo "SKIP wasm32: kein node"; fi
+if command -v wine > /dev/null 2>&1; then
+  vergleiche win64 env WINEDEBUG=-all timeout 120 wine "$T/s_win64"
+else echo "SKIP win64: kein wine"; fi
+
 # x86 und lyxos: der Befehl steht im Erzeugnis (66 0F ED/E9/DD/D9 C1).
 for Z in x86 lyxos; do
   if [ $Z = lyxos ]; then
