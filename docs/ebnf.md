@@ -221,7 +221,8 @@ nicht benutzbar.
 | `delete` | in Anweisungsposition, gefolgt von einem Bezeichner und `[` (#2831) | `ParseStmt`, `_isSoftKw(… "delete") && TokKind(cur+1) == TK_IDENT && TokKind(cur+2) == TK_LBRACK` |
 | `defer` | in Anweisungsposition, gefolgt von etwas, das eine Anweisung beginnen kann | `ParseStmt` |
 | `discard` | in Anweisungsposition, gefolgt von einem Bezeichner, `super` oder `new` (#3436, #3484) | `ParseStmt`, `_isSoftKw(… "discard") && TokKind(cur+1)` in `TK_IDENT`, `TK_SUPER`, `TK_NEW` |
-| `limit` | unmittelbar hinter der Bedingung eines `while` und gefolgt von `(` | `_isSoftKw(… "limit") && TokKind(cur+1) == TK_LPAREN` |
+| `limit` | am Kopf einer Schleife vor dem Rumpf (bei `repeat` hinter `until (…)`) und gefolgt von `(` | `_isSoftKw(… "limit") && TokKind(cur+1) == TK_LPAREN` |
+| `exhausted` | unmittelbar hinter einer Schleife und gefolgt von `{` (#3201) | `_isSoftKw(… "exhausted") && TokKind(cur+1) == TK_LBRACE` |
 | `range` | hinter `in` in einem `for`, sowie in `dim`/`utype` vor `LO..HI` | `Check(TK_IN) && _isSoftKw(cur+1, "range")` |
 | `step` | unmittelbar hinter der oberen Grenze einer Zaehlschleife und vor `do`/`{` (#2832) | `_parseSchrittweite`, `_isSoftKw(cur, "step")` |
 | `wraps` | wie `range`, in `dim`/`utype` vor `LO..HI`; setzt zusaetzlich Umlauf | `_isSoftKw(… "wraps")` |
@@ -1277,8 +1278,14 @@ ElseBranch          = IfStmt | Block ;
 
 WhileStmt           = "while"
                       "(" Expr ")"
-                      [ "limit" "(" ConstExpr ")" ]
-                      Block ;
+                      LoopRumpf ;
+
+LoopRumpf           = Block
+                    | LoopLimit Block [ ExhaustedBlock ] ;
+
+LoopLimit           = "limit" "(" ConstExpr ")" ;
+
+ExhaustedBlock      = "exhausted" Block ;
 
 (* limit(N) begrenzt die Zahl der DURCHLAEUFE des Rumpfes, einschliesslich:
    N sind erlaubt, N+1 bricht mit panic ab. Die Schranke wird durchgesetzt,
@@ -1286,7 +1293,17 @@ WhileStmt           = "while"
    zuzusichern, und ein ungeprueftes Versprechen sagt darueber nichts aus.
    N muss zur Uebersetzungszeit feststehen (Literal oder `con`); der Zaehler
    beginnt bei jedem EINTRITT in die Schleife neu. `limit` ist ein weiches
-   Schluesselwort, siehe Abschnitt 2.2. RepeatStmt fuehrt es nicht. (#1103) *)
+   Schluesselwort, siehe Abschnitt 2.2. (#1103)
+
+   #3201: Die Schranke gibt es an ALLEN Schleifenformen. N ist ein
+   Ganzzahlliteral oder der Name eines `con`. Mit `exhausted` entfaellt der
+   Abbruch: beginnt nach N Durchlaeufen ein weiterer, endet die Schleife und
+   der Block laeuft genau einmal. Nach `break`, `return` oder regulaerem Ende
+   laeuft er nicht; ein mit `continue` beendeter Durchlauf zaehlt. Variablen
+   des Rumpfes und die Laufvariable sind im Block nicht sichtbar; `break` und
+   `continue` darin meinen die UMGEBENDE Schleife (ohne sie: Fehler; `break`
+   darf auch einen umgebenden `switch` verlassen). `exhausted` ohne `limit`
+   ist ein Fehler, ebenso `limit(0)` an `repeat`. *)
 
 ForStmt             = ForRangeStmt
                     | ForCStyleStmt ;
@@ -1300,7 +1317,7 @@ ForRangeStmt        = "for"
                         | "in" Ident )
                       | Ident "," Ident "in" Ident )
                       [ "do" ]
-                      Block ;
+                      LoopRumpf ;
 
 DeleteStmt          = "delete" Ident "[" Expr "]" [ ";" ] ;
 
@@ -1370,7 +1387,7 @@ ForCStyleStmt       = "for"
                       [ ForStep ]
                       [ ";" ]
                       [ "do" ]
-                      Block ;
+                      LoopRumpf ;
 
 ForStep             = LValue ( "++" | "--" | ":=" Expr ) ;
 
@@ -1378,7 +1395,8 @@ RepeatStmt          = "repeat"
                       Block
                       "until"
                       "(" Expr ")"
-                      [ ";" ] ;
+                      ( [ ";" ]
+                      | LoopLimit ( [ ";" ] | ExhaustedBlock ) ) ;
 
 SwitchStmt          = "switch"
                       "(" Expr ")"
@@ -2558,7 +2576,7 @@ Einzelbefunde sind dort verlinkt.
 | Interfaces, Dispatch | 9 | Ein Aufruf ueber eine Variable vom Interface-Typ laeuft ueber die VMT und trifft die Methode der WIRKLICHEN Klasse; die implementierende Methode braucht kein `virtual`. Umgesetzt ueber Selektoren: die Namen aller in Interfaces deklarierten Methoden bekommen je einen festen Slot, den JEDE Klasse an derselben Stelle fuehrt -- nur so trifft der Aufruf, der bloss das Interface kennt, dieselbe Stelle. Mehrere Interfaces an einer Klasse, Vererbung und die Mischung mit `virtual`/`override` sind damit abgedeckt. Bis 1.0.14C wurde das Interface als gewoehnliche Klasse registriert und fuer jede seiner Methoden ein LEERER Rumpf erzeugt, der 0 zurueckgab -- genau den rief der Aufruf ueber die Schnittstelle (#1133). Was ein Interface NICHT hat: Felder, Standardimplementierungen und einen Typtest `is` gegen den Interface-Namen. |
 | Statische Pruefungen, Reichweite | 20 | Geprueft werden Namen, Stelligkeit und -- seit 1.0.14F/G -- Typen bei Initialisierung, Zuweisung, `return` und Argumenten, dazu die fehlende Rueckgabe, der doppelt vergebene Name im selben Block und die doppelt deklarierte Funktion im selben Modul. Die Typableitung kennt Literale, Variablen mit deklariertem Typ, den `as`-Cast und den Rueckgabetyp einer im selben Lauf deklarierten Funktion; alles andere (Builtins, Importiertes, Feld- und Indexzugriffe, Methodenaufrufe) gilt als unbestimmt und wird NICHT gemeldet. Zwei Muster bleiben ausdruecklich zugelassen: der `as`-Cast (er IST die Umwandlung) und die Null in einem `pchar`-Ziel (Nullzeiger). Eine Zeichenkette in einem GANZZAHL-Ziel war bis 1.0.14H ebenfalls zugelassen, weil `int64` in der stdlib durchgehend als Zeigertyp diente; das ist mit #1221 aufgeraeumt (470 Stellen in 16 Dateien tragen jetzt `pchar`), und seit 1.0.14I wird auch diese Richtung gemeldet. Arithmetik auf `pchar` bleibt ebenfalls zulaessig: `pchar` IST ein Zeiger, `peek8(src + i)` ist die uebliche zeichenweise Iteration. Die return-Pruefung ist KEINE Flussanalyse -- sie meldet nur, wenn im Rumpf gar kein Ausgang (`return`, `throw`, `panic`, `exit`) vorkommt. (#1135) |
 | `@stack_limit`, Nachweis | 4 | Die Schranke wird in BYTES angegeben und in zwei Teilen geprueft: der Codegen haelt die RAHMENGROESSE der Funktion dagegen (er kennt sie, wenn er `sub rsp, imm32` patcht), und eine Funktion mit dem Attribut darf nicht rekursiv sein -- ohne nachweisbare Aufruftiefe ist der Gesamtverbrauch unbeschraenkt. Der Aufrufgraph erkennt auch INDIREKTE Zyklen. Beides sind harte Fehler. Nicht erfasst: der Verbrauch der AUFGERUFENEN Funktionen (Summe entlang der Aufrufkette) und dynamisch angeforderter Speicher. Zu beachten: ein lokales `[N]T` mit Skalar-Elementen und hoechstens 2048 Byte Nutzlast, das die Funktion nicht verlassen kann (nur `v[i]`, `len(v)`, `dispose v`; kein Argument, keine Rueckgabe, keine Zuweisung, kein `@`, kein Lambda), liegt nach 1.3.5G (#3202) im Rahmen und zaehlt hier mit. Jedes andere Array (gross, `array<T>`, entkommend, mehrdimensional, Struct-Elemente) bekommt weiterhin einen Heap-Block; der Slot haelt den Zeiger, der Rahmen waechst nur um 8 Byte je Variable. Der Heap-Block geht mit `dispose v;` zurueck (munmap, nicht auf win64) und seit #3387 auch OHNE `dispose` am Ende des Blocks, wenn das Array den Rahmen nicht verlaesst (zusaetzlich zu den obigen Formen sind `push(v, x)` und `pop(v)` erlaubt). Bis 1.0.14J war das Attribut ein blosser Vermerk (#1099, #1138). |
-| `@wcet`, Nachweis | 4 | Die Schranke zaehlt ITERATIONEN, nicht Zyklen: eine Zyklenzahl braeuchte ein Mikroarchitekturmodell, jede Zahl in einer Kostentabelle waere erfunden und damit ein Beweisanschein. Gezaehlt wird kumulativ -- eine Schleife mit Schranke B, in deren Rumpf I Iterationen stecken, traegt B * (1 + I) bei; zwei geschachtelte Zehnerschleifen ergeben 110. Abzaehlbar sind `for ... to`/`downto` und `for i in a..b` mit literalen Grenzen, `for i in range(A, B)`, `while (c) limit(N)` (§12) und `while (i < C)` mit literalem Startwert des Zaehlers, konstanter Grenze und GENAU EINER Fortschaltung `i := i + K`, K > 0. Alles andere ist in einer `@wcet`-Funktion ein harter FEHLER, kein stiller Durchlass: berechnete Schleifengrenzen, `repeat/until`, das C-artige `for`, Rekursion (auch indirekt, ueber den Aufrufgraphen) und der Aufruf einer Funktion ohne eigene Schranke. Traegt der Gerufene selbst ein `@wcet`, geht dessen N in die Summe ein. Kostenfrei sind allein die Speicher-Builtins `peek8/16/32/64`, `poke8/16/32/64` und `exit` -- sie erzeugen geradlinigen Code; die Liste steht in `src/frontend/wcet.lyx`. Importierte Funktionen liegen nicht vor und sind damit nicht nachweisbar, `PrintLn` eingeschlossen. Gilt auch fuer METHODEN. Bis 1.0.14K war das Attribut ein blosser Vermerk (#1099, #1139). |
+| `@wcet`, Nachweis | 4 | Die Schranke zaehlt ITERATIONEN, nicht Zyklen: eine Zyklenzahl braeuchte ein Mikroarchitekturmodell, jede Zahl in einer Kostentabelle waere erfunden und damit ein Beweisanschein. Gezaehlt wird kumulativ -- eine Schleife mit Schranke B, in deren Rumpf I Iterationen stecken, traegt B * (1 + I) bei; zwei geschachtelte Zehnerschleifen ergeben 110. Abzaehlbar sind `for ... to`/`downto` und `for i in a..b` mit literalen Grenzen, `for i in range(A, B)`, jede Schleife mit `limit(N)` (§12; gezaehlt N * (1 + I) + E, E = Iterationen im `exhausted`-Block, #3201) und `while (i < C)` mit literalem Startwert des Zaehlers, konstanter Grenze und GENAU EINER Fortschaltung `i := i + K`, K > 0. Alles andere ist in einer `@wcet`-Funktion ein harter FEHLER, kein stiller Durchlass: ohne `limit`: berechnete Schleifengrenzen, `repeat/until`, das C-artige `for`; ausserdem Rekursion (auch indirekt, ueber den Aufrufgraphen) und der Aufruf einer Funktion ohne eigene Schranke. Traegt der Gerufene selbst ein `@wcet`, geht dessen N in die Summe ein. Kostenfrei sind allein die Speicher-Builtins `peek8/16/32/64`, `poke8/16/32/64` und `exit` -- sie erzeugen geradlinigen Code; die Liste steht in `src/frontend/wcet.lyx`. Importierte Funktionen liegen nicht vor und sind damit nicht nachweisbar, `PrintLn` eingeschlossen. Gilt auch fuer METHODEN. Bis 1.0.14K war das Attribut ein blosser Vermerk (#1099, #1139). |
 | `@flight_crit`, Wirkung | 4 | Schaltet die SSE-Ausnahmen fuer *invalid* (MXCSR-Bit 7) und *divide-by-zero* (Bit 9) frei: der Prolog der annotierten Funktion sichert MXCSR und loescht die beiden Masken, der Epilog schreibt den alten Wert zurueck. Eine entstehende NaN und eine Division durch Null loesen damit SIGFPE aus statt still weiterzulaufen; eine Inf aus einem UEBERLAUF dagegen NICHT -- sie setzt Bit 10, und das bleibt maskiert (#2929: bis 1.3.3B sagte dieser Satz "NaN oder Inf" zu und widersprach damit dem Nachsatz im selben Absatz; gemessen gab `1.0e300 * 1.0e300` unter dem Attribut `inf` und Exit 0, waehrend `1.0 / 0.0` mit 134 endete); der Compiler gibt den passenden Handler mit (`__lyx_fc_handler`, eingehaengt in `main`), der `panic: FPU-Ausnahme (NaN/Inf oder Division durch 0) unter @flight_crit in \`NAME\`` meldet und mit 134 endet. Steht beim Eintritt KEINE `@flight_crit`-Funktion auf dem Stapel (der Handler haengt an `main` und faengt jeden SIGFPE des Programms), lautet die Meldung ohne Attributnennung `panic: FPU-Ausnahme (NaN/Inf oder Division durch 0)` -- bis 1.3.3B nannte sie `@flight_crit` mit leerem Namen (#2929). **Reichweite: dynamisch.** MXCSR ist THREAD-Zustand -- ab dem Eintritt gilt der Trap auch fuer alles, was die Funktion RUFT, bis sie zurueckkehrt; ein Maskieren vor jedem Aufruf wuerde die Zusage an der ersten Funktionsgrenze enden lassen. Gilt auch fuer METHODEN. Nicht erfasst: Ueberlauf (Bit 10), Unterlauf (Bit 11) und Ungenauigkeit (Bit 12) bleiben maskiert -- zugesagt sind NaN und Inf, nicht jede IEEE-Ausnahme. Ganzzahlige Division durch 0 (#DE) loest denselben SIGFPE aus und wird vom Handler mitgemeldet; deshalb nennt der Text beide Anlaesse. Bis 1.0.14L war das Attribut ein blosser Vermerk (#1099, #1140). |
 | `@redundant`, Reichweite und Pruefung | 4 | Die Variable wird DREIFACH abgelegt (TMR): drei Zellen hintereinander, Lesen ueber die Mehrheitsentscheidung, Schreiben in alle drei. Der Voter HEILT dabei die Minderheit -- eine verfaelschte Kopie wird ueberstimmt und korrigiert. Gilt seit 1.0.15A auch fuer GLOBALE Variablen (drei Datenzellen im Abstand 4096 Byte, Anfangswert in allen dreien; #2916); bis dahin wirkte das Attribut auf Modulebene gar nicht: acht Byte, kein Voter, kein Hinweis (#1141). Die Adresse-von-Form `@x` liefert die Adresse EINER Kopie und umgeht damit den Voter; ein Schreibzugriff darueber geht beim naechsten Mehrheitsentscheid verloren. Das wird gemeldet -- unter `--verify-tmr` als Fehler, sonst als Warnung. `--verify-tmr` druckt ausserdem die Bilanz (Variablen, gevotete Lesezugriffe, dreifache Schreibzugriffe, Umgehungen) und schlaegt mit Exit 1 fehl, sobald ein Zugriff am Voter vorbeigeht; eine Bilanz ohne Fehlschlag waere nur ein Bericht. Ausdruecklich NICHT zugesagt (#2916): Lokale Kopien liegen im Rahmen weiterhin direkt hintereinander (rbp-16, rbp-8, rbp+0); ein Speicherdefekt, der zwei benachbarte Bytes trifft, kann dort zwei Kopien zugleich verfaelschen. Eine Trennung wuerde die Rahmengroesse aendern, die `@stack_limit` zusagt. `is_tmr(x)` (#2909): eine Konstante zur Uebersetzungszeit, 1 fuer eine @redundant-Variable, sonst 0; x muss ein Bezeichner sein, ein Ausdruck wird laut abgelehnt. `tmr_upgrade(x);` (#2909) macht eine lokale skalare Variable nachtraeglich zu @redundant: eine Anweisung auf Oberebene des Funktionsrumpfs, nur x86-64, nicht in Schleife oder Zweig, nicht bei `@x` auf die Variable. Ab dieser Stelle liegen drei Kopien im Rahmen, der alte Platz ist durch den Namen nicht mehr erreichbar. Sprachregel (#3487): `tmr_upgrade` wirkt nur auf lokale Variablen. Eine globale Variable ist fuer alle Funktionen von Anfang an sichtbar; sie wird deshalb mit `@redundant` deklariert, sonst wird der Aufruf abgelehnt. Die Pruefung ungeschuetzter Weitergabe ist unter `--verify-tmr` umgesetzt (#2909 Abnahme 3, ohne Typattribut): `return k;` und jeder Aufruf mit dem blossen Namen als Argument sind ein Fehler mit Quellzeile (Exit 1); `is_tmr` und `tmr_upgrade` sind ausgenommen. Ohne den Schalter wird nichts davon geprueft. `TmrGekippt()` (#2911): Anzahl der globalen @redundant-Variablen mit abweichenden Kopien, nur lesend (keine Heilung, kein Zaehler); nur x86, auf arm64/riscv laut abgelehnt. |
 | Binaere Operatoren, Typen | 15 | Die Operanden von `+ - * / %` und `^ & \| << >>` werden auf ihre Typen geprueft: `bool` ist dort keine Ganzzahl (`true + 1` ergab 2) und `pchar` kein Rechenwert (`"abc" * 2`). Die Meldung nennt den Operator und beide Typen. ZUGELASSEN bleibt, was die Sprache umgesetzt hat: die VERKETTUNG `pchar + pchar` (der Codegen emittiert dafuer StrConcat), die ZEIGERARITHMETIK `pchar + int64` und `pchar - int64` (auch `int64 + pchar`; `peek8(src + i)` steht im Bestand an 807 Stellen) und die BOOLESCHE ALGEBRA `^`, `&`, `\|` auf zwei Wahrheitswerten. Geurteilt wird nur, wenn BEIDE Typen bestimmt sind. Vergleiche bleiben unberuehrt. (#1143) |

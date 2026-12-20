@@ -832,6 +832,12 @@ pub type Parser = class {
   deklCap:    int64;
   mapopsNoetig: int64;   // synthetisches `import std.mapops`
   elseIfDepth: int64;
+  // #3201: Verschachtelung fuer break/continue im `exhausted`-Block und
+  // laufende Nummer der erzeugten Zaehler.
+  schleifenTiefe: int64;
+  switchTiefe:    int64;
+  exOhneSchleife: int64;
+  limNummer:      int64;
 
   // #2134: generische TYPEN (`type Box<T> = class {...}`). Instanziiert wird
   // hier im Parser, am Ende von Parse(): je Typargument-Kombination eine Kopie
@@ -3983,12 +3989,23 @@ pub type Parser = class {
     if (k == TK_WHILE)  { return self._parseWhile(); }
     if (k == TK_FOR)    { return self._parseFor(); }
     if (k == TK_REPEAT) { return self._parseRepeatUntil(); }
-    if (k == TK_SWITCH) { return self._parseSwitch(); }
+    if (k == TK_SWITCH) {
+      self.switchTiefe += 1;
+      var swn: int64 := self._parseSwitch();
+      self.switchTiefe -= 1;
+      return swn;
+    }
     if (k == TK_BREAK)  {
+      if (self.exOhneSchleife != 0 && self.schleifenTiefe == 0 && self.switchTiefe == 0) {
+        self._err("`break` im exhausted-Block ohne umgebende Schleife (#3201)"c);
+      }
       self.Advance(); self.Match(TK_SEMI);
       return self._alloc(NK_BREAK, ti);
     }
     if (k == TK_CONTINUE)  {
+      if (self.exOhneSchleife != 0 && self.schleifenTiefe == 0) {
+        self._err("`continue` im exhausted-Block ohne umgebende Schleife (#3201)"c);
+      }
       self.Advance(); self.Match(TK_SEMI);
       return self._alloc(NK_CONTINUE, ti);
     }
@@ -4261,19 +4278,160 @@ pub type Parser = class {
     var n: int64 := self._alloc(NK_WHILE, ti);
     // ParseExpr handles both "while cond {" and "while (cond) {" via ParsePrimary
     self._sc0(n, self.ParseExpr());
-    // #1103: `while (c) limit(N) { ... }` (ebnf.md §12, WhileStmt).
-    //
-    // `limit` ist ein WEICHES Schluesselwort -- §2.1 haelt ausdruecklich fest,
-    // dass es als Bezeichner verwendbar bleibt. Es zaehlt nur an dieser einen
-    // Stelle: unmittelbar hinter der Bedingung und vor dem Block, gefolgt von
-    // einer Klammer. `var limit: int64 := 3;` bleibt damit unberuehrt.
-    if (self._isSoftKw(self.cur, "limit"c) != 0 && self.TokKind(self.cur + 1) == TK_LPAREN) {
-      self.Advance();          // 'limit'
-      self.Expect(TK_LPAREN);
-      self._sc2(n, self.ParseExpr());
-      self.Expect(TK_RPAREN);
+    var lim: int64 := self._parseLimit();
+    var body: int64 := self._schleifenRumpf();
+    return self._schrankeFertig(n, ti, body, lim);
+  }
+
+  // #1103: `limit(N)` (ebnf.md §12, LoopLimit). `limit` ist ein WEICHES
+  // Schluesselwort -- §2.1 haelt fest, dass es als Bezeichner verwendbar
+  // bleibt. Es zaehlt nur unmittelbar am Schleifenkopf und gefolgt von einer
+  // Klammer. -1 = keine Schranke.
+  fn _parseLimit(): int64 {
+    if (self._isSoftKw(self.cur, "limit"c) == 0 || self.TokKind(self.cur + 1) != TK_LPAREN) {
+      return 0 - 1;
     }
-    self._sc1(n, self.ParseBlock());
+    self.Advance();          // 'limit'
+    self.Expect(TK_LPAREN);
+    var e: int64 := self.ParseExpr();
+    self.Expect(TK_RPAREN);
+    // Literal oder Bezeichner; dass der Bezeichner ein `con` ist, prueft sema.
+    if (e >= 0 && self.NKind(e) != NK_LIT_INT && self.NKind(e) != NK_IDENT) {
+      self._err("limit(N) verlangt eine Konstante (Ganzzahlliteral oder `con`)"c);
+      return 0 - 1;
+    }
+    return e;
+  }
+
+  fn _schleifenRumpf(): int64 {
+    self.schleifenTiefe += 1;
+    var b: int64 := self.ParseBlock();
+    self.schleifenTiefe -= 1;
+    return b;
+  }
+
+  // #3201: Schranke und `exhausted` werden hier in vorhandene Konstrukte
+  // aufgeloest -- damit gelten sie auf jedem Ziel gleich, ohne eigenen Codegen:
+  //
+  //   { var __limK: int64 := 0;
+  //     SCHLEIFE { __limK := __limK + 1; if (__limK > N) { break; } RUMPF }
+  //     if (__limK > N) { E } }
+  //
+  // Ohne `exhausted` steht statt `break` der Abbruch mit Meldung. `while ...
+  // limit(N)` ohne `exhausted` bleibt der bisherige Weg (c2, Codegen).
+  // Der umschliessende Block traegt iVal = 1 (bzw. 2 bei repeat) und in c1 N:
+  // sema prueft daran die Konstante, wcet zaehlt daran die Schranke.
+  fn _schrankeFertig(loop: int64, ti: int64, body: int64, lim: int64): int64 {
+    var art: int64 := self.NKind(loop);
+    var hatEx: int64 := 0;
+    if (self._isSoftKw(self.cur, "exhausted"c) != 0 && self.TokKind(self.cur + 1) == TK_LBRACE) { hatEx := 1; }
+    if (hatEx != 0 && lim < 0) {
+      self._err("`exhausted` verlangt eine Schranke `limit(N)` (#3201)"c);
+    }
+    if (lim < 0 || (hatEx == 0 && art == NK_WHILE)) {
+      if (art == NK_WHILE) { self._sc2(loop, lim); }
+      self._rumpfSetzen(loop, body);
+      if (hatEx != 0) { self.Advance(); var weg: int64 := self.ParseBlock(); }
+      return loop;
+    }
+    if (art == NK_REPEAT_UNTIL && self.NKind(lim) == NK_LIT_INT && self.NIVal(lim) == 0) {
+      self._err("limit(0) an repeat: der Rumpf laeuft mindestens einmal (#3201)"c);
+    }
+    self.limNummer += 1;
+    var nm: pchar := StrConcat("__lim"c, IntToStr(self.limNummer));
+    var aus: int64 := 0 - 1;
+    if (hatEx != 0) {
+      aus := self._alloc(NK_BREAK, ti);
+    } else {
+      // Dieselbe Meldung wie cg_emitLimitCheck / ir_lower an `while`.
+      var txt: pchar := StrConcat("\"Schleifenschranke ueberschritten: limit("c, self._limText(lim));
+      txt := StrConcat(txt, ")\\n\""c);
+      var s: int64 := self._alloc(NK_LIT_STR, ti);
+      self._ssv(s, (txt as int64) - (self.src as int64), StrLen(txt));
+      aus := self._alloc(NK_PANIC, ti);
+      self._sc0(aus, s);
+    }
+    var inc: int64 := self._alloc(NK_ASSIGN, ti);
+    self._sc0(inc, self._synName(nm, ti));
+    var eins: int64 := self._alloc(NK_LIT_INT, ti);
+    self._siv(eins, 1);
+    var sum: int64 := self._alloc(NK_BINOP, ti);
+    self._siv(sum, TK_PLUS);
+    self._sc0(sum, self._synName(nm, ti));
+    self._sc1(sum, eins);
+    self._sc1(inc, sum);
+    var guard: int64 := self._synIf(nm, lim, self._synBlock(aus, 0 - 1, 0 - 1, ti), ti);
+    self._rumpfSetzen(loop, self._synBlock(inc, guard, body, ti));
+
+    var decl: int64 := self._alloc(NK_VAR_DECL, ti);
+    self._ssv(decl, (nm as int64) - (self.src as int64), StrLen(nm));
+    var tn: int64 := self._alloc(NK_TYPE_NAME, ti);
+    var i64n: pchar := "int64"c;
+    self._ssv(tn, (i64n as int64) - (self.src as int64), 5);
+    self._sc0(decl, tn);
+    var null0: int64 := self._alloc(NK_LIT_INT, ti);
+    self._siv(null0, 0);
+    self._sc1(decl, null0);
+
+    var nach: int64 := 0 - 1;
+    if (hatEx != 0) {
+      self.Advance();          // 'exhausted'
+      var alt: int64 := self.exOhneSchleife;
+      if (self.schleifenTiefe == 0) { self.exOhneSchleife := 1; }
+      var e: int64 := self.ParseBlock();
+      self.exOhneSchleife := alt;
+      nach := self._synIf(nm, lim, e, ti);
+    }
+    var w: int64 := self._synBlock(decl, loop, nach, ti);
+    if (art == NK_REPEAT_UNTIL) { self._siv(w, 2); } else { self._siv(w, 1); }
+    self._sc1(w, self._synGrenze(lim, ti));
+    return w;
+  }
+
+  fn _rumpfSetzen(loop: int64, body: int64) {
+    var art: int64 := self.NKind(loop);
+    if (art == NK_WHILE) { self._sc1(loop, body); }
+    else if (art == NK_FOR || art == NK_FOR_RANGE) { self._sc2(loop, body); }
+    else if (art == NK_FOR_C) { self._sc3(loop, body); }
+    else { self._sc0(loop, body); }   // repeat
+  }
+
+  fn _synName(nm: pchar, ti: int64): int64 {
+    var n: int64 := self._alloc(NK_IDENT, ti);
+    self._ssv(n, (nm as int64) - (self.src as int64), StrLen(nm));
+    return n;
+  }
+
+  // Eigene Kopie der Schranke: derselbe Knoten darf nicht an zwei Eltern haengen.
+  fn _synGrenze(lim: int64, ti: int64): int64 {
+    var n: int64 := self._alloc(self.NKind(lim), ti);
+    self._siv(n, self.NIVal(lim));
+    self._ssv(n, (self.NSVal(lim) as int64) - (self.src as int64), self.NSLen(lim));
+    return n;
+  }
+
+  fn _limText(lim: int64): pchar {
+    if (self.NKind(lim) == NK_LIT_INT) { return IntToStr(self.NIVal(lim)); }
+    return StrSub(self.NSVal(lim), 0, self.NSLen(lim));
+  }
+
+  // if (nm > N) { then }
+  fn _synIf(nm: pchar, lim: int64, then: int64, ti: int64): int64 {
+    var c: int64 := self._alloc(NK_BINOP, ti);
+    self._siv(c, TK_GT);
+    self._sc0(c, self._synName(nm, ti));
+    self._sc1(c, self._synGrenze(lim, ti));
+    var n: int64 := self._alloc(NK_IF, ti);
+    self._sc0(n, c);
+    self._sc1(n, then);
+    return n;
+  }
+
+  fn _synBlock(a: int64, b: int64, c: int64, ti: int64): int64 {
+    var n: int64 := self._alloc(NK_BLOCK, ti);
+    self._sc0(n, a);
+    if (b >= 0) { self._sn(a, b); }
+    if (c >= 0) { self._sn(b, c); }
     return n;
   }
 
@@ -4281,20 +4439,12 @@ pub type Parser = class {
     var ti: int64 := self.cur;
     self.Advance();  // consume 'repeat'
     var n: int64 := self._alloc(NK_REPEAT_UNTIL, ti);
-    self._sc0(n, self.ParseBlock());  // body
+    var body: int64 := self._schleifenRumpf();
     self.Expect(TK_UNTIL);
     self._sc1(n, self.ParseExpr());
-    // #1103: `limit(N)` gibt es nur an `while` (ebnf.md §12; RepeatStmt fuehrt
-    // es nicht). Hier stand sonst ein Bezeichner in Ausdrucksposition, und die
-    // Meldung lautete "undefined function 'limit'" -- sie nannte die Ursache
-    // nicht.
-    if (self._isSoftKw(self.cur, "limit"c) != 0 && self.TokKind(self.cur + 1) == TK_LPAREN) {
-      self._err("limit(N) gibt es nur an while, nicht an repeat/until"c);
-      self._err("  geschrieben wird: while (bedingung) limit(N) { ... }"c);
-      return n;
-    }
-    self.Match(TK_SEMI);
-    return n;
+    var lim: int64 := self._parseLimit();   // #3201
+    if (self._isSoftKw(self.cur, "exhausted"c) == 0) { self.Match(TK_SEMI); }
+    return self._schrankeFertig(n, ti, body, lim);
   }
 
   // ------------------------------------------------------------------
@@ -4583,7 +4733,8 @@ pub type Parser = class {
       if (self.Match(TK_COMMA) != 0) { arg1 := self.ParseExpr(); }
       self.Expect(TK_RPAREN);
       self.Match(TK_DO);
-      var body: int64 := self.ParseBlock();
+      var rlim: int64 := self._parseLimit();
+      var body: int64 := self._schleifenRumpf();
       var rn: int64 := self._alloc(NK_FOR_RANGE, ti);
       self._ssv(rn, self._tokOff(varTok), self._tokLen(varTok));
       if (arg1 >= 0) {
@@ -4595,8 +4746,7 @@ pub type Parser = class {
         self._sc0(rn, zero);   // start = 0
         self._sc1(rn, arg0);   // stop = n (exclusive)
       }
-      self._sc2(rn, body);
-      return rn;
+      return self._schrankeFertig(rn, ti, body, rlim);
     }
 
     // #1129: for i in a..b { }  — dieselbe Schleife wie `for i := a to b`,
@@ -4636,15 +4786,15 @@ pub type Parser = class {
       }
       var inStep: int64 := self._parseSchrittweite();
       self.Match(TK_DO);
-      var inBody: int64 := self.ParseBlock();
+      var inLim: int64 := self._parseLimit();
+      var inBody: int64 := self._schleifenRumpf();
       var fn2: int64 := self._alloc(NK_FOR, ti);
       self._ssv(fn2, self._tokOff(varTok), self._tokLen(varTok));
       self._sc0(fn2, inLo);
       self._siv(fn2, inDir);
       self._sc1(fn2, inHi);
-      self._sc2(fn2, inBody);
       self._sc3(fn2, inStep);
-      return fn2;
+      return self._schrankeFertig(fn2, ti, inBody, inLim);
     }
 
     self.Expect(TK_ASSIGN);
@@ -4665,8 +4815,9 @@ pub type Parser = class {
         self._sc2(n, self.ParseStmt());
       }
       self.Match(TK_DO);
-      self._sc3(n, self.ParseBlock());
-      return n;
+      var cLim: int64 := self._parseLimit();
+      var cBody: int64 := self._schleifenRumpf();
+      return self._schrankeFertig(n, ti, cBody, cLim);
     }
 
     // Range-based: for i := start to/downto end [step K] [do] { }
@@ -4679,8 +4830,9 @@ pub type Parser = class {
     self._sc1(n, self.ParseExpr());
     self._sc3(n, self._parseSchrittweite());   // #2832
     self.Match(TK_DO);
-    self._sc2(n, self.ParseBlock());
-    return n;
+    var fLim: int64 := self._parseLimit();
+    var fBody: int64 := self._schleifenRumpf();
+    return self._schrankeFertig(n, ti, fBody, fLim);
   }
 
   // #2832: `step K` hinter dem Bereich einer Zaehlschleife. `step` ist ein
