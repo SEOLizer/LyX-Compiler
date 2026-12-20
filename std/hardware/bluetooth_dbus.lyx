@@ -150,6 +150,25 @@ fn _dbus_stapel_hole(fd: int64, buf: int64, cap: int64): int64 {
   return n;
 }
 
+// D-Bus begrenzt Nachrichten auf 128 MiB (Spezifikation); darueber ist der Strom verloren.
+con _DBUS_MAX_NACHRICHT: int64 := 134217728;
+
+// Liest count Bytes vom Socket und verwirft sie. 0 wenn alles gelesen, -1 bei Verbindungsende.
+fn _dbus_verwirf(fd: int64, cap: int64, count: int64): int64 {
+  var scr: int64 := alloc(cap);   // eigener Zwischenpuffer: der Kopf in buf bleibt erhalten
+  if (scr == 0) { return -1; }
+  var rest: int64 := count;
+  var rc: int64 := 0;
+  while (rest > 0) {
+    var take: int64 := rest;
+    if (take > cap) { take := cap; }
+    if (_dbus_lese_genau(fd, scr, take) != take) { rc := -1; break; }
+    rest := rest - take;
+  }
+  free(scr, cap);
+  return rc;
+}
+
 // Liest GENAU EINE D-Bus-Nachricht vom Socket nach buf: erst den 16-Byte-Kopf, dann den Rest
 // laut Feldlaenge und Body-Laenge. Rueckgabe: Gesamtlaenge; -1 bei Verbindungsende, Fehler
 // oder wenn die Nachricht nicht in cap passt. Ein Stream-Socket kann Kopf und Rest getrennt
@@ -162,7 +181,13 @@ fn _dbus_lese_roh(fd: int64, buf: int64, cap: int64): int64 {
   var bl: int64 := peek8(buf + 4) | (peek8(buf + 5) << 8) |
                     (peek8(buf + 6) << 16) | (peek8(buf + 7) << 24);
   var total: int64 := _dbus_align8(16 + fl) + bl;
-  if (total < 16 || total > cap) { return -1; }
+  if (total < 16 || total > _DBUS_MAX_NACHRICHT) { return -1; }   // Protokollfehler: Strom verloren
+  if (total > cap) {
+    // #3629: zu gross fuer den Puffer. Die Nachricht wird ganz gelesen und verworfen, sonst
+    // beginnt die naechste Leseoperation mitten in ihr und der Strom ist verloren.
+    if (_dbus_verwirf(fd, cap, total - 16) != 0) { return -1; }
+    return -2;
+  }
   if (_dbus_lese_genau(fd, buf + 16, total - 16) != total - 16) { return -1; }
   return total;
 }
@@ -174,17 +199,69 @@ pub fn DbusLeseNachricht(fd: int64, buf: int64, cap: int64): int64 {
   return _dbus_lese_roh(fd, buf, cap);
 }
 
+// #3629: REPLY_SERIAL (Feldcode 5, Typ u) aus den Kopffeldern der Nachricht in buf (n Bytes).
+// Rueckgabe: der Wert; -1 wenn das Feld fehlt oder ein Feldtyp unbekannt ist (dann passt
+// keine Antwort). Feldtypen: u (uint32), s/o (String), g (Signatur) -- mehr braucht der
+// Bestand nicht; ein anderer Typ ist ein Fehler und darf keine Antwort bestaetigen.
+fn _dbus_reply_serial(buf: int64, n: int64): int64 {
+  var fl: int64 := peek8(buf + 12) | (peek8(buf + 13) << 8) |
+                    (peek8(buf + 14) << 16) | (peek8(buf + 15) << 24);
+  var end: int64 := 16 + fl;
+  if (end > n) { return -1; }
+  var p: int64 := 16;
+  while (p < end) {
+    p := _dbus_align8(p);
+    if (p >= end) { return -1; }
+    var code: int64 := peek8(buf + p);
+    var sl: int64 := peek8(buf + p + 1);      // Laenge der Signatur des VARIANT
+    var t: int64 := peek8(buf + p + 2);       // Typzeichen der Signatur
+    var v: int64 := p + 2 + sl + 1;           // Wertbeginn (Signatur + NUL uebersprungen)
+    if (t == 117) {                           // u
+      v := _dbus_align4(v);
+      if (code == DBUS_HDR_REPLY_SERIAL) {
+        return peek8(buf + v) | (peek8(buf + v + 1) << 8) |
+               (peek8(buf + v + 2) << 16) | (peek8(buf + v + 3) << 24);
+      }
+      p := v + 4;
+    } else if (t == 115 || t == 111) {        // s, o: uint32-Laenge, Bytes, NUL
+      v := _dbus_align4(v);
+      var len: int64 := peek8(buf + v) | (peek8(buf + v + 1) << 8) |
+                        (peek8(buf + v + 2) << 16) | (peek8(buf + v + 3) << 24);
+      p := v + 4 + len + 1;
+    } else if (t == 103) {                    // g: Laenge 1 Byte, Bytes, NUL
+      p := v + peek8(buf + v) + 2;
+    } else {
+      return -1;
+    }
+  }
+  return -1;
+}
+
 // Liest bis zur naechsten Antwort (METHOD_RETURN oder ERROR). Aufrufe werden auf den Stapel
 // gelegt, Signale verworfen (sie sind keine Antwort auf den eigenen Aufruf; #3622: ein
 // NameAcquired-Signal wurde als Antwort auf RegisterAdvertisement gelesen).
-// Rueckgabe: Gesamtlaenge der Antwort in buf (Typ in buf+1); -1 bei Fehler.
-pub fn DbusLeseAntwort(fd: int64, buf: int64, cap: int64): int64 {
+// #3629: nur die Antwort auf den eigenen Aufruf (REPLY_SERIAL == serial) zaehlt. Eine
+// Antwort mit fremder Seriennummer ist ein Rest eines frueheren Aufrufs und wird verworfen.
+// Rueckgabe: Gesamtlaenge der Antwort in buf (Typ in buf+1); -1 bei Fehler; -2, wenn eine
+// Nachricht zu gross fuer cap war (verworfen, der Strom bleibt intakt).
+pub fn DbusLeseAntwort(fd: int64, buf: int64, cap: int64, serial: int64): int64 {
   var n: int64 := _dbus_lese_roh(fd, buf, cap);
-  while (n >= 16 && peek8(buf + 1) != DBUS_TYPE_METHOD_RETURN && peek8(buf + 1) != DBUS_TYPE_ERROR) {
-    if (peek8(buf + 1) == DBUS_TYPE_METHOD_CALL) {
-      if (_dbus_stapel_lege(fd, buf, n) != 0) { return -1; }
+  while (n >= 16 || n == -2) {
+    if (n == -2) {
+      // Verworfen (zu gross). Ein Signal ist keine Antwort: weiterlesen. Anderes laut melden,
+      // denn eine verworfene Antwort oder ein Aufruf koennte die eigene Antwort gewesen sein.
+      if (peek8(buf + 1) != DBUS_TYPE_SIGNAL) { return -2; }
+      n := _dbus_lese_roh(fd, buf, cap);
+    } else {
+      var t: int64 := peek8(buf + 1);
+      if ((t == DBUS_TYPE_METHOD_RETURN || t == DBUS_TYPE_ERROR) && _dbus_reply_serial(buf, n) == serial) {
+        return n;
+      }
+      if (t == DBUS_TYPE_METHOD_CALL) {
+        if (_dbus_stapel_lege(fd, buf, n) != 0) { return -1; }
+      }
+      n := _dbus_lese_roh(fd, buf, cap);
     }
-    n := _dbus_lese_roh(fd, buf, cap);
   }
   return n;
 }
@@ -347,10 +424,10 @@ pub fn BlueZCallObjArg(fd: int64, serial: int64,
   sys_write(fd, msg, p);
   free(msg, 512);
 
-  var rsp: int64 := alloc(512);
+  var rsp: int64 := alloc(4096);   // #3629: so gross wie der Lesepuffer
   if (rsp == 0) { return 0; }
-  var t: int64 := _dbus_recv_reply(fd, rsp, 512, 0, 0);
-  free(rsp, 512);
+  var t: int64 := _dbus_recv_reply(fd, rsp, 4096, 0, 0, serial);
+  free(rsp, 4096);
   return t;
 }
 
@@ -360,8 +437,8 @@ pub fn BlueZCallObjArg(fd: int64, serial: int64,
 // Schreibt den Body in outBody (optional) und dessen Länge in outBodyLen
 // ============================================================================
 fn _dbus_recv_reply(fd: int64, buf: int64, maxLen: int64,
-                    outBody: int64, outBodyLen: int64): int64 {
-  var n: int64 := DbusLeseAntwort(fd, buf, maxLen);
+                    outBody: int64, outBodyLen: int64, serial: int64): int64 {
+  var n: int64 := DbusLeseAntwort(fd, buf, maxLen, serial);
   if (n < 16) { return 0; }
 
   var msgType: int64 := peek8(buf + 1);
@@ -498,7 +575,7 @@ fn _dbus_hello(fd: int64, nameBuf: int64): int64 {
   sys_write(fd, msgBuf, msgLen);
 
   // Antwort lesen: METHOD_RETURN mit String-Body (unser Bus-Name)
-  var rspBuf: int64 := alloc(512);
+  var rspBuf: int64 := alloc(4096);   // #3629
   var rspLen: int64 := 0;
   if (rspBuf != 0) {
     var rspBodyBuf: int64 := alloc(64);
@@ -506,7 +583,7 @@ fn _dbus_hello(fd: int64, nameBuf: int64): int64 {
     var rspBodyLen: int64 := alloc(8);
     if (rspBodyBuf != 0 && rspBodyLen != 0) {
       poke64(rspBodyLen, 0);
-      var msgType: int64 := _dbus_recv_reply(fd, rspBuf, 512, rspBodyBuf, rspBodyLen);
+      var msgType: int64 := _dbus_recv_reply(fd, rspBuf, 4096, rspBodyBuf, rspBodyLen, 1);
       if (msgType == DBUS_TYPE_METHOD_RETURN) {
         bodyLen := peek64(rspBodyLen);
         // Body: uint32 string-len + string + NUL (D-Bus-String)
@@ -527,7 +604,7 @@ fn _dbus_hello(fd: int64, nameBuf: int64): int64 {
       free(rspBodyLen, 8);
     }
     if (rspBodyBuf != 0) { free(rspBodyBuf, 64); }
-    free(rspBuf, 512);
+    free(rspBuf, 4096);
   }
   free(msgBuf, 512);
   return rspLen;
@@ -602,10 +679,10 @@ fn _bluez_call(fd: int64, serial: int64,
   free(msgBuf, 1024);
 
   // Antwort lesen
-  var rspBuf: int64 := alloc(256);
+  var rspBuf: int64 := alloc(4096);   // #3629: 256 Byte liessen Antworten ab 256 B verloren gehen
   if (rspBuf == 0) { return -1; }
-  var msgType: int64 := _dbus_recv_reply(fd, rspBuf, 256, 0, 0);
-  free(rspBuf, 256);
+  var msgType: int64 := _dbus_recv_reply(fd, rspBuf, 4096, 0, 0, serial);
+  free(rspBuf, 4096);
 
   if (msgType == DBUS_TYPE_METHOD_RETURN) { return 0; }
   return -1;
@@ -651,7 +728,7 @@ pub fn BlueZGetManagedObjects(fd: int64, outBuf: int64, maxLen: int64): int64 {
   sys_write(fd, msgBuf, msgLen);
   free(msgBuf, 1024);
 
-  var n: int64 := DbusLeseAntwort(fd, outBuf, maxLen);
+  var n: int64 := DbusLeseAntwort(fd, outBuf, maxLen, 4);
   return n;
 }
 
