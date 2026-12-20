@@ -21,6 +21,9 @@
 #      Nachrechnung ueberein (dot_general, broadcast_in_dim, transpose,
 #      reshape, reduce, convert, elementwise, constant).
 #   5. Der Rueckgabetyp von func.return ist der deklarierte Rueckgabetyp.
+#   6. #2805: func.call nennt eine VORHER definierte Funktion, und Argument-
+#      und Ergebnistypen stimmen mit deren Signatur ueberein. SSA-Namen gelten
+#      je Funktion.
 #
 # NICHT GEPRUEFT: dass libtpu oder ein CPU-PJRT-Plugin den Text annimmt. Das
 # bleibt am Geraet zu messen und ist in #2791 als offen benannt.
@@ -144,22 +147,50 @@ def pruefe(pfad):
     typen = {}          # SSA-Name -> Form
     zeilen = open(pfad, encoding="utf-8").read().split("\n")
     ret_typ = None
+    signaturen = {}     # Funktion -> (Parameterformen, Rueckgabeform); erst NACH ihrem Ende
+    offen_fn = None
 
     for nr, z in enumerate(zeilen, 1):
         s = z.strip()
+        if s == "}" and offen_fn is not None and z == "  }":
+            signaturen[offen_fn[0]] = offen_fn[1:]
+            offen_fn = None
+            continue
         if not s or s in ("}", "})"):
             continue
         if s.startswith("module "):
             continue
-        m = re.match(r"func\.func @(\w+)\((.*)\) -> (tensor<[^>]*>) \{$", s)
+        m = re.match(r"func\.func (private )?@(\w+)\((.*)\) -> (tensor<[^>]*>) \{$", s)
         if m:
-            if m.group(1) != "main":
-                fehler.append("Zeile %d: Einsprung heisst nicht main" % nr)
-            for arg, t in re.findall(r"(%\w+): (tensor<[^>]*>)", m.group(2)):
+            name = m.group(2)
+            if (m.group(1) is None) != (name == "main"):
+                fehler.append("Zeile %d: genau main ist der oeffentliche Einsprung" % nr)
+            if name in signaturen:
+                fehler.append("Zeile %d: Funktion %s doppelt definiert" % (nr, name))
+            typen.clear()
+            formen = []
+            for arg, t in re.findall(r"(%\w+): (tensor<[^>]*>)", m.group(3)):
                 if arg in typen:
                     fehler.append("Zeile %d: %s doppelt definiert" % (nr, arg))
                 typen[arg] = typ_lesen(t)
-            ret_typ = typ_lesen(m.group(3))
+                formen.append(typ_lesen(t))
+            ret_typ = typ_lesen(m.group(4))
+            offen_fn = (name, formen, ret_typ)
+            continue
+        m = re.match(r'(%\w+) = "func\.call"\((.*?)\) \{callee = @(\w+)\} : \((.*?)\) -> (tensor<[^>]*>)$', s)
+        if m:
+            name, args, callee, atyp, etyp = m.groups()
+            namen = re.findall(r"%\w+", args)
+            angeschrieben = [typ_lesen(t) for t in atyp.split(",") if t.strip()]
+            if callee not in signaturen:
+                fehler.append("Zeile %d: @%s nicht vorher definiert" % (nr, callee))
+            elif signaturen[callee] != (angeschrieben, typ_lesen(etyp)):
+                fehler.append("Zeile %d: Signatur von @%s passt nicht zum Aufruf" % (nr, callee))
+            if [typen.get(n) for n in namen] != angeschrieben:
+                fehler.append("Zeile %d: Argumenttypen passen nicht zu den Werten" % nr)
+            if name in typen:
+                fehler.append("Zeile %d: %s doppelt definiert" % (nr, name))
+            typen[name] = typ_lesen(etyp)
             continue
         m = re.match(r"\^bb0\((.*)\):$", s)
         if m:
@@ -202,7 +233,7 @@ def pruefe(pfad):
         _pruefe_op(m.group(1), m.group(2), m.group(3), m.group(5) or "",
                    m.group(6), m.group(7), typen, fehler, nr)
 
-    if ret_typ is None:
+    if "main" not in signaturen:
         fehler.append("kein func.func @main gefunden")
     return fehler
 

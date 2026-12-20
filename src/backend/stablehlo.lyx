@@ -27,9 +27,11 @@
 //     return Maximum(h, 0.0);
 //   }
 //
-//   - GENAU EINE Funktion, und sie heisst `main`. XLA uebersetzt einen
-//     Einsprung; eine zweite Funktion waere ohne Aufrufmoeglichkeit toter
-//     Text im Erzeugnis. Mehrere Graphfunktionen sind nicht enthalten.
+//   - `pub fn main` ist der EINE Einsprung. Weitere Funktionen werden zu
+//     `func.func private` und ueber `func.call` gerufen (#2805). Gerufene
+//     stehen VOR ihrem Aufrufer im Erzeugnis; Rekursion ist in StableHLO
+//     nicht darstellbar, und eine von `main` aus nie gerufene Funktion waere
+//     toter Text -- beides wird gemeldet.
 //   - Parameter und Rueckgabe: Tensortypen mit statischer Form.
 //   - Rumpf: `var name [: Tensor[...]] := Ausdruck;` in beliebiger Zahl,
 //     danach genau ein `return Ausdruck;`.
@@ -65,6 +67,11 @@ import src.parser;
 import src.emit_write;
 import src.std.alloc;
 import src.std.io;
+
+// Die Namen aller Tensoraufrufe, von Leerzeichen umschlossen. Dieselbe Liste
+// wie die Verteilung in _emitCall -- beide muessen uebereinstimmen. Sie dient
+// der Meldung und verhindert, dass eine eigene Funktion einen Aufruf verdeckt.
+con SH_AUFRUFE: pchar := " Dot Transpose Reshape Broadcast ReduceSum ReduceMax ConvertBf16 ConvertF32 ConvertI8 ConvertI32 Maximum Minimum Exponential Tanh Logistic Sqrt Rsqrt Abs Negate "c;
 
 // Hoechster Rang, den ein Tensortyp hier tragen kann. Acht Achsen sind mehr,
 // als die Zielmenge braucht (ein TensorCore kennt Tiles in zwei Dimensionen);
@@ -105,6 +112,15 @@ pub type EmitStableHLO = class {
   // wird.
   redN: int64;
   fehler:  int64;
+
+  // #2805: Funktionen der Unit (Knoten), ihr Zustand (0 offen, 1 in Arbeit,
+  // 2 fertig) und der Modultext, an den jede FERTIGE Funktion angehaengt wird.
+  fnBuf:  int64;
+  fnStat: int64;
+  fnAnz:  int64;
+  modBuf: int64;
+  modCap: int64;
+  modLen: int64;
 
   // Ergebnistyp des letzten _emitExpr. Lyx traegt zwei Rueckgabewerte, aber
   // eine Tupelrueckgabe quer durch jede Rekursionsstufe macht die
@@ -1048,8 +1064,106 @@ pub type EmitStableHLO = class {
     return r;
   }
 
+  // Steht der Name des Knotens in SH_AUFRUFE?
+  fn _istTensorAufruf(e: int64): bool {
+    var l: int64 := self._sl(e);
+    var o: int64 := self._so(e);
+    var p: int64 := SH_AUFRUFE as int64;
+    var i: int64 := 0;
+    while (peek8(p + i) != 0) {
+      if (peek8(p + i) == 32) {
+        var j: int64 := 0;
+        while (j < l && peek8(p + i + 1 + j) == peek8(self.src + o + j)) { j += 1; }
+        if (j == l && peek8(p + i + 1 + l) == 32) { return true; }
+      }
+      i += 1;
+    }
+    return false;
+  }
+
+  // #2805: Funktion der Unit mit dem Namen des Knotens `e`; -1 = keine.
+  fn _fnFind(e: int64): int64 {
+    var i: int64 := 0;
+    while (i < self.fnAnz) {
+      var f: int64 := peek64(self.fnBuf + i * 8);
+      if (self._sl(f) == self._sl(e)) {
+        var j: int64 := 0;
+        while (j < self._sl(e) && peek8(self.src + self._so(f) + j) == peek8(self.src + self._so(e) + j)) { j += 1; }
+        if (j == self._sl(e)) { return i; }
+      }
+      i += 1;
+    }
+    return 0 - 1;
+  }
+
+  // #2805: `f(a, b)` -> func.call. Erst die Argumente (in den Text des
+  // Aufrufers), dann die gerufene Funktion (sie landet im Modul VOR ihm),
+  // dann der Aufruf mit Formpruefung gegen die Parameter.
+  fn _emitUserCall(e: int64, fi: int64): int64 {
+    var f: int64 := peek64(self.fnBuf + fi * 8);
+    var anz: int64 := self._argZahl(self._c0(e));
+    self.vTyp := 0 - 1;
+    if (anz != self._argZahl(self._c0(f))) {
+      self._meldeName("Aufruf mit falscher Argumentzahl"c, e);
+      return 0;
+    }
+    var vals: int64 := alloc(anz * 8 + 8);
+    var typs: int64 := alloc(anz * 8 + 8);
+    var a: int64 := self._c0(e);
+    var p: int64 := self._c0(f);
+    var i: int64 := 0;
+    while (a >= 0) {
+      var v: int64 := self._emitExpr(a);
+      var t: int64 := self.vTyp;
+      if (t < 0) { return 0; }
+      var pt: int64 := self._typAus(self._c0(p));
+      if (!self._typGleich(pt, t)) {
+        self._meldeName("Aufruf: Argumentform passt nicht zum Parameter"c, p);
+        self._meldeFormen("erwartet gegen uebergeben"c, pt, t);
+        self.vTyp := 0 - 1;
+        return 0;
+      }
+      poke64(vals + i * 8, v);
+      poke64(typs + i * 8, t);
+      i += 1;
+      a := self._nx(a);
+      p := self._nx(p);
+    }
+    self._emitFn(fi);
+    if (self.fehler != 0) { self.vTyp := 0 - 1; return 0; }
+    var rt: int64 := self._typAus(self._c1(f));
+    var r: int64 := self._ssa();
+    self._s("    "c);
+    self._valSchreiben(r);
+    self._s(" = "c);
+    self._q(); self._s("func.call"c); self._q();
+    self._s("("c);
+    i := 0;
+    while (i < anz) {
+      if (i > 0) { self._s(", "c); }
+      self._valSchreiben(peek64(vals + i * 8));
+      i += 1;
+    }
+    self._s(") {callee = @"c);
+    self._sq(self._so(f), self._sl(f));
+    self._s("} : ("c);
+    i := 0;
+    while (i < anz) {
+      if (i > 0) { self._s(", "c); }
+      self._typSchreiben(peek64(typs + i * 8));
+      i += 1;
+    }
+    self._s(") -> "c);
+    self._typSchreiben(rt);
+    self._nl();
+    self.vTyp := rt;
+    return r;
+  }
+
   fn _emitCall(e: int64): int64 {
     var args: int64 := self._c0(e);
+    var fi: int64 := self._fnFind(e);
+    if (fi >= 0) { return self._emitUserCall(e, fi); }
     if (self._nameIst(e, "Dot"c))        { return self._emitDot(args); }
     if (self._nameIst(e, "Transpose"c))  { return self._emitTranspose(args); }
     if (self._nameIst(e, "Reshape"c))    { return self._emitReshape(args); }
@@ -1070,9 +1184,8 @@ pub type EmitStableHLO = class {
     if (self._nameIst(e, "Abs"c))         { return self._emitElemEins("stablehlo.abs"c, args, 0); }
     if (self._nameIst(e, "Negate"c))      { return self._emitElemEins("stablehlo.negate"c, args, 0); }
     self._meldeName("unbekannter Tensoraufruf"c, e);
-    self._hinweis("enthalten: Dot, Transpose, Reshape, Broadcast, ReduceSum, ReduceMax,"c);
-    self._hinweis("ConvertBf16/F32/I8/I32, Maximum, Minimum, Exponential, Tanh, Logistic,"c);
-    self._hinweis("Sqrt, Rsqrt, Abs, Negate"c);
+    self._hinweis("enthalten sind die Funktionen der Unit und"c);
+    self._hinweis(SH_AUFRUFE);
     self.vTyp := 0 - 1;
     return 0;
   }
@@ -1150,7 +1263,12 @@ pub type EmitStableHLO = class {
     // der Deklaration, und PJRT uebergibt die Puffer in genau dieser Folge.
     var argN: int64 := 0;
     var p: int64 := self._c0(fn_);
-    self._s("  func.func @main("c);
+    if (self._nameIst(fn_, "main"c)) { self._s("  func.func @main("c); }
+    else {
+      self._s("  func.func private @"c);
+      self._sq(self._so(fn_), self._sl(fn_));
+      self._s("("c);
+    }
     while (p >= 0) {
       if (self._k(p) != NK_PARAM) {
         self._melde("unerwarteter Parameterknoten"c);
@@ -1247,66 +1365,137 @@ pub type EmitStableHLO = class {
     self._nl();
   }
 
+  // #2805: Funktion `fi` emittieren, sofern noch nicht geschehen. Der Text
+  // entsteht in einem EIGENEN Puffer mit EIGENER Bindungstabelle und wandert
+  // erst fertig ins Modul -- damit steht jede gerufene Funktion vor ihrem
+  // Aufrufer. Die SSA-Nummern zaehlen modulweit weiter.
+  fn _emitFn(fi: int64) {
+    var st: int64 := peek64(self.fnStat + fi * 8);
+    var f: int64 := peek64(self.fnBuf + fi * 8);
+    if (st == 2) { return; }
+    if (st == 1) {
+      self._meldeName("Rekursion ist in StableHLO nicht darstellbar"c, f);
+      return;
+    }
+    poke64(self.fnStat + fi * 8, 1);
+
+    var out: int64 := self.out;
+    var outCap: int64 := self.outCap;
+    var outLen: int64 := self.outLen;
+    var bindBuf: int64 := self.bindBuf;
+    var bindCap: int64 := self.bindCap;
+    var bindLen: int64 := self.bindLen;
+    self.outCap := 4096;
+    self.out := alloc(self.outCap);
+    self.outLen := 0;
+    self.bindCap := 64;
+    self.bindBuf := alloc(self.bindCap * SH_BIND_BYTES);
+    self.bindLen := 0;
+
+    self._emitFunc(f);
+    self._modAdd(self.out, self.outLen);
+
+    self.out := out;
+    self.outCap := outCap;
+    self.outLen := outLen;
+    self.bindBuf := bindBuf;
+    self.bindCap := bindCap;
+    self.bindLen := bindLen;
+    poke64(self.fnStat + fi * 8, 2);
+  }
+
+  fn _modAdd(p: int64, n: int64) {
+    if (self.modLen + n > self.modCap) {
+      var nc: int64 := (self.modLen + n) * 2;
+      var nb: int64 := alloc(nc);
+      memcpy(nb, self.modBuf, self.modLen);
+      self.modBuf := nb;
+      self.modCap := nc;
+    }
+    memcpy(self.modBuf + self.modLen, p, n);
+    self.modLen := self.modLen + n;
+  }
+
   // ------------------------------------------------------------------------
   // Einstieg. astRoot ist der Kopf der Kette der Deklarationen auf
   // Unit-Ebene; 0 bei Erfolg, 1 bei einer Meldung.
   // ------------------------------------------------------------------------
 
   pub fn Emit(astRoot: int64): int64 {
-    var fn_: int64 := 0 - 1;
-    var anzFn: int64 := 0;
     var d: int64 := astRoot;
+    var n: int64 := 0;
     while (d >= 0) {
-      var k: int64 := self._k(d);
-      if (k == NK_FUNC_DECL) {
-        anzFn += 1;
-        if (fn_ < 0) { fn_ := d; }
-      } else {
-        self._melde("in einer Graph-Unit steht nur die Graph-Funktion"c);
+      if (self._k(d) != NK_FUNC_DECL) {
+        self._melde("in einer Graph-Unit stehen nur Graph-Funktionen"c);
         self._hinweis("Importe, Modulvariablen, Strukturen, Klassen und Konstanten haben"c);
         self._hinweis("in StableHLO keine Entsprechung und wuerden still wegfallen"c);
         return 1;
       }
+      n += 1;
       d := self._nx(d);
     }
-    if (anzFn == 0) {
+    if (n == 0) {
       self._melde("keine Funktion in der Unit"c);
       return 1;
     }
-    if (anzFn > 1) {
-      self._melde("mehr als eine Funktion in der Graph-Unit"c);
-      self._hinweis("XLA uebersetzt EINEN Einsprung; eine zweite Funktion waere ohne"c);
-      self._hinweis("Aufrufmoeglichkeit toter Text im Erzeugnis"c);
-      return 1;
+    self.fnBuf := alloc(n * 8);
+    self.fnStat := alloc(n * 8);
+    self.fnAnz := 0;
+    var mainIdx: int64 := 0 - 1;
+    d := astRoot;
+    while (d >= 0) {
+      if (self._fnFind(d) >= 0) {
+        self._meldeName("Funktionsname doppelt"c, d);
+        return 1;
+      }
+      // Sonst waere `Dot(a, b)` still die eigene Funktion statt der Rechnung.
+      if (self._istTensorAufruf(d)) {
+        self._meldeName("Funktionsname ist ein Tensoraufruf"c, d);
+        return 1;
+      }
+      poke64(self.fnBuf + self.fnAnz * 8, d);
+      poke64(self.fnStat + self.fnAnz * 8, 0);
+      if (self._nameIst(d, "main"c)) { mainIdx := self.fnAnz; }
+      self.fnAnz := self.fnAnz + 1;
+      d := self._nx(d);
     }
-    if (!self._nameIst(fn_, "main"c)) {
-      self._meldeName("die Graph-Funktion muss `main` heissen"c, fn_);
+    if (mainIdx < 0) {
+      self._meldeName("die Graph-Funktion muss `main` heissen"c, astRoot);
       self._hinweis("PJRT uebersetzt den Einsprung @main; ein stilles Umbenennen waere"c);
       self._hinweis("eine Falschaussage ueber das Erzeugnis"c);
       return 1;
     }
-    if (self._pub(fn_) == 0) {
+    if (self._pub(peek64(self.fnBuf + mainIdx * 8)) == 0) {
       self._melde("die Graph-Funktion muss `pub` sein"c);
       self._hinweis("@main ist der oeffentliche Einsprung des Moduls"c);
       return 1;
     }
 
+    self.modCap := 65536;
+    self.modBuf := alloc(self.modCap);
+    self.modLen := 0;
     // Kopf. Der Name des Moduls ist fest: er steht im Erzeugnis und soll
     // nicht vom Dateinamen abhaengen (Snapshot-Vergleich, reproduzierbar).
     // KEINE Versions- oder Copyright-Zeile: Snapshot-Erwartungen, die eine
     // enthielten, verrotteten im Bestand bei jedem Bump.
-    self._s("module @lyx {"c);
-    self._nl();
-    self._emitFunc(fn_);
-    self._s("}"c);
-    self._nl();
+    self._modAdd("module @lyx {\n"c as int64, 14);
+    self._emitFn(mainIdx);
+    if (self.fehler != 0) { return 1; }
+    var i: int64 := 0;
+    while (i < self.fnAnz) {
+      if (peek64(self.fnStat + i * 8) == 0) {
+        self._meldeName("Funktion wird von `main` aus nie gerufen (toter Text)"c, peek64(self.fnBuf + i * 8));
+      }
+      i += 1;
+    }
+    self._modAdd("}\n"c as int64, 2);
     if (self.fehler != 0) { return 1; }
     return 0;
   }
 
   pub fn WriteModule(path: pchar) {
-    EmitWriteFile(path, self.out, self.outLen);
+    EmitWriteFile(path, self.modBuf, self.modLen);
   }
 
-  pub fn TextLen(): int64 { return self.outLen; }
+  pub fn TextLen(): int64 { return self.modLen; }
 }

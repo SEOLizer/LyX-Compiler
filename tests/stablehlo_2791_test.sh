@@ -219,6 +219,18 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# 1c. WERTE (#2805, #2806): auf der XLA-CPU aus jaxlib ausfuehren und gegen
+#     numpy halten. SKIP zaehlt nicht als PASS.
+# ---------------------------------------------------------------------------
+W_AUS=$(python3 "$ROOT/tests/lib/stablehlo_werte.py" "$LYXC" "$ROOT" "$TMP" 2>&1); W_RC=$?
+printf '%s\n' "$W_AUS" | grep -E '^(PASS|FAIL|SKIP)' | sed 's/^/    /'
+case "$W_RC" in
+  0) ok "#2805/#2806 alle Graphen rechnen auf XLA-CPU die numpy-Werte" ;;
+  2) echo "SKIP: Wertnachweis uebersprungen (siehe Grund oben)." ;;
+  *) bad "#2805/#2806 Wertnachweis" "rc=$W_RC: $(printf '%s' "$W_AUS" | grep -A3 '^FAIL' | head -20)" ;;
+esac
+
+# ---------------------------------------------------------------------------
 # 2. Luecken sind LAUT, und ohne Datei.
 # ---------------------------------------------------------------------------
 fehlerfall() {  # <name> <erwarteter Textteil> <quelltext...>
@@ -259,9 +271,28 @@ fehlerfall "Elementtyp f16" "Elementtyp" \
   'pub fn main(a: Tensor[4,4,f16]): Tensor[4,4,f16] { return a; }'
 fehlerfall "Funktion heisst nicht main" "muss .main. heissen" \
   'pub fn helfer(a: Tensor[4,4,f32]): Tensor[4,4,f32] { return a; }'
-fehlerfall "zwei Funktionen" "mehr als eine Funktion" \
+fehlerfall "nie gerufene Funktion" "nie gerufen" \
   'pub fn main(a: Tensor[4,4,f32]): Tensor[4,4,f32] { return a; }' \
   'pub fn zwei(a: Tensor[4,4,f32]): Tensor[4,4,f32] { return a; }'
+fehlerfall "direkte Rekursion" "Rekursion" \
+  'pub fn main(a: Tensor[4,4,f32]): Tensor[4,4,f32] { return f(a); }' \
+  'pub fn f(a: Tensor[4,4,f32]): Tensor[4,4,f32] { return f(a); }'
+fehlerfall "wechselseitige Rekursion" "Rekursion" \
+  'pub fn main(a: Tensor[4,4,f32]): Tensor[4,4,f32] { return f(a); }' \
+  'pub fn f(a: Tensor[4,4,f32]): Tensor[4,4,f32] { return g(a); }' \
+  'pub fn g(a: Tensor[4,4,f32]): Tensor[4,4,f32] { return f(a); }'
+fehlerfall "Argumentform am Aufruf" "Argumentform" \
+  'pub fn main(a: Tensor[4,5,f32]): Tensor[4,4,f32] { return f(a); }' \
+  'pub fn f(a: Tensor[4,4,f32]): Tensor[4,4,f32] { return a; }'
+fehlerfall "Argumentzahl am Aufruf" "Argumentzahl" \
+  'pub fn main(a: Tensor[4,4,f32]): Tensor[4,4,f32] { return f(a, a); }' \
+  'pub fn f(a: Tensor[4,4,f32]): Tensor[4,4,f32] { return a; }'
+fehlerfall "Funktionsname doppelt" "Funktionsname doppelt" \
+  'pub fn main(a: Tensor[4,4,f32]): Tensor[4,4,f32] { return a; }' \
+  'pub fn main(a: Tensor[4,4,f32]): Tensor[4,4,f32] { return a; }'
+fehlerfall "Funktion verdeckt Aufruf" "ist ein Tensoraufruf" \
+  'pub fn main(a: Tensor[4,4,f32]): Tensor[4,4,f32] { return Abs(a); }' \
+  'pub fn Abs(a: Tensor[4,4,f32]): Tensor[4,4,f32] { return a; }'
 fehlerfall "keine Permutation" "keine Permutation" \
   'pub fn main(a: Tensor[4,4,f32]): Tensor[4,4,f32] { var b := Transpose(a, [0,0]); return b; }'
 fehlerfall "Reshape aendert Elementzahl" "Elementzahl" \
@@ -276,7 +307,7 @@ fehlerfall "Rueckgabeform falsch" "Rueckgabeform" \
   'pub fn main(a: Tensor[4,4,f32]): Tensor[4,8,f32] { return a; }'
 fehlerfall "Dot: innere Dimension" "innere Dimensionen" \
   'pub fn main(a: Tensor[4,5,f32], b: Tensor[4,5,f32]): Tensor[4,5,f32] { return Dot(a, b); }'
-fehlerfall "Import in der Graph-Unit" "nur die Graph-Funktion" \
+fehlerfall "Import in der Graph-Unit" "nur Graph-Funktionen" \
   'import std.io;' \
   'pub fn main(a: Tensor[4,4,f32]): Tensor[4,4,f32] { return a; }'
 fehlerfall "int64 im Rumpf" "keine Form" \
@@ -319,6 +350,20 @@ mutation "Operand doppelt definiert" 's/%arg2/%arg1/'
 mutation "unbekannte Operation"      's/stablehlo\.add/stablehlo.foo/'
 mutation "SSA-Name doppelt"          's/%1 =/%0 =/'
 mutation "contracting dims gedreht"  's/lhs_contracting_dimensions = \[1\]/lhs_contracting_dimensions = [0]/'
+
+# #2805: dieselbe Gegenprobe an der Aufrufstelle. Ohne den Signaturvergleich
+# des Pruefers waere jeder func.call unbesehen gruen.
+printf '%s\n' 'pub fn main(a: Tensor[2,2,f32]): Tensor[2,2,f32] { return f(a); }' \
+  'pub fn f(a: Tensor[2,2,f32]): Tensor[2,2,f32] { return a; }' > "$TMP/c.lyx"
+uebersetzen "$TMP/c.lyx" "$TMP/c.mlir"
+for M in 's/callee = @f/callee = @g/' '/func.call/s/-> tensor<2x2xf32>$/-> tensor<2x3xf32>/'; do
+  sed "$M" "$TMP/c.mlir" > "$TMP/mut.mlir"
+  if cmp -s "$TMP/c.mlir" "$TMP/mut.mlir" || python3 -I "$PRUEF" "$TMP/mut.mlir" >/dev/null 2>&1; then
+    bad "#2805 Pruefer-Gegenprobe" "verfaelschter Aufruf angenommen oder nicht verfaelscht: $M"
+  else
+    ok "#2805 Pruefer lehnt verfaelschten Aufruf ab: $M"
+  fi
+done
 
 # ---------------------------------------------------------------------------
 # 4. Tensortyp auf einem CPU-Ziel: abgewiesen, und die Meldung nennt das ZIEL.
