@@ -57,6 +57,7 @@ bekannt() { # "ziel weg signatur" klasse detail
   [[ $z == *f32* || $z == *f64* ]] || { [ $absturz = 1 ] && [[ $z == *" c-cb "* && $z != "win64 "* ]] && return 1; }
   case "$z" in
     # extern fn uebergibt ein Struct nach Wert als Zeiger
+    "x86 "*|"win64 "*) return 1 ;;   # #3551/#3553: hier getragen
     *" struct-lyx-c "*) [ $((feld|absturz)) = 1 ] && echo "#3551-ffi-struct" ;;
     # Struct-Callbacks sind durchweg kaputt und verschieben auch die Skalare
     # daneben: hier gibt es kein engeres Fehlerbild.
@@ -65,7 +66,7 @@ bekannt() { # "ziel weg signatur" klasse detail
   esac
 }
 # Zeile : Ziele : Weg — fuer die Meldung ungenutzter Zeilen
-TAGS=("#3551-ffi-struct:x86 arm64 riscv win64:struct" "#3553-callback-struct:x86 arm64 riscv win64:struct")
+TAGS=("#3551-ffi-struct:arm64 riscv:struct" "#3553-callback-struct:arm64 riscv:struct")
 
 # ── Erzeuger ──────────────────────────────────────────────────────────────
 rnd() { Z=$(( (Z * 1103515245 + 12345) & 0x7fffffff )); R=$(( (Z >> 16) % $1 )); }

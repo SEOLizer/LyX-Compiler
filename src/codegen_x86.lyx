@@ -1045,6 +1045,10 @@ pub type Codegen = class {
   // Both use CG_EXTERN_SZ-byte entries: namePtr,nameLen,libPtr,libLen.
   externDecls:     int64;
   externDeclCount: int64;
+  // #3551: je extern-Deklaration mit Struct nach Wert ein Satz (cg_abiMerken):
+  // Paare [Index in externDecls, Satz], abiN Stueck.
+  abiTab:          int64;
+  abiN:            int64;
   externDeclCap:   int64;
   externSyms:      int64;
   externCount:     int64;
@@ -6929,6 +6933,7 @@ pub type Codegen = class {
       }
     }
     poke64(base + CG_EXTERN_OFF_NODE, declIv);   // #1486
+    if (declNi >= 0) { self.cg_abiMerken(self.externDeclCount, declNi, namePtr, nlen); }
     self.externDeclCount += 1;
   }
 
@@ -24311,6 +24316,8 @@ pub type Codegen = class {
     if (isMethod == 0 && self.cg_findLocalIdx(fname, fnlen) < 0) {
       var cbExd: int64 := self.cg_findExternDecl(fname, fnlen);
       if (cbExd >= 0) { self.cg_cbSammle(cbExd, argNode); }
+      // #3551: Struct nach Wert -- eigener Aufrufweg nach der C-ABI.
+      if (cbExd >= 0 && self.cg_abiSatz(cbExd) != 0) { self.cg_abiRuf(cbExd, argNode); return; }
     }
 
     // #1249: Ein Lambda als ARGUMENT landet immer in einem `fn(...)`-Parameter
@@ -28682,35 +28689,7 @@ pub type Codegen = class {
         if (argc > 6) { self.cg_popStackArgs(argc); }
       }
 
-      // #1486: Gleitkomma-Rueckgaben kommen in xmm0, gelesen wurde rax.
-      if (declIv >= 0) {
-        var rcls: int64 := (declIv >> 48) & 3;   // #1486
-        if (rcls == 2) {
-          self.cg_e8(0xF3); self.cg_e8(0x0F); self.cg_e8(0x5A); self.cg_e8(0xC0);  // cvtss2sd xmm0, xmm0
-        }
-        if (rcls != 0) {
-          self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x7E); self.cg_e8(0xC0);  // movq rax, xmm0
-        }
-        // #1607: Eine C-Funktion, die `int` liefert, schreibt nur eax. Die
-        // oberen 32 Bit von rax tragen dann, was zufaellig darin lag — aus -1
-        // wurde 4294967295, und `if (n < 0)` erkannte den Fehler NIE. Steht in
-        // der Deklaration eine schmalere Breite, wird sie jetzt richtig
-        // erweitert: vorzeichenbehaftet mit movsx, vorzeichenlos mit movzx.
-        var iw: int64 := (declIv >> 50) & 7;
-        if (iw == 1) {
-          self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xBE); self.cg_e8(0xC0);  // movsx rax, al
-        } else if (iw == 2) {
-          self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xBF); self.cg_e8(0xC0);  // movsx rax, ax
-        } else if (iw == 3) {
-          self.cg_e8(0x48); self.cg_e8(0x63); self.cg_e8(0xC0);                    // movsxd rax, eax
-        } else if (iw == 4) {
-          self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xB6); self.cg_e8(0xC0);  // movzx rax, al
-        } else if (iw == 5) {
-          self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xB7); self.cg_e8(0xC0);  // movzx rax, ax
-        } else if (iw == 6) {
-          self.cg_e8(0x89); self.cg_e8(0xC0);                                      // mov eax, eax
-        }
-      }
+      self.cg_ffiRetWandeln(declIv);
 
     } else if (self.cg_seq(fname, fnlen, "sizeof", 6)) {
       // sizeof(Type) → compile-time byte size of class/struct
@@ -41927,6 +41906,8 @@ pub type Codegen = class {
     self.externDeclCap   := 128;
     self.externDecls     := alloc(self.externDeclCap * CG_EXTERN_SZ);
     self.externDeclCount := 0;
+    self.abiN := 0;
+    self.abiTab := 0;
     self.externCap   := 64;
     self.externSyms  := alloc(self.externCap * CG_EXTERN_SZ);
     self.externCount := 0;
@@ -44467,6 +44448,437 @@ pub type Codegen = class {
         }
       }
       cur := self.cg_nnext(cur);
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // #3551/#3553: Struct nach Wert an der C-Schnittstelle (SysV x86-64, Win64).
+  // Das Layout eines `struct`-Wertes ist das C-Layout; Umpacken ist Kopieren.
+  // Aufrufweg (cg_abiRuf) und Callback-Huellen (cg_soEmitHuelle, cg_cbEmitMs)
+  // klassifizieren ueber dieselben Funktionen (cg_abiArt, cg_abiBits,
+  // cg_abiSysVOrt) -- beide Richtungen muessen uebereinstimmen.
+  // ------------------------------------------------------------------
+  fn cg_abiFehler(was: pchar, nm: pchar, nl: int64) {
+    EPrintStr("codegen error: Struct nach Wert an der C-Schnittstelle (#3551): "c);
+    EPrintStr(was);
+    EPrintStr(" ["c);
+    sys_write(2, nm as int64, nl);
+    EPrintStrLn("]"c);
+    exit(1);
+  }
+
+  // Art eines Parameters/einer Rueckgabe: Klassenindex eines Wert-Structs, sonst
+  // -1 Ganzzahl/Zeiger, -2 f64, -3 f32.
+  fn cg_abiArt(tp: pchar, tl: int64): int64 {
+    if (tl <= 0) { return 0 - 1; }
+    if (self.cg_seq(tp, tl, "f32"c, 3)) { return 0 - 3; }
+    if (self.cg_isFloatTypeName(tp, tl) != 0) { return 0 - 2; }
+    var c0: int64 := StrCharAt(tp, 0);
+    if (c0 == 94 || self.cg_builtinTypeId(tp, tl) != 0) { return 0 - 1; }
+    var ci: int64 := self.cg_ensureStructLayout(tp, tl);
+    if (ci < 0 || self.cg_istWertStruct(ci) == 0) { return 0 - 1; }
+    return ci;
+  }
+
+  // Wert-Struct pruefen und klassifizieren: Bit k = Achtbyte k traegt INTEGER
+  // (sonst SSE), Bit 62 = unausgerichtetes Feld (SysV: MEMORY). Was nicht dem
+  // C-Layout entspricht, bricht laut ab.
+  fn cg_abiBits(ci: int64, basis: int64): int64 {
+    var cb: int64 := self.classLayouts + ci * CG_CLASS_SZ;
+    var nm: pchar := peek64(cb) as pchar;
+    var nl: int64 := peek64(cb + CG_PATCH_OFF_NAMEPTR);
+    var cnt: int64 := peek64(cb + CG_CLASS_OFF_FIELDCNT);
+    if (peek64(cb + CG_CLASS_OFF_VMTOFF) != 0 - 1 || peek64(cb + CG_CLASS_OFF_TAG) != 0
+        || peek64(cb + CG_CLASS_OFF_PARENTIDX) >= 0) {
+      self.cg_abiFehler("Structs mit Methoden oder Vererbung sind nicht umgesetzt"c, nm, nl);
+    }
+    if (cnt <= 0) { self.cg_abiFehler("leeres Struct"c, nm, nl); }
+    var flds: int64 := peek64(cb + CG_CLASS_OFF_FIELDSPTR);
+    var bits: int64 := 0;
+    var i: int64 := 0;
+    while (i < cnt) {
+      var fb: int64 := flds + i * CG_CFIELD_SZ;
+      var fl: int64 := peek64(fb + CG_CFIELD_OFF_FLAGS);
+      var off: int64 := basis + peek64(fb + CG_CFIELD_OFF_OFFSET);
+      var bytes: int64 := peek64(fb + CG_CFIELD_OFF_BYTES);
+      var tp: pchar := peek64(fb + CG_CFIELD_OFF_TYPENAMEPTR) as pchar;
+      var tl: int64 := peek64(fb + CG_CFIELD_OFF_TYPENAMELEN);
+      var w: int64 := (fl >> 8) & 255;
+      var n: int64 := 1;
+      if (((fl >> 4) & 1) != 0) {
+        bits := bits | self.cg_abiBits(self.cg_findClass(tp, tl), off);
+        n := 0;
+      } else if (((fl >> 3) & 1) != 0) {
+        tp := peek64(fb + CG_CFIELD_OFF_ELEMTYPEPTR) as pchar;
+        tl := peek64(fb + CG_CFIELD_OFF_ELEMTYPELEN);
+        if (w <= 0 || bytes % w != 0) { self.cg_abiFehler("Feld-Array ohne C-Layout"c, nm, nl); }
+        n := bytes / w;
+      } else if (bytes != w) {
+        self.cg_abiFehler("Layout ist nicht das C-Layout; `type T = struct {..}` verwenden"c, nm, nl);
+      }
+      if (n > 0) {
+        var art: int64 := 0 - 1;
+        if (tp != 0 as pchar && tl > 0) {
+          art := self.cg_abiArt(tp, tl);
+          if (art >= 0) { self.cg_abiFehler("verschachteltes Struct liegt als Zeiger (Feld aus spaeterer Deklaration oder mit Methoden)"c, nm, nl); }
+        }
+        var k: int64 := 0;
+        while (k < n) {
+          var o: int64 := off + k * w;
+          if (w > 0 && o % w != 0) { bits := bits | (1 << 62); }
+          if (art == 0 - 1) {
+            bits := bits | (1 << ((o >> 3) & 31));
+            if (w > 0) { bits := bits | (1 << (((o + w - 1) >> 3) & 31)); }
+          }
+          k += 1;
+        }
+      }
+      i += 1;
+    }
+    return bits;
+  }
+
+  // SysV: Ort eines Parameters. st = [gp-Zaehler, sse-Zaehler, Stapelbytes];
+  // ort = [Stapel?, Register 1, Register 2, Stapelabstand]. Register 0..5 =
+  // GP-Reihe, 16+x = xmm x. Ein Struct wird nie geteilt: reicht eine Reihe
+  // nicht, geht es ganz auf den Stapel und die Register bleiben frei.
+  fn cg_abiSysVOrt(art: int64, st: int64, ort: int64) {
+    var gi: int64 := peek64(st);
+    var fi: int64 := peek64(st + 8);
+    var sz: int64 := 8;
+    var n: int64 := 1;
+    var bits: int64 := 0;
+    if (art >= 0) {
+      sz := self.cg_classStructSize(art);
+      bits := self.cg_abiBits(art, 0);
+      n := (sz + 7) / 8;
+    } else if (art == 0 - 1) { bits := 1; }
+    var gp: int64 := 0;
+    var k: int64 := 0;
+    while (k < n && k < 2) { if (((bits >> k) & 1) != 0) { gp += 1; } k += 1; }
+    if (sz <= 16 && ((bits >> 62) & 1) == 0 && gi + gp <= 6 && fi + n - gp <= 8) {
+      poke64(ort, 0);
+      poke64(ort + 16, 0 - 1);
+      k := 0;
+      while (k < n) {
+        if (((bits >> k) & 1) != 0) { poke64(ort + 8 + 8 * k, gi); gi += 1; }
+        else { poke64(ort + 8 + 8 * k, 16 + fi); fi += 1; }
+        k += 1;
+      }
+    } else {
+      poke64(ort, 1);
+      poke64(ort + 24, peek64(st + 16));
+      poke64(st + 16, peek64(st + 16) + (sz + 7) / 8 * 8);
+    }
+    poke64(st, gi);
+    poke64(st + 8, fi);
+  }
+
+  // Win64: nur Structs von 1/2/4/8 Byte reisen als Wert.
+  fn cg_abiMsWert(sz: int64): int64 {
+    if (sz == 1 || sz == 2 || sz == 4 || sz == 8) { return 1; }
+    return 0;
+  }
+
+  // Typtext (packed len<<32|off) eines ES-Satzes -> Art.
+  fn cg_abiSpanArt(v: int64): int64 {
+    if (v == 0) { return 0 - 1; }
+    return self.cg_abiArt((self.pSrc as int64 + (v & 0xFFFFFFFF)) as pchar, v >> 32);
+  }
+
+  // Beim Registrieren der extern-Deklaration (pSrc gehoert noch zu ihrer Unit):
+  // Traegt die Signatur ein Struct nach Wert, ein Satz [Rueckgabeart, Art 0..].
+  fn cg_abiMerken(idx: int64, declNi: int64, namePtr: pchar, nlen: int64) {
+    var es: int64 := ExtSigFind(ExtSigTab(self.pNodes), declNi);
+    if (es == 0) { return; }
+    var rec: int64 := alloc(8 + ES_PMAX * 8);
+    var ret: int64 := self.cg_abiSpanArt(peek64(es + ES_RET));
+    poke64(rec, ret);
+    var hat: int64 := 0;
+    if (ret >= 0) { hat := 1; }
+    var i: int64 := 0;
+    while (i < ES_PMAX) {
+      var a: int64 := self.cg_abiSpanArt(peek64(es + ES_P0 + i * 8));
+      poke64(rec + 8 + i * 8, a);
+      if (a >= 0) { hat := 1; }
+      i += 1;
+    }
+    if (hat == 0) { free(rec, 8 + ES_PMAX * 8); return; }
+    if (ret >= 0) {
+      var v: int64 := peek64(es + ES_RET);
+      self.cg_registerFuncRet(namePtr, nlen, (self.pSrc as int64 + (v & 0xFFFFFFFF)) as pchar, v >> 32);
+    }
+    var nb: int64 := alloc((self.abiN + 1) * 16);
+    if (self.abiN > 0) { memcpy(nb, self.abiTab, self.abiN * 16); }
+    poke64(nb + self.abiN * 16, idx);
+    poke64(nb + self.abiN * 16 + 8, rec);
+    self.abiTab := nb;
+    self.abiN += 1;
+  }
+
+  fn cg_abiSatz(exd: int64): int64 {
+    var i: int64 := 0;
+    while (i < self.abiN) {
+      if (peek64(self.abiTab + i * 16) == exd) { return peek64(self.abiTab + i * 16 + 8); }
+      i += 1;
+    }
+    return 0;
+  }
+
+  // mov reg64,[base+disp32] / mov [base+disp32],reg64 / lea; base = 3 (rbx) oder 4 (rsp).
+  fn cg_abiMem(op: int64, reg: int64, base: int64, disp: int64) {
+    var rex: int64 := 0x48;
+    if (reg >= 8) { rex := 0x4C; }
+    self.cg_e8(rex); self.cg_e8(op);
+    self.cg_e8(0x80 | ((reg & 7) << 3) | base);
+    if (base == 4) { self.cg_e8(0x24); }
+    self.cg_e32(disp);
+  }
+
+  // rep movsb von [rsi] nach [rdi]
+  fn cg_abiKopie(n: int64) {
+    self.cg_e8(0xB9); self.cg_e32(n);                 // mov ecx, n
+    self.cg_e8(0xF3); self.cg_e8(0xA4);
+  }
+
+  // cvtsd2ss xmm_k, xmm_k
+  fn cg_abiSingle(k: int64) {
+    self.cg_e8(0xF2); self.cg_e8(0x0F); self.cg_e8(0x5A); self.cg_e8(0xC0 + k * 9);
+  }
+
+  // rax in das Ziel eines Registercodes (cg_abiSysVOrt) laden.
+  fn cg_abiInReg(code: int64) {
+    if (code >= 16) { self.cg_ffiMovqXmmFromGpr(code - 16, 0); }
+    else { self.cg_ffiMovGpr(self.cg_ffiIntReg(code), 0); }
+  }
+
+  // extern-Aufruf mit Struct nach Wert. Alle Argumente werden zuerst als ein
+  // Wort gepusht (Structs als Adresse), davor bei Struct-Rueckgabe das Ziel.
+  // Danach: rbx = dieser Stand, ausgerichteter Argumentbereich
+  // [rsp + 0 ..) Stapelargumente (Win64: ab 0 Schattenspeicher),
+  // dahinter Kopien der Structs.
+  fn cg_abiRuf(exd: int64, argNode: int64) {
+    var rec: int64 := self.cg_abiSatz(exd);
+    var edb: int64 := self.externDecls + exd * CG_EXTERN_SZ;
+    var nm: pchar := peek64(edb) as pchar;
+    var nl: int64 := peek64(edb + CG_EXTERN_OFF_NAMELEN);
+    var exIdx: int64 := self.cg_addExtern(nm, nl, peek64(edb + CG_EXTERN_OFF_LIBPTR), peek64(edb + CG_EXTERN_OFF_LIBLEN));
+    var declIv: int64 := peek64(edb + CG_EXTERN_OFF_NODE);
+    var ret: int64 := peek64(rec);
+    var n: int64 := self.cg_argAnzahl(argNode);
+    if (n > ES_PMAX) { self.cg_abiFehler("mehr als 24 Parameter"c, nm, nl); }
+
+    var rsz: int64 := 0;
+    var hat: int64 := 0;
+    if (ret >= 0) {
+      rsz := self.cg_classStructSize(ret);
+      hat := 1;
+      // dieselbe Wahl wie bei Lyx-Struct-Rueckgaben (cg_nameRetStructBytes)
+      if (self.cg_structSelbstEnthalten(ret, 0) != 0) {
+        var fr: int64 := self.cg_reserveFrame(rsz);
+        self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x85); self.cg_e32(fr);   // lea rax,[rbp+off]
+      } else {
+        self.cg_emitStructArenaAlloc((rsz + 15) / 16 * 16);
+      }
+      self.cg_pushRax();
+    }
+    var cur: int64 := argNode;
+    while (cur != -1) {
+      self.cg_genExpr(cur);
+      self.cg_pushRax();
+      cur := self.cg_nnext(cur);
+    }
+
+    // Orte bestimmen
+    var ort: int64 := alloc((n + 1) * 32);
+    var kp: int64 := alloc((n + 1) * 8);    // Abstand der Struct-Kopie
+    var st: int64 := alloc(24);
+    poke64(st, 0); poke64(st + 8, 0); poke64(st + 16, 0);
+    var retMem: int64 := 0;                 // Rueckgabe ueber verdeckten Zeiger
+    var i: int64 := 0;
+    if (self.msAbi == 0) {
+      if (ret >= 0 && (rsz > 16 || ((self.cg_abiBits(ret, 0) >> 62) & 1) != 0)) { retMem := 1; poke64(st, 1); }
+      while (i < n) {
+        self.cg_abiSysVOrt(peek64(rec + 8 + i * 8), st, ort + i * 32);
+        i += 1;
+      }
+    } else {
+      if (ret >= 0) {
+        var rb: int64 := self.cg_abiBits(ret, 0);   // nur Pruefung des Layouts
+        if (self.cg_abiMsWert(rsz) == 0) { retMem := 1; }
+      }
+      var sl: int64 := n + retMem;
+      if (sl < 4) { sl := 4; }
+      poke64(st + 16, sl * 8);              // Schattenspeicher + Plaetze ab 4
+    }
+    var frei: int64 := (peek64(st + 16) + 15) / 16 * 16;
+    i := 0;
+    while (i < n) {
+      var a: int64 := peek64(rec + 8 + i * 8);
+      if (a >= 0) {
+        if (self.msAbi != 0) { var chk: int64 := self.cg_abiBits(a, 0); }
+        poke64(kp + i * 8, frei);
+        frei := frei + (self.cg_classStructSize(a) + 15) / 16 * 16;
+      }
+      i += 1;
+    }
+
+    self.cg_e8(0x53);                                                        // push rbx
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xE3);                    // mov rbx, rsp
+    self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xE4); self.cg_e8(0xF0);  // and rsp, -16
+    self.cg_e8(0x48); self.cg_e8(0x81); self.cg_e8(0xEC); self.cg_e32(frei); // sub rsp, frei
+
+    // 1. Speicher fuellen (rsi/rdi/rcx noch frei)
+    i := 0;
+    while (i < n) {
+      var a: int64 := peek64(rec + 8 + i * 8);
+      var q: int64 := 8 + 8 * (n - 1 - i);
+      var o: int64 := ort + i * 32;
+      if (a >= 0) {
+        var sz: int64 := self.cg_classStructSize(a);
+        var ziel: int64 := peek64(kp + i * 8);
+        if (self.msAbi == 0 && peek64(o) != 0) { ziel := peek64(o + 24); }   // direkt auf den Stapel
+        self.cg_abiMem(0x8B, 6, 3, q);                                       // mov rsi,[rbx+q]
+        self.cg_abiMem(0x8D, 7, 4, ziel);                                    // lea rdi,[rsp+ziel]
+        self.cg_abiKopie(sz);
+        if (self.msAbi != 0 && i + retMem >= 4) {
+          if (self.cg_abiMsWert(sz) != 0) { self.cg_abiMem(0x8B, 0, 4, ziel); }
+          else { self.cg_abiMem(0x8D, 0, 4, ziel); }
+          self.cg_abiMem(0x89, 0, 4, 8 * (i + retMem));
+        }
+      } else {
+        var zs: int64 := 0 - 1;
+        if (self.msAbi != 0) { if (i + retMem >= 4) { zs := 8 * (i + retMem); } }
+        else if (peek64(o) != 0) { zs := peek64(o + 24); }
+        if (zs >= 0) {
+          self.cg_abiMem(0x8B, 0, 3, q);                                     // mov rax,[rbx+q]
+          if (a == 0 - 3) {
+            self.cg_ffiMovqXmmFromGpr(0, 0);
+            self.cg_abiSingle(0);
+            self.cg_e8(0x66); self.cg_e8(0x0F); self.cg_e8(0x7E); self.cg_e8(0xC0);   // movd eax, xmm0
+          }
+          self.cg_abiMem(0x89, 0, 4, zs);
+        }
+      }
+      i += 1;
+    }
+
+    // 2. Register laden (nur rax als Zwischenablage)
+    i := 0;
+    while (i < n) {
+      var a: int64 := peek64(rec + 8 + i * 8);
+      var q: int64 := 8 + 8 * (n - 1 - i);
+      var o: int64 := ort + i * 32;
+      if (self.msAbi != 0) {
+        var p: int64 := i + retMem;
+        if (p < 4) {
+          if (a >= 0) {
+            var ko: int64 := peek64(kp + i * 8);
+            if (self.cg_abiMsWert(self.cg_classStructSize(a)) != 0) { self.cg_abiMem(0x8B, 0, 4, ko); }
+            else { self.cg_abiMem(0x8D, 0, 4, ko); }
+          } else {
+            self.cg_abiMem(0x8B, 0, 3, q);
+          }
+          if (a == 0 - 2 || a == 0 - 3) {
+            self.cg_ffiMovqXmmFromGpr(p, 0);
+            if (a == 0 - 3) { self.cg_abiSingle(p); }
+          }
+          self.cg_ffiMovGpr(self.cg_msIntReg(p), 0);
+        }
+      } else if (peek64(o) == 0) {
+        if (a >= 0) {
+          var k: int64 := 0;
+          while (k < 2 && peek64(o + 8 + 8 * k) >= 0 && k * 8 < self.cg_classStructSize(a)) {
+            self.cg_abiMem(0x8B, 0, 4, peek64(kp + i * 8) + 8 * k);
+            self.cg_abiInReg(peek64(o + 8 + 8 * k));
+            k += 1;
+          }
+        } else {
+          var code: int64 := peek64(o + 8);
+          self.cg_abiMem(0x8B, 0, 3, q);
+          self.cg_abiInReg(code);
+          if (a == 0 - 3) { self.cg_abiSingle(code - 16); }
+        }
+      }
+      i += 1;
+    }
+    if (retMem != 0) {
+      var rr: int64 := 7;                                   // rdi
+      if (self.msAbi != 0) { rr := 1; }                     // rcx
+      self.cg_abiMem(0x8B, rr, 3, 8 + 8 * n);
+    }
+    self.cg_e8(0xB8); self.cg_e32(peek64(st + 8));          // mov eax, Zahl der xmm
+    self.cg_e8(0xFF); self.cg_e8(0x15);                     // call [rip+GOT]
+    var ppx: int64 := self.codeLen;
+    self.cg_e32(0);
+    self.cg_addPatch(ppx, exIdx, 0, CG_PATCH_EXTERN);
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xDC);   // mov rsp, rbx
+    self.cg_e8(0x5B);                                       // pop rbx
+
+    if (ret >= 0) {
+      if (retMem == 0) {
+        var bits: int64 := self.cg_abiBits(ret, 0);
+        self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xEC); self.cg_e8(16);          // sub rsp, 16
+        var gr: int64 := 0;
+        var xr: int64 := 0;
+        var k: int64 := 0;
+        while (k * 8 < rsz) {
+          if (self.msAbi != 0 || ((bits >> k) & 1) != 0) {
+            var reg: int64 := 0;                                                        // rax
+            if (gr == 1) { reg := 2; }                                                  // rdx
+            self.cg_abiMem(0x89, reg, 4, 8 * k);
+            gr += 1;
+          } else {
+            self.cg_e8(0x66); self.cg_e8(0x0F); self.cg_e8(0xD6);                       // movq [rsp+8k], xmm
+            self.cg_e8(0x44 + xr * 8); self.cg_e8(0x24); self.cg_e8(8 * k);
+            xr += 1;
+          }
+          k += 1;
+        }
+        self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xE6);                           // mov rsi, rsp
+        self.cg_abiMem(0x8B, 7, 4, 16 + 8 * n);                                         // mov rdi, Ziel
+        self.cg_abiKopie(rsz);
+        self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC4); self.cg_e8(16);           // add rsp, 16
+      }
+      self.cg_abiMem(0x8B, 0, 4, 8 * n);                                                // rax = Ziel
+    }
+    if (n + hat > 0) {
+      self.cg_e8(0x48); self.cg_e8(0x81); self.cg_e8(0xC4); self.cg_e32(8 * (n + hat));  // add rsp
+    }
+    if (ret < 0) { self.cg_ffiRetWandeln(declIv); }
+    free(ort, (n + 1) * 32); free(kp, (n + 1) * 8); free(st, 24);
+  }
+
+  // Rueckgabewert eines extern-Aufrufs (rax/xmm0) in die Lyx-Form bringen.
+  fn cg_ffiRetWandeln(declIv: int64) {
+    // #1486: Gleitkomma-Rueckgaben kommen in xmm0, gelesen wurde rax.
+    if (declIv >= 0) {
+      var rcls: int64 := (declIv >> 48) & 3;   // #1486
+      if (rcls == 2) {
+        self.cg_e8(0xF3); self.cg_e8(0x0F); self.cg_e8(0x5A); self.cg_e8(0xC0);  // cvtss2sd xmm0, xmm0
+      }
+      if (rcls != 0) {
+        self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x7E); self.cg_e8(0xC0);  // movq rax, xmm0
+      }
+      // #1607: Eine C-Funktion, die `int` liefert, schreibt nur eax. Die
+      // oberen 32 Bit von rax tragen dann, was zufaellig darin lag — aus -1
+      // wurde 4294967295, und `if (n < 0)` erkannte den Fehler NIE. Steht in
+      // der Deklaration eine schmalere Breite, wird sie jetzt richtig
+      // erweitert: vorzeichenbehaftet mit movsx, vorzeichenlos mit movzx.
+      var iw: int64 := (declIv >> 50) & 7;
+      if (iw == 1) {
+        self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xBE); self.cg_e8(0xC0);  // movsx rax, al
+      } else if (iw == 2) {
+        self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xBF); self.cg_e8(0xC0);  // movsx rax, ax
+      } else if (iw == 3) {
+        self.cg_e8(0x48); self.cg_e8(0x63); self.cg_e8(0xC0);                    // movsxd rax, eax
+      } else if (iw == 4) {
+        self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xB6); self.cg_e8(0xC0);  // movzx rax, al
+      } else if (iw == 5) {
+        self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xB7); self.cg_e8(0xC0);  // movzx rax, ax
+      } else if (iw == 6) {
+        self.cg_e8(0x89); self.cg_e8(0xC0);                                      // mov eax, eax
+      }
     }
   }
 
