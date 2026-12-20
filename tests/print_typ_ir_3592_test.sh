@@ -34,6 +34,12 @@ cat > "$TMP/zzlib/cons.lyx" <<'EOF'
 pub con IC: int64 := 5;
 pub con PC: pchar := "pc"c;
 pub con BC: bool := true;
+pub con FC: f64 := 2.5;
+EOF
+cat > "$TMP/zzlib/imp.lyx" <<'EOF'
+pub type Imp = class {
+  pub fn m(): pchar { return "imp"c; }
+};
 EOF
 
 # fall NAME ERWARTET  -- das Programm steht in $TMP/prog.lyx
@@ -124,6 +130,19 @@ fall "3593-importierte-konstante" "5
 pc
 true"
 
+# --- #3593: importierte f64-Konstante, typisiert und untypisiert -----------------
+cat > "$TMP/prog.lyx" <<'EOF'
+import zzlib.cons;
+fn main(): int64 {
+  PrintLn(FC);
+  var g := FC;
+  PrintLn(g);
+  return 0;
+}
+EOF
+fall "3593-importierte-f64-konstante" "2.500000
+2.500000"
+
 # --- #3594: Methodenergebnis, Klasse ueber untypisiertes Local ------------------
 cat > "$TMP/prog.lyx" <<'EOF'
 type S = class {
@@ -138,6 +157,62 @@ fn main(): int64 {
 EOF
 fall "3594-methodenergebnis" "hallo
 hallo!"
+
+# Statische Methode auf dem Klassennamen: x86 gab die Adresse aus, arm64/riscv
+# riefen sie mit Null-Empfaenger auf (falsches Ergebnis bzw. Absturz).
+cat > "$TMP/prog.lyx" <<'EOF'
+type S = class {
+  pub static fn nm(): pchar { return "stat"c; }
+  pub static fn k(): int64 { return 42; }
+};
+fn main(): int64 {
+  PrintLn(S.nm());
+  PrintLn(S.k());
+  return 0;
+}
+EOF
+fall "3594-statische-methode" "stat
+42"
+
+# Weitere Formen der Matrix (alle schon vorher korrekt, damit sie es bleiben):
+# virtuelle Methode mit override ueber Basistyp, self.m() in einer Methode,
+# Kette a.b.m(), Methode einer importierten Klasse (untypisiert), Methodenergebnis
+# einer Funktion ohne Typ-Local.
+cat > "$TMP/prog.lyx" <<'EOF'
+type V = class { pub virtual fn name(): pchar { return "base"c; } };
+type W = class extends V { pub override fn name(): pchar { return "over"c; } };
+type S = class {
+  pub fn a(): pchar { return "selfm"c; }
+  pub fn b(): pchar { return self.a(); }
+};
+type In = class { pub fn m(): pchar { return "chain"c; } };
+type Out = class { pub inner: In; pub fn g(): In { return new In(); } };
+fn main(): int64 {
+  var v: V := new W();
+  PrintLn(v.name());
+  var s := new S();
+  PrintLn(s.b());
+  var o := new Out();
+  o.inner := new In();
+  PrintLn(o.inner.m());
+  PrintLn(o.g().m());
+  return 0;
+}
+EOF
+fall "3594-formen-matrix" "over
+selfm
+chain
+chain"
+
+cat > "$TMP/prog.lyx" <<'EOF'
+import zzlib.imp;
+fn main(): int64 {
+  var i := new Imp();
+  PrintLn(i.m());
+  return 0;
+}
+EOF
+fall "3594-importierte-klasse-untypisiert" "imp"
 
 # --- #3569: `s ?? "leer"` mit pchar? ---------------------------------------------
 cat > "$TMP/prog.lyx" <<'EOF'

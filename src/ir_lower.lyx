@@ -5957,6 +5957,48 @@ self.irAliasRuf := 0;
         mcCName := self._ekP; mcCNameL := self._ekL;
         mcLocal := self._findTypeDecl(mcCName, mcCNameL);
       }
+      // #3594: `S.nm(...)` -- STATISCHE Methode auf dem Klassennamen. Der Empfaenger ist
+      // kein Wert (kein Local, keine Ausdrucksklasse), also gibt es kein self-Argument: die
+      // Parameter stehen ab Slot 0. Bisher fiel der Name in die Auswertung als Wert (0)
+      // und der Aufruf lief mit Null-Empfaenger -- arm64/riscv liefen still falsch oder
+      // stuerzten ab. Aufloesung wie die statische Dispatch unten, laut bei Fehlschlag.
+      if mcCNameL == 0 && self.nodeKind(mcBaseNode) == NK_IDENT
+         && self._findLocalSlot(self.nodeSVal(mcBaseNode), self.nodeSLen(mcBaseNode)) < 0 {
+        var stN: pchar := self.nodeSVal(mcBaseNode);
+        var stL: int64 := self.nodeSLen(mcBaseNode);
+        var stDecl: int64 := self._findTypeDecl(stN, stL);
+        var stG: int64 := self._tregFind(stN, stL);
+        if stDecl >= 0 || stG >= 0 {
+          var stMNameP: pchar := self.nodeSVal(expr);
+          var stMNameL: int64 := self.nodeSLen(expr);
+          var stIdx: int64 := 0 - 1;
+          if stDecl >= 0 { stIdx := self._resolveMethodIdx(stDecl, stMNameP, stMNameL); }
+          else { stIdx := self._tregResolveMethodIdxG(stG, stMNameP, stMNameL); }
+          if stIdx < 0 {
+            var stM: int64 := self._methodMangle(stN, stL, stMNameP, stMNameL);
+            stIdx := self._findFuncByName(stM as pchar, stL + 1 + stMNameL);
+          }
+          if stIdx < 0 {
+            EPrintStr("lyxc: statische Methode nicht aufloesbar: "c);
+            sys_write(2, stN, stL);
+            EPrintStr("."c);
+            sys_write(2, stMNameP, stMNameL);
+            EPrintStr("\n"c);
+            exit(1);
+          }
+          var stArgs: int64 := self._irArgBlock(self.nodeC1(expr), 0);
+          var stCnt: int64 := 0;
+          var stA: int64 := self.nodeC1(expr);
+          while stA >= 0 {
+            var stAT: int64 := self.lowerExpr(stA);
+            self.irAddInstrDirect(IRO_STORE_LOCAL, stArgs + stCnt, stAT, -1, 0);
+            stCnt += 1;
+            stA := self.nodeNext(stA);
+          }
+          self.irAddInstrDirect(IRO_CALL, mcDest, stIdx, stArgs, stCnt);
+          return mcDest;
+        }
+      }
       if mcCNameL > 0 {
         var mNameP: pchar := self.nodeSVal(expr);
         var mNameL: int64 := self.nodeSLen(expr);
@@ -13102,7 +13144,7 @@ self.irAliasRuf := 0;
     if self._conStrFind(idp, idl) >= 0 { return 1; }
     var pc: int64 := self._irPubConFind(idp as int64, idl);
     if pc >= 0 { return peek64(self.irPubConTab + pc * 40 + 32); }
-    return 0 - 1;
+    return self._irImportKonstArt(idp, idl);
   }
 
   // Druckart eines Startwerts ohne Typangabe (`var v := ...`). Dieselbe Auskunft
@@ -13589,6 +13631,37 @@ self.irAliasRuf := 0;
     }
     self.src := svS; self.nodes := svN; self.nodeCount := svC;
     return n;
+  }
+
+  // #3593: Druckart einer importierten oeffentlichen Konstante nach ihrem Typknoten,
+  // OHNE Rücksicht darauf, ob sie in irPubConTab steht. Gleitkommakonstanten
+  // stehen dort nicht (_constFaltbar); ihre Lage liefert nur diese Suche.
+  // 2 f64/f32, 3 bool, 0 sonst; -1 wenn keine importierte Konstante so heisst.
+  fn _irImportKonstArt(np: pchar, nl: int64): int64 {
+    var svS: pchar := self.src; var svN: int64 := self.nodes; var svC: int64 := self.nodeCount;
+    var art: int64 := 0 - 1;
+    var m: int64 := 1;
+    while m < self.impLstN && art < 0 {
+      self.src       := peek64(self.impLstSrc + m * 8) as pchar;
+      self.nodes     := peek64(self.impLstNodes + m * 8);
+      self.nodeCount := peek64(self.impLstCnt + m * 8);
+      var d: int64 := peek64(self.impLstHead + m * 8);
+      while d >= 0 && art < 0 {
+        if self.nodeKind(d) == NK_CON_DECL && self.nodeIsPub(d) != 0
+           && self.seq(self.nodeSVal(d), self.nodeSLen(d), np, nl) {
+          var pty: int64 := self.nodeC0(d);
+          art := 0;
+          if pty >= 0 {
+            if self.seq(self.nodeSVal(pty), self.nodeSLen(pty), "f64", 3) || self.seq(self.nodeSVal(pty), self.nodeSLen(pty), "f32", 3) { art := 2; }
+            if self.seq(self.nodeSVal(pty), self.nodeSLen(pty), "bool", 4) { art := 3; }
+          }
+        }
+        d := self.nodeNext(d);
+      }
+      m := m + 1;
+    }
+    self.src := svS; self.nodes := svN; self.nodeCount := svC;
+    return art;
   }
 
   // #3442: Ist `np` ein Importname (`import M as np;`) der laufenden Unit?
@@ -15072,7 +15145,12 @@ self.irAliasRuf := 0;
         else if self.nodeKind(vdInit) == NK_CALL { vdTyp := self._clErgebnisTyp(vdInit); }
         // #3594: `var s := new S()` -- der Typ ist die Klasse (wie x86 Muster 4, cg_genVarDecl).
         // Ohne ihn fand ein Aufruf `s.m()` keinen Typ: auf arm64/riscv ein Absturz.
-        else if self.nodeKind(vdInit) == NK_NEW { vdTyp := self._exprTypeNode(vdInit); }
+        else if self.nodeKind(vdInit) == NK_NEW {
+          vdTyp := self._exprTypeNode(vdInit);
+          // Importierte Klasse: die Deklaration liegt in einer anderen Unit. Der
+          // NK_NEW-Knoten traegt den Klassennamen (sVal) und genuegt _exprKlasse.
+          if vdTyp < 0 { vdTyp := vdInit; }
+        }
       }
       // #3610: die Vorzeichenfrage des Startwerts VOR dem Eintragen, sonst
       // koennte ein gleichnamiges altes Local die Antwort geben.
@@ -24266,7 +24344,14 @@ self.irAliasRuf := 0;
     var k: int64 := self.nodeKind(nd);
     if k == NK_CALL && self.impLstN > 0 {
       if self.nodeIVal(nd) == 1 {
-        if self._exprKlasse(self.nodeC0(nd)) == 0 { return 0; }
+        if self._exprKlasse(self.nodeC0(nd)) == 0 {
+          // #3594: `S.nm()` -- statische Methode. Der Empfaenger ist der Klassenname
+          // selbst (kein Local, keine Ausdrucksklasse); sonst keine Klasse.
+          var sc: int64 := self.nodeC0(nd);
+          if sc < 0 || self.nodeKind(sc) != NK_IDENT || self._findLocalSlot(self.nodeSVal(sc), self.nodeSLen(sc)) >= 0 { return 0; }
+          self._ekP := self.nodeSVal(sc);
+          self._ekL := self.nodeSLen(sc);
+        }
         var rp: pchar := self._ekP;
         var rl: int64 := self._ekL;
         return self._rtMt(rp, rl, self.nodeSVal(nd), self.nodeSLen(nd));
@@ -24334,7 +24419,7 @@ self.irAliasRuf := 0;
     // Nur ein Typname oder die Deklaration selbst. Ein Array-, Tupel- oder
     // Parallel-Typknoten ist kein Klassenobjekt (#1109 auf dem x86-Weg:
     // `cs[1]` auf einem Array von Klassenwerten bleibt der Elementzugriff).
-    if tk != NK_TYPE_DECL && tk != NK_TYPE_NAME { return 0; }
+    if tk != NK_TYPE_DECL && tk != NK_TYPE_NAME && tk != NK_NEW { return 0; }   // NK_NEW: #3594 (importierte Klasse)
     self._ekP := self.nodeSVal(tn);
     self._ekL := self.nodeSLen(tn);
     if self._ekL <= 0 { return 0; }
