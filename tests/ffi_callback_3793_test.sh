@@ -82,6 +82,10 @@ if [ -n "$CLANG" ] && [ -n "$WINLD" ] && [ -n "$WINE" ]; then
     # ohne die Ganzzahl-Variable: unter win64 ist der Lyx-Eintrag nicht MS-ABI (#3793, Rest)
     { sed -i 's|PrintInt(r_i(h)); PrintLn("");||' "$T/t.lyx"; bau win64 x c3793.dll --target=win64; } &&
     erwartet="$(printf '50\n406')" pruefe win64 "$(cd "$T" && WINEDEBUG=-all WINEDLLOVERRIDES=winedbg.exe=d timeout 100 "$WINE" win64.bin 2>/dev/null | tr -d '\r')"
+  sed 's|"LIB"|"c3793.dll"|' "$T/x86.lyx" > "$T/wv.lyx"
+  if (cd "$T" && "$LYXC" --target=win64 --std-path="$ROOT" -I . wv.lyx -o wv.exe) >"$T/wv.log" 2>&1; then nok "win64: Ganzzahl-Variable angenommen (still Muell)"
+  elif grep -q '#3793' "$T/wv.log"; then ok "win64: Ganzzahl-Variable laut abgewiesen"
+  else nok "win64 Variable: $(grep -m1 error "$T/wv.log")"; fi
 else echo "SKIP win64 NICHT GEMESSEN: clang, lld-link oder wine fehlt"; fi
 
 cp "$T/x86.lyx" "$T/t.lyx"

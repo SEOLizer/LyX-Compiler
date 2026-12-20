@@ -1967,6 +1967,7 @@ pub type IRLower = class {
   irMarkAlles: int64;   // #3607: 1 beim --compile-unit (Marke fuer private Klassen mit Methoden)
   irModHead:    int64;
   irAliasRuf:   int64;   // #3442/#3479: Importlisten-Eintrag+1, solange ein Namensraum-Aufruf die Vorgaben sucht
+  irExGleitMask: int64;   // #3793: fn(...)-Parameter, deren C-Typ Gleitkomma/Struct nennt
   irExFnMask:   int64;   // #3552: fn(...)-Parameter (Bit i) des gerade aufgebauten extern-Aufrufs; _irArgsLegen liest und leert sie
   // Die privaten Funktionsnamen dieser Unit (je 16 B: Zeiger, Laenge), einmal
   // je Modul gebaut — sonst liefe jede Aufrufstelle die Deklarationskette ab,
@@ -5572,11 +5573,16 @@ self.irAliasRuf := 0;
     // #3552: nur der Aufruf, der die Maske gesetzt hat, liest sie -- verschachtelte Aufrufe in den Argumenten sehen 0.
     var fnm: int64 := self.irExFnMask;
     self.irExFnMask := 0;
+    var gm: int64 := self.irExGleitMask;
+    self.irExGleitMask := 0;
     while a >= 0 {
       // #2555: ein Array-Literal als Argument nimmt die Elementbreite des
       // Parametertyps, damit Aufrufer und Callee dieselbe Schrittweite rechnen.
       var t: int64 := 0 - 1;
-      if pi < 8 && ((fnm >> pi) & 1) != 0 { t := self._irCbHuelle(a); }
+      if pi < 8 && ((fnm >> pi) & 1) != 0 {
+        if ((gm >> pi) & 1) != 0 { self._irCbPruefeWert(a); }
+        t := self._irCbHuelle(a);
+      }
       if t < 0 {
         t := self._lowerArg(decl, pi, a);
         t := self._argNachGleit(decl, pi, a, t);   // #2219
@@ -5594,6 +5600,49 @@ self.irAliasRuf := 0;
   // Huelle (IRO_FUNC_ADDR, imm = hsig<<1|1; hsig wie beim Export: Anzahl,
   // Gleitkommaklassen, Rueckgabe). Ohne Gleitkomma bleibt der Lyx-Eintrag wie
   // bisher. Was die Huelle nicht uebersetzt, wird laut abgewiesen.
+  // #3793: dieselbe Regel wie Codegen.cg_cbPruefeWert.
+  fn _irCbPruefeWert(a: int64) {
+    var k: int64 := self.nodeKind(a);
+    if k == NK_IDENT {
+      var lc: int64 := alloc(8);
+      var np: pchar := self._irRufName(a, lc);
+      var nl: int64 := peek64(lc);
+      free(lc, 8);
+      if self._findLocalSlot(np, nl) < 0 && self._findFuncByName(np, nl) >= 0 { return; }
+    } else if k != NK_FIELD && k != NK_INDEX { return; }
+    EPrintStrLn("codegen error: Funktions-Variable oder -Feld an einem fn(...)-Parameter einer extern-Funktion (Gleitkomma oder Struct) ist nicht umgesetzt (#3793); Funktionsnamen uebergeben oder den Parameter als int64 deklarieren");
+    exit(1);
+  }
+
+  // Bit i: der Typtext von Parameter i (i < 7) nennt Gleitkomma oder ein Struct.
+  // self.src muss die Quelle der deklarierenden Unit sein.
+  fn _irCbTextMaske(es: int64): int64 {
+    if es == 0 { return 0; }
+    var m: int64 := 0;
+    var i: int64 := 0;
+    while i < 7 {
+      var v: int64 := peek64(es + ES_P0 + i * 8);
+      var p: int64 := self.src as int64 + (v & 0xFFFFFFFF);
+      var len: int64 := v >> 32;
+      var a: int64 := 0;
+      var z: int64 := 0;
+      while v != 0 && z <= len {
+        var c: int64 := 0;
+        if z < len { c := peek8(p + z); }
+        var wort: bool := (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95;
+        if !wort {
+          var w: pchar := (p + a) as pchar;
+          if z > a && (self.seq(w, z - a, "f64", 3) || self.seq(w, z - a, "f32", 3)
+                       || self._wertStructBytesName(w, z - a) > 0) { m := m | (1 << i); }
+          a := z + 1;
+        }
+        z += 1;
+      }
+      i += 1;
+    }
+    return m;
+  }
+
   fn _irCbHuelle(a: int64): int64 {
     if self.nodeKind(a) != NK_IDENT { return 0 - 1; }
     var lc: int64 := alloc(8);
@@ -7494,6 +7543,7 @@ self.irAliasRuf := 0;
     var exLibVorabLen: int64 := 0;
     var exSigVorab: int64 := 0;
     var exSaetVorab: int64 := 0 - 1;   // #3551: Struct-Saetze der Import-Deklaration (in ihrer Unit gebildet)
+    var exGleitVorab: int64 := 0;
     if exNi < 0 && self.impLstN > 0 {
       var exSaveS: pchar := self.src;
       var exSaveN: int64 := self.nodes;
@@ -7564,6 +7614,7 @@ self.irAliasRuf := 0;
             exLibVorabLen := exLl;
             exSigVorab    := ExtSigIvStreng(self.nodes, exS2);   // #2140, #3551: aus DERSELBEN Tabelle
             exSaetVorab   := self._irExternSaetze(ExtSigFind(ExtSigTab(self.nodes), exS2));
+            exGleitVorab  := self._irCbTextMaske(ExtSigFind(ExtSigTab(self.nodes), exS2));
             if exSigVorab < 0 {
               EPrintStr("codegen error: extern fn '"c); sys_write(2, fname as int64, fnlen);
               EPrintStrLn("' ohne Signaturtabelle (#3551)"c);
@@ -7589,6 +7640,7 @@ self.irAliasRuf := 0;
       // f64 in ein x-Register, waehrend der Callee d0 las.
       var exSig: int64 := 0;
       var exSaet: int64 := 0 - 1;   // #3551: Struct-Saetze (-1 = keine)
+      var exGleit: int64 := exGleitVorab;   // #3793
       if exLibVorab >= 0 {
         // Aus einem Import. exNi ist ein Index in DESSEN Knotentabelle und
         // darf hier nicht mehr gelesen werden — self.nodes ist laengst wieder
@@ -7606,6 +7658,7 @@ self.irAliasRuf := 0;
           exit(70);
         }
         exSaet      := self._irExternSaetze(ExtSigFind(ExtSigTab(self.nodes), exNi));
+        exGleit     := self._irCbTextMaske(ExtSigFind(ExtSigTab(self.nodes), exNi));
         var exLibPacked: int64 := self.nodeC3(exNi);
         var exLibOff: int64 := exLibPacked & 0xFFFFFFFF;
         exLibLen    := (exLibPacked >> 32) & 0xFFFFFFFF;
@@ -7617,6 +7670,7 @@ self.irAliasRuf := 0;
       // gingen nicht.
       var exB: int64 := self._irArgBlock(arg0, 0);
       self.irExFnMask := (exSig >> 1) & 0x7F;   // #3552: Bit 1+i der extern-Signatur, i < 7 (parser.lyx)
+      self.irExGleitMask := exGleit;
       var exArgCnt: int64 := self._irArgsLegen(arg0, exB, 0, self._callDeclNi(expr));
       // #3551: Hat der Aufruf Structs nach Wert, bekommt der Befehl den Satz-Blob
       // (STROFF, siehe _irExternSaetze). Eine Rueckgabe als Struct bekommt ihren
