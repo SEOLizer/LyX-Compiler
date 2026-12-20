@@ -4,9 +4,9 @@
 # IR-Wegs (Gleitkomma in Parametern und Rueckgabe), nicht ueber den Lyx-Eintrag.
 #
 # Matrix c-cb auf arm64 und riscv: jede Signatur, jede Position einzeln.
-# Gefordert: ABWEICHUNG=0, FEHLER=0, BEKANNT=0 auf arm64; auf riscv ist einzig
-# der Eintrag #3558-riscv-uint32 (Vergleich eines uint32-Rueckgabewerts) bekannt,
-# alles andere gruen. Vor dem Fix war jede Gleitkomma-Zelle BEKANNT (#3552).
+# Gefordert: ABWEICHUNG=0, FEHLER=0, BEKANNT=0 auf arm64 und riscv. Vor dem Fix war
+# jede Gleitkomma-Zelle BEKANNT (#3552), und auf riscv verlor ein uint32-Rueckgabewert
+# die LP64-Sign-Erweiterung (ABWEICHUNG, #3558).
 # NICHT GETRAGEN (Gleitkomma ueber acht Parameter hinaus) ist laut und zaehlt nicht.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
@@ -23,9 +23,8 @@ if [ $rc = 0 ] && grep -qE '^arm64: OK=[1-9][0-9]* ABWEICHUNG=0 FEHLER=0 BEKANNT
 else
   nok "Matrix c-cb arm64 rc=$rc: $arm"; grep -E '^(ABWEICHUNG|FEHLER)' <<<"$aus" | cut -c1-220 | head -6
 fi
-if grep -qE '^riscv: OK=[1-9][0-9]* ABWEICHUNG=0 FEHLER=0 ' <<<"$aus" \
-   && [ "$(grep -c '^BEKANNT ' <<<"$aus")" = "$(grep -c '^BEKANNT #3558-riscv-uint32 ' <<<"$aus")" ]; then
-  ok "Matrix c-cb riscv: ABWEICHUNG=0, FEHLER=0; einzig bekannt ist #3558 ($rsc)"
+if grep -qE '^riscv: OK=[1-9][0-9]* ABWEICHUNG=0 FEHLER=0 BEKANNT=0 ' <<<"$aus"; then
+  ok "Matrix c-cb riscv: ABWEICHUNG=0, FEHLER=0, BEKANNT=0 ($rsc)"
 else
   nok "Matrix c-cb riscv: $rsc"; grep -E '^(ABWEICHUNG|FEHLER|BEKANNT)' <<<"$aus" | cut -c1-220 | head -6
 fi
