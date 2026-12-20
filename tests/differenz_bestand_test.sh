@@ -12,6 +12,10 @@
 #
 # Aufruf: differenz_bestand_test.sh [Datei.lyx]...   (Vorgabe: ganze Liste)
 # DIFF_FLAGS (Schalter) und DIFF_EINGABE (stdin): fuer tools/verkleinern.sh.
+# DIFF_ORAKEL (Pfad zu lyxref, #3468): der Referenzinterpreter setzt den
+# Sollwert; jede Zelle, die davon abweicht, wird genannt. Ohne Urteil des
+# Interpreters (nicht unterstuetzt, Zeitueberschreitung) gilt die Mehrheit, und
+# die Datei zaehlt unter "Orakel ohne Urteil" -- nie als bestaetigt.
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
@@ -56,6 +60,25 @@ eins() {
     n=0; for j in "${erg[@]}"; do [ "$j" = "${erg[i]}" ] && n=$((n+1)); done
     [ $n -gt $best ] && { best=$n; soll="${erg[i]}"; }
   done
+  local orakel=""
+  if [ -n "${DIFF_ORAKEL:-}" ]; then
+    local oq orc="" abs
+    abs="$(cd "$ROOT" && realpath "$src")"
+    [[ " ${DIFF_FLAGS:-} " == *" --runtime-checks "* ]] && orc=--runtime-checks
+    mkdir "$t/o.d"
+    (cd "$t/o.d" && ulimit -c 0 && ulimit -v 4000000 && ulimit -f 20000 &&
+      exec env -i HOME="$t/o.d" PATH=/usr/bin:/bin setsid -w timeout -s KILL "${DIFF_FRIST:-$([ "${DIFF_LANG:-0}" = 1 ] && echo 120 || echo 30)}" \
+        "$DIFF_ORAKEL" $orc "$abs" <"${DIFF_EINGABE:-/dev/null}" >"$t/o.out" 2>"$t/o.err") 2>/dev/null
+    oq=$?
+    if [ $oq = 137 ] || { { [ $oq = 120 ] || [ $oq = 2 ]; } && grep -q '^lyxref: ' "$t/o.err"; }; then
+      orakel=ohne
+    else
+      orakel=ja   # stderr ueber dasselbe grep wie die Zellen (es ergaenzt das letzte \n)
+      soll="$oq $(cksum < <(head -c 1000000 "$t/o.out") | tr ' ' -) $(grep -av '^qemu: uncaught target signal' "$t/o.err" | head -c 1000000 | cksum | tr ' ' -)"
+      best=0
+      for j in "${erg[@]}"; do [ "$j" = "$soll" ] && best=$((best+1)); done
+    fi
+  fi
   local ab=""
   for i in "${!erg[@]}"; do
     [ "${erg[i]}" = "$soll" ] && continue
@@ -70,13 +93,16 @@ eins() {
     fi
   done
   rm -rf "$t"
-  if [ -z "$soll" ]; then echo "weicht ab: uebersetzt auf keinem Ziel:$ab"
+  local u
+  if [ "$orakel" = ja ] && [ -n "$ab" ]; then u="weicht vom Interpreter ab (rc${soll%% *}, $best von 6 stimmen):$ab"
+  elif [ -z "$soll" ]; then u="weicht ab: uebersetzt auf keinem Ziel:$ab"
   # arm64 und riscv stellen 4 der 6 Zellen: stimmt nur x86 nicht ein, kann
   # ebenso gut ir_lower falsch liegen und x86 richtig.
   elif [ -n "$ab" ] && [ "${erg[2]}${erg[3]}${erg[4]}${erg[5]}" = "$soll$soll$soll$soll" ]; then
-    echo "weicht ab (x86 oder gemeinsamer IR-Weg):$ab"
-  elif [ -n "$ab" ]; then echo "weicht ab (Sollwert rc${soll%% *}, $best von 6):$ab"
-  else echo "gleich"; fi
+    u="weicht ab (x86 oder gemeinsamer IR-Weg):$ab"
+  elif [ -n "$ab" ]; then u="weicht ab (Sollwert rc${soll%% *}, $best von 6):$ab"
+  else u="gleich"; fi
+  if [ -n "$orakel" ]; then printf '%s\torakel-%s\n' "$u" "$orakel"; else echo "$u"; fi
 }
 
 if [ "${1:-}" = --eins ]; then echo "$2"$'\t'"$(eins "$2")"; exit 0; fi
@@ -87,6 +113,12 @@ fi
 
 export LYXC
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+if [ -z "${DIFF_ORAKEL+x}" ]; then
+  . "$ROOT/tests/lib/lyxref.sh"
+  lyxref_seed "$TMP/lyxref" || exit 1
+  export DIFF_ORAKEL="$TMP/lyxref"
+fi
+ORA_JA=0; ORA_OHNE=0
 FAIL=0; GLEICH=0; BEK=0; AUS=0; LANG_N=0
 rot() { echo "FAIL $*"; FAIL=$((FAIL+1)); }
 
@@ -120,7 +152,8 @@ fi
 
 # Lange Dateien teilen sich feste /tmp-Pfade und Zeit: DIFF_JOBS=1 im langen Lauf.
 xargs -r -d '\n' -n1 -P"${DIFF_JOBS:-$([ "${DIFF_LANG:-0}" = 1 ] && echo 1 || echo 4)}" bash "$0" --eins < "$TMP/soll" | sort > "$TMP/erg"
-while IFS=$'\t' read -r f urteil; do
+while IFS=$'\t' read -r f urteil orakel; do
+  case "$orakel" in orakel-ja) ORA_JA=$((ORA_JA+1)) ;; orakel-ohne) ORA_OHNE=$((ORA_OHNE+1)) ;; esac
   if [ "$urteil" = gleich ]; then
     if [ -n "${ROT[$f]:-}" ]; then rot "$f: wieder gleich — Eintrag aus known-red.txt streichen"
     else GLEICH=$((GLEICH+1)); fi
@@ -131,5 +164,6 @@ done < "$TMP/erg"
 [ "$(wc -l < "$TMP/erg")" = "$(wc -l < "$TMP/soll")" ] || rot "nicht jede Datei hat ein Urteil"
 [ -s "$TMP/soll" ] || rot "nichts verglichen"
 
+echo "--- Orakel (Referenzinterpreter): $ORA_JA mit Urteil, $ORA_OHNE ohne Urteil (nicht unterstuetzt)"
 echo "--- verglichen: $((GLEICH+BEK)) (davon bekannt abweichend: $BEK), ausgeschlossen: $AUS, nur im langen Lauf: $LANG_N, FAIL: $FAIL"
 [ "$FAIL" -eq 0 ]
