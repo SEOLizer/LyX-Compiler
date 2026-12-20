@@ -93,10 +93,48 @@ lauf() { # name, qemu, Schalter...
   local ist; ist=$(timeout 60 $q "$TMP/t.bin" | tr '\n' ' ')
   if [ "$ist" = "$SOLL" ]; then ok "$name"; else bad "$name: '$ist' statt '$SOLL'"; fi
 }
-lauf x86-O0 "" -O0
-lauf x86-O2 "" -O2
+for o in O0 O2 O3 Osafe; do lauf x86-$o "" -$o; done
 if [ -n "${QEMU_ARM64:-}" ]; then lauf arm64 "$QEMU_ARM64" --target=arm64; else echo "SKIP: arm64 (kein qemu)"; fi
 if [ -n "${QEMU_RISCV64:-}" ]; then lauf riscv64 "$QEMU_RISCV64" --target=riscv64; else echo "SKIP: riscv64 (kein qemu)"; fi
+
+# Zweites Programm: OHNE jeden Import (alloc darf nicht vorausgesetzt sein),
+# berechnete f64-Nutzlast, Ok(41)/Err(7) und die Gegenseite mit Zaehler.
+cat > "$TMP/k.lyx" <<'LYX'
+enum E { Ok(int64), Err(int64), Gleit(f64) }
+fn halb(x: f64): f64 { return x / 2.0; }
+fn main(): int64 {
+  var okZahl: int64 := 0;
+  var summe: int64 := 0;
+  var h: f64 := 1.25;
+  var i: int64 := 0;
+  while (i < 4) {
+    var e: E := Err(7);
+    if (i == 0) { e := Ok(41); }
+    if (i == 2) { e := Gleit(h * 2.0); }
+    if (i == 3) { e := Gleit(halb(5.0)); }
+    match e {
+      case Ok(v) => { okZahl := okZahl + 1; summe := summe + v * 1000; }
+      case Err(x) => { summe := summe + x * 100; }
+      case Gleit(g) => { summe := summe + (g * 2.0) as int64; }
+    }
+    i := i + 1;
+  }
+  if (summe != 41710) { return 1; }
+  if (okZahl != 1) { return 2; }
+  return 42;
+}
+LYX
+kurz() { # name, qemu, Schalter...
+  local name=$1 q=$2; shift 2
+  if ! "$LYXC" "$TMP/k.lyx" --std-path="$ROOT" "$@" -o "$TMP/k.bin" > "$TMP/c.log" 2>&1; then
+    bad "$name: Bau: $(grep -i error "$TMP/c.log" | head -3)"; return
+  fi
+  timeout 60 $q "$TMP/k.bin"; local rc=$?
+  if [ "$rc" = 42 ]; then ok "$name"; else bad "$name: rc=$rc statt 42"; fi
+}
+for o in O0 O2 O3 Osafe; do kurz ohne-import-$o "" -$o; done
+[ -n "${QEMU_ARM64:-}" ] && kurz ohne-import-arm64 "$QEMU_ARM64" --target=arm64
+[ -n "${QEMU_RISCV64:-}" ] && kurz ohne-import-riscv64 "$QEMU_RISCV64" --target=riscv64
 
 meldet() { # name, Meldungsteil, Programmtext
   printf 'enum E { Ok(int64), Err(int64), Nix }\n%s\n' "$3" > "$TMP/n.lyx"
@@ -110,6 +148,10 @@ meldet fehlende-variante "does not cover variant 'Nix'" "$M match e { case Ok(v)
 meldet waechter-deckt-nicht "does not cover variant 'Ok'" "$M match e { case Ok(v) if v > 0 => {} case Err(x) => {} case Nix => {} } return 0; }"
 meldet bindungszahl "Anzahl der Bindungen" "$M match e { case Ok(a, b) => {} case _ => {} } return 0; }"
 meldet int-muster "nur seine Varianten" "$M match e { case 1 => {} case _ => {} } return 0; }"
+meldet blankes-bindemuster "nur seine Varianten" "$M match e { case x => {} } return 0; }"
+meldet leere-bindung "Bindungsname" "$M match e { case Ok() => {} case _ => {} } return 0; }"
+meldet komma-am-ende "Bindungsname" "$M match e { case Ok(v,) => {} case _ => {} } return 0; }"
+meldet pub-enum "ueber Unitgrenzen" "pub enum F { A(int64) } fn main(): int64 { return 0; }"
 meldet vergleich "Vergleichsoperatoren" "$M if (e == Nix) { return 1; } return 0; }"
 meldet switch "switch" "$M switch (e) { case Nix: { return 1; } } return 0; }"
 meldet stellenzahl "falsche Anzahl" "fn main(): int64 { var e: E := Ok(1, 2); return 0; }"
@@ -121,7 +163,7 @@ meldet doppelter-name "Variantenname schon" "enum F { A(int64), Ok(f64) } fn mai
 meldet typ-nicht-erlaubt "erlaubt sind" "enum F { A(int32) } fn main(): int64 { return 0; }"
 meldet klammer-ohne-nutzlast "Muster mit Klammern" "enum P { R, G } fn main(): int64 { var p: P := R; match p { case R(x) => {} case _ => {} } return 0; }"
 
-printf 'unit u;\npub enum U { UA(int64), UB }\n' > "$TMP/u.lyx"
+printf 'unit u;\nenum U { UA(int64), UB }\n' > "$TMP/u.lyx"
 printf 'import u;\nfn main(): int64 { return 0; }\n' > "$TMP/n.lyx"
 if "$LYXC" "$TMP/n.lyx" --std-path="$ROOT" -I "$TMP" -o "$TMP/n.bin" > "$TMP/c.log" 2>&1; then bad "unit: uebersetzt"
 elif grep -q "ueber Unitgrenzen" "$TMP/c.log"; then ok "unit"

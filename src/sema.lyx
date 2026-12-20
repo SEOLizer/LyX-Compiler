@@ -348,6 +348,9 @@ pub type Sema = class {
   memoEpoche: int64;
   rechenTiefe: int64;   // #3493
   unitTiefe: int64;   // #3164: > 0 waehrend ein Import verarbeitet wird
+  nutzTab: int64;     // #3164: Paare (Mitgliedsknoten, Enum-Deklaration)
+  nutzN:   int64;
+  nutzCap: int64;
   pMuTab:     int64;   // #3436: Parser.muTab der aktiven Arena (Knotenindizes mit @must_use)
   pMuCount:   int64;
   lyuDeklTiefe: int64;   // #2014/#1971: >0 = Importe einer .lyu-Deklaration werden verarbeitet
@@ -1514,7 +1517,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   // ------------------------------------------------------------------
   // #3164: Enums mit Nutzlast. Ein Wert ist ein Zeiger auf {Marke, Feld0, …}
   // in der Groesse der groessten Variante. Am Mitgliedsknoten eines solchen
-  // Enums stehen: c1 = Typkette, c2 = Enum-Deklaration, iVal = Marke.
+  // Enums stehen: c1 = Typkette, iVal = Marke. Die Deklaration zum Mitglied
+  // steht in nutzTab, nicht im Baum (ein Kindplatz nach oben waere ein Zyklus).
   // sema schreibt den Baum um, die Backends loesen keine Namen auf:
   //   Erzeugung -> NK_CALL, iVal = 7 | Marke << 8 | Felder << 48
   //   Muster    -> NK_PATTERN_ENUM, iVal = Marke, Bindung.c0 = Typknoten
@@ -1531,8 +1535,9 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   fn _enumNutzRegistrieren(ni: int64) {
     if (self._hatNutzlast(ni) == 0) { return; }
     // Die Backends lesen den von HIER umgeschriebenen Baum des Hauptmoduls;
-    // Units parsen sie neu.
-    if (self.unitTiefe > 0) {
+    // Units parsen sie neu. `pub` gleich mit: eine .lyu truege nur die Marken
+    // weiter, der Nutzer vergliche sie gegen den Zeiger.
+    if (self.unitTiefe > 0 || peek64(self.sn_off(ni) + NODE_OFF_ISPUB) != 0) {
       self._errorNode("Enum mit Nutzlast: ueber Unitgrenzen noch nicht umgesetzt -- im Hauptprogramm deklarieren (#3164)"c, ni);
       return;
     }
@@ -1558,10 +1563,49 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
         t := self.sn_next(t);
       }
       self.sn_set_iVal(m, marke);
-      poke64(self.sn_off(m) + NODE_OFF_C2, ni);
+      self._nutzMerken(m, ni);
       marke := marke + 1;
       m := self.sn_next(m);
     }
+  }
+
+  fn _nutzMerken(m: int64, d: int64) {
+    if (self.nutzN >= self.nutzCap) {
+      var nc: int64 := self.nutzCap * 2 + 32;
+      var nb: int64 := alloc(nc * 16);
+      if (self.nutzN > 0) { memcpy(nb, self.nutzTab, self.nutzN * 16); }
+      self.nutzTab := nb;
+      self.nutzCap := nc;
+    }
+    poke64(self.nutzTab + self.nutzN * 16, m);
+    poke64(self.nutzTab + self.nutzN * 16 + 8, d);
+    self.nutzN += 1;
+  }
+
+  // Enum-Deklaration zu einem Mitglied eines Nutzlast-Enums, sonst -1.
+  fn _nutzDeclVon(m: int64): int64 {
+    var i: int64 := 0;
+    while (i < self.nutzN) {
+      if (peek64(self.nutzTab + i * 16) == m) { return peek64(self.nutzTab + i * 16 + 8); }
+      i += 1;
+    }
+    return 0 - 1;
+  }
+
+  // Typ eines Nutzlast-Arguments; Rechnungen (`h * 2.0`) laesst
+  // _inferExprType offen, fuer f64 muss die Antwort aber sicher sein.
+  fn _nutzArgTyp(a: int64): int64 {
+    var t: int64 := self._binopTypeOf(a);
+    if (t != TY_UNKNOWN || a < 0) { return t; }
+    var k: int64 := self.sn_kind(a);
+    if (k == SNK_UNOP) { return self._nutzArgTyp(self.sn_c0(a)); }
+    if (k == SNK_BINOP && self.sn_iVal(a) >= 70 && self.sn_iVal(a) <= 74) {
+      var l: int64 := self._nutzArgTyp(self.sn_c0(a));
+      var r: int64 := self._nutzArgTyp(self.sn_c1(a));
+      if (l == TY_FLOAT64 || r == TY_FLOAT64) { return TY_FLOAT64; }
+      return l;
+    }
+    return TY_UNKNOWN;
   }
 
   fn _nutzTypErlaubt(t: int64): int64 {
@@ -1583,8 +1627,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     var d: int64 := self.SymNodeIdx(si);   // bei Importen ein fremder Index
     if (d < 0 || d >= self.pNodeCount || self.sn_kind(d) != SNK_ENUM_DECL
         || self._strNEq(p, n, self.sn_sVal(d), self.sn_sLen(d)) == 0) { return 0 - 1; }
-    var m: int64 := self.sn_c0(d);
-    if (m < 0 || self.sn_c2(m) != d) { return 0 - 1; }
+    if (self._nutzDeclVon(self.sn_c0(d)) != d) { return 0 - 1; }
     return d;
   }
 
@@ -1593,7 +1636,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     var si: int64 := self.Lookup(p, n);
     if (si < 0 || self.SymKind(si) != SYM_CON) { return 0 - 1; }
     var m: int64 := self.SymNodeIdx(si);   // bei Importen ein fremder Index
-    if (m < 0 || m >= self.pNodeCount || self.sn_kind(m) != SNK_ENUM_MEM || self.sn_c2(m) < 0
+    if (m < 0 || m >= self.pNodeCount || self.sn_kind(m) != SNK_ENUM_MEM || self._nutzDeclVon(m) < 0
         || self._strNEq(p, n, self.sn_sVal(m), self.sn_sLen(m)) == 0) { return 0 - 1; }
     return m;
   }
@@ -1638,7 +1681,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     while (a >= 0 && t >= 0) {
       self._checkExpr(a);
       var want: int64 := self.ResolveType(t);
-      var got: int64 := self._inferExprType(a);
+      var got: int64 := self._nutzArgTyp(a);
       // f64 geht als Bitmuster durch: ohne sicheren Typ waere der Wert falsch.
       if (((want == TY_FLOAT64) != (got == TY_FLOAT64)) || self._typeMismatch(want, got, a) != 0) {
         self._errorNode("Enum-Nutzlast: Argumenttyp passt nicht zum deklarierten Feldtyp (#3164)"c, a);
@@ -1650,7 +1693,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       self._errorNodeName("Enum-Nutzlast: falsche Anzahl von Werten (#3164)"c, ni, self.sn_sVal(m), self.sn_sLen(m));
     }
     var felder: int64 := 0;
-    var v: int64 := self.sn_c0(self.sn_c2(m));
+    var v: int64 := self.sn_c0(self._nutzDeclVon(m));
     while (v >= 0) {
       var z: int64 := 0;
       var vt: int64 := self.sn_c1(v);
@@ -1674,8 +1717,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     if (k != SNK_IDENT) { return 0; }
     var d: int64 := self._findEnumDeclForIdent(ni);
     if (d < 0) { return 0; }
-    var m: int64 := self.sn_c0(d);
-    if (m >= 0 && self.sn_c2(m) == d) { return 1; }
+    if (self._nutzDeclVon(self.sn_c0(d)) == d) { return 1; }
     return 0;
   }
 
@@ -1690,7 +1732,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     var d: int64 := 0 - 1;
     if (self.sn_kind(discrim) == SNK_IDENT) { d := self._findEnumDeclForIdent(discrim); }
     if (m >= 0) {
-      if (d != self.sn_c2(m)) {
+      if (d != self._nutzDeclVon(m)) {
         self._errorNodeName("match: Nutzlast-Variante braucht als Subjekt eine Variable, die als ihr Enum deklariert ist (#3164)"c, pat, self.sn_sVal(pat), self.sn_sLen(pat));
       }
       return m;
@@ -7734,7 +7776,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
           var am: int64 := self.SymNodeIdx(alt);
           if (am >= 0 && am < self.pNodeCount && self.sn_kind(am) == SNK_ENUM_MEM
               && self._strNEq(mName, mLen, self.sn_sVal(am), self.sn_sLen(am)) != 0
-              && (self.sn_c2(am) >= 0 || self._hatNutzlast(ni) != 0)) {
+              && (self._nutzDeclVon(am) >= 0 || self._hatNutzlast(ni) != 0)) {
             self._errorNodeName("enum mit Nutzlast: Variantenname schon in einem anderen Enum vergeben (#3164)"c, mem, mName, mLen);
           }
         }
@@ -10125,7 +10167,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
               var pat3: int64 := self.sn_c0(mc3);
               var pk3: int64 := self.sn_kind(pat3);
               // #3164: ein Fall mit Waechter deckt eine Nutzlast-Variante nicht ab.
-              if (self.sn_c2(mc3) >= 0 && self.sn_c2(mem) >= 0) {
+              if (self.sn_c2(mc3) >= 0 && self._nutzDeclVon(mem) >= 0) {
               } else if (pk3 == SNK_PATTERN_ENUM || pk3 == SNK_PATTERN_LIT) {
                 if (self._strNEq(self.sn_sVal(pat3), self.sn_sLen(pat3), mName, mLen) != 0) {
                   covered := 1;
@@ -14412,6 +14454,9 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self.memoEpoche := 1;
     self.rechenTiefe := 0;
     self.unitTiefe  := 0;
+    self.nutzTab    := 0;
+    self.nutzN      := 0;
+    self.nutzCap    := 0;
     self.pMuTab     := 0;
     self.pMuCount   := 0;
     self.lyuDeklTiefe := 0;
