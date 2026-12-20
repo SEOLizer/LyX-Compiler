@@ -92,6 +92,9 @@ type S = struct { a: int64; f: f64; g: f32; b: int32; c: int32; in1: In; z: ^int
 type C = class { k: int64; };
 var gs: S;
 var gz: int64 := 70;
+var ga: int64[3];
+var gd: array<int64> := [];
+fn par(a: int64[]) { var p: ^int64 := @a[1]; p^ := 21; }
 fn gib(p: ^int64): ^int64 { return p; }
 fn main(): int64 {
   var s: S; s.a := 1; s.b := 2; s.c := 3; s.in1.x := 4;
@@ -112,11 +115,13 @@ fn main(): int64 {
   var d: f64 := 1.5; var pd: ^f64 := @d; PrintInt((pd^ * 2.0) as int64);
   pd^ := 2.5; PrintInt((d * 2.0) as int64); pd^ := 0 - 4; PrintInt(d as int64); pd^ := 7; PrintInt(d as int64); PrintLn("");
   var pf: ^f64 := @s.f; pf^ := 3.25; PrintInt((s.f * 4.0) as int64);
+  var q1: ^int64 := @ga[2]; q1^ := 8; PrintInt(ga[2]); push(gd, 1); push(gd, 2); var q2: ^int64 := @gd[1]; q2^ := 6; PrintInt(gd[1]);
+  var px: int64[3]; par(px); PrintInt(px[1]); var m3: [3]int64; var q3: ^int64 := @m3[1]; q3^ := 4; PrintInt(m3[1]); PrintLn("");
   var p4: ^f32 := @s.g; p4^ := 0.5; PrintInt((s.g * 4.0) as int64); PrintInt((p4^ * 8.0) as int64); PrintInt(s.b); PrintLn("");
   return 0;
 }
 LYX
-WANTW="99 223 4445 331213 1011112 97071 967272 35-47 132422 "
+WANTW="99 223 4445 331213 1011112 97071 967272 35-47 1386214 2422 "
 for t in linux linux-arm64 linux-riscv64; do
   q=""
   [ $t = linux-arm64 ] && q=${QEMU_ARM64:-qemu-fehlt}
@@ -125,6 +130,16 @@ for t in linux linux-arm64 linux-riscv64; do
   if ! "$LYXC" --std-path="$ROOT" --target=$t "$TMP/w.lyx" -o "$TMP/w.$t" >"$TMP/w.err" 2>&1; then no "wege-$t" "$(grep -h error "$TMP/w.err" | head -1)"; continue; fi
   got="$($q "$TMP/w.$t" | tr '\n' ' ')"
   [ "$got" = "$WANTW" ] && ok "wege-$t" || no "wege-$t" "got='$got'"
+done
+
+# @np^.feld auf null: --runtime-checks bricht auf jedem Ziel ab (kein 0+Offset).
+printf 'type H = struct { q: int64; };\nfn main(): int64 { var np: ^H := null; var p: ^int64 := @np^.q; return 0; }\n' > "$TMP/nn.lyx"
+for t in linux linux-arm64; do
+  q=""; [ $t = linux-arm64 ] && q=${QEMU_ARM64:-qemu-fehlt}
+  [ -n "$q" ] && ! command -v $q >/dev/null && { echo "SKIP at-null $t"; continue; }
+  if "$LYXC" --std-path="$ROOT" --target=$t --runtime-checks "$TMP/nn.lyx" -o "$TMP/nn" >"$TMP/nn.err" 2>&1; then
+    out="$($q "$TMP/nn" 2>&1)"; grep -q "null pointer" <<<"$out" && ok at-null-$t || no at-null-$t "$out"
+  else no at-null-$t "uebersetzt nicht"; fi
 done
 
 # FA-9: p^ unter @wcet und @capabilities([]); @a[i] unterliegt @bounds_check.
@@ -164,7 +179,7 @@ else grep -q "falschem Typ" "$TMP/lu/nein.err" && ok lyu-int-in-zeiger || no lyu
 
 # nein NAME RUMPF MELDUNG
 nein() {
-  printf 'type S = struct { a: int64; };\ntype H = class { z: ^int64; };\nfn f(p: ^int64) {}\nfn main(): int64 {\n var x: int64 := 1; var y: int32 := 1; var p: ^int64 := @x;\n %s\n return 0; }\n' "$2" > "$TMP/n.lyx"
+  printf 'type S = struct { a: int64; };\ntype H = class { z: ^int64; };\ntype U = class extends H { };\ntype A = H;\nfn mk(): S { var s: S; return s; }\nfn f(p: ^int64) {}\nfn main(): int64 {\n var x: int64 := 1; var y: int32 := 1; var p: ^int64 := @x;\n %s\n return 0; }\n' "$2" > "$TMP/n.lyx"
   if "$LYXC" --std-path="$ROOT" "$TMP/n.lyx" -o "$TMP/n.bin" >"$TMP/n.err" 2>&1; then no "$1" "ohne Fehler"; return; fi
   grep -q -- "$3" "$TMP/n.err" && ok "$1" || no "$1" "keine Meldung '$3': $(grep -h error "$TMP/n.err" | head -2)"
 }
@@ -195,6 +210,10 @@ nein at-schmales-element  'var a: int32[2]; var q: ^int32 := @a[0];'          'n
 nein at-f32-local         'var g: f32 := 1.0; var q: ^f32 := @g;'             'schmalen Skalar'
 nein at-klasse            'var h: H := new H(); var q: ^H := @h;'             'Adresse des Verweises'
 nein at-feld-falsch       'var s: S; var q: ^int32 := @s.a;'    'Zeigertyp passt nicht'
+nein at-zwischenwert      'var q: ^int64 := @mk().a;'        'Zwischenwert'
+nein at-literal-feld      'var q: ^int64 := @S { a: 1 }.a;'  'Zwischenwert'
+nein at-unterklasse       'var o: U := new U(); var q: ^U := @o;'   'Adresse des Verweises'
+nein at-klassenalias      'var o: A := new H(); var q: ^A := @o;'   'Adresse des Verweises'
 nein at-ohne-klammer-as   'var n: int64 := @x as int64;'        'expected expression'
 nein as-fragend           'var z: S := p as? S;'                 'nicht umgesetzt'
 nein is-zeiger            'if (p is S) {}'                       'nicht umgesetzt'

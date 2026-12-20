@@ -1935,9 +1935,14 @@ PowerExpr           = UnaryExpr [ "**" PowerExpr ] ;
    einen Ersatzwert zu liefern; bei einer f64-Basis ist er der Kehrwert.
    Gerechnet wird mit Quadrieren und Multiplizieren, also in O(log n). *)
 
-UnaryExpr           = ( "+" | "-" | "!" | "not" | "~" | "@" ) UnaryExpr
+UnaryExpr           = ( "+" | "-" | "!" | "not" | "~" ) UnaryExpr
+                    | "@" PostfixExpr
                     | CastExpr ;
-(* "@" Ident  = Adresse-von (address-of) eines Locals/Params/einer Modulvariable.
+(* `@` bindet an einen PostfixExpr ohne `as`: `@s.f`, `@a[i]`, `@p^`;
+   `(@x) as T` braucht die Klammer (#2813). Welche Operanden eine Adresse
+   haben: Abschnitt 20.1, Zeile "Zeiger ^T".
+
+   "@" Ident  = Adresse-von (address-of) eines Locals/Params/einer Modulvariable.
    Codegen: ELF lea rax,[rbp+off]; LyxOS IRO_LOAD_LOCAL_ADDR (PR #872).
 
    Was `@x` liefert, haengt vom TYP ab (#3358, Entscheidung zu #2939):
@@ -1962,8 +1967,7 @@ UnaryExpr           = ( "+" | "-" | "!" | "not" | "~" | "@" ) UnaryExpr
    Slotadresse eines Wert-Structs gibt es nicht; kein Bestand brauchte sie.
    Die FELDzugriffe (`r.status`) sind unberuehrt.
 
-   `@r.status` (Adresse eines FELDES) gibt es nicht: die Regel sieht `@` nur
-   vor `Ident`. *)
+   `@r.status` ist die Adresse des FELDES (#2813). *)
 
 CastExpr            = PostfixExpr [ ( "as" | "as" "?" | "is" ) Type ] ;
 
