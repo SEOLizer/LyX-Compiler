@@ -65,8 +65,6 @@ bekannt() { # "ziel weg signatur" klasse detail
     # Struct-Callbacks sind durchweg kaputt und verschieben auch die Skalare
     # daneben: hier gibt es kein engeres Fehlerbild.
     *" struct-c-cb "*) echo "#3553-callback-struct" ;;
-    # arm64/riscv nehmen Struct-Exporte an (x86 weist sie ab, #2124)
-    "arm64 struct-c-so "*|"riscv struct-c-so "*) { [ $((feld|absturz)) = 1 ] || [[ $d == *";pos=ret.f"* ]]; } && echo "#3555-shared-struct" ;;
     # LP64: uint32 gehoert vorzeichenerweitert ins Register. erwartet==bekam,
     # weil gcc sich auf die Erweiterung verlaesst und nur der Vergleich kippt.
     # #3558: lyx-c ist behoben (Parameter sign-erweitert); c-so-Rueckgabe offen.
@@ -78,7 +76,6 @@ bekannt() { # "ziel weg signatur" klasse detail
 # Zeile : Ziele : Weg — fuer die Meldung ungenutzter Zeilen
 TAGS=("#3554-win64-callback:win64:c-cb" "#3552-callback-float:x86 arm64 riscv:c-cb"
   "#3551-ffi-struct:x86 arm64 riscv win64:struct" "#3553-callback-struct:x86 arm64 riscv win64:struct"
-  "#3555-shared-struct:arm64 riscv:struct"
   "#3558-riscv-uint32:riscv:c-so")
 
 # ── Erzeuger ──────────────────────────────────────────────────────────────
