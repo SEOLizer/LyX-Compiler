@@ -415,7 +415,14 @@ EnergyAttr          = "@energy" "(" IntLiteral ")" [ ";" ] ;
 (* #2191: Mindest-CPU ab dieser Stelle fuer die folgenden Funktionen des
    Bereichs. Wie @energy eine eigene Anweisung, kein Funktionsattribut: in
    den Attributbits von FuncDecl ist kein Platz mehr. Hebt die Stufe aus
-   --target-cpu nur nach OBEN. *)
+   --target-cpu nur nach OBEN.
+
+   #3285 (Entscheidung): Die Direktive auf oberster Ebene gilt NICHT fuer die
+   ganze Datei oder Unit, sondern fuer die Funktionen, die IN DERSELBEN DATEI
+   auf sie folgen, bis zur naechsten @cpu-Direktive oder zum Dateiende.
+   Funktionen davor bleiben unberuehrt. Sie wirkt ueber keine Dateigrenze:
+   weder aus einer Unit in den Importeur noch vom Importeur in die Unit.
+   `@cpu(baseline)` beendet den Bereich (es gilt wieder --target-cpu). *)
 CpuDirective        = "@cpu" "(" CpuLevel ")" [ ";" ] ;
 CpuLevel            = "baseline" | "sse4" | "avx2" | "avx512" ;
 
