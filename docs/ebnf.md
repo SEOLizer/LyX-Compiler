@@ -810,6 +810,13 @@ PrimaryType         = BuiltinType
                     | FnPtrType
                     | ClosureType
                     | MethodPtrType ;
+                    | MethodPtrType
+                    | PointerType ;
+
+(* #2813/#2837: typisierter Zeiger. `^void` ist der ungetypte Zeiger. Der Zieltyp
+   ist ein einfacher Typname oder wieder ein Zeiger: kein Array, fn, Tupel, `?`.
+   Semantik siehe Abschnitt 20.1, Zeile "Zeiger ^T". *)
+PointerType         = "^" ( BuiltinType | [ Ident "." ] Ident | PointerType ) ;
 
 GenericTypeRef      = Ident "<" TypeArgList ">" ;   (* #2134, siehe TypeDecl *)
 ImplName            = Ident | GenericTypeRef ;       (* #3278, Eintrag der implements-Liste *)
@@ -1689,7 +1696,8 @@ The valid form is:
 LValue              = [ ModulQualifier ] Ident { LValueSuffix } ;
 
 LValueSuffix        = "." Ident
-                    | "[" Expr "]" ;
+                    | "[" Expr "]"
+                    | "^" ;                  (* #2837: `p^ := v`, `p^.feld := v` *)
 ```
 
 ---
@@ -1975,7 +1983,13 @@ PostfixSuffix       = IndexSuffix
                     | SafeFieldSuffix
                     | IndexCallSuffix
                     | ErrorPropSuffix
-                    | NonNullSuffix ;
+                    | NonNullSuffix
+                    | DerefSuffix ;
+
+(* #2837: `p^` liest den Wert hinter einem Zeiger. `^` ist NUR dann dieses
+   Suffix, wenn links syntaktisch ein Zeiger steht (Variable oder Parameter vom
+   Typ ^T, `x as ^T`, oder wieder `p^` bei ^^T); sonst bleibt es das XOR. *)
+DerefSuffix         = "^" ;
 
 IndexCallSuffix     = IndexSuffix "(" [ ArgList ] ")" ;   (* #1505 *)
 (* #3539: Indexglieder je Ausdruck hoechstens 500 (siehe Block). *)
@@ -2647,6 +2661,7 @@ Einzelbefunde sind dort verlinkt.
 | Indexzugriff, Elementtyp | 15 | `s[i]` auf einem `pchar` liest bzw. schreibt das BYTE i (Schrittweite 1, Wert 0..255) -- auf allen Zielen und fuer jede Herkunft des pchar: Variable, Parameter, Modulvariable, Konstante, Feld, Literal, `x as pchar`, Aufruf mit pchar-Rueckgabe. Ein Index auf einen SKALAR (`int64`, `bool`, `char`, `f64` ...) hat keine Bedeutung und wird abgewiesen; ein Byte ist `peek8(p + i)` oder `(p as pchar)[i]`, ein Maschinenwort `peek64(p + i * 8)`. Bis 1.2.15A lief der IR-Weg (arm64, riscv, lyxos) fuer pchar mit 8-Byte-Schrittweite, x86 kannte pchar nur als Bezeichner, und `p[i]` mit `p: int64` lieferte auf x86 den Zeiger selbst, im IR-Weg 8 Byte ab p+8i (#2131). |
 | `--runtime-checks`, Reichweite | 4 | Der Schalter prueft die **Sprachkonstrukte**: die Feldgrenze beim berechneten Indexzugriff (Zeile oben), den Nullzeiger und die Division durch Null. Er prueft NICHT die Grenze eines **Rohzugriffs** ueber `peek8/16/32/64` bzw. `poke8/16/32/64`, und er kann es nicht: eine rohe Adresse traegt keine Grenze mit sich. Gemessen mit 1.2.62E und `--runtime-checks`: `feld[i]` mit `i = 9` auf `int64[4]` bricht mit "index out of bounds" ab (rc 1), `peek64(@feld + 9 * 8)` liefert einen Wert aus dem Speicher dahinter, `poke64(@feld + 9 * 8, 4711)` schreibt still daneben, und erst `peek64(0)` bricht ab ("null pointer") -- die NULLpruefung greift bei `peek` also, die BEREICHSpruefung gibt es dort nicht. Das ist fuer systemnahen Lyx die Regel und nicht die Ausnahme: im Compilerkern selbst stehen **10 795** solche Rohzugriffe (`find src -name '*.lyx'`, 146 Dateien, 152 936 Zeilen -- einer je 14 Zeilen), gegenueber 5 `asm`-Bloecken. Deshalb traegt die Selbstbau-Fixpunktpruefung (gen2 == gen3, `make singularity`) hier so viel Gewicht: sie ist das Mittel, das diese Zugriffsform ueberhaupt erfasst, und zwar vollstaendig und bytegenau. Eine pruefbare Form, die Basis und Laenge zusammen fuehrt, gab es bis 1.3.7B nicht (#2956); seit #3169 ist das fuer Ausschnitte eines Arrays die `Ansicht<T>` (siehe `SliceSuffix`). Fuer rohe Adressen gibt es sie weiterhin nicht. |
 | Bereichstyp, Pruefzeitpunkt | 7 | `type X = int64 range LO..HI;` wird geprueft, wo ein Wert den Typ ANNIMMT: Initialisierung, Zuweisung (lokal wie global), Parameter, Rueckgabe und Strukturfeld -- bei Funktionen wie bei Methoden. Steht der Wert zur UEBERSETZUNGSZEIT fest (Literal, `con`, konstanter Ausdruck), meldet der Compiler ihn dort (#1082); sonst prueft der erzeugte Code zur Laufzeit und bricht mit `panic` ab (#1097). Die Laufzeitpruefung haengt NICHT an `--runtime-checks`: der Bereich ist der einzige Inhalt dieses Typs. Grenzen sind einschliesslich, der Vergleich vorzeichenbehaftet. Nicht erfasst: ein Wert, der ueber einen `as`-Cast oder einen Zeiger am Typ vorbei geschrieben wird. |
+| Zeiger ^T (#2813, #2837) | 7 | `^T` ist ein Maschinenwort mit eigenem statischem Typ; `^void` ist der ungetypte Zeiger. Zuweisbar (Init, Zuweisung, Feld, Argument, `return`, `p^ := v`) sind nur ein Zeiger gleichen Ziels, `^void`, `@x` mit `x` vom Zieltyp, `null` und `0`; alles andere braucht `as ^T`, und ein Zeiger geht ohne `as` in kein Ganzzahl- oder `pchar`-Ziel. `^T` darf `null` sein (`^T?` gibt es nicht); `p^` auf `null` bricht unter `--runtime-checks` ab. `@x` auf einen schmalen Skalar (`int8`..`uint32`, `bool`) ist kein `^T`, weil der Slot 8 Byte breit ist: `(@x) as ^T`. `p^` liest und schreibt die Breite von T vorzeichenrichtig; `^f32`/`^f64` sind nicht dereferenzierbar. Auf Struct/Klasse gibt es nur `p^.feld` (keine Kopie des ganzen Structs, kein `p.feld`). Erlaubt sind nur `==` und `!=`: keine Zeigerarithmetik (`(p as int64 + n * 8) as ^T`), kein `p[i]`, kein `p^ += x`, kein `as? Klasse`/`is`. Der Parser erkennt `p^` nur an deklarierten Variablen und Parametern und an `x as ^T`; Felder, Aufrufergebnisse und importierte Variablen vorher an eine `^T`-Variable binden. In importierten Units prueft sema Zeigertypen nicht (wie die uebrigen Typregeln dort). `@x` ist unveraendert: nur vor einem Namen, ohne Postfix. |
 
 Behoben seit der letzten Fassung dieses Abschnitts und daher hier entfallen:
 Fallrumpf als Block und qualifizierte Enum-Muster (#1024), `fn f<T>(...)`
