@@ -37,7 +37,8 @@
 //     danach genau ein `return Ausdruck;`.
 //   - Ausdruecke: Bezeichner, `+ - * /` (gleiche Form, gleicher Elementtyp),
 //     Zahlliteral als Gegenstueck eines Tensors (wird zur Konstante seiner
-//     Form), und die Aufrufe aus der Tabelle in _emitCall.
+//     Form), die Vergleiche `== != < <= > >=` (Ergebnis i1), und die Aufrufe
+//     aus der Tabelle in _emitCall.
 //
 // WARUM NUR STATISCHE FORMEN. Eine unbeschraenkte dynamische Dimension laesst
 // libtpu nicht scheitern, sondern abort() rufen — der Prozess ist weg. Das
@@ -71,7 +72,7 @@ import src.std.io;
 // Die Namen aller Tensoraufrufe, von Leerzeichen umschlossen. Dieselbe Liste
 // wie die Verteilung in _emitCall -- beide muessen uebereinstimmen. Sie dient
 // der Meldung und verhindert, dass eine eigene Funktion einen Aufruf verdeckt.
-con SH_AUFRUFE: pchar := " Dot Transpose Reshape Broadcast ReduceSum ReduceMax ConvertBf16 ConvertF32 ConvertI8 ConvertI32 Maximum Minimum Exponential Tanh Logistic Sqrt Rsqrt Abs Negate "c;
+con SH_AUFRUFE: pchar := " Dot Conv Transpose Reshape Broadcast Slice Concat Pad Iota DynamicUpdateSlice Select And Or Not ReduceSum ReduceMax ReduceMin ReduceProd ArgMax ConvertI1 ConvertBf16 ConvertF16 ConvertF32 ConvertF64 ConvertI8 ConvertI32 ConvertU8 ConvertU16 ConvertU32 Maximum Minimum Exponential Expm1 Log1p Tanh Logistic Sqrt Rsqrt Abs Negate "c;
 
 // Hoechster Rang, den ein Tensortyp hier tragen kann. Acht Achsen sind mehr,
 // als die Zielmenge braucht (ein TensorCore kennt Tiles in zwei Dimensionen);
@@ -80,10 +81,16 @@ con SH_MAX_RANK: int64 := 8;
 con SH_TYP_BYTES: int64 := 80;    // elem, rang, d0..d7
 con SH_BIND_BYTES: int64 := 32;   // nameOff, nameLen, valref, typId
 
-// valref: Bit 0 trennt die beiden Namensraeume, die MLIR hat. Blockargumente
-// heissen `%arg0..`, Ergebnisse `%0..`; dieselbe Zahl kann beides sein.
+// valref = Nummer * 4 + Art. Blockargumente heissen `%arg0..`, Ergebnisse
+// `%0..`, das zweite Ergebnis einer Doppelreduktion `%N#1`.
 con SH_VAL_ARG: int64 := 0;
 con SH_VAL_SSA: int64 := 1;
+con SH_VAL_ZWEIT: int64 := 2;
+
+con SH_RED_SUMME:   int64 := 0;
+con SH_RED_MAX:     int64 := 1;
+con SH_RED_MIN:     int64 := 2;
+con SH_RED_PRODUKT: int64 := 3;
 
 pub type EmitStableHLO = class {
   nodes:     int64;
@@ -115,6 +122,10 @@ pub type EmitStableHLO = class {
 
   // #2805: Funktionen der Unit (Knoten), ihr Zustand (0 offen, 1 in Arbeit,
   // 2 fertig) und der Modultext, an den jede FERTIGE Funktion angehaengt wird.
+  // Die beiden Werte aus _zweiWerte.
+  opA: int64;
+  opB: int64;
+
   fnBuf:  int64;
   fnStat: int64;
   fnAnz:  int64;
@@ -340,15 +351,40 @@ pub type EmitStableHLO = class {
 
   fn _elemName(elem: int64): pchar {
     if (elem == TEN_ELEM_BF16) { return "bf16"c; }
+    if (elem == TEN_ELEM_F16)  { return "f16"c; }
     if (elem == TEN_ELEM_F32)  { return "f32"c; }
+    if (elem == TEN_ELEM_F64)  { return "f64"c; }
+    if (elem == TEN_ELEM_I1)   { return "i1"c; }
     if (elem == TEN_ELEM_I8)   { return "i8"c; }
-    return "i32"c;
+    if (elem == TEN_ELEM_I32)  { return "i32"c; }
+    if (elem == TEN_ELEM_U8)   { return "ui8"c; }
+    if (elem == TEN_ELEM_U16)  { return "ui16"c; }
+    if (elem == TEN_ELEM_U32)  { return "ui32"c; }
+    self._melde("unbekannter Elementtyp"c);
+    return "?"c;
   }
 
   fn _elemIstGleitkomma(elem: int64): bool {
     if (elem == TEN_ELEM_BF16) { return true; }
+    if (elem == TEN_ELEM_F16)  { return true; }
     if (elem == TEN_ELEM_F32)  { return true; }
+    if (elem == TEN_ELEM_F64)  { return true; }
     return false;
+  }
+
+  fn _elemIstVorzeichenlos(elem: int64): bool {
+    if (elem == TEN_ELEM_U8)  { return true; }
+    if (elem == TEN_ELEM_U16) { return true; }
+    if (elem == TEN_ELEM_U32) { return true; }
+    return false;
+  }
+
+  // Rechenoperationen gibt es auf i1 nicht: dafuer stehen And/Or/Not.
+  fn _keinI1(t: int64) {
+    if (self._typElem(t) == TEN_ELEM_I1) {
+      self._melde("auf i1-Tensoren gibt es keine Rechnung"c);
+      self._hinweis("Masken verknuepfen And, Or, Not; rechnen erst nach ConvertI32/ConvertF32"c);
+    }
   }
 
   // Rang 0 ist `tensor<f32>` ohne Dimensionsliste — die Form, die
@@ -472,17 +508,14 @@ pub type EmitStableHLO = class {
   fn _ssa(): int64 {
     var n: int64 := self.ssaNext;
     self.ssaNext := n + 1;
-    return n * 2 + SH_VAL_SSA;
+    return n * 4 + SH_VAL_SSA;
   }
 
   fn _valSchreiben(v: int64) {
-    if ((v & 1) == SH_VAL_SSA) {
-      self._s("%"c);
-      self._i(v / 2);
-    } else {
-      self._s("%arg"c);
-      self._i(v / 2);
-    }
+    if ((v & 3) == SH_VAL_ARG) { self._s("%arg"c); }
+    else { self._s("%"c); }
+    self._i(v / 4);
+    if ((v & 3) == SH_VAL_ZWEIT) { self._s("#1"c); }
   }
 
   // "stablehlo.op"(a) : (TA) -> TR
@@ -529,10 +562,17 @@ pub type EmitStableHLO = class {
 
   fn _emitKonst(lit0: int64, typ: int64): int64 {
     var r: int64 := self._ssa();
-    var fl: bool := self._elemIstGleitkomma(self._typElem(typ));
+    var elem: int64 := self._typElem(typ);
+    var fl: bool := self._elemIstGleitkomma(elem);
     var lit: int64 := lit0;
     var neg: int64 := 0;
     if (self._k(lit) == NK_UNOP) { neg := 1; lit := self._c0(lit); }
+    if (elem == TEN_ELEM_I1) {
+      self._melde("ein Zahlliteral neben einem i1-Tensor hat keine Bedeutung"c);
+    }
+    if (!fl && self._k(lit) == NK_LIT_INT && !self._passtInTyp(elem, self._iv(lit), neg)) {
+      self._melde("Zahlliteral ausserhalb des Elementtyps"c);
+    }
     self._s("    "c);
     self._valSchreiben(r);
     self._s(" = "c);
@@ -542,7 +582,7 @@ pub type EmitStableHLO = class {
     if (self._k(lit) == NK_LIT_FLOAT) {
       if (!fl) {
         self._melde("Gleitkommaliteral in einem Ganzzahltensor"c);
-        self._hinweis("i8/i32-Tensoren nehmen nur ganze Zahlen; sonst erst Convert*"c);
+        self._hinweis("Ganzzahltensoren nehmen nur ganze Zahlen; sonst erst Convert*"c);
       }
       // Woertlich aus der Quelle: die Umwandlung in Dezimaltext und zurueck
       // waere ein zweiter Rundungsschritt, den niemand gewollt hat.
@@ -558,6 +598,17 @@ pub type EmitStableHLO = class {
     self._typSchreiben(typ);
     self._nl();
     return r;
+  }
+
+  fn _passtInTyp(elem: int64, v: int64, neg: int64): bool {
+    var oben: int64 := 2147483647;
+    if (elem == TEN_ELEM_I8)  { oben := 127; }
+    if (elem == TEN_ELEM_U8)  { oben := 255; }
+    if (elem == TEN_ELEM_U16) { oben := 65535; }
+    if (elem == TEN_ELEM_U32) { oben := 4294967295; }
+    if (neg == 0) { return v <= oben; }
+    if (self._elemIstVorzeichenlos(elem)) { return v == 0; }
+    return v <= oben + 1;
   }
 
   fn _istLiteralRein(e: int64): bool {
@@ -611,15 +662,16 @@ pub type EmitStableHLO = class {
     return self._emitZweiOperanden(op, a, b);
   }
 
-  // Gemeinsamer Weg fuer `+ - * /` und Maximum/Minimum: beide Operanden,
-  // einer davon darf ein Zahlliteral sein.
-  fn _emitZweiOperanden(op: pchar, a: int64, b: int64): int64 {
+  // Beide Operanden eines elementweisen Paars; einer darf ein Zahlliteral
+  // sein. Liefert den gemeinsamen Typ (-1 bei Fehler), die Werte stehen in
+  // self.opA/self.opB.
+  fn _zweiWerte(a: int64, b: int64): int64 {
     var aLit: bool := self._istLiteral(a);
     var bLit: bool := self._istLiteral(b);
     if (aLit && bLit) {
       self._melde("mindestens ein Operand muss ein Tensor sein"c);
       self._hinweis("zwei Zahlliteralen fehlt die Form; StableHLO kennt keine Skalare"c);
-      return 0;
+      return 0 - 1;
     }
     var av: int64 := 0;
     var bv: int64 := 0;
@@ -629,25 +681,50 @@ pub type EmitStableHLO = class {
       // Erst den Tensor, dann die Konstante: die Konstante braucht dessen Form.
       bv := self._emitExpr(b);
       bt := self.vTyp;
-      if (bt < 0) { return 0; }
+      if (bt < 0) { return 0 - 1; }
       av := self._emitKonst(a, bt);
       at := bt;
     } else {
       av := self._emitExpr(a);
       at := self.vTyp;
-      if (at < 0) { return 0; }
+      if (at < 0) { return 0 - 1; }
       if (bLit) {
         bv := self._emitKonst(b, at);
         bt := at;
       } else {
         bv := self._emitExpr(b);
         bt := self.vTyp;
-        if (bt < 0) { return 0; }
+        if (bt < 0) { return 0 - 1; }
       }
     }
     self._pruefeGleich("Formen eines elementweisen Operators passen nicht"c, at, bt);
-    self.vTyp := at;
-    return self._opBinaer(op, av, bv, at, bt, at);
+    self.opA := av;
+    self.opB := bv;
+    return at;
+  }
+
+  // Gemeinsamer Weg fuer `+ - * /` und Maximum/Minimum.
+  fn _emitZweiOperanden(op: pchar, a: int64, b: int64): int64 {
+    var t: int64 := self._zweiWerte(a, b);
+    self.vTyp := t;
+    if (t < 0) { return 0; }
+    self._keinI1(t);
+    return self._opBinaer(op, self.opA, self.opB, t, t, t);
+  }
+
+  // #2806: `a < b` usw. -> stablehlo.compare, Ergebnis i1 in derselben Form.
+  fn _emitVergleich(richtung: pchar, a: int64, b: int64): int64 {
+    var t: int64 := self._zweiWerte(a, b);
+    self.vTyp := t;
+    if (t < 0) { return 0; }
+    var rt: int64 := self._typMitElem(t, TEN_ELEM_I1);
+    var r: int64 := self._opAnfang("stablehlo.compare"c, self._paar(self.opA, self.opB), 2);
+    self._s(" {comparison_direction = #stablehlo<comparison_direction "c);
+    self._s(richtung);
+    self._s(">}"c);
+    self._opSig(self._paar(t, t), 2, rt);
+    self.vTyp := rt;
+    return r;
   }
 
   // Einstelliger elementweiser Aufruf. `nurFliess` traegt die Grenze, die
@@ -662,16 +739,19 @@ pub type EmitStableHLO = class {
     var t: int64 := self.vTyp;
     if (t < 0) { return 0; }
     if (nurFliess != 0 && !self._elemIstGleitkomma(self._typElem(t))) {
-      self._melde("dieser Operator ist nur auf bf16/f32 definiert"c);
+      self._melde("dieser Operator ist nur auf bf16/f16/f32/f64 definiert"c);
       self._hinweis("fuer Ganzzahltensoren erst ConvertF32 aufrufen"c);
+    }
+    self._keinI1(t);
+    if (self._nameIstOp(op, "stablehlo.abs"c) && self._elemIstVorzeichenlos(self._typElem(t))) {
+      self._melde("Abs auf einem vorzeichenlosen Tensor gibt es nicht"c);
     }
     self.vTyp := t;
     return self._opUnaer(op, v, t, t);
   }
 
-  // Dot(a, b): Matrix mal Matrix. Rang 2 x Rang 2, die innere Dimension muss
-  // zusammenpassen. Hoehere Raenge (Stapel) sind nicht enthalten -- sie
-  // brauchen Batch-Dimensionen in dot_dimension_numbers.
+  // Dot(a, b): Matrix mal Matrix, die innere Dimension muss zusammenpassen.
+  // Ab Rang 3 sind die vorderen Achsen Stapelachsen (#2806).
   fn _emitDot(args: int64): int64 {
     if (self._argZahl(args) != 2) {
       self._melde("Dot braucht zwei Operanden"c);
@@ -689,37 +769,48 @@ pub type EmitStableHLO = class {
     var bv: int64 := self._emitExpr(b);
     var bt: int64 := self.vTyp;
     if (bt < 0) { return 0; }
-    if (self._typRang(at) != 2 || self._typRang(bt) != 2) {
-      self._melde("Dot verlangt zwei Tensoren von Rang 2"c);
+    var rang: int64 := self._typRang(at);
+    if (rang < 2 || self._typRang(bt) != rang) {
+      self._melde("Dot verlangt zwei Tensoren von gleichem Rang ab 2"c);
       return 0;
     }
     if (self._typElem(at) != self._typElem(bt)) {
       self._meldeFormen("Dot: Elementtypen verschieden"c, at, bt);
       return 0;
     }
-    if (self._typD(at, 1) != self._typD(bt, 0)) {
+    self._keinI1(at);
+    if (self._typD(at, rang - 1) != self._typD(bt, rang - 2)) {
       self._meldeFormen("Dot: innere Dimensionen passen nicht"c, at, bt);
       return 0;
     }
-    var rt: int64 := self._typNeu(self._typElem(at), 2);
-    self._typSetD(rt, 0, self._typD(at, 0));
-    self._typSetD(rt, 1, self._typD(bt, 1));
-    var r: int64 := self._ssa();
-    self._s("    "c);
-    self._valSchreiben(r);
-    self._s(" = "c);
-    self._q(); self._s("stablehlo.dot_general"c); self._q();
-    self._s("("c);
-    self._valSchreiben(av);
-    self._s(", "c);
-    self._valSchreiben(bv);
-    self._s(") {dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>, precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]} : ("c);
-    self._typSchreiben(at);
-    self._s(", "c);
-    self._typSchreiben(bt);
-    self._s(") -> "c);
-    self._typSchreiben(rt);
-    self._nl();
+    // #2806: Achsen 0..rang-3 sind Stapelachsen und muessen uebereinstimmen.
+    var batch: int64 := alloc(SH_MAX_RANK * 8);
+    var k: int64 := 0;
+    while (k < rang - 2) {
+      if (self._typD(at, k) != self._typD(bt, k)) {
+        self._meldeFormen("Dot: Stapelachsen verschieden"c, at, bt);
+        return 0;
+      }
+      poke64(batch + k * 8, k);
+      k += 1;
+    }
+    var rt: int64 := self._typMitElem(at, self._typElem(at));
+    self._typSetD(rt, rang - 1, self._typD(bt, rang - 1));
+    var r: int64 := self._opAnfang("stablehlo.dot_general"c, self._paar(av, bv), 2);
+    self._s(" {dot_dimension_numbers = #stablehlo.dot<"c);
+    if (rang > 2) {
+      self._s("lhs_batching_dimensions = ["c);
+      self._sZahlen(batch, rang - 2);
+      self._s("], rhs_batching_dimensions = ["c);
+      self._sZahlen(batch, rang - 2);
+      self._s("], "c);
+    }
+    self._s("lhs_contracting_dimensions = ["c);
+    self._i(rang - 1);
+    self._s("], rhs_contracting_dimensions = ["c);
+    self._i(rang - 2);
+    self._s("]>, precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]}"c);
+    self._opSig(self._paar(at, bt), 2, rt);
     self.vTyp := rt;
     return r;
   }
@@ -731,6 +822,7 @@ pub type EmitStableHLO = class {
       self._melde("hier steht eine Zahlenliste: [1, 0]"c);
       return 0 - 1;
     }
+    self.lstBuf := alloc(SH_MAX_RANK * 8);
     var n: int64 := 0;
     var x: int64 := self._c0(e);
     while (x >= 0) {
@@ -909,14 +1001,12 @@ pub type EmitStableHLO = class {
     self._q(); self._s("stablehlo.broadcast_in_dim"c); self._q();
     self._s("("c);
     self._valSchreiben(av);
-    self._s(") {broadcast_dimensions = array<i64: "c);
+    var bd: int64 := alloc(SH_MAX_RANK * 8);
     k := 0;
-    while (k < ra) {
-      if (k > 0) { self._s(", "c); }
-      self._i(versatz + k);
-      k += 1;
-    }
-    self._s(">} : ("c);
+    while (k < ra) { poke64(bd + k * 8, versatz + k); k += 1; }
+    self._s(") {broadcast_dimensions = "c);
+    self._sArr(bd, ra);
+    self._s("} : ("c);
     self._typSchreiben(at);
     self._s(") -> "c);
     self._typSchreiben(rt);
@@ -947,121 +1037,791 @@ pub type EmitStableHLO = class {
     return self._opUnaer("stablehlo.convert"c, av, at, rt);
   }
 
-  // Der kleinste Wert des Elementtyps -- Anfangswert von ReduceMax. Eine 0
-  // waere hier der klassische stille Default: bei negativen Eingaben kaeme
-  // ueberall 0 heraus, und zwar plausibel aussehend.
-  fn _kleinsterWert(elem: int64) {
-    if (elem == TEN_ELEM_F32)  { self._s("-3.40282347E+38"c); return; }
-    if (elem == TEN_ELEM_BF16) { self._s("-3.38953139E+38"c); return; }
-    if (elem == TEN_ELEM_I8)   { self._s("-128"c); return; }
-    self._s("-2147483648"c);
+  // ------------------------------------------------------------------------
+  // #2806: Bausteine fuer die Operationen mit Attributen
+  // ------------------------------------------------------------------------
+
+  fn _paar(a: int64, b: int64): int64 {
+    var f: int64 := alloc(16);
+    poke64(f, a);
+    poke64(f + 8, b);
+    return f;
   }
 
-  // ReduceSum/ReduceMax(a, achse) -> stablehlo.reduce mit Rumpfregion.
-  fn _emitReduce(args: int64, istSumme: int64): int64 {
-    if (self._argZahl(args) != 2) {
-      self._melde("Reduce*(a, achse) braucht zwei Angaben"c);
-      return 0;
-    }
-    var av: int64 := self._emitExpr(args);
-    var at: int64 := self.vTyp;
-    if (at < 0) { return 0; }
-    var axN: int64 := self._nx(args);
-    if (self._k(axN) != NK_LIT_INT) {
-      self._melde("die Achse ist ein ganzzahliges Literal"c);
-      return 0;
-    }
-    var ax: int64 := self._iv(axN);
-    if (ax < 0 || ax >= self._typRang(at)) {
-      self._melde("Reduce*: Achsennummer ausserhalb des Rangs"c);
-      return 0;
-    }
-    var elem: int64 := self._typElem(at);
-    var skalar: int64 := self._typNeu(elem, 0);
-    var rt: int64 := self._typNeu(elem, self._typRang(at) - 1);
-    var k: int64 := 0;
-    var z: int64 := 0;
-    while (k < self._typRang(at)) {
-      if (k != ax) { self._typSetD(rt, z, self._typD(at, k)); z += 1; }
-      k += 1;
-    }
-    // Anfangswert
-    var iv: int64 := self._ssa();
-    self._s("    "c);
-    self._valSchreiben(iv);
-    self._s(" = "c);
-    self._q(); self._s("stablehlo.constant"c); self._q();
-    self._s("() {value = dense<"c);
-    if (istSumme != 0) {
-      if (self._elemIstGleitkomma(elem)) { self._s("0.0"c); } else { self._s("0"c); }
-    } else {
-      self._kleinsterWert(elem);
-    }
-    self._s("> : "c);
-    self._typSchreiben(skalar);
-    self._s("} : () -> "c);
-    self._typSchreiben(skalar);
-    self._nl();
-
+  // `    %r = "op"(v0, v1, ..)` -- danach Attribute, dann _opSig.
+  fn _opAnfang(op: pchar, vals: int64, n: int64): int64 {
     var r: int64 := self._ssa();
     self._s("    "c);
     self._valSchreiben(r);
     self._s(" = "c);
-    self._q(); self._s("stablehlo.reduce"c); self._q();
+    self._q(); self._s(op); self._q();
     self._s("("c);
-    self._valSchreiben(av);
-    self._s(", "c);
-    self._valSchreiben(iv);
-    self._s(") ({"c);
+    var i: int64 := 0;
+    while (i < n) {
+      if (i > 0) { self._s(", "c); }
+      self._valSchreiben(peek64(vals + i * 8));
+      i += 1;
+    }
+    self._s(")"c);
+    return r;
+  }
+
+  fn _typListe(typs: int64, n: int64) {
+    var i: int64 := 0;
+    while (i < n) {
+      if (i > 0) { self._s(", "c); }
+      self._typSchreiben(peek64(typs + i * 8));
+      i += 1;
+    }
+  }
+
+  fn _opSig(typs: int64, n: int64, rTyp: int64) {
+    self._s(" : ("c);
+    self._typListe(typs, n);
+    self._s(") -> "c);
+    self._typSchreiben(rTyp);
+    self._nl();
+  }
+
+  fn _sZahlen(arr: int64, n: int64) {
+    var i: int64 := 0;
+    while (i < n) {
+      if (i > 0) { self._s(", "c); }
+      self._i(peek64(arr + i * 8));
+      i += 1;
+    }
+  }
+
+  // Die leere Liste schreibt MLIR als `array<i64>`.
+  fn _sArr(arr: int64, n: int64) {
+    if (n == 0) { self._s("array<i64>"c); return; }
+    self._s("array<i64: "c);
+    self._sZahlen(arr, n);
+    self._s(">"c);
+  }
+
+  fn _typAusListe(elem: int64, arr: int64, n: int64): int64 {
+    var t: int64 := self._typNeu(elem, n);
+    var k: int64 := 0;
+    while (k < n) { self._typSetD(t, k, peek64(arr + k * 8)); k += 1; }
+    return t;
+  }
+
+  // Dieselbe Form, anderer Elementtyp.
+  fn _typMitElem(src: int64, elem: int64): int64 {
+    var t: int64 := self._typNeu(elem, self._typRang(src));
+    var k: int64 := 0;
+    while (k < self._typRang(src)) { self._typSetD(t, k, self._typD(src, k)); k += 1; }
+    return t;
+  }
+
+  fn _nameIstOp(a: pchar, b: pchar): bool {
+    var i: int64 := 0;
+    while (peek8((a as int64) + i) == peek8((b as int64) + i)) {
+      if (peek8((a as int64) + i) == 0) { return true; }
+      i += 1;
+    }
+    return false;
+  }
+
+  fn _arg(args: int64, n: int64): int64 {
+    var x: int64 := args;
+    var i: int64 := 0;
+    while (i < n) { x := self._nx(x); i += 1; }
+    return x;
+  }
+
+  // Ganzzahliges Literal als Angabe (Achse, Gruppenzahl); -1 = gemeldet.
+  fn _angabe(e: int64): int64 {
+    if (self._k(e) != NK_LIT_INT) {
+      self._melde("hier steht ein ganzzahliges Literal"c);
+      return 0 - 1;
+    }
+    return self._iv(e);
+  }
+
+  // Zahlenliste mit genau `n` Eintraegen; 0 = gemeldet.
+  fn _listeGenau(e: int64, n: int64, was: pchar): int64 {
+    var m: int64 := self._listeLesen(e);
+    if (m < 0) { return 0; }
+    if (m != n) { self._melde(was); return 0; }
+    return self.lstBuf;
+  }
+
+  // Ausdruck, dessen Typ gebraucht wird: Wert in self.opA, Rueckgabe Typ.
+  fn _wert(e: int64): int64 {
+    var v: int64 := self._emitExpr(e);
+    self.opA := v;
+    return self.vTyp;
+  }
+
+  // ------------------------------------------------------------------------
+  // #2806: Auswahl und Logik
+  // ------------------------------------------------------------------------
+
+  fn _emitSelect(args: int64): int64 {
+    if (self._argZahl(args) != 3) {
+      self._melde("Select(bedingung, a, b) braucht drei Angaben"c);
+      return 0;
+    }
+    var ct: int64 := self._wert(args);
+    var cv: int64 := self.opA;
+    if (ct < 0) { return 0; }
+    var t: int64 := self._zweiWerte(self._arg(args, 1), self._arg(args, 2));
+    self.vTyp := t;
+    if (t < 0) { return 0; }
+    if (!self._typGleich(self._typMitElem(t, TEN_ELEM_I1), ct)) {
+      self._meldeFormen("Select: die Bedingung ist kein i1-Tensor derselben Form"c, ct, t);
+    }
+    var v: int64 := alloc(24);
+    poke64(v, cv); poke64(v + 8, self.opA); poke64(v + 16, self.opB);
+    var ty: int64 := alloc(24);
+    poke64(ty, ct); poke64(ty + 8, t); poke64(ty + 16, t);
+    var r: int64 := self._opAnfang("stablehlo.select"c, v, 3);
+    self._opSig(ty, 3, t);
+    self.vTyp := t;
+    return r;
+  }
+
+  fn _emitLogik(op: pchar, args: int64): int64 {
+    if (self._argZahl(args) != 2) {
+      self._melde("And/Or brauchen zwei Operanden"c);
+      return 0;
+    }
+    var t: int64 := self._zweiWerte(args, self._arg(args, 1));
+    self.vTyp := t;
+    if (t < 0) { return 0; }
+    if (self._typElem(t) != TEN_ELEM_I1) { self._melde("And/Or/Not gibt es nur auf i1-Tensoren"c); }
+    return self._opBinaer(op, self.opA, self.opB, t, t, t);
+  }
+
+  fn _emitNicht(args: int64): int64 {
+    if (self._argZahl(args) != 1) {
+      self._melde("Not braucht genau einen Operanden"c);
+      return 0;
+    }
+    var t: int64 := self._wert(args);
+    if (t < 0) { return 0; }
+    if (self._typElem(t) != TEN_ELEM_I1) { self._melde("And/Or/Not gibt es nur auf i1-Tensoren"c); }
+    return self._opUnaer("stablehlo.not"c, self.opA, t, t);
+  }
+
+  // ------------------------------------------------------------------------
+  // #2806: Ausschneiden, Aneinanderhaengen, Auffuellen, Schreiben
+  // ------------------------------------------------------------------------
+
+  // Slice(a, [start], [ende] [, [schritt]]) -- ende ausschliesslich.
+  fn _emitSlice(args: int64): int64 {
+    var anz: int64 := self._argZahl(args);
+    if (anz != 3 && anz != 4) {
+      self._melde("Slice(a, [start], [ende] [, [schritt]])"c);
+      return 0;
+    }
+    var at: int64 := self._wert(args);
+    var av: int64 := self.opA;
+    if (at < 0) { return 0; }
+    var n: int64 := self._typRang(at);
+    var von: int64 := self._listeGenau(self._arg(args, 1), n, "Slice: je Achse ein Startwert"c);
+    var bis: int64 := self._listeGenau(self._arg(args, 2), n, "Slice: je Achse ein Endwert"c);
+    if (von == 0 || bis == 0) { return 0; }
+    var schritt: int64 := alloc(SH_MAX_RANK * 8);
+    var k: int64 := 0;
+    while (k < n) { poke64(schritt + k * 8, 1); k += 1; }
+    if (anz == 4) {
+      schritt := self._listeGenau(self._arg(args, 3), n, "Slice: je Achse ein Schritt"c);
+      if (schritt == 0) { return 0; }
+    }
+    var dims: int64 := alloc(SH_MAX_RANK * 8);
+    k := 0;
+    while (k < n) {
+      var s: int64 := peek64(von + k * 8);
+      var e: int64 := peek64(bis + k * 8);
+      var w: int64 := peek64(schritt + k * 8);
+      if (s >= e || e > self._typD(at, k) || w < 1) {
+        self._melde("Slice: verlangt 0 <= start < ende <= Dimension und schritt >= 1"c);
+        return 0;
+      }
+      poke64(dims + k * 8, (e - s + w - 1) / w);
+      k += 1;
+    }
+    var rt: int64 := self._typAusListe(self._typElem(at), dims, n);
+    var r: int64 := self._opAnfang("stablehlo.slice"c, self._paar(av, 0), 1);
+    self._s(" {start_indices = "c);
+    self._sArr(von, n);
+    self._s(", limit_indices = "c);
+    self._sArr(bis, n);
+    self._s(", strides = "c);
+    self._sArr(schritt, n);
+    self._s("}"c);
+    self._opSig(self._paar(at, 0), 1, rt);
+    self.vTyp := rt;
+    return r;
+  }
+
+  // Concat(a, b, ..., achse)
+  fn _emitConcat(args: int64): int64 {
+    var n: int64 := self._argZahl(args) - 1;
+    if (n < 2) {
+      self._melde("Concat(a, b, ..., achse) braucht mindestens zwei Tensoren"c);
+      return 0;
+    }
+    var ax: int64 := self._angabe(self._arg(args, n));
+    if (ax < 0) { return 0; }
+    var vals: int64 := alloc(n * 8);
+    var typs: int64 := alloc(n * 8);
+    var sum: int64 := 0;
+    var erst: int64 := 0 - 1;
+    var i: int64 := 0;
+    var x: int64 := args;
+    while (i < n) {
+      var t: int64 := self._wert(x);
+      if (t < 0) { return 0; }
+      poke64(vals + i * 8, self.opA);
+      poke64(typs + i * 8, t);
+      if (i == 0) {
+        erst := t;
+        if (ax >= self._typRang(t)) { self._melde("Concat: Achse ausserhalb des Rangs"c); return 0; }
+      } else {
+        var passt: bool := self._typElem(t) == self._typElem(erst) && self._typRang(t) == self._typRang(erst);
+        var k: int64 := 0;
+        while (passt && k < self._typRang(t)) {
+          if (k != ax && self._typD(t, k) != self._typD(erst, k)) { passt := false; }
+          k += 1;
+        }
+        if (!passt) {
+          self._meldeFormen("Concat: ausserhalb der Achse muessen die Formen gleich sein"c, erst, t);
+          return 0;
+        }
+      }
+      sum := sum + self._typD(t, ax);
+      x := self._nx(x);
+      i += 1;
+    }
+    var rt: int64 := self._typMitElem(erst, self._typElem(erst));
+    self._typSetD(rt, ax, sum);
+    var r: int64 := self._opAnfang("stablehlo.concatenate"c, vals, n);
+    self._s(" {dimension = "c);
+    self._i(ax);
+    self._s(" : i64}"c);
+    self._opSig(typs, n, rt);
+    self.vTyp := rt;
+    return r;
+  }
+
+  // Pad(a, wert, [davor], [danach] [, [innen]])
+  fn _emitPad(args: int64): int64 {
+    var anz: int64 := self._argZahl(args);
+    if (anz != 4 && anz != 5) {
+      self._melde("Pad(a, wert, [davor], [danach] [, [innen]])"c);
+      return 0;
+    }
+    var at: int64 := self._wert(args);
+    var av: int64 := self.opA;
+    if (at < 0) { return 0; }
+    var w: int64 := self._arg(args, 1);
+    if (!self._istLiteral(w)) { self._melde("Pad: der Fuellwert ist ein Zahlliteral"c); return 0; }
+    var n: int64 := self._typRang(at);
+    var lo: int64 := self._listeGenau(self._arg(args, 2), n, "Pad: je Achse ein Wert davor"c);
+    var hi: int64 := self._listeGenau(self._arg(args, 3), n, "Pad: je Achse ein Wert danach"c);
+    if (lo == 0 || hi == 0) { return 0; }
+    var innen: int64 := alloc(SH_MAX_RANK * 8);
+    var k: int64 := 0;
+    while (k < n) { poke64(innen + k * 8, 0); k += 1; }
+    if (anz == 5) {
+      innen := self._listeGenau(self._arg(args, 4), n, "Pad: je Achse ein Innenabstand"c);
+      if (innen == 0) { return 0; }
+    }
+    var dims: int64 := alloc(SH_MAX_RANK * 8);
+    k := 0;
+    while (k < n) {
+      var d: int64 := self._typD(at, k);
+      poke64(dims + k * 8, peek64(lo + k * 8) + d + peek64(hi + k * 8) + (d - 1) * peek64(innen + k * 8));
+      k += 1;
+    }
+    var rt: int64 := self._typAusListe(self._typElem(at), dims, n);
+    var st: int64 := self._typNeu(self._typElem(at), 0);
+    var kv: int64 := self._emitKonst(w, st);
+    var r: int64 := self._opAnfang("stablehlo.pad"c, self._paar(av, kv), 2);
+    self._s(" {edge_padding_low = "c);
+    self._sArr(lo, n);
+    self._s(", edge_padding_high = "c);
+    self._sArr(hi, n);
+    self._s(", interior_padding = "c);
+    self._sArr(innen, n);
+    self._s("}"c);
+    self._opSig(self._paar(at, st), 2, rt);
+    self.vTyp := rt;
+    return r;
+  }
+
+  // Iota([dims], achse): i32-Tensor, der entlang der Achse 0, 1, 2 .. zaehlt.
+  fn _emitIota(args: int64): int64 {
+    if (self._argZahl(args) != 2) {
+      self._melde("Iota([dims], achse) braucht zwei Angaben"c);
+      return 0;
+    }
+    var n: int64 := self._listeLesen(args);
+    var dims: int64 := self.lstBuf;
+    if (n < 0) { return 0; }
+    var ax: int64 := self._angabe(self._arg(args, 1));
+    if (ax < 0 || ax >= n) { self._melde("Iota: Achse ausserhalb des Rangs"c); return 0; }
+    var k: int64 := 0;
+    while (k < n) {
+      if (peek64(dims + k * 8) <= 0) { self._melde("Iota: jede Dimension muss groesser als 0 sein"c); return 0; }
+      k += 1;
+    }
+    var rt: int64 := self._typAusListe(TEN_ELEM_I32, dims, n);
+    var r: int64 := self._opAnfang("stablehlo.iota"c, 0, 0);
+    self._s(" {iota_dimension = "c);
+    self._i(ax);
+    self._s(" : i64}"c);
+    self._opSig(0, 0, rt);
+    self.vTyp := rt;
+    return r;
+  }
+
+  // DynamicUpdateSlice(a, stueck, [start]): Kopie von `a` mit `stueck` ab
+  // `start`. Die Startwerte sind Literale und werden statisch geprueft -- XLA
+  // wuerde ein Ueberstehen still an den Rand schieben.
+  fn _emitDus(args: int64): int64 {
+    if (self._argZahl(args) != 3) {
+      self._melde("DynamicUpdateSlice(a, stueck, [start])"c);
+      return 0;
+    }
+    var at: int64 := self._wert(args);
+    var av: int64 := self.opA;
+    if (at < 0) { return 0; }
+    var ut: int64 := self._wert(self._arg(args, 1));
+    var uv: int64 := self.opA;
+    if (ut < 0) { return 0; }
+    var n: int64 := self._typRang(at);
+    if (self._typElem(ut) != self._typElem(at) || self._typRang(ut) != n) {
+      self._meldeFormen("DynamicUpdateSlice: Elementtyp und Rang muessen gleich sein"c, at, ut);
+      return 0;
+    }
+    var von: int64 := self._listeGenau(self._arg(args, 2), n, "DynamicUpdateSlice: je Achse ein Startwert"c);
+    if (von == 0) { return 0; }
+    var vals: int64 := alloc((n + 2) * 8);
+    var typs: int64 := alloc((n + 2) * 8);
+    poke64(vals, av); poke64(vals + 8, uv);
+    poke64(typs, at); poke64(typs + 8, ut);
+    var st: int64 := self._typNeu(TEN_ELEM_I32, 0);
+    var k: int64 := 0;
+    while (k < n) {
+      var s: int64 := peek64(von + k * 8);
+      if (s + self._typD(ut, k) > self._typD(at, k)) {
+        self._meldeFormen("DynamicUpdateSlice: das Stueck ragt ueber den Tensor hinaus"c, at, ut);
+        return 0;
+      }
+      var cv: int64 := self._ssa();
+      self._s("    "c);
+      self._valSchreiben(cv);
+      self._s(" = "c);
+      self._q(); self._s("stablehlo.constant"c); self._q();
+      self._s("() {value = dense<"c);
+      self._i(s);
+      self._s("> : tensor<i32>} : () -> tensor<i32>"c);
+      self._nl();
+      poke64(vals + (k + 2) * 8, cv);
+      poke64(typs + (k + 2) * 8, st);
+      k += 1;
+    }
+    var r: int64 := self._opAnfang("stablehlo.dynamic_update_slice"c, vals, n + 2);
+    self._opSig(typs, n + 2, at);
+    self.vTyp := at;
+    return r;
+  }
+
+  // ------------------------------------------------------------------------
+  // #2806: Faltung. Layout fest: Eingabe [N, C, raum..], Kern [O, I, raum..]
+  // (Vorgabe von jax.lax.conv_general_dilated).
+  // Conv(x, k [, [schritt] [, [davor0, danach0, ..] [, [kernDehnung]
+  //      [, [eingabeDehnung] [, gruppen]]]]])
+  // ------------------------------------------------------------------------
+
+  fn _einsen(n: int64): int64 {
+    var f: int64 := alloc(SH_MAX_RANK * 8);
+    var k: int64 := 0;
+    while (k < n) { poke64(f + k * 8, 1); k += 1; }
+    return f;
+  }
+
+  fn _achsenText(s: int64) {
+    var k: int64 := 0;
+    while (k < s) { self._s(", "c); self._i(k); k += 1; }
+  }
+
+  fn _emitConv(args: int64): int64 {
+    var anz: int64 := self._argZahl(args);
+    if (anz < 2 || anz > 7) {
+      self._melde("Conv(x, kern [, [schritt], [rand], [kernDehnung], [eingabeDehnung], gruppen])"c);
+      return 0;
+    }
+    var at: int64 := self._wert(args);
+    var av: int64 := self.opA;
+    if (at < 0) { return 0; }
+    var kt: int64 := self._wert(self._arg(args, 1));
+    var kv: int64 := self.opA;
+    if (kt < 0) { return 0; }
+    var rang: int64 := self._typRang(at);
+    if (rang < 3 || self._typRang(kt) != rang || self._typElem(at) != self._typElem(kt)) {
+      self._meldeFormen("Conv: Eingabe [N,C,raum..] und Kern [O,I,raum..] gleichen Rangs und Typs"c, at, kt);
+      return 0;
+    }
+    self._keinI1(at);
+    var s: int64 := rang - 2;
+    var schritt: int64 := self._einsen(s);
+    var rand: int64 := alloc(SH_MAX_RANK * 16);
+    var k: int64 := 0;
+    while (k < s * 2) { poke64(rand + k * 8, 0); k += 1; }
+    var kd: int64 := self._einsen(s);
+    var ed: int64 := self._einsen(s);
+    var gruppen: int64 := 1;
+    if (anz > 2) { schritt := self._listeGenau(self._arg(args, 2), s, "Conv: je Raumachse ein Schritt"c); }
+    if (anz > 3) {
+      // Zwei Eintraege je Raumachse, also bis zu 12 -- mehr als eine Liste
+      // hier traegt, deshalb hoechstens vier Raumachsen mit Rand.
+      rand := self._listeGenau(self._arg(args, 3), s * 2, "Conv: Rand als [davor0, danach0, ..]"c);
+    }
+    if (anz > 4) { kd := self._listeGenau(self._arg(args, 4), s, "Conv: je Raumachse eine Kerndehnung"c); }
+    if (anz > 5) { ed := self._listeGenau(self._arg(args, 5), s, "Conv: je Raumachse eine Eingabedehnung"c); }
+    if (anz > 6) { gruppen := self._angabe(self._arg(args, 6)); }
+    if (schritt == 0 || rand == 0 || kd == 0 || ed == 0 || gruppen < 0) { return 0; }
+    if (gruppen < 1 || self._typD(kt, 1) * gruppen != self._typD(at, 1) || self._typD(kt, 0) % gruppen != 0) {
+      self._meldeFormen("Conv: Kanaele passen nicht zur Gruppenzahl"c, at, kt);
+      return 0;
+    }
+    var dims: int64 := alloc(SH_MAX_RANK * 8);
+    poke64(dims, self._typD(at, 0));
+    poke64(dims + 8, self._typD(kt, 0));
+    k := 0;
+    while (k < s) {
+      var w: int64 := peek64(schritt + k * 8);
+      var kdk: int64 := peek64(kd + k * 8);
+      var edk: int64 := peek64(ed + k * 8);
+      if (w < 1 || kdk < 1 || edk < 1) {
+        self._melde("Conv: Schritt und Dehnung muessen groesser als 0 sein"c);
+        return 0;
+      }
+      var platz: int64 := (self._typD(at, k + 2) - 1) * edk + 1 + peek64(rand + k * 16) + peek64(rand + k * 16 + 8);
+      var fenster: int64 := (self._typD(kt, k + 2) - 1) * kdk + 1;
+      if (platz < fenster) {
+        self._meldeFormen("Conv: der Kern ist groesser als die Eingabe samt Rand"c, at, kt);
+        return 0;
+      }
+      poke64(dims + (k + 2) * 8, (platz - fenster) / w + 1);
+      k += 1;
+    }
+    var rt: int64 := self._typAusListe(self._typElem(at), dims, rang);
+    var r: int64 := self._opAnfang("stablehlo.convolution"c, self._paar(av, kv), 2);
+    self._s(" {batch_group_count = 1 : i64, dimension_numbers = #stablehlo.conv<[b, f"c);
+    self._achsenText(s);
+    self._s("]x[o, i"c);
+    self._achsenText(s);
+    self._s("]->[b, f"c);
+    self._achsenText(s);
+    self._s("]>, feature_group_count = "c);
+    self._i(gruppen);
+    self._s(" : i64, window_strides = "c);
+    self._sArr(schritt, s);
+    self._s(", padding = dense<["c);
+    k := 0;
+    while (k < s) {
+      if (k > 0) { self._s(", "c); }
+      self._s("["c);
+      self._sZahlen(rand + k * 16, 2);
+      self._s("]"c);
+      k += 1;
+    }
+    self._s("]> : tensor<"c);
+    self._i(s);
+    self._s("x2xi64>, lhs_dilation = "c);
+    self._sArr(ed, s);
+    self._s(", rhs_dilation = "c);
+    self._sArr(kd, s);
+    self._s("}"c);
+    self._opSig(self._paar(at, kt), 2, rt);
+    self.vTyp := rt;
+    return r;
+  }
+
+  // ------------------------------------------------------------------------
+  // Reduktionen. Anfangswerte sind die neutralen Elemente des Elementtyps;
+  // eine 0 bei ReduceMax waere der klassische stille Default. Bei
+  // Gleitkomma +-unendlich als Bitmuster.
+  // ------------------------------------------------------------------------
+
+  fn _grenzWert(elem: int64, unten: bool) {
+    if (elem == TEN_ELEM_BF16) { if (unten) { self._s("0xFF80"c); } else { self._s("0x7F80"c); } return; }
+    if (elem == TEN_ELEM_F16)  { if (unten) { self._s("0xFC00"c); } else { self._s("0x7C00"c); } return; }
+    if (elem == TEN_ELEM_F32)  { if (unten) { self._s("0xFF800000"c); } else { self._s("0x7F800000"c); } return; }
+    if (elem == TEN_ELEM_F64)  { if (unten) { self._s("0xFFF0000000000000"c); } else { self._s("0x7FF0000000000000"c); } return; }
+    if (elem == TEN_ELEM_I8)   { if (unten) { self._s("-128"c); } else { self._s("127"c); } return; }
+    if (elem == TEN_ELEM_I32)  { if (unten) { self._s("-2147483648"c); } else { self._s("2147483647"c); } return; }
+    if (elem == TEN_ELEM_U8)   { if (unten) { self._s("0"c); } else { self._s("255"c); } return; }
+    if (elem == TEN_ELEM_U16)  { if (unten) { self._s("0"c); } else { self._s("65535"c); } return; }
+    if (elem == TEN_ELEM_U32)  { if (unten) { self._s("0"c); } else { self._s("4294967295"c); } return; }
+    self._melde("Reduktion ueber diesem Elementtyp gibt es nicht"c);
+  }
+
+  // Skalare Konstante: art = SH_RED_*.
+  fn _neutral(st: int64, art: int64): int64 {
+    var elem: int64 := self._typElem(st);
+    var v: int64 := self._ssa();
+    self._s("    "c);
+    self._valSchreiben(v);
+    self._s(" = "c);
+    self._q(); self._s("stablehlo.constant"c); self._q();
+    self._s("() {value = dense<"c);
+    if (art == SH_RED_MAX) { self._grenzWert(elem, true); }
+    else if (art == SH_RED_MIN) { self._grenzWert(elem, false); }
+    else {
+      if (art == SH_RED_PRODUKT) { self._s("1"c); } else { self._s("0"c); }
+      if (self._elemIstGleitkomma(elem)) { self._s(".0"c); }
+    }
+    self._s("> : "c);
+    self._typSchreiben(st);
+    self._s("} : () -> "c);
+    self._typSchreiben(st);
+    self._nl();
+    return v;
+  }
+
+  // Ein Regionsname: `%ra3`.
+  fn _rn(name: pchar, n: int64) {
+    self._s(name);
+    self._i(n);
+  }
+
+  // Achsen einer Reduktion: eine Zahl oder eine Liste, jede hoechstens einmal.
+  // Rueckgabe: Bitmaske, 0 = gemeldet.
+  fn _achsen(e: int64, rang: int64): int64 {
+    var n: int64 := 1;
+    var arr: int64 := alloc(SH_MAX_RANK * 8);
+    if (self._k(e) == NK_ARRAY_LIT) {
+      n := self._listeLesen(e);
+      arr := self.lstBuf;
+    } else {
+      poke64(arr, self._angabe(e));
+    }
+    var maske: int64 := 0;
+    var k: int64 := 0;
+    while (k < n) {
+      var ax: int64 := peek64(arr + k * 8);
+      if (ax < 0 || ax >= rang || (maske & (1 << ax)) != 0) {
+        self._melde("Reduce*: Achsennummer ausserhalb des Rangs oder doppelt"c);
+        return 0;
+      }
+      maske := maske | (1 << ax);
+      k += 1;
+    }
+    return maske;
+  }
+
+  // Reduce*(a, achse | [achsen]) -> stablehlo.reduce mit Rumpfregion.
+  fn _emitReduce(args: int64, art: int64): int64 {
+    if (self._argZahl(args) != 2) {
+      self._melde("Reduce*(a, achse) braucht zwei Angaben"c);
+      return 0;
+    }
+    var at: int64 := self._wert(args);
+    var av: int64 := self.opA;
+    if (at < 0) { return 0; }
+    var maske: int64 := self._achsen(self._nx(args), self._typRang(at));
+    if (maske == 0) { return 0; }
+    self._keinI1(at);
+    var elem: int64 := self._typElem(at);
+    var skalar: int64 := self._typNeu(elem, 0);
+    var dims: int64 := alloc(SH_MAX_RANK * 8);
+    var weg: int64 := alloc(SH_MAX_RANK * 8);
+    var k: int64 := 0;
+    var z: int64 := 0;
+    var w: int64 := 0;
+    while (k < self._typRang(at)) {
+      if ((maske & (1 << k)) == 0) { poke64(dims + z * 8, self._typD(at, k)); z += 1; }
+      else { poke64(weg + w * 8, k); w += 1; }
+      k += 1;
+    }
+    var rt: int64 := self._typAusListe(elem, dims, z);
+    var iv: int64 := self._neutral(skalar, art);
+    var op: pchar := "stablehlo.add"c;
+    if (art == SH_RED_MAX) { op := "stablehlo.maximum"c; }
+    if (art == SH_RED_MIN) { op := "stablehlo.minimum"c; }
+    if (art == SH_RED_PRODUKT) { op := "stablehlo.multiply"c; }
+
+    var r: int64 := self._opAnfang("stablehlo.reduce"c, self._paar(av, iv), 2);
+    self._s(" ({"c);
     self._nl();
     var rn: int64 := self.redN;
     self.redN := rn + 1;
-    self._s("    ^bb0(%ra"c);
-    self._i(rn);
+    self._s("    ^bb0("c);
+    self._rn("%ra"c, rn);
     self._s(": "c);
     self._typSchreiben(skalar);
-    self._s(", %rb"c);
-    self._i(rn);
+    self._s(", "c);
+    self._rn("%rb"c, rn);
     self._s(": "c);
     self._typSchreiben(skalar);
     self._s("):"c);
     self._nl();
-    self._s("      %rr"c);
-    self._i(rn);
+    self._s("      "c);
+    self._rn("%rr"c, rn);
     self._s(" = "c);
-    self._q();
-    if (istSumme != 0) { self._s("stablehlo.add"c); } else { self._s("stablehlo.maximum"c); }
-    self._q();
-    self._s("(%ra"c);
-    self._i(rn);
-    self._s(", %rb"c);
-    self._i(rn);
-    self._s(") : ("c);
-    self._typSchreiben(skalar);
+    self._q(); self._s(op); self._q();
+    self._s("("c);
+    self._rn("%ra"c, rn);
     self._s(", "c);
-    self._typSchreiben(skalar);
-    self._s(") -> "c);
-    self._typSchreiben(skalar);
-    self._nl();
+    self._rn("%rb"c, rn);
+    self._s(")"c);
+    self._opSig(self._paar(skalar, skalar), 2, skalar);
     self._s("      "c);
     self._q(); self._s("stablehlo.return"c); self._q();
-    self._s("(%rr"c);
-    self._i(rn);
+    self._s("("c);
+    self._rn("%rr"c, rn);
     self._s(") : ("c);
     self._typSchreiben(skalar);
+    self._s(") -> ()"c);
+    self._nl();
+    self._s("    }) {dimensions = "c);
+    self._sArr(weg, w);
+    self._s("}"c);
+    self._opSig(self._paar(at, skalar), 2, rt);
+    self.vTyp := rt;
+    return r;
+  }
+
+  // Zeilen der ArgMax-Rumpfregion: Vergleich bzw. Verknuepfung zweier Skalare.
+  fn _rgVergleich(ziel: pchar, richtung: pchar, a: pchar, b: pchar, rn: int64, t: int64) {
+    var sb: int64 := self._typNeu(TEN_ELEM_I1, 0);
+    self._s("      "c);
+    self._rn(ziel, rn);
+    self._s(" = \"stablehlo.compare\"("c);
+    self._rn(a, rn); self._s(", "c); self._rn(b, rn);
+    self._s(") {comparison_direction = #stablehlo<comparison_direction "c);
+    self._s(richtung);
+    self._s(">}"c);
+    self._opSig(self._paar(t, t), 2, sb);
+  }
+
+  fn _rgLogik(ziel: pchar, op: pchar, a: pchar, b: pchar, rn: int64, sb: int64) {
+    self._s("      "c);
+    self._rn(ziel, rn);
+    self._s(" = "c);
+    self._q(); self._s(op); self._q();
+    self._s("("c);
+    self._rn(a, rn); self._s(", "c); self._rn(b, rn);
+    self._s(")"c);
+    self._opSig(self._paar(sb, sb), 2, sb);
+  }
+
+  // ArgMax(a, achse): i32-Index des ersten Maximums; NaN zaehlt als Maximum,
+  // das erste NaN gewinnt (wie numpy). Reduktion ueber das PAAR (Wert, Index).
+  fn _emitArgMax(args: int64): int64 {
+    if (self._argZahl(args) != 2) {
+      self._melde("ArgMax(a, achse) braucht zwei Angaben"c);
+      return 0;
+    }
+    var at: int64 := self._wert(args);
+    var av: int64 := self.opA;
+    if (at < 0) { return 0; }
+    var ax: int64 := self._angabe(self._nx(args));
+    if (ax < 0 || ax >= self._typRang(at)) { self._melde("ArgMax: Achse ausserhalb des Rangs"c); return 0; }
+    self._keinI1(at);
+    var elem: int64 := self._typElem(at);
+    var st: int64 := self._typNeu(elem, 0);
+    var si: int64 := self._typNeu(TEN_ELEM_I32, 0);
+    var sb: int64 := self._typNeu(TEN_ELEM_I1, 0);
+    var it: int64 := self._typMitElem(at, TEN_ELEM_I32);
+    var dims: int64 := alloc(SH_MAX_RANK * 8);
+    var k: int64 := 0;
+    var z: int64 := 0;
+    while (k < self._typRang(at)) {
+      if (k != ax) { poke64(dims + z * 8, self._typD(at, k)); z += 1; }
+      k += 1;
+    }
+    var rw: int64 := self._typAusListe(elem, dims, z);
+    var ri: int64 := self._typAusListe(TEN_ELEM_I32, dims, z);
+
+    var idx: int64 := self._opAnfang("stablehlo.iota"c, 0, 0);
+    self._s(" {iota_dimension = "c);
+    self._i(ax);
+    self._s(" : i64}"c);
+    self._opSig(0, 0, it);
+    var v0: int64 := self._neutral(st, SH_RED_MAX);
+    var i0: int64 := self._neutral(si, SH_RED_SUMME);
+
+    var rn: int64 := self.redN;
+    self.redN := rn + 1;
+    var r: int64 := self._ssa();
+    self._s("    "c);
+    self._valSchreiben(r);
+    self._s(":2 = "c);
+    self._q(); self._s("stablehlo.reduce"c); self._q();
+    self._s("("c);
+    self._valSchreiben(av); self._s(", "c);
+    self._valSchreiben(idx); self._s(", "c);
+    self._valSchreiben(v0); self._s(", "c);
+    self._valSchreiben(i0);
+    self._s(") ({"c);
+    self._nl();
+    self._s("    ^bb0("c);
+    self._rn("%ra"c, rn); self._s(": "c); self._typSchreiben(st); self._s(", "c);
+    self._rn("%ri"c, rn); self._s(": "c); self._typSchreiben(si); self._s(", "c);
+    self._rn("%rb"c, rn); self._s(": "c); self._typSchreiben(st); self._s(", "c);
+    self._rn("%rj"c, rn); self._s(": "c); self._typSchreiben(si);
+    self._s("):"c);
+    self._nl();
+    // behalten = a > b | (a ist NaN & (b ist Zahl | ia < ib)) | (a == b & ia < ib).
+    // Die Reihenfolge einer Reduktion ist in StableHLO nicht festgelegt; der
+    // Gleichstand entscheidet deshalb ueber den Index, nicht ueber die Seite.
+    // Die XLA-CPU reduziert der Reihe nach und kann das NICHT unterscheiden.
+    self._rgVergleich("%rg"c, "GT"c, "%ra"c, "%rb"c, rn, st);
+    self._rgVergleich("%rn"c, "NE"c, "%ra"c, "%ra"c, rn, st);
+    self._rgVergleich("%rz"c, "EQ"c, "%rb"c, "%rb"c, rn, st);
+    self._rgVergleich("%rl"c, "LT"c, "%ri"c, "%rj"c, rn, si);
+    self._rgVergleich("%re"c, "EQ"c, "%ra"c, "%rb"c, rn, st);
+    self._rgLogik("%rx"c, "stablehlo.or"c, "%rz"c, "%rl"c, rn, sb);
+    self._rgLogik("%ry"c, "stablehlo.and"c, "%rn"c, "%rx"c, rn, sb);
+    self._rgLogik("%rw"c, "stablehlo.and"c, "%re"c, "%rl"c, rn, sb);
+    self._rgLogik("%rv"c, "stablehlo.or"c, "%rg"c, "%ry"c, rn, sb);
+    self._rgLogik("%ro"c, "stablehlo.or"c, "%rv"c, "%rw"c, rn, sb);
+    var m: int64 := 0;
+    while (m < 2) {
+      var t: int64 := st;
+      if (m == 1) { t := si; }
+      self._s("      "c);
+      if (m == 0) { self._rn("%rs"c, rn); } else { self._rn("%rt"c, rn); }
+      self._s(" = \"stablehlo.select\"("c);
+      self._rn("%ro"c, rn); self._s(", "c);
+      if (m == 0) { self._rn("%ra"c, rn); self._s(", "c); self._rn("%rb"c, rn); }
+      else { self._rn("%ri"c, rn); self._s(", "c); self._rn("%rj"c, rn); }
+      self._s(") : ("c);
+      self._typSchreiben(sb); self._s(", "c);
+      self._typSchreiben(t); self._s(", "c);
+      self._typSchreiben(t);
+      self._s(") -> "c);
+      self._typSchreiben(t);
+      self._nl();
+      m += 1;
+    }
+    self._s("      \"stablehlo.return\"("c);
+    self._rn("%rs"c, rn); self._s(", "c); self._rn("%rt"c, rn);
+    self._s(") : ("c);
+    self._typListe(self._paar(st, si), 2);
     self._s(") -> ()"c);
     self._nl();
     self._s("    }) {dimensions = array<i64: "c);
     self._i(ax);
     self._s(">} : ("c);
-    self._typSchreiben(at);
-    self._s(", "c);
-    self._typSchreiben(skalar);
-    self._s(") -> "c);
-    self._typSchreiben(rt);
+    var sig: int64 := alloc(32);
+    poke64(sig, at); poke64(sig + 8, it); poke64(sig + 16, st); poke64(sig + 24, si);
+    self._typListe(sig, 4);
+    self._s(") -> ("c);
+    self._typListe(self._paar(rw, ri), 2);
+    self._s(")"c);
     self._nl();
-    self.vTyp := rt;
-    return r;
+    self.vTyp := ri;
+    return r - SH_VAL_SSA + SH_VAL_ZWEIT;
   }
 
   // Steht der Name des Knotens in SH_AUFRUFE?
@@ -1165,18 +1925,39 @@ pub type EmitStableHLO = class {
     var fi: int64 := self._fnFind(e);
     if (fi >= 0) { return self._emitUserCall(e, fi); }
     if (self._nameIst(e, "Dot"c))        { return self._emitDot(args); }
+    if (self._nameIst(e, "Conv"c))       { return self._emitConv(args); }
     if (self._nameIst(e, "Transpose"c))  { return self._emitTranspose(args); }
     if (self._nameIst(e, "Reshape"c))    { return self._emitReshape(args); }
     if (self._nameIst(e, "Broadcast"c))  { return self._emitBroadcast(args); }
-    if (self._nameIst(e, "ReduceSum"c))  { return self._emitReduce(args, 1); }
-    if (self._nameIst(e, "ReduceMax"c))  { return self._emitReduce(args, 0); }
+    if (self._nameIst(e, "Slice"c))      { return self._emitSlice(args); }
+    if (self._nameIst(e, "Concat"c))     { return self._emitConcat(args); }
+    if (self._nameIst(e, "Pad"c))        { return self._emitPad(args); }
+    if (self._nameIst(e, "Iota"c))       { return self._emitIota(args); }
+    if (self._nameIst(e, "DynamicUpdateSlice"c)) { return self._emitDus(args); }
+    if (self._nameIst(e, "Select"c))     { return self._emitSelect(args); }
+    if (self._nameIst(e, "And"c))        { return self._emitLogik("stablehlo.and"c, args); }
+    if (self._nameIst(e, "Or"c))         { return self._emitLogik("stablehlo.or"c, args); }
+    if (self._nameIst(e, "Not"c))        { return self._emitNicht(args); }
+    if (self._nameIst(e, "ReduceSum"c))  { return self._emitReduce(args, SH_RED_SUMME); }
+    if (self._nameIst(e, "ReduceMax"c))  { return self._emitReduce(args, SH_RED_MAX); }
+    if (self._nameIst(e, "ReduceMin"c))  { return self._emitReduce(args, SH_RED_MIN); }
+    if (self._nameIst(e, "ReduceProd"c)) { return self._emitReduce(args, SH_RED_PRODUKT); }
+    if (self._nameIst(e, "ArgMax"c))     { return self._emitArgMax(args); }
+    if (self._nameIst(e, "ConvertI1"c))   { return self._emitConvert(args, TEN_ELEM_I1); }
     if (self._nameIst(e, "ConvertBf16"c)) { return self._emitConvert(args, TEN_ELEM_BF16); }
+    if (self._nameIst(e, "ConvertF16"c))  { return self._emitConvert(args, TEN_ELEM_F16); }
     if (self._nameIst(e, "ConvertF32"c))  { return self._emitConvert(args, TEN_ELEM_F32); }
+    if (self._nameIst(e, "ConvertF64"c))  { return self._emitConvert(args, TEN_ELEM_F64); }
     if (self._nameIst(e, "ConvertI8"c))   { return self._emitConvert(args, TEN_ELEM_I8); }
     if (self._nameIst(e, "ConvertI32"c))  { return self._emitConvert(args, TEN_ELEM_I32); }
+    if (self._nameIst(e, "ConvertU8"c))   { return self._emitConvert(args, TEN_ELEM_U8); }
+    if (self._nameIst(e, "ConvertU16"c))  { return self._emitConvert(args, TEN_ELEM_U16); }
+    if (self._nameIst(e, "ConvertU32"c))  { return self._emitConvert(args, TEN_ELEM_U32); }
     if (self._nameIst(e, "Maximum"c))    { return self._emitElemZwei("stablehlo.maximum"c, args); }
     if (self._nameIst(e, "Minimum"c))    { return self._emitElemZwei("stablehlo.minimum"c, args); }
     if (self._nameIst(e, "Exponential"c)) { return self._emitElemEins("stablehlo.exponential"c, args, 1); }
+    if (self._nameIst(e, "Expm1"c))       { return self._emitElemEins("stablehlo.exponential_minus_one"c, args, 1); }
+    if (self._nameIst(e, "Log1p"c))       { return self._emitElemEins("stablehlo.log_plus_one"c, args, 1); }
     if (self._nameIst(e, "Tanh"c))        { return self._emitElemEins("stablehlo.tanh"c, args, 1); }
     if (self._nameIst(e, "Logistic"c))    { return self._emitElemEins("stablehlo.logistic"c, args, 1); }
     if (self._nameIst(e, "Sqrt"c))        { return self._emitElemEins("stablehlo.sqrt"c, args, 1); }
@@ -1227,8 +2008,14 @@ pub type EmitStableHLO = class {
       if (op == TK_MINUS) { return self._emitZweiOperanden("stablehlo.subtract"c, self._c0(e), self._c1(e)); }
       if (op == TK_STAR)  { return self._emitZweiOperanden("stablehlo.multiply"c, self._c0(e), self._c1(e)); }
       if (op == TK_SLASH) { return self._emitZweiOperanden("stablehlo.divide"c, self._c0(e), self._c1(e)); }
+      if (op == TK_EQ2) { return self._emitVergleich("EQ"c, self._c0(e), self._c1(e)); }
+      if (op == TK_NEQ) { return self._emitVergleich("NE"c, self._c0(e), self._c1(e)); }
+      if (op == TK_LT)  { return self._emitVergleich("LT"c, self._c0(e), self._c1(e)); }
+      if (op == TK_LE)  { return self._emitVergleich("LE"c, self._c0(e), self._c1(e)); }
+      if (op == TK_GT)  { return self._emitVergleich("GT"c, self._c0(e), self._c1(e)); }
+      if (op == TK_GE)  { return self._emitVergleich("GE"c, self._c0(e), self._c1(e)); }
       self._melde("dieser Operator ist in einer Graph-Unit nicht enthalten"c);
-      self._hinweis("elementweise gibt es + - * /; Vergleiche und Bitoperationen nicht"c);
+      self._hinweis("elementweise gibt es + - * / und Vergleiche; fuer i1 And/Or/Not"c);
       self.vTyp := 0 - 1;
       return 0;
     }
@@ -1238,6 +2025,7 @@ pub type EmitStableHLO = class {
       var nv: int64 := self._emitExpr(self._c0(e));
       var nt: int64 := self.vTyp;
       if (nt < 0) { return 0; }
+      self._keinI1(nt);
       self.vTyp := nt;
       return self._opUnaer("stablehlo.negate"c, nv, nt, nt);
     }
@@ -1283,7 +2071,7 @@ pub type EmitStableHLO = class {
       if (self._bindFind(self._so(p), self._sl(p)) >= 0) {
         self._meldeName("Parametername doppelt"c, p);
       }
-      self._bindAdd(self._so(p), self._sl(p), argN * 2 + SH_VAL_ARG, pt);
+      self._bindAdd(self._so(p), self._sl(p), argN * 4 + SH_VAL_ARG, pt);
       argN += 1;
       p := self._nx(p);
     }

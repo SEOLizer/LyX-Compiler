@@ -267,8 +267,34 @@ fehlerfall "Schleife" "nicht enthalten" \
   '}'
 fehlerfall "Dimension 0" "Dimension" \
   'pub fn main(a: Tensor[0,4,f32]): Tensor[0,4,f32] { return a; }'
-fehlerfall "Elementtyp f16" "Elementtyp" \
-  'pub fn main(a: Tensor[4,4,f16]): Tensor[4,4,f16] { return a; }'
+fehlerfall "Elementtyp i64" "Elementtyp" \
+  'pub fn main(a: Tensor[4,4,i64]): Tensor[4,4,i64] { return a; }'
+# #2806: je neuer Operation der Fall, der sonst ungueltigen oder anderen Text
+# ergaebe. M = Signatur mit zwei 2x3-Tensoren, B = mit i1-Maske.
+M='pub fn main(a: Tensor[2,3,f32], b: Tensor[2,3,f32]): Tensor[2,3,f32] {'
+fehlerfall "Rechnen auf i1" "keine Rechnung" "$M return (a > b) + (a < b); }"
+fehlerfall "And auf f32" "nur auf i1" "$M return And(a, b); }"
+fehlerfall "Select ohne i1" "kein i1-Tensor" "$M return Select(a, a, b); }"
+fehlerfall "Literal neben i1" "neben einem i1" "$M return And(a > b, 1); }"
+fehlerfall "Literal ausserhalb u8" "ausserhalb des Elementtyps" \
+  'pub fn main(a: Tensor[2,u8]): Tensor[2,u8] { return a * 300; }'
+fehlerfall "negatives Literal in u32" "ausserhalb des Elementtyps" \
+  'pub fn main(a: Tensor[2,u32]): Tensor[2,u32] { return a + -1; }'
+fehlerfall "Abs auf u8" "vorzeichenlos" 'pub fn main(a: Tensor[2,u8]): Tensor[2,u8] { return Abs(a); }'
+fehlerfall "Slice ueber den Rand" "Slice:" "$M return Slice(a, [0,0], [2,4]); }"
+fehlerfall "Concat ausserhalb der Achse" "Formen gleich" \
+  'pub fn main(a: Tensor[2,3,f32], b: Tensor[3,3,f32]): Tensor[5,3,f32] { return Concat(a, b, 1); }'
+fehlerfall "Pad: Fuellwert kein Literal" "Fuellwert" "$M return Pad(a, b, [0,0], [0,0]); }"
+fehlerfall "Iota: Achse" "Iota:" "$M return ConvertF32(Iota([2,3], 2)); }"
+fehlerfall "DynamicUpdateSlice ragt ueber" "ragt ueber" "$M return DynamicUpdateSlice(a, b, [1,0]); }"
+fehlerfall "Stapel-Dot: Stapelachse" "Stapelachsen" \
+  'pub fn main(a: Tensor[2,3,4,f32], b: Tensor[3,4,5,f32]): Tensor[2,3,5,f32] { return Dot(a, b); }'
+fehlerfall "Conv: Kanaele" "Kanaele" \
+  'pub fn main(a: Tensor[1,3,4,f32], k: Tensor[2,2,2,f32]): Tensor[1,2,3,f32] { return Conv(a, k); }'
+fehlerfall "Conv: Kern zu gross" "groesser als die Eingabe" \
+  'pub fn main(a: Tensor[1,1,2,f32], k: Tensor[1,1,3,f32]): Tensor[1,1,1,f32] { return Conv(a, k); }'
+fehlerfall "Reduce: Achse doppelt" "doppelt" "$M return ReduceSum(a, [0,0]); }"
+fehlerfall "ArgMax: Achse" "ArgMax:" "$M return ConvertF32(ArgMax(a, 2)); }"
 fehlerfall "Funktion heisst nicht main" "muss .main. heissen" \
   'pub fn helfer(a: Tensor[4,4,f32]): Tensor[4,4,f32] { return a; }'
 fehlerfall "nie gerufene Funktion" "nie gerufen" \
@@ -297,7 +323,7 @@ fehlerfall "keine Permutation" "keine Permutation" \
   'pub fn main(a: Tensor[4,4,f32]): Tensor[4,4,f32] { var b := Transpose(a, [0,0]); return b; }'
 fehlerfall "Reshape aendert Elementzahl" "Elementzahl" \
   'pub fn main(a: Tensor[4,4,f32]): Tensor[8,4,f32] { return Reshape(a, [8,4]); }'
-fehlerfall "exp auf i32" "nur auf bf16/f32" \
+fehlerfall "exp auf i32" "nur auf bf16" \
   'pub fn main(a: Tensor[4,4,i32]): Tensor[4,4,i32] { return Exponential(a); }'
 fehlerfall "angeschriebener Typ falsch" "angeschriebener Typ" \
   'pub fn main(a: Tensor[4,4,f32]): Tensor[4,4,f32] { var b: Tensor[4,5,f32] := a; return b; }'
@@ -364,6 +390,59 @@ for M in 's/callee = @f/callee = @g/' '/func.call/s/-> tensor<2x2xf32>$/-> tenso
     ok "#2805 Pruefer lehnt verfaelschten Aufruf ab: $M"
   fi
 done
+
+# #2806: die neuen Zweige des Pruefers. Je Operation ein verfaelschter Posten
+# in einem Graphen, den er unverfaelscht annimmt.
+cat > "$TMP/n.lyx" <<'EOF'
+pub fn main(a: Tensor[2,3,f32], k: Tensor[1,2,2,f32], x: Tensor[1,2,3,f32], y: Tensor[2,2,2,f32]): Tensor[2,3,f32] {
+  var d := Dot(y, y);
+  var m := a > 0.0;
+  var s := Select(m, a, a);
+  var t := Slice(s, [0,0], [2,2]);
+  var c := Concat(t, t, 1);
+  var p := Pad(c, 0.0, [0,0], [1,0]);
+  var i := Iota([2,3], 1);
+  var u := DynamicUpdateSlice(s, t, [0,1]);
+  var f := Conv(x, k);
+  var g := ArgMax(a, 1);
+  return u + ConvertF32(i);
+}
+EOF
+uebersetzen "$TMP/n.lyx" "$TMP/n.mlir"
+if ! python3 -I "$PRUEF" "$TMP/n.mlir" >/dev/null 2>&1; then
+  bad "#2806 Pruefer nimmt den unverfaelschten Graphen an" "$(python3 -I "$PRUEF" "$TMP/n.mlir" 2>&1 | head -3) $AUS"
+else
+  while IFS= read -r M; do
+    sed "$M" "$TMP/n.mlir" > "$TMP/mut.mlir"
+    if cmp -s "$TMP/n.mlir" "$TMP/mut.mlir" || python3 -I "$PRUEF" "$TMP/mut.mlir" >/dev/null 2>&1; then
+      bad "#2806 Pruefer-Gegenprobe" "angenommen oder nicht verfaelscht: $M"
+    else
+      ok "#2806 Pruefer lehnt ab: $M"
+    fi
+  done <<'EOF'
+s/comparison_direction GT/comparison_direction XX/
+s/rhs_batching_dimensions = \[0\]/rhs_batching_dimensions = [1]/
+/stablehlo.select/s/(tensor<2x3xi1>, /(tensor<2x3xf32>, /
+s/limit_indices = array<i64: 2, 2>/limit_indices = array<i64: 2, 4>/
+s/dimension = 1 : i64}/dimension = 0 : i64}/
+s/edge_padding_high = array<i64: 1, 0>/edge_padding_high = array<i64: 2, 0>/
+s/iota_dimension = 1 /iota_dimension = 1 /;/stablehlo.iota/s/-> tensor<2x3xi32>/-> tensor<2x3xf32>/
+/dynamic_update_slice/s/-> tensor<2x3xf32>/-> tensor<2x2xf32>/
+s/window_strides = array<i64: 1>/window_strides = array<i64: 2>/
+/dimensions = array<i64: 1>} :/s/-> (tensor<2xf32>, tensor<2xi32>)/-> (tensor<2xf32>, tensor<3xi32>)/
+EOF
+fi
+
+# Dieselbe externe Abnahme wie 1b, ueber die Graphen aus 1c, 2805 und 2806:
+# Parser UND Verifier im strengen Kontext des Abnahmewerkzeugs.
+NEUE=("$TMP/c.mlir" "$TMP/n.mlir")
+for f in "$TMP"/w_*.mlir; do [ -f "$f" ] && NEUE+=("$f"); done
+ABN_AUS=$(python3 "$ABN" "${NEUE[@]}" 2>&1); ABN_RC=$?
+case "$ABN_RC" in
+  0) ok "#2805/#2806 echter StableHLO-Leser nimmt alle ${#NEUE[@]} Module an und verifiziert sie" ;;
+  2) echo "SKIP: #2805/#2806 externe Syntaxabnahme uebersprungen." ;;
+  *) bad "#2805/#2806 externe Syntaxabnahme" "rc=$ABN_RC: $(printf '%s' "$ABN_AUS" | grep -A5 '^FAIL' | head -12)" ;;
+esac
 
 # ---------------------------------------------------------------------------
 # 4. Tensortyp auf einem CPU-Ziel: abgewiesen, und die Meldung nennt das ZIEL.

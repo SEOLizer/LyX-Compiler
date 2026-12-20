@@ -787,12 +787,14 @@ FixedArrayType      = "[" ConstExpr "]" Type
 
 TensorType          = "Tensor" "[" IntLiteral { "," IntLiteral } "," TensorElemType "]" ;
 
-TensorElemType      = "bf16" | "f32" | "i8" | "i32" ;
+TensorElemType      = "i1" | "bf16" | "f16" | "f32" | "f64"
+                    | "i8" | "i32" | "u8" | "u16" | "u32" ;
 
 (* #2791: Tensortyp mit STATISCHER Form, nur mit `--target=stablehlo`. Die
    Dimensionen sind Zahlliterale, der letzte Eintrag ist der Elementtyp:
    `Tensor[128,256,bf16]`. Rang 0 gibt es nicht, und eine Dimension <= 0 wird
-   gemeldet.
+   gemeldet. `i1` ist der Ergebnistyp der Vergleiche `== != < <= > >=`
+   (#2806); gerechnet wird darauf nicht, nur `And`/`Or`/`Not`/`Select`.
 
    WARUM NUR LITERALE. Das Erzeugnis dieses Ziels ist StableHLO-Text; eine
    unbeschraenkte dynamische Dimension laesst libtpu abort() rufen und nimmt

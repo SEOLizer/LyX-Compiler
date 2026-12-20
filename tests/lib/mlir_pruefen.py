@@ -19,7 +19,9 @@
 #      definierenden Stelle ueberein.
 #   4. Die Ergebnisform jeder Operation stimmt mit der unabhaengigen
 #      Nachrechnung ueberein (dot_general, broadcast_in_dim, transpose,
-#      reshape, reduce, convert, elementwise, constant).
+#      reshape, reduce, convert, elementwise, constant; #2806: compare, select,
+#      and/or/not, slice, concatenate, pad, iota, dynamic_update_slice,
+#      convolution).
 #   5. Der Rueckgabetyp von func.return ist der deklarierte Rueckgabetyp.
 #   6. #2805: func.call nennt eine VORHER definierte Funktion, und Argument-
 #      und Ergebnistypen stimmen mit deren Signatur ueberein. SSA-Namen gelten
@@ -30,7 +32,9 @@
 import re
 import sys
 
-ELEM = ("bf16", "f32", "i8", "i32")
+ELEM = ("i1", "bf16", "f16", "f32", "f64", "i8", "i32", "ui8", "ui16", "ui32")
+FLIESS = ("bf16", "f16", "f32", "f64")
+V = r"%\w+(?:#\d+)?"      # SSA-Name, auch das zweite Ergebnis `%3#1`
 
 
 def typ_lesen(t):
@@ -59,14 +63,19 @@ def typ_text(form):
 ELEMENTWEISE_ZWEI = {
     "stablehlo.add", "stablehlo.subtract", "stablehlo.multiply",
     "stablehlo.divide", "stablehlo.maximum", "stablehlo.minimum",
+    "stablehlo.and", "stablehlo.or",
 }
+LOGIK = {"stablehlo.and", "stablehlo.or", "stablehlo.not"}
+RICHTUNGEN = ("EQ", "NE", "LT", "LE", "GT", "GE")
 ELEMENTWEISE_EINS = {
     "stablehlo.exponential", "stablehlo.tanh", "stablehlo.logistic",
     "stablehlo.sqrt", "stablehlo.rsqrt", "stablehlo.abs", "stablehlo.negate",
+    "stablehlo.exponential_minus_one", "stablehlo.log_plus_one", "stablehlo.not",
 }
 NUR_FLIESS = {
     "stablehlo.exponential", "stablehlo.tanh", "stablehlo.logistic",
     "stablehlo.sqrt", "stablehlo.rsqrt",
+    "stablehlo.exponential_minus_one", "stablehlo.log_plus_one",
 }
 
 
@@ -77,26 +86,94 @@ def erwartete_form(op, operanden, attrs, zeile):
             raise ValueError("%s mit %d Operanden" % (op, len(operanden)))
         if operanden[0] != operanden[1]:
             raise ValueError("%s: Operandenformen verschieden" % op)
+        if (operanden[0][1] == "i1") != (op in LOGIK):
+            raise ValueError("%s: Elementtyp %s" % (op, operanden[0][1]))
         return operanden[0]
     if op in ELEMENTWEISE_EINS:
         if len(operanden) != 1:
             raise ValueError("%s mit %d Operanden" % (op, len(operanden)))
-        if op in NUR_FLIESS and operanden[0][1] not in ("bf16", "f32"):
+        if op in NUR_FLIESS and operanden[0][1] not in FLIESS:
             raise ValueError("%s auf Ganzzahltyp" % op)
+        if (operanden[0][1] == "i1") != (op in LOGIK):
+            raise ValueError("%s: Elementtyp %s" % (op, operanden[0][1]))
         return operanden[0]
     if op == "stablehlo.dot_general":
         (ad, ae), (bd, be) = operanden
-        if len(ad) != 2 or len(bd) != 2:
-            raise ValueError("dot_general: nicht Rang 2")
-        if ae != be:
-            raise ValueError("dot_general: Elementtypen verschieden")
+        r = len(ad)
+        if r < 2 or len(bd) != r:
+            raise ValueError("dot_general: Raenge passen nicht")
+        if ae != be or ae == "i1":
+            raise ValueError("dot_general: Elementtypen")
         lc = attrs["lhs_contracting_dimensions"]
         rc = attrs["rhs_contracting_dimensions"]
-        if lc != [1] or rc != [0]:
+        lb = attrs.get("lhs_batching_dimensions", [])
+        rb = attrs.get("rhs_batching_dimensions", [])
+        if lc != [r - 1] or rc != [r - 2]:
             raise ValueError("dot_general: unerwartete contracting dims %r/%r" % (lc, rc))
-        if ad[1] != bd[0]:
+        if lb != list(range(r - 2)) or rb != lb or ad[:r - 2] != bd[:r - 2]:
+            raise ValueError("dot_general: Stapelachsen passen nicht")
+        if ad[r - 1] != bd[r - 2]:
             raise ValueError("dot_general: innere Dimensionen passen nicht")
-        return ((ad[0], bd[1]), ae)
+        return (ad[:r - 1] + (bd[r - 1],), ae)
+    if op == "stablehlo.compare":
+        a, b = operanden
+        if a != b or attrs.get("comparison_direction") not in RICHTUNGEN:
+            raise ValueError("compare: Formen oder Richtung")
+        return (a[0], "i1")
+    if op == "stablehlo.select":
+        c, a, b = operanden
+        if a != b or c != (a[0], "i1"):
+            raise ValueError("select: Formen passen nicht")
+        return a
+    if op == "stablehlo.slice":
+        (ad, ae), = operanden
+        s0, s1, st = attrs["start_indices"], attrs["limit_indices"], attrs["strides"]
+        if not (len(s0) == len(s1) == len(st) == len(ad)) or any(
+                not (0 <= a < b <= d and w >= 1) for a, b, w, d in zip(s0, s1, st, ad)):
+            raise ValueError("slice: Grenzen ausserhalb")
+        return (tuple(len(range(a, b, w)) for a, b, w in zip(s0, s1, st)), ae)
+    if op == "stablehlo.concatenate":
+        ax = attrs["dimension"]
+        d0, e0 = operanden[0]
+        for d, e in operanden:
+            if e != e0 or len(d) != len(d0) or not 0 <= ax < len(d0) or any(
+                    d[k] != d0[k] for k in range(len(d0)) if k != ax):
+                raise ValueError("concatenate: Formen passen nicht")
+        summe = sum(d[ax] for d, _ in operanden)
+        return (d0[:ax] + (summe,) + d0[ax + 1:], e0)
+    if op == "stablehlo.pad":
+        (ad, ae), (vd, ve) = operanden
+        lo, hi, inn = (attrs[n] for n in ("edge_padding_low", "edge_padding_high", "interior_padding"))
+        if vd != () or ve != ae or not len(lo) == len(hi) == len(inn) == len(ad):
+            raise ValueError("pad: Fuellwert oder Attributlaengen")
+        return (tuple(l + d + h + (d - 1) * i for l, d, h, i in zip(lo, ad, hi, inn)), ae)
+    if op == "stablehlo.iota":
+        if attrs["iota_dimension"] < 0:
+            raise ValueError("iota: Achse")
+        return None, "i32"
+    if op == "stablehlo.dynamic_update_slice":
+        a, u = operanden[0], operanden[1]
+        rest = operanden[2:]
+        if a[1] != u[1] or len(a[0]) != len(u[0]) or any(x > y for x, y in zip(u[0], a[0])):
+            raise ValueError("dynamic_update_slice: Stueck passt nicht")
+        if len(rest) != len(a[0]) or any(r != ((), "i32") for r in rest):
+            raise ValueError("dynamic_update_slice: je Achse ein i32-Startwert")
+        return a
+    if op == "stablehlo.convolution":
+        (ad, ae), (kd, ke) = operanden
+        s = len(ad) - 2
+        g = attrs["feature_group_count"]
+        if ae != ke or len(kd) != len(ad) or kd[1] * g != ad[1] or kd[0] % g:
+            raise ValueError("convolution: Kanaele oder Raenge")
+        dims = [ad[0], kd[0]]
+        for k in range(s):
+            lo, hi = attrs["padding"][k]
+            platz = (ad[k + 2] - 1) * attrs["lhs_dilation"][k] + 1 + lo + hi
+            fenster = (kd[k + 2] - 1) * attrs["rhs_dilation"][k] + 1
+            if platz < fenster:
+                raise ValueError("convolution: Kern zu gross")
+            dims.append((platz - fenster) // attrs["window_strides"][k] + 1)
+        return (tuple(dims), ae)
     if op == "stablehlo.transpose":
         (ad, ae), = operanden
         perm = attrs["permutation"]
@@ -117,26 +194,20 @@ def erwartete_form(op, operanden, attrs, zeile):
         return ad, None
     if op == "stablehlo.constant":
         return None, None
-    if op == "stablehlo.reduce":
-        (ad, ae), (sd, se) = operanden
-        if sd != ():
-            raise ValueError("reduce: Anfangswert ist kein Skalar")
-        if ae != se:
-            raise ValueError("reduce: Elementtypen verschieden")
-        dims = attrs["dimensions"]
-        if len(dims) != 1:
-            raise ValueError("reduce: nur eine Achse enthalten")
-        ax = dims[0]
-        if ax < 0 or ax >= len(ad):
-            raise ValueError("reduce: Achse %d ausserhalb Rang %d" % (ax, len(ad)))
-        return (tuple(d for i, d in enumerate(ad) if i != ax), ae)
     raise ValueError("unbekannte Operation %s (Zeile %d)" % (op, zeile))
 
 
 def attrs_lesen(text):
     a = {}
-    for name, liste in re.findall(r"(\w+) = array<i64:\s*([^>]*)>", text):
+    for name, liste in re.findall(r"(\w+) = array<i64:?\s*([^>]*)>", text):
         a[name] = [int(x) for x in liste.split(",") if x.strip()]
+    for name, wert in re.findall(r"(\w+) = (\d+) : i64", text):
+        a[name] = int(wert)
+    for name, wert in re.findall(r"(comparison_direction) = #stablehlo<comparison_direction (\w+)>", text):
+        a[name] = wert
+    m = re.search(r"padding = dense<\[(.*)\]> : tensor<\d+x2xi64>", text)
+    if m:
+        a["padding"] = [[int(x) for x in p.split(",")] for p in re.findall(r"\[([^\[\]]*)\]", m.group(1))]
     for name, liste in re.findall(r"(\w+_dimensions) = \[([^\]]*)\]", text):
         a[name] = [int(x) for x in liste.split(",") if x.strip()]
     return a
@@ -199,7 +270,7 @@ def pruefe(pfad):
                     fehler.append("Zeile %d: %s doppelt definiert (Region)" % (nr, arg))
                 typen[arg] = typ_lesen(t)
             continue
-        m = re.match(r'"func\.return"\((%\w+)\) : \((tensor<[^>]*>)\) -> \(\)$', s)
+        m = re.match(r'"func\.return"\((' + V + r')\) : \((tensor<[^>]*>)\) -> \(\)$', s)
         if m:
             if m.group(1) not in typen:
                 fehler.append("Zeile %d: %s nicht definiert" % (nr, m.group(1)))
@@ -208,25 +279,25 @@ def pruefe(pfad):
             elif typ_lesen(m.group(2)) != ret_typ:
                 fehler.append("Zeile %d: Rueckgabetyp nicht der deklarierte" % nr)
             continue
-        m = re.match(r'"stablehlo\.return"\((%\w+)\) : \((tensor<[^>]*>)\) -> \(\)$', s)
+        m = re.match(r'"stablehlo\.return"\((.*?)\) : \((.*?)\) -> \(\)$', s)
         if m:
-            if m.group(1) not in typen:
-                fehler.append("Zeile %d: %s nicht definiert" % (nr, m.group(1)))
+            namen = re.findall(V, m.group(1))
+            if [typen.get(n) for n in namen] != [typ_lesen(t) for t in m.group(2).split(",")]:
+                fehler.append("Zeile %d: stablehlo.return passt nicht zu den Werten" % nr)
             continue
         # Operation mit Ergebnis
         m = re.match(r'(%\w+) = "([\w.]+)"\((.*?)\)\s*(\(\{)?\s*(\{.*\})?\s*:\s*\((.*?)\)\s*->\s*(tensor<[^>]*>)$', s)
         if m is None:
-            m2 = re.match(r'(%\w+) = "([\w.]+)"\((.*?)\) \(\{$', s)
+            m2 = re.match(r'(%\w+)(:2)? = "stablehlo\.reduce"\((.*?)\) \(\{$', s)
             if m2:
                 # stablehlo.reduce: Kopf hier, Typen am Ende der Region
-                offen = (m2.group(1), m2.group(2), m2.group(3), nr)
-                _REDUCE.append(offen)
+                _REDUCE.append((m2.group(1), m2.group(3)))
                 continue
-            m3 = re.match(r'\}\) (\{.*\}) : \((.*?)\) -> (tensor<[^>]*>)$', s)
+            m3 = re.match(r'\}\) (\{.*\}) : \((.*?)\) -> \(?(tensor<[^>]*>(?:, tensor<[^>]*>)?)\)?$', s)
             if m3 and _REDUCE:
-                name, op, ops, knr = _REDUCE.pop()
-                _pruefe_op(name, op, ops, m3.group(1), m3.group(2), m3.group(3),
-                           typen, fehler, nr)
+                name, ops = _REDUCE.pop()
+                _pruefe_reduce(name, ops, m3.group(1), m3.group(2), m3.group(3),
+                               typen, fehler, nr)
                 continue
             fehler.append("Zeile %d: unlesbare Zeile: %s" % (nr, s))
             continue
@@ -241,12 +312,38 @@ def pruefe(pfad):
 _REDUCE = []
 
 
+def _pruefe_reduce(name, operandentext, attrtext, typentext, ergtext,
+                   typen, fehler, nr):
+    """N Tensoren und N skalare Anfangswerte, N Ergebnisse, mehrere Achsen."""
+    namen = re.findall(V, operandentext)
+    typ = [typ_lesen(t) for t in typentext.split(",")]
+    erg = [typ_lesen(t) for t in ergtext.split(",")]
+    n = len(erg)
+    dims = attrs_lesen(attrtext)["dimensions"]
+    if len(namen) != 2 * n or [typen.get(x) for x in namen] != typ:
+        fehler.append("Zeile %d: reduce: Operanden passen nicht" % nr)
+        return
+    form = typ[0][0]
+    if len(set(dims)) != len(dims) or any(not 0 <= d < len(form) for d in dims):
+        fehler.append("Zeile %d: reduce: Achsen %r ausserhalb Rang %d" % (nr, dims, len(form)))
+        return
+    rest = tuple(d for i, d in enumerate(form) if i not in dims)
+    for i in range(n):
+        if typ[i][0] != form or typ[n + i] != ((), typ[i][1]) or erg[i] != (rest, typ[i][1]):
+            fehler.append("Zeile %d: reduce: Ergebnis %d passt nicht" % (nr, i))
+    if name in typen:
+        fehler.append("Zeile %d: %s doppelt definiert" % (nr, name))
+    typen[name] = erg[0]
+    if n == 2:
+        typen[name + "#1"] = erg[1]
+
+
 def _pruefe_op(name, op, operandentext, attrtext, typentext, ergtyp,
                typen, fehler, nr):
     if name in typen:
         fehler.append("Zeile %d: %s doppelt definiert" % (nr, name))
         return
-    namen = re.findall(r"%\w+", operandentext)
+    namen = re.findall(V, operandentext)
     angeschrieben = [t.strip() for t in typentext.split(",") if t.strip()]
     if len(namen) != len(angeschrieben):
         fehler.append("Zeile %d: %d Operanden, %d Typen" % (nr, len(namen), len(angeschrieben)))
@@ -276,6 +373,8 @@ def _pruefe_op(name, op, operandentext, attrtext, typentext, ergtyp,
         if eelem is not None and eelem != erg[1]:
             fehler.append("Zeile %d: %s ergibt Elementtyp %s, angeschrieben %s"
                           % (nr, op, eelem, erg[1]))
+    if op == "stablehlo.iota" and attrs_lesen(attrtext).get("iota_dimension", 99) >= len(erg[0]):
+        fehler.append("Zeile %d: iota_dimension ausserhalb des Rangs" % nr)
     # Elementzahl bei reshape/broadcast: der Umfang muss stimmen bzw. wachsen
     if op == "stablehlo.reshape":
         n_in = 1
