@@ -137,7 +137,7 @@ if [ -z "$WINLD" ] && command -v rustc >/dev/null; then
 fi
 WINE="$(command -v wine64 || command -v wine)"
 if [ -n "$CLANG" ] && [ -n "$WINLD" ] && [ -n "$WINE" ]; then lauf win64
-else nok "win64 NICHT GEMESSEN: clang, lld-link oder wine fehlt"; fi
+else echo "SKIP win64 NICHT GEMESSEN: clang, lld-link oder wine fehlt"; fi
 
 
 echo
