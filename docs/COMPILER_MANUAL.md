@@ -338,6 +338,7 @@ fn hotLoop(data: pchar, len: int64): void { ... }
 | `--dump-asm` | Same disassembly, to standard output |
 | `--asm-listing` | Disassembly annotated with source line numbers at function entries |
 | `--dump-relocs` | Show relocations and external symbols |
+| `--profile` | Run-time profiling per function: with the flag, the program prints one `[PROFILE] <name>: N calls, ...` line per function at exit (x86-64 in cycles, arm64 and riscv64 in ns). Without the flag the profiling registry is empty, and `profile_report()` prints nothing (checked on x86-64 and arm64; `tests/profile_leer_3598_test.sh`) |
 | `--trace-imports` | Debug import resolution |
 | `--lint` | Enable linter warnings |
 | `--lint-only` | Lint only, don't compile |
