@@ -451,7 +451,7 @@ con CG_VMTMETH_OFF_NAMELEN: int64 := 8;
 // pauschalen acht Byte und der Zugriff LAS die Stelle als Zeiger: `a.innen.wert`
 // dereferenzierte den Wert 5 als Adresse. Deshalb traegt jeder Feldeintrag jetzt
 // seine tatsaechliche Breite mit.
-con CG_CFIELD_SZ:               int64 := 72;
+con CG_CFIELD_SZ:               int64 := 80;
 con CG_CFIELD_OFF_BYTES:        int64 := 64;
 con CG_CFIELD_OFF_FIELDLEN:     int64 := 8;
 con CG_CFIELD_OFF_OFFSET:       int64 := 16;
@@ -460,6 +460,7 @@ con CG_CFIELD_OFF_TYPENAMELEN:  int64 := 32;
 con CG_CFIELD_OFF_ELEMTYPEPTR:  int64 := 48;
 con CG_CFIELD_OFF_ELEMTYPELEN:  int64 := 56;
 con CG_CFIELD_OFF_FLAGS:     int64 := 40;
+con CG_CFIELD_OFF_RETSTRUCT:  int64 := 72;   // #3603: Struct-Rueckgabe-Bytes eines Funktionsfelds, 0 sonst
 
 con CG_VMT_PATCH_SZ:          int64 := 24;
 con CG_VMT_PATCH_OFF_CLASSPTR: int64 := 8;
@@ -1736,6 +1737,8 @@ pub type Codegen = class {
   // localFnPtrF64 (#1565) — ohne sie faellt `var v: f64 = gFn(4.0)` still auf
   // int64 zurueck und aus 12.0 wird 4622945017495814144.
   globalFnPtrF64: int64;
+  // #3603: Struct-Rueckgabe-Bytes je Modulvariable mit inline fn-Typ (int64, 0 = keine).
+  globalFnRetStruct: int64;
   // #2150: 1 = Modulvariable vom Typ Map<pchar, V> — Gegenstueck zu
   // localMapStrKey (#1291). Ob eine Globale ueberhaupt eine Map ist, steht
   // im Typnamen (globalTypeNames, "Map"); der Schluesseltyp nur hier.
@@ -3660,6 +3663,7 @@ pub type Codegen = class {
       var nmk: int64 := alloc(nc);         // #2150
       var nen: int64 := alloc(nc);         // #3234
       var nef: int64 := alloc(nc);         // #3585
+      var nrs: int64 := alloc(nc * 8);     // #3603
       var i: int64 := 0;
       memcpy(nb, self.globalVars, self.globalVarCount * 24);
       i := 0;
@@ -3669,6 +3673,7 @@ pub type Codegen = class {
       memcpy(nmk, self.globalMapStrKey, self.globalVarCount);    // #2150
       memcpy(nen, self.globalElemNarrow, self.globalVarCount);   // #3234
       memcpy(nef, self.globalElemFloat, self.globalVarCount);    // #3585
+      memcpy(nrs, self.globalFnRetStruct, self.globalVarCount * 8);   // #3603
       memcpy(nt, self.globalTypeNames, self.globalVarCount * 16);
       memcpy(nr, self.globalIsRedundant, self.globalVarCount);   // #1141
       memcpy(na, self.globalIsArray, self.globalVarCount);       // #1256
@@ -3687,6 +3692,7 @@ pub type Codegen = class {
       self.globalMapStrKey := nmk;                               // #2150
       self.globalElemNarrow := nen;                              // #3234
       self.globalElemFloat := nef;                               // #3585
+      self.globalFnRetStruct := nrs;                             // #3603
     }
     // #3620: auf 8 ausrichten. Ein `lock` auf einem Global ueber der Cachezeilengrenze
     // ist ein Split Lock; Intel-VMs bremsen ihn um Groessenordnungen.
@@ -3705,6 +3711,7 @@ pub type Codegen = class {
     poke8(self.globalMapStrKey + self.globalVarCount, 0);     // #2150
     poke8(self.globalElemNarrow + self.globalVarCount, 0);    // #3234
     poke8(self.globalElemFloat + self.globalVarCount, 0);     // #3585
+    poke64(self.globalFnRetStruct + self.globalVarCount * 8, 0);   // #3603
     poke8(self.globalIsRedundant + self.globalVarCount, 0);   // #1141
     poke8(self.globalIsArray + self.globalVarCount, 0);       // #1256
     poke64(self.globalArraySize + self.globalVarCount * 8, 0);
@@ -4265,6 +4272,7 @@ pub type Codegen = class {
     if (gtNode >= 0 && self.cg_nkind(gtNode) == CGN_FN_PTR_NODE) {
       poke8(self.globalIsFnPtr + gIdx, 1);
       poke8(self.globalFnPtrF64 + gIdx, self.cg_fnPtrRetArt(gtNode));   // #3233: 1 f64, 2 bool
+      poke64(self.globalFnRetStruct + gIdx * 8, self.cg_fnPtrRetStructBytes(gtNode));   // #3603
     }
   }
 
@@ -4890,18 +4898,25 @@ pub type Codegen = class {
     self.cg_e32(0);
     // Evaluate explicit args and push them. #2084: rdi traegt die Umgebung,
     // fuer explizite Argumente bleiben fuenf Register; der Rest auf den Stapel.
+    // #3603: mit Struct-Rueckgabe liegt der Zeiger in rdi, die Umgebung in rsi, die
+    // Argumente ab rdx (dieselbe Lage wie der Lambda-Prolog, der sie so entgegennimmt).
+    var clSret: int64 := self.cg_indirektSretVorschub(sret);
     var clN: int64 := self.cg_argAnzahl(argNode);
-    var clArgc: int64 := self.cg_indirektArgs(argNode, 5, 0);
+    var clArgc: int64 := clSret + self.cg_indirektArgs(argNode, 5 - clSret, clSret);
     self.cg_ladeFnWert(quelle, wo);   // rax = closure ptr {fnPtr, envPtr}
-    self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x78); self.cg_e8(0x08);  // mov rdi, [rax+8]
+    if (clSret == 0) {
+      self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x78); self.cg_e8(0x08);  // mov rdi, [rax+8]
+    } else {
+      self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x70); self.cg_e8(0x08);  // mov rsi, [rax+8]
+    }
     self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x18);                    // mov rbx, [rax]
     if (clArgc >= 5) { self.cg_e8(0x41); self.cg_e8(0x59); }  // pop r9
     if (clArgc >= 4) { self.cg_e8(0x41); self.cg_e8(0x58); }  // pop r8
     if (clArgc >= 3) { self.cg_popRcx(); }
     if (clArgc >= 2) { self.cg_popRdx(); }
-    if (clArgc >= 1) { self.cg_popRsi(); }
+    if (clArgc >= 1) { if (clSret == 0) { self.cg_popRsi(); } else { self.cg_popRdi(); } }
     self.cg_e8(0xFF); self.cg_e8(0xD3);  // call rbx
-    self.cg_popStackArgs(clN + 1);       // #2084: +1 = Umgebung in rdi
+    self.cg_popStackArgs(clN + 1 + clSret);   // #2084: +1 = Umgebung in rdi (bzw. rsi mit Zeiger)
     self.cg_e8(0xE9);                    // jmp .ende
     var jEnde: int64 := self.codeLen;
     self.cg_e32(0);
@@ -8648,6 +8663,8 @@ pub type Codegen = class {
   fn cg_globalRetStructBytes(fp: pchar, fl: int64): int64 {
     var gi: int64 := self.cg_findGlobalIdx(fp, fl);
     if (gi < 0) { return 0; }
+    var grs: int64 := peek64(self.globalFnRetStruct + gi * 8);   // #3603: inline fn-Typ
+    if (grs > 0) { return grs; }
     var tb: int64 := self.globalTypeNames + gi * 16;
     var tp: pchar := peek64(tb) as pchar;
     var tl: int64 := peek64(tb + CG_LOCTYPE_OFF_LEN);
@@ -8720,6 +8737,7 @@ pub type Codegen = class {
         return self.cg_fnAliasRetStructBytes(tp, tl);
       }
     }
+    if (li < 0) { return self.cg_globalRetStructBytes(fp, fl); }   // #3603: Modulvariable
     return 0;
   }
 
@@ -8751,6 +8769,11 @@ pub type Codegen = class {
       var direkt: int64 := self.cg_fnRetStructBytes(fp, fl);
       if (direkt > 0) { return direkt; }
       return self.cg_indirektRetStructBytes(fp, fl);
+    }
+    // #3603: `o.f(..)` mit einem Funktionsfeld f -- das Feld traegt die Struct-Rueckgabe.
+    if (self.cg_nival(ni) == 1) {
+      var feldRs: int64 := self.cg_feldRetStructBytes(self.cg_objClassIdx(self.cg_nc0(ni)), fp, fl);
+      if (feldRs > 0) { return feldRs; }
     }
     var clsIdx: int64 := self.cg_rufKlassenStart(ni);   // #3546
     if (clsIdx < 0) { return 0; }
@@ -13980,6 +14003,25 @@ pub type Codegen = class {
     return 0;
   }
 
+  // #3603: Struct-Rueckgabe-Bytes des Funktionsfelds `fieldName` (0, wenn kein Struct
+  // oder kein Feld). Dieselbe Suche wie cg_fieldIsMethodType.
+  fn cg_feldRetStructBytes(classIdx: int64, fieldName: pchar, fieldLen: int64): int64 {
+    if (classIdx < 0) { return 0; }
+    var base: int64 := self.classLayouts + classIdx * CG_CLASS_SZ;
+    var flds: int64 := peek64(base + CG_CLASS_OFF_FIELDSPTR);
+    var cnt:  int64 := peek64(base + CG_CLASS_OFF_FIELDCNT);
+    var i: int64 := 0;
+    while (i < cnt) {
+      var fb: int64 := flds + i * CG_CFIELD_SZ;
+      var n: int64 := peek64(fb + CG_CFIELD_OFF_FIELDLEN);
+      if (n == fieldLen && self.cg_seq(peek64(fb) as pchar, n, fieldName, fieldLen)) {
+        return peek64(fb + CG_CFIELD_OFF_RETSTRUCT);
+      }
+      i += 1;
+    }
+    return 0;
+  }
+
   // #1106: Ist `expr` eine ungerufene Methoden-Referenz `obj.Method`?
   //
   // Die Unterscheidung, auf die es ankommt: `obj.name` ist entweder ein FELD
@@ -16136,6 +16178,7 @@ pub type Codegen = class {
         poke64(fb + CG_CFIELD_OFF_TYPENAMEPTR, 0);
         poke64(fb + CG_CFIELD_OFF_TYPENAMELEN, 0);
       }
+      poke64(fb + CG_CFIELD_OFF_RETSTRUCT, self.cg_fnPtrRetStructBytes(ftypeNode));   // #3603
       // WP-4.1-B: store big_endian flag + type width at fb+40
       var beFlag: int64 := (self.cg_nival(tmp) >> 1) & 1;  // bit 1 of field iVal
       var tWidth: int64 := self.cg_typeSize(ftypeNode);
@@ -16539,6 +16582,7 @@ pub type Codegen = class {
         poke64(fb + CG_CFIELD_OFF_TYPENAMEPTR, 0);
         poke64(fb + CG_CFIELD_OFF_TYPENAMELEN, 0);
       }
+      poke64(fb + CG_CFIELD_OFF_RETSTRUCT, self.cg_fnPtrRetStructBytes(ftypeNode));   // #3603
       // WP-4.1-B: store big_endian flag + type width at fb+40
       var beFlag2: int64 := (self.cg_nival(tmp) >> 1) & 1;
       var tWidth2: int64 := self.cg_typeSize(ftypeNode);
@@ -21130,10 +21174,21 @@ pub type Codegen = class {
       // duenner Zeiger, das Lambda lieferte aber einen {fnPtr,env}-Satz auf dem
       // Heap — `call rbx` sprang mitten in diesen Satz. Mit derselben
       // Konvention auf beiden Seiten faellt der Fall weg.
+      // #3603: Struct-Rueckgabe -- der verdeckte Zeiger liegt in rdi. Mit Umgebung kommt die
+      // Umgebung nach rsi; die Parameter folgen danach (lBase Register sind vergeben).
+      var savedLRetSlot: int64 := self.fnRetSlotOff;
+      var lSretBytes: int64 := self.cg_typeRetStructBytes(self.cg_nc1(ni));
+      var lBase: int64 := 0;
+      if (lSretBytes > 0) {
+        self.fnRetSlotOff := self.cg_reserveFrame(8);
+        self.cg_spillRdi(self.fnRetSlotOff);
+        lBase := 1;
+      }
       if (numCap > 0) {
         var envPtrOff: int64 := self.cg_addLocal("__env_ptr__", 11);
         self.closureEnvPtrOff := envPtrOff;
-        self.cg_spillRdi(envPtrOff);
+        if (lBase == 0) { self.cg_spillRdi(envPtrOff); } else { self.cg_spillRsi(envPtrOff); }
+        lBase := lBase + 1;
       } else {
         self.closureEnvPtrOff := 0;
       }
@@ -21144,8 +21199,7 @@ pub type Codegen = class {
       // Funktion (cg_genFuncDecl, "L-4: stack params") — die beiden muessen
       // uebereinstimmen: die Register, so viele es gibt (5 mit Umgebung,
       // sonst 6), der Rest ab [rbp+16] vom Stapel des Aufrufers.
-      var cRegMax: int64 := 6;
-      if (numCap > 0) { cRegMax := 5; }
+      var cRegMax: int64 := 6 - lBase;
       var cparam: int64 := closureParams;
       var cparamIdx: int64 := 0;
       var cStapelOff: int64 := 16;
@@ -21170,19 +21224,14 @@ pub type Codegen = class {
           self.cg_loadRax(cStapelOff);
           self.cg_storeRax(cpoff);
           cStapelOff += 8;
-        } else if (numCap > 0) {
-          if (cparamIdx == 0) { self.cg_spillRsi(cpoff); }
-          else if (cparamIdx == 1) { self.cg_spillRdx(cpoff); }
-          else if (cparamIdx == 2) { self.cg_spillRcx(cpoff); }
-          else if (cparamIdx == 3) { self.cg_spillR8(cpoff); }
-          else if (cparamIdx == 4) { self.cg_spillR9(cpoff); }
         } else {
-          if (cparamIdx == 0) { self.cg_spillRdi(cpoff); }
-          else if (cparamIdx == 1) { self.cg_spillRsi(cpoff); }
-          else if (cparamIdx == 2) { self.cg_spillRdx(cpoff); }
-          else if (cparamIdx == 3) { self.cg_spillRcx(cpoff); }
-          else if (cparamIdx == 4) { self.cg_spillR8(cpoff); }
-          else if (cparamIdx == 5) { self.cg_spillR9(cpoff); }
+          var cRegIdx: int64 := cparamIdx + lBase;   // #3603: Zeiger und Umgebung zuerst
+          if (cRegIdx == 0) { self.cg_spillRdi(cpoff); }
+          else if (cRegIdx == 1) { self.cg_spillRsi(cpoff); }
+          else if (cRegIdx == 2) { self.cg_spillRdx(cpoff); }
+          else if (cRegIdx == 3) { self.cg_spillRcx(cpoff); }
+          else if (cRegIdx == 4) { self.cg_spillR8(cpoff); }
+          else if (cRegIdx == 5) { self.cg_spillR9(cpoff); }
         }
         cparamIdx += 1;
         cparam := self.cg_nnext(cparam);
@@ -21201,16 +21250,6 @@ pub type Codegen = class {
       var savedLRetRange: int64 := self.curFnRetRange;
       var savedLRetNarrow: int64 := self.curFnRetNarrow;
       var lRetTy: int64 := self.cg_nc1(ni);
-      // #3603: ein Lambda mit Struct-Rueckgabe hat auf x86 keinen Rueckgabeplatz (der
-      // Aufrufer legt ihn ueber das Local an, das es haelt). Bis das umgesetzt ist,
-      // laut abweisen -- sonst liefert es einen Zeiger statt des Structs.
-      if (lRetTy >= 0 && self.cg_nkind(lRetTy) == 60) {
-        var lrci: int64 := self.cg_findClass(self.cg_nsval(lRetTy), self.cg_nslen(lRetTy));
-        if (lrci >= 0 && self.cg_istWertStruct(lrci) != 0) {
-          EPrintStrLn("error: x86-64: Lambda mit Struct-Rueckgabe ist noch nicht umgesetzt (#3603)"c);
-          exit(1);
-        }
-      }
       // #2143: mit Funktionstyp als Rueckgabe packt das Lambda ein wie jede
       // Funktion (#2133: ueber eine Rueckgabegrenze immer Satz). Wer es ueber
       // ein Local ruft, erfaehrt das ueber localFnRetSatz.
@@ -21225,7 +21264,7 @@ pub type Codegen = class {
       if (lRetTy >= 0 && self.cg_isFloatTypeName(self.cg_nsval(lRetTy), self.cg_nslen(lRetTy)) != 0) {
         self.fnRetIsFloat := 1;
       }
-      self.fnRetStructBytes := 0;
+      self.fnRetStructBytes := lSretBytes;   // #3603
       self.curFnRetRange := self.cg_rangeOfTypeNode(lRetTy);
       self.curFnRetNarrow := self.cg_retNarrowKind(lRetTy);
       self.cg_genBlock(closureBody);
@@ -21234,6 +21273,7 @@ pub type Codegen = class {
       self.curFnRetFnWert := savedLRetFnWert;
       self.fnRetIsFloat := savedLRetFloat;
       self.fnRetStructBytes := savedLRetStruct;
+      self.fnRetSlotOff := savedLRetSlot;   // #3603
       self.curFnRetRange := savedLRetRange;
       self.curFnRetNarrow := savedLRetNarrow;
       self.cg_zeroRax();
@@ -24030,7 +24070,9 @@ pub type Codegen = class {
         var ccIdx: int64 := self.cg_findClosureCap(fname, fnlen);
         if (ccIdx >= 0) {
           var ccArt: int64 := self.cg_localRufArt(peek64(self.closureCapturedIdxBuf + ccIdx * 8));
-          self.cg_genFnWertRuf(argNode, 1, ccIdx, ccArt, 0);
+          // #3603: die Struct-Groesse des gefangenen Werts steht am Local des Erzeugers.
+          var ccSret: int64 := peek64(self.localFnRetStruct + peek64(self.closureCapturedIdxBuf + ccIdx * 8) * 8);
+          self.cg_genFnWertRuf(argNode, 1, ccIdx, ccArt, ccSret);
           return;
         }
       }
@@ -24125,8 +24167,13 @@ pub type Codegen = class {
         if (fpOff >= 0) {
           // explizite Args auswerten + pushen (argNode = cg_nc1 für isMethod==1)
           // #2084: sechs Register, Rest Stapel.
+          // #3603: Struct-Rueckgabe des Felds -- verdeckter Zeiger zuerst, wie cg_fnWertRufDuenn.
+          var fpSret: int64 := self.cg_feldRetStructBytes(fpClassIdx, fname, fnlen);
+          var fpVerdeckt: int64 := 0;
+          if (fpSret > 0) { fpVerdeckt := 1; }
           var fpN: int64 := self.cg_argAnzahl(argNode);
-          var fpArgc: int64 := self.cg_indirektArgs(argNode, 6, 0);
+          var fpArgc: int64 := self.cg_indirektSretVorschub(fpSret);
+          fpArgc := fpArgc + self.cg_indirektArgs(argNode, 6 - fpVerdeckt, fpVerdeckt);
           // Objekt → rax; Fn-Adresse aus Feld → rbx
           self.cg_genExpr(fpObj);
           self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x98);   // mov rbx, [rax+disp32]
@@ -24140,7 +24187,7 @@ pub type Codegen = class {
           if (fpArgc >= 2) { self.cg_popRsi(); }
           if (fpArgc >= 1) { self.cg_popRdi(); }
           self.cg_e8(0xFF); self.cg_e8(0xD3);   // call rbx
-          self.cg_popStackArgs(fpN);            // #2084
+          self.cg_popStackArgs(fpN + fpVerdeckt);   // #2084
           return;
         }
       }
@@ -42097,6 +42144,7 @@ pub type Codegen = class {
     self.globalIsFnPtr  := alloc(self.globalVarCap);          // #1574
     self.globalMapStrKey := alloc(self.globalVarCap);         // #2150
     self.globalFnPtrF64 := alloc(self.globalVarCap);          // #1574
+    self.globalFnRetStruct := alloc(self.globalVarCap * 8);   // #3603
     self.conFnCap    := 16;                                   // #1589
     self.conFnTab    := alloc(self.conFnCap * 32);
     self.conFnCount  := 0;
