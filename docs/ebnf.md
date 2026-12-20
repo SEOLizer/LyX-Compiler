@@ -1351,7 +1351,12 @@ DeferStmt           = "defer" Statement ;
    schreibt (#1241). NICHT erfasst ist der DURCHLAUFENE Rahmen: wirft eine
    gerufene Funktion, springt die Ausnahme ueber die Zwischenrahmen hinweg zum
    Handler, und deren defers laufen nicht -- die Kette ist zur Uebersetzungszeit
-   bekannt, die erreichte Tiefe eines fremden Rahmens dagegen nicht. *)
+   bekannt, die erreichte Tiefe eines fremden Rahmens dagegen nicht.
+
+   Die Argumente eines angemeldeten Aufrufs werden bei der ANMELDUNG
+   ausgewertet, nicht beim Ablauf: `var x := 1; defer z(x); x := 2;` ruft
+   `z(1)` auf. Die Funktion selbst wird beim Verlassen aufgerufen. Gemessen auf
+   x86-64, arm64 und riscv64. *)
 
 AsmStmt             = "asm" "{" { StringLiteral }
                       [ ":" [ AsmOperandList ] [ ":" [ AsmOperandList ] ] ] "}" ;
