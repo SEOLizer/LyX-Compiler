@@ -52,7 +52,7 @@ if [ -n "$QEMU_ARM64" ]; then
   out="$(cd "$TMP" && "$QEMU_ARM64" ./arm 2>/dev/null)"
   [ "$out" = "12" ] && ok "arm64 (qemu): Lambda mit Struct-Rueckgabe liefert 12" || bad "arm64 (qemu): Ausgabe '$out' statt 12"
 else
-  bad "arm64: qemu-aarch64 fehlt -- der Lauf ist kein Nachweis"
+  bad "arm64: Emulator fehlt -- der Lauf ist kein Nachweis"
 fi
 
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"; [ "$FAIL" -eq 0 ]

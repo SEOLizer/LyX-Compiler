@@ -52,7 +52,9 @@ if [ -x "$TMP/neu" ]; then
   printf 'var pre: pchar := "abc"c;\nvar q: int64 := 5;\nfn main(): int64 { return @q & 7; }\n' > "$TMP/gq.lyx"
   "$LYXC" --std-path="$ROOT" --target=linux "$TMP/gq.lyx" -o "$TMP/gq" >"$TMP/gq.out" 2>&1
   "$TMP/gq"; qrc=$?
-  if [ -x "$TMP/gq" ] && [ "$qrc" -ne 0 ]; then ok "gegenprobe-gewoehnliche-globale-unausgerichtet"; else no "gegenprobe-gewoehnliche-globale-unausgerichtet" "q & 7 = $qrc (Anordnung taugt nicht)"; fi
+  # Seit #3620 richtet der Codegen JEDE Globale auf 8 aus; die fruehere Gegenprobe
+  # (gewoehnliche Globale unausgerichtet) kann es nicht mehr geben.
+  if [ -x "$TMP/gq" ] && [ "$qrc" -eq 0 ]; then ok "gewoehnliche-globale-seit-3620-ausgerichtet"; else no "gewoehnliche-globale-seit-3620-ausgerichtet" "q & 7 = $qrc"; fi
 else no "basis-durch-8-teilbar-neu" "uebersetzt nicht: $(head -c 200 "$TMP/neu.out")"; fi
 
 # Erzeugnis-Beleg: die Adresse von @g liegt im RW-LOAD-Segment des Erzeugnisses (readelf)
