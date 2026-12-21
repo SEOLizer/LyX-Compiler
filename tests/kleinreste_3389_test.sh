@@ -242,7 +242,9 @@ alle3 lenf "0
 4" 0 "#3361 len(k.f) und k.f.len auf einem Array als Klassenfeld (vor dem Anlegen 0)"
 quelle f32z <<'E1'
 import std.io;
-fn main(): int64 { var f: f32 := 1.5; var g: f32 := f + f; PrintLn(g); return 0; }
+// Operand als Parameter: GVN faltet seit #3426 `1.5 + 1.5`, dann stuende hier kein Rechenbefehl mehr, den das Ziel ablehnen kann.
+fn d(f: f32): f32 { return f + f; }
+fn main(): int64 { var g: f32 := d(1.5); PrintLn(g); return 0; }
 E1
 for z in i386 arm32; do meldet f32z "$z" "Gleitkomma (f32/f64) ist auf diesem Ziel nicht umgesetzt" "#3361 f32 auf $z: laute Meldung ohne Opcode-Nummer"; done
 quelle kfld <<'E1'

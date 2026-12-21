@@ -278,32 +278,11 @@ printf 'import kfv;\nfn main(): int64 { var i: int64 := 1; return U_T[i]; }\n' >
 rc=$?
 if [ "$rc" != 0 ] && [ ! -f "$TMP/lyu/m" ] && grep -q "ihren Typ nicht beschreibt" "$TMP/lyu/log"; then ok lyu-ohne-typ; else no lyu-ohne-typ "rc=$rc $(grep -i error "$TMP/lyu/log" | head -n2)"; fi
 
-# --- die std-Tabellen stehen in den Daten ------------------------------------
-cat > "$TMP/st.lyx" <<'LYX'
-import std.zlib;
-import std.crypto.sha256;
-import std.crypto.sha512;
-import std.crypto.aescore;
-fn main(): int64 {
-  var out: int64 := alloc(64); var rk: int64 := alloc(240);
-  SHA256("abc"c as int64, 3, out); Sha512("abc"c as int64, 3, out);
-  AesCoreKeyExpand(out, 16, rk);
-  PrintInt(CRC32("123456789"c, 9)); PrintStr("\n");
-  return 0;
-}
-LYX
-for z in x86_64 arm64 riscv64; do
-  t=""; [ "$z" = x86_64 ] || t="--target=$z"
-  rm -f "$TMP/st"
-  "$LYXC" --std-path="$ROOT" $t "$TMP/st.lyx" -o "$TMP/st" >"$TMP/log" 2>&1
-  r="$(python3 -I -c 'import sys
-d=open(sys.argv[1],"rb").read(); q=lambda *v:b"".join(x.to_bytes(8,"little") for x in v)
-print(int(q(0,0x77073096,0xee0e612c,0x990951ba) in d),            # CRC32
-      int(q(0x71374491428a2f98,0xe9b5dba5b5c0fbcf) in d),         # SHA-256 K
-      int(q(0x428a2f98d728ae22,0x7137449123ef65cd) in d),         # SHA-512 K
-      int(q(0xc56f6bf27b777c63,0x76abd7fe2b670130) in d))' "$TMP/st")"   # AES-S-Box
-  if [ "$r" = "1 1 1 1" ]; then ok "std-tabellen/$z"; else no "std-tabellen/$z" "'$r' erwartet '1 1 1 1'"; fi
-done
+# --- die std-Tabellen (SHA-256/512, MD4, CRC32, AES-S-Box) bleiben vorerst Lazy-Aufbau ----
+# Ein Konstantenfeld `[N]int64` mit 64-Bit-Werten ist auf den 32-Bit-Wort-Zielen (arm-cm,
+# esp32) kein darstellbarer Anfangswert: der Start laeuft in BKPT/ILL, und mit ihm jedes
+# Programm, das std.hash oder std.crypto.sha256 einbindet (tests/wort32_merker_2239_test.sh).
+# Die Umstellung der Tabellen braucht Felder aus 32-Bit-Woertern und steht als eigenes Issue.
 
 # --- ungueltig / grenz: wird gemeldet, haengt nicht --------------------------
 echo "--- ungueltig --- grenz ---"

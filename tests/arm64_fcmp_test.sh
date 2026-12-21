@@ -38,12 +38,12 @@ fi
 # zuordnen laesst.
 einzeln() { # name, operator, inverse Bedingung
   cat > "$TMP/f.lyx" <<EOF
-fn main(): int64 {
-  var a: f64 := 2.5;
-  var b: f64 := 4.0;
+// a und b sind Parameter: Konstanten in Variablen faltet GVN (#3426) samt Vergleich weg.
+fn vgl(a: f64, b: f64): int64 {
   if (a $2 b) { return 1; }
   return 0;
 }
+fn main(): int64 { return vgl(2.5, 4.0); }
 EOF
   rm -f "$TMP/f.bin"
   if ! "$LYXC" --std-path="$ROOT" "$TMP/f.lyx" --target=arm64 -o "$TMP/f.bin" >/dev/null 2>&1; then
@@ -105,13 +105,12 @@ fi
 
 # Und die Gleitkomma-ARITHMETIK, die es vorher schon gab, bleibt heil.
 cat > "$TMP/ar.lyx" <<'EOF'
-fn main(): int64 {
-  var a: f64 := 2.5;
-  var b: f64 := 4.0;
+fn ar(a: f64, b: f64): int64 {
   var c: f64 := a + b;
   if (c > b) { return 1; }
   return 0;
 }
+fn main(): int64 { return ar(2.5, 4.0); }
 EOF
 if "$LYXC" --std-path="$ROOT" "$TMP/ar.lyx" --target=arm64 -o "$TMP/ar.bin" >/dev/null 2>&1; then
   n="$(python3 -c "

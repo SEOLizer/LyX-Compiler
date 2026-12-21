@@ -60,7 +60,7 @@ Q_VIER='fn rechne(x: int64, y: int64): int64 { return (x + y) + (x + y) + (x + y
 fn main(): int64 { return rechne(3, 4); }'
 Q_ZUW='fn rechne(x: int64, y: int64): int64 { var a: int64 := x + y; var b: int64 := x + y; return a * b; }
 fn main(): int64 { return rechne(3, 4); }'
-Q_GEGEN='fn rechne(x: int64, y: int64): int64 { var a: int64 := x + y; x := 0; var b: int64 := x + y; return a * 10 + b; }
+Q_GEGEN='fn rechne(x: int64, y: int64): int64 { var a: int64 := x + y; x := y + 1; var b: int64 := x + y; return a * 10 + b; }
 fn main(): int64 { return rechne(3, 4); }'
 # x liegt im Speicher (Adresse genommen): ein Schreiben ueber den Zeiger aendert x,
 # die zweite Summe darf NICHT zur Kopie der ersten werden. Dazu eine Schleife,
@@ -100,7 +100,8 @@ vergleiche() { # NAME QUELLE OP ERW_O0 ERW_O2
 vergleiche "CSE in einem Ausdruck (4 Summen)" "$Q_VIER" irAdd 7 4
 vergleiche "CSE ueber eine Zuweisung hinweg"  "$Q_ZUW"  irAdd 2 1
 # drei Summen: a, b und die Summe a * 10 + b; b darf NICHT zur Kopie von a werden
-vergleiche "GEGENPROBE: x zwischendurch geschrieben, beide Summen bleiben" "$Q_GEGEN" irAdd 3 3
+# x := y + 1 statt x := 0: mit 0 faltet SCCP/GVN die zweite Summe zu y, dann fehlte der Beleg, dass b nicht zur Kopie von a wird.
+vergleiche "GEGENPROBE: x zwischendurch geschrieben, beide Summen bleiben" "$Q_GEGEN" irAdd 4 4
 vergleiche "GEGENPROBE: Adresse von x genommen, beide Summen bleiben" "$Q_ADR" irAdd 3 3
 vergleiche "Konstantenfaltung 3 + 4 + x" "$Q_FALT" irAdd 2 1
 vergleiche "Kopienkette a := x; b := a: Zuweisungen" "$Q_KOPIE" irStoreLocal 3 1
@@ -143,7 +144,7 @@ lauf() { # NAME QUELLE ERWARTETER_RC
 }
 lauf "vier Summen"        "$Q_VIER"  28 klein
 lauf "CSE Zuweisung"      "$Q_ZUW"   49 klein
-lauf "GEGENPROBE Wert"    "$Q_GEGEN" 74 gleich
+lauf "GEGENPROBE Wert"    "$Q_GEGEN" 79 gleich   # a=7, x=y+1=5, b=x+y=9: 7*10+9
 lauf "Adresse + Schleife" "$Q_ADR"   6  gleich
 lauf "Konstantenfaltung"  "$Q_FALT"  12 gleich
 lauf "Lambda erfasst x"   "$Q_CL"    199 gleich
