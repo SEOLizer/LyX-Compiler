@@ -10,8 +10,9 @@ Die Probequellen stehen im Werkzeug.
 ## Befunde
 
 Die Prämissen des Issues stimmen (Sonden T1 bis T8).
-Die Identität von Struct-Typen geht an diesen Stellen verloren (T14 bis T20):
-Indexausdruck, Feldzuweisung, `return`, Funktionszeiger, Cast und importierte Typen.
+Die Identität von Struct-Typen geht an diesen Stellen verloren (T14 bis T20, ohne T15):
+Indexausdruck, `return`, Funktionszeiger, Cast und importierte Typen.
+Die Feldzuweisung (T15) prüft seit #2826 den Typ des Feldes und weist `w.b := a` ab.
 Ein Typalias eines Grundtyps ist durchsichtig. Darauf kann ein Label nicht aufbauen.
 
 ## Wo die Identität im Quelltext steht
@@ -41,7 +42,7 @@ Ein Typalias eines Grundtyps ist durchsichtig. Darauf kann ein Label nicht aufba
 | T12 | Struct | Feld als Argument `f(w.a)` | abgewiesen | sema error (line 5): Argument: anderer benannter Typ |
 | T13 | Struct | Aufrufergebnis `f(mk())` | abgewiesen | sema error (line 5): Argument: anderer benannter Typ |
 | T14 | Struct | Indexausdruck `f(a[0])` | uebersetzt |  |
-| T15 | Struct | Feldzuweisung `w.b := a` | uebersetzt |  |
+| T15 | Struct | Feldzuweisung `w.b := a` | abgewiesen | sema error (line 4): Zuweisung: anderer benannter Typ |
 | T16 | Struct | `return a` in `fn g(): B` | uebersetzt |  |
 | T17 | Struct | Aufruf ueber Funktionszeiger | uebersetzt |  |
 | T18 | Struct | Cast `a as B` | uebersetzt |  |

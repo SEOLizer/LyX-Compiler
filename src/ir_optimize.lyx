@@ -7,6 +7,7 @@
 // - Dead Code Elimination (Temps und nie gelesene deklarierte Variablen)
 // - Common Subexpression Elimination (#3144: lokale Wertnummerierung)
 // - Strength Reduction
+// - Loop-Invariant Code Motion (#3154, src/ir_licm.lyx; nach der Konvergenz der uebrigen Passe)
 // - Unerreichbare Bloecke; entfernte Befehle verschwinden am Ende (_verdichten)
 // - iterativer Durchlauf bis zur Konvergenz
 //
@@ -21,6 +22,10 @@
 // Referenz: compiler/ir/ir_optimize.pas
 
 import src.ir;
+import src.ir_cfg;   // #3152: Def-Use
+import src.ir_gvn;   // #3426: GVN ueber Grundbloecke, Speicher-CSE, Gleitkomma-Faltung
+import src.ir_licm;  // #3154: Schleifenpass
+import src.ir_sccp;  // #3153
 import src.std.alloc;
 
 // ============================================================================
@@ -35,6 +40,7 @@ pub type IROptimize = class {
   useCount: int64;
   domCount: int64;
   optLevel:  int64;  // WP-AS-06: 0=none, 1=min, 2=default, 3=aggressive (mirrors CompilerConfig.optLevel)
+  divKonst: int64;  // #2893: 1 = Ziel kann IRO_DIV_K/MOD_K (arm64, riscv64)
   fnStart: int64;    // instruction index where current function starts (inclusive)
   fnEnd: int64;      // instruction index where current function ends (exclusive)
   // #2023: je Durchlauf vorab berechnet — fuer jedes Ziel d der ERSTE Befehl
@@ -46,6 +52,13 @@ pub type IROptimize = class {
   defFloat:  int64;
   // #2270: Slot-Satz der aktuellen Funktion (ir_lower._slotRecNeu, 0 = keiner).
   slotRec:   int64;
+  // #3152: Def-Use der aktuellen Funktion; die Passe bauen es vor dem Fragen neu.
+  du:        IrDefUse;
+  licm:      IrLicm;   // #3154
+  sccp:      IrSccp;   // #3153
+  // #3153: 1 = Ziel mit 32-Bit-Registern (arm-cm, xtensa): dort rechnet das Erzeugnis
+  // in 32 Bit, der Optimierer in 64 -- SCCP faltet dort nicht (lyxc._irOptimiere setzt es).
+  schmal:    int64;
   // #3144/#3145: Arbeitsfelder der Wertnummerierung und der Variablenstatistik
   // (je Funktion einmal angelegt, siehe _scratchNeu).
   scMx:      int64;   // groesste Nummer in der Funktion
@@ -68,8 +81,10 @@ pub type IROptimize = class {
   vnCap:     int64;
   lvnEp:     int64;
   lvnVoll:   int64;
+  gv:        IrGvn;   // #3426
 
   fn init(irMod: IRModule) {
+    self.divKonst := 0;
     self.ir := irMod;
     self.passCount := 0;
     self.changed := 0;
@@ -81,6 +96,16 @@ pub type IROptimize = class {
     self.fnEnd := 0;
     self.slotRec := 0;
     self.lvnEp := 1;
+    self.du := new IrDefUse();
+    self.du.kapNr := 0;
+    self.du.kapBef := 0;
+    self.gv := new IrGvn();   // #3426
+    self.gv.init();
+    self.licm := new IrLicm();   // #3154
+    self.licm.init();
+    self.schmal := 0;
+    self.sccp := new IrSccp();   // #3153
+    self.sccp.init();
   }
 
   // #2270: Darf `temp` am Befehl `idx` verwendet werden? Die Backends legen
@@ -89,8 +114,7 @@ pub type IROptimize = class {
   // Freigabe zieht, laese dort einen fremden Wert — ebenso eine, die ihn VOR
   // seine Definition zieht (dort steht in einer Schleife der Wert eines
   // anderen Temps). Erlaubt ist also nur (erste Definition, Freigabe).
-  // `def` ist die erste Definition von temp (-1 = unbekannt), der Aufrufer
-  // rechnet sie einmal (_ersteDef).
+  // `def` ist die erste Definition von temp (-1 = unbekannt).
   fn _darfNutzen(temp: int64, idx: int64, def: int64): bool {
     if self.slotRec == 0 || temp < 0 { return true; }
     if temp >= peek64(self.slotRec + IR_SLOT_OFF_VIRT) { return true; }
@@ -98,15 +122,6 @@ pub type IROptimize = class {
     if rel >= 0 && idx >= rel { return false; }
     if def >= 0 && idx <= def { return false; }
     return true;
-  }
-
-  fn _ersteDef(temp: int64): int64 {
-    var i: int64 := self.fnStart;
-    while (i < self.fnEnd) {
-      if self.getInstrDest(i) == temp { return i; }
-      i += 1;
-    }
-    return -1;
   }
 
   // ------------------------------------------------------------------
@@ -134,8 +149,11 @@ pub type IROptimize = class {
       if fi < self.ir.physCap { self.slotRec := peek64(self.ir.physBuf + fi * 8); }
 
       self._scratchNeu();   // #3144/#3145
+      self.gv.fertig := 0;  // #3426
+      if (self.optLevel >= 2) { self._sccp(); }   // #3153: einmal je Funktion, vor den Durchlaeufen
 
       var pass: int64 := 0;
+      var licmRunde: int64 := 0;   // #3154
       while (pass < maxPass) {
         self.passCount := pass;
         self.changed := 0;
@@ -155,7 +173,21 @@ pub type IROptimize = class {
           self.commonSubexprElimination();
         }
 
+        // #3426: einmal je Funktion, sobald die einfachen Passe nichts mehr
+        // finden (oder ab der zweiten Runde); die Aenderungen halten die
+        // Schleife fuer die Aufraeumrunde am Laufen.
+        if (self.optLevel >= 2 && self.gv.fertig == 0 && (pass >= 1 || self.changed == 0)) {
+          self.gv.fertig := 1;
+          self.globalValueNumbering();
+        }
+
         // Check for convergence
+        // #3154: nach der Konvergenz einmal der Schleifenpass; hat er Befehle
+        // umgestellt, laufen die Passe ueber das neue Bild weiter.
+        if (self.changed == 0 && self.optLevel >= 2 && licmRunde == 0) {
+          licmRunde := 1;
+          self.changed := self.schleifenpass();
+        }
         if (self.changed == 0) { break; }
 
         pass += 1;
@@ -168,6 +200,50 @@ pub type IROptimize = class {
     return self.passCount;
   }
   
+  // #3154: Schleifeninvariante Befehle vor die Schleife (src/ir_licm.lyx).
+  // Die Statistik (Variablen, Temps, Def-Use) wird frisch gebaut; der Pass
+  // stellt Befehle nur um, die Funktion behaelt ihre Befehlszahl.
+  fn schleifenpass(): int64 {
+    self._statistik();
+    var l: IrLicm := self.licm;
+    l.ir := self.ir;
+    l.du := self.du;
+    l.von := self.fnStart;
+    l.bis := self.fnEnd;
+    l.slotRec := self.slotRec;
+    l.stD := self.stD;
+    l.stS := self.stS;
+    l.stO := self.stO;
+    l.tabu := self.tabu;
+    l.mx := self.scMx;
+    return l.laufe();
+  }
+
+  // #3153: SCCP + Kontrollflussbereinigung (src/ir_sccp.lyx). Die Eignung der
+  // Nummern kommt von hier (_einfachVar/_istTemp), nicht aus einer zweiten
+  // Aufzaehlung dort.
+  fn _sccp(): int64 {
+    if (self.schmal != 0) { return 0; }
+    self._statistik();
+    if (self.tabu != 0) { return 0; }
+    // ENTSCHEIDUNG (#3153): eine Funktion mit @volatile-Zugriff (callmode-Sentinel 0x564F4C44,
+    // WP-VOLATILE) bleibt unberuehrt: ein volatiler Zugriff im toten Zweig darf nicht
+    // verschwinden, und welcher Zweig tot ist, entscheidet erst SCCP.
+    var vi: int64 := self.fnStart;
+    while (vi < self.fnEnd) {
+      if (peek64(self.ir.instrBuffer + vi * IR_INSTR_SIZE + IR_INSTR_OFF_CALLMODE) == 1448232516) { return 0; }
+      vi += 1;
+    }
+    self.sccp.beginn(self.ir, self.fnStart, self.fnEnd, self.scMx, self.du);
+    var k: int64 := 0;
+    while (k <= self.scMx) {
+      if (self._einfachVar(k) != 0) { self.sccp.setzeArt(k, 1); }
+      else if (self._istTemp(k) != 0) { self.sccp.setzeArt(k, 2); }
+      k += 1;
+    }
+    return self.sccp.lauf();
+  }
+
   // ------------------------------------------------------------------
   // Constant Folding
   // ------------------------------------------------------------------
@@ -251,7 +327,8 @@ pub type IROptimize = class {
       
       // Gleitkomma-Operationen werden hier NICHT gefaltet (#3145): ein leerer
       // Zweig an dieser Stelle tat nur so. Die Faltung der Float-Literale macht
-      // der Lowerer (CONST_INT mit dem IEEE-Bitmuster).
+      // der Lowerer (CONST_INT mit dem IEEE-Bitmuster); die Faltung der
+      // Gleitkomma-RECHNUNG auf Konstanten steht in src/ir_gvn.lyx (#3426).
 
       // Unary operations with constants
       if (op == IRO_NEG) {
@@ -479,6 +556,7 @@ pub type IROptimize = class {
     self.hVar := alloc(self.vnCap * 8);
     self.lvnEp := 1;
     self.lvnVoll := 0;
+    self.du.init(self.ir, self.fnStart, self.fnEnd, mx);
   }
 
   fn _deklariert(id: int64): int64 {
@@ -500,31 +578,53 @@ pub type IROptimize = class {
     self.tabu := 0;
     var i: int64 := self.fnStart;
     while (i < self.fnEnd) {
-      var op: int64 := self.getInstrOp(i);
-      var d: int64 := self.getInstrDest(i);
-      var a: int64 := self.getInstrSrc1(i);
-      var b: int64 := self.getInstrSrc2(i);
-      var c: int64 := self.getInstrSrc3(i);
       // Ein Befehl, der Variablen an der IR vorbei liest oder schreibt
-      // (Assembler, Ausnahmebehandlung, Struktur-Adresse ueber ImmInt,
-      // eingefangene Variablen): die ganze Funktion bleibt unberuehrt.
-      if (op == IRO_ASM) { self.tabu := 1; }
-      if (op == IRO_CONST_INT) {
-        if (d >= 0) { poke64(self.stD + d * 8, peek64(self.stD + d * 8) + 1); }
-      } else if (op == IRO_STORE_LOCAL) {
-        if (d >= 0) { poke64(self.stS + d * 8, peek64(self.stS + d * 8) + 1); }
-        if (a >= 0) { poke64(self.stO + a * 8, peek64(self.stO + a * 8) + 1); }
-      } else if (op == IRO_LOAD_LOCAL && self.getInstrCallMode(i) == 0) {
-        if (d >= 0) { poke64(self.stD + d * 8, peek64(self.stD + d * 8) + 1); }
-        if (a >= 0) { poke64(self.stL + a * 8, peek64(self.stL + a * 8) + 1); }
-      } else {
-        if (d >= 0) { poke64(self.stD + d * 8, peek64(self.stD + d * 8) + 1); }
-        if (a >= 0) { poke64(self.stO + a * 8, peek64(self.stO + a * 8) + 1); }
-        if (b >= 0) { poke64(self.stO + b * 8, peek64(self.stO + b * 8) + 1); }
-        if (c >= 0) { poke64(self.stO + c * 8, peek64(self.stO + c * 8) + 1); }
-      }
+      // (Assembler): die ganze Funktion bleibt unberuehrt.
+      if (self.getInstrOp(i) == IRO_ASM) { self.tabu := 1; }
       i += 1;
     }
+    self.du.baue();   // #3152
+    k := 0;
+    while (k <= mx) {
+      var f: int64 := self.du.ersteDef(k);
+      while (f >= 0) {
+        if (self.getInstrOp(f / 4) == IRO_STORE_LOCAL) { self._zaehle(self.stS, k); }
+        else { self._zaehle(self.stD, k); }
+        f := self.du.naechste(f);
+      }
+      f := self.du.ersteNutzung(k);
+      while (f >= 0) {
+        var u: int64 := f / 4;
+        // Index im dest-Feld (#2085) zaehlt wie ein Ergebnisfeld.
+        if ((f & 3) == 0) { self._zaehle(self.stD, k); }
+        else if ((f & 3) == 1 && self.getInstrOp(u) == IRO_LOAD_LOCAL && self.getInstrCallMode(u) == 0) {
+          self._zaehle(self.stL, k);
+        } else { self._zaehle(self.stO, k); }
+        f := self.du.naechste(f);
+      }
+      k += 1;
+    }
+  }
+
+  fn _zaehle(tab: int64, id: int64) {
+    poke64(tab + id * 8, peek64(tab + id * 8) + 1);
+  }
+
+  // Liest oder schreibt ein anderer Befehl als i die Nummer? CONST_INT (ihre
+  // Erzeuger) zaehlt nicht. Frisch gebaut, weil strengthReduction umschreibt.
+  fn _fremdNutzung(nr: int64, i: int64): bool {
+    self.du.baue();
+    var f: int64 := self.du.ersteNutzung(nr);
+    while (f >= 0) {
+      if (f / 4 != i) { return true; }
+      f := self.du.naechste(f);
+    }
+    f := self.du.ersteDef(nr);
+    while (f >= 0) {
+      if (f / 4 != i && self.getInstrOp(f / 4) != IRO_CONST_INT) { return true; }
+      f := self.du.naechste(f);
+    }
+    return false;
   }
 
   // Deklarierte Variable, die nur ueber STORE_LOCAL/LOAD_LOCAL vorkommt.
@@ -808,8 +908,6 @@ pub type IROptimize = class {
   // Remove instructions whose dest is never used
   
   fn deadCodeElimination(): int64 {
-    var instrCount: int64 := self.getInstrCount();
-
     // #3145: tote Variablen. Ein STORE_LOCAL in eine deklarierte Variable, die
     // in der ganzen Funktion nie gelesen wird und deren Adresse nie genommen
     // ist (jede andere Erscheinung macht sie "nicht einfach"), ist kein
@@ -828,73 +926,20 @@ pub type IROptimize = class {
       dvI += 1;
     }
 
-    // First pass: find all used destinations (within this function only)
-    var usedDests: int64 := alloc(instrCount * 32);   // bis zu vier Verwendungen je Instruktion (#2085)
-    var usedCount: int64 := 0;
-
-    var i: int64 := self.fnStart;
-    while (i < self.fnEnd) {
-      var src1: int64 := self.getInstrSrc1(i);
-      var src2: int64 := self.getInstrSrc2(i);
-      var src3: int64 := self.getInstrSrc3(i);
-      // #3145: ein entfernter Befehl (CONST_INT) liest nichts mehr -- sonst
-      // hielten die Operanden eines gestrichenen Befehls ihre Erzeuger am Leben
-      // und DCE kam nie ueber die erste Ebene hinaus.
-      if (self.getInstrOp(i) == IRO_CONST_INT) { src1 := -1; src2 := -1; src3 := -1; }
-
-      // #2085: Bei IRO_STORE_IDX und IRO_SIMD_STORE_ELEM steht der INDEX im
-      // dest-Feld (dest=idx, src1=val, src2=base) — dest ist dort eine
-      // Verwendung, kein Ergebnis. Ohne diese Zeile galt die Instruktion, die
-      // den Index berechnet, als unbenutzt und wurde gestrichen: `a[i] := v`
-      // schrieb auf arm64 und riscv nach a[0].
-      var duOp: int64 := self.getInstrOp(i);
-      if (duOp == IRO_STORE_IDX || duOp == IRO_SIMD_STORE_ELEM) {
-        var duIdx: int64 := self.getInstrDest(i);
-        if (duIdx >= 0) {
-          poke64(usedDests + (usedCount * 8), duIdx);
-          usedCount += 1;
-        }
-      }
-
-      if (src1 >= 0) {
-        poke64(usedDests + (usedCount * 8), src1);
-        usedCount += 1;
-      }
-      if (src2 >= 0) {
-        poke64(usedDests + (usedCount * 8), src2);
-        usedCount += 1;
-      }
-      if (src3 >= 0) {
-        poke64(usedDests + (usedCount * 8), src3);
-        usedCount += 1;
-      }
-
-      i += 1;
-    }
-
-    // #2023: Verwendungen als Merkfeld, indiziert ueber den Wert.
-    var duMax: int64 := 0;
-    var duK: int64 := 0;
-    while (duK < usedCount) { var duV: int64 := peek64(usedDests + duK * 8); if (duV > duMax) { duMax := duV; } duK += 1; }
-    var duMerk: int64 := alloc(duMax + 1);
-    duK := 0;
-    while (duK <= duMax) { poke8(duMerk + duK, 0); duK += 1; }
-    duK := 0;
-    while (duK < usedCount) { poke8(duMerk + peek64(usedDests + duK * 8), 1); duK += 1; }
+    // #3152: nach dem Streichen oben neu gebaut; die Schleife unten fragt
+    // diesen Stand ab, auch nachdem sie selbst Befehle entfernt hat.
+    self.du.baue();
 
     // Second pass: remove dead instructions
     var liveStart: int64 := -1;
-    i := self.fnStart;
+    var i: int64 := self.fnStart;
     while (i < self.fnEnd) {
       var op: int64 := self.getInstrOp(i);
       var dest: int64 := self.getInstrDest(i);
 
       // Check if destination is used
-      // #2023: Merkfeld statt Suche durch die ganze Verwendungsliste (das war
-      // je Befehl O(Verwendungen), zusammen quadratisch). Dieselbe Frage:
-      // kam `dest` irgendwo als Verwendung vor?
-      var isUsed: int64 := 0;
-      if (dest >= 0 && dest <= duMax) { isUsed := peek8(duMerk + dest); }
+      // #2023: je Befehl konstant -- kam `dest` irgendwo als Verwendung vor?
+      var isUsed: bool := self.du.ersteNutzung(dest) >= 0;
 
       // Control flow instructions terminate basic blocks
       if (op == IRO_JMP || op == IRO_BR_TRUE || op == IRO_BR_FALSE) {
@@ -904,7 +949,7 @@ pub type IROptimize = class {
       // If dest is not used and instruction is not a side-effect, remove it.
       // dest==0 is the lyxos return register (loaded by the final LOAD_LOCAL before epilogue)
       // and must never be eliminated even if it appears unused within the function.
-      if (isUsed == 0 && dest > 0) {
+      if (!isUsed && dest > 0) {
         // Check for side effects (memory, function call, etc.)
         var hasSideEffect: int64 := self.hasSideEffect(op);
         // WP-VOLATILE: @volatile-LOAD_LOCAL (callmode-Sentinel 0x564F4C44) NICHT entfernen —
@@ -994,6 +1039,19 @@ pub type IROptimize = class {
   }
 
   // ------------------------------------------------------------------
+  // #3426: GVN ueber Grundbloecke, Speicher-CSE, Gleitkomma-Faltung
+  // ------------------------------------------------------------------
+  // Die Arbeit steht in src/ir_gvn.lyx; hier nur die Statistik der Funktion
+  // und die Rechnung der Aenderungen.
+  fn globalValueNumbering(): int64 {
+    self._statistik();
+    self.gv.stand(self.ir, self.fnStart, self.fnEnd, self.scMx, self.stD, self.stS, self.stO, self.slotRec, self.tabu);
+    var n: int64 := self.gv.laufe();
+    self.changed += n;
+    return n;
+  }
+
+  // ------------------------------------------------------------------
   // Strength Reduction
   // ------------------------------------------------------------------
   // x * 2 → x << 1, x * 0 → 0, x + 0 → x, etc.
@@ -1008,6 +1066,34 @@ pub type IROptimize = class {
       var src1: int64 := self.getInstrSrc1(i);
       var src2: int64 := self.getInstrSrc2(i);
       
+      // #2893: Konstante LINKS bei kommutativen Befehlen nach rechts, damit die
+      // Regeln darunter `4 * x`, `0 + x`, `-1 & x` ebenso sehen.
+      if (op == IRO_MUL || op == IRO_ADD || op == IRO_OR || op == IRO_AND) {
+        if (self.isConstInt(src1) && !self.isConstInt(src2)) {
+          self.setInstrSrc1(i, src2);
+          self.setInstrSrc2(i, src1);
+          var tausch: int64 := src1;
+          src1 := src2;
+          src2 := tausch;
+        }
+      }
+
+      // #2893 (c): Division/Modulo durch eine Konstante >= 2 (arm64/riscv64).
+      // Der Divisor kann weder 0 noch -1 sein, die Fallen entfallen also zu
+      // Recht. imm traegt den Divisor, das Backend waehlt Schieben oder Magie.
+      if ((op == IRO_DIV || op == IRO_MOD) && self.divKonst != 0) {
+        if (self.isConstInt(src2)) {
+          var dk: int64 := self.getConstValue(src2);
+          if (dk >= 2 && dk <= (1 << 62)) {
+            if (op == IRO_DIV) { self.setInstrOp(i, IRO_DIV_K); }
+            else { self.setInstrOp(i, IRO_MOD_K); }
+            self.setInstrImmInt(i, dk);
+            self.setInstrSrc2(i, -1);
+            self.changed += 1;
+          }
+        }
+      }
+
       // Multiplication by power of 2 → shift
       if (op == IRO_MUL) {
         if (self.isConstInt(src2)) {
@@ -1021,18 +1107,7 @@ pub type IROptimize = class {
           // Konstante 32 mehrfach benutzt: auf arm64/riscv las `m[7]` bei -O2
           // den falschen Eintrag). Nur umformen, wenn dieser MUL der einzige
           // Leser ist.
-          if (power >= 0) {
-            var srNutz: int64 := 0;
-            var srJ: int64 := self.fnStart;
-            while (srJ < self.fnEnd) {
-              if (srJ != i && self.getInstrOp(srJ) != IRO_CONST_INT) {
-                if (self.getInstrSrc1(srJ) == src2 || self.getInstrSrc2(srJ) == src2
-                    || self.getInstrDest(srJ) == src2) { srNutz := 1; }
-              }
-              srJ += 1;
-            }
-            if (srNutz != 0) { power := 0 - 1; }
-          }
+          if (power >= 0 && self._fremdNutzung(src2, i)) { power := 0 - 1; }
           if (c2 == 1) {
             // #3145: `x * 1` ist eine Kopie, kein Schieben um 0.
             self.setInstrOp(i, IRO_LOAD_LOCAL);

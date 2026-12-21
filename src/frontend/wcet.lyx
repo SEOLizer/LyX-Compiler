@@ -49,6 +49,7 @@
 import src.parser;
 import src.lexer;
 import src.std.alloc;
+import src.parse_cache;   // #2834: Methoden importierter Units
 
 con WC_NODE_SIZE: int64 := 88;
 con WC_OFF_C0:    int64 := 8;
@@ -60,8 +61,11 @@ con WC_OFF_IVAL:  int64 := 56;
 con WC_OFF_SVAL:  int64 := 64;
 con WC_OFF_SLEN:  int64 := 72;
 
-// Tabelleneintrag je Funktion: Name (Offset/Laenge), Schranke, Knotenindex.
-con WC_FN_SZ: int64 := 32;
+// Tabelleneintrag je Funktion: Name (Offset/Laenge), Schranke, Rumpfknoten, Art.
+con WC_FN_SZ: int64 := 40;
+con WC_ART_FREI:    int64 := 0;
+con WC_ART_METHODE: int64 := 1;
+con WC_ART_IFACE:   int64 := 2;   // Signatur/Default im Interface: nie selbst Code
 
 // "nicht nachweisbar" — von den Grenzenrechnungen zurueckgegeben. Eine echte
 // Iterationszahl ist nie negativ, der Wert kann also nicht verwechselt werden.
@@ -160,27 +164,65 @@ pub type WcetCheck = class {
   // Funktionstabelle
   // ------------------------------------------------------------------
 
-  fn wc_addFunc(off: int64, len: int64, bound: int64, ni: int64) {
-    if (self.wcCount >= self.wcCap) { return; }
+  fn wc_addFunc(off: int64, len: int64, bound: int64, body: int64, art: int64) {
     var e: int64 := self.wcTab + self.wcCount * WC_FN_SZ;
     poke64(e, off);
     poke64(e + 8, len);
     poke64(e + 16, bound);
-    poke64(e + 24, ni);
+    poke64(e + 24, body);
+    poke64(e + 32, art);
     self.wcCount := self.wcCount + 1;
   }
 
-  fn wc_findFunc(off: int64, len: int64): int64 {
+  // #2834 (FA-8): Ein Aufruf kann JEDE gleichnamige Fassung der Art treffen
+  // (Interface-Dispatch, Ueberschreibung, eingesetzte Default-Kopie, anderer
+  // Typ gleichen Methodennamens). Bis dahin zaehlte die erste im Baum: eine
+  // unbeschraenkte zweite ging als bewiesen durch. Liefert die groesste
+  // Schranke, 0 = eine Fassung traegt keine, -1 = keine Fassung dieser Art.
+  fn wc_maxBound(off: int64, len: int64, art: int64): int64 {
+    var max: int64 := 0 - 1;
     var i: int64 := 0;
     while (i < self.wcCount) {
       var e: int64 := self.wcTab + i * WC_FN_SZ;
-      if (self.wc_nameEq(peek64(e), peek64(e + 8), off, len) != 0) { return i; }
+      if (peek64(e + 32) == art && peek64(e + 24) >= 0
+          && self.wc_nameEq(peek64(e), peek64(e + 8), off, len) != 0) {
+        var b: int64 := peek64(e + 16);
+        if (b <= 0) { return 0; }
+        if (b > max) { max := b; }
+      }
       i := i + 1;
     }
-    return 0 - 1;
+    return max;
   }
 
-  fn wc_boundOf(idx: int64): int64 { return peek64(self.wcTab + idx * WC_FN_SZ + 16); }
+  // Deklariert eine importierte Unit eine Methode dieses Namens? Ihr Rumpf
+  // liegt dem Nachweis nicht vor.
+  fn wc_importMethode(off: int64, len: int64): int64 {
+    var u: int64 := 0;
+    while (u < pcAnz) {
+      var nodes: int64 := pcNodes(u);
+      var src: int64 := pcSrc(u) as int64;
+      var n: int64 := 0;
+      while (n < pcNodeCount(u)) {
+        var d: int64 := nodes + n * WC_NODE_SIZE;
+        if (peek64(d) == NK_TYPE_DECL && (peek64(d + WC_OFF_IVAL) & TYPE_FLAG_INTERFACE) == 0) {
+          var m: int64 := peek64(d + WC_OFF_C1);
+          while (m >= 0) {
+            var mb: int64 := nodes + m * WC_NODE_SIZE;
+            if (peek64(mb) == NK_FUNC_DECL && peek64(mb + WC_OFF_SLEN) == len) {
+              var k: int64 := 0;
+              while (k < len && peek8(src + peek64(mb + WC_OFF_SVAL) + k) == peek8(self.wcSrc + off + k)) { k := k + 1; }
+              if (k == len) { return 1; }
+            }
+            m := peek64(mb + WC_OFF_NEXT);
+          }
+        }
+        n := n + 1;
+      }
+      u := u + 1;
+    }
+    return 0;
+  }
 
   // ------------------------------------------------------------------
   // Konstante Ausdruecke
@@ -355,23 +397,50 @@ pub type WcetCheck = class {
     var len: int64 := self.wc_slen(ni);
     if (len <= 0) { return 0; }
     if (self.wc_isFreeBuiltin(off, len) != 0) { return 0; }
-    var idx: int64 := self.wc_findFunc(off, len);
-    if (idx < 0) {
+    // iVal 1 = `obj.m()`, 3 = `super.m()` (Parser).
+    var erst: int64 := WC_ART_FREI;
+    var dann: int64 := WC_ART_METHODE;
+    var istMethode: int64 := 0;
+    if (self.wc_ival(ni) == 1 || self.wc_ival(ni) == 3) {
+      erst := WC_ART_METHODE; dann := WC_ART_FREI; istMethode := 1;
+    }
+    if (istMethode != 0 && self.wc_importMethode(off, len) != 0) {
+      self.wc_err();
+      EPrintStr("@wcet ist nicht nachweisbar -- eine Methode `"c);
+      sys_write(2, (self.wcSrc as int64) + off, len);
+      EPrintStrLn("` steht auch in einer importierten Unit, deren Rumpf hier nicht vorliegt"c);
+      return WC_UNPROVABLE;
+    }
+    var b: int64 := self.wc_maxBound(off, len, erst);
+    if (b < 0) { b := self.wc_maxBound(off, len, dann); }
+    if (b < 0 && self.wc_nurSignatur(off, len) != 0) { b := 0; }
+    if (b < 0) {
       self.wc_err();
       EPrintStr("@wcet ist nicht nachweisbar -- `"c);
       sys_write(2, (self.wcSrc as int64) + off, len);
       EPrintStrLn("` liegt nicht in dieser Einheit (Import oder Builtin) und traegt keine Schranke"c);
       return WC_UNPROVABLE;
     }
-    var b: int64 := self.wc_boundOf(idx);
-    if (b <= 0) {
+    if (b == 0) {
       self.wc_err();
       EPrintStr("@wcet ist nicht nachweisbar -- `"c);
       sys_write(2, (self.wcSrc as int64) + off, len);
-      EPrintStrLn("` hat selbst kein @wcet"c);
+      EPrintStrLn("` hat selbst kein @wcet (jede Fassung dieses Namens braucht eine Schranke)"c);
       return WC_UNPROVABLE;
     }
     return b;
+  }
+
+  // Kennt die Einheit den Namen nur ohne ausfuehrbaren Rumpf (abstrakt, extern,
+  // Interface)? Dann ist es kein Import, sondern fehlt die Schranke.
+  fn wc_nurSignatur(off: int64, len: int64): int64 {
+    var i: int64 := 0;
+    while (i < self.wcCount) {
+      var e: int64 := self.wcTab + i * WC_FN_SZ;
+      if (self.wc_nameEq(peek64(e), peek64(e + 8), off, len) != 0) { return 1; }
+      i := i + 1;
+    }
+    return 0;
   }
 
   // ------------------------------------------------------------------
@@ -498,7 +567,14 @@ pub type WcetCheck = class {
     self.wcNodes := nodes;
     self.wcSrc := src;
     self.wcNodeCount := nodeCount;
-    self.wcCap := 512;
+    // Jede Funktion muss in die Tabelle: eine verworfene waere eine Fassung,
+    // die die Hoechstschranke uebersieht.
+    self.wcCap := 1;
+    var zn: int64 := 0;
+    while (zn < nodeCount) {
+      if (self.wc_kind(zn) == NK_FUNC_DECL) { self.wcCap := self.wcCap + 1; }
+      zn := zn + 1;
+    }
     self.wcTab := alloc(self.wcCap * WC_FN_SZ);
     self.wcCount := 0;
     self.wcFailed := 0;
@@ -531,12 +607,33 @@ pub type WcetCheck = class {
   // um Schleifen und Aufrufe.
   pub fn Check(): int64 {
     // Erst alle Schranken sammeln — ein Aufruf darf auf eine Funktion zeigen,
-    // die weiter unten steht.
+    // die weiter unten steht. Davor je Knoten die Art (Methode/Interface).
+    var arten: int64 := alloc(self.wcNodeCount + 1);
     var ni: int64 := 0;
+    while (ni < self.wcNodeCount) { poke8(arten + ni, WC_ART_FREI); ni := ni + 1; }
+    ni := 0;
+    while (ni < self.wcNodeCount) {
+      if (self.wc_kind(ni) == NK_TYPE_DECL) {
+        var art: int64 := WC_ART_METHODE;
+        if ((self.wc_iv(ni) & TYPE_FLAG_INTERFACE) != 0) { art := WC_ART_IFACE; }
+        var m: int64 := self.wc_c1(ni);
+        while (m >= 0) {
+          poke8(arten + m, art);
+          m := self.wc_next(m);
+        }
+      }
+      ni := ni + 1;
+    }
+    ni := 0;
     while (ni < self.wcNodeCount) {
       if (self.wc_kind(ni) == NK_FUNC_DECL) {
         var b: int64 := (self.wc_iv(ni) >> ANNO_WCET_SHIFT) & ANNO_WCET_MAX;
-        self.wc_addFunc(self.wc_soff(ni), self.wc_slen(ni), b, ni);
+        var art2: int64 := peek8(arten + ni);
+        var rumpf: int64 := self.wc_c2(ni);
+        if (art2 == WC_ART_IFACE) { rumpf := 0 - 1; }
+        // Eine freie Funktion ohne Rumpf (extern) zaehlt als Fassung ohne Schranke.
+        if (art2 == WC_ART_FREI && rumpf < 0) { rumpf := 0; b := 0; }
+        self.wc_addFunc(self.wc_soff(ni), self.wc_slen(ni), b, rumpf, art2);
       }
       ni := ni + 1;
     }

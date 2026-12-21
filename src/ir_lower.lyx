@@ -1968,6 +1968,7 @@ pub type IRLower = class {
   // einen Satz liefern (nicht auspacken). clVdSatz: Entscheidung der gerade
   // gesenkten Variablendeklaration (fuer _clVarMerken).
   clSatzKontext: int64; clVdSatz: int64;
+  clPlatzAktiv: int64;   // #3171: Knoten+1, dessen Laden gerade gesenkt wird
   // #2133: Verzeichnis der Deklarationen mit Funktionstyp-Rueckgabe ueber
   // alle Module (_clDeclFnWert), gebaut je Importstand.
   clFwBuf: int64; clFwN: int64; clFwCap: int64; clFwStand: int64;
@@ -3657,10 +3658,29 @@ self.irAliasRuf := 0;
     }
     
     var k: int64 := self.nodeKind(expr);
+    // #3171: `a[i](args)` auf `[N]closure`.
+    if k == NK_CALL_PTR && self._clSatzPlatz(self.nodeC0(expr)) != 0 {
+      self.clSatzKontext := 1;
+      var cpS: int64 := self.lowerExpr(self.nodeC0(expr));
+      return self._clRufSatz(cpS, self.nodeC1(expr), self.allocTemp());
+    }
     if (k == NK_STRUCT_LIT) {   // #2826: wie cg_genStructLit (codegen_x86.lyx)
       var slS: int64 := self.nodeC0(expr);
       while (slS >= 0) { self.lowerStmt(slS); slS := self.nodeNext(slS); }
       return self.lowerExpr(self.nodeC1(expr));
+    }
+
+    // #3171: Satz aus Feld/Element laden, auf 0 pruefen, ggf. auspacken.
+    if (k == NK_FIELD || k == NK_INDEX) && self.clPlatzAktiv != expr + 1 && self._clSatzPlatz(expr) != 0 {
+      var platzGew: int64 := self.clSatzKontext;
+      self.clSatzKontext := 0;
+      var alt: int64 := self.clPlatzAktiv;
+      self.clPlatzAktiv := expr + 1;
+      var sz: int64 := self.lowerExpr(expr);
+      self.clPlatzAktiv := alt;
+      self._clLeerPruefen(sz);
+      if platzGew == 0 { return self._clAuspacken(sz); }
+      return sz;
     }
 
     // #2133: ein Satz {Code, Umgebung} an einer Stelle, die eine Adresse
@@ -4386,6 +4406,7 @@ self.irAliasRuf := 0;
       if self.seq(cp, cl, "sqrt", 4) || self.seq(cp, cl, "peekf64", 7) { return 1; }
       if self.seq(cp, cl, "fma", 3) { return 1; }   // #2403: liefert f64
       if self.seq(cp, cl, "peek32f", 7) { return 1; }   // #2160: liefert den Wert als double
+      if self.seq(cp, cl, "f16_to_f32", 10) || self.seq(cp, cl, "bf16_to_f32", 11) { return 1; }   // #2887
       if self.seq(cp, cl, "fFloor", 6) || self.seq(cp, cl, "fCeil", 5) || self.seq(cp, cl, "fRound", 6) { return 1; }   // #2160 (#1720: roundsd)
       if self.seq(cp, cl, "fAdd", 4) || self.seq(cp, cl, "fSub", 4) { return 1; }
       if self.seq(cp, cl, "fMul", 4) || self.seq(cp, cl, "fDiv", 4) { return 1; }
@@ -5229,6 +5250,17 @@ self.irAliasRuf := 0;
         // des LINKEN Operanden -- anders als beim Vergleich, der beide
         // Seiten fragt); die beiden muessen uebereinstimmen.
         if self._irVorzeichenlos(self.nodeC0(expr)) != 0 {
+          // #2893: vorzeichenlos durch 2^k ist exakt ein Schieben bzw. UND.
+          var rn: int64 := self.nodeC1(expr);
+          if self.nodeKind(rn) == NK_LIT_INT {
+            var d: int64 := self.nodeIVal(rn);
+            if d > 1 && (d & (d - 1)) == 0 {
+              if iro == IRO_MOD { return self._t1Rechnung(IRO_AND, t1, self._konst(d - 1)); }
+              var k: int64 := 0;
+              while ((1 << k) < d) { k := k + 1; }
+              return self._t1Rechnung(IRO_SHR, t1, self._konst(k));
+            }
+          }
           return self._udivMod(t1, t2, iro == IRO_MOD);
         }
       }
@@ -6220,6 +6252,189 @@ self.irAliasRuf := 0;
   }
 
 
+  // #2890 -- gesaettigte 16-Bit-Rechnung, 8 Bahnen. Aufbau und Begruendung wie
+  // _vqSattByte; x86 (codegen_x86) und lyxos (emit_lyxos) haben die Bytes, alle
+  // uebrigen Ziele diese Entfaltung. Jede Bahn: peek16 (208), auf 16 Bit
+  // maskieren und das Vorzeichen SELBST fortsetzen (nicht auf peek16 verlassen),
+  // in 64 Bit rechnen, DANN klemmen, poke16 (209).
+  fn _vqSatt16(arg0: int64, dest: int64, istAdd: int64, vz: int64): int64 {
+    var vqArg: int64 := arg0;
+    var vqA: int64 := -1; var vqB: int64 := -1; var vqZ: int64 := -1;
+    if vqArg >= 0 { vqA := self.lowerExpr(vqArg); vqArg := self.nodeNext(vqArg); }
+    if vqArg >= 0 { vqB := self.lowerExpr(vqArg); vqArg := self.nodeNext(vqArg); }
+    if vqArg >= 0 { vqZ := self.lowerExpr(vqArg); }
+    if (self._zielIstLyxos() != 0) {
+      var vqBase: int64 := self.tempCount; var vqR: int64 := 0;
+      while vqR < 4 { self.allocTemp(); vqR := vqR + 1; }
+      self.irAddInstrDirect(IRO_STORE_LOCAL, vqBase,     vqA, -1, 0);
+      self.irAddInstrDirect(IRO_STORE_LOCAL, vqBase + 1, vqB, -1, 0);
+      self.irAddInstrDirect(IRO_STORE_LOCAL, vqBase + 2, vqZ, -1, 0);
+      // IDs woertlich (tests/builtin_id_test.sh loest sie statisch auf).
+      if (vz != 0) {
+        if (istAdd != 0) { self.irAddInstrDirect(IRO_CALL_BUILTIN, dest, vqBase, -1, 862); }
+        else             { self.irAddInstrDirect(IRO_CALL_BUILTIN, dest, vqBase, -1, 863); }
+      } else {
+        if (istAdd != 0) { self.irAddInstrDirect(IRO_CALL_BUILTIN, dest, vqBase, -1, 864); }
+        else             { self.irAddInstrDirect(IRO_CALL_BUILTIN, dest, vqBase, -1, 865); }
+      }
+      return dest;
+    }
+    var vqUnten: int64 := 0; var vqOben: int64 := 65535;
+    if (vz != 0) { vqUnten := 0 - 32768; vqOben := 32767; }
+    var vq63: int64 := self._vqKonst(63);
+    var vqMaske: int64 := self._vqKonst(65535);
+    var vqVzBit: int64 := self._vqKonst(32768);
+    var vqLo: int64 := self._vqKonst(vqUnten);
+    var vqHi: int64 := self._vqKonst(vqOben);
+    var vqLn: int64 := 0;
+    while (vqLn < 8) {
+      var vqOff: int64 := self._vqKonst(vqLn * 2);
+      var vqErst: int64 := self._vqBahn16(vqA, vqOff, vqMaske, vqVzBit, vz);
+      var vqZweit: int64 := self._vqBahn16(vqB, vqOff, vqMaske, vqVzBit, vz);
+      var vqS: int64 := -1;
+      if (istAdd != 0) { vqS := self._vqOp(IRO_ADD, vqErst, vqZweit); }
+      else             { vqS := self._vqOp(IRO_SUB, vqErst, vqZweit); }
+      // s := s + min(0, hi - s);  s := s - min(0, s - lo)   (min(0,d) = d & (d >> 63))
+      var vqD: int64 := self._vqOp(IRO_SUB, vqHi, vqS);
+      vqS := self._vqOp(IRO_ADD, vqS, self._vqOp(IRO_AND, vqD, self._vqOp(IRO_SAR, vqD, vq63)));
+      var vqE: int64 := self._vqOp(IRO_SUB, vqS, vqLo);
+      vqS := self._vqOp(IRO_SUB, vqS, self._vqOp(IRO_AND, vqE, self._vqOp(IRO_SAR, vqE, vq63)));
+      var vqAdrZ: int64 := self._vqOp(IRO_ADD, vqZ, vqOff);
+      var vqPz: int64 := self.tempCount; var vqPr3: int64 := 0;
+      while vqPr3 < 4 { self.allocTemp(); vqPr3 := vqPr3 + 1; }
+      self.irAddInstrDirect(IRO_STORE_LOCAL, vqPz,     vqAdrZ, -1, 0);
+      self.irAddInstrDirect(IRO_STORE_LOCAL, vqPz + 1, vqS,    -1, 0);
+      var vqTot: int64 := self.tempCount; self.allocTemp();
+      // LOWERING: poke16
+      self.irAddInstrDirect(IRO_CALL_BUILTIN, vqTot, vqPz, -1, 209);
+      vqLn := vqLn + 1;
+    }
+    self.irAddInstrDirect(IRO_CONST_INT, dest, -1, -1, 0);
+    return dest;
+  }
+
+  fn _vqBahn16(basis: int64, off: int64, maske: int64, vzBit: int64, vz: int64): int64 {
+    var adr: int64 := self._vqOp(IRO_ADD, basis, off);
+    var p: int64 := self.tempCount; var r: int64 := 0;
+    while r < 4 { self.allocTemp(); r := r + 1; }
+    self.irAddInstrDirect(IRO_STORE_LOCAL, p, adr, -1, 0);
+    var v: int64 := self.tempCount; self.allocTemp();
+    // LOWERING: peek16
+    self.irAddInstrDirect(IRO_CALL_BUILTIN, v, p, -1, 208);
+    v := self._vqOp(IRO_AND, v, maske);
+    if (vz != 0) { v := self._vqOp(IRO_SUB, self._vqOp(IRO_XOR, v, vzBit), vzBit); }
+    return v;
+  }
+
+  fn _vqKonst(wert: int64): int64 {
+    var t: int64 := self.tempCount; self.allocTemp();
+    self.irAddInstrDirect(IRO_CONST_INT, t, -1, -1, wert);
+    return t;
+  }
+
+  fn _vqOp(op: int64, a: int64, b: int64): int64 {
+    var t: int64 := self.tempCount; self.allocTemp();
+    self.irAddInstrDirect(op, t, a, b, 0);
+    return t;
+  }
+
+  // #2887: f16/bf16-Konversion aus vorhandenen IR-Operationen -- eine Fassung
+  // fuer alle IR-Ziele, keine neue Builtin-ID. Dieselbe Rechnung wie die
+  // Bloecke f16_to_f32 usw. in codegen_x86; beide muessen bitgleich sein.
+  fn _f16Op(op: int64, a: int64, b: int64): int64 {
+    var d: int64 := self.allocTemp();
+    self.irAddInstrDirect(op, d, a, b, 0);
+    return d;
+  }
+  fn _f16K(op: int64, a: int64, k: int64): int64 { return self._f16Op(op, a, self._konst(k)); }
+  // w = 0/1: liefert a bei 1, sonst b.
+  fn _f16Wahl(w: int64, a: int64, b: int64): int64 {
+    var m: int64 := self._f16Op(IRO_SUB, self._konst(0), w);
+    return self._f16Op(IRO_XOR, b, self._f16Op(IRO_AND, self._f16Op(IRO_XOR, a, b), m));
+  }
+  fn _f16Arg(arg0: int64): int64 {
+    var t: int64 := self.target;
+    var ok: int64 := 0;
+    if t == 0 || t == LYX_TC_X86_64 || t == LYX_TC_MACOS_X86_64 || t == LYX_TC_WINDOWS_X86_64 || t == LYX_TC_ANDROID_X86_64 { ok := 1; }
+    if t == LYX_TC_ARM64 || t == LYX_TC_MACOS_ARM64 || t == LYX_TC_WINDOWS_ARM64 || t == LYX_TC_ANDROID_ARM64 { ok := 1; }
+    if t == LYX_TC_RISCV64 || t == LYX_TC_LINUX_RISCV64 || t == LYX_TC_WASM32 { ok := 1; }
+    if ok == 0 {
+      EPrintStrLn("error: f16/bf16-Konversion gibt es auf diesem Ziel nicht (x86-64, arm64, riscv64, wasm32) (#2887)."c);
+      exit(1);
+    }
+    return self.lowerExpr(arg0);
+  }
+  // Ganzzahlargument an f32_to_*: umwandeln wie bei einem f32-Parameter.
+  fn _f16ArgF64(arg0: int64): int64 {
+    return self._nachGleit(self._f16Arg(arg0), arg0, 1);
+  }
+  // f32-Bits -> f64-Bits. Inf/NaN ganzzahlig: fcvt auf RISC-V ersetzt jedes
+  // NaN durch das kanonische und verlaere Vorzeichen und Nutzlast.
+  fn _f16Weiten(u: int64): int64 {
+    var normal: int64 := self._f16Op(IRO_F32_ZU_F64, u, -1);
+    var mant: int64 := self._f16K(IRO_AND, u, 0x7FFFFF);
+    var sonder: int64 := self._f16Op(IRO_OR, self._f16K(IRO_SHL, self._f16K(IRO_AND, u, 0x80000000), 32), self._konst(0x7FF0000000000000));
+    sonder := self._f16Op(IRO_OR, sonder, self._f16K(IRO_SHL, mant, 29));
+    sonder := self._f16Op(IRO_OR, sonder, self._f16K(IRO_SHL, self._f16K(IRO_CMP_NEQ, mant, 0), 51));
+    var istSonder: int64 := self._f16K(IRO_CMP_EQ, self._f16K(IRO_AND, u, 0x7F800000), 0x7F800000);
+    return self._f16Wahl(istSonder, sonder, normal);
+  }
+  // f64-Bits -> f32-Bits, NaN aus demselben Grund ganzzahlig.
+  fn _f16Verengen(x: int64): int64 {
+    var normal: int64 := self._f16K(IRO_AND, self._f16Op(IRO_F64_ZU_F32, x, -1), 0xFFFFFFFF);
+    var nan: int64 := self._f16Op(IRO_OR, self._f16K(IRO_AND, self._f16K(IRO_SHR, x, 32), 0x80000000), self._konst(0x7FC00000));
+    nan := self._f16Op(IRO_OR, nan, self._f16K(IRO_AND, self._f16K(IRO_SHR, x, 29), 0x3FFFFF));
+    var istNan: int64 := self._f16K(IRO_CMP_UGT, self._f16K(IRO_AND, x, 0x7FFFFFFFFFFFFFFF), 0x7FF0000000000000);
+    return self._f16Wahl(istNan, nan, normal);
+  }
+  fn _bf16Lesen(arg0: int64): int64 {
+    var h: int64 := self._f16Arg(arg0);
+    var u: int64 := self._f16K(IRO_SHL, self._f16K(IRO_AND, h, 0xFFFF), 16);
+    return self._f16Weiten(u);
+  }
+  fn _bf16Schreiben(arg0: int64): int64 {
+    var u: int64 := self._f16Verengen(self._f16ArgF64(arg0));
+    var hoch: int64 := self._f16K(IRO_SHR, u, 16);
+    var r: int64 := self._f16Op(IRO_ADD, self._f16K(IRO_ADD, u, 0x7FFF), self._f16K(IRO_AND, hoch, 1));
+    r := self._f16K(IRO_SHR, r, 16);
+    var istNan: int64 := self._f16K(IRO_CMP_UGT, self._f16K(IRO_AND, u, 0x7FFFFFFF), 0x7F800000);
+    return self._f16Wahl(istNan, self._f16K(IRO_OR, hoch, 0x40), r);
+  }
+  fn _f16Lesen(arg0: int64): int64 {
+    var h: int64 := self._f16Arg(arg0);
+    var vz: int64 := self._f16K(IRO_SHL, self._f16K(IRO_AND, h, 0x8000), 16);
+    var em: int64 := self._f16K(IRO_AND, h, 0x7FFF);
+    var schub: int64 := self._f16K(IRO_SHL, em, 13);
+    var hochStufe: int64 := self._f16Op(IRO_MUL, self._f16K(IRO_CMP_GE, em, 0x7C00), self._konst(0x38000000));
+    var n: int64 := self._f16Op(IRO_ADD, self._f16K(IRO_ADD, schub, 0x38000000), hochStufe);
+    var normal: int64 := self._f16Weiten(self._f16Op(IRO_OR, vz, n));
+    // Subnormal und Null: (2^-14 * (1 + em/1024)) - 2^-14 = em * 2^-24, exakt.
+    var sub: int64 := self._f16Op(IRO_FSUB, self._f16Op(IRO_F32_ZU_F64, self._f16K(IRO_ADD, schub, 0x38800000), -1),
+                                  self._f16Op(IRO_F32_ZU_F64, self._konst(0x38800000), -1));
+    sub := self._f16Op(IRO_OR, sub, self._f16K(IRO_SHL, vz, 32));
+    return self._f16Wahl(self._f16K(IRO_CMP_LT, em, 0x400), sub, normal);
+  }
+  fn _f16Schreiben(arg0: int64): int64 {
+    var u: int64 := self._f16Verengen(self._f16ArgF64(arg0));
+    var vz: int64 := self._f16K(IRO_AND, self._f16K(IRO_SHR, u, 16), 0x8000);
+    var a: int64 := self._f16K(IRO_AND, u, 0x7FFFFFFF);
+    // normaler Bereich
+    var n: int64 := self._f16Op(IRO_ADD, self._f16K(IRO_SUB, a, 0x38000000 - 0xFFF), self._f16K(IRO_AND, self._f16K(IRO_SHR, a, 13), 1));
+    n := self._f16K(IRO_SHR, n, 13);
+    // subnormal: Schiebeweite 126 - e, gedeckelt bei 25 (Ergebnis dann 0)
+    var s: int64 := self._f16Op(IRO_SUB, self._konst(126), self._f16K(IRO_SHR, a, 23));
+    s := self._f16Wahl(self._f16K(IRO_CMP_UGT, s, 25), self._konst(25), s);
+    var m: int64 := self._f16K(IRO_OR, self._f16K(IRO_AND, a, 0x7FFFFF), 0x800000);
+    var d: int64 := self._f16Op(IRO_ADD, m, self._f16K(IRO_SHR, self._f16Op(IRO_SHL, self._konst(1), s), 1));
+    d := self._f16Op(IRO_ADD, self._f16K(IRO_SUB, d, 1), self._f16K(IRO_AND, self._f16Op(IRO_SHR, m, s), 1));
+    d := self._f16Op(IRO_SHR, d, s);
+    var r: int64 := self._f16Wahl(self._f16K(IRO_CMP_LT, a, 0x38800000), d, n);
+    r := self._f16Wahl(self._f16K(IRO_CMP_GE, a, 0x477FF000), self._konst(0x7C00), r);
+    var nan: int64 := self._f16K(IRO_OR, self._f16K(IRO_AND, self._f16K(IRO_SHR, a, 13), 0x3FF), 0x7E00);
+    r := self._f16Wahl(self._f16K(IRO_CMP_UGT, a, 0x7F800000), nan, r);
+    return self._f16Op(IRO_OR, vz, r);
+  }
+
   fn lowerCall(expr: int64): int64 {
     if ((self.nodeIVal(expr) & 255) == 7) { return self._irEnumNeu(expr); }   // #3164
     if (self.nodeIVal(expr) >= 4 && self.nodeIVal(expr) <= 6) { return self._setOp(expr, self.nodeIVal(expr)); }   // #2825
@@ -6421,6 +6636,14 @@ self.irAliasRuf := 0;
       var fpName: pchar := self.nodeSVal(expr);
       var fpNameL: int64 := self.nodeSLen(expr);
       var fpOff: int64 := self._instanceFieldOffset(mcBaseNode, fpName, fpNameL);
+      if fpOff >= 0 && self._fieldIsClosure(mcBaseNode, fpName, fpNameL) != 0 {   // #3171
+        var cfBase: int64 := self.lowerExpr(mcBaseNode);
+        _irNullPruefe(self, cfBase);
+        var cfS: int64 := self.allocTemp();
+        self.irAddInstrDirect(IRO_LOAD_FIELD, cfS, cfBase, fpOff, 0);
+        self._clLeerPruefen(cfS);
+        return self._clRufSatz(cfS, self.nodeC1(expr), mcDest);
+      }
       if fpOff >= 0 && self._fieldIsMethodType(mcBaseNode, fpName, fpNameL) != 0 {
         // B2 fat-call: p=[base+off]; code=[p+0]; self=data=[p+8]→slot0; Args→slot1..; CALL_INDIRECT.
         var mfBase: int64 := self.lowerExpr(mcBaseNode);
@@ -8523,6 +8746,8 @@ self.irAliasRuf := 0;
           if laSz >= 0 && self.nodeKind(laSz) == NK_LIT_INT { laN := self.nodeIVal(laSz); laArt := 1; }
         } else if self._fremdDynFeld(arg0) != 0 {   // #3522
           laArt := 2;
+        } else if laT < 0 && self.nodeKind(arg0) == NK_IDENT && self._fremdArrInfo(arg0) != 0 {
+          laArt := 2;   // #3174: fremdes Modul-Array, Laenge im Kopf
         } else if laT >= 0 && self.nodeKind(laT) == NK_TYPE_ARRAY {
           laArt := 2;
         } else if laT >= 0 && self.nodeKind(laT) == 93 {   // NK_TYPE_PARALLEL
@@ -11060,6 +11285,34 @@ self.irAliasRuf := 0;
     }
     if (self.seq(fname, fnlen, "v_add_u8s", 9)) { return self._vqSattByte(arg0, dest, 1); }
     if (self.seq(fname, fnlen, "v_sub_u8s", 9)) { return self._vqSattByte(arg0, dest, 0); }
+    // #2901: nur lyxos hat (ausser dem x86-AST-Weg) den gepackten Kern. Sonst
+    // "0 Elemente gerechnet" -- std/vlibm.lyx rechnet dann alles skalar.
+    if (self.seq(fname, fnlen, "v_trig_kern_f64", 15) || self.seq(fname, fnlen, "v_exp_kern_f64", 14)) {
+      if (self._zielIstLyxos() == 0) {
+        self.irAddInstrDirect(IRO_CONST_INT, dest, -1, -1, 0);
+        return dest;
+      }
+      var vkB: int64 := self.tempCount; var vkR: int64 := 0;
+      while vkR < 4 { self.allocTemp(); vkR := vkR + 1; }
+      var vkA: int64 := arg0; var vkN: int64 := 0;
+      while vkA >= 0 && vkN < 4 {
+        var t: int64 := self.lowerExpr(vkA);
+        self.irAddInstrDirect(IRO_STORE_LOCAL, vkB + vkN, t, -1, 0);
+        vkN := vkN + 1; vkA := self.nodeNext(vkA);
+      }
+      if self.seq(fname, fnlen, "v_trig_kern_f64", 15) {
+        // LOWERING: v_trig_kern_f64
+        self.irAddInstrDirect(IRO_CALL_BUILTIN, dest, vkB, -1, 866);
+      } else {
+        // LOWERING: v_exp_kern_f64
+        self.irAddInstrDirect(IRO_CALL_BUILTIN, dest, vkB, -1, 867);
+      }
+      return dest;
+    }
+    if (self.seq(fname, fnlen, "v_add_i16s", 10)) { return self._vqSatt16(arg0, dest, 1, 1); }
+    if (self.seq(fname, fnlen, "v_sub_i16s", 10)) { return self._vqSatt16(arg0, dest, 0, 1); }
+    if (self.seq(fname, fnlen, "v_add_u16s", 10)) { return self._vqSatt16(arg0, dest, 1, 0); }
+    if (self.seq(fname, fnlen, "v_sub_u16s", 10)) { return self._vqSatt16(arg0, dest, 0, 0); }
     if (self.seq(fname, fnlen, "poke8", 5)) {
       var po8B: int64 := self.tempCount; var po8R: int64 := 0; while po8R < 4 { self.allocTemp(); po8R := po8R + 1; }
       var po8A: int64 := arg0;
@@ -11120,6 +11373,10 @@ self.irAliasRuf := 0;
       var kf64Id: int64 := 264; if self.target != 14 { kf64Id := 205; }   // #2265 (war 254 = cpu_xgetbv), #2266: poke64
       _irNullPruefeSlot(self, kf64B); self.irAddInstrDirect(IRO_CALL_BUILTIN, dest, kf64B, -1, kf64Id); return dest;
     }
+    if (self.seq(fname, fnlen, "f16_to_f32", 10)) { return self._f16Lesen(arg0); }
+    if (self.seq(fname, fnlen, "bf16_to_f32", 11)) { return self._bf16Lesen(arg0); }
+    if (self.seq(fname, fnlen, "f32_to_f16", 10)) { return self._f16Schreiben(arg0); }
+    if (self.seq(fname, fnlen, "f32_to_bf16", 11)) { return self._bf16Schreiben(arg0); }
     if (self.seq(fname, fnlen, "peek32f", 7)) {
       var p32fB: int64 := self.tempCount; var p32fR: int64 := 0; while p32fR < 4 { self.allocTemp(); p32fR := p32fR + 1; }
       if arg0 >= 0 { var t: int64 := self.lowerExpr(arg0); self.irAddInstrDirect(IRO_STORE_LOCAL, p32fB, t, -1, 0); }
@@ -15793,6 +16050,7 @@ self.irAliasRuf := 0;
         // (wie x86 codegen). 8 Byte/Element (emitLoadIdx/StoreIdx nutzen LSL#3).
         var vdType: int64 := self._genSubst(self.nodeC0(stmt));   // #3527: `var q: T;` im Generic
         if vdType >= 0 && self.nodeKind(vdType) == NK_TYPE_ARRAY_FIXED {
+          if self._clTypIstClosure(self.nodeC0(vdType)) != 0 { self._clArrayMerken(stmt, vdSlot); }   // #3171
           var vdSzNode: int64 := self.nodeC1(vdType);
           var vdN: int64 := 0;
           if vdSzNode >= 0 && self.nodeKind(vdSzNode) == NK_LIT_INT {
@@ -17483,6 +17741,14 @@ self.irAliasRuf := 0;
       // Struct-Feld, Array-Element -- traegt nur eine Adresse; der Aufruf
       // sprang mitten in den Satz (SIGSEGV, keine Meldung). Dieselbe Regel wie
       // bei der Deklaration (_clVarMerken) und beim Argument (_clArgsPruefen).
+      if asgSatz == 0 && self._clSatzPlatz(target) != 0 { asgSatz := 1; }   // #3171
+      // #3171: eine Methodenreferenz traegt self vorn, der IR-Satzaufruf die
+      // Umgebung hinten -- laut statt Sprung ins Leere.
+      if asgSatz != 0 && self.nodeKind(val) == NK_FIELD && self._clSatzPlatz(target) != 0
+         && self._instanceFieldOffset(self.nodeC0(val), self.nodeSVal(val), self.nodeSLen(val)) < 0 {
+        EPrintStrLn("codegen error: Methodenreferenz in einem closure-Feld/-Element ist auf diesem Ziel nicht umgesetzt (#3171)"c);
+        exit(1);
+      }
       if asgSatz == 0 && self.nodeKind(val) == NK_CLOSURE {
         if self._clErfasst(val) > 0 {
           EPrintStrLn("codegen error: einfangendes Lambda als Wert einer Zuweisung an ein Ziel mit `fn(...)`-Typ (Variable, Feld, Element, #3170)"c);
@@ -17789,6 +18055,9 @@ self.irAliasRuf := 0;
           // legte der Zweig darunter die ADRESSE von s in einen 8-Byte-Slot.
           var aiTn: int64 := self._exprTypeNode(self.nodeC0(target));
           var aiDynSg: int64 := self._arrStructElemGroesse(aiTn);
+          if aiTn < 0 && self.nodeKind(self.nodeC0(target)) == NK_IDENT && self._fremdArrInfo(self.nodeC0(target)) != 0 {
+            aiDynSg := self._fremdArrSg;   // #3174
+          }
           var aiFixSg: int64 := 0;
           if aiTn >= 0 && self.nodeKind(aiTn) == NK_TYPE_ARRAY_FIXED && aiInl == 0 {
             aiFixSg := self._wertStructBytes(self.nodeC0(aiTn));
@@ -19943,6 +20212,37 @@ self.irAliasRuf := 0;
     return 0;
   }
 
+  // #3174: `con NAME: [N]int64` auf oberster Ebene (der Parser macht daraus eine
+  // `var` mit VAR_FLAG_KONSTFELD und lauter Literalen). Auch auf ILP32: Kopf und
+  // Plaetze sind dort ebenfalls acht Byte breit.
+  fn _istDatenFeld(d: int64): int64 {
+    if self.nodeKind(d) == NK_VAR_DECL && (self.nodeIVal(d) & VAR_FLAG_KONSTFELD) != 0 { return 1; }
+    return 0;
+  }
+
+  // Der Block {cap, len, Elemente} geht in die Zeichenkettentabelle (auf acht
+  // ausgerichtet, Nullbytes erlaubt); die Modulvariable bekommt seine Adresse.
+  fn _datenFeldBinden(d: int64) {
+    var lit: int64 := self.nodeC1(d);
+    var n: int64 := 0;
+    var el: int64 := self.nodeC0(lit);
+    while el >= 0 { n += 1; el := self.nodeNext(el); }
+    var blob: int64 := alloc(16 + n * 8);
+    poke64(blob, n);
+    poke64(blob + 8, n);
+    var i: int64 := 0;
+    el := self.nodeC0(lit);
+    while el >= 0 {
+      poke64(blob + 16 + i * 8, self.nodeIVal(el));
+      i += 1; el := self.nodeNext(el);
+    }
+    var off: int64 := self.irAddString(blob as pchar, 16 + n * 8);
+    free(blob, 16 + n * 8);
+    var t: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_CONST_STR, t, -1, -1, off);
+    self.irAddInstrDirect(IRO_STORE_GLOBAL, self._irGlobalIdx(self.nodeSVal(d) as int64, self.nodeSLen(d)), t, -1, 0);
+  }
+
   // Die Anfangswerte einer Unit als Funktion `__lyx_modinit_<n>`, in
   // Deklarationsreihenfolge. Gerufen am Ende von lowerModule — mit den
   // Knotentabellen, der Unit-Kennung und dem Privatverzeichnis DIESER Unit,
@@ -20020,10 +20320,19 @@ self.irAliasRuf := 0;
     self.funcExitLabel := self.genLabel();
     self.funcInstrStart := peek64(self.ir + IR_MOD_OFF_INSTRLEN);
 
+    // #3174: Konstantenfelder stehen fertig im Datenbereich -- zur Laufzeit
+    // bleibt nur ihre Adresse einzutragen, und zwar VOR allen anderen
+    // Anfangswerten der Unit (auf x86 stehen sie schon beim Laden).
+    d := decls;
+    while d >= 0 {
+      if self._istDatenFeld(d) != 0 { self._datenFeldBinden(d); }
+      d := self.nodeNext(d);
+    }
+
     d := decls;
     while d >= 0 {
       var art: int64 := self._modVarLaufzeit(d);
-      if art != 0 {
+      if art != 0 && self._istDatenFeld(d) == 0 {
         // curFunc muss ein Knoten sein: die Namensaufloesung liest seine
         // Parameterkette (c0). Die Deklaration selbst hat keine — ihr c0 ist
         // der Typknoten, kein NK_PARAM, also findet die Suche nichts.
@@ -21737,6 +22046,7 @@ self.irAliasRuf := 0;
           if ls >= 0 {
             typ := self._localTypeNode(np, nl);
             satz := self._clIstFett(ls);   // #2133: Darstellung mitnehmen
+            if satz == 0 && self._clIstArray(ls) != 0 { satz := 2; }   // #3171
           } else if k == NK_IDENT && self._clIstSelf(np, nl) != 0 {
             typ := self.curMethodClassType;
           } else {
@@ -21744,7 +22054,7 @@ self.irAliasRuf := 0;
             if ci < 0 { nimm := 0; }
             else {
               typ := peek64(self.clCapP + ci * 32 + 16);
-              satz := self._clCapSatz(ci);
+              satz := peek64(self.clCapP + ci * 32 + 24);   // 1 Satz, 2 Array (#3171)
             }
           }
         }
@@ -24232,7 +24542,30 @@ self.irAliasRuf := 0;
       EPrintStrLn("`: kein Local, Parameter oder Modulvariable (#2116)."c);
       exit(1);
     }
-    EPrintStr("error: Adresse-von `@` nur auf einen Namen (Local, Parameter, Modulvariable) -- Knotenart "c);
+    // #2813: `@s.f` / `@a[i]` -- wie cg_adresseFeldElement (codegen_x86.lyx).
+    if self.nodeKind(aOperand) == NK_FIELD && (self.nodeIVal(aOperand) & 1) == 0 {
+      var fB: int64 := self.nodeC0(aOperand);
+      var fOff: int64 := self._instanceFieldOffset(fB, self.nodeSVal(aOperand), self.nodeSLen(aOperand));
+      if fOff >= 0 {
+        if self.letzteFeldBE != 0 {
+          EPrintStrLn("error: @ auf ein @big_endian-Feld: ein Zeiger kennt die Byte-Reihenfolge nicht (#2813)"c);
+          exit(1);
+        }
+        var fP: int64 := self.lowerExpr(fB);
+        _irNullPruefe(self, fP);   // wie cg_emitNullPruefung auf x86
+        return self._t1Rechnung(IRO_ADD, fP, self._konst(fOff));
+      }
+    }
+    if self.nodeKind(aOperand) == NK_INDEX && self.nodeKind(self.nodeC0(aOperand)) == NK_IDENT {
+      var xA: int64 := self.nodeC0(aOperand);
+      if self._istKopfArray(self._exprTypeNode(xA)) != 0 {
+        var xB: int64 := self.lowerExpr(xA);
+        var xI: int64 := self.lowerExpr(self.nodeC1(aOperand));
+        _irGrenzPruefe(self, xA, xB, xI);
+        return self._t1Rechnung(IRO_ADD, self._elemBasis(xA, xB), self._t1Rechnung(IRO_MUL, xI, self._konst(8)));
+      }
+    }
+    EPrintStr("error: Adresse-von `@` nur auf einen Namen, ein Feld oder ein Array-Element -- Knotenart "c);
     EPrintInt(self.nodeKind(aOperand));
     EPrintStrLn(" (#2116)."c);
     exit(1);
@@ -24880,9 +25213,7 @@ self.irAliasRuf := 0;
     if k == NK_UNOP {
       var uo: int64 := self.nodeIVal(nd);
       var v:  int64 := self._constWert(self.nodeC0(nd));
-      if uo == 71 { return 0 - v; }
-      if uo == 92 { return 0 - v - 1; }        // ~v als Zweierkomplement
-      if uo == 87 { if v == 0 { return 1; } return 0; }
+      if LyxKonstUnBekannt(uo) != 0 { return LyxKonstUnop(uo, v); }
       return 0;
     }
     if k == NK_BINOP {
@@ -24912,43 +25243,21 @@ self.irAliasRuf := 0;
         if (bo == 73 || bo == 74) && b == 0 { self._constDiv0(); }
         return LyxUBinOp(bo, a, b);
       }
-      if bo == 79 { if a == b { return 1; } return 0; }
-      if bo == 80 { if a != b { return 1; } return 0; }
-      if bo == 81 { if a <  b { return 1; } return 0; }
-      if bo == 82 { if a <= b { return 1; } return 0; }
-      if bo == 83 { if a >  b { return 1; } return 0; }
-      if bo == 84 { if a >= b { return 1; } return 0; }
-      if bo == 70 { return a + b; }
-      if bo == 71 { return a - b; }
-      if bo == 72 { return a * b; }
       // Division durch 0 wird NICHT gefaltet — _constFaltbar hat das nicht
       // gesehen, also faellt es hier auf, statt still 0 zu liefern.
-      if (bo == 73 || bo == 74) && LyxDivUeberlauf(a, b) != 0 {
+      // Gerechnet in EINER Tabelle mit x86 und dem Compilezeit-Auswerter (#3174).
+      var kf: int64 := LyxKonstFehler(bo, a, b);
+      if kf == LYX_KONST_DIVMIN {
         EPrintStrLn("error: MIN / -1 im Anfangswert einer Konstanten (#3460)."c);
         exit(1);
       }
-      if bo == 73 { if b == 0 { self._constDiv0(); } return a / b; }
-      if bo == 74 { if b == 0 { self._constDiv0(); } return a % b; }
-      if bo == 89 { return a ^ b; }
-      if bo == 90 { return a & b; }
-      if bo == 91 { return a | b; }
-      if bo == 93 { return a << b; }
-      if bo == 94 { return a >> b; }
-      // T1: dieselbe Quelle wie cg_foldConst/cg_evalConExpr auf x86
-      // (src/parser.lyx) -- die Ergebnisse muessen uebereinstimmen.
-      if bo == 193 { return LyxRotL(a, b); }       // <<<  (#2820)
-      if bo == 194 { return LyxRotR(a, b); }       // >>>  (#2820)
-      if bo == 195 { return LyxSattAdd(a, b); }    // +|   (#2817)
-      if bo == 196 { return LyxSattSub(a, b); }    // -|   (#2817)
-      if bo == 197 { return LyxSattMul(a, b); }    // *|   (#2817)
-      if bo == 192 {                                // **   (#2822)
-        if b < 0 {
-          EPrintStrLn("error: `**` mit negativem Exponenten in einem Konstantenausdruck (#2822)."c);
-          exit(1);
-        }
-        return LyxPotenz(a, b);
+      if kf == LYX_KONST_DIV0 { self._constDiv0(); }
+      if kf == LYX_KONST_POWNEG {
+        EPrintStrLn("error: `**` mit negativem Exponenten in einem Konstantenausdruck (#2822)."c);
+        exit(1);
       }
-      return 0;
+      if kf != LYX_KONST_OK { return 0; }
+      return LyxKonstBinop(bo, a, b);
     }
     if k == NK_IN_EXPR { return self._constInWert(nd); }
     if k == NK_CAST {
@@ -25439,7 +25748,12 @@ self.irAliasRuf := 0;
   // (hinter {cap,len}), sonst unveraendert (roher Zeiger).
   fn _elemBasis(baseNode: int64, base: int64): int64 {
     if self._zeilenLaenge(baseNode) > 0 { return base; }   // #3530: Zeilenadresse, kein Kopf
-    if self._istKopfArray(self._exprTypeNode(baseNode)) == 0 { return base; }
+    var tn: int64 := self._exprTypeNode(baseNode);
+    if self._istKopfArray(tn) == 0 {
+      // #3174: `pub var` einer fremden Unit -- wie der Lesezweig in lowerIndex.
+      if tn >= 0 || self.nodeKind(baseNode) != NK_IDENT { return base; }
+      if self._fremdArrInfo(baseNode) == 0 { self._lyuOhneTyp(baseNode); return base; }
+    }
     var c16: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_CONST_INT, c16, -1, -1, 16);
     var b16: int64 := self.allocTemp();
@@ -25780,6 +26094,7 @@ self.irAliasRuf := 0;
     self._fremdArrKopf := 0;
     self._fremdArrDyn := 0;
     if nd < 0 { return 0; }
+    if self.nodeKind(nd) == NK_IDENT { return self._fremdModArrInfo(nd); }   // #3174
     if self.nodeKind(nd) != NK_FIELD { return 0; }
     var fp: pchar := self.nodeSVal(nd);
     var fl: int64 := self.nodeSLen(nd);
@@ -25802,6 +26117,95 @@ self.irAliasRuf := 0;
     self._fremdArrKopf := kp;
     self._fremdArrDyn := dy;
     return 1;
+  }
+
+  // #3174: eine `.lyu` ohne Quelltext beschreibt eine `pub var` mit Feldtyp
+  // nicht -- nur ihr Name steht im IR. Ob ein Kopf davor liegt, ist dann
+  // unbekannt; bis hierher las der Index still um zwei Plaetze versetzt.
+  fn _lyuOhneTyp(nd: int64) {
+    if self.irLyuSeenN == 0 { return; }
+    var np: pchar := self.nodeSVal(nd);
+    var nl: int64 := self.nodeSLen(nd);
+    if self._localIdx(np, nl) >= 0 || self._clCapIdx(np, nl) >= 0
+       || self._irGlobalIdx(np as int64, nl) < 0 || self._conStrFind(np, nl) >= 0 { return; }
+    var svS: pchar := self.src; var svN: int64 := self.nodes; var svC: int64 := self.nodeCount;
+    var u: int64 := 0;
+    var da: int64 := 0;
+    while u < self.impLstN && da == 0 {
+      self.src       := peek64(self.impLstSrc + u * 8) as pchar;
+      self.nodes     := peek64(self.impLstNodes + u * 8);
+      self.nodeCount := peek64(self.impLstCnt + u * 8);
+      var i: int64 := 0;
+      while i < self.nodeCount && da == 0 {
+        var k: int64 := self.nodeKind(i);
+        if (k == NK_VAR_DECL || k == NK_CON_DECL) && self.nodeSLen(i) == nl {
+          // np zeigt in den Quelltext der eigenen Unit, self.src ist getauscht --
+          // der Vergleich liest beide ueber ihre Zeiger.
+          if _irNameGleich(self.nodeSVal(i), nl, np, nl) != 0 { da := 1; }
+        }
+        i += 1;
+      }
+      u += 1;
+    }
+    self.src := svS; self.nodes := svN; self.nodeCount := svC;
+    if da != 0 { return; }
+    EPrintStr("lyxc: --target="c);
+    EPrintStr(self._targetName());
+    EPrintStr(": Index auf die Modulvariable '"c);
+    sys_write(2, np as int64, nl);
+    EPrintStrLn("' aus einer .lyu, die ihren Typ nicht beschreibt -- die Quelle der Unit mitgeben (#3174)."c);
+    exit(1);
+  }
+
+  // #3174: die vierte Herkunft eines Array-Namens nach Local, Parameter und
+  // eigener Modulvariable (_localTypeNode): die `pub var` einer IMPORTIERTEN
+  // Unit. Ihr Typknoten liegt in deren Knotentabelle, deshalb nicht als Knoten
+  // zurueck, sondern als Antwort (wie _fremdArrInfo fuer Felder). Ohne sie
+  // fehlte der {cap,len}-Kopf, und `U_T[i]` las um zwei Plaetze versetzt.
+  fn _fremdModArrInfo(nd: int64): int64 {
+    var np: pchar := self.nodeSVal(nd);
+    var nl: int64 := self.nodeSLen(nd);
+    if self._localTypeNode(np, nl) >= 0 || self._localIdx(np, nl) >= 0
+       || self._clCapIdx(np, nl) >= 0 || self._irPrivVHat(np as int64, nl) != 0 { return 0; }
+    var eigen: int64 := 0;
+    while eigen < self.nodeCount {   // eine eigene Deklaration ohne Typ verdeckt den Import
+      var ek: int64 := self.nodeKind(eigen);
+      if (ek == NK_VAR_DECL || ek == NK_CON_DECL) && self.nodeSLen(eigen) == nl
+         && _irNameGleich(self.nodeSVal(eigen), nl, np, nl) != 0 { return 0; }
+      eigen += 1;
+    }
+    var svS: pchar := self.src; var svN: int64 := self.nodes; var svC: int64 := self.nodeCount;
+    var da: int64 := 0;
+    var u: int64 := 1;
+    while u < self.impLstN && da == 0 {
+      self.src       := peek64(self.impLstSrc + u * 8) as pchar;
+      self.nodes     := peek64(self.impLstNodes + u * 8);
+      self.nodeCount := peek64(self.impLstCnt + u * 8);
+      var top: int64 := peek64(self.impLstHead + u * 8);
+      while top >= 0 && da == 0 {
+        var d: int64 := top;
+        var kette: int64 := 0;   // 1: Kinderliste eines gewaehlten @if-Zweigs
+        if self.nodeKind(top) == NK_BLOCK { d := self.nodeC0(top); kette := 1; }
+        while d >= 0 && da == 0 {
+          if self.nodeKind(d) == NK_VAR_DECL && self.nodeIsPub(d) != 0 && self.nodeSLen(d) == nl
+             && _irNameGleich(self.nodeSVal(d), nl, np, nl) != 0 {
+            var tn: int64 := self.nodeC0(d);
+            if tn < 0 { tn := self.nodeC1(d); }
+            if tn >= 0 && self._istKopfArray(tn) != 0 {
+              self._fremdArrSg := self._arrStructElemGroesse(tn);
+              self._fremdArrKopf := 1;
+              self._fremdArrDyn := self._istDynArrayTn(tn);
+              da := 1;
+            }
+          }
+          if kette != 0 { d := self.nodeNext(d); } else { d := 0 - 1; }
+        }
+        top := self.nodeNext(top);
+      }
+      u += 1;
+    }
+    self.src := svS; self.nodes := svN; self.nodeCount := svC;
+    return da;
   }
 
   // #3493: jeder Rechenknoten fragt seine linke Seite, und die steigt die
@@ -26307,6 +26711,99 @@ self.irAliasRuf := 0;
     return 0;
   }
 
+  // #3171: `var a: [N]closure(..)` -- in clFettBuf mit Versatz 2^32 vermerkt,
+  // damit der Name selbst kein Satz ist.
+  fn _clArrayMerken(stmt: int64, slot: int64) {
+    if self.nodeC1(stmt) >= 0 || self._wertStructBytes(self.nodeC1(self.nodeC0(self.nodeC0(stmt)))) != 0 {
+      EPrintStrLn("codegen error: `[N]closure`-Array ohne Initialisierer und ohne Struct-Rueckgabe (#3171)"c);
+      exit(1);
+    }
+    self._clFettAnhaengen(slot + 4294967296);
+  }
+
+  fn _clIstArray(slot: int64): int64 {
+    if slot < 0 { return 0; }
+    return self._clFettHat(slot + 4294967296);
+  }
+
+  fn _clFettHat(wert: int64): int64 {
+    var i: int64 := 0;
+    while i < self.clFettN {
+      var e: int64 := self.clFettBuf + i * 16;
+      if peek64(e) == self.curFunc && peek64(e + 8) == wert { return 1; }
+      i := i + 1;
+    }
+    return 0;
+  }
+
+  fn _clFettAnhaengen(wert: int64) {
+    if self.clFettCap == 0 {
+      self.clFettCap := 16;
+      self.clFettBuf := alloc(self.clFettCap * 16);
+    }
+    if self.clFettN >= self.clFettCap {
+      var nc: int64 := self.clFettCap * 2;
+      var nb: int64 := alloc(nc * 16);
+      memcpy(nb, self.clFettBuf, self.clFettN * 16);
+      self.clFettBuf := nb; self.clFettCap := nc;
+    }
+    var e: int64 := self.clFettBuf + self.clFettN * 16;
+    poke64(e, self.curFunc); poke64(e + 8, wert);
+    self.clFettN := self.clFettN + 1;
+  }
+
+  // #3171: Ist das Feld `fp` von baseNode vom Typ `closure`? Aufbau wie
+  // _fieldIsMethodType (auch importierte Typen).
+  fn _fieldIsClosure(baseNode: int64, fp: pchar, fl: int64): int64 {
+    var decl: int64 := self._baseClassDecl(baseNode);
+    if decl >= 0 { return self._clTypIstClosure(self._fieldTypeNodeIn(decl, fp, fl)); }
+    var tn: int64 := self._baseTypeNode(baseNode);
+    if tn < 0 { return 0; }
+    var g: int64 := self._tregFind(self.nodeSVal(tn), self.nodeSLen(tn));
+    if g < 0 { return 0; }
+    var sS: pchar := self.src; var sN: int64 := self.nodes; var sC: int64 := self.nodeCount;
+    self.src := peek64(self._tregSrc + g * 8) as pchar;
+    self.nodes := peek64(self._tregNodes + g * 8);
+    self.nodeCount := peek64(self._tregCnt + g * 8);
+    var r: int64 := self._clTypIstClosure(self._fieldTypeNodeIn(peek64(self._tregIdx + g * 8), fp, fl));
+    self.src := sS; self.nodes := sN; self.nodeCount := sC;
+    return r;
+  }
+
+  // #3171: Feld oder Element, das einen Satz haelt. Wie cg_istSatzPlatz (x86).
+  fn _clSatzPlatz(expr: int64): int64 {
+    if expr < 0 { return 0; }
+    var k: int64 := self.nodeKind(expr);
+    if k == NK_FIELD { return self._fieldIsClosure(self.nodeC0(expr), self.nodeSVal(expr), self.nodeSLen(expr)); }
+    if k == NK_INDEX {
+      var b: int64 := self.nodeC0(expr);
+      if b < 0 || self.nodeKind(b) != NK_IDENT { return 0; }
+      var np: pchar := self.nodeSVal(b);
+      var nl: int64 := self.nodeSLen(b);
+      var s: int64 := self._findLocalSlot(np, nl);
+      if s >= 0 { return self._clIstArray(s); }
+      var ci: int64 := self._clCapIdx(np, nl);
+      if ci >= 0 && peek64(self.clCapP + ci * 32 + 24) == 2 { return 1; }
+    }
+    return 0;
+  }
+
+  // #3171: Satz-Temp == 0 (nie belegt) -> laut statt SIGSEGV.
+  fn _clLeerPruefen(satz: int64) {
+    var nullT: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_CONST_INT, nullT, -1, -1, 0);
+    var gleich: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_CMP_EQ, gleich, satz, nullT, 0);
+    var lOk: int64 := self.genLabel();
+    self.irEmitBrFalse(gleich, lOk);
+    var txt: pchar := "Laufzeitfehler: unbelegtes closure-Feld/-Element gelesen (#3171)"c;
+    var mOff: int64 := self.irAddString(txt, StrLen(txt));
+    var msg: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_CONST_STR, msg, -1, -1, mOff);
+    self.irAddInstrDirect(IRO_PANIC, -1, msg, -1, 0);
+    self.irEmitLabel(lOk);
+  }
+
   // Haelt Slot `slot` der laufenden Funktion einen Satz {Code, Umgebung}?
   fn _clIstFett(slot: int64): int64 {
     if self._clParamClosure(slot) != 0 { return 1; }
@@ -26619,7 +27116,8 @@ self.irAliasRuf := 0;
   // gerade bleiben.
   fn _clCapSatz(ci: int64): int64 {
     if ci < 0 { return 0; }
-    return peek64(self.clCapP + ci * 32 + 24);
+    if peek64(self.clCapP + ci * 32 + 24) != 1 { return 0; }   // 2 = [N]closure (#3171)
+    return 1;
   }
 
   // Liefert der Ausdruck einen Satz? Bezeichner eines Satz-Locals oder einer
@@ -26637,6 +27135,7 @@ self.irAliasRuf := 0;
       return 0;
     }
     if k == NK_CALL { return self._clRufLiefertFnWert(expr); }
+    if k == NK_FIELD || k == NK_INDEX { return self._clSatzPlatz(expr); }   // #3171
     return 0;
   }
 

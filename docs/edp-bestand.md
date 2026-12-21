@@ -132,7 +132,7 @@ Fehlerschluessel:
 |---|---|
 | @stack_limit(64) an fn | abgewiesen (Zusage greift oder Ort ist gesperrt): error: f: @stack_limit(64) verletzt -- der Rahmen belegt 304 Byte |
 | @stack_limit(64) an Methode | abgewiesen (Zusage greift oder Ort ist gesperrt): Parse error at line 1: @stack_limit gilt nur fuer Funktionen geschacht |
-| @stack_limit(64) als Anweisung | abgewiesen (Zusage greift oder Ort ist gesperrt): sema error (line 1): undefined function 'stack_limit' |
+| @stack_limit(64) als Anweisung | abgewiesen (Zusage greift oder Ort ist gesperrt): sema error (line 1): Adresse-von `@` verlangt einen Namen, ein Feld od |
 | @stack_limit(64) vor struct | abgewiesen (Zusage greift oder Ort ist gesperrt): Parse error at line 1: @stack_limit gilt nur fuer Funktionen geschacht |
 | @wcet(1) an fn | abgewiesen (Zusage greift oder Ort ist gesperrt): error: f: @wcet(1) verletzt -- der Rumpf laeuft bis zu 10 Iterationen |
 | @wcet(1) an Methode | abgewiesen (Zusage greift oder Ort ist gesperrt): error: f: @wcet(1) verletzt -- der Rumpf laeuft bis zu 10 Iterationen |

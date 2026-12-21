@@ -24,12 +24,14 @@ chk() { # name, source, instr-regex
   fi
 }
 
-chk "ADD"     'fn main(): int64 { var a: int64 := 5; var b: int64 := 7; return a + b; }'  'add +rax,rcx'
-chk "SUB"     'fn main(): int64 { var a: int64 := 9; var b: int64 := 2; return a - b; }'  'sub +rax,rcx'
-chk "IMUL"    'fn main(): int64 { var a: int64 := 6; var b: int64 := 7; return a * b; }'  'imul +rax,rcx'
-chk "IDIV"    'fn main(): int64 { var a: int64 := 20; var b: int64 := 4; return a / b; }' 'idiv +rcx'
-chk "CMP_LT"  'fn main(): int64 { var a: int64 := 6; var b: int64 := 7; if a < b { return 1; } return 0; }' 'setl +al'
-chk "BITAND"  'fn main(): int64 { var a: int64 := 6; var b: int64 := 3; return a & b; }'  'and +rax,rcx'
+# Operanden als PARAMETER: mit Konstanten in Variablen faltet SCCP (#3153) die
+# Rechnung weg, und es gaebe keine Instruktion mehr zu messen.
+chk "ADD"     'fn r(a: int64, b: int64): int64 { return a + b; } fn main(): int64 { return r(5, 7); }'  'add +rax,rcx'
+chk "SUB"     'fn r(a: int64, b: int64): int64 { return a - b; } fn main(): int64 { return r(9, 2); }'  'sub +rax,rcx'
+chk "IMUL"    'fn r(a: int64, b: int64): int64 { return a * b; } fn main(): int64 { return r(6, 7); }'  'imul +rax,rcx'
+chk "IDIV"    'fn r(a: int64, b: int64): int64 { return a / b; } fn main(): int64 { return r(20, 4); }' 'idiv +rcx'
+chk "CMP_LT"  'fn r(a: int64, b: int64): int64 { if a < b { return 1; } return 0; } fn main(): int64 { return r(6, 7); }' 'setl +al'
+chk "BITAND"  'fn r(a: int64, b: int64): int64 { return a & b; } fn main(): int64 { return r(6, 3); }'  'and +rax,rcx'
 
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]

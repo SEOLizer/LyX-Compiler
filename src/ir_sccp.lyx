@@ -1,0 +1,672 @@
+// ==================================================================
+// #3153: Sparse Conditional Constant Propagation plus Kontrollflussbereinigung
+// ==================================================================
+// Wegman/Zadeck 1991: Werte UND Erreichbarkeit zugleich. Eine Bedingung, die
+// feststeht, macht einen Nachfolger unerreichbar, und ein Wert, der nur ueber
+// eine unerreichbare Kante einen zweiten Wert bekaeme, bleibt konstant.
+//
+// Das Modell dieser IR (siehe ir_lower, ir_optimize._lvn):
+//  * Temp mit genau einer Definition (IROptimize._istTemp): ein SSA-Wert. Eine
+//    Zelle je Nummer, gilt ueberall; aendert sie sich, werden die Bloecke ihrer
+//    Leser neu angestossen (Def-Use, #3152).
+//  * "Einfache" Variable (IROptimize._einfachVar): deklariert, nur STORE_LOCAL
+//    und gewoehnliches LOAD_LOCAL. KEIN SSA-Wert -- ihr Inhalt haengt vom Weg
+//    ab. Je Block ein Zustand am Eingang (dichte Datenflussanalyse), an den
+//    Kanten vereinigt.
+//  * Alles andere (mehrfach definierte Temps, Argumentbloecke, Adressen,
+//    @volatile, Aufrufergebnisse, Globale, Felder, Gleitkomma) ist ⊥: unbekannt.
+//
+// Parameter und nie beschriebene Variablen beginnen am Eintritt bei ⊥, nicht
+// bei ⊤ -- sonst bliebe `if (param == 2)` unentschieden und beide Zweige
+// verschwaenden. Dasselbe fuer jede Variable, die vor dem ersten Schreiben
+// gelesen wird.
+//
+// Umgeschrieben wird erst NACH dem Loesen, nie dabei:
+//  * ein Befehl mit konstantem Ergebnis wird an Ort und Stelle zu CONST_INT
+//    (dasselbe Ziel, derselbe Platz -- die Backends legen Temps nach ihrer
+//    Lebensdauer auf einen Slot, #2270; kein neuer Operand wandert),
+//  * ein bedingter Sprung mit feststehender Bedingung wird zum JMP (genommen)
+//    oder entfaellt (nicht genommen),
+//  * nicht erreichte Bloecke werden samt Marken entfernt (_nop),
+//  * danach raeumt _bereinige auf: Sprung ueber leere Bloecke hinweg
+//    weiterreichen, Sprung auf den naechsten Befehl streichen, Marken ohne
+//    Sprung streichen. In dieser linearen IR ist das "Block mit einem
+//    Vorgaenger und einem Nachfolger zusammenziehen": ohne trennende Marke
+//    gehoert der Rest zum selben Grundblock.
+//
+// Nur wo SCCP einen Zweig entschieden hat, wird gestrichen und bereinigt; sonst
+// aendert sich ausser den Konstanten nichts (Erzeugnisse ohne feststehende
+// Bedingung bleiben bitgleich).
+//
+// Die Rechnung (_rechne) ist DIESELBE wie in IROptimize.constantFolding --
+// die beiden muessen uebereinstimmen (Teiler 0 und MIN / -1 bleiben stehen
+// und brechen zur Laufzeit ab, #3460; Schiebezahl nur 0..63; SHR logisch, SAR
+// arithmetisch, #2236; vorzeichenlose Vergleiche, #2655).
+
+import src.ir;
+import src.ir_cfg;
+import src.std.alloc;
+
+pub type IrSccp = class {
+  ir:    IRModule;
+  von:   int64;
+  bis:   int64;
+  mx:    int64;       // groesste Nummer der Funktion
+  du:    IrDefUse;    // von IROptimize geliehen, fuer diese Funktion frisch gebaut
+  cfg:   IrCfg;
+  nb:    int64;       // Bloecke
+  nv:    int64;       // verfolgte Variablen
+  // Je Nummer: 0 = unbekannt (⊥), 1 = einfache Variable, 2 = Temp mit einer Definition.
+  art:   int64;
+  vIdx:  int64;       // je Nummer (Variablen): Platz im Zustand
+  artKap: int64;
+  // Arbeitsspeicher der Analyse, nur wachsend (die Arena gibt nichts zurueck).
+  mem:   int64;
+  memKap: int64;
+  tK:    int64;       // je Nummer (Temps): 0 = ⊤, 1 = Konstante, 2 = ⊥ (Bytes)
+  tV:    int64;       // ... ihr Wert
+  sK:    int64;       // je Block und Variable: Zustand am Eingang (Bytes)
+  sV:    int64;
+  cK:    int64;       // laufender Zustand im Block
+  cV:    int64;
+  bEx:   int64;       // je Block: erreicht (Bytes)
+  bQ:    int64;       // je Block: in der Arbeitsliste (Bytes)
+  que:   int64;
+  qH:    int64;
+  qT:    int64;
+  rf:    int64;       // je Befehl: wird angesprungen (Bytes, nur _bereinige)
+  rK:    int64;       // Rueckgabe von _hole
+  rV:    int64;
+  ok:    int64;       // Rueckgabe von _rechne
+  bump:  int64;
+  faltung: int64;     // entschiedene bedingte Spruenge
+  aend:  int64;       // echte Aenderungen an der IR
+
+  fn init() {
+    self.cfg := new IrCfg();
+    self.artKap := 0;
+    self.memKap := 0;
+    self.mem := 0;
+    self.nb := 0;
+    self.nv := 0;
+  }
+
+  // Je Funktion einmal, bevor die Arten gesetzt werden. `d` muss frisch gebaut
+  // sein (IROptimize._statistik).
+  fn beginn(m: IRModule, von: int64, bis: int64, maxNr: int64, d: IrDefUse) {
+    self.ir := m;
+    self.von := von;
+    self.bis := bis;
+    self.mx := maxNr;
+    self.du := d;
+    if (maxNr + 2 > self.artKap) {
+      self.artKap := 2 * (maxNr + 2);
+      self.art := alloc(self.artKap);
+      self.vIdx := alloc(self.artKap * 8);
+    }
+    var k: int64 := 0;
+    while (k <= maxNr) { poke8(self.art + k, 0); k += 1; }
+  }
+
+  fn setzeArt(nr: int64, a: int64) {
+    if (nr >= 0 && nr <= self.mx) { poke8(self.art + nr, a); }
+  }
+
+  // ------------------------------------------------------------------
+  // Hilfen
+  // ------------------------------------------------------------------
+
+  fn _istNop(i: int64): bool {
+    return self.ir.getInstrOp(i) == IRO_CONST_INT && self.ir.getInstrDest(i) < 0;
+  }
+
+  // Wie IROptimize._nop. Zaehlt als Aenderung nur, wenn da etwas stand.
+  fn _weg(i: int64) {
+    if (self._istNop(i)) { return; }
+    var off: int64 := self.ir.instrBuffer + i * IR_INSTR_SIZE;
+    poke64(off, IRO_CONST_INT);
+    poke64(off + IR_INSTR_OFF_DEST, -1);
+    poke64(off + IR_INSTR_OFF_SRC1, -1);
+    poke64(off + IR_INSTR_OFF_SRC2, -1);
+    poke64(off + IR_INSTR_OFF_SRC3, -1);
+    poke64(off + IR_INSTR_OFF_IMMINT, 0);
+    self.aend += 1;
+  }
+
+  fn _callMode(i: int64): int64 {
+    return peek64(self.ir.instrBuffer + i * IR_INSTR_SIZE + IR_INSTR_OFF_CALLMODE);
+  }
+
+  // 1 = zweistellig, 2 = einstellig, 0 = nicht von hier gerechnet
+  fn _klasse(op: int64): int64 {
+    if (op == IRO_ADD || op == IRO_SUB || op == IRO_MUL || op == IRO_DIV || op == IRO_MOD ||
+        op == IRO_AND || op == IRO_OR || op == IRO_XOR ||
+        op == IRO_SHL || op == IRO_SHR || op == IRO_SAR) { return 1; }
+    if (op == IRO_CMP_EQ || op == IRO_CMP_NEQ || op == IRO_CMP_LT || op == IRO_CMP_LE ||
+        op == IRO_CMP_GT || op == IRO_CMP_GE || op == IRO_CMP_ULT || op == IRO_CMP_ULE ||
+        op == IRO_CMP_UGT || op == IRO_CMP_UGE) { return 1; }
+    if (op == IRO_NEG || op == IRO_NOT) { return 2; }
+    return 0;
+  }
+
+  // Dieselbe Rechnung wie IROptimize.constantFolding -- die beiden muessen
+  // uebereinstimmen. ok = 0: nicht faltbar (bricht zur Laufzeit ab).
+  fn _rechne(op: int64, c1: int64, c2: int64): int64 {
+    self.ok := 1;
+    if (op == IRO_ADD) { return c1 + c2; }
+    if (op == IRO_SUB) { return c1 - c2; }
+    if (op == IRO_MUL) { return c1 * c2; }
+    if (op == IRO_DIV || op == IRO_MOD) {
+      if (c2 == 0 || LyxDivUeberlauf(c1, c2) != 0) { self.ok := 0; return 0; }
+      if (op == IRO_DIV) { return c1 / c2; }
+      return c1 % c2;
+    }
+    if (op == IRO_AND) { return c1 & c2; }
+    if (op == IRO_OR)  { return c1 | c2; }
+    if (op == IRO_XOR) { return c1 ^ c2; }
+    if (op == IRO_SHL || op == IRO_SHR || op == IRO_SAR) {
+      if (c2 < 0 || c2 >= 64) { self.ok := 0; return 0; }
+      if (op == IRO_SHL) { return c1 << c2; }
+      if (op == IRO_SHR) { return (c1 as uint64) >> c2; }
+      return c1 >> c2;
+    }
+    if (op == IRO_CMP_EQ)  { if (c1 == c2) { return 1; } return 0; }
+    if (op == IRO_CMP_NEQ) { if (c1 != c2) { return 1; } return 0; }
+    if (op == IRO_CMP_LT)  { if (c1 < c2) { return 1; } return 0; }
+    if (op == IRO_CMP_LE)  { if (c1 <= c2) { return 1; } return 0; }
+    if (op == IRO_CMP_GT)  { if (c1 > c2) { return 1; } return 0; }
+    if (op == IRO_CMP_GE)  { if (c1 >= c2) { return 1; } return 0; }
+    if (op == IRO_CMP_ULT) { if ((c1 as uint64) <  (c2 as uint64)) { return 1; } return 0; }
+    if (op == IRO_CMP_ULE) { if ((c1 as uint64) <= (c2 as uint64)) { return 1; } return 0; }
+    if (op == IRO_CMP_UGT) { if ((c1 as uint64) >  (c2 as uint64)) { return 1; } return 0; }
+    if (op == IRO_CMP_UGE) { if ((c1 as uint64) >= (c2 as uint64)) { return 1; } return 0; }
+    if (op == IRO_NEG) { return 0 - c1; }
+    if (op == IRO_NOT) { if (c1 == 0) { return 1; } return 0; }
+    self.ok := 0;
+    return 0;
+  }
+
+  // ------------------------------------------------------------------
+  // Speicher: ein Block, in Stuecke geteilt
+  // ------------------------------------------------------------------
+
+  fn _stueck(n: int64): int64 {
+    var p: int64 := self.bump;
+    self.bump := p + (n + 7) / 8 * 8;
+    return p;
+  }
+
+  // Verteilt die Zeiger ab `basis`; liefert den Gesamtbedarf.
+  fn _teile(basis: int64): int64 {
+    var nr: int64 := self.mx + 2;
+    var z: int64 := self.nb * self.nv;
+    var n: int64 := self.bis - self.von;
+    self.bump := 0;
+    self.tK := basis + self._stueck(nr);
+    self.tV := basis + self._stueck(nr * 8);
+    self.sK := basis + self._stueck(z + 8);
+    self.sV := basis + self._stueck(z * 8 + 8);
+    self.cK := basis + self._stueck(self.nv + 8);
+    self.cV := basis + self._stueck(self.nv * 8 + 8);
+    self.bEx := basis + self._stueck(self.nb + 8);
+    self.bQ := basis + self._stueck(self.nb + 8);
+    self.que := basis + self._stueck((self.nb + 2) * 8);
+    self.rf := basis + self._stueck(n + 8);
+    return self.bump;
+  }
+
+  fn _nullen(p: int64, n: int64) {
+    var k: int64 := 0;
+    while (k < n) { poke8(p + k, 0); k += 1; }
+  }
+
+  // ------------------------------------------------------------------
+  // Zellen
+  // ------------------------------------------------------------------
+
+  // Wert einer Nummer an dieser Stelle: rK 0 = ⊤, 1 = Konstante rV, 2 = ⊥.
+  // Temps lesen ihre Zelle, Variablen den laufenden Zustand, alles andere ist ⊥.
+  fn _hole(nr: int64) {
+    self.rK := 2;
+    self.rV := 0;
+    if (nr < 0 || nr > self.mx) { return; }
+    var a: int64 := peek8(self.art + nr);
+    if (a == 2) {
+      self.rK := peek8(self.tK + nr);
+      self.rV := peek64(self.tV + nr * 8);
+    } else if (a == 1) {
+      var k: int64 := peek64(self.vIdx + nr * 8);
+      self.rK := peek8(self.cK + k);
+      self.rV := peek64(self.cV + k * 8);
+    }
+  }
+
+  // Nur Temps (fuer Bedingungen und die Umschreibung: dort gibt es keinen
+  // laufenden Zustand).
+  fn _holeTemp(nr: int64) {
+    self.rK := 2;
+    self.rV := 0;
+    if (nr < 0 || nr > self.mx) { return; }
+    if (peek8(self.art + nr) != 2) { return; }
+    self.rK := peek8(self.tK + nr);
+    self.rV := peek64(self.tV + nr * 8);
+  }
+
+  fn _push(b: int64) {
+    if (peek8(self.bQ + b) != 0) { return; }
+    poke8(self.bQ + b, 1);
+    poke64(self.que + self.qT * 8, b);
+    self.qT := self.qT + 1;
+    if (self.qT == self.nb + 2) { self.qT := 0; }
+  }
+
+  // Zelle eines Temps nach unten schieben; aendert sie sich, kommen die Leser
+  // (in anderen Bloecken) neu an die Reihe.
+  fn _setzeTemp(d: int64, kind: int64, val: int64, b: int64) {
+    if (d < 0 || d > self.mx) { return; }
+    if (peek8(self.art + d) != 2) { return; }
+    if (kind == 0) { return; }
+    var alt: int64 := peek8(self.tK + d);
+    if (alt == 2) { return; }
+    var neu: int64 := kind;
+    if (alt == 1) {
+      if (kind == 1 && peek64(self.tV + d * 8) == val) { return; }
+      neu := 2;
+    }
+    poke8(self.tK + d, neu);
+    if (neu == 1) { poke64(self.tV + d * 8, val); }
+    var f: int64 := self.du.ersteNutzung(d);
+    while (f >= 0) {
+      var ub: int64 := self.cfg.blockVon(f / 4);
+      if (ub != b && peek8(self.bEx + ub) != 0) { self._push(ub); }
+      f := self.du.naechste(f);
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Der Befehl i im Block b
+  // ------------------------------------------------------------------
+
+  fn _schritt(i: int64, b: int64) {
+    var op: int64 := self.ir.getInstrOp(i);
+    var d: int64 := self.ir.getInstrDest(i);
+    var s1: int64 := self.ir.getInstrSrc1(i);
+    var s2: int64 := self.ir.getInstrSrc2(i);
+
+    if (op == IRO_CONST_INT) {
+      if (d >= 0) { self._setzeTemp(d, 1, self.ir.getInstrImmInt(i), b); }
+      return;
+    }
+
+    if (op == IRO_STORE_LOCAL) {
+      if (d >= 0 && d <= self.mx && peek8(self.art + d) == 1) {
+        var k: int64 := peek64(self.vIdx + d * 8);
+        self._hole(s1);
+        // Ein noch nie berechneter Quelltemp (⊤) kann hier nur auftreten, wenn
+        // seine Definition den Leser nicht dominiert -- dann ist der Wert
+        // unbestimmt, also ⊥.
+        var wk: int64 := self.rK;
+        if (wk == 0) { wk := 2; }
+        poke8(self.cK + k, wk);
+        poke64(self.cV + k * 8, self.rV);
+      }
+      return;
+    }
+
+    if (op == IRO_LOAD_LOCAL) {
+      if (d < 0) { return; }
+      if (self._callMode(i) != 0) { self._setzeTemp(d, 2, 0, b); return; }
+      self._hole(s1);
+      self._setzeTemp(d, self.rK, self.rV, b);
+      return;
+    }
+
+    var kl: int64 := self._klasse(op);
+    if (kl == 1) {
+      self._hole(s1);
+      var k1: int64 := self.rK;
+      var v1: int64 := self.rV;
+      self._hole(s2);
+      var k2: int64 := self.rK;
+      var v2: int64 := self.rV;
+      if (k1 == 2 || k2 == 2) { self._setzeTemp(d, 2, 0, b); return; }
+      if (k1 == 0 || k2 == 0) { return; }
+      var r: int64 := self._rechne(op, v1, v2);
+      if (self.ok == 0) { self._setzeTemp(d, 2, 0, b); return; }
+      self._setzeTemp(d, 1, r, b);
+      return;
+    }
+    if (kl == 2) {
+      self._hole(s1);
+      if (self.rK == 2) { self._setzeTemp(d, 2, 0, b); return; }
+      if (self.rK == 0) { return; }
+      var r1: int64 := self._rechne(op, self.rV, 0);
+      if (self.ok == 0) { self._setzeTemp(d, 2, 0, b); return; }
+      self._setzeTemp(d, 1, r1, b);
+      return;
+    }
+
+    // Alles andere: das Ziel (falls es eines ist) ist unbekannt. Bei diesen
+    // dreien steht im dest-Feld ein Index, kein Ergebnis.
+    if (op == IRO_STORE_GLOBAL || op == IRO_STORE_IDX || op == IRO_SIMD_STORE_ELEM) { return; }
+    if (d >= 0) { self._setzeTemp(d, 2, 0, b); }
+  }
+
+  // ------------------------------------------------------------------
+  // Kanten
+  // ------------------------------------------------------------------
+
+  fn _fliesse(s: int64) {
+    var z: int64 := s * self.nv;
+    var k: int64 := 0;
+    if (peek8(self.bEx + s) == 0) {
+      poke8(self.bEx + s, 1);
+      while (k < self.nv) {
+        poke8(self.sK + z + k, peek8(self.cK + k));
+        poke64(self.sV + (z + k) * 8, peek64(self.cV + k * 8));
+        k += 1;
+      }
+      self._push(s);
+      return;
+    }
+    var geaendert: bool := false;
+    while (k < self.nv) {
+      var kb: int64 := peek8(self.cK + k);
+      if (kb != 0) {
+        var ka: int64 := peek8(self.sK + z + k);
+        if (ka == 0) {
+          poke8(self.sK + z + k, kb);
+          poke64(self.sV + (z + k) * 8, peek64(self.cV + k * 8));
+          geaendert := true;
+        } else if (ka == 1) {
+          if (kb == 2 || peek64(self.sV + (z + k) * 8) != peek64(self.cV + k * 8)) {
+            poke8(self.sK + z + k, 2);
+            geaendert := true;
+          }
+        }
+      }
+      k += 1;
+    }
+    if (geaendert) { self._push(s); }
+  }
+
+  // Ist der bedingte Sprung `op` bei Bedingungswert c genommen?
+  fn _genommen(op: int64, c: int64): bool {
+    if (op == IRO_BR_TRUE) { return c != 0; }
+    return c == 0;
+  }
+
+  fn _kanten(b: int64) {
+    var letzt: int64 := self.cfg.ende(b) - 1;
+    var op: int64 := self.ir.getInstrOp(letzt);
+    if (op == IRO_BR_TRUE || op == IRO_BR_FALSE) {
+      self._holeTemp(self.ir.getInstrSrc1(letzt));
+      if (self.rK == 1) {
+        if (self._genommen(op, self.rV)) {
+          self._fliesse(self.cfg.blockVon(self.cfg._ziel(letzt)));
+        } else if (b + 1 < self.nb) {
+          self._fliesse(b + 1);
+        }
+        return;
+      }
+    }
+    var s0: int64 := self.cfg.nachfolger(b, 0);
+    var s1: int64 := self.cfg.nachfolger(b, 1);
+    if (s0 >= 0) { self._fliesse(s0); }
+    if (s1 >= 0) { self._fliesse(s1); }
+  }
+
+  fn _block(b: int64) {
+    var z: int64 := b * self.nv;
+    var k: int64 := 0;
+    while (k < self.nv) {
+      poke8(self.cK + k, peek8(self.sK + z + k));
+      poke64(self.cV + k * 8, peek64(self.sV + (z + k) * 8));
+      k += 1;
+    }
+    var i: int64 := self.cfg.erster(b);
+    var e: int64 := self.cfg.ende(b);
+    while (i < e) {
+      self._schritt(i, b);
+      i += 1;
+    }
+    self._kanten(b);
+  }
+
+  fn _loese() {
+    var k: int64 := 0;
+    while (k < self.nv) { poke8(self.sK + k, 2); k += 1; }   // Eintritt: alles unbekannt
+    poke8(self.bEx, 1);
+    self.qH := 0;
+    self.qT := 0;
+    self._push(0);
+    while (self.qH != self.qT) {
+      var b: int64 := peek64(self.que + self.qH * 8);
+      self.qH := self.qH + 1;
+      if (self.qH == self.nb + 2) { self.qH := 0; }
+      poke8(self.bQ + b, 0);
+      self._block(b);
+    }
+  }
+
+  // Ein Temp gilt nur dann als SSA-Wert, wenn seine Definition jeden (erreichbaren)
+  // Leser dominiert. Sonst liest ein Leser vor der ersten Auswertung, und die
+  // Zelle wuerde ihm einen Wert zusprechen, den er so nicht sieht.
+  fn _dominanz() {
+    var k: int64 := 0;
+    while (k <= self.mx) {
+      if (peek8(self.art + k) == 2) {
+        var fd: int64 := self.du.ersteDef(k);
+        var gut: bool := fd >= 0;
+        if (gut) {
+          var dd: int64 := fd / 4;
+          var bd: int64 := self.cfg.blockVon(dd);
+          var f: int64 := self.du.ersteNutzung(k);
+          while (f >= 0 && gut) {
+            var u: int64 := f / 4;
+            var bu: int64 := self.cfg.blockVon(u);
+            if (self.cfg.erreichbar(bu)) {
+              if (bu == bd) { gut := dd < u; }
+              else { gut := self.cfg.dominiert(bd, bu); }
+            }
+            f := self.du.naechste(f);
+          }
+        }
+        if (!gut) { poke8(self.art + k, 0); }
+      }
+      k += 1;
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Umschreiben
+  // ------------------------------------------------------------------
+
+  fn _schreibe() {
+    var b: int64 := 0;
+    while (b < self.nb) {
+      if (peek8(self.bEx + b) != 0) {
+        var i: int64 := self.cfg.erster(b);
+        var e: int64 := self.cfg.ende(b);
+        while (i < e) {
+          var op: int64 := self.ir.getInstrOp(i);
+          var d: int64 := self.ir.getInstrDest(i);
+          if (d >= 0 && op != IRO_CONST_INT && peek8(self.art + d) == 2 && peek8(self.tK + d) == 1) {
+            var rewr: bool := self._klasse(op) != 0;
+            if (op == IRO_LOAD_LOCAL && self._callMode(i) == 0) { rewr := true; }
+            if (rewr) {
+              var off: int64 := self.ir.instrBuffer + i * IR_INSTR_SIZE;
+              poke64(off, IRO_CONST_INT);
+              poke64(off + IR_INSTR_OFF_SRC1, -1);
+              poke64(off + IR_INSTR_OFF_SRC2, -1);
+              poke64(off + IR_INSTR_OFF_SRC3, -1);
+              poke64(off + IR_INSTR_OFF_IMMINT, peek64(self.tV + d * 8));
+              self.aend += 1;
+            }
+          }
+          i += 1;
+        }
+        // Der Block endet auf einen bedingten Sprung mit feststehender Bedingung.
+        var letzt: int64 := e - 1;
+        var lop: int64 := self.ir.getInstrOp(letzt);
+        if (lop == IRO_BR_TRUE || lop == IRO_BR_FALSE) {
+          self._holeTemp(self.ir.getInstrSrc1(letzt));
+          if (self.rK == 1) {
+            if (self._genommen(lop, self.rV)) {
+              var lo: int64 := self.ir.instrBuffer + letzt * IR_INSTR_SIZE;
+              poke64(lo, IRO_JMP);
+              poke64(lo + IR_INSTR_OFF_SRC1, -1);
+              self.aend += 1;
+            } else {
+              self._weg(letzt);
+            }
+            self.faltung += 1;
+          }
+        }
+      }
+      b += 1;
+    }
+  }
+
+  // Nicht erreichte Bloecke samt Marken. Nur nach einer entschiedenen Kante.
+  fn _tote() {
+    var b: int64 := 0;
+    while (b < self.nb) {
+      if (peek8(self.bEx + b) == 0) {
+        var i: int64 := self.cfg.erster(b);
+        var e: int64 := self.cfg.ende(b);
+        while (i < e) { self._weg(i); i += 1; }
+      }
+      b += 1;
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Kontrollflussbereinigung
+  // ------------------------------------------------------------------
+
+  fn _istSprung(op: int64): bool {
+    return op == IRO_JMP || op == IRO_BR_TRUE || op == IRO_BR_FALSE;
+  }
+
+  // Der Befehl hinter Marke p: erster Befehl, der weder Marke noch entfernt ist.
+  fn _naechsterEcht(p: int64): int64 {
+    var q: int64 := p;
+    while (q < self.bis) {
+      if (self._istNop(q) || self.ir.getInstrOp(q) == IRO_LABEL) { q += 1; }
+      else { return q; }
+    }
+    return -1;
+  }
+
+  // Befehlsnummer der Marke lbl (die Tabelle aus IrCfg.baue; Marken wandern
+  // nicht, sie werden nur entfernt).
+  fn _lblPos(lbl: int64): int64 {
+    var e: int64 := self.cfg._lblPlatz(lbl);
+    if (peek64(e + 8) == 0) { PrintStr("ir_sccp: Marke nicht gefunden\n"c); exit(1); }
+    return peek64(e + 8) - 1;
+  }
+
+  fn _bereinige() {
+    var i: int64 := self.von;
+    // (1) Ein Sprung auf einen leeren Block (Marke, dann gleich ein JMP) geht
+    // gleich zum Ziel. Hoechstens 8 Schritte, damit `L: jmp L` endet.
+    while (i < self.bis) {
+      if (self._istSprung(self.ir.getInstrOp(i))) {
+        var l0: int64 := self.ir.getInstrImmInt(i);
+        var lz: int64 := l0;
+        var hops: int64 := 0;
+        while (hops < 8) {
+          var q: int64 := self._naechsterEcht(self._lblPos(lz));
+          if (q < 0) { break; }
+          if (self.ir.getInstrOp(q) != IRO_JMP) { break; }
+          var l2: int64 := self.ir.getInstrImmInt(q);
+          if (l2 == lz) { break; }
+          lz := l2;
+          hops += 1;
+        }
+        if (lz != l0) {
+          poke64(self.ir.instrBuffer + i * IR_INSTR_SIZE + IR_INSTR_OFF_IMMINT, lz);
+          self.aend += 1;
+        }
+      }
+      i += 1;
+    }
+    // (2) Sprung auf den naechsten Befehl. Rueckwaerts, damit ein gestrichener
+    // Sprung dem davor den Weg freigibt.
+    i := self.bis - 1;
+    while (i >= self.von) {
+      if (self._istSprung(self.ir.getInstrOp(i))) {
+        var t2: int64 := self.cfg._ziel(i);
+        var p: int64 := i + 1;
+        while (p < self.bis && p <= t2) {
+          if (p == t2) { self._weg(i); break; }
+          if (self._istNop(p) || self.ir.getInstrOp(p) == IRO_LABEL) { p += 1; }
+          else { break; }
+        }
+      }
+      i -= 1;
+    }
+    // (3) Marken, die niemand mehr anspringt.
+    var n: int64 := self.bis - self.von;
+    self._nullen(self.rf, n);
+    i := self.von;
+    while (i < self.bis) {
+      if (self._istSprung(self.ir.getInstrOp(i))) {
+        var t3: int64 := self.cfg._ziel(i);
+        if (self.ir.getInstrOp(t3) != IRO_LABEL) {
+          PrintStr("ir_sccp: Sprung auf ein entferntes Label\n"c);
+          exit(1);
+        }
+        poke8(self.rf + (t3 - self.von), 1);
+      }
+      i += 1;
+    }
+    i := self.von;
+    while (i < self.bis) {
+      if (self.ir.getInstrOp(i) == IRO_LABEL && peek8(self.rf + (i - self.von)) == 0) { self._weg(i); }
+      i += 1;
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Einstieg: liefert die Zahl der Aenderungen an der IR
+  // ------------------------------------------------------------------
+
+  fn lauf(): int64 {
+    self.aend := 0;
+    self.faltung := 0;
+    if (self.bis <= self.von) { return 0; }
+    self.cfg.baue(self.ir, self.von, self.bis);
+    self.nb := self.cfg.n;
+    if (self.nb == 0) { return 0; }
+    var nv: int64 := 0;
+    var k: int64 := 0;
+    while (k <= self.mx) {
+      if (peek8(self.art + k) == 1) { poke64(self.vIdx + k * 8, nv); nv += 1; }
+      k += 1;
+    }
+    self.nv := nv;
+    // Grenze: Zustand je Block und Variable. Darueber bleibt die Funktion
+    // unberuehrt (shortcut: kein Rueckfall auf eine sparsamere Darstellung).
+    if (self.nb * (nv + 1) > 4000000) { return 0; }
+    var bedarf: int64 := self._teile(0);
+    if (bedarf > self.memKap) {
+      self.memKap := 2 * bedarf;
+      self.mem := alloc(self.memKap);
+    }
+    self._teile(self.mem);
+    self._nullen(self.tK, self.mx + 2);
+    self._nullen(self.sK, self.nb * nv);
+    self._nullen(self.bEx, self.nb);
+    self._nullen(self.bQ, self.nb);
+    self._dominanz();
+    self._loese();
+    self._schreibe();
+    if (self.faltung > 0) {
+      self._tote();
+      self._bereinige();
+    }
+    return self.aend;
+  }
+}

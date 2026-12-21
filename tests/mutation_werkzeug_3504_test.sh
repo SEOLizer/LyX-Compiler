@@ -29,12 +29,13 @@ if [ -n "$grenze" ] && awk -F'\t' -v a="${grenze%:*}" -v b="${grenze#*:}" '$3 < 
   ok funktionsgrenze
 else no funktionsgrenze "$aus"; fi
 
-printf 'lv * rv;  return 1; }\tlv + rv;  return 1; }\nlv << rv;\tlv >> rv;\nif (ni < 0) { return 0; }\tif (ni <= -1) { return 0; }\n' > "$T/hand.tsv"
+# Seit #3174 rechnet EINE Tabelle (LyxKonstBinop/-Unop); die Handmutanten stehen an deren Aufrufen.
+printf 'self.foldBuf := LyxKonstBinop(bop, lv, rv);\tself.foldBuf := LyxKonstBinop(bop, lv + 1, rv);\nif (LyxKonstUnBekannt(uop) != 0) {\tif (0 != 0) {\nif (ni < 0) { return 0; }\tif (ni <= -1) { return 0; }\n' > "$T/hand.tsv"
 cat > "$T/k.lyx" <<'LYX'
 fn main(): int64 { PrintInt(6 * 7); return 0; }
 LYX
 cat > "$T/korpus/s.lyx" <<'LYX'
-fn main(): int64 { PrintInt(6 * 7); PrintInt(5 << 2); return 0; }
+fn main(): int64 { PrintInt(6 * 7); PrintInt(5 << 2); PrintInt(-(3 + 2)); return 0; }
 LYX
 cat > "$T/faltung.sh" <<EOT
 "\$LYXC" --std-path="$ROOT" "$T/k.lyx" -o "$T/k.bin.\$\$" >/dev/null 2>&1 && [ "\$("$T/k.bin.\$\$")" = 42 ]

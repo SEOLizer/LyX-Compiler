@@ -1,0 +1,541 @@
+// ==================================================================
+// #3152: Kontrollfluss- und Datenflussmodell der IR
+// ==================================================================
+// IrDefUse -- je Nummer (Temp/Variable) die Befehle, die sie schreiben und
+//             lesen. DIE Aufzaehlung der Operandenfelder des Optimierers.
+// IrCfg    -- Grundbloecke, Kanten, Dominatorbaum (Cooper/Harvey/Kennedy) und
+//             natuerliche Schleifen einer Funktion. Benutzt von SCCP (#3153,
+//             src/ir_sccp.lyx); #3154 und #3426 folgen; sichtbar ueber --dump-cfg.
+//
+// Beide aendern die IR nicht.
+
+import src.ir;
+import src.std.alloc;
+
+// ============================================================================
+// Def-Use
+// ============================================================================
+// Eine Fundstelle ist befehl * 4 + feld (0 = dest, 1..3 = src1..src3); die
+// Liste je Nummer laeuft aufsteigend durch die Funktion.
+//
+// Die Aufzaehlung ist bewusst grob: jedes Feld >= 0 zaehlt, auch wo der Opcode
+// dort etwas anderes traegt (Argumentzahl, Funktionsnummer). Das haelt eher zu
+// viel am Leben als zu wenig.
+//
+// Sie ist ein ABBILD zum Zeitpunkt von baue(). Wer die IR aendert und danach
+// fragt, baut neu.
+
+pub type IrDefUse = class {
+  ir:    IRModule;
+  von:   int64;
+  bis:   int64;
+  max:   int64;   // groesste Nummer, fuer die Platz ist
+  defK:  int64;   // je Nummer: erste schreibende Fundstelle (-1 = keine)
+  lesK:  int64;   // je Nummer: erste lesende Fundstelle
+  weiter: int64;  // je Fundstelle (befehl-von)*4+feld: die naechste
+  kapNr: int64;   // Platz in defK/lesK
+  kapBef: int64;  // Platz in weiter (Befehle)
+
+  // Einmal je Funktion; maxNr >= jede Nummer in [von, bis). Die Puffer wachsen
+  // nur: die Arena gibt nichts zurueck (je Funktion neu waren es +180 MB beim
+  // Selbstbau fuer arm64).
+  fn init(m: IRModule, von: int64, bis: int64, maxNr: int64) {
+    self.ir := m;
+    self.von := von;
+    self.bis := bis;
+    self.max := maxNr;
+    if (maxNr + 2 > self.kapNr) {
+      self.kapNr := 2 * (maxNr + 2);
+      self.defK := alloc(self.kapNr * 8);
+      self.lesK := alloc(self.kapNr * 8);
+    }
+    if (bis - von > self.kapBef) {
+      self.kapBef := 2 * (bis - von);
+      self.weiter := alloc(self.kapBef * 32);
+    }
+  }
+
+  fn baue() {
+    var k: int64 := 0;
+    while (k <= self.max) {
+      poke64(self.defK + k * 8, -1);
+      poke64(self.lesK + k * 8, -1);
+      k += 1;
+    }
+    var i: int64 := self.bis - 1;
+    while (i >= self.von) {
+      var op: int64 := self.ir.getInstrOp(i);
+      // Feld 0: Ergebnis -- ausser bei den indizierten Schreibern, dort steht
+      // der INDEX in dest (#2085).
+      var idxSchreiber: bool := op == IRO_STORE_IDX || op == IRO_SIMD_STORE_ELEM;
+      // Ein CONST_INT (auch ein entfernter Befehl) liest nichts (#3145).
+      if (op != IRO_CONST_INT) {
+        self._an(self.lesK, self.ir.getInstrSrc3(i), i, 3);
+        self._an(self.lesK, self.ir.getInstrSrc2(i), i, 2);
+        self._an(self.lesK, self.ir.getInstrSrc1(i), i, 1);
+      }
+      if (idxSchreiber) { self._an(self.lesK, self.ir.getInstrDest(i), i, 0); }
+      else { self._an(self.defK, self.ir.getInstrDest(i), i, 0); }
+      i -= 1;
+    }
+  }
+
+  fn _an(kopf: int64, nr: int64, i: int64, feld: int64) {
+    if (nr < 0) { return; }
+    if (nr > self.max) { PrintStr("ir_cfg: Nummer ausserhalb der Def-Use-Tabelle\n"c); exit(1); }
+    poke64(self.weiter + ((i - self.von) * 4 + feld) * 8, peek64(kopf + nr * 8));
+    poke64(kopf + nr * 8, i * 4 + feld);
+  }
+
+  // Fundstellen: -1 = Ende. Befehl = f / 4, Feld = f & 3.
+  fn ersteDef(nr: int64): int64 {
+    if (nr < 0 || nr > self.max) { return -1; }
+    return peek64(self.defK + nr * 8);
+  }
+
+  fn ersteNutzung(nr: int64): int64 {
+    if (nr < 0 || nr > self.max) { return -1; }
+    return peek64(self.lesK + nr * 8);
+  }
+
+  fn naechste(f: int64): int64 {
+    return peek64(self.weiter + (f - self.von * 4) * 8);
+  }
+}
+
+// ============================================================================
+// CFG, Dominatoren, Schleifen
+// ============================================================================
+// Bloecke sind 0-basiert in Befehlsreihenfolge; Block 0 ist der Eintritt.
+// Fuehrungsbefehl: Funktionsanfang, angesprungenes Label, Befehl nach einem
+// Sprung. Ein Label, das niemand anspringt, trennt nicht; mehrere Labels
+// hintereinander bilden EINEN Blockanfang (sie emittieren nichts).
+// Sprungziele stehen in ImmInt (wie die Backends sie lesen), nicht in LabelOff.
+// IRO_PANIC/IRO_THROW und Aufrufe wie exit() behalten die Durchfallkante:
+// eine Kante zu viel macht eine Analyse vorsichtiger, eine zu wenig falsch.
+
+pub type IrCfg = class {
+  ir:     IRModule;
+  von:    int64;
+  bis:    int64;
+  n:      int64;   // Zahl der Bloecke
+  anfang: int64;   // je Block: erster Befehl; [n] = bis
+  blockV: int64;   // je Befehl (i-von): sein Block
+  nach:   int64;   // je Block zwei Nachfolger (-1 = keiner)
+  vorAb:  int64;   // je Block: Beginn seiner Vorgaenger in vorL; [n] = Ende
+  vorL:   int64;
+  rpo:    int64;   // erreichbare Bloecke in umgekehrter Nachordnung
+  rpoN:   int64;
+  rpoNr:  int64;   // je Block: Platz in rpo (-1 = unerreichbar)
+  idom:   int64;   // je Block: unmittelbarer Dominator (Eintritt: 0; -1 = unerreichbar)
+  lN:     int64;   // Zahl der natuerlichen Schleifen (je Kopf eine)
+  lKopf:  int64;
+  lRumpf: int64;   // lN Zeilen zu n Byte: 1 = Block gehoert zur Schleife
+  lblT:   int64;   // Hashtabelle Label -> Befehl
+  lblM:   int64;
+
+  fn baue(m: IRModule, von: int64, bis: int64) {
+    self.ir := m;
+    self.von := von;
+    self.bis := bis;
+    self.n := 0;
+    self.rpoN := 0;
+    self.lN := 0;
+    if (bis <= von) { return; }
+    self._bloecke();
+    self._vorgaenger();
+    self._ordnung();
+    self._dominatoren();
+    self._schleifen();
+  }
+
+  fn _fehler(text: pchar, lbl: int64) {
+    PrintStr("ir_cfg: "c);
+    PrintStr(text);
+    PrintStr(" L"c);
+    PrintInt(lbl);
+    PrintStr("\n"c);
+    exit(1);
+  }
+
+  // Platz des Labels in der Tabelle (belegt oder frei). Satz: Label, Befehl+1.
+  fn _lblPlatz(lbl: int64): int64 {
+    var pos: int64 := (lbl * 2654435761) & self.lblM;
+    var e: int64 := self.lblT + pos * 16;
+    while (peek64(e + 8) != 0 && peek64(e) != lbl) {
+      pos := (pos + 1) & self.lblM;
+      e := self.lblT + pos * 16;
+    }
+    return e;
+  }
+
+  fn _ziel(i: int64): int64 {
+    var lbl: int64 := self.ir.getInstrImmInt(i);
+    var e: int64 := self._lblPlatz(lbl);
+    if (peek64(e + 8) == 0) { self._fehler("Sprung auf ein Label ausserhalb der Funktion"c, lbl); }
+    return peek64(e + 8) - 1;
+  }
+
+  fn _istSprung(op: int64): bool {
+    return op == IRO_JMP || op == IRO_BR_TRUE || op == IRO_BR_FALSE;
+  }
+
+  fn _bloecke() {
+    var len: int64 := self.bis - self.von;
+    var h: int64 := 16;
+    while (h < 2 * len) { h := h * 2; }
+    self.lblM := h - 1;
+    self.lblT := alloc(h * 16);
+    var k: int64 := 0;
+    while (k < h) { poke64(self.lblT + k * 16 + 8, 0); k += 1; }
+    var i: int64 := self.von;
+    while (i < self.bis) {
+      if (self.ir.getInstrOp(i) == IRO_LABEL) {
+        var lbl: int64 := self.ir.getInstrImmInt(i);
+        var e: int64 := self._lblPlatz(lbl);
+        if (peek64(e + 8) != 0) { self._fehler("Label doppelt"c, lbl); }
+        poke64(e, lbl);
+        poke64(e + 8, i + 1);
+      }
+      i += 1;
+    }
+
+    var fuehrt: int64 := alloc(len + 1);
+    k := 0;
+    while (k <= len) { poke8(fuehrt + k, 0); k += 1; }
+    poke8(fuehrt, 1);
+    i := self.von;
+    while (i < self.bis) {
+      if (self._istSprung(self.ir.getInstrOp(i))) {
+        poke8(fuehrt + self._ziel(i) - self.von, 1);
+        poke8(fuehrt + i + 1 - self.von, 1);
+      }
+      i += 1;
+    }
+
+    var nurLabel: bool := true;   // enthaelt der laufende Block nur Labels?
+    k := 0;
+    while (k < len) {
+      if (peek8(fuehrt + k) != 0) {
+        if (k > 0 && nurLabel) { poke8(fuehrt + k, 0); }
+        else { nurLabel := true; }
+      }
+      if (self.ir.getInstrOp(self.von + k) != IRO_LABEL) { nurLabel := false; }
+      k += 1;
+    }
+
+    self.blockV := alloc(len * 8);
+    self.anfang := alloc((len + 1) * 8);
+    var b: int64 := -1;
+    k := 0;
+    while (k < len) {
+      if (peek8(fuehrt + k) != 0) {
+        b += 1;
+        poke64(self.anfang + b * 8, self.von + k);
+      }
+      poke64(self.blockV + k * 8, b);
+      k += 1;
+    }
+    self.n := b + 1;
+    poke64(self.anfang + self.n * 8, self.bis);
+
+    self.nach := alloc(self.n * 16);
+    b := 0;
+    while (b < self.n) {
+      var letzt: int64 := self.ende(b) - 1;
+      var op: int64 := self.ir.getInstrOp(letzt);
+      var s0: int64 := -1;
+      var s1: int64 := -1;
+      if (op != IRO_JMP && b + 1 < self.n) { s0 := b + 1; }
+      if (self._istSprung(op)) {
+        var t: int64 := self.blockVon(self._ziel(letzt));
+        if (s0 < 0) { s0 := t; }
+        else if (t != s0) { s1 := t; }
+      }
+      poke64(self.nach + b * 16, s0);
+      poke64(self.nach + b * 16 + 8, s1);
+      b += 1;
+    }
+  }
+
+  fn ende(b: int64): int64 { return peek64(self.anfang + (b + 1) * 8); }
+  fn erster(b: int64): int64 { return peek64(self.anfang + b * 8); }
+  fn blockVon(i: int64): int64 { return peek64(self.blockV + (i - self.von) * 8); }
+  // k = 0 oder 1; -1 = keiner
+  fn nachfolger(b: int64, k: int64): int64 { return peek64(self.nach + b * 16 + k * 8); }
+  fn vorZahl(b: int64): int64 { return peek64(self.vorAb + (b + 1) * 8) - peek64(self.vorAb + b * 8); }
+  fn vorgaenger(b: int64, k: int64): int64 { return peek64(self.vorL + (peek64(self.vorAb + b * 8) + k) * 8); }
+  fn erreichbar(b: int64): bool { return peek64(self.rpoNr + b * 8) >= 0; }
+  fn domVater(b: int64): int64 { return peek64(self.idom + b * 8); }
+
+  fn _vorgaenger() {
+    self.vorAb := alloc((self.n + 1) * 8);
+    self.vorL := alloc(self.n * 16 + 8);
+    var b: int64 := 0;
+    var w: int64 := 0;
+    var zahl: int64 := alloc((self.n + 1) * 8);
+    while (b <= self.n) { poke64(zahl + b * 8, 0); b += 1; }
+    b := 0;
+    while (b < self.n * 2) {
+      var s: int64 := peek64(self.nach + b * 8);
+      if (s >= 0) { poke64(zahl + s * 8, peek64(zahl + s * 8) + 1); }
+      b += 1;
+    }
+    b := 0;
+    while (b < self.n) {
+      poke64(self.vorAb + b * 8, w);
+      w := w + peek64(zahl + b * 8);
+      poke64(zahl + b * 8, peek64(self.vorAb + b * 8));
+      b += 1;
+    }
+    poke64(self.vorAb + self.n * 8, w);
+    b := 0;
+    while (b < self.n * 2) {
+      var s2: int64 := peek64(self.nach + b * 8);
+      if (s2 >= 0) {
+        poke64(self.vorL + peek64(zahl + s2 * 8) * 8, b / 2);
+        poke64(zahl + s2 * 8, peek64(zahl + s2 * 8) + 1);
+      }
+      b += 1;
+    }
+  }
+
+  // Umgekehrte Nachordnung, ohne Rekursion.
+  fn _ordnung() {
+    var n: int64 := self.n;
+    self.rpo := alloc(n * 8);
+    self.rpoNr := alloc(n * 8);
+    var stapel: int64 := alloc(n * 8);
+    var kante: int64 := alloc(n * 8);   // naechste zu besuchende Kante; -1 = unbesucht
+    var b: int64 := 0;
+    while (b < n) { poke64(kante + b * 8, -1); poke64(self.rpoNr + b * 8, -1); b += 1; }
+    var tief: int64 := 1;
+    var fertig: int64 := 0;
+    poke64(stapel, 0);
+    poke64(kante, 0);
+    while (tief > 0) {
+      var u: int64 := peek64(stapel + (tief - 1) * 8);
+      var k: int64 := peek64(kante + u * 8);
+      if (k < 2) {
+        poke64(kante + u * 8, k + 1);
+        var s: int64 := self.nachfolger(u, k);
+        if (s >= 0 && peek64(kante + s * 8) < 0) {
+          poke64(kante + s * 8, 0);
+          poke64(stapel + tief * 8, s);
+          tief += 1;
+        }
+      } else {
+        tief -= 1;
+        poke64(self.rpo + (n - 1 - fertig) * 8, u);
+        fertig += 1;
+      }
+    }
+    self.rpo := self.rpo + (n - fertig) * 8;
+    self.rpoN := fertig;
+    var p: int64 := 0;
+    while (p < fertig) { poke64(self.rpoNr + peek64(self.rpo + p * 8) * 8, p); p += 1; }
+  }
+
+  fn _schnitt(a: int64, b: int64): int64 {
+    while (a != b) {
+      while (peek64(self.rpoNr + a * 8) > peek64(self.rpoNr + b * 8)) { a := self.domVater(a); }
+      while (peek64(self.rpoNr + b * 8) > peek64(self.rpoNr + a * 8)) { b := self.domVater(b); }
+    }
+    return a;
+  }
+
+  fn _dominatoren() {
+    self.idom := alloc(self.n * 8);
+    var b: int64 := 0;
+    while (b < self.n) { poke64(self.idom + b * 8, -1); b += 1; }
+    poke64(self.idom, 0);
+    var neu: bool := true;
+    while (neu) {
+      neu := false;
+      var p: int64 := 1;
+      while (p < self.rpoN) {
+        var u: int64 := peek64(self.rpo + p * 8);
+        var d: int64 := -1;
+        var k: int64 := 0;
+        while (k < self.vorZahl(u)) {
+          var v: int64 := self.vorgaenger(u, k);
+          if (self.domVater(v) >= 0) {
+            if (d < 0) { d := v; } else { d := self._schnitt(d, v); }
+          }
+          k += 1;
+        }
+        if (d != self.domVater(u)) { poke64(self.idom + u * 8, d); neu := true; }
+        p += 1;
+      }
+    }
+  }
+
+  // Dominiert a den Block b? (jeder erreichbare Block dominiert sich selbst)
+  fn dominiert(a: int64, b: int64): bool {
+    if (!self.erreichbar(a) || !self.erreichbar(b)) { return false; }
+    while (b != a && b != 0) { b := self.domVater(b); }
+    return b == a;
+  }
+
+  // Rueckwaertskante u -> h, h dominiert u. Der Rumpf ist h plus alles, was u
+  // rueckwaerts erreicht, ohne ueber h zu gehen; Kanten auf denselben Kopf
+  // (`continue`) bilden EINE Schleife. Nicht reduzierbare Zyklen -- die diese
+  // Sprache nicht erzeugen kann (kein goto) -- haben keinen solchen Kopf.
+  fn _schleifen() {
+    var n: int64 := self.n;
+    var von: int64 := alloc(n * 8);   // je Block: Nummer seiner Schleife als Kopf
+    var h: int64 := 0;
+    var z: int64 := 0;
+    while (h < n) {
+      poke64(von + h * 8, -1);
+      var k: int64 := 0;
+      while (k < self.vorZahl(h)) {
+        if (self.dominiert(h, self.vorgaenger(h, k))) { poke64(von + h * 8, z); z += 1; break; }
+        k += 1;
+      }
+      h += 1;
+    }
+    self.lN := z;
+    self.lKopf := alloc(z * 8 + 8);
+    self.lRumpf := alloc(z * n + 1);
+    var j: int64 := 0;
+    while (j < z * n) { poke8(self.lRumpf + j, 0); j += 1; }
+    var stapel: int64 := alloc(n * 8);
+    h := 0;
+    while (h < n) {
+      var l: int64 := peek64(von + h * 8);
+      if (l >= 0) {
+        poke64(self.lKopf + l * 8, h);
+        var zeile: int64 := self.lRumpf + l * n;
+        poke8(zeile + h, 1);
+        var tief: int64 := 0;
+        var k2: int64 := 0;
+        while (k2 < self.vorZahl(h)) {
+          var u: int64 := self.vorgaenger(h, k2);
+          if (self.dominiert(h, u) && peek8(zeile + u) == 0) {
+            poke8(zeile + u, 1);
+            poke64(stapel + tief * 8, u);
+            tief += 1;
+          }
+          k2 += 1;
+        }
+        while (tief > 0) {
+          tief -= 1;
+          var x: int64 := peek64(stapel + tief * 8);
+          var k3: int64 := 0;
+          while (k3 < self.vorZahl(x)) {
+            var v: int64 := self.vorgaenger(x, k3);
+            if (self.erreichbar(v) && peek8(zeile + v) == 0) {
+              poke8(zeile + v, 1);
+              poke64(stapel + tief * 8, v);
+              tief += 1;
+            }
+            k3 += 1;
+          }
+        }
+      }
+      h += 1;
+    }
+  }
+
+  fn kopf(l: int64): int64 { return peek64(self.lKopf + l * 8); }
+  fn imRumpf(l: int64, b: int64): bool { return peek8(self.lRumpf + l * self.n + b) != 0; }
+
+  // Der Praeheader, falls es ihn schon gibt: der einzige erreichbare
+  // Vorgaenger des Kopfs von ausserhalb, und er fuehrt nur dorthin. Sonst -1;
+  // einen anzulegen ist Sache des Schleifenpasses (#3154).
+  fn praeheader(l: int64): int64 {
+    var h: int64 := self.kopf(l);
+    var p: int64 := -1;
+    var k: int64 := 0;
+    while (k < self.vorZahl(h)) {
+      var v: int64 := self.vorgaenger(h, k);
+      if (self.erreichbar(v) && !self.imRumpf(l, v)) {
+        if (p >= 0) { return -1; }
+        p := v;
+      }
+      k += 1;
+    }
+    if (p >= 0 && self.nachfolger(p, 1) >= 0) { return -1; }
+    return p;
+  }
+
+  // ------------------------------------------------------------------
+  // --dump-cfg
+  // ------------------------------------------------------------------
+
+  fn _blockListe(b: int64) {
+    PrintStr(" B"c);
+    PrintInt(b);
+  }
+
+  fn dump() {
+    var marke: int64 := alloc(self.n + 1);
+    var b: int64 := 0;
+    while (b < self.n) {
+      PrintStr("B"c); PrintInt(b);
+      PrintStr(" ["c); PrintInt(self.erster(b));
+      PrintStr(".."c); PrintInt(self.ende(b) - 1);
+      PrintStr("] succ:"c);
+      var k: int64 := 0;
+      while (k < 2) {
+        if (self.nachfolger(b, k) >= 0) { self._blockListe(self.nachfolger(b, k)); }
+        k += 1;
+      }
+      PrintStr(" idom:"c);
+      if (self.erreichbar(b)) { self._blockListe(self.domVater(b)); }
+      else { PrintStr(" -"c); }
+      PrintStr(" dom:"c);
+      // Kette zum Eintritt markieren, dann aufsteigend ausgeben.
+      var a: int64 := 0;
+      while (a < self.n) { poke8(marke + a, 0); a += 1; }
+      if (self.erreichbar(b)) {
+        a := b;
+        while (a != 0) { poke8(marke + a, 1); a := self.domVater(a); }
+        poke8(marke, 1);
+      }
+      a := 0;
+      while (a < self.n) {
+        if (peek8(marke + a) != 0) { self._blockListe(a); }
+        a += 1;
+      }
+      PrintStr("\n"c);
+      b += 1;
+    }
+    var l: int64 := 0;
+    while (l < self.lN) {
+      PrintStr("Schleife kopf:"c); self._blockListe(self.kopf(l));
+      PrintStr(" praeheader:"c);
+      if (self.praeheader(l) >= 0) { self._blockListe(self.praeheader(l)); }
+      else { PrintStr(" -"c); }
+      PrintStr(" rumpf:"c);
+      var x: int64 := 0;
+      while (x < self.n) {
+        if (self.imRumpf(l, x)) { self._blockListe(x); }
+        x += 1;
+      }
+      PrintStr("\n"c);
+      l += 1;
+    }
+  }
+}
+
+// Alle Funktionen des Moduls, Stand wie uebergeben.
+pub fn IrCfgDumpModul(m: IRModule) {
+  var c: IrCfg := new IrCfg();
+  var f: int64 := 0;
+  while (f < m.funcLen) {
+    var fb: int64 := m.funcBuffer + f * IR_FUNC_SIZE;
+    var von: int64 := peek64(fb + IR_FUNC_OFF_INSTRSOFF);
+    c.baue(m, von, von + peek64(fb + IR_FUNC_OFF_INSTRCOUNT));
+    PrintStr("CFG fn "c);
+    var s: int64 := m.strBuffer + peek64(fb);
+    var j: int64 := 0;
+    while (j < peek64(fb + IR_FUNC_OFF_NAMELEN)) { PrintChar(peek8(s + j)); j += 1; }
+    PrintStr(" bloecke="c); PrintInt(c.n);
+    PrintStr(" schleifen="c); PrintInt(c.lN);
+    PrintStr("\n"c);
+    c.dump();
+    f += 1;
+  }
+}

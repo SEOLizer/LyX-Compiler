@@ -107,7 +107,8 @@ else no "esp32" "uebersetzt nicht: $(grep -m1 -iE 'error' "$TMP/w.esp.log")"; fi
 # (48 D3 F8), der vorzeichenlose `shr rax, cl` (48 D3 E8).
 for f in "x >> n:f8" "(x as uint64) >> n:e8"; do
   ausdr="${f%%:*}"; byte="${f##*:}"
-  printf 'fn main(): int64 { var x: int64 := 0 - 16; var n: int64 := 3; var r: int64 := %s; return r; }\n' "$ausdr" > "$TMP/l.lyx"
+  # x und n als Parameter: mit Konstanten faltet SCCP (#3153) den Shift weg.
+  printf 'fn s(x: int64, n: int64): int64 { var r: int64 := %s; return r; }\nfn main(): int64 { return s(0 - 16, 3); }\n' "$ausdr" > "$TMP/l.lyx"
   if uebersetze "$TMP/l.lyx" lyxos "$TMP/l.out"; then
     if od -An -v -tx1 "$TMP/l.out" | tr -s ' \n' ' ' | grep -q " 48 d3 $byte"; then ok "lyxos: $ausdr -> 48 d3 $byte"
     else no "lyxos $ausdr" "48 d3 $byte fehlt im Erzeugnis"; fi

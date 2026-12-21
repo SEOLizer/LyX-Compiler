@@ -87,6 +87,9 @@ for p in lit glob; do
 done
 
 HDR='type P = struct { t: int64; s: pchar; };
+type F = struct { f: f64; };
+type K = int64 range 0..100;
+type R = struct { r: K; };
 type C = class { t: int64; };'
 weist() { # name, anweisung, meldung
   printf '%s\nfn main(): int64 { %s return 0; }\n' "$HDR" "$2" > "$TMP/n.lyx"
@@ -98,7 +101,31 @@ weist "doppeltes Feld"    'var p: P := P { t: 1, t: 2 };'    "Feld doppelt angeg
 weist "unbekannter Typ"   'var p: P := Q { t: 1 };'          "kein Struktur-Typ"
 weist "Klasse"            'var c: C := C { t: 1 };'          "nur fuer \`struct\`-Typen"
 weist "Ziel ist int64"    'var x: int64 := P { t: 1 };'     "int64 erwartet"
+# Werttyp je Feld (bis hierher uebersetzte das ohne Meldung; `s.f := i` legte die
+# Ganzzahlbits in das f64-Feld und las 0.0).
+weist "pchar ins int64-Feld (Literal)"  'var p: P := P { t: "x"c };'            "int64 erwartet, pchar"
+weist "pchar ins int64-Feld"            'var p: P; p.t := "x"c;'               "int64 erwartet, pchar"
+weist "int64 ins pchar-Feld"            'var p: P; p.s := 5;'                  "pchar erwartet, int64"
+weist "Klassenfeld"                     'var c: C := new C(); c.t := "x"c;'    "int64 erwartet, pchar"
+weist "Cast-Feld ueber Array"           'var a: P[2]; a[1].t := "x"c;'         "int64 erwartet, pchar"
+weist "int-Variable ins f64-Feld"       'var p: F; var i: int64 := 3; p.f := i;' "f64 erwartet, int64"
+weist "Bereichstyp-Feld (Literal)"      'var p: R := R { r: 200 };'            "ausserhalb des Bereichs"
+weist "Bereichstyp-Feld"                'var p: R; p.r := 200;'                "ausserhalb des Bereichs"
 weist "con"               'con K: P := P { t: 1 };'          "kein konstanter Ausdruck"
+
+# Gegenprobe: 0 als Nullzeiger, `as`, Ganzzahlliteral ins f64-Feld bleiben erlaubt.
+cat > "$TMP/erl.lyx" <<'LYX'
+import std.io;
+type P = struct { t: int64; s: pchar; f: f64; };
+fn main(): int64 {
+  var p: P := P { t: "ab"c as int64, s: 0, f: 2 };
+  var q: P; q.s := "ok"c; q.t := p.t - p.t + 4; q.f := 1;
+  PrintInt(q.t); PrintStr(q.s); PrintInt((p.f + q.f) as int64); PrintStrLn(""c);
+  return 0;
+}
+LYX
+EXP_erl='4ok3'
+lauf erl "" ""
 
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
