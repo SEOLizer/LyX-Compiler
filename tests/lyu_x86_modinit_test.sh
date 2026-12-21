@@ -32,7 +32,18 @@ var K: int64 := 5;
 var S: pchar := "hallo"c;
 var N: int64 := 0;
 var C: int64 := Zaehle();
+// #3849: beschreibbare Felder der Unit (der Block des Abbilds liegt im nicht
+// beschreibbaren Codesegment des Wirts) und ein `pub con` Feld in der .lyu.
+var BUF: [4]int64;
+var INI: [3]int64 := [5, 6, 7];
+pub con PT: [4]int64 := [1, 2, 3, 0 - 4];
+pub var PV: [2]int64;
 fn Sieben(): int64 { return 7; }
+pub fn Schreib(i: int64, v: int64): int64 { BUF[i] := v; return BUF[i]; }
+pub fn Zaehl(i: int64): int64 { BUF[i] := BUF[i] + 1; return BUF[i]; }
+pub fn Zaehl2(i: int64): int64 { var a: int64 := Zaehl(i); var b: int64 := Zaehl(i); return a * 10 + b; }
+pub fn IniZaehl(i: int64): int64 { INI[i] := INI[i] + 1; return INI[i]; }
+pub fn PvSetze(i: int64, v: int64): int64 { PV[i] := v; return PV[i]; }
 fn Zaehle(): int64 { N := N + 1; return N; }
 pub fn TabAt(i: int64): int64 { return TAB[i]; }
 pub fn Rt(): int64 { return RT; }
@@ -72,6 +83,15 @@ prog() {
 prog p_tab   'import mi.a;' 'TabAt(2)' 30
 prog p_rt    'import mi.a;' 'Rt()' 7
 prog p_k     'import mi.a;' 'Kk()' 5
+# #3849: beschreibbare Felder -- vor dem Fix SIGSEGV beim ersten Schreiben (Slot 0)
+prog p_schr  'import mi.a;' 'Schreib(2, 77)' 77
+prog p_zaehl 'import mi.a;' 'Zaehl2(1)' 12
+prog p_ini   'import mi.a;' 'IniZaehl(1)' 7
+prog p_pv    'import mi.a;' 'PvSetze(1, 9)' 9
+# pub con Feld: die .lyu beschreibt es, der Einbindende liest es (vorher: "Quelle der
+# importierten Unit nicht lesbar", die Unit blieb quellpflichtig)
+prog p_pt    'import mi.a;' 'PT[2]' 3
+prog p_ptn   'import mi.a;' '0 - PT[3]' 4
 prog p_s     'import mi.a;' 'Zweites()' 97
 # ueber die Zwischenunit: nur mi.b wird genannt, mi.a kommt als Import der .lyu
 prog p_via   'import mi.b;' 'ViaA(2)' 31
