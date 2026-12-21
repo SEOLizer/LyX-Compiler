@@ -247,6 +247,9 @@ fn main(): int64 {
   var ix: int64 := 0;
   while (ix < 8) { poke64(e + ix * 8, ein((ix as f64) + 0.25)); ix := ix + 1; }
   Print("KERN "c); PrintInt(v_trig_kern_f64(e, a, 8, 0)); Print(" "c); PrintInt(v_exp_kern_f64(e, a, 8)); Print(" "c); PrintIntLn(v_log_kern_f64(e, a, 8));
+  // Die Kerne von tanh/atan2/pow (Stufe 3) liegen nur im Abbild, wenn ein Aufrufer sie erreicht;
+  // gemessen werden sie in tests/vlibm_2901_stufe3_test.sh.
+  v_tanh_f64(e, a, 8); v_atan2_f64(e, e, a, 8); v_pow_f64(e, e, a, 8);
   if (fehler == 0) { PrintLn("ALL PASS"c); }
   Print("FEHLER "c); PrintIntLn(fehler);
   return 0;

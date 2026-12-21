@@ -756,3 +756,6 @@ Zusage entsteht die LDAXR/STLXR-Schleife (Grundbestand jedes AArch64).
 | 866 | #2901 gepackter Schnellweg sin/cos (std/vlibm.lyx) | `v_trig_kern_f64(ein, aus, n, op)` -> gerechnete Elemente | x86 (codegen_x86) und lyxos mit den Bytes aus src/backend/vlibm_trig.s; alle uebrigen Ziele liefern 0 (ir_lower), std/vlibm rechnet dann skalar | #2901 |
 | 867 | #2901 gepackter Schnellweg exp | `v_exp_kern_f64(ein, aus, n)` | wie 866, src/backend/vlibm_exp.s | #2901 |
 | 868 | #2901 Stufe 3: gepackter Schnellweg log | `v_log_kern_f64(ein, aus, n)` | wie 866, src/backend/vlibm_log.s | #2901 |
+| 870 | #2901 Stufe 3: gepackter Schnellweg atan2 | `v_atan2_kern_f64(y, x, aus, n)` (VIER Argumente, andere ABI: rdi = y, rsi = x, rdx = aus, rcx = n) | wie 866, src/backend/vlibm_atan2.s (hält vor 0, Inf, NaN, \|y/x\| > 2^66; 128 Byte Stapel) | #2901 |
+| 871 | #2901 Stufe 3: gepackter Schnellweg pow | `v_pow_kern_f64(x, y, aus, n)` (VIER Argumente wie 870) | wie 866, src/backend/vlibm_pow.s (rechnet nur x > 0 normal, x != 1, 2 und y nicht ganzzahlig in [-64, 64]; 528 Byte Stapel) | #2901 |
+| 869 | #2901 Stufe 3: gepackter Schnellweg tanh | `v_tanh_kern_f64(ein, aus, n)` | wie 866, src/backend/vlibm_tanh.s (hält vor |x| < 1e-8, > 20, NaN, Inf; braucht 32 Byte Stapel) | #2901 |
