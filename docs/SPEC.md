@@ -79,6 +79,8 @@ Du musst nicht gleich SSA machen. Ein *3-Address-Code* reicht erstmal.
   (`x * 2` → `x << 1`). Die Division wird **nicht** reduziert — Rechtsschieben rundet
   ab, Division trunkiert Richtung Null (#2893)
 
+**Translation Validation** (#3508, `src/ir_tv.lyx`): `--validate-ir` wertet je Pass und Funktion den Befehlsstrom vor und nach dem Pass mit einer ausfuehrbaren IR-Semantik auf denselben Eingaben aus (48 Laeufe: Eckwerte, kleine und zufaellige 64-Bit-Werte) und vergleicht die beobachtbare Wirkung -- Rueckgabewert, Aufrufe, Schreibzugriffe, Abbrueche (Division durch 0, `MIN / -1`, Zugriff auf eine Adresse unter 4096, `panic`, verletzte Zusicherung; Festlegung aus 20.3). Ein Gegenbeispiel nennt Pass, Funktion, Eingaben und das erste abweichende Ereignis und beendet `lyxc` mit Exit 66. Das ist eine **Stichprobe, kein Beweis**. Nicht modellierte Opcodes (u. a. `irLoadLocalAddr`, `irCallIndirect`, SIMD, `irFToI`/`irIToF`) machen den Vergleich zu "nicht geprueft" und werden je Opcode gezaehlt; bei Builtin-Aufrufen werden nur Id und Reihenfolge verglichen, nicht die Argumente. Auf x86-64 prueft der Schalter die IR, die die IR-Ziele bekaemen, nicht das x86-Erzeugnis.
+
 ### 2) Target-Contract (ISA)
 
 Ein Interface wie:

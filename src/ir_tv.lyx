@@ -1,0 +1,880 @@
+// ==================================================================
+// #3508: Translation Validation der IR-Passe
+// ==================================================================
+// Je Pass und Funktion: derselbe Befehlsstrom VOR und NACH dem Pass wird mit
+// einer ausfuehrbaren IR-Semantik auf denselben Eingaben ausgewertet; die
+// beobachtbare Wirkung muss gleich sein. Beobachtbar sind
+//   * der Rueckgabewert (Slot 0 am Funktionsende),
+//   * Aufrufe (Ziel, Argumente) und Builtins, in dieser Reihenfolge,
+//   * Schreibzugriffe (Adresse, Wert, Breite) und Modulvariablen-Schreibzugriffe,
+//   * Abbrueche: Division durch 0, MIN / -1, Zugriff auf eine Adresse < 4096,
+//     panic, verletzte Zusicherung -- Festlegung aus docs/ebnf.md 20.3 (#3460):
+//     der Optimierer entfernt keinen Zugriff, der abbrechen wuerde, und keine
+//     Division, die abbrechen wuerde (#3461).
+// Lesezugriffe sind keine Ereignisse (der Wert fliesst in die Ergebnisse);
+// ein Lesezugriff mit callmode = @volatile-Sentinel ist eins.
+//
+// Eingaben: jeder Slot, der vor dem ersten Schreiben gelesen wird, bekommt
+// einen Wert aus (Slot, Lauf) -- Eckwerte, kleine Zahlen oder 64 Bit zufaellig.
+// Das ist eine STICHPROBE, kein Beweis: "kein Gegenbeispiel in N Laeufen".
+// Speicher: Bytetabelle; ein Aufruf macht den Speicher unbekannt (Leseergebnis
+// haengt dann an der Aufrufnummer), unabhaengig geschriebene Bytes bleiben nur
+// bis zum naechsten Aufruf stehen.
+//
+// Nicht modellierte Opcodes (CALL_INDIRECT, SIMD, ASM, LOAD_LOCAL_ADDR, THROW ...)
+// machen die FUNKTION "nicht geprueft" und werden je Opcode gezaehlt -- nie
+// als bestanden gewertet.
+//
+// Die Semantik je Opcode ist die der Backends (emit_arm64.lyx), nicht die der
+// Faltung in ir_optimize.lyx: eine eigene Rechnung, damit ein falscher
+// Faltungs-Rumpf nicht das Orakel verfaelscht (Regel aus #3466).
+
+import src.ir;
+import src.std.alloc;
+
+pub con TV_PASS_ANZ:   int64 := 10;
+pub con TV_P_FALTEN:   int64 := 0;
+pub con TV_P_KOPIE:    int64 := 1;
+pub con TV_P_STAERKE:  int64 := 2;
+pub con TV_P_TOT:      int64 := 3;
+pub con TV_P_ERREICH:  int64 := 4;
+pub con TV_P_CSE:      int64 := 5;
+pub con TV_P_GVN:      int64 := 6;
+pub con TV_P_SCCP:     int64 := 7;
+pub con TV_P_LICM:     int64 := 8;
+pub con TV_P_GESAMT:   int64 := 9;   // Stage 6 als Ganzes samt Verdichten
+
+// Exit-Code von lyxc, wenn ein Gegenbeispiel gefunden wurde.
+pub con TV_EXIT_GEGENBEISPIEL: int64 := 66;
+
+con TV_SLOTS:   int64 := 262144;
+con TV_EVMAX:   int64 := 4096;
+con TV_MEMBITS: int64 := 19;
+con TV_TCAP:    int64 := 200000;
+con TV_STEPS:   int64 := 20000;
+con TV_VOLATILE: int64 := 1448232516;   // callmode-Sentinel 0x564F4C44 (WP-VOLATILE)
+
+pub type IrTv = class {
+  laeufe:  int64;   // Zahl der Laeufe je Funktion und Pass (Vorgabe 48)
+  stumm:   int64;   // 1 = keine Gegenbeispiel-Ausgabe (Tests der Zaehler)
+  // Statistik je Pass (TV_PASS_ANZ Eintraege)
+  sLauf:   int64;   // Pass-Aufrufe
+  sWirk:   int64;   // ... mit veraenderten Befehlen
+  sGepr:   int64;   // ... davon geprueft (kein Gegenbeispiel in allen Laeufen)
+  sUnm:    int64;   // ... davon NICHT geprueft: nicht modellierter Opcode
+  sGrenze: int64;   // ... davon NICHT geprueft: Schrittgrenze in jedem Lauf
+  sGegen:  int64;   // ... mit Gegenbeispiel
+  hist:    int64;   // 256 Zaehler: nicht modellierter Opcode -> Funktionen
+  // Abzug des Zustands vor dem Pass
+  snap:    int64;
+  snapCap: int64;
+  snapN:   int64;
+  gesI:    int64;   // Gesamtabzug vor Stage 6: Befehle
+  gesF:    int64;   // ... und Funktionstabelle
+  gesFN:   int64;
+  gesIN:   int64;
+  // Interpreter
+  sv:      int64;   // Slotwerte
+  sst:     int64;   // Stempel: Slot gehoert zum laufenden Lauf
+  runId:   int64;
+  bad:     int64;
+  mem:     int64;   // Bytetabelle: je Eintrag 16 Byte (Adresse, 1 + Byte; 0 = leer)
+  tch:     int64;   // beruehrte Eintraege
+  tN:      int64;
+  evK:     int64;   // zwei Ereignisfelder zu TV_EVMAX * 4 Worten
+  evN:     int64;   // zwei Zaehler
+  evH:     int64;   // zwei Kettenwerte
+  inS:     int64;   // je Seite 16 Eingabeslots
+  inV:     int64;
+  inN:     int64;   // zwei Zaehler
+  eck:     int64;   // 16 Eckwerte
+  sc:      int64;   // 8 Byte fuer Bits <-> f64
+  lblA:    int64;
+  lblB:    int64;
+  lblCap:  int64;
+  seed:    int64;
+  nAufruf: int64;
+  nAlloc:  int64;
+  epoche:  int64;
+  sc2:     int64;
+  bltLauf: int64;   // 1 = der laufende Lauf hat ein Builtin ausgefuehrt
+  sBlt:    int64;   // Vergleiche, in denen ein Builtin ohne Argumentvergleich vorkam
+
+  fn init() {
+    self.laeufe := 48;
+    self.stumm := 0;
+    self.sLauf := alloc(TV_PASS_ANZ * 8);
+    self.sWirk := alloc(TV_PASS_ANZ * 8);
+    self.sGepr := alloc(TV_PASS_ANZ * 8);
+    self.sUnm := alloc(TV_PASS_ANZ * 8);
+    self.sGrenze := alloc(TV_PASS_ANZ * 8);
+    self.sGegen := alloc(TV_PASS_ANZ * 8);
+    self.hist := alloc(256 * 8);
+    var i: int64 := 0;
+    while i < TV_PASS_ANZ {
+      poke64(self.sLauf + i * 8, 0); poke64(self.sWirk + i * 8, 0); poke64(self.sGepr + i * 8, 0);
+      poke64(self.sUnm + i * 8, 0); poke64(self.sGrenze + i * 8, 0); poke64(self.sGegen + i * 8, 0);
+      i += 1;
+    }
+    i := 0;
+    while i < 256 { poke64(self.hist + i * 8, 0); i += 1; }
+    self.snap := 0; self.snapCap := 0; self.snapN := 0;
+    self.gesI := 0; self.gesF := 0; self.gesFN := 0; self.gesIN := 0;
+    self.sv := alloc(TV_SLOTS * 8);
+    self.sst := alloc(TV_SLOTS * 8);
+    i := 0;
+    while i < TV_SLOTS { poke64(self.sst + i * 8, 0); i += 1; }
+    self.runId := 0;
+    self.mem := alloc((1 << TV_MEMBITS) * 16);
+    i := 0;
+    while i < (1 << TV_MEMBITS) { poke64(self.mem + i * 16, 0); poke64(self.mem + i * 16 + 8, 0); i += 1; }
+    self.tch := alloc(TV_TCAP * 8);
+    self.tN := 0;
+    self.evK := alloc(2 * TV_EVMAX * 32);
+    self.evN := alloc(16);
+    self.evH := alloc(16);
+    self.inS := alloc(2 * 16 * 8);
+    self.inV := alloc(2 * 16 * 8);
+    self.inN := alloc(16);
+    self.eck := alloc(16 * 8);
+    self.sc := alloc(8);
+    self.sc2 := alloc(8);
+    self.bltLauf := 0;
+    self.sBlt := 0;
+    self.lblA := 0; self.lblB := 0; self.lblCap := 0;
+    poke64(self.eck + 0, 0);  poke64(self.eck + 8, 1);   poke64(self.eck + 16, 0 - 1);  poke64(self.eck + 24, 2);
+    poke64(self.eck + 32, 3); poke64(self.eck + 40, 7);  poke64(self.eck + 48, 8);      poke64(self.eck + 56, 0 - 8);
+    poke64(self.eck + 64, 100); poke64(self.eck + 72, 255); poke64(self.eck + 80, 65536); poke64(self.eck + 88, 2147483647);
+    poke64(self.eck + 96, 2147483648); poke64(self.eck + 104, 0 - 2147483648);
+    poke64(self.eck + 112, 9223372036854775807); poke64(self.eck + 120, 0 - 9223372036854775807 - 1);
+  }
+
+  // ------------------------------------------------------------------
+  // kleine Rechenhilfen
+  // ------------------------------------------------------------------
+  // SplitMix64 -- Mischfunktion fuer Eingaben, Hashketten und Standardbytes.
+  fn _mix(x: int64): int64 {
+    var z: int64 := x + (0 - 7046029254386353131);
+    z := (z ^ self._lsr(z, 30)) * (0 - 4658895280553007687);
+    z := (z ^ self._lsr(z, 27)) * (0 - 7723592293110705685);
+    return z ^ self._lsr(z, 31);
+  }
+
+  // Logischer Rechtsshift (`>>` ist arithmetisch).
+  fn _lsr(a: int64, n0: int64): int64 {
+    var n: int64 := n0 & 63;
+    if n == 0 { return a; }
+    return (a >> n) & ((1 << (64 - n)) - 1);
+  }
+
+  fn _alsF64(bits: int64): f64 {
+    poke64(self.sc, bits);
+    return peekf64(self.sc);
+  }
+
+  fn _alsBits(v: f64): int64 {
+    pokef64(self.sc, v);
+    return peek64(self.sc);
+  }
+
+  // ------------------------------------------------------------------
+  // Modellierte Opcodes
+  // ------------------------------------------------------------------
+  fn _opOk(op: int64): bool {
+    if op == IRO_CONST_INT || op == IRO_CONST_STR { return true; }
+    if op >= IRO_ADD && op <= IRO_NEG { return true; }
+    if op == IRO_DIV_K || op == IRO_MOD_K { return true; }
+    if op >= IRO_FADD && op <= IRO_FNEG { return true; }
+    if op >= IRO_CMP_EQ && op <= IRO_CMP_GE { return true; }
+    if op >= IRO_CMP_ULT && op <= IRO_CMP_UGE { return true; }
+    if op >= IRO_FCMP_EQ && op <= IRO_FCMP_GE { return true; }
+    if op == IRO_NOT || op == IRO_AND || op == IRO_OR || op == IRO_XOR { return true; }
+    if op == IRO_BITAND || op == IRO_BITNOT || op == IRO_SHL || op == IRO_SHR || op == IRO_SAR { return true; }
+    if op == IRO_LOAD_LOCAL || op == IRO_STORE_LOCAL || op == IRO_MOVE { return true; }
+    if op == IRO_LOAD_GLOBAL || op == IRO_STORE_GLOBAL || op == IRO_LOAD_GLOBAL_ADDR { return true; }
+    if op == IRO_LOAD_FIELD || op == IRO_STORE_FIELD || op == IRO_LOAD_IDX || op == IRO_STORE_IDX { return true; }
+    if op == IRO_CALL || op == IRO_CALL_BUILTIN || op == IRO_FUNC_ADDR { return true; }
+    if op == IRO_JMP || op == IRO_BR_TRUE || op == IRO_BR_FALSE || op == IRO_LABEL { return true; }
+    if op == IRO_ALLOC || op == IRO_FREE || op == IRO_PANIC { return true; }
+    if op == IRO_ASSERT_BOUNDS || op == IRO_ASSERT_NOT_NULL || op == IRO_ASSERT_NOT_ZERO || op == IRO_ASSERT_TRUE { return true; }
+    return false;
+  }
+
+  // 0 = alle modelliert; sonst der erste nicht modellierte Opcode + 1.
+  fn _ersteLuecke(buf: int64, n: int64): int64 {
+    var i: int64 := 0;
+    while i < n {
+      var op: int64 := peek64(buf + i * IR_INSTR_SIZE);
+      if !self._opOk(op) { return op + 1; }
+      i += 1;
+    }
+    return 0;
+  }
+
+  // ------------------------------------------------------------------
+  // Speicher
+  // ------------------------------------------------------------------
+  fn _eintrag(addr: int64, anlegen: bool): int64 {
+    var m: int64 := (1 << TV_MEMBITS) - 1;
+    var h: int64 := self._mix(addr) & m;
+    var k: int64 := 0;
+    while k < (1 << TV_MEMBITS) {
+      var e: int64 := self.mem + h * 16;
+      var tag: int64 := peek64(e + 8);
+      if tag == 0 {
+        if !anlegen { return 0 - 1; }
+        poke64(e, addr);
+        self.tch_push(h);
+        return e;
+      }
+      if peek64(e) == addr { return e; }
+      h := (h + 1) & m;
+      k += 1;
+    }
+    self.bad := 1;
+    return 0 - 1;
+  }
+
+  fn tch_push(h: int64) {
+    if self.tN >= TV_TCAP { self.bad := 1; return; }
+    poke64(self.tch + self.tN * 8, h);
+    self.tN += 1;
+  }
+
+  fn _speicherLeeren() {
+    var i: int64 := 0;
+    while i < self.tN {
+      var e: int64 := self.mem + peek64(self.tch + i * 8) * 16;
+      poke64(e, 0);
+      poke64(e + 8, 0);
+      i += 1;
+    }
+    self.tN := 0;
+  }
+
+  fn _byteLesen(addr: int64): int64 {
+    var e: int64 := self._eintrag(addr, false);
+    if e >= 0 { return peek64(e + 8) - 1; }
+    return self._mix(addr * 31 + self.seed * 1000003 + self.epoche) & 255;
+  }
+
+  fn _byteSchreiben(addr: int64, b: int64) {
+    var e: int64 := self._eintrag(addr, true);
+    if e >= 0 { poke64(e + 8, (b & 255) + 1); }
+  }
+
+  // Wert aus w Byte (little endian); vz = 1: vorzeichenbehaftet erweitert.
+  fn _lesen(addr: int64, w: int64, vz: int64): int64 {
+    var v: int64 := 0;
+    var k: int64 := w - 1;
+    while k >= 0 {
+      v := (v << 8) | self._byteLesen(addr + k);
+      k -= 1;
+    }
+    if w < 8 && vz != 0 {
+      var sh: int64 := 64 - w * 8;
+      v := (v << sh) >> sh;
+    }
+    return v;
+  }
+
+  fn _schreiben(addr: int64, w: int64, v: int64) {
+    var k: int64 := 0;
+    while k < w {
+      self._byteSchreiben(addr + k, v >> (k * 8));
+      k += 1;
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Slots, Ereignisse
+  // ------------------------------------------------------------------
+  fn _eingabe(s: int64, trial: int64): int64 {
+    var r: int64 := self._mix(s * 7919 + trial * 104729 + 17);
+    var art: int64 := r & 3;
+    var q: int64 := self._lsr(r, 8);
+    if art <= 1 { return peek64(self.eck + (q & 15) * 8); }
+    if art == 2 { return (q & 31) - 8; }
+    return self._mix(r + 5);
+  }
+
+  fn _rd(s: int64, w: int64, trial: int64): int64 {
+    if s < 0 || s >= TV_SLOTS { self.bad := 1; return 0; }
+    if peek64(self.sst + s * 8) != self.runId {
+      var v: int64 := self._eingabe(s, trial);
+      poke64(self.sst + s * 8, self.runId);
+      poke64(self.sv + s * 8, v);
+      var k: int64 := peek64(self.inN + w * 8);
+      if k < 16 {
+        poke64(self.inS + (w * 16 + k) * 8, s);
+        poke64(self.inV + (w * 16 + k) * 8, v);
+        poke64(self.inN + w * 8, k + 1);
+      }
+      return v;
+    }
+    return peek64(self.sv + s * 8);
+  }
+
+  fn _wr(s: int64, v: int64) {
+    if s < 0 { return; }
+    if s >= TV_SLOTS { self.bad := 1; return; }
+    poke64(self.sst + s * 8, self.runId);
+    poke64(self.sv + s * 8, v);
+  }
+
+  fn _ev(w: int64, kind: int64, a: int64, b: int64, c: int64) {
+    var n: int64 := peek64(self.evN + w * 8);
+    if n < TV_EVMAX {
+      var e: int64 := self.evK + (w * TV_EVMAX + n) * 32;
+      poke64(e, kind); poke64(e + 8, a); poke64(e + 16, b); poke64(e + 24, c);
+    }
+    var h: int64 := peek64(self.evH + w * 8);
+    h := self._mix(h ^ kind);
+    h := self._mix(h ^ a);
+    h := self._mix(h ^ b);
+    h := self._mix(h ^ c);
+    poke64(self.evH + w * 8, h);
+    poke64(self.evN + w * 8, n + 1);
+  }
+
+  // Hash der Argument-Slots argBase .. argBase + n - 1
+  fn _argHash(argBase: int64, n: int64, w: int64, trial: int64): int64 {
+    var h: int64 := n;
+    var k: int64 := 0;
+    while k < n {
+      h := self._mix(h * 31 + self._rd(argBase + k, w, trial));
+      k += 1;
+    }
+    return h;
+  }
+
+  // Abbruch: Ereignis und Ende des Laufs
+  fn _abbruch(w: int64, art: int64) {
+    self._ev(w, 5, art, 0, 0);
+  }
+
+  fn _nullAdr(a: int64): bool {
+    return a >= 0 && a < 4096;
+  }
+
+  // ------------------------------------------------------------------
+  // Der Interpreter. 0 = Funktionsende, 1 = Schrittgrenze, 2 = Modellfehler.
+  // ------------------------------------------------------------------
+  fn _lauf(buf: int64, n: int64, lbl: int64, w: int64, trial: int64): int64 {
+    self.runId += 1;
+    self.bad := 0;
+    self.bltLauf := 0;
+    self.seed := trial;
+    self.epoche := 0;
+    self.nAufruf := 0;
+    self.nAlloc := 0;
+    poke64(self.evN + w * 8, 0);
+    poke64(self.evH + w * 8, 1234567);
+    poke64(self.inN + w * 8, 0);
+    self._speicherLeeren();
+    var pc: int64 := 0;
+    var steps: int64 := 0;
+    var ende: int64 := 0;
+    var MIN: int64 := 0 - 9223372036854775807 - 1;
+    while pc < n && ende == 0 {
+      steps += 1;
+      if steps > TV_STEPS { self._speicherLeeren(); return 1; }
+      var p: int64 := buf + pc * IR_INSTR_SIZE;
+      var op:   int64 := peek64(p);
+      var dest: int64 := peek64(p + 8);
+      var s1:   int64 := peek64(p + 16);
+      var s2:   int64 := peek64(p + 24);
+      var imm:  int64 := peek64(p + 40);
+      var cm:   int64 := peek64(p + 72);
+      var next: int64 := pc + 1;
+      if op == IRO_CONST_INT {
+        if dest >= 0 { self._wr(dest, imm); }
+      } else if op == IRO_CONST_STR {
+        self._wr(dest, 1342177280 + imm * 16);
+      } else if op == IRO_LOAD_LOCAL || op == IRO_MOVE {
+        self._wr(dest, self._rd(s1, w, trial));
+      } else if op == IRO_STORE_LOCAL {
+        self._wr(dest, self._rd(s1, w, trial));
+      } else if op == IRO_ADD {
+        self._wr(dest, self._rd(s1, w, trial) + self._rd(s2, w, trial));
+      } else if op == IRO_SUB {
+        self._wr(dest, self._rd(s1, w, trial) - self._rd(s2, w, trial));
+      } else if op == IRO_MUL {
+        self._wr(dest, self._rd(s1, w, trial) * self._rd(s2, w, trial));
+      } else if op == IRO_DIV || op == IRO_MOD {
+        var a: int64 := self._rd(s1, w, trial);
+        var b: int64 := self._rd(s2, w, trial);
+        if b == 0 || (a == MIN && b == 0 - 1) { self._abbruch(w, 1); ende := 1; }
+        else if op == IRO_DIV { self._wr(dest, a / b); }
+        else { self._wr(dest, a % b); }
+      } else if op == IRO_DIV_K || op == IRO_MOD_K {
+        var a2: int64 := self._rd(s1, w, trial);
+        if imm == 0 || (a2 == MIN && imm == 0 - 1) { self._abbruch(w, 1); ende := 1; }
+        else if op == IRO_DIV_K { self._wr(dest, a2 / imm); }
+        else { self._wr(dest, a2 % imm); }
+      } else if op == IRO_NEG {
+        self._wr(dest, 0 - self._rd(s1, w, trial));
+      } else if op == IRO_FADD || op == IRO_FSUB || op == IRO_FMUL || op == IRO_FDIV {
+        var fa: f64 := self._alsF64(self._rd(s1, w, trial));
+        var fb: f64 := self._alsF64(self._rd(s2, w, trial));
+        var fr: f64 := 0.0;
+        if op == IRO_FADD { fr := fa + fb; }
+        else if op == IRO_FSUB { fr := fa - fb; }
+        else if op == IRO_FMUL { fr := fa * fb; }
+        else { fr := fa / fb; }
+        self._wr(dest, self._alsBits(fr));
+      } else if op == IRO_FNEG {
+        // Vorzeichenbit kippen, wie die Backends (Maske), nicht 0.0 - x.
+        self._wr(dest, self._rd(s1, w, trial) ^ MIN);
+      } else if op >= IRO_CMP_EQ && op <= IRO_CMP_GE {
+        var ca: int64 := self._rd(s1, w, trial);
+        var cb: int64 := self._rd(s2, w, trial);
+        var cr: int64 := 0;
+        if op == IRO_CMP_EQ { if ca == cb { cr := 1; } }
+        else if op == IRO_CMP_NEQ { if ca != cb { cr := 1; } }
+        else if op == IRO_CMP_LT { if ca < cb { cr := 1; } }
+        else if op == IRO_CMP_LE { if ca <= cb { cr := 1; } }
+        else if op == IRO_CMP_GT { if ca > cb { cr := 1; } }
+        else { if ca >= cb { cr := 1; } }
+        self._wr(dest, cr);
+      } else if op >= IRO_CMP_ULT && op <= IRO_CMP_UGE {
+        var ua: int64 := self._rd(s1, w, trial) ^ MIN;
+        var ub: int64 := self._rd(s2, w, trial) ^ MIN;
+        var ur: int64 := 0;
+        if op == IRO_CMP_ULT { if ua < ub { ur := 1; } }
+        else if op == IRO_CMP_ULE { if ua <= ub { ur := 1; } }
+        else if op == IRO_CMP_UGT { if ua > ub { ur := 1; } }
+        else { if ua >= ub { ur := 1; } }
+        self._wr(dest, ur);
+      } else if op >= IRO_FCMP_EQ && op <= IRO_FCMP_GE {
+        var ga: f64 := self._alsF64(self._rd(s1, w, trial));
+        var gb: f64 := self._alsF64(self._rd(s2, w, trial));
+        var gr: int64 := 0;
+        if op == IRO_FCMP_EQ { if ga == gb { gr := 1; } }
+        else if op == IRO_FCMP_NEQ { if ga != gb { gr := 1; } }
+        else if op == IRO_FCMP_LT { if ga < gb { gr := 1; } }
+        else if op == IRO_FCMP_LE { if ga <= gb { gr := 1; } }
+        else if op == IRO_FCMP_GT { if ga > gb { gr := 1; } }
+        else { if ga >= gb { gr := 1; } }
+        self._wr(dest, gr);
+      } else if op == IRO_NOT || op == IRO_BITNOT {
+        self._wr(dest, (0 - 1) ^ self._rd(s1, w, trial));
+      } else if op == IRO_AND || op == IRO_BITAND {
+        self._wr(dest, self._rd(s1, w, trial) & self._rd(s2, w, trial));
+      } else if op == IRO_OR {
+        self._wr(dest, self._rd(s1, w, trial) | self._rd(s2, w, trial));
+      } else if op == IRO_XOR {
+        self._wr(dest, self._rd(s1, w, trial) ^ self._rd(s2, w, trial));
+      } else if op == IRO_SHL {
+        var sa: int64 := self._rd(s1, w, trial);
+        var sn: int64 := self._rd(s2, w, trial) & 63;
+        self._wr(dest, sa << sn);
+      } else if op == IRO_SHR {
+        self._wr(dest, self._lsr(self._rd(s1, w, trial), self._rd(s2, w, trial)));
+      } else if op == IRO_SAR {
+        var ra: int64 := self._rd(s1, w, trial);
+        var rn: int64 := self._rd(s2, w, trial) & 63;
+        self._wr(dest, ra >> rn);
+      } else if op == IRO_LOAD_GLOBAL {
+        self._wr(dest, self._lesen(268435456 + s1 * 8, 8, 0));
+      } else if op == IRO_LOAD_GLOBAL_ADDR {
+        self._wr(dest, 268435456 + s1 * 8);
+      } else if op == IRO_STORE_GLOBAL {
+        var gv: int64 := self._rd(s1, w, trial);
+        self._schreiben(268435456 + dest * 8, 8, gv);
+        self._ev(w, 4, 268435456 + dest * 8, gv, 8);
+      } else if op == IRO_FUNC_ADDR {
+        self._wr(dest, 1610612736 + s1 * 16);
+      } else if op == IRO_LOAD_FIELD {
+        // base = src1, Versatz = src2 (Zahl), Breite/Vorzeichen in imm (art)
+        var lb: int64 := self._rd(s1, w, trial);
+        var lw: int64 := imm & 255;
+        if lw == 0 { lw := 8; }
+        var la: int64 := lb + s2;
+        if self._nullAdr(la) { self._abbruch(w, 2); ende := 1; }
+        else {
+          if cm == TV_VOLATILE { self._ev(w, 8, la, lw, 0); }
+          self._wr(dest, self._lesen(la, lw, (imm >> 8) & 1));
+        }
+      } else if op == IRO_STORE_FIELD {
+        // Wert = src1, base = src2, Versatz = dest (Zahl)
+        var sv0: int64 := self._rd(s1, w, trial);
+        var sb: int64 := self._rd(s2, w, trial);
+        var sw: int64 := imm & 255;
+        if sw == 0 { sw := 8; }
+        var sa2: int64 := sb + dest;
+        if self._nullAdr(sa2) { self._abbruch(w, 2); ende := 1; }
+        else {
+          self._schreiben(sa2, sw, sv0);
+          self._ev(w, 4, sa2, self._lesen(sa2, sw, 0), sw);
+        }
+      } else if op == IRO_LOAD_IDX {
+        var xb: int64 := self._rd(s1, w, trial);
+        var xi: int64 := self._rd(s2, w, trial);
+        var xa: int64 := xb + xi * 8;
+        if self._nullAdr(xa) { self._abbruch(w, 2); ende := 1; }
+        else {
+          if cm == TV_VOLATILE { self._ev(w, 8, xa, 8, 0); }
+          self._wr(dest, self._lesen(xa, 8, 0));
+        }
+      } else if op == IRO_STORE_IDX {
+        // Wert = src1, base = src2, Index = dest (Slot)
+        var tv0: int64 := self._rd(s1, w, trial);
+        var tb: int64 := self._rd(s2, w, trial);
+        var ti: int64 := self._rd(dest, w, trial);
+        var ta: int64 := tb + ti * 8;
+        if self._nullAdr(ta) { self._abbruch(w, 2); ende := 1; }
+        else {
+          self._schreiben(ta, 8, tv0);
+          self._ev(w, 4, ta, tv0, 8);
+        }
+      } else if op == IRO_CALL {
+        // Ziel = src1, Argumente ab src2, Zahl in imm
+        var ch: int64 := self._argHash(s2, imm, w, trial);
+        self.nAufruf += 1;
+        self._ev(w, 2, s1, imm, ch);
+        self._speicherLeeren();
+        self.epoche += 1;
+        self._wr(dest, self._mix(s1 * 1000003 + ch + self.nAufruf * 7));
+      } else if op == IRO_CALL_BUILTIN {
+        // Id = imm. Wo ein Builtin seine Argumente erwartet, ist je Builtin
+        // verschieden (Slots 0..N-1 oder ab src1, Zahl nirgends im Befehl): ein
+        // Hash ueber einen festen Streifen vergleicht tote Nachbar-Slots mit und
+        // meldet Gegenbeispiele, die keine sind (gemessen am Selbstbau, DCE).
+        // Verglichen werden deshalb nur Id und Reihenfolge; die Argumente NICHT.
+        self.nAufruf += 1;
+        self.bltLauf := 1;
+        self._ev(w, 3, imm, 0, 0);
+        self._speicherLeeren();
+        self.epoche += 1;
+        if dest >= 0 { self._wr(dest, self._mix(imm * 1000003 + self.nAufruf * 11)); }
+      } else if op == IRO_ALLOC {
+        var al: int64 := self._rd(s1, w, trial);
+        self.nAlloc += 1;
+        self._ev(w, 6, al, 0, 0);
+        self._wr(dest, 1879048192 + self.nAlloc * 1048576);
+      } else if op == IRO_FREE {
+        self._ev(w, 7, self._rd(s1, w, trial), 0, 0);
+        self._speicherLeeren();
+        self.epoche += 1;
+      } else if op == IRO_PANIC {
+        self._abbruch(w, 3); ende := 1;
+      } else if op == IRO_ASSERT_BOUNDS {
+        var zi: int64 := self._rd(s1, w, trial);
+        if zi < 0 || zi >= imm { self._abbruch(w, 4); ende := 1; }
+      } else if op == IRO_ASSERT_NOT_NULL || op == IRO_ASSERT_NOT_ZERO || op == IRO_ASSERT_TRUE {
+        if self._rd(s1, w, trial) == 0 { self._abbruch(w, 5); ende := 1; }
+      } else if op == IRO_JMP {
+        next := self._ziel(lbl, imm);
+        if next < 0 { return 2; }
+      } else if op == IRO_BR_TRUE {
+        if self._rd(s1, w, trial) != 0 {
+          next := self._ziel(lbl, imm);
+          if next < 0 { return 2; }
+        }
+      } else if op == IRO_BR_FALSE {
+        if self._rd(s1, w, trial) == 0 {
+          next := self._ziel(lbl, imm);
+          if next < 0 { return 2; }
+        }
+      } else if op == IRO_LABEL {
+        // kein Wirkung
+      } else {
+        // Unerreichbar nach _ersteLuecke: laut statt still.
+        return 2;
+      }
+      if self.bad != 0 { self._speicherLeeren(); return 2; }
+      pc := next;
+    }
+    if ende == 0 {
+      var rv: int64 := 0;
+      if peek64(self.sst + 0) == self.runId { rv := peek64(self.sv + 0); }
+      self._ev(w, 1, rv, 0, 0);
+    }
+    self._speicherLeeren();
+    return 0;
+  }
+
+  // Befehlsindex des Labels (-1 = unbekannt)
+  fn _ziel(lbl: int64, id: int64): int64 {
+    if id < 0 || id >= self.lblCap { return 0 - 1; }
+    return peek64(lbl + id * 8);
+  }
+
+  // Labeltabelle fuer buf: Label-Id -> Befehlsindex
+  fn _labels(buf: int64, n: int64, tab: int64): int64 {
+    var mx: int64 := 0;
+    var i: int64 := 0;
+    while i < n {
+      if peek64(buf + i * IR_INSTR_SIZE) == IRO_LABEL {
+        var id: int64 := peek64(buf + i * IR_INSTR_SIZE + 40);
+        if id > mx { mx := id; }
+      }
+      i += 1;
+    }
+    return mx;
+  }
+
+  fn _labelsFuellen(buf: int64, n: int64, tab: int64, cap: int64) {
+    var k: int64 := 0;
+    while k < cap { poke64(tab + k * 8, 0 - 1); k += 1; }
+    var i: int64 := 0;
+    while i < n {
+      if peek64(buf + i * IR_INSTR_SIZE) == IRO_LABEL {
+        var id: int64 := peek64(buf + i * IR_INSTR_SIZE + 40);
+        if id >= 0 && id < cap { poke64(tab + id * 8, i); }
+      }
+      i += 1;
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Vergleich zweier Befehlsstroeme
+  // ------------------------------------------------------------------
+  // 0 = geprueft (kein Gegenbeispiel), 1 = Gegenbeispiel, 2 = nicht
+  // modelliert, 3 = nicht geprueft (Schrittgrenze/Modellfehler in jedem Lauf).
+  // pass: TV_P_*; name: Funktionsname fuer die Meldung; m: nur fuer Opcode-Namen.
+  fn vergleiche(m: IRModule, pass: int64, name: pchar, aBuf: int64, aN: int64, bBuf: int64, bN: int64): int64 {
+    var la: int64 := self._ersteLuecke(aBuf, aN);
+    var lb: int64 := self._ersteLuecke(bBuf, bN);
+    if la != 0 || lb != 0 {
+      var o: int64 := la - 1;
+      if la == 0 { o := lb - 1; }
+      if o >= 0 && o < 256 { poke64(self.hist + o * 8, peek64(self.hist + o * 8) + 1); }
+      return 2;
+    }
+    // Labeltabellen: gemeinsame Kapazitaet
+    var ma: int64 := self._labels(aBuf, aN, 0);
+    var mb: int64 := self._labels(bBuf, bN, 0);
+    var mx: int64 := ma;
+    if mb > mx { mx := mb; }
+    if mx + 2 > self.lblCap {
+      self.lblCap := 2 * (mx + 2);
+      self.lblA := alloc(self.lblCap * 8);
+      self.lblB := alloc(self.lblCap * 8);
+    }
+    self._labelsFuellen(aBuf, aN, self.lblA, self.lblCap);
+    self._labelsFuellen(bBuf, bN, self.lblB, self.lblCap);
+    var brauchbar: int64 := 0;
+    var bltV: int64 := 0;
+    var t: int64 := 0;
+    while t < self.laeufe {
+      var sa: int64 := self._lauf(aBuf, aN, self.lblA, 0, t);
+      var sb: int64 := self._lauf(bBuf, bN, self.lblB, 1, t);
+      if sa == 0 && sb == 0 {
+        brauchbar += 1;
+        if self.bltLauf != 0 { bltV := 1; }
+        if peek64(self.evN) != peek64(self.evN + 8) || peek64(self.evH) != peek64(self.evH + 8) {
+          if self.stumm == 0 { self._melde(m, pass, name, t); }
+          return 1;
+        }
+      } else if (sa == 0 && sb != 0) || (sa != 0 && sb == 0) {
+        // Eine Seite endet, die andere nicht: die zweite Seite laeuft laenger oder
+        // faellt aus dem Modell -- kein Gegenbeispiel, aber auch kein Beleg.
+        if sa == 2 || sb == 2 { return 3; }
+      }
+      t += 1;
+    }
+    if brauchbar == 0 { return 3; }
+    self.sBlt += bltV;
+    return 0;
+  }
+
+  fn _evName(k: int64): pchar {
+    if k == 1 { return "Rueckgabe"c; }
+    if k == 2 { return "Aufruf"c; }
+    if k == 3 { return "Builtin"c; }
+    if k == 4 { return "Schreiben"c; }
+    if k == 5 { return "Abbruch"c; }
+    if k == 6 { return "Alloc"c; }
+    if k == 7 { return "Free"c; }
+    if k == 8 { return "Lesen(volatile)"c; }
+    return "?"c;
+  }
+
+  fn _evZeile(w: int64, i: int64) {
+    var n: int64 := peek64(self.evN + w * 8);
+    if i >= n { PrintStr("(Ende, kein Ereignis)"c); return; }
+    if i >= TV_EVMAX { PrintStr("(Ereignis ueber der Detailgrenze)"c); return; }
+    var e: int64 := self.evK + (w * TV_EVMAX + i) * 32;
+    PrintStr(self._evName(peek64(e)));
+    PrintStr("("c); PrintInt(peek64(e + 8));
+    PrintStr(", "c); PrintInt(peek64(e + 16));
+    PrintStr(", "c); PrintInt(peek64(e + 24));
+    PrintStr(")"c);
+  }
+
+  fn _melde(m: IRModule, pass: int64, name: pchar, trial: int64) {
+    PrintStr("tv: GEGENBEISPIEL Pass="c); PrintStr(self.passName(pass));
+    PrintStr(" Funktion="c); PrintStr(name);
+    PrintStr(" Lauf="c); PrintInt(trial); PrintStr("\n"c);
+    var k: int64 := 0;
+    while k < peek64(self.inN) {
+      PrintStr("tv:   Eingabe t"c); PrintInt(peek64(self.inS + k * 8));
+      PrintStr(" = "c); PrintInt(peek64(self.inV + k * 8)); PrintStr("\n"c);
+      k += 1;
+    }
+    // erstes abweichendes Ereignis
+    var i: int64 := 0;
+    var na: int64 := peek64(self.evN);
+    var nb: int64 := peek64(self.evN + 8);
+    var lim: int64 := na;
+    if nb > lim { lim := nb; }
+    var gef: int64 := 0 - 1;
+    while i < lim && i < TV_EVMAX && gef < 0 {
+      var d: int64 := 0;
+      if i >= na || i >= nb { d := 1; }
+      else {
+        var ea: int64 := self.evK + i * 32;
+        var eb: int64 := self.evK + (TV_EVMAX + i) * 32;
+        if peek64(ea) != peek64(eb) || peek64(ea + 8) != peek64(eb + 8) || peek64(ea + 16) != peek64(eb + 16) || peek64(ea + 24) != peek64(eb + 24) { d := 1; }
+      }
+      if d != 0 { gef := i; }
+      i += 1;
+    }
+    if gef < 0 { gef := lim; }
+    PrintStr("tv:   Ereignis "c); PrintInt(gef); PrintStr("\n"c);
+    PrintStr("tv:   vorher : "c); self._evZeile(0, gef); PrintStr("\n"c);
+    PrintStr("tv:   nachher: "c); self._evZeile(1, gef); PrintStr("\n"c);
+  }
+
+  fn passName(p: int64): pchar {
+    if p == TV_P_FALTEN { return "constantFolding"c; }
+    if p == TV_P_KOPIE { return "copyPropagation"c; }
+    if p == TV_P_STAERKE { return "strengthReduction"c; }
+    if p == TV_P_TOT { return "deadCodeElimination"c; }
+    if p == TV_P_ERREICH { return "eliminateUnreachableBlocks"c; }
+    if p == TV_P_CSE { return "commonSubexprElimination"c; }
+    if p == TV_P_GVN { return "globalValueNumbering"c; }
+    if p == TV_P_SCCP { return "sccp"c; }
+    if p == TV_P_LICM { return "schleifenpass(LICM)"c; }
+    if p == TV_P_GESAMT { return "Stage6-gesamt"c; }
+    return "?"c;
+  }
+
+  // Zaehlt ein Ergebnis von vergleiche() in die Statistik des Passes.
+  fn _zaehle(pass: int64, r: int64) {
+    var a: int64 := self.sWirk;
+    if r == 0 { a := self.sGepr; }
+    if r == 1 { a := self.sGegen; }
+    if r == 2 { a := self.sUnm; }
+    if r == 3 { a := self.sGrenze; }
+    poke64(a + pass * 8, peek64(a + pass * 8) + 1);
+  }
+
+  // ------------------------------------------------------------------
+  // Anbindung an den Optimierer
+  // ------------------------------------------------------------------
+  // Abzug der Befehle [von, bis) vor einem Pass.
+  fn vor(m: IRModule, von: int64, bis: int64) {
+    var n: int64 := bis - von;
+    if n * IR_INSTR_SIZE > self.snapCap {
+      self.snapCap := 2 * n * IR_INSTR_SIZE + 4096;
+      self.snap := alloc(self.snapCap);
+    }
+    memcpy(self.snap, m.instrBuffer + von * IR_INSTR_SIZE, n * IR_INSTR_SIZE);
+    self.snapN := n;
+  }
+
+  fn _gleich(a: int64, b: int64, bytes: int64): bool {
+    var k: int64 := 0;
+    while k < bytes {
+      if peek64(a + k) != peek64(b + k) { return false; }
+      k += 8;
+    }
+    return true;
+  }
+
+  fn _funktionsName(m: IRModule, fi: int64): pchar {
+    return m.getString(m.getFuncNameOff(fi));
+  }
+
+  // Nach dem Pass: Zustand [von, bis) gegen den Abzug.
+  fn nach(m: IRModule, pass: int64, fi: int64, von: int64, bis: int64) {
+    poke64(self.sLauf + pass * 8, peek64(self.sLauf + pass * 8) + 1);
+    var n: int64 := bis - von;
+    if n != self.snapN {
+      PrintStr("tv: Pass "c); PrintStr(self.passName(pass));
+      PrintStr(" hat die Befehlszahl der Funktion veraendert -- nicht geprueft\n"c);
+      self._zaehle(pass, 3);
+      poke64(self.sWirk + pass * 8, peek64(self.sWirk + pass * 8) + 1);
+      return;
+    }
+    var cur: int64 := m.instrBuffer + von * IR_INSTR_SIZE;
+    if self._gleich(self.snap, cur, n * IR_INSTR_SIZE) { return; }
+    poke64(self.sWirk + pass * 8, peek64(self.sWirk + pass * 8) + 1);
+    var r: int64 := self.vergleiche(m, pass, self._funktionsName(m, fi), self.snap, n, cur, n);
+    self._zaehle(pass, r);
+  }
+
+  // Gesamtabzug vor Stage 6 (alle Funktionen).
+  fn gesamtVor(m: IRModule) {
+    var bytes: int64 := m.instrLen * IR_INSTR_SIZE;
+    self.gesI := alloc(bytes + 8);
+    memcpy(self.gesI, m.instrBuffer, bytes);
+    self.gesIN := m.instrLen;
+    var fb: int64 := m.funcLen * IR_FUNC_SIZE;
+    self.gesF := alloc(fb + 8);
+    memcpy(self.gesF, m.funcBuffer, fb);
+    self.gesFN := m.funcLen;
+  }
+
+  // Gesamtvergleich je Funktion nach Stage 6 samt Verdichten (Pass TV_P_GESAMT).
+  fn gesamtNach(m: IRModule) {
+    var f: int64 := 0;
+    while f < self.gesFN && f < m.funcLen {
+      var fa: int64 := self.gesF + f * IR_FUNC_SIZE;
+      var fb: int64 := m.funcBuffer + f * IR_FUNC_SIZE;
+      var aOff: int64 := peek64(fa + IR_FUNC_OFF_INSTRSOFF);
+      var aN: int64 := peek64(fa + IR_FUNC_OFF_INSTRCOUNT);
+      var bOff: int64 := peek64(fb + IR_FUNC_OFF_INSTRSOFF);
+      var bN: int64 := peek64(fb + IR_FUNC_OFF_INSTRCOUNT);
+      poke64(self.sLauf + TV_P_GESAMT * 8, peek64(self.sLauf + TV_P_GESAMT * 8) + 1);
+      var ab: int64 := self.gesI + aOff * IR_INSTR_SIZE;
+      var bb: int64 := m.instrBuffer + bOff * IR_INSTR_SIZE;
+      if aN != bN || !self._gleich(ab, bb, aN * IR_INSTR_SIZE) {
+        poke64(self.sWirk + TV_P_GESAMT * 8, peek64(self.sWirk + TV_P_GESAMT * 8) + 1);
+        var r: int64 := self.vergleiche(m, TV_P_GESAMT, self._funktionsName(m, f), ab, aN, bb, bN);
+        self._zaehle(TV_P_GESAMT, r);
+      }
+      f += 1;
+    }
+  }
+
+  // Summe der Gegenbeispiele
+  fn gegenbeispiele(): int64 {
+    var s: int64 := 0;
+    var p: int64 := 0;
+    while p < TV_PASS_ANZ { s := s + peek64(self.sGegen + p * 8); p += 1; }
+    return s;
+  }
+
+  fn bericht(m: IRModule) {
+    PrintStr("tv: Translation Validation der IR-Passe (Stichprobe, kein Beweis)\n"c);
+    PrintStr("tv: Pass | Aufrufe | wirksam | geprueft | nicht modelliert | Schrittgrenze | Gegenbeispiele\n"c);
+    var p: int64 := 0;
+    while p < TV_PASS_ANZ {
+      PrintStr("tv: "c); PrintStr(self.passName(p));
+      PrintStr(" | "c); PrintInt(peek64(self.sLauf + p * 8));
+      PrintStr(" | "c); PrintInt(peek64(self.sWirk + p * 8));
+      PrintStr(" | "c); PrintInt(peek64(self.sGepr + p * 8));
+      PrintStr(" | "c); PrintInt(peek64(self.sUnm + p * 8));
+      PrintStr(" | "c); PrintInt(peek64(self.sGrenze + p * 8));
+      PrintStr(" | "c); PrintInt(peek64(self.sGegen + p * 8));
+      PrintStr("\n"c);
+      p += 1;
+    }
+    PrintStr("tv: davon Vergleiche mit Builtin-Aufruf (nur Id und Reihenfolge verglichen, Argumente NICHT): "c);
+    PrintInt(self.sBlt); PrintStr("\n"c);
+    var o: int64 := 0;
+    while o < 256 {
+      var c: int64 := peek64(self.hist + o * 8);
+      if c > 0 {
+        PrintStr("tv: nicht modellierter Opcode "c); PrintInt(o);
+        PrintStr(" ("c); PrintStr(m.dumpOp(o)); PrintStr("): "c); PrintInt(c);
+        PrintStr(" Vergleiche nicht geprueft\n"c);
+      }
+      o += 1;
+    }
+  }
+}
