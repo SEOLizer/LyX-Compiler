@@ -27862,12 +27862,13 @@ pub type Codegen = class {
       self.cg_e8(0xF3); self.cg_e8(0x0F); self.cg_e8(0x7F); self.cg_e8(0x02);  // movdqu [rdx], xmm0
       self.cg_e8(0x48); self.cg_e8(0x31); self.cg_e8(0xC0);                    // xor rax, rax
 
-    } else if (self.cg_seq(fname, fnlen, "v_trig_kern_f64", 15) || self.cg_seq(fname, fnlen, "v_exp_kern_f64", 14)) {
+    } else if (self.cg_seq(fname, fnlen, "v_trig_kern_f64", 15) || self.cg_seq(fname, fnlen, "v_exp_kern_f64", 14) || self.cg_seq(fname, fnlen, "v_log_kern_f64", 14)) {
       // #2901: gepackter Schnellweg von std/vlibm.lyx; Argumente rdi, rsi,
       // rdx, rcx, Ergebnis rax. Bytes aus src/backend/vlibm_*.s, dieselben wie
       // in emit_lyxos (ids 866/867).
       var vkHex: pchar := vlibmExpBytes();
       if (self.cg_seq(fname, fnlen, "v_trig_kern_f64", 15)) { vkHex := vlibmTrigBytes(); }
+      if (self.cg_seq(fname, fnlen, "v_log_kern_f64", 14)) { vkHex := vlibmLogBytes(); }
       var vkI: int64 := 0;
       while (vkI < StrLen(vkHex)) { self.cg_e8(vlibmByte(vkHex, vkI)); vkI := vkI + 2; }
 
@@ -33886,6 +33887,7 @@ pub type Codegen = class {
     var breite: int64 := 0;
     var op: int64 := CGT_PLUS;
     var op2: int64 := 0;
+    var vtOp: int64 := 0;
 
     if (self.cg_nkind(s1) == CGN_EXPR_STMT) {
       // ---- elementweise ----
@@ -33900,6 +33902,14 @@ pub type Codegen = class {
       if (wert < 0 || self.cg_nnext(wert) != -1) { return 0; }
       cOff := self.cg_vmBasisVon(adr, iOff, breite, ""c, 0);
       if (cOff == 0 || cOff == iOff) { return self._vmNein("VF_STORE_BASE_NOT_LOCAL"c); }
+      // #2901 Stufe 2: pokef64(c + i*8, MxSin(peekf64(a + i*8))) -- gepackter Kern
+      // aus src/backend/vlibm_*.s statt einem Aufruf je Element.
+      vtOp := self.cg_vtOpVon(wert);
+      if (vtOp != 0) {
+        if (breite != 8) { return self._vmNein("VT_STORE_NOT_F64"c); }
+        aOff := self.cg_vfBasis(self.cg_nc0(wert), iOff, 8);
+        if (aOff == 0) { return self._vmNein("VT_LOAD_NOT_PLAIN"c); }
+      } else {
       if (self.cg_nkind(wert) != CGN_BINOP) { return self._vmNein("VF_VALUE_NOT_BINOP"c); }
       op := self.cg_nival(wert);
       var lN: int64 := self.cg_nc0(wert);
@@ -33921,6 +33931,7 @@ pub type Codegen = class {
       if (op2 != 0 && breite == 4 && (self.fnFpContract == 0 || self.cg_bmiHat(1 << CPUM_X86_FMA) == 0)) {
         if (self.fnFpContract == 0) { return self._vmNein("FMA_CONTRACT_NOT_PERMITTED"c); }
         return self._vmNein("NO_FMA_FOR_F32"c);
+      }
       }
     } else if (self.cg_nkind(s1) == CGN_ASSIGN) {
       // ---- Reduktion ----
@@ -33962,7 +33973,90 @@ pub type Codegen = class {
     poke64(kasten + 72, nOff);
     poke64(kasten + 80, sOff);
     poke64(kasten + 88, op2);
+    poke64(kasten + 96, vtOp);
+    poke64(kasten + 104, rumpf);
     return 1;
+  }
+
+  // #2901 Stufe 2: ist der Wert ein Aufruf MxSin/MxCos/MxExp/MxLog (oder lmSin/lmCos/
+  // lmExp/lmLog) mit EINEM Argument? 1 = sin, 2 = cos, 3 = exp, 4 = log, sonst 0. Exakte Namen:
+  // ein Praefix traefe auch jedes kuenftige MxSinh. Beide Namen rechnen dieselben
+  // Bits (MxSin ruft lmSin), und die gepackten Kerne sind bitgleich zu lmSin
+  // (tests/vlibm_2901_test.sh) -- die beiden Aufzaehlungen muessen uebereinstimmen.
+  fn cg_vtOpVon(wert: int64): int64 {
+    if (wert < 0 || self.cg_nkind(wert) != CGN_CALL) { return 0; }
+    var a: int64 := self.cg_nc0(wert);
+    if (a < 0 || self.cg_nnext(a) != -1) { return 0; }
+    var nm: pchar := self.cg_nsval(wert);
+    var nl: int64 := self.cg_nslen(wert);
+    if (self.cg_seq(nm, nl, "MxSin"c, 5) || self.cg_seq(nm, nl, "lmSin"c, 5)) { return 1; }
+    if (self.cg_seq(nm, nl, "MxCos"c, 5) || self.cg_seq(nm, nl, "lmCos"c, 5)) { return 2; }
+    if (self.cg_seq(nm, nl, "MxExp"c, 5) || self.cg_seq(nm, nl, "lmExp"c, 5)) { return 3; }
+    if (self.cg_seq(nm, nl, "MxLog"c, 5) || self.cg_seq(nm, nl, "lmLog"c, 5)) { return 4; }   // Stufe 3
+    return 0;
+  }
+
+  // #2901 Stufe 2: Vorlauf mit dem gepackten Kern. Wie cg_vfEmit schreibt er i fort;
+  // den Rest (Restelement, Ueberlappung, Aussteig) rechnet die unveraenderte skalare
+  // Schleife dahinter. Haelt der Kern vor einem Paar mit Sonderfall (sin(0), NaN,
+  // Inf, ...), rechnet der Vorlauf EIN Element mit dem Rumpf der Schleife selbst
+  // (kasten[104]) und setzt den Kern danach wieder an: sonst liefe die ganze
+  // Schleife hinter dem ersten Nullwert skalar (gemessen: 97 statt 10 ns je Element).
+  // Kasten: [0] aOff [16] cOff [32] iOff [56] nArt [64] nLit [72] nOff [96] Op [104] Rumpf.
+  fn cg_vtEmit(kasten: int64) {
+    var op: int64 := peek64(kasten + 96);
+    var top: int64 := self.codeLen;
+    self.cg_loadRax(peek64(kasten));      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC7);   // mov rdi, rax
+    self.cg_loadRax(peek64(kasten + 16)); self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC6);   // mov rsi, rax
+    if (peek64(kasten + 56) == 1) { self.cg_movRaxImm(peek64(kasten + 64)); }
+    else                          { self.cg_loadRax(peek64(kasten + 72)); }
+    self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xC2);                          // mov r10, rax
+    self.cg_loadRax(peek64(kasten + 32));
+    self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xC1);                          // mov r9, rax
+    self.cg_e8(0x4D); self.cg_e8(0x85); self.cg_e8(0xC9);                          // test r9, r9
+    self.cg_e8(0x0F); self.cg_e8(0x88);                                            // js raus
+    var j1: int64 := self.codeLen; self.cg_e32(0);
+    self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0xD2);                          // mov rdx, r10
+    self.cg_e8(0x4C); self.cg_e8(0x29); self.cg_e8(0xCA);                          // sub rdx, r9
+    self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xFA); self.cg_e8(2);           // cmp rdx, 2
+    self.cg_e8(0x0F); self.cg_e8(0x8C);                                            // jl raus
+    var j2: int64 := self.codeLen; self.cg_e32(0);
+    self.cg_e8(0x4A); self.cg_e8(0x8D); self.cg_e8(0x3C); self.cg_e8(0xCF);        // lea rdi, [rdi+r9*8]
+    self.cg_e8(0x4A); self.cg_e8(0x8D); self.cg_e8(0x34); self.cg_e8(0xCE);        // lea rsi, [rsi+r9*8]
+    // Ziel kurz HINTER der Quelle (rsi in (rdi, rdi + rest*8)): die skalare
+    // Schleife liest dort ihre eigenen Ergebnisse, paarweises Laden saehe sie
+    // nicht -- wie _vlBlock in std/vlibm.lyx. Gleiche Adresse und Ziel davor sind richtig.
+    self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xFE);                          // cmp rsi, rdi
+    self.cg_e8(0x0F); self.cg_e8(0x86);                                            // jbe ok
+    var jOk: int64 := self.codeLen; self.cg_e32(0);
+    self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x04); self.cg_e8(0xD7);        // lea rax, [rdi+rdx*8]
+    self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC6);                          // cmp rsi, rax
+    self.cg_e8(0x0F); self.cg_e8(0x82);                                            // jb raus
+    var j3: int64 := self.codeLen; self.cg_e32(0);
+    poke32(self.code + jOk, self.codeLen - jOk - 4);
+    var vkHex: pchar := vlibmTrigBytes();
+    if (op == 3) { vkHex := vlibmExpBytes(); }
+    if (op == 4) { vkHex := vlibmLogBytes(); }
+    self.cg_e8(0xB9); self.cg_e32(op - 1);                                         // mov ecx, 0 sin / 1 cos
+    var vkI: int64 := 0;
+    while (vkI < StrLen(vkHex)) { self.cg_e8(vlibmByte(vkHex, vkI)); vkI := vkI + 2; }
+    self.cg_e8(0x49); self.cg_e8(0x01); self.cg_e8(0xC1);                          // add r9, rax
+    self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0xC8);                          // mov rax, r9
+    self.cg_storeRax(peek64(kasten + 32));
+    // Rest < 2: den Rest macht die skalare Schleife. Sonst hielt der Kern an einem
+    // Sonderfall: ein Element mit dem Rumpf, dann der Kern von vorn (i waechst je Runde).
+    self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0xD2);                          // mov rdx, r10
+    self.cg_e8(0x4C); self.cg_e8(0x29); self.cg_e8(0xCA);                          // sub rdx, r9
+    self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xFA); self.cg_e8(2);           // cmp rdx, 2
+    self.cg_e8(0x0F); self.cg_e8(0x8C);                                            // jl raus
+    var j4: int64 := self.codeLen; self.cg_e32(0);
+    self.cg_genBlock(peek64(kasten + 104));
+    self.cg_e8(0xE9); self.cg_e32(top - self.codeLen - 4);                         // jmp top
+    poke32(self.code + j1, self.codeLen - j1 - 4);
+    poke32(self.code + j2, self.codeLen - j2 - 4);
+    poke32(self.code + j3, self.codeLen - j3 - 4);
+    poke32(self.code + j4, self.codeLen - j4 - 4);
+    if (self.cpDecAktiv != 0) { self._cpDecAdd("VT_APPLIED"c, 1); }
   }
 
   // SSE-Befehl 0F <opc> mit Praefix 66 bei f64 (dbl != 0), xmm<d> op= xmm<s>.
@@ -33991,6 +34085,7 @@ pub type Codegen = class {
   }
 
   fn cg_vfEmit(kasten: int64) {
+    if (peek64(kasten + 96) != 0) { self.cg_vtEmit(kasten); return; }   // #2901 Stufe 2
     var aOff: int64 := peek64(kasten);
     var bOff: int64 := peek64(kasten + 8);
     var cOff: int64 := peek64(kasten + 16);

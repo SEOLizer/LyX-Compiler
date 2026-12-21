@@ -1,5 +1,5 @@
 #!/bin/bash
-# Erzeugt src/backend/vlibm_kern.lyx aus src/backend/vlibm_{trig,exp}.s (#2901).
+# Erzeugt src/backend/vlibm_kern.lyx aus src/backend/vlibm_{trig,exp,log}.s (#2901).
 # Ohne Argument: schreiben. Mit Zieldatei: dorthin (Driftpruefung im Test).
 set -eu
 cd "$(dirname "$0")/.."
@@ -11,14 +11,15 @@ hexvon() {
   objcopy -O binary -j .text "$T/$1.o" "$T/$1.bin"
   xxd -p "$T/$1.bin" | tr -d '\n'
 }
-trig=$(hexvon trig); exp=$(hexvon exp)
+trig=$(hexvon trig); exp=$(hexvon exp); log=$(hexvon log)
 {
-  echo "// ERZEUGT von tools/gen_vlibm_kern.sh aus src/backend/vlibm_{trig,exp}.s -- nicht von Hand aendern."
+  echo "// ERZEUGT von tools/gen_vlibm_kern.sh aus src/backend/vlibm_{trig,exp,log}.s -- nicht von Hand aendern."
   echo "// Dieselben Bytes fuer codegen_x86 (ELF/PE) und emit_lyxos (#2901)."
   echo "unit src.backend.vlibm_kern;"
   echo
   echo "pub fn vlibmTrigBytes(): pchar { return \"$trig\"c; }"
   echo "pub fn vlibmExpBytes(): pchar { return \"$exp\"c; }"
+  echo "pub fn vlibmLogBytes(): pchar { return \"$log\"c; }"
   echo
   echo "// Byte an Zeichenstelle i der Hexfolge."
   echo "fn _nib(c: int64): int64 { if (c <= 57) { return c - 48; } return c - 87; }"

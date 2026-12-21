@@ -34,12 +34,14 @@ fn istNaN(b: int64): bool { return (b & 0x7FFFFFFFFFFFFFFF) > 0x7FF0000000000000
 fn skalar(op: int64, b: int64): int64 {
   if (op == 0) { return ein(MxSin(aus(b))); }
   if (op == 1) { return ein(MxCos(aus(b))); }
-  return ein(MxExp(aus(b)));
+  if (op == 2) { return ein(MxExp(aus(b))); }
+  return ein(MxLog(aus(b)));
 }
 fn block(op: int64, e: int64, a: int64, n: int64): void {
   if (op == 0) { v_sin_f64(e, a, n); return; }
   if (op == 1) { v_cos_f64(e, a, n); return; }
-  v_exp_f64(e, a, n);
+  if (op == 2) { v_exp_f64(e, a, n); return; }
+  v_log_f64(e, a, n);
 }
 // Zielunabhaengige Pruefsumme (NaN-Vorzeichen unterscheidet sich je Ziel).
 fn merke(b: int64): void {
@@ -133,6 +135,7 @@ fn main(): int64 {
   gitter(0, 's' as int64, 'i' as int64, 'n' as int64, e, a, soll, grenze);
   gitter(1, 'c' as int64, 'o' as int64, 's' as int64, e, a, soll, grenze);
   gitter(2, 'e' as int64, 'x' as int64, 'p' as int64, e, a, soll, grenze);
+  gitter(3, 'l' as int64, 'o' as int64, 'g' as int64, e, a, soll, grenze);
 
   // Sonderwerte: jede in Bahn 0, Bahn 1 und im Nachlauf.
   var so: int64 := alloc(256);
@@ -157,8 +160,16 @@ fn main(): int64 {
   poke64(so + k, ein(-746.0)); k := k + 8;
   poke64(so + k, ein(2.220446049250313e-16)); k := k + 8;
   poke64(so + k, ein(-1.0e-17)); k := k + 8;
+  // log: Normalgrenze, Subnormale, Sprung bei sqrt(2)/2, Randwerte
+  poke64(so + k, ein(1.0)); k := k + 8;
+  poke64(so + k, ein(2.2250738585072014e-308)); k := k + 8;
+  poke64(so + k, ein(2.225073858507201e-308)); k := k + 8;
+  poke64(so + k, ein(1.7976931348623157e308)); k := k + 8;
+  poke64(so + k, ein(0.7071067811865476)); k := k + 8;
+  poke64(so + k, ein(0.7071067811865475)); k := k + 8;
+  poke64(so + k, ein(1.4142135623730951)); k := k + 8;
   var op: int64 := 0;
-  while (op < 3) {
+  while (op < 4) {
     var w: int64 := 0;
     while (w < k) {
       var pos: int64 := 0;
@@ -183,7 +194,7 @@ fn main(): int64 {
   var z: int64 := 88172645463325252;
   while (runde < 60) {
     op := 0;
-    while (op < 3) {
+    while (op < 4) {
       var i: int64 := 0;
       while (i < 1024) {
         z := z * 6364136223846793005 + 1442695040888963407;
@@ -193,6 +204,7 @@ fn main(): int64 {
         if ((runde & 3) == 1) { x := f * 16000000.0; }
         if ((runde & 3) == 2) { x := ((u & 1023) as f64) * 0.7853981633974483 + f * 0.001; }
         if (op == 2) { x := f * 1415.0; }
+        if (op == 3) { x := MxExp(f * 1400.0); if ((runde & 3) == 1) { x := 1.0 + f * 0.01; } }
         poke64(e + i * 8, ein(x));
         i := i + 1;
       }
@@ -207,7 +219,7 @@ fn main(): int64 {
   var vers: int64 := alloc(32);
   poke64(vers, 0); poke64(vers + 8, 8); poke64(vers + 16, 0 - 8); poke64(vers + 24, 12);
   op := 0;
-  while (op < 3) {
+  while (op < 4) {
     var v: int64 := 0;
     while (v < 4) {
       var d: int64 := peek64(vers + v * 8);
@@ -234,7 +246,7 @@ fn main(): int64 {
   // Rechnet der gepackte Kern? (nur x86-64: 8 von 8; sonst 0)
   var ix: int64 := 0;
   while (ix < 8) { poke64(e + ix * 8, ein((ix as f64) + 0.25)); ix := ix + 1; }
-  Print("KERN "c); PrintInt(v_trig_kern_f64(e, a, 8, 0)); Print(" "c); PrintIntLn(v_exp_kern_f64(e, a, 8));
+  Print("KERN "c); PrintInt(v_trig_kern_f64(e, a, 8, 0)); Print(" "c); PrintInt(v_exp_kern_f64(e, a, 8)); Print(" "c); PrintIntLn(v_log_kern_f64(e, a, 8));
   if (fehler == 0) { PrintLn("ALL PASS"c); }
   Print("FEHLER "c); PrintIntLn(fehler);
   return 0;
@@ -245,7 +257,7 @@ lauf() { # ziel emulator kern-erwartet
   if ! "$LYXC" --std-path=. --target=$1 "$T/v.lyx" -o "$T/v_$1" > "$T/c.$1" 2>&1; then
     nok "$1: uebersetzt nicht" "$(grep -m3 -i error "$T/c.$1" | tr '\n' ' ')"; return; fi
   timeout 900 $2 "$T/v_$1" > "$T/$1.txt" 2>&1; rm -f qemu_*.core
-  if grep -q '^ALL PASS' "$T/$1.txt" && grep -qx "KERN $3 $3" "$T/$1.txt"; then ok "$1: bitgleich zur skalaren, ULP-Schranke, Kern $3/8"
+  if grep -q '^ALL PASS' "$T/$1.txt" && grep -qx "KERN $3 $3 $3" "$T/$1.txt"; then ok "$1: bitgleich zur skalaren, ULP-Schranke, Kern $3/8"
   else nok "$1" "$(grep -m4 -E 'FAIL|KERN' "$T/$1.txt" | tr '\n' ' ')"; fi
 }
 lauf x86_64 "" 8
@@ -273,12 +285,13 @@ import std.mathx;
 import std.vlibm;
 fn main(): int64 {
   var e: int64 := alloc(64); var a: int64 := alloc(64); var op: int64 := 0; var bad: int64 := 0;
-  while (op < 3) {
+  while (op < 4) {
     var i: int64 := 0;
-    while (i < 7) { pokef64(e + i * 8, (i as f64) * 1.3 - 3.5); i := i + 1; }
+    while (i < 7) { pokef64(e + i * 8, (i as f64) * 1.3 + 0.5); i := i + 1; }
     if (op == 0) { v_sin_f64(e, a, 7); }
     if (op == 1) { v_cos_f64(e, a, 7); }
     if (op == 2) { v_exp_f64(e, a, 7); }
+    if (op == 3) { v_log_f64(e, a, 7); }
     i := 0;
     while (i < 7) { PrintInt(peek64(a + i * 8)); PrintLn(""c); i := i + 1; }
     op := op + 1;
@@ -290,13 +303,16 @@ LYX
   if "$LYXC" --std-path=. "$T/w.lyx" -o "$T/w_x" > "$T/c.w" 2>&1 && "$LYXC" --std-path=. --target=wasm32 "$T/w.lyx" -o "$T/w.wasm" >> "$T/c.w" 2>&1; then
     "$T/w_x" > "$T/w.ref"
     (ulimit -v unlimited 2>/dev/null; node "$T/wirt.mjs" "$T/w.wasm" main) > "$T/w.wasm.txt" 2>&1
-    if [ "$(wc -l < "$T/w.ref")" = 21 ] && cmp -s "$T/w.ref" "$T/w.wasm.txt"; then ok "wasm32: wie x86-64"; else nok "wasm32: Abweichung" "$(head -2 "$T/w.wasm.txt" | tr '\n' ' ')"; fi
+    if [ "$(wc -l < "$T/w.ref")" = 28 ] && cmp -s "$T/w.ref" "$T/w.wasm.txt"; then ok "wasm32: wie x86-64"; else nok "wasm32: Abweichung" "$(head -2 "$T/w.wasm.txt" | tr '\n' ' ')"; fi
   else nok "wasm32: uebersetzt nicht" "$(grep -m3 -i error "$T/c.w" | tr '\n' ' ')"; fi
 else echo "SKIP wasm32: kein node"; fi
 
 # lyxos: die Kernbytes stehen im Abbild (dieselben wie x86-64).
 if "$LYXC" --std-path=. --target=lyxos "$T/v.lyx" -o "$T/v_lyxos" > "$T/c.lyxos" 2>&1; then
-  xxd -p "$T/v_lyxos" | tr -d '\n' > "$T/ly.hex"; xxd -p "$T/v_x86_64" | tr -d '\n' > "$T/x.hex"
+  # Das lyxos-Abbild traegt am Anfang jeder 4096-Byte-Seite einen 64-Byte-Kopf ("LYX!"); ein Kern,
+  # der eine Seitengrenze quert, ist in der Datei zerschnitten. Vor dem Suchen die Koepfe abziehen.
+  python3 -I -c 'import sys; d=open(sys.argv[1],"rb").read(); sys.stdout.write(b"".join(d[k+64:k+4096] for k in range(0,len(d),4096)).hex())' "$T/v_lyxos" > "$T/ly.hex"
+  xxd -p "$T/v_x86_64" | tr -d '\n' > "$T/x.hex"
   fehlt=0
   for b in $(sed -n 's/.*return "\([0-9a-f]*\)"c; }$/\1/p' src/backend/vlibm_kern.lyx); do
     grep -q "$b" "$T/ly.hex" && grep -q "$b" "$T/x.hex" || fehlt=1
