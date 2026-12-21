@@ -271,12 +271,22 @@ LYX
 # Nur x86-64: die IR-Ziele finden Funktionen aus einem @if-Block nicht (auch vorher).
 lauf atif-rechnet "11" x86_64
 
-# Eine .lyu ohne Quelltext beschreibt die Feld-`var` nicht: melden, nicht raten.
+# #3849: Eine .lyu ohne Quelltext beschreibt die Feld-`var` MIT Typ jetzt (Typ und
+# Startwert stehen im Deklarationsanhang): der Index liest den richtigen Platz.
+# Bis dahin meldete der Uebersetzer hier "ihren Typ nicht beschreibt" -- dieser Test
+# setzte die Luecke voraus und misst jetzt die Wirkung am Wert (U_T[1] == 20), auf
+# beiden IR-Zielen. (Ein Feld OHNE Typangabe, `pub var U_N := [7, 8]`, beschreibt die
+# .lyu weiterhin nicht -- offener Rest, hier nicht gemessen.)
 mkdir -p "$TMP/lyu"; cp "$TMP/kfv.lyx" "$TMP/lyu/"
 printf 'import kfv;\nfn main(): int64 { var i: int64 := 1; return U_T[i]; }\n' > "$TMP/lyu/m.lyx"
-( cd "$TMP/lyu" && "$LYXC" --std-path="$ROOT" --target=arm64 --compile-unit kfv.lyx -o kfv.lyu >log 2>&1 && rm -f kfv.lyx && "$LYXC" --std-path="$ROOT" --target=arm64 m.lyx -o m >log 2>&1 )
-rc=$?
-if [ "$rc" != 0 ] && [ ! -f "$TMP/lyu/m" ] && grep -q "ihren Typ nicht beschreibt" "$TMP/lyu/log"; then ok lyu-ohne-typ; else no lyu-ohne-typ "rc=$rc $(grep -i error "$TMP/lyu/log" | head -n2)"; fi
+for z in arm64 riscv64; do
+  q=""; [ "$z" = arm64 ] && q=${QEMU_ARM64:-qemu-fehlt}; [ "$z" = riscv64 ] && q=${QEMU_RISCV64:-qemu-fehlt}
+  if ! command -v "$q" >/dev/null; then echo "SKIP lyu-ohne-quelle/$z: $q fehlt"; continue; fi
+  cp "$TMP/kfv.lyx" "$TMP/lyu/kfv.lyx"; rm -f "$TMP/lyu/m"
+  ( cd "$TMP/lyu" && "$LYXC" --std-path="$ROOT" --target=$z --compile-unit kfv.lyx -o kfv.lyu >log 2>&1 && rm -f kfv.lyx && "$LYXC" --std-path="$ROOT" --target=$z m.lyx -o m >log 2>&1 )
+  timeout 20 $q "$TMP/lyu/m" >/dev/null 2>&1; rc=$?
+  if [ "$rc" = 20 ]; then ok lyu-ohne-quelle/$z; else no lyu-ohne-quelle/$z "rc=$rc erwartet 20: $(grep -i error "$TMP/lyu/log" | head -n2)"; fi
+done
 
 # --- die std-Tabellen (SHA-256/512, MD4, CRC32, AES-S-Box) bleiben vorerst Lazy-Aufbau ----
 # Ein Konstantenfeld `[N]int64` mit 64-Bit-Werten ist auf den 32-Bit-Wort-Zielen (arm-cm,
