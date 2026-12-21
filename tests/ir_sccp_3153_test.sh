@@ -156,6 +156,16 @@ Q_VOL='fn v(): int64 {
   return 9;
 }
 fn main(): int64 { return v(); }'
+# @volatile-Zugriff im TOTEN Zweig: darf nicht verschwinden (Funktion bleibt unberuehrt).
+Q_VOLT='fn v(): int64 {
+  var m: int64 := 1;
+  @volatile var w: int64 := 5;
+  if (m == 2) { return w; }
+  return 3;
+}
+fn main(): int64 { return v(); }'
+# Dieselbe Funktion ohne @volatile: der tote Zweig faellt weg.
+Q_VOLT0="${Q_VOLT/@volatile /}"
 # Schleife, deren Zaehler nach der ersten Runde nicht mehr konstant ist.
 Q_LOOP='fn lauf(): int64 {
   var i: int64 := 0;
@@ -272,6 +282,15 @@ for Z in arm64 riscv64; do
     [ "$s" -gt 0 ] && ok "$Z @volatile-Bedingung bleibt (Spruenge=$s)" || no "$Z @volatile" "Vergleich verschwunden"
     r="$(lauf $Z "$TMP/vol.$Z.-O2")"; [ "$r" = 7 ] && ok "$Z @volatile: 7" || no "$Z @volatile Wert" "rc=$r"
   else no "$Z @volatile" "uebersetzt nicht"; fi
+
+  # 7b. @volatile im toten Zweig bleibt, ohne @volatile faellt der Zweig
+  if bau volt "$Q_VOLT" $Z -O2 && bau volt0 "$Q_VOLT0" $Z -O2; then
+    a="$(erste $Z "$TMP/volt.$Z.-O2")"; s="$(zahl_sprung $Z "$a")"
+    [ "$s" -gt 0 ] && ok "$Z @volatile im toten Zweig: Vergleich + Zugriff bleiben (Spruenge=$s)" || no "$Z @volatile toter Zweig" "Vergleich verschwunden"
+    a="$(erste $Z "$TMP/volt0.$Z.-O2")"; s="$(zahl_sprung $Z "$a")"
+    [ "$s" = 0 ] && ok "$Z ohne @volatile: toter Zweig weg (Spruenge=0)" || no "$Z ohne @volatile" "Spruenge=$s"
+    r="$(lauf $Z "$TMP/volt.$Z.-O2")"; [ "$r" = 3 ] && ok "$Z @volatile toter Zweig: 3" || no "$Z volt Wert" "rc=$r"
+  else no "$Z @volatile toter Zweig" "uebersetzt nicht"; fi
 
   # 8. Schleife
   if bau loop "$Q_LOOP" $Z -O2; then
