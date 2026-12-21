@@ -172,7 +172,8 @@ fn main(): int64 { return rechne(3, 4); }'
 Q_H_GEG='fn rechne(a: int64, b: int64): int64 { var h1: int64 := 0; h1 := a * b; var h2: int64 := h1; h1 := 0; h2 := 1; var u: int64 := h2 + 1; var h3: int64 := a * b; return h1 + u + h3 + h2; }
 fn main(): int64 { return rechne(3, 4); }'
 vergleiche "Halter: zweite Variable haelt den Wert" "$Q_HALT" irMul 2 1
-vergleiche "GEGENPROBE: beide Halter ueberschrieben" "$Q_H_GEG" irMul 2 2
+vergleiche "GEGENPROBE: beide Halter ueberschrieben" "$Q_H_GEG" irMul 2 1   # #3153: SCCP/DCE streichen das tote erste a*b; h3 rechnet neu, also bleibt genau ein mul
+wert "GEGENPROBE beide Halter ueberschrieben Wert" "$Q_H_GEG" 15
 wert "Halter Wert" "$Q_HALT" 37
 wert "GEGENPROBE Halter Wert" "$Q_H_GEG" 15
 
