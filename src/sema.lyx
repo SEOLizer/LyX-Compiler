@@ -113,6 +113,10 @@ pub con TY_PARALLEL_ARRAY: int64 := 29;  // WP-BC-18: parallel Array<T> SIMD vec
 pub con TY_UTYPE: int64 := 31;
 pub con TY_PTR:   int64 := 32;   // #2813: `^T`
 pub con TY_TUPLE:          int64 := 30;  // WP-04: [T, T] tuple return type
+// #2887 Schritt 2: f16/bf16 sind Ablageformate (zwei Byte im Feld). Im Register
+// steht wie bei f32 ein double; Gleitkomma-Klasse in _typeClass.
+pub con TY_FLOAT16:        int64 := 33;
+pub con TY_BFLOAT16:       int64 := 34;
 
 // Local copies of parser constants to avoid import-resolution issues
 // inside Sema class methods (compiler limitation: imported constants from
@@ -2318,6 +2322,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     // f64 auch (`var x: f64 := 12` uebersetzt seit jeher).
     if (t == TY_UTYPE) { return 3; }
     if (t == TY_PTR) { return 5; }   // #2813: nie still mit Ganzzahl/pchar verwechselbar
+    if (t == TY_FLOAT16 || t == TY_BFLOAT16) { return 3; }   // #2887: rechnet als Gleitkomma (im Register ein double), Ablage 16 Bit
     return 0;
   }
 
@@ -2400,6 +2405,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     if (t == TY_PCHAR) { return "pchar"c; }
     if (t == TY_FLOAT64) { return "f64"c; }
     if (t == TY_FLOAT32) { return "f32"c; }
+    if (t == TY_FLOAT16) { return "f16"c; }
+    if (t == TY_BFLOAT16) { return "bf16"c; }
     if (t == TY_BOOL) { return "bool"c; }
     if (t == TY_CHAR) { return "char"c; }
     if (t == TY_VOID) { return "void"c; }   // #2144: aus der zweiten Fassung
@@ -2535,6 +2542,9 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     if (self._strNEq(nm, nl, "pchar",   5)) { return TY_PCHAR;   }
     if (self._strNEq(nm, nl, "f64",     3)) { return TY_FLOAT64; }
     if (self._strNEq(nm, nl, "f32",     3)) { return TY_FLOAT32; }
+    // #2887: weiche Woerter -- nur hier, in Typposition; als Feld- oder Variablenname bleiben sie Bezeichner.
+    if (self._strNEq(nm, nl, "f16",     3)) { return TY_FLOAT16; }
+    if (self._strNEq(nm, nl, "bf16",    4)) { return TY_BFLOAT16; }
     if (self._strNEq(nm, nl, "char",    4)) { return TY_CHAR;    }
     // Look up user-defined type (struct / enum / type alias)
     // #3634: `alias.T` sucht T unter dem Alias, nie unter dem bloßen Namen. Der
@@ -4375,7 +4385,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   // Ein Element, das in eine Menge soll (`add`, `remove`, `in`, Literal).
   fn _checkSetElem(e: int64) {
     var t: int64 := self._inferExprType(e);
-    if (t == TY_PCHAR || t == TY_FLOAT64 || t == TY_FLOAT32 || t == TY_ARRAY) {
+    if (t == TY_PCHAR || t == TY_FLOAT64 || t == TY_FLOAT32 || t == TY_FLOAT16 || t == TY_BFLOAT16 || t == TY_ARRAY) {
       self._errorNode("Set<T>: das Element muss ganzzahlig, bool, char oder ein Enum sein (#2825)"c, e);
     }
   }
@@ -6991,6 +7001,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     var skalar: int64 := 0;
     if (t == TY_BOOL || t == TY_INT64 || t == TY_PCHAR || t == TY_FLOAT64) { skalar := 1; }
     if (t == TY_INT32 || t == TY_FLOAT32 || t == TY_CHAR) { skalar := 1; }
+    if (t == TY_FLOAT16 || t == TY_BFLOAT16) { skalar := 1; }   // #2887
     if (t >= TY_INT8 && t <= TY_UINT64) { skalar := 1; }
     if (skalar == 0) { return; }
     self._errorNodeName("Aufruf eines Wertes, der keine Funktion ist:", ni, nm, nl);
@@ -9728,6 +9739,31 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
 
   // FA-3: `?` nur an Referenztypen -- bei Skalaren ist null von 0 nicht zu
   // unterscheiden. Dazu die Startwerte der Modulebene.
+  // #2887 Schritt 2: f16/bf16 sind als Skalar umgesetzt (Variable, Parameter,
+  // Rueckgabe, Struct-/Klassenfeld). Als Element eines Behaelters -- Array,
+  // Feld fester Groesse, Map, Set, RingBuffer, parallel Array -- oder hinter
+  // `^` gaebe es dort 8-Byte-Slots statt der versprochenen zwei Byte. Das wird
+  // laut abgewiesen, nicht still breit abgelegt.
+  fn _f16Behaelter() {
+    var i: int64 := 0;
+    while (i < self.pNodeCount) {
+      var k: int64 := self.sn_kind(i);
+      if (k == SNK_TYPE_NAME || k == SNK_TYPE_ARRAY || k == 101 || k == SNK_TYPE_RINGBUF || k == SNK_TYPE_PARALLEL) {
+        var cs: int64 := 0;
+        while (cs < 2) {
+          var c: int64 := self.sn_c0(i);
+          if (cs == 1) { c := self.sn_c1(i); }
+          if (c >= 0 && c < self.pNodeCount && self.sn_kind(c) == SNK_TYPE_NAME
+              && (self._strNEq(self.sn_sVal(c), self.sn_sLen(c), "f16"c, 3) || self._strNEq(self.sn_sVal(c), self.sn_sLen(c), "bf16"c, 4))) {
+            self._errorNode("f16/bf16 als Elementtyp eines Behaelters oder hinter `^` ist nicht umgesetzt (#2887): nur Variable, Parameter, Rueckgabe und Struct-/Klassenfeld"c, c);
+          }
+          cs += 1;
+        }
+      }
+      i += 1;
+    }
+  }
+
   fn _nlModul(head: int64) {
     var a: int64 := head;
     while (a >= 0) {
@@ -9745,7 +9781,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
         if (si < 0) {
           var tid: int64 := self.ResolveType(i);
           if (self._istSkalarTyp(tid) != 0 && tid != TY_PCHAR) { skalar := 1; }
-          if (tid == TY_FLOAT32 || tid == TY_CHAR) { skalar := 1; }
+          if (tid == TY_FLOAT32 || tid == TY_CHAR || tid == TY_FLOAT16 || tid == TY_BFLOAT16) { skalar := 1; }   // #2887
         } else if (self.SymKind(si) == SYM_ENUM) {
           skalar := 1;
         } else {
@@ -11322,6 +11358,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     if (self._strNEq(nm, nl, "uint16", 6) || self._strNEq(nm, nl, "uint8", 5)) { return 1; }
     if (self._strNEq(nm, nl, "pchar", 5) || self._strNEq(nm, nl, "f64", 3)) { return 1; }
     if (self._strNEq(nm, nl, "f32", 3) || self._strNEq(nm, nl, "char", 4)) { return 1; }
+    if (self._strNEq(nm, nl, "f16", 3) || self._strNEq(nm, nl, "bf16", 4)) { return 1; }   // #2887
     // Kein Typname, aber Teil einer Typschreibweise im Argument
     // (`Box<fn(int64): int64>`, `Box<array>`).
     if (self._strNEq(nm, nl, "fn", 2) || self._strNEq(nm, nl, "method", 6)) { return 1; }
@@ -12460,7 +12497,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       var t: int64 := 0;
       if (self.sn_c0(f) >= 0) { t := self.ResolveType(self.sn_c0(f)); }
       if (t == TY_INT8 || t == TY_UINT8 || t == TY_BOOL || t == TY_CHAR) { bytes += 1; }
-      else if (t == TY_INT16 || t == TY_UINT16) { bytes += 2; }
+      else if (t == TY_INT16 || t == TY_UINT16 || t == TY_FLOAT16 || t == TY_BFLOAT16) { bytes += 2; }
       else if (t == TY_INT32 || t == TY_UINT32 || t == TY_FLOAT32) { bytes += 4; }
       else { bytes += 8; }
       f := self.sn_next(f);
@@ -12593,6 +12630,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
           var eingebaut: int64 := 0;
           if (tid >= TY_BOOL && tid <= TY_FLOAT64) { eingebaut := 1; }
           if (tid == TY_INT32 || tid == TY_FLOAT32 || tid == TY_CHAR) { eingebaut := 1; }
+          if (tid == TY_FLOAT16 || tid == TY_BFLOAT16) { eingebaut := 1; }   // #2887
           if (tid >= TY_INT8 && tid <= TY_UINT64) { eingebaut := 1; }
           if (tid == TY_ARRAY) { eingebaut := 0; }
           if (eingebaut != 0) {
@@ -15018,6 +15056,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self.Pass2(head);
     self.privEnforce := 0;
     self._nlModul(head);                     // #2830
+    self._f16Behaelter();                    // #2887
     self._checkKonstZyklen(head);            // #3537
     self._checkDuplicateFuncs(head);         // #1135
     self._checkLokalGegenImport(head, 0);    // #3256
@@ -15365,6 +15404,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     if t == TY_UINT32   { return "uint32"c; }
     if t == TY_UINT64   { return "uint64"c; }
     if t == TY_FLOAT32  { return "float32"c; }
+    if t == TY_FLOAT16  { return "float16"c; }
+    if t == TY_BFLOAT16 { return "bfloat16"c; }
     if t == TY_CHAR     { return "char"c; }
     if t == TY_FN_PTR   { return "fn_ptr"c; }
     return "?"c;
@@ -15614,7 +15655,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
           if (self._istVoidZiel(wz)) { return; }
           var st: int64 := self.ResolveType(xt);
           if (st == TY_INT8 || st == TY_INT16 || st == TY_INT32 || st == TY_UINT8 || st == TY_UINT16
-              || st == TY_UINT32 || st == TY_BOOL || st == TY_FLOAT32) {
+              || st == TY_UINT32 || st == TY_BOOL || st == TY_FLOAT32 || st == TY_FLOAT16 || st == TY_BFLOAT16) {
             self._errorNode("@x auf einen schmalen Skalar ist kein ^T: der Slot ist 8 Byte breit -- `(@x) as ^T` schreiben, wenn gewollt (#2813)"c, valueNi);
             return;
           }

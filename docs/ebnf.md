@@ -228,6 +228,7 @@ nicht benutzbar.
 | `wraps` | wie `range`, in `dim`/`utype` vor `LO..HI`; setzt zusaetzlich Umlauf | `_isSoftKw(… "wraps")` |
 | `saturates` | in `utype` vor `LO..HI`; klemmt auf die Grenzen | `_isSoftKw(… "saturates")` |
 | `num` | in Typposition innerhalb eines Funktionsrumpfs, sofern die Datei keinen eigenen Typ `num` erklaert (#3648; ausserhalb eines Rumpfs Fehler) | `ParseType`, `_numEnde` |
+| `f16`, `bf16` | in Typposition (Typname; der Parser liest sie als Bezeichner, sema loest sie auf, #2887) | `sema.ResolveType`, `_strNEq(nm, nl, "f16", 3)` |
 | `form` | als **erstes** Token einer Top-Level-Deklaration | `parseDecl`, `k == TK_IDENT && _tokTextEq(… "form")` |
 | `widget` | als erstes Token eines Elements im Rumpf von `form` oder `layout` | `_parseLfdForm` / `_parseLfdLayout` |
 | `layout` | ebenso | ebenso |
@@ -840,6 +841,8 @@ ImplName            = Ident | GenericTypeRef ;       (* #3278, Eintrag der imple
 
 BuiltinType         = "bool"
                     | BaseIntType
+                    | "f16"
+                    | "bf16"
                     | "f32"
                     | "f64"
                     | "pchar"
@@ -853,6 +856,9 @@ BaseIntType         = "int8"  | "i8"
                     | "uint16" | "u16"
                     | "uint32" | "u32"
                     | "uint64" | "u64" ;
+
+(* #2887: `f16` und `bf16` sind weiche Woerter: nur in Typposition ein Typname,
+   sonst gewoehnliche Bezeichner (ein Feld `f16: int64` bleibt gueltig). Siehe 15.3a. *)
 
 (* Beide Schreibweisen sind gueltig und bezeichnen denselben Typ; die kurze
    (`u8`) ist im Bestand die haeufigere. Bis 1.0.11B kannte der Compiler die
@@ -2350,13 +2356,40 @@ f32_to_f16(x: f32): int64        f32_to_bf16(x: f32): int64
 `bits` ist das 16-Bit-Muster in den unteren Bits; das Ergebnis der
 `f32_to_*`-Formen ebenso. Ein f64-Argument wird erst auf f32 und dann auf 16 Bit
 gerundet, beide Male zur naechsten geraden Zahl. NaN bleibt NaN mit seinem
-Vorzeichen und wird still (quiet). Eine Arithmetik in f16/bf16 gibt es nicht,
-und `f16`/`bf16` sind keine Typnamen. Ziele: x86-64, arm64, riscv64 und wasm32, dazu
+Vorzeichen und wird still (quiet). Eine eigene Arithmetik in f16/bf16 gibt es
+nicht. Ziele: x86-64, arm64, riscv64 und wasm32, dazu
 die macOS-, Windows- und Android-Formen von x86-64 und arm64. Gemessen sind
 Linux x86-64, win64 (wine), arm64 und riscv64 (qemu) und wasm32 (node); die
 uebrigen Formen sind angenommen und nicht gemessen. Andere Ziele weisen ab. Auf x86-64 verwendet der Uebersetzer VCVTPH2PS und
 VCVTPS2PH nur unter der Zusage `f16c` (`@cpu` oder `--target-cpu`), sonst
 rechnet er ganzzahlig -- mit denselben Ergebnissen.
+
+**Typ `f16` / `bf16` (#2887 Schritt 2).** `f16` (IEEE binary16) und `bf16`
+(obere Haelfte eines f32) sind Typnamen fuer Variable, Parameter, Rueckgabe und
+Struct-/Klassenfeld. Weiche Woerter: nur in Typposition; `f16` als Feld- oder
+Variablenname bleibt gueltig. Der Typ ist ein *Ablageformat*:
+
+- Im Register, in Locals, Parametern und Rueckgaben steht wie bei `f32` ein
+  double (#1127); Arithmetik und Vergleiche rechnen darauf in f64. Ein Local
+  rundet nicht von selbst.
+- Gerundet wird beim **Ablegen in ein Feld** (zur naechsten geraden Zahl, ueber
+  f32 wie die Builtins) und beim **Cast** `x as f16` / `x as bf16`. Das Lesen
+  eines Feldes weitet auf double.
+- Ein Feld belegt **zwei Byte** im Speicher (Zugriffsbreite 2, im `@packed`-Struct
+  Abstand 2); ausserhalb von `@packed` liegt es wie jedes schmale Feld in einem
+  8-Byte-Platz. `sizeof(f16)` ist 2.
+- Zuweisbar wie `f64`/`f32` (Gleitkommaklasse); `f16` und `bf16` gehen
+  ineinander ohne Cast, der Wert wird beim Ablegen auf das Ziel gerundet.
+  Ein `f32_to_f16`-Ergebnis ist ein *Muster* (int64) und kein f16-Wert.
+- **Abgewiesen** (Meldung nennt #2887, gemessen): f16/bf16 als Element von
+  `array<T>`, `T[]`, `T[N]`, `[N]T`, Map, Set, RingBuffer und hinter `^`, sowie in
+  einer `extern`-Signatur; `parallel Array` kennt nur seine eigenen Elementarten.
+  Dort gaebe es acht statt zwei Byte je Element bzw. keine C-Aufrufkonvention.
+  Als Typargument einer generischen Funktion (`id<f16>(x)`) uebersetzt es und
+  verhaelt sich wie ein Local (double); das ist nicht einzeln gemessen.
+- Gemessen: x86-64 nativ, arm64 und riscv64 unter qemu, wasm32 unter node
+  (`tests/f16_bf16_typ_2887_test.sh`). win64, lyxos und die uebrigen Ziele sind
+  fuer den Typ nicht gemessen.
 
 ---
 
