@@ -4,9 +4,12 @@
 //   v_cos_f64(ein, aus, n)   ebenso cos
 //   v_exp_f64(ein, aus, n)   ebenso exp
 //   v_log_f64(ein, aus, n)   ebenso log (#2901 Stufe 3)
+//   v_tanh_f64(ein, aus, n)  ebenso tanh (MxTanh)
+//   v_atan2_f64(y, x, aus, n)  aus[i] := atan2(y[i], x[i]) (zwei Eingabefelder)
+//   v_pow_f64(x, y, aus, n)    aus[i] := pow(x[i], y[i]) (lmPow)
 //
 // ein/aus sind Adressen von je n f64. Das Ergebnis ist auf jedem Ziel BITGLEICH
-// zur Schleife ueber lmSin/lmCos/lmExp (ENTSCHEIDUNG #2901: kein FMA, also gilt
+// zur Schleife ueber lmSin/lmCos/lmExp/lmLog/MxTanh (ENTSCHEIDUNG #2901: kein FMA, also gilt
 // deren ULP-Schranke unveraendert), auch bei ueberlappenden Feldern.
 //
 // x86-64 und lyxos rechnen je zwei Bahnen gepackt (SSE2, src/backend/vlibm_*.s).
@@ -14,17 +17,19 @@
 // |x| < 1e-150 bei sin/cos; |x| > 708 oder < 2^-52 bei exp); dieses Paar rechnet
 // die skalare Fassung. Auf den uebrigen Zielen liefert der Kern 0, dort ist die
 // ganze Schleife skalar. Der Kern von log haelt auch bei x <= 0, Inf und
-// Subnormalen an.
+// Subnormalen an, der von tanh bei |x| < 1e-8 und > 20.
 unit std.vlibm;
 
 import std.libm;
+import std.mathx;
 
-// op: 0 = sin, 1 = cos, 2 = exp, 3 = log
+// op: 0 = sin, 1 = cos, 2 = exp, 3 = log, 4 = tanh
 fn _vlEins(ein: int64, aus: int64, i: int64, op: int64): void {
   var x: f64 := peekf64(ein + i * 8);
   if (op == 0) { pokef64(aus + i * 8, lmSin(x)); return; }
   if (op == 1) { pokef64(aus + i * 8, lmCos(x)); return; }
   if (op == 2) { pokef64(aus + i * 8, lmExp(x)); return; }
+  if (op == 4) { pokef64(aus + i * 8, MxTanh(x)); return; }
   pokef64(aus + i * 8, lmLog(x));
 }
 
@@ -37,6 +42,7 @@ fn _vlBlock(ein: int64, aus: int64, n: int64, op: int64): void {
     if (!verkettet) {
       if (op == 2) { i := i + v_exp_kern_f64(ein + i * 8, aus + i * 8, n - i); }
       else if (op == 3) { i := i + v_log_kern_f64(ein + i * 8, aus + i * 8, n - i); }
+      else if (op == 4) { i := i + v_tanh_kern_f64(ein + i * 8, aus + i * 8, n - i); }
       else         { i := i + v_trig_kern_f64(ein + i * 8, aus + i * 8, n - i, op); }
     }
     var j: int64 := 0;
@@ -48,3 +54,30 @@ pub fn v_sin_f64(ein: int64, aus: int64, n: int64): void { _vlBlock(ein, aus, n,
 pub fn v_cos_f64(ein: int64, aus: int64, n: int64): void { _vlBlock(ein, aus, n, 1); }
 pub fn v_exp_f64(ein: int64, aus: int64, n: int64): void { _vlBlock(ein, aus, n, 2); }
 pub fn v_log_f64(ein: int64, aus: int64, n: int64): void { _vlBlock(ein, aus, n, 3); }
+pub fn v_tanh_f64(ein: int64, aus: int64, n: int64): void { _vlBlock(ein, aus, n, 4); }
+
+// atan2 ueber zwei Eingabefelder: aus[i] := lmAtan2(y[i], x[i]). Sonderfaelle (0, Inf, NaN,
+// |y/x| > 2^66) haelt der Kern vor dem Paar an (src/backend/vlibm_atan2.s). Liegt aus
+// kurz HINTER y oder x, liest die Schleife ihre eigenen Ergebnisse -- dann nur skalar.
+pub fn v_atan2_f64(y: int64, x: int64, aus: int64, n: int64): void {
+  var i: int64 := 0;
+  var verkettet: bool := (aus > y && aus < y + n * 8) || (aus > x && aus < x + n * 8);
+  while (i < n) {
+    if (!verkettet) { i := i + v_atan2_kern_f64(y + i * 8, x + i * 8, aus + i * 8, n - i); }
+    var j: int64 := 0;
+    while (j < 2 && i < n) { pokef64(aus + i * 8, lmAtan2(peekf64(y + i * 8), peekf64(x + i * 8))); i := i + 1; j := j + 1; }
+  }
+}
+
+// pow ueber zwei Eingabefelder: aus[i] := lmPow(x[i], y[i]). Der Kern (src/backend/vlibm_pow.s)
+// rechnet nur Paare mit x > 0 (normal), x != 1, 2 und y NICHT ganzzahlig in [-64, 64];
+// die Ganzzahlpotenzen (lmPow ueber _powExakt) und alle Sonderfaelle rechnet lmPow.
+pub fn v_pow_f64(x: int64, y: int64, aus: int64, n: int64): void {
+  var i: int64 := 0;
+  var verkettet: bool := (aus > x && aus < x + n * 8) || (aus > y && aus < y + n * 8);
+  while (i < n) {
+    if (!verkettet) { i := i + v_pow_kern_f64(x + i * 8, y + i * 8, aus + i * 8, n - i); }
+    var j: int64 := 0;
+    while (j < 2 && i < n) { pokef64(aus + i * 8, lmPow(peekf64(x + i * 8), peekf64(y + i * 8))); i := i + 1; j := j + 1; }
+  }
+}
