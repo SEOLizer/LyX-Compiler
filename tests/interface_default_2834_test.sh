@@ -159,4 +159,16 @@ weist iface.wcet-signatur "ohne Rumpf" 'type I = interface { @wcet(3) fn B(): in
 weist iface.wcet-rekursion "rekursiv" "$S"'type X = class implements I { @wcet(5) fn B(): int64 { return 1; } };\ntype R = class { @wcet(5) fn B(): int64 { return self.B(); } };\n@wcet(50)\nfn f(r: R): int64 { return r.B(); }\nfn main(): int64 { return 0; }\n'
 printf 'unit w;\npub type Q = class { fn B(): int64 { return 1; } };\n' > "$TMP/w.lyx"
 weist iface.wcet-import "importierten Unit" 'import w;\n'"$S$X"'@wcet(10)\nfn f(q: Q): int64 { return q.B(); }\nfn main(): int64 { return 0; }\n'
+# Abstrakte Methode MIT Elternklasse: die Kette wird gelesen (lokal am Knoten,
+# importiert ueber mthTab). Fehlt sie in der ganzen Kette: laut; liefert sie
+# ein Vorfahr: laeuft und trifft dessen Fassung. Davor war das eine Fehlstelle
+# (importiertes Interface: stuerzte ab) bzw. falsch abgewiesen (lokales).
+printf 'unit k;\npub type J = interface { fn M(): int64; };\npub type P = class { fn y(): int64 { return 0; } };\npub type Q = class { fn M(): int64 { return 5; } };\n' > "$TMP/k.lyx"
+weist iface.eltern-importiert-fehlt "class missing interface method 'M'" 'import k;\ntype Z = class extends P implements J { fn x(): int64 { return 1; } };\nfn main(): int64 { var i: J := new Z(); return i.M(); }\n'
+weist iface.eltern-lokal-ueber-import-fehlt "class missing interface method 'M'" 'import k;\ntype L = class { fn y(): int64 { return 0; } };\ntype Z = class extends L implements J { fn x(): int64 { return 1; } };\nfn main(): int64 { var i: J := new Z(); return i.M(); }\n'
+weist iface.eltern-lokal-fehlt "class missing interface method 'M'" 'type J = interface { fn M(): int64; };\ntype L = class { fn y(): int64 { return 0; } };\ntype Z = class extends L implements J { fn x(): int64 { return 1; } };\nfn main(): int64 { return 0; }\n'
+for z in x86_64 arm64 riscv; do
+  lauf "iface.eltern-importiert-liefert.$z" 5 $z 'import k;\ntype Z = class extends Q implements J { fn x(): int64 { return 1; } };\nfn main(): int64 { var i: J := new Z(); return i.M(); }\n'
+  lauf "iface.eltern-lokal-liefert.$z" 4 $z 'type J = interface { fn M(): int64; };\ntype L = class { fn M(): int64 { return 4; } };\ntype Z = class extends L { fn x(): int64 { return 1; } };\ntype W = class extends Z implements J { fn x2(): int64 { return 1; } };\nfn main(): int64 { var i: J := new W(); return i.M(); }\n'
+done
 exit $FAIL
