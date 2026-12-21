@@ -105,10 +105,10 @@ vergleiche() { # name [Zielflags]; uebersetzt, fuehrt aus, vergleicht mit soll
   if ! "$LYXC" "$TMP/k.lyx" --std-path="$ROOT" "$@" -o "$TMP/k_$n" >"$TMP/k_$n.log" 2>&1; then no "typ.gueltig.$n uebersetzt nicht"; sed -n 1,5p "$TMP/k_$n.log"; return; fi
   case $n in
     x86)     "$TMP/k_x86" > "$TMP/o_$n.txt" 2>&1 ;;
-    arm64)   [ -n "$QEMU_ARM64" ] || { no "typ.gueltig.$n: qemu-aarch64 fehlt"; return; }
-             "$QEMU_ARM64" "$TMP/k_arm64" > "$TMP/o_$n.txt" 2>&1 ;;
-    riscv64) [ -n "$QEMU_RISCV64" ] || { no "typ.gueltig.$n: qemu-riscv64 fehlt"; return; }
-             "$QEMU_RISCV64" "$TMP/k_riscv64" > "$TMP/o_$n.txt" 2>&1 ;;
+    arm64)   [ "${QEMU_ARM64:-qemu-fehlt}" != qemu-fehlt ] || { no "typ.gueltig.$n: qemu-aarch64 fehlt"; return; }
+             "${QEMU_ARM64:-qemu-fehlt}" "$TMP/k_arm64" > "$TMP/o_$n.txt" 2>&1 ;;
+    riscv64) [ "${QEMU_RISCV64:-qemu-fehlt}" != qemu-fehlt ] || { no "typ.gueltig.$n: qemu-riscv64 fehlt"; return; }
+             "${QEMU_RISCV64:-qemu-fehlt}" "$TMP/k_riscv64" > "$TMP/o_$n.txt" 2>&1 ;;
   esac
   if cmp -s "$TMP/o_$n.txt" "$TMP/soll.txt"; then ok "typ.gueltig.$n: 23 Eingaben x 12 Werte gleich der Python-Rechnung"; else no "typ.gueltig.$n weicht ab"; diff "$TMP/o_$n.txt" "$TMP/soll.txt" | head -8; fi
 }
