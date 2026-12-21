@@ -148,7 +148,7 @@ fi
 # Die elf relokationspflichtigen muessen in _irUebernehmeLyu auch VORKOMMEN.
 # Sonst steht die Tabelle richtig da und der Code tut es nicht.
 fehlend=""
-while read -r op klasse; do
+while read -r op klasse _rest; do
     case "$klasse" in
         -|"") continue ;;
     esac
