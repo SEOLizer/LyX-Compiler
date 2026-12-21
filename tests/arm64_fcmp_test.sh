@@ -75,13 +75,14 @@ einzeln "#1339: a != b -> FCMP + CSET ne"  "!=" 0
 # Gegenprobe: der GANZZAHLvergleich benutzt weiterhin SUBS und die
 # vorzeichenbehafteten Bedingungen — die neue Familie darf ihn nicht verdraengen.
 cat > "$TMP/i.lyx" <<'EOF'
-fn main(): int64 {
-  var a: int64 := 2;
-  var b: int64 := 4;
+fn kleiner(a: int64, b: int64): int64 {
   if (a < b) { return 1; }
   return 0;
 }
+fn main(): int64 { return kleiner(2, 4); }
 EOF
+# a und b sind Parameter: mit Konstanten in Variablen faltet SCCP (#3153) den
+# Vergleich weg, und es gaebe nichts mehr zu messen.
 if "$LYXC" --std-path="$ROOT" "$TMP/i.lyx" --target=arm64 -o "$TMP/i.bin" >/dev/null 2>&1; then
   erg="$(python3 -c "
 import struct,sys

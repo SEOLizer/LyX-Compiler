@@ -33,7 +33,8 @@ PASS=0; FAIL=0
 ok() { echo "PASS $1"; PASS=$((PASS+1)); }
 no() { echo "FAIL $1: $2"; FAIL=$((FAIL+1)); }
 
-printf 'fn main(): int64 { var a: int64 := 10; var b: int64 := 2; return a / b; }\n' > "$TMP/div.lyx"
+# Operanden als Parameter: mit Konstanten faltet SCCP (#3153) die Division weg.
+printf 'fn d(a: int64, b: int64): int64 { return a / b; }\nfn main(): int64 { return d(10, 2); }\n' > "$TMP/div.lyx"
 
 # ===========================================================================
 # Division uebersetzt wieder — auf den Zielen, die eine gepruefte Kodierung haben
