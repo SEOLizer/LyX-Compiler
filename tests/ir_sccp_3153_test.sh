@@ -344,5 +344,24 @@ for Z in arm64 riscv64 lyxos wasm32; do
   [ "$d" = 0 ] && ok "$Z Abzug: x/0 im toten Zweig weg" || no "$Z Abzug x/0" "irDiv=$d"
 done
 
+# ------------------------------------------- 32-Bit-Ziele: SCCP bleibt aus
+# arm-cm und xtensa rechnen in 32 Bit; `2147483647 + 1` ist dort negativ. Der
+# Optimierer rechnet in 64 Bit und darf deshalb nichts entscheiden.
+Q_W32='fn t(): int64 {
+  var a: int64 := 2147483647;
+  a := a + 1;
+  if (a < 0) { return 1; }
+  return 2;
+}
+fn main(): int64 { return t(); }'
+printf '%s\n' "$Q_W32" > "$TMP/w32.lyx"
+for Z in arm_cm esp32; do
+  c="$(zaehleIR w32 $Z t 'irCmp')"
+  [ "$c" -gt 0 ] && ok "$Z: SCCP aus, der Vergleich bleibt (irCmp=$c)" || no "$Z 32-Bit" "irCmp=$c, der Vergleich wurde mit 64-Bit-Rechnung entschieden"
+done
+printf '%s\n' "$Q_W32" > "$TMP/w32.lyx"
+c="$(zaehleIR w32 arm64 t 'irCmp')"
+[ "$c" = 0 ] && ok "arm64 (64 Bit): derselbe Text wird gefaltet" || no "arm64 w32" "irCmp=$c"
+
 echo "== $PASS PASS, $FAIL FAIL"
 [ "$FAIL" = 0 ]
