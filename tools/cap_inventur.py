@@ -50,6 +50,9 @@ class Registry:
             keys = re.findall(r'_pathEqN\("(\w+)"c', block)
             for c in re.findall(r"CAP_\w+", bed):
                 self.argNamen[c] = keys
+        # #3818: audit_cap_name (src/tooling/audit.lyx) ist eine eigene Aufzaehlung; was dort
+        # fehlt, steht im Sicherheitsbericht als "unknown".
+        self.audit = {int(i): n for i, n in re.findall(r'capId == (\d+)\s*\{ return "([^"]+)"c;', rumpf(lies("src/tooling/audit.lyx"), "fn audit_cap_name"))}
         scv = {n: int(v) for n, v in re.findall(r"^con (SC_CAP_\w+):\s*int64\s*:=\s*(\d+);", sc, re.M)}
         self.seccomp = {n: scv.get(c) for n, c in re.findall(r'sc_path_eq\("([^"]+)"c,\s*path, len\)\s*\{ return (SC_CAP_\w+);', sc)}
 
@@ -68,6 +71,8 @@ class Registry:
                 f.append(("ohne-lookup", n, "LookupId bildet den Namen nicht auf %s ab" % c))
             if self.seccomp.get(n) != i:
                 f.append(("ohne-seccomp-name", n, "seccomp_cap_id_from_path liefert %s statt %d" % (self.seccomp.get(n), i)))
+            if self.audit.get(i) != n:
+                f.append(("ohne-auditname", n, "audit_cap_name liefert %s statt %s (Bericht zeigt unknown)" % (self.audit.get(i), n)))
             if c not in self.resolve:
                 f.append(("ohne-resolve", n, "ResolveById hat keinen Zweig (Audit zeigt keine Syscalls)"))
         for c in self.mitArgs ^ set(self.argNamen):
