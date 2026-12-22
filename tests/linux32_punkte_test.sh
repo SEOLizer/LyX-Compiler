@@ -112,15 +112,16 @@ for tg in linux linux-i386 linux-arm32; do
   fi
 done
 
-# 4. Nicht umgesetztes Builtin (Random, Id 4): auf x86-64 da, auf 15 und 16 laut abgewiesen.
-printf 'fn main(): int64 {\n  var t: int64 := Random();\n  return t - t;\n}\n' > "$TMP/bi.lyx"
+# 4. Nicht umgesetztes Builtin (PrintFloat, Id 9): auf x86-64 da, auf 15 und 16 laut abgewiesen.
+# (Bis 1.3.11D stand hier Random, Id 4 -- seit #3888 senkt der Lowerer es, die Luecke war zu.)
+printf 'fn main(): int64 {\n  PrintFloat(1.5);\n  return 0;\n}\n' > "$TMP/bi.lyx"
 for tg in linux linux-i386 linux-arm32; do
   ( ulimit -v 4000000; "$LYXC" --std-path="$ROOT" --target="$tg" "$TMP/bi.lyx" -o "$TMP/bi.$tg" ) >"$TMP/bi.$tg.log" 2>&1; rc=$?
   if [ "$tg" = "linux" ]; then
-    [ "$rc" -eq 0 ] && ok "Builtin x86-64: Random uebersetzt (Gegenprobe)" || nok "Builtin x86-64: rc $rc"
+    [ "$rc" -eq 0 ] && ok "Builtin x86-64: PrintFloat uebersetzt (Gegenprobe)" || nok "Builtin x86-64: rc $rc"
   else
-    if [ "$rc" -ne 0 ] && grep -q "Builtin 4 ist fuer dieses Ziel noch nicht umgesetzt" "$TMP/bi.$tg.log"; then
-      ok "Builtin $tg: Random (4) laut abgewiesen"
+    if [ "$rc" -ne 0 ] && grep -q "Builtin 9 ist fuer dieses Ziel noch nicht umgesetzt" "$TMP/bi.$tg.log"; then
+      ok "Builtin $tg: PrintFloat (9) laut abgewiesen"
     else nok "Builtin $tg: rc $rc"; fi
   fi
 done
