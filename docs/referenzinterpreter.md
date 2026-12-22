@@ -136,6 +136,11 @@ Eine Methode ohne `virtual`/`override`/`abstract` bindet nach dem statischen
 Typ. Nicht umgesetzt (rc 120): `implements`, Interfaces, `static`, Attribute an
 Methoden, Operatormethoden (`Add`, `Eq` ...), generische Klassen, Klassenwert
 ohne Startwert (x86-64 legt ein Objekt an, arm64 setzt null).
+| 3 defer | `defer f(args);` am Blockende, LIFO, Argumente bei der Anmeldung ausgewertet, auch bei `return`, `break`, `continue` | 74 |
+
+Nicht umgesetzt (rc 120): `defer` mit Block oder Methodenaufruf; `exit`,
+Abbruch (`panic`, `assert`, Laufzeitprüfung) bei angemeldetem `defer`, weil
+keine Quelle festlegt, ob sie dann laufen.
 
 `alloc` und `free` sind keine Builtins, sondern Funktionen aus `std.alloc`; sie
 folgen mit dem Schritt "Module". `==` auf `pchar` bleibt rc 120: keine Quelle

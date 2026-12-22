@@ -75,7 +75,24 @@ var tdAnz: int64;
 var gTyp: int64;        // statischer Typ des zuletzt ausgewerteten Ausdrucks
 var gSig: int64;
 var gSelfKlasse: int64;
-   // Klasse, deren Methode gerade laeuft (fuer super)
+
+// defer (ebnf.md §12 DeferStmt): Anmeldung merkt die Anweisung und wertet die
+// Argumente des Aufrufs SOFORT aus; am Blockende laufen sie in LIFO-Reihenfolge.
+con LR_MAXDEFER: int64 := 256;
+con LR_MAXVORAB: int64 := 16;
+var dfStmt: int64[256];
+var dfErst: int64[256];   // erster Eintrag in vorN/vorW/vorT
+var dfZahl: int64[256];
+var dfAnz: int64;
+var vorN: int64[4096];
+var vorW: int64[4096];
+var vorT: int64[4096];
+var vorAnz: int64;
+// Tabelle fuer den Ablauf eines angemeldeten Aufrufs: Argumentknoten -> Wert (einmalig)
+var tabN: int64[16];
+var tabW: int64[16];
+var tabT: int64[16];
+var tabAnz: int64;   // Klasse, deren Methode gerade laeuft (fuer super)
 var gRet: int64;
 var gRetTyp: int64;
 var gTiefe: int64;
@@ -112,10 +129,15 @@ fn nicht(was: pchar, n: int64) {
   exit(LR_RC_NICHT);
 }
 fn abbruch(meldung: pchar) {
+  // ob angemeldete defer bei einem Abbruch laufen, legt keine Quelle fest
+  if (dfAnz > 0) { nicht("Abbruch bei angemeldeten defer"c, -1); }
   EPrintStr(meldung);
   exit(1);
 }
-fn sigfpe() { exit(136); }
+fn sigfpe() {
+  if (dfAnz > 0) { nicht("Abbruch bei angemeldeten defer"c, -1); }
+  exit(136);
+}
 
 fn frontendAb() {
   EPrintStr("lyxref: Frontend lehnt ab\n"c);
@@ -858,7 +880,11 @@ fn aufruf(n: int64): int64 {
       if (!istName(n, "Print"c)) { PrintStr("\n"c); }
       gTyp := LR_TY_VOID; return 0;
     }
-    if (istName(n, "exit"c)) { exit(einArg(n) & 255); }
+    if (istName(n, "exit"c)) {
+      var xc: int64 := einArg(n);
+      if (dfAnz > 0) { nicht("exit bei angemeldeten defer"c, n); }
+      exit(xc & 255);
+    }
     var sb: int64 := speicherBuiltin(n);
     if (gBehandelt != 0) { return sb; }
     nicht("Builtin oder importierte Funktion"c, n);
@@ -931,6 +957,18 @@ fn fnAufruf(fd: int64, a0: int64, n: int64, selbst: int64, selbstTyp: int64): in
 
 fn werte(n: int64): int64 {
   if (n < 0) { nicht("fehlender Ausdruck"c, -1); }
+  if (tabAnz > 0) {
+    var ti: int64 := 0;
+    while (ti < tabAnz) {
+      if (tabN[ti] == n) {
+        var tw: int64 := tabW[ti];
+        gTyp := tabT[ti];
+        tabN[ti] := -1;
+        return tw;
+      }
+      ti := ti + 1;
+    }
+  }
   var k: int64 := art(n);
   if (k == NK_LIT_INT)  { gTyp := LR_TY_I64; return iv(n); }
   if (k == NK_LIT_BOOL) { gTyp := LR_TY_BOOL; return iv(n); }
@@ -989,6 +1027,61 @@ fn bedingung(n: int64): bool {
   var v: int64 := werte(n);
   if (gTyp != LR_TY_BOOL && !istGanz(gTyp)) { nicht("Bedingung dieses Typs"c, n); }
   return v != 0;
+}
+
+// ── defer ────────────────────────────────────────────────────────────────
+fn meldeDefer(n: int64) {
+  var st: int64 := c0(n);
+  if (st < 0 || art(st) != NK_EXPR_STMT) { nicht("defer mit anderer Anweisung als einem Aufruf"c, n); }
+  var call: int64 := c0(st);
+  if (art(call) != NK_CALL || iv(call) != 0) { nicht("defer mit anderem Ausdruck als einem Aufruf"c, n); }
+  if (dfAnz >= LR_MAXDEFER) { nicht("zu viele angemeldete defer"c, n); }
+  dfStmt[dfAnz] := st;
+  dfErst[dfAnz] := vorAnz;
+  var a: int64 := c0(call);
+  var z: int64 := 0;
+  while (a >= 0) {
+    if (vorAnz >= 4096 || z >= LR_MAXVORAB) { nicht("zu viele Argumente in defer"c, n); }
+    if (art(a) == NK_NAMED_ARG) { nicht("benanntes Argument in defer"c, n); }
+    vorW[vorAnz] := werte(a);
+    vorT[vorAnz] := gTyp;
+    vorN[vorAnz] := a;
+    vorAnz := vorAnz + 1;
+    z := z + 1;
+    a := nachf(a);
+  }
+  dfZahl[dfAnz] := z;
+  dfAnz := dfAnz + 1;
+}
+
+// Angemeldete defer ab Marke rueckwaerts ausfuehren. Ergebnis, Signal und
+// Ausdruckstyp der laufenden Funktion bleiben unberuehrt.
+fn laufeDefer(marke: int64) {
+  var altSig: int64 := gSig;
+  var altRet: int64 := gRet;
+  var altTyp: int64 := gTyp;
+  var altRetTyp: int64 := gRetTyp;
+  gSig := 0;
+  while (dfAnz > marke) {
+    dfAnz := dfAnz - 1;
+    var i: int64 := dfAnz;
+    var j: int64 := 0;
+    tabAnz := dfZahl[i];
+    while (j < tabAnz) {
+      tabN[j] := vorN[dfErst[i] + j];
+      tabW[j] := vorW[dfErst[i] + j];
+      tabT[j] := vorT[dfErst[i] + j];
+      j := j + 1;
+    }
+    vorAnz := dfErst[i];
+    fuehre(dfStmt[i]);
+    tabAnz := 0;
+    if (gSig != 0) { nicht("break/continue/return im angemeldeten Aufruf"c, dfStmt[i]); }
+  }
+  gSig := altSig;
+  gRet := altRet;
+  gTyp := altTyp;
+  gRetTyp := altRetTyp;
 }
 
 // ── Anweisungen ──────────────────────────────────────────────────────────
@@ -1133,11 +1226,14 @@ fn fuehre(n: int64) {
   var k: int64 := art(n);
   if (k == NK_BLOCK) {
     var marke: int64 := symAnz;
+    var dmarke: int64 := dfAnz;
     var s: int64 := c0(n);
     while (s >= 0 && gSig == 0) { fuehre(s); s := nachf(s); }
+    if (dfAnz > dmarke) { laufeDefer(dmarke); }
     symAnz := marke;
     return;
   }
+  if (k == NK_DEFER) { meldeDefer(n); return; }
   if (k == NK_VAR_DECL || k == NK_CON_DECL) { deklariere(n); return; }
   if (k == NK_ASSIGN) { zuweisen(n); return; }
   if (k == NK_EXPR_STMT) { werte(c0(n)); return; }
