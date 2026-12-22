@@ -215,7 +215,8 @@ fn flach(): int64 { return tief(); }
 fn main(): int64 { return flach(); }' "Aufrufkette belegt"
 
 # Die Zahl muss stimmen, nicht nur die Meldung erscheinen: der eigene Rahmen
-# von `flach` (16, Mindestgroesse) plus der von `tief` (112) sind 128. Ohne
+# von `flach` (16, Mindestgroesse) plus der von `tief` (112) sind 128, dazu je Aufruf
+# Ruecksprungadresse und rbp (16, #3820): 160. Ohne
 # diese Pruefung waere der Test auch von einer erfundenen Summe erfuellt.
 uebersetze 'unit main;
 fn tief(): int64 {
@@ -227,8 +228,8 @@ fn tief(): int64 {
 @stack_limit(64)
 fn flach(): int64 { return tief(); }
 fn main(): int64 { return flach(); }'
-if grep -q "Aufrufkette belegt 128 Byte" "$TMP/ub.log"; then
-  echo "PASS die gemeldete Summe ist die gerechnete (16 + 112)"; PASS=$((PASS+1))
+if grep -q "Aufrufkette belegt 160 Byte" "$TMP/ub.log"; then
+  echo "PASS die gemeldete Summe ist die gerechnete (16 + 112 + 2 * 16)"; PASS=$((PASS+1))
 else
   echo "FAIL die gemeldete Summe ist die gerechnete: $(grep -i "Aufrufkette" "$TMP/ub.log" | head -1)"; FAIL=$((FAIL+1))
 fi
