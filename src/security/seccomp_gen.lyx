@@ -255,6 +255,8 @@ con SC_SYS_RMDIR:         int64 := 84;
 // emittiert aber die direkten — mkdir(83), unlink(87), rename(82) starben
 // deshalb mit SIGSYS, obwohl die passende Capability gewaehrt war.
 con SC_SYS_RENAME:        int64 := 82;
+con SC_SYS_SYMLINK:       int64 := 88;    // #3817
+con SC_SYS_SYMLINKAT:     int64 := 266;   // #3817
 con SC_SYS_MKDIR:         int64 := 83;
 con SC_SYS_CREAT:         int64 := 85;
 con SC_SYS_UNLINK:        int64 := 87;
@@ -344,6 +346,9 @@ con SC_CAP_FS_PERM:             int64 := 30;   // #1188
 // ergaenzt sie dort auch.
 con SC_CAP_AUDIO_PLAY:          int64 := 36;   // #1873
 con SC_CAP_UI_NOTIFY:           int64 := 51;   // #1912 — nur LyxOS, siehe unten
+con SC_CAP_KI_EMBED:            int64 := 33;   // #3818 — nur LyxOS (CAPS-Bit), kein Linux-Syscall
+con SC_CAP_KI_GRAPH:            int64 := 34;   // #3818 — dito
+con SC_CAP_AUDIO_MIC:           int64 := 35;   // #3818 — dito
 con SC_CAP_IO_WAIT:             int64 := 37;   // #1868
 con SC_CAP_IO_FD:               int64 := 38;   // #1869
 con SC_CAP_SYSTEM_TTY:          int64 := 39;   // #1867
@@ -368,6 +373,8 @@ con SC_CAP_SYSTEM_UNSAFE_FMT:   int64 := 6;    // #1875
 
 // O_WRONLY=1, O_RDWR=2 — Maskierung für openat-Argument-Filter
 con SC_O_WRITE_MASK: int64 := 3;
+con SC_O_WRITE_BITS:  int64 := 515;       // #3816: O_ACCMODE (3) | O_TRUNC (0x200)
+con SC_O_CREATE_BITS: int64 := 4194368;   // #3816: O_CREAT (0x40) | __O_TMPFILE (0x400000)
 
 // AF_INET=2, AF_INET6=10, AF_UNIX=1
 con SC_AF_INET:  int64 := 2;
@@ -406,6 +413,11 @@ pub fn seccomp_cap_id_from_path(path: pchar, len: int64): int64 {
   if sc_path_eq("fs.meta"c,                     path, len) { return SC_CAP_FS_META; }
   if sc_path_eq("fs.perm"c,                     path, len) { return SC_CAP_FS_PERM; }   // #1188
   if sc_path_eq("audio.play"c,                  path, len) { return SC_CAP_AUDIO_PLAY; }  // #1873
+  // #3818: ki.embed, ki.graph, audio.mic fehlten hier, obwohl LookupId sie kennt.
+  // Wie audio.play und ui.notify geben sie keinen Linux-Syscall frei.
+  if sc_path_eq("ki.embed"c,                    path, len) { return SC_CAP_KI_EMBED; }
+  if sc_path_eq("ki.graph"c,                    path, len) { return SC_CAP_KI_GRAPH; }
+  if sc_path_eq("audio.mic"c,                   path, len) { return SC_CAP_AUDIO_MIC; }
   // #1912: `ui.notify` ist ein gueltiger Name — der Filter kennt ihn, gibt
   // aber KEINEN Syscall frei. Auf Linux gibt es keinen Aufruf fuer
   // systemweite Meldungen; die Wirkung entsteht allein aus dem CAPS-Bit im
@@ -629,27 +641,38 @@ pub fn seccomp_build_filter(capBuf: int64, capCount: int64, bpfBuf: int64): int6
   var hasWrite:  bool := sc_has_cap(capBuf, capCount, SC_CAP_FS_WRITE);
   var hasCreate: bool := sc_has_cap(capBuf, capCount, SC_CAP_FS_CREATE);
 
-  if hasWrite || hasCreate {
-    // Beliebige open/openat-Flags erlaubt
-    n := sc_allow_nr(bpfBuf, n, SC_SYS_OPEN);    // SYS_open = 2
-    n := sc_allow_nr(bpfBuf, n, SC_SYS_OPENAT);  // SYS_openat = 257
-  } else if hasRead {
-    // Nur O_RDONLY (flags & 3 == 0) erlaubt für open() und openat()
-    // open(): flags ist args[1] (offset 24); openat(): flags ist args[2] (offset 32)
-    // --- open() O_RDONLY Filter (5 Befehle + NR-Reload) ---
-    sc_emit(bpfBuf, n, SC_JMP_JEQ_K, 0, 4, SC_SYS_OPEN); n := n + 1;
-    sc_emit(bpfBuf, n, SC_LD_ABS_W, 0, 0, SC_OFF_ARG1); n := n + 1;  // flags = args[1]
-    sc_emit(bpfBuf, n, SC_ALU_AND_K, 0, 0, SC_O_WRITE_MASK); n := n + 1;
-    sc_emit(bpfBuf, n, SC_JMP_JEQ_K, 0, 1, 0); n := n + 1;
-    sc_emit(bpfBuf, n, SC_RET_K, 0, 0, SC_ALLOW); n := n + 1;
-    sc_emit(bpfBuf, n, SC_LD_ABS_W, 0, 0, SC_OFF_NR); n := n + 1;
-    // --- openat() O_RDONLY Filter (5 Befehle + NR-Reload) ---
-    sc_emit(bpfBuf, n, SC_JMP_JEQ_K, 0, 4, SC_SYS_OPENAT); n := n + 1;
-    sc_emit(bpfBuf, n, SC_LD_ABS_W, 0, 0, SC_OFF_ARG2); n := n + 1;  // flags = args[2]
-    sc_emit(bpfBuf, n, SC_ALU_AND_K, 0, 0, SC_O_WRITE_MASK); n := n + 1;
-    sc_emit(bpfBuf, n, SC_JMP_JEQ_K, 0, 1, 0); n := n + 1;
-    sc_emit(bpfBuf, n, SC_RET_K, 0, 0, SC_ALLOW); n := n + 1;
-    sc_emit(bpfBuf, n, SC_LD_ABS_W, 0, 0, SC_OFF_NR); n := n + 1;
+  // #3816: open/openat nach den Flags, die zur Capability gehoeren. Bis dahin
+  // gab jede der beiden Capabilities fs.write und fs.create ALLE Flags frei
+  // (fs.create allein erlaubte also O_WRONLY|O_TRUNC auf eine bestehende Datei,
+  // fs.write allein O_CREAT) und fs.read liess O_CREAT/O_TRUNC durch.
+  //   Schreibzugriff (O_WRONLY/O_RDWR, O_TRUNC)  -> fs.write
+  //   Anlegen (O_CREAT, O_TMPFILE)               -> fs.create
+  // Was keine der vorhandenen Capabilities deckt, steht in openMask und muss
+  // im Flag-Wort NULL sein. Landlock begrenzt dasselbe noch einmal am Pfad.
+  var openMask: int64 := 0;
+  if !hasWrite  { openMask := openMask | SC_O_WRITE_BITS; }
+  if !hasCreate { openMask := openMask | SC_O_CREATE_BITS; }
+  if hasRead || hasWrite || hasCreate {
+    if openMask == 0 {
+      n := sc_allow_nr(bpfBuf, n, SC_SYS_OPEN);    // SYS_open = 2
+      n := sc_allow_nr(bpfBuf, n, SC_SYS_OPENAT);  // SYS_openat = 257
+    } else {
+      // open(): flags ist args[1]; openat(): flags ist args[2]
+      // --- open() Flag-Filter (5 Befehle + NR-Reload) ---
+      sc_emit(bpfBuf, n, SC_JMP_JEQ_K, 0, 4, SC_SYS_OPEN); n := n + 1;
+      sc_emit(bpfBuf, n, SC_LD_ABS_W, 0, 0, SC_OFF_ARG1); n := n + 1;
+      sc_emit(bpfBuf, n, SC_ALU_AND_K, 0, 0, openMask); n := n + 1;
+      sc_emit(bpfBuf, n, SC_JMP_JEQ_K, 0, 1, 0); n := n + 1;
+      sc_emit(bpfBuf, n, SC_RET_K, 0, 0, SC_ALLOW); n := n + 1;
+      sc_emit(bpfBuf, n, SC_LD_ABS_W, 0, 0, SC_OFF_NR); n := n + 1;
+      // --- openat() Flag-Filter (5 Befehle + NR-Reload) ---
+      sc_emit(bpfBuf, n, SC_JMP_JEQ_K, 0, 4, SC_SYS_OPENAT); n := n + 1;
+      sc_emit(bpfBuf, n, SC_LD_ABS_W, 0, 0, SC_OFF_ARG2); n := n + 1;
+      sc_emit(bpfBuf, n, SC_ALU_AND_K, 0, 0, openMask); n := n + 1;
+      sc_emit(bpfBuf, n, SC_JMP_JEQ_K, 0, 1, 0); n := n + 1;
+      sc_emit(bpfBuf, n, SC_RET_K, 0, 0, SC_ALLOW); n := n + 1;
+      sc_emit(bpfBuf, n, SC_LD_ABS_W, 0, 0, SC_OFF_NR); n := n + 1;
+    }
   }
 
   // #1276: fcntl fehlte vollstaendig. Eine gehaertete std.db.sqlite starb
@@ -692,6 +715,10 @@ pub fn seccomp_build_filter(capBuf: int64, capCount: int64, bpfBuf: int64): int6
     n := sc_allow_nr(bpfBuf, n, SC_SYS_MKDIR);
     n := sc_allow_nr(bpfBuf, n, SC_SYS_MKDIRAT);
     n := sc_allow_nr(bpfBuf, n, SC_SYS_CREAT);
+    // #3817: einen Verweis anlegen ist Anlegen (wie mkdir). std.fs.Symlink
+    // starb unter jeder Capability-Menge mit SIGSYS.
+    n := sc_allow_nr(bpfBuf, n, SC_SYS_SYMLINK);
+    n := sc_allow_nr(bpfBuf, n, SC_SYS_SYMLINKAT);
   }
 
   if sc_has_cap(capBuf, capCount, SC_CAP_FS_DELETE) {

@@ -590,6 +590,8 @@ fn _irParseOderCache(p: Parser, src: pchar, nm: pchar, nl: int64): int64 {
 // Aufrufstelle ein weiterer Parameter dazukaeme. lyxc setzt sie vor dem
 // Senken.
 var _irCpuMaske: int64 := 0;
+// #3837: Schreib-Builtin der Textausgabe (1 = stdout, 13 = stderr); das Print-Lowering setzt es je Aufruf, _pbText liest es.
+var _irPbId: int64 := 1;
 
 // #3334, #3338: LyxOS hat keine POSIX-Rechte und kein fork/exec/wait. chmod/chown
 // liefern dort 0, sys_fork/sys_execve/sys_wait4 -1 (dokumentierter Vertrag,
@@ -3429,7 +3431,9 @@ self.irAliasRuf := 0;
     self.irAddInstrDirect(IRO_CONST_INT, l, -1, -1, len);
     self.irAddInstrDirect(IRO_STORE_LOCAL, 1, l, -1, 0);
     var d: int64 := self.allocTemp();
-    self.irAddInstrDirect(IRO_CALL_BUILTIN, d, -1, -1, 1);
+    // stdout (1) oder stderr (13) -- als Zahl im Aufruf, nicht als Variable (builtin_id_test erhebt sie so)
+    if _irPbId == 13 { self.irAddInstrDirect(IRO_CALL_BUILTIN, d, -1, -1, 13); }
+    else { self.irAddInstrDirect(IRO_CALL_BUILTIN, d, -1, -1, 1); }
   }
   
   // ------------------------------------------------------------------
@@ -5667,7 +5671,7 @@ self.irAliasRuf := 0;
       var nl: int64 := peek64(lc);
       free(lc, 8);
       if self._findLocalSlot(np, nl) < 0 && self._findFuncByName(np, nl) >= 0 { return; }
-    } else if k != NK_FIELD && k != NK_INDEX { return; }
+    } else if k == NK_LIT_INT || k == NK_LIT_NULL { return; }   // #3809: wie cg_cbPruefeWert (x86) -- die beiden muessen uebereinstimmen
     EPrintStrLn("codegen error: Funktions-Variable oder -Feld an einem fn(...)-Parameter einer extern-Funktion (Gleitkomma oder Struct) ist nicht umgesetzt (#3793); Funktionsnamen uebergeben oder den Parameter als int64 deklarieren");
     exit(1);
   }
@@ -5690,7 +5694,8 @@ self.irAliasRuf := 0;
         var wort: bool := (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95;
         if !wort {
           var w: pchar := (p + a) as pchar;
-          if z > a && (self.seq(w, z - a, "f64", 3) || self.seq(w, z - a, "f32", 3)
+          // #3809: auch ein Gleitkomma-ALIAS (`type fl = f64`) -- wie cg_abiArt/cg_isFloatTypeName auf x86.
+          if z > a && (self._istGleitTypName(w, z - a) != 0
                        || self._wertStructBytesName(w, z - a) > 0) { m := m | (1 << i); }
           a := z + 1;
         }
@@ -7435,13 +7440,29 @@ self.irAliasRuf := 0;
     // stuende bei einem unentscheidbaren dritten Argument schon die Haelfte des
     // Textes da, wenn der Abbruch kommt: eine halbe Zeile ist schlimmer als
     // keine, weil sie wie eine Ausgabe aussieht.
-    if ((self.seq(fname, fnlen, "PrintLn", 7) || self.seq(fname, fnlen, "Print", 5)) && arg0 >= 0) {
+    // #3837: EPrint/EPrintLn mit beliebigen Argumenten gehen denselben Weg nach
+    // fd 2 (Schreib-Builtin 13 statt 1, Zahlen ueber IntToStr). Vorher wurde
+    // `EPrint(5)` als Zeiger gelesen (SIGSEGV) und `EPrintLn(7)` gab nichts aus.
+    // x86-64: cg_genPrintMulti(argNode, addNl, 1) -- dieselbe Auswahl der Art.
+    var pnErr: int64 := 0;
+    var pnForceB: int64 := 0;   // EPrintBool: das Argument gilt als bool, ohne Zeilenende (wie x86)
+    if ((self.seq(fname, fnlen, "EPrintLn", 8) || self.seq(fname, fnlen, "EPrint", 6) || self.seq(fname, fnlen, "EPrintBool", 10))
+        && arg0 >= 0 && self._irVerdecktBuiltin(fname, fnlen) == 0) {
+      pnErr := 1;
+      if self.seq(fname, fnlen, "EPrintBool", 10) { pnForceB := 1; }
+    }
+    // #3837: `Println` ist ein Alias von PrintLn (sema._regBuiltin, x86: cg_genCall) -- die
+    // IR-Ziele meldeten "unbekannter Name im Aufruf".
+    if ((self.seq(fname, fnlen, "PrintLn", 7) || self.seq(fname, fnlen, "Println", 7) || self.seq(fname, fnlen, "Print", 5) || pnErr != 0) && arg0 >= 0) {
       var pnAddNl: int64 := 0;
-      if self.seq(fname, fnlen, "PrintLn", 7) { pnAddNl := 1; }
+      if (self.seq(fname, fnlen, "PrintLn", 7) || self.seq(fname, fnlen, "Println", 7) || self.seq(fname, fnlen, "EPrintLn", 8)) { pnAddNl := 1; }
+      var pnSid: int64 := 1;     // Schreib-Builtin: 1 = stdout, 13 = stderr
+      if pnErr != 0 { pnSid := 13; }
+      _irPbId := pnSid;
 
       var pnPruef: int64 := arg0;
       while pnPruef >= 0 {
-        if self.nodeKind(pnPruef) != NK_LIT_STR {
+        if self.nodeKind(pnPruef) != NK_LIT_STR && pnForceB == 0 {
           if self._printArt(pnPruef) < 0 {
             Print("lyxc: --target="c);
             Print(self._targetName());
@@ -7475,16 +7496,17 @@ self.irAliasRuf := 0;
           var plLen: int64 := peek64(peek64(self.ir + IR_MOD_OFF_STRBUF) + plOff - 8);
           self.irAddInstrDirect(IRO_CONST_INT, plL, -1, -1, plLen);
           self.irAddInstrDirect(IRO_STORE_LOCAL, 1, plL, -1, 0);
-          self.irAddInstrDirect(IRO_CALL_BUILTIN, dest, -1, -1, 1);
+          self.irAddInstrDirect(IRO_CALL_BUILTIN, dest, -1, -1, pnSid);
         } else {
           var pnArt: int64 := self._printArt(pnA);
+          if pnForceB != 0 { pnArt := 3; }
           if pnArt == 1 {
             var pnPtr: int64 := self.lowerExpr(pnA);
             self.irAddInstrDirect(IRO_STORE_LOCAL, 0, pnPtr, -1, 0);
             var pnLen: int64 := self.allocTemp();
             self.irAddInstrDirect(IRO_CONST_INT, pnLen, -1, -1, 0 - 1);  // Sentinel: strlen zur Laufzeit
             self.irAddInstrDirect(IRO_STORE_LOCAL, 1, pnLen, -1, 0);
-            self.irAddInstrDirect(IRO_CALL_BUILTIN, dest, -1, -1, 1);
+            self.irAddInstrDirect(IRO_CALL_BUILTIN, dest, -1, -1, pnSid);
           } else if pnArt == 2 {
             // #2637: f64/f32. Die Stelle, an der das Richtige entsteht, gab es
             // schon: FloatToStr ist Builtin 403 und laeuft auf ALLEN Zielen
@@ -7503,7 +7525,7 @@ self.irAliasRuf := 0;
             var pnFl: int64 := self.allocTemp();
             self.irAddInstrDirect(IRO_CONST_INT, pnFl, -1, -1, 0 - 1);   // strlen zur Laufzeit
             self.irAddInstrDirect(IRO_STORE_LOCAL, 1, pnFl, -1, 0);
-            self.irAddInstrDirect(IRO_CALL_BUILTIN, dest, -1, -1, 1);
+            self.irAddInstrDirect(IRO_CALL_BUILTIN, dest, -1, -1, pnSid);
           } else if pnArt == 3 {
             // #3229: bool -> "true"/"false", ohne Zeilenende (das haengt der
             // Aufrufer EINMAL am Schluss an). Dieselbe Verzweigung wie
@@ -7512,15 +7534,28 @@ self.irAliasRuf := 0;
             var pbF: int64 := self.genLabel();
             var pbE: int64 := self.genLabel();
             self.irEmitBrFalse(pbW, pbF);
+            _irPbId := pnSid;
             self._pbText("true"c, 4);
             self.irEmitJmp(pbE);
             self.irEmitLabel(pbF);
+            _irPbId := pnSid;
             self._pbText("false"c, 5);
             self.irEmitLabel(pbE);
           } else {
             var pnVal: int64 := self.lowerExpr(pnA);
             self.irAddInstrDirect(IRO_STORE_LOCAL, 0, pnVal, -1, 0);
-            self.irAddInstrDirect(IRO_CALL_BUILTIN, dest, -1, -1, 2);
+            if pnErr != 0 {
+              // fd 2: Builtin 2 schreibt nach stdout -- erst Text (IntToStr, 16), dann wie ein pchar
+              var pnEs: int64 := self.allocTemp();
+              self.irAddInstrDirect(IRO_CALL_BUILTIN, pnEs, -1, -1, 16);
+              self.irAddInstrDirect(IRO_STORE_LOCAL, 0, pnEs, -1, 0);
+              var pnEl: int64 := self.allocTemp();
+              self.irAddInstrDirect(IRO_CONST_INT, pnEl, -1, -1, 0 - 1);
+              self.irAddInstrDirect(IRO_STORE_LOCAL, 1, pnEl, -1, 0);
+              self.irAddInstrDirect(IRO_CALL_BUILTIN, dest, -1, -1, 13);
+            } else {
+              self.irAddInstrDirect(IRO_CALL_BUILTIN, dest, -1, -1, 2);
+            }
           }
         }
         pnA := self.nodeNext(pnA);
@@ -7537,7 +7572,7 @@ self.irAliasRuf := 0;
         var pnNlL: int64 := self.allocTemp();
         self.irAddInstrDirect(IRO_CONST_INT, pnNlL, -1, -1, 1);
         self.irAddInstrDirect(IRO_STORE_LOCAL, 1, pnNlL, -1, 0);
-        self.irAddInstrDirect(IRO_CALL_BUILTIN, dest, -1, -1, 1);
+        self.irAddInstrDirect(IRO_CALL_BUILTIN, dest, -1, -1, pnSid);
       }
       return dest;
     }
@@ -8025,6 +8060,7 @@ self.irAliasRuf := 0;
         var pbFalsch: int64 := self.genLabel();
         var pbEnde: int64 := self.genLabel();
         self.irEmitBrFalse(pbWert, pbFalsch);
+        _irPbId := 1;   // #3837: stdout
         self._pbText("true\n", 5);
         self.irEmitJmp(pbEnde);
         self.irEmitLabel(pbFalsch);
@@ -9172,6 +9208,10 @@ self.irAliasRuf := 0;
       // Laufzeit" und einen eigenen Weg; dort bleibt es beim Bestand.
       if (self.seq(fname, fnlen, "PrintChar", 9))        { return self._lscPrintChar(arg0, dest); }
     }
+    // #3874: PrintChar auch auf LyxOS (std/lyxvision/consts.lyx ruft es). Der
+    // Zweig oben nimmt nur die Linux-IR-Ziele; dort hat ID 1 den Sentinel fuer
+    // "Laenge zur Laufzeit", fuer ein einzelnes Byte reicht write(1, &byte, 1).
+    if (self._zielIstLyxos() != 0 && self.seq(fname, fnlen, "PrintChar", 9)) { return self._lscPrintChar(arg0, dest); }
     if (self.seq(fname, fnlen, "sys_stat", 8)) {
       var stA: int64 := arg0;
       if stA >= 0 { var stT: int64 := self.lowerExpr(stA); self.irAddInstrDirect(IRO_STORE_LOCAL, 0, stT, -1, 0); stA := self.nodeNext(stA); }
@@ -15490,7 +15530,9 @@ self.irAliasRuf := 0;
     // konvertieren (FTOI/ITOF), gleiche Repräsentationsklasse = pass-through (int↔int, ptr-casts).
     var src: int64 := self.lowerExpr(self.nodeC0(expr));
     src := self._castPruefen(expr, src);   // #3475
-    var tt: int64 := self.nodeC1(expr);
+    // #3805: in einer Spezialisierung ist das Ziel `T` ein Typparameter -- erst ersetzen,
+    // sonst gilt `x as T` mit T=f64 als Ganzzahlcast (FTOI, Bits als 0.0 gelesen).
+    var tt: int64 := self._genSubst(self.nodeC1(expr));
     var tgtF64: int64 := 0;
     if tt >= 0 { tgtF64 := self._istGleitTypName(self.nodeSVal(tt), self.nodeSLen(tt)); }
     var srcF64: int64 := self._isF64Expr(self.nodeC0(expr));
@@ -16883,7 +16925,7 @@ self.irAliasRuf := 0;
       return;
     }
 
-    if (self._mcOn != 0 && !self._mcInLaufzeit()) {   // #3486
+    if (self._mcOn != 0 && !self._mcInLaufzeit() && self.nodeIVal(stmt) != 3842) {   // #3486; #3842: IF_SYNTH
       self._mcIf(stmt);
       self._slotsFrei(vMarke, pMarke);
       return;
@@ -17187,9 +17229,13 @@ self.irAliasRuf := 0;
     // #3546: `super.M()` (iVal 3) hat keinen Empfaenger. Gesucht wird M in der
     // Elternklasse -- dieselbe Stelle (`extends`, c2) wie im super-Zweig von lowerExpr.
     if iv == 3 {
-      var sd: int64 := self._superElternDecl();
-      if sd < 0 { return 0 - 1; }
-      var r3: int64 := self._tupelSuche(self.nodeSVal(sd), self.nodeSLen(sd), self.nodeSVal(call), self.nodeSLen(call));
+      // #3807: nur der NAME der Elternklasse zaehlt -- _tupelSuche sucht ueber alle Module.
+      // Ueber die Deklaration (_superElternDecl) ging es nur, wenn die Basis im
+      // eigenen Modul steht; eine importierte endete hier mit -1 (#2080).
+      var sdC: int64 := self._typeNodeToDecl(self.curMethodClassType);
+      if sdC < 0 || self.nodeC2(sdC) < 0 { return 0 - 1; }
+      var sdN: int64 := self.nodeC2(sdC);
+      var r3: int64 := self._tupelSuche(self.nodeSVal(sdN), self.nodeSLen(sdN), self.nodeSVal(call), self.nodeSLen(call));
       if r3 < 0 { return 0 - 1; }
       return r3;
     }
@@ -19055,7 +19101,53 @@ self.irAliasRuf := 0;
   // Module Lowering
   // ------------------------------------------------------------------
   
-  fn lowerModule(decls: int64) {
+  // #3870: `@if (...) { fn ...; var ...; }` auf Modulebene. Auf x86 faltet sema
+  // den Knoten und der Codegen sieht die Deklarationen des gewaehlten Zweigs
+  // als Teil der Modulkette. Der IR-Weg tat es nicht: der Block (nach sema
+  // NK_BLOCK, in einer importierten Unit noch NK_AT_IF) blieb ein einzelner
+  // Knoten in der Kette, seine `fn` wurden weder vorregistriert noch erzeugt --
+  // jeder Aufruf von AUSSERHALB des Blocks endete in "unbekannter Name im
+  // Aufruf" (std/process.lyx: _pxAktiv, arm64/riscv64). Hier wird die Kette
+  // EINMAL geglaettet: der gewaehlte Zweig wird an Stelle des Knotens
+  // eingehaengt, der andere verworfen (die Bedingung rechnet _atIfWert wie auf
+  // der Statementebene -- dieselbe Rechnung wie sema._evalConstExpr).
+  // Idempotent. Liefert den neuen Kopf; ein erster Knoten, der selbst der
+  // Block war, bleibt fuer Altleser ueber sein eigenes `next` erreichbar.
+  fn _irDeklAtIfPlaetten(head: int64): int64 {
+    var neuKopf: int64 := head;
+    var prev: int64 := 0 - 1;
+    var cur: int64 := head;
+    while cur >= 0 {
+      var k: int64 := self.nodeKind(cur);
+      var lebend: int64 := 0 - 2;   // -2: kein @if-Knoten
+      if k == NK_BLOCK { lebend := self.nodeC0(cur); }
+      if k == NK_AT_IF {
+        var zweig: int64 := self.nodeC2(cur);
+        if self._atIfWert(self.nodeC0(cur)) != 0 { zweig := self.nodeC1(cur); }
+        lebend := 0 - 1;
+        if zweig >= 0 && self.nodeKind(zweig) == NK_BLOCK { lebend := self.nodeC0(zweig); }
+      }
+      if lebend == 0 - 2 {
+        prev := cur;
+        cur := self.nodeNext(cur);
+      } else {
+        var nach: int64 := self.nodeNext(cur);
+        var ersatz: int64 := nach;
+        if lebend >= 0 {
+          var t: int64 := lebend;
+          while self.nodeNext(t) >= 0 { t := self.nodeNext(t); }
+          poke64(self.nodeOff(t) + NODE_OFF_NEXT, nach);
+          ersatz := lebend;
+        }
+        if prev >= 0 { poke64(self.nodeOff(prev) + NODE_OFF_NEXT, ersatz); } else { neuKopf := ersatz; }
+        cur := ersatz;   // der eingehaengte Zweig kann selbst @if enthalten
+      }
+    }
+    return neuKopf;
+  }
+
+  fn lowerModule(decls0: int64) {
+    var decls: int64 := self._irDeklAtIfPlaetten(decls0);   // #3870
     // #2076: Kopf der Deklarationskette dieser Unit — _irPrivHat und
     // _callDeclNi fragen ihn. Die Unit-Kennung (irUnitTag) setzt der Aufrufer.
     var lmSavedHead: int64 := self.irModHead;
@@ -19422,6 +19514,8 @@ self.irAliasRuf := 0;
           self.src       := peek64(wlSrc + rm * 8) as pchar;
           self.nodes     := peek64(wlNodes + rm * 8);
           self.nodeCount := peek64(wlCnt + rm * 8);
+          ih := self._irDeklAtIfPlaetten(ih);   // #3870: vor der Vorregistrierung
+          poke64(wlHead + rm * 8, ih);
           self.irUnitTag := peek64(wlName + rm * 8); self.irUnitTagLen := peek64(wlNameL + rm * 8);
           self.irModHead := ih;
           self._irPrivBaue(ih);
@@ -19588,6 +19682,18 @@ self.irAliasRuf := 0;
         EPrintStrLn("error: `utype ... saturates` ist auf diesem Ziel noch nicht umgesetzt -- nur x86-64 (#2898)"c);
         exit(1);
       }
+      // #3833: `range` und `wraps` am `utype` (c2 = Grenzen, #1110) hat der IR-Weg
+      // ebenso nicht: Einheitenwerte liegen auf x86 als f64 und werden dort an
+      // jeder Ablage geprueft/gerechnet (cg_emitUtypeRange). Hier lief 700 durch
+      // `range 0..100` und 150 durch `wraps 0..99`, still. Laut abweisen wie `saturates`.
+      if ggKind == NK_UTYPE_DECL && self.nodeC2(ggCur) >= 0 && (self.nodeIVal(ggCur) & 4) == 0 {
+        if (self.nodeIVal(ggCur) & 2) != 0 {
+          EPrintStrLn("error: `utype ... wraps` ist auf diesem Ziel noch nicht umgesetzt -- nur x86-64 (#3833)"c);
+        } else {
+          EPrintStrLn("error: `utype ... range` ist auf diesem Ziel noch nicht umgesetzt -- nur x86-64 (#3833)"c);
+        }
+        exit(1);
+      }
       // #1971: `@resource` ist auf dem IR-Weg umgesetzt. Bis 1.2.16A wurde es
       // hier abgewiesen ("bisher nur mit --target=x86_64"). Eingesammelt wird
       // im Vorlauf (siehe dort), die Tabelle baut _irResTabBaue — an dieser
@@ -19716,7 +19822,8 @@ self.irAliasRuf := 0;
         // ihrer Marke eintragen. Die Suche nahm den ersten Treffer nach
         // blankem Namen — zwei Units mit `var gX` banden beide an den Platz
         // der zuerst uebersetzten.
-        if self.irUnitTag != 0 && self.nodeIsPub(ggCur) == 0 {
+        if (self.irUnitTag != 0 && self.nodeIsPub(ggCur) == 0)
+           || (self.irUnitTag == 0 && ggKind == NK_CON_DECL && self._irPrivVHat(ggNamePtr as int64, ggNameLen) != 0) {   // #3835
           var ggPLc: int64 := alloc(8);
           ggNamePtr := self._irPrivMangle(ggNamePtr as int64, ggNameLen, ggPLc) as pchar;
           ggNameLen := peek64(ggPLc);
@@ -23751,7 +23858,10 @@ self.irAliasRuf := 0;
         // an sich. Anders als der Ganzzahlfall nichts geraten: sonst bleibt es offen.
         else {
           var pnBt: int64 := self._exprTypeNode(self.nodeC0(nd));
-          if self._istElemVonArrayOhneTyp(nd) != 0 { pnArt := 0; }
+          // #3881: `s[i]` auf einem pchar ist ein Byte (Ganzzahl) -- x86-64 druckt es
+          // so (cg_isPcharExpr kennt nur den Zeiger selbst), hier fehlte die Herkunft.
+          if pnBt >= 0 && self._printArtVonTypname(self.nodeSVal(pnBt), self.nodeSLen(pnBt)) == 1 { pnArt := 0; }
+          else if self._istElemVonArrayOhneTyp(nd) != 0 { pnArt := 0; }
           else if pnBt >= 0 && self.nodeKind(pnBt) == NK_ARRAY_LIT {
             var pnE0: int64 := self.nodeC0(pnBt);
             if pnE0 >= 0 && self.nodeKind(pnE0) == NK_LIT_INT { pnArt := 0; }
@@ -24511,7 +24621,20 @@ self.irAliasRuf := 0;
   // gerade uebersetzten Unit? Dieselbe Frage wie cg_privIdx auf x86 — die
   // beiden muessen uebereinstimmen. Nur die oberste Ebene (irModHead).
   fn _irPrivVHat(np: int64, nl: int64): int64 {
-    if self.irUnitTag == 0 { return 0; }
+    if self.irUnitTag == 0 {
+      // #3835: eine `con` des HAUPTPROGRAMMS, die den Namen einer `pub con` einer
+      // importierten Unit traegt, ist eine eigene Konstante (x86: je Unit ein
+      // eigener Name). Im flachen Verzeichnis der Modulvariablen stand sie vor
+      // der der Unit -- deren Funktion las dann die des Hauptprogramms (9 statt 5).
+      // Sie bekommt wie eine private die Marke (leere Marke: "_NAME").
+      if self.irPubConCnt == 0 || self._irPubConFind(np, nl) < 0 { return 0; }
+      var hd: int64 := self.irModHead;
+      while hd >= 0 {
+        if self.nodeKind(hd) == NK_CON_DECL && self.seq(self.nodeSVal(hd), self.nodeSLen(hd), np as pchar, nl) { return 1; }
+        hd := self.nodeNext(hd);
+      }
+      return 0;
+    }
     var d: int64 := self.irModHead;
     while d >= 0 {
       var k: int64 := self.nodeKind(d);
@@ -24989,7 +25112,11 @@ self.irAliasRuf := 0;
     self.irAddInstrDirect(IRO_STORE_LOCAL, b + 2, adr, -1, 0);
     self._lscKonst(b + 3, 1);
 
-    self.irAddInstrDirect(IRO_CALL_BUILTIN, dest, b + 1, -1, LSC_WRITE);
+    // #3874: auf LyxOS gilt die allgemeine ID 223 (write), nicht die Linux-Nummer
+    // der LSC-Tabelle -- dieselbe Wahl trifft der `write`-Zweig unten (a3id).
+    var wrId: int64 := LSC_WRITE;
+    if self._zielIstLyxos() != 0 { wrId := 223; }
+    self.irAddInstrDirect(IRO_CALL_BUILTIN, dest, b + 1, -1, wrId);
     return dest;
   }
 
@@ -25445,6 +25572,15 @@ self.irAliasRuf := 0;
     var k: int64 := self.nodeKind(nd);
     var tn: int64 := 0 - 1;
     if (k == NK_CAST || k == NK_SAFE_CAST) { tn := self.nodeC1(nd); }   // #3608
+    // #3836: `s.d / 2` mit `d: uint64` rechnete vorzeichenbehaftet (auf allen
+    // Zielen 0). Feld, Element und Aufrufergebnis fragt x86 ueber
+    // cg_isU64Expr -- hier nur die 64-Bit-Antwort, dieselbe Auswahl.
+    else if (k == NK_FIELD || k == NK_INDEX || k == NK_CALL) {
+      var ftn: int64 := self._exprTypeNode(nd);
+      if ftn >= 0 && self.nodeKind(ftn) == NK_TYPE_NAME
+         && (self.seq(self.nodeSVal(ftn), self.nodeSLen(ftn), "u64", 3) || self.seq(self.nodeSVal(ftn), self.nodeSLen(ftn), "uint64", 6)) { return 2; }
+      return 0;
+    }
     else if k == NK_IDENT {
       tn := self._localTypeNode(self.nodeSVal(nd), self.nodeSLen(nd));
       // #3610: ein Local ohne Typangabe, dessen Startwert uint64 war.

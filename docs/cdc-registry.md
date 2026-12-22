@@ -18,7 +18,9 @@ Der Test `tests/cap_inventur_test.sh` läuft in `make test`.
 
 Jeder Befund ist ein Kandidat für ein eigenes Issue.
 
-### Ohne Landlock entfällt die Pfadbeschränkung ohne Meldung
+### Ohne Landlock entfällt die Pfadbeschränkung ohne Meldung (behoben mit #3815)
+
+Seit #3815 bricht ein Programm mit `path:` ohne Landlock vor `main` mit Meldung und Rückgabewert 126 ab. Programme ohne `path:` laufen weiter (nur seccomp). Die Tabelle unten zeigt den früheren Befund. Gilt nur für x86-64 Linux, nur dort gibt es Landlock.
 
 Probe: `@capabilities([fs.read(path: "/usr/include")])`, dann `open("/etc/hostname")`.
 
@@ -30,7 +32,9 @@ Probe: `@capabilities([fs.read(path: "/usr/include")])`, dann `open("/etc/hostna
 
 Der seccomp-Filter bleibt dabei aktiv.
 
-### `grant` prüft die ganze Unit-Deklaration, `restrict` prüft nichts
+### `grant` prüft die ganze Unit-Deklaration, `restrict` prüft nichts (restrict behoben mit #3816)
+
+Seit #3816 weist `restrict` ab, wenn das Modul (gekappt auf den Parent) etwas deklariert, das die restrict-Liste nicht nennt: `restrict schliesst nicht aus, was das Modul deklariert: <name>`.
 
 Probe: Unit mit `@capabilities([fs.read, fs.write])`, Funktionen `nurLesen` und `schreiben`.
 
@@ -44,7 +48,7 @@ Probe: Unit mit `@capabilities([fs.read, fs.write])`, Funktionen `nurLesen` und 
 
 Die Prüfung arbeitet also auf der Deklaration, nicht auf den erreichbaren Funktionen (Konzept 6.1a).
 
-### Argumente
+### Argumente (offen, Rest von #3816)
 
 Nur `path:` an den `fs.*`-Namen und `bus:` an I2C und SPI ändern das Erzeugnis.
 Die Argumente `host`, `port`, `pin`, `cs`, `vendor`, `product` und `process.exec(path:)` ändern nichts.
@@ -58,12 +62,12 @@ Fehlt das Gerät, entsteht keine Regel. Die Spalte nennt das für den Messrechne
 ### Weitere Beobachtungen
 
 - `hardware.gpio`, `.i2c`, `.spi` und `.usb` geben `ioctl` ohne Argumentfilter frei.
-- `fs.create` gibt `open` und `openat` mit beliebigen Flags frei.
+- `fs.create` gab `open` und `openat` mit beliebigen Flags frei (behoben mit #3816: Schreibzugriff nur mit `fs.write`, Anlegen nur mit `fs.create`; `fs.read` lässt weder `O_CREAT` noch `O_TRUNC` zu).
 - Der Filter des Proxy-Kindprozesses ist für alle vier Netznamen mit Proxy gleich.
 
 ## Gemessene Tabelle
 
-Erzeugt von `tools/cap_inventur.py tabelle` -- lyxc 1.3.9A, Quellstand af1652522, Kernel 7.0.0-48-generic.
+Erzeugt von `tools/cap_inventur.py tabelle` -- lyxc 1.3.11C, Quellstand 209fb308a, Kernel 7.0.0-48-generic.
 
 Grundlinie `@capabilities([system.exit])`: 26 Syscalls erlaubt: write, mmap, munmap, brk, rt_sigaction, rt_sigreturn, getpid, exit, uname, getuid, getgid, geteuid, getegid, getppid, prctl, arch_prctl, gettid, futex, exit_group, prlimit64, getcpu, getrandom, futex_waitv, futex_wake, futex_wait, futex_requeue.
 Landlock der Grundlinie: handled=WRITE_FILE+READ_FILE, Regeln=-; lyxos-CAPS=0x0.
@@ -77,9 +81,9 @@ Landlock der Grundlinie: handled=WRITE_FILE+READ_FILE, Regeln=-; lyxos-CAPS=0x0.
 | 4 | `system.env` | - | **nichts** | - | - | 0 (Warnung) | - |
 | 5 | `system.rand` | - | **nichts** | - | - | 0 (still) | - |
 | 6 | `system.unsafe.format_string` | - | **nichts** | - | - | 0 (Warnung) | - |
-| 7 | `fs.read` | - | read, open [bedingt(arg1=0x0/0x4/0x8/0xc/0x24/0x28/0x3c/0x48)], close, fstat, lseek, pread64, readv, sendfile, fcntl [bedingt(arg1=0x1/0x2/0x3/0x4/0x5/0x6/0x7/0x24)], getcwd, readlink, openat [bedingt(arg2=0x0/0x4/0x8/0xc/0x24/0x28/0x3c/0x48)], newfstatat, readlinkat | /:READ_FILE+READ_DIR | - | 0x1 | path: Landlock |
-| 8 | `fs.write` | - | read, open, close, fstat, lseek, pread64, pwrite64, writev, fcntl [bedingt(arg1=0x1/0x2/0x3/0x4/0x5/0x6/0x7/0x24)], fsync, fdatasync, truncate, ftruncate, sync, openat, newfstatat, fallocate | /:WRITE_FILE+READ_DIR | - | 0x2 | path: Landlock |
-| 9 | `fs.create` | - | open, mkdir, creat, openat, mkdirat, memfd_create | /:READ_DIR+MAKE_DIR+MAKE_REG | - | 0 (Warnung) | path: Landlock |
+| 7 | `fs.read` | - | read, open [bedingt(arg1=0x0/0x4/0x8/0xc/0x24/0x28/0x3c)], close, fstat, lseek, pread64, readv, sendfile, fcntl [bedingt(arg1=0x1/0x2/0x3/0x4/0x5/0x6/0x7/0x24)], getcwd, readlink, openat [bedingt(arg2=0x0/0x4/0x8/0xc/0x24/0x28/0x3c)], newfstatat, readlinkat | /:READ_FILE+READ_DIR | - | 0x1 | path: Landlock |
+| 8 | `fs.write` | - | read, open [bedingt(arg1=0x0/0x1/0x2/0x3/0x4/0x5/0x6/0x7)], close, fstat, lseek, pread64, pwrite64, writev, fcntl [bedingt(arg1=0x1/0x2/0x3/0x4/0x5/0x6/0x7/0x24)], fsync, fdatasync, truncate, ftruncate, sync, openat [bedingt(arg2=0x0/0x1/0x2/0x3/0x4/0x5/0x6/0x7)], newfstatat, fallocate | /:WRITE_FILE+READ_DIR | - | 0x2 | path: Landlock |
+| 9 | `fs.create` | - | open [bedingt(arg1=0x0/0xc/0x3c/0x58/0x68/0x6c/0x1c8)], mkdir, creat, symlink, openat [bedingt(arg2=0x0/0xc/0x3c/0x58/0x68/0x6c/0x1c8)], mkdirat, symlinkat, memfd_create | /:READ_DIR+MAKE_DIR+MAKE_REG+MAKE_SYM | - | 0 (Warnung) | path: Landlock |
 | 10 | `fs.delete` | - | rmdir, unlink, unlinkat | /:READ_DIR+REMOVE_DIR+REMOVE_FILE | - | 0 (Warnung) | path: Landlock |
 | 11 | `fs.meta` | - | stat, lstat, access, statfs, getdents64, newfstatat, statx | /:READ_DIR | - | 0 (Warnung) | path: Landlock |
 | 12 | `fs.exec` | - | execveat | /:EXECUTE+READ_FILE+READ_DIR | - | 0 (Warnung) | path: Landlock |
@@ -131,15 +135,8 @@ Landlock der Grundlinie: handled=WRITE_FILE+READ_FILE, Regeln=-; lyxos-CAPS=0x0.
 
 | Art | Name | Befund |
 |---|---|---|
-| ohne-resolve | `hardware.block` | ResolveById hat keinen Zweig (Audit zeigt keine Syscalls) |
-| ohne-resolve | `system.config` | ResolveById hat keinen Zweig (Audit zeigt keine Syscalls) |
-| ohne-seccomp-name | `ki.embed` | seccomp_cap_id_from_path liefert None statt 33 |
-| ohne-resolve | `ki.embed` | ResolveById hat keinen Zweig (Audit zeigt keine Syscalls) |
-| ohne-seccomp-name | `ki.graph` | seccomp_cap_id_from_path liefert None statt 34 |
-| ohne-resolve | `ki.graph` | ResolveById hat keinen Zweig (Audit zeigt keine Syscalls) |
-| ohne-seccomp-name | `audio.mic` | seccomp_cap_id_from_path liefert None statt 35 |
-| ohne-resolve | `audio.mic` | ResolveById hat keinen Zweig (Audit zeigt keine Syscalls) |
-| ohne-resolve | `ui.notify` | ResolveById hat keinen Zweig (Audit zeigt keine Syscalls) |
+
+Keine Abweichung zwischen den Aufzaehlungen (Stand #3818); `cap_inventur_bekannt.txt` ist leer.
 
 Die Spalte „lyxos CAPS“ zeigt `0 (Warnung)`, wenn der Compiler eine Meldung ausgibt.
 LyxOS selbst wurde nicht gestartet; gemessen ist nur das Feld im Erzeugnis.

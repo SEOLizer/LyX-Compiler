@@ -27,6 +27,11 @@ pub con NK_TYPE_DECL:   int64 := 10;
 // Statements
 pub con NK_BLOCK:     int64 := 20;
 pub con NK_IF:        int64 := 21;
+// #3842: iVal eines NK_IF, das der Parser selbst erzeugt (Schrankenpruefung und
+// `exhausted` aus limit(N)). Das ist keine Entscheidung des Programms; MC/DC
+// (ir_mcdc, cg_genIf, ir_lower._mcIf) zaehlt sie nicht. Der Wert steht dort
+// ebenfalls als Literal -- die drei Stellen muessen uebereinstimmen.
+pub con IF_SYNTH:     int64 := 3842;
 pub con NK_WHILE:     int64 := 22;
 pub con NK_RETURN:    int64 := 23;
 pub con NK_EXPR_STMT: int64 := 24;
@@ -2070,10 +2075,7 @@ pub type Parser = class {
     if self._tokTextEq(tokIdx, "integrity"c)   != 0 { return 1; }
     if self._tokTextEq(tokIdx, "jni"c)         != 0 { return 1; }
     if self._tokTextEq(tokIdx, "operation"c)   != 0 { return 1; }
-    if self._tokTextEq(tokIdx, "must_use"c)    != 0 { return 1; }
-    if self._tokTextEq(tokIdx, "volatile"c)    != 0 { return 1; }
-    if self._tokTextEq(tokIdx, "redundant"c)   != 0 { return 1; }
-    if self._tokTextEq(tokIdx, "align"c)       != 0 { return 1; }
+    // #3823: @must_use, @volatile, @redundant und @align gelten im @if-Block.
     return 0;
   }
 
@@ -3069,7 +3071,8 @@ pub type Parser = class {
   // (`self.z^`), auch wenn das Feld unter der Methode steht. Sie werden vor dem Rumpf
   // aus den Token gelesen (Tiefe 0, nicht in Klammern: `name : ^...`) und nach dem
   // Rumpf wieder entfernt; danach traegt _pzDeklTop die ganze Klasse ein. Geerbte Felder
-  // bleiben unsichtbar (`p^: hier ist kein Zeiger sichtbar`).
+  // aus derselben Datei kommen seit #3878 dazu; die einer anderen Unit bleiben unsichtbar
+  // (`p^: hier ist kein Zeiger sichtbar`).
   fn _pzKlassenVorlauf(clsNode: int64) {
     var i: int64 := self.cur;
     var depth: int64 := 0;
@@ -3094,6 +3097,56 @@ pub type Parser = class {
         if (head < 0) { head := fnode; tail := fnode; } else { self._sn(tail, fnode); tail := fnode; }
       }
       i += 1;
+    }
+    // #3878: GEERBTE ^T-Felder. Die Elternklasse derselben Datei (Kette `extends`) wird auf
+    // dieselbe Weise aus den Token gelesen; eine Elternklasse einer anderen Unit bleibt
+    // unsichtbar (dort fehlt dem Parser der Rumpf).
+    var pcur: int64 := peek64(self._noff(clsNode) + NODE_OFF_C2);
+    var pOff: int64 := 0;
+    var pLen: int64 := 0;
+    if (pcur >= 0) { pOff := peek64(self._noff(pcur) + NODE_OFF_SVAL); pLen := self.NSLen(pcur); }
+    var stufe: int64 := 0;
+    while (pLen > 0 && stufe < 8) {
+      var dt: int64 := 0;
+      var fund: int64 := 0 - 1;
+      while (dt < self.tokCount && fund < 0) {
+        if (self.TokKind(dt) == TK_TYPE && self.TokKind(dt + 1) == TK_IDENT
+            && self._qualGleich(self.TokStart(dt + 1), self.TokLen(dt + 1), pOff, pLen) != 0) { fund := dt + 1; }
+        dt += 1;
+      }
+      if (fund < 0) { pLen := 0; break; }
+      var j: int64 := fund + 1;
+      var nOff: int64 := 0;
+      var nLen: int64 := 0;
+      while (self.TokKind(j) != TK_LBRACE && self.TokKind(j) != TK_EOF) {
+        if (self.TokKind(j) == TK_EXTENDS && self.TokKind(j + 1) == TK_IDENT) { nOff := self.TokStart(j + 1); nLen := self.TokLen(j + 1); }
+        j += 1;
+      }
+      var pd: int64 := 0;
+      var pp: int64 := 0;
+      var pi: int64 := j + 1;
+      var pfertig: bool := false;
+      while (!pfertig && self.TokKind(pi) != TK_EOF) {
+        var pk: int64 := self.TokKind(pi);
+        if (pk == TK_LBRACE) { pd += 1; }
+        else if (pk == TK_RBRACE) { if (pd == 0) { pfertig := true; } else { pd -= 1; } }
+        else if (pk == TK_LPAREN) { pp += 1; }
+        else if (pk == TK_RPAREN) { pp -= 1; }
+        else if (pd == 0 && pp == 0 && pk == TK_IDENT && self.TokKind(pi + 1) == TK_COLON && self.TokKind(pi + 2) == TK_BITXOR) {
+          var psave: int64 := self.cur;
+          self.cur := pi + 2;
+          var pft: int64 := self.ParseType();
+          self.cur := psave;
+          var pfn: int64 := self._alloc(NK_FIELD, pi);
+          self._ssv(pfn, self._tokOff(pi), self._tokLen(pi));
+          self._sc0(pfn, pft);
+          if (head < 0) { head := pfn; tail := pfn; } else { self._sn(tail, pfn); tail := pfn; }
+        }
+        pi += 1;
+      }
+      pOff := nOff;
+      pLen := nLen;
+      stufe += 1;
     }
     var sn: int64 := self._alloc(NK_IDENT, self.cur);
     self._pzSynth(sn, "self"c);
@@ -4099,7 +4152,7 @@ pub type Parser = class {
     // `match` ist zugleich Anweisung (ueber ParseStmt) und Ausdruck. In
     // Ausdrucksposition liefert es den Wert des getroffenen Fallrumpfes:
     //     var r: int64 := match c { case 1 => 10; case _ => 0; };
-    if (k == TK_MATCH) { return self._parseMatch(); }
+    if (k == TK_MATCH) { return self._parseMatchTiefe(); }
     // #1961: `@embed("pfad")` bettet den Dateiinhalt ein, `@embed_len("pfad")`
     // liefert die Groesse. Beides sind Ausdruecke; sie stehen hier und nicht
     // beim Adressoperator in ParseUnary, damit die Nachbehandlung greift —
@@ -5209,12 +5262,21 @@ pub type Parser = class {
       if (self.exOhneSchleife != 0 && self.schleifenTiefe == 0 && self.switchTiefe == 0) {
         self._err("`break` im exhausted-Block ohne umgebende Schleife (#3201)"c);
       }
+      // #3834: auch ohne exhausted -- `{ break; }` ausserhalb jeder Schleife
+      // uebersetzte und endete in SIGSEGV (Sprung ins Leere). switch und match
+      // fangen ein break ab (cg_genSwitch/cg_genMatch).
+      if (self.schleifenTiefe == 0 && self.switchTiefe == 0) {
+        self._err("`break` ausserhalb jeder Schleife, jedes switch und match (#3834)"c);
+      }
       self.Advance(); self.Match(TK_SEMI);
       return self._alloc(NK_BREAK, ti);
     }
     if (k == TK_CONTINUE)  {
       if (self.exOhneSchleife != 0 && self.schleifenTiefe == 0) {
         self._err("`continue` im exhausted-Block ohne umgebende Schleife (#3201)"c);
+      }
+      if (self.schleifenTiefe == 0) {
+        self._err("`continue` ausserhalb jeder Schleife (#3834)"c);
       }
       self.Advance(); self.Match(TK_SEMI);
       return self._alloc(NK_CONTINUE, ti);
@@ -5265,7 +5327,7 @@ pub type Parser = class {
       return n;
     }
     // WP-15: match expression
-    if (k == TK_MATCH) { return self._parseMatch(); }
+    if (k == TK_MATCH) { return self._parseMatchTiefe(); }
     if (k == TK_LBRACE) { return self.ParseBlock(); }
 
     // WSP-05: asm { "mnemonic" ... } — Inline-Assembly. Soft-Keyword `asm` + Block aus
@@ -5644,6 +5706,7 @@ pub type Parser = class {
     var n: int64 := self._alloc(NK_IF, ti);
     self._sc0(n, c);
     self._sc1(n, then);
+    self._siv(n, IF_SYNTH);   // #3842
     return n;
   }
 
@@ -5844,7 +5907,7 @@ pub type Parser = class {
     }
     self.Match(TK_DO);
     var von: int64 := self.cur;
-    var body: int64 := self.ParseBlock();
+    var body: int64 := self._schleifenRumpf();
     self._rumpfPruefen(von, self.cur, sTok, 0 - 1, 0);
     // Index heisst wie der Text des Schleifenkopfs.
     var lauf: int64 := self._synBereich(NK_IDENT, ti, varTok - 1, sTok);
@@ -5875,7 +5938,7 @@ pub type Parser = class {
     }
     self.Match(TK_DO);
     var von: int64 := self.cur;
-    var body: int64 := self.ParseBlock();
+    var body: int64 := self._schleifenRumpf();
     self._rumpfPruefen(von, self.cur, mTok, kTok, 1);
     self.mapopsNoetig := 1;
     var lauf: int64 := self._synBereich(NK_IDENT, ti, kTok - 1, mTok);
@@ -6437,6 +6500,14 @@ pub type Parser = class {
   }
 
   // WP-15: match expression parsing
+  // #3834: ein match faengt `break` ab wie ein switch.
+  fn _parseMatchTiefe(): int64 {
+    self.switchTiefe += 1;
+    var m: int64 := self._parseMatch();
+    self.switchTiefe -= 1;
+    return m;
+  }
+
   fn _parseMatch(): int64 {
     var ti: int64 := self.cur;
     self.Advance();  // consume 'match'
@@ -6971,6 +7042,22 @@ pub type Parser = class {
     self._sc1(n, self.ParseExpr());
     self.Match(TK_SEMI);
     return n;
+  }
+
+  // #3821: `con T: [N]X := [..]` mit einem anderen Elementtyp als int64 (pchar,
+  // f64, bool, schmale Ganzzahl) blieb eine Konstante OHNE Wert: das Feld gab es
+  // nicht, und jeder Zugriff T[i] endete im Codegen mit "Indexzugriff auf einen
+  // Ausdruck ohne Elementtyp". Fuer [N]int64 macht _kfEine daraus ein
+  // schreibgeschuetztes Modulfeld; hier dasselbe fuer die uebrigen Elementtypen
+  // (nur Feldliteral, oberste Ebene) -- die beiden muessen uebereinstimmen.
+  fn _konstFeldAndere(d: int64) {
+    if (d < 0 || self.NKind(d) != NK_CON_DECL) { return; }
+    var t: int64 := self.NChild0(d);
+    var ini: int64 := self.NChild1(d);
+    if (t < 0 || ini < 0 || self.NKind(t) != NK_TYPE_ARRAY_FIXED || self.NKind(ini) != NK_ARRAY_LIT) { return; }
+    if (self._kfIstFeldTyp(t) != 0) { return; }
+    poke64(self._noff(d), NK_VAR_DECL);
+    self._siv(d, self.NIVal(d) | VAR_FLAG_READONLY | VAR_FLAG_KONSTFELD);
   }
 
   fn ParseConDecl(isPub: int64): int64 {
@@ -8676,6 +8763,8 @@ pub type Parser = class {
     var flag: int64 := 0;
     var depth: int64 := 0;
     var k: int64 := 0;
+    // #3823: Variablenattribute und @must_use im @if-Block wie auf oberster Ebene.
+    var isVol: int64 := 0; var isRed: int64 := 0; var isMust: int64 := 0; var alignA: int64 := 0; var alignH: int64 := 0;
     while (self.Peek() != TK_RBRACE && self.Peek() != TK_EOF) {
       if (self.hadError != 0) {
         self._sc0(n, head);
@@ -8683,6 +8772,7 @@ pub type Parser = class {
       }
       decl := -1;
       annoFlags := 0;
+      isVol := 0; isRed := 0; isMust := 0; alignA := 0; alignH := 0;
       // Nested @if / @directive
       if (self.Peek() == TK_AT && self.Peek2() == TK_IF) {
         self.Advance();
@@ -8729,6 +8819,10 @@ pub type Parser = class {
           isEnergy := 0;
           if (self.Check(TK_IDENT) != 0) {
             isEnergy := self._tokTextEq(self.cur, "energy"c);
+            if (self._tokTextEq(self.cur, "volatile"c)  != 0) { isVol := 1; }
+            if (self._tokTextEq(self.cur, "redundant"c) != 0) { isRed := 1; }
+            if (self._tokTextEq(self.cur, "must_use"c)  != 0) { isMust := 1; }
+            alignH := self._tokTextEq(self.cur, "align"c);
             flag := self._annoNameToFlag(self.cur);
             annoFlags := annoFlags | flag;
             self.Advance();
@@ -8745,6 +8839,7 @@ pub type Parser = class {
               } else { self._err("@energy: expected integer level"); }
               self.Expect(TK_RPAREN);
             } else {
+              if (alignH != 0 && self.TokKind(self.cur + 1) == TK_INT) { alignA := self.TokIVal(self.cur + 1); }
               self.Advance();
               depth := 1;
               while (depth > 0 && self.Peek() != TK_EOF) {
@@ -8763,6 +8858,10 @@ pub type Parser = class {
           isEnergy := 0;
           if (self.Check(TK_IDENT) != 0) {
             isEnergy := self._tokTextEq(self.cur, "energy"c);
+            if (self._tokTextEq(self.cur, "volatile"c)  != 0) { isVol := 1; }
+            if (self._tokTextEq(self.cur, "redundant"c) != 0) { isRed := 1; }
+            if (self._tokTextEq(self.cur, "must_use"c)  != 0) { isMust := 1; }
+            alignH := self._tokTextEq(self.cur, "align"c);
             flag := self._annoNameToFlag(self.cur);
             annoFlags := annoFlags | flag;
             self.Advance();
@@ -8789,6 +8888,7 @@ pub type Parser = class {
               self._pendingCapExternLen := packed2 >> 32;
               self.Expect(TK_RPAREN);
             } else {
+              if (alignH != 0 && self.TokKind(self.cur + 1) == TK_INT) { alignA := self.TokIVal(self.cur + 1); }
               self.Advance();
               depth := 1;
               while (depth > 0 && self.Peek() != TK_EOF) {
@@ -8801,16 +8901,29 @@ pub type Parser = class {
         }
         k := self.Peek();
         self._annoZiel(azIf, self._zielHier() | AZ_IFBLOCK);   // #3706
+        if (isMust != 0 && k != TK_FN) { self._err("@must_use: nur an einer freien Funktion (fn) zulaessig"c); }
         if (k == TK_FN) {
           decl := self.ParseFuncDecl(isPub);
+          if (decl != -1 && isMust != 0) { self._mustUseMerke(decl); }   // #3823
           // #1254: wie oben — Bit 0 (ANNO_EXPORT) bleibt draussen, sonst gilt
           // die Funktion als extern; und ODER statt Zuweisung.
           if decl != -1 { self._siv(decl, self.NIVal(decl) | (annoFlags & 0xFFFFFFFFFFFFFFFE) | ((annoFlags & ANNO_EXPORT) * ANNO_EXPORT_FN)); }
         }
-        else if (k == TK_VAR)    { decl := self.ParseVarDecl(isPub); }
+        else if (k == TK_VAR)    {
+          decl := self.ParseVarDecl(isPub);
+          // #3823: wie auf oberster Ebene (_parseTopDecl) -- bis 1.3.11C abgewiesen.
+          if (decl >= 0 && isVol != 0) { self._siv(decl, self.NIVal(decl) | VAR_FLAG_VOLATILE); }
+          if (decl >= 0 && isRed != 0) { self._siv(decl, self.NIVal(decl) | VAR_FLAG_REDUNDANT); }
+          if (decl >= 0 && alignA != 0) {
+            if (alignA < 1 || alignA > 4096 || (alignA & (alignA - 1)) != 0) {
+              self._err("@align: Ausrichtung muss eine Zweierpotenz von 1 bis 4096 sein"c);
+            }
+            self._siv(decl, self.NIVal(decl) | (alignA << 8));
+          }
+        }
         else if (k == TK_LET)    { decl := self.ParseLetDecl(isPub); }
         else if (k == TK_CO)     { decl := self.ParseLetDecl(isPub); }
-        else if (k == TK_CON)    { decl := self.ParseConDecl(isPub); }
+        else if (k == TK_CON)    { decl := self.ParseConDecl(isPub); self._konstFeldAndere(decl); }
         else if (k == TK_STRUCT) {
           decl := self.ParseStructDecl(isPub);
           // WP-4.1-A: apply @packed annotation to struct declaration
@@ -11231,6 +11344,8 @@ pub type Parser = class {
       var annoFlags: int64 := 0;
       var isVolatile:  int64 := 0;  // WP-AS-17
       var isRedundant: int64 := 0;  // WP-3.1
+      var alignArg:    int64 := 0;  // #3823: @align(N) an einer Modulvariablen
+      var alignHier:   int64 := 0;
       var isMustUse:   int64 := 0;  // #3436
       self._pendingJniClassOff  := 0;
       self._pendingJniClassLen  := 0;
@@ -11256,6 +11371,7 @@ pub type Parser = class {
           if (self._tokTextEq(self.cur, "volatile"c)  != 0) { isVolatile := 1; }   // WP-AS-17
           if (self._tokTextEq(self.cur, "redundant"c) != 0) { isRedundant := 1; }  // WP-3.1
           if (self._tokTextEq(self.cur, "must_use"c) != 0) { isMustUse := 1; }     // #3436
+          alignHier := self._tokTextEq(self.cur, "align"c);   // #3823
           flag := self._annoNameToFlag(self.cur);
           annoFlags := annoFlags | flag;
           self.Advance();
@@ -11321,6 +11437,7 @@ pub type Parser = class {
             self.Advance();  // consume (
             self._parseLifecycleKindArg();
           } else {
+            if (alignHier != 0 && self.TokKind(self.cur + 1) == TK_INT) { alignArg := self.TokIVal(self.cur + 1); }   // #3823
             self.Advance();  // consume (
             var depth: int64 := 1;
             while (depth > 0 && self.Peek() != TK_EOF) {
@@ -11351,6 +11468,7 @@ pub type Parser = class {
           if (self._tokTextEq(self.cur, "volatile"c)  != 0) { isVolatile := 1; }   // WP-AS-17
           if (self._tokTextEq(self.cur, "redundant"c) != 0) { isRedundant := 1; }  // WP-3.1
           if (self._tokTextEq(self.cur, "must_use"c) != 0) { isMustUse := 1; }     // #3436
+          alignHier := self._tokTextEq(self.cur, "align"c);   // #3823
           flag2 := self._annoNameToFlag(self.cur);
           annoFlags := annoFlags | flag2;
           self.Advance();
@@ -11389,6 +11507,7 @@ pub type Parser = class {
             self.Advance();  // consume (
             self._parseLifecycleKindArg();
           } else {
+            if (alignHier != 0 && self.TokKind(self.cur + 1) == TK_INT) { alignArg := self.TokIVal(self.cur + 1); }   // #3823
             self.Advance();
             var depth: int64 := 1;
             while (depth > 0 && self.Peek() != TK_EOF) {
@@ -11475,7 +11594,7 @@ pub type Parser = class {
       else if (k == TK_VAR)    { decl := self.ParseVarDecl(isPub); }
       else if (k == TK_LET)    { decl := self.ParseLetDecl(isPub); }
       else if (k == TK_CO)     { decl := self.ParseLetDecl(isPub); }
-      else if (k == TK_CON)    { decl := self.ParseConDecl(isPub); }
+      else if (k == TK_CON)    { decl := self.ParseConDecl(isPub); self._konstFeldAndere(decl); }
       else if (k == TK_STRUCT) {
         decl := self.ParseStructDecl(isPub);
         // #1038: @packed muss AUCH hier angewendet werden. Es gibt zwei
@@ -11567,6 +11686,15 @@ pub type Parser = class {
       }
       // WP-3.1: apply @redundant flag to var decl
       if (isRedundant != 0 && decl >= 0) { self._siv(decl, self.NIVal(decl) | VAR_FLAG_REDUNDANT); }
+      // #3823: @align(N) an einer Modulvariablen -- N Bytes, Zweierpotenz bis 4096
+      // (das Datensegment beginnt an einer Seitengrenze). Bis 1.3.11C verworfen.
+      // Das Ziel prueft _annoZiel (#3706); hier nur der Wert.
+      if (alignArg != 0 && decl >= 0 && self.NKind(decl) == NK_VAR_DECL) {
+        if (alignArg < 1 || alignArg > 4096 || (alignArg & (alignArg - 1)) != 0) {
+          self._err("@align: Ausrichtung muss eine Zweierpotenz von 1 bis 4096 sein"c);
+        }
+        self._siv(decl, self.NIVal(decl) | (alignArg << 8));
+      }
 
       // WP-L1: chain pending @capabilities node before the declaration
       // Use >= 0 (not != -1): bootstrap compiles -1 literal as 0, so != -1 becomes != 0

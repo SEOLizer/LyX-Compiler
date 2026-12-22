@@ -13,7 +13,7 @@ W="$ROOT/tools/cap_inventur.py"
 
 # 1. Gegenprobe: eine neue Registry-Zeile ohne Zuordnung ist ein Fehler.
 mkdir -p "$TMP/b/src" "$TMP/b/tools"
-cp -r "$ROOT/src/security" "$TMP/b/src/"; cp "$ROOT/tools/cap_inventur_bekannt.txt" "$TMP/b/tools/"
+cp -r "$ROOT/src/security" "$ROOT/src/tooling" "$TMP/b/src/"; cp "$ROOT/tools/cap_inventur_bekannt.txt" "$TMP/b/tools/"
 if ROOT="$TMP/b" python3 -I "$W" statisch >"$TMP/o" 2>&1; then ok "unveraenderte Aufzaehlungen"; else nein "unveraenderte Aufzaehlungen: $(cat "$TMP/o")"; fi
 sed -i 's/^pub con CAP_COUNT:.*/pub con CAP_PROBE: int64 := 52;\npub con CAP_COUNT: int64 := 53;/' "$TMP/b/src/security/capabilities.lyx"
 if ! ROOT="$TMP/b" python3 -I "$W" statisch >"$TMP/o" 2>&1 && grep -q 'ohne-name CAP_PROBE' "$TMP/o"; then

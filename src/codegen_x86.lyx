@@ -1190,6 +1190,7 @@ pub type Codegen = class {
   idxGegenprobe:   int64;
   conStrengAnf:    int64;   // #2102
   conStreng:       int64;   // #2102
+  conKopf:         int64;   // #3821: Kopf der Unit, deren Konstanten gerade gesammelt werden
   // #1262: bekannte Import-Aliase (Name/Laenge paarweise), fuer die
   // Aufrufstelle `m.Wert()`.
   cgAliasTab:      int64;
@@ -2133,6 +2134,9 @@ pub type Codegen = class {
   // 1 = mindestens eine fs-Capability OHNE path:. Dann bleibt die "/"-Regel,
   // sonst waere die Sandbox schaerfer als deklariert.
   lcbsFsCapNoPath:  int64;
+  // #3815: Meldung, wenn Landlock fehlt, obwohl ein path: genannt ist.
+  lcbsLlFailOff:    int64;  // Daten-Offset (-1 = keine, kein path:-Argument)
+  lcbsLlFailLen:    int64;
 
   // WP-T13: Audit-Daten (gesammelt in cg_collectCaps)
   lcbsMissingGrants:  int64;  // Anzahl Imports ohne explizites grant
@@ -4367,6 +4371,10 @@ pub type Codegen = class {
           // #3288: Die Basis der drei Kopien auf 8 ausrichten (Kopie A = doff). Nur
           // @redundant, damit das Layout aller anderen Globalen unveraendert bleibt.
           if ((self.cg_nival(cur) & 4) != 0) { while ((self.dataLen & 7) != 0) { self.cg_edata(0); } }
+          // #3823: @align(N) an einer Modulvariablen (N in Bits 8+ von iVal, wie bei
+          // einem Local). Der Slot beginnt an einer N-Grenze des Datensegments.
+          var pgAl: int64 := self.cg_nival(cur) >> 8;
+          if (pgAl > 8 && pgAl <= 4096 && (self.cg_nc2(cur) < 0)) { while ((self.dataLen & (pgAl - 1)) != 0) { self.cg_edata(0); } }
           self.cg_addGlobal(nm, nl);
           var pgi: int64 := self.cg_findGlobalIdx(nm, nl);
           self.cg_recordGlobalType(pgi, self.cg_nc0(cur));
@@ -6443,6 +6451,43 @@ pub type Codegen = class {
         exit(1);
       }
       return self.cg_narrowConst(cv, ca);
+    }
+    if (k == CGN_INDEX) {
+      // #3821: `con B := A[1]` mit einem Konstantenfeld A. Bis 1.3.11C fiel der
+      // Index durch den Catch-all und B war still 0. Das Feld wird in der
+      // Deklarationsliste der Unit gesucht und sein Element gefaltet -- wie
+      // _kfKnoten im Parser fuer den Index (die beiden muessen uebereinstimmen).
+      var ixB: int64 := self.cg_nc0(node);
+      var ixDecl: int64 := 0 - 1;
+      if (ixB >= 0 && self.cg_nkind(ixB) == CGN_IDENT) {
+        var ixCur: int64 := self.conKopf;
+        while (ixCur >= 0 && ixDecl < 0) {
+          var ixK: int64 := self.cg_nkind(ixCur);
+          if ((ixK == CGN_CON_DECL || ixK == CGN_VAR_DECL)
+              && self.cg_nslen(ixCur) == self.cg_nslen(ixB)
+              && self.cg_seq(self.cg_nsval(ixCur), self.cg_nslen(ixCur), self.cg_nsval(ixB), self.cg_nslen(ixB)) != 0
+              && self.cg_nc1(ixCur) >= 0 && self.cg_nkind(self.cg_nc1(ixCur)) == 100) { ixDecl := ixCur; }
+          ixCur := self.cg_nnext(ixCur);
+        }
+      }
+      if (ixDecl < 0) {
+        if (self.conStreng != 0) {
+          EPrintStrLn("codegen error: Index in einem Konstantenausdruck verlangt ein Konstantenfeld dieser Unit mit Feldliteral (#3821)"c);
+          exit(1);
+        }
+        return 0;
+      }
+      var ixI: int64 := self.cg_evalConExpr(self.cg_nc1(node));
+      var ixEl: int64 := self.cg_nc0(self.cg_nc1(ixDecl));
+      while (ixI > 0 && ixEl >= 0) { ixEl := self.cg_nnext(ixEl); ixI := ixI - 1; }
+      if (ixI < 0 || ixEl < 0) {
+        if (self.conStreng != 0) {
+          EPrintStrLn("codegen error: Feldindex ausserhalb der Grenzen in einem Konstantenausdruck (#3821)"c);
+          exit(1);
+        }
+        return 0;
+      }
+      return self.cg_evalConExpr(ixEl);
     }
     if (k == CGN_FIELD) {
       var ez: int64 := alloc(8);
@@ -17879,6 +17924,14 @@ pub type Codegen = class {
       }
       return 0;
     }
+    // #3836: `s.d / 2` mit `d: uint64` rechnete vorzeichenbehaftet -- nur
+    // Bezeichner und Cast wurden erkannt. Feld, Element und Aufrufergebnis
+    // beantwortet cg_isU64Expr schon; hier dieselbe Frage (schmale Typen sind
+    // zero-extended geladen, ihre Antwort aendert nichts). Ein RECHENAUSDRUCK
+    // gehoert bewusst NICHT dazu: ebnf und der Referenzinterpreter (#3467)
+    // lassen nur Variable, Feld, Element, Aufruf und `as` vorzeichenlos rechnen;
+    // `(u + 0) >> 1` bleibt vorzeichenbehaftet.
+    if (k == CGN_FIELD || k == CGN_INDEX || k == CGN_CALL) { return self.cg_isU64Expr(ni); }
     return 0;
   }
 
@@ -28097,6 +28150,14 @@ pub type Codegen = class {
       self.cg_movRaxImm(88);
       self.cg_e8(0x0F); self.cg_e8(0x05);
 
+    } else if (self.cg_seq(fname, fnlen, "sys_symlink", 11)) {
+      // #3817: sys_symlink(target, dir_fd, link_path) -- Gestalt der lyxos-ABI
+      // (work/lyxos/syscalls.md 0x0213) ist symlinkat(2): syscall 266, rdi=target,
+      // rsi=dir_fd, rdx=link. dir_fd geht roh an den Kern (AT_FDCWD = -100), wie
+      // bei sys_readlinkat; das zweistellige `symlink` oben bleibt unveraendert.
+      self.cg_movRaxImm(266);
+      self.cg_e8(0x0F); self.cg_e8(0x05);
+
     } else if (self.cg_seq(fname, fnlen, "readlink", 8) ||
                self.cg_seq(fname, fnlen, "sys_readlink", 12)) {
       // readlink(path, buf, bufsiz): syscall 89 — rdi=path, rsi=buf, rdx=bufsiz
@@ -33162,10 +33223,39 @@ pub type Codegen = class {
     exit(1);
   }
 
+  // #3868: auch bei -O0 faellt `if TARGET_OS == ...` zur Uebersetzungszeit.
+  // Der Zielzweig gehoert dem Ziel, nicht der Optimierung: bei -O0 erreichte
+  // der inaktive LyxOS-Zweig in std/thread.lyx cg_futexArity (Linux-Stelligkeit)
+  // und brach die Uebersetzung ab. Sonst bleibt -O0 unveraendert (beide Zweige).
+  // Dieselben Namen faltet der IR-Weg (ir_lower, _irNameGleich "TARGET_OS" und
+  // "TARGET_ARCH") -- die beiden Aufzaehlungen muessen uebereinstimmen.
+  fn cg_nameIst(ni: int64, soll: pchar, n: int64): int64 {
+    if (self.cg_nkind(ni) != CGN_IDENT || self.cg_nslen(ni) != n) { return 0; }
+    var nm: int64 := self.cg_nsval(ni) as int64;
+    var i: int64 := 0;
+    while (i < n) {
+      if (peek8(nm + i) != peek8(soll as int64 + i)) { return 0; }
+      i += 1;
+    }
+    return 1;
+  }
+
+  fn cg_zielBedingung(c: int64): int64 {
+    if (self.cg_nkind(c) != CGN_BINOP) { return 0; }
+    var l: int64 := self.cg_nc0(c);
+    if (self.cg_nameIst(l, "TARGET_OS"c, 9) != 0) { return 1; }
+    if (self.cg_nameIst(l, "TARGET_ARCH"c, 11) != 0) { return 1; }
+    return 0;
+  }
+
   fn cg_genIf(ni: int64) {
     // WP-10g: dead-branch elimination — if condition is a compile-time constant
     var condNi: int64 := self.cg_nc0(ni);
-    if (self.cg_tryFold(condNi) != 0) {
+    var gefaltet: int64 := self.cg_tryFold(condNi);
+    if (gefaltet == 0 && self.optLevel == 0 && self.cg_zielBedingung(condNi) != 0) {
+      gefaltet := self.cg_foldConst(condNi);   // #3868: Zielwahl auch bei -O0
+    }
+    if (gefaltet != 0) {
       if (self.foldBuf != 0) {
         self.cg_genBlock(self.cg_nc1(ni));   // condition always true → emit then only
       } else {
@@ -33180,7 +33270,9 @@ pub type Codegen = class {
       }
       return;
     }
-    if (self.mcdcOn != 0) {   // #2943 Teil 2: Paarabdeckung bis 8 Bedingungen (Bitmap 2^(2n+1) Bit)
+    // #3842: ein vom Parser erzeugtes if (IF_SYNTH, Schranke/exhausted) ist keine Entscheidung.
+    var mcZaehlt: int64 := ((self.mcdcOn != 0) as int64) * ((self.cg_nival(ni) != 3842) as int64);
+    if (mcZaehlt != 0) {   // #2943 Teil 2: Paarabdeckung bis 8 Bedingungen (Bitmap 2^(2n+1) Bit)
       var nBed: int64 := self.cg_mcdcLeaves(condNi);
       if (nBed <= 31) { self.cg_genIfMcdc(ni); return; }   // Zeilenbits 2n+1 <= 63
       EPrintStr("warning: --mcdc-laufzeit: if-Entscheidung mit "c);
@@ -33190,7 +33282,7 @@ pub type Codegen = class {
     // #2943: Entscheidungszaehler (--mcdc-laufzeit): Auswertungen vor der Bedingung,
     // wahre Ergebnisse am Anfang des Then-Zweigs. Der Konstanten-Zweig oben zaehlt nicht.
     var mcId: int64 := 0 - 1;
-    if (self.mcdcOn != 0) { mcId := self.cg_mcdcId(ni); self.cg_emitMcdcInc(mcId * 16); }
+    if (mcZaehlt != 0) { mcId := self.cg_mcdcId(ni); self.cg_emitMcdcInc(mcId * 16); }
     // Evaluate condition
     // #2114: test rax, rax; jz else_label — oder direkt j(nicht cc)
     self.cg_genSprungWennFalsch(condNi);
@@ -38200,6 +38292,10 @@ pub type Codegen = class {
   // der Aufrufer muss den Unterschied machen, sonst addiert er stillschweigend
   // 0 fuer etwas Unbekanntes.
   pub fn SlFrameCount(): int64 { return self.slFrmCount; }
+  // #3820: Zeile i der Rahmentabelle (fuer --static-analysis).
+  pub fn SlFrameNamePtr(i: int64): int64 { return peek64(self.slFrmTab + i * 24); }
+  pub fn SlFrameNameLen(i: int64): int64 { return peek64(self.slFrmTab + i * 24 + 8); }
+  pub fn SlFrameSize(i: int64): int64 { return peek64(self.slFrmTab + i * 24 + 16); }
   pub fn SlFrameGroesse(nm: pchar, nl: int64): int64 {
     var i: int64 := 0;
     while (i < self.slFrmCount) {
@@ -39042,17 +39138,24 @@ pub type Codegen = class {
     // kennt aber nur den blanken Namen. Fallen darum zwei Funktionen auf
     // denselben Namen, behaelt cg_slFrmMerken den GROESSEREN Rahmen -- die
     // Summe wird dann zu hoch geschaetzt, nie zu niedrig.
-    self.cg_slFrmMerken(self.cg_nsval(ni), self.cg_nslen(ni), aligned);
+    // #3820: Je Aufruf liegen ausser `sub rsp` auch die Ruecksprungadresse und das
+    // gesicherte rbp auf dem Stapel (zusammen 16 Byte). Sie zaehlen mit -- bis
+    // 1.3.11C war jede Zahl hier eine Untergrenze um 16 Byte je Rahmen. NICHT
+    // erfasst bleiben die push-Befehle im Rumpf (Zwischenwerte, Argumente ab dem
+    // siebten); die Meldungen sagen das.
+    var slRahmen: int64 := aligned + 16;
+    self.cg_slFrmMerken(self.cg_nsval(ni), self.cg_nslen(ni), slRahmen);
 
     var slBytes: int64 := (self.cg_nival(ni) >> 16) & 16777215;
-    if (slBytes > 0 && aligned > slBytes) {
+    if (slBytes > 0 && slRahmen > slBytes) {
       EPrintStr("error: "c);
       sys_write(2, fname as int64, fnlen);
       EPrintStr(": @stack_limit("c);
       self.cg_eprintInt(slBytes);
       EPrintStr(") verletzt -- der Rahmen belegt "c);
-      self.cg_eprintInt(aligned);
+      self.cg_eprintInt(slRahmen);
       EPrintStrLn(" Byte"c);
+      EPrintStrLn("  (sub rsp + Ruecksprungadresse + rbp; push-Befehle im Rumpf sind nicht erfasst)"c);
       exit(1);
     }
 
@@ -42680,6 +42783,7 @@ pub type Codegen = class {
     // int64` das Enum. Deshalb dreimal: erst die Konstanten aus Literalen,
     // dann die Enums (die nun BASE kennen), dann die Konstanten erneut (die
     // nun P.Read kennen). Eine Reihenfolge allein kann es nicht geben.
+    self.conKopf := head;                 // #3821
     self.cg_collectCons(head);
     self.cg_prebuildEnums(head);
     // #2102: Der letzte Durchlauf ist STRENG — ein Name, den es dann noch
@@ -42859,6 +42963,11 @@ pub type Codegen = class {
         // Global variable: allocate 8 bytes in data section, register in global table
         // #1665: Der Vorlauf hat den Slot bereits angelegt — gIdx ist deshalb
         // der GEFUNDENE Eintrag, nicht der naechste freie.
+        // #3823: ein Slot, den der Vorlauf nicht angelegt hat (Deklaration in einem
+        // @if-Block), wird hier ausgerichtet -- dieselbe Rechnung wie in cg_prebuildGlobals.
+        var gAlN: int64 := self.cg_nival(cur) >> 8;
+        if (self.cg_findGlobalIdx(self.cg_nsval(cur), self.cg_nslen(cur)) < 0
+            && gAlN > 8 && gAlN <= 4096 && self.cg_nc2(cur) < 0) { while ((self.dataLen & (gAlN - 1)) != 0) { self.cg_edata(0); } }
         var doff: int64 := self.cg_addGlobal(self.cg_nsval(cur), self.cg_nslen(cur));
         var gIdx: int64 := self.cg_findGlobalIdx(self.cg_nsval(cur), self.cg_nslen(cur));
         var gtNode: int64 := self.cg_nc0(cur);
@@ -42889,6 +42998,8 @@ pub type Codegen = class {
           var gszNode: int64 := self.cg_nc1(gtNode);
           var gN: int64 := 0;
           if (gszNode >= 0 && self.cg_nkind(gszNode) == CGN_LIT_INT) { gN := self.cg_nival(gszNode); }
+          // #3821: ein Konstantenausdruck (`[N * 2]`, `[A[1]]`) zaehlt wie ein Literal.
+          else if (gszNode >= 0) { gN := self.cg_evalConExpr(gszNode); }
           if (gN <= 0 || gN > 0x1FFFFFF) {
             EPrintStr("codegen error: globales Array '"c);
             sys_write(2, self.cg_nsval(cur) as int64, self.cg_nslen(cur));
@@ -42994,6 +43105,11 @@ pub type Codegen = class {
             self.cg_addPatch(doff, aggBlock, 0, CG_PATCH_DATA_PTR);
             poke8(self.globalIsArray + gIdx, 3);
             aggKind := 3;
+            // #3862: in einer Unit im Objektabbild gehoert der Slot dem Wirt (blieb 0 --
+            // SIGSEGV beim ersten Zugriff). Die Init-Funktion holt den Block aus der
+            // Bump-Arena des Wirts und kopiert das Abbild hinein (cg_miBlockAnlegen);
+            // vorgemerkt VOR einem etwaigen Laufzeit-Startwert unten.
+            if (self.cg_miUnitWurzel() != 0) { self.cg_miVormerkenBlk(cur, aggBlock); }
           }
         }
 
@@ -43714,6 +43830,8 @@ pub type Codegen = class {
     self.lcbsFsArgCount   := 0;
     self.lcbsFsPathOff    := alloc(32 * 8);
     self.lcbsFsCapNoPath  := 0;
+    self.lcbsLlFailOff    := 0 - 1;
+    self.lcbsLlFailLen    := 0;
 
     // WP-T13: Audit-Felder
     self.lcbsMissingGrants := 0;
@@ -44470,6 +44588,19 @@ pub type Codegen = class {
     free(pathBuf, 32);
   }
 
+  // #3815: Meldung fuer den Fall, dass Landlock fehlt, obwohl ein `path:`
+  // genannt ist. Nur dann liegt sie in der Datensektion.
+  fn cg_genLlFailSection(): void {
+    if self.lcbsFsArgCount == 0 { return; }
+    if self.lcbsCompatMode != 0 { return; }
+    var msg: pchar := "FEHLER: Landlock nicht verfuegbar, @capabilities(path: ...) waere nicht durchgesetzt -- Abbruch (--capabilities=compat hebt die Sandbox ganz auf)\n"c;
+    var ml: int64 := StrLen(msg);
+    self.lcbsLlFailOff := self.dataLen;
+    self.lcbsLlFailLen := ml;
+    var mi: int64 := 0;
+    while mi < ml { self.cg_edata(StrCharAt(msg, mi) & 255); mi += 1; }
+  }
+
   // #1173: Die `path:`-Zeichenketten in die Datensektion legen. Muss wie
   // cg_genHwDevPathSection VOR cg_genFile() laufen, weil cg_emitLandlockInit
   // die Offsets braucht.
@@ -44531,6 +44662,7 @@ pub type Codegen = class {
     self.cg_e8(0xB8); self.cg_e8(0xBC); self.cg_e8(0x01); self.cg_e8(0x00); self.cg_e8(0x00); // mov eax, 444
     self.cg_e8(0x0F); self.cg_e8(0x05);                                              // syscall
     // test rax,rax; js rel32 → SKIP_ALL (Kernel < 5.13, kein Landlock)
+    // #3815: nennt ein fs-Argument einen Pfad, ist das Ziel stattdessen LL_FAIL.
     self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);
     self.cg_e8(0x0F); self.cg_e8(0x88);
     var jSkip1: int64 := self.codeLen; self.cg_e32(0);  // Placeholder jump 1
@@ -44721,14 +44853,42 @@ pub type Codegen = class {
     self.cg_e8(0x31); self.cg_e8(0xF6);                                       // xor esi, esi
     self.cg_e8(0xB8); self.cg_e8(0xBE); self.cg_e8(0x01); self.cg_e8(0x00); self.cg_e8(0x00); // mov eax, 446
     self.cg_e8(0x0F); self.cg_e8(0x05);
+    // #3815: schlaegt restrict_self fehl, ist die Pfadgrenze nicht gesetzt
+    var jFail3: int64 := 0 - 1;
+    if self.lcbsLlFailOff >= 0 {
+      self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);   // test rax, rax
+      self.cg_e8(0x0F); self.cg_e8(0x88);                      // js rel32 → LL_FAIL
+      jFail3 := self.codeLen; self.cg_e32(0);
+    }
     // close ruleset_fd
     self.cg_e8(0x8B); self.cg_e8(0x7C); self.cg_e8(0x24); self.cg_e8(0x20); // mov edi, [rsp+32]
     self.cg_e8(0xB8); self.cg_e8(0x03); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00); // mov eax, 3
     self.cg_e8(0x0F); self.cg_e8(0x05);
 
-    // SKIP_ALL: patch jSkip1 und jSkip2 → add rsp, 48
-    poke32(self.code + jSkip1, self.codeLen - jSkip1 - 4);
-    poke32(self.code + jSkip2, self.codeLen - jSkip2 - 4);
+    if self.lcbsLlFailOff >= 0 {
+      // jmp rel32 → SKIP_ALL (Erfolgsweg ueberspringt den Abbruchblock)
+      self.cg_e8(0xE9);
+      var jOver: int64 := self.codeLen; self.cg_e32(0);
+      // LL_FAIL: write(2, msg, len); exit_group(126)
+      poke32(self.code + jSkip1, self.codeLen - jSkip1 - 4);
+      poke32(self.code + jSkip2, self.codeLen - jSkip2 - 4);
+      poke32(self.code + jFail3, self.codeLen - jFail3 - 4);
+      self.cg_e8(0xBF); self.cg_e32(2);                                       // mov edi, 2
+      self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x35);                   // lea rsi, [rip+msg]
+      var ppLl: int64 := self.codeLen; self.cg_e32(0);
+      self.cg_addPatch(ppLl, self.lcbsLlFailOff, 0, CG_PATCH_STR);
+      self.cg_e8(0xBA); self.cg_e32(self.lcbsLlFailLen);                      // mov edx, len
+      self.cg_e8(0xB8); self.cg_e32(1);                                       // mov eax, 1
+      self.cg_e8(0x0F); self.cg_e8(0x05);                                     // syscall
+      self.cg_e8(0xBF); self.cg_e32(126);                                     // mov edi, 126
+      self.cg_e8(0xB8); self.cg_e32(231);                                     // mov eax, exit_group
+      self.cg_e8(0x0F); self.cg_e8(0x05);
+      poke32(self.code + jOver, self.codeLen - jOver - 4);
+    } else {
+      // SKIP_ALL: patch jSkip1 und jSkip2 → add rsp, 48
+      poke32(self.code + jSkip1, self.codeLen - jSkip1 - 4);
+      poke32(self.code + jSkip2, self.codeLen - jSkip2 - 4);
+    }
     // add rsp, 48
     self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC4); self.cg_e8(0x30);
   }
@@ -44986,6 +45146,7 @@ pub type Codegen = class {
     self.lcbsBpfDone := 1;
     self.cg_genHwDevPathSection(); // WP-H12: Gerätepfad-Strings in Datensektion
     self.cg_genFsPathSection();    // #1173: fs-Pfad-Strings in Datensektion
+    self.cg_genLlFailSection();    // #3815
     self.cg_emitProxyLoop();       // WP-R11: Proxy-Kind-Loop-Code in Codesektion (vor main)
     var miStartHaupt: int64 := self.miPendN;   // #2136
     self.cgMainHead := head; self.cgMainNodes := self.pNodes; self.cgMainSrc := self.pSrc;   // #3478
@@ -46360,7 +46521,7 @@ pub type Codegen = class {
     if (k == CGN_IDENT) {
       if (self.cg_findLocalIdx(self.cg_nsval(arg), self.cg_nslen(arg)) < 0
           && self.cg_isDeclaredFunc(self.cg_nsval(arg), self.cg_nslen(arg)) != 0) { return; }
-    } else if (k != CGN_FIELD && k != CGN_INDEX) { return; }
+    } else if (k == CGN_LIT_INT || k == CGN_LIT_NULL) { return; }   // #3809: Aufruf, Cast, Lambda u. a. tragen den Lyx-Eintrag ebenso wie Variable/Feld/Element; nur 0/NULL ist kein Funktionswert
     var b: int64 := self.externDecls + exd * CG_EXTERN_SZ;
     var nm: pchar := peek64(b) as pchar;
     var nl: int64 := peek64(b + CG_EXTERN_OFF_NAMELEN);
@@ -46989,6 +47150,13 @@ pub type Codegen = class {
     var slots: int64 := gN;
     if (gRow > 0) { slots := gN * gRow; }
     var bytes: int64 := 16 + slots * 8;
+    if (peek8(self.globalIsArray + gIdx) == 3) {
+      // #3862: eine Struct-Modulvariable (Wert-Struct) hat ihren Block ebenfalls im
+      // Abbild; derselbe Weg wie beim Array, nur die Groesse kommt vom Layout.
+      var stN: int64 := self.cg_nc0(d);
+      var stC: int64 := self.cg_ensureStructLayout(self.cg_nsval(stN), self.cg_nslen(stN));
+      bytes := (self.cg_classStructSize(stC) + 7) & (0 - 8);
+    }
     self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC6); self.cg_e32(bytes);   // mov rsi, bytes
     self.cg_e8(0xE8);
     var bpPos: int64 := self.codeLen;
@@ -47025,6 +47193,10 @@ pub type Codegen = class {
     }
     if (ini < 0 && blk >= 0 && gIdx >= 0 && doff >= 0 && peek8(self.globalIsArray + gIdx) == 2) {
       self.cg_miBlockAnlegen(d, gIdx, doff, blk);   // #3849: Array ohne Startwert
+      return;
+    }
+    if (blk >= 0 && gIdx >= 0 && doff >= 0 && peek8(self.globalIsArray + gIdx) == 3) {
+      self.cg_miBlockAnlegen(d, gIdx, doff, blk);   // #3862: Struct-Modulvariable
       return;
     }
     if (gIdx < 0 || doff < 0 || ini < 0) {

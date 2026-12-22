@@ -21,7 +21,7 @@ LYXC_LICENSE_REQUIRED ?= 0
 UNITS_SRC := $(shell find std  -name "*.lyx" | sort)
 DATA_SRC  := $(shell find data -name "*.lyx" | sort)
 
-VERSION   := 1.3.11C
+VERSION   := 1.3.11D
 VERSION_DATE := 2026-12-22
 # Laeufer der Testskripte. Vorgabe `bash`, also der Normalbetrieb. Ein Vorsatz
 # laesst sich darueber einhaengen, ohne eine der 674 Aufrufzeilen anzufassen:
@@ -369,8 +369,8 @@ units-baeume: lyxc
 	    macosx64)   z="--target=macos-x86_64" ;; \
 	    x86_64_win) z="--target=win64" ;; \
 	    win_arm64)  z="--target=windows-arm64" ;; \
-	    arm_cm)     z="--target=arm-cm" ;; \
-	    xtensa)     z="--target=xtensa" ;; \
+	    arm_cm)     z="--target=arm-cm4" ;; \
+	    xtensa)     z="--target=esp32" ;; \
 	    *) echo "LYU_BAEUME: '$$a' ist kein Baumname aus LyuArchName (src/lyu_reader.lyx)." >&2; \
 	       echo "Gueltig: x86_64 arm64 x86_64_win macosx64 riscv64 xtensa win_arm64 arm_cm lyxos" >&2; \
 	       exit 1 ;; \

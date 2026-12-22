@@ -65,8 +65,12 @@ fall "Feld als Wert (Alias)" 120 "$M" 'fn main(): int64 { var a: int64[2]; var b
 fall "Index ausserhalb ohne Pruefung" 120 "$M: undefiniert" 'fn main(): int64 { var a: int64[2]; var i: int64 := 2; return a[i]; }'
 fall "Index ausserhalb mit Pruefung" 1 'index out of bounds' 'fn main(): int64 { var a: int64[2]; var i: int64 := 2; return a[i]; }' --runtime-checks
 fall "Endlosrekursion" 120 "$M: Rekursionstiefe" 'fn f(n: int64): int64 { return f(n + 1); } fn main(): int64 { return f(0); }'
-fall "uint64-Feld teilen ohne Regel" 120 "$M: Vorzeichen" 'type S = struct { d: uint64; }; fn main(): int64 { var s: S; s.d := 0 - 1; PrintInt(s.d / 2); return 0; }'
-fall "uint64-Element vergleichen ohne Regel" 120 "$M: Vorzeichen" 'fn main(): int64 { var f: uint64[1]; f[0] := 0 - 1; if (f[0] > 1) { return 1; } return 0; }'
+# #3836: Feld, Element und Aufruf rechnen vorzeichenlos -- der Interpreter urteilt jetzt
+# (vorher "Vorzeichen nicht festgelegt"). Gemessen wird der WERT ueber den Exitcode.
+fall "uint64-Feld teilen rechnet vorzeichenlos" 7 '' 'type S = struct { d: uint64; }; fn main(): int64 { var s: S; s.d := 0 - 1; var q: int64 := s.d / 2; if (q == 9223372036854775807) { return 7; } return 0; }'
+fall "uint64-Element vergleichen rechnet vorzeichenlos" 1 '' 'fn main(): int64 { var f: uint64[1]; f[0] := 0 - 1; if (f[0] > 1) { return 1; } return 0; }'
+# Ein Rechenausdruck bleibt ohne Urteil: dort legt keine Quelle das Vorzeichen fest.
+fall "uint64-Rechnung teilen ohne Regel" 120 "$M: Vorzeichen" 'fn main(): int64 { var u: uint64 := 0 - 1; var v: uint64 := 0; PrintInt((u + v) / 2); return 0; }'
 fall "Aufruf in der Schleifengrenze" 120 "$M: Aufruf" 'fn g(): int64 { return 2; } fn main(): int64 { for i := 0 to g() { } return 0; }'
 fall "Schleifengrenze aendert sich" 120 "$M: Schleifengrenze" 'fn main(): int64 { var n: int64 := 2; for i := 0 to n { n := 5; } return 0; }'
 fall "Division durch null" 136 '' 'fn main(): int64 { var n: int64 := 0; return 7 / n; }'

@@ -2,6 +2,8 @@
 # Aufruf: quic_3417_server.py <verzeichnis> <modus>
 # Schreibt ca.der/fremd.der nach <verzeichnis>, meldet "PORT n" und je Ereignis
 # eine Zeile. Modus: any | aes128 | aes256 | chacha | verlust | korrupt | falschid | kein0rtt
+# | retry | retrykaputt (#3826: Retry-Paket, bei "kaputt" mit verfaelschtem
+# Integritaetstag) | tp:<feld>=<wert> (#3826: Transportparameter-Feld ueberschreiben, z.B. tp:ack_delay_exponent=21)
 import asyncio, datetime, random, sys
 
 from aioquic.asyncio import QuicConnectionProtocol, serve
@@ -55,12 +57,41 @@ if MODUS == "falschid":
     QuicConnection._serialize_transport_parameters = falsch
 
 
+if MODUS.startswith("tp:"):
+    # #3826: ein Transportparameter-Feld ueberschreiben (Wertebereichs-Pruefung
+    # des Clients). Greift unmittelbar vor dem Serialisieren.
+    import aioquic.quic.connection as _c
+    _feld, _wert = MODUS[3:].split("=")
+    _echt_push = _c.push_quic_transport_parameters
+
+    def _push(buf, params):
+        setattr(params, _feld, int(_wert))
+        return _echt_push(buf, params)
+
+    _c.push_quic_transport_parameters = _push
+
+
+if MODUS == "retrykaputt":
+    # Retry-Paket mit verfaelschtem Integritaetstag (letztes Byte gekippt).
+    import aioquic.asyncio.server as _srv
+    _echt_retry = _srv.encode_quic_retry
+
+    def _kaputt(*a, **k):
+        b = bytearray(_echt_retry(*a, **k))
+        b[-1] ^= 1
+        melde("retry verfaelscht gesendet")
+        return bytes(b)
+
+    _srv.encode_quic_retry = _kaputt
+
+
 class Echo(QuicConnectionProtocol):
     def quic_event_received(self, ev):
         if isinstance(ev, events.HandshakeCompleted):
             melde("handshake alpn", ev.alpn_protocol, "resumed", int(ev.session_resumed),
                   "early", int(ev.early_data_accepted),
-                  "suite", hex(int(self._quic.tls.key_schedule.cipher_suite)))
+                  "suite", hex(int(self._quic.tls.key_schedule.cipher_suite)),
+                  "retry", int(self._quic._retry_source_connection_id is not None))
         elif isinstance(ev, events.StreamDataReceived):
             daten = ev.data
             if daten.startswith(b"SERVER-KU"):
@@ -125,6 +156,7 @@ async def main():
         return None if MODUS == "kein0rtt" else tickets.get(label)
 
     server = await serve("127.0.0.1", 0, configuration=cfg, create_protocol=Echo,
+                         retry=MODUS in ("retry", "retrykaputt"),
                          session_ticket_handler=lambda t: tickets.__setitem__(t.ticket, t),
                          session_ticket_fetcher=holen)
     port = server._transport.get_extra_info("sockname")[1]

@@ -11,19 +11,18 @@ Die Probequellen stehen im Werkzeug.
 
 Jeder Befund ist ein Kandidat für ein eigenes Issue.
 
-- `@stack_limit` vergleicht die Summe der `sub rsp`-Werte entlang der längsten Aufrufkette.
-- Nicht mitgezählt sind je Aufruf die Rücksprungadresse (8 Byte) und das gesicherte `rbp` (8 Byte).
-  Auch `push`-Befehle im Rumpf fehlen, darunter die Argumente ab dem siebten.
-  Gegenüber Konzept 3.2 ist die Zahl deshalb eine Untergrenze.
+- `@stack_limit` vergleicht die Summe der Rahmen entlang der längsten Aufrufkette.
+  Je Aufruf zählt `sub rsp` plus Rücksprungadresse (8 Byte) plus gesichertes `rbp` (8 Byte) (#3820).
+  Nicht mitgezählt sind `push`-Befehle im Rumpf, darunter die Argumente ab dem siebten.
+  Die Zahl ist deshalb weiter eine Untergrenze; die Meldungen sagen das.
 - An einer Methode wird `@stack_limit` seit #3706 abgewiesen. Vorher wurde es angenommen und nicht geprüft. `@wcet` wird dort geprüft.
-- `--static-analysis` meldet für `var a: int64[32]` „ca. 8 Byte Rahmen“. Der Rahmen belegt 320 Byte.
-- `docs/ebnf.md` sagt, der Verbrauch der gerufenen Funktionen sei nicht erfasst.
-  Gemessen wird die Kette gebildet (1696 = 1664 + 32).
-- Die Meldung zur Kette sagt „Arrays liegen NICHT im Rahmen“.
-  Gemessen liegen `int64[32]` und `int64[256]` im Rahmen, erst ab 2056 Byte nicht.
+- `--static-analysis` schätzte den Rahmen vor dem Codegen aus der Zahl der Locals (`var a: int64[32]`: „ca. 8 Byte“; Rahmen: 320 Byte).
+  Seit #3820 steht die Schätzung als „mindestens … Byte Slots“, und nach dem Codegen folgt je Funktion der übersetzte Stapelbedarf (x86-64).
+- `docs/ebnf.md` sagte, der Verbrauch der gerufenen Funktionen sei nicht erfasst. Das stimmte seit #2919 nicht mehr und ist berichtigt.
+- Die Meldung zur Kette sagte „Arrays liegen NICHT im Rahmen“. Gemessen liegen `int64[32]` und `int64[256]` im Rahmen, erst ab 2056 Byte nicht. Die Meldung ist berichtigt.
 - Ein Builtin wie `PrintInt` im Rumpf zählt nicht mit und verhindert den Nachweis nicht.
   `@wcet` weist denselben Fall ab.
-- Ein Modul-`con`-Array mit Index bricht im Codegen ab (`Indexzugriff auf einen Ausdruck ohne Elementtyp`).
+- Ein Modul-`con`-Array mit anderem Elementtyp als `int64` (`pchar`, `f64`, `bool`, schmale Ganzzahl) brach beim Index im Codegen ab (`Indexzugriff auf einen Ausdruck ohne Elementtyp`). Behoben mit #3821.
 - Das Abbild hat kein `.rodata` und kein BSS. Literale liegen im beschreibbaren Segment.
   Die Dateigröße des RW-Segments ist gleich seiner Speichergröße.
 - `--map-file` nennt nur `.text` und `.data`. Startcode und Helferblock haben keine Symbole.
@@ -33,11 +32,11 @@ Jeder Befund ist ein Kandidat für ein eigenes Issue.
 ## Vorhandene Prüfungen, positiv und negativ
 
 | Sonde | Ergebnis | Meldung |
-|---|---|---|
+|---|---:|---|---:|---|---:|
 | @stack_limit positiv | uebersetzt |  |
-| @stack_limit negativ: Rahmen | abgewiesen | error: f: @stack_limit(64) verletzt -- der Rahmen belegt 320 Byte |
+| @stack_limit negativ: Rahmen | abgewiesen | error: f: @stack_limit(64) verletzt -- der Rahmen belegt 336 Byte |
 | @stack_limit negativ: Rekursion | abgewiesen | error: f: @stack_limit ist mit Rekursion nicht nachweisbar -- die Aufruftiefe ist unbeschraenkt |
-| @stack_limit negativ: Kette | abgewiesen | error: f: @stack_limit(1024) verletzt -- die Aufrufkette belegt 1728 Byte |
+| @stack_limit negativ: Kette | abgewiesen | error: f: @stack_limit(1024) verletzt -- die Aufrufkette belegt 1760 Byte |
 | @stack_limit negativ: Builtin im Rumpf | uebersetzt |  |
 | @stack_limit an Methode, Rahmen zu gross | abgewiesen | Parse error at line 1: @stack_limit gilt nur fuer Funktionen geschachtelte-Funktionen, nicht fuer eine Methode (#3706) |
 | @wcet positiv | uebersetzt |  |
@@ -55,15 +54,15 @@ Interrupt- und Signalrahmen sind nicht gemessen.
 
 | Fall | `sub rsp` | `push` im Prolog | `push` im Rumpf | Zugriff unter `rsp` | kleinstes uebersetzbares `@stack_limit` |
 |---|---:|---|---:|---|---:|
-| ohne Locals | 32 | rbp | 0 | nein | 32 |
-| ein int64-Local | 32 | rbp | 0 | nein | 32 |
-| fuenf int64-Locals | 96 | rbp | 0 | nein | 96 |
-| Array int64[32] (256 B) | 320 | rbp | 1 | nein | 320 |
-| Array int64[256] (2048 B) | 2112 | rbp | 1 | nein | 2112 |
-| Array int64[257] (2056 B) | 64 | rbp | 6 | nein | 64 |
-| Helfer mit int64[200] | 32 | rbp | 0 | nein | 1696 |
-| Kette f -> g -> h, je int64[100] | 864 | rbp | 1 | nein | 2592 |
-| Aufruf mit 9 Argumenten | 32 | rbp | 9 | nein | 128 |
+| ohne Locals | 32 | rbp | 0 | nein | 48 |
+| ein int64-Local | 32 | rbp | 0 | nein | 48 |
+| fuenf int64-Locals | 96 | rbp | 0 | nein | 112 |
+| Array int64[32] (256 B) | 320 | rbp | 1 | nein | 336 |
+| Array int64[256] (2048 B) | 2112 | rbp | 1 | nein | 2128 |
+| Array int64[257] (2056 B) | 64 | rbp | 6 | nein | 80 |
+| Helfer mit int64[200] | 32 | rbp | 0 | nein | 1728 |
+| Kette f -> g -> h, je int64[100] | 864 | rbp | 1 | nein | 2640 |
+| Aufruf mit 9 Argumenten | 32 | rbp | 9 | nein | 160 |
 
 ## Laufzeitanforderungen von Speicher
 

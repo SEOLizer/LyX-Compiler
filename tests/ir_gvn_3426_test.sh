@@ -150,6 +150,15 @@ vergleiche "Speicher: LOAD_FIELD ueber zwei Zweige" "$Q_FELD" irLoadField 3 1
 vergleiche "GEGENPROBE: Aufruf aendert die Globale" "$Q_M_RUF" irLoadGlobal 2 2
 vergleiche "GEGENPROBE: Store auf die Globale" "$Q_M_STORE" irLoadGlobal 2 2
 vergleiche "GEGENPROBE: Store auf das Feld" "$Q_M_FELD" irLoadField 2 2
+# #3850: Zuweisung an ein Local, dessen Adresse genommen ist (STORE_LOCAL auf einen
+# nicht einfachen Platz): das Feld dahinter liest denselben Speicher. Faellt das
+# Verwerfen der Speicherepoche an dieser Stelle weg, werden beide Lesungen eine
+# (LOAD_FIELD 1 statt 2) und das Ergebnis lautet 404 statt 405.
+Q_M_ADR='type Q = class { v: int64; }
+fn rechne(n: int64): int64 { var x: int64 := n; var p: int64 := @x; var q: Q := p as Q; var a: int64 := q.v; x := n + 1; var b: int64 := q.v; return a * 100 + b; }
+fn main(): int64 { return rechne(4) - 400; }'
+vergleiche "GEGENPROBE: Store auf ein Local mit genommener Adresse" "$Q_M_ADR" irLoadField 2 2
+wert "GEGENPROBE Adress-Local Wert" "$Q_M_ADR" 5
 vergleiche "GEGENPROBE: Store in einem Zweig, dann Zusammenfluss" "$Q_M_JOIN" irLoadGlobal 2 2
 vergleiche "GEGENPROBE: peek64 bleibt ein Aufruf" "$Q_PEEK" irCallBuiltin 2 2
 wert "Speicher Globale" "$Q_GLOB" 55

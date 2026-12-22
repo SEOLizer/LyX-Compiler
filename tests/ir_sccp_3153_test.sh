@@ -266,6 +266,24 @@ for Z in arm64 riscv64; do
     [ "$r2" = "$r0" ] && [ "$o2" = "$o0" ] && ok "$Z MIN / -1: rc=$r2 wie -O0" || no "$Z MIN/-1" "-O2 rc=$r2 '$o2' -O0 rc=$r0 '$o0'"
   else no "$Z MIN/-1" "uebersetzt nicht"; fi
 
+  # 5b. #3850: -Osafe behauptet nur nachweislich sichere Umformungen -- SCCP laeuft
+  # dort mit; belegt wird, dass x/0 und MIN/-1 im lebenden Zweig stehen bleiben und
+  # rc und Ausgabe wie bei -O0 sind, und dass der tote Zweig trotzdem faellt.
+  for Q in "dzl:$Q_DZ_LEBT" "mn:$Q_MIN"; do
+    n="${Q%%:*}"; q="${Q#*:}"
+    if bau $n "$q" $Z -Osafe && bau $n "$q" $Z -O0; then
+      a="$(erste $Z "$TMP/$n.$Z.-Osafe")"; d="$(zahl_div "$a")"
+      rs="$(lauf $Z "$TMP/$n.$Z.-Osafe")"; os="$(cat "$TMP/lauf.out")"
+      r0="$(lauf $Z "$TMP/$n.$Z.-O0")"; o0="$(cat "$TMP/lauf.out")"
+      [ "$d" -gt 0 ] && [ "$rs" = "$r0" ] && [ "$os" = "$o0" ] && ok "$Z -Osafe $n: Division bleibt, rc=$rs wie -O0" || no "$Z -Osafe $n" "div=$d rc=$rs '$os' -O0 rc=$r0 '$o0'"
+    else no "$Z -Osafe $n" "uebersetzt nicht"; fi
+  done
+  if bau dzt "$Q_DZ_TOT" $Z -Osafe; then
+    a="$(erste $Z "$TMP/dzt.$Z.-Osafe")"; d="$(zahl_div "$a")"
+    r="$(lauf $Z "$TMP/dzt.$Z.-Osafe")"
+    [ "$d" = 0 ] && [ "$r" = 12 ] && ok "$Z -Osafe x/0 im toten Zweig: keine Division, dz(7) = 12" || no "$Z -Osafe x/0 tot" "div=$d rc=$r"
+  else no "$Z -Osafe x/0 tot" "uebersetzt nicht"; fi
+
   # 6. Nebenwirkung im toten / lebenden Zweig
   if bau nt "$Q_NEBEN_TOT" $Z -O2 && bau nl "$Q_NEBEN_LEBT" $Z -O2; then
     a="$(erste $Z "$TMP/nt.$Z.-O2")"; c="$(zahl_ruf "$a")"

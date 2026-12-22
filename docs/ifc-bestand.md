@@ -10,8 +10,9 @@ Die Probequellen stehen im Werkzeug.
 ## Befunde
 
 Die Prämissen des Issues stimmen (Sonden T1 bis T8).
-Die Identität von Struct-Typen geht an diesen Stellen verloren (T14 bis T20, ohne T15):
-Indexausdruck, `return`, Funktionszeiger, Cast und importierte Typen.
+Die Identität von Struct-Typen ging an diesen Stellen verloren (T14 bis T20, ohne T15):
+Indexausdruck, `return`, Funktionszeiger, Cast und importierte Typen. Seit #3819 prüft sema
+alle außer dem Cast (T18); der Cast ist die ausdrückliche Umwandlung und bleibt offen.
 Die Feldzuweisung (T15) prüft seit #2826 den Typ des Feldes und weist `w.b := a` ab.
 Ein Typalias eines Grundtyps ist durchsichtig. Darauf kann ein Label nicht aufbauen.
 
@@ -41,13 +42,13 @@ Ein Typalias eines Grundtyps ist durchsichtig. Darauf kann ein Label nicht aufba
 | T11 | Struct | Zuweisung `b := a` | abgewiesen | sema error (line 3): Zuweisung: anderer benannter Typ |
 | T12 | Struct | Feld als Argument `f(w.a)` | abgewiesen | sema error (line 5): Argument: anderer benannter Typ |
 | T13 | Struct | Aufrufergebnis `f(mk())` | abgewiesen | sema error (line 5): Argument: anderer benannter Typ |
-| T14 | Struct | Indexausdruck `f(a[0])` | uebersetzt |  |
+| T14 | Struct | Indexausdruck `f(a[0])` | abgewiesen | sema error (line 4): Argument: anderer benannter Typ |
 | T15 | Struct | Feldzuweisung `w.b := a` | abgewiesen | sema error (line 4): Zuweisung: anderer benannter Typ |
-| T16 | Struct | `return a` in `fn g(): B` | uebersetzt |  |
-| T17 | Struct | Aufruf ueber Funktionszeiger | uebersetzt |  |
+| T16 | Struct | `return a` in `fn g(): B` | abgewiesen | sema error (line 3): Rueckgabe: anderer benannter Typ (#3819) |
+| T17 | Struct | Aufruf ueber Funktionszeiger | abgewiesen | sema error (line 4): Argument: anderer benannter Typ |
 | T18 | Struct | Cast `a as B` | uebersetzt |  |
-| T19 | Struct | importierte Typen: Variable `f(a)` | uebersetzt |  |
-| T20 | Struct | importierte Typen: `f(mk())` | uebersetzt |  |
+| T19 | Struct | importierte Typen: Variable `f(a)` | abgewiesen | sema error (line 2): Argument: anderer benannter Typ |
+| T20 | Struct | importierte Typen: `f(mk())` | abgewiesen | sema error (line 2): Argument: anderer benannter Typ |
 | T21 | Enum | Variable an anderes Enum | abgewiesen | sema error (line 4): Argument: anderer benannter Typ |
 | T22 | Klasse | Variable an andere Klasse | abgewiesen | sema error (line 4): Argument: anderer benannter Typ |
 | T23 | Umgehung | Cast ueber `int64` und zurueck | uebersetzt |  |

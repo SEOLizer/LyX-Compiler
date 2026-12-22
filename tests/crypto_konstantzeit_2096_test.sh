@@ -15,7 +15,7 @@
 #   letztes  Unterschied im LETZTEN Byte
 #   gleich2  wieder zwei gleiche Tags -- daraus kommt der RAUSCHBODEN
 #
-# Geurteilt wird auf den Median, nicht den Mittelwert (ein Ausreisser durch
+# Geurteilt wird auf das Minimum je Klasse (#3867, siehe med()), nicht den Mittelwert (ein Ausreisser durch
 # eine fremde Last verschiebt den Mittelwert, den Median nicht), und gegen
 # den selbst gemessenen Rauschboden statt gegen eine geratene Prozentzahl.
 #
@@ -114,13 +114,30 @@ fn main(): int64 {
   // Einlaufrunde: der ERSTE Aufruf misst Seitenfehler und kalten Cache.
   messe(gleichA, gleichB, laenge, wdh, senke);
 
+  // #3867: die Reihenfolge der vier Klassen DREHT sich je Probe. In fester
+  // Reihenfolge (gleich, erstes, letztes, gleich2) traf ein Takt- oder
+  // Cache-Verlauf innerhalb der Probe immer dieselbe Klasse -- gemessen
+  // unterschieden sich gleich und gleich2 (bis auf die Reihenfolge dasselbe)
+  // um bis zu 8 %. Gedreht verteilt sich dieser Fehler ueber alle Klassen.
+  var res: int64 := alloc(32);
   var p: int64 := 0;
   while (p < proben) {
+    var k: int64 := 0;
+    while (k < 4) {
+      var c: int64 := (k + p) & 3;
+      var t: int64 := 0;
+      if (c == 0) { t := messe(gleichA, gleichB, laenge, wdh, senke); }
+      if (c == 1) { t := messe(gleichA, erstesByte, laenge, wdh, senke); }
+      if (c == 2) { t := messe(gleichA, letztesByte, laenge, wdh, senke); }
+      if (c == 3) { t := messe(gleichB, gleichA, laenge, wdh, senke); }
+      poke64(res + c * 8, t);
+      k := k + 1;
+    }
     Print("probe ");    PrintInt(p);
-    Print(" gleich ");  PrintInt(messe(gleichA, gleichB, laenge, wdh, senke));
-    Print(" erstes ");  PrintInt(messe(gleichA, erstesByte, laenge, wdh, senke));
-    Print(" letztes "); PrintInt(messe(gleichA, letztesByte, laenge, wdh, senke));
-    Print(" gleich2 "); PrintInt(messe(gleichB, gleichA, laenge, wdh, senke));
+    Print(" gleich ");  PrintInt(peek64(res));
+    Print(" erstes ");  PrintInt(peek64(res + 8));
+    Print(" letztes "); PrintInt(peek64(res + 16));
+    Print(" gleich2 "); PrintInt(peek64(res + 24));
     PrintLn("");
     p := p + 1;
   }
@@ -152,18 +169,17 @@ lastwache_bericht
 ok()  { echo "PASS $1"; P=$((P+1)); }
 bad() { echo "FAIL $1${2:+ -- $2}"; F=$((F+1)); }
 
-med() {  # datei, spaltenname -> Median der Werte dieser Spalte
+# #3867: je Klasse der KLEINSTE Wert der Proben, nicht der Median. Fremde Last
+# (Zeitscheibe eines anderen Prozesses, VM-Diebstahl) macht eine Probe nur
+# LANGSAMER, nie schneller; ein Befehlsfolge-Unterschied, wie ihn ein frueher
+# Ausstieg erzeugt, steckt dagegen in JEDER Probe und damit auch im Minimum.
+# Der Median wanderte unter Last (gemessen, 6 Busy-Loops auf 2 Kernen: 1 von 6
+# Laeufen rot, Unterschiede bis 22 % bei WDH=320000, weil die Messfenster dort
+# laenger als eine Zeitscheibe sind).
+med() {  # datei, spaltenname -> Minimum der Werte dieser Spalte
   awk -v feld="$2" '
-    function sortiere(a, m,   i, j, t) {
-      for (i = 0; i < m; i++) for (j = i + 1; j < m; j++)
-        if (a[j] + 0 < a[i] + 0) { t = a[i]; a[i] = a[j]; a[j] = t }
-    }
-    /^probe / { for (i = 1; i < NF; i++) if ($i == feld) { v[n++] = $(i+1) } }
-    END {
-      if (n == 0) { print ""; exit }
-      sortiere(v, n)
-      print (n % 2) ? v[int(n/2)] : int((v[n/2 - 1] + v[n/2]) / 2)
-    }
+    /^probe / { for (i = 1; i < NF; i++) if ($i == feld) { if (n == 0 || $(i+1) + 0 < m + 0) m = $(i+1); n++ } }
+    END { if (n == 0) print ""; else print m }
   ' "$1"
 }
 
@@ -207,7 +223,8 @@ anlauf() {  # wdh
 # der Unterschied drei Groessenordnungen gross.
 WDH_IST="$WDH"
 bestanden=1
-for versuch in 1 2 3; do
+VERSUCHE=5
+for versuch in $(seq 1 $VERSUCHE); do
   anlauf "$WDH_IST"; rc=$?
   if [ "$rc" = 2 ]; then exit 1; fi
 
@@ -229,9 +246,13 @@ for versuch in 1 2 3; do
     bestanden=0
     break
   fi
-  if [ "$versuch" != 3 ]; then
-    echo "    ein Unterschied liegt ueber der Schwelle — Wiederholungen x4 und neu messen"
-    WDH_IST=$(( WDH_IST * 4 ))
+  # #3867: neu messen mit DERSELBEN Fensterlaenge. Ein Leck ist reproduzierbar
+  # und steht in jedem Anlauf; ein Ausschlag durch Last oder VM-Diebstahl ist
+  # es nicht. Vervierfachen (frueher) machte die Fenster laenger als eine
+  # Zeitscheibe und unter Last die Streuung groesser statt kleiner (gemessen:
+  # 22 % Unterschied bei WDH=320000 gegen 1-8 % bei 20000).
+  if [ "$versuch" != "$VERSUCHE" ]; then
+    echo "    ein Unterschied liegt ueber der Schwelle — Anlauf $versuch von $VERSUCHE, neu messen"
   fi
 done
 
@@ -246,7 +267,7 @@ else
   [ "$D1" -le "${SCHWELLE:-0}" ] || bad "frueher Ausstieg" "Unterschied $D1 us ueber der Schwelle $SCHWELLE us (gleich=$MG erstes=$ME)"
   [ "$D2" -le "${SCHWELLE:-0}" ] || bad "Stelle messbar" "Unterschied $D2 us ueber der Schwelle $SCHWELLE us (erstes=$ME letztes=$ML)"
   [ "$D3" -le "${SCHWELLE:-0}" ] || bad "Laufzeit datenabhaengig" "Unterschied $D3 us ueber der Schwelle $SCHWELLE us (gleich=$MG letztes=$ML)"
-  echo "    Drei Anlaeufe bis WDH=$WDH_IST, der Unterschied blieb."
+  echo "    $VERSUCHE Anlaeufe, der Unterschied blieb in jedem."
 fi
 
 echo "--- $P PASS, $F FAIL"
