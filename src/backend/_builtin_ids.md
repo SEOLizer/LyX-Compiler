@@ -35,10 +35,10 @@ gegen genau diese Liste, ein nicht eingetragener Aufrufer gilt als Kollision.
 | 10 | Datenbarriere (DMB SY / FENCE iorw,iorw / MFENCE) | `mem_barrier` | x86, arm64 (Linux UND Windows seit #3341), riscv, lyxos seit #3191; arm_cm/xtensa abgewiesen |
 | 11 | Befehlsbarriere (ISB SY / FENCE.I / LFENCE) | `inst_barrier` | wie 10 |
 | 12 | Formatierte Ausgabe | `Printf` | war bis 1.0.11C fälschlich 10 |
-| 13 | `write(2, ptr, strlen(ptr))` | `EPrintStr`, `EPrintStrLn`, `EPrint`, `panic`, `Inspect` | #1388; Länge rechnet das Backend selbst |
+| 13 | `write(2, ptr, strlen(ptr))` | `EPrintStr`, `EPrintStrLn`, `EPrint`, `EPrintLn`, `EPrintBool`, `PrintLn`, `panic`, `Inspect` | #1388; Länge rechnet das Backend selbst; #3837: `EPrint`/`EPrintLn`/`EPrintBool` laufen über das gemeinsame Print-Lowering (`PrintLn`), das mit `pnErr` nach fd 2 schreibt |
 | 14 | Zeilenumbruch nach stderr | `EPrintStrLn`, `EPrintLn`, `panic`, `Inspect` | #1388 |
 | 15 | Länge einer Zeichenkette | `StrLen`, `StrLength`, `EPrintInt`, `StrSplit`, `Inspect` | #1388; EPrintInt nutzt sie seit #2266 ausserhalb von lyxos (IntToStr + StrLen + write(2, …)) |
-| 16 | Ganzzahl als Dezimaltext, Zeiger zurück | `IntToStr`, `StrFromInt`, `EPrintInt`, `Inspect` | #1720; der Puffer stammt seit #2227 aus dem Bump-Block, nicht vom Stapel — er muss den Aufruf überleben; EPrintInt siehe 15 |
+| 16 | Ganzzahl als Dezimaltext, Zeiger zurück | `IntToStr`, `StrFromInt`, `EPrintInt`, `PrintLn`, `Inspect` | #1720; der Puffer stammt seit #2227 aus dem Bump-Block, nicht vom Stapel — er muss den Aufruf überleben; EPrintInt siehe 15 |
 | 17 | Anzahl der Programmargumente | `GetArgC` | #1720; lyxos: Startrumpf legt argc/argv ab (#1754); arm64/riscv: argv in x28/s10, GetArgC zählt bis NULL (#2110) |
 | 18 | Zeiger auf den Argumentvektor | `GetArgV`, `GetArg` | #1720; `GetArg(i)` ist ID 18 plus ein Lesezugriff, keine eigene ID |
 | 19 | Zeiger auf den Umgebungsblock | `GetEnvBlock` | #1720; auf lyxos und Linux 0 — nur die win64-Laufzeit setzt ihn (#1677) |
