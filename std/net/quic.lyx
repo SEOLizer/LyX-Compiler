@@ -6,7 +6,9 @@
 // Wiederholung, Schluesselerneuerung und 0-RTT. Gemessen gegen aioquic
 // (tests/quic_3417_test.sh).
 //
-// Nicht enthalten: Serverrolle, Retry, Versionsaushandlung, Staukontrolle
+// Retry (Client-Seite, #3826): Token, Integritaetstag, retry_source_connection_id.
+//
+// Nicht enthalten: Serverrolle, Versionsaushandlung, Staukontrolle
 // (RFC 9002), Verbindungsmigration, unidirektionale und vom Server geoeffnete
 // Streams, HTTP/3.
 //
@@ -781,6 +783,10 @@ type QV = class {
   mAlt: int64; mStream: int64; mStreams: int64;   // gemerkte Grenzen (0-RTT)
   paket: int64; klar: int64; rahmen: int64;       // Kratzpuffer
   tlsAus: int64;                                   // Ausgabe von std.net.tls13
+  // Retry (RFC 9000 8.1.2, 17.2.5; #3826): Token fuer jeden weiteren Initial,
+  // das retry_source_connection_id, das die Gegenseite in ihren
+  // Transportparametern bestaetigen MUSS, und ob schon ein Retry galt.
+  token: int64; tokenLen: int64; retryScid: int64; retryLen: int64; retryDa: int64;
 };
 
 // Fehlerwerte in QUICConn.rc
@@ -991,7 +997,11 @@ fn _qSende(v: QV, ebene: int64, frames: int64, len: int64): int64 {
     _qKopie(h + p, v.dcid, v.dcidLen); p += v.dcidLen;
     poke8(h + p, QUIC_CONN_ID_LEN); p += 1;
     _qKopie(h + p, v.scid, QUIC_CONN_ID_LEN); p += QUIC_CONN_ID_LEN;
-    if (ebene == 0) { poke8(h + p, 0); p += 1; }      // Token-Laenge
+    if (ebene == 0) {                                   // Token (nach einem Retry gefuellt)
+      if (v.tokenLen < 64) { poke8(h + p, v.tokenLen); p += 1; }
+      else { poke8(h + p, 64 + (v.tokenLen >> 8)); poke8(h + p + 1, v.tokenLen & 255); p += 2; }
+      _qKopie(h + p, v.token, v.tokenLen); p += v.tokenLen;
+    }
     lenPos := p;
     p += 2;
   }
@@ -1235,6 +1245,7 @@ fn _qTpLesen(v: QV): bool {
   var p: int64 := 0;
   var odcid: bool := false;
   var isc: bool := false;
+  var rsc: bool := false;
   var maxData: int64 := 0;
   var maxSD: int64 := 0;
   var maxS: int64 := 0;
@@ -1256,7 +1267,10 @@ fn _qTpLesen(v: QV): bool {
       isc := CTMemEqual(b + p, v.dcid, n) == -1;
       if (!isc) { return false; }
     } else if (id == $10) {
-      return false;                     // retry_source_connection_id ohne Retry
+      // retry_source_connection_id: nur nach einem Retry, und dann genau die
+      // Quell-ID des Retry-Pakets (RFC 9000 7.3).
+      if (v.retryDa == 0 || n != v.retryLen || CTMemEqual(b + p, v.retryScid, n) != -1) { return false; }
+      rsc := true;
     } else if (id == 1) {
       var idle: int64 := _qTpWert(b, p, n);
       if (idle > 0 && idle < v.idleMs) { v.idleMs := idle; }
@@ -1290,6 +1304,7 @@ fn _qTpLesen(v: QV): bool {
     }
     p += n;
   }
+  if (v.retryDa == 1 && !rsc) { return false; }   // Retry ohne Bestaetigung (7.3)
   if (!odcid || !isc || maxData < 0 || maxSD < 0 || maxS < 0) { return false; }
   // Angenommenes 0-RTT: die Gegenseite darf die Grenzen nicht senken (7.4.1).
   if (v.fruehZustand == 2 && (maxData < v.mAlt || maxSD < v.mStream || maxS < v.mStreams)) { return false; }
@@ -1646,6 +1661,84 @@ fn _qVnEcht(v: QV, b: int64, ende: int64): bool {
   return true;
 }
 
+// Retry-Paket (RFC 9000 17.2.5, 8.1.2; RFC 9001 5.8): Integritaetstag pruefen,
+// dann Token merken, an die neue Quell-ID der Gegenseite wenden, Initial-
+// Schluessel daraus neu ableiten und das ClientHello mit Token wiederholen.
+// Ein Retry gilt hoechstens einmal, nur vor der ersten Antwort, und nie mit
+// leerem Token oder falschem Tag -- solche Pakete werden STILL verworfen
+// (17.2.5.2: ein Angreifer koennte sie einstreuen).
+//
+// Mit 0-RTT in der Luft (fruehZustand != 0) ist ein Retry noch nicht
+// umgesetzt: laut abbrechen statt die fruehen Daten still zu verlieren.
+fn _qRetry(v: QV, b: int64, ende: int64, p: int64, scidPos: int64, scidLen: int64) {
+  if (v.dcidFest == 1 || v.retryDa == 1) { return; }
+  var tl: int64 := ende - p - 16;
+  if (tl < 1 || tl > 1000 || scidLen < 1) { return; }
+  // Pseudo-Paket: Laenge der ersten Ziel-ID, diese ID, dann das Paket ohne Tag.
+  var ps: int64 := alloc(1 + 8 + ende);
+  poke8(ps, 8);
+  _qKopie(ps + 1, v.erstDcid, 8);
+  _qKopie(ps + 9, b, ende - 16);
+  var key: int64 := alloc(16);
+  var nonce: int64 := alloc(12);
+  // Festwerte aus RFC 9001 5.8 (QUIC v1).
+  poke8(key + 0, 190);
+  poke8(key + 1, 12);
+  poke8(key + 2, 105);
+  poke8(key + 3, 11);
+  poke8(key + 4, 159);
+  poke8(key + 5, 102);
+  poke8(key + 6, 87);
+  poke8(key + 7, 90);
+  poke8(key + 8, 29);
+  poke8(key + 9, 118);
+  poke8(key + 10, 107);
+  poke8(key + 11, 84);
+  poke8(key + 12, 227);
+  poke8(key + 13, 104);
+  poke8(key + 14, 200);
+  poke8(key + 15, 78);
+  poke8(nonce + 0, 70);
+  poke8(nonce + 1, 21);
+  poke8(nonce + 2, 153);
+  poke8(nonce + 3, 211);
+  poke8(nonce + 4, 93);
+  poke8(nonce + 5, 99);
+  poke8(nonce + 6, 43);
+  poke8(nonce + 7, 242);
+  poke8(nonce + 8, 35);
+  poke8(nonce + 9, 152);
+  poke8(nonce + 10, 37);
+  poke8(nonce + 11, 187);
+  var leer: int64 := alloc(16);
+  var ok: bool := AesGcmOpen(key, 16, nonce, 12, ps, 9 + ende - 16, leer, 0, b + ende - 16, 16, leer);
+  free(ps, 1 + 8 + ende); free(key, 16); free(nonce, 12); free(leer, 16);
+  if (!ok) { return; }
+  if (v.fruehZustand != 0) { _qFehler(v, QUIC_CONN_ERR_NICHT_UNTERSTUETZT); v.zu := 1; return; }
+  v.token := _qNull(1024);
+  _qKopie(v.token, b + p, tl);
+  v.tokenLen := tl;
+  v.retryScid := _qNull(20);
+  _qKopie(v.retryScid, scidPos, scidLen);
+  v.retryLen := scidLen;
+  v.retryDa := 1;
+  _qKopie(v.dcid, scidPos, scidLen);
+  v.dcidLen := scidLen;
+  var c: QSchluessel := _qsNeu(0x1301);
+  var s: QSchluessel := _qsNeu(0x1301);
+  QUICDeriveInitial(v.dcid, v.dcidLen, 1, c.geheim, c.key, c.iv, c.hp);
+  QUICDeriveInitial(v.dcid, v.dcidLen, 0, s.geheim, s.key, s.iv, s.hp);
+  _qHpPlan(0x1301, c.hp, c.hpRk);
+  _qHpPlan(0x1301, s.hp, s.hpRk);
+  _qsFrei(v.e0.schreiben); _qsFrei(v.e0.lesen);
+  v.e0.schreiben := c;
+  v.e0.lesen := s;
+  // Das ClientHello geht von vorn hinaus; die alten Initial-Pakete sind erledigt.
+  _qTabelleRaeumen(v, 0);
+  v.e0.txGesendet := 0;
+  _qSpuelen(v);
+}
+
 // Ein Paket ab b (ende = Datagrammende). Rueckgabe: Laenge des Pakets im
 // Datagramm, 0 = Rest verwerfen.
 fn _qPaket(v: QV, b: int64, ende: int64, klar: int64): int64 {
@@ -1674,8 +1767,7 @@ fn _qPaket(v: QV, b: int64, ende: int64, klar: int64): int64 {
     p += scidLen;
     var typ: int64 := (erstes >> 4) & 3;
     if (typ == 3) {
-      // Retry: nicht umgesetzt. Nur vor der ersten Antwort ernst nehmen (17.2.5.2).
-      if (v.dcidFest == 0) { _qFehler(v, QUIC_CONN_ERR_NICHT_UNTERSTUETZT); v.zu := 1; }
+      _qRetry(v, b, ende, p, scidPos, scidLen);
       return 0;
     }
     if (typ == 1) { return 0; }                  // 0-RTT sendet nur der Client
@@ -1827,6 +1919,7 @@ fn _qNeu(ip: int64, port: int64, cfg: int64): QV {
   v.ptoMs := Q_PTO_MS; v.zuletzt := NowMs(); v.idleMs := 30000; v.empfangenUm := v.zuletzt;
   v.peerCode := 0 - 1; v.tlsAlert := 0 - 1; v.fruehZustand := 0;
   v.mAlt := 0; v.mStream := 0; v.mStreams := 0;
+  v.token := 0; v.tokenLen := 0; v.retryScid := 0; v.retryLen := 0; v.retryDa := 0;
   v.paket := _qNull(2048); v.klar := _qNull(2048); v.rahmen := _qNull(2048); v.tlsAus := _qNull(Q_TLSAUS);
   v.tls := TlsNeu(cfg);
   var sock: UDPSocket := UDPSocketNew();
@@ -1877,6 +1970,8 @@ fn _qFrei(v: QV) {
   if (v.fd >= 0) { var sock: UDPSocket; sock.fd := v.fd; UDPSocketClose(sock); }
   free(v.dcid, 20); free(v.scid, 8); free(v.erstDcid, 8); free(v.tp, 128); free(v.peerTp, 1024);
   free(v.gesendet, Q_GESENDET * 64); free(v.s0, Q_STREAMS * 8);
+  if (v.token != 0) { free(v.token, 1024); }
+  if (v.retryScid != 0) { free(v.retryScid, 20); }
   free(v.paket, 2048); free(v.klar, 2048); free(v.rahmen, 2048); free(v.tlsAus, Q_TLSAUS);
   dispose v;
 }
