@@ -141,6 +141,13 @@ ohne Startwert (x86-64 legt ein Objekt an, arm64 setzt null).
 Nicht umgesetzt (rc 120): `defer` mit Block oder Methodenaufruf; `exit`,
 Abbruch (`panic`, `assert`, Laufzeitprüfung) bei angemeldetem `defer`, weil
 keine Quelle festlegt, ob sie dann laufen.
+| 4 Ausnahmen | `throw` (Ganzzahl), `try`/`catch (e: int64)`/`finally`, Wurf durch beliebig viele Rahmen und Schleifen, unbehandelter Wurf endet mit rc 1 ohne Meldung | 74 (kein Bestandsprogramm ohne Import wirft) |
+
+Ein Wurf ist ein Signal: jede Auswertung liefert danach nur 0 und führt nichts
+mehr aus, bis ein `try` es löst; der Rest eines Ausdrucks läuft also nicht.
+Nicht umgesetzt (rc 120): mehrere `catch`-Klauseln und typisierter Fang (Typfilter
+§12), `return`/`break`/`continue` aus einem `try` mit `finally`, `throw` bei
+angemeldetem `defer`.
 
 `alloc` und `free` sind keine Builtins, sondern Funktionen aus `std.alloc`; sie
 folgen mit dem Schritt "Module". `==` auf `pchar` bleibt rc 120: keine Quelle

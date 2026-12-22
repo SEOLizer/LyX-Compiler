@@ -19,7 +19,7 @@ lyxref_bauen "$TMP/x86" || exit 1
 lyxref_bauen "$TMP/arm64" --target=arm64 || exit 1
 # Mindestzahl ausgefuehrter Korpusprogramme: ein Interpreter, der alles
 # abweist, waere sonst gruen.
-MINDEST=27
+MINDEST=28
 
 # lauf ZIEL PROGRAMM [Schalter] -> $TMP/out, $TMP/err, rc
 lauf() {
@@ -56,6 +56,9 @@ fall "Klasse ohne Startwert" 120 "$M: Klasse ohne Startwert" 'type K = class { a
 fall "Klasse mit implements" 120 "$M" 'type I = interface { fn F(): int64; }; type K = class implements I { fn F(): int64 { return 1; } }; fn main(): int64 { return 0; }'
 fall "f64" 120 "$M" 'fn main(): int64 { var x: f64 := 1.5; return 0; }'
 fall "defer mit Block" 120 "$M: defer" 'fn main(): int64 { defer { PrintInt(1); } return 0; }'
+fall "catch mit anderem Typ" 120 "$M: catch" 'fn main(): int64 { try { throw 1; } catch (e: pchar) { } return 0; }'
+fall "throw bei angemeldetem defer" 120 "$M: throw" 'fn f() { PrintInt(1); } fn main(): int64 { defer f(); try { throw 1; } catch (e: int64) { } return 0; }'
+fall "Wurf im Ausdruck: Rest laeuft nicht" 3 '' 'fn w(): int64 { throw 3; } fn main(): int64 { var z: int64 := 0; try { z := 8 / (w() - 3 + 0 * z); } catch (e: int64) { return e; } return 99; }'
 fall "exit bei angemeldetem defer" 120 "$M: exit" 'fn main(): int64 { defer PrintInt(1); exit(3); return 0; }'
 fall "Feld als Wert (Alias)" 120 "$M" 'fn main(): int64 { var a: int64[2]; var b: int64[2] := a; return 0; }'
 fall "Index ausserhalb ohne Pruefung" 120 "$M: undefiniert" 'fn main(): int64 { var a: int64[2]; var i: int64 := 2; return a[i]; }'
