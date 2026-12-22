@@ -113,7 +113,7 @@ $(UNIT_DEPS): tools/unit_deps.sh $(UNITS_SRC) $(DATA_SRC)
 # frischen Checkout raeumt statt an der fehlenden Datei zu scheitern.
 -include $(UNIT_DEPS)
 
-.PHONY: build bootstrap singularity lint test test-messung test-external test-lyxos test-lyx-integration test-known-red snapshot snapshot-update clean package precompile-units install-bin install-data lic_build_flags keygen deb dist dist-win64 dist-linux zip-win64 zip-win-arm64 zip-windows
+.PHONY: bench bench-list bench-doctor bench-report build bootstrap singularity lint test test-messung test-external test-lyxos test-lyx-integration test-known-red snapshot snapshot-update clean package precompile-units install-bin install-data lic_build_flags keygen deb dist dist-win64 dist-linux zip-win64 zip-win-arm64 zip-windows
 
 # #3101: ein nacktes `make` baut den Compiler. Ohne diese Zeile war die erste
 # Regel im Makefile das Ziel — build/unit_deps.mk —, und `make` endete im
@@ -678,3 +678,17 @@ test-lyxos-units: lyxc
 	  echo "Diese Eintraege sind ueberholt:$$auferstanden"; exit 1; \
 	fi; \
 	test $$fail -eq 0
+
+# Benchmark-System (Konzept 1.0): python3 -m bench. Kein Download, keine
+# Systemeinstellung. LYXC/BASE/CASE/PROFILE/RUN wie in bench/README.md.
+LYXC ?= ./lyxc
+PROFILE ?= quick
+CASE ?= rt.array.u32
+bench:
+	python3 -m bench run --lyxc $(LYXC) --case $(CASE) --profile $(PROFILE) $(if $(BASE),--base $(BASE))
+bench-list:
+	python3 -m bench list
+bench-doctor:
+	python3 -m bench doctor --lyxc $(LYXC)
+bench-report:
+	python3 -m bench report $(RUN)
