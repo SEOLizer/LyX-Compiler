@@ -4366,10 +4366,47 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   // #1082: Konstante gegen die Grenzen eines Bereichstyps pruefen.
   // #2825: Set<T>.
   fn _istSetTyp(tn: int64): int64 {
+    // #3839: Feld/Modulvariable einer importierten Unit -- nlTab merkt Bit 5 (Set) ab.
+    if (tn <= -2) { return (peek64(self.nlTab + (0 - tn - 2) * 64 + 32) >> 5) & 1; }
     if (tn < 0 || tn >= self.pNodeCount || self.sn_kind(tn) != SNK_TYPE_NAME) { return 0; }
     if (self._strNEq(self.sn_sVal(tn), self.sn_sLen(tn), "Set"c, 3) == 0) { return 0; }
     if (self.sn_c0(tn) < 0) { return 0; }
     return 1;
+  }
+
+  // #3839: Map<K, V> -- wie _istSetTyp, auch fuer importierte Mitglieder (nlTab Bit 6).
+  fn _istMapTypN(tn: int64): int64 {
+    if (tn <= -2) { return (peek64(self.nlTab + (0 - tn - 2) * 64 + 32) >> 6) & 1; }
+    if (tn < 0 || tn >= self.pNodeCount || self.sn_kind(tn) != SNK_TYPE_NAME) { return 0; }
+    if (self._strNEq(self.sn_sVal(tn), self.sn_sLen(tn), "Map"c, 3) == 0) { return 0; }
+    if (self.sn_c0(tn) < 0) { return 0; }
+    return 1;
+  }
+
+  // #3839: Eine Map (Typknoten Map<K,V> oder Local `var m := {k: v}` / `{}`).
+  fn _istMapWert(ni: int64): int64 {
+    if (ni < 0) { return 0; }
+    if (self._istMapTypN(self._nlTypVon(ni)) != 0) { return 1; }
+    if (self.sn_kind(ni) != SNK_IDENT) { return 0; }
+    var si: int64 := self.Lookup(self.sn_sVal(ni), self.sn_sLen(ni));
+    if (si < 0 || self.SymKind(si) != SYM_VAR) { return 0; }
+    var d: int64 := self.SymNodeIdx(si);
+    if (d < 0 || d >= self.pNodeCount || self.sn_kind(d) != SNK_VAR_DECL || self.sn_c0(d) >= 0) { return 0; }
+    if (self.sn_c1(d) >= 0 && self.sn_kind(self.sn_c1(d)) == SNK_MAP_LIT) { return 1; }
+    return 0;
+  }
+
+  // #3839: Set und Map sind Handles, kein Zahlwert. `var c: int64 := s;` und die
+  // Verwandten uebersetzten klaglos (der Handle als Zahl). Geprueft wird am Ziel mit
+  // Skalartyp; ein ausdruecklicher Cast bleibt die Zusicherung des Schreibers.
+  fn _mengeZahl(wantTn: int64, v: int64) {
+    if (wantTn < 0 || wantTn >= self.pNodeCount || v < 0) { return; }
+    if (self.sn_kind(wantTn) != SNK_TYPE_NAME) { return; }
+    var tid: int64 := self.ResolveType(wantTn);
+    if (self._istSkalarTyp(tid) == 0 && tid != TY_CHAR) { return; }
+    if (self._istSetWert(v) != 0 || self._istMapWert(v) != 0) {
+      self._errorNode("Set<T>/Map<K,V> ist ein Handle, kein Zahlwert -- hier ist ein Skalar verlangt (#3839)"c, v);
+    }
   }
 
   fn _setElemOk(el: int64): int64 {
@@ -4413,6 +4450,9 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   fn _keinSetOperand(e: int64) {
     if (e >= 0 && self._istSetWert(e) != 0) {
       self._errorNode("Set<T>: kein Operator und keine Bedingung -- nur `x in s`, s.add(x), s.remove(x), len(s) (#2825)"c, e);
+    } else if (e >= 0 && self._istMapWert(e) != 0) {
+      // #3839: dieselbe Aussage fuer Map -- ein Handle, kein Zahlwert.
+      self._errorNode("Map<K,V>: kein Operator und keine Bedingung -- nur m[k], `k in m`, len(m) (#3839)"c, e);
     }
   }
 
@@ -5647,6 +5687,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       if (k == SNK_TYPE_NAME) {
         tNl := self.sn_sLen(tn);
         tNm := self._fldKopie(self.sn_sVal(tn), tNl);
+        if (self._istSetTyp(tn) != 0) { bits := bits | 32; }      // #3839
+        if (self._istMapTypN(tn) != 0) { bits := bits | 64; }     // #3839
       } else if ((k == SNK_TYPE_ARRAY || k == 101) && self._nlZielNonNull(self.sn_c0(tn)) != 0) {
         bits := bits | 16;
       }
@@ -8150,6 +8192,11 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       var typeNi: int64 := self.sn_c0(ni);
       var tid:    int64 := self.ResolveType(typeNi);
       self._pushSym(name, nlen, SYM_VAR, tid, ni);
+      // #3839: Set/Map einer importierten Modulvariable -- der Typknoten ist nach dem Import
+      // nicht mehr erreichbar; nlTab-Eintrag unter dem Schluessel "#var" (kein Typname).
+      if (self.istImportPass1 != 0 && (self._istSetTyp(typeNi) != 0 || self._istMapTypN(typeNi) != 0)) {
+        self._nlImpEintrag("#var"c, 4, ni, typeNi, 0, 0);
+      }
       // #3632: Elementtyp merken, solange der Knoten erreichbar ist (Import-Arena).
       if (self.symCount - 1 < self.privCap && (self.sn_kind(typeNi) == SNK_TYPE_ARRAY || self.sn_kind(typeNi) == 101) && self.sn_c0(typeNi) >= 0) {
         poke64(self.symElemTy + (self.symCount - 1) * 8, self.ResolveType(self.sn_c0(typeNi)));
@@ -8551,6 +8598,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
                       gotA := self._callTypeAusSig(apA);
                     }
                     self._ptrCheck(self.sn_c0(apP), apA);   // #2813
+                    self._mengeZahl(self.sn_c0(apP), apA);   // #3839
                     if (self._typeMismatch(wantP, gotA, apA) != 0) {
                       self._errType("Argument"c, apA, wantP, gotA);
                     }
@@ -9346,7 +9394,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     var sk: int64 := self.SymKind(si);
     if (sk != SYM_VAR && sk != SYM_PARAM) { return -1; }
     var d: int64 := self.SymNodeIdx(si);
-    if (d < 0 || d >= self.pNodeCount) { return -1; }
+    if (d < 0 || d >= self.pNodeCount) { return self._nlImpVar(nm, nl, si); }
     var dk: int64 := self.sn_kind(d);
     // Dieselbe Arena-Absicherung wie in _inferExprType: der Knoten muss
     // wirklich diese Deklaration sein (importierte Symbole zeigen fremd).
@@ -9354,9 +9402,17 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       if (self._strNEq(self.sn_sVal(d), self.sn_sLen(d), nm, nl) == 0) { return -1; }
       return self.sn_c1(d);
     }
-    if (dk != SNK_VAR_DECL && dk != SNK_PARAM) { return -1; }
-    if (self._strNEq(self.sn_sVal(d), self.sn_sLen(d), nm, nl) == 0) { return -1; }
+    if (dk != SNK_VAR_DECL && dk != SNK_PARAM) { return self._nlImpVar(nm, nl, si); }
+    if (self._strNEq(self.sn_sVal(d), self.sn_sLen(d), nm, nl) == 0) { return self._nlImpVar(nm, nl, si); }
     return self.sn_c0(d);
+  }
+
+  // #3839: importierte Set-/Map-Modulvariable (siehe Pass1) als nlTab-Code, sonst -1.
+  fn _nlImpVar(nm: pchar, nl: int64, si: int64): int64 {
+    if (self.SymKind(si) != SYM_VAR || self.nlTabN == 0) { return -1; }
+    var i: int64 := self._nlImpFind("#var"c, 4, nm, nl, 0);
+    if (i < 0) { return -1; }
+    return -2 - i;
   }
 
   // TYPE_DECL / STRUCT_DECL der Unit zu einem Namen, sonst -1 (Alias zaehlt nicht).
@@ -10140,6 +10196,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
         }
         self._logConstraint(tid, TY_UNKNOWN, "var-init"c, ni);
         self._ptrCheck(typeNi, initNi);   // #2813
+        self._mengeZahl(typeNi, initNi);   // #3839
         // #1082: Bereichstyp -- konstante Initialisierung sofort pruefen.
         self._checkRangeAssign(typeNi, initNi, initNi);
         self._checkIntKonstBereich(tid, initNi, initNi);   // #3399
@@ -10186,6 +10243,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       }
       self._pruefeElemBindung(lval, self.sn_c1(ni));   // #3798
       self._pruefeClosureSig(self._ansDeklTyp(lval), self.sn_c1(ni), ni);   // #3853
+      self._mengeZahl(self._nlTypVon(lval), self.sn_c1(ni));   // #3839
       // #2075: Das ZIEL einer Zuweisung muss etwas sein, in das sich
       // schreiben laesst — ein Name, ein Feld oder ein Element (ebnf §12,
       // AssignStmt = LValue ":=" Expr). Geprueft wurde das nie: `(a, b) :=
@@ -10363,6 +10421,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
         }
         self._checkIntKonstBereich(self.curFnRetType, self.sn_c0(ni), self.sn_c0(ni));   // #3399
         self._ptrCheck(self.curFnRetNode, self.sn_c0(ni));   // #2813
+        self._mengeZahl(self.curFnRetNode, self.sn_c0(ni));   // #3839
         self._checkEngung(self.curFnRetType, self.sn_c0(ni), self.sn_c0(ni));   // #3405
       }
 
