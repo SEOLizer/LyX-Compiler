@@ -2,6 +2,7 @@
 # Aufruf: quic_3417_server.py <verzeichnis> <modus>
 # Schreibt ca.der/fremd.der nach <verzeichnis>, meldet "PORT n" und je Ereignis
 # eine Zeile. Modus: any | aes128 | aes256 | chacha | verlust | korrupt | falschid | kein0rtt
+# | tp:<feld>=<wert> (#3826: Transportparameter-Feld ueberschreiben, z.B. tp:ack_delay_exponent=21)
 import asyncio, datetime, random, sys
 
 from aioquic.asyncio import QuicConnectionProtocol, serve
@@ -53,6 +54,20 @@ if MODUS == "falschid":
         return echt(self)
 
     QuicConnection._serialize_transport_parameters = falsch
+
+
+if MODUS.startswith("tp:"):
+    # #3826: ein Transportparameter-Feld ueberschreiben (Wertebereichs-Pruefung
+    # des Clients). Greift unmittelbar vor dem Serialisieren.
+    import aioquic.quic.connection as _c
+    _feld, _wert = MODUS[3:].split("=")
+    _echt_push = _c.push_quic_transport_parameters
+
+    def _push(buf, params):
+        setattr(params, _feld, int(_wert))
+        return _echt_push(buf, params)
+
+    _c.push_quic_transport_parameters = _push
 
 
 class Echo(QuicConnectionProtocol):
