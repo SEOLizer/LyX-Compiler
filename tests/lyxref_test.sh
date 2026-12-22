@@ -47,15 +47,15 @@ done
 # fall NAME RC STDERR-TEIL QUELLE [Schalter]
 fall() {
   local name="$1" soll="$2" teil="$3"; printf '%s\n' "$4" > "$TMP/f.lyx"; shift 4
-  lauf x86 "$@" "$TMP/f.lyx"; local rc=$?
+  lauf x86 --std-path="$ROOT" "$@" "$TMP/f.lyx"; local rc=$?
   if [ $rc = "$soll" ] && { [ -z "$teil" ] || grep -qF -- "$teil" "$TMP/err"; }; then ok "$name"
   else no "$name: rc=$rc (Soll $soll) $(head -c 200 "$TMP/err")"; fi
 }
 M='lyxref: nicht unterstuetzt'
-fall "import einer anderen Unit" 120 "$M: import" 'import std.io; fn main(): int64 { return 0; }'
+fall "import mit Alias" 120 "$M: import mit Alias" 'import tests.lyx.data.pointmod as pm; fn main(): int64 { return 0; }'
 fall "Klasse ohne Startwert" 120 "$M: Klasse ohne Startwert" 'type K = class { a: int64; }; fn main(): int64 { var k: K; return 0; }'
 fall "Klasse mit implements" 120 "$M" 'type I = interface { fn F(): int64; }; type K = class implements I { fn F(): int64 { return 1; } }; fn main(): int64 { return 0; }'
-fall "f64" 120 "$M" 'fn main(): int64 { var x: f64 := 1.5; return 0; }'
+fall "f64 % f64" 120 "$M: Operator auf f64" 'fn main(): int64 { var x: f64 := 1.5; var y: f64 := x % 2.0; return 0; }'
 fall "defer mit Block" 120 "$M: defer" 'fn main(): int64 { defer { PrintInt(1); } return 0; }'
 fall "catch mit anderem Typ" 120 "$M: catch" 'fn main(): int64 { try { throw 1; } catch (e: pchar) { } return 0; }'
 fall "throw bei angemeldetem defer" 120 "$M: throw" 'fn f() { PrintInt(1); } fn main(): int64 { defer f(); try { throw 1; } catch (e: int64) { } return 0; }'

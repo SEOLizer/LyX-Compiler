@@ -202,6 +202,8 @@ semarti|tests/semarti_mvp_test.sh
 semarti/attr|tests/semarti_attribut_test.sh
 record_2421|tests/record_2421_test.sh
 differenz|tests/differenz_test.sh
+lyxref|tests/lyxref_f64_test.sh
+lyxref/modul|tests/lyxref_modul_test.sh
 emi|tests/emi_test.sh
 kombi|tests/kombi_test.sh
 kombi/bekannt|tests/kombi_test.sh
