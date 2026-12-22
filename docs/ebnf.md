@@ -571,8 +571,10 @@ sind eigene Anweisungen und gelten fuer das Folgende. In einer Attributkette
 ist von ihnen nur `@energy` an einer Funktion zulaessig.
 
 In einem `@if`-Block auf oberster Ebene sind `@dal`, `@stack_limit`, `@wcet`,
-`@integrity`, `@jni`, `@operation`, `@must_use`, `@volatile`, `@redundant` und
-`@align` nicht umgesetzt und werden abgewiesen.
+`@integrity`, `@jni` und `@operation` nicht umgesetzt und werden abgewiesen.
+`@must_use`, `@volatile`, `@redundant` und `@align` gelten dort wie ausserhalb
+(#3823). `@align(N)` an einer Modulvariablen legt den Slot auf eine N-Grenze
+(Zweierpotenz bis 4096; x86-64).
 
 ---
 
