@@ -58,5 +58,12 @@ var gb: Box<int64>;
 fn g<T>(a: T): T { var x: T := a as T; return x; }
 fn main(): int64 { var k: KK := new KK(); var s: Sp := new Sp(); var y: int64 := (7 as Al) + (Farbe.Gruen as int64); return y - 8; }
 E
+# new ohne Klassennamen im Wortsinn: eingebaute Typen (`new int64[n]`) und Typargumente
+# (`new Box<T>()` in einer generischen Funktion) sind keine unbekannten Klassen.
+nimmt new_ausnahmen <<'E'
+type Box<T> = class { v: T; };
+fn f<T>(x: T): T { var b: Box<T> := new Box<T>(); b.v := x; return b.v; }
+fn main(): int64 { var a: int64[] := new int64[3]; return f<int64>(0); }
+E
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
