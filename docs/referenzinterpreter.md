@@ -72,8 +72,8 @@ Unterstützt:
 - Zeichenkettenliterale als Ausgabe
 - Verhalten nach `ebnf.md` §20.3 für Division, Index und Überlauf
 
-Nicht unterstützt (rc 120), Beispiele: `import`, Klassen, Enums, Generics,
-Tupel, `defer`, Ausnahmen, `f32`/`f64`, dynamische und mehrdimensionale Felder,
+Nicht unterstützt in Stufe 1 (rc 120), Beispiele: `import`, Klassen, Enums, Generics,
+Tupel, `defer`, Ausnahmen, `f32`/`f64` (seit Stufe 2 Schritt 7 unterstützt), dynamische und mehrdimensionale Felder,
 Felder in Structs, `PrintChar`, `PrintBool`, `EPrintBool`, `PrintFloat`, `Printf`,
 Funktionswerte, `peek`/`poke`, `match`, benannte Argumente,
 Annotationen.
@@ -157,6 +157,25 @@ Nicht umgesetzt (rc 120): generische Methoden, Aufruf ohne Typargumente.
 `alloc` liefert nullgefüllten Speicher; `free` gibt nichts zurück und prüft
 nichts. Jede andere Unit bleibt rc 120.
 
+| 7 f64/f32 | `f64` und `f32` als Typ, Literale (Dezimaltext mit großen Zahlen, korrekt gerundet), `+ - * /`, unäres `-`, alle Vergleiche mit NaN-Regel, ganze Zahlen in gemischten Ausdrücken und Zuweisungen, `as` zwischen Gleitkomma, `f32` und allen Ganzzahltypen (Sättigung, NaN gleich 0), `peekf64`, `pokef64`, `sqrt`, `fAbs`, `fFloor`, `fCeil`, `fToInt`, `PrintFloat`, `PrintF64`, `EPrintFloat`; Text von `Print`/`PrintLn` auf Gleitkomma nach `FloatToStr(x, 6)` (#3300) | 80 |
+
+Der Rechenweg ist eigenständig: Gleitkommawerte sind 64-Bit-Muster, gerechnet wird auf
+Ganzzahlen (Rundung zur nächsten, bei Gleichstand zur geraden Mantisse; subnormal,
+unendlich, NaN, -0.0). Der Text kommt aus derselben Rechnung wie `FloatToStr`, Schritt für
+Schritt mit diesen Rechenwegen. Quelle für `f32`: ohne `as f32` rundet nichts, der Wert wird
+als `f64` geführt (`ebnf.md` §20, #1127); `as f32` rundet auf 24 Bit (#3786). Quelle für `f as T`:
+Sättigung auf den Zieltyp, NaN gleich 0 (#3565). NaN-Bitmuster gibt der Interpreter nie
+preis (jedes Ziel liefert andere). Gemessen mit `tests/lyxref_f64_test.sh`: Zufallsmuster,
+Sonderwerte, Literale, Umwandlungen und Text gegen x86-64 (-O0, -O2), arm64 und riscv64.
+
+Nicht umgesetzt (rc 120): `%` auf Gleitkomma, `uint64` mit gesetztem Bit 63 nach Gleitkomma (der
+Compiler wandelt vorzeichenbehaftet um), `f32` als Feld eines Structs oder einer Klasse oder als
+Element eines Felds (Speicherform nicht festgelegt), Dezimalliterale mit mehr als 19 gültigen
+Stellen, Gleitkomma-Builtins der stdlib (`std.math`, `std.feq` ...: Schritt Module).
+**Befund, nicht behoben:** auf riscv64 rechnen `fFloor` und `fCeil` über eine int64-Wandlung
+(`fFloor(1.0e300)` ergibt 2^63, `fCeil(-0.5)` ergibt +0.0 statt -0.0); x86-64 und arm64
+stimmen mit dem Interpreter überein. Darum läuft `tests/lyxref/f64_runden.lyx` nur dort.
+
 `==` auf `pchar` bleibt rc 120: keine Quelle legt fest, ob Zeiger oder Inhalt
 verglichen werden.
 
@@ -164,7 +183,6 @@ verglichen werden.
 
 | Rest | Dateien im Korpus, die daran hängen (Erstes Hindernis je Datei) |
 |---|---|
-| `f64`/`f32` | 10 Dateien nennen die Typen; Rechenweg (Gleitkommaarithmetik ohne Codegen-Routine) und Ausgabeformat fehlen |
 | Module: Units des Bestands (`tests.lyx.data.*`, `data.core`, `tests.lyx.precompiled.myunit`) | 12 |
 | Module: Units der stdlib außer `std.alloc` (`std.ml`, `std.fs`, `std.io`, `std.crypto.*`, ...) | rund 45 |
 | dynamische und mehrdimensionale Felder (`T[]`, Knotenart 61) | 10 |
