@@ -33,5 +33,31 @@ P
   sed -i '1s/"raw_ns": [0-9]*/"raw_ns": 1/' "$TMP/r/samples.jsonl"
   python3 -m bench report "$TMP/r" >/dev/null 2>&1 && no "Manipulation" "nicht erkannt" || ok "manipulierte Rohdatenzeile erkannt"
 fi
+
+# 3. Netz-Fall: falsche Pruefsumme im Erzeugnis => INVALID (rc 2), keine Zeit.
+cat >"$TMP/falsch" <<W
+#!/bin/sh
+case "\$1" in --version) exec "$LYXC" --version;; esac
+"$LYXC" "\$@" || exit \$?
+while [ \$# -gt 0 ]; do [ "\$1" = -o ] && o="\$2"; shift; done
+printf '#!/bin/sh\necho checksum_hi=1\necho checksum_lo=2\n' >"\$o"; chmod +x "\$o"
+W
+chmod +x "$TMP/falsch"
+( ulimit -v 8000000; python3 -m bench run --case build.net.1s --lyxc "$TMP/falsch" --out "$TMP/n1" >"$TMP/n1.log" 2>&1 ); rc=$?
+{ [ $rc -eq 2 ] && grep -q 'INVALID.*Pruefsumme' "$TMP/n1.log"; } && ok "falsche Erzeugnis-Pruefsumme => INVALID rc 2" || no "Netz negativ" "rc=$rc $(tail -2 "$TMP/n1.log")"
+
+# 4. Empfindlichkeit: bekannte kuenstliche Verzoegerung (~10 %) wird gesehen.
+cat >"$TMP/langsam" <<W
+#!/bin/sh
+case "\$1" in --version) exec "$LYXC" --version;; esac
+"$LYXC" "\$@"; r=\$?; sleep 0.1; exit \$r
+W
+chmod +x "$TMP/langsam"
+( ulimit -v 8000000; python3 -m bench run --case build.net.1s --profile ci --lyxc "$TMP/langsam" --base "$LYXC" --seed 3 --out "$TMP/n2" >"$TMP/n2.log" 2>&1 )
+python3 - "$TMP/n2/summary.json" <<'P' && ok "10 % Mehrkosten: Intervall liegt ueber 1 + delta" || no "Empfindlichkeit" "$(tail -4 "$TMP/n2.log")"
+import json,sys
+s=json.load(open(sys.argv[1]))
+sys.exit(0 if s.get("L") and s["L"] > 1.03 and 1.05 < s["R"] < 1.30 else 1)
+P
 echo "$PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
