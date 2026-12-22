@@ -7,6 +7,7 @@
 import src.emit_write;
 import src.lyu_reader;   // #1966: symCount einer .lyu pruefen
 import src.parser;
+import src.speicherprofil;   // #2908
 import src.dwarf_gen;
 import src.crypto.lic_hmac;
 import src.std.alloc;
@@ -1666,6 +1667,8 @@ pub type Codegen = class {
   mcdcMapN:      int64;   // #2943: Anzahl der Paare in mcdcMap
   mcdcNext:      int64;   // #2943: naechste Entscheidungs-Nummer
   tmrFault:      int64;   // #2924: 1 = --tmr-fault (Testhook TmrFaultR12..14 erlaubt)
+  moveFault:     int64;   // #2908: 1 = --move-fault (Testhook: Kopie nach dem move verfaelschen)
+  moveZaehlerOff: int64;  // #2908: Datenoffset+1 des Abweichungszaehlers (0 = noch nicht angelegt)
   rgDeclCount:   int64;   // #2924: @redundant(register)-Deklarationen in der aktuellen Funktion
   tmrPruefbits:  int64;   // #2922: --tmr-pruefbits -- CRC-8 je Kopie, Voter waehlt bei 1/1/1 die gueltige
   tmrCrcEmitted: int64;   // #2922: CRC-Routine schon ins Codeband gelegt
@@ -4307,6 +4310,41 @@ pub type Codegen = class {
     }
   }
 
+  // #2908: Platz fuer die Modulvariable cur in ihrer Region. Die Region wird beim ersten Mal
+  // als zusammenhaengender Block der Profilgroesse im Datenbereich angelegt, auf eine Seite
+  // ausgerichtet (der Datenbereich beginnt auf einer Seitengrenze, also stimmt
+  // Adresse & 0xFFF mit dem Offset in der Region ueberein). Rueckgabe: Datenoffset der
+  // Zelle A. Eine @redundant-Variable belegt 8 + 2 * CG_TMR_STRIDE Byte -- dieselbe Zahl wie
+  // SP_TMR_BYTES in src/speicherprofil.lyx, die beiden muessen uebereinstimmen. Sema
+  // hat Region und Platz schon geprueft; hier steht dieselbe Pruefung noch einmal, damit
+  // ein Fehler dort nie zu einer Ablage ausserhalb der Region fuehrt (laut statt still).
+  fn cg_regionPlatz(cur: int64): int64 {
+    var rn: int64 := self.cg_nc2(cur);
+    var ri: int64 := 0 - 1;
+    if (spAktiv != 0) { ri := SpFinde(self.cg_nsval(rn), self.cg_nslen(rn)); }
+    if (ri < 0) {
+      EPrintStr("error: region: unbekannte Region oder kein Zielprofil, Variable '"c);
+      sys_write(2, self.cg_nsval(cur) as int64, self.cg_nslen(cur));
+      EPrintStrLn("' (#2908)"c);
+      exit(1);
+    }
+    var bytes: int64 := SP_SLOT_BYTES;
+    if ((self.cg_nival(cur) & 4) != 0) { bytes := 8 + 2 * CG_TMR_STRIDE; }
+    if (SpBase(ri) < 0) {
+      while ((self.dataLen & 4095) != 0) { self.cg_edata(0); }
+      var rb: int64 := self.cg_reserveData(SpGroesse(ri));
+      SpSetBase(ri, rb);
+    }
+    var off: int64 := SpCgBelegen(ri, bytes);
+    if (off < 0) {
+      EPrintStr("error: region: kein Platz mehr in der Region, Variable '"c);
+      sys_write(2, self.cg_nsval(cur) as int64, self.cg_nslen(cur));
+      EPrintStrLn("' (#2908)"c);
+      exit(1);
+    }
+    return SpBase(ri) + off;
+  }
+
   // #1665: Alle Modulvariablen registrieren, bevor ein Rumpf uebersetzt wird.
   // Bis hierher entstand der Slot erst, wenn der Hauptdurchlauf die
   // Deklaration erreichte. Eine Funktion, die WEITER OBEN steht und die
@@ -4332,6 +4370,11 @@ pub type Codegen = class {
           self.cg_addGlobal(nm, nl);
           var pgi: int64 := self.cg_findGlobalIdx(nm, nl);
           self.cg_recordGlobalType(pgi, self.cg_nc0(cur));
+          // #2908: `region NAME` -- der Slot (und bei @redundant alle drei Zellen) liegt in
+          // der Region des Zielprofils; der eben angelegte Slot am Ende bleibt ungenutzt.
+          if (self.cg_nc2(cur) >= 0) {
+            poke64(self.globalVars + pgi * 24 + CG_GLOBAL_OFF_DOFF, self.cg_regionPlatz(cur));
+          }
           // #3530: Ein Wertstruct bekommt im Hauptdurchlauf einen eigenen Block
           // (globalIsArray = 3); die Merkung muss schon hier stehen, sonst
           // uebernimmt `g := x` in einer Funktion OBERHALB der Deklaration den
@@ -4353,7 +4396,8 @@ pub type Codegen = class {
           if ((self.cg_nival(cur) & 4) != 0) {
             poke8(self.globalIsRedundant + pgi, 1);
             var pz: int64 := 0;
-            while (pz < 2 * CG_TMR_STRIDE) { self.cg_edata(0); pz := pz + 1; }
+            // #2908: in einer Region ist der Platz der drei Zellen schon dort reserviert.
+            if (self.cg_nc2(cur) < 0) { while (pz < 2 * CG_TMR_STRIDE) { self.cg_edata(0); pz := pz + 1; } }
             self.tmrVarCount += 1;
           }
         }
@@ -24244,6 +24288,70 @@ pub type Codegen = class {
     }
   }
 
+  // #2908: Datenoffset des Abweichungszaehlers (MoveFehler), beim ersten Bedarf angelegt.
+  fn cg_moveZaehler(): int64 {
+    if (self.moveZaehlerOff == 0) {
+      while ((self.dataLen & 7) != 0) { self.cg_edata(0); }
+      self.moveZaehlerOff := self.cg_reserveData(8) + 1;
+    }
+    return self.moveZaehlerOff - 1;
+  }
+
+  // #2908: `move q to g;` (Parser: __lyx_move(q, g)). Sema hat Quelle und Ziel geprueft
+  // (Parameter/Lokale der Oberebene, Modulvariable mit region, gleicher Typ); hier
+  // steht dieselbe Mindestpruefung noch einmal. Ablauf: Quelle lesen (ueber den Voter,
+  // wenn sie @redundant ist), in die Zelle(n) des Ziels schreiben (alle drei bei TMR,
+  // dieselbe Stelle wie jede Zuweisung), dann JEDE Zelle zuruecklesen und mit dem Wert
+  // vergleichen. Bei Abweichung: Politik des Zielprofils -- `hard`: Trap (ud2, SIGILL),
+  // sonst Zaehler erhoehen (MoveFehler()). Der Wert bleibt in rax erhalten.
+  fn cg_emitMove(ni: int64) {
+    var a0: int64 := self.cg_nc0(ni);
+    var a1: int64 := 0 - 1;
+    if (a0 >= 0) { a1 := self.cg_nnext(a0); }
+    if (a0 < 0 || a1 < 0 || self.cg_nkind(a0) != CGN_IDENT || self.cg_nkind(a1) != CGN_IDENT) {
+      EPrintStrLn("error: move: Quelle und Ziel muessen Bezeichner sein (#2908)"c);
+      exit(1);
+    }
+    var gn: pchar := self.cg_nsval(a1);
+    var gl: int64 := self.cg_nslen(a1);
+    var gi: int64 := self.cg_findGlobalIdx(gn, gl);
+    if (gi < 0 || self.cg_findLocalIdx(gn, gl) >= 0) {
+      EPrintStrLn("error: move: Ziel ist keine Modulvariable (#2908)"c);
+      exit(1);
+    }
+    var doff: int64 := peek64(self.globalVars + gi * 24 + CG_GLOBAL_OFF_DOFF);
+    var red: int64 := self.cg_isGlobalRedundant(gi);
+    self.cg_genExpr(a0);                              // rax = Wert der Quelle
+    self.cg_emitGlobalWrite(gn, gl, doff);            // Schreiben wie jede Zuweisung
+    var zellen: int64 := 1;
+    if (red != 0) { zellen := 3; }
+    if (self.moveFault != 0) {
+      // Testhook: Kopie B (ohne TMR die einzige Zelle) nach dem Schreiben verfaelschen --
+      // so laesst sich die Abweichungserkennung messen, ohne auf einen echten Bitfehler zu warten.
+      var fo: int64 := doff;
+      if (red != 0) { fo := doff + CG_TMR_STRIDE; }
+      self.cg_tmrLdQ(2, 1, fo);                       // mov rdx,[Zelle]
+      self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xF2); self.cg_e8(0x01);   // xor rdx, 1
+      self.cg_tmrStQ(2, 1, fo);                       // mov [Zelle], rdx
+    }
+    var z: int64 := 0;
+    while (z < zellen) {
+      self.cg_tmrLdQ(2, 1, doff + z * CG_TMR_STRIDE);  // mov rdx,[Zelle z]
+      self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC2);   // cmp rdx, rax
+      if (spHart != 0) {
+        self.cg_e8(0x74); self.cg_e8(0x02);           // je +2
+        self.cg_e8(0x0F); self.cg_e8(0x0B);           // ud2
+      } else {
+        self.cg_e8(0x74); self.cg_e8(0x07);           // je +7
+        self.cg_e8(0x48); self.cg_e8(0xFF); self.cg_e8(0x05);   // inc qword [rip+Zaehler]
+        var ip: int64 := self.codeLen;
+        self.cg_e32(0);
+        self.cg_addPatch(ip, self.cg_moveZaehler(), 0, CG_PATCH_STR);
+      }
+      z += 1;
+    }
+  }
+
   // #3287 Repro 3: is_tmr(x) und tmr_upgrade(x) meinen die Variable als GANZES, nicht
   // ihren Wert. Sie laufen darum VOR dem allgemeinen Argumentweg von cg_genCall: der
   // wertete x aus (toter Voter-Lesezugriff) und --verify-tmr zaehlte ihn als gestimmten
@@ -24253,6 +24361,8 @@ pub type Codegen = class {
     if (isMethod != 0) { return 0; }
     var isIs: int64 := self.cg_seq(fname, fnlen, "is_tmr", 6);
     var isUp: int64 := self.cg_seq(fname, fnlen, "tmr_upgrade", 11);
+    var isMv: int64 := self.cg_seq(fname, fnlen, "__lyx_move", 10);
+    if (isMv != 0) { self.cg_emitMove(ni); return 1; }   // #2908: Name ist dem Parser vorbehalten (zwei Unterstriche)
     if (isIs == 0 && isUp == 0) { return 0; }
     if (self.cg_findLocalIdx(fname, fnlen) >= 0 || self.cg_eigeneUnitDefiniert(fname, fnlen) != 0) { return 0; }
     if (self.cg_nestIdx(ni) >= 0) { return 0; }   // eine innere Funktion gleichen Namens gewinnt (#2044)
@@ -24302,6 +24412,7 @@ pub type Codegen = class {
       var tmrApi: int64 := 0;
       if (self.cg_seq(fname, fnlen, "is_tmr", 6)) { tmrApi := 1; }
       if (self.cg_seq(fname, fnlen, "tmr_upgrade", 11)) { tmrApi := 1; }
+      if (self.cg_seq(fname, fnlen, "__lyx_move", 10)) { tmrApi := 1; }   // #2908: Quelle und Ziel sind Namen, keine Weitergabe
       if (tmrApi == 0) {
         var pa: int64 := self.cg_nc0(ni);
         if (isMethod == 1) { pa := self.cg_nc1(ni); }
@@ -28331,6 +28442,9 @@ pub type Codegen = class {
         taI += 1;
       }
       self.cg_movRaxImm(taN);
+    } else if (self.cg_seq(fname, fnlen, "MoveFehler", 10)) {
+      // #2908: Zahl der Abweichungen, die `move` beim Zuruecklesen gefunden hat (0 ohne move).
+      self.cg_loadRaxGlobal(self.cg_moveZaehler());
     } else if (self.cg_seq(fname, fnlen, "FunktionenUeberwacht", 20)) {
       self.cg_emitFnUeberwacht();                                  // #2911 LF-07
     } else if (self.cg_seq(fname, fnlen, "TmrGekippt", 10)) {

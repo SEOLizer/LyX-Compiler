@@ -616,8 +616,24 @@ VarDecl             = [ Visibility ]
                       IdentList
                       ":"
                       Type
+                      [ RegionKlausel ]
                       [ ":=" Expr ]
                       [ ";" ] ;
+
+RegionKlausel       = "region" Ident ;
+
+(* #2908: `region NAME` legt eine MODULVARIABLE in die benannte Speicherregion
+   des Zielprofils (--speicherprofil=DATEI). `region` ist ein weiches Wort: es
+   steht nur hinter dem Typ einer `var`/`let`-Deklaration, wo sonst nie ein
+   Bezeichner folgen kann. Zulaessig: ganzzahlige Typen und bool, auch mit
+   `@redundant` (alle drei Zellen liegen dann in der Region). Abgewiesen,
+   jeweils zur Uebersetzungszeit: kein Zielprofil, unbekannte Region,
+   schreibgeschuetzte Region (`ro`: dort liegt keine Variable), ein
+   anderer Typ, `@redundant(register)`, eine lokale Variable, ein Ziel
+   ausserhalb von x86-64. Ein Zielprofil ist eine Textdatei:
+   `region NAME size=BYTES [rw|ro]` und `fault flag|hard`, `#` beginnt einen
+   Kommentar. Entwurf: docs/speicherregionen-2908.md. *)
+
 (* #3269: Eine lokale Variable ohne Startwert (`var x: T;`) ist 0 -- der
    Nullwert ihres Typs. Das gilt auf allen Zielen; der IR-Weg (arm64, riscv,
    wasm32, lyxos, esp32) las vorher den Rest eines frueheren Aufrufs, x86 nullte.
@@ -1282,6 +1298,7 @@ Statement           = Block
                     | ContinueStmt
                     | DeferStmt
                     | DeleteStmt
+                    | MoveStmt
                     | AsmStmt
                     | PoolStmt
                     | DiscardStmt
@@ -1436,6 +1453,23 @@ SpawnStmt           = "spawn" Expr [ ";" ] ;
    (Division durch null) beendet weiter den Prozess. *)
 
 DeleteStmt          = "delete" Ident "[" Expr "]" [ ";" ] ;
+
+MoveStmt            = "move" Ident "to" Ident [ ";" ] ;
+
+(* #2908: `move q to g;` verschiebt den Wert der Quelle q in die Modulvariable g,
+   die mit `region NAME` in einer Speicherregion liegt (bei `@redundant` in allen
+   drei Zellen). `move` ist ein weiches Wort: nur `move Ident to Ident` am
+   Anfang einer Anweisung ist ein move; `move(x)` und `move := 1` bleiben, was
+   sie waren. Die Quelle ist danach UNGUELTIG (moved-out): jede weitere Nennung im
+   Funktionsrumpf, auch eine Zuweisung, ist ein Fehler zur Uebersetzungszeit.
+   Quelle: Parameter oder lokale Variable der Oberebene des Rumpfs, die vor dem
+   move steht; beide Seiten haben denselben ausdruecklich angegebenen
+   ganzzahligen Typ; kein `@q`. move steht nur als Anweisung auf oberster Ebene des
+   Funktionsrumpfs, nicht in Schleife, Zweig oder Abschluss. Nach dem Schreiben
+   liest der Code JEDE Zelle des Ziels zurueck und vergleicht sie mit dem Wert;
+   eine Abweichung zaehlt `MoveFehler()` hoch oder loest -- mit `fault hard` im
+   Zielprofil -- einen Trap aus (SIGILL, Exit 132). Nur x86-64; auf den IR-Zielen
+   laut abgewiesen. Der Parser erzeugt den Aufruf `__lyx_move(q, g)`. *)
 
 (* #3172 / #2831: Schleifen ueber eingebaute Sammlungen.
 

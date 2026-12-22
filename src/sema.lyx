@@ -12,6 +12,7 @@ import src.herkunft;      // #2202: FFI-Vertrauen nach Herkunft
 import src.std.alloc;
 import src.wildcard_import;   // #1384
 import src.std.io;
+import src.speicherprofil;   // #2908
 import src.lyu_reader;   // #1971/#2142: LYU_MAX_BYTES, Anhangverzeichnis
 import src.error_collector;  // WP-KI-02
 import src.parse_cache;   // #2176: Unit einmal lesen und parsen
@@ -14346,6 +14347,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self._regBuiltin("VerifyIntegrity");   // #1363
     self._regBuiltin("is_tmr");            // #2909: Konstante zur Uebersetzungszeit
     self._regBuiltin("tmr_upgrade");       // #2909: Anweisung, nur x86-64
+    self._regBuiltin("__lyx_move");        // #2908: `move x to g;` (Parser erzeugt den Aufruf)
+    self._regBuiltin("MoveFehler");        // #2908: Zahl der erkannten Kopierabweichungen
     self._regBuiltin("McdcAuswertungen");  // #2943: Zaehlerstand je Entscheidung
     self._regBuiltin("McdcWahr");          // #2943
     self._regBuiltin("TmrFaultR12");       // #2924 Testhook (--tmr-fault)
@@ -15180,12 +15183,296 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self._checkKonstZyklen(head);            // #3537
     self._checkDuplicateFuncs(head);         // #1135
     self._checkLokalGegenImport(head, 0);    // #3256
+    self._srPruefen(head);                   // #2908
     self._checkDuplicateMembers(head);       // #1668
     self._foldFeldGroessen(head);            // #3550
     self._checkCapabilityInheritance(head);  // WP-L3
     self._buildCapGraph(head, "<root>"c, 6); // WP-L4
     self.capStripper.PrintReport();          // WP-L6: Pruning-Report
     return self.hadError;
+  }
+
+  // ------------------------------------------------------------------
+  // #2908: Speicherregionen und `move x to g;`. Entwurf: docs/speicherregionen-2908.md.
+  // Alle Ablehnungen sind Fehler zur Uebersetzungszeit; was sich hier nicht
+  // entscheiden laesst (Quelle global, Quelle in einem Zweig deklariert, Ziel in
+  // einer importierten Unit), wird ebenfalls abgewiesen -- nicht still zugelassen.
+  // ------------------------------------------------------------------
+  fn _srSkalarTyp(tn: int64): int64 {
+    if (tn < 0 || self.sn_kind(tn) != SNK_TYPE_NAME) { return 0; }
+    var nm: pchar := self.sn_sVal(tn);
+    var nl: int64 := self.sn_sLen(tn);
+    if (self._strNEq(nm, nl, "int64"c, 5)) { return 1; }
+    if (self._strNEq(nm, nl, "int32"c, 5)) { return 1; }
+    if (self._strNEq(nm, nl, "int16"c, 5)) { return 1; }
+    if (self._strNEq(nm, nl, "int8"c, 4)) { return 1; }
+    if (self._strNEq(nm, nl, "uint64"c, 6)) { return 1; }
+    if (self._strNEq(nm, nl, "uint32"c, 6)) { return 1; }
+    if (self._strNEq(nm, nl, "uint16"c, 6)) { return 1; }
+    if (self._strNEq(nm, nl, "uint8"c, 5)) { return 1; }
+    if (self._strNEq(nm, nl, "bool"c, 4)) { return 1; }
+    return 0;
+  }
+
+  fn _srIstMove(c: int64): int64 {
+    if (c < 0 || self.sn_kind(c) != SNK_CALL) { return 0; }
+    if (self._strNEq(self.sn_sVal(c), self.sn_sLen(c), "__lyx_move"c, 10)) { return 1; }
+    return 0;
+  }
+
+  // Modulvariable mit diesem Namen in der Wurzel-Unit (-1 = keine).
+  fn _srModulVar(head: int64, nm: pchar, nl: int64): int64 {
+    var a: int64 := head;
+    while (a >= 0) {
+      if (self.sn_kind(a) == SNK_VAR_DECL && self._strNEq(self.sn_sVal(a), self.sn_sLen(a), nm, nl)) { return a; }
+      a := self.sn_next(a);
+    }
+    return 0 - 1;
+  }
+
+  // Zaehlt move-Aufrufe unterhalb von n (rekursiv, ueber c0..c3 und next);
+  // Funktionen sind Grenzen: ihr Rumpf wird fuer sich geprueft. Ein move in einem
+  // Abschluss wird gemeldet.
+  fn _srZaehle(n: int64, imAbschluss: int64): int64 {
+    var r: int64 := 0;
+    var c: int64 := n;
+    while (c >= 0) {
+      var k: int64 := self.sn_kind(c);
+      if (k == SNK_AT_DIRECTIVE) { c := self.sn_next(c); continue; }   // c0 ist ein Wert, kein Knoten
+      if (k != SNK_FUNC_DECL) {
+        if (self._srIstMove(c) != 0) {
+          r += 1;
+          if (imAbschluss != 0) { self._errorNode("move: nicht in einem Abschluss (die Quelle liegt im Rahmen der aeusseren Funktion) (#2908)", c); }
+        }
+        var in2: int64 := imAbschluss;
+        if (k == SNK_CLOSURE) { in2 := 1; }
+        r += self._srZaehle(self.sn_c0(c), in2) + self._srZaehle(self.sn_c1(c), in2)
+           + self._srZaehle(self.sn_c2(c), in2) + self._srZaehle(self.sn_c3(c), in2);
+      }
+      c := self.sn_next(c);
+    }
+    return r;
+  }
+
+  // Kommt der Name irgendwo unterhalb von n als Bezeichner vor? Knoten oder -1.
+  fn _srNennung(n: int64, nm: pchar, nl: int64): int64 {
+    var c: int64 := n;
+    while (c >= 0) {
+      if (self.sn_kind(c) == SNK_AT_DIRECTIVE) { c := self.sn_next(c); continue; }   // c0 ist ein Wert, kein Knoten
+      if (self.sn_kind(c) == SNK_IDENT && self._strNEq(self.sn_sVal(c), self.sn_sLen(c), nm, nl)) { return c; }
+      var h: int64 := self._srNennung(self.sn_c0(c), nm, nl);
+      if (h < 0) { h := self._srNennung(self.sn_c1(c), nm, nl); }
+      if (h < 0) { h := self._srNennung(self.sn_c2(c), nm, nl); }
+      if (h < 0) { h := self._srNennung(self.sn_c3(c), nm, nl); }
+      if (h >= 0) { return h; }
+      c := self.sn_next(c);
+    }
+    return 0 - 1;
+  }
+
+  // Eine lokale Variable dieses Namens irgendwo im Rumpf (jede Tiefe)? Knoten oder -1.
+  fn _srLokalDekl(n: int64, nm: pchar, nl: int64): int64 {
+    var c: int64 := n;
+    while (c >= 0) {
+      if (self.sn_kind(c) == SNK_AT_DIRECTIVE) { c := self.sn_next(c); continue; }   // c0 ist ein Wert, kein Knoten
+      if (self.sn_kind(c) == SNK_VAR_DECL && self._strNEq(self.sn_sVal(c), self.sn_sLen(c), nm, nl)) { return c; }
+      var h: int64 := self._srLokalDekl(self.sn_c0(c), nm, nl);
+      if (h < 0) { h := self._srLokalDekl(self.sn_c1(c), nm, nl); }
+      if (h < 0) { h := self._srLokalDekl(self.sn_c2(c), nm, nl); }
+      if (h < 0) { h := self._srLokalDekl(self.sn_c3(c), nm, nl); }
+      if (h >= 0) { return h; }
+      c := self.sn_next(c);
+    }
+    return 0 - 1;
+  }
+
+  // Eine Variable mit `region` in einem Rumpf (lokal): abweisen.
+  fn _srLokaleRegion(n: int64) {
+    var c: int64 := n;
+    while (c >= 0) {
+      if (self.sn_kind(c) == SNK_AT_DIRECTIVE) { c := self.sn_next(c); continue; }   // c0 ist ein Wert, kein Knoten
+      if (self.sn_kind(c) == SNK_VAR_DECL && self.sn_c2(c) >= 0) {
+        self._errorNodeName("region: nur an Modulvariablen zulaessig (#2908), nicht an der lokalen Variablen", c, self.sn_sVal(c), self.sn_sLen(c));
+      }
+      if (self.sn_kind(c) != SNK_FUNC_DECL) {
+        self._srLokaleRegion(self.sn_c0(c)); self._srLokaleRegion(self.sn_c1(c));
+        self._srLokaleRegion(self.sn_c2(c)); self._srLokaleRegion(self.sn_c3(c));
+      }
+      c := self.sn_next(c);
+    }
+  }
+
+  // Die Modulvariable a mit `region`: Profil, Region, Schreibschutz, Typ, Platz.
+  fn _srPruefeVar(a: int64) {
+    var rn: int64 := self.sn_c2(a);
+    var nm: pchar := self.sn_sVal(a);
+    var nl: int64 := self.sn_sLen(a);
+    if (spAktiv == 0) {
+      self._errorNodeName("region: ohne Zielprofil mit Speicherregionen (--speicherprofil=DATEI) gibt es keine Region -- Variable", a, nm, nl);
+      return;
+    }
+    var ri: int64 := SpFinde(self.sn_sVal(rn), self.sn_sLen(rn));
+    if (ri < 0) {
+      self._errorNodeName("region: unbekannte Region im Zielprofil, an der Variablen", a, nm, nl);
+      return;
+    }
+    var iv: int64 := self.sn_iVal(a);
+    if ((iv & 16) != 0) { self._errorNodeName("region: nicht mit @redundant(register) kombinierbar, Variable", a, nm, nl); return; }
+    if (self._srSkalarTyp(self.sn_c0(a)) == 0) {
+      self._errorNodeName("region: nur ganzzahlige Typen und bool (ein Wert je Zelle), Variable", a, nm, nl);
+      return;
+    }
+    if (SpSchreibgeschuetzt(ri) != 0) {
+      self._errorNodeName("region: die Region ist schreibgeschuetzt (ro); dort liegt keine Variable, Variable", a, nm, nl);
+      return;
+    }
+    var bytes: int64 := SP_SLOT_BYTES;
+    if ((iv & 4) != 0) { bytes := SP_TMR_BYTES; }
+    if (SpBelegen(ri, bytes) != 0) {
+      self._errorNodeName("region: kein Platz mehr in der Region (Groesse laut Zielprofil), Variable", a, nm, nl);
+    }
+  }
+
+  // Ein Funktionsrumpf: jede move-Anweisung auf oberster Ebene, Quelle und Ziel zulaessig,
+  // Quelle danach nirgends mehr genannt.
+  fn _srFunktion(head: int64, fd: int64) {
+    var body: int64 := self.sn_c2(fd);
+    if (body < 0) { return; }
+    self._srLokaleRegion(body);
+    var gesamt: int64 := self._srZaehle(body, 0);
+    if (gesamt == 0) { return; }
+    var oben: int64 := 0;
+    var st: int64 := self.sn_c0(body);
+    if (self.sn_kind(body) != SNK_BLOCK) { st := body; }
+    while (st >= 0) {
+      var mc: int64 := 0 - 1;
+      if (self.sn_kind(st) == SNK_EXPR_STMT && self._srIstMove(self.sn_c0(st)) != 0) { mc := self.sn_c0(st); }
+      if (mc >= 0) {
+        oben += 1;
+        self._srMove(head, fd, body, st, mc);
+      }
+      st := self.sn_next(st);
+    }
+    if (oben != gesamt) {
+      self._errorNode("move: nur als Anweisung auf oberster Ebene des Funktionsrumpfs (nicht in Schleife, Zweig oder Ausdruck) (#2908)", body);
+    }
+  }
+
+  fn _srMove(head: int64, fd: int64, body: int64, st: int64, mc: int64) {
+    var a0: int64 := self.sn_c0(mc);
+    var a1: int64 := self.sn_next(a0);
+    var sn: pchar := self.sn_sVal(a0);
+    var sl: int64 := self.sn_sLen(a0);
+    var gn: pchar := self.sn_sVal(a1);
+    var gl: int64 := self.sn_sLen(a1);
+    // Ziel: Modulvariable der eigenen Datei mit region, nicht von einer Lokalen verdeckt.
+    var g: int64 := self._srModulVar(head, gn, gl);
+    if (g < 0 || self.sn_c2(g) < 0) {
+      self._errorNodeName("move: Ziel muss eine Modulvariable der eigenen Datei mit `region NAME` sein, nicht", a1, gn, gl);
+      return;
+    }
+    if (self._srLokalDekl(body, gn, gl) >= 0 || self._srParam(fd, gn, gl) >= 0) {
+      self._errorNodeName("move: das Ziel wird in dieser Funktion von einer lokalen Variablen verdeckt:", a1, gn, gl);
+      return;
+    }
+    if ((self.sn_iVal(g) & 8) != 0) {
+      self._errorNodeName("move: das Ziel ist schreibgeschuetzt (let/co):", a1, gn, gl);
+      return;
+    }
+    var ri: int64 := SpFinde(self.sn_sVal(self.sn_c2(g)), self.sn_sLen(self.sn_c2(g)));
+    if (ri >= 0 && SpSchreibgeschuetzt(ri) != 0) {
+      self._errorNodeName("move: die Region des Ziels ist schreibgeschuetzt (ro):", a1, gn, gl);
+      return;
+    }
+    // Quelle: Parameter oder lokale Variable der Oberebene, die VOR dem move steht.
+    var qd: int64 := self._srParam(fd, sn, sl);
+    if (qd < 0) {
+      var s2: int64 := self.sn_c0(body);
+      if (self.sn_kind(body) != SNK_BLOCK) { s2 := body; }
+      while (s2 >= 0 && s2 != st) {
+        if (self.sn_kind(s2) == SNK_VAR_DECL && self._strNEq(self.sn_sVal(s2), self.sn_sLen(s2), sn, sl)) { qd := s2; }
+        s2 := self.sn_next(s2);
+      }
+    }
+    if (qd < 0) {
+      self._errorNodeName("move: Quelle muss ein Parameter oder eine lokale Variable der Oberebene sein, die vor dem move steht, nicht", a0, sn, sl);
+      return;
+    }
+    if (self._strNEq(sn, sl, gn, gl)) { self._errorNodeName("move: Quelle und Ziel sind dieselbe Variable:", a0, sn, sl); return; }
+    // Typ: ausdruecklich angegeben und gleich dem des Ziels.
+    var qt: int64 := self.sn_c0(qd);
+    var zt: int64 := self.sn_c0(g);
+    var typOk: int64 := 0;
+    if (self._srSkalarTyp(qt) != 0 && self._srSkalarTyp(zt) != 0) {
+      if (self._strNEq(self.sn_sVal(qt), self.sn_sLen(qt), self.sn_sVal(zt), self.sn_sLen(zt))) { typOk := 1; }
+    }
+    if (typOk == 0) {
+      self._errorNodeName("move: Quelle und Ziel brauchen denselben ausdruecklich angegebenen ganzzahligen Typ; Quelle:", a0, sn, sl);
+      return;
+    }
+    // Adresse der Quelle genommen (vor oder nach dem move): das Alias bliebe.
+    var al: int64 := self._srAdresse(body, sn, sl);
+    if (al >= 0) {
+      self._errorNodeName("move: die Quelle wird mit @ angesprochen -- die Adresse ueberlebt den move:", al, sn, sl);
+      return;
+    }
+    // Quelle ist danach ungueltig: jede weitere Nennung im Rumpf ist ein Fehler.
+    var nach: int64 := self._srNennung(self.sn_next(st), sn, sl);
+    if (nach >= 0) {
+      self._errorNodeName("move: die Quelle ist nach dem move ungueltig (moved-out), Nennung von", nach, sn, sl);
+    }
+  }
+
+  fn _srParam(fd: int64, nm: pchar, nl: int64): int64 {
+    var p: int64 := self.sn_c0(fd);
+    while (p >= 0) {
+      if (self.sn_kind(p) == SNK_PARAM && self._strNEq(self.sn_sVal(p), self.sn_sLen(p), nm, nl)) { return p; }
+      p := self.sn_next(p);
+    }
+    return 0 - 1;
+  }
+
+  fn _srAdresse(n: int64, nm: pchar, nl: int64): int64 {
+    var c: int64 := n;
+    while (c >= 0) {
+      if (self.sn_kind(c) == SNK_AT_DIRECTIVE) { c := self.sn_next(c); continue; }   // c0 ist ein Wert, kein Knoten
+      if (self.sn_kind(c) == SNK_UNOP && self.sn_iVal(c) == 111) {
+        var o: int64 := self.sn_c0(c);
+        if (o >= 0 && self.sn_kind(o) == SNK_IDENT && self._strNEq(self.sn_sVal(o), self.sn_sLen(o), nm, nl)) { return o; }
+      }
+      var h: int64 := self._srAdresse(self.sn_c0(c), nm, nl);
+      if (h < 0) { h := self._srAdresse(self.sn_c1(c), nm, nl); }
+      if (h < 0) { h := self._srAdresse(self.sn_c2(c), nm, nl); }
+      if (h < 0) { h := self._srAdresse(self.sn_c3(c), nm, nl); }
+      if (h >= 0) { return h; }
+      c := self.sn_next(c);
+    }
+    return 0 - 1;
+  }
+
+  // Durchlauf ueber die Wurzel-Unit: Modulvariablen mit region, dann jede Funktion
+  // (frei, Methode, geschachtelt -- geschachtelte ueber den Rumpf der aeusseren).
+  fn _srWalk(head: int64, n: int64, tief: int64) {
+    var c: int64 := n;
+    while (c >= 0) {
+      var k: int64 := self.sn_kind(c);
+      if (k == SNK_AT_DIRECTIVE) { c := self.sn_next(c); continue; }
+      if (k == SNK_VAR_DECL && tief == 0 && self.sn_c2(c) >= 0) { self._srPruefeVar(c); }
+      if (k == SNK_FUNC_DECL) {
+        self._srFunktion(head, c);
+        self._srWalk(head, self.sn_c2(c), 1);
+      } else if (k == SNK_TYPE_DECL) {
+        self._srWalk(head, self.sn_c1(c), 1);
+      } else if (tief != 0) {
+        self._srWalk(head, self.sn_c0(c), 1); self._srWalk(head, self.sn_c1(c), 1);
+        self._srWalk(head, self.sn_c2(c), 1); self._srWalk(head, self.sn_c3(c), 1);
+      }
+      c := self.sn_next(c);
+    }
+  }
+
+  fn _srPruefen(head: int64) {
+    self._srWalk(head, head, 0);
   }
 
   // #3256: Eine freie Funktion des Wurzelmoduls mit dem Namen einer `pub`-Funktion
