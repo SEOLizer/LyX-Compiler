@@ -30,6 +30,12 @@ fn main(): int64 {
     if i > 5 { break; }
   }
   for k in 0..3 { if k == 1 { continue; } s := s + 1000; }
+  // Sammlungsschleifen (#3172) sind umgeschrieben und zaehlen als Schleife:
+  var fest: int64[3] := [1, 2, 3];
+  for x in fest do { if (x == 1) { continue; } if (x == 2) { break; } s := s + 50000; }
+  var m: Map<int64, int64>;
+  m[7] := 1;
+  for kk, vv in m { if (kk == 7) { continue; } break; }
   PrintInt(s);
   return 0;
 }

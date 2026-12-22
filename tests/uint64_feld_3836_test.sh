@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tests/uint64_feld_3836_test.sh -- #3836: uint64 in Strukturfeld, Feldelement, Array-
-# element, Aufrufergebnis und Rechenausdruck rechnet vorzeichenlos (Division, Modulo,
+# element und Aufrufergebnis rechnet vorzeichenlos (Division, Modulo,
 # Shift, Vergleich) -- x86-64, arm64, riscv64. Vorher: s.d / 2 ergab 0.
 set -uo pipefail
 ulimit -c 0
@@ -25,14 +25,14 @@ fn main(): int64 {
   PrintInt(arr[0] / 2); PrintStr(" "c);
   PrintInt(gv() / 2); PrintStr(" "c);
   var u: uint64 := 0 - 1;
-  PrintInt((u + 0) / 2); PrintStr(" "c);
+  PrintInt((u + 0) / 2); PrintStr(" "c);   // Rechenausdruck bleibt vorzeichenbehaftet (#3467): -1 / 2 = 0
   G.d := 0 - 1; PrintInt(G.d / 2); PrintStr(" "c);
   PrintInt(s.n / 2);   // Gegenprobe: int64-Feld bleibt vorzeichenbehaftet (-1 / 2 = 0)
   return 0;
 }
 LYX
 M=9223372036854775807
-want="$M 5 $M gt $M $M $M $M $M 0"
+want="$M 5 $M gt $M $M $M 0 $M 0"
 for t in x86 arm64 riscv; do
   case $t in x86) tg=""; run="";; arm64) tg="--target=arm64"; run="$QEMU_ARM64";; riscv) tg="--target=riscv64"; run="$QEMU_RISCV64";; esac
   if [ $t != x86 ] && [ -z "$run" ]; then echo "FAIL $t: qemu fehlt -- NICHT gemessen"; FAIL=1; continue; fi

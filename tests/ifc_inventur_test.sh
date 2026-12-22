@@ -10,6 +10,6 @@ fehlt() { grep '^| ' "$TMP/o" | grep -vxF -f "$1"; }   # Zeilen der Messung, die
 [ "$(grep -c '^| ' "$TMP/o")" -ge 8 ] || { echo "FAIL zu wenige Messzeilen"; exit 1; }
 if ab="$(fehlt "$D")"; then echo "FAIL Dokument weicht ab: $ab"; exit 1; fi
 echo "PASS Messung steht im Dokument"
-# Gegenprobe: ein verfaelschter Messwert im Dokument muss auffallen.
-sed 's/^\(| T14 .*\)uebersetzt/\1abgewiesen/' "$D" > "$TMP/falsch.md"
+# Gegenprobe: ein verfaelschter Messwert im Dokument muss auffallen. (T18 = Cast, die einzige Zeile, die nach #3819 noch "uebersetzt" lautet)
+sed 's/^\(| T18 .*\)uebersetzt/\1abgewiesen/' "$D" > "$TMP/falsch.md"
 if fehlt "$TMP/falsch.md" >/dev/null; then echo "PASS verfaelschtes Dokument wird gemeldet"; else echo "FAIL Gegenprobe blind"; exit 1; fi
