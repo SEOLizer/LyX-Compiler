@@ -123,3 +123,15 @@ Zeichenketten, Klassen mit virtueller Methodentabelle (VMT), `defer`, Ausnahmen,
 Module. Das Maß ist die Zeile "Orakel" aus `differenz_bestand_test.sh`: die
 Zahl der Dateien des Bestandskorpus mit Urteil. Ausgangswert nach Stufe 1:
 68 von 163 verglichenen Dateien, 95 ohne Urteil.
+
+### Stand Stufe 2
+
+| Schritt | Inhalt | Orakel (mit Urteil von 163) |
+|---|---|---|
+| Ausgang | Stufe 1 | 68 |
+| 1 Zeichenketten | `pchar`-Werte, `+` (Verkettung, Zeigerarithmetik), `s[i]` lesen und schreiben, `StrLen`, `StrCharAt`, `StrSetChar`, `StrConcat`, `peek8/16/32/64`, `poke8/16/32/64`, Umwandlung `pchar` <-> `int64`, `con`/`var` mit Zeichenkettenliteral auf Modulebene | 71 |
+
+`alloc` und `free` sind keine Builtins, sondern Funktionen aus `std.alloc`; sie
+folgen mit dem Schritt "Module". `==` auf `pchar` bleibt rc 120: keine Quelle
+legt fest, ob Zeiger oder Inhalt verglichen werden.
+
