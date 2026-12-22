@@ -48,5 +48,12 @@ for o in -O0 -O2; do
   elif grep -q "erwartet auf Linux genau" "$TMP/akt.log"; then ok "aktiver Zweig $o abgelehnt"
   else nok "aktiver Zweig $o ohne die Meldung: $(tail -2 "$TMP/akt.log")"; fi
 done
+# Abnahme des Issues: dieselbe Wurzel traf std.rt, std.rt.muster und std.sysadmin
+# (sys_umount: Builtin nur LyxOS, im toten LyxOS-Zweig).
+for m in std.rt std.rt.muster std.sysadmin; do
+  printf 'import %s;\nfn main(): int64 { return 0; }\n' "$m" > "$TMP/imp.lyx"
+  if ( cd "$TMP" && "$LYXC" --std-path="$ROOT" -O0 imp.lyx -o imp_$m ) >"$TMP/imp.log" 2>&1; then ok "import $m bei -O0 uebersetzt"
+  else nok "import $m bei -O0: $(grep -v '^warning' "$TMP/imp.log" | tail -2)"; fi
+done
 echo; echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
