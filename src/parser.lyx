@@ -61,6 +61,8 @@ pub con NK_UNOP:      int64 := 48;
 pub con NK_CALL:      int64 := 49;
 // #2837: iVal eines NK_CAST aus `p^` (1 = `as?`). sema liest denselben Wert.
 pub con CAST_DEREF:   int64 := 2;
+con CAST_ZEIGER_KLASSE: int64 := 5;   // `p as? K`/`p is K` hinter ^B: Quelle als Klasse lesen (sema prueft, dass B eine ist)
+con CAST_ZEIGER_GLEICH: int64 := 6;   // `p as? ^U`/`p is ^U` hinter ^Skalar: nur gleiches Ziel (sema prueft)
 con CAST_SPEICHERN: int64 := 4;   // `p^ := v` auf ^f32/^f64, sema liest denselben Wert
 con PZ_F32: int64 := 40;   // _zeigerBreite: Gleitkomma-Ziel (keine Bytebreite)
 con PZ_F64: int64 := 80;
@@ -824,6 +826,7 @@ pub type Parser = class {
   redundantSeen:  int64;
   fpVorgemerkt:   int64;   // #2894: Bits aus _merkeFp fuer die naechste ParseFuncDecl
   redRegSeen:     int64;   // #2924: @redundant(register) gesehen
+  regionSeen:     int64;   // #2908: `region NAME` an einer Variablen oder `move x to g;` gesehen
   flightCritSeen: int64;
   // #2918: @dal(Stufe) -- die Stufe gehoert an den Knoten, in iVal ist dafuer
   // kein Platz (nur Bit 15 ist frei, fuenf Stufen brauchen drei Bits; #2191
@@ -2575,6 +2578,7 @@ pub type Parser = class {
     self.unitIntegrityScrubbed := 0; // #1916
     self.integritySeen := 0;         // #1917
     self.redundantSeen  := 0;        // #2913
+    self.regionSeen     := 0;        // #2908
     self.fpVorgemerkt   := 0;        // #2894
     self.redRegSeen     := 0;        // #2924
     self.flightCritSeen := 0;        // #2913
@@ -3030,9 +3034,17 @@ pub type Parser = class {
   // CAST(p, T) mit iVal 2, nur vor `.` (Kopie ganzer Structs gibt es nicht).
   fn _derefAusdruck(base: int64, pt: int64, ti: int64): int64 {
     var inner: int64 := self.NChild0(pt);
-    var w: int64 := self._zeigerBreite(inner);
+    var w: int64 := 0;
+    if (self.NKind(inner) != NK_TYPE_ARRAY_FIXED) { w := self._zeigerBreite(inner); }
     var val: int64 := base;
-    if (w < 0) {
+    if (self.NKind(inner) == NK_TYPE_ARRAY_FIXED) {
+      // `p^` auf `^T[N]`: der Wert ist der Feldverweis im Slot (peek64(p)); nur `p^[i]`
+      // hat eine Bedeutung. Wie bei einem Struct gibt es keine Kopie des ganzen Felds.
+      if (self.Check(TK_LBRACK) == 0) { self._err("p^ auf ^T[N]: nur Indexzugriff `p^[i]` (#2813)"c); }
+      val := self._alloc(NK_CALL, ti);
+      self._sc0(val, base);
+      self._pzSynth(val, "peek64"c);
+    } else if (w < 0) {
       self._err("p^: ^void ist nicht dereferenzierbar (#2813)"c);
     } else if (w == 0) {
       if (self.Check(TK_DOT) == 0) { self._err("p^ auf Struct/Klasse/Enum: nur Feldzugriff `p^.feld` (#2813)"c); }
@@ -3053,10 +3065,97 @@ pub type Parser = class {
     return c;
   }
 
+  // #2813/#2837: Im Rumpf einer Klasse sind `self` und die `^T`-Felder DIESER Klasse sichtbar
+  // (`self.z^`), auch wenn das Feld unter der Methode steht. Sie werden vor dem Rumpf
+  // aus den Token gelesen (Tiefe 0, nicht in Klammern: `name : ^...`) und nach dem
+  // Rumpf wieder entfernt; danach traegt _pzDeklTop die ganze Klasse ein. Geerbte Felder
+  // bleiben unsichtbar (`p^: hier ist kein Zeiger sichtbar`).
+  fn _pzKlassenVorlauf(clsNode: int64) {
+    var i: int64 := self.cur;
+    var depth: int64 := 0;
+    var par: int64 := 0;
+    var head: int64 := 0 - 1;
+    var tail: int64 := 0 - 1;
+    var fertig: bool := false;
+    while (!fertig && self.TokKind(i) != TK_EOF) {
+      var k: int64 := self.TokKind(i);
+      if (k == TK_LBRACE) { depth += 1; }
+      else if (k == TK_RBRACE) { if (depth == 0) { fertig := true; } else { depth -= 1; } }
+      else if (k == TK_LPAREN) { par += 1; }
+      else if (k == TK_RPAREN) { par -= 1; }
+      else if (depth == 0 && par == 0 && k == TK_IDENT && self.TokKind(i + 1) == TK_COLON && self.TokKind(i + 2) == TK_BITXOR) {
+        var save: int64 := self.cur;
+        self.cur := i + 2;
+        var ft: int64 := self.ParseType();
+        self.cur := save;
+        var fnode: int64 := self._alloc(NK_FIELD, i);
+        self._ssv(fnode, self._tokOff(i), self._tokLen(i));
+        self._sc0(fnode, ft);
+        if (head < 0) { head := fnode; tail := fnode; } else { self._sn(tail, fnode); tail := fnode; }
+      }
+      i += 1;
+    }
+    var sn: int64 := self._alloc(NK_IDENT, self.cur);
+    self._pzSynth(sn, "self"c);
+    var tn: int64 := self._alloc(NK_TYPE_NAME, self.cur);
+    self._ssv(tn, peek64(self._noff(clsNode) + NODE_OFF_SVAL), self.NSLen(clsNode));
+    self._pzGlobalMerke(sn, tn, 0);
+    if (head >= 0) { self._pzGlobalMerke(clsNode, head, 2); }
+  }
+
+  // `p as? Z` und `p is Z` auf einem sichtbaren ^T (Nutzerentscheidung 2026-12-22).
+  // Ein Zeiger traegt keinen Typ zur Laufzeit; geprueft werden kann nur,
+  //  - hinter einem ^Klasse: das OBJEKT (VMT) -- die Quelle wird dazu als Klasse
+  //    gelesen (Cast mit iVal CAST_ZEIGER_KLASSE, sema weist Nicht-Klassen ab), der Rest ist der
+  //    gewohnte `as?`/`is` auf Klassen; Ziel `K` oder `^K`;
+  //  - hinter ^Skalar/^^T/^T[N]/^void: nur die Gleichheit der Ziele (Cast mit iVal CAST_ZEIGER_GLEICH,
+  //    sema vergleicht), also `p as? ^T` = p und `p is ^T` = `p != null`.
+  // Alles andere meldet sema laut.
+  fn _pzPruefCast(base: int64, pzS: int64, zt: int64, istIs: bool, ti: int64): int64 {
+    var T: int64 := self.NChild0(pzS);
+    var zPtr: bool := self._istZeigerTyp(zt);
+    var skalar: bool := self.NKind(T) == NK_TYPE_ARRAY_FIXED || self._zeigerBreite(T) != 0;
+    if (skalar) {
+      if (!zPtr) {
+        self._err("as?/is auf einem Zeiger ohne Klassenziel: nur `p as? ^T` / `p is ^T` (gleiches Ziel) -- ein Zeiger auf Skalar, Zeiger oder Feld traegt zur Laufzeit keinen Typ (#2813)"c);
+        return base;
+      }
+      var c: int64 := self._alloc(NK_CAST, ti);
+      self._sc0(c, base); self._sc1(c, zt); self._siv(c, CAST_ZEIGER_GLEICH);
+      if (!istIs) { return c; }
+      var nl: int64 := self._alloc(NK_LIT_NULL, ti);
+      var ne: int64 := self._alloc(NK_BINOP, ti);
+      self._siv(ne, TK_NEQ);
+      self._sc0(ne, c); self._sc1(ne, nl);
+      return ne;
+    }
+    var inner: int64 := self._alloc(NK_CAST, ti);
+    self._sc0(inner, base); self._sc1(inner, T); self._siv(inner, CAST_ZEIGER_KLASSE);
+    var zi: int64 := zt;
+    if (zPtr) { zi := self.NChild0(zt); }
+    if (self.NKind(zi) != NK_TYPE_NAME || _irEingebautId(self.NSVal(zi), self.NSLen(zi)) != 0) {
+      self._err("as?/is auf ^Klasse: das Ziel muss eine Klasse (oder ^Klasse) sein (#2813)"c);
+      return base;
+    }
+    if (istIs) {
+      var isn: int64 := self._alloc(NK_IS_EXPR, ti);
+      self._sc0(isn, inner); self._sc1(isn, zi);
+      return isn;
+    }
+    var q: int64 := self._alloc(NK_CAST, ti);
+    self._siv(q, 1);
+    self._sc0(q, inner); self._sc1(q, zi);
+    if (!zPtr) { return q; }
+    var r: int64 := self._alloc(NK_CAST, ti);
+    self._sc0(r, q); self._sc1(r, zt);
+    return r;
+  }
+
   // `p^ := rhs` -> pokeN(p, rhs). c3 des Aufrufs traegt den Zieltyp fuer sema.
   fn _derefSpeichern(ziel: int64, rhs: int64, ti: int64): int64 {
     var inner: int64 := self.NChild1(ziel);
     var call: int64 := self.NChild0(ziel);
+    if (self.NKind(inner) == NK_TYPE_ARRAY_FIXED) { return ziel; }   // Meldung kam schon aus _derefAusdruck
     var w: int64 := self._zeigerBreite(inner);
     if (w <= 0) {
       self._err("p^ := v: nur skalare Zielwerte (Struct-Felder einzeln: p^.feld := v)"c);
@@ -3093,8 +3192,12 @@ pub type Parser = class {
     if (self.Check(TK_BITXOR) != 0) {
       self.Advance();
       var inner: int64 := self.ParseType();
-      if (self.NKind(inner) != NK_TYPE_NAME || self.NIVal(inner) != 0 || self.NChild1(inner) >= 0) {
-        self._err("^T: Zieltyp muss ein einfacher Typname, void oder ^T sein (kein Array, fn, Tupel, `?`)"c);
+      // `^int64[4]`: Zeiger auf ein Feld fester Laenge (Nutzerentscheidung 2026-12-22).
+      // Nur eindimensional; was als Element erlaubt ist, entscheidet sema (Wortelemente).
+      var innerFeld: int64 := 0;
+      if (self.NKind(inner) == NK_TYPE_ARRAY_FIXED && self.NIVal(inner) == 0 && self.NKind(self.NChild0(inner)) == NK_TYPE_NAME) { innerFeld := 1; }
+      if (innerFeld == 0 && (self.NKind(inner) != NK_TYPE_NAME || self.NIVal(inner) != 0 || self.NChild1(inner) >= 0)) {
+        self._err("^T: Zieltyp muss ein einfacher Typname, void, ^T oder ein Feld fester Laenge `^T[N]` sein (kein dynamisches Array, fn, Tupel, `?`)"c);
       }
       var pt: int64 := self._alloc(NK_TYPE_NAME, ti);
       self._ssv(pt, self._tokOff(ti), 1);
@@ -3856,6 +3959,8 @@ pub type Parser = class {
         if (self.Check(TK_QUEST) != 0) {
           self.Advance();
           var targetType: int64 := self.ParseType();
+          var pzQ: int64 := self._zeigerTypVon(base);   // #2813: as? auf ^T
+          if (pzQ >= 0) { base := self._pzPruefCast(base, pzQ, targetType, false, ti); continue; }
           var tnp: int64 := self.src as int64 + peek64(self._noff(targetType) + NODE_OFF_SVAL);
           var tnl: int64 := peek64(self._noff(targetType) + NODE_OFF_SLEN);
           // #3524: `as? Klasse` ist derselbe Cast wie `as` (NK_CAST, iVal 1) und
@@ -3882,6 +3987,8 @@ pub type Parser = class {
         var ti: int64 := self.cur;
         self.Advance();
         var checkType: int64 := self.ParseType();
+        var pzI: int64 := self._zeigerTypVon(base);   // #2813: is auf ^T
+        if (pzI >= 0) { base := self._pzPruefCast(base, pzI, checkType, true, ti); continue; }
         var n: int64 := self._alloc(NK_IS_EXPR, ti);
         self._sc0(n, base);      // source expression
         self._sc1(n, checkType); // type to check
@@ -4947,6 +5054,21 @@ pub type Parser = class {
     if (k == TK_STATIC) { return self.ParseStaticDecl(0); }  // WP-BC-60
     if (k == TK_IDENT && self._isSoftKw(ti, "delete"c) != 0 && self.TokKind(ti + 1) == TK_IDENT
         && self.TokKind(ti + 2) == TK_LBRACK) { return self._parseDelete(); }   // #2831
+    // #2908: `move x to g;` -- weiches Wort, nur mit zwei Bezeichnern und `to` dazwischen
+    // (`move(x)` und `move := 1` bleiben, was sie waren). Wird zum Aufruf des
+    // Pseudo-Builtins __lyx_move(x, g); Pruefung in sema, Code im Codegen.
+    if (k == TK_IDENT && self._isSoftKw(ti, "move"c) != 0 && self.TokKind(ti + 1) == TK_IDENT
+        && self.TokKind(ti + 2) == TK_TO && self.TokKind(ti + 3) == TK_IDENT) {
+      var mvA: int64 := self._synIdent(ti, ti + 1);
+      var mvB: int64 := self._synIdent(ti, ti + 3);
+      var mvC: int64 := self._synRuf(ti, "__lyx_move"c, mvA, mvB, 0 - 1);
+      self.cur := ti + 4;
+      self.Match(TK_SEMI);
+      self.regionSeen := 1;
+      var mvS: int64 := self._alloc(NK_EXPR_STMT, ti);
+      self._sc0(mvS, mvC);
+      return mvS;
+    }
     if (k == TK_RETURN) {
       self.Advance();
       var n: int64 := self._alloc(NK_RETURN, ti);
@@ -5599,6 +5721,7 @@ pub type Parser = class {
   }
 
   fn _synIdent(ti: int64, tok: int64): int64 { return self._synBereich(NK_IDENT, ti, tok, tok); }
+  fn _synIdentTyp(ti: int64, tok: int64): int64 { return self._synBereich(NK_TYPE_NAME, ti, tok, tok); }   // #2908
 
   fn _synZahl(ti: int64, v: int64): int64 {
     var n: int64 := self._alloc(NK_LIT_INT, ti);
@@ -6694,6 +6817,15 @@ pub type Parser = class {
         self.Advance();
         self._siv(n, self.NIVal(n) | VAR_FLAG_WRAPS);
       }
+      // #2908: `region NAME` -- die Variable liegt in der benannten Speicherregion des
+      // Zielprofils. Weiches Wort: nach einem Typ kann sonst nie ein Bezeichner stehen.
+      // Der Name haengt als NK_TYPE_NAME-Knoten in c2 (frei bei NK_VAR_DECL).
+      if (self._isSoftKw(self.cur, "region"c) != 0 && self.TokKind(self.cur + 1) == TK_IDENT) {
+        self.Advance();
+        self._sc2(n, self._synIdentTyp(ti, self.cur));
+        self.Advance();
+        self.regionSeen := 1;
+      }
     }
     if (self.Match(TK_ASSIGN) != 0) { self._sc1(n, self.ParseExpr()); }
     else if (self.Match(TK_EQ1) != 0) { self._sc1(n, self.ParseExpr()); }
@@ -7552,6 +7684,8 @@ pub type Parser = class {
         // Parse class body { fields and methods }
         if (self.Check(TK_LBRACE) != 0) {
           self.Advance();
+          var pzKlasseAlt: int64 := self.pzGlobal;   // #2813: self/Felder nur im Klassenrumpf
+          self._pzKlassenVorlauf(n);
           // Use 0-1 sentinel: bootstrap compiles literal -1 as 0 (known bug).
           var cFldHead: int64 := 0 - 1;
           var cFldTail: int64 := 0 - 1;
@@ -7710,6 +7844,7 @@ pub type Parser = class {
             }
           }
           self.Expect(TK_RBRACE);
+          self.pzGlobal := pzKlasseAlt; self.pzN := pzKlasseAlt;   // #2813
           self._sc0(n, cFldHead);
           self._sc1(n, cMthHead);
         }

@@ -17,6 +17,7 @@ import src.tools.disasm.x86;   // #1370: --dump-asm/--emit-asm/--asm-listing
 import src.parser;
 import src.cg_erreichbar;   // #2551
 import src.sema;
+import src.speicherprofil;   // #2908
 import src.herkunft;   // #2202
 import src.frontend.linter;
 import src.frontend.wcet;
@@ -610,6 +611,8 @@ pub type CompilerConfig = class {
   tmrSweepPeriod: int64; // --tmr-sweep-periode=N: Schleifendurchlaeufe je Sweep (0 = Standard, nur mit --tmr-sweep=schleife)
   mcdcLaufzeit:  bool;   // #2943: --mcdc-laufzeit
   tmrFaultOn:    bool;   // #2924: --tmr-fault (Testhook TmrFaultR12/13/14)
+  spPfad:        int64;  // #2908: --speicherprofil=DATEI (0 = keines)
+  moveFaultOn:   bool;   // #2908: --move-fault (Testhook: verfaelscht Kopie B nach dem Kopieren)
   tmrPruefbitsOn: bool;  // #2922: --tmr-pruefbits (CRC-8 je Kopie)
 
   // WP-BC-49: DWARF debug symbol generation
@@ -860,6 +863,8 @@ pub type CompilerConfig = class {
     self.tmrSweepPeriod := 0;
     self.mcdcLaufzeit   := false;   // #2943
     self.tmrFaultOn     := false;   // #2924
+    self.spPfad         := 0;   // #2908
+    self.moveFaultOn    := false;   // #2908
     self.tmrPruefbitsOn := false;   // #2922
     self.debugSymbols   := false;
     self.metaSafe              := false;
@@ -2687,6 +2692,15 @@ pub type CompilerConfig = class {
       self.tmrFaultOn := true;
       return;
     }
+    // #2908: Zielprofil mit Speicherregionen und der Testhook fuer die Kopierpruefung.
+    if StrStartsWith(arg, "--speicherprofil=") {
+      self.spPfad := arg + 17;
+      return;
+    }
+    if StrCmp(arg, "--move-fault"c) == 0 {
+      self.moveFaultOn := true;
+      return;
+    }
     // #2922: CRC-8 je TMR-Kopie; Standard aus, ohne den Schalter bitgleich.
     if StrCmp(arg, "--tmr-pruefbits"c) == 0 {
       self.tmrPruefbitsOn := true;
@@ -2750,7 +2764,7 @@ pub type CompilerConfig = class {
     if StrCmp(arg, "--version"c) == 0 {
       PrintStr("lyxc"c);
       PrintStr(" "c);
-      PrintStrLn("1.3.10C"c);
+      PrintStrLn("1.3.11A"c);
       PrintStr("Build: "c);
       PrintStrLn("bootstrap"c);
       self.exitCode := 0;
@@ -2772,7 +2786,7 @@ pub type CompilerConfig = class {
       PrintStr("  Name: "c);
       PrintStrLn("lyxc"c);
       PrintStr("  Version: "c);
-      PrintStrLn("1.3.10C"c);
+      PrintStrLn("1.3.11A"c);
       PrintStr("  Build: "c);
       PrintStrLn("bootstrap"c);
       PrintStr("  Target: "c);
@@ -3167,7 +3181,7 @@ pub type CompilerConfig = class {
   }
 
   fn printHelp(): void {
-    PrintStrLn("lyxc 1.3.10C (bootstrap)");
+    PrintStrLn("lyxc 1.3.11A (bootstrap)");
     PrintStrLn("Copyright (c) 2026 Andreas Roene. All rights reserved.");
     PrintStrLn("");
     PrintStrLn("Verwendung: lyxc <datei.lyx> [-o <ausgabe>] [--target=TARGET] [--arch=ARCH]");
@@ -3251,6 +3265,8 @@ pub type CompilerConfig = class {
     PrintStrLn("  --mcdc-bericht=DATEI   Paarabdeckung je Bedingung aus .mcdc-Dateien (a.mcdc b.mcdc ...), nur x86-64-Laeufe");
     PrintStrLn("  --tmr-fault            Testhook: TmrFaultR12/R13/R14 kippen Bit 0 der Registerkopie");
     PrintStrLn("  --tmr-pruefbits        CRC-8 je TMR-Kopie; Voter waehlt bei 1/1/1 die gueltige (nur x86-64)");
+    PrintStrLn("  --speicherprofil=DATEI Zielprofil mit Speicherregionen (`region NAME`, `move q to g;`; nur x86-64, #2908)");
+    PrintStrLn("  --move-fault           Testhook: verfaelscht nach `move` eine Kopie (misst die Abweichungserkennung)");
     PrintStrLn("  --profile              Laufzeitmessung je Funktion (x86-64, arm64, riscv64)");
     PrintStrLn("  --seccomp-trap         seccomp meldet SIGSYS mit Syscall-Nummer statt stumm zu toeten");
     PrintStrLn("  --trace                (abgewiesen, #1526 — die Trace-Builtins arbeiten ohne Schalter)");
@@ -3849,6 +3865,14 @@ pub type CompilerConfig = class {
       EPrintStrLn("error: --tmr-sweep-periode braucht --tmr-sweep=schleife"c);
       exit(1);
     }
+    // #2908: Speicherregionen und `move` sitzen im x86-64-Codegen; auf den IR-Zielen
+    // wuerde `region NAME` still verworfen -- genau der stille Default, den die
+    // Arbeitsregeln verbieten.
+    if parser.regionSeen != 0 && self.target != LYX_TC_X86_64 {
+      EPrintStrLn("error: `region` und `move` sind auf diesem Ziel nicht umgesetzt -- nur --target=linux (x86-64) (#2908)"c);
+      self.exitCode := 1;
+      return 1;
+    }
     if parser.redundantSeen != 0 && self.verifyTmr != 0 && self.target != LYX_TC_X86_64 {
       EPrintStrLn("error: --verify-tmr ist nur auf --target=linux (x86-64) umgesetzt -- die Bilanz entsteht im x86-64-Codegen"c);
       self.exitCode := 1;
@@ -3966,6 +3990,11 @@ pub type CompilerConfig = class {
     // Stage 3: Semantic Analysis
     var _t3: int64 := self._passStart("sema"c);
     if self.compileUnit { pKetteOeffentlichAn(); }   // #3534
+    // #2908: Zielprofil laden, bevor sema die Regionen nachschlaegt. Ohne Profil bleibt
+    // spAktiv 0, und jede Nennung einer Region wird dort abgewiesen.
+    if self.spPfad != 0 {
+      if SpLaden(self.spPfad as pchar) != 0 { self.exitCode := 1; return 1; }
+    }
     var sema: Sema := new Sema();
     // Avoid rdi-clobber: precompute srcLen before sema.Init method call
     var _srcLen: int64 := StrLen(source);
@@ -4357,7 +4386,7 @@ pub type CompilerConfig = class {
       // #2783: den eigenen Stand in die .lyu schreiben. Das Literal wird von
       // tools/next_version.sh mitgepflegt (dessen sed ersetzt JEDES "<ver>"c
       // in dieser Datei), steht also nicht als fuenfte lebende Stelle daneben.
-      lyw.LywErzeuger("1.3.10C"c, StrLen("1.3.10C"c));
+      lyw.LywErzeuger("1.3.11A"c, StrLen("1.3.11A"c));
       lyw.Serialize(inputFile, sema, self._lyuArchFuerZiel());
       var lyuPath: pchar;
       if outputFile != 0 as pchar {
@@ -4690,6 +4719,7 @@ pub type CompilerConfig = class {
       if self.mcdcLaufzeit { cg.mcdcOn := 1; }   // #2943
       cg.mcdcOutPath := self.outputFile;         // #2943 Teil 2: Dateiname <-o>.mcdc
       if self.tmrFaultOn { cg.tmrFault := 1; }   // #2924
+      if self.moveFaultOn { cg.moveFault := 1; }   // #2908
       if self.tmrPruefbitsOn { cg.tmrPruefbits := 1; }   // #2922
       // #1878: Das Sweep-Intervall aus `@integrity(mode: scrubbed, interval: N)`.
       // Es gilt programmweit — ein Zeitgeber je Prozess kann nur eine Frist
@@ -8737,7 +8767,7 @@ pub type CompilerConfig = class {
     j := StrConcat(j, ",\"compiler\":{"c);
     // tools/next_version.sh ersetzt jedes Literal "x.y.zS"c in dieser Datei
     // global; diese Stelle wird also mitgezogen und driftet nicht weg.
-    j := StrConcat(j, self._cpTxt("version"c, "1.3.10C"c));
+    j := StrConcat(j, self._cpTxt("version"c, "1.3.11A"c));
     j := StrConcat(j, ","c);
     j := StrConcat(j, self._cpFehlt("commit"c, "NO_COMMIT_IN_BINARY"c));
     j := StrConcat(j, ","c);
@@ -9819,7 +9849,7 @@ pub fn main(argc: int64, argv: pchar): int64 {
 
   // Print version banner unless suppressed with --quiet
   if not cfg.quiet {
-    PrintStr("lyxc 1.3.10C -- Copyright (c) 2026 Andreas Roene. All rights reserved.\n"c);
+    PrintStr("lyxc 1.3.11A -- Copyright (c) 2026 Andreas Roene. All rights reserved.\n"c);
   }
 
   // WP-BC-50: --unit-info <file> — read .lyu file, print metadata, exit

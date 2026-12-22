@@ -1,6 +1,6 @@
-# Lyx 1.3.10C — Canonical EBNF Grammar
+# Lyx 1.3.11A — Canonical EBNF Grammar
 
-> Stand 2026-12-21, gegen lyxc 1.3.10C geprueft. Die Keyword-Liste in
+> Stand 2026-12-22, gegen lyxc 1.3.11A geprueft. Die Keyword-Liste in
 > Abschnitt 2.1 wurde Wort fuer Wort gegen den Compiler verifiziert; die
 > Typgrammatik in Abschnitt 7 ist um Funktions- und Methodenzeiger ergaenzt,
 > und die match-Produktion in Abschnitt 12 entspricht jetzt dem Parser.
@@ -616,8 +616,24 @@ VarDecl             = [ Visibility ]
                       IdentList
                       ":"
                       Type
+                      [ RegionKlausel ]
                       [ ":=" Expr ]
                       [ ";" ] ;
+
+RegionKlausel       = "region" Ident ;
+
+(* #2908: `region NAME` legt eine MODULVARIABLE in die benannte Speicherregion
+   des Zielprofils (--speicherprofil=DATEI). `region` ist ein weiches Wort: es
+   steht nur hinter dem Typ einer `var`/`let`-Deklaration, wo sonst nie ein
+   Bezeichner folgen kann. Zulaessig: ganzzahlige Typen und bool, auch mit
+   `@redundant` (alle drei Zellen liegen dann in der Region). Abgewiesen,
+   jeweils zur Uebersetzungszeit: kein Zielprofil, unbekannte Region,
+   schreibgeschuetzte Region (`ro`: dort liegt keine Variable), ein
+   anderer Typ, `@redundant(register)`, eine lokale Variable, ein Ziel
+   ausserhalb von x86-64. Ein Zielprofil ist eine Textdatei:
+   `region NAME size=BYTES [rw|ro]` und `fault flag|hard`, `#` beginnt einen
+   Kommentar. Entwurf: docs/speicherregionen-2908.md. *)
+
 (* #3269: Eine lokale Variable ohne Startwert (`var x: T;`) ist 0 -- der
    Nullwert ihres Typs. Das gilt auf allen Zielen; der IR-Weg (arm64, riscv,
    wasm32, lyxos, esp32) las vorher den Rest eines frueheren Aufrufs, x86 nullte.
@@ -832,9 +848,13 @@ PrimaryType         = BuiltinType
                     | PointerType ;
 
 (* #2813/#2837: typisierter Zeiger. `^void` ist der ungetypte Zeiger. Der Zieltyp
-   ist ein einfacher Typname oder wieder ein Zeiger: kein Array, fn, Tupel, `?`.
+   ist ein einfacher Typname, wieder ein Zeiger oder ein Feld fester Laenge: kein dynamisches Array, fn, Tupel, `?`.
    Semantik siehe Abschnitt 20.1, Zeile "Zeiger ^T". *)
-PointerType         = "^" ( BuiltinType | [ Ident "." ] Ident | PointerType ) ;
+PointerType         = "^" ( BuiltinType | [ Ident "." ] Ident | PointerType | FixedArrayType ) ;
+(* `^int64[4]` ist ein Zeiger auf ein Feld fester Laenge (Nutzerentscheidung 2026-12-22),
+   gelesen als `^(int64[4])`; eindimensional, die Groesse eine positive Konstante.
+   Den Zeiger bekommt man mit `@name` eines Arrays; `p^[i]` liest und schreibt das Element
+   (Abschnitt 20.1, Zeile "Zeiger ^T"). *)
 
 GenericTypeRef      = Ident "<" TypeArgList ">" ;   (* #2134, siehe TypeDecl *)
 ImplName            = Ident | GenericTypeRef ;       (* #3278, Eintrag der implements-Liste *)
@@ -1278,6 +1298,7 @@ Statement           = Block
                     | ContinueStmt
                     | DeferStmt
                     | DeleteStmt
+                    | MoveStmt
                     | AsmStmt
                     | PoolStmt
                     | DiscardStmt
@@ -1432,6 +1453,23 @@ SpawnStmt           = "spawn" Expr [ ";" ] ;
    (Division durch null) beendet weiter den Prozess. *)
 
 DeleteStmt          = "delete" Ident "[" Expr "]" [ ";" ] ;
+
+MoveStmt            = "move" Ident "to" Ident [ ";" ] ;
+
+(* #2908: `move q to g;` verschiebt den Wert der Quelle q in die Modulvariable g,
+   die mit `region NAME` in einer Speicherregion liegt (bei `@redundant` in allen
+   drei Zellen). `move` ist ein weiches Wort: nur `move Ident to Ident` am
+   Anfang einer Anweisung ist ein move; `move(x)` und `move := 1` bleiben, was
+   sie waren. Die Quelle ist danach UNGUELTIG (moved-out): jede weitere Nennung im
+   Funktionsrumpf, auch eine Zuweisung, ist ein Fehler zur Uebersetzungszeit.
+   Quelle: Parameter oder lokale Variable der Oberebene des Rumpfs, die vor dem
+   move steht; beide Seiten haben denselben ausdruecklich angegebenen
+   ganzzahligen Typ; kein `@q`. move steht nur als Anweisung auf oberster Ebene des
+   Funktionsrumpfs, nicht in Schleife, Zweig oder Abschluss. Nach dem Schreiben
+   liest der Code JEDE Zelle des Ziels zurueck und vergleicht sie mit dem Wert;
+   eine Abweichung zaehlt `MoveFehler()` hoch oder loest -- mit `fault hard` im
+   Zielprofil -- einen Trap aus (SIGILL, Exit 132). Nur x86-64; auf den IR-Zielen
+   laut abgewiesen. Der Parser erzeugt den Aufruf `__lyx_move(q, g)`. *)
 
 (* #3172 / #2831: Schleifen ueber eingebaute Sammlungen.
 
@@ -2034,7 +2072,11 @@ CastExpr            = PostfixExpr [ ( "as" | "as" "?" | "is" ) Type ] ;
    `b is A` ist wahr, wenn B von A abstammt; `x is I` (Interface) siehe Abschnitt
    20.1. `null` ist nie ein T.
    In allen uebrigen Faellen steht die Antwort zur Uebersetzungszeit fest;
-   der Empfaenger wird dennoch ausgewertet. Siehe Abschnitt 20.1. *)
+   der Empfaenger wird dennoch ausgewertet. Siehe Abschnitt 20.1.
+   Auf einem Zeiger `p: ^T` (#2813): `p as? K` und `p is K` hinter einem
+   `^Klasse` pruefen das OBJEKT wie bei einer Klasse (Ziel `K` oder `^K`);
+   hinter `^Skalar`, `^^T`, `^T[N]` gilt nur `p as? ^T` / `p is ^T` (gleiches
+   Ziel oder `^void`), alles andere meldet der Compiler. *)
 
 PostfixExpr         = PrimaryExpr { PostfixSuffix } ;
 
@@ -2051,7 +2093,9 @@ PostfixSuffix       = IndexSuffix
 (* #2837: `p^` liest den Wert hinter einem Zeiger. `^` ist NUR dann dieses
    Suffix, wenn links syntaktisch ein Zeiger steht (Variable, Parameter, Feld,
    Element oder Aufruf einer freien Funktion vom Typ ^T, dieser Unit und vor der
-   Stelle deklariert; `x as ^T`; wieder `p^` bei ^^T); sonst bleibt es das XOR. *)
+   Stelle deklariert, im Rumpf einer Klasse auch `self.f` fuer deren eigene Felder;
+   `x as ^T`; wieder `p^` bei ^^T); sonst bleibt es das XOR. Bei `^T[N]` folgt
+   dem `^` zwingend `[i]`. *)
 DerefSuffix         = "^" ;
 
 IndexCallSuffix     = IndexSuffix "(" [ ArgList ] ")" ;   (* #1505 *)
@@ -2770,7 +2814,7 @@ Einzelbefunde sind dort verlinkt.
 | Indexzugriff, Elementtyp | 15 | `s[i]` auf einem `pchar` liest bzw. schreibt das BYTE i (Schrittweite 1, Wert 0..255) -- auf allen Zielen und fuer jede Herkunft des pchar: Variable, Parameter, Modulvariable, Konstante, Feld, Literal, `x as pchar`, Aufruf mit pchar-Rueckgabe. Ein Index auf einen SKALAR (`int64`, `bool`, `char`, `f64` ...) hat keine Bedeutung und wird abgewiesen; ein Byte ist `peek8(p + i)` oder `(p as pchar)[i]`, ein Maschinenwort `peek64(p + i * 8)`. Bis 1.2.15A lief der IR-Weg (arm64, riscv, lyxos) fuer pchar mit 8-Byte-Schrittweite, x86 kannte pchar nur als Bezeichner, und `p[i]` mit `p: int64` lieferte auf x86 den Zeiger selbst, im IR-Weg 8 Byte ab p+8i (#2131). |
 | `--runtime-checks`, Reichweite | 4 | Der Schalter prueft die **Sprachkonstrukte**: die Feldgrenze beim berechneten Indexzugriff (Zeile oben), den Nullzeiger und die Division durch Null. Er prueft NICHT die Grenze eines **Rohzugriffs** ueber `peek8/16/32/64` bzw. `poke8/16/32/64`, und er kann es nicht: eine rohe Adresse traegt keine Grenze mit sich. Gemessen mit 1.2.62E und `--runtime-checks`: `feld[i]` mit `i = 9` auf `int64[4]` bricht mit "index out of bounds" ab (rc 1), `peek64(@feld + 9 * 8)` liefert einen Wert aus dem Speicher dahinter, `poke64(@feld + 9 * 8, 4711)` schreibt still daneben, und erst `peek64(0)` bricht ab ("null pointer") -- die NULLpruefung greift bei `peek` also, die BEREICHSpruefung gibt es dort nicht. Das ist fuer systemnahen Lyx die Regel und nicht die Ausnahme: im Compilerkern selbst stehen **10 795** solche Rohzugriffe (`find src -name '*.lyx'`, 146 Dateien, 152 936 Zeilen -- einer je 14 Zeilen), gegenueber 5 `asm`-Bloecken. Deshalb traegt die Selbstbau-Fixpunktpruefung (gen2 == gen3, `make singularity`) hier so viel Gewicht: sie ist das Mittel, das diese Zugriffsform ueberhaupt erfasst, und zwar vollstaendig und bytegenau. Eine pruefbare Form, die Basis und Laenge zusammen fuehrt, gab es bis 1.3.7B nicht (#2956); seit #3169 ist das fuer Ausschnitte eines Arrays die `Ansicht<T>` (siehe `SliceSuffix`). Fuer rohe Adressen gibt es sie weiterhin nicht. |
 | Bereichstyp, Pruefzeitpunkt | 7 | `type X = int64 range LO..HI;` wird geprueft, wo ein Wert den Typ ANNIMMT: Initialisierung, Zuweisung (lokal wie global), Parameter, Rueckgabe und Strukturfeld -- bei Funktionen wie bei Methoden. Steht der Wert zur UEBERSETZUNGSZEIT fest (Literal, `con`, konstanter Ausdruck), meldet der Compiler ihn dort (#1082); sonst prueft der erzeugte Code zur Laufzeit und bricht mit `panic` ab (#1097). Die Laufzeitpruefung haengt NICHT an `--runtime-checks`: der Bereich ist der einzige Inhalt dieses Typs. Grenzen sind einschliesslich, der Vergleich vorzeichenbehaftet. Nicht erfasst: ein Wert, der ueber einen `as`-Cast oder einen Zeiger am Typ vorbei geschrieben wird. |
-| Zeiger ^T (#2813, #2837) | 7 | `^T` ist ein Maschinenwort mit eigenem statischem Typ; `^void` ist der ungetypte Zeiger. Zuweisbar (Init, Zuweisung, Feld, Argument, `return`, `p^ := v`) sind nur ein Zeiger gleichen Ziels, `^void`, eine Adresse passenden Typs (`@`), `null` und `0`; alles andere braucht `as ^T`, und ein Zeiger geht ohne `as` in kein Ganzzahl- oder `pchar`-Ziel. Ein Cast zwischen `^T` und `f32`/`f64`/`bool` ist ein Fehler. `^T` darf `null` sein (`^T?` gibt es nicht); `p^` auf `null` bricht unter `--runtime-checks` ab. **`@`** nimmt einen Namen (wie bisher: die Adresse des Slots, bei einem Wert-Struct die des Blocks), ein Feld (`@s.f`, `@p^.f`), ein Element eines Array-Namens mit Elementen `int64`, `uint64`, `f64`, `pchar` oder `^T` (`@a[i]`, unter `@bounds_check` geprueft) oder `p^` (`@p^` ist `p`). Kein `^T` sind `@x` auf einen schmalen Skalar (`int8`..`uint32`, `bool`, `f32`; der Slot ist 8 Byte breit, gewollt: `(@x) as ^T`) und `@o` auf eine Klassenvariable (Adresse des Verweises; `o as ^Klasse`). `@ ... as T` braucht Klammern: `(@x) as T`. Die Adresse eines Locals oder eines Arrays gilt nur, solange dieses lebt; ein `push` kann das Array verschieben. `p^` liest und schreibt die Breite von T vorzeichenrichtig, auch `^f32`/`^f64`; `^void` ist nicht dereferenzierbar. Auf Struct/Klasse gibt es nur `p^.feld` (keine Kopie des ganzen Structs, kein `p.feld`). Erlaubt sind nur `==` und `!=`: keine Zeigerarithmetik (`(p as int64 + n * 8) as ^T`), kein `p[i]`, kein `p^ += x`, kein `as? Klasse`/`is`. **Pruefmodi:** `p^` und `@` sind je eine Operation ohne Schleife und unter `@wcet` erlaubt; sie verlangen keine Capability; `@overflow_check` betrifft sie nicht (keine Rechnung auf Zeigern), `@bounds_check` nur `@a[i]`; `@x` auf `@redundant(register)` ist ein Fehler, und ein Schreiben ueber einen Zeiger in eine `@redundant`-Variable trifft nur eine Kopie. **Unit-Grenze:** `.lyu` tragen `^T` in Signaturen; bei Argumenten prueft sema dort nur "Zeiger oder nicht", nicht das Ziel, und das Ziel eines importierten Rueckgabewerts bleibt ungeprueft. Importierte Funktionen und Variablen vor `p^` an eine `^T`-Variable binden. |
+| Zeiger ^T (#2813, #2837) | 7 | `^T` ist ein Maschinenwort mit eigenem statischem Typ; `^void` ist der ungetypte Zeiger. Zuweisbar (Init, Zuweisung, Feld, Argument, `return`, `p^ := v`) sind nur ein Zeiger gleichen Ziels, `^void`, eine Adresse passenden Typs (`@`), `null` und `0`; alles andere braucht `as ^T`, und ein Zeiger geht ohne `as` in kein Ganzzahl- oder `pchar`-Ziel. Ein Cast zwischen `^T` und `f32`/`f64`/`bool` ist ein Fehler. `^T` darf `null` sein (`^T?` gibt es nicht); `p^` auf `null` bricht unter `--runtime-checks` ab. **`@`** nimmt einen Namen (wie bisher: die Adresse des Slots, bei einem Wert-Struct die des Blocks), ein Feld (`@s.f`, `@p^.f`), ein Element eines Array-Namens mit Elementen `int64`, `uint64`, `f64`, `pchar` oder `^T` (`@a[i]`, unter `@bounds_check` geprueft) oder `p^` (`@p^` ist `p`). Kein `^T` sind `@x` auf einen schmalen Skalar (`int8`..`uint32`, `bool`, `f32`; der Slot ist 8 Byte breit, gewollt: `(@x) as ^T`) und `@o` auf eine Klassenvariable (Adresse des Verweises; `o as ^Klasse`). `@ ... as T` braucht Klammern: `(@x) as T`. Die Adresse eines Locals oder eines Arrays gilt nur, solange dieses lebt; ein `push` kann das Array verschieben. `p^` liest und schreibt die Breite von T vorzeichenrichtig, auch `^f32`/`^f64`; `^void` ist nicht dereferenzierbar. Auf Struct/Klasse gibt es nur `p^.feld` (keine Kopie des ganzen Structs). **Abgelehnt, Nutzerentscheidung 2026-12-22, und gemeldet:** `p.feld` (der verkuerzte Feldzugriff; es bleibt `p^.feld`), `p[i]` und jede Zeigerarithmetik `p + n`, `p - n`, `<`, ... (Adressrechnung bleibt `(p as int64 + n * 8) as ^T` oder `peek`/`poke`); erlaubt sind nur `==` und `!=`. Auch `p^ += x` gibt es nicht. **`^T[N]`** (Nutzerentscheidung 2026-12-22): Zeiger auf ein Feld fester Laenge, gebildet nur aus `@name` eines Array-Namens (Local, Parameter, Modulvariable) gleicher Elementart und Groesse, `null`, `0` oder einem `^T[N]`/`^void`; er haelt wie `@a` die Adresse des SLOTS, der den Feldverweis traegt. `p^[i]` laedt den Verweis und indiziert wie `a[i]`, mit denselben Grenzregeln (`--runtime-checks`, `@bounds_check`; gegen N aus dem Typ, Meldung `index out of bounds`); `p^` allein (Kopie des Felds) gibt es nicht. Elemente nur `int64`, `uint64`, `pchar`, `^T`; `f64`, schmale Ganzzahlen, Verbunde, mehrdimensionale Felder und `@s.feld` (ein Feld-Array liegt inline im Struct, ohne Verweis) werden gemeldet. Wie bei `@a` gilt die Adresse nur, solange das Array lebt. **`as?` und `is` auf `^T`** (Nutzerentscheidung 2026-12-22): ein Zeiger traegt zur Laufzeit keinen Typ, geprueft wird nur, was das Ziel hergibt. Hinter `^Klasse` (der Zeiger IST der Objektverweis, `o as ^Klasse`) gilt `p is K`/`p is ^K` und `p as? K`/`p as? ^K` wie bei der Klasse (VMT-Pruefung samt Nachfahren; `as?` liefert beim Fehltyp `null`, `is` auf `null` ist falsch). Hinter `^Skalar`, `^^T` und `^T[N]` bleibt nur das gleiche Ziel: `p as? ^T` ist `p`, `p is ^T` ist `p != null`, mit `^void` als Ziel ebenso; ein anderes Ziel (immer "nein"), ein `^void`-Zeiger als Quelle (nichts zu pruefen), ein `^Struct`/`^Alias` (kein Typzeiger im Objekt) und eine Nicht-Klasse als Ziel hinter `^Klasse` werden gemeldet. Der Typ der Quelle muss an der Stelle sichtbar sein wie bei `p^`; sonst meldet der Compiler und verlangt das Binden an eine `^T`-Variable. Sichtbar ist im Rumpf einer Klasse auch `self.f` fuer deren EIGENE `^T`-Felder (auch unter der Methode deklariert); geerbte Felder nicht. **Pruefmodi:** `p^` und `@` sind je eine Operation ohne Schleife und unter `@wcet` erlaubt; sie verlangen keine Capability; `@overflow_check` betrifft sie nicht (keine Rechnung auf Zeigern), `@bounds_check` nur `@a[i]`; `@x` auf eine `@redundant`-Variable ist eine WARNUNG (unter `--verify-tmr` ein Fehler: `Adresse-von umgeht die TMR-Mehrheitsentscheidung`), und ein Schreiben ueber den Zeiger trifft nur eine Kopie, die der naechste Mehrheitsentscheid zurueckstellt (gemessen: `p^ := 3` auf `@y` laesst `y` bei 1; tests/zeiger_z6_2813_test.sh). **Unit-Grenze:** `.lyu` tragen `^T` in Signaturen (auch `^T[N]`). Die Signaturtabelle fuehrt je `^T`-Parameter und je `^T`-Rueckgabe eine Kennzahl des ZIELS (Typkennung bzw. Namenstext, Feldlaenge, Zeigerstufe; `^void` passt zu jedem Ziel): ein Argument mit anderem Ziel (`^int32` fuer `^int64`, `@b` mit `int64[5]` fuer `^int64[4]`, `@y` auf einen schmalen Skalar) und ein Rueckgabewert anderen Ziels werden gemeldet (`Zeigertyp passt nicht zur importierten Signatur`). Ein Wert, dessen Ziel an der Stelle nicht bestimmbar ist, und die Methoden importierter Klassen bleiben ohne Urteil. Importierte Funktionen und Variablen vor `p^` an eine `^T`-Variable binden (der Parser kennt nur die Deklarationen DIESER Unit; `p^` auf einem importierten Zeiger wird gemeldet). **Modulvariable:** ein Startwert `var p: ^T := e` wird seit #2813 wie bei einem Local geprueft (vorher lief `var p: ^int64 := 5;` still durch; `@g` darf eine weiter unten stehende Variable nennen). |
 
 Behoben seit der letzten Fassung dieses Abschnitts und daher hier entfallen:
 Fallrumpf als Block und qualifizierte Enum-Muster (#1024), `fn f<T>(...)`
