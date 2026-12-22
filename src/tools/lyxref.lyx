@@ -31,10 +31,12 @@ con LR_TY_BOOL: int64 := 9;
 con LR_TY_CHAR: int64 := 10;
 con LR_TY_STR: int64 := 11;
 con LR_TY_VOID: int64 := 12;
+con LR_TY_NULL: int64 := 13;   // Typ des Literals `null`
 
 con LR_K_SKALAR: int64 := 0;
 con LR_K_STRUCT: int64 := 1;
 con LR_K_FELD: int64 := 2;
+con LR_K_KLASSE: int64 := 3;   // Wert = Zeiger auf Objekt: Fach 0 = dynamischer Typ, dann die Felder (Basis zuerst)
 
 con LR_MAXTYP: int64 := 512;
 con LR_MAXSYM: int64 := 8192;
@@ -72,6 +74,8 @@ var tdAnz: int64;
 
 var gTyp: int64;        // statischer Typ des zuletzt ausgewerteten Ausdrucks
 var gSig: int64;
+var gSelfKlasse: int64;
+   // Klasse, deren Methode gerade laeuft (fuer super)
 var gRet: int64;
 var gRetTyp: int64;
 var gTiefe: int64;
@@ -191,7 +195,11 @@ fn namensTyp(n: int64): int64 {
   while (i < tdAnz) {
     var d: int64 := tdKnoten[i];
     if (gleich(sv(n), sl(n), sv(d), sl(d))) {
-      if (tdTyp[i] == 0) { tdTyp[i] := neuerTyp(LR_K_STRUCT, 0, 0, d); }
+      if (tdTyp[i] == 0) {
+        var kd: int64 := LR_K_STRUCT;
+        if (art(d) == NK_TYPE_DECL && (iv(d) >> 1) == 0) { kd := LR_K_KLASSE; }
+        tdTyp[i] := neuerTyp(kd, 0, 0, d);
+      }
       return tdTyp[i];
     }
     i := i + 1;
@@ -203,8 +211,11 @@ fn namensTyp(n: int64): int64 {
 fn typVon(n: int64): int64 {
   if (n < 0) { nicht("fehlende Typangabe"c, -1); }
   if (art(n) == NK_TYPE_NAME) {
-    if (iv(n) != 0 || c1(n) >= 0 || c2(n) >= 0) { nicht("nullbarer, generischer oder qualifizierter Typ"c, n); }
-    return namensTyp(n);
+    if (iv(n) > 1 || c1(n) >= 0 || c2(n) >= 0) { nicht("nullbarer, generischer oder qualifizierter Typ"c, n); }
+    var nt: int64 := namensTyp(n);
+    // `T?` ist fuer eine Klasse derselbe Zeiger, nur mit erlaubtem null
+    if (iv(n) == 1 && tyKind[nt] != LR_K_KLASSE) { nicht("nullbarer, generischer oder qualifizierter Typ"c, n); }
+    return nt;
   }
   if (art(n) == NK_TYPE_ARRAY_FIXED) {
     var g: int64 := c1(n);
@@ -227,8 +238,9 @@ fn feldAnzahl(t: int64): int64 {
 
 // Nullwert eines Typs (§20.3: Variable ohne Startwert ist 0)
 fn nullWert(t: int64): int64 {
+  if (tyKind[t] == LR_K_KLASSE) { nicht("Klasse ohne Startwert (x86-64 legt ein Objekt an, arm64 null)"c, -1); }
   if (tyKind[t] == LR_K_SKALAR) {
-    if (t == LR_TY_STR || t == LR_TY_VOID) { nicht("pchar ohne Startwert"c, -1); }
+    if (t == LR_TY_VOID) { nicht("void ohne Startwert"c, -1); }
     return 0;
   }
   var z: int64 := tyLen[t];
@@ -271,7 +283,32 @@ fn kopie(v: int64, t: int64): int64 {
 }
 
 // Wert vom Typ `von` in einen Platz vom Typ `nach` legen
+// Ist `t` die Klasse `ahn` oder von ihr abgeleitet?
+fn istAbleitung(t: int64, ahn: int64): bool {
+  var z: int64 := 0;
+  while (t > 0 && z < 100) {
+    if (t == ahn) { return true; }
+    t := elternTyp(t);
+    z := z + 1;
+  }
+  return false;
+}
+// Elternklasse (Typ) oder 0
+fn elternTyp(t: int64): int64 {
+  var pn: int64 := c2(tyDecl[t]);
+  if (pn < 0) { return 0; }
+  var e: int64 := namensTyp(pn);
+  if (tyKind[e] != LR_K_KLASSE) { nicht("extends ohne Klasse"c, pn); }
+  return e;
+}
+
 fn anpassen(v: int64, von: int64, nach: int64, n: int64): int64 {
+  if (tyKind[nach] == LR_K_KLASSE) {
+    if (von == LR_TY_NULL) { return 0; }
+    if (tyKind[von] != LR_K_KLASSE || !istAbleitung(von, nach)) { nicht("Zuweisung an Klasse mit anderem Typ"c, n); }
+    return v;
+  }
+  if ((nach == LR_TY_STR) && von == LR_TY_NULL) { return 0; }
   if (tyKind[nach] == LR_K_STRUCT) {
     if (von != nach) { nicht("Struct-Zuweisung mit anderem Typ"c, n); }
     return kopie(v, nach);
@@ -292,19 +329,91 @@ fn neuSym(name: int64, len: int64, t: int64, w: int64, ro: int64) {
   symRO[symAnz] := ro;
   symAnz := symAnz + 1;
 }
-fn suche(n: int64): int64 {
+fn sucheNL(name: int64, len: int64, n: int64): int64 {
   var i: int64 := symAnz - 1;
   while (i >= symBasis) {
-    if (gleich(sv(n), sl(n), symName[i], symNLen[i])) { return i; }
+    if (gleich(name, len, symName[i], symNLen[i])) { return i; }
     i := i - 1;
   }
   i := symGlobal - 1;
   while (i >= 0) {
-    if (gleich(sv(n), sl(n), symName[i], symNLen[i])) { return i; }
+    if (gleich(name, len, symName[i], symNLen[i])) { return i; }
     i := i - 1;
   }
   nicht("unbekannter Name"c, n);
   return 0;
+}
+fn suche(n: int64): int64 { return sucheNL(sv(n), sl(n), n); }
+
+// ── Klassen: Felder und Methoden ─────────────────────────────────────────
+fn klassenFelderAnz(t: int64): int64 {
+  var z: int64 := 0;
+  while (t > 0) {
+    var f: int64 := c0(tyDecl[t]);
+    while (f >= 0) { z := z + 1; f := nachf(f); }
+    t := elternTyp(t);
+  }
+  return z;
+}
+// Fachnummer (ab 1) des Felds `n` in Klasse t, gPlatzTyp = Feldtyp; 0 wenn es fehlt
+fn klassenFeld(t: int64, n: int64): int64 {
+  var e: int64 := elternTyp(t);
+  if (e > 0) {
+    var r: int64 := klassenFeld(e, n);
+    if (r > 0) { return r; }
+  }
+  var f: int64 := c0(tyDecl[t]);
+  var i: int64 := 0;
+  while (f >= 0) {
+    if (art(f) != NK_FIELD_DECL || iv(f) != 0) { nicht("Klassenfeld mit Zusatz"c, f); }
+    if (gleich(sv(n), sl(n), sv(f), sl(f))) {
+      gPlatzTyp := typVon(c0(f));
+      if (tyKind[gPlatzTyp] == LR_K_FELD) { nicht("Feld in Klasse"c, f); }
+      return klassenFelderAnz(e) + i + 1;
+    }
+    f := nachf(f);
+    i := i + 1;
+  }
+  return 0;
+}
+var gMetKlasse: int64;
+// Methode `n` ab Klasse t aufwaerts; gMetKlasse = deklarierende Klasse; -1 wenn es keine gibt
+fn metSuche(t: int64, n: int64): int64 {
+  while (t > 0) {
+    var m: int64 := c1(tyDecl[t]);
+    while (m >= 0) {
+      if (art(m) != NK_FUNC_DECL) { nicht("Methode mit Attribut"c, m); }
+      if (gleich(sv(n), sl(n), sv(m), sl(m))) { gMetKlasse := t; return m; }
+      m := nachf(m);
+    }
+    t := elternTyp(t);
+  }
+  return -1;
+}
+fn neuesObjekt(t: int64): int64 {
+  var z: int64 := klassenFelderAnz(t);
+  var p: int64 := roh((z + 1) * 8);
+  poke64(p, t);
+  // Felder von der Wurzel her mit ihrem Nullwert belegen
+  var k: int64 := t;
+  while (k > 0) {
+    var e: int64 := elternTyp(k);
+    var f: int64 := c0(tyDecl[k]);
+    var i: int64 := 0;
+    while (f >= 0) {
+      if (art(f) != NK_FIELD_DECL || iv(f) != 0) { nicht("Klassenfeld mit Zusatz"c, f); }
+      var ft: int64 := typVon(c0(f));
+      if (tyKind[ft] == LR_K_FELD) { nicht("Feld in Klasse"c, f); }
+      var fw: int64 := 0;
+      // nur `T?` ist ohne Startwert festgelegt null
+      if (tyKind[ft] != LR_K_KLASSE || iv(c0(f)) != 1) { fw := nullWert(ft); }
+      poke64(p + (klassenFelderAnz(e) + i + 1) * 8, fw);
+      f := nachf(f);
+      i := i + 1;
+    }
+    k := e;
+  }
+  return p;
 }
 
 // Ein Zugriff ueber eine rohe Adresse: Nullzeiger (< 4096) ist mit
@@ -331,6 +440,13 @@ fn platz(n: int64): int64 {
     if (iv(n) != 0) { nicht("?."c, n); }
     var basis: int64 := werte(c0(n));
     var bt: int64 := gTyp;
+    if (tyKind[bt] == LR_K_KLASSE) {
+      zeigerOk(basis, n);
+      var ci: int64 := klassenFeld(bt, n);
+      if (ci == 0) { nicht("unbekanntes Feld"c, n); }
+      gPlatzByte := 0;
+      return basis + ci * 8;
+    }
     if (tyKind[bt] != LR_K_STRUCT) { nicht("Feldzugriff auf Nicht-Struct"c, n); }
     var f: int64 := structFelder(bt);
     var i: int64 := 0;
@@ -472,6 +588,12 @@ fn binop(n: int64): int64 {
   var tb: int64 := gTyp;
   var ua: bool := uBlatt(c0(n), ta);
   var u: bool := ua || uBlatt(c1(n), tb);
+  if ((op == TK_EQ2 || op == TK_NEQ) && ((tyKind[ta] == LR_K_KLASSE || ta == LR_TY_NULL) && (tb == LR_TY_NULL || ta == LR_TY_NULL) && (tyKind[tb] == LR_K_KLASSE || tb == LR_TY_NULL))) {
+    // Bezugsgleichheit nur gegen null; zwei Klassenwerte koennten eine Eq-Methode haben
+    gTyp := LR_TY_BOOL;
+    if ((a == b) == (op == TK_EQ2)) { return 1; }
+    return 0;
+  }
   if (op == TK_EQ2 || op == TK_NEQ) {
     if (!(istGanz(ta) && istGanz(tb)) && !(ta == LR_TY_BOOL && tb == LR_TY_BOOL)) { nicht("Vergleich dieser Typen"c, n); }
     gTyp := LR_TY_BOOL;
@@ -521,7 +643,7 @@ fn binop(n: int64): int64 {
 }
 
 fn druckeWert(v: int64, t: int64, n: int64) {
-  if (t == LR_TY_STR) { PrintStr(v as pchar); return; }
+  if (t == LR_TY_STR) { zeigerOk(v, n); PrintStr(v as pchar); return; }
   if (t == LR_TY_BOOL) { if (v != 0) { PrintStr("true"c); } else { PrintStr("false"c); } return; }
   if (istGanz(t)) { PrintInt(v); return; }
   nicht("Ausgabe dieses Typs"c, n);
@@ -648,8 +770,54 @@ fn speicherBuiltin(n: int64): int64 {
   return 0;
 }
 
+// Aufruf a.M(args) (iv 1) und super.M(args) (iv 3); Argumente in c1.
+// Eine Methode ohne virtual/override/abstract bindet nach dem STATISCHEN Typ des
+// Empfaengers, eine virtuelle nach dem dynamischen (Fach 0 des Objekts).
+fn methodenAufruf(n: int64): int64 {
+  var obj: int64 := 0;
+  var st: int64 := 0;
+  var md: int64 := -1;
+  if (iv(n) == 3) {
+    if (gSelfKlasse == 0) { nicht("super ausserhalb einer Methode"c, n); }
+    obj := peek64(symWert + sucheNL("self"c as int64, 4, n) * 8);
+    st := elternTyp(gSelfKlasse);
+    if (st == 0) { nicht("super ohne Elternklasse"c, n); }
+    md := metSuche(st, n);
+    if (md < 0) { nicht("super: Methode nicht gefunden"c, n); }
+  } else {
+    obj := werte(c0(n));
+    st := gTyp;
+    if (tyKind[st] != LR_K_KLASSE) { nicht("Methodenaufruf auf Nicht-Klasse"c, n); }
+    zeigerOk(obj, n);
+    md := metSuche(st, n);
+    if (md < 0) { nicht("unbekannte Methode"c, n); }
+    if ((iv(md) & 14) != 0) { md := metSuche(peek64(obj), n); }
+  }
+  var wo: int64 := gMetKlasse;
+  if ((iv(md) & 8) != 0 || c2(md) < 0) {
+    EPrintStr("lyxc: abstrakte Methode "c);
+    PrintErr(wo, md);
+    EPrintStr(" ohne Implementierung aufgerufen\n"c);
+    exit(1);
+  }
+  if (c3(md) >= 0) { nicht("generische Methode"c, md); }
+  return fnAufruf(md, c1(n), n, obj, wo);
+}
+fn ePrintNL(ptr: int64, len: int64) {
+  var p: int64 := roh(len + 1);
+  kopiereBytes(ptr, p, len);
+  EPrintStr(p as pchar);
+}
+fn PrintErr(t: int64, m: int64) {
+  var d: int64 := tyDecl[t];
+  ePrintNL(sv(d), sl(d));
+  EPrintStr("."c);
+  ePrintNL(sv(m), sl(m));
+}
+
 fn aufruf(n: int64): int64 {
-  if (iv(n) != 0) { nicht("Methoden-, generischer oder super-Aufruf"c, n); }
+  if (iv(n) == 1 || iv(n) == 3) { return methodenAufruf(n); }
+  if (iv(n) != 0) { nicht("generischer oder Funktionswert-Aufruf"c, n); }
   var i: int64 := 0;
   var fd: int64 := -1;
   while (i < fnAnz) {
@@ -666,6 +834,7 @@ fn aufruf(n: int64): int64 {
     if (istName(n, "PrintStr"c)) {
       var s: int64 := einArg(n);
       if (gTyp != LR_TY_STR) { nicht("PrintStr ohne Zeichenkette"c, n); }
+      zeigerOk(s, n);
       PrintStr(s as pchar); gTyp := LR_TY_VOID; return 0;
     }
     if (istName(n, "EPrint"c) || istName(n, "EPrintLn"c) || istName(n, "EPrintInt"c)
@@ -695,15 +864,24 @@ fn aufruf(n: int64): int64 {
     nicht("Builtin oder importierte Funktion"c, n);
   }
 
+  return fnAufruf(fd, c0(n), n, 0, 0);
+}
+
+// Rumpf eines Aufrufs: Funktion oder Methode fd, Argumente ab a0 im Rahmen des Aufrufers;
+// selbst/selbstTyp: Empfaenger einer Methode (selbstTyp = deklarierende Klasse), sonst 0
+fn fnAufruf(fd: int64, a0: int64, n: int64, selbst: int64, selbstTyp: int64): int64 {
   if (c3(fd) >= 0) { nicht("generische Funktion"c, fd); }
-  if (iv(fd) != 0 || c2(fd) < 0) { nicht("Funktion mit Attribut oder ohne Rumpf"c, fd); }
+  // Methoden tragen iv-Bits: 1 pub, 2 virtual, 4 override, 8 abstract, 0x30 Sichtbarkeit
+  var erlaubt: int64 := 0;
+  if (selbstTyp != 0) { erlaubt := 0x3F; }
+  if ((iv(fd) & ~erlaubt) != 0 || c2(fd) < 0) { nicht("Funktion mit Attribut oder ohne Rumpf"c, fd); }
   if (gTiefe >= LR_MAXTIEFE) { nicht("Rekursionstiefe"c, n); }
 
   // erst alle Argumente (links nach rechts) im Rahmen des Aufrufers
   var werteP: int64 := alloc(64 * 8);
   var typP: int64 := alloc(64 * 8);
   var p: int64 := c0(fd);
-  var a: int64 := c0(n);
+  var a: int64 := a0;
   var z: int64 := 0;
   while (p >= 0) {
     if (a < 0 || art(a) == NK_NAMED_ARG || z >= 64) { nicht("Argumentliste"c, n); }
@@ -726,6 +904,11 @@ fn aufruf(n: int64): int64 {
   p := c0(fd);
   var j: int64 := 0;
   symBasis := symAnz;
+  var altSelf: int64 := gSelfKlasse;
+  if (selbstTyp != 0) {
+    neuSym("self"c as int64, 4, selbstTyp, selbst, 0);
+    gSelfKlasse := selbstTyp;
+  }
   while (j < z) {
     neuSym(sv(p), sl(p), peek64(typP + j * 8), peek64(werteP + j * 8), 0);
     p := nachf(p);
@@ -738,6 +921,7 @@ fn aufruf(n: int64): int64 {
   if (gSig != 0 && gSig != LR_SIG_RET) { nicht("break/continue ausserhalb einer Schleife"c, fd); }
   if (gRetTyp != LR_TY_VOID && gSig != LR_SIG_RET) { nicht("Funktionsende ohne return"c, fd); }
   gSig := 0;
+  gSelfKlasse := altSelf;
   symBasis := altBasis;
   symAnz := altAnz;
   gTyp := gRetTyp;
@@ -752,6 +936,22 @@ fn werte(n: int64): int64 {
   if (k == NK_LIT_BOOL) { gTyp := LR_TY_BOOL; return iv(n); }
   if (k == NK_LIT_CHAR) { gTyp := LR_TY_CHAR; return iv(n); }
   if (k == NK_LIT_STR)  { gTyp := LR_TY_STR; return literal(n); }
+  if (k == NK_LIT_NULL) { gTyp := LR_TY_NULL; return 0; }
+  if (k == NK_NOT_NULL) {
+    // `x!`: null bricht ab (mit und ohne --runtime-checks gemessen); iv 1 ist der `?.`-Empfaenger
+    if (iv(n) != 0) { nicht("?."c, n); }
+    var nv: int64 := werte(c0(n));
+    if (tyKind[gTyp] != LR_K_KLASSE) { nicht("x! auf Nicht-Klasse"c, n); }
+    if (nv == 0) { abbruch("null assertion failed\n"c); }
+    return nv;
+  }
+  if (k == NK_NEW) {
+    if (iv(n) != 0 || c1(n) >= 0 || c2(n) >= 0 || c3(n) >= 0) { nicht("new mit Zusatz"c, n); }
+    var nt: int64 := namensTyp(n);
+    if (tyKind[nt] != LR_K_KLASSE) { nicht("new auf Nicht-Klasse"c, n); }
+    gTyp := nt;
+    return neuesObjekt(nt);
+  }
   if (k == NK_IDENT || k == NK_FIELD || k == NK_INDEX) {
     var p: int64 := platz(n);
     gTyp := gPlatzTyp;
@@ -803,7 +1003,8 @@ fn deklariere(n: int64) {
   var ini: int64 := c1(n);
   if (ini < 0) {
     if (t == 0) { nicht("Variable ohne Typ und Startwert"c, n); }
-    w := nullWert(t);
+    if (tyKind[t] == LR_K_KLASSE && iv(c0(n)) == 1) { w := 0; }
+    else { w := nullWert(t); }
   } else if (art(ini) == NK_ARRAY_LIT) {
     if (t == 0 || tyKind[t] != LR_K_FELD || iv(ini) != 0) { nicht("Feldliteral"c, n); }
     w := nullWert(t);
@@ -997,6 +1198,7 @@ fn fuehre(n: int64) {
   if (k == NK_PANIC) {
     var t: int64 := werte(c0(n));
     if (gTyp != LR_TY_STR) { nicht("panic ohne Zeichenkette"c, n); }
+    zeigerOk(t, n);
     abbruch(t as pchar);
   }
   nicht("Anweisung"c, n);
@@ -1012,7 +1214,8 @@ fn lade(kopf: int64) {
       if (fnAnz >= LR_MAXFN) { nicht("zu viele Funktionen"c, n); }
       fnKnoten[fnAnz] := n;
       fnAnz := fnAnz + 1;
-    } else if (k == NK_STRUCT_DECL || (k == NK_TYPE_DECL && iv(n) == STRUCT_FLAG_ISSTRUCT && c1(n) < 0 && c0(n) >= 0 && art(c0(n)) == NK_FIELD_DECL)) {
+    } else if (k == NK_STRUCT_DECL || (k == NK_TYPE_DECL && iv(n) == STRUCT_FLAG_ISSTRUCT && c1(n) < 0 && c0(n) >= 0 && art(c0(n)) == NK_FIELD_DECL)
+              || (k == NK_TYPE_DECL && (iv(n) >> 1) == 0 && c3(n) < 0 && (c0(n) < 0 || art(c0(n)) == NK_FIELD_DECL))) {
       if (tdAnz >= 512) { nicht("zu viele Structs"c, n); }
       tdKnoten[tdAnz] := n;
       tdTyp[tdAnz] := 0;
@@ -1086,8 +1289,8 @@ fn main(argc: int64, argv: pchar): int64 {
   if (semaRc != 0) { frontendAb(); }
   nodes := parser.nodes;
 
-  // Typtabelle: die festen Skalare belegen 0..12
-  tyAnz := 13;
+  // Typtabelle: die festen Skalare belegen 0..13
+  tyAnz := 14;
   symWert := alloc(LR_MAXSYM * 8);
   lade(wurzel);
   var j: int64 := 0;

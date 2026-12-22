@@ -130,6 +130,12 @@ Zahl der Dateien des Bestandskorpus mit Urteil. Ausgangswert nach Stufe 1:
 |---|---|---|
 | Ausgang | Stufe 1 | 68 |
 | 1 Zeichenketten | `pchar`-Werte, `+` (Verkettung, Zeigerarithmetik), `s[i]` lesen und schreiben, `StrLen`, `StrCharAt`, `StrSetChar`, `StrConcat`, `peek8/16/32/64`, `poke8/16/32/64`, Umwandlung `pchar` <-> `int64`, `con`/`var` mit Zeichenkettenliteral auf Modulebene | 71 |
+| 2 Klassen | `type K = class`, Felder (Basis zuerst), `extends`, `new K()`, Methoden mit `self`, `virtual`/`override`/`abstract` (VMT: dynamischer Typ im Fach 0 des Objekts), `super.M()`, `K?`, `null`, `x!`, Vergleich mit `null` | 72 |
+
+Eine Methode ohne `virtual`/`override`/`abstract` bindet nach dem statischen
+Typ. Nicht umgesetzt (rc 120): `implements`, Interfaces, `static`, Attribute an
+Methoden, Operatormethoden (`Add`, `Eq` ...), generische Klassen, Klassenwert
+ohne Startwert (x86-64 legt ein Objekt an, arm64 setzt null).
 
 `alloc` und `free` sind keine Builtins, sondern Funktionen aus `std.alloc`; sie
 folgen mit dem Schritt "Module". `==` auf `pchar` bleibt rc 120: keine Quelle
