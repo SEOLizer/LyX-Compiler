@@ -19,7 +19,7 @@ lyxref_bauen "$TMP/x86" || exit 1
 lyxref_bauen "$TMP/arm64" --target=arm64 || exit 1
 # Mindestzahl ausgefuehrter Korpusprogramme: ein Interpreter, der alles
 # abweist, waere sonst gruen.
-MINDEST=28
+MINDEST=29
 
 # lauf ZIEL PROGRAMM [Schalter] -> $TMP/out, $TMP/err, rc
 lauf() {

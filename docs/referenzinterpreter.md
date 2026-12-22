@@ -148,6 +148,9 @@ mehr aus, bis ein `try` es löst; der Rest eines Ausdrucks läuft also nicht.
 Nicht umgesetzt (rc 120): mehrere `catch`-Klauseln und typisierter Fang (Typfilter
 §12), `return`/`break`/`continue` aus einem `try` mit `finally`, `throw` bei
 angemeldetem `defer`.
+| 5 Generics | `f<T>(...)` mit Typargumenten (Fenster der Typparameter je Aufruf, Verschachtelung `f<T>` → `g<T>`); generische Klassen `Box<T>` löst der Parser vor sema in Instanzen auf, der Interpreter sieht nur die Instanz | 74 (kein Bestandsprogramm ohne Import braucht sie) |
+
+Nicht umgesetzt (rc 120): generische Methoden, Aufruf ohne Typargumente.
 
 `alloc` und `free` sind keine Builtins, sondern Funktionen aus `std.alloc`; sie
 folgen mit dem Schritt "Module". `==` auf `pchar` bleibt rc 120: keine Quelle
