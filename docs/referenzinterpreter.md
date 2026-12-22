@@ -176,6 +176,13 @@ Stellen, Gleitkomma-Builtins der stdlib (`std.math`, `std.feq` ...: Schritt Modu
 (`fFloor(1.0e300)` ergibt 2^63, `fCeil(-0.5)` ergibt +0.0 statt -0.0); x86-64 und arm64
 stimmen mit dem Interpreter überein. Darum läuft `tests/lyxref/f64_runden.lyx` nur dort.
 
+| 8 Module, Teil 2 | Units: der Interpreter führt mehrere Syntaxbäume (ein Knoten ist `Unit << 32 | Index`, Unit 0 das Hauptprogramm; die Kanten tragen die Unit mit). Die Bäume holt er aus dem Parse-Cache, den sema beim Laden der Imports füllt (wie der Codegen); Funktionen, Typen und Modulvariablen heißen je Unit, ein Name wird zuerst in der Unit des Namens gesucht, dann in den anderen (flacher Namensraum). Verschachtelte und rautenförmige Importe. Berechnete `con` (Literale, Operatoren, `as`, Namen; auch vorwärts, per Fixpunkt) | 112 |
+
+Nicht umgesetzt (rc 120): `import ... as alias`, `grant`, eine Unit ohne Quelltext im Parse-Cache
+(`.lyu`), `var` mit berechnetem Startwert (bleibt still 0, #1164), Modulaggregate (`[N]T`).
+`std.alloc` bleibt ein Vertrag. Jede andere Unit der stdlib läuft als Quelltext; was sie braucht
+und der Interpreter nicht kennt, endet beim Erreichen mit rc 120.
+
 `==` auf `pchar` bleibt rc 120: keine Quelle legt fest, ob Zeiger oder Inhalt
 verglichen werden.
 

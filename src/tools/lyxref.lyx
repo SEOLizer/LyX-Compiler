@@ -14,6 +14,7 @@ unit main;
 import src.lexer;
 import src.parser;
 import src.sema;
+import src.parse_cache;
 
 con LR_RC_FRONTEND: int64 := 2;
 con LR_RC_NICHT:    int64 := 120;
@@ -50,8 +51,16 @@ con LR_SIG_CONT: int64 := 2;
 con LR_SIG_RET: int64 := 3;
 con LR_SIG_THROW: int64 := 4;   // Ausnahme unterwegs: gWurf traegt den Wert; werte() liefert dann nur 0
 
-var nodes: int64;
-var src: int64;
+// Mehrere Syntaxbaeume (Units): ein Knoten ist (Unit << 32) | Index in den Baum dieser Unit.
+// Unit 0 ist das Hauptprogramm, dessen Knoten also unveraendert gelten. Die Kanten c0..c3
+// und next tragen die Unit des Knotens mit, von dem sie gelesen werden.
+con LR_MAXUNIT: int64 := 64;
+var unitNodes: int64[64];
+var unitSrc: int64[64];
+var unitHead: int64[64];
+var unitName: int64[64];
+var unitNLen: int64[64];
+var unitAnz: int64;
 var rtChecks: int64;
 var stdPfad: pchar;
 var semaLaut: int64;   // --sema-meldungen: Meldungen von sema nicht verwerfen (zur Diagnose)
@@ -67,6 +76,7 @@ var symNLen: int64[8192];
 var symTyp: int64[8192];
 var symWert: int64;   // alloc-Block, damit ein Platz eine Adresse hat
 var symRO: int64[8192];
+var symUnit: int64[8192];   // Unit eines Modulsymbols
 var symAnz: int64;
 var symGlobal: int64;   // Ende der Modulsymbole
 var symBasis: int64;    // Beginn des aktuellen Rahmens
@@ -114,15 +124,21 @@ var gRetTyp: int64;
 var gTiefe: int64;
 
 // ── Knotenzugriff ────────────────────────────────────────────────────────
-fn feld(n: int64, off: int64): int64 { return peek64(nodes + n * PARSER_NODE_SIZE + off); }
+fn unitVon(n: int64): int64 { return n >> 32; }
+fn feld(n: int64, off: int64): int64 { return peek64(unitNodes[n >> 32] + (n & 0xFFFFFFFF) * PARSER_NODE_SIZE + off); }
+fn kante(n: int64, off: int64): int64 {
+  var k: int64 := feld(n, off);
+  if (k < 0) { return k; }
+  return (n & 0x7FFFFFFF00000000) | k;
+}
 fn art(n: int64): int64 { return feld(n, 0); }
-fn c0(n: int64): int64 { return feld(n, NODE_OFF_C0); }
-fn c1(n: int64): int64 { return feld(n, NODE_OFF_C1); }
-fn c2(n: int64): int64 { return feld(n, NODE_OFF_C2); }
-fn c3(n: int64): int64 { return feld(n, NODE_OFF_C3); }
-fn nachf(n: int64): int64 { return feld(n, NODE_OFF_NEXT); }
+fn c0(n: int64): int64 { return kante(n, NODE_OFF_C0); }
+fn c1(n: int64): int64 { return kante(n, NODE_OFF_C1); }
+fn c2(n: int64): int64 { return kante(n, NODE_OFF_C2); }
+fn c3(n: int64): int64 { return kante(n, NODE_OFF_C3); }
+fn nachf(n: int64): int64 { return kante(n, NODE_OFF_NEXT); }
 fn iv(n: int64): int64 { return feld(n, NODE_OFF_IVAL); }
-fn sv(n: int64): int64 { return src + feld(n, NODE_OFF_SVAL); }
+fn sv(n: int64): int64 { return unitSrc[n >> 32] + feld(n, NODE_OFF_SVAL); }
 fn sl(n: int64): int64 { return feld(n, NODE_OFF_SLEN); }
 
 fn gleich(a: int64, al: int64, b: int64, bl: int64): bool {
@@ -545,6 +561,22 @@ fn bnMalKlein(a: int64, la: int64, m: int64): int64 {
   }
   return la;
 }
+fn bnPlusKlein(a: int64, la: int64, d: int64): int64 {
+  var c: int64 := d;
+  var i: int64 := 0;
+  while (c != 0) {
+    if (i >= la) {
+      if (la >= LR_BN_MAX) { nicht("Gleitkommaliteral zu gross"c, -1); }
+      poke64(a + la * 8, 0);
+      la := la + 1;
+    }
+    var t: int64 := peek64(a + i * 8) + c;
+    poke64(a + i * 8, t & 0xFFFFFFFF);
+    c := shrLogisch(t, 32);
+    i := i + 1;
+  }
+  return la;
+}
 fn bnKuerze(a: int64, la: int64): int64 {
   while (la > 0 && peek64(a + (la - 1) * 8) == 0) { la := la - 1; }
   return la;
@@ -624,10 +656,11 @@ fn fpLiteral(n: int64): int64 {
   var s: int64 := sv(n);
   var l: int64 := sl(n);
   var i: int64 := 0;
-  var w: int64 := 0;
+  var nn: int64 := roh(LR_BN_MAX * 8);
+  var dd: int64 := roh(LR_BN_MAX * 8);
+  var ln: int64 := 0;
   var nd: int64 := 0;
   var dp: int64 := 0;
-  var k10: int64 := 0;
   var punkt: bool := false;
   var ex: int64 := 0;
   while (i < l) {
@@ -636,11 +669,9 @@ fn fpLiteral(n: int64): int64 {
     if (c == 46) { punkt := true; }
     else if (c >= 48 && c <= 57) {
       if (nd == 0 && c == 48) { if (punkt) { dp := dp + 1; } }
-      else if (nd >= 19) {
-        if (c != 48) { nicht("Gleitkommaliteral mit mehr als 19 gueltigen Stellen"c, n); }
-        if (!punkt) { k10 := k10 + 1; }
-      } else {
-        w := w * 10 + (c - 48);
+      else {
+        ln := bnMalKlein(nn, ln, 10);
+        ln := bnPlusKlein(nn, ln, c - 48);
         nd := nd + 1;
         if (punkt) { dp := dp + 1; }
       }
@@ -658,13 +689,11 @@ fn fpLiteral(n: int64): int64 {
     }
     if (neg) { ex := 0 - ex; }
   }
-  if (w == 0) { return 0; }
-  var k: int64 := ex + k10 - dp;
-  if (k > 330) { return fpInf(0); }
-  if (k < 0 - 400) { return 0; }
-  var nn: int64 := roh(LR_BN_MAX * 8);
-  var dd: int64 := roh(LR_BN_MAX * 8);
-  var ln: int64 := bnAusWort(nn, w);
+  if (ln == 0) { return 0; }
+  var k: int64 := ex - dp;
+  // W hat nd Stellen: Wert in [10^(nd-1+k), 10^(nd+k))
+  if (nd + k > 310) { return fpInf(0); }
+  if (nd + k < 0 - 330) { return 0; }
   poke64(dd, 1);
   var ld: int64 := 1;
   if (k >= 0) { ln := bnPot10(nn, ln, k); } else { ld := bnPot10(dd, ld, 0 - k); }
@@ -787,10 +816,14 @@ fn namensTyp(n: int64): int64 {
     if (gleich(sv(n), sl(n), tpName[ti], tpLen[ti])) { return tpTyp[ti]; }
     ti := ti - 1;
   }
+  // Typen heissen je Unit; zuerst die der Unit des Namens, dann die der anderen
   var i: int64 := 0;
-  while (i < tdAnz) {
+  var durchlauf: int64 := 0;
+  while (durchlauf < 2) {
+   i := 0;
+   while (i < tdAnz) {
     var d: int64 := tdKnoten[i];
-    if (gleich(sv(n), sl(n), sv(d), sl(d))) {
+    if ((durchlauf == 1 || unitVon(d) == unitVon(n)) && gleich(sv(n), sl(n), sv(d), sl(d))) {
       if (tdTyp[i] == 0) {
         var kd: int64 := LR_K_STRUCT;
         if (art(d) == NK_TYPE_DECL && (iv(d) >> 1) == 0) { kd := LR_K_KLASSE; }
@@ -799,6 +832,8 @@ fn namensTyp(n: int64): int64 {
       return tdTyp[i];
     }
     i := i + 1;
+   }
+   durchlauf := durchlauf + 1;
   }
   nicht("Typname"c, n);
   return 0;
@@ -979,12 +1014,20 @@ fn neuSym(name: int64, len: int64, t: int64, w: int64, ro: int64) {
   symTyp[symAnz] := t;
   poke64(symWert + symAnz * 8, w);
   symRO[symAnz] := ro;
+  symUnit[symAnz] := 0 - 1;
   symAnz := symAnz + 1;
 }
 fn sucheNL(name: int64, len: int64, n: int64): int64 {
   var i: int64 := symAnz - 1;
   while (i >= symBasis) {
     if (gleich(name, len, symName[i], symNLen[i])) { return i; }
+    i := i - 1;
+  }
+  // Modulsymbole: zuerst die Unit des Namens, dann die der anderen (flacher Namensraum, ebnf.md)
+  var un: int64 := unitVon(n);
+  i := symGlobal - 1;
+  while (i >= 0) {
+    if (symUnit[i] == un && gleich(name, len, symName[i], symNLen[i])) { return i; }
     i := i - 1;
   }
   i := symGlobal - 1;
@@ -1590,9 +1633,12 @@ fn aufruf(n: int64): int64 {
   if (iv(n) != 0 && iv(n) != 2) { nicht("Funktionswert-Aufruf"c, n); }
   var i: int64 := 0;
   var fd: int64 := -1;
+  // Funktionen heissen je Unit; zuerst die der Unit des Aufrufs, sonst eine der anderen
   while (i < fnAnz) {
     var d: int64 := fnKnoten[i];
-    if (gleich(sv(n), sl(n), sv(d), sl(d))) { fd := d; }
+    if (gleich(sv(n), sl(n), sv(d), sl(d))) {
+      if (fd < 0 || unitVon(d) == unitVon(n)) { fd := d; }
+    }
     i := i + 1;
   }
   if (fd < 0) {
@@ -2156,6 +2202,64 @@ fn fuehre(n: int64) {
 }
 
 // ── Module ───────────────────────────────────────────────────────────────
+// Die Syntaxbaeume der Units holt sich der Interpreter aus dem Parse-Cache, den sema beim Laden der
+// Imports fuellt (dasselbe tut der Codegen). std.alloc ist ein Vertrag (alloc/free, siehe speicherBuiltin),
+// nicht ausgefuehrter Unit-Text: die Unit hat Pool, Sperren und mmap.
+fn unitBekannt(name: int64, len: int64): bool {
+  var k: int64 := 1;
+  while (k < unitAnz) {
+    if (gleich(name, len, unitName[k], unitNLen[k])) { return true; }
+    k := k + 1;
+  }
+  return false;
+}
+fn unitenLaden() {
+  var u: int64 := 0;
+  while (u < unitAnz) {
+    var d: int64 := unitHead[u];
+    if (d >= 0) { d := (u << 32) | d; }
+    while (d >= 0) {
+      if (art(d) == NK_IMPORT) {
+        if (c0(d) >= 0 || c1(d) >= 0) { nicht("import mit Alias oder grant"c, d); }
+        if (istName(d, "std.alloc"c)) { gAllocImport := 1; }
+        else if (!unitBekannt(sv(d), sl(d))) {
+          var idx: int64 := pcFinden(sv(d) as pchar, sl(d));
+          if (idx < 0) { nicht("import einer Unit ohne Quelltext im Parse-Cache (.lyu oder entfernt)"c, d); }
+          if (unitAnz >= LR_MAXUNIT) { nicht("zu viele Units"c, d); }
+          unitNodes[unitAnz] := pcNodes(idx);
+          unitSrc[unitAnz] := pcSrc(idx) as int64;
+          unitHead[unitAnz] := pcHead(idx);
+          unitName[unitAnz] := sv(d);
+          unitNLen[unitAnz] := sl(d);
+          unitAnz := unitAnz + 1;
+        }
+      }
+      d := nachf(d);
+    }
+    u := u + 1;
+  }
+}
+
+con LR_MAXPEND: int64 := 1024;
+// Besteht der Ausdruck nur aus Literalen, Operatoren, Umwandlungen und schon bekannten Modulnamen?
+fn konstBereit(e: int64): bool {
+  if (e < 0) { return true; }
+  var k: int64 := art(e);
+  if (k == NK_LIT_INT || k == NK_LIT_BOOL || k == NK_LIT_CHAR || k == NK_LIT_STR || k == NK_LIT_FLOAT) { return true; }
+  if (k == NK_UNOP || k == NK_CAST) { return konstBereit(c0(e)); }
+  if (k == NK_BINOP) { return konstBereit(c0(e)) && konstBereit(c1(e)); }
+  if (k == NK_IDENT) {
+    var i: int64 := symGlobal - 1;
+    while (i >= 0) {
+      if (gleich(sv(e), sl(e), symName[i], symNLen[i])) { return true; }
+      i := i - 1;
+    }
+    return false;
+  }
+  nicht("Konstantenausdruck dieser Art"c, e);
+  return false;
+}
+
 fn lade(kopf: int64) {
   // erst Typen und Funktionen: sie duerfen vor der Deklaration benutzt werden
   var n: int64 := kopf;
@@ -2176,17 +2280,52 @@ fn lade(kopf: int64) {
     }
     n := nachf(n);
   }
+  // Modulvariablen und Konstanten mit Literal zuerst; berechnete `con` danach, sobald alle ihre Namen
+  // da sind (Fixpunkt: eine Konstante darf eine spaeter stehende nennen). Eine `var` mit berechnetem
+  // Startwert bleibt still 0 (ebnf.md §20.1, #1164): dort gibt es kein Urteil.
+  var pend: int64 := roh(LR_MAXPEND * 8);
+  var pz: int64 := 0;
   n := kopf;
   while (n >= 0) {
     if (art(n) == NK_VAR_DECL || art(n) == NK_CON_DECL) {
-      // berechnete Startwerte globaler Variablen sind nicht festgelegt (#1164)
       var ini: int64 := c1(n);
       if (ini >= 0 && art(ini) == NK_UNOP && iv(ini) == TK_MINUS) { ini := c0(ini); }
-      if (ini >= 0 && art(ini) != NK_LIT_INT && art(ini) != NK_LIT_STR && art(ini) != NK_LIT_BOOL && art(ini) != NK_LIT_CHAR) { nicht("globaler Startwert ohne Literal"c, n); }
-      deklariere(n);
-      symGlobal := symAnz;
+      if (ini >= 0 && art(ini) != NK_LIT_INT && art(ini) != NK_LIT_STR && art(ini) != NK_LIT_BOOL && art(ini) != NK_LIT_CHAR && art(ini) != NK_LIT_FLOAT) {
+        if (art(n) == NK_CON_DECL) {
+          if (pz >= LR_MAXPEND) { nicht("zu viele berechnete Konstanten"c, n); }
+          poke64(pend + pz * 8, n);
+          pz := pz + 1;
+        } else {
+          EPrintStr("lyxref: nicht unterstuetzt: globaler Startwert ohne Literal: `"c);
+          ePrintNL(sv(n), sl(n));
+          EPrintStr("` (Knotenart "c); EPrintInt(art(ini)); EPrintStr(")\n"c);
+          exit(LR_RC_NICHT);
+        }
+      } else {
+        deklariere(n);
+        symUnit[symAnz - 1] := unitVon(n);
+        symGlobal := symAnz;
+      }
     }
     n := nachf(n);
+  }
+  while (pz > 0) {
+    var rest: int64 := 0;
+    var fort: int64 := 0;
+    var pi: int64 := 0;
+    while (pi < pz) {
+      var cn: int64 := peek64(pend + pi * 8);
+      if (cn >= 0 && konstBereit(c1(cn))) {
+        deklariere(cn);
+        symUnit[symAnz - 1] := unitVon(cn);
+        symGlobal := symAnz;
+        poke64(pend + pi * 8, 0 - 1);
+        fort := 1;
+      } else if (cn >= 0) { rest := rest + 1; }
+      pi := pi + 1;
+    }
+    if (rest > 0 && fort == 0) { nicht("Konstante mit unbekanntem Namen oder Zirkelbezug"c, peek64(pend)); }
+    if (rest == 0) { pz := 0; }
   }
   symBasis := symAnz;
 }
@@ -2287,20 +2426,10 @@ fn main(argc: int64, argv: pchar): int64 {
   parser.Init(quelle, StrLen(quelle));
   var wurzel: int64 := parser.Parse();
   if (parser.hadError != 0) { frontendAb(); }
-  nodes := parser.nodes;
-  src := quelle as int64;
-
-  // Importe gehoeren nicht zu Stufe 1 -- vor sema, die sie sonst laedt
-  var d: int64 := wurzel;
-  while (d >= 0) {
-    if (art(d) == NK_IMPORT) {
-      // std.alloc wird nicht ausgefuehrt, sondern als Vertrag umgesetzt: alloc/free
-      // (die Unit selbst: Pool, Sperren, mmap). Jede andere Unit bleibt rc 120.
-      if (istName(d, "std.alloc"c) && c0(d) < 0 && c1(d) < 0 && c3(d) < 0) { gAllocImport := 1; }
-      else { nicht("import"c, d); }
-    }
-    d := nachf(d);
-  }
+  unitNodes[0] := parser.nodes;
+  unitSrc[0] := quelle as int64;
+  unitHead[0] := wurzel;
+  unitAnz := 1;
 
   var sema: Sema := new Sema();
   var qlen: int64 := StrLen(quelle);
@@ -2325,17 +2454,24 @@ fn main(argc: int64, argv: pchar): int64 {
   close(altErr);
   close(nul);
   if (semaRc != 0) { frontendAb(); }
-  nodes := parser.nodes;
+  unitNodes[0] := parser.nodes;
+  unitenLaden();
 
   // Typtabelle: die festen Skalare belegen 0..15
   tyAnz := 16;
   symWert := alloc(LR_MAXSYM * 8);
   gDummy := alloc(16);
-  lade(wurzel);
+  var lu: int64 := 0;
+  while (lu < unitAnz) {
+    var kopf: int64 := unitHead[lu];
+    if (kopf >= 0) { kopf := (lu << 32) | kopf; }
+    lade(kopf);
+    lu := lu + 1;
+  }
   var j: int64 := 0;
   while (j < fnAnz) {
     var f: int64 := fnKnoten[j];
-    if (istName(f, "main"c)) {
+    if (unitVon(f) == 0 && istName(f, "main"c)) {
       if (c0(f) >= 0 || c3(f) >= 0 || iv(f) != 0) { nicht("main mit Parametern oder Attribut"c, f); }
       gRetTyp := LR_TY_I64;
       gSig := 0;
