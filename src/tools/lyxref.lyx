@@ -41,6 +41,8 @@ con LR_K_STRUCT: int64 := 1;
 con LR_K_FELD: int64 := 2;
 con LR_K_KLASSE: int64 := 3;   // Wert = Zeiger auf Objekt: Fach 0 = dynamischer Typ, dann die Felder (Basis zuerst)
 
+con LR_K_DYN: int64 := 4;      // dynamisches Feld T[]: Wert = Zeiger auf [Kapazitaet][Laenge][Elemente zu 8 Byte], 0 = nie angelegt (leer)
+
 con LR_MAXTYP: int64 := 512;
 con LR_MAXSYM: int64 := 8192;
 con LR_MAXFN: int64 := 1024;
@@ -855,6 +857,20 @@ fn typVon(n: int64): int64 {
     if (tyKind[e] == LR_K_FELD) { nicht("mehrdimensionales Feld"c, n); }
     return neuerTyp(LR_K_FELD, e, iv(g), 0);
   }
+  if (art(n) == NK_TYPE_ARRAY) {
+    if (c0(n) < 0 || c1(n) >= 0) { nicht("dynamisches Feld mit Zusatz"c, n); }
+    var de: int64 := typVon(c0(n));
+    if (tyKind[de] != LR_K_SKALAR || de == LR_TY_VOID) { nicht("dynamisches Feld mit Elementen, die kein Skalar sind"c, n); }
+    // schmale Ganzzahlen: der Compiler kuerzt beim Speichern in ein dynamisches Feld nicht (200 in int8[] bleibt 200)
+    if (de != LR_TY_I64 && de != LR_TY_U64 && de != LR_TY_F64 && de != LR_TY_BOOL && de != LR_TY_STR) { nicht("dynamisches Feld mit Elementtyp ausser int64, uint64, f64, bool, pchar (Kuerzung beim Speichern nicht festgelegt)"c, n); }
+    // je Elementtyp EIN Typ, sonst waechst die Tabelle mit jedem Aufruf
+    var ti2: int64 := 14;
+    while (ti2 < tyAnz) {
+      if (tyKind[ti2] == LR_K_DYN && tyElem[ti2] == de) { return ti2; }
+      ti2 := ti2 + 1;
+    }
+    return neuerTyp(LR_K_DYN, de, 0, 0);
+  }
   nicht("Typform"c, n);
   return 0;
 }
@@ -870,6 +886,7 @@ fn feldAnzahl(t: int64): int64 {
 // Nullwert eines Typs (§20.3: Variable ohne Startwert ist 0)
 fn nullWert(t: int64): int64 {
   if (tyKind[t] == LR_K_KLASSE) { nicht("Klasse ohne Startwert (x86-64 legt ein Objekt an, arm64 null)"c, -1); }
+  if (tyKind[t] == LR_K_DYN) { return 0; }
   if (tyKind[t] == LR_K_SKALAR) {
     if (t == LR_TY_VOID) { nicht("void ohne Startwert"c, -1); }
     return 0;
@@ -995,6 +1012,11 @@ fn anpassen(v: int64, von: int64, nach: int64, n: int64): int64 {
     return v;
   }
   if ((nach == LR_TY_STR) && von == LR_TY_NULL) { return 0; }
+  if (tyKind[nach] == LR_K_DYN) {
+    if (von != nach) { nicht("Zuweisung an dynamisches Feld mit anderem Typ"c, n); }
+    return v;
+  }
+  if (tyKind[von] == LR_K_DYN) { nicht("dynamisches Feld als Wert anderen Typs"c, n); }
   if (tyKind[nach] == LR_K_STRUCT) {
     if (von != nach) { nicht("Struct-Zuweisung mit anderem Typ"c, n); }
     return kopie(v, nach);
@@ -1172,6 +1194,21 @@ fn platz(n: int64): int64 {
       gPlatzTyp := LR_TY_U8;
       gPlatzByte := 1;
       return b + bx;
+    }
+    if (tyKind[t] == LR_K_DYN) {
+      var dx: int64 := werte(c1(n));
+      if (gSig == LR_SIG_THROW) { gPlatzTyp := LR_TY_I64; gPlatzByte := 0; return gDummy; }
+      if (!istGanz(gTyp)) { nicht("Index ohne Ganzzahl"c, n); }
+      var dl: int64 := 0;
+      if (b != 0) { dl := peek64(b + 8); }
+      if (!kleinerU(dx, dl)) {
+        if (rtChecks != 0) { abbruch("index out of bounds\n"c); }
+        nicht("undefiniert: Index ausserhalb des dynamischen Feldes ohne Pruefung"c, n);
+      }
+      gPlatzTyp := tyElem[t];
+      if (gPlatzTyp == LR_TY_F32) { nicht("f32-Feld (die Speicherform ist nicht festgelegt)"c, n); }
+      gPlatzByte := 0;
+      return b + 16 + dx * 8;
     }
     if (tyKind[t] != LR_K_FELD) { nicht("Index auf Nicht-Feld"c, n); }
     var ix: int64 := werte(c1(n));
@@ -1525,6 +1562,77 @@ fn fpRunde(b: int64, ceil: int64): int64 {
   if (s == 1) { return fpAusInt(0 - ip, 64); }
   return fpAusInt(ip, 64);
 }
+// Platz eines dynamischen Felds fuer push/pop/append: Adresse des Fachs, das den Zeiger traegt
+fn dynPlatz(n: int64, k: int64): int64 {
+  var pl: int64 := platz(argN(n, k));
+  if (gSig == LR_SIG_THROW) { return 0; }
+  if (tyKind[gPlatzTyp] != LR_K_DYN || gPlatzByte != 0) { nicht("push/pop/append auf etwas, das kein dynamisches Feld ist"c, n); }
+  return pl;
+}
+// Platz fuer einen Wert mehr schaffen: das Feld kann dabei an eine andere Stelle ziehen (ein Alias sieht es nicht mehr)
+fn dynPlatzSchaffen(pl: int64, mehr: int64) {
+  var p: int64 := peek64(pl);
+  var cap: int64 := 0;
+  var len: int64 := 0;
+  if (p != 0) { cap := peek64(p); len := peek64(p + 8); }
+  if (p == 0 || len + mehr > cap) {
+    var nc: int64 := cap * 2;
+    if (nc < 4) { nc := 4; }
+    while (nc < len + mehr) { nc := nc * 2; }
+    var q: int64 := roh(16 + nc * 8);
+    poke64(q, nc);
+    poke64(q + 8, len);
+    if (p != 0) { kopiereBytes(p + 16, q + 16, len * 8); }
+    poke64(pl, q);
+  }
+}
+// len, push, pop, append; gBehandelt = 0, wenn n keines davon ist
+fn feldBuiltin(n: int64): int64 {
+  gBehandelt := 1;
+  var z: int64 := argZahl(n);
+  if (istName(n, "len"c) && z == 1) {
+    var v1: int64 := werte(argN(n, 0));
+    var t1: int64 := gTyp;
+    if (gSig == LR_SIG_THROW) { return 0; }
+    gTyp := LR_TY_I64;
+    if (tyKind[t1] == LR_K_FELD) { return tyLen[t1]; }
+    if (tyKind[t1] != LR_K_DYN) { nicht("len auf etwas, das kein Feld ist"c, n); }
+    if (v1 == 0) { return 0; }
+    return peek64(v1 + 8);
+  }
+  if (istName(n, "push"c) && z == 2) {
+    var pl: int64 := dynPlatz(n, 0);
+    if (gSig == LR_SIG_THROW) { return 0; }
+    var et: int64 := tyElem[gPlatzTyp];
+    var pv: int64 := werte(argN(n, 1));
+    if (gSig == LR_SIG_THROW) { return 0; }
+    var pw: int64 := anpassen(pv, gTyp, et, n);
+    dynPlatzSchaffen(pl, 1);
+    var pp: int64 := peek64(pl);
+    var pn: int64 := peek64(pp + 8);
+    poke64(pp + 16 + pn * 8, pw);
+    poke64(pp + 8, pn + 1);
+    gTyp := LR_TY_VOID;
+    return 0;
+  }
+  if (istName(n, "pop"c) && z == 1) {
+    var ql: int64 := dynPlatz(n, 0);
+    if (gSig == LR_SIG_THROW) { return 0; }
+    var qt: int64 := tyElem[gPlatzTyp];
+    var qp: int64 := peek64(ql);
+    if (qp == 0 || peek64(qp + 8) == 0) { abbruch("pop from empty array\n"c); }
+    var qn: int64 := peek64(qp + 8) - 1;
+    poke64(qp + 8, qn);
+    gTyp := qt;
+    return peek64(qp + 16 + qn * 8);
+  }
+  if (istName(n, "append"c) && z == 2) {
+    // Die Bedeutung legt keine Quelle fest; x86-64, arm64 und riscv64 haengen den ZEIGER des zweiten Felds als EIN Element an
+    nicht("append (Bedeutung nicht festgelegt: der Compiler haengt den Zeiger des zweiten Felds als ein Element an)"c, n);
+  }
+  gBehandelt := 0;
+  return 0;
+}
 // Gleitkomma-Builtins; gBehandelt = 0, wenn n keines davon ist
 fn fliessBuiltin(n: int64): int64 {
   gBehandelt := 1;
@@ -1687,6 +1795,8 @@ fn aufruf(n: int64): int64 {
     var sb: int64 := speicherBuiltin(n);
     if (gBehandelt != 0) { return sb; }
     sb := fliessBuiltin(n);
+    if (gBehandelt != 0) { return sb; }
+    sb := feldBuiltin(n);
     if (gBehandelt != 0) { return sb; }
     EPrintStr("lyxref: nicht unterstuetzt: Builtin oder importierte Funktion `"c);
     ePrintNL(sv(n), sl(n));
@@ -1981,6 +2091,26 @@ fn deklariere(n: int64) {
     if (t == 0) { nicht("Variable ohne Typ und Startwert"c, n); }
     if (tyKind[t] == LR_K_KLASSE && iv(c0(n)) == 1) { w := 0; }
     else { w := nullWert(t); }
+  } else if (art(ini) == NK_ARRAY_LIT && t != 0 && tyKind[t] == LR_K_DYN) {
+    if (iv(ini) != 0) { nicht("Feldliteral"c, n); }
+    var dz: int64 := 0;
+    var de2: int64 := c0(ini);
+    while (de2 >= 0) { dz := dz + 1; de2 := nachf(de2); }
+    w := 0;
+    if (dz > 0) {
+      w := roh(16 + dz * 8);
+      poke64(w, dz);
+      poke64(w + 8, dz);
+      var dj: int64 := 0;
+      de2 := c0(ini);
+      while (de2 >= 0) {
+        var dv: int64 := werte(de2);
+        if (gSig == LR_SIG_THROW) { return; }
+        poke64(w + 16 + dj * 8, anpassen(dv, gTyp, tyElem[t], de2));
+        dj := dj + 1;
+        de2 := nachf(de2);
+      }
+    }
   } else if (art(ini) == NK_ARRAY_LIT) {
     if (t == 0 || tyKind[t] != LR_K_FELD || iv(ini) != 0) { nicht("Feldliteral"c, n); }
     w := nullWert(t);

@@ -183,6 +183,14 @@ Nicht umgesetzt (rc 120): `import ... as alias`, `grant`, eine Unit ohne Quellte
 `std.alloc` bleibt ein Vertrag. Jede andere Unit der stdlib läuft als Quelltext; was sie braucht
 und der Interpreter nicht kennt, endet beim Erreichen mit rc 120.
 
+| 9 dynamische Felder | `T[]` mit `int64`, `uint64`, `f64`, `bool`, `pchar` als Element: nie angelegt oder `[]` (leer), Literal, `push`, `pop` (leer: Abbruch `pop from empty array`, rc 1, #3478), `len` (auch auf `T[N]`), Index lesen und schreiben, Übergabe an Funktionen (Zeiger; Wachstum verschiebt das Feld, ein Alias sieht es nicht) | 120 |
+
+Nicht umgesetzt (rc 120): `append` (**Befund, nicht behoben:** x86-64, arm64 und riscv64 hängen den
+ZEIGER des zweiten Felds als ein Element an, `append(a, b)` mit `b = [5, 6, 7]` ergibt `len(a)` + 1 und
+einen Adresswert als Element; keine Quelle legt eine Bedeutung fest), Elementtypen unter 64 Bit
+(der Compiler kürzt beim Speichern nicht: `push` von 200 in ein `int8[]` bleibt 200), Elemente mit
+Struct oder Klasse, Ansichten `a[lo..hi]`, der Typ `array`, `parallel Array`.
+
 `==` auf `pchar` bleibt rc 120: keine Quelle legt fest, ob Zeiger oder Inhalt
 verglichen werden.
 
@@ -192,6 +200,5 @@ verglichen werden.
 |---|---|
 | Module: Units des Bestands (`tests.lyx.data.*`, `data.core`, `tests.lyx.precompiled.myunit`) | 12 |
 | Module: Units der stdlib außer `std.alloc` (`std.ml`, `std.fs`, `std.io`, `std.crypto.*`, ...) | rund 45 |
-| dynamische und mehrdimensionale Felder (`T[]`, Knotenart 61) | 10 |
 | Enums, Interfaces, `@energy`, `volatile`, Mengen/Abbildungen | je 1 bis 4 |
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# tests/lyxref_f64_test.sh — Referenzinterpreter Stufe 2, Schritt 1 (#3469): f64/f32 ohne Codegen-Routine.
+# tests/lyxref_f64_test.sh — Referenzinterpreter Stufe 2 (#3469): Schritt 7 f64/f32 ohne Codegen-Routine (f64_*.lyx),
+# Schritt 9 dynamische Felder (feld_*.lyx); beide Gruppen laufen gleich.
 # Jedes Programm aus tests/lyxref/f64_*.lyx laeuft im Interpreter und uebersetzt auf x86-64 (-O0, -O2),
 # arm64 und riscv64 (je -O0, -O2, unter qemu); stdout, stderr und Exit-Code muessen bytegleich sein.
 # Die Programme geben BITMUSTER aus (Zufallsmuster, Sonderwerte NaN/inf/-0.0/subnormal, Literale,
@@ -31,7 +32,7 @@ lauf() {
     exec timeout 60 $emu "$bin" </dev/null >"$TMP/out" 2>"$TMP/err") 2>/dev/null
 }
 
-for src in "$ROOT"/tests/lyxref/f64_*.lyx; do
+for src in "$ROOT"/tests/lyxref/f64_*.lyx "$ROOT"/tests/lyxref/feld_*.lyx; do
   n="$(basename "$src" .lyx)"
   lauf "$TMP/ref" "" "$src" 2>/dev/null
   (cd "$TMP" && ulimit -c 0 && ulimit -v 4000000 && exec timeout 60 "$TMP/ref" "$src" </dev/null >"$TMP/soll.out" 2>"$TMP/soll.err"); srcrc=$?
