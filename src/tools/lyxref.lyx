@@ -31,10 +31,12 @@ con LR_TY_BOOL: int64 := 9;
 con LR_TY_CHAR: int64 := 10;
 con LR_TY_STR: int64 := 11;
 con LR_TY_VOID: int64 := 12;
+con LR_TY_NULL: int64 := 13;   // Typ des Literals `null`
 
 con LR_K_SKALAR: int64 := 0;
 con LR_K_STRUCT: int64 := 1;
 con LR_K_FELD: int64 := 2;
+con LR_K_KLASSE: int64 := 3;   // Wert = Zeiger auf Objekt: Fach 0 = dynamischer Typ, dann die Felder (Basis zuerst)
 
 con LR_MAXTYP: int64 := 512;
 con LR_MAXSYM: int64 := 8192;
@@ -44,10 +46,13 @@ con LR_MAXTIEFE: int64 := 2000;
 con LR_SIG_BREAK: int64 := 1;
 con LR_SIG_CONT: int64 := 2;
 con LR_SIG_RET: int64 := 3;
+con LR_SIG_THROW: int64 := 4;   // Ausnahme unterwegs: gWurf traegt den Wert; werte() liefert dann nur 0
 
 var nodes: int64;
 var src: int64;
 var rtChecks: int64;
+var stdPfad: pchar;
+var semaLaut: int64;   // --sema-meldungen: Meldungen von sema nicht verwerfen (zur Diagnose)
 
 var tyKind: int64[512];
 var tyElem: int64[512];
@@ -72,6 +77,36 @@ var tdAnz: int64;
 
 var gTyp: int64;        // statischer Typ des zuletzt ausgewerteten Ausdrucks
 var gSig: int64;
+var gSelfKlasse: int64;
+var gWurf: int64;
+
+// Typparameter einer generischen Funktion (ebnf.md §WP-BC-24 `f<T>(...)`): die
+// Bindungen des aktiven Fensters [tpVon, tpBis) gelten fuer namensTyp.
+var tpName: int64[64];
+var tpLen: int64[64];
+var tpTyp: int64[64];
+var tpAnz: int64;
+var tpVon: int64;
+var tpBis: int64;
+var gDummy: int64;   // Platz, den platz() bei einer Ausnahme liefert
+
+// defer (ebnf.md §12 DeferStmt): Anmeldung merkt die Anweisung und wertet die
+// Argumente des Aufrufs SOFORT aus; am Blockende laufen sie in LIFO-Reihenfolge.
+con LR_MAXDEFER: int64 := 256;
+con LR_MAXVORAB: int64 := 16;
+var dfStmt: int64[256];
+var dfErst: int64[256];   // erster Eintrag in vorN/vorW/vorT
+var dfZahl: int64[256];
+var dfAnz: int64;
+var vorN: int64[4096];
+var vorW: int64[4096];
+var vorT: int64[4096];
+var vorAnz: int64;
+// Tabelle fuer den Ablauf eines angemeldeten Aufrufs: Argumentknoten -> Wert (einmalig)
+var tabN: int64[16];
+var tabW: int64[16];
+var tabT: int64[16];
+var tabAnz: int64;   // Klasse, deren Methode gerade laeuft (fuer super)
 var gRet: int64;
 var gRetTyp: int64;
 var gTiefe: int64;
@@ -108,10 +143,15 @@ fn nicht(was: pchar, n: int64) {
   exit(LR_RC_NICHT);
 }
 fn abbruch(meldung: pchar) {
+  // ob angemeldete defer bei einem Abbruch laufen, legt keine Quelle fest
+  if (dfAnz > 0) { nicht("Abbruch bei angemeldeten defer"c, -1); }
   EPrintStr(meldung);
   exit(1);
 }
-fn sigfpe() { exit(136); }
+fn sigfpe() {
+  if (dfAnz > 0) { nicht("Abbruch bei angemeldeten defer"c, -1); }
+  exit(136);
+}
 
 fn frontendAb() {
   EPrintStr("lyxref: Frontend lehnt ab\n"c);
@@ -187,11 +227,20 @@ fn namensTyp(n: int64): int64 {
   if (istName(n, "char"c))   { return LR_TY_CHAR; }
   if (istName(n, "pchar"c))  { return LR_TY_STR; }
   if (istName(n, "void"c))   { return LR_TY_VOID; }
+  var ti: int64 := tpBis - 1;
+  while (ti >= tpVon) {
+    if (gleich(sv(n), sl(n), tpName[ti], tpLen[ti])) { return tpTyp[ti]; }
+    ti := ti - 1;
+  }
   var i: int64 := 0;
   while (i < tdAnz) {
     var d: int64 := tdKnoten[i];
     if (gleich(sv(n), sl(n), sv(d), sl(d))) {
-      if (tdTyp[i] == 0) { tdTyp[i] := neuerTyp(LR_K_STRUCT, 0, 0, d); }
+      if (tdTyp[i] == 0) {
+        var kd: int64 := LR_K_STRUCT;
+        if (art(d) == NK_TYPE_DECL && (iv(d) >> 1) == 0) { kd := LR_K_KLASSE; }
+        tdTyp[i] := neuerTyp(kd, 0, 0, d);
+      }
       return tdTyp[i];
     }
     i := i + 1;
@@ -203,8 +252,11 @@ fn namensTyp(n: int64): int64 {
 fn typVon(n: int64): int64 {
   if (n < 0) { nicht("fehlende Typangabe"c, -1); }
   if (art(n) == NK_TYPE_NAME) {
-    if (iv(n) != 0 || c1(n) >= 0 || c2(n) >= 0) { nicht("nullbarer, generischer oder qualifizierter Typ"c, n); }
-    return namensTyp(n);
+    if (iv(n) > 1 || c1(n) >= 0 || c2(n) >= 0) { nicht("nullbarer, generischer oder qualifizierter Typ"c, n); }
+    var nt: int64 := namensTyp(n);
+    // `T?` ist fuer eine Klasse derselbe Zeiger, nur mit erlaubtem null
+    if (iv(n) == 1 && tyKind[nt] != LR_K_KLASSE) { nicht("nullbarer, generischer oder qualifizierter Typ"c, n); }
+    return nt;
   }
   if (art(n) == NK_TYPE_ARRAY_FIXED) {
     var g: int64 := c1(n);
@@ -227,8 +279,9 @@ fn feldAnzahl(t: int64): int64 {
 
 // Nullwert eines Typs (§20.3: Variable ohne Startwert ist 0)
 fn nullWert(t: int64): int64 {
+  if (tyKind[t] == LR_K_KLASSE) { nicht("Klasse ohne Startwert (x86-64 legt ein Objekt an, arm64 null)"c, -1); }
   if (tyKind[t] == LR_K_SKALAR) {
-    if (t == LR_TY_STR || t == LR_TY_VOID) { nicht("pchar ohne Startwert"c, -1); }
+    if (t == LR_TY_VOID) { nicht("void ohne Startwert"c, -1); }
     return 0;
   }
   var z: int64 := tyLen[t];
@@ -271,7 +324,32 @@ fn kopie(v: int64, t: int64): int64 {
 }
 
 // Wert vom Typ `von` in einen Platz vom Typ `nach` legen
+// Ist `t` die Klasse `ahn` oder von ihr abgeleitet?
+fn istAbleitung(t: int64, ahn: int64): bool {
+  var z: int64 := 0;
+  while (t > 0 && z < 100) {
+    if (t == ahn) { return true; }
+    t := elternTyp(t);
+    z := z + 1;
+  }
+  return false;
+}
+// Elternklasse (Typ) oder 0
+fn elternTyp(t: int64): int64 {
+  var pn: int64 := c2(tyDecl[t]);
+  if (pn < 0) { return 0; }
+  var e: int64 := namensTyp(pn);
+  if (tyKind[e] != LR_K_KLASSE) { nicht("extends ohne Klasse"c, pn); }
+  return e;
+}
+
 fn anpassen(v: int64, von: int64, nach: int64, n: int64): int64 {
+  if (tyKind[nach] == LR_K_KLASSE) {
+    if (von == LR_TY_NULL) { return 0; }
+    if (tyKind[von] != LR_K_KLASSE || !istAbleitung(von, nach)) { nicht("Zuweisung an Klasse mit anderem Typ"c, n); }
+    return v;
+  }
+  if ((nach == LR_TY_STR) && von == LR_TY_NULL) { return 0; }
   if (tyKind[nach] == LR_K_STRUCT) {
     if (von != nach) { nicht("Struct-Zuweisung mit anderem Typ"c, n); }
     return kopie(v, nach);
@@ -292,40 +370,132 @@ fn neuSym(name: int64, len: int64, t: int64, w: int64, ro: int64) {
   symRO[symAnz] := ro;
   symAnz := symAnz + 1;
 }
-fn suche(n: int64): int64 {
+fn sucheNL(name: int64, len: int64, n: int64): int64 {
   var i: int64 := symAnz - 1;
   while (i >= symBasis) {
-    if (gleich(sv(n), sl(n), symName[i], symNLen[i])) { return i; }
+    if (gleich(name, len, symName[i], symNLen[i])) { return i; }
     i := i - 1;
   }
   i := symGlobal - 1;
   while (i >= 0) {
-    if (gleich(sv(n), sl(n), symName[i], symNLen[i])) { return i; }
+    if (gleich(name, len, symName[i], symNLen[i])) { return i; }
     i := i - 1;
   }
   nicht("unbekannter Name"c, n);
   return 0;
 }
+fn suche(n: int64): int64 { return sucheNL(sv(n), sl(n), n); }
+
+// ── Klassen: Felder und Methoden ─────────────────────────────────────────
+fn klassenFelderAnz(t: int64): int64 {
+  var z: int64 := 0;
+  while (t > 0) {
+    var f: int64 := c0(tyDecl[t]);
+    while (f >= 0) { z := z + 1; f := nachf(f); }
+    t := elternTyp(t);
+  }
+  return z;
+}
+// Fachnummer (ab 1) des Felds `n` in Klasse t, gPlatzTyp = Feldtyp; 0 wenn es fehlt
+fn klassenFeld(t: int64, n: int64): int64 {
+  var e: int64 := elternTyp(t);
+  if (e > 0) {
+    var r: int64 := klassenFeld(e, n);
+    if (r > 0) { return r; }
+  }
+  var f: int64 := c0(tyDecl[t]);
+  var i: int64 := 0;
+  while (f >= 0) {
+    if (art(f) != NK_FIELD_DECL || iv(f) != 0) { nicht("Klassenfeld mit Zusatz"c, f); }
+    if (gleich(sv(n), sl(n), sv(f), sl(f))) {
+      gPlatzTyp := typVon(c0(f));
+      if (tyKind[gPlatzTyp] == LR_K_FELD) { nicht("Feld in Klasse"c, f); }
+      return klassenFelderAnz(e) + i + 1;
+    }
+    f := nachf(f);
+    i := i + 1;
+  }
+  return 0;
+}
+var gMetKlasse: int64;
+// Methode `n` ab Klasse t aufwaerts; gMetKlasse = deklarierende Klasse; -1 wenn es keine gibt
+fn metSuche(t: int64, n: int64): int64 {
+  while (t > 0) {
+    var m: int64 := c1(tyDecl[t]);
+    while (m >= 0) {
+      if (art(m) != NK_FUNC_DECL) { nicht("Methode mit Attribut"c, m); }
+      if (gleich(sv(n), sl(n), sv(m), sl(m))) { gMetKlasse := t; return m; }
+      m := nachf(m);
+    }
+    t := elternTyp(t);
+  }
+  return -1;
+}
+fn neuesObjekt(t: int64): int64 {
+  var z: int64 := klassenFelderAnz(t);
+  var p: int64 := roh((z + 1) * 8);
+  poke64(p, t);
+  // Felder von der Wurzel her mit ihrem Nullwert belegen
+  var k: int64 := t;
+  while (k > 0) {
+    var e: int64 := elternTyp(k);
+    var f: int64 := c0(tyDecl[k]);
+    var i: int64 := 0;
+    while (f >= 0) {
+      if (art(f) != NK_FIELD_DECL || iv(f) != 0) { nicht("Klassenfeld mit Zusatz"c, f); }
+      var ft: int64 := typVon(c0(f));
+      if (tyKind[ft] == LR_K_FELD) { nicht("Feld in Klasse"c, f); }
+      var fw: int64 := 0;
+      // nur `T?` ist ohne Startwert festgelegt null
+      if (tyKind[ft] != LR_K_KLASSE || iv(c0(f)) != 1) { fw := nullWert(ft); }
+      poke64(p + (klassenFelderAnz(e) + i + 1) * 8, fw);
+      f := nachf(f);
+      i := i + 1;
+    }
+    k := e;
+  }
+  return p;
+}
+
+// Ein Zugriff ueber eine rohe Adresse: Nullzeiger (< 4096) ist mit
+// --runtime-checks ein Abbruch, sonst nicht festgelegt.
+fn zeigerOk(p: int64, n: int64) {
+  if (p >= 0 && p < 4096) {
+    if (rtChecks != 0) { abbruch("null pointer\n"c); }
+    nicht("undefiniert: Zugriff ueber Nullzeiger"c, n);
+  }
+}
 
 // ── Plaetze (LValue): Adresse eines 8-Byte-Fachs ─────────────────────────
 var gPlatzTyp: int64;
+var gPlatzByte: int64;   // 1: der Platz ist ein Byte (s[i] auf pchar), sonst ein 8-Byte-Fach
 fn platz(n: int64): int64 {
   var k: int64 := art(n);
   if (k == NK_IDENT) {
     var s: int64 := suche(n);
     gPlatzTyp := symTyp[s];
+    gPlatzByte := 0;
     return symWert + s * 8;
   }
   if (k == NK_FIELD) {
     if (iv(n) != 0) { nicht("?."c, n); }
     var basis: int64 := werte(c0(n));
     var bt: int64 := gTyp;
+    if (gSig == LR_SIG_THROW) { gPlatzTyp := LR_TY_I64; gPlatzByte := 0; return gDummy; }
+    if (tyKind[bt] == LR_K_KLASSE) {
+      zeigerOk(basis, n);
+      var ci: int64 := klassenFeld(bt, n);
+      if (ci == 0) { nicht("unbekanntes Feld"c, n); }
+      gPlatzByte := 0;
+      return basis + ci * 8;
+    }
     if (tyKind[bt] != LR_K_STRUCT) { nicht("Feldzugriff auf Nicht-Struct"c, n); }
     var f: int64 := structFelder(bt);
     var i: int64 := 0;
     while (f >= 0) {
       if (gleich(sv(n), sl(n), sv(f), sl(f))) {
         gPlatzTyp := typVon(c0(f));
+        gPlatzByte := 0;
         return basis + i * 8;
       }
       f := nachf(f);
@@ -336,14 +506,27 @@ fn platz(n: int64): int64 {
   if (k == NK_INDEX) {
     var b: int64 := werte(c0(n));
     var t: int64 := gTyp;
+    if (gSig == LR_SIG_THROW) { gPlatzTyp := LR_TY_I64; gPlatzByte := 0; return gDummy; }
+    if (t == LR_TY_STR) {
+      // ebnf.md §20 "Indexzugriff, Elementtyp": s[i] auf pchar ist das Byte i
+      var bx: int64 := werte(c1(n));
+      if (gSig == LR_SIG_THROW) { gPlatzTyp := LR_TY_I64; gPlatzByte := 0; return gDummy; }
+      if (!istGanz(gTyp)) { nicht("Index ohne Ganzzahl"c, n); }
+      zeigerOk(b, n);
+      gPlatzTyp := LR_TY_U8;
+      gPlatzByte := 1;
+      return b + bx;
+    }
     if (tyKind[t] != LR_K_FELD) { nicht("Index auf Nicht-Feld"c, n); }
     var ix: int64 := werte(c1(n));
+    if (gSig == LR_SIG_THROW) { gPlatzTyp := LR_TY_I64; gPlatzByte := 0; return gDummy; }
     if (!istGanz(gTyp)) { nicht("Index ohne Ganzzahl"c, n); }
     if (!kleinerU(ix, tyLen[t])) {
       if (rtChecks != 0) { abbruch("index out of bounds\n"c); }
       nicht("undefiniert: Index ausserhalb des Feldes ohne Pruefung"c, n);
     }
     gPlatzTyp := tyElem[t];
+    gPlatzByte := 0;
     return b + ix * 8;
   }
   nicht("Zuweisungsziel"c, n);
@@ -417,29 +600,55 @@ fn teile(a: int64, b: int64, u: bool, rest: bool): int64 {
   return a / b;
 }
 
+// Operatoren mit pchar (ebnf.md §20 "Binaere Operatoren, Typen"): Verkettung
+// pchar + pchar, Zeigerarithmetik pchar +- int64 und int64 + pchar.
+fn zeigerRechnung(op: int64, a: int64, ta: int64, b: int64, tb: int64, n: int64): int64 {
+  if (op == TK_PLUS && ta == LR_TY_STR && tb == LR_TY_STR) {
+    zeigerOk(a, n);
+    zeigerOk(b, n);
+    gTyp := LR_TY_STR;
+    return verkette(a, b);
+  }
+  if (op == TK_PLUS && ta == LR_TY_STR && istGanz(tb)) { gTyp := LR_TY_STR; return a + b; }
+  if (op == TK_PLUS && istGanz(ta) && tb == LR_TY_STR) { gTyp := LR_TY_STR; return a + b; }
+  if (op == TK_MINUS && ta == LR_TY_STR && istGanz(tb)) { gTyp := LR_TY_STR; return a - b; }
+  nicht("Operator auf pchar"c, n);
+  return 0;
+}
+
 fn binop(n: int64): int64 {
   var op: int64 := iv(n);
   var a: int64 := werte(c0(n));
   var ta: int64 := gTyp;
+  if (gSig == LR_SIG_THROW) { return 0; }
   if (op == TK_AND || op == TK_OR) {
     if (ta != LR_TY_BOOL) { nicht("&& / || ohne bool"c, n); }
     gTyp := LR_TY_BOOL;
     if (op == TK_AND && a == 0) { return 0; }
     if (op == TK_OR && a != 0) { return 1; }
     var r: int64 := werte(c1(n));
+    if (gSig == LR_SIG_THROW) { return 0; }
     if (gTyp != LR_TY_BOOL) { nicht("&& / || ohne bool"c, n); }
     return r;
   }
   var b: int64 := werte(c1(n));
   var tb: int64 := gTyp;
+  if (gSig == LR_SIG_THROW) { return 0; }
   var ua: bool := uBlatt(c0(n), ta);
   var u: bool := ua || uBlatt(c1(n), tb);
+  if ((op == TK_EQ2 || op == TK_NEQ) && ((tyKind[ta] == LR_K_KLASSE || ta == LR_TY_NULL) && (tb == LR_TY_NULL || ta == LR_TY_NULL) && (tyKind[tb] == LR_K_KLASSE || tb == LR_TY_NULL))) {
+    // Bezugsgleichheit nur gegen null; zwei Klassenwerte koennten eine Eq-Methode haben
+    gTyp := LR_TY_BOOL;
+    if ((a == b) == (op == TK_EQ2)) { return 1; }
+    return 0;
+  }
   if (op == TK_EQ2 || op == TK_NEQ) {
     if (!(istGanz(ta) && istGanz(tb)) && !(ta == LR_TY_BOOL && tb == LR_TY_BOOL)) { nicht("Vergleich dieser Typen"c, n); }
     gTyp := LR_TY_BOOL;
     if ((a == b) == (op == TK_EQ2)) { return 1; }
     return 0;
   }
+  if (ta == LR_TY_STR || tb == LR_TY_STR) { return zeigerRechnung(op, a, ta, b, tb, n); }
   if (!istGanz(ta) || !istGanz(tb)) { nicht("Operator auf Nicht-Ganzzahl"c, n); }
   // uint64 aus Feld, Element, Aufruf oder Rechnung mit gesetztem Bit 63: keine
   // Quelle legt fest, wie / % < <= > >= dann rechnen -- kein Urteil.
@@ -482,7 +691,7 @@ fn binop(n: int64): int64 {
 }
 
 fn druckeWert(v: int64, t: int64, n: int64) {
-  if (t == LR_TY_STR) { PrintStr(v as pchar); return; }
+  if (t == LR_TY_STR) { zeigerOk(v, n); PrintStr(v as pchar); return; }
   if (t == LR_TY_BOOL) { if (v != 0) { PrintStr("true"c); } else { PrintStr("false"c); } return; }
   if (istGanz(t)) { PrintInt(v); return; }
   nicht("Ausgabe dieses Typs"c, n);
@@ -494,8 +703,194 @@ fn einArg(n: int64): int64 {
   return werte(a);
 }
 
+fn kopiereBytes(von: int64, nach: int64, z: int64) {
+  var i: int64 := 0;
+  while (i < z) { poke8(nach + i, peek8(von + i)); i := i + 1; }
+}
+fn laenge(p: int64): int64 {
+  var z: int64 := 0;
+  while (peek8(p + z) != 0) { z := z + 1; }
+  return z;
+}
+fn verkette(a: int64, b: int64): int64 {
+  var la: int64 := laenge(a);
+  var lb: int64 := laenge(b);
+  var p: int64 := roh(la + lb + 1);
+  kopiereBytes(a, p, la);
+  kopiereBytes(b, p + la, lb);
+  poke8(p + la + lb, 0);
+  return p;
+}
+// Rohspeicher: nullgefuellt (Mehrheit der Ziele liefert frische Seiten)
+fn roh(z: int64): int64 {
+  if (z < 0) { nicht("undefiniert: negative Groesse"c, -1); }
+  var p: int64 := alloc(z + 8);
+  if (p <= 0) { nicht("kein Speicher"c, -1); }
+  var i: int64 := 0;
+  while (i < z) { poke8(p + i, 0); i := i + 1; }
+  return p;
+}
+
+// n-tes Argument eines Aufrufs (0-basiert), -1 wenn es fehlt
+fn argN(n: int64, k: int64): int64 {
+  var a: int64 := c0(n);
+  while (k > 0 && a >= 0) { a := nachf(a); k := k - 1; }
+  return a;
+}
+fn argZahl(n: int64): int64 {
+  var a: int64 := c0(n);
+  var z: int64 := 0;
+  while (a >= 0) { z := z + 1; a := nachf(a); }
+  return z;
+}
+// Argument k als Zeichenkette / Adresse / Ganzzahl auswerten
+fn argStr(n: int64, k: int64): int64 {
+  var v: int64 := werte(argN(n, k));
+  if (gSig == LR_SIG_THROW) { return 0; }
+  if (gTyp != LR_TY_STR) { nicht("Argument ohne pchar"c, n); }
+  zeigerOk(v, n);
+  return v;
+}
+fn argAdr(n: int64, k: int64): int64 {
+  var v: int64 := werte(argN(n, k));
+  if (gSig == LR_SIG_THROW) { return 0; }
+  if (gTyp != LR_TY_STR && !istGanz(gTyp)) { nicht("Adresse ohne Ganzzahl"c, n); }
+  return v;
+}
+fn argGanz(n: int64, k: int64): int64 {
+  var v: int64 := werte(argN(n, k));
+  if (gSig == LR_SIG_THROW) { return 0; }
+  if (!istGanz(gTyp)) { nicht("Argument ohne Ganzzahl"c, n); }
+  return v;
+}
+
+var gBehandelt: int64;
+var gAllocImport: int64;   // `import std.alloc;` steht im Programm
+// Zeichenketten- und Speicher-Builtins; gBehandelt = 0, wenn n keines davon ist.
+fn speicherBuiltin(n: int64): int64 {
+  gBehandelt := 1;
+  var z: int64 := argZahl(n);
+  if (istName(n, "StrLen"c) && z == 1) {
+    var s: int64 := argStr(n, 0);
+    if (gSig == LR_SIG_THROW) { return 0; }
+    gTyp := LR_TY_I64;
+    return laenge(s);
+  }
+  if (istName(n, "StrCharAt"c) && z == 2) {
+    var s2: int64 := argStr(n, 0);
+    var i2: int64 := argGanz(n, 1);
+    if (gSig == LR_SIG_THROW) { return 0; }
+    zeigerOk(s2 + i2, n);
+    gTyp := LR_TY_I64;
+    return peek8(s2 + i2) & 255;
+  }
+  if (istName(n, "StrSetChar"c) && z == 3) {
+    var s3: int64 := argStr(n, 0);
+    var i3: int64 := argGanz(n, 1);
+    var c3v: int64 := argGanz(n, 2);
+    if (gSig == LR_SIG_THROW) { return 0; }
+    zeigerOk(s3 + i3, n);
+    poke8(s3 + i3, c3v & 255);
+    gTyp := LR_TY_VOID;
+    return 0;
+  }
+  if (istName(n, "StrConcat"c) && z == 2) {
+    var a4: int64 := argStr(n, 0);
+    var b4: int64 := argStr(n, 1);
+    if (gSig == LR_SIG_THROW) { return 0; }
+    gTyp := LR_TY_STR;
+    return verkette(a4, b4);
+  }
+  // alloc/free aus std.alloc (nur mit dem Import; ohne ihn lehnt sema ab)
+  if (gAllocImport != 0 && istName(n, "alloc"c) && z == 1) {
+    var g5: int64 := argGanz(n, 0);
+    if (gSig == LR_SIG_THROW) { return 0; }
+    gTyp := LR_TY_I64;
+    return roh(g5);
+  }
+  if (gAllocImport != 0 && istName(n, "free"c) && z == 2) {
+    argAdr(n, 0);
+    argGanz(n, 1);
+    if (gSig == LR_SIG_THROW) { return 0; }
+    gTyp := LR_TY_VOID;
+    return 0;
+  }
+  // peekN: peek8/peek16 nullerweitert, peek32 vorzeichenbehaftet (gemessen, project-peek)
+  if ((istName(n, "peek8"c) || istName(n, "peek16"c) || istName(n, "peek32"c) || istName(n, "peek64"c)) && z == 1) {
+    var p6: int64 := argAdr(n, 0);
+    if (gSig == LR_SIG_THROW) { return 0; }
+    zeigerOk(p6, n);
+    gTyp := LR_TY_I64;
+    if (istName(n, "peek8"c)) { return peek8(p6) & 255; }
+    if (istName(n, "peek16"c)) { return peek16(p6) & 65535; }
+    if (istName(n, "peek32"c)) { return kuerze(peek32(p6), LR_TY_I32); }
+    return peek64(p6);
+  }
+  if ((istName(n, "poke8"c) || istName(n, "poke16"c) || istName(n, "poke32"c) || istName(n, "poke64"c)) && z == 2) {
+    var p7: int64 := argAdr(n, 0);
+    var v7: int64 := argGanz(n, 1);
+    if (gSig == LR_SIG_THROW) { return 0; }
+    zeigerOk(p7, n);
+    if (istName(n, "poke8"c)) { poke8(p7, v7 & 255); }
+    else if (istName(n, "poke16"c)) { poke16(p7, v7 & 65535); }
+    else if (istName(n, "poke32"c)) { poke32(p7, v7 & 0xFFFFFFFF); }
+    else { poke64(p7, v7); }
+    gTyp := LR_TY_VOID;
+    return 0;
+  }
+  gBehandelt := 0;
+  return 0;
+}
+
+// Aufruf a.M(args) (iv 1) und super.M(args) (iv 3); Argumente in c1.
+// Eine Methode ohne virtual/override/abstract bindet nach dem STATISCHEN Typ des
+// Empfaengers, eine virtuelle nach dem dynamischen (Fach 0 des Objekts).
+fn methodenAufruf(n: int64): int64 {
+  var obj: int64 := 0;
+  var st: int64 := 0;
+  var md: int64 := -1;
+  if (iv(n) == 3) {
+    if (gSelfKlasse == 0) { nicht("super ausserhalb einer Methode"c, n); }
+    obj := peek64(symWert + sucheNL("self"c as int64, 4, n) * 8);
+    st := elternTyp(gSelfKlasse);
+    if (st == 0) { nicht("super ohne Elternklasse"c, n); }
+    md := metSuche(st, n);
+    if (md < 0) { nicht("super: Methode nicht gefunden"c, n); }
+  } else {
+    obj := werte(c0(n));
+    st := gTyp;
+    if (gSig == LR_SIG_THROW) { return 0; }
+    if (tyKind[st] != LR_K_KLASSE) { nicht("Methodenaufruf auf Nicht-Klasse"c, n); }
+    zeigerOk(obj, n);
+    md := metSuche(st, n);
+    if (md < 0) { nicht("unbekannte Methode"c, n); }
+    if ((iv(md) & 14) != 0) { md := metSuche(peek64(obj), n); }
+  }
+  var wo: int64 := gMetKlasse;
+  if ((iv(md) & 8) != 0 || c2(md) < 0) {
+    EPrintStr("lyxc: abstrakte Methode "c);
+    PrintErr(wo, md);
+    EPrintStr(" ohne Implementierung aufgerufen\n"c);
+    exit(1);
+  }
+  if (c3(md) >= 0) { nicht("generische Methode"c, md); }
+  return fnAufruf(md, c1(n), n, obj, wo);
+}
+fn ePrintNL(ptr: int64, len: int64) {
+  var p: int64 := roh(len + 1);
+  kopiereBytes(ptr, p, len);
+  EPrintStr(p as pchar);
+}
+fn PrintErr(t: int64, m: int64) {
+  var d: int64 := tyDecl[t];
+  ePrintNL(sv(d), sl(d));
+  EPrintStr("."c);
+  ePrintNL(sv(m), sl(m));
+}
+
 fn aufruf(n: int64): int64 {
-  if (iv(n) != 0) { nicht("Methoden-, generischer oder super-Aufruf"c, n); }
+  if (iv(n) == 1 || iv(n) == 3) { return methodenAufruf(n); }
+  if (iv(n) != 0 && iv(n) != 2) { nicht("Funktionswert-Aufruf"c, n); }
   var i: int64 := 0;
   var fd: int64 := -1;
   while (i < fnAnz) {
@@ -506,18 +901,22 @@ fn aufruf(n: int64): int64 {
   if (fd < 0) {
     if (istName(n, "PrintInt"c)) {
       var v: int64 := einArg(n);
+      if (gSig == LR_SIG_THROW) { return 0; }
       if (!istGanz(gTyp)) { nicht("PrintInt ohne Ganzzahl"c, n); }
       PrintInt(v); gTyp := LR_TY_VOID; return 0;
     }
     if (istName(n, "PrintStr"c)) {
       var s: int64 := einArg(n);
+      if (gSig == LR_SIG_THROW) { return 0; }
       if (gTyp != LR_TY_STR) { nicht("PrintStr ohne Zeichenkette"c, n); }
+      zeigerOk(s, n);
       PrintStr(s as pchar); gTyp := LR_TY_VOID; return 0;
     }
     if (istName(n, "EPrint"c) || istName(n, "EPrintLn"c) || istName(n, "EPrintInt"c)
         || istName(n, "EPrintStr"c) || istName(n, "EPrintStrLn"c)) {
       var e: int64 := einArg(n);
       var et: int64 := gTyp;
+      if (gSig == LR_SIG_THROW) { return 0; }
       if ((istName(n, "EPrintStr"c) || istName(n, "EPrintStrLn"c)) && et != LR_TY_STR) { nicht("EPrintStr ohne Zeichenkette"c, n); }
       if (istName(n, "EPrintInt"c) && !istGanz(et)) { nicht("EPrintInt ohne Ganzzahl"c, n); }
       // die Ausgabewege von druckeWert, auf stderr umgelenkt
@@ -531,29 +930,74 @@ fn aufruf(n: int64): int64 {
     }
     if (istName(n, "Print"c) || istName(n, "PrintLn"c) || istName(n, "Println"c)) {
       var w: int64 := einArg(n);
+      if (gSig == LR_SIG_THROW) { return 0; }
       druckeWert(w, gTyp, n);
       if (!istName(n, "Print"c)) { PrintStr("\n"c); }
       gTyp := LR_TY_VOID; return 0;
     }
-    if (istName(n, "exit"c)) { exit(einArg(n) & 255); }
-    nicht("Builtin oder importierte Funktion"c, n);
+    if (istName(n, "exit"c)) {
+      var xc: int64 := einArg(n);
+      if (gSig == LR_SIG_THROW) { return 0; }
+      if (dfAnz > 0) { nicht("exit bei angemeldeten defer"c, n); }
+      exit(xc & 255);
+    }
+    var sb: int64 := speicherBuiltin(n);
+    if (gBehandelt != 0) { return sb; }
+    EPrintStr("lyxref: nicht unterstuetzt: Builtin oder importierte Funktion `"c);
+    ePrintNL(sv(n), sl(n));
+    EPrintStr("` (Knotenart "c); EPrintInt(art(n)); EPrintStr(")\n"c);
+    exit(LR_RC_NICHT);
   }
 
-  if (c3(fd) >= 0) { nicht("generische Funktion"c, fd); }
-  if (iv(fd) != 0 || c2(fd) < 0) { nicht("Funktion mit Attribut oder ohne Rumpf"c, fd); }
+  return fnAufruf(fd, c0(n), n, 0, 0);
+}
+
+// Rumpf eines Aufrufs: Funktion oder Methode fd, Argumente ab a0 im Rahmen des Aufrufers;
+// selbst/selbstTyp: Empfaenger einer Methode (selbstTyp = deklarierende Klasse), sonst 0
+fn fnAufruf(fd: int64, a0: int64, n: int64, selbst: int64, selbstTyp: int64): int64 {
+  // Typargumente im Fenster des Aufrufers aufloesen, dann das Fenster des Gerufenen oeffnen
+  var altVon: int64 := tpVon;
+  var altBis: int64 := tpBis;
+  var altTpAnz: int64 := tpAnz;
+  var cv: int64 := tpAnz;
+  if (c3(fd) >= 0 || (art(n) == NK_CALL && iv(n) == 2 && selbstTyp == 0)) {
+    if (art(n) != NK_CALL || iv(n) != 2 || c3(fd) < 0) { nicht("generischer Aufruf passt nicht zur Funktion"c, n); }
+    var tpk: int64 := c3(fd);
+    var tak: int64 := c2(n);
+    var kz: int64 := 0;
+    while (tpk >= 0) {
+      if (art(tpk) != NK_TYPE_PARAM || tak < 0 || tpAnz >= 64) { nicht("Typparameter"c, tpk); }
+      tpName[tpAnz + 0] := sv(tpk);
+      tpLen[tpAnz + 0] := sl(tpk);
+      tpTyp[tpAnz + 0] := typVon(tak);
+      // erst nach dem Aufloesen aller Argumente sichtbar machen
+      tpAnz := tpAnz + 1;
+      kz := kz + 1;
+      tpk := nachf(tpk);
+      tak := nachf(tak);
+    }
+    if (tak >= 0) { nicht("zu viele Typargumente"c, n); }
+  }
+  // Methoden tragen iv-Bits: 1 pub, 2 virtual, 4 override, 8 abstract, 0x30 Sichtbarkeit
+  var erlaubt: int64 := 0;
+  if (selbstTyp != 0) { erlaubt := 0x3F; }
+  if ((iv(fd) & ~erlaubt) != 0 || c2(fd) < 0) { nicht("Funktion mit Attribut oder ohne Rumpf"c, fd); }
   if (gTiefe >= LR_MAXTIEFE) { nicht("Rekursionstiefe"c, n); }
 
   // erst alle Argumente (links nach rechts) im Rahmen des Aufrufers
   var werteP: int64 := alloc(64 * 8);
   var typP: int64 := alloc(64 * 8);
   var p: int64 := c0(fd);
-  var a: int64 := c0(n);
+  var a: int64 := a0;
   var z: int64 := 0;
   while (p >= 0) {
     if (a < 0 || art(a) == NK_NAMED_ARG || z >= 64) { nicht("Argumentliste"c, n); }
     if (iv(p) != 0 && iv(p) != PARAM_FLAG_CON) { nicht("Parameter mit Zusatz"c, p); }
+    tpVon := cv; tpBis := tpAnz;
     var pt: int64 := typVon(c0(p));
+    tpVon := altVon; tpBis := altBis;
     var av: int64 := werte(a);
+    if (gSig == LR_SIG_THROW) { tpAnz := altTpAnz; gTyp := LR_TY_I64; return 0; }
     poke64(werteP + z * 8, anpassen(av, gTyp, pt, a));
     poke64(typP + z * 8, pt);
     z := z + 1;
@@ -566,10 +1010,16 @@ fn aufruf(n: int64): int64 {
   var altAnz: int64 := symAnz;
   var altRet: int64 := gRetTyp;
   gRetTyp := LR_TY_VOID;
+  tpVon := cv; tpBis := tpAnz;
   if (c1(fd) >= 0) { gRetTyp := typVon(c1(fd)); }
   p := c0(fd);
   var j: int64 := 0;
   symBasis := symAnz;
+  var altSelf: int64 := gSelfKlasse;
+  if (selbstTyp != 0) {
+    neuSym("self"c as int64, 4, selbstTyp, selbst, 0);
+    gSelfKlasse := selbstTyp;
+  }
   while (j < z) {
     neuSym(sv(p), sl(p), peek64(typP + j * 8), peek64(werteP + j * 8), 0);
     p := nachf(p);
@@ -579,9 +1029,11 @@ fn aufruf(n: int64): int64 {
   gRet := 0;
   fuehre(c2(fd));
   gTiefe := gTiefe - 1;
-  if (gSig != 0 && gSig != LR_SIG_RET) { nicht("break/continue ausserhalb einer Schleife"c, fd); }
-  if (gRetTyp != LR_TY_VOID && gSig != LR_SIG_RET) { nicht("Funktionsende ohne return"c, fd); }
-  gSig := 0;
+  if (gSig != 0 && gSig != LR_SIG_RET && gSig != LR_SIG_THROW) { nicht("break/continue ausserhalb einer Schleife"c, fd); }
+  if (gRetTyp != LR_TY_VOID && gSig != LR_SIG_RET && gSig != LR_SIG_THROW) { nicht("Funktionsende ohne return"c, fd); }
+  if (gSig != LR_SIG_THROW) { gSig := 0; }
+  gSelfKlasse := altSelf;
+  tpVon := altVon; tpBis := altBis; tpAnz := altTpAnz;
   symBasis := altBasis;
   symAnz := altAnz;
   gTyp := gRetTyp;
@@ -591,19 +1043,51 @@ fn aufruf(n: int64): int64 {
 
 fn werte(n: int64): int64 {
   if (n < 0) { nicht("fehlender Ausdruck"c, -1); }
+  if (gSig == LR_SIG_THROW) { gTyp := LR_TY_I64; return 0; }
+  if (tabAnz > 0) {
+    var ti: int64 := 0;
+    while (ti < tabAnz) {
+      if (tabN[ti] == n) {
+        var tw: int64 := tabW[ti];
+        gTyp := tabT[ti];
+        tabN[ti] := -1;
+        return tw;
+      }
+      ti := ti + 1;
+    }
+  }
   var k: int64 := art(n);
   if (k == NK_LIT_INT)  { gTyp := LR_TY_I64; return iv(n); }
   if (k == NK_LIT_BOOL) { gTyp := LR_TY_BOOL; return iv(n); }
   if (k == NK_LIT_CHAR) { gTyp := LR_TY_CHAR; return iv(n); }
   if (k == NK_LIT_STR)  { gTyp := LR_TY_STR; return literal(n); }
+  if (k == NK_LIT_NULL) { gTyp := LR_TY_NULL; return 0; }
+  if (k == NK_NOT_NULL) {
+    // `x!`: null bricht ab (mit und ohne --runtime-checks gemessen); iv 1 ist der `?.`-Empfaenger
+    if (iv(n) != 0) { nicht("?."c, n); }
+    var nv: int64 := werte(c0(n));
+    if (gSig == LR_SIG_THROW) { return 0; }
+    if (tyKind[gTyp] != LR_K_KLASSE) { nicht("x! auf Nicht-Klasse"c, n); }
+    if (nv == 0) { abbruch("null assertion failed\n"c); }
+    return nv;
+  }
+  if (k == NK_NEW) {
+    if (iv(n) != 0 || c1(n) >= 0 || c2(n) >= 0 || c3(n) >= 0) { nicht("new mit Zusatz"c, n); }
+    var nt: int64 := namensTyp(n);
+    if (tyKind[nt] != LR_K_KLASSE) { nicht("new auf Nicht-Klasse"c, n); }
+    gTyp := nt;
+    return neuesObjekt(nt);
+  }
   if (k == NK_IDENT || k == NK_FIELD || k == NK_INDEX) {
     var p: int64 := platz(n);
     gTyp := gPlatzTyp;
+    if (gPlatzByte != 0) { return peek8(p) & 255; }
     return peek64(p);
   }
   if (k == NK_BINOP) { return binop(n); }
   if (k == NK_UNOP) {
     var v: int64 := werte(c0(n));
+    if (gSig == LR_SIG_THROW) { return 0; }
     var et: int64 := LR_TY_I64;
     if (gTyp == LR_TY_U64) { et := LR_TY_U64; }
     if (iv(n) == TK_MINUS && istGanz(gTyp)) { gTyp := et; return 0 - v; }
@@ -615,7 +1099,11 @@ fn werte(n: int64): int64 {
     if (iv(n) != 0) { nicht("as?"c, n); }
     var x: int64 := werte(c0(n));
     var von: int64 := gTyp;
+    if (gSig == LR_SIG_THROW) { return 0; }
     var nach: int64 := typVon(c1(n));
+    // pchar <-> Ganzzahl: der Zeigerwert bleibt (`0 as pchar`, `s as int64`)
+    if ((von == LR_TY_STR && nach == LR_TY_I64) || (istGanz(von) && nach == LR_TY_STR)) { gTyp := nach; return x; }
+    if (von == LR_TY_STR && nach == LR_TY_STR) { return x; }
     if (!(istGanz(von) || von == LR_TY_BOOL) || !(istGanz(nach) || nach == LR_TY_BOOL)) { nicht("Umwandlung"c, n); }
     gTyp := nach;
     return kuerze(x, nach);
@@ -627,8 +1115,108 @@ fn werte(n: int64): int64 {
 
 fn bedingung(n: int64): bool {
   var v: int64 := werte(n);
+  if (gSig == LR_SIG_THROW) { return false; }
   if (gTyp != LR_TY_BOOL && !istGanz(gTyp)) { nicht("Bedingung dieses Typs"c, n); }
   return v != 0;
+}
+
+// ── defer ────────────────────────────────────────────────────────────────
+fn meldeDefer(n: int64) {
+  var st: int64 := c0(n);
+  if (st < 0 || art(st) != NK_EXPR_STMT) { nicht("defer mit anderer Anweisung als einem Aufruf"c, n); }
+  var call: int64 := c0(st);
+  if (art(call) != NK_CALL || iv(call) != 0) { nicht("defer mit anderem Ausdruck als einem Aufruf"c, n); }
+  if (dfAnz >= LR_MAXDEFER) { nicht("zu viele angemeldete defer"c, n); }
+  dfStmt[dfAnz] := st;
+  dfErst[dfAnz] := vorAnz;
+  var a: int64 := c0(call);
+  var z: int64 := 0;
+  while (a >= 0) {
+    if (vorAnz >= 4096 || z >= LR_MAXVORAB) { nicht("zu viele Argumente in defer"c, n); }
+    if (art(a) == NK_NAMED_ARG) { nicht("benanntes Argument in defer"c, n); }
+    vorW[vorAnz] := werte(a);
+    if (gSig == LR_SIG_THROW) { return; }
+    vorT[vorAnz] := gTyp;
+    vorN[vorAnz] := a;
+    vorAnz := vorAnz + 1;
+    z := z + 1;
+    a := nachf(a);
+  }
+  dfZahl[dfAnz] := z;
+  dfAnz := dfAnz + 1;
+}
+
+// Angemeldete defer ab Marke rueckwaerts ausfuehren. Ergebnis, Signal und
+// Ausdruckstyp der laufenden Funktion bleiben unberuehrt.
+fn laufeDefer(marke: int64) {
+  var altSig: int64 := gSig;
+  var altRet: int64 := gRet;
+  var altTyp: int64 := gTyp;
+  var altRetTyp: int64 := gRetTyp;
+  gSig := 0;
+  while (dfAnz > marke) {
+    dfAnz := dfAnz - 1;
+    var i: int64 := dfAnz;
+    var j: int64 := 0;
+    tabAnz := dfZahl[i];
+    while (j < tabAnz) {
+      tabN[j] := vorN[dfErst[i] + j];
+      tabW[j] := vorW[dfErst[i] + j];
+      tabT[j] := vorT[dfErst[i] + j];
+      j := j + 1;
+    }
+    vorAnz := dfErst[i];
+    fuehre(dfStmt[i]);
+    tabAnz := 0;
+    if (gSig != 0) { nicht("break/continue/return im angemeldeten Aufruf"c, dfStmt[i]); }
+  }
+  gSig := altSig;
+  gRet := altRet;
+  gTyp := altTyp;
+  gRetTyp := altRetTyp;
+}
+
+// ── Ausnahmen ────────────────────────────────────────────────────────────
+// throw setzt das Signal LR_SIG_THROW; jede Auswertung liefert dann nur noch 0,
+// jede Anweisungsfolge bricht ab, bis ein try das Signal loest.
+fn wirf(n: int64) {
+  var v: int64 := werte(c0(n));
+  if (gSig == LR_SIG_THROW) { return; }
+  if (!istGanz(gTyp)) { nicht("throw ohne Ganzzahl"c, n); }
+  // ebnf.md §12 DeferStmt: defer der durchlaufenen Rahmen laufen nicht -- ob sie
+  // hier gemeint sind, laesst sich nicht aus dem Rahmen allein ablesen
+  if (dfAnz > 0) { nicht("throw bei angemeldetem defer"c, n); }
+  gWurf := v;
+  gSig := LR_SIG_THROW;
+}
+
+fn versuche(n: int64) {
+  var cl: int64 := c1(n);
+  if (cl >= 0 && nachf(cl) >= 0) { nicht("mehrere catch-Klauseln (Typfilter)"c, n); }
+  if (cl >= 0 && c1(cl) >= 0) {
+    var ct: int64 := c1(cl);
+    if (art(ct) != NK_TYPE_NAME || iv(ct) != 0 || !istName(ct, "int64"c)) { nicht("catch mit anderem Typ als int64"c, ct); }
+  }
+  fuehre(c0(n));
+  if (gSig == LR_SIG_THROW && cl >= 0) {
+    var w: int64 := gWurf;
+    gSig := 0;
+    var marke: int64 := symAnz;
+    if (sl(cl) > 0) { neuSym(sv(cl), sl(cl), LR_TY_I64, w, 0); }
+    fuehre(c0(cl));
+    symAnz := marke;
+  }
+  if (c2(n) >= 0) {
+    // ebnf.md §12: auf den IR-Zielen werden return/break/continue aus einem try
+    // mit finally laut abgewiesen; was x86-64 daraus macht, ist nicht festgelegt
+    if (gSig == LR_SIG_BREAK || gSig == LR_SIG_CONT || gSig == LR_SIG_RET) { nicht("return/break/continue aus try mit finally"c, n); }
+    var altSig: int64 := gSig;
+    var altW: int64 := gWurf;
+    gSig := 0;
+    fuehre(c2(n));
+    if (gSig == 0) { gSig := altSig; gWurf := altW; }
+    else if (gSig != LR_SIG_THROW) { nicht("return/break/continue aus finally"c, n); }
+  }
 }
 
 // ── Anweisungen ──────────────────────────────────────────────────────────
@@ -643,7 +1231,8 @@ fn deklariere(n: int64) {
   var ini: int64 := c1(n);
   if (ini < 0) {
     if (t == 0) { nicht("Variable ohne Typ und Startwert"c, n); }
-    w := nullWert(t);
+    if (tyKind[t] == LR_K_KLASSE && iv(c0(n)) == 1) { w := 0; }
+    else { w := nullWert(t); }
   } else if (art(ini) == NK_ARRAY_LIT) {
     if (t == 0 || tyKind[t] != LR_K_FELD || iv(ini) != 0) { nicht("Feldliteral"c, n); }
     w := nullWert(t);
@@ -652,6 +1241,7 @@ fn deklariere(n: int64) {
     while (e >= 0) {
       if (i >= tyLen[t]) { nicht("Feldliteral zu lang"c, n); }
       var ev: int64 := werte(e);
+      if (gSig == LR_SIG_THROW) { return; }
       poke64(w + i * 8, anpassen(ev, gTyp, tyElem[t], e));
       e := nachf(e);
       i := i + 1;
@@ -659,6 +1249,7 @@ fn deklariere(n: int64) {
     if (i != tyLen[t]) { nicht("Feldliteral kuerzer als das Feld"c, n); }
   } else {
     var v: int64 := werte(ini);
+    if (gSig == LR_SIG_THROW) { return; }
     if (t == 0) {
       t := gTyp;
       if (tyKind[t] == LR_K_FELD) { nicht("Feld ohne Typangabe"c, n); }
@@ -680,8 +1271,15 @@ fn zuweisen(n: int64) {
   }
   var v: int64 := werte(quelle);
   var tv: int64 := gTyp;
+  if (gSig == LR_SIG_THROW) { return; }
   var p: int64 := platz(ziel);
+  if (gSig == LR_SIG_THROW) { return; }
   if (art(ziel) == NK_IDENT && symRO[suche(ziel)] != 0) { nicht("Zuweisung an schreibgeschuetzte Variable"c, n); }
+  if (gPlatzByte != 0) {
+    if (!istGanz(tv)) { nicht("Byte-Zuweisung ohne Ganzzahl"c, n); }
+    poke8(p, v & 255);
+    return;
+  }
   poke64(p, anpassen(v, tv, gPlatzTyp, n));
 }
 
@@ -689,7 +1287,7 @@ fn zuweisen(n: int64) {
 fn rumpfEnde(): bool {
   if (gSig == LR_SIG_BREAK) { gSig := 0; return true; }
   if (gSig == LR_SIG_CONT) { gSig := 0; return false; }
-  return gSig == LR_SIG_RET;
+  return gSig == LR_SIG_RET || gSig == LR_SIG_THROW;
 }
 
 // Ob ebnf.md die obere Grenze einmal oder je Durchlauf auswertet, ist offen:
@@ -705,6 +1303,7 @@ fn hatAufruf(n: int64): bool {
 
 fn zaehlschleife(n: int64) {
   var anfang: int64 := werte(c0(n));
+  if (gSig == LR_SIG_THROW) { return; }
   if (!istGanz(gTyp)) { nicht("Schleifengrenze"c, n); }
   var marke: int64 := symAnz;
   var s: int64 := symAnz;
@@ -722,8 +1321,10 @@ fn zaehlschleife(n: int64) {
   }
   if (hatAufruf(c1(n))) { nicht("Aufruf in der Schleifengrenze"c, n); }
   var ersteGrenze: int64 := werte(c1(n));
+  if (gSig == LR_SIG_THROW) { symAnz := marke; return; }
   while (true) {
     var g: int64 := werte(c1(n));
+    if (gSig == LR_SIG_THROW) { break; }
     if (g != ersteGrenze) { nicht("Schleifengrenze aendert sich im Lauf"c, n); }
     var i: int64 := peek64(symWert + s * 8);
     if (excl) { if (i >= g) { break; } }
@@ -743,6 +1344,7 @@ fn zaehlschleife(n: int64) {
 
 fn schalter(n: int64) {
   var v: int64 := werte(c0(n));
+  if (gSig == LR_SIG_THROW) { return; }
   if (!istGanz(gTyp)) { nicht("switch ohne Ganzzahl"c, n); }
   var f: int64 := c1(n);
   var sonst: int64 := -1;
@@ -751,6 +1353,7 @@ fn schalter(n: int64) {
     if (iv(f) != 0) { sonst := f; }
     else {
       var w: int64 := werte(c0(f));
+      if (gSig == LR_SIG_THROW) { return; }
       if (w == v) { treffer := f; }
     }
     f := nachf(f);
@@ -767,16 +1370,23 @@ fn fuehre(n: int64) {
   var k: int64 := art(n);
   if (k == NK_BLOCK) {
     var marke: int64 := symAnz;
+    var dmarke: int64 := dfAnz;
     var s: int64 := c0(n);
     while (s >= 0 && gSig == 0) { fuehre(s); s := nachf(s); }
+    if (dfAnz > dmarke) { laufeDefer(dmarke); }
     symAnz := marke;
     return;
   }
+  if (k == NK_DEFER) { meldeDefer(n); return; }
+  if (k == NK_THROW) { wirf(n); return; }
+  if (k == NK_TRY) { versuche(n); return; }
   if (k == NK_VAR_DECL || k == NK_CON_DECL) { deklariere(n); return; }
   if (k == NK_ASSIGN) { zuweisen(n); return; }
   if (k == NK_EXPR_STMT) { werte(c0(n)); return; }
   if (k == NK_IF) {
-    if (bedingung(c0(n))) { fuehre(c1(n)); } else { fuehre(c2(n)); }
+    var cond: bool := bedingung(c0(n));
+    if (gSig == LR_SIG_THROW) { return; }
+    if (cond) { fuehre(c1(n)); } else { fuehre(c2(n)); }
     return;
   }
   if (k == NK_WHILE) {
@@ -801,6 +1411,7 @@ fn fuehre(n: int64) {
     var m: int64 := symAnz;
     var ini: int64 := c0(n);
     var a: int64 := werte(c1(ini));
+    if (gSig == LR_SIG_THROW) { return; }
     if (!istGanz(gTyp)) { nicht("Schleifenstart"c, n); }
     neuSym(sv(ini), sl(ini), LR_TY_I64, a, 0);
     while (true) {
@@ -819,6 +1430,7 @@ fn fuehre(n: int64) {
     gRet := 0;
     if (c0(n) >= 0) {
       var v: int64 := werte(c0(n));
+      if (gSig == LR_SIG_THROW) { return; }
       if (gRetTyp == LR_TY_VOID) { nicht("return mit Wert ohne Rueckgabetyp"c, n); }
       gRet := anpassen(v, gTyp, gRetTyp, n);
     }
@@ -826,12 +1438,16 @@ fn fuehre(n: int64) {
     return;
   }
   if (k == NK_ASSERT) {
-    if (!bedingung(c0(n))) { abbruch("assertion failed\n"c); }
+    var ok: bool := bedingung(c0(n));
+    if (gSig == LR_SIG_THROW) { return; }
+    if (!ok) { abbruch("assertion failed\n"c); }
     return;
   }
   if (k == NK_PANIC) {
     var t: int64 := werte(c0(n));
+    if (gSig == LR_SIG_THROW) { return; }
     if (gTyp != LR_TY_STR) { nicht("panic ohne Zeichenkette"c, n); }
+    zeigerOk(t, n);
     abbruch(t as pchar);
   }
   nicht("Anweisung"c, n);
@@ -847,12 +1463,13 @@ fn lade(kopf: int64) {
       if (fnAnz >= LR_MAXFN) { nicht("zu viele Funktionen"c, n); }
       fnKnoten[fnAnz] := n;
       fnAnz := fnAnz + 1;
-    } else if (k == NK_STRUCT_DECL || (k == NK_TYPE_DECL && iv(n) == STRUCT_FLAG_ISSTRUCT && c1(n) < 0 && c0(n) >= 0 && art(c0(n)) == NK_FIELD_DECL)) {
+    } else if (k == NK_STRUCT_DECL || (k == NK_TYPE_DECL && iv(n) == STRUCT_FLAG_ISSTRUCT && c1(n) < 0 && c0(n) >= 0 && art(c0(n)) == NK_FIELD_DECL)
+              || (k == NK_TYPE_DECL && (iv(n) >> 1) == 0 && c3(n) < 0 && (c0(n) < 0 || art(c0(n)) == NK_FIELD_DECL))) {
       if (tdAnz >= 512) { nicht("zu viele Structs"c, n); }
       tdKnoten[tdAnz] := n;
       tdTyp[tdAnz] := 0;
       tdAnz := tdAnz + 1;
-    } else if (k != NK_VAR_DECL && k != NK_CON_DECL) {
+    } else if (k != NK_VAR_DECL && k != NK_CON_DECL && k != NK_IMPORT) {
       nicht("Deklaration auf Modulebene"c, n);
     }
     n := nachf(n);
@@ -863,7 +1480,7 @@ fn lade(kopf: int64) {
       // berechnete Startwerte globaler Variablen sind nicht festgelegt (#1164)
       var ini: int64 := c1(n);
       if (ini >= 0 && art(ini) == NK_UNOP && iv(ini) == TK_MINUS) { ini := c0(ini); }
-      if (ini >= 0 && art(ini) != NK_LIT_INT && art(ini) != NK_LIT_BOOL && art(ini) != NK_LIT_CHAR) { nicht("globaler Startwert ohne Literal"c, n); }
+      if (ini >= 0 && art(ini) != NK_LIT_INT && art(ini) != NK_LIT_STR && art(ini) != NK_LIT_BOOL && art(ini) != NK_LIT_CHAR) { nicht("globaler Startwert ohne Literal"c, n); }
       deklariere(n);
       symGlobal := symAnz;
     }
@@ -872,12 +1489,91 @@ fn lade(kopf: int64) {
   symBasis := symAnz;
 }
 
+// Zielkonstanten fuer sema (@if): x86-64 Linux ohne CPU-Merkmale. Dieselbe Liste wie
+// injectSystemConstants in lyxc.lyx -- die beiden muessen uebereinstimmen.
+fn zielKonstanten(sema: Sema) {
+  sema.InjectConInt("ARCH_X86_64"c, 1);
+  sema.InjectConInt("ARCH_ARM64"c, 2);
+  sema.InjectConInt("ARCH_RISCV64"c, 3);
+  sema.InjectConInt("ARCH_ARM_CM"c, 4);
+  sema.InjectConInt("OS_LINUX"c, 1);
+  sema.InjectConInt("OS_MACOS"c, 2);
+  sema.InjectConInt("OS_WINDOWS"c, 3);
+  sema.InjectConInt("OS_BARE"c, 4);
+  sema.InjectConInt("OS_LYXOS"c, 5);
+  sema.InjectConInt("ARCH_XTENSA"c, 5);
+  sema.InjectConInt("OS_WASM"c, 6);
+  sema.InjectConInt("ARCH_WASM32"c, 6);
+  sema.InjectConInt("TARGET_ARCH"c, 1);
+  sema.InjectConInt("TARGET_OS"c, 1);
+  sema.InjectConBool("TARGET_IS_X86_64"c, true);
+  sema.InjectConBool("TARGET_IS_ARM64"c, false);
+  sema.InjectConBool("TARGET_IS_RISCV64"c, false);
+  sema.InjectConBool("TARGET_IS_ARM_CM"c, false);
+  sema.InjectConBool("TARGET_LINUX"c, true);
+  sema.InjectConBool("TARGET_MACOS"c, false);
+  sema.InjectConBool("TARGET_WINDOWS"c, false);
+  sema.InjectConBool("TARGET_BARE"c, false);
+  sema.InjectConBool("TARGET_LYXOS"c, false);
+  sema.InjectConInt("TARGET_CPU_MASKE"c, 0);
+  sema.InjectConInt("TARGET_ARENA_CHUNK"c, 268435456);
+  sema.InjectConBool("TARGET_HAS_CRC"c, false);
+  sema.InjectConBool("TARGET_HAS_AES"c, false);
+  sema.InjectConBool("TARGET_HAS_PMULL"c, false);
+  sema.InjectConBool("TARGET_HAS_SHA2"c, false);
+  sema.InjectConBool("TARGET_HAS_SHA512"c, false);
+  sema.InjectConBool("TARGET_HAS_DOTPROD"c, false);
+  sema.InjectConBool("TARGET_HAS_I8MM"c, false);
+  sema.InjectConBool("TARGET_HAS_BF16"c, false);
+  sema.InjectConBool("TARGET_HAS_SVE"c, false);
+  sema.InjectConBool("TARGET_HAS_ZBA"c, false);
+  sema.InjectConBool("TARGET_HAS_ZBB"c, false);
+  sema.InjectConBool("TARGET_HAS_ZBS"c, false);
+  sema.InjectConBool("TARGET_HAS_ZBC"c, false);
+  sema.InjectConBool("TARGET_HAS_ZBKB"c, false);
+  sema.InjectConBool("TARGET_HAS_ZBKC"c, false);
+  sema.InjectConBool("TARGET_HAS_ZBKX"c, false);
+  sema.InjectConBool("TARGET_HAS_ZKND"c, false);
+  sema.InjectConBool("TARGET_HAS_ZKNE"c, false);
+  sema.InjectConBool("TARGET_HAS_ZKNH"c, false);
+  sema.InjectConBool("TARGET_IS_XTENSA"c, false);
+}
+
+// Verzeichnisteil eines Pfads (ohne letzten Schraegstrich); "." wenn keiner da ist
+fn verzeichnis(pfad: pchar): pchar {
+  var l: int64 := StrLen(pfad);
+  var i: int64 := l - 1;
+  while (i >= 0 && peek8(pfad as int64 + i) != 47) { i := i - 1; }
+  if (i < 0) { return "."c; }
+  if (i == 0) { return "/"c; }
+  var p: int64 := roh(i + 1);
+  kopiereBytes(pfad as int64, p, i);
+  return p as pchar;
+}
+// Wurzel der Standardbibliothek: von der Quelle aufwaerts das erste Verzeichnis
+// mit std/alloc.lyx (ohne --std-path=)
+fn stdWurzel(datei: pchar): pchar {
+  var d: pchar := verzeichnis(datei);
+  var z: int64 := 0;
+  while (z < 32) {
+    var probe: pchar := StrConcat(d, "/std/alloc.lyx"c);
+    var fdp: int64 := open(probe, 0, 0);
+    if (fdp >= 0) { close(fdp); return d; }
+    if (StrLen(d) <= 1) { return "."c; }
+    d := verzeichnis(d);
+    z := z + 1;
+  }
+  return "."c;
+}
+
 fn main(argc: int64, argv: pchar): int64 {
   var datei: pchar := 0 as pchar;
   var i: int64 := 1;
   while (i < argc) {
     var a: pchar := peek64(argv + i * 8) as pchar;
     if (gleich(a as int64, StrLen(a), "--runtime-checks"c as int64, 16)) { rtChecks := 1; }
+    else if (gleich(a as int64, StrLen(a), "--sema-meldungen"c as int64, 16)) { semaLaut := 1; }
+    else if (StrLen(a) > 11 && gleich(a as int64, 11, "--std-path="c as int64, 11)) { stdPfad := (a as int64 + 11) as pchar; }
     else { datei := a; }
     i := i + 1;
   }
@@ -895,7 +1591,12 @@ fn main(argc: int64, argv: pchar): int64 {
   // Importe gehoeren nicht zu Stufe 1 -- vor sema, die sie sonst laedt
   var d: int64 := wurzel;
   while (d >= 0) {
-    if (art(d) == NK_IMPORT) { nicht("import"c, d); }
+    if (art(d) == NK_IMPORT) {
+      // std.alloc wird nicht ausgefuehrt, sondern als Vertrag umgesetzt: alloc/free
+      // (die Unit selbst: Pool, Sperren, mmap). Jede andere Unit bleibt rc 120.
+      if (istName(d, "std.alloc"c) && c0(d) < 0 && c1(d) < 0 && c3(d) < 0) { gAllocImport := 1; }
+      else { nicht("import"c, d); }
+    }
     d := nachf(d);
   }
 
@@ -903,6 +1604,10 @@ fn main(argc: int64, argv: pchar): int64 {
   var qlen: int64 := StrLen(quelle);
   sema.Init(quelle, qlen, parser.nodes, parser.nodeCount, parser.toks);
   sema.SetMuTab(parser.muTab, parser.muCount);
+  sema.includePath := verzeichnis(datei) as int64;
+  if (stdPfad == 0 as pchar) { stdPfad := stdWurzel(datei); }
+  sema.stdPath := stdPfad as int64;
+  zielKonstanten(sema);
   sema.gtRoot := parser;
   sema.gtRootAktiv := 1;
   // Hinweise und Fehler von sema gehoeren nicht in die Ausgabe des Programms
@@ -910,8 +1615,7 @@ fn main(argc: int64, argv: pchar): int64 {
   var altOut: int64 := sys_dup(1);
   var altErr: int64 := sys_dup(2);
   var nul: int64 := open("/dev/null"c, 1, 0);
-  sys_dup2(nul, 1);
-  sys_dup2(nul, 2);
+  if (semaLaut == 0) { sys_dup2(nul, 1); sys_dup2(nul, 2); }
   var semaRc: int64 := sema.Check(wurzel);
   sys_dup2(altOut, 1);
   sys_dup2(altErr, 2);
@@ -921,9 +1625,10 @@ fn main(argc: int64, argv: pchar): int64 {
   if (semaRc != 0) { frontendAb(); }
   nodes := parser.nodes;
 
-  // Typtabelle: die festen Skalare belegen 0..12
-  tyAnz := 13;
+  // Typtabelle: die festen Skalare belegen 0..13
+  tyAnz := 14;
   symWert := alloc(LR_MAXSYM * 8);
+  gDummy := alloc(16);
   lade(wurzel);
   var j: int64 := 0;
   while (j < fnAnz) {
@@ -933,6 +1638,8 @@ fn main(argc: int64, argv: pchar): int64 {
       gRetTyp := LR_TY_I64;
       gSig := 0;
       fuehre(c2(f));
+      // unbehandelter throw: rc 1, keine Meldung (ebnf.md §12 ThrowStmt)
+      if (gSig == LR_SIG_THROW) { exit(1); }
       exit(gRet & 255);
     }
     j := j + 1;
