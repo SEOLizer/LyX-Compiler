@@ -152,7 +152,21 @@ angemeldetem `defer`.
 
 Nicht umgesetzt (rc 120): generische Methoden, Aufruf ohne Typargumente.
 
-`alloc` und `free` sind keine Builtins, sondern Funktionen aus `std.alloc`; sie
-folgen mit dem Schritt "Module". `==` auf `pchar` bleibt rc 120: keine Quelle
-legt fest, ob Zeiger oder Inhalt verglichen werden.
+| 6 Module, Teil 1 | `import std.alloc;`: `alloc`/`free` als Vertrag, nicht als ausgeführter Unit-Text (die Unit hat Pool, Sperren, `mmap`); sema bekommt die Zielkonstanten für x86-64 Linux (`zielKonstanten`, dieselbe Liste wie `injectSystemConstants` in `lyxc.lyx`) und die Pfade der Quelle | 79 |
+
+`alloc` liefert nullgefüllten Speicher; `free` gibt nichts zurück und prüft
+nichts. Jede andere Unit bleibt rc 120.
+
+`==` auf `pchar` bleibt rc 120: keine Quelle legt fest, ob Zeiger oder Inhalt
+verglichen werden.
+
+### Rest von Stufe 2 (Stand dieses Commits)
+
+| Rest | Dateien im Korpus, die daran hängen (Erstes Hindernis je Datei) |
+|---|---|
+| `f64`/`f32` | 10 Dateien nennen die Typen; Rechenweg (Gleitkommaarithmetik ohne Codegen-Routine) und Ausgabeformat fehlen |
+| Module: Units des Bestands (`tests.lyx.data.*`, `data.core`, `tests.lyx.precompiled.myunit`) | 12 |
+| Module: Units der stdlib außer `std.alloc` (`std.ml`, `std.fs`, `std.io`, `std.crypto.*`, ...) | rund 45 |
+| dynamische und mehrdimensionale Felder (`T[]`, Knotenart 61) | 10 |
+| Enums, Interfaces, `@energy`, `volatile`, Mengen/Abbildungen | je 1 bis 4 |
 

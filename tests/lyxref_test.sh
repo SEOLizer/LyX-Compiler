@@ -19,7 +19,7 @@ lyxref_bauen "$TMP/x86" || exit 1
 lyxref_bauen "$TMP/arm64" --target=arm64 || exit 1
 # Mindestzahl ausgefuehrter Korpusprogramme: ein Interpreter, der alles
 # abweist, waere sonst gruen.
-MINDEST=29
+MINDEST=30
 
 # lauf ZIEL PROGRAMM [Schalter] -> $TMP/out, $TMP/err, rc
 lauf() {
@@ -52,6 +52,7 @@ fall() {
   else no "$name: rc=$rc (Soll $soll) $(head -c 200 "$TMP/err")"; fi
 }
 M='lyxref: nicht unterstuetzt'
+fall "import einer anderen Unit" 120 "$M: import" 'import std.io; fn main(): int64 { return 0; }'
 fall "Klasse ohne Startwert" 120 "$M: Klasse ohne Startwert" 'type K = class { a: int64; }; fn main(): int64 { var k: K; return 0; }'
 fall "Klasse mit implements" 120 "$M" 'type I = interface { fn F(): int64; }; type K = class implements I { fn F(): int64 { return 1; } }; fn main(): int64 { return 0; }'
 fall "f64" 120 "$M" 'fn main(): int64 { var x: f64 := 1.5; return 0; }'
