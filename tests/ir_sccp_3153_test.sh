@@ -8,8 +8,8 @@
 #   * am Abzug `--dump-ir=nach` (arm64, lyxos, wasm32): Befehle je Opcode;
 #   * der WERT unter qemu (arm64, riscv64), -O2 gegen -O0.
 #
-# Auf x86-64 gibt es hier nichts zu messen: dort entsteht das Erzeugnis aus dem
-# AST und erreicht Stage 6 nie (#3144). Der Test behauptet es auch nicht.
+# x86-64 entsteht aus dem AST und erreicht Stage 6 nie (#3144). Die dortigen
+# Faelle (#3852) misst tests/x86_sccp_licm_3852_test.sh.
 #
 # BEIDE SEITEN (#1823): neben dem, was verschwinden muss, steht, was bleiben
 # muss -- dieselbe Funktion mit `mode` als PARAMETER behaelt Vergleich und beide
