@@ -463,7 +463,10 @@ CriticalAttr        = "@critical" ;
 
 WcetAttr            = "@wcet" "(" IntLiteral ")" ;   (* Iterationen, 1..16777215.
    #3577: nur als Funktions- oder Methodenattribut (FuncAttr). Als Anweisung
-   oder vor einer Schleife meldet der Uebersetzer `undefined function 'wcet'`. *)
+   oder vor einer Schleife meldet der Uebersetzer `undefined function 'wcet'`.
+   #4033: ein Aufruf ueber einen Funktionszeiger ist nicht nachweisbar --
+   Parameter, lokale oder Modulvariable, `o.name()` mit einem Feld `name` mit
+   Funktionstyp (in irgendeiner Unit des Laufs) und `tab[i]()`. *)
 
 StackLimitAttr      = "@stack_limit" "(" IntLiteral ")" ;   (* Bytes, 1..16777215 *)
 

@@ -89,8 +89,8 @@ if [ "$zeilen" = "4 9 " ]; then ok "decodedline: helfer.lyx mit Zeilen 4 9"; els
 # 3. gdb: genau eine Fundstelle je Funktion
 if command -v gdb >/dev/null 2>&1; then
   g="$(timeout 60 gdb -batch -nx -ex 'break Verdopple' -ex 'break Dreifach' -ex 'info breakpoints' ./haupt 2>&1)"
-  if echo "$g" | grep -q 'in Verdopple at helfer.lyx:4' && echo "$g" | grep -q 'in Dreifach at helfer.lyx:9' \
-     && ! echo "$g" | grep -qE '^[0-9]+\.[0-9]+ '; then
+  if echo "$g" | grep >/dev/null -c 'in Verdopple at helfer.lyx:4' && echo "$g" | grep >/dev/null -c 'in Dreifach at helfer.lyx:9' \
+     && ! echo "$g" | grep >/dev/null -cE '^[0-9]+\.[0-9]+ '; then
     ok "gdb: Verdopple/Dreifach je eine Fundstelle in helfer.lyx"
   else
     nok "gdb: $(echo "$g" | grep -E 'Haltepunkt|in (Verdopple|Dreifach)|^[0-9]+\.[0-9]+ ' | head -6 | tr '\n' ' ')"

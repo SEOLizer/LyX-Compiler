@@ -99,6 +99,7 @@ pub type WcetCheck = class {
   wcFailed:    int64;   // 1, sobald etwas gemeldet wurde
   wcCurName:   int64;   // Name der gerade geprueften Funktion (Quelltext-Offset)
   wcCurLen:    int64;
+  wcCurFn:     int64;   // #4033: Knoten der gerade geprueften Funktion
   // Ergebnis von wc_constInt/wc_findInit: ein eigener Rueckgabewert reicht
   // nicht, weil 0 ein gueltiger konstanter Wert ist.
   wcConstVal:  int64;
@@ -450,6 +451,92 @@ pub type WcetCheck = class {
     return 0;
   }
 
+  // #4033: Traegt der Teilbaum eine Deklaration (Parameter/var/con) dieses Namens?
+  fn wc_dekl(x: int64, off: int64, len: int64): int64 {
+    while (x >= 0) {
+      var k: int64 := self.wc_kind(x);
+      if ((k == NK_PARAM || k == NK_VAR_DECL || k == NK_CON_DECL)
+          && self.wc_nameEq(self.wc_soff(x), self.wc_slen(x), off, len) != 0) { return 1; }
+      if (self.wc_dekl(self.wc_c0(x), off, len) != 0 || self.wc_dekl(self.wc_c1(x), off, len) != 0
+          || self.wc_dekl(self.wc_c2(x), off, len) != 0 || self.wc_dekl(self.wc_c3(x), off, len) != 0) { return 1; }
+      x := self.wc_next(x);
+    }
+    return 0;
+  }
+
+  fn wc_fremdName(src: int64, f: int64, off: int64, len: int64): int64 {
+    if (peek64(f + WC_OFF_SLEN) != len) { return 0; }
+    var k: int64 := 0;
+    while (k < len) {
+      if (peek8(src + peek64(f + WC_OFF_SVAL) + k) != peek8(self.wcSrc + off + k)) { return 0; }
+      k := k + 1;
+    }
+    return 1;
+  }
+
+  // #4033: Ist der gerufene Name ein WERT (Funktionszeiger)? Dann steht das
+  // Ziel erst zur Laufzeit fest, und eine gleichnamige Funktion mit @wcet darf
+  // nicht fuer ihn buergen. Freier Aufruf: Parameter/Local der Funktion oder
+  // Modulvariable. `o.name()`: ein Feld dieses Namens mit Funktionstyp.
+  fn wc_istZeiger(off: int64, len: int64, methode: int64): int64 {
+    if (methode == 0) {
+      var p: int64 := self.wcCurFn;
+      if (self.wc_dekl(self.wc_c0(p), off, len) != 0 || self.wc_dekl(self.wc_c1(p), off, len) != 0
+          || self.wc_dekl(self.wc_c2(p), off, len) != 0) { return 1; }
+    }
+    var u: int64 := 0;
+    while (u < wcUnitN) {
+      var nodes: int64 := peek64(wcUnits + u * 24);
+      var src: int64 := peek64(wcUnits + u * 24 + 8);
+      var d: int64 := peek64(wcUnits + u * 24 + 16);
+      u := u + 1;
+      while (d >= 0) {
+        var b: int64 := nodes + d * WC_NODE_SIZE;
+        if (methode == 0) {
+          if (peek64(b) == NK_VAR_DECL && (nodes == self.wcNodes || peek64(b + NODE_OFF_ISPUB) != 0)
+              && self.wc_fremdName(src, b, off, len) != 0) { return 1; }
+        } else if (peek64(b) == NK_TYPE_DECL) {
+          var m: int64 := peek64(b + WC_OFF_C0);
+          while (m >= 0) {
+            var f: int64 := nodes + m * WC_NODE_SIZE;
+            if (peek64(f) != NK_FIELD_DECL) { break; }
+            if (self.wc_fremdName(src, f, off, len) != 0
+                && self.wc_istFnTyp(nodes, src, peek64(f + WC_OFF_C0)) != 0) { return 1; }
+            m := peek64(f + WC_OFF_NEXT);
+          }
+        }
+        d := peek64(b + WC_OFF_NEXT);
+      }
+    }
+    return 0;
+  }
+
+  // `fn(..)`/`closure(..)` direkt oder ueber `type F = fn(..)` irgendeiner Unit.
+  fn wc_istFnTyp(nodes: int64, src: int64, t: int64): int64 {
+    if (t < 0) { return 0; }
+    var n: int64 := nodes + t * WC_NODE_SIZE;
+    if (peek64(n) == NK_FN_PTR) { return 1; }
+    var len: int64 := peek64(n + WC_OFF_SLEN);
+    var u: int64 := 0;
+    while (u < wcUnitN) {
+      var an: int64 := peek64(wcUnits + u * 24);
+      var asrc: int64 := peek64(wcUnits + u * 24 + 8);
+      var d: int64 := peek64(wcUnits + u * 24 + 16);
+      u := u + 1;
+      while (d >= 0) {
+        var b: int64 := an + d * WC_NODE_SIZE;
+        if (peek64(b) == NK_TYPE_DECL && peek64(b + WC_OFF_SLEN) == len && peek64(b + WC_OFF_C0) >= 0
+            && peek64(an + peek64(b + WC_OFF_C0) * WC_NODE_SIZE) == NK_FN_PTR) {
+          var k: int64 := 0;
+          while (k < len && peek8(asrc + peek64(b + WC_OFF_SVAL) + k) == peek8(src + peek64(n + WC_OFF_SVAL) + k)) { k := k + 1; }
+          if (k == len) { return 1; }
+        }
+        d := peek64(b + WC_OFF_NEXT);
+      }
+    }
+    return 0;
+  }
+
   fn wc_callCost(ni: int64): int64 {
     var off: int64 := self.wc_soff(ni);
     var len: int64 := self.wc_slen(ni);
@@ -461,6 +548,13 @@ pub type WcetCheck = class {
     var istMethode: int64 := 0;
     if (self.wc_ival(ni) == 1 || self.wc_ival(ni) == 3) {
       erst := WC_ART_METHODE; dann := WC_ART_FREI; istMethode := 1;
+    }
+    if (self.wc_istZeiger(off, len, istMethode) != 0) {
+      self.wc_err();
+      EPrintStr("@wcet ist nicht nachweisbar -- indirekter Aufruf ueber `"c);
+      sys_write(2, (self.wcSrc as int64) + off, len);
+      EPrintStrLn("`, das Ziel steht erst zur Laufzeit fest"c);
+      return WC_UNPROVABLE;
     }
     var b: int64 := self.wc_maxBound(off, len, erst);
     if (b < 0) { b := self.wc_maxBound(off, len, dann); }
@@ -612,6 +706,10 @@ pub type WcetCheck = class {
       self.wc_unprovable("add/remove auf einem Set haben keine Schranke"c);
       return WC_UNPROVABLE;
     }
+    if (k == NK_CALL_PTR) {   // #4033: `tab[i](..)` zaehlte bis hierher als kostenlos
+      self.wc_unprovable("ein Aufruf ueber einen berechneten Funktionszeiger hat keine Schranke"c);
+      return WC_UNPROVABLE;
+    }
     if (k == NK_CALL) {
       var c: int64 := self.wc_callCost(ni);
       if (c == WC_UNPROVABLE) { return WC_UNPROVABLE; }
@@ -708,6 +806,7 @@ pub type WcetCheck = class {
       if (self.wc_kind(ni) == NK_FUNC_DECL) {
         var bound: int64 := (self.wc_iv(ni) >> ANNO_WCET_SHIFT) & ANNO_WCET_MAX;
         if (bound > 0) {
+          self.wcCurFn := ni;
           self.wcCurName := self.wc_soff(ni);
           self.wcCurLen := self.wc_slen(ni);
           var body: int64 := self.wc_c2(ni);

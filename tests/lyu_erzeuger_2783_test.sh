@@ -71,7 +71,7 @@ fi
 
 # ── 1) Der Vermerk steht drin und nennt DIESEN Compiler
 aus="$( "$LYXC" --unit-info "$T/nur/k.lyu" 2>&1 )"
-if printf '%s' "$aus" | grep -q "Erzeuger: lyxc $VER"; then
+if printf '%s' "$aus" | grep >/dev/null -c "Erzeuger: lyxc $VER"; then
   ok "die .lyu nennt ihren Erzeuger (lyxc $VER)"
 else
   bad "kein Erzeugervermerk: '$(printf '%s' "$aus" | grep -i erzeuger | head -1)'"
@@ -88,7 +88,7 @@ else
   rcInfo=$?
   if [ "$rcInfo" -ne 0 ] || [ -z "$ausLeer" ]; then
     bad "Anzeige lieferte nichts (--unit-info rc=$rcInfo): '$(printf '%s' "$ausLeer" | head -1)'"
-  elif printf '%s' "$ausLeer" | grep -q "Erzeuger: lyxc $VER"; then
+  elif printf '%s' "$ausLeer" | grep >/dev/null -c "Erzeuger: lyxc $VER"; then
     ok "auch eine Unit ohne pub-Deklarationen traegt den Vermerk"
   else
     bad "Unit ohne pub-Deklarationen traegt keinen Vermerk"
@@ -120,7 +120,7 @@ open(p,'wb').write(bytes(d))
 print("GEDREHT")
 PY
 aus2="$( "$LYXC" --unit-info "$T/nur/k_alt.lyu" 2>&1 )"
-if printf '%s' "$aus2" | grep -q "Erzeuger: unbekannt"; then
+if printf '%s' "$aus2" | grep >/dev/null -c "Erzeuger: unbekannt"; then
   ok "ohne Vermerk sagt die Anzeige ausdruecklich 'unbekannt'"
 else
   bad "fehlender Vermerk wird nicht benannt: '$(printf '%s' "$aus2" | grep -i erzeuger | head -1)'"
@@ -182,7 +182,7 @@ umschrift="$( python3 "$ROOT/tests/lib/lyu_stempel_setzen.py" "$T/nur/k_fremd.ly
 if [ "$umschrift" != "UMGESCHRIEBEN" ]; then
   bad "der Vermerk liess sich nicht auf einen anderen Stand setzen ($umschrift)"
 else
-  if "$LYXC" --unit-info "$T/nur/k_fremd.lyu" 2>&1 | grep -q "Erzeuger: lyxc 9.9.1ZZ"; then
+  if "$LYXC" --unit-info "$T/nur/k_fremd.lyu" 2>&1 | grep >/dev/null -c "Erzeuger: lyxc 9.9.1ZZ"; then
     ok "ein anderer Erzeugerstand wird als solcher gelesen (9.9.1ZZ)"
   else
     bad "der umgeschriebene Stand wird nicht gelesen"

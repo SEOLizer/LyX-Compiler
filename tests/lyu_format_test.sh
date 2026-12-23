@@ -190,7 +190,7 @@ EOF
 baue x86_64 "$TMP/lyu_x86_64" "$TMP/pv.lyx" "$TMP/pv"
 if [ -f "$TMP/pv" ]; then
   pv="$(lauf x86_64 "$TMP/pv")"; rc=$?
-  if printf '%s' "$pv" | grep -q "TBasis.Art liegt nur als .lyu vor"; then
+  if printf '%s' "$pv" | grep >/dev/null -c "TBasis.Art liegt nur als .lyu vor"; then
     ok "x86: geerbte virtuelle Methode ohne Code meldet sich zur Laufzeit (kein Sprung nach 0)"
   else
     nok "x86: geerbte virtuelle Methode ohne Code: '$pv' rc=$rc"
@@ -257,9 +257,9 @@ done
 
 echo "--- --unit-info nennt Typnamen und Layout ---"
 info="$( cd "$ROOT" && timeout 60 "$LYXC" --unit-info "$TMP/lyu_x86_64/demo/bib.lyu" 2>&1 )"
-if printf '%s\n' "$info" | grep -q "pub fn PunktSumme(p: TPunkt): int64" \
-   && printf '%s\n' "$info" | grep -q "Layout TBasis: Groesse 24, Typwort 1, a@8/8, b@16/8" \
-   && printf '%s\n' "$info" | grep -q "pub virtual fn Art(): int64;"; then
+if printf '%s\n' "$info" | grep >/dev/null -c "pub fn PunktSumme(p: TPunkt): int64" \
+   && printf '%s\n' "$info" | grep >/dev/null -c "Layout TBasis: Groesse 24, Typwort 1, a@8/8, b@16/8" \
+   && printf '%s\n' "$info" | grep >/dev/null -c "pub virtual fn Art(): int64;"; then
   ok "--unit-info: Signatur mit Typnamen (TPunkt statt user), Layout, virtual"
 else
   nok "--unit-info unvollstaendig"; printf '%s\n' "$info" | sed -n '/Deklar/,$p' | head -20
@@ -282,7 +282,7 @@ else
   nok "alte .lyu: Verhalten geaendert ($(grep -m1 -iE 'error' "$TMP/al.log"))"
 fi
 ainfo="$( cd "$ROOT" && timeout 60 "$LYXC" --unit-info "$alt/bib.lyu" 2>&1 )"
-if printf '%s\n' "$ainfo" | grep -qE "fn[[:space:]]+Summe[[:space:]]+int64" && ! printf '%s\n' "$ainfo" | grep -q "Deklarationen"; then
+if printf '%s\n' "$ainfo" | grep >/dev/null -cE "fn[[:space:]]+Summe[[:space:]]+int64" && ! printf '%s\n' "$ainfo" | grep >/dev/null -c "Deklarationen"; then
   ok "alte .lyu: --unit-info liest die Symboltabelle, keine Deklarationen"
 else
   nok "alte .lyu: --unit-info falsch"

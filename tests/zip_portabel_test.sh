@@ -106,7 +106,7 @@ grep -q 'bin/compiler-bau.log' <<<"$(printf '%s\n' "${L[@]}")" \
 
 # ── 2) der Starter traegt die Schalter, und zwar wirksam ─────────────────────
 CMD="$(unzip -p "$Z" 'lyxc-9.9.9T-win64/lyxc.cmd')"
-printf '%s' "$CMD" | tr -d '\n' | grep -q $'\r' \
+printf '%s' "$CMD" | tr -d '\n' | grep >/dev/null -c $'\r' \
   && pr ok "lyxc.cmd hat CRLF-Zeilenenden" \
   || pr fail "lyxc.cmd hat LF statt CRLF"
 C="$(printf '%s' "$CMD" | tr -d '\r')"
@@ -131,7 +131,7 @@ grep -q -- '--target=win64' <<<"$PS" && grep -q 'MyInvocation' <<<"$PS" \
 
 # PORTABEL.txt muss sagen, dass nichts installiert wird — das ist die Zusage
 # des Archivs und nicht Beiwerk.
-unzip -p "$Z" 'lyxc-9.9.9T-win64/PORTABEL.txt' | tr -d '\r' | grep -q 'installiert NICHTS' \
+unzip -p "$Z" 'lyxc-9.9.9T-win64/PORTABEL.txt' | tr -d '\r' | grep >/dev/null -c 'installiert NICHTS' \
   && pr ok "PORTABEL.txt nennt die Zusage (installiert nichts)" \
   || pr fail "PORTABEL.txt nennt die Zusage nicht"
 
@@ -175,7 +175,7 @@ fi
 for z in zip-win64 zip-win-arm64 zip-windows; do
   make -n "$z" >/dev/null 2>&1 && pr ok "make $z ist ein Ziel" || pr fail "make $z fehlt"
 done
-make -n zip-win64 2>/dev/null | grep -q 'tools/build_zip.sh win64' \
+make -n zip-win64 2>/dev/null | grep >/dev/null -c 'tools/build_zip.sh win64' \
   && pr ok "make zip-win64 ruft tools/build_zip.sh win64" \
   || pr fail "make zip-win64 ruft das Skript nicht"
 

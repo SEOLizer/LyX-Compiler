@@ -84,7 +84,7 @@ pruefe() {  # so, anzahl-aufrufe, symbole...
   syms="$(readelf --dyn-syms -W "$so" 2>/dev/null)"
   local miss=""
   for s in "$@"; do
-    echo "$syms" | grep -q " FUNC .*UND .*$s\$" || miss="$miss $s"
+    echo "$syms" | grep >/dev/null -c " FUNC .*UND .*$s\$" || miss="$miss $s"
   done
   if [ -z "$miss" ]; then ok "$(basename "$so" .so): alle $# Symbole als UND FUNC"
   else nok "$(basename "$so" .so): UND FUNC fehlt:$miss"; fi
@@ -101,7 +101,7 @@ cat > "$TMP/none.lyx" <<'LYX'
 fn probe(a: int64, b: int64, c: int64): int64 { return a + b; }
 LYX
 if baue "$TMP/none.lyx" "$TMP/none.so"; then
-  if readelf -dW "$TMP/none.so" 2>/dev/null | grep -q libandroid; then nok "ohne Import: libandroid.so trotzdem eingetragen"
+  if readelf -dW "$TMP/none.so" 2>/dev/null | grep >/dev/null -c libandroid; then nok "ohne Import: libandroid.so trotzdem eingetragen"
   else ok "ohne Import: kein DT_NEEDED libandroid.so"; fi
 else nok "ohne Import uebersetzt nicht"; fi
 

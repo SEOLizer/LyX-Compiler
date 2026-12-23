@@ -126,12 +126,12 @@ while read -r t _; do
   [ "$t" = "$selbst" ] && continue
   code="$(sed -e 's/#.*$//' "$t")"
   # (a) wird ueberhaupt eine Dauer genommen?
-  echo "$code" | grep -qE 'date \+%s%N|\$SECONDS|/usr/bin/time' || continue
+  echo "$code" | grep >/dev/null -cE 'date \+%s%N|\$SECONDS|/usr/bin/time' || continue
   # (b) und wird daraus im URTEIL ein Verhaeltnis gebildet? Entweder eine
   #     Division zweier Zeitgroessen, oder eine Schwelle auf einer Groesse,
   #     die "faktor" heisst.
-  if echo "$code" | grep -qE '\$\(\([^)]*(ms|t_|dauer|zeit)[a-zA-Z_]* *\/ ' \
-     || echo "$code" | grep -qiE '\$\{?faktor\}?" *-(lt|gt|le|ge)'; then
+  if echo "$code" | grep >/dev/null -cE '\$\(\([^)]*(ms|t_|dauer|zeit)[a-zA-Z_]* *\/ ' \
+     || echo "$code" | grep >/dev/null -ciE '\$\{?faktor\}?" *-(lt|gt|le|ge)'; then
     stem="${t#tests/}"
     grep -qE "^$stem([[:space:]]|$)" "$MESS" || verd="$verd $t"
   fi

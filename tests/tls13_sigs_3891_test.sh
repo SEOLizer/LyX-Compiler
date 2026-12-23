@@ -8,7 +8,7 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"
-if ! openssl list -signature-algorithms 2>/dev/null | grep -qi 'SLH-DSA-SHA2-128s'; then
+if ! openssl list -signature-algorithms 2>/dev/null | grep >/dev/null -ci 'SLH-DSA-SHA2-128s'; then
   echo "SKIP openssl ohne SLH-DSA ($(openssl version 2>/dev/null))"; exit 0
 fi
 TMP="$(mktemp -d)"; trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$TMP"' EXIT
@@ -168,8 +168,8 @@ pruefe() { if [ "$2" = 1 ]; then echo "PASS $1"; PASS=$((PASS+1)); else echo "FA
 hat() { grep -q -- "$2" "$1" && echo 1 || echo 0; }
 alle() { local f="$1"; shift; for m in "$@"; do grep -q -- "$m" "$f" || { sed 's/^/    /' "$f" | tail -8 >&2; echo 0; return; }; done; echo 1; }
 PORT=18860
-freierPort() { while ss -ltn 2>/dev/null | grep -q ":$PORT "; do PORT=$((PORT+1)); done; }
-warteAufPort() { for _ in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.1; done; return 1; }
+freierPort() { while ss -ltn 2>/dev/null | grep >/dev/null -c ":$PORT "; do PORT=$((PORT+1)); done; }
+warteAufPort() { for _ in $(seq 200); do ss -ltn 2>/dev/null | grep >/dev/null -c ":$1 " && return 0; sleep 0.1; done; return 1; }
 run() { ( ulimit -v 4000000 -c 0; timeout "${LAUF_FRIST:-60}" "$TMP/p" "$@" ); }
 
 

@@ -125,7 +125,7 @@ import big;
 fn main(): int64 { return 0; }
 LYXEOF
 OUT6=$("$LYXC" "$TMP/t6.lyx" -I "$TMP" -o "$TMP/t6" 2>&1) || true
-if echo "$OUT6" | grep -qi "symCount\|unreasonably\|large\|error"; then
+if echo "$OUT6" | grep >/dev/null -ci "symCount\|unreasonably\|large\|error"; then
   _pass 6
 else
   _fail 6 "symCount=100000 sollte Fehler auslösen. Out: $OUT6"
@@ -138,7 +138,7 @@ import huge;
 fn main(): int64 { return 0; }
 LYXEOF
 OUT7=$("$LYXC" "$TMP/t7.lyx" -I "$TMP" -o "$TMP/t7" 2>&1) || true
-if echo "$OUT7" | grep -qi "symCount\|unreasonably\|large\|error"; then
+if echo "$OUT7" | grep >/dev/null -ci "symCount\|unreasonably\|large\|error"; then
   _pass 7
 else
   _fail 7 "symCount=0x7FFFFFFF sollte Fehler auslösen. Out: $OUT7"
@@ -151,7 +151,7 @@ import over;
 fn main(): int64 { return 0; }
 LYXEOF
 OUT8=$("$LYXC" "$TMP/t8.lyx" -I "$TMP" -o "$TMP/t8" 2>&1) || true
-if echo "$OUT8" | grep -qi "symCount\|unreasonably\|large\|error"; then
+if echo "$OUT8" | grep >/dev/null -ci "symCount\|unreasonably\|large\|error"; then
   _pass 8
 else
   _fail 8 "symCount=65537 sollte Fehler auslösen. Out: $OUT8"
@@ -193,7 +193,7 @@ import at_limit;
 fn main(): int64 { return 0; }
 LYXEOF
 OUT11=$("$LYXC" "$TMP/t11.lyx" -I "$TMP" -o "$TMP/t11" 2>&1) || true
-if echo "$OUT11" | grep -qi "unreasonably large"; then
+if echo "$OUT11" | grep >/dev/null -ci "unreasonably large"; then
   _fail 11 "symCount=65536 sollte noch akzeptiert werden (Fehler: $OUT11)"
 else
   _pass 11
@@ -206,7 +206,7 @@ import just_over;
 fn main(): int64 { return 0; }
 LYXEOF
 OUT12=$("$LYXC" "$TMP/t12.lyx" -I "$TMP" -o "$TMP/t12" 2>&1) || true
-if echo "$OUT12" | grep -qi "symCount\|unreasonably\|large\|error"; then
+if echo "$OUT12" | grep >/dev/null -ci "symCount\|unreasonably\|large\|error"; then
   _pass 12
 else
   _fail 12 "symCount=65537 sollte Fehler auslösen. Out: $OUT12"

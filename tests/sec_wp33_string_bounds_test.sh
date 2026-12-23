@@ -255,7 +255,7 @@ import a..b;
 fn main(): int64 { return 0; }
 LYXEOF
 OUT17=$("$LYXC" "$TMP/t17.lyx" -o "$TMP/t17_out" 2>&1) || true
-if echo "$OUT17" | grep -q "traversal\|verboten\|error"; then
+if echo "$OUT17" | grep >/dev/null -c "traversal\|verboten\|error"; then
   _pass 17
 else
   _fail 17 "Path-Traversal-Versuch sollte Fehler auslösen. Out: $OUT17"

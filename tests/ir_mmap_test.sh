@@ -48,11 +48,11 @@ for t in arm64 riscv; do
   if [ "$aus" = "76|112|5|9|" ]; then ok "[$t] Datei abgebildet, Inhalt gelesen: [$aus]"
   else nok "[$t] [$aus] statt [76|112|5|9|]"; fi
   st="$( (cd "$TMP" && timeout 30 "$q" -strace "./m_$t" 2>&1 >/dev/null) | grep -E '^[0-9]+ mmap\(NULL,(4096|8192),' )"
-  if echo "$st" | grep -q 'mmap(NULL,4096,PROT_READ,MAP_PRIVATE,3,0)'; then ok "[$t] Dateiabbildung: PROT_READ, MAP_PRIVATE, fd 3"
+  if echo "$st" | grep >/dev/null -c 'mmap(NULL,4096,PROT_READ,MAP_PRIVATE,3,0)'; then ok "[$t] Dateiabbildung: PROT_READ, MAP_PRIVATE, fd 3"
   else nok "[$t] Dateiabbildung nicht wie verlangt: $(echo "$st" | head -1)"; fi
-  if echo "$st" | grep -q 'mmap(NULL,4096,PROT_EXEC|PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0)'; then ok "[$t] PROT_EXEC kommt an"
+  if echo "$st" | grep >/dev/null -c 'mmap(NULL,4096,PROT_EXEC|PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0)'; then ok "[$t] PROT_EXEC kommt an"
   else nok "[$t] RWX nicht verlangt: $(echo "$st" | sed -n 2p)"; fi
-  if echo "$st" | grep -q 'mmap(NULL,8192,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0)'; then ok "[$t] anonyme RW-Abbildung unveraendert"
+  if echo "$st" | grep >/dev/null -c 'mmap(NULL,8192,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0)'; then ok "[$t] anonyme RW-Abbildung unveraendert"
   else nok "[$t] anonyme RW-Abbildung veraendert: $(echo "$st" | sed -n 3p)"; fi
 done
 echo

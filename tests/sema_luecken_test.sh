@@ -39,7 +39,7 @@ geht() {   # name, quelltext
 meldet() {  # name, quelltext, erwartete meldung
   printf '%s\n' "$2" > "$TMP/c.lyx"; rm -f "$TMP/c"
   got=$( cd "$ROOT" && "$LYXC" --std-path="$ROOT" "$TMP/c.lyx" -o "$TMP/c" 2>&1 )
-  if ! echo "$got" | grep -q "$3"; then
+  if ! echo "$got" | grep >/dev/null -c "$3"; then
     echo "FAIL $1: nicht gemeldet — '$(echo "$got"|grep -i error|head -1)'"; FAIL=$((FAIL+1)); return
   fi
   if [ -f "$TMP/c" ]; then

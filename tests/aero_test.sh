@@ -155,7 +155,7 @@ hole() { grep -oP "^$1=\K.*" "$TMP/aus.txt" | head -1; }
 if out=$( ulimit -v 2097152; timeout 120 python3 "$ROOT/tests/lib/aero_ref.py" "$TMP/aus.txt" 2>&1 ); then
   ok "gegen die Python-Referenz gehalten ($(printf '%s' "$out" | head -1))"
 else
-  if printf '%s' "$out" | grep -q "Traceback"; then
+  if printf '%s' "$out" | grep >/dev/null -c "Traceback"; then
     nok "die Referenz selbst bricht ab (kein Befund ueber die Unit)"
   else
     nok "Referenz meldet Abweichungen"

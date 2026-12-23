@@ -101,7 +101,7 @@ for z in "x86_64 -" "arm64 ${QEMU_ARM64:-false}" "riscv64 ${QEMU_RISCV64:-false}
     got="$($q "$T/mf" 2>&1)"; [ "$got" = "$ERWM" ] && ok "$1 Map-Feld Index/len" || nok "$1 Map-Feld: $(echo "$got" | tr '\n' ' ')"
   else nok "$1 Map-Feld baut nicht: $(grep -m1 error "$T/mf.log")"; fi
   if (cd "$T" && "$LYXC" --std-path="$ROOT" --target=$1 mn.lyx -o mn) >"$T/mn.log" 2>&1; then
-    got="$($q "$T/mn" 2>&1)"; rc=$?; [ $rc = 1 ] && echo "$got" | grep -q "Map-Feld nicht initialisiert" && ok "$1 nie zugewiesen meldet" || nok "$1 nie zugewiesen rc=$rc $got"
+    got="$($q "$T/mn" 2>&1)"; rc=$?; [ $rc = 1 ] && echo "$got" | grep >/dev/null -c "Map-Feld nicht initialisiert" && ok "$1 nie zugewiesen meldet" || nok "$1 nie zugewiesen rc=$rc $got"
   else nok "$1 mn baut nicht"; fi
 done
 printf 'type S = class { m: Map<int64,int64>; };\nfn main(): int64 { var o: S := new S(); o.m := {1: 5}; var q: Map<int64,int64> := o.m; q[2] := 3; return q[1] + q[2]; }\n' > "$T/geb.lyx"
@@ -145,7 +145,7 @@ for z in "x86_64 -" "arm64 ${QEMU_ARM64:-false}" "riscv64 ${QEMU_RISCV64:-false}
     else nok "$1 $n baut nicht: $(grep -m1 error "$T/$n.log")"; fi
   done
   if (cd "$T" && "$LYXC" --std-path="$ROOT" --target=$1 inn.lyx -o inn) >"$T/inn.log" 2>&1; then
-    got="$($q "$T/inn" 2>&1)"; echo "$got" | grep -q "Map-Feld nicht initialisiert" && ok "$1 in auf null-Feld meldet" || nok "$1 in auf null-Feld: $got"
+    got="$($q "$T/inn" 2>&1)"; echo "$got" | grep >/dev/null -c "Map-Feld nicht initialisiert" && ok "$1 in auf null-Feld meldet" || nok "$1 in auf null-Feld: $got"
   else nok "$1 inn baut nicht"; fi
 done
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"

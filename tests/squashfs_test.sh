@@ -70,7 +70,7 @@ else
   nok "Blockgroesse nicht ermittelbar oder zu gross ($BS) — der Mehrblockfall waere ungeprueft"
 fi
 
-if ( ulimit -v 2097152; "$UNSQ" -s "$TMP/none.sqfs" 2>/dev/null | grep -q 'Inodes are uncompressed' ); then
+if ( ulimit -v 2097152; "$UNSQ" -s "$TMP/none.sqfs" 2>/dev/null | grep >/dev/null -c 'Inodes are uncompressed' ); then
   ok "das erste Abbild ist wirklich unkomprimiert"
 else
   nok "das erste Abbild ist doch komprimiert — der unkomprimierte Pfad waere ungeprueft"
@@ -268,7 +268,7 @@ done
 fehlend=""
 while IFS= read -r n; do
   case "$n" in */*) continue ;; esac      # nur die Wurzelebene vergleichen
-  printf '%s\n' "$AUS" | grep -qx "gzip eintrag=$n" || fehlend="$fehlend $n"
+  printf '%s\n' "$AUS" | grep >/dev/null -cx "gzip eintrag=$n" || fehlend="$fehlend $n"
 done < "$TMP/fremd.txt"
 if [ -z "$fehlend" ]; then
   ok "jeder von unsquashfs gelistete Wurzeleintrag wurde auch hier gefunden"
@@ -353,16 +353,16 @@ ZEOF
     # fest. Ein abgeschnittenes Abbild ist es nicht, das meldet mount=0
     # (nachgestellt). Ohne die Zahl ist der Fall nicht zu entscheiden, siehe
     # #3165.
-    printf '%s' "$ZAUS" | grep -q '^comp=6' \
+    printf '%s' "$ZAUS" | grep >/dev/null -c '^comp=6' \
       && ok "zstd-Abbild: die Kennung wird als 6 gelesen" \
       || nok "zstd-Abbild: Kennung nicht erkannt -- gemessen: $(printf '%s' "$ZAUS" | tr '\n' '|')"
-    printf '%s' "$ZAUS" | grep -q '^unterstuetzt=0' \
+    printf '%s' "$ZAUS" | grep >/dev/null -c '^unterstuetzt=0' \
       && ok "zstd-Abbild: die Unit sagt vorab, dass sie es nicht entpacken kann" \
       || nok "zstd-Abbild: die Unit behauptet, zstd zu koennen"
-    printf '%s' "$ZAUS" | grep -q 'nicht entpackt' \
+    printf '%s' "$ZAUS" | grep >/dev/null -c 'nicht entpackt' \
       && ok "zstd-Abbild: der Fehlschlag wird LAUT gemeldet (nennt das Verfahren)" \
       || nok "zstd-Abbild: kein Hinweis auf die fehlende Unterstuetzung"
-    printf '%s' "$ZAUS" | grep -q '^root=0' \
+    printf '%s' "$ZAUS" | grep >/dev/null -c '^root=0' \
       && ok "zstd-Abbild: die Inode wird abgewiesen statt Muell zu liefern" \
       || nok "zstd-Abbild: es kam ein Ergebnis zurueck, obwohl nichts entpackt werden konnte"
   else

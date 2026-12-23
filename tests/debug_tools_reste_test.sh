@@ -153,7 +153,7 @@ fn main(): int64 {
 EOF
 if baue "$TMP/ms.lyx" "$TMP/ms" --meta-safe --debug; then
   s="$(readelf -SW "$TMP/ms" 2>&1)"
-  n=0; for a in .debug_info .debug_line .text .meta_safe; do echo "$s" | grep -q " $a " && n=$((n+1)); done
+  n=0; for a in .debug_info .debug_line .text .meta_safe; do echo "$s" | grep >/dev/null -c " $a " && n=$((n+1)); done
   if [ "$n" = "4" ]; then ok "--meta-safe --debug: .debug_info/.debug_line/.text/.meta_safe alle da"
   else nok "--meta-safe --debug: nur $n von 4 Abschnitten ($(echo "$s" | grep -oE '\] \.[a-z_]+' | tr '\n' ' '))"; fi
   a="$(low_pc "$TMP/ms" quadrat)"

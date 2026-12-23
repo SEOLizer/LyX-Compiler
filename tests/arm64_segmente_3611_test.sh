@@ -119,7 +119,7 @@ done
 # --- 2. Gegenseite: das Codesegment ist genau R E (nicht beschreibbar) ------
 for f in gbl lit dyn libw.so; do
   [ -f "$TMP/$f" ] || continue
-  if loads "$TMP/$f" | grep -qx 'RE'; then ok "$f: Codesegment ist R E"
+  if loads "$TMP/$f" | grep >/dev/null -cx 'RE'; then ok "$f: Codesegment ist R E"
   else nok "$f: kein Codesegment R E ($(loads "$TMP/$f" | tr '\n' ' '))"; fi
 done
 

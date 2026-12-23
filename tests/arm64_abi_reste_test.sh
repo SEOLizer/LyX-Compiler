@@ -275,13 +275,13 @@ if baue android-arm64 "$TMP/and.lyx" "$TMP/and"; then
   interp="$(readelf -lW "$TMP/and" 2>/dev/null | grep -o '\[Requesting program interpreter: [^]]*\]')"
   need="$(readelf -dW "$TMP/and" 2>/dev/null | grep NEEDED | tr -s ' ' | tr '\n' ';')"
   syms="$(readelf --dyn-syms -W "$TMP/and" 2>/dev/null | grep -c __libc_start_main)"
-  if echo "$interp" | grep -q "/system/bin/linker64" && ! echo "$need" | grep -q "libc.so.6" && [ "$syms" = 0 ]; then
+  if echo "$interp" | grep >/dev/null -c "/system/bin/linker64" && ! echo "$need" | grep >/dev/null -c "libc.so.6" && [ "$syms" = 0 ]; then
     ok "android-arm64: linker64, kein libc.so.6, kein __libc_start_main"
   else nok "android-arm64: interp=[$interp] needed=[$need] __libc_start_main=$syms"; fi
 else nok "android-arm64 uebersetzt nicht: $(grep -m1 -iE 'error' "$TMP/and.log")"; fi
 # Gegenseite: arm64-Linux behaelt den glibc-Lader
 if baue arm64 "$TMP/and.lyx" "$TMP/lin"; then
-  if readelf -lW "$TMP/lin" 2>/dev/null | grep -q "ld-linux-aarch64.so.1"; then ok "arm64-Linux: weiter ld-linux-aarch64"
+  if readelf -lW "$TMP/lin" 2>/dev/null | grep >/dev/null -c "ld-linux-aarch64.so.1"; then ok "arm64-Linux: weiter ld-linux-aarch64"
   else nok "arm64-Linux: Lader geaendert"; fi
 else nok "arm64-Linux uebersetzt nicht"; fi
 

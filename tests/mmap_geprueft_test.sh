@@ -139,7 +139,7 @@ else
   ok "unter knappem Deckel: definierter Abbruch (rc=$rc), kein Segfault"
 fi
 
-if printf '%s' "$aus" | grep -q "Speicheranforderung fehlgeschlagen"; then
+if printf '%s' "$aus" | grep >/dev/null -c "Speicheranforderung fehlgeschlagen"; then
   ok "die Meldung nennt den Grund"
 else
   nok "keine Meldung ueber die fehlgeschlagene Anforderung (ausgegeben: '$(printf '%s' "$aus" | head -1)')"

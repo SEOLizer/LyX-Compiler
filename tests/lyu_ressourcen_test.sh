@@ -102,7 +102,7 @@ for ziel in x86_64 arm64 riscv; do
 done
 
 # --unit-info listet die Ressource
-if ( cd "$ROOT" && "$LYXC" --unit-info "$TMP/x86_64/nur/demo/icons.lyu" ) 2>&1 | grep -q "logo	10 Byte"; then
+if ( cd "$ROOT" && "$LYXC" --unit-info "$TMP/x86_64/nur/demo/icons.lyu" ) 2>&1 | grep >/dev/null -c "logo	10 Byte"; then
   ok "--unit-info nennt die Ressource mit Groesse"
 else nok "--unit-info nennt die Ressource nicht"; fi
 

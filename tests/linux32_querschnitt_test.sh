@@ -72,7 +72,7 @@ for paar in "i386:linux-i386:$QEMU_I386" "arm32:linux-arm32:$QEMU_ARM"; do
     segs="$(readelf -lW "$TMP/glob.$tag" | grep ' LOAD ')"
     # Flags stehen zwischen memsz und Ausrichtung: "R E" oder "RW" (Spalten 7 bis NF-1).
     flags="$(echo "$segs" | awk '{ f=""; for (i=7; i<NF; i++) f = f $i; print f }')"
-    if echo "$flags" | grep -q 'W' && echo "$flags" | grep -q 'E' && echo "$flags" | awk '{ if ($0 ~ /W/ && $0 ~ /E/) bad=1 } END { exit bad ? 0 : 1 }'; then
+    if echo "$flags" | grep >/dev/null -c 'W' && echo "$flags" | grep >/dev/null -c 'E' && echo "$flags" | awk '{ if ($0 ~ /W/ && $0 ~ /E/) bad=1 } END { exit bad ? 0 : 1 }'; then
       nok "$tag: RWX-Segment gefunden: $(echo $flags)"
     else ok "$tag: kein Segment mit W und E zugleich (readelf: $(echo $flags))"; fi
     nrw="$(echo "$flags" | grep -c 'W')"

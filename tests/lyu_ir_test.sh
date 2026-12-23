@@ -181,8 +181,8 @@ fi
 # Abschnitt haengt hinten, Offset im Kopf — --unit-info muss die Symbole
 # weiterhin zeigen, samt der Rueckgabetypen aus #1966.
 info="$( cd "$ROOT" && timeout 60 "$LYXC" --unit-info "$TMP/demo/mathe.lyu" 2>&1 )"
-if printf '%s' "$info" | grep -qE "fn[[:space:]]+Verdoppeln[[:space:]]+int64" \
-   && printf '%s' "$info" | grep -qE "con[[:space:]]+ZWEI"; then
+if printf '%s' "$info" | grep >/dev/null -cE "fn[[:space:]]+Verdoppeln[[:space:]]+int64" \
+   && printf '%s' "$info" | grep >/dev/null -cE "con[[:space:]]+ZWEI"; then
     ok "--unit-info liest die Datei unveraendert"
 else
     nok "--unit-info stolpert ueber den IR-Abschnitt"

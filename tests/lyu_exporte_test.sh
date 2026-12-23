@@ -48,18 +48,18 @@ echo "--- Was steht in der .lyu? ---"
 info="$( cd "$ROOT" && timeout 60 "$LYXC" --unit-info "$TMP/w/bib/schnitt.lyu" 2>/dev/null )"
 
 # Beide Richtungen: die Schnittstelle MUSS drin sein, das Interne NICHT.
-if printf '%s' "$info" | grep -q "OEFFENTLICH" && printf '%s' "$info" | grep -q "Sichtbar"; then
+if printf '%s' "$info" | grep >/dev/null -c "OEFFENTLICH" && printf '%s' "$info" | grep >/dev/null -c "Sichtbar"; then
   ok "die oeffentlichen Namen stehen in der .lyu"
 else
   nok "ein oeffentlicher Name fehlt in der .lyu"
 fi
-if printf '%s' "$info" | grep -qE "INTERN|Verborgen"; then
+if printf '%s' "$info" | grep >/dev/null -cE "INTERN|Verborgen"; then
   nok "unit-interne Namen stehen in der .lyu: $(printf '%s' "$info" | grep -oE 'INTERN|Verborgen' | tr '\n' ' ')"
 else
   ok "unit-interne Namen bleiben draussen"
 fi
 # Fremde Namen: das Prelude steht in JEDER Datei, gehoert aber keiner Unit.
-if printf '%s' "$info" | grep -qE "PROT_RW|MAP_ANON|ARCH_X86_64"; then
+if printf '%s' "$info" | grep >/dev/null -cE "PROT_RW|MAP_ANON|ARCH_X86_64"; then
   nok "fremde (Prelude-)Namen stehen in der .lyu"
 else
   ok "fremde Namen (Prelude) bleiben draussen"

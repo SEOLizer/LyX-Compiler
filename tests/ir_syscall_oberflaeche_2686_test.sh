@@ -215,7 +215,7 @@ LYXEOF
       no "$ziel: Netzprogramm uebersetzt" "$(grep -m1 -iE 'error|Builtin-ID' "$TMP/bau_$ziel.log")"
       continue
     fi
-    while ss -ltn 2>/dev/null | grep -q ":$P "; do P=$((P+1)); done
+    while ss -ltn 2>/dev/null | grep >/dev/null -c ":$P "; do P=$((P+1)); done
     # stdin des Servers ueber eine FIFO offen halten: bei EOF beendet
     # `s_server` sich sofort ("DONE", 0 accepts) und man misst das Geschirr.
     rm -f "$TMP/fifo"; mkfifo "$TMP/fifo"
@@ -226,13 +226,13 @@ LYXEOF
     ( printf 'pong\n'; sleep 25 ) > "$TMP/fifo" &
     i=0
     while [ "$i" -lt 60 ]; do
-      ss -ltn 2>/dev/null | grep -q ":$P " && break
+      ss -ltn 2>/dev/null | grep >/dev/null -c ":$P " && break
       sleep 0.1; i=$((i+1))
     done
     aus="$(timeout 120 $emu "$TMP/cli_$ziel" "$P" "$TMP/certs/ca.pem" 2>&1)"
     kill "$SPID" 2>/dev/null; SPID=""
     P=$((P+1))
-    if printf '%s' "$aus" | grep -q 'HANDSCHLAG-FERTIG'; then
+    if printf '%s' "$aus" | grep >/dev/null -c 'HANDSCHLAG-FERTIG'; then
       ok "$ziel: Socketfamilie wirkt — TLS-Handschlag gegen openssl s_server"
     else
       no "$ziel: Socketfamilie" "$(printf '%s' "$aus" | tr '\n' ' ' | head -c 80)"

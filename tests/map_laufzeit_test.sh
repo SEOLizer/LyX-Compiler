@@ -176,7 +176,7 @@ fn main(): int64 {
 EOF
 if baue linux "$TMP/oom.lyx" "$TMP/oom"; then
   err="$( ( ulimit -v 200000; cd "$TMP" && timeout 60 ./oom ) 2>&1 >/dev/null )"; rc=$?
-  if [ "$rc" = 1 ] && echo "$err" | grep -q "Speicheranforderung fehlgeschlagen (mmap)"; then ok "Wachsen ohne Speicher: Meldung, rc 1"
+  if [ "$rc" = 1 ] && echo "$err" | grep >/dev/null -c "Speicheranforderung fehlgeschlagen (mmap)"; then ok "Wachsen ohne Speicher: Meldung, rc 1"
   else nok "Wachsen ohne Speicher: rc=$rc [$err]"; fi
 else nok "oom: uebersetzt nicht"; fi
 

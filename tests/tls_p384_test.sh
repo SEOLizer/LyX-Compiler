@@ -58,7 +58,7 @@ for f in ca.pem leaf.pem leafkey.pem; do
 done
 
 if ! openssl x509 -in "$TMP/certs/leaf.pem" -noout -text \
-     | grep -q 'ecdsa-with-SHA384'; then
+     | grep >/dev/null -c 'ecdsa-with-SHA384'; then
   echo "FAIL: das erzeugte Blatt ist nicht mit ecdsa-with-SHA384 signiert"
   exit 1
 fi

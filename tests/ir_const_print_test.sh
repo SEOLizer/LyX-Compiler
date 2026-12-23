@@ -257,7 +257,7 @@ fi
 printf 'unit main;\nimport std.io;\nfn main(): int64 { PrintLn("vorher"); panic("weg"); return 0; }\n' > "$TMP/pa.lyx"
 ( cd "$ROOT" && timeout 180 "$LYXC" --std-path="$ROOT" --target=riscv "$TMP/pa.lyx" -o "$TMP/pa.rv" ) >/dev/null 2>&1
 pao="$(timeout 60 "$QEMU_RISCV64" "$TMP/pa.rv" 2>&1)"; parc=$?
-if [ "$parc" = "1" ] && printf '%s' "$pao" | grep -q "vorher"; then
+if [ "$parc" = "1" ] && printf '%s' "$pao" | grep >/dev/null -c "vorher"; then
   ok "riscv: panic beendet weiterhin mit 1, die Ausgabe davor kommt an"
 else
   nok "riscv: panic ergab rc=$parc, Ausgabe [$pao]"

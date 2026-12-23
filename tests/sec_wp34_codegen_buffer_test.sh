@@ -149,7 +149,7 @@ fn main(): int64 {
 }
 LYXEOF
 OUT8=$("$LYXC" "$TMP/t8.lyx" -o "$TMP/t8" 2>&1) || true
-if echo "$OUT8" | grep -qi "error\|fehler\|undefined\|unknown"; then
+if echo "$OUT8" | grep >/dev/null -ci "error\|fehler\|undefined\|unknown"; then
   _pass 8
 else
   _fail 8 "Compiler meldet keinen Fehler bei unbekanntem Typ. Out: $OUT8"
@@ -232,7 +232,7 @@ fn main(): int64 {
 }
 LYXEOF
 OUT14=$("$LYXC" "$TMP/t14.lyx" -o "$TMP/t14" 2>&1) || true
-if echo "$OUT14" | grep -qi "error\|fehler"; then
+if echo "$OUT14" | grep >/dev/null -ci "error\|fehler"; then
   _pass 14
 else
   _fail 14 "Fehlermeldung fehlt bei unbekanntem Symbol. Out: $OUT14"

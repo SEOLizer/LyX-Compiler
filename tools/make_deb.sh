@@ -116,7 +116,7 @@ fi
 
 if [ "$ARCH" = "all" ]; then
   fehler "Architektur 'all' passt nicht zu einem Paket mit Binary in usr/local/bin."
-elif ! printf '%s\n' "$ARCH_LISTE" | grep -qx -- "$ARCH"; then
+elif ! printf '%s\n' "$ARCH_LISTE" | grep >/dev/null -cx -- "$ARCH"; then
   fehler "'$ARCH' ist kein dpkg-Architekturname. Üblich sind amd64, arm64, i386, armhf,
         riscv64, ppc64el, s390x — vollständige Liste: dpkg-architecture -L.
         Ein erfundener Name baut ein Paket, das apt auf keiner Maschine installiert."

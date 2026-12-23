@@ -57,7 +57,7 @@ pruefe() {  # pruefe <name> <target|-> <wrapper>
   if ! baue "$TMP/gross.lyx" "$TMP/gross_$n" "$t"; then nok "$n: gross uebersetzt nicht ($(head -1 "$TMP/gross_$n.log"))"; return; fi
   if ! baue "$TMP/klein.lyx" "$TMP/klein_$n" "$t"; then nok "$n: klein uebersetzt nicht"; return; fi
   lauf "$TMP/gross_$n" "$w" 700000
-  if [ "$RC" = "1" ] && cat "$TMP/err" "$TMP/out" | grep -q "#3446"; then ok "$n: Grenze meldet, rc 1"
+  if [ "$RC" = "1" ] && cat "$TMP/err" "$TMP/out" | grep >/dev/null -c "#3446"; then ok "$n: Grenze meldet, rc 1"
   else nok "$n: Grenze -- rc=$RC (erwartet 1 mit Meldung; SIGSEGV waere 139), Ausgabe: $(head -c 200 "$TMP/err" "$TMP/out")"; fi
   lauf "$TMP/klein_$n" "$w" 700000
   if [ "$RC" = "0" ] && [ "$AUS" = "1000000" ]; then ok "$n: 1 Mio. unter derselben Grenze laeuft durch"

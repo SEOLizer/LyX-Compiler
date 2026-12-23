@@ -84,7 +84,7 @@ starte_server() {
       "$TMP/certs/key.pem" "$TMP/certs/ca.pem" N=0 still tls12 \
       > "$TMP/srv.log" 2>&1 & )
   for i in $(seq 1 60); do
-    if ss -ltn 2>/dev/null | grep -q ":$PORT "; then return 0; fi
+    if ss -ltn 2>/dev/null | grep >/dev/null -c ":$PORT "; then return 0; fi
     sleep 0.1
   done
   return 1
@@ -223,7 +223,7 @@ timeout 120 openssl s_server -accept "$PORT2" -cert "$TMP/certs/cert.pem" \
 SPID=$!
 bereit=0
 for i in $(seq 1 80); do
-  if ss -ltn 2>/dev/null | grep -q ":$PORT2 "; then bereit=1; break; fi
+  if ss -ltn 2>/dev/null | grep >/dev/null -c ":$PORT2 "; then bereit=1; break; fi
   sleep 0.1
 done
 if [ "$bereit" != 1 ]; then

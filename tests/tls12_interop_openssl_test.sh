@@ -29,7 +29,7 @@ if ! command -v openssl >/dev/null 2>&1; then
   echo "SKIP openssl nicht im Pfad"; exit 0
 fi
 OSSLV="$(openssl version 2>/dev/null)"
-if ! openssl s_client -help 2>&1 | grep -q tls1_2; then
+if ! openssl s_client -help 2>&1 | grep >/dev/null -c tls1_2; then
   echo "SKIP openssl ohne TLS-1.2-Unterstuetzung ($OSSLV)"; exit 0
 fi
 echo "openssl: $OSSLV"
@@ -518,7 +518,7 @@ warteAufAlle() {
 warteAufPort() {     # port, max-sekunden
   local port="$1" grenze="$2" i=0
   while [ "$i" -lt "$((grenze * 10))" ]; do
-    ss -ltn 2>/dev/null | grep -q ":$port " && return 0
+    ss -ltn 2>/dev/null | grep >/dev/null -c ":$port " && return 0
     sleep 0.1
     i=$((i+1))
   done
@@ -538,7 +538,7 @@ PORTDIR="$ROOT/build/tls-ports"; mkdir -p "$PORTDIR"
 PORT=19500
 freierPort() {
   while :; do
-    if ! ss -ltn 2>/dev/null | grep -q ":$PORT "; then
+    if ! ss -ltn 2>/dev/null | grep >/dev/null -c ":$PORT "; then
       if mkdir "$PORTDIR/$PORT" 2>/dev/null; then echo $$ > "$PORTDIR/$PORT/pid"; echo "$PORT"; return 0; fi
       h="$(cat "$PORTDIR/$PORT/pid" 2>/dev/null)"
       if [ -n "$h" ] && ! kill -0 "$h" 2>/dev/null; then rm -rf "$PORTDIR/$PORT"; continue; fi

@@ -83,7 +83,7 @@ printf '%s\n' "$W" 'type S = struct { p: P; };' 'fn main(): int64 { var s: S; va
 for t in arm64 riscv64; do
   q="$QEMU_ARM64"; [ $t = riscv64 ] && q="$QEMU_RISCV64"
   "$LYXC" "$TMP/r.lyx" --target=$t -o "$TMP/r.$t" > "$TMP/l" 2>&1; o="$("$q" "$TMP/r.$t" 2>&1)"; rc=$?
-  [ $rc != 0 ] && echo "$o" | grep -q "unit value out of range" && ! echo "$o" | grep -q weiter && pass "$t: range bricht ab" || fail "$t: range rc $rc [$o]"
+  [ $rc != 0 ] && echo "$o" | grep >/dev/null -c "unit value out of range" && ! echo "$o" | grep >/dev/null -c weiter && pass "$t: range bricht ab" || fail "$t: range rc $rc [$o]"
 done
 
 # Nicht umgesetzt: laut, kein Erzeugnis.

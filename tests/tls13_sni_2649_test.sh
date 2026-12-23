@@ -260,7 +260,7 @@ LYXEOF
       no "Gegenprobe: Client uebersetzt" "$(grep -m1 -i error "$TMP/log_cli")"
     else
       P=19700
-      while ss -ltn 2>/dev/null | grep -q ":$P "; do P=$((P+1)); done
+      while ss -ltn 2>/dev/null | grep >/dev/null -c ":$P "; do P=$((P+1)); done
       # stdin des Servers bleibt ueber eine FIFO offen. Bei EOF beendet
       # `s_server` sich sofort ("DONE", 0 accepts) — dann misst man das
       # Geschirr statt der Unit. Dieselbe Form wie in
@@ -273,14 +273,14 @@ LYXEOF
       ( printf 'pong\n'; sleep 20 ) > "$TMP/fifo" &
       i=0
       while [ "$i" -lt 60 ]; do
-        ss -ltn 2>/dev/null | grep -q ":$P " && break
+        ss -ltn 2>/dev/null | grep >/dev/null -c ":$P " && break
         sleep 0.1; i=$((i+1))
       done
       aus="$(timeout 60 "$TMP/cli" "$P" "$TMP/certs/ca.pem" 2>&1)"
       sleep 0.5
       kill "$SPID" 2>/dev/null; SPID=""
 
-      if printf '%s' "$aus" | grep -q 'HANDSCHLAG-FERTIG'; then
+      if printf '%s' "$aus" | grep >/dev/null -c 'HANDSCHLAG-FERTIG'; then
         ok "Gegenprobe: Handschlag gegen openssl s_server steht"
       else
         no "Gegenprobe: Handschlag" "$(printf '%s' "$aus" | tr '\n' ' ' | head -c 90)"

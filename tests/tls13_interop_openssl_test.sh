@@ -28,7 +28,7 @@ if ! command -v openssl >/dev/null 2>&1; then
   echo "SKIP openssl nicht im Pfad"; exit 0
 fi
 OSSLV="$(openssl version 2>/dev/null)"
-if ! openssl s_client -help 2>&1 | grep -q tls1_3; then
+if ! openssl s_client -help 2>&1 | grep >/dev/null -c tls1_3; then
   echo "SKIP openssl ohne TLS-1.3-Unterstuetzung ($OSSLV)"; exit 0
 fi
 echo "openssl: $OSSLV"
@@ -541,7 +541,7 @@ warteAufAlle() {
 warteAufPort() {     # port, max-sekunden
   local port="$1" grenze="$2" i=0
   while [ "$i" -lt "$((grenze * 10))" ]; do
-    ss -ltn 2>/dev/null | grep -q ":$port " && return 0
+    ss -ltn 2>/dev/null | grep >/dev/null -c ":$port " && return 0
     sleep 0.1
     i=$((i+1))
   done
@@ -550,7 +550,7 @@ warteAufPort() {     # port, max-sekunden
 
 PORT=18560
 freierPort() {
-  while ss -ltn 2>/dev/null | grep -q ":$PORT "; do PORT=$((PORT+1)); done
+  while ss -ltn 2>/dev/null | grep >/dev/null -c ":$PORT "; do PORT=$((PORT+1)); done
   echo "$PORT"
 }
 
@@ -689,7 +689,7 @@ hybServer() {
   pruefe "$1" "$ok"
   [ "$ok" = 1 ] || { echo "  lyx: $(tr '\n' ' ' < "$TMP/hs.txt")"; grep -E 'group|alert' "$TMP/hc.txt" | sed 's/^/    /'; }
 }
-if openssl list -tls1_3 -tls-groups 2>/dev/null | grep -q X25519MLKEM768; then
+if openssl list -tls1_3 -tls-groups 2>/dev/null | grep >/dev/null -c X25519MLKEM768; then
   hybServer "Server gegen s_client, nur Hybrid" ec X25519MLKEM768 "gruppe 4588" "group: X25519MLKEM768"
   hybServer "Server gegen s_client, HRR auf Hybrid" hyb "X25519:X25519MLKEM768" "gruppe 4588" "Lyx TLS 1.3"
   hybServer "Server gegen s_client, nur x25519 (Bestand)" ec x25519 "gruppe 29" "Lyx TLS 1.3"

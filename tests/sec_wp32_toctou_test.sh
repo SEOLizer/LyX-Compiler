@@ -90,7 +90,7 @@ fi
 # Test 7: "meta_safe"-String in Binary mit --meta-safe
 make_prog "$TMP/t7.lyx" 0
 "$LYXC" "$TMP/t7.lyx" --meta-safe -o "$TMP/t7" 2>/dev/null || true
-if strings "$TMP/t7" 2>/dev/null | grep -q "meta_safe"; then
+if strings "$TMP/t7" 2>/dev/null | grep >/dev/null -c "meta_safe"; then
   _pass 7
 else
   _fail 7 "meta_safe-String fehlt im Binary"
@@ -211,7 +211,7 @@ fi
 # Test 17: META-Magic nicht vorhanden ohne --meta-safe Flag
 make_prog "$TMP/t17.lyx" 0
 "$LYXC" "$TMP/t17.lyx" -o "$TMP/t17" 2>/dev/null || true
-if ! strings "$TMP/t17" 2>/dev/null | grep -q "meta_safe"; then
+if ! strings "$TMP/t17" 2>/dev/null | grep >/dev/null -c "meta_safe"; then
   _pass 17
 else
   _fail 17 "meta_safe-String unerwartet in plain Binary ohne --meta-safe"
