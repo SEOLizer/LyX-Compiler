@@ -15127,6 +15127,70 @@ pub type Codegen = class {
     return 0;
   }
 
+  // #3812: Feldname im Elementtyp `ci` (samt verschachtelter Structs): 0 = unbekannt,
+  // 1 = nur eingebauter Grundtyp, 2 = irgendwo etwas anderes (Struct, Array, Klasse).
+  fn cg_feldArt(ci: int64, nm: pchar, nl: int64, tiefe: int64): int64 {
+    if (ci < 0 || tiefe > 8) { return 2; }
+    var b: int64 := self.classLayouts + ci * CG_CLASS_SZ;
+    var f: int64 := peek64(b + CG_CLASS_OFF_FIELDSPTR);
+    var n: int64 := peek64(b + CG_CLASS_OFF_FIELDCNT);
+    var art: int64 := 0;
+    var i: int64 := 0;
+    while (i < n && f != 0) {
+      var e: int64 := f + i * CG_CFIELD_SZ;
+      var tp: pchar := peek64(e + CG_CFIELD_OFF_TYPENAMEPTR) as pchar;
+      var tl: int64 := peek64(e + CG_CFIELD_OFF_TYPENAMELEN);
+      var skalar: int64 := 0;
+      if (tp != 0 as pchar && tl > 0 && ((peek64(e + CG_CFIELD_OFF_FLAGS) >> 3) & 1) == 0
+          && self.cg_builtinTypeId(tp, tl) != 0) { skalar := 1; }
+      if (peek64(e + CG_CFIELD_OFF_FIELDLEN) == nl && self.cg_seq(peek64(e) as pchar, nl, nm, nl)) {
+        if (skalar == 0) { return 2; }
+        art := 1;
+      }
+      if (skalar == 0 && tp != 0 as pchar && tl > 0) {
+        var sub: int64 := self.cg_findClass(tp, tl);
+        if (sub >= 0 && sub != ci) {
+          var a: int64 := self.cg_feldArt(sub, nm, nl, tiefe + 1);
+          if (a == 2) { return 2; }
+          if (a == 1) { art := 1; }
+        }
+      }
+      i += 1;
+    }
+    return art;
+  }
+
+  // #3812: Wird ein Aggregatfeld eines Elements (`a[i].f`, f kein Grundtyp) als WERT
+  // benutzt? Dann zeigt der Wert in den Block. Erlaubt: weiter projiziert
+  // (`a[i].f.x`, `a[i].f[j]`), Zuweisungsziel, len(). proj gilt fuer die Liste ab ni.
+  // Dieselbe Regel wie _arrAggEntweicht (ir_lower).
+  fn cg_arrAggEntweicht(ni: int64, nm: pchar, nl: int64, ci: int64, proj: int64, tiefe: int64): int64 {
+    if (tiefe > 200) { return 1; }
+    var cur: int64 := ni;
+    while (cur >= 0) {
+      var k: int64 := self.cg_nkind(cur);
+      if (k == CGN_FIELD && proj == 0) {
+        var w: int64 := self.cg_nc0(cur);
+        while (w >= 0 && (self.cg_nkind(w) == CGN_FIELD || self.cg_nkind(w) == CGN_NOT_NULL
+               || (self.cg_nkind(w) == CGN_INDEX && self.cg_nkind(self.cg_nc0(w)) != CGN_IDENT))) { w := self.cg_nc0(w); }
+        if (w >= 0 && self.cg_nkind(w) == CGN_INDEX) {
+          var r: int64 := self.cg_nc0(w);
+          if (self.cg_nslen(r) == nl && self.cg_seq(self.cg_nsval(r), nl, nm, nl)
+              && self.cg_feldArt(ci, self.cg_nsval(cur), self.cg_nslen(cur), 0) != 1) { return 1; }
+        }
+      }
+      var p0: int64 := 0;
+      if (k == CGN_FIELD || k == CGN_INDEX || k == CGN_ASSIGN || k == CGN_NOT_NULL && proj != 0) { p0 := 1; }
+      if (k == CGN_CALL && self.cg_nslen(cur) == 3 && self.cg_seq(self.cg_nsval(cur), 3, "len"c, 3)) { p0 := 1; }
+      if (self.cg_arrAggEntweicht(self.cg_nc0(cur), nm, nl, ci, p0, tiefe + 1) != 0) { return 1; }
+      if (self.cg_arrAggEntweicht(self.cg_nc1(cur), nm, nl, ci, 0, tiefe + 1) != 0) { return 1; }
+      if (self.cg_arrAggEntweicht(self.cg_nc2(cur), nm, nl, ci, 0, tiefe + 1) != 0) { return 1; }
+      if (self.cg_arrAggEntweicht(self.cg_nc3(cur), nm, nl, ci, 0, tiefe + 1) != 0) { return 1; }
+      cur := self.cg_nnext(cur);
+    }
+    return 0;
+  }
+
   // #3591: Liegen die Elemente eines dynamischen Local-Arrays INLINE (Struct, auch <= 8 Byte,
   // oder methodlose Klasse ueber 8 Byte)? 1 = ja.
   fn cg_arrInlineLocal(li: int64): int64 {
@@ -30473,10 +30537,8 @@ pub type Codegen = class {
           && peek8(self.localIsArray + localIdx) != 0) {
         var nwCi: int64 := self.cg_findClass(self.cg_nsval(init), self.cg_nslen(init));
         // #3591/#3798: inline liegende Elemente gehen mit Block cap*Schritt+16 zurueck
-        // (cg_arrImplFrei behaelt ihn, wenn `a[i]` als Wert entweicht). Wert-Structs > 8 Byte
-        // mit nicht rein skalaren Feldern behalten ihn (`a[i].f` zeigte in den Block).
-        if (self.cg_elemInlineStruct(nwCi) <= 8 || self.cg_istWertStruct(nwCi) == 0
-            || self.cg_structSelbstEnthalten(nwCi, 0) != 0) { implFrei := 1; }
+        // (cg_arrImplFrei behaelt ihn, wenn `a[i]` oder ein Aggregatfeld entweicht, #3812).
+        implFrei := 1;
       }
 
       // #1152: dasselbe fuer eine Map ohne Initialisierung. `var m: Map<int64,
@@ -32576,7 +32638,12 @@ pub type Codegen = class {
     var eigen: int64 := 0;
     // #3591: ein inline liegendes Element darf nicht als Wert herausgegeben sein
     // (`f(a[i])`, `return a[i]`): dann zeigte eine Referenz nach der Freigabe ins Leere.
-    if (self.cg_arrInlineLocal(localIdx) != 0 && self.cg_arrElemWertEntweicht(self.curBodyNode, name, nlen, 0) != 0) { return; }
+    if (self.cg_arrInlineLocal(localIdx) != 0) {
+      if (self.cg_arrElemWertEntweicht(self.curBodyNode, name, nlen, 0) != 0) { return; }
+      var tb: int64 := self.localTypes + localIdx * CG_LOCTYPE_SZ;
+      var ci: int64 := self.cg_findClass(peek64(tb) as pchar, peek64(tb + CG_LOCTYPE_OFF_LEN));
+      if (self.cg_arrAggEntweicht(self.curBodyNode, name, nlen, ci, 0, 0) != 0) { return; }
+    }
     if (self.cg_arrElemEigen(self.curBodyNode, name, nlen, 0) == 0) { eigen := 1; }   // #3419
     if (eigen == 1 && self.arrNeuObjekte != 0) { eigen := 2; }                        // #3527
     self.cg_deferEintragAnmelden(0 - (localIdx + eigen * 1048576) - 2);

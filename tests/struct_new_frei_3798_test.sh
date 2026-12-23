@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tests/struct_new_frei_3798_test.sh — #3798: `new S[n]` mit Wert-Structs > 8 Byte
-# (nur skalare Felder) geht am Blockende zurueck (vorher ein Block je Aufruf,
+# (auch mit Aggregatfeldern, #3812) geht am Blockende zurueck (vorher ein Block je Aufruf,
 # 2000 Aufrufe -> Absturz unter dem Speicherdeckel). Gegenseite: ein als Wert
 # herausgegebenes Element bleibt nach weiteren Belegungen gueltig.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -84,5 +84,49 @@ if "$LYXC" "$TMP/kop.lyx" --std-path="$ROOT" -o "$TMP/ko" >"$TMP/log" 2>&1 && [ 
 lauf x86_64 ""
 lauf arm64 "${QEMU_ARM64:-false}"
 lauf riscv64 "${QEMU_RISCV64:-false}"
+# #3812: Aggregatfelder. Seite 1: der Block geht trotzdem zurueck (vorher blieb er).
+cat > "$TMP/agg_leck.lyx" <<'LYX'
+type I = struct { x: int64; y: int64; };
+type S = struct { a: int64; i: I; xs: int64[4]; };
+type K = struct { i: J; };
+type J = struct { v: int64; };
+fn frei() { var arr: S[] := new S[4096]; arr[1].a := 1; arr[1].i.x := 2; arr[1].xs[2] := 3; var v: int64 := arr[1].i.x + arr[1].xs[2] + len(arr[1].xs); if (v != 9) { PrintLn("FALSCH"c); } }
+fn push1() { var arr: S[]; var s: S; s.i.y := 1; var j: int64 := 0; while (j < 500) { push(arr, s); j += 1; } if (arr[499].i.y != 1) { PrintLn("FALSCH"c); } }
+fn klein() { var arr: K[] := new K[9000]; arr[1].i.v := 1; }
+fn main(): int64 { var n: int64 := 0; while (n < 2000) { frei(); push1(); klein(); n += 1; } PrintLn("ok"c); return 0; }
+LYX
+# Seite 2: `a[i].aggregat` als Wert (return, Global, Zuweisung, Kopie, Argument) haelt den Block.
+cat > "$TMP/agg_wert.lyx" <<'LYX'
+type I = struct { x: int64; y: int64; };
+type S = struct { a: int64; i: I; };
+type K = struct { i: J; };
+type J = struct { v: int64; };
+var g: I;
+fn z(): I { var arr: S[] := new S[4096]; arr[1].i.x := 11; return arr[1].i; }
+fn w() { var arr: S[] := new S[4096]; arr[1].i.x := 22; g := arr[1].i; }
+fn d(): int64 { var k: I; if (1 == 1) { var arr: S[] := new S[4096]; arr[1].i.x := 33; k := arr[1].i; } var n: S[] := new S[4096]; n[1].i.x := 99; return k.x; }
+fn e(): int64 { var k: I; if (1 == 1) { var arr: S[] := new S[4096]; arr[1].i.x := 44; var q: I := arr[1].i; k := q; } var n: S[] := new S[4096]; n[1].i.x := 99; return k.x; }
+fn id(p: I): I { return p; }
+fn f(): int64 { var k: I; if (1 == 1) { var arr: S[] := new S[4096]; arr[1].i.x := 55; k := id(arr[1].i); } var n: S[] := new S[4096]; n[1].i.x := 99; return k.x; }
+fn kk(): J { var arr: K[] := new K[9000]; arr[1].i.v := 66; return arr[1].i; }
+fn main(): int64 { var p: I := z(); w(); var j: J := kk(); var n: S[] := new S[4096]; n[1].i.x := 99; var m: K[] := new K[9000]; m[1].i.v := 98; PrintInt(p.x); PrintInt(g.x); PrintInt(d()); PrintInt(e()); PrintInt(f()); PrintInt(j.v); return 0; }
+LYX
+for z in "x86_64 -" "arm64 ${QEMU_ARM64:-false}" "riscv64 ${QEMU_RISCV64:-false}"; do
+    set -- $z; q="$2"; [ "$q" = - ] && q=""
+    [ -n "$q" ] && ! command -v "$q" >/dev/null 2>&1 && { echo "SKIP $1 Aggregat ($q fehlt)"; continue; }
+    if "$LYXC" "$TMP/agg_leck.lyx" --target="$1" --std-path="$ROOT" -o "$TMP/al" >"$TMP/log" 2>&1; then
+        if [ -z "$q" ]; then
+            out="$(ulimit -v 200000; "$TMP/al" 2>&1)"; rc=$?
+            [ "$rc" = 0 ] && [ "$out" = ok ] && ok "$1 Aggregat-Block geht zurueck" || no "$1 Aggregat-Block bleibt: rc=$rc $out"
+        else
+            out="$($q -strace "$TMP/al" 2>&1 | grep -c 'munmap(')"
+            [ "$out" -ge 6000 ] && ok "$1 Aggregat-Block geht zurueck" || no "$1 Aggregat-Block bleibt: $out munmap"
+        fi
+    else no "$1 agg_leck baut nicht"; fi
+    if "$LYXC" "$TMP/agg_wert.lyx" --target="$1" --std-path="$ROOT" -o "$TMP/aw" >"$TMP/log" 2>&1; then
+        out="$($q "$TMP/aw" 2>&1)"; rc=$?
+        [ "$rc" = 0 ] && [ "$out" = 112233445566 ] && ok "$1 entweichendes Aggregat gueltig" || no "$1 Aggregat entweicht rc=$rc: $out"
+    else no "$1 agg_wert baut nicht"; fi
+done
 echo "struct_new_frei_3798: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" = 0 ]
