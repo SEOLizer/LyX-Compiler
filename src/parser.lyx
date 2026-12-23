@@ -877,6 +877,7 @@ pub type Parser = class {
   blockDepth: int64;
   // #3172/#2831: sichtbare Deklarationen (VAR_DECL/PARAM) -- `for x in S` und
   // `delete m[k]` werden schon hier aufgeloest, weil ir_lower Units selbst parst.
+  klasse:     int64;   // #3838: Deklaration, in deren Rumpf gelesen wird (-1 = keine)
   dekl:       int64;
   deklN:      int64;
   deklCap:    int64;
@@ -2538,7 +2539,7 @@ pub type Parser = class {
     self.cur      := 0;
     self.hadError := 0;
     self.lyuDekl  := 0;   // #2014
-    self.deklCap := 64; self.deklN := 0; self.dekl := alloc(64 * 8); self.mapopsNoetig := 0;
+    self.klasse := 0 - 1; self.deklCap := 64; self.deklN := 0; self.dekl := alloc(64 * 8); self.mapopsNoetig := 0;
     self.allowBuf := 0; self.allowCount := 0; self.allowCap := 0;   // #3403
     self.qualBuf := 0; self.qualCount := 0;   // #2833
     self.ifdBuf := 0; self.ifdN := 0; self.ifdCap := 0;   // #2834
@@ -5764,6 +5765,95 @@ pub type Parser = class {
     return 0 - 1;
   }
 
+  // #3838: Typ aus einer importierten Unit -- der Parser kennt ihn nicht. Er setzt
+  // den Platzhalter `?elem`/`?key`/`?val` (iVal = Name des Globals bzw. Alias),
+  // sema fuellt ihn beim Import der Unit (GtElemEinhaengen). Ungefuellt weisen
+  // x86 und ir_lower den Knoten ab.
+  fn _offenTyp(marke: pchar, name: int64): int64 {
+    var t: int64 := self._synKnotenName(NK_TYPE_NAME, self.cur, marke);
+    self._siv(t, name);
+    return t;
+  }
+
+  // Name, dessen Typ nur eine importierte Unit kennen kann: nirgends hier
+  // deklariert, oder mit einem Typnamen, den diese Datei nicht deklariert.
+  fn _fremdName(nameTok: int64): int64 {
+    var i: int64 := 0;
+    var hatImport: int64 := 0;
+    while (i < self.cur && hatImport == 0) {
+      if (self.TokKind(i) == TK_IMPORT) { hatImport := 1; }
+      i += 1;
+    }
+    if (hatImport == 0) { return 0 - 1; }
+    var n: int64 := self._synIdent(self.cur, nameTok);
+    i := self.deklN - 1;
+    while (i >= 0) {
+      var d: int64 := peek64(self.dekl + i * 8);
+      if (self._gtSeq(self.NSVal(d), self.NSLen(d), self.NSVal(n), self.NSLen(n)) != 0) {
+        var t: int64 := self.NChild0(d);
+        if (t >= 0 && self.NKind(t) == NK_TYPE_NAME && self.NChild0(t) < 0 && self._typDekl(t) < 0) { return t; }
+        return 0 - 1;
+      }
+      i := i - 1;
+    }
+    return n;
+  }
+
+  // Platzhalter aus der Unit `rv` fuellen (Modulvariable bzw. Array-Alias).
+  fn GtElemEinhaengen(rv: int64): int64 {
+    var sN: int64 := peek64(rv + 16);
+    var sS: int64 := peek64(rv + 24);
+    var sNc: int64 := peek64(rv + 80);
+    var cnt: int64 := 0;
+    var nmax: int64 := self.nodeCount;
+    var n: int64 := 0;
+    while (n < nmax) {
+      if (self.NKind(n) == NK_TYPE_NAME && self.NSLen(n) >= 4 && StrCharAt(self.NSVal(n), 0) == 63) {
+        var teil: int64 := StrCharAt(self.NSVal(n), 1);   // 'e' Element, 'k' Schluessel, 'v' Wert
+        var nm: int64 := self.NIVal(n);
+        var d: int64 := 0;
+        while (d < sNc) {
+          var sd: int64 := sN + d * PARSER_NODE_SIZE;
+          var k: int64 := peek64(sd);
+          var sz: int64 := peek64(sd + NODE_OFF_C0);
+          if (sz >= 0 && peek64(sd + NODE_OFF_ISPUB) != 0
+              && (k == NK_VAR_DECL || k == NK_CON_DECL || k == NK_TYPE_DECL)
+              && self._gtSeq((sS + peek64(sd + NODE_OFF_SVAL)) as pchar, peek64(sd + NODE_OFF_SLEN), self.NSVal(nm), self.NSLen(nm)) != 0) {
+            var zs: int64 := sN + sz * PARSER_NODE_SIZE;
+            var zk: int64 := peek64(zs);
+            var q: int64 := 0 - 1;
+            if (teil == 101 && (zk == NK_TYPE_ARRAY || zk == NK_TYPE_ARRAY_FIXED)) { q := peek64(zs + NODE_OFF_C0); }
+            else if (teil != 101 && zk == NK_TYPE_NAME && peek64(zs + NODE_OFF_SLEN) == 3
+                     && self._gtSeq((sS + peek64(zs + NODE_OFF_SVAL)) as pchar, 3, "Map"c, 3) != 0) {
+              if (teil == 107) { q := peek64(zs + NODE_OFF_C0); } else { q := peek64(zs + NODE_OFF_C1); }
+            }
+            // eine Zeile [M]T braucht die elementweise Kopie, die der Parser nicht gebaut hat
+            if (q >= 0 && peek64(sN + q * PARSER_NODE_SIZE) != NK_TYPE_ARRAY_FIXED) {
+              var neu: int64 := self._aliasKlon(sN, sS, q);
+              memcpy(self._noff(n), self._noff(neu), PARSER_NODE_SIZE);
+              cnt += 1;
+            }
+            d := sNc;
+          }
+          d += 1;
+        }
+      }
+      n += 1;
+    }
+    return cnt;
+  }
+
+  // Wie _deklTyp, fuer den Namen eines Knotens.
+  fn _deklName(nm: pchar, nl: int64): int64 {
+    var i: int64 := self.deklN - 1;
+    while (i >= 0) {
+      var d: int64 := peek64(self.dekl + i * 8);
+      if (self._gtSeq(self.NSVal(d), self.NSLen(d), nm, nl) != 0) { return self.NChild0(d); }
+      i := i - 1;
+    }
+    return 0 - 1;
+  }
+
   fn _istTyp(tn: int64, name: pchar, len: int64): int64 {
     if (tn < 0 || self.NKind(tn) != NK_TYPE_NAME) { return 0; }
     return self._gtSeq(self.NSVal(tn), self.NSLen(tn), name, len);
@@ -5888,11 +5978,205 @@ pub type Parser = class {
     return rn;
   }
 
-  fn _parseForArray(ti: int64, varTok: int64): int64 {
-    self.Advance();   // 'in'
-    var sTok: int64 := self.cur;
-    self.Advance();
-    var tn: int64 := self._deklTyp(sTok);
+  // #3838: Typknoten des Sammlungsausdrucks -- wie _pzTypVon, dazu `self`,
+  // Methodenergebnis und Typalias. Nur was in DIESER Unit VOR der Stelle steht.
+  // Liefert fuer `self` die Klassendeklaration selbst, -1 wenn unbekannt.
+  fn _sammlTyp(e: int64): int64 {
+    if (e < 0) { return 0 - 1; }
+    var k: int64 := self.NKind(e);
+    var t: int64 := 0 - 1;
+    if (k == NK_IDENT) {
+      if (self.klasse >= 0 && self._gtSeq(self.NSVal(e), self.NSLen(e), "self"c, 4) != 0) { return self.klasse; }
+      t := self._deklName(self.NSVal(e), self.NSLen(e));
+    } else if (k == NK_CAST) {
+      t := self.NChild1(e);
+    } else if (k == NK_INDEX) {
+      var at: int64 := self._sammlTyp(self.NChild0(e));
+      if (at >= 0 && (self.NKind(at) == NK_TYPE_ARRAY || self.NKind(at) == NK_TYPE_ARRAY_FIXED)) { t := self.NChild0(at); }
+    } else if (k == NK_FIELD) {
+      var f: int64 := self._sammlGlied(self.NChild0(e), e, 0);
+      if (f >= 0) { t := self.NChild0(f); }
+    } else if (k == NK_CALL && self.NIVal(e) == 0) {
+      t := self._pzSuche(self.NSVal(e), self.NSLen(e), 1);
+    } else if (k == NK_CALL && self.NIVal(e) == 1) {
+      var m: int64 := self._sammlGlied(self.NChild0(e), e, 1);
+      if (m >= 0) { t := self.NChild1(m); }
+    }
+    var tiefe: int64 := 0;
+    while (t >= 0 && tiefe < 16 && self.NKind(t) == NK_TYPE_NAME && self.NChild0(t) < 0) {
+      var z: int64 := self._pzSuche(self.NSVal(t), self.NSLen(t), 2);
+      if (z < 0 || self.NKind(z) == NK_FIELD_DECL || self.NKind(z) == NK_FIELD) { return t; }
+      t := z;
+      tiefe += 1;
+    }
+    return t;
+  }
+
+  // Feld (methode=0) oder Methode (1) namens `name` am Typ des Ausdrucks `basis`.
+  // Generische Typen (mit Typargumenten) bleiben unbekannt: ihr Feldtyp nennt `T`.
+  fn _sammlGlied(basis: int64, name: int64, methode: int64): int64 {
+    var t: int64 := self._sammlTyp(basis);
+    if (t < 0) { return 0 - 1; }
+    var d: int64 := 0 - 1;
+    if (self.NKind(t) == NK_TYPE_DECL || self.NKind(t) == NK_STRUCT_DECL) { d := t; }
+    else if (self.NKind(t) == NK_TYPE_NAME && self.NChild0(t) < 0 && self.NChild1(t) < 0) { d := self._typDekl(t); }
+    if (d < 0) { return 0 - 1; }
+    var tiefe: int64 := 0;
+    while (d >= 0 && tiefe < 32) {
+      var g: int64 := self.NChild0(d);
+      if (methode != 0) { g := self.NChild1(d); }
+      while (g >= 0) {
+        if (self._gtSeq(self.NSVal(g), self.NSLen(g), self.NSVal(name), self.NSLen(name)) != 0) { return g; }
+        g := self.NNext(g);
+      }
+      var eltern: int64 := peek64(self._noff(d) + NODE_OFF_C2);   // `extends`
+      var naechste: int64 := 0 - 1;
+      if (eltern >= 0 && self.NKind(d) == NK_TYPE_DECL && self.NKind(eltern) == NK_TYPE_NAME) { naechste := self._typDekl(eltern); }
+      d := naechste;
+      tiefe += 1;
+    }
+    return 0 - 1;
+  }
+
+  fn _typDekl(name: int64): int64 {
+    var i: int64 := 0;
+    while (i < self.nodeCount) {
+      if ((self.NKind(i) == NK_TYPE_DECL || self.NKind(i) == NK_STRUCT_DECL)
+          && self._gtSeq(self.NSVal(i), self.NSLen(i), self.NSVal(name), self.NSLen(name)) != 0) { return i; }
+      i += 1;
+    }
+    return 0 - 1;
+  }
+
+  // Frischer Knotenbaum des Ausdrucks ab Token `a` (ein Knoten darf nur einmal haengen).
+  fn _klon(a: int64): int64 {
+    var sichern: int64 := self.cur;
+    self.cur := a;
+    var n: int64 := self.ParseExpr();
+    self.cur := sichern;
+    return n;
+  }
+
+  // Schreibt der Rumpf die durchlaufene Kette (Token a..b) oder laesst sie
+  // wachsen? kTok >= 0: eine Map, `kette[k] :=` mit dem Schluessel ist erlaubt.
+  fn _kettePruefen(von: int64, bis: int64, a: int64, b: int64, kTok: int64) {
+    var n: int64 := b - a;
+    var i: int64 := von;
+    while (i + n <= bis) {
+      var j: int64 := 0;
+      while (j < n && self.TokKind(i + j) == self.TokKind(a + j)
+             && self._gtSeq(self.src + self._tokOff(i + j), self._tokLen(i + j), self.src + self._tokOff(a + j), self._tokLen(a + j)) != 0) { j += 1; }
+      if (j == n && self.TokKind(i - 1) != TK_DOT) {
+        if (self._istZuweisung(i + n) != 0) {
+          self._err("die durchlaufene Sammlung darf im Schleifenrumpf nicht neu zugewiesen werden (#3172)"c);
+        }
+        if (self.TokKind(i - 1) == TK_LPAREN && (self._tokTextEq(i - 2, "push"c) != 0 || self._tokTextEq(i - 2, "pop"c) != 0)) {
+          self._err("push/pop auf das durchlaufene Array ist im Schleifenrumpf nicht erlaubt (#3172)"c);
+        }
+        if (kTok >= 0 && self._tokTextEq(i - 1, "delete"c) != 0) {
+          self._err("delete auf die durchlaufene Map ist im Schleifenrumpf nicht erlaubt (#2831)"c);
+        }
+        if (kTok >= 0 && self.TokKind(i + n) == TK_LBRACK) {
+          var tiefe: int64 := 0;
+          var e: int64 := i + n;
+          while (e < bis) {
+            if (self.TokKind(e) == TK_LBRACK) { tiefe += 1; }
+            if (self.TokKind(e) == TK_RBRACK) { tiefe -= 1; if (tiefe == 0) { break; } }
+            e += 1;
+          }
+          if (self._istZuweisung(e + 1) != 0 && (e != i + n + 2
+              || self._gtSeq(self.src + self._tokOff(e - 1), self._tokLen(e - 1), self.src + self._tokOff(kTok), self._tokLen(kTok)) == 0)) {
+            self._err("in `for k, v in m` darf nur `m[k]` mit dem Schleifenschluessel k beschrieben werden, sonst kann die Map wachsen (#2831)"c);
+          }
+        }
+      }
+      i += 1;
+    }
+  }
+
+  // Feste Arrays werden je Durchlauf ueber den Ausdruck gelesen: keiner seiner
+  // Namen (Basis, Index) darf im Rumpf zugewiesen werden.
+  fn _namenPruefen(von: int64, bis: int64, a: int64, b: int64) {
+    var t: int64 := a;
+    while (t < b) {
+      if (self.TokKind(t) == TK_IDENT && (t == a || self.TokKind(t - 1) != TK_DOT)) {
+        var i: int64 := von;
+        while (i < bis) {
+          if (self.TokKind(i) == TK_IDENT && self.TokKind(i - 1) != TK_DOT && self._istZuweisung(i + 1) != 0
+              && self._gtSeq(self.src + self._tokOff(i), self._tokLen(i), self.src + self._tokOff(t), self._tokLen(t)) != 0) {
+            self._err("die durchlaufene Sammlung (Basis oder Index) darf im Schleifenrumpf nicht neu zugewiesen werden (#3172, #3838)"c);
+          }
+          i += 1;
+        }
+      }
+      t += 1;
+    }
+  }
+
+  // Synthetischer Name aus den Token a..b (mit Leerzeichen, also nie ein Programmname).
+  fn _synLokal(ti: int64, a: int64, b: int64, typ: int64, init: int64): int64 {
+    var d: int64 := self._synBereich(NK_VAR_DECL, ti, a, b);
+    self._sc0(d, typ);
+    self._sc1(d, init);
+    return d;
+  }
+
+  // `x[j1]..` bzw. `S[i][j1]..` fuer die elementweise Kopie einer Zeile.
+  fn _synZelle(ti: int64, basis: int64, varTok: int64, sTok: int64, tiefe: int64): int64 {
+    var n: int64 := basis;
+    var d: int64 := 0;
+    while (d < tiefe) {
+      var ix: int64 := self._alloc(NK_INDEX, ti);
+      self._sc0(ix, n);
+      self._sc1(ix, self._synBereich(NK_IDENT, ti, varTok, sTok + d));
+      n := ix;
+      d += 1;
+    }
+    return n;
+  }
+
+  // Zeile eines mehrdimensionalen [N][M]T elementweise nach x kopieren: eine
+  // Zuweisung `var z: [M]T := S[i]` liefert heute Nullen.
+  fn _synKopie(ti: int64, varTok: int64, sTok: int64, eStart: int64, ixName: int64, typ: int64, tiefe: int64): int64 {
+    if (self.NKind(typ) == NK_TYPE_ARRAY_FIXED) {
+      var lauf: int64 := self._synBereich(NK_IDENT, ti, varTok, sTok + tiefe);
+      var body: int64 := self._alloc(NK_BLOCK, ti);
+      self._sc0(body, self._synKopie(ti, varTok, sTok, eStart, ixName, self.NChild0(typ), tiefe + 1));
+      return self._synSchleife(ti, lauf, self.NChild1(typ), body);
+    }
+    var ziel: int64 := self._synZelle(ti, self._synIdent(ti, varTok), varTok, sTok, tiefe);
+    var q: int64 := self._alloc(NK_INDEX, ti);
+    self._sc0(q, self._klon(eStart));
+    self._sc1(q, self._synBereich(NK_IDENT, ti, ixName - 1, sTok));
+    var zu: int64 := self._alloc(NK_ASSIGN, ti);
+    self._sc0(zu, ziel);
+    self._sc1(zu, self._synZelle(ti, q, varTok, sTok, tiefe));
+    return zu;
+  }
+
+  // `for x in E`, E = Name, Feld, Element, Aufruf oder Teilbereich (#3838).
+  // Der Cursor steht hinter E.
+  fn _parseForArray(ti: int64, varTok: int64, eStart: int64): int64 {
+    var eEnd: int64 := self.cur;
+    var sTok: int64 := eStart;
+    var lo: int64 := 0 - 1;
+    var hi: int64 := 0 - 1;
+    var ausdruck: int64 := 0 - 1;
+    var einName: int64 := 0;
+    if (eEnd == eStart + 1) { einName := 1; ausdruck := self._synIdent(ti, sTok); }
+    else { ausdruck := self._klon(eStart); }
+    // Teilbereich a[lo..hi]: keine Ansicht bauen, ueber a mit Versatz laufen.
+    if (einName == 0 && self.NKind(ausdruck) == NK_CALL && self.NIVal(ausdruck) == 0 && self.NSLen(ausdruck) >= 12
+        && self._gtSeq(self.NSVal(ausdruck), 12, "_ansicht_neu"c, 12) != 0) {
+      var basis: int64 := self.NChild0(ausdruck);
+      lo := self.NNext(basis);
+      hi := self.NNext(lo);
+      self._sn(basis, 0 - 1);
+      self._sn(lo, 0 - 1);
+      self._sn(hi, 0 - 1);
+      ausdruck := basis;
+    }
+    var tn: int64 := self._sammlTyp(ausdruck);
     var et: int64 := 0 - 1;
     var groesse: int64 := 0 - 1;
     if (tn >= 0 && self.NKind(tn) == NK_TYPE_ARRAY) {
@@ -5900,25 +6184,118 @@ pub type Parser = class {
     } else if (tn >= 0 && self.NKind(tn) == NK_TYPE_ARRAY_FIXED) {
       et := self.NChild0(tn);
       groesse := self.NChild1(tn);
+    } else if (self._istTyp(tn, "Ansicht"c, 7) != 0) {
+      et := self.NChild1(tn);
+    } else if (einName != 0) {
+      var fremd: int64 := self._fremdName(sTok);
+      if (fremd >= 0) { et := self._offenTyp("?elem"c, fremd); }
     }
-    if (et < 0 || self.NKind(et) == NK_TYPE_ARRAY || self.NKind(et) == NK_TYPE_ARRAY_FIXED) {
-      self._err("for ... in erwartet einen Bereich a..b, `a downto b`, range(...) oder eine zuvor in dieser Datei deklarierte Variable vom Typ T[N] oder array<T> mit Elementtyp, eindimensional (#3172)"c);
+    if (et < 0) {
+      self._err("for ... in erwartet einen Bereich a..b, `a downto b`, range(...) oder ein Array vom Typ T[N] oder array<T> (auch [N]T), dessen Typ diese Datei vor der Schleife nennt -- sonst erst in eine Variable mit ausgeschriebenem Typ legen (#3172, #3838)"c);
       return self._alloc(NK_BLOCK, ti);
+    }
+    var hatRuf: int64 := 0;
+    var t: int64 := eStart;
+    while (t < eEnd) {
+      if (self.TokKind(t) == TK_LPAREN) { hatRuf := 1; }
+      t += 1;
     }
     self.Match(TK_DO);
     var von: int64 := self.cur;
+    var deklAlt: int64 := self.deklN;
+    self._merkDekl(self._synVar(ti, varTok, et, 0 - 1));   // `for z in zeile` im Rumpf
     var body: int64 := self._schleifenRumpf();
-    self._rumpfPruefen(von, self.cur, sTok, 0 - 1, 0);
+    self.deklN := deklAlt;
+    var bis: int64 := self.cur;
+    var fest: int64 := 0;
+    if (tn >= 0 && self.NKind(tn) == NK_TYPE_ARRAY_FIXED) { fest := 1; }
+    if (einName != 0) {
+      self._rumpfPruefen(von, bis, sTok, 0 - 1, 0);
+    } else if (lo >= 0) {
+      var basisEnde: int64 := eStart;   // Kette vor dem `[lo..hi]`
+      while (basisEnde < eEnd && self.TokKind(basisEnde) != TK_LBRACK) { basisEnde += 1; }
+      self._kettePruefen(von, bis, eStart, basisEnde, 0 - 1);
+    } else {
+      self._kettePruefen(von, bis, eStart, eEnd, 0 - 1);
+      if (fest != 0) { self._namenPruefen(von, bis, eStart, eEnd); }
+    }
+    // Dynamische Arrays aus Feld, Element oder Aufruf einmal in eine
+    // Hilfsvariable (ein Verweis): der Ausdruck laeuft genau einmal. Ein festes
+    // [N]T darf nicht kopiert werden (die Kopie liefert heute Muell).
+    var vor: int64 := 0 - 1;
+    var basisTok: int64 := 0 - 1;   // >= 0: Basis ist die Hilfsvariable
+    if (einName == 0 && (fest == 0 || hatRuf != 0)) {
+      if (fest != 0) {
+        self._err("for ... in: ein Aufruf mit Ergebnis [N]T geht hier nicht -- erst in eine Variable legen (#3838)"c);
+      }
+      // bei `a[lo..hi]` ist die Basis alles vor der `[`
+      var nameEnde: int64 := eEnd;
+      if (lo >= 0) { nameEnde := eEnd + 1; }
+      vor := self._synLokal(ti, eStart, nameEnde, tn, ausdruck);
+      basisTok := nameEnde;
+      ausdruck := self._synBereich(NK_IDENT, ti, eStart, nameEnde);
+    }
     // Index heisst wie der Text des Schleifenkopfs.
     var lauf: int64 := self._synBereich(NK_IDENT, ti, varTok - 1, sTok);
-    if (groesse < 0) { groesse := self._synRuf(ti, "len"c, self._synIdent(ti, sTok), 0 - 1, 0 - 1); }
-    var ix: int64 := self._alloc(NK_INDEX, ti);
-    self._sc0(ix, self._synIdent(ti, sTok));
-    self._sc1(ix, self._synBereich(NK_IDENT, ti, varTok - 1, sTok));
-    var d: int64 := self._synVar(ti, varTok, et, ix);
-    self._sn(d, self.NChild0(body));
+    var idx: int64 := self._synBereich(NK_IDENT, ti, varTok - 1, sTok);
+    var stop: int64 := groesse;
+    if (lo >= 0) {
+      // Beide Grenzen beim Eintritt festhalten: `var <von>: int64 := lo;` und
+      // `var <anz>: int64 := hi - <von> + 1;` -- Index = <von> + i.
+      var von0: int64 := self._synLokal(ti, varTok + 1, sTok, self._synKnotenName(NK_TYPE_NAME, ti, "int64"c), lo);
+      if (vor < 0) { vor := von0; } else { self._sn(vor, von0); }
+      var minus: int64 := self._alloc(NK_BINOP, ti);
+      self._siv(minus, TK_MINUS);
+      self._sc0(minus, hi);
+      self._sc1(minus, self._synBereich(NK_IDENT, ti, varTok + 1, sTok));
+      var zahl: int64 := self._alloc(NK_BINOP, ti);
+      self._siv(zahl, TK_PLUS);
+      self._sc0(zahl, minus);
+      self._sc1(zahl, self._synZahl(ti, 1));
+      var anz: int64 := self._synLokal(ti, varTok, sTok, self._synKnotenName(NK_TYPE_NAME, ti, "int64"c), zahl);
+      self._sn(von0, anz);
+      stop := self._synBereich(NK_IDENT, ti, varTok, sTok);
+      var plus: int64 := self._alloc(NK_BINOP, ti);
+      self._siv(plus, TK_PLUS);
+      self._sc0(plus, self._synBereich(NK_IDENT, ti, varTok + 1, sTok));
+      self._sc1(plus, idx);
+      idx := plus;
+    } else if (stop < 0) {
+      var arg: int64 := 0 - 1;
+      if (basisTok >= 0) { arg := self._synBereich(NK_IDENT, ti, eStart, basisTok); }
+      else if (einName != 0) { arg := self._synIdent(ti, sTok); }
+      else { arg := self._klon(eStart); }
+      stop := self._synRuf(ti, "len"c, arg, 0 - 1, 0 - 1);
+    }
+    var d: int64 := 0 - 1;
+    var kopf: int64 := 0 - 1;
+    if (self.NKind(et) == NK_TYPE_ARRAY_FIXED) {
+      if (hatRuf != 0 || lo >= 0) {
+        self._err("for ... in: Zeilen eines mehrdimensionalen Arrays nur aus Variable, Feld oder Element (#3838)"c);
+        return self._alloc(NK_BLOCK, ti);
+      }
+      d := self._synVar(ti, varTok, et, 0 - 1);
+      kopf := self._synKopie(ti, varTok, sTok, eStart, varTok, et, 0);
+      self._sn(d, kopf);
+      self._sn(kopf, self.NChild0(body));
+    } else {
+      var ix: int64 := self._alloc(NK_INDEX, ti);
+      if (lo >= 0) { self._sc0(ix, ausdruck); }
+      else if (basisTok >= 0 || einName != 0) { self._sc0(ix, ausdruck); }
+      else { self._sc0(ix, self._klon(eStart)); }
+      self._sc1(ix, idx);
+      d := self._synVar(ti, varTok, et, ix);
+      self._sn(d, self.NChild0(body));
+    }
     self._sc0(body, d);
-    return self._synSchleife(ti, lauf, groesse, body);
+    var schleife: int64 := self._synSchleife(ti, lauf, stop, body);
+    if (vor < 0) { return schleife; }
+    var aussen: int64 := self._alloc(NK_BLOCK, ti);
+    var letzt: int64 := vor;
+    while (self.NNext(letzt) >= 0) { letzt := self.NNext(letzt); }
+    self._sn(letzt, schleife);
+    self._sc0(aussen, vor);
+    return aussen;
   }
 
   fn _parseForMap(ti: int64, kTok: int64): int64 {
@@ -5927,39 +6304,81 @@ pub type Parser = class {
     self.Expect(TK_IDENT);
     self.Expect(TK_IN);
     var mTok: int64 := self.cur;
-    self.Expect(TK_IDENT);
+    var ausdruck: int64 := 0 - 1;
+    if (self.TokKind(mTok + 1) == TK_LBRACE || self.TokKind(mTok + 1) == TK_DO) { self.Expect(TK_IDENT); }
+    else { ausdruck := self.ParseExpr(); }
+    var mEnd: int64 := self.cur;
     if (self._gtSeq(self.src + self._tokOff(kTok), self._tokLen(kTok), self.src + self._tokOff(vTok), self._tokLen(vTok)) != 0) {
       self._err("for k, v in m: die beiden Schleifenvariablen brauchen verschiedene Namen (#2831)"c);
     }
-    var tn: int64 := self._deklTyp(mTok);
+    var einName: int64 := 0;
+    if (mEnd == mTok + 1) { einName := 1; ausdruck := self._synIdent(ti, mTok); }
+    var tn: int64 := self._sammlTyp(ausdruck);
+    if (einName != 0 && self._istTyp(tn, "Map"c, 3) == 0) {
+      var fremd: int64 := self._fremdName(mTok);
+      if (fremd >= 0) {
+        var m: int64 := self._synKnotenName(NK_TYPE_NAME, ti, "Map"c);
+        self._sc0(m, self._offenTyp("?key"c, fremd));
+        self._sc1(m, self._offenTyp("?val"c, fremd));
+        tn := m;
+      }
+    }
     if (self._istTyp(tn, "Map"c, 3) == 0 || self.NChild0(tn) < 0 || self.NChild1(tn) < 0) {
-      self._err("for k, v in m: m muss eine zuvor in dieser Datei deklarierte Variable vom Typ Map<K,V> sein; Index und Wert eines Arrays gibt es nicht (#2831)"c);
+      self._err("for k, v in m: m muss eine Variable vom Typ Map<K,V> sein (auch Feld, Element oder Aufrufergebnis), deren Typ diese Datei vor der Schleife nennt; Index und Wert eines Arrays gibt es nicht (#2831, #3838)"c);
       return self._alloc(NK_BLOCK, ti);
     }
     self.Match(TK_DO);
     var von: int64 := self.cur;
+    var deklAlt: int64 := self.deklN;
+    self._merkDekl(self._synVar(ti, kTok, self.NChild0(tn), 0 - 1));
+    self._merkDekl(self._synVar(ti, vTok, self.NChild1(tn), 0 - 1));
     var body: int64 := self._schleifenRumpf();
-    self._rumpfPruefen(von, self.cur, mTok, kTok, 1);
+    self.deklN := deklAlt;
+    // Feld, Element oder Aufruf: einmal in eine Hilfsvariable (eine Map ist ein
+    // Verweis, `m[k] :=` trifft dieselbe). Die Map-Helfer brauchen einen Namen.
+    var nameTok: int64 := mTok;
+    var vor: int64 := 0 - 1;
+    if (einName != 0) {
+      self._rumpfPruefen(von, self.cur, mTok, kTok, 1);
+    } else {
+      self._kettePruefen(von, self.cur, mTok, mEnd, kTok);
+      vor := self._synLokal(ti, mTok, mEnd, tn, ausdruck);
+    }
     self.mapopsNoetig := 1;
     var lauf: int64 := self._synBereich(NK_IDENT, ti, kTok - 1, mTok);
-    var kRuf: int64 := self._synRuf(ti, "_lyx_map_key"c, self._synMapZahl(ti, mTok),
+    var kRuf: int64 := self._synRuf(ti, "_lyx_map_key"c, self._synMapAls(ti, mTok, mEnd, einName),
                                     self._synBereich(NK_IDENT, ti, kTok - 1, mTok), 0 - 1);
     var dk: int64 := self._synVar(ti, kTok, self.NChild0(tn), self._synCast(ti, kRuf, self.NChild0(tn)));
     var ix: int64 := self._alloc(NK_INDEX, ti);
-    self._sc0(ix, self._synIdent(ti, mTok));
+    self._sc0(ix, self._synMapName(ti, mTok, mEnd, einName));
     self._sc1(ix, self._synIdent(ti, kTok));
     var dv: int64 := self._synVar(ti, vTok, self.NChild1(tn), ix);
     self._sn(dk, dv);
     self._sn(dv, self.NChild0(body));
     self._sc0(body, dk);
     var wenn: int64 := self._alloc(NK_IF, ti);
-    self._sc0(wenn, self._synRuf(ti, "_lyx_map_used"c, self._synMapZahl(ti, mTok),
+    self._sc0(wenn, self._synRuf(ti, "_lyx_map_used"c, self._synMapAls(ti, mTok, mEnd, einName),
                                  self._synBereich(NK_IDENT, ti, kTok - 1, mTok), 0 - 1));
     self._sc1(wenn, body);
+    var innen: int64 := self._alloc(NK_BLOCK, ti);
+    self._sc0(innen, wenn);
+    var stop: int64 := self._synRuf(ti, "_lyx_map_cap"c, self._synMapAls(ti, mTok, mEnd, einName), 0 - 1, 0 - 1);
+    var schleife: int64 := self._synSchleife(ti, lauf, stop, innen);
+    if (vor < 0) { return schleife; }
     var aussen: int64 := self._alloc(NK_BLOCK, ti);
-    self._sc0(aussen, wenn);
-    var stop: int64 := self._synRuf(ti, "_lyx_map_cap"c, self._synMapZahl(ti, mTok), 0 - 1, 0 - 1);
-    return self._synSchleife(ti, lauf, stop, aussen);
+    self._sn(vor, schleife);
+    self._sc0(aussen, vor);
+    return aussen;
+  }
+
+  fn _synMapName(ti: int64, mTok: int64, mEnd: int64, einName: int64): int64 {
+    if (einName != 0) { return self._synIdent(ti, mTok); }
+    return self._synBereich(NK_IDENT, ti, mTok, mEnd);
+  }
+
+  // Map-Zeiger als int64 fuer die Helfer in std/mapops.lyx.
+  fn _synMapAls(ti: int64, mTok: int64, mEnd: int64, einName: int64): int64 {
+    return self._synCast(ti, self._synMapName(ti, mTok, mEnd, einName), self._synKnotenName(NK_TYPE_NAME, ti, "int64"c));
   }
 
   // `delete m[k];` -- `delete` ist weich: erkannt nur vor zwei Namen/`[`.
@@ -6004,7 +6423,10 @@ pub type Parser = class {
     if (self.Check(TK_COMMA) != 0) { return self._parseForMap(ti, varTok); }
     if (self.Check(TK_IN) != 0 && self.TokKind(self.cur + 1) == TK_IDENT
         && (self.TokKind(self.cur + 2) == TK_LBRACE || self.TokKind(self.cur + 2) == TK_DO)) {
-      return self._parseForArray(ti, varTok);
+      self.Advance();   // 'in'
+      var nTok: int64 := self.cur;
+      self.Advance();
+      return self._parseForArray(ti, varTok, nTok);
     }
 
     // WP-1.1-A: for i in range([start,] stop) { }
@@ -6045,6 +6467,7 @@ pub type Parser = class {
       // daran, dass nach dem ersten Ausdruck `downto` steht statt `..`:
       // `downto` ist ein Schluesselwort ohne Infix-Bindungsstaerke, ParseExpr
       // kehrt davor zurueck.
+      var eStart: int64 := self.cur;
       var rangeNi: int64 := self.ParseExpr();
       var inDir: int64 := 0;
       var inLo: int64 := 0 - 1;
@@ -6055,10 +6478,11 @@ pub type Parser = class {
         inLo := rangeNi;
         inHi := self.ParseExpr();
       } else {
-        if (rangeNi < 0 || self.NKind(rangeNi) != NK_RANGE) {
+        if (rangeNi < 0) {
           self._err("for ... in erwartet einen Bereich a..b, `a downto b` oder range(...)"c);
           return rangeNi;
         }
+        if (self.NKind(rangeNi) != NK_RANGE) { return self._parseForArray(ti, varTok, eStart); }   // #3838
         // #2150: Den offenen Bereich `a..` gibt es nur fuer `in` — im Schleifenkopf
         // haette er kein Ende, und NK_FOR saehe c1 = -1.
         if (self.NChild1(rangeNi) < 0) {
@@ -7796,6 +8220,8 @@ pub type Parser = class {
           self.Advance();
           var pzKlasseAlt: int64 := self.pzGlobal;   // #2813: self/Felder nur im Klassenrumpf
           self._pzKlassenVorlauf(n);
+          var klasseAlt: int64 := self.klasse;
+          self.klasse := n;
           // Use 0-1 sentinel: bootstrap compiles literal -1 as 0 (known bug).
           var cFldHead: int64 := 0 - 1;
           var cFldTail: int64 := 0 - 1;
@@ -7925,6 +8351,7 @@ pub type Parser = class {
               }
               if (cMthHead < 0) { cMthHead := mHead; cMthTail := cm; }
               else { self._sn(cMthTail, mHead); cMthTail := cm; }
+              self._sc1(n, cMthHead);
             } else {
               // #1090: `static` vor einem FELD wird abgewiesen -- aber mit
               // einer Meldung, die den Grund nennt. Ein statisches Feld
@@ -7951,12 +8378,14 @@ pub type Parser = class {
               self.Match(TK_SEMI);
               if (cFldHead < 0) { cFldHead := cfn; cFldTail := cfn; }
               else { self._sn(cFldTail, cfn); cFldTail := cfn; }
+              self._sc0(n, cFldHead);
             }
           }
           self.Expect(TK_RBRACE);
           self.pzGlobal := pzKlasseAlt; self.pzN := pzKlasseAlt;   // #2813
           self._sc0(n, cFldHead);
           self._sc1(n, cMthHead);
+          self.klasse := klasseAlt;
         }
       } else if (self.Check(TK_IFACE) != 0) {
         // WP-16: interface declaration
@@ -8036,6 +8465,8 @@ pub type Parser = class {
           var fldTail: int64 := -1;
           var mthHead: int64 := -1;
           var mthTail: int64 := -1;
+          var strukAlt: int64 := self.klasse;   // #3838: `self.f` in Struct-Methoden
+          self.klasse := n;
           while (self.Check(TK_RBRACE) == 0 && self.Check(TK_EOF) == 0) {
             var mPub: int64 := 0;
             if (self.Match(TK_PUB) != 0) { mPub := 1; }
@@ -8044,6 +8475,7 @@ pub type Parser = class {
               var m: int64 := self.ParseFuncDecl(mPub);
               if (mthHead == -1) { mthHead := m; mthTail := m; }
               else { self._sn(mthTail, m); mthTail := m; }
+              self._sc1(n, mthHead);
             } else {
               // WP-4.1-B: optional @big_endian annotation before field name
               // #1864: dieselbe Aufzaehlung wie in ParseStructDecl — die beiden
@@ -8086,11 +8518,13 @@ pub type Parser = class {
               self.Match(TK_SEMI);
               if (fldHead == -1) { fldHead := fn2; fldTail := fn2; }
               else { self._sn(fldTail, fn2); fldTail := fn2; }
+              self._sc0(n, fldHead);
             }
           }
           self.Expect(TK_RBRACE);
           self._sc0(n, fldHead);
           self._sc1(n, mthHead);
+          self.klasse := strukAlt;
         }
       } else {
         // B2: Typ-Alias `type X = <type>` — Target speichern (vorher verworfen) + iv-Bit1=alias.

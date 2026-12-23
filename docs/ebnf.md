@@ -1479,19 +1479,31 @@ MoveStmt            = "move" Ident "to" Ident [ ";" ] ;
 
 (* #3172 / #2831: Schleifen ueber eingebaute Sammlungen.
 
-   `for x in S`     S ist eine Variable vom Typ `T[N]`, `[N]T`, `array<T>` oder
-                    `array[T]` (eindimensional, Elementtyp angegeben).
-   `for k, v in m`  m ist eine Variable vom Typ `Map<K,V>`. ZWEI Namen heissen
-                    immer Schluessel und Wert; eine Form Index+Wert fuer Arrays
-                    (`for i, s in scores`) gibt es nicht und wird abgewiesen.
+   `for x in S`     S ist ein Array vom Typ `T[N]`, `[N]T`, `array<T>`,
+                    `array[T]` oder `Ansicht<T>`.
+   `for k, v in m`  m ist eine `Map<K,V>`. ZWEI Namen heissen immer Schluessel
+                    und Wert; eine Form Index+Wert fuer Arrays (`for i, s in
+                    scores`) gibt es nicht und wird abgewiesen.
    `delete m[k]`    entfernt den Eintrag zu k; fehlt k, geschieht nichts. Es ist
                     eine Anweisung ohne Wert. Erlaubt ueberall, wo auch
                     `m[k] := v` erlaubt ist (auch an einer mit `let` gebundenen Map).
 
-   AUFLOESUNG. S und m muessen ein Name sein, dessen Deklaration (Local,
-   Parameter, Modulvariable) VOR der Schleife in derselben Datei steht. Felder,
-   Aufrufergebnisse, Teilbereiche, importierte Globale und Typaliase werden
-   abgewiesen; zuerst in eine Variable mit ausgeschriebenem Typ legen.
+   AUFLOESUNG (#3838). S und m duerfen sein: Variable, Parameter,
+   Modulvariable, Feld (`self.items`, `o.a.b`, auch geerbt), Element
+   (`rows[i]`), Aufruf- oder Methodenergebnis, Teilbereich `a[lo..hi]` (ohne
+   Ansicht-Kopie, Grenzen EINSCHLIESSLICH, beide beim Eintritt festgehalten).
+   Ihr Typ muss in DIESER Datei VOR der Schleife stehen (auch Typaliase und
+   Funktionsergebnisse). Aus importierten Units gehen nur blanke Namen: eine
+   `pub` Modulvariable (Array oder Map) und ein `pub` Array-Alias. Nicht
+   umgesetzt und gemeldet: Felder und Funktionsergebnisse importierter Typen,
+   Felder generischer Klassen, importierte mehrdimensionale Arrays, ein
+   Aufruf mit Ergebnis `[N]T`. Mehrdimensional `[N][M]T`: x ist eine Zeile
+   `[M]T` (Kopie); mehr als zwei Dimensionen gibt es nicht.
+
+   EINMAL. Ein Aufruf in S laeuft genau einmal. Ein dynamisches Array aus Feld,
+   Element oder Aufruf wird beim Eintritt als Verweis festgehalten. Ein festes
+   `[N]T` wird je Durchlauf ueber den Ausdruck gelesen; seine Namen (Basis,
+   Index) duerfen im Rumpf nicht zugewiesen werden.
 
    WERT. x, k und v sind Kopien wie bei `var x: T := S[i]` (bei Structs der
    Inhalt). Zuweisen ist erlaubt und aendert die Sammlung nicht. Sie gelten nur
