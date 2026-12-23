@@ -119,6 +119,7 @@ pub fn proxy_build_filter(bpfBuf: int64): int64 {
   n := px_allow_nr(bpfBuf, n, 45);   // recvfrom
   n := px_allow_nr(bpfBuf, n, 46);   // sendmsg
   n := px_allow_nr(bpfBuf, n, 47);   // recvmsg
+  if px_restr != 0 { n := px_allow_nr(bpfBuf, n, 55); }  // #3890: getsockopt(SO_TYPE)
   // Default: Kill
   px_emit(bpfBuf, n, PX_RET_K, 0, 0, PX_KILL); n := n + 1;
   return n;
@@ -196,6 +197,80 @@ var px_fixL: int64 := 0;   // Marke dazu
 var px_nfix: int64 := 0;
 var px_leaPos: int64 := 0; // Position des rip-Feldes der BPF-Adresse
 
+// #3890: Einschraenkungen aus Capability-Argumenten. Der Codegen setzt sie VOR
+// proxy_build_filter/px_build_server. Regeln je Operation: 0 tcp.connect,
+// 1 tcp.bind, 2 udp.bind. udp.connect fehlt mit Absicht: sendto/sendmsg mit
+// Zieladresse sind dem Hauptprozess erlaubt, eine Pruefung hier waere umgehbar.
+pub con PX_MAX_RULES: int64 := 32;
+pub con PX_MAX_EXEC:  int64 := 16;
+var px_restr: int64 := 0;    // Bit je Operation: nur Regeln erlaubt
+var px_nrule: int64 := 0;
+var px_rule:  int64 := 0;    // je 40 Byte: op, lo, hi, Adresse, Maske (LE-Bytefolge)
+var px_execRestr: int64 := 0;
+var px_nexec: int64 := 0;
+var px_exec:  int64 := 0;    // je 16 Byte: Zeiger, Laenge
+
+pub fn px_restrict_reset(): void {
+  if px_rule == 0 { px_rule := alloc(32 * 40); px_exec := alloc(16 * 16); }
+  px_restr := 0; px_nrule := 0; px_execRestr := 0; px_nexec := 0;
+}
+pub fn px_restrict_ops(bits: int64): void { px_restr := bits; }
+// 0 = kein Platz mehr (der Aufrufer bricht ab, statt die Regel fallen zu lassen)
+pub fn px_add_rule(op: int64, lo: int64, hi: int64, addr: int64, amask: int64): int64 {
+  if px_nrule >= PX_MAX_RULES { return 0; }
+  var r: int64 := px_rule + px_nrule * 40;
+  poke64(r, op); poke64(r + 8, lo); poke64(r + 16, hi); poke64(r + 24, addr); poke64(r + 32, amask);
+  px_nrule := px_nrule + 1;
+  return 1;
+}
+pub fn px_restrict_exec(on: int64): void { px_execRestr := on; }
+pub fn px_add_exec(p: int64, len: int64): int64 {
+  if px_nexec >= PX_MAX_EXEC || len > 511 { return 0; }
+  poke64(px_exec + px_nexec * 16, p); poke64(px_exec + px_nexec * 16 + 8, len);
+  px_nexec := px_nexec + 1;
+  return 1;
+}
+
+// IPv4-Literal "a.b.c.d" oder "a.b.c.d/n". Rueckgabe 1: Adresse und Maske in
+// der Bytefolge von sin_addr (erstes Oktett im niedrigsten Byte) nach out,
+// out+8. 0 = kein IPv4-Literal. Sema und Codegen benutzen dieselbe Funktion,
+// damit die Warnung genau dort entfaellt, wo eine Regel entsteht.
+pub fn px_ipv4(s: pchar, len: int64, out: int64): int64 {
+  var i: int64 := 0; var oct: int64 := 0; var addr: int64 := 0; var pre: int64 := 32;
+  while oct < 4 {
+    var v: int64 := 0; var d: int64 := 0;
+    while i < len && d < 4 {
+      var c: int64 := StrCharAt(s, i) & 255;
+      if c < 48 || c > 57 { break; }
+      v := v * 10 + c - 48; d := d + 1; i := i + 1;
+    }
+    if d == 0 || v > 255 { return 0; }
+    addr := addr | (v << (oct * 8));
+    oct := oct + 1;
+    if oct < 4 {
+      if i >= len { return 0; }
+      if (StrCharAt(s, i) & 255) != 46 { return 0; }
+      i := i + 1;
+    }
+  }
+  if i < len {
+    if (StrCharAt(s, i) & 255) == 47 {
+      i := i + 1; pre := 0; var pd: int64 := 0;
+      while i < len && pd < 3 {
+        var c2: int64 := StrCharAt(s, i) & 255;
+        if c2 < 48 || c2 > 57 { break; }
+        pre := pre * 10 + c2 - 48; pd := pd + 1; i := i + 1;
+      }
+      if pd == 0 || pre > 32 { return 0; }
+    }
+  }
+  if i != len { return 0; }
+  var amask: int64 := 0; var b: int64 := 0;
+  while b < pre { amask := amask | (1 << ((b / 8) * 8 + 7 - (b % 8))); b := b + 1; }
+  poke64(out, addr & amask); poke64(out + 8, amask);
+  return 1;
+}
+
 fn pxB(v: int64): void { poke8(px_b + px_p, v & 0xFF); px_p := px_p + 1; }
 fn pxD(v: int64): void { pxB(v); pxB(v >> 8); pxB(v >> 16); pxB(v >> 24); }
 
@@ -264,13 +339,66 @@ fn pxResolve(): void {
 
 fn pxInit(buf: int64): void {
   px_b := buf; px_p := 0;
-  px_lab := alloc(128 * 8); px_fixP := alloc(256 * 8); px_fixL := alloc(256 * 8);
+  px_lab := alloc(256 * 8); px_fixP := alloc(1024 * 8); px_fixL := alloc(1024 * 8);
   px_nlab := 0; px_nfix := 0;
 }
 fn pxDone(): int64 {
   pxResolve();
-  free(px_lab, 128 * 8); free(px_fixP, 256 * 8); free(px_fixL, 256 * 8);
+  free(px_lab, 256 * 8); free(px_fixP, 1024 * 8); free(px_fixL, 1024 * 8);
   return px_p;
+}
+
+// #3890: Port/Adresse vor connect (pass 0) bzw. bind (pass 1) pruefen. Die
+// sockaddr liegt als Kopie im Proxy (r12+40), das Hauptprogramm kann sie nach
+// der Pruefung nicht mehr aendern. Der Sockettyp entscheidet, welche Regeln
+// gelten. Faellt nie durch: endet in lRun oder lDeny.
+fn pxNetPruefung(pass: int64, mask: int64, lRun: int64, lDeny: int64, lInval: int64, lBadf: int64): void {
+  var lDg: int64 := pxNewLab();
+  pxMovRI(PXR_RAX, 4); pxSt(PXR_R12, PXF_STAT + 8, PXR_RAX);
+  pxMovRR(PXR_RDI, PXR_R14); pxMovRI(PXR_RSI, 1); pxMovRI(PXR_RDX, 3);     // SOL_SOCKET, SO_TYPE
+  pxLea(PXR_R10, PXR_R12, PXF_STAT); pxLea(PXR_R8, PXR_R12, PXF_STAT + 8);
+  pxMovRI(PXR_RAX, 55); pxSyscall();
+  pxTest(PXR_RAX, PXR_RAX); pxJcc(PXC_S, lBadf);
+  pxLd32s(PXR_RAX, PXR_R12, PXF_STAT);
+  pxAluI(PXA_CMP, PXR_RAX, 1); pxJcc(PXC_NE, lDg);
+  var strom: int64 := 0; var strBit: int64 := 1;
+  if pass != 0 { strom := 1; strBit := 2; }
+  pxNetOp(strom, mask & strBit, lRun, lDeny, lInval);
+  pxLabel(lDg);
+  pxAluI(PXA_CMP, PXR_RAX, 2); pxJcc(PXC_NE, lDeny);
+  if pass == 0 { pxNetOp(0 - 1, mask & 4, lRun, lDeny, lInval); }
+  else { pxNetOp(2, mask & 8, lRun, lDeny, lInval); }
+}
+
+fn pxNetOp(op: int64, erlaubt: int64, lRun: int64, lDeny: int64, lInval: int64): void {
+  if erlaubt == 0 { pxJmp(lDeny); return; }
+  if op < 0 { pxJmp(lRun); return; }
+  if (px_restr & (1 << op)) == 0 { pxJmp(lRun); return; }
+  pxLd(PXR_RAX, PXR_R12, 32); pxAluI(PXA_CMP, PXR_RAX, 8); pxJcc(PXC_L, lInval);
+  var i: int64 := 0;
+  while i < px_nrule {
+    var r: int64 := px_rule + i * 40;
+    if peek64(r) == op {
+      var lNext: int64 := pxNewLab();
+      // Port in Netzreihenfolge: sockaddr+2, +3
+      pxLdB(PXR_RAX, PXR_R12, 42); pxB(0x48); pxB(0xC1); pxB(0xE0); pxB(0x08);   // shl rax,8
+      pxLdB(PXR_RCX, PXR_R12, 43); pxB(0x48); pxB(0x09); pxB(0xC8);              // or rax,rcx
+      pxAluI(PXA_CMP, PXR_RAX, peek64(r + 8));  pxJcc(PXC_B, lNext);
+      pxAluI(PXA_CMP, PXR_RAX, peek64(r + 16)); pxJcc(PXC_A, lNext);
+      if peek64(r + 32) != 0 {
+        pxLdW(PXR_RAX, PXR_R12, 40); pxAluI(PXA_CMP, PXR_RAX, 2); pxJcc(PXC_NE, lNext);
+        pxLd32s(PXR_RAX, PXR_R12, 44);
+        pxAluI(PXA_AND, PXR_RAX, peek64(r + 32));
+        pxMovRI(PXR_RCX, peek64(r + 24));
+        pxB(0x39); pxB(0xC8);                                                    // cmp eax,ecx
+        pxJcc(PXC_NE, lNext);
+      }
+      pxJmp(lRun);
+      pxLabel(lNext);
+    }
+    i := i + 1;
+  }
+  pxJmp(lDeny);
 }
 
 // ---- Server ---------------------------------------------------------------
@@ -348,7 +476,13 @@ pub fn px_build_server(buf: int64, mask: int64, filtered: int64, bpfCnt: int64):
   pxAluI(PXA_CMP, PXR_RDI, 10); pxJcc(PXC_NE, lDeny);
   pxLabel(lI2);
   pxAluI(PXA_CMP, PXR_RAX, 1); pxJcc(PXC_NE, lDg);
-  pxMovRI(PXR_RCX, mask); pxAluI(PXA_AND, PXR_RCX, 3); pxJcc(PXC_E, lDeny); pxJmp(lGo);
+  pxMovRI(PXR_RCX, mask); pxAluI(PXA_AND, PXR_RCX, 3); pxJcc(PXC_E, lDeny);
+  if (px_restr & 1) != 0 {
+    // #3890: SCTP baut mit sendto auf, ohne connect -- nur TCP zulassen
+    pxAluI(PXA_CMP, PXR_RDX, 0); pxJcc(PXC_E, lGo);
+    pxAluI(PXA_CMP, PXR_RDX, 6); pxJcc(PXC_NE, lDeny);
+  }
+  pxJmp(lGo);
   pxLabel(lDg);
   pxAluI(PXA_CMP, PXR_RAX, 2); pxJcc(PXC_NE, lDeny);
   pxMovRI(PXR_RCX, mask); pxAluI(PXA_AND, PXR_RCX, 12); pxJcc(PXC_E, lDeny);
@@ -375,13 +509,16 @@ pub fn px_build_server(buf: int64, mask: int64, filtered: int64, bpfCnt: int64):
     pxAluI(PXA_CMP, PXR_RAX, 10); pxJcc(PXC_NE, lDeny);
     pxLabel(lIn);
     pxMovRI(PXR_RCX, mask); pxAluI(PXA_AND, PXR_RCX, inetMask); pxJcc(PXC_E, lDeny);
+    if px_restr != 0 { pxNetPruefung(pass, mask, lRun, lDeny, lInval, lBadf); }
     pxLabel(lRun);
     pxMovRR(PXR_RDI, PXR_R14); pxLea(PXR_RSI, PXR_R12, 40);
+    if px_restr != 0 { pxLd(PXR_RDX, PXR_R12, 32); }   // #3890: die Pruefung belegt rdx
     pxMovRI(PXR_RAX, sysnr); pxSyscall(); pxMovRR(PXR_R15, PXR_RAX); pxJmp(lRep);
     pass := pass + 1;
   }
 
   // SPAWN
+  var exLab: int64 := alloc(16 * 8);
   pxLabel(lSpawn);
   if (mask & 32) == 0 { pxJmp(lDeny); }
   else {
@@ -405,6 +542,22 @@ pub fn px_build_server(buf: int64, mask: int64, filtered: int64, bpfCnt: int64):
     pxLdB(PXR_RAX, PXR_RSI, 0); pxAluI(PXA_ADD, PXR_RSI, 1); pxTest(PXR_RAX, PXR_RAX); pxJcc(PXC_NE, lScan);
     pxAluI(PXA_SUB, PXR_RCX, 1); pxJcc(PXC_NE, lArg);
     pxMovRI(PXR_RAX, 0); pxSt(PXR_RDI, 0, PXR_RAX);
+    // #3890: process.exec(path:) -- argv[0] muss EXAKT (samt NUL) passen
+    if px_execRestr != 0 {
+      var lOk: int64 := pxNewLab();
+      var x: int64 := 0;
+      while x < px_nexec {
+        var sl: int64 := pxNewLab(); poke64(exLab + x * 8, sl);
+        pxB(0x48); pxB(0x8D); pxB(0x3D); pxFix(sl);            // lea rdi,[rip+pfad]
+        pxLea(PXR_RSI, PXR_R12, 40);
+        pxMovRI(PXR_RCX, peek64(px_exec + x * 16 + 8) + 1);
+        pxB(0xFC); pxB(0xF3); pxB(0xA6);                       // cld; repe cmpsb
+        pxJcc(PXC_E, lOk);
+        x := x + 1;
+      }
+      pxJmp(lDeny);
+      pxLabel(lOk);
+    }
     pxMovRI(PXR_RAX, 57); pxSyscall(); pxMovRR(PXR_R15, PXR_RAX);
     pxTest(PXR_RAX, PXR_RAX); pxJcc(PXC_S, lRep); pxJcc(PXC_NE, lRep);
     // Kind: stdin/stdout umlegen, Reste schliessen, ausfuehren
@@ -461,6 +614,20 @@ pub fn px_build_server(buf: int64, mask: int64, filtered: int64, bpfCnt: int64):
 
   pxLabel(lExit);
   pxMovRI(PXR_RDI, 0); pxMovRI(PXR_RAX, 231); pxSyscall();
+  // Erlaubte Programmpfade als Daten hinter dem letzten Befehl
+  if (mask & 32) != 0 && px_execRestr != 0 {
+    var y: int64 := 0;
+    while y < px_nexec {
+      pxLabel(peek64(exLab + y * 8));
+      var sp: pchar := peek64(px_exec + y * 16) as pchar;
+      var sn: int64 := peek64(px_exec + y * 16 + 8);
+      var z: int64 := 0;
+      while z < sn { pxB(StrCharAt(sp, z) & 255); z := z + 1; }
+      pxB(0);
+      y := y + 1;
+    }
+  }
+  free(exLab, 16 * 8);
   return pxDone();
 }
 

@@ -17,6 +17,7 @@ import src.lyu_reader;   // #1971/#2142: LYU_MAX_BYTES, Anhangverzeichnis
 import src.error_collector;  // WP-KI-02
 import src.parse_cache;   // #2176: Unit einmal lesen und parsen
 import src.security.capabilities;
+import src.security.proxy_gen;
 import src.security.capability_resolver;
 import src.security.cap_graph;
 import src.security.ffi_validator;
@@ -696,6 +697,8 @@ pub type Sema = class {
 
   // WP-KM-01: --target=lyxos-kernel: 1 = reject POSIX-dependent imports
   kernelMode: int64;
+  capSandbox: int64;   // #3890: 1 = das Erzeugnis traegt eine Sandbox (x86-64 Linux ohne compat)
+  rootNodes:  int64;   // #3890: Knoten des Hauptmoduls (nur dort sammelt der Codegen Argumente)
 
   // WP-BC-46: verbose type-inference diagnostics
   typeReasoning: bool;  // --type-reasoning: log each resolved type
@@ -11342,23 +11345,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
               self._errorNode("unbekanntes Capability-Argument"c, argNode);
             }
           } else {
-            // #1108: Der Name stimmt — die Angabe bleibt aber folgenlos. Die
-            // Sandbox setzt Capabilities als Ja/Nein durch (seccomp-Syscallfilter
-            // plus eine Landlock-Regel fuer "/"), nicht als Einschraenkung auf
-            // den genannten Pfad, Rechner oder Port. Eine Annotation, die eine
-            // Beschraenkung ausdrueckt und sie nicht einhaelt, erzeugt eine
-            // Sicherheitszusage, die es nicht gibt — dasselbe Muster wie bei den
-            // Safety-Attributen in #1099, also dieselbe Antwort: melden.
-            // #1173: `path:` an einer fs-Capability wird seit 1.0.15E
-            // durchgesetzt — der Codegen legt je genanntem Pfad eine eigene
-            // Landlock-Regel an, statt einer einzigen fuer "/". Fuer diese
-            // Angabe waere die Warnung jetzt selbst falsch.
-            var argIsEnforcedPath: int64 := 0;
-            if self._strNEq(argKey, argKeyLen, "path"c, 4)
-               && self._capIdIsFs(capId) != 0 { argIsEnforcedPath := 1; }
-            if argIsEnforcedPath == 0 {
-              self._warnNode("Capability-Argument wird NICHT durchgesetzt -- die Capability wirkt als Ja/Nein (#1108)"c, argNode);
-            }
+            // #1108/#3890: Der Name stimmt -- wirkt die Angabe auch?
+            self._capArgWarnung(capReg, capId, argKey, argKeyLen, valNode, argNode);
           }
           if valNode >= 0 && self.sn_kind(valNode) == SNK_LIT_INT_CAP {
             var argVal: int64 := self.sn_iVal(valNode);
@@ -11372,6 +11360,81 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       }
       capDecl := self.sn_next(capDecl);
     }
+  }
+
+  // #3890: Meldet jedes Capability-Argument, das am Erzeugnis NICHT wirkt. Eine
+  // Annotation, die eine Beschraenkung ausdrueckt und sie nicht einhaelt, ist
+  // eine Zusage, die es nicht gibt (#1099, #1108). Durchgesetzt wird nur, was
+  // die Codegen-Sammler wirklich lesen (cg_collectCaps, cg_computeRestrict) --
+  // die Bedingungen muessen uebereinstimmen.
+  fn _capArgWarnung(capReg: CapabilityRegistry, capId: int64, key: pchar, klen: int64, val: int64, argNode: int64): void {
+    var vk: int64 := 0 - 1;
+    if val >= 0 { vk := self.sn_kind(val); }
+    // Ohne Sandbox am Ziel (anderes Ziel, compat, --compile-unit) oder in einer
+    // importierten Unit sammelt kein Codegen die Angabe ein.
+    if self.capSandbox == 0 || self.pNodes != self.rootNodes {
+      self._warnNode("Capability-Argument wird NICHT durchgesetzt -- es wirkt nur im Hauptmodul auf x86-64 Linux ohne compat (#3890)"c, argNode);
+      return;
+    }
+    // fs-`path:` wird seit 1.0.15E je Pfad als Landlock-Regel durchgesetzt (#1173).
+    // fs.perm traegt keine Landlock-Rechte (kein chmod-Recht in Landlock) und
+    // faellt unten in die allgemeine Meldung.
+    if self._strNEq(key, klen, "path"c, 4) && self._capIdIsFs(capId) != 0 && capId != CAP_FS_PERM {
+      if vk != SNK_LIT_STR_CAP {
+        self._warnNode("Capability-Argument wird NICHT durchgesetzt -- path: braucht ein Zeichenkettenliteral"c, argNode);
+      }
+      return;
+    }
+    var netz: bool := capId == CAP_NETWORK_TCP_CONNECT || capId == CAP_NETWORK_TCP_BIND || capId == CAP_NETWORK_UDP_BIND;
+    if self._strNEq(key, klen, "path"c, 4) && capId == CAP_PROCESS_EXEC {
+      if vk != SNK_LIT_STR_CAP {
+        self._warnNode("Capability-Argument wird NICHT durchgesetzt -- path: braucht ein Zeichenkettenliteral"c, argNode);
+      } else if self.sn_sLen(val) == 0 || (StrCharAt(self.sn_sVal(val), 0) & 255) != 47 {
+        // verglichen wird die Zeichenkette, nicht die Datei -- ein relativer
+        // Pfad haette je nach Arbeitsverzeichnis eine andere Bedeutung
+        self._errorNode("process.exec(path:) braucht einen absoluten Pfad"c, argNode);
+      }
+      return;
+    }
+    if netz && self._strNEq(key, klen, "port"c, 4) && vk == SNK_LIT_INT_CAP { return; }
+    if netz && self._strNEq(key, klen, "host"c, 4) {
+      var ip: int64 := alloc(16);
+      var istIp: int64 := 0;
+      var stern: bool := false;
+      if vk == SNK_LIT_STR_CAP || vk == SNK_NETWORK_TARGET_CAP {
+        istIp := px_ipv4(self.sn_sVal(val), self.sn_sLen(val), ip);
+        stern := self._strNEq(self.sn_sVal(val), self.sn_sLen(val), "*"c, 1);
+      }
+      free(ip, 16);
+      var port: int64 := 0;
+      if vk == SNK_NETWORK_TARGET_CAP {
+        port := self.sn_iVal(val);
+        var oben: int64 := port;
+        if self.sn_c1(val) >= 0 { oben := self.sn_iVal(self.sn_c1(val)); }
+        if oben > 65535 { self._errorNode("Port ausserhalb des gueltigen Bereichs 1-65535"c, argNode); }
+      }
+      if istIp != 0 || stern { return; }
+      if port > 0 {
+        self._warnNode("Rechnername wird NICHT durchgesetzt (nur IPv4-Literale und IPv4-Netze), der Port schon (#3890)"c, argNode);
+      } else {
+        self._warnNode("Capability-Argument wird NICHT durchgesetzt -- durchsetzbar sind nur IPv4-Literale und IPv4-Netze (#3890)"c, argNode);
+      }
+      return;
+    }
+    // bus:/cs: waehlen die Geraetedatei der Landlock-Regel (/dev/i2c-N,
+    // /dev/spidevN.M).
+    if (capId == CAP_HARDWARE_I2C || capId == CAP_HARDWARE_SPI) && vk == SNK_LIT_INT_CAP {
+      return;
+    }
+    if self._strNEq(key, klen, "pin"c, 3) {
+      self._warnNode("pin: wird NICHT durchgesetzt -- es waehlt nur den Chip (/dev/gpiochip0 oder 1), nicht die Leitung (#3890)"c, argNode);
+      return;
+    }
+    if self._strNEq(key, klen, "vendor"c, 6) || self._strNEq(key, klen, "product"c, 7) {
+      self._warnNode("Capability-Argument wird NICHT durchgesetzt -- hardware.usb oeffnet ganz /dev/bus/usb (#3890)"c, argNode);
+      return;
+    }
+    self._warnNode("Capability-Argument wird NICHT durchgesetzt -- die Capability wirkt als Ja/Nein (#1108)"c, argNode);
   }
 
   // WP-L3: djb2-Hash eines längengebundenen Strings (für paramFp-Berechnung)
@@ -15618,6 +15681,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self.src        := src;
     self.srcLen     := srcLen;
     self.pNodes     := nodes;
+    self.rootNodes  := nodes;   // #3890
     self.pNodeCount := nodeCount;
     self.memoTab    := 0;
     self.memoCap    := 0;

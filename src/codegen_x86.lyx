@@ -2141,9 +2141,10 @@ pub type Codegen = class {
   lcbsFsArgBuf:     int64;  // alloc'd [capId(8), strNodeIdx(8), reserviert(8)] × 32
   lcbsFsArgCount:   int64;
   lcbsFsPathOff:    int64;  // alloc'd int64[32]: Datensektion-Offsets der Pfad-Strings
-  // 1 = mindestens eine fs-Capability OHNE path:. Dann bleibt die "/"-Regel,
-  // sonst waere die Sandbox schaerfer als deklariert.
-  lcbsFsCapNoPath:  int64;
+  // #3890: Rechte der fs-Capabilities OHNE path: -- genau diese bekommt die
+  // "/"-Regel. Bis dahin trug sie die Rechte ALLER fs-Capabilities, und neben
+  // einem nackten `fs.write` war `fs.read(path:)` wirkungslos.
+  lcbsFsRootMask:   int64;
   // #3815: Meldung, wenn Landlock fehlt, obwohl ein path: genannt ist.
   lcbsLlFailOff:    int64;  // Daten-Offset (-1 = keine, kein path:-Argument)
   lcbsLlFailLen:    int64;
@@ -44097,7 +44098,7 @@ pub type Codegen = class {
     self.lcbsFsArgBuf     := alloc(32 * 24);   // #1173
     self.lcbsFsArgCount   := 0;
     self.lcbsFsPathOff    := alloc(32 * 8);
-    self.lcbsFsCapNoPath  := 0;
+    self.lcbsFsRootMask   := 0;
     self.lcbsLlFailOff    := 0 - 1;
     self.lcbsLlFailLen    := 0;
 
@@ -44221,9 +44222,9 @@ pub type Codegen = class {
                 fsArgNode := self.cg_nnext(fsArgNode);
               }
               if fsPathNode < 0 {
-                // Ohne Pfad bleibt diese Capability unbeschraenkt — die
-                // "/"-Regel darf dann nicht entfallen.
-                self.lcbsFsCapNoPath := 1;
+                // Ohne Pfad bleibt diese Capability unbeschraenkt (#3890:
+                // nur SIE, nicht die uebrigen).
+                self.lcbsFsRootMask := self.lcbsFsRootMask | landlock_allowed_for_cap(cid);
               } else {
                 if self.lcbsFsArgCount < 32 {
                   var fsBase: int64 := self.lcbsFsArgBuf + self.lcbsFsArgCount * 24;
@@ -44234,7 +44235,7 @@ pub type Codegen = class {
                 } else {
                   // Mehr Pfade als Plaetze: lieber die breite Regel behalten,
                   // als einen genannten Pfad stillschweigend fallen zu lassen.
-                  self.lcbsFsCapNoPath := 1;
+                  self.lcbsFsRootMask := self.lcbsFsRootMask | landlock_allowed_for_cap(cid);
                 }
               }
             }
@@ -44670,6 +44671,112 @@ pub type Codegen = class {
     }
   }
 
+  // Zwei Werte in EINER Deklaration: welcher gilt, waere geraten.
+  fn _capDoppelt(): void {
+    EPrintStrLn("FEHLER: @capabilities: port oder host doppelt in einer Deklaration -- je Ziel eine eigene Deklaration"c);
+    exit(1);
+  }
+
+  // #3890: Die Argumente port/host (tcp.connect, tcp.bind, udp.bind) und
+  // process.exec(path:) sammeln und dem Proxy bzw. dem Filter uebergeben.
+  // Deklarationen desselben Rechts VEREINIGEN sich: traegt eine keine
+  // durchsetzbare Einschraenkung, ist das Recht offen. Welche Angabe
+  // durchsetzbar ist, meldet sema (_capArgWarnung) -- die beiden muessen
+  // uebereinstimmen.
+  fn cg_computeRestrict(astHead: int64): void {
+    px_restrict_reset();
+    seccomp_set_tfo_sperre(0);
+    if self.lcbsProxyEnabled == 0 { return; }
+    if self.lcbsCompatMode != 0 { return; }
+    var offen: int64 := 0;    // Bit je Operation (0 tcp.connect, 1 tcp.bind, 2 udp.bind)
+    var eng:   int64 := 0;
+    var execOffen: int64 := 0;
+    var execEng:   int64 := 0;
+    var ip: int64 := alloc(16);
+    var ni: int64 := astHead;
+    while ni >= 0 {
+      var capDecl: int64 := 0 - 1;
+      if self.cg_nkind(ni) == 110 { capDecl := self.cg_nc0(ni); }
+      while capDecl >= 0 {
+        var cid: int64 := 0 - 1;
+        if self.cg_nkind(capDecl) == 111 {
+          cid := seccomp_cap_id_from_path(self.cg_nsval(capDecl), self.cg_nslen(capDecl));
+        }
+        var op: int64 := 0 - 1;
+        if cid == 16 { op := 0; }
+        if cid == 15 { op := 1; }
+        if cid == 17 { op := 2; }
+        if op >= 0 || cid == 26 {
+          var lo: int64 := 0 - 1;
+          var hi: int64 := 0 - 1;
+          var addr: int64 := 0;
+          var amask: int64 := 0;
+          var pfad: int64 := 0 - 1;
+          var arg: int64 := self.cg_nc0(capDecl);
+          while arg >= 0 {
+            var key: pchar := self.cg_nsval(arg);
+            var klen: int64 := self.cg_nslen(arg);
+            var val: int64 := self.cg_nc0(arg);
+            var vk: int64 := 0 - 1;
+            if val >= 0 { vk := self.cg_nkind(val); }
+            if self.cg_seq(key, klen, "path"c, 4) != 0 && vk == CGN_LIT_STR { pfad := val; }
+            if self.cg_seq(key, klen, "port"c, 4) != 0 && vk == 40 {
+              if lo >= 0 { self._capDoppelt(); }
+              if self.cg_nival(val) > 0 { lo := self.cg_nival(val); hi := lo; }
+            }
+            if self.cg_seq(key, klen, "host"c, 4) != 0 && (vk == CGN_LIT_STR || vk == 113) {
+              if px_ipv4((self.pSrc as int64 + self.cg_nsoff(val)) as pchar, self.cg_nslen(val), ip) != 0 {
+                if amask != 0 { self._capDoppelt(); }
+                addr := peek64(ip); amask := peek64(ip + 8);
+              }
+              if vk == 113 && self.cg_nival(val) > 0 {
+                if lo >= 0 { self._capDoppelt(); }
+                lo := self.cg_nival(val); hi := lo;
+                if self.cg_nc1(val) >= 0 { hi := self.cg_nival(self.cg_nc1(val)); }
+              }
+            }
+            arg := self.cg_nnext(arg);
+          }
+          if cid == 26 {
+            if pfad < 0 { execOffen := 1; }
+            else {
+              execEng := 1;
+              if px_add_exec(self.pSrc as int64 + self.cg_nsoff(pfad), self.cg_nslen(pfad)) == 0 {
+                EPrintStrLn("FEHLER: @capabilities: mehr als 16 process.exec(path:) oder Pfad laenger als 511 Byte"c);
+                exit(1);
+              }
+            }
+          } else if lo < 0 && amask == 0 {
+            offen := offen | (1 << op);
+          } else {
+            eng := eng | (1 << op);
+            if lo < 0 { lo := 0; hi := 65535; }
+            if px_add_rule(op, lo, hi, addr, amask) == 0 {
+              EPrintStrLn("FEHLER: @capabilities: mehr als 32 port/host-Einschraenkungen"c);
+              exit(1);
+            }
+          }
+        }
+        capDecl := self.cg_nnext(capDecl);
+      }
+      ni := self.cg_nnext(ni);
+    }
+    free(ip, 16);
+    var bits: int64 := eng & (offen ^ 7);
+    px_restrict_ops(bits);
+    px_restrict_exec(execEng & (execOffen ^ 1));
+    // fs.exec gibt execveat im Hauptprozess frei -- am Proxy vorbei. Die
+    // Meldung steht hier und nicht in sema: erst hier liegt die Rechtemenge vor.
+    var ci: int64 := 0;
+    while ci < self.lcbsCapCount {
+      if execEng != 0 && peek64(self.lcbsCapBuf + ci * 8) == 12 {
+        EPrintStrLn("warning: process.exec(path:) wird NICHT durchgesetzt -- fs.exec erlaubt execveat am Proxy vorbei (#3890)"c);
+      }
+      ci += 1;
+    }
+    seccomp_set_tfo_sperre(bits & 1);
+  }
+
   // WP-R11: Generiert Proxy-BPF in Datensektion + reserviert proxy_fd-Slot.
   fn cg_genProxyBpfSection(): void {
     if self.lcbsProxyEnabled == 0 { return; }
@@ -44699,7 +44806,7 @@ pub type Codegen = class {
   fn cg_emitProxyLoop(): void {
     if self.lcbsProxyEnabled == 0 { return; }
     if self.lcbsCompatMode != 0 { return; }  // WP-T14
-    var tb: int64 := alloc(4096);
+    var tb: int64 := alloc(32768);   // #3890: Regeln und Pfade im Proxy
     var filtered: int64 := 0;
     if (self.lcbsProxyMask & 32) == 0 { filtered := 1; }
     self.lcbsProxyCodeOff := self.codeLen;
@@ -44716,7 +44823,7 @@ pub type Codegen = class {
     n := px_build_client(tb);
     i := 0;
     while i < n { self.cg_e8(peek8(tb + i)); i := i + 1; }
-    free(tb, 4096);
+    free(tb, 32768);
   }
 
   // #3336: Aufrufstelle fuer sys_socket/sys_connect/sys_bind, wenn ein Proxy
@@ -44979,10 +45086,11 @@ pub type Codegen = class {
     // nennt — dann treten die Regeln je Pfad an ihre Stelle. Traegt auch nur
     // eine keinen, bleibt sie stehen; andernfalls waere die Sandbox schaerfer
     // als deklariert.
-    var rootRuleNeeded: int64 := 1;
-    if self.lcbsFsArgCount > 0 && self.lcbsFsCapNoPath == 0 { rootRuleNeeded := 0; }
-    if self.lcbsLandlockAllowed != 0 && rootRuleNeeded != 0 {
-      var afs: int64 := self.lcbsLandlockAllowed;
+    // #3890: mit mindestens einem Pfad traegt sie nur die Rechte, die ohne
+    // Pfad deklariert sind.
+    var afs: int64 := self.lcbsLandlockAllowed;
+    if self.lcbsFsArgCount > 0 { afs := self.lcbsFsRootMask; }
+    if afs != 0 {
       self.cg_e8(0xB8);
       self.cg_e8(afs & 0xFF); self.cg_e8((afs >> 8) & 0xFF);
       self.cg_e8((afs >> 16) & 0xFF); self.cg_e8((afs >> 24) & 0xFF);          // mov eax, allowed_access
@@ -45403,6 +45511,7 @@ pub type Codegen = class {
     // cg_emitProxyStart/LandlockInit/SeccompInit() are called later from cg_genFuncDecl
     self.cg_collectCaps(head);
     self.cg_computeProxy();        // WP-R11: Proxy-Bedarf bestimmen
+    self.cg_computeRestrict(head); // #3890: port/host/process.exec(path:)
     self.cg_computeLandlock();     // WP-R10: Landlock-Bitmasks
     self.cg_genCompatWarnSection(); // WP-25.2: Compat-Warnung in Datensektion
     self.cg_genProxyBpfSection();  // WP-R11: Proxy-BPF + proxy_fd-Slot in Datensektion
