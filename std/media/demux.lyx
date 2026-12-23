@@ -1,0 +1,300 @@
+// std/media/demux.lyx — probe containers and read compressed packets.
+// Backend: liblyxmedia.so.1 (C adapter over FFmpeg). Built without FFmpeg it
+// answers MEDIA_E_UNSUPPORTED. Call from the main thread only: std.thread
+// threads share glibc TLS (#4010); MediaCancel is the one thread safe entry.
+
+@description("Media demuxer: probe, track information and packets through liblyxmedia")
+@author("Andreas Röne")
+@copyright("2026 Andreas Röne")
+unit std.media.demux;
+
+import std.alloc;
+import std.media;
+import std.media.source;
+
+extern fn lm_abi(): int64 link "liblyxmedia.so.1";
+extern fn lm_has_backend(): int64 link "liblyxmedia.so.1";
+extern fn lm_last_raw(): int64 link "liblyxmedia.so.1";
+extern fn lm_open(fd: int64, mem: int64, len: int64, cancel: int64, probe: int64, out: int64): int64 link "liblyxmedia.so.1";
+extern fn lm_close(ctx: int64): int64 link "liblyxmedia.so.1";
+extern fn lm_track_count(ctx: int64): int64 link "liblyxmedia.so.1";
+extern fn lm_track_info(ctx: int64, i: int64, out: int64, n: int64): int64 link "liblyxmedia.so.1";
+extern fn lm_select(ctx: int64, mask: int64): int64 link "liblyxmedia.so.1";
+extern fn lm_read(ctx: int64, meta: int64, out: int64): int64 link "liblyxmedia.so.1";
+extern fn lm_packet_free(pkt: int64): int64 link "liblyxmedia.so.1";
+extern fn lm_seek(ctx: int64, track: int64, ts: int64): int64 link "liblyxmedia.so.1";
+
+con _MEDIA_ABI: int64 := 1;
+con _MEDIA_PROBE_DEFAULT: int64 := 8388608;   // 8 MiB
+
+// Probe results.
+pub con MEDIA_READY: int64 := 1;
+pub con MEDIA_PARTIAL: int64 := 2;
+pub con MEDIA_NEED_DATA: int64 := 3;
+pub con MEDIA_DENIED: int64 := 4;
+pub con MEDIA_UNSUPPORTED: int64 := 5;
+pub con MEDIA_INVALID: int64 := 6;
+
+pub con MEDIA_TRACK_VIDEO: int64 := 1;
+pub con MEDIA_TRACK_AUDIO: int64 := 2;
+pub con MEDIA_TRACK_SUBTITLE: int64 := 3;
+
+// Codec ids; video values equal VID_CODEC_* of std.video.core.
+pub con MEDIA_CODEC_UNKNOWN: int64 := 0;
+pub con MEDIA_CODEC_MJPEG: int64 := 1;
+pub con MEDIA_CODEC_H264: int64 := 2;
+pub con MEDIA_CODEC_H265: int64 := 3;
+pub con MEDIA_CODEC_AV1: int64 := 4;
+pub con MEDIA_CODEC_MP4V: int64 := 5;
+pub con MEDIA_CODEC_VP8: int64 := 6;
+pub con MEDIA_CODEC_VP9: int64 := 7;
+pub con MEDIA_CODEC_PCM: int64 := 101;
+pub con MEDIA_CODEC_MP3: int64 := 102;
+pub con MEDIA_CODEC_AAC: int64 := 103;
+pub con MEDIA_CODEC_OPUS: int64 := 104;
+pub con MEDIA_CODEC_VORBIS: int64 := 105;
+pub con MEDIA_CODEC_FLAC: int64 := 106;
+
+// Track fields. Times are in the track's own base, possibly MEDIA_TIME_UNKNOWN.
+pub con MEDIA_TI_KIND: int64 := 1;
+pub con MEDIA_TI_CODEC: int64 := 2;
+pub con MEDIA_TI_WIDTH: int64 := 3;
+pub con MEDIA_TI_HEIGHT: int64 := 4;
+pub con MEDIA_TI_RATE: int64 := 5;
+pub con MEDIA_TI_CHANNELS: int64 := 6;
+pub con MEDIA_TI_TB_NUM: int64 := 7;
+pub con MEDIA_TI_TB_DEN: int64 := 8;
+pub con MEDIA_TI_START: int64 := 9;
+pub con MEDIA_TI_DURATION: int64 := 10;
+pub con MEDIA_TI_PROFILE: int64 := 11;
+pub con MEDIA_TI_LEVEL: int64 := 12;
+pub con MEDIA_TI_DECODABLE: int64 := 13;
+pub con MEDIA_TI_HEADER_FRAMES: int64 := 14;   // container claim, not a count
+
+pub con MEDIA_PI_TRACK: int64 := 0;
+pub con MEDIA_PI_PTS: int64 := 1;
+pub con MEDIA_PI_DTS: int64 := 2;
+pub con MEDIA_PI_DURATION: int64 := 3;
+pub con MEDIA_PI_KEY: int64 := 4;
+pub con MEDIA_PI_SIZE: int64 := 5;
+
+con _TI_WORDS: int64 := 16;
+con _TI_BYTES: int64 := 128;
+con _DMX_SIZE: int64 := 16;       // ctx, source handle
+con _PKT_SIZE: int64 := 56;       // backend packet, then 6 meta words
+con _INFO_HEAD: int64 := 16;      // status, track count, then track blocks
+
+var _mediaRawError: int64 := 0;
+
+// Backend code of the most recent failure, for diagnostics only.
+pub fn MediaLastRawError(): int64 {
+  return _mediaRawError;
+}
+
+pub fn MediaBackendNoteError(rc: int64): int64 {
+  if (rc < MEDIA_EOF) { _mediaRawError := lm_last_raw(); }
+  return rc;
+}
+
+// MEDIA_OK, MEDIA_E_UNSUPPORTED (adapter built without FFmpeg) or
+// MEDIA_E_PROFILE (adapter ABI differs).
+pub fn MediaBackendAvailable(): int64 {
+  if (lm_abi() != _MEDIA_ABI) { return MEDIA_E_PROFILE; }
+  if (lm_has_backend() == 0) { return MEDIA_E_UNSUPPORTED; }
+  return MEDIA_OK;
+}
+
+// Opens the backend context. Returns the context address or a negative code.
+fn _mediaOpenCtx(src: int64, probeBytes: int64): int64 {
+  var rc: int64 := MediaBackendAvailable();
+  if (rc != MEDIA_OK) { return rc; }
+  var v: int64 := alloc(48);
+  rc := MediaSourceBackendView(src, v);
+  if (rc != MEDIA_OK) {
+    free(v, 48);
+    return rc;
+  }
+  var probe: int64 := probeBytes;
+  if (probe <= 0) { probe := _MEDIA_PROBE_DEFAULT; }
+  poke64(v + 32, 0);
+  rc := lm_open(peek64(v), peek64(v + 8), peek64(v + 16), peek64(v + 24), probe, v + 32);
+  var ctx: int64 := peek64(v + 32);
+  free(v, 48);
+  if (rc != MEDIA_OK) { return MediaBackendNoteError(rc); }
+  // second half of the ABI self test: the track record must have our size
+  var ti: int64 := alloc(_TI_BYTES);
+  poke64(ti, _TI_BYTES);
+  if (lm_track_count(ctx) > 0 && lm_track_info(ctx, 0, ti, _TI_WORDS) == MEDIA_OK && peek64(ti) != _TI_BYTES) {
+    rc := lm_close(ctx);
+    ctx := MEDIA_E_PROFILE;
+  }
+  free(ti, _TI_BYTES);
+  return ctx;
+}
+
+fn _demuxDestroy(o: int64): void {
+  var rc: int64 := lm_close(peek64(o));
+  rc := MediaRelease(peek64(o + 8));
+  free(o, _DMX_SIZE);
+}
+
+// Demuxer handle or a negative code. Holds its own reference to the source.
+// probeBytes <= 0 uses 8 MiB.
+pub fn MediaDemuxOpen(src: int64, probeBytes: int64): int64 {
+  var ctx: int64 := _mediaOpenCtx(src, probeBytes);
+  if (ctx < 0) { return ctx; }
+  var o: int64 := alloc(_DMX_SIZE);
+  poke64(o, ctx);
+  poke64(o + 8, src);
+  var rc: int64 := MediaRetain(src);
+  var h: int64 := MediaHandleNew(MEDIA_T_DEMUX, o, _demuxDestroy as int64);
+  if (h < 0) { _demuxDestroy(o); }
+  return h;
+}
+
+// Backend context of a demuxer (for std.media.decode), 0 if the handle is bad.
+pub fn MediaDemuxBackend(demux: int64): int64 {
+  var o: int64 := MediaHandleObj(demux, MEDIA_T_DEMUX);
+  if (o == 0) { return 0; }
+  return peek64(o);
+}
+
+pub fn MediaDemuxTrackCount(demux: int64): int64 {
+  var ctx: int64 := MediaDemuxBackend(demux);
+  if (ctx == 0) { return MEDIA_E_HANDLE; }
+  return lm_track_count(ctx);
+}
+
+// One field (MEDIA_TI_*) of a track; MEDIA_TIME_UNKNOWN marks unknown times.
+pub fn MediaDemuxTrack(demux: int64, track: int64, field: int64): int64 {
+  var ctx: int64 := MediaDemuxBackend(demux);
+  if (ctx == 0) { return MEDIA_E_HANDLE; }
+  if (field < 1 || field >= _TI_WORDS) { return MEDIA_E_ARG; }
+  var b: int64 := alloc(_TI_BYTES);
+  var rc: int64 := lm_track_info(ctx, track, b, _TI_WORDS);
+  if (rc == MEDIA_OK) { rc := peek64(b + field * 8); }
+  free(b, _TI_BYTES);
+  return rc;
+}
+
+// Bit i of mask keeps track i; other packets are not delivered.
+pub fn MediaDemuxSelect(demux: int64, mask: int64): int64 {
+  var ctx: int64 := MediaDemuxBackend(demux);
+  if (ctx == 0) { return MEDIA_E_HANDLE; }
+  return lm_select(ctx, mask);
+}
+
+// Jumps to the key frame at or before ts (track time base).
+pub fn MediaDemuxSeek(demux: int64, track: int64, ts: int64): int64 {
+  var ctx: int64 := MediaDemuxBackend(demux);
+  if (ctx == 0) { return MEDIA_E_HANDLE; }
+  return MediaBackendNoteError(lm_seek(ctx, track, ts));
+}
+
+fn _packetDestroy(o: int64): void {
+  var rc: int64 := lm_packet_free(peek64(o));
+  free(o, _PKT_SIZE);
+}
+
+// Next packet in decoding order: handle, MEDIA_EOF or an error.
+pub fn MediaReadPacket(demux: int64): int64 {
+  var ctx: int64 := MediaDemuxBackend(demux);
+  if (ctx == 0) { return MEDIA_E_HANDLE; }
+  var o: int64 := alloc(_PKT_SIZE);
+  var rc: int64 := lm_read(ctx, o + 8, o);
+  if (rc != MEDIA_OK) {
+    free(o, _PKT_SIZE);
+    return MediaBackendNoteError(rc);
+  }
+  var h: int64 := MediaHandleNew(MEDIA_T_PACKET, o, _packetDestroy as int64);
+  if (h < 0) { _packetDestroy(o); }
+  return h;
+}
+
+pub fn MediaPacketInfo(pkt: int64, field: int64): int64 {
+  var o: int64 := MediaHandleObj(pkt, MEDIA_T_PACKET);
+  if (o == 0) { return MEDIA_E_HANDLE; }
+  if (field < 0 || field > MEDIA_PI_SIZE) { return MEDIA_E_ARG; }
+  return peek64(o + 8 + field * 8);
+}
+
+pub fn MediaPacketBackend(pkt: int64): int64 {
+  var o: int64 := MediaHandleObj(pkt, MEDIA_T_PACKET);
+  if (o == 0) { return 0; }
+  return peek64(o);
+}
+
+fn _infoDestroy(o: int64): void {
+  free(o, _INFO_HEAD + peek64(o + 8) * _TI_BYTES);
+}
+
+fn _infoNew(status: int64, tracks: int64): int64 {
+  var o: int64 := alloc(_INFO_HEAD + tracks * _TI_BYTES);
+  poke64(o, status);
+  poke64(o + 8, tracks);
+  return o;
+}
+
+// Examines a source within probeBytes. Returns an info handle whose status is
+// READY, PARTIAL, NEED_DATA, UNSUPPORTED or INVALID; budget, cancel and handle
+// errors are returned as negative codes.
+pub fn MediaProbe(src: int64, probeBytes: int64): int64 {
+  var o: int64 := 0;
+  var ctx: int64 := 0;
+  if (MediaSourceAwaitsData(src) != 0) {
+    o := _infoNew(MEDIA_NEED_DATA, 0);
+  } else {
+    ctx := _mediaOpenCtx(src, probeBytes);
+  }
+  if (o != 0) {
+    // waiting for data: nothing to examine yet
+  } else if (ctx < 0) {
+    var status: int64 := 0;
+    if (ctx == MEDIA_E_INVALID_DATA) { status := MEDIA_INVALID; }
+    if (ctx == MEDIA_E_UNSUPPORTED) { status := MEDIA_UNSUPPORTED; }
+    if (status == 0) { return ctx; }
+    o := _infoNew(status, 0);
+  } else {
+    var n: int64 := lm_track_count(ctx);
+    o := _infoNew(MEDIA_UNSUPPORTED, n);
+    var i: int64 := 0;
+    var usable: int64 := 0;
+    var media: int64 := 0;
+    while (i < n) {
+      var b: int64 := o + _INFO_HEAD + i * _TI_BYTES;
+      var rc: int64 := lm_track_info(ctx, i, b, _TI_WORDS);
+      var kind: int64 := peek64(b + MEDIA_TI_KIND * 8);
+      if (kind == MEDIA_TRACK_VIDEO || kind == MEDIA_TRACK_AUDIO) {
+        media := media + 1;
+        if (peek64(b + MEDIA_TI_DECODABLE * 8) != 0) { usable := usable + 1; }
+      }
+      i := i + 1;
+    }
+    if (usable > 0) {
+      if (usable == media) { poke64(o, MEDIA_READY); } else { poke64(o, MEDIA_PARTIAL); }
+    }
+    var cr: int64 := lm_close(ctx);
+  }
+  var h: int64 := MediaHandleNew(MEDIA_T_INFO, o, _infoDestroy as int64);
+  if (h < 0) { _infoDestroy(o); }
+  return h;
+}
+
+pub fn MediaInfoStatus(info: int64): int64 {
+  var o: int64 := MediaHandleObj(info, MEDIA_T_INFO);
+  if (o == 0) { return MEDIA_E_HANDLE; }
+  return peek64(o);
+}
+
+pub fn MediaInfoTrackCount(info: int64): int64 {
+  var o: int64 := MediaHandleObj(info, MEDIA_T_INFO);
+  if (o == 0) { return MEDIA_E_HANDLE; }
+  return peek64(o + 8);
+}
+
+pub fn MediaTrack(info: int64, track: int64, field: int64): int64 {
+  var o: int64 := MediaHandleObj(info, MEDIA_T_INFO);
+  if (o == 0) { return MEDIA_E_HANDLE; }
+  if (track < 0 || track >= peek64(o + 8) || field < 1 || field >= _TI_WORDS) { return MEDIA_E_ARG; }
+  return peek64(o + _INFO_HEAD + track * _TI_BYTES + field * 8);
+}

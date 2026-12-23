@@ -1,0 +1,356 @@
+// std/media/source.lyx — input sources without file or network access:
+// a copied memory range and a bounded block queue fed by the application.
+
+@description("Media sources: memory and push queue with limits, blocking poll and cancel")
+@author("Andreas Röne")
+@copyright("2026 Andreas Röne")
+unit std.media.source;
+
+import std.alloc;
+import std.media;
+
+pub con MEDIA_SRC_MEMORY: int64 := 1;
+pub con MEDIA_SRC_PUSH: int64 := 2;
+pub con MEDIA_SRC_FILE: int64 := 3;
+
+con _MEDIA_MEM_MAX: int64 := 1073741824;     // 1 GiB copied at most
+
+// Source object, int64 fields.
+con _SRC_KIND: int64 := 0;
+con _SRC_CANCEL: int64 := 8;      // read by the backend's interrupt callback
+con _SRC_LOCK: int64 := 16;
+con _SRC_SEQ: int64 := 24;        // futex word, bumped on every change
+con _SRC_DATA: int64 := 32;       // memory: buffer / push: first block
+con _SRC_SIZE: int64 := 40;       // memory, file: bytes total
+con _SRC_POS: int64 := 48;        // read position (push: offset in first block)
+con _SRC_FD: int64 := 56;
+con _SRC_LAST: int64 := 64;       // push: last block
+con _SRC_BLOCKS: int64 := 72;
+con _SRC_BYTES: int64 := 80;
+con _SRC_MAXBLOCKS: int64 := 88;
+con _SRC_MAXBYTES: int64 := 96;
+con _SRC_ENDED: int64 := 104;
+con _SRC_READ: int64 := 112;      // file: fn(obj, buf, n): int64
+con _SRC_CLOSE: int64 := 120;     // file: fn(obj): void
+con _SRC_OBJSIZE: int64 := 128;
+
+// Block: next, length, then the bytes.
+con _BLK_HEAD: int64 := 16;
+
+type TMediaSrcRead = fn(int64, int64, int64): int64;
+type TMediaSrcClose = fn(int64): void;
+
+fn _srcLock(o: int64): void {
+  while (atomic_cas(o + _SRC_LOCK, 0, 1) != 0) { }
+}
+
+fn _srcUnlock(o: int64): void {
+  var u: int64 := atomic_store(o + _SRC_LOCK, 0);
+}
+
+fn _srcWake(o: int64): void {
+  var s: int64 := atomic_fetch_add(o + _SRC_SEQ, 1);
+  sys_futex(o + _SRC_SEQ, 129, 1000000, 0, 0, 0);   // FUTEX_WAKE_PRIVATE
+}
+
+fn _srcDestroy(o: int64): void {
+  var kind: int64 := peek64(o + _SRC_KIND);
+  if (kind == MEDIA_SRC_MEMORY) {
+    free(peek64(o + _SRC_DATA), peek64(o + _SRC_SIZE));
+  } else if (kind == MEDIA_SRC_PUSH) {
+    var b: int64 := peek64(o + _SRC_DATA);
+    while (b != 0) {
+      var nx: int64 := peek64(b);
+      free(b, _BLK_HEAD + peek64(b + 8));
+      b := nx;
+    }
+  } else {
+    var c: TMediaSrcClose := peek64(o + _SRC_CLOSE) as TMediaSrcClose;
+    c(o);
+  }
+  free(o, _SRC_OBJSIZE);
+}
+
+fn _srcNew(kind: int64): int64 {
+  var o: int64 := alloc(_SRC_OBJSIZE);
+  if (o == 0) { return 0; }
+  var i: int64 := 0;
+  while (i < _SRC_OBJSIZE) {
+    poke64(o + i, 0);
+    i := i + 8;
+  }
+  poke64(o + _SRC_KIND, kind);
+  poke64(o + _SRC_FD, -1);
+  return o;
+}
+
+fn _srcRegister(o: int64): int64 {
+  var h: int64 := MediaHandleNew(MEDIA_T_SOURCE, o, _srcDestroy as int64);
+  if (h < 0) { _srcDestroy(o); }
+  return h;
+}
+
+// Copies data[0..len) into the source. Empty or oversized input is rejected.
+pub fn MediaSourceFromBuffer(data: int64, len: int64): int64 {
+  if (data == 0 || len <= 0) { return MEDIA_E_ARG; }
+  if (len > _MEDIA_MEM_MAX) { return MEDIA_E_LIMIT; }
+  var o: int64 := _srcNew(MEDIA_SRC_MEMORY);
+  if (o == 0) { return MEDIA_E_LIMIT; }
+  var buf: int64 := alloc(len);
+  if (buf == 0) {
+    free(o, _SRC_OBJSIZE);
+    return MEDIA_E_LIMIT;
+  }
+  var i: int64 := 0;
+  while (i + 8 <= len) {
+    poke64(buf + i, peek64(data + i));
+    i := i + 8;
+  }
+  while (i < len) {
+    poke8(buf + i, peek8(data + i));
+    i := i + 1;
+  }
+  poke64(o + _SRC_DATA, buf);
+  poke64(o + _SRC_SIZE, len);
+  return _srcRegister(o);
+}
+
+// Extension point for sources living in other units (std.media.file). The
+// source calls readFn(obj, buf, n) and closeFn(obj); obj offsets: fd at 56.
+pub fn MediaSourceFromFd(fd: int64, size: int64, readFn: int64, closeFn: int64): int64 {
+  if (fd < 0 || size < 0 || readFn == 0 || closeFn == 0) { return MEDIA_E_ARG; }
+  var o: int64 := _srcNew(MEDIA_SRC_FILE);
+  if (o == 0) { return MEDIA_E_LIMIT; }
+  poke64(o + _SRC_FD, fd);
+  poke64(o + _SRC_SIZE, size);
+  poke64(o + _SRC_READ, readFn);
+  poke64(o + _SRC_CLOSE, closeFn);
+  return _srcRegister(o);
+}
+
+pub fn MediaSourcePushCreate(maxBlocks: int64, maxBytes: int64): int64 {
+  if (maxBlocks <= 0 || maxBytes <= 0 || maxBytes > _MEDIA_MEM_MAX) { return MEDIA_E_ARG; }
+  var o: int64 := _srcNew(MEDIA_SRC_PUSH);
+  if (o == 0) { return MEDIA_E_LIMIT; }
+  poke64(o + _SRC_MAXBLOCKS, maxBlocks);
+  poke64(o + _SRC_MAXBYTES, maxBytes);
+  return _srcRegister(o);
+}
+
+// Copies the block in. MEDIA_AGAIN: queue full, nothing was taken.
+pub fn MediaSourcePush(src: int64, data: int64, len: int64): int64 {
+  if (data == 0 || len <= 0) { return MEDIA_E_ARG; }
+  var o: int64 := MediaHandleAcquire(src, MEDIA_T_SOURCE);
+  if (o == 0) { return MEDIA_E_HANDLE; }
+  var rc: int64 := MEDIA_OK;
+  _srcLock(o);
+  if (peek64(o + _SRC_KIND) != MEDIA_SRC_PUSH || peek64(o + _SRC_ENDED) != 0) {
+    rc := MEDIA_E_ARG;
+  } else if (peek64(o + _SRC_CANCEL) != 0) {
+    rc := MEDIA_E_CANCELLED;
+  } else if (len > peek64(o + _SRC_MAXBYTES)) {
+    rc := MEDIA_E_LIMIT;
+  } else if (peek64(o + _SRC_BLOCKS) >= peek64(o + _SRC_MAXBLOCKS) || peek64(o + _SRC_BYTES) + len > peek64(o + _SRC_MAXBYTES)) {
+    rc := MEDIA_AGAIN;
+  } else {
+    var b: int64 := alloc(_BLK_HEAD + len);
+    if (b == 0) {
+      rc := MEDIA_E_LIMIT;
+    } else {
+      poke64(b, 0);
+      poke64(b + 8, len);
+      var i: int64 := 0;
+      while (i < len) {
+        poke8(b + _BLK_HEAD + i, peek8(data + i));
+        i := i + 1;
+      }
+      if (peek64(o + _SRC_LAST) == 0) {
+        poke64(o + _SRC_DATA, b);
+      } else {
+        poke64(peek64(o + _SRC_LAST), b);
+      }
+      poke64(o + _SRC_LAST, b);
+      poke64(o + _SRC_BLOCKS, peek64(o + _SRC_BLOCKS) + 1);
+      poke64(o + _SRC_BYTES, peek64(o + _SRC_BYTES) + len);
+    }
+  }
+  _srcUnlock(o);
+  if (rc == MEDIA_OK) { _srcWake(o); }
+  var rr: int64 := MediaRelease(src);
+  return rc;
+}
+
+// No more blocks will follow; readers drain the queue and then see MEDIA_EOF.
+pub fn MediaSourceEnd(src: int64): int64 {
+  var o: int64 := MediaHandleAcquire(src, MEDIA_T_SOURCE);
+  if (o == 0) { return MEDIA_E_HANDLE; }
+  _srcLock(o);
+  poke64(o + _SRC_ENDED, 1);
+  _srcUnlock(o);
+  _srcWake(o);
+  var rr: int64 := MediaRelease(src);
+  return MEDIA_OK;
+}
+
+// Up to n bytes into buf: count > 0, MEDIA_AGAIN (nothing queued yet),
+// MEDIA_EOF, or an error. Never blocks; use MediaPoll to wait.
+pub fn MediaSourceRead(src: int64, buf: int64, n: int64): int64 {
+  if (buf == 0 || n <= 0) { return MEDIA_E_ARG; }
+  var o: int64 := MediaHandleAcquire(src, MEDIA_T_SOURCE);
+  if (o == 0) { return MEDIA_E_HANDLE; }
+  var rc: int64 := 0;
+  var kind: int64 := peek64(o + _SRC_KIND);
+  if (peek64(o + _SRC_CANCEL) != 0) {
+    rc := MEDIA_E_CANCELLED;
+  } else if (kind == MEDIA_SRC_FILE) {
+    var f: TMediaSrcRead := peek64(o + _SRC_READ) as TMediaSrcRead;
+    rc := f(o, buf, n);
+  } else {
+    _srcLock(o);
+    if (kind == MEDIA_SRC_MEMORY) {
+      var left: int64 := peek64(o + _SRC_SIZE) - peek64(o + _SRC_POS);
+      if (left <= 0) {
+        rc := MEDIA_EOF;
+      } else {
+        rc := n;
+        if (rc > left) { rc := left; }
+        var i: int64 := 0;
+        while (i < rc) {
+          poke8(buf + i, peek8(peek64(o + _SRC_DATA) + peek64(o + _SRC_POS) + i));
+          i := i + 1;
+        }
+        poke64(o + _SRC_POS, peek64(o + _SRC_POS) + rc);
+      }
+    } else {
+      var b: int64 := peek64(o + _SRC_DATA);
+      if (b == 0) {
+        if (peek64(o + _SRC_ENDED) != 0) { rc := MEDIA_EOF; } else { rc := MEDIA_AGAIN; }
+      } else {
+        var pos: int64 := peek64(o + _SRC_POS);
+        var have: int64 := peek64(b + 8) - pos;
+        rc := n;
+        if (rc > have) { rc := have; }
+        var j: int64 := 0;
+        while (j < rc) {
+          poke8(buf + j, peek8(b + _BLK_HEAD + pos + j));
+          j := j + 1;
+        }
+        if (rc == have) {
+          poke64(o + _SRC_DATA, peek64(b));
+          if (peek64(b) == 0) { poke64(o + _SRC_LAST, 0); }
+          poke64(o + _SRC_BLOCKS, peek64(o + _SRC_BLOCKS) - 1);
+          poke64(o + _SRC_BYTES, peek64(o + _SRC_BYTES) - peek64(b + 8));
+          poke64(o + _SRC_POS, 0);
+          free(b, _BLK_HEAD + peek64(b + 8));
+        } else {
+          poke64(o + _SRC_POS, pos + rc);
+        }
+      }
+    }
+    _srcUnlock(o);
+    if (rc > 0 && kind == MEDIA_SRC_PUSH) { _srcWake(o); }
+  }
+  var rr: int64 := MediaRelease(src);
+  return rc;
+}
+
+// Waits until a read would not return MEDIA_AGAIN (or, wantSpace != 0, until the
+// queue has room). Returns MEDIA_OK, MEDIA_AGAIN after timeoutMs, or
+// MEDIA_E_CANCELLED. timeoutMs < 0 waits without limit.
+fn _srcWait(src: int64, timeoutMs: int64, wantSpace: int64): int64 {
+  var o: int64 := MediaHandleAcquire(src, MEDIA_T_SOURCE);
+  if (o == 0) { return MEDIA_E_HANDLE; }
+  var ts: int64 := alloc(16);
+  var rc: int64 := MEDIA_AGAIN;
+  var done: int64 := 0;
+  while (done == 0) {
+    var seq: int64 := atomic_load(o + _SRC_SEQ) & 0xFFFFFFFF;
+    var ready: int64 := 1;
+    if (peek64(o + _SRC_KIND) == MEDIA_SRC_PUSH) {
+      _srcLock(o);
+      if (wantSpace != 0) {
+        if (peek64(o + _SRC_BLOCKS) >= peek64(o + _SRC_MAXBLOCKS) || peek64(o + _SRC_BYTES) >= peek64(o + _SRC_MAXBYTES)) { ready := 0; }
+      } else {
+        if (peek64(o + _SRC_DATA) == 0 && peek64(o + _SRC_ENDED) == 0) { ready := 0; }
+      }
+      _srcUnlock(o);
+    }
+    if (atomic_load(o + _SRC_CANCEL) != 0) {
+      rc := MEDIA_E_CANCELLED;
+      done := 1;
+    } else if (ready != 0) {
+      rc := MEDIA_OK;
+      done := 1;
+    } else if (timeoutMs == 0) {
+      done := 1;
+    } else {
+      var tsArg: int64 := 0;
+      if (timeoutMs > 0) {
+        poke64(ts, timeoutMs / 1000);
+        poke64(ts + 8, (timeoutMs % 1000) * 1000000);
+        tsArg := ts;
+      }
+      // FUTEX_WAIT_PRIVATE; -110 = ETIMEDOUT. A spurious wake restarts the wait.
+      var w: int64 := sys_futex(o + _SRC_SEQ, 128, seq, tsArg, 0, 0);
+      if (w == -110) { done := 1; }
+    }
+  }
+  free(ts, 16);
+  var rr: int64 := MediaRelease(src);
+  return rc;
+}
+
+pub fn MediaPoll(src: int64, timeoutMs: int64): int64 {
+  return _srcWait(src, timeoutMs, 0);
+}
+
+pub fn MediaSourceWaitSpace(src: int64, timeoutMs: int64): int64 {
+  return _srcWait(src, timeoutMs, 1);
+}
+
+// 1 for a push source that has not seen MediaSourceEnd yet.
+pub fn MediaSourceAwaitsData(src: int64): int64 {
+  var o: int64 := MediaHandleObj(src, MEDIA_T_SOURCE);
+  if (o == 0) { return 0; }
+  return (peek64(o + _SRC_KIND) == MEDIA_SRC_PUSH && peek64(o + _SRC_ENDED) == 0) as int64;
+}
+
+// Sets the cancel flag and wakes every waiter. Safe from any std.thread thread.
+pub fn MediaCancel(src: int64): int64 {
+  var o: int64 := MediaHandleAcquire(src, MEDIA_T_SOURCE);
+  if (o == 0) { return MEDIA_E_HANDLE; }
+  var u: int64 := atomic_store(o + _SRC_CANCEL, 1);
+  _srcWake(o);
+  var rr: int64 := MediaRelease(src);
+  return MEDIA_OK;
+}
+
+// Drops the owner's reference. A push source is cancelled first to wake its
+// waiters; a demuxer holding a reference keeps a memory or file source usable.
+pub fn MediaSourceClose(src: int64): int64 {
+  var o: int64 := MediaHandleObj(src, MEDIA_T_SOURCE);
+  if (o == 0) { return MEDIA_E_HANDLE; }
+  if (peek64(o + _SRC_KIND) == MEDIA_SRC_PUSH) {
+    var rc: int64 := MediaCancel(src);
+  }
+  return MediaRelease(src);
+}
+
+// What a backend needs: fd (or -1), memory address (or 0), length and the
+// address of the cancel flag. out = four int64. Push sources are not supported.
+pub fn MediaSourceBackendView(src: int64, out: int64): int64 {
+  var o: int64 := MediaHandleObj(src, MEDIA_T_SOURCE);
+  if (o == 0) { return MEDIA_E_HANDLE; }
+  var kind: int64 := peek64(o + _SRC_KIND);
+  if (kind == MEDIA_SRC_PUSH) { return MEDIA_E_UNSUPPORTED; }
+  if (kind == MEDIA_SRC_MEMORY) {
+    poke64(out, -1);
+    poke64(out + 8, peek64(o + _SRC_DATA));
+  } else {
+    poke64(out, peek64(o + _SRC_FD));
+    poke64(out + 8, 0);
+  }
+  poke64(out + 16, peek64(o + _SRC_SIZE));
+  poke64(out + 24, o + _SRC_CANCEL);
+  return MEDIA_OK;
+}

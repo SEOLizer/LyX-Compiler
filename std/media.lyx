@@ -1,0 +1,227 @@
+// std/media.lyx — device independent core of std.media: status codes, time
+// bases and the handle table. No file, network or device access.
+
+@description("Media core: status codes, rational time, typed and reference counted handles")
+@author("Andreas Röne")
+@copyright("2026 Andreas Röne")
+unit std.media;
+
+import std.alloc;
+
+// ---------------------------------------------------------------------------
+// Status codes (stable). Negative literals only: no con-from-con (#2102).
+// ---------------------------------------------------------------------------
+pub con MEDIA_OK: int64 := 0;
+pub con MEDIA_AGAIN: int64 := -1;
+pub con MEDIA_EOF: int64 := -2;
+pub con MEDIA_E_INVALID_DATA: int64 := -100;
+pub con MEDIA_E_CODEC: int64 := -101;
+pub con MEDIA_E_PROFILE: int64 := -102;
+pub con MEDIA_E_LIMIT: int64 := -103;
+pub con MEDIA_E_NOT_SEEKABLE: int64 := -104;
+pub con MEDIA_E_CAPABILITY: int64 := -105;
+pub con MEDIA_E_CONSENT: int64 := -106;
+pub con MEDIA_E_TLS: int64 := -107;
+pub con MEDIA_E_TIMEOUT: int64 := -108;
+pub con MEDIA_E_DEVICE_LOST: int64 := -109;
+pub con MEDIA_E_PROTECTED: int64 := -110;
+pub con MEDIA_E_CANCELLED: int64 := -111;
+pub con MEDIA_E_UNSUPPORTED: int64 := -112;
+pub con MEDIA_E_HANDLE: int64 := -113;
+pub con MEDIA_E_ARG: int64 := -114;
+pub con MEDIA_E_IO: int64 := -115;
+
+// ---------------------------------------------------------------------------
+// Time: a value in a rational time base of num/den seconds.
+// ---------------------------------------------------------------------------
+
+// "Unknown time" (INT64_MIN, same pattern as FFmpeg's AV_NOPTS_VALUE).
+pub con MEDIA_TIME_UNKNOWN: int64 := 0x8000000000000000;
+
+con _MEDIA_TB_MAX: int64 := 2147483647;
+con _MEDIA_I64_MAX: int64 := 9223372036854775807;
+
+fn _mediaGcd(a: int64, b: int64): int64 {
+  var x: int64 := a;
+  var y: int64 := b;
+  while (y != 0) {
+    var t: int64 := x % y;
+    x := y;
+    y := t;
+  }
+  return x;
+}
+
+// value * (srcNum/srcDen) / (dstNum/dstDen), rounded toward minus infinity and
+// computed from the exact rational, so nothing accumulates over long streams.
+// Returns MEDIA_TIME_UNKNOWN for unknown input, a non-positive base, a reduced
+// factor above 2^31-1 or an overflowing result.
+pub fn MediaTimeRescale(value: int64, srcNum: int64, srcDen: int64, dstNum: int64, dstDen: int64): int64 {
+  if (value == MEDIA_TIME_UNKNOWN) { return MEDIA_TIME_UNKNOWN; }
+  if (srcNum <= 0 || srcDen <= 0 || dstNum <= 0 || dstDen <= 0) { return MEDIA_TIME_UNKNOWN; }
+  if (srcNum > _MEDIA_TB_MAX || srcDen > _MEDIA_TB_MAX || dstNum > _MEDIA_TB_MAX || dstDen > _MEDIA_TB_MAX) {
+    return MEDIA_TIME_UNKNOWN;
+  }
+  var m: int64 := srcNum * dstDen;
+  var d: int64 := srcDen * dstNum;
+  var g: int64 := _mediaGcd(m, d);
+  m := m / g;
+  d := d / g;
+  if (m > _MEDIA_TB_MAX || d > _MEDIA_TB_MAX) { return MEDIA_TIME_UNKNOWN; }
+  var q: int64 := value / d;
+  var r: int64 := value % d;
+  if (r < 0) {
+    q := q - 1;
+    r := r + d;
+  }
+  var lim: int64 := _MEDIA_I64_MAX / m - 1;
+  if (q > lim || q < 0 - lim) { return MEDIA_TIME_UNKNOWN; }
+  return q * m + (r * m) / d;
+}
+
+// Same value rounded toward plus infinity.
+pub fn MediaTimeRescaleUp(value: int64, srcNum: int64, srcDen: int64, dstNum: int64, dstDen: int64): int64 {
+  if (value == MEDIA_TIME_UNKNOWN) { return MEDIA_TIME_UNKNOWN; }
+  var r: int64 := MediaTimeRescale(0 - value, srcNum, srcDen, dstNum, dstDen);
+  if (r == MEDIA_TIME_UNKNOWN) { return r; }
+  return 0 - r;
+}
+
+// ---------------------------------------------------------------------------
+// Handles: positive int64 = generation<<16 | slot+1. Each slot carries type,
+// reference count, object address and destructor. Safe for std.thread threads.
+// ---------------------------------------------------------------------------
+pub con MEDIA_T_SOURCE: int64 := 1;
+pub con MEDIA_T_INFO: int64 := 2;
+pub con MEDIA_T_DEMUX: int64 := 3;
+pub con MEDIA_T_PACKET: int64 := 4;
+pub con MEDIA_T_DECODER: int64 := 5;
+pub con MEDIA_T_FRAME: int64 := 6;
+pub con MEDIA_T_IMAGE: int64 := 7;
+
+con _MEDIA_SLOTS: int64 := 4096;
+con _MEDIA_SLOT_SIZE: int64 := 40;   // gen, type, refs, object, destructor
+
+type TMediaDtor = fn(int64): void;
+
+var _mediaTab: int64 := 0;
+var _mediaLock: int64 := 0;
+var _mediaLive: int64 := 0;
+var _mediaHint: int64 := 0;
+
+fn _mediaLockTake(): void {
+  while (atomic_cas(@_mediaLock, 0, 1) != 0) { }
+}
+
+fn _mediaLockDrop(): void {
+  var u: int64 := atomic_store(@_mediaLock, 0);
+}
+
+// Slot address for a live handle of this type, else 0. Caller holds the lock.
+fn _mediaSlot(h: int64, kind: int64): int64 {
+  if (h <= 0 || _mediaTab == 0) { return 0; }
+  var idx: int64 := (h & 65535) - 1;
+  if (idx < 0 || idx >= _MEDIA_SLOTS) { return 0; }
+  var s: int64 := _mediaTab + idx * _MEDIA_SLOT_SIZE;
+  if (peek64(s + 16) <= 0) { return 0; }
+  if (peek64(s) != (h >> 16)) { return 0; }
+  if (kind != 0 && peek64(s + 8) != kind) { return 0; }
+  return s;
+}
+
+// Registers obj with one reference. dtor is `fnName as int64` of fn(int64): void.
+pub fn MediaHandleNew(kind: int64, obj: int64, dtor: int64): int64 {
+  _mediaLockTake();
+  if (_mediaTab == 0) {
+    _mediaTab := alloc(_MEDIA_SLOTS * _MEDIA_SLOT_SIZE);
+  }
+  var n: int64 := 0;
+  while (n < _MEDIA_SLOTS) {
+    var idx: int64 := (_mediaHint + n) % _MEDIA_SLOTS;
+    var s: int64 := _mediaTab + idx * _MEDIA_SLOT_SIZE;
+    if (peek64(s + 16) == 0) {
+      var gen: int64 := (peek64(s) + 1) & 0xFFFFFFFF;
+      if (gen == 0) { gen := 1; }
+      poke64(s, gen);
+      poke64(s + 8, kind);
+      poke64(s + 16, 1);
+      poke64(s + 24, obj);
+      poke64(s + 32, dtor);
+      _mediaHint := idx + 1;
+      _mediaLive := _mediaLive + 1;
+      _mediaLockDrop();
+      return (gen << 16) | (idx + 1);
+    }
+    n := n + 1;
+  }
+  _mediaLockDrop();
+  return MEDIA_E_LIMIT;
+}
+
+// Object address, or 0 for a wrong type, stale or released handle. The address
+// stays valid only while the caller owns a reference.
+pub fn MediaHandleObj(h: int64, kind: int64): int64 {
+  _mediaLockTake();
+  var s: int64 := _mediaSlot(h, kind);
+  var obj: int64 := 0;
+  if (s != 0) { obj := peek64(s + 24); }
+  _mediaLockDrop();
+  return obj;
+}
+
+// Look up and take a reference in one step (pair with MediaRelease).
+pub fn MediaHandleAcquire(h: int64, kind: int64): int64 {
+  _mediaLockTake();
+  var s: int64 := _mediaSlot(h, kind);
+  var obj: int64 := 0;
+  if (s != 0) {
+    poke64(s + 16, peek64(s + 16) + 1);
+    obj := peek64(s + 24);
+  }
+  _mediaLockDrop();
+  return obj;
+}
+
+pub fn MediaHandleType(h: int64): int64 {
+  _mediaLockTake();
+  var s: int64 := _mediaSlot(h, 0);
+  var k: int64 := 0;
+  if (s != 0) { k := peek64(s + 8); }
+  _mediaLockDrop();
+  return k;
+}
+
+pub fn MediaRetain(h: int64): int64 {
+  _mediaLockTake();
+  var s: int64 := _mediaSlot(h, 0);
+  if (s != 0) { poke64(s + 16, peek64(s + 16) + 1); }
+  _mediaLockDrop();
+  if (s == 0) { return MEDIA_E_HANDLE; }
+  return MEDIA_OK;
+}
+
+// Drops one reference; the last one frees the slot and runs the destructor.
+pub fn MediaRelease(h: int64): int64 {
+  _mediaLockTake();
+  var s: int64 := _mediaSlot(h, 0);
+  if (s == 0) {
+    _mediaLockDrop();
+    return MEDIA_E_HANDLE;
+  }
+  var refs: int64 := peek64(s + 16) - 1;
+  poke64(s + 16, refs);
+  var obj: int64 := peek64(s + 24);
+  var dtor: int64 := peek64(s + 32);
+  if (refs == 0) { _mediaLive := _mediaLive - 1; }
+  _mediaLockDrop();
+  if (refs == 0 && dtor != 0) {
+    var f: TMediaDtor := dtor as TMediaDtor;
+    f(obj);
+  }
+  return MEDIA_OK;
+}
+
+// Number of live handles (leak checks).
+pub fn MediaHandleCount(): int64 {
+  return _mediaLive;
+}

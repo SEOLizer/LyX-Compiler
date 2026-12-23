@@ -1,0 +1,356 @@
+// std.media with the liblyxmedia backend. argv[1] = corpus directory
+// (made by the media corpus script), argv[2] = a playlist file.
+unit media_backend_probe;
+
+import std.alloc;
+import std.media;
+import std.media.source;
+import std.media.file;
+import std.media.demux;
+import std.media.decode;
+import std.media.convert;
+
+var _fails: int64 := 0;
+var _checks: int64 := 0;
+var _file: pchar := "";
+
+fn check(name: pchar, got: int64, want: int64): void {
+  _checks := _checks + 1;
+  if (got != want) {
+    _fails := _fails + 1;
+    PrintStr("FAIL "); PrintStr(_file); PrintStr(" "); PrintStr(name);
+    PrintStr(" got="); PrintInt(got);
+    PrintStr(" want="); PrintInt(want);
+    PrintStr("\n");
+  }
+}
+
+fn path(dir: pchar, name: pchar): pchar {
+  var b: int64 := alloc(512);
+  var n: int64 := 0;
+  var i: int64 := 0;
+  while (peek8(dir as int64 + i) != 0 && n < 500) { poke8(b + n, peek8(dir as int64 + i)); n := n + 1; i := i + 1; }
+  poke8(b + n, 47); n := n + 1;
+  i := 0;
+  while (peek8(name as int64 + i) != 0 && n < 510) { poke8(b + n, peek8(name as int64 + i)); n := n + 1; i := i + 1; }
+  poke8(b + n, 0);
+  return b as pchar;
+}
+
+fn frameHash(f: int64): int64 {
+  var len: int64 := MediaFrameBytes(f);
+  if (len <= 0) { return len; }
+  var b: int64 := alloc(len);
+  var got: int64 := MediaFrameCopy(f, b, len);
+  var h: int64 := 1469598103;
+  var i: int64 := 0;
+  while (i < got) {
+    h := ((h ^ (peek8(b + i) & 255)) * 16777619) & 0x7FFFFFFFFFFF;
+    i := i + 1;
+  }
+  free(b, len);
+  return h;
+}
+
+// Sequential decode of the video track: time and content of every frame.
+fn sequential(src: int64, us: int64, hash: int64, max: int64): int64 {
+  var dmx: int64 := MediaDemuxOpen(src, 0);
+  if (dmx < 0) { return dmx; }
+  var dec: int64 := MediaDecoderOpen(dmx, 0);
+  if (dec < 0) { return dec; }
+  var r: int64 := MediaDemuxSelect(dmx, 1);
+  var n: int64 := 0;
+  var draining: int64 := 0;
+  while (true) {
+    var f: int64 := MediaDecoderReceive(dec);
+    if (f > 0) {
+      if (n < max) {
+        poke64(us + n * 8, MediaFramePtsUs(f));
+        poke64(hash + n * 8, frameHash(f));
+        n := n + 1;
+      }
+      r := MediaRelease(f);
+    } else if (f == MEDIA_AGAIN && draining == 0) {
+      var p: int64 := MediaReadPacket(dmx);
+      if (p == MEDIA_EOF) {
+        draining := 1;
+        r := MediaDecoderDrain(dec);
+      } else if (p > 0) {
+        r := MediaDecoderSend(dec, p);
+        r := MediaRelease(p);
+      } else { break; }
+    } else { break; }
+  }
+  r := MediaRelease(dec);
+  r := MediaRelease(dmx);
+  return n;
+}
+
+// Returns the index of the frame MediaVideoFrameAt delivers, or its error code.
+fn frameIndex(src: int64, t: int64, mode: int64, us: int64, hash: int64, n: int64): int64 {
+  var f: int64 := MediaVideoFrameAt(src, t, mode);
+  if (f < 0) { return f; }
+  var pts: int64 := MediaFramePtsUs(f);
+  var i: int64 := 0;
+  var found: int64 := -900;
+  while (i < n) {
+    if (peek64(us + i * 8) == pts) {
+      if (peek64(hash + i * 8) == frameHash(f)) { found := i; } else { found := -901; }
+    }
+    i := i + 1;
+  }
+  var r: int64 := MediaRelease(f);
+  return found;
+}
+
+fn testSeek(dir: pchar, name: pchar, wantFrames: int64): void {
+  _file := name;
+  var src: int64 := MediaFileOpen(path(dir, name));
+  var us: int64 := alloc(200 * 8);
+  var hash: int64 := alloc(200 * 8);
+  var n: int64 := sequential(src, us, hash, 200);
+  check("frames", n, wantFrames);
+  if (n == wantFrames) {
+    var k: int64 := alloc(8 * 8);
+    poke64(k, 0); poke64(k + 8, 1); poke64(k + 16, n / 2); poke64(k + 24, 2);
+    poke64(k + 32, n - 2); poke64(k + 40, 37); poke64(k + 48, 38); poke64(k + 56, n - 1);
+    var j: int64 := 0;
+    while (j < 8) {
+      var i: int64 := peek64(k + j * 8);       // order jumps back and forth
+      var t: int64 := peek64(us + i * 8);
+      var next: int64 := i + 1;
+      if (i == n - 1) { next := MEDIA_EOF; }
+      check("after_exact", frameIndex(src, t, MEDIA_AT_OR_AFTER, us, hash, n), i);
+      check("after_plus", frameIndex(src, t + 1, MEDIA_AT_OR_AFTER, us, hash, n), next);
+      check("cover_exact", frameIndex(src, t, MEDIA_COVERING, us, hash, n), i);
+      check("cover_plus", frameIndex(src, t + 1, MEDIA_COVERING, us, hash, n), i);
+      if (i > 0) { check("cover_minus", frameIndex(src, t - 1, MEDIA_COVERING, us, hash, n), i - 1); }
+      j := j + 1;
+    }
+    check("past_end", frameIndex(src, 100000000, MEDIA_COVERING, us, hash, n), MEDIA_EOF);
+    check("past_end_after", frameIndex(src, 100000000, MEDIA_AT_OR_AFTER, us, hash, n), MEDIA_EOF);
+  }
+  var r: int64 := MediaSourceClose(src);
+  free(us, 200 * 8);
+  free(hash, 200 * 8);
+}
+
+fn testFilm(dir: pchar): void {
+  _file := "film.mp4";
+  var src: int64 := MediaFileOpen(path(dir, "film.mp4"));
+  var a: int64 := MediaVideoFrameAt(src, 1500000, MEDIA_AT_OR_AFTER);
+  var c: int64 := MediaVideoFrameAt(src, 1500000, MEDIA_COVERING);
+  check("after_1500ms", MediaFramePtsUs(a), 1520000);
+  check("cover_1500ms", MediaFramePtsUs(c), 1480000);
+  check("neg_time", MediaVideoFrameAt(src, -1, MEDIA_COVERING), MEDIA_E_ARG);
+  check("bad_mode", MediaVideoFrameAt(src, 0, 9), MEDIA_E_ARG);
+  var before: int64 := frameHash(a);
+  check("close", MediaSourceClose(src), MEDIA_OK);
+  check("frame_after_close", frameHash(a), before);
+  check("src_gone", MediaVideoFrameAt(src, 0, MEDIA_COVERING), MEDIA_E_HANDLE);
+
+  var img: int64 := MediaScaleToRGBA(a, 320, 180, MEDIA_FIT);
+  var fw: int64 := MediaFrameInfo(a, MEDIA_FI_WIDTH);
+  var fh: int64 := MediaFrameInfo(a, MEDIA_FI_HEIGHT);
+  check("src_width", fw, 320);
+  check("src_height", fh, 240);
+  check("fit_w", MediaImageWidth(img), 240);
+  check("fit_h", MediaImageHeight(img), 180);
+  var px: int64 := MediaImageData(img);
+  var i: int64 := 0;
+  var opaque: int64 := 0;
+  var varied: int64 := 0;
+  while (i < 240 * 180) {
+    if ((peek8(px + i * 4 + 3) & 255) == 255) { opaque := opaque + 1; }
+    if (peek8(px + i * 4) != peek8(px)) { varied := 1; }
+    i := i + 1;
+  }
+  check("opaque", opaque, 240 * 180);
+  check("has_picture", varied, 1);
+  check("bad_fit", MediaScaleToRGBA(a, 320, 180, 7), MEDIA_E_ARG);
+  check("zero_size", (MediaScaleToRGBA(a, 0, 180, MEDIA_FIT) < 0) as int64, 1);
+  check("image_as_frame", MediaFrameBytes(img), MEDIA_E_HANDLE);
+  check("short_buf", (MediaFrameCopy(a, px, 16) < 0) as int64, 1);
+  var r: int64 := MediaRelease(img);
+  r := MediaRelease(a);
+  r := MediaRelease(c);
+  check("handles_left", MediaHandleCount(), 0);
+}
+
+fn probeStatus(src: int64): int64 {
+  var info: int64 := MediaProbe(src, 0);
+  if (info < 0) { return info; }
+  var st: int64 := MediaInfoStatus(info);
+  var r: int64 := MediaRelease(info);
+  return st;
+}
+
+fn testProbe(dir: pchar, playlist: pchar): void {
+  _file := "probe";
+  var d: int64 := alloc(64);
+  check("abi", MediaBackendAvailable(), MEDIA_OK);
+  var src: int64 := MediaFileOpen(path(dir, "film.mp4"));
+  var info: int64 := MediaProbe(src, 0);
+  check("ready", MediaInfoStatus(info), MEDIA_READY);
+  check("tracks", MediaInfoTrackCount(info), 2);
+  check("codec_v", MediaTrack(info, 0, MEDIA_TI_CODEC), MEDIA_CODEC_H264);
+  check("codec_a", MediaTrack(info, 1, MEDIA_TI_CODEC), MEDIA_CODEC_AAC);
+  check("track_oob", MediaTrack(info, 2, MEDIA_TI_CODEC), MEDIA_E_ARG);
+  var r: int64 := MediaRelease(info);
+  var dmx: int64 := MediaDemuxOpen(src, 0);
+  r := MediaSourceClose(src);                    // the demuxer keeps it alive
+  var p: int64 := MediaReadPacket(dmx);
+  check("packet_after_close", (p > 0) as int64, 1);
+  check("packet_size", (MediaPacketInfo(p, MEDIA_PI_SIZE) > 0) as int64, 1);
+  check("packet_is_no_frame", MediaFrameBytes(p), MEDIA_E_HANDLE);
+  check("no_such_track", (MediaDecoderOpen(dmx, 9) < 0) as int64, 1);
+  r := MediaRelease(dmx);
+  r := MediaRelease(p);
+
+  var list: int64 := MediaFileOpen(playlist);
+  check("playlist", probeStatus(list), MEDIA_UNSUPPORTED);
+  r := MediaSourceClose(list);
+
+  var push: int64 := MediaSourcePushCreate(4, 4096);
+  check("push_open", probeStatus(push), MEDIA_NEED_DATA);
+  r := MediaSourceEnd(push);
+  check("push_ended", probeStatus(push), MEDIA_UNSUPPORTED);
+  check("push_frame_at", MediaVideoFrameAt(push, 0, MEDIA_COVERING), MEDIA_E_NOT_SEEKABLE);
+  r := MediaSourceClose(push);
+
+  var c: int64 := MediaFileOpen(path(dir, "film.mp4"));
+  r := MediaCancel(c);
+  check("cancelled", probeStatus(c), MEDIA_E_CANCELLED);
+  r := MediaSourceClose(c);
+  check("handles_left", MediaHandleCount(), 0);
+  free(d, 64);
+}
+
+// Resident pages, or the value after `key` in a proc file.
+fn procValue(file: pchar, key: pchar, field: int64): int64 {
+  var b: int64 := alloc(4096);
+  var s: int64 := MediaFileOpen(file);
+  var n: int64 := MediaSourceRead(s, b, 4095);
+  var r: int64 := MediaSourceClose(s);
+  var i: int64 := 0;
+  var skip: int64 := field;
+  if (peek8(key as int64) != 0) {
+    var found: int64 := 0;
+    while (i < n && found == 0) {
+      var k: int64 := 0;
+      while (peek8(key as int64 + k) != 0 && peek8(b + i + k) == peek8(key as int64 + k)) { k := k + 1; }
+      if (peek8(key as int64 + k) == 0) { found := 1; i := i + k; } else { i := i + 1; }
+    }
+  }
+  while (i < n && skip > 0) {
+    if (peek8(b + i) == 32) { skip := skip - 1; }
+    i := i + 1;
+  }
+  while (i < n && (peek8(b + i) < 48 || peek8(b + i) > 57)) { i := i + 1; }
+  var v: int64 := 0;
+  while (i < n && peek8(b + i) >= 48 && peek8(b + i) <= 57) { v := v * 10 + peek8(b + i) - 48; i := i + 1; }
+  free(b, 4096);
+  return v;
+}
+
+fn cycle(p: pchar): int64 {
+  var src: int64 := MediaFileOpen(p);
+  var f: int64 := MediaVideoFrameAt(src, 80000, MEDIA_COVERING);
+  var r: int64 := MediaSourceClose(src);
+  if (f < 0) { return 1; }
+  var img: int64 := MediaScaleToRGBA(f, 64, 64, MEDIA_FIT);
+  r := MediaRelease(f);
+  if (img < 0) { return 1; }
+  r := MediaRelease(img);
+  return 0;
+}
+
+// The same file through a memory source (the adapter's second read path).
+fn testMemory(dir: pchar): void {
+  _file := "memory";
+  var p: pchar := path(dir, "film.mp4");
+  var cap: int64 := 8388608;
+  var buf: int64 := alloc(cap);
+  var fs: int64 := MediaFileOpen(p);
+  var len: int64 := 0;
+  var got: int64 := MediaSourceRead(fs, buf, cap);
+  while (got > 0) {
+    len := len + got;
+    got := MediaSourceRead(fs, buf + len, cap - len);
+  }
+  var r: int64 := MediaSourceClose(fs);
+  var mem: int64 := MediaSourceFromBuffer(buf, len);
+  free(buf, cap);
+  var file: int64 := MediaFileOpen(p);
+  var usM: int64 := alloc(200 * 8);
+  var hM: int64 := alloc(200 * 8);
+  var usF: int64 := alloc(200 * 8);
+  var hF: int64 := alloc(200 * 8);
+  check("frames_mem", sequential(mem, usM, hM, 200), 100);
+  check("frames_file", sequential(file, usF, hF, 200), 100);
+  var i: int64 := 0;
+  var diff: int64 := 0;
+  while (i < 100) {
+    if (peek64(hM + i * 8) != peek64(hF + i * 8) || peek64(usM + i * 8) != peek64(usF + i * 8)) { diff := diff + 1; }
+    i := i + 1;
+  }
+  check("same_as_file", diff, 0);
+  check("frame_at_mem", frameIndex(mem, 1500000, MEDIA_AT_OR_AFTER, usF, hF, 100), 38);
+  r := MediaSourceClose(mem);
+  // cancel after a few packets
+  var dmx: int64 := MediaDemuxOpen(file, 0);
+  var k: int64 := 0;
+  while (k < 3) {
+    var pk: int64 := MediaReadPacket(dmx);
+    check("before_cancel", (pk > 0) as int64, 1);
+    r := MediaRelease(pk);
+    k := k + 1;
+  }
+  r := MediaCancel(file);
+  check("read_after_cancel", MediaReadPacket(dmx), MEDIA_E_CANCELLED);
+  check("frame_at_cancelled", MediaVideoFrameAt(file, 0, MEDIA_COVERING), MEDIA_E_CANCELLED);
+  r := MediaRelease(dmx);
+  r := MediaSourceClose(file);
+  check("handles_left", MediaHandleCount(), 0);
+  free(usM, 200 * 8); free(hM, 200 * 8); free(usF, 200 * 8); free(hF, 200 * 8);
+}
+
+fn testCycles(dir: pchar): void {
+  _file := "cycles";
+  var p: pchar := path(dir, "film.mp4");
+  var bad: int64 := 0;
+  var i: int64 := 0;
+  while (i < 100) { bad := bad + cycle(p); i := i + 1; }
+  var rss0: int64 := procValue("/proc/self/statm", "", 1);
+  var thr0: int64 := procValue("/proc/self/status", "Threads:", 0);
+  var fd0: int64 := open(p, 0, 0);
+  var rc: int64 := close(fd0);
+  while (i < 1100) { bad := bad + cycle(p); i := i + 1; }
+  var rss1: int64 := procValue("/proc/self/statm", "", 1);
+  var fd1: int64 := open(p, 0, 0);
+  rc := close(fd1);
+  check("cycles", bad, 0);
+  check("fd_stable", fd1, fd0);
+  check("threads", procValue("/proc/self/status", "Threads:", 0), thr0);
+  check("handles_left", MediaHandleCount(), 0);
+  check("rss_grew_over_4MiB", (rss1 - rss0 > 1024) as int64, 0);
+  PrintStr("rss_pages before="); PrintInt(rss0); PrintStr(" after="); PrintInt(rss1); PrintStr("\n");
+}
+
+pub fn main(argc: int64, argv: pchar): int64 {
+  var dir: pchar := ArgvGet(argv, 1);
+  testProbe(dir, ArgvGet(argv, 2));
+  testFilm(dir);
+  testSeek(dir, "film.mp4", 100);
+  testSeek(dir, "vfr.mp4", 75);
+  testSeek(dir, "mjpeg_pcm.avi", 100);
+  testSeek(dir, "mpeg4_mp3.avi", 100);
+  testSeek(dir, "vp9.webm", 100);
+  testMemory(dir);
+  testCycles(dir);
+  PrintStr("checks="); PrintInt(_checks);
+  PrintStr(" fails="); PrintInt(_fails);
+  PrintStr("\n");
+  if (_fails != 0) { return 1; }
+  return 0;
+}

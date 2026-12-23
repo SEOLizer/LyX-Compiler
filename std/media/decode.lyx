@@ -1,0 +1,282 @@
+// std/media/decode.lyx — packets to video frames and audio blocks.
+// Same threading rule as std.media.demux: main thread only.
+
+@description("Media decoder: send, receive, drain and single frame access")
+@author("Andreas Röne")
+@copyright("2026 Andreas Röne")
+unit std.media.decode;
+
+import std.alloc;
+import std.media;
+import std.media.source;
+import std.media.demux;
+
+extern fn lm_dec_open(ctx: int64, track: int64, out: int64): int64 link "liblyxmedia.so.1";
+extern fn lm_dec_send(dec: int64, pkt: int64): int64 link "liblyxmedia.so.1";
+extern fn lm_dec_receive(dec: int64, meta: int64, out: int64): int64 link "liblyxmedia.so.1";
+extern fn lm_dec_flush(dec: int64): int64 link "liblyxmedia.so.1";
+extern fn lm_dec_close(dec: int64): int64 link "liblyxmedia.so.1";
+extern fn lm_frame_free(frame: int64): int64 link "liblyxmedia.so.1";
+extern fn lm_frame_bytes(frame: int64): int64 link "liblyxmedia.so.1";
+extern fn lm_frame_copy(frame: int64, buf: int64, len: int64): int64 link "liblyxmedia.so.1";
+
+pub con MEDIA_AT_OR_AFTER: int64 := 1;   // first frame with PTS >= time
+pub con MEDIA_COVERING: int64 := 2;      // frame shown at that time
+
+// Frame fields. PTS and duration are in the track's base (MEDIA_FI_TB_*).
+pub con MEDIA_FI_KIND: int64 := 0;
+pub con MEDIA_FI_PTS: int64 := 1;
+pub con MEDIA_FI_DURATION: int64 := 2;
+pub con MEDIA_FI_WIDTH: int64 := 3;
+pub con MEDIA_FI_HEIGHT: int64 := 4;
+pub con MEDIA_FI_PIXFMT: int64 := 5;
+pub con MEDIA_FI_SAMPLES: int64 := 6;
+pub con MEDIA_FI_RATE: int64 := 7;
+pub con MEDIA_FI_CHANNELS: int64 := 8;
+pub con MEDIA_FI_KEY: int64 := 9;
+pub con MEDIA_FI_TB_NUM: int64 := 10;
+pub con MEDIA_FI_TB_DEN: int64 := 11;
+pub con MEDIA_FI_START: int64 := 12;     // presentation start of the track
+
+con _DEC_SIZE: int64 := 40;        // backend decoder, tb_num, tb_den, start, spare
+con _FRM_SIZE: int64 := 112;       // backend frame, then 13 field words
+
+fn _decoderDestroy(o: int64): void {
+  var rc: int64 := lm_dec_close(peek64(o));
+  free(o, _DEC_SIZE);
+}
+
+// Decoder for one track of a demuxer: handle or a negative code.
+pub fn MediaDecoderOpen(demux: int64, track: int64): int64 {
+  var ctx: int64 := MediaDemuxBackend(demux);
+  if (ctx == 0) { return MEDIA_E_HANDLE; }
+  var o: int64 := alloc(_DEC_SIZE);
+  var rc: int64 := lm_dec_open(ctx, track, o);
+  if (rc != MEDIA_OK) {
+    free(o, _DEC_SIZE);
+    return MediaBackendNoteError(rc);
+  }
+  poke64(o + 8, MediaDemuxTrack(demux, track, MEDIA_TI_TB_NUM));
+  poke64(o + 16, MediaDemuxTrack(demux, track, MEDIA_TI_TB_DEN));
+  var start: int64 := MediaDemuxTrack(demux, track, MEDIA_TI_START);
+  if (start == MEDIA_TIME_UNKNOWN) { start := 0; }
+  poke64(o + 24, start);
+  var h: int64 := MediaHandleNew(MEDIA_T_DECODER, o, _decoderDestroy as int64);
+  if (h < 0) { _decoderDestroy(o); }
+  return h;
+}
+
+// MEDIA_AGAIN: receive first, then offer the same packet again.
+pub fn MediaDecoderSend(dec: int64, pkt: int64): int64 {
+  var o: int64 := MediaHandleObj(dec, MEDIA_T_DECODER);
+  var p: int64 := MediaPacketBackend(pkt);
+  if (o == 0 || p == 0) { return MEDIA_E_HANDLE; }
+  return MediaBackendNoteError(lm_dec_send(peek64(o), p));
+}
+
+// After the last packet: then receive until MEDIA_EOF.
+pub fn MediaDecoderDrain(dec: int64): int64 {
+  var o: int64 := MediaHandleObj(dec, MEDIA_T_DECODER);
+  if (o == 0) { return MEDIA_E_HANDLE; }
+  return MediaBackendNoteError(lm_dec_send(peek64(o), 0));
+}
+
+// Discards decoder state (after a seek).
+pub fn MediaDecoderFlush(dec: int64): int64 {
+  var o: int64 := MediaHandleObj(dec, MEDIA_T_DECODER);
+  if (o == 0) { return MEDIA_E_HANDLE; }
+  return lm_dec_flush(peek64(o));
+}
+
+fn _frameDestroy(o: int64): void {
+  var rc: int64 := lm_frame_free(peek64(o));
+  free(o, _FRM_SIZE);
+}
+
+// Exactly one frame per successful call: handle, MEDIA_AGAIN (send more),
+// MEDIA_EOF (drained) or an error.
+pub fn MediaDecoderReceive(dec: int64): int64 {
+  var o: int64 := MediaHandleObj(dec, MEDIA_T_DECODER);
+  if (o == 0) { return MEDIA_E_HANDLE; }
+  var f: int64 := alloc(_FRM_SIZE);
+  var rc: int64 := lm_dec_receive(peek64(o), f + 8, f);
+  if (rc != MEDIA_OK) {
+    free(f, _FRM_SIZE);
+    return MediaBackendNoteError(rc);
+  }
+  poke64(f + 8 + MEDIA_FI_TB_NUM * 8, peek64(o + 8));
+  poke64(f + 8 + MEDIA_FI_TB_DEN * 8, peek64(o + 16));
+  poke64(f + 8 + MEDIA_FI_START * 8, peek64(o + 24));
+  var h: int64 := MediaHandleNew(MEDIA_T_FRAME, f, _frameDestroy as int64);
+  if (h < 0) { _frameDestroy(f); }
+  return h;
+}
+
+pub fn MediaFrameInfo(frame: int64, field: int64): int64 {
+  var o: int64 := MediaHandleObj(frame, MEDIA_T_FRAME);
+  if (o == 0) { return MEDIA_E_HANDLE; }
+  if (field < 0 || field > MEDIA_FI_START) { return MEDIA_E_ARG; }
+  return peek64(o + 8 + field * 8);
+}
+
+// Microseconds since the start of the track, rounded down (up != 0: up).
+fn _framePts(frame: int64, up: int64): int64 {
+  var pts: int64 := MediaFrameInfo(frame, MEDIA_FI_PTS);
+  if (pts == MEDIA_TIME_UNKNOWN) { return pts; }
+  var rel: int64 := pts - MediaFrameInfo(frame, MEDIA_FI_START);
+  var num: int64 := MediaFrameInfo(frame, MEDIA_FI_TB_NUM);
+  var den: int64 := MediaFrameInfo(frame, MEDIA_FI_TB_DEN);
+  if (up != 0) { return MediaTimeRescaleUp(rel, num, den, 1, 1000000); }
+  return MediaTimeRescale(rel, num, den, 1, 1000000);
+}
+
+pub fn MediaFramePtsUs(frame: int64): int64 {
+  return _framePts(frame, 0);
+}
+
+pub fn MediaFrameBackend(frame: int64): int64 {
+  var o: int64 := MediaHandleObj(frame, MEDIA_T_FRAME);
+  if (o == 0) { return 0; }
+  return peek64(o);
+}
+
+// Size of the packed data: video in its native pixel format, audio as
+// interleaved signed 16 bit.
+pub fn MediaFrameBytes(frame: int64): int64 {
+  var p: int64 := MediaFrameBackend(frame);
+  if (p == 0) { return MEDIA_E_HANDLE; }
+  return lm_frame_bytes(p);
+}
+
+// Copies the packed data; returns the byte count or a negative code.
+pub fn MediaFrameCopy(frame: int64, buf: int64, len: int64): int64 {
+  var p: int64 := MediaFrameBackend(frame);
+  if (p == 0) { return MEDIA_E_HANDLE; }
+  return MediaBackendNoteError(lm_frame_copy(p, buf, len));
+}
+
+// One pass for MediaVideoFrameAt. seek != 0 jumps before decoding.
+fn _frameAtPass(src: int64, timeUs: int64, mode: int64, seek: int64): int64 {
+  var dmx: int64 := MediaDemuxOpen(src, 0);
+  if (dmx < 0) { return dmx; }
+  var track: int64 := -1;
+  var i: int64 := 0;
+  var n: int64 := MediaDemuxTrackCount(dmx);
+  while (i < n && track < 0) {
+    if (MediaDemuxTrack(dmx, i, MEDIA_TI_KIND) == MEDIA_TRACK_VIDEO) { track := i; }
+    i := i + 1;
+  }
+  var rc: int64 := MEDIA_E_UNSUPPORTED;
+  if (track >= 0) {
+    rc := MediaDemuxSelect(dmx, 1 << track);
+  }
+  var dec: int64 := 0;
+  if (rc == MEDIA_OK) {
+    dec := MediaDecoderOpen(dmx, track);
+    if (dec < 0) { rc := dec; dec := 0; }
+  }
+  if (rc == MEDIA_OK && seek != 0) {
+    var start: int64 := MediaDemuxTrack(dmx, track, MEDIA_TI_START);
+    if (start == MEDIA_TIME_UNKNOWN) { start := 0; }
+    var ts: int64 := MediaTimeRescale(timeUs, 1, 1000000, MediaDemuxTrack(dmx, track, MEDIA_TI_TB_NUM), MediaDemuxTrack(dmx, track, MEDIA_TI_TB_DEN));
+    if (ts == MEDIA_TIME_UNKNOWN) { rc := MEDIA_E_ARG; } else { rc := MediaDemuxSeek(dmx, track, start + ts); }
+  }
+
+  var result: int64 := rc;
+  var kept: int64 := 0;          // COVERING: last frame not after timeUs
+  var done: int64 := 0;
+  if (rc != MEDIA_OK) { done := 1; }
+  var draining: int64 := 0;
+  var pkt: int64 := 0;
+  var seen: int64 := 0;          // frames received in this pass
+  while (done == 0) {
+    var f: int64 := MediaDecoderReceive(dec);
+    if (f > 0) {
+      seen := seen + 1;
+      if (mode == MEDIA_AT_OR_AFTER) {
+        if (seek != 0 && seen == 1 && timeUs > 0 && _framePts(f, 0) > timeUs) {
+          // the seek landed behind the target; earlier frames may qualify
+          var r0: int64 := MediaRelease(f);
+          result := MEDIA_AGAIN;
+          done := 1;
+        } else if (_framePts(f, 0) >= timeUs) {
+          result := f;
+          done := 1;
+        } else {
+          var r1: int64 := MediaRelease(f);
+        }
+      } else if (_framePts(f, 1) <= timeUs) {
+        if (kept != 0) { var r2: int64 := MediaRelease(kept); }
+        kept := f;
+      } else {
+        // the frame after the target: the kept one covers it
+        if (kept != 0) { result := kept; kept := 0; } else { result := MEDIA_AGAIN; }
+        var r3: int64 := MediaRelease(f);
+        done := 1;
+      }
+    } else if (f == MEDIA_EOF) {
+      // past the last frame: it covers timeUs only within its duration
+      result := MEDIA_EOF;
+      if (kept != 0) {
+        var num: int64 := MediaFrameInfo(kept, MEDIA_FI_TB_NUM);
+        var den: int64 := MediaFrameInfo(kept, MEDIA_FI_TB_DEN);
+        var durUs: int64 := MediaTimeRescale(MediaFrameInfo(kept, MEDIA_FI_DURATION), num, den, 1, 1000000);
+        if (timeUs < _framePts(kept, 1) + durUs) {
+          result := kept;
+          kept := 0;
+        }
+      }
+      done := 1;
+    } else if (f != MEDIA_AGAIN) {
+      result := f;
+      done := 1;
+    } else if (draining != 0) {
+      result := MEDIA_E_CODEC;
+      done := 1;
+    } else {
+      if (pkt == 0) { pkt := MediaReadPacket(dmx); }
+      if (pkt == MEDIA_EOF) {
+        pkt := 0;
+        draining := 1;
+        var d: int64 := MediaDecoderDrain(dec);
+      } else if (pkt < 0) {
+        result := pkt;
+        pkt := 0;
+        done := 1;
+      } else {
+        var s: int64 := MediaDecoderSend(dec, pkt);
+        if (s != MEDIA_AGAIN) {
+          var r4: int64 := MediaRelease(pkt);
+          pkt := 0;
+          if (s != MEDIA_OK) {
+            result := s;
+            done := 1;
+          }
+        }
+      }
+    }
+  }
+  if (pkt > 0) { var r5: int64 := MediaRelease(pkt); }
+  if (kept != 0) { var r6: int64 := MediaRelease(kept); }
+  if (dec != 0) { var r7: int64 := MediaRelease(dec); }
+  var r8: int64 := MediaRelease(dmx);
+  return result;
+}
+
+// The video frame at timeUs (relative to the start of the video track), owned by
+// the caller. MEDIA_EOF behind the end, MEDIA_E_NOT_SEEKABLE for push sources.
+pub fn MediaVideoFrameAt(src: int64, timeUs: int64, mode: int64): int64 {
+  if (timeUs < 0 || (mode != MEDIA_AT_OR_AFTER && mode != MEDIA_COVERING)) { return MEDIA_E_ARG; }
+  var v: int64 := alloc(48);
+  var rc: int64 := MediaSourceBackendView(src, v);
+  free(v, 48);
+  if (rc == MEDIA_E_UNSUPPORTED) { return MEDIA_E_NOT_SEEKABLE; }
+  if (rc != MEDIA_OK) { return rc; }
+  var f: int64 := _frameAtPass(src, timeUs, mode, 1);
+  // The seek failed or landed behind the target: decode from the start.
+  if (f == MEDIA_AGAIN || (f < 0 && f != MEDIA_EOF)) {
+    f := _frameAtPass(src, timeUs, mode, 0);
+    if (f == MEDIA_AGAIN) { f := MEDIA_EOF; }
+  }
+  return f;
+}
