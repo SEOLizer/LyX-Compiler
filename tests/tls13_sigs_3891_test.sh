@@ -170,7 +170,7 @@ alle() { local f="$1"; shift; for m in "$@"; do grep -q -- "$m" "$f" || { sed 's
 PORT=18860
 freierPort() { while ss -ltn 2>/dev/null | grep -q ":$PORT "; do PORT=$((PORT+1)); done; }
 warteAufPort() { for _ in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.1; done; return 1; }
-run() { ( ulimit -v 4000000 -c 0; timeout 60 "$TMP/p" "$@" ); }
+run() { ( ulimit -v 4000000 -c 0; timeout "${LAUF_FRIST:-60}" "$TMP/p" "$@" ); }
 
 
 # openssl-Signaturdigest, den s_client fuer den Server nennt
@@ -224,6 +224,8 @@ pruefe "mTLS: s_client signiert mit dem verlangten 0805" "$(alle "$d/srv.txt" "f
 pruefe "mTLS: CertificateRequest nennt nur 0805" "$(alle "$d/cli.txt" "rsa_pss_rsae_sha384 (0x0805)")"
 
 # ── SLH-DSA ──────────────────────────────────────────────────────────────
+# SLH-DSA-128s signiert je Seite sekundenlang; unter Last reichen 60 s nicht
+LAUF_FRIST=400
 d="$TMP/slh"; pki "$d" SLH-DSA-SHA2-128s || { echo "FAIL openssl slh"; exit 1; }
 now=$(date +%s)
 freierPort; p=$PORT; PORT=$((PORT+1))
