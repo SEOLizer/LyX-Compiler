@@ -70,5 +70,18 @@ if (cd "$T" && "$LYXC" --std-path="$ROOT" gut.lyx -o gut.bin) >"$T/gut.log" 2>&1
   (cd "$T" && ./gut.bin >/dev/null 2>&1); rc=$?
   [ "$rc" = 0 ] && ok "gueltige Nutzung" || nok "gueltige Nutzung: rc=$rc"
 else nok "gueltige Nutzung abgewiesen: $(grep -m1 error "$T/gut.log")"; fi
+# Map-FELD: Index und len() werden klar abgewiesen (vorher Codegen-Abbruch bzw. SIGSEGV auf arm64/riscv),
+# auch fuer arm64; ueber eine Variable gebunden geht es (Wert gemessen).
+fld() { printf 'type S = class { m: Map<int64,int64>; };\nfn main(): int64 { var o: S := new S(); o.m := {1: 5}; %s return 0; }\n' "$2" > "$T/$1.lyx"
+  for z in x86_64 arm64; do
+    if (cd "$T" && "$LYXC" --std-path="$ROOT" --target=$z $1.lyx -o $1.bin) >"$T/$1.log" 2>&1; then nok "$1 $z: angenommen"
+    elif grep -q "Map-Feld" "$T/$1.log"; then ok "$1 $z: abgewiesen"; else nok "$1 $z: falsche Meldung: $(grep -m1 error "$T/$1.log")"; fi
+  done; }
+fld feld_lesen 'PrintInt(o.m[1]);'
+fld feld_schreiben 'o.m[2] := 3;'
+fld feld_len 'PrintInt(len(o.m));'
+printf 'type S = class { m: Map<int64,int64>; };\nfn main(): int64 { var o: S := new S(); o.m := {1: 5}; var q: Map<int64,int64> := o.m; q[2] := 3; return q[1] + q[2]; }\n' > "$T/geb.lyx"
+if (cd "$T" && "$LYXC" --std-path="$ROOT" geb.lyx -o geb.bin) >"$T/geb.log" 2>&1; then (cd "$T" && ./geb.bin); rc=$?; [ $rc = 8 ] && ok "Map-Feld ueber Variable" || nok "Map-Feld ueber Variable rc=$rc"
+else nok "Map-Feld ueber Variable: $(grep -m1 error "$T/geb.log")"; fi
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
