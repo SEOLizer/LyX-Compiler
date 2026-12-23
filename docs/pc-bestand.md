@@ -34,9 +34,9 @@ Jeder Befund ist ein Kandidat für ein eigenes Issue.
 | Sonde | Ergebnis | Meldung |
 |---|---:|---|---:|---|---:|
 | @stack_limit positiv | uebersetzt |  |
-| @stack_limit negativ: Rahmen | abgewiesen | error: f: @stack_limit(64) verletzt -- der Rahmen belegt 336 Byte |
+| @stack_limit negativ: Rahmen | abgewiesen | error: f: @stack_limit(64) verletzt -- der Rahmen belegt 344 Byte |
 | @stack_limit negativ: Rekursion | abgewiesen | error: f: @stack_limit ist mit Rekursion nicht nachweisbar -- die Aufruftiefe ist unbeschraenkt |
-| @stack_limit negativ: Kette | abgewiesen | error: f: @stack_limit(1024) verletzt -- die Aufrufkette belegt 1760 Byte |
+| @stack_limit negativ: Kette | abgewiesen | error: f: @stack_limit(1024) verletzt -- die Aufrufkette belegt 1776 Byte |
 | @stack_limit negativ: Builtin im Rumpf | uebersetzt |  |
 | @stack_limit an Methode, Rahmen zu gross | abgewiesen | Parse error at line 1: @stack_limit gilt nur fuer Funktionen geschachtelte-Funktionen, nicht fuer eine Methode (#3706) |
 | @wcet positiv | uebersetzt |  |
