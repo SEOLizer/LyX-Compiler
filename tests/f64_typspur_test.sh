@@ -181,7 +181,7 @@ PY
     if diff -q "$TMP/ist.txt" "$TMP/soll.txt" >/dev/null; then
       ok "#1478: $anzahl Literale bitgleich mit python, bis hinunter zu 1e-27"
     else
-      abw="$(paste "$TMP/ist.txt" "$TMP/soll.txt" | awk '$1!=$2{print NR": "$1" statt "$2}' | head -3 | tr '\n' ' ')"
+      abw="$(paste "$TMP/ist.txt" "$TMP/soll.txt" | awk '($1 "")!=($2 ""){print NR": "$1" statt "$2}' | head -3 | tr '\n' ' ')"
       no "#1478: $anzahl Literale bitgleich mit python" "$abw"
     fi
   else

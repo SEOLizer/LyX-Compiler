@@ -575,12 +575,31 @@ cat > "$TMP/soll" <<'EOF'
 931144811231726474
 EOF
 
+# #3899: TEXTvergleich (`""` erzwingt ihn). Numerisch rechnet awk in double, und
+# zwei Bitmuster mit 1 ULP Abstand oberhalb 2^53 waeren "gleich".
+abweichend() { paste -d' ' "$1" "$2" | awk '($1 "") != ($2 "") {c++} END {print c+0}'; }
+erste_abweichung() { paste -d' ' "$1" "$2" | awk '($1 "") != ($2 "") {print NR": "$0; exit}'; }
+
 pruefe() { # name, datei
   local n
-  n="$(paste -d' ' "$TMP/soll" "$2" | awk '$1 != $2 {c++} END {print c+0}')"
+  n="$(abweichend "$TMP/soll" "$2")"
   if [ "$n" = 0 ] && [ "$(wc -l < "$2")" = "$(wc -l < "$TMP/soll")" ]; then ok "$1"
-  else no "$1" "$n abweichende Literale; erste Zeile: $(paste -d' ' "$TMP/soll" "$2" | awk '$1 != $2 {print NR": "$0; exit}')"; fi
+  else no "$1" "$n abweichende Literale; erste Zeile: $(erste_abweichung "$TMP/soll" "$2")"; fi
 }
+
+# Probe des Vergleichs selbst (#3899): pruefe() in einer Subshell, damit ihr
+# FAIL nicht in die Zaehlung eingeht.
+probe() { # name, erwarteter Anfang der Ausgabe, Ist-Zeilen...
+  local name="$1" erw="$2"; shift 2
+  printf '%s\n' "$@" > "$TMP/ist_probe"
+  local aus; aus="$(TMP="$TMP/probe"; pruefe p "$TMP/../ist_probe")"
+  case "$aus" in "$erw"*) ok "$name" ;; *) no "$name" "$aus" ;; esac
+}
+mkdir "$TMP/probe"; printf '%s\n' 7 4845873199050653696 9 > "$TMP/probe/soll"
+probe "Vergleich: identisch gruen"      "PASS p"                                  7 4845873199050653696 9
+probe "Vergleich: 1 ULP rot, Zeile 2"   "FAIL p: 1 abweichende Literale; erste Zeile: 2:" 7 4845873199050653697 9
+probe "Vergleich: Zeile fehlt"          "FAIL p: 1 abweichende Literale; erste Zeile: 3:" 7 4845873199050653696
+probe "Vergleich: Zeile zuviel"         "FAIL p: 1 abweichende Literale; erste Zeile: 4:" 7 4845873199050653696 9 9
 
 if (cd "$ROOT" && "$LYXC" --std-path="$ROOT" "$TMP/c.lyx" -o "$TMP/c") >"$TMP/c.log" 2>&1; then
   timeout 20 "$TMP/c" > "$TMP/x86"; pruefe x86 "$TMP/x86"
