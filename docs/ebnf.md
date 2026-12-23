@@ -447,7 +447,10 @@ EnergyAttr          = "@energy" "(" IntLiteral ")" [ ";" ] ;
    eine Direktive auf oberster Ebene des uebersetzten Hauptmoduls gilt wie
    --target-cpu fuer das ganze Erzeugnis (#3844). Die Direktive einer
    importierten Unit zaehlt dort nicht (#3894): TARGET_HAS_* bleibt auch in
-   ihr 0, und ein Builtin, das das Merkmal verlangt, bricht laut ab. *)
+   ihr 0, und ein Builtin, das das Merkmal verlangt, bricht laut ab. Nennt
+   sie ein Merkmal des Ziels, das --target-cpu nicht zusagt, meldet der
+   Uebersetzer das als Warnung (#4020). Dasselbe gilt fuer eine .lyu:
+   --compile-unit wendet die Direktive dort nicht an. *)
 CpuDirective        = "@cpu" "(" CpuName { "," CpuName } ")" [ ";" ] ;
 CpuName             = CpuLevel | CpuFeature ;
 CpuLevel            = "baseline" | "sse4" | "avx2" | "avx512" ;
