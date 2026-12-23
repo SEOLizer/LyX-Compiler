@@ -27,6 +27,9 @@ nein feld    'fn f(h: H, k: K) { h.k := k; }' 'var h: H := new H(); f(h, xs[0]);
 nein zurueck 'fn f(k: K): K { return k; }' 'var z: K := f(xs[0]);'
 nein kopie   'fn f(k: K) { var z: K := k; g := z; }' 'f(xs[0]);'
 nein weiter  'fn s(k: K) { g := k; } fn f(k: K) { s(k); }' 'f(xs[0]);'
+nein zuweisen 'fn f(k: K) { var z: K := new K(); z := k; g := z; }' 'f(xs[0]);'
+nein cast    'fn f(k: K) { g := k as K; }' 'f(xs[0]);'
+nein liste   'type L = class { v: K; fn add(k: K) { self.v := k; } }; fn f(k: K) { var l: L := new L(); l.add(k); }' 'f(xs[0]);'
 nein methode 'type C = class { fn f(k: K) { g := k; } };' 'var c: C := new C(); c.f(xs[0]);'
 quelle 'fn lies(k: K): int64 { return k.a; }
 fn setz(k: K) { k.a := 9; }
@@ -36,5 +39,13 @@ fn rek(k: K, n: int64): int64 { if (n > 0) { return rek(k, n - 1); } return k.a;
 if "$LYXC" "$TMP/gut.lyx" --std-path="$ROOT" -o "$TMP/gut" >"$TMP/gut.log" 2>&1; then
   out="$("$TMP/gut" 2>&1)"; [ "$out" = 9999 ] && ok "Lesen/Aendern/Kopieren" || no "gut: $out"
 else no "gut abgewiesen: $(grep -m1 error "$TMP/gut.log")"; fi
+. "$ROOT/tests/lib/qemu.sh"
+for z in "arm64 ${QEMU_ARM64:-false}" "riscv64 ${QEMU_RISCV64:-false}"; do
+  set -- $z
+  command -v "$2" >/dev/null 2>&1 || { echo "SKIP $1"; continue; }
+  if "$LYXC" "$TMP/gut.lyx" --target=$1 --std-path="$ROOT" -o "$TMP/gz" >"$TMP/gz.log" 2>&1; then
+    out="$("$2" "$TMP/gz" 2>&1)"; [ "$out" = 9999 ] && ok "$1 Lesen/Aendern/Kopieren" || no "$1 gut: $out"
+  else no "$1 gut abgewiesen: $(grep -m1 error "$TMP/gz.log")"; fi
+done
 echo "inline_elem_arg_3812: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" = 0 ]

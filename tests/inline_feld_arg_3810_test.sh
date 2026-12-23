@@ -38,4 +38,23 @@ LYX
 "$LYXC" "$TMP/dyn.lyx" -o "$TMP/dyn" >"$TMP/dyn.err" 2>&1 || { echo "FAIL array<T>-Feld: $(grep -m1 error "$TMP/dyn.err")"; FAIL=1; }
 got="$("$TMP/dyn" 2>&1)"
 if [ "$got" = 215 ]; then echo "PASS array<T>-/T[]-Feld als Argument"; else echo "FAIL array<T>-Feld: '$got'"; FAIL=1; fi
+# Weitere Wege: importierte Funktion, super.M, Struct-Array-Feld in die feste Form.
+printf 'unit fb;\npub type HI = struct { a: array<int64>; };\npub fn s4(x: int64[4]): int64 { return x[0]; }\npub fn sd(x: array<int64>): int64 { return len(x); }\n' > "$TMP/fb.lyx"
+abw() { printf '%s\n' "$2" > "$TMP/$1.lyx"
+  if "$LYXC" "$TMP/$1.lyx" -I "$TMP" -o "$TMP/$1" >"$TMP/$1.err" 2>&1; then echo "FAIL $1 angenommen"; FAIL=1
+  elif grep -q "$3" "$TMP/$1.err"; then echo "PASS $1 abgewiesen"; else echo "FAIL $1: $(grep -m1 error "$TMP/$1.err")"; FAIL=1; fi; }
+abw importiert 'import fb;
+type H = struct { a: int64[4]; };
+fn main(): int64 { var h: H; return s4(h.a); }' 'Feld als Argument'
+abw super 'type H = struct { a: int64[4]; };
+type B = class { virtual fn s(x: int64[4]): int64 { return x[0]; } };
+type C = class extends B { override fn s(x: int64[4]): int64 { var h: H; return super.s(h.a); } };
+fn main(): int64 { var c: C := new C(); var a: int64[4]; return c.s(a); }' 'Feld als Argument'
+abw structfeld 'type S = struct { a: int64; b: int64; };
+type H = struct { a: array<S>; };
+fn f(x: S[4]): int64 { return x[1].a; }
+fn main(): int64 { var h: H; return f(h.a); }' '#3796'
+printf 'import fb;\nfn main(): int64 { var h: HI; push(h.a, 1); push(h.a, 2); var a: int64[4]; a[0] := 5; return sd(h.a) * 10 + s4(a); }\n' > "$TMP/imp.lyx"
+"$LYXC" "$TMP/imp.lyx" -I "$TMP" -o "$TMP/imp" >"$TMP/imp.err" 2>&1; "$TMP/imp"; rc=$?
+if [ $rc = 25 ]; then echo "PASS importiertes array<T>-Feld"; else echo "FAIL importiertes array<T>-Feld rc=$rc $(grep -m1 error "$TMP/imp.err")"; FAIL=1; fi
 exit $FAIL

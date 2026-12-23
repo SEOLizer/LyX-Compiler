@@ -4699,7 +4699,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   // x86 brach im Codegen ab, arm64/riscv stuerzten beim Lauf ab (SIGSEGV).
   fn _pruefeMapFeld(b: int64) {
     if (b < 0 || self.sn_kind(b) != SNK_FIELD || self._istMapTypN(self._nlTypVon(b)) == 0) { return; }
-    self._errorNode("Map-Feld: m[k] und len() sind auf einem Feld nicht umgesetzt -- erst an eine Variable binden (`var q: Map<K,V> := obj.feld;`) (#3839)"c, b);
+    self._errorNode("Map-Feld: m[k] und len() sind auf einem Feld nicht umgesetzt -- erst an eine Variable binden (`var q: Map<K,V> := obj.feld;`; ein nie zugewiesenes Feld ist null, vorher `obj.feld := {};`) (#3839)"c, b);
   }
 
   fn _setElemOk(el: int64): int64 {
@@ -5252,6 +5252,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       self._fnRecordZiel(self.fnSigCount, pc, self.sn_c0(pp));   // #2813
       self._fnRecordTypName(self.fnSigCount, pc, self.sn_c0(pp));   // #3819
       if (pc < 16 && self._nlZielNonNull(self.sn_c0(pp)) != 0) { nnBits := nnBits | (1 << (32 + pc)); }   // #2830
+      // #3810: Bits 48-63 = Parameter ist ein Array (erwartet einen {cap,len}-Kopf).
+      if (pc < 16 && self.sn_c0(pp) >= 0 && (self.sn_kind(self.sn_c0(pp)) == SNK_TYPE_ARRAY || self.sn_kind(self.sn_c0(pp)) == 101)) { nnBits := nnBits | (1 << (48 + pc)); }
       if (fmtIdx < 0 && (self.sn_iVal(pp) & SEMA_PARAM_FLAG_FORMAT) != 0) { fmtIdx := pc; }
       pc := pc + 1;
       if (self.sn_c1(pp) >= 0) {
@@ -6029,6 +6031,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
         bits := bits | 16;
       }
     }
+    // #3810: Feld mit dynamischem Array (traegt einen Kopf, darf als Argument gehen).
+    if (tn >= 0 && tn < self.pNodeCount && self.sn_kind(tn) == SNK_TYPE_ARRAY) { bits := bits | 128; }
     poke64(b,      self._fldKopie(nm, nl));
     poke64(b + 8,  nl);
     poke64(b + 16, self._fldKopie(self.sn_sVal(mem), self.sn_sLen(mem)));
@@ -8779,6 +8783,13 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
             var spSym: int64 := self.Lookup(self.sn_sVal(spPar), self.sn_sLen(spPar));
             if (spSym >= 0) {
               var spNi: int64 := self.SymNodeIdx(spSym);
+              if (spNi >= 0) {   // #3810: auch hier kein festes Feld
+                var spMd: int64 := self._methodDeclNi(spNi, self.sn_sVal(ni), self.sn_sLen(ni));
+                if (spMd >= 0) {
+                  self._pruefeFeldArrayArgs(self.sn_c1(ni), spMd);
+                  self._pruefeElemArgs(self.sn_c1(ni), spMd);   // #3812
+                }
+              }
               if (spNi >= 0 &&
                   self._methodOwnerNi(spNi, self.sn_sVal(ni), self.sn_sLen(ni)) < 0) {
                 self._errorNodeName("super: die Basisklasse hat diese Methode nicht",
@@ -9085,6 +9096,16 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
                     if (zgW != 0) { self._ptrCheckKennung(zgW, zgA); }
                     zgI += 1;
                     zgA := self.sn_next(zgA);
+                  }
+                  // #3810: festes Feld an einen Array-Parameter einer importierten Funktion (vorher SIGSEGV).
+                  var faA: int64 := self.sn_c0(ni);
+                  var faI: int64 := 0;
+                  while (faA >= 0 && faI < 16) {
+                    if (((peek64(sgBase + 32) >> (48 + faI)) & 1) != 0 && self.sn_kind(faA) == SNK_FIELD && self._istDynFeld(self._nlTypVon(faA)) == 0) {
+                      self._errorNode("Feld als Argument fuer einen Array-Parameter wird nicht uebergeben: das Array liegt inline im Struct. Ueber eine lokale Array-Variable uebergeben", faA);
+                    }
+                    faI += 1;
+                    faA := self.sn_next(faA);
                   }
                   // #3819: Identitaet benannter Typen ueber die Unit-Grenze (Parameter einer importierten Funktion).
                   var idA: int64 := self.sn_c0(ni);
@@ -13184,50 +13205,68 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   // Funktion, die ihn ablegt; eine lokale Kopie `var z := nm` wird mitverfolgt. Feldzugriff
   // `nm.f`, Ablage in ein Array-Element und push() kopieren (gemessen) und zaehlen nicht.
   fn _nameIst(ni: int64, nm: pchar, nl: int64): int64 {
-    if (ni < 0 || self.sn_kind(ni) != SNK_IDENT) { return 0; }
+    if (ni < 0) { return 0; }
+    if (self.sn_kind(ni) == SNK_CAST) { return self._nameIst(self.sn_c0(ni), nm, nl); }
+    if (self.sn_kind(ni) != SNK_IDENT) { return 0; }
     if (self._strNEq(self.sn_sVal(ni), self.sn_sLen(ni), nm, nl)) { return 1; }
     return 0;
   }
 
-  fn _wertBleibt(body: int64, ni: int64, nm: pchar, nl: int64, tiefe: int64): int64 {
+  // fd = die gerufene Funktion: ein Zuweisungsziel ist global, wenn fd es weder als
+  // Parameter noch als Local kennt (Lookup sieht den Scope des AUFRUFERS).
+  fn _wertBleibt(fd: int64, ni: int64, nm: pchar, nl: int64, tiefe: int64): int64 {
     var cur: int64 := ni;
     while (cur >= 0 && cur < self.pNodeCount) {
       if (self.sn_kind(cur) == SNK_AT_DIRECTIVE) { cur := self.sn_next(cur); continue; }
       var k: int64 := self.sn_kind(cur);
       var c0: int64 := self.sn_c0(cur);
       var c1: int64 := self.sn_c1(cur);
-      if (k == SNK_RETURN && self._nameIst(c0, nm, nl) != 0) { return 1; }
+      if (k == SNK_RETURN) {
+        if (self._nameIst(c0, nm, nl) != 0) { return 1; }
+        if (c0 >= 0 && self.sn_kind(c0) == SNK_ARRAY_LIT) {   // Tupel / Literal
+          var el: int64 := self.sn_c0(c0);
+          while (el >= 0) { if (self._nameIst(el, nm, nl) != 0) { return 1; } el := self.sn_next(el); }
+        }
+      }
       if (k == SNK_CLOSURE && self._fnWalk(self.sn_c2(cur), 4, nm, nl, 0 - 1, 0, 0) != 0) { return 1; }
-      if (k == SNK_ASSIGN && self._nameIst(c1, nm, nl) != 0) {
-        if (c0 >= 0 && self.sn_kind(c0) == SNK_FIELD) { return 1; }
-        if (c0 >= 0 && self.sn_kind(c0) == SNK_IDENT) {
-          var gs: int64 := self.Lookup(self.sn_sVal(c0), self.sn_sLen(c0));
-          if (gs >= 0 && gs < self.globalSymCount) { return 1; }
+      if (k == SNK_ASSIGN && self._nameIst(c1, nm, nl) != 0 && c0 >= 0) {
+        if (self.sn_kind(c0) == SNK_FIELD) { return 1; }
+        if (self.sn_kind(c0) == SNK_IDENT) {
+          var zn: pchar := self.sn_sVal(c0);
+          var zl: int64 := self.sn_sLen(c0);
+          if (self._paramIst(fd, zn, zl) == 0 && self._fnWalk(self.sn_c2(fd), 2, zn, zl, fd, 0, 0) == 0) { return 1; }
+          if (tiefe < 8 && self._strNEq(zn, zl, nm, nl) == 0 && self._wertBleibt(fd, self.sn_c2(fd), zn, zl, tiefe + 1) != 0) { return 1; }
         }
       }
       // Struct-Literal: seine Felder sind gewoehnliche Zuweisungen `tmp.f := nm` (oben erfasst).
       if (k == SNK_VAR_DECL && self._nameIst(c1, nm, nl) != 0 && tiefe < 8
-          && self._wertBleibt(body, body, self.sn_sVal(cur), self.sn_sLen(cur), tiefe + 1) != 0) { return 1; }
+          && self._wertBleibt(fd, self.sn_c2(fd), self.sn_sVal(cur), self.sn_sLen(cur), tiefe + 1) != 0) { return 1; }
+      // Methodenaufruf mit nm als Argument: die Methode ist aus dieser Sicht nicht
+      // bestimmbar -- als Ablage werten (`liste.add(k)`).
+      if (k == SNK_CALL && self.sn_iVal(cur) == 1) {
+        var ma: int64 := c1;
+        while (ma >= 0) { if (self._nameIst(ma, nm, nl) != 0) { return 1; } ma := self.sn_next(ma); }
+      }
       if (k == SNK_CALL && self.sn_iVal(cur) == 0) {
         var csi: int64 := self.Lookup(self.sn_sVal(cur), self.sn_sLen(cur));
         if (csi >= 0 && self.SymKind(csi) == SYM_FUNC) {
-          var fd: int64 := self.SymNodeIdx(csi);
-          if (fd >= 0 && self.sn_kind(fd) == SNK_FUNC_DECL
-              && self._strNEq(self.sn_sVal(fd), self.sn_sLen(fd), self.sn_sVal(cur), self.sn_sLen(cur))) {
-            var pm: int64 := self.sn_c0(fd);
+          var cfd: int64 := self.SymNodeIdx(csi);
+          if (cfd >= 0 && self.sn_kind(cfd) == SNK_FUNC_DECL
+              && self._strNEq(self.sn_sVal(cfd), self.sn_sLen(cfd), self.sn_sVal(cur), self.sn_sLen(cur))) {
+            var pm: int64 := self.sn_c0(cfd);
             var a: int64 := c0;
             while (pm >= 0 && a >= 0) {
-              if (self._nameIst(a, nm, nl) != 0 && self._paramBleibt(fd, pm, tiefe + 1) != 0) { return 1; }
+              if (self._nameIst(a, nm, nl) != 0 && self._paramBleibt(cfd, pm, tiefe + 1) != 0) { return 1; }
               pm := self.sn_next(pm);
               a := self.sn_next(a);
             }
           }
         }
       }
-      if (self._wertBleibt(body, c0, nm, nl, tiefe) != 0) { return 1; }
-      if (self._wertBleibt(body, c1, nm, nl, tiefe) != 0) { return 1; }
-      if (self._wertBleibt(body, self.sn_c2(cur), nm, nl, tiefe) != 0) { return 1; }
-      if (self._wertBleibt(body, self.sn_c3(cur), nm, nl, tiefe) != 0) { return 1; }
+      if (self._wertBleibt(fd, c0, nm, nl, tiefe) != 0) { return 1; }
+      if (self._wertBleibt(fd, c1, nm, nl, tiefe) != 0) { return 1; }
+      if (self._wertBleibt(fd, self.sn_c2(cur), nm, nl, tiefe) != 0) { return 1; }
+      if (self._wertBleibt(fd, self.sn_c3(cur), nm, nl, tiefe) != 0) { return 1; }
       cur := self.sn_next(cur);
     }
     return 0;
@@ -13237,7 +13276,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   fn _paramBleibt(fd: int64, pm: int64, tiefe: int64): int64 {
     var body: int64 := self.sn_c2(fd);
     if (body < 0 || tiefe > 8) { return 0; }
-    return self._wertBleibt(body, body, self.sn_sVal(pm), self.sn_sLen(pm), tiefe);
+    return self._wertBleibt(fd, body, self.sn_sVal(pm), self.sn_sLen(pm), tiefe);
   }
 
   // #3812: `f(a[i])` bindet den Parameter an das Array-Element. Lesen und Aendern wirkt auf
@@ -13291,6 +13330,12 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   // Ein Feld fester Laenge liegt inline im Struct ohne {cap,len}-Kopf: gemessen rc 0 beim
   // Uebersetzen, rc 139 beim Lauf -- laut abweisen. Ist der Feldtyp nicht bestimmbar
   // (importierter Typ), ebenso. start = erstes Argument.
+  fn _istDynFeld(ft: int64): int64 {
+    if (ft <= -2) { return (peek64(self.nlTab + (0 - ft - 2) * 64 + 32) >> 7) & 1; }
+    if (ft >= 0 && self.sn_kind(ft) == SNK_TYPE_ARRAY) { return 1; }
+    return 0;
+  }
+
   fn _pruefeFeldArrayArgs(start: int64, fd: int64) {
     var pm: int64 := self.sn_c0(fd);
     var a: int64 := start;
@@ -13299,7 +13344,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       // #3810: auch die feste Form (`int64[4]`, `[4]int64`; Knotenart 101 = NK_TYPE_ARRAY_FIXED).
       if (pt >= 0 && (self.sn_kind(pt) == SNK_TYPE_ARRAY || self.sn_kind(pt) == 101) && self.sn_kind(a) == SNK_FIELD) {
         var ft: int64 := self._nlTypVon(a);
-        if (ft < 0 || self.sn_kind(ft) != SNK_TYPE_ARRAY) {
+        if (self._istDynFeld(ft) == 0) {
           self._errorNode("Feld als Argument fuer einen Array-Parameter wird nicht uebergeben: das Array liegt inline im Struct. Ueber eine lokale Array-Variable uebergeben", a);
         }
       }
@@ -13316,7 +13361,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     var a: int64 := self.sn_c0(ni);
     while (pm >= 0 && a >= 0) {
       var pt: int64 := self.sn_c0(pm);
-      var d: int64 := self._ansDeklTyp(a);
+      var d: int64 := self._nlTypVon(a);   // #3810: auch ein Feld (`h.a`)
       var pe: int64 := self._ansElemTyp(pt);
       if (d >= 0 && pe >= 0 && self._ansElemTyp(d) >= 0 && self._elemLiegtInline(pe) != 0
           && (self.sn_kind(pt) == 101) != (self.sn_kind(d) == 101)) {
