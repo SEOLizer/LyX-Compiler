@@ -629,14 +629,15 @@ RegionKlausel       = "region" Ident ;
 (* #2908: `region NAME` legt eine MODULVARIABLE in die benannte Speicherregion
    des Zielprofils (--speicherprofil=DATEI). `region` ist ein weiches Wort: es
    steht nur hinter dem Typ einer `var`/`let`-Deklaration, wo sonst nie ein
-   Bezeichner folgen kann. Zulaessig: ganzzahlige Typen und bool, auch mit
-   `@redundant` (alle drei Zellen liegen dann in der Region). Abgewiesen,
+   Bezeichner folgen kann. Zulaessig: ganzzahlige Typen, bool, f64 und f32, auch
+   mit `@redundant` (alle drei Zellen liegen dann in der Region). Abgewiesen,
    jeweils zur Uebersetzungszeit: kein Zielprofil, unbekannte Region,
    schreibgeschuetzte Region (`ro`: dort liegt keine Variable), ein
-   anderer Typ, `@redundant(register)`, eine lokale Variable, ein Ziel
-   ausserhalb von x86-64. Ein Zielprofil ist eine Textdatei:
-   `region NAME size=BYTES [rw|ro]` und `fault flag|hard`, `#` beginnt einen
-   Kommentar. Entwurf: docs/speicherregionen-2908.md. *)
+   anderer Typ, `@redundant(register)`, eine lokale Variable, ein anderes Ziel
+   als x86-64, arm64, riscv64, lyxos und wasm32; `@redundant` in der Region
+   gibt es nur auf x86-64, arm64 und riscv64. Ein Zielprofil ist eine Textdatei: `region NAME size=BYTES
+   [rw|ro]`, `fault flag|hard` und `handler=NAME` (nicht zusammen mit `fault
+   hard`), `#` beginnt einen Kommentar. Entwurf: docs/speicherregionen-2908.md. *)
 
 (* #3269: Eine lokale Variable ohne Startwert (`var x: T;`) ist 0 -- der
    Nullwert ihres Typs. Das gilt auf allen Zielen; der IR-Weg (arm64, riscv,
@@ -1493,16 +1494,26 @@ MoveStmt            = "move" Ident "to" Ident [ ";" ] ;
    die mit `region NAME` in einer Speicherregion liegt (bei `@redundant` in allen
    drei Zellen). `move` ist ein weiches Wort: nur `move Ident to Ident` am
    Anfang einer Anweisung ist ein move; `move(x)` und `move := 1` bleiben, was
-   sie waren. Die Quelle ist danach UNGUELTIG (moved-out): jede weitere Nennung im
-   Funktionsrumpf, auch eine Zuweisung, ist ein Fehler zur Uebersetzungszeit.
-   Quelle: Parameter oder lokale Variable der Oberebene des Rumpfs, die vor dem
-   move steht; beide Seiten haben denselben ausdruecklich angegebenen
-   ganzzahligen Typ; kein `@q`. move steht nur als Anweisung auf oberster Ebene des
-   Funktionsrumpfs, nicht in Schleife, Zweig oder Abschluss. Nach dem Schreiben
-   liest der Code JEDE Zelle des Ziels zurueck und vergleicht sie mit dem Wert;
-   eine Abweichung zaehlt `MoveFehler()` hoch oder loest -- mit `fault hard` im
-   Zielprofil -- einen Trap aus (SIGILL, Exit 132). Nur x86-64; auf den IR-Zielen
-   laut abgewiesen. Der Parser erzeugt den Aufruf `__lyx_move(q, g)`. *)
+   sie waren.
+   Quelle: die naechste lokale Deklaration vor dem move, sonst ein Parameter, sonst
+   eine Modulvariable -- diese nur, wenn sie nicht `pub` ist, der move in `main`
+   steht, `main` nirgends gerufen wird und keine andere Deklaration der Datei sie
+   nennt. Beide Seiten haben denselben ausdruecklich angegebenen skalaren Typ;
+   kein `@q`.
+   Stelle: eine Anweisung in einem Block, in einem Zweig (`if`) oder in einer
+   Schleife (`while`, `for`). Zwischen Deklaration der Quelle und move darf keine
+   Schleife liegen; liegt die Deklaration selbst in einer Schleife, braucht sie
+   einen Anfangswert. Nicht in Ausdruck, match, try, repeat oder Abschluss.
+   Die Quelle ist danach UNGUELTIG (moved-out): jede Nennung in einer spaeteren
+   Anweisung bis zum Ende ihres Blocks (auch eine Zuweisung) sowie jede Nennung in
+   einem `defer` oder Abschluss des Rumpfs ist ein Fehler. Der andere Zweig
+   desselben `if` darf sie nennen.
+   Nach dem Schreiben liest der Code JEDE Zelle des Ziels zurueck und vergleicht
+   sie mit dem Wert. Eine Abweichung zaehlt `MoveFehler()` hoch und ruft, wenn das
+   Profil `handler=NAME` nennt, die parameterlose Funktion NAME. Mit `fault hard`
+   bricht das Programm stattdessen ab (x86-64: SIGILL, Exit 132; IR-Ziele:
+   Meldung, Exit 1). Der Parser erzeugt den Aufruf `__lyx_move(q, g)`, mit
+   Handler `if (__lyx_move(q, g) != 0) { NAME(); }`. *)
 
 (* #3172 / #2831: Schleifen ueber eingebaute Sammlungen.
 

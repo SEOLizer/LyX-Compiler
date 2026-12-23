@@ -211,6 +211,7 @@ con SNK_FOR_C:           int64 := 102; // C-style for: c0=init(NK_VAR_DECL), c1=
 con SNK_AT_IF:           int64 := 103; // @if conditional compilation: c0=cond, c1=then-block, c2=else-block|-1
 con SNK_AT_DIRECTIVE:    int64 := 104; // @io_check/@overflow_check: iv=kind(0/1), c0=val(0/1)
 con SNK_AT_ENERGY:       int64 := 105; // WP-EN-02: @energy(N) — iv=level(1-5)
+con SR_TIEFE:            int64 := 64;    // #3879: Schachtelungstiefe fuer move
 con SNK_DEFER:           int64 := 106; // WP-AS-07: defer Stmt; c0=deferred statement
 con SNK_ASM:             int64 := 130; // WSP-05: asm-Block (inline-assembly); keine Prüfung
 con SNK_FOR_RANGE:       int64 := 107; // WP-1.1-A: for i in range([start,] stop) { }
@@ -4315,6 +4316,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     // #3390: lokal gegen importiert auch in der importierten Unit (vor dem Eintragen
     // ihrer eigenen Exporte, sonst traefe sie sich selbst).
     self._checkLokalGegenImport(head, 1);
+    // #3879: die Regeln zu `region`/`move` gelten auch in importierten Units.
+    self._srPruefen(head);
 
     // #1028: exportierte Namen gegen die frueher importierten pruefen. Muss vor
     // dem nodeIdx-Fixup laufen — der macht das pub-Flag unlesbar.
@@ -16432,6 +16435,9 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     if (self._strNEq(nm, nl, "uint16"c, 6)) { return 1; }
     if (self._strNEq(nm, nl, "uint8"c, 5)) { return 1; }
     if (self._strNEq(nm, nl, "bool"c, 4)) { return 1; }
+    // #3879: f64/f32 werden als Bitmuster der Zelle kopiert und verglichen.
+    if (self._strNEq(nm, nl, "f64"c, 3)) { return 1; }
+    if (self._strNEq(nm, nl, "f32"c, 3)) { return 1; }
     return 0;
   }
 
@@ -16540,7 +16546,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     var iv: int64 := self.sn_iVal(a);
     if ((iv & 16) != 0) { self._errorNodeName("region: nicht mit @redundant(register) kombinierbar, Variable", a, nm, nl); return; }
     if (self._srSkalarTyp(self.sn_c0(a)) == 0) {
-      self._errorNodeName("region: nur ganzzahlige Typen und bool (ein Wert je Zelle), Variable", a, nm, nl);
+      self._errorNodeName("region: nur ganzzahlige Typen, bool, f64 und f32 (ein Wert je Zelle), Variable", a, nm, nl);
       return;
     }
     if (SpSchreibgeschuetzt(ri) != 0) {
@@ -16554,32 +16560,126 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     }
   }
 
-  // Ein Funktionsrumpf: jede move-Anweisung auf oberster Ebene, Quelle und Ziel zulaessig,
-  // Quelle danach nirgends mehr genannt.
+  // Die move-Anweisung in st (Aufrufknoten oder -1). Mit `handler=` baut der Parser
+  // `if (__lyx_move(x, g) != 0) { NAME(); }` (#3879) -- beide Formen.
+  fn _srMoveVon(st: int64): int64 {
+    var k: int64 := self.sn_kind(st);
+    if (k == SNK_EXPR_STMT && self._srIstMove(self.sn_c0(st)) != 0) { return self.sn_c0(st); }
+    if (k == SNK_IF && self.sn_c0(st) >= 0 && self.sn_kind(self.sn_c0(st)) == SNK_BINOP
+        && self._srIstMove(self.sn_c0(self.sn_c0(st))) != 0) { return self.sn_c0(self.sn_c0(st)); }
+    return 0 - 1;
+  }
+
+  fn _srIstSchleife(k: int64): int64 {
+    if (k == SNK_WHILE || k == SNK_FOR || k == SNK_FOR_C || k == SNK_FOR_RANGE) { return 1; }
+    return 0;
+  }
+
+  // Ein Funktionsrumpf: move-Anweisungen in Bloecken, Zweigen und Schleifen suchen und
+  // pruefen. Jede andere Stelle (Ausdruck, match, try, repeat ...) bleibt abgewiesen.
   fn _srFunktion(head: int64, fd: int64) {
     var body: int64 := self.sn_c2(fd);
     if (body < 0) { return; }
     self._srLokaleRegion(body);
     var gesamt: int64 := self._srZaehle(body, 0);
     if (gesamt == 0) { return; }
-    var oben: int64 := 0;
     var st: int64 := self.sn_c0(body);
     if (self.sn_kind(body) != SNK_BLOCK) { st := body; }
-    while (st >= 0) {
-      var mc: int64 := 0 - 1;
-      if (self.sn_kind(st) == SNK_EXPR_STMT && self._srIstMove(self.sn_c0(st)) != 0) { mc := self.sn_c0(st); }
-      if (mc >= 0) {
-        oben += 1;
-        self._srMove(head, fd, body, st, mc);
-      }
-      st := self.sn_next(st);
-    }
-    if (oben != gesamt) {
-      self._errorNode("move: nur als Anweisung auf oberster Ebene des Funktionsrumpfs (nicht in Schleife, Zweig oder Ausdruck) (#2908)", body);
+    var kette: int64 := alloc(SR_TIEFE * 16);   // je Ebene: Vorfahr, Listenanfang
+    var erreicht: int64 := self._srSuche(head, fd, body, st, kette, 0);
+    if (erreicht != gesamt) {
+      self._errorNode("move: nur als Anweisung in einem Block, Zweig (if) oder einer Schleife (while/for) des Funktionsrumpfs (nicht in einem Ausdruck, match, try oder repeat) (#2908)", body);
     }
   }
 
-  fn _srMove(head: int64, fd: int64, body: int64, st: int64, mc: int64) {
+  fn _srSuche(head: int64, fd: int64, body: int64, liste: int64, kette: int64, tief: int64): int64 {
+    if (tief >= SR_TIEFE) { return 0; }   // zu tief: zaehlt nicht mit und wird gemeldet
+    var r: int64 := 0;
+    var st: int64 := liste;
+    while (st >= 0) {
+      poke64(kette + tief * 16, st);
+      poke64(kette + tief * 16 + 8, liste);
+      var mc: int64 := self._srMoveVon(st);
+      var k: int64 := self.sn_kind(st);
+      if (mc >= 0) {
+        r += 1;
+        self._srMove(head, fd, body, mc, kette, tief);
+      } else if (k == SNK_BLOCK) {
+        r += self._srSuche(head, fd, body, self.sn_c0(st), kette, tief + 1);
+      } else if (k == SNK_IF) {
+        r += self._srSuche(head, fd, body, self.sn_c1(st), kette, tief + 1);
+        r += self._srSuche(head, fd, body, self.sn_c2(st), kette, tief + 1);
+      } else if (self._srIstSchleife(k) != 0) {
+        r += self._srSuche(head, fd, body, self.sn_c0(st), kette, tief + 1);
+        r += self._srSuche(head, fd, body, self.sn_c1(st), kette, tief + 1);
+        r += self._srSuche(head, fd, body, self.sn_c2(st), kette, tief + 1);
+        r += self._srSuche(head, fd, body, self.sn_c3(st), kette, tief + 1);
+      }
+      st := self.sn_next(st);
+    }
+    return r;
+  }
+
+  // Nennung in einem `defer` oder Abschluss irgendwo im Rumpf: beide laufen SPAETER,
+  // also womoeglich nach dem move, auch wenn sie davor stehen.
+  fn _srSpaetNennung(n: int64, nm: pchar, nl: int64): int64 {
+    var c: int64 := n;
+    while (c >= 0) {
+      var k: int64 := self.sn_kind(c);
+      if (k == SNK_AT_DIRECTIVE) { c := self.sn_next(c); continue; }
+      var h: int64 := 0 - 1;
+      if (k == SNK_CLOSURE || k == SNK_DEFER) {
+        h := self._srNennung(self.sn_c0(c), nm, nl);
+        if (h < 0) { h := self._srNennung(self.sn_c1(c), nm, nl); }
+        if (h < 0) { h := self._srNennung(self.sn_c2(c), nm, nl); }
+        if (h < 0) { h := self._srNennung(self.sn_c3(c), nm, nl); }
+      }
+      if (h < 0) { h := self._srSpaetNennung(self.sn_c0(c), nm, nl); }
+      if (h < 0) { h := self._srSpaetNennung(self.sn_c1(c), nm, nl); }
+      if (h < 0) { h := self._srSpaetNennung(self.sn_c2(c), nm, nl); }
+      if (h < 0) { h := self._srSpaetNennung(self.sn_c3(c), nm, nl); }
+      if (h >= 0) { return h; }
+      c := self.sn_next(c);
+    }
+    return 0 - 1;
+  }
+
+  // Wird `main` aus n heraus gerufen (dann liefe sein move ein zweites Mal)?
+  fn _srRuftMain(n: int64): int64 {
+    var c: int64 := n;
+    while (c >= 0) {
+      var k: int64 := self.sn_kind(c);
+      if (k == SNK_AT_DIRECTIVE) { c := self.sn_next(c); continue; }
+      if ((k == SNK_CALL || k == SNK_IDENT) && self._strNEq(self.sn_sVal(c), self.sn_sLen(c), "main"c, 4)) { return 1; }
+      if (self._srRuftMain(self.sn_c0(c)) != 0 || self._srRuftMain(self.sn_c1(c)) != 0
+          || self._srRuftMain(self.sn_c2(c)) != 0 || self._srRuftMain(self.sn_c3(c)) != 0) { return 1; }
+      c := self.sn_next(c);
+    }
+    return 0;
+  }
+
+  // Eine Modulvariable als Quelle: nur wenn der ganze Programmfluss bekannt ist --
+  // nicht pub, der move steht in `main` (einmal durchlaufen), und keine andere
+  // Deklaration der Datei nennt die Variable. 1 = zulaessig.
+  fn _srGlobalQuelleOk(head: int64, fd: int64, q: int64, nm: pchar, nl: int64): int64 {
+    if (peek64(self.sn_off(q) + NODE_OFF_ISPUB) != 0) { return 0; }
+    if (!self._strNEq(self.sn_sVal(fd), self.sn_sLen(fd), "main"c, 4)) { return 0; }
+    var istOben: int64 := 0;
+    var a: int64 := head;
+    while (a >= 0) {
+      if (a == fd) { istOben := 1; }
+      if (self._srRuftMain(self.sn_c0(a)) != 0 || self._srRuftMain(self.sn_c1(a)) != 0
+          || self._srRuftMain(self.sn_c2(a)) != 0 || self._srRuftMain(self.sn_c3(a)) != 0) { return 0; }
+      if (a != fd && a != q) {
+        if (self._srNennung(self.sn_c0(a), nm, nl) >= 0 || self._srNennung(self.sn_c1(a), nm, nl) >= 0
+            || self._srNennung(self.sn_c2(a), nm, nl) >= 0 || self._srNennung(self.sn_c3(a), nm, nl) >= 0) { return 0; }
+      }
+      a := self.sn_next(a);
+    }
+    return istOben;
+  }
+
+  fn _srMove(head: int64, fd: int64, body: int64, mc: int64, kette: int64, tief: int64) {
     var a0: int64 := self.sn_c0(mc);
     var a1: int64 := self.sn_next(a0);
     var sn: pchar := self.sn_sVal(a0);
@@ -16605,21 +16705,45 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       self._errorNodeName("move: die Region des Ziels ist schreibgeschuetzt (ro):", a1, gn, gl);
       return;
     }
-    // Quelle: Parameter oder lokale Variable der Oberebene, die VOR dem move steht.
-    var qd: int64 := self._srParam(fd, sn, sl);
-    if (qd < 0) {
-      var s2: int64 := self.sn_c0(body);
-      if (self.sn_kind(body) != SNK_BLOCK) { s2 := body; }
-      while (s2 >= 0 && s2 != st) {
-        if (self.sn_kind(s2) == SNK_VAR_DECL && self._strNEq(self.sn_sVal(s2), self.sn_sLen(s2), sn, sl)) { qd := s2; }
+    // Quelle: die naechste Deklaration VOR dem move (innen nach aussen), sonst
+    // Parameter, sonst eine Modulvariable unter den Bedingungen von _srGlobalQuelleOk.
+    var qd: int64 := 0 - 1;
+    var dEbene: int64 := 0;
+    var i: int64 := tief;
+    while (i >= 0 && qd < 0) {
+      var s2: int64 := peek64(kette + i * 16 + 8);
+      var bis: int64 := peek64(kette + i * 16);
+      while (s2 >= 0 && s2 != bis) {
+        if (self.sn_kind(s2) == SNK_VAR_DECL && self._strNEq(self.sn_sVal(s2), self.sn_sLen(s2), sn, sl)) { qd := s2; dEbene := i; }
         s2 := self.sn_next(s2);
       }
+      i -= 1;
+    }
+    if (qd < 0) { qd := self._srParam(fd, sn, sl); }
+    if (self._strNEq(sn, sl, gn, gl)) { self._errorNodeName("move: Quelle und Ziel sind dieselbe Variable:", a0, sn, sl); return; }
+    if (qd < 0) {
+      var q: int64 := self._srModulVar(head, sn, sl);
+      if (q >= 0 && self._srGlobalQuelleOk(head, fd, q, sn, sl) != 0) { qd := q; }
     }
     if (qd < 0) {
-      self._errorNodeName("move: Quelle muss ein Parameter oder eine lokale Variable der Oberebene sein, die vor dem move steht, nicht", a0, sn, sl);
+      self._errorNodeName("move: Quelle muss ein Parameter oder eine lokale Variable sein, die vor dem move steht (eine Modulvariable nur, wenn sie nicht pub ist, der move in main steht und keine andere Deklaration sie nennt), nicht", a0, sn, sl);
       return;
     }
-    if (self._strNEq(sn, sl, gn, gl)) { self._errorNodeName("move: Quelle und Ziel sind dieselbe Variable:", a0, sn, sl); return; }
+    // Zwischen Deklaration und move darf keine Schleife liegen (sonst liest der
+    // naechste Durchlauf die ungueltige Quelle).
+    var j: int64 := 0;
+    while (j < tief) {
+      var kk: int64 := self.sn_kind(peek64(kette + j * 16));
+      if (j >= dEbene && kk != SNK_BLOCK && kk != SNK_IF) {
+        self._errorNodeName("move: in einer Schleife, die Quelle ist ausserhalb deklariert -- der naechste Durchlauf laese sie ungueltig:", a0, sn, sl);
+        return;
+      }
+      if (j < dEbene && self._srIstSchleife(kk) != 0 && self.sn_c1(qd) < 0) {
+        self._errorNodeName("move: die Quelle wird in der Schleife deklariert, braucht dort einen Anfangswert:", a0, sn, sl);
+        return;
+      }
+      j += 1;
+    }
     // Typ: ausdruecklich angegeben und gleich dem des Ziels.
     var qt: int64 := self.sn_c0(qd);
     var zt: int64 := self.sn_c0(g);
@@ -16628,7 +16752,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       if (self._strNEq(self.sn_sVal(qt), self.sn_sLen(qt), self.sn_sVal(zt), self.sn_sLen(zt))) { typOk := 1; }
     }
     if (typOk == 0) {
-      self._errorNodeName("move: Quelle und Ziel brauchen denselben ausdruecklich angegebenen ganzzahligen Typ; Quelle:", a0, sn, sl);
+      self._errorNodeName("move: Quelle und Ziel brauchen denselben ausdruecklich angegebenen skalaren Typ; Quelle:", a0, sn, sl);
       return;
     }
     // Adresse der Quelle genommen (vor oder nach dem move): das Alias bliebe.
@@ -16637,8 +16761,14 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       self._errorNodeName("move: die Quelle wird mit @ angesprochen -- die Adresse ueberlebt den move:", al, sn, sl);
       return;
     }
-    // Quelle ist danach ungueltig: jede weitere Nennung im Rumpf ist ein Fehler.
-    var nach: int64 := self._srNennung(self.sn_next(st), sn, sl);
+    // Quelle ist danach ungueltig: jede Nennung in einer spaeteren Anweisung (jede
+    // Ebene bis zum Block der Deklaration), in defer oder Abschluss ist ein Fehler.
+    var nach: int64 := self._srSpaetNennung(body, sn, sl);
+    var e: int64 := dEbene;
+    while (e <= tief && nach < 0) {
+      nach := self._srNennung(self.sn_next(peek64(kette + e * 16)), sn, sl);
+      e += 1;
+    }
     if (nach >= 0) {
       self._errorNodeName("move: die Quelle ist nach dem move ungueltig (moved-out), Nennung von", nach, sn, sl);
     }
