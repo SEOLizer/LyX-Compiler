@@ -944,9 +944,8 @@ FixedArrayType      = "[" ConstExpr "]" Type
    ein Fehler, in beide Richtungen; `f32[]` und `int32[]` ebenso. Abgewiesen
    wird ausserdem ein schmales Array an nacktes `array`, an ein generisches
    `T[]`, an ein Ziel unbekannter Breite und `var b := a;` ohne Typangabe.
-   Nennt eine importierte Unit (oder eine mit --compile-unit uebersetzte) ein
-   schmales Array, wird sie abgewiesen; ausgenommen sind Inline-Felder `[N]T`
-   in struct/class. *)
+   Die Regeln gelten auch in importierten Units, ueber die Unit-Grenze
+   (Funktion, Methode, Konstruktor, Feld, Modulvariable) und ueber .lyu. *)
 
 (* Beide Schreibweisen ergeben denselben Typ; die Groesse ist eine Konstante,
    ein Bereich (`int64[0..100]`) wird abgewiesen. Eine Konstante ist ein
@@ -2512,8 +2511,7 @@ Variablenname bleibt gueltig. Der Typ ist ein *Ablageformat*:
   bleibt abgewiesen (dessen Platz ist ein 8-Byte-double).
 - **`T[]`, `[N]T`, `array<T>`** (#3859) als Variable, Parameter, Rueckgabe und
   dynamisches Feld: zwei Byte je Element, gerundet beim Ablegen, geweitet beim
-  Lesen. `f16[]`, `bf16[]` und `int16[]` mischen sich nicht. Nur im
-  Hauptprogramm (wie jedes schmale Array, siehe 5).
+  Lesen. `f16[]`, `bf16[]` und `int16[]` mischen sich nicht. Auch in Units.
 - **Abgewiesen** (gemessen): f16/bf16 als Element von `Array<T>`, Map, Set,
   RingBuffer, `Ansicht<T>`, `^T[N]`, als festes Array-FELD (`[N]f16` im Struct
   oder in der Klasse) und in einer `extern`-Signatur. `Inspect` eines
