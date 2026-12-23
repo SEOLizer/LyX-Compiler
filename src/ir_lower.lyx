@@ -2059,6 +2059,8 @@ pub type IRLower = class {
   utTab:      int64;   // #3894: Einheitentypen, je 56 B {np,nl,zaehler,nenner,lo,hi,flags}
   utN:        int64;
   utScharf:   int64;   // 1 = irgendein Faktor != 1 oder eine Grenze
+  utVerd:     int64;   // verdeckte utype-Namen, je 16 B {Knotentabelle (0 = ueberall), Index}
+  utVerdN:    int64;
   utZ:        int64;   // Ergebnis von _utBruch
   utNe:       int64;
   ftyBuf:       int64;   // #3894: Typknoten fremder Namen (_neuerTypKnoten)
@@ -2214,7 +2216,7 @@ pub type IRLower = class {
     self.modSeenBuf := alloc(65536); self.modSeenPair := alloc(32768);
     self.modSeenN := 0; self.modSeenUsed := 0;
     self.impLstSrc := 0; self.impLstNodes := 0; self.impLstCnt := 0;
-    self.tsRt := 0 - 1; self.utTab := 0; self.utN := 0; self.utScharf := 0;
+    self.tsRt := 0 - 1; self.utTab := 0; self.utN := 0; self.utScharf := 0; self.utVerd := 0; self.utVerdN := 0;
     self.ftyBuf := 0; self.ftyN := 0; self.ftyCap := 0;
     self.impLstHead := 0; self.impLstN := 0;
     self.impLstNurDekl := 0;   // #2014
@@ -4388,10 +4390,43 @@ self.irAliasRuf := 0;
     var i: int64 := 0;
     while i < self.utN {
       var e: int64 := self.utTab + i * 56;
-      if self.seq(p, l, peek64(e) as pchar, peek64(e + 8)) { return i; }
+      if self.seq(p, l, peek64(e) as pchar, peek64(e + 8)) && self._utVerdeckt(i) == 0 { return i; }
       i += 1;
     }
     return 0 - 1;
+  }
+
+  // Ein gleichnamiger eigener Typ geht vor: std.units fuehrt `K`, `V`, `m` --
+  // als Struct (programmweit) oder Typparameter (in seiner Unit) sind das
+  // keine Einheiten.
+  fn _utVerdeckt(u: int64): int64 {
+    var i: int64 := 0;
+    while i < self.utVerdN {
+      var e: int64 := self.utVerd + i * 16;
+      if peek64(e + 8) == u && (peek64(e) == 0 || peek64(e) == self.nodes) { return 1; }
+      i += 1;
+    }
+    return 0;
+  }
+
+  fn _utVerdecke() {
+    var k: int64 := 0;
+    while k < self.nodeCount {
+      var kk: int64 := self.nodeKind(k);
+      if kk == NK_TYPE_DECL || kk == NK_TYPE_PARAM {
+        var u: int64 := self._utFind(self.nodeSVal(k), self.nodeSLen(k));
+        if u >= 0 {
+          if self.utVerdN >= 1024 { self._utFehler("mehr als 1024 verdeckte utype-Namen"c); }
+          if self.utVerd == 0 { self.utVerd := alloc(1024 * 16); }
+          var w: int64 := 0;
+          if kk == NK_TYPE_PARAM { w := self.nodes; }
+          poke64(self.utVerd + self.utVerdN * 16, w);
+          poke64(self.utVerd + self.utVerdN * 16 + 8, u);
+          self.utVerdN += 1;
+        }
+      }
+      k += 1;
+    }
   }
 
   fn _utFindTn(tn: int64): int64 {
@@ -4511,7 +4546,7 @@ self.irAliasRuf := 0;
   fn _utBaue(wlSrc: int64, wlNodes: int64, wlCnt: int64, wlHead: int64, n: int64) {
     var svS: pchar := self.src; var svN: int64 := self.nodes; var svC: int64 := self.nodeCount;
     var lauf: int64 := 0;
-    while lauf < 2 {
+    while lauf < 3 {
       var m: int64 := 0;
       while m < n {
         self.src := peek64(wlSrc + m * 8) as pchar;
@@ -4523,6 +4558,8 @@ self.irAliasRuf := 0;
             if self.nodeKind(d) == NK_UTYPE_DECL { self._utMerke(d); }
             d := self.nodeNext(d);
           }
+        } else if lauf == 1 {
+          self._utVerdecke();
         } else {
           if self.utScharf != 0 { self._utStellenPruefen(); }
           // Importierte Modulvariable/Konstante mit Einheit: der Nutzer kennt
@@ -4718,6 +4755,11 @@ self.irAliasRuf := 0;
   fn _utAblage(t: int64, val: int64, istF: int64, dst: int64): int64 {
     if dst < 0 || t < 0 || val < 0 || istF == 0 { return self._nachGleit(t, val, istF); }
     if self._isF64Expr(val) == 0 {
+      // Nur NACHWEISLICH Ganzzahliges wandeln: ein nicht erkannter f64-Wert
+      // (match-Ausdruck) wuerde sonst als Bitmuster gelesen.
+      if self._constFaltbar(val) == 0 && self._istGanzzahlAusdruck(val) == 0 {
+        self._utFehler("Art des Werts (Ganzzahl/Gleitkomma) ist nicht bestimmbar"c);
+      }
       var d: int64 := self.allocTemp();
       self.irAddInstrDirect(IRO_ITOF, d, t, -1, 0);
       t := d;
@@ -4969,7 +5011,10 @@ self.irAliasRuf := 0;
   // Fall 3) und `peek32f` ebenso. Dieselbe Abwaegung wie cg_retToF64 (#2004).
   fn _nachGleit(t: int64, val: int64, istF: int64): int64 {
     if t < 0 || val < 0 || istF == 0 { return t; }
-    if self.nodeKind(val) != NK_LIT_INT && self._constFaltbar(val) == 0 { return t; }
+    // #3894: `utype` nimmt jeden Ganzzahlausdruck an (`var m: M := calc()`) und
+    // liegt als f64 -- mit utype im Programm also auch den wandeln.
+    if self.nodeKind(val) != NK_LIT_INT && self._constFaltbar(val) == 0
+       && (self.utN == 0 || self._istGanzzahlAusdruck(val) == 0) { return t; }
     if self._isF64Expr(val) != 0 { return t; }
     var d: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_ITOF, d, t, -1, 0);
@@ -7146,6 +7191,7 @@ self.irAliasRuf := 0;
       var spD: int64 := _irMethodenKnoten(self, spBase, spNameP, spNameL);   // #3171
       while spArg >= 0 {
         var spAT: int64 := self._lowerArg(spD, spCnt - 1, spArg);
+        spAT := self._argNachGleit(spD, spCnt - 1, spArg, spAT);   // #3894, wie _irArgsLegen
         self.irAddInstrDirect(IRO_STORE_LOCAL, spArgBase + spCnt, spAT, -1, 0);
         spCnt += 1;
         spArg := self.nodeNext(spArg);
@@ -7347,6 +7393,7 @@ self.irAliasRuf := 0;
           var stD: int64 := _irMethodenKnoten(self, stDecl, stMNameP, stMNameL);   // #3171
           while stA >= 0 {
             var stAT: int64 := self._lowerArg(stD, stCnt, stA);
+            stAT := self._argNachGleit(stD, stCnt, stA, stAT);   // #3894
             self.irAddInstrDirect(IRO_STORE_LOCAL, stArgs + stCnt, stAT, -1, 0);
             stCnt += 1;
             stA := self.nodeNext(stA);
@@ -7437,6 +7484,7 @@ self.irAliasRuf := 0;
         var mcD: int64 := _irMethodenKnoten(self, mcLocal, mNameP, mNameL);   // #3171: closure(...)-Parameter wandeln
         while mcArg >= 0 {
           var mcAT: int64 := self._lowerArg(mcD, mcCnt - 1, mcArg);
+          mcAT := self._argNachGleit(mcD, mcCnt - 1, mcArg, mcAT);   // #2219/#3894, wie _irArgsLegen
           self.irAddInstrDirect(IRO_STORE_LOCAL, mcArgBase + mcCnt, mcAT, -1, 0);
           mcCnt += 1;
           mcArg := self.nodeNext(mcArg);
@@ -16439,8 +16487,12 @@ self.irAliasRuf := 0;
       self.irAddInstrDirect(IRO_STORE_LOCAL, cArgBase, dest, -1, 0);   // self = neues Objekt
       var cCnt: int64 := 1;
       var cArg: int64 := self.nodeC0(expr);
+      var cDecl: int64 := self._findTypeDecl(self.nodeSVal(expr), self.nodeSLen(expr));
+      var cKn: int64 := 0 - 1;
+      if cDecl >= 0 { cKn := _irMethodenKnoten(self, cDecl, "Create"c, 6); }
       while cArg >= 0 {
         var cT: int64 := self.lowerExpr(cArg);
+        cT := self._argNachGleit(cKn, cCnt - 1, cArg, cT);   // #3894
         self.irAddInstrDirect(IRO_STORE_LOCAL, cArgBase + cCnt, cT, -1, 0);
         cCnt += 1;
         cArg := self.nodeNext(cArg);
@@ -17995,6 +18047,7 @@ self.irAliasRuf := 0;
           tyE := self._genSubst(tyE);
           _irOvfSchmal(self, elV, tyE, el);   // #3359, wie beim Einzelwert
           elV := self._schmalKuerzen(elV, tyE);
+          if self._utGleit(tyE) != 0 { elV := self._nachGleit(elV, el, 1); }   // #3894
         }
       }
       poke64(vals + i * 8, elV);
@@ -23274,6 +23327,8 @@ self.irAliasRuf := 0;
     var ai: int64 := 0;
     ta := self.nodeC2(expr);
     while (ta >= 0) {
+      // #3894: die Spezialisierung wandelt ihre Werte nicht -- still falsch.
+      if self.utN != 0 && self._utFindTn(ta) >= 0 { self._utFehler("utype als Typargument"c); }
       // Nur ein schlichter Typname. `Array<int64>` oder ein Funktionstyp
       // haette denselben (leeren) Namen wie jeder andere — zwei verschiedene
       // Instanzen fielen still zusammen.

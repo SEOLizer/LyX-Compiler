@@ -42,6 +42,33 @@ gleich "Modulvariable und con" 'var g: M := 3; var k: Km := 2; var h: M := k; co
 fn main(): int64 { PrintLn(g); PrintLn(h); g := k; PrintLn(g); g += k; PrintLn(g); PrintLn(hc); var m: M := C; PrintLn(m); return 0; }' \
   "3.000000 2000.000000 2000.000000 4000.000000 2000.000000 2000.000000" "$IR"
 
+gleich "@redundant und verschachteltes Feld" 'type S = struct { d: M; }; type T = struct { s: S; };
+fn main(): int64 { var t: T; var a: Km := 2; t.s.d := a; PrintLn(t.s.d); @redundant var m: M := a; PrintLn(m); return 0; }' "2000.000000 2000.000000" "$ALLE"
+
+# Faktor 1: ein utype nimmt Ganzzahlausdruecke an und liegt als f64 -- an JEDER
+# Stelle muss gewandelt werden (x86 laesst sie dort als Bitmuster, liest 0).
+printf '%s\n' 'dim L; utype M: L = 1; fn calc(): int64 { return 7; }
+type C = class { v: M; fn Create(x: M) { self.v := x; } virtual fn f(x: M) { PrintLn(x); } };
+type D = class extends C { override fn f(x: M) { super.f(calc()); } };
+fn g(x: M) { PrintLn(x); }
+fn r(): M { return calc(); }
+fn t(): (M, int64) { return (calc(), 1); }
+fn main(): int64 { g(calc()); PrintLn(r()); var xs: [2]M; xs[0] := calc(); PrintLn(xs[0]); var a, b := t(); PrintLn(a);
+  var c: C := new C(calc()); PrintLn(c.v); c.f(calc()); var d: C := new D(3); d.f(1); return 0; }' > "$TMP/f1.lyx"
+ziele_lauf "$TMP/f1.lyx"
+for z in $IR; do eval "o=\$OUT_$z"; w="7.000000 7.000000 7.000000 7.000000 7.000000 7.000000 7.000000"; [ "$(echo $o)" = "$w" ] && pass "$z: Faktor 1 mit Ganzzahlausdruck" || fail "$z: Faktor 1 [$(echo $o)]"; done
+
+# Importierte utype, Struct und Klasse; std.units neben eigenem `V` und `<K>`.
+mkdir -p "$TMP/u"
+printf 'unit u.e5;\npub dim L;\npub utype M: L = 1;\npub utype Km: L = 1000;\n' > "$TMP/u/e5.lyx"
+printf 'unit u.s5;\nimport u.e5;\npub type S = struct { d: M; };\npub type C = class { k: Km; };\n' > "$TMP/u/s5.lyx"
+printf 'import u.e5;\nimport u.s5;\nfn main(): int64 { var a: Km := 2; var s: S; s.d := a; PrintLn(s.d); var c: C := new C(); c.k := s.d; PrintLn(c.k); var m: M := c.k; PrintLn(m); return 0; }\n' > "$TMP/i.lyx"
+ziele_lauf "$TMP/i.lyx" --std-path="$ROOT" -I "$TMP"
+for z in $ALLE; do eval "o=\$OUT_$z"; [ "$(echo $o)" = "2000.000000 2.000000 2000.000000" ] && pass "$z: importierte Einheiten am Feld" || fail "$z: importiert [$(echo $o)]"; done
+printf 'import std.units;\ntype V = struct { x: int64; };\nfn id<K>(v: K): K { return v; }\nfn f(p: V): int64 { return p.x; }\nfn main(): int64 { var k: V; k.x := id<int64>(3); PrintLn(f(k)); return 0; }\n' > "$TMP/c.lyx"
+ziele_lauf "$TMP/c.lyx" --std-path="$ROOT"
+for z in $ALLE; do eval "o=\$OUT_$z"; [ "$(echo $o)" = 3 ] && pass "$z: eigener Typ verdeckt den utype-Namen" || fail "$z: Namenskollision [$(echo $o)]"; done
+
 # Faktor 1 und ohne Einheiten: Parameter und Rueckgabe bleiben erlaubt.
 printf '%s\n' 'dim L; utype M: L = 1; fn f(x: M): M { return x; } fn main(): int64 { var a: M := 2; PrintLn(f(a)); PrintLn(f(3)); return 0; }' > "$TMP/e.lyx"
 ziele_lauf "$TMP/e.lyx"
@@ -73,6 +100,7 @@ laut "Array-Element" 'fn main(): int64 { var a: Km := 2; var xs: [3]M; xs[0] := 
 laut "Tupel" 'fn f(): (M, int64) { var a: Km := 2; return (a, 1); } fn main(): int64 { var p, q := f(); return 0; }'
 laut "Typargument" 'fn id<T>(x: T): T { return x; } fn main(): int64 { var a: Km := 2; var m: M := id<Km>(a); return 0; }'
 laut "Alias auf utype" 'type K2 = Km; fn main(): int64 { var a: K2 := 2; return 0; }'
+laut "match-Wert unbekannter Art" 'fn main(): int64 { var i: int64 := 1; var n: M := match i { case 1 => 2.5 case _ => 1.5 }; return 0; }'
 laut "Einheit durch Builtin verloren" 'fn main(): int64 { var a: Km := 2; var m: M := fAbs(a); return 0; }'
 mkdir -p "$TMP/u"
 printf 'unit u.einh;\npub dim L;\npub utype M: L = 1;\npub utype Km: L = 1000;\n' > "$TMP/u/einh.lyx"
