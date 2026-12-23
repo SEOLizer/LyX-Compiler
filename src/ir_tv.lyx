@@ -21,9 +21,18 @@
 // haengt dann an der Aufrufnummer), unabhaengig geschriebene Bytes bleiben nur
 // bis zum naechsten Aufruf stehen.
 //
-// Nicht modellierte Opcodes (CALL_INDIRECT, SIMD, ASM, LOAD_LOCAL_ADDR, THROW ...)
-// machen die FUNKTION "nicht geprueft" und werden je Opcode gezaehlt -- nie
-// als bestanden gewertet.
+// Builtins: verglichen werden Id, Reihenfolge und die Argumentslots (Stelligkeit
+// in immFloat, ir_lower). Ohne Stelligkeit ist die Funktion "nicht geprueft".
+//
+// Nicht modellierte Opcodes (CALL_EXTERN, SIMD, ASM, LOAD_LOCAL_ADDR, FSQRT,
+// f32-Wandlung, LOAD_ERRVAL, PROFILE_*) machen die FUNKTION "nicht geprueft" und
+// werden je Opcode gezaehlt -- nie als bestanden gewertet. tests/ir_tv_3508_test.sh
+// haelt die Liste gegen die IRO_-Konstanten aus ir.lyx.
+//
+// Kein eigener Entscheider (Bit-Blasting): gemessen (#3875, src/tools/lyxref.lyx)
+// sind 33 von 3105 Funktionen rein und schleifenfrei; von 329 Ein-Befehl-
+// Mutationen fanden 48 Laeufe 150, weitere 16 erst 5000 Laeufe; 163 auch 5000
+// nicht (ob gleichwertig, ist ungeklaert).
 //
 // Die Semantik je Opcode ist die der Backends (emit_arm64.lyx), nicht die der
 // Faltung in ir_optimize.lyx: eine eigene Rechnung, damit ein falscher
@@ -97,8 +106,7 @@ pub type IrTv = class {
   nAlloc:  int64;
   epoche:  int64;
   sc2:     int64;
-  bltLauf: int64;   // 1 = der laufende Lauf hat ein Builtin ausgefuehrt
-  sBlt:    int64;   // Vergleiche, in denen ein Builtin ohne Argumentvergleich vorkam
+  sBltOhne: int64;  // Vergleiche, die an einem Builtin ohne Stelligkeit scheiterten
 
   fn init() {
     self.laeufe := 48;
@@ -139,8 +147,7 @@ pub type IrTv = class {
     self.eck := alloc(16 * 8);
     self.sc := alloc(8);
     self.sc2 := alloc(8);
-    self.bltLauf := 0;
-    self.sBlt := 0;
+    self.sBltOhne := 0;
     self.lblA := 0; self.lblB := 0; self.lblCap := 0;
     poke64(self.eck + 0, 0);  poke64(self.eck + 8, 1);   poke64(self.eck + 16, 0 - 1);  poke64(self.eck + 24, 2);
     poke64(self.eck + 32, 3); poke64(self.eck + 40, 7);  poke64(self.eck + 48, 8);      poke64(self.eck + 56, 0 - 8);
@@ -193,7 +200,8 @@ pub type IrTv = class {
     if op == IRO_LOAD_LOCAL || op == IRO_STORE_LOCAL || op == IRO_MOVE { return true; }
     if op == IRO_LOAD_GLOBAL || op == IRO_STORE_GLOBAL || op == IRO_LOAD_GLOBAL_ADDR { return true; }
     if op == IRO_LOAD_FIELD || op == IRO_STORE_FIELD || op == IRO_LOAD_IDX || op == IRO_STORE_IDX { return true; }
-    if op == IRO_CALL || op == IRO_CALL_BUILTIN || op == IRO_FUNC_ADDR { return true; }
+    if op == IRO_CALL || op == IRO_CALL_BUILTIN || op == IRO_FUNC_ADDR || op == IRO_CALL_INDIRECT { return true; }
+    if op == IRO_FTOI || op == IRO_ITOF || op == IRO_THROW { return true; }
     if op == IRO_JMP || op == IRO_BR_TRUE || op == IRO_BR_FALSE || op == IRO_LABEL { return true; }
     if op == IRO_ALLOC || op == IRO_FREE || op == IRO_PANIC { return true; }
     if op == IRO_ASSERT_BOUNDS || op == IRO_ASSERT_NOT_NULL || op == IRO_ASSERT_NOT_ZERO || op == IRO_ASSERT_TRUE { return true; }
@@ -206,9 +214,31 @@ pub type IrTv = class {
     while i < n {
       var op: int64 := peek64(buf + i * IR_INSTR_SIZE);
       if !self._opOk(op) { return op + 1; }
+      if op == IRO_CALL_BUILTIN && self._stelligkeit(buf + i * IR_INSTR_SIZE) < 0 {
+        self.sBltOhne += 1;
+        return op + 1;
+      }
       i += 1;
     }
     return 0;
+  }
+
+  // Argumentslots eines IRO_CALL_BUILTIN; -1 = unbekannt. Die Ids der Ausgabe-
+  // und Zeichenkettenhelfer stehen fest, weil ir_lower sie auch selbst erzeugt
+  // (PrintLn, `+`) und PrintStr neben dem Text die Laenge in Slot 1 liest.
+  fn _stelligkeit(p: int64): int64 {
+    var id: int64 := peek64(p + 40);
+    if id == 14 { return 0; }
+    if id == 1 || id == 7 { return 2; }
+    if id == 6 { return 3; }
+    if id == 2 || id == 3 || id == 9 || id == 13 || id == 15 || id == 16 { return 1; }
+    if id == 403 || id == 545 || id == 586 { return 1; }
+    // peek/poke und Verwandte: Argumentblock ab src1 (nicht in BuiltinNamen)
+    if (id >= 200 && id <= 202) || id == 227 || id == 208 { return 1; }
+    if (id >= 203 && id <= 206) || id == 209 { return 2; }
+    if id == 207 || id == 210 || id == 220 || id == 223 || id == 228 { return 3; }
+    if id == 442 { return 5; }
+    return peek64(p + IR_INSTR_OFF_IMMFLOAT) - 1;
   }
 
   // ------------------------------------------------------------------
@@ -363,7 +393,6 @@ pub type IrTv = class {
   fn _lauf(buf: int64, n: int64, lbl: int64, w: int64, trial: int64): int64 {
     self.runId += 1;
     self.bad := 0;
-    self.bltLauf := 0;
     self.seed := trial;
     self.epoche := 0;
     self.nAufruf := 0;
@@ -537,17 +566,40 @@ pub type IrTv = class {
         self.epoche += 1;
         self._wr(dest, self._mix(s1 * 1000003 + ch + self.nAufruf * 7));
       } else if op == IRO_CALL_BUILTIN {
-        // Id = imm. Wo ein Builtin seine Argumente erwartet, ist je Builtin
-        // verschieden (Slots 0..N-1 oder ab src1, Zahl nirgends im Befehl): ein
-        // Hash ueber einen festen Streifen vergleicht tote Nachbar-Slots mit und
-        // meldet Gegenbeispiele, die keine sind (gemessen am Selbstbau, DCE).
-        // Verglichen werden deshalb nur Id und Reihenfolge; die Argumente NICHT.
+        // Id = imm, Argumente ab src1 bzw. ab Slot 0 (wie die Backends lesen).
+        var az: int64 := self._stelligkeit(p);
+        var ab: int64 := s1;
+        if ab < 0 { ab := 0; }
+        var bh: int64 := self._argHash(ab, az, w, trial);
         self.nAufruf += 1;
-        self.bltLauf := 1;
-        self._ev(w, 3, imm, 0, 0);
+        self._ev(w, 3, imm, az, bh);
         self._speicherLeeren();
         self.epoche += 1;
-        if dest >= 0 { self._wr(dest, self._mix(imm * 1000003 + self.nAufruf * 11)); }
+        if dest >= 0 { self._wr(dest, self._mix(imm * 1000003 + bh + self.nAufruf * 11)); }
+      } else if op == IRO_CALL_INDIRECT {
+        // Ziel = Slot src1, Argumente ab src2, Zahl in imm
+        var iz: int64 := self._rd(s1, w, trial);
+        var ih: int64 := self._argHash(s2, imm, w, trial);
+        self.nAufruf += 1;
+        self._ev(w, 9, iz, imm, ih);
+        self._speicherLeeren();
+        self.epoche += 1;
+        self._wr(dest, self._mix(iz * 1000003 + ih + self.nAufruf * 7));
+      } else if op == IRO_ITOF {
+        var iw: f64 := self._rd(s1, w, trial) as f64;
+        self._wr(dest, self._alsBits(iw));
+      } else if op == IRO_FTOI {
+        // wie FCVTZS (arm64): NaN = 0, ausserhalb des Bereichs gesaettigt
+        var fv: f64 := self._alsF64(self._rd(s1, w, trial));
+        var iv: int64 := 0;
+        if fv >= 9223372036854775807.0 { iv := 9223372036854775807; }
+        else if fv <= 0.0 - 9223372036854775807.0 { iv := MIN; }
+        else if fv == fv { iv := fv as int64; }
+        self._wr(dest, iv);
+      } else if op == IRO_THROW {
+        var tw: int64 := 0;
+        if s1 >= 0 { tw := self._rd(s1, w, trial); }
+        self._ev(w, 5, 6, tw, 0); ende := 1;
       } else if op == IRO_ALLOC {
         var al: int64 := self._rd(s1, w, trial);
         self.nAlloc += 1;
@@ -656,14 +708,12 @@ pub type IrTv = class {
     self._labelsFuellen(aBuf, aN, self.lblA, self.lblCap);
     self._labelsFuellen(bBuf, bN, self.lblB, self.lblCap);
     var brauchbar: int64 := 0;
-    var bltV: int64 := 0;
     var t: int64 := 0;
     while t < self.laeufe {
       var sa: int64 := self._lauf(aBuf, aN, self.lblA, 0, t);
       var sb: int64 := self._lauf(bBuf, bN, self.lblB, 1, t);
       if sa == 0 && sb == 0 {
         brauchbar += 1;
-        if self.bltLauf != 0 { bltV := 1; }
         if peek64(self.evN) != peek64(self.evN + 8) || peek64(self.evH) != peek64(self.evH + 8) {
           if self.stumm == 0 { self._melde(m, pass, name, t); }
           return 1;
@@ -676,7 +726,6 @@ pub type IrTv = class {
       t += 1;
     }
     if brauchbar == 0 { return 3; }
-    self.sBlt += bltV;
     return 0;
   }
 
@@ -689,6 +738,7 @@ pub type IrTv = class {
     if k == 6 { return "Alloc"c; }
     if k == 7 { return "Free"c; }
     if k == 8 { return "Lesen(volatile)"c; }
+    if k == 9 { return "Aufruf(indirekt)"c; }
     return "?"c;
   }
 
@@ -864,8 +914,8 @@ pub type IrTv = class {
       PrintStr("\n"c);
       p += 1;
     }
-    PrintStr("tv: davon Vergleiche mit Builtin-Aufruf (nur Id und Reihenfolge verglichen, Argumente NICHT): "c);
-    PrintInt(self.sBlt); PrintStr("\n"c);
+    PrintStr("tv: Vergleiche nicht geprueft wegen Builtin ohne Stelligkeit: "c);
+    PrintInt(self.sBltOhne); PrintStr("\n"c);
     var o: int64 := 0;
     while o < 256 {
       var c: int64 := peek64(self.hist + o * 8);
