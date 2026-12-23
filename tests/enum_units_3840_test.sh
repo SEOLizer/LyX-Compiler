@@ -81,6 +81,64 @@ meldet kollision "Variantenname schon" 'import ea; enum F { Ok(int64), Z } fn ma
 meldet fremd-global "gehoert nicht zum deklarierten Typ" 'import ea; enum F { B(int64, int64), Z } fn main(): int64 { gp := B(1, 2); return 0; }'
 meldet lueckig "does not cover variant" 'import ea; fn main(): int64 { var p: P := mk(1); match p { case Ok(v) => {} case Nix => {} } return 0; }'
 
+lauf() { # name, datei, erwartete Ausgabe -- x86-64 und arm64
+  for t in linux arm64:${QEMU_ARM64:-qemu-fehlt}; do
+    q=""; case $t in arm64:*) q=${t#*:}; t=arm64;; esac
+    [ "$q" = qemu-fehlt ] && { echo "SKIP $1 arm64: qemu fehlt"; continue; }
+    rm -f "$TMP/x"
+    "$LYXC" "$TMP/$2" --std-path="$ROOT" -I "$TMP" --target="$t" -o "$TMP/x" > "$TMP/c.log" 2>&1
+    got=$(timeout 30 $q "$TMP/x" 2>&1)
+    if [ "$got" = "$3" ]; then ok "$1 $t"; else bad "$1 $t: '$got' $(grep -im1 error "$TMP/c.log")"; fi
+  done
+}
+
+# Verschachtelte Enums ueber die Unitgrenze.
+cat > "$TMP/ne.lyx" <<'EOT'
+unit ne;
+pub enum In { Zahl(int64), Aus }
+pub enum Au { Huelle(In, f64), Kette(Au), Ende }
+pub fn mk(): Au { var i: In := Zahl(33); return Huelle(i, 1.5); }
+EOT
+cat > "$TMP/nm.lyx" <<'EOT'
+import ne;
+fn main(): int64 { var a: Au := mk(); var b: Au := Kette(a); match b { case Kette(k) => { match k { case Huelle(i, f) => { match i { case Zahl(z) => { PrintInt(z); } case Aus => {} } PrintFloat(f); } case Kette(x) => {} case Ende => {} } } case Huelle(i, f) => {} case Ende => {} } PrintLn(""c); return 0; }
+EOT
+lauf verschachtelt nm.lyx 331.500000
+
+# Eine Unit mit Vorlageninstanz UND Nutzlast-Enum, deren Baum beim Umschreiben
+# waechst (5000 Vergleiche): beide Aenderungen muessen im Cache ankommen.
+cat > "$TMP/ga.lyx" <<'EOT'
+unit ga;
+pub type Box<T> = class {
+  v: T;
+  fn Set(x: T) { self.v := x; }
+  fn Get(): T { return self.v; }
+};
+EOT
+{ printf 'unit gb;\nimport ga;\npub type Punkt = struct { x: int64; };\nenum G { GOk(int64), GNix }\npub fn f(): int64 {\n  var b: Box<Punkt> := new Box<Punkt>(); var p: Punkt; p.x := 40; b.Set(p); var q: Punkt := b.Get();\n  var e: G := GNix; var n: int64 := 0;\n'
+  i=0; while [ "$i" -lt 5000 ]; do echo '  if (e == GNix) { n := n + 1; }'; i=$((i+1)); done
+  printf '  e := GOk(1); match e { case GOk(v) => { n := n + v; } case _ => {} }\n  return n + q.x;\n}\n'
+} > "$TMP/gb.lyx"
+printf 'import gb;\nfn main(): int64 { PrintInt(f()); return 0; }\n' > "$TMP/g.lyx"
+lauf vorlage-und-enum g.lyx 5041
+
+# `dispose` auf einem Wert laesst die anderen stehen.
+cat > "$TMP/d.lyx" <<'EOT'
+enum E { Ok(int64), Nix }
+var halt: E;
+fn main(): int64 {
+  var k: E := Ok(5); halt := k;
+  var i: int64 := 0; while (i < 1000) { var e: E := Ok(i); var f: E := e; dispose e; i := i + 1; }
+  var g: E := Ok(6); var h: E := g; dispose g; var n: E := Ok(7); var n2: E := n;
+  i := 0; while (i < 1000) { var z: E := Ok(900); var z2: E := z; i := i + 1; }
+  match halt { case Ok(v) => { PrintInt(v); } case _ => {} } match n2 { case Ok(v) => { PrintInt(v); } case _ => {} }
+  return 0;
+}
+EOT
+lauf dispose d.lyx 57
+
+meldet alias "ueber einen Importalias" 'import ea as x; fn main(): int64 { var p: x.P := x.mk(0); switch (p) { case x.Nix: { break; } default: { break; } } return 0; }'
+
 # `.lyu`: sie traegt die Nutzlast nicht. `pub` wird beim Erzeugen abgewiesen; ein
 # privates Enum steckt fertig umgeschrieben im IR der Unit (arm64).
 if "$LYXC" "$TMP/ea.lyx" --std-path="$ROOT" --compile-unit -o "$TMP/ea.lyu" > "$TMP/c.log" 2>&1; then bad "lyu-pub: erzeugt"

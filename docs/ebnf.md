@@ -1238,8 +1238,8 @@ belegt. Regeln:
 * Auf Modulebene erzeugbar als `var` (beim Programmstart), nicht als `con`.
 * `pub` Enums gelten ueber Unitgrenzen; Varianten eines nicht-`pub` Enums sind
   unit-intern. Eine `.lyu` traegt die Nutzlast nicht: `--compile-unit` weist ein
-  `pub` Nutzlast-Enum ab. Ueber einen Importalias (`import u as x; x.Ok(1)`) ist
-  eine Variante nicht erreichbar (Fehler).
+  `pub` Nutzlast-Enum ab. Eine Unit mit `pub`
+  Nutzlast-Enum laesst sich nicht unter einem Alias importieren (Fehler).
 * Nicht umgesetzt und als Fehler gemeldet: andere Vergleiche mit einer
   Variante.
 * Ein nie zugewiesenes Feld vom Typ eines solchen Enums ist 0; ein `match`
