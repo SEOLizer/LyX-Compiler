@@ -54,7 +54,7 @@ EOF
 mkdir -p "$TMP/q" "$TMP/l"
 cat > "$TMP/q/um.lyx" <<'EOF'
 unit um;
-pub type S = class { d: int8[]; h: int32[]; q: f16[];
+pub type S = class { e: [4]int16; z: int64; d: int8[]; h: int32[]; q: f16[];
   fn m1(x: int16[]) { PrintInt(x[1] as int64); PrintStr(" "c); } };
 pub var gv: int8[] := [4,-4];
 var mg: int16[] := [7,-8,9];
@@ -119,6 +119,18 @@ for z in x86_64 arm64 riscv wasm32; do
   if (cd "$TMP/q" && "$LYXC" --compile-unit um.lyx --std-path="$ROOT" "${o[@]}" -o "$TMP/l/um.lyu") >"$TMP/log" 2>&1; then lauf lyu $z "$TMP/l"
   else nok "lyu $z: compile-unit: $(grep -m1 -i error "$TMP/log")"; fi
 done
+
+# Inline-Feld, push/pop, += und dispose aus main auf Feldern einer Unit.
+cat > "$TMP/q/m.lyx" <<'EOF'
+import um;
+fn main(): int64 {
+  var s: S := new S(); s.z := 9; s.e[3] := -4; w_(s.e[3] as int64); w_(s.z);
+  s.d := [1,-2]; push(s.d, -3); w_(s.d[2] as int64); s.d[1] += 7; w_(s.d[1] as int64); w_(pop(s.d) as int64); w_(len(s.d)); w_(peek8((s.d as int64) + 17)); dispose s.d;
+  PrintStr("\n"c); return 0;
+}
+EOF
+echo '-4 9 -3 5 -3 2 5 ' > "$TMP/soll"
+for z in x86_64 arm64 riscv wasm32; do lauf zugriff $z "$TMP/q"; done
 
 # Mischung ueber die Grenze: Feld, Modulvariable, Methoden- und Konstruktorargument.
 misch() { # marke, rumpf
