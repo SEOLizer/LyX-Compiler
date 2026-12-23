@@ -4683,6 +4683,15 @@ pub type CompilerConfig = class {
       _irNoetig := false;   // Diagnose erledigt — erzeugt wird auf dem Schnellweg
     }
 
+    // #3808: Ein relocatierbares Objekt schreiben nur x86-64-Linux und arm64
+    // (Linux, Android). Bis 1.3.11E lieferten die uebrigen Ziele mit
+    // --emit=obj still ein ausfuehrbares Programm.
+    if self.emitObj && !_x86Weg && self.target != LYX_TC_ARM64 && self.target != LYX_TC_ANDROID_ARM64 {
+      EPrintStrLn("error: --emit=obj gibt es nur fuer x86-64-Linux und arm64 (Linux, Android) (#3808)."c);
+      self.exitCode := 1;
+      return self.exitCode;
+    }
+
     // #2144: --meta-safe gibt es nur hinter WriteELF (x86-64-Programm). Auf
     // jedem anderen Ziel und mit --emit=obj wurde der Schalter bis 1.2.16A
     // still verworfen — das Erzeugnis hatte keine .meta_safe, rc 0. Fuer
@@ -5437,11 +5446,9 @@ pub type CompilerConfig = class {
       emitter.init(irMod);
       emitter.setCpuMaske(self.targetCpuMaske);   // #2868
       emitter.divFalle := 1;                      // #3460 (Linux, Android)
-      // #3611: Literale in den RW-Pool. #3792: auch mit --emit=obj -- arm64 schreibt
-      // dort dasselbe ausfuehrbare ELF, inline im Code waeren sie schreibgeschuetzt.
-      emitter.setLitPool(1);
       // WP-AND-02 Phase C: enable PIC global access + relocation recording.
-      if self.outputType == OUTPUT_TYPE_SHARED_LIB {
+      // #3808: --emit=obj braucht dieselbe ADRP+ADD-Form, der Binder setzt sie.
+      if self.outputType == OUTPUT_TYPE_SHARED_LIB || self.emitObj {
         emitter.setSharedLib(1);
       }
       // #2451: Nur fuer ein PROGRAMM wird Unerreichbares weggelassen. Eine
@@ -5493,7 +5500,7 @@ pub type CompilerConfig = class {
       // WP-AND-02 Phase B: for shared libraries skip the executable _start stub.
       // The Android loader never invokes a .so's e_entry; the stub would be dead
       // code that pushes exported function offsets by 12 bytes.
-      if self.outputType == OUTPUT_TYPE_SHARED_LIB {
+      if self.outputType == OUTPUT_TYPE_SHARED_LIB || (self.emitObj && !self._irHatMain(irMod)) {
         self.codeStubOff := 0;
         self.codeSize := irCodeLen;
         return irCodeBuf;
@@ -5522,7 +5529,7 @@ pub type CompilerConfig = class {
       // libc.so.6); dort initialisiert der Lader libc.so selbst, und der
       // kurze Startrumpf darunter ruft main direkt. Bis 1.2.16E verlangte
       // jedes android-arm64-Programm mit extern fn den glibc-Startweg.
-      if self.armExternCount > 0 && !self.noLibcInit && self.target != LYX_TC_ANDROID_ARM64 {
+      if self.armExternCount > 0 && !self.noLibcInit && self.target != LYX_TC_ANDROID_ARM64 && !self.emitObj {
         // #2112: Der Puffer war fest 128 KiB gross. Hier wurde wenigstens
         // abgewiesen (mit einem `return;` ohne Wert), im statischen Zweig
         // darunter lief memcpy still darueber hinaus.
@@ -5710,7 +5717,16 @@ pub type CompilerConfig = class {
       emitter.init(irMod);
       emitter.setCpuMaske(self.targetCpuMaske);   // #2868
       emitter.setMacMode(1);                       // #3600: Syscalls brechen laut ab (brk), keine Linux-Nummer
+      emitter.setSharedLib(1);                     // #3808: Modulvariablen per ADRP, writeMachO traegt sie nach
       emitter.emit();
+      self.irModulePtr      := irMod;              // #3808
+      self.codeStubOff      := 16;
+      self.globalRelocBuf   := emitter.getGlobalRelocBuf();
+      self.globalRelocCount := emitter.getGlobalRelocCount();
+      self.litPoolBuf       := emitter.getLitBuf();
+      self.litPoolLen       := emitter.getLitLen();
+      self.litRecBuf        := emitter.getLitRecBuf();
+      self.litRecCount      := emitter.getLitRecCount();
       if emitter.getMacSvcCount() > 0 {
         EPrintStrLn("warning: macos-arm64: Syscalls haben noch keine BSD-Umsetzung -- das Programm bricht an jedem davon mit brk ab (#3600)."c);
       }
@@ -5786,7 +5802,6 @@ pub type CompilerConfig = class {
       emitter.setCpuMaske(self.targetCpuMaske);   // #2868
       // WP-D2: Windows mode — replace Linux syscalls with Windows API helper calls
       emitter.setWinMode(1);
-      emitter.setLitPool(1);   // #3792
       emitter.emit();
       wab.Build(emitter.getCodeBuf(), emitter.getCodeLen(),
                 emitter.getWinPatchBuf(), emitter.getWinPatchCount());
@@ -6546,11 +6561,207 @@ pub type CompilerConfig = class {
     return 0 - 1;
   }
 
+  // #3808: ET_REL fuer arm64 (--emit=obj). Abschnitte .text, .data (Modul-
+  // variablen, dahinter die Literale), .rela.text, .symtab, .strtab. Jede
+  // Funktion ist ein globales Symbol (gleichnamige zweite: lokal), `_start` nur
+  // mit `main`; `extern fn` bleibt offen und geht ueber die GOT des Binders.
+  fn writeELFObjA64(path: pchar, code: int64, size: int64): bool {
+    var irm: int64 := self.irModulePtr;
+    var gblSize: int64 := peek64(irm + IR_MOD_OFF_GLOBALLEN) * 8;
+    var dataSize: int64 := gblSize + self.litPoolLen;
+    var fb: int64 := peek64(irm + IR_MOD_OFF_FUNCBUF);
+    var sb: int64 := peek64(irm + IR_MOD_OFF_STRBUF);
+    var fc: int64 := peek64(irm + IR_MOD_OFF_FUNCLEN);
+    var nRela: int64 := 2 * (self.globalRelocCount + self.litRecCount + self.armGotCallCount);
+
+    // Symbole: 0 leer, 1 .text, 2 .data, lokale, dann globale.
+    var nSymMax: int64 := 4 + fc + self.armExternCount;
+    var strCap: int64 := 16;
+    var i: int64 := 0;
+    while i < fc { strCap := strCap + peek64(fb + i * IR_FUNC_SIZE + IR_FUNC_OFF_NAMELEN) + 1; i += 1; }
+    i := 0;
+    while i < self.armExternCount { strCap := strCap + peek64(self.armExternBuf + i * 32 + 8) + 1; i += 1; }
+    var sym: int64 := alloc(nSymMax * 24);
+    var str: int64 := alloc(strCap);
+    var extSym: int64 := alloc(self.armExternCount * 8 + 8);
+    var nSym: int64 := 3;
+    var strLen: int64 := 1;
+    poke8(str, 0);
+    i := 0;
+    while i < 3 * 24 { poke8(sym + i, 0); i += 1; }
+    poke8(sym + 24 + 4, 3); poke16(sym + 24 + 6, 1);   // STT_SECTION .text
+    poke8(sym + 48 + 4, 3); poke16(sym + 48 + 6, 2);   // STT_SECTION .data
+    var firstGlobal: int64 := 3;
+    var lauf: int64 := 0;   // 0 = lokale (Dubletten), 1 = globale
+    while lauf < 2 {
+      if lauf == 1 {
+        firstGlobal := nSym;
+        if self.codeStubOff > 0 {
+          self._objA64Sym(sym + nSym * 24, strLen, 18, 1, 0);
+          memcpy(str + strLen, "_start"c as int64, 7); strLen := strLen + 7;
+          nSym += 1;
+        }
+      }
+      i := 0;
+      while i < fc {
+        var noff: int64 := peek64(fb + i * IR_FUNC_SIZE);
+        var nlen: int64 := peek64(fb + i * IR_FUNC_SIZE + IR_FUNC_OFF_NAMELEN);
+        var faddr: int64 := peek64(self.codeFuncAddrs + i * 8);
+        var dupl: int64 := 0;
+        if self._objA64FuncNr(fb, sb, i, sb + noff, nlen) >= 0 { dupl := 1; }
+        if faddr >= 0 && dupl + lauf == 1 {
+          var binfo: int64 := 18;                  // STB_GLOBAL | STT_FUNC
+          if lauf == 0 { binfo := 2; }             // STB_LOCAL | STT_FUNC
+          self._objA64Sym(sym + nSym * 24, strLen, binfo, 1, self.codeStubOff + faddr);
+          memcpy(str + strLen, sb + noff, nlen); poke8(str + strLen + nlen, 0);
+          strLen := strLen + nlen + 1;
+          nSym += 1;
+        }
+        i += 1;
+      }
+      lauf += 1;
+    }
+    i := 0;
+    while i < self.armExternCount {
+      var er: int64 := self.armExternBuf + i * 32;
+      var eoff: int64 := sb + peek64(er);
+      var elen: int64 := peek64(er + 8);
+      // Gleicher Name wie eine Lyx-Funktion: deren Symbol, kein zweites.
+      var j: int64 := firstGlobal;
+      var gef: int64 := -1;
+      while j < nSym {
+        var nm: int64 := str + (peek64(sym + j * 24) & 0xFFFFFFFF);
+        var k: int64 := 0;
+        while k < elen && peek8(nm + k) == peek8(eoff + k) { k += 1; }
+        if k == elen && peek8(nm + elen) == 0 { gef := j; j := nSym; }
+        j += 1;
+      }
+      if gef < 0 {
+        gef := nSym;
+        self._objA64Sym(sym + nSym * 24, strLen, 16, 0, 0);   // STB_GLOBAL, UND
+        memcpy(str + strLen, eoff, elen); poke8(str + strLen + elen, 0);
+        strLen := strLen + elen + 1;
+        nSym += 1;
+      }
+      poke64(extSym + i * 8, gef);
+      i += 1;
+    }
+
+    var shstr: pchar := "\0.text\0.data\0.rela.text\0.symtab\0.strtab\0.shstrtab\0.note.GNU-stack\0"c;
+    var shstrLen: int64 := 66;
+    var textOff: int64 := 64;
+    var dataOff: int64 := (textOff + size + 15) & -16;
+    var relaOff: int64 := (dataOff + dataSize + 7) & -8;
+    var symOff: int64 := relaOff + nRela * 24;
+    var strOff: int64 := symOff + nSym * 24;
+    var shsOff: int64 := strOff + strLen;
+    var shOff: int64 := (shsOff + shstrLen + 7) & -8;
+    var total: int64 := shOff + 8 * 64;
+    var buf: int64 := alloc(total);
+    i := 0;
+    while i < total { poke8(buf + i, 0); i += 1; }
+    memcpy(buf + textOff, code, size);
+    var gbuf: int64 := peek64(irm + IR_MOD_OFF_GLOBALBUF);
+    i := 0;
+    while i < gblSize { poke64(buf + dataOff + i, peek64(gbuf + i)); i += 8; }
+    if self.litPoolLen > 0 { memcpy(buf + dataOff + gblSize, self.litPoolBuf, self.litPoolLen); }
+
+    var r: int64 := buf + relaOff;
+    i := 0;
+    while i < self.globalRelocCount {
+      var grec: int64 := self.globalRelocBuf + i * GRELOCBUF_SZ;
+      var at: int64 := self.codeStubOff + peek64(grec);
+      var add: int64 := peek64(grec + GRELOCBUF_OFF_GIDX) * 8;
+      self._objA64Rela(r, at, 2, 275, add);       // ADR_PREL_PG_HI21
+      self._objA64Rela(r + 24, at + 4, 2, 277, add);   // ADD_ABS_LO12_NC
+      r := r + 48;
+      i += 1;
+    }
+    i := 0;
+    while i < self.litRecCount {
+      var lrec: int64 := self.litRecBuf + i * 16;
+      var lat: int64 := self.codeStubOff + peek64(lrec);
+      var ladd: int64 := gblSize + peek64(lrec + 8);
+      self._objA64Rela(r, lat, 2, 275, ladd);
+      self._objA64Rela(r + 24, lat + 4, 2, 277, ladd);
+      r := r + 48;
+      i += 1;
+    }
+    i := 0;
+    while i < self.armGotCallCount {
+      var gcr: int64 := self.armGotCallBuf + i * 16;
+      var cat: int64 := self.codeStubOff + peek64(gcr);
+      var es: int64 := peek64(extSym + peek64(gcr + 8) * 8);
+      self._objA64Rela(r, cat, es, 311, 0);       // ADR_GOT_PAGE
+      self._objA64Rela(r + 24, cat + 4, es, 312, 0);   // LD64_GOT_LO12_NC
+      r := r + 48;
+      i += 1;
+    }
+    memcpy(buf + symOff, sym, nSym * 24);
+    memcpy(buf + strOff, str, strLen);
+    memcpy(buf + shsOff, shstr as int64, shstrLen);
+
+    poke32(buf, 0x464C457F);
+    poke8(buf + 4, 2); poke8(buf + 5, 1); poke8(buf + 6, 1);
+    poke16(buf + 16, 1);      // ET_REL
+    poke16(buf + 18, 183);    // EM_AARCH64
+    poke32(buf + 20, 1);
+    poke64(buf + 40, shOff);
+    poke16(buf + 52, 64); poke16(buf + 58, 64); poke16(buf + 60, 8); poke16(buf + 62, 6);
+    var sh: int64 := buf + shOff;
+    //                        name type flags off      size        link info align entsize
+    self._objA64Shdr(sh + 64,  1,  1, 6, textOff, size,        0, 0, 16, 0);
+    self._objA64Shdr(sh + 128, 7,  1, 3, dataOff, dataSize,    0, 0, 16, 0);
+    self._objA64Shdr(sh + 192, 13, 4, 64, relaOff, nRela * 24, 4, 1, 8, 24);
+    self._objA64Shdr(sh + 256, 24, 2, 0, symOff, nSym * 24,    5, firstGlobal, 8, 24);
+    self._objA64Shdr(sh + 320, 32, 3, 0, strOff, strLen,       0, 0, 1, 0);
+    self._objA64Shdr(sh + 384, 40, 3, 0, shsOff, shstrLen,     0, 0, 1, 0);
+    self._objA64Shdr(sh + 448, 50, 1, 0, shsOff, 0,            0, 0, 1, 0);   // Stapel nicht ausfuehrbar
+
+    EmitWriteFile(path, buf, total);
+    free(buf, total);
+    return true;
+  }
+
+  // Nummer der ersten Funktion vor `bis` mit diesem Namen, sonst -1.
+  fn _objA64FuncNr(fb: int64, sb: int64, bis: int64, nm: int64, len: int64): int64 {
+    var i: int64 := 0;
+    while i < bis {
+      if peek64(fb + i * IR_FUNC_SIZE + IR_FUNC_OFF_NAMELEN) == len {
+        var p: int64 := sb + peek64(fb + i * IR_FUNC_SIZE);
+        var k: int64 := 0;
+        while k < len && peek8(p + k) == peek8(nm + k) { k += 1; }
+        if k == len { return i; }
+      }
+      i += 1;
+    }
+    return -1;
+  }
+
+  fn _objA64Sym(at: int64, name: int64, info: int64, shndx: int64, value: int64) {
+    poke32(at, name); poke8(at + 4, info); poke8(at + 5, 0);
+    poke16(at + 6, shndx); poke64(at + 8, value); poke64(at + 16, 0);
+  }
+
+  fn _objA64Rela(at: int64, off: int64, symNr: int64, typ: int64, addend: int64) {
+    poke64(at, off); poke64(at + 8, (symNr << 32) | typ); poke64(at + 16, addend);
+  }
+
+  fn _objA64Shdr(at: int64, name: int64, typ: int64, flags: int64, off: int64, size: int64,
+                 link: int64, info: int64, align: int64, entsize: int64) {
+    poke32(at, name); poke32(at + 4, typ); poke64(at + 8, flags);
+    poke64(at + 24, off); poke64(at + 32, size);
+    poke32(at + 40, link); poke32(at + 44, info);
+    poke64(at + 48, align); poke64(at + 56, entsize);
+  }
+
   fn writeBinary(path: pchar, code: int64, size: int64): bool {
     if self.format == FORMAT_ELF {
       if self.outputType == OUTPUT_TYPE_SHARED_LIB {
         return self.writeELFSharedLib(path, code, size);
       }
+      // #3808: nur arm64 erreicht diesen Schreiber mit --emit=obj.
+      if self.emitObj { return self.writeELFObjA64(path, code, size); }
       return self.writeELF(path, code, size);
     } else if self.format == FORMAT_PE {
       return self.writePE(path, code, size);
@@ -7646,6 +7857,8 @@ pub type CompilerConfig = class {
     //   LC_MAIN                  (24 bytes)
     //   Zeros to page boundary P
     //   Code section (size bytes)
+    //   #3808: __DATA (nur macos-arm64 mit Daten): Modulvariablen + Literale,
+    //   eigenes RW-Segment ab der naechsten 16-KiB-Grenze
     //
     // Page size: ARM64 macOS uses 0x4000 (16KB).
 
@@ -7660,7 +7873,25 @@ pub type CompilerConfig = class {
     var textBase: int64 := 0x100000000;
     var textVMSz: int64 := P + size;
 
+    var gblSize: int64 := 0;
+    var litLen: int64 := 0;
+    if self.target == LYX_TC_MACOS_ARM64 && self.irModulePtr != 0 {
+      gblSize := peek64(self.irModulePtr + IR_MOD_OFF_GLOBALLEN) * 8;
+      litLen := self.litPoolLen;
+    }
+    var dataSize: int64 := gblSize + litLen;
+    var dataOff: int64 := 0;
+    var dataVM: int64 := 0;
+    if dataSize > 0 {
+      numCmds := 4;
+      totalCmdSz := totalCmdSz + 152;
+      textVMSz := (textVMSz + pageSize - 1) & -pageSize;
+      dataOff := textVMSz;
+      dataVM := (dataSize + pageSize - 1) & -pageSize;
+    }
+
     var outCap: int64 := P + size;
+    if dataSize > 0 { outCap := dataOff + dataVM; }
     var outBuf: int64 := alloc(outCap);
 
     // Zero buffer
@@ -7739,6 +7970,28 @@ pub type CompilerConfig = class {
     poke32(outBuf + off, 0); off := off + 4;             // reserved2
     poke32(outBuf + off, 0); off := off + 4;             // reserved3
 
+    // --- LC_SEGMENT_64 __DATA (152 bytes, #3808) ---
+    if dataSize > 0 {
+      poke32(outBuf + off, 0x19); off := off + 4;
+      poke32(outBuf + off, 152); off := off + 4;
+      memcpy(outBuf + off, "__DATA"c as int64, 6); off += 16;
+      poke64(outBuf + off, textBase + dataOff); off := off + 8;  // vmaddr
+      poke64(outBuf + off, dataVM); off := off + 8;              // vmsize
+      poke64(outBuf + off, dataOff); off := off + 8;             // fileoff
+      poke64(outBuf + off, dataVM); off := off + 8;              // filesize
+      poke32(outBuf + off, 3); off := off + 4;                   // maxprot = R|W
+      poke32(outBuf + off, 3); off := off + 4;                   // initprot = R|W
+      poke32(outBuf + off, 1); off := off + 4;                   // nsects
+      poke32(outBuf + off, 0); off := off + 4;
+      memcpy(outBuf + off, "__data"c as int64, 6); off += 16;
+      memcpy(outBuf + off, "__DATA"c as int64, 6); off += 16;
+      poke64(outBuf + off, textBase + dataOff); off := off + 8;  // addr
+      poke64(outBuf + off, dataSize); off := off + 8;            // size
+      poke32(outBuf + off, dataOff); off := off + 4;             // offset
+      poke32(outBuf + off, 4); off := off + 4;                   // align = 2^4
+      off += 24;                                                 // reloff..reserved3 (genullt)
+    }
+
     // --- LC_MAIN (24 bytes) ---
     poke32(outBuf + off, 0x80000028); off := off + 4;  // LC_MAIN
     poke32(outBuf + off, 24); off := off + 4;          // cmdsize
@@ -7748,6 +8001,31 @@ pub type CompilerConfig = class {
     // Copy code at offset P (buffer already zeroed)
     var ci: int64 := 0;
     memcpy(outBuf + P, code, size);
+
+    // #3808: Startwerte, Literale und die ADRP+ADD-Paare darauf. __TEXT und
+    // __DATA haben vmaddr - textBase == Dateioffset.
+    if dataSize > 0 {
+      var i: int64 := 0;
+      while i < gblSize {
+        poke64(outBuf + dataOff + i, peek64(peek64(self.irModulePtr + IR_MOD_OFF_GLOBALBUF) + i));
+        i += 8;
+      }
+      if litLen > 0 { memcpy(outBuf + dataOff + gblSize, self.litPoolBuf, litLen); }
+      i := 0;
+      while i < self.globalRelocCount {
+        var grec: int64 := self.globalRelocBuf + i * GRELOCBUF_SZ;
+        self._a64PatchAdrp(outBuf, P + self.codeStubOff + peek64(grec),
+                           dataOff + peek64(grec + GRELOCBUF_OFF_GIDX) * 8, 0);
+        i += 1;
+      }
+      i := 0;
+      while i < self.litRecCount {
+        var lrec: int64 := self.litRecBuf + i * 16;
+        self._a64PatchAdrp(outBuf, P + self.codeStubOff + peek64(lrec),
+                           dataOff + gblSize + peek64(lrec + 8), 0);
+        i += 1;
+      }
+    }
 
     // Write to file
     var fd: int64 := open(path, 577, 493);

@@ -721,7 +721,10 @@ ExternFnDecl        = [ "@cap" "(" CapabilityPath ")"
    (Unterscheidung von ExternFnDecl, wo `fn` folgt). Der Bezeichner liefert an
    jeder Nutzung die ADRESSE des Symbols; sie wird zur Link-Zeit von `ld` aufgelöst
    (z.B. Linker-Skript-Symbole __kernel_start/__kernel_end). Erfordert Ausgabe als
-   relocatable Objekt (`--emit=obj`); ohne Objektmodus ist es ein Compile-Fehler. *)
+   relocatable Objekt (`--emit=obj`); ohne Objektmodus ist es ein Compile-Fehler.
+   `--emit=obj` gibt es fuer x86-64-Linux und arm64 (Linux, Android); die anderen
+   Ziele weisen die Option ab (#3808). Auf arm64 ist `extern` als Datensymbol
+   nicht umgesetzt, `extern fn` bleibt im Objekt offen und bindet der Binder. *)
 ExternDataDecl      = "extern" StringLiteral Ident ":" Type [ ";" ] ;
 
 TypeParamClause     = "<" TypeParamList ">" ;
