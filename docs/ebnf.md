@@ -2470,8 +2470,11 @@ Variablenname bleibt gueltig. Der Typ ist ein *Ablageformat*:
 - Zuweisbar wie `f64`/`f32` (Gleitkommaklasse); `f16` und `bf16` gehen
   ineinander ohne Cast, der Wert wird beim Ablegen auf das Ziel gerundet.
   Ein `f32_to_f16`-Ergebnis ist ein *Muster* (int64) und kein f16-Wert.
+- **`^f16` / `^bf16`** (#3859): `p^` liest zwei Byte und weitet auf double,
+  `p^ := v` rundet wie beim Feld und schreibt zwei Byte. `@x` auf ein f16-Local
+  bleibt abgewiesen (dessen Platz ist ein 8-Byte-double).
 - **Abgewiesen** (Meldung nennt #2887, gemessen): f16/bf16 als Element von
-  `array<T>`, `T[]`, `T[N]`, `[N]T`, Map, Set, RingBuffer und hinter `^`, sowie in
+  `array<T>`, `T[]`, `T[N]`, `[N]T`, Map, Set, RingBuffer und `^T[N]`, sowie in
   einer `extern`-Signatur; `parallel Array` kennt nur seine eigenen Elementarten.
   Dort gaebe es acht statt zwei Byte je Element bzw. keine C-Aufrufkonvention.
   Als Typargument einer generischen Funktion (`id<f16>(x)`) uebersetzt es und

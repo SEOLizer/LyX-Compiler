@@ -4,16 +4,17 @@
 # Gemessen wird die WIRKUNG am Speicher und am Wert, nicht das Vorhandensein des
 # Typs: je Eingabe (23 double-Muster: Gleichstaende gerade/ungerade, knapp
 # darueber, Ueberlauf bei 65520, Subnormale, 2^-25, f32-Ueberlauf, +-Inf, NaN,
-# -0.0) zwoelf Zahlen --
+# -0.0) sechzehn Zahlen --
 #   1-4   die Bytes im @packed-Struct {a: f16; b: bf16; c: f32; d: f16}
 #         (Abstand 2, 2, 4; Feld c behaelt die volle f32-Genauigkeit)
 #   5-6   die Bytes im normalen Struct {h: f16; g: bf16} (Breite 2 im 8-Byte-Platz)
 #   7-10  Lesen aus Struct- und Klassenfeld (Rundlauf als double-Bits)
 #   11-12 Parameter-/Rueckgabeweg und `x as f16` / `x as bf16`
+#   13-16 `p^ := x` und `p^` ueber ^f16 / ^bf16 (#3859): Bytes und Ruecklesen
 # Erwartung: eine unabhaengige Rechnung in Python (struct 'e' fuer f16, ganzzahlige
 # Rundung nach gerade fuer bf16; Weg double -> f32 -> 16 Bit wie die Builtins).
 # Ziele: x86-64 nativ (eigener Codeblock), arm64 und riscv64 unter qemu (IR-Weg).
-# Beidseitig: abgewiesen wird f16/bf16 als Behaelterelement, hinter `^` und in
+# Beidseitig: abgewiesen wird f16/bf16 als Behaelterelement und in
 # einer extern-Signatur; ein Bezeichner `f16` bleibt gueltig.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/tests/lib/qemu.sh"
@@ -61,7 +62,7 @@ if sys.argv[1] == 'in':
 else:
     for v in vals:
         b = dbits(v); h = h16(b); k = bf16(b)
-        for z in (h, k, f32bits(b), h, h, k, sg(w16(h)), sg(wb(k)), sg(w16(h)), sg(wb(k)), sg(w16(h)), sg(wb(k))): print(z)
+        for z in (h, k, f32bits(b), h, h, k, sg(w16(h)), sg(wb(k)), sg(w16(h)), sg(wb(k)), sg(w16(h)), sg(wb(k)), h, k, sg(w16(h)), sg(wb(k))): print(z)
 PYEOF
 python3 -I "$TMP/gen.py" out > "$TMP/soll.txt"
 
@@ -71,6 +72,7 @@ import std.io;
 struct S { h: f16; g: bf16; n: int64; }
 type K = class { x: f16; y: bf16; z: f32; }
 var buf: int64;
+var b2: int64;
 fn z(v: int64) { PrintInt(v); PrintLn(""); }
 fn zf(v: f64) { pokef64(buf, v); PrintInt(peek64(buf)); PrintLn(""); }
 fn weit(h: f16): f64 { return h as f64; }
@@ -92,9 +94,14 @@ fn probe(bits: int64) {
   k.x := w; k.y := w; k.z := 1.5;
   zf(k.x); zf(k.y);
   zf(weit(mach(w))); zf(weitb(machb(w)));
+  var pp: ^f16 := b2 as ^f16; var pq: ^bf16 := (b2 + 8) as ^bf16;
+  pp^ := w; pq^ := w;
+  z(peek16(b2)); z(peek16(b2 + 8));
+  zf(pp^); zf(pq^);
 }
 fn main(): int64 {
   buf := alloc(16);
+  b2 := alloc(16);
 EOF
 python3 -I "$TMP/gen.py" in | sed 's/.*/  probe(&);/' >> "$TMP/k.lyx"
 printf '  return 0;\n}\n' >> "$TMP/k.lyx"
@@ -110,7 +117,7 @@ vergleiche() { # name [Zielflags]; uebersetzt, fuehrt aus, vergleicht mit soll
     riscv64) [ "${QEMU_RISCV64:-qemu-fehlt}" != qemu-fehlt ] || { no "typ.gueltig.$n: kein Emulator fuer riscv64"; return; }
              "${QEMU_RISCV64:-qemu-fehlt}" "$TMP/k_riscv64" > "$TMP/o_$n.txt" 2>&1 ;;
   esac
-  if cmp -s "$TMP/o_$n.txt" "$TMP/soll.txt"; then ok "typ.gueltig.$n: 23 Eingaben x 12 Werte gleich der Python-Rechnung"; else no "typ.gueltig.$n weicht ab"; diff "$TMP/o_$n.txt" "$TMP/soll.txt" | head -8; fi
+  if cmp -s "$TMP/o_$n.txt" "$TMP/soll.txt"; then ok "typ.gueltig.$n: 23 Eingaben x 16 Werte gleich der Python-Rechnung"; else no "typ.gueltig.$n weicht ab"; diff "$TMP/o_$n.txt" "$TMP/soll.txt" | head -8; fi
 }
 vergleiche x86
 vergleiche arm64 --target=arm64
@@ -133,7 +140,7 @@ mem = inst.exports.memory;
 inst.exports.main();
 EOF2
   ( ulimit -v unlimited 2>/dev/null; "$NODE" "$TMP/wirt.mjs" "$TMP/k.wasm" > "$TMP/o_wasm.txt" 2>&1 )
-  if cmp -s "$TMP/o_wasm.txt" "$TMP/soll.txt"; then ok "typ.gueltig.wasm32: 23 Eingaben x 12 Werte gleich der Python-Rechnung"; else no "typ.gueltig.wasm32 weicht ab"; fi
+  if cmp -s "$TMP/o_wasm.txt" "$TMP/soll.txt"; then ok "typ.gueltig.wasm32: 23 Eingaben x 16 Werte gleich der Python-Rechnung"; else no "typ.gueltig.wasm32 weicht ab"; fi
 else no "typ.gueltig.wasm32 uebersetzt nicht"; sed -n 1,5p "$TMP/k_w.log"; fi
 
 abgewiesen() { # marke, quelltext
@@ -143,7 +150,15 @@ abgewiesen() { # marke, quelltext
 }
 abgewiesen array 'fn main(): int64 { var a: array<f16>; return 0; }'
 abgewiesen feldfest 'struct S { v: [4]bf16; } fn main(): int64 { return 0; }'
-abgewiesen zeiger 'fn main(): int64 { var p: ^f16; return 0; }'
+abgewiesen zeigerfeld 'fn main(): int64 { var p: ^bf16[4]; return 0; }'
+# #3859: ^f16 ist umgesetzt; ein Muster (int64) und die Adresse eines 8-Byte-Locals nicht.
+nicht() { # marke, erwartete Meldung, Rumpf
+  printf 'fn main(): int64 { %s return 0; }\n' "$3" > "$TMP/n.lyx"
+  out=$("$LYXC" "$TMP/n.lyx" --std-path="$ROOT" -o "$TMP/n.out" 2>&1); rc=$?
+  if [ "$rc" -ne 0 ] && echo "$out" | grep -qF "$2"; then ok "typ.abweisung.$1"; else no "typ.abweisung.$1 (rc=$rc)"; echo "$out" | sed -n 1,3p; fi
+}
+nicht zeigermuster 'f16 erwartet' 'var p: ^f16 := null; p^ := f32_to_f16(1.0);'
+nicht zeigerlocal 'schmalen Skalar' 'var h: f16 := 1.0; var p: ^f16 := @h;'
 abgewiesen map 'fn main(): int64 { var m: Map<int64, bf16>; return 0; }'
 abgewiesen extern 'extern fn cf(x: f16): int64 link "c";
 fn main(): int64 { return 0; }'
