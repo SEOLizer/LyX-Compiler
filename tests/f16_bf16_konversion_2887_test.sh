@@ -203,7 +203,7 @@ for t in "" --target=arm64; do
 done
 abweisen "zwei Argumente" "zu viele Argumente" 'fn main(): int64 { return f32_to_bf16(1.0, 2.0); }'
 abweisen "f16c mit zwei Stufen" "f16c ebenso" $'@cpu(baseline, avx2, f16c)\nfn main(): int64 { return 0; }'
-abweisen "lyxos ohne Umsetzung" "f16/bf16-Konversion gibt es auf diesem Ziel nicht" 'fn main(): int64 { return f32_to_f16(1.0); }' --target=lyxos
+abweisen "esp32 ohne Umsetzung" "f16/bf16-Konversion gibt es auf diesem Ziel nicht" 'fn main(): int64 { return f32_to_f16(1.0); }' --target=esp32
 
 # std.cpu.features: CpuHasF16C folgt der CPU, in beide Richtungen.
 cat > "$TMP/c.lyx" <<'EOF'
