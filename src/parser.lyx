@@ -7,6 +7,7 @@ import src.lexer;
 import src.std.alloc;
 import src.std.io;
 import src.backend.cpu_merkmale;   // #2868: EINE Tabelle fuer @cpu/--target-cpu
+import src.backend.builtin_typen;
 import src.speicherprofil;         // #3879: handler=NAME aus dem Zielprofil
 
 // ============================================================================
@@ -4028,7 +4029,10 @@ pub type Parser = class {
           if (gAnsichtPruefen != 0) { vName := "_ansicht_neu_p"c; }
           var lo: int64 := self.NChild0(idx);
           var hi: int64 := self.NChild1(idx);
-          self._sn(base, lo); self._sn(lo, hi); self._sn(hi, -1);
+          // #3811: viertes Argument = Elementbreite; sema setzt sie fuer schmale Arrays.
+          var br: int64 := self._alloc(NK_LIT_INT, ti);
+          self._siv(br, 8);
+          self._sn(base, lo); self._sn(lo, hi); self._sn(hi, br); self._sn(br, -1);
           n := self._alloc(NK_CALL, ti);
           self._ssv(n, (vName as int64) - (self.src as int64), StrLen(vName));
           self._siv(n, 0);
@@ -11247,6 +11251,74 @@ pub type Parser = class {
   // Array-Koerper und bleibt stehen.
   // Aliase DERSELBEN Unit. Aliase importierter Units setzt GtAliasEinhaengen ein
   // (#3584, aus sema nach jedem Import).
+  // #3811: `type B = int8` in ELEMENTposition (`B[]`, `B[4]`, `array<B>`, `new B[n]`) durch den
+  // schmalen Grundtyp ersetzen -- sema und beide Codegens waehlen die Elementbreite nach dem
+  // Namen. Skalare Variablen des Alias bleiben unberuehrt.
+  fn _istSchmalName(nm: pchar, nl: int64): bool {
+    if (self._gtSeq(nm, nl, "f32"c, 3) != 0) { return true; }
+    var bt: int64 := BuiltinTypBreite(nm, nl);
+    return bt == 1 || bt == 2 || bt == 4;
+  }
+
+  // Ziel von `type nm = X` (schlichter Name ohne Bereich/Argumente), sonst -1.
+  fn _aliasKoerper(nm: pchar, nl: int64): int64 {
+    var d: int64 := 0;
+    while (d < self.nodeCount) {
+      if (self.NKind(d) == NK_TYPE_DECL && (self.NIVal(d) & 2) != 0 && self.NChild1(d) < 0
+          && self._gtSeq(nm, nl, self.NSVal(d), self.NSLen(d)) != 0) {
+        var g: int64 := self.NChild0(d);
+        if (g >= 0 && self.NKind(g) == NK_TYPE_NAME && self.NChild0(g) < 0 && self.NChild1(g) < 0) { return g; }
+        return 0 - 1;
+      }
+      d += 1;
+    }
+    return 0 - 1;
+  }
+
+  fn _schmalAliasEinsetzen() {
+    var n: int64 := 0;
+    while (n < self.nodeCount) {
+      var k: int64 := self.NKind(n);
+      var z: int64 := 0 - 1;
+      if (k == NK_TYPE_ARRAY || k == NK_TYPE_ARRAY_FIXED) { z := self.NChild0(n); }
+      if (k == NK_NEW && (self.NIVal(n) & 8) != 0) { z := n; }
+      if (z >= 0 && (z == n || self.NKind(z) == NK_TYPE_NAME)) {
+        // Alias-Kette (`type C = B; type B = int8`) bis zum Grundtyp, hoechstens 16 Glieder.
+        var ziel: int64 := z;
+        var tiefe: int64 := 0;
+        while (tiefe < 16 && !self._istSchmalName(self.NSVal(ziel), self.NSLen(ziel))) {
+          var g: int64 := self._aliasKoerper(self.NSVal(ziel), self.NSLen(ziel));
+          if (g < 0) { tiefe := 16; }
+          else { ziel := g; tiefe += 1; }
+        }
+        if (tiefe > 0 && tiefe < 16) {
+          poke64(self._noff(z) + NODE_OFF_SVAL, peek64(self._noff(ziel) + NODE_OFF_SVAL));
+          poke64(self._noff(z) + NODE_OFF_SLEN, self.NSLen(ziel));
+        }
+      }
+      n += 1;
+    }
+  }
+
+  // #3811: erster Knoten, der ein schmales Array nennt (int8..uint32, char, f32 als
+  // Element von `T[]`, `[N]T`, `new T[]`, `Array<T>`, `Ansicht<T>`), sonst -1.
+  fn SchmalArrayKnoten(): int64 {
+    var n: int64 := 0;
+    while (n < self.nodeCount) {
+      var k: int64 := self.NKind(n);
+      var z: int64 := 0 - 1;
+      if (k == NK_TYPE_ARRAY || k == NK_TYPE_ARRAY_FIXED) { z := self.NChild0(n); }
+      else if (k == NK_NEW && (self.NIVal(n) & 8) != 0) { z := n; }
+      else if (k == NK_TYPE_NAME
+               && (self._gtSeq(self.NSVal(n), self.NSLen(n), "Array"c, 5) != 0
+                   || self._gtSeq(self.NSVal(n), self.NSLen(n), "array"c, 5) != 0
+                   || self._gtSeq(self.NSVal(n), self.NSLen(n), "Ansicht"c, 7) != 0)) { z := self.NChild1(n); }
+      if (z >= 0 && (z == n || self.NKind(z) == NK_TYPE_NAME) && self._istSchmalName(self.NSVal(z), self.NSLen(z))) { return n; }
+      n += 1;
+    }
+    return 0 - 1;
+  }
+
   fn _arrayAliaseEinsetzen() {
     var weiter: int64 := 1;
     while (weiter != 0) {
@@ -12183,6 +12255,7 @@ pub type Parser = class {
     self._numEnde();   // #3648
     if (self.hadError == 0 && self.kfN > 0) { self._kfAlle(head); }   // #3174
     if (self.hadError != 0) { return head; }
+    self._schmalAliasEinsetzen();   // #3811
     self._arrayAliaseEinsetzen();   // #3512 -- vor _gtExpand: Vorlagen werden schon ersetzt geklont
     if (self.qualCount > 0 && self.hadError == 0) { self._qualAnhaengen(); }   // #2833
     var gtKopf: int64 := self._gtExpand(head);   // #2134

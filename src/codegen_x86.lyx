@@ -4307,7 +4307,7 @@ pub type Codegen = class {
       var gen: int64 := self.cg_nc0(gtNode);
       if (gen >= 0 && self.cg_nkind(gen) == 101) { gen := self.cg_nc0(gen); }   // #3585/#3586: `[N][M]T` -- Art eine Ebene tiefer
       if (gen >= 0 && self.cg_nkind(gen) == 60) {
-        poke8(self.globalElemNarrow + gIdx, self.cg_narrowKindOf(self.cg_nsval(gen), self.cg_nslen(gen)));
+        poke8(self.globalElemNarrow + gIdx, self.cg_elemArtName(self.cg_nsval(gen), self.cg_nslen(gen)));
         // #3585: Gleitkomma-Element -- Lesepfad (cg_isF64ElemOf) fragt es fuer globale Namen.
         if (self.cg_isFloatTypeName(self.cg_nsval(gen), self.cg_nslen(gen)) != 0) { poke8(self.globalElemFloat + gIdx, 1); }
       }
@@ -10146,7 +10146,7 @@ pub type Codegen = class {
       poke8(self.localElemU64 + localIdx, 1);    // #2889
     }
     poke8(self.localElemNarrow + localIdx,
-          self.cg_narrowKindOf(self.cg_nsval(elemTypeNode), self.cg_nslen(elemTypeNode)));
+          self.cg_elemArtName(self.cg_nsval(elemTypeNode), self.cg_nslen(elemTypeNode)));
   }
 
   // #3208: Liefert der Ausdruck einen Wahrheitswert? Gefragt wird fuer die
@@ -10322,6 +10322,71 @@ pub type Codegen = class {
     if (ma != 0 && ((ma - 1) & 7) == 2 && self.cg_localIsMap(baseNi) != 0) { return 1; }
     return peek8(self.localElemFloat + li) as int64;
   }
+
+  // #3811: Elementart eines schmalen Arrays: 1..6 wie cg_narrowKindOf, 7 char, 8 f32,
+  // 0 = acht Byte. Dieselbe Einteilung wie _elemBreiteVon (sema) und _inlSchmalArt
+  // (ir_lower) -- alle drei muessen uebereinstimmen.
+  fn cg_elemArtName(tname: pchar, tlen: int64): int64 {
+    var k: int64 := self.cg_narrowKindOf(tname, tlen);
+    if (k != 0) { return k; }
+    if (tlen > 0 && self.cg_seq(tname, tlen, "char", 4)) { return 7; }
+    if (tlen > 0 && self.cg_seq(tname, tlen, "f32", 3)) { return 8; }
+    return 0;
+  }
+  fn cg_artW(k: int64): int64 {
+    if (k == 0) { return 8; }
+    if (k == 3 || k == 4) { return 2; }
+    if (k == 5 || k == 6 || k == 8) { return 4; }
+    return 1;
+  }
+  // Elementart der Basis eines Indexzugriffs.
+  fn cg_elemArtBasis(baseNi: int64): int64 {
+    if (baseNi < 0) { return 0; }
+    var k: int64 := self.cg_nkind(baseNi);
+    if (k == CGN_NOT_NULL || k == CGN_INDEX) { return self.cg_elemArtBasis(self.cg_nc0(baseNi)); }
+    if (k == CGN_CAST && self.cg_zeigerFeldN(baseNi) > 0) {
+      var zfn: int64 := self.cg_nc0(self.cg_nc1(baseNi));
+      return self.cg_elemArtName(self.cg_nsval(zfn), self.cg_nslen(zfn));
+    }
+    if (k == CGN_FIELD) {
+      var box: int64 := alloc(8);
+      var ep: pchar := self.cg_fieldElemTypeNameOf(baseNi, box);
+      var el: int64 := peek64(box);
+      free(box, 8);
+      if (ep == 0 as pchar) { return 0; }
+      return self.cg_elemArtName(ep, el);
+    }
+    if (k != CGN_IDENT) { return 0; }
+    var li: int64 := self.cg_typIdx(self.cg_nsval(baseNi), self.cg_nslen(baseNi));
+    if (li >= 0) {
+      if (peek8(self.localIsArray + li) == 0 || peek8(self.localIsSimd + li) != 0) { return 0; }
+      return peek8(self.localElemNarrow + li) as int64;
+    }
+    var gi: int64 := self.cg_findGlobalIdx(self.cg_nsval(baseNi), self.cg_nslen(baseNi));
+    if (gi >= 0 && peek8(self.globalIsArray + gi) != 0) { return peek8(self.globalElemNarrow + gi) as int64; }
+    return 0;
+  }
+  // rax = Elementbasis, rbx = Index -> rax = Wert (f32 als f64-Bitmuster).
+  fn cg_emitElemLadeArt(k: int64) {
+    var sgn: int64 := 0;
+    if (k == 1 || k == 3 || k == 5) { sgn := 1; }
+    self.cg_emitScaledLoadRax(self.cg_artW(k), sgn);
+    if (k == 8) {
+      self.cg_e8(0x66); self.cg_e8(0x0F); self.cg_e8(0x6E); self.cg_e8(0xC0);                     // movd xmm0, eax
+      self.cg_e8(0xF3); self.cg_e8(0x0F); self.cg_e8(0x5A); self.cg_e8(0xC0);                     // cvtss2sd xmm0, xmm0
+      self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x7E); self.cg_e8(0xC0);   // movq rax, xmm0
+    }
+  }
+  // rax = Elementbasis, rbx = Index, rsi = Wert (f32: f64-Bitmuster).
+  fn cg_emitElemSpeichereArt(k: int64) {
+    if (k == 8) {
+      self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x6E); self.cg_e8(0xC6); // movq xmm0, rsi
+      self.cg_e8(0xF2); self.cg_e8(0x0F); self.cg_e8(0x5A); self.cg_e8(0xC0);                   // cvtsd2ss xmm0, xmm0
+      self.cg_e8(0x66); self.cg_e8(0x0F); self.cg_e8(0x7E); self.cg_e8(0xC6);                   // movd esi, xmm0
+    }
+    self.cg_emitScaledStore(self.cg_artW(k));
+  }
+  fn cg_emitAdd16() { self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC0); self.cg_e8(0x10); }
 
   // #1498: Elementtypname eines inline liegenden Feld-Arrays. Der Name steht
   // seit #1493 im Feldeintrag (CG_CFIELD_OFF_ELEMTYPEPTR).
@@ -15306,6 +15371,8 @@ pub type Codegen = class {
   // #3591: Schrittweite der Elemente eines dynamischen Arrays, das INLINE liegt
   // (Struct oder methodlose Klasse ueber 8 Byte): Block = cap*Schritt+16. Sonst 8.
   fn cg_arrSchrittLocal(li: int64): int64 {
+    // #3811: nie mehr freigeben als angelegt -- schmale Arrays sind cap*Breite+16 gross.
+    if (peek8(self.localElemNarrow + li) != 0) { return self.cg_artW(peek8(self.localElemNarrow + li) as int64); }
     if (peek64(self.localArraySize + li * 8) != 0) { return 8; }
     var tb: int64 := self.localTypes + li * CG_LOCTYPE_SZ;
     var cln: pchar := peek64(tb) as pchar;
@@ -15397,7 +15464,7 @@ pub type Codegen = class {
       self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0xC0);                  // mov rax, r8
     }
     self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x30);                    // mov rsi, [rax]  (cap)
-    if (schritt > 8) {
+    if (schritt != 8) {
       // #3591: Inline-Elemente -- Block = cap*Schritt+16, wie Anlage und Wachstum.
       self.cg_e8(0x48); self.cg_e8(0x69); self.cg_e8(0xF6); self.cg_e32(schritt);   // imul rsi, rsi, Schritt
       self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC6); self.cg_e8(0x10);       // add rsi, 16
@@ -15429,6 +15496,8 @@ pub type Codegen = class {
     if (self.cg_arrFlucht(self.curBodyNode, name, nlen, 0, 0) != 0) { return 0; }
     var lsz: int64 := self.cg_litStructBytes(init);
     var lst: int64 := self.cg_dynSchritt(lsz);
+    var lart: int64 := self.cg_litArt(init);   // #3811
+    if (lart != 0) { lst := self.cg_artW(lart); }
     var off: int64 := self.cg_reserveFrame(16 + (cnt * lst + 7) / 8 * 8);
     self.cg_movRaxImm(cnt);
     self.cg_storeRax(off);
@@ -15440,6 +15509,12 @@ pub type Codegen = class {
       if (lsz > 0) {
         self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0xBD); self.cg_e32(off + 16 + i * lst);  // lea rdi, [rbp+disp]
         self.cg_emitLitStructKopie(lsz);
+      } else if (lart != 0) {
+        if (lart == 8 && self.cg_isF64Expr(el) == 0) { self.cg_emitRaxIntToF64(); }
+        self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC6);                                     // mov rsi, rax
+        self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x85); self.cg_e32(off + 16 + i * lst);    // lea rax, [rbp+disp]
+        self.cg_e8(0x31); self.cg_e8(0xDB);                                                       // xor ebx, ebx
+        self.cg_emitElemSpeichereArt(lart);
       } else {
         self.cg_storeRax(off + 16 + i * 8);
       }
@@ -15467,6 +15542,13 @@ pub type Codegen = class {
     return self.cg_elemInlineStruct(self.cg_exprClassName(self.cg_nc0(ni)));
   }
 
+  // #3811: Elementart eines Literals: sema vermerkt den Elementtyp des Ziels in c2.
+  fn cg_litArt(ni: int64): int64 {
+    var et: int64 := self.cg_nc2(ni);
+    if (et < 0 || self.cg_nkind(et) != 60) { return 0; }
+    return self.cg_elemArtName(self.cg_nsval(et), self.cg_nslen(et));
+  }
+
   // rsi = rax (Quelle), rdi steht schon auf dem Element.
   fn cg_emitLitStructKopie(n: int64) {
     self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC6);                    // mov rsi, rax
@@ -15480,7 +15562,9 @@ pub type Codegen = class {
     while (el != -1) { cnt := cnt + 1; el := self.cg_nnext(el); }
     var lsz: int64 := self.cg_litStructBytes(ni);
     var lst: int64 := self.cg_dynSchritt(lsz);
-    var bytes: int64 := 16 + cnt * lst;
+    var lart: int64 := self.cg_litArt(ni);   // #3811
+    if (lart != 0) { lst := self.cg_artW(lart); }
+    var bytes: int64 := 16 + (cnt * lst + 7) / 8 * 8;
     if (self.poolDepth > 0) { self.cg_emitPoolAllocRoh(bytes); }
     else if (bytes <= 4096) {
       // #3441: Blockanfang nie seitenausgerichtet. Ein munmap (push-Wachstum, dispose) auf
@@ -15520,6 +15604,13 @@ pub type Codegen = class {
         self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x3C); self.cg_e8(0x24);    // mov rdi, [rsp]
         self.cg_e8(0x48); self.cg_e8(0x81); self.cg_e8(0xC7); self.cg_e32(16 + i * lst);  // add rdi, disp
         self.cg_emitLitStructKopie(lsz);
+      } else if (lart != 0) {
+        if (lart == 8 && self.cg_isF64Expr(el) == 0) { self.cg_emitRaxIntToF64(); }
+        self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC6);                      // mov rsi, rax
+        self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x04); self.cg_e8(0x24);    // mov rax, [rsp]
+        self.cg_emitAdd16();
+        self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC3); self.cg_e32(i);      // mov rbx, i
+        self.cg_emitElemSpeichereArt(lart);
       } else {
         self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x0C); self.cg_e8(0x24);    // mov rcx, [rsp]
         self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x81); self.cg_e32(16 + i * 8);  // mov [rcx+disp], rax
@@ -16320,7 +16411,7 @@ pub type Codegen = class {
     cg_patchRel8(self.code, pSkip, self.codeLen);
     self.cg_pushRax();                                                        // n retten
     self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC6);                     // mov rsi, rax
-    if (elemBytes > 8) {
+    if (elemBytes != 8) {
       // #3272: Struct-Elemente > 8 Byte liegen INLINE (Lesepfad: Schrittweite
       // = Groesse). Mit n*8 lag der Zugriff hinter der Belegung.
       self.cg_e8(0x48); self.cg_e8(0x69); self.cg_e8(0xF6); self.cg_e32(elemBytes);  // imul rsi, rsi, size
@@ -19218,7 +19309,7 @@ pub type Codegen = class {
     var capAnf: int64 := 1024;
     if (schritt > 8) { capAnf := 8192 / schritt; if (capAnf < 1) { capAnf := 1; } }
     var initLen: int64 := (1024 + 2) * 8;
-    if (schritt > 8) { initLen := 16 + capAnf * schritt; }
+    if (schritt != 8) { initLen := 16 + capAnf * schritt; }
     if (self.poolDepth > 0) { self.cg_emitPoolAllocRoh((1024 + 2) * 8); } else {
     self.cg_e8(0x31); self.cg_e8(0xFF);                                        // xor edi, edi
     self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC6);
@@ -19460,9 +19551,13 @@ pub type Codegen = class {
     // den Inhalt (rax = Adresse der Quelle) statt den Zeiger abzulegen.
     var pshB: int64 := self.cg_dynElemBytesOfIdent(objNode);
     var pshSt: int64 := self.cg_dynSchritt(pshB);
+    var pshArt: int64 := 0;   // #3811
+    if (pshB == 0) { pshArt := self.cg_elemArtBasis(objNode); }
+    if (pshArt != 0) { pshSt := self.cg_artW(pshArt); }
     // Evaluate value → rax
     self.cg_genExpr(valNode);
     if (self.cg_nkind(valNode) != CGN_LIT_NULL) { self.cg_emitElemWertKopie(objNode); }
+    if (pshArt == 8 && self.cg_isF64Expr(valNode) == 0) { self.cg_emitRaxIntToF64(); }   // #3811
     // push rax (save value)
     self.cg_e8(0x50);
     // rcx = Array-Zeiger (lokal oder global, #2078)
@@ -19639,6 +19734,12 @@ pub type Codegen = class {
       self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC1); self.cg_e32(pshB);    // mov rcx, n
       self.cg_e8(0xFC); self.cg_e8(0xF3); self.cg_e8(0xA4);                       // cld; rep movsb
       self.cg_e8(0x59);                                                           // pop rcx
+    } else if (pshArt != 0) {
+      self.cg_e8(0x50);                                        // push rax (Wert)
+      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xD3);    // mov rbx, rdx
+      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xF0);    // mov rax, rsi
+      self.cg_e8(0x5E);                                        // pop rsi
+      self.cg_emitElemSpeichereArt(pshArt);
     } else {
     // mov [rsi+rdx*8], rax  (data[len] = value)
     self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x04); self.cg_e8(0xD6);
@@ -19683,6 +19784,10 @@ pub type Codegen = class {
       // zum naechsten push stehen, die Kopie in die Zielvariable geschieht sofort.
       self.cg_e8(0x48); self.cg_e8(0x69); self.cg_e8(0xD2); self.cg_e32(self.cg_dynSchritt(popElB));   // imul rdx, rdx, Schr
       self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x04); self.cg_e8(0x16);                         // lea rax, [rsi+rdx]
+    } else if (self.cg_elemArtBasis(objNode) != 0) {   // #3811
+      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xD3);    // mov rbx, rdx
+      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xF0);    // mov rax, rsi
+      self.cg_emitElemLadeArt(self.cg_elemArtBasis(objNode));
     } else {
       // rax = [rsi+rdx*8]
       self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x04); self.cg_e8(0xD6);
@@ -20675,6 +20780,13 @@ pub type Codegen = class {
 
   // #3810: je markiertem Feld ein {cap,len}-Block im Rahmen; hinein, Aufruf (der
   // Feldknoten liefert ueber emTab die Blockadresse), zurueck. rax/rdx bleiben.
+  // #3810/#3811: cnt Elemente eines inline liegenden Feldes kopieren (rsi -> rdi).
+  fn cg_emitFeldKopieBytes(feld: int64, cnt: int64) {
+    var n: int64 := cnt * self.cg_artW(self.cg_elemArtBasis(feld));
+    self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC1); self.cg_e32(n);        // mov rcx, n
+    self.cg_e8(0xFC); self.cg_e8(0xF3); self.cg_e8(0xA4);                        // cld; rep movsb
+  }
+
   fn cg_genAufrufMitFeldKopie(ni: int64) {
     var emVor: int64 := self.emN;
     var offs: int64 := alloc(64 * 16);
@@ -20691,8 +20803,7 @@ pub type Codegen = class {
         self.cg_emitInlineArrayAddr(a);
         self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC6);                       // mov rsi, rax
         self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0xBD); self.cg_e32(off + 16); // lea rdi, [rbp+off+16]
-        self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC1); self.cg_e32(cnt);      // mov rcx, cnt
-        self.cg_e8(0xFC); self.cg_e8(0xF3); self.cg_e8(0x48); self.cg_e8(0xA5);      // cld; rep movsq
+        self.cg_emitFeldKopieBytes(a, cnt);
       }
       a := self.cg_nnext(a);
     }
@@ -20721,8 +20832,7 @@ pub type Codegen = class {
       self.cg_emitInlineArrayAddr(peek64(offs + i * 16));
       self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC7);                                  // mov rdi, rax
       self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0xB5); self.cg_e32(peek64(offs + i * 16 + 8) + 16); // lea rsi, [rbp+off+16]
-      self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC1); self.cg_e32(self.cg_nival(peek64(offs + i * 16)) >> 8);
-      self.cg_e8(0xFC); self.cg_e8(0xF3); self.cg_e8(0x48); self.cg_e8(0xA5);
+      self.cg_emitFeldKopieBytes(peek64(offs + i * 16), self.cg_nival(peek64(offs + i * 16)) >> 8);
       i += 1;
     }
     self.cg_e8(0x5A);   // pop rdx
@@ -21555,6 +21665,8 @@ pub type Codegen = class {
         var nuCi: int64 := self.cg_findClass(self.cg_nsval(ni), self.cg_nslen(ni));
         var nuSz: int64 := self.cg_elemInlineStruct(nuCi);
         if (nuSz > 8) { nuEb := nuSz; }
+        var nuArt: int64 := self.cg_elemArtName(self.cg_nsval(ni), self.cg_nslen(ni));
+        if (nuArt != 0) { nuEb := self.cg_artW(nuArt); }   // #3811
         self.cg_genArrayNewEx(self.cg_nc1(ni), nurCap, nuEb);
         if (nuEb > 8 && self.cg_hatKennung(nuCi) != 0) { self.cg_emitKennungReihe(nuCi, nuEb); }   // #3475
         if (nurCap == 0 && nuCi >= 0 && nuSz == 0) {   // #3528: jede Klasse, auch methodenlos
@@ -21791,7 +21903,7 @@ pub type Codegen = class {
       if (self.cg_istAnsichtBasis(baseNode) != 0) {
         self.cg_emitIndexBoundsCheck(0, 1);
         self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x00);                     // mov rax,[rax]
-        self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x04); self.cg_e8(0xD8);   // mov rax,[rax+rbx*8]
+        self.cg_emitElemLadeArt(self.cg_elemArtBasis(baseNode));                  // #3811
         return;
       }
       // #1156: Bereichspruefung, bevor gelesen wird. Nur fuer Arrays — ein
@@ -21801,8 +21913,7 @@ pub type Codegen = class {
         // wird gegen die Zeilenlaenge; ohne die Schranke waere der zweite
         // Index der einzige unbewachte Zugriff im Array-Pfad.
         self.cg_emitIndexBoundsCheck(rowInner, 0);
-        // mov rax, [rax+rbx*8]
-        self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x04); self.cg_e8(0xD8);
+        self.cg_emitElemLadeArt(self.cg_elemArtBasis(baseNode));   // #3811
         return;
       }
       if (isArray == 1) { self.cg_emitIndexBoundsCheck(arrFixedSize, 1); }
@@ -21813,7 +21924,7 @@ pub type Codegen = class {
         // lea rcx, [rax+16]
         self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x48); self.cg_e8(0x10);
         // imul rbx, rbx, rowOuter*8
-        var rowBytes: int64 := rowOuter * 8;
+        var rowBytes: int64 := rowOuter * self.cg_artW(self.cg_elemArtBasis(baseNode));   // #3811
         if (rowBytes <= 127) {
           self.cg_e8(0x48); self.cg_e8(0x6B); self.cg_e8(0xDB); self.cg_e8(rowBytes);
         } else {
@@ -21911,6 +22022,9 @@ pub type Codegen = class {
         }
         // lea rax, [rcx+rbx]  (element address)
         self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x04); self.cg_e8(0x19);
+      } else if (isArray == 1 && self.cg_elemArtBasis(baseNode) != 0) {   // #3811: dicht
+        self.cg_emitAdd16();
+        self.cg_emitElemLadeArt(self.cg_elemArtBasis(baseNode));
       } else if (isArray == 1) {
         // Scalar array<T>: skip 16-byte {cap,len} header, then 8-byte stride
         // lea rcx, [rax+16]
@@ -22568,6 +22682,8 @@ pub type Codegen = class {
         if (cnt > 0x1FFFFFFF) { return; }
         var lsz: int64 := self.cg_litStructBytes(ni);
         var lst: int64 := self.cg_dynSchritt(lsz);
+        var lart: int64 := self.cg_litArt(ni);   // #3811
+        if (lart != 0) { lst := self.cg_artW(lart); }
         var stackBytes: int64 := (cnt * lst + 7) / 8 * 8 + 16;
         // sub rsp, stackBytes
         self.cg_e8(0x48); self.cg_e8(0x81); self.cg_e8(0xEC); self.cg_e32(stackBytes);
@@ -22585,6 +22701,12 @@ pub type Codegen = class {
           if (lsz > 0) {
             self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0xBC); self.cg_e8(0x24); self.cg_e32(disp);  // lea rdi, [rsp+disp]
             self.cg_emitLitStructKopie(lsz);
+          } else if (lart != 0) {
+            if (lart == 8 && self.cg_isF64Expr(el) == 0) { self.cg_emitRaxIntToF64(); }
+            self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC6);                        // mov rsi, rax
+            self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x44); self.cg_e8(0x24); self.cg_e8(0x10);   // lea rax, [rsp+16]
+            self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC3); self.cg_e32(i);        // mov rbx, i
+            self.cg_emitElemSpeichereArt(lart);
           } else if (disp <= 127) {
             self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x44); self.cg_e8(0x24); self.cg_e8(disp);
           } else {
@@ -22604,7 +22726,7 @@ pub type Codegen = class {
         //
         // Die Form ohne Initialisierer (`var a: array;`) bekommt seit #1177
         // dieselbe Struktur; hier fehlte sie.
-        self.cg_emitEmptyDynArray(8);
+        self.cg_emitEmptyDynArray(self.cg_artW(self.cg_litArt(ni)));   // #3811
       }
 
     } else {
@@ -30851,7 +30973,9 @@ pub type Codegen = class {
           // traf der Zugriff Nullen und `arr[2].v := 7` schrieb an Adresse 0.
           // mmap(0, 16 + fixedSz*8, PROT_RW, MAP_ANON, -1, 0)
           self.cg_zeroRax();    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC7); // mov rdi,0
-          self.cg_movRaxImm(16 + fixedSz * 8); self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC6); // mov rsi,sz
+          // #3811: so gross wie die Freigabe rechnet (cg_arrSchrittLocal): schmal = N*Breite.
+          var fixedB: int64 := fixedSz * self.cg_artW(peek8(self.localElemNarrow + localIdx) as int64);
+          self.cg_movRaxImm(16 + fixedB); self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC6); // mov rsi,sz
           self.cg_movRaxImm(3);    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC2); // mov rdx,3
           self.cg_movRaxImm(34);
           self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xC2);  // mov r10, rax
@@ -31639,6 +31763,11 @@ pub type Codegen = class {
             self.cg_e8(0x59);                                                        // pop rcx
             return;
           }
+          if (self.cg_elemArtBasis(lhsBase) != 0) {   // #3811
+            self.cg_wertNachRsi(wrWertRdx);
+            self.cg_emitElemSpeichereArt(self.cg_elemArtBasis(lhsBase));
+            return;
+          }
           var wrR0: int64 := self.cg_wertRegNr(wrWertRdx, 6);    // #2349
           self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x04 + wrR0 * 8); self.cg_e8(0xD8); // mov [rax+rbx*8], <wert>
           return;
@@ -31861,6 +31990,10 @@ pub type Codegen = class {
           cg_patchRel8Wert(self.code, jzPos, zeigerStart - kopieStart);
           self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x34); self.cg_e8(0xD9);   // mov [rcx+rbx*8], rsi
           cg_patchRel8Wert(self.code, jmpPos, self.codeLen - zeigerStart);
+        } else if (lhsIsArray == 1 && self.cg_elemArtBasis(lhsBase) != 0) {   // #3811: dicht
+          self.cg_emitAdd16();
+          self.cg_wertNachRsi(wrWertRdx);
+          self.cg_emitElemSpeichereArt(self.cg_elemArtBasis(lhsBase));
         } else if (lhsIsArray == 1) {
           // array<T> local: skip 16-byte header
           // lea rcx, [rax+16]
@@ -32087,7 +32220,7 @@ pub type Codegen = class {
       if (dpArr != 0) {
         self.cg_emitArrayFrei(dpOp);
       } else if (dpFeld != 0) {
-        if (self.msAbi == 0) { self.cg_emitArrayMunmap(0, 0, 0, 0, 8); }   // #3419
+        if (self.msAbi == 0) { self.cg_emitArrayMunmap(0, 0, 0, 0, self.cg_artW(self.cg_elemArtBasis(dpOp))); }   // #3419/#3811
       } else {
         var dpSlot: int64 := 0;
         if (dpFrei > 0) {
@@ -34573,7 +34706,7 @@ pub type Codegen = class {
     var li: int64 := self.cg_findLocalIdx(self.cg_nsval(b), self.cg_nslen(b));
     // 1 = dynamisch, 2 = feste Groesse (#1155); 3 = Ansicht liegt anders.
     if (li < 0 || (peek8(self.localIsArray + li) != 1 && peek8(self.localIsArray + li) != 2)
-        || peek8(self.localElemFloat + li) == 0) { return 0; }
+        || peek8(self.localElemFloat + li) == 0 || peek8(self.localElemNarrow + li) != 0) { return 0; }   // #3811: f32[] liegt dicht
     var tb: int64 := self.localTypes + li * CG_LOCTYPE_SZ;   // Klassenelemente tragen einen Typnamen
     if (peek64(tb) != 0 && self.cg_findClass(peek64(tb) as pchar, peek64(tb + CG_LOCTYPE_OFF_LEN)) >= 0) { return 0; }
     return off;
@@ -44057,6 +44190,8 @@ pub type Codegen = class {
             var aEl: int64 := self.cg_nc0(initNode);
             var aI: int64 := 0;
             var aLauf: int64 := 0;
+            var gArt: int64 := peek8(self.globalElemNarrow + gIdx) as int64;   // #3811: dicht
+            var gW: int64 := self.cg_artW(gArt);
             while (aEl != -1) {
               if (aI >= aggElems) {
                 EPrintStr("codegen error: globales Array '"c);
@@ -44067,7 +44202,15 @@ pub type Codegen = class {
               if (self.cg_isConstExpr(aEl) == 0) {
                 aLauf := 1;
               } else {
-                poke64(self.data + aggBlock + 16 + aI * 8, self.cg_evalConExpr(aEl));
+                var gV: int64 := self.cg_evalConExpr(aEl);
+                var gP: int64 := self.data + aggBlock + 16 + aI * gW;
+                if (gArt == 8) {
+                  if (self.cg_isF64Expr(aEl) != 0) { poke32f(gP, cg_bitsAlsF64(gV)); }
+                  else { poke32f(gP, gV as f64); }
+                } else if (gW == 1) { poke8(gP, gV); }
+                else if (gW == 2) { poke16(gP, gV); }
+                else if (gW == 4) { poke32(gP, gV); }
+                else { poke64(gP, gV); }
               }
               aI := aI + 1;
               aEl := self.cg_nnext(aEl);
@@ -48208,12 +48351,20 @@ pub type Codegen = class {
       var i: int64 := 0;
       while (el != -1) {
         if (self.cg_isConstExpr(el) == 0) {
+          var eArt: int64 := peek8(self.globalElemNarrow + gIdx) as int64;   // #3811: dicht
           self.cg_genExpr(el);
+          if (eArt == 8 && self.cg_isF64Expr(el) == 0) { self.cg_emitRaxIntToF64(); }
           self.cg_pushRax();
           self.cg_loadRaxGlobal(doff);                                   // Blockadresse
           self.cg_e8(0x5E);                                              // pop rsi
-          self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xB0);          // mov [rax+disp32], rsi
-          self.cg_e32(16 + i * 8);
+          if (eArt == 0) {
+            self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xB0);        // mov [rax+disp32], rsi
+            self.cg_e32(16 + i * 8);
+          } else {
+            self.cg_emitAdd16();
+            self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC3); self.cg_e32(i);   // mov rbx, i
+            self.cg_emitElemSpeichereArt(eArt);
+          }
         }
         i := i + 1;
         el := self.cg_nnext(el);

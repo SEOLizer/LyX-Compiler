@@ -933,13 +933,17 @@ ArrayType           = "array" "[" Type "]"
 FixedArrayType      = "[" ConstExpr "]" Type
                     | Type "[" ConstExpr "]" ;
 
-(* Arrays verschiedener Elementbreite mischen sich nicht (#3811): wo der
-   Elementtyp beider Seiten bekannt ist (Initialisierung, Zuweisung, Rueckgabe,
-   Feld, Argument an Funktion, Methode und Funktionswert), ist etwa `int8[]` an
-   `int64[]` ein Fehler, in beide Richtungen; `f32[]` und `int32[]` mischen sich
-   ebenfalls nicht. Noch nicht geprueft: Parameter importierter Units,
-   generische `T[]`, `new T[n]` als Wert. Nacktes `array` nimmt jede Breite.
-   Im Speicher belegt jedes Element derzeit weiterhin 8 Byte. *)
+(* SPEICHERLAYOUT (#3811). Hinter dem {cap,len}-Kopf (16 Byte) liegen die
+   Elemente von `int8`/`uint8`/`char` im Abstand 1, `int16`/`uint16` 2,
+   `int32`/`uint32`/`f32` 4 Byte; alle anderen Elemente (auch `bool`, Enum,
+   Bereichstyp, Typalias aus einer importierten Unit) im Abstand 8. Beim
+   Speichern wird auf die Breite gekuerzt.
+
+   Darum mischen sich Arrays verschiedener Elementbreite nicht: Initialisierung,
+   Zuweisung, Rueckgabe, Feld und Argument mit etwa `int8[]` an `int64[]` sind
+   ein Fehler, in beide Richtungen; `f32[]` und `int32[]` ebenso. Abgewiesen
+   wird ausserdem ein schmales Array an nacktes `array`, an ein generisches
+   `T[]`, an ein Ziel unbekannter Breite und `var b := a;` ohne Typangabe. *)
 
 (* Beide Schreibweisen ergeben denselben Typ; die Groesse ist eine Konstante,
    ein Bereich (`int64[0..100]`) wird abgewiesen. Eine Konstante ist ein
@@ -947,7 +951,7 @@ FixedArrayType      = "[" ConstExpr "]" Type
    `int64[M]` ergeben dieselbe Groesse M. GENAU EINE Verschachtelung
    ist umgesetzt: `[N][M]T` liegt FLACH -- N*M Slots hinter einem
    `{cap,len}`-Kopf --, `m[i]` liefert die ADRESSE der Zeile i und `m[i][j]`
-   liest von dort mit Schrittweite 8. Beide Indizes werden unter
+   liest von dort mit der Schrittweite des Elements. Beide Indizes werden unter
    `--runtime-checks` geprueft. Eine ganze Zeile zuzuweisen (`m[i] := x`) hat
    keine Bedeutung und wird gemeldet, ebenso eine dritte Dimension: der
    Lesepfad kennt genau eine Zeilenlaenge. Bis 1.0.16G wurde `[N][M]T`

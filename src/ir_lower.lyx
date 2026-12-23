@@ -5021,6 +5021,14 @@ self.irAliasRuf := 0;
     return d;
   }
 
+  // #3811: Wert fuer ein f32-Element -- eine Ganzzahl erst nach f64 wandeln.
+  fn _f32Wert(t: int64, val: int64): int64 {
+    if t < 0 || val < 0 || self._isF64Expr(val) != 0 { return t; }
+    var d: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_ITOF, d, t, -1, 0);
+    return d;
+  }
+
   // Ist der Typknoten `tn` ein Gleitkommatyp (f64, f32, Alias)?
   fn _tnGleit(tn: int64): int64 {
     if tn < 0 || self.nodeKind(tn) != NK_TYPE_NAME { return 0; }
@@ -7020,15 +7028,16 @@ self.irAliasRuf := 0;
       if self.nodeKind(a) == NK_FIELD && (self.nodeIVal(a) >> 8) > 0 {
         var cnt: int64 := self.nodeIVal(a) >> 8;
         var feld: int64 := self.lowerExpr(a);
-        var p: int64 := self._objAlloc(16 + cnt * 8);
+        var fet: int64 := self._arrElemTyp(self._exprTypeNode(a));   // #3811: Kopie in Elementbreite
+        var p: int64 := self._objAlloc(16 + (cnt * self._elemSchritt(fet) + 7) / 8 * 8);
         var cT: int64 := self._konst(cnt);
         self.irAddInstrDirect(IRO_STORE_IDX, self._konst(0), cT, p, 0);
         self.irAddInstrDirect(IRO_STORE_IDX, self._konst(1), cT, p, 0);
         var i: int64 := 0;
         while i < cnt {
           var v: int64 := self.allocTemp();
-          self.irAddInstrDirect(IRO_LOAD_IDX, v, feld, self._konst(i), 0);
-          self.irAddInstrDirect(IRO_STORE_IDX, self._konst(2 + i), v, p, 0);
+          self._elemLade(v, feld, self._konst(i), fet);
+          self._elemSchreib(v, self._t1Rechnung(IRO_ADD, p, self._konst(16)), self._konst(i), fet);
           i += 1;
         }
         if self.irFkTab == 0 { self.irFkTab := alloc(16 * 16); }
@@ -7048,15 +7057,16 @@ self.irAliasRuf := 0;
       var blk: int64 := peek64(self.irFkTab + k * 16 + 8);
       var cnt2: int64 := self.nodeIVal(fa) >> 8;
       if (self.nodeIVal(fa) & 2) == 0 { cnt2 := 0; }   // Funktion schreibt nicht
+      var fet2: int64 := self._arrElemTyp(self._exprTypeNode(fa));
       var ziel: int64 := self.lowerExpr(fa);
       var j: int64 := 0;
       while j < cnt2 {
         var w: int64 := self.allocTemp();
-        self.irAddInstrDirect(IRO_LOAD_IDX, w, blk, self._konst(2 + j), 0);
-        self.irAddInstrDirect(IRO_STORE_IDX, self._konst(j), w, ziel, 0);
+        self._elemLade(w, self._t1Rechnung(IRO_ADD, blk, self._konst(16)), self._konst(j), fet2);
+        self._elemSchreib(w, ziel, self._konst(j), fet2);
         j += 1;
       }
-      self._objFrei(blk, (16 + (self.nodeIVal(fa) >> 8) * 8 + 15) / 16 * 16);
+      self._objFrei(blk, (16 + ((self.nodeIVal(fa) >> 8) * self._elemSchritt(fet2) + 7) / 8 * 8 + 15) / 16 * 16);
       k -= 1;
     }
     var bi: int64 := bltVon;
@@ -13420,7 +13430,7 @@ self.irAliasRuf := 0;
     var zl: int64 := self._zeilenLaenge(expr);   // #3530: `m[i]` ist die Adresse der Zeile
     if zl > 0 {
       return self._t1Rechnung(IRO_ADD, self._elemBasis(self.nodeC0(expr), base),
-                              self._t1Rechnung(IRO_MUL, idx, self._konst(zl * 8)));
+                              self._t1Rechnung(IRO_MUL, idx, self._konst(zl * self._elemSchritt(self._inlLeafTyp(self._exprTypeNode(self.nodeC0(expr)))))));
     }
     // #2262/#2260: Kopf-Array → Elemente ab +16; Struct-Elemente inline →
     // die ADRESSE des Elements (Feldzugriff darauf liest/schreibt in place).
@@ -13484,16 +13494,8 @@ self.irAliasRuf := 0;
     }
     // ARM64-FIX: war Stub. base = Array-Pointer (aus IRO_ALLOC), idx = Index.
     // emitLoadIdx: LDR dest, [base, idx, LSL #3] (8-Byte-Elemente).
-    // #3588: schmales Element eines inline Feldes mit seiner Breite lesen (s. _inlSchmalArt).
-    var ixA: int64 := 0;
-    if self._feldInlineElemBytes(self.nodeC0(expr)) > 0 {
-      ixA := self._inlSchmalArt(self._arrElemTyp(self._exprTypeNode(self.nodeC0(expr))));
-    }
-    if ixA != 0 {
-      self._inlLadeSchmal(dest, self._inlElemAdr(base, idx, ixA & 255), ixA, self._tnIstF32(self._arrElemTyp(self._exprTypeNode(self.nodeC0(expr)))));
-    } else {
-      self.irAddInstrDirect(IRO_LOAD_IDX, dest, base, idx, self._idxBreite(self.nodeC0(expr)));   // #2555
-    }
+    // #3588/#3811: schmales Element mit seiner Breite lesen.
+    self._elemLade(dest, base, idx, self._arrElemTyp(self._exprTypeNode(self.nodeC0(expr))));
     return dest;
   }
 
@@ -13825,9 +13827,10 @@ self.irAliasRuf := 0;
   // wird dort die Adresse selbst gerechnet und mit der Feldart geladen/gespeichert.
   // ILP32 kennt die Breite schon am IDX-Befehl und bleibt dabei.
   fn _inlSchmalArt(elemTn: int64): int64 {
-    if self._ilp32() != 0 { return 0; }
     if elemTn < 0 || self.nodeKind(elemTn) != NK_TYPE_NAME { return 0; }
     if self._tnIstF32(elemTn) != 0 { return 4; }   // f32: vier Byte, Wert wird gewandelt (#2160)
+    if self._ilp32() != 0 { return 0; }
+    if self.seq(self.nodeSVal(elemTn), self.nodeSLen(elemTn), "char", 4) { return 1; }   // #3811
     if _irSchmalArt(self.nodeSVal(elemTn), self.nodeSLen(elemTn)) == 0 { return 0; }
     return self._feldArtVon(elemTn);
   }
@@ -13850,6 +13853,44 @@ self.irAliasRuf := 0;
       self.irAddInstrDirect(IRO_F64_ZU_F32, v, val, -1, 0);
     }
     self.irAddInstrDirect(IRO_STORE_FIELD, 0, v, adr, art);
+  }
+
+  // #3811: Schrittweite eines Array-Elements vom Typ et in Byte. Schmale Skalare (int8..uint32,
+  // char, f32) liegen dicht, alles andere acht Byte (ILP32-Zeiger vier). Dieselbe Einteilung
+  // wie _elemBreiteVon (sema) und cg_elemArtTn (x86) -- alle drei muessen uebereinstimmen.
+  fn _elemSchritt(et: int64): int64 {
+    var a: int64 := self._inlSchmalArt(et);
+    if a != 0 { return a & 255; }
+    var w: int64 := self._idxBreiteTyp(et) & 255;
+    if w != 0 { return w; }
+    return 8;
+  }
+  // Wie _elemSchritt, wenn nur der Elementname bekannt ist (`new T[n]`).
+  fn _schrittName(nm: pchar, nl: int64): int64 {
+    var b: int64 := BuiltinTypBreite(nm, nl);
+    if b == 1 || b == 2 || b == 4 { return b; }
+    return 8;
+  }
+  // n Elemente zu st Byte, auf acht aufgerundet (die Kopierschleifen gehen wortweise).
+  fn _elemBytesT(n: int64, st: int64): int64 {
+    var m: int64 := self._t1Rechnung(IRO_MUL, n, self._konst(st));
+    return self._t1Rechnung(IRO_SHL, self._t1Rechnung(IRO_SHR, self._t1Rechnung(IRO_ADD, m, self._konst(7)), self._konst(3)), self._konst(3));
+  }
+  fn _elemLade(dest: int64, basis: int64, idx: int64, et: int64) {
+    var a: int64 := self._inlSchmalArt(et);
+    if a != 0 {
+      self._inlLadeSchmal(dest, self._inlElemAdr(basis, idx, a & 255), a, self._tnIstF32(et));
+      return;
+    }
+    self.irAddInstrDirect(IRO_LOAD_IDX, dest, basis, idx, self._idxBreiteTyp(et));
+  }
+  fn _elemSchreib(val: int64, basis: int64, idx: int64, et: int64) {
+    var a: int64 := self._inlSchmalArt(et);
+    if a != 0 {
+      self._inlSpeicherSchmal(val, self._inlElemAdr(basis, idx, a & 255), a, self._tnIstF32(et));
+      return;
+    }
+    self.irAddInstrDirect(IRO_STORE_IDX, idx, val, basis, self._idxBreiteTyp(et));
   }
 
   // #3588: Adresse Element idx eines inline Feldes mit Elementbreite w: base + idx*w.
@@ -16435,6 +16476,10 @@ self.irAliasRuf := 0;
       var anSg: int64 := self._inlineElemBytes(self.nodeSVal(expr), self.nodeSLen(expr));
       var anStride: int64 := self._t1Rechnung(IRO_SHL, anN, self._konst(3));
       if anSg > 8 { anStride := self._t1Rechnung(IRO_MUL, anN, self._konst(anSg)); }
+      else {
+        var anW: int64 := self._schrittName(self.nodeSVal(expr), self.nodeSLen(expr));   // #3811
+        if anW != 8 { anStride := self._elemBytesT(anN, anW); }
+      }
       var anBytes: int64 := self._t1Rechnung(IRO_ADD, anStride, self._konst(16));
       self.irAddInstrDirect(IRO_ALLOC, dest, anBytes, -1, 0);
       self.irAddInstrDirect(IRO_STORE_FIELD, 0, anN, dest, 0);              // cap
@@ -16994,6 +17039,8 @@ self.irAliasRuf := 0;
             vdEt := self.nodeC0(vdEt);
           }
           if vdN > 0 {
+            var vdB: int64 := vdN * 8;   // #3811: Bytes der Elemente
+            if self._wertStructBytes(vdEt) == 0 { vdB := (vdN * self._elemSchritt(vdEt) + 7) / 8 * 8; }
             // #2262: {cap,len}-Kopf vor den Elementen, der Slot haelt den
             // Kopfzeiger — wie auf x86. Bis 1.2.20H ohne Kopf, und len()
             // bzw. ein x86-artiger Zugriff lasen daneben.
@@ -17005,20 +17052,20 @@ self.irAliasRuf := 0;
             var vdImpl: int64 := 0;
             // #3530: `m[i]` gibt eine Adresse heraus -- 2D bleibt in der Arena.
             if vdAlign <= 16 && self.arrBody >= 0 && vdZ == 0 && self._wertStructBytes(vdEt) == 0
-               && (16 + vdN * 8) <= 262144
+               && (16 + vdB) <= 262144
                && self._arrFlucht(self.arrBody, self.nodeSVal(stmt), self.nodeSLen(stmt), 0, 0, 0) == 0 {
               vdImpl := 1;
             }
             if vdImpl != 0 {
-              vdP := self._objAlloc((16 + vdN * 8 + 15) / 16 * 16);
+              vdP := self._objAlloc((16 + vdB + 15) / 16 * 16);
             } else if vdAlign <= 16 {
               // #2157: aus der Arena (16-Byte-ausgerichtet) statt mmap je Aufruf.
-              vdP := self._arenaAlloc(16 + vdN * 8);
+              vdP := self._arenaAlloc(16 + vdB);
             } else {
               // Die AUSRICHTUNG gilt den Elementen: Block mit Reserve holen,
               // Kopf so legen, dass p+16 auf der Grenze liegt.
               var vdSzTemp: int64 := self.allocTemp();
-              self.irAddInstrDirect(IRO_CONST_INT, vdSzTemp, -1, -1, vdAlign + vdN * 8);
+              self.irAddInstrDirect(IRO_CONST_INT, vdSzTemp, -1, -1, vdAlign + vdB);
               var vdQ: int64 := self.allocTemp();
               self.irAddInstrDirect(IRO_ALLOC, vdQ, vdSzTemp, -1, vdAlign);
               var vdV: int64 := self.allocTemp();
@@ -17044,7 +17091,7 @@ self.irAliasRuf := 0;
                 self.arrFreiObjG := vdOg;
                 self.arrFreiObjN := vdN;
               }
-              self._arrFreiAnmelden(vdSlot, 1, (16 + vdN * 8 + 15) / 16 * 16);
+              self._arrFreiAnmelden(vdSlot, 1, (16 + vdB + 15) / 16 * 16);
             }
           }
         }
@@ -17321,7 +17368,7 @@ self.irAliasRuf := 0;
       self.irAddInstrDirect(IRO_LOAD_FIELD, cap, slot, 0, 0);
       // #3591: Inline-Elemente (Schritt in groesse) -- Block = cap*Schritt+16, wie die Anlage.
       var bytes: int64 := 0;
-      if peek64(rec + 16) > 8 {
+      if peek64(rec + 16) != 0 {
         bytes := self._t1Rechnung(IRO_ADD, self._t1Rechnung(IRO_MUL, cap, self._konst(peek64(rec + 16))), self._konst(16));
       } else {
         var cap2: int64 := self._t1Rechnung(IRO_ADD, cap, self._konst(2));
@@ -17378,8 +17425,10 @@ self.irAliasRuf := 0;
   // dynamischen Array, auch ohne Startwert (push). Sonst 0: Laenge (cap + 2) * 8.
   fn _arrInlineSchritt(tn: int64): int64 {
     var st: int64 := self._arrStructElemGroesse(tn);
-    if st <= 8 { return 0; }
-    return st;
+    if st > 8 { return st; }
+    var w: int64 := self._elemSchritt(self._arrElemTyp(tn));   // #3811: schmal = cap*w+16
+    if w != 8 && self._ilp32() == 0 { return w; }
+    return 0;
   }
 
   // #3812: wie cg_haengtAmElem (x86).
@@ -18039,6 +18088,8 @@ self.irAliasRuf := 0;
     el := self.nodeC0(expr);
     while el >= 0 {
       var elV: int64 := self.lowerExpr(el);
+      var elT: int64 := self.nodeC2(expr);   // #3811: f32-Element aus einer Ganzzahl
+      if (elT >= 0 && self._tnIstF32(self._genSubst(elT)) != 0) { elV := self._f32Wert(elV, el); }
       if (tupTy >= 0) {
         var tyE: int64 := self.nodeC0(tupTy);
         var tyJ: int64 := 0;
@@ -18057,6 +18108,16 @@ self.irAliasRuf := 0;
     // #2555: Elementbreite aus dem Deklarationstyp bzw. Parametertyp (litIdxW).
     var litSt: int64 := litW & 255;
     if litSt == 0 { litSt := 8; }
+    // #3811: Elementtyp des Ziels, von sema in c2 vermerkt.
+    var litEt: int64 := self.nodeC2(expr);
+    var litSchmal: int64 := 0;
+    if litEt >= 0 {
+      litEt := self._genSubst(litEt);
+      litSchmal := self._inlSchmalArt(litEt);
+      if litSchmal != 0 { litSt := litSchmal & 255; }
+      // ILP32 traegt die Breite am IDX-Befehl statt in einer Feldart.
+      else if self._idxBreiteTyp(litEt) != 0 { litW := self._idxBreiteTyp(litEt); litSt := litW & 255; }
+    }
     // #3528: Wert-Structs liegen INLINE (wie _arrStructElemGroesse / x86
     // cg_litStructBytes); Tupel (iv 1) bleiben Zeiger.
     var lsz: int64 := 0;
@@ -18065,7 +18126,7 @@ self.irAliasRuf := 0;
     }
     if lsz > 0 { litSt := lsz; if litSt < 8 { litSt := 8; } }
     var szT: int64 := self.allocTemp();
-    self.irAddInstrDirect(IRO_CONST_INT, szT, -1, -1, 16 + cnt * litSt);
+    self.irAddInstrDirect(IRO_CONST_INT, szT, -1, -1, 16 + (cnt * litSt + 7) / 8 * 8);
     var p: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_ALLOC, p, szT, -1, 0);
     var cntT: int64 := self.allocTemp();
@@ -18081,6 +18142,11 @@ self.irAliasRuf := 0;
       if lsz > 0 {
         var zl: int64 := self._t1Rechnung(IRO_ADD, p, self._konst(16 + i * litSt));
         self._structKopieNach(zl, peek64(vals + i * 8), lsz);
+        i := i + 1;
+        continue;
+      }
+      if litSchmal != 0 {
+        self._inlSpeicherSchmal(peek64(vals + i * 8), self._t1Rechnung(IRO_ADD, p, self._konst(16 + i * litSt)), litSchmal, self._tnIstF32(litEt));
         i := i + 1;
         continue;
       }
@@ -19128,7 +19194,7 @@ self.irAliasRuf := 0;
             var aiAD: int64 := self._ansichtBasis(aiBase, aiIdx);
             valTemp := self._nachGleit(valTemp, val, self._tnGleit(self._arrElemTyp(aiTn)));
             valTemp := self._elemKuerzen(valTemp, self.nodeC0(target), val);
-            self.irAddInstrDirect(IRO_STORE_IDX, aiIdx, valTemp, aiAD, self._idxBreite(self.nodeC0(target)));
+            self._elemSchreib(valTemp, aiAD, aiIdx, self._arrElemTyp(aiTn));
           } else if aiDynSg > 0 && aiInl == 0 {
             var aiD16: int64 := self._elemBasis(self.nodeC0(target), aiBase);
             var aiDOff: int64 := self._t1Rechnung(IRO_MUL, aiIdx, self._konst(aiDynSg));
@@ -19154,19 +19220,13 @@ self.irAliasRuf := 0;
             // Bitmuster als denormale Zahl im Feld.
             valTemp := self._nachGleit(valTemp, val, self._tnGleit(self._arrElemTyp(self._exprTypeNode(self.nodeC0(target)))));
             valTemp := self._elemKuerzen(valTemp, self.nodeC0(target), val);   // #3234
-            // #3588: schmales Element mit seiner Breite (LP64-IDX schriebe acht Byte).
-            var aiSA: int64 := self._inlSchmalArt(self._arrElemTyp(self._exprTypeNode(self.nodeC0(target))));
-            if aiSA != 0 {
-              self._inlSpeicherSchmal(valTemp, self._inlElemAdr(aiBase, aiIdx, aiSA & 255), aiSA, self._tnIstF32(self._arrElemTyp(self._exprTypeNode(self.nodeC0(target)))));
-            } else {
-              self.irAddInstrDirect(IRO_STORE_IDX, aiIdx, valTemp, aiBase, self._idxBreite(self.nodeC0(target)));   // #2555
-            }
+            self._elemSchreib(valTemp, aiBase, aiIdx, self._arrElemTyp(self._exprTypeNode(self.nodeC0(target))));   // #3588/#3811
           } else {
             // #2262: hinter den {cap,len}-Kopf, wie beim Lesen (lowerIndex).
             aiBase := self._elemBasis(self.nodeC0(target), aiBase);
             valTemp := self._nachGleit(valTemp, val, self._tnGleit(self._arrElemTyp(self._exprTypeNode(self.nodeC0(target)))));   // #3421
             valTemp := self._elemKuerzen(valTemp, self.nodeC0(target), val);   // #3234
-            self.irAddInstrDirect(IRO_STORE_IDX, aiIdx, valTemp, aiBase, self._idxBreite(self.nodeC0(target)));   // #2555
+            self._elemSchreib(valTemp, aiBase, aiIdx, self._arrElemTyp(self._exprTypeNode(self.nodeC0(target))));
           }
         }
       }
@@ -19346,7 +19406,7 @@ self.irAliasRuf := 0;
     var tn: int64 := self.nodeC0(vd);
     if tn >= 0 {
       if self._istKopfArray(tn) == 0 { return 0; }
-      if self._idxBreiteTyp(self._arrElemTyp(tn)) != 0 { return 0; }   // schmale Slots: Laenge stimmt nicht
+      if self._elemSchritt(self._arrElemTyp(tn)) != 8 { return 0; }   // schmale Slots: Laenge stimmt nicht
     }
     return 1;
   }
@@ -19377,23 +19437,24 @@ self.irAliasRuf := 0;
           i -= 1;
         }
         if fest != 0 { return 1; }
-        self._arrBlockFrei(ptrTemp);
+        self._arrBlockFrei(ptrTemp, self._elemSchritt(self._arrElemTyp(tn)));
         self.irAddInstrDirect(IRO_STORE_LOCAL, sl, self._konst(0), -1, 0);
         return 1;
       }
     }
-    if fest == 0 { self._arrBlockFrei(ptrTemp); }
+    if fest == 0 { self._arrBlockFrei(ptrTemp, self._elemSchritt(self._arrElemTyp(tn))); }
     return 1;
   }
 
   // Block eines dynamischen Arrays zurueck (null bleibt liegen): Laenge (cap + 2) * 8.
-  fn _arrBlockFrei(p: int64) {
+  fn _arrBlockFrei(p: int64, st: int64) {
     var lEnde: int64 := self.genLabel();
     self.irAddInstrDirect(IRO_BR_FALSE, -1, p, -1, lEnde);
     var cap: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_LOAD_FIELD, cap, p, 0, 0);
     var cap2: int64 := self._t1Rechnung(IRO_ADD, cap, self._konst(2));
     var bytes: int64 := self._t1Rechnung(IRO_SHL, cap2, self._konst(3));
+    if st < 8 { bytes := self._t1Rechnung(IRO_ADD, self._elemBytesT(cap, st), self._konst(16)); }
     self.irAddInstrDirect(IRO_FREE, self.allocTemp(), p, bytes, 0);
     self.irEmitLabel(lEnde);
   }
@@ -21369,17 +21430,38 @@ self.irAliasRuf := 0;
     var n: int64 := 0;
     var el: int64 := self.nodeC0(lit);
     while el >= 0 { n += 1; el := self.nodeNext(el); }
-    var blob: int64 := alloc(16 + n * 8);
+    // #3811: schmale Elemente liegen dicht.
+    var w: int64 := 8;
+    var et: int64 := 0 - 1;
+    var sa: int64 := 0;
+    var ty: int64 := self.nodeC0(d);
+    if ty >= 0 { et := self.nodeC0(ty); }
+    if et >= 0 { sa := self._inlSchmalArt(et); }
+    if sa != 0 { w := sa & 255; }
+    var sz: int64 := 16 + (n * w + 7) / 8 * 8;
+    var blob: int64 := alloc(sz);
+    memset(blob, 0, sz);
     poke64(blob, n);
     poke64(blob + 8, n);
     var i: int64 := 0;
     el := self.nodeC0(lit);
     while el >= 0 {
-      poke64(blob + 16 + i * 8, self.nodeIVal(el));
+      var p: int64 := blob + 16 + i * w;
+      // Ein negatives Element ist ein unaeres Minus, iVal waere der Operator.
+      var fl: int64 := self._isF64Expr(el);
+      var v: int64 := 0;
+      if fl != 0 { v := self._f64Wert(el); } else { v := self._constWert(el); }
+      if sa != 0 && self._tnIstF32(et) != 0 {
+        if fl != 0 { poke32f(p, _irBitsAlsF64(v)); }
+        else { poke32f(p, v as f64); }
+      } else if w == 1 { poke8(p, v); }
+      else if w == 2 { poke16(p, v); }
+      else if w == 4 { poke32(p, v); }
+      else { poke64(p, v); }
       i += 1; el := self.nodeNext(el);
     }
-    var off: int64 := self.irAddString(blob as pchar, 16 + n * 8);
-    free(blob, 16 + n * 8);
+    var off: int64 := self.irAddString(blob as pchar, sz);
+    free(blob, sz);
     var t: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_CONST_STR, t, -1, -1, off);
     self.irAddInstrDirect(IRO_STORE_GLOBAL, self._irGlobalIdx(self.nodeSVal(d) as int64, self.nodeSLen(d)), t, -1, 0);
@@ -21506,7 +21588,9 @@ self.irAliasRuf := 0;
             if gEt >= 0 && self.nodeKind(gEt) == NK_TYPE_ARRAY_FIXED {   // #3530: flach, N*M
               gN := gN * self.nodeIVal(self.nodeC1(gEt));
             }
+            var gLf: int64 := self._inlLeafTyp(ty);
             gr := gN * 8;
+            if self._wertStructBytes(gLf) == 0 { gr := (gN * self._elemSchritt(gLf) + 7) / 8 * 8; }
             // WP-ALIGN: @align(n) wie beim Local.
             ausr := (self.nodeIVal(d) >> 8) & 0xFFFFFF;
           } else {
@@ -22715,8 +22799,13 @@ self.irAliasRuf := 0;
     pvSg := self._arrStructElemGroesse(pvTn);
     if pvFremd != 0 { self._fremdDynFeld(arrNode); pvSg := self._fremdArrSg; }
     if pvSg > 8 { pvSt := pvSg; }
+    var pvEt: int64 := self._arrElemTyp(pvTn);
+    if pvSg == 0 && pvEt >= 0 { pvSt := self._elemSchritt(pvEt); }   // #3811
+    if pvEt >= 0 && self._tnIstF32(pvEt) != 0 { pvVal := self._f32Wert(pvVal, valNode); }
     var pvCap0: int64 := 1024;
     if pvSt > 8 { pvCap0 := 8192 / pvSt; if pvCap0 < 1 { pvCap0 := 1; } }
+    var pvAnl: int64 := (1024 + 2) * 8;
+    if pvSt < 8 { pvAnl := 16 + pvCap0 * pvSt; }
     if pvFeld == 0 { pvSlot := self._findLocalSlot(self.nodeSVal(arrNode), self.nodeSLen(arrNode)); }
     if pvSlot < 0 && pvFeld == 0 {
       pvG := self._irGlobalIdx((self.nodeSVal(arrNode)) as int64, self.nodeSLen(arrNode));
@@ -22750,7 +22839,7 @@ self.irAliasRuf := 0;
     var lHave: int64 := self.genLabel();
     self.irAddInstrDirect(IRO_BR_FALSE, -1, pvIst, -1, lHave);
     var pvNe: int64 := self.allocTemp();
-    self.irAddInstrDirect(IRO_ALLOC, pvNe, self._konst((1024 + 2) * 8), -1, 0);
+    self.irAddInstrDirect(IRO_ALLOC, pvNe, self._konst(pvAnl), -1, 0);
     self.irAddInstrDirect(IRO_STORE_LOCAL, pvP, pvNe, -1, 0);
     self.irAddInstrDirect(IRO_STORE_IDX, self._konst(0), self._konst(pvCap0), pvP, 0);
     self.irAddInstrDirect(IRO_STORE_IDX, c1, c0, pvP, 0);
@@ -22776,8 +22865,7 @@ self.irAliasRuf := 0;
     self.irAddInstrDirect(IRO_BR_FALSE, -1, pvNcZ, -1, lNzOk);
     self.irAddInstrDirect(IRO_STORE_LOCAL, pvNc, self._konst(pvCap0), -1, 0);
     self.irEmitLabel(lNzOk);
-    var pvNb: int64 := self.allocTemp();
-    self.irAddInstrDirect(IRO_MUL, pvNb, pvNc, self._konst(pvSt), 0);
+    var pvNb: int64 := self._elemBytesT(pvNc, pvSt);
     var pvNb2: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_ADD, pvNb2, pvNb, self._konst(16), 0);
     var pvNp: int64 := self.allocTemp();
@@ -22786,7 +22874,7 @@ self.irAliasRuf := 0;
     self.irAddInstrDirect(IRO_STORE_IDX, c1, pvLen, pvNp, 0);
     // Elemente kopieren: Index 2+j fuer j < Woerter (len*Schritt/8, aufgerundet).
     var pvWords: int64 := pvLen;
-    if pvSt > 8 {
+    if pvSt != 8 {
       var pvLb: int64 := self.allocTemp();
       self.irAddInstrDirect(IRO_MUL, pvLb, pvLen, self._konst(pvSt), 0);
       var pvLb7: int64 := self.allocTemp();
@@ -22835,6 +22923,8 @@ self.irAliasRuf := 0;
       var pvDst: int64 := self.allocTemp();
       self.irAddInstrDirect(IRO_ADD, pvDst, pvP, pvOf16, 0);
       self._structKopieNach(pvDst, pvVal, pvSg);
+    } else if pvSt < 8 {
+      self._elemSchreib(self._elemKuerzenT(pvVal, pvEt, valNode), self._t1Rechnung(IRO_ADD, pvP, self._konst(16)), pvLen, pvEt);
     } else {
     var pvPos: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_ADD, pvPos, pvLen, self._konst(2), 0);
@@ -22928,6 +23018,8 @@ self.irAliasRuf := 0;
       var poOff: int64 := self._t1Rechnung(IRO_ADD,
         self._t1Rechnung(IRO_MUL, poNl, self._konst(poSg)), self._konst(16));
       self.irAddInstrDirect(IRO_ADD, poEl, poP, poOff, 0);
+    } else if self._elemSchritt(self._arrElemTyp(poTn)) < 8 {   // #3811
+      self._elemLade(poEl, self._t1Rechnung(IRO_ADD, poP, self._konst(16)), poNl, self._arrElemTyp(poTn));
     } else {
       var poSi: int64 := self.allocTemp();
       self.irAddInstrDirect(IRO_ADD, poSi, poNl, self._konst(2), 0);
