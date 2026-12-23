@@ -77,5 +77,75 @@ for z in "x86_64 -" "arm64 ${QEMU_ARM64:-false}" "riscv64 ${QEMU_RISCV64:-false}
     got="$($q "$T/zf" 2>&1)"; [ "$got" = "$ERW" ] && ok "$1 ^T[N] f64/schmal" || nok "$1 ^T[N]: $(echo "$got" | tr '\n' ' ')"
   else nok "$1 ^T[N] baut nicht: $(grep -m1 error "$T/zf.log")"; fi
 done
+# D. `p^` auf Zeigern aus einer ANDEREN Unit: Modulvariable, Funktionsergebnis, Feld von Struct und
+#    Klasse, geerbtes Feld -- lesen und schreiben, Breiten und Vorzeichen, aus .lyx und .lyu.
+cat > "$T/zu.lyx" <<'E'
+unit zu;
+pub var gx: ^int64;
+pub var g8: ^int8;
+pub var gu: ^uint8;
+pub var gf: ^f64;
+pub var g32: ^f32;
+var w: int64 := 0; var w8: int8 := 0; var wu: uint8 := 0; var fw: f64 := 0.0; var fw32: int64 := 0;
+pub type P = struct { a: int64; b: int64; };
+pub type R = struct { z: ^int64; s: ^P; };
+pub type Basis = class { p: ^int64; q: ^f64; };
+pub type Kind = class extends Basis { n: int64; };
+var pp: P;
+pub fn gib(): ^int64 { return (gx as int64) as ^int64; }
+pub fn pkt(): ^P { pp.a := 41; var v: int64 := (@pp) as int64; return v as ^P; }
+pub fn init() { w := 7; w8 := 255; wu := 255; gx := @w; g8 := (@w8) as ^int8; gu := (@wu) as ^uint8; gf := @fw; g32 := (@fw32) as ^f32; }
+E
+cat > "$T/zm.lyx" <<'E'
+import zu;
+type K = class extends Kind { fn G(): int64 { self.p^ := self.p^ + 1; self.q^ := 3; PrintFloat(self.q^); return self.p^; } };
+fn main(): int64 {
+  init();
+  PrintInt(gx^); gx^ := gx^ + 1; PrintInt(gx^); PrintLn(""c);
+  PrintInt(g8^); PrintInt(gu^); g8^ := 5; PrintInt(g8^); PrintLn(""c);
+  gf^ := 2; PrintFloat(gf^); gf^ := 1.5; PrintFloat(gf^); g32^ := 0.5; PrintFloat(g32^); PrintLn(""c);
+  var x: int64 := 10; var f: f64 := 0.0; var k: K := new K(); k.p := @x; k.q := @f; PrintInt(k.G()); PrintInt(x); PrintLn(""c);
+  var o: Kind := new Kind(); o.p := @x; PrintInt(o.p^); o.p^ := 30; PrintInt(x); PrintLn(""c);
+  var r: R; r.z := @x; r.s := pkt(); PrintInt(r.z^); r.z^ := 31; PrintInt(x); PrintInt(r.s^.a); r.s^.a := 42; PrintInt(r.s^.a); PrintLn(""c);
+  gib()^ := 9; PrintInt(gib()^); PrintInt(pkt()^.a); PrintLn(""c);
+  return 0;
+}
+E
+ERWD="$(printf '78\n-12555\n2.0000001.5000000.500000\n3.0000001111\n1130\n30314142\n941')"
+for z in "x86_64 -" "arm64 ${QEMU_ARM64:-false}" "riscv64 ${QEMU_RISCV64:-false}"; do
+  set -- $z; [ "$2" = - ] && q="" || q="$2"
+  [ -n "$q" ] && ! command -v "$q" >/dev/null 2>&1 && { echo "SKIP $1"; continue; }
+  if (cd "$T" && "$LYXC" --std-path="$ROOT" --target=$1 zm.lyx -o zm) >"$T/zm.log" 2>&1; then
+    got="$($q "$T/zm" 2>&1)"; [ "$got" = "$ERWD" ] && ok "$1 p^ aus anderer Unit" || nok "$1 p^ aus anderer Unit: $(echo "$got" | tr '\n' ' ')"
+  else nok "$1 p^ aus anderer Unit baut nicht: $(grep -m1 error "$T/zm.log")"; fi
+done
+mkdir "$T/u" && cp "$T/zu.lyx" "$T/zm.lyx" "$T/u/"
+if (cd "$T/u" && "$LYXC" --std-path="$ROOT" zu.lyx --compile-unit --with-objcode -o zu.lyu && mv zu.lyx zu.src \
+    && "$LYXC" --std-path="$ROOT" -I . zm.lyx -o zm) >"$T/u.log" 2>&1; then
+  got="$("$T/u/zm" 2>&1)"; [ "$got" = "$ERWD" ] && ok "p^ aus .lyu" || nok "p^ aus .lyu: $(echo "$got" | tr '\n' ' ')"
+else nok "p^ aus .lyu baut nicht: $(grep -m1 error "$T/u.log")"; fi
+printf 'unit zn;\npub var gy: int64;\npub var gv: ^void;\npub type P = struct { a: int64; };\npub fn pk(): ^P { return 0 as ^P; }\n' > "$T/zn.lyx"
+lehnt kein_zeiger_imp "kein Zeiger sichtbar" <<'E'
+import zn;
+fn main(): int64 { return gy^; }
+E
+lehnt kein_zeiger_lokal "kein Zeiger sichtbar" <<'E'
+fn main(): int64 { var v: int64 := 3; v^ := 1; return 0; }
+E
+lehnt imp_void "void" <<'E'
+import zn;
+fn main(): int64 { return gv^; }
+E
+lehnt imp_struct_blank "nur Feldzugriff" <<'E'
+import zn;
+fn main(): int64 { var v := pk()^; return 0; }
+E
+lehnt imp_struct_schreib "nur Feldzugriff" <<'E'
+import zn;
+fn main(): int64 { pk()^ := 1; return 0; }
+E
+laeuft xor_bleibt 6 <<'E'
+fn main(): int64 { var a: int64 := 5; var b: int64 := 3; return a ^ b; }
+E
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]

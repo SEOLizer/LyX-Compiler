@@ -2134,7 +2134,13 @@ PostfixSuffix       = IndexSuffix
    Element oder Aufruf einer freien Funktion vom Typ ^T, dieser Unit und vor der
    Stelle deklariert, im Rumpf einer Klasse auch `self.f` fuer deren eigene Felder;
    `x as ^T`; wieder `p^` bei ^^T); sonst bleibt es das XOR. Bei `^T[N]` folgt
-   dem `^` zwingend `[i]`. *)
+   dem `^` zwingend `[i]`.
+   #3878: In der Hauptdatei auch Zeiger aus einer ANDEREN Unit (Modulvariable,
+   Ergebnis einer freien Funktion, Struct-/Klassenfeld, geerbtes Feld) mit
+   benanntem Ziel, wenn dem `^` eines von `; ) , := . ] + * / % == != < <= > >=
+   && ||` folgt (`-` bleibt XOR). Nicht: `^^T` und `^T[N]` als Ziel, Methoden-
+   ergebnisse, `p^[i]`, Zugriffe im Rumpf einer importierten Unit auf Zeiger
+   dritter Units. *)
 DerefSuffix         = "^" ;
 
 IndexCallSuffix     = IndexSuffix "(" [ ArgList ] ")" ;   (* #1505 *)
