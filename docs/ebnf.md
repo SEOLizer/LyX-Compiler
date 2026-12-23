@@ -1232,6 +1232,9 @@ belegt. Regeln:
 * `==`/`!=` (#3840): zwischen einer als dieses Enum deklarierten Variable und
   einer Variante OHNE Nutzlast; verglichen wird die Marke. Ebenso `switch` ueber
   eine solche Variable mit Varianten als `case` (ohne Bindung).
+* Eine Variante passt nur in eine Variable ihres Enums (Deklaration und
+  Zuweisung); sonst Fehler. Freigegeben wird nur bei ausgeschriebenem Typ und
+  ohne `@redundant`.
 * Auf Modulebene erzeugbar als `var` (beim Programmstart), nicht als `con`.
 * Nicht umgesetzt und als Fehler gemeldet: andere Vergleiche mit einer
   Variante, Deklaration in einer importierten Unit.
@@ -1504,7 +1507,8 @@ MoveStmt            = "move" Ident "to" Ident [ ";" ] ;
    Ansicht-Kopie, Grenzen EINSCHLIESSLICH, beide beim Eintritt festgehalten).
    Ihr Typ muss in DIESER Datei VOR der Schleife stehen (auch Typaliase und
    Funktionsergebnisse). Aus importierten Units gehen nur blanke Namen: eine
-   `pub` Modulvariable (Array oder Map) und ein `pub` Array-Alias. Nicht
+   `pub` Modulvariable (Array oder Map; eine importierte Map stuerzt auf
+   arm64/riscv64 noch beim Lesen ab, unabhaengig von der Schleife) und ein `pub` Array-Alias. Nicht
    umgesetzt und gemeldet: Felder und Funktionsergebnisse importierter Typen,
    Felder generischer Klassen, importierte mehrdimensionale Arrays, ein
    Aufruf mit Ergebnis `[N]T`. Mehrdimensional `[N][M]T`: x ist eine Zeile
