@@ -92,7 +92,34 @@ class Echo(QuicConnectionProtocol):
                   "early", int(ev.early_data_accepted),
                   "suite", hex(int(self._quic.tls.key_schedule.cipher_suite)),
                   "retry", int(self._quic._retry_source_connection_id is not None))
+        elif isinstance(ev, events.StreamDataReceived) and MODUS == "uni":
+            self.puffer = getattr(self, "puffer", {})
+            b = self.puffer.setdefault(ev.stream_id, bytearray())
+            b.extend(ev.data)
+            if not ev.end_stream:
+                return
+            melde("strom", ev.stream_id, "len", len(b))
+            if ev.stream_id == 2:
+                self.erst = bytes(b)
+                u = self._quic.get_next_available_stream_id(is_unidirectional=True)
+                self._quic.send_stream_data(u, self.erst, True)
+                d = self._quic.get_next_available_stream_id()
+                self._quic.send_stream_data(d, b"hallo vom Server", False)
+                self._quic.send_stream_data(d, b"", True)
+                self.transmit()
+            elif ev.stream_id == 1:
+                melde("antwort", bytes(b) == b"hallo vom Server")
+        elif isinstance(ev, events.StreamDataReceived) and MODUS == "stau":
+            self.laenge = getattr(self, "laenge", 0) + len(ev.data)
+            if ev.end_stream:
+                melde("stau empfangen", self.laenge)
+                self._quic.send_stream_data(ev.stream_id, b"ok", True)
+                self.transmit()
         elif isinstance(ev, events.StreamDataReceived):
+            pfad = self._quic._network_paths[0]
+            if pfad.addr != getattr(self, "pfad", None):
+                self.pfad = pfad.addr
+                melde("pfad", pfad.addr[1], "cid", self._quic.host_cid.hex())
             daten = ev.data
             if daten.startswith(b"SERVER-KU"):
                 self._quic.request_key_update()
@@ -131,6 +158,67 @@ class Verlust(asyncio.DatagramProtocol):
             self.auf.sendto(data)
 
 
+class Sperre(asyncio.DatagramProtocol):
+    """Reicht nur die erste Quelladresse durch: ein neuer Pfad bleibt stumm."""
+
+    def __init__(self):
+        self.auf, self.klient = None, None
+
+    def connection_made(self, t):
+        self.t = t
+
+    def datagram_received(self, data, addr):
+        if self.klient is None:
+            self.klient = addr
+        if addr != self.klient:
+            melde("gesperrt", addr[1], len(data))
+            return
+        self.auf.sendto(data)
+
+
+class SperrRueck(asyncio.DatagramProtocol):
+    def __init__(self, vorn):
+        self.vorn = vorn
+
+    def datagram_received(self, data, addr):
+        self.vorn.t.sendto(data, self.vorn.klient)
+
+
+class Stau(asyncio.DatagramProtocol):
+    """Umlaufzeit 200 ms (nur der Rueckweg wartet). Zaehlt die Byte des Clients
+    je Schub (Pause >= 80 ms) und verwirft genau das 36. grosse Datagramm."""
+
+    def __init__(self):
+        self.auf, self.klient = None, None
+        self.letzt, self.schub, self.n = None, 0, 0
+
+    def connection_made(self, t):
+        self.t = t
+
+    def datagram_received(self, data, addr):
+        self.klient = addr
+        jetzt = asyncio.get_running_loop().time()
+        if len(data) > 1000 and not data[0] & 0x80:
+            if self.letzt is not None and jetzt - self.letzt >= 0.08:
+                melde("schub", self.schub)
+                self.schub = 0
+            self.letzt = jetzt
+            self.schub += len(data)
+            self.n += 1
+            if self.n == 36:
+                melde("verworfen nach schub", self.schub)
+                return
+        self.auf.sendto(data)
+
+
+class StauRueck(asyncio.DatagramProtocol):
+    def __init__(self, vorn):
+        self.vorn = vorn
+
+    def datagram_received(self, data, addr):
+        asyncio.get_running_loop().call_later(0.2, self.vorn.t.sendto, data, self.vorn.klient)
+
+
 class Rueck(asyncio.DatagramProtocol):
     def __init__(self, vorn):
         self.vorn = vorn
@@ -145,8 +233,10 @@ async def main():
     suiten = {"aes128": [CipherSuite.AES_128_GCM_SHA256],
               "aes256": [CipherSuite.AES_256_GCM_SHA384],
               "chacha": [CipherSuite.CHACHA20_POLY1305_SHA256]}
-    cfg = QuicConfiguration(is_client=False, alpn_protocols=["hq-interop"], max_data=1 << 20,
-                            max_stream_data=1 << 16, cipher_suites=suiten.get(MODUS))
+    cfg = QuicConfiguration(is_client=False, alpn_protocols=["hq-interop"],
+                            max_data=1 << 22 if MODUS == "stau" else 1 << 20,
+                            max_stream_data=1 << 21 if MODUS == "stau" else 1 << 16,
+                            cipher_suites=suiten.get(MODUS))
     cfg.certificate, cfg.private_key = leaf, leaf_key
     tickets = {}
 
@@ -165,6 +255,18 @@ async def main():
         vorn = Verlust(port)
         t, _ = await loop.create_datagram_endpoint(lambda: vorn, local_addr=("127.0.0.1", 0))
         vorn.auf, _ = await loop.create_datagram_endpoint(lambda: Rueck(vorn), remote_addr=("127.0.0.1", port))
+        port = t.get_extra_info("sockname")[1]
+    if MODUS == "sperre":
+        loop = asyncio.get_running_loop()
+        vorn = Sperre()
+        t, _ = await loop.create_datagram_endpoint(lambda: vorn, local_addr=("127.0.0.1", 0))
+        vorn.auf, _ = await loop.create_datagram_endpoint(lambda: SperrRueck(vorn), remote_addr=("127.0.0.1", port))
+        port = t.get_extra_info("sockname")[1]
+    if MODUS == "stau":
+        loop = asyncio.get_running_loop()
+        vorn = Stau()
+        t, _ = await loop.create_datagram_endpoint(lambda: vorn, local_addr=("127.0.0.1", 0))
+        vorn.auf, _ = await loop.create_datagram_endpoint(lambda: StauRueck(vorn), remote_addr=("127.0.0.1", port))
         port = t.get_extra_info("sockname")[1]
     melde("PORT", port)
     await asyncio.sleep(90)

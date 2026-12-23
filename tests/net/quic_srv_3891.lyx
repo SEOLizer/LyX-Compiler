@@ -1,0 +1,133 @@
+// QUIC-Server (und -Client fuer Lyx <-> Lyx) zu tests/quic_server_3891_test.sh.
+// Aufruf: p <s|c> <port> <verzeichnis> <unix-zeit>. Ausgabe: "name=wert".
+
+import std.fs;
+import std.string;
+import std.time;
+import std.net.quic;
+import std.net.dns;
+import std.net.tls_config;
+import std.crypto.der;
+
+fn zeile(name: pchar, wert: int64) { Print(name); Print("="); PrintInt(wert); Print("\n"); }
+
+fn lade(dir: pchar, name: pchar, label: pchar, derOut: int64): int64 {
+  var pem: int64 := alloc(16384);
+  var n: int64 := ReadFile(StrConcat(dir, name), pem as pchar, 16383);
+  if (n <= 0) { return -1; }
+  return PemDekodiere(pem, n, label as int64, StrLen(label), derOut, 8192);
+}
+
+// Liest bis FIN nach buf. Rueckgabe: Byte, -1 Fehler.
+fn alles(s: QUICStream, buf: int64, cap: int64): int64 {
+  var n: int64 := 0;
+  var bis: int64 := NowMs() + 30000;
+  while (NowMs() < bis) {
+    var r: int64 := QUICStreamRead(s, buf + n, cap - n);
+    if (r == 0 - 2) { return n; }
+    if (r < 0) { return 0 - 1; }
+    n += r;
+  }
+  return 0 - 1;
+}
+
+fn main(): int64 {
+  var server: bool := peek8(GetArg(1)) == 's';
+  var port: int64 := StrToInt(GetArg(2) as pchar);
+  var dir: pchar := GetArg(3) as pchar;
+  var dCa: int64 := alloc(8192); var lCa: int64 := lade(dir, "/ca.pem"c, "CERTIFICATE"c, dCa);
+  var dLf: int64 := alloc(8192); var lLf: int64 := lade(dir, "/leaf.pem"c, "CERTIFICATE"c, dLf);
+  var dSk: int64 := alloc(8192); var lSk: int64 := lade(dir, "/leafkey.pem"c, "PRIVATE KEY"c, dSk);
+  if (lCa <= 0 || lLf <= 0 || lSk <= 0) { PrintLn("LADEFEHLER"); return 1; }
+  var kette: int64 := alloc(16); poke64(kette, dLf); poke64(kette + 8, lLf);
+  var trust: int64 := alloc(16); poke64(trust, dCa); poke64(trust + 8, lCa);
+
+  var cfg: int64 := alloc(TlsConfigGroesse());
+  var alpn: pchar := "hq-interop"c;
+  if (server) {
+    TlsConfigNeu(cfg, 1);
+    TlsConfigKette(cfg, kette, 1, dSk, lSk);
+  } else {
+    TlsConfigNeu(cfg, 2);
+    TlsConfigTrust(cfg, trust, 1);
+    TlsConfigHost(cfg, "localhost"c as int64, 9);
+  }
+  TlsConfigAlpn(cfg, alpn as int64, StrLen(alpn));
+  TlsConfigZeit(cfg, StrToInt(GetArg(4) as pchar));
+
+  var buf: int64 := alloc(400000);
+  if (!server) {
+    var conn: QUICConn := QUICConnectTls(GetHostByName("127.0.0.1" as pchar), port, cfg, 10000);
+    zeile("rc", conn.rc);
+    if (conn.connected == 0) { QUICDisconnect(conn); return 0; }
+    var s: QUICStream := QUICOpenStream(conn);
+    var i: int64 := 0;
+    while (i < 200000) { poke8(buf + i, (i * 7) & 255); i += 1; }
+    zeile("geschrieben", QUICStreamWrite(s, buf, 200000));
+    QUICCloseStream(s);
+    var ein: int64 := alloc(400000);
+    var n: int64 := alles(s, ein, 400000);
+    zeile("echo_len", n);
+    var gleich: int64 := 1;
+    i := 0;
+    while (i < n) { if (peek8(ein + i) != ((i * 7) & 255)) { gleich := 0; } i += 1; }
+    zeile("echo_gleich", gleich);
+    QUICDisconnect(conn);
+    return 0;
+  }
+
+  PrintLn("bereit");
+  var sc: QUICConn := QUICAccept(0, port, cfg, 15000);
+  zeile("rc", sc.rc);
+  if (sc.connected == 0) { zeile("alert", QUICTlsAlert(sc)); QUICDisconnect(sc); return 0; }
+  // Nur Clients wandern: auf der Serververbindung abgelehnt.
+  var wandert: int64 := 0;
+  if (QUICMigrate(sc, 100)) { wandert := 1; }
+  zeile("srv_migrate", wandert);
+  var a: QUICStream := QUICAcceptStream(sc, 10000);
+  zeile("strom", a.streamId);
+  // "GIB": kleine Anfrage, grosse Antwort (Modus download).
+  var erst: int64 := 0;
+  var warte: int64 := NowMs() + 10000;
+  while (erst == 0 && NowMs() < warte) { erst := QUICStreamRead(a, buf, 16384); }
+  if (erst == 3 && peek8(buf) == 'G') {
+    var i: int64 := 0;
+    while (i < 300000) { poke8(buf + i, (i * 13) & 255); i += 1; }
+    zeile("download", QUICStreamWrite(a, buf, 300000));
+    QUICCloseStream(a);
+    var bis2: int64 := NowMs() + 20000;
+    while (QUICPeerFehler(sc) < 0 && NowMs() < bis2) { QUICPump(sc, 20); }
+    zeile("peer", QUICPeerFehler(sc));
+    QUICDisconnect(sc);
+    return 0;
+  }
+  if (erst > 0 && QUICStreamWrite(a, buf, erst) != erst) { erst := 0 - 1; }
+  // Echo in Stuecken: groesser als der Sendering.
+  var summe: int64 := 0;
+  if (erst > 0) { summe := erst; }
+  var bis: int64 := NowMs() + 30000;
+  while (NowMs() < bis) {
+    var r: int64 := QUICStreamRead(a, buf, 16384);
+    if (r < 0) { break; }
+    if (r > 0 && QUICStreamWrite(a, buf, r) != r) { break; }
+    summe += r;
+  }
+  QUICCloseStream(a);
+  zeile("echo", summe);
+  var u: QUICStream := QUICAcceptStream(sc, 3000);
+  if (u.state == 1) {
+    zeile("uni", u.streamId);
+    var m: int64 := alles(u, buf, 1000);
+    zeile("uni_len", m);
+    var w: QUICStream := QUICOpenUniStream(sc);
+    zeile("srv_uni", w.streamId);
+    if (m > 0) { QUICStreamWrite(w, buf, m); }
+    QUICCloseStream(w);
+  }
+  // Bis die Gegenseite schliesst (Bestaetigungen und Wiederholungen bedienen).
+  var ende: int64 := NowMs() + 8000;
+  while (QUICPeerFehler(sc) < 0 && NowMs() < ende) { QUICPump(sc, 20); }
+  zeile("peer", QUICPeerFehler(sc));
+  QUICDisconnect(sc);
+  return 0;
+}

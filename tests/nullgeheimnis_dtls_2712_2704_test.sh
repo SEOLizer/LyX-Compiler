@@ -178,6 +178,22 @@ fn nulleKeyShare(p: int64, n: int64): int64 {
   return 0;
 }
 
+// Hybrid (11 EC 04 C0, seit #3891 die erste Wahl): die X25519-Haelfte steht
+// hinter den 1184 Byte des ML-KEM-Schluessels.
+fn nulleHybrid(p: int64, n: int64): int64 {
+  var i: int64 := 0;
+  while (i + 1220 <= n) {
+    if ((peek8(p + i) & 0xFF) == 0x11 && (peek8(p + i + 1) & 0xFF) == 0xEC
+        && (peek8(p + i + 2) & 0xFF) == 0x04 && (peek8(p + i + 3) & 0xFF) == 0xC0) {
+      var j: int64 := 0;
+      while (j < 32) { poke8(p + i + 4 + 1184 + j, 0); j := j + 1; }
+      return 1;
+    }
+    i := i + 1;
+  }
+  return 0;
+}
+
 fn main(): int64 {
   var basis: pchar := "CERTDIRMARKER"c;
   var dCa: int64 := alloc(4096);
@@ -193,7 +209,7 @@ fn main(): int64 {
   var trust: int64 := alloc(16); poke64(trust, dCa);  poke64(trust + 8, lCa);
 
   var i: int64 := 0;
-  while (i < 2) {
+  while (i < 3) {
     var cfgS: int64 := alloc(TlsConfigGroesse());
     var cfgC: int64 := alloc(TlsConfigGroesse());
     TlsConfigNeu(cfgS, 1);
@@ -207,13 +223,19 @@ fn main(): int64 {
     var cl: int64 := DtlsHandschlagNeu(cfgC, 2);
     var ausC: int64 := alloc(32768);
     var ausS: int64 := alloc(32768);
-    var n: int64 := DtlsSchritt(cl, ausC, 32768, 1200, 1000);
+    if (i == 1) { DtlsNurGruppe(cl, 29); }
+    // MTU gross: jede Nachricht in EINEM Record, die Sonde sucht darin.
+    var n: int64 := DtlsSchritt(cl, ausC, 32768, 16000, 1000);
     if (n <= 0) { PrintLn("SCHRITTFEHLER"); return 1; }
     var getroffen: int64 := 0;
     if (i == 1) { getroffen := nulleKeyShare(ausC, n); }
+    if (i == 2) { getroffen := nulleHybrid(ausC, n); }
     var r: int64 := DtlsPaketLesen(sv, ausC, n, ausS, 32768, 1200, 1000);
     if (i == 0) {
       Print("OHNE "); PrintInt(r); PrintLn("");
+    } else if (i == 2) {
+      Print("HYBGETROFFEN "); PrintInt(getroffen); PrintLn("");
+      Print("HYB "); PrintInt(r); PrintLn("");
     } else {
       Print("GETROFFEN "); PrintInt(getroffen); PrintLn("");
       Print("MIT "); PrintInt(r); PrintLn("");
@@ -243,6 +265,12 @@ if lauf dtls; then
     pr ok "#2712 mit dem Nullpunkt bricht DTLS 1.3 ab ($mit, $(wert dtls MITTEXT))"
   else
     pr no "#2712 mit dem Nullpunkt laeuft DTLS 1.3 WEITER ($mit) -- das war der Befund"
+  fi
+  hyb="$(wert dtls HYB)"
+  if [ "$(wert dtls HYBGETROFFEN)" = "1" ] && [ -n "$hyb" ] && [ "$hyb" -lt 0 ] 2>/dev/null; then
+    pr ok "#3891 Nullpunkt in der X25519-Haelfte des Hybrids bricht ab ($hyb)"
+  else
+    pr no "#3891 Hybrid mit Nullpunkt: getroffen=$(wert dtls HYBGETROFFEN) rc='$hyb'"
   fi
 else
   pr no "#2712 DTLS-Probe uebersetzt nicht"
