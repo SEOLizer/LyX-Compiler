@@ -85,4 +85,18 @@ for z in x86 arm64 riscv64; do
   eval "o=\$OUT_$z"
   if [ "$o" = "$WANT" ]; then pass "$z: Struct im Tupel ueberlebt die Rueckkehr (#3894)"; else fail "$z Struct im Tupel: war [$(echo $o)]"; fi
 done
+# #3894: die Kopie trifft nur Wert-Structs -- ein Struct aus einem AUFRUF
+# ueberlebt ebenso, ein ^P behaelt seine Identitaet (nur x86: dort kopiert es).
+cat > "$TMP/a.lyx" <<'LYX'
+type P = struct { x: int64; y: int64; };
+fn mk(): P { var p: P; p.y := 42; return p; }
+fn f(): (P, f64) { return (mk(), 2.5); }
+fn g(p: ^P): (^P, int64) { return (p, 1); }
+fn main(): int64 {
+  var t, u := f(); var w: f64 := 1.5; PrintLn(w); var r: int64 := t.y; PrintLn(r);
+  var o: P; o.y := 1; var q, n := g(@o); var z: ^P := q as ^P; z^.y := 9; var s: int64 := o.y; PrintLn(s); return 0;
+}
+LYX
+"$LYXC" "$TMP/a.lyx" -o "$TMP/a.x" --std-path="$ROOT" > "$TMP/l" 2>&1; o="$("$TMP/a.x" 2>&1)"
+[ "$o" = $'1.500000\n42\n9' ] && pass "x86: Aufruf im Tupel ueberlebt, ^P bleibt Zeiger (#3894)" || fail "x86 Aufruf/^P im Tupel: war [$(echo $o)]"
 [ "$FAIL" = 0 ] && echo "ALL PASS" && exit 0; exit 1

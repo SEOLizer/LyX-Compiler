@@ -446,8 +446,8 @@ EnergyAttr          = "@energy" "(" IntLiteral ")" [ ";" ] ;
    Das beschreibt x86-64. Auf arm64/riscv64 gibt es keinen Funktionsbereich:
    eine Direktive auf oberster Ebene des uebersetzten Hauptmoduls gilt wie
    --target-cpu fuer das ganze Erzeugnis (#3844). Die Direktive einer
-   importierten Unit zaehlt dort nicht; braucht deren Code das Merkmal,
-   bricht die Uebersetzung laut ab (#3894). *)
+   importierten Unit zaehlt dort nicht (#3894): TARGET_HAS_* bleibt auch in
+   ihr 0, und ein Builtin, das das Merkmal verlangt, bricht laut ab. *)
 CpuDirective        = "@cpu" "(" CpuName { "," CpuName } ")" [ ";" ] ;
 CpuName             = CpuLevel | CpuFeature ;
 CpuLevel            = "baseline" | "sse4" | "avx2" | "avx512" ;
