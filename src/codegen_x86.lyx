@@ -1339,6 +1339,12 @@ pub type Codegen = class {
   vmtPatchCount: int64;
   vmtPatchCap:   int64;
 
+  // #3897: offene `is`/`as`-Vergleiche: {dispOff, Zielklasse (-1 = Interface),
+  // ifName, ifLen, Stumpfadresse}.
+  istTab:   int64;
+  istCount: int64;
+  istCap:   int64;
+
   // WP-BC-19: VMT method patch table: {vmtDataSlotOff:8, methodCodeStart:8}
   // After all code is generated, fill each VMT slot with the method's vaddr.
   vmtMethodPatches:     int64;
@@ -7256,6 +7262,8 @@ pub type Codegen = class {
           // unaufgeloest — im Pruefmodus wird das Erzeugnis ohnehin verworfen.
           // JEDER ANDERE unaufgeloeste Name bleibt ein Fehler; sonst pruefte
           // dieser Lauf weniger, als er verspricht.
+        } else if (self.unitCheckMode != 0 && self.cg_istIstMarke(namePtr as pchar, nlen) != 0) {
+          // #3897: loest der Einbindende auf (cg_emitIstStuempfe).
         } else if (self.cg_lyuNameHat(namePtr, nlen) != 0) {
           // #2014: deklariert, aber nur aus einer .lyu — ihr Code fehlt auf
           // x86 bis Stufe 5 (Objektcode in der .lyu + eingebauter Binder).
@@ -18537,14 +18545,116 @@ pub type Codegen = class {
     return 0;
   }
 
-  // #1094/#3475: rax = Objekt (nicht null). Vergleicht die VMT an [rax] mit der
-  // von `target` und allen Nachfahren und setzt bei Treffer r8 := 1. Benutzt
-  // von `is` und der `as`-Pruefung; die IR-Schwester ist _irIstNachfahre.
+  // #1094/#3475/#3897: rax = Objekt (nicht null). r8 := 1, wenn die Kennung an
+  // [rax] zu `target` oder einem Nachfahren gehoert; die IR-Schwester ist
+  // _irIstNachfahre. Verglichen wird in einem Stumpf NACH allem Code: an der
+  // Aufrufstelle sind Klassen spaeterer Units noch nicht bekannt.
   fn cg_emitIstNachfahre(target: int64) {
+    self.cg_istStumpfRufen(target, 0 as pchar, 0);
+  }
+
+  // #3897: `call` auf den Kennungsvergleich (Klasse target oder, target = -1,
+  // Interface ifN); das Ziel traegt cg_emitIstStuempfe nach.
+  fn cg_istStumpfRufen(target: int64, ifN: pchar, ifL: int64) {
+    if (self.istCount >= self.istCap) {
+      var nc: int64 := self.istCap * 2 + 16;
+      var nb: int64 := alloc(nc * 40);
+      if (self.istCount > 0) { memcpy(nb, self.istTab, self.istCount * 40); }
+      self.istTab := nb; self.istCap := nc;
+    }
+    self.cg_e8(0xE8);
+    var e: int64 := self.istTab + self.istCount * 40;
+    poke64(e, self.codeLen);
+    poke64(e + 8, target);
+    poke64(e + 16, ifN as int64);
+    poke64(e + 24, ifL);
+    self.cg_e32(0);
+    self.istCount += 1;
+  }
+
+  // #3897: Ein Stumpf je Ziel, erzeugt wenn alle Klassen der Uebersetzung
+  // feststehen. VOR cg_patchAll (die VMT-Adressen sind Patches).
+  // Eine Unit (.lyu mit Objektabbild) kennt die Klassen des Einbindenden nicht:
+  // bei oeffentlichem Ziel springt ihr Stumpf weiter an die Marke
+  // `__lyx_ist:<K|I>:<Name>`, die der Einbindende hier selbst erzeugt.
+  fn cg_emitIstStuempfe() {
+    var i: int64 := 0;
+    while (i < self.istCount) {
+      var e: int64 := self.istTab + i * 40;
+      var tgt: int64 := peek64(e + 8);
+      var ifN: pchar := peek64(e + 16) as pchar;
+      var ifL: int64 := peek64(e + 24);
+      var ziel: int64 := 0 - 1;
+      var j: int64 := 0;
+      while (j < i && ziel < 0) {
+        var f: int64 := self.istTab + j * 40;
+        if (peek64(f + 8) == tgt && peek64(f + 24) == ifL
+            && (tgt >= 0 || self.cg_seq(peek64(f + 16) as pchar, ifL, ifN, ifL) != 0)) { ziel := peek64(f + 32); }
+        j += 1;
+      }
+      if (ziel < 0) {
+        ziel := self.codeLen;
+        self.cg_emitIstVergleiche(tgt, ifN, ifL);
+        var zn: pchar := ifN;
+        var zl: int64 := ifL;
+        if (tgt >= 0) {
+          zn := peek64(self.classLayouts + tgt * CG_CLASS_SZ) as pchar;
+          zl := peek64(self.classLayouts + tgt * CG_CLASS_SZ + CG_CLASS_OFF_NAMELEN);
+        }
+        if (self.unitCheckMode != 0 && self.cg_privIdx(zn, zl) < 0) {
+          var mn: int64 := alloc(zl + 13);
+          memcpy(mn, "__lyx_ist:I:"c as int64, 12);
+          if (tgt >= 0) { poke8(mn + 10, 75); }   // 'K'
+          memcpy(mn + 12, zn as int64, zl);
+          poke8(mn + 12 + zl, 0);
+          self.cg_e8(0xE9);                        // jmp Marke
+          self.cg_addPatch(self.codeLen, mn, zl + 12, CG_PATCH_CALL);
+          self.cg_e32(0);
+        } else {
+          self.cg_e8(0xC3);                        // ret
+        }
+      }
+      poke64(e + 32, ziel);
+      poke32(self.code + peek64(e), ziel - peek64(e) - 4);
+      i += 1;
+    }
+    if (self.unitCheckMode != 0) { return; }
+    // Marken, die eingebundene Objektabbilder verlangen.
+    var p: int64 := 0;
+    while (p < self.patchCount) {
+      var pb: int64 := self.patches + p * CG_PATCH_SZ;
+      if (peek64(pb + CG_PATCH_OFF_KIND) == CG_PATCH_CALL) {
+        var n: int64 := peek64(pb + CG_PATCH_OFF_NAMEPTR);
+        var l: int64 := peek64(pb + CG_PATCH_OFF_NAMELEN);
+        if (self.cg_istIstMarke(n as pchar, l) != 0 && self.cg_findLabel(n as pchar, l) < 0) {
+          var t: int64 := 0 - 1;
+          if (peek8(n + 10) == 75) { t := self.cg_findClass((n + 12) as pchar, l - 12); }
+          self.cg_addLabel(n as pchar, l, 0);
+          // Unbekannte Zielklasse: kein Objekt kann sie sein, r8 bleibt.
+          if (peek8(n + 10) != 75 || t >= 0) { self.cg_emitIstVergleiche(t, (n + 12) as pchar, l - 12); }
+          self.cg_e8(0xC3);
+        }
+      }
+      p += 1;
+    }
+  }
+
+  fn cg_istIstMarke(n: pchar, l: int64): int64 {
+    if (l > 12 && self.cg_seq(n, 10, "__lyx_ist:"c, 10) != 0) { return 1; }
+    return 0;
+  }
+
+  // #3897: rcx := Kennung an [rax]; r8 := 1 bei Treffer gegen eine bekannte Klasse.
+  fn cg_emitIstVergleiche(tgt: int64, ifN: pchar, ifL: int64) {
     self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x08);   // mov rcx, [rax]
     var ci: int64 := 0;
     while (ci < self.classCount) {
-      if (self.cg_classHasVmt(ci) != 0 && self.cg_isDescendantClass(ci, target) != 0) {
+      var passt: int64 := 0;
+      if (self.cg_classHasVmt(ci) != 0) {
+        if (tgt >= 0) { passt := self.cg_isDescendantClass(ci, tgt); }
+        else { passt := self.cg_classImplementiert(ci, ifN, ifL); }
+      }
+      if (passt != 0) {
         var cb: int64 := self.classLayouts + ci * CG_CLASS_SZ;
         var cnp: pchar := peek64(cb) as pchar;
         var cnl: int64 := peek64(cb + CG_PATCH_OFF_NAMEPTR);
@@ -18669,24 +18779,7 @@ pub type Codegen = class {
   // #3639: r8 := 1, wenn das Objekt in rax (nicht null) von einer Klasse mit VMT
   // stammt, die das Interface erfuellt. Vergleich wie cg_emitIstNachfahre.
   fn cg_emitIstImplementiert(ifN: pchar, ifL: int64) {
-    self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x08);   // mov rcx, [rax]
-    var ci: int64 := 0;
-    while (ci < self.classCount) {
-      if (self.cg_classHasVmt(ci) != 0 && self.cg_classImplementiert(ci, ifN, ifL) != 0) {
-        var cb: int64 := self.classLayouts + ci * CG_CLASS_SZ;
-        var cnp: pchar := peek64(cb) as pchar;
-        var cnl: int64 := peek64(cb + CG_PATCH_OFF_NAMEPTR);
-        self.cg_e8(0x48); self.cg_e8(0xBA);                 // mov rdx, imm64
-        var vp: int64 := self.codeLen;
-        self.cg_e64(0);
-        self.cg_addVmtPatch(vp, cnp, cnl);
-        self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xD1); // cmp rcx, rdx
-        self.cg_e8(0x75); self.cg_e8(0x07);                   // jne +7
-        self.cg_e8(0x49); self.cg_e8(0xC7); self.cg_e8(0xC0); // mov r8, 1
-        self.cg_e32(1);
-      }
-      ci += 1;
-    }
+    self.cg_istStumpfRufen(0 - 1, ifN, ifL);
   }
 
   // #3639: `x as I` auf ein Interface. Erfuellt ist I, wenn die Klasse des Objekts
@@ -43534,6 +43627,7 @@ pub type Codegen = class {
     self.vmtPatchCap   := 32;
     self.vmtPatches    := alloc(self.vmtPatchCap * 24);
     self.vmtPatchCount := 0;
+    self.istCount := 0; self.istCap := 0;
 
     // WP-BC-19: VMT method patch table
     self.vmtMethodPatchCap   := 64;
@@ -45202,6 +45296,7 @@ pub type Codegen = class {
     // noch in die letzte abgebildete Codeseite fiel. Erst die Absturzadresse
     // aus gdb hat die Ursache gezeigt, nicht das Eingrenzen am Quelltext.
     self.cg_emitCpuErkenn();
+    self.cg_emitIstStuempfe();   // #3897
 
     // WP-6: Pad code to 4096-byte boundary so data starts on a page boundary.
     // This allows two PT_LOAD segments: RX (code) and RW (data), no overlap.
@@ -45507,6 +45602,7 @@ pub type Codegen = class {
             // Nur was VOR den Schnitt zeigt: ein Aufruf innerhalb der Unit
             // bleibt als Abstand gueltig und braucht keine Relokation.
             if (tof >= 0 && tof < anf) { unp := tnp; unl := tnl; }
+            if (tof < 0 && self.cg_istIstMarke(tnp as pchar, tnl) != 0) { unp := tnp; unl := tnl; }   // #3897
           } else if (ukd == CG_PATCH_EXTERN) {
             // #2502: FFI-Aufruf. Das Feld traegt den INDEX der Bindung in
             // DIESER Uebersetzung -- im Abbild muss daraus der NAME werden,
