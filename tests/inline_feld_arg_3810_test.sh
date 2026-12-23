@@ -3,7 +3,8 @@
 # Argument fuer einen Array-Parameter. Der Parameter erwartet den {cap,len}-Kopf eines
 # eigenen Arrays; das Feld hat keinen. Vorher: feste Form (`int64[4]`, `[4]int64`)
 # uebersetzte und endete mit SIGSEGV (rc 139); `array<T>` wurde schon abgewiesen.
-# Jetzt werden alle Formen laut abgewiesen. Gegenprobe: ein lokales Array geht.
+# Feste Felder werden laut abgewiesen (auch als Methodenargument, vorher SIGSEGV).
+# Ein `array<T>`-/`T[]`-Feld traegt einen Kopf und geht durch (Wert gemessen).
 set -uo pipefail
 ulimit -c 0
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -24,4 +25,17 @@ printf 'fn sum(x: int64[4]): int64 { return x[0] + x[1]; }\nfn main(): int64 { v
 "$LYXC" "$TMP/ok.lyx" -o "$TMP/ok" >/dev/null 2>&1 || { echo "FAIL lokales Array: uebersetzt nicht"; FAIL=1; }
 got="$("$TMP/ok" 2>&1)"
 if [ "$got" = 3 ]; then echo "PASS lokales Array als Argument"; else echo "FAIL lokales Array: '$got'"; FAIL=1; fi
+printf '%s\ntype C = class { fn s(x: int64[4]): int64 { return x[0]; } };\nfn main(): int64 { var h: H; var c: C := new C(); return c.s(h.a); }\n' "$H" > "$TMP/m.lyx"
+if ! "$LYXC" "$TMP/m.lyx" -o "$TMP/m" >/dev/null 2>"$TMP/m.err" && grep -q "Feld als Argument fuer einen Array-Parameter" "$TMP/m.err"; then echo "PASS Methode: festes Feld abgewiesen"; else echo "FAIL Methode: festes Feld angenommen"; FAIL=1; fi
+cat > "$TMP/dyn.lyx" <<'LYX'
+type H = struct { a: array<int64>; b: int64[]; };
+type G = struct { h: H; };
+type K = class { fn m(x: array<int64>): int64 { return len(x); } };
+fn sum(x: array<int64>): int64 { var t: int64 := 0; var i: int64 := 0; while (i < len(x)) { t += x[i]; i += 1; } return t; }
+fn main(): int64 { var h: H; push(h.a, 1); push(h.a, 2); push(h.b, 4); var g: G; push(g.h.a, 8); var k: K := new K();
+  PrintInt(sum(h.a) + sum(h.b) + sum(g.h.a) + k.m(h.a) * 100); return 0; }
+LYX
+"$LYXC" "$TMP/dyn.lyx" -o "$TMP/dyn" >"$TMP/dyn.err" 2>&1 || { echo "FAIL array<T>-Feld: $(grep -m1 error "$TMP/dyn.err")"; FAIL=1; }
+got="$("$TMP/dyn" 2>&1)"
+if [ "$got" = 215 ]; then echo "PASS array<T>-/T[]-Feld als Argument"; else echo "FAIL array<T>-Feld: '$got'"; FAIL=1; fi
 exit $FAIL
