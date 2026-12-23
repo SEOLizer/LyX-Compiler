@@ -20,14 +20,11 @@ Eine zweite Funktion gleichen Namens heißt `name$<nummer>`.
 ## Anfangswerte
 
 Die Anfangswerte, die erst zur Laufzeit entstehen, laufen genau einmal.
+Das Modul führt die Initialisierer beim ersten Aufruf einer Funktion aus.
+Der erste Aufruf kann `main` oder ein anderer Export sein.
+Sie müssen keine Reihenfolge einhalten.
 
-- **Modul mit `main`:** `main` führt die Initialisierer am Anfang selbst aus.
-  Rufen Sie `main` auf, bevor Sie andere Exporte nutzen. Vor `main` sind diese
-  Modulvariablen und Konstantenfelder nicht initialisiert.
-- **Modul ohne `main`:** Die wasm-Startfunktion führt die Initialisierer bei
-  `new WebAssembly.Instance` aus. Die Exporte sind danach sofort nutzbar.
-  Zu diesem Zeitpunkt hat der Wirt `exports.memory` noch nicht. Ein
-  Initialisierer, der `write` oder `random` aufruft, ist deshalb in einem Modul
-  ohne `main` nicht nutzbar.
+Die Instanziierung führt keine Initialisierer aus. Ein Initialisierer kann
+deshalb `write` und `random` nutzen, weil der Wirt dann `exports.memory` hat.
 
 Nachweis: `tests/wasm32_modinit_3848_test.sh`.

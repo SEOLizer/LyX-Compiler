@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tests/wasm32_modinit_3848_test.sh — #3848: Initialisierer laufen auf wasm32
-# genau einmal. Mit `main` ruft main sie (keine Startfunktion), ohne `main`
-# die Startfunktion. Gemessen an der Wirkung: Ausgabe- und Aufrufzaehlung.
+# genau einmal, beim ersten Aufruf irgendeiner Funktion (auch eines Exports
+# vor oder ohne `main`). Gemessen an der Wirkung: Ausgabe- und Aufrufzaehlung.
 set -uo pipefail
 ulimit -c 0
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -30,13 +30,24 @@ fn init(): int64 { laeufe := laeufe + 1; return 7; }
 var G: int64 := init();
 pub fn stand(): int64 { return laeufe * 100 + G; }
 LYX
+# Mit main, aber der Wirt ruft zuerst einen Export (so wie vektoren.mjs): die
+# Anfangswerte muessen da sein, und main darf sie nicht wiederholen.
+cat > "$TMP/x.lyx" <<'LYX'
+unit main;
+fn init(): int64 { PrintStr("I"c); return 7; }
+var G: int64 := init();
+pub fn stand(): int64 { return G; }
+fn main(): int64 { PrintInt(G); return 0; }
+LYX
 cat > "$TMP/wirt.mjs" <<'JS'
 import fs from 'fs';
 let mem, out = ''; const dec = new TextDecoder();
 const env = { write:(fd,p,l)=>{out += dec.decode(new Uint8Array(mem.buffer,p,l));}, random:(p,l)=>l, exit:(c)=>{process.exit(c);} };
 const inst = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])), {env});
 mem = inst.exports.memory;
-if (inst.exports.main) { inst.exports.main(); } else { out = String(inst.exports.stand()); }
+const zuerst = inst.exports.stand ? String(inst.exports.stand()) : '';
+out += zuerst;
+if (inst.exports.main) { inst.exports.main(); }
 process.stdout.write(out);
 JS
 lauf() {  # quelle erwartet bezeichnung
@@ -47,6 +58,7 @@ lauf() {  # quelle erwartet bezeichnung
 }
 lauf m "IM7" "mit main: genau einmal"
 lauf l "107" "ohne main: genau einmal, Export sofort nutzbar"
+lauf x "I77" "Export vor main: Anfangswerte da, kein zweiter Lauf"
 
 echo "--- $PASS PASS, $FAIL FAIL"
 [ "$FAIL" = 0 ]
