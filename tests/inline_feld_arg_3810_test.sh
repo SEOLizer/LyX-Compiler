@@ -136,4 +136,18 @@ for z in "x86_64 -" "arm64 ${QEMU_ARM64:-false}" "riscv64 ${QEMU_RISCV64:-false}
   else echo "FAIL $1 Aufrufformen bauen nicht: $(grep -m1 error "$TMP/fo.err")"; FAIL=1; fi
 done
 ab closure 'fn f(x: int64[4]) { var g := fn (): int64 { return x[0]; }; } fn main(): int64 { var h: H; f(h.a); return 0; }'
+ab adresse 'fn f(x: int64[4]): ^int64 { return @x[0]; } fn main(): int64 { var h: H; var p: ^int64 := f(h.a); return 0; }'
+cat > "$TMP/ku.lyx" <<'LYX'
+unit ku;
+pub fn sum(x: int64[4]): int64 { x[1] := 7; return x[0] + x[1]; }
+pub type C = class { a: int64[4]; fn G(): int64 { self.a[0] := 5; var r: int64 := sum(self.a); return r * 100 + self.a[1]; } };
+LYX
+printf 'import ku;\nfn main(): int64 { var c: C := new C(); PrintInt(c.G()); return 0; }\n' > "$TMP/ur.lyx"
+for z in "x86_64 -" "arm64 ${QEMU_ARM64:-false}" "riscv64 ${QEMU_RISCV64:-false}"; do
+  set -- $z; [ "$2" = - ] && q="" || q="$2"
+  [ -n "$q" ] && ! command -v "$q" >/dev/null 2>&1 && continue
+  if (cd "$TMP" && "$LYXC" --target=$1 ur.lyx -o ur) >"$TMP/ur.err" 2>&1; then
+    got="$($q "$TMP/ur" 2>&1)"; [ "$got" = 1207 ] && echo "PASS $1 Uebergabe im Rumpf einer Unit" || { echo "FAIL $1 Unit-Rumpf: $got"; FAIL=1; }
+  else echo "FAIL $1 Unit-Rumpf baut nicht: $(grep -m1 error "$TMP/ur.err")"; FAIL=1; fi
+done
 exit $FAIL
