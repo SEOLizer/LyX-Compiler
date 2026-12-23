@@ -101,4 +101,39 @@ ab liste 'fn f(x: int64[4]) { var l: array<int64[4]>; push(l, x); } fn main(): i
 ab gobj 'var gh: H; fn f(x: int64[4]) { x[0] := 1; } fn main(): int64 { f(gh.a); return 0; }'
 ab doppelt 'fn f(x: int64[4], y: int64[4]) { x[0] := y[0]; } fn main(): int64 { var h: H; f(h.a, h.a); return 0; }'
 ab objekt 'fn f(x: int64[4], h: H) { x[0] := 1; } fn main(): int64 { var h: H; f(h.a, h); return 0; }'
+# Aufrufformen (f64, Struct, Tupel, while-Bedingung), len/.len/Rechnung in der Funktion; wer
+# p[i] nie zuweist, wird nicht zurueckkopiert (ein Schreiben ueber einen Alias bleibt).
+cat > "$TMP/fo.lyx" <<'LYX'
+type H = struct { a: int64[4]; };
+type R = struct { a: int64; b: int64; };
+fn len2(x: int64[4]) { PrintInt(len(x)); PrintInt(x.len); PrintInt(abs64(x[0] - 9)); }
+fn abs64(v: int64): int64 { if (v < 0) { return 0 - v; } return v; }
+fn ff(x: int64[4]): f64 { x[1] := 3; return 2.5; }
+fn fs(x: int64[4]): R { x[2] := 4; var r: R; r.a := 6; r.b := 7; return r; }
+fn ft(x: int64[4]): (int64, int64) { x[3] := 5; return (8, 9); }
+var gh: C;
+type C = class { a: int64[4]; };
+fn liest(x: int64[4]): int64 { gh.a[0] := 77; return x[0]; }
+fn main(): int64 {
+  var h: H; h.a[0] := 1;
+  len2(h.a); PrintLn(""c);
+  var d: f64 := ff(h.a); PrintFloat(d); PrintInt(h.a[1]); PrintLn(""c);
+  var r: R := fs(h.a); PrintInt(r.a); PrintInt(r.b); PrintInt(h.a[2]); PrintLn(""c);
+  var p, q := ft(h.a); PrintInt(p); PrintInt(q); PrintInt(h.a[3]); PrintLn(""c);
+  gh := new C();
+  var i: int64 := 0; while (liest(h.a) == 1 && i < 3) { i += 1; } PrintInt(i); PrintLn(""c);
+  var c: C := new C(); gh := c; c.a[0] := 1; var v: int64 := liest(c.a); PrintInt(v); PrintInt(c.a[0]); PrintLn(""c);
+  return 0;
+}
+LYX
+FO="$(printf '448\n2.5000003\n674\n895\n3\n177')"
+for z in "x86_64 -" "arm64 ${QEMU_ARM64:-false}" "riscv64 ${QEMU_RISCV64:-false}"; do
+  set -- $z; [ "$2" = - ] && q="" || q="$2"
+  [ -n "$q" ] && ! command -v "$q" >/dev/null 2>&1 && { echo "SKIP $1"; continue; }
+  if "$LYXC" "$TMP/fo.lyx" --target=$1 -o "$TMP/fo" >"$TMP/fo.err" 2>&1; then
+    if [ -z "$q" ]; then got="$(ulimit -v 200000; "$TMP/fo" 2>&1)"; else got="$($q "$TMP/fo" 2>&1)"; fi
+    if [ "$got" = "$FO" ]; then echo "PASS $1 Aufrufformen"; else echo "FAIL $1 Aufrufformen: $(echo "$got" | tr '\n' ' ')"; FAIL=1; fi
+  else echo "FAIL $1 Aufrufformen bauen nicht: $(grep -m1 error "$TMP/fo.err")"; FAIL=1; fi
+done
+ab closure 'fn f(x: int64[4]) { var g := fn (): int64 { return x[0]; }; } fn main(): int64 { var h: H; f(h.a); return 0; }'
 exit $FAIL

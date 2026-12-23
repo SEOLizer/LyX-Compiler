@@ -128,5 +128,23 @@ for z in "x86_64 -" "arm64 ${QEMU_ARM64:-false}" "riscv64 ${QEMU_RISCV64:-false}
         [ "$rc" = 0 ] && [ "$out" = 112233445566 ] && ok "$1 entweichendes Aggregat gueltig" || no "$1 Aggregat entweicht rc=$rc: $out"
     else no "$1 agg_wert baut nicht"; fi
 done
+# #3812: `a[i].f[j]` als Wert (f ein Array von Structs) haelt den Block ebenso. Nur IR-Ziele:
+# x86 stuerzt bei einem Struct-Array-Feld im inline liegenden Element schon beim Schreiben ab.
+cat > "$TMP/agg_idx.lyx" <<'LYX'
+type J = struct { v: int64; };
+type S = struct { a: int64; ys: J[2]; m: [2][3]int64; i: J; };
+var g: J;
+fn a(): J { var arr: S[] := new S[4096]; arr[1].ys[0].v := 11; return arr[1].ys[0]; }
+fn b() { var arr: S[] := new S[4096]; arr[1].ys[0].v := 22; g := arr[1].ys[0]; }
+fn main(): int64 { var p: J := a(); b(); var q: J := a(); var n: S[] := new S[4096]; n[1].ys[0].v := 99; n[1].i.v := 98; PrintInt(p.v); PrintInt(g.v); PrintInt(q.v); return 0; }
+LYX
+for z in "arm64 ${QEMU_ARM64:-false}" "riscv64 ${QEMU_RISCV64:-false}"; do
+    set -- $z
+    command -v "$2" >/dev/null 2>&1 || { echo "SKIP $1 Element-Array ($2 fehlt)"; continue; }
+    if "$LYXC" "$TMP/agg_idx.lyx" --target="$1" --std-path="$ROOT" -o "$TMP/ai" >"$TMP/log" 2>&1; then
+        out="$($2 "$TMP/ai" 2>&1)"; rc=$?
+        [ "$rc" = 0 ] && [ "$out" = 112211 ] && ok "$1 entweichendes Array-Element gueltig" || no "$1 Array-Element entweicht rc=$rc: $out"
+    else no "$1 agg_idx baut nicht"; fi
+done
 echo "struct_new_frei_3798: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" = 0 ]
