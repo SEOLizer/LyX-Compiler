@@ -231,7 +231,11 @@ fn main(): int64 {
   poke64(tor, 1);                  // Faden darf jetzt enden
   ThreadJoin(t);
   PrintLn("nachJoin=" + IntToStr(ThreadIsRunning(t)));
-  var m: Mutex := MutexNew();
+  // #4010: der TID-Block ist seither 16 Byte (TID + pthread_t), MutexNew nimmt 8.
+  var m: Mutex;
+  m.ptr := alloc(16);
+  m.owner := 0;
+  poke32(m.ptr, 0);
   var gleich: int64 := 0;
   if (m.ptr == t.handle) { gleich := 1; }
   MutexLock(m);
