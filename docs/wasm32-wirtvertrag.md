@@ -26,7 +26,7 @@ Die Anfangswerte, die erst zur Laufzeit entstehen, laufen genau einmal.
   Modulvariablen und Konstantenfelder nicht initialisiert.
 - **Modul ohne `main`:** Die wasm-Startfunktion führt die Initialisierer bei
   `new WebAssembly.Instance` aus. Die Exporte sind danach sofort nutzbar.
-  In diesem Zeitpunkt hat der Wirt `exports.memory` noch nicht. Ein
+  Zu diesem Zeitpunkt hat der Wirt `exports.memory` noch nicht. Ein
   Initialisierer, der `write` oder `random` aufruft, ist deshalb in einem Modul
   ohne `main` nicht nutzbar.
 
