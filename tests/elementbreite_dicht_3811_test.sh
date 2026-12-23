@@ -205,6 +205,15 @@ cat > "$TMP/f16.erw" <<'ERWEOF'
 11878 99975 99975 11878 99975 1007812 -2000000 16257 
 ERWEOF
 
+# [N][M]f16: flach, Nachbarn bleiben unberuehrt.
+cat > "$TMP/zwei.lyx" <<'LYXEOF'
+fn main(): int64 { var a: [2][2]f16; a[1][0] := 0.1; a[0][1] := 1.5; var p: int64 := a as int64;
+  var i: int64 := 0; while (i < 4) { PrintInt(peek16(p + 16 + i * 2) & 65535); PrintStr(" "c); i := i + 1; } PrintStr("\n"c); return 0; }
+LYXEOF
+cat > "$TMP/zwei.erw" <<'ERWEOF'
+0 15872 11878 0 
+ERWEOF
+
 # $1 Programm, $2 Ziel
 lauf() {
   local n="$1" z="$2" run="" opt=()
@@ -227,7 +236,7 @@ lauf() {
 }
 
 for z in x86_64 arm64 riscv linux-i386 linux-arm32 wasm32; do lauf il $z; lauf zeiger $z; done
-for z in x86_64 arm64 riscv wasm32; do lauf f16 $z; done
+for z in x86_64 arm64 riscv wasm32; do lauf f16 $z; lauf zwei $z; done
 lauf frei x86_64   # ulimit -v 4000000: ein Rest je Aufruf sprengt ihn
 # misc (2D, [N]T, Ansicht, dispose): i386/arm32 ohne IRO_FREE, darum nur 64 Bit und wasm.
 for z in x86_64 arm64 riscv wasm32; do lauf misc $z; done

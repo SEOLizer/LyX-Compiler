@@ -42,8 +42,8 @@ fall ja new_bool_ist_acht_byte "$M var a: int64[] := new bool[](4); $E"
 fall ja new_richtig "$M var a: bool[] := new bool[](3); var b: f32[] := new f32[](2); var c: int8[] := new int8[](2); $E"
 fall nein cast "$M var a: int8[4]; var b := a as int64[]; $E"
 fall ja cast_adresse "$M var a: int8[4]; var p: int64 := a as int64; $E"
-# Ueber die Unit-Grenze: sema prueft importierte Ruempfe nicht und ir_lower parst sie neu.
-# Darum darf eine Unit keine schmalen Arrays nennen (laut), und in eine Unit ohne sie
+# Ueber die Unit-Grenze: ir_lower parst importierte Units neu, ohne die Elementtypen von sema.
+# Darum darf eine Unit keine schmalen Arrays nennen (laut; Inline-Felder ausgenommen), und in eine Unit ohne sie
 # geht kein schmales Array hinein.
 printf 'unit um;\npub fn m(x: int64[]): int64 { return 1; }\n' > "$TMP/um.lyx"
 fall nein import_param "import um; $M var a: int8[4]; m(a); $E"
@@ -54,6 +54,8 @@ printf 'unit ur;\npub fn z(): int64 { var a: int8[] := [1,2]; return a[1]; }\n' 
 fall nein import_schmal_im_rumpf "import ur; $M z(); $E"
 printf 'unit ut;\ntype B = int16;\npub fn z(): int64 { var a: B[2]; return a[1]; }\n' > "$TMP/ut.lyx"
 fall nein import_schmal_alias "import ut; $M z(); $E"
+printf 'unit uf;\ntype R = struct { e: [4]int8; z: int64; };\npub fn z(): int64 { var r: R; r.e[1] := -2; return r.e[1] as int64; }\n' > "$TMP/uf.lyx"
+fall ja import_inline_feld "import uf; $M if (z() != 0 - 2) { return 1; } $E"
 cp "$TMP/ur.lyx" "$TMP/t.lyx"
 if (cd "$TMP" && "$LYXC" --compile-unit t.lyx --std-path="$ROOT" -o t.lyu) >"$TMP/log" 2>&1; then { echo "FAIL compile_unit: nimmt ein schmales Array an"; FAIL=$((FAIL+1)); }
 elif grep -q '(#3811)' "$TMP/log"; then { echo "PASS compile_unit"; PASS=$((PASS+1)); }

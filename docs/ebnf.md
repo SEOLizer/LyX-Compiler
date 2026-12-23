@@ -943,7 +943,10 @@ FixedArrayType      = "[" ConstExpr "]" Type
    Zuweisung, Rueckgabe, Feld und Argument mit etwa `int8[]` an `int64[]` sind
    ein Fehler, in beide Richtungen; `f32[]` und `int32[]` ebenso. Abgewiesen
    wird ausserdem ein schmales Array an nacktes `array`, an ein generisches
-   `T[]`, an ein Ziel unbekannter Breite und `var b := a;` ohne Typangabe. *)
+   `T[]`, an ein Ziel unbekannter Breite und `var b := a;` ohne Typangabe.
+   Nennt eine importierte Unit (oder eine mit --compile-unit uebersetzte) ein
+   schmales Array, wird sie abgewiesen; ausgenommen sind Inline-Felder `[N]T`
+   in struct/class. *)
 
 (* Beide Schreibweisen ergeben denselben Typ; die Groesse ist eine Konstante,
    ein Bereich (`int64[0..100]`) wird abgewiesen. Eine Konstante ist ein
