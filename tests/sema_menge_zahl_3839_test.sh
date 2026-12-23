@@ -70,16 +70,40 @@ if (cd "$T" && "$LYXC" --std-path="$ROOT" gut.lyx -o gut.bin) >"$T/gut.log" 2>&1
   (cd "$T" && ./gut.bin >/dev/null 2>&1); rc=$?
   [ "$rc" = 0 ] && ok "gueltige Nutzung" || nok "gueltige Nutzung: rc=$rc"
 else nok "gueltige Nutzung abgewiesen: $(grep -m1 error "$T/gut.log")"; fi
-# Map-FELD: Index und len() werden klar abgewiesen (vorher Codegen-Abbruch bzw. SIGSEGV auf arm64/riscv),
-# auch fuer arm64; ueber eine Variable gebunden geht es (Wert gemessen).
-fld() { printf 'type S = class { m: Map<int64,int64>; };\nfn main(): int64 { var o: S := new S(); o.m := {1: 5}; %s return 0; }\n' "$2" > "$T/$1.lyx"
-  for z in x86_64 arm64; do
-    if (cd "$T" && "$LYXC" --std-path="$ROOT" --target=$z $1.lyx -o $1.bin) >"$T/$1.log" 2>&1; then nok "$1 $z: angenommen"
-    elif grep -q "Map-Feld" "$T/$1.log"; then ok "$1 $z: abgewiesen"; else nok "$1 $z: falsche Meldung: $(grep -m1 error "$T/$1.log")"; fi
-  done; }
-fld feld_lesen 'PrintInt(o.m[1]);'
-fld feld_schreiben 'o.m[2] := 3;'
-fld feld_len 'PrintInt(len(o.m));'
+# Map-FELD: m[k] lesen/schreiben, len(), Zeichenketten-Schluessel und -Werte, f64, self.m,
+# verschachteltes Struct -- Wert gemessen auf allen Zielen; nie zugewiesen bricht mit Meldung ab.
+cat > "$T/mf.lyx" <<'E'
+type S = struct { n: int64; m: Map<int64, int64>; s: Map<pchar, int64>; f: Map<int64, f64>; p: Map<int64, pchar>; };
+type C = class { m: Map<pchar, int64>; fn Put(k: pchar, v: int64) { self.m[k] := v; } fn N(): int64 { return len(self.m) + self.m["ab"c]; } fn Init() { self.m := {}; } };
+type O = struct { in_: S; };
+fn key(): pchar { return StrConcat("a"c, "b"c); }
+fn main(): int64 {
+  var o: S; o.m := {}; o.s := {}; o.f := {}; o.p := {};
+  var i: int64 := 0; while (i < 1000) { o.m[i] := i * 2; i += 1; }
+  PrintInt(o.m[999]); PrintLn(""c); PrintInt(len(o.m)); PrintLn(""c);
+  o.m[1] += 5; o.m[2] := o.m[1] + o.m[3]; PrintInt(o.m[2]); PrintLn(""c);
+  o.s["ab"c] := 4; PrintInt(o.s[key()]); PrintInt(len(o.s)); PrintLn(""c);
+  o.f[1] := 2.5; PrintFloat(o.f[1]); PrintLn(""c);
+  o.p[3] := "ja"c; PrintLn(o.p[3]);
+  var c: C := new C(); c.Init(); c.Put("ab"c, 7); c.Put("cd"c, 1); PrintInt(c.N()); PrintLn(""c); PrintInt(c.m[key()]); PrintLn(""c);
+  var w: O; w.in_.m := {}; w.in_.m[4] := 40; PrintInt(w.in_.m[4]); PrintInt(len(w.in_.m)); PrintLn(""c);
+  if (5 in o.m) { PrintInt(1); } PrintLn(""c);
+  return 0;
+}
+E
+. "$ROOT/tests/lib/qemu.sh"
+ERWM="$(printf '1998\n1000\n13\n41\n2.500000\nja\n9\n7\n401\n1')"
+printf 'type S = struct { n: int64; m: Map<int64, int64>; };\nfn main(): int64 { var o: S; o.m[1] := 2; return 0; }\n' > "$T/mn.lyx"
+for z in "x86_64 -" "arm64 ${QEMU_ARM64:-false}" "riscv64 ${QEMU_RISCV64:-false}"; do
+  set -- $z; [ "$2" = - ] && q="" || q="$2"
+  [ -n "$q" ] && ! command -v "$q" >/dev/null 2>&1 && { echo "SKIP $1"; continue; }
+  if (cd "$T" && "$LYXC" --std-path="$ROOT" --target=$1 mf.lyx -o mf) >"$T/mf.log" 2>&1; then
+    got="$($q "$T/mf" 2>&1)"; [ "$got" = "$ERWM" ] && ok "$1 Map-Feld Index/len" || nok "$1 Map-Feld: $(echo "$got" | tr '\n' ' ')"
+  else nok "$1 Map-Feld baut nicht: $(grep -m1 error "$T/mf.log")"; fi
+  if (cd "$T" && "$LYXC" --std-path="$ROOT" --target=$1 mn.lyx -o mn) >"$T/mn.log" 2>&1; then
+    got="$($q "$T/mn" 2>&1)"; rc=$?; [ $rc = 1 ] && echo "$got" | grep -q "Map-Feld nicht initialisiert" && ok "$1 nie zugewiesen meldet" || nok "$1 nie zugewiesen rc=$rc $got"
+  else nok "$1 mn baut nicht"; fi
+done
 printf 'type S = class { m: Map<int64,int64>; };\nfn main(): int64 { var o: S := new S(); o.m := {1: 5}; var q: Map<int64,int64> := o.m; q[2] := 3; return q[1] + q[2]; }\n' > "$T/geb.lyx"
 if (cd "$T" && "$LYXC" --std-path="$ROOT" geb.lyx -o geb.bin) >"$T/geb.log" 2>&1; then (cd "$T" && ./geb.bin); rc=$?; [ $rc = 8 ] && ok "Map-Feld ueber Variable" || nok "Map-Feld ueber Variable rc=$rc"
 else nok "Map-Feld ueber Variable: $(grep -m1 error "$T/geb.log")"; fi
