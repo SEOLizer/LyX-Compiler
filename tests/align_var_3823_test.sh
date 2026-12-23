@@ -48,6 +48,16 @@ for z in "arm64 qemu-aarch64" "riscv64 qemu-riscv64"; do
   if [ "$got" = "0 0 0 6" ]; then echo "PASS @align $1"; else echo "FAIL @align $1: '$got' (erwartet '0 0 0 6')"; FAIL=1; fi
 done
 
+printf 'var a: int64;\n@align(4096) var B: int64 := 3;\nvar c: int64 := 4;\nvar d: int64 := 5;\n@align(512) var E: int64 := 6;\nfn main(): int64 { PrintInt(@B %% 4096 + @E %% 512); PrintStr(" "c); PrintInt(B + c + d + E); return 0; }\n' > "$TMP/f.lyx"
+if command -v qemu-aarch64 >/dev/null; then
+  "$LYXC" "$TMP/f.lyx" --std-path="$ROOT" --target=arm64 -o "$TMP/f" >/dev/null 2>&1
+  got="$(qemu-aarch64 "$TMP/f" 2>&1)"; [ "$got" = "0 18" ] && echo "PASS viele Fuellplaetze" || { echo "FAIL Fuellplaetze: '$got'"; FAIL=1; }
+fi
+# .lyu: die Ausrichtung ginge beim Anhaengen verloren -- abgewiesen statt schief.
+if "$LYXC" "$TMP/alu.lyx" --std-path="$ROOT" --target=arm64 --compile-unit -o "$TMP/alu.lyu" >"$TMP/l.err" 2>&1; then echo "FAIL .lyu mit @align angenommen"; FAIL=1
+elif grep -q "in einer .lyu auf diesem Ziel nicht umgesetzt" "$TMP/l.err"; then echo "PASS .lyu mit @align abgewiesen"; else echo "FAIL .lyu @align: $(grep -m1 -i error "$TMP/l.err")"; FAIL=1; fi
+rm -f "$TMP/alu.lyu"
+
 # Attribute im @if-Block: im genommenen Zweig wirken sie ...
 wirkt() { # name, meldungsteil, deklaration
   printf '@if (1 == 1) {\n  %s\n}\nfn h(): int64 { return 1; }\nfn main(): int64 { return f(); }\n' "$3" > "$TMP/c.lyx"

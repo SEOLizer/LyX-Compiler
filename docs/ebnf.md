@@ -575,7 +575,8 @@ In einem `@if`-Block auf oberster Ebene gelten die Attribute wie ausserhalb
 `@must_use`, `@volatile`, `@redundant`, `@align`; #3823, #3893); im nicht
 genommenen Zweig sind sie wirkungslos. `@accuracy` und `@numeric` bleiben dort
 abgewiesen. `@align(N)` an einer Modulvariablen legt den Slot auf eine N-Grenze
-(Zweierpotenz bis 4096; gemessen auf x86-64, arm64 und riscv64).
+(Zweierpotenz bis 4096; gemessen auf x86-64, arm64 und riscv64). Eine `.lyu` fuer
+ein IR-Ziel traegt die Ausrichtung nicht; `--compile-unit` weist sie dort ab.
 
 ---
 
