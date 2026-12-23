@@ -43,6 +43,18 @@ vfr.mp4 75 8b5ad116cf304241 0 -
 ton.ogg 0 - 192000 e4446323d2dbf475
 LIST
 
+# the other corpus entries: a truncated file is invalid data, manifests are not
+# followed (streaming comes later)
+while read -r name code; do
+  out="$( ulimit -v 2000000; timeout 60 "$TMP/probe" "$C/$name" 2>&1 )"
+  printf '%s\n' "$out" | grep -qx "error=$code" || fail "$name: $out"
+done <<'LIST'
+abgeschnitten.mp4 -100
+hls_ts/index.m3u8 -112
+hls_fmp4/index.m3u8 -112
+dash/index.mpd -112
+LIST
+
 # variable frame rate: the intervals survive decoding
 "$TMP/probe" "$C/vfr.mp4" | grep -q ' first_pts=0 last_pts=50176 gaps_ms=40,80 ' || fail "vfr time stamps"
 
