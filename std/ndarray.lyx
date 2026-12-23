@@ -4,7 +4,7 @@
 // Datenadresse, Rang (0..8), Form und Schrittweiten in ELEMENTEN. Die
 // Schrittweiten werden nicht aus der Form hergeleitet; Transponieren, Permutieren,
 // Ausschnitt und Dehnen sind deshalb Ansichten ohne Kopie. Spaltenweises
-// Layout ist eine Schrittweitenbelegung (NdInitStrided).
+// Layout ist eine Schrittweitenbelegung (NdInitColumnMajor).
 //
 // Die komplexe Schwester ist std/tensor.lyx: NdStrides/offset entsprechen
 // TenStrides/TenFlatIndex/TenUnflatten dort (zeilenweise, letzte Achse am
@@ -70,6 +70,22 @@ pub fn NdInit(d: int64, data: int64, shape: int64, rank: int64): bool {
     _achse(d, k, n, schritt);
     schritt := schritt * n;
     k := k - 1;
+  }
+  return true;
+}
+
+// Zusammenhaengender, SPALTENweiser Tensor (erste Achse am schnellsten), das
+// Layout von BLAS/LAPACK/Fortran (#3831). Nur die Schrittweiten sind andere.
+pub fn NdInitColumnMajor(d: int64, data: int64, shape: int64, rank: int64): bool {
+  if (!_formOk(shape, rank)) { return false; }
+  _kopf(d, data, rank);
+  var schritt: int64 := 1;
+  var k: int64 := 0;
+  while (k < rank) {
+    var n: int64 := peek64(shape + k * 8);
+    _achse(d, k, n, schritt);
+    schritt := schritt * n;
+    k := k + 1;
   }
   return true;
 }
@@ -207,6 +223,28 @@ pub fn NdMaterialize(src: int64, outData: int64, out: int64): bool {
   return NdInit(out, outData, src + _SHAPE, r);
 }
 
+// Kopiert die Ansicht SPALTENweise nach outData (NdSize(src) Werte) und
+// beschreibt das Ergebnis in out; die logischen Indizes bleiben (#3831).
+pub fn NdMaterializeColumnMajor(src: int64, outData: int64, out: int64): bool {
+  var r: int64 := NdRank(src);
+  var n: int64 := NdSize(src);
+  var i: int64 := 0;
+  while (i < n) {
+    var rest: int64 := i;
+    var off: int64 := 0;
+    var k: int64 := 0;
+    while (k < r) {
+      var len: int64 := NdDim(src, k);
+      off := off + (rest % len) * NdStride(src, k);
+      rest := rest / len;
+      k := k + 1;
+    }
+    pokef64(outData + i * 8, peekf64(NdData(src) + off * 8));
+    i := i + 1;
+  }
+  return NdInitColumnMajor(out, outData, src + _SHAPE, r);
+}
+
 // ── Broadcasting ─────────────────────────────────────────────────────────────
 
 // Gemeinsame Form (von hinten ausgerichtet; je Achse gleich oder 1) nach
@@ -285,6 +323,80 @@ fn _elementweise(a: int64, b: int64, out: int64, art: int64): bool {
 pub fn NdAdd(a: int64, b: int64, out: int64): bool { return _elementweise(a, b, out, 0); }
 pub fn NdSub(a: int64, b: int64, out: int64): bool { return _elementweise(a, b, out, 1); }
 pub fn NdMul(a: int64, b: int64, out: int64): bool { return _elementweise(a, b, out, 2); }
+
+// ── Rang-2-Kerne ohne Indexzerlegung (#3831, fuer std.nn) ────────────────────
+//
+// Schleifen ueber die Schrittweiten, also auf jeder Ansicht (transponiert,
+// spaltenweise, Ausschnitt). Summiert wird in aufsteigender Indexfolge auf den
+// VORHANDENEN Wert von out/m: wer out vorbelegt, legt den Startwert fest.
+// out bzw. m duerfen keinen Eingang ueberlappen.
+
+// out[i] += sum_j m[i,j] * x[j]
+pub fn NdMatVecAdd(m: int64, x: int64, out: int64): bool {
+  if (NdRank(m) != 2 || NdRank(x) != 1 || NdRank(out) != 1) { return false; }
+  var zeilen: int64 := NdDim(m, 0);
+  var spalten: int64 := NdDim(m, 1);
+  if (NdDim(x, 0) != spalten || NdDim(out, 0) != zeilen) { return false; }
+  var sz: int64 := NdStride(m, 0) * 8;
+  var ss: int64 := NdStride(m, 1) * 8;
+  var sx: int64 := NdStride(x, 0) * 8;
+  var so: int64 := NdStride(out, 0) * 8;
+  var zeile: int64 := NdData(m);
+  var po: int64 := NdData(out);
+  var i: int64 := 0;
+  while (i < zeilen) {
+    var acc: f64 := peekf64(po);
+    var pm: int64 := zeile;
+    var px: int64 := NdData(x);
+    var j: int64 := 0;
+    while (j < spalten) {
+      var a: f64 := peekf64(pm);
+      var b: f64 := peekf64(px);
+      acc := acc + a * b;
+      pm := pm + ss;
+      px := px + sx;
+      j := j + 1;
+    }
+    pokef64(po, acc);
+    zeile := zeile + sz;
+    po := po + so;
+    i := i + 1;
+  }
+  return true;
+}
+
+// m[i,j] += u[i] * v[j]
+pub fn NdAddOuter(m: int64, u: int64, v: int64): bool {
+  if (NdRank(m) != 2 || NdRank(u) != 1 || NdRank(v) != 1) { return false; }
+  var zeilen: int64 := NdDim(m, 0);
+  var spalten: int64 := NdDim(m, 1);
+  if (NdDim(u, 0) != zeilen || NdDim(v, 0) != spalten) { return false; }
+  var sz: int64 := NdStride(m, 0) * 8;
+  var ss: int64 := NdStride(m, 1) * 8;
+  var su: int64 := NdStride(u, 0) * 8;
+  var sv: int64 := NdStride(v, 0) * 8;
+  var zeile: int64 := NdData(m);
+  var pu: int64 := NdData(u);
+  var i: int64 := 0;
+  while (i < zeilen) {
+    var f: f64 := peekf64(pu);
+    var pm: int64 := zeile;
+    var pv: int64 := NdData(v);
+    var j: int64 := 0;
+    while (j < spalten) {
+      var b: f64 := peekf64(pv);
+      var alt: f64 := peekf64(pm);
+      pokef64(pm, alt + f * b);
+      pm := pm + ss;
+      pv := pv + sv;
+      j := j + 1;
+    }
+    zeile := zeile + sz;
+    pu := pu + su;
+    i := i + 1;
+  }
+  return true;
+}
 
 // ── Kontraktion ──────────────────────────────────────────────────────────────
 //

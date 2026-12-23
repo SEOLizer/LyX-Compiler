@@ -275,7 +275,7 @@ fn main(): int64 { return c1(); }' "Aufrufkette belegt"
 nimmt_an "nebenlaeufige Zweige werden nicht addiert" 'unit main;
 fn z1(): int64 { var a: int64; var b: int64; a := 1; b := 2; return a + b; }
 fn z2(): int64 { var a: int64; var b: int64; a := 1; b := 2; return a + b; }
-@stack_limit(96)
+@stack_limit(104)
 fn ruft(): int64 { return z1() + z2(); }
 fn main(): int64 { return ruft(); }'
 

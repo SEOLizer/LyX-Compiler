@@ -181,5 +181,18 @@ n="$(printf '%s\n' "$out" | grep -c "#3399")"
 zeile="$(printf '%s\n' "$out" | grep "#3399" | sed -E 's#^warning\(line ([0-9]+)\):.*#\1#')"
 if [ "$n" = "1" ] && [ "$zeile" = "7" ]; then ok "methode_bereich_meldet_nur_300"; else no "methode_bereich_meldet_nur_300" "n=$n zeile=$zeile: $out"; fi
 
+# ---- #3823: toter @if-Zweig einer Unit darf beim Linten nichts im Hauptmodul treffen
+{ echo 'unit totu;'; echo '@if (1 == 0) {'
+  for i in $(seq 1 12); do echo "  pub fn tot$i(): int64 { var loc$i: int64 := $i; return 0; }"; done
+  echo '} @else {'; echo '  pub fn lebt(): int64 { return 2; }'; echo '}'; } > totu.lyx
+{ echo 'import totu;'
+  for i in $(seq 1 40); do echo "fn g_$i(x: int64): int64 { var y: int64 := x + $i; return y; }"; done
+  echo 'fn main(): int64 {'; echo '  var s: int64 := lebt();'
+  for i in $(seq 1 40); do echo "  s := s + g_$i(1);"; done
+  echo '  PrintInt(s); PrintLn(""c);'; echo '  return 0;'; echo '}'; } > totm.lyx
+( ulimit -v 8000000; "$LYXC" totm.lyx --std-path="$ROOT" -I . --lint -o totm >totm.log 2>&1 )
+out="$(./totm 2>&1)"
+if [ "$out" = "862" ]; then ok "toter_unit_zweig_linten_aendert_code_nicht"; else no "toter_unit_zweig_linten_aendert_code_nicht" "erwartet 862, bekommen $out"; fi
+
 echo "linter_reste_3443: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]

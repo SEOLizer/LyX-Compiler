@@ -76,8 +76,8 @@ sed 's/^/    /' "$TMP/aus.txt"
 [ "$RC" = 0 ] || bad "Lauf" "Exitcode $RC"
 alle="$(sed -n '/^lauf alle/,/^lauf nur384/p' "$TMP/aus.txt" | grep '^grp ' | cut -d' ' -f2 | tr '\n' ' ')"
 nur="$(sed -n '/^lauf nur384/,$p' "$TMP/aus.txt" | grep '^grp ' | cut -d' ' -f2 | tr '\n' ' ')"
-# Rangfolge: X25519 (29), P-256 (23), P-384 (24)
-[ "$alle" = "29 23 24 " ] && ok "ohne Einschraenkung: 29 23 24" || bad "Gruppenliste" "ist '$alle', soll '29 23 24 '"
+# Rangfolge: X25519MLKEM768 (4588, seit #3891), X25519 (29), P-256 (23), P-384 (24)
+[ "$alle" = "4588 29 23 24 " ] && ok "ohne Einschraenkung: 4588 29 23 24" || bad "Gruppenliste" "ist '$alle', soll '4588 29 23 24 '"
 [ "$nur" = "24 " ] && ok "nur P-384: genau 24" || bad "nur P-384" "ist '$nur', soll '24 '"
 echo; echo "Ergebnis: $P PASS, $F FAIL"
 [ "$F" = 0 ] || exit 1

@@ -48,11 +48,35 @@ Probe: Unit mit `@capabilities([fs.read, fs.write])`, Funktionen `nurLesen` und 
 
 Die Prüfung arbeitet also auf der Deklaration, nicht auf den erreichbaren Funktionen (Konzept 6.1a).
 
-### Argumente (offen, Rest von #3816)
+### Argumente (Stand #3890)
 
-Nur `path:` an den `fs.*`-Namen und `bus:` an I2C und SPI ändern das Erzeugnis.
-Die Argumente `host`, `port`, `pin`, `cs`, `vendor`, `product` und `process.exec(path:)` ändern nichts.
-Gemessen wurde mit je einem Wert; andere Werte sind nicht geprüft.
+Die Wirkung gilt nur für x86-64 Linux ohne `--capabilities=compat`.
+Jede nicht durchsetzbare Angabe meldet der Compiler beim Übersetzen.
+Angaben in importierten Units wirken nicht und werden gemeldet.
+Angaben an `extern fn` und an Methoden prüft der Compiler gar nicht; sie wirken nicht.
+Neben `fs.exec` bleibt Lesen trotz `fs.read(path:)` überall offen.
+Nachweis: `tests/capability_args_wirkung_3890_test.sh`.
+
+| Angabe | Wirkung | Grenze |
+|---|---|---|
+| `path:` an `fs.*` | Landlock-Regel je Pfad | `fs.perm`: keine Wirkung, Meldung |
+| `port:` an `network.tcp.connect`, `network.tcp.bind`, `network.udp.bind` | der Proxy prüft den Port vor `connect` und `bind` | `listen` ohne `bind` wählt einen freien Port |
+| `host:` an denselben drei Namen | der Proxy prüft ein IPv4-Literal oder ein IPv4-Netz | Rechnername und IPv6: keine Wirkung, Meldung; ein Port daneben gilt |
+| `port:`, `host:` an `network.udp.connect` | keine, Meldung | `sendto` mit Zieladresse ginge am Proxy vorbei |
+| `port:`, `host:` an `network.unix`, `network.raw` | keine, Meldung | |
+| `process.exec(path:)` | der Proxy startet nur genau diese Zeichenkette | absolut; kein Vergleich der Datei hinter dem Pfad; neben `fs.exec` umgehbar, Meldung |
+| `bus:`, `cs:` | wählen die Gerätedatei der Landlock-Regel | |
+| `pin:` | wählt nur `/dev/gpiochip0` oder `1`, Meldung | die Leitung steht hinter einem Zeiger im `ioctl` |
+| `vendor:`, `product:` | keine, Meldung | Landlock öffnet ganz `/dev/bus/usb` |
+
+Mehrere Angaben desselben Namens vereinigen sich.
+Eine Angabe ohne durchsetzbare Einschränkung hält das ganze Recht offen.
+Ist `network.tcp.connect` eingeschränkt, sperrt der Filter `MSG_FASTOPEN`.
+
+Landlock kann Ports seit ABI 4 beschränken (Messrechner: ABI 8), aber nur für TCP und ohne Adresse.
+Den Verbindungsaufbau führt der Proxy aus. Deshalb prüft der Proxy.
+
+Die `/`-Regel trägt neben einem `path:` nur noch die Rechte der `fs.*`-Namen ohne `path:`.
 
 ### Hardware-Regeln hängen am Gerät des Laufs
 
@@ -61,13 +85,13 @@ Fehlt das Gerät, entsteht keine Regel. Die Spalte nennt das für den Messrechne
 
 ### Weitere Beobachtungen
 
-- `hardware.gpio`, `.i2c`, `.spi` und `.usb` geben `ioctl` ohne Argumentfilter frei.
+- `hardware.gpio`, `.i2c`, `.spi` und `.usb` geben nur `ioctl` des eigenen Typs frei (`0xB4`, `0x07`, `0x6B`, `0x55`; #3890).
 - `fs.create` gab `open` und `openat` mit beliebigen Flags frei (behoben mit #3816: Schreibzugriff nur mit `fs.write`, Anlegen nur mit `fs.create`; `fs.read` lässt weder `O_CREAT` noch `O_TRUNC` zu).
-- Der Filter des Proxy-Kindprozesses ist für alle vier Netznamen mit Proxy gleich.
+- Der Filter des Proxy-Kindprozesses ist für alle vier Netznamen mit Proxy gleich. Mit `port:` oder `host:` kommt `getsockopt` hinzu.
 
 ## Gemessene Tabelle
 
-Erzeugt von `tools/cap_inventur.py tabelle` -- lyxc 1.3.11C, Quellstand 209fb308a, Kernel 7.0.0-48-generic.
+Erzeugt von `tools/cap_inventur.py tabelle` -- lyxc 1.3.11E, Quellstand 1df2070d0 mit den Änderungen aus #3890, Kernel 7.0.0-48-generic.
 
 Grundlinie `@capabilities([system.exit])`: 26 Syscalls erlaubt: write, mmap, munmap, brk, rt_sigaction, rt_sigreturn, getpid, exit, uname, getuid, getgid, geteuid, getegid, getppid, prctl, arch_prctl, gettid, futex, exit_group, prlimit64, getcpu, getrandom, futex_waitv, futex_wake, futex_wait, futex_requeue.
 Landlock der Grundlinie: handled=WRITE_FILE+READ_FILE, Regeln=-; lyxos-CAPS=0x0.
@@ -89,18 +113,18 @@ Landlock der Grundlinie: handled=WRITE_FILE+READ_FILE, Regeln=-; lyxos-CAPS=0x0.
 | 12 | `fs.exec` | - | execveat | /:EXECUTE+READ_FILE+READ_DIR | - | 0 (Warnung) | path: Landlock |
 | 13 | `memory.mmap` | - | mprotect, mremap, msync, mincore, madvise | - | - | 0 (Warnung) | - |
 | 14 | `memory.lock` | - | mlock, munlock, mlockall | - | - | 0 (Warnung) | - |
-| 15 | `network.tcp.bind` | - | read, close, accept, sendto, recvfrom, sendmsg, recvmsg, shutdown, listen, getsockname, getpeername, socketpair, setsockopt, getsockopt, accept4, recvmmsg, sendmmsg | - | ja | 0x4 | host: ohne Wirkung, port: ohne Wirkung |
-| 16 | `network.tcp.connect` | - | close, sendto, recvfrom, sendmsg, recvmsg, shutdown, getsockname, getpeername, socketpair, setsockopt, getsockopt, recvmmsg, sendmmsg | - | ja | 0x4 | host: ohne Wirkung, port: ohne Wirkung |
-| 17 | `network.udp.bind` | - | close, sendto, recvfrom, sendmsg, recvmsg, shutdown, getsockname, getpeername, socketpair, setsockopt, getsockopt, recvmmsg, sendmmsg | - | ja | 0x4 | host: ohne Wirkung, port: ohne Wirkung |
+| 15 | `network.tcp.bind` | - | read, close, accept, sendto, recvfrom, sendmsg, recvmsg, shutdown, listen, getsockname, getpeername, socketpair, setsockopt, getsockopt, accept4, recvmmsg, sendmmsg | - | ja | 0x4 | host: Proxy, port: Proxy |
+| 16 | `network.tcp.connect` | - | close, sendto, recvfrom, sendmsg, recvmsg, shutdown, getsockname, getpeername, socketpair, setsockopt, getsockopt, recvmmsg, sendmmsg | - | ja | 0x4 | host: Proxy, port: Proxy |
+| 17 | `network.udp.bind` | - | close, sendto, recvfrom, sendmsg, recvmsg, shutdown, getsockname, getpeername, socketpair, setsockopt, getsockopt, recvmmsg, sendmmsg | - | ja | 0x4 | host: Proxy, port: Proxy |
 | 18 | `network.udp.connect` | - | close, sendto, recvfrom, sendmsg, recvmsg, shutdown, getsockname, getpeername, socketpair, setsockopt, getsockopt, recvmmsg, sendmmsg | - | ja | 0x4 | host: ohne Wirkung, port: ohne Wirkung |
 | 19 | `network.unix` | - | close, socket [bedingt(arg0=0x1)], connect, accept, sendto, recvfrom, sendmsg, recvmsg, shutdown, bind, listen, getsockname, getpeername, socketpair, setsockopt, getsockopt, accept4, recvmmsg, sendmmsg | - | - | 0x4 | host: ohne Wirkung, port: ohne Wirkung |
 | 20 | `network.raw` | - | socket [bedingt(arg0=0x2&arg1=0x3 oder arg0=0x11&arg1=0x3)] | - | - | 0x4 | host: ohne Wirkung, port: ohne Wirkung |
-| 21 | `hardware.gpio` | - | ioctl | /dev/gpiochip0:(fehlt, keine Regel) | - | 0x100 | pin: ohne Wirkung |
-| 22 | `hardware.i2c` | - | ioctl | /dev/i2c-0:EXECUTE+WRITE_FILE+READ_FILE | - | 0x100 | bus: Landlock |
-| 23 | `hardware.spi` | - | ioctl | /dev/spidev0.0:(fehlt, keine Regel) | - | 0x100 | bus: Landlock, cs: ohne Wirkung |
-| 24 | `hardware.usb` | - | ioctl | /dev/bus/usb:EXECUTE+WRITE_FILE+READ_FILE+READ_DIR | - | 0x100 | vendor: ohne Wirkung, product: ohne Wirkung |
+| 21 | `hardware.gpio` | - | ioctl [bedingt(arg1=0xb400)] | /dev/gpiochip0:(fehlt, keine Regel) | - | 0x100 | pin: ohne Wirkung |
+| 22 | `hardware.i2c` | - | ioctl [bedingt(arg1=0x700)] | /dev/i2c-0:EXECUTE+WRITE_FILE+READ_FILE | - | 0x100 | bus: Landlock |
+| 23 | `hardware.spi` | - | ioctl [bedingt(arg1=0x6b00)] | /dev/spidev0.0:(fehlt, keine Regel) | - | 0x100 | bus: Landlock, cs: Landlock |
+| 24 | `hardware.usb` | - | ioctl [bedingt(arg1=0x5500)] | /dev/bus/usb:EXECUTE+WRITE_FILE+READ_FILE+READ_DIR | - | 0x100 | vendor: ohne Wirkung, product: ohne Wirkung |
 | 25 | `process.fork` | - | clone, fork, wait4 | - | - | 0x8 | - |
-| 26 | `process.exec` | - | close, sendmsg, recvmsg | - | ja | 0x8 | path: ohne Wirkung |
+| 26 | `process.exec` | - | close, sendmsg, recvmsg | - | ja | 0x8 | path: Proxy |
 | 27 | `process.signal` | - | rt_sigprocmask, kill, sigaltstack, tgkill | - | - | 0 (Warnung) | - |
 | 28 | `process.sched` | - | sched_yield, getpriority, setpriority, sched_setscheduler, sched_setaffinity, sched_getaffinity, sched_setattr | - | - | 0 (Warnung) | - |
 | 29 | `process.exit` | - | **nichts** | - | - | 0 (Warnung) | - |
@@ -135,8 +159,6 @@ Landlock der Grundlinie: handled=WRITE_FILE+READ_FILE, Regeln=-; lyxos-CAPS=0x0.
 
 | Art | Name | Befund |
 |---|---|---|
-
-Keine Abweichung zwischen den Aufzaehlungen (Stand #3818); `cap_inventur_bekannt.txt` ist leer.
 
 Die Spalte „lyxos CAPS“ zeigt `0 (Warnung)`, wenn der Compiler eine Meldung ausgibt.
 LyxOS selbst wurde nicht gestartet; gemessen ist nur das Feld im Erzeugnis.

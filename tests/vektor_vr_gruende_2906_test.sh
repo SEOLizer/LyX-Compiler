@@ -32,6 +32,9 @@ mach() { # $1 = Name, $2 = Schleife
   cat > "$TMP/$1.lyx" <<EOT
 import std.io;
 
+var gs: int64 := 0;
+var gi: int64 := 0;
+
 fn hilf(x: int64): int64 { return x + 1; }
 
 fn main(): int64 {
@@ -100,6 +103,28 @@ pruefe helfer_breit VR_PEEK_WIDTH_NOT_FACTOR '  while (i < n) { var o: int64 := 
 pruefe summe_aufruf VR_SUM_NOT_BINOP       '  while (i < n) { s := peek8(a + i); i := i + 1; }'
 pruefe schritt_konst VR_STEP_NOT_BINOP     '  while (i < n) { s := s + peek8(a + i); i := 5; }'
 pruefe basis_i      VR_BASE_NOT_LOCAL_PLUS_I '  while (i < n) { s := s + peek8(i); i := i + 1; }'
+
+# #3895: die uebrigen erreichbaren Gruende
+pruefe sammler_global VR_ACC_NOT_LOCAL      '  while (i < n) { gs := gs + peek8(a + i); i := i + 1; }'
+pruefe basis_zaehler  VR_BASE_IS_COUNTER    '  while (i < n) { s := s + peek8(i + i); i := i + 1; }'
+pruefe zaehler_global VR_COUNTER_NOT_LOCAL  '  while (gi < n) { s := s + peek8(a + gi); gi := gi + 1; }'
+pruefe helfer_n       VR_HELPER_NAME_IS_BOUND   '  while (i < n) { var n: int64 := i * 1; s := s + peek8(a + n); i := i + 1; }'
+pruefe helfer_i       VR_HELPER_NAME_IS_COUNTER '  while (i < n) { var i: int64 := i * 1; s := s + peek8(a + i); i := i + 1; }'
+# VR_COND_NOT_BINOP und VR_DEBUG_MODE stehen OHNE Ortsangabe im Profil (die stdlib liefert
+# selbst welche): darum gegen ein Programm ohne die Schleife gezaehlt.
+zahl() { # $1 = Grund, $2 = Vorspann, $3 = Rumpf
+  printf '%bimport std.io;\nfn main(): int64 { var a: int64 := alloc(64); var n: int64 := 4; var i: int64 := 0; var s: int64 := 0; %s return 0; }\n' "$2" "$3" > "$TMP/z.lyx"
+  (cd "$TMP" && "$LYXC" --std-path="$ROOT" --compile-profile --compile-profile-level=detailed z.lyx -o z >z.log 2>&1) || { echo BAUFEHLER; return; }
+  grep -o "$1\"" "$TMP/z.lyxc-profile.json" | wc -l
+}
+ohne="$(zahl VR_COND_NOT_BINOP "" "")"; mit="$(zahl VR_COND_NOT_BINOP "" "var w: bool := false; while (w) { i := i + 1; }")"
+[ "$mit" -gt "$ohne" ] 2>/dev/null && ok "bed_name -> VR_COND_NOT_BINOP" || no "bed_name" "ohne=$ohne mit=$mit"
+ohne="$(zahl VR_DEBUG_MODE "" "while (i < n) { s := s + peek8(a + i); i := i + 1; }")"
+mit="$(zahl VR_DEBUG_MODE '@debug_info(true)\n' "while (i < n) { s := s + peek8(a + i); i := i + 1; }")"
+[ "$ohne" = 0 ] && [ "$mit" -gt 0 ] 2>/dev/null && ok "debug_info -> VR_DEBUG_MODE" || no "debug_info" "ohne=$ohne mit=$mit"
+# Ohne Probe: VR_BODY_NOT_BLOCK (der Parser verlangt `{`), VR_PEEK_ARGS_NOT_ONE (sema weist
+# `peek8(a, i)` ab), VR_HELPER_NAME_EMPTY, VR_MASKED_OPERAND_MISSING, VR_SUM_RIGHT_MISSING
+# (Abwehr gegen Baeume, die der Parser nicht erzeugt).
 
 # Gegenfall: wird vektorisiert -> applied, und KEIN VR_-Ablehnungsgrund
 mach positiv '  while (i < n) { s := s + peek8(a + i); i := i + 1; }'

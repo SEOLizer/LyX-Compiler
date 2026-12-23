@@ -167,10 +167,55 @@ fn main(): int64 {
   P("vzFalsch"c, tv.vergleiche(m, TV_P_STAERKE, "f"c, a, 2, b, 2));
   P("vzGleich"c, tv.vergleiche(m, TV_P_STAERKE, "f"c, a, 2, a, 2));
 
-  // 17: nicht modellierter Opcode (indirekter Aufruf): 2, nie 0
-  I(a, 0, IRO_CALL_INDIRECT, 23, 8, 24, 0);
+  // 17: nicht modellierter Opcode (@-Adresse eines Slots): 2, nie 0
+  I(a, 0, IRO_LOAD_LOCAL_ADDR, 23, 8, N, 0);
   P("unmodelliert"c, tv.vergleiche(m, TV_P_TOT, "f"c, a, 1, a, 1));
-  P("histogramm85"c, peek64(tv.hist + IRO_CALL_INDIRECT * 8));
+  P("histogramm63"c, peek64(tv.hist + IRO_LOAD_LOCAL_ADDR * 8));
+
+  // 18-22: #3875 Builtin-Argumente. Arg-Slots 0 und 1 (Stelligkeit 2 = immFloat 3):
+  // gleiche Id und Reihenfolge, aber geaendertes oder vertauschtes Argument.
+  I(a, 0, IRO_CONST_INT, 0, N, N, 11);
+  I(a, 1, IRO_CONST_INT, 1, N, N, 22);
+  I(a, 2, IRO_CALL_BUILTIN, 20, N, N, 7);
+  poke64(a + 2 * 80 + 48, 3);
+  memcpy(b, a, 3 * 80);
+  P("bltGleich"c, tv.vergleiche(m, TV_P_GVN, "f"c, a, 3, b, 3));
+  I(b, 1, IRO_CONST_INT, 1, N, N, 23);
+  P("bltArgAnders"c, tv.vergleiche(m, TV_P_GVN, "f"c, a, 3, b, 3));
+  I(b, 0, IRO_CONST_INT, 0, N, N, 22);
+  I(b, 1, IRO_CONST_INT, 1, N, N, 11);
+  P("bltArgTausch"c, tv.vergleiche(m, TV_P_GVN, "f"c, a, 3, b, 3));
+  // Ein Slot AUSSERHALB der Stelligkeit darf nicht mitzaehlen (tote Nachbarn)
+  I(a, 0, IRO_CONST_INT, 2, N, N, 1);
+  I(a, 1, IRO_CALL_BUILTIN, 20, N, N, 7);
+  poke64(a + 80 + 48, 3);
+  memcpy(b, a, 2 * 80);
+  I(b, 0, IRO_CONST_INT, 2, N, N, 2);
+  P("bltNachbar"c, tv.vergleiche(m, TV_P_TOT, "f"c, a, 2, b, 2));
+  I(a, 1, IRO_CALL_BUILTIN, 20, N, N, 999);   // unbekannte Id, keine Stelligkeit
+  P("bltOhne"c, tv.vergleiche(m, TV_P_TOT, "f"c, a, 2, a, 2));
+
+  // 23-26: indirekter Aufruf, Wandlungen, throw
+  I(a, 0, IRO_CALL_INDIRECT, 23, 8, 24, 1);
+  I(b, 0, IRO_CALL_INDIRECT, 23, 9, 24, 1);
+  P("indGleich"c, tv.vergleiche(m, TV_P_GVN, "f"c, a, 1, a, 1));
+  P("indZiel"c, tv.vergleiche(m, TV_P_GVN, "f"c, a, 1, b, 1));
+  I(a, 0, IRO_CONST_INT, 20, N, N, 7);
+  I(a, 1, IRO_ITOF, 21, 20, N, 0);
+  I(a, 2, IRO_FTOI, 0, 21, N, 0);
+  I(b, 0, IRO_CONST_INT, 0, N, N, 7);
+  P("wandlung"c, tv.vergleiche(m, TV_P_SCCP, "f"c, a, 3, b, 1));
+  I(a, 0, IRO_THROW, N, 8, N, 0);
+  I(b, 0, IRO_CONST_INT, 0, N, N, 0);
+  P("throwWeg"c, tv.vergleiche(m, TV_P_TOT, "f"c, a, 1, b, 1));
+
+  // 27: PrintStr (Id 1) liest die Laenge in Slot 1 -- auch die wird verglichen
+  I(a, 0, IRO_CONST_INT, 0, N, N, 11);
+  I(a, 1, IRO_CONST_INT, 1, N, N, 3);
+  I(a, 2, IRO_CALL_BUILTIN, 20, N, N, 1);
+  memcpy(b, a, 3 * 80);
+  I(b, 1, IRO_CONST_INT, 1, N, N, 4);
+  P("druckLaenge"c, tv.vergleiche(m, TV_P_GVN, "f"c, a, 3, b, 3));
   return 0;
 }
 EOF
@@ -202,7 +247,17 @@ else
   chk vzFalsch 1 "vorzeichenlos gegen vorzeichenbehaftet wird gemeldet"
   chk vzGleich 0 "identische Strome werden durchgelassen"
   chk unmodelliert 2 "nicht modellierter Opcode ergibt 'nicht geprueft' (2), nie 0"
-  chk histogramm85 1 "der nicht modellierte Opcode steht im Histogramm"
+  chk histogramm63 1 "der nicht modellierte Opcode steht im Histogramm"
+  chk bltGleich 0 "gleiche Builtin-Argumente werden durchgelassen (#3875)"
+  chk bltArgAnders 1 "geaendertes Builtin-Argument bei gleicher Id wird gemeldet (#3875)"
+  chk bltArgTausch 1 "vertauschte Builtin-Argumente werden gemeldet (#3875)"
+  chk bltNachbar 0 "Slot ausserhalb der Stelligkeit zaehlt nicht"
+  chk bltOhne 2 "Builtin ohne Stelligkeit ergibt 'nicht geprueft', nie 0"
+  chk indGleich 0 "indirekter Aufruf wird verglichen"
+  chk indZiel 1 "geaendertes Ziel eines indirekten Aufrufs wird gemeldet"
+  chk wandlung 0 "ITOF/FTOI sind modelliert"
+  chk throwWeg 1 "entferntes throw wird gemeldet"
+  chk druckLaenge 1 "geaenderte Laenge von PrintStr (Slot 1) wird gemeldet"
   # Die Meldung nennt Pass, Funktion, Eingabe und beide Seiten
   if grep -a -q "^tv: GEGENBEISPIEL Pass=strengthReduction Funktion=f" "$TMP/u.out" \
      && grep -a -q "^tv:   Eingabe t8 = " "$TMP/u.out" \
@@ -213,6 +268,17 @@ else
   if grep -a -q "Abbruch(2" "$TMP/u.out"; then ok "A: das entfernte Laden wird als Abbruch der Vorher-Seite gezeigt"
   else no "A: Abbruch" "keine Zeile Abbruch(2 ..."; fi
 fi
+
+# #3875: jede IRO_-Konstante ist modelliert oder hier benannt. Ein neuer Opcode
+# macht diese Zeile rot, bis er modelliert oder bewusst aufgenommen ist.
+UNMOD="IRO_ASM IRO_CALL_EXTERN IRO_F32_ZU_F64 IRO_F64_ZU_F32 IRO_FSQRT IRO_LOAD_ERRVAL IRO_LOAD_LOCAL_ADDR IRO_PROFILE_ENTER IRO_PROFILE_LEAVE IRO_PROFILE_REPORT IRO_SIMD_ADD IRO_SIMD_AND IRO_SIMD_CMP_EQ IRO_SIMD_CMP_GE IRO_SIMD_CMP_GT IRO_SIMD_CMP_LE IRO_SIMD_CMP_LT IRO_SIMD_CMP_NE IRO_SIMD_DIV IRO_SIMD_LOAD_ELEM IRO_SIMD_MUL IRO_SIMD_NEG IRO_SIMD_NEW IRO_SIMD_OR IRO_SIMD_STORE_ELEM IRO_SIMD_SUB IRO_SIMD_XOR"
+NAMEN="$(grep -oE '^pub con IRO_[A-Z0-9_]+' "$ROOT/src/ir.lyx" | awk '{print $3}')"
+{ printf 'unit main;\nimport src.ir;\nimport src.ir_tv;\nfn main(): int64 {\n  var tv: IrTv := new IrTv();\n  tv.init();\n'
+  for N in $NAMEN; do printf '  if !tv._opOk(%s) { PrintStr("%s\\n"c); }\n' "$N" "$N"; done
+  printf '  return 0;\n}\n'; } > "$TMP/op.lyx"
+( cd "$ROOT" && "$LYXC" "$TMP/op.lyx" -o "$TMP/op" > "$TMP/op.log" 2>&1 )
+g="$([ -x "$TMP/op" ] && ( ulimit -v 8000000; "$TMP/op" ) | LC_ALL=C sort | tr '\n' ' ')"
+[ "$g" = "$UNMOD " ] && ok "A: nicht modellierte Opcodes = die benannte Liste" || no "A: Opcode-Liste" "ist: ${g:-baut nicht: $(tail -3 "$TMP/op.log")}"
 
 # ---------------------------------------------------------------- Teil B
 # bauv NAME QUELLE ZIEL -> $TMP/NAME.ZIEL.log (Ausgabe), rc in $TMP/NAME.ZIEL.rc
@@ -267,6 +333,16 @@ for Z in arm64 riscv64; do
   if [ "${u:-0}" -ge 1 ] && [ "${gp:-1}" = 0 ] && grep -a -q 'nicht modellierter Opcode 63 (irLoadLocalAddr)' "$TMP/p_adresse.$Z.log"; then
     ok "B: $Z @-Adresse: gezaehlt als nicht modelliert (Opcode 63), nicht als geprueft"
   else no "B: $Z @-Adresse" "nicht modelliert=$u, geprueft=$gp: $(grep -a 'strengthReduction\|Opcode' "$TMP/p_adresse.$Z.log" | head -3)"; fi
+done
+
+# #3875: ein echtes Programm -- der Helfer StrConcat unter PrintStr, PrintLn
+# samt Zeilenumbruch, peek/poke: alle Builtins haben eine Stelligkeit
+beide p_blt 'unit main;
+fn f(s: pchar, p: int64): int64 { PrintStr(s + "x"); PrintLn(1); poke64(p, 2); PrintInt(peek64(p)); return 0; }
+fn main(): int64 { var p: int64 := mmap(0, 4096, 3, 34, 0 - 1, 0); return f("a"c, p); }'
+for Z in arm64 riscv64; do
+  g="$(grep -a 'ohne Stelligkeit:' "$TMP/p_blt.$Z.log" | awk -F': ' '{print $NF}')"
+  [ "$(cat "$TMP/p_blt.$Z.rc")" = 0 ] && [ "$g" = 0 ] && ok "B: $Z jeder Builtin-Aufruf hat eine Stelligkeit" || no "B: $Z Stelligkeit" "rc=$(cat "$TMP/p_blt.$Z.rc") ohne=$g"
 done
 
 # x86-64: Diagnoseweg ueber die IR (das Erzeugnis entsteht dort ohne Stage 6)

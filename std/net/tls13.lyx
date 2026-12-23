@@ -88,6 +88,7 @@ import std.crypto.chacha20poly1305;
 import std.crypto.x25519;
 import std.crypto.pqc.mlkem;
 import std.crypto.pqc.mldsa;
+import std.crypto.pqc.slhdsa;
 import std.crypto.ec;
 import std.crypto.rand;
 import std.crypto.ct;
@@ -402,6 +403,7 @@ con S_TKPSK:  int64 := 3200;     // 64 Byte PSK aus dem Ticket (Server)
 con S_TKSUITE: int64 := 3264;    // 8 Byte Suite aus dem Ticket
 con S_TKHL:   int64 := 3272;     // 8 Byte Hashlaenge aus dem Ticket
 con S_TKNONCE: int64 := 3280;    // 8 Byte ticket_nonce
+con S_SIGCFG: int64 := 3296;     // 16 Schemata je int64 (#3891), bis 3424
 
 // Alles, was mit der Breite der Kurve oder des Hashes waechst, steht hier am
 // Ende und ist nach der GROESSTEN bemessenen Kombination ausgelegt
@@ -2151,17 +2153,10 @@ fn clientHelloBauen(c: int64, zweites: bool): int64 {
     // hinein, was die Pruefung unten auch kann.
     // Die LISTE ist die eigene Vorliebe und bleibt hier; die Byte schreibt
     // std.net.tls_kern. Sechs Schemata, je ein int64 im Kratzbereich.
-    var sl: int64 := pScr(c) + S_SIGLIST;
-    poke64(sl,      0x0403);     // ecdsa_secp256r1_sha256
-    poke64(sl +  8, 0x0503);     // ecdsa_secp384r1_sha384
-    poke64(sl + 16, 0x0804);     // rsa_pss_rsae_sha256
-    poke64(sl + 24, 0x0805);     // rsa_pss_rsae_sha384
-    poke64(sl + 32, 0x0806);     // rsa_pss_rsae_sha512
-    poke64(sl + 40, 0x0807);     // ed25519
-    poke64(sl + 48, 0x0905);     // mldsa65
-    poke64(sl + 56, 0x0906);     // mldsa87
-    poke64(sl + 64, 0x0904);     // mldsa44
-    p := TkExtSigAlgs(buf, p, sl, 9);
+    // #3891: eigene Rangfolge oder die Vorgabe.
+    var sl: int64 := pScr(c) + S_SIGCFG;
+    var slN: int64 := sigListe(cfg, sl);
+    p := TkExtSigAlgs(buf, p, sl, slN);
     // #2579: status_request (RFC 6066 Paragraph 8, Typ 5). NUR wenn die
     // Vorgabe das Pruefen ueberhaupt will -- eine Erweiterung anzubieten und
     // die Antwort dann wegzuwerfen waere eine Zusage ohne Deckung, und die
@@ -2382,6 +2377,12 @@ fn eeSenden(c: int64): int64 {
     // Feld fuer "abgelehnt": fehlt die Erweiterung, sind die fruehen Daten
     // abgelehnt.
     if (peek64(c + V_EDZUSTAND) == 2) { p := TkExtEarlyLeer(buf, p); }
+    var quic: int64 := peek64(c + V_QUIC);
+    if (quic != 0) {
+        p := w16(buf, p, EXT_QUIC_TP);
+        p := w16(buf, p, peek64(quic + Q_TPLEN));
+        p := wBytes(buf, p, peek64(quic + Q_TP), peek64(quic + Q_TPLEN));
+    }
     w16(buf, extLenPos, p - extStart);
     return hsSenden(c, HS_EE, buf, p);
 }
@@ -2393,18 +2394,21 @@ fn certRequestSenden(c: int64): int64 {
     var extLenPos: int64 := p;
     p += 2;
     var extStart: int64 := p;
-    // signature_algorithms ist Pflicht in CertificateRequest (§4.3.2)
-    p := w16(buf, p, 13); p := w16(buf, p, 20);
-    p := w16(buf, p, 18);
-    p := w16(buf, p, 0x0905);
-    p := w16(buf, p, 0x0906);
-    p := w16(buf, p, 0x0904);
-    p := w16(buf, p, 0x0403);
-    p := w16(buf, p, 0x0503);
-    p := w16(buf, p, 0x0804);
-    p := w16(buf, p, 0x0805);
-    p := w16(buf, p, 0x0806);
-    p := w16(buf, p, 0x0807);
+    // signature_algorithms ist Pflicht in CertificateRequest (§4.3.2).
+    // #3891: eigene Rangfolge; ohne sie die Vorgabe mit ML-DSA zuerst.
+    var cfg: int64 := peek64(c + V_CFG);
+    var sl: int64 := pScr(c) + S_SIGCFG;
+    var slN: int64 := 0;
+    if (TlsCfgSigN(cfg) > 0) {
+        slN := sigListe(cfg, sl);
+    } else {
+        poke64(sl, 0x0905);      poke64(sl + 8, 0x0906);  poke64(sl + 16, 0x0904);
+        poke64(sl + 24, 0x0911); poke64(sl + 32, 0x0403); poke64(sl + 40, 0x0503);
+        poke64(sl + 48, 0x0804); poke64(sl + 56, 0x0805); poke64(sl + 64, 0x0806);
+        poke64(sl + 72, 0x0807);
+        slN := 10;
+    }
+    p := TkExtSigAlgs(buf, p, sl, slN);
     w16(buf, extLenPos, p - extStart);
     return hsSenden(c, HS_CERT_REQUEST, buf, p);
 }
@@ -2611,6 +2615,7 @@ fn eigeneSchluesselart(c: int64): int64 {
     if (RsaPrivAusPkcs8(der, len, pRsa(c))) { return 3; }
     if (RsaPrivAusPkcs1(der, len, pRsa(c))) { return 3; }
     if (Ed25519PrivAusPkcs8(der, len, pScr(c) + S_SEED)) { return 4; }
+    if (PkeyLiesSlhdsa128s(der, len, 0)) { return 11; }
     var stufe: int64 := PkeyLiesMldsa(der, len, 0);
     if (stufe == 44) { return 8; }
     if (stufe == 65) { return 9; }
@@ -2640,7 +2645,36 @@ fn eigeneSchemata(art: int64, out: int64): int64 {
     if (art == 4) { poke64(out, 0x0807); return 1; }
     // ML-DSA: die Art ist die Schluesselart aus std.crypto.x509 (8..10).
     if (art >= 8 && art <= 10) { poke64(out, 0x0904 + art - 8); return 1; }
+    if (art == 11) { poke64(out, 0x0911); return 1; }       // SLH-DSA-SHA2-128s
     return 0;
+}
+
+// #3891: die Liste, die wir anbieten: eigene Rangfolge des Betreibers, sonst
+// die Vorgabe. Liefert die Anzahl (hoechstens 16).
+fn sigListe(cfg: int64, out: int64): int64 {
+    var n: int64 := TlsCfgSigN(cfg);
+    var i: int64 := 0;
+    if (n > 0) {
+        while (i < n) { poke64(out + i * 8, TlsCfgSigEintrag(cfg, i)); i += 1; }
+        return n;
+    }
+    poke64(out,      0x0403); poke64(out +  8, 0x0503); poke64(out + 16, 0x0804);
+    poke64(out + 24, 0x0805); poke64(out + 32, 0x0806); poke64(out + 40, 0x0807);
+    poke64(out + 48, 0x0905); poke64(out + 56, 0x0906); poke64(out + 64, 0x0904);
+    poke64(out + 72, 0x0911);
+    return 10;
+}
+
+// Kann unser Schluessel der Art `art` das Schema `sch`?
+fn kannSchema(c: int64, art: int64, sch: int64): bool {
+    var kand: int64 := pScr(c) + S_WUNSCH;
+    var n: int64 := eigeneSchemata(art, kand);
+    var i: int64 := 0;
+    while (i < n) {
+        if (peek64(kand + i * 8) == sch) { return true; }
+        i += 1;
+    }
+    return false;
 }
 
 // Steht `schema` in der signature_algorithms-Liste des ClientHello?
@@ -2662,18 +2696,20 @@ fn clientBietetSchema(liste: int64, listeLen: int64, schema: int64): bool {
 fn schemaWaehlen(c: int64, liste: int64, listeLen: int64): int64 {
     var art: int64 := eigeneSchluesselart(c);
     if (art == 0) { return E_KONFIG; }
-    var kand: int64 := pScr(c) + S_WUNSCH;
-    var n: int64 := eigeneSchemata(art, kand);
+    if (listeLen <= 0) {
+        // Ohne die Erweiterung gibt es in TLS 1.3 keinen Handschlag
+        // (RFC 8446 §9.2: signature_algorithms ist Pflicht, wenn der
+        // Server ein Zertifikat sendet).
+        return E_UNTERSTUETZT;
+    }
+    // #3891: in UNSERER Rangfolge das erste Verfahren, das der Schluessel
+    // kann und die Gegenseite nennt.
+    var sl: int64 := pScr(c) + S_SIGCFG;
+    var n: int64 := sigListe(peek64(c + V_CFG), sl);
     var i: int64 := 0;
     while (i < n) {
-        var sch: int64 := peek64(kand + i * 8);
-        if (listeLen <= 0) {
-            // Ohne die Erweiterung gibt es in TLS 1.3 keinen Handschlag
-            // (RFC 8446 §9.2: signature_algorithms ist Pflicht, wenn der
-            // Server ein Zertifikat sendet).
-            return E_UNTERSTUETZT;
-        }
-        if (clientBietetSchema(liste, listeLen, sch)) {
+        var sch: int64 := peek64(sl + i * 8);
+        if (kannSchema(c, art, sch) && clientBietetSchema(liste, listeLen, sch)) {
             poke64(c + V_SIGALG, sch);
             return 0;
         }
@@ -2759,8 +2795,32 @@ fn certVerifySenden(c: int64, serverRolle: bool): int64 {
         return hsSenden(c, HS_CERT_VERIFY, mb, p3);
     }
 
+    // SLH-DSA (draft-reddy-tls-slhdsa): rein, leerer Kontext, hedged.
+    if (art == 11) {
+        var skS: int64 := alloc(SLH_128S_SK);
+        var sigS: int64 := alloc(SLH_128S_SIG);
+        var ps: int64 := alloc(SLH_PS);
+        var rnd: int64 := alloc(16);
+        SLHParams128s(ps);
+        var nS: int64 := 0;
+        if (PkeyLiesSlhdsa128s(aktKey(c), aktKeyLen(c), skS)
+            && RandBytesExact(rnd, 16) == 16) {
+            nS := SLHDSASignCtx(ps, skS, inhalt, len, 0, 0, rnd, sigS);
+        }
+        SecureZero(skS, SLH_128S_SK);
+        free(skS, SLH_128S_SK);
+        free(ps, SLH_PS);
+        free(rnd, 16);
+        var mbS: int64 := pMsg(c) + 4096;
+        var pS: int64 := 0;
+        if (nS == SLH_128S_SIG) { pS := TkCvRumpf(mbS, 0, schema, sigS, nS); }
+        free(sigS, SLH_128S_SIG);
+        if (nS != SLH_128S_SIG) { return E_SIGNATUR; }
+        return hsSenden(c, HS_CERT_VERIFY, mbS, pS);
+    }
+
     // ML-DSA (draft-ietf-tls-mldsa): rein, leerer Kontext.
-    if (art >= 8) {
+    if (art >= 8 && art <= 10) {
         var sk: int64 := alloc(MLDSA87_SK);
         var sigM: int64 := alloc(MLDSA87_SIG);
         var stufe: int64 := PkeyLiesMldsa(aktKey(c), aktKeyLen(c), sk);
@@ -2776,6 +2836,7 @@ fn certVerifySenden(c: int64, serverRolle: bool): int64 {
         return hsSenden(c, HS_CERT_VERIFY, mbM, pM);
     }
 
+    if (art != 4) { return E_KONFIG; }
     // Ed25519 signiert den Inhalt selbst, ohne Vorhash.
     var seed: int64 := scr + S_SEED;
     Ed25519Sign(seed, inhalt, len, sigBuf);
@@ -3207,6 +3268,19 @@ fn clientHelloLesen(c: int64, pos: int64, len: int64): int64 {
             }
         }
     }
+
+    // QUIC-Server (#3891): die Transportparameter des Clients uebernehmen;
+    // ohne sie oder ohne gemeinsames ALPN keine Verbindung (RFC 9001 8).
+    var qe: int64 := peek64(c + V_QUIC);
+    if (qe != 0) {
+        var tpp: int64 := extSuchen(pos, p, len - p, EXT_QUIC_TP, el);
+        if (tpp < 0) { alertSenden(c, 2, 109); return E_FORMAT; }
+        if (peek64(el) > peek64(qe + Q_PEERCAP)) { return E_PUFFER; }
+        var z3: int64 := 0;
+        while (z3 < peek64(el)) { poke8(peek64(qe + Q_PEER) + z3, peek8(tpp + z3)); z3 += 1; }
+        poke64(qe + Q_PEERLEN, peek64(el));
+        if (peek64(c + V_ALPNSELLEN) == 0) { alertSenden(c, 2, 120); return E_ABLAUF; }
+    }
     return 0;
 }
 
@@ -3369,6 +3443,8 @@ fn certVerifyLesen(c: int64, pos: int64, len: int64, gegenseiteIstServer: bool):
     var sigLen: int64 := r16(pos, 2);
     if (4 + sigLen > len) { return E_FORMAT; }
     var sig: int64 := pos + 4;
+    // #3891: ausserhalb der eigenen Liste wird abgewiesen.
+    if (!TlsCfgSchemaErlaubt(peek64(c + V_CFG), schema)) { return E_UNTERSTUETZT; }
 
     var satz: int64 := peek64(c + V_PEERCERT);
     if (peek64(c + V_PEERCERTOK) == 0) { return E_ABLAUF; }
@@ -3439,6 +3515,17 @@ fn certVerifyLesen(c: int64, pos: int64, len: int64, gegenseiteIstServer: bool):
         if (schema == 0x0906) { stufe := 87; pkSoll := MLDSA87_PK; }
         if (kLen != pkSoll) { return E_UNTERSTUETZT; }
         if (MLDSAVerify(kPos, stufe, inhalt, l, sig, sigLen) != 1) { return E_SIGNATUR; }
+        return 0;
+    }
+
+    if (schema == 0x0911) {
+        if (keyAlg != 11 || kLen != SLH_128S_PK) { return E_UNTERSTUETZT; }
+        if (sigLen != SLH_128S_SIG) { return E_SIGNATUR; }
+        var psV: int64 := alloc(SLH_PS);
+        SLHParams128s(psV);
+        var okV: int64 := SLHDSAVerifyCtx(psV, kPos, inhalt, l, 0, 0, sig, sigLen);
+        free(psV, SLH_PS);
+        if (okV != 1) { return E_SIGNATUR; }
         return 0;
     }
 
@@ -3847,6 +3934,25 @@ fn clientHandschlag(c: int64): int64 {
         } else {
         if (typ == HS_CERT_REQUEST) {
             poke64(c + V_CERTREQ, 1);
+            // #3891: die Liste des Servers bestimmt, womit wir signieren
+            // duerfen. Ohne gemeinsames Verfahren bleibt V_SIGALG 0 und wir
+            // antworten mit leerem Certificate (§4.4.2.3).
+            poke64(c + V_SIGALG, 0);
+            if (len >= 3) {
+                var ctxL: int64 := peek8(pos) & 0xFF;
+                var el: int64 := pScr(c) + S_EL;
+                if (3 + ctxL <= len) {
+                    // TkExtSuchen: pos AUF dem Laengenfeld der Erweiterungen.
+                    var sa: int64 := extSuchen(pos, 1 + ctxL, len - 1 - ctxL, 13, el);
+                    if (sa >= 0 && peek64(el) >= 2) {
+                        var saL: int64 := r16(sa, 0);
+                        if (saL + 2 <= peek64(el)
+                            && TlsCfgCert(cfg) != 0 && TlsCfgCertN(cfg) > 0) {
+                            schemaWaehlen(c, sa + 2, saL);
+                        }
+                    }
+                }
+            }
             hsVerbrauchen(c, len, true);
         } else {
         if (typ == HS_CERT) {
@@ -3892,7 +3998,8 @@ fn clientHandschlag(c: int64): int64 {
             }
 
             if (peek64(c + V_CERTREQ) != 0) {
-                if (TlsCfgCert(cfg) != 0 && TlsCfgCertN(cfg) > 0) {
+                if (TlsCfgCert(cfg) != 0 && TlsCfgCertN(cfg) > 0
+                    && peek64(c + V_SIGALG) != 0) {
                     var rc4: int64 := certSenden(c);
                     if (rc4 == 0) { rc4 := certVerifySenden(c, false); }
                     if (rc4 != 0) { return fehlerSetzen(c, rc4); }
@@ -4607,7 +4714,8 @@ pub fn TlsSchliessen(c: int64): void {
 
 // Vor dem ersten TlsSchritt. `tp` muss so lange leben wie die Verbindung.
 pub fn TlsQuicEin(c: int64, tp: int64, tpLen: int64, peer: int64, peerCap: int64): bool {
-    if (peek64(c + V_ZUSTAND) != Z_START || peek64(c + V_QUIC) != 0) { return false; }
+    var z0: int64 := peek64(c + V_ZUSTAND);
+    if ((z0 != Z_START && z0 != Z_WARTE_CH) || peek64(c + V_QUIC) != 0) { return false; }
     if (!TlsCfgErlaubt13(peek64(c + V_CFG))) { return false; }
     var q: int64 := alloc(Q_GROESSE);
     if (q == 0) { return false; }

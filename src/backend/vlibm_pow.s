@@ -3,10 +3,11 @@
 // die beiden muessen bitgleich bleiben, tests/vlibm_2901_stufe3_test.sh): frexp ueber die Bits
 // (wie vlibm_log.s), log x als hi + lo (atanh-Reihe, _prodFehler nach Dekker/Veltkamp),
 // ph = y*hi', pl = y*lo' + Fehler, exp(ph) wie vlibm_exp.s, Ergebnis t + t*pl.
-// Gerechnet wird nur, wenn BEIDE Lanes erfuellen: x normal, > 0, x != 1, x != 2, |y| <= 1e9,
-// NICHT (|y| <= 64 und y ganzzahlig) [die Ganzzahlpotenzen rechnet lmPow ueber _powExakt],
-// 2^-52 <= |y log x| <= 708.4. Alles andere (NaN, Inf, 0, negatives x, Subnormale, Ueber-/
-// Unterlauf, ganzzahlige y) haelt vor dem Paar an; dieses Paar rechnet lmPow.
+// Der Hauptweg rechnet, wenn BEIDE Lanes erfuellen: x normal, > 0, x != 1, |y| <= 1e9,
+// NICHT (y ganzzahlig und (|y| <= 64 oder x == 2)), 2^-52 <= |y log x| <= 708.4. Sind BEIDE y ganzzahlig
+// in [-64, 64] (x > 0 normal), rechnet L_int wie _powExakt (#3866). Alles andere (NaN, Inf,
+// 0, negatives x, Subnormale, Ueber-/Unterlauf, gemischte Paare, ungenaue Ganzzahlpotenz)
+// haelt vor dem Paar an; dieses Paar rechnet lmPow.
 // ABI (vier Argumente): rdi = x-Feld, rsi = y-Feld, rdx = aus, rcx = n;
 // rax = Zahl der gerechneten Elemente (gerade). Nur rax, r8, xmm0..xmm7 und 528 Byte Stapel
 // (Zwischenwerte; alle Zugriffe unausgerichtet). Kein ret. Nach jeder Aenderung: bash tools/gen_vlibm_kern.sh
@@ -17,8 +18,8 @@ L_top:
     lea r8, [rax+2]
     cmp r8, rcx
     jg L_done
-    // Pruefung je Lane: x normal und > 0, x != 1, x != 2; |y| <= 1e9; NICHT (|y| <= 64 und y ganzzahlig)
-    // (die ganzzahligen Potenzen nimmt lmPow ueber _powExakt/y == 2/a == 2 -- die rechnet die skalare Fassung)
+    // Pruefung je Lane: x normal und > 0, x != 1; |y| <= 1e9; NICHT (y ganzzahlig und (|y| <= 64 oder x == 2))
+    // (die ganzzahligen Potenzen rechnet lmPow ueber _powExakt/lmLdexp -- hier L_int bzw. skalar)
     movupd xmm0, [rdi+rax*8]
     movupd xmm1, [rsi+rax*8]
     movupd [rsp+0], xmm1
@@ -30,10 +31,6 @@ L_top:
     andpd xmm2, xmm3
     movapd xmm3, xmm0
     movupd xmm7, [rip+K_one]
-    cmpneqpd xmm3, xmm7
-    andpd xmm2, xmm3
-    movapd xmm3, xmm0
-    movupd xmm7, [rip+K_two]
     cmpneqpd xmm3, xmm7
     andpd xmm2, xmm3
     movapd xmm4, xmm1
@@ -48,11 +45,16 @@ L_top:
     cmpeqpd xmm5, xmm1
     movupd xmm6, [rip+K_y64]
     cmplepd xmm4, xmm6
+    // x == 2 mit ganzzahligem y: lmPow rechnet exakt ueber lmLdexp, nicht ueber exp/log
+    movapd xmm3, xmm0
+    movupd xmm7, [rip+K_two]
+    cmpeqpd xmm3, xmm7
+    orpd xmm4, xmm3
     andpd xmm5, xmm4
     andnpd xmm5, xmm2
     movmskpd r8d, xmm5
     cmp r8d, 3
-    jne L_done
+    jne L_int
     // frexp ueber die Bits wie vlibm_log.s: xmm0 = f in [sqrt(2)/2, sqrt(2)), xmm1 = k
     movapd xmm1, xmm0
     psrlq xmm1, 52
@@ -495,9 +497,168 @@ L_top:
     movupd [rdx+rax*8], xmm0
     add rax, 2
     jmp L_top
+L_int:
+    // #3866: ganzzahliges y in [-64, 64] (x > 0 normal, auch 1 und 2): dieselbe Rechnung wie
+    // lmPow/_powExakt in std/libm.lyx -- wiederholtes Malnehmen, jedes Produkt muss exakt sein
+    // (_prodFehler == 0, 1e-290 < p < 1e290); sonst haelt das Paar an und lmPow rechnet es.
+    // y == 1 und y == 2 nimmt lmPow ohne diese Pruefung (x bzw. x*x), x == 2 ueber lmLdexp (exakt wie hier).
+    movupd xmm0, [rdi+rax*8]
+    movupd xmm1, [rsp+0]
+    movupd xmm2, [rip+K_minnorm]
+    cmplepd xmm2, xmm0
+    movapd xmm3, xmm0
+    movupd xmm7, [rip+K_inf]
+    cmpltpd xmm3, xmm7
+    andpd xmm2, xmm3
+    movapd xmm3, xmm1
+    movupd xmm7, [rip+K_abs]
+    // xmm3 = |y|
+    andpd xmm3, xmm7
+    movapd xmm4, xmm3
+    movupd xmm7, [rip+K_y64]
+    cmplepd xmm4, xmm7
+    andpd xmm2, xmm4
+    cvttpd2dq xmm5, xmm1
+    cvtdq2pd xmm5, xmm5
+    cmpeqpd xmm5, xmm1
+    andpd xmm2, xmm5
+    movmskpd r8d, xmm2
+    cmp r8d, 3
+    jne L_done
+    // a
+    movupd [rsp+256], xmm0
+    movupd xmm5, [rip+K_split]
+    mulpd xmm5, xmm0
+    movapd xmm6, xmm5
+    subpd xmm6, xmm0
+    subpd xmm5, xmm6
+    // bh
+    movupd [rsp+272], xmm5
+    movapd xmm6, xmm0
+    subpd xmm6, xmm5
+    // bl
+    movupd [rsp+288], xmm6
+    // y in {1, 2}: keine Schleife (n = 0), Ergebnis hinten
+    movapd xmm5, xmm1
+    movupd xmm7, [rip+K_one]
+    cmpeqpd xmm5, xmm7
+    movapd xmm6, xmm1
+    movupd xmm7, [rip+K_two]
+    cmpeqpd xmm6, xmm7
+    orpd xmm5, xmm6
+    // n = |y| sonst 0
+    andnpd xmm5, xmm3
+    movapd xmm3, xmm5
+    // w
+    movupd xmm2, [rip+K_one]
+L_il:
+    xorpd xmm4, xmm4
+    // aktiv: 0 < n
+    cmpltpd xmm4, xmm3
+    movmskpd r8d, xmm4
+    test r8d, r8d
+    jz L_ie
+    movapd xmm0, xmm2
+    movupd xmm7, [rsp+256]
+    // p = w*a
+    mulpd xmm0, xmm7
+    // Fehlerterm: ah = c - (c - w), al = w - ah
+    movupd xmm5, [rip+K_split]
+    mulpd xmm5, xmm2
+    movapd xmm6, xmm5
+    subpd xmm6, xmm2
+    // ah
+    subpd xmm5, xmm6
+    movapd xmm6, xmm2
+    // al
+    subpd xmm6, xmm5
+    // bh
+    movupd xmm1, [rsp+272]
+    movapd xmm7, xmm5
+    mulpd xmm7, xmm1
+    // ah*bh - p
+    subpd xmm7, xmm0
+    // bl
+    movupd xmm1, [rsp+288]
+    mulpd xmm5, xmm1
+    // + ah*bl
+    addpd xmm7, xmm5
+    movupd xmm5, [rsp+272]
+    mulpd xmm5, xmm6
+    // + al*bh
+    addpd xmm7, xmm5
+    movupd xmm5, [rsp+288]
+    mulpd xmm6, xmm5
+    // + al*bl
+    addpd xmm7, xmm6
+    xorpd xmm5, xmm5
+    // exakt
+    cmpeqpd xmm7, xmm5
+    movapd xmm5, xmm0
+    movupd xmm6, [rip+K_hi290]
+    cmpltpd xmm5, xmm6
+    andpd xmm7, xmm5
+    movupd xmm5, [rip+K_lo290]
+    cmpltpd xmm5, xmm0
+    andpd xmm7, xmm5
+    // aktiv und nicht ok
+    andnpd xmm7, xmm4
+    movmskpd r8d, xmm7
+    test r8d, r8d
+    jnz L_done
+    andpd xmm0, xmm4
+    movapd xmm5, xmm4
+    andnpd xmm5, xmm2
+    orpd xmm0, xmm5
+    // w = aktiv ? p : w
+    movapd xmm2, xmm0
+    movupd xmm5, [rip+K_one]
+    andpd xmm5, xmm4
+    // n -= 1
+    subpd xmm3, xmm5
+    jmp L_il
+L_ie:
+    // y
+    movupd xmm1, [rsp+0]
+    movupd xmm5, [rip+K_one]
+    // 1/w
+    divpd xmm5, xmm2
+    xorpd xmm6, xmm6
+    movapd xmm7, xmm1
+    // y < 0
+    cmpltpd xmm7, xmm6
+    andpd xmm5, xmm7
+    andnpd xmm7, xmm2
+    orpd xmm5, xmm7
+    movapd xmm2, xmm5
+    // a
+    movupd xmm0, [rsp+256]
+    movapd xmm5, xmm1
+    movupd xmm7, [rip+K_two]
+    // y == 2
+    cmpeqpd xmm5, xmm7
+    movapd xmm6, xmm0
+    mulpd xmm6, xmm0
+    andpd xmm6, xmm5
+    andnpd xmm5, xmm2
+    orpd xmm5, xmm6
+    movapd xmm2, xmm5
+    movapd xmm5, xmm1
+    movupd xmm7, [rip+K_one]
+    // y == 1
+    cmpeqpd xmm5, xmm7
+    movapd xmm6, xmm0
+    andpd xmm6, xmm5
+    andnpd xmm5, xmm2
+    orpd xmm5, xmm6
+    movupd [rdx+rax*8], xmm5
+    add rax, 2
+    jmp L_top
 L_done:
     add rsp, 528
     jmp L_end
+K_hi290: .quad 0x7c2485ce9e7a065f, 0x7c2485ce9e7a065f
+K_lo290: .quad 0x03b8f2b061aea072, 0x03b8f2b061aea072
 K_abs: .quad 0x7fffffffffffffff, 0x7fffffffffffffff
 K_tiny_exp: .quad 0x3cb0000000000000, 0x3cb0000000000000
 K_lim: .quad 0x4086200000000000, 0x4086200000000000

@@ -121,6 +121,7 @@ pub type EmitXtensa = class {
   // --------------------------------------------------------------------------
 
   fn xt_e3(b0: int64, b1: int64, b2: int64) {
+    if self.codeLen + 4 > self.codeCap { self.xt_voll("Code groesser als 4 MB"c); }
     poke8(self.codeBuf + self.codeLen,     b0 & 0xFF);
     poke8(self.codeBuf + self.codeLen + 1, b1 & 0xFF);
     poke8(self.codeBuf + self.codeLen + 2, b2 & 0xFF);
@@ -136,6 +137,7 @@ pub type EmitXtensa = class {
   // NOP = OR a0, a0, a0
   // #1786: einzelne Bytes (Zeichenkettenliterale, Pool-Worte, Datenbereich).
   fn xt_e1(v: int64) {
+    if self.codeLen + 4 > self.codeCap { self.xt_voll("Code groesser als 4 MB"c); }
     poke8(self.codeBuf + self.codeLen, v & 0xFF);
     self.codeLen := self.codeLen + 1;
   }
@@ -369,6 +371,15 @@ pub type EmitXtensa = class {
   fn xt_BLTZ(as_: int64, imm12: int64) { self.xt_BRI12(9,  as_, imm12); }
   fn xt_BGEZ(as_: int64, imm12: int64) { self.xt_BRI12(13, as_, imm12); }
 
+  // RRI8-Sprung mit zwei Registern: Ziel = PC + 4 + (weite - 1), wie BRI12.
+  fn xt_BRI8(m: int64, as_: int64, at: int64, weite: int64) {
+    self.xt_e3((at << 4) | 7, (m << 4) | as_, (weite - 1) & 0xFF);
+  }
+  fn xt_BLT(as_: int64, at: int64, w: int64)  { self.xt_BRI8(2,  as_, at, w); }
+  fn xt_BLTU(as_: int64, at: int64, w: int64) { self.xt_BRI8(3,  as_, at, w); }
+  fn xt_BGE(as_: int64, at: int64, w: int64)  { self.xt_BRI8(10, as_, at, w); }
+  fn xt_BGEU(as_: int64, at: int64, w: int64) { self.xt_BRI8(11, as_, at, w); }
+
   // --------------------------------------------------------------------------
   // Stack slot helpers: slot(i) = [a1 + (i+1)*4], word offset = i+1
   // --------------------------------------------------------------------------
@@ -428,8 +439,16 @@ pub type EmitXtensa = class {
   // Patch management
   // --------------------------------------------------------------------------
 
+  // #3831: Jede Grenze bricht laut ab. Vorher fiel der 1025. Sprung/Aufruf
+  // still aus der Liste und blieb ungepatcht im Abbild.
+  fn xt_voll(was: pchar) {
+    EPrintStr("error: xtensa: "c); EPrintStr(was); EPrintStrLn(" (#3831)."c);
+    exit(1);
+  }
+
   fn addPatch(codeOff: int64, labelId: int64, ptype: int64) {
-    if self.patchCount < 1024 {
+    if self.patchCount >= 65536 { self.xt_voll("mehr als 65536 Sprung-/Aufrufstellen"c); }
+    if self.patchCount < 65536 {
       var base: int64 := self.patchBuf + self.patchCount * 32;
       poke64(base,      codeOff);
       poke64(base + 8,  labelId);
@@ -459,7 +478,7 @@ pub type EmitXtensa = class {
           if target == 0 { target := -1; }
         }
       } else {
-        if labelId < 1024 { target := peek64(self.labelAddrs + labelId * 8); }
+        if labelId < 8192 { target := peek64(self.labelAddrs + labelId * 8); }
       }
       if target >= 0 {
         if ptype == XT_PATCH_CALL0 {
@@ -469,20 +488,13 @@ pub type EmitXtensa = class {
           // verschieden. Gegengelesen: off18 = 4 landet 16 Byte weiter.
           var alignedC: int64 := (codeOff & -4) + 4;
           var off18C:   int64 := (target - alignedC) >> 2;
+          if off18C < 0 - 131072 || off18C > 131071 { self.xt_voll("Aufruf weiter als 512 KB"c); }
           self.xt_poke3(codeOff, ((off18C & 3) << 6) | 5, (off18C >> 2) & 0xFF, (off18C >> 10) & 0xFF);
-        } else if ptype == XT_PATCH_J {
+        } else {
           // #1786: J zaehlt dagegen in BYTE und rechnet ab PC + 4.
           var off18J: int64 := target - (codeOff + 4);
+          if off18J < 0 - 131072 || off18J > 131071 { self.xt_voll("Sprung weiter als 128 KB"c); }
           self.xt_poke3(codeOff, ((off18J & 3) << 6) | 6, (off18J >> 2) & 0xFF, (off18J >> 10) & 0xFF);
-        } else {
-          // BRI12: das Register steckt im unteren Nibble des Platzhalters.
-          // #1786: op0 ist 6, und das Ziel liegt bei PC + 4.
-          var orig_b1: int64 := peek8(self.codeBuf + codeOff + 1);
-          var as_: int64 := orig_b1 & 0xF;
-          var im12: int64 := (target - (codeOff + 4)) & 0xFFF;
-          var m: int64 := 1;
-          if ptype == XT_PATCH_BNEZ { m := 5; }
-          self.xt_poke3(codeOff, (m << 4) | 6, ((im12 & 0xF) << 4) | as_, (im12 >> 4) & 0xFF);
         }
         poke64(base + 8, -2);   // #1782: aufgeloest
       }
@@ -513,7 +525,7 @@ pub type EmitXtensa = class {
     if (op == IRO_CONST_STR) { return 1; }   // #1339 (laut abgewiesen)
     if (op == IRO_F64_ZU_F32 || op == IRO_F32_ZU_F64) { return 1; }   // #2160
     if (op == 167 || op == IRO_ADD || op == IRO_ALLOC || op == IRO_AND) { return 1; }
-    if (op == IRO_PANIC) { return 1; }   // #1339: behandelt = laut abgewiesen
+    if (op == IRO_PANIC) { return 1; }
     if (op == IRO_BITAND || op == IRO_BITNOT) { return 1; }
     if (op == IRO_BR_FALSE || op == IRO_BR_TRUE || op == IRO_CALL || op == IRO_CALL_BUILTIN) { return 1; }
     if (op == IRO_CMP_EQ || op == IRO_CMP_GE || op == IRO_CMP_GT) { return 1; }
@@ -668,91 +680,28 @@ pub type EmitXtensa = class {
       self.xt_MOVI(XT_T0, 1);
       self.xt_storeSlot(dest);
     }
-    if op == IRO_CMP_LT {
+    // #3831: Die Rangvergleiche nehmen die echten Vergleichssprünge. Vorher
+    // wurde a-b gebildet und das Vorzeichen geprueft; das laeuft ueber, sobald
+    // die Operanden weiter als 2^31 auseinanderliegen (5 < MIN war wahr, und
+    // SatToI32(5) lieferte MIN). Die vorzeichenlosen Formen trugen denselben
+    // Fehler hinter ihrem Vorzeichenbit-Versatz.
+    // Dieselbe Rechnung wie in emit_arm64.lyx, riscv_linux.lyx,
+    // emit_lyxos.lyx und arm_cm_backend.lyx.
+    if op == IRO_CMP_LT || op == IRO_CMP_GE || op == IRO_CMP_GT || op == IRO_CMP_LE
+       || op == IRO_CMP_ULT || op == IRO_CMP_UGE || op == IRO_CMP_UGT || op == IRO_CMP_ULE {
       self.xt_loadSlot(src1); self.xt_loadSlot2(src2);
-      self.xt_SUB(XT_T2, XT_T0, XT_T1);  // T2 = src1-src2
-      self.xt_MOVI(XT_T0, 0);
-      self.xt_BGEZ(XT_T2, 3);   // src1>=src2 → skip
-      self.xt_MOVI(XT_T0, 1);
-      self.xt_storeSlot(dest);
-    }
-    if op == IRO_CMP_GE {
-      self.xt_loadSlot(src1); self.xt_loadSlot2(src2);
-      self.xt_SUB(XT_T2, XT_T0, XT_T1);
-      self.xt_MOVI(XT_T0, 0);
-      self.xt_BLTZ(XT_T2, 3);   // src1<src2 → skip
-      self.xt_MOVI(XT_T0, 1);
-      self.xt_storeSlot(dest);
-    }
-    if op == IRO_CMP_GT {
-      // src1>src2 ↔ src2-src1 < 0
-      self.xt_loadSlot(src1); self.xt_loadSlot2(src2);
-      self.xt_SUB(XT_T2, XT_T1, XT_T0);  // T2 = src2-src1
-      self.xt_MOVI(XT_T0, 0);
-      self.xt_BGEZ(XT_T2, 3);   // src2>=src1 (not GT) → skip
-      self.xt_MOVI(XT_T0, 1);
-      self.xt_storeSlot(dest);
-    }
-    if op == IRO_CMP_LE {
-      // src1<=src2 ↔ src2-src1 >= 0
-      self.xt_loadSlot(src1); self.xt_loadSlot2(src2);
-      self.xt_SUB(XT_T2, XT_T1, XT_T0);  // T2 = src2-src1
-      self.xt_MOVI(XT_T0, 0);
-      self.xt_BLTZ(XT_T2, 3);   // src2<src1 (not LE) → skip
-      self.xt_MOVI(XT_T0, 1);
-      self.xt_storeSlot(dest);
-    }
-    // #2655: vorzeichenlose Vergleiche. Xtensa hat BLTU/BGEU, aber dieses
-    // Backend fuehrt nur die Null-Vergleichssprünge (BEQZ/BNEZ/BLTZ/BGEZ) --
-    // eine neue Kodierung haette ich raten muessen. Stattdessen das
-    // Vorzeichenbit BEIDER Operanden kippen und den vorhandenen
-    // Vorzeichenvergleich nehmen: das ordnet vorzeichenlose Werte richtig,
-    // weil die Reihenfolge durch den Versatz um 2^31 erhalten bleibt, und es
-    // braucht keinen Befehl, den dieses Backend nicht schon emittiert.
-    //
-    // Die Breite ist dieselbe wie im Vorzeichenzweig daneben (32-Bit-SUB auf
-    // einem Register); ob dieses Backend int64 ueberhaupt in zwei Registern
-    // fuehren muesste, ist die Frage aus #2552 und von dieser Aenderung
-    // unberuehrt.
-    //
-    // T2 traegt zuerst die Maske und danach die Differenz -- nach den beiden
-    // XOR wird sie nicht mehr gebraucht, es kommt also ohne ein viertes
-    // Kratzregister aus.
-    //
-    // Dieselbe Rechnung wie in emit_arm64.lyx (LO/LS/HI/HS),
-    // riscv_linux.lyx (SLTU), emit_lyxos.lyx (setb/setbe/seta/setae) und
-    // arm_cm_backend.lyx (BHS/BLO/BHI/BLS) -- die fuenf muessen
-    // uebereinstimmen.
-    if op == IRO_CMP_ULT || op == IRO_CMP_UGE
-       || op == IRO_CMP_UGT || op == IRO_CMP_ULE {
-      self.xt_loadSlot(src1); self.xt_loadSlot2(src2);
-      self.xt_li(XT_T2, 0x80000000);
-      self.xt_XOR(XT_T0, XT_T0, XT_T2);
-      self.xt_XOR(XT_T1, XT_T1, XT_T2);
-      if op == IRO_CMP_ULT {
-        self.xt_SUB(XT_T2, XT_T0, XT_T1);
-        self.xt_MOVI(XT_T0, 0);
-        self.xt_BGEZ(XT_T2, 3);   // src1>=src2 → skip
-        self.xt_MOVI(XT_T0, 1);
-      }
-      if op == IRO_CMP_UGE {
-        self.xt_SUB(XT_T2, XT_T0, XT_T1);
-        self.xt_MOVI(XT_T0, 0);
-        self.xt_BLTZ(XT_T2, 3);   // src1<src2 → skip
-        self.xt_MOVI(XT_T0, 1);
-      }
-      if op == IRO_CMP_UGT {
-        self.xt_SUB(XT_T2, XT_T1, XT_T0);   // src2-src1
-        self.xt_MOVI(XT_T0, 0);
-        self.xt_BGEZ(XT_T2, 3);   // src2>=src1 (not GT) → skip
-        self.xt_MOVI(XT_T0, 1);
-      }
-      if op == IRO_CMP_ULE {
-        self.xt_SUB(XT_T2, XT_T1, XT_T0);   // src2-src1
-        self.xt_MOVI(XT_T0, 0);
-        self.xt_BLTZ(XT_T2, 3);   // src2<src1 (not LE) → skip
-        self.xt_MOVI(XT_T0, 1);
-      }
+      self.xt_MOVI(XT_T2, 0);
+      // Sprung UEBER "MOVI T2=1", also bei der verneinten Bedingung.
+      if op == IRO_CMP_LT  { self.xt_BGE(XT_T0, XT_T1, 3); }
+      if op == IRO_CMP_GE  { self.xt_BLT(XT_T0, XT_T1, 3); }
+      if op == IRO_CMP_GT  { self.xt_BGE(XT_T1, XT_T0, 3); }
+      if op == IRO_CMP_LE  { self.xt_BLT(XT_T1, XT_T0, 3); }
+      if op == IRO_CMP_ULT { self.xt_BGEU(XT_T0, XT_T1, 3); }
+      if op == IRO_CMP_UGE { self.xt_BLTU(XT_T0, XT_T1, 3); }
+      if op == IRO_CMP_UGT { self.xt_BGEU(XT_T1, XT_T0, 3); }
+      if op == IRO_CMP_ULE { self.xt_BLTU(XT_T1, XT_T0, 3); }
+      self.xt_MOVI(XT_T2, 1);
+      self.xt_MOV(XT_T0, XT_T2);
       self.xt_storeSlot(dest);
     }
 
@@ -975,24 +924,22 @@ pub type EmitXtensa = class {
       self.xt_J(0);   // placeholder (offset18=0)
       self.addPatch(patchOff, imm, XT_PATCH_J);
     }
-    if op == IRO_BR_TRUE {
+    // #3831: BEQZ/BNEZ reichen nur +-2 KB (12 Bit); ein laengerer Rumpf wurde
+    // still an eine falsche Stelle gesprungen. Deshalb der kurze Sprung in der
+    // VERNEINTEN Form ueber ein J (+-128 KB, beim Patchen geprueft).
+    if op == IRO_BR_TRUE || op == IRO_BR_FALSE {
       self.xt_loadSlot(src1);
+      if op == IRO_BR_TRUE { self.xt_BEQZ(XT_T0, 3); }
+      else { self.xt_BNEZ(XT_T0, 3); }
       var patchOff: int64 := self.codeLen;
-      self.xt_BNEZ(XT_T0, 0);   // placeholder: branch if T0 != 0
-      self.addPatch(patchOff, imm, XT_PATCH_BNEZ);
-    }
-    if op == IRO_BR_FALSE {
-      self.xt_loadSlot(src1);
-      var patchOff: int64 := self.codeLen;
-      self.xt_BEQZ(XT_T0, 0);   // placeholder: branch if T0 == 0
-      self.addPatch(patchOff, imm, XT_PATCH_BEQZ);
+      self.xt_J(0);
+      self.addPatch(patchOff, imm, XT_PATCH_J);
     }
     if op == IRO_LABEL {
       // Align to 4 bytes for J targets
       while (self.codeLen & 3) != 0 { self.xt_NOP(); }
-      if imm < 1024 {
-        poke64(self.labelAddrs + imm * 8, self.codeLen);
-      }
+      if imm >= 8192 { self.xt_voll("mehr als 8192 Sprungmarken"c); }
+      poke64(self.labelAddrs + imm * 8, self.codeLen);
     }
 
     // --- Alloc / free (bare-metal stubs) ---
@@ -1112,16 +1059,10 @@ pub type EmitXtensa = class {
       return;
     }
 
-    // #1339: IRO_PANIC. Dieselbe Lage wie bei IRO_THROW darunter — dieses
-    // Backend hat ausser `nop` keine gegen die eigene Byte-Konvention
-    // geprueften Befehle, und eine erfundene Trap-Kodierung liefe im Ernstfall
-    // irgendwohin. Deshalb der Abbruch beim UEBERSETZEN statt ein No-op im
-    // erzeugten Programm: bis 1.0.17I verschwand ein `panic("...")` hier
-    // spurlos, und das Programm lief nach der erkannten Verletzung weiter.
+    // #3863: Abbruch per ILL, wie die Zusicherungen (#1789). Die Meldung geht verloren,
+    // wie beim BKPT auf arm-cm: ohne Betriebssystem gibt es keine Ausgabe dafuer.
     if op == IRO_PANIC {
-      EPrintStrLn("error: panic ist fuer xtensa nicht umgesetzt (#1339)"c);
-      EPrintStrLn("  Das Backend hat keine gepruefte Trap-Kodierung; ein No-op waere gefaehrlicher als der Abbruch."c);
-      exit(1);
+      self.xt_ILL();
     }
 
     if op == IRO_THROW {
@@ -1777,7 +1718,7 @@ pub type EmitXtensa = class {
     // Platzhalter stehen. Aufgeloeste Eintraege sind mit labelId = -2
     // markiert; der Schlussdurchlauf in emit() holt den Rest.
     var li: int64 := 0;
-    while li < 1024 { poke64(self.labelAddrs + li * 8, -1); li := li + 1; }
+    while li < 8192 { poke64(self.labelAddrs + li * 8, -1); li := li + 1; }
     self.calcStackFrame(funcId);
     self.emitPrologue();
     // #1782: eingehende Argumentregister a2..a7 in die Param-Slots spillen.
@@ -1835,12 +1776,12 @@ pub type EmitXtensa = class {
     self.strIdxN    := 0;
     self.globDatOff := 0;
     self.ir              := irMod;
-    self.codeBuf         := alloc(131072);
-    self.codeCap         := 131072;
+    self.codeBuf         := alloc(4194304);
+    self.codeCap         := 4194304;
     self.codeLen         := 0;
     self.stackSize       := 0;
-    self.labelAddrs      := alloc(1024 * 8);
-    self.patchBuf        := alloc(1024 * 32);
+    self.labelAddrs      := alloc(8192 * 8);
+    self.patchBuf        := alloc(65536 * 32);
     self.patchCount      := 0;
     self.funcAddrs       := alloc(XT_MAX_FUNCS * 8);
     self.funcCount       := 0;
@@ -1877,6 +1818,7 @@ pub type EmitXtensa = class {
     var ziel:  int64 := self.poolOff + idx * 4;
     var bezug: int64 := (self.codeLen + 3) & -4;
     var wort:  int64 := (ziel - bezug) >> 2;      // negativ
+    if wort < 0 - 65536 || wort > 0 - 1 { self.xt_voll("L32R erreicht den Literal-Pool nicht (256 KB)"c); }
     self.xt_e3((at << 4) | 1, wort & 0xFF, (wort >> 8) & 0xFF);
   }
 
@@ -2105,6 +2047,8 @@ pub type XtensaBackend = class {
   }
 
   pub fn Build(irBuf: int64, irLen: int64, mainFuncOff: int64) {
+    // #3831: 64 KB fest; groessere Programme schrieben hinter den Puffer.
+    if irLen + 64 > self.codeCap { self.codeCap := irLen + 64; self.code := alloc(self.codeCap); }
     // WP-D3: mainFuncOff is the offset of user function 0 (= main) within irBuf.
     // Helpers are prepended before user code, so e_entry must point to main, not offset 0.
     self.mainOff := mainFuncOff;

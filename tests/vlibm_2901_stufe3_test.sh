@@ -351,7 +351,7 @@ fn lTanh(a: int64, c: int64, n: int64): void {
 }
 fn rTanh(a: int64, c: int64, n: int64): void {
   var i: int64 := 0;
-  while (i < n) { var x: f64 := peekf64(a + i * 8); pokef64(c + i * 8, MxTanh(x)); i := i + 1; }
+  while (i < n) { var nix: int64 := 0; var x: f64 := peekf64(a + i * 8); pokef64(c + i * 8, MxTanh(x)); i := i + 1; }
 }
 fn lSinh(a: int64, c: int64, n: int64): void {
   var i: int64 := 0;
@@ -423,7 +423,7 @@ if "$LYXC" --std-path=. "$T/e.lyx" -o "$T/e_x" > "$T/c.x" 2>&1; then
   if grep -q '^FEHLER 0$' "$T/ex.txt"; then ok "Erkennung MxTanh: bitgleich zur unerkannten Schleife (n 0..11/1000, Ziel==Quelle, +8, -8, Sonderwerte)"; else nok "Erkennung Vergleich" "$(head -5 "$T/ex.txt")"; fi
 else nok "Erkennung Uebersetzung" "$(head -5 "$T/c.x")"; fi
 # Erzeugnis, beidseitig: die ersten 24 Byte des Tanh-Kerns stehen genau EINMAL im Erzeugnis (lTanh),
-# rTanh (Hilfsvariable) und lSinh tragen ihn nicht.
+# rTanh (int64-Deklaration vorweg; #3866 erkennt Hilfsvariablen) und lSinh tragen ihn nicht.
 ktanh=$(sed -n 's/.*vlibmTanhBytes(): pchar { return "\([0-9a-f]\{48\}\).*/\1/p' src/backend/vlibm_kern.lyx)
 nt=$(xxd -p "$T/e_x" 2>/dev/null | tr -d '\n' | grep -o "$ktanh" | wc -l)
 if [ -n "$ktanh" ] && [ "$nt" = 1 ]; then ok "Erzeugnis: Tanh-Kern 1x (lTanh); rTanh/MxSinh-Schleife ohne"; else nok "Erzeugnis" "tanh=$nt (soll 1)"; fi

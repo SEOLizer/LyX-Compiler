@@ -3,7 +3,7 @@
 # Argumenten auf arm64/riscv64. Vorher: `EPrint(5)` las die 5 als Zeiger (rc 139),
 # `EPrintLn(7)` gab nichts aus. Gemessen wird stderr (Wirkung) UND stdout (nichts
 # darf dorthin gehen); x86-64 ist die Gegenprobe. Dazu: `Println` (Alias von PrintLn,
-# "unbekannter Name" auf den IR-Zielen) und EPrintBool (kein Zeilenende, wie x86).
+# "unbekannter Name" auf den IR-Zielen) und EPrintBool (mit Zeilenende, wie PrintBool).
 set -uo pipefail
 ulimit -c 0
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -18,14 +18,14 @@ cat > "$TMP/e.lyx" <<'LYX'
 fn main(): int64 {
   EPrint(5); EPrintLn(7); EPrint("a", 3, true); EPrintLn();
   EPrintLn("x", 0 - 12);
-  EPrintBool(true); EPrintBool(false); EPrintLn();
+  EPrintBool(true); EPrintBool(false);
   Println("stdout");
   PrintBool(true); PrintChar(66); PrintLn("");
   return 0;
 }
 LYX
 ziele_lauf "$TMP/e.lyx"
-WANT_ERR=$'57\na3true\nx-12\ntruefalse'
+WANT_ERR=$'57\na3true\nx-12\ntrue\nfalse'
 for z in x86 arm64 riscv64; do
   eval "o=\$OUT_$z"; e="$(cat "$TMP/err_$z")"; eval "rc=\$RC_$z"
   if [ "$e" = "$WANT_ERR" ] && [ "$o" = $'stdout\ntrue\nB' ] && [ "$rc" = 0 ]; then pass "$z: EPrint nach stderr"; else fail "$z: stderr [$(echo $e)] stdout [$o] rc $rc"; fi

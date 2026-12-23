@@ -75,14 +75,37 @@ else
   no "arm-cm4-Binary enthaelt BKPT" "kein BKPT im Code"
 fi
 
-# xtensa weist weiterhin laut ab — dort fehlt die gepruefte Kodierung sowohl
-# fuer die Zeichenkette als auch fuer den Abbruch. Welcher der beiden zuerst
-# meldet, ist nebensaechlich; dass es eine Meldung MIT Issue-Nummer gibt, nicht.
-msgx="$("$LYXC" --std-path="$ROOT" "$TMP/panic.lyx" --target=esp32 -o "$TMP/p_xt" 2>&1)"
-case "$msgx" in
-  *"nicht umgesetzt"*"#1339"*) ok "xtensa meldet die fehlende Umsetzung" ;;
-  *) no "xtensa meldet die fehlende Umsetzung" "$(echo "$msgx" | head -1)" ;;
-esac
+# xtensa (#3863): panic bricht per ILL ab. Unter qemu gemessen: rc 132, ohne panic rc 0.
+. "$ROOT/tests/lib/qemu.sh"
+printf 'fn main(): int64 { var a: int64 := 1; if a == 1 { panic("x"); } return 0; }\n' > "$TMP/pa.lyx"
+if [ -n "$QEMU_XTENSA" ] && "$LYXC" --std-path="$ROOT" "$TMP/pa.lyx" --target=esp32 -o "$TMP/pa" >/dev/null 2>&1 \
+   && python3 "$ROOT/tests/lib/xtensa_huelle.py" "$TMP/pa" "$TMP/pa.run" >/dev/null 2>&1; then
+  (ulimit -c 0; cd "$TMP" && timeout 30 "$QEMU_XTENSA" "$TMP/pa.run" >/dev/null 2>&1); rc=$?
+  [ "$rc" -eq 132 ] && ok "xtensa: panic bricht ab (rc 132)" || no "xtensa: panic bricht ab" "rc=$rc"
+elif [ -z "$QEMU_XTENSA" ]; then echo "SKIP xtensa: Emulator fehlt"
+else no "xtensa: panic uebersetzt" "Uebersetzung oder Huelle gescheitert"; fi
+
+# #3863: ab 1024 Marken bzw. Spruengen wurde still verworfen -- der Sprung lief ins Naechste.
+# 12 Funktionen zu 60 Verzweigungen (arm-cm: Rahmen hoechstens 4095 Byte); Marken zaehlen modulweit.
+{ f=0; while [ $f -lt 12 ]; do printf 'fn f%d(x: int64): int64 {\n' $f
+    i=0; while [ $i -lt 60 ]; do printf 'if x == %d { return 1; }\n' $((i + 100)); i=$((i+1)); done
+    printf 'if x == 7 { return 2; }\nreturn 3; }\n'; f=$((f+1)); done
+  printf 'fn main(): int64 { var s: int64 := 18;\n'
+  f=0; while [ $f -lt 12 ]; do printf 's := s + f%d(7);\n' $f; f=$((f+1)); done
+  printf 'return s; }\n'; } > "$TMP/viel.lyx"
+if [ -n "$QEMU_XTENSA" ] && "$LYXC" --std-path="$ROOT" "$TMP/viel.lyx" --target=esp32 -o "$TMP/vx" >/dev/null 2>&1 \
+   && python3 "$ROOT/tests/lib/xtensa_huelle.py" "$TMP/vx" "$TMP/vx.run" >/dev/null 2>&1; then
+  (ulimit -c 0; cd "$TMP" && timeout 30 "$QEMU_XTENSA" "$TMP/vx.run" >/dev/null 2>&1); rc=$?
+  [ "$rc" -eq 42 ] && ok "xtensa: 732 Verzweigungen" || no "xtensa: 732 Verzweigungen" "rc=$rc"
+elif [ -z "$QEMU_XTENSA" ]; then echo "SKIP xtensa: Emulator fehlt"
+else no "xtensa: 732 Verzweigungen" "Uebersetzung oder Huelle gescheitert"; fi
+QARMS="$(command -v qemu-system-arm || true)"
+sed 's/^return s; }$/PrintInt(s); PrintLn(""c); return 0; }/; 1s/^/import std.io;\n/' "$TMP/viel.lyx" > "$TMP/viela.lyx"
+if [ -z "$QARMS" ]; then echo "SKIP arm-cm4: qemu-system-arm fehlt"
+elif "$LYXC" --std-path="$ROOT" "$TMP/viela.lyx" --target=arm-cm4 -o "$TMP/va" >/dev/null 2>&1; then
+  got="$(timeout 20 "$QARMS" -M olimex-stm32-h405 -nographic -semihosting -kernel "$TMP/va" 2>&1 </dev/null | tr -d '\r' | awk '/^qemu/ {exit} NF {print}' | tail -n1)"
+  [ "$got" = 42 ] && ok "arm-cm4: 732 Verzweigungen" || no "arm-cm4: 732 Verzweigungen" "Ausgabe '$got'"
+else no "arm-cm4: 732 Verzweigungen" "uebersetzt nicht"; fi
 
 # Gegenprobe, und die ist die wichtigere: was diese Backends koennen, muessen
 # sie weiterhin koennen. Eine Sperre, die alles abweist, waere sonst ebenso

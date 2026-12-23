@@ -2,7 +2,7 @@
 
 Status: **Entwurf mit Teilumsetzung, Fachprüfung offen.** Regelquelle der
 Dokumentation ist KTD 0.2 (Arbeitsentwurf, keine Norm). Stand der Umsetzung:
-Compiler 1.3.10C, nur `--target=linux` (x86-64).
+#2908 und #3879; Ziele x86-64, arm64, riscv64, lyxos und wasm32.
 
 Dieses Dokument beschreibt, was der Compiler heute tut, und begründet die
 Entscheidungen aus Abschnitt 6 des Issues. Was nicht gebaut ist, steht in
@@ -63,8 +63,10 @@ Zeile, `#` beginnt einen Kommentar:
 ```
 region NAME size=BYTES [rw|ro]
 fault flag|hard
+handler=NAME
 ```
 
+- `handler`: Name einer Funktion ohne Parameter. Nicht zusammen mit `fault hard`.
 - `NAME`: Buchstabe oder `_`, danach Buchstaben, Ziffern, `_`; höchstens 63 Zeichen.
 - `size`: 1 bis 1073741824. Bis zu 64 Regionen.
 - `fault`: Vorgabe `flag`.
@@ -82,17 +84,23 @@ Alle Prüfungen laufen in sema (`_srPruefen`) und damit vor dem Codegen.
 | `region` ohne Zielprofil | `region: ohne Zielprofil mit Speicherregionen` |
 | Region nicht im Profil | `region: unbekannte Region im Zielprofil` |
 | Region `ro` | `region: die Region ist schreibgeschuetzt (ro)` |
-| Typ kein Ganzzahltyp/`bool`, auch Array | `region: nur ganzzahlige Typen und bool` |
+| Typ kein Ganzzahltyp, `bool`, `f64`, `f32`; auch Array | `region: nur ganzzahlige Typen, bool, f64 und f32` |
 | Region voll | `region: kein Platz mehr in der Region` |
 | `region` an lokaler Variable | `region: nur an Modulvariablen zulaessig` |
-| `move` nicht auf oberster Ebene des Rumpfs | `move: nur als Anweisung auf oberster Ebene` |
+| `move` in Ausdruck, match, try, repeat oder Abschluss | `move: nur als Anweisung in einem Block` |
+| Schleife zwischen Deklaration der Quelle und `move` | `move: in einer Schleife` |
+| Quelle in einer Schleife ohne Anfangswert deklariert | `... braucht dort einen Anfangswert` |
 | Ziel ohne `region` oder nicht Modulvariable | `move: Ziel muss eine Modulvariable ... sein` |
 | Ziel von lokaler Variable verdeckt | `move: das Ziel wird in dieser Funktion ... verdeckt` |
-| Quelle nicht Parameter/lokale Oberebene | `move: Quelle muss ein Parameter oder eine lokale Variable ...` |
-| Typen verschieden oder nicht angegeben | `move: Quelle und Ziel brauchen denselben ausdruecklich angegebenen ganzzahligen Typ` |
+| Quelle weder Parameter noch Lokale noch zulässige Modulvariable | `move: Quelle muss ein Parameter oder eine lokale Variable ...` |
+| Typen verschieden oder nicht angegeben | `move: Quelle und Ziel brauchen denselben ausdruecklich angegebenen skalaren Typ` |
 | `@q` auf die Quelle | `move: die Quelle wird mit @ angesprochen` |
-| Quelle nach dem move genannt | `move: die Quelle ist nach dem move ungueltig (moved-out)` |
-| Ziel ungleich x86-64 | `region und move sind auf diesem Ziel nicht umgesetzt` |
+| Quelle nach dem move oder in `defer`/Abschluss genannt | `move: die Quelle ist nach dem move ungueltig (moved-out)` |
+| anderes Ziel (arm-cm, Windows-ARM64 und weitere) | `region und move sind auf diesem Ziel nicht umgesetzt` |
+| `@redundant` in einer Region auf lyxos, wasm32 | `@redundant ist auf diesem Ziel nicht umgesetzt` |
+| `@redundant` ohne Region auf den IR-Zielen | `globale @redundant ist ... nicht umgesetzt` |
+| `--tmr-sweep=schleife` mit `@redundant` in einer Region, arm64 und riscv64 | `--tmr-sweep=schleife prueft auf diesem Ziel keine @redundant-Modulvariablen` |
+| mehr als 64 `@redundant`-Variablen in Regionen, arm64 und riscv64 | `zu viele @redundant-Variablen in Regionen` |
 
 Platzbedarf je Variable: 8 Byte; mit `@redundant` 8200 Byte (Zelle A plus zwei
 Zellen im Abstand `CG_TMR_STRIDE` = 4096). Die Zahl steht zweimal
@@ -109,12 +117,26 @@ Eine Variable ohne `region` liegt außerhalb. Die Region wird **nicht** in einen
 eigenen Abschnitt gelegt und nicht mit `mprotect` geschützt: `ro` ist eine
 Prüfung des Compilers, kein MMU-Schutz.
 
+**IR-Ziele (#3879).** `ir_lower` legt je Region einen Block der Profilgröße in den
+Modulvariablen an, ab einer Seitengrenze; es gibt je Region genau einen Block, auch
+über Units hinweg. Die Reihenfolge der Variablen verschiedener Units in der Region
+ist nicht zugesichert. Auf arm64 und riscv64 gibt es dort auch `@redundant`
+(drei Zellen im Abstand 4096, derselbe Voter wie bei lokalen Variablen). Die Grenze
+je Region ist dort 1048576 Byte. Auf lyxos beginnt der Datenblock nicht auf einer
+Seite: Dort gelten nur die Abstände, nicht `Adresse & 0xFFF`. Eine Region in einer
+`.lyu` wird auf diesen Zielen abgewiesen.
+
 Code für `move q to g;`:
 
 1. Quelle lesen (bei `@redundant`-Quelle über den Voter).
 2. Schreiben wie bei jeder Zuweisung (bei TMR alle drei Zellen).
 3. Jede Zelle des Ziels zurücklesen und mit dem Wert vergleichen.
+   Die Regeln aus Abschnitt 4 gelten auch in importierten Units; ein `handler=` muss
+   dort sichtbar sein, wo der `move` steht.
 4. Bei Abweichung: Politik des Profils (Abschnitt 6, Punkt 3).
+5. Ergebnis von `__lyx_move` ist die Zahl der abweichenden Zellen. Mit `handler=NAME`
+   erzeugt der Parser `if (__lyx_move(q, g) != 0) { NAME(); }`. Der Aufruf läuft so
+   über den gewöhnlichen Weg des jeweiligen Ziels.
 
 ## 6. Entscheidungen zu den offenen Punkten
 
@@ -125,8 +147,9 @@ zulässt.
 1. **Quelle nach `move`: ungültig (moved-out).** Begründung: LF-04 verlangt,
    dass die Quelle „nicht unkontrolliert weiterverwendet“ wird. Ein Weiterleben
    unter neuer Typisierung bräuchte Typzustand je Programmstelle, den sema nicht
-   führt. Umgesetzt als Fehler bei **jeder** späteren Nennung im Rumpf, auch bei
-   einer Zuweisung (zu streng, aber nie falsch zugelassen), und bei `@q`. Eine
+   führt. Umgesetzt als Fehler bei jeder Nennung in einer späteren Anweisung bis
+   zum Ende des Blocks, der die Quelle deklariert, und bei jeder Nennung in
+   `defer` oder Abschluss. Das gilt auch bei einer Zuweisung (zu streng, aber nie falsch zugelassen), und bei `@q`. Eine
    Neuzuweisung später könnte man erlauben; das ist eine Lockerung und lässt
    sich nachziehen.
 2. **TMR-Speicher: explizite Region.** Begründung: Heap ist im Safety-Profil
@@ -137,8 +160,9 @@ zulässt.
 3. **Fault-Politik: Flag, Hard-Fault nur im Zielprofil.** Begründung: ein Trap
    ist auf Hardware ohne definierten Handler gefährlich; der Zähler
    (`MoveFehler()`) ist ohne Seiteneffekt. Wer einen Trap will, schreibt
-   `fault hard` ins Profil; dann folgt `ud2` (SIGILL, Exit 132). Ein Handler ist
-   Rest (Abschnitt 9).
+   `fault hard` ins Profil; dann folgt `ud2` (SIGILL, Exit 132; auf den IR-Zielen
+   Meldung und Exit 1). `handler=NAME` ruft zusätzlich zum Zähler eine Funktion
+   (#3879).
 4. **Kopierintegrität: Rücklesen und Verifizieren.** Begründung: keine
    Prüfsummenlogik nötig, jede Zelle wird einzeln gelesen. Grenze: Die Prüfung
    entdeckt Fehler **zwischen Schreiben und Rücklesen**; ein späterer Fehler ist
@@ -147,47 +171,65 @@ zulässt.
 5. **Profilgeltung: nur mit deklarierten Regionen, sonst laute Ablehnung.**
    Begründung: ein stilles Ignorieren von `region` wäre der „stille Default“,
    den die Arbeitsregeln verbieten. Ohne `--speicherprofil` ist jede `region`
-   ein Fehler; auf Nicht-x86-Zielen ebenso.
+   ein Fehler; auf nicht umgesetzten Zielen ebenso.
 
 ## 7. Abgrenzung zu den Anforderungen
 
 | Punkt | Stand |
 |---|---|
-| LF-01 Verschieben in Region | erledigt für Modulvariablen, x86-64 |
+| LF-01 Verschieben in Region | erledigt für Modulvariablen; x86-64, arm64, riscv64, lyxos, wasm32 |
 | LF-02 `@redundant` nachträglich | bestand: `tmr_upgrade` (#2909) |
-| LF-03 kombiniert | erledigt: Ziel mit `region` und `@redundant`, `move` schreibt alle Kopien |
-| LF-04 Quelle ungültig | erledigt für Parameter und lokale Oberebene |
-| LF-05 Mismatch-Verhalten | teilweise: Zähler, optional Trap; kein Handler |
-| LF-06 Typ-/Attributanpassung | teilweise: gleicher Ganzzahltyp wird verlangt; kein neues Typattribut |
+| LF-03 kombiniert | erledigt auf x86-64, arm64, riscv64: Ziel mit `region` und `@redundant`, `move` schreibt alle Kopien |
+| LF-04 Quelle ungültig | erledigt für Parameter, Lokale und zulässige Modulvariablen |
+| LF-05 Mismatch-Verhalten | erledigt für `move`: Zähler, Handler oder Trap |
+| LF-06 Typ-/Attributanpassung | teilweise: gleicher skalarer Typ wird verlangt; kein neues Typattribut |
 | LNF-01 Determinismus | erfüllt: Platz zur Übersetzungszeit, feste Befehlsfolge |
 | LNF-03 Trennung bei TMR | erfüllt: drei Seiten (4096 Byte Abstand) |
-| LNF-04 Interrupt-Sicherheit | **nicht umgesetzt** (kein Schutz gegen Unterbrechung zwischen den Schreibzugriffen) |
+| LNF-04 Interrupt-Sicherheit | **nicht umgesetzt**: siehe Abschnitt 9 |
 
 ## 8. Prüfung
 
-`tests/speicherregionen_2908_test.sh` (30 Fälle) misst am Erzeugnis: Offsets,
-Abstand, drei Zellen, Überstimmen einer verfälschten Kopie, Zähler mit und ohne
-Hook, Exit 132 mit und ohne Hook, 14 Abweisungen im Quelltext (mit zulässiger Gegenform),
-Profilfehler, IR-Ziel. Mit dem Compiler vor dieser Änderung schlagen 29 von 30
-Fällen fehl (nur der Altcode-Fall besteht).
+`tests/speicherregionen_2908_test.sh` (88 Fälle) misst am Erzeugnis: Offsets,
+Abstand, drei Zellen, Überstimmen einer verfälschten Kopie, Zähler und Handler mit
+und ohne Hook, Trap, die Ablage auf arm64, riscv64 (qemu), wasm32 (node) und lyxos
+(lokaler LBF-Lader, nur Ganzzahl), jede Abweisung mit zulässiger Gegenform.
 
 ## 9. Benannter Rest
 
-- **Handler** statt Zähler (LF-05): Profilzeile `handler=NAME`, der Codegen ruft
-  die Funktion im Abweichungszweig. Offen, weil die Aufrufkonvention im
-  Fehlerzweig (Register, Stack) eigens zu messen ist.
-- **Feste Hardware-Adressen** (`base=0x...`) und Linker-Abschnitte für
-  Bare-Metal-Ziele (arm-cm, esp32): nicht messbar ohne Hardware/Emulator-Profil.
-  Auf Linux wäre `base=` nur mit `MAP_FIXED` ehrlich umzusetzen.
-- **IR-Weg** (arm64, riscv64, lyxos, wasm32): `region` und `move` werden laut
-  abgewiesen. Lösungsweg: Regionsblock als Datenblock im IR-Datenbereich, `move`
-  als Kopie plus Rücklesen in `ir_lower`.
-- **Quelle global oder in verschachtelter Deklaration**, `move` in Zweigen und
-  Schleifen: abgewiesen; Lockerung braucht Flussanalyse in sema.
-- **Lokale Variablen in einer Region** (Region als Arena im Rahmen): abgewiesen.
-- **Aggregate und Gleitkomma** in Regionen: abgewiesen.
-- **MMU-Schutz für `ro`** und eigener ELF-Abschnitt je Region.
-- **LNF-04** Unterbrechungssicherheit des Kopiervorgangs.
-- **Doku-Prüfer:** `check_documentation.py --profile KTD-SOFT` lief: 0 Fehler, 11 Warnungen
-  und 5 Hinweise (überwiegend Satzlänge, heuristisch, nicht bereinigt). Freigabestatus:
-  Fachprüfung offen.
+- **Feste Hardware-Adressen** (`base=0x...`) und Linker-Abschnitte: Das Profil weist
+  `base=` laut ab. Die Adresse wäre am Erzeugnis belegbar; es fehlt die
+  Regionsablage in den 32-Bit-Backends. arm-cm adressiert jede Modulvariable als
+  4-Byte-Wort ab `CM_GLOBALS_BASE + Index * 4` (`src/backend/arm_cm_backend.lyx`,
+  Zeilen 746–764), xtensa über einen Literal-Pool. Lösungsweg: zuerst 4-Byte-Zellen
+  und `int64` in Paaren für die Regionsablage, dann eine Basis je Region in der
+  Adressrechnung. Auf Linux wäre `base=` nur mit `MAP_FIXED` ehrlich.
+- **`@redundant` in einer Region auf lyxos und wasm32:** Diese Ziele haben gar kein
+  `@redundant`, auch nicht für lokale Variablen (#1141).
+- **Lokale Variablen in einer Region:** Rekursion bräuchte je Region einen Stapel zur
+  Laufzeit und eine zweite Adressform für jeden Zugriff auf eine Lokale. Allein
+  `src/codegen_x86.lyx` hat 74 Aufrufe von `cg_findLocalIdx`.
+- **Aggregate** in Regionen: Arrays und Strukturen bekommen ihren Block im
+  Hauptdurchlauf; die Region verlegt heute nur den 8-Byte-Platz. `src/codegen_x86.lyx`
+  nennt `globalIsArray` an 29 Stellen, `src/ir_lower.lyx` braucht dieselbe
+  Verlegung.
+- **MMU-Schutz für `ro`:** In einer `ro`-Region liegt heute nie eine Variable; ein
+  Schutz hätte nichts zu schützen. **Offene Entscheidung:** Darf `ro` Variablen mit
+  festem Anfangswert aufnehmen? Dann folgen Schreibverbot in sema und `mprotect`
+  beim Start.
+- **LNF-04: Ein Schreibzugriff kann verloren gehen.** Die Zellen A, B, C werden
+  nacheinander geschrieben, und der Voter heilt beim Lesen. Liest eine Unterbrechung
+  nach A und noch einmal nach B, dann setzt die Heilung beide auf den alten Wert;
+  nach C gewinnt der alte Wert. Auf x86-64 mit `poke64` und Lesen nachgestellt
+  (Ausgabe 1, 1, 1 bei neuem Wert 2). Das Rücklesen eines `move` meldet die
+  Abweichung, eine gewöhnliche Zuweisung nicht. Ein zweiter Schreiber (Thread,
+  Signalbehandler) ist ebenso ungeschützt. `MoveFehler()` ist ein gemeinsamer
+  Zähler: Zählt ein Unterbrecher während eines `move` eine Abweichung, dann ruft
+  auch der unterbrochene `move` seinen Handler. Lösungsweg: Sperre je Ziel
+  (Unterbrechungen maskieren), dafür braucht jedes Ziel ein eigenes Mittel.
+- **LF-06 Typattribut:** Die Region hängt nur an der Deklaration (`c2`). Eine Prüfung
+  über Funktionsaufrufe braucht Regionen als Teil des Typs. `src/sema.lyx` prüft
+  Parametertypen über Typknoten; Parameter, Rückgabe und `^T` müssten die Region tragen.
+- **Nicht geprüft:** Regionen in Shared Libraries.
+- **Doku-Prüfer:** `check_documentation.py --profile KTD-SOFT`: 0 Fehler; die Warnungen
+  und Hinweise betreffen vor allem die Satzlänge und sind nicht bereinigt.
+  Freigabestatus: Fachprüfung offen.

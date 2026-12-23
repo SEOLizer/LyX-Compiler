@@ -175,6 +175,21 @@ fn main(): int64 {
   return 0;
 }
 LYXEOF
+    # #3889: Mikrocontroller. std.io ruft PrintFloat, std.text braucht alloc -- beides
+    # gibt es auf arm-cm4/esp32 nicht, und eine .lyu wird GANZ uebernommen (kein
+    # Wegschneiden ungenutzter Funktionen). Die Probe nimmt deshalb eine Unit ohne
+    # beides und liest eine Konstante UND eine Funktion aus dem Baum.
+    case "$ARCH" in
+      arm_cm|xtensa)
+        cat > "$BT/nutz.lyx" <<'LYXEOF'
+import std.error;
+fn main(): int64 {
+  PrintInt(ENOENT); PrintInt(GetErrorCode(0 - 5)); PrintLn("");
+  return 0;
+}
+LYXEOF
+        ;;
+    esac
     # #1294: auch hier mit Deckel. Eine Uebersetzung, die nicht zurueckkehrt
     # oder unbegrenzt alloziert, trifft sonst die ganze Maschine -- und dieser
     # Pruefer laeuft im Paketbau, nicht nur im Test.

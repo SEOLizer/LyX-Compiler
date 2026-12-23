@@ -70,5 +70,83 @@ if (cd "$T" && "$LYXC" --std-path="$ROOT" gut.lyx -o gut.bin) >"$T/gut.log" 2>&1
   (cd "$T" && ./gut.bin >/dev/null 2>&1); rc=$?
   [ "$rc" = 0 ] && ok "gueltige Nutzung" || nok "gueltige Nutzung: rc=$rc"
 else nok "gueltige Nutzung abgewiesen: $(grep -m1 error "$T/gut.log")"; fi
+# Map-FELD: m[k] lesen/schreiben, len(), Zeichenketten-Schluessel und -Werte, f64, self.m,
+# verschachteltes Struct -- Wert gemessen auf allen Zielen; nie zugewiesen bricht mit Meldung ab.
+cat > "$T/mf.lyx" <<'E'
+type S = struct { n: int64; m: Map<int64, int64>; s: Map<pchar, int64>; f: Map<int64, f64>; p: Map<int64, pchar>; };
+type C = class { m: Map<pchar, int64>; fn Put(k: pchar, v: int64) { self.m[k] := v; } fn N(): int64 { return len(self.m) + self.m["ab"c]; } fn Init() { self.m := {}; } };
+type O = struct { in_: S; };
+fn key(): pchar { return StrConcat("a"c, "b"c); }
+fn main(): int64 {
+  var o: S; o.m := {}; o.s := {}; o.f := {}; o.p := {};
+  var i: int64 := 0; while (i < 1000) { o.m[i] := i * 2; i += 1; }
+  PrintInt(o.m[999]); PrintLn(""c); PrintInt(len(o.m)); PrintLn(""c);
+  o.m[1] += 5; o.m[2] := o.m[1] + o.m[3]; PrintInt(o.m[2]); PrintLn(""c);
+  o.s["ab"c] := 4; PrintInt(o.s[key()]); PrintInt(len(o.s)); PrintLn(""c);
+  o.f[1] := 2.5; var v: f64 := o.f[1] * 2.0; PrintFloat(v); PrintLn(""c); PrintFloat(o.f[1]); PrintLn(""c);
+  o.p[3] := "ja"c; PrintLn(o.p[3]);
+  var c: C := new C(); c.Init(); c.Put("ab"c, 7); c.Put("cd"c, 1); PrintInt(c.N()); PrintLn(""c); PrintInt(c.m[key()]); PrintLn(""c);
+  var w: O; w.in_.m := {}; w.in_.m[4] := 40; PrintInt(w.in_.m[4]); PrintInt(len(w.in_.m)); PrintLn(""c);
+  if (5 in o.m) { PrintInt(1); } PrintLn(""c);
+  return 0;
+}
+E
+. "$ROOT/tests/lib/qemu.sh"
+ERWM="$(printf '1998\n1000\n13\n41\n5.000000\n2.500000\nja\n9\n7\n401\n1')"
+printf 'type S = struct { n: int64; m: Map<int64, int64>; };\nfn main(): int64 { var o: S; o.m[1] := 2; return 0; }\n' > "$T/mn.lyx"
+for z in "x86_64 -" "arm64 ${QEMU_ARM64:-false}" "riscv64 ${QEMU_RISCV64:-false}"; do
+  set -- $z; [ "$2" = - ] && q="" || q="$2"
+  [ -n "$q" ] && ! command -v "$q" >/dev/null 2>&1 && { echo "SKIP $1"; continue; }
+  if (cd "$T" && "$LYXC" --std-path="$ROOT" --target=$1 mf.lyx -o mf) >"$T/mf.log" 2>&1; then
+    got="$($q "$T/mf" 2>&1)"; [ "$got" = "$ERWM" ] && ok "$1 Map-Feld Index/len" || nok "$1 Map-Feld: $(echo "$got" | tr '\n' ' ')"
+  else nok "$1 Map-Feld baut nicht: $(grep -m1 error "$T/mf.log")"; fi
+  if (cd "$T" && "$LYXC" --std-path="$ROOT" --target=$1 mn.lyx -o mn) >"$T/mn.log" 2>&1; then
+    got="$($q "$T/mn" 2>&1)"; rc=$?; [ $rc = 1 ] && echo "$got" | grep -q "Map-Feld nicht initialisiert" && ok "$1 nie zugewiesen meldet" || nok "$1 nie zugewiesen rc=$rc $got"
+  else nok "$1 mn baut nicht"; fi
+done
+printf 'type S = class { m: Map<int64,int64>; };\nfn main(): int64 { var o: S := new S(); o.m := {1: 5}; var q: Map<int64,int64> := o.m; q[2] := 3; return q[1] + q[2]; }\n' > "$T/geb.lyx"
+if (cd "$T" && "$LYXC" --std-path="$ROOT" geb.lyx -o geb.bin) >"$T/geb.log" 2>&1; then (cd "$T" && ./geb.bin); rc=$?; [ $rc = 8 ] && ok "Map-Feld ueber Variable" || nok "Map-Feld ueber Variable rc=$rc"
+else nok "Map-Feld ueber Variable: $(grep -m1 error "$T/geb.log")"; fi
+# `in` mit Zeichenketten-Schluessel zur Laufzeit; Felder importierter Typen; Index/len und
+# Feld-Arrays im Rumpf einer importierten Unit (dort las der IR-Weg einen frisch geparsten Baum).
+cat > "$T/kx.lyx" <<'E'
+unit kx;
+pub type R = class { a: Map<pchar, pchar>; f: Map<int64, f64>; };
+E
+cat > "$T/imp.lyx" <<'E'
+import kx;
+var gf: Map<int64, f64> := {};
+fn main(): int64 {
+  var o: R := new R(); o.a := {}; o.f := {};
+  o.a["ab"c] := "ja"c; if (StrConcat("a"c,"b"c) in o.a) { PrintLn(o.a[StrConcat("a"c,"b"c)]); }
+  o.f[1] := 2.5; var v: f64 := o.f[1] * 2.0; PrintFloat(v); PrintLn(""c);
+  var l: Map<int64, f64> := {}; l[1] := 1.5; l[2] := 2; var x: f64 := l[1] * 2.0 + l[2]; PrintFloat(x); PrintLn(""c);
+  gf := {}; gf[1] := 0.5; var y: f64 := gf[1] * 3.0; PrintFloat(y); PrintLn(""c);
+  return 0;
+}
+E
+cat > "$T/ku.lyx" <<'E'
+unit ku;
+pub fn sum(x: int64[4]): int64 { x[1] := 7; return x[0] + x[1]; }
+pub type C = class { a: int64[4]; m: Map<int64,int64>; s: Map<pchar,int64>;
+  fn G(): int64 { self.a[0] := 5; var r: int64 := sum(self.a); return r * 100 + self.a[1]; }
+  fn H(k: int64): int64 { self.m := {}; self.m[k] := 9; return self.m[k] * 10 + len(self.m); }
+  fn I(): int64 { self.s := {}; self.s["ab"c] := 4; var t: int64 := 0; if (StrConcat("a"c,"b"c) in self.s) { t := 1; } return self.s[StrConcat("a"c,"b"c)] * 10 + t; } };
+E
+printf 'import ku;\nfn main(): int64 { var c: C := new C(); PrintInt(c.G()); PrintLn(""c); PrintInt(c.H(3)); PrintLn(""c); PrintInt(c.I()); return 0; }\n' > "$T/rumpf.lyx"
+printf 'type S = class { m: Map<int64,int64>; };\nfn main(): int64 { var o: S := new S(); if (1 in o.m) { PrintInt(1); } return 0; }\n' > "$T/inn.lyx"
+for z in "x86_64 -" "arm64 ${QEMU_ARM64:-false}" "riscv64 ${QEMU_RISCV64:-false}"; do
+  set -- $z; [ "$2" = - ] && q="" || q="$2"
+  [ -n "$q" ] && ! command -v "$q" >/dev/null 2>&1 && continue
+  for f in "imp $(printf 'ja\n5.000000\n3.000000\n1.500000')" "rumpf $(printf '1207\n91\n41')"; do
+    n="${f%% *}"; e="${f#* }"
+    if (cd "$T" && "$LYXC" --std-path="$ROOT" --target=$1 $n.lyx -o $n) >"$T/$n.log" 2>&1; then
+      got="$($q "$T/$n" 2>&1)"; [ "$got" = "$e" ] && ok "$1 $n: Map-Feld" || nok "$1 $n: $(echo "$got" | tr '\n' ' ')"
+    else nok "$1 $n baut nicht: $(grep -m1 error "$T/$n.log")"; fi
+  done
+  if (cd "$T" && "$LYXC" --std-path="$ROOT" --target=$1 inn.lyx -o inn) >"$T/inn.log" 2>&1; then
+    got="$($q "$T/inn" 2>&1)"; echo "$got" | grep -q "Map-Feld nicht initialisiert" && ok "$1 in auf null-Feld meldet" || nok "$1 in auf null-Feld: $got"
+  else nok "$1 inn baut nicht"; fi
+done
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]

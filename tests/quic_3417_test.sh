@@ -70,6 +70,71 @@ for m in aes128 chacha; do
   chk gross 1 "$m: 200000 Byte nach zwei Erneuerungen"
 done
 
+lauf uni u
+chk uni_id 2 "uni: erster eigener unidirektionaler Stream hat die ID 2"
+chk uni_lesen -1 "uni: Lesen auf dem eigenen Sendestrom abgewiesen"
+chk uni_write 5000 "uni: 5000 Byte geschrieben"
+srv "strom 2 len 5000" "uni: Server hat Stream 2 vollstaendig samt FIN"
+chk srv_uni_id 3 "uni: Stream der Gegenseite (ID 3) angenommen"
+chk srv_uni_len 5000 "uni: 5000 Byte gelesen"
+chk srv_uni_gleich 1 "uni: bitgleich"
+chk srv_uni_schreiben -1 "uni: Schreiben auf dem Lesestrom abgewiesen"
+chk srv_bidi_id 1 "uni: bidirektionaler Stream der Gegenseite (ID 1) angenommen"
+chk srv_bidi_antwort 16 "uni: darauf geantwortet"
+srv "antwort True" "uni: Server liest die Antwort bitgleich"
+chk uni_weitere 3 "uni: danach genau 3 weitere (Grenze 4)"
+chk uni_rc 0 "uni: keine Verletzung gemeldet"
+srv "^ende 0x0" "uni: fehlerfreies CONNECTION_CLOSE"
+
+# Migration (RFC 9000 9): zweimal neuer Port samt neuer ID, der Server folgt.
+lauf any m
+chk vor 1 "Migration: Echo vorher"
+chk mig1 1 "Migration: erster Pfadwechsel bestaetigt"
+chk nach1 1 "Migration: Echo auf dem neuen Pfad"
+chk mig2 1 "Migration: zweiter Pfadwechsel (neue ID nachgeliefert)"
+chk nach2 1 "Migration: 200000 Byte bitgleich danach"
+chk mig_rc 0 "Migration: keine Verletzung"
+n=$(grep '^pfad ' "$TMP/srv.log" | awk '{print $2}' | sort -u | wc -l)
+[ "$n" = 3 ] && ok "Migration: Server sah drei Quellports" || no "Migration: Quellports beim Server" "$n: $(grep '^pfad' "$TMP/srv.log")"
+srv "^ende 0x0" "Migration: fehlerfreies CONNECTION_CLOSE ueber den neuen Pfad"
+
+lauf sperre m
+chk mig1 0 "stummer neuer Pfad: QUICMigrate meldet false"
+chk nach1 1 "stummer neuer Pfad: Verbindung laeuft auf dem alten weiter"
+srv "^gesperrt .* 1200" "stummer neuer Pfad: PATH_CHALLENGE ging mit 1200 Byte hinaus"
+
+lauf tp:disable_active_migration=1 m
+chk mig1 0 "disable_active_migration: kein Wechsel"
+chk nach1 1 "disable_active_migration: Verbindung laeuft weiter"
+
+# Staukontrolle (RFC 9002), von aussen am Proxy gemessen: Umlauf 200 ms, ein
+# verworfenes Datagramm. Ohne Fenster gingen 64 KiB im ersten Schub hinaus.
+lauf stau t
+chk stau_write 600000 "Stau: 600000 Byte angenommen"
+srv "stau empfangen 600000" "Stau: trotz Verlust vollstaendig"
+if MELDUNG="$(python3 - "$TMP/srv.log" <<'PYEOF'
+import sys
+z = open(sys.argv[1]).read().splitlines()
+s = [int(l.split()[1]) for l in z if l.startswith("schub ")]
+v = next(i for i, l in enumerate(z) if l.startswith("verworfen nach schub"))
+vor = sum(1 for l in z[:v] if l.startswith("schub "))
+print("schuebe", s, "verlust in Schub", vor + 1)
+assert s[0] <= 13200, "erster Schub ueber dem Anfangsfenster"
+assert 18000 <= s[1] <= 28000, "slow start: zweiter Schub verdoppelt"
+spitze = max(s[:vor + 1])
+# Nach dem Verlust: halbiert und dann nur noch linear -- in den naechsten
+# Umlaeufen reicht kein Schub an die Spitze heran (slow start wuerde verdoppeln).
+# Nur Schranken: die Pausenerkennung darf einen Schub teilen.
+nach = s[vor + 1:vor + 6]
+assert len(nach) >= 4, f"zu wenige Schuebe nach dem Verlust: {nach}"
+assert min(nach) <= spitze * 0.7, f"keine Halbierung: {spitze} -> {nach}"
+assert nach[0] <= spitze * 0.8, f"Fenster nicht halbiert: {spitze} -> {nach}"
+# Lineares Wachstum darf in fuenf Umlaeufen ueber 80 % steigen (CI: 36384/44343).
+assert max(nach) <= spitze * 0.9, f"Fenster nach dem Verlust zu gross: {spitze} -> {nach}"
+PYEOF
+)"; then ok "Stau: Anfangsfenster, slow start, Halbierung, lineares Wachstum"; else no "Stau" "$MELDUNG"; fi
+echo "    $MELDUNG"
+
 lauf any r
 chk sitzung 256 "0-RTT: Sitzungsticket empfangen und exportiert"
 chk frueh 2 "0-RTT: angenommen (Client)"

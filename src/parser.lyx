@@ -7,6 +7,8 @@ import src.lexer;
 import src.std.alloc;
 import src.std.io;
 import src.backend.cpu_merkmale;   // #2868: EINE Tabelle fuer @cpu/--target-cpu
+import src.backend.builtin_typen;
+import src.speicherprofil;         // #3879: handler=NAME aus dem Zielprofil
 
 // ============================================================================
 // AST Node Kind Constants
@@ -68,9 +70,12 @@ pub con NK_CALL:      int64 := 49;
 pub con CAST_DEREF:   int64 := 2;
 con CAST_ZEIGER_KLASSE: int64 := 5;   // `p as? K`/`p is K` hinter ^B: Quelle als Klasse lesen (sema prueft, dass B eine ist)
 con CAST_ZEIGER_GLEICH: int64 := 6;   // `p as? ^U`/`p is ^U` hinter ^Skalar: nur gleiches Ziel (sema prueft)
+pub con CAST_DEREF_OFFEN: int64 := 7;   // #3878: `p^`, Ziel steht in einer anderen Unit; sema fuellt aus
 con CAST_SPEICHERN: int64 := 4;   // `p^ := v` auf ^f32/^f64, sema liest denselben Wert
 con PZ_F32: int64 := 40;   // _zeigerBreite: Gleitkomma-Ziel (keine Bytebreite)
 con PZ_F64: int64 := 80;
+con PZ_F16: int64 := 160;   // ^f16 / ^bf16 (#3859): 2 Byte Muster, Wandlung ueber die Builtins
+con PZ_BF16: int64 := 161;
 pub con NK_INDEX:     int64 := 50;
 pub con NK_FIELD:     int64 := 51;
 pub con NK_NEW:       int64 := 52;
@@ -869,6 +874,9 @@ pub type Parser = class {
   scopeTiefe: int64;   // #3173: >0 im Block von `scope e { .. }` (`spawn` nur dort)
   closureLokal: int64;
   numOutLine:   int64;   // erstes num ausserhalb eines Rumpfes
+  // #3814: Befund, den erst sema entscheiden kann (`num` koennte aus einem Import stammen).
+  pub numSpaetZeile: int64;
+  pub numSpaetMsg:   pchar;
 
   // Recursion depth guard — prevents stack-overflow DoS via deeply nested expressions
   parseDepth: int64;
@@ -877,6 +885,7 @@ pub type Parser = class {
   blockDepth: int64;
   // #3172/#2831: sichtbare Deklarationen (VAR_DECL/PARAM) -- `for x in S` und
   // `delete m[k]` werden schon hier aufgeloest, weil ir_lower Units selbst parst.
+  klasse:     int64;   // #3838: Deklaration, in deren Rumpf gelesen wird (-1 = keine)
   dekl:       int64;
   deklN:      int64;
   deklCap:    int64;
@@ -889,6 +898,7 @@ pub type Parser = class {
   pzN:      int64;
   pzCap:    int64;
   pzGlobal: int64;   // Saetze der Modulebene (Untergrenze beim Zuruecksetzen)
+  pub zeigerOffenOk: int64;   // #3878: nur im Parser der Hauptuebersetzung (sema sieht den Baum)
   atOhneAs: int64;   // #2813: ParsePostfix hinter `@` nimmt kein `as`
   elseIfDepth: int64;
   // #3201: Verschachtelung fuer break/continue im `exhausted`-Block und
@@ -1870,8 +1880,8 @@ pub type Parser = class {
   }
 
   // `num` ist nur kontextabhaengig: erklaert die Datei selbst einen Typ
-  // dieses Namens, meint `num` diesen. shortcut: ein IMPORTIERTER Typ `num`
-  // wird nicht erkannt (es gibt keinen im Bestand); bei Bedarf nach sema.
+  // dieses Namens, meint `num` diesen. Ein IMPORTIERTER Typ `num` ist dem Parser
+  // unbekannt: in Dateien mit Importen entscheidet sema (numSpaet*, #3814).
   fn _numEigenerTyp(): int64 {
     var i: int64 := 1;
     while (self.TokKind(i) != TK_EOF) {
@@ -1885,13 +1895,29 @@ pub type Parser = class {
     return 0;
   }
 
+  fn _numHatImport(): int64 {
+    var i: int64 := 0;
+    while (self.TokKind(i) != TK_EOF) {
+      if (self.TokKind(i) == TK_IMPORT) { return 1; }
+      i := i + 1;
+    }
+    return 0;
+  }
+
   // Rangfolge Funktion > Unit; ohne Profil NUM001, sonst NUM005.
   fn _numEnde() {
     if (self.numCount == 0 && self.numOutLine == 0 && self.numUnitLine == 0) { return; }
     var eigen: int64 := self._numEigenerTyp();
+    // #3814: nur ohne Unit-Profil -- @numeric(...); meint sicher das eingebaute num.
+    var spaet: int64 := 0;
+    if (eigen == 0 && self.numUnitLine == 0 && self._numHatImport() != 0) { spaet := 1; }
     if (eigen == 0 && self.numOutLine != 0) {
-      self._numMeld(self.numOutLine, "NUM005: `num` ist nur lokal in Funktionsruempfen zulaessig"c);
-      return;
+      if (spaet == 0) {
+        self._numMeld(self.numOutLine, "NUM005: `num` ist nur lokal in Funktionsruempfen zulaessig"c);
+        return;
+      }
+      self.numSpaetZeile := self.numOutLine;
+      self.numSpaetMsg := "NUM005: `num` ist nur lokal in Funktionsruempfen zulaessig"c;
     }
     var i: int64 := 0;
     while (i < self.numCount) {
@@ -1903,7 +1929,14 @@ pub type Parser = class {
       var woher: pchar := "Funktion"c;
       if (zeile == 0) { prof := self.numUnitProf; zeile := self.numUnitLine; woher := "Unit"c; }
       // Eintrag nur aus `num`-Nutzung eines eigenen Typs: nichts zu pruefen.
-      if (!(eigen != 0 && accLine == 0 && peek64(base + 16) == 0)) {
+      var nurTyp: int64 := 0;
+      if (accLine == 0 && peek64(base + 16) == 0) { nurTyp := 1; }
+      if (spaet != 0 && nurTyp != 0) {
+        if (self.numSpaetZeile == 0) {
+          self.numSpaetZeile := self.TokLine(self.NTokIdx(ni));
+          self.numSpaetMsg := "NUM001: `num`/@accuracy ohne Profil (@numeric an der Funktion oder @numeric(...); der Unit)"c;
+        }
+      } else if (!(eigen != 0 && nurTyp != 0)) {
         var fnZeile: int64 := self.TokLine(self.NTokIdx(ni));
         if (zeile == 0) {
           self._numMeld(fnZeile, "NUM001: `num`/@accuracy ohne Profil (@numeric an der Funktion oder @numeric(...); der Unit)"c);
@@ -2068,17 +2101,6 @@ pub type Parser = class {
     return AZ_SONST;
   }
 
-  fn _nurAussenWirksam(tokIdx: int64): int64 {
-    if self._tokTextEq(tokIdx, "dal"c)         != 0 { return 1; }
-    if self._tokTextEq(tokIdx, "stack_limit"c) != 0 { return 1; }
-    if self._tokTextEq(tokIdx, "wcet"c)        != 0 { return 1; }
-    if self._tokTextEq(tokIdx, "integrity"c)   != 0 { return 1; }
-    if self._tokTextEq(tokIdx, "jni"c)         != 0 { return 1; }
-    if self._tokTextEq(tokIdx, "operation"c)   != 0 { return 1; }
-    // #3823: @must_use, @volatile, @redundant und @align gelten im @if-Block.
-    return 0;
-  }
-
   // #3706: die EINE Zielpruefung. Laeuft die Attributkette ab Token `von` bis
   // self.cur ab (auch `pub` dazwischen) und weist ab, was am Ziel nicht wirkt.
   // Gemeldet wird die Zeile des Attributs.
@@ -2087,16 +2109,6 @@ pub type Parser = class {
     while (i < self.cur) {
       if (self.TokKind(i) == TK_AT && self.TokKind(i + 1) == TK_IDENT) {
         var maske: int64 := self._annoZielMaske(i + 1);
-        // _parseTopDeclBody traegt diese Attribute nicht weiter (`@dal` ging an
-        // die naechste Funktion hinter dem Block): abweisen statt verwerfen.
-        if ((ziel & AZ_IFBLOCK) != 0 && self._nurAussenWirksam(i + 1) != 0 && self.hadError == 0) {
-          self.hadError := 1;
-          EPrintStr("Parse error at line "c);
-          EPrintInt(self.TokLine(i + 1));
-          EPrintStr(": @"c);
-          self._printTokTextErr(i + 1);
-          EPrintStr(" ist in einem @if-Block nicht umgesetzt (#3706)\n"c);
-        }
         if (maske >= 0 && (maske & ziel) == 0 && self.hadError == 0) {
           self.hadError := 1;
           EPrintStr("Parse error at line "c);
@@ -2538,7 +2550,7 @@ pub type Parser = class {
     self.cur      := 0;
     self.hadError := 0;
     self.lyuDekl  := 0;   // #2014
-    self.deklCap := 64; self.deklN := 0; self.dekl := alloc(64 * 8); self.mapopsNoetig := 0;
+    self.klasse := 0 - 1; self.deklCap := 64; self.deklN := 0; self.dekl := alloc(64 * 8); self.mapopsNoetig := 0;
     self.allowBuf := 0; self.allowCount := 0; self.allowCap := 0;   // #3403
     self.qualBuf := 0; self.qualCount := 0;   // #2833
     self.ifdBuf := 0; self.ifdN := 0; self.ifdCap := 0;   // #2834
@@ -2595,7 +2607,7 @@ pub type Parser = class {
     self.numTab := 0; self.numCount := 0; self.numCap := 0;   // #3648
     self.numProf := 0; self.numProfLine := 0; self.numAccLine := 0;
     self.numUnitProf := 0; self.numUnitLine := 0; self.numFnCount := 0;
-    self.numInBody := 0; self.numUses := 0; self.numOutLine := 0;
+    self.numInBody := 0; self.numUses := 0; self.numOutLine := 0; self.numSpaetZeile := 0;
 
     self.gtBuf := 0; self.gtN := 0; self.gtCap := 0;   // #2134
     self.pzBuf := 0; self.pzN := 0; self.pzCap := 0; self.pzGlobal := 0; self.atOhneAs := 0;   // #2837
@@ -3018,6 +3030,8 @@ pub type Parser = class {
         || self._pzName(s, l, "u64"c) || self._pzName(s, l, "pchar"c)) { return 8; }
     if (self._pzName(s, l, "f32"c)) { return PZ_F32; }
     if (self._pzName(s, l, "f64"c)) { return PZ_F64; }
+    if (self._pzName(s, l, "f16"c)) { return PZ_F16; }
+    if (self._pzName(s, l, "bf16"c)) { return PZ_BF16; }
     if (self._pzName(s, l, "void"c)) { return 0 - 1; }
     return 0;
   }
@@ -3058,6 +3072,13 @@ pub type Parser = class {
       else if (w == 4) { self._pzSynth(val, "peek32"c); }
       else if (w == PZ_F32) { self._pzSynth(val, "peek32f"c); }
       else if (w == PZ_F64) { self._pzSynth(val, "peekf64"c); }
+      else if (w == PZ_F16 || w == PZ_BF16) {
+        self._pzSynth(val, "peek16"c);
+        var w16: int64 := self._alloc(NK_CALL, ti);
+        self._sc0(w16, val);
+        if (w == PZ_F16) { self._pzSynth(w16, "f16_to_f32"c); } else { self._pzSynth(w16, "bf16_to_f32"c); }
+        val := w16;
+      }
       else { self._pzSynth(val, "peek64"c); }
     }
     var c: int64 := self._alloc(NK_CAST, ti);
@@ -3214,11 +3235,14 @@ pub type Parser = class {
       self._err("p^ := v: nur skalare Zielwerte (Struct-Felder einzeln: p^.feld := v)"c);
       return ziel;
     }
+    // Bei ^f16 steht um das peek16 noch die Weitung (f16_to_f32): gebraucht wird das innere.
+    if (w == PZ_F16 || w == PZ_BF16) { call := self.NChild0(call); }
     if (w == 1) { self._pzSynth(call, "poke8"c); }
     else if (w == 2) { self._pzSynth(call, "poke16"c); }
     else if (w == 4) { self._pzSynth(call, "poke32"c); }
     else if (w == PZ_F32) { self._pzSynth(call, "poke32f"c); }
     else if (w == PZ_F64) { self._pzSynth(call, "pokef64"c); }
+    else if (w == PZ_F16 || w == PZ_BF16) { self._pzSynth(call, "poke16"c); }
     else { self._pzSynth(call, "poke64"c); }
     // Gleitkommaziel: pokef64 legt das Wort roh ab. Der Wert wird wie bei `s.f := e`
     // gewandelt; sema prueft durch diesen Knoten hindurch (CAST_SPEICHERN).
@@ -3228,6 +3252,16 @@ pub type Parser = class {
       self._sc1(cv, inner);
       self._siv(cv, CAST_SPEICHERN);
       rhs := cv;
+    } else if (w == PZ_F16 || w == PZ_BF16) {
+      // Wie am Feld: erst auf f32, dann das 16-Bit-Muster (sema packt beides wieder aus).
+      var ft: int64 := self._alloc(NK_TYPE_NAME, ti);
+      self._pzSynth(ft, "f32"c);
+      var c32: int64 := self._alloc(NK_CAST, ti);
+      self._sc0(c32, rhs); self._sc1(c32, ft); self._siv(c32, CAST_SPEICHERN);
+      var m: int64 := self._alloc(NK_CALL, ti);
+      self._sc0(m, c32);
+      if (w == PZ_F16) { self._pzSynth(m, "f32_to_f16"c); } else { self._pzSynth(m, "f32_to_bf16"c); }
+      rhs := m;
     }
     self._sn(self.NChild0(call), rhs);
     self._sc3(call, inner);
@@ -3863,7 +3897,28 @@ pub type Parser = class {
           continue;
         }
         var nx: int64 := self.TokKind(self.cur + 1);
-        if (nx == TK_SEMI || nx == TK_RPAREN || nx == TK_COMMA || nx == TK_ASSIGN || nx == TK_DOT) {
+        // #3878: fuer ein Ziel aus einer anderen Unit zaehlen auch Folgezeichen, mit denen kein
+        // Ausdruck beginnen kann (`p^ + 1`); `-` bleibt XOR (`x ^ -1`).
+        var offenFolgt: int64 := 0;
+        if (self.zeigerOffenOk != 0 && (nx == TK_PLUS || nx == TK_STAR || nx == TK_SLASH || nx == TK_PERCENT || nx == TK_EQ2
+            || nx == TK_NEQ || nx == TK_LT || nx == TK_LE || nx == TK_GT || nx == TK_GE || nx == TK_AND || nx == TK_OR
+            || nx == TK_RBRACK)) { offenFolgt := 1; }
+        if (nx == TK_SEMI || nx == TK_RPAREN || nx == TK_COMMA || nx == TK_ASSIGN || nx == TK_DOT || offenFolgt != 0) {
+          if (self.zeigerOffenOk != 0) {
+            var ot: int64 := self.cur;
+            self.Advance();
+            var pk: int64 := self._alloc(NK_CALL, ot);
+            self._sc0(pk, base);
+            self._pzSynth(pk, "peek64"c);
+            var zt: int64 := self._alloc(NK_TYPE_NAME, ot);
+            self._pzSynth(zt, "?"c);
+            if (self.Check(TK_DOT) == 0) { self._siv(zt, 2); }   // Struct-Ziel ginge nur vor `.`
+            base := self._alloc(NK_CAST, ot);
+            self._sc0(base, pk);
+            self._sc1(base, zt);
+            self._siv(base, CAST_DEREF_OFFEN);
+            continue;
+          }
           self._err("p^: hier ist kein Zeiger sichtbar (Variable, Parameter, Feld oder freie Funktion vom Typ ^T aus dieser Unit, oder `x as ^T`; sonst erst an eine ^T-Variable binden)"c);
           self.Advance();
           continue;
@@ -3974,7 +4029,10 @@ pub type Parser = class {
           if (gAnsichtPruefen != 0) { vName := "_ansicht_neu_p"c; }
           var lo: int64 := self.NChild0(idx);
           var hi: int64 := self.NChild1(idx);
-          self._sn(base, lo); self._sn(lo, hi); self._sn(hi, -1);
+          // #3811: viertes Argument = Elementbreite; sema setzt sie fuer schmale Arrays.
+          var br: int64 := self._alloc(NK_LIT_INT, ti);
+          self._siv(br, 8);
+          self._sn(base, lo); self._sn(lo, hi); self._sn(hi, br); self._sn(br, -1);
           n := self._alloc(NK_CALL, ti);
           self._ssv(n, (vName as int64) - (self.src as int64), StrLen(vName));
           self._siv(n, 0);
@@ -5118,6 +5176,21 @@ pub type Parser = class {
       self.cur := ti + 4;
       self.Match(TK_SEMI);
       self.regionSeen := 1;
+      // #3879: __lyx_move liefert die Zahl der abweichenden Zellen. Mit `handler=NAME`
+      // im Zielprofil entsteht `if (__lyx_move(x, g) != 0) { NAME(); }` -- der
+      // Aufruf laeuft so ueber den gewoehnlichen Weg aller Ziele.
+      if (spHandler != 0) {
+        var mvV: int64 := self._alloc(NK_BINOP, ti);
+        self._siv(mvV, TK_NEQ);
+        self._sc0(mvV, mvC); self._sc1(mvV, self._synZahl(ti, 0));
+        var mvH: int64 := self._alloc(NK_EXPR_STMT, ti);
+        self._sc0(mvH, self._synRuf(ti, spHandler as pchar, 0 - 1, 0 - 1, 0 - 1));
+        var mvBl: int64 := self._alloc(NK_BLOCK, ti);
+        self._sc0(mvBl, mvH);
+        var mvW: int64 := self._alloc(NK_IF, ti);
+        self._sc0(mvW, mvV); self._sc1(mvW, mvBl);
+        return mvW;
+      }
       var mvS: int64 := self._alloc(NK_EXPR_STMT, ti);
       self._sc0(mvS, mvC);
       return mvS;
@@ -5455,11 +5528,26 @@ pub type Parser = class {
       if (self.NKind(expr) == NK_CAST && self.NIVal(expr) == CAST_DEREF) {
         return self._derefSpeichern(expr, rhs, ti);
       }
+      if (self.NKind(expr) == NK_CAST && self.NIVal(expr) == CAST_DEREF_OFFEN) {
+        // #3878: Breite und Gleitkomma-Wandlung kennt erst sema: `poke(p, cast(rhs))`.
+        var call: int64 := self.NChild0(expr);
+        self._pzSynth(call, "p^_ohne_Zieltyp"c);   // sema setzt poke8..pokef64
+        var cv: int64 := self._alloc(NK_CAST, ti);
+        self._sc0(cv, rhs);
+        self._sc1(cv, self.NChild1(expr));
+        self._siv(cv, CAST_SPEICHERN);
+        self._sn(self.NChild0(call), cv);
+        self._sc3(call, self.NChild1(expr));
+        self._siv(self.NChild1(expr), 1);
+        var st: int64 := self._alloc(NK_EXPR_STMT, ti);
+        self._sc0(st, call);
+        return st;
+      }
       var n: int64 := self._alloc(NK_ASSIGN, ti);
       self._sc0(n, expr); self._sc1(n, rhs);
       return n;
     }
-    if (self.NKind(expr) == NK_CAST && self.NIVal(expr) == CAST_DEREF
+    if (self.NKind(expr) == NK_CAST && (self.NIVal(expr) == CAST_DEREF || self.NIVal(expr) == CAST_DEREF_OFFEN)
         && self.Check(TK_SEMI) == 0 && self.Check(TK_RBRACE) == 0) {
       self._err("p^: `++`, `--` und `+=` sind nicht umgesetzt -- `p^ := p^ + x` schreiben"c);
     }
@@ -5764,6 +5852,97 @@ pub type Parser = class {
     return 0 - 1;
   }
 
+  // #3838: Typ aus einer importierten Unit -- der Parser kennt ihn nicht. Er setzt
+  // den Platzhalter `?elem`/`?key`/`?val` (iVal = Name des Globals bzw. Alias),
+  // sema fuellt ihn beim Import der Unit (GtElemEinhaengen). Ungefuellt weisen
+  // x86 und ir_lower den Knoten ab.
+  fn _offenTyp(marke: pchar, name: int64): int64 {
+    var t: int64 := self._synKnotenName(NK_TYPE_NAME, self.cur, marke);
+    self._siv(t, name);
+    return t;
+  }
+
+  // Name, dessen Typ nur eine importierte Unit kennen kann: nirgends hier
+  // deklariert, oder mit einem Typnamen, den diese Datei nicht deklariert.
+  fn _fremdName(nameTok: int64): int64 {
+    var i: int64 := 0;
+    var hatImport: int64 := 0;
+    while (i < self.cur && hatImport == 0) {
+      if (self.TokKind(i) == TK_IMPORT) { hatImport := 1; }
+      i += 1;
+    }
+    if (hatImport == 0) { return 0 - 1; }
+    var n: int64 := self._synIdent(self.cur, nameTok);
+    i := self.deklN - 1;
+    while (i >= 0) {
+      var d: int64 := peek64(self.dekl + i * 8);
+      if (self._gtSeq(self.NSVal(d), self.NSLen(d), self.NSVal(n), self.NSLen(n)) != 0) {
+        var t: int64 := self.NChild0(d);
+        // eingebaute Grundtypen sind nie fremd: `for i in x` mit x: int64 meldet
+        if (t >= 0 && self.NKind(t) == NK_TYPE_NAME && self.NChild0(t) < 0 && self._typDekl(t) < 0
+            && _irEingebautId(self.NSVal(t), self.NSLen(t)) == 0) { return t; }
+        return 0 - 1;
+      }
+      i := i - 1;
+    }
+    return n;
+  }
+
+  // Platzhalter aus der Unit `rv` fuellen (Modulvariable bzw. Array-Alias).
+  fn GtElemEinhaengen(rv: int64): int64 {
+    var sN: int64 := peek64(rv + 16);
+    var sS: int64 := peek64(rv + 24);
+    var sNc: int64 := peek64(rv + 80);
+    var cnt: int64 := 0;
+    var nmax: int64 := self.nodeCount;
+    var n: int64 := 0;
+    while (n < nmax) {
+      if (self.NKind(n) == NK_TYPE_NAME && self.NSLen(n) >= 4 && StrCharAt(self.NSVal(n), 0) == 63) {
+        var teil: int64 := StrCharAt(self.NSVal(n), 1);   // 'e' Element, 'k' Schluessel, 'v' Wert
+        var nm: int64 := self.NIVal(n);
+        var d: int64 := 0;
+        while (d < sNc) {
+          var sd: int64 := sN + d * PARSER_NODE_SIZE;
+          var k: int64 := peek64(sd);
+          var sz: int64 := peek64(sd + NODE_OFF_C0);
+          if (sz >= 0 && peek64(sd + NODE_OFF_ISPUB) != 0
+              && (k == NK_VAR_DECL || k == NK_CON_DECL || k == NK_TYPE_DECL)
+              && self._gtSeq((sS + peek64(sd + NODE_OFF_SVAL)) as pchar, peek64(sd + NODE_OFF_SLEN), self.NSVal(nm), self.NSLen(nm)) != 0) {
+            var zs: int64 := sN + sz * PARSER_NODE_SIZE;
+            var zk: int64 := peek64(zs);
+            var q: int64 := 0 - 1;
+            if (teil == 101 && (zk == NK_TYPE_ARRAY || zk == NK_TYPE_ARRAY_FIXED)) { q := peek64(zs + NODE_OFF_C0); }
+            else if (teil != 101 && zk == NK_TYPE_NAME && peek64(zs + NODE_OFF_SLEN) == 3
+                     && self._gtSeq((sS + peek64(zs + NODE_OFF_SVAL)) as pchar, 3, "Map"c, 3) != 0) {
+              if (teil == 107) { q := peek64(zs + NODE_OFF_C0); } else { q := peek64(zs + NODE_OFF_C1); }
+            }
+            // eine Zeile [M]T braucht die elementweise Kopie, die der Parser nicht gebaut hat
+            if (q >= 0 && peek64(sN + q * PARSER_NODE_SIZE) != NK_TYPE_ARRAY_FIXED) {
+              var neu: int64 := self._aliasKlon(sN, sS, q);
+              memcpy(self._noff(n), self._noff(neu), PARSER_NODE_SIZE);
+              cnt += 1;
+            }
+            d := sNc;
+          }
+          d += 1;
+        }
+      }
+      n += 1;
+    }
+    return cnt;
+  }
+
+  // Wie _deklTyp, fuer den Namen eines Knotens.
+  fn _deklName(nm: pchar, nl: int64): int64 {
+    var i: int64 := self.deklN - 1;
+    while (i >= 0) {
+      var d: int64 := peek64(self.dekl + i * 8);
+      if (self._gtSeq(self.NSVal(d), self.NSLen(d), nm, nl) != 0) { return self.NChild0(d); }
+      i := i - 1;
+    }
+    return 0 - 1;
+  }
+
   fn _istTyp(tn: int64, name: pchar, len: int64): int64 {
     if (tn < 0 || self.NKind(tn) != NK_TYPE_NAME) { return 0; }
     return self._gtSeq(self.NSVal(tn), self.NSLen(tn), name, len);
@@ -5888,11 +6067,205 @@ pub type Parser = class {
     return rn;
   }
 
-  fn _parseForArray(ti: int64, varTok: int64): int64 {
-    self.Advance();   // 'in'
-    var sTok: int64 := self.cur;
-    self.Advance();
-    var tn: int64 := self._deklTyp(sTok);
+  // #3838: Typknoten des Sammlungsausdrucks -- wie _pzTypVon, dazu `self`,
+  // Methodenergebnis und Typalias. Nur was in DIESER Unit VOR der Stelle steht.
+  // Liefert fuer `self` die Klassendeklaration selbst, -1 wenn unbekannt.
+  fn _sammlTyp(e: int64): int64 {
+    if (e < 0) { return 0 - 1; }
+    var k: int64 := self.NKind(e);
+    var t: int64 := 0 - 1;
+    if (k == NK_IDENT) {
+      if (self.klasse >= 0 && self._gtSeq(self.NSVal(e), self.NSLen(e), "self"c, 4) != 0) { return self.klasse; }
+      t := self._deklName(self.NSVal(e), self.NSLen(e));
+    } else if (k == NK_CAST) {
+      t := self.NChild1(e);
+    } else if (k == NK_INDEX) {
+      var at: int64 := self._sammlTyp(self.NChild0(e));
+      if (at >= 0 && (self.NKind(at) == NK_TYPE_ARRAY || self.NKind(at) == NK_TYPE_ARRAY_FIXED)) { t := self.NChild0(at); }
+    } else if (k == NK_FIELD) {
+      var f: int64 := self._sammlGlied(self.NChild0(e), e, 0);
+      if (f >= 0) { t := self.NChild0(f); }
+    } else if (k == NK_CALL && self.NIVal(e) == 0) {
+      t := self._pzSuche(self.NSVal(e), self.NSLen(e), 1);
+    } else if (k == NK_CALL && self.NIVal(e) == 1) {
+      var m: int64 := self._sammlGlied(self.NChild0(e), e, 1);
+      if (m >= 0) { t := self.NChild1(m); }
+    }
+    var tiefe: int64 := 0;
+    while (t >= 0 && tiefe < 16 && self.NKind(t) == NK_TYPE_NAME && self.NChild0(t) < 0) {
+      var z: int64 := self._pzSuche(self.NSVal(t), self.NSLen(t), 2);
+      if (z < 0 || self.NKind(z) == NK_FIELD_DECL || self.NKind(z) == NK_FIELD) { return t; }
+      t := z;
+      tiefe += 1;
+    }
+    return t;
+  }
+
+  // Feld (methode=0) oder Methode (1) namens `name` am Typ des Ausdrucks `basis`.
+  // Generische Typen (mit Typargumenten) bleiben unbekannt: ihr Feldtyp nennt `T`.
+  fn _sammlGlied(basis: int64, name: int64, methode: int64): int64 {
+    var t: int64 := self._sammlTyp(basis);
+    if (t < 0) { return 0 - 1; }
+    var d: int64 := 0 - 1;
+    if (self.NKind(t) == NK_TYPE_DECL || self.NKind(t) == NK_STRUCT_DECL) { d := t; }
+    else if (self.NKind(t) == NK_TYPE_NAME && self.NChild0(t) < 0 && self.NChild1(t) < 0) { d := self._typDekl(t); }
+    if (d < 0) { return 0 - 1; }
+    var tiefe: int64 := 0;
+    while (d >= 0 && tiefe < 32) {
+      var g: int64 := self.NChild0(d);
+      if (methode != 0) { g := self.NChild1(d); }
+      while (g >= 0) {
+        if (self._gtSeq(self.NSVal(g), self.NSLen(g), self.NSVal(name), self.NSLen(name)) != 0) { return g; }
+        g := self.NNext(g);
+      }
+      var eltern: int64 := peek64(self._noff(d) + NODE_OFF_C2);   // `extends`
+      var naechste: int64 := 0 - 1;
+      if (eltern >= 0 && self.NKind(d) == NK_TYPE_DECL && self.NKind(eltern) == NK_TYPE_NAME) { naechste := self._typDekl(eltern); }
+      d := naechste;
+      tiefe += 1;
+    }
+    return 0 - 1;
+  }
+
+  fn _typDekl(name: int64): int64 {
+    var i: int64 := 0;
+    while (i < self.nodeCount) {
+      if ((self.NKind(i) == NK_TYPE_DECL || self.NKind(i) == NK_STRUCT_DECL)
+          && self._gtSeq(self.NSVal(i), self.NSLen(i), self.NSVal(name), self.NSLen(name)) != 0) { return i; }
+      i += 1;
+    }
+    return 0 - 1;
+  }
+
+  // Frischer Knotenbaum des Ausdrucks ab Token `a` (ein Knoten darf nur einmal haengen).
+  fn _klon(a: int64): int64 {
+    var sichern: int64 := self.cur;
+    self.cur := a;
+    var n: int64 := self.ParseExpr();
+    self.cur := sichern;
+    return n;
+  }
+
+  // Schreibt der Rumpf die durchlaufene Kette (Token a..b) oder laesst sie
+  // wachsen? kTok >= 0: eine Map, `kette[k] :=` mit dem Schluessel ist erlaubt.
+  fn _kettePruefen(von: int64, bis: int64, a: int64, b: int64, kTok: int64) {
+    var n: int64 := b - a;
+    var i: int64 := von;
+    while (i + n <= bis) {
+      var j: int64 := 0;
+      while (j < n && self.TokKind(i + j) == self.TokKind(a + j)
+             && self._gtSeq(self.src + self._tokOff(i + j), self._tokLen(i + j), self.src + self._tokOff(a + j), self._tokLen(a + j)) != 0) { j += 1; }
+      if (j == n && self.TokKind(i - 1) != TK_DOT) {
+        if (self._istZuweisung(i + n) != 0) {
+          self._err("die durchlaufene Sammlung darf im Schleifenrumpf nicht neu zugewiesen werden (#3172)"c);
+        }
+        if (self.TokKind(i - 1) == TK_LPAREN && (self._tokTextEq(i - 2, "push"c) != 0 || self._tokTextEq(i - 2, "pop"c) != 0)) {
+          self._err("push/pop auf das durchlaufene Array ist im Schleifenrumpf nicht erlaubt (#3172)"c);
+        }
+        if (kTok >= 0 && self._tokTextEq(i - 1, "delete"c) != 0) {
+          self._err("delete auf die durchlaufene Map ist im Schleifenrumpf nicht erlaubt (#2831)"c);
+        }
+        if (kTok >= 0 && self.TokKind(i + n) == TK_LBRACK) {
+          var tiefe: int64 := 0;
+          var e: int64 := i + n;
+          while (e < bis) {
+            if (self.TokKind(e) == TK_LBRACK) { tiefe += 1; }
+            if (self.TokKind(e) == TK_RBRACK) { tiefe -= 1; if (tiefe == 0) { break; } }
+            e += 1;
+          }
+          if (self._istZuweisung(e + 1) != 0 && (e != i + n + 2
+              || self._gtSeq(self.src + self._tokOff(e - 1), self._tokLen(e - 1), self.src + self._tokOff(kTok), self._tokLen(kTok)) == 0)) {
+            self._err("in `for k, v in m` darf nur `m[k]` mit dem Schleifenschluessel k beschrieben werden, sonst kann die Map wachsen (#2831)"c);
+          }
+        }
+      }
+      i += 1;
+    }
+  }
+
+  // Feste Arrays werden je Durchlauf ueber den Ausdruck gelesen: keiner seiner
+  // Namen (Basis, Index) darf im Rumpf zugewiesen werden.
+  fn _namenPruefen(von: int64, bis: int64, a: int64, b: int64) {
+    var t: int64 := a;
+    while (t < b) {
+      if (self.TokKind(t) == TK_IDENT && (t == a || self.TokKind(t - 1) != TK_DOT)) {
+        var i: int64 := von;
+        while (i < bis) {
+          if (self.TokKind(i) == TK_IDENT && self.TokKind(i - 1) != TK_DOT && self._istZuweisung(i + 1) != 0
+              && self._gtSeq(self.src + self._tokOff(i), self._tokLen(i), self.src + self._tokOff(t), self._tokLen(t)) != 0) {
+            self._err("die durchlaufene Sammlung (Basis oder Index) darf im Schleifenrumpf nicht neu zugewiesen werden (#3172, #3838)"c);
+          }
+          i += 1;
+        }
+      }
+      t += 1;
+    }
+  }
+
+  // Synthetischer Name aus den Token a..b (mit Leerzeichen, also nie ein Programmname).
+  fn _synLokal(ti: int64, a: int64, b: int64, typ: int64, init: int64): int64 {
+    var d: int64 := self._synBereich(NK_VAR_DECL, ti, a, b);
+    self._sc0(d, typ);
+    self._sc1(d, init);
+    return d;
+  }
+
+  // `x[j1]..` bzw. `S[i][j1]..` fuer die elementweise Kopie einer Zeile.
+  fn _synZelle(ti: int64, basis: int64, varTok: int64, sTok: int64, tiefe: int64): int64 {
+    var n: int64 := basis;
+    var d: int64 := 0;
+    while (d < tiefe) {
+      var ix: int64 := self._alloc(NK_INDEX, ti);
+      self._sc0(ix, n);
+      self._sc1(ix, self._synBereich(NK_IDENT, ti, varTok, sTok + d));
+      n := ix;
+      d += 1;
+    }
+    return n;
+  }
+
+  // Zeile eines mehrdimensionalen [N][M]T elementweise nach x kopieren: eine
+  // Zuweisung `var z: [M]T := S[i]` liefert heute Nullen.
+  fn _synKopie(ti: int64, varTok: int64, sTok: int64, eStart: int64, ixName: int64, typ: int64, tiefe: int64): int64 {
+    if (self.NKind(typ) == NK_TYPE_ARRAY_FIXED) {
+      var lauf: int64 := self._synBereich(NK_IDENT, ti, varTok, sTok + tiefe);
+      var body: int64 := self._alloc(NK_BLOCK, ti);
+      self._sc0(body, self._synKopie(ti, varTok, sTok, eStart, ixName, self.NChild0(typ), tiefe + 1));
+      return self._synSchleife(ti, lauf, self.NChild1(typ), body);
+    }
+    var ziel: int64 := self._synZelle(ti, self._synIdent(ti, varTok), varTok, sTok, tiefe);
+    var q: int64 := self._alloc(NK_INDEX, ti);
+    self._sc0(q, self._klon(eStart));
+    self._sc1(q, self._synBereich(NK_IDENT, ti, ixName - 1, sTok));
+    var zu: int64 := self._alloc(NK_ASSIGN, ti);
+    self._sc0(zu, ziel);
+    self._sc1(zu, self._synZelle(ti, q, varTok, sTok, tiefe));
+    return zu;
+  }
+
+  // `for x in E`, E = Name, Feld, Element, Aufruf oder Teilbereich (#3838).
+  // Der Cursor steht hinter E.
+  fn _parseForArray(ti: int64, varTok: int64, eStart: int64): int64 {
+    var eEnd: int64 := self.cur;
+    var sTok: int64 := eStart;
+    var lo: int64 := 0 - 1;
+    var hi: int64 := 0 - 1;
+    var ausdruck: int64 := 0 - 1;
+    var einName: int64 := 0;
+    if (eEnd == eStart + 1) { einName := 1; ausdruck := self._synIdent(ti, sTok); }
+    else { ausdruck := self._klon(eStart); }
+    // Teilbereich a[lo..hi]: keine Ansicht bauen, ueber a mit Versatz laufen.
+    if (einName == 0 && self.NKind(ausdruck) == NK_CALL && self.NIVal(ausdruck) == 0 && self.NSLen(ausdruck) >= 12
+        && self._gtSeq(self.NSVal(ausdruck), 12, "_ansicht_neu"c, 12) != 0) {
+      var basis: int64 := self.NChild0(ausdruck);
+      lo := self.NNext(basis);
+      hi := self.NNext(lo);
+      self._sn(basis, 0 - 1);
+      self._sn(lo, 0 - 1);
+      self._sn(hi, 0 - 1);
+      ausdruck := basis;
+    }
+    var tn: int64 := self._sammlTyp(ausdruck);
     var et: int64 := 0 - 1;
     var groesse: int64 := 0 - 1;
     if (tn >= 0 && self.NKind(tn) == NK_TYPE_ARRAY) {
@@ -5900,25 +6273,118 @@ pub type Parser = class {
     } else if (tn >= 0 && self.NKind(tn) == NK_TYPE_ARRAY_FIXED) {
       et := self.NChild0(tn);
       groesse := self.NChild1(tn);
+    } else if (self._istTyp(tn, "Ansicht"c, 7) != 0) {
+      et := self.NChild1(tn);
+    } else if (einName != 0) {
+      var fremd: int64 := self._fremdName(sTok);
+      if (fremd >= 0) { et := self._offenTyp("?elem"c, fremd); }
     }
-    if (et < 0 || self.NKind(et) == NK_TYPE_ARRAY || self.NKind(et) == NK_TYPE_ARRAY_FIXED) {
-      self._err("for ... in erwartet einen Bereich a..b, `a downto b`, range(...) oder eine zuvor in dieser Datei deklarierte Variable vom Typ T[N] oder array<T> mit Elementtyp, eindimensional (#3172)"c);
+    if (et < 0) {
+      self._err("for ... in erwartet einen Bereich a..b, `a downto b`, range(...) oder ein Array vom Typ T[N] oder array<T> (auch [N]T), dessen Typ diese Datei vor der Schleife nennt -- sonst erst in eine Variable mit ausgeschriebenem Typ legen (#3172, #3838)"c);
       return self._alloc(NK_BLOCK, ti);
+    }
+    var hatRuf: int64 := 0;
+    var t: int64 := eStart;
+    while (t < eEnd) {
+      if (self.TokKind(t) == TK_LPAREN) { hatRuf := 1; }
+      t += 1;
     }
     self.Match(TK_DO);
     var von: int64 := self.cur;
+    var deklAlt: int64 := self.deklN;
+    self._merkDekl(self._synVar(ti, varTok, et, 0 - 1));   // `for z in zeile` im Rumpf
     var body: int64 := self._schleifenRumpf();
-    self._rumpfPruefen(von, self.cur, sTok, 0 - 1, 0);
+    self.deklN := deklAlt;
+    var bis: int64 := self.cur;
+    var fest: int64 := 0;
+    if (tn >= 0 && self.NKind(tn) == NK_TYPE_ARRAY_FIXED) { fest := 1; }
+    if (einName != 0) {
+      self._rumpfPruefen(von, bis, sTok, 0 - 1, 0);
+    } else if (lo >= 0) {
+      var basisEnde: int64 := eStart;   // Kette vor dem `[lo..hi]`
+      while (basisEnde < eEnd && self.TokKind(basisEnde) != TK_LBRACK) { basisEnde += 1; }
+      self._kettePruefen(von, bis, eStart, basisEnde, 0 - 1);
+    } else {
+      self._kettePruefen(von, bis, eStart, eEnd, 0 - 1);
+      if (fest != 0) { self._namenPruefen(von, bis, eStart, eEnd); }
+    }
+    // Dynamische Arrays aus Feld, Element oder Aufruf einmal in eine
+    // Hilfsvariable (ein Verweis): der Ausdruck laeuft genau einmal. Ein festes
+    // [N]T darf nicht kopiert werden (die Kopie liefert heute Muell).
+    var vor: int64 := 0 - 1;
+    var basisTok: int64 := 0 - 1;   // >= 0: Basis ist die Hilfsvariable
+    if (einName == 0 && (fest == 0 || hatRuf != 0)) {
+      if (fest != 0) {
+        self._err("for ... in: ein Aufruf mit Ergebnis [N]T geht hier nicht -- erst in eine Variable legen (#3838)"c);
+      }
+      // bei `a[lo..hi]` ist die Basis alles vor der `[`
+      var nameEnde: int64 := eEnd;
+      if (lo >= 0) { nameEnde := eEnd + 1; }
+      vor := self._synLokal(ti, eStart, nameEnde, tn, ausdruck);
+      basisTok := nameEnde;
+      ausdruck := self._synBereich(NK_IDENT, ti, eStart, nameEnde);
+    }
     // Index heisst wie der Text des Schleifenkopfs.
     var lauf: int64 := self._synBereich(NK_IDENT, ti, varTok - 1, sTok);
-    if (groesse < 0) { groesse := self._synRuf(ti, "len"c, self._synIdent(ti, sTok), 0 - 1, 0 - 1); }
-    var ix: int64 := self._alloc(NK_INDEX, ti);
-    self._sc0(ix, self._synIdent(ti, sTok));
-    self._sc1(ix, self._synBereich(NK_IDENT, ti, varTok - 1, sTok));
-    var d: int64 := self._synVar(ti, varTok, et, ix);
-    self._sn(d, self.NChild0(body));
+    var idx: int64 := self._synBereich(NK_IDENT, ti, varTok - 1, sTok);
+    var stop: int64 := groesse;
+    if (lo >= 0) {
+      // Beide Grenzen beim Eintritt festhalten: `var <von>: int64 := lo;` und
+      // `var <anz>: int64 := hi - <von> + 1;` -- Index = <von> + i.
+      var von0: int64 := self._synLokal(ti, varTok + 1, sTok, self._synKnotenName(NK_TYPE_NAME, ti, "int64"c), lo);
+      if (vor < 0) { vor := von0; } else { self._sn(vor, von0); }
+      var minus: int64 := self._alloc(NK_BINOP, ti);
+      self._siv(minus, TK_MINUS);
+      self._sc0(minus, hi);
+      self._sc1(minus, self._synBereich(NK_IDENT, ti, varTok + 1, sTok));
+      var zahl: int64 := self._alloc(NK_BINOP, ti);
+      self._siv(zahl, TK_PLUS);
+      self._sc0(zahl, minus);
+      self._sc1(zahl, self._synZahl(ti, 1));
+      var anz: int64 := self._synLokal(ti, varTok, sTok, self._synKnotenName(NK_TYPE_NAME, ti, "int64"c), zahl);
+      self._sn(von0, anz);
+      stop := self._synBereich(NK_IDENT, ti, varTok, sTok);
+      var plus: int64 := self._alloc(NK_BINOP, ti);
+      self._siv(plus, TK_PLUS);
+      self._sc0(plus, self._synBereich(NK_IDENT, ti, varTok + 1, sTok));
+      self._sc1(plus, idx);
+      idx := plus;
+    } else if (stop < 0) {
+      var arg: int64 := 0 - 1;
+      if (basisTok >= 0) { arg := self._synBereich(NK_IDENT, ti, eStart, basisTok); }
+      else if (einName != 0) { arg := self._synIdent(ti, sTok); }
+      else { arg := self._klon(eStart); }
+      stop := self._synRuf(ti, "len"c, arg, 0 - 1, 0 - 1);
+    }
+    var d: int64 := 0 - 1;
+    var kopf: int64 := 0 - 1;
+    if (self.NKind(et) == NK_TYPE_ARRAY_FIXED) {
+      if (hatRuf != 0 || lo >= 0) {
+        self._err("for ... in: Zeilen eines mehrdimensionalen Arrays nur aus Variable, Feld oder Element (#3838)"c);
+        return self._alloc(NK_BLOCK, ti);
+      }
+      d := self._synVar(ti, varTok, et, 0 - 1);
+      kopf := self._synKopie(ti, varTok, sTok, eStart, varTok, et, 0);
+      self._sn(d, kopf);
+      self._sn(kopf, self.NChild0(body));
+    } else {
+      var ix: int64 := self._alloc(NK_INDEX, ti);
+      if (lo >= 0) { self._sc0(ix, ausdruck); }
+      else if (basisTok >= 0 || einName != 0) { self._sc0(ix, ausdruck); }
+      else { self._sc0(ix, self._klon(eStart)); }
+      self._sc1(ix, idx);
+      d := self._synVar(ti, varTok, et, ix);
+      self._sn(d, self.NChild0(body));
+    }
     self._sc0(body, d);
-    return self._synSchleife(ti, lauf, groesse, body);
+    var schleife: int64 := self._synSchleife(ti, lauf, stop, body);
+    if (vor < 0) { return schleife; }
+    var aussen: int64 := self._alloc(NK_BLOCK, ti);
+    var letzt: int64 := vor;
+    while (self.NNext(letzt) >= 0) { letzt := self.NNext(letzt); }
+    self._sn(letzt, schleife);
+    self._sc0(aussen, vor);
+    return aussen;
   }
 
   fn _parseForMap(ti: int64, kTok: int64): int64 {
@@ -5927,39 +6393,82 @@ pub type Parser = class {
     self.Expect(TK_IDENT);
     self.Expect(TK_IN);
     var mTok: int64 := self.cur;
-    self.Expect(TK_IDENT);
+    var ausdruck: int64 := 0 - 1;
+    if (self.TokKind(mTok + 1) == TK_LBRACE || self.TokKind(mTok + 1) == TK_DO) { self.Expect(TK_IDENT); }
+    else { ausdruck := self.ParseExpr(); }
+    var mEnd: int64 := self.cur;
     if (self._gtSeq(self.src + self._tokOff(kTok), self._tokLen(kTok), self.src + self._tokOff(vTok), self._tokLen(vTok)) != 0) {
       self._err("for k, v in m: die beiden Schleifenvariablen brauchen verschiedene Namen (#2831)"c);
     }
-    var tn: int64 := self._deklTyp(mTok);
+    var einName: int64 := 0;
+    if (mEnd == mTok + 1) { einName := 1; ausdruck := self._synIdent(ti, mTok); }
+    var tn: int64 := self._sammlTyp(ausdruck);
+    if (einName != 0 && self._istTyp(tn, "Map"c, 3) == 0) {
+      var fremd: int64 := self._fremdName(mTok);
+      if (fremd >= 0) {
+        var m: int64 := self._synKnotenName(NK_TYPE_NAME, ti, "Map"c);
+        self._sc0(m, self._offenTyp("?key"c, fremd));
+        self._sc1(m, self._offenTyp("?val"c, fremd));
+        tn := m;
+      }
+    }
     if (self._istTyp(tn, "Map"c, 3) == 0 || self.NChild0(tn) < 0 || self.NChild1(tn) < 0) {
-      self._err("for k, v in m: m muss eine zuvor in dieser Datei deklarierte Variable vom Typ Map<K,V> sein; Index und Wert eines Arrays gibt es nicht (#2831)"c);
+      self._err("for k, v in m: m muss eine Variable vom Typ Map<K,V> sein (auch Feld, Element oder Aufrufergebnis), deren Typ diese Datei vor der Schleife nennt; Index und Wert eines Arrays gibt es nicht (#2831, #3838)"c);
       return self._alloc(NK_BLOCK, ti);
     }
     self.Match(TK_DO);
     var von: int64 := self.cur;
+    var deklAlt: int64 := self.deklN;
+    self._merkDekl(self._synVar(ti, kTok, self.NChild0(tn), 0 - 1));
+    self._merkDekl(self._synVar(ti, vTok, self.NChild1(tn), 0 - 1));
     var body: int64 := self._schleifenRumpf();
-    self._rumpfPruefen(von, self.cur, mTok, kTok, 1);
+    self.deklN := deklAlt;
+    // Feld, Element oder Aufruf: einmal in eine Hilfsvariable (eine Map ist ein
+    // Verweis, `m[k] :=` trifft dieselbe). Die Map-Helfer brauchen einen Namen.
+    var nameTok: int64 := mTok;
+    var vor: int64 := 0 - 1;
+    if (einName != 0) {
+      self._rumpfPruefen(von, self.cur, mTok, kTok, 1);
+    } else {
+      self._kettePruefen(von, self.cur, mTok, mEnd, kTok);
+      vor := self._synLokal(ti, mTok, mEnd, tn, ausdruck);
+    }
     self.mapopsNoetig := 1;
     var lauf: int64 := self._synBereich(NK_IDENT, ti, kTok - 1, mTok);
-    var kRuf: int64 := self._synRuf(ti, "_lyx_map_key"c, self._synMapZahl(ti, mTok),
+    var kRuf: int64 := self._synRuf(ti, "_lyx_map_key"c, self._synMapAls(ti, mTok, mEnd, einName),
                                     self._synBereich(NK_IDENT, ti, kTok - 1, mTok), 0 - 1);
     var dk: int64 := self._synVar(ti, kTok, self.NChild0(tn), self._synCast(ti, kRuf, self.NChild0(tn)));
     var ix: int64 := self._alloc(NK_INDEX, ti);
-    self._sc0(ix, self._synIdent(ti, mTok));
+    self._sc0(ix, self._synMapName(ti, mTok, mEnd, einName));
     self._sc1(ix, self._synIdent(ti, kTok));
     var dv: int64 := self._synVar(ti, vTok, self.NChild1(tn), ix);
     self._sn(dk, dv);
     self._sn(dv, self.NChild0(body));
     self._sc0(body, dk);
     var wenn: int64 := self._alloc(NK_IF, ti);
-    self._sc0(wenn, self._synRuf(ti, "_lyx_map_used"c, self._synMapZahl(ti, mTok),
+    self._siv(wenn, IF_SYNTH);   // #3895: die Belegt-Pruefung der Map ist keine Entscheidung
+    self._sc0(wenn, self._synRuf(ti, "_lyx_map_used"c, self._synMapAls(ti, mTok, mEnd, einName),
                                  self._synBereich(NK_IDENT, ti, kTok - 1, mTok), 0 - 1));
     self._sc1(wenn, body);
+    var innen: int64 := self._alloc(NK_BLOCK, ti);
+    self._sc0(innen, wenn);
+    var stop: int64 := self._synRuf(ti, "_lyx_map_cap"c, self._synMapAls(ti, mTok, mEnd, einName), 0 - 1, 0 - 1);
+    var schleife: int64 := self._synSchleife(ti, lauf, stop, innen);
+    if (vor < 0) { return schleife; }
     var aussen: int64 := self._alloc(NK_BLOCK, ti);
-    self._sc0(aussen, wenn);
-    var stop: int64 := self._synRuf(ti, "_lyx_map_cap"c, self._synMapZahl(ti, mTok), 0 - 1, 0 - 1);
-    return self._synSchleife(ti, lauf, stop, aussen);
+    self._sn(vor, schleife);
+    self._sc0(aussen, vor);
+    return aussen;
+  }
+
+  fn _synMapName(ti: int64, mTok: int64, mEnd: int64, einName: int64): int64 {
+    if (einName != 0) { return self._synIdent(ti, mTok); }
+    return self._synBereich(NK_IDENT, ti, mTok, mEnd);
+  }
+
+  // Map-Zeiger als int64 fuer die Helfer in std/mapops.lyx.
+  fn _synMapAls(ti: int64, mTok: int64, mEnd: int64, einName: int64): int64 {
+    return self._synCast(ti, self._synMapName(ti, mTok, mEnd, einName), self._synKnotenName(NK_TYPE_NAME, ti, "int64"c));
   }
 
   // `delete m[k];` -- `delete` ist weich: erkannt nur vor zwei Namen/`[`.
@@ -6004,7 +6513,10 @@ pub type Parser = class {
     if (self.Check(TK_COMMA) != 0) { return self._parseForMap(ti, varTok); }
     if (self.Check(TK_IN) != 0 && self.TokKind(self.cur + 1) == TK_IDENT
         && (self.TokKind(self.cur + 2) == TK_LBRACE || self.TokKind(self.cur + 2) == TK_DO)) {
-      return self._parseForArray(ti, varTok);
+      self.Advance();   // 'in'
+      var nTok: int64 := self.cur;
+      self.Advance();
+      return self._parseForArray(ti, varTok, nTok);
     }
 
     // WP-1.1-A: for i in range([start,] stop) { }
@@ -6045,6 +6557,7 @@ pub type Parser = class {
       // daran, dass nach dem ersten Ausdruck `downto` steht statt `..`:
       // `downto` ist ein Schluesselwort ohne Infix-Bindungsstaerke, ParseExpr
       // kehrt davor zurueck.
+      var eStart: int64 := self.cur;
       var rangeNi: int64 := self.ParseExpr();
       var inDir: int64 := 0;
       var inLo: int64 := 0 - 1;
@@ -6055,10 +6568,11 @@ pub type Parser = class {
         inLo := rangeNi;
         inHi := self.ParseExpr();
       } else {
-        if (rangeNi < 0 || self.NKind(rangeNi) != NK_RANGE) {
+        if (rangeNi < 0) {
           self._err("for ... in erwartet einen Bereich a..b, `a downto b` oder range(...)"c);
           return rangeNi;
         }
+        if (self.NKind(rangeNi) != NK_RANGE) { return self._parseForArray(ti, varTok, eStart); }   // #3838
         // #2150: Den offenen Bereich `a..` gibt es nur fuer `in` — im Schleifenkopf
         // haette er kein Ende, und NK_FOR saehe c1 = -1.
         if (self.NChild1(rangeNi) < 0) {
@@ -6524,6 +7038,7 @@ pub type Parser = class {
     // Parse match cases
     var caseHead: int64 := -1;
     var caseTail: int64 := -1;
+    var fangWild: int64 := 0;
     while (self.Check(TK_RBRACE) == 0 && self.Check(TK_EOF) == 0) {
       var cti: int64 := self.cur;
       // #1354: `default =>` gibt es in Lyx nicht — der Auffangfall heisst
@@ -6534,6 +7049,14 @@ pub type Parser = class {
       if (self.Check(TK_DEFAULT) != 0) {
         self._err("`default` gibt es im match nicht -- der Auffangfall heisst `case _ =>`"c);
         self.Advance();
+      }
+      // #3841: nach unbewachtem `case _` ist jeder Zweig tot. x86 stellte den
+      // Auffangfall ans Ende, die IR-Ziele nahmen ihn an seiner Stelle -- beide
+      // lieferten fuer dasselbe Programm Verschiedenes. Im Parser, weil
+      // importierte Units nicht durch sema laufen.
+      if (fangWild != 0) {
+        self._err("match: Zweig nicht erreichbar -- davor faengt `case _` jeden Wert (#3841)"c);
+        fangWild := 0;
       }
       self.Expect(TK_CASE);
       // Parse pattern
@@ -6660,6 +7183,13 @@ pub type Parser = class {
               if (self.Check(TK_UNDER) != 0) {
                 self.Advance();
                 fpat := self._alloc(NK_PATTERN_WILD, cti);
+              } else if (self.Check(TK_MINUS) != 0 && self.TokKind(self.cur + 1) == TK_INT) {
+                // #3841: `n: -1` -- wie beim Muster oberster Ebene, sonst
+                // entstuende ein Unary-Knoten, den kein Backend vergleicht.
+                self.Advance();
+                fpat := self._alloc(NK_LIT_INT, self.cur);
+                self._siv(fpat, 0 - self.TokIVal(self.cur));
+                self.Advance();
               } else {
                 fpat := self.ParseExpr();
               }
@@ -6719,22 +7249,27 @@ pub type Parser = class {
         var rhs: int64 := -1;
         if (self.Check(TK_UNDER) != 0) {
           self.Advance(); rhs := self._alloc(NK_PATTERN_WILD, cti);
-        } else if (self.Check(TK_INT) != 0) {
+        } else if (self.Check(TK_INT) != 0 || (self.Check(TK_MINUS) != 0 && self.TokKind(self.cur + 1) == TK_INT)) {
           // #1113: auch als Alternative eines Or-Musters: `case 0..9 | 20..29 =>`
+          var orNeg: int64 := self.Match(TK_MINUS);   // #3841
           var orLo: int64 := self.TokIVal(self.cur);
+          if (orNeg != 0) { orLo := 0 - orLo; }
           self.Advance();
           if (self.Check(TK_DOTDOT) != 0) {
             self.Advance();
             rhs := self._alloc(NK_PATTERN_RANGE, cti);
             self._siv(rhs, orLo);
             self._sc1(rhs, 0 - 1);
-            if (self.Check(TK_INT) != 0) {
+            if (self.Check(TK_INT) != 0 || (self.Check(TK_MINUS) != 0 && self.TokKind(self.cur + 1) == TK_INT)) {
+              var orHiNeg: int64 := self.Match(TK_MINUS);
               var orHiTok: int64 := self.cur;
               self.Advance();
               var orHi: int64 := self._alloc(NK_LIT_INT, orHiTok);
-              self._siv(orHi, self.TokIVal(orHiTok));
+              var orHiVal: int64 := self.TokIVal(orHiTok);
+              if (orHiNeg != 0) { orHiVal := 0 - orHiVal; }
+              self._siv(orHi, orHiVal);
               self._sc1(rhs, orHi);
-              if (self.TokIVal(orHiTok) < orLo) {
+              if (orHiVal < orLo) {
                 self._err("Bereichsmuster: obere Grenze liegt unter der unteren"c);
               }
             }
@@ -6783,6 +7318,7 @@ pub type Parser = class {
       }
       self.Match(TK_SEMI);
       // Create match case node
+      if (guard < 0 && pat >= 0 && self.NKind(pat) == NK_PATTERN_WILD) { fangWild := 1; }
       var cn: int64 := self._alloc(NK_MATCH_CASE, cti);
       self._sc0(cn, pat);    // pattern
       self._sc1(cn, body);   // body expression
@@ -7600,7 +8136,7 @@ pub type Parser = class {
     return n;
   }
 
-  fn _parseImport(): int64 {
+  fn _parseImport(isPub: int64): int64 {
     var ti: int64 := self.cur;
     self.Advance();
     var firstNode: int64 := -1;
@@ -7609,6 +8145,7 @@ pub type Parser = class {
     while (1 == 1) {
       var nodeTi: int64 := self.cur;
       var n: int64 := self._alloc(NK_IMPORT, nodeTi);
+      self._spub(n, isPub);   // #3858: `pub import` reicht Default-Methoden weiter
       var nameTok: int64 := self.cur;
       self.Expect(TK_IDENT);
       var endTok: int64 := nameTok;
@@ -7773,6 +8310,8 @@ pub type Parser = class {
           self.Advance();
           var pzKlasseAlt: int64 := self.pzGlobal;   // #2813: self/Felder nur im Klassenrumpf
           self._pzKlassenVorlauf(n);
+          var klasseAlt: int64 := self.klasse;
+          self.klasse := n;
           // Use 0-1 sentinel: bootstrap compiles literal -1 as 0 (known bug).
           var cFldHead: int64 := 0 - 1;
           var cFldTail: int64 := 0 - 1;
@@ -7902,6 +8441,7 @@ pub type Parser = class {
               }
               if (cMthHead < 0) { cMthHead := mHead; cMthTail := cm; }
               else { self._sn(cMthTail, mHead); cMthTail := cm; }
+              self._sc1(n, cMthHead);
             } else {
               // #1090: `static` vor einem FELD wird abgewiesen -- aber mit
               // einer Meldung, die den Grund nennt. Ein statisches Feld
@@ -7928,12 +8468,14 @@ pub type Parser = class {
               self.Match(TK_SEMI);
               if (cFldHead < 0) { cFldHead := cfn; cFldTail := cfn; }
               else { self._sn(cFldTail, cfn); cFldTail := cfn; }
+              self._sc0(n, cFldHead);
             }
           }
           self.Expect(TK_RBRACE);
           self.pzGlobal := pzKlasseAlt; self.pzN := pzKlasseAlt;   // #2813
           self._sc0(n, cFldHead);
           self._sc1(n, cMthHead);
+          self.klasse := klasseAlt;
         }
       } else if (self.Check(TK_IFACE) != 0) {
         // WP-16: interface declaration
@@ -8013,6 +8555,8 @@ pub type Parser = class {
           var fldTail: int64 := -1;
           var mthHead: int64 := -1;
           var mthTail: int64 := -1;
+          var strukAlt: int64 := self.klasse;   // #3838: `self.f` in Struct-Methoden
+          self.klasse := n;
           while (self.Check(TK_RBRACE) == 0 && self.Check(TK_EOF) == 0) {
             var mPub: int64 := 0;
             if (self.Match(TK_PUB) != 0) { mPub := 1; }
@@ -8021,6 +8565,7 @@ pub type Parser = class {
               var m: int64 := self.ParseFuncDecl(mPub);
               if (mthHead == -1) { mthHead := m; mthTail := m; }
               else { self._sn(mthTail, m); mthTail := m; }
+              self._sc1(n, mthHead);
             } else {
               // WP-4.1-B: optional @big_endian annotation before field name
               // #1864: dieselbe Aufzaehlung wie in ParseStructDecl — die beiden
@@ -8063,11 +8608,13 @@ pub type Parser = class {
               self.Match(TK_SEMI);
               if (fldHead == -1) { fldHead := fn2; fldTail := fn2; }
               else { self._sn(fldTail, fn2); fldTail := fn2; }
+              self._sc0(n, fldHead);
             }
           }
           self.Expect(TK_RBRACE);
           self._sc0(n, fldHead);
           self._sc1(n, mthHead);
+          self.klasse := strukAlt;
         }
       } else {
         // B2: Typ-Alias `type X = <type>` — Target speichern (vorher verworfen) + iv-Bit1=alias.
@@ -8758,21 +9305,12 @@ pub type Parser = class {
     var head: int64 := -1;
     var tail: int64 := -1;
     var decl: int64 := -1;
-    var annoFlags: int64 := 0;
-    var isPub: int64 := 0;
-    var flag: int64 := 0;
-    var depth: int64 := 0;
-    var k: int64 := 0;
-    // #3823: Variablenattribute und @must_use im @if-Block wie auf oberster Ebene.
-    var isVol: int64 := 0; var isRed: int64 := 0; var isMust: int64 := 0; var alignA: int64 := 0; var alignH: int64 := 0;
     while (self.Peek() != TK_RBRACE && self.Peek() != TK_EOF) {
       if (self.hadError != 0) {
         self._sc0(n, head);
         return n;
       }
       decl := -1;
-      annoFlags := 0;
-      isVol := 0; isRed := 0; isMust := 0; alignA := 0; alignH := 0;
       // Nested @if / @directive
       if (self.Peek() == TK_AT && self.Peek2() == TK_IF) {
         self.Advance();
@@ -8811,151 +9349,7 @@ pub type Parser = class {
         self.Advance();  // WP-EN-02: @energy as top-level directive in block
         decl := self._parseAtEnergy();
       } else {
-        var isEnergy: int64 := 0;
-        var azIf: int64 := self.cur;   // #3706
-        while (self.Check(TK_AT) != 0) {
-          self.Advance();
-          flag := 0;
-          isEnergy := 0;
-          if (self.Check(TK_IDENT) != 0) {
-            isEnergy := self._tokTextEq(self.cur, "energy"c);
-            if (self._tokTextEq(self.cur, "volatile"c)  != 0) { isVol := 1; }
-            if (self._tokTextEq(self.cur, "redundant"c) != 0) { isRed := 1; }
-            if (self._tokTextEq(self.cur, "must_use"c)  != 0) { isMust := 1; }
-            alignH := self._tokTextEq(self.cur, "align"c);
-            flag := self._annoNameToFlag(self.cur);
-            annoFlags := annoFlags | flag;
-            self.Advance();
-          }
-          if (self.Check(TK_LPAREN) != 0) {
-            if (isEnergy != 0) {
-              self.Advance();  // consume (
-              if (self.Check(TK_INT) != 0) {
-                var elv: int64 := self.TokIVal(self.cur);
-                if (elv >= 1 && elv <= 5) {
-                  annoFlags := annoFlags | (elv << ANNO_ENERGY_SHIFT);
-                } else { self._err("@energy: level must be 1-5"); }
-                self.Advance();
-              } else { self._err("@energy: expected integer level"); }
-              self.Expect(TK_RPAREN);
-            } else {
-              if (alignH != 0 && self.TokKind(self.cur + 1) == TK_INT) { alignA := self.TokIVal(self.cur + 1); }
-              self.Advance();
-              depth := 1;
-              while (depth > 0 && self.Peek() != TK_EOF) {
-                if (self.Check(TK_LPAREN) != 0) { depth := depth + 1; }
-                else if (self.Check(TK_RPAREN) != 0) { depth := depth - 1; }
-                self.Advance();
-              }
-            }
-          }
-        }
-        isPub := 0;
-        if (self.Match(TK_PUB) != 0) { isPub := 1; }
-        while (self.Check(TK_AT) != 0) {
-          self.Advance();
-          flag := 0;
-          isEnergy := 0;
-          if (self.Check(TK_IDENT) != 0) {
-            isEnergy := self._tokTextEq(self.cur, "energy"c);
-            if (self._tokTextEq(self.cur, "volatile"c)  != 0) { isVol := 1; }
-            if (self._tokTextEq(self.cur, "redundant"c) != 0) { isRed := 1; }
-            if (self._tokTextEq(self.cur, "must_use"c)  != 0) { isMust := 1; }
-            alignH := self._tokTextEq(self.cur, "align"c);
-            flag := self._annoNameToFlag(self.cur);
-            annoFlags := annoFlags | flag;
-            self.Advance();
-          }
-          if (self.Check(TK_LPAREN) != 0) {
-            if (isEnergy != 0) {
-              self.Advance();  // consume (
-              if (self.Check(TK_INT) != 0) {
-                var elv: int64 := self.TokIVal(self.cur);
-                if (elv >= 1 && elv <= 5) {
-                  annoFlags := annoFlags | (elv << ANNO_ENERGY_SHIFT);
-                } else { self._err("@energy: level must be 1-5"); }
-                self.Advance();
-              } else { self._err("@energy: expected integer level"); }
-              self.Expect(TK_RPAREN);
-            } else if (flag == ANNO_CAPABILITIES) {  // WP-L1: @capabilities([...])
-              self._pendingCapAttr := self._parseCapabilityAttr();
-            } else if (flag == ANNO_USES_CAP) {       // WP-L1: @uses_caller_cap([...])
-              self._pendingUsesCapAttr := self._parseUsesCallerCap();
-            } else if (flag == ANNO_CAP_EXTERN) {     // WP-L1: @cap(path)
-              self.Advance();  // consume "("
-              var packed2: int64 := self._parseCapDotPath();
-              self._pendingCapExternOff := packed2 & 0xFFFFFFFF;
-              self._pendingCapExternLen := packed2 >> 32;
-              self.Expect(TK_RPAREN);
-            } else {
-              if (alignH != 0 && self.TokKind(self.cur + 1) == TK_INT) { alignA := self.TokIVal(self.cur + 1); }
-              self.Advance();
-              depth := 1;
-              while (depth > 0 && self.Peek() != TK_EOF) {
-                if (self.Check(TK_LPAREN) != 0) { depth := depth + 1; }
-                else if (self.Check(TK_RPAREN) != 0) { depth := depth - 1; }
-                self.Advance();
-              }
-            }
-          }
-        }
-        k := self.Peek();
-        self._annoZiel(azIf, self._zielHier() | AZ_IFBLOCK);   // #3706
-        if (isMust != 0 && k != TK_FN) { self._err("@must_use: nur an einer freien Funktion (fn) zulaessig"c); }
-        if (k == TK_FN) {
-          decl := self.ParseFuncDecl(isPub);
-          if (decl != -1 && isMust != 0) { self._mustUseMerke(decl); }   // #3823
-          // #1254: wie oben — Bit 0 (ANNO_EXPORT) bleibt draussen, sonst gilt
-          // die Funktion als extern; und ODER statt Zuweisung.
-          if decl != -1 { self._siv(decl, self.NIVal(decl) | (annoFlags & 0xFFFFFFFFFFFFFFFE) | ((annoFlags & ANNO_EXPORT) * ANNO_EXPORT_FN)); }
-        }
-        else if (k == TK_VAR)    {
-          decl := self.ParseVarDecl(isPub);
-          // #3823: wie auf oberster Ebene (_parseTopDecl) -- bis 1.3.11C abgewiesen.
-          if (decl >= 0 && isVol != 0) { self._siv(decl, self.NIVal(decl) | VAR_FLAG_VOLATILE); }
-          if (decl >= 0 && isRed != 0) { self._siv(decl, self.NIVal(decl) | VAR_FLAG_REDUNDANT); }
-          if (decl >= 0 && alignA != 0) {
-            if (alignA < 1 || alignA > 4096 || (alignA & (alignA - 1)) != 0) {
-              self._err("@align: Ausrichtung muss eine Zweierpotenz von 1 bis 4096 sein"c);
-            }
-            self._siv(decl, self.NIVal(decl) | (alignA << 8));
-          }
-        }
-        else if (k == TK_LET)    { decl := self.ParseLetDecl(isPub); }
-        else if (k == TK_CO)     { decl := self.ParseLetDecl(isPub); }
-        else if (k == TK_CON)    { decl := self.ParseConDecl(isPub); self._konstFeldAndere(decl); }
-        else if (k == TK_STRUCT) {
-          decl := self.ParseStructDecl(isPub);
-          // WP-4.1-A: apply @packed annotation to struct declaration
-          if (decl >= 0 && (annoFlags & ANNO_PACKED) != 0) {
-            self._siv(decl, self.NIVal(decl) | STRUCT_FLAG_PACKED);
-          }
-        }
-        else if (k == TK_ENUM)   { decl := self.ParseEnumDecl(isPub); }
-        else if (k == TK_IMPORT) { decl := self._parseImport(); }
-        else if (k == TK_TYPE)   {
-          decl := self._parseTypeDecl(isPub);
-          // #1084: @packed galt nur fuer `struct X {...}`. Bei der ebenso
-          // gueltigen Schreibweise `type X = struct {...}` ging die Annotation
-          // still verloren -- die Felder behielten 8 Byte Abstand, obwohl das
-          // Layout die gepackte Ablage laengst beherrscht.
-          if (decl >= 0 && (annoFlags & ANNO_PACKED) != 0) {
-            self._siv(decl, self.NIVal(decl) | STRUCT_FLAG_PACKED);
-          }
-        }
-        else if (k == TK_EXTERN) { decl := self._parseExternDecl(); }
-        else if (k == TK_DIM)    { decl := self._parseDimDecl(isPub); }
-        else if (k == TK_UTYPE)  { decl := self._parseUtypeDecl(isPub); }
-        else if (k == TK_STATIC) { decl := self.ParseStaticDecl(isPub); }
-        else if (k == TK_UNIT) {
-          self.Advance();
-          self._parseUnitName();
-          self.Match(TK_SEMI);
-        }
-        else {
-          self._err("unexpected token in @if body");
-          self.Advance();
-        }
+        decl := self._parseDeklMitAttr(AZ_IFBLOCK);
       }
       self._pzDeklTop(decl);   // #2837: `f()^`, `s.f^`
       if (decl >= 0) {
@@ -10857,6 +11251,75 @@ pub type Parser = class {
   // Array-Koerper und bleibt stehen.
   // Aliase DERSELBEN Unit. Aliase importierter Units setzt GtAliasEinhaengen ein
   // (#3584, aus sema nach jedem Import).
+  // #3811: `type B = int8` in ELEMENTposition (`B[]`, `B[4]`, `array<B>`, `new B[n]`) durch den
+  // schmalen Grundtyp ersetzen -- sema und beide Codegens waehlen die Elementbreite nach dem
+  // Namen. Skalare Variablen des Alias bleiben unberuehrt.
+  fn _istSchmalName(nm: pchar, nl: int64): bool {
+    if (self._gtSeq(nm, nl, "f32"c, 3) != 0 || self._gtSeq(nm, nl, "f16"c, 3) != 0
+        || self._gtSeq(nm, nl, "bf16"c, 4) != 0) { return true; }
+    var bt: int64 := BuiltinTypBreite(nm, nl);
+    return bt == 1 || bt == 2 || bt == 4;
+  }
+
+  // Ziel von `type nm = X` (schlichter Name ohne Bereich/Argumente), sonst -1.
+  fn _aliasKoerper(nm: pchar, nl: int64): int64 {
+    var d: int64 := 0;
+    while (d < self.nodeCount) {
+      if (self.NKind(d) == NK_TYPE_DECL && (self.NIVal(d) & 2) != 0 && self.NChild1(d) < 0
+          && self._gtSeq(nm, nl, self.NSVal(d), self.NSLen(d)) != 0) {
+        var g: int64 := self.NChild0(d);
+        if (g >= 0 && self.NKind(g) == NK_TYPE_NAME && self.NChild0(g) < 0 && self.NChild1(g) < 0) { return g; }
+        return 0 - 1;
+      }
+      d += 1;
+    }
+    return 0 - 1;
+  }
+
+  fn _schmalAliasEinsetzen() {
+    var n: int64 := 0;
+    while (n < self.nodeCount) {
+      var k: int64 := self.NKind(n);
+      var z: int64 := 0 - 1;
+      if (k == NK_TYPE_ARRAY || k == NK_TYPE_ARRAY_FIXED) { z := self.NChild0(n); }
+      if (k == NK_NEW && (self.NIVal(n) & 8) != 0) { z := n; }
+      if (z >= 0 && (z == n || self.NKind(z) == NK_TYPE_NAME)) {
+        // Alias-Kette (`type C = B; type B = int8`) bis zum Grundtyp, hoechstens 16 Glieder.
+        var ziel: int64 := z;
+        var tiefe: int64 := 0;
+        while (tiefe < 16 && !self._istSchmalName(self.NSVal(ziel), self.NSLen(ziel))) {
+          var g: int64 := self._aliasKoerper(self.NSVal(ziel), self.NSLen(ziel));
+          if (g < 0) { tiefe := 16; }
+          else { ziel := g; tiefe += 1; }
+        }
+        if (tiefe > 0 && tiefe < 16) {
+          poke64(self._noff(z) + NODE_OFF_SVAL, peek64(self._noff(ziel) + NODE_OFF_SVAL));
+          poke64(self._noff(z) + NODE_OFF_SLEN, self.NSLen(ziel));
+        }
+      }
+      n += 1;
+    }
+  }
+
+  // #3811: erster Knoten, der ein schmales Array nennt (int8..uint32, char, f32 als
+  // Element von `T[]`, `[N]T`, `new T[]`, `Array<T>`, `Ansicht<T>`), sonst -1.
+  fn SchmalArrayKnoten(): int64 {
+    var n: int64 := 0;
+    while (n < self.nodeCount) {
+      var k: int64 := self.NKind(n);
+      var z: int64 := 0 - 1;
+      if (k == NK_TYPE_ARRAY || k == NK_TYPE_ARRAY_FIXED) { z := self.NChild0(n); }
+      else if (k == NK_NEW && (self.NIVal(n) & 8) != 0) { z := n; }
+      else if (k == NK_TYPE_NAME
+               && (self._gtSeq(self.NSVal(n), self.NSLen(n), "Array"c, 5) != 0
+                   || self._gtSeq(self.NSVal(n), self.NSLen(n), "array"c, 5) != 0
+                   || self._gtSeq(self.NSVal(n), self.NSLen(n), "Ansicht"c, 7) != 0)) { z := self.NChild1(n); }
+      if (z >= 0 && (z == n || self.NKind(z) == NK_TYPE_NAME) && self._istSchmalName(self.NSVal(z), self.NSLen(z))) { return n; }
+      n += 1;
+    }
+    return 0 - 1;
+  }
+
   fn _arrayAliaseEinsetzen() {
     var weiter: int64 := 1;
     while (weiter != 0) {
@@ -11011,6 +11474,45 @@ pub type Parser = class {
     return 0;
   }
 
+  // #3858: wie _ifdGeerbt, folgt aber der Kette in die Unit rv des Interface
+  // (Basis und Interface aus derselben importierten Unit). 2 = nicht entscheidbar.
+  fn _ifdGeerbtRv(rv: int64, cls: int64, p: pchar, l: int64): int64 {
+    var par: int64 := self.NChild2(cls);
+    var tiefe: int64 := 0;
+    while (par >= 0 && self._ifdTyp(self.rootHead, self.NSVal(par), self.NSLen(par)) >= 0) {
+      var pd: int64 := self._ifdTyp(self.rootHead, self.NSVal(par), self.NSLen(par));
+      if (self._ifdMethode(pd, p, l) >= 0) { return 1; }
+      par := self.NChild2(pd);
+      tiefe := tiefe + 1;
+      if (tiefe >= 64) { return 2; }
+    }
+    if (par < 0) { return 0; }
+    var sN: int64 := peek64(rv + 16);
+    var sS: int64 := peek64(rv + 24);
+    var np: pchar := self.NSVal(par);
+    var nl: int64 := self.NSLen(par);
+    while (tiefe < 64) {
+      var fd: int64 := self._ifdFremdDekl(rv, np, nl);
+      if (fd < 0) { return 2; }
+      var fn0: int64 := sN + fd * PARSER_NODE_SIZE;
+      if (peek64(fn0) != NK_TYPE_DECL) { return 2; }
+      var m: int64 := peek64(fn0 + NODE_OFF_C1);
+      while (m >= 0) {
+        var mn: int64 := sN + m * PARSER_NODE_SIZE;
+        if (peek64(mn) == NK_FUNC_DECL
+            && self._gtSeq((sS + peek64(mn + NODE_OFF_SVAL)) as pchar, peek64(mn + NODE_OFF_SLEN), p, l) != 0) { return 1; }
+        m := peek64(mn + NODE_OFF_NEXT);
+      }
+      var pp: int64 := peek64(fn0 + NODE_OFF_C2);
+      if (pp < 0) { return 0; }
+      var ppn: int64 := sN + pp * PARSER_NODE_SIZE;
+      np := (sS + peek64(ppn + NODE_OFF_SVAL)) as pchar;
+      nl := peek64(ppn + NODE_OFF_SLEN);
+      tiefe := tiefe + 1;
+    }
+    return 2;
+  }
+
   fn _ifdKopie(k: int64): int64 {
     var start: int64 := peek64(self.ifdBuf + k * 16);
     var end: int64 := peek64(self.ifdBuf + k * 16 + 8);
@@ -11146,6 +11648,27 @@ pub type Parser = class {
   // #2834: Default-Methoden der oeffentlichen Interfaces der Unit rv (Register,
   // GvRegistriere) in die Klassen DIESER Unit einsetzen. Liefert die Anzahl.
   fn IfdImportEinhaengen(rv: int64): int64 {
+    return self._ifdImportTief(rv, 0);
+  }
+
+  // #3858: rv selbst und alles, was rv per `pub import` weiterreicht.
+  fn _ifdImportTief(rv: int64, tiefe: int64): int64 {
+    var n: int64 := self._ifdImportUnit(rv);
+    var sN: int64 := peek64(rv + 16);
+    var sS: int64 := peek64(rv + 24);
+    var d: int64 := peek64(rv + 104);
+    while (d >= 0 && tiefe < 16) {
+      var nd: int64 := sN + d * PARSER_NODE_SIZE;
+      if (peek64(nd) == NK_IMPORT && peek64(nd + NODE_OFF_ISPUB) != 0) {
+        var sub: int64 := GvSuche((sS + peek64(nd + NODE_OFF_SVAL)) as pchar, peek64(nd + NODE_OFF_SLEN));
+        if (sub != 0) { n += self._ifdImportTief(sub, tiefe + 1); }
+      }
+      d := peek64(nd + NODE_OFF_NEXT);
+    }
+    return n;
+  }
+
+  fn _ifdImportUnit(rv: int64): int64 {
     var sN: int64 := peek64(rv + 16);
     var sS: int64 := peek64(rv + 24);
     var fB: int64 := peek64(rv + 88);
@@ -11180,7 +11703,7 @@ pub type Parser = class {
               if (h >= 0 && (peek64(self.ifkBuf + h * 24 + 8) != sN || peek64(self.ifkBuf + h * 24 + 16) != m)) {
                 self._gtErr(c, "#2834: zwei Interfaces liefern eine Default-Methode gleichen Namens, die Klasse muss sie selbst definieren: "c, p, l);
               }
-            } else if (self._ifdGeerbt(self.rootHead, c, p, l) == 0) {
+            } else if (self._ifdGeerbtRv(rv, c, p, l) == 0) {
               var ende: int64 := peek64(fB + k * 16 + 8);
               var neu: int64 := self._ifdKlonAus(rv, m, ende, peek64(self._noff(c) + NODE_OFF_TOKIDX));
               self._sn(neu, 0 - 1);
@@ -11237,6 +11760,387 @@ pub type Parser = class {
       }
       c := self.NNext(c);
     }
+  }
+
+  // #3823: Attributkette und Deklaration -- dieselbe Funktion fuer die oberste
+  // Ebene (Parse) und den Rumpf eines @if-Blocks (_parseTopDeclBody).
+  fn _parseDeklMitAttr(blockZusatz: int64): int64 {
+    // WP-AND-02 Phase B/B2: capture annotations (was: WP-BC-54 skip).
+    // Annotations may appear before OR after the `pub` keyword.
+    // For @jni, the class/method args are parsed into _pendingJni* fields.
+    // Other annotations fall back to generic depth-skip of their args.
+    var annoFlags: int64 := 0;
+    var isVolatile:  int64 := 0;  // WP-AS-17
+    var isRedundant: int64 := 0;  // WP-3.1
+    var alignArg:    int64 := 0;  // #3823: @align(N) an einer Modulvariablen
+    var alignHier:   int64 := 0;
+    var isMustUse:   int64 := 0;  // #3436
+    self._pendingJniClassOff  := 0;
+    self._pendingJniClassLen  := 0;
+    self._pendingJniMethodOff := 0;
+    self._pendingJniMethodLen := 0;
+    var azTop: int64 := self.cur;   // #3706
+    while (self.Check(TK_AT) != 0) {
+      self.Advance();  // consume @
+      var flag: int64 := 0;
+      var isEnergy: int64 := 0;
+      var isStackLimit: int64 := 0;   // #1138
+      var isWcet: int64 := 0;         // #1139
+      var isIntegrity: int64 := 0;    // #1878
+      if (self.Check(TK_IDENT) != 0 && self._istNumAttr(self.cur) != 0) {
+        if (blockZusatz != 0) { self._err("@accuracy/@numeric: nur an einer freien Funktion der obersten Ebene zulaessig"c); return -1; }
+        self._parseNumAttr(0);   // #3648
+        continue;
+      }
+      if (self.Check(TK_IDENT) != 0) {
+        isEnergy := self._tokTextEq(self.cur, "energy"c);
+        isStackLimit := self._tokTextEq(self.cur, "stack_limit"c);   // #1138
+        isWcet := self._tokTextEq(self.cur, "wcet"c);                // #1139
+        isIntegrity := self._tokTextEq(self.cur, "integrity"c);      // #1878
+        if (self._tokTextEq(self.cur, "volatile"c)  != 0) { isVolatile := 1; }   // WP-AS-17
+        if (self._tokTextEq(self.cur, "redundant"c) != 0) { isRedundant := 1; }  // WP-3.1
+        if (self._tokTextEq(self.cur, "must_use"c) != 0) { isMustUse := 1; }     // #3436
+        alignHier := self._tokTextEq(self.cur, "align"c);   // #3823
+        flag := self._annoNameToFlag(self.cur);
+        annoFlags := annoFlags | flag;
+        self.Advance();
+      }
+      if (self.Check(TK_LPAREN) != 0) {
+        if (flag == ANNO_OPERATION) {
+          self._parseOperationArgs();                                  // #2419
+        } else if (flag == ANNO_JNI) {
+          self._parseJniArgs();
+        } else if (isEnergy != 0) {
+          // WP-EN-02: @energy(N) as function annotation
+          self.Advance();  // consume (
+          if (self.Check(TK_INT) != 0) {
+            var elv: int64 := self.TokIVal(self.cur);
+            if (elv >= 1 && elv <= 5) {
+              annoFlags := annoFlags | (elv << ANNO_ENERGY_SHIFT);
+            } else { self._err("@energy: level must be 1-5"); }
+            self.Advance();
+          } else { self._err("@energy: expected integer level"); }
+          self.Expect(TK_RPAREN);
+        } else if (isStackLimit != 0) {
+          // #1138: @stack_limit(N) — Wert mitnehmen, der Codegen haelt die
+          // Rahmengroesse dagegen.
+          self.Advance();  // consume (
+          if (self.Check(TK_INT) != 0) {
+            var slv: int64 := self.TokIVal(self.cur);
+            if (slv >= 1 && slv <= ANNO_STACKLIMIT_MAX) {
+              annoFlags := annoFlags | (slv << ANNO_STACKLIMIT_SHIFT);
+            } else {
+              self._err("@stack_limit: Schranke muss zwischen 1 und 16777215 Byte liegen");
+            }
+            self.Advance();
+          } else { self._err("@stack_limit: erwartet eine ganze Zahl (Bytes)"); }
+          self.Expect(TK_RPAREN);
+        } else if (isWcet != 0) {
+          // #1139: @wcet(N) — N ist eine ITERATIONSSCHRANKE (ebnf.md §20.1).
+          self.Advance();  // consume (
+          if (self.Check(TK_INT) != 0) {
+            var wcv: int64 := self.TokIVal(self.cur);
+            if (wcv >= 1 && wcv <= ANNO_WCET_MAX) {
+              annoFlags := annoFlags | (wcv << ANNO_WCET_SHIFT);
+            } else {
+              self._err("@wcet: Schranke muss zwischen 1 und 16777215 Iterationen liegen");
+            }
+            self.Advance();
+          } else { self._err("@wcet: erwartet eine ganze Zahl (Iterationen)"); }
+          self.Expect(TK_RPAREN);
+        } else if (isIntegrity != 0) {
+          // #1878: @integrity(mode: ..., interval: N)
+          self.Advance();  // consume (
+          annoFlags := annoFlags | self._parseIntegrityArgs();
+        } else if (flag == ANNO_CAPABILITIES) {  // WP-L1: @capabilities([...])
+          self._pendingCapAttr := self._parseCapabilityAttr();
+        } else if (flag == ANNO_USES_CAP) {       // WP-L1: @uses_caller_cap([...])
+          self._pendingUsesCapAttr := self._parseUsesCallerCap();
+        } else if (flag == ANNO_CAP_EXTERN) {     // WP-L1: @cap(path)
+          self.Advance();  // consume "("
+          var capPacked: int64 := self._parseCapDotPath();
+          self._pendingCapExternOff := capPacked & 0xFFFFFFFF;
+          self._pendingCapExternLen := capPacked >> 32;
+          self.Expect(TK_RPAREN);
+        } else if (flag == ANNO_LIFECYCLE) {      // LX-36: @lifecycle(kind)
+          self.Advance();  // consume (
+          self._parseLifecycleKindArg();
+        } else {
+          if (alignHier != 0 && self.TokKind(self.cur + 1) == TK_INT) { alignArg := self.TokIVal(self.cur + 1); }   // #3823
+          self.Advance();  // consume (
+          var depth: int64 := 1;
+          while (depth > 0 && self.Peek() != TK_EOF) {
+            if (self.Check(TK_LPAREN) != 0) { depth := depth + 1; }
+            else if (self.Check(TK_RPAREN) != 0) { depth := depth - 1; }
+            self.Advance();
+          }
+        }
+      }
+    }
+
+    var isPub: int64 := 0;
+    if (self.Match(TK_PUB) != 0) { isPub := 1; }
+
+    // Allow annotations after `pub` as well (e.g. `pub @export fn ...`).
+    while (self.Check(TK_AT) != 0) {
+      self.Advance();
+      var flag2: int64 := 0;
+      var isEnergy2: int64 := 0;
+      var isIntegrity2: int64 := 0;   // #1878
+      if (self.Check(TK_IDENT) != 0 && self._istNumAttr(self.cur) != 0) {
+        if (blockZusatz != 0) { self._err("@accuracy/@numeric: nur an einer freien Funktion der obersten Ebene zulaessig"c); return -1; }
+        self._parseNumAttr(1);   // #3648
+        continue;
+      }
+      if (self.Check(TK_IDENT) != 0) {
+        isEnergy2 := self._tokTextEq(self.cur, "energy"c);
+        isIntegrity2 := self._tokTextEq(self.cur, "integrity"c);
+        if (self._tokTextEq(self.cur, "volatile"c)  != 0) { isVolatile := 1; }   // WP-AS-17
+        if (self._tokTextEq(self.cur, "redundant"c) != 0) { isRedundant := 1; }  // WP-3.1
+        if (self._tokTextEq(self.cur, "must_use"c) != 0) { isMustUse := 1; }     // #3436
+        alignHier := self._tokTextEq(self.cur, "align"c);   // #3823
+        flag2 := self._annoNameToFlag(self.cur);
+        annoFlags := annoFlags | flag2;
+        self.Advance();
+      }
+      if (self.Check(TK_LPAREN) != 0) {
+        if (flag2 == ANNO_OPERATION) {
+          self._parseOperationArgs();                                  // #2419
+        } else if (flag2 == ANNO_JNI) {
+          self._parseJniArgs();
+        } else if (isEnergy2 != 0) {
+          self.Advance();  // consume (
+          if (self.Check(TK_INT) != 0) {
+            var elv2: int64 := self.TokIVal(self.cur);
+            if (elv2 >= 1 && elv2 <= 5) {
+              annoFlags := annoFlags | (elv2 << ANNO_ENERGY_SHIFT);
+            } else { self._err("@energy: level must be 1-5"); }
+            self.Advance();
+          } else { self._err("@energy: expected integer level"); }
+          self.Expect(TK_RPAREN);
+        } else if (isIntegrity2 != 0) {
+          // #1878: dieselbe Auswertung wie vor `pub` — beide Schreibweisen
+          // sind zulaessig, also muss der Modus an BEIDEN Stellen entstehen.
+          self.Advance();  // consume (
+          annoFlags := annoFlags | self._parseIntegrityArgs();
+        } else if (flag2 == ANNO_CAPABILITIES) {  // WP-L1
+          self._pendingCapAttr := self._parseCapabilityAttr();
+        } else if (flag2 == ANNO_USES_CAP) {       // WP-L1
+          self._pendingUsesCapAttr := self._parseUsesCallerCap();
+        } else if (flag2 == ANNO_CAP_EXTERN) {     // WP-L1
+          self.Advance();
+          var packed3: int64 := self._parseCapDotPath();
+          self._pendingCapExternOff := packed3 & 0xFFFFFFFF;
+          self._pendingCapExternLen := packed3 >> 32;
+          self.Expect(TK_RPAREN);
+        } else if (flag2 == ANNO_LIFECYCLE) {      // LX-36: @lifecycle(kind)
+          self.Advance();  // consume (
+          self._parseLifecycleKindArg();
+        } else {
+          if (alignHier != 0 && self.TokKind(self.cur + 1) == TK_INT) { alignArg := self.TokIVal(self.cur + 1); }   // #3823
+          self.Advance();
+          var depth: int64 := 1;
+          while (depth > 0 && self.Peek() != TK_EOF) {
+            if (self.Check(TK_LPAREN) != 0) { depth := depth + 1; }
+            else if (self.Check(TK_RPAREN) != 0) { depth := depth - 1; }
+            self.Advance();
+          }
+        }
+      }
+    }
+
+    var k: int64 := self.Peek();
+    var decl: int64 := -1;
+    self._annoZiel(azTop, self._zielHier() | blockZusatz);   // #3706
+    if (isMustUse != 0 && k != TK_FN) {   // #3436
+      self._err("@must_use: nur an einer freien Funktion (fn) zulaessig"c);
+    }
+    if (k != TK_FN) { self._numOhneFn(); }   // #3648
+
+    if (k == TK_FN) {
+      decl := self.ParseFuncDecl(isPub);
+      if decl != -1 {
+        if (isMustUse != 0) { self._mustUseMerke(decl); }   // #3436
+        // #1254: Bit 0 NICHT an eine Funktion weiterreichen. ANNO_EXPORT ist
+        // Bit 0, und dasselbe Bit heisst an einer freien Funktion "extern"
+        // (sema, WP-L5). `@export fn F()` wurde damit zu einem extern fn und
+        // der Lauf endete mit "extern fn: unbekanntes FFI-Symbol erfordert
+        // eine Capability-Angabe" — eine Meldung ueber FFI fuer ein Attribut,
+        // das damit nichts zu tun hat. ANNO_EXPORT hat heute ohnehin keinen
+        // Leser; die Sichtbarkeit steht an `pub`.
+        //
+        // Und ODER statt Zuweisung: sonst loescht das Attribut, was
+        // ParseFuncDecl schon gesetzt hat.
+        // #2117: @export (Bit 0) als ANNO_EXPORT_FN (Bit 14) weitergeben.
+        self._siv(decl, self.NIVal(decl) | (annoFlags & 0xFFFFFFFFFFFFFFFE) | ((annoFlags & ANNO_EXPORT) * ANNO_EXPORT_FN));
+        // #2918: die DAL-Stufe an DIESEN Knoten binden. Bis 1.3.3C wurde sie
+        // nur auf Gueltigkeit geprueft und dann verworfen -- damit konnte
+        // keine Regel daran haengen, und die Zusage endete an der ersten
+        // Funktionsgrenze.
+        if self.dalPending != 0 {
+          self._dalMerke(decl, self.dalPending);
+          self.dalPending := 0;
+        }
+        // #2419: @operation an diese Funktion binden. Fehlt die ID, ist das
+        // ein Fehler und keine leere Eintragung: eine Operation ohne
+        // stabilen Namen ist nicht aufrufbar.
+        if (annoFlags & ANNO_OPERATION) != 0 {
+          if self._pendingOpIdLen <= 0 {
+            self._err("@operation verlangt id: \"...\""c);
+          } else if self._pendingOpVerLen <= 0 {
+            self._err("@operation verlangt version: \"MAJOR.MINOR.PATCH\""c);
+          } else if self._opIdGueltig(self._pendingOpIdOff, self._pendingOpIdLen) == 0 {
+            self._err("@operation id: stabiler, namespaced Bezeichner erwartet (a-z, 0-9, Punkt, Unterstrich; mindestens ein Punkt)"c);
+          } else if self._opVersionGueltig(self._pendingOpVerOff, self._pendingOpVerLen) == 0 {
+            self._err("@operation version: MAJOR.MINOR.PATCH erwartet, nur Ziffern und zwei Punkte"c);
+          } else {
+            var rk: int64 := self._pendingOpRisk;
+            if (rk < 0) { rk := 0; }
+            var cf: int64 := self._pendingOpConfirm;
+            if (cf < 0) { cf := 0; }
+            var it: int64 := self._pendingOpInst;
+            if (it < 0) { it := 0; }
+            self._pushOpEntry(decl,
+                              self._pendingOpIdOff, self._pendingOpIdLen,
+                              self._pendingOpVerOff, self._pendingOpVerLen,
+                              rk, cf, it);
+          }
+          self._pendingOpIdLen := 0;
+          self._pendingOpVerLen := 0;
+          self._pendingOpRisk := 0 - 1;
+          self._pendingOpConfirm := 0 - 1;
+          self._pendingOpInst := 0 - 1;
+        }
+        // Attach pending @jni args (if any) to this FUNC_DECL.
+        if (annoFlags & ANNO_JNI) != 0 {
+          if self._pendingJniClassLen > 0 && self._pendingJniMethodLen > 0 {
+            self._pushJniEntry(decl,
+                               self._pendingJniClassOff,  self._pendingJniClassLen,
+                               self._pendingJniMethodOff, self._pendingJniMethodLen);
+          }
+        }
+      }
+    }
+    else if (k == TK_VAR)    { decl := self.ParseVarDecl(isPub); }
+    else if (k == TK_LET)    { decl := self.ParseLetDecl(isPub); }
+    else if (k == TK_CO)     { decl := self.ParseLetDecl(isPub); }
+    else if (k == TK_CON)    { decl := self.ParseConDecl(isPub); self._konstFeldAndere(decl); }
+    else if (k == TK_STRUCT) {
+      decl := self.ParseStructDecl(isPub);
+      // #1038: @packed muss AUCH hier angewendet werden. Es gibt zwei
+      // Annotations-Bloecke im Parser; der andere (ParseProgram) tat es
+      // bereits, benutzt wird fuer Deklarationen auf Modulebene aber dieser.
+      // Das Bit ging damit still verloren: jedes Feld behielt 8 Byte Abstand,
+      // obwohl Codegen die gepackte Ablage laengst beherrscht.
+      if (decl >= 0 && (annoFlags & ANNO_PACKED) != 0) {
+        self._siv(decl, self.NIVal(decl) | STRUCT_FLAG_PACKED);
+      }
+    }
+    else if (k == TK_ENUM)   { decl := self.ParseEnumDecl(isPub); }
+    else if (k == TK_IMPORT) { decl := self._parseImport(isPub); }
+    else if (k == TK_TYPE)   {
+      decl := self._parseTypeDecl(isPub);
+      // #1084: siehe oben — @packed gilt fuer beide Schreibweisen.
+      if (decl >= 0 && (annoFlags & ANNO_PACKED) != 0) {
+        self._siv(decl, self.NIVal(decl) | STRUCT_FLAG_PACKED);
+      }
+    }
+    else if (k == TK_EXTERN) { decl := self._parseExternDecl(); }
+    else if (k == TK_DIM)    { decl := self._parseDimDecl(isPub); }
+    else if (k == TK_UTYPE)  { decl := self._parseUtypeDecl(isPub); }
+    // WP-BC-L5: 'form' is a soft keyword (lexed as IDENT). Recognize the top-level
+    // form construct by text; everywhere else 'form' is a usable identifier.
+    else if (k == TK_IDENT && self._tokTextEq(self.cur, "form"c) != 0) { decl := self._parseLfdForm(); }
+    // WP-BC-60: static global variable declaration
+    else if (k == TK_STATIC) { decl := self.ParseStaticDecl(isPub); }
+    // WP-BC-56: skip "unit Name;" module declaration
+    else if (k == TK_UNIT) {
+      // #1916: Ein `@integrity` vor `unit` landete bis 1.1.15B in
+      // `annoFlags` und wurde hier mit dem Rest verworfen. Angenommen und
+      // wirkungslos ist genau der Zustand, aus dem #1878 kommt.
+      var uMode: int64 := (annoFlags >> ANNO_INTEGRITY_SHIFT) & ANNO_INTEGRITY_MASK;
+      if (uMode == INTEGRITY_SCRUBBED) {
+        // Der Sweep gilt dem ganzen Programm — ein Zeitgeber je Prozess.
+        // Die Unit-Form ist dafuer die sachlich richtige Schreibweise.
+        self.unitIntegrityScrubbed := 1;
+      } else if (uMode == INTEGRITY_LOCKSTEP) {
+        // Lockstep vergleicht den RUECKGABEAUSDRUCK einer Funktion. An der
+        // Unit haengend traefe er auch jede Funktion, deren Ausdruck sich
+        // nicht zweimal rechnen laesst (Aufruf, `new`, Struct-Rueckgabe) —
+        // die Uebersetzung braeche dann an einer Stelle ab, die das Attribut
+        // gar nicht traegt. Deshalb: an die Funktion schreiben.
+        self._err("@integrity(mode: software_lockstep) gilt nur an einer FUNKTION, nicht an der Unit"c);
+        self._err("  Der Vergleich sitzt auf dem Rueckgabeausdruck; welche Funktion gemeint ist, muss dastehen."c);
+        self._err("  `mode: scrubbed` dagegen gilt programmweit und ist an der Unit richtig."c);
+      }
+      self.Advance();  // consume 'unit'
+      // #2419: Den Unitnamen merken. Er wird gebraucht, damit die erzeugte
+      // SemaRTI-Unit die Unit IMPORTIEREN kann, in der die Operationen
+      // stehen — ohne den Import verwiese sie auf Funktionen, die sie nicht
+      // sieht, und wäre allein nicht übersetzbar.
+      if (self._unitNameLen == 0 && self.TokKind(self.cur) == TK_IDENT) {
+        self._unitNameOff := self._tokOff(self.cur);
+        // Der Name kann punktiert sein (`std.semarti.wert`): die Länge
+        // reicht vom ersten Bezeichner bis zum Ende des letzten.
+        var letzterTok: int64 := self._parseUnitName();
+        self._unitNameLen := (self._tokOff(letzterTok) + self._tokLen(letzterTok)) - self._unitNameOff;
+      } else {
+        self._parseUnitName();
+      }
+      self.Match(TK_SEMI);
+    }
+    else {
+      self._err("unexpected top-level token");
+      self.Advance();
+    }
+
+    // WP-AS-17: apply @volatile flag to var/let/static decl
+    //
+    // #1254: Zwei Fehler in dieser einen Zeile, beide durch die Doku-Erhebung
+    // aufgefallen:
+    //
+    //   1. Die Zuweisung traf JEDE Deklaration, auch eine FUNKTION. An einer
+    //      freien Funktion heisst iVal-Bit 0 aber "extern" (sema, WP-L5) —
+    //      `@volatile fn F()` wurde damit zu einem extern fn, und der Lauf
+    //      endete mit "extern fn: unbekanntes FFI-Symbol erfordert eine
+    //      Capability-Angabe". Eine Meldung ueber FFI fuer ein Attribut, das
+    //      mit FFI nichts zu tun hat.
+    //   2. `_siv(decl, VAR_FLAG_VOLATILE)` SETZTE das Feld, statt das Bit
+    //      hinzuzufuegen — die Zeile darunter (@redundant) macht es richtig.
+    //      Alle anderen Flags der Deklaration gingen dabei verloren.
+    //
+    // `@volatile` ist laut ebnf.md ein VarAttr. An etwas anderem gehoert es
+    // gemeldet, nicht stillschweigend umgedeutet -- seit #3706 in _annoZiel.
+    if (isVolatile != 0 && decl >= 0 && self.NKind(decl) == NK_VAR_DECL) {
+      self._siv(decl, self.NIVal(decl) | VAR_FLAG_VOLATILE);
+    }
+    // WP-3.1: apply @redundant flag to var decl
+    if (isRedundant != 0 && decl >= 0) { self._siv(decl, self.NIVal(decl) | VAR_FLAG_REDUNDANT); }
+    // #3823: @align(N) an einer Modulvariablen -- N Bytes, Zweierpotenz bis 4096
+    // (das Datensegment beginnt an einer Seitengrenze). Bis 1.3.11C verworfen.
+    // Das Ziel prueft _annoZiel (#3706); hier nur der Wert.
+    if (alignArg != 0 && decl >= 0 && self.NKind(decl) == NK_VAR_DECL) {
+      if (alignArg < 1 || alignArg > 4096 || (alignArg & (alignArg - 1)) != 0) {
+        self._err("@align: Ausrichtung muss eine Zweierpotenz von 1 bis 4096 sein"c);
+      }
+      self._siv(decl, self.NIVal(decl) | (alignArg << 8));
+    }
+
+    // WP-L1: chain pending @capabilities node before the declaration
+    // Use >= 0 (not != -1): bootstrap compiles -1 literal as 0, so != -1 becomes != 0
+    // which misses node index 0 (the first allocated node). >= 0 works correctly.
+    if (self._pendingCapAttr >= 0 && decl >= 0) {
+      self._sn(self._pendingCapAttr, decl);
+      decl := self._pendingCapAttr;
+      self._pendingCapAttr := 0 - 1;
+    }
+    // WP-L1: chain pending @uses_caller_cap node before the declaration
+    if (self._pendingUsesCapAttr >= 0 && decl >= 0) {
+      self._sn(self._pendingUsesCapAttr, decl);
+      decl := self._pendingUsesCapAttr;
+      self._pendingUsesCapAttr := 0 - 1;
+    }
+    return decl;
   }
 
   fn Parse(): int64 {
@@ -11337,380 +12241,7 @@ pub type Parser = class {
         }
       } else {
 
-      // WP-AND-02 Phase B/B2: capture annotations (was: WP-BC-54 skip).
-      // Annotations may appear before OR after the `pub` keyword.
-      // For @jni, the class/method args are parsed into _pendingJni* fields.
-      // Other annotations fall back to generic depth-skip of their args.
-      var annoFlags: int64 := 0;
-      var isVolatile:  int64 := 0;  // WP-AS-17
-      var isRedundant: int64 := 0;  // WP-3.1
-      var alignArg:    int64 := 0;  // #3823: @align(N) an einer Modulvariablen
-      var alignHier:   int64 := 0;
-      var isMustUse:   int64 := 0;  // #3436
-      self._pendingJniClassOff  := 0;
-      self._pendingJniClassLen  := 0;
-      self._pendingJniMethodOff := 0;
-      self._pendingJniMethodLen := 0;
-      var azTop: int64 := self.cur;   // #3706
-      while (self.Check(TK_AT) != 0) {
-        self.Advance();  // consume @
-        var flag: int64 := 0;
-        var isEnergy: int64 := 0;
-        var isStackLimit: int64 := 0;   // #1138
-        var isWcet: int64 := 0;         // #1139
-        var isIntegrity: int64 := 0;    // #1878
-        if (self.Check(TK_IDENT) != 0 && self._istNumAttr(self.cur) != 0) {
-          self._parseNumAttr(0);   // #3648
-          continue;
-        }
-        if (self.Check(TK_IDENT) != 0) {
-          isEnergy := self._tokTextEq(self.cur, "energy"c);
-          isStackLimit := self._tokTextEq(self.cur, "stack_limit"c);   // #1138
-          isWcet := self._tokTextEq(self.cur, "wcet"c);                // #1139
-          isIntegrity := self._tokTextEq(self.cur, "integrity"c);      // #1878
-          if (self._tokTextEq(self.cur, "volatile"c)  != 0) { isVolatile := 1; }   // WP-AS-17
-          if (self._tokTextEq(self.cur, "redundant"c) != 0) { isRedundant := 1; }  // WP-3.1
-          if (self._tokTextEq(self.cur, "must_use"c) != 0) { isMustUse := 1; }     // #3436
-          alignHier := self._tokTextEq(self.cur, "align"c);   // #3823
-          flag := self._annoNameToFlag(self.cur);
-          annoFlags := annoFlags | flag;
-          self.Advance();
-        }
-        if (self.Check(TK_LPAREN) != 0) {
-          if (flag == ANNO_OPERATION) {
-            self._parseOperationArgs();                                  // #2419
-          } else if (flag == ANNO_JNI) {
-            self._parseJniArgs();
-          } else if (isEnergy != 0) {
-            // WP-EN-02: @energy(N) as function annotation
-            self.Advance();  // consume (
-            if (self.Check(TK_INT) != 0) {
-              var elv: int64 := self.TokIVal(self.cur);
-              if (elv >= 1 && elv <= 5) {
-                annoFlags := annoFlags | (elv << ANNO_ENERGY_SHIFT);
-              } else { self._err("@energy: level must be 1-5"); }
-              self.Advance();
-            } else { self._err("@energy: expected integer level"); }
-            self.Expect(TK_RPAREN);
-          } else if (isStackLimit != 0) {
-            // #1138: @stack_limit(N) — Wert mitnehmen, der Codegen haelt die
-            // Rahmengroesse dagegen.
-            self.Advance();  // consume (
-            if (self.Check(TK_INT) != 0) {
-              var slv: int64 := self.TokIVal(self.cur);
-              if (slv >= 1 && slv <= ANNO_STACKLIMIT_MAX) {
-                annoFlags := annoFlags | (slv << ANNO_STACKLIMIT_SHIFT);
-              } else {
-                self._err("@stack_limit: Schranke muss zwischen 1 und 16777215 Byte liegen");
-              }
-              self.Advance();
-            } else { self._err("@stack_limit: erwartet eine ganze Zahl (Bytes)"); }
-            self.Expect(TK_RPAREN);
-          } else if (isWcet != 0) {
-            // #1139: @wcet(N) — N ist eine ITERATIONSSCHRANKE (ebnf.md §20.1).
-            self.Advance();  // consume (
-            if (self.Check(TK_INT) != 0) {
-              var wcv: int64 := self.TokIVal(self.cur);
-              if (wcv >= 1 && wcv <= ANNO_WCET_MAX) {
-                annoFlags := annoFlags | (wcv << ANNO_WCET_SHIFT);
-              } else {
-                self._err("@wcet: Schranke muss zwischen 1 und 16777215 Iterationen liegen");
-              }
-              self.Advance();
-            } else { self._err("@wcet: erwartet eine ganze Zahl (Iterationen)"); }
-            self.Expect(TK_RPAREN);
-          } else if (isIntegrity != 0) {
-            // #1878: @integrity(mode: ..., interval: N)
-            self.Advance();  // consume (
-            annoFlags := annoFlags | self._parseIntegrityArgs();
-          } else if (flag == ANNO_CAPABILITIES) {  // WP-L1: @capabilities([...])
-            self._pendingCapAttr := self._parseCapabilityAttr();
-          } else if (flag == ANNO_USES_CAP) {       // WP-L1: @uses_caller_cap([...])
-            self._pendingUsesCapAttr := self._parseUsesCallerCap();
-          } else if (flag == ANNO_CAP_EXTERN) {     // WP-L1: @cap(path)
-            self.Advance();  // consume "("
-            var capPacked: int64 := self._parseCapDotPath();
-            self._pendingCapExternOff := capPacked & 0xFFFFFFFF;
-            self._pendingCapExternLen := capPacked >> 32;
-            self.Expect(TK_RPAREN);
-          } else if (flag == ANNO_LIFECYCLE) {      // LX-36: @lifecycle(kind)
-            self.Advance();  // consume (
-            self._parseLifecycleKindArg();
-          } else {
-            if (alignHier != 0 && self.TokKind(self.cur + 1) == TK_INT) { alignArg := self.TokIVal(self.cur + 1); }   // #3823
-            self.Advance();  // consume (
-            var depth: int64 := 1;
-            while (depth > 0 && self.Peek() != TK_EOF) {
-              if (self.Check(TK_LPAREN) != 0) { depth := depth + 1; }
-              else if (self.Check(TK_RPAREN) != 0) { depth := depth - 1; }
-              self.Advance();
-            }
-          }
-        }
-      }
-
-      var isPub: int64 := 0;
-      if (self.Match(TK_PUB) != 0) { isPub := 1; }
-
-      // Allow annotations after `pub` as well (e.g. `pub @export fn ...`).
-      while (self.Check(TK_AT) != 0) {
-        self.Advance();
-        var flag2: int64 := 0;
-        var isEnergy2: int64 := 0;
-        var isIntegrity2: int64 := 0;   // #1878
-        if (self.Check(TK_IDENT) != 0 && self._istNumAttr(self.cur) != 0) {
-          self._parseNumAttr(1);   // #3648
-          continue;
-        }
-        if (self.Check(TK_IDENT) != 0) {
-          isEnergy2 := self._tokTextEq(self.cur, "energy"c);
-          isIntegrity2 := self._tokTextEq(self.cur, "integrity"c);
-          if (self._tokTextEq(self.cur, "volatile"c)  != 0) { isVolatile := 1; }   // WP-AS-17
-          if (self._tokTextEq(self.cur, "redundant"c) != 0) { isRedundant := 1; }  // WP-3.1
-          if (self._tokTextEq(self.cur, "must_use"c) != 0) { isMustUse := 1; }     // #3436
-          alignHier := self._tokTextEq(self.cur, "align"c);   // #3823
-          flag2 := self._annoNameToFlag(self.cur);
-          annoFlags := annoFlags | flag2;
-          self.Advance();
-        }
-        if (self.Check(TK_LPAREN) != 0) {
-          if (flag2 == ANNO_OPERATION) {
-            self._parseOperationArgs();                                  // #2419
-          } else if (flag2 == ANNO_JNI) {
-            self._parseJniArgs();
-          } else if (isEnergy2 != 0) {
-            self.Advance();  // consume (
-            if (self.Check(TK_INT) != 0) {
-              var elv2: int64 := self.TokIVal(self.cur);
-              if (elv2 >= 1 && elv2 <= 5) {
-                annoFlags := annoFlags | (elv2 << ANNO_ENERGY_SHIFT);
-              } else { self._err("@energy: level must be 1-5"); }
-              self.Advance();
-            } else { self._err("@energy: expected integer level"); }
-            self.Expect(TK_RPAREN);
-          } else if (isIntegrity2 != 0) {
-            // #1878: dieselbe Auswertung wie vor `pub` — beide Schreibweisen
-            // sind zulaessig, also muss der Modus an BEIDEN Stellen entstehen.
-            self.Advance();  // consume (
-            annoFlags := annoFlags | self._parseIntegrityArgs();
-          } else if (flag2 == ANNO_CAPABILITIES) {  // WP-L1
-            self._pendingCapAttr := self._parseCapabilityAttr();
-          } else if (flag2 == ANNO_USES_CAP) {       // WP-L1
-            self._pendingUsesCapAttr := self._parseUsesCallerCap();
-          } else if (flag2 == ANNO_CAP_EXTERN) {     // WP-L1
-            self.Advance();
-            var packed3: int64 := self._parseCapDotPath();
-            self._pendingCapExternOff := packed3 & 0xFFFFFFFF;
-            self._pendingCapExternLen := packed3 >> 32;
-            self.Expect(TK_RPAREN);
-          } else if (flag2 == ANNO_LIFECYCLE) {      // LX-36: @lifecycle(kind)
-            self.Advance();  // consume (
-            self._parseLifecycleKindArg();
-          } else {
-            if (alignHier != 0 && self.TokKind(self.cur + 1) == TK_INT) { alignArg := self.TokIVal(self.cur + 1); }   // #3823
-            self.Advance();
-            var depth: int64 := 1;
-            while (depth > 0 && self.Peek() != TK_EOF) {
-              if (self.Check(TK_LPAREN) != 0) { depth := depth + 1; }
-              else if (self.Check(TK_RPAREN) != 0) { depth := depth - 1; }
-              self.Advance();
-            }
-          }
-        }
-      }
-
-      var k: int64 := self.Peek();
-      var decl: int64 := -1;
-      self._annoZiel(azTop, self._zielHier());   // #3706
-      if (isMustUse != 0 && k != TK_FN) {   // #3436
-        self._err("@must_use: nur an einer freien Funktion (fn) zulaessig"c);
-      }
-      if (k != TK_FN) { self._numOhneFn(); }   // #3648
-
-      if (k == TK_FN) {
-        decl := self.ParseFuncDecl(isPub);
-        if decl != -1 {
-          if (isMustUse != 0) { self._mustUseMerke(decl); }   // #3436
-          // #1254: Bit 0 NICHT an eine Funktion weiterreichen. ANNO_EXPORT ist
-          // Bit 0, und dasselbe Bit heisst an einer freien Funktion "extern"
-          // (sema, WP-L5). `@export fn F()` wurde damit zu einem extern fn und
-          // der Lauf endete mit "extern fn: unbekanntes FFI-Symbol erfordert
-          // eine Capability-Angabe" — eine Meldung ueber FFI fuer ein Attribut,
-          // das damit nichts zu tun hat. ANNO_EXPORT hat heute ohnehin keinen
-          // Leser; die Sichtbarkeit steht an `pub`.
-          //
-          // Und ODER statt Zuweisung: sonst loescht das Attribut, was
-          // ParseFuncDecl schon gesetzt hat.
-          // #2117: @export (Bit 0) als ANNO_EXPORT_FN (Bit 14) weitergeben.
-          self._siv(decl, self.NIVal(decl) | (annoFlags & 0xFFFFFFFFFFFFFFFE) | ((annoFlags & ANNO_EXPORT) * ANNO_EXPORT_FN));
-          // #2918: die DAL-Stufe an DIESEN Knoten binden. Bis 1.3.3C wurde sie
-          // nur auf Gueltigkeit geprueft und dann verworfen -- damit konnte
-          // keine Regel daran haengen, und die Zusage endete an der ersten
-          // Funktionsgrenze.
-          if self.dalPending != 0 {
-            self._dalMerke(decl, self.dalPending);
-            self.dalPending := 0;
-          }
-          // #2419: @operation an diese Funktion binden. Fehlt die ID, ist das
-          // ein Fehler und keine leere Eintragung: eine Operation ohne
-          // stabilen Namen ist nicht aufrufbar.
-          if (annoFlags & ANNO_OPERATION) != 0 {
-            if self._pendingOpIdLen <= 0 {
-              self._err("@operation verlangt id: \"...\""c);
-            } else if self._pendingOpVerLen <= 0 {
-              self._err("@operation verlangt version: \"MAJOR.MINOR.PATCH\""c);
-            } else if self._opIdGueltig(self._pendingOpIdOff, self._pendingOpIdLen) == 0 {
-              self._err("@operation id: stabiler, namespaced Bezeichner erwartet (a-z, 0-9, Punkt, Unterstrich; mindestens ein Punkt)"c);
-            } else if self._opVersionGueltig(self._pendingOpVerOff, self._pendingOpVerLen) == 0 {
-              self._err("@operation version: MAJOR.MINOR.PATCH erwartet, nur Ziffern und zwei Punkte"c);
-            } else {
-              var rk: int64 := self._pendingOpRisk;
-              if (rk < 0) { rk := 0; }
-              var cf: int64 := self._pendingOpConfirm;
-              if (cf < 0) { cf := 0; }
-              var it: int64 := self._pendingOpInst;
-              if (it < 0) { it := 0; }
-              self._pushOpEntry(decl,
-                                self._pendingOpIdOff, self._pendingOpIdLen,
-                                self._pendingOpVerOff, self._pendingOpVerLen,
-                                rk, cf, it);
-            }
-            self._pendingOpIdLen := 0;
-            self._pendingOpVerLen := 0;
-            self._pendingOpRisk := 0 - 1;
-            self._pendingOpConfirm := 0 - 1;
-            self._pendingOpInst := 0 - 1;
-          }
-          // Attach pending @jni args (if any) to this FUNC_DECL.
-          if (annoFlags & ANNO_JNI) != 0 {
-            if self._pendingJniClassLen > 0 && self._pendingJniMethodLen > 0 {
-              self._pushJniEntry(decl,
-                                 self._pendingJniClassOff,  self._pendingJniClassLen,
-                                 self._pendingJniMethodOff, self._pendingJniMethodLen);
-            }
-          }
-        }
-      }
-      else if (k == TK_VAR)    { decl := self.ParseVarDecl(isPub); }
-      else if (k == TK_LET)    { decl := self.ParseLetDecl(isPub); }
-      else if (k == TK_CO)     { decl := self.ParseLetDecl(isPub); }
-      else if (k == TK_CON)    { decl := self.ParseConDecl(isPub); self._konstFeldAndere(decl); }
-      else if (k == TK_STRUCT) {
-        decl := self.ParseStructDecl(isPub);
-        // #1038: @packed muss AUCH hier angewendet werden. Es gibt zwei
-        // Annotations-Bloecke im Parser; der andere (ParseProgram) tat es
-        // bereits, benutzt wird fuer Deklarationen auf Modulebene aber dieser.
-        // Das Bit ging damit still verloren: jedes Feld behielt 8 Byte Abstand,
-        // obwohl Codegen die gepackte Ablage laengst beherrscht.
-        if (decl >= 0 && (annoFlags & ANNO_PACKED) != 0) {
-          self._siv(decl, self.NIVal(decl) | STRUCT_FLAG_PACKED);
-        }
-      }
-      else if (k == TK_ENUM)   { decl := self.ParseEnumDecl(isPub); }
-      else if (k == TK_IMPORT) { decl := self._parseImport(); }
-      else if (k == TK_TYPE)   {
-        decl := self._parseTypeDecl(isPub);
-        // #1084: siehe oben — @packed gilt fuer beide Schreibweisen.
-        if (decl >= 0 && (annoFlags & ANNO_PACKED) != 0) {
-          self._siv(decl, self.NIVal(decl) | STRUCT_FLAG_PACKED);
-        }
-      }
-      else if (k == TK_EXTERN) { decl := self._parseExternDecl(); }
-      else if (k == TK_DIM)    { decl := self._parseDimDecl(isPub); }
-      else if (k == TK_UTYPE)  { decl := self._parseUtypeDecl(isPub); }
-      // WP-BC-L5: 'form' is a soft keyword (lexed as IDENT). Recognize the top-level
-      // form construct by text; everywhere else 'form' is a usable identifier.
-      else if (k == TK_IDENT && self._tokTextEq(self.cur, "form"c) != 0) { decl := self._parseLfdForm(); }
-      // WP-BC-60: static global variable declaration
-      else if (k == TK_STATIC) { decl := self.ParseStaticDecl(isPub); }
-      // WP-BC-56: skip "unit Name;" module declaration
-      else if (k == TK_UNIT) {
-        // #1916: Ein `@integrity` vor `unit` landete bis 1.1.15B in
-        // `annoFlags` und wurde hier mit dem Rest verworfen. Angenommen und
-        // wirkungslos ist genau der Zustand, aus dem #1878 kommt.
-        var uMode: int64 := (annoFlags >> ANNO_INTEGRITY_SHIFT) & ANNO_INTEGRITY_MASK;
-        if (uMode == INTEGRITY_SCRUBBED) {
-          // Der Sweep gilt dem ganzen Programm — ein Zeitgeber je Prozess.
-          // Die Unit-Form ist dafuer die sachlich richtige Schreibweise.
-          self.unitIntegrityScrubbed := 1;
-        } else if (uMode == INTEGRITY_LOCKSTEP) {
-          // Lockstep vergleicht den RUECKGABEAUSDRUCK einer Funktion. An der
-          // Unit haengend traefe er auch jede Funktion, deren Ausdruck sich
-          // nicht zweimal rechnen laesst (Aufruf, `new`, Struct-Rueckgabe) —
-          // die Uebersetzung braeche dann an einer Stelle ab, die das Attribut
-          // gar nicht traegt. Deshalb: an die Funktion schreiben.
-          self._err("@integrity(mode: software_lockstep) gilt nur an einer FUNKTION, nicht an der Unit"c);
-          self._err("  Der Vergleich sitzt auf dem Rueckgabeausdruck; welche Funktion gemeint ist, muss dastehen."c);
-          self._err("  `mode: scrubbed` dagegen gilt programmweit und ist an der Unit richtig."c);
-        }
-        self.Advance();  // consume 'unit'
-        // #2419: Den Unitnamen merken. Er wird gebraucht, damit die erzeugte
-        // SemaRTI-Unit die Unit IMPORTIEREN kann, in der die Operationen
-        // stehen — ohne den Import verwiese sie auf Funktionen, die sie nicht
-        // sieht, und wäre allein nicht übersetzbar.
-        if (self._unitNameLen == 0 && self.TokKind(self.cur) == TK_IDENT) {
-          self._unitNameOff := self._tokOff(self.cur);
-          // Der Name kann punktiert sein (`std.semarti.wert`): die Länge
-          // reicht vom ersten Bezeichner bis zum Ende des letzten.
-          var letzterTok: int64 := self._parseUnitName();
-          self._unitNameLen := (self._tokOff(letzterTok) + self._tokLen(letzterTok)) - self._unitNameOff;
-        } else {
-          self._parseUnitName();
-        }
-        self.Match(TK_SEMI);
-      }
-      else {
-        self._err("unexpected top-level token");
-        self.Advance();
-      }
-
-      // WP-AS-17: apply @volatile flag to var/let/static decl
-      //
-      // #1254: Zwei Fehler in dieser einen Zeile, beide durch die Doku-Erhebung
-      // aufgefallen:
-      //
-      //   1. Die Zuweisung traf JEDE Deklaration, auch eine FUNKTION. An einer
-      //      freien Funktion heisst iVal-Bit 0 aber "extern" (sema, WP-L5) —
-      //      `@volatile fn F()` wurde damit zu einem extern fn, und der Lauf
-      //      endete mit "extern fn: unbekanntes FFI-Symbol erfordert eine
-      //      Capability-Angabe". Eine Meldung ueber FFI fuer ein Attribut, das
-      //      mit FFI nichts zu tun hat.
-      //   2. `_siv(decl, VAR_FLAG_VOLATILE)` SETZTE das Feld, statt das Bit
-      //      hinzuzufuegen — die Zeile darunter (@redundant) macht es richtig.
-      //      Alle anderen Flags der Deklaration gingen dabei verloren.
-      //
-      // `@volatile` ist laut ebnf.md ein VarAttr. An etwas anderem gehoert es
-      // gemeldet, nicht stillschweigend umgedeutet -- seit #3706 in _annoZiel.
-      if (isVolatile != 0 && decl >= 0 && self.NKind(decl) == NK_VAR_DECL) {
-        self._siv(decl, self.NIVal(decl) | VAR_FLAG_VOLATILE);
-      }
-      // WP-3.1: apply @redundant flag to var decl
-      if (isRedundant != 0 && decl >= 0) { self._siv(decl, self.NIVal(decl) | VAR_FLAG_REDUNDANT); }
-      // #3823: @align(N) an einer Modulvariablen -- N Bytes, Zweierpotenz bis 4096
-      // (das Datensegment beginnt an einer Seitengrenze). Bis 1.3.11C verworfen.
-      // Das Ziel prueft _annoZiel (#3706); hier nur der Wert.
-      if (alignArg != 0 && decl >= 0 && self.NKind(decl) == NK_VAR_DECL) {
-        if (alignArg < 1 || alignArg > 4096 || (alignArg & (alignArg - 1)) != 0) {
-          self._err("@align: Ausrichtung muss eine Zweierpotenz von 1 bis 4096 sein"c);
-        }
-        self._siv(decl, self.NIVal(decl) | (alignArg << 8));
-      }
-
-      // WP-L1: chain pending @capabilities node before the declaration
-      // Use >= 0 (not != -1): bootstrap compiles -1 literal as 0, so != -1 becomes != 0
-      // which misses node index 0 (the first allocated node). >= 0 works correctly.
-      if (self._pendingCapAttr >= 0 && decl >= 0) {
-        self._sn(self._pendingCapAttr, decl);
-        decl := self._pendingCapAttr;
-        self._pendingCapAttr := 0 - 1;
-      }
-      // WP-L1: chain pending @uses_caller_cap node before the declaration
-      if (self._pendingUsesCapAttr >= 0 && decl >= 0) {
-        self._sn(self._pendingUsesCapAttr, decl);
-        decl := self._pendingUsesCapAttr;
-        self._pendingUsesCapAttr := 0 - 1;
-      }
-
+      var decl: int64 := self._parseDeklMitAttr(0);
       self._pzDeklTop(decl);   // #2837: `f()^`, `s.f^`
       if (decl >= 0) {
         if (head < 0) { head := decl; }
@@ -11725,6 +12256,7 @@ pub type Parser = class {
     self._numEnde();   // #3648
     if (self.hadError == 0 && self.kfN > 0) { self._kfAlle(head); }   // #3174
     if (self.hadError != 0) { return head; }
+    self._schmalAliasEinsetzen();   // #3811
     self._arrayAliaseEinsetzen();   // #3512 -- vor _gtExpand: Vorlagen werden schon ersetzt geklont
     if (self.qualCount > 0 && self.hadError == 0) { self._qualAnhaengen(); }   // #2833
     var gtKopf: int64 := self._gtExpand(head);   // #2134
@@ -12327,6 +12859,10 @@ pub fn GvRegistriere(nm: pchar, nl: int64, p: Parser) {
   poke64(r + 88, p.ifdBuf); poke64(r + 96, p.ifdN); poke64(r + 104, p.rootHead);   // #2834
   _gvN := _gvN + 1;
 }
+
+// #3858: alle Saetze (@wcet-Nachweis ueber Unit-Grenzen).
+pub fn GvAnzahl(): int64 { return _gvN; }
+pub fn GvSatz(i: int64): int64 { return _gvBuf + i * GV_REC_SZ; }
 
 // Register-Satz der Unit nm, 0 wenn keine registriert ist.
 pub fn GvSuche(nm: pchar, nl: int64): int64 {

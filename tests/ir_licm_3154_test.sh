@@ -3,8 +3,8 @@
 # Schleife (src/ir_licm.lyx), und NUR die.
 #
 # Die IR-Pass-Kette (Stage 6) laeuft nur auf den IR-Zielen (arm64, riscv64,
-# lyxos, wasm32); x86-64 geht am Optimierer vorbei (#3144, #2893) -- dort gibt
-# es nichts zu messen, und der Test behauptet es nicht.
+# lyxos, wasm32); x86-64 geht am Optimierer vorbei (#3144, #2893) -- dessen
+# AST-Fassung (#3852) misst tests/x86_sccp_licm_3852_test.sh.
 #
 # Gemessen wird die WIRKUNG, nicht der Zaehler des Passes:
 #   1. Abzug --dump-ir=nach: Befehle im Schleifenrumpf (vom Kopflabel bis zum

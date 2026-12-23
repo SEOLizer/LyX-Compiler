@@ -49,6 +49,10 @@ pub fn seccomp_set_scrub(on: int64): void {
 // #3336/#3215: vom Codegen gesetzt, wenn ein Proxy socket/connect/bind/execve
 // fuer das Hauptprogramm ausfuehrt. Dann fehlen sie im Hauptfilter.
 var sc_proxyActive: int64 := 0;
+// #3890: tcp.connect auf Ports/Adressen eingeschraenkt -> MSG_FASTOPEN sperren,
+// sonst baut sendto/sendmsg am Proxy vorbei eine Verbindung auf.
+var sc_tfoSperre: int64 := 0;
+pub fn seccomp_set_tfo_sperre(on: int64): void { sc_tfoSperre := on; }
 
 pub fn seccomp_set_proxy(on: int64): void {
   sc_proxyActive := on;
@@ -548,6 +552,29 @@ fn sc_allow_nr_arg1(buf: int64, n: int64, nr: int64, cmd: int64): int64 {
   return n;
 }
 
+// #3890: `nr` verbieten, wenn im Argument (Offset off) das Bit `bit` gesetzt ist.
+//   JEQ nr ?:+4 | LD arg | JSET bit ?:+1 | RET KILL | LD nr
+fn sc_deny_flag(buf: int64, n: int64, nr: int64, off: int64, bit: int64): int64 {
+  sc_emit(buf, n, SC_JMP_JEQ_K, 0, 4, nr);        n := n + 1;
+  sc_emit(buf, n, SC_LD_ABS_W,  0, 0, off);       n := n + 1;
+  sc_emit(buf, n, 0x45,         0, 1, bit);       n := n + 1;  // BPF_JMP|JSET|K
+  sc_emit(buf, n, SC_RET_K,     0, 0, sc_deny()); n := n + 1;
+  sc_emit(buf, n, SC_LD_ABS_W,  0, 0, SC_OFF_NR); n := n + 1;
+  return n;
+}
+
+// #3890: ioctl nur fuer Kommandos EINES Typs (_IOC-Byte 1) erlauben.
+//   JEQ ioctl ?:+5 | LD arg1 | AND 0xFF00 | JEQ typ<<8 ?:+1 | RET ALLOW | LD nr
+fn sc_allow_ioctl_typ(buf: int64, n: int64, typ: int64): int64 {
+  sc_emit(buf, n, SC_JMP_JEQ_K, 0, 5, SC_SYS_IOCTL);  n := n + 1;
+  sc_emit(buf, n, SC_LD_ABS_W,  0, 0, SC_OFF_ARG1);   n := n + 1;
+  sc_emit(buf, n, SC_ALU_AND_K, 0, 0, 0xFF00);        n := n + 1;
+  sc_emit(buf, n, SC_JMP_JEQ_K, 0, 1, typ << 8);      n := n + 1;
+  sc_emit(buf, n, SC_RET_K,     0, 0, SC_ALLOW);      n := n + 1;
+  sc_emit(buf, n, SC_LD_ABS_W,  0, 0, SC_OFF_NR);     n := n + 1;
+  return n;
+}
+
 // Prüft ob capId in capBuf[0..capCount-1] enthalten ist
 fn sc_has_cap(capBuf: int64, capCount: int64, capId: int64): bool {
   var i: int64 := 0;
@@ -576,6 +603,12 @@ pub fn seccomp_build_filter(capBuf: int64, capCount: int64, bpfBuf: int64): int6
 
   // ---- Lade syscall-Nummer ----------------------------------------------
   sc_emit(bpfBuf, n, SC_LD_ABS_W, 0, 0, SC_OFF_NR); n := n + 1;
+
+  if sc_tfoSperre != 0 {
+    n := sc_deny_flag(bpfBuf, n, SC_SYS_SENDTO, 40, 0x20000000);    // args[3]
+    n := sc_deny_flag(bpfBuf, n, SC_SYS_SENDMSG, 32, 0x20000000);   // args[2]
+    n := sc_deny_flag(bpfBuf, n, 307, 40, 0x20000000);              // sendmmsg args[3]
+  }
 
   // ---- Implizite Syscalls (immer erlaubt) --------------------------------
   n := sc_allow_nr(bpfBuf, n, SC_SYS_EXIT_GROUP);  // exit_group
@@ -1215,19 +1248,13 @@ pub fn seccomp_build_filter(capBuf: int64, capCount: int64, bpfBuf: int64): int6
     n := sc_allow_nr(bpfBuf, n, SC_SYS_SENDMMSG);
   }
 
-  var hasHw: bool := sc_has_cap(capBuf, capCount, SC_CAP_HARDWARE_GPIO) ||
-                     sc_has_cap(capBuf, capCount, SC_CAP_HARDWARE_I2C)  ||
-                     sc_has_cap(capBuf, capCount, SC_CAP_HARDWARE_SPI)  ||
-                     sc_has_cap(capBuf, capCount, SC_CAP_HARDWARE_USB);
-  if hasHw {
-    // #1867: Hier steht ioctl weiterhin OHNE Argumentfilter — ein
-    // GPIO-Programm bekommt damit auch Terminal-, Netz- und
-    // Blockgeraet-ioctls. Das ist zu weit und in #1867 benannt; eingegrenzt
-    // wird es erst, wenn die Kommandolisten je Hardware-Klasse erhoben sind.
-    // Was dieses Issue loest, ist die andere Richtung: Terminalarbeit braucht
-    // hardware.gpio nicht mehr, dafuer gibt es system.tty.
-    n := sc_allow_nr(bpfBuf, n, SC_SYS_IOCTL);
-  }
+  // #3890: je Hardware-Klasse nur ihr ioctl-Typ (linux/gpio.h 0xB4,
+  // i2c-dev.h 0x07, spi/spidev.h 'k', usbdevice_fs.h 'U'). Bis dahin stand
+  // hier ioctl ohne Argumentfilter, also auch Terminal-, Netz- und Block-ioctls.
+  if sc_has_cap(capBuf, capCount, SC_CAP_HARDWARE_GPIO) { n := sc_allow_ioctl_typ(bpfBuf, n, 0xB4); }
+  if sc_has_cap(capBuf, capCount, SC_CAP_HARDWARE_I2C)  { n := sc_allow_ioctl_typ(bpfBuf, n, 0x07); }
+  if sc_has_cap(capBuf, capCount, SC_CAP_HARDWARE_SPI)  { n := sc_allow_ioctl_typ(bpfBuf, n, 0x6B); }
+  if sc_has_cap(capBuf, capCount, SC_CAP_HARDWARE_USB)  { n := sc_allow_ioctl_typ(bpfBuf, n, 0x55); }
 
   // ---- Standard-Aktion: Kill ----------------------------------------
   sc_emit(bpfBuf, n, SC_RET_K, 0, 0, sc_deny()); n := n + 1;

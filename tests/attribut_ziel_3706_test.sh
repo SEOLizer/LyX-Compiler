@@ -115,16 +115,14 @@ nein wenn-block '@packed' 3 "unit t;
 }
 $M"
 
-# Im @if-Block traegt der Parser diese nicht weiter.
-for a in '@dal(A)' '@stack_limit(16)' '@wcet(5)' '@integrity(mode: software_lockstep)'; do
-  if bau "unit t;
+# #3893: im @if-Block gilt dieselbe Zielpruefung (vorher "nicht umgesetzt").
+if bau "unit t;
 @if (1 == 1) {
-  $a fn F() {}
+  @stack_limit(64) var x: int64;
 }
-$M"; then nok "wenn-block $a: angenommen"
-  elif grep -q "line 3: .*in einem @if-Block nicht umgesetzt" "$TMP/aus"; then ok
-  else nok "wenn-block $a: $(grep -m1 -i error "$TMP/aus")"; fi
-done
+$M"; then nok "wenn-block @stack_limit an var: angenommen"
+elif grep -q "gilt nur fuer" "$TMP/aus"; then ok
+else nok "wenn-block @stack_limit an var: $(grep -m1 -i error "$TMP/aus")"; fi
 
 # Gegenprobe: am zulaessigen Ziel.
 FN="unit t;

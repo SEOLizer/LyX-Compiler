@@ -132,6 +132,8 @@ def lauf(prog, nr, args):
         elif "BPF_ALU" in code:
             assert "BPF_AND" in code, code
             a &= kv
+        elif "BPF_JMP" in code and "BPF_JSET" in code:
+            pc += jt if a & kv else jf
         elif "BPF_JMP" in code:
             assert "BPF_JEQ" in code, code
             pc += jt if a == kv else jf
@@ -225,6 +227,7 @@ class Messung:
         a, aus = self.bau(q)
         if a:
             e["linux"] = True
+            e["bild"] = open(a, "rb").read()   # #3890: port/path: stehen im Proxy
             spur, _ = self.spur(a)
             progs = bpfAusStrace(spur)
             # Mit Proxy installiert der Kindprozess seinen eigenen Filter; der
@@ -264,7 +267,7 @@ def kurz(masken):
 
 
 ARGWERT = {"path": '"/tmp"', "host": '"10.0.0.1"', "port": "443", "pin": "4",
-           "bus": "1", "cs": "0", "vendor": "1", "product": "2"}
+           "bus": "1", "cs": "1", "vendor": "1", "product": "2"}
 
 
 def zeilen(reg):
@@ -300,6 +303,8 @@ def zeilen(reg):
                 wo.append("Landlock")
             if d.get("caps") != e.get("caps"):
                 wo.append("CAPS")
+            if d.get("proxy") and d.get("bild") != e.get("bild"):
+                wo.append("Proxy")
             z["args"].append((key, "+".join(wo) if wo else "ohne Wirkung"))
         out.append(z)
     shutil.rmtree(m.tmp)

@@ -44,7 +44,9 @@ Ist die Liste voll, setzt das Programm die Überlaufmarke. Der Bericht meldet da
 `Zeilenliste voll`. Entscheidungen mit mehr als 31 Bedingungen erhalten keinen Block;
 der Übersetzer warnt.
 
-Auf `arm64` und `riscv64` fehlt der Namensbereich (`blen` ohne Namen).
+`arm64` und `riscv64` schreiben seit #3529 denselben Namensbereich wie x86-64. Die vom Übersetzer
+eingefügten Map-Helfer (`_lyx_map_*`) sind keine Entscheidungen des Programms und werden nicht
+vermessen (#3895).
 
 ## Zeilen
 
@@ -83,8 +85,8 @@ Eine Bedingung ist **abgedeckt**, wenn ein solches Paar existiert. Sonst meldet 
   Bedingungen zählt die Zeile des ersten Blattes.
 - Ab 9 Bedingungen hält die Liste höchstens 256 verschiedene Zeilen je Lauf, der Bericht
   höchstens 4096 je Entscheidung.
-- Entscheidungen mit mehr als 31 Bedingungen: keine Paarabdeckung (Warnung beim Übersetzen). Auf
-  `arm64` und `riscv64` läuft dann auch kein Zähler.
+- Entscheidungen mit mehr als 31 Bedingungen: keine Paarabdeckung, nur der Zähler
+  (Warnung beim Übersetzen).
 - Ein Lauf, der über einen Stack-Canary-Abbruch, einen TMR-Abbruch oder ein Signal (SIGSEGV,
   SIGSYS) endet, schreibt keinen Dump: der Programmzustand ist dort nicht vertrauenswürdig.
   Alle anderen Ausstiege schreiben ihn. Ein `sys_exit` eines einzelnen Threads schreibt einen

@@ -47,22 +47,22 @@ fn lLog(a: int64, c: int64, n: int64): void {
   var i: int64 := 0;
   while (i < n) { pokef64(c + i * 8, MxLog(peekf64(a + i * 8))); i := i + 1; }
 }
-// Nicht erkannt: Hilfsvariable macht den Rumpf dreiteilig. Gleiche Rechnung.
+// Nicht erkannt: die int64-Deklaration vorweg ist keine Lesung (#3866 erkennt Hilfsvariablen). Gleiche Rechnung.
 fn rSin(a: int64, c: int64, n: int64): void {
   var i: int64 := 0;
-  while (i < n) { var x: f64 := peekf64(a + i * 8); pokef64(c + i * 8, MxSin(x)); i := i + 1; }
+  while (i < n) { var nix: int64 := 0; var x: f64 := peekf64(a + i * 8); pokef64(c + i * 8, MxSin(x)); i := i + 1; }
 }
 fn rCos(a: int64, c: int64, n: int64): void {
   var i: int64 := 0;
-  while (i < n) { var x: f64 := peekf64(a + i * 8); pokef64(c + i * 8, MxCos(x)); i := i + 1; }
+  while (i < n) { var nix: int64 := 0; var x: f64 := peekf64(a + i * 8); pokef64(c + i * 8, MxCos(x)); i := i + 1; }
 }
 fn rExp(a: int64, c: int64, n: int64): void {
   var i: int64 := 0;
-  while (i < n) { var x: f64 := peekf64(a + i * 8); pokef64(c + i * 8, MxExp(x)); i := i + 1; }
+  while (i < n) { var nix: int64 := 0; var x: f64 := peekf64(a + i * 8); pokef64(c + i * 8, MxExp(x)); i := i + 1; }
 }
 fn rLog(a: int64, c: int64, n: int64): void {
   var i: int64 := 0;
-  while (i < n) { var x: f64 := peekf64(a + i * 8); pokef64(c + i * 8, MxLog(x)); i := i + 1; }
+  while (i < n) { var nix: int64 := 0; var x: f64 := peekf64(a + i * 8); pokef64(c + i * 8, MxLog(x)); i := i + 1; }
 }
 // MxSinh: kein gepackter Kern, bleibt skalar.
 fn lSinh(a: int64, c: int64, n: int64): void {
