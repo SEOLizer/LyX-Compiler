@@ -23130,7 +23130,8 @@ self.irAliasRuf := 0;
     var subjectTemp: int64 := 0 - 1;
     var bc: int64 := cases;
     while (bc >= 0 && bindBuf == 0) {
-      if (self._musterBindet(self.nodeC0(bc)) != 0) { bindBuf := alloc(88 * 3); }
+      if (self._musterBindet(self.nodeC0(bc)) != 0
+          || self.nodeKind(self.nodeC0(bc)) == NK_PATTERN_STRUCT) { bindBuf := alloc(88 * 3); }
       bc := self.nodeNext(bc);
     }
     var subjSynOff: int64 := 0;
@@ -23139,9 +23140,14 @@ self.irAliasRuf := 0;
       var mName: pchar := "__match__";
       subjSynOff := (mName as int64) - (self.src as int64);
       self.genSynBuf := bindBuf;
-      var decl: int64 := self._synKnoten(0, NK_VAR_DECL, self._exprTypeNode(subj), subj, subjSynOff, 9);
+      // Ein Alias, keine Kopie (x86: cg_genMatch legt den Wert bzw. Zeiger ab).
+      // Bis #3841 lief das ueber `var __match__: T := subj;` -- beim Struct eine
+      // Kopie, deren Freigabe am Blockende abstuerzte.
+      var slot: int64 := self.allocTemp();
+      var st: int64 := self._exprTypeNode(subj);
+      self.irAddInstrDirect(IRO_STORE_LOCAL, slot, self.lowerExpr(subj), -1, 0);
+      self._regLocal(subjSynOff, 9, slot, st);
       var use: int64 := self._synKnoten(1, NK_IDENT, 0 - 1, 0 - 1, subjSynOff, 9);
-      self.lowerStmt(decl);
       subjectTemp := self.lowerExpr(use);
       self.genSynBuf := svSyn;
     } else {
@@ -23178,6 +23184,10 @@ self.irAliasRuf := 0;
           (self.nodeSVal(pattern) as int64) - (self.src as int64), self.nodeSLen(pattern));
         self.lowerStmt(bDecl);
         self.genSynBuf := svSyn;
+      } else if (self.nodeKind(pattern) == NK_PATTERN_STRUCT) {
+        self._irStructMuster(pattern, nextCaseLbl);
+      } else if (self.nodeKind(pattern) == NK_PATTERN_TUPLE) {
+        self._irTupelMuster(subjectTemp, self.nodeC0(expr), pattern, nextCaseLbl);
       } else {
         var matched: int64 := self.lowerPatternMatch(subjectTemp, pattern);
         self.irEmitBrFalse(matched, nextCaseLbl);
@@ -23224,12 +23234,117 @@ self.irAliasRuf := 0;
     var k: int64 := self.nodeKind(pattern);
     if (k == NK_PATTERN_BIND) { return 1; }
     if (k != NK_PATTERN_LIT || self.nodeSLen(pattern) <= 0 || self.nodeIVal(pattern) != 0) { return 0; }
+    return self._irNameBindet(pattern);
+  }
+
+  // 1 = der Name benennt nichts Sichtbares, das Muster BINDET ihn.
+  fn _irNameBindet(pattern: int64): int64 {
     var np: pchar := self.nodeSVal(pattern);
     var nl: int64 := self.nodeSLen(pattern);
     if (self._findLocalSlot(np, nl) >= 0 || self._irGlobalIdx(np as int64, nl) >= 0
         || self._conStrFind(np, nl) >= 0 || self._irPubConFind(np as int64, nl) >= 0
         || self._irEnumFind(0, 0, np as int64, nl) >= 0) { return 0; }
     return 1;
+  }
+
+  // #3841: Struktur- und Tupelmuster -- dieselbe Lesart wie cg_genMatch
+  // (CGN_PATTERN_STRUCT/_TUPLE); die beiden muessen uebereinstimmen. Sie
+  // springen bei Fehlschlag nach `weg` und legen Bindungen als Local an.
+  fn _irStructMuster(pattern: int64, weg: int64) {
+    var sd: int64 := self._findTypeDecl(self.nodeSVal(pattern), self.nodeSLen(pattern));
+    if (sd < 0) { self._irMusterFehler("unbekannter Typ im Struktur-Muster: "c, pattern); }
+    // Das Subjekt steht als `__match__` bereit (lowerMatch), `__match__.feld` geht durch lowerField.
+    var mName: pchar := "__match__";
+    var mOff: int64 := (mName as int64) - (self.src as int64);
+    var fp: int64 := self.nodeC0(pattern);
+    while (fp >= 0) {
+      var inner: int64 := self.nodeC0(fp);
+      var ft: int64 := self._fieldTypeNodeIn(sd, self.nodeSVal(fp), self.nodeSLen(fp));
+      if (ft < 0) { self._irMusterFehler("unbekanntes Feld im Struktur-Muster: "c, fp); }
+      var ik: int64 := self.nodeKind(inner);
+      if (ik == NK_IDENT && self.nodeSLen(inner) == 1 && StrCharAt(self.nodeSVal(inner), 0) == 95) { ik := NK_PATTERN_WILD; }
+      if (ik == NK_IDENT && self._irNameBindet(inner) != 0) { ik := NK_PATTERN_BIND; }
+      if (ik != NK_PATTERN_WILD) {
+        var svB: int64 := self.genSynBuf;
+        var buf: int64 := alloc(88 * 3);
+        self.genSynBuf := buf;
+        var basis: int64 := self._synKnoten(0, NK_IDENT, 0 - 1, 0 - 1, mOff, 9);
+        var feld: int64 := self._synKnoten(1, NK_FIELD, basis, 0 - 1,
+          (self.nodeSVal(fp) as int64) - (self.src as int64), self.nodeSLen(fp));
+        if (ik == NK_PATTERN_BIND) {
+          if ((self.nodeKind(ft) == NK_TYPE_NAME && self.seq(self.nodeSVal(ft), self.nodeSLen(ft), "Map", 3))
+              || self.nodeKind(ft) == NK_TYPE_ARRAY || self.nodeKind(ft) == NK_TYPE_ARRAY_FIXED) {
+            self._irMusterFehler("Feld ohne bindbaren Typ (Array/Map): "c, fp);
+          }
+          var decl: int64 := self._synKnoten(2, NK_VAR_DECL, ft, feld,
+            (self.nodeSVal(inner) as int64) - (self.src as int64), self.nodeSLen(inner));
+          self.lowerStmt(decl);
+        } else {
+          if (ik != NK_LIT_INT && ik != NK_IDENT) {
+            self._irMusterFehler("Feldmuster muss ein Ganzzahlliteral, ein `con`, ein Name oder `_` sein: "c, fp);
+          }
+          var ist: int64 := self.lowerExpr(feld);
+          var soll: int64 := self.lowerExpr(inner);
+          self._irMusterVergleich(ist, soll, weg);
+        }
+        self.genSynBuf := svB;
+        free(buf, 88 * 3);
+      }
+      fp := self.nodeNext(fp);
+    }
+  }
+
+  // Tupel = Array-Literal: {cap@0, len@8, Elemente ab 16}.
+  fn _irTupelMuster(subjectTemp: int64, subj: int64, pattern: int64, weg: int64) {
+    var len: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_LOAD_FIELD, len, subjectTemp, 8, 0);
+    self._irMusterVergleich(len, self._konst(self.nodeIVal(pattern)), weg);
+    var el: int64 := self.nodeC0(pattern);
+    var idx: int64 := 0;
+    while (el >= 0) {
+      var k: int64 := self.nodeKind(el);
+      if (k == NK_IDENT && self._irNameBindet(el) != 0) { k := NK_PATTERN_BIND; }
+      if (k != NK_PATTERN_WILD) {
+        var ist: int64 := self.allocTemp();
+        self.irAddInstrDirect(IRO_LOAD_FIELD, ist, subjectTemp, 16 + idx * 8, 0);
+        if (k == NK_PATTERN_BIND) {
+          // Typ nur bekannt, wenn das Subjekt selbst ein Literal ist.
+          var et: int64 := 0 - 1;
+          if (self.nodeKind(subj) == NK_ARRAY_LIT) {
+            var lit: int64 := self.nodeC0(subj);
+            var li: int64 := 0;
+            while (lit >= 0 && li < idx) { lit := self.nodeNext(lit); li += 1; }
+            if (lit >= 0) { et := self._exprTypeNode(lit); }
+          }
+          var slot: int64 := self.allocTemp();
+          self.irAddInstrDirect(IRO_STORE_LOCAL, slot, ist, -1, 0);
+          self._regLocal((self.nodeSVal(el) as int64) - (self.src as int64), self.nodeSLen(el), slot, et);
+        } else {
+          var soll: int64 := 0 - 1;
+          if (k == NK_PATTERN_LIT) {
+            soll := self._konst(self.nodeIVal(el));
+          } else {
+            soll := self.lowerExpr(el);
+          }
+          self._irMusterVergleich(ist, soll, weg);
+        }
+      }
+      idx += 1;
+      el := self.nodeNext(el);
+    }
+  }
+
+  fn _irMusterVergleich(ist: int64, soll: int64, weg: int64) {
+    var eq: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_CMP_EQ, eq, ist, soll, 0);
+    self.irEmitBrFalse(eq, weg);
+  }
+
+  fn _irMusterFehler(text: pchar, knoten: int64) {
+    EPrintStr("error: match: "c); EPrintStr(text);
+    sys_write(2, self.nodeSVal(knoten) as int64, self.nodeSLen(knoten));
+    EPrintStrLn(""c);
+    exit(1);
   }
 
   // Liefert ein Temp, das 1 enthaelt, wenn das Muster trifft, sonst 0.

@@ -1865,9 +1865,10 @@ PayloadBinding      = Ident | "_" ;
    ihres Zweigs, ist UNVERAENDERLICH, und derselbe Name zweimal in einem Muster
    ist ein Fehler. Ein unbewachtes `case x =>` faengt jeden Wert: es zaehlt fuer
    Vollstaendigkeit und Rueckgabepfade wie `case _`, und jeder Zweig dahinter
-   wird als nicht erreichbar abgewiesen. In Oder-Mustern gibt es keine
-   Bindung. Auf arm64/riscv64 ist nur `case x =>` umgesetzt; Tupel- und
-   Strukturmuster weisen dort laut ab (#1825).
+   wird als nicht erreichbar abgewiesen. Dasselbe gilt seit #3841 fuer ein
+   unbewachtes `case _ =>`: es steht zuletzt. In Oder-Mustern gibt es keine
+   Bindung (#3841: gemeldet). Tupel- und Strukturmuster laufen auf allen
+   Zielen (#3841); Feld- und Oder-Muster nehmen negative Literale.
 
    Ein qualifiziertes Enum-Muster wird ueber den MITGLIEDSnamen aufgeloest --
    Enum-Mitglieder liegen in einer flachen Konstantentabelle. Der Typname davor
