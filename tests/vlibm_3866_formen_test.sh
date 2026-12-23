@@ -160,6 +160,11 @@ for o in f32ops:
     e_%(o)s(n, x, y, z); r_%(o)s(n, x, y, w);
     j := 0; while (j < 64) { pokef64(p + j * 8, z[j] as f64); pokef64(q + j * 8, w[j] as f64); j := j + 1; }
     pruef("%(o)s"c, p, q, 64);
+    // Ziel == Quelle a
+    j := 0; while (j < 64) { z[j] := x[j]; w[j] := x[j]; j := j + 1; }
+    e_%(o)s(n, z, y, z); r_%(o)s(n, w, y, w);
+    j := 0; while (j < 64) { pokef64(p + j * 8, z[j] as f64); pokef64(q + j * 8, w[j] as f64); j := j + 1; }
+    pruef("%(o)s c=a"c, p, q, 64);
     n := n + 1; }
 """ % {"o": o}
 # aufteilen: eine Funktion je Block (Rahmen klein)
@@ -195,6 +200,7 @@ if "$LYXC" --std-path=. --emit=obj "$T/e.lyx" -o "$T/e.o" > /dev/null 2>&1; then
   objdump -d --no-show-raw-insn "$T/e.o" > "$T/e.s"
   hat() { awk -v f="<$1>:" 'index($0,f){p=1;next} /^$/{p=0} p' "$T/e.s" | grep -cE '\b(addpd|mulpd|subpd)\b'; }
   miss=""
+  [ "$(awk -v f="<e_f32mul>:" 'index($0,f){p=1;next} /^$/{p=0} p' "$T/e.s" | grep -cw mulps)" -gt 0 ] || miss="$miss e_f32mul(mulps)"
   for f in e_while_add e_forto_add e_range_fma e_forc_hadd e_amul e_ahilf; do [ "$(hat $f)" -gt 0 ] || miss="$miss $f"; done
   for f in r_while_add r_forto_add r_range_fma r_forc_hadd r_amul r_ahilf; do [ "$(hat $f)" = 0 ] || miss="$miss $f(!)"; done
   [ -z "$miss" ] && ok "gepackte Befehle in den erkannten Formen, keine in den Referenzen" || no "gepackt" "$miss"
