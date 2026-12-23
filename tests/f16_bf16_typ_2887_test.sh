@@ -214,5 +214,21 @@ if [ "$rc" -eq 42 ]; then ok "typ.bezeichner: f16/bf16 als Feld- und Variablenna
 printf 'fn main(): int64 { var h: f16 := f32_to_f16(1.0); return 0; }\n' > "$TMP/m.lyx"
 if ! "$LYXC" "$TMP/m.lyx" --std-path="$ROOT" -o "$TMP/m.out" >"$TMP/m.log" 2>&1 && grep -q 'f16' "$TMP/m.log"; then ok "typ.abweisung.muster: Muster (int64) in ein f16-Ziel ohne Cast wird abgewiesen"; else no "typ.abweisung.muster"; fi
 
+# lyxos: dieselbe Konversion, Werte ueber den lokalen LBF-Lader (nur Exit-Code).
+cat > "$TMP/l.lyx" <<'LYX'
+fn main(): int64 {
+    var v: f64 := 1.5; var w: f64 := 0.0 - 65000.0;
+    var h: int64 := f32_to_f16(v as f32);
+    var g: int64 := f32_to_f16(w as f32);
+    return (((h * 31) + g) & 0xFF) as int64;
+}
+LYX
+printf 'import src.tools.lbf.loader;\nfn main(): int64 { lbf_run("%s/l.lbf"c); return 111; }\n' "$TMP" > "$TMP/lr.lyx"
+if "$LYXC" "$TMP/l.lyx" --std-path="$ROOT" --target=lyxos -o "$TMP/l.lbf" >"$TMP/l.log" 2>&1 \
+   && "$LYXC" "$TMP/lr.lyx" --std-path="$ROOT" -o "$TMP/lr" >>"$TMP/l.log" 2>&1; then
+  "$TMP/lr" >/dev/null 2>&1; rc=$?
+  if [ "$rc" = 239 ]; then ok "lyxos: f32_to_f16 wie x86-64 (239)"; else no "lyxos: f32_to_f16 liefert $rc statt 239"; fi
+else no "lyxos: f32_to_f16 uebersetzt nicht"; fi
+
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
