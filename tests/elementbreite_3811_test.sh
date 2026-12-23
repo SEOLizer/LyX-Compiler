@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# tests/elementbreite_3811_test.sh -- #3811 (Vorstufe): Arrays verschiedener
+# tests/elementbreite_3811_test.sh -- #3811: Arrays verschiedener
 # Elementbreite mischen sich nicht (Nutzerentscheidung 2026-12-23). Beide Seiten:
 # die gemischten Faelle werden gemeldet, gleiche Breiten bleiben angenommen.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -27,6 +27,20 @@ fall nein funktionswert "fn w(x: int64[]) {} $M var f: fn(int64[]): void := w; v
 fall nein f32_int32 "fn w(x: int32[]) {} $M var a: f32[4]; w(a); $E"
 fall ja gleiche_breite "fn w(x: int8[]) {} fn u(x: uint8[]) {} $M var a: int8[4]; w(a); u(a); w([1,2]); var b: int8[] := [1]; var c: int8[] := a; $E"
 fall ja acht_byte "fn w(x: int64[]) {} $M var a: int64[4]; w(a); var b: f64[] := [1.0]; $E"
-fall ja nacktes_array "fn w(x: array) {} $M var a: int8[4]; w(a); $E"
+fall nein nacktes_array "fn w(x: array) {} $M var a: int8[4]; w(a); $E"
+fall ja nacktes_array_int64 "fn w(x: array) {} $M var a: int64[4]; w(a); $E"
+fall nein generisch "fn g<T>(x: T[]) {} $M var a: int8[4]; g<int64>(a); $E"
+fall nein generisch_gleich "fn g<T>(x: T[]) {} $M var a: int8[4]; g<int8>(a); $E"
+fall ja generisch_int64 "fn g<T>(x: T[]): T[] { return x; } $M var a: int64[4]; var b: int64[] := g<int64>(a); $E"
+fall nein new_falsch "$M var a: int64[] := new int8[](4); $E"
+fall ja new_bool_ist_acht_byte "$M var a: int64[] := new bool[](4); $E"
+fall ja new_richtig "$M var a: bool[] := new bool[](3); var b: f32[] := new f32[](2); var c: int8[] := new int8[](2); $E"
+fall nein cast "$M var a: int8[4]; var b := a as int64[]; $E"
+fall ja cast_adresse "$M var a: int8[4]; var p: int64 := a as int64; $E"
+# Ueber die Unit-Grenze: die Breite steht in der Signaturtabelle.
+printf 'unit um;\npub fn m(x: int64[]): int64 { return 1; }\npub fn n(): int8[] { var r: int8[] := new int8[](2); return r; }\npub fn o(x: int8[]): int64 { return 1; }\n' > "$TMP/um.lyx"
+fall nein import_param "import um; $M var a: int8[4]; m(a); $E"
+fall nein import_rueckgabe "import um; $M var a: int64[] := n(); $E"
+fall ja import_gleich "import um; $M var a: int8[4]; o(a); var b: int8[] := n(); $E"
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]

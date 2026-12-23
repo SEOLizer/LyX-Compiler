@@ -491,6 +491,8 @@ pub type Sema = class {
   fnRngTab:   int64;
   fnRngCnt:   int64;
   fnRngCap:   int64;
+  schmalOffen: int64;  // #3811: Ausdruecke mit schmalem Array, die ein passendes Ziel brauchen
+  schmalOk:    int64;  // #3811: die mit geprueftem Ziel
   fnPtrTab:   int64;   // #2813: Ziel-Kennung der ^T-Parameter/-Rueckgabe je Signatur (Unit-Grenze)
   fnPtrCnt:   int64;
   fnPtrCap:   int64;
@@ -5153,6 +5155,33 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     return 0;
   }
 
+  // #3811: Elementbreite von Array-Parameter pidx (99 = Rueckgabe), in fnPtrTab unter pidx + 2000.
+  fn _fnRecordBreite(sgi: int64, pidx: int64, typeNi: int64) {
+    var b: int64 := self._elemBreiteVon(typeNi);
+    if (b == 0) { return; }
+    if (self.fnPtrCnt >= self.fnPtrCap) {
+      var nb: int64 := alloc(self.fnPtrCap * 64);
+      memcpy(nb, self.fnPtrTab, self.fnPtrCnt * 32);
+      self.fnPtrTab := nb;
+      self.fnPtrCap := self.fnPtrCap * 2;
+    }
+    var e: int64 := self.fnPtrTab + self.fnPtrCnt * 32;
+    poke64(e, sgi);
+    poke64(e + 8, pidx + 2000);
+    poke64(e + 16, b);
+    self.fnPtrCnt += 1;
+  }
+
+  fn _fnBreite(sgi: int64, pidx: int64): int64 {
+    var i: int64 := 0;
+    while (i < self.fnPtrCnt) {
+      var e: int64 := self.fnPtrTab + i * 32;
+      if (peek64(e) == sgi && peek64(e + 8) == pidx + 2000) { return peek64(e + 16); }
+      i += 1;
+    }
+    return 0;
+  }
+
   // #3819: Name des benannten Typs von Parameter pidx (oder der Rueckgabe, 99) einer Funktion, die
   // ueber die Unit-Grenze kommt. Die Typknoten der fremden Unit gibt es spaeter nicht mehr; ob der
   // Name ein Struct/Enum/eine Klasse ist, entscheidet erst die Aufrufstelle (_userSymVonName).
@@ -5283,6 +5312,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       self._fnRecordRange(self.fnSigCount, pc, self.sn_c0(pp));   // #3530
       self._fnRecordZiel(self.fnSigCount, pc, self.sn_c0(pp));   // #2813
       self._fnRecordTypName(self.fnSigCount, pc, self.sn_c0(pp));   // #3819
+      self._fnRecordBreite(self.fnSigCount, pc, self.sn_c0(pp));   // #3811
       if (pc < 16 && self._nlZielNonNull(self.sn_c0(pp)) != 0) { nnBits := nnBits | (1 << (32 + pc)); }   // #2830
       // #3810: Bits 48-63 = Parameter ist ein Array (erwartet einen {cap,len}-Kopf).
       if (pc < 16 && self.sn_c0(pp) >= 0 && (self.sn_kind(self.sn_c0(pp)) == SNK_TYPE_ARRAY || self.sn_kind(self.sn_c0(pp)) == 101)) { nnBits := nnBits | (1 << (48 + pc)); }
@@ -5301,6 +5331,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     }
     self._fnRecordZiel(self.fnSigCount, 99, self.sn_c1(declNi));   // #2813: Rueckgabe
     self._fnRecordTypName(self.fnSigCount, 99, self.sn_c1(declNi));   // #3819: Rueckgabe
+    self._fnRecordBreite(self.fnSigCount, 99, self.sn_c1(declNi));   // #3811
     var flags: int64 := 0;
     if (((ExtSigIv(self.pNodes, declNi, self.sn_iVal(declNi)) >> 24) & 1) != 0) { flags := flags | 1; }   // #3551: Signatur aus der Tabelle
     if ((self.sn_iVal(declNi) & 1) != 0)         { flags := flags | 2; }
@@ -8721,6 +8752,14 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     // #2276: Obergrenze wie in _hasReturnChain — c3 einer `extern fn` ist kein Index.
     if (ni < 0 || ni >= self.pNodeCount) { return; }
     var k: int64 := self.sn_kind(ni);
+    // #3811: ein Cast deutet die Elemente nicht um. `a as int64` (Kopfadresse) bleibt.
+    if (k == SNK_CAST) {
+      var csZ: int64 := self._elemBreiteVon(self.sn_c1(ni));
+      var csQ: int64 := self._wertBreite(self.sn_c0(ni));
+      if (csZ != 0 && csQ != 0 && csZ != csQ && (self._istSchmalBreite(csZ) || self._istSchmalBreite(csQ))) {
+        self._errorNode("Cast zwischen Arrays verschiedener Elementbreite (#3811): Elemente einzeln kopieren"c, ni);
+      }
+    }
     if (k == SNK_STRUCT_LIT) {
       // #2826: Typname pruefen; Felder und Werte laufen als gewoehnliche Zuweisungen.
       var slSi: int64 := self.Lookup(self.sn_sVal(self.sn_c0(self.sn_c0(ni))), self.sn_sLen(self.sn_c0(self.sn_c0(ni))));
@@ -8793,6 +8832,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
 
     } else if (k == SNK_CALL) {
       if (self._setAufruf(ni) != 0) { return; }   // #2825
+      self._schmalArgs(ni);   // #3811
       self._nlAufruf(ni);   // #2830
       var isMethod: int64 := self.sn_iVal(ni);
       // #3169: Ansicht erzeugen bzw. an einen Ansichts-Parameter uebergeben.
@@ -9152,6 +9192,29 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
                       tcA := self.sn_next(tcA);
                     }
                   }
+                  // #3811: Elementbreite ueber die Unit-Grenze; ein Parameter, der kein Array ist,
+                  // nimmt die Kopfadresse roh.
+                  var ebA: int64 := self.sn_c0(ni);
+                  var ebI: int64 := 0;
+                  while (ebA >= 0 && ebI < 16) {
+                    var ebS: int64 := self._fnBreite(sgi, ebI);
+                    if (ebS == 0) { self._schmalErlauben(ebA); }
+                    else {
+                      var ebIst: int64 := self._wertBreite(ebA);
+                      if (self.sn_kind(ebA) == SNK_ARRAY_LIT && self._istSchmalBreite(ebS)) {
+                        self._errorNode("Array-Literal an einen schmalen Array-Parameter einer importierten Funktion: erst in eine Variable des Parametertyps legen (#3811)"c, ebA);
+                      }
+                      if ((ebS > 0 && ebIst > 0 && ebIst != ebS) || (ebS < 0 && self._istSchmalBreite(ebIst))) {
+                        self._errorNode("Arrays verschiedener Elementbreite mischen sich nicht (Parameter einer importierten Funktion) (#3811)"c, ebA);
+                      }
+                      if (ebIst <= 0 && self._istSchmalBreite(ebS) && self.sn_kind(ebA) != SNK_ARRAY_LIT && self.sn_kind(ebA) != SNK_LIT_NULL) {
+                        self._errorNode("Elementbreite des Arguments ist nicht bestimmbar, der Parameter ist ein schmales Array (#3811)"c, ebA);
+                      }
+                      self._schmalErlauben(ebA);
+                    }
+                    ebI += 1;
+                    ebA := self.sn_next(ebA);
+                  }
                   // #2813: das ZIEL eines ^T-Parameters (Kennzahl in fnPtrTab).
                   var zgA: int64 := self.sn_c0(ni);
                   var zgI: int64 := 0;
@@ -9348,6 +9411,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       }
 
     } else if (k == SNK_NEW) {
+      self._schmalArgs(ni);   // #3811
       self._nlAufruf(ni);   // #2830: Konstruktorargumente
       if (self.sn_c3(ni) >= 0) { self.ResolveType(self.sn_c3(ni)); }   // #3789: `new alias.T`
       // #3813: `new Nix()` ohne jede Klasse dieses Namens ging still durch.
@@ -10323,40 +10387,197 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
 
   // ── Meldestellen ───────────────────────────────────────────────────────
 
-  // #3811: Elementbreite eines Array-Typknotens (1/2/4/8), 0 = kein Array oder unbestimmt.
-  // Nutzerentscheidung 2026-12-23: Arrays verschiedener Elementbreite mischen sich nicht.
+  // #3811: Elementbreite eines Array-Typknotens (1/2/4/8), 0 = kein Array, -1 = Element
+  // unbestimmt (generisches T: solche Arrays haben in beiden Codegens 8 Byte je Element).
+  // Schmale Arrays liegen dicht; Arrays verschiedener Elementbreite mischen sich nicht
+  // (Nutzerentscheidung 2026-12-23). Nacktes `array` sind acht Byte je Element.
   // f32 steht als 40 neben 4: gleich breit wie int32, aber anderes Bitmuster.
+  // Dieselbe Einteilung wie _elemArtTn (ir_lower) und cg_elemArtTn (x86) -- alle drei
+  // muessen uebereinstimmen.
   fn _elemBreiteVon(tn: int64): int64 {
+    if (tn < 0 || tn >= self.pNodeCount) { return 0; }
     var el: int64 := self._ansElemTyp(tn);
-    if (el < 0) { return 0; }
-    if (self.sn_kind(el) == SNK_TYPE_ARRAY || self.sn_kind(el) == 101) { return 8; }
+    if (el < 0) {
+      var tk: int64 := self.sn_kind(tn);
+      if (tk == SNK_TYPE_ARRAY || tk == 101) { return 8; }
+      if (tk == SNK_TYPE_NAME && self.sn_c0(tn) < 0
+          && (self._strNEq(self.sn_sVal(tn), self.sn_sLen(tn), "array"c, 5) || self._strNEq(self.sn_sVal(tn), self.sn_sLen(tn), "Array"c, 5))) { return 8; }
+      return 0;
+    }
+    if (self.sn_kind(el) != SNK_TYPE_NAME) { return 8; }
+    // Nach dem NAMEN, wie beide Codegens: einen Alias auf einen schmalen Typ hat der Parser
+    // in Elementposition bereits ersetzt (_arrayAliaseEinsetzen); was er nicht ersetzt
+    // (Alias einer importierten Unit), liegt ueberall mit 8 Byte.
+    var nb: int64 := self._breiteVonName(self.sn_sVal(el), self.sn_sLen(el));
+    if (nb != 8) { return nb; }
     var t: int64 := self.ResolveType(el);
-    if (t == TY_UNKNOWN) { return 0; }
-    if (t == TY_BOOL || t == TY_INT8 || t == TY_UINT8 || t == TY_CHAR) { return 1; }
-    if (t == TY_INT16 || t == TY_UINT16) { return 2; }
-    if (t == TY_INT32 || t == TY_UINT32) { return 4; }
-    if (t == TY_FLOAT32) { return 40; }
+    if (t == TY_UNKNOWN || t == TY_TYPE_PARAM) { return 0 - 1; }
     return 8;
   }
 
-  // Ziel und Wert: beide Arrays mit bekanntem Elementtyp -> Breiten muessen gleich sein.
-  // Ein Literal hat keinen eigenen Typ (_nlTypVon = -1) und nimmt die Breite des Ziels.
+  fn _breiteVonName(nm: pchar, nl: int64): int64 {
+    if (self._strNEq(nm, nl, "f32"c, 3)) { return 40; }   // bool ist 8 Byte (sizeof, Struct-Layout)
+    var bt: int64 := BuiltinTypBreite(nm, nl);
+    if (bt == 1 || bt == 2 || bt == 4) { return bt; }
+    return 8;
+  }
+
+  fn _istSchmalBreite(b: int64): bool { return b == 1 || b == 2 || b == 4 || b == 40; }
+
+  // Breite des Arrays, das der Ausdruck liefert; 0 = kein Array / unbestimmt.
+  fn _wertBreite(wert: int64): int64 {
+    if (wert < 0) { return 0; }
+    var k: int64 := self.sn_kind(wert);
+    if (k == SNK_NOT_NULL) { return self._wertBreite(self.sn_c0(wert)); }
+    if (k == SNK_NEW && (self.sn_iVal(wert) & 8) != 0) {
+      var nm: pchar := self.sn_sVal(wert);
+      var nl: int64 := self.sn_sLen(wert);
+      return self._breiteVonName(nm, nl);
+    }
+    if (k == SNK_CALL && self.sn_iVal(wert) == 0 && self._istAnsichtBau(wert)) { return self._wertBreite(self.sn_c0(wert)); }
+    var tn: int64 := self._nlTypVon(wert);
+    if (tn >= 0) { return self._elemBreiteVon(tn); }
+    // #3811: Rueckgabe einer importierten Funktion -- die Breite steht in der Signaturtabelle.
+    if (k == SNK_CALL && self.sn_iVal(wert) == 0) {
+      var sgi: int64 := self._fnFindSig(self.sn_sVal(wert), self.sn_sLen(wert));
+      if (sgi >= 0) { return self._fnBreite(sgi, 99); }
+    }
+    return 0;
+  }
+
+  // Argumente und Zwischenwerte mit schmalem Array: jedes braucht ein Ziel bekannter, gleicher
+  // Breite (_checkElemBreite traegt es ein). Am Ende bleibt nichts Ungeprueftes durch.
+  fn _schmalVormerken(ni: int64) {
+    if (ni < 0 || !self._istSchmalBreite(self._wertBreite(ni))) { return; }
+    self.schmalOffen := self._listeAn(self.schmalOffen, ni);
+  }
+  fn _schmalErlauben(ni: int64) {
+    if (ni < 0) { return; }
+    self.schmalOk := self._listeAn(self.schmalOk, ni);
+    if (self.sn_kind(ni) == SNK_NOT_NULL) { self._schmalErlauben(self.sn_c0(ni)); }
+  }
+  // Liste im Block [anzahl, platz, werte...]; 0 = leer.
+  fn _listeAn(l: int64, w: int64): int64 {
+    var n: int64 := 0; var cap: int64 := 0;
+    if (l != 0) { n := peek64(l); cap := peek64(l + 8); }
+    if (n >= cap) {
+      var nc: int64 := cap * 2 + 32;
+      var neuL: int64 := alloc(16 + nc * 8);
+      if (l != 0) { memcpy(neuL, l, 16 + n * 8); }
+      poke64(neuL + 8, nc);
+      l := neuL;
+    }
+    poke64(l + 16 + n * 8, w);
+    poke64(l, n + 1);
+    return l;
+  }
+  fn _schmalPruefen() {
+    if (self.schmalOffen == 0) { return; }
+    var i: int64 := 0;
+    while (i < peek64(self.schmalOffen)) {
+      var ni: int64 := peek64(self.schmalOffen + 16 + i * 8);
+      var ok: int64 := 0;
+      if (self.schmalOk != 0) {
+        var j: int64 := 0;
+        while (j < peek64(self.schmalOk)) {
+          if (peek64(self.schmalOk + 16 + j * 8) == ni) { ok := 1; }
+          j += 1;
+        }
+      }
+      if (ok == 0) {
+        self._errorNode("schmales Array an ein Ziel ohne bekannte, gleiche Elementbreite (etwa nacktes `array`, generisches T[], importierte Methode): das Ziel muss denselben Arraytyp nennen (#3811)"c, ni);
+      }
+      i += 1;
+    }
+  }
+
+  fn _istAnsichtBau(ni: int64): bool {
+    return self.sn_sLen(ni) >= 12 && self._strNEq(self.sn_sVal(ni), 12, "_ansicht_neu"c, 12);
+  }
+
+  // Alle schmalen Array-Argumente eines Aufrufs vormerken. Ausgenommen: Builtins (sie lesen
+  // den Kopf oder die rohe Adresse), die Ansichts-Erzeugung und `a.push(v)` auf einem Array.
+  fn _schmalArgs(ni: int64) {
+    var a: int64 := self.sn_c0(ni);
+    if (self.sn_kind(ni) == SNK_CALL) {
+      if (self.sn_iVal(ni) == 1) {
+        if (self._elemBreiteVon(self._nlTypVon(self.sn_c0(ni))) != 0) { return; }
+        a := self.sn_c1(ni);
+      } else {
+        var nm: pchar := self.sn_sVal(ni);
+        var nl: int64 := self.sn_sLen(ni);
+        if (self._fnNameIsBuiltin(nm, nl) != 0) { return; }
+        if (self._istAnsichtBau(ni)) {
+          // viertes Argument (vom Parser angelegt): Elementbreite des Feldes
+          var br: int64 := self._wertBreite(a);
+          var x: int64 := a;
+          var i: int64 := 0;
+          while (x >= 0 && i < 3) { x := self.sn_next(x); i += 1; }
+          if (x >= 0 && self._istSchmalBreite(br)) {
+            if (br == 40) { br := 4; }
+            poke64(self.sn_off(x) + NODE_OFF_IVAL, br);
+          }
+          return;
+        }
+      }
+    }
+    while (a >= 0) {
+      self._schmalVormerken(a);
+      a := self.sn_next(a);
+    }
+  }
+
+  fn _litElemArt(zielTn: int64, lit: int64) {
+    if (zielTn < 0 || lit < 0 || self.sn_kind(lit) != SNK_ARRAY_LIT) { return; }
+    var el: int64 := self._ansElemTyp(zielTn);
+    if (el < 0) { return; }
+    poke64(self.sn_off(lit) + NODE_OFF_C2, el);
+    var e: int64 := self.sn_c0(lit);
+    while (e >= 0) { self._litElemArt(el, e); e := self.sn_next(e); }
+  }
+
+  // Ziel und Wert: beide Arrays -> Breiten muessen gleich sein. Ein Literal und null haben
+  // keinen eigenen Typ und nehmen die Breite des Ziels.
   fn _checkElemBreite(zielTn: int64, wert: int64) {
-    if (zielTn < 0 || wert < 0 || zielTn >= self.pNodeCount) { return; }
+    if (wert < 0 || zielTn == 0 - 1 || zielTn >= self.pNodeCount) { return; }
+    var wk: int64 := self.sn_kind(wert);
+    if (wk == SNK_LIT_NULL) { return; }
+    // #3811: ein Literal nimmt die Elementart seines Ziels; der Codegen liest sie aus c2.
+    if (wk == SNK_ARRAY_LIT) { self._litElemArt(zielTn, wert); return; }
+    var soll: int64 := 0;
+    if (zielTn >= 0) { soll := self._elemBreiteVon(zielTn); }
+    var ist: int64 := self._wertBreite(wert);
+    if (soll == 0) {
+      // Kein Array-Ziel (int64, pchar ...): rohe Umdeutung der Kopfadresse, erlaubt.
+      if (zielTn >= 0) { self._schmalErlauben(wert); }
+      return;
+    }
+    if (soll < 0) {
+      if (self._istSchmalBreite(ist)) {
+        self._errorNode("schmales Array an ein generisches T[]: dessen Elemente sind 8 Byte breit (#3811)"c, wert);
+      }
+      self._schmalErlauben(wert);
+      return;
+    }
+    if (ist <= 0) {
+      if (self._istSchmalBreite(soll)) {
+        self._errorNode("Elementbreite des Wertes ist nicht bestimmbar, das Ziel ist ein schmales Array: erst in eine Variable des Zieltyps legen (#3811)"c, wert);
+      }
+      return;
+    }
     var zt: int64 := zielTn;
     var wt: int64 := self._nlTypVon(wert);
-    // Ebene fuer Ebene: `int8[][]` und `int64[][]` unterscheiden sich erst innen.
-    while (zt >= 0 && wt >= 0) {
-      var soll: int64 := self._elemBreiteVon(zt);
-      var ist: int64 := self._elemBreiteVon(wt);
-      if (soll == 0 || ist == 0) { return; }
-      if (ist != soll) {
-        self._errorNode("Arrays verschiedener Elementbreite mischen sich nicht (etwa int8[] und int64[]): Elemente einzeln kopieren (#3811)"c, wert);
-        return;
-      }
-      zt := self._ansElemTyp(zt);
-      wt := self._ansElemTyp(wt);
+    // Ebene fuer Ebene: verschachtelte Arrays unterscheiden sich erst innen.
+    while (ist == soll) {
+      if (zt >= 0) { zt := self._ansElemTyp(zt); }
+      if (wt >= 0) { wt := self._ansElemTyp(wt); }
+      if (zt < 0 || wt < 0) { self._schmalErlauben(wert); return; }
+      soll := self._elemBreiteVon(zt);
+      ist := self._elemBreiteVon(wt);
+      if (soll <= 0 || ist <= 0) { self._schmalErlauben(wert); return; }
     }
+    self._errorNode("Arrays verschiedener Elementbreite mischen sich nicht (etwa int8[] und int64[]): Elemente einzeln kopieren (#3811)"c, wert);
+    self._schmalErlauben(wert);
   }
 
   fn _nlWert(zielTn: int64, wert: int64, msg: pchar) {
@@ -10458,6 +10679,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     if (fd >= 0) {
       // `extern fn` nimmt NULL nach C-Sitte.
       if ((self.sn_iVal(fd) & 1) == 0) { self._nlParams(self.sn_c0(fd), self.sn_c0(ni)); }
+      else { var xa: int64 := self.sn_c0(ni); while (xa >= 0) { self._schmalErlauben(xa); xa := self.sn_next(xa); } }   // #3811
       return;
     }
     var sgi: int64 := self._fnFindSig(self.sn_sVal(ni), self.sn_sLen(ni));
@@ -10993,6 +11215,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       // #2830: null nicht in ein T; die Verengung des Ziels folgt dem Wert.
       var nlZt: int64 := self._nlTypVon(lval);
       self._checkElemBreite(nlZt, self.sn_c1(ni));   // #3811
+      if (nlZt < 0) { self._schmalVormerken(self.sn_c1(ni)); }   // Map-Element, importiertes Feld ...
       var nlNull: int64 := self._nlNullbar(self.sn_c1(ni));
       if (nlNull != 0 && self._nlZielNonNull(nlZt) != 0) {
         self._errorNode("Zuweisung: der Wert kann null sein, das Ziel ist nicht nullbar (`T?`) (#2830)"c, ni);
@@ -16213,6 +16436,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self.fnPtrCap := 16;
     self.fnPtrTab := alloc(self.fnPtrCap * 32);
     self.fnPtrCnt := 0;
+    self.schmalOffen := 0;   // #3811
+    self.schmalOk := 0;
 
     self.scopeCap   := 64;
     self.scopes     := alloc(self.scopeCap * 8);
@@ -16409,6 +16634,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self._nlModul(head);                     // #2830
     self._pruefeTypNamen(head);              // #3813
     self._f16Behaelter();                    // #2887
+    self._schmalPruefen();                   // #3811
     if (self.gtRootAktiv != 0) { self._numSpaet(self.gtRoot); }   // #3814
     self._checkKonstZyklen(head);            // #3537
     self._checkDuplicateFuncs(head);         // #1135
