@@ -82,5 +82,14 @@ for z in riscv64 macos-arm64 macos-x86_64 windows-arm64 win64 wasm32; do
   else nok "$z: andere Meldung: $(grep -m1 -i error "$TMP/log")"; fi
 done
 
+# Objekt ohne main: die Laufzeit-Startwerte haengen an __lyx_modinit, die der
+# Wirt ruft (ebnf.md). Ohne den Ruf fehlt die 5.
+printf 'var z: int64 := 7;\nvar st: int64 := f();\nfn f(): int64 { return 5; }\npub fn lies(): int64 { var s: pchar := "A"c; return peek8(s as int64) + z + st; }\n' > "$TMP/o.lyx"
+printf '.global _start\n_start:\n  bl __lyx_modinit\n  bl lies\n  mov x8, #93\n  svc #0\n' > "$TMP/s.s"
+if bau "$TMP/o.lyx" --target=arm64 --emit=obj -o "$TMP/o.o" && aarch64-linux-gnu-as "$TMP/s.s" -o "$TMP/s.o" && aarch64-linux-gnu-ld "$TMP/s.o" "$TMP/o.o" -o "$TMP/o.bin"; then
+  "$QEMU_ARM64" "$TMP/o.bin"; rc=$?
+  [ "$rc" = 77 ] && ok "Objekt ohne main: __lyx_modinit + lies = 77" || nok "Objekt ohne main: rc $rc"
+else nok "Objekt ohne main: $(grep -m1 -i error "$TMP/log")"; fi
+
 echo "--- $PASS PASS, $FAIL FAIL"
 [ "$FAIL" = 0 ]

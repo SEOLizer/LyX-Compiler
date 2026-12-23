@@ -724,7 +724,10 @@ ExternFnDecl        = [ "@cap" "(" CapabilityPath ")"
    relocatable Objekt (`--emit=obj`); ohne Objektmodus ist es ein Compile-Fehler.
    `--emit=obj` gibt es fuer x86-64-Linux und arm64 (Linux, Android); die anderen
    Ziele weisen die Option ab (#3808). Auf arm64 ist `extern` als Datensymbol
-   nicht umgesetzt, `extern fn` bleibt im Objekt offen und bindet der Binder. *)
+   nicht umgesetzt, `extern fn` bleibt im Objekt offen und bindet der Binder.
+   Ein arm64-Objekt darf ohne `main` sein. Hat es dann Modulvariablen mit
+   berechnetem Startwert, ruft niemand sie auf: der Wirt ruft
+   `__lyx_modinit` einmal vor der ersten Lyx-Funktion. *)
 ExternDataDecl      = "extern" StringLiteral Ident ":" Type [ ";" ] ;
 
 TypeParamClause     = "<" TypeParamList ">" ;
