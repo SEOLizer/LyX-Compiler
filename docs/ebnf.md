@@ -521,7 +521,8 @@ IntegrityInterval   = "interval" ":" IntLiteral ;   (* ms, 1..3600000 *)
    abgewiesen. `software_lockstep` rechnet den Rueckgabeausdruck zweimal und
    vergleicht vor dem `ret`; `interval` ist dort ein Widerspruch und wird
    abgewiesen. `scrubbed` haengt einen periodischen CRC32-Sweep ueber den
-   geladenen Code ein (SIGALRM, Standardintervall 1000 ms).
+   geladenen Code ein (SIGALRM, Standardintervall 1000 ms). Das Intervall zaehlt
+   ab dem Ende eines Durchgangs (einmaliger Zeitgeber, #4013).
    `hardware_ecc` nennt die Grammatik, umgesetzt ist es NICHT: es braucht
    ECC-Speicher und einen Weg an dessen Fehlerzaehler. Der Compiler weist den
    Modus mit dieser Begruendung ab, statt ihn anzunehmen und nichts zu tun. *)

@@ -141,21 +141,10 @@ fn main(): int64 { return F(); }' "zwischen 1 und 3600000"
 echo
 echo "=== scrubbed: Tabelle im Erzeugnis ==="
 
-# Der Sweep prueft INKREMENTELL: je Zeitgeber-Tick `stride` Byte (4096). Die
-# Kippstelle unten liegt auf Seite 2, wird also erst nach drei Ticks gelesen —
-# das Programm muss so lange LAUFEN. Diese Voraussetzung hing bis 1.2.24C nur
-# an der Rechengeschwindigkeit: mit `interval: 50` brauchte die Stelle 100 ms,
-# und die Schleife (30 Mio. Durchlaeufe) dauerte je nach Maschine 90 bis
-# 310 ms. Sie ist genau die Form, die der x86-Codegen seit #2247 unmittelbar
-# im Register rechnet (`s := s + Rechne(i)`, `i := i + 1`) — nach der
-# Beschleunigung lief das Programm in der CI durch, BEVOR der Sweep die Seite
-# erreichte, und der Test wurde rot, ohne dass die Pruefung kaputt war.
-#
-# Mit `interval: 5` liegt die Stelle nach 15 ms und ein voller Durchgang
-# (20 Seiten) nach 100 ms. Der Abstand zur Laufzeit ist damit rund zehnfach
-# statt knapp, und er waechst nicht mit jeder weiteren Optimierung zurueck.
-# Wer die Schleife hier kuerzt oder das Intervall erhoeht, nimmt dem Test
-# seine Grundlage.
+# Ein Durchgang prueft alle Seiten; der erste kommt nach `interval` ms. Das Programm muss
+# so lange LAUFEN, sonst ist es vor dem ersten Durchgang fertig (bis 1.2.24C rot nach einer
+# Codegen-Beschleunigung). `interval: 5` gegen 90 ms Laufzeit und mehr haelt Abstand.
+# Wer die Schleife hier kuerzt oder das Intervall erhoeht, nimmt dem Test seine Grundlage.
 SC='unit main;
 import std.io;
 @integrity(mode: scrubbed, interval: 5)
@@ -264,6 +253,44 @@ timeout 120 "$TMP/sc_h2" >"$TMP/o2" 2>&1; rc=$?
 if [ "$rc" = "136" ] && grep -q "keine Mehrheit" "$TMP/o2"; then
   ok "scrubbed: zwei kaputte Kopien werden gemeldet (rc 136)"
 else bad "scrubbed: zwei kaputte Kopien werden gemeldet" "rc=$rc $(head -1 "$TMP/o2")"; fi
+
+# #4013: Intervall 1 ms liegt unter der Dauer eines Durchgangs. Mit periodischem Zeitgeber
+# stand der naechste SIGALRM schon bei der Rueckkehr an, das Programm kam nicht voran.
+if baut "scrubbed interval 1 uebersetzt" "${SC/interval: 5/interval: 1}" "$TMP/sc1"; then
+  got="$(timeout 120 "$TMP/sc1" 2>&1)"; rc=$?
+  if [ "$rc" = "0" ] && [ "$got" = "$(timeout 120 "$TMP/sc" 2>&1)" ]; then ok "scrubbed: Intervall unter der Sweep-Dauer -- Programm kommt voran (#4013)"
+  else bad "scrubbed: Intervall unter der Sweep-Dauer" "rc=$rc $got"; fi
+fi
+
+# #4013: der Zeitgeber ist einmalig -- er muss nach jedem Durchgang neu gestellt werden.
+# Das Programm kippt erst NACH mehreren Intervallen ein Byte in einer nie gerufenen
+# Funktion: nur ein spaeterer Durchgang kann das sehen.
+SPAET='unit main;
+import std.io;
+fn nie(a: int64): int64 { return a * 5 + 1; }
+@integrity(mode: scrubbed, interval: 5)
+fn Rechne(a: int64): int64 { return a * 3; }
+fn warte(n: int64): int64 {
+  var i: int64 := 0; var s: int64 := 0;
+  while (i < n) { s := s + Rechne(i); i := i + 1; }
+  return s;
+}
+fn main(): int64 {
+  var s: int64 := warte(30000000);
+  var p: int64 := nie as int64;
+  var fd: int64 := open("/proc/self/mem"c, 2, 0);     // W^X: am Seitenschutz vorbei
+  var buf: int64 := alloc(8);
+  poke8(buf, peek8(p) ^ 1);
+  if (fd < 0 || lseek(fd, p, 0) != p || write(fd, buf, 1) != 1) { return 3; }
+  s := s + warte(300000000);
+  PrintLn("nicht erkannt"c);
+  return s & 1;
+}'
+if baut "scrubbed spaeter Kipper uebersetzt" "$SPAET" "$TMP/spaet"; then
+  timeout 120 "$TMP/spaet" >"$TMP/o3" 2>&1; rc=$?
+  if [ "$rc" = "135" ]; then ok "scrubbed: ein spaeter Kipper wird erkannt -- der Zeitgeber wird neu gestellt (rc 135)"
+  else bad "scrubbed: spaeter Kipper" "rc=$rc $(head -1 "$TMP/o3")"; fi
+fi
 
 echo
 echo "=== scrubbed unter @capabilities ==="
