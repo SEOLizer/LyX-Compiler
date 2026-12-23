@@ -144,6 +144,13 @@ lehnt imp_struct_schreib "nur Feldzugriff" <<'E'
 import zn;
 fn main(): int64 { pk()^ := 1; return 0; }
 E
+lehnt adresse_kein_zeiger "kein Zeiger sichtbar" <<'E'
+fn main(): int64 { var v: int64 := 3; var q: int64 := @v^; return q; }
+E
+lehnt adresse_imp "Adresse-von" <<'E'
+import zn;
+fn main(): int64 { var p: ^int64 := @gv^; return 0; }
+E
 laeuft xor_bleibt 6 <<'E'
 fn main(): int64 { var a: int64 := 5; var b: int64 := 3; return a ^ b; }
 E
