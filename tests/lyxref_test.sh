@@ -53,7 +53,7 @@ fall() {
 }
 M='lyxref: nicht unterstuetzt'
 fall "import mit Alias" 120 "$M: import mit Alias" 'import tests.lyx.data.pointmod as pm; fn main(): int64 { return 0; }'
-fall "Klasse ohne Startwert" 120 "$M: Klasse ohne Startwert" 'type K = class { a: int64; }; fn main(): int64 { var k: K; return 0; }'
+fall "methodenlose Klasse ohne Startwert ist ein Objekt (#3880)" 7 '' 'type K = class { a: int64; }; fn main(): int64 { var k: K; k.a := k.a + 7; return k.a; }'
 fall "Klasse mit implements" 120 "$M" 'type I = interface { fn F(): int64; }; type K = class implements I { fn F(): int64 { return 1; } }; fn main(): int64 { return 0; }'
 fall "f64 % f64" 120 "$M: Operator auf f64" 'fn main(): int64 { var x: f64 := 1.5; var y: f64 := x % 2.0; return 0; }'
 fall "defer mit Block" 120 "$M: defer" 'fn main(): int64 { defer { PrintInt(1); } return 0; }'

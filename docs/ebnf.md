@@ -639,7 +639,11 @@ RegionKlausel       = "region" Ident ;
 (* #3269: Eine lokale Variable ohne Startwert (`var x: T;`) ist 0 -- der
    Nullwert ihres Typs. Das gilt auf allen Zielen; der IR-Weg (arm64, riscv,
    wasm32, lyxos, esp32) las vorher den Rest eines frueheren Aufrufs, x86 nullte.
-   Array-, Struktur- und Map-Locals bekommen ihren Speicher wie bisher. *)
+   Array-, Struktur- und Map-Locals bekommen ihren Speicher wie bisher.
+   #3880: eine lokale Variable einer Klasse ohne Methode in der ganzen Kette
+   (`var k: K;`) ist wie ein Struct mit einem genullten Objekt belegt, nicht
+   null; `K?` ist null. Globale Variablen und Felder dieses Typs sind null.
+   Klassen mit Methoden verlangen `new` oder eine spaetere Zuweisung (#1519). *)
 
 VarKind             = "var" | "let" | "co" ;
 
@@ -2891,7 +2895,7 @@ Die Meldungen der Laufzeitprüfungen gehen nach stderr.
 | Division durch 0 und `MIN / -1` in einem Konstantenwert (`con`) | definiert: Übersetzungsfehler | ja | ja | ja |
 | Überlauf von `+`, `-`, `*` ohne `@overflow_check` | definiert: Zweierkomplement-Umlauf | ja | ja | ja |
 | Schiebeweite < 0 oder >= 64 | definiert: Weite modulo 64 | ja | ja | ja |
-| Variable ohne Startwert (lokal, global, Objektfeld) | definiert: 0, `false`, `null` | ja | ja | ja |
+| Variable ohne Startwert (lokal, global, Objektfeld) | definiert: 0, `false`, `null`; lokal: `struct` und methodenlose Klasse belegen ein genulltes Objekt (#3880) | ja | ja | ja |
 | Auswertungsreihenfolge: Operanden, Aufrufargumente (`self` zuerst) | definiert: links nach rechts | ja | ja | ja |
 | Auswertungsreihenfolge bei `a[i] := v` | definiert: erst `v`, dann `i` | ja | ja | ja |
 | Rohzugriff `peek*`/`poke*` | undefiniert bei ungültiger Adresse; ohne Prüfung. Prüfbare Form: #3169 | - | - | - |
