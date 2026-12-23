@@ -71,6 +71,24 @@ con WC_ART_IFACE:   int64 := 2;   // Signatur/Default im Interface: nie selbst C
 // Iterationszahl ist nie negativ, der Wert kann also nicht verwechselt werden.
 con WC_UNPROVABLE: int64 := 0 - 1;
 
+// #3858: alle Units des Laufs {nodes, src, Kopf}; vom Treiber gemeldet.
+var wcUnits:  int64 := 0;
+var wcUnitN:  int64 := 0;
+var wcUnitC:  int64 := 0;
+
+pub fn WcetUnit(nodes: int64, src: int64, head: int64) {
+  if (wcUnitN >= wcUnitC) {
+    var nc: int64 := wcUnitC * 2 + 16;
+    var nb: int64 := alloc(nc * 24);
+    if (wcUnitN > 0) { memcpy(nb, wcUnits, wcUnitN * 24); }
+    wcUnits := nb; wcUnitC := nc;
+  }
+  poke64(wcUnits + wcUnitN * 24, nodes);
+  poke64(wcUnits + wcUnitN * 24 + 8, src);
+  poke64(wcUnits + wcUnitN * 24 + 16, head);
+  wcUnitN := wcUnitN + 1;
+}
+
 pub type WcetCheck = class {
   wcNodes:     int64;
   wcSrc:       pchar;
@@ -195,31 +213,71 @@ pub type WcetCheck = class {
     return max;
   }
 
-  // Deklariert eine importierte Unit eine Methode dieses Namens? Ihr Rumpf
-  // liegt dem Nachweis nicht vor.
-  fn wc_importMethode(off: int64, len: int64): int64 {
+  // #3858: groesste Schranke des Namens in den uebrigen Units (WcetUnit):
+  // freie `pub fn` oder Methoden. 0 = eine Fassung traegt keine, -1 = keine.
+  // Abstrakte Methoden und Interface-Signaturen sind keine Fassung.
+  fn wc_fremd(off: int64, len: int64, methode: int64): int64 {
+    var max: int64 := 0 - 1;
     var u: int64 := 0;
-    while (u < pcAnz) {
-      var nodes: int64 := pcNodes(u);
-      var src: int64 := pcSrc(u) as int64;
-      var n: int64 := 0;
-      while (n < pcNodeCount(u)) {
-        var d: int64 := nodes + n * WC_NODE_SIZE;
-        if (peek64(d) == NK_TYPE_DECL && (peek64(d + WC_OFF_IVAL) & TYPE_FLAG_INTERFACE) == 0) {
-          var m: int64 := peek64(d + WC_OFF_C1);
-          while (m >= 0) {
-            var mb: int64 := nodes + m * WC_NODE_SIZE;
-            if (peek64(mb) == NK_FUNC_DECL && peek64(mb + WC_OFF_SLEN) == len) {
-              var k: int64 := 0;
-              while (k < len && peek8(src + peek64(mb + WC_OFF_SVAL) + k) == peek8(self.wcSrc + off + k)) { k := k + 1; }
-              if (k == len) { return 1; }
-            }
-            m := peek64(mb + WC_OFF_NEXT);
-          }
-        }
-        n := n + 1;
-      }
+    while (u < wcUnitN) {
+      var nodes: int64 := peek64(wcUnits + u * 24);
+      var src: int64 := peek64(wcUnits + u * 24 + 8);
+      var d: int64 := peek64(wcUnits + u * 24 + 16);
       u := u + 1;
+      if (nodes == self.wcNodes) { continue; }
+      while (d >= 0) {
+        var b: int64 := nodes + d * WC_NODE_SIZE;
+        var m: int64 := 0 - 1;
+        if (methode != 0) {
+          if (peek64(b) == NK_TYPE_DECL && (peek64(b + WC_OFF_IVAL) & TYPE_FLAG_INTERFACE) == 0) { m := peek64(b + WC_OFF_C1); }
+        } else if (peek64(b) == NK_FUNC_DECL && peek64(b + NODE_OFF_ISPUB) != 0) { m := d; }
+        while (m >= 0) {
+          var f: int64 := nodes + m * WC_NODE_SIZE;
+          var iv: int64 := peek64(f + WC_OFF_IVAL);
+          if (peek64(f) == NK_FUNC_DECL && peek64(f + WC_OFF_SLEN) == len && (methode == 0 || (iv & 8) == 0)) {
+            var k: int64 := 0;
+            while (k < len && peek8(src + peek64(f + WC_OFF_SVAL) + k) == peek8(self.wcSrc + off + k)) { k := k + 1; }
+            if (k == len) {
+              var w: int64 := (iv >> ANNO_WCET_SHIFT) & ANNO_WCET_MAX;
+              if (w <= 0) { return 0; }
+              if (w > max) { max := w; }
+            }
+          }
+          if (methode == 0) { m := 0 - 1; } else { m := peek64(f + WC_OFF_NEXT); }
+        }
+        d := peek64(b + WC_OFF_NEXT);
+      }
+    }
+    return max;
+  }
+
+  // #3858: Ruft der Teilbaum (samt gerufener freier Funktionen) etwas, das ein
+  // Einbindender veraendern oder diese Unit nicht belegen kann? Methodenaufrufe
+  // und fremde Namen -- dann wandert die Schranke nicht in die .lyu.
+  pub fn Offen(ni: int64, tiefe: int64): int64 {
+    var x: int64 := ni;
+    while (x >= 0) {
+      if (self.wc_kind(x) == NK_CALL && self.wc_slen(x) > 0
+          && self.wc_isFreeBuiltin(self.wc_soff(x), self.wc_slen(x)) == 0) {
+        if (self.wc_ival(x) == 1 || self.wc_ival(x) == 3 || tiefe > 32) { return 1; }
+        var gefunden: int64 := 0;
+        var i: int64 := 0;
+        while (i < self.wcCount) {
+          var e: int64 := self.wcTab + i * WC_FN_SZ;
+          if (peek64(e + 32) == WC_ART_FREI && peek64(e + 24) > 0
+              && self.wc_nameEq(peek64(e), peek64(e + 8), self.wc_soff(x), self.wc_slen(x)) != 0) {
+            gefunden := 1;
+            if (self.Offen(peek64(e + 24), tiefe + 1) != 0) { return 1; }
+          }
+          i := i + 1;
+        }
+        if (gefunden == 0) { return 1; }
+      }
+      if (self.Offen(self.wc_c0(x), tiefe) != 0) { return 1; }
+      if (self.Offen(self.wc_c1(x), tiefe) != 0) { return 1; }
+      if (self.Offen(self.wc_c2(x), tiefe) != 0) { return 1; }
+      if (self.Offen(self.wc_c3(x), tiefe) != 0) { return 1; }
+      x := self.wc_next(x);
     }
     return 0;
   }
@@ -404,15 +462,22 @@ pub type WcetCheck = class {
     if (self.wc_ival(ni) == 1 || self.wc_ival(ni) == 3) {
       erst := WC_ART_METHODE; dann := WC_ART_FREI; istMethode := 1;
     }
-    if (istMethode != 0 && self.wc_importMethode(off, len) != 0) {
-      self.wc_err();
-      EPrintStr("@wcet ist nicht nachweisbar -- eine Methode `"c);
-      sys_write(2, (self.wcSrc as int64) + off, len);
-      EPrintStrLn("` steht auch in einer importierten Unit, deren Rumpf hier nicht vorliegt"c);
-      return WC_UNPROVABLE;
-    }
     var b: int64 := self.wc_maxBound(off, len, erst);
     if (b < 0) { b := self.wc_maxBound(off, len, dann); }
+    // #3858: fremde Fassungen. Eine lokale freie Funktion verdeckt fremde.
+    if (istMethode != 0 || self.wc_maxBound(off, len, WC_ART_FREI) < 0) {
+      var f: int64 := self.wc_fremd(off, len, istMethode);
+      if (f == 0 && istMethode != 0) {
+        self.wc_err();
+        EPrintStr("@wcet ist nicht nachweisbar -- eine Methode `"c);
+        sys_write(2, (self.wcSrc as int64) + off, len);
+        EPrintStrLn("` steht auch in einer importierten Unit, dort in einer Fassung ohne @wcet"c);
+        return WC_UNPROVABLE;
+      }
+      // freier Aufruf: b kann vom Rueckfall auf eine gleichnamige Methode stammen.
+      if (f == 0 && b > 0) { b := 0; }
+      if (f > 0 && b != 0 && f > b) { b := f; }
+    }
     if (b < 0 && self.wc_nurSignatur(off, len) != 0) { b := 0; }
     if (b < 0) {
       self.wc_err();

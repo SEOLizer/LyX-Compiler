@@ -15,6 +15,7 @@
 import src.lexer;
 import src.tools.disasm.x86;   // #1370: --dump-asm/--emit-asm/--asm-listing
 import src.parser;
+import src.parse_cache;
 import src.cg_erreichbar;   // #2551
 import src.sema;
 import src.speicherprofil;   // #2908
@@ -4110,6 +4111,41 @@ pub type CompilerConfig = class {
       return self.exitCode;
     }
 
+    // #1139: `@wcet(N)` sagt eine ITERATIONSSCHRANKE zu (ebnf.md §20.1). Der
+    // Nachweis sitzt hier, weil er den Baum braucht. VOR --compile-unit: eine
+    // .lyu darf keine unbelegte Schranke tragen (#3858). Geprueft wird jede
+    // Unit aus Quelltext gegen alle Units des Laufs; .lyu-Units liefern nur
+    // ihre beim Vorkompilieren belegten Schranken.
+    WcetUnit(parser.nodes, source as int64, astRoot);
+    var wcU: int64 := 0;
+    while wcU < pcAnz {
+      WcetUnit(pcNodes(wcU), pcSrc(wcU) as int64, pcHead(wcU));
+      wcU += 1;
+    }
+    wcU := 0;
+    while wcU < GvAnzahl() {
+      var wcSatz: int64 := GvSatz(wcU);
+      var wcAusQuelle: int64 := 0;
+      var wcP: int64 := 0;
+      while wcP < pcAnz { if pcSrc(wcP) as int64 == peek64(wcSatz + 24) { wcAusQuelle := 1; } wcP += 1; }
+      if wcAusQuelle == 0 { WcetUnit(peek64(wcSatz + 16), peek64(wcSatz + 24), peek64(wcSatz + 104)); }
+      wcU += 1;
+    }
+    wcU := 0;
+    while wcU < pcAnz {
+      if self._wcetNachweis(pcNodes(wcU), pcSrc(wcU), pcNodeCount(wcU), pcHead(wcU), 0) != 0 {
+        self.exitCode := 1;
+        return self.exitCode;
+      }
+      wcU += 1;
+    }
+    var wcCuFlag: int64 := 0;
+    if self.compileUnit { wcCuFlag := 1; }
+    if self._wcetNachweis(parser.nodes, source, parser.nodeCount, astRoot, wcCuFlag) != 0 {
+      self.exitCode := 1;
+      return self.exitCode;
+    }
+
     // WP-BC-50: --compile-unit → serialise symbol table to .lyu and exit
     if self.compileUnit {
       // #1555: --debug-symbols wirkt jetzt auch auf .lyu. Der Abschnitt haengt
@@ -4535,45 +4571,6 @@ pub type CompilerConfig = class {
           }
         }
         slNi := peek64(slBase + NODE_OFF_NEXT);
-      }
-    }
-
-    // #1139: `@wcet(N)` sagt eine ITERATIONSSCHRANKE zu (ebnf.md §20.1). Der
-    // Nachweis sitzt hier, weil er den Baum braucht: die Schleifengrenzen
-    // stehen im AST, im IR sind sie in Spruenge zerfallen. Zuerst die
-    // Rekursion — sie macht jede Zusage hinfaellig, egal was im Rumpf steht —,
-    // dann die Iterationen und die Aufrufe.
-    var wcChk: WcetCheck := new WcetCheck();
-    wcChk.Init(parser.nodes, source, parser.nodeCount);
-    if wcChk.Any() != 0 {
-      var wcGraph: CallGraph := new CallGraph();
-      wcGraph.Init();
-      wcGraph.Build(astRoot, parser.nodes, source, parser.nodeCount);
-      wcGraph.AnalyzeRecursion();
-      // Flach ueber die Knotentabelle, damit Methoden und geschachtelte
-      // Funktionen mitkommen — die haengen nicht an der obersten Kette.
-      var wcNi: int64 := 0;
-      while wcNi < parser.nodeCount {
-        var wcBase: int64 := parser.nodes + wcNi * PARSER_NODE_SIZE;
-        if peek64(wcBase) == NK_FUNC_DECL {
-          var wcVal: int64 := (peek64(wcBase + NODE_OFF_IVAL) >> ANNO_WCET_SHIFT) & ANNO_WCET_MAX;
-          if wcVal > 0 {
-            var wcName: pchar := (source as int64 + peek64(wcBase + NODE_OFF_SVAL)) as pchar;
-            var wcLen:  int64 := peek64(wcBase + NODE_OFF_SLEN);
-            if wcGraph.IsRecursive(wcName, wcLen) != 0 {
-              EPrintStr("error: "c);
-              sys_write(2, wcName as int64, wcLen);
-              EPrintStrLn(": @wcet ist nicht nachweisbar -- die Funktion ist rekursiv, die Aufruftiefe also unbeschraenkt"c);
-              self.exitCode := 1;
-              return self.exitCode;
-            }
-          }
-        }
-        wcNi := wcNi + 1;
-      }
-      if wcChk.Check() != 0 {
-        self.exitCode := 1;
-        return self.exitCode;
       }
     }
 
@@ -8135,6 +8132,54 @@ pub type CompilerConfig = class {
 
   // WP-BC-44: --trace-passes timing helpers
   // WP-BC-50: derive .lyu output path from source path by stripping .lyx and adding .lyu
+  // #1139/#3858: @wcet-Nachweis einer Unit. Zuerst die Rekursion (sie macht
+  // jede Zusage hinfaellig), dann Iterationen und Aufrufe. fuerLyu = 1: nicht
+  // geschlossene Schranken (Dispatch, fremde Aufrufe) wandern nicht in die .lyu.
+  fn _wcetNachweis(nodes: int64, source: pchar, anz: int64, astRoot: int64, fuerLyu: int64): int64 {
+    var wcChk: WcetCheck := new WcetCheck();
+    wcChk.Init(nodes, source, anz);
+    if wcChk.Any() == 0 { return 0; }
+    var wcGraph: CallGraph := new CallGraph();
+    wcGraph.Init();
+    wcGraph.Build(astRoot, nodes, source, anz);
+    wcGraph.AnalyzeRecursion();
+    // Flach ueber die Knotentabelle, damit Methoden und geschachtelte
+    // Funktionen mitkommen — die haengen nicht an der obersten Kette.
+    var wcNi: int64 := 0;
+    while wcNi < anz {
+      var wcBase: int64 := nodes + wcNi * PARSER_NODE_SIZE;
+      if peek64(wcBase) == NK_FUNC_DECL {
+        var wcVal: int64 := (peek64(wcBase + NODE_OFF_IVAL) >> ANNO_WCET_SHIFT) & ANNO_WCET_MAX;
+        if wcVal > 0 {
+          var wcName: pchar := (source as int64 + peek64(wcBase + NODE_OFF_SVAL)) as pchar;
+          var wcLen:  int64 := peek64(wcBase + NODE_OFF_SLEN);
+          if wcGraph.IsRecursive(wcName, wcLen) != 0 {
+            EPrintStr("error: "c);
+            sys_write(2, wcName as int64, wcLen);
+            EPrintStrLn(": @wcet ist nicht nachweisbar -- die Funktion ist rekursiv, die Aufruftiefe also unbeschraenkt"c);
+            return 1;
+          }
+        }
+      }
+      wcNi := wcNi + 1;
+    }
+    if wcChk.Check() != 0 { return 1; }
+    if fuerLyu != 0 {
+      wcNi := 0;
+      while wcNi < anz {
+        var fb: int64 := nodes + wcNi * PARSER_NODE_SIZE;
+        var fiv: int64 := peek64(fb + NODE_OFF_IVAL);
+        if peek64(fb) == NK_FUNC_DECL && ((fiv >> ANNO_WCET_SHIFT) & ANNO_WCET_MAX) > 0 {
+          if wcChk.Offen(peek64(fb + NODE_OFF_C2), 0) != 0 {
+            poke64(fb + NODE_OFF_IVAL, fiv & (0xFFFFFFFFFFFFFFFF ^ (ANNO_WCET_MAX << ANNO_WCET_SHIFT)));
+          }
+        }
+        wcNi := wcNi + 1;
+      }
+    }
+    return 0;
+  }
+
   fn _lyuOutputPath(srcPath: pchar): pchar {
     var slen: int64 := StrLen(srcPath);
     // strip .lyx if present (4 chars), then append .lyu

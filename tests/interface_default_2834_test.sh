@@ -131,7 +131,24 @@ weist iface.import-verdeckt "wuerde dort gebunden" 'import q;\nfn helfer(): int6
 weist iface.import-zwei-defaults "zwei Interfaces" 'import g;\nimport q;\ntype Z = class implements I, J { fn B(): int64 { return 0; } };\nfn main(): int64 { return 0; }\n'
 weist iface.import-lokal-gegen-import "zwei Interfaces" 'import q;\ntype L = interface { fn D(): int64 { return 1; } };\ntype Z = class implements L, J { fn x(): int64 { return 0; } };\nfn main(): int64 { return 0; }\n'
 weist iface.import-abstrakt-fehlt "class missing interface method 'B'" 'import g;\ntype Z = class implements I { fn x(): int64 { return 0; } };\nfn main(): int64 { var i: I := new Z(); return i.B(); }\n'
-weist iface.import-elternklasse "wird hier nicht geerbt" 'import g;\ntype Z = class extends A implements I { fn x(): int64 { return 1; } };\nfn main(): int64 { return 0; }\n'
+# #3858: Basis und Interface aus derselben importierten Unit -- Default geerbt
+# (Basis implementiert selbst, oder erst die Ableitung), und ueber `pub import`.
+printf 'unit g2;\npub type I2 = interface { fn D(): int64 { return 5; } };\npub type A2 = class { x: int64; };\npub type A3 = class {};\npub type J2 = interface { fn D(): int64 { return 6; } fn E(): int64; };\n' > "$TMP/g2.lyx"
+printf 'unit h2;\npub import g2;\n' > "$TMP/h2.lyx"
+for z in x86_64 arm64 riscv; do
+  lauf "iface.import-elternklasse.$z" 18 $z 'import g;\ntype Z = class extends A implements I { fn x(): int64 { return 1; } };\nfn main(): int64 { var i: I := new Z(); return i.D(); }\n'
+  lauf "iface.import-basis-ohne-iface.$z" 5 $z 'import g2;\ntype Z = class extends A2 implements I2 { y: int64; };\nfn main(): int64 { var i: I2 := new Z(); return i.D(); }\n'
+  lauf "iface.pub-import.$z" 5 $z 'import h2;\ntype Z = class implements I2 { x: int64; };\nfn main(): int64 { var i: I2 := new Z(); return i.D(); }\n'
+done
+# Unit-Bindung des Rumpfs (FAKTOR, plus) auch ueber `pub import`; derselbe Weg
+# zweimal (direkt und weitergereicht) ist kein Doppel-Default.
+printf 'unit h3;\npub import g;\n' > "$TMP/h3.lyx"
+for z in x86_64 arm64 riscv; do
+  lauf "iface.pub-import-bindung.$z" 8 $z 'import h3;\ntype Z = class implements I { fn B(): int64 { return 1; } };\nfn main(): int64 { var i: I := new Z(); return i.D(); }\n'
+  lauf "iface.pub-import-raute.$z" 8 $z 'import g;\nimport h3;\ntype Z = class implements I { fn B(): int64 { return 1; } };\nfn main(): int64 { var i: I := new Z(); return i.D(); }\n'
+done
+# Basis ganz ohne Methode: die Kette ist bekannt, eine fehlende abstrakte Methode ist laut
+weist iface.eltern-methodenlos-fehlt "class missing interface method 'E'" 'import g2;\ntype Z = class extends A3 implements J2 { y: int64; };\nfn main(): int64 { var i: J2 := new Z(); return i.E(); }\n'
 # eine .lyu traegt keine Ruempfe: laut statt leerer VMT-Platz
 printf 'unit n;\npub type N = interface { fn D(): int64 { return 1; } };\n' > "$TMP/n.lyx"
 "$LYXC" "$TMP/n.lyx" --compile-unit -I "$TMP" -o "$TMP/n.lyu" --std-path="$ROOT" >/dev/null 2>&1; rm "$TMP/n.lyx"
