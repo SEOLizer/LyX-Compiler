@@ -126,6 +126,8 @@ Zahl der Dateien des Bestandskorpus mit Urteil. Ausgangswert nach Stufe 1:
 
 ### Stand Stufe 2
 
+Die Angaben „nicht umgesetzt“ dieser Tabelle gelten bis Stufe 2. Was Stufe 3 ergänzt, steht darunter.
+
 | Schritt | Inhalt | Orakel (mit Urteil von 163) |
 |---|---|---|
 | Ausgang | Stufe 1 | 68 |
@@ -194,11 +196,57 @@ Struct oder Klasse, Ansichten `a[lo..hi]`, der Typ `array`, `parallel Array`.
 `==` auf `pchar` bleibt rc 120: keine Quelle legt fest, ob Zeiger oder Inhalt
 verglichen werden.
 
-### Rest von Stufe 2 (Stand dieses Commits)
+### Stand Stufe 3 (#3886)
 
-| Rest | Dateien im Korpus, die daran hängen (Erstes Hindernis je Datei) |
-|---|---|
-| Module: Units des Bestands (`tests.lyx.data.*`, `data.core`, `tests.lyx.precompiled.myunit`) | 12 |
-| Module: Units der stdlib außer `std.alloc` (`std.ml`, `std.fs`, `std.io`, `std.crypto.*`, ...) | rund 45 |
-| Enums, Interfaces, `@energy`, `volatile`, Mengen/Abbildungen | je 1 bis 4 |
+Orakel: 144 von 163 Dateien mit Urteil, keine unbekannte Abweichung
+(`tests/differenz_bestand_test.sh` mit `lyxref`). Vor Stufe 3 waren es 120.
 
+Neu unterstützt. Die Sollwerte sind gegen x86-64, arm64 und riscv64 gemessen
+(`tests/lyxref/modul/modul_stufe3*.lyx`):
+
+- Enums mit und ohne Nutzlast, auch aus Units (§10, #3840), und `==`, `!=`, `switch`.
+- `match` als Anweisung und Ausdruck: Literal-, Bereichs-, Oder-, Bindungs- und
+  Nutzlastmuster mit Guard.
+- Interfaces, `static fn`, Operatormethoden (statisch gebunden), `Get` für `a[i]`.
+- `defer` mit Block; `catch` mit den Typen `int64` und `pchar`.
+- `f32` als Feld eines Structs oder einer Klasse. Die Zuweisung rundet auf 32 Bit.
+  `ebnf.md` legt das nicht fest; gemessen auf den drei Zielen. Feldelemente
+  runden nicht.
+- Felder fester Länge in Structs, als Parameter und Ergebnis; Struct-Feld als
+  Argument mit Kopie und Rückschreiben (#3810).
+- `Map<K,V>` mit ganzzahligem Schlüssel: Literal, `m[k]`, `k in m`, `len`,
+  Map-Feld mit Abbruch ohne Zuweisung (#3839).
+- Klasse ohne Startwert: lokal ohne Methoden ein genulltes Objekt, sonst `null` (#3880).
+- `array` ohne Elementtyp, Feldliteral als Startwert einer Modulvariablen, Typalias.
+- `@addr` einer `int64`-Variable, `volatile`, `wraps`, `con`-Felder, Direktiven
+  ohne Laufzeitwirkung, Attribute an Funktionen und auf Modulebene.
+- `main(argc, argv)` mit `argc` = 1; `argv` bleibt ohne Urteil.
+- Builtins `StrNew`, `StrFromInt`, `IntToStr`, `StrSub`, `StrEquals`, `rotl`, `rotr`,
+  `memcpy`, `memset`, anonymes `mmap`, `munmap`, `write_raw` auf stdout/stderr,
+  `buf_put_byte`, `buf_get_byte`.
+- Die festen Konstanten `PROT_*`, `MAP_*`, `FD_NONE` und `O_*`.
+- `Print` und `PrintLn` mit mehreren Argumenten.
+- `pchar` an einen `int64`-Parameter einer Unit (Wert ist die Adresse).
+
+### Rest (Stand Stufe 3)
+
+Das jeweils erste Hindernis der 19 Dateien ohne Urteil:
+
+| Rest | Dateien | Grund | Weg |
+|---|---|---|---|
+| Builtin `open` | 3 | Dateizugriff fehlt | Dateitabelle mit Sandbox |
+| Builtins `cpu_id` | 2 | Ergebnis hängt an der Maschine | bleibt ohne Urteil |
+| Builtins `StrAppend`, `malloc` | 2 | Speichermodell des Ergebnisses nicht nachgebaut | Semantik am Laufzeithelfer ablesen, dann nachbauen |
+| Modulvariable mit berechnetem Startwert (`std.os`) | 2 | keine Regel in `ebnf.md` (#1164) | zuerst Regel festlegen |
+| Parameter mit Zusatz (`data.core`) | 2 | Zusatz am Parameter nicht ausgewertet | Zusatz je Art umsetzen |
+| `parallel Array` | 2 | nicht umgesetzt | Vektorsemantik aus `ebnf.md` |
+| `test_lexer` (`dispose`) | 1 | `dispose` fehlt | Freigabe als leere Anweisung prüfen |
+| `test_append` (`append`) | 1 | `append` ohne festgelegte Bedeutung | zuerst Bedeutung festlegen |
+| `@at`/`@packed` | 1 | Byte-Layout fehlt im Speichermodell | Speichermodell mit Versatz |
+| `@overflow_check(true)` | 1 | Überlauffalle nicht umgesetzt | Falle in der Arithmetik |
+| `@redundant` | 1 | dreifache Speicherung fehlt | Wähler nachbauen |
+| `map_stats` (`Map` als `int64`) | 1 | Innenaufbau der Map ist nicht Teil der Sprache | bleibt ohne Urteil |
+
+Ebenfalls ohne Urteil: `for k, v in m` über mehr als einen Eintrag, `delete m[k]`,
+Tupel- und Strukturmuster, generische Methoden, `?.`, `as?`, `throw` bei
+angemeldetem `defer`, `defer` mit Methodenaufruf, `import ... as`.

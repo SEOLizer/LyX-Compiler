@@ -82,7 +82,6 @@ abweis() {
 }
 abweis "f64 % f64" "Operator auf f64" 'fn main(): int64 { var a: f64 := 5.5; var b: f64 := 2.0; var c: f64 := a % b; return 0; }'
 abweis "uint64 mit Bit 63 nach f64" "uint64 mit gesetztem Bit 63" 'fn main(): int64 { var u: uint64 := 0 - 1; var f: f64 := u as f64; return 0; }'
-abweis "f32 in einem Struct" "f32 in Klasse oder Struct" 'type S = struct { a: f32; }; fn main(): int64 { var s: S; s.a := 1.5; return 0; }'
 
 echo "--- $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
