@@ -56,6 +56,26 @@ fn main(): int64 {
 }
 LYX
 
+# #3529: Bedingungsnamen (Feld, Index, Aufruf, Verneinung, Klammer, generische Funktion) --
+# der IR-Weg schreibt dieselben wie x86. Vorher hatte er keine.
+cat > n.lyx <<'LYX'
+type P = class { w: int64; };
+var g: [4]int64;
+fn eins(x: int64): int64 { return x; }
+fn gen<T>(a: T, k: int64): int64 { if (k > 1 && !(k == 7)) { return 1; } return 0; }
+fn main(): int64 {
+  var p: P := new P();
+  var k: int64 := GetArgC();
+  if (p.w == 0 && g[1] < k || eins(k) != 3) { }
+  return gen<int64>(k, k);
+}
+LYX
+# #3529: eine Entscheidung mit 33 Bedingungen zaehlt nur -- und verbraucht ihre Nummer wie auf
+# x86, sonst lieferte McdcAuswertungen(1) auf dem IR-Weg die der falschen Entscheidung.
+{ printf 'fn main(): int64 {\n  var k: int64 := 0;\n  while (k < 3) {\n    if (k == 90'
+  for i in $(seq 1 32); do printf ' || k == %d' $((90+i)); done
+  printf ') { }\n    if (k > 0) { }\n    k := k + 1;\n  }\n  return McdcAuswertungen(0) * 100 + McdcAuswertungen(1) * 10 + McdcWahr(1);\n}\n'; } > w.lyx
+
 for t in $ZIELE; do
   Q=""; [ "$t" = arm64 ] && Q=$QEMU_ARM64; [ "$t" = riscv64 ] && Q=$QEMU_RISCV64
   bau() { "$LYXC" --std-path="$ROOT" --target="$t" --mcdc-laufzeit "$1.lyx" -o "$1.$t" >"$1.$t.log" 2>&1 || { no "$t-$1-bau" "$(grep -i error "$1.$t.log" | head -1)"; return 1; }; }
@@ -85,6 +105,17 @@ for t in $ZIELE; do
     lauf z 0; rc=$?
     # k=0,1 falsch, k=2 wahr -> 3 Auswertungen, 1 wahr; exit in der Unterfunktion schreibt die Datei
     [ $rc = 31 ] && [ -s "z.$t.mcdc" ] && ok "$t-zaehler-und-exit-dump" || no "$t-zaehler-und-exit-dump" "rc=$rc"
+  fi
+  if bau n; then
+    lauf n 0; bericht "$t-n" n.$t.0.run
+    grep -o 'Bedingung [0-9]*[^:]*(.*)\|Bedingung [0-9]*.*' "$t-n.txt" | sed 's/: .*//' > "$t-n.namen"
+    grep -q 'p\.w == 0' "$t-n.txt" && grep -q '!(k == 7)' "$t-n.txt" && ok "$t-namen" || no "$t-namen" "$(head -8 "$t-n.txt")"
+    cmp -s linux-n.namen "$t-n.namen" && ok "$t-namen-wie-x86" || no "$t-namen-wie-x86" "$(diff linux-n.namen "$t-n.namen" | head -5)"
+  fi
+  if bau w; then
+    lauf w 0; rc=$?
+    # Entscheidung 0: 3 Auswertungen; Entscheidung 1: 3 Auswertungen, 2 wahr -> 332 mod 256 = 76
+    [ $rc = 76 ] && ok "$t-33-bedingungen-zaehlen" || no "$t-33-bedingungen-zaehlen" "rc=$rc (76 erwartet)"
   fi
   if bau a; then
     lauf a 0; rc=$?
