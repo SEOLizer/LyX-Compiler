@@ -958,7 +958,18 @@ FixedArrayType      = "[" ConstExpr "]" Type
    keine Bedeutung und wird gemeldet, ebenso eine dritte Dimension: der
    Lesepfad kennt genau eine Zeilenlaenge. Bis 1.0.16G wurde `[N][M]T`
    abgewiesen, davor belegte es nur N Slots und stuerzte bei JEDEM Zugriff ab
-   (#1230). *)
+   (#1230).
+
+   Ein festes Array, das INLINE liegt (Feld, Zeile), traegt keinen Kopf.
+   Zuweisung von Literal, Feld oder Array an ein solches Feld und Feld oder
+   Zeile an eine Variable kopieren die Elemente (#4017); Quelle und Ziel
+   brauchen dieselbe Elementzahl, hoechstens 512, und duerfen nur aus Namen,
+   Feldern und Index mit Name oder Zahl bestehen. Ein Literal, das aus dem
+   Ziel liest, und ein ganzes [N][M]T werden gemeldet. Zwei lokale Arrays
+   (`var q: int64[4] := a`) teilen sich weiter die Elemente.
+
+   `T[][]` ist ein dynamisches Array aus dynamischen Arrays. x86-64 indiziert
+   das innere Array nur fuer `int64` (#4017). *)
 
 TensorType          = "Tensor" "[" IntLiteral { "," IntLiteral } "," TensorElemType "]" ;
 

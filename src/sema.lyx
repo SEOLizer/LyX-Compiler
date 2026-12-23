@@ -1784,6 +1784,173 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     return 1;
   }
 
+  // #4017: `g[i]` ist selbst ein dynamisches int64-Array (`int64[][]`): die
+  // Marke (iVal Bit 20) sagt x86, dass dort ein {cap,len}-Kopf haengt. Andere
+  // Elementarten bleiben bei der #2131-Meldung (x86 kennt ihre Art nicht).
+  fn _markeInnenArray(e: int64) {
+    if (e < 0 || self.sn_kind(e) != SNK_INDEX) { return; }
+    var t: int64 := self._nlTypVon(e);
+    if (t < 0 || self.sn_kind(t) == 101) { return; }
+    var el: int64 := self._ansElemTyp(t);
+    if (el < 0 || self.sn_kind(el) != SNK_TYPE_NAME) { return; }
+    if (self._strNEq(self.sn_sVal(el), self.sn_sLen(el), "int64"c, 5) == 0
+        && self._strNEq(self.sn_sVal(el), self.sn_sLen(el), "i64"c, 3) == 0) { return; }
+    self.sn_set_iVal(e, self.sn_iVal(e) | (1 << 20));
+  }
+
+  // #4017: Wertkopie fester Arrays. Ein inline liegendes `[N]T` (Feld, Zeile eines
+  // [N][M]T) hat keinen {cap,len}-Kopf -- `s.e := [..]` schrieb bisher den
+  // Verweis ins erste Element, `var q: int64[4] := h.e` stuerzte ab oder las
+  // Nullen. Die Anweisung wird zu N Element-Zuweisungen; die Codegens brauchen
+  // dafuer nichts Neues. Zwei lokale Arrays bleiben ein Verweis (#3512).
+  fn _fixN(tn: int64): int64 {
+    if (tn < 0 || self.sn_kind(tn) != 101) { return 0 - 1; }
+    self._foldKonstArrSize(tn);
+    var sz: int64 := self.sn_c1(tn);
+    if (sz < 0 || self.sn_kind(sz) != 40) { return 0 - 1; }
+    return self.sn_iVal(sz);
+  }
+
+  // 1 = die Kette laesst sich N-mal auswerten (Name, Feld, Index mit Name/Zahl).
+  fn _fixKetteRein(e: int64): int64 {
+    if (e < 0) { return 0; }
+    var k: int64 := self.sn_kind(e);
+    if (k == SNK_IDENT || k == SNK_LIT_INT_CAP) { return 1; }
+    if (k == SNK_FIELD) { return self._fixKetteRein(self.sn_c0(e)); }
+    if (k == SNK_INDEX) {
+      if (self._fixKetteRein(self.sn_c1(e)) == 0) { return 0; }
+      return self._fixKetteRein(self.sn_c0(e));
+    }
+    return 0;
+  }
+
+  // 1 = e nennt den Namen, mit dem die Ziel-Kette beginnt.
+  fn _fixNennt(e: int64, wurzel: int64): int64 {
+    var c: int64 := e;
+    while (c >= 0) {
+      var k: int64 := self.sn_kind(c);
+      if (k == SNK_IDENT) { return self._strNEq(self.sn_sVal(c), self.sn_sLen(c), self.sn_sVal(wurzel), self.sn_sLen(wurzel)); }
+      if (k != SNK_FIELD && k != SNK_INDEX && k != SNK_UNOP) {
+        if (k == SNK_BINOP) {
+          if (self._fixNennt(self.sn_c0(c), wurzel) != 0) { return 1; }
+          c := self.sn_c1(c);
+          continue;
+        }
+        return 0;
+      }
+      if (k == SNK_INDEX && self._fixNennt(self.sn_c1(c), wurzel) != 0) { return 1; }
+      c := self.sn_c0(c);
+    }
+    return 0;
+  }
+
+  fn _fixElem(basis: int64, k: int64, tok: int64): int64 {
+    var lit: int64 := self._neuerKnoten(SNK_LIT_INT_CAP, tok);
+    self.sn_set_iVal(lit, k);
+    var ix: int64 := self._neuerKnoten(SNK_INDEX, tok);
+    self.sn_set_c0(ix, basis);
+    self.sn_set_c1(ix, lit);
+    return ix;
+  }
+
+  fn _fixKopie(ni: int64) {
+    var istDecl: int64 := 0;
+    var ziel: int64 := 0 - 1;
+    var src: int64 := 0 - 1;
+    var zt: int64 := 0 - 1;
+    if (self.sn_kind(ni) == SNK_VAR_DECL) {
+      istDecl := 1; zt := self.sn_c0(ni); src := self.sn_c1(ni);
+    } else {
+      if (self.sn_iVal(ni) != 0) { return; }   // Verbundzuweisung
+      ziel := self.sn_c0(ni); src := self.sn_c1(ni);
+      if (ziel < 0) { return; }
+      var zk: int64 := self.sn_kind(ziel);
+      // Eine ganze Zeile (`m[i] := x`) bleibt, was sie dokumentiert ist: ein Fehler (#1230/#3588).
+      if (zk != SNK_IDENT && zk != SNK_FIELD) { return; }
+      zt := self._nlTypVon(ziel);
+    }
+    if (src < 0 || zt < 0) { return; }
+    var n: int64 := self._fixN(zt);
+    if (n < 0) { return; }
+    var zielInline: int64 := 0;
+    if (istDecl == 0 && self.sn_kind(ziel) != SNK_IDENT) { zielInline := 1; }
+    var sk: int64 := self.sn_kind(src);
+    var el: int64 := 0 - 1;
+    if (sk == SNK_ARRAY_LIT) {
+      if (zielInline == 0 || self.sn_iVal(src) != 0) { return; }
+      el := self.sn_c0(src);
+      var cnt: int64 := 0;
+      var e: int64 := el;
+      while (e >= 0) { cnt += 1; e := self.sn_next(e); }
+      if (cnt != n) { self._errorNode("Array-Literal hat eine andere Elementzahl als das feste Array-Ziel (#4017)"c, src); return; }
+    } else {
+      if (sk != SNK_IDENT && sk != SNK_FIELD && sk != SNK_INDEX) { return; }
+      var qt: int64 := self._nlTypVon(src);
+      var qn: int64 := self._fixN(qt);
+      if (qn < 0) { return; }
+      var qInline: int64 := 0;
+      if (sk != SNK_IDENT) { qInline := 1; }
+      if (qInline == 0 && zielInline == 0) { return; }
+      if (qn != n) { self._errorNode("feste Arrays verschiedener Laenge (#4017)"c, src); return; }
+    }
+    // Zeilenweise: `s.m := t.m` schrieb bisher den Verweis ins erste Element.
+    if (self.sn_kind(self.sn_c0(zt)) == 101 && (zielInline != 0 || (sk != SNK_IDENT && sk != SNK_ARRAY_LIT))) {
+      self._errorNode("ein ganzes [N][M]T laesst sich nicht kopieren -- die Elemente einzeln zuweisen (#4017)"c, ni);
+      return;
+    }
+    if (n > 512 || (el < 0 && self._fixKetteRein(src) == 0) || (istDecl == 0 && self._fixKetteRein(ziel) == 0)) {
+      self._errorNode("Kopie eines festen Arrays: hoechstens 512 Elemente und Quelle/Ziel nur aus Namen, Feldern und Index mit Name oder Zahl -- den Wert erst in eine Variable legen (#4017)"c, ni);
+      return;
+    }
+    var tok: int64 := self.sn_tokIdx(ni);
+    var basisZiel: int64 := ziel;
+    if (istDecl != 0) {
+      basisZiel := self._neuerKnoten(SNK_IDENT, tok);
+      self.sn_set_sVal(basisZiel, self.sn_sVal(ni), self.sn_sLen(ni));
+    } else if (el >= 0) {
+      var w: int64 := ziel;
+      while (w >= 0 && self.sn_kind(w) != SNK_IDENT) { w := self.sn_c0(w); }
+      var p: int64 := el;
+      while (p >= 0 && w >= 0) {
+        if (self._fixNennt(p, w) != 0) {
+          self._errorNode("Literal liest aus dem Ziel der Zuweisung -- den Wert erst in eine Variable legen (#4017)"c, p);
+          return;
+        }
+        p := self.sn_next(p);
+      }
+    }
+    var erst: int64 := 0 - 1;
+    var letzt: int64 := 0 - 1;
+    var i: int64 := 0;
+    while (i < n) {
+      var wert: int64 := 0 - 1;
+      if (el >= 0) {
+        wert := el;
+        el := self.sn_next(el);
+      } else {
+        wert := self._fixElem(src, i, tok);
+      }
+      var zu: int64 := self._neuerKnoten(SNK_ASSIGN, tok);
+      var links: int64 := self._fixElem(basisZiel, i, tok);
+      self.sn_set_c0(zu, links);
+      self.sn_set_c1(zu, wert);
+      if (el >= 0 || self.sn_kind(src) == SNK_ARRAY_LIT) { self.sn_set_next(wert, 0 - 1); }
+      if (erst < 0) { erst := zu; } else { self.sn_set_next(letzt, zu); }
+      letzt := zu;
+      i += 1;
+    }
+    self.nutzUmbau += 1;
+    if (istDecl != 0) {
+      self.sn_set_c1(ni, 0 - 1);
+      self.sn_set_next(letzt, self.sn_next(ni));
+      self.sn_set_next(ni, erst);
+    } else {
+      self.sn_set_kind(ni, SNK_BLOCK);
+      self.sn_set_c0(ni, erst);
+      self.sn_set_c1(ni, 0 - 1);
+    }
+  }
+
   // #3840: `==`/`!=`/`switch` auf Nutzlast-Enums vergleichen die MARKE. Dazu wird
   // der Wert-Knoten zu `peek64(wert)` und die Variante zum Zahlliteral -- so
   // brauchen die Backends nichts Neues.
@@ -8894,6 +9061,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       var aNm: pchar := self.sn_sVal(ni);
       var aNl: int64 := self.sn_sLen(ni);
       if (self._strNEq(aNm, aNl, "len"c, 3)) { self._pruefeMapFeld(self.sn_c0(ni)); }   // #3839
+      if (self._strNEq(aNm, aNl, "len"c, 3)) { self._markeInnenArray(self.sn_c0(ni)); }   // #4017
       if (self._strNEq(aNm, aNl, "cap"c, 3) && self._istAnsichtTyp(self._ansDeklTyp(self.sn_c0(ni))) != 0) {
         self._errorNode("eine Ansicht hat keine Kapazitaet, nur len() (#3169)", ni);
       }
@@ -9411,6 +9579,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       self._nlZugriff(self.sn_c0(ni), ni);   // #2830
       if (self._pruefeIndexKeinBereich(ni) == 0) { self._checkExpr(self.sn_c1(ni)); }   // #3168
       self._checkIndexBounds(ni);   // #1156
+      self._markeInnenArray(self.sn_c0(ni));   // #4017
       self._checkIndexBase(ni);     // #2131
       if (self._istSetWert(self.sn_c0(ni)) != 0) {
         self._errorNode("Set<T> hat keinen Index -- `x in s`, s.add(x), s.remove(x) (#2825)"c, ni);
@@ -11100,6 +11269,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   fn _checkStmtKern(ni: int64) {
     // #2276: Obergrenze wie in _hasReturnChain — c3 einer `extern fn` ist kein Index.
     if (ni < 0 || ni >= self.pNodeCount) { return; }
+    if (self.sn_kind(ni) == SNK_VAR_DECL || self.sn_kind(ni) == SNK_ASSIGN) { self._fixKopie(ni); }   // #4017
     var k: int64 := self.sn_kind(ni);
 
     if (k == SNK_BLOCK) {
