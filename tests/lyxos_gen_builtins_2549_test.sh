@@ -199,6 +199,23 @@ while IFS=$'\t' read -r name nr ac; do
   fi
 done <<< "$PROBEN"
 
+# #4035: sys_launch_request(path, argc, argv) -- die Stichproben oben treffen
+# Nummer 215 nicht. Feste Probe, beide Seiten.
+printf 'fn main(): int64 {\n  var r: int64 := sys_launch_request(0, 0, 0);\n  return r;\n}\n' > "$TMP/l3.lyx"
+printf 'fn main(): int64 {\n  var r: int64 := sys_launch_request(0);\n  return r;\n}\n' > "$TMP/l1.lyx"
+if "$LYXC" --target=lyxos --std-path=. "$TMP/l3.lyx" -o "$TMP/l3.lbf" >"$TMP/l3.log" 2>&1 \
+   && xxd -p "$TMP/l3.lbf" | tr -d '\n' | grep -c b8d7000000 >/dev/null; then
+  ok "sys_launch_request mit 3 Argumenten emittiert Syscall 215"
+else
+  bad "sys_launch_request/3" "$(tail -1 "$TMP/l3.log")"
+fi
+if ! "$LYXC" --target=lyxos --std-path=. "$TMP/l1.lyx" -o "$TMP/l1.lbf" >"$TMP/l1.log" 2>&1 \
+   && grep -q "nimmt 3 Argument(e), aufgerufen mit 1" "$TMP/l1.log"; then
+  ok "sys_launch_request mit 1 Argument wird laut abgewiesen"
+else
+  bad "sys_launch_request/1" "$(head -1 "$TMP/l1.log")"
+fi
+
 # 6) Kein erzeugter Name doppelt vergeben. Ein zweiter Builtin gleichen Namens
 #    waere nicht aufloesbar, und welche Nummer gemeint ist, weiss niemand.
 DOPP=$(python3 -I - <<'PY'

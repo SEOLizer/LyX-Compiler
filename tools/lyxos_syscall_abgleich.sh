@@ -46,6 +46,10 @@ if [ ! -f "$TABELLE" ] || [ ! -f "$BOOT" ]; then
 fi
 
 HERKUNFT=$(cd "$LYXOS_REPO" && git log -1 --format='%h %ad' --date=short 2>/dev/null || echo "unbekannt")
+# #4035: gelesen wird der ARBEITSBAUM. Weichen die Quellen vom Commit ab, gehoert
+# das in die Herkunft, sonst nennt der Stand einen Commit, der ihn nicht traegt.
+git -C "$LYXOS_REPO" diff --quiet HEAD -- doku/syscalls_ist.md bootloader/boot.asm 2>/dev/null \
+    || HERKUNFT="$HERKUNFT, mit unversionierten Aenderungen"
 
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 
@@ -222,7 +226,7 @@ if [ "$SCHREIBEN" = "1" ]; then
     cp "$TMP/argc_stand.txt" "$ARGC_STAND"
     echo "geschrieben: $STAND ($ANZ Nummern, LyxOS $HERKUNFT)"
     echo "geschrieben: $ARGC_STAND ($ARGC_ANZ Nummern mit Argumentzahl)"
-    echo "Jetzt die Tabelle erzeugen: tools/lyxos_abi_erzeugen.sh"
+    echo "Jetzt die Tabellen erzeugen: tools/lyxos_abi_erzeugen.sh && tools/lyxos_builtins_erzeugen.py"
     exit 0
 fi
 
@@ -230,7 +234,7 @@ echo "LyxOS $HERKUNFT: $ARGC_ANZ Nummern mit lesbarer Signatur (Argumentzahl)"
 if [ -f "$ARGC_STAND" ] && ! diff -q <(grep -v '^#' "$ARGC_STAND") <(grep -v '^#' "$TMP/argc_stand.txt") >/dev/null; then
     echo "ABWEICHUNG der Argumentzahlen zum abgelegten Stand ($ARGC_STAND):"
     diff -u <(grep -v '^#' "$ARGC_STAND") <(grep -v '^#' "$TMP/argc_stand.txt") | sed -n '3,$p' | head -20
-    echo "  Mit --schreiben nachziehen, dann tools/lyxos_abi_erzeugen.sh."
+    echo "  Mit --schreiben nachziehen, dann tools/lyxos_abi_erzeugen.sh und tools/lyxos_builtins_erzeugen.py."
     RC=1
 elif [ ! -f "$ARGC_STAND" ]; then
     echo "FEHLT: $ARGC_STAND — mit --schreiben anlegen"
