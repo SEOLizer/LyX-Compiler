@@ -221,11 +221,22 @@ und ohne Hook, Trap, die Ablage auf arm64, riscv64 (qemu), wasm32 (node) und lyx
   `@redundant`-Modulvariable. Ein Lesen schreibt nur die abweichende Zelle. Ein Sweep fasst
   nur abweichende Variablen an. `tests/tmr_unterbrechung_4022_test.sh` stellt das Signal mit
   gdb an jeder Befehlsgrenze zu, die den Stand der Zellen ändert.
+  Zwei Fälle mit verfälschten Kopien bleiben offen, dafür müsste der Compiler Signale
+  sperren:
+  - Eine Kopie ist gekippt, und der Behandler liest oder prüft mitten in einem
+    Schreibzugriff ohne `--tmr-pruefbits` (gemessen: Kopie B oder C vorab auf 9, `g := 2`).
+    Dann stehen drei verschiedene Werte im Speicher, und das Programm bricht mit
+    „TMR ohne Mehrheit“ ab.
+  - Mit `--tmr-pruefbits` sind zwei Kopien verschieden gekippt, und der Behandler schreibt,
+    während der Voter die beiden anderen Kopien aus der gültigen heilt. Dann geht der
+    Schreibzugriff des Behandlers verloren.
+
   Offen: Liest der Behandler mitten in einem Schreibzugriff, zählt er eine Heilung, obwohl
   keine Zelle verfälscht war. `MoveFehler()` ist ein gemeinsamer Zähler: Zählt ein Unterbrecher
   während eines `move` eine Abweichung, dann ruft auch der unterbrochene `move` seinen Handler.
   Mehrere Threads, die dieselbe Variable gleichzeitig schreiben, sind nicht zugesichert.
-  Auf arm64 und riscv64 ist nichts davon gemessen.
+  Auf arm64 und riscv64 ist keine Unterbrechung gemessen: `std.signals` kann dort keinen
+  Behandler einhängen. Der Voter dort liest vor einem Abbruch neu, wie auf x86-64.
 - **LF-06 Typattribut:** Die Region hängt nur an der Deklaration (`c2`). Eine Prüfung
   über Funktionsaufrufe braucht Regionen als Teil des Typs. `src/sema.lyx` prüft
   Parametertypen über Typknoten; Parameter, Rückgabe und `^T` müssten die Region tragen.
