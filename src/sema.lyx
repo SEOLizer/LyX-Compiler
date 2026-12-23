@@ -1833,6 +1833,66 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self._markeLesen(self.sn_c0(ni));
   }
 
+  // #3840: Freigabe. Entkommt der Wert der Variable (p,n) im Rest ihres Blocks?
+  // Ein Enum-Wert ist ein Zeiger OHNE Kopie, deshalb eine strenge Positivliste:
+  // Subjekt von `match`/`switch`, Operand von `==`/`!=` und Ziel einer
+  // Zuweisung einer frischen Erzeugung. Jede andere Nennung zaehlt als Flucht,
+  // ebenso jede in Lambda, defer, asm oder pool.
+  fn _nutzFlucht(ni: int64, p: pchar, n: int64, tiefe: int64, streng: int64): int64 {
+    if (tiefe > 200) { return 1; }
+    var cur: int64 := ni;
+    while (cur >= 0 && cur < self.pNodeCount) {
+      var k: int64 := self.sn_kind(cur);
+      var st: int64 := streng;
+      if (k == SNK_CLOSURE || k == SNK_FUNC_DECL || k == SNK_DEFER) { st := 1; }
+      if (k == SNK_ASM || k == SNK_POOL) { return 1; }
+      var c0: int64 := self.sn_c0(cur);
+      var c1: int64 := self.sn_c1(cur);
+      if (k != SNK_FIELD && self.sn_sLen(cur) == n && self._strNEq(self.sn_sVal(cur), n, p, n) != 0) { return 1; }
+      if (st == 0) {
+        if ((k == SNK_MATCH || k == SNK_SWITCH) && self._istNameKnoten(c0, p, n)) { c0 := 0 - 1; }
+        if (k == SNK_BINOP && (self.sn_iVal(cur) == 79 || self.sn_iVal(cur) == 80)) {
+          if (self._istNameKnoten(c0, p, n)) { c0 := 0 - 1; }
+          if (self._istNameKnoten(c1, p, n)) { c1 := 0 - 1; }
+        }
+        if (k == SNK_ASSIGN && self._istNameKnoten(c0, p, n) && self._nutzNennung(c1) >= 0) { c0 := 0 - 1; }
+      }
+      if (c0 >= 0 && self._nutzFlucht(c0, p, n, tiefe + 1, st) != 0) { return 1; }
+      if (c1 >= 0 && self._nutzFlucht(c1, p, n, tiefe + 1, st) != 0) { return 1; }
+      if (self.sn_c2(cur) >= 0 && self._nutzFlucht(self.sn_c2(cur), p, n, tiefe + 1, st) != 0) { return 1; }
+      if (self.sn_c3(cur) >= 0 && self._nutzFlucht(self.sn_c3(cur), p, n, tiefe + 1, st) != 0) { return 1; }
+      cur := self.sn_next(cur);
+    }
+    return 0;
+  }
+
+  fn _istNameKnoten(ni: int64, p: pchar, n: int64): bool {
+    return ni >= 0 && self.sn_kind(ni) == SNK_IDENT && self.sn_sLen(ni) == n
+        && self._strNEq(self.sn_sVal(ni), n, p, n) != 0;
+  }
+
+  // Bit 40 im iVal der Erzeugung: die Backends geben den Block am Blockende
+  // (bzw. bei Neuzuweisung den alten) in die Freiliste zurueck.
+  fn _nutzFreiDecl(ni: int64) {
+    var init: int64 := self.sn_c1(ni);
+    if (self.scopeDepth == 0 || init < 0 || self.sn_kind(init) != SNK_CALL || (self.sn_iVal(init) & 255) != 7) { return; }
+    if (self._nutzFlucht(self.sn_next(ni), self.sn_sVal(ni), self.sn_sLen(ni), 0, 0) == 0) {
+      self.sn_set_iVal(init, self.sn_iVal(init) | (1 << 40));
+    }
+  }
+
+  fn _nutzFreiZuweisung(lval: int64, rhs: int64) {
+    if (self.nutzN == 0 || lval < 0 || rhs < 0 || self.sn_kind(lval) != SNK_IDENT) { return; }
+    var si: int64 := self.Lookup(self.sn_sVal(lval), self.sn_sLen(lval));
+    if (si < 0 || self.SymKind(si) != SYM_VAR) { return; }
+    var d: int64 := self.SymNodeIdx(si);
+    if (d < 0 || d >= self.pNodeCount || self.sn_kind(d) != SNK_VAR_DECL) { return; }
+    var init: int64 := self.sn_c1(d);
+    if (init < 0 || self.sn_kind(init) != SNK_CALL || (self.sn_iVal(init) & 255) != 7
+        || (self.sn_iVal(init) & (1 << 40)) == 0) { return; }
+    if (self._enumNeu(rhs) != 0) { self.sn_set_iVal(rhs, self.sn_iVal(rhs) | (1 << 40)); }
+  }
+
   // Haelt der Ausdruck einen Nutzlast-Enum-Wert? (erkannt: Erzeugung und
   // deklarierte Variable)
   fn _istNutzWert(ni: int64): int64 {
@@ -10396,6 +10456,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       }
       var varSi: int64 := self.symCount;
       self._pushSym(self.sn_sVal(ni), self.sn_sLen(ni), SYM_VAR, tid, ni);
+      self._nutzFreiDecl(ni);   // #3840
       if (nlVoll != 0) { self._nlPush(ni, varSi); }   // #2830
       // #1858: LOKALE `let`/`co`-Bindungen ebenso vermerken. Der erste Anlauf
       // setzte den Vermerk nur im Top-Level-Pass; damit fielen genau die Faelle
@@ -10424,6 +10485,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       } else if (self._ansElemVon(self.sn_c1(ni)) >= 0) {
         self._errorNode("eine Ansicht laesst sich nicht in Variable, Feld oder Element ablegen (#3169)", ni);
       }
+      self._nutzFreiZuweisung(lval, self.sn_c1(ni));   // #3840
       self._pruefeElemBindung(lval, self.sn_c1(ni));   // #3798
       self._pruefeClosureSig(self._ansDeklTyp(lval), self.sn_c1(ni), ni);   // #3853
       self._mengeZahl(self._nlTypVon(lval), self.sn_c1(ni));   // #3839

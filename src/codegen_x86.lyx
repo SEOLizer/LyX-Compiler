@@ -30731,9 +30731,24 @@ pub type Codegen = class {
         self.arrNeuObjekte := 0;
         if (implFrei != 0 && init >= 0 && self.cg_nkind(init) == CGN_NEW && (self.cg_nival(init) & 40) == 8) { self.arrNeuObjekte := 1; }
         if (implFrei != 0) { self.cg_arrImplFrei(localIdx, name, nlen); }   // #3387
+        if (self.cg_istEnumFrei(init)) {   // #3840
+          self.cg_deferEintragAnmelden(0 - (localIdx + (8 + self.cg_enumBlock(self.cg_nival(init)) / 16) * 1048576) - 2);
+        }
       }
 
     } else if (k == CGN_ASSIGN) {
+      // #3840: neuen Wert bauen, dann den alten Block zurueckgeben.
+      if (self.cg_istEnumFrei(self.cg_nc1(ni))) {
+        var zl: int64 := self.cg_nc0(ni);
+        var zoff: int64 := self.cg_findLocal(self.cg_nsval(zl), self.cg_nslen(zl));
+        self.cg_genExpr(self.cg_nc1(ni));
+        self.cg_pushRax();
+        self.cg_emitEnumFrei(zoff, self.cg_enumBlock(self.cg_nival(self.cg_nc1(ni))));
+        self.cg_popRbx();
+        self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xD8);                        // mov rax, rbx
+        self.cg_storeRax(zoff);
+        return;
+      }
       var lhs: int64 := self.cg_nc0(ni);
       var rhs: int64 := self.cg_nc1(ni);
       // #3170: ein EINFANGENDES Lambda gehoert nur in ein Local, das einen
@@ -32443,6 +32458,10 @@ pub type Codegen = class {
       var li: int64 := 0 - e - 2;
       var eig: int64 := li / 1048576;   // #3419: Bit 20 aufwaerts = Elementobjekte gehoeren dem Array
       li := li % 1048576;
+      if (eig >= 8) {   // #3840: Block eines Nutzlast-Enums, (eig-8)*16 Byte
+        self.cg_emitEnumFrei(peek64(self.locals + li * CG_LOCAL_SZ + CG_LOCAL_OFF_RBPOFF), (eig - 8) * 16);
+        return;
+      }
       self.cg_loadRax(peek64(self.locals + li * CG_LOCAL_SZ + CG_LOCAL_OFF_RBPOFF));
       self.cg_emitArrayFreiLi(li, eig);
       return;
@@ -36413,16 +36432,46 @@ pub type Codegen = class {
   // #3164: Nutzlast-Enum-Wert erzeugen (Kodierung: sema._enumNeu): genullter
   // Block {Marke, Feld0, …} in der Groesse der groessten Variante, rax = Zeiger.
   // Dieselbe Rechnung wie IRLower._irEnumNeu -- beide muessen uebereinstimmen.
+  // #3840: Blockgroesse eines Enum-Werts -- auf 16 und dann auf die
+  // Freilistenklasse gehoben; Belegung und Freigabe muessen dieselbe nehmen.
+  fn cg_enumBlock(iv: int64): int64 {
+    var sz: int64 := (8 + 8 * (iv >> 48) + 15) / 16 * 16;
+    var k: int64 := self.cg_freiKlasse(sz);
+    if (k > 0) { return k; }
+    return sz;
+  }
+
+  // 1 = Erzeugung eines Nutzlast-Enums, die sema zur Freigabe markiert hat.
+  fn cg_istEnumFrei(ni: int64): bool {
+    return ni >= 0 && self.cg_nkind(ni) == CGN_CALL && (self.cg_nival(ni) & 255) == 7
+        && (self.cg_nival(ni) & (1 << 40)) != 0 && self.poolDepth == 0
+        && self.cg_freiKlasse(self.cg_enumBlock(self.cg_nival(ni))) > 0;
+  }
+
+  // Block im Local mit dem rbp-Versatz `off` (nicht null) in die Freiliste.
+  fn cg_emitEnumFrei(off: int64, sz: int64) {
+    self.cg_loadRax(off);
+    self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);                            // test rax, rax
+    var leer: int64 := self.cg_bumpVor(0x84);                                        // jz
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC2);                            // mov rdx, rax
+    self.cg_emitFreiPush(sz);
+    self.cg_bumpZiel(leer);
+  }
+
   fn cg_genEnumNeu(ni: int64) {
     var iv: int64 := self.cg_nival(ni);
-    var sz: int64 := 8 + 8 * (iv >> 48);
-    // Wie `new`: im pool-Block alloc(), sonst die eigene Arena -- `alloc` gibt
-    // es nur, wenn das Programm std.alloc mitbringt.
+    var sz: int64 := self.cg_enumBlock(iv);
+    // Wie `new` (cg_emitNewBump): im pool-Block alloc(), sonst erst die
+    // Freiliste der Groessenklasse, dann der Bump-Block.
     if (self.poolDepth > 0) {
       self.cg_emitPoolAlloc(sz);
     } else {
-      self.cg_e8(0xBE); self.cg_e32(sz);                                      // mov esi, sz
-      self.cg_emitBumpAllocRsi();
+      var frei: int64 := 0 - 1;
+      if (self.cg_freiKlasse(sz) > 0) { frei := self.cg_emitFreiPop(sz); }
+      var block: int64 := 65536;
+      if (sz > block) { block := (sz + 4095) / 4096 * 4096; }
+      self.cg_emitBumpAtomar(sz, block);
+      if (frei >= 0) { self.cg_bumpZiel(frei); }
     }
     self.cg_e8(0x48); self.cg_e8(0xB9); self.cg_e64((iv >> 8) & 0xFFFFFFFF);  // mov rcx, marke
     self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x08);                      // mov [rax], rcx

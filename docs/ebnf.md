@@ -1216,7 +1216,13 @@ EnumMember          = Ident [ "(" Type { "," Type } ")" ] [ "=" IntLiteral ] ;
 Enum eine Tagged Union. Ein Wert entsteht durch `Ok(41)`, `E.Ok(41)`, `Nix`
 oder `E.Nix` und ist ein Zeiger auf einen Block aus Marke und so vielen
 8-Byte-Feldern, wie die groesste Variante braucht. Der Block wird wie bei `new`
-angefordert und nicht selbsttaetig freigegeben. Regeln:
+angefordert. Er geht am Blockende (und bei Neuzuweisung der alte) in die
+Freiliste zurueck (#3840), wenn die Variable den Wert nachweislich nicht
+weitergibt: Startwert ist eine Erzeugung, und der Name erscheint nur als Subjekt
+von `match`/`switch`, in `==`/`!=` und als Ziel einer Zuweisung einer neuen
+Erzeugung, nicht in Lambda, `defer`, `asm` oder `pool`. Jeder andere Wert (Alias,
+Argument, Rueckgabe, Feld, Element, Modulvariable) bleibt bis zum Programmende
+belegt. Regeln:
 
 * Erlaubte Feldtypen: `int64`, `uint64`, `f64`, `bool`, `pchar` und Enums.
 * Ein ausdruecklicher Variantenwert ist ein Ganzzahlliteral in
