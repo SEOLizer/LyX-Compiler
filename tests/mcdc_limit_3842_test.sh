@@ -76,6 +76,18 @@ fn main(): int64 {
 }
 LYX
 
+# #3895: `for k, v in m` erzeugt ein `if` (Platz belegt?) -- keine Entscheidung. Vorher zaehlte es
+# mit: 2 Entscheidungen statt 1, und McdcAuswertungen(0) traf die Belegt-Pruefung.
+cat > m.lyx <<'LYX'
+fn main(): int64 {
+  var m: Map<int64, int64> := {1: 2, 3: 4};
+  var s: int64 := 0;
+  for k, v in m { if (k > 1) { s := s + v; } }
+  return McdcAuswertungen(0) * 10 + McdcWahr(0) + s * 0;
+}
+LYX
+[ "$(cnt m)" = 1 ] && ok "struktur-for-map" || no "struktur-for-map" "$(cnt m)"
+
 ZIELE="linux"
 [ -n "$QEMU_ARM64" ] && ZIELE="$ZIELE arm64"
 [ -n "$QEMU_RISCV64" ] && ZIELE="$ZIELE riscv64"
@@ -86,6 +98,10 @@ for t in $ZIELE; do
     [ "$rc" = 42 ] && ok "$t-nummer0-ist-das-echte-if (4 Auswertungen, 2 wahr)" || no "$t-nummer0" "rc=$rc, erwartet 42"
     if [ -s "p.$t.mcdc" ] && ! grep -aq '__lim' "p.$t.mcdc"; then ok "$t-mcdc-ohne-schrankenvergleich"; else no "$t-mcdc-ohne-schrankenvergleich" "$(strings "p.$t.mcdc" | head -3)"; fi
   else no "$t-bau" "$(grep -i error "p.$t.log" | head -1)"; fi
+  if "$LYXC" --std-path="$ROOT" --target="$t" --mcdc-laufzeit m.lyx -o "m.$t" >"m.$t.log" 2>&1; then
+    $Q "./m.$t" >/dev/null 2>&1; rc=$?
+    [ "$rc" = 21 ] && ok "$t-for-map-nur-das-echte-if" || no "$t-for-map" "rc=$rc, erwartet 21"
+  else no "$t-for-map-bau" "$(grep -i error "m.$t.log" | head -1)"; fi
   "$LYXC" --std-path="$ROOT" --target="$t" e.lyx -o "e.$t" >/dev/null 2>&1; $Q "./e.$t" >/dev/null 2>&1; rc=$?
   [ "$rc" = 3 ] && ok "$t-exhausted-laeuft" || no "$t-exhausted-laeuft" "rc=$rc"
   "$LYXC" --std-path="$ROOT" --target="$t" f.lyx -o "f.$t" >/dev/null 2>&1; $Q "./f.$t" >/dev/null 2>&1; rc=$?

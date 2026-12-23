@@ -169,6 +169,82 @@ for ziel in x86_64 arm64 riscv64; do
   done
 done
 
+# #3895: `obj.Methode` als closure-Wert auf x86-64 -- Argument (auch geerbt; vorher "Feld nicht
+# aufloesbar"), Deklaration, Zuweisung, Rueckgabe. arm64/riscv64 weisen JEDEN dieser Wege beim
+# Weiterleiter um (vorher: SIGSEGV im Erzeugnis).
+cat > "$TMP/mr.lyx" <<'LYX'
+type B = class { v: int64; fn get(x: int64): int64 { return self.v + x; } };
+type D = class extends B { w: int64; };
+fn ap(g: closure(int64): int64): int64 { return g(2); }
+fn main(): int64 {
+  var o: B := new B(); o.v := 40;
+  var d: D := new D(); d.v := 100;
+  PrintInt(ap(o.get)); PrintStr(" "); PrintInt(ap(d.get));
+  return 0;
+}
+LYX
+if (cd "$TMP" && "$LYXC" mr.lyx --std-path="$ROOT" -o mr > mr.log 2>&1); then
+  ist="$(timeout 20 "$TMP/mr")"; [ "$ist" = "42 102" ] || fail "Methodenreferenz als Argument: '$ist'"
+else fail "Methodenreferenz als Argument uebersetzt nicht: $(grep -im2 error "$TMP/mr.log")"; fi
+cat > "$TMP/mrv.lyx" <<'LYX'
+type B = class { v: int64; fn get(x: int64): int64 { return self.v + x; } fn ap(g: closure(int64): int64): int64 { return g(3); } };
+fn m(o: B): closure(int64): int64 { return o.get; }
+fn main(): int64 {
+  var o: B := new B(); o.v := 40;
+  var f: closure(int64): int64 := o.get; PrintInt(f(1)); PrintStr(" ");
+  f := o.get; PrintInt(f(2)); PrintStr(" ");
+  var r: closure(int64): int64 := m(o); PrintInt(r(3)); PrintStr(" ");
+  PrintInt(o.ap(o.get));
+  return 0;
+}
+LYX
+(cd "$TMP" && "$LYXC" mrv.lyx --std-path="$ROOT" -o mrv > mrv.log 2>&1) && ist="$(timeout 20 "$TMP/mrv")" && [ "$ist" = "41 42 43 43" ] \
+  || fail "Methodenreferenz als Wert: '${ist:-}' $(grep -im2 error "$TMP/mrv.log")"
+# arm64/riscv64: derselbe Weg ueber einen Weiterleiter (vorher SIGSEGV, dann abgewiesen).
+# mr2: Stelligkeit 7, f64, virtuell auf x86 = Methode des OBJEKTS.
+cat > "$TMP/mr2.lyx" <<'LYX'
+type B = class { k: int64;
+  fn v7(a: int64, b: int64, c: int64, d: int64, e: int64, f: int64, g: int64): int64 { return a*1000000+b*100000+c*10000+d*1000+e*100+f*10+g+self.k; }
+  fn leer(): int64 { return self.k; } };
+fn a7(g: closure(int64, int64, int64, int64, int64, int64, int64): int64): int64 { return g(1,2,3,4,5,6,7); }
+fn a0(g: closure(): int64): int64 { return g(); }
+fn main(): int64 { var b: B := new B(); b.k := 1; PrintInt(a7(b.v7)); PrintStr(" "); PrintInt(a0(b.leer)); return 0; }
+LYX
+(cd "$TMP" && "$LYXC" mr2.lyx --std-path="$ROOT" -o mr2 > mr2.log 2>&1) && [ "$(timeout 20 "$TMP/mr2")" = "1234568 1" ] \
+  || fail "x86 Methodenreferenz mit 7/0 Parametern: $(grep -im2 error "$TMP/mr2.log")"
+for t in arm64 riscv64; do
+  if [ $t = arm64 ]; then q="${QEMU_ARM64:-}"; else q="${QEMU_RISCV64:-}"; fi
+  [ -n "$q" ] || { echo "SKIP Methodenreferenz $t: qemu fehlt"; continue; }
+  for f in "mr:42 102" "mrv:41 42 43 43" "mr2:1234568 1"; do
+    n="${f%%:*}"
+    (cd "$TMP" && "$LYXC" $n.lyx --std-path="$ROOT" --target=$t -o ${n}_$t > ${n}_$t.log 2>&1) && ist="$(timeout 20 $q "$TMP/${n}_$t")" && [ "$ist" = "${f#*:}" ] \
+      || fail "$t Methodenreferenz $n: '${ist:-}' $(grep -im2 error "$TMP/${n}_$t.log")"
+    ist=""
+  done
+done
+printf 'type B = class { virtual fn get(x: int64): int64 { return x + 1; } };\ntype D = class extends B { override fn get(x: int64): int64 { return x + 100; } };\nfn ap(g: closure(int64): int64): int64 { return g(2); }\nfn main(): int64 { var b: B := new D(); PrintInt(ap(b.get)); return 0; }\n' > "$TMP/mrx.lyx"
+(cd "$TMP" && "$LYXC" mrx.lyx --std-path="$ROOT" -o mrx > mrx.log 2>&1) && [ "$(timeout 20 "$TMP/mrx")" = 102 ] \
+  || fail "virtuelle Methodenreferenz x86: nicht die Methode des Objekts"
+for t in arm64 riscv64; do
+  if (cd "$TMP" && "$LYXC" mrx.lyx --std-path="$ROOT" --target=$t -o mrx_$t > mrx_$t.log 2>&1); then fail "$t: virtuelle Methodenreferenz angenommen"
+  elif ! grep -q "virtuelle Methode" "$TMP/mrx_$t.log"; then fail "$t: andere Meldung: $(head -3 "$TMP/mrx_$t.log")"; fi
+done
+
+# #3895: was der Weiterleiter nicht kann, wird abgewiesen (vorher Muell bzw. SIGSEGV im Erzeugnis).
+printf 'type I = interface { fn get(x: int64): int64; };\ntype D = class implements I { fn get(x: int64): int64 { return x + 100; } };\nfn ap(g: closure(int64): int64): int64 { return g(2); }\nfn main(): int64 { var i: I := new D(); PrintInt(ap(i.get)); return 0; }\n' > "$TMP/mri.lyx"
+printf 'type B = class { fn get(x: int64): int64 { return x + 1; } };\nfn main(): int64 { var b: B := new B(); var f := b.get; PrintInt(f(2)); return 0; }\n' > "$TMP/mru.lyx"
+for t in arm64 riscv64; do
+  for f in "mri:ein Interface" "mru:ohne Typangabe"; do
+    n="${f%%:*}"
+    if (cd "$TMP" && "$LYXC" $n.lyx --std-path="$ROOT" --target=$t -o ${n}_$t > ${n}_$t.log 2>&1); then fail "$t: $n angenommen"
+    elif ! grep -q "${f#*:}" "$TMP/${n}_$t.log"; then fail "$t $n: andere Meldung: $(head -3 "$TMP/${n}_$t.log")"; fi
+  done
+done
+# virtuell, x86: closure-Variable und -Feld binden das Objekt; der Methodenzeiger bleibt statisch wie bisher.
+printf 'type B = class { virtual fn get(x: int64): int64 { return x + 1; } };\ntype D = class extends B { override fn get(x: int64): int64 { return x + 100; } };\ntype H = class { c: closure(int64): int64; };\nfn main(): int64 { var b: B := new D(); var h: H := new H(); var f: closure(int64): int64 := b.get; PrintInt(f(2)); PrintStr(" "); h.c := b.get; PrintInt(h.c(2)); PrintStr(" "); f := b.get; PrintInt(f(2)); PrintStr(" "); var z := b.get; PrintInt(z(2)); return 0; }\n' > "$TMP/mrc.lyx"
+(cd "$TMP" && "$LYXC" mrc.lyx --std-path="$ROOT" -o mrc > mrc.log 2>&1) && ist="$(timeout 20 "$TMP/mrc")" && [ "$ist" = "102 102 102 3" ] \
+  || fail "virtuelle Methodenreferenz als closure/Zeiger: '${ist:-}' $(grep -im2 error "$TMP/mrc.log")"
+
 # Speicher: 600000 Uebergaben blanker Funktionen duerfen nicht je einen Satz
 # belegen (ein Merkplatz je Stelle). Ohne ihn braucht der Lauf ueber 2 GB.
 cat > "$TMP/m.lyx" <<'LYX'

@@ -44,7 +44,9 @@ Ist die Liste voll, setzt das Programm die Überlaufmarke. Der Bericht meldet da
 `Zeilenliste voll`. Entscheidungen mit mehr als 31 Bedingungen erhalten keinen Block;
 der Übersetzer warnt.
 
-`arm64` und `riscv64` schreiben seit #3529 denselben Namensbereich wie x86-64.
+`arm64` und `riscv64` schreiben seit #3529 denselben Namensbereich wie x86-64. Die vom Übersetzer
+eingefügten Map-Helfer (`_lyx_map_*`) sind keine Entscheidungen des Programms und werden nicht
+vermessen (#3895).
 
 ## Zeilen
 

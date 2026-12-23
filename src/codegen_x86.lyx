@@ -1612,6 +1612,7 @@ pub type Codegen = class {
   // heisst "eingepackte Adresse". satzKontext = 1: der naechste Bezeichner
   // oder Aufruf in cg_genExpr soll einen Satz liefern (nicht auspacken).
   satzKontext:           int64;
+  mrStatisch:            int64;   // #3895: Methodenzeiger (nicht closure) binden statisch, wie bisher
   fnWertFnList:          int64;   // Funktionen mit Funktionstyp als Rueckgabe (CG_FW_SZ, cg_registerFnWertKandidat)
   fnWertFnCount:         int64;
   fnWertFnCap:           int64;
@@ -5396,6 +5397,7 @@ pub type Codegen = class {
   fn cg_istSatzWert(ni: int64): int64 {
     if (ni < 0) { return 0; }
     var k: int64 := self.cg_nkind(ni);
+    if (k == CGN_FIELD && self.cg_istMethodenwert(ni) != 0) { return 1; }   // #3895
     if (k == CGN_FIELD || k == CGN_INDEX) { return self.cg_istSatzPlatz(ni); }   // #3171
     if (k == CGN_IDENT) {
       if (self.satzLocalJe == 0) { return 0; }
@@ -14572,12 +14574,37 @@ pub type Codegen = class {
     return 1;
   }
 
+  // #3895: `obj.Methode` als WERT an beliebiger Stelle (Argument): wie cg_isMethodRefExpr,
+  // aber die Methode muss es geben -- sonst bleibt es bei der Meldung "Feld nicht aufloesbar".
+  fn cg_istMethodenwert(expr: int64): int64 {
+    if (self.cg_isMethodRefExpr(expr) == 0) { return 0; }
+    var ci: int64 := self.cg_objClassIdx(self.cg_nc0(expr));
+    if (self.cg_findMethodOwner(ci, self.cg_nsval(expr), self.cg_nslen(expr)) < 0) { return 0; }
+    return 1;
+  }
+
   // #1106: Wert fuer eine Variable vom `method(...)`-Typ erzeugen. Steht rechts
   // eine Methoden-Referenz, wird gebunden; steht dort ein bereits gebundener
   // fat pointer (Feld, andere Variable), wird schlicht geladen.
   fn cg_genMethodTypedValue(rhs: int64) {
     if (self.cg_isMethodRefExpr(rhs) != 0) { self.cg_genMethodRef(rhs); }
     else { self.cg_genExpr(rhs); }
+  }
+
+  // #3895: VMT-Platz von `name` in der Klasse ci, -1 = statisch gebunden (auch ein Platz, den
+  // nur ein Interface-Selektor belegt, cg_istNurSelektor).
+  fn cg_vmtSlotVon(ci: int64, name: pchar, nameLen: int64): int64 {
+    if (ci < 0 || self.cg_istNurSelektor(ci, name, nameLen) != 0) { return 0 - 1; }
+    var cb: int64 := self.classLayouts + ci * CG_CLASS_SZ;
+    var n: int64 := peek64(cb + CG_CLASS_OFF_VMTSLOTS);
+    var lst: int64 := peek64(cb + CG_CLASS_OFF_VMTLIST);
+    var i: int64 := 0;
+    while (i < n) {
+      var e: int64 := lst + i * CG_VMTMETH_SZ;
+      if (self.cg_seq(peek64(e) as pchar, peek64(e + CG_VMTMETH_OFF_NAMELEN), name, nameLen) != 0) { return i; }
+      i += 1;
+    }
+    return 0 - 1;
   }
 
   // B2: method-Referenz `obj.Method` (ungerufen) → heap-fat-pointer {code, data} (16B); rax = ptr.
@@ -14587,6 +14614,14 @@ pub type Codegen = class {
     var mName: pchar := self.cg_nsval(rhs);
     var mLen:  int64 := self.cg_nslen(rhs);
     var rcls:  int64 := self.cg_objClassIdx(rObj);
+    var rcls0: int64 := rcls;
+    var statisch: int64 := self.mrStatisch;
+    self.mrStatisch := 0;
+    // #3895: eine geerbte Methode traegt den Namen der Klasse, die sie erklaert.
+    if (rcls >= 0) {
+      var eig: int64 := self.cg_findMethodOwner(rcls, mName, mLen);
+      if (eig >= 0) { rcls := eig; }
+    }
     // 16B-Speicher via anon-mmap(4096) (wie new) → rax = p
     self.cg_movRaxImm(0);    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC7); // mov rdi,rax
     self.cg_movRaxImm(4096); self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC6); // mov rsi,rax
@@ -14623,6 +14658,15 @@ pub type Codegen = class {
     self.cg_genExpr(rObj);                                                    // rax = data
     self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x1C); self.cg_e8(0x24);  // mov rbx,[rsp] (p)
     self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x43); self.cg_e8(0x08);  // mov [rbx+8], rax
+    // #3895: virtuelle Methode -- die Adresse steht in der VMT des OBJEKTS, nicht bei der
+    // statischen Klasse (vorher rief `var b: B := new D(); b.get` still B_get).
+    var vs: int64 := self.cg_vmtSlotVon(rcls0, mName, mLen);
+    if (vs >= 0 && statisch == 0) {
+      self.cg_emitNullPruefung(0xC0);
+      self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x00);                    // mov rax,[rax]      (VMT)
+      self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x80); self.cg_e32(vs * 8);   // mov rax,[rax+slot]
+      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x03);                    // mov [rbx], rax
+    }
     self.cg_popRax();                                                         // rax = p (fat ptr)
   }
 
@@ -19760,6 +19804,7 @@ pub type Codegen = class {
     var obj: int64 := self.cg_nc0(ni);
     var fieldName: pchar := self.cg_nsval(ni);
     var fieldLen:  int64 := self.cg_nslen(ni);
+    if (self.cg_istMethodenwert(ni) != 0) { self.cg_genMethodRef(ni); return; }   // #3895
     self.cg_genExpr(obj);
     obj := self.cg_ohneNN(obj);   // #2830: ab hier nur noch Einordnung
     // #3237: `a.len` auf `parallel Array<T>` = len(a). Die Elementzahl steht bei
@@ -30679,7 +30724,9 @@ pub type Codegen = class {
           declIsMethodType := 1;
         }
         if (declIsMethodType != 0) {
+          self.mrStatisch := 1;
           self.cg_genMethodTypedValue(init);
+          self.mrStatisch := 0;
         } else {
           // #2133: ein Satz bleibt ein Satz (nicht auspacken).
           if (vdSatz == 2) { self.satzKontext := 1; }
@@ -31122,7 +31169,7 @@ pub type Codegen = class {
             && self.cg_nkind(self.cg_nc1(rhs)) == CGN_IDENT) {
           self.simdZielOff := self.cg_findLocal(self.cg_nsval(lhs), self.cg_nslen(lhs));
         }
-        if (asgIsMth != 0) { self.cg_genMethodTypedValue(rhs); }
+        if (asgIsMth != 0) { self.mrStatisch := 1; self.cg_genMethodTypedValue(rhs); self.mrStatisch := 0; }
         else if (asgSatz != 0 && self.cg_isMethodRefExpr(rhs) != 0) { self.cg_genMethodTypedValue(rhs); }
         else if (asgSatz != 0) { self.cg_genAlsSatz(rhs); }
         else { self.cg_genExpr(rhs); }
@@ -31249,6 +31296,7 @@ pub type Codegen = class {
           else { self.cg_genAlsSatz(rhs); }
         } else if (classIdx >= 0 && self.cg_nkind(rhs) == CGN_FIELD
             && self.cg_fieldIsMethodType(classIdx, fieldName, fieldLen) != 0) {
+          self.mrStatisch := 1;
           self.cg_genMethodRef(rhs);
         } else {
           self.cg_genExpr(rhs);
@@ -33111,6 +33159,15 @@ pub type Codegen = class {
   // damit Rekursion und Schleifenabwicklung sauber bleiben.
   // ------------------------------------------------------------------
 
+  // #3895: steht die laufende Funktion in den Map-Helfern `_lyx_map_*`? Deren `if`s sind keine
+  // Entscheidungen des Programms. Dieselbe Frage wie ir_lower._mcInLaufzeit -- die beiden
+  // muessen uebereinstimmen.
+  fn cg_mcdcInHelfer(): int64 {
+    if (self.mcdcFnNi < 0 || self.cg_nslen(self.mcdcFnNi) < 9) { return 0; }
+    if (self.cg_seq(self.cg_nsval(self.mcdcFnNi), 9, "_lyx_map_"c, 9)) { return 1; }
+    return 0;
+  }
+
   // Anzahl der Bedingungsblaetter eines Ausdrucks (&& und || zerlegen, alles andere ist ein Blatt).
   fn cg_mcdcLeaves(n: int64): int64 {
     if (self.cg_nkind(n) == CGN_BINOP && (self.cg_nival(n) == CGT_AND || self.cg_nival(n) == CGT_OR)) {
@@ -33480,6 +33537,8 @@ pub type Codegen = class {
     }
     // #3842: ein vom Parser erzeugtes if (IF_SYNTH, Schranke/exhausted) ist keine Entscheidung.
     var mcZaehlt: int64 := ((self.mcdcOn != 0) as int64) * ((self.cg_nival(ni) != 3842) as int64);
+    // #3895: die vom Compiler eingefuegten Map-Helfer (std/mapops) sind nicht Programm.
+    if (mcZaehlt != 0 && self.cg_mcdcInHelfer() != 0) { mcZaehlt := 0; }
     if (mcZaehlt != 0) {   // #2943 Teil 2: Paarabdeckung bis 8 Bedingungen (Bitmap 2^(2n+1) Bit)
       var nBed: int64 := self.cg_mcdcLeaves(condNi);
       if (nBed <= 31) { self.cg_genIfMcdc(ni); return; }   // Zeilenbits 2n+1 <= 63

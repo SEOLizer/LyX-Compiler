@@ -1047,7 +1047,9 @@ ClosureType         = "closure" "(" [ FnPtrParams ] ")" [ ":" Type ] ;
    dynamisches Array, Array als Feld, Modulvariable, Typalias, `extern fn`,
    Parameter eines Lambdas oder einer generischen Funktion, Methoden
    importierter Klassen, die Funktion selbst als Wert. Eine Methodenreferenz
-   in Feld/Element gibt es nur auf x86-64.
+   (`obj.Methode`) als closure-Wert -- Deklaration, Zuweisung, Feld, Element,
+   Argument, Rueckgabe -- bindet auf x86-64 virtuelle Methoden ueber die VMT des
+   Objekts; arm64/riscv64 nehmen nur nicht-virtuelle Methoden eigener Klassen (#3895).
 
    LEBENSDAUER: die Umgebung liegt auf dem Heap, sie ueberlebt die Funktion,
    die sie angelegt hat. Niemand gibt sie frei. EINFANGEN bleibt by value. *)
