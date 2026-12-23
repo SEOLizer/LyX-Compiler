@@ -25,7 +25,7 @@ weist() {
 # geht <name> <erwarteter rc> <quelle>
 geht() {
   printf '%s\n' "$3" > "$TMP/g.lyx"
-  "$LYXC" "$TMP/g.lyx" --std-path="$ROOT" -o "$TMP/g.out" > "$TMP/log" 2>&1 || { no "$1" "$(grep -i error "$TMP/log")"; return; }
+  "$LYXC" "$TMP/g.lyx" --std-path="$ROOT" -I "$TMP" -o "$TMP/g.out" > "$TMP/log" 2>&1 || { no "$1" "$(grep -i error "$TMP/log")"; return; }
   "$TMP/g.out"; local rc=$?
   [ $rc -eq "$2" ] && ok "$1" || no "$1" "rc=$rc statt $2"
 }
@@ -91,6 +91,20 @@ weist "--lint-only"               "NUM005" "$Q" --lint-only
 weist "--compile-unit"            "NUM005" "unit f;"$'\n'"pub $ACC $P $F" --compile-unit
 printf 'unit nu;\n%s\n%s\npub %s\n' "$ACC" "$P" "${F/fn d/fn d}" > "$TMP/nu.lyx"
 weist "importierte Unit"          "NUM005" "import nu;"$'\n'"$MAIN"
+
+# #3814: ein IMPORTIERTER Typ `num` meint diesen; ohne ihn bleibt NUM001 (auch in einer Unit).
+printf 'unit nty;\npub type num = struct { v: int64; };\n' > "$TMP/nty.lyx"
+geht "importierter Typ num" 7 'import nty;
+fn f(a: num): int64 { return a.v; }
+fn main(): int64 { var n: num; n.v := 7; return f(n); }'
+weist "Import ohne Typ num: lokal" "NUM001" 'import std.io;
+fn main(): int64 { var n: num; return 0; }'
+weist "Import ohne Typ num: Signatur" "NUM005" 'import std.io;
+fn f(a: num): int64 { return 0; }
+fn main(): int64 { return 0; }'
+printf 'unit nb;\nimport std.io;\npub fn g(): int64 { var n: num; return 1; }\n' > "$TMP/nb.lyx"
+weist "num in importierter Unit ohne Typ" "NUM001" 'import nb;
+fn main(): int64 { return g(); }'
 
 # Altcode: num und fixed bleiben Namen.
 geht "num/fixed als Namen" 12 'type S = struct { num: int64; fixed: int64; };
