@@ -20481,6 +20481,78 @@ pub type Codegen = class {
       self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0xEB); self.cg_e8(0x02); self.cg_e8(0x31); self.cg_e8(0xC0);
   }
 
+  // #3810: Hat der freie Aufruf ein Feld-Argument, das sema zur Kopie markiert hat
+  // (iVal Bit 8.. = Elementzahl)? Schon unter emTab = schon in Arbeit.
+  fn cg_hatFeldKopie(ni: int64): int64 {
+    var a: int64 := self.cg_nc0(ni);
+    while (a >= 0) {
+      if (self.cg_nkind(a) == CGN_FIELD && (self.cg_nival(a) >> 8) > 0) {
+        var e: int64 := self.emN - 1;
+        while (e >= 0) { if (peek64(self.emTab + e * 16) == a) { return 0; } e -= 1; }
+        return 1;
+      }
+      a := self.cg_nnext(a);
+    }
+    return 0;
+  }
+
+  // #3810: je markiertem Feld ein {cap,len}-Block im Rahmen; hinein, Aufruf (der
+  // Feldknoten liefert ueber emTab die Blockadresse), zurueck. rax/rdx bleiben.
+  fn cg_genAufrufMitFeldKopie(ni: int64) {
+    var emVor: int64 := self.emN;
+    var offs: int64 := alloc(64 * 16);
+    var n: int64 := 0;
+    var a: int64 := self.cg_nc0(ni);
+    while (a >= 0 && n < 64) {
+      if (self.cg_nkind(a) == CGN_FIELD && (self.cg_nival(a) >> 8) > 0) {
+        var cnt: int64 := self.cg_nival(a) >> 8;
+        var off: int64 := self.cg_reserveFrame(16 + cnt * 8);
+        poke64(offs + n * 16, a); poke64(offs + n * 16 + 8, off);
+        n += 1;
+        self.cg_movRaxImm(cnt);
+        self.cg_storeRax(off); self.cg_storeRax(off + 8);
+        self.cg_emitInlineArrayAddr(a);
+        self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC6);                       // mov rsi, rax
+        self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0xBD); self.cg_e32(off + 16); // lea rdi, [rbp+off+16]
+        self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC1); self.cg_e32(cnt);      // mov rcx, cnt
+        self.cg_e8(0xFC); self.cg_e8(0xF3); self.cg_e8(0x48); self.cg_e8(0xA5);      // cld; rep movsq
+      }
+      a := self.cg_nnext(a);
+    }
+    // Die Blockadresse je Argument in einen eigenen Slot: emTab laedt von dort.
+    var i: int64 := 0;
+    while (i < n) {
+      var slot: int64 := self.cg_reserveFrame(8);
+      self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x85); self.cg_e32(peek64(offs + i * 16 + 8));  // lea rax, [rbp+off]
+      self.cg_storeRax(slot);
+      if (self.emTab == 0) { self.emTab := alloc(16 * 16); }
+      if (self.emN >= 16) {
+        EPrintStrLn("error: codegen: mehr als 16 Feld-Kopien verschachtelt (#3810)"c);
+        exit(1);
+      }
+      poke64(self.emTab + self.emN * 16, peek64(offs + i * 16));
+      poke64(self.emTab + self.emN * 16 + 8, slot);
+      self.emN += 1;
+      i += 1;
+    }
+    self.cg_genExpr(ni);
+    self.cg_pushRax();
+    self.cg_e8(0x52);   // push rdx (Fehlerwert / zweiter Rueckgabewert)
+    i := 0;
+    while (i < n) {
+      self.cg_emitInlineArrayAddr(peek64(offs + i * 16));
+      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC7);                                  // mov rdi, rax
+      self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0xB5); self.cg_e32(peek64(offs + i * 16 + 8) + 16); // lea rsi, [rbp+off+16]
+      self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC1); self.cg_e32(self.cg_nival(peek64(offs + i * 16)) >> 8);
+      self.cg_e8(0xFC); self.cg_e8(0xF3); self.cg_e8(0x48); self.cg_e8(0xA5);
+      i += 1;
+    }
+    self.cg_e8(0x5A);   // pop rdx
+    self.cg_popRax();
+    self.emN := emVor;
+    free(offs, 64 * 16);
+  }
+
   fn cg_genExpr(ni: int64) {
     if (ni < 0) { self.cg_zeroRax(); return; }
     if (self.emN > 0) {   // #3515: schon ausgewertet
@@ -20489,6 +20561,10 @@ pub type Codegen = class {
         if (peek64(self.emTab + em * 16) == ni) { self.cg_loadRax(peek64(self.emTab + em * 16 + 8)); return; }
         em -= 1;
       }
+    }
+    if (self.cg_nkind(ni) == CGN_CALL && (self.cg_nival(ni) & 255) == 0 && self.cg_hatFeldKopie(ni) != 0) {
+      self.cg_genAufrufMitFeldKopie(ni);   // #3810
+      return;
     }
     // #1030: Beim Emittieren eines aufgeschobenen Aufrufs liefern die
     // Argumentknoten den bei der Vormerkung gesicherten Wert.

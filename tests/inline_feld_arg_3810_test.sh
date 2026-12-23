@@ -3,7 +3,8 @@
 # Argument fuer einen Array-Parameter. Der Parameter erwartet den {cap,len}-Kopf eines
 # eigenen Arrays; das Feld hat keinen. Vorher: feste Form (`int64[4]`, `[4]int64`)
 # uebersetzte und endete mit SIGSEGV (rc 139); `array<T>` wurde schon abgewiesen.
-# Feste Felder werden laut abgewiesen (auch als Methodenargument, vorher SIGSEGV).
+# Ein festes Feld geht an einen Parameter T[N] als Kopie hin und zurueck (Wert gemessen, alle Ziele);
+# abgewiesen bleibt, was die Kopie nicht traegt (Ablage des Parameters, Methode, andere Form).
 # Ein `array<T>`-/`T[]`-Feld traegt einen Kopf und geht durch (Wert gemessen).
 set -uo pipefail
 ulimit -c 0
@@ -18,8 +19,6 @@ nein() {
   "$LYXC" "$TMP/$1.lyx" -o "$TMP/$1" >/dev/null 2>"$TMP/$1.err"; rc=$?
   if [ $rc -ne 0 ] && grep -q "Feld als Argument fuer einen Array-Parameter" "$TMP/$1.err"; then echo "PASS $2 abgewiesen"; else echo "FAIL $2: rc=$rc $(grep -m1 -i error "$TMP/$1.err")"; FAIL=1; fi
 }
-nein f1 'int64[4]'
-nein f2 '[4]int64'
 nein f3 'array<int64>'
 printf 'fn sum(x: int64[4]): int64 { return x[0] + x[1]; }\nfn main(): int64 { var a: int64[4]; a[0] := 1; a[1] := 2; PrintInt(sum(a)); return 0; }\n' > "$TMP/ok.lyx"
 "$LYXC" "$TMP/ok.lyx" -o "$TMP/ok" >/dev/null 2>&1 || { echo "FAIL lokales Array: uebersetzt nicht"; FAIL=1; }
@@ -57,4 +56,49 @@ fn main(): int64 { var h: H; return f(h.a); }' '#3796'
 printf 'import fb;\nfn main(): int64 { var h: HI; push(h.a, 1); push(h.a, 2); var a: int64[4]; a[0] := 5; return sd(h.a) * 10 + s4(a); }\n' > "$TMP/imp.lyx"
 "$LYXC" "$TMP/imp.lyx" -I "$TMP" -o "$TMP/imp" >"$TMP/imp.err" 2>&1; "$TMP/imp"; rc=$?
 if [ $rc = 25 ]; then echo "PASS importiertes array<T>-Feld"; else echo "FAIL importiertes array<T>-Feld rc=$rc $(grep -m1 error "$TMP/imp.err")"; FAIL=1; fi
+# Uebergabe: Wert, Rueckschreiben (auch ueber eine weitere Funktion, verschachteltes Struct, self,
+# f64, pchar), Schleife (kein Stapel-/Speicherzuwachs).
+cat > "$TMP/ue.lyx" <<'LYX'
+type In = struct { a: int64[4]; };
+type H = struct { n: int64; a: [4]int64; i: In; f: f64[2]; s: pchar[2]; };
+fn sum(x: int64[4]): int64 { return x[0] + x[1] + x[2] + x[3] + len(x) * 1000; }
+fn setz(x: [4]int64) { x[0] := 9; x[3] := x[1] + 40; }
+fn weiter(x: int64[4]) { setz(x); }
+fn sf(x: f64[2]) { x[1] := x[0] + 0.5; }
+fn ss(x: pchar[2]) { x[1] := x[0]; }
+fn id(n: int64): int64 { return n; }
+fn ret(h: H): int64 { return sum(h.a); }
+type C = class { a: int64[4]; fn g(): int64 { setz(self.a); return sum(self.a); } };
+fn main(): int64 {
+  var h: H; h.a[0] := 1; h.a[1] := 2; h.a[2] := 3; h.a[3] := 4; h.i.a[1] := 5; h.f[0] := 2.0; h.s[0] := "ja"c;
+  PrintInt(sum(h.a)); PrintLn(""c);
+  weiter(h.a); PrintInt(h.a[0] * 100 + h.a[3]); PrintLn(""c);
+  setz(h.i.a); PrintInt(h.i.a[0] * 100 + h.i.a[3]); PrintLn(""c);
+  sf(h.f); PrintFloat(h.f[1]); PrintLn(""c); ss(h.s); PrintLn(h.s[1]);
+  PrintInt(id(sum(h.a)) + ret(h)); PrintLn(""c);
+  var c: C := new C(); PrintInt(c.g()); PrintLn(""c);
+  var i: int64 := 0; while (i < 200000) { setz(h.a); i += 1; } PrintInt(h.a[3]); PrintLn(""c);
+  return 0;
+}
+LYX
+. "$ROOT/tests/lib/qemu.sh"
+ERW="$(printf '4010\n942\n945\n2.500000\nja\n8112\n4049\n42')"
+for z in "x86_64 -" "arm64 ${QEMU_ARM64:-false}" "riscv64 ${QEMU_RISCV64:-false}"; do
+  set -- $z; [ "$2" = - ] && q="" || q="$2"
+  [ -n "$q" ] && ! command -v "$q" >/dev/null 2>&1 && { echo "SKIP $1"; continue; }
+  if "$LYXC" "$TMP/ue.lyx" --target=$1 -o "$TMP/ue" >"$TMP/ue.err" 2>&1; then
+    if [ -z "$q" ]; then got="$(ulimit -v 200000; "$TMP/ue" 2>&1)"; else got="$($q "$TMP/ue" 2>&1)"; fi
+    if [ "$got" = "$ERW" ]; then echo "PASS $1 Uebergabe festes Feld"; else echo "FAIL $1 Uebergabe: $(echo "$got" | tr '\n' ' ')"; FAIL=1; fi
+  else echo "FAIL $1 Uebergabe baut nicht: $(grep -m1 error "$TMP/ue.err")"; FAIL=1; fi
+done
+# Abgewiesen: Parameter wird behalten (Modulvariable, return, push, Feld), Objekt global oder doppelt.
+ab() { printf '%s\n' "type H = struct { a: int64[4]; };" "$2" > "$TMP/$1.lyx"
+  if "$LYXC" "$TMP/$1.lyx" -o "$TMP/$1" >"$TMP/$1.err" 2>&1; then echo "FAIL $1 angenommen"; FAIL=1
+  elif grep -q "Feld als Argument" "$TMP/$1.err"; then echo "PASS $1 abgewiesen"; else echo "FAIL $1: $(grep -m1 error "$TMP/$1.err")"; FAIL=1; fi; }
+ab global 'var g: int64[4]; fn f(x: int64[4]) { g := x; } fn main(): int64 { var h: H; f(h.a); return 0; }'
+ab zurueck 'fn f(x: int64[4]): int64[4] { return x; } fn main(): int64 { var h: H; var y: int64[4] := f(h.a); return 0; }'
+ab liste 'fn f(x: int64[4]) { var l: array<int64[4]>; push(l, x); } fn main(): int64 { var h: H; f(h.a); return 0; }'
+ab gobj 'var gh: H; fn f(x: int64[4]) { x[0] := 1; } fn main(): int64 { f(gh.a); return 0; }'
+ab doppelt 'fn f(x: int64[4], y: int64[4]) { x[0] := y[0]; } fn main(): int64 { var h: H; f(h.a, h.a); return 0; }'
+ab objekt 'fn f(x: int64[4], h: H) { x[0] := 1; } fn main(): int64 { var h: H; f(h.a, h); return 0; }'
 exit $FAIL

@@ -1997,6 +1997,7 @@ pub type IRLower = class {
   irAliasRuf:   int64;   // #3442/#3479: Importlisten-Eintrag+1, solange ein Namensraum-Aufruf die Vorgaben sucht
   irExGleitMask: int64;   // #3793: fn(...)-Parameter, deren C-Typ Gleitkomma/Struct nennt
   irExFnMask:   int64;   // #3552: fn(...)-Parameter (Bit i) des gerade aufgebauten extern-Aufrufs; _irArgsLegen liest und leert sie
+  irFkTab: int64; irFkN: int64;   // #3810
   // Die privaten Funktionsnamen dieser Unit (je 16 B: Zeiger, Laenge), einmal
   // je Modul gebaut — sonst liefe jede Aufrufstelle die Deklarationskette ab,
   // und der IR-Weg ist bei grossen Units ohnehin langsam (#2023).
@@ -3645,6 +3646,11 @@ self.irAliasRuf := 0;
     // Invalid node
     if (expr < 0) { 
       return self.allocTemp();  // Allocate temp anyway for safety
+    }
+    var fk: int64 := self.irFkN - 1;   // #3810: Feld-Argument -> Block-Kopie
+    while fk >= 0 {
+      if peek64(self.irFkTab + fk * 16) == expr { return peek64(self.irFkTab + fk * 16 + 8); }
+      fk -= 1;
     }
     if (_irDfN > 0 && _irDfReplay != 0) {   // #3549: Argument eines angemeldeten defer -> sein Anmeldewert
       var dfi: int64 := _irDfN - 1;
@@ -6469,7 +6475,59 @@ self.irAliasRuf := 0;
     return self._f16SchreibenW(x);
   }
 
+  // #3810: freier Aufruf mit Feld-Argument, das sema zur Kopie markiert hat (iVal Bit 8.. =
+  // Elementzahl): je Feld ein {cap,len}-Block, hinein, Aufruf, zurueck, frei.
+  // Dieselbe Folge wie cg_genAufrufMitFeldKopie (x86).
   fn lowerCall(expr: int64): int64 {
+    if (self.nodeIVal(expr) & 255) != 0 { return self.lowerCallKern(expr); }
+    var vor: int64 := self.irFkN;
+    var a: int64 := self.nodeC0(expr);
+    while a >= 0 {
+      if self.nodeKind(a) == NK_FIELD && (self.nodeIVal(a) >> 8) > 0 {
+        var cnt: int64 := self.nodeIVal(a) >> 8;
+        var feld: int64 := self.lowerExpr(a);
+        var p: int64 := self._objAlloc(16 + cnt * 8);
+        var cT: int64 := self._konst(cnt);
+        self.irAddInstrDirect(IRO_STORE_IDX, self._konst(0), cT, p, 0);
+        self.irAddInstrDirect(IRO_STORE_IDX, self._konst(1), cT, p, 0);
+        var i: int64 := 0;
+        while i < cnt {
+          var v: int64 := self.allocTemp();
+          self.irAddInstrDirect(IRO_LOAD_IDX, v, feld, self._konst(i), 0);
+          self.irAddInstrDirect(IRO_STORE_IDX, self._konst(2 + i), v, p, 0);
+          i += 1;
+        }
+        if self.irFkTab == 0 { self.irFkTab := alloc(16 * 16); }
+        if self.irFkN >= 16 { EPrintStrLn("error: mehr als 16 Feld-Kopien verschachtelt (#3810)"c); exit(1); }
+        poke64(self.irFkTab + self.irFkN * 16, a);
+        poke64(self.irFkTab + self.irFkN * 16 + 8, p);
+        self.irFkN += 1;
+      }
+      a := self.nodeNext(a);
+    }
+    var res: int64 := self.lowerCallKern(expr);
+    var k: int64 := self.irFkN - 1;
+    var ende: int64 := self.irFkN;
+    self.irFkN := vor;   // ab hier liefert lowerExpr wieder die Feldadresse
+    while k >= vor {
+      var fa: int64 := peek64(self.irFkTab + k * 16);
+      var blk: int64 := peek64(self.irFkTab + k * 16 + 8);
+      var cnt2: int64 := self.nodeIVal(fa) >> 8;
+      var ziel: int64 := self.lowerExpr(fa);
+      var j: int64 := 0;
+      while j < cnt2 {
+        var w: int64 := self.allocTemp();
+        self.irAddInstrDirect(IRO_LOAD_IDX, w, blk, self._konst(2 + j), 0);
+        self.irAddInstrDirect(IRO_STORE_IDX, self._konst(j), w, ziel, 0);
+        j += 1;
+      }
+      self._objFrei(blk, (16 + cnt2 * 8 + 15) / 16 * 16);
+      k -= 1;
+    }
+    return res;
+  }
+
+  fn lowerCallKern(expr: int64): int64 {
     if ((self.nodeIVal(expr) & 255) == 7) { return self._irEnumNeu(expr); }   // #3164
     if (self.nodeIVal(expr) >= 4 && self.nodeIVal(expr) <= 6) { return self._setOp(expr, self.nodeIVal(expr)); }   // #2825
     self._clArgsPruefen(expr);   // #2108/#1249: einfangendes Lambda als Argument
