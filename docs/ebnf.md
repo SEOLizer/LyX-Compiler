@@ -934,7 +934,7 @@ FixedArrayType      = "[" ConstExpr "]" Type
                     | Type "[" ConstExpr "]" ;
 
 (* SPEICHERLAYOUT (#3811). Hinter dem {cap,len}-Kopf (16 Byte) liegen die
-   Elemente von `int8`/`uint8`/`char` im Abstand 1, `int16`/`uint16` 2,
+   Elemente von `int8`/`uint8`/`char` im Abstand 1, `int16`/`uint16`/`f16`/`bf16` 2,
    `int32`/`uint32`/`f32` 4 Byte; alle anderen Elemente (auch `bool`, Enum,
    Bereichstyp, Typalias aus einer importierten Unit) im Abstand 8. Beim
    Speichern wird auf die Breite gekuerzt.
@@ -2507,10 +2507,14 @@ Variablenname bleibt gueltig. Der Typ ist ein *Ablageformat*:
 - **`^f16` / `^bf16`** (#3859): `p^` liest zwei Byte und weitet auf double,
   `p^ := v` rundet wie beim Feld und schreibt zwei Byte. `@x` auf ein f16-Local
   bleibt abgewiesen (dessen Platz ist ein 8-Byte-double).
-- **Abgewiesen** (Meldung nennt #2887, gemessen): f16/bf16 als Element von
-  `array<T>`, `T[]`, `T[N]`, `[N]T`, Map, Set, RingBuffer und `^T[N]`, sowie in
-  einer `extern`-Signatur; `parallel Array` kennt nur seine eigenen Elementarten.
-  Dort gaebe es acht statt zwei Byte je Element bzw. keine C-Aufrufkonvention.
+- **`T[]`, `[N]T`, `array<T>`** (#3859) als Variable, Parameter, Rueckgabe und
+  dynamisches Feld: zwei Byte je Element, gerundet beim Ablegen, geweitet beim
+  Lesen. `f16[]`, `bf16[]` und `int16[]` mischen sich nicht. Nur im
+  Hauptprogramm (wie jedes schmale Array, siehe 5).
+- **Abgewiesen** (gemessen): f16/bf16 als Element von `Array<T>`, Map, Set,
+  RingBuffer, `Ansicht<T>`, `^T[N]`, als festes Array-FELD (`[N]f16` im Struct
+  oder in der Klasse) und in einer `extern`-Signatur. `Inspect` eines
+  f16-Arrays gibt es nur auf x86-64.
   Als Typargument einer generischen Funktion (`id<f16>(x)`) uebersetzt es und
   verhaelt sich wie ein Local (double); das ist nicht einzeln gemessen.
 - Gemessen: x86-64 nativ, arm64 und riscv64 unter qemu, wasm32 unter node

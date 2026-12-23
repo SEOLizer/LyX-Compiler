@@ -190,6 +190,21 @@ cat > "$TMP/frei.erw" <<'ERWEOF'
 9000
 ERWEOF
 
+# #3859: f16/bf16 als Elemente: zwei Byte, Rundung wie in Python (0.1 -> 11878, bf16 1.01 -> 16257).
+cat > "$TMP/f16.lyx" <<'LYXEOF'
+fn w_(v: f64) { PrintInt((v * 1000000.0) as int64); PrintStr(" "c); }
+fn pw(p: int64, i: int64) { PrintInt(peek16(p + 16 + i * 2) & 65535); PrintStr(" "c); }
+fn main(): int64 {
+  var a: f16[3]; a[0] := 1.0; a[1] := 0.1; pw(a as int64, 1); w_(a[1]);
+  var l: f16[] := [1.5, 2]; push(l, 3); push(l, 0.1); w_(l[3]); pw(l as int64, 3); w_(pop(l));
+  var b: bf16[2] := [1.01, -2]; w_(b[0]); w_(b[1]); pw(b as int64, 0);
+  PrintStr("\n"c); return 0;
+}
+LYXEOF
+cat > "$TMP/f16.erw" <<'ERWEOF'
+11878 99975 99975 11878 99975 1007812 -2000000 16257 
+ERWEOF
+
 # $1 Programm, $2 Ziel
 lauf() {
   local n="$1" z="$2" run="" opt=()
@@ -212,6 +227,7 @@ lauf() {
 }
 
 for z in x86_64 arm64 riscv linux-i386 linux-arm32 wasm32; do lauf il $z; lauf zeiger $z; done
+for z in x86_64 arm64 riscv wasm32; do lauf f16 $z; done
 lauf frei x86_64   # ulimit -v 4000000: ein Rest je Aufruf sprengt ihn
 # misc (2D, [N]T, Ansicht, dispose): i386/arm32 ohne IRO_FREE, darum nur 64 Bit und wasm.
 for z in x86_64 arm64 riscv wasm32; do lauf misc $z; done

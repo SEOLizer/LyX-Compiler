@@ -14,7 +14,7 @@
 # Erwartung: eine unabhaengige Rechnung in Python (struct 'e' fuer f16, ganzzahlige
 # Rundung nach gerade fuer bf16; Weg double -> f32 -> 16 Bit wie die Builtins).
 # Ziele: x86-64 nativ (eigener Codeblock), arm64 und riscv64 unter qemu (IR-Weg).
-# Beidseitig: abgewiesen wird f16/bf16 als Behaelterelement und in
+# Beidseitig: abgewiesen wird f16/bf16 als Element von Map, ^T[N], Array-FELD und in
 # einer extern-Signatur; ein Bezeichner `f16` bleibt gueltig.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/tests/lib/qemu.sh"
@@ -148,15 +148,14 @@ abgewiesen() { # marke, quelltext
   out=$("$LYXC" "$TMP/n.lyx" --std-path="$ROOT" -o "$TMP/n.out" 2>&1); rc=$?
   if [ "$rc" -ne 0 ] && echo "$out" | grep -q '#2887'; then ok "typ.abweisung.$1"; else no "typ.abweisung.$1 (rc=$rc)"; echo "$out" | sed -n 1,3p; fi
 }
-abgewiesen array 'fn main(): int64 { var a: array<f16>; return 0; }'
 abgewiesen feldfest 'struct S { v: [4]bf16; } fn main(): int64 { return 0; }'
-abgewiesen zeigerfeld 'fn main(): int64 { var p: ^bf16[4]; return 0; }'
 # #3859: ^f16 ist umgesetzt; ein Muster (int64) und die Adresse eines 8-Byte-Locals nicht.
 nicht() { # marke, erwartete Meldung, Rumpf
   printf 'fn main(): int64 { %s return 0; }\n' "$3" > "$TMP/n.lyx"
   out=$("$LYXC" "$TMP/n.lyx" --std-path="$ROOT" -o "$TMP/n.out" 2>&1); rc=$?
   if [ "$rc" -ne 0 ] && echo "$out" | grep -qF "$2"; then ok "typ.abweisung.$1"; else no "typ.abweisung.$1 (rc=$rc)"; echo "$out" | sed -n 1,3p; fi
 }
+nicht zeigerfeld '(#2813)' 'var p: ^bf16[4] := null;'
 nicht zeigermuster 'f16 erwartet' 'var p: ^f16 := null; p^ := f32_to_f16(1.0);'
 nicht zeigerlocal 'schmalen Skalar' 'var h: f16 := 1.0; var p: ^f16 := @h;'
 abgewiesen map 'fn main(): int64 { var m: Map<int64, bf16>; return 0; }'
