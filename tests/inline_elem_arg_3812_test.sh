@@ -47,5 +47,20 @@ for z in "arm64 ${QEMU_ARM64:-false}" "riscv64 ${QEMU_RISCV64:-false}"; do
     out="$("$2" "$TMP/gz" 2>&1)"; [ "$out" = 9999 ] && ok "$1 Lesen/Aendern/Kopieren" || no "$1 gut: $out"
   else no "$1 gut abgewiesen: $(grep -m1 error "$TMP/gz.log")"; fi
 done
+# `var z: K := h.arr[i]` kopiert auch bei FELD-Arrays (vorher Alias ins Array, obwohl die Meldung
+# diese Form empfiehlt): Feld eines Structs und `self.arr`, alle Ziele.
+cat > "$TMP/fk.lyx" <<'LYX'
+type K = class { a: int64; b: int64; };
+type H = struct { arr: array<K>; };
+type O = class { arr: array<K>; fn g(): int64 { var z: K := self.arr[0]; self.arr[0].a := 40; return z.a; } };
+fn main(): int64 { var h: H; var k: K := new K(); k.a := 5; push(h.arr, k); var z: K := h.arr[0]; h.arr[0].a := 9; PrintInt(z.a); var o: O := new O(); push(o.arr, k); PrintInt(o.g()); PrintInt(o.arr[0].a); return 0; }
+LYX
+for z in "x86_64 -" "arm64 ${QEMU_ARM64:-false}" "riscv64 ${QEMU_RISCV64:-false}"; do
+  set -- $z; [ "$2" = - ] && q="" || q="$2"
+  [ -n "$q" ] && ! command -v "$q" >/dev/null 2>&1 && { echo "SKIP $1"; continue; }
+  if "$LYXC" "$TMP/fk.lyx" --target=$1 --std-path="$ROOT" -o "$TMP/fk" >"$TMP/fk.log" 2>&1; then
+    out="$($q "$TMP/fk" 2>&1)"; [ "$out" = 5540 ] && ok "$1 Feld-Array-Kopie" || no "$1 Feld-Array-Kopie: $out"
+  else no "$1 Feld-Array-Kopie baut nicht: $(grep -m1 error "$TMP/fk.log")"; fi
+done
 echo "inline_elem_arg_3812: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" = 0 ]
