@@ -14,23 +14,27 @@ Bezug: #3628, Entwurf `work/linter-freigabe-ueber-funktionsgrenzen.md` (#3581).
 
 ## Nicht umgesetzt, mit Begruendung
 
-### Methoden (`obj.M(a)`, `self.M(a)`) — seit #3803 teilweise umgesetzt
+### Methoden und fremde Units: seit #3824 umgesetzt
 
-Umgesetzt, wenn das Ziel zur Uebersetzungszeit feststeht: Methode nicht
-`virtual`/`override`/`abstract`, Klasse bzw. struct ohne Basisklasse, Empfaenger
-ist `self`, ein Parameter oder eine lokale Variable mit genau diesem deklarierten
-Typ oder der Klassenname. Gemessen: ein Aufruf ueber den Basistyp ruft die
-nicht-virtuelle Basismethode auch dann, wenn das Objekt eine Ableitung mit
-`override` ist. Test: `tests/linter_freigabe_methode_3803_test.sh`.
+Der Linter liest die Units, die `sema` geparst hat (`src/parse_cache.lyx`). Er
+folgt Aufrufen ueber Units, Basisklassen, Felder, Elemente, Rueckgabewerte,
+Casts, `new` und Modulvariablen. Test: `tests/linter_freigabe_3824_test.sh`.
 
-Offen: virtuelle Methoden, Klassen mit Basisklasse (auch geerbte Methoden),
-Empfaenger aus Feld, Ausdruck, globaler Variable oder `?.`.
+Bei virtuellen Methoden meldet er nur in zwei Faellen:
 
-### Fremde Units
+- Der Laufzeittyp steht fest: eine lokale Variable, genau einmal an `new D()` gebunden.
+- Jede Umsetzung in der Klasse und allen Ableitungen gibt frei. Das gilt nur
+  fuer ein Programm mit `main`, dessen Units alle als Quelle vorliegen.
 
-Der Linter liest keine Fremd-AST. Funktionen aus importierten Units bleiben unbekannt.
-Gleiche Begruendung wie oben: die Aufloesung braucht Information, die der Linter nicht
-hat. Ein Gegenstueck waere eine Signatur-Datei pro Unit; das ist ein eigener Entwurf.
+Bewusst still:
+
+- `obj?.M(a)`: bei `null` findet der Aufruf nicht statt.
+- Mehrdeutige Namen (zwei Klassen oder freie Funktionen gleichen Namens in
+  anderen Units), Schnittstellen-Typen, `super.M(a)`, Funktionszeiger.
+- Units, die nur als `.lyu` vorliegen: ihre Funktionen haben keinen Rumpf.
+- Funktionen mit `e?` vor dem `free`: `e?` kann die Funktion verlassen.
+- Private Funktionen, Klassen und Modulvariablen anderer Units.
+- Abstrakte Methoden zaehlen nicht als Umsetzung, nur ihre Ueberschreibungen.
 
 ## Mutanten (tools/lint_mutation.sh -f lnt_exprCls -O ROR, Test: linter_freigabe_3628_test.sh)
 

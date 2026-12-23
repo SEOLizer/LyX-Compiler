@@ -33,6 +33,9 @@ fn Fehler() {
 
 ## Ziel und Grenze
 
+Stand #3824: Fremde Units und Methoden sind inzwischen abgedeckt, siehe
+`work/linter-freigabe-3628-rest.md`. Die Liste unten beschreibt den Entwurf.
+
 Der Linter meldet nur Freigaben, die auf jedem Weg stattfinden.
 Eine übersehene Freigabe ist hinnehmbar. Eine falsche Meldung ist es nicht.
 

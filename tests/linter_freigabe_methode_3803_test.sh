@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # tests/linter_freigabe_methode_3803_test.sh -- #3803: W038/W039 auch ueber
-# Methoden mit feststehendem Ziel (nicht virtual, Klasse ohne Basisklasse).
-# Gegenseite: virtual/override, Basisklasse, fremder Typ, nicht freigebende
-# Methode schweigen.
+# Methoden. Gegenseite: fremder Typ und nicht freigebende Methode schweigen.
+# Virtuelle Methoden und Basisklassen prueft seit #3824
+# linter_freigabe_3824_test.sh.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"
@@ -57,12 +57,10 @@ fn Statisch() {
   K.Weg(f);
   free(f, 8);
 }
-fn Still(o: K, p: B, d: D) {
+fn Still(o: K, p: B) {
   var g: int64 := alloc(8);
   o.Behalte(g);
-  o.Virt(g);
   p.Weg(g);
-  d.Ab(g);
   free(g, 8);
 }
 
@@ -75,7 +73,7 @@ has "W038 double free of 'a'" "Local vom Klassentyp"
 has "W039 use after free of 'b' (freed by call of 'Kette')" "Parameter, Kette ueber self"
 has "W038 double free of 'c'" "struct-Methode"
 has "W038 double free of 'f'" "Aufruf ueber den Klassennamen"
-if printf '%s\n' "$out" | grep -qE "W03[89].*'g'"; then no "Gegenseite: Meldung zu 'g'"; else ok "virtual, fremder Typ, Basisklasse, ohne free: still"; fi
+if printf '%s\n' "$out" | grep -qE "W03[89].*'g'"; then no "Gegenseite: Meldung zu 'g'"; else ok "fremder Typ, ohne free: still"; fi
 
 echo "PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]
