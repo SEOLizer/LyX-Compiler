@@ -20,6 +20,12 @@ pruefe() { # name, erwartet (aus $TMP/g.lyx)
     [ "$o" = "$2" ] && pass "$z: $1" || fail "$z: $1 -- [$o] statt [$2] $(eval "cat $TMP/log_$z" | grep -i error | head -2)"
   done
 }
+mkdir -p "$TMP/u"
+printf 'unit u.n;\npub type K = class { fn m(x: f64, y: f64) { PrintLn(x); PrintLn(y); } };\n' > "$TMP/u/n.lyx"
+printf 'import u.n;\nfn main(): int64 { var k: K := new K(); k.m(3, y: 2.5); k.m(x: 2.5, y: 3); return 0; }\n' > "$TMP/g.lyx"
+pruefe "benannte Argumente an importierte Methode" "3.000000 2.500000 2.500000 3.000000"
+printf 'fn main(): int64 { var fs: [2]f64 := [3, 4]; var a: f64 := fs[1]; PrintLn(a); PrintLn(fs[0]); return 0; }\n' > "$TMP/g.lyx"
+pruefe "Array-Literal im Rahmen" "4.000000 3.000000"
 cat > "$TMP/g.lyx" <<'EOF'
 type F = f64;
 con N: int64 := 4;
