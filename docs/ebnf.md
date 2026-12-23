@@ -1223,8 +1223,12 @@ angefordert und nicht selbsttaetig freigegeben. Regeln:
   0..4294967295; Variantennamen sind programmweit eindeutig.
 * Ausgewertet wird mit `match` (Abschnitt 14). Das Subjekt ist eine Variable,
   ein Parameter oder eine Bindung, die als dieses Enum deklariert ist.
-* Nicht umgesetzt und als Fehler gemeldet: Vergleichsoperatoren, `switch`,
-  Erzeugung auf Modulebene, Deklaration in einer importierten Unit.
+* `==`/`!=` (#3840): zwischen einer als dieses Enum deklarierten Variable und
+  einer Variante OHNE Nutzlast; verglichen wird die Marke. Ebenso `switch` ueber
+  eine solche Variable mit Varianten als `case` (ohne Bindung).
+* Auf Modulebene erzeugbar als `var` (beim Programmstart), nicht als `con`.
+* Nicht umgesetzt und als Fehler gemeldet: andere Vergleiche mit einer
+  Variante, Deklaration in einer importierten Unit.
 * Ein nie zugewiesenes Feld vom Typ eines solchen Enums ist 0; ein `match`
   darauf endet mit einem Speicherzugriffsfehler.
 
