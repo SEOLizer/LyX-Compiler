@@ -2,6 +2,7 @@
 # tests/sema_zeiger_rest_3878_test.sh -- #3878 (Rest von #2813/#2837):
 #   A. geerbte ^T-Felder: `self.p^` in einer Ableitung, deren Basis (gleiche Datei, auch
 #      mehrstufig) das Feld traegt -- Wirkung gemessen (Wert ueber den Zeiger gelesen).
+#   C. `^T[N]` mit f64/f32/schmalen Ganzzahlen, `p^[i] :=` mit Typpruefung.
 #   B. Zuweisung an ein Array-ELEMENT wird auf den Wert-Typ geprueft (`a[0] := "abc"c` auf
 #      `int64[4]`, auch Feld-Array); Gegenseite: passende Werte, 0/null und Ableitungen gehen.
 set -uo pipefail
@@ -51,5 +52,30 @@ fn main(): int64 {
   return a[1] + u[0];
 }
 E
+# Element-Zuweisung ueber `p^[i]` (vorher angenommen)
+lehnt elem_zeigerfeld "erwartet" <<'E'
+fn main(): int64 { var a: int64[4]; var p: ^int64[4] := @a; p^[0] := "abc"c; return 0; }
+E
+# ^T[N] mit f64 und schmalen Ganzzahlen: dieselben Werte wie ueber a[i] (x86: Umrechnung und Kuerzen)
+cat > "$T/zf.lyx" <<'E'
+fn main(): int64 {
+  var a: f64[4]; var p: ^f64[4] := @a; p^[1] := 3; var x: f64 := 2.5; p^[2] := x;
+  var b: int8[4]; var q: ^int8[4] := @b; q^[1] := 200;
+  var c: uint8[4]; var qc: ^uint8[4] := @c; qc^[2] := 200;
+  var h: int16[4]; var qh: ^int16[4] := @h; h[0] := -5;
+  var f: f32[4]; var pf: ^f32[4] := @f; pf^[3] := 1.5;
+  PrintFloat(a[1] + p^[2]); PrintLn(""c); PrintInt(b[1]); PrintLn(""c); PrintInt(qc^[2] + c[2]); PrintLn(""c);
+  PrintInt(qh^[0]); PrintLn(""c); PrintFloat(pf^[3] as f64); PrintLn(""c); return 0;
+}
+E
+. "$ROOT/tests/lib/qemu.sh"
+ERW="$(printf '5.500000\n-56\n400\n-5\n1.500000')"
+for z in "x86_64 -" "arm64 ${QEMU_ARM64:-false}" "riscv64 ${QEMU_RISCV64:-false}"; do
+  set -- $z; [ "$2" = - ] && q="" || q="$2"
+  [ -n "$q" ] && ! command -v "$q" >/dev/null 2>&1 && { echo "SKIP $1"; continue; }
+  if "$LYXC" --std-path="$ROOT" --target=$1 "$T/zf.lyx" -o "$T/zf" >"$T/zf.log" 2>&1; then
+    got="$($q "$T/zf" 2>&1)"; [ "$got" = "$ERW" ] && ok "$1 ^T[N] f64/schmal" || nok "$1 ^T[N]: $(echo "$got" | tr '\n' ' ')"
+  else nok "$1 ^T[N] baut nicht: $(grep -m1 error "$T/zf.log")"; fi
+done
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
