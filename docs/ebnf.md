@@ -923,6 +923,14 @@ ArrayType           = "array" "[" Type "]"
 FixedArrayType      = "[" ConstExpr "]" Type
                     | Type "[" ConstExpr "]" ;
 
+(* Arrays verschiedener Elementbreite mischen sich nicht (#3811): wo der
+   Elementtyp beider Seiten bekannt ist (Initialisierung, Zuweisung, Rueckgabe,
+   Feld, Argument an Funktion, Methode und Funktionswert), ist etwa `int8[]` an
+   `int64[]` ein Fehler, in beide Richtungen; `f32[]` und `int32[]` mischen sich
+   ebenfalls nicht. Noch nicht geprueft: Parameter importierter Units,
+   generische `T[]`, `new T[n]` als Wert. Nacktes `array` nimmt jede Breite.
+   Im Speicher belegt jedes Element derzeit weiterhin 8 Byte. *)
+
 (* Beide Schreibweisen ergeben denselben Typ; die Groesse ist eine Konstante,
    ein Bereich (`int64[0..100]`) wird abgewiesen. Eine Konstante ist ein
    Literal oder der Name eines `con` mit positivem Wert (#3550); `[M]u8` und
