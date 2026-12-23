@@ -9,6 +9,7 @@ unit std.nn;
 
 import std.math;
 import std.alloc;
+import std.ndarray;
 
 // ── Worum es geht ────────────────────────────────────────────────────────────
 //
@@ -64,6 +65,31 @@ fn _s(p: int64, i: int64, v: f64): void {
 fn _add(p: int64, i: int64, v: f64): void {
   var old: f64 := peekf64(p + i * 8);
   pokef64(p + i * 8, old + v);
+}
+
+// ── std.ndarray-Ansichten ────────────────────────────────────────────────────
+//
+// Die Matrix-Schleifen laufen ueber NdMatVecAdd/NdAddOuter (#3831). Je Schicht
+// ein Kratzblock: drei Deskriptoren (0, 144, 288), die Matrixform (432) und
+// die transponierte Ansicht (448). Datenadressen wechseln je Aufruf (L_IN),
+// deshalb wird bei jedem Aufruf neu beschrieben, aber nichts belegt.
+
+fn _ndBytes(): int64 { return 448 + 144; }
+
+fn _matrix(l: int64, data: int64): int64 {
+  var d: int64 := _lg(l, L_ND);
+  poke64(d + 432, _lg(l, L_OUTDIM));
+  poke64(d + 440, _lg(l, L_INDIM));
+  NdInit(d, data, d + 432, 2);
+  return d;
+}
+
+// Deskriptor Nr. 1 oder 2 als Vektor der Laenge n ueber data.
+fn _vektor(l: int64, nr: int64, data: int64, n: int64): int64 {
+  var d: int64 := _lg(l, L_ND) + nr * 144;
+  poke64(_lg(l, L_ND) + 432, n);
+  NdInit(d, data, _lg(l, L_ND) + 432, 1);
+  return d;
 }
 
 // ── Kennzahlen ───────────────────────────────────────────────────────────────
@@ -141,7 +167,8 @@ con L_VB: int64     := 13;
 con L_IN: int64     := 14;
 con L_DROP: int64   := 15;   // Dropout-Anteil (f64), 0 = aus
 con L_MASK: int64   := 16;   // Maske des letzten Vorwaertslaufs
-con L_SLOTS: int64  := 17;
+con L_ND: int64     := 17;   // Kratzblock fuer die std.ndarray-Deskriptoren
+con L_SLOTS: int64  := 18;
 
 fn _hg(net: int64, slot: int64): int64 { return peek64(net + slot * 8); }
 fn _hs(net: int64, slot: int64, v: int64): void { poke64(net + slot * 8, v); }
@@ -270,6 +297,7 @@ fn _freeLayer(l: int64): void {
   if (_lg(l, L_MB) != 0) { free(_lg(l, L_MB), bBytes); }
   if (_lg(l, L_VB) != 0) { free(_lg(l, L_VB), bBytes); }
   if (_lg(l, L_MASK) != 0) { free(_lg(l, L_MASK), bBytes); }
+  free(_lg(l, L_ND), _ndBytes());
 }
 
 pub fn NnFree(net: int64): void {
@@ -316,6 +344,7 @@ pub fn NnAddDense(net: int64, outDim: int64, act: int64): bool {
   var a: int64  := allocZeroed(bBytes);
   var d: int64  := allocZeroed(bBytes);
   var msk: int64 := allocZeroed(bBytes);
+  var nd: int64 := allocZeroed(_ndBytes());
   if (w == 0)  { return false; }
   if (dw == 0) { return false; }
   if (mw == 0) { return false; }
@@ -328,6 +357,7 @@ pub fn NnAddDense(net: int64, outDim: int64, act: int64): bool {
   if (a == 0)  { return false; }
   if (d == 0)  { return false; }
   if (msk == 0) { return false; }
+  if (nd == 0) { return false; }
   var l: int64 := _layer(net, n);
   _ls(l, L_INDIM, inDim);
   _ls(l, L_OUTDIM, outDim);
@@ -345,6 +375,7 @@ pub fn NnAddDense(net: int64, outDim: int64, act: int64): bool {
   _ls(l, L_VB, vb);
   _ls(l, L_IN, 0);
   _ls(l, L_MASK, msk);
+  _ls(l, L_ND, nd);
   _s(msk, 0, _one());          // ohne Dropout ist die Maske durchgaengig 1
   var mi: int64 := 1;
   while (mi < outDim) {
@@ -902,18 +933,14 @@ pub fn NnForward(net: int64, x: int64): int64 {
     var b: int64 := _lg(l, L_B);
     var z: int64 := _lg(l, L_Z);
     _ls(l, L_IN, inPtr);
+    // z = b + W x: z wird mit b vorbelegt, damit die Summe wie bisher bei b
+    // beginnt (bitgleich)
     var r: int64 := 0;
     while (r < outDim) {
-      var acc: f64 := _g(b, r);
-      var c: int64 := 0;
-      var rowBase: int64 := r * inDim;
-      while (c < inDim) {
-        acc := acc + _g(w, rowBase + c) * _g(inPtr, c);
-        c := c + 1;
-      }
-      _s(z, r, acc);
+      _s(z, r, _g(b, r));
       r := r + 1;
     }
+    NdMatVecAdd(_matrix(l, w), _vektor(l, 1, inPtr, inDim), _vektor(l, 2, z, outDim));
     _applyAct(net, _lg(l, L_ACT), z, _lg(l, L_A), outDim);
     _applyDropout(net, l, outDim);
     inPtr := _lg(l, L_A);
@@ -1183,16 +1210,10 @@ pub fn NnAccumulate(net: int64, x: int64, y: int64): f64 {
     // dW += delta * x^T , db += delta
     var r: int64 := 0;
     while (r < oDim) {
-      var dv: f64 := _g(delta, r);
-      _add(db, r, dv);
-      var rowBase: int64 := r * inDim;
-      var c: int64 := 0;
-      while (c < inDim) {
-        _add(dw, rowBase + c, dv * _g(inPtr, c));
-        c := c + 1;
-      }
+      _add(db, r, _g(delta, r));
       r := r + 1;
     }
+    NdAddOuter(_matrix(l, dw), _vektor(l, 1, delta, oDim), _vektor(l, 2, inPtr, inDim));
     // Fehler der Vorgaengerschicht
     if (k > 0) {
       var prev: int64 := _layer(net, k - 1);
@@ -1201,19 +1222,22 @@ pub fn NnAccumulate(net: int64, x: int64, y: int64): f64 {
       var pZ: int64 := _lg(prev, L_Z);
       var pA: int64 := _lg(prev, L_A);
       var w: int64 := _lg(l, L_W);
+      // pDelta = W^T delta: transponierte Ansicht auf W, ohne Kopie
       var c2: int64 := 0;
       while (c2 < inDim) {
-        var acc: f64 := _zero();
-        var r2: int64 := 0;
-        while (r2 < oDim) {
-          acc := acc + _g(w, r2 * inDim + c2) * _g(delta, r2);
-          r2 := r2 + 1;
-        }
+        _s(pDelta, c2, _zero());
+        c2 := c2 + 1;
+      }
+      var wt: int64 := _lg(l, L_ND) + 448;
+      NdTranspose(_matrix(l, w), wt);
+      NdMatVecAdd(wt, _vektor(l, 1, delta, oDim), _vektor(l, 2, pDelta, inDim));
+      c2 := 0;
+      while (c2 < inDim) {
         // Maske der Vorgaengerschicht: ausgeknipste Neuronen haben nach vorn
         // nichts beigetragen, also fliesst durch sie auch kein Gradient
         // zurueck. Ohne Dropout steht dort 1, ohne Sonderfall.
         var mv: f64 := _g(_lg(prev, L_MASK), c2);
-        _s(pDelta, c2, acc * _actDeriv(net, pAct, pZ, pA, c2) * mv);
+        _s(pDelta, c2, _g(pDelta, c2) * _actDeriv(net, pAct, pZ, pA, c2) * mv);
         c2 := c2 + 1;
       }
     }
