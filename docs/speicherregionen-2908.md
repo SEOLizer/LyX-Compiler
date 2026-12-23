@@ -235,8 +235,9 @@ und ohne Hook, Trap, die Ablage auf arm64, riscv64 (qemu), wasm32 (node) und lyx
   keine Zelle verfälscht war. `MoveFehler()` ist ein gemeinsamer Zähler: Zählt ein Unterbrecher
   während eines `move` eine Abweichung, dann ruft auch der unterbrochene `move` seinen Handler.
   Mehrere Threads, die dieselbe Variable gleichzeitig schreiben, sind nicht zugesichert.
-  Auf arm64 und riscv64 ist keine Unterbrechung gemessen: `std.signals` kann dort keinen
-  Behandler einhängen. Der Voter dort liest vor einem Abbruch neu, wie auf x86-64.
+  Auf arm64 und riscv64 ist keine Unterbrechung gemessen. Unter qemu läuft ein mit
+  `std.signals` eingehängter Behandler auf riscv64 und bricht auf arm64 ab (SIGILL beim
+  Rücksprung). Der Voter auf beiden Zielen liest vor einem Abbruch neu, wie auf x86-64.
 - **LF-06 Typattribut:** Die Region hängt nur an der Deklaration (`c2`). Eine Prüfung
   über Funktionsaufrufe braucht Regionen als Teil des Typs. `src/sema.lyx` prüft
   Parametertypen über Typknoten; Parameter, Rückgabe und `^T` müssten die Region tragen.
