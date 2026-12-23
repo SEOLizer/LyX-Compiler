@@ -355,7 +355,16 @@ pub type Sema = class {
   memoEpoche: int64;
   rechenTiefe: int64;   // #3493
   unitTiefe: int64;   // #3164: > 0 waehrend ein Import verarbeitet wird
-  nutzTab: int64;     // #3164: Paare (Mitgliedsknoten, Enum-Deklaration)
+  // #3840: Nutzlast-Enums als Saetze OHNE Knotenindex -- sie ueberleben den
+  // Wechsel des Baums an der Unitgrenze. symNutz haengt am Symbol.
+  nutzTab: int64;     // Mitglied-Saetze {enumId, name, len, marke, felder, typen}
+  nutzE:   int64;     // je Enum: groesste Feldzahl
+  nutzEN:  int64;
+  nutzECap: int64;
+  symNutz: int64;     // Symbol -> enumId+1 (ENUM, VAR) bzw. Mitglied+1 (CON)
+  symNutzCap: int64;
+  nutzUmbau: int64;   // zaehlt Umschreibungen; eine Unit mit solchen nimmt das Backend aus dem Cache
+  kompiliereUnit: int64;   // 1 = --compile-unit (eine .lyu traegt keine Nutzlast)
   nutzN:   int64;
   nutzCap: int64;
   pMuTab:     int64;   // #3436: Parser.muTab der aktiven Arena (Knotenindizes mit @must_use)
@@ -1023,6 +1032,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     if (self.symCount < self.privCap) { poke8(self.symReadonly + self.symCount, 0); }   // #1858
     if (self.symCount < self.privCap) { poke8(self.symKonstOk + self.symCount, 0); }     // #3610
     if (self.symCount < self.privCap) { poke8(self.symElemOk + self.symCount, 0); }     // #3632: Indizes werden wiederverwendet
+    if (self.symCount < self.symNutzCap) { poke64(self.symNutz + self.symCount * 8, 0); }   // #3840
     if (self.symCount < self.privCap) {   // #1262
       poke64(self.symAliasPtr + self.symCount * 8, self.curAlias);
       poke64(self.symAliasLen + self.symCount * 8, self.curAliasLen);
@@ -1549,13 +1559,23 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
 
   fn _enumNutzRegistrieren(ni: int64) {
     if (self._hatNutzlast(ni) == 0) { return; }
-    // Die Backends lesen den von HIER umgeschriebenen Baum des Hauptmoduls;
-    // Units parsen sie neu. `pub` gleich mit: eine .lyu truege nur die Marken
-    // weiter, der Nutzer vergliche sie gegen den Zeiger.
-    if (self.unitTiefe > 0 || peek64(self.sn_off(ni) + NODE_OFF_ISPUB) != 0) {
-      self._errorNode("Enum mit Nutzlast: ueber Unitgrenzen noch nicht umgesetzt -- im Hauptprogramm deklarieren (#3164)"c, ni);
+    if (self.kompiliereUnit != 0 && self.unitTiefe == 0 && peek64(self.sn_off(ni) + NODE_OFF_ISPUB) != 0) {
+      self._errorNode("`pub` Enum mit Nutzlast: eine .lyu traegt die Nutzlast nicht -- die Unit als Quelle ausliefern (#3840)"c, ni);
       return;
     }
+    // Die Nummer zuerst: eine Nutzlast darf das eigene Enum nennen.
+    if (self.nutzEN >= self.nutzECap) {
+      var ec: int64 := self.nutzECap * 2 + 16;
+      var eb: int64 := alloc(ec * 8);
+      if (self.nutzEN > 0) { memcpy(eb, self.nutzE, self.nutzEN * 8); }
+      self.nutzE := eb;
+      self.nutzECap := ec;
+    }
+    var id: int64 := self.nutzEN;
+    self.nutzEN += 1;
+    poke64(self.nutzE + id * 8, 0);
+    var es: int64 := self.Lookup(self.sn_sVal(ni), self.sn_sLen(ni));
+    if (es >= 0) { self._symNutzSetzen(es, id + 1); }
     var marke: int64 := 0;
     var m: int64 := self.sn_c0(ni);
     while (m >= 0) {
@@ -1570,41 +1590,77 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       if (marke < 0 || marke > 4294967295) {
         self._errorNode("Enum mit Nutzlast: Wert einer Variante ausserhalb von 0..4294967295 (#3164)"c, m);
       }
+      var nf: int64 := 0;
       var t: int64 := self.sn_c1(m);
       while (t >= 0) {
         if (self._nutzTypErlaubt(t) == 0) {
           self._errorNodeName("Enum-Nutzlast: erlaubt sind int64, uint64, f64, bool, pchar und Enums (#3164)"c, t, self.sn_sVal(t), self.sn_sLen(t));
         }
+        nf += 1;
         t := self.sn_next(t);
       }
-      self.sn_set_iVal(m, marke);
-      self._nutzMerken(m, ni);
+      var typen: int64 := alloc(nf * 32 + 8);
+      var j: int64 := 0;
+      t := self.sn_c1(m);
+      while (t >= 0) {
+        poke64(typen + j * 32, self.ResolveType(t));
+        poke64(typen + j * 32 + 8, self.sn_sVal(t) as int64);
+        poke64(typen + j * 32 + 16, self.sn_sLen(t));
+        poke64(typen + j * 32 + 24, self._nutzEnum(self.sn_sVal(t), self.sn_sLen(t)));
+        j += 1;
+        t := self.sn_next(t);
+      }
+      if (nf > peek64(self.nutzE + id * 8)) { poke64(self.nutzE + id * 8, nf); }
+      var si: int64 := self.Lookup(self.sn_sVal(m), self.sn_sLen(m));
+      if (si >= 0) { self._symNutzSetzen(si, self.nutzN + 1); }
+      self._nutzMerken(id, self.sn_sVal(m), self.sn_sLen(m), marke, nf, typen);
       marke := marke + 1;
       m := self.sn_next(m);
     }
   }
 
-  fn _nutzMerken(m: int64, d: int64) {
+  fn _nutzMerken(id: int64, np: pchar, nl: int64, marke: int64, nf: int64, typen: int64) {
     if (self.nutzN >= self.nutzCap) {
       var nc: int64 := self.nutzCap * 2 + 32;
-      var nb: int64 := alloc(nc * 16);
-      if (self.nutzN > 0) { memcpy(nb, self.nutzTab, self.nutzN * 16); }
+      var nb: int64 := alloc(nc * 48);
+      if (self.nutzN > 0) { memcpy(nb, self.nutzTab, self.nutzN * 48); }
       self.nutzTab := nb;
       self.nutzCap := nc;
     }
-    poke64(self.nutzTab + self.nutzN * 16, m);
-    poke64(self.nutzTab + self.nutzN * 16 + 8, d);
+    var e: int64 := self.nutzTab + self.nutzN * 48;
+    poke64(e, id);
+    poke64(e + 8, np as int64);
+    poke64(e + 16, nl);
+    poke64(e + 24, marke);
+    poke64(e + 32, nf);
+    poke64(e + 40, typen);
     self.nutzN += 1;
   }
 
-  // Enum-Deklaration zu einem Mitglied eines Nutzlast-Enums, sonst -1.
-  fn _nutzDeclVon(m: int64): int64 {
-    var i: int64 := 0;
-    while (i < self.nutzN) {
-      if (peek64(self.nutzTab + i * 16) == m) { return peek64(self.nutzTab + i * 16 + 8); }
-      i += 1;
+  fn _nutzDeclVon(m: int64): int64 { return peek64(self.nutzTab + m * 48); }
+  fn _nutzName(m: int64): pchar    { return peek64(self.nutzTab + m * 48 + 8) as pchar; }
+  fn _nutzNameL(m: int64): int64   { return peek64(self.nutzTab + m * 48 + 16); }
+  fn _nutzMarke(m: int64): int64   { return peek64(self.nutzTab + m * 48 + 24); }
+  fn _nutzFelder(m: int64): int64  { return peek64(self.nutzTab + m * 48 + 32); }
+  fn _nutzTypen(m: int64): int64   { return peek64(self.nutzTab + m * 48 + 40); }
+
+  fn _symNutzSetzen(si: int64, v: int64) {
+    if (si >= self.symNutzCap) {
+      var nc: int64 := self.symNutzCap * 2 + 4096;
+      while (nc <= si) { nc := nc * 2; }
+      var nb: int64 := alloc(nc * 8);
+      var i: int64 := 0;
+      while (i < nc) { poke64(nb + i * 8, 0); i += 1; }
+      if (self.symNutzCap > 0) { memcpy(nb, self.symNutz, self.symNutzCap * 8); }
+      self.symNutz := nb;
+      self.symNutzCap := nc;
     }
-    return 0 - 1;
+    poke64(self.symNutz + si * 8, v);
+  }
+
+  fn _symNutzVon(si: int64): int64 {
+    if (si < 0 || si >= self.symNutzCap) { return 0; }
+    return peek64(self.symNutz + si * 8);
   }
 
   // Typ eines Nutzlast-Arguments; Rechnungen (`h * 2.0`) laesst
@@ -1635,32 +1691,25 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     return 0;
   }
 
-  // Die Deklaration des Nutzlast-Enums namens (p,n), sonst -1.
+  // Nummer des Nutzlast-Enums namens (p,n), sonst -1.
   fn _nutzEnum(p: pchar, n: int64): int64 {
     var si: int64 := self.Lookup(p, n);
     if (si < 0 || self.SymKind(si) != SYM_ENUM) { return 0 - 1; }
-    var d: int64 := self.SymNodeIdx(si);   // bei Importen ein fremder Index
-    if (d < 0 || d >= self.pNodeCount || self.sn_kind(d) != SNK_ENUM_DECL
-        || self._strNEq(p, n, self.sn_sVal(d), self.sn_sLen(d)) == 0) { return 0 - 1; }
-    if (self._nutzDeclVon(self.sn_c0(d)) != d) { return 0 - 1; }
-    return d;
+    return self._symNutzVon(si) - 1;
   }
 
-  // Mitgliedsknoten eines Nutzlast-Enums zum blanken Namen, sonst -1.
+  // Mitglied-Satz eines Nutzlast-Enums zum blanken Namen, sonst -1.
   fn _nutzMitglied(p: pchar, n: int64): int64 {
     var si: int64 := self.Lookup(p, n);
     if (si < 0 || self.SymKind(si) != SYM_CON) { return 0 - 1; }
-    var m: int64 := self.SymNodeIdx(si);   // bei Importen ein fremder Index
-    if (m < 0 || m >= self.pNodeCount || self.sn_kind(m) != SNK_ENUM_MEM || self._nutzDeclVon(m) < 0
-        || self._strNEq(p, n, self.sn_sVal(m), self.sn_sLen(m)) == 0) { return 0 - 1; }
-    return m;
+    return self._symNutzVon(si) - 1;
   }
 
   fn _nutzMitgliedIn(d: int64, ni: int64): int64 {
-    var m: int64 := self.sn_c0(d);
-    while (m >= 0) {
-      if (self._strNEq(self.sn_sVal(ni), self.sn_sLen(ni), self.sn_sVal(m), self.sn_sLen(m)) != 0) { return m; }
-      m := self.sn_next(m);
+    var m: int64 := 0;
+    while (m < self.nutzN) {
+      if (self._nutzDeclVon(m) == d && self._strNEq(self.sn_sVal(ni), self.sn_sLen(ni), self._nutzName(m), self._nutzNameL(m)) != 0) { return m; }
+      m += 1;
     }
     self._errorNodeName("enum: unbekannte Variante (#3164)"c, ni, self.sn_sVal(ni), self.sn_sLen(ni));
     return 0 - 1;
@@ -1688,48 +1737,49 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       if (k == SNK_CALL) { args := self.sn_c1(ni); }
     }
     if (m < 0) { return 0; }
-    var t: int64 := self.sn_c1(m);
+    var typen: int64 := self._nutzTypen(m);
+    var t: int64 := 0;
     var a: int64 := args;
-    while (a >= 0 && t >= 0) {
+    while (a >= 0 && t < self._nutzFelder(m)) {
       self._checkExpr(a);
-      var want: int64 := self.ResolveType(t);
+      var want: int64 := peek64(typen + t * 32);
       var got: int64 := self._nutzArgTyp(a);
       // f64 geht als Bitmuster durch: ohne sicheren Typ waere der Wert falsch.
       if (((want == TY_FLOAT64) != (got == TY_FLOAT64)) || self._typeMismatch(want, got, a) != 0) {
         self._errorNode("Enum-Nutzlast: Argumenttyp passt nicht zum deklarierten Feldtyp (#3164)"c, a);
       }
       a := self.sn_next(a);
-      t := self.sn_next(t);
+      t += 1;
     }
-    if (a >= 0 || t >= 0) {
-      self._errorNodeName("Enum-Nutzlast: falsche Anzahl von Werten (#3164)"c, ni, self.sn_sVal(m), self.sn_sLen(m));
+    if (a >= 0 || t < self._nutzFelder(m)) {
+      self._errorNodeName("Enum-Nutzlast: falsche Anzahl von Werten (#3164)"c, ni, self._nutzName(m), self._nutzNameL(m));
     }
-    var felder: int64 := 0;
-    var v: int64 := self.sn_c0(self._nutzDeclVon(m));
-    while (v >= 0) {
-      var z: int64 := 0;
-      var vt: int64 := self.sn_c1(v);
-      while (vt >= 0) { z := z + 1; vt := self.sn_next(vt); }
-      if (z > felder) { felder := z; }
-      v := self.sn_next(v);
-    }
+    var felder: int64 := peek64(self.nutzE + self._nutzDeclVon(m) * 8);
     self.sn_set_kind(ni, SNK_CALL);
     self.sn_set_c0(ni, args);
     self.sn_set_c1(ni, 0 - 1);
-    self.sn_set_iVal(ni, 7 | (self.sn_iVal(m) << 8) | (felder << 48));
+    self.sn_set_iVal(ni, 7 | (self._nutzMarke(m) << 8) | (felder << 48));
+    self.nutzUmbau += 1;
     return 1;
   }
 
   // #3840: `==`/`!=`/`switch` auf Nutzlast-Enums vergleichen die MARKE. Dazu wird
   // der Wert-Knoten zu `peek64(wert)` und die Variante zum Zahlliteral -- so
   // brauchen die Backends nichts Neues.
-  fn _markeLesen(ni: int64) {
+  // Ein Knoten im Baum, der gerade geprueft wird (Wurzel oder Unit).
+  fn _neuerKnoten(kind: int64, tokIdx: int64): int64 {
     var cp: Parser := self.gtRoot;
     if (self.gtCurAktiv != 0) { cp := self.gtCur; }
-    var neu: int64 := cp._alloc(SNK_IDENT, self.sn_tokIdx(ni));
+    var neu: int64 := cp._alloc(kind, tokIdx);
     self.pNodes := cp.nodes;
     self.pNodeCount := cp.nodeCount;
     self.pMuTab := cp.muTab; self.pMuCount := cp.muCount;
+    return neu;
+  }
+
+  fn _markeLesen(ni: int64) {
+    var neu: int64 := self._neuerKnoten(SNK_IDENT, self.sn_tokIdx(ni));
+    self.nutzUmbau += 1;
     memcpy(self.sn_off(neu), self.sn_off(ni), SEMA_NODE_SIZE);
     poke64(self.sn_off(neu) + NODE_OFF_NEXT, 0 - 1);
     var nm: pchar := "peek64"c;
@@ -1756,17 +1806,30 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   }
 
   fn _zuMarke(ni: int64, m: int64) {
+    self.nutzUmbau += 1;
     self.sn_set_kind(ni, SNK_LIT_INT_CAP);
-    self.sn_set_iVal(ni, self.sn_iVal(m));
+    self.sn_set_iVal(ni, self._nutzMarke(m));
     self.sn_set_c0(ni, 0 - 1);
   }
 
-  // Enum-Deklaration, wenn `ni` eine als Nutzlast-Enum deklarierte Variable ist.
+  // Enum-Nummer, wenn `ni` eine als Nutzlast-Enum deklarierte Variable ist,
+  // sonst -1. Importierte Globale haben keinen Knoten mehr, nur symNutz.
   fn _nutzVariable(ni: int64): int64 {
     if (ni < 0 || self.sn_kind(ni) != SNK_IDENT) { return 0 - 1; }
-    var d: int64 := self._findEnumDeclForIdent(ni);
-    if (d < 0 || self._nutzDeclVon(self.sn_c0(d)) != d) { return 0 - 1; }
-    return d;
+    var si: int64 := self.Lookup(self.sn_sVal(ni), self.sn_sLen(ni));
+    if (si < 0 || (self.SymKind(si) != SYM_VAR && self.SymKind(si) != SYM_PARAM)) { return 0 - 1; }
+    var v: int64 := self._symNutzVon(si);
+    if (v > 0) { return v - 1; }
+    return self._nutzSymEnum(si);
+  }
+
+  // Enum-Nummer aus dem Typknoten der Deklaration (gilt nur im eigenen Baum).
+  fn _nutzSymEnum(si: int64): int64 {
+    var d: int64 := self.SymNodeIdx(si);
+    if (d < 0 || d >= self.pNodeCount) { return 0 - 1; }
+    var t: int64 := self.sn_c0(d);
+    if (t < 0 || self.sn_kind(t) != SNK_TYPE_NAME) { return 0 - 1; }
+    return self._nutzEnum(self.sn_sVal(t), self.sn_sLen(t));
   }
 
   // Mitgliedsknoten, wenn `ni` syntaktisch eine Variante eines Nutzlast-Enums
@@ -1796,7 +1859,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     if (m < 0) { m := self._nutzNennung(a); var t: int64 := a; a := b; b := t; }
     if (m < 0) { return; }
     var d: int64 := self._nutzDeclVon(m);
-    if (op > 80 || self.sn_c1(m) >= 0 || self._nutzVariable(a) != d) {
+    if (op > 80 || self._nutzFelder(m) > 0 || self._nutzVariable(a) != d) {
       self._errorNode("Enum mit Nutzlast: nur `==`/`!=` zwischen einer als dieses Enum deklarierten Variable und einer Variante ohne Nutzlast; sonst `match` (#3840)"c, ni);
       return;
     }
@@ -1880,6 +1943,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     if (self.scopeDepth == 0 || self.sn_c0(ni) < 0 || init < 0 || self.sn_kind(init) != SNK_CALL || (self.sn_iVal(init) & 255) != 7) { return; }
     if (self._nutzFlucht(self.sn_next(ni), self.sn_sVal(ni), self.sn_sLen(ni), 0, 0) == 0) {
       self.sn_set_iVal(init, self.sn_iVal(init) | (1 << 40));
+      self.nutzUmbau += 1;
     }
   }
 
@@ -1901,29 +1965,32 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     var si: int64 := self.Lookup(self.sn_sVal(lval), self.sn_sLen(lval));
     if (si < 0 || self.SymKind(si) != SYM_VAR) { return; }
     var d: int64 := self.SymNodeIdx(si);
-    if (d < 0 || d >= self.pNodeCount || (self.sn_kind(d) != SNK_VAR_DECL && self.sn_kind(d) != SNK_PARAM)) { return; }
+    if (d < 0) {   // importiertes Global: nur die Enum-Nummer
+      var m: int64 := self._nutzNennung(rhs);
+      if (m >= 0 && self._symNutzVon(si) != self._nutzDeclVon(m) + 1) {
+        self._errorNode("Enum mit Nutzlast: die Variante gehoert nicht zum deklarierten Typ der Variable (#3840)"c, rhs);
+      }
+      return;
+    }
+    if (d >= self.pNodeCount || (self.sn_kind(d) != SNK_VAR_DECL && self.sn_kind(d) != SNK_PARAM)) { return; }
     self._nutzTypPruefen(d, rhs);
     if (self.sn_kind(d) != SNK_VAR_DECL) { return; }
     var init: int64 := self.sn_c1(d);
     if (init < 0 || self.sn_kind(init) != SNK_CALL || (self.sn_iVal(init) & 255) != 7
         || (self.sn_iVal(init) & (1 << 40)) == 0) { return; }
-    if (self._enumNeu(rhs) != 0) { self.sn_set_iVal(rhs, self.sn_iVal(rhs) | (1 << 40)); }
+    if (self._enumNeu(rhs) != 0) { self.sn_set_iVal(rhs, self.sn_iVal(rhs) | (1 << 40)); self.nutzUmbau += 1; }
   }
 
   // Haelt der Ausdruck einen Nutzlast-Enum-Wert? (erkannt: Erzeugung und
   // deklarierte Variable)
   fn _istNutzWert(ni: int64): int64 {
     if (ni < 0) { return 0; }
-    var k: int64 := self.sn_kind(ni);
-    if (k == SNK_CALL && (self.sn_iVal(ni) & 255) == 7) { return 1; }
-    if (k != SNK_IDENT) { return 0; }
-    var d: int64 := self._findEnumDeclForIdent(ni);
-    if (d < 0) { return 0; }
-    if (self._nutzDeclVon(self.sn_c0(d)) == d) { return 1; }
+    if (self.sn_kind(ni) == SNK_CALL && (self.sn_iVal(ni) & 255) == 7) { return 1; }
+    if (self._nutzVariable(ni) >= 0) { return 1; }
     return 0;
   }
 
-  // Mitgliedsknoten, wenn dieses Muster gegen ein Nutzlast-Enum geht, sonst 0.
+  // Mitglied-Satz, wenn dieses Muster gegen ein Nutzlast-Enum geht, sonst -1.
   // Meldet Muster, die auf einem solchen Subjekt nie richtig traefen.
   fn _nutzMuster(discrim: int64, pat: int64): int64 {
     var pk: int64 := self.sn_kind(pat);
@@ -1931,9 +1998,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     if (pk == SNK_PATTERN_ENUM || (pk == SNK_PATTERN_LIT && self.sn_sLen(pat) > 0)) {
       m := self._nutzMitglied(self.sn_sVal(pat), self.sn_sLen(pat));
     }
-    var d: int64 := 0 - 1;
-    if (self.sn_kind(discrim) == SNK_IDENT) { d := self._findEnumDeclForIdent(discrim); }
     if (m >= 0) {
+      var d: int64 := self._nutzVariable(discrim);
       if (d != self._nutzDeclVon(m)) {
         self._errorNodeName("match: Nutzlast-Variante braucht als Subjekt eine Variable, die als ihr Enum deklariert ist (#3164)"c, pat, self.sn_sVal(pat), self.sn_sLen(pat));
       }
@@ -1942,16 +2008,18 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     if (pk != SNK_PATTERN_WILD && self._istNutzWert(discrim) != 0) {
       self._errorNode("match: auf einem Enum mit Nutzlast sind nur seine Varianten und `_` als Muster zulaessig (#3164)"c, pat);
     }
-    return 0;
+    return 0 - 1;
   }
 
   // Muster umschreiben und die Bindungen im laufenden Scope eintragen.
   fn _nutzBinden(pat: int64, m: int64) {
+    self.nutzUmbau += 1;
     self.sn_set_kind(pat, SNK_PATTERN_ENUM);
-    self.sn_set_iVal(pat, self.sn_iVal(m));
+    self.sn_set_iVal(pat, self._nutzMarke(m));
+    var typen: int64 := self._nutzTypen(m);
     var b: int64 := self.sn_c0(pat);
-    var t: int64 := self.sn_c1(m);
-    while (b >= 0 && t >= 0) {
+    var t: int64 := 0;
+    while (b >= 0 && t < self._nutzFelder(m)) {
       if (self.sn_sLen(b) > 0) {
         var p: int64 := self.sn_c0(pat);
         while (p != b) {
@@ -1960,13 +2028,20 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
           }
           p := self.sn_next(p);
         }
-        self.sn_set_c0(b, t);
-        self._pushSym(self.sn_sVal(b), self.sn_sLen(b), SYM_VAR, self.ResolveType(t), b);
+        // Der Typknoten entsteht im Baum des `match` (die Deklaration kann in
+        // einer anderen Unit liegen); die Backends lesen an ihm f64/pchar.
+        var tn: int64 := self._neuerKnoten(SNK_TYPE_NAME, self.sn_tokIdx(b));
+        poke64(self.sn_off(tn) + NODE_OFF_SVAL, peek64(typen + t * 32 + 8) - (self.src as int64));
+        poke64(self.sn_off(tn) + NODE_OFF_SLEN, peek64(typen + t * 32 + 16));
+        self.sn_set_c0(b, tn);
+        self._pushSym(self.sn_sVal(b), self.sn_sLen(b), SYM_VAR, peek64(typen + t * 32), b);
+        var en: int64 := peek64(typen + t * 32 + 24);
+        if (en >= 0) { self._symNutzSetzen(self.symCount - 1, en + 1); }
       }
       b := self.sn_next(b);
-      t := self.sn_next(t);
+      t += 1;
     }
-    if (b >= 0 || t >= 0) {
+    if (b >= 0 || t < self._nutzFelder(m)) {
       self._errorNodeName("match: Anzahl der Bindungen passt nicht zur Variante (#3164)"c, pat, self.sn_sVal(pat), self.sn_sLen(pat));
     }
   }
@@ -4198,6 +4273,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     // #2948: Dieser Pass1 laeuft ueber eine IMPORTIERTE Unit. Eine Funktion
     // dort verdeckt kein Builtin (#2103) -- der Hinweis gehoert also nur an
     // den Lauf der Wurzel-Unit.
+    var nuVor: int64 := self.nutzUmbau;   // #3840
     var impVor: int64 := self.istImportPass1;
     self.istImportPass1 := 1;
     self.Pass1(head);
@@ -4247,6 +4323,11 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       // uebrigen Datensymbole fielen durch. Alles, was aus dem Knoten gebraucht
       // wird, ist vorher abgeschrieben (_fnRecordSig, _klsRecord, _fldRecord,
       // _mthRecord); die Leser pruefen `>= 0` und ueberspringen -2.
+      // #3840: Enum-Typ eines Globals abschreiben, solange der Knoten gilt.
+      if (self.SymKind(si) == SYM_VAR && self.nutzN > 0) {
+        var nvE: int64 := self._nutzSymEnum(si);
+        if (nvE >= 0) { self._symNutzSetzen(si, nvE + 1); }
+      }
       if (self.SymKind(si) == SYM_VAR || self.SymKind(si) == SYM_CON) {
         self.SetSymNodeIdx(si, -2);
       }
@@ -4339,6 +4420,13 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     // #2014: Deklarationen aus einer .lyu haben keine Rumpfe — nichts zu pruefen.
     if (semaAusLyu == 0) { self.Pass2(head); }
     self._foldFeldGroessen(head);   // #3550: Felder `int64[M]` importierter Typen
+    // #3840: Nutzlast-Enums umgeschrieben -- die Backends muessen DIESEN Baum
+    // nehmen, nicht neu parsen (wie bei Vorlageninstanzen, #3276).
+    if (self.nutzUmbau != nuVor && semaAusLyu == 0) {
+      var nuI: int64 := pcFinden(modName, modLen);
+      if (nuI >= 0) { pcAktualisieren(pcNodes(nuI), self.pNodes, self.pNodeCount, head); }
+    }
+    self.nutzUmbau := nuVor;
 
     self.ffiTrusted := savedTrust;
     self.ffiHerkunftFremd := savedFremd;
@@ -8374,11 +8462,13 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
         // #3164: Varianten eines Nutzlast-Enums muessen programmweit eindeutig
         // sein -- sonst entschiede die Reihenfolge, was `Ok(1)` baut.
         var alt: int64 := self.Lookup(mName, mLen);
-        if (alt >= 0 && self.SymKind(alt) == SYM_CON) {
+        // Eine unit-private Variante einer anderen Unit zaehlt nicht: sie ist hier
+        // unsichtbar.
+        if (alt >= 0 && self.SymKind(alt) == SYM_CON && (alt >= self.privCap || peek8(self.privFlags + alt) == 0)) {
           var am: int64 := self.SymNodeIdx(alt);
-          if (am >= 0 && am < self.pNodeCount && self.sn_kind(am) == SNK_ENUM_MEM
-              && self._strNEq(mName, mLen, self.sn_sVal(am), self.sn_sLen(am)) != 0
-              && (self._nutzDeclVon(am) >= 0 || self._hatNutzlast(ni) != 0)) {
+          if (self._symNutzVon(alt) != 0
+              || (am >= 0 && am < self.pNodeCount && self.sn_kind(am) == SNK_ENUM_MEM
+                  && self._strNEq(mName, mLen, self.sn_sVal(am), self.sn_sLen(am)) != 0 && self._hatNutzlast(ni) != 0)) {
             self._errorNodeName("enum mit Nutzlast: Variantenname schon in einem anderen Enum vergeben (#3164)"c, mem, mName, mLen);
           }
         }
@@ -10952,16 +11042,16 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
         // #3164: Muster eines Nutzlast-Enums zuerst -- eine Variante darf nicht
         // als bindender Name gelesen werden.
         var nutz: int64 := self._nutzMuster(discrim, patNode);
-        if (nutz != 0) { self._nutzBinden(patNode, nutz); }
+        if (nutz >= 0) { self._nutzBinden(patNode, nutz); }
         var patKind: int64 := self.sn_kind(patNode);
         // Ein blanker, nirgends sichtbarer Name BINDET; ein sichtbarer Name bleibt
         // der Verweis, der er war (dieselbe Regel wie cg_genMatch / lowerMatch).
-        if (nutz == 0 && patKind == SNK_PATTERN_LIT && self.sn_sLen(patNode) > 0 && self.sn_iVal(patNode) == 0
+        if (nutz < 0 && patKind == SNK_PATTERN_LIT && self.sn_sLen(patNode) > 0 && self.sn_iVal(patNode) == 0
             && self.Lookup(self.sn_sVal(patNode), self.sn_sLen(patNode)) < 0) {
           self.sn_set_kind(patNode, SNK_PATTERN_BIND);
           patKind := SNK_PATTERN_BIND;
         }
-        if (nutz != 0) {
+        if (nutz >= 0) {
           // erledigt
         } else if (patKind == SNK_PATTERN_OR) {
           self._oderOhneBindung(patNode);   // #3841
@@ -11033,7 +11123,37 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       // WP-2.2-A: Exhaustiveness check for enum discriminants.
       // Only triggered when the discriminant is an identifier of enum type
       // and no wildcard/binding case was found.
-      if (hasWildcard == 0 && self.sn_kind(discrim) == SNK_IDENT) {
+      // #3840: Nutzlast-Enums aus den Saetzen -- die Deklaration kann in einer Unit liegen.
+      var nd: int64 := 0 - 1;
+      if (hasWildcard == 0 && self.sn_kind(discrim) == SNK_IDENT) { nd := self._nutzVariable(discrim); }
+      var nm: int64 := 0;
+      while (nd >= 0 && nm < self.nutzN) {
+        if (self._nutzDeclVon(nm) == nd) {
+          var da: int64 := 0;
+          var nc: int64 := self.sn_c1(ni);
+          while (nc >= 0) {
+            var np: int64 := self.sn_c0(nc);
+            // ein Fall mit Waechter deckt nicht ab
+            if (self.sn_c2(nc) < 0 && (self.sn_kind(np) == SNK_PATTERN_ENUM || self.sn_kind(np) == SNK_PATTERN_LIT)
+                && self._strNEq(self.sn_sVal(np), self.sn_sLen(np), self._nutzName(nm), self._nutzNameL(nm)) != 0) { da := 1; }
+            nc := self.sn_next(nc);
+          }
+          if (da == 0) {
+            var nl: int64 := 0;
+            var ntok: int64 := self.sn_tokIdx(ni);
+            if (ntok >= 0 && ntok < self.pTokCount) { nl := self.sn_tokLine(ntok); }
+            PrintStr("sema error (line "c);
+            PrintInt(nl);
+            PrintStr("): match does not cover variant '"c);
+            self._printSrcName(self._nutzName(nm), self._nutzNameL(nm));
+            PrintStr("' -- add a case or a wildcard _ => { ... }\n"c);
+            self.hadError   := 1;
+            self.errorCount += 1;
+          }
+        }
+        nm += 1;
+      }
+      if (nd < 0 && hasWildcard == 0 && self.sn_kind(discrim) == SNK_IDENT) {
         var enumDecl: int64 := self._findEnumDeclForIdent(discrim);
         if (enumDecl >= 0) {
           // Walk every declared enum member and verify coverage
@@ -11046,9 +11166,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
             while (mc3 >= 0 && covered == 0) {
               var pat3: int64 := self.sn_c0(mc3);
               var pk3: int64 := self.sn_kind(pat3);
-              // #3164: ein Fall mit Waechter deckt eine Nutzlast-Variante nicht ab.
-              if (self.sn_c2(mc3) >= 0 && self._nutzDeclVon(mem) >= 0) {
-              } else if (pk3 == SNK_PATTERN_ENUM || pk3 == SNK_PATTERN_LIT) {
+              if (pk3 == SNK_PATTERN_ENUM || pk3 == SNK_PATTERN_LIT) {
                 if (self._strNEq(self.sn_sVal(pat3), self.sn_sLen(pat3), mName, mLen) != 0) {
                   covered := 1;
                 }
@@ -15484,6 +15602,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self.nutzTab    := 0;
     self.nutzN      := 0;
     self.nutzCap    := 0;
+    self.nutzE := 0; self.nutzEN := 0; self.nutzECap := 0;   // #3840
+    self.symNutz := 0; self.symNutzCap := 0; self.nutzUmbau := 0; self.kompiliereUnit := 0;
     self.pMuTab     := 0;
     self.pMuCount   := 0;
     self.lyuDeklTiefe := 0;

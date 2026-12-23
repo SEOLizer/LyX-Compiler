@@ -151,7 +151,6 @@ meldet int-muster "nur seine Varianten" "$M match e { case 1 => {} case _ => {} 
 meldet blankes-bindemuster "nur seine Varianten" "$M match e { case x => {} } return 0; }"
 meldet leere-bindung "Bindungsname" "$M match e { case Ok() => {} case _ => {} } return 0; }"
 meldet komma-am-ende "Bindungsname" "$M match e { case Ok(v,) => {} case _ => {} } return 0; }"
-meldet pub-enum "ueber Unitgrenzen" "pub enum F { A(int64) } fn main(): int64 { return 0; }"
 meldet vergleich "zwischen einer als dieses Enum" "$M if (e < Nix) { return 1; } return 0; }"
 meldet vergleich-werte "gegen eine Variante ohne Nutzlast" "$M var f: E := Nix; if (e == f) { return 1; } return 0; }"
 meldet vergleich-nutzlast "zwischen einer als dieses Enum" "$M if (e == Ok(1)) { return 1; } return 0; }"
@@ -170,12 +169,6 @@ meldet folgemarke-zu-gross "ausserhalb von 0..4294967295" "enum F { A(int64) = 4
 meldet doppelter-name "Variantenname schon" "enum F { A(int64), Ok(f64) } fn main(): int64 { return 0; }"
 meldet typ-nicht-erlaubt "erlaubt sind" "enum F { A(int32) } fn main(): int64 { return 0; }"
 meldet klammer-ohne-nutzlast "Muster mit Klammern" "enum P { R, G } fn main(): int64 { var p: P := R; match p { case R(x) => {} case _ => {} } return 0; }"
-
-printf 'unit u;\nenum U { UA(int64), UB }\n' > "$TMP/u.lyx"
-printf 'import u;\nfn main(): int64 { return 0; }\n' > "$TMP/n.lyx"
-if "$LYXC" "$TMP/n.lyx" --std-path="$ROOT" -I "$TMP" -o "$TMP/n.bin" > "$TMP/c.log" 2>&1; then bad "unit: uebersetzt"
-elif grep -q "ueber Unitgrenzen" "$TMP/c.log"; then ok "unit"
-else bad "unit: $(grep -i error "$TMP/c.log" | head -2)"; fi
 
 echo "$PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
