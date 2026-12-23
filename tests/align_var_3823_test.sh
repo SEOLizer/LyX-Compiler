@@ -5,6 +5,7 @@
 # @dal, @stack_limit, @wcet, @integrity, @jni, @operation; @align auf arm64/riscv64. Gemessen wird die
 # ADRESSE, nicht das Vorhandensein.
 set -uo pipefail
+. "$(dirname "$0")/lib/qemu.sh"
 ulimit -c 0
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
@@ -40,7 +41,7 @@ if [ $rc -ne 0 ] && grep -q "Zweierpotenz" "$TMP/b.err"; then echo "PASS krumme 
 # #3823/#3893: @align auf arm64/riscv64 -- Adresse mod N, auch ueber Unitgrenze.
 printf 'unit alu;\npub var pad9: int64;\n@align(512) pub var UA: int64;\n' > "$TMP/alu.lyx"
 printf 'import alu;\nvar pad: int64;\n@align(256) var G: int64 := 5;\nvar pad2: int64;\n@align(4096) var H: int64;\nfn main(): int64 { H := 1; PrintInt(@G %% 256); PrintStr(" "c); PrintInt(@H %% 4096); PrintStr(" "c); PrintInt(@UA %% 512); PrintStr(" "c); PrintInt(G + H); return 0; }\n' > "$TMP/d.lyx"
-for z in "arm64 qemu-aarch64" "riscv64 qemu-riscv64"; do
+for z in "arm64 ${QEMU_ARM64:-qemu-fehlt}" "riscv64 ${QEMU_RISCV64:-qemu-fehlt}"; do
   set -- $z
   command -v $2 >/dev/null || { echo "SKIP @align $1"; continue; }
   "$LYXC" "$TMP/d.lyx" --std-path="$ROOT" -I "$TMP" --target=$1 -o "$TMP/d_$1" >/dev/null 2>"$TMP/d.err" || { echo "FAIL @align $1: $(grep -m1 -i error "$TMP/d.err")"; FAIL=1; continue; }
@@ -49,9 +50,9 @@ for z in "arm64 qemu-aarch64" "riscv64 qemu-riscv64"; do
 done
 
 printf 'var a: int64;\n@align(4096) var B: int64 := 3;\nvar c: int64 := 4;\nvar d: int64 := 5;\n@align(512) var E: int64 := 6;\nfn main(): int64 { PrintInt(@B %% 4096 + @E %% 512); PrintStr(" "c); PrintInt(B + c + d + E); return 0; }\n' > "$TMP/f.lyx"
-if command -v qemu-aarch64 >/dev/null; then
+if [ -n "$QEMU_ARM64" ]; then
   "$LYXC" "$TMP/f.lyx" --std-path="$ROOT" --target=arm64 -o "$TMP/f" >/dev/null 2>&1
-  got="$(qemu-aarch64 "$TMP/f" 2>&1)"; [ "$got" = "0 18" ] && echo "PASS viele Fuellplaetze" || { echo "FAIL Fuellplaetze: '$got'"; FAIL=1; }
+  got="$("$QEMU_ARM64" "$TMP/f" 2>&1)"; [ "$got" = "0 18" ] && echo "PASS viele Fuellplaetze" || { echo "FAIL Fuellplaetze: '$got'"; FAIL=1; }
 fi
 # .lyu: die Ausrichtung ginge beim Anhaengen verloren -- abgewiesen statt schief.
 if "$LYXC" "$TMP/alu.lyx" --std-path="$ROOT" --target=arm64 --compile-unit -o "$TMP/alu.lyu" >"$TMP/l.err" 2>&1; then echo "FAIL .lyu mit @align angenommen"; FAIL=1

@@ -3,6 +3,7 @@
 # kennen, die erst spaeter uebersetzt werden (x86-64 verglich nur die bis dahin
 # bekannten: "invalid cast"). Interface- und Klassenziel, beide Seiten.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$(dirname "$0")/lib/qemu.sh"
 LYXC="${LYXC:-$ROOT/lyxc}"
 case "$LYXC" in /*) ;; *) LYXC="$PWD/$LYXC" ;; esac
 . "$ROOT/tests/lib/lyxc_guard.sh"
@@ -58,7 +59,7 @@ lauf() { # name target qemu
     if [ "$aus" = "$SOLL" ]; then ok "$1"; else no "$1: $(echo "$aus" | tr '\n' ' ')"; fi
 }
 lauf x86_64 "" ""
-for z in arm64:qemu-aarch64 riscv64:qemu-riscv64; do
+for z in "arm64:${QEMU_ARM64:-qemu-fehlt}" "riscv64:${QEMU_RISCV64:-qemu-fehlt}"; do
     if command -v "${z#*:}" >/dev/null; then lauf "${z%:*}" "--target=${z%:*}" "${z#*:}"; else echo "SKIP ${z%:*}"; fi
 done
 # Vorkompilierte Units (Objektabbild, ohne Quelle): der Vergleich entsteht auch

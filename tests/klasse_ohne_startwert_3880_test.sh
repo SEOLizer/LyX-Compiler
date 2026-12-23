@@ -3,6 +3,7 @@
 # IR-Zielen null (Absturz beim ersten Feldzugriff). Gemessen wird der WERT auf
 # allen Zielen; Gegenseite: `K?`, globale Variable und Klassenfeld bleiben null.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$(dirname "$0")/lib/qemu.sh"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
@@ -45,6 +46,6 @@ lauf() { # ziel, runner
   if [ $rc = 0 ] && [ "$out" = "$SOLL" ]; then echo "PASS $1"; else echo "FAIL $1: rc=$rc '$out' (Soll '$SOLL')"; FAIL=1; fi
 }
 lauf x86_64 ""
-if command -v qemu-aarch64 >/dev/null; then lauf arm64 qemu-aarch64; else echo "SKIP arm64"; fi
-if command -v qemu-riscv64 >/dev/null; then lauf riscv64 qemu-riscv64; else echo "SKIP riscv64"; fi
+if [ -n "$QEMU_ARM64" ]; then lauf arm64 "$QEMU_ARM64"; else echo "SKIP arm64"; fi
+if [ -n "$QEMU_RISCV64" ]; then lauf riscv64 "$QEMU_RISCV64"; else echo "SKIP riscv64"; fi
 exit $FAIL

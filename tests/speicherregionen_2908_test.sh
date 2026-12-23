@@ -20,6 +20,7 @@
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"
+. "$(dirname "$0")/lib/qemu.sh"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 PASS=0; FAIL=0
 ok() { echo "PASS $1"; PASS=$((PASS+1)); }
@@ -322,8 +323,8 @@ ir() {
   done
 }
 ir ir.x86 linux env
-ir ir.arm64 linux-arm64 qemu-aarch64
-ir ir.riscv64 linux-riscv64 qemu-riscv64
+ir ir.arm64 linux-arm64 "${QEMU_ARM64:-qemu-fehlt}"
+ir ir.riscv64 linux-riscv64 "${QEMU_RISCV64:-qemu-fehlt}"
 if [ -n "$NODE" ]; then
   wasm_lauf() { "$NODE" "$TMP/wirt.mjs" "$1" main; }
   ir ir.wasm32 wasm32 wasm_lauf
@@ -342,11 +343,11 @@ for m in "" --move-fault; do
 done
 
 # `fault hard` auf dem IR-Weg: Abbruch (Exit 1), ohne Hook ruhig.
-if command -v qemu-aarch64 >/dev/null 2>&1; then
+if [ -n "$QEMU_ARM64" ]; then
   for m in "" --move-fault; do
     soll=0; [ -n "$m" ] && soll=1
     "$LYXC" --std-path="$ROOT" --target=linux-arm64 --speicherprofil="$TMP/ph.txt" $m "$TMP/irq.lyx" -o "$TMP/irh" >"$TMP/irh.err" 2>&1
-    qemu-aarch64 "$TMP/irh" >/dev/null 2>&1; rc=$?
+    "$QEMU_ARM64" "$TMP/irh" >/dev/null 2>&1; rc=$?
     [ "$rc" = "$soll" ] && ok "ir.hart$m" || no "ir.hart$m" "rc=$rc want $soll"
   done
 fi
@@ -386,7 +387,7 @@ fn main(): int64 {
   return 0;
 }'
 printf '%s\n' "$Q_TMR" > "$TMP/tmr.lyx"
-for z in "linux env" "linux-arm64 qemu-aarch64" "linux-riscv64 qemu-riscv64"; do
+for z in "linux env" "linux-arm64 ${QEMU_ARM64:-qemu-fehlt}" "linux-riscv64 ${QEMU_RISCV64:-qemu-fehlt}"; do
   set -- $z
   command -v "$2" >/dev/null 2>&1 || { echo "SKIP ir.tmr.$1"; continue; }
   for m in "" --move-fault; do
@@ -400,7 +401,7 @@ done
 # EIN Block je Region auch ueber Units: Abstand unter 4096, und die Belegung zaehlt gemeinsam.
 printf 'unit ra2908;\nvar u: int64 region KLEIN := 5;\npub fn wo(): int64 { return @u; }\n' > "$TMP/ra2908.lyx"
 printf 'import ra2908;\nimport src.std.io;\nvar w: int64 region KLEIN := 1;\nfn main(): int64 { var d: int64 := @w - wo(); PrintLn(d == 8 || d == 0 - 8); return 0; }\n' > "$TMP/mo.lyx"
-for z in "linux env" "linux-arm64 qemu-aarch64"; do
+for z in "linux env" "linux-arm64 ${QEMU_ARM64:-qemu-fehlt}"; do
   set -- $z
   "$LYXC" --std-path="$ROOT" -I "$TMP" --target="$1" --speicherprofil="$TMP/p.txt" "$TMP/mo.lyx" -o "$TMP/mo" >"$TMP/mo.err" 2>&1
   got="$("$2" "$TMP/mo" 2>/dev/null)"
