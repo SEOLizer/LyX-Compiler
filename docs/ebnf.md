@@ -570,11 +570,12 @@ sagen, wo ein Attribut stehen darf; diese Tabelle schraenkt sie ein.
 sind eigene Anweisungen und gelten fuer das Folgende. In einer Attributkette
 ist von ihnen nur `@energy` an einer Funktion zulaessig.
 
-In einem `@if`-Block auf oberster Ebene sind `@dal`, `@stack_limit`, `@wcet`,
-`@integrity`, `@jni` und `@operation` nicht umgesetzt und werden abgewiesen.
-`@must_use`, `@volatile`, `@redundant` und `@align` gelten dort wie ausserhalb
-(#3823). `@align(N)` an einer Modulvariablen legt den Slot auf eine N-Grenze
-(Zweierpotenz bis 4096; x86-64).
+In einem `@if`-Block auf oberster Ebene gelten die Attribute wie ausserhalb
+(`@dal`, `@stack_limit`, `@wcet`, `@integrity`, `@jni`, `@operation`,
+`@must_use`, `@volatile`, `@redundant`, `@align`; #3823, #3893); im nicht
+genommenen Zweig sind sie wirkungslos. `@accuracy` und `@numeric` bleiben dort
+abgewiesen. `@align(N)` an einer Modulvariablen legt den Slot auf eine N-Grenze
+(Zweierpotenz bis 4096; gemessen auf x86-64, arm64 und riscv64).
 
 ---
 
