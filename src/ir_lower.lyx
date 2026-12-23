@@ -39,6 +39,8 @@ con NODE_OFF_SLEN:   int64 := 72;
 con GEN_SYN_BASIS:   int64 := 1099511627776;
 // #2143: erster Index der Funktionstyp-Kette (clFnwSyn), 2^41.
 con FNW_SYN_BASIS:   int64 := 2199023255552;
+// #3894: erster Index der Typknoten fremder Namen (ftyBuf), 2^42.
+con FTY_SYN_BASIS:   int64 := 4398046511104;
 
 // localNameBuf entry (24 bytes): nameOff + nameLen + slot
 con LOCAL_REC_SIZE:       int64 := 24;
@@ -2043,6 +2045,13 @@ pub type IRLower = class {
   // lyxc.lyx, dieselben Werte wie fuer sema und x86). 0 = nicht gesetzt —
   // dann sind die Systemkonstanten unbekannt und scheitern laut.
   irArchCode:   int64;
+  // #3894: Fundstelle der letzten Tupelrueckgabe aus _tupelSuche (Modul der
+  // Importliste, Typknoten dort); tsRt = -1 ohne Fund.
+  tsMod:        int64;
+  tsRt:         int64;
+  ftyBuf:       int64;   // #3894: Typknoten fremder Namen (_neuerTypKnoten)
+  ftyN:         int64;
+  ftyCap:       int64;
   irOsCode:     int64;
   // #2147: Zugriffsart (Breite | Vorzeichen << 8) des zuletzt ueber
   // _instanceFieldOffset aufgeloesten Feldes; 0 = acht Byte.
@@ -2193,6 +2202,7 @@ pub type IRLower = class {
     self.modSeenBuf := alloc(65536); self.modSeenPair := alloc(32768);
     self.modSeenN := 0; self.modSeenUsed := 0;
     self.impLstSrc := 0; self.impLstNodes := 0; self.impLstCnt := 0;
+    self.tsRt := 0 - 1; self.ftyBuf := 0; self.ftyN := 0; self.ftyCap := 0;
     self.impLstHead := 0; self.impLstN := 0;
     self.impLstNurDekl := 0;   // #2014
     self.wantCap := 1024;
@@ -2375,6 +2385,7 @@ self.irAliasRuf := 0;
   
   fn nodeOff(i: int64): int64 {
     if i >= GEN_SYN_BASIS {   // #2143
+      if i >= FTY_SYN_BASIS { return self.ftyBuf + (i - FTY_SYN_BASIS) * 88; }
       if i >= FNW_SYN_BASIS { return self.clFnwSyn + (i - FNW_SYN_BASIS) * 88; }
       return self.genSynBuf + (i - GEN_SYN_BASIS) * 88;
     }
@@ -17697,6 +17708,48 @@ self.irAliasRuf := 0;
     return 0;
   }
 
+  // #3894: Element `pos` des Tupeltyps (tsMod, tsRt) als Typknoten der EIGENEN
+  // Tabelle. Nur einfache Typnamen (`int64`, `P`); alles andere bleibt typlos.
+  fn _fremdTupelElem(pos: int64): int64 {
+    var svS: pchar := self.src; var svN: int64 := self.nodes; var svC: int64 := self.nodeCount;
+    self.src       := peek64(self.impLstSrc + self.tsMod * 8) as pchar;
+    self.nodes     := peek64(self.impLstNodes + self.tsMod * 8);
+    self.nodeCount := peek64(self.impLstCnt + self.tsMod * 8);
+    var e: int64 := self.nodeC0(self.tsRt);
+    if pos == 1 && e >= 0 { e := self.nodeNext(e); }
+    var np: pchar := 0 as pchar;
+    var nl: int64 := 0;
+    if e >= 0 && self.nodeKind(e) == NK_TYPE_NAME && self.nodeC0(e) < 0 {
+      np := self.nodeSVal(e); nl := self.nodeSLen(e);
+    }
+    self.src := svS; self.nodes := svN; self.nodeCount := svC;
+    if np == 0 as pchar { return 0 - 1; }
+    return self._neuerTypKnoten(np, nl);
+  }
+
+  // Ein NK_TYPE_NAME ausserhalb der Knotentabelle (Basis FTY_SYN_BASIS, siehe
+  // nodeOff). SVAL ist relativ zum jetzigen self.src, der Name liegt in dem
+  // der fremden Unit; der Knoten gilt nur in diesem Modul.
+  fn _neuerTypKnoten(np: pchar, nl: int64): int64 {
+    if self.ftyN >= self.ftyCap {
+      var nc: int64 := self.ftyCap * 2 + 32;
+      var nb: int64 := alloc(nc * PARSER_NODE_SIZE);
+      if self.ftyN > 0 { memcpy(nb, self.ftyBuf, self.ftyN * PARSER_NODE_SIZE); }
+      self.ftyBuf := nb; self.ftyCap := nc;
+    }
+    var i: int64 := FTY_SYN_BASIS + self.ftyN;
+    var at: int64 := self.ftyBuf + self.ftyN * PARSER_NODE_SIZE;
+    self.ftyN := self.ftyN + 1;
+    poke64(at, NK_TYPE_NAME);
+    var z: int64 := NODE_OFF_C0;
+    while z <= NODE_OFF_NEXT { poke64(at + z, 0 - 1); z := z + 8; }
+    poke64(at + NODE_OFF_TOKIDX, 0); poke64(at + NODE_OFF_IVAL, 0);
+    poke64(at + NODE_OFF_SVAL, (np as int64) - (self.src as int64));
+    poke64(at + NODE_OFF_SLEN, nl);
+    poke64(at + NODE_OFF_ISPUB, 0);
+    return i;
+  }
+
   fn _tupelTyp(rt: int64): int64 {
     if rt < 0 { return 0; }
     if self.nodeKind(rt) == NK_TYPE_TUPLE { return 1; }
@@ -17730,12 +17783,14 @@ self.irAliasRuf := 0;
           if kl == 0 {
             if self.nodeKind(d) == NK_FUNC_DECL && self.seq(self.nodeSVal(d), self.nodeSLen(d), mp, ml) {
               erg := self._tupelTyp(self.nodeC1(d));
+              if erg == 1 { self.tsMod := m; self.tsRt := self.nodeC1(d); }
             }
           } else if self.nodeKind(d) == NK_TYPE_DECL && self.seq(self.nodeSVal(d), self.nodeSLen(d), kp, kl) {
             var mm: int64 := self.nodeC1(d);
             while mm >= 0 && erg == 0 - 2 {
               if self.nodeKind(mm) == NK_FUNC_DECL && self.seq(self.nodeSVal(mm), self.nodeSLen(mm), mp, ml) {
                 erg := self._tupelTyp(self.nodeC1(mm));
+                if erg == 1 { self.tsMod := m; self.tsRt := self.nodeC1(mm); }
               }
               mm := self.nodeNext(mm);
             }
@@ -17879,6 +17934,7 @@ self.irAliasRuf := 0;
       // IRO_LOAD_ERRVAL den Fehlerschatten eines LyxOS-Syscalls. arm64 und
       // riscv kennen den Opcode nicht und wiesen ab; auf lyxos liefen beide
       // Werte still falsch.
+      self.tsRt := 0 - 1;
       var tvTupel: int64 := self._tupelRuf(initExpr);
       // Die Elementtypen, wenn die Deklaration in DIESEM Modul steht (ein
       // Typknoten gilt nur in seiner Tabelle): `var n, p := f(); p.x` braucht
@@ -17908,6 +17964,11 @@ self.irAliasRuf := 0;
             tvTyp0 := self._genTypFuer(tvD, initExpr, tvTyp0);
             tvTyp1 := self._genTypFuer(tvD, initExpr, tvTyp1);
           }
+        } else if self.tsRt >= 0 && self.nodeIVal(initExpr) != 2 {
+          // #3894: die Deklaration steht in einer anderen Unit -- die
+          // Elementnamen als eigene Typknoten uebernehmen.
+          tvTyp0 := self._fremdTupelElem(0);
+          tvTyp1 := self._fremdTupelElem(1);
         }
       }
       // #2838: Eine Nutzerfunktion ohne Tupelrueckgabe hat keinen zweiten Wert.
@@ -24495,6 +24556,8 @@ self.irAliasRuf := 0;
       else if (pnK == NK_FIELD) {
         var pnFt: int64 := self._exprTypeNode(nd);
         if pnFt >= 0 { pnArt := self._printArtVonTypname(self.nodeSVal(pnFt), self.nodeSLen(pnFt)); }
+        // #3894: Feld eines Structs aus anderer Unit -- nur sein Typname ist greifbar.
+        else if self._exprKlasse(nd) != 0 { pnArt := self._printArtVonTypname(self._ekP, self._ekL); }
       }
       // #2555: `PrintLn(h.q[1])` — ein Feldelement. _exprTypeNode kennt NK_INDEX (#2260),
       // die Klassifikation las es hier nicht; gleiche Herkunft, gleiche Auskunft.
