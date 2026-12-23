@@ -10,7 +10,7 @@ PASS=0; FAIL=0
 M='fn main(): int64 {'; E='return 0; }'
 fall() { # soll(nein|ja) marke quelltext
   printf '%s\n' "$3" > "$TMP/t.lyx"
-  if "$LYXC" "$TMP/t.lyx" --std-path="$ROOT" -o "$TMP/t" >"$TMP/log" 2>&1; then ist=ja
+  if (cd "$TMP" && "$LYXC" t.lyx --std-path="$ROOT" -o t) >"$TMP/log" 2>&1; then ist=ja
   elif grep -q '(#3811)' "$TMP/log"; then ist=nein
   else ist=anderer_fehler; fi
   if [ "$ist" = "$1" ]; then echo "PASS $2"; PASS=$((PASS+1)); else echo "FAIL $2: $ist"; FAIL=$((FAIL+1)); grep -m2 -i error "$TMP/log"; fi
