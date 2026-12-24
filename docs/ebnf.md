@@ -1058,6 +1058,11 @@ TupleType           = "(" Type "," Type ")" ;
    bei `virtual`/`override` und ueber einen Interface-Typ die des Objekts
    (#4027; bis dahin band x86-64 die der statischen Klasse).
 
+   `var u := form.Handle` ist ebenfalls ein Methodenzeiger. Die Rueckgabe darf
+   `f64`, `bool` oder ein Struct sein. Ein `fn(...)`-Ziel nimmt keinen
+   Methodenzeiger, weil es nur eine Adresse traegt: die Uebersetzung bricht ab
+   (#4038). `method(...)` und `closure(...)` nehmen ihn.
+
    Der Typ darf inline geschrieben werden (`var f: fn(int64): int64 := g;`) --
    als lokale Variable, als Parameter und als Feld. Bis 1.0.11B stuerzte der
    AUFRUF eines inline geschriebenen fn-Zeigers ab, weil der Aufrufpfad ihn nur

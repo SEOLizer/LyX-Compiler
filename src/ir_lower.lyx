@@ -1714,6 +1714,16 @@ fn _irVermittlerRumpf(l: IRLower, b: int64, pErst: int64) {
   l.irAddInstrDirect(IRO_STORE_LOCAL, l.retValTemp, erg, -1, 0);
 }
 
+// Globale g := wert, erst jetzt sichtbar; fuer andere Faeden auf arm64/riscv64 braucht
+// es die Ordnung.
+fn _irSatzVeroeffentlichen(l: IRLower, g: int64, wert: int64) {
+  if l._arenaAtomar() != 0 {
+    var ga: int64 := l.allocTemp();
+    l.irAddInstrDirect(IRO_LOAD_GLOBAL_ADDR, ga, g, -1, 0);
+    l._rufArg(250, ga, wert, 0 - 1);   // atomic_store
+  } else { l.irAddInstrDirect(IRO_STORE_GLOBAL, g, wert, -1, 0); }
+}
+
 // Satz {code, obj} -- oder, mit `kopf` >= 0, der closure-Satz
 // {kopf, -> {code, obj}, code, obj}. Je Stelle eine verborgene Globale: dasselbe
 // Paar bekommt denselben Satz; ein neuer kommt aus der Bump-Arena (ein IRO_ALLOC
@@ -1753,6 +1763,61 @@ fn _irSatzMerken(l: IRLower, code: int64, obj: int64, kopf: int64): int64 {
   l.irEmitBrFalse(gO, lNeu);
   l.irEmitJmp(lEnde);
   l.irEmitLabel(lNeu);
+  // #4038: anderes Paar als zuletzt -- programmweite Tabelle ueber (code, obj), damit
+  // wiederkehrende Paare nur einmal belegen. Wie cg_emitMethodSatz.
+  // shortcut: 4096 Plaetze, 8 Proben; darueber belegt jede Bindung wieder einen Satz.
+  var tg: int64 := l.mrTab0;
+  if kopf >= 0 { tg := l.mrTab1; }
+  if tg < 0 {
+    var tnm: int64 := alloc(32);
+    if kopf >= 0 { memcpy(tnm, "__lyx_mrtab1000"c as int64, 16); }
+    else { memcpy(tnm, "__lyx_mrtab0000"c as int64, 16); }
+    tg := l._versteckteGlobale(tnm as pchar, 15);
+    if kopf >= 0 { l.mrTab1 := tg; } else { l.mrTab0 := tg; }
+  }
+  var tab: int64 := l.allocTemp();
+  l.irAddInstrDirect(IRO_LOAD_GLOBAL, tab, tg, -1, 0);
+  var lDa: int64 := l.genLabel();
+  var lSuche: int64 := l.genLabel();
+  var lLeer: int64 := l.genLabel();
+  var lWeiter: int64 := l.genLabel();
+  var lFertig: int64 := l.genLabel();
+  l.irEmitBrFalse(l._t1Rechnung(IRO_CMP_EQ, tab, nullT), lDa);
+  var bytes: int64 := l._konst(32768);
+  var frisch: int64 := l.allocTemp();
+  l.irAddInstrDirect(IRO_ALLOC, frisch, bytes, -1, 0);
+  l.irAddInstrDirect(IRO_STORE_LOCAL, tab, frisch, -1, 0);
+  _irSatzVeroeffentlichen(l, tg, tab);
+  l.irEmitLabel(lDa);
+  var idx: int64 := l.allocTemp();
+  l.irAddInstrDirect(IRO_STORE_LOCAL, idx, l._t1Rechnung(IRO_XOR,
+    l._t1Rechnung(IRO_SHR, obj, l._konst(3)), l._t1Rechnung(IRO_SHR, code, l._konst(2))), -1, 0);
+  var proben: int64 := l.allocTemp();
+  l.irAddInstrDirect(IRO_STORE_LOCAL, proben, l._konst(8), -1, 0);
+  var platz: int64 := l.allocTemp();
+  l.irEmitLabel(lSuche);
+  l.irAddInstrDirect(IRO_STORE_LOCAL, platz, l._t1Rechnung(IRO_ADD, tab,
+    l._t1Rechnung(IRO_MUL, l._t1Rechnung(IRO_AND, idx, l._konst(4095)), l._konst(8))), -1, 0);
+  var e: int64 := l.allocTemp();
+  l.irAddInstrDirect(IRO_LOAD_FIELD, e, platz, 0, 0);
+  l.irEmitBrFalse(l._t1Rechnung(IRO_CMP_EQ, e, nullT), lWeiter);
+  l.irEmitJmp(lLeer);
+  l.irEmitLabel(lWeiter);
+  var lNaechster: int64 := l.genLabel();
+  var eC: int64 := l.allocTemp();
+  l.irAddInstrDirect(IRO_LOAD_FIELD, eC, e, ab, 0);
+  l.irEmitBrFalse(l._t1Rechnung(IRO_CMP_EQ, eC, code), lNaechster);
+  var eO: int64 := l.allocTemp();
+  l.irAddInstrDirect(IRO_LOAD_FIELD, eO, e, ab + 8, 0);
+  l.irEmitBrFalse(l._t1Rechnung(IRO_CMP_EQ, eO, obj), lNaechster);
+  l.irAddInstrDirect(IRO_STORE_LOCAL, satz, e, -1, 0);
+  l.irEmitJmp(lFertig);
+  l.irEmitLabel(lNaechster);
+  l.irAddInstrDirect(IRO_STORE_LOCAL, idx, l._t1Rechnung(IRO_ADD, idx, l._konst(1)), -1, 0);
+  l.irAddInstrDirect(IRO_STORE_LOCAL, proben, l._t1Rechnung(IRO_SUB, proben, l._konst(1)), -1, 0);
+  l.irEmitBrFalse(l._t1Rechnung(IRO_CMP_EQ, proben, nullT), lSuche);
+  l.irAddInstrDirect(IRO_STORE_LOCAL, platz, nullT, -1, 0);   // Tabelle voll
+  l.irEmitLabel(lLeer);
   // satz wird zweimal beschrieben -- nur ueber STORE_LOCAL (siehe _arenaAlloc).
   var neu: int64 := l._arenaAlloc(groesse);
   l.irAddInstrDirect(IRO_STORE_LOCAL, satz, neu, -1, 0);
@@ -1768,12 +1833,16 @@ fn _irSatzMerken(l: IRLower, code: int64, obj: int64, kopf: int64): int64 {
     l.irAddInstrDirect(IRO_FUNC_ADDR, k, kopf, -1, 0);
     l.irAddInstrDirect(IRO_STORE_FIELD, 0, k, satz, 0);
   }
-  // Erst jetzt sichtbar; fuer andere Faeden auf arm64/riscv64 braucht es die Ordnung.
-  if l._arenaAtomar() != 0 {
-    var ga: int64 := l.allocTemp();
-    l.irAddInstrDirect(IRO_LOAD_GLOBAL_ADDR, ga, g, -1, 0);
-    l._rufArg(250, ga, satz, 0 - 1);   // atomic_store
-  } else { l.irAddInstrDirect(IRO_STORE_GLOBAL, g, satz, -1, 0); }
+  var lOhne: int64 := l.genLabel();
+  var lNicht: int64 := l.genLabel();
+  l.irEmitBrFalse(l._t1Rechnung(IRO_CMP_EQ, platz, nullT), lNicht);
+  l.irEmitJmp(lOhne);
+  l.irEmitLabel(lNicht);
+  if l._arenaAtomar() != 0 { l._rufArg(250, platz, satz, 0 - 1); }
+  else { l.irAddInstrDirect(IRO_STORE_FIELD, 0, satz, platz, 0); }
+  l.irEmitLabel(lOhne);
+  l.irEmitLabel(lFertig);
+  _irSatzVeroeffentlichen(l, g, satz);
   l.irEmitLabel(lEnde);
   return satz;
 }
@@ -2213,6 +2282,8 @@ pub type IRLower = class {
   // NK_IDENT lookups as the final fallback (after locals + params).
   globalNameBuf: int64;
   globalNameCnt: int64;
+  mrTab0: int64;   // #4038: Globale der Satz-Tabelle (blank / mit closure-Kopf), -1 = keine
+  mrTab1: int64;
   globalNameCap: int64;
 
   // #2019: Modulkonstanten mit String-Anfangswert. Sie stehen NICHT in
@@ -2682,6 +2753,7 @@ pub type IRLower = class {
     self.globalNameCap := 32;
     self.globalNameBuf := alloc(32 * 32);
     self.globalNameCnt := 0;
+    self.mrTab0 := 0 - 1; self.mrTab1 := 0 - 1;
     self.conStrCap := 16;                 // #2019
     self.conStrBuf := alloc(16 * 24);
     self.conStrCnt := 0;

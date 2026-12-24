@@ -139,5 +139,34 @@ printf '%s\nfn main(): int64 { var b: B := new B(); var t: TM := b.g; var u := b
 (cd "$TMP" && "$LYXC" c.lyx --std-path="$ROOT" -o c > c.log 2>&1) || fail "closure(..) abgewiesen: $(grep -m2 -i error "$TMP/c.log")"
 ist="$(cd "$TMP" && timeout 60 ./c 2>&1)"; [ "$ist" = "4141" ] || fail "closure(..) '$ist'"
 
+# Wechselnde Empfaenger an EINER Stelle: wiederkehrende Paare belegen nur einmal
+# (vorher je Wechsel ein Satz: 4 Mio. Wechsel = ueber 60 MB). Auch als closure-Wert,
+# und die gehaltene Referenz behaelt ihr Ziel.
+cat > "$TMP/w.lyx" <<'LYX'
+type TM = method(int64): int64;
+type B = class { k: int64; fn v(x: int64): int64 { return x + self.k; } };
+fn rc(m: closure(int64): int64): int64 { return m(0); }
+fn main(): int64 {
+  var o: B[5]; var i: int64 := 0;
+  while (i < 5) { var n: B := new B(); n.k := i; o[i] := n; i := i + 1; }
+  var alt: TM; var s: int64 := 0; i := 0;
+  while (i < 2000000) { var r: B := o[i % 5]; var t: TM := r.v; if (i == 1) { alt := t; } s := s + t(0) + rc(r.v); i := i + 1; }
+  PrintInt(s + alt(100));
+  return 0;
+}
+LYX
+for ziel in x86_64 arm64 riscv64; do
+  q=""; z=""
+  [ $ziel = arm64 ] && { q="${QEMU_ARM64:-qemu-fehlt}"; z=--target=arm64; }
+  [ $ziel = riscv64 ] && { q="${QEMU_RISCV64:-qemu-fehlt}"; z=--target=riscv64; }
+  [ -z "$q" ] || command -v "$q" >/dev/null || continue
+  (cd "$TMP" && "$LYXC" w.lyx --std-path="$ROOT" $z -o w_$ziel > w_$ziel.log 2>&1) \
+    || { fail "$ziel w uebersetzt nicht: $(grep -m2 -i error "$TMP/w_$ziel.log")"; continue; }
+  ist="$(cd "$TMP" && /usr/bin/time -o kb -f %M timeout 120 $q ./w_$ziel 2>&1)"; rc=$?
+  [ $rc = 0 ] && [ "$ist" = 8000101 ] || fail "$ziel w rc=$rc '$ist'"
+  kb="$(tail -1 "$TMP/kb")"
+  [ "$kb" -lt 40000 ] || fail "$ziel w: $kb kB (Satz je Empfaengerwechsel)"
+done
+
 [ $FAIL = 0 ] && echo "PASS: Methodenreferenzen (#4038)"
 exit $FAIL

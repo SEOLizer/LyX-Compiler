@@ -414,6 +414,7 @@ con CG_PATCH_VORLAGE:     int64 := 65536;
 
 con CGN_TYPE_DECL:  int64 := 10;
 con CGN_METHOD_PTR: int64 := 129;  // B2: method(...): R fat-pointer-Typ-Node
+con CG_MR_PLAETZE: int64 := 4096;   // #4038: Satz-Tabelle der Methodenzeiger (Zweierpotenz)
 con CG_FW_METHODE_INLINE: int64 := -1000000000;  // #4038: Laengenfeld in fnWertFnList
 con CGN_FN_PTR_NODE: int64 := 55;  // fn(...): R thin-fn-pointer-Typ-Node
 con CGN_ASM:         int64 := 130; // WSP-05: asm-Block-Statement
@@ -1438,6 +1439,7 @@ pub type Codegen = class {
   methodAliasList:  int64;
   methodAliasCount: int64;
   methodAliasCap:   int64;
+  methodTabOff:     int64;   // #4038: Datenoffset der Satz-Tabelle, -1 = noch keine
   // fn-Typ-Alias-Namen (thin-fn-pointer; lokaler plain-fn-ptr-Call)
   fnAliasList:  int64;
   fnAliasCount: int64;
@@ -15008,15 +15010,14 @@ pub type Codegen = class {
   }
 
   // #4027: [rsp] = code, [rsp+8] = data -> rax = Satz {code, data}; raeumt beide ab.
-  // Je Stelle ein Merkplatz: dasselbe Paar bekommt denselben Satz (bis #4027
-  // belegte jede Bindung eine Seite). Ein Satz wird nie geaendert -- bereits
-  // gespeicherte Referenzen behalten ihr Ziel; wechselt das Paar, entsteht ein
-  // neuer (16 Byte aus dem Bump-Heap). Wie cg_emitSatzEinpacken und _clSatzMerken
-  // (ir_lower.lyx).
-  // shortcut: wechselnde Empfaenger an einer Stelle belegen je Wechsel 16 Byte;
-  // eine Tabelle ueber (code,data), wenn das je misst.
+  // Je Stelle ein Merkplatz; bei anderem Paar (#4038) eine programmweite Tabelle
+  // ueber (code, data): wiederkehrende Paare belegen nur einmal. Ein Satz wird nie
+  // geaendert -- gespeicherte Referenzen behalten ihr Ziel. Ohne CAS: ein Wettlauf
+  // kostet nur die gemeinsame Nutzung. Wie _irSatzMerken (ir_lower.lyx).
+  // shortcut: 4096 Plaetze, 8 Proben; darueber belegt jede Bindung wieder 16 Byte.
   fn cg_emitMethodSatz() {
     var platz: int64 := self.cg_reserveData(8);
+    if (self.methodTabOff < 0) { self.methodTabOff := self.cg_reserveData(CG_MR_PLAETZE * 8); }
     self.cg_loadRaxGlobal(platz);
     self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);                     // test rax,rax
     self.cg_e8(0x0F); self.cg_e8(0x84);                                       // je .neu
@@ -15034,14 +15035,62 @@ pub type Codegen = class {
     self.cg_e32(0);
     poke32(self.code + jNeu1, self.codeLen - jNeu1 - 4);
     poke32(self.code + jNeu2, self.codeLen - jNeu2 - 4);
-    self.cg_emitBumpAtomar(16, 65536);                                        // rax = Satz
+    // Platz h = (data>>3 ^ code>>2); Stapel danach: [rsp]=Proben, +8=h, +16=code, +24=data
+    self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x44); self.cg_e8(0x24); self.cg_e8(0x08);  // mov rax,[rsp+8]
     self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x0C); self.cg_e8(0x24);   // mov rcx,[rsp]
-    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x08);                     // mov [rax],rcx
-    self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x4C); self.cg_e8(0x24); self.cg_e8(0x08);  // mov rcx,[rsp+8]
-    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x48); self.cg_e8(0x08);   // mov [rax+8],rcx
+    self.cg_e8(0x48); self.cg_e8(0xC1); self.cg_e8(0xE9); self.cg_e8(0x02);   // shr rcx,2
+    self.cg_e8(0x48); self.cg_e8(0xC1); self.cg_e8(0xE8); self.cg_e8(0x03);   // shr rax,3
+    self.cg_e8(0x48); self.cg_e8(0x31); self.cg_e8(0xC8);                     // xor rax,rcx
+    self.cg_pushRax();
+    self.cg_e8(0x6A); self.cg_e8(0x08);                                       // push 8
+    var lProbe: int64 := self.codeLen;
+    self.cg_emitLeaRdiData(self.methodTabOff);
+    self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x44); self.cg_e8(0x24); self.cg_e8(0x08);  // mov rax,[rsp+8]
+    self.cg_e8(0x25); self.cg_e32(CG_MR_PLAETZE - 1);                          // and eax,N-1
+    self.cg_e8(0x4C); self.cg_e8(0x8D); self.cg_e8(0x1C); self.cg_e8(0xC7);   // lea r11,[rdi+rax*8]
+    self.cg_e8(0x49); self.cg_e8(0x8B); self.cg_e8(0x03);                     // mov rax,[r11]
+    self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);                     // test rax,rax
+    self.cg_e8(0x0F); self.cg_e8(0x85);                                       // jnz .vergleich
+    var jVgl: int64 := self.codeLen;
+    self.cg_e32(0);
+    self.cg_e8(0x41); self.cg_e8(0x53);                                       // push r11
+    self.cg_emitSatzNeu(8);
+    self.cg_e8(0x41); self.cg_e8(0x5B);                                       // pop r11
+    self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0x03);                     // mov [r11],rax  (gefuellt sichtbar)
+    self.cg_e8(0xE9);                                                         // jmp .gefunden
+    var jGef1: int64 := self.codeLen;
+    self.cg_e32(0);
+    poke32(self.code + jVgl, self.codeLen - jVgl - 4);
+    self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x08);                     // mov rcx,[rax]
+    self.cg_e8(0x48); self.cg_e8(0x3B); self.cg_e8(0x4C); self.cg_e8(0x24); self.cg_e8(0x10);  // cmp rcx,[rsp+16]
+    self.cg_e8(0x0F); self.cg_e8(0x85);                                       // jne .weiter
+    var jW1: int64 := self.codeLen;
+    self.cg_e32(0);
+    self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x48); self.cg_e8(0x08);   // mov rcx,[rax+8]
+    self.cg_e8(0x48); self.cg_e8(0x3B); self.cg_e8(0x4C); self.cg_e8(0x24); self.cg_e8(0x18);  // cmp rcx,[rsp+24]
+    self.cg_e8(0x0F); self.cg_e8(0x84);                                       // je .gefunden
+    var jGef2: int64 := self.codeLen;
+    self.cg_e32(0);
+    poke32(self.code + jW1, self.codeLen - jW1 - 4);
+    self.cg_e8(0x48); self.cg_e8(0xFF); self.cg_e8(0x44); self.cg_e8(0x24); self.cg_e8(0x08);  // inc qword [rsp+8]
+    self.cg_e8(0x48); self.cg_e8(0xFF); self.cg_e8(0x0C); self.cg_e8(0x24);   // dec qword [rsp]
+    self.cg_e8(0x0F); self.cg_e8(0x85); self.cg_e32(lProbe - (self.codeLen + 4));   // jnz .probe
+    self.cg_emitSatzNeu(0);                                                   // Tabelle voll
+    poke32(self.code + jGef1, self.codeLen - jGef1 - 4);
+    poke32(self.code + jGef2, self.codeLen - jGef2 - 4);
+    self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC4); self.cg_e8(0x10);   // add rsp,16
     self.cg_storeRaxGlobal(platz);                                            // erst jetzt sichtbar (Threads)
     poke32(self.code + jEnde, self.codeLen - jEnde - 4);
     self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC4); self.cg_e8(0x10);   // add rsp,16
+  }
+
+  // #4038: neuer Satz aus [rsp+extra+16] (code) und [rsp+extra+24] (data) nach rax.
+  fn cg_emitSatzNeu(extra: int64) {
+    self.cg_emitBumpAtomar(16, 65536);
+    self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x4C); self.cg_e8(0x24); self.cg_e8(16 + extra);  // mov rcx,[rsp+..]
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x08);                     // mov [rax],rcx
+    self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x4C); self.cg_e8(0x24); self.cg_e8(24 + extra);  // mov rcx,[rsp+..]
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x48); self.cg_e8(0x08);   // mov [rax+8],rcx
   }
 
   // WP-4.1-B: return fb+40 flags for a named field: bit0=bigEndian, bits8..15=typeWidth.
@@ -45878,6 +45927,7 @@ pub type Codegen = class {
     self.tlCap := 16; self.tlTab := alloc(self.tlCap * 48); self.tlAnz := 0; self.tlLetzt := 0;
     self.methodAliasList  := alloc(self.methodAliasCap * 32);
     self.methodAliasCount := 0;
+    self.methodTabOff     := 0 - 1;
     self.fnAliasCap   := 64;
     self.fnAliasList  := alloc(self.fnAliasCap * CG_FNALIAS_SZ);
     self.fnAliasCount := 0;
