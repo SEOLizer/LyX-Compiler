@@ -17,6 +17,7 @@ import src.backend.vlibm_kern;   // #2901
 import src.security.capabilities;   // #2945: cap_nameOf fuer die Meldung — bisher nur transitiv ueber seccomp_gen erreichbar
 import src.security.seccomp_gen;
 import src.security.landlock_gen;
+import src.security.usb_filter;
 import src.security.proxy_gen;
 import src.security.hw_cap_resolver;
 import src.tooling.audit;
@@ -2165,6 +2166,10 @@ pub type Codegen = class {
   // WP-H12: Hardware-Capability-Argumente und Gerätepfad-Offsets
   lcbsHwArgBuf:     int64;  // alloc'd [capId(8), arg0(8), arg1(8)] × 32 Einträge = 768 Bytes
   lcbsHwArgCount:   int64;
+  lcbsUsbBuf:       int64;  // #4023: [vendor(8), product(8)] x 32, -1 = beliebig
+  lcbsUsbCount:     int64;
+  lcbsUsbOffen:     int64;  // 1 = ein hardware.usb ohne vendor:/product:
+  lcbsUsbTabOff:    int64;  // Tabelle fuer usb_filter_code in der Datensektion
   lcbsHwDevPathOff: int64;  // alloc'd int64[32]: Datensektion-Offsets der Gerätepfad-Strings
   // #1173: `path:`-Argumente der fs-Capabilities. Bis 1.0.15D wirkte
   // @capabilities([fs.read(path: "/tmp")]) als Ja/Nein — es entstand EINE
@@ -45855,6 +45860,10 @@ pub type Codegen = class {
     // WP-H12: Hardware-Argumente + Gerätepfad-Offsets
     self.lcbsHwArgBuf     := alloc(32 * 24);  // 32 Einträge × 3 × 8 Bytes
     self.lcbsHwArgCount   := 0;
+    self.lcbsUsbBuf       := alloc(32 * 16);
+    self.lcbsUsbCount     := 0;
+    self.lcbsUsbOffen     := 0;
+    self.lcbsUsbTabOff    := 0;
     self.lcbsHwDevPathOff := alloc(32 * 8);
     self.lcbsFsArgBuf     := alloc(32 * 24);   // #1173
     self.lcbsFsArgCount   := 0;
@@ -46004,6 +46013,8 @@ pub type Codegen = class {
             if (cid == 21 || cid == 22 || cid == 23 || cid == 24) && self.lcbsHwArgCount < 32 {
               var hwArg0: int64 := 0;
               var hwArg1: int64 := 0;
+              var usbV: int64 := 0 - 1;   // #4023
+              var usbP: int64 := 0 - 1;
               var argNode: int64 := self.cg_nc0(capDecl);
               while argNode >= 0 {
                 var keyPtr: pchar := self.cg_nsval(argNode);
@@ -46025,8 +46036,22 @@ pub type Codegen = class {
                      (StrCharAt(keyPtr, 1) & 255) == 115 {
                     hwArg1 := argVal;
                   }
+                  if self.cg_seq(keyPtr, keyLen, "vendor"c, 6)  { usbV := argVal; }
+                  if self.cg_seq(keyPtr, keyLen, "product"c, 7) { usbP := argVal; }
                 }
                 argNode := self.cg_nnext(argNode);
+              }
+              if cid == 24 {
+                if usbV < 0 && usbP < 0 { self.lcbsUsbOffen := 1; }
+                else {
+                  if self.lcbsUsbCount >= 32 {
+                    EPrintStrLn("FEHLER: @capabilities: mehr als 32 hardware.usb-Angaben mit vendor:/product:"c);
+                    exit(1);
+                  }
+                  poke64(self.lcbsUsbBuf + self.lcbsUsbCount * 16, usbV);
+                  poke64(self.lcbsUsbBuf + self.lcbsUsbCount * 16 + 8, usbP);
+                  self.lcbsUsbCount += 1;
+                }
               }
               // Deduplizieren nach (capId, arg0, arg1) — gerätepfadspezifisch
               var hwAlready: int64 := 0;
@@ -46758,6 +46783,43 @@ pub type Codegen = class {
     }
   }
 
+  // #4023: 1 = hardware.usb wird je Geraet statt fuer ganz /dev/bus/usb geoeffnet.
+  // Die Angaben sind eine Vereinigung: eine ohne vendor:/product: oeffnet alles.
+  fn cg_usbGefiltert(): int64 {
+    if self.lcbsUsbCount > 0 && self.lcbsUsbOffen == 0 { return 1; }
+    return 0;
+  }
+
+  // #4023: was vendor:/product: aufhebt, wird gemeldet.
+  fn cg_warnUsbUeberdeckt(): void {
+    if self.lcbsCompatMode != 0 || self.lcbsUsbCount == 0 { return; }
+    if self.lcbsUsbOffen != 0 {
+      EPrintStrLn("warning: vendor:/product: wird NICHT durchgesetzt -- ein hardware.usb ohne Angabe oeffnet ganz /dev/bus/usb (#4023)"c);
+      return;
+    }
+    var wurzel: int64 := self.lcbsLandlockAllowed;
+    if self.lcbsFsArgCount > 0 { wurzel := self.lcbsFsRootMask; }
+    // Bit 1 = WRITE_FILE, Bit 2 = READ_FILE
+    if (wurzel & 6) != 0 {
+      EPrintStrLn("warning: vendor:/product: wird NICHT vollstaendig durchgesetzt -- eine fs-Capability ohne path: gibt USB-Geraeteknoten frei (#4023)"c);
+      return;
+    }
+    // fs.read(path:)/fs.write(path:) ueber "/" oder /dev oeffnet die Knoten mit
+    var i: int64 := 0;
+    while i < self.lcbsFsArgCount {
+      var h: int64 := self.lcbsFsArgBuf + i * 24;
+      var pn: pchar := self.cg_nsval(peek64(h + 8));
+      var pl: int64 := self.cg_nslen(peek64(h + 8));
+      if (landlock_allowed_for_cap(peek64(h)) & 6) != 0
+          && ((pl == 1 && StrCharAt(pn, 0) == 47)
+              || (pl >= 4 && self.cg_seq(pn, 4, "/dev"c, 4) && (pl == 4 || StrCharAt(pn, 4) == 47))) {
+        EPrintStrLn("warning: vendor:/product: wird NICHT vollstaendig durchgesetzt -- ein fs-path: ueber / oder /dev gibt USB-Geraeteknoten frei (#4023)"c);
+        return;
+      }
+      i += 1;
+    }
+  }
+
   // WP-R10: Berechnet Landlock-Bitmasks nach cg_collectCaps().
   fn cg_computeLandlock(): void {
     if self.lcbsEnabled == 0 { return; }
@@ -46794,14 +46856,30 @@ pub type Codegen = class {
       hwi += 1;
     }
     free(pathBuf, 32);
+    if self.cg_usbGefiltert() == 0 { return; }
+    // #4023: je Eintrag {vendor, product} als die 4 Hexzeichen aus sysfs, 0 = beliebig
+    self.lcbsUsbTabOff := self.dataLen;
+    var u: int64 := 0;
+    while u < self.lcbsUsbCount * 2 {
+      var w: int64 := peek64(self.lcbsUsbBuf + u * 8);
+      var s: int64 := 12;
+      while s >= 0 {
+        var z: int64 := (w >> s) & 15;
+        if w < 0 { self.cg_edata(0); }
+        else if z < 10 { self.cg_edata(48 + z); }
+        else { self.cg_edata(87 + z); }
+        s := s - 4;
+      }
+      u += 1;
+    }
   }
 
   // #3815: Meldung fuer den Fall, dass Landlock fehlt, obwohl ein `path:`
   // genannt ist. Nur dann liegt sie in der Datensektion.
   fn cg_genLlFailSection(): void {
-    if self.lcbsFsArgCount == 0 { return; }
+    if self.lcbsFsArgCount == 0 && self.cg_usbGefiltert() == 0 { return; }
     if self.lcbsCompatMode != 0 { return; }
-    var msg: pchar := "FEHLER: Landlock nicht verfuegbar, @capabilities(path: ...) waere nicht durchgesetzt -- Abbruch (--capabilities=compat hebt die Sandbox ganz auf)\n"c;
+    var msg: pchar := "FEHLER: Landlock nicht verfuegbar, @capabilities(path:/vendor:/product:) waere nicht durchgesetzt -- Abbruch (--capabilities=compat hebt die Sandbox ganz auf)\n"c;
     var ml: int64 := StrLen(msg);
     self.lcbsLlFailOff := self.dataLen;
     self.lcbsLlFailLen := ml;
@@ -46953,6 +47031,8 @@ pub type Codegen = class {
     while hwi < self.lcbsHwArgCount {
       // hw_dev_allowed: Gerätedateien (GPIO/I2C/SPI) ohne READ_DIR; USB-Verzeichnis mit READ_DIR
       da := hw_dev_allowed(peek64(self.lcbsHwArgBuf + hwi * 24));
+      // #4023: gefiltertes USB bekommt keine Regel auf das Verzeichnis (siehe unten)
+      if peek64(self.lcbsHwArgBuf + hwi * 24) == 24 && self.cg_usbGefiltert() != 0 { hwi += 1; continue; }
       // openat(AT_FDCWD=-100, devPath, O_PATH=0x200000, 0)
       self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0xC7);
       self.cg_e8(0x9C); self.cg_e8(0xFF); self.cg_e8(0xFF); self.cg_e8(0xFF);     // mov rdi, -100
@@ -46992,6 +47072,22 @@ pub type Codegen = class {
       // patch jDevSkip → hier
       poke32(self.code + jDevSkip, self.codeLen - jDevSkip - 4);
       hwi += 1;
+    }
+
+    if self.cg_usbGefiltert() != 0 {   // #4023
+      self.cg_e8(0x8B); self.cg_e8(0x7C); self.cg_e8(0x24); self.cg_e8(0x20);  // mov edi, [rsp+32]
+      self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x35);                    // lea rsi, [rip+tabelle]
+      var ppUsb: int64 := self.codeLen; self.cg_e32(0);
+      self.cg_addPatch(ppUsb, self.lcbsUsbTabOff, 0, CG_PATCH_STR);
+      self.cg_e8(0xBA); self.cg_e32(self.lcbsUsbCount);                        // mov edx, n
+      var uh: pchar := usb_filter_code();
+      var ui: int64 := 0;
+      while StrCharAt(uh, ui) != 0 {
+        var hi: int64 := StrCharAt(uh, ui) - 48;     if hi > 9 { hi := hi - 39; }
+        var lo: int64 := StrCharAt(uh, ui + 1) - 48; if lo > 9 { lo := lo - 39; }
+        self.cg_e8(hi * 16 + lo);
+        ui := ui + 2;
+      }
     }
 
     // #1173: Eine Regel je genanntem Pfad. Gleiche Mechanik wie die
@@ -47348,6 +47444,7 @@ pub type Codegen = class {
     self.cg_computeRestrict(head); // #3890: port/host/process.exec(path:)
     self.cg_computeLandlock();     // WP-R10: Landlock-Bitmasks
     self.cg_warnFsUeberdeckt();    // #4023
+    self.cg_warnUsbUeberdeckt();
     self.cg_genCompatWarnSection(); // WP-25.2: Compat-Warnung in Datensektion
     self.cg_genProxyBpfSection();  // WP-R11: Proxy-BPF + proxy_fd-Slot in Datensektion
     // #1878: VOR dem BPF — der Filter muss wissen, ob ein Sweep kommt, sonst

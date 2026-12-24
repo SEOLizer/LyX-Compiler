@@ -157,7 +157,7 @@ grep -q "NICHT durchgesetzt" "$TMP/s1.log" && nok "bus/cs faelschlich gemeldet" 
 devprog g1 'hardware.gpio(pin: 40)'
 grep -q "nur den Chip" "$TMP/g1.log" && ok "pin wird gemeldet" || nok "pin ohne Meldung"
 devprog u1 'hardware.usb(vendor: 1, product: 2)'
-[ "$(grep -c "ganz /dev/bus/usb" "$TMP/u1.log")" = 2 ] && ok "vendor und product werden gemeldet" || nok "vendor/product ohne Meldung"
+grep -q "NICHT durchgesetzt" "$TMP/u1.log" && nok "vendor/product faelschlich gemeldet" || ok "vendor und product ohne Meldung (#4023 setzt sie durch)"
 
 # --- 5. "/"-Regel traegt nur die Rechte OHNE path: ------------------------
 mkdir -p "$TMP/in" "$TMP/aus"; echo x > "$TMP/in/f"; echo x > "$TMP/aus/f"

@@ -73,7 +73,7 @@ Nachweis: `tests/capability_args_wirkung_3890_test.sh`, `tests/capability_args_r
 | `process.exec(path:)` | der Proxy startet nur genau diese Zeichenkette | absolut; kein Vergleich der Datei hinter dem Pfad; neben `fs.exec` umgehbar, Meldung |
 | `bus:`, `cs:` | wählen die Gerätedatei der Landlock-Regel | |
 | `pin:` | wählt nur `/dev/gpiochip0` oder `1`, Meldung | die Leitung steht hinter einem Zeiger im `ioctl` |
-| `vendor:`, `product:` | keine, Meldung | Landlock öffnet ganz `/dev/bus/usb` |
+| `vendor:`, `product:` | beim Start eine Landlock-Regel je passendem Geräteknoten, `/dev/bus/usb` bleibt nur auflistbar | nur Ganzzahlliterale; siehe unten |
 
 Mehrere Angaben desselben Namens vereinigen sich.
 Eine Angabe ohne durchsetzbare Einschränkung hält das ganze Recht offen.
@@ -87,6 +87,16 @@ Ist `network.udp.connect` eingeschränkt, gilt:
 - Teilen sich zwei Threads einen Socket für verschiedene Ziele, können die Datagramme das Ziel tauschen.
 - Ein anderes `sendto` mit Adresse, `sendmsg` und `sendmmsg` beenden den Prozess mit `SIGSYS`.
 - `close` und `dup2` auf den Deskriptor 1019 des Proxys ergeben `-EBADF`.
+
+Für `vendor:` und `product:` an `hardware.usb` gilt:
+
+- Mehrere Angaben vereinigen sich. Ein `hardware.usb` ohne Angabe öffnet ganz `/dev/bus/usb`, der Compiler meldet das.
+- Zugelassen sind nur Geräte, die beim Programmstart vorhanden sind. Ein später gestecktes oder neu gestecktes Gerät bleibt gesperrt.
+- Eine `fs.*`-Capability ohne `path:` oder mit `path:` über `/` oder `/dev` öffnet die Knoten trotzdem. Der Compiler meldet das.
+- `hardware.usb` allein erlaubt den Systemaufruf `open` nicht. Das Programm braucht dafür eine `fs.*`-Capability, zum Beispiel `fs.read(path: "/sys")`.
+- Ohne Landlock bricht das Programm beim Start ab.
+
+Nachweis: `tests/usb_filter_4023_test.sh`.
 
 Landlock kann Ports seit ABI 4 beschränken (Messrechner: ABI 8), aber nur für TCP und ohne Adresse.
 Den Verbindungsaufbau führt der Proxy aus. Deshalb prüft der Proxy.
@@ -137,7 +147,7 @@ Landlock der Grundlinie: handled=WRITE_FILE+READ_FILE, Regeln=-; lyxos-CAPS=0x0.
 | 21 | `hardware.gpio` | - | ioctl [bedingt(arg1=0xb400)] | /dev/gpiochip0:(fehlt, keine Regel) | - | 0x100 | pin: ohne Wirkung |
 | 22 | `hardware.i2c` | - | ioctl [bedingt(arg1=0x700)] | /dev/i2c-0:EXECUTE+WRITE_FILE+READ_FILE | - | 0x100 | bus: Landlock |
 | 23 | `hardware.spi` | - | ioctl [bedingt(arg1=0x6b00)] | /dev/spidev0.0:(fehlt, keine Regel) | - | 0x100 | bus: Landlock, cs: Landlock |
-| 24 | `hardware.usb` | - | ioctl [bedingt(arg1=0x5500)] | /dev/bus/usb:EXECUTE+WRITE_FILE+READ_FILE+READ_DIR | - | 0x100 | vendor: ohne Wirkung, product: ohne Wirkung |
+| 24 | `hardware.usb` | - | ioctl [bedingt(arg1=0x5500)] | /dev/bus/usb:EXECUTE+WRITE_FILE+READ_FILE+READ_DIR | - | 0x100 | vendor: Landlock, product: Landlock |
 | 25 | `process.fork` | - | clone, fork, wait4 | - | - | 0x8 | - |
 | 26 | `process.exec` | - | close, sendmsg, recvmsg | - | ja | 0x8 | path: Proxy |
 | 27 | `process.signal` | - | rt_sigprocmask, kill, sigaltstack, tgkill | - | - | 0 (Warnung) | - |
