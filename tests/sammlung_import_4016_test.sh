@@ -70,12 +70,50 @@ for z in linux linux:-O2 arm64:${QEMU_ARM64:-qemu-fehlt} riscv64:${QEMU_RISCV64:
   if [ "$got" = "$SOLL" ]; then ok "$t $opt"; else bad "$t $opt: '$got'"; fi
 done
 
+# Zeilen importierter [N][M]-Globaler und -Felder als Wert: eine KOPIE, nicht
+# die Adresse (vorher Muell bzw. SIGSEGV).
+cat > "$TMP/zu.lyx" <<'EOT'
+unit zu;
+pub type S = struct { f: [2]int64; m: [2][2]int64; };
+pub var gmd: [2][2]int64;
+pub var g1: [2]int64;
+pub var gs: S;
+EOT
+cat > "$TMP/z.lyx" <<'EOT'
+import zu;
+type H = struct { f: [2]int64; };
+fn main(): int64 {
+  gmd[1][0] := 3; gmd[1][1] := 4;
+  var r: [2]int64 := gmd[1]; PrintInt(r[0]); PrintInt(r[1]); r[0] := 9; PrintInt(gmd[1][0]);
+  var q: [2]int64; q := gmd[1]; PrintInt(q[1]);
+  var s: S; s.m[1][0] := 5; var t: [2]int64 := s.m[1]; PrintInt(t[0]);
+  gs.m[1][0] := 6; var u: [2]int64 := gs.m[1]; PrintInt(u[0]);
+  var h: H; h.f := gmd[1]; PrintInt(h.f[0]);
+  s.f := gmd[1]; PrintInt(s.f[1]);
+  h.f[0] := 8; g1 := h.f; h.f[0] := 1; PrintInt(g1[0]);
+  var i: int64 := 1; var v: [2]int64 := gmd[i]; PrintInt(v[0]);
+  g1[0] := 5; var w: [2]int64 := g1; w[0] := 1; PrintInt(g1[0]);
+  var y: [2]int64; y := g1; y[0] := 2; PrintInt(g1[0]);
+  g1 := y; y[0] := 6; PrintInt(g1[0]);
+  PrintLn(""c); return 0;
+}
+EOT
+for z in linux linux:-O2 arm64:${QEMU_ARM64:-qemu-fehlt} riscv64:${QEMU_RISCV64:-qemu-fehlt}; do
+  t=${z%%:*}; q=${z#*:}; opt=""; [ "$q" = "-O2" ] && { opt=-O2; q=""; }; [ "$q" = linux ] && q=""
+  if [ "$q" = qemu-fehlt ]; then echo "SKIP zeilen $t: qemu fehlt"; continue; fi
+  if ! "$LYXC" "$TMP/z.lyx" --std-path="$ROOT" -I "$TMP" --target="$t" $opt -o "$TMP/z.bin" > "$TMP/c.log" 2>&1; then
+    bad "zeilen $t $opt: uebersetzt nicht: $(grep -im1 error "$TMP/c.log")"; continue; fi
+  got=$(ulimit -v 4000000; timeout 20 $q "$TMP/z.bin" 2>&1)
+  if [ "$got" = "3434563483552" ]; then ok "zeilen $t $opt"; else bad "zeilen $t $opt: '$got'"; fi
+done
+
 meldet() { # name, erwarteter Text, quelltext
   printf '%s\n' "$3" > "$TMP/n.lyx"
   if "$LYXC" "$TMP/n.lyx" --std-path="$ROOT" -I "$TMP" -o "$TMP/n.bin" > "$TMP/c.log" 2>&1; then bad "$1: uebersetzt"
   elif grep -qF "$2" "$TMP/c.log"; then ok "$1"
   else bad "$1: $(grep -im1 error "$TMP/c.log")"; fi
 }
+meldet ganz-2d-import "laesst sich nicht kopieren" 'import zu; fn main(): int64 { var y: [2][2]int64 := gmd; return 0; }'
 meldet unbekanntes-feld "unknown field 'nix'" 'import u; fn main(): int64 { var s: S; for x in s.nix { } return 0; }'
 meldet feld-push "push/pop auf das durchlaufene Array" 'import u; fn main(): int64 { var s: S; for x in s.d { push(s.d, x); } return 0; }'
 meldet kein-array "for ... in" 'import u; fn main(): int64 { var k: K := new K(); for x in k { } return 0; }'

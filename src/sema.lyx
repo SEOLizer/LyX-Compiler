@@ -2038,6 +2038,58 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     return self.sn_iVal(sz);
   }
 
+  // Typweg zu e, wenn sema den Typ nicht kennt, weil er in einer anderen Unit
+  // steht: bekannter Typknoten als Wurzel oder importiertes Global, darueber
+  // Feld / Element. -1 = keiner.
+  fn _fixWeg(e: int64): int64 {
+    var t: int64 := self._nlTypVon(e);
+    if (t >= 0) { return t; }
+    var k: int64 := self.sn_kind(e);
+    if (k == SNK_IDENT) {
+      var si: int64 := self.Lookup(self.sn_sVal(e), self.sn_sLen(e));
+      if (si < 0 || self.SymKind(si) != SYM_VAR) { return 0 - 1; }
+      var d: int64 := self.SymNodeIdx(si);
+      if (d < 0) { return e; }
+      // `var a := mk()` ohne Typangabe: der Typ ist der des Startwerts.
+      if (d < self.pNodeCount && self.sn_kind(d) == SNK_VAR_DECL && self.sn_c0(d) < 0 && self.sn_c1(d) >= 0 && self.sn_c1(d) != e) {
+        return self._fixWeg(self.sn_c1(d));
+      }
+      return 0 - 1;
+    }
+    if (k == SNK_CALL && self.sn_iVal(e) == 0) { return e; }
+    if (k != SNK_FIELD && k != SNK_INDEX) { return 0 - 1; }
+    var c: int64 := self._fixWeg(self.sn_c0(e));
+    if (c < 0) { return 0 - 1; }
+    var n: int64 := self._neuerKnoten(k, self.sn_tokIdx(e));
+    memcpy(self.sn_off(n), self.sn_off(e), SEMA_NODE_SIZE);
+    self.sn_set_c0(n, c);
+    self.sn_set_next(n, 0 - 1);
+    return n;
+  }
+
+  // Laenge des festen Arrays `e` (auch aus importierten Units), sonst -1;
+  // innen := 1, wenn die Elemente selbst feste Arrays sind.
+  fn _fixForm(e: int64, tn: int64, innen: int64): int64 {
+    poke64(innen, 0);
+    if (tn >= 0) {
+      var n: int64 := self._fixN(tn);
+      if (n >= 0 && self.sn_kind(self.sn_c0(tn)) == 101) { poke64(innen, 1); }
+      return n;
+    }
+    if (e < 0 || GvAnzahl() == 0) { return 0 - 1; }
+    var weg: int64 := self._fixWeg(e);
+    if (weg < 0) { return 0 - 1; }
+    var cp: Parser := self.gtRoot;
+    if (self.gtCurAktiv != 0) { cp := self.gtCur; }
+    var i: int64 := 0;
+    while (i < GvAnzahl()) {
+      var w: int64 := cp.GtFestN(GvSatz(i), weg, innen);
+      if (w >= 0) { return w; }
+      i += 1;
+    }
+    return 0 - 1;
+  }
+
   // 1 = die Kette laesst sich N-mal auswerten (Name, Feld, Index mit Name/Zahl).
   fn _fixKetteRein(e: int64): int64 {
     if (e < 0) { return 0; }
@@ -2080,6 +2132,15 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     return ix;
   }
 
+  // Importiertes Global: das Backend kennt seinen Array-Typ nicht und kopierte
+  // bei `a := g` nur die Adresse (#4016).
+  fn _fixFremd(x: int64): int64 {
+    if (x < 0 || self.sn_kind(x) != SNK_IDENT) { return 0; }
+    var si: int64 := self.Lookup(self.sn_sVal(x), self.sn_sLen(x));
+    if (si >= 0 && self.SymKind(si) == SYM_VAR && self.SymNodeIdx(si) < 0) { return 1; }
+    return 0;
+  }
+
   fn _fixKopie(ni: int64) {
     var istDecl: int64 := 0;
     var ziel: int64 := 0 - 1;
@@ -2096,11 +2157,23 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       if (zk != SNK_IDENT && zk != SNK_FIELD) { return; }
       zt := self._nlTypVon(ziel);
     }
-    if (src < 0 || zt < 0) { return; }
-    var n: int64 := self._fixN(zt);
+    if (src < 0 || (istDecl != 0 && zt < 0)) { return; }
+    // Billig zuerst: nur eine Kette oder ein Literal, und kein bekannter Nicht-Array-Typ.
+    var vk: int64 := self.sn_kind(src);
+    if (vk != SNK_ARRAY_LIT) {
+      if (vk != SNK_IDENT && vk != SNK_FIELD && vk != SNK_INDEX) { return; }
+      var vt: int64 := self._nlTypVon(src);
+      if (vt >= 0 && self._fixN(vt) < 0) { return; }
+    }
+    var zInnen: int64 := 0;
+    var n: int64 := self._fixForm(ziel, zt, @zInnen);
     if (n < 0) { return; }
     var zielInline: int64 := 0;
-    if (istDecl == 0 && self.sn_kind(ziel) != SNK_IDENT) { zielInline := 1; }
+    var fremd: int64 := 0;
+    if (istDecl == 0) {
+      fremd := self._fixFremd(ziel);
+      if (self.sn_kind(ziel) != SNK_IDENT || fremd != 0) { zielInline := 1; }
+    }
     var sk: int64 := self.sn_kind(src);
     var el: int64 := 0 - 1;
     if (sk == SNK_ARRAY_LIT) {
@@ -2112,16 +2185,17 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       if (cnt != n) { self._errorNode("Array-Literal hat eine andere Elementzahl als das feste Array-Ziel (#4017)"c, src); return; }
     } else {
       if (sk != SNK_IDENT && sk != SNK_FIELD && sk != SNK_INDEX) { return; }
-      var qt: int64 := self._nlTypVon(src);
-      var qn: int64 := self._fixN(qt);
+      var qInnen: int64 := 0;
+      var qn: int64 := self._fixForm(src, self._nlTypVon(src), @qInnen);
       if (qn < 0) { return; }
       var qInline: int64 := 0;
+      if (self._fixFremd(src) != 0) { qInline := 1; fremd := 1; }
       if (sk != SNK_IDENT) { qInline := 1; }
       if (qInline == 0 && zielInline == 0) { return; }
       if (qn != n) { self._errorNode("feste Arrays verschiedener Laenge (#4017)"c, src); return; }
     }
     // Zeilenweise: `s.m := t.m` schrieb bisher den Verweis ins erste Element.
-    if (self.sn_kind(self.sn_c0(zt)) == 101 && (zielInline != 0 || (sk != SNK_IDENT && sk != SNK_ARRAY_LIT))) {
+    if (zInnen != 0 && (zielInline != 0 || fremd != 0 || (sk != SNK_IDENT && sk != SNK_ARRAY_LIT))) {
       self._errorNode("ein ganzes [N][M]T laesst sich nicht kopieren -- die Elemente einzeln zuweisen (#4017)"c, ni);
       return;
     }
