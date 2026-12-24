@@ -154,7 +154,8 @@ meldet komma-am-ende "Bindungsname" "$M match e { case Ok(v,) => {} case _ => {}
 meldet vergleich "zwischen einer als dieses Enum" "$M if (e < Nix) { return 1; } return 0; }"
 meldet vergleich-werte "gegen eine Variante ohne Nutzlast" "$M var f: E := Nix; if (e == f) { return 1; } return 0; }"
 meldet vergleich-nutzlast "zwischen einer als dieses Enum" "$M if (e == Ok(1)) { return 1; } return 0; }"
-meldet vergleich-aufruf "zwischen einer als dieses Enum" "$M var x := Nix; if (x == Nix) { return 1; } return 0; }"
+# #4015: `var x := Nix` hat den Typ E; zwei Werte bleiben unvergleichbar.
+meldet vergleich-ohne-typ "gegen eine Variante ohne Nutzlast" "$M var x := Nix; var f: E := Nix; if (x == f) { return 1; } return 0; }"
 meldet vergleich-element "zwischen einer als dieses Enum" "$M var a: array<E>; push(a, Nix); if (a[0] == Nix) { return 1; } return 0; }"
 meldet switch-element "nur ueber eine als dieses Enum" "$M var a: array<E>; push(a, Nix); switch (a[0]) { case Nix: { return 1; } } return 0; }"
 meldet switch-klammern "nur eine Variante" "$M switch (e) { case Ok(1): { return 1; } } return 0; }"

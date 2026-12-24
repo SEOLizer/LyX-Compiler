@@ -1272,6 +1272,16 @@ EnumBody            = EnumMember { "," EnumMember } [ "," ] ;
 EnumMember          = Ident [ "(" Type { "," Type } ")" ] [ "=" IntLiteral ] ;
 ```
 
+**Generisches Enum (#4015).** `enum Opt<T> { Some(T), None }` — nach dem Namen
+stehen Typparameter wie bei `type Box<T>`; mindestens eine Variante braucht eine
+Nutzlast. Je Typargumentliste (`Opt<int64>`) entsteht eine eigene Instanz, ein
+eigener Typ. Die Instanzen teilen sich die Variantennamen; welche gemeint ist,
+sagt der Zieltyp: Deklaration, Zuweisung, `return`, Argument, Feld, Element,
+`push`, verschachtelte Nutzlast, sowie bei `==`, `switch` und `match` der Typ der
+Variable. Ohne Zieltyp (`var y := Some(1)`) ist es ein Fehler. Argumente
+importierter Methoden und Konstruktoren haben keinen Zieltyp: den Wert erst in
+eine Variable legen.
+
 **Nutzlast (#3164).** Traegt mindestens eine Variante eine Typliste, ist das
 Enum eine Tagged Union. Ein Wert entsteht durch `Ok(41)`, `E.Ok(41)`, `Nix`
 oder `E.Nix` und ist ein Zeiger auf einen Block aus Marke und so vielen
@@ -1289,6 +1299,7 @@ belegt. Regeln:
   0..4294967295; Variantennamen sind programmweit eindeutig.
 * Ausgewertet wird mit `match` (Abschnitt 14). Das Subjekt ist eine Variable,
   ein Parameter oder eine Bindung, die als dieses Enum deklariert ist.
+* Ein `var` ohne Typangabe bekommt den Enum-Typ seines Startwerts (#4015).
 * `==`/`!=` (#3840): zwischen einer als dieses Enum deklarierten Variable und
   einer Variante OHNE Nutzlast; verglichen wird die Marke. Ebenso `switch` ueber
   eine solche Variable mit Varianten als `case` (ohne Bindung).
@@ -1301,7 +1312,7 @@ belegt. Regeln:
   `pub` Nutzlast-Enum ab. Eine Unit mit `pub`
   Nutzlast-Enum laesst sich nicht unter einem Alias importieren (Fehler).
 * Nicht umgesetzt und als Fehler gemeldet: andere Vergleiche mit einer
-  Variante.
+  Variante und Vergleiche zweier Werte (auch Feld, Element, Aufrufergebnis).
 * Ein nie zugewiesenes Feld vom Typ eines solchen Enums ist 0; ein `match`
   darauf endet mit einem Speicherzugriffsfehler.
 
