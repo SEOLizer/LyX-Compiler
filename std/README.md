@@ -1113,7 +1113,11 @@ Syntax: `. ^ $ | ( ) (?: )`, `* + ? {n} {n,} {,m} {n,m}` (with trailing `?` lazy
 `[..] [^..]`, `\d \w \s \D \W \S \b \B \n \r \t \f \v`, `\` before punctuation.
 Anything else is an error: `REGEX_ERR_PATTERN` (-2), `RegexCompile` returns 0.
 `REGEX_ERR_LIMIT` (-3): text too large for the visited set (splits × length ≥ 2^31).
-One search at a time per process: the engine state is global.
+Thread-safe by one global lock: concurrent searches wait for each other. Group
+(`RegexCapture*`) and flag state stays global. `RegexMatch`, `RegexMatchCompiled` and
+`RegexSearchSpan` return false for an invalid pattern too — use `RegexSearch` to tell them apart.
+Groups beyond the 15th are not recorded (`RegexCompile` rejects them).
+`[]` and `[^]` are errors.
 
 - `RegexMatch(pattern, text: pchar): bool` - Match search in text
 - `RegexSearch(pattern, text: pchar): int64` - First position or -1

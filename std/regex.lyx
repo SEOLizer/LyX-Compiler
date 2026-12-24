@@ -140,6 +140,7 @@ pub fn atomMatches(pattern: pchar, start: int64, cRoh: int64): int64 {
   var zeichen: int64 := alloc(8);
   poke8(zeichen, cRoh); poke8(zeichen + 1, 0);
   var erg: int64 := 0;
+  rxmSperren();
   var prog: int64 := rxcBauen(atom, n);
   if (prog != 0) {
     if (rxmStart(prog as pchar, peek64(prog - 8), zeichen as pchar, 1, _reFlags)) {
@@ -148,6 +149,7 @@ pub fn atomMatches(pattern: pchar, start: int64, cRoh: int64): int64 {
     }
     rxcFreigeben(prog);
   }
+  rxmFreigeben();
   free(zeichen, 8);
   free(atom as int64, n + 3);
   return erg;
@@ -293,6 +295,29 @@ fn regexClassMatches(prog: pchar, classIndex: int64, c: int64, flags: int64): in
 // Die Maschine
 // ===========================================================================
 //
+// Ein Schloss fuer Uebersetzer UND Maschine: beide arbeiten auf Modulvariablen.
+// Jeder Einstieg sperrt, jeder Rueckweg gibt frei; nie verschachtelt. Die
+// Gruppen (RegexCapture*) und die Flags bleiben wie bisher ungeschuetzt.
+// shortcut: nebenlaeufige Suchen warten aufeinander; wer sie parallel braucht,
+// muss den Zustand in einen Block je Aufruf ziehen.
+var rxmSchloss: int64 := 0;
+
+fn rxmSperren(): void {
+  @if (TARGET_IS_X86_64 != 0 || TARGET_IS_ARM64 != 0 || TARGET_IS_RISCV64 != 0) {
+    while (atomic_cas(@rxmSchloss, 0, 1) != 0) { cpu_pause(); }
+  } @else {
+    rxmSchloss := 0;
+  }
+}
+
+fn rxmFreigeben(): void {
+  @if (TARGET_IS_X86_64 != 0 || TARGET_IS_ARM64 != 0 || TARGET_IS_RISCV64 != 0) {
+    var altWert: int64 := atomic_store(@rxmSchloss, 0);
+  } @else {
+    rxmSchloss := 0;
+  }
+}
+
 // Zustand EINER Suche (rxmStart .. rxmFrei). Die Puffer werden je Suche oder
 // Suchreihe einmal angelegt, nicht je Startposition (#4007).
 
@@ -348,6 +373,7 @@ fn rxmStart(prog: pchar, progLen: int64, text: pchar, tlen: int64, flags: int64)
   rxmSlots := info.captureSlots;
   rxmNSplit := 0;
   rxmSplit := alloc(rxmCodeLen * 4);
+  if (rxmSplit == 0) { rxmKaputt := 3; return false; }
   var pc: int64 := 0;
   while (pc < rxmCodeLen) {
     var op: int64 := peek8(rxmCode + pc) & 255;
@@ -368,7 +394,7 @@ fn rxmStart(prog: pchar, progLen: int64, text: pchar, tlen: int64, flags: int64)
   rxmCaps := alloc(REGEX_MAX_CAPTURE_SLOTS * 8);
   rxmTief := 0;
   rxmHoch := -1;
-  if (rxmSeen == 0 || rxmStack == 0 || rxmCaps == 0 || rxmSplit == 0) { rxmFrei(); rxmKaputt := 3; return false; }
+  if (rxmSeen == 0 || rxmStack == 0 || rxmCaps == 0) { rxmFrei(); rxmKaputt := 3; return false; }
   var i: int64 := 0;
   while (i < rxmSeenW) { poke64(rxmSeen + i * 8, 0); i += 1; }
   rxmKaputt := 0;
@@ -493,7 +519,8 @@ fn rxmSuche(von: int64): int64 {
   var bis: int64 := rxmTlen;
   if ((rxmFlags & REGEX_FLAG_ANCHORED) != 0) {
     if (von != 0) { return -1; }
-    bis := 0;
+    // Mit MULTILINE und fuehrendem ^ zaehlt wie bisher jeder Zeilenanfang.
+    if ((rxmFlags & REGEX_FLAG_MULTILINE) == 0 || rxmCodeLen <= 5 || (peek8(rxmCode + 5) & 255) != 8) { bis := 0; }
   }
   // #4007: beginnt das Muster mit einem festen Zeichen, nur dort ansetzen.
   var erstes: int64 := -1;
@@ -540,6 +567,7 @@ var rxcClsCount: int64 := 0;
 var rxcClsKopf:  int64 := 0;   // Versatz der offenen Klasse
 var rxcSlots:    int64 := 0;   // naechster freier Capture-Slot
 var rxcFehler:   int64 := 0;
+var rxcStrikt:   int64 := 0;   // RegexCompile: zu viele Gruppen ablehnen
 
 fn rxcEmit8(v: int64) {
   if (rxcCodeLen + 1 > rxcCodeCap) {
@@ -627,6 +655,7 @@ fn rxcKlasseAusMenge(pattern: pchar, start: int64, plen: int64): int64 {
   var neg: int64 := 0;
   if (i < plen && rxCharAtN(pattern, i, plen) == 94) { neg := 1; i := i + 1; }
   rxcClassNeu(neg);
+  if (i < plen && rxCharAtN(pattern, i, plen) == 93) { return -1; }   // [] [^]
   while (i < plen && rxcFehler == 0) {
     var ch: int64 := rxCharAtN(pattern, i, plen);
     if (ch == 93) { return i + 1; }
@@ -760,10 +789,13 @@ fn rxcAlternative(pattern: pchar, start: int64, plen: int64, tiefe: int64): int6
           if (rxCharAtN(pattern, i + 1, plen) != 58) { rxcFehler := 1; }
           i := i + 2;
         } else {
-          slot := rxcSlots;
-          if (slot + 2 > REGEX_MAX_CAPTURE_SLOTS) { rxcFehler := 1; }
-          rxcSlots := rxcSlots + 2;
-          rxcEmit8(7); rxcEmit32(slot);
+          if (rxcSlots + 2 <= REGEX_MAX_CAPTURE_SLOTS) {
+            slot := rxcSlots;
+            rxcSlots := rxcSlots + 2;
+            rxcEmit8(7); rxcEmit32(slot);
+          } else if (rxcStrikt != 0) {
+            rxcFehler := 1;
+          }
         }
         if (rxcFehler == 0) {
           i := rxcAlternative(pattern, i, plen, tiefe + 1);
@@ -853,6 +885,11 @@ fn rxcBauen(pattern: pchar, plen: int64): int64 {
   rxcClsLen   := 0;
   rxcClsCount := 0;
   var erg: int64 := 0;
+  if (rxcCode == 0 || rxcCls == 0) {
+    if (rxcCode != 0) { free(rxcCode, rxcCodeCap); }
+    if (rxcCls != 0) { free(rxcCls, rxcClsCap); }
+    return 0;
+  }
 
   rxcEmit8(7); rxcEmit32(0);           // SAVE 0 — Anfang des Treffers
   var ende: int64 := rxcAlternative(pattern, 0, plen, 0);
@@ -891,14 +928,23 @@ pub fn RegexCompile(pattern: pchar, progOut: pchar, progMax: int64): int64 {
   if (pattern == 0 as pchar || progOut == 0 as pchar) { return 0; }
   var plen: int64 := StrLen(pattern);
   if (plen == 0) { return 0; }
+  var gesamt: int64 := 0;
+  rxmSperren();
+  rxcStrikt := 1;
   var prog: int64 := rxcBauen(pattern, plen);
-  if (prog == 0) { return 0; }
-  var gesamt: int64 := peek64(prog - 8);
-  if (gesamt > progMax) { rxcFreigeben(prog); return 0; }
-  var o: int64 := progOut as int64;
-  var i: int64 := 0;
-  while (i < gesamt) { poke8(o + i, peek8(prog + i)); i += 1; }
-  rxcFreigeben(prog);
+  rxcStrikt := 0;
+  if (prog != 0) {
+    gesamt := peek64(prog - 8);
+    if (gesamt <= progMax) {
+      var o: int64 := progOut as int64;
+      var i: int64 := 0;
+      while (i < gesamt) { poke8(o + i, peek8(prog + i)); i += 1; }
+    } else {
+      gesamt := 0;
+    }
+    rxcFreigeben(prog);
+  }
+  rxmFreigeben();
   return gesamt;
 }
 
@@ -911,9 +957,16 @@ pub fn RegexCompile(pattern: pchar, progOut: pchar, progMax: int64): int64 {
 pub fn RegexSearchCompiledEx(prog: pchar, progLen: int64, text: pchar,
                                 flags: int64): int64 {
   regexLastCapCount := 0;
-  if (!rxmStart(prog, progLen, text, StrLen(text), flags)) { return 0 - rxmKaputt; }
-  var erg: int64 := rxmSuche(0);
-  rxmFrei();
+  var tlen: int64 := StrLen(text);
+  var erg: int64 := 0;
+  rxmSperren();
+  if (rxmStart(prog, progLen, text, tlen, flags)) {
+    erg := rxmSuche(0);
+    rxmFrei();
+  } else {
+    erg := 0 - rxmKaputt;
+  }
+  rxmFreigeben();
   return erg;
 }
 
@@ -982,9 +1035,16 @@ fn rxmAlle(dest: int64, replacement: pchar): int64 {
 
 pub fn RegexReplaceCompiledEx(prog: pchar, progLen: int64, text: pchar,
                                  replacement: pchar, flags: int64): int64 {
-  if (!rxmStart(prog, progLen, text, StrLen(text), flags)) { return 0 - rxmKaputt; }
-  var erg: int64 := rxmAlle(0, replacement);
-  rxmFrei();
+  var tlen: int64 := StrLen(text);
+  var erg: int64 := 0;
+  rxmSperren();
+  if (rxmStart(prog, progLen, text, tlen, flags)) {
+    erg := rxmAlle(0, replacement);
+    rxmFrei();
+  } else {
+    erg := 0 - rxmKaputt;
+  }
+  rxmFreigeben();
   return erg;
 }
 
@@ -997,29 +1057,34 @@ pub fn RegexReplaceCompiled(prog: pchar, progLen: int64, text: pchar,
 // Muster-API
 // ===========================================================================
 
-// Uebersetzt das Muster und beginnt eine Suche darin. Liefert das Programm,
-// sonst 0 mit dem Fehlercode in rxmFehlercode.
-var rxmFehlercode: int64 := 0;
-
+// Sperrt, uebersetzt das Muster und beginnt eine Suche darin. Liefert das
+// Programm (> 0, dann mit rxmMusterEnde abschliessen) oder den Fehlercode (< 0,
+// Schloss schon frei).
 fn rxmMuster(pattern: pchar, text: pchar): int64 {
-  var prog: int64 := rxcBauen(pattern, StrLen(pattern));
-  if (prog == 0) { rxmFehlercode := REGEX_ERR_PATTERN; regexLastCapCount := 0; return 0; }
-  if (!rxmStart(prog as pchar, peek64(prog - 8), text, StrLen(text), _reFlags)) {
-    rxmFehlercode := 0 - rxmKaputt;
+  var plen: int64 := StrLen(pattern);
+  var tlen: int64 := StrLen(text);
+  rxmSperren();
+  var fehler: int64 := REGEX_ERR_PATTERN;
+  var prog: int64 := rxcBauen(pattern, plen);
+  if (prog != 0) {
+    if (rxmStart(prog as pchar, peek64(prog - 8), text, tlen, _reFlags)) { return prog; }
+    fehler := 0 - rxmKaputt;
     rxcFreigeben(prog);
-    return 0;
   }
-  return prog;
+  regexLastCapCount := 0;
+  rxmFreigeben();
+  return fehler;
 }
 
 fn rxmMusterEnde(prog: int64) {
   rxmFrei();
   rxcFreigeben(prog);
+  rxmFreigeben();
 }
 
 pub fn regexSearchFrom(pattern: pchar, text: pchar, startIdx: int64): int64 {
   var prog: int64 := rxmMuster(pattern, text);
-  if (prog == 0) { return rxmFehlercode; }
+  if (prog < 0) { return prog; }
   var erg: int64 := -1;
   if (startIdx >= 0 && startIdx <= rxmTlen) { erg := rxmSuche(startIdx); }
   rxmMusterEnde(prog);
@@ -1030,7 +1095,7 @@ pub fn regexSearchFrom(pattern: pchar, text: pchar, startIdx: int64): int64 {
 pub fn matchHere(pattern: pchar, pIdx: int64, text: pchar, tIdx: int64): int64 {
   if (pIdx < 0 || pIdx > StrLen(pattern)) { return -1; }
   var prog: int64 := rxmMuster((pattern as int64 + pIdx) as pchar, text);
-  if (prog == 0) { return rxmFehlercode; }
+  if (prog < 0) { return prog; }
   var erg: int64 := -1;
   if (tIdx >= 0 && tIdx <= rxmTlen) { erg := rxmLauf(tIdx); }
   rxmMusterEnde(prog);
@@ -1049,7 +1114,7 @@ pub fn _RegexSearch(pattern: pchar, text: pchar): int64 {
 pub fn RegexCountMatches(pattern: pchar, text: pchar): int64 {
   if (StrLen(pattern) == 0) { return 0; }
   var prog: int64 := rxmMuster(pattern, text);
-  if (prog == 0) { return rxmFehlercode; }
+  if (prog < 0) { return prog; }
   var erg: int64 := rxmAlle(0, pattern);
   rxmMusterEnde(prog);
   return erg;
@@ -1060,11 +1125,11 @@ pub fn RegexCountMatches(pattern: pchar, text: pchar): int64 {
 pub fn RegexReplaceInto(dest: pchar, pattern: pchar, text: pchar,
                            replacement: pchar): int64 {
   var prog: int64 := rxmMuster(pattern, text);
-  if (prog == 0) {
+  if (prog < 0) {
     var i: int64 := 0;
     var n: int64 := StrLen(text);
     while (i <= n) { poke8((dest as int64) + i, peek8((text as int64) + i)); i += 1; }
-    return rxmFehlercode;
+    return prog;
   }
   var erg: int64 := rxmAlle(dest as int64, replacement);
   rxmMusterEnde(prog);
@@ -1235,7 +1300,7 @@ pub fn RegexReplace(pattern: pchar, text: pchar, replacement: pchar): int64 {
 // Returns true if a match was found.
 pub fn RegexSearchSpan(pattern: pchar, text: pchar, startOut: int64, endOut: int64): bool {
   var prog: int64 := rxmMuster(pattern, text);
-  if (prog == 0) { return false; }
+  if (prog < 0) { return false; }
   var start: int64 := rxmSuche(0);
   if (start >= 0) {
     poke64(startOut, start);
@@ -1252,7 +1317,7 @@ pub fn RegexSearchSpan(pattern: pchar, text: pchar, startOut: int64, endOut: int
 // Returns the number of matches found, or REGEX_ERR_*.
 pub fn RegexFindAll(pattern: pchar, text: pchar, out: int64, maxMatches: int64): int64 {
   var prog: int64 := rxmMuster(pattern, text);
-  if (prog == 0) { return rxmFehlercode; }
+  if (prog < 0) { return prog; }
   var count: int64 := 0;
   var letztes: int64 := -1;
   var s: int64 := rxmNaechster(0, letztes);

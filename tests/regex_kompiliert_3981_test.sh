@@ -61,6 +61,15 @@ pub fn main(): int64 {
   s("^(a|a)*$"c, lang, 0, 100000);
   s("^(a|a)*b$"c, lang, -1, -1);
   e("a{3,2}"c); e("a**"c); e("*a"c); e("(a"c); e("a)"c); e("[a"c); e("(?=a)"c); e("\\1"c); e("a\\"c); e("^*"c); e("a{2000}"c); e("[z-a]"c);
+  e("[]"c); e("[^]"c); e("[]a]"c);
+  // Grenze der Besucht-Menge: 1000 Verzweigungen x 2,2 Mio. Zeichen.
+  melde("limit"c, "a{0,1000}b"c, RegexSearch("a{0,1000}b"c, fuell(2200000, 97)), REGEX_ERR_LIMIT);
+  // 16 Gruppen: die Muster-API trifft, RegexCompile lehnt ab.
+  var viele: pchar := "(a)(a)(a)(a)(a)(a)(a)(a)(a)(a)(a)(a)(a)(a)(a)(a)"c;
+  melde("gruppen16"c, "muster"c, RegexSearch(viele, "aaaaaaaaaaaaaaaa"c), 0);
+  melde("gruppen16"c, "compile"c, RegexCompile(viele, alloc(20000) as pchar, 20000), 0);
+  melde("anker-ml"c, "^b"c, RegexSearchEx("^b"c, "a\nb"c, REGEX_FLAG_ANCHORED | REGEX_FLAG_MULTILINE), 2);
+  melde("anker-ml2"c, "b"c, RegexSearchEx("b"c, "a\nb"c, REGEX_FLAG_ANCHORED | REGEX_FLAG_MULTILINE), -1);
   // Ein fremdes oder altes Programm ist ein Fehler, kein "kein Treffer".
   melde("RX1"c, "programm"c, RegexSearchCompiled("RX1........................"c, 20, "a"c), REGEX_ERR_PATTERN);
 
