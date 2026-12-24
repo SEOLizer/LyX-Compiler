@@ -71,6 +71,30 @@ fn main(): int64 {
   return 0;
 }' '5.0000 1.0000'
 
+# #3944: sehr grosse und sehr kleine Vektoren behalten ihre Richtung; der echte
+# Nullvektor, NaN und Unendlich bleiben Fehler.
+lauf "Normieren an den Raendern" 'import std.io;
+import std.coordinates.vec3;
+fn p(v: V3): void {
+  if (V3IsError(v)) { PrintStr("F "); return; }
+  PrintInt((v.x * 1000.0 + 1000.5) as int64 - 1000); PrintStr(","); PrintInt((v.y * 1000.0 + 1000.5) as int64 - 1000); PrintStr(" ");
+}
+fn main(): int64 {
+  var t: f64 := 1.0; var h: f64 := 1.0; var i: int64 := 0;
+  while (i < 200) { t := t * 0.1; h := h * 10.0; i := i + 1; }
+  var inf: f64 := h * h * h;
+  p(V3Normalize(V3New(t, 0.0, 0.0)));
+  p(V3Normalize(V3New(h, 0.0, 0.0)));
+  p(V3Normalize(V3New(3.0 * h, 4.0 * h, 0.0)));
+  p(V3Normalize(V3New(0.0 - 3.0 * t, 4.0 * t, 0.0)));
+  p(V3Normalize(V3New(3.0, 4.0, 0.0)));
+  p(V3Normalize(V3Zero()));
+  p(V3Normalize(V3New(inf, 0.0, 0.0)));
+  p(V3Normalize(V3New(V3ErrorValue(), 0.0, 0.0)));
+  PrintStr("\n");
+  return 0;
+}' '1000,0 1000,0 600,800 -600,800 600,800 F F F '
+
 # Projektion und Rest muessen den Ausgangsvektor wieder ergeben, und der Rest
 # muss SENKRECHT auf b stehen (Skalarprodukt null).
 lauf "Projektion plus Rest ergibt den Vektor" 'import std.io;

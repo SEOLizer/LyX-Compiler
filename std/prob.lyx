@@ -8,6 +8,7 @@ unit std.prob;
 
 import std.math;
 import std.mathx;
+import std.feq;
 import std.alloc;
 
 // ── Abgrenzung zu std.stats ──────────────────────────────────────────────────
@@ -95,8 +96,6 @@ fn _twoPow53(): f64 { return 9007199254740992.0; }
 // Deshalb steht in dieser Datei nirgends ein unaeres Minus mitten in einem
 // Ausdruck; negiert wird ueber _neg() oder ueber 0.0 - x.
 fn _neg(x: f64): f64 { return 0.0 - x; }
-
-con MAX_ITER: int64 := 300;
 
 // ── Hilfsfunktionen ──────────────────────────────────────────────────────────
 
@@ -270,6 +269,14 @@ pub fn ProbSortF64(data: int64, n: int64): void {
 // bleibt unsortiert.
 pub fn ProbQuantile(data: int64, n: int64, p: f64): f64 {
   if (n <= 0) { return _nan(); }                 // kein Quantil ueber die leere Menge
+  if (p != p) { return _nan(); }
+  // #3966: NaN in der Reihe pflanzt sich fort -- sortieren laesst es liegen.
+  var k: int64 := 0;
+  while (k < n) {
+    var w: f64 := _get(data, k);
+    if (w != w) { return _nan(); }
+    k := k + 1;
+  }
   if (n == 1) { return _get(data, 0); }
 
   var pp: f64 := p;
@@ -418,12 +425,18 @@ pub fn ProbLinRegress(x: int64, y: int64, n: int64,
 // x = 172 ueber, ln(Gamma) bleibt bis 1e300 brauchbar. Alle Verteilungen hier
 // rechnen deshalb mit lgamma und exponieren erst am Ende.
 pub fn ProbLogGamma(x: f64): f64 {
+  // #3966: Polstelle ist NUR x <= 0 und ganzzahlig -- nicht "sin(pi x) klein"
+  // (das traf auch x = 1e-300, dessen ln Gamma 690 ist).
+  if (x <= _zero() && x == FloorF64(x)) { return _posinf(); }
+  // Winzige x: ln|Gamma(x)| = -ln|x| - gamma*x. Ueber sin(pi x) waere das bei
+  // Subnormalen grob gerundet.
+  if (AbsF64(x) < 0.00000001) { return 0.0 - MxLog(AbsF64(x)) - 0.5772156649015329 * x; }
   if (x < 0.5) {
     // ln|Gamma(x)| = ln(pi / |sin(pi x)|) - ln Gamma(1-x)
     var s: f64 := SinF64(_pi() * x);
     var abs_s: f64 := AbsF64(s);
-    if (abs_s < _tiny()) { return _posinf(); }     // Polstelle: ln|Gamma| waechst unbegrenzt
-    return MxLog(_pi() / abs_s) - ProbLogGamma(_one() - x);
+    if (abs_s == _zero()) { return _posinf(); }
+    return MxLog(_pi()) - MxLog(abs_s) - ProbLogGamma(_one() - x);   // pi/abs_s liefe ueber
   }
 
   var g: f64 := 7.0;
@@ -446,7 +459,7 @@ pub fn ProbLogGamma(x: f64): f64 {
   a := a + c5 / (z + 5.0);
   a := a - c6 / (z + 6.0);
   a := a + c7 / (z + 7.0);
-  a := a - c8 / (z + 8.0);
+  a := a + c8 / (z + 8.0);
 
   var t: f64 := z + g + 0.5;
   return _lnSqrtTwoPi() + (z + 0.5) * MxLog(t) - t + MxLog(a);
@@ -472,40 +485,67 @@ pub fn ProbBeta(a: f64, b: f64): f64 {
   return MxExp(ProbLogGamma(a) + ProbLogGamma(b) - ProbLogGamma(a + b));
 }
 
-// Regularisierte unvollstaendige Gammafunktion P(a,x) — zugleich die
-// Verteilungsfunktion von Chi-Quadrat und Poisson.
-//
-// Zwei Verfahren, weil keines auf dem ganzen Bereich taugt: die Reihe
-// konvergiert gut fuer x < a+1, der Kettenbruch (Lentz) fuer grosse x. An der
-// Nahtstelle stimmen beide auf Rechengenauigkeit ueberein.
-pub fn ProbGammaP(a: f64, x: f64): f64 {
+// #3963: Reihe und Kettenbruch brauchen nahe x = a rund 8*sqrt(a) Schritte.
+// Die fruehere feste Grenze 300 endete still mit dem Zwischenstand. Jetzt
+// waechst sie mit a, und wer sie trotzdem erreicht, bekommt NaN.
+fn _maxIter(a: f64): int64 {
+  var n: f64 := 300.0 + 20.0 * SqrtF64(a);
+  if (n > 10000000.0) { n := 10000000.0; }
+  return n as int64;
+}
+
+// x^a * e^-x / Gamma(a). Fuer a > 100 ueber die Stirling-Form: sonst ist es die
+// Differenz von Gliedern um a*ln(a) (bei a = 1e6 rund 1,4e7, Fehler 1e-9).
+fn _gammaPre(a: f64, x: f64): f64 {
+  if (a <= 100.0) { return MxExp(_neg(x) + a * MxLog(x) - ProbLogGamma(a)); }
+  var mu: f64 := (x - a) / a;
+  var k: f64 := 0.0;                               // ln(x/a) - mu
+  if (AbsF64(mu) < 0.5) { k := MxLog1p(mu) - mu; }
+  else { k := MxLog(x / a) - mu; }
+  var a2: f64 := a * a;
+  var d: f64 := (1.0 / 12.0 - (1.0 / 360.0 - 1.0 / (1260.0 * a2)) / a2) / a;
+  return MxExp(a * k - d) * SqrtF64(a / (2.0 * _pi()));
+}
+
+// P(a,x), bei oben = true Q(a,x) = 1 - P. Die KLEINE Seite wird direkt
+// gerechnet (Reihe fuer x < a+1, Kettenbruch nach Lentz sonst).
+fn _gammaPQ(a: f64, x: f64, oben: bool): f64 {
   if (a <= _zero()) { return _nan(); }           // Formparameter muss positiv sein
-  if (x <= _zero()) { return _zero(); }
+  if (a != a || x != x) { return _nan(); }
+  if (x <= _zero()) {
+    if (oben) { return _one(); }
+    return _zero();
+  }
+  if (x >= _posinf()) {
+    if (oben) { return _zero(); }
+    return _one();
+  }
+  var maxit: int64 := _maxIter(a);
+  var fertig: bool := false;
+  var i: int64 := 1;
 
   if (x < a + _one()) {
-    // Reihe
     var ap: f64 := a;
     var sum: f64 := _one() / a;
     var del: f64 := sum;
-    var i: int64 := 0;
-    while (i < MAX_ITER) {
+    while (!fertig && i <= maxit) {
       ap := ap + _one();
       del := del * x / ap;
       sum := sum + del;
-      if (AbsF64(del) < AbsF64(sum) * _eps()) { i := MAX_ITER; }
-      else { i := i + 1; }
+      if (AbsF64(del) < AbsF64(sum) * _eps()) { fertig := true; }
+      i := i + 1;
     }
-    return sum * MxExp(_neg(x) + a * MxLog(x) - ProbLogGamma(a));
+    if (!fertig) { return _nan(); }
+    var pw: f64 := sum * _gammaPre(a, x);
+    if (oben) { return _one() - pw; }
+    return pw;
   }
 
-  // Kettenbruch fuer Q(a,x), dann P = 1 - Q
   var b: f64 := x + _one() - a;
   var c: f64 := _one() / _tiny();
   var d: f64 := _one() / b;
   var h: f64 := d;
-
-  var i: int64 := 1;
-  while (i <= MAX_ITER) {
+  while (!fertig && i <= maxit) {
     var an: f64 := (0.0 - (i as f64)) * ((i as f64) - a);
     b := b + 2.0;
     d := an * d + b;
@@ -515,16 +555,26 @@ pub fn ProbGammaP(a: f64, x: f64): f64 {
     d := _one() / d;
     var del: f64 := d * c;
     h := h * del;
-    if (AbsF64(del - _one()) < _eps()) { i := MAX_ITER + 1; }
-    else { i := i + 1; }
+    if (AbsF64(del - _one()) < _eps()) { fertig := true; }
+    i := i + 1;
   }
-  var q: f64 := MxExp(_neg(x) + a * MxLog(x) - ProbLogGamma(a)) * h;
+  if (!fertig) { return _nan(); }
+  var q: f64 := _gammaPre(a, x) * h;
+  if (oben) { return q; }
   return _one() - q;
 }
 
+// Regularisierte unvollstaendige Gammafunktion P(a,x) — zugleich die
+// Verteilungsfunktion von Chi-Quadrat und Poisson. NaN, wenn die Rechnung nicht
+// konvergiert.
+pub fn ProbGammaP(a: f64, x: f64): f64 {
+  return _gammaPQ(a, x, false);
+}
+
 // Regularisierte obere unvollstaendige Gammafunktion Q(a,x) = 1 - P(a,x)
+// #3964: direkt gerechnet -- 1 - P loescht die Flanke aus.
 pub fn ProbGammaQ(a: f64, x: f64): f64 {
-  return _one() - ProbGammaP(a, x);
+  return _gammaPQ(a, x, true);
 }
 
 // Regularisierte unvollstaendige Betafunktion I_x(a,b) — traegt die
@@ -532,16 +582,40 @@ pub fn ProbGammaQ(a: f64, x: f64): f64 {
 pub fn ProbBetaI(a: f64, b: f64, x: f64): f64 {
   if (x <= _zero()) { return _zero(); }
   if (x >= _one())  { return _one(); }
+  return _betaKern(a, b, x, _one() - x, MxLog(x), MxLog(_one() - x));
+}
 
+// #3964/#3965: I_x(a,b) mit x, y = 1 - x und beiden Logarithmen getrennt. Der
+// Aufrufer, der y oder ln x genauer kennt als durch die Subtraktion (t-, F-
+// Verteilung in den Flanken, auch x unterhalb der f64-Schwelle), gibt sie mit.
+fn _betaKern(a: f64, b: f64, x: f64, y: f64, lnx: f64, lny: f64): f64 {
   var bt: f64 := MxExp(ProbLogGamma(a + b) - ProbLogGamma(a) - ProbLogGamma(b)
-                        + a * MxLog(x) + b * MxLog(_one() - x));
+                        + a * lnx + b * lny);
 
   // Der Kettenbruch konvergiert nur auf der linken Seite gut; rechts davon
   // ueber die Symmetrie I_x(a,b) = 1 - I_(1-x)(b,a).
   if (x < (a + _one()) / (a + b + 2.0)) {
     return bt * _betaCF(a, b, x) / a;
   }
-  return _one() - bt * _betaCF(b, a, _one() - x) / b;
+  return _one() - bt * _betaCF(b, a, y) / b;
+}
+
+// I_x(df/2, 1/2) mit x = df/(df+t^2): der zweiseitige t-p-Wert. Ueber
+// r = df/t^2 bzw. q = t^2/df, damit t^2 nicht ueberlaeuft.
+fn _tBeideSeiten(t: f64, df: f64): f64 {
+  var a: f64 := AbsF64(t);
+  if (a == _zero()) { return _one(); }
+  if (a >= _posinf()) { return _zero(); }
+  if (a > SqrtF64(df)) {
+    var r: f64 := df / a / a;
+    var l: f64 := MxLog1p(r);
+    return _betaKern(df / 2.0, 0.5, r / (1.0 + r), 1.0 / (1.0 + r),
+                     MxLog(df) - 2.0 * MxLog(a) - l, 0.0 - l);
+  }
+  var q: f64 := a / df * a;
+  var lq: f64 := MxLog1p(q);
+  return _betaKern(df / 2.0, 0.5, 1.0 / (1.0 + q), q / (1.0 + q),
+                   0.0 - lq, 2.0 * MxLog(a) - MxLog(df) - lq);
 }
 
 // Kettenbruch nach Lentz fuer die unvollstaendige Betafunktion
@@ -557,7 +631,9 @@ fn _betaCF(a: f64, b: f64, x: f64): f64 {
   var h: f64 := d;
 
   var m: int64 := 1;
-  while (m <= MAX_ITER) {
+  var maxit: int64 := _maxIter(qab);
+  var fertig: bool := false;
+  while (!fertig && m <= maxit) {
     var mf: f64 := m as f64;
     var m2: f64 := 2.0 * mf;
 
@@ -580,9 +656,10 @@ fn _betaCF(a: f64, b: f64, x: f64): f64 {
     var del: f64 := d * c;
     h := h * del;
 
-    if (AbsF64(del - _one()) < _eps()) { m := MAX_ITER + 1; }
-    else { m := m + 1; }
+    if (AbsF64(del - _one()) < _eps()) { fertig := true; }
+    m := m + 1;
   }
+  if (!fertig) { return _nan(); }                // #3963: nie den Zwischenstand
   return h;
 }
 
@@ -593,8 +670,10 @@ pub fn ProbErf(x: f64): f64 {
   return ProbGammaP(0.5, x * x);
 }
 
+// #3964: erfc(x) = Q(1/2, x^2) direkt, nicht 1 - erf(x).
 pub fn ProbErfc(x: f64): f64 {
-  return _one() - ProbErf(x);
+  if (x < _zero()) { return _one() + _gammaPQ(0.5, x * x, false); }
+  return _gammaPQ(0.5, x * x, true);
 }
 
 // ── Normalverteilung ─────────────────────────────────────────────────────────
@@ -609,7 +688,7 @@ pub fn ProbNormalPdf(x: f64, mu: f64, sigma: f64): f64 {
 pub fn ProbNormalCdf(x: f64, mu: f64, sigma: f64): f64 {
   if (sigma <= _zero()) { return _nan(); }
   var z: f64 := (x - mu) / (sigma * _sqrtTwo());
-  return 0.5 * (_one() + ProbErf(z));
+  return 0.5 * ProbErfc(0.0 - z);
 }
 
 // Quantil (Umkehrung der Verteilungsfunktion) nach Acklam, anschliessend ein
@@ -617,12 +696,19 @@ pub fn ProbNormalCdf(x: f64, mu: f64, sigma: f64): f64 {
 // traegt rund 1e-9; der Newton-Schritt holt sie auf die Genauigkeit der
 // Verteilungsfunktion herunter und kostet einen Aufruf.
 pub fn ProbNormalQuantile(p: f64, mu: f64, sigma: f64): f64 {
+  if (p != p) { return _nan(); }
   if (p < _zero())  { return _nan(); }
   if (p == _zero()) { return _neginf(); }   // Grenzwert, kein Fehler
   if (p > _one())   { return _nan(); }
   if (p == _one()) { return _posinf(); }
   if (sigma <= _zero()) { return _nan(); }
+  // #3965: nur die linke Haelfte rechnen (1 - p ist fuer p > 0,5 exakt).
+  if (p > 0.5) { return mu - sigma * _normalUnten(_one() - p); }
+  return mu + sigma * _normalUnten(p);
+}
 
+// Standardnormal-Quantil fuer 0 < p <= 0,5.
+fn _normalUnten(p: f64): f64 {
   var a1: f64 := -39.69683028665376;   var a2: f64 := 220.9460984245205;
   var a3: f64 := -275.9285104469687;   var a4: f64 := 138.3577518672690;
   var a5: f64 := -30.66479806614716;   var a6: f64 := 2.506628277459239;
@@ -635,35 +721,25 @@ pub fn ProbNormalQuantile(p: f64, mu: f64, sigma: f64): f64 {
   var d1: f64 := 0.007784695709041462;  var d2: f64 := 0.3224671290700398;
   var d3: f64 := 2.445134137142996;     var d4: f64 := 3.754408661907416;
 
-  var pLow: f64 := 0.02425;
-  var pHigh: f64 := _one() - pLow;
   var z: f64 := _zero();
-
-  if (p < pLow) {
+  if (p < 0.02425) {
     var q: f64 := SqrtF64(_neg(2.0 * MxLog(p)));
     z := (((((c1 * q + c2) * q + c3) * q + c4) * q + c5) * q + c6) /
          ((((d1 * q + d2) * q + d3) * q + d4) * q + _one());
   }
   else {
-    if (p <= pHigh) {
-      var q: f64 := p - 0.5;
-      var r: f64 := q * q;
-      z := (((((a1 * r + a2) * r + a3) * r + a4) * r + a5) * r + a6) * q /
-           (((((b1 * r + b2) * r + b3) * r + b4) * r + b5) * r + _one());
-    }
-    else {
-      var q: f64 := SqrtF64(_neg(2.0 * MxLog(_one() - p)));
-      z := _neg((((((c1 * q + c2) * q + c3) * q + c4) * q + c5) * q + c6) /
-                ((((d1 * q + d2) * q + d3) * q + d4) * q + _one()));
-    }
+    var q: f64 := p - 0.5;
+    var r: f64 := q * q;
+    z := (((((a1 * r + a2) * r + a3) * r + a4) * r + a5) * r + a6) * q /
+         (((((b1 * r + b2) * r + b3) * r + b4) * r + b5) * r + _one());
   }
 
   // Newton: z := z - (Phi(z) - p) / phi(z)
   var pdf: f64 := ProbNormalPdf(z, _zero(), _one());
-  if (pdf > _tiny()) {
+  if (pdf > _zero()) {
     z := z - (ProbNormalCdf(z, _zero(), _one()) - p) / pdf;
   }
-  return mu + sigma * z;
+  return z;
 }
 
 // ── Log-Normalverteilung ─────────────────────────────────────────────────────
@@ -722,11 +798,11 @@ pub fn ProbExponentialCdf(x: f64, lambda: f64): f64 {
 }
 
 pub fn ProbExponentialQuantile(p: f64, lambda: f64): f64 {
-  if (lambda <= _zero()) { return _nan(); }
+  if (lambda <= _zero() || p != p) { return _nan(); }
   if (p < _zero())  { return _nan(); }            // p == 0 faellt durch: F^-1(0) ist legitim 0
   if (p > _one())   { return _nan(); }
   if (p == _one()) { return _posinf(); }
-  return _neg(MxLog(_one() - p)) / lambda;
+  return _neg(MxLog1p(0.0 - p)) / lambda;   // #3965
 }
 
 // ── Binomialverteilung ───────────────────────────────────────────────────────
@@ -772,6 +848,8 @@ pub fn ProbBinomialCdf(k: int64, n: int64, p: f64): f64 {
 
 // Kleinstes k mit P(X <= k) >= q. Binaere Suche, weil die Verteilung diskret
 // ist und ein Newton-Verfahren hier nichts zu greifen hat.
+// Liefert -1, wenn die Verteilungsfunktion nicht konvergiert (#3963);
+// ProbRandBinomial reicht das durch.
 pub fn ProbBinomialQuantile(q: f64, n: int64, p: f64): int64 {
   if (q <= _zero()) { return 0; }
   if (q >= _one())  { return n; }
@@ -780,7 +858,9 @@ pub fn ProbBinomialQuantile(q: f64, n: int64, p: f64): int64 {
   var hi: int64 := n;
   while (lo < hi) {
     var mid: int64 := lo + (hi - lo) / 2;
-    if (ProbBinomialCdf(mid, n, p) >= q) { hi := mid; }
+    var c: f64 := ProbBinomialCdf(mid, n, p);
+    if (c != c) { return -1; }                    // #3963: nicht konvergiert
+    if (c >= q) { hi := mid; }
     else { lo := mid + 1; }
   }
   return lo;
@@ -790,7 +870,11 @@ pub fn ProbBinomialQuantile(q: f64, n: int64, p: f64): int64 {
 
 pub fn ProbPoissonPmf(k: int64, lambda: f64): f64 {
   if (k < 0) { return _zero(); }
-  if (lambda <= _zero()) { return _nan(); }
+  if (lambda < _zero()) { return _nan(); }
+  if (lambda == _zero()) {                        // entartet: immer 0 (#3966)
+    if (k == 0) { return _one(); }
+    return _zero();
+  }
   var lg: f64 := (k as f64) * MxLog(lambda) - lambda - ProbLogGamma((k + 1) as f64);
   return MxExp(lg);
 }
@@ -802,20 +886,35 @@ pub fn ProbPoissonCdf(k: int64, lambda: f64): f64 {
   return ProbGammaQ((k + 1) as f64, lambda);
 }
 
+// Groesstes lambda, fuer das Quantil und Zufallszahl gerechnet werden: darueber
+// braucht eine Auswertung der Verteilungsfunktion Millionen Schritte.
+fn _maxLambda(): f64 { return 10000000000.0; }   // 1e10
+
+// Kleinstes k mit P(X <= k) >= q. -1, wenn es nicht berechenbar ist (lambda
+// ueber 1e10 oder NaN, q NaN, keine Konvergenz).
 pub fn ProbPoissonQuantile(q: f64, lambda: f64): int64 {
+  if (q != q || lambda != lambda) { return -1; }
+  if (lambda > _maxLambda()) { return -1; }
   if (q <= _zero()) { return 0; }
   if (q >= _one())  { return 0; }
 
-  // Obergrenze suchen, dann binaer schachteln
-  var hi: int64 := 1;
-  while (ProbPoissonCdf(hi, lambda) < q) {
+  // Obergrenze bei lambda + 40 Standardabweichungen, dann binaer schachteln
+  var hi: int64 := 40;
+  if (lambda > _zero()) { hi := (lambda + 40.0 * SqrtF64(lambda) + 40.0) as int64; }
+  var c: f64 := ProbPoissonCdf(hi, lambda);
+  var runde: int64 := 0;
+  while (c < q && runde < 8) {
     hi := hi * 2;
-    if (hi > 1000000000) { return hi; }
+    c := ProbPoissonCdf(hi, lambda);
+    runde := runde + 1;
   }
+  if (c != c || c < q) { return -1; }
   var lo: int64 := 0;
   while (lo < hi) {
     var mid: int64 := lo + (hi - lo) / 2;
-    if (ProbPoissonCdf(mid, lambda) >= q) { hi := mid; }
+    c := ProbPoissonCdf(mid, lambda);
+    if (c != c) { return -1; }
+    if (c >= q) { hi := mid; }
     else { lo := mid + 1; }
   }
   return lo;
@@ -849,8 +948,7 @@ fn _tLargeDf(): f64 { return 10000.0; }
 pub fn ProbStudentTCdf(x: f64, df: f64): f64 {
   if (df <= _zero()) { return _nan(); }
   if (df > _tLargeDf()) { return ProbNormalCdf(x, _zero(), _one()); }
-  var xt: f64 := df / (df + x * x);
-  var half: f64 := 0.5 * ProbBetaI(df / 2.0, 0.5, xt);
+  var half: f64 := 0.5 * _tBeideSeiten(x, df);
   if (x > _zero()) { return _one() - half; }
   return half;
 }
@@ -861,12 +959,19 @@ pub fn ProbStudentTQuantile(p: f64, df: f64): f64 {
   if (p == _zero()) { return _neginf(); }
   if (p > _one())   { return _nan(); }
   if (p == _one()) { return _posinf(); }
-  return _invertCdfT(p, df);
+  if (p != p) { return _nan(); }
+  if (df > _tLargeDf()) { return ProbNormalQuantile(p, _zero(), _one()); }
+  // Symmetrie: die obere Flanke |t| mit P(T > |t|) = min(p, 1-p) suchen.
+  if (p == 0.5) { return _zero(); }
+  if (p < 0.5) { return 0.0 - _umkehr(1, p, df, _zero(), true); }
+  return _umkehr(1, _one() - p, df, _zero(), true);
 }
 
 // Zweiseitiger p-Wert zu einer t-Statistik
 pub fn ProbStudentTPTwoSided(t: f64, df: f64): f64 {
-  return 2.0 * (_one() - ProbStudentTCdf(AbsF64(t), df));
+  if (df <= _zero()) { return _nan(); }
+  if (df > _tLargeDf()) { return ProbErfc(AbsF64(t) / _sqrtTwo()); }
+  return _tBeideSeiten(t, df);
 }
 
 // ── Chi-Quadrat-Verteilung ───────────────────────────────────────────────────
@@ -890,12 +995,17 @@ pub fn ProbChiSqQuantile(p: f64, df: f64): f64 {
   if (p < _zero())   { return _nan(); }           // p == 0 faellt durch: F^-1(0) ist legitim 0
   if (p > _one())    { return _nan(); }
   if (p == _one()) { return _posinf(); }
-  return _invertCdfChi(p, df);
+  if (p != p || df != df) { return _nan(); }
+  if (p == _zero()) { return _zero(); }
+  if (p <= 0.5) { return _umkehr(2, p, df, _zero(), false); }
+  return _umkehr(2, _one() - p, df, _zero(), true);
 }
 
 // Oberer p-Wert: P(X > x), der bei Anpassungstests gebrauchte
 pub fn ProbChiSqPUpper(x: f64, df: f64): f64 {
-  return _one() - ProbChiSqCdf(x, df);
+  if (df <= _zero()) { return _nan(); }
+  if (x <= _zero())  { return _one(); }
+  return ProbGammaQ(df / 2.0, x / 2.0);
 }
 
 // ── F-Verteilung ─────────────────────────────────────────────────────────────
@@ -917,61 +1027,80 @@ pub fn ProbFCdf(x: f64, d1: f64, d2: f64): f64 {
   if (x <= _zero())  { return _zero(); }
   if (d1 <= _zero()) { return _nan(); }
   if (d2 <= _zero()) { return _nan(); }
-  return ProbBetaI(d1 / 2.0, d2 / 2.0, d1 * x / (d1 * x + d2));
+  return _fSeite(x, d1, d2, false);
 }
 
 pub fn ProbFQuantile(p: f64, d1: f64, d2: f64): f64 {
   if (p < _zero()) { return _nan(); }             // p == 0 faellt durch: F^-1(0) ist legitim 0
   if (p > _one())  { return _nan(); }
   if (p == _one()) { return _posinf(); }
-  return _invertCdfF(p, d1, d2);
+  if (p != p || d1 <= _zero() || d2 <= _zero()) { return _nan(); }
+  if (p == _zero()) { return _zero(); }
+  if (p <= 0.5) { return _umkehr(3, p, d1, d2, false); }
+  return _umkehr(3, _one() - p, d1, d2, true);
 }
 
 // ── Umkehrung stetiger Verteilungsfunktionen ─────────────────────────────────
 //
-// Drei fast gleiche Bisektionen statt einer allgemeinen: es gibt keine
-// Funktionszeiger-Uebergabe, auf die man sich hier verlassen koennte
-// (Methodenzeiger als lokale Variable segfaultet, #1106). Die Wiederholung ist
-// der Preis dafuer — jede Fassung setzt ihre eigene Startspanne, was der
-// gemeinsamen Fassung ohnehin gefehlt haette.
+// #3965: Bisektion ueber das BITMUSTER der nichtnegativen f64. Die Muster sind
+// wie die Werte geordnet: 63 Halbierungen decken 0 bis +inf mit voller
+// relativer Aufloesung ab, ohne eine Startspanne raten zu muessen. Fuer p > 0,5
+// wird die obere Seite verglichen (1 - p ist dort exakt), damit die Flanke nicht
+// in der 1 verschwindet.
 
-fn _invertCdfT(p: f64, df: f64): f64 {
-  var lo: f64 := -1000.0;
-  var hi: f64 := 1000.0;
-  var i: int64 := 0;
-  while (i < 200) {
-    var mid: f64 := (lo + hi) / 2.0;
-    if (ProbStudentTCdf(mid, df) < p) { lo := mid; }
-    else { hi := mid; }
-    i := i + 1;
+// F-Verteilung: x' = d1 x/(d1 x + d2), ohne inf/inf und ohne 1 - x'.
+fn _fSeite(x: f64, d1: f64, d2: f64, oben: bool): f64 {
+  if (x >= _posinf()) {
+    if (oben) { return _zero(); }
+    return _one();
   }
-  return (lo + hi) / 2.0;
+  var r: f64 := d1 * x / d2;
+  var xs: f64 := _zero();
+  var y: f64 := _zero();
+  var lnx: f64 := _zero();
+  var lny: f64 := _zero();
+  if (r > _one()) {
+    var u: f64 := d2 / d1 / x;
+    var l: f64 := MxLog1p(u);
+    xs := _one() / (_one() + u);
+    y := u / (_one() + u);
+    lnx := 0.0 - l;
+    lny := MxLog(d2) - MxLog(d1) - MxLog(x) - l;
+  } else {
+    var lr: f64 := MxLog1p(r);
+    xs := r / (_one() + r);
+    y := _one() / (_one() + r);
+    lnx := MxLog(d1) + MxLog(x) - MxLog(d2) - lr;
+    lny := 0.0 - lr;
+  }
+  if (oben) { return _betaKern(d2 / 2.0, d1 / 2.0, y, xs, lny, lnx); }
+  return _betaKern(d1 / 2.0, d2 / 2.0, xs, y, lnx, lny);
 }
 
-fn _invertCdfChi(p: f64, df: f64): f64 {
-  var lo: f64 := _zero();
-  var hi: f64 := df * 10.0 + 100.0;
-  var i: int64 := 0;
-  while (i < 200) {
-    var mid: f64 := (lo + hi) / 2.0;
-    if (ProbChiSqCdf(mid, df) < p) { lo := mid; }
-    else { hi := mid; }
-    i := i + 1;
+// art: 1 = Student-t (nur oben, x >= 0), 2 = Chi-Quadrat, 3 = F
+fn _seite(art: int64, x: f64, d1: f64, d2: f64, oben: bool): f64 {
+  if (art == 1) { return 0.5 * _tBeideSeiten(x, d1); }
+  if (art == 2) {
+    if (oben) { return ProbChiSqPUpper(x, d1); }
+    return ProbChiSqCdf(x, d1);
   }
-  return (lo + hi) / 2.0;
+  return _fSeite(x, d1, d2, oben);
 }
 
-fn _invertCdfF(p: f64, d1: f64, d2: f64): f64 {
-  var lo: f64 := _zero();
-  var hi: f64 := 10000.0;
-  var i: int64 := 0;
-  while (i < 200) {
-    var mid: f64 := (lo + hi) / 2.0;
-    if (ProbFCdf(mid, d1, d2) < p) { lo := mid; }
+// Kleinstes x >= 0, an dem CDF(x) >= ziel (oben: obere Seite <= ziel).
+fn _umkehr(art: int64, ziel: f64, d1: f64, d2: f64, oben: bool): f64 {
+  var lo: int64 := 0;                            // Bits von +0.0
+  var hi: int64 := 9218868437227405312;          // Bits von +inf
+  while (hi - lo > 1) {
+    var mid: int64 := lo + (hi - lo) / 2;
+    var c: f64 := _seite(art, FeqFromBits(mid), d1, d2, oben);
+    if (c != c) { return _nan(); }
+    var links: bool := c < ziel;
+    if (oben) { links := c > ziel; }
+    if (links) { lo := mid; }
     else { hi := mid; }
-    i := i + 1;
   }
-  return (lo + hi) / 2.0;
+  return FeqFromBits(hi);
 }
 
 // ── Tests und Schaetzer ──────────────────────────────────────────────────────
@@ -1154,11 +1283,32 @@ pub fn ProbRandRange(a: f64, b: f64): f64 {
   return a + ProbRandUniform() * (b - a);
 }
 
+// 64 zufaellige Bits aus den oberen 32 Bit zweier Ziehungen.
+fn _next64(): int64 {
+  var oben: int64 := _next53() >> 21;
+  return (oben << 32) | (_next53() >> 21);
+}
+
 // Ganzzahl in lo..hi (beide einschliesslich)
 pub fn ProbRandInt(lo: int64, hi: int64): int64 {
   if (hi <= lo) { return lo; }
   var span: int64 := hi - lo + 1;
-  return lo + (_next53() % span);
+  // Bis 2^53 eine Ziehung wie bisher (gleiche Folge bei gleichem Startwert).
+  if (span > 0 && span <= 9007199254740992) { return lo + (_next53() % span); }
+  // #3917: groessere Spannen (span laeuft vorzeichenlos, 0 = voller Bereich):
+  // auf die naechste Bitmaske kuerzen und Werte ueber span-1 verwerfen.
+  var top: int64 := span - 1;
+  var maske: int64 := top;
+  var s: int64 := 1;
+  while (s < 64) {
+    maske := maske | ((maske >> s) & (0x7FFFFFFFFFFFFFFF >> (s - 1)));
+    s := s * 2;
+  }
+  var x: int64 := _next64() & maske;
+  while ((x ^ 0x8000000000000000) > (top ^ 0x8000000000000000)) {
+    x := _next64() & maske;
+  }
+  return lo + x;
 }
 
 // Normalverteilt, Box-Muller in der Polarform. Jeder Durchlauf liefert zwei
@@ -1201,7 +1351,9 @@ pub fn ProbRandExponential(lambda: f64): f64 {
 // Poissonverteilt. Bis lambda = 30 nach Knuth (Produkt gleichverteilter
 // Zahlen), darueber ueber die Quantilfunktion — das Produktverfahren braucht
 // im Mittel lambda Durchlaeufe und wird dort teuer.
+// #3966: -1, wenn lambda ueber 1e10 oder NaN ist (statt eines beliebigen Werts).
 pub fn ProbRandPoisson(lambda: f64): int64 {
+  if (lambda != lambda) { return -1; }
   if (lambda <= _zero()) { return 0; }
 
   if (lambda < 30.0) {

@@ -2,6 +2,47 @@
 
 ## Unveröffentlicht (develop)
 
+### BEHOBEN — `@capabilities`: Tonausgabe ueber ALSA "default" ist deklarierbar (#3901)
+
+`process.sched` gibt zusaetzlich `sched_getparam`, `sched_getscheduler`,
+`sched_get_priority_min/max` frei, `system.tty` zusaetzlich `ioctl(TCGETS2)`,
+`fs.create` zusaetzlich das Versiegeln eines `memfd`. `getresuid` und
+`getresgid` sind immer erlaubt. Die noetige Rechtemenge steht in
+`docs/capabilities.md`. `audio.play` gibt weiterhin keinen Syscall frei.
+
+### GEÄNDERT — `std.regex`: eine Maschine für beide APIs (#3915, #3980, #3981, #4007)
+
+Muster-API und kompilierte API laufen jetzt über dieselbe Maschine. Gruppen
+mit Quantor hängen nicht mehr, Backtracking greift in Gruppen, `\D` `\W`
+`\S` `\b` `\B` `(?:)`, lazy und `{n,m}` sind umgesetzt, Ersetzen verliert
+bei leeren Treffern keinen Text mehr.
+
+Was sich für Aufrufer ändert:
+
+- Nicht unterstützte oder ungültige Syntax ist ein Fehler: die Such- und
+  Zählfunktionen liefern `REGEX_ERR_PATTERN` (-2), `RegexCompile` liefert 0,
+  `RegexReplaceAlloc` den Zeiger 0. Ein zu großer Text liefert
+  `REGEX_ERR_LIMIT` (-3). Wer auf `== -1` prüft, prüft besser auf `< 0`.
+- `.` passt weiterhin auch auf den Zeilenumbruch.
+- Mit `RegexCompile` gespeicherte Programme müssen neu übersetzt werden
+  (Kennung `RX2`).
+
+### GEÄNDERT — `std.video.avi`/`mp4`: Dateihilfen in eigene Units (#3902)
+
+`std.video.avi` und `std.video.mp4` verlangen keine Capabilities mehr. Wer
+`AviMetaFile` bzw. `Mp4MetaFile` ruft, importiert zusätzlich
+`std.video.avi_file` / `std.video.mp4_file` (`fs.read`, `fs.meta`); wer
+`AviExtractMjpegFrame` ruft, `std.video.avi_mjpeg`. Der zweite Parameter der
+Dateihilfen heißt jetzt `pGroesse`: ein Ausgabezeiger, keine Pfadlänge.
+
+### GEÄNDERT — `std.url`: `Parse` liefert das Schema ohne `:`, `GetPort` meldet ungültige Ports (#3982)
+
+`Parse` schrieb bisher `https:` in das Schemafeld, jetzt `https`; wer den
+Doppelpunkt erwartet, muss seinen Vergleich anpassen. Zu lange Felder (mehr als
+255 Zeichen) lehnt `Parse` mit 0 ab. `GetPort` liefert für einen Port, der keine
+Zahl von 0 bis 65535 ist, `-1`. `GetHostname` liefert bei `[::1]` die Adresse
+ohne Klammern.
+
 ### BEHOBEN — win64 schrieb Linux-SO-Namen in die Import-Tabelle; dazu Sockets über Winsock (#2480)
 
 Eine mit `--target=win64` gebaute .exe startete unter Windows nicht: der Lader

@@ -496,6 +496,7 @@ backend_bauen() {
   echo "  [4/5] Datendateien und Begleitpapiere"
   cp share/pci.ids "$D/share/lyx/pci.ids"
   cp share/pci.ids.LICENSE "$D/share/lyx/pci.ids.LICENSE"
+  cp std/brotli_dict.LICENSE "$D/share/lyx/brotli_dict.LICENSE"
 
   # Lizenzen. Ein Paket, das Binaries und fremde Daten ausliefert, muss sagen,
   # unter welchen Bedingungen — und zwar im Paket, nicht nur im Repo.
@@ -564,6 +565,9 @@ backend_bauen() {
     echo "3) share/lyx/pci.ids — Datendatei des PCI-ID-Projekts, NICHT vom"
     echo "   Lyx-Autor. Eigene Lizenz und Herkunft:"
     echo "   share/lyx/pci.ids.LICENSE in diesem Verzeichnis."
+    echo
+    echo "4) std/brotli_dict — Woerterbuch von Brotli (MIT, The Brotli Authors):"
+    echo "   share/lyx/brotli_dict.LICENSE in diesem Verzeichnis."
     echo
     echo "Erzeugnisse, die mit diesem Compiler uebersetzt werden, sind nicht"
     echo "Gegenstand dieser Aufzaehlung; was fuer sie gilt, steht in LICENSE."

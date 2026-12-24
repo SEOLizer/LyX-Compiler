@@ -55,8 +55,7 @@ fn lauf(lo: int64, span: int64): void {
   var rc: int64 := ZlibDecompress(comp as pchar, clen, out as pchar);
   PrintLn(rc == n && gleich(out, inp, n) == 1);
 }
-// Nur Literale (paarweise verschiedene Bytes 144..255, n <= 112, keine Treffer):
-// die Schranke ist dann GENAU erreicht. Geprueft wird fuer jedes n: Strom passt,
+// Nur Literale (paarweise verschiedene Bytes 144..255, n <= 112, keine Treffer). Geprueft wird fuer jedes n: Strom passt,
 // Waechter unveraendert, Strom entpackt sich zum Original.
 fn genau(n: int64): int64 {
   var inp: int64 := alloc(n);
@@ -69,11 +68,14 @@ fn genau(n: int64): int64 {
   var clen: int64 := ZlibCompressDefault(inp as pchar, n, comp as pchar);
   var fehler: int64 := 0;
   if (clen > cap) { fehler += 1; }
-  if (clen != cap) { fehler += 1; }
   if (waechter(comp + cap, 64) != 0) { fehler += 1; }
   var out: int64 := alloc(n + 16);
   if (ZlibDecompress(comp as pchar, clen, out as pchar) != n) { fehler += 1; }
   else if (gleich(out, inp, n) != 1) { fehler += 1; }
+  // #3995: die Schranke ist exakt fuer Level 0 (stored) bei kurzen Eingaben;
+  // Level 6 waehlt inzwischen die kuerzere Blockform und bleibt darunter.
+  if (n <= 23 && ZlibCompress(inp as pchar, n, comp as pchar, 0) != cap) { fehler += 1; }
+  if (waechter(comp + cap, 64) != 0) { fehler += 1; }
   return fehler;
 }
 fn main(): int64 {
@@ -91,7 +93,7 @@ if (cd "$ROOT" && "$LYXC" --std-path="$ROOT" "$TMP/z.lyx" -o "$TMP/z") >"$TMP/z.
   ulimit -v 4000000
   timeout 60 "$TMP/z" > "$TMP/out" 2>&1
   zeile() { sed -n "$1p" "$TMP/out"; }
-  [ "$(zeile 7)" = 0 ] && ok "Schranke exakt: fuer n = 1..112 (nur Literale) Strom = ZlibCompressBound, Waechter frei, Rundlauf" || no "Schranke exakt" "Fehlerzahl '$(zeile 7)'"
+  [ "$(zeile 7)" = 0 ] && ok "n = 1..112 (nur Literale): Strom passt, Level 0 bis 23 Byte = ZlibCompressBound, Waechter frei, Rundlauf" || no "Schranke n=1..112" "Fehlerzahl '$(zeile 7)'"
   for base in 1 4; do
     [ "$(zeile $base)" = 0 ] && ok "Lauf $base: Waechter unveraendert (kein Ueberlauf ueber die Schranke)" || no "Lauf $base Ueberlauf" "veraenderte Waechter-Bytes: '$(zeile $base)'"
     [ "$(zeile $((base+1)))" = true ] && ok "Lauf $base: Strom passt in ZlibCompressBound" || no "Lauf $base Schranke" "erhalten '$(zeile $((base+1)))'"

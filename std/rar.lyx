@@ -24,6 +24,7 @@ import std.alloc;
 import std.io;
 import std.string;
 import std.fs;
+import std.zlib;   // #3925: CRC32
 
 // ============================================================================
 // Konstanten
@@ -41,7 +42,7 @@ pub con RAR_ERR_COMPRESSED:   int64 := 4;
 // Struct-Offsets (Kommentare als Dokumentation)
 // ============================================================================
 // RarReader (32 Bytes): rawData:0  rawLen:8  entries:16  entryCount:24
-// RarEntry  (32 Bytes): name:0  dataOff:8  dataLen:16  (pad):24
+// RarEntry  (40 Bytes): name:0  dataOff:8  dataLen:16  nameLen:24  crc:32 (-1 = keine)
 
 // ============================================================================
 // RAR5 Signature
@@ -52,27 +53,33 @@ pub con RAR_ERR_COMPRESSED:   int64 := 4;
 // Interne Hilfsfunktionen
 // ============================================================================
 
-// RAR5 Variable-Length Integer lesen.
+// RAR5 Variable-Length Integer lesen, hoechstens bis `ende` (exklusiv).
 // posPtr: Zeiger auf int64-Position (wird aktualisiert).
-fn rarVint(buf: int64, posPtr: int64): int64 {
+// #3907: -1, wenn die Zahl ueber `ende` hinausreicht oder nicht in 63 Bit passt
+// — Laengen aus dem Archiv duerfen nie negativ weiterverrechnet werden.
+fn rarVint(buf: int64, posPtr: int64, ende: int64): int64 {
     var pos:    int64 := peek64(posPtr);
     var result: int64 := 0;
     var shift:  int64 := 0;
-    var more:   int64 := 1;
-    while (more == 1) {
+    while (pos < ende && shift < 63) {
         var b: int64 := peek8(buf + pos);
         result := result | ((b & 0x7F) << shift);
         shift  := shift + 7;
         pos    := pos + 1;
-        if ((b & 0x80) == 0) { more := 0; }
+        if ((b & 0x80) == 0) {
+            poke64(posPtr, pos);
+            return result;
+        }
     }
-    poke64(posPtr, pos);
-    return result;
+    poke64(posPtr, ende);
+    return -1;
 }
 
 // uint32 (little-endian) lesen; posPtr wird um 4 erhöht.
-fn rarU32(buf: int64, posPtr: int64): int64 {
+// #3907: -1, wenn weniger als 4 Byte bis `ende` uebrig sind.
+fn rarU32(buf: int64, posPtr: int64, ende: int64): int64 {
     var pos: int64 := peek64(posPtr);
+    if (pos + 4 > ende) { poke64(posPtr, ende); return -1; }
     var v: int64 := peek8(buf + pos)
                   | (peek8(buf + pos + 1) << 8)
                   | (peek8(buf + pos + 2) << 16)
@@ -120,7 +127,7 @@ pub fn RarOpen(path: pchar): int64 {   // #1264: Pfad ist eine Zeichenkette
     // Eintraege (Offset 32). Ohne sie sah ein Archiv aus lauter komprimierten
     // Dateien genauso aus wie ein leeres.
     var handle:  int64 := alloc(40);
-    var entries: int64 := alloc(RAR_MAX_ENTRIES * 32);
+    var entries: int64 := alloc(RAR_MAX_ENTRIES * 40);
     poke64(handle,      raw);
     poke64(handle + 8,  n);
     poke64(handle + 16, entries);
@@ -133,62 +140,82 @@ pub fn RarOpen(path: pchar): int64 {   // #1264: Pfad ist eine Zeichenkette
 
     var count: int64 := 0;
     var done:  int64 := 0;
+    var corrupt: int64 := 0;
 
     while (((peek64(cur) + 5) <= n) & (count < RAR_MAX_ENTRIES) & (done == 0)) {
 
         // ── Gemeinsamer Block-Header ──────────────────────────────────────────
-        // CRC32 (4 Bytes) — übersprungen (Validierung optional)
-        rarU32(raw, cur);
+        // CRC32 (4 Bytes) ueber HeaderSize-vint und Header-Daten (#3925)
+        var blockCrc: int64 := rarU32(raw, cur, n);
+        var crcStart: int64 := peek64(cur);
 
         // HeaderSize (vint): Anzahl Bytes ab Header-Type-Feld bis Ende (inkl. Extra-Area)
         // WICHTIG: hdrDataStart muss NACH dem Lesen des vint gesetzt werden,
         // da headerSize die Bytes ab der Type-Position zählt (exkl. headerSize-vint selbst).
-        var headerSize:   int64 := rarVint(raw, cur);
+        var headerSize:   int64 := rarVint(raw, cur, n);
         var hdrDataStart: int64 := peek64(cur);  // zeigt jetzt auf das Type-Vint-Feld
         var hdrDataEnd:   int64 := hdrDataStart + headerSize;
 
-        // Guard: Header muss innerhalb der Datei liegen
-        if (hdrDataEnd > n) { done := 1; }
+        // Guard: Header muss innerhalb der Datei liegen. #3907: als Differenz,
+        // hdrDataStart + headerSize kann ueberlaufen.
+        if (headerSize < 0 || headerSize > n - hdrDataStart) { corrupt := 1; done := 1; }
+        else if (CRC32((raw + crcStart) as pchar, hdrDataEnd - crcStart) != blockCrc) {
+            corrupt := 1; done := 1;
+        }
         else {
             // Header-Type (vint)
-            var hdrType:  int64 := rarVint(raw, cur);
+            var hdrType:  int64 := rarVint(raw, cur, hdrDataEnd);
             // Header-Flags (vint)
-            var hdrFlags: int64 := rarVint(raw, cur);
+            var hdrFlags: int64 := rarVint(raw, cur, hdrDataEnd);
 
             // Optionale Extra-Area-Größe
             var extraSize: int64 := 0;
-            if ((hdrFlags & 0x0001) != 0) { extraSize := rarVint(raw, cur); }
+            if ((hdrFlags & 0x0001) != 0) { extraSize := rarVint(raw, cur, hdrDataEnd); }
 
             // Optionale Data-Area-Größe (gepackte/gespeicherte Dateidaten)
             var dataSize: int64 := 0;
-            if ((hdrFlags & 0x0002) != 0) { dataSize := rarVint(raw, cur); }
+            if ((hdrFlags & 0x0002) != 0) { dataSize := rarVint(raw, cur, hdrDataEnd); }
+
+            // #3907: die Data-Area muss ganz in der Datei liegen (Differenz
+            // statt Summe: kein Ueberlauf).
+            if (hdrType < 0 || hdrFlags < 0 || dataSize < 0 || dataSize > n - hdrDataEnd) {
+                corrupt := 1; done := 1;
+            }
 
             // ── Block-Typ auswerten ───────────────────────────────────────────
-            if (hdrType == 5) {
+            if (done != 0) {
+            } else if (hdrType == 5) {
                 // ENDARC — Ende des Archivs
                 done := 1;
             } else {
                 if (hdrType == 2) {
                     // ── FILE-Header ───────────────────────────────────────────
-                    var fileFlags:  int64 := rarVint(raw, cur);
-                    var unpackSize: int64 := rarVint(raw, cur);
-                    var attributes: int64 := rarVint(raw, cur);
+                    var fileFlags:  int64 := rarVint(raw, cur, hdrDataEnd);
+                    var unpackSize: int64 := rarVint(raw, cur, hdrDataEnd);
+                    var attributes: int64 := rarVint(raw, cur, hdrDataEnd);
 
                     // mtime (uint32) falls FHD_UTIME (bit 1) gesetzt
-                    if ((fileFlags & 0x0002) != 0) { rarU32(raw, cur); }
+                    if ((fileFlags & 0x0002) != 0) { rarU32(raw, cur, hdrDataEnd); }
 
                     // CRC32 (uint32) falls FHD_CRC32 (bit 2) gesetzt
-                    if ((fileFlags & 0x0004) != 0) { rarU32(raw, cur); }
+                    var fileCrc: int64 := -1;
+                    if ((fileFlags & 0x0004) != 0) { fileCrc := rarU32(raw, cur, hdrDataEnd); }
 
                     // Compression info (vint): bits 7-9 = method
-                    var compInfo: int64 := rarVint(raw, cur);
+                    var compInfo: int64 := rarVint(raw, cur, hdrDataEnd);
 
                     // Host OS (vint) — überspringen
-                    rarVint(raw, cur);
+                    rarVint(raw, cur, hdrDataEnd);
 
                     // Dateiname
-                    var nameLen: int64 := rarVint(raw, cur);
+                    var nameLen: int64 := rarVint(raw, cur, hdrDataEnd);
                     var namePos: int64 := peek64(cur);
+
+                    // #3907: fileFlags/compInfo < 0 heisst abgeschnittener Kopf,
+                    // und der Name muss im Kopf liegen.
+                    if (fileFlags < 0 || compInfo < 0 || nameLen < 0 || nameLen > hdrDataEnd - namePos) {
+                        corrupt := 1; done := 1; nameLen := 0;
+                    }
 
                     // Compression method: Bits 7-9 der compInfo
                     var method: int64 := (compInfo >> 7) & 0x7;
@@ -208,7 +235,7 @@ pub fn RarOpen(path: pchar): int64 {   // #1264: Pfad ist eine Zeichenkette
                     // Nur stored reguläre Dateien mit vernünftigem Namen speichern
                     if ((isDir == 0) & (method == 0) & (nameLen > 0) & (nameLen < 512)) {
                         var dataOff: int64 := hdrDataEnd;
-                        if ((dataOff + dataSize) <= n) {
+                        if (dataSize <= n - dataOff) {
                             var name: int64 := alloc(nameLen + 1);
                             var ni: int64 := 0;
                             while (ni < nameLen) {
@@ -217,11 +244,12 @@ pub fn RarOpen(path: pchar): int64 {   // #1264: Pfad ist eine Zeichenkette
                             }
                             poke8(name + nameLen, 0);
 
-                            var entry: int64 := entries + count * 32;
+                            var entry: int64 := entries + count * 40;
                             poke64(entry,      name);
                             poke64(entry + 8,  dataOff);
                             poke64(entry + 16, dataSize);
                             poke64(entry + 24, nameLen);   // fuer RarClose: Laenge des Namens
+                            poke64(entry + 32, fileCrc);
                             count += 1;
                         }
                     }
@@ -235,6 +263,7 @@ pub fn RarOpen(path: pchar): int64 {   // #1264: Pfad ist eine Zeichenkette
 
     free(cur, 8);
     poke64(handle + 24, count);
+    if (corrupt != 0) { RarClose(handle); return 0; }
     return handle;
 }
 
@@ -245,11 +274,11 @@ pub fn RarClose(handle: int64): void {
     var count:   int64 := peek64(handle + 24);
     var i: int64 := 0;
     while (i < count) {
-        var name: int64 := peek64(entries + i * 32);
-        if (name != 0) { free(name, peek64(entries + i * 32 + 24) + 1); }
+        var name: int64 := peek64(entries + i * 40);
+        if (name != 0) { free(name, peek64(entries + i * 40 + 24) + 1); }
         i += 1;
     }
-    free(entries, RAR_MAX_ENTRIES * 32);
+    free(entries, RAR_MAX_ENTRIES * 40);
     // raw wurde als alloc(fsize + 1) belegt; handle+8 haelt die gelesene Laenge n,
     // die hoechstens fsize ist -- munmap gibt damit nie mehr frei als belegt wurde.
     free(peek64(handle), peek64(handle + 8) + 1);
@@ -266,14 +295,14 @@ pub fn RarCount(handle: int64): int64 {
 pub fn RarName(handle: int64, idx: int64): int64 {
     if (handle == 0) { return 0; }
     if ((idx < 0) | (idx >= peek64(handle + 24))) { return 0; }
-    return peek64(peek64(handle + 16) + idx * 32);
+    return peek64(peek64(handle + 16) + idx * 40);
 }
 
 // Gibt die unkomprimierte Größe des i-ten Eintrags zurück.
 pub fn RarSize(handle: int64, idx: int64): int64 {
     if (handle == 0) { return 0; }
     if ((idx < 0) | (idx >= peek64(handle + 24))) { return 0; }
-    return peek64(peek64(handle + 16) + idx * 32 + 16);
+    return peek64(peek64(handle + 16) + idx * 40 + 16);
 }
 
 // Liest den i-ten Eintrag in outBuf (mindestens RarSize Bytes Kapazität).
@@ -285,7 +314,7 @@ pub fn RarRead(handle: int64, idx: int64, outBuf: int64, maxLen: int64): int64 {
     var count: int64 := peek64(handle + 24);
     if ((idx < 0) | (idx >= count)) { return 0 - 1; }
 
-    var entry:   int64 := peek64(handle + 16) + idx * 32;
+    var entry:   int64 := peek64(handle + 16) + idx * 40;
     var dataOff: int64 := peek64(entry + 8);
     var dataLen: int64 := peek64(entry + 16);
     var rawData: int64 := peek64(handle);
@@ -295,6 +324,8 @@ pub fn RarRead(handle: int64, idx: int64, outBuf: int64, maxLen: int64): int64 {
     if (dataLen > maxLen) { return 0 - 1; }
 
     rarCopy(outBuf, rawData + dataOff, dataLen);
+    var crc: int64 := peek64(entry + 32);
+    if ((crc >= 0) && (CRC32(outBuf as pchar, dataLen) != crc)) { return 0 - 1; }   // #3925
     return dataLen;
 }
 
@@ -324,7 +355,7 @@ pub fn RarFind(handle: int64, name: pchar): int64 {
     var nlen:    int64 := StrLen(nameAdr);
     var i: int64 := 0;
     while (i < count) {
-        var ename: int64 := peek64(entries + i * 32);
+        var ename: int64 := peek64(entries + i * 40);
         if (ename != 0) {
             var elen: int64 := StrLen(ename);
             if (nlen == elen) {

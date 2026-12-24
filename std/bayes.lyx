@@ -16,6 +16,7 @@
 unit std.bayes;
 
 import std.prob;
+import std.feq;
 import std.math;
 import std.alloc;
 import std.mathx;
@@ -40,6 +41,16 @@ pub fn BayesLogSumExp(a: int64, n: int64): f64 {
     i := i + 1;
   }
   if (m < -1.0e300) { return m; }
+  if (m > 1.7976931348623157e308) {
+    // +inf: v - m waere inf - inf; nur NaN-Eingaben bleiben NaN (#3974)
+    i := 0;
+    while (i < n) {
+      var w: f64 = peekf64(a + i * 8);
+      if (w != w) { return w; }
+      i := i + 1;
+    }
+    return m;
+  }
   var s: f64 = 0.0;
   i := 0;
   while (i < n) {
@@ -97,18 +108,23 @@ pub fn BayesBetaBinomPredictive(a: f64, b: f64, n: int64, k: int64): f64 {
   return MxExp(BayesBetaBinomialLog(a, b, n, k));
 }
 
-// Beta-Quantil durch Bisektion auf ProbBetaI (60 Schritte,
-// Genauigkeit 2^-60 auf [0,1]). p in (0,1).
+// Beta-Quantil durch Bisektion auf ProbBetaI. p in (0,1).
+// #3965: ueber das Bitmuster von 0.0 bis 1.0 -- relative Aufloesung auch fuer
+// Quantile wie 1e-20 (die alte absolute Halbierung endete bei 2^-60).
+// NaN, wenn die Verteilungsfunktion nicht berechenbar ist.
 pub fn BayesBetaQuantile(a: f64, b: f64, p: f64): f64 {
-  var lo: f64 = 0.0;
-  var hi: f64 = 1.0;
-  var it: int64 := 0;
-  while (it < 60) {
-    var mid: f64 = (lo + hi) / 2.0;
-    if (ProbBetaI(a, b, mid) < p) { lo := mid; } else { hi := mid; }
-    it := it + 1;
+  if (p != p) { return p; }
+  if (p <= 0.0) { return 0.0; }
+  if (p >= 1.0) { return 1.0; }
+  var lo: int64 := 0;
+  var hi: int64 := 4607182418800017408;          // Bits von 1.0
+  while (hi - lo > 1) {
+    var mid: int64 := lo + (hi - lo) / 2;
+    var c: f64 := ProbBetaI(a, b, FeqFromBits(mid));
+    if (c != c) { return c; }
+    if (c < p) { lo := mid; } else { hi := mid; }
   }
-  return (lo + hi) / 2.0;
+  return FeqFromBits(hi);
 }
 
 // Equal-tail-Kredibilitaetsintervall der Beta(a,b) zum Niveau level in (0,1).
@@ -186,19 +202,10 @@ pub fn BayesGammaExpPredictive(shape: f64, rate: f64, x: f64): f64 {
   return MxExp(lp);
 }
 
-// Unteres Hilfsquantil der Gamma-Verteilung mit Rate 1: y mit P(shape, y) = q.
-// Bisektion auf ProbGammaP, Obergrenze per Verdopplung.
+// Quantil der Gamma-Verteilung mit Rate 1: y mit P(shape, y) = q, also das
+// halbe Chi-Quadrat-Quantil mit 2*shape Freiheitsgraden (#3965).
 fn _bayesGammaUnitQ(shape: f64, q: f64): f64 {
-  var lo: f64 = 0.0;
-  var hi: f64 = 1.0;
-  while (ProbGammaP(shape, hi) < q && hi < 1000000000000.0) { hi := hi * 2.0; }
-  var it: int64 := 0;
-  while (it < 100) {
-    var mid: f64 = (lo + hi) / 2.0;
-    if (ProbGammaP(shape, mid) < q) { lo := mid; } else { hi := mid; }
-    it := it + 1;
-  }
-  return (lo + hi) / 2.0;
+  return ProbChiSqQuantile(q, 2.0 * shape) / 2.0;
 }
 
 // Equal-tail-Intervall der Gamma(shape, rate)-Verteilung zum Niveau level.
@@ -549,7 +556,9 @@ pub fn BayesPriorFromQuantiles(lo: f64, hi: f64, level: f64, family: int64, outP
       var a: f64 = MxExp(ma2);
       var bb: f64 = _bayesBetaBForUpper(a, hi, 1.0 - al);
       if (bb < 0.0) { ok := false; break; }
-      if (BayesBetaQuantile(a, bb, al) < lo) { la2 := ma2; } else { ha2 := ma2; }
+      var qu: f64 = BayesBetaQuantile(a, bb, al);
+      if (qu != qu) { ok := false; break; }
+      if (qu < lo) { la2 := ma2; } else { ha2 := ma2; }
       it2 := it2 + 1;
     }
     if (!ok) { return false; }
@@ -568,12 +577,17 @@ pub fn BayesPriorFromQuantiles(lo: f64, hi: f64, level: f64, family: int64, outP
 fn _bayesBetaBForUpper(a: f64, target: f64, p: f64): f64 {
   var lb: f64 = 0.0 - 9.0;
   var hb: f64 = 14.0;
-  if (BayesBetaQuantile(a, MxExp(lb), p) < target) { return -1.0; }
-  if (BayesBetaQuantile(a, MxExp(hb), p) > target) { return -1.0; }
+  var ql: f64 = BayesBetaQuantile(a, MxExp(lb), p);
+  var qh: f64 = BayesBetaQuantile(a, MxExp(hb), p);
+  if (ql != ql || qh != qh) { return -1.0; }
+  if (ql < target) { return -1.0; }
+  if (qh > target) { return -1.0; }
   var it: int64 := 0;
   while (it < 60) {
     var mb: f64 = (lb + hb) / 2.0;
-    if (BayesBetaQuantile(a, MxExp(mb), p) > target) { lb := mb; } else { hb := mb; }
+    var qm: f64 = BayesBetaQuantile(a, MxExp(mb), p);
+    if (qm != qm) { return -1.0; }
+    if (qm > target) { lb := mb; } else { hb := mb; }
     it := it + 1;
   }
   return MxExp((lb + hb) / 2.0);

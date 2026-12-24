@@ -465,6 +465,48 @@ pub fn MoneySplit(total: int64, parts: int64, out: int64): bool {
   return true;
 }
 
+// Indizes 0..n-1 nach rem[] absteigend; stabil, bei Gleichstand bleibt der
+// kleinere Index vorn (Mischsortieren von unten). Der Aufrufer gibt das Feld
+// frei (n * 8); 0 heisst kein Speicher.
+fn _moneyNachRest(rem: int64, n: int64): int64 {
+  var von: int64 := alloc(n * 8);
+  var nach: int64 := alloc(n * 8);
+  if (von == 0 || nach == 0) {
+    if (von != 0) { free(von, n * 8); }
+    if (nach != 0) { free(nach, n * 8); }
+    return 0;
+  }
+  var i: int64 := 0;
+  while (i < n) { poke64(von + i * 8, i); i := i + 1; }
+  var breite: int64 := 1;
+  while (breite < n) {
+    var lo: int64 := 0;
+    while (lo < n) {
+      var mid: int64 := lo + breite;
+      if (mid > n) { mid := n; }
+      var hi: int64 := mid + breite;
+      if (hi > n) { hi := n; }
+      var l: int64 := lo;
+      var r: int64 := mid;
+      var k: int64 := lo;
+      while (k < hi) {
+        var links: bool := l < mid;
+        if (links && r < hi) {
+          links := peek64(rem + peek64(von + l * 8) * 8) >= peek64(rem + peek64(von + r * 8) * 8);
+        }
+        if (links) { poke64(nach + k * 8, peek64(von + l * 8)); l := l + 1; }
+        else { poke64(nach + k * 8, peek64(von + r * 8)); r := r + 1; }
+        k := k + 1;
+      }
+      lo := hi;
+    }
+    var t: int64 := von; von := nach; nach := t;
+    breite := breite * 2;
+  }
+  free(nach, n * 8);
+  return von;
+}
+
 // Aufteilung nach Gewichten — Umlage nach Anteilen, Verteilung nach Quadrat-
 // metern, Skonto ueber Positionen.
 //
@@ -512,23 +554,21 @@ pub fn MoneyAllocate(total: int64, weights: int64, n: int64, out: int64): bool {
     i := i + 1;
   }
 
+  // Die uebrigen Cents: die ersten `rest` Empfaenger in der Reihenfolge
+  // (Rest absteigend, Index aufsteigend). Einmal sortiert statt je Cent neu
+  // gesucht (#4001: das war quadratisch).
   var rest: int64 := a - given;
-  while (rest > 0) {
-    var best: int64 := 0 - 1;
-    var bestR: int64 := 0 - 1;
+  if (rest > n) { free(rem, n * 8); return false; }
+  if (rest > 0) {
+    var ord: int64 := _moneyNachRest(rem, n);
+    if (ord == 0) { free(rem, n * 8); return false; }
     i := 0;
-    while (i < n) {
-      var r: int64 := peek64(rem + i * 8);
-      if (r > bestR) {
-        best := i;
-        bestR := r;
-      }
+    while (i < rest) {
+      var best: int64 := peek64(ord + i * 8);
+      poke64(out + best * 8, peek64(out + best * 8) + 1);
       i := i + 1;
     }
-    if (best < 0) { free(rem, n * 8); return false; }
-    poke64(out + best * 8, peek64(out + best * 8) + 1);
-    poke64(rem + best * 8, 0 - 1);      // dieser hat seinen Cent bekommen
-    rest := rest - 1;
+    free(ord, n * 8);
   }
   free(rem, n * 8);
 
@@ -558,15 +598,18 @@ pub fn MoneyAllocate(total: int64, weights: int64, n: int64, out: int64): bool {
 //      andere der Gruppentrenner.  "1.234,56" -> 1234,56
 //   2. Kommt nur eines vor, aber MEHRFACH, sind es Gruppentrenner.
 //      "1.234.567" -> 1234567
-//   3. Kommt nur eines vor, einmal, und folgen ihm NICHT genau drei Ziffern,
-//      ist es der Dezimaltrenner.  "12.5" -> 12,5   "1.2345" -> 1,2345
-//   4. Folgen genau drei Ziffern, ist die Eingabe mehrdeutig: "1.005" ist
+//   3. Kommt nur eines vor, einmal, und kann es KEIN Gruppentrenner sein —
+//      es folgen nicht genau drei Ziffern, oder davor stehen nicht ein bis
+//      drei Ziffern ohne fuehrende Null —, ist es der Dezimaltrenner.
+//      "12.5" -> 12,5   "1.2345" -> 1,2345   "0.005" -> 0,005   (#3951)
+//   4. Sonst ist die Eingabe mehrdeutig: "1.005" ist
 //      eintausendfuenf oder eins Komma null null fuenf. Entschieden wird nach
 //      der Zielskala — ab drei Nachkommastellen als Dezimaltrenner, sonst als
 //      Gruppentrenner. Bei Skala 2 ist "1.005" also 1005,00.
 //
-// Wer keine Mehrdeutigkeit will, uebergibt eine Zeichenkette ohne
-// Gruppentrenner; Regel 3 greift dann immer.
+// Wer keine Mehrdeutigkeit will, gibt genau `scale` Nachkommastellen an und
+// waehlt eine Skala, die nicht drei ist, oder schreibt Gruppentrenner UND
+// Dezimaltrenner (Regel 1).
 //
 // Mehr Nachkommastellen als `scale` werden nach `mode` gerundet.
 // Bei ungueltiger Eingabe kommt MONEY_INVALID zurueck.
@@ -598,8 +641,23 @@ pub fn MoneyParse(s: pchar, scale: int64, mode: int64): int64 {
       var many: bool := (dots + commas) > 1;
       if (many) { dot := 0 - 1; }
       else {
-        var after: int64 := len - dot - 1;
-        if (after == 3) {
+        // gezaehlt werden Ziffern, nicht Zeichen ("1.23 " hat zwei)
+        var after: int64 := 0;
+        var before: int64 := 0;
+        var erste: int64 := 0;
+        var k: int64 := 0;
+        while (k < len) {
+          var z: int64 := peek8(s + k);
+          if (z >= 48 && z <= 57) {
+            if (k > dot) { after := after + 1; }
+            else {
+              if (before == 0) { erste := z; }
+              before := before + 1;
+            }
+          }
+          k := k + 1;
+        }
+        if (after == 3 && before >= 1 && before <= 3 && erste != 48) {
           // mehrdeutig — die Zielskala entscheidet
           if (scale < 3) { dot := 0 - 1; }
         }
@@ -692,14 +750,16 @@ pub fn MoneyParse(s: pchar, scale: int64, mode: int64): int64 {
 
 // Betrag als Zeichenkette in `buf` (mit abschliessender Null).
 // Rueckgabe ist die Zahl der geschriebenen Zeichen, oder -1, wenn bufLen nicht
-// reicht oder der Betrag ungueltig ist.
+// reicht, der Betrag ungueltig ist oder scale nicht in 0..18 liegt (wie
+// MoneyPow10).
 //
 // `fmt` waehlt Dezimal- und Gruppentrenner (MONEY_FMT_*). Gruppiert wird nur
 // der ganzzahlige Teil, in Dreiergruppen.
 pub fn MoneyFormat(v: int64, scale: int64, buf: int64, bufLen: int64,
                    fmt: int64): int64 {
   if (v == MONEY_INVALID) { return 0 - 1; }
-  if (scale < 0) { return 0 - 1; }
+  // #3911: tmp fasst 48 Byte; ein groesseres scale schrieb dahinter.
+  if (scale < 0 || scale > 18) { return 0 - 1; }
   if (bufLen < 2) { return 0 - 1; }
 
   var dec: int64 := 46;      // '.'
@@ -780,8 +840,8 @@ pub fn MoneyFormat(v: int64, scale: int64, buf: int64, bufLen: int64,
 
 // ── Waehrungen ───────────────────────────────────────────────────────────────
 
-// Nachkommastellen nach ISO 4217. Der Dreibuchstabencode wird als Zeichenkette
-// uebergeben; unbekannte Codes bekommen 2, weil das die grosse Mehrheit ist.
+// Nachkommastellen nach ISO 4217 (abgeglichen mit list-one.xml vom
+// 2026-09-17). Der Dreibuchstabencode wird als Zeichenkette uebergeben; unbekannte Codes bekommen 2, weil das die grosse Mehrheit ist.
 //
 // Die Ausreisser sind der Grund, warum die Skala ueberhaupt ein Parameter ist:
 // Yen und Won haben keine Nachkommastellen, die Golfwaehrungen drei.
@@ -803,6 +863,13 @@ pub fn MoneyCurrencyScale(code: pchar): int64 {
   if (c0 == 85) { if (c1 == 71) { if (c2 == 88) { return 0; } } }   // UGX
   if (c0 == 80) { if (c1 == 89) { if (c2 == 71) { return 0; } } }   // PYG
   if (c0 == 82) { if (c1 == 87) { if (c2 == 70) { return 0; } } }   // RWF
+  if (c0 == 66) { if (c1 == 73) { if (c2 == 70) { return 0; } } }   // BIF
+  if (c0 == 68) { if (c1 == 74) { if (c2 == 70) { return 0; } } }   // DJF
+  if (c0 == 71) { if (c1 == 78) { if (c2 == 70) { return 0; } } }   // GNF
+  if (c0 == 75) { if (c1 == 77) { if (c2 == 70) { return 0; } } }   // KMF
+  if (c0 == 86) { if (c1 == 85) { if (c2 == 86) { return 0; } } }   // VUV
+  if (c0 == 88) { if (c1 == 80) { if (c2 == 70) { return 0; } } }   // XPF
+  if (c0 == 85) { if (c1 == 89) { if (c2 == 73) { return 0; } } }   // UYI
 
   // drei Nachkommastellen
   if (c0 == 75) { if (c1 == 87) { if (c2 == 68) { return 3; } } }   // KWD
