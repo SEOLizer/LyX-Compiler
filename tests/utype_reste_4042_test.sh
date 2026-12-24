@@ -35,7 +35,7 @@ wert() { # name, ziele, quelle, erwartet
 }
 laut() { # name, quelle, meldung
   printf '%s\n' "$2" > "$TMP/g.lyx"; bau x86; local rc=$?
-  [ $rc != 0 ] && grep -q "$3" "$TMP/l" && [ ! -e "$TMP/g" ] && pass "weist ab: $1" || fail "$1 rc $rc: $(head -3 "$TMP/l")"
+  [ $rc != 0 ] && grep -qE "$3" "$TMP/l" && [ ! -e "$TMP/g" ] && pass "weist ab: $1" || fail "$1 rc $rc: $(head -3 "$TMP/l")"
 }
 
 # utype-con neben Variable
@@ -201,5 +201,25 @@ printf 'unit u.st;\npub type P = struct { x: int64; };\n' > "$TMP/u/st.lyx"
 printf 'unit u.pz3;\nimport u.st;\npub fn lies(p: ^P): int64 { var q: P := p^; return 0; }\n' > "$TMP/u/pz3.lyx"
 laut "p^ auf fremdes Struct in einer importierten Unit" 'import u.pz3;
 fn main(): int64 { return 0; }' "nur Feldzugriff"
+
+A="$H"'
+utype S: T = 1;
+type B = struct { f: [2]Km; };
+fn sumM(a: [2]M): M { return a[0] + a[1]; }
+fn sumK(a: [2]Km): Km { return a[0] + a[1]; }
+fn roh(a: array) { }
+fn gen<T2>(a: T2[]) { }
+fn ret(): [2]M { var r: [2]M; return r; }'
+wert "Arrays zweier Einheiten: Elemente rechnen um" "x86" "$A"'
+fn main(): int64 { var xs: [2]M; var ys: [2]Km; xs[0] := 500; xs[1] := 500; ys[0] := 2; ys[1] := 3; PrintLn(sumM(xs)); PrintLn(sumK(ys)); ys[0] := xs[0]; xs[1] := ys[1]; PrintLn(ys[0]); PrintLn(xs[1]); var b: B; b.f := xs; var k: Km := b.f[0]; PrintLn(k); return 0; }' \
+  "1000.000000 5.000000 0.500000 3000.000000 0.500000"
+for st in 'ys := xs;' 'var zs: [2]Km := xs;' 'PrintLn(sumK(xs));' 'var f: f64[] := xs;' 'gen<int64>(xs);' 'ys := ret();' 'roh(xs);'; do
+  laut "Array zweier Einheiten: $st" "$A"'
+fn main(): int64 { var xs: [2]M; var ys: [2]Km; '"$st"' return 0; }' "Einheit"
+done
+for st in 'var ss: [2]S; var zs: [2]M := ss;' 'var zs: [2]M; var s: S := 1; zs[0] := s;' 'var b: B; var s: S := 1; b.f[0] := s;' 'var b: B; var ss: [2]S; b.f := ss;'; do
+  laut "Array ueber Dimensionsgrenzen: $st" "$A"'
+fn main(): int64 { '"$st"' return 0; }' "Einheit|Dimensionsgrenzen"
+done
 
 [ "$FAIL" = 0 ] && echo "ALL PASS" && exit 0; exit 1
