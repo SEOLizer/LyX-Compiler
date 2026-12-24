@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# tests/utype_reste_4042_test.sh -- #4042: Reste zu utype/f64 aus #4011/#4019.
+# Gemessen werden WERTE je Ziel (x86-64, arm64, riscv64 unter qemu).
+set -uo pipefail
+ulimit -c 0
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+LYXC="${LYXC:-$ROOT/lyxc}"
+. "$ROOT/tests/lib/lyxc_guard.sh"
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+mkdir -p "$TMP/u"
+FAIL=0
+pass() { echo "PASS $1"; }
+fail() { echo "FAIL $1"; FAIL=$((FAIL+1)); }
+H='dim L; dim T;
+utype M: L = 1;
+utype Km: L = 1000;
+utype Sek: T = 1;'
+ZIELE_ALLE="x86"
+command -v qemu-aarch64 >/dev/null && ZIELE_ALLE="$ZIELE_ALLE arm64"
+command -v qemu-riscv64 >/dev/null && ZIELE_ALLE="$ZIELE_ALLE riscv64"
+bau() { # ziel
+  local a=""; [ "$1" = arm64 ] && a=--target=linux-arm64; [ "$1" = riscv64 ] && a=--target=linux-riscv64
+  rm -f "$TMP/g"; "$LYXC" "$TMP/g.lyx" --std-path="$ROOT" -I "$TMP" $a -o "$TMP/g" > "$TMP/l" 2>&1
+}
+wert() { # name, ziele, quelle, erwartet
+  local z q o
+  printf '%s\n' "$3" > "$TMP/g.lyx"
+  for z in $2; do
+    case " $ZIELE_ALLE " in *" $z "*) ;; *) continue;; esac
+    q=""; [ "$z" = arm64 ] && q=qemu-aarch64; [ "$z" = riscv64 ] && q=qemu-riscv64
+    bau "$z"
+    if [ -x "$TMP/g" ]; then o="$(echo $( (ulimit -v 4000000; timeout 20 $q "$TMP/g") 2>&1))"; else o="$(grep -i error "$TMP/l" | head -2)"; fi
+    [ "$o" = "$4" ] && pass "$z: $1" || fail "$z: $1 -- [$o] statt [$4]"
+  done
+}
+laut() { # name, quelle, meldung
+  printf '%s\n' "$2" > "$TMP/g.lyx"; bau x86; local rc=$?
+  [ $rc != 0 ] && grep -q "$3" "$TMP/l" && [ ! -e "$TMP/g" ] && pass "weist ab: $1" || fail "$1 rc $rc: $(head -3 "$TMP/l")"
+}
+
+# utype-con neben Variable
+wert "con + Variable" "x86 arm64 riscv64" "$H"'
+con C: Km := 2.5;
+fn main(): int64 { var c: Km := 1; var d: Km := C + c; PrintLn(d); return 0; }' "3.500000"
+# x86: die IR-Ziele weisen Element/Rueckgabe mit Faktor ab (#3894)
+wert "con, Feld, Aufruf, Element, += " "x86" "$H"'
+con C: Km := 2.5;
+type S = struct { k: Km; };
+fn f(): Km { var r: Km := 3; return r; }
+fn main(): int64 { var c: Km := 1; var e: M := c + C; PrintLn(e); var s: S; s.k := 2; e := s.k + c; PrintLn(e); e := f() + c; PrintLn(e); e := -C + c; PrintLn(e); var a: Km := 2; var xs: [2]M; xs[0] := 1; xs[0] += a; PrintLn(xs[0]); xs[0] -= a; PrintLn(xs[0]); return 0; }' \
+  "3500.000000 3000.000000 4000.000000 -1500.000000 2001.000000 1.000000"
+laut "con anderer Dimension" "$H"'
+con C: Sek := 2;
+fn main(): int64 { var c: Km := 1; var d: Km := C + c; return 0; }' "verschiedener Dimension"
+laut "Element + Zahl mit Einheit anderer Dimension" "$H"'
+fn main(): int64 { var s: Sek := 1; var xs: [2]M; xs[0] += s; return 0; }' "verschiedener Dimension"
+
+[ "$FAIL" = 0 ] && echo "ALL PASS" && exit 0; exit 1
