@@ -42,10 +42,6 @@ import std.decomp;
 fn _plZero(): f64 { return 0.0; }
 fn _plOne(): f64  { return 1.0; }
 fn _plNeg(x: f64): f64 { return 0.0 - x; }
-// Relativer Abstand, unterhalb dessen ein Koeffizient als null gilt (Euklid,
-// Sturm). Die Skalierung ist die groesste Betragsstelle des Polynoms.
-fn _plRelEps(): f64 { return 0.00000000001; }   // 1e-11
-
 fn _plGet(a: int64, i: int64): f64 {
   var v: f64 := peekf64(a + i * 8);
   return v;
@@ -81,14 +77,6 @@ fn _plMaxAbs(c: int64, n: int64): f64 {
     i := i + 1;
   }
   return m;
-}
-
-// Toleranz fuer das Paar a, b: relativ zur groessten Betragsstelle beider.
-fn _plTolFor(a: int64, na: int64, b: int64, nb: int64): f64 {
-  var m: f64 := _plMaxAbs(a, na);
-  var mb: f64 := _plMaxAbs(b, nb);
-  if (mb > m) { m := mb; }
-  return m * _plRelEps();
 }
 
 // Ueberlappung zweier Speicherbereiche aus n f64-Werten bzw. n Rat-Paaren.
@@ -344,26 +332,247 @@ pub fn PolyGcd(a: int64, na: int64, b: int64, nb: int64, out: int64): bool {
   return PolyGcdTol(a, na, b, nb, _plZero(), out);
 }
 
+// ── Skalierung und Restfolge (#3972) ─────────────────────────────────────────
+//
+// Eine einzige Toleranz fuer alle Koeffizienten verlor Nullstellen: bei Wurzeln
+// um 1e6 galt das Leitglied 1 als null, bei Wurzeln um 1e-9 die kleinen Glieder.
+// Deshalb zweierlei:
+//   1. x = s*y mit s als Zweierpotenz aus der Koeffizientenschranke (exakt);
+//      b(y) ist monisch mit |b_i| <= 1.
+//   2. Ein Restkoeffizient gilt nur dann als null, wenn er im Rundungsrauschen
+//      der Glieder liegt, aus denen er entstanden ist.
+
+// Kleinste Zweierpotenz s mit |c_i / c_d| <= s^(d-i) fuer alle i < d.
+fn _plSkala(c: int64, d: int64): f64 {
+  var s: f64 := _plOne();
+  var lead: f64 := AbsF64(_plGet(c, d));
+  var i: int64 := 0;
+  var gross: bool := false;
+  while (i < d) {
+    var r: f64 := AbsF64(_plGet(c, i)) / lead;
+    var k: int64 := i;
+    while (k < d) { r := r / s; k := k + 1; }
+    var n: int64 := 0;
+    while (r > _plOne() && n < 1100) {
+      s := s * 2.0;
+      r := AbsF64(_plGet(c, i)) / lead;
+      k := i;
+      while (k < d) { r := r / s; k := k + 1; }
+      gross := true;
+      n := n + 1;
+    }
+    i := i + 1;
+  }
+  if (gross) { return s; }
+  // alle Glieder klein: s so weit verkleinern, wie die Schranke haelt
+  var runter: int64 := 0;
+  while (runter < 1100) {
+    var h: f64 := s * 0.5;
+    var passt: bool := true;
+    var alleNull: bool := true;
+    i := 0;
+    while (i < d) {
+      var r2: f64 := AbsF64(_plGet(c, i)) / lead;
+      if (r2 != _plZero()) { alleNull := false; }
+      var k2: int64 := i;
+      while (k2 < d) { r2 := r2 / h; k2 := k2 + 1; }
+      if (r2 > _plOne()) { passt := false; }
+      i := i + 1;
+    }
+    if (!passt || alleNull) { return s; }
+    s := h;
+    runter := runter + 1;
+  }
+  return s;
+}
+
+// out[i] = (c[i] / c[d]) / s^(d-i), i = 0..d; monisch.
+fn _plSkaliere(c: int64, d: int64, s: f64, out: int64): void {
+  var lead: f64 := _plGet(c, d);
+  var i: int64 := 0;
+  while (i <= d) {
+    var v: f64 := _plGet(c, i) / lead;
+    var k: int64 := i;
+    while (k < d) { v := v / s; k := k + 1; }
+    _plSet(out, i, v);
+    i := i + 1;
+  }
+}
+
+// Positiver Faktor, der max |c_i| auf 1 bringt (Vorzeichen bleiben erhalten).
+fn _plNormiere(c: int64, n: int64): void {
+  var m: f64 := _plMaxAbs(c, n);
+  if (m == _plZero()) { return; }
+  var i: int64 := 0;
+  while (i < n) {
+    _plSet(c, i, _plGet(c, i) / m);
+    i := i + 1;
+  }
+}
+
+// out = -(a mod b), auf max 1 normiert; Rundungsreste werden null. a, b und
+// out haben n Plaetze.
+fn _plNegRest(a: int64, b: int64, n: int64, out: int64, grenze: f64, sockel: f64): bool {
+  var db: int64 := PolyDegree(b, n);
+  if (db < 0) { return false; }
+  var rem: int64 := alloc(n * 8);
+  var mag: int64 := alloc(n * 8);
+  if (rem == 0 || mag == 0) { free(rem, n * 8); free(mag, n * 8); return false; }
+  _plCopyF(a, rem, n);
+  var i: int64 := 0;
+  while (i < n) {
+    _plSet(mag, i, AbsF64(_plGet(a, i)) + sockel);
+    i := i + 1;
+  }
+  var lb: f64 := _plGet(b, db);
+  var k: int64 := n - 1 - db;
+  while (k >= 0) {
+    var coef: f64 := _plGet(rem, k + db) / lb;
+    var j: int64 := 0;
+    while (j <= db) {
+      var t: f64 := coef * _plGet(b, j);
+      _plSet(rem, k + j, _plGet(rem, k + j) - t);
+      _plSet(mag, k + j, _plGet(mag, k + j) + AbsF64(t));
+      j := j + 1;
+    }
+    _plSet(rem, k + db, _plZero());
+    k := k - 1;
+  }
+  i := 0;
+  while (i < n) {
+    var v: f64 := _plZero();
+    if (i < db) {
+      v := _plNeg(_plGet(rem, i));
+      if (AbsF64(v) <= grenze * _plGet(mag, i)) { v := _plZero(); }
+    }
+    _plSet(out, i, v);
+    i := i + 1;
+  }
+  _plNormiere(out, n);
+  free(rem, n * 8);
+  free(mag, n * 8);
+  return true;
+}
+
+// Sturmsche Kette von p. Speicher: chain hat (n + 1) * n f64. Das letzte Glied
+// ist der gcd(p, p') bis auf einen Faktor. Rueckgabe ist die Kettenlaenge,
+// 0 bei Fehler oder Nullpolynom.
+fn _plSturmChain(c: int64, n: int64, chain: int64, grenze: f64): int64 {
+  var stride: int64 := n * 8;
+  _plCopyF(c, chain, n);
+  if (PolyDegree(chain, n) < 0) { return 0; }
+  PolyDeriv(chain, n, chain + stride);
+  if (PolyDegree(chain + stride, n) < 0) { return 1; }
+  _plNormiere(chain + stride, n);
+  var len: int64 := 2;
+  while (len < n + 1) {
+    var k: int64 := len - 1;
+    if (PolyDegree(chain + k * stride, n) < 1) { break; }
+    var nxt: int64 := chain + (k + 1) * stride;
+    if (!_plNegRest(chain + (k - 1) * stride, chain + k * stride, n, nxt, grenze, _plOne())) { return 0; }
+    if (PolyDegree(nxt, n) < 0) { break; }
+    len := len + 1;
+  }
+  return len;
+}
+
+// Restschwellen, bezogen auf die Glieder, aus denen der Rest entstand:
+// _plFein (16 * 2^-52) trennt dicht benachbarte Wurzeln; _plGrob findet
+// Mehrfachwurzeln, deren Rest sich ueber die Kette aufgeschaukelt hat.
+fn _plFein(): f64 { return 0.0000000000000036; }
+fn _plGrob(): f64 { return 0.00000000001; }
+
+// Teilt g das Polynom a bis auf Rundung?
+fn _plTeilt(a: int64, g: int64, n: int64, grenze: f64, sockel: f64): bool {
+  var rr: int64 := alloc(n * 8);
+  if (rr == 0) { return false; }
+  var ok: bool := _plNegRest(a, g, n, rr, grenze, sockel);
+  if (ok) { ok := PolyDegree(rr, n) < 0; }
+  free(rr, n * 8);
+  return ok;
+}
+
+// gcd(b, b') aus der Kette mit der Schwelle grenze nach g (monisch, n Plaetze).
+// Rueckgabe: Grad, 0 wenn teilerfremd, -1 bei Fehler.
+fn _plGgt(b: int64, n: int64, grenze: f64, g: int64): int64 {
+  var groesse: int64 := (n + 1) * n * 8;
+  var chain: int64 := alloc(groesse);
+  if (chain == 0) { return -1; }
+  _plZeroF(chain, (n + 1) * n);
+  _plZeroF(g, n);
+  var len: int64 := _plSturmChain(b, n, chain, grenze);
+  var dg: int64 := -1;
+  if (len >= 1) {
+    dg := 0;
+    var letzt: int64 := chain + (len - 1) * n * 8;
+    var d: int64 := PolyDegree(letzt, n);
+    if (len >= 2 && d >= 1) {
+      var lead: f64 := _plGet(letzt, d);
+      var i: int64 := 0;
+      while (i <= d) {
+        _plSet(g, i, _plGet(letzt, i) / lead);
+        i := i + 1;
+      }
+      dg := d;
+    }
+  }
+  free(chain, groesse);
+  return dg;
+}
+
+// Quadratfreier Teil des monischen b (n Plaetze) nach out. Erst grob suchen;
+// der grobe Teiler zaehlt nur, wenn er b und b' wirklich teilt — sonst waeren
+// zwei dicht benachbarte Wurzeln zu einer verschmolzen.
+fn _plQuadratfrei(b: int64, n: int64, out: int64): bool {
+  var g: int64 := alloc(n * 8);
+  var db: int64 := alloc(n * 8);
+  var rr: int64 := alloc(n * 8);
+  if (g == 0 || db == 0 || rr == 0) { free(g, n * 8); free(db, n * 8); free(rr, n * 8); return false; }
+  var dg: int64 := _plGgt(b, n, _plGrob(), g);
+  if (dg >= 1) {
+    _plZeroF(db, n);
+    PolyDeriv(b, n, db);
+    _plNormiere(db, n);
+    if (!_plTeilt(b, g, n, 0.000000000000002, 0.05) || !_plTeilt(db, g, n, 0.000000001, 1.0)) { dg := -1; }
+  }
+  if (dg < 0) { dg := _plGgt(b, n, _plFein(), g); }
+  var ok: bool := dg >= 0;
+  if (ok) {
+    if (dg >= 1) { ok := PolyDivModTol(b, n, g, n, _plZero(), out, rr); }
+    else { _plCopyF(b, out, n); }
+  }
+  free(g, n * 8); free(db, n * 8); free(rr, n * 8);
+  return ok;
+}
+
 // Quadratfreier Teil p / gcd(p, p'). out hat n Plaetze; Nullen oben.
-// Ergebnis: dieselben Nullstellen wie p, jede nur einfach.
+// Ergebnis: dieselben Nullstellen wie p, jede nur einfach; Leitkoeffizient wie p.
 pub fn PolySquareFree(c: int64, n: int64, out: int64): bool {
   if (n < 1) { return false; }
-  var tol: f64 := _plTolFor(c, n, c, n) ;
-  var d: int64 := alloc(n * 8);
-  var g: int64 := alloc(n * 8);
+  var d: int64 := PolyDegree(c, n);
+  if (d < 1) { _plCopyF(c, out, n); return true; }
+  var s: f64 := _plSkala(c, d);
+  var lead: f64 := _plGet(c, d);
+  var b: int64 := alloc(n * 8);
   var qq: int64 := alloc(n * 8);
-  if (d == 0 || g == 0 || qq == 0) { return false; }
-  _plZeroF(d, n);
-  PolyDeriv(c, n, d);
-  var ok: bool := PolyGcdTol(c, n, d, n, tol, g);
+  if (b == 0 || qq == 0) { free(b, n * 8); free(qq, n * 8); return false; }
+  _plZeroF(b, n);
+  _plZeroF(qq, n);
+  _plSkaliere(c, d, s, b);
+  var ok: bool := _plQuadratfrei(b, n, qq);
   if (ok) {
-    var rr: int64 := alloc(n * 8);
-    if (rr == 0) { return false; }
-    ok := PolyDivModTol(c, n, g, n, tol, qq, rr);
-    _plCopyF(qq, out, n);
-    free(rr, n * 8);
+    var dq: int64 := PolyDegree(qq, n);
+    _plZeroF(out, n);
+    var i: int64 := 0;
+    while (i <= dq) {
+      var v: f64 := _plGet(qq, i) * lead;
+      var k: int64 := i;
+      while (k < dq) { v := v * s; k := k + 1; }
+      _plSet(out, i, v);
+      i := i + 1;
+    }
   }
-  free(d, n * 8); free(g, n * 8); free(qq, n * 8);
+  free(b, n * 8); free(qq, n * 8);
   return ok;
 }
 
@@ -416,58 +625,28 @@ pub fn PolyRootsComplex(c: int64, n: int64, outRe: int64, outIm: int64): bool {
   var d: int64 := PolyDegree(c, n);
   if (d < 1) { return false; }
   var comp: int64 := alloc(d * d * 8);
-  if (comp == 0) { return false; }
-  var ok: bool := PolyCompanion(c, n, comp);
+  var b: int64 := alloc((d + 1) * 8);
+  if (comp == 0 || b == 0) { free(comp, d * d * 8); free(b, (d + 1) * 8); return false; }
+  // Begleitmatrix des skalierten Polynoms, sonst gehen kleine Wurzeln im
+  // Rundungsfehler der Einsen unter (#3972)
+  var s: f64 := _plSkala(c, d);
+  _plSkaliere(c, d, s, b);
+  var ok: bool := PolyCompanion(b, d + 1, comp);
   if (ok) { ok := DecompEigenGeneral(comp, d, outRe, outIm); }
+  if (ok) {
+    var i: int64 := 0;
+    while (i < d) {
+      _plSet(outRe, i, _plGet(outRe, i) * s);
+      _plSet(outIm, i, _plGet(outIm, i) * s);
+      i := i + 1;
+    }
+  }
   free(comp, d * d * 8);
+  free(b, (d + 1) * 8);
   return ok;
 }
 
 // ── Sturm und reelle Nullstellen ─────────────────────────────────────────────
-
-// Sturmsche Kette von p. Speicher: chain hat (n + 1) * n f64, degs hat n + 1
-// int64. Rueckgabe ist die Kettenlaenge.
-fn _plSturmChain(c: int64, n: int64, tol: f64, chain: int64, degs: int64): int64 {
-  var stride: int64 := n * 8;
-  _plCopyF(c, chain, n);
-  var d0: int64 := PolyDegreeTol(chain, n, tol);
-  if (d0 < 0) { return 0; }
-  poke64(degs, d0);
-  var len: int64 := 1;
-  // p' in den zweiten Platz
-  _plZeroF(chain + stride, n);
-  PolyDeriv(chain, n, chain + stride);
-  var d1: int64 := PolyDegreeTol(chain + stride, n, tol);
-  if (d1 < 0) { return 1; }
-  poke64(degs + 8, d1);
-  len := 2;
-  var rem: int64 := alloc(n * 8);
-  var quo: int64 := alloc(n * 8);
-  if (rem == 0 || quo == 0) { free(rem, n * 8); free(quo, n * 8); return 0; }
-  while (true) {
-    var k: int64 := len - 1;
-    var dk: int64 := peek64(degs + k * 8);
-    if (dk < 1) { break; }
-    if (len >= n + 1) { break; }
-    var pk1: int64 := chain + (k - 1) * stride;
-    var pk: int64 := chain + k * stride;
-    var nxt: int64 := chain + (k + 1) * stride;
-    if (!PolyDivModTol(pk1, n, pk, n, tol, quo, rem)) { free(rem, n * 8); free(quo, n * 8); return 0; }
-    // p_{k+1} = -rem
-    var i: int64 := 0;
-    while (i < n) {
-      _plSet(nxt, i, _plNeg(_plGet(rem, i)));
-      i := i + 1;
-    }
-    var dn: int64 := PolyDegreeTol(nxt, n, tol);
-    if (dn < 0) { break; }
-    poke64(degs + (k + 1) * 8, dn);
-    len := len + 1;
-  }
-  free(rem, n * 8);
-  free(quo, n * 8);
-  return len;
-}
 
 // Vorzeichenwechsel der Kette an x (Nullen werden uebersprungen).
 fn _plSignChanges(chain: int64, len: int64, n: int64, x: f64): int64 {
@@ -494,23 +673,35 @@ fn _plSignChanges(chain: int64, len: int64, n: int64, x: f64): int64 {
 pub fn PolySturmCount(c: int64, n: int64, lo: f64, hi: f64): int64 {
   if (n < 1) { return -1; }
   if (lo > hi) { return -1; }
-  var tol: f64 := _plTolFor(c, n, c, n);
-  var chain: int64 := alloc((n + 1) * n * 8);
-  var degs: int64 := alloc((n + 1) * 8);
-  if (chain == 0 || degs == 0) {
+  var d: int64 := PolyDegree(c, n);
+  if (d < 0) { return -1; }
+  if (d == 0) { return 0; }
+  var sk: f64 := _plSkala(c, d);
+  var groesse: int64 := (n + 1) * n * 8;
+  var chain: int64 := alloc(groesse);
+  var b: int64 := alloc(n * 8);
+  if (chain == 0 || b == 0) {
     // OOM-Pfad: nur die gelungenen Allokationen freigeben
-    if (chain != 0) { free(chain, (n + 1) * n * 8); }
-    if (degs != 0) { free(degs, (n + 1) * 8); }
+    if (chain != 0) { free(chain, groesse); }
+    if (b != 0) { free(b, n * 8); }
     return -1;
   }
   _plZeroF(chain, (n + 1) * n);
-  var len: int64 := _plSturmChain(c, n, tol, chain, degs);
+  _plZeroF(b, n);
+  _plSkaliere(c, d, sk, b);
+  var q: int64 := alloc(n * 8);
+  var len: int64 := 0;
+  if (q != 0) {
+    _plZeroF(q, n);
+    if (_plQuadratfrei(b, n, q)) { len := _plSturmChain(q, n, chain, _plFein()); }
+    free(q, n * 8);
+  }
   var res: int64 := -1;
   if (len >= 1) {
-    res := _plSignChanges(chain, len, n, lo) - _plSignChanges(chain, len, n, hi);
+    res := _plSignChanges(chain, len, n, lo / sk) - _plSignChanges(chain, len, n, hi / sk);
   }
-  free(chain, (n + 1) * n * 8);
-  free(degs, (n + 1) * 8);
+  free(chain, groesse);
+  free(b, n * 8);
   return res;
 }
 
@@ -524,9 +715,16 @@ pub fn PolyRealRoots(c: int64, n: int64, outRoots: int64, maxRoots: int64): int6
   var d: int64 := PolyDegree(c, n);
   if (d < 0) { return -1; }
   if (d == 0) { return 0; }
+  var sk: f64 := _plSkala(c, d);
   var q: int64 := alloc(n * 8);
-  if (q == 0) { return -1; }
-  if (!PolySquareFree(c, n, q)) { free(q, n * 8); return -1; }
+  var b: int64 := alloc(n * 8);
+  if (q == 0 || b == 0) { free(q, n * 8); free(b, n * 8); return -1; }
+  _plZeroF(q, n);
+  _plZeroF(b, n);
+  _plSkaliere(c, d, sk, b);
+  var qok: bool := _plQuadratfrei(b, n, q);
+  free(b, n * 8);
+  if (!qok) { free(q, n * 8); return -1; }
   var dq: int64 := PolyDegree(q, n);
   // Cauchy-Schranke: alle Nullstellen liegen in |x| < 1 + max |c_i / c_d|
   var lead: f64 := _plGet(q, dq);
@@ -560,6 +758,7 @@ pub fn PolyRealRoots(c: int64, n: int64, outRoots: int64, maxRoots: int64): int6
       var it: int64 := 0;
       while (it < 200) {
         var mid: f64 := (lo + hi) / 2.0;
+        if (mid <= lo || mid >= hi) { break; }   // f64 ausgeschoepft
         var km: int64 := PolySturmCount(q, n, lo, mid);
         if (km < 0) { fail := true; }
         if (km == 1) { hi := mid; } else { lo := mid; }
@@ -581,11 +780,14 @@ pub fn PolyRealRoots(c: int64, n: int64, outRoots: int64, maxRoots: int64): int6
       }
       if (found >= maxRoots) { fail := true; }
       else {
-        pokef64(outRoots + found * 8, x);
+        pokef64(outRoots + found * 8, x * sk);
         found := found + 1;
       }
     } else {
       var mid: f64 := (lo + hi) / 2.0;
+      // Laesst sich das Intervall nicht mehr teilen, trennt die Arithmetik die
+      // Zaehlung nicht (Rundungsrauschen in der Kette): Fehler statt Endlosschleife.
+      if (mid <= lo || mid >= hi) { fail := true; break; }
       var kl: int64 := PolySturmCount(q, n, lo, mid);
       var kr: int64 := PolySturmCount(q, n, mid, hi);
       if (kl < 0 || kr < 0) { fail := true; }
