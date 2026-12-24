@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# tests/unit_grenze_4041_test.sh -- #4041: gegen vorkompilierte .lyu (ohne
+# Quelle): private Ueberschreibung in einer fremden Unit, `pub con` mit
+# bool/char/Enum-Typ, Tupel-Rueckgabe. arm64/riscv64 (IR im .lyu); die
+# Konstanten auch auf x86-64 mit --with-objcode.
+set -uo pipefail
+ulimit -c 0
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+LYXC="${LYXC:-$ROOT/lyxc}"
+case "$LYXC" in /*) ;; *) LYXC="$PWD/$LYXC" ;; esac
+. "$ROOT/tests/lib/lyxc_guard.sh"; . "$ROOT/tests/lib/qemu.sh"
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+FAIL=0
+pass() { echo "PASS $1"; }
+fail() { echo "FAIL $1"; FAIL=$((FAIL+1)); }
+if [ -z "$QEMU_ARM64" ] || [ -z "$QEMU_RISCV64" ]; then echo "FAIL qemu fuer arm64/riscv fehlt -- NICHT gemessen"; exit 1; fi
+mkdir "$TMP/s"
+cat > "$TMP/s/a.lyx" <<'LYX'
+unit a;
+pub type I = interface { fn v(): int64; };
+pub type A = class { virtual fn w(k: int64): int64 { return k + 1; } };
+pub fn virt(x: A): int64 { return x.w(10); }
+pub fn ruf(i: I): int64 { return i.v(); }
+LYX
+# private Klassen: mit privaten Feldtypen, Namensgleichheit ueber drei Dateien
+cat > "$TMP/s/b.lyx" <<'LYX'
+unit b;
+import a;
+type F = struct { q: int64; };
+type Kk = class { z: int64; };
+type P0 = class extends A { override fn w(k: int64): int64 { return 999; } };
+type P = class extends P0 { s: F; k: Kk;
+  override fn w(k: int64): int64 { return 1000; }
+  fn hilf(f: F, k: Kk): F { var r: F; return r; }
+};
+type J = class implements I { fn v(): int64 { return 77; } };
+pub fn mkP(): A { return new P() as A; }
+pub fn mkI(): I { return new J(); }
+LYX
+cat > "$TMP/s/e.lyx" <<'LYX'
+unit e;
+import a;
+type P = class extends A { override fn w(k: int64): int64 { return 2000; } };
+pub fn mkQ(): A { return new P() as A; }
+pub enum E { Rot, Gruen, Blau }
+pub con K: E := E.Gruen;
+pub con B: bool := true;
+pub con C: char := 'x';
+pub type T = class { fn t(a: int64): [int64, int64] { return (a, a + 1); } };
+pub fn paar(a: int64): [int64, int64] { return (a, a * 2); }
+LYX
+cat > "$TMP/s/m.lyx" <<'LYX'
+import a;
+import b;
+import e;
+type P = class extends A { override fn w(k: int64): int64 { return 3000; } };
+type J = class { x: int64; };
+fn main(): int64 {
+  PrintLn(virt(mkP())); PrintLn(virt(mkQ())); PrintLn(virt(new P() as A)); PrintLn(ruf(mkI()));
+  var j: J := new J(); j.x := 5; PrintLn(j.x);
+  var p: A := mkP(); PrintLn(p.w(1));
+  PrintLn(K); PrintLn(B); PrintLn(C); if K == E.Gruen { PrintLn(1); }
+  var t: T := new T(); var q, r := t.t(5); PrintLn(q); PrintLn(r);
+  var s, u := paar(7); PrintLn(s); PrintLn(u);
+  return 0;
+}
+LYX
+W="1000 2000 3000 77 5 1000 1 true 120 1 5 6 7 14"
+for t in arm64 riscv64; do
+  q="$QEMU_ARM64"; [ $t = riscv64 ] && q="$QEMU_RISCV64"
+  mkdir "$TMP/$t"; cp "$TMP"/s/*.lyx "$TMP/$t/"
+  for u in a b e; do
+    (cd "$TMP/$t" && "$LYXC" $u.lyx --compile-unit --target=$t -I . --std-path="$ROOT" -o $u.lyu) > "$TMP/c.log" 2>&1 || fail "$t: $u.lyu $(grep -iE 'error|lyxc:' "$TMP/c.log" | head -3)"
+  done
+  rm "$TMP/$t/a.lyx" "$TMP/$t/b.lyx" "$TMP/$t/e.lyx"
+  (cd "$TMP/$t" && "$LYXC" m.lyx --target=$t -I . --std-path="$ROOT" -o p) > "$TMP/c.log" 2>&1
+  o="$(cd "$TMP/$t" && timeout 20 "$q" ./p | tr '\n' ' ')"
+  [ "${o% }" = "$W" ] && pass "$t: .lyu" || fail "$t: [$o] $(grep -iE 'error|lyxc:' "$TMP/c.log" | head -3)"
+done
+# x86-64: Konstanten mit Typ aus einer .lyu mit Objektcode
+mkdir "$TMP/x"
+printf 'unit k;\npub enum E { Rot, Gruen, Blau }\npub con K: E := E.Gruen;\npub con B: bool := true;\npub con C: char := '"'x'"';\npub fn f(): int64 { return 1; }\n' > "$TMP/x/k.lyx"
+printf 'import k;\nfn main(): int64 { PrintLn(K); PrintLn(B); PrintLn(C); PrintLn(f()); return 0; }\n' > "$TMP/x/m.lyx"
+(cd "$TMP/x" && "$LYXC" k.lyx --compile-unit --with-objcode --std-path="$ROOT" -o k.lyu) > "$TMP/c.log" 2>&1
+rm "$TMP/x/k.lyx"
+(cd "$TMP/x" && "$LYXC" m.lyx -I . --std-path="$ROOT" -o p) >> "$TMP/c.log" 2>&1
+o="$(cd "$TMP/x" && timeout 20 ./p | tr '\n' ' ')"
+[ "${o% }" = "1 true 120 1" ] && pass "x86: Konstanten aus .lyu mit Objektcode" || fail "x86: [$o] $(grep -iE 'error' "$TMP/c.log" | head -3)"
+[ "$FAIL" = 0 ] && echo "ALL PASS" && exit 0; exit 1
