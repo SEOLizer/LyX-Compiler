@@ -81,4 +81,7 @@ fn main(): int64 { var a: Km := 2; var p: ^Km := @a; g(p); return 0; }' "Zeigert
 laut "p^ in andere Dimension" "$H"'
 fn main(): int64 { var a: Km := 2; var p: ^Km := @a; var s: Sek := p^; return 0; }' "Dimensionsgrenzen"
 
+wert "PrintLn mit p^ links in der Rechnung" "x86 arm64 riscv64" 'fn main(): int64 { var i: int64 := 2; var p: ^int64 := @i; PrintLn(p^ + 1); PrintLn(p^ * p^ - 1); PrintLn(-p^); var f: f64 := 1.5; var r: ^f64 := @f; PrintLn(r^ + 1.0); var x: ^uint8 := (@i) as ^uint8; PrintLn(x^ - 3); PrintLn((i as int32) + 1); return 0; }' \
+  "3 3 -2 2.500000 -1 3"
+
 [ "$FAIL" = 0 ] && echo "ALL PASS" && exit 0; exit 1
