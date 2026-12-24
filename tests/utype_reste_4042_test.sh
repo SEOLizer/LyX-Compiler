@@ -357,9 +357,6 @@ fn main(): int64 { return p(d); }' "als Funktionswert"
 laut "fn-Typ: fn p(a: int64, f: F): int64 { return 0; }" "$FH"'
 fn p(a: int64, f: F): int64 { return 0; }
 fn main(): int64 { var k: int64 := 0; return k.p(plain); }' "Methodenform"
-laut "fn-Typ: var g: F;" "$FH"'
-var g: F;
-fn main(): int64 { return 0; }' "an dieser Stelle"
 laut "fn-Typ: type St = struct { f: F; };" "$FH"'
 type St = struct { f: F; };
 fn main(): int64 { return 0; }' "an dieser Stelle"
@@ -368,12 +365,26 @@ fn r(): F { return d; }
 fn main(): int64 { return 0; }' "an dieser Stelle"
 laut "fn-Typ: fn main(): int64 { var a: [2]F; return 0; }" "$FH"'
 fn main(): int64 { var a: [2]F; return 0; }' "an dieser Stelle"
-laut "fn-Typ: var g: fn(Km): M;" "$FH"'
-var g: fn(Km): M;
-fn main(): int64 { return 0; }' "fn-Typ"
 laut "fn-Typ: fn main(): int64 { var f: F := d; var s: S := 1; v" "$FH"'
 fn main(): int64 { var f: F := d; var s: S := 1; var m: M := f(s); return 0; }' "Dimensionsgrenzen"
 laut "fn-Typ: fn main(): int64 { var f: F := d; var m: S := f(1)" "$FH"'
 fn main(): int64 { var f: F := d; var m: S := f(1); return 0; }' "Dimensionsgrenzen"
+
+wert "fn-Typ mit Einheit an Modulvariablen" "x86" "$FH"'
+var g: F := d;
+var h: fn(Km): M;
+fn main(): int64 { var k: M := 3000; h := d; PrintLn(g(k)); PrintLn(h(k)); return 0; }' "3000.000000 3000.000000"
+laut "Modulvariable: utype-Funktion in fn(f64)" "$FH"'
+var g: fn(f64): f64 := d;
+fn main(): int64 { return 0; }' "nicht dieselben Einheiten"
+wert "closure-Parameter mit Einheit an freier Funktion" "x86" "$FH"'
+fn p(f: closure(Km): M, k: M): M { return f(k); }
+fn main(): int64 { var k: M := 2000; PrintLn(p(fn(x: Km): M { return x; }, k)); return 0; }' "2000.000000"
+laut "closure-Aufruf ueber Dimensionsgrenzen" "$FH"'
+fn main(): int64 { var cl: closure(Km): M := fn(x: Km): M { return x; }; var s: S := 1; var m: M := cl(s); return 0; }' "Dimensionsgrenzen"
+wert "ein Faktor: Funktionswert bleibt frei" "x86" 'dim L;
+utype M: L = 1;
+fn d(x: M): M { return x; }
+fn main(): int64 { var f := d; PrintLn(f(2)); var g: fn(M): M := null; if (g != null) { return 1; } var l := fn(x: M): M { return x; }; return 0; }' "2"
 
 [ "$FAIL" = 0 ] && echo "ALL PASS" && exit 0; exit 1
