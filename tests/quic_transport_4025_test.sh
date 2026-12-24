@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# tests/quic_transport_4025_test.sh -- #4025: std.net.quic, die nachgezogenen
+# Transportfunktionen. Lyx <-> Lyx laeuft immer; die Faelle gegen aioquic
+# (requirements-ci.txt, QUIC_PY waehlt den Interpreter) melden SKIP, wenn es fehlt.
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+LYXC="${LYXC:-$ROOT/lyxc}"
+_g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"
+PY="${QUIC_PY:-python3}"
+TMP="$(mktemp -d)"; trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$TMP"' EXIT
+ulimit -c 0
+PASS=0; FAIL=0
+ok() { echo "PASS $1"; PASS=$((PASS+1)); }
+no() { echo "FAIL $1${2:+: $2}"; FAIL=$((FAIL+1)); }
+
+if ! (ulimit -v 4000000; "$LYXC" --std-path="$ROOT" "$ROOT/tests/net/quic_4025.lyx" -o "$TMP/p" >"$TMP/b.log" 2>&1); then
+  no "uebersetzen" "$(grep -i error "$TMP/b.log" | head -3)"; echo "--- $PASS PASS, $FAIL FAIL"; exit 1
+fi
+
+( cd "$TMP" || exit 1
+  ec() { openssl ecparam -genkey -name prime256v1 2>/dev/null | openssl pkcs8 -topk8 -nocrypt -out "$1"; }
+  ec cakey.pem
+  openssl req -x509 -key cakey.pem -out ca.pem -days 30 -subj /CN=quic-ca -addext keyUsage=critical,keyCertSign 2>/dev/null
+  ec leafkey.pem
+  openssl req -new -key leafkey.pem -subj /CN=localhost -out leaf.csr 2>/dev/null
+  printf 'basicConstraints=CA:FALSE\nsubjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n' > ext
+  openssl x509 -req -in leaf.csr -CA ca.pem -CAkey cakey.pem -CAcreateserial -extfile ext -days 30 -out leaf.pem 2>/dev/null )
+NOW=$(date +%s)
+PORT=$((20000 + RANDOM % 20000))
+
+server() { PORT=$((PORT+1)); : >"$TMP/s"; ( ulimit -v 4000000; timeout 60 "$TMP/p" s "$PORT" "$TMP" "$NOW" "$1" ) >"$TMP/s" 2>&1 & SRV=$!
+  for _ in $(seq 50); do grep -q bereit "$TMP/s" 2>/dev/null && break; sleep 0.1; done; sleep 0.2; }
+lyxclient() { ( ulimit -v 4000000; timeout 60 "$TMP/p" c "$PORT" "$TMP" "$NOW" "$1" ) >"$TMP/c" 2>&1; }
+peer() { timeout 60 "$PY" -u "$ROOT/tests/net/quic_4025_peer.py" "$TMP" "$PORT" "$1" >"$TMP/c" 2>&1; }
+hat() { grep -q -- "$2" "$1" && ok "$3" || no "$3" "$(grep -v verworfen "$1" | tail -8 | tr '\n' ' ')"; }
+nz() { grep -c -- "$2" "$1"; }
+
+AIO=1
+"$PY" -c "import aioquic" 2>/dev/null || { AIO=0; echo "SKIP: aioquic fehlt ($PY) -- die Fremdgegenstelle ist NICHT gemessen"; }
+
+# ── Mehrere Verbindungen je Server-Socket ──
+if [ $AIO = 1 ]; then
+  server mehrfach; peer mehrfach; wait $SRV
+  hat "$TMP/s" "^angenommen=3" "mehrfach: drei Verbindungen an einem Socket"
+  [ "$(nz "$TMP/c" '^echo . 1')" = 3 ] && ok "mehrfach: drei Echos zu je 100000 Byte bitgleich" || no "mehrfach: Echos" "$(tail -8 "$TMP/c" | tr '\n' ' ')"
+  hat "$TMP/s" "^echo1=100000" "mehrfach: auch die zuletzt bediente Verbindung vollstaendig"
+  hat "$TMP/s" "^peer=0" "mehrfach: drei fehlerfreie CONNECTION_CLOSE"
+fi
+
+echo "--- $PASS PASS, $FAIL FAIL"; [ "$FAIL" -eq 0 ]

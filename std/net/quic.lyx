@@ -11,7 +11,10 @@
 // Uni- und bidirektionale Streams beider Seiten, Staukontrolle (RFC 9002),
 // Migration (QUICMigrate; der Server folgt einer neuen Quelladresse).
 //
-// Nicht enthalten: mehrere Verbindungen je Server-Socket, Retry und 0-RTT als
+// Mehrere Verbindungen je Server-Socket: QUICListen, QUICListenerAccept,
+// QUICListenerClose; verteilt wird nach der Ziel-Verbindungs-ID.
+//
+// Nicht enthalten: Retry und 0-RTT als
 // Server, Versionsaushandlung, eigene NEW_CONNECTION_ID, MAX_STREAMS, ECN,
 // Pacing, HTTP/3.
 //
@@ -710,6 +713,9 @@ pub fn QUICReplayCheck(w: int64, pn: int64): int64 {
 // nicht aktiv migrieren (keine freie ID).
 
 con Q_PUFFER:     int64 := 65536;   // Sende- und Empfangsring je Stream
+// shortcut: hoechstens 64 Verbindungen je Server-Socket; weitere Initials
+// werden verworfen (der Client wiederholt).
+con Q_VERB:       int64 := 64;
 con Q_STREAMS:    int64 := 20;      // Tabelle: Q_EIGEN + Q_EIGENUNI + 2 * Q_PEER
 con Q_EIGEN:      int64 := 8;       // hoechstens eigene bidirektionale Streams
 con Q_EIGENUNI:   int64 := 4;       // hoechstens eigene unidirektionale
@@ -766,7 +772,18 @@ type QS = class {
   dir: int64;          // 0 bidirektional, 1 nur senden (eigen uni), 2 nur lesen
 };
 
+// Server-Socket mit seinen Verbindungen; der Verteiler ordnet Datagramme nach
+// der Ziel-Verbindungs-ID zu (RFC 9000 5.2).
+type QL = class {
+  fd: int64; cfg: int64;
+  verb: int64;         // Q_VERB * int64 (QV as int64, 0 = frei)
+  zu: int64;           // QUICListenerClose: keine neuen Verbindungen
+  zahl: int64;         // belegte Plaetze
+};
+
 type QV = class {
+  l: int64;            // Serverrolle: QL als int64; 0 beim Client
+  abgeholt: int64;     // von QUICListenerAccept herausgegeben
   fd: int64; ip: int64; port: int64;
   tls: int64;
   rc: int64;
@@ -2210,8 +2227,21 @@ fn _qDatagramm(v: QV, dg: int64, n: int64, von: int64, vport: int64, klar: int64
 }
 
 // Ein Schritt: bis zu `warteMs` auf Datagramme warten, verarbeiten, senden.
+// Alles, was nach dem Empfang je Verbindung faellig ist.
+fn _qBedienen(v: QV) {
+  _qTls(v);
+  _qSpuelen(v);
+  if (v.zu == 0) { _qZeit(v); }
+  if (v.zu == 0 && v.r2.naechste - v.phasePN >= Q_AEAD_ERNEUERN && !_qErneuern(v)
+      && v.r2.naechste - v.phasePN >= Q_AEAD_GRENZE - 1024) {
+    _qProtokoll(v, QUIC_ERR_AEAD_LIMIT_REACHED);
+  }
+}
+
 fn _qPumpe(v: QV, warteMs: int64) {
   if (v.zu == 1) { return; }
+  // Am Server-Socket liegen auch die Datagramme der anderen Verbindungen.
+  if (v.l != 0) { _qlPumpe(v.l as QL, warteMs); return; }
   var dg: int64 := alloc(2048);
   var klar: int64 := alloc(2048);
   var sock: UDPSocket;
@@ -2229,13 +2259,112 @@ fn _qPumpe(v: QV, warteMs: int64) {
   }
   free(dg, 2048);
   free(klar, 2048);
-  _qTls(v);
-  _qSpuelen(v);
-  if (v.zu == 0) { _qZeit(v); }
-  if (v.zu == 0 && v.r2.naechste - v.phasePN >= Q_AEAD_ERNEUERN && !_qErneuern(v)
-      && v.r2.naechste - v.phasePN >= Q_AEAD_GRENZE - 1024) {
-    _qProtokoll(v, QUIC_ERR_AEAD_LIMIT_REACHED);
+  _qBedienen(v);
+}
+
+// ── Verteiler ──────────────────────────────────────────────────────────────
+
+fn _qlVerb(q: QL, i: int64): int64 { return peek64(q.verb + i * 8); }
+
+fn _qMeineCid(v: QV, p: int64): bool {
+  return CTMemEqual(p, v.scid, QUIC_CONN_ID_LEN) == -1;
+}
+
+// Verbindung zum Datagramm: Ziel-ID gleich einer eigenen ID, bei Initial und
+// 0-RTT auch gleich der ersten Ziel-ID des Clients (7.2).
+fn _qlFinde(q: QL, dg: int64, n: int64): int64 {
+  var lang: bool := (peek8(dg) & 128) != 0;
+  var pos: int64 := 1;
+  var dl: int64 := QUIC_CONN_ID_LEN;
+  if (lang) {
+    if (n < 7) { return 0; }
+    dl := peek8(dg + 5);
+    pos := 6;
   }
+  if (pos + dl > n) { return 0; }
+  var i: int64 := 0;
+  while (i < Q_VERB) {
+    var h: int64 := _qlVerb(q, i);
+    if (h != 0) {
+      var v: QV := _qvon(h);
+      if (dl == QUIC_CONN_ID_LEN && _qMeineCid(v, dg + pos)) { return h; }
+      if (lang && dl == v.erstLen && CTMemEqual(dg + pos, v.erstDcid, dl) == -1) { return h; }
+    }
+    i += 1;
+  }
+  return 0;
+}
+
+// Erstes Datagramm eines neuen Clients. Nur ein Initial der Version 1 in voller
+// Groesse mit DCID ab 8 Byte.
+fn _qlNeu(q: QL, dg: int64, n: int64, von: int64, vport: int64, klar: int64) {
+  if (q.zu == 1 || q.zahl >= Q_VERB) { return; }
+  if (n < Q_DATAGRAMM || (peek8(dg) & $F0) != $C0) { return; }
+  if (peek8(dg + 1) != 0 || peek8(dg + 2) != 0 || peek8(dg + 3) != 0 || peek8(dg + 4) != 1) { return; }
+  var olen: int64 := peek8(dg + 5);
+  if (olen < 8 || olen > 20) { return; }
+  var v: QV := _qNeu(von, vport, q.cfg, 1, dg + 6, olen, q.fd);
+  v.l := q as int64;
+  if (v.rc == 0) { _qDatagramm(v, dg, n, von, vport, klar); }
+  // Liess sich nichts oeffnen, war es Muell.
+  if (v.rc == 0 && v.r0.groesste < 0 && (v.e0.lesen as int64) != 0) {
+    v.l := 0; v.fd := 0 - 1;
+    _qFrei(v);
+    return;
+  }
+  var i: int64 := 0;
+  while (_qlVerb(q, i) != 0) { i += 1; }
+  poke64(q.verb + i * 8, v as int64);
+  q.zahl := q.zahl + 1;
+}
+
+// Ein Schritt am Server-Socket: empfangen, verteilen, alle Verbindungen bedienen.
+fn _qlPumpe(q: QL, warteMs: int64) {
+  var dg: int64 := alloc(2048);
+  var klar: int64 := alloc(2048);
+  var sock: UDPSocket;
+  sock.fd := q.fd;
+  var warte: int64 := warteMs;
+  var runden: int64 := 0;
+  while (runden < 64 && SocketCanRead(q.fd, warte) > 0) {
+    var von: int64 := 0;
+    var vport: int64 := 0;
+    var n: int64 := UDPSocketRecv(sock, dg, 2048, @von, @vport);
+    if (n <= 0) { break; }
+    var h: int64 := _qlFinde(q, dg, n);
+    if (h == 0) { _qlNeu(q, dg, n, von, vport, klar); }
+    else if (_qvon(h).zu == 0) { _qDatagramm(_qvon(h), dg, n, von, vport, klar); }
+    warte := 0;
+    runden += 1;
+  }
+  free(dg, 2048);
+  free(klar, 2048);
+  var i: int64 := 0;
+  while (i < Q_VERB) {
+    var h2: int64 := _qlVerb(q, i);
+    if (h2 != 0 && _qvon(h2).zu == 0) { _qBedienen(_qvon(h2)); }
+    i += 1;
+  }
+}
+
+// Verbindung aus dem Verteiler nehmen; die letzte nach QUICListenerClose raeumt
+// den Socket.
+fn _qlAustragen(q: QL, v: QV) {
+  var i: int64 := 0;
+  while (i < Q_VERB) {
+    if (_qlVerb(q, i) == v as int64) { poke64(q.verb + i * 8, 0); q.zahl := q.zahl - 1; }
+    i += 1;
+  }
+  _qlRaeumen(q);
+}
+
+fn _qlRaeumen(q: QL) {
+  if (q.zu == 0 || q.zahl > 0) { return; }
+  var sock: UDPSocket;
+  sock.fd := q.fd;
+  UDPSocketClose(sock);
+  free(q.verb, Q_VERB * 8);
+  dispose q;
 }
 
 // ── Aufbau und Abbau ───────────────────────────────────────────────────────
@@ -2282,6 +2411,7 @@ fn _qTpSchreiben(t: int64, id: int64, wert: int64): int64 {
 // ersten Initial; `fd` ist der gebundene Socket.
 fn _qNeu(ip: int64, port: int64, cfg: int64, rolle: int64, odcid: int64, olen: int64, fd: int64): QV {
   var v: QV := new QV();
+  v.l := 0; v.abgeholt := 0;
   v.rc := 0; v.zu := 0; v.bestaetigt := 0; v.tlsFertig := 0; v.dcidFest := 0;
   v.ip := ip; v.port := port;
   v.dcid := _qNull(20); v.dcidLen := 8; v.scid := _qNull(8); v.erstDcid := _qNull(20); v.erstLen := 8;
@@ -2370,7 +2500,8 @@ fn _qFrei(v: QV) {
   QUICReplayFree(v.r0.replay); QUICReplayFree(v.r1.replay); QUICReplayFree(v.r2.replay);
   dispose v.r0; dispose v.r1; dispose v.r2;
   if (v.tls != 0) { TlsFrei(v.tls); }
-  if (v.fd >= 0) { var sock: UDPSocket; sock.fd := v.fd; UDPSocketClose(sock); }
+  if (v.l != 0) { _qlAustragen(v.l as QL, v); }
+  else if (v.fd >= 0) { var sock: UDPSocket; sock.fd := v.fd; UDPSocketClose(sock); }
   free(v.dcid, 20); free(v.scid, 8); free(v.erstDcid, 20); free(v.tp, 128); free(v.peerTp, 1024);
   free(v.gesendet, Q_GESENDET * Q_EINTRAG); free(v.s0, Q_STREAMS * 8);
   if (v.token != 0) { free(v.token, 1024); }
@@ -2398,6 +2529,10 @@ pub fn QUICConnect(host: int64, port: int64): QUICConn {
 fn _qWarteAufbau(v: QV, zeitMs: int64): QUICConn {
   var bis: int64 := NowMs() + zeitMs;
   while (v.zu == 0 && v.rc == 0 && v.bestaetigt == 0 && NowMs() < bis) { _qPumpe(v, 20); }
+  return _qErgebnis(v);
+}
+
+fn _qErgebnis(v: QV): QUICConn {
   var conn: QUICConn := _qLeer(v.rc);
   if (v.rc == 0 && v.bestaetigt == 0) { conn.rc := QUIC_CONN_ERR_ZEIT; _qSchliesse(v, QUIC_ERR_NO_ERROR); }
   conn.h := v as int64;               // bleibt fuer die Fehlerauskunft bestehen
@@ -2418,48 +2553,98 @@ pub fn QUICConnectTls(ip: int64, port: int64, cfg: int64, zeitMs: int64): QUICCo
   return _qWarteAufbau(v, zeitMs);
 }
 
-// Server: auf ip:port genau EINE Verbindung annehmen. cfg: std.net.tls_config
-// (Rolle Server) mit Kette, ALPN (Pflicht) und Uhrzeit. `zeitMs` begrenzt
-// Warten und Handschlag. h == 0: kein Initial (rc). QUICDisconnect auch nach
-// einem Fehler rufen; es schliesst den Socket.
-// shortcut: eine Verbindung je Socket, kein Retry, keine Versionsaushandlung,
-// kein 0-RTT -- fuer mehrere Clients braucht es einen Verteiler nach DCID.
-pub fn QUICAccept(ip: int64, port: int64, cfg: int64, zeitMs: int64): QUICConn {
+// Server-Socket fuer mehrere Verbindungen. h == 0: siehe rc.
+pub type QUICListener = struct {
+  h: int64;
+  rc: int64;
+};
+
+fn _qlLeer(rc: int64): QUICListener {
+  var l: QUICListener;
+  l.h := 0; l.rc := rc;
+  return l;
+}
+
+// cfg: std.net.tls_config (Rolle Server) mit Kette, ALPN (Pflicht) und Uhrzeit;
+// die Vorgabe muss so lange gelten wie der Socket.
+// shortcut: keine Versionsaushandlung, kein Retry, kein 0-RTT.
+pub fn QUICListen(ip: int64, port: int64, cfg: int64): QUICListener {
   if (cfg == 0 || TlsCfgRolle(cfg) != 1 || TlsCfgAlpnLen(cfg) <= 0 || !TlsCfgErlaubt13(cfg)) {
-    return _qLeer(QUIC_CONN_ERR_KEIN_HANDSHAKE);
+    return _qlLeer(QUIC_CONN_ERR_KEIN_HANDSHAKE);
   }
   var sock: UDPSocket := UDPSocketNew();
-  if (sock.fd < 0) { return _qLeer(QUIC_CONN_ERR_NETZ); }
-  if (UDPSocketBindTo(sock, ip, port) != 0) { UDPSocketClose(sock); return _qLeer(QUIC_CONN_ERR_NETZ); }
-  var dg: int64 := alloc(2048);
-  var klar: int64 := alloc(2048);
+  if (sock.fd < 0) { return _qlLeer(QUIC_CONN_ERR_NETZ); }
+  if (UDPSocketBindTo(sock, ip, port) != 0) { UDPSocketClose(sock); return _qlLeer(QUIC_CONN_ERR_NETZ); }
+  var q: QL := new QL();
+  q.fd := sock.fd; q.cfg := cfg; q.verb := _qNull(Q_VERB * 8); q.zu := 0; q.zahl := 0;
+  var l: QUICListener := _qlLeer(0);
+  l.h := q as int64;
+  return l;
+}
+
+// Die naechste Verbindung mit abgeschlossenem (oder gescheitertem) Handschlag.
+// einzeln: nach Ablauf auch eine halb aufgebaute herausgeben (QUICAccept).
+fn _qlHole(q: QL, zeitMs: int64, einzeln: bool): QUICConn {
   var bis: int64 := NowMs() + zeitMs;
-  while (NowMs() < bis) {
-    if (SocketCanRead(sock.fd, 20) <= 0) { continue; }
-    var von: int64 := 0;
-    var vport: int64 := 0;
-    var n: int64 := UDPSocketRecv(sock, dg, 2048, @von, @vport);
-    // Nur ein Initial der Version 1 in voller Groesse mit DCID ab 8 Byte.
-    if (n < Q_DATAGRAMM || (peek8(dg) & $F0) != $C0) { continue; }
-    if (peek8(dg + 1) != 0 || peek8(dg + 2) != 0 || peek8(dg + 3) != 0 || peek8(dg + 4) != 1) { continue; }
-    var olen: int64 := peek8(dg + 5) & 255;
-    if (olen < 8 || olen > 20) { continue; }
-    var v: QV := _qNeu(von, vport, cfg, 1, dg + 6, olen, sock.fd);
-    if (v.rc == 0) { _qDatagramm(v, dg, n, von, vport, klar); }
-    // Liess sich nichts oeffnen, war es Muell: weiter warten.
-    if (v.rc == 0 && v.r0.groesste < 0 && (v.e0.lesen as int64) != 0) {
-      v.fd := 0 - 1;
-      _qFrei(v);
-      continue;
+  while (true) {
+    var ende: bool := NowMs() >= bis;
+    var i: int64 := 0;
+    while (i < Q_VERB) {
+      var h: int64 := _qlVerb(q, i);
+      if (h != 0 && _qvon(h).abgeholt == 0) {
+        var v: QV := _qvon(h);
+        if (v.bestaetigt == 1 || v.rc != 0 || v.zu == 1 || (ende && einzeln)) {
+          v.abgeholt := 1;
+          return _qErgebnis(v);
+        }
+      }
+      i += 1;
     }
-    free(dg, 2048); free(klar, 2048);
-    if (v.rc == 0) { _qSpuelen(v); }
-    var rest: int64 := bis - NowMs();
-    return _qWarteAufbau(v, rest);
+    if (ende) { break; }
+    _qlPumpe(q, 20);
   }
-  free(dg, 2048); free(klar, 2048);
-  UDPSocketClose(sock);
   return _qLeer(QUIC_CONN_ERR_ZEIT);
+}
+
+// Wartet hoechstens zeitMs. QUICDisconnect auch nach einem Fehler rufen. Jeder
+// Aufruf an einer Verbindung des Sockets bedient auch die uebrigen.
+pub fn QUICListenerAccept(l: QUICListener, zeitMs: int64): QUICConn {
+  if (l.h == 0) { return _qLeer(QUIC_CONN_ERR_NETZ); }
+  return _qlHole(l.h as QL, zeitMs, false);
+}
+
+// Nimmt nichts Neues mehr an und verwirft, was niemand abgeholt hat. Der Socket
+// bleibt, bis die letzte herausgegebene Verbindung getrennt ist.
+pub fn QUICListenerClose(ref l: QUICListener) {
+  if (l.h == 0) { return; }
+  var q: QL := l.h as QL;
+  l.h := 0;
+  var i: int64 := 0;
+  while (i < Q_VERB) {
+    var h: int64 := _qlVerb(q, i);
+    if (h != 0 && _qvon(h).abgeholt == 0) {
+      var v: QV := _qvon(h);
+      _qSchliesse(v, QUIC_ERR_CONNECTION_REFUSED);
+      v.l := 0; v.fd := 0 - 1;
+      _qFrei(v);
+      poke64(q.verb + i * 8, 0);
+      q.zahl := q.zahl - 1;
+    }
+    i += 1;
+  }
+  q.zu := 1;
+  _qlRaeumen(q);
+}
+
+// Server: auf ip:port genau EINE Verbindung annehmen. `zeitMs` begrenzt Warten
+// und Handschlag. h == 0: kein Initial (rc). QUICDisconnect auch nach einem
+// Fehler rufen; es schliesst den Socket.
+pub fn QUICAccept(ip: int64, port: int64, cfg: int64, zeitMs: int64): QUICConn {
+  var l: QUICListener := QUICListen(ip, port, cfg);
+  if (l.h == 0) { return _qLeer(l.rc); }
+  var conn: QUICConn := _qlHole(l.h as QL, zeitMs, true);
+  QUICListenerClose(l);
+  return conn;
 }
 
 // Sitzung fuer eine spaetere Verbindung: Ticket, PSK und die gemerkten Grenzen
