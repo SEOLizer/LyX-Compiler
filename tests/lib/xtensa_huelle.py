@@ -35,7 +35,7 @@ def mov(dst, src):          # OR ar, as, at  (ar = as | as)
 
 SYSCALL = bytes([0x00, 0x50, 0x00])
 
-def wrap(text, main_off, out):
+def wrap(text, main_off, out, ram=None):
     # Rumpf: SP setzen, main rufen, Ergebnis nach a6, exit(118)
     stub  = movi(1, 0)                      # a1 (SP) — wird gleich ersetzt
     stub  = b""
@@ -54,9 +54,11 @@ def wrap(text, main_off, out):
 
     code = stub + text
     eh = struct.pack('<4sBBBBQ HHI III I HHHHHH', b'\x7fELF', 1, 1, 1, 0, 0,
-                     2, 94, 1, BASE + HDR, 52, 0, 0x100, 52, 32, 1, 40, 0, 0)
+                     2, 94, 1, BASE + HDR, 52, 0, 0x100, 52, 32, 1 if ram is None else 2, 40, 0, 0)
     ph = struct.pack('<IIIIIIII', 1, HDR, BASE + HDR, BASE + HDR,
                      len(code), len(code), 7, 0x1000)
+    if ram is not None:       # #4021: zweites Segment, beschreibbar, an der festen Adresse
+        ph += struct.pack('<IIIIIIII', 1, 0, ram[0], ram[0], 0, ram[1], 6, 0x1000)
     buf = eh + ph
     buf += b'\0' * (HDR - len(buf)) + code
     open(out, 'wb').write(buf)
@@ -67,5 +69,8 @@ if __name__ == '__main__':
     roh = open(quelle, 'rb').read()
     entry = struct.unpack('<I', roh[24:28])[0]
     main_off = entry - 0x40080000
-    wrap(roh[HDR:], main_off, ziel)
+    ram = None
+    if len(sys.argv) > 4:
+        ram = (int(sys.argv[3], 0), int(sys.argv[4], 0))
+    wrap(roh[HDR:], main_off, ziel, ram)
     print("main-Offset %d, %d Byte Code" % (main_off, len(roh) - HDR))

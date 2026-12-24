@@ -181,7 +181,7 @@ fault hard' "schliessen sich aus"
 profil_nein profil.handler-name 'handler=9x' "handler: ungueltiger Name"
 profil_nein profil.handler-doppelt 'handler=a
 handler=b' "handler: doppelt"
-profil_nein profil.base-nicht-umgesetzt 'region A size=8 base=4096' "nur .rw. oder .ro."
+profil_nein profil.base-nur-32bit 'region A size=8 base=4096' "nur auf arm-cm und xtensa"
 # Profil nicht vorhanden: laut.
 printf 'fn main(): int64 { return 0; }\n' > "$TMP/pn2.lyx"
 if "$LYXC" --std-path="$ROOT" --target=linux --speicherprofil="$TMP/gibt-es-nicht.txt" "$TMP/pn2.lyx" -o "$TMP/pn2" >"$TMP/pn2.err" 2>&1; then no profil.nicht-lesbar "ohne Fehler"
@@ -456,10 +456,10 @@ abg() {
   if "$LYXC" --std-path="$ROOT" -I "$TMP" --target="$2" --speicherprofil="$TMP/p.txt" "$TMP/ir.lyx" -o "$TMP/ir" >"$TMP/ir.err" 2>&1; then no "$1" "ohne Fehler"
   else grep -q -- "$4" "$TMP/ir.err" && ok "$1" || no "$1" "keine Meldung '$4': $(grep -h error "$TMP/ir.err" | head -1)"; fi
 }
-abg ir.arm-cm-abgewiesen arm_cm 'var g: int64 region SRAM := 1;
+abg ir.ziel-abgewiesen macos-arm64 'var g: int64 region SRAM := 1;
 fn main(): int64 { return g; }' "auf diesem Ziel nicht umgesetzt"
 printf 'unit ru2908;\nvar u: int64 region SRAM := 5;\npub fn hole(): int64 { return u; }\n' > "$TMP/ru2908.lyx"
-abg ir.arm-cm-import-abgewiesen arm_cm 'import ru2908;
+abg ir.ziel-import-abgewiesen macos-arm64 'import ru2908;
 fn main(): int64 { return hole(); }' "auf diesem Ziel nicht umgesetzt"
 
 echo "speicherregionen_2908: $PASS PASS, $FAIL FAIL"

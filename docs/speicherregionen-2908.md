@@ -61,7 +61,7 @@ Aufruf: `lyxc --speicherprofil=DATEI ...`. Eine Textdatei, eine Anweisung je
 Zeile, `#` beginnt einen Kommentar:
 
 ```
-region NAME size=BYTES [rw|ro]
+region NAME size=BYTES [base=ADRESSE] [rw|ro]
 fault flag|hard
 handler=NAME
 ```
@@ -109,7 +109,7 @@ Alle Prüfungen laufen in sema (`_srPruefen`) und damit vor dem Codegen.
 | Typen verschieden oder nicht angegeben | `move: Quelle und Ziel brauchen denselben ausdruecklich angegebenen skalaren Typ` |
 | `@q` auf die Quelle | `move: die Quelle wird mit @ angesprochen` |
 | Quelle nach dem move oder in `defer`/Abschluss genannt | `move: die Quelle ist nach dem move ungueltig (moved-out)` |
-| anderes Ziel (arm-cm, Windows-ARM64 und weitere) | `region und move sind auf diesem Ziel nicht umgesetzt` |
+| anderes Ziel (macOS, Windows-ARM64 und weitere) | `region und move sind auf diesem Ziel nicht umgesetzt` |
 | mehr als 64 `@redundant`-Variablen in Regionen und auf Modulebene zusammen, arm64 und riscv64 | `zu viele @redundant-Variablen in Regionen und auf Modulebene` |
 
 Platzbedarf je Skalar: 8 Byte; mit `@redundant` 8200 Byte (Zelle A plus zwei
@@ -146,6 +146,14 @@ entspricht einer lokalen Variablen nur, wenn die Funktion nie zweimal zugleich l
 Zulässig sind deshalb `main` und private freie Funktionen, deren Aufrufer alle direkt
 und ohne Rekursion bis `main` führen. Der Parser prüft das je Datei
 (`tests/speicherregionen_lokal_4021_test.sh`).
+
+**Feste Adresse, `base=` (#4021).** Auf arm-cm und xtensa/esp32 legt
+`region NAME size=N base=0x...` die Region an diese Adresse (durch 8 teilbar). Jede Zelle
+hat 8 Byte Abstand und wird als `int64` in zwei 32-Bit-Zugriffen gelesen und geschrieben
+(#4026), auch das obere Wort. `main` setzt
+beim Start die Anfangswerte, auch die Nullen. Auf arm-cm ist das SRAM des Compilers
+(0x20000000 bis 0x20001FFF) als Basis verboten. Alle anderen Ziele weisen `base=` ab.
+(`tests/speicherregionen_base_4021_test.sh`, qemu.)
 
 **IR-Ziele (#3879).** `ir_lower` legt je Region einen Block der Profilgröße in den
 Modulvariablen an, ab einer Seitengrenze; es gibt je Region genau einen Block, auch
@@ -227,13 +235,10 @@ und ohne Hook, Trap, die Ablage auf arm64, riscv64 (qemu), wasm32 (node) und lyx
 
 ## 9. Benannter Rest
 
-- **Feste Hardware-Adressen** (`base=0x...`) und Linker-Abschnitte: Das Profil weist
-  `base=` laut ab. Die Adresse wäre am Erzeugnis belegbar; es fehlt die
-  Regionsablage in den 32-Bit-Backends. arm-cm adressiert jede Modulvariable als
-  4-Byte-Wort ab `CM_GLOBALS_BASE + Index * 4` (`src/backend/arm_cm_backend.lyx`,
-  Zeilen 746–764), xtensa über einen Literal-Pool. Lösungsweg: zuerst 4-Byte-Zellen
-  und `int64` in Paaren für die Regionsablage, dann eine Basis je Region in der
-  Adressrechnung. Auf Linux wäre `base=` nur mit `MAP_FIXED` ehrlich.
+- **`base=` auf 64-Bit-Zielen und Linker-Abschnitte:** Auf Linux wäre eine feste Adresse
+  nur mit `MAP_FIXED` ehrlich. Eigene ELF-Abschnitte je Region erzeugt kein Backend.
+- **Arrays auf arm-cm und xtensa:** Die Backends kennen keine Modul-Arrays, mit und ohne
+  Region (`Opcode 87`).
 - **Lokale Variablen in rekursiven Funktionen und Methoden, lokale Aggregate:** Sie
   brauchen je Region einen Stapel zur Laufzeit (je Thread einen) und eine zweite
   Adressform für jeden Zugriff. Das ist eine Sprachentscheidung: Was gilt bei
