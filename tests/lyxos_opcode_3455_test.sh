@@ -33,9 +33,9 @@ fn main(): int64 {
 }
 EOF2
 
-# zaehlt die 0xCC-Bytes der Nutzlast: je 4096-Byte-Block ohne den 64-Byte-Kopf, denn
-# dort steht eine Pruefsumme, die zufaellig 0xCC enthaelt.
-cc_zahl() { od -An -v -tx1 -w1 "$1" | awk '(NR-1)%4096 >= 64 && $1 == "cc"' | wc -l; }
+# zaehlt die 0xCC-Bytes der Nutzlast: ohne Block 0 (Metadaten mit Hashes) und ohne die
+# 64-Byte-Koepfe der uebrigen 4096-Byte-Bloecke (Pruefsumme) -- beide enthalten zufaellig 0xCC.
+cc_zahl() { od -An -v -tx1 -w1 "$1" | awk 'NR > 4096 && (NR-1)%4096 >= 64 && $1 == "cc"' | wc -l; }
 
 for n in daten kontrolle; do
   if ! timeout 300 "$LYXC" --std-path="$ROOT" --target=lyxos "$TMP/$n.lyx" -o "$TMP/$n.out" >"$TMP/$n.log" 2>&1; then
