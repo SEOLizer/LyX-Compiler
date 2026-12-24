@@ -15,8 +15,11 @@
 // Mehrere Verbindungen je Server-Socket: QUICListen, QUICListenerAccept,
 // QUICListenerClose; verteilt wird nach der Ziel-Verbindungs-ID.
 //
+// Versionen 1 und 2 (RFC 9369), Version Negotiation beider Seiten und
+// kompatible Aushandlung (RFC 9368): QUICConnectVersion, QUICListenerVersion.
+//
 // Nicht enthalten: Retry und 0-RTT als
-// Server, Versionsaushandlung, ECN,
+// Server, ECN,
 // Pacing, HTTP/3.
 //
 // Verwendung:
@@ -48,8 +51,9 @@ import std.net.tls_config;
 // QUIC port (typically same as HTTPS)
 pub con QUIC_PORT: int64 := 443;
 
-// QUIC version
+// QUIC version (RFC 9000, RFC 9369)
 pub con QUIC_VERSION_1: int64 := $00000001;
+pub con QUIC_VERSION_2: int64 := $6B3343CF;
 
 // QUIC packet types (long header)
 pub con QUIC_PKT_INITIAL: int64 := 0;
@@ -104,6 +108,7 @@ pub con QUIC_ERR_CRYPTO_BUFFER_EXCEEDED: int64 := $0D;
 pub con QUIC_ERR_KEY_UPDATE_ERROR: int64 := $0E;
 pub con QUIC_ERR_AEAD_LIMIT_REACHED: int64 := $0F;
 pub con QUIC_ERR_NO_VIABLE_PATH: int64 := $10;
+pub con QUIC_ERR_VERSION_NEGOTIATION: int64 := $11;   // RFC 9368 10
 
 // Maximum packet sizes
 pub con QUIC_MAX_PACKET_SIZE: int64 := 1452;
@@ -517,11 +522,27 @@ fn _qGetInitSalt(out20: int64) {
   poke8(out20+16, 204); poke8(out20+17, 187); poke8(out20+18, 127); poke8(out20+19, 10);
 }
 
+// Initial-Salz der Version 2 (RFC 9369 3.3.1)
+fn _qGetInitSaltV2(out20: int64) {
+  var h: pchar := "0dede3def700a6db819381be6e269dcbf9bd2ed9"c;
+  _qHex(out20, h, 20);
+}
+
+fn _qHexWert(c: int64): int64 {
+  if (c >= '0' && c <= '9') { return c - '0'; }
+  return c - 'a' + 10;
+}
+fn _qHex(out: int64, hex: pchar, n: int64) {
+  var i: int64 := 0;
+  while (i < n) { poke8(out + i, _qHexWert(peek8(hex + 2 * i)) * 16 + _qHexWert(peek8(hex + 2 * i + 1))); i += 1; }
+}
+
 // Initial-Geheimnis einer Seite aus der Ziel-Verbindungs-ID des ersten Initial
-// (RFC 9001 5.2): client = 1 -> "client in", sonst "server in". Schreibt das
-// Geheimnis (32 Byte) und leitet daraus Schluessel, IV und HP-Schluessel ab.
-pub fn QUICDeriveInitial(dcid: int64, dcidLen: int64, client: int64,
-                         outSecret32: int64, outKey16: int64, outIV12: int64, outHP16: int64) {
+// (RFC 9001 5.2; Version 2: RFC 9369 3.3): client = 1 -> "client in", sonst
+// "server in". Schreibt das Geheimnis (32 Byte) und leitet daraus Schluessel,
+// IV und HP-Schluessel ab.
+pub fn QUICDeriveInitialVersion(version: int64, dcid: int64, dcidLen: int64, client: int64,
+                                outSecret32: int64, outKey16: int64, outIV12: int64, outHP16: int64) {
   var salt: int64 := alloc(20);
   var init: int64 := alloc(32);
   if (salt == 0 || init == 0) {
@@ -529,16 +550,28 @@ pub fn QUICDeriveInitial(dcid: int64, dcidLen: int64, client: int64,
     if (init != 0) { free(init, 32); }
     return;
   }
-  _qGetInitSalt(salt);
+  if (version == QUIC_VERSION_2) { _qGetInitSaltV2(salt); }
+  else { _qGetInitSalt(salt); }
   HkdfExtract(32, salt, 20, dcid, dcidLen, init);
   if (client == 1) {
     HkdfExpandLabel(32, init, 32, "client in"c as int64, 9, 0, 0, outSecret32, 32);
   } else {
     HkdfExpandLabel(32, init, 32, "server in"c as int64, 9, 0, 0, outSecret32, 32);
   }
-  QUICDeriveKeys(outSecret32, outKey16, outIV12, outHP16);
+  if (version == QUIC_VERSION_2) {
+    HkdfExpandLabel(32, outSecret32, 32, "quicv2 key"c as int64, 10, 0, 0, outKey16, 16);
+    HkdfExpandLabel(32, outSecret32, 32, "quicv2 iv"c as int64, 9, 0, 0, outIV12, 12);
+    HkdfExpandLabel(32, outSecret32, 32, "quicv2 hp"c as int64, 9, 0, 0, outHP16, 16);
+  } else {
+    QUICDeriveKeys(outSecret32, outKey16, outIV12, outHP16);
+  }
   free(salt, 20);
   free(init, 32);
+}
+
+pub fn QUICDeriveInitial(dcid: int64, dcidLen: int64, client: int64,
+                         outSecret32: int64, outKey16: int64, outIV12: int64, outHP16: int64) {
+  QUICDeriveInitialVersion(QUIC_VERSION_1, dcid, dcidLen, client, outSecret32, outKey16, outIV12, outHP16);
 }
 
 // Schluesselerneuerung (RFC 9001 6.1): naechstes Geheimnis = HKDF-Expand-Label(
@@ -746,6 +779,7 @@ type QSchluessel = class {
   iv: int64;         // 12
   hp: int64;         // 32
   hpRk: int64;       // 240: AES-Rundenschluessel des HP
+  version: int64;    // bestimmt die Ableitungsnamen (RFC 9369 3.3.2)
 };
 
 type QRaum = class {
@@ -784,9 +818,18 @@ type QL = class {
   verb: int64;         // Q_VERB * int64 (QV as int64, 0 = frei)
   zu: int64;           // QUICListenerClose: keine neuen Verbindungen
   zahl: int64;         // belegte Plaetze
+  version: int64;      // bevorzugte Version (kompatible Aushandlung), 0 = die des Clients
 };
 
 type QV = class {
+  version: int64;      // Version der gesendeten Pakete
+  erstVersion: int64;  // die des ersten Initial (vor kompatiblem Wechsel)
+  wunsch: int64;       // Client: erste der angebotenen; Server: Vorliebe (0 = keine)
+  nachVn: int64;       // Client: dieser Versuch folgt einer Version Negotiation
+  vnVersion: int64;    // Client: mit dieser Version neu ansetzen (0 = nicht)
+  viDa: int64;         // Server: version_information des ClientHello ausgewertet
+  viPos: int64;        // Server: Lage der gewaehlten Version in tp
+  altLesen: QSchluessel;   // Server: Initial-Leseschluessel der ersten Version
   l: int64;            // Serverrolle: QL als int64; 0 beim Client
   abgeholt: int64;     // von QUICListenerAccept herausgegeben
   fd: int64; ip: int64; port: int64;
@@ -874,6 +917,7 @@ fn _qsNeu(suite: int64): QSchluessel {
   var k: QSchluessel := new QSchluessel();
   k.suite := suite;
   k.geheim := alloc(48); k.key := alloc(32); k.iv := alloc(12); k.hp := alloc(32); k.hpRk := alloc(240);
+  k.version := QUIC_VERSION_1;
   return k;
 }
 
@@ -889,10 +933,17 @@ fn _qsFrei(k: QSchluessel) {
 fn _qsAbleiten(k: QSchluessel, mitHp: bool): bool {
   var hl: int64 := _qHashLen(k.suite);
   var kl: int64 := _qKeyLen(k.suite);
-  if (!HkdfExpandLabel(hl, k.geheim, hl, "quic key"c as int64, 8, 0, 0, k.key, kl)) { return false; }
-  if (!HkdfExpandLabel(hl, k.geheim, hl, "quic iv"c as int64, 7, 0, 0, k.iv, 12)) { return false; }
-  if (!mitHp) { return true; }
-  if (!HkdfExpandLabel(hl, k.geheim, hl, "quic hp"c as int64, 7, 0, 0, k.hp, kl)) { return false; }
+  if (k.version == QUIC_VERSION_2) {
+    if (!HkdfExpandLabel(hl, k.geheim, hl, "quicv2 key"c as int64, 10, 0, 0, k.key, kl)) { return false; }
+    if (!HkdfExpandLabel(hl, k.geheim, hl, "quicv2 iv"c as int64, 9, 0, 0, k.iv, 12)) { return false; }
+    if (!mitHp) { return true; }
+    if (!HkdfExpandLabel(hl, k.geheim, hl, "quicv2 hp"c as int64, 9, 0, 0, k.hp, kl)) { return false; }
+  } else {
+    if (!HkdfExpandLabel(hl, k.geheim, hl, "quic key"c as int64, 8, 0, 0, k.key, kl)) { return false; }
+    if (!HkdfExpandLabel(hl, k.geheim, hl, "quic iv"c as int64, 7, 0, 0, k.iv, 12)) { return false; }
+    if (!mitHp) { return true; }
+    if (!HkdfExpandLabel(hl, k.geheim, hl, "quic hp"c as int64, 7, 0, 0, k.hp, kl)) { return false; }
+  }
   _qHpPlan(k.suite, k.hp, k.hpRk);
   return true;
 }
@@ -901,13 +952,45 @@ fn _qsAbleiten(k: QSchluessel, mitHp: bool): bool {
 fn _qsNaechste(alt: QSchluessel): QSchluessel {
   var k: QSchluessel := _qsNeu(alt.suite);
   var hl: int64 := _qHashLen(alt.suite);
-  HkdfExpandLabel(hl, alt.geheim, hl, "quic ku"c as int64, 7, 0, 0, k.geheim, hl);
+  k.version := alt.version;
+  if (alt.version == QUIC_VERSION_2) {
+    HkdfExpandLabel(hl, alt.geheim, hl, "quicv2 ku"c as int64, 9, 0, 0, k.geheim, hl);
+  } else {
+    HkdfExpandLabel(hl, alt.geheim, hl, "quic ku"c as int64, 7, 0, 0, k.geheim, hl);
+  }
   _qsAbleiten(k, false);
   var i: int64 := 0;
   while (i < 32) { poke8(k.hp + i, peek8(alt.hp + i)); i += 1; }
   i := 0;
   while (i < 240) { poke8(k.hpRk + i, peek8(alt.hpRk + i)); i += 1; }
   return k;
+}
+
+fn _qInitialSchluessel(version: int64, dcid: int64, len: int64, client: int64): QSchluessel {
+  var k: QSchluessel := _qsNeu(0x1301);
+  k.version := version;
+  QUICDeriveInitialVersion(version, dcid, len, client, k.geheim, k.key, k.iv, k.hp);
+  _qHpPlan(0x1301, k.hp, k.hpRk);
+  return k;
+}
+
+fn _qVersionBekannt(x: int64): bool { return x == QUIC_VERSION_1 || x == QUIC_VERSION_2; }
+
+// Typbits des langen Kopfs: Version 2 zaehlt um eins versetzt (RFC 9369 3.2).
+fn _qTypDraht(version: int64, typ: int64): int64 {
+  if (version == QUIC_VERSION_2) { return (typ + 1) & 3; }
+  return typ;
+}
+fn _qTypLesen(version: int64, bits: int64): int64 {
+  if (version == QUIC_VERSION_2) { return (bits + 3) & 3; }
+  return bits;
+}
+
+fn _qLies32(p: int64): int64 {
+  return (peek8(p) << 24) | (peek8(p + 1) << 16) | (peek8(p + 2) << 8) | peek8(p + 3);
+}
+fn _qSchreib32(p: int64, x: int64) {
+  poke8(p, (x >> 24) & 255); poke8(p + 1, (x >> 16) & 255); poke8(p + 2, (x >> 8) & 255); poke8(p + 3, x & 255);
 }
 
 fn _qNull(n: int64): int64 {
@@ -1102,8 +1185,8 @@ fn _qSende(v: QV, ebene: int64, frames: int64, len: int64): int64 {
     var typ: int64 := 0;
     if (ebene == 1) { typ := 2; }
     if (ebene == 3) { typ := 1; }
-    poke8(h, $C3 + typ * 16);
-    poke8(h + 1, 0); poke8(h + 2, 0); poke8(h + 3, 0); poke8(h + 4, 1);
+    poke8(h, $C3 + _qTypDraht(k.version, typ) * 16);
+    _qSchreib32(h + 1, k.version);
     poke8(h + 5, v.dcidLen);
     p := 6;
     _qKopie(h + p, v.dcid, v.dcidLen); p += v.dcidLen;
@@ -1549,6 +1632,9 @@ fn _qSchluesselAusTls(v: QV, stufe: int64, senden: bool): QSchluessel {
   var suite: int64 := TlsSuite(v.tls);
   if (stufe == 3) { suite := TlsTicketSuite(v.tls); }
   var k: QSchluessel := _qsNeu(suite);
+  // 0-RTT bleibt in der Version des ersten Initial (RFC 9369 4.1).
+  k.version := v.version;
+  if (stufe == 3) { k.version := v.erstVersion; }
   // TlsQuicSecret meint mit "senden" die Richtung des Clients.
   var cs: bool := senden;
   if (v.rolle == 1) { cs := !senden; }
@@ -1581,6 +1667,7 @@ fn _qTpLesen(v: QV): bool {
   var odcid: bool := false;
   var isc: bool := false;
   var rsc: bool := false;
+  var vi: bool := false;
   var maxData: int64 := 0;
   var maxSD: int64 := 0;
   var maxS: int64 := 0;
@@ -1630,6 +1717,15 @@ fn _qTpLesen(v: QV): bool {
       // initial_max_streams_uni: Wertebereich wie bidi (§4.6, §18.2)
       maxU := _qTpWert(b, p, n);
       if (maxU < 0 || maxU > $1000000000000000) { return false; }
+    } else if (id == $11) {             // version_information (RFC 9368 3)
+      if (n < 4 || (n & 3) != 0) { return false; }
+      if (v.rolle == 0) {
+        if (_qLies32(b + p) != v.version) { v.peerCode := 0 - 2; return false; }
+        // Nach einer Version Negotiation: aus der Liste des Servers muss
+        // dieselbe Wahl folgen, sonst wurde herabgestuft (4).
+        if (v.nachVn == 1 && _qWahl(v.wunsch, b + p + 4, n / 4 - 1) != v.version) { v.peerCode := 0 - 2; return false; }
+      }
+      vi := true;
     } else if (id == 2) {
       if (n != 16) { return false; }     // stateless_reset_token: genau 16 Byte
     } else if (id == 3) {
@@ -1653,6 +1749,8 @@ fn _qTpLesen(v: QV): bool {
     }
     p += n;
   }
+  // Wer die Version gewechselt hat, muss es belegen.
+  if (v.rolle == 0 && !vi && (v.nachVn == 1 || v.version != v.erstVersion)) { v.peerCode := 0 - 2; return false; }
   if (v.retryDa == 1 && !rsc) { return false; }   // Retry ohne Bestaetigung (7.3)
   if (v.rolle == 1) { odcid := true; }
   if (!odcid || !isc || maxData < 0 || maxSD < 0 || maxS < 0 || maxSDL < 0 || maxSDU < 0) { return false; }
@@ -1684,6 +1782,71 @@ fn _qFruehVerworfen(v: QV) {
   v.datenGesendet := 0;
 }
 
+// Erste Version aus der eigenen Vorliebenfolge (wunsch, dann die andere), die
+// in der Liste steht; 0 = keine.
+fn _qWahl(wunsch: int64, liste: int64, zahl: int64): int64 {
+  var andere: int64 := QUIC_VERSION_1;
+  if (wunsch == QUIC_VERSION_1) { andere := QUIC_VERSION_2; }
+  var r: int64 := 0;
+  var i: int64 := 0;
+  while (i < zahl) {
+    var x: int64 := _qLies32(liste + i * 4);
+    if (x == wunsch) { return wunsch; }
+    if (x == andere) { r := andere; }
+    i += 1;
+  }
+  return r;
+}
+
+// version_information aus dem ClientHello (Erweiterung 57, Parameter 0x11);
+// bevorzugt der Server eine dort genannte Version, wechselt er (RFC 9368 2.3).
+fn _qVersionWaehlen(v: QV, ch: int64, len: int64) {
+  if (len < 40 || peek8(ch) != 1) { return; }
+  var p: int64 := 4 + 2 + 32;
+  p += 1 + peek8(ch + p);                               // session_id
+  if (p + 2 > len) { return; }
+  p += 2 + (peek8(ch + p) << 8) + peek8(ch + p + 1);    // cipher_suites
+  if (p + 1 > len) { return; }
+  p += 1 + peek8(ch + p);                               // compression
+  p += 2;                                               // Laenge der Erweiterungen
+  while (p + 4 <= len) {
+    var typ: int64 := (peek8(ch + p) << 8) | peek8(ch + p + 1);
+    var el: int64 := (peek8(ch + p + 2) << 8) | peek8(ch + p + 3);
+    p += 4;
+    if (el > len - p) { return; }
+    if (typ == 57) {
+      var q: int64 := p;
+      var ende: int64 := p + el;
+      while (q < ende) {
+        var id: int64 := _qLies(ch, ende, @q);
+        var n: int64 := _qLies(ch, ende, @q);
+        if (id < 0 || n < 0 || n > ende - q) { return; }
+        if (id == $11 && n >= 4 && (n & 3) == 0) {
+          // Chosen Version ist die des Pakets, sonst Aushandlungsfehler (4).
+          if (_qLies32(ch + q) != v.erstVersion) { _qProtokoll(v, QUIC_ERR_VERSION_NEGOTIATION); return; }
+          if (v.wunsch != 0 && v.wunsch != v.version && _qWahl(v.wunsch, ch + q + 4, n / 4 - 1) == v.wunsch) {
+            _qVersionSetzen(v, v.wunsch);
+          }
+        }
+        q += n;
+      }
+      return;
+    }
+    p += el;
+  }
+}
+
+// Kompatibler Wechsel auf dem Server: neue Initial-Schluessel; die alten zum
+// Lesen bleiben, bis der Client folgt.
+fn _qVersionSetzen(v: QV, version: int64) {
+  v.version := version;
+  _qSchreib32(v.tp + v.viPos, version);
+  v.altLesen := v.e0.lesen;
+  _qsFrei(v.e0.schreiben);
+  v.e0.lesen := _qInitialSchluessel(version, v.erstDcid, v.erstLen, 1);
+  v.e0.schreiben := _qInitialSchluessel(version, v.erstDcid, v.erstLen, 0);
+}
+
 // Handschlag vorantreiben: CRYPTO-Byte fuettern, Ausgabe einreihen, Schluessel ziehen.
 fn _qTls(v: QV) {
   if (v.zu == 1 || v.rc != 0) { return; }
@@ -1695,6 +1858,14 @@ fn _qTls(v: QV) {
     var n: int64 := 0;
     var o: int64 := e.rxGeliefert;
     while (o + n < Q_CRX && peek8(e.rxDa + o + n) != 0) { n += 1; }
+    if (stufe == 0 && v.rolle == 1 && v.viDa == 0) {
+      // Die Version steht fest, bevor EncryptedExtensions entsteht: erst das
+      // vollstaendige ClientHello ansehen.
+      var msg: int64 := 4;
+      if (n >= 4) { msg := 4 + (peek8(e.rxBuf + 1) << 16) + (peek8(e.rxBuf + 2) << 8) + peek8(e.rxBuf + 3); }
+      if (n >= msg && n >= 4) { v.viDa := 1; _qVersionWaehlen(v, e.rxBuf, msg); if (v.zu == 1) { return; } }
+      else { n := 0; }
+    }
     if (n > 0) {
       var rn: int64 := TlsQuicFuetter(v.tls, stufe, e.rxBuf + o, n);
       if (rn < 0) { _qTlsFehler(v); return; }
@@ -1741,7 +1912,11 @@ fn _qTls(v: QV) {
       }
       if (v.rc != 0) { return; }
       v.rxNaechste := _qsNaechste(v.e2.lesen);
-      if (!_qTpLesen(v)) { _qProtokoll(v, QUIC_ERR_TRANSPORT_PARAMETER_ERROR); return; }
+      if (!_qTpLesen(v)) {
+        var code: int64 := QUIC_ERR_TRANSPORT_PARAMETER_ERROR;
+        if (v.peerCode == 0 - 2) { code := QUIC_ERR_VERSION_NEGOTIATION; v.peerCode := 0 - 1; }
+        _qProtokoll(v, code); return;
+      }
       if (v.rolle == 1) {
         // Server: mit dem Finished des Clients bestaetigt (RFC 9001 4.1.2).
         if (v.r1.ackOffen == 1) { _qSende(v, 1, v.rahmen, 0); v.r1.ackOffen := 0; }
@@ -2126,25 +2301,59 @@ fn _qRahmen(v: QV, ebene: int64, b: int64, ende: int64) {
   if (elicit) { _qRaum(v, raum).ackOffen := 1; }
 }
 
-fn _qVnEcht(v: QV, b: int64, ende: int64): bool {
+// Version Negotiation (RFC 9000 17.2.1): nur mit beiden eigenen IDs ernst, und
+// nie, wenn die Liste unsere Version nennt. Rueckgabe: die naechste Version, 0 =
+// verwerfen, -1 = keine gemeinsame.
+fn _qVn(v: QV, b: int64, ende: int64): int64 {
   var p: int64 := 5;
-  if (peek8(b + p) != QUIC_CONN_ID_LEN || p + 1 + QUIC_CONN_ID_LEN >= ende) { return false; }
-  if (CTMemEqual(b + p + 1, v.scid, QUIC_CONN_ID_LEN) != -1) { return false; }
+  if (peek8(b + p) != QUIC_CONN_ID_LEN || p + 1 + QUIC_CONN_ID_LEN >= ende) { return 0; }
+  if (CTMemEqual(b + p + 1, v.scid, QUIC_CONN_ID_LEN) != -1) { return 0; }
   p += 1 + QUIC_CONN_ID_LEN;
-  p += 1 + peek8(b + p);
-  while (p + 4 <= ende) {
-    if (peek8(b + p) == 0 && peek8(b + p + 1) == 0 && peek8(b + p + 2) == 0 && peek8(b + p + 3) == 1) { return false; }
-    p += 4;
+  if (peek8(b + p) != v.dcidLen || p + 1 + v.dcidLen > ende) { return 0; }
+  if (CTMemEqual(b + p + 1, v.dcid, v.dcidLen) != -1) { return 0; }
+  p += 1 + v.dcidLen;
+  var zahl: int64 := (ende - p) / 4;
+  var i: int64 := 0;
+  while (i < zahl) {
+    if (_qLies32(b + p + i * 4) == v.version) { return 0; }
+    i += 1;
   }
-  return true;
+  var w: int64 := _qWahl(v.wunsch, b + p, zahl);
+  if (w == 0) { return 0 - 1; }
+  return w;
 }
 
-// Retry-Paket (RFC 9000 17.2.5, 8.1.2; RFC 9001 5.8): Integritaetstag pruefen,
-// dann Token merken, an die neue Quell-ID der Gegenseite wenden, Initial-
-// Schluessel daraus neu ableiten und das ClientHello mit Token wiederholen.
-// Ein Retry gilt hoechstens einmal, nur vor der ersten Antwort, und nie mit
-// leerem Token oder falschem Tag -- solche Pakete werden STILL verworfen
-// (17.2.5.2: ein Angreifer koennte sie einstreuen).
+// Integritaetstag eines Retry (RFC 9001 5.8; Version 2: RFC 9369 3.3.3): AEAD
+// ueber das Pseudo-Paket aus der ersten Ziel-ID des Clients und dem Paket ohne
+// Tag. out16 bekommt das Tag.
+pub fn QUICRetryTag(version: int64, odcid: int64, olen: int64, paket: int64, len: int64, out16: int64): bool {
+  if (olen < 0 || olen > 255 || len < 0 || len > 4096) { return false; }
+  var n: int64 := 1 + olen + len;
+  var ps: int64 := alloc(n);
+  poke8(ps, olen);
+  _qKopie(ps + 1, odcid, olen);
+  _qKopie(ps + 1 + olen, paket, len);
+  var key: int64 := alloc(16);
+  var nonce: int64 := alloc(12);
+  var leer: int64 := alloc(16);
+  if (version == QUIC_VERSION_2) {
+    _qHex(key, "8fb4b01b56ac48e260fbcbcead7ccc92"c, 16);
+    _qHex(nonce, "d86969bc2d7c6d9990efb04a"c, 12);
+  } else {
+    _qHex(key, "be0c690b9f66575a1d766b54e368c84e"c, 16);
+    _qHex(nonce, "461599d35d632bf2239825bb"c, 12);
+  }
+  var ok: bool := AesGcmSeal(key, 16, nonce, 12, ps, n, leer, 0, leer, out16, 16);
+  free(ps, n); free(key, 16); free(nonce, 12); free(leer, 16);
+  return ok;
+}
+
+// Retry-Paket (RFC 9000 17.2.5, 8.1.2): Integritaetstag pruefen, dann Token
+// merken, an die neue Quell-ID der Gegenseite wenden, Initial-Schluessel daraus
+// neu ableiten und das ClientHello mit Token wiederholen. Ein Retry gilt
+// hoechstens einmal, nur vor der ersten Antwort, und nie mit leerem Token oder
+// falschem Tag -- solche Pakete werden STILL verworfen (17.2.5.2: ein Angreifer
+// koennte sie einstreuen).
 //
 // Mit 0-RTT in der Luft (fruehZustand != 0) ist ein Retry noch nicht
 // umgesetzt: laut abbrechen statt die fruehen Daten still zu verlieren.
@@ -2152,45 +2361,10 @@ fn _qRetry(v: QV, b: int64, ende: int64, p: int64, scidPos: int64, scidLen: int6
   if (v.dcidFest == 1 || v.retryDa == 1) { return; }
   var tl: int64 := ende - p - 16;
   if (tl < 1 || tl > 1000 || scidLen < 1) { return; }
-  // Pseudo-Paket: Laenge der ersten Ziel-ID, diese ID, dann das Paket ohne Tag.
-  var ps: int64 := alloc(1 + 8 + ende);
-  poke8(ps, 8);
-  _qKopie(ps + 1, v.erstDcid, 8);
-  _qKopie(ps + 9, b, ende - 16);
-  var key: int64 := alloc(16);
-  var nonce: int64 := alloc(12);
-  // Festwerte aus RFC 9001 5.8 (QUIC v1).
-  poke8(key + 0, 190);
-  poke8(key + 1, 12);
-  poke8(key + 2, 105);
-  poke8(key + 3, 11);
-  poke8(key + 4, 159);
-  poke8(key + 5, 102);
-  poke8(key + 6, 87);
-  poke8(key + 7, 90);
-  poke8(key + 8, 29);
-  poke8(key + 9, 118);
-  poke8(key + 10, 107);
-  poke8(key + 11, 84);
-  poke8(key + 12, 227);
-  poke8(key + 13, 104);
-  poke8(key + 14, 200);
-  poke8(key + 15, 78);
-  poke8(nonce + 0, 70);
-  poke8(nonce + 1, 21);
-  poke8(nonce + 2, 153);
-  poke8(nonce + 3, 211);
-  poke8(nonce + 4, 93);
-  poke8(nonce + 5, 99);
-  poke8(nonce + 6, 43);
-  poke8(nonce + 7, 242);
-  poke8(nonce + 8, 35);
-  poke8(nonce + 9, 152);
-  poke8(nonce + 10, 37);
-  poke8(nonce + 11, 187);
-  var leer: int64 := alloc(16);
-  var ok: bool := AesGcmOpen(key, 16, nonce, 12, ps, 9 + ende - 16, leer, 0, b + ende - 16, 16, leer);
-  free(ps, 1 + 8 + ende); free(key, 16); free(nonce, 12); free(leer, 16);
+  var tag: int64 := alloc(16);
+  var ok: bool := QUICRetryTag(v.version, v.erstDcid, v.erstLen, b, ende - 16, tag)
+      && CTMemEqual(tag, b + ende - 16, 16) == -1;
+  free(tag, 16);
   if (!ok) { return; }
   if (v.fruehZustand != 0) { _qFehler(v, QUIC_CONN_ERR_NICHT_UNTERSTUETZT); v.zu := 1; return; }
   v.token := _qNull(1024);
@@ -2202,15 +2376,9 @@ fn _qRetry(v: QV, b: int64, ende: int64, p: int64, scidPos: int64, scidLen: int6
   v.retryDa := 1;
   _qKopie(v.dcid, scidPos, scidLen);
   v.dcidLen := scidLen;
-  var c: QSchluessel := _qsNeu(0x1301);
-  var s: QSchluessel := _qsNeu(0x1301);
-  QUICDeriveInitial(v.dcid, v.dcidLen, 1, c.geheim, c.key, c.iv, c.hp);
-  QUICDeriveInitial(v.dcid, v.dcidLen, 0, s.geheim, s.key, s.iv, s.hp);
-  _qHpPlan(0x1301, c.hp, c.hpRk);
-  _qHpPlan(0x1301, s.hp, s.hpRk);
   _qsFrei(v.e0.schreiben); _qsFrei(v.e0.lesen);
-  v.e0.schreiben := c;
-  v.e0.lesen := s;
+  v.e0.schreiben := _qInitialSchluessel(v.version, v.dcid, v.dcidLen, 1);
+  v.e0.lesen := _qInitialSchluessel(v.version, v.dcid, v.dcidLen, 0);
   // Das ClientHello geht von vorn hinaus; die alten Initial-Pakete sind erledigt.
   _qTabelleRaeumen(v, 0);
   v.e0.txGesendet := 0;
@@ -2262,19 +2430,26 @@ fn _qPaket(v: QV, b: int64, ende: int64, klar: int64): int64 {
   var total: int64 := ende;
   var scidPos: int64 := 0;
   var scidLen: int64 := 0;
+  var pver: int64 := 0;
+  var neuVersion: bool := false;   // Client: Kandidat fuer den kompatiblen Wechsel
   if ((erstes & 128) != 0) {
-    if (peek8(b + 1) == 0 && peek8(b + 2) == 0 && peek8(b + 3) == 0 && peek8(b + 4) == 0) {
-      // RFC 9000 6.2: nach dem ersten verarbeiteten Paket verwerfen, und
-      // ebenso, wenn die Liste unsere Version nennt. Nur mit unserer ID ernst.
-      if (v.dcidFest == 1 || !_qVnEcht(v, b, ende)) { return 0; }
+    pver := _qLies32(b + 1);
+    if (pver == 0) {
+      // RFC 9000 6.2: nach dem ersten verarbeiteten Paket verwerfen, und nur
+      // einmal reagieren.
+      if (v.rolle == 1 || v.dcidFest == 1 || v.nachVn == 1) { return 0; }
+      var w: int64 := _qVn(v, b, ende);
+      if (w == 0) { return 0; }
+      if (w > 0) { v.vnVersion := w; }
       _qFehler(v, QUIC_CONN_ERR_NICHT_UNTERSTUETZT); v.zu := 1; return 0;
     }
-    if (peek8(b + 1) != 0 || peek8(b + 2) != 0 || peek8(b + 3) != 0 || peek8(b + 4) != 1) { return 0; }
+    if (!_qVersionBekannt(pver)) { return 0; }
     var p: int64 := 5;
     var dl: int64 := peek8(b + p); p += 1;
     var meine: bool := dl == QUIC_CONN_ID_LEN && p + dl < ende && _qMeineCid(v, b + p) >= 0;
     // Server: bis der Client unsere ID kennt, traegt er seine erste (7.2).
-    if (!meine && v.rolle == 1 && ((erstes >> 4) & 3) == 0 && dl == v.erstLen && p + dl < ende) {
+    var typ: int64 := _qTypLesen(pver, (erstes >> 4) & 3);
+    if (!meine && v.rolle == 1 && typ <= 1 && dl == v.erstLen && p + dl < ende) {
       meine := CTMemEqual(b + p, v.erstDcid, dl) == -1;
     }
     if (!meine) { return 0; }
@@ -2283,7 +2458,17 @@ fn _qPaket(v: QV, b: int64, ende: int64, klar: int64): int64 {
     if (scidLen > 20 || p + scidLen > ende) { return 0; }
     scidPos := b + p;
     p += scidLen;
-    var typ: int64 := (erstes >> 4) & 3;
+    if (pver != v.version) {
+      // Server: der Client sendet bis zum Wechsel in seiner ersten Version
+      // (0-RTT bleibt dabei). Client: nur ein Initial leitet den Wechsel ein.
+      if (v.rolle == 1) {
+        if (pver != v.erstVersion || typ > 1) { return 0; }
+      } else {
+        if (typ != 0 || v.version != v.erstVersion || v.tlsFertig == 1
+            || (v.e1.lesen as int64) != 0) { return 0; }
+        neuVersion := true;
+      }
+    }
     if (typ == 3) {
       if (v.rolle == 1) { return 0; }
       _qRetry(v, b, ende, p, scidPos, scidLen);
@@ -2310,6 +2495,12 @@ fn _qPaket(v: QV, b: int64, ende: int64, klar: int64): int64 {
   if ((e.lesen as int64) == 0 || pnOff + 4 + 16 > total) { return total; }
   if (ebene == 2 && v.tlsFertig == 0) { return total; }
   var k: QSchluessel := e.lesen;
+  var kNeu: QSchluessel := 0 as QSchluessel;
+  if (ebene == 0 && pver != v.version) {
+    if (neuVersion) { kNeu := _qInitialSchluessel(pver, v.erstDcid, v.erstLen, 0); k := kNeu; }
+    else { k := v.altLesen; }
+    if ((k as int64) == 0) { return total; }
+  }
   var pnLen: int64 := _qHpEntfernen(k.suite, k.hp, k.hpRk, b, pnOff);
   var hdr: int64 := pnOff + pnLen;
   var ct: int64 := total - hdr - 16;
@@ -2326,7 +2517,14 @@ fn _qPaket(v: QV, b: int64, ende: int64, klar: int64): int64 {
     if ((v.rxAlt as int64) != 0 && pn < v.phaseAb) { k := v.rxAlt; }
     else { k := v.rxNaechste; wechsel := true; }
   }
-  if (!_qOeffnen(k.suite, k.key, k.iv, pn, b, hdr, b + hdr, ct, klar)) { return total; }
+  if (!_qOeffnen(k.suite, k.key, k.iv, pn, b, hdr, b + hdr, ct, klar)) { _qsFrei(kNeu); return total; }
+  if (neuVersion) {
+    // Belegt durch den Tag: ab jetzt in der Version des Servers.
+    v.version := pver;
+    _qsFrei(v.e0.lesen); _qsFrei(v.e0.schreiben);
+    v.e0.lesen := kNeu;
+    v.e0.schreiben := _qInitialSchluessel(pver, v.erstDcid, v.erstLen, 1);
+  }
   var low: int64 := 24;
   if (ebene != 2) { low := 12; }
   if ((peek8(b) & low) != 0) { _qProtokoll(v, QUIC_ERR_PROTOCOL_VIOLATION); return 0; }
@@ -2368,11 +2566,17 @@ fn _qPaket(v: QV, b: int64, ende: int64, klar: int64): int64 {
   return total;
 }
 
+fn _qIstInitial(dg: int64, n: int64): bool {
+  if (n < 7 || (peek8(dg) & $C0) != $C0) { return false; }
+  var x: int64 := _qLies32(dg + 1);
+  return _qVersionBekannt(x) && _qTypLesen(x, (peek8(dg) >> 4) & 3) == 0;
+}
+
 fn _qDatagramm(v: QV, dg: int64, n: int64, von: int64, vport: int64, klar: int64) {
   v.vonIp := von; v.vonPort := vport; v.dgGroesse := n;
   if (v.rolle == 1) {
     // Initial-Datagramme unter 1200 Byte verwerfen (14.1).
-    if ((peek8(dg) & $F0) == $C0 && n < Q_DATAGRAMM) { return; }
+    if (n < Q_DATAGRAMM && _qIstInitial(dg, n)) { return; }
     if (v.validiert == 0) { v.rxByte := v.rxByte + n; }
   }
   var off: int64 := 0;
@@ -2449,15 +2653,45 @@ fn _qlFinde(q: QL, dg: int64, n: int64): int64 {
   return 0;
 }
 
-// Erstes Datagramm eines neuen Clients. Nur ein Initial der Version 1 in voller
-// Groesse mit DCID ab 8 Byte.
+// Version Negotiation (RFC 9000 6.1, 17.2.1), zustandslos: beide IDs
+// vertauscht zurueck, dazu eine reservierte Version (15).
+fn _qlVn(q: QL, dg: int64, n: int64, von: int64, vport: int64) {
+  var dl: int64 := peek8(dg + 5);
+  if (6 + dl >= n) { return; }
+  var sl: int64 := peek8(dg + 6 + dl);
+  if (7 + dl + sl > n) { return; }
+  var a: int64 := alloc(7 + 255 + 255 + 12);
+  if (RandBytesExact(a, 1) != 1) { free(a, 529); return; }
+  poke8(a, peek8(a) | $C0);
+  _qSchreib32(a + 1, 0);
+  poke8(a + 5, sl);
+  _qKopie(a + 6, dg + 7 + dl, sl);
+  poke8(a + 6 + sl, dl);
+  _qKopie(a + 7 + sl, dg + 6, dl);
+  var p: int64 := 7 + sl + dl;
+  _qSchreib32(a + p, QUIC_VERSION_1);
+  _qSchreib32(a + p + 4, QUIC_VERSION_2);
+  // Reserviert (?a?a?a?a) und nie die Version, die gerade abgewiesen wird.
+  var grease: int64 := $1A2A3A4A;
+  if (_qLies32(dg + 1) == grease) { grease := $2A3A4A5A; }
+  _qSchreib32(a + p + 8, grease);
+  var sock: UDPSocket;
+  sock.fd := q.fd;
+  UDPSocketSendToAddr(sock, a, p + 12, von, vport);
+  free(a, 529);
+}
+
+// Erstes Datagramm eines neuen Clients: ein Initial einer bekannten Version in
+// voller Groesse mit DCID ab 8 Byte.
 fn _qlNeu(q: QL, dg: int64, n: int64, von: int64, vport: int64, klar: int64) {
-  if (q.zu == 1 || q.zahl >= Q_VERB) { return; }
-  if (n < Q_DATAGRAMM || (peek8(dg) & $F0) != $C0) { return; }
-  if (peek8(dg + 1) != 0 || peek8(dg + 2) != 0 || peek8(dg + 3) != 0 || peek8(dg + 4) != 1) { return; }
+  if (q.zu == 1 || n < Q_DATAGRAMM || (peek8(dg) & 128) == 0) { return; }
+  var ver: int64 := _qLies32(dg + 1);
+  if (ver == 0) { return; }                          // nie auf eine VN antworten
+  if (!_qVersionBekannt(ver)) { _qlVn(q, dg, n, von, vport); return; }
+  if (q.zahl >= Q_VERB || !_qIstInitial(dg, n)) { return; }
   var olen: int64 := peek8(dg + 5);
   if (olen < 8 || olen > 20) { return; }
-  var v: QV := _qNeu(von, vport, q.cfg, 1, dg + 6, olen, q.fd);
+  var v: QV := _qNeu(von, vport, q.cfg, 1, dg + 6, olen, q.fd, ver, q.version);
   v.l := q as int64;
   if (v.rc == 0) { _qDatagramm(v, dg, n, von, vport, klar); }
   // Liess sich nichts oeffnen, war es Muell.
@@ -2639,9 +2873,13 @@ fn _qTpSchreiben(t: int64, id: int64, wert: int64): int64 {
 
 // rolle 0: Client, `odcid` = 0. rolle 1: Server, `odcid`/`olen` = DCID des
 // ersten Initial; `fd` ist der gebundene Socket.
-fn _qNeu(ip: int64, port: int64, cfg: int64, rolle: int64, odcid: int64, olen: int64, fd: int64): QV {
+// version: die des ersten Initial; wunsch: siehe QV.wunsch.
+fn _qNeu(ip: int64, port: int64, cfg: int64, rolle: int64, odcid: int64, olen: int64, fd: int64,
+         version: int64, wunsch: int64): QV {
   var v: QV := new QV();
   v.l := 0; v.abgeholt := 0;
+  v.version := version; v.erstVersion := version; v.wunsch := wunsch; v.nachVn := 0; v.vnVersion := 0;
+  v.viDa := 0; v.viPos := 0; v.altLesen := 0 as QSchluessel;
   v.rc := 0; v.zu := 0; v.bestaetigt := 0; v.tlsFertig := 0; v.dcidFest := 0;
   v.ip := ip; v.port := port;
   v.dcid := _qNull(20); v.dcidLen := 8; v.scid := _qNull(8); v.erstDcid := _qNull(20); v.erstLen := 8;
@@ -2704,15 +2942,23 @@ fn _qNeu(ip: int64, port: int64, cfg: int64, rolle: int64, odcid: int64, olen: i
   p += QUICWriteVarint(t, p, $0F);
   p += QUICWriteVarint(t, p, 8);
   _qKopie(t + p, v.scid, 8);
-  v.tpLen := p + 8;
+  p += 8;
+  // version_information: gewaehlt, dann die angebotenen in Vorliebenfolge.
+  p += QUICWriteVarint(t, p, $11);
+  p += QUICWriteVarint(t, p, 12);
+  v.viPos := p;
+  _qSchreib32(t + p, version);
+  var erste: int64 := wunsch;
+  if (erste == 0) { erste := version; }
+  var andere: int64 := QUIC_VERSION_1;
+  if (erste == QUIC_VERSION_1) { andere := QUIC_VERSION_2; }
+  _qSchreib32(t + p + 4, erste);
+  _qSchreib32(t + p + 8, andere);
+  v.tpLen := p + 12;
   if (!TlsQuicEin(v.tls, v.tp, v.tpLen, v.peerTp, 1024)) { _qFehler(v, QUIC_CONN_ERR_TLS); return v; }
 
-  var c: QSchluessel := _qsNeu(0x1301);
-  var s: QSchluessel := _qsNeu(0x1301);
-  QUICDeriveInitial(v.erstDcid, v.erstLen, 1, c.geheim, c.key, c.iv, c.hp);
-  QUICDeriveInitial(v.erstDcid, v.erstLen, 0, s.geheim, s.key, s.iv, s.hp);
-  _qHpPlan(0x1301, c.hp, c.hpRk);
-  _qHpPlan(0x1301, s.hp, s.hpRk);
+  var c: QSchluessel := _qInitialSchluessel(version, v.erstDcid, v.erstLen, 1);
+  var s: QSchluessel := _qInitialSchluessel(version, v.erstDcid, v.erstLen, 0);
   v.e0.schreiben := c;
   v.e0.lesen := s;
   if (rolle == 1) { v.e0.schreiben := s; v.e0.lesen := c; }
@@ -2729,7 +2975,7 @@ fn _qFrei(v: QV) {
     i += 1;
   }
   _qEbeneFrei(v.e0); _qEbeneFrei(v.e1); _qEbeneFrei(v.e2); _qEbeneFrei(v.e3);
-  _qsFrei(v.rxNaechste); _qsFrei(v.rxAlt);
+  _qsFrei(v.rxNaechste); _qsFrei(v.rxAlt); _qsFrei(v.altLesen);
   QUICReplayFree(v.r0.replay); QUICReplayFree(v.r1.replay); QUICReplayFree(v.r2.replay);
   dispose v.r0; dispose v.r1; dispose v.r2;
   if (v.tls != 0) { TlsFrei(v.tls); }
@@ -2781,9 +3027,48 @@ fn _qCfgTaugt(cfg: int64): bool {
 // Name, ALPN (Pflicht) und Uhrzeit. QUICDisconnect auch nach einem Fehler rufen.
 pub fn QUICConnectTls(ip: int64, port: int64, cfg: int64, zeitMs: int64): QUICConn {
   if (!_qCfgTaugt(cfg)) { return _qLeer(QUIC_CONN_ERR_KEIN_HANDSHAKE); }
-  var v: QV := _qNeu(ip, port, cfg, 0, 0, 0, 0 - 1);
+  return _qVerbinde(ip, port, cfg, QUIC_VERSION_1, QUIC_VERSION_1, zeitMs);
+}
+
+// Wie QUICConnectTls mit Versionswahl (RFC 9368, 9369): das erste Initial geht
+// in `erste` hinaus, `wunsch` steht vorn in der angebotenen Liste -- ein Server
+// darf im Handschlag dorthin wechseln. Lehnt er `erste` ab (Version
+// Negotiation), folgt ein neuer Versuch.
+pub fn QUICConnectVersion(ip: int64, port: int64, cfg: int64, erste: int64, wunsch: int64, zeitMs: int64): QUICConn {
+  if (!_qCfgTaugt(cfg)) { return _qLeer(QUIC_CONN_ERR_KEIN_HANDSHAKE); }
+  // erste darf unbekannt sein (die Aushandlung pruefen), wunsch nicht.
+  if (!_qVersionBekannt(wunsch) || erste <= 0 || erste > $FFFFFFFF) { return _qLeer(QUIC_CONN_ERR_NICHT_UNTERSTUETZT); }
+  return _qVerbinde(ip, port, cfg, erste, wunsch, zeitMs);
+}
+
+fn _qVerbinde(ip: int64, port: int64, cfg: int64, erste: int64, wunsch: int64, zeitMs: int64): QUICConn {
+  var bis: int64 := NowMs() + zeitMs;
+  var v: QV := _qNeu(ip, port, cfg, 0, 0, 0, 0 - 1, erste, wunsch);
   if (v.rc == 0) { _qTls(v); _qSpuelen(v); }
-  return _qWarteAufbau(v, zeitMs);
+  var conn: QUICConn := _qWarteAufbau(v, zeitMs);
+  if (v.vnVersion != 0) {
+    var w: int64 := v.vnVersion;
+    _qFrei(v);
+    v := _qNeu(ip, port, cfg, 0, 0, 0, 0 - 1, w, wunsch);
+    v.nachVn := 1;
+    if (v.rc == 0) { _qTls(v); _qSpuelen(v); }
+    conn := _qWarteAufbau(v, bis - NowMs());
+  }
+  return conn;
+}
+
+// Version der Verbindung (QUIC_VERSION_1 oder _2), 0 ohne Verbindung.
+pub fn QUICVersion(conn: QUICConn): int64 {
+  if (conn.h == 0) { return 0; }
+  return _qvon(conn.h).version;
+}
+
+// Server: diese Version waehlen, wenn der Client sie anbietet (kompatible
+// Aushandlung). Gilt fuer Verbindungen, die danach entstehen.
+pub fn QUICListenerVersion(l: QUICListener, version: int64): bool {
+  if (l.h == 0 || !_qVersionBekannt(version)) { return false; }
+  (l.h as QL).version := version;
+  return true;
 }
 
 // Server-Socket fuer mehrere Verbindungen. h == 0: siehe rc.
@@ -2800,7 +3085,7 @@ fn _qlLeer(rc: int64): QUICListener {
 
 // cfg: std.net.tls_config (Rolle Server) mit Kette, ALPN (Pflicht) und Uhrzeit;
 // die Vorgabe muss so lange gelten wie der Socket.
-// shortcut: keine Versionsaushandlung, kein Retry, kein 0-RTT.
+// shortcut: kein Retry, kein 0-RTT.
 pub fn QUICListen(ip: int64, port: int64, cfg: int64): QUICListener {
   if (cfg == 0 || TlsCfgRolle(cfg) != 1 || TlsCfgAlpnLen(cfg) <= 0 || !TlsCfgErlaubt13(cfg)) {
     return _qlLeer(QUIC_CONN_ERR_KEIN_HANDSHAKE);
@@ -2809,7 +3094,7 @@ pub fn QUICListen(ip: int64, port: int64, cfg: int64): QUICListener {
   if (sock.fd < 0) { return _qlLeer(QUIC_CONN_ERR_NETZ); }
   if (UDPSocketBindTo(sock, ip, port) != 0) { UDPSocketClose(sock); return _qlLeer(QUIC_CONN_ERR_NETZ); }
   var q: QL := new QL();
-  q.fd := sock.fd; q.cfg := cfg; q.verb := _qNull(Q_VERB * 8); q.zu := 0; q.zahl := 0;
+  q.fd := sock.fd; q.cfg := cfg; q.verb := _qNull(Q_VERB * 8); q.zu := 0; q.zahl := 0; q.version := 0;
   var l: QUICListener := _qlLeer(0);
   l.h := q as int64;
   return l;
@@ -2909,7 +3194,7 @@ pub fn QUICConnectFrueh(ip: int64, port: int64, cfg: int64, sitzung: int64, sitz
   }
   if (len < 0 || len > Q_PUFFER) { return _qLeer(QUIC_CONN_ERR_NICHT_UNTERSTUETZT); }
   TlsConfigFrueheDaten(cfg, Q_MAXDATEN);
-  var v: QV := _qNeu(ip, port, cfg, 0, 0, 0, 0 - 1);
+  var v: QV := _qNeu(ip, port, cfg, 0, 0, 0, 0 - 1, QUIC_VERSION_1, QUIC_VERSION_1);
   if (v.rc != 0) { return _qWarteAufbau(v, 0); }
   if (!TlsTicketEinsetzen(v.tls, sitzung + 80, peek64(sitzung), sitzung + 208, peek64(sitzung + 8),
                           peek64(sitzung + 16), peek64(sitzung + 24), peek64(sitzung + 32))) {
@@ -3220,7 +3505,7 @@ pub fn QUICFehlerText(rc: int64): pchar {
   if (rc == QUIC_CONN_ERR_TLS) { return "QUIC: TLS-Handschlag gescheitert"c; }
   if (rc == QUIC_CONN_ERR_PROTOKOLL) { return "QUIC: Protokollfehler der Gegenseite"c; }
   if (rc == QUIC_CONN_ERR_GEGENSTELLE) { return "QUIC: von der Gegenseite geschlossen"c; }
-  if (rc == QUIC_CONN_ERR_NICHT_UNTERSTUETZT) { return "QUIC: verlangt Nicht-Umgesetztes (Retry mit 0-RTT, Versionsaushandlung)"c; }
+  if (rc == QUIC_CONN_ERR_NICHT_UNTERSTUETZT) { return "QUIC: verlangt Nicht-Umgesetztes (Retry mit 0-RTT, keine gemeinsame Version)"c; }
   if (rc == QUIC_CONN_ERR_NETZ) { return "QUIC: Socket oder Zufallsquelle"c; }
   return "QUIC: unbekannter Fehlerwert"c;
 }

@@ -4,6 +4,8 @@
 #   verlust  jedes 7. Datagramm je Richtung faellt weg
 #   probe    jeder neue Client-Port bekommt eine eigene Server-Seite; nach seinem
 #            ersten Datagramm sind 700 ms lang alle weiteren gesperrt
+#   vnfalsch auf das erste Datagramm antwortet er selbst mit einer gefaelschten
+#            Version Negotiation, die nur Version 2 nennt
 #   rebind   nach einer Pause von 300 ms wechselt einmal die Server-Seite (NAT)
 # Meldet je Server-Datagramm mit kurzem Kopf: "srv <pfad> <byte> <dcid>".
 import socket, select, sys, time
@@ -40,6 +42,15 @@ while True:
             continue
         if r == 0:
             klient = von
+            if MODUS == "vnfalsch" and not gewechselt:
+                gewechselt = True
+                dl = daten[5]
+                dcid, sl = daten[6:6 + dl], daten[6 + dl]
+                scid = daten[7 + dl:7 + dl + sl]
+                vorn.sendto(bytes([0xC0, 0, 0, 0, 0, sl]) + scid + bytes([dl]) + dcid
+                            + (0x6B3343CF).to_bytes(4, "big"), von)
+                melde("vn gefaelscht")
+                continue
             if von not in ports:
                 if ports and MODUS == "probe":
                     pfade.append(neu())

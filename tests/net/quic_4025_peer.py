@@ -5,6 +5,8 @@ import asyncio, os, sys
 from aioquic.asyncio import connect
 from aioquic.quic.configuration import QuicConfiguration
 
+V1, V2 = 1, 0x6B3343CF
+
 DIR, PORT, MODUS = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 
 
@@ -94,6 +96,71 @@ async def abbruch():
                 await asyncio.sleep(0.02)
         melde("resets", len(resets))
         melde("echo_danach", int(await echo(c, daten(1))))
+
+
+def melde_version(c):
+    melde("version", c._quic._version)
+
+
+async def vclient(**kw):
+    async with connect("127.0.0.1", PORT, configuration=klient(**kw)) as c:
+        await c.wait_connected()
+        melde("echo", int(await echo(c, daten(0))))
+        melde_version(c)
+        # aioquic 1.3.0 erneuert auch in Version 2 mit "quic ku" statt "quicv2 ku"
+        # (RFC 9369 3.3.2) -- die Erneuerung wird nur in Version 1 verlangt.
+        if c._quic._version == V1:
+            c.request_key_update()
+        melde("zweites", int(await echo(c, daten(1))))
+
+
+async def v1():
+    await vclient(original_version=V1, supported_versions=[V2, V1])
+
+
+async def v2():
+    await vclient(original_version=V2, supported_versions=[V2])
+
+
+async def server():
+    # aioquic als Server: echoe jeden Strom, melde die Version.
+    from aioquic.asyncio import serve
+    cfg = QuicConfiguration(is_client=False, alpn_protocols=["hq-interop"])
+    cfg.load_cert_chain(os.path.join(DIR, "leaf.pem"), os.path.join(DIR, "leafkey.pem"))
+    offen = []
+
+    def strom(reader, writer):
+        async def lauf():
+            d = await reader.read()
+            melde("version", writer.transport.protocol._quic._version)
+            writer.write(d)
+            writer.write_eof()
+        offen.append(asyncio.ensure_future(lauf()))
+
+    await serve("127.0.0.1", PORT, configuration=cfg, stream_handler=strom)
+    melde("bereit")
+    await asyncio.sleep(30)
+
+
+async def vnroh():
+    # Unbekannte Version: die Antwort muss eine Version Negotiation sein.
+    import socket
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(3)
+    dcid, scid = bytes(range(1, 13)), bytes(range(21, 27))
+    kopf = bytes([0xC0]) + (0x5A5A5A5A).to_bytes(4, "big") + bytes([12]) + dcid + bytes([6]) + scid
+    s.sendto(kopf + bytes(1200 - len(kopf)), ("127.0.0.1", PORT))
+    a = s.recv(2048)
+    melde("vn", int(a[0] >> 7), int.from_bytes(a[1:5], "big"), a[5:12] == bytes([6]) + scid,
+          a[12:25] == bytes([12]) + dcid)
+    melde("liste", [hex(int.from_bytes(a[i:i + 4], "big")) for i in range(25, len(a), 4)])
+    s.settimeout(1)
+    s.sendto(kopf + bytes(900), ("127.0.0.1", PORT))
+    try:
+        s.recv(2048)
+        melde("klein beantwortet")
+    except socket.timeout:
+        melde("klein verworfen")
 
 
 async def main():

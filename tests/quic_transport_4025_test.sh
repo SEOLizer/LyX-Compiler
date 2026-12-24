@@ -104,4 +104,47 @@ grep '^srv 1 ' "$TMP/x" | awk '$3>=1200{f=1} END{exit !f}' && ok "MTU: zweite Pr
 hat "$TMP/c" "^gut=2" "MTU: Daten auf dem neuen Pfad"
 hat "$TMP/s" "^rc_ende=0\|^peer=0" "MTU: Verbindung fehlerfrei beendet"
 
+# ── Versionen (RFC 9000 6, 9368, 9369) ──
+V1=1; V2=1798521807
+if (ulimit -v 4000000; "$LYXC" --std-path="$ROOT" "$ROOT/tests/net/quic_4025_vek.lyx" -o "$TMP/vek" >"$TMP/b.log" 2>&1); then
+  ( ulimit -v 4000000; "$TMP/vek" ) >"$TMP/c" 2>&1
+  [ "$(grep -c '=1$' "$TMP/c")" = 10 ] && ok "Festwerte: RFC 9369 A (v2 Initial), Retry-Tag v1 und v2" || no "Festwerte" "$(tr '\n' ' ' <"$TMP/c")"
+else no "uebersetzen vek" "$(grep -i error "$TMP/b.log" | head -3)"; fi
+vfall() { # servermodus clientmodus erwartete-version name
+  server $1; lyxclient $2; wait $SRV
+  hat "$TMP/c" "^version=$3\$" "$4: Client in Version $3"
+  hat "$TMP/s" "^version=$3\$" "$4: Server in Version $3"
+  hat "$TMP/c" "^echo=1" "$4: 100000 Byte bitgleich"
+  hat "$TMP/c" "^ku=1" "$4: Schluesselerneuerung"
+}
+vfall vsrv0 v11 $V1 "v1"
+vfall vsrv0 v22 $V2 "v2 von Anfang an"
+vfall vsrv2 v12 $V2 "kompatibler Wechsel v1 nach v2"
+vfall vsrv0 v12 $V1 "Server ohne Vorliebe bleibt bei v1"
+vfall vsrv0 vn $V1 "Version Negotiation (Lyx <-> Lyx)"
+server vsrv0; proxy vnfalsch; lyxclient v11 "$VPORT"; kill $SRV $PX 2>/dev/null; wait $SRV 2>/dev/null
+hat "$TMP/x" "^vn gefaelscht" "Herabstufung: gefaelschte VN gesendet"
+hat "$TMP/c" "^rc=-304" "Herabstufung: Client bricht mit Protokollfehler ab"
+if [ $AIO = 1 ]; then
+  server vsrv2; peer v1; wait $SRV
+  hat "$TMP/c" "^version $V2" "aioquic-Client: kompatibler Wechsel nach v2"
+  hat "$TMP/c" "^echo 1" "aioquic-Client v2: bitgleich"
+  hat "$TMP/c" "^zweites 1" "aioquic-Client v2: zweiter Strom"
+  server vsrv0; peer v2; wait $SRV
+  hat "$TMP/s" "^version=$V2" "aioquic-Client nur v2: Server antwortet in v2"
+  hat "$TMP/c" "^zweites 1" "aioquic-Client nur v2: bitgleich"
+  server vsrv0; peer vnroh; kill $SRV 2>/dev/null; wait $SRV 2>/dev/null
+  hat "$TMP/c" "^vn 1 0 True True" "VN: Kopf, beide IDs vertauscht"
+  hat "$TMP/c" "^liste \['0x1', '0x6b3343cf', '0x1a2a3a4a'\]" "VN: Versionsliste"
+  hat "$TMP/c" "^klein verworfen" "VN: kleines Datagramm unbeantwortet"
+  for m in "v11 $V1" "v12 $V2" "v22 $V2" "vn $V1"; do
+    set -- $m; PORT=$((PORT+1)); : >"$TMP/s"
+    timeout 40 "$PY" -u "$ROOT/tests/net/quic_4025_peer.py" "$TMP" "$PORT" server >"$TMP/s" 2>&1 & SRV=$!
+    for _ in $(seq 100); do grep -q bereit "$TMP/s" && break; sleep 0.1; done
+    lyxclient $1; kill $SRV 2>/dev/null; wait $SRV 2>/dev/null
+    hat "$TMP/c" "^version=$2\$" "Lyx-Client $1 gegen aioquic-Server: Version $2"
+    hat "$TMP/c" "^echo=1" "Lyx-Client $1 gegen aioquic-Server: bitgleich"
+  done
+fi
+
 echo "--- $PASS PASS, $FAIL FAIL"; [ "$FAIL" -eq 0 ]
