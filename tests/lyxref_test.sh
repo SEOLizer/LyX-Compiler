@@ -30,8 +30,8 @@ MINDEST=30
 lauf() {
   local ziel="$1" emu="" frist=20; shift
   # arm64 = Interpreter unter qemu: 3563 (zwei ZlibCompress, seit #3995) braucht
-  # dort 22-30 s bei Last 6 auf 8 Kernen, nativ 2 s.
-  [ "$ziel" = arm64 ] && { emu="$QEMU_ARM64"; frist=90; }
+  # dort 22-30 s bei Last 6 auf 8 Kernen, 162 s bei Last 21, nativ 2 s (#4031).
+  [ "$ziel" = arm64 ] && { emu="$QEMU_ARM64"; frist=300; }
   (cd "$TMP" && ulimit -c 0 && ulimit -v 4000000 && ulimit -f 20000 &&
     exec timeout $frist $emu "$TMP/$ziel" "$@" </dev/null >"$TMP/out" 2>"$TMP/err") 2>/dev/null
 }
