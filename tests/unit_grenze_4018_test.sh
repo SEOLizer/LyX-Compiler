@@ -31,6 +31,8 @@ pub enum E { Rot, Gruen, Blau }
 pub var two: [2][2]int64;
 pub type V = struct { a: int64; b: int64; };
 pub var gv: array<V>;
+pub type Q = class { a: int64; b: int64; };
+pub type Hv = class { vs: array<V>; };
 pub fn setzV() { var v: V; v.a := 51; v.b := 52; push(gv, v); }
 pub fn lesV(): int64 { return gv[1].b; }
 pub var h: H;
@@ -98,11 +100,22 @@ fn main(): int64 {
     setzV(); PrintLn(gv[0].b);
     var w: V; w.a := 61; w.b := 62; push(gv, w); PrintLn(lesV());
     for v in gv { PrintLn(v.a); }
+    w.a := 71; gv[0] := w; gv[1].b := 72; PrintLn(gv[0].a); PrintLn(lesV());
+    var po: V := pop(gv); PrintLn(po.b); PrintLn(len(gv));
+    var hv: Hv := new Hv(); push(hv.vs, w); push(hv.vs, w); hv.vs[1].b := 73;
+    PrintLn(hv.vs[1].b); var pf: V := pop(hv.vs); PrintLn(pf.a);
+    // `new Q[n]` mit importierter methodenloser Klasse: Belegung = Schrittweite.
+    var nq: array<Q> := new Q[1000]; var nw: array<int64> := new int64[1000];
+    var iq: int64 := 0; while iq < 1000 { nw[iq] := 7; iq := iq + 1; }
+    iq := 0; while iq < 1000 { nq[iq].a := iq; nq[iq].b := 1; iq := iq + 1; }
+    var sq: int64 := 0; var sw: int64 := 0; iq := 0;
+    while iq < 1000 { sq := sq + nq[iq].a + nq[iq].b; sw := sw + nw[iq]; iq := iq + 1; }
+    PrintLn(sq); PrintLn(sw);
     PrintLn(runter(d as A));
     return 0;
 }
 LYX
-SOLL=$'3\n20\n4\n98\n121\n101\n11\n-5\n115\n6\n5\n-2\n32\n42\n1\n2\n7023\n7\n30\n12345678\n1\n3\n11\n0\n11\n55\n52\n62\n51\n61\ninvalid cast'
+SOLL=$'3\n20\n4\n98\n121\n101\n11\n-5\n115\n6\n5\n-2\n32\n42\n1\n2\n7023\n7\n30\n12345678\n1\n3\n11\n0\n11\n55\n52\n62\n51\n61\n71\n72\n72\n1\n73\n71\n500500\n7000\ninvalid cast'
 
 # Nur mit Quell-Import: Enum-Konstante der Unit (in einer .lyu ohne Typ).
 cat > "$TMP/s/kk.lyx" <<'LYX'
@@ -125,7 +138,7 @@ lauf() { # name verzeichnis datei soll target qemu
 # x86-64 indiziert kein Aufrufergebnis (#2131, laut): dort ohne die zwei Zeilen.
 mkdir "$TMP/x"; cp "$TMP"/s/*.lyx "$TMP/x/"
 sed -i '/x := a8()\[1\]/d; /x := dyn()\[1\]/d' "$TMP/x/m.lyx"
-lauf x86_64 "$TMP/x" m.lyx $'3\n20\n4\n98\n121\n101\n11\n-5\n115\n6\n5\n42\n1\n2\n7023\n7\n30\n12345678\n1\n3\n11\n0\n11\n55\n52\n62\n51\n61\ninvalid cast' "" ""
+lauf x86_64 "$TMP/x" m.lyx $'3\n20\n4\n98\n121\n101\n11\n-5\n115\n6\n5\n42\n1\n2\n7023\n7\n30\n12345678\n1\n3\n11\n0\n11\n55\n52\n62\n51\n61\n71\n72\n72\n1\n73\n71\n500500\n7000\ninvalid cast' "" ""
 
 for z in "arm64:${QEMU_ARM64:-qemu-fehlt}" "riscv64:${QEMU_RISCV64:-qemu-fehlt}"; do
     t="${z%:*}"; q="${z#*:}"
