@@ -2,6 +2,14 @@
 
 ## Unveröffentlicht (develop)
 
+### GEÄNDERT — `std.video.avi`/`mp4`: Dateihilfen in eigene Units (#3902)
+
+`std.video.avi` und `std.video.mp4` verlangen keine Capabilities mehr. Wer
+`AviMetaFile` bzw. `Mp4MetaFile` ruft, importiert zusätzlich
+`std.video.avi_file` / `std.video.mp4_file` (`fs.read`, `fs.meta`); wer
+`AviExtractMjpegFrame` ruft, `std.video.avi_mjpeg`. Der zweite Parameter der
+Dateihilfen heißt jetzt `pGroesse`: ein Ausgabezeiger, keine Pfadlänge.
+
 ### GEÄNDERT — `std.url`: `Parse` liefert das Schema ohne `:`, `GetPort` meldet ungültige Ports (#3982)
 
 `Parse` schrieb bisher `https:` in das Schemafeld, jetzt `https`; wer den
