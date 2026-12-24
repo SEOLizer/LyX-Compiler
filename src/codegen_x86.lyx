@@ -130,6 +130,7 @@ con CGN_CLOSURE:     int64 := 54;  // WP-13: closure { fn ptr, captured env }
 // #1113: Bereichsmuster; iVal = untere Grenze, c1 = obere Grenze oder -1.
 con CGN_PATTERN_RANGE: int64 := 131;
 con CG_CL_MARKE:     int64 := 1000000;  // #3171
+con CG_FNZ_MARKE:    int64 := 2000000;  // #4038: `fn(...)`-Parameter importierter Funktionen
 con CG_F64_MARKE:    int64 := 2000000;  // #4019: Gleitkomma-Parameter importierter Methoden
 con CGN_ALS_F64:     int64 := 181;      // #4019: c0 ganzzahlig, als f64 uebergeben
 con CGN_ALS_UT:      int64 := 182;      // #4011: c0 in die Einheit iVal umrechnen
@@ -413,6 +414,7 @@ con CG_PATCH_VORLAGE:     int64 := 65536;
 
 con CGN_TYPE_DECL:  int64 := 10;
 con CGN_METHOD_PTR: int64 := 129;  // B2: method(...): R fat-pointer-Typ-Node
+con CG_FW_METHODE_INLINE: int64 := -1000000000;  // #4038: Laengenfeld in fnWertFnList
 con CGN_FN_PTR_NODE: int64 := 55;  // fn(...): R thin-fn-pointer-Typ-Node
 con CGN_ASM:         int64 := 130; // WSP-05: asm-Block-Statement
 con CGN_FIELD_DECL: int64 := 7;
@@ -4329,6 +4331,12 @@ pub type Codegen = class {
       }
     }
     if (gtNode >= 0 && self.cg_nkind(gtNode) == CGN_METHOD_PTR) { poke8(self.globalIsFnPtr + gIdx, 2); }   // #4027
+    var gmBox: int64 := self.cg_methodRetName(gtNode);   // #4038
+    if (gmBox != 0) {
+      poke8(self.globalFnPtrF64 + gIdx, self.cg_retNameArt(gmBox));
+      poke64(self.globalFnRetStruct + gIdx * 8, self.cg_nameRetStructBytes(peek64(gmBox) as pchar, peek64(gmBox + 8)));
+      free(gmBox, 16);
+    }
     // #1574: inline geschriebener Zeigertyp `var gFn: fn(f64): f64`.
     if (gtNode >= 0 && self.cg_nkind(gtNode) == CGN_FN_PTR_NODE) {
       poke8(self.globalIsFnPtr + gIdx, 1);
@@ -5146,7 +5154,7 @@ pub type Codegen = class {
   fn cg_registerFnWertKandidat(name: pchar, nlen: int64, retNi: int64) {
     if (retNi < 0) { return; }
     var k: int64 := self.cg_nkind(retNi);
-    if (k != CGN_FN_PTR_NODE && k != 60) { return; }
+    if (k != CGN_FN_PTR_NODE && k != CGN_METHOD_PTR && k != 60) { return; }
     if (k == 60 && self.cg_nslen(retNi) <= 0) { return; }
     if (self.fnWertFnCount >= self.fnWertFnCap) {
       var nc: int64 := self.fnWertFnCap * 2;
@@ -5164,6 +5172,11 @@ pub type Codegen = class {
       poke64(b + 16, self.cg_nsval(retNi) as int64);
       poke64(b + 24, self.cg_nslen(retNi));
     }
+    // #4038: inline `method(...)` als Rueckgabe: Marke statt Laenge, +16 die Kiste.
+    if (k == CGN_METHOD_PTR) {
+      poke64(b + 16, self.cg_methodRetName(retNi));
+      poke64(b + 24, CG_FW_METHODE_INLINE);
+    }
     self.cg_fnTiefeEintragen(b, retNi);   // #2143
     self.fnWertFnCount += 1;
   }
@@ -5176,13 +5189,14 @@ pub type Codegen = class {
     while (i < self.fnWertFnCount) {
       var b: int64 := self.fnWertFnList + i * CG_FW_SZ;
       var tl: int64 := peek64(b + 24);
-      var behalten: int64 := 1;
-      if (tl > 0 && self.cg_isFnPtrAlias(peek64(b + 16) as pchar, tl) == 0) { behalten := 0; }
-      if (behalten != 0) {
-        if (j != i) { memcpy(self.fnWertFnList + j * CG_FW_SZ, b, CG_FW_SZ); }
-        poke64(self.fnWertFnList + j * CG_FW_SZ + 24, 0);
-        j += 1;
-      }
+      // #4038: ein anderer Typname bleibt mit negativer Laenge stehen -- ob er ein
+      // method-Alias ist, steht erst nach den Importen fest (cg_callMethodEintrag).
+      var marke: int64 := 0;
+      if (tl < 0) { marke := tl; }
+      if (tl > 0 && self.cg_isFnPtrAlias(peek64(b + 16) as pchar, tl) == 0) { marke := 0 - tl; }
+      if (j != i) { memcpy(self.fnWertFnList + j * CG_FW_SZ, b, CG_FW_SZ); }
+      poke64(self.fnWertFnList + j * CG_FW_SZ + 24, marke);
+      j += 1;
       i += 1;
     }
     self.fnWertFnCount := j;
@@ -5190,6 +5204,58 @@ pub type Codegen = class {
 
   fn cg_istFnWertFunc(name: pchar, nlen: int64): int64 {
     if (self.cg_fnWertFuncEintrag(name, nlen) != 0) { return 1; }
+    return 0;
+  }
+
+  // #4038: Eintrag der vom Aufruf `ni` gerufenen Funktion, wenn sie einen method-Wert
+  // liefert (0 = nein). Freie Funktion oder Methode, Namen wie cg_callLiefertFnWert.
+  fn cg_callMethodEintrag(ni: int64): int64 {
+    if (ni < 0 || self.cg_nkind(ni) != CGN_CALL) { return 0; }
+    var lc: int64 := alloc(8);
+    var fp: pchar := self.cg_callName(ni, lc);
+    var fl: int64 := peek64(lc);
+    free(lc, 8);
+    if (self.cg_nival(ni) == 1 || self.cg_nival(ni) == 3) {
+      var cls: int64 := self.cg_rufKlassenStart(ni);
+      if (cls < 0) { return 0; }
+      var own: int64 := self.cg_findMethodOwner(cls, fp, fl);
+      if (own >= 0) { cls := own; }
+      var mlc: int64 := alloc(8);
+      var mm: int64 := self.cg_buildMethodMangled(cls, fp, fl, mlc);
+      var ml: int64 := peek64(mlc);
+      free(mlc, 8);
+      var e: int64 := self.cg_methodRetEintrag(mm as pchar, ml);   // Kiste
+      self.cg_trackTempBuf(mm, ml + 1);
+      return e;
+    }
+    if (self.cg_nival(ni) != 0 || self.cg_findLocalIdx(fp, fl) >= 0) { return 0; }
+    return self.cg_methodRetEintrag(fp, fl);
+  }
+
+  // Kiste {1, Rueckgabetypname oder 0}: nil = liefert keinen method-Wert.
+  fn cg_methodRetEintrag(name: pchar, nlen: int64): int64 {
+    var i: int64 := 0;
+    while (i < self.fnWertFnCount) {
+      var b: int64 := self.fnWertFnList + i * CG_FW_SZ;
+      var m: int64 := peek64(b + 24);
+      if (m != 0 && self.cg_seq(peek64(b) as pchar, peek64(b + 8), name, nlen) != 0) {
+        var ret: int64 := 0;
+        if (m == CG_FW_METHODE_INLINE) {
+          ret := peek64(b + 16);
+        } else {
+          var tl: int64 := m;
+          if (tl < 0) { tl := 0 - tl; }
+          var ai: int64 := self.cg_findMethodAlias(peek64(b + 16) as pchar, tl);
+          if (ai < 0) { return 0; }
+          if (peek64(self.methodAliasList + ai * 32 + 16) != 0) { ret := self.methodAliasList + ai * 32 + 16; }
+        }
+        var box: int64 := alloc(16);
+        poke64(box, 1);
+        poke64(box + 8, ret);
+        return box;
+      }
+      i += 1;
+    }
     return 0;
   }
 
@@ -7093,6 +7159,9 @@ pub type Codegen = class {
           // #3171: `closure(...)`-Parameter importierter Funktionen -- im
           // Vorgabentab unter pidx + CG_CL_MARKE (art 3, keine Vorgabe).
           if (self.cg_fnTypArt(self.cg_nc0(pn)) == 2) { self.cg_addDefault(fnm, fnl, pidx + CG_CL_MARKE, 3, 0, 0); }
+          else if (self.cg_nc0(pn) >= 0 && self.cg_nkind(self.cg_nc0(pn)) == CGN_FN_PTR_NODE) {   // #4038
+            self.cg_addDefault(fnm, fnl, pidx + CG_FNZ_MARKE, 3, 0, 0);
+          }
           var pa: int64 := self.cg_paramArt(self.cg_nc0(pn));   // #4011
           if (pa != 0) { self.cg_addDefault(fnm, fnl, pidx + CG_F64_MARKE, 3, pa, 0); }
           var dv: int64 := self.cg_nc1(pn);
@@ -9108,6 +9177,10 @@ pub type Codegen = class {
     }
     if (clsIdx < 0) { clsIdx := self.cg_rufKlassenStart(ni); }
     if (clsIdx < 0) { return 0 - 1; }
+    // #4038: `h.f(..)` ueber ein Funktions-/method-Feld -- die Registry kennt `H_f` nicht.
+    if (self.cg_findField(clsIdx, fp, fl) >= 0 && self.cg_seq(tname, tlen, "bool"c, 4) != 0) {
+      return self.cg_feldRetArtIst(clsIdx, fp, fl, 2);
+    }
     // #1621: Die Registry fuehrt die Methode unter dem Namen der Klasse, die
     // sie DEKLARIERT. Erbt eine Ableitung sie, ohne sie zu ueberschreiben,
     // stand unter ihrem eigenen Namen nichts — und der Rueckgabetyp galt als
@@ -9273,19 +9346,111 @@ pub type Codegen = class {
   }
 
   // B2: method-Typ-Alias-Registry. Name = Alias der `type X = method(...)` ist → fat pointer.
-  fn cg_registerMethodAlias(name: pchar, nameLen: int64) {
+  // Eintrag 32 B: Name, Laenge, Name des Rueckgabetyps, Laenge (#4038).
+  fn cg_registerMethodAlias(name: pchar, nameLen: int64, retNode: int64) {
     if (self.methodAliasCount >= self.methodAliasCap) {
       var nc: int64 := self.methodAliasCap * 2;
-      var nb: int64 := alloc(nc * 16);
-      memcpy(nb, self.methodAliasList, self.methodAliasCount * 16);
+      var nb: int64 := alloc(nc * 32);
+      memcpy(nb, self.methodAliasList, self.methodAliasCount * 32);
       self.methodAliasList := nb;
       self.methodAliasCap  := nc;
     }
-    var base: int64 := self.methodAliasList + self.methodAliasCount * 16;
+    var base: int64 := self.methodAliasList + self.methodAliasCount * 32;
     poke64(base,     name as int64);
     poke64(base + 8, nameLen);
+    poke64(base + 16, 0);
+    poke64(base + 24, 0);
+    if (retNode >= 0 && self.cg_nkind(retNode) == 60) {
+      poke64(base + 16, self.cg_nsval(retNode) as int64);
+      poke64(base + 24, self.cg_nslen(retNode));
+    }
     self.methodAliasCount += 1;
   }
+
+  // #4038: Index im Register der method-Aliase, -1 = keiner.
+  fn cg_findMethodAlias(name: pchar, nameLen: int64): int64 {
+    var i: int64 := 0;
+    while (i < self.methodAliasCount) {
+      var base: int64 := self.methodAliasList + i * 32;
+      if (self.cg_seq(peek64(base) as pchar, peek64(base + 8), name, nameLen) != 0) { return i; }
+      i += 1;
+    }
+    return 0 - 1;
+  }
+
+  // #4038: ist der Typknoten ein method-Typ (inline oder Alias)?
+  fn cg_istMethodTypKnoten(tn: int64): int64 {
+    if (tn < 0) { return 0; }
+    if (self.cg_nkind(tn) == CGN_METHOD_PTR) { return 1; }
+    if (self.cg_nkind(tn) == 60 && self.cg_nslen(tn) > 0) { return self.cg_isMethodType(self.cg_nsval(tn), self.cg_nslen(tn)); }
+    return 0;
+  }
+
+  // #4038: Kiste {Name, Laenge} des Rueckgabetyps eines method-Typknotens, 0 = keiner.
+  fn cg_methodRetName(tn: int64): int64 {
+    if (self.cg_istMethodTypKnoten(tn) == 0) { return 0; }
+    var np: int64 := 0;
+    var nl: int64 := 0;
+    if (self.cg_nkind(tn) == CGN_METHOD_PTR) {
+      var r: int64 := self.cg_nc1(tn);
+      if (r >= 0 && self.cg_nkind(r) == 60) { np := self.cg_nsval(r) as int64; nl := self.cg_nslen(r); }
+    } else {
+      var i: int64 := self.cg_findMethodAlias(self.cg_nsval(tn), self.cg_nslen(tn));
+      np := peek64(self.methodAliasList + i * 32 + 16);
+      nl := peek64(self.methodAliasList + i * 32 + 24);
+    }
+    if (np == 0) { return 0; }
+    var box: int64 := alloc(16);
+    poke64(box, np);
+    poke64(box + 8, nl);
+    return box;
+  }
+
+  // Art eines Rueckgabetypnamens wie cg_fnPtrRetArt: 1 Gleitkomma, 2 bool, 0 sonst.
+  fn cg_retNameArt(box: int64): int64 {
+    if (box == 0) { return 0; }
+    var np: pchar := peek64(box) as pchar;
+    var nl: int64 := peek64(box + 8);
+    if (self.cg_isFloatTypeName(np, nl) != 0) { return 1; }
+    if (self.cg_seq(np, nl, "bool"c, 4) != 0) { return 2; }
+    return 0;
+  }
+
+  // #4038: Local mit method-Typ: Rueckgabeart und Struct-Groesse an denselben Plaetzen
+  // wie beim `fn(...)`-Typ, damit Aufruf, Kopie und Erfassung sie finden.
+  fn cg_merkeMethodTyp(li: int64, tn: int64) {
+    if (self.cg_istMethodTypKnoten(tn) == 0) { return; }
+    if (self.cg_nkind(tn) == CGN_METHOD_PTR) {
+      if (self.cg_isMethodType("__lyx_method"c, 12) == 0) { self.cg_registerMethodAlias("__lyx_method"c, 12, 0 - 1); }
+      self.cg_setLocalType(li, "__lyx_method"c, 12);
+    }
+    var box: int64 := self.cg_methodRetName(tn);
+    if (box == 0) { return; }
+    poke8(self.localFnPtrF64 + li, self.cg_retNameArt(box));
+    poke64(self.localFnRetStruct + li * 8, self.cg_nameRetStructBytes(peek64(box) as pchar, peek64(box + 8)));
+    free(box, 16);
+  }
+
+  // #4038: dasselbe fuer `var u := o.M` ohne Typangabe -- die Methode selbst sagt es.
+  fn cg_merkeMethodRef(li: int64, expr: int64) {
+    var ci: int64 := self.cg_objClassIdx(self.cg_nc0(expr));
+    if (ci < 0) { return; }
+    var mName: pchar := self.cg_nsval(expr);
+    var mLen: int64 := self.cg_nslen(expr);
+    var own: int64 := self.cg_findMethodOwner(ci, mName, mLen);
+    if (own >= 0) { ci := own; }
+    var lc: int64 := alloc(8);
+    var mm: int64 := self.cg_buildMethodMangled(ci, mName, mLen, lc);
+    var ml: int64 := peek64(lc);
+    free(lc, 8);
+    var art: int64 := 0;
+    if (self.cg_isF64Func(mm as pchar, ml) != 0) { art := 1; }
+    else if (self.cg_funcRetTypeIs(mm as pchar, ml, "bool"c, 4) != 0) { art := 2; }
+    poke8(self.localFnPtrF64 + li, art);
+    poke64(self.localFnRetStruct + li * 8, self.cg_fnRetStructBytes(mm as pchar, ml));
+    self.cg_trackTempBuf(mm, ml + 1);
+  }
+
   // Stack-Argumente nach einem Aufruf wieder abräumen.
   //
   // Ab dem 7. Slot passen Argumente nicht mehr in Register und werden nach der
@@ -9312,12 +9477,7 @@ pub type Codegen = class {
   }
 
   fn cg_isMethodType(name: pchar, nameLen: int64): int64 {
-    var i: int64 := 0;
-    while (i < self.methodAliasCount) {
-      var base: int64 := self.methodAliasList + i * 16;
-      if (self.cg_seq(peek64(base) as pchar, peek64(base + 8), name, nameLen) != 0) { return 1; }
-      i += 1;
-    }
+    if (self.cg_findMethodAlias(name, nameLen) >= 0) { return 1; }
     return 0;
   }
   // Pre-pass: alle `type X = method(...)`-Aliase registrieren (iv-Bit1 + c0=NK_METHOD_PTR).
@@ -9327,7 +9487,7 @@ pub type Codegen = class {
       if (self.cg_nkind(cur) == CGN_TYPE_DECL && (self.cg_nival(cur) & 2) != 0) {
         var body: int64 := self.cg_nc0(cur);
         if (body >= 0 && self.cg_nkind(body) == CGN_METHOD_PTR) {
-          self.cg_registerMethodAlias(self.cg_nsval(cur), self.cg_nslen(cur));
+          self.cg_registerMethodAlias(self.cg_nsval(cur), self.cg_nslen(cur), self.cg_nc1(body));
         } else if (body >= 0 && self.cg_nkind(body) == CGN_FN_PTR_NODE) {
           self.cg_registerFnAliasR(self.cg_nsval(cur), self.cg_nslen(cur),
                                    self.cg_nc1(body));   // #1595: Rueckgabetyp
@@ -9771,6 +9931,7 @@ pub type Codegen = class {
   // #3790: Name des Rueckgabetyps eines Funktionsfelds. Die Groesse wird erst beim
   // Aufruf bestimmt: beim Layout-Bau kann die Struct noch ohne Layout sein (0).
   fn cg_fnPtrRetName(typeNode: int64): int64 {
+    if (self.cg_istMethodTypKnoten(typeNode) != 0) { return self.cg_methodRetName(typeNode); }   // #4038
     if (typeNode < 0 || self.cg_nkind(typeNode) != CGN_FN_PTR_NODE) { return 0; }
     var r: int64 := self.cg_nc1(typeNode);
     if (r < 0 || self.cg_nkind(r) != 60) { return 0; }
@@ -10651,6 +10812,7 @@ pub type Codegen = class {
           }
         }
         if (mCls < 0) { return 0; }
+        if (self.cg_findField(mCls, fp, fl) >= 0) { return self.cg_feldRetArtIst(mCls, fp, fl, 1); }   // #4038
         var mOwn: int64 := self.cg_findMethodOwner(mCls, fp, fl);
         if (mOwn >= 0) { mCls := mOwn; }
         var mlcb: int64 := alloc(8);
@@ -14539,6 +14701,22 @@ pub type Codegen = class {
     return 0;
   }
 
+  // #4038: Art (1 Gleitkomma, 2 bool) des Rueckgabetyps eines Funktions-/method-Felds.
+  fn cg_feldRetArtIst(classIdx: int64, fieldName: pchar, fieldLen: int64, art: int64): int64 {
+    var cb: int64 := self.classLayouts + classIdx * CG_CLASS_SZ;
+    var flds: int64 := peek64(cb + CG_CLASS_OFF_FIELDSPTR);
+    var i: int64 := 0;
+    while (i < peek64(cb + CG_CLASS_OFF_FIELDCNT)) {
+      var fb: int64 := flds + i * CG_CFIELD_SZ;
+      if (self.cg_seq(peek64(fb) as pchar, peek64(fb + CG_CFIELD_OFF_FIELDLEN), fieldName, fieldLen) != 0) {
+        if (self.cg_retNameArt(peek64(fb + CG_CFIELD_OFF_RETSTRUCT)) == art) { return 1; }
+        return 0;
+      }
+      i += 1;
+    }
+    return 0;
+  }
+
   // #1106: Ist `expr` eine ungerufene Methoden-Referenz `obj.Method`?
   //
   // Die Unterscheidung, auf die es ankommt: `obj.name` ist entweder ein FELD
@@ -14713,6 +14891,13 @@ pub type Codegen = class {
       if (ltp == 0 as pchar || ltl <= 0) { return 0; }
       return self.cg_isMethodType(ltp, ltl);
     }
+    var oi: int64 := self.cg_capOuterIdx(self.cg_nsval(ni), self.cg_nslen(ni));   // #4038
+    if (oi >= 0) {
+      var otb: int64 := self.localTypes + oi * CG_LOCTYPE_SZ;
+      var otl: int64 := peek64(otb + CG_LOCTYPE_OFF_LEN);
+      if (peek64(otb) == 0 || otl <= 0) { return 0; }
+      return self.cg_isMethodType(peek64(otb) as pchar, otl);
+    }
     var g: int64 := self.cg_findGlobalIdx(self.cg_nsval(ni), self.cg_nslen(ni));
     if (g >= 0 && peek8(self.globalIsFnPtr + g) == 2) { return 1; }
     return 0;
@@ -14727,6 +14912,29 @@ pub type Codegen = class {
     // ihn auszupacken brach mit der #2133-Meldung ab.
     if (self.cg_istSatzWert(rhs) != 0) { self.satzKontext := 1; }
     self.cg_genExpr(rhs);
+    // #4038: `var u := o.M; u := plus` -- eine blanke Adresse braucht den Satz {Code, 0}.
+    if (self.cg_istBlankeFunktion(rhs) != 0) { self.cg_emitSatzEinpacken(); }
+  }
+
+  // #4038: liefert der Ausdruck nachweislich eine blanke Codeadresse?
+  fn cg_istBlankeFunktion(ni: int64): int64 {
+    if (ni < 0) { return 0; }
+    if (self.cg_nkind(ni) == CGN_CLOSURE) {
+      if (self.cg_closureCaptures(ni) > 0) { return 0; }
+      return 1;
+    }
+    if (self.cg_nkind(ni) != CGN_IDENT) { return 0; }
+    var idx: int64 := self.cg_findLocalIdx(self.cg_nsval(ni), self.cg_nslen(ni));
+    if (idx >= 0) {
+      if (peek8(self.localIsFnPtr + idx) == 1) { return 1; }
+      return 0;
+    }
+    var g: int64 := self.cg_findGlobalIdx(self.cg_nsval(ni), self.cg_nslen(ni));
+    if (g >= 0) {
+      if (peek8(self.globalIsFnPtr + g) == 1) { return 1; }
+      return 0;
+    }
+    return self.cg_isDeclaredFunc(self.cg_nsval(ni), self.cg_nslen(ni));
   }
 
   // #3895: VMT-Platz von `name` in der Klasse ci, -1 = statisch gebunden (auch ein Platz, den
@@ -21169,6 +21377,7 @@ pub type Codegen = class {
       }
       self.cg_markArrayParam(self.localCount - 1, ptypeNode);   // #1115
       self.cg_markMapStrKey(self.localCount - 1, ptypeNode);            // #1291
+      self.cg_merkeMethodTyp(self.localCount - 1, ptypeNode);   // #4038
       // #1003: inline geschriebener fn-Zeigertyp als Parameter
       if (ptypeNode >= 0 && self.cg_nkind(ptypeNode) == CGN_FN_PTR_NODE) {
         poke8(self.localIsFnPtr + self.localCount - 1, self.cg_fnTypArt(ptypeNode));
@@ -22998,6 +23207,7 @@ pub type Codegen = class {
         if (cptype >= 0 && self.cg_nkind(cptype) == 60) {
           self.cg_setLocalType(self.localCount - 1, self.cg_nsval(cptype), self.cg_nslen(cptype));
         }
+        self.cg_merkeMethodTyp(self.localCount - 1, cptype);   // #4038
         if (cptype >= 0 && self.cg_nkind(cptype) == CGN_FN_PTR_NODE) {
           poke8(self.localIsFnPtr + self.localCount - 1, self.cg_fnTypArt(cptype));
           poke8(self.localFnPtrF64 + self.localCount - 1, self.cg_fnPtrRetArt(cptype));   // #3233
@@ -26103,6 +26313,13 @@ pub type Codegen = class {
         // #4027: Modulvariable vom method-Typ -- dieselbe Folge wie der Aufruf
         // eines method-Felds oben: self = [p+8], Ziel = [p].
         if (gfIdx >= 0 && peek8(self.globalIsFnPtr + gfIdx) == 2) {
+          // #4038: mit Struct-Rueckgabe liegt der Zielzeiger vor self -- derselbe
+          // Weg wie beim Local (cg_genFnWertRuf, Art 2).
+          if (peek64(self.globalFnRetStruct + gfIdx * 8) > 0) {
+            var gmId: int64 := self.cg_synKnoten(CGN_IDENT, 0 - 1, 0 - 1, (fname as int64) - (self.pSrc as int64), fnlen);
+            self.cg_genPlatzRuf(gmId, argNode, peek64(self.globalFnRetStruct + gfIdx * 8));
+            return;
+          }
           var gmN: int64 := self.cg_argAnzahl(argNode);
           var gmArgc: int64 := self.cg_indirektArgs(argNode, 5, 0);
           self.cg_loadRaxGlobal(self.cg_findGlobal(fname, fnlen));    // rax = p
@@ -26185,6 +26402,12 @@ pub type Codegen = class {
           // B2: fat-call. Feld = Pointer auf heap-{code,data}. self=data→rdi (wie Methode),
           // explizite Args→rsi,rdx,... call code. argNode = cg_nc1 (isMethod==1).
           // #2084: self (data) in rdi, explizite Argumente in fuenf Registern, Rest Stapel.
+          var mcSret: int64 := self.cg_feldRetStructBytes(fpClassIdx, fname, fnlen);   // #4038
+          if (mcSret > 0) {
+            var mfeld: int64 := self.cg_synKnoten(CGN_FIELD, fpObj, 0 - 1, (fname as int64) - (self.pSrc as int64), fnlen);
+            self.cg_genPlatzRuf(mfeld, argNode, mcSret);
+            return;
+          }
           var mcN: int64 := self.cg_argAnzahl(argNode);
           var mcArgc: int64 := self.cg_indirektArgs(argNode, 5, 0);
           self.cg_genExpr(fpObj);                                     // rax = obj
@@ -26320,6 +26543,21 @@ pub type Codegen = class {
       while (ci < 32) {
         if (self.cg_findDefault(fname, fnlen, ci + CG_CL_MARKE) >= 0) { clImport := 1; }
         ci += 1;
+      }
+    }
+    // #4038: sema sieht die Parameter importierter Funktionen nicht.
+    if (clZiel < 0 && isMethod == 0) {
+      var fzA: int64 := argNode;
+      var fzI: int64 := 0;
+      while (fzA >= 0) {
+        if (self.cg_findDefault(fname, fnlen, fzI + CG_FNZ_MARKE) >= 0
+            && (self.cg_identIstMethodTyp(fzA) != 0 || self.cg_isMethodRefExpr(fzA) != 0)) {
+          EPrintStrLn("codegen error: Methodenzeiger als Argument eines `fn(...)`-Parameters (#4027)"c);
+          EPrintStrLn("  Ein `fn(...)`-Typ traegt nur eine Adresse, nicht den Empfaenger."c);
+          exit(1);
+        }
+        fzA := self.cg_nnext(fzA);
+        fzI += 1;
       }
     }
     cur := argNode;
@@ -31172,6 +31410,7 @@ pub type Codegen = class {
       var litI: int64 := self.cg_nc1(ni);
       if (typeNode < 0 && litI >= 0 && self.cg_nkind(litI) == 100 && self.cg_nc0(litI) >= 0
           && self.cg_nkind(self.cg_nc0(litI)) == CGN_LIT_STR) { poke8(self.localMapArt + localIdx, 2); }
+      self.cg_merkeMethodTyp(localIdx, typeNode);   // #4038
       // #1003: inline geschriebener fn-Zeigertyp — hat keinen Namen, den die
       // fnAlias-Liste tragen koennte, also am Local selbst vermerken.
       if (typeNode >= 0 && self.cg_nkind(typeNode) == CGN_FN_PTR_NODE) {
@@ -31209,15 +31448,17 @@ pub type Codegen = class {
       }
       if (typeNode < 0 && vdInit >= 0) {
         if (self.cg_closureCaptures(vdInit) > 0) { vdSatz := 1; }
-        else if (self.cg_istSatzWert(vdInit) != 0) { vdSatz := 2; }
-        // #1172: Methodenreferenz — ein Satz {Code, self}, dieselbe Form.
-        else if (self.cg_isMethodRefExpr(vdInit) != 0) { vdSatz := 1; }
+        else if (self.cg_isMethodRefExpr(vdInit) == 0 && self.cg_istSatzWert(vdInit) != 0) { vdSatz := 2; }
         // #4027: `var z := m` mit `m: TM` -- z bekommt den method-Typ (sonst galt es
         // als blanke Adresse, SIGSEGV); als Satz-Local packte jede Weitergabe an ein
         // TM-Ziel es aus.
-        if (vdSatz == 0 && self.cg_identIstMethodTyp(vdInit) != 0) {
-          if (self.cg_isMethodType("__lyx_method"c, 12) == 0) { self.cg_registerMethodAlias("__lyx_method"c, 12); }
+        // #4038: `var u := o.M` ebenso (#1172 legte ein Satz-Local an, das jede
+        // Weitergabe an ein TM-Ziel mit #2133 auspackte).
+        if (vdSatz == 0 && (self.cg_identIstMethodTyp(vdInit) != 0 || self.cg_isMethodRefExpr(vdInit) != 0
+            || self.cg_callMethodEintrag(vdInit) != 0)) {
+          if (self.cg_isMethodType("__lyx_method"c, 12) == 0) { self.cg_registerMethodAlias("__lyx_method"c, 12, 0 - 1); }
           self.cg_setLocalType(localIdx, "__lyx_method"c, 12);
+          if (self.cg_isMethodRefExpr(vdInit) != 0) { self.cg_merkeMethodRef(localIdx, vdInit); }
         } else if (vdSatz != 0) {
           poke8(self.localIsFnPtr + localIdx, 2);
           self.satzLocalJe := 1;
@@ -31247,6 +31488,12 @@ pub type Codegen = class {
             poke8(self.localFnPtrF64 + localIdx, peek8(self.localFnPtrF64 + vdSrc));
             poke8(self.localFnRetSatz + localIdx, peek8(self.localFnRetSatz + vdSrc));   // #2143
             poke64(self.localFnRetStruct + localIdx * 8, peek64(self.localFnRetStruct + vdSrc * 8));   // #3603
+          } else if (vdSrc < 0 && self.cg_findGlobalIdx(self.cg_nsval(vdInit), self.cg_nslen(vdInit)) >= 0) {
+            var vdG: int64 := self.cg_findGlobalIdx(self.cg_nsval(vdInit), self.cg_nslen(vdInit));   // #4038
+            if (peek8(self.globalIsFnPtr + vdG) == 2) {
+              poke8(self.localFnPtrF64 + localIdx, peek8(self.globalFnPtrF64 + vdG));
+              poke64(self.localFnRetStruct + localIdx * 8, peek64(self.globalFnRetStruct + vdG * 8));
+            }
           } else if (vdSrc < 0 && self.cg_isDeclaredFunc(self.cg_nsval(vdInit), self.cg_nslen(vdInit)) != 0) {
             // #3603: `var h := mk` -- der Name ist eine benannte Funktion; ihr
             // Struct-Rueckgabewert steht in der Funktionsregistry.
@@ -31258,6 +31505,14 @@ pub type Codegen = class {
           // dessen Aufruf wieder einen liefert (`var d1 := dreifach(3)`)?
           poke8(self.localFnRetSatz + localIdx, self.cg_callErgebnisTiefe(vdInit));
           poke64(self.localFnRetStruct + localIdx * 8, self.cg_callErgebnisStruct(vdInit));   // #3603
+        }
+      }
+      // #4038: `var z := gib(b)` -- gib liefert einen method-Wert.
+      if (typeNode < 0 && vdInit >= 0 && self.cg_callMethodEintrag(vdInit) != 0) {
+        var vdBox: int64 := peek64(self.cg_callMethodEintrag(vdInit) + 8);
+        if (vdBox != 0) {
+          poke8(self.localFnPtrF64 + localIdx, self.cg_retNameArt(vdBox));
+          poke64(self.localFnRetStruct + localIdx * 8, self.cg_nameRetStructBytes(peek64(vdBox) as pchar, peek64(vdBox + 8)));
         }
       }
       // #1355: `var a := new int64[4];` OHNE Typangabe. Der Wert IST ein Array
@@ -33411,6 +33666,7 @@ pub type Codegen = class {
       }
       self.cg_markArrayParam(self.localCount - 1, ptypeNode);   // #1115
       self.cg_markMapStrKey(self.localCount - 1, ptypeNode);            // #1291
+      self.cg_merkeMethodTyp(self.localCount - 1, ptypeNode);   // #4038
       // #1003: inline geschriebener fn-Zeigertyp als Parameter
       if (ptypeNode >= 0 && self.cg_nkind(ptypeNode) == CGN_FN_PTR_NODE) {
         poke8(self.localIsFnPtr + self.localCount - 1, self.cg_fnTypArt(ptypeNode));
@@ -40880,6 +41136,7 @@ pub type Codegen = class {
       }
       self.cg_markArrayParam(self.localCount - 1, ptypeNode);   // #1115
       self.cg_markMapStrKey(self.localCount - 1, ptypeNode);            // #1291
+      self.cg_merkeMethodTyp(self.localCount - 1, ptypeNode);   // #4038
       // #1003: inline geschriebener fn-Zeigertyp als Parameter
       if (ptypeNode >= 0 && self.cg_nkind(ptypeNode) == CGN_FN_PTR_NODE) {
         poke8(self.localIsFnPtr + self.localCount - 1, self.cg_fnTypArt(ptypeNode));
@@ -45603,7 +45860,7 @@ pub type Codegen = class {
     self.lnCap := 16; self.lnTab := alloc(self.lnCap * 32); self.lnAnz := 0; self.lnLetzt := 0;   // #2175
     self.lbHx := self.cg_hxNeu(1024); self.coHx := self.cg_hxNeu(256); self.frHx := self.cg_hxNeu(256);
     self.tlCap := 16; self.tlTab := alloc(self.tlCap * 48); self.tlAnz := 0; self.tlLetzt := 0;
-    self.methodAliasList  := alloc(self.methodAliasCap * 16);
+    self.methodAliasList  := alloc(self.methodAliasCap * 32);
     self.methodAliasCount := 0;
     self.fnAliasCap   := 64;
     self.fnAliasList  := alloc(self.fnAliasCap * CG_FNALIAS_SZ);
