@@ -159,7 +159,10 @@ fn lookupUrl(): pchar {
     return _b64LookupUrl as pchar;
 }
 
-fn decodeWithLookup(input: pchar, output: pchar, max_output_len: int64, lookup: pchar): int64 {
+// #3984: streng nach RFC 4648. '=' nur als bis zu zwei Zeichen am Ende, nichts
+// dahinter, keine Leerraeume. Standard: Laenge ein Vielfaches von 4.
+// URL-safe: zusaetzlich ohne Auffuellung (Rest 2 oder 3; Rest 1 ist nie gueltig).
+fn decodeWithLookup(input: pchar, output: pchar, max_output_len: int64, lookup: pchar, ohnePolster: bool): int64 {
     var input_len: int64 := StrLen(input);   // #2228: statt eigener Zaehlschleife
 
     if (input_len == 0) {
@@ -170,62 +173,33 @@ fn decodeWithLookup(input: pchar, output: pchar, max_output_len: int64, lookup: 
         return 0;
     }
 
+    var n: int64 := input_len;               // Zahl der Datenzeichen
+    while (n > 0 && input_len - n < 2 && StrCharAt(input, n - 1) == 61) { n -= 1; }
+    if (input_len % 4 != 0 && (!ohnePolster || n != input_len)) { return BASE64_INVALID; }
+    if (n % 4 == 1) { return BASE64_INVALID; }
+
     var out_pos: int64 := 0;
+    var bits: int64 := 0;                    // angesammelte Bits
+    var zahl: int64 := 0;                    // davon noch nicht ausgegeben
     var j: int64 := 0;
-
-    while (j + 4 <= input_len) {
-        var c0: int64 := StrCharAt(input, j);
-        var c1: int64 := StrCharAt(input, j + 1);
-        var c2: int64 := StrCharAt(input, j + 2);
-        var c3: int64 := StrCharAt(input, j + 3);
-
-        if (c0 == 61) { break; }
-
-        // Die Tabelle ist 128 Byte gross. Ein Zeichen darueber (jedes Byte mit
-        // gesetztem oberstem Bit, also alles ausserhalb von ASCII) las bisher
-        // HINTER der Tabelle und entschied ueber fremden Speicher, ob die
-        // Eingabe gueltig ist. Im Issue nicht genannt, aber derselbe Weg.
-        if (c0 > 127 || c1 > 127 || c2 > 127 || c3 > 127) { return BASE64_INVALID; }
-
-        var v0: int64 := StrCharAt(lookup, c0);
-        var v1: int64 := 0;
-        var v2: int64 := 0;
-        var v3: int64 := 0;
-
-        if (c1 != 61) { v1 := StrCharAt(lookup, c1); }
-        if (c2 != 61) { v2 := StrCharAt(lookup, c2); }
-        if (c3 != 61) { v3 := StrCharAt(lookup, c3); }
-
-        // #1407: Geprueft wird jetzt gegen die Obergrenze der gueltigen Werte
-        // (0..63) statt auf ein negatives Vorzeichen, das StrCharAt nie
-        // liefert. Vorher rechnete der Dekoder mit 255 weiter und meldete
-        // Erfolg mit Datenmuell.
-        if (v0 > 63) { return BASE64_INVALID; }
-        if (c1 != 61 && v1 > 63) { return BASE64_INVALID; }
-        if (c2 != 61 && v2 > 63) { return BASE64_INVALID; }
-        if (c3 != 61 && v3 > 63) { return BASE64_INVALID; }
-
-        // #1406: max_output_len wurde durchgereicht und nirgends ausgewertet.
-        // Jeder Block schreibt bis zu drei Bytes; geprueft wird VOR dem
-        // Schreiben, einzeln, damit auch der letzte unvollstaendige Block
-        // nicht ein Byte zu weit geht.
-        if (out_pos >= max_output_len) { return BASE64_OVERFLOW; }
-        var b0: int64 := (v0 << 2) | ((v1 >> 4) & 3);
-        StrSetChar(output, out_pos, b0); out_pos := out_pos + 1;
-
-        if (c2 != 61) {
+    while (j < n) {
+        var c: int64 := StrCharAt(input, j);
+        // Die Tabelle ist 128 Byte gross; ein Zeichen darueber laese dahinter.
+        if (c > 127) { return BASE64_INVALID; }
+        // #1407: gegen die Obergrenze pruefen, StrCharAt ist vorzeichenlos.
+        // Ein '=' mitten in den Daten faellt hier ebenfalls durch.
+        var v: int64 := StrCharAt(lookup, c);
+        if (v > 63) { return BASE64_INVALID; }
+        bits := ((bits << 6) | v) & 0xFFFF;
+        zahl += 6;
+        if (zahl >= 8) {
+            zahl -= 8;
+            // #1406: VOR dem Schreiben pruefen.
             if (out_pos >= max_output_len) { return BASE64_OVERFLOW; }
-            var b1: int64 := ((v1 & 15) << 4) | ((v2 >> 2) & 15);
-            StrSetChar(output, out_pos, b1); out_pos := out_pos + 1;
+            StrSetChar(output, out_pos, (bits >> zahl) & 0xFF);
+            out_pos := out_pos + 1;
         }
-
-        if (c3 != 61) {
-            if (out_pos >= max_output_len) { return BASE64_OVERFLOW; }
-            var b2: int64 := ((v2 & 3) << 6) | v3;
-            StrSetChar(output, out_pos, b2); out_pos := out_pos + 1;
-        }
-
-        j += 4;
+        j += 1;
     }
 
     return out_pos;
@@ -233,20 +207,21 @@ fn decodeWithLookup(input: pchar, output: pchar, max_output_len: int64, lookup: 
 
 // Decode a Base64 string
 // Rueckgabe: Zahl der geschriebenen Bytes, BASE64_INVALID (-1) bei ungueltiger
-// Eingabe, BASE64_OVERFLOW (-2) wenn das Ergebnis nicht in max_output_len
-// passt. DecodedLen(Eingabelaenge) liefert die noetige Puffergroesse.
+// Eingabe (auch Zeilenumbrueche: MIME-Eingaben vorher bereinigen),
+// BASE64_OVERFLOW (-2) wenn das Ergebnis nicht in max_output_len passt.
+// DecodedLen(Eingabelaenge) liefert die noetige Puffergroesse.
 pub fn Decode(input: pchar, output: pchar, max_output_len: int64): int64 {
-    return decodeWithLookup(input, output, max_output_len, lookupStd());
+    return decodeWithLookup(input, output, max_output_len, lookupStd(), false);
 }
 
-// Decode URL-safe Base64
+// Decode URL-safe Base64, mit oder ohne Auffuellung
 pub fn DecodeUrlSafe(input: pchar, output: pchar, max_output_len: int64): int64 {
-    return decodeWithLookup(input, output, max_output_len, lookupUrl());
+    return decodeWithLookup(input, output, max_output_len, lookupUrl(), true);
 }
 
 // Get maximum decoded length for given input length
 pub fn DecodedLen(input_len: int64): int64 {
-    var blocks: int64 := input_len / 4;
+    var blocks: int64 := (input_len + 3) / 4;
     var result: int64 := blocks * 3;
     return result;
 }
