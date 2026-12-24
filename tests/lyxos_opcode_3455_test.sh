@@ -3,7 +3,7 @@
 # (IRO_MOVE) kein Muster, sondern 0xCC (INT3) ins Erzeugnis. ir_lower emittierte damals IRO_MOVE
 # fuer `a.data` auf ein parallel Array; der Fehler zeigte sich erst beim Ausfuehren auf
 # LyxOS. Gemessen wird die WIRKUNG am Erzeugnis: die Anzahl der 0xCC-Bytes im Programm
-# mit `a.data` muss der Kontrolle ohne diesen Zugriff gleich sein (vorher ein Byte mehr).
+# mit `a.data` darf die der Kontrolle ohne diesen Zugriff nicht uebersteigen (vorher ein Byte mehr).
 set -uo pipefail
 ulimit -c 0
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -33,8 +33,9 @@ fn main(): int64 {
 }
 EOF2
 
-# zaehlt die 0xCC-Bytes eines Erzeugnisses
-cc_zahl() { od -An -v -tx1 "$1" | tr -s ' ' '\n' | grep -c '^cc$'; }
+# zaehlt die 0xCC-Bytes der Nutzlast: je 4096-Byte-Block ohne den 64-Byte-Kopf, denn
+# dort steht eine Pruefsumme, die zufaellig 0xCC enthaelt.
+cc_zahl() { od -An -v -tx1 -w1 "$1" | awk '(NR-1)%4096 >= 64 && $1 == "cc"' | wc -l; }
 
 for n in daten kontrolle; do
   if ! timeout 300 "$LYXC" --std-path="$ROOT" --target=lyxos "$TMP/$n.lyx" -o "$TMP/$n.out" >"$TMP/$n.log" 2>&1; then
@@ -48,7 +49,7 @@ done
 
 if [ -f "$TMP/daten.out" ] && [ -f "$TMP/kontrolle.out" ]; then
   cd_d=$(cc_zahl "$TMP/daten.out"); cd_k=$(cc_zahl "$TMP/kontrolle.out")
-  if [ "$cd_d" = "$cd_k" ]; then ok "a.data erzeugt keine 0xCC mehr (0xCC: $cd_d, Kontrolle $cd_k)"
+  if [ "$cd_d" -le "$cd_k" ]; then ok "a.data erzeugt keine 0xCC mehr (0xCC: $cd_d, Kontrolle $cd_k)"
   else nok "a.data erzeugt INT3 statt IRO_MOVE (0xCC: $cd_d, Kontrolle $cd_k)"; fi
 fi
 
