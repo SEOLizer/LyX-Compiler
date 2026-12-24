@@ -17,4 +17,12 @@ fn main(): int64 {
   PrintStr("\n"); return 0;
 }' "4 4 0 0 0 0 0 0 2 2 "
 
+aus "StrSubstring mit negativer Anzahl schreibt nicht vor das Ziel" 'import std.alloc;
+import std.string;
+fn main(): int64 {
+  var b: int64 := alloc(32); poke8(b + 7, 88);
+  StrSubstring((b + 8) as pchar, "hello"c, 1, -1);
+  PrintInt(peek8(b + 7)); PrintInt(peek8(b + 8)); PrintStr("\n"); return 0;
+}' "880"
+
 ende
