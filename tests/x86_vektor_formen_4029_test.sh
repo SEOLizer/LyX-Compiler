@@ -54,6 +54,9 @@ for t in ("int16", "uint16", "int32", "uint32"):
 formen["int32madin"] = ("", "int32", F("c[i] := a[i] * b[i] + c[i];"))
 for t in ("int8", "uint8", "int16", "uint16", "int32", "uint32"):
     formen[t + "sum"] = ("", t, "var u: int64 := 5; " + F("u := u + a[i];") + " s := u as f64;")
+for t in ("int8", "uint8", "int16", "int32", "int64", "uint64"):
+    formen[t + "fneg"] = ("", t, F("c[i] := -3;"))
+    formen[t + "fvar"] = ("", t, "var w: int64 := n * 1234567 - 9876543210; " + F("c[i] := w;"))
 out = "import std.io;\n"
 main = []
 for name, (ann, t, loop) in formen.items():
@@ -116,7 +119,7 @@ import sys
 z = open(sys.argv[1]).read().split("\n")
 z = [l for l in z if l]
 print(" ".join(sorted({z[i].split()[0] for i in range(0, len(z) - 1, 2) if z[i] != z[i+1]})), len(z))' "$T/x.txt")"
-  [ $rc = 0 ] && [ "$abw" = " 7216" ] && ok "Werte: 88 Formen x 41 Laengen bitgleich zur skalaren Fassung" || no "Werte" "rc=$rc $abw"
+  [ $rc = 0 ] && [ "$abw" = " 8200" ] && ok "Werte: 100 Formen x 41 Laengen bitgleich zur skalaren Fassung" || no "Werte" "rc=$rc $abw"
 else no "uebersetzt nicht" "$(grep -v '^ ' "$T/c.log" | tail -5)"; fi
 
 if "$LYXC" --std-path="$ROOT" -O2 --emit=obj "$T/e.lyx" -o "$T/e.o" > /dev/null 2>&1; then
@@ -126,7 +129,7 @@ if "$LYXC" --std-path="$ROOT" -O2 --emit=obj "$T/e.lyx" -o "$T/e.o" > /dev/null 
   for p in f32fma:mulpd f32fms:subpd f32sum:addpd f32dot:mulpd f32sdn:movhpd\|unpcklps f32down:divpd f32step:addpd \
            f64down:movhpd f64step:movhpd f64sdn:mulpd int8add:paddb uint8sub:psubb int16mul:pmullw int32add:paddd \
            uint32xor:pxor int64sub:psubq uint64add:paddq int16and:pand int8or:por glob:addpd glob:paddd bcon:mulpd bglob:mulpd \
-           int8copy:movdqu int16copy:movdqu int32copy:movdqu int64copy:movdqu int8fill:movdqu int16fill:punpcklqdq int32fill:movdqu int64fill:movdqu uint64fill:punpcklqdq int64sum:paddq uint64sum:paddq int32mul:pmuludq uint32mul:pmuludq int16mad:pmullw uint16msd:psubw int32mad:pmuludq int32msd:psubd uint32mad:paddd int8sum:pcmpgtb uint8sum:punpcklbw int16sum:pcmpgtw uint16sum:punpcklwd int32sum:pcmpgtd uint32sum:punpckldq; do
+           int8copy:movdqu int16copy:movdqu int32copy:movdqu int64copy:movdqu int8fill:movdqu int16fill:punpcklqdq int32fill:movdqu int64fill:movdqu uint64fill:punpcklqdq int64sum:paddq uint64sum:paddq int32mul:pmuludq uint32mul:pmuludq int16mad:pmullw uint16msd:psubw int32mad:pmuludq int32msd:psubd uint32mad:paddd int8sum:pcmpgtb uint8sum:punpcklbw int16sum:pcmpgtw uint16sum:punpcklwd int32sum:pcmpgtd uint32sum:punpckldq int8fneg:punpcklqdq uint8fvar:punpcklqdq int16fvar:punpcklqdq int32fneg:movdqu int32fvar:punpcklqdq int64fvar:punpcklqdq; do
     f=${p%%:*}; i=${p#*:}
     [ "$(hat e_$f "$i")" -gt 0 ] || miss="$miss e_$f($i)"
     [ "$(hat r_$f "$i")" = 0 ] || miss="$miss r_$f($i!)"
