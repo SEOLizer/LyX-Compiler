@@ -131,6 +131,14 @@ fn offen_matcharm(x: int64): int64 {
   if (m == 1) { r := x + q; } else { r := x * 1000; }
   return r;
 }
+// Direktive: ihre Kanten sind keine Knoten (Segfault im Vorlauf).
+fn direktive(x: int64): int64 {
+  @bounds_check(false);
+  var arr: int64[4];
+  arr[0] := 10;
+  if (arr[0] == 10) { return x + arr[0]; }
+  return 1;
+}
 fn main(): int64 {
   var h: int64 := 0; var x: int64 := 0;
   while (x < 9) {
@@ -138,6 +146,7 @@ fn main(): int64 {
     h := h * 31 + offen_zweig(x) + offen_schleife(x) * 3 + offen_nach_schleife(x) * 5 + offen_for(x) * 7 + offen_match(x) * 11;
     h := h * 31 + offen_defer_hilf(x) + offen_adr(x) * 3 + offen_name(x) * 5 + offen_schatten(x) * 7 + offen_param(x, x - 4) * 11;
     h := h * 31 + offen_matcharm(x);
+    h := h * 31 + direktive(x);
     x := x + 1;
   }
   PrintInt(h); PrintLn();
