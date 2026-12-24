@@ -240,6 +240,9 @@ und ohne Hook, Trap, die Ablage auf arm64, riscv64 (qemu), wasm32 (node) und lyx
 - **`move` und ein schreibender Signalbehandler:** `move` liest das Ziel nach dem Schreiben
   zurück. Schreibt ein Behandler dazwischen dasselbe Ziel, zählt das als Abweichung; mit
   `fault hard` endet das Programm (x86-64, mit und ohne `@redundant`, unter gdb gemessen).
+- **Structs auf arm-cm und xtensa ohne `base=`:** abgewiesen. Die Zelle hat dort 4 Byte, das
+  Layout rechnet mit 8. Lösungsweg: 8-Byte-Schritt auch ohne `base=`; dann belegt jede Region
+  ihre volle Größe im 8-KB-SRAM.
 - **Arrays auf arm-cm und xtensa:** Die Backends kennen keine Modul-Arrays, mit und ohne
   Region (`Opcode 87`).
 - **Lokale Variablen in rekursiven Funktionen und Methoden, lokale Aggregate:** Sie

@@ -91,5 +91,31 @@ weg zahl arm-cm4 'region A size=64 base=0xZZ' "durch 8 teilbare"
 printf 'region A size=64 base=0x10000000\nregion B size=64 base=0x10000020\n' > "$TMP/w.txt"
 weg ueberlapp arm-cm4 "$(cat "$TMP/w.txt")" "ueberlappen"
 
+# Zwei Structs hintereinander: mit base= unversehrt, ohne base= abgewiesen (4-Byte-Zellen).
+cat > st.lyx <<'LYX'
+type P = struct { a: int64; b: int64; c: int64; e: int64; };
+var s: P region CCM;
+var t: P region CCM;
+fn main(): int64 {
+  s.a := 1; s.b := 2; s.c := 3; s.e := 4;
+  t.a := 5; t.b := 6; t.c := 7; t.e := 8;
+  if (s.a*1000+s.b*100+s.c*10+s.e != 1234) { return 1; }
+  if (t.a*1000+t.b*100+t.c*10+t.e != 5678) { return 2; }
+  return 42;
+}
+LYX
+printf 'region CCM size=4096 base=0x10000000\n' > st.txt
+printf 'region CCM size=4096\n' > so.txt
+if [ -n "$QEMU_XTENSA" ]; then
+  if "$LYXC" --std-path="$ROOT" --speicherprofil=st.txt --target=esp32 st.lyx -o st.elf >cc 2>&1; then
+    python3 "$ROOT/tests/lib/xtensa_huelle.py" st.elf st.user 0x10000000 4096 >/dev/null
+    ( timeout 10 "$QEMU_XTENSA" ./st.user ) 2>/dev/null; rc=$?
+    [ $rc = 42 ] && ok "xtensa-zwei-structs" || no "xtensa-zwei-structs" "rc=$rc"
+  else no "xtensa-zwei-structs" "$(grep -i error cc | head -2)"; fi
+fi
+for t in arm-cm4 esp32; do
+  "$LYXC" --std-path="$ROOT" --speicherprofil=so.txt --target=$t st.lyx -o x >cc 2>&1 && no "struct-ohne-base-$t" "uebersetzt" || { grep -q "Region mit base=" cc && ok "struct-ohne-base-$t" || no "struct-ohne-base-$t" "$(head -c 160 cc)"; }
+done
+
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
