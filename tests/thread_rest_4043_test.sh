@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# #4043 -- Reste aus #4009/#4010:
+#   * arm64/riscv64: ein `extern fn free` des Programms fing auch die free-Rufe
+#     importierter Units ab ("free(): invalid size").
+#   * src/std/alloc.lyx ohne Schloss: zwei Threads bekamen denselben Block.
+#   * Windows: Fremdthreads (CreateThread) neben dem ungesperrten std.alloc-Pool.
+set -u
+cd "$(dirname "$0")/.."
+LYXC="${LYXC:-./lyxc}"
+_g="tests/lib/lyxc_guard.sh"; [ -f "$_g" ] && . "$_g"   # #1294
+. tests/lib/qemu.sh
+
+PASS=0; FAIL=0
+ok()  { echo "PASS $1"; PASS=$((PASS+1)); }
+nok() { echo "FAIL $1"; FAIL=$((FAIL+1)); }
+TMP="$(mktemp -d)" || exit 1
+trap 'rm -rf "$TMP"' EXIT
+ulimit -c 0
+
+mkdir -p "$TMP/q"
+cat > "$TMP/q/u.lyx" <<'LYX'
+unit q.u;
+import std.alloc;
+pub fn G(): int64 { var p: int64 := alloc(64); poke64(p, 1); free(p, 64); return 1; }
+LYX
+cat > "$TMP/frei.lyx" <<'LYX'
+import q.u;
+import std.scope;
+import std.rt;
+@cap(system.unsafe.format_string)
+extern fn free(p: int64): void link "libc.so.6";
+var s: int64 := 0;
+fn w(a: int64): int64 { var u: int64 := atomic_fetch_add(@s, G()); return 0; }
+fn main(): int64 {
+  var e: int64 := 0;
+  var i: int64 := 0;
+  while (i < 20) { scope e { spawn fn(): int64 { var u: int64 := atomic_fetch_add(@s, G()); return 0; }; } i := i + 1; }
+  var n: int64 := RtStartMit(1);
+  i := 0;
+  while (i < 100) { var h: int64 := RtSpawn(w as int64, i); RtJoin(h); RtAufgabeFreigeben(h); i := i + 1; }
+  PrintStr("s="); PrintInt(s); PrintLn("");
+  return 0;
+}
+LYX
+cat > "$TMP/arena.lyx" <<'LYX'
+import src.std.alloc;
+@cap(system.unsafe.format_string)
+extern fn pthread_create(t: int64, attr: int64, start: fn(int64): int64, arg: int64): int32 link "libc.so.6";
+@cap(system.unsafe.format_string)
+extern fn pthread_join(t: int64, ret: int64): int32 link "libc.so.6";
+var bad: int64 := 0;
+fn w(id: int64): int64 {
+  var i: int64 := 0;
+  while (i < 100000) {
+    var p: int64 := alloc(64);
+    poke64(p, id);
+    var k: int64 := 0; while (k < 20) { k := k + 1; }
+    if (peek64(p) != id) { var u: int64 := atomic_fetch_add(@bad, 1); }
+    i := i + 1;
+  }
+  return 0;
+}
+fn main(): int64 {
+  var t: int64 := alloc(64);
+  var i: int64 := 0;
+  while (i < 8) { if (pthread_create(t + i*8, 0, w, i + 1) as int64 != 0) { return 2; } i := i + 1; }
+  i := 0;
+  while (i < 8) { var r: int32 := pthread_join(peek64(t + i*8), 0); i := i + 1; }
+  PrintStr("corrupted="); PrintInt(bad); PrintLn("");
+  return 0;
+}
+LYX
+
+# lauf <name> <erwartete Ausgabe>
+lauf() {
+  local n="$1" soll="$2" ziel q z ist
+  for ziel in x86_64 arm64 riscv64; do
+    q=""; z=""
+    case "$ziel" in
+      arm64)   [ -n "$QEMU_ARM64" ] && [ -d /usr/aarch64-linux-gnu ] || { echo "SKIP $n $ziel"; continue; }
+               q="$QEMU_ARM64 -L /usr/aarch64-linux-gnu"; z="--target=arm64" ;;
+      riscv64) [ -n "$QEMU_RISCV64" ] && [ -d /usr/riscv64-linux-gnu ] || { echo "SKIP $n $ziel"; continue; }
+               q="$QEMU_RISCV64 -L /usr/riscv64-linux-gnu"; z="--target=riscv64" ;;
+    esac
+    if ! "$LYXC" --std-path=. -I"$TMP" $z "$TMP/$n.lyx" -o "$TMP/$n.$ziel" > "$TMP/$n.log" 2>&1; then
+      nok "$n $ziel uebersetzt nicht: $(grep -i error "$TMP/$n.log" | head -1)"; continue
+    fi
+    ist=$(timeout 120 $q "$TMP/$n.$ziel" 2>&1 | tr '\n' '|')
+    [ "$ist" = "$soll" ] && ok "$n $ziel: $soll" || nok "$n $ziel: '$ist' statt '$soll'"
+  done
+}
+lauf frei 's=120|'
+lauf arena 'corrupted=0|'
+
+if command -v wine >/dev/null 2>&1; then
+  cat > "$TMP/win.lyx" <<'LYX'
+import std.alloc;
+@cap(system.unsafe.format_string)
+extern fn CreateThread(a: int64, s: int64, f: fn(int64): int64, p: int64, fl: int64, id: int64): int64 link "kernel32.dll";
+@cap(system.unsafe.format_string)
+extern fn WaitForSingleObject(h: int64, ms: int64): int64 link "kernel32.dll";
+var bad: int64 := 0;
+fn w(id: int64): int64 {
+  var i: int64 := 0;
+  while (i < 100000) {
+    var p: int64 := alloc(64);
+    poke64(p, id);
+    var k: int64 := 0; while (k < 20) { k := k + 1; }
+    if (peek64(p) != id) { var u: int64 := atomic_fetch_add(@bad, 1); }
+    free(p, 64);
+    i := i + 1;
+  }
+  return 0;
+}
+fn main(): int64 {
+  var t: int64 := alloc(64);
+  var i: int64 := 0;
+  while (i < 8) { poke64(t + i*8, CreateThread(0, 0, w, i + 1, 0, 0)); i := i + 1; }
+  i := 0;
+  while (i < 8) { var r: int64 := WaitForSingleObject(peek64(t + i*8), 4294967295); i := i + 1; }
+  PrintStr("corrupted="); PrintInt(bad); PrintLn("");
+  return 0;
+}
+LYX
+  if "$LYXC" --std-path=. --target=win64 "$TMP/win.lyx" -o "$TMP/win.exe" > "$TMP/win.log" 2>&1; then
+    ist=$(cd "$TMP" && WINEDEBUG=-all timeout 180 wine win.exe 2>/dev/null | tr -d '\r\n')
+    [ "$ist" = corrupted=0 ] && ok "win64: CreateThread + alloc" || nok "win64: '$ist' statt corrupted=0"
+  else nok "win64 uebersetzt nicht: $(grep -i error "$TMP/win.log" | head -1)"; fi
+else echo "SKIP win64 (wine fehlt)"; fi
+
+echo "== $PASS PASS, $FAIL FAIL"
+[ "$FAIL" -eq 0 ]
