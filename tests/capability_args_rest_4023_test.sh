@@ -177,6 +177,10 @@ LYX
 meldet "extern fn: Angabe gemeldet" ex "nicht an extern fn"
 printf '@cap(system.ffi)\nextern fn zzz(a: int64): int64 link "libc.so.6";\n@capabilities([zzz.erfunden(x: 1)])\nextern fn yyy(a: int64): int64 link "libc.so.6";\nfn main(): int64 { return 0; }\n' > "$TMP/ef.lyx"
 comp ef && meldet "extern fn: Argument an unbekannter Capability gemeldet" ef "unbekannte Capability an extern fn"
+printf '@cap(system.ffi)\nextern fn zzz(a: int64): int64 link "libc.so.6";\nfn main(): int64 { return 0; }\n' > "$TMP/un.lyx"
+comp un && meldet "extern fn: unbekannter Name ohne Argument gewarnt" un "unbekannte Capability an extern fn"
+printf '@cap(system.env)\nextern fn zzz(a: int64): int64 link "libc.so.6";\nfn main(): int64 { return 0; }\n' > "$TMP/bk.lyx"
+comp bk && { grep -q "unbekannte Capability" "$TMP/bk.log" && nok "extern fn: bekannter Name gewarnt" || ok "extern fn: bekannter Name ohne Warnung"; }
 for d in 'fs.read(pfad: "/tmp")' 'system.time(foo: 1)'; do
   printf '@capabilities([%s])\nextern fn zzz(a: int64): int64 link "libc.so.6";\nfn main(): int64 { return 0; }\n' "$d" > "$TMP/eu.lyx"
   "$LYXC" --std-path="$ROOT" "$TMP/eu.lyx" -o "$TMP/eu" >"$TMP/eu.log" 2>&1
