@@ -92,6 +92,7 @@ printf 'region A size=64 base=0x10000000\nregion B size=64 base=0x10000020\n' > 
 weg ueberlapp arm-cm4 "$(cat "$TMP/w.txt")" "ueberlappen"
 
 # Zwei Structs hintereinander: mit base= unversehrt, ohne base= abgewiesen (4-Byte-Zellen).
+cd "$TMP" || exit 1
 cat > st.lyx <<'LYX'
 type P = struct { a: int64; b: int64; c: int64; e: int64; };
 var s: P region CCM;
