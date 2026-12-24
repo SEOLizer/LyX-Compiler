@@ -2210,6 +2210,8 @@ fn _irMethodVerteilen(l: IRLower, mcCName: pchar, mcCNameL: int64, mcLocal: int6
   return mcDest;
 }
 
+con IR_AL_CAP: int64 := 1024;   // #4034
+
 pub type IRLower = class {
   // Global function count workaround (since IRModule access is broken across S1/S2)
   // Initialized in init() method
@@ -2701,6 +2703,11 @@ pub type IRLower = class {
   //   modInitNoetig — 1, wenn irgendeine Unit einen Laufzeit-Anfangswert hat
   //   modInitBuf   — je 16 B: Zeiger auf den Namen der Unit-Funktion, Laenge
   irInitModus:   int64;
+  // #4034: ausgerichtete Modulvariablen (Paare Platz, N) -- --compile-unit
+  // schreibt sie in den .lyu-Anhang, damit sie das Anhaengen ueberstehen.
+  irAlTab:       int64;
+  irAlN:         int64;
+  irAlMax:       int64;
   modInitNoetig: int64;
   modInitBuf:    int64;
   modInitN:      int64;
@@ -2906,6 +2913,9 @@ self.irAliasRuf := 0;
     self.pendingGenBuf   := alloc(16 * PENDING_REC_SIZE);
     self.pendingGenCount := 0;
     self.irInitModus := 0;     // #2123
+    self.irAlTab := alloc(IR_AL_CAP * 16);
+    self.irAlN := 0;
+    self.irAlMax := 0;
     self.modInitNoetig := 0;
     self.modInitCap := 16;
     self.modInitBuf := alloc(self.modInitCap * 16);
@@ -14582,6 +14592,18 @@ self.irAliasRuf := 0;
 
   // #2157: Eine verborgene Modulvariable anlegen (Anfangswert 0) — dieselbe
   // Bauart wie __lyx_restab_g im Vorpass. Liefert ihren Index.
+  fn _alMerke(platz: int64, al: int64) {
+    if self.irAlN >= IR_AL_CAP {
+      // shortcut: feste Obergrenze; wachsen lassen, wenn je erreicht.
+      EPrintStrLn("error: mehr als 1024 ausgerichtete Modulvariablen"c);
+      exit(1);
+    }
+    poke64(self.irAlTab + self.irAlN * 16, platz);
+    poke64(self.irAlTab + self.irAlN * 16 + 8, al);
+    self.irAlN += 1;
+    if al > self.irAlMax { self.irAlMax := al; }
+  }
+
   fn _versteckteGlobale(np: pchar, nl: int64): int64 {
     var schon: int64 := _irGlobalNamensIdx(self.ir, self.globalNameBuf, self.globalNameCnt, np as int64, nl);
     if schon >= 0 { return schon; }
@@ -21437,15 +21459,11 @@ self.irAliasRuf := 0;
         // Seitengrenze; mit Fuellplaetzen bis zum Vielfachen von N auffuellen.
         if ggKind == NK_VAR_DECL {
           var ggAl: int64 := (self.nodeIVal(ggCur) >> 8) & 0xFFFFFF;
-          // Beim Anhaengen einer .lyu verschieben sich die Plaetze: laut abweisen.
-          if ggAl > 8 && self.irInitModus == 2 {
-            EPrintStrLn("error: @align an einer Modulvariablen ist in einer .lyu auf diesem Ziel nicht umgesetzt (#3823); die Unit als Quelle einbinden."c);
-            exit(1);
-          }
           while ggAl > 8 && (self.globalNameCnt * 8) % ggAl != 0 {
             var ggFn: pchar := StrConcat("__lyx_align_"c, IntToStr(self.globalNameCnt));
             self._versteckteGlobale(ggFn, StrLen(ggFn));
           }
+          if ggAl > 8 { self._alMerke(self.globalNameCnt, ggAl); }
         }
         // #3879: Platz in der Region VOR dem Namenssatz (kann den Block anhaengen).
         var ggZelle: int64 := 0 - 1;
@@ -22373,6 +22391,29 @@ self.irAliasRuf := 0;
 
     var ok: int64 := 0;
     var fnVor: int64 := peek64(self.ir + IR_MOD_OFF_FUNCLEN);
+    // #4034: die Plaetze der .lyu haengen als Block an. Ihre Ausrichtung gilt
+    // relativ zum Blockanfang -- also den auf das groesste N legen.
+    var alb: int64 := alloc(8);
+    var alOff: int64 := LyuAnhang(d, sz, LYU_ANH_ALIGN, alb);
+    var alAnz: int64 := 0;
+    if alOff >= 0 && peek64(alb) >= 4 {
+      alAnz := LyuU32(d, alOff);
+      if alAnz < 0 || 4 + alAnz * 8 > peek64(alb) { alAnz := 0; }
+    }
+    free(alb, 8);
+    var alMax: int64 := 0;
+    var ai: int64 := 0;
+    while ai < alAnz {
+      var av: int64 := LyuU32(d, alOff + 8 + ai * 8);
+      if av > alMax { alMax := av; }
+      ai := ai + 1;
+    }
+    if alMax > 8 {
+      while self.globalNameCnt < peek64(self.ir + IR_MOD_OFF_GLOBALLEN) || (self.globalNameCnt * 8) % alMax != 0 {
+        var alFn: pchar := StrConcat("__lyx_align_"c, IntToStr(self.globalNameCnt));
+        self._versteckteGlobale(alFn, StrLen(alFn));
+      }
+    }
     var globBase: int64 := peek64(self.ir + IR_MOD_OFF_GLOBALLEN);
     var instrBase: int64 := peek64(self.ir + IR_MOD_OFF_INSTRLEN);
     var belegt: int64 := _irUebernehmeLyu(self.ir, d, sz, self.labelCount, _irLyuArchFuerZiel(self.target));
@@ -22435,6 +22476,22 @@ self.irAliasRuf := 0;
         } else {
           poke64(gr + 0, 0);
           poke64(gr + GLOBAL_REC_OFF_NAMELEN, 0);           // kein Name: findet niemand
+        }
+        var kAl: int64 := 0;
+        var aj: int64 := 0;
+        while aj < alAnz {
+          if LyuU32(d, alOff + 4 + aj * 8) == k { kAl := LyuU32(d, alOff + 8 + aj * 8); }
+          aj := aj + 1;
+        }
+        if kAl > 8 {
+          // Geteilte Variable: ihr frueherer Platz muss die Zusage auch halten.
+          if ziel >= 0 && (ziel * 8) % kAl != 0 {
+            EPrintStr("error: @align einer .lyu-Modulvariablen nicht einhaltbar, sie ist schon unausgerichtet angelegt: "c);
+            sys_write(2, np, nl);
+            EPrintStrLn(""c);
+            exit(1);
+          }
+          if ziel < 0 { self._alMerke(self.globalNameCnt, kAl); }
         }
         if ziel >= 0 && k >= 0 {
           // Zugriffe der .lyu auf diesen Platz umbiegen.

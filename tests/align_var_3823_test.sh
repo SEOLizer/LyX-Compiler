@@ -54,11 +54,6 @@ if [ -n "$QEMU_ARM64" ]; then
   "$LYXC" "$TMP/f.lyx" --std-path="$ROOT" --target=arm64 -o "$TMP/f" >/dev/null 2>&1
   got="$("$QEMU_ARM64" "$TMP/f" 2>&1)"; [ "$got" = "0 18" ] && echo "PASS viele Fuellplaetze" || { echo "FAIL Fuellplaetze: '$got'"; FAIL=1; }
 fi
-# .lyu: die Ausrichtung ginge beim Anhaengen verloren -- abgewiesen statt schief.
-if "$LYXC" "$TMP/alu.lyx" --std-path="$ROOT" --target=arm64 --compile-unit -o "$TMP/alu.lyu" >"$TMP/l.err" 2>&1; then echo "FAIL .lyu mit @align angenommen"; FAIL=1
-elif grep -q "in einer .lyu auf diesem Ziel nicht umgesetzt" "$TMP/l.err"; then echo "PASS .lyu mit @align abgewiesen"; else echo "FAIL .lyu @align: $(grep -m1 -i error "$TMP/l.err")"; FAIL=1; fi
-rm -f "$TMP/alu.lyu"
-
 # Attribute im @if-Block: im genommenen Zweig wirken sie ...
 wirkt() { # name, meldungsteil, deklaration
   printf '@if (1 == 1) {\n  %s\n}\nfn h(): int64 { return 1; }\nfn main(): int64 { return f(); }\n' "$3" > "$TMP/c.lyx"
