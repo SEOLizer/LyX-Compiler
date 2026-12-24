@@ -1,11 +1,12 @@
 // std/tar.lyx — TAR-Archiv Lesen und Schreiben
 //
 // POSIX ustar Format (IEEE Std 1003.1-1988):
-//   Lesen : reguläre Dateien (typeflag '0' / 0), Verzeichnisse werden übersprungen
+//   Lesen : reguläre Dateien (typeflag '0' / 0), Verzeichnisse werden übersprungen;
+//           lange Namen ueber GNU 'L' und PAX 'x' (path, size)
 //   Schreiben: reguläre Dateien, keine Komprimierung
 //
 // Header-Block: 512 Bytes; Datenblöcke auf 512-Byte-Grenzen aufgerundet
-// Namen bis 100 Bytes (kein split-header/GNU-LongLink)
+// Schreiben: Pfade bis 255 Byte (ustar prefix), kein GNU-LongLink
 // Maximale Einträge: 4096
 @capabilities([fs.create, fs.delete, fs.meta, fs.perm, fs.read, fs.write, system.time])
 
@@ -65,7 +66,7 @@ fn tarPrefixSplit(name: int64, len: int64): int64 {
 // Struct-Offsets (Kommentare als Dokumentation)
 // ============================================================================
 // TarReader    (32 Bytes): rawData:0  rawLen:8  entries:16  entryCount:24
-// TarEntry     (32 Bytes): name:0  dataOff:8  dataLen:16  (pad):24
+// TarEntry     (32 Bytes): name:0  dataOff:8  dataLen:16  nameAlloc:24
 // TarWriter    (16 Bytes): entries:0  entryCount:8
 // TarPendEntry (32 Bytes): name:0  dataPtr:8  dataLen:16  (pad):24
 
@@ -94,19 +95,86 @@ fn tarPrefixSplit(name: int64, len: int64): int64 {
 // Interne Hilfsfunktionen
 // ============================================================================
 
-// Oktal-ASCII-Feld lesen: buf[off..off+len-1] → int64
+// Zahlenfeld lesen: Oktal-ASCII (fuehrende Leerzeichen erlaubt) oder
+// base-256 (GNU, Bit 0x80 im ersten Byte). -1 = negativ oder zu gross (#3926).
 fn tarReadOctal(buf: int64, off: int64, len: int64): int64 {
     var result: int64 := 0;
     var i: int64 := 0;
+    var first: int64 := peek8(buf + off);
+    if (first >= 128) {
+        if (first != 128) { return -1; }
+        i := 1;
+        while (i < len) {
+            if (result > 0x7FFFFFFFFFFFF) { return -1; }
+            result := (result * 256) + peek8(buf + off + i);
+            i += 1;
+        }
+        return result;
+    }
+    while (i < len && peek8(buf + off + i) == 0x20) { i += 1; }
     while (i < len) {
         var c: int64 := peek8(buf + off + i);
-        if ((c == 0) | (c == 0x20)) { break; }
-        if ((c >= 0x30) & (c <= 0x37)) {
+        if ((c == 0) || (c == 0x20)) { break; }
+        if ((c >= 0x30) && (c <= 0x37)) {
             result := (result * 8) + (c - 0x30);
         }
         i += 1;
     }
     return result;
+}
+
+// #3926: PAX-Erweiterungskopf ("<laenge> schluessel=wert\n"). `path` und `size`
+// landen in ov (ov+0: Name, ov+8: Laenge+1, ov+16: Groesse). false = kaputt.
+fn tarPax(data: int64, n: int64, ov: int64): bool {
+    var off: int64 := 0;
+    while (off < n) {
+        var len: int64 := 0;
+        var i: int64 := off;
+        while (i < n && peek8(data + i) >= 0x30 && peek8(data + i) <= 0x39) {
+            len := len * 10 + (peek8(data + i) - 0x30);
+            if (len > n) { return false; }
+            i += 1;
+        }
+        if (i >= n || peek8(data + i) != 0x20 || len <= i - off || len > n - off) { return false; }
+        var key: int64 := i + 1;
+        var eq: int64 := key;
+        var ende: int64 := off + len - 1;          // das '\n'
+        while (eq < ende && peek8(data + eq) != 0x3D) { eq += 1; }
+        if (eq >= ende) { return false; }
+        var val: int64 := eq + 1;
+        var vlen: int64 := ende - val;
+        if (eq - key == 4 && peek8(data + key) == 0x70 && peek8(data + key + 1) == 0x61
+            && peek8(data + key + 2) == 0x74 && peek8(data + key + 3) == 0x68) {     // path
+            tarSetName(ov, data + val, vlen);
+        }
+        if (eq - key == 4 && peek8(data + key) == 0x73 && peek8(data + key + 1) == 0x69
+            && peek8(data + key + 2) == 0x7A && peek8(data + key + 3) == 0x65) {     // size
+            var sz: int64 := 0;
+            var k: int64 := 0;
+            while (k < vlen) {
+                var d: int64 := peek8(data + val + k) - 0x30;
+                if (d < 0 || d > 9 || sz > 100000000000000000) { return false; }
+                sz := sz * 10 + d;
+                k += 1;
+            }
+            poke64(ov + 16, sz);
+        }
+        off := off + len;
+    }
+    return true;
+}
+
+// Ueberschreibenden Namen setzen (bis zum ersten NUL, hoechstens n Byte).
+fn tarSetName(ov: int64, src: int64, n: int64): void {
+    var len: int64 := 0;
+    while (len < n && peek8(src + len) != 0) { len += 1; }
+    if (peek64(ov) != 0) { free(peek64(ov), peek64(ov + 8)); }
+    var name: int64 := alloc(len + 1);
+    var i: int64 := 0;
+    while (i < len) { poke8(name + i, peek8(src + i)); i += 1; }
+    poke8(name + len, 0);
+    poke64(ov, name);
+    poke64(ov + 8, len + 1);
 }
 
 // Oktal-ASCII-Feld schreiben: val → buf[off..off+len-1] (null-terminiert)
@@ -220,8 +288,11 @@ pub fn TarOpen(path: pchar): int64 {
     var zeroCount: int64 := 0;
     var done:      int64 := 0;
     var corrupt:   int64 := 0;
+    // #3926: Ueberschreibungen aus GNU 'L' bzw. PAX 'x' fuer den Folgeeintrag.
+    var ov: int64 := alloc(24);
+    poke64(ov, 0); poke64(ov + 8, 0); poke64(ov + 16, -1);
 
-    while (((pos + 512) <= n) & (count < TAR_MAX_ENTRIES) & (done == 0)) {
+    while (((pos + 512) <= n) && (count < TAR_MAX_ENTRIES) && (done == 0)) {
         var header: int64 := raw + pos;
 
         if (tarIsZeroBlock(header) == 1) {
@@ -236,46 +307,66 @@ pub fn TarOpen(path: pchar): int64 {
             var typeflag: int64 := peek8(header + 156);
             var fileSize: int64 := tarReadOctal(header, 124, 12);
             var dataOff:  int64 := pos + 512;
+            var meta: bool := (typeflag == 0x4C) || (typeflag == 0x4B)    // 'L', 'K'
+                           || (typeflag == 0x78) || (typeflag == 0x67);   // 'x', 'g'
+            if (!meta && peek64(ov + 16) >= 0) { fileSize := peek64(ov + 16); }
 
-            // #1400: prefix (155) + '/' + name (100) — das Gegenstueck zur
-            // Teilung beim Schreiben. Ohne das las der Reader nur den hinteren
-            // Teil und meldete einen anderen Pfad, als im Archiv steht.
-            var name: int64 := alloc(257);
-            var pfxLen: int64 := 0;
-            while ((pfxLen < 155) & (peek8(header + 345 + pfxLen) != 0)) { pfxLen := pfxLen + 1; }
-            if (pfxLen > 0) {
-                var q: int64 := 0;
-                while (q < pfxLen) { poke8(name + q, peek8(header + 345 + q)); q := q + 1; }
-                poke8(name + pfxLen, 0x2F);
-                tarCopyStr(name + pfxLen + 1, header, 100);
-            }
-            if (pfxLen == 0) {
-                tarCopyStr(name, header, 100);
-            }
-
-            if ((typeflag == 0x30) | (typeflag == 0)) {
-                if ((dataOff + fileSize) <= n) {
-                    var entry: int64 := entries + count * 32;
-                    poke64(entry,      name);
-                    poke64(entry + 8,  dataOff);
-                    poke64(entry + 16, fileSize);
-                    poke64(entry + 24, 0);
-                    count += 1;
-                } else {
-                    free(name, 257);   // #1400: prefix + name
-                }
+            // Abgeschnittene Daten sind ein Fehler (Differenz: kein Ueberlauf).
+            if (fileSize < 0 || fileSize > n - dataOff) {
+                corrupt := 1; done := 1;
             } else {
-                free(name, 257);   // #1400: prefix + name
+                if (typeflag == 0x4C) {
+                    tarSetName(ov, raw + dataOff, fileSize);
+                } else if (typeflag == 0x78) {
+                    if (!tarPax(raw + dataOff, fileSize, ov)) { corrupt := 1; done := 1; }
+                } else if (!meta) {
+                    // 'K' (langes Linkziel) und 'g' (global) betreffen nichts,
+                    // was diese Unit ausgibt.
+                    if ((typeflag == 0x30) || (typeflag == 0)) {
+                        if (peek64(ov) == 0) { tarHeaderName(header, ov); }
+                        var entry: int64 := entries + count * 32;
+                        poke64(entry,      peek64(ov));
+                        poke64(entry + 8,  dataOff);
+                        poke64(entry + 16, fileSize);
+                        poke64(entry + 24, peek64(ov + 8));
+                        count += 1;
+                        poke64(ov, 0);
+                    }
+                    if (peek64(ov) != 0) { free(peek64(ov), peek64(ov + 8)); poke64(ov, 0); }
+                    poke64(ov + 16, -1);
+                }
+                pos := dataOff + ((fileSize + 511) / 512) * 512;
             }
-
-            var dataBlocks: int64 := (fileSize + 511) / 512;
-            pos := pos + 512 + (dataBlocks * 512);
         }
     }
+    // Ein angebrochener Kopf am Ende ist ebenfalls abgeschnitten.
+    if ((done == 0) && (count < TAR_MAX_ENTRIES) && (pos < n)) { corrupt := 1; }
 
+    if (peek64(ov) != 0) { free(peek64(ov), peek64(ov + 8)); }
+    free(ov, 24);
     poke64(handle + 24, count);
     if (corrupt != 0) { TarClose(handle); return 0; }
     return handle;
+}
+
+// Name aus dem Kopf selbst. #1400: prefix (155) + '/' + name (100). #3926: das
+// prefix-Feld gibt es nur bei magic "ustar\0"; GNU ("ustar  ") belegt es anders.
+fn tarHeaderName(header: int64, ov: int64): void {
+    var pfxLen: int64 := 0;
+    if (peek8(header + 262) == 0) {
+        while ((pfxLen < 155) && (peek8(header + 345 + pfxLen) != 0)) { pfxLen := pfxLen + 1; }
+    }
+    var name: int64 := alloc(257);
+    if (pfxLen > 0) {
+        var q: int64 := 0;
+        while (q < pfxLen) { poke8(name + q, peek8(header + 345 + q)); q := q + 1; }
+        poke8(name + pfxLen, 0x2F);
+        tarCopyStr(name + pfxLen + 1, header, 100);
+    } else {
+        tarCopyStr(name, header, 100);
+    }
+    poke64(ov, name);
+    poke64(ov + 8, 257);
 }
 
 // Schließt ein TAR-Handle und gibt alle Ressourcen frei.
@@ -286,7 +377,7 @@ pub fn TarClose(handle: int64): void {
     var i: int64 := 0;
     while (i < count) {
         var name: int64 := peek64(entries + i * 32);
-        if (name != 0) { free(name, 257); }   // #1400: prefix + name
+        if (name != 0) { free(name, peek64(entries + i * 32 + 24)); }
         i += 1;
     }
     free(entries, TAR_MAX_ENTRIES * 32);
