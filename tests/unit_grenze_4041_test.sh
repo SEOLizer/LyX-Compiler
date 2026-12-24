@@ -81,6 +81,16 @@ for t in arm64 riscv64; do
   o="$(cd "$TMP/$t" && timeout 20 "$q" ./p | tr '\n' ' ')"
   [ "${o% }" = "$W" ] && pass "$t: .lyu" || fail "$t: [$o] $(grep -iE 'error|lyxc:' "$TMP/c.log" | head -3)"
 done
+# x86-64 mit Objektcode: derselbe Satz. Brach beim Uebersetzen von b ab
+# ("Datenzeiger auf Code vor dem Schnitt": leerer Elternplatz der VMT).
+mkdir "$TMP/o"; cp "$TMP"/s/*.lyx "$TMP/o/"
+for u in a b e; do
+  (cd "$TMP/o" && "$LYXC" $u.lyx --compile-unit --with-objcode -I . --std-path="$ROOT" -o $u.lyu) > "$TMP/c.log" 2>&1 || fail "x86: $u.lyu $(grep -iE 'error|lyxc:' "$TMP/c.log" | head -3)"
+done
+rm "$TMP/o/a.lyx" "$TMP/o/b.lyx" "$TMP/o/e.lyx"
+(cd "$TMP/o" && "$LYXC" m.lyx -I . --std-path="$ROOT" -o p) > "$TMP/c.log" 2>&1
+o="$(cd "$TMP/o" && timeout 20 ./p | tr '\n' ' ')"
+[ "${o% }" = "$W" ] && pass "x86: .lyu mit Objektcode" || fail "x86: [$o] $(grep -iE 'error|lyxc:' "$TMP/c.log" | head -3)"
 # Als Quelle: private Klasse OHNE eigene Methoden, gleichnamig im Programm --
 # die Basis verteilte in den Rumpf der Klasse des Programms (5 5 statt 11 5).
 # Nicht als .lyu und nicht x86-64: dort bricht schon der Uebersetzer ab.
