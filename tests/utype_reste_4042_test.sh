@@ -64,4 +64,21 @@ fn main(): int64 { PrintLn(ff(3)); PrintLn(ff(-3)); PrintLn(ff(N)); PrintLn(ff(C
 laut "int-Variable an importiertes f64 (wie lokal)" 'import u.b;
 fn main(): int64 { var i: int64 := 1; PrintLn(ff(i)); return 0; }' "falschem Typ"
 
+# p^ auf ^Km: lesen, schreiben (rechnet um), Parameter, Feld, ^^Km
+wert "p^ auf ^utype" "x86 arm64 riscv64" "$H"'
+type S = struct { p: ^Km; };
+fn g(q: ^Km): int64 { PrintLn(q^); q^ := 9; return 0; }
+fn main(): int64 { var a: Km := 2; var p: ^Km := @a; var s: S; s.p := p; g(p); var m: M := s.p^; PrintLn(m); var w: M := 500; p^ := w; PrintLn(a); var pp: ^^Km := @p; var d: M := pp^^ + a; PrintLn(d); return 0; }' \
+  "2.000000 9000.000000 0.500000 1000.000000"
+wert "^Km ohne Dereferenz" "x86 arm64 riscv64" "$H"'
+type S = struct { p: ^Km; };
+fn main(): int64 { var p: ^Km := null; var s: S; s.p := p; PrintLn(1); return 0; }' "1"
+laut "@Km an ^M" "$H"'
+fn main(): int64 { var a: Km := 2; var p: ^M := @a; return 0; }' "Zeigertyp passt nicht"
+laut "^Km an Parameter ^M" "$H"'
+fn g(q: ^M) { }
+fn main(): int64 { var a: Km := 2; var p: ^Km := @a; g(p); return 0; }' "Zeigertyp passt nicht"
+laut "p^ in andere Dimension" "$H"'
+fn main(): int64 { var a: Km := 2; var p: ^Km := @a; var s: Sek := p^; return 0; }' "Dimensionsgrenzen"
+
 [ "$FAIL" = 0 ] && echo "ALL PASS" && exit 0; exit 1
