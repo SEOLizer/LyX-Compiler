@@ -2,6 +2,14 @@
 
 ## Unveröffentlicht (develop)
 
+### GEÄNDERT — `std.url`: `Parse` liefert das Schema ohne `:`, `GetPort` meldet ungültige Ports (#3982)
+
+`Parse` schrieb bisher `https:` in das Schemafeld, jetzt `https`; wer den
+Doppelpunkt erwartet, muss seinen Vergleich anpassen. Zu lange Felder (mehr als
+255 Zeichen) lehnt `Parse` mit 0 ab. `GetPort` liefert für einen Port, der keine
+Zahl von 0 bis 65535 ist, `-1`. `GetHostname` liefert bei `[::1]` die Adresse
+ohne Klammern.
+
 ### BEHOBEN — win64 schrieb Linux-SO-Namen in die Import-Tabelle; dazu Sockets über Winsock (#2480)
 
 Eine mit `--target=win64` gebaute .exe startete unter Windows nicht: der Lader
