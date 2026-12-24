@@ -193,4 +193,13 @@ type F = f64;
 fn gib(): V2 { return 8; }
 fn main(): int64 { var k: V := 3; PrintLn(k); var j: V2 := 4; PrintLn(j + 1); var w: W := 5; PrintLn(w); var s: S := "ho"c; PrintLn(s); var f: F := 1.5; PrintLn(f); PrintLn(gib()); return 0; }' "3 5 5 ho 1.500000 8"
 
+printf 'unit u.km;\npub dim L;\npub utype M: L = 1;\npub utype Km: L = 1000;\n' > "$TMP/u/km.lyx"
+printf 'unit u.pz;\nimport u.km;\nutype W: L = 1 wraps 0..99;\npub fn lies(): int64 { var a: Km := 2; var p: ^Km := @a; var m: M := p^; PrintLn(m); var n: int64 := 3; p^ := n; PrintLn(a); var q: ^Km := @p^; PrintLn(q^ + a); var w: W := 1; var r: ^W := @w; r^ := 362; PrintLn(w); return 0; }\n' > "$TMP/u/pz.lyx"
+wert "p^ auf ^utype im Rumpf einer importierten Unit" "x86 arm64 riscv64" 'import u.pz;
+fn main(): int64 { return lies(); }' "2000.000000 3.000000 6.000000 62.000000"
+printf 'unit u.st;\npub type P = struct { x: int64; };\n' > "$TMP/u/st.lyx"
+printf 'unit u.pz3;\nimport u.st;\npub fn lies(p: ^P): int64 { var q: P := p^; return 0; }\n' > "$TMP/u/pz3.lyx"
+laut "p^ auf fremdes Struct in einer importierten Unit" 'import u.pz3;
+fn main(): int64 { return 0; }' "nur Feldzugriff"
+
 [ "$FAIL" = 0 ] && echo "ALL PASS" && exit 0; exit 1
