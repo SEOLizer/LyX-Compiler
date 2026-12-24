@@ -353,18 +353,10 @@ fn p(f: F): int64 { return 0; }
 fn main(): int64 { return p(plain); }' "nicht dieselben Einheiten"
 laut "fn-Typ: fn p(a: int64): int64 { PrintLn(a); return 0; }" "$FH"'
 fn p(a: int64): int64 { PrintLn(a); return 0; }
-fn main(): int64 { return p(d); }' "als Funktionswert"
+fn main(): int64 { return p(d); }' "nicht dieselben Einheiten"
 laut "fn-Typ: fn p(a: int64, f: F): int64 { return 0; }" "$FH"'
 fn p(a: int64, f: F): int64 { return 0; }
-fn main(): int64 { var k: int64 := 0; return k.p(plain); }' "Methodenform"
-laut "fn-Typ: type St = struct { f: F; };" "$FH"'
-type St = struct { f: F; };
-fn main(): int64 { return 0; }' "an dieser Stelle"
-laut "fn-Typ: fn r(): F { return d; }" "$FH"'
-fn r(): F { return d; }
-fn main(): int64 { return 0; }' "an dieser Stelle"
-laut "fn-Typ: fn main(): int64 { var a: [2]F; return 0; }" "$FH"'
-fn main(): int64 { var a: [2]F; return 0; }' "an dieser Stelle"
+fn main(): int64 { var k: int64 := 0; return k.p(plain); }' "nicht dieselben Einheiten"
 laut "fn-Typ: fn main(): int64 { var f: F := d; var s: S := 1; v" "$FH"'
 fn main(): int64 { var f: F := d; var s: S := 1; var m: M := f(s); return 0; }' "Dimensionsgrenzen"
 laut "fn-Typ: fn main(): int64 { var f: F := d; var m: S := f(1)" "$FH"'
@@ -405,5 +397,103 @@ type K = class { f: F; t: [2]F; };
 fn d(x: f64): f64 { return x + 0.5; }
 var gt: [2]F;
 fn main(): int64 { var s: St; s.f := d; s.g := d; PrintLn(s.f(3)); PrintLn(s.g(4)); var k: K := new K(); k.f := d; PrintLn(k.f(7)); return 0; }' "3.500000 4.500000 7.500000"
+
+wert "fn-Typ mit Einheit an Feld, Element, Rueckgabe, Methodenparameter" "x86" 'dim L; dim T;
+utype M: L = 1;
+utype Km: L = 1000;
+type F = fn(Km): M;
+type St = struct { f: F; g: fn(M): Km; };
+type K = class {
+  h: F;
+  t: [2]F;
+  fn Set(x: F) { self.h := x; }
+  fn Get(): F { return self.h; }
+  fn Ruf(x: F, k: M): M { return x(k); }
+  static fn S(x: F, k: M): M { return x(k); }
+};
+fn d(x: Km): M { return x; }
+fn e(x: M): Km { return x; }
+fn r(): F { return d; }
+fn r2(): fn(M): Km { return e; }
+fn ufcs(k: int64, x: F, w: M): M { return x(w); }
+fn main(): int64 {
+  var k: M := 3000;
+  var s: St; s.f := d; s.g := e; PrintLn(s.f(k)); var kk: Km := s.g(k); PrintLn(kk);
+  var s2: St := St { f: d, g: e }; PrintLn(s2.f(k));
+  var a: [2]F; a[0] := d; PrintLn(a[0](k));
+  var a2: [2]F := [d, d]; PrintLn(a2[1](k));
+  var b: [2]F := a2; PrintLn(b[0](k));
+  var h: F := r(); PrintLn(h(k)); var h2 : fn(M): Km := r2(); var k2: Km := h2(k); PrintLn(k2);
+  var o: K := new K(); o.Set(d); PrintLn(o.h(k)); var g: F := o.Get(); PrintLn(g(k));
+  PrintLn(o.Ruf(d, k)); PrintLn(o.Ruf(fn(x: Km): M { return x; }, k)); PrintLn(K.S(s.f, k));
+  o.t[1] := s.f; PrintLn(o.t[1](k));
+  var z: int64 := 0; PrintLn(ufcs(z, d, k));
+  var sum: M := s.f(k) + a[0](k); PrintLn(sum);
+  return 0;
+}' "3000.000000 3.000000 3000.000000 3000.000000 3000.000000 3000.000000 3000.000000 3.000000 3000.000000 3000.000000 3000.000000 3000.000000 3000.000000 3000.000000 3000.000000 6000.000000"
+FK='dim L; dim T;
+utype M: L = 1;
+utype Km: L = 1000;
+type F = fn(Km): M;
+utype S: T = 1;
+type St = struct { f: F; };
+type K = class { h: F; t: [2]F; fn Ruf(x: F, k: M): M { return x(k); } };
+type P = class { n: int64; fn Nimm(a: int64) { PrintLn(a); } };
+fn d(x: Km): M { return x; }
+fn m(x: M): M { return x; }
+fn plain(x: f64): f64 { return x; }
+fn pf(x: fn(f64): f64): int64 { return 0; }'
+laut "fn-Typ-Stelle 1" "$FK"'
+fn main(): int64 { var s: St; s.f := plain; return 0; }' "nicht dieselben Einheiten"
+laut "fn-Typ-Stelle 3" "$FK"'
+fn main(): int64 { var s: St := St { f: m }; return 0; }' "nicht dieselben Einheiten"
+laut "fn-Typ-Stelle 5" "$FK"'
+fn main(): int64 { var a: [2]F := [d, m]; return 0; }' "nicht dieselben Einheiten"
+laut "fn-Typ-Stelle 6" "$FK"'
+fn main(): int64 { var a: [2]F; var b: [2]fn(M): M := a; return 0; }' "Arrays von fn-Typen"
+laut "fn-Typ-Stelle 8" "$FK"'
+fn main(): int64 { var a: F[]; return 0; }' "an dieser Stelle"
+laut "fn-Typ-Stelle 9" "$FK"'
+fn main(): int64 { var a: [2]F; var x: int64 := a[0]; return 0; }' "nicht dieselben Einheiten"
+laut "fn-Typ-Stelle 11" "$FK"'
+fn q(): F { return m; }
+fn main(): int64 { return 0; }' "nicht dieselben Einheiten"
+laut "fn-Typ-Stelle 13" "$FK"'
+fn q(): int64 { var s: St; return s.f; }
+fn main(): int64 { return 0; }' "nicht dieselben Einheiten"
+laut "fn-Typ-Stelle 15" "$FK"'
+fn main(): int64 { var k: K := new K(); var q: M := k.Ruf(m, 1); return 0; }' "nicht dieselben Einheiten"
+laut "fn-Typ-Stelle 16" "$FK"'
+fn main(): int64 { var s: St; return pf(s.f); }' "nicht dieselben Einheiten"
+laut "fn-Typ-Stelle 17" "$FK"'
+fn main(): int64 { var s: St; var p: P := new P(); p.Nimm(s.f); return 0; }' "nicht dieselben Einheiten"
+laut "fn-Typ-Stelle 18" "$FK"'
+fn main(): int64 { var s: St; var x: int64 := 0; x := s.f; return 0; }' "nicht dieselben Einheiten"
+laut "fn-Typ-Stelle 19" "$FK"'
+fn main(): int64 { var s: St; s.f := d; var sk: S := 1; var q: M := s.f(sk); return 0; }' "Dimensionsgrenzen"
+laut "fn-Typ-Stelle 20" "$FK"'
+fn main(): int64 { var a: [2]F; a[0] := d; var sk: S := 1; var q: M := a[0](sk); return 0; }' "Dimensionsgrenzen"
+laut "fn-Typ-Stelle 21" "$FK"'
+fn main(): int64 { var s: St; s.f := d; var sk: S := s.f(1); return 0; }' "Dimensionsgrenzen"
+laut "fn-Typ-Stelle 22" "$FK"'
+fn main(): int64 { var k: K := new K(); var g := k.Ruf; return 0; }' "Methodenwert"
+laut "fn-Typ-Stelle 25" "$FK"'
+type A = class { virtual fn V(x: F) {} };
+type B = class extends A { override fn V(x: fn(M): M) {} };
+fn main(): int64 { return 0; }' "verschiedenen Einheiten"
+laut "fn-Typ-Stelle 26" "$FK"'
+type C = class { fn Create(x: F) {} };
+fn main(): int64 { return 0; }' "an dieser Stelle"
+laut "fn-Typ-Stelle 29" "$FK"'
+fn main(): int64 { var s: St; s.f := d; var f: fn(M): M := s.f; return 0; }' "nicht dieselben Einheiten"
+
+laut "fn-Parameter mit Einheit ueber ein Interface" 'dim L;
+utype M: L = 1;
+utype Km: L = 1000;
+type F = fn(Km): M;
+type I = interface { fn Ruf(x: F); };
+fn plain(x: f64): f64 { return x; }
+type C = class implements I { fn Ruf(x: F) {} };
+fn main(): int64 { var i: I := new C(); i.Ruf(plain); return 0; }' "nicht dieselben Einheiten"
 
 [ "$FAIL" = 0 ] && echo "ALL PASS" && exit 0; exit 1
