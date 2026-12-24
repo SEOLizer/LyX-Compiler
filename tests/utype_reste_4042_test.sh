@@ -55,4 +55,13 @@ fn main(): int64 { var c: Km := 1; var d: Km := C + c; return 0; }' "verschieden
 laut "Element + Zahl mit Einheit anderer Dimension" "$H"'
 fn main(): int64 { var s: Sek := 1; var xs: [2]M; xs[0] += s; return 0; }' "verschiedener Dimension"
 
+# Ganzzahlkonstante an f64 einer freien importierten Funktion
+printf 'unit u.b;\npub fn ff(x: f64): f64 { return x; }\npub fn mix(a: int64, x: f64, b: int64, y: f64, c: int64, d: int64, e: int64, z: f64): f64 { return x*1000.0 + y*100.0 + z + (a+b+c+d+e) as f64; }\npub fn f32f(x: f32): f64 { return x as f64; }\npub fn df(x: f64 = 2.0): f64 { return x; }\npub con CN: int64 := 9;\n' > "$TMP/u/b.lyx"
+wert "Konstante an importiertes f64" "x86 arm64 riscv64" 'import u.b;
+con N: int64 := 4;
+fn main(): int64 { PrintLn(ff(3)); PrintLn(ff(-3)); PrintLn(ff(N)); PrintLn(ff(CN)); PrintLn(mix(1,2,3,4,5,6,7,8)); PrintLn(f32f(3)); PrintLn(df(5)); return 0; }' \
+  "3.000000 -3.000000 4.000000 9.000000 2430.000000 3.000000 5.000000"
+laut "int-Variable an importiertes f64 (wie lokal)" 'import u.b;
+fn main(): int64 { var i: int64 := 1; PrintLn(ff(i)); return 0; }' "falschem Typ"
+
 [ "$FAIL" = 0 ] && echo "ALL PASS" && exit 0; exit 1
