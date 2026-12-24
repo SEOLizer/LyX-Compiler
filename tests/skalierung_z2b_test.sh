@@ -184,7 +184,8 @@ fn main(): int64 {
 
 # Die Erwartung enthaelt Hochkomma UND Anfuehrungszeichen (Minuten- und
 # Sekundenzeichen) — sie wird deshalb mit printf gebaut statt inline zitiert.
-DMS_ERW="$(printf '52\xc2\xb0 31\x27 12\x22 N\n13\xc2\xb0 24\x27 17\x22 E\n52\xc2\xb0 31\x27 12\x22 S\n13\xc2\xb0 24\x27 17\x22 W\n120\xc2\xb0 30\x27 00\x22 E')"
+# #3943: auf Sekunden gerundet, 13.404954 Grad sind 24' 17.83" und damit 18".
+DMS_ERW="$(printf '52\xc2\xb0 31\x27 12\x22 N\n13\xc2\xb0 24\x27 18\x22 E\n52\xc2\xb0 31\x27 12\x22 S\n13\xc2\xb0 24\x27 18\x22 W\n120\xc2\xb0 30\x27 00\x22 E')"
 out "#1483: FormatDMS gibt die Rechnung aus" 'import std.io;
 import std.geo;
 fn main(): int64 {
