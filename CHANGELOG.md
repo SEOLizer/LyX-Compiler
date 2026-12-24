@@ -2,6 +2,13 @@
 
 ## Unveröffentlicht (develop)
 
+### NEU — Properties für Klassen (#4056)
+
+`property Name: Typ read X write Y;` spricht ein Feld oder eine Getter- und
+Setter-Methode über den Eigenschaftsnamen an. `property`, `read` und `write`
+sind nur an dieser Stelle Schlüsselwörter. Regeln und Grenzen: `docs/ebnf.md`,
+Abschnitt Classes.
+
 ### BEHOBEN — `@capabilities`: Tonausgabe ueber ALSA "default" ist deklarierbar (#3901)
 
 `process.sched` gibt zusaetzlich `sched_getparam`, `sched_getscheduler`,
