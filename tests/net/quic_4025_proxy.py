@@ -11,6 +11,8 @@
 #   ecnmit   leitet die ECN-Bits weiter und meldet am Ende je 100 die Zahlen
 #   ce       jedes 20. Datagramm zum Server bekommt CE
 #   ecnweg   loescht die ECN-Bits in beiden Richtungen
+#   takt     50 ms Verzoegerung je Richtung; meldet "schub n": die meisten vollen
+#            Datagramme des Clients innerhalb von 5 ms
 #   rebind   nach einer Pause von 300 ms wechselt einmal die Server-Seite (NAT)
 # Meldet je Server-Datagramm mit kurzem Kopf: "srv <pfad> <byte> <dcid>".
 import socket, select, struct, sys, time
@@ -43,6 +45,7 @@ def neu():
     x = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     x.bind(("127.0.0.1", 0))
     x.setsockopt(socket.IPPROTO_IP, 13, 1)          # IP_RECVTOS
+    x.setsockopt(socket.SOL_SOCKET, 35, 1)          # SO_TIMESTAMPNS: Kernelzeit
     return x
 
 
@@ -52,15 +55,38 @@ ports = {}               # Client-Port -> Pfad
 melde("PORT", vorn.getsockname()[1])
 klient, n = None, [0, 0]
 sperre, zuletzt, gewechselt = {}, 0.0, False
+warte = []               # (faellig, Aufruf) im Modus takt
+ankunft, schub = [], 0
 while True:
-    for s in select.select([vorn] + pfade, [], [], 60)[0]:
-        daten, hilf, _, von = s.recvmsg(65535, socket.CMSG_SPACE(4))
+    while warte and warte[0][0] <= time.monotonic():
+        warte.pop(0)[1]()
+    frist = max(0.0, warte[0][0] - time.monotonic()) if warte else 60
+    for s in select.select([vorn] + pfade, [], [], frist)[0]:
+        daten, hilf, _, von = s.recvmsg(65535, socket.CMSG_SPACE(4) + socket.CMSG_SPACE(16))
         tos = next((d[0] & 3 for e, a, d in hilf if e == socket.IPPROTO_IP and a == socket.IP_TOS), 0)
         r = 0 if s is vorn else 1
         n[r] += 1
         marken[r][tos] += 1
         if n[r] % 10 == 0:
             melde("marken", r, "ohne", marken[r][0], "ect0", marken[r][2])
+        if MODUS == "takt":
+            jetzt = time.monotonic()
+            if r == 0:
+                klient = von
+                if len(daten) >= 1000:
+                    # Kernelzeit des Eintreffens: unabhaengig davon, wann
+                    # diese Schleife zum Lesen kommt.
+                    sek, ns = next(struct.unpack("qq", d[:16]) for e, a, d in hilf
+                                   if e == socket.SOL_SOCKET and a == 35)
+                    an = sek + ns / 1e9
+                    ankunft = [t for t in ankunft if an - t < 0.005] + [an]
+                    if len(ankunft) > schub:
+                        schub = len(ankunft)
+                        melde("schub", schub)
+                warte.append((jetzt + 0.05, lambda d=daten: pfade[0].sendto(d, ZIEL)))
+            else:
+                warte.append((jetzt + 0.05, lambda d=daten: vorn.sendto(d, klient)))
+            continue
         if MODUS == "ecnweg":
             tos = 0
         if MODUS == "ce" and r == 0 and n[r] % 20 == 0:

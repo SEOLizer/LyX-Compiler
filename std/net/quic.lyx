@@ -742,8 +742,9 @@ pub fn QUICReplayCheck(w: int64, pn: int64): int64 {
 // persistent congestion) mit RTT-Schaetzung, Paket- und Zeitschwelle, PTO.
 // ECN (RFC 9000 13.4): ECT(0) auf allen Paketen, ACK_ECN, Pruefung der Zaehler,
 // CE zaehlt als Stauereignis; nur IPv4.
-// shortcut: kein Pacing -- bei Verlusten an flachen Puffern (RFC 9002 7.7)
-// nachziehen.
+// Pacing (7.7): Datenpakete werden ueber die Laufzeit verteilt.
+// shortcut: Zeitbasis Millisekunden (NowMs) -- unter 1 ms Laufzeit bremst es
+// praktisch nicht.
 //
 // Migration (RFC 9000 9): QUICMigrate wechselt Socket und Verbindungs-ID der
 // Gegenseite und prueft den Pfad. Eigene IDs gehen nach dem Handschlag als
@@ -896,6 +897,9 @@ type QV = class {
   srtt: int64; rttvar: int64; minRtt: int64; letzteRtt: int64;   // ms; srtt 0 = noch keine Probe
   ptoZahl: int64; ackExp: int64; maxAckMs: int64;
   voll: int64;         // das Fenster hat das Senden zuletzt gebremst
+  // Pacing (7.7): Guthaben in Byte, Zeitpunkt der letzten Gutschrift, und ob
+  // zuletzt das Guthaben (nicht das Fenster) gebremst hat.
+  paceKredit: int64; paceUm: int64; gebremst: int64;
   letzteBest: int64;   // Sendezeit des juengsten bestaetigten Pakets
   groesse: int64;      // Byte des zuletzt gesendeten Datagramms
   // eigene IDs: Tabelle, naechste Nummer, Grenze der Gegenseite, und die Nummer,
@@ -1075,8 +1079,31 @@ fn _qBudget(v: QV): bool {
 
 fn _qPlatzDa(v: QV): bool {
   if (!_qBudget(v)) { return false; }
-  if (v.imFlug + Q_DATAGRAMM <= v.cwnd) { return true; }
-  v.voll := 1;
+  if (v.imFlug + Q_DATAGRAMM > v.cwnd) {
+    v.voll := 1;
+    return false;
+  }
+  return _qTakt(v);
+}
+
+// Pacing (RFC 9002 7.7): das Fenster mit 5/4 je Laufzeit verteilen statt am
+// Stueck; der Schub ist auf das Anfangsfenster begrenzt, bei sehr kurzer
+// Laufzeit auf zwei Millisekunden Rate. ACKs und Proben laufen nicht hierueber.
+fn _qTakt(v: QV): bool {
+  if (v.srtt == 0) { return true; }
+  var jetzt: int64 := NowMs();
+  var schub: int64 := (v.cwnd * 2) / v.srtt;
+  if (schub < Q_FENSTER0) { schub := Q_FENSTER0; }
+  var zu: int64 := ((jetzt - v.paceUm) * v.cwnd * 5) / (4 * v.srtt);
+  if (zu > 0) {
+    v.paceKredit := v.paceKredit + zu;
+    v.paceUm := jetzt;
+    if (v.paceKredit > schub) { v.paceKredit := schub; }
+  }
+  if (v.paceKredit >= Q_DATAGRAMM) { return true; }
+  v.gebremst := 1;
+  // Bei halb gefuelltem Fenster zaehlt das als ausgelastet (Wachstum 7.8).
+  if (v.imFlug * 2 >= v.cwnd) { v.voll := 1; }
   return false;
 }
 
@@ -1092,6 +1119,7 @@ fn _qMerke(v: QV, ebene: int64, pn: int64, art: int64, off: int64, len: int64, s
       v.zuletzt := NowMs();
       poke64(e + 64, v.zuletzt); poke64(e + 72, v.groesse);
       v.imFlug := v.imFlug + v.groesse;
+      v.paceKredit := v.paceKredit - v.groesse;
       return true;
     }
     i += 1;
@@ -1486,6 +1514,7 @@ fn _qFenster(v: QV) {
 fn _qSpuelen(v: QV) {
   if (v.zu == 1) { return; }
   v.voll := 0;
+  v.gebremst := 0;
   // Verlorenes zuerst, soweit das Fenster reicht.
   var j: int64 := 0;
   while (j < Q_GESENDET) {
@@ -2740,6 +2769,8 @@ fn _qPumpe(v: QV, warteMs: int64) {
   var sock: UDPSocket;
   sock.fd := v.fd;
   var warte: int64 := warteMs;
+  // Wartet nur das Guthaben, lohnt kein langes Warten auf den Draht.
+  if (v.gebremst == 1 && warte > 1) { warte := 1; }
   var runden: int64 := 0;
   while (v.zu == 0 && runden < 64 && SocketCanRead(v.fd, warte) > 0) {
     var von: int64 := 0;
@@ -2934,6 +2965,11 @@ fn _qlPumpe(q: QL, warteMs: int64) {
   var sock: UDPSocket;
   sock.fd := q.fd;
   var warte: int64 := warteMs;
+  var i0: int64 := 0;
+  while (i0 < Q_VERB) {
+    if (_qlVerb(q, i0) != 0 && _qvon(_qlVerb(q, i0)).gebremst == 1 && warte > 1) { warte := 1; }
+    i0 += 1;
+  }
   var runden: int64 := 0;
   while (runden < 64 && SocketCanRead(q.fd, warte) > 0) {
     var von: int64 := 0;
@@ -3122,6 +3158,7 @@ fn _qNeu(ip: int64, port: int64, cfg: int64, rolle: int64, odcid: int64, olen: i
   v.zuletzt := NowMs();
   v.cwnd := Q_FENSTER0; v.imFlug := 0; v.ssthresh := $7FFFFFFFFFFF; v.erholungAb := 0;
   v.srtt := 0; v.rttvar := 0; v.minRtt := 0; v.letzteRtt := 0;
+  v.paceKredit := Q_FENSTER0; v.paceUm := v.zuletzt; v.gebremst := 0;
   v.ptoZahl := 0; v.ackExp := 3; v.maxAckMs := 25; v.voll := 0; v.letzteBest := 0; v.groesse := 0;
   v.eigen := _qNull(Q_EIGENCID * Q_ECID); v.cidNaechste := 1; v.peerCidGrenze := 2; v.rxCid := 0;
   v.cids := _qNull(Q_CIDS * Q_CID + 8); v.dcidSeq := 0; v.cidWeg := 0; v.keinWandern := 0;
@@ -3578,7 +3615,7 @@ pub fn QUICStreamWrite(ref stream: QUICStream, data: int64, len: int64): int64 {
   _qPumpe(v, 0);
   // Wie ohne Staukontrolle: bei Rueckkehr ist alles auf dem Draht, was die
   // Flusskontrolle erlaubt -- sonst verwirft ein sofortiges Disconnect den Rest.
-  while (s.id == stream.streamId && s.txSent < s.txLen && v.voll == 1 && v.zu == 0 && NowMs() < bis) { _qPumpe(v, 10); }
+  while (s.id == stream.streamId && s.txSent < s.txLen && (v.voll == 1 || v.gebremst == 1) && v.zu == 0 && NowMs() < bis) { _qPumpe(v, 10); }
   return len;
 }
 

@@ -186,11 +186,13 @@ class SperrRueck(asyncio.DatagramProtocol):
 
 class Stau(asyncio.DatagramProtocol):
     """Umlaufzeit 200 ms (nur der Rueckweg wartet). Zaehlt die Byte des Clients
-    je Schub (Pause >= 80 ms) und verwirft genau das 36. grosse Datagramm."""
+    je Schub und verwirft genau das 36. grosse Datagramm. Ein Schub ist alles
+    innerhalb eines Umlaufs ab seinem ersten Datagramm (Fenster 190 ms) -- eine
+    Pausenerkennung sieht mit Pacing (RFC 9002 7.7) keine Grenzen mehr."""
 
     def __init__(self):
         self.auf, self.klient = None, None
-        self.letzt, self.schub, self.n = None, 0, 0
+        self.beginn, self.schub, self.n = None, 0, 0
 
     def connection_made(self, t):
         self.t = t
@@ -199,10 +201,11 @@ class Stau(asyncio.DatagramProtocol):
         self.klient = addr
         jetzt = asyncio.get_running_loop().time()
         if len(data) > 1000 and not data[0] & 0x80:
-            if self.letzt is not None and jetzt - self.letzt >= 0.08:
+            if self.beginn is None:
+                self.beginn = jetzt
+            elif jetzt - self.beginn >= 0.19:
                 melde("schub", self.schub)
-                self.schub = 0
-            self.letzt = jetzt
+                self.schub, self.beginn = 0, jetzt
             self.schub += len(data)
             self.n += 1
             if self.n == 36:

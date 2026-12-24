@@ -223,4 +223,12 @@ if [ $AIO = 1 ]; then
   hat "$TMP/c" "^stroeme_gut 40" "ECN: Gegenstelle ohne ECN-Zaehler (aioquic) -- Verbindung laeuft"
 fi
 
+# ── Pacing (RFC 9002 7.7) ──
+# Umlauf 100 ms: ohne Takt geht ein ganzes Fenster in einem Schub hinaus.
+server ecn; proxy takt; lyxclient ecn "$VPORT"; wait $SRV; kill $PX 2>/dev/null
+hat "$TMP/s" "^byte=800000" "Pacing: 800000 Byte angekommen"
+SCHUB=$(grep '^schub ' "$TMP/x" | tail -1 | awk '{print $2}')
+[ -n "$SCHUB" ] && [ "$SCHUB" -le 24 ] && ok "Pacing: hoechstens $SCHUB volle Datagramme in 5 ms" || no "Pacing: Schub" "'$SCHUB' Datagramme in 5 ms"
+[ "$(wert "$TMP/c" fenster)" -gt 40000 ] 2>/dev/null && ok "Pacing: das Fenster waechst weiter ($(wert "$TMP/c" fenster))" || no "Pacing: Fenster" "$(wert "$TMP/c" fenster)"
+
 echo "--- $PASS PASS, $FAIL FAIL"; [ "$FAIL" -eq 0 ]
