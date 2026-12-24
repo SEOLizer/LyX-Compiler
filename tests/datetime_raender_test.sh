@@ -215,5 +215,19 @@ fn main(): int64 {
   return 0;
 }'
 
+# ── #3946 ─────────────────────────────────────────────────────────────────
+Z="$KOPF"'
+fn main(): int64 {
+  var o: pchar := alloc(64) as pchar;
+  Format(0, "%Y-%m-%dT%H:%M:%S%z %Z"c, o); s(o);
+  z(GetTimezoneOffset());
+  return 0;
+}'
+for f in 'CET-1 3600' 'EST5 -18000' 'IST-5:30 19800' '<+0330>-3:30 12600' '<-03>3 -10800' '<+03 0' 'Europe/Berlin 0'; do
+  tz="${f% *}"; off="${f##* }"
+  lauf "#3946: TZ=$tz" "[1970-01-01T00:00:00+0000 UTC]
+$off" "$Z" "$tz"
+done
+
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
