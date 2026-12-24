@@ -275,4 +275,23 @@ fn main(): int64 { return f2(); }' "Array-Element"
 laut "Typargument im Rumpf einer importierten Unit" 'import u.a3;
 fn main(): int64 { return f3(); }' "Typargument"
 
+wert "f64-Argumente durch fn-Typ (Local, Alias, Modulvariable, Parameter)" "x86" 'type F = fn(f64): f64;
+type G = fn(f64, f64, f64, f64, f64, f64, f64, f64): f64;
+fn d(x: f64): f64 { return x + 0.5; }
+fn acht(a: f64, b: f64, c: f64, d2: f64, e: f64, f: f64, g: f64, h: f64): f64 { return a + h; }
+var gf: F;
+fn p(f: fn(f64): f64): f64 { return f(7); }
+fn pa(f: F): f64 { return f(8); }
+fn main(): int64 {
+  var f: fn(f64): f64 := d;
+  var g: F := d;
+  gf := d;
+  var h: G := acht;
+  PrintLn(f(3)); PrintLn(g(4)); PrintLn(gf(5)); PrintLn(f(f(6))); PrintLn(p(d)); PrintLn(pa(d)); PrintLn(h(1,2,3,4,5,6,7,8));
+  var k: fn(f64): f64 := fn(x: f64): f64 { return x * 2.0; };
+  PrintLn(k(9));
+  return 0;
+}
+' "3.500000 4.500000 5.500000 7.000000 7.500000 8.500000 9.000000 18.000000"
+
 [ "$FAIL" = 0 ] && echo "ALL PASS" && exit 0; exit 1

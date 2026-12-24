@@ -1784,6 +1784,8 @@ pub type Codegen = class {
   // geschriebenem Funktionstyp (`fn(...): P`, ohne Namen fuer die fnAlias-Liste).
   // 8 Byte je Local, 0 = kein Struct. Wer localFnRetSatz setzt, setzt auch dies.
   localFnRetStruct:  int64;
+  localFnTyp:        int64;  // #4042: fn(..)-Typknoten des Locals, -1 = keiner oder per Alias
+  cgFnTyp:           int64;  // #4042: fn-Typknoten des gerade gerufenen Werts, -1 = unbekannt
   foldBuf:          int64;  // WP-10g: scratch for cg_tryFold constant-folding results
 
   // Temporary buffer tracking (BUG-02: prevent mmap leaks)
@@ -2711,6 +2713,9 @@ pub type Codegen = class {
       var frst: int64 := alloc(nc * 8);       // #3603
       memcpy(frst, self.localFnRetStruct, self.localCount * 8);
       self.localFnRetStruct := frst;
+      var fty: int64 := alloc(nc * 8);        // #4042
+      memcpy(fty, self.localFnTyp, self.localCount * 8);
+      self.localFnTyp := fty;
       self.localCap := nc;
     }
     self.frameSize += 8;
@@ -2743,6 +2748,7 @@ pub type Codegen = class {
     poke8(self.localFnPtrF64     + self.localCount, 0);  // #1565
     poke8(self.localFnRetSatz    + self.localCount, 0);  // #2143
     poke64(self.localFnRetStruct + self.localCount * 8, 0);  // #3603
+    poke64(self.localFnTyp + self.localCount * 8, 0 - 1);    // #4042
     self.localCount += 1;
     return 0 - self.frameSize;
   }
@@ -9063,15 +9069,90 @@ pub type Codegen = class {
   // verdeckte), `verdeckt` = vom Aufrufer VORHER gepushte Woerter (Rueckgabe-
   // zeiger). Liefert, wie viele explizite Argumente in Register gehen; nach dem
   // `call` raeumt cg_popStackArgs(Anzahl + verdeckte) den Stapel.
+  // #4042: fn(..)-Knoten zu einem Typknoten: er selbst oder der Alias dieser Datei.
+  fn cg_fnTypKnoten(t: int64): int64 {
+    if (t < 0) { return 0 - 1; }
+    if (self.cg_nkind(t) == CGN_FN_PTR_NODE) { return t; }
+    if (self.cg_nkind(t) != 60) { return 0 - 1; }
+    return self.cg_fnAliasKnoten(self.cg_nsval(t), self.cg_nslen(t));
+  }
+
+  fn cg_fnAliasKnoten(name: pchar, nlen: int64): int64 {
+    if (name == 0 as pchar || nlen <= 0 || self.pNodes != self.cgMainNodes) { return 0 - 1; }
+    var cur: int64 := self.cgMainHead;
+    while (cur >= 0) {
+      if (self.cg_nkind(cur) == CGN_TYPE_DECL && self.cg_seq(self.cg_nsval(cur), self.cg_nslen(cur), name, nlen) != 0) {
+        var z: int64 := self.cg_nc0(cur);
+        if (z >= 0 && self.cg_nkind(z) == CGN_FN_PTR_NODE) { return z; }
+        return 0 - 1;
+      }
+      cur := self.cg_nnext(cur);
+    }
+    return 0 - 1;
+  }
+
+  fn cg_localFnTyp(idx: int64): int64 {
+    var t: int64 := peek64(self.localFnTyp + idx * 8);
+    if (t >= 0) { return t; }
+    var tb: int64 := self.localTypes + idx * CG_LOCTYPE_SZ;
+    return self.cg_fnAliasKnoten(peek64(tb) as pchar, peek64(tb + CG_LOCTYPE_OFF_LEN));
+  }
+
+  // #4042: fn(..)-Knoten der Variable `name` (Local, erfasst oder Modulvariable), sonst -1.
+  fn cg_fnTypVonName(name: pchar, nlen: int64): int64 {
+    var li: int64 := self.cg_findLocalIdx(name, nlen);
+    if (li < 0) { li := self.cg_capOuterIdx(name, nlen); }
+    if (li >= 0) { return self.cg_localFnTyp(li); }
+    // Erst die Tabelle: die Kettensuche je Funktionsaufruf waere quadratisch.
+    if (self.pNodes != self.cgMainNodes || self.cg_findGlobalIdx(name, nlen) < 0) { return 0 - 1; }
+    var cur: int64 := self.cgMainHead;
+    while (cur >= 0) {
+      if (self.cg_nkind(cur) == CGN_VAR_DECL && self.cg_seq(self.cg_nsval(cur), self.cg_nslen(cur), name, nlen) != 0) {
+        return self.cg_fnTypKnoten(self.cg_nc0(cur));
+      }
+      cur := self.cg_nnext(cur);
+    }
+    return 0 - 1;
+  }
+
+  // #4042: CGN_CAST-Knoten, der `wert` in den Typ `typ` wandelt.
+  fn cg_castKnoten(wert: int64, typ: int64): int64 {
+    var cst: int64 := self.cg_neuerKnoten();
+    var coff: int64 := self.cg_noff(cst);
+    poke64(coff + CG_OFF_KIND, CGN_CAST);
+    poke64(coff + CG_OFF_IVAL, 0);   // #3524: iVal 1 hiesse `as?`
+    poke64(coff + CG_OFF_C0,   wert);
+    poke64(coff + CG_OFF_C1,   typ);
+    poke64(coff + CG_OFF_C2,   0 - 1);
+    poke64(coff + CG_OFF_C3,   0 - 1);
+    poke64(coff + CG_OFF_NEXT, 0 - 1);
+    return cst;
+  }
+
   fn cg_indirektArgs(argNode: int64, regPlaetze: int64, verdeckt: int64): int64 {
+    // #4042: Parametertypen des gerufenen Werts. Ohne sie ging `f(3)` an
+    // fn(f64) als Bitmuster ins Register.
+    var fnTyp: int64 := self.cgFnTyp;
+    self.cgFnTyp := 0 - 1;   // gilt nicht fuer geschachtelte Aufrufe in den Argumenten
+    var pt: int64 := 0 - 1;
+    if (fnTyp >= 0) { pt := self.cg_nc0(fnTyp); }
     var n: int64 := 0;
     var cur: int64 := argNode;
     while (cur >= 0) {
-      self.cg_genExpr(cur);
+      var wert: int64 := cur;
+      if (pt >= 0) {
+        if (self.cg_nkind(pt) == 60 && self.cg_isFloatTypeName(self.cg_nsval(pt), self.cg_nslen(pt)) != 0
+            && self.cg_istSicherGanz(cur) != 0) {
+          wert := self.cg_castKnoten(cur, pt);
+        }
+        pt := self.cg_nnext(pt);
+      }
+      self.cg_genExpr(wert);
       self.cg_pushRax();
       n := n + 1;
       cur := self.cg_nnext(cur);
     }
+    self.cgFnTyp := fnTyp;   // der Satz-Aufruf hat zwei Zweige mit denselben Argumenten
     if (n <= regPlaetze) { return n; }
     self.cg_argsOrdnen(n + verdeckt, regPlaetze + verdeckt);
     return regPlaetze;
@@ -10829,6 +10910,15 @@ pub type Codegen = class {
         var afR: int64 := self.cg_isF64Func(afN, peek64(afLc));
         free(afLc, 8);
         return afR;
+      }
+      // #4042: Ruf ueber einen Funktionswert -- der Rueckgabetyp steht am fn-Typ,
+      // auch wenn er nur per Alias benannt ist.
+      if (self.cg_nival(ni) == 0) {
+        var wt: int64 := self.cg_fnTypVonName(fp, fl);
+        if (wt >= 0) {
+          var wr: int64 := self.cg_nc1(wt);
+          if (wr >= 0 && self.cg_nkind(wr) == 60) { return self.cg_isFloatTypeName(self.cg_nsval(wr), self.cg_nslen(wr)); }
+        }
       }
       // #3546: `super.M()` (iVal 3) ist ein Methodenaufruf wie iVal 1; der
       // Empfaenger ist dort kein Ausdruck, die Klasse kommt aus cg_rufKlassenStart.
@@ -21528,6 +21618,7 @@ pub type Codegen = class {
         poke8(self.localFnPtrF64 + self.localCount - 1, self.cg_fnPtrRetArt(ptypeNode));   // #3233
         poke8(self.localFnRetSatz + self.localCount - 1, self.cg_fnPtrRetTiefe(ptypeNode));   // #2143
         poke64(self.localFnRetStruct + (self.localCount - 1) * 8, self.cg_fnPtrRetStructBytes(ptypeNode));   // #3603
+        poke64(self.localFnTyp + (self.localCount - 1) * 8, ptypeNode);   // #4042
       }
       if (paramIdx == 1) { self.cg_spillRsi(poff); }
       else if (paramIdx == 2) { self.cg_spillRdx(poff); }
@@ -23383,6 +23474,7 @@ pub type Codegen = class {
           poke8(self.localFnPtrF64 + self.localCount - 1, self.cg_fnPtrRetArt(cptype));   // #3233
           poke8(self.localFnRetSatz + self.localCount - 1, self.cg_fnPtrRetTiefe(cptype));   // #2143
           poke64(self.localFnRetStruct + (self.localCount - 1) * 8, self.cg_fnPtrRetStructBytes(cptype));   // #3603
+          poke64(self.localFnTyp + (self.localCount - 1) * 8, cptype);   // #4042
         }
         if (cparamIdx >= cRegMax) {
           self.cg_loadRax(cStapelOff);
@@ -26494,7 +26586,9 @@ pub type Codegen = class {
           var ccArt: int64 := self.cg_localRufArt(peek64(self.closureCapturedIdxBuf + ccIdx * 8));
           // #3603: die Struct-Groesse des gefangenen Werts steht am Local des Erzeugers.
           var ccSret: int64 := peek64(self.localFnRetStruct + peek64(self.closureCapturedIdxBuf + ccIdx * 8) * 8);
+          self.cgFnTyp := self.cg_localFnTyp(peek64(self.closureCapturedIdxBuf + ccIdx * 8));   // #4042
           self.cg_genFnWertRuf(argNode, 1, ccIdx, ccArt, ccSret);
+          self.cgFnTyp := 0 - 1;
           return;
         }
       }
@@ -26516,6 +26610,7 @@ pub type Codegen = class {
           return;
         }
         if (gfIdx >= 0 && peek8(self.globalIsFnPtr + gfIdx) != 0) {
+          self.cgFnTyp := self.cg_fnTypVonName(fname, fnlen);   // #4042
           var gfSret: int64 := self.cg_fnAliasRetStructBytes(fname, fnlen);
           if (gfSret <= 0) { gfSret := self.cg_globalRetStructBytes(fname, fnlen); }
           // #2084: Stapel-, verdeckte und Registerargumente wie beim direkten Aufruf.
@@ -26524,6 +26619,7 @@ pub type Codegen = class {
           var gfN: int64 := self.cg_argAnzahl(argNode);
           var gfArgc: int64 := self.cg_indirektSretVorschub(gfSret);
           gfArgc := gfArgc + self.cg_indirektArgs(argNode, 6 - gfVerdeckt, gfVerdeckt);
+          self.cgFnTyp := 0 - 1;
           self.cg_loadRaxGlobal(self.cg_findGlobal(fname, fnlen));   // rax = Codeadresse
           self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC3);      // mov rbx, rax
           if (gfArgc >= 6) { self.cg_e8(0x41); self.cg_e8(0x59); }   // pop r9
@@ -26545,7 +26641,10 @@ pub type Codegen = class {
         // #2133: die Entscheidung steht in cg_localRufArt.
         var clIdx: int64 := self.cg_findLocalIdx(fname, fnlen);
         var clArt: int64 := self.cg_localRufArt(clIdx);
-        self.cg_genFnWertRuf(argNode, 0, clOff, clArt, self.cg_indirektRetStructBytes(fname, fnlen));
+        var clSretB: int64 := self.cg_indirektRetStructBytes(fname, fnlen);
+        self.cgFnTyp := self.cg_fnTypVonName(fname, fnlen);   // #4042
+        self.cg_genFnWertRuf(argNode, 0, clOff, clArt, clSretB);
+        self.cgFnTyp := 0 - 1;
         return;
       }
     }
@@ -31629,6 +31728,7 @@ pub type Codegen = class {
         poke8(self.localFnPtrF64 + localIdx, self.cg_fnPtrRetArt(typeNode));   // #1565, #3233
         poke8(self.localFnRetSatz + localIdx, self.cg_fnPtrRetTiefe(typeNode));   // #2143
         poke64(self.localFnRetStruct + (localIdx) * 8, self.cg_fnPtrRetStructBytes(typeNode));   // #3603
+        poke64(self.localFnTyp + (localIdx) * 8, typeNode);   // #4042
         if (self.cg_fnTypArt(typeNode) == 1) {
         self.cg_rejectCapturingClosure(self.cg_nc1(ni),
           "als Wert einer Variablen mit `fn(...)`-Typ"c);
@@ -33888,6 +33988,7 @@ pub type Codegen = class {
         poke8(self.localFnPtrF64 + self.localCount - 1, self.cg_fnPtrRetArt(ptypeNode));   // #3233
         poke8(self.localFnRetSatz + self.localCount - 1, self.cg_fnPtrRetTiefe(ptypeNode));   // #2143
         poke64(self.localFnRetStruct + (self.localCount - 1) * 8, self.cg_fnPtrRetStructBytes(ptypeNode));   // #3603
+        poke64(self.localFnTyp + (self.localCount - 1) * 8, ptypeNode);   // #4042
       }
 
     } else if (k == CGN_AT_DIRECTIVE) {  // WP-CS-07 / WP-AS-04/05
@@ -41361,6 +41462,7 @@ pub type Codegen = class {
         poke8(self.localFnPtrF64 + self.localCount - 1, self.cg_fnPtrRetArt(ptypeNode));   // #3233
         poke8(self.localFnRetSatz + self.localCount - 1, self.cg_fnPtrRetTiefe(ptypeNode));   // #2143
         poke64(self.localFnRetStruct + (self.localCount - 1) * 8, self.cg_fnPtrRetStructBytes(ptypeNode));   // #3603
+        poke64(self.localFnTyp + (self.localCount - 1) * 8, ptypeNode);   // #4042
       }
       // #1595: Bei Struct-Rueckgabe belegt der verdeckte Zeiger rdi.
       var regIdx: int64 := paramIdx;
@@ -46234,6 +46336,8 @@ pub type Codegen = class {
     self.localFnPtrF64    := alloc(self.localCap);   // #1565
     self.localFnRetSatz   := alloc(self.localCap);   // #2143
     self.localFnRetStruct := alloc(self.localCap * 8);   // #3603
+    self.localFnTyp       := alloc(self.localCap * 8);   // #4042
+    self.cgFnTyp          := 0 - 1;
 
     // BUG-02: Temporary buffer tracking (prevent mmap leaks)
     self.tempBufCap   := 64;
