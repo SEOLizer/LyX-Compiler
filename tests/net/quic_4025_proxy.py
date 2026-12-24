@@ -8,9 +8,12 @@
 #            Version Negotiation, die nur Version 2 nennt
 #   adresse  sobald ein Initial einen Token traegt, aendert sich die Server-Seite
 #   mitschnitt leitet nur weiter (die "lang"-Zeilen zaehlen)
+#   ecnmit   leitet die ECN-Bits weiter und meldet am Ende je 100 die Zahlen
+#   ce       jedes 20. Datagramm zum Server bekommt CE
+#   ecnweg   loescht die ECN-Bits in beiden Richtungen
 #   rebind   nach einer Pause von 300 ms wechselt einmal die Server-Seite (NAT)
 # Meldet je Server-Datagramm mit kurzem Kopf: "srv <pfad> <byte> <dcid>".
-import socket, select, sys, time
+import socket, select, struct, sys, time
 
 ZIEL, MODUS = ("127.0.0.1", int(sys.argv[1])), sys.argv[2]
 
@@ -29,9 +32,17 @@ def traegt_token(d):
     return d[p] != 0
 
 
+def schick(x, daten, ziel, tos):
+    x.sendmsg([daten], [(socket.IPPROTO_IP, socket.IP_TOS, struct.pack("i", tos))], 0, ziel)
+
+
+marken = [[0, 0, 0, 0], [0, 0, 0, 0]]
+
+
 def neu():
     x = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     x.bind(("127.0.0.1", 0))
+    x.setsockopt(socket.IPPROTO_IP, 13, 1)          # IP_RECVTOS
     return x
 
 
@@ -43,9 +54,17 @@ klient, n = None, [0, 0]
 sperre, zuletzt, gewechselt = {}, 0.0, False
 while True:
     for s in select.select([vorn] + pfade, [], [], 60)[0]:
-        daten, von = s.recvfrom(65535)
+        daten, hilf, _, von = s.recvmsg(65535, socket.CMSG_SPACE(4))
+        tos = next((d[0] & 3 for e, a, d in hilf if e == socket.IPPROTO_IP and a == socket.IP_TOS), 0)
         r = 0 if s is vorn else 1
         n[r] += 1
+        marken[r][tos] += 1
+        if n[r] % 10 == 0:
+            melde("marken", r, "ohne", marken[r][0], "ect0", marken[r][2])
+        if MODUS == "ecnweg":
+            tos = 0
+        if MODUS == "ce" and r == 0 and n[r] % 20 == 0:
+            tos = 3
         jetzt = time.monotonic()
         if MODUS == "verlust" and n[r] % 7 == 3:
             melde("verworfen", r)
@@ -82,7 +101,7 @@ while True:
             k = ports[von]
             if jetzt < sperre.get(k, 0):
                 continue
-            pfade[k].sendto(daten, ZIEL)
+            schick(pfade[k], daten, ZIEL, tos)
         elif klient:
             k = pfade.index(s)
             if daten[0] & 0x80:
@@ -91,4 +110,4 @@ while True:
                 melde("srv", k, len(daten), daten[1:9].hex(), "gesperrt" if jetzt < sperre.get(k, 0) else "")
             zuletzt = jetzt
             ziele = [p for p, i in ports.items() if i == k]
-            vorn.sendto(daten, ziele[-1] if ziele else klient)
+            schick(vorn, daten, ziele[-1] if ziele else klient, tos)

@@ -144,6 +144,7 @@ if [ $AIO = 1 ]; then
     lyxclient $1; kill $SRV 2>/dev/null; wait $SRV 2>/dev/null
     hat "$TMP/c" "^version=$2\$" "Lyx-Client $1 gegen aioquic-Server: Version $2"
     hat "$TMP/c" "^echo=1" "Lyx-Client $1 gegen aioquic-Server: bitgleich"
+    hat "$TMP/c" "^ecn=0" "ECN: aioquic bestaetigt ohne Zaehler -- Lyx-Client $1 gibt ECN auf"
   done
 fi
 
@@ -195,6 +196,31 @@ if [ $AIO = 1 ]; then
   hat "$TMP/c" "^wieder2 0" "Tickets: aus Version 1 nicht in Version 2 angenommen (voller Handschlag)"
   hat "$TMP/c" "^echo2 1" "Tickets: die v2-Verbindung laeuft trotzdem"
   hat "$TMP/c" "^wieder3 1" "Tickets: in Version 1 angenommen (Gegenprobe)"
+fi
+
+# ── ECN (RFC 9000 13.4) ──
+ecnfall() { server ecn; proxy $1; lyxclient ecn "$VPORT"; wait $SRV; kill $PX 2>/dev/null
+  hat "$TMP/s" "^byte=800000" "ECN $1: 800000 Byte angekommen"; }
+wert() { sed -n "s/^$2=//p" "$1" | head -1; }
+ecnfall ecnmit
+hat "$TMP/c" "^ecn=2" "ECN: Client hat den Pfad belegt"
+hat "$TMP/s" "^ecn=2" "ECN: Server hat den Pfad belegt"
+hat "$TMP/c" "^ce=0" "ECN: ohne Stau keine CE-Meldung"
+hat "$TMP/x" "^marken 0 ohne 0 ect0 [1-9]" "ECN: jedes Paket des Clients traegt ECT(0)"
+hat "$TMP/x" "^marken 1 ohne 0 ect0 [1-9]" "ECN: jedes Paket des Servers traegt ECT(0)"
+F1=$(wert "$TMP/c" fenster)
+ecnfall ce
+hat "$TMP/c" "^ecn=2" "CE: ECN bleibt belegt"
+[ "$(wert "$TMP/c" ce)" -ge 10 ] 2>/dev/null && ok "CE: Marken kommen ueber ACK_ECN zurueck ($(wert "$TMP/c" ce))" || no "CE: Marken" "$(wert "$TMP/c" ce)"
+F2=$(wert "$TMP/c" fenster)
+[ -n "$F1" ] && [ -n "$F2" ] && [ "$F2" -lt $((F1 / 2)) ] && ok "CE bremst: Fenster $F2 statt $F1" || no "CE bremst nicht" "Fenster $F2 statt $F1"
+ecnfall ecnweg
+hat "$TMP/c" "^ecn=0" "ECN geloescht: Client gibt ECN auf"
+hat "$TMP/x" "^marken 0 ohne [1-9][0-9]* ect0" "ECN geloescht: Client sendet danach unmarkiert"
+if [ $AIO = 1 ]; then
+  server ecn; : >"$TMP/c"; lyxclient ecn; wait $SRV
+  server stroeme; proxy ecnmit; PORT_ALT=$PORT; PORT=$VPORT; peer stroeme; PORT=$PORT_ALT; wait $SRV; kill $PX 2>/dev/null
+  hat "$TMP/c" "^stroeme_gut 40" "ECN: Gegenstelle ohne ECN-Zaehler (aioquic) -- Verbindung laeuft"
 fi
 
 echo "--- $PASS PASS, $FAIL FAIL"; [ "$FAIL" -eq 0 ]
