@@ -307,7 +307,8 @@ die das ALSA-Plugin braucht. Gemessen mit dem PipeWire-Plugin unter Linux x86-64
 
 Ein anderes Plugin kann andere Aufrufe verlangen; `--seccomp-trap` und `strace -f`
 nennen den abgewiesenen. Das ist eine weite Rechtemenge. Wer sie nicht vergeben
-will, legt die Tonausgabe in einen eigenen Prozess ohne `@capabilities`.
+will, legt die Tonausgabe in einen getrennt gestarteten Dienst ohne `@capabilities` —
+kein Kindprozess des gehaerteten Programms, denn ein Kind erbt den Filter.
 
 ## 4. Capability-Argumente
 
