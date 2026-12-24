@@ -46,6 +46,24 @@ fn P(name: pchar, r: int64) {
   PrintStr("\n"c); PrintStr(name); PrintStr("="c); PrintInt(r); PrintStr("\n"c);
 }
 
+// Entscheider gegen Sollwert: x op y (Konstanten) gegen CONST soll. Gezaehlt
+// wird nur ein BEWEIS; rechnet _sym anders als _lauf, bleibt er aus.
+var gFaelle: int64 := 0;
+var gBewiesen: int64 := 0;
+fn T(tv: IrTv, m: IRModule, a: int64, b: int64, op: int64, x: int64, y: int64, soll: int64) {
+  I(a, 0, IRO_CONST_INT, 20, 0 - 1, 0 - 1, x);
+  I(a, 1, IRO_CONST_INT, 21, 0 - 1, 0 - 1, y);
+  I(a, 2, op, 0, 20, 21, 0);
+  I(b, 0, IRO_CONST_INT, 0, 0 - 1, 0 - 1, soll);
+  var vor: int64 := peek64(tv.sBew + TV_P_FALTEN * 8);
+  var r: int64 := tv.vergleiche(m, TV_P_FALTEN, "f"c, a, 3, b, 1);
+  gFaelle += 1;
+  if r == 0 && peek64(tv.sBew + TV_P_FALTEN * 8) == vor + 1 { gBewiesen += 1; }
+  else { PrintStr("\nabweichend: op="c); PrintInt(op); PrintStr(" x="c); PrintInt(x); PrintStr(" y="c); PrintInt(y); PrintStr("\n"c); }
+}
+
+fn B(w: bool): int64 { if w { return 1; } return 0; }
+
 fn main(): int64 {
   var m: IRModule := new IRModule();
   m.init();
@@ -270,6 +288,79 @@ fn main(): int64 {
   P("memsetGleich"c, tv.vergleiche(m, TV_P_CSE, "f"c, a, 4, a, 4));
   P("memsetLaenge"c, tv.vergleiche(m, TV_P_CSE, "f"c, a, 4, b, 4));
 
+  // #4031 Entscheider-Semantik je Opcode an Eckwerten
+  var min: int64 := 1 << 63;
+  var max: int64 := min ^ (0 - 1);
+  var werte: int64 := alloc(7 * 8);
+  poke64(werte, 0); poke64(werte + 8, 1); poke64(werte + 16, 0 - 1); poke64(werte + 24, min);
+  poke64(werte + 32, max); poke64(werte + 40, 65); poke64(werte + 48, 1311768467294899695);
+  var i: int64 := 0;
+  while i < 7 {
+    var x: int64 := peek64(werte + i * 8);
+    T(tv, m, a, b, IRO_NEG, x, 0, 0 - x);
+    T(tv, m, a, b, IRO_NOT, x, 0, x ^ (0 - 1));
+    T(tv, m, a, b, IRO_BITNOT, x, 0, x ^ (0 - 1));
+    var j: int64 := 0;
+    while j < 7 {
+      var y: int64 := peek64(werte + j * 8);
+      var n: int64 := y & 63;
+      var lr: int64 := x >> n;
+      if n > 0 { lr := lr & ((1 << (64 - n)) - 1); }
+      T(tv, m, a, b, IRO_ADD, x, y, x + y);
+      T(tv, m, a, b, IRO_SUB, x, y, x - y);
+      T(tv, m, a, b, IRO_BITAND, x, y, x & y);
+      T(tv, m, a, b, IRO_OR, x, y, x | y);
+      T(tv, m, a, b, IRO_XOR, x, y, x ^ y);
+      T(tv, m, a, b, IRO_SHL, x, y, x << n);
+      T(tv, m, a, b, IRO_SHR, x, y, lr);
+      T(tv, m, a, b, IRO_SAR, x, y, x >> n);
+      T(tv, m, a, b, IRO_CMP_EQ, x, y, B(x == y));
+      T(tv, m, a, b, IRO_CMP_NEQ, x, y, B(x != y));
+      T(tv, m, a, b, IRO_CMP_LT, x, y, B(x < y));
+      T(tv, m, a, b, IRO_CMP_LE, x, y, B(x <= y));
+      T(tv, m, a, b, IRO_CMP_GT, x, y, B(x > y));
+      T(tv, m, a, b, IRO_CMP_GE, x, y, B(x >= y));
+      T(tv, m, a, b, IRO_CMP_ULT, x, y, B((x ^ min) < (y ^ min)));
+      T(tv, m, a, b, IRO_CMP_UGT, x, y, B((x ^ min) > (y ^ min)));
+      j += 1;
+    }
+    i += 1;
+  }
+  P("opFaelle"c, gFaelle);
+  P("opBewiesen"c, gBewiesen);
+
+  // #4031 @-Adresse und poke ueber den Zeiger (Builtin 203): b := 5; poke(@b, 9)
+  I(a, 0, IRO_CONST_INT, 30, N, N, 5);
+  I(a, 1, IRO_LOAD_LOCAL_ADDR, 40, 30, N, 0);
+  I(a, 2, IRO_CONST_INT, 41, N, N, 9);
+  I(a, 3, IRO_CALL_BUILTIN, 20, 40, N, 203);
+  I(a, 4, IRO_LOAD_LOCAL, 0, 30, N, 0);
+  I(b, 0, IRO_CONST_INT, 30, N, N, 5);
+  I(b, 1, IRO_LOAD_LOCAL_ADDR, 40, 30, N, 0);
+  I(b, 2, IRO_CONST_INT, 41, N, N, 9);
+  I(b, 3, IRO_CALL_BUILTIN, 20, 40, N, 203);
+  I(b, 4, IRO_CONST_INT, 0, N, N, 5);
+  P("pokeAlt"c, tv.vergleiche(m, TV_P_SCCP, "f"c, a, 5, b, 5));
+
+  // #4031 SIMD: v := int32[2]; v[0] := 3; return (v + v)[0]
+  I(a, 0, IRO_CONST_INT, 20, N, N, 2);
+  I(a, 1, IRO_SIMD_NEW, 21, 20, N, 4);
+  I(a, 2, IRO_CONST_INT, 22, N, N, 0);
+  I(a, 3, IRO_CONST_INT, 23, N, N, 3);
+  I(a, 4, IRO_SIMD_STORE_ELEM, 22, 23, 21, 20);
+  I(a, 5, IRO_SIMD_ADD, 24, 21, 21, 20);
+  I(a, 6, IRO_SIMD_LOAD_ELEM, 0, 24, 22, 20);
+  I(b, 0, IRO_CONST_INT, 20, N, N, 2);
+  I(b, 1, IRO_SIMD_NEW, 21, 20, N, 4);
+  I(b, 2, IRO_CONST_INT, 22, N, N, 0);
+  I(b, 3, IRO_CONST_INT, 23, N, N, 3);
+  I(b, 4, IRO_SIMD_STORE_ELEM, 22, 23, 21, 20);
+  I(b, 5, IRO_SIMD_ADD, 24, 21, 21, 20);
+  I(b, 6, IRO_CONST_INT, 0, N, N, 6);
+  P("simdRichtig"c, tv.vergleiche(m, TV_P_CSE, "f"c, a, 7, b, 7));
+  I(b, 6, IRO_CONST_INT, 0, N, N, 3);
+  P("simdFalsch"c, tv.vergleiche(m, TV_P_CSE, "f"c, a, 7, b, 7));
+
   // 18-22: #3875 Builtin-Argumente. Arg-Slots 0 und 1 (Stelligkeit 2 = immFloat 3):
   // gleiche Id und Reihenfolge, aber geaendertes oder vertauschtes Argument.
   I(a, 0, IRO_CONST_INT, 0, N, N, 11);
@@ -363,6 +454,11 @@ else
   chk zweig 0 "Verzweigung gegen vorzeichenlosen Vergleich"
   chk zweigBewiesen 1 "ueber Spruenge bewiesen"
   chk divEinTeiler 1 "Abbruch bei genau einem Teiler wird gefunden"
+  chk opFaelle 805 "Entscheider-Tabelle vollstaendig gelaufen"
+  chk opBewiesen 805 "_sym rechnet je Opcode wie erwartet (bewiesen)"
+  chk pokeAlt 1 "alte Konstante trotz poke ueber den Zeiger wird gemeldet"
+  chk simdRichtig 0 "SIMD NEW/STORE/ADD/LOAD gerechnet"
+  chk simdFalsch 1 "falscher SIMD-Wert wird gemeldet"
   chk memsetGleich 0 "memset hat eine Stelligkeit"
   chk memsetLaenge 1 "und sein drittes Argument zaehlt"
   chk bltGleich 0 "gleiche Builtin-Argumente werden durchgelassen (#3875)"
