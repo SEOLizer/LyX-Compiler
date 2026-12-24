@@ -366,7 +366,8 @@ pub fn stringify(dest: pchar, pipe_str: pchar): pchar {
 //     mit Fehler gerechnet (wenige ulp); zu gross (Ergebnis unendlich) ist ein
 //     Fehler, zu klein wird 0.
 //   - Doppelte Schluessel in einem Objekt sind ein Fehler (JSONT_ERR_DUP), an
-//     der Stelle des zweiten Schluessels. Die Pruefung ist linear je Objekt.
+//     der Stelle des zweiten Schluessels. Die Pruefung nutzt ab 32 Schluesseln eine
+//     Hashtabelle (#4006).
 //   - Grenzen: Eingabe hoechstens JSONT_MAX_BYTES (16 MiB), Verschachtelung
 //     hoechstens JSONT_MAX_DEPTH (128) Ebenen Arrays/Objekte.
 //
@@ -788,23 +789,99 @@ fn jtValue(d: int64, depth: int64): int64 {
   return jtFail(d, JSONT_ERR_SYNTAX, p);
 }
 
+// #4006: Ab JT_HASH_AB Schluesseln traegt der Objektknoten in JT_SPTR eine
+// Hashtabelle (offene Adressierung, Eintrag = Kindknoten + 1) und in JT_SLEN
+// ihre Groesse. JsonParse gibt die Tabellen am Ende frei.
+con JT_HASH_AB: int64 := 32;
+
+fn jtKeyHash(kp: int64, kl: int64): int64 {
+  var h: int64 := 2166136261;
+  var i: int64 := 0;
+  while (i < kl) {
+    h := ((h ^ (peek8(kp + i) & 255)) * 16777619) & 0xFFFFFFFF;
+    i := i + 1;
+  }
+  return h;
+}
+
+fn jtKeyEq(cn: int64, kp: int64, kl: int64): int64 {
+  if (peek64(cn + JT_KLEN) != kl) { return 0; }
+  var i: int64 := 0;
+  while (i < kl) {
+    if (peek8(peek64(cn + JT_KEY) + i) != peek8(kp + i)) { return 0; }
+    i := i + 1;
+  }
+  return 1;
+}
+
+fn jtHashPut(d: int64, tab: int64, cap: int64, child: int64): void {
+  var cn: int64 := jtNode(d, child);
+  var s: int64 := jtKeyHash(peek64(cn + JT_KEY), peek64(cn + JT_KLEN)) & (cap - 1);
+  while (peek64(tab + s * 8) != 0) { s := (s + 1) & (cap - 1); }
+  poke64(tab + s * 8, child + 1);
+}
+
+// Tabelle anlegen bzw. vergroessern, damit sie hoechstens halb voll ist.
+// Ohne Speicher bleibt es bei der linearen Suche.
+fn jtHashPflege(d: int64, parent: int64): void {
+  var pn: int64 := jtNode(d, parent);
+  var n: int64 := peek64(pn + JT_COUNT);
+  if (n < JT_HASH_AB) { return; }
+  var tab: int64 := peek64(pn + JT_SPTR);
+  var cap: int64 := peek64(pn + JT_SLEN);
+  if (tab != 0 && n * 2 <= cap) {
+    jtHashPut(d, tab, cap, peek64(pn + JT_LAST));
+    return;
+  }
+  var ncap: int64 := 128;
+  while (ncap < n * 4) { ncap := ncap * 2; }
+  var neu: int64 := alloc(ncap * 8);
+  if (tab != 0) { free(tab, cap * 8); }
+  poke64(pn + JT_SPTR, neu);
+  poke64(pn + JT_SLEN, ncap);
+  if (neu == 0) { return; }
+  var z: int64 := 0;
+  while (z < ncap) { poke64(neu + z * 8, 0); z := z + 1; }
+  var ch: int64 := peek64(pn + JT_FIRST);
+  while (ch >= 0) {
+    jtHashPut(d, neu, ncap, ch);
+    ch := peek64(jtNode(d, ch) + JT_NEXT);
+  }
+}
+
 // Gleicher Schluessel wie ein bereits angehaengtes Geschwister?
 fn jtHasDup(d: int64, parent: int64, kp: int64, kl: int64): int64 {
-  var ch: int64 := peek64(jtNode(d, parent) + JT_FIRST);
+  var pn: int64 := jtNode(d, parent);
+  var tab: int64 := peek64(pn + JT_SPTR);
+  if (tab != 0) {
+    var cap: int64 := peek64(pn + JT_SLEN);
+    var s: int64 := jtKeyHash(kp, kl) & (cap - 1);
+    while (peek64(tab + s * 8) != 0) {
+      if (jtKeyEq(jtNode(d, peek64(tab + s * 8) - 1), kp, kl) != 0) { return 1; }
+      s := (s + 1) & (cap - 1);
+    }
+    return 0;
+  }
+  var ch: int64 := peek64(pn + JT_FIRST);
   while (ch >= 0) {
     var cn: int64 := jtNode(d, ch);
-    if (peek64(cn + JT_KLEN) == kl) {
-      var same: int64 := 1;
-      var i: int64 := 0;
-      while (i < kl) {
-        if (peek8(peek64(cn + JT_KEY) + i) != peek8(kp + i)) { same := 0; break; }
-        i := i + 1;
-      }
-      if (same != 0) { return 1; }
-    }
+    if (jtKeyEq(cn, kp, kl) != 0) { return 1; }
     ch := peek64(cn + JT_NEXT);
   }
   return 0;
+}
+
+fn jtHashFrei(d: int64): void {
+  var i: int64 := 0;
+  while (i < peek64(d + JD_NUSED)) {
+    var nd: int64 := jtNode(d, i);
+    if (peek64(nd + JT_KIND) == JSON_OBJECT && peek64(nd + JT_SPTR) != 0) {
+      free(peek64(nd + JT_SPTR), peek64(nd + JT_SLEN) * 8);
+      poke64(nd + JT_SPTR, 0);
+      poke64(nd + JT_SLEN, 0);
+    }
+    i := i + 1;
+  }
 }
 
 fn jtArray(d: int64, depth: int64): int64 {
@@ -870,6 +947,7 @@ fn jtObject(d: int64, depth: int64): int64 {
     poke64(cn + JT_KEY, kp);
     poke64(cn + JT_KLEN, kl);
     jtAppend(d, nd, ch);
+    jtHashPflege(d, nd);
     jtSkipWs(d);
     c := jtCur(d);
     if (c == 44) {
@@ -907,6 +985,7 @@ pub fn JsonParse(text: pchar, n: int64): int64 {
   if (peek64(d + JD_NODES) == 0 || peek64(d + JD_STR) == 0) { jtFail(d, JSONT_ERR_MEM, 0); return d; }
   jtSkipWs(d);
   var root: int64 := jtValue(d, 0);
+  jtHashFrei(d);
   if (root < 0) { return d; }
   jtSkipWs(d);
   if (jtCur(d) >= 0) { jtFail(d, JSONT_ERR_TRAIL, peek64(d + JD_POS)); return d; }
