@@ -159,4 +159,18 @@ wert "eigener Alias V neben std.units, auch als fn-Typ" "x86" 'import std.units;
 type V = int64;
 fn main(): int64 { var f: fn(V): V := null; var k: V := 3; PrintLn(k); return 0; }' "3"
 
+wert "Array gleicher Einheit zuweisen" "x86" "$H"'
+fn main(): int64 { var xs: [2]M; var ys: [2]M; xs[0] := 4; ys := xs; var zs: [2]M := xs; PrintLn(ys[0]); PrintLn(zs[0]); return 0; }' "4.000000 4.000000"
+wert "globales @redundant ueberstimmt eine verfaelschte Kopie" "arm64 riscv64" '@redundant var g: int64 := 7;
+fn main(): int64 { poke64((@g) as int64, 99); PrintLn(g); poke64(((@g) as int64) + 4096, 98); PrintLn(g); return 0; }' "7 7"
+printf 'unit u.r1;\n@redundant var g: int64 := 1;\npub fn g1(): int64 { return g; }\n' > "$TMP/u/r1.lyx"
+printf 'unit u.r2;\n@redundant var g: int64 := 2;\npub fn g2(): int64 { return g; }\n' > "$TMP/u/r2.lyx"
+wert "gleichnamige private @redundant zweier Units bleiben getrennt" "x86 arm64 riscv64" 'import u.r1;
+import u.r2;
+fn main(): int64 { PrintLn(g1()); PrintLn(g2()); return 0; }' "1 2"
+wert "Weg in Km durch Minuten: Faktor der abgeleiteten Dimension" "x86" "$D"'
+utype Km: L = 1000; utype Min: T = 60;
+con T0: Min := 2;
+fn main(): int64 { var l: Km := 6; var v: Ms := l / T0; PrintLn(v); var x: [2]Min; x[0] := 2; var w: Ms := l / x[0]; PrintLn(w); return 0; }' "50.000000 50.000000"
+
 [ "$FAIL" = 0 ] && echo "ALL PASS" && exit 0; exit 1
