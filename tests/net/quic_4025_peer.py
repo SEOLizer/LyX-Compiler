@@ -163,6 +163,11 @@ async def vnroh():
         melde("klein verworfen")
 
 
+async def cids_einmal():
+    async with connect("127.0.0.1", PORT, configuration=klient()) as c:
+        melde("echo", int(await echo(c, daten(0))))
+
+
 async def main():
     try:
         async with asyncio.timeout(40):

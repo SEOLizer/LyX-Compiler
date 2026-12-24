@@ -6,6 +6,8 @@
 #            ersten Datagramm sind 700 ms lang alle weiteren gesperrt
 #   vnfalsch auf das erste Datagramm antwortet er selbst mit einer gefaelschten
 #            Version Negotiation, die nur Version 2 nennt
+#   adresse  sobald ein Initial einen Token traegt, aendert sich die Server-Seite
+#   mitschnitt leitet nur weiter (die "lang"-Zeilen zaehlen)
 #   rebind   nach einer Pause von 300 ms wechselt einmal die Server-Seite (NAT)
 # Meldet je Server-Datagramm mit kurzem Kopf: "srv <pfad> <byte> <dcid>".
 import socket, select, sys, time
@@ -17,6 +19,14 @@ def melde(*a):
     print(*a, flush=True)
 
 
+
+
+def traegt_token(d):
+    if d[0] & 0xF0 != 0xC0:          # Initial der Version 1
+        return False
+    p = 6 + d[5]
+    p += 1 + d[p]
+    return d[p] != 0
 
 
 def neu():
@@ -60,6 +70,9 @@ while True:
                     pfade[ports[von]].sendto(daten, ZIEL)
                     continue
                 ports[von] = len(pfade) - 1
+            if MODUS == "adresse" and len(pfade) == 1 and traegt_token(daten):
+                pfade.append(neu())
+                ports[von] = len(pfade) - 1
             if MODUS == "rebind" and not gewechselt and zuletzt and jetzt - zuletzt > 0.3:
                 gewechselt = True
                 pfade.append(neu())
@@ -72,7 +85,9 @@ while True:
             pfade[k].sendto(daten, ZIEL)
         elif klient:
             k = pfade.index(s)
-            if not daten[0] & 0x80:
+            if daten[0] & 0x80:
+                melde("lang", k, len(daten), "%02x" % daten[0])
+            else:
                 melde("srv", k, len(daten), daten[1:9].hex(), "gesperrt" if jetzt < sperre.get(k, 0) else "")
             zuletzt = jetzt
             ziele = [p for p, i in ports.items() if i == k]

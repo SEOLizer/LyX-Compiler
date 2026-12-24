@@ -147,4 +147,23 @@ if [ $AIO = 1 ]; then
   done
 fi
 
+# ── Retry als Server (RFC 9000 8.1.2) ──
+# Ein Retry hat die Typbits 11 (Version 1): erstes Byte f0..ff.
+server retry; proxy mitschnitt; lyxclient einmal "$VPORT"; wait $SRV; kill $PX 2>/dev/null
+hat "$TMP/x" "^lang 0 [0-9]* f" "Retry: der Server antwortet mit Retry"
+hat "$TMP/c" "^echo=1" "Retry: Lyx-Client folgt und prueft beide Verbindungs-IDs, 100000 Byte bitgleich"
+hat "$TMP/s" "^echo=1" "Retry: Server nimmt den Token an"
+server retry; proxy adresse; lyxclient einmal "$VPORT"; kill $SRV $PX 2>/dev/null; wait $SRV 2>/dev/null
+hat "$TMP/c" "^peer=11" "Retry: Token von anderer Adresse -- INVALID_TOKEN"
+if grep -q '^angenommen=1' "$TMP/s"; then no "Retry: fremder Token angenommen"; else ok "Retry: fremder Token legt keine Verbindung an"; fi
+if [ $AIO = 1 ]; then
+  server retry; proxy mitschnitt; PORT_ALT=$PORT; PORT=$VPORT; peer cids_einmal; PORT=$PORT_ALT; wait $SRV; kill $PX 2>/dev/null
+  hat "$TMP/x" "^lang 0 [0-9]* f" "Retry: aioquic bekommt ein Retry"
+  hat "$TMP/c" "^echo 1" "Retry: aioquic folgt, 100000 Byte bitgleich"
+fi
+server retry
+{ printf 'retry mit openssl\n'; sleep 3; } | timeout 20 openssl s_client -quic -alpn hq-interop -connect 127.0.0.1:$PORT -CAfile "$TMP/ca.pem" -verify_return_error -quiet >"$TMP/c" 2>&1
+kill $SRV 2>/dev/null; wait $SRV 2>/dev/null
+hat "$TMP/s" "^angenommen=1" "Retry: openssl s_client -quic kommt durch"
+
 echo "--- $PASS PASS, $FAIL FAIL"; [ "$FAIL" -eq 0 ]

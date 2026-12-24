@@ -18,8 +18,9 @@
 // Versionen 1 und 2 (RFC 9369), Version Negotiation beider Seiten und
 // kompatible Aushandlung (RFC 9368): QUICConnectVersion, QUICListenerVersion.
 //
-// Nicht enthalten: Retry und 0-RTT als
-// Server, ECN,
+// Retry als Server: QUICListenerRetry.
+//
+// Nicht enthalten: 0-RTT als Server, ECN,
 // Pacing, HTTP/3.
 //
 // Verwendung:
@@ -748,6 +749,8 @@ con Q_PUFFER:     int64 := 65536;   // Sende- und Empfangsring je Stream
 // shortcut: hoechstens 64 Verbindungen je Server-Socket; weitere Initials
 // werden verworfen (der Client wiederholt).
 con Q_VERB:       int64 := 64;
+con Q_TOKEN_MS:   int64 := 30000;   // Gueltigkeit eines Retry-Tokens
+con Q_TOKEN_MAX:  int64 := 61;      // Nonce 12, Ablauf 8, Laenge 1, ID <= 20, Tag 16
 con Q_STREAMS:    int64 := 20;      // Tabelle: Q_EIGEN + Q_EIGENUNI + 2 * Q_PEER
 con Q_EIGEN:      int64 := 8;       // gleichzeitig offene eigene bidirektionale Streams
 con Q_EIGENUNI:   int64 := 4;       // gleichzeitig offene eigene unidirektionale
@@ -819,6 +822,8 @@ type QL = class {
   zu: int64;           // QUICListenerClose: keine neuen Verbindungen
   zahl: int64;         // belegte Plaetze
   version: int64;      // bevorzugte Version (kompatible Aushandlung), 0 = die des Clients
+  retry: int64;        // Adresspruefung vor jedem Zustand (8.1.2)
+  tokenKey: int64;     // 16 Byte, je Socket zufaellig
 };
 
 type QV = class {
@@ -2355,8 +2360,7 @@ pub fn QUICRetryTag(version: int64, odcid: int64, olen: int64, paket: int64, len
 // falschem Tag -- solche Pakete werden STILL verworfen (17.2.5.2: ein Angreifer
 // koennte sie einstreuen).
 //
-// Mit 0-RTT in der Luft (fruehZustand != 0) ist ein Retry noch nicht
-// umgesetzt: laut abbrechen statt die fruehen Daten still zu verlieren.
+// Fruehe Daten gehen danach erneut hinaus, mit neuen Paketnummern (17.2.5.3).
 fn _qRetry(v: QV, b: int64, ende: int64, p: int64, scidPos: int64, scidLen: int64) {
   if (v.dcidFest == 1 || v.retryDa == 1) { return; }
   var tl: int64 := ende - p - 16;
@@ -2366,7 +2370,6 @@ fn _qRetry(v: QV, b: int64, ende: int64, p: int64, scidPos: int64, scidLen: int6
       && CTMemEqual(tag, b + ende - 16, 16) == -1;
   free(tag, 16);
   if (!ok) { return; }
-  if (v.fruehZustand != 0) { _qFehler(v, QUIC_CONN_ERR_NICHT_UNTERSTUETZT); v.zu := 1; return; }
   v.token := _qNull(1024);
   _qKopie(v.token, b + p, tl);
   v.tokenLen := tl;
@@ -2382,6 +2385,7 @@ fn _qRetry(v: QV, b: int64, ende: int64, p: int64, scidPos: int64, scidLen: int6
   // Das ClientHello geht von vorn hinaus; die alten Initial-Pakete sind erledigt.
   _qTabelleRaeumen(v, 0);
   v.e0.txGesendet := 0;
+  if (v.fruehZustand == 1) { _qFruehVerworfen(v); }
   _qSpuelen(v);
 }
 
@@ -2681,6 +2685,67 @@ fn _qlVn(q: QL, dg: int64, n: int64, von: int64, vport: int64) {
   free(a, 529);
 }
 
+// Gebunden an Adresse, Version und die Quell-ID des Retry (8.1.4): dieselben
+// 25 Byte sind beim Siegeln und Oeffnen die Zusatzdaten.
+fn _qTokenBindung(aad: int64, ver: int64, von: int64, vport: int64, rscid: int64) {
+  poke64(aad, von); poke64(aad + 8, vport); _qSchreib32(aad + 16, ver);
+  _qKopie(aad + 20, rscid, QUIC_CONN_ID_LEN);
+}
+
+// Retry (17.2.5) auf ein Initial ohne Token, ohne einen Zustand anzulegen.
+// dcid/dl: Ziel-ID des Initial, cscid/sl: Quell-ID des Clients.
+fn _qlRetry(q: QL, ver: int64, dcid: int64, dl: int64, cscid: int64, sl: int64, von: int64, vport: int64) {
+  var a: int64 := alloc(256);
+  var aad: int64 := alloc(32);
+  var klar: int64 := alloc(32);
+  var rnd: int64 := alloc(21);
+  if (RandBytesExact(rnd, 21) == 21) {                 // 1 Byte, ID, Nonce
+    poke8(a, $C0 + _qTypDraht(ver, 3) * 16 + (peek8(rnd) & 15));
+    _qSchreib32(a + 1, ver);
+    poke8(a + 5, sl);
+    _qKopie(a + 6, cscid, sl);
+    var p: int64 := 6 + sl;
+    poke8(a + p, QUIC_CONN_ID_LEN);
+    _qKopie(a + p + 1, rnd + 1, QUIC_CONN_ID_LEN);
+    p += 1 + QUIC_CONN_ID_LEN;
+    _qKopie(a + p, rnd + 9, 12);                       // Nonce
+    poke64(klar, NowMs() + Q_TOKEN_MS);
+    poke8(klar + 8, dl);
+    _qKopie(klar + 9, dcid, dl);
+    _qTokenBindung(aad, ver, von, vport, rnd + 1);
+    if (AesGcmSeal(q.tokenKey, 16, rnd + 9, 12, aad, 28, klar, 9 + dl, a + p + 12, a + p + 12 + 9 + dl, 16)) {
+      p += 12 + 9 + dl + 16;
+      if (QUICRetryTag(ver, dcid, dl, a, p, a + p)) {
+        var sock: UDPSocket;
+        sock.fd := q.fd;
+        UDPSocketSendToAddr(sock, a, p + 16, von, vport);
+      }
+    }
+  }
+  free(a, 256); free(aad, 32); free(klar, 32); free(rnd, 21);
+}
+
+// Token oeffnen: schreibt die urspruengliche Ziel-ID nach odcid und gibt ihre
+// Laenge zurueck, -1 = ungueltig (fremd, verfaelscht, andere Adresse, alt).
+fn _qlTokenOeffnen(q: QL, ver: int64, rscid: int64, token: int64, len: int64,
+                   von: int64, vport: int64, odcid: int64): int64 {
+  var n: int64 := len - 28;
+  if (n < 10 || len > Q_TOKEN_MAX) { return 0 - 1; }
+  var aad: int64 := alloc(32);
+  var klar: int64 := alloc(32);
+  _qTokenBindung(aad, ver, von, vport, rscid);
+  var r: int64 := 0 - 1;
+  if (AesGcmOpen(q.tokenKey, 16, token, 12, aad, 28, token + 12, n, token + 12 + n, 16, klar)) {
+    var ol: int64 := peek8(klar + 8);
+    if (ol == n - 9 && peek64(klar) >= NowMs()) {
+      _qKopie(odcid, klar + 9, ol);
+      r := ol;
+    }
+  }
+  free(aad, 32); free(klar, 32);
+  return r;
+}
+
 // Erstes Datagramm eines neuen Clients: ein Initial einer bekannten Version in
 // voller Groesse mit DCID ab 8 Byte.
 fn _qlNeu(q: QL, dg: int64, n: int64, von: int64, vport: int64, klar: int64) {
@@ -2691,7 +2756,33 @@ fn _qlNeu(q: QL, dg: int64, n: int64, von: int64, vport: int64, klar: int64) {
   if (q.zahl >= Q_VERB || !_qIstInitial(dg, n)) { return; }
   var olen: int64 := peek8(dg + 5);
   if (olen < 8 || olen > 20) { return; }
-  var v: QV := _qNeu(von, vport, q.cfg, 1, dg + 6, olen, q.fd, ver, q.version);
+  var odcid: int64 := 0;
+  var odl: int64 := 0;
+  var falsch: bool := false;
+  if (q.retry == 1) {
+    var sl: int64 := peek8(dg + 6 + olen);
+    if (sl > 20) { return; }
+    var p: int64 := 7 + olen + sl;
+    var tl: int64 := _qLies(dg, n, @p);
+    if (tl < 0 || tl > n - p) { return; }
+    if (tl == 0) { _qlRetry(q, ver, dg + 6, olen, dg + 7 + olen, sl, von, vport); return; }
+    odcid := _qNull(20);
+    if (olen == QUIC_CONN_ID_LEN) { odl := _qlTokenOeffnen(q, ver, dg + 6, dg + p, tl, von, vport, odcid); }
+    else { odl := 0 - 1; }
+    if (odl < 0) { falsch := true; free(odcid, 20); odcid := 0; }
+  }
+  var v: QV := _qNeu(von, vport, q.cfg, 1, dg + 6, olen, q.fd, ver, q.version, odcid, odl);
+  if (odcid != 0) { free(odcid, 20); }
+  if (falsch) {                                       // 8.1.3: INVALID_TOKEN
+    // Noch nichts gelesen: die Quell-ID des Clients von Hand uebernehmen.
+    var cs: int64 := peek8(dg + 6 + olen);
+    if (cs <= 20) { _qKopie(v.dcid, dg + 7 + olen, cs); v.dcidLen := cs; }
+    v.rxByte := n;
+    _qSchliesse(v, QUIC_ERR_INVALID_TOKEN);
+    v.fd := 0 - 1;
+    _qFrei(v);
+    return;
+  }
   v.l := q as int64;
   if (v.rc == 0) { _qDatagramm(v, dg, n, von, vport, klar); }
   // Liess sich nichts oeffnen, war es Muell.
@@ -2752,6 +2843,7 @@ fn _qlRaeumen(q: QL) {
   sock.fd := q.fd;
   UDPSocketClose(sock);
   free(q.verb, Q_VERB * 8);
+  SecureZero(q.tokenKey, 16); free(q.tokenKey, 16);
   dispose q;
 }
 
@@ -2875,7 +2967,7 @@ fn _qTpSchreiben(t: int64, id: int64, wert: int64): int64 {
 // ersten Initial; `fd` ist der gebundene Socket.
 // version: die des ersten Initial; wunsch: siehe QV.wunsch.
 fn _qNeu(ip: int64, port: int64, cfg: int64, rolle: int64, odcid: int64, olen: int64, fd: int64,
-         version: int64, wunsch: int64): QV {
+         version: int64, wunsch: int64, orig: int64, origLen: int64): QV {
   var v: QV := new QV();
   v.l := 0; v.abgeholt := 0;
   v.version := version; v.erstVersion := version; v.wunsch := wunsch; v.nachVn := 0; v.vnVersion := 0;
@@ -2925,10 +3017,21 @@ fn _qNeu(ip: int64, port: int64, cfg: int64, rolle: int64, odcid: int64, olen: i
   var t: int64 := v.tp;
   var p: int64 := 0;
   if (rolle == 1) {                      // original_destination_connection_id
+    // Nach einem Retry (orig != 0) ist erstDcid dessen Quell-ID: sie geht als
+    // retry_source_connection_id hinaus, und die Adresse ist geprueft.
+    var o: int64 := v.erstDcid;
+    var ol: int64 := v.erstLen;
+    if (orig != 0) { o := orig; ol := origLen; v.validiert := 1; }
     p := QUICWriteVarint(t, 0, 0);
-    p += QUICWriteVarint(t, p, v.erstLen);
-    _qKopie(t + p, v.erstDcid, v.erstLen);
-    p += v.erstLen;
+    p += QUICWriteVarint(t, p, ol);
+    _qKopie(t + p, o, ol);
+    p += ol;
+    if (orig != 0) {
+      p += QUICWriteVarint(t, p, $10);
+      p += QUICWriteVarint(t, p, v.erstLen);
+      _qKopie(t + p, v.erstDcid, v.erstLen);
+      p += v.erstLen;
+    }
   }
   p += _qTpSchreiben(t + p, 1, v.idleMs);
   p += _qTpSchreiben(t + p, 3, 1452);
@@ -3043,13 +3146,13 @@ pub fn QUICConnectVersion(ip: int64, port: int64, cfg: int64, erste: int64, wuns
 
 fn _qVerbinde(ip: int64, port: int64, cfg: int64, erste: int64, wunsch: int64, zeitMs: int64): QUICConn {
   var bis: int64 := NowMs() + zeitMs;
-  var v: QV := _qNeu(ip, port, cfg, 0, 0, 0, 0 - 1, erste, wunsch);
+  var v: QV := _qNeu(ip, port, cfg, 0, 0, 0, 0 - 1, erste, wunsch, 0, 0);
   if (v.rc == 0) { _qTls(v); _qSpuelen(v); }
   var conn: QUICConn := _qWarteAufbau(v, zeitMs);
   if (v.vnVersion != 0) {
     var w: int64 := v.vnVersion;
     _qFrei(v);
-    v := _qNeu(ip, port, cfg, 0, 0, 0, 0 - 1, w, wunsch);
+    v := _qNeu(ip, port, cfg, 0, 0, 0, 0 - 1, w, wunsch, 0, 0);
     v.nachVn := 1;
     if (v.rc == 0) { _qTls(v); _qSpuelen(v); }
     conn := _qWarteAufbau(v, bis - NowMs());
@@ -3061,6 +3164,18 @@ fn _qVerbinde(ip: int64, port: int64, cfg: int64, erste: int64, wunsch: int64, z
 pub fn QUICVersion(conn: QUICConn): int64 {
   if (conn.h == 0) { return 0; }
   return _qvon(conn.h).version;
+}
+
+// Server: jede neue Verbindung erst per Retry die Adresse belegen lassen
+// (8.1.2), bevor Zustand entsteht. Der Token gilt 30 Sekunden und nur fuer
+// Adresse, Version und Retry-ID; innerhalb der Frist ist er wiederholbar.
+pub fn QUICListenerRetry(l: QUICListener, an: bool): bool {
+  if (l.h == 0) { return false; }
+  var q: QL := l.h as QL;
+  if (an && q.retry == 0 && RandBytesExact(q.tokenKey, 16) != 16) { return false; }
+  q.retry := 0;
+  if (an) { q.retry := 1; }
+  return true;
 }
 
 // Server: diese Version waehlen, wenn der Client sie anbietet (kompatible
@@ -3085,7 +3200,7 @@ fn _qlLeer(rc: int64): QUICListener {
 
 // cfg: std.net.tls_config (Rolle Server) mit Kette, ALPN (Pflicht) und Uhrzeit;
 // die Vorgabe muss so lange gelten wie der Socket.
-// shortcut: kein Retry, kein 0-RTT.
+// shortcut: kein 0-RTT.
 pub fn QUICListen(ip: int64, port: int64, cfg: int64): QUICListener {
   if (cfg == 0 || TlsCfgRolle(cfg) != 1 || TlsCfgAlpnLen(cfg) <= 0 || !TlsCfgErlaubt13(cfg)) {
     return _qlLeer(QUIC_CONN_ERR_KEIN_HANDSHAKE);
@@ -3094,7 +3209,7 @@ pub fn QUICListen(ip: int64, port: int64, cfg: int64): QUICListener {
   if (sock.fd < 0) { return _qlLeer(QUIC_CONN_ERR_NETZ); }
   if (UDPSocketBindTo(sock, ip, port) != 0) { UDPSocketClose(sock); return _qlLeer(QUIC_CONN_ERR_NETZ); }
   var q: QL := new QL();
-  q.fd := sock.fd; q.cfg := cfg; q.verb := _qNull(Q_VERB * 8); q.zu := 0; q.zahl := 0; q.version := 0;
+  q.fd := sock.fd; q.cfg := cfg; q.verb := _qNull(Q_VERB * 8); q.zu := 0; q.zahl := 0; q.version := 0; q.retry := 0; q.tokenKey := _qNull(16);
   var l: QUICListener := _qlLeer(0);
   l.h := q as int64;
   return l;
@@ -3194,7 +3309,7 @@ pub fn QUICConnectFrueh(ip: int64, port: int64, cfg: int64, sitzung: int64, sitz
   }
   if (len < 0 || len > Q_PUFFER) { return _qLeer(QUIC_CONN_ERR_NICHT_UNTERSTUETZT); }
   TlsConfigFrueheDaten(cfg, Q_MAXDATEN);
-  var v: QV := _qNeu(ip, port, cfg, 0, 0, 0, 0 - 1, QUIC_VERSION_1, QUIC_VERSION_1);
+  var v: QV := _qNeu(ip, port, cfg, 0, 0, 0, 0 - 1, QUIC_VERSION_1, QUIC_VERSION_1, 0, 0);
   if (v.rc != 0) { return _qWarteAufbau(v, 0); }
   if (!TlsTicketEinsetzen(v.tls, sitzung + 80, peek64(sitzung), sitzung + 208, peek64(sitzung + 8),
                           peek64(sitzung + 16), peek64(sitzung + 24), peek64(sitzung + 32))) {
@@ -3505,7 +3620,7 @@ pub fn QUICFehlerText(rc: int64): pchar {
   if (rc == QUIC_CONN_ERR_TLS) { return "QUIC: TLS-Handschlag gescheitert"c; }
   if (rc == QUIC_CONN_ERR_PROTOKOLL) { return "QUIC: Protokollfehler der Gegenseite"c; }
   if (rc == QUIC_CONN_ERR_GEGENSTELLE) { return "QUIC: von der Gegenseite geschlossen"c; }
-  if (rc == QUIC_CONN_ERR_NICHT_UNTERSTUETZT) { return "QUIC: verlangt Nicht-Umgesetztes (Retry mit 0-RTT, keine gemeinsame Version)"c; }
+  if (rc == QUIC_CONN_ERR_NICHT_UNTERSTUETZT) { return "QUIC: verlangt Nicht-Umgesetztes (keine gemeinsame Version)"c; }
   if (rc == QUIC_CONN_ERR_NETZ) { return "QUIC: Socket oder Zufallsquelle"c; }
   return "QUIC: unbekannter Fehlerwert"c;
 }
