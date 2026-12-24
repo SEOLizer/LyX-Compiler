@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tests/mcdc_frei32_4028_test.sh -- --mcdc-laufzeit auf arm-cm (#4028): Zaehler, .mcdc per
-# Semihosting (qemu-system-arm) und derselbe Bericht wie auf x86-64. Auf lyxos gibt es nur die
-# Zaehler; sie wurden unter dem Kernel gemessen, hier wird die Warnung geprueft.
+# Semihosting (qemu-system-arm) und derselbe Bericht wie auf x86-64. Die lyxos-Haelfte wurde
+# unter dem Kernel gemessen; hier werden Warnung und Erzeugnis geprueft.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"
@@ -52,8 +52,22 @@ LYX
   grep -q "mehr als 8 Bedingungen" cc && ok arm-cm-9-bedingungen-warnt || no arm-cm-9 "$(head -c 160 cc)"
 else echo "HINWEIS: qemu-system-arm fehlt"; fi
 
-"$LYXC" --std-path="$ROOT" --target=lyxos --mcdc-laufzeit m.lyx -o m.lbf >cc 2>&1 && grep -q "keine .mcdc-Datei" cc && ok lyxos-warnt || no lyxos-warnung "$(head -c 160 cc)"
-python3 -c 'import sys; sys.exit(b"m.lbf.mcdc" in open("m.lbf","rb").read())' && ok lyxos-ohne-dateipfad || no lyxos-dump "Dateipfad im Erzeugnis"
+"$LYXC" --std-path="$ROOT" --target=lyxos --mcdc-laufzeit m.lyx -o m.lbf >cc 2>&1
+grep -q "fs.write" cc && ok lyxos-ohne-recht-warnt || no lyxos-warnung "$(head -c 160 cc)"
+{ echo '@capabilities([fs.write])'; cat m.lyx; } > w.lyx
+"$LYXC" --std-path="$ROOT" --target=lyxos --mcdc-laufzeit w.lyx -o w.lbf >cc 2>&1 && ! grep -q "fs.write" cc && ok lyxos-mit-recht-still || no lyxos-recht "$(head -c 160 cc)"
+python3 -c 'import sys; d=open("w.lbf","rb").read(); sys.exit(not (b"w.lbf.mcdc" in d and bytes.fromhex("48b80100000000000000") in d and bytes.fromhex("48b85f00000000000000") not in d))' && ok lyxos-dump-ueber-nr-1 || no lyxos-dump "Pfad oder Syscall-Nummer"
+
+if command -v qemu-system-arm >/dev/null 2>&1; then
+  printf 'fn f(a: int64): int64 { if (a == 1) { return 1; } return 0; }\nfn main(): int64 { var x: int64 := f(1); PrintInt(McdcWahr(99)); PrintLn(""); return 0; }\n' > o.lyx
+  "$LYXC" --std-path="$ROOT" --target=arm-cm4 --mcdc-laufzeit o.lyx -o o.elf >cc 2>&1
+  (timeout 8 qemu-system-arm -M olimex-stm32-h405 -nographic -semihosting -kernel o.elf >o.txt 2>&1) 2>/dev/null
+  grep -q "ausserhalb der Tabelle" o.txt && ok arm-cm-nummer-laut || no arm-cm-nummer "$(head -3 o.txt)"
+  # Kein stiller Ueberlapp mit dem Stapel: zwei @redundant-Regionen ueber 8 KB SRAM.
+  printf 'region A size=16384\nregion B size=16384\n' > p.txt
+  printf '@redundant var a: int64 region A := 1;\n@redundant var b: int64 region B := 2;\nfn main(): int64 { return a + b; }\n' > t.lyx
+  "$LYXC" --std-path="$ROOT" --speicherprofil=p.txt --target=arm-cm4 t.lyx -o t.elf >cc 2>&1 && no sram "uebersetzt" || { grep -q "7168" cc && ok arm-cm-sram-voll-laut || no sram "$(head -c 160 cc)"; }
+fi
 
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]

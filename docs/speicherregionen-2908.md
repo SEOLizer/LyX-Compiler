@@ -2,7 +2,7 @@
 
 Status: **Entwurf mit Teilumsetzung, Fachprüfung offen.** Regelquelle der
 Dokumentation ist KTD 0.2 (Arbeitsentwurf, keine Norm). Stand der Umsetzung:
-#2908 und #3879; Ziele x86-64, arm64, riscv64, lyxos und wasm32.
+#2908, #3879 und #4021; Ziele x86-64, arm64, riscv64, lyxos, wasm32, arm-cm und xtensa.
 
 Dieses Dokument beschreibt, was der Compiler heute tut, und begründet die
 Entscheidungen aus Abschnitt 6 des Issues. Was nicht gebaut ist, steht in
@@ -228,7 +228,7 @@ zulässt.
 
 ## 8. Prüfung
 
-`tests/speicherregionen_2908_test.sh` (91 Fälle); `tests/speicherregionen_agg_4021_test.sh` misst die Lage der Aggregate; `tests/speicherregionen_ro_4021_test.sh` misst `ro` misst am Erzeugnis: Offsets,
+`tests/speicherregionen_2908_test.sh` (91 Fälle); `tests/speicherregionen_agg_4021_test.sh` misst die Lage der Aggregate; `tests/speicherregionen_ro_4021_test.sh` misst `ro`. Die erste Suite misst am Erzeugnis: Offsets,
 Abstand, drei Zellen, Überstimmen einer verfälschten Kopie, Zähler und Handler mit
 und ohne Hook, Trap, die Ablage auf arm64, riscv64 (qemu), wasm32 (node) und lyxos
 (lokaler LBF-Lader, nur Ganzzahl), jede Abweisung mit zulässiger Gegenform.
@@ -237,6 +237,9 @@ und ohne Hook, Trap, die Ablage auf arm64, riscv64 (qemu), wasm32 (node) und lyx
 
 - **`base=` auf 64-Bit-Zielen und Linker-Abschnitte:** Auf Linux wäre eine feste Adresse
   nur mit `MAP_FIXED` ehrlich. Eigene ELF-Abschnitte je Region erzeugt kein Backend.
+- **`move` und ein schreibender Signalbehandler:** `move` liest das Ziel nach dem Schreiben
+  zurück. Schreibt ein Behandler dazwischen dasselbe Ziel, zählt das als Abweichung; mit
+  `fault hard` endet das Programm (x86-64, mit und ohne `@redundant`, unter gdb gemessen).
 - **Arrays auf arm-cm und xtensa:** Die Backends kennen keine Modul-Arrays, mit und ohne
   Region (`Opcode 87`).
 - **Lokale Variablen in rekursiven Funktionen und Methoden, lokale Aggregate:** Sie

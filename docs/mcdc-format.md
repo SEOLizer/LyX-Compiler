@@ -1,18 +1,19 @@
 # Paarabdeckungsdatei `.mcdc` (#2943, Teil 2)
 
-Gilt fuer `--mcdc-laufzeit` auf x86-64 (`--target=linux`), `arm64`, `riscv64` und `arm-cm`. Erzeugt beim Programmende
+Gilt fuer `--mcdc-laufzeit` auf x86-64 (`--target=linux`), `arm64`, `riscv64`, `lyxos` und `arm-cm`. Erzeugt beim Programmende
 (Ruecksprung aus `main`, `exit`, `sys_exit`, `sys_exit_group`, `panic`, `assert` und `throw` ohne
 Handler) als `<programm>.mcdc` neben dem Erzeugnis
 (ohne `-o`: `lyx.mcdc`). Auswertung: `lyxc --mcdc-bericht=<datei> a.mcdc b.mcdc ...`.
 
 ## Besonderheiten je Ziel
 
-- **lyxos:** Nur `McdcAuswertungen` und `McdcWahr`; es entsteht **keine** Datei, der Übersetzer
-  warnt. Unter dem Kernel gemessen liefern `write` und `sys_write` auf eine Datei 0.
+- **lyxos:** Die Datei entsteht nur mit `@capabilities([fs.write])`. Ohne das Recht warnt der
+  Übersetzer; das Programm endet dann beim Dump mit 3. `McdcAuswertungen` und `McdcWahr`
+  arbeiten auch ohne das Recht.
 - **arm-cm:** Die Arena liegt fest im SRAM ab `0x20001000` (1520 Byte), die Zähler ab
   `0x20001600` (32 Entscheidungen). Entscheidungen mit mehr als 8 Bedingungen erhalten nur den
   Zähler. Die Datei entsteht per Semihosting auf dem Debug-Rechner; ohne Debugger oder qemu mit
-  `-semihosting` läuft das nicht.
+  `-semihosting` läuft das nicht. Dem Stapel bleiben mit `--mcdc-laufzeit` 2 KB.
 
 ## Aufbau
 
