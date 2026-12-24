@@ -39,8 +39,14 @@ forms = {
  "punkt": lambda pre,st: "for i in 0..n - 1 { %s%s }" % (pre, st),
  "step2": lambda pre,st: "for i := 0 to n - 1 step 2 do { %s%s }" % (pre, st),
  "down":  lambda pre,st: "for i := n - 1 downto 0 do { %s%s }" % (pre, st),
+ # #4029: while/for(;;) abwaerts, `<=`, Schrittweite
+ "wle":   lambda pre,st: "var i: int64 := 0; while (i <= n - 1) { %s%s i := i + 1; }" % (pre, st),
+ "wdown": lambda pre,st: "var i: int64 := n - 1; while (i >= 0) { %s%s i := i - 1; }" % (pre, st),
+ "wgt":   lambda pre,st: "var i: int64 := n - 1; while (i > 2) { %s%s i := i - 2; }" % (pre, st),
+ "cdown": lambda pre,st: "for i := n - 1; i >= 1; i := i - 1 { %s%s }" % (pre, st),
+ "dstep": lambda pre,st: "for i := n - 1 downto 1 step 3 do { %s%s }" % (pre, st),
 }
-extra = ("tobis", "zum2", "lit", "punkt", "step2", "down")
+extra = ("tobis", "zum2", "lit", "punkt", "wle", "wgt", "cdown", "dstep")
 ops = {
  "sin":   ("", S("MxSin(%s)" % L("a"))),
  "tanh":  ("", S("MxTanh(%s)" % L("a"))),
@@ -192,9 +198,11 @@ kern() { sed -n "s/.*vlibm$1Bytes(): pchar { return \"\([0-9a-f]\{48\}\).*/\1/p"
 hexe=$(xxd -p "$T/e" 2>/dev/null | tr -d '\n')
 zk() { grep -o "$(kern $1)" <<<"$hexe" | wc -l; }
 # sin: 4 Formen + [64], f64[], [64]f32; tanh: 4; atan2: 4 + Array; pow: 4 + 4 (Hilfsvariable) + Array,
-# tobis/zum2/lit/a..b (je 1), f64[], [64]f32. step 2 und downto tragen keinen Kern.
+# tobis/zum2/lit/a..b (je 1), f64[], [64]f32. #4029: step, downto und while abwaerts tragen ihn auch.
 r="$(zk Trig) $(zk Tanh) $(zk Atan2) $(zk Pow)"
-[ "$r" = "7 4 5 15" ] && ok "Kernbytes: trig/tanh/atan2/pow = $r, Referenzen ohne" || no "Kernbytes" "trig/tanh/atan2/pow = $r (soll 7 4 5 15)"
+# 7 Formen mit allen Ops (while/forto/range/forc/step2/down/wdown) + 8 nur pow (+ 3 Array-Formen): jede Form erkannt.
+soll="10 7 8 25"
+[ "$r" = "$soll" ] && ok "Kernbytes: trig/tanh/atan2/pow = $r, Referenzen ohne" || no "Kernbytes" "trig/tanh/atan2/pow = $r (soll $soll)"
 # Gepacktes SSE der elementweisen Formen (add, fma, hadd, amul, ahilf): ADDPD/MULPD/SUBPD
 if "$LYXC" --std-path=. --emit=obj "$T/e.lyx" -o "$T/e.o" > /dev/null 2>&1; then
   objdump -d --no-show-raw-insn "$T/e.o" > "$T/e.s"

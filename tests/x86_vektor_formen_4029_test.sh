@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# tests/x86_vektor_formen_4029_test.sh -- #4029: die Kernerkennung (cg_vfErkennen)
+# nimmt f32-Arrays in Summen und a*b+c, step/downto/while abwaerts, globale Arrays
+# und c[i] := a[i] OP b[i] auf Ganzzahl-Arrays. Gemessen: (1) WERTE bitgleich zur
+# selben Rechnung in unerkannter Form (eine int64-Deklaration im Rumpf sperrt die
+# Erkennung), Laengen 0..40, Ziel == Quelle; (2) Befehle am Erzeugnis, beide Seiten.
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+LYXC="${LYXC:-$ROOT/lyxc}"
+_g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$ROOT/tests/lib/lyxc_guard.sh"; . "$_g"
+T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+ulimit -c 0
+PASS=0; FAIL=0
+ok() { echo "PASS $1"; PASS=$((PASS+1)); }
+no() { echo "FAIL $1: $2"; FAIL=$((FAIL+1)); }
+
+python3 -I - "$T/e.lyx" <<'PY'
+import sys
+# name -> (Annotation, Typ, Fuellwert, Schleife mit %s fuer den Sperr-Vorspann)
+F = lambda body: "for i := 0 to n - 1 do { %s" + body + " }"
+formen = {}
+# f32-Felder: a*b+c, a*b-c (ohne Freigabe: in f64, bitgleich), Summe, Skalarprodukt
+formen["f32fma"]  = ("", "f32", F("c[i] := a[i] * b[i] + d[i];"))
+formen["f32fms"]  = ("", "f32", F("c[i] := a[i] * b[i] - d[i];"))
+formen["f32sum"]  = ("@fp_reassoc(true)\n", "f32", F("s := s + a[i];"))
+formen["f32dot"]  = ("@fp_reassoc(true)\n", "f32", F("s := s + a[i] * b[i];"))
+formen["f32sdn"]  = ("@fp_reassoc(true)\n", "f32", "for i := n - 1 downto 0 do { %ss := s + a[i]; }")
+formen["f32down"] = ("", "f32", "for i := n - 1 downto 0 do { %sc[i] := a[i] / b[i]; }")
+formen["f32step"] = ("", "f32", "for i := 1 to n - 1 step 3 do { %sc[i] := a[i] + b[i]; }")
+formen["f64down"] = ("", "f64", "for i := n - 1 downto 0 do { %sc[i] := a[i] - b[i]; }")
+formen["f64step"] = ("", "f64", "var i: int64 := 0; while (i < n) { %sc[i] := a[i] * b[i] + d[i]; i := i + 2; }")
+formen["f64sdn"]  = ("@fp_reassoc(true)\n", "f64", "var i: int64 := n - 1; while (i >= 0) { %ss := s + a[i] * b[i]; i := i - 1; }")
+for t in ("int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64"):
+    for on, op in (("add", "+"), ("sub", "-"), ("and", "&"), ("or", "|"), ("xor", "^")):
+        formen["%s%s" % (t, on)] = ("", t, F("c[i] := a[i] %s b[i];" % op))
+for t in ("int16", "uint16"):
+    formen["%smul" % t] = ("", t, F("c[i] := a[i] * b[i];"))
+
+out = "import std.io;\n"
+main = []
+for name, (ann, t, loop) in formen.items():
+    fl = t[0] == "f"
+    for tag, sperre in (("e", ""), ("r", "var nix: int64 := 0; ")):
+        out += "%sfn %s_%s(n: int64): void {\n" % (ann, tag, name)
+        out += "  var a: [40]%s; var b: [40]%s; var c: [40]%s; var d: [40]%s; var s: f64 := 0.0;\n" % (t, t, t, t)
+        out += "  var k: int64 := 0; while (k < 40) {\n"
+        if fl:
+            # Summen: ganzzahlig, damit die Umordnung exakt bleibt
+            if "s :=" in loop:
+                out += "    a[k] := (k * 7 - 90) as f64; b[k] := (k % 11 - 5) as f64; d[k] := 1.0; c[k] := 0.0;\n"
+            else:
+                out += "    a[k] := (k * 7 - 90) as f64 * 0.1; b[k] := 1.0 / (k + 3) as f64; d[k] := (k - 17) as f64 / 7.0; c[k] := 0.5;\n"
+        else:
+            out += "    a[k] := (k * 2654435761 - 90) as %s; b[k] := (k * 40503 + 0x7F7F7F7F7F7F) as %s; c[k] := 5 as %s;\n" % (t, t, t)
+        out += "    k := k + 1; }\n"
+        out += "  " + (loop % sperre) + "\n"
+        out += "  var h: int64 := 0; var j: int64 := 0; while (j < 40) {\n"
+        out += ("    h := h * 1099511628211 + @c[j] - @c[j] + 0;\n" if False else "")
+        if fl:
+            out += "    var v: f64 := c[j]; h := h * 1099511628211 + peek64(@v); j := j + 1; }\n"
+            out += "  h := h + peek64(@s);\n"
+        else:
+            out += "    h := h * 1099511628211 + (c[j] as int64); j := j + 1; }\n"
+        out += "  PrintInt(h); PrintLn();\n}\n"
+    main.append(name)
+# globale Arrays
+out += "var GA: [40]f64; var GB: [40]f64; var GC: [40]f64; var GI: [40]int32; var GJ: [40]int32; var GK: [40]int32;\n"
+for tag, sperre in (("e", ""), ("r", "var nix: int64 := 0; ")):
+    out += "fn %s_glob(n: int64): void {\n" % tag
+    out += "  var k: int64 := 0; while (k < 40) { GA[k] := k as f64 * 0.1; GB[k] := 1.0 / (k + 3) as f64; GC[k] := 0.0; GI[k] := (k * 99999999) as int32; GJ[k] := k as int32; GK[k] := 0 as int32; k := k + 1; }\n"
+    out += "  for i := 0 to n - 1 do { %sGC[i] := GA[i] + GB[i]; }\n" % sperre
+    out += "  for i := 0 to n - 1 do { %sGK[i] := GI[i] + GJ[i]; }\n" % sperre
+    out += "  var h: int64 := 0; var j: int64 := 0; while (j < 40) { var v: f64 := GC[j]; h := h * 31 + peek64(@v) + (GK[j] as int64); j := j + 1; }\n"
+    out += "  PrintInt(h); PrintLn();\n}\n"
+main.append("glob")
+out += "fn main(): int64 {\n  var n: int64 := 0; while (n <= 40) {\n"
+for m in main:
+    out += "    Print(\"%s \"c); e_%s(n); Print(\"%s \"c); r_%s(n);\n" % (m, m, m, m)
+out += "    n := n + 1; }\n  return 0;\n}\n"
+open(sys.argv[1], "w").write(out)
+PY
+
+if (ulimit -v 8000000; "$LYXC" --std-path="$ROOT" -O2 "$T/e.lyx" -o "$T/e" > "$T/c.log" 2>&1); then
+  (ulimit -v 8000000; timeout 60 "$T/e" > "$T/x.txt" 2>&1); rc=$?
+  # je Form stehen e- und r-Zeile direkt untereinander
+  abw="$(python3 -I -c '
+import sys
+z = open(sys.argv[1]).read().split("\n")
+z = [l for l in z if l]
+print(" ".join(sorted({z[i].split()[0] for i in range(0, len(z) - 1, 2) if z[i] != z[i+1]})), len(z))' "$T/x.txt")"
+  [ $rc = 0 ] && [ "$abw" = " 4346" ] && ok "Werte: 53 Formen x 41 Laengen bitgleich zur skalaren Fassung" || no "Werte" "rc=$rc $abw"
+else no "uebersetzt nicht" "$(grep -v '^ ' "$T/c.log" | tail -5)"; fi
+
+if "$LYXC" --std-path="$ROOT" -O2 --emit=obj "$T/e.lyx" -o "$T/e.o" > /dev/null 2>&1; then
+  objdump -d --no-show-raw-insn "$T/e.o" > "$T/e.s"
+  hat() { awk -v f="<$1>:" 'index($0,f){p=1;next} /^$/{p=0} p' "$T/e.s" | grep -cwE "$2"; }
+  miss=""
+  for p in f32fma:mulpd f32fms:subpd f32sum:addpd f32dot:mulpd f32sdn:movhpd\|unpcklps f32down:divpd f32step:addpd \
+           f64down:movhpd f64step:movhpd f64sdn:mulpd int8add:paddb uint8sub:psubb int16mul:pmullw int32add:paddd \
+           uint32xor:pxor int64sub:psubq uint64add:paddq int16and:pand int8or:por glob:addpd glob:paddd; do
+    f=${p%%:*}; i=${p#*:}
+    [ "$(hat e_$f "$i")" -gt 0 ] || miss="$miss e_$f($i)"
+    [ "$(hat r_$f "$i")" = 0 ] || miss="$miss r_$f($i!)"
+  done
+  [ -z "$miss" ] && ok "Vektorbefehle in den erkannten Formen, keine in den Referenzen" || no "Befehle" "$miss"
+else no "obj" "uebersetzt nicht"; fi
+
+echo "---- $PASS PASS, $FAIL FAIL"
+[ $FAIL = 0 ]

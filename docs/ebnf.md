@@ -424,7 +424,8 @@ FuncAttr            = EnergyAttr
 (* #2894: Freigaben fuer den x86-64-Vektorisierer, Standard ist (false), also
    strikt IEEE 754. Funktionsannotation OHNE ';', nur an freien Funktionen
    mit Rumpf. @fp_reassoc erlaubt, die Summe `s := s + a[i]` (oder a[i]*b[i],
-   s: f64) in Teilsummen zu bilden: f64 in 2, f32 in 4 Bahnen. @fp_contract
+   s: f64) in Teilsummen zu bilden: f64 in 2, f32 in 4 Bahnen (#4029: bei
+   step/downto auch f32 nur 2). @fp_contract
    erlaubt, a*b+c bzw. a*b-c mit EINER Rundung zu rechnen (#2895, nur mit
    CPU-Zusage `fma`). Die Zusagen sind Erlaubnisse: arm64/riscv64 nutzen sie
    nicht und rechnen strikt. *)

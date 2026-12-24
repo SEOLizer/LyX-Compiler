@@ -1318,6 +1318,7 @@ pub type Codegen = class {
   conIsBool: int64;    // #3208: 1 = Konstante vom Typ bool
   localElemBool: int64;  // #3208: 1 = Elementtyp des lokalen Arrays ist bool
   localElemPchar: int64; // #3530: 1 = Elementtyp des lokalen Arrays ist pchar
+  localElemGanz: int64;  // #4029: 1 = Elementtyp des lokalen Arrays ist eine Ganzzahl
 
   // Break support: linked list of pending jmp-rel32 placeholders in code buffer.
   // curBreakHead holds the code offset of the most recent break's 4-byte placeholder,
@@ -1658,6 +1659,7 @@ pub type Codegen = class {
   localElemFloat:    int64;   // #1374: 1 = Elementtyp des Arrays ist f64/f32
   localElemUt:       int64;   // #4011: Einheit der Elemente + 1 (0 = keine), int64
   globalElemUt:      int64;   // #4011: dasselbe fuer globale Arrays
+  globalElemGanz:    int64;   // #4029: 1 = Elementtyp eines globalen Arrays ist eine Ganzzahl
   localMapStrKey:    int64;   // #1291: 1 = Map<pchar,V> — Schluessel per Inhalt vergleichen
   localMapArt:    int64;   // #3478: 1 + Art(K)*8 + Art(V) einer Map, 0 = keine (cg_inspArt)
   localArraySize:    int64;  // WP-BC-51: int64 buffer, stores array length per local (0 = not array)
@@ -2671,6 +2673,9 @@ pub type Codegen = class {
       var epb: int64 := alloc(nc);              // #3530
       memcpy(epb, self.localElemPchar, self.localCount);
       self.localElemPchar := epb;
+      var egb: int64 := alloc(nc);
+      memcpy(egb, self.localElemGanz, self.localCount);
+      self.localElemGanz := egb;
       var eub: int64 := alloc(nc);              // #2889
       memcpy(eub, self.localElemU64, self.localCount);
       self.localElemU64 := eub;
@@ -2742,6 +2747,7 @@ pub type Codegen = class {
     poke64(self.localElemUt + self.localCount * 8, 0);   // #4011
     poke8(self.localElemBool     + self.localCount, 0);   // #3208
     poke8(self.localElemPchar    + self.localCount, 0);   // #3530
+    poke8(self.localElemGanz     + self.localCount, 0);   // #4029
     poke8(self.localElemU64      + self.localCount, 0);   // #2889
     poke8(self.localElemNarrow   + self.localCount, 0);   // #2889
     poke8(self.localFrameArr     + self.localCount, 0);   // #3202
@@ -3860,6 +3866,9 @@ pub type Codegen = class {
       var neu: int64 := alloc(nc * 8);                           // #4011
       memcpy(neu, self.globalElemUt, self.globalVarCount * 8);
       self.globalElemUt := neu;
+      var neg: int64 := alloc(nc);
+      memcpy(neg, self.globalElemGanz, self.globalVarCount);
+      self.globalElemGanz := neg;
       self.globalFnRetStruct := nrs;                             // #3603
     }
     // #3620: auf 8 ausrichten. Ein `lock` auf einem Global ueber der Cachezeilengrenze
@@ -3880,6 +3889,7 @@ pub type Codegen = class {
     poke8(self.globalElemNarrow + self.globalVarCount, 0);    // #3234
     poke8(self.globalElemFloat + self.globalVarCount, 0);     // #3585
     poke64(self.globalElemUt + self.globalVarCount * 8, 0);   // #4011
+    poke8(self.globalElemGanz + self.globalVarCount, 0);      // #4029
     poke64(self.globalFnRetStruct + self.globalVarCount * 8, 0);   // #3603
     poke8(self.globalIsRedundant + self.globalVarCount, 0);   // #1141
     poke8(self.globalIsArray + self.globalVarCount, 0);       // #1256
@@ -4415,6 +4425,7 @@ pub type Codegen = class {
         // #3585: Gleitkomma-Element -- Lesepfad (cg_isF64ElemOf) fragt es fuer globale Namen.
         if (self.cg_isFloatTypeName(self.cg_nsval(gen), self.cg_nslen(gen)) != 0) { poke8(self.globalElemFloat + gIdx, 1); }
         poke64(self.globalElemUt + gIdx * 8, self.cg_findUtype(self.cg_nsval(gen), self.cg_nslen(gen)) + 1);   // #4011
+        if (self.cg_vfGanzName(self.cg_nsval(gen), self.cg_nslen(gen)) != 0) { poke8(self.globalElemGanz + gIdx, 1); }   // #4029
       }
     }
     if (gtNode >= 0 && self.cg_nkind(gtNode) == 60) {
@@ -10733,6 +10744,9 @@ pub type Codegen = class {
     }
     poke8(self.localElemNarrow + localIdx,
           self.cg_elemArtName(self.cg_nsval(elemTypeNode), self.cg_nslen(elemTypeNode)));
+    if (self.cg_vfGanzName(self.cg_nsval(elemTypeNode), self.cg_nslen(elemTypeNode)) != 0) {
+      poke8(self.localElemGanz + localIdx, 1);   // #4029
+    }
   }
 
   // #3208: Liefert der Ausdruck einen Wahrheitswert? Gefragt wird fuer die
@@ -36929,26 +36943,68 @@ pub type Codegen = class {
     return ni;
   }
 
-  // #3866: `arr[i]` auf einem f64- oder f32-Array (Kopf 16 Byte, Schritt 8 bzw.
-  // seit #3811 dicht 4, self.vfW): Rahmenversatz des Array-Locals, sonst 0.
-  // Mit Grenzpruefung skalar.
-  fn cg_vfArrayBasis(ni: int64, iOff: int64): int64 {
+  // #4029: Ganzzahl-Elementtyp nach Namen. bool, Enum, pchar und Klassen haben
+  // auch 8 Byte, rechnen aber nicht wie eine Ganzzahl -- darum eine Liste.
+  fn cg_vfGanzName(tp: pchar, tl: int64): int64 {
+    if (tp == 0 as pchar || tl <= 0) { return 0; }
+    if (self.cg_seq(tp, tl, "int64"c, 5) || self.cg_seq(tp, tl, "uint64"c, 6)) { return 1; }
+    var k: int64 := self.cg_narrowKindOf(tp, tl);
+    return (k >= 1 && k <= 6) as int64;
+  }
+
+  // #3866: `arr[i]` auf einem Array (Kopf 16 Byte, Schritt = Elementbreite in
+  // self.vfW). ganz = 0: f64/f32, ganz = 1: Ganzzahl (#4029). Ergebnis: der
+  // Rahmenversatz (negativ) eines Array-Locals oder dataOff + 1 eines globalen
+  // Arrays (positiv), sonst 0. Mit Grenzpruefung skalar.
+  fn cg_vfArrayBasis(ni: int64, iOff: int64, ganz: int64): int64 {
     if (ni < 0 || self.cg_nkind(ni) != CGN_INDEX) { return 0; }
     if (self.boundsCheckEnabled != 0 && (self.runtimeChecks != 0 || self.boundsCheckForced != 0)) { return 0; }
     if (self.cg_vmIdentOff(self.cg_nc1(ni)) != iOff) { return 0; }
     var b: int64 := self.cg_nc0(ni);
-    var off: int64 := self.cg_einfachesLocalOff(b);
-    if (off == 0 || off == iOff) { return 0; }
-    var li: int64 := self.cg_findLocalIdx(self.cg_nsval(b), self.cg_nslen(b));
+    if (b < 0 || self.cg_nkind(b) != CGN_IDENT) { return 0; }
+    var nm: pchar := self.cg_nsval(b);
+    var nl: int64 := self.cg_nslen(b);
+    var off: int64 := 0;
+    var form: int64 := 0;
+    var flt: int64 := 0;
+    var art: int64 := 0;
+    var tp: pchar := 0 as pchar;
+    var tl: int64 := 0;
+    var gz: int64 := 0;
+    var li: int64 := self.cg_findLocalIdx(nm, nl);
+    if (li >= 0) {
+      off := self.cg_einfachesLocalOff(b);
+      if (off == 0 || off == iOff) { return 0; }
+      form := peek8(self.localIsArray + li) as int64;
+      flt := peek8(self.localElemFloat + li) as int64;
+      art := peek8(self.localElemNarrow + li) as int64;
+      gz := peek8(self.localElemGanz + li) as int64;
+      var tb: int64 := self.localTypes + li * CG_LOCTYPE_SZ;
+      tp := peek64(tb) as pchar;
+      tl := peek64(tb + CG_LOCTYPE_OFF_LEN);
+    } else {
+      if (self.cg_typIdx(nm, nl) >= 0) { return 0; }
+      var gi: int64 := self.cg_findGlobalIdx(nm, nl);
+      if (gi < 0) { return 0; }
+      off := self.cg_findGlobal(nm, nl) + 1;
+      form := peek8(self.globalIsArray + gi) as int64;
+      flt := peek8(self.globalElemFloat + gi) as int64;
+      art := peek8(self.globalElemNarrow + gi) as int64;
+      tp := peek64(self.globalElemType + gi * 16) as pchar;
+      tl := peek64(self.globalElemType + gi * 16 + 8);
+      gz := peek8(self.globalElemGanz + gi) as int64;
+    }
     // 1 = dynamisch, 2 = feste Groesse (#1155); 3 = Ansicht liegt anders.
-    if (li < 0 || (peek8(self.localIsArray + li) != 1 && peek8(self.localIsArray + li) != 2)
-        || peek8(self.localElemFloat + li) == 0) { return 0; }
-    var art: int64 := peek8(self.localElemNarrow + li) as int64;
-    if (art != 0 && art != 8) { return 0; }   // 8 = f32; f16/bf16 bleiben skalar
-    self.vfW := 8;
-    if (art == 8) { self.vfW := 4; }
-    var tb: int64 := self.localTypes + li * CG_LOCTYPE_SZ;   // Klassenelemente tragen einen Typnamen
-    if (peek64(tb) != 0 && self.cg_findClass(peek64(tb) as pchar, peek64(tb + CG_LOCTYPE_OFF_LEN)) >= 0) { return 0; }
+    if (form != 1 && form != 2) { return 0; }
+    if (tp != 0 as pchar && tl > 0 && self.cg_findClass(tp, tl) >= 0) { return 0; }   // Klassenelemente
+    if (ganz != 0) {
+      if (flt != 0 || gz == 0) { return 0; }
+      self.vfW := self.cg_artW(art);
+    } else {
+      if (flt == 0 || (art != 0 && art != 8)) { return 0; }   // 8 = f32; f16/bf16 bleiben skalar
+      self.vfW := 8;
+      if (art == 8) { self.vfW := 4; }
+    }
     return off;
   }
 
@@ -36958,7 +37014,7 @@ pub type Codegen = class {
   fn cg_vfBasis(ni: int64, iOff: int64, breite: int64): int64 {
     self.vfArr := 0;
     var n: int64 := self.cg_vfAufloesen(ni);
-    var ao: int64 := self.cg_vfArrayBasis(n, iOff);
+    var ao: int64 := self.cg_vfArrayBasis(n, iOff, 0);
     if (ao != 0) {
       if (breite != 0 && breite != self.vfW) { return 0; }
       self.vfArr := 1;
@@ -36973,11 +37029,11 @@ pub type Codegen = class {
     return off;
   }
 
-  // Breite einer Lesung in einer Summe: f64-Array = 8. f32-Arrays bleiben skalar
-  // (die ps-Teilsummen rechneten in f32, die Schleife in f64).
+  // Breite einer Lesung in einer Summe. #4029: auch f32-Arrays -- die Teilsummen
+  // werden wie bei peek32f in f64 gefuehrt (cvtps2pd).
   fn cg_vfBreiteVon(ni: int64, iOff: int64): int64 {
     var n: int64 := self.cg_vfAufloesen(ni);
-    if (self.cg_vfArrayBasis(n, iOff) != 0) { if (self.vfW != 8) { return 0; } return 8; }
+    if (self.cg_vfArrayBasis(n, iOff, 0) != 0) { return self.vfW; }
     return self.cg_vfLadeBreite(n);
   }
 
@@ -36988,7 +37044,7 @@ pub type Codegen = class {
     var init: int64 := self.cg_nc1(st);
     if (t < 0 || init < 0 || self.cg_nkind(t) != 60 || self.cg_nslen(t) != 3
         || !self.cg_seq(self.cg_nsval(t), 3, "f64"c, 3)) { return 0; }
-    if (self.cg_vfArrayBasis(init, iOff) == 0 && self.cg_vfLadeBreite(init) == 0) { return 0; }
+    if (self.cg_vfArrayBasis(init, iOff, 0) == 0 && self.cg_vfLadeBreite(init) == 0) { return 0; }
     var e: int64 := self.vfHk + self.vfHn * 24;
     poke64(e, self.cg_nsval(st) as int64);
     poke64(e + 8, self.cg_nslen(st));
@@ -37037,34 +37093,44 @@ pub type Codegen = class {
     var iOff: int64 := 0;
     var rumpf: int64 := 0 - 1;
     var schrittImRumpf: int64 := 0;
+    // #4029: d = Schrittweite mit Vorzeichen. d != 1 rechnet cg_vfStreuEmit.
+    var d: int64 := 0;
+    var sp: int64 := 0 - 1;      // Schritt-Anweisung bei while / for(;;)
+    var cmpOp: int64 := 0;
     if (art == CGN_WHILE || art == CGN_FOR_C) {
       var bed: int64 := self.cg_nc0(ni);
       if (art == CGN_FOR_C) { bed := self.cg_nc1(ni); }
-      if (bed < 0 || self.cg_nkind(bed) != CGN_BINOP || self.cg_nival(bed) != CGT_LT) { return 0; }
+      if (bed < 0 || self.cg_nkind(bed) != CGN_BINOP) { return 0; }
+      cmpOp := self.cg_nival(bed);
+      var plus: int64 := 0;
+      if (cmpOp == CGT_LE || cmpOp == CGT_GT) { plus := 1; }
+      else if (cmpOp != CGT_LT && cmpOp != CGT_GE) { return 0; }
       iOff := self.cg_vmIdentOff(self.cg_nc0(bed));
-      if (iOff == 0 || self.cg_vfSchranke(self.cg_nc1(bed), iOff, 0, kasten) == 0) { return 0; }
+      if (iOff == 0 || self.cg_vfSchranke(self.cg_nc1(bed), iOff, plus, kasten) == 0) { return 0; }
       if (art == CGN_WHILE) {
         if (self.cg_nc2(ni) >= 0) { return 0; }   // limit(N) zaehlt Durchlaeufe: skalar
         rumpf := self.cg_nc1(ni);
         schrittImRumpf := 1;
       } else {
         rumpf := self.cg_nc3(ni);
-        var sp: int64 := self.cg_nc2(ni);
-        if (sp < 0 || self.cg_nkind(sp) != CGN_ASSIGN || self.cg_vmIdentOff(self.cg_nc0(sp)) != iOff) { return 0; }
-        var sv: int64 := self.cg_nc1(sp);
-        if (sv < 0 || self.cg_nkind(sv) != CGN_BINOP || self.cg_nival(sv) != CGT_PLUS
-            || self.cg_vmIdentOff(self.cg_nc0(sv)) != iOff) { return 0; }
-        var se: int64 := self.cg_nc1(sv);
-        if (se < 0 || self.cg_nkind(se) != CGN_LIT_INT || self.cg_nival(se) != 1) { return 0; }
+        sp := self.cg_nc2(ni);
+        d := self.cg_vfSchritt(sp, iOff);
+        if (d == 0) { return 0; }
       }
     } else if (art == CGN_FOR) {
-      if (self.cg_nival(ni) != 0) { return 0; }   // downto
+      d := 1;
       var st: int64 := self.cg_nc3(ni);
-      if (st >= 0 && (self.cg_nkind(st) != CGN_LIT_INT || self.cg_nival(st) != 1)) { return 0; }
+      if (st >= 0) {
+        if (self.cg_nkind(st) != CGN_LIT_INT || self.cg_nival(st) < 1 || self.cg_nival(st) > 1000000) { return 0; }
+        d := self.cg_nival(st);
+      }
+      var zu: int64 := 1;
+      if (self.cg_nival(ni) != 0) { d := 0 - d; zu := 0; }   // downto: Schranke ist die untere, einschliesslich
       iOff := self.cg_findLocal(self.cg_nsval(ni), self.cg_nslen(ni));
-      if (iOff == 0 || self.cg_vfSchranke(self.cg_nc1(ni), iOff, 1, kasten) == 0) { return 0; }
+      if (iOff == 0 || self.cg_vfSchranke(self.cg_nc1(ni), iOff, zu, kasten) == 0) { return 0; }
       rumpf := self.cg_nc2(ni);
     } else if (art == CGN_FOR_RANGE) {
+      d := 1;
       iOff := self.cg_findLocal(self.cg_nsval(ni), self.cg_nslen(ni));
       if (iOff == 0 || self.cg_vfSchranke(self.cg_nc1(ni), iOff, 0, kasten) == 0) { return 0; }
       rumpf := self.cg_nc2(ni);
@@ -37077,16 +37143,15 @@ pub type Codegen = class {
     if (s1 < 0) { return 0; }
     var s2: int64 := self.cg_nnext(s1);
     if (schrittImRumpf != 0) {
-      if (s2 < 0 || self.cg_nkind(s2) != CGN_ASSIGN || self.cg_nnext(s2) != -1) { return 0; }
-      if (self.cg_vmIdentOff(self.cg_nc0(s2)) != iOff) { return 0; }
-      var inc: int64 := self.cg_nc1(s2);
-      if (inc < 0 || self.cg_nkind(inc) != CGN_BINOP || self.cg_nival(inc) != CGT_PLUS) { return 0; }
-      if (self.cg_vmIdentOff(self.cg_nc0(inc)) != iOff) { return 0; }
-      var eins: int64 := self.cg_nc1(inc);
-      if (eins < 0 || self.cg_nkind(eins) != CGN_LIT_INT || self.cg_nival(eins) != 1) { return 0; }
+      if (s2 < 0 || self.cg_nnext(s2) != -1) { return 0; }
+      d := self.cg_vfSchritt(s2, iOff);
+      if (d == 0) { return 0; }
     } else if (s2 >= 0) {
       return 0;
     }
+    // Richtung der Bedingung muss zum Vorzeichen passen, sonst laeuft die Schleife
+    // bis zum Ueberlauf -- das bleibt skalar.
+    if (cmpOp != 0 && ((cmpOp == CGT_LT || cmpOp == CGT_LE) != (d > 0))) { return 0; }
     var nArt: int64 := peek64(kasten + 56);
     var nOff: int64 := peek64(kasten + 72);
     var arrBits: int64 := 0;
@@ -37102,12 +37167,31 @@ pub type Codegen = class {
     var vtOp: int64 := 0;
 
     var arrZiel: int64 := 0;
+    var ganz: int64 := 0;
     if (self.cg_nkind(s1) == CGN_ASSIGN && self.cg_nkind(self.cg_nc0(s1)) == CGN_INDEX) { arrZiel := 1; }
-    if (self.cg_nkind(s1) == CGN_EXPR_STMT || arrZiel != 0) {
+    if (arrZiel != 0 && d == 1 && self.cg_vfArrayBasis(self.cg_nc0(s1), iOff, 1) != 0) { ganz := 1; }
+    if (ganz != 0) {
+      // ---- #4029: c[i] := a[i] OP b[i] auf Ganzzahl-Arrays gleicher Breite ----
+      // Gepackte Addition usw. rechnet modulo der Elementbreite wie die skalare
+      // Fassung (rechnen in 64 Bit, Ablegen kuerzt). Mit Pruefungen skalar.
+      if (self.overflowCheckEnabled != 0 || self.runtimeChecks != 0) { return 0; }
+      cOff := self.cg_vfArrayBasis(self.cg_nc0(s1), iOff, 1);
+      breite := self.vfW;
+      var gw: int64 := self.cg_nc1(s1);
+      if (gw < 0 || self.cg_nkind(gw) != CGN_BINOP) { return self._vmNein("VF_VALUE_NOT_BINOP"c); }
+      op := self.cg_nival(gw);
+      if (op != CGT_PLUS && op != CGT_MINUS && op != CGT_BITAND && op != CGT_BITOR && op != 89
+          && !(op == CGT_STAR && breite == 2)) { return self._vmNein("VF_OP_NOT_VECTORIZABLE"c); }
+      aOff := self.cg_vfArrayBasis(self.cg_nc0(gw), iOff, 1);
+      if (aOff == 0 || self.vfW != breite) { return self._vmNein("VF_LOAD_NOT_PLAIN"c); }
+      bOff := self.cg_vfArrayBasis(self.cg_nc1(gw), iOff, 1);
+      if (bOff == 0 || self.vfW != breite) { return self._vmNein("VF_LOAD_NOT_PLAIN"c); }
+      arrBits := 7;
+    } else if (self.cg_nkind(s1) == CGN_EXPR_STMT || arrZiel != 0) {
       // ---- elementweise ----
       var wert: int64 := 0 - 1;
       if (arrZiel != 0) {
-        cOff := self.cg_vfArrayBasis(self.cg_nc0(s1), iOff);
+        cOff := self.cg_vfArrayBasis(self.cg_nc0(s1), iOff, 0);
         if (cOff == 0) { return self._vmNein("VF_STORE_BASE_NOT_LOCAL"c); }
         breite := self.vfW;
         arrBits := arrBits | 4;
@@ -37163,12 +37247,6 @@ pub type Codegen = class {
       bOff := self.cg_vfBasis(rN, iOff, breite);
       arrBits := arrBits | (self.vfArr * 2);
       if (aOff == 0 || bOff == 0) { return self._vmNein("VF_LOAD_NOT_PLAIN"c); }
-      // Dichte f32-Arrays: nur EINE Operation ist in ps bitgleich zur f64-Rechnung.
-      if (op2 != 0 && (arrBits & 0xF0) != 0) { return self._vmNein("VF_F32_ARRAY_CHAIN"c); }
-      if (op2 != 0 && breite == 4 && (self.fnFpContract == 0 || self.cg_bmiHat(1 << CPUM_X86_FMA) == 0)) {
-        if (self.fnFpContract == 0) { return self._vmNein("FMA_CONTRACT_NOT_PERMITTED"c); }
-        return self._vmNein("NO_FMA_FOR_F32"c);
-      }
       }
     } else if (self.cg_nkind(s1) == CGN_ASSIGN) {
       // ---- Reduktion ----
@@ -37214,7 +37292,21 @@ pub type Codegen = class {
     poke64(kasten + 104, rumpf);
     poke64(kasten + 112, arrBits);
     poke64(kasten + 120, 1 - schrittImRumpf);
+    poke64(kasten + 136, d);
+    poke64(kasten + 144, ganz);
     return 1;
+  }
+
+  // #4029: `i := i + K` / `i := i - K` (K Literal) -> +K / -K, sonst 0.
+  fn cg_vfSchritt(st: int64, iOff: int64): int64 {
+    if (st < 0 || self.cg_nkind(st) != CGN_ASSIGN || self.cg_vmIdentOff(self.cg_nc0(st)) != iOff) { return 0; }
+    var v: int64 := self.cg_nc1(st);
+    if (v < 0 || self.cg_nkind(v) != CGN_BINOP || self.cg_vmIdentOff(self.cg_nc0(v)) != iOff) { return 0; }
+    var k: int64 := self.cg_nc1(v);
+    if (k < 0 || self.cg_nkind(k) != CGN_LIT_INT || self.cg_nival(k) < 1 || self.cg_nival(k) > 1000000) { return 0; }
+    if (self.cg_nival(v) == CGT_PLUS) { return self.cg_nival(k); }
+    if (self.cg_nival(v) == CGT_MINUS) { return 0 - self.cg_nival(k); }
+    return 0;
   }
 
   // #2901 Stufe 2: ist der Wert ein Aufruf MxSin/MxCos/MxExp/MxLog (oder lmSin/lmCos/
@@ -37276,7 +37368,6 @@ pub type Codegen = class {
     var op: int64 := peek64(kasten + 96);
     var zwei: int64 := (op >= 6) as int64;
     var arr: int64 := peek64(kasten + 112);
-    if ((arr & 0x70) != 0) { self.cg_vtEmitF32(kasten); return; }
     var top: int64 := self.codeLen;
     self.cg_vfLadeBasis(peek64(kasten), arr & 1);
     self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC7);                          // mov rdi, rax
@@ -37353,88 +37444,181 @@ pub type Codegen = class {
     while (vkI < StrLen(vkHex)) { self.cg_e8(vlibmByte(vkHex, vkI)); vkI := vkI + 2; }
   }
 
-  // #3866/#3811: mindestens ein Feld ist ein dichtes f32-Array. Die Kerne rechnen
-  // f64-Paare: je Paar in einen Stapelpuffer weiten (cvtps2pd), Kern mit n = 2,
-  // Ergebnis verengen (cvtpd2ps). Der Kern aendert nur rax, r8, xmm0..7.
-  fn cg_vtEmitF32(kasten: int64) {
-    var op: int64 := peek64(kasten + 96);
+  // #3866/#3811/#4029: zwei Elemente je Runde ueber einen Stapelpuffer, in der
+  // REIHENFOLGE DER SCHLEIFE (i und i+d; d < 0 = downto). Traegt: dichte f32-Felder,
+  // step/downto und f32 a*b+c ohne FMA. Alles rechnet in f64 wie die skalare
+  // Fassung (f32 weiten, am Ende einmal verengen), darum bitgleich; nur die
+  // Summen ordnen um (@fp_reassoc, hier 2 Bahnen).
+  // Vor jeder Runde wird neu geprueft: weniger als zwei Elemente, i < 0 oder
+  // Ueberlappung -> raus, den Rest macht die unveraenderte skalare Schleife.
+  fn cg_vfStreuEmit(kasten: int64) {
+    var op: int64 := peek64(kasten + 96);        // Kern (vlibm), 0 = keiner
     var zwei: int64 := (op >= 6) as int64;
     var arr: int64 := peek64(kasten + 112);
-    var wa: int64 := 8; if ((arr & 16) != 0) { wa := 4; }
-    var wb: int64 := 8; if ((arr & 32) != 0) { wb := 4; }
-    var wc: int64 := 8; if ((arr & 64) != 0) { wc := 4; }
+    var breite: int64 := peek64(kasten + 40);
+    var bop: int64 := peek64(kasten + 48);
+    var op2: int64 := peek64(kasten + 88);
+    var iOff: int64 := peek64(kasten + 32);
+    var d: int64 := peek64(kasten + 136);
+    var aOff: int64 := peek64(kasten);
+    var bOff: int64 := peek64(kasten + 8);
+    var cOff: int64 := peek64(kasten + 16);
+    var dOff: int64 := peek64(kasten + 24);
+    var wa: int64 := 8;
+    var wb: int64 := 8;
+    var wc: int64 := 8;
+    var wd: int64 := 8;
+    if (op != 0) {
+      // Kern: die Breite steht je Feld in den Array-Bits.
+      if ((arr & 16) != 0) { wa := 4; }
+      if ((arr & 32) != 0) { wb := 4; }
+      if ((arr & 64) != 0) { wc := 4; }
+    } else {
+      wa := breite; wb := breite; wc := breite; wd := breite;
+    }
+    var summe: int64 := (cOff == 0) as int64;
+    var raus: int64 := alloc(64);
+    var nr: int64 := 0;
+    var ende: int64 := 0;
+    // -0.0 ist das neutrale Element: auch ein Vorlauf ohne Runde laesst s unveraendert.
+    if (summe != 0) {
+      self.cg_vfRR(1, 0x76, 3, 3);                                                 // pcmpeqd xmm3, xmm3
+      self.cg_e8(0x66); self.cg_e8(0x0F); self.cg_e8(0x73); self.cg_e8(0xF3); self.cg_e8(0x3F);  // psllq xmm3, 63
+    }
     var top: int64 := self.codeLen;
     self.cg_vfLadeN(kasten);
     self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xC2);                          // mov r10, rax
-    self.cg_loadRax(peek64(kasten + 32));
+    self.cg_loadRax(iOff);
     self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xC1);                          // mov r9, rax
+    self.cg_e8(0x4D); self.cg_e8(0x8D); self.cg_e8(0x81); self.cg_e32(d);          // lea r8, [r9+d]
     self.cg_e8(0x4D); self.cg_e8(0x85); self.cg_e8(0xC9);                          // test r9, r9
-    self.cg_e8(0x0F); self.cg_e8(0x88);                                            // js raus
-    var j1: int64 := self.codeLen; self.cg_e32(0);
-    self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0xD0);                          // mov rax, r10
-    self.cg_e8(0x4C); self.cg_e8(0x29); self.cg_e8(0xC8);                          // sub rax, r9
-    self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xF8); self.cg_e8(2);           // cmp rax, 2
-    self.cg_e8(0x0F); self.cg_e8(0x8C);                                            // jl raus
-    var j2: int64 := self.codeLen; self.cg_e32(0);
-    var j3: int64 := self.cg_vtDisjunkt(kasten, 0, arr & 1, wa, wc);
-    var j3b: int64 := 0 - 1;
-    if (zwei != 0) { j3b := self.cg_vtDisjunkt(kasten, 8, arr & 2, wb, wc); }
+    self.cg_e8(0x0F); self.cg_e8(0x88); poke64(raus + nr * 8, self.codeLen); nr += 1; self.cg_e32(0);
+    if (d < 0) {
+      self.cg_e8(0x4D); self.cg_e8(0x85); self.cg_e8(0xC0);                        // test r8, r8
+      self.cg_e8(0x0F); self.cg_e8(0x88); poke64(raus + nr * 8, self.codeLen); nr += 1; self.cg_e32(0);
+    }
+    self.cg_e8(0x4D); self.cg_e8(0x39); self.cg_e8(0xD0);                          // cmp r8, r10
+    self.cg_e8(0x0F);
+    if (d > 0) { self.cg_e8(0x8D); } else { self.cg_e8(0x8C); }                    // jge / jl raus
+    poke64(raus + nr * 8, self.codeLen); nr += 1; self.cg_e32(0);
+    if (summe == 0) {
+      // r10 = Zahl der beruehrbaren Elemente ab 0: n (aufwaerts) bzw. i+1.
+      if (d < 0) { self.cg_e8(0x4D); self.cg_e8(0x8D); self.cg_e8(0x51); self.cg_e8(1); }   // lea r10, [r9+1]
+      poke64(raus + nr * 8, self.cg_vtDisjunkt(kasten, 0, arr & 1, wa, wc)); nr += 1;
+      if (bOff != 0) { poke64(raus + nr * 8, self.cg_vtDisjunkt(kasten, 8, arr & 2, wb, wc)); nr += 1; }
+      if (dOff != 0) { poke64(raus + nr * 8, self.cg_vtDisjunkt(kasten, 24, arr & 8, wd, wc)); nr += 1; }
+    }
+    self.cg_e8(0x4D); self.cg_e8(0x8D); self.cg_e8(0x81); self.cg_e32(d);          // lea r8, [r9+d] (Disjunkt aendert r8)
     self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xEC); self.cg_e8(48);          // sub rsp, 48
-    self.cg_vtHolen(peek64(kasten), arr & 1, wa, 0);
-    if (zwei != 0) { self.cg_vtHolen(peek64(kasten + 8), arr & 2, wb, 16); }
-    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xE7);                          // mov rdi, rsp
-    if (zwei != 0) {
-      self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x74); self.cg_e8(0x24); self.cg_e8(16);   // lea rsi, [rsp+16]
-      self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x54); self.cg_e8(0x24); self.cg_e8(32);   // lea rdx, [rsp+32]
-      self.cg_e8(0xB9); self.cg_e32(2);                                            // mov ecx, 2
+    var j5: int64 := 0 - 1;
+    if (op != 0) {
+      self.cg_vfSammeln(aOff, arr & 1, wa, 0);
+      self.cg_e8(0x66); self.cg_e8(0x0F); self.cg_e8(0x11); self.cg_e8(0x04); self.cg_e8(0x24);   // movupd [rsp], xmm0
+      if (zwei != 0) {
+        self.cg_vfSammeln(bOff, arr & 2, wb, 0);
+        self.cg_e8(0x66); self.cg_e8(0x0F); self.cg_e8(0x11); self.cg_e8(0x44); self.cg_e8(0x24); self.cg_e8(16);   // movupd [rsp+16], xmm0
+      }
+      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xE7);                        // mov rdi, rsp
+      if (zwei != 0) {
+        self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x74); self.cg_e8(0x24); self.cg_e8(16);   // lea rsi, [rsp+16]
+        self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x54); self.cg_e8(0x24); self.cg_e8(32);   // lea rdx, [rsp+32]
+        self.cg_e8(0xB9); self.cg_e32(2);                                          // mov ecx, 2
+      } else {
+        self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x74); self.cg_e8(0x24); self.cg_e8(32);   // lea rsi, [rsp+32]
+        self.cg_e8(0xBA); self.cg_e32(2);                                          // mov edx, 2
+        self.cg_e8(0xB9); self.cg_e32(op - 1);                                     // mov ecx, 0 sin / 1 cos
+      }
+      self.cg_vtKern(op);
+      self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);                        // test rax, rax
+      self.cg_e8(0x0F); self.cg_e8(0x84);                                          // jz sonder
+      j5 := self.codeLen; self.cg_e32(0);
+      self.cg_e8(0x4D); self.cg_e8(0x8D); self.cg_e8(0x81); self.cg_e32(d);        // lea r8, [r9+d] (Kern aendert r8)
+      self.cg_e8(0x66); self.cg_e8(0x0F); self.cg_e8(0x10); self.cg_e8(0x44); self.cg_e8(0x24); self.cg_e8(32);   // movupd xmm0, [rsp+32]
     } else {
-      self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x74); self.cg_e8(0x24); self.cg_e8(32);   // lea rsi, [rsp+32]
-      self.cg_e8(0xBA); self.cg_e32(2);                                            // mov edx, 2
-      self.cg_e8(0xB9); self.cg_e32(op - 1);                                       // mov ecx, 0 sin / 1 cos
+      self.cg_vfSammeln(aOff, arr & 1, wa, 0);
+      if (bOff != 0) { self.cg_vfSammeln(bOff, arr & 2, wb, 1); }
+      if (dOff != 0) { self.cg_vfSammeln(dOff, arr & 8, wd, 2); }
+      if (summe != 0) {
+        if (bOff != 0) { self.cg_vfRR(1, 0x59, 0, 1); }                            // mulpd
+        self.cg_vfRR(1, 0x58, 3, 0);                                               // addpd xmm3, xmm0
+      } else {
+        var opc: int64 := 0x58;
+        if (bop == CGT_MINUS) { opc := 0x5C; }
+        if (bop == CGT_STAR)  { opc := 0x59; }
+        if (bop == CGT_SLASH) { opc := 0x5E; }
+        self.cg_vfRR(1, opc, 0, 1);
+        if (op2 == CGT_PLUS)  { self.cg_vfRR(1, 0x58, 0, 2); }
+        if (op2 == CGT_MINUS) { self.cg_vfRR(1, 0x5C, 0, 2); }
+      }
     }
-    self.cg_vtKern(op);
-    self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);                          // test rax, rax
-    self.cg_e8(0x0F); self.cg_e8(0x84);                                            // jz sonder
-    var j5: int64 := self.codeLen; self.cg_e32(0);
-    self.cg_e8(0x66); self.cg_e8(0x0F); self.cg_e8(0x10); self.cg_e8(0x44); self.cg_e8(0x24); self.cg_e8(32);   // movupd xmm0, [rsp+32]
-    self.cg_vfLadeBasis(peek64(kasten + 16), arr & 4);
-    if (wc == 4) {
-      self.cg_e8(0x66); self.cg_e8(0x0F); self.cg_e8(0x5A); self.cg_e8(0xC0);      // cvtpd2ps xmm0, xmm0
-      self.cg_e8(0x66); self.cg_e8(0x42); self.cg_e8(0x0F); self.cg_e8(0xD6); self.cg_e8(0x04); self.cg_e8(0x88);   // movq [rax+r9*4], xmm0
-    } else {
-      self.cg_e8(0x66); self.cg_e8(0x42); self.cg_e8(0x0F); self.cg_e8(0x11); self.cg_e8(0x04); self.cg_e8(0xC8);   // movupd [rax+r9*8], xmm0
+    if (summe == 0) {
+      self.cg_vfLadeBasis(cOff, arr & 4);
+      if (wc == 4) {
+        self.cg_vfRR(1, 0x5A, 0, 0);                                               // cvtpd2ps xmm0, xmm0
+        self.cg_e8(0xF3); self.cg_e8(0x42); self.cg_e8(0x0F); self.cg_e8(0x11); self.cg_e8(0x04); self.cg_e8(0x88);  // movss [rax+r9*4], xmm0
+        self.cg_e8(0x0F); self.cg_e8(0xC6); self.cg_e8(0xC0); self.cg_e8(1);       // shufps xmm0, xmm0, 1
+        self.cg_e8(0xF3); self.cg_e8(0x42); self.cg_e8(0x0F); self.cg_e8(0x11); self.cg_e8(0x04); self.cg_e8(0x80);  // movss [rax+r8*4], xmm0
+      } else {
+        self.cg_e8(0xF2); self.cg_e8(0x42); self.cg_e8(0x0F); self.cg_e8(0x11); self.cg_e8(0x04); self.cg_e8(0xC8);  // movsd [rax+r9*8], xmm0
+        self.cg_e8(0x66); self.cg_e8(0x42); self.cg_e8(0x0F); self.cg_e8(0x17); self.cg_e8(0x04); self.cg_e8(0xC0);  // movhpd [rax+r8*8], xmm0
+      }
     }
     self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC4); self.cg_e8(48);          // add rsp, 48
-    self.cg_e8(0x49); self.cg_e8(0x83); self.cg_e8(0xC1); self.cg_e8(2);           // add r9, 2
+    self.cg_e8(0x49); self.cg_e8(0x81); self.cg_e8(0xC1); self.cg_e32(2 * d);      // add r9, 2d
     self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0xC8);                          // mov rax, r9
-    self.cg_storeRax(peek64(kasten + 32));
+    self.cg_storeRax(iOff);
     self.cg_e8(0xE9); self.cg_e32(top - self.codeLen - 4);                         // jmp top
-    // Sonderfall im Paar: ein Element mit dem Rumpf, dann von vorn.
-    poke32(self.code + j5, self.codeLen - j5 - 4);
-    self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC4); self.cg_e8(48);          // add rsp, 48
-    self.cg_genBlock(peek64(kasten + 104));
-    if (peek64(kasten + 120) != 0) {
-      self.cg_loadRax(peek64(kasten + 32));
-      self.cg_e8(0x48); self.cg_e8(0xFF); self.cg_e8(0xC0);                        // inc rax
-      self.cg_storeRax(peek64(kasten + 32));
+    if (j5 >= 0) {
+      // Sonderfall im Paar: ein Element mit dem Rumpf, dann von vorn.
+      poke32(self.code + j5, self.codeLen - j5 - 4);
+      self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC4); self.cg_e8(48);        // add rsp, 48
+      self.cg_genBlock(peek64(kasten + 104));
+      if (peek64(kasten + 120) != 0) {   // for: der Schritt steht nicht im Rumpf
+        self.cg_loadRax(iOff);
+        self.cg_e8(0x48); self.cg_e8(0x05); self.cg_e32(d);                        // add rax, d
+        self.cg_storeRax(iOff);
+      }
+      self.cg_e8(0xE9); self.cg_e32(top - self.codeLen - 4);                       // jmp top
     }
-    self.cg_e8(0xE9); self.cg_e32(top - self.codeLen - 4);                         // jmp top
-    poke32(self.code + j1, self.codeLen - j1 - 4);
-    poke32(self.code + j2, self.codeLen - j2 - 4);
-    poke32(self.code + j3, self.codeLen - j3 - 4);
-    if (j3b >= 0) { poke32(self.code + j3b, self.codeLen - j3b - 4); }
-    if (self.cpDecAktiv != 0) { self._cpDecAdd("VT_APPLIED"c, 1); }
+    while (ende < nr) {
+      var p: int64 := peek64(raus + ende * 8);
+      poke32(self.code + p, self.codeLen - p - 4);
+      ende += 1;
+    }
+    free(raus, 64);
+    if (summe != 0) { self.cg_vfSummeAb(peek64(kasten + 80)); }
+    if (self.cpDecAktiv != 0) {
+      if (op != 0) { self._cpDecAdd("VT_APPLIED"c, 1); }
+      else if (summe != 0) { self._cpDecAdd("VF_APPLIED_SUM"c, 1); }
+      else { self._cpDecAdd("VECTOR_APPLIED_ALIAS_CHECKED_AT_RUNTIME"c, 1); }
+    }
   }
 
-  // Zwei Elemente eines Feldes als f64 nach [rsp+ziel].
-  fn cg_vtHolen(off: int64, isArr: int64, w: int64, ziel: int64) {
+  // Elemente r9 und r8 eines Feldes als zwei f64 nach xmm<reg> (xmm7 als Kratzer).
+  fn cg_vfSammeln(off: int64, isArr: int64, w: int64, reg: int64) {
     self.cg_vfLadeBasis(off, isArr);
+    var m: int64 := 0x04 | (reg << 3);
     if (w == 4) {
-      self.cg_e8(0x42); self.cg_e8(0x0F); self.cg_e8(0x5A); self.cg_e8(0x04); self.cg_e8(0x88);   // cvtps2pd xmm0, [rax+r9*4]
+      self.cg_e8(0xF3); self.cg_e8(0x42); self.cg_e8(0x0F); self.cg_e8(0x10); self.cg_e8(m); self.cg_e8(0x88);   // movss xmm, [rax+r9*4]
+      self.cg_e8(0xF3); self.cg_e8(0x42); self.cg_e8(0x0F); self.cg_e8(0x10); self.cg_e8(0x3C); self.cg_e8(0x80);   // movss xmm7, [rax+r8*4]
+      self.cg_vfRR(0, 0x14, reg, 7);                                               // unpcklps
+      self.cg_vfRR(0, 0x5A, reg, reg);                                             // cvtps2pd
     } else {
-      self.cg_e8(0x66); self.cg_e8(0x42); self.cg_e8(0x0F); self.cg_e8(0x10); self.cg_e8(0x04); self.cg_e8(0xC8);   // movupd xmm0, [rax+r9*8]
+      self.cg_e8(0xF2); self.cg_e8(0x42); self.cg_e8(0x0F); self.cg_e8(0x10); self.cg_e8(m); self.cg_e8(0xC8);   // movsd xmm, [rax+r9*8]
+      self.cg_e8(0x66); self.cg_e8(0x42); self.cg_e8(0x0F); self.cg_e8(0x16); self.cg_e8(m); self.cg_e8(0xC0);   // movhpd xmm, [rax+r8*8]
     }
-    self.cg_e8(0x66); self.cg_e8(0x0F); self.cg_e8(0x11); self.cg_e8(0x44); self.cg_e8(0x24); self.cg_e8(ziel);   // movupd [rsp+ziel], xmm0
+  }
+
+  // Teilsummen in xmm3 zusammenfassen und auf das f64-Local sOff addieren.
+  fn cg_vfSummeAb(sOff: int64) {
+    self.cg_vfRR(1, 0x28, 0, 3);                                                   // movapd xmm0, xmm3
+    self.cg_vfRR(1, 0x15, 0, 0);                                                   // unpckhpd xmm0, xmm0
+    self.cg_e8(0xF2); self.cg_e8(0x0F); self.cg_e8(0x58); self.cg_e8(0xD8);        // addsd xmm3, xmm0
+    self.cg_loadRax(sOff);
+    self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x6E); self.cg_e8(0xC0);  // movq xmm0, rax
+    self.cg_e8(0xF2); self.cg_e8(0x0F); self.cg_e8(0x58); self.cg_e8(0xC3);        // addsd xmm0, xmm3
+    self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x7E); self.cg_e8(0xC0);  // movq rax, xmm0
+    self.cg_storeRax(sOff);
   }
 
   // `jmp raus`, wenn Ziel [rax, +n*wz) und Quelle [r8, +n*wq) sich ueberschneiden,
@@ -37487,7 +37671,8 @@ pub type Codegen = class {
 
   // Zeiger bzw. Array-Datenbeginn (Kopf 16 Byte) nach rax.
   fn cg_vfLadeBasis(off: int64, isArr: int64) {
-    self.cg_loadRax(off);
+    if (off > 0) { self.cg_loadRaxGlobal(off - 1); }   // #4029: globales Array
+    else         { self.cg_loadRax(off); }
     if (isArr != 0) { self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC0); self.cg_e8(16); }   // add rax, 16
   }
 
@@ -37525,7 +37710,11 @@ pub type Codegen = class {
   }
 
   fn cg_vfEmit(kasten: int64) {
-    if (peek64(kasten + 96) != 0) { self.cg_vtEmit(kasten); return; }   // #2901 Stufe 2
+    if (peek64(kasten + 96) != 0) {   // #2901 Stufe 2; #4029: f32-Felder und step/downto gestreut
+      if (peek64(kasten + 136) != 1 || (peek64(kasten + 112) & 0x70) != 0) { self.cg_vfStreuEmit(kasten); }
+      else { self.cg_vtEmit(kasten); }
+      return;
+    }
     var aOff: int64 := peek64(kasten);
     var bOff: int64 := peek64(kasten + 8);
     var cOff: int64 := peek64(kasten + 16);
@@ -37535,13 +37724,18 @@ pub type Codegen = class {
     var op: int64 := peek64(kasten + 48);
     var sOff: int64 := peek64(kasten + 80);
     var op2: int64 := peek64(kasten + 88);
+    var ganz: int64 := peek64(kasten + 144);
     var dbl: int64 := 0;
     if (breite == 8) { dbl := 1; }
     var v: int64 := 16 / breite;                // Elemente je Block
     var schub: int64 := 2;
     if (dbl != 0) { schub := 3; }
+    if (breite == 2) { schub := 1; }
+    if (breite == 1) { schub := 0; }
     var fma: int64 := 0;
     if (op2 != 0 && self.fnFpContract != 0 && self.cg_bmiHat(1 << CPUM_X86_FMA) != 0) { fma := 1; }
+    // #4029: step/downto und f32 a*b+c ohne FMA (ps rundete zweimal) zu je zweien in f64.
+    if (peek64(kasten + 136) != 1 || (op2 != 0 && breite == 4 && fma == 0)) { self.cg_vfStreuEmit(kasten); return; }
 
     // rdi = a, rsi = b, rdx = c, r8 = d (nur, was vorhanden ist)
     var arr: int64 := peek64(kasten + 112);
@@ -37606,6 +37800,17 @@ pub type Codegen = class {
         self.cg_vfRR(1, 0x58, 3, 0);
         self.cg_vfRR(1, 0x58, 4, 2);
       }
+    } else if (ganz != 0) {
+      self.cg_e8(0xF3); self.cg_vfMem(0, 0x6F, 0, 0, 0);                           // movdqu xmm0 = a
+      self.cg_e8(0xF3); self.cg_vfMem(0, 0x6F, 1, 1, 0);                           // movdqu xmm1 = b
+      var go: int64 := 0xDB;                                                       // pand
+      if (op == CGT_BITOR) { go := 0xEB; }
+      if (op == 89)        { go := 0xEF; }
+      if (op == CGT_STAR)  { go := 0xD5; }                                         // pmullw
+      if (op == CGT_PLUS)  { go := 0xFC + (breite >> 1) - (breite >> 3) * 2; if (breite == 8) { go := 0xD4; } }
+      if (op == CGT_MINUS) { go := 0xF8 + (breite >> 1) - (breite >> 3) * 2; if (breite == 8) { go := 0xFB; } }
+      self.cg_vfRR(1, go, 0, 1);
+      self.cg_e8(0xF3); self.cg_vfMem(0, 0x7F, 0, 2, 0);                           // movdqu c = xmm0
     } else {
       self.cg_vfMem(dbl, 0x10, 0, 0, 0);                                           // xmm0 = a
       self.cg_vfMem(dbl, 0x10, 1, 1, 0);                                           // xmm1 = b
@@ -37640,14 +37845,7 @@ pub type Codegen = class {
     self.cg_storeRax(iOff);
     if (cOff == 0) {
       if (dbl == 0) { self.cg_vfRR(1, 0x58, 3, 4); }                               // addpd xmm3, xmm4
-      self.cg_vfRR(1, 0x28, 0, 3);                                                 // movapd xmm0, xmm3
-      self.cg_vfRR(1, 0x15, 0, 0);                                                 // unpckhpd xmm0, xmm0
-      self.cg_e8(0xF2); self.cg_e8(0x0F); self.cg_e8(0x58); self.cg_e8(0xD8);      // addsd xmm3, xmm0
-      self.cg_loadRax(sOff);
-      self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x6E); self.cg_e8(0xC0);  // movq xmm0, rax
-      self.cg_e8(0xF2); self.cg_e8(0x0F); self.cg_e8(0x58); self.cg_e8(0xC3);      // addsd xmm0, xmm3
-      self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x7E); self.cg_e8(0xC0);  // movq rax, xmm0
-      self.cg_storeRax(sOff);
+      self.cg_vfSummeAb(sOff);
     }
     poke32(self.code + j1, self.codeLen - j1 - 4);
     poke32(self.code + j2, self.codeLen - j2 - 4);
@@ -47133,6 +47331,7 @@ pub type Codegen = class {
     self.localElemUt      := alloc(self.localCap * 8);   // #4011
     self.localElemBool    := alloc(self.localCap);   // #3208
     self.localElemPchar   := alloc(self.localCap);   // #3530
+    self.localElemGanz    := alloc(self.localCap);   // #4029
     self.localElemU64     := alloc(self.localCap);   // #2889
     self.localElemNarrow  := alloc(self.localCap);   // #2889
     self.localFrameArr    := alloc(self.localCap);   // #3202
@@ -47220,6 +47419,7 @@ pub type Codegen = class {
     self.globalElemNarrow := alloc(self.globalVarCap);        // #3234
     self.globalElemFloat := alloc(self.globalVarCap);         // #3585
     self.globalElemUt := alloc(self.globalVarCap * 8);        // #4011
+    self.globalElemGanz := alloc(self.globalVarCap);   // #4029
     self.globalArraySize := alloc(self.globalVarCap * 8);     // #1256
     self.globalArrayRow  := alloc(self.globalVarCap * 8);     // #1230
     self.globalElemType  := alloc(self.globalVarCap * 16);    // #3355
