@@ -81,6 +81,11 @@ faelle.append("FixAdd(%s, 1) != %s" % (l64(MX), l64(MX)))
 faelle.append("FixDivQ(%s, %s, 62) != %s" % (l64(MN), l64(MN), l64(2**62)))
 faelle.append("FixDivQ(%s, (0 - 1), 0) != %s" % (l64(MN), l64(MX)))
 faelle.append("FixSqrtQ(64, 4) != 32")
+# kleine Quotienten: Bit 0 des Dividenden entscheidet (3/5 rundet auf 1)
+for a in (1,2,3,4,5,7,9,11,-3,-7):
+    for b in (1,2,3,5,7,-5):
+        for q in (0,1):
+            faelle.append("FixDivQ(%s, %s, %d) != %s" % (l64(a), l64(b), q, l64(divq(a,b,q))))
 fw = [0.0,-0.0,0.5,-0.5,1.5,-1.5,2.5,-2.5,0.25,-0.75,0.49999999999999994,1e-300,-1e-300,5e-324,
       3.141592653589793,-1234567.000001,4503599627370495.5,9007199254740993.0,9.2e18,-9.3e18,
       9223372036854775807.0,-9223372036854775808.0,1e300,float("inf"),float("-inf")]
