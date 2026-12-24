@@ -45,6 +45,7 @@ con XT_MAX_FUNCS: int64 := 8192;
 con XT_A0: int64 := 0;    // return address in CALL0 ABI
 con XT_SP: int64 := 1;    // a1 = stack pointer
 con XT_RV: int64 := 2;    // a2 = return value / arg0
+con XT_A2: int64 := 2;
 con XT_A3: int64 := 3;
 con XT_A4: int64 := 4;
 con XT_A5: int64 := 5;
@@ -54,6 +55,9 @@ con XT_T0: int64 := 8;    // a8 = primary scratch temp
 con XT_T1: int64 := 9;    // a9 = secondary scratch temp
 con XT_T2: int64 := 10;   // a10 = tertiary scratch temp
 con XT_T3: int64 := 11;   // a11 = Adresse ferner Rahmenplaetze (#3855)
+con XT_A12: int64 := 12;  // #4026: Null fuer die obere Haelfte (xt_storeSlot)
+con XT_A14: int64 := 14;  // #4026: Pufferende der Dezimalwandlung
+con XT_A15: int64 := 15;  // #4026: Vorzeichen der Dezimalwandlung
 
 // Patch types
 con XT_PATCH_CALL0: int64 := 0;
@@ -65,10 +69,11 @@ con XT_PATCH_BNEZ:  int64 := 3;
 con XT_IRAM_BASE: int64 := 0x40080000;
 
 // #3157: Bump-Block fuer IntToStr (Builtin 16), hinter den Globals im Datenbereich.
-// Jeder Aufruf bekommt einen frischen 16-Byte-Abschnitt, es gibt kein free.
-// shortcut: 2048 Byte = 128 Aufrufe, danach ILL (laut, rc 132); upgrade, wenn ein
+// Jeder Aufruf bekommt einen frischen 32-Byte-Abschnitt (#4026: 20 Zeichen und
+// NUL), es gibt kein free.
+// shortcut: 4096 Byte = 128 Aufrufe, danach ILL (laut, rc 132); upgrade, wenn ein
 // Programm mehr Zahlen wandelt: groesserer Block oder Puffer vom Aufrufer.
-con XT_BUMP_BYTES: int64 := 2048;
+con XT_BUMP_BYTES: int64 := 4096;
 
 // ============================================================================
 // EmitXtensa  —  IR → Xtensa LX6 machine code
@@ -109,7 +114,11 @@ pub type EmitXtensa = class {
   strIdxBuf:  int64;   // je Literal: Byte-Offset in strDatBuf
   strIdxN:    int64;
   globDatOff: int64;   // Code-Offset des Bereichs fuer globale Variablen
-  wort32Merker: int64; // #2239: _irWort32Merker-Tabelle (0 = keine)
+  slotRecCur: int64;   // #4026: Slot-Abbildung der laufenden Funktion (0 = keine)
+  lebendBuf:  int64;   // #4026: je Funktion 1 = erreichbar (0 = alles)
+  spExtra:    int64;   // #4026: Abstand, solange Stapelargumente liegen
+  xt_udivOff: int64;   // #4026: 64-Bit-Division ohne Vorzeichen
+  xt_decOff:  int64;   // #4026: int64 -> Dezimaltext
   funcCount:  int64;
 
   // WP-D3: offsets of helper subroutines in codeBuf (prepended before user code)
@@ -334,9 +343,11 @@ pub type EmitXtensa = class {
   // --------------------------------------------------------------------------
 
   fn xt_CALL0(off18: int64) {
+    if off18 < 0 - 131072 || off18 > 131071 { self.xt_voll("Aufruf weiter als 512 KB"c); }
     self.xt_e3(((off18 & 3) << 6) | 5, (off18 >> 2) & 0xFF, (off18 >> 10) & 0xFF);
   }
   fn xt_J(off18: int64) {
+    if off18 < 0 - 131072 || off18 > 131071 { self.xt_voll("Sprung weiter als 128 KB"c); }
     self.xt_e3(((off18 & 3) << 6) | 6, (off18 >> 2) & 0xFF, (off18 >> 10) & 0xFF);
   }
 
@@ -381,37 +392,77 @@ pub type EmitXtensa = class {
   fn xt_BGEU(as_: int64, at: int64, w: int64) { self.xt_BRI8(11, as_, at, w); }
 
   // --------------------------------------------------------------------------
-  // Stack slot helpers: slot(i) = [a1 + (i+1)*4], word offset = i+1
+  // #4026: Ein Slot ist ein int64: slot(i) = [a1 + 8 + i*8], untere Haelfte
+  // zuerst. [a1+0] haelt die Ruecksprungadresse.
   // --------------------------------------------------------------------------
 
-  // #3855: L32I/S32I erreichen nur 255 Worte. Bei Rahmen ueber 1020 Byte (die
-  // entfalteten 8 Bahnen von v_add_*16s, v_add_u8s) wird die Adresse in a11
-  // gerechnet; a11 nutzt sonst kein Backend-Pfad und kein Aufruf liegt dazwischen.
-  fn xt_loadSlot(i: int64) {
-    if i + 1 <= 255 { self.xt_L32I(XT_T0, XT_SP, i + 1); return; }
-    self.xt_li(XT_T3, (i + 1) * 4); self.xt_ADD(XT_T3, XT_T3, XT_SP);
-    self.xt_L32I(XT_T0, XT_T3, 0);
+  fn xt_slotOff(i: int64): int64 { return 8 + self._physSlot(i) * 8 + self.spExtra; }
+
+  // Ein Wort bei [sp + off] laden/speichern. #3855: L32I/S32I erreichen nur 255
+  // Worte; darueber wird die Adresse in a11 gerechnet (a11 nutzt sonst niemand).
+  fn xt_wort(reg: int64, off: int64, speichern: int64) {
+    var woff: int64 := off >> 2;
+    var basis: int64 := XT_SP;
+    if woff > 255 {
+      self.xt_li(XT_T3, off); self.xt_ADD(XT_T3, XT_T3, XT_SP);
+      basis := XT_T3; woff := 0;
+    }
+    if speichern != 0 { self.xt_S32I(reg, basis, woff); } else { self.xt_L32I(reg, basis, woff); }
   }
-  fn xt_loadSlot2(i: int64) {
-    if i + 1 <= 255 { self.xt_L32I(XT_T1, XT_SP, i + 1); return; }
-    self.xt_li(XT_T3, (i + 1) * 4); self.xt_ADD(XT_T3, XT_T3, XT_SP);
-    self.xt_L32I(XT_T1, XT_T3, 0);
+
+  // Nur die untere Haelfte (Adressen, Zeichen, Weiten).
+  fn xt_loadSlot(i: int64)  { self.xt_wort(XT_T0, self.xt_slotOff(i), 0); }
+  fn xt_loadSlot2(i: int64) { self.xt_wort(XT_T1, self.xt_slotOff(i), 0); }
+  fn xt_loadPaar(lo: int64, hi: int64, i: int64) {
+    self.xt_wort(lo, self.xt_slotOff(i), 0);
+    self.xt_wort(hi, self.xt_slotOff(i) + 4, 0);
   }
+  // Operand A = a2:a3, Operand B = a4:a5.
+  fn xt_loadA(i: int64) { self.xt_loadPaar(XT_A2, XT_A3, i); }
+  fn xt_loadAB(a: int64, b: int64) { self.xt_loadA(a); self.xt_loadPaar(XT_A4, XT_A5, b); }
+  fn xt_storePaar(lo: int64, hi: int64, i: int64) {
+    self.xt_wort(lo, self.xt_slotOff(i), 1);
+    self.xt_wort(hi, self.xt_slotOff(i) + 4, 1);
+  }
+  fn xt_storeA(i: int64) { self.xt_storePaar(XT_A2, XT_A3, i); }
+  // a8 als vorzeichenlosen Wert ablegen (obere Haelfte 0). Aendert a12.
   fn xt_storeSlot(i: int64) {
-    if i + 1 <= 255 { self.xt_S32I(XT_T0, XT_SP, i + 1); return; }
-    self.xt_li(XT_T3, (i + 1) * 4); self.xt_ADD(XT_T3, XT_T3, XT_SP);
-    self.xt_S32I(XT_T0, XT_T3, 0);
+    self.xt_MOVI(XT_A12, 0);
+    self.xt_storePaar(XT_T0, XT_A12, i);
   }
 
   // --------------------------------------------------------------------------
   // Stack frame management
   // --------------------------------------------------------------------------
 
-  fn calcStackFrame(funcId: int64) {
+  // #2270/#4026: virtueller Slot -> physischer Slot ueber den Satz aus ir_lower
+  // (_slotRecNeu): Temps, deren Anweisung vorbei ist, teilen sich Slots. Mit
+  // acht Byte je Slot und 8 KB RAM ist das hier noetig. Dieselbe Abbildung wie
+  // in riscv_linux.lyx und emit_arm64.lyx — sie muessen uebereinstimmen.
+  fn _physSlot(slot: int64): int64 {
+    var r: int64 := self.slotRecCur;
+    if r == 0 || slot < 0 { return slot; }
+    var n: int64 := peek64(r + IR_SLOT_OFF_VIRT);
+    if slot < n { return peek64(peek64(r + IR_SLOT_OFF_MAP) + slot * 8); }
+    return peek64(r + IR_SLOT_OFF_ANZ) + (slot - n);
+  }
+
+  // Satz der Funktion merken und die Zahl der Slots im Rahmen liefern.
+  fn _rahmenSlots(funcId: int64): int64 {
     var locals: int64 := self.getFuncLocalCount(funcId);
-    var sz: int64 := (locals + 1) * 4;   // +1 for saved RA at [SP+0]
-    if sz < 8 { sz := 8; }
-    self.stackSize := sz;
+    self.slotRecCur := 0;
+    var pc: int64 := peek64(self.ir + IR_MOD_OFF_PHYSCAP);
+    if funcId >= 0 && funcId < pc { self.slotRecCur := peek64(peek64(self.ir + IR_MOD_OFF_PHYSBUF) + funcId * 8); }
+    var r: int64 := self.slotRecCur;
+    if r == 0 { return locals; }
+    var n: int64 := peek64(r + IR_SLOT_OFF_VIRT);
+    var anz: int64 := peek64(r + IR_SLOT_OFF_ANZ);
+    if locals > n { return anz + (locals - n); }
+    return anz;
+  }
+
+  fn calcStackFrame(funcId: int64) {
+    self.stackSize := 8 + self._rahmenSlots(funcId) * 8;
   }
 
   fn xt_adjustSP(delta: int64) {
@@ -429,7 +480,7 @@ pub type EmitXtensa = class {
   }
 
   fn emitEpilogue() {
-    self.xt_L32I(XT_RV, XT_SP, 1);   // a2 = [SP+4] = slot 0 = return value
+    self.xt_loadA(0);                // a2:a3 = slot 0 = return value
     self.xt_L32I(XT_A0, XT_SP, 0);   // a0 = [SP+0] = saved RA
     self.xt_adjustSP(self.stackSize);
     self.xt_JX_A0();
@@ -560,357 +611,209 @@ pub type EmitXtensa = class {
     var imm:  int64 := self.getInstrImmInt(idx);
 
     // --- Constants ---
+    // #4026: int64 ist ein Registerpaar.
     if op == IRO_CONST_INT {
-      self.xt_li(XT_T0, imm);
-      self.xt_storeSlot(dest);
+      self.xt_li32(XT_A2, imm);
+      self.xt_li32(XT_A3, imm >> 32);
+      self.xt_storeA(dest);
     }
 
-    // --- Integer arithmetic ---
+    // --- Integer arithmetic (ohne Uebertragsflag: Vergleich liefert ihn) ---
     if op == IRO_ADD {
-      self.xt_loadSlot(src1); self.xt_loadSlot2(src2);
-      self.xt_ADD(XT_T0, XT_T0, XT_T1); self.xt_storeSlot(dest);
+      self.xt_loadAB(src1, src2);
+      self.xt_add64(XT_A2, XT_A3, XT_A4, XT_A5);
+      self.xt_storeA(dest);
     }
     if op == IRO_SUB {
-      self.xt_loadSlot(src1); self.xt_loadSlot2(src2);
-      self.xt_SUB(XT_T0, XT_T0, XT_T1); self.xt_storeSlot(dest);
+      self.xt_loadAB(src1, src2);
+      self.xt_sub64(XT_A2, XT_A3, XT_A4, XT_A5);
+      self.xt_storeA(dest);
     }
-    // #1790: Multiplikation. MULL gehoert zur Mul32-OPTION — die hat der ESP32,
-    // aber KEINER der hier verfuegbaren qemu-Kerne (dc232b, dc233c, de212,
-    // de233_fpu, dsp3400, lx106, sample_controller). Die Kodierung waere damit
-    // nur durch Konstruktion belegt, nicht durch Ausfuehrung.
-    //
-    // Was das wert ist, hat #1789 gezeigt: dort stand bei IRO_DIV ein
-    // `MOVI T0, 0`, das jede Pruefung ausser der Ausfuehrung ueberstanden hat.
-    // Deshalb hier dieselbe Entscheidung wie bei der Division — eine
-    // Softwareroutine. Sie ist auf JEDEM Xtensa-Kern richtig, nicht nur auf
-    // denen mit der Option, und sie ist hier nachweisbar.
+    // #1790: Multiplikation in Software (MULL gehoert zur Mul32-Option, die
+    // keiner der qemu-Kerne hat). Eingang a2:a3 und a4:a5, Ergebnis a6:a7.
     if op == IRO_MUL {
-      self.xt_loadSlot(src1);
-      self.xt_MOV(XT_A6, XT_T0);
-      self.xt_loadSlot2(src2);
-      self.xt_MOV(XT_A7, XT_T1);
-      var mPC:  int64 := self.codeLen;
-      var mOff: int64 := (self.xt_mulOff - ((mPC & -4) + 4)) >> 2;
-      self.xt_CALL0(mOff);                    // a6 = Produkt
-      self.xt_MOV(XT_T0, XT_A6);
-      self.xt_storeSlot(dest);
+      self.xt_loadAB(src1, src2);
+      self.xt_callHelper(self.xt_mulOff);
+      self.xt_storePaar(XT_A6, XT_A7, dest);
     }
-    // #1789: Division und Rest. Die Basis-ISA hat KEINEN Divisionsbefehl —
-    // DIV32 (QUOS/REMS) ist eine Option, die hier ebenso wenig pruefbar ist wie
-    // Mul32 (#1790). Also eine Softwareroutine, und die ist damit auf jedem
-    // Xtensa-Kern richtig, nicht nur auf denen mit der Option.
-    //
-    // Bis 1.1.10F stand hier `MOVI T0, 0`: JEDE Division lieferte still 0. Der
-    // laute Opcode-Waechter griff nicht, weil IRO_DIV als „behandelt" gefuehrt
-    // war — behandelt wurde er ja, nur falsch. Verdeckt hat es allein, dass die
-    // Zusicherung davor den Uebersetzer abbrechen liess.
+    // #1789: Division und Rest in Software: Quotient a2:a3, Rest a6:a7.
     if op == IRO_DIV || op == IRO_MOD {
-      self.xt_loadSlot(src1);
-      self.xt_MOV(XT_A6, XT_T0);              // a6 = Dividend
-      self.xt_loadSlot2(src2);
-      self.xt_MOV(XT_A7, XT_T1);              // a7 = Divisor
-      var dPC:  int64 := self.codeLen;
-      var dOff: int64 := (self.xt_divOff - ((dPC & -4) + 4)) >> 2;
-      self.xt_CALL0(dOff);                    // a6 = Quotient, a7 = Rest
-      if op == IRO_DIV { self.xt_MOV(XT_T0, XT_A6); } else { self.xt_MOV(XT_T0, XT_A7); }
-      self.xt_storeSlot(dest);
+      self.xt_loadAB(src1, src2);
+      self.xt_callHelper(self.xt_divOff);
+      if op == IRO_DIV { self.xt_storeA(dest); } else { self.xt_storePaar(XT_A6, XT_A7, dest); }
     }
     if op == IRO_NEG {
-      self.xt_loadSlot(src1);
-      self.xt_NEG(XT_T0, XT_T0); self.xt_storeSlot(dest);
+      self.xt_loadA(src1);
+      self.xt_neg64(XT_A2, XT_A3);
+      self.xt_storeA(dest);
     }
 
     // --- Bitwise ---
     if op == IRO_AND || op == IRO_BITAND {
-      self.xt_loadSlot(src1); self.xt_loadSlot2(src2);
-      self.xt_AND(XT_T0, XT_T0, XT_T1); self.xt_storeSlot(dest);
+      self.xt_loadAB(src1, src2);
+      self.xt_AND(XT_A2, XT_A2, XT_A4); self.xt_AND(XT_A3, XT_A3, XT_A5); self.xt_storeA(dest);
     }
     if op == IRO_OR {
-      self.xt_loadSlot(src1); self.xt_loadSlot2(src2);
-      self.xt_OR(XT_T0, XT_T0, XT_T1); self.xt_storeSlot(dest);
+      self.xt_loadAB(src1, src2);
+      self.xt_OR(XT_A2, XT_A2, XT_A4); self.xt_OR(XT_A3, XT_A3, XT_A5); self.xt_storeA(dest);
     }
     if op == IRO_XOR {
-      self.xt_loadSlot(src1); self.xt_loadSlot2(src2);
-      self.xt_XOR(XT_T0, XT_T0, XT_T1); self.xt_storeSlot(dest);
+      self.xt_loadAB(src1, src2);
+      self.xt_XOR(XT_A2, XT_A2, XT_A4); self.xt_XOR(XT_A3, XT_A3, XT_A5); self.xt_storeA(dest);
     }
     if op == IRO_NOT || op == IRO_BITNOT {
-      self.xt_loadSlot(src1);
-      self.xt_MOVI(XT_T1, -1);            // T1 = 0xFFFFFFFF
-      self.xt_XOR(XT_T0, XT_T0, XT_T1);  // ~src1
-      self.xt_storeSlot(dest);
+      self.xt_loadA(src1);
+      self.xt_MOVI(XT_A4, -1);
+      self.xt_XOR(XT_A2, XT_A2, XT_A4); self.xt_XOR(XT_A3, XT_A3, XT_A4);
+      self.xt_storeA(dest);
     }
-    if op == IRO_SHL {
-      self.xt_loadSlot(src2);              // T0 = shift amount
-      self.xt_SSL(XT_T0);                  // SAR = 32 - shift_amount
-      self.xt_loadSlot(src1);              // T0 = value (SAR already set)
-      self.xt_SLL(XT_T0, XT_T0);
-      self.xt_storeSlot(dest);
-    }
-    if op == IRO_SHR {
-      self.xt_loadSlot(src2);
-      self.xt_SSR(XT_T0);                  // SAR = shift_amount
-      self.xt_loadSlot(src1);
-      self.xt_SRL(XT_T0, XT_T0);
-      self.xt_storeSlot(dest);
-    }
-    if op == IRO_SAR {                     // #2236: arithmetisch
-      self.xt_loadSlot(src2);
-      self.xt_SSR(XT_T0);
-      self.xt_loadSlot(src1);
-      self.xt_SRA(XT_T0, XT_T0);
-      self.xt_storeSlot(dest);
+    if op == IRO_SHL || op == IRO_SHR || op == IRO_SAR {   // #2236: SAR arithmetisch
+      self.xt_loadA(src1);
+      self.xt_wort(XT_A6, self.xt_slotOff(src2), 0);       // Weite
+      if op == IRO_SHL { self.xt_shl64(); }
+      if op == IRO_SHR { self.xt_shr64(0); }
+      if op == IRO_SAR { self.xt_shr64(1); }
+      self.xt_storeA(dest);
     }
 
     // --- Comparisons ---
-    // Pattern: load src1→T0, src2→T1, SUB T2=T0-T1 (or reversed for GT/LE),
-    //          MOVI T0=0, B<skip>_cond +3, MOVI T0=1, store
-    if op == IRO_CMP_EQ {
-      self.xt_loadSlot(src1); self.xt_loadSlot2(src2);
-      self.xt_SUB(XT_T2, XT_T0, XT_T1);
+    if op == IRO_CMP_EQ || op == IRO_CMP_NEQ {
+      self.xt_loadAB(src1, src2);
+      self.xt_XOR(XT_A2, XT_A2, XT_A4); self.xt_XOR(XT_A3, XT_A3, XT_A5);
+      self.xt_OR(XT_A2, XT_A2, XT_A3);
       self.xt_MOVI(XT_T0, 0);
-      self.xt_BNEZ(XT_T2, 3);   // not equal → skip MOVI T0=1
+      if op == IRO_CMP_EQ { self.xt_BNEZ(XT_A2, 3); }   // ungleich → MOVI 1 ueberspringen
+      else { self.xt_BEQZ(XT_A2, 3); }
       self.xt_MOVI(XT_T0, 1);
       self.xt_storeSlot(dest);
     }
-    if op == IRO_CMP_NEQ {
-      self.xt_loadSlot(src1); self.xt_loadSlot2(src2);
-      self.xt_SUB(XT_T2, XT_T0, XT_T1);
-      self.xt_MOVI(XT_T0, 0);
-      self.xt_BEQZ(XT_T2, 3);   // equal → skip MOVI T0=1
-      self.xt_MOVI(XT_T0, 1);
-      self.xt_storeSlot(dest);
-    }
-    // #3831: Die Rangvergleiche nehmen die echten Vergleichssprünge. Vorher
-    // wurde a-b gebildet und das Vorzeichen geprueft; das laeuft ueber, sobald
-    // die Operanden weiter als 2^31 auseinanderliegen (5 < MIN war wahr, und
-    // SatToI32(5) lieferte MIN). Die vorzeichenlosen Formen trugen denselben
-    // Fehler hinter ihrem Vorzeichenbit-Versatz.
-    // Dieselbe Rechnung wie in emit_arm64.lyx, riscv_linux.lyx,
-    // emit_lyxos.lyx und arm_cm_backend.lyx.
+    // #3831/#4026: Rangvergleiche ueber die echten Vergleichssprünge, erst die
+    // obere Haelfte, bei Gleichheit die untere (immer vorzeichenlos). GT/LE
+    // tauschen die Operanden. Dieselbe Rechnung wie in arm_cm_backend.lyx,
+    // emit_arm64.lyx, riscv_linux.lyx und emit_lyxos.lyx.
     if op == IRO_CMP_LT || op == IRO_CMP_GE || op == IRO_CMP_GT || op == IRO_CMP_LE
        || op == IRO_CMP_ULT || op == IRO_CMP_UGE || op == IRO_CMP_UGT || op == IRO_CMP_ULE {
-      self.xt_loadSlot(src1); self.xt_loadSlot2(src2);
-      self.xt_MOVI(XT_T2, 0);
-      // Sprung UEBER "MOVI T2=1", also bei der verneinten Bedingung.
-      if op == IRO_CMP_LT  { self.xt_BGE(XT_T0, XT_T1, 3); }
-      if op == IRO_CMP_GE  { self.xt_BLT(XT_T0, XT_T1, 3); }
-      if op == IRO_CMP_GT  { self.xt_BGE(XT_T1, XT_T0, 3); }
-      if op == IRO_CMP_LE  { self.xt_BLT(XT_T1, XT_T0, 3); }
-      if op == IRO_CMP_ULT { self.xt_BGEU(XT_T0, XT_T1, 3); }
-      if op == IRO_CMP_UGE { self.xt_BLTU(XT_T0, XT_T1, 3); }
-      if op == IRO_CMP_UGT { self.xt_BGEU(XT_T1, XT_T0, 3); }
-      if op == IRO_CMP_ULE { self.xt_BLTU(XT_T1, XT_T0, 3); }
-      self.xt_MOVI(XT_T2, 1);
-      self.xt_MOV(XT_T0, XT_T2);
+      self.xt_loadAB(src1, src2);
+      var ohneVz: int64 := 0;
+      if op == IRO_CMP_ULT || op == IRO_CMP_UGE || op == IRO_CMP_UGT || op == IRO_CMP_ULE { ohneVz := 1; }
+      if op == IRO_CMP_GT || op == IRO_CMP_UGT || op == IRO_CMP_LE || op == IRO_CMP_ULE {
+        self.xt_kleiner64(XT_A4, XT_A5, XT_A2, XT_A3, ohneVz);
+      } else {
+        self.xt_kleiner64(XT_A2, XT_A3, XT_A4, XT_A5, ohneVz);
+      }
+      if op == IRO_CMP_GE || op == IRO_CMP_UGE || op == IRO_CMP_LE || op == IRO_CMP_ULE {
+        self.xt_MOVI(XT_T1, 1);
+        self.xt_XOR(XT_T0, XT_T0, XT_T1);
+      }
       self.xt_storeSlot(dest);
     }
 
     // --- Memory: locals / globals ---
     if op == IRO_LOAD_LOCAL || op == IRO_STORE_LOCAL {
-      self.xt_loadSlot(src1); self.xt_storeSlot(dest);
+      self.xt_loadA(src1); self.xt_storeA(dest);
     }
-    // #3157: `@x` — die Adresse des Slots. Dieselbe Formel wie xt_loadSlot:
-    // slot(i) = a1 + (i+1)*4. Der Stapelrahmen steht waehrend des Aufrufs, also
-    // ist der Zeiger lebendig, solange der Aufruf laeuft (CALL0, kein Fenster).
+    // #3157: `@x` — die Adresse des Slots. Der Stapelrahmen steht waehrend des
+    // Aufrufs, also ist der Zeiger lebendig, solange der Aufruf laeuft.
     if op == IRO_LOAD_LOCAL_ADDR {
-      self.xt_li(XT_T1, (src1 + 1) * 4);
+      self.xt_li(XT_T1, self.xt_slotOff(src1));
       self.xt_ADD(XT_T0, XT_SP, XT_T1);
       self.xt_storeSlot(dest);
     }
     // #3157: `@g` — dieselbe Adressfolge wie LOAD_GLOBAL (Literal-Pool, PC-relativ),
     // nur ohne den Ladebefehl.
-    // Ein Global mit Merker (#2239, Anfangswert passt nicht in ein Wort) traegt
-    // seinen Gueltig-Zustand im Merker; ein Schreibzugriff ueber den Zeiger setzt
-    // ihn nicht. Statt eines falsch ILL-brechenden Programms wird das laut
-    // abgewiesen.
     if op == IRO_LOAD_GLOBAL_ADDR {
-      if _irWort32MerkerFuer(self.wort32Merker, src1) >= 0 {
-        EPrintStrLn("error: xtensa: @g auf eine Modulvariable mit 64-Bit-Anfangswert ist nicht umgesetzt (#3157, #2239)."c);
-        exit(1);
-      }
       self.xt_adresseNachT0(1, src1);
       self.xt_storeSlot(dest);
     }
-    // #1782: Hier standen zwei stille Stummel — Lesen lieferte 0, Schreiben tat
-    // gar nichts, beides ohne ein Wort. Ein Programm mit globalen Variablen
-    // rechnete damit stillschweigend falsch.
-    //
-    // Die Adressierung ist auf diesem Ziel eine eigene Frage: xtensa erreicht
-    // eine feste Adresse nur ueber einen L32R-Literal-Pool, und der muss VOR
-    // dem Befehl liegen (#1786). Solange die Bauform nicht steht, wird die
-    // Luecke gemeldet statt geraten.
-    // #1786: Die Adresse entsteht PC-relativ wie beim Zeichenkettenliteral —
-    // nur ist der Abstand hier zu gross fuer ADDI, denn der Datenbereich haengt
-    // hinter dem gesamten Code. Deshalb der Umweg ueber den Literal-Pool:
-    // L32R liest ihn PC-relativ, und sein INHALT ist ein Abstand, keine
-    // absolute Adresse — damit bleibt das Abbild ladeortfrei.
-    //
-    // Bis 1.1.9M standen hier zwei stille Stummel: Lesen lieferte 0, Schreiben
-    // tat gar nichts, beides ohne ein Wort.
+    // #1786: Die Adresse entsteht PC-relativ ueber den Literal-Pool: L32R liest
+    // ihn PC-relativ, und sein INHALT ist ein Abstand, keine absolute Adresse —
+    // damit bleibt das Abbild ladeortfrei.
     if op == IRO_LOAD_GLOBAL {
-      // #2239: Anfangswert passte nicht in ein Wort und es wurde noch nicht
-      // geschrieben → Abbruch statt eines still gekuerzten Werts.
-      var lMerk: int64 := _irWort32MerkerFuer(self.wort32Merker, src1);
-      if lMerk >= 0 {
-        self.xt_adresseNachT0(1, lMerk);
-        self.xt_L32I(XT_T0, XT_T0, 0);
-        var mOff: int64 := self.codeLen;
-        self.xt_BNEZ(XT_T0, 0);          // gesetzt → weiter
-        self.xt_ILL();
-        self.xt_patchBRI12(mOff, 5, self.codeLen);
-      }
       self.xt_adresseNachT0(1, src1);
-      self.xt_L32I(XT_T0, XT_T0, 0);
-      self.xt_storeSlot(dest);
+      self.xt_L32I(XT_A2, XT_T0, 0);
+      self.xt_L32I(XT_A3, XT_T0, 1);
+      self.xt_storeA(dest);
     }
     // ir_lower legt den globalIdx bei STORE_GLOBAL ins DEST-Feld, den Slot mit
     // dem Wert nach src1 — so wie lyxos, arm64 und riscv es lesen.
     if op == IRO_STORE_GLOBAL {
       self.xt_adresseNachT0(1, dest);
-      self.xt_MOV(XT_T2, XT_T0);
-      self.xt_loadSlot(src1);
-      self.xt_S32I(XT_T0, XT_T2, 0);
-      var sMerk: int64 := _irWort32MerkerFuer(self.wort32Merker, dest);
-      if sMerk >= 0 {                    // #2239: ab jetzt ist der Wert gueltig
-        self.xt_adresseNachT0(1, sMerk);
-        self.xt_li(XT_T1, 1);
-        self.xt_S32I(XT_T1, XT_T0, 0);
-      }
+      self.xt_loadA(src1);
+      self.xt_S32I(XT_A2, XT_T0, 0);
+      self.xt_S32I(XT_A3, XT_T0, 1);
     }
 
     // --- Struct field access ---
     // #1782: Der Feld-Offset steht bei LOAD_FIELD in src2 und bei STORE_FIELD
-    // im DEST-Feld — nicht in imm. ir_lower erzeugt (dest, src1 = Basis,
-    // src2 = Offset) bzw. (dest = Offset, src1 = Wert, src2 = Basis), so wie
-    // lyxos, arm64 und riscv es lesen. Aus imm kam hier immer 0.
-    // #2147: Feld schmaler als ein Wort (imm = Breite | Vorzeichen << 8, wie
-    // emitLoadFieldArt in emit_arm64.lyx). Bis 1.2.16C immer ein ganzes Wort.
-    // Ein Versatz ausserhalb des RRI8-Bereichs scheitert laut (#2149 betrifft
-    // dieselbe Grenze beim Wortzugriff).
-    if (op == IRO_LOAD_FIELD) && ((imm & 255) == 1 || (imm & 255) == 2) {
+    // im DEST-Feld — nicht in imm. #2147: imm = Breite | Vorzeichen << 8, wie
+    // emitLoadFieldArt in emit_arm64.lyx. Die Adresse wird gerechnet, wenn der
+    // Versatz nicht in den Befehl passt.
+    if op == IRO_LOAD_FIELD {
       self.xt_loadSlot(src1);
-      var nlW: int64 := imm & 255;
-      var nlVz: int64 := (imm >> 8) & 1;
-      var nlE: int64 := src2;
-      if nlW == 2 { nlE := src2 >> 1; }
-      if src2 < 0 || nlE > 255 || (nlW == 2 && (src2 & 1) != 0) {
-        EPrintStr("error: xtensa: Feldversatz "c); EPrintInt(src2); EPrintStrLn(" fuer schmalen Zugriff ausserhalb des RRI8-Bereichs (#2147)."c);
-        exit(1);
-      }
-      if nlW == 1 {
-        self.xt_L8UI(XT_T0, XT_T0, src2);
-        if nlVz != 0 {
+      var lB: int64 := imm & 255;
+      var lVz: int64 := (imm >> 8) & 1;
+      var lOff: int64 := self.xt_feldAdr(src2, lB);
+      if lB == 1 {
+        self.xt_L8UI(XT_A2, XT_T0, lOff);
+        if lVz != 0 {
           // (x ^ 0x80) - 0x80 erweitert ein Byte vorzeichenrichtig.
           self.xt_MOVI(XT_T1, 128);
-          self.xt_XOR(XT_T0, XT_T0, XT_T1);
-          self.xt_ADDI(XT_T0, XT_T0, 0 - 128);
+          self.xt_XOR(XT_A2, XT_A2, XT_T1);
+          self.xt_ADDI(XT_A2, XT_A2, 0 - 128);
         }
+      } else if lB == 2 {
+        if lVz != 0 { self.xt_RRI8(0x9, XT_A2, XT_T0, lOff >> 1); }   // L16SI
+        else { self.xt_L16UI(XT_A2, XT_T0, lOff); }
       } else {
-        if nlVz != 0 { self.xt_RRI8(0x9, XT_T0, XT_T0, src2 >> 1); }   // L16SI
-        else { self.xt_L16UI(XT_T0, XT_T0, src2); }
+        self.xt_L32I(XT_A2, XT_T0, lOff >> 2);
       }
-      self.xt_storeSlot(dest);
-    }
-    else if (op == IRO_STORE_FIELD) && ((imm & 255) == 1 || (imm & 255) == 2) {
-      self.xt_loadSlot2(src2);
-      self.xt_MOV(XT_T2, XT_T1);
-      self.xt_loadSlot(src1);
-      var nsW: int64 := imm & 255;
-      var nsE: int64 := dest;
-      if nsW == 2 { nsE := dest >> 1; }
-      if dest < 0 || nsE > 255 || (nsW == 2 && (dest & 1) != 0) {
-        EPrintStr("error: xtensa: Feldversatz "c); EPrintInt(dest); EPrintStrLn(" fuer schmalen Zugriff ausserhalb des RRI8-Bereichs (#2147)."c);
-        exit(1);
-      }
-      if nsW == 1 { self.xt_S8I(XT_T0, XT_T2, dest); } else { self.xt_S16I(XT_T0, XT_T2, dest); }
-    }
-    else if op == IRO_LOAD_FIELD {
-      self.xt_loadSlot(src1);
-      var woff: int64 := src2 >> 2;
-      if woff >= 0 && woff <= 255 && (src2 & 3) == 0 {
-        self.xt_L32I(XT_T0, XT_T0, woff);
+      if lB == 1 || lB == 2 || lB == 4 {
+        if lVz != 0 { self.xt_SRAI(XT_A3, XT_A2, 31); } else { self.xt_MOVI(XT_A3, 0); }
       } else {
-        // #2149: Hier stand `MOVI T0, 0` — ein Feld jenseits von 1020 Byte
-        // las still 0. Jetzt die Adresse rechnen (xt_li meldet sich, wenn
-        // auch das nicht reicht).
-        self.xt_li(XT_T1, src2);
-        self.xt_ADD(XT_T0, XT_T0, XT_T1);
-        self.xt_L32I(XT_T0, XT_T0, 0);
+        self.xt_L32I(XT_A3, XT_T0, (lOff >> 2) + 1);
       }
-      self.xt_storeSlot(dest);
+      self.xt_storeA(dest);
     }
-    else if op == IRO_STORE_FIELD {
-      self.xt_loadSlot2(src2);              // T1 = base pointer
-      self.xt_MOV(XT_T2, XT_T1);           // T2 = base (preserved across loadSlot)
-      self.xt_loadSlot(src1);               // T0 = value
-      var woff: int64 := dest >> 2;
-      if woff >= 0 && woff <= 255 && (dest & 3) == 0 {
-        self.xt_S32I(XT_T0, XT_T2, woff);
-      } else {
-        // #2149: der Store entfiel hier still.
-        self.xt_li(XT_T1, dest);
-        self.xt_ADD(XT_T2, XT_T2, XT_T1);
-        self.xt_S32I(XT_T0, XT_T2, 0);
-      }
+    if op == IRO_STORE_FIELD {
+      self.xt_loadSlot(src2);                 // Basis
+      var sB: int64 := imm & 255;
+      var sOff: int64 := self.xt_feldAdr(dest, sB);
+      self.xt_loadA(src1);                    // Wert
+      if sB == 1 { self.xt_S8I(XT_A2, XT_T0, sOff); }
+      else if sB == 2 { self.xt_S16I(XT_A2, XT_T0, sOff); }
+      else if sB == 4 { self.xt_S32I(XT_A2, XT_T0, sOff >> 2); }
+      else { self.xt_S32I(XT_A2, XT_T0, sOff >> 2); self.xt_S32I(XT_A3, XT_T0, (sOff >> 2) + 1); }
     }
 
-    // --- Function calls (CALL0: a2-a5 for args 0-3) ---
+    // --- Function calls ---
     if op == IRO_CALL {
-      // #1782: Die Argumente liegen im reservierten Block ab src2 (argBase),
-      // nicht in den Slots 0..N-1 — die gehoeren den Locals des Aufrufers.
-      // xtensa las sie bis hierher aus Slot 0 und uebergab damit irgendeinen
-      // fremden Wert; arm64, lyxos, riscv und arm-cm rechnen laengst ab
-      // argBase.
-      //
-      // Die CALL0-Konvention haelt sechs Argumente in a2..a7; ab dem
-      // siebten geht es ueber den Stapel, 4-Byte-Plaetze ab dem sp des
-      // Aufrufers zum Zeitpunkt des CALL0 (#2140; bis 1.2.16A abgewiesen,
-      // davor still verworfen — `while ai < 4`, vgl. #1761 auf lyxos).
-      // Der Platz wird am Stueck angelegt und nach dem Aufruf freigegeben.
-      // Die Slots sind sp-relativ, deshalb liest dieser Weg sie ueber a10
-      // (= sp VOR dem Anlegen). Das Gegenstueck im Callee steht in emitFunc
-      // — die beiden muessen uebereinstimmen.
+      // #1782: Die Argumente liegen im reservierten Block ab src2 (argBase).
+      // #4026: ALLE Argumente gehen als Acht-Byte-Plaetze ab dem sp des
+      // Aufrufers zum Zeitpunkt des CALL0 (#2140) -- beide Seiten erzeugt
+      // dieses Backend selbst. Das Gegenstueck im Callee steht in emitFunc.
       var argCount: int64 := imm;
       var argBase:  int64 := src2;
       if argBase < 0 { argBase := 0; }
-      var stBytes: int64 := 0;
-      if argCount > 6 {
-        stBytes := (argCount - 6) * 4;
-        if (stBytes & 15) != 0 { stBytes := (stBytes + 16) & -16; }
-        // ADDI traegt acht Bit Direktwert; xt_adjustSP nimmt fuer mehr a10,
-        // das hier die alte Basis haelt.
-        if stBytes > 112 {
-          EPrintStr("error: xtensa: Aufruf mit "c);
-          EPrintInt(argCount);
-          EPrintStrLn(" Argumenten -- mehr als 28 Stapelargumente werden nicht erzeugt (#2140)."c);
-          exit(1);
-        }
-        if argBase + argCount + 1 > 255 {
-          EPrintStrLn("error: xtensa: Argumentblock jenseits von 255 Worten -- L32I erreicht ihn nicht (#2140)."c);
-          exit(1);
-        }
-        self.xt_MOV(XT_T2, XT_SP);              // a10 = sp vor dem Anlegen
-        self.xt_ADDI(XT_SP, XT_SP, 0 - stBytes);
-        var sk: int64 := 6;
+      var stBytes: int64 := argCount * 8;
+      if (stBytes & 15) != 0 { stBytes := (stBytes + 16) & -16; }
+      if stBytes > 1000 { self.xt_voll("mehr als 125 Argumente"c); }
+      if stBytes > 0 {
+        self.xt_adjustSP(0 - stBytes);
+        self.spExtra := stBytes;
+        var sk: int64 := 0;
         while sk < argCount {
-          self.xt_L32I(XT_T0, XT_T2, argBase + sk + 1);
-          self.xt_S32I(XT_T0, XT_SP, sk - 6);
+          self.xt_loadA(argBase + sk);
+          self.xt_wort(XT_A2, sk * 8, 1);
+          self.xt_wort(XT_A3, sk * 8 + 4, 1);
           sk := sk + 1;
         }
       }
-      var ai: int64 := 0;
-      while ai < argCount && ai < 6 {
-        if stBytes > 0 { self.xt_L32I(XT_T0, XT_T2, argBase + ai + 1); }
-        else { self.xt_loadSlot(argBase + ai); }
-        self.xt_MOV(XT_RV + ai, XT_T0);   // a2..a7
-        ai := ai + 1;
-      }
+      while (self.codeLen & 3) != 0 { self.xt_NOP(); }
       var patchOff: int64 := self.codeLen;
       self.xt_CALL0(0);   // placeholder
       self.addPatch(patchOff, src1, XT_PATCH_CALL0);
-      if stBytes > 0 { self.xt_ADDI(XT_SP, XT_SP, stBytes); }   // #2140: Stapelargumente abraeumen
-      self.xt_MOV(XT_T0, XT_RV);          // T0 = return value from a2
-      self.xt_storeSlot(dest);
+      if stBytes > 0 { self.xt_adjustSP(stBytes); self.spExtra := 0; }
+      self.xt_storeA(dest);               // a2:a3 = Rueckgabewert
     }
     if op == IRO_CALL_BUILTIN {
       self.emitBuiltinCall(imm, src1, dest);
@@ -928,9 +831,10 @@ pub type EmitXtensa = class {
     // still an eine falsche Stelle gesprungen. Deshalb der kurze Sprung in der
     // VERNEINTEN Form ueber ein J (+-128 KB, beim Patchen geprueft).
     if op == IRO_BR_TRUE || op == IRO_BR_FALSE {
-      self.xt_loadSlot(src1);
-      if op == IRO_BR_TRUE { self.xt_BEQZ(XT_T0, 3); }
-      else { self.xt_BNEZ(XT_T0, 3); }
+      self.xt_loadA(src1);
+      self.xt_OR(XT_A2, XT_A2, XT_A3);
+      if op == IRO_BR_TRUE { self.xt_BEQZ(XT_A2, 3); }
+      else { self.xt_BNEZ(XT_A2, 3); }
       var patchOff: int64 := self.codeLen;
       self.xt_J(0);
       self.addPatch(patchOff, imm, XT_PATCH_J);
@@ -960,11 +864,12 @@ pub type EmitXtensa = class {
     }
     if op == IRO_FREE { }
 
-    // --- Type conversions: pass-through (no FP hardware) ---
-    // #2160: wie ITOF/FTOI hier — dieses Ziel rechnet Gleitkomma nicht
-    // (keine FPU-Befehle im Backend), der Wert wird durchgereicht.
+    // --- Type conversions ---
+    // #4026: Bis hierher wurde der Slot durchgereicht -- `x as int64` lieferte
+    // das Bitmuster statt der Zahl. Dieses Backend rechnet kein Gleitkomma.
     if op == IRO_F64_ZU_F32 || op == IRO_F32_ZU_F64 || op == IRO_ITOF || op == IRO_FTOI {
-      self.xt_loadSlot(src1); self.xt_storeSlot(dest);
+      EPrintStrLn("error: xtensa: Umwandlung von/nach f64 oder f32 gibt es ohne Gleitkommabackend nicht (#4026)."c);
+      exit(1);
     }
 
     // #1281: IRO_THROW. Auf den anderen Zielen ist der unbehandelte throw ein
@@ -1032,30 +937,23 @@ pub type EmitXtensa = class {
     // Aufbau: Wert laden, im GUTEN Fall ueber die Falle springen. Die Weite
     // wird nachgetragen, nicht gezaehlt.
     if op == IRO_ASSERT_NOT_NULL || op == IRO_ASSERT_NOT_ZERO || op == IRO_ASSERT_TRUE {
-      self.xt_loadSlot(src1);
+      self.xt_loadA(src1);
+      self.xt_OR(XT_T0, XT_A2, XT_A3);
       var aOff: int64 := self.codeLen;
       self.xt_BNEZ(XT_T0, 0);          // != 0 → weiter
       self.xt_ILL();
       self.xt_patchBRI12(aOff, 5, self.codeLen);
       return;
     }
-    // ASSERT_BOUNDS: src1 = Index, src2 = Laenge. Geprueft wird BEIDES —
-    // Index >= 0 und Index < Laenge. Ein einzelner vorzeichenbehafteter
-    // Vergleich gegen die Laenge wuerde einen negativen Index durchlassen,
-    // weil er kleiner ist; genau dafuer ist die Pruefung ja da.
+    // ASSERT_BOUNDS: src1 = Index, src2 = Laenge. Vorzeichenlos verglichen,
+    // damit ein negativer Index als sehr grosse Zahl auffaellt.
     if op == IRO_ASSERT_BOUNDS {
-      self.xt_loadSlot(src1);
-      self.xt_MOV(XT_T2, XT_T0);                 // T2 = Index
-      var bNeg: int64 := self.codeLen;
-      self.xt_BGEZ(XT_T2, 0);                    // >= 0 → zweite Pruefung
-      self.xt_ILL();
-      self.xt_patchBRI12(bNeg, 13, self.codeLen);
-      self.xt_loadSlot2(src2);                   // T1 = Laenge
-      self.xt_SUB(XT_T0, XT_T2, XT_T1);          // Index - Laenge
+      self.xt_loadAB(src1, src2);
+      self.xt_kleiner64(XT_A2, XT_A3, XT_A4, XT_A5, 1);
       var bLen: int64 := self.codeLen;
-      self.xt_BLTZ(XT_T0, 0);                    // < 0 → im Bereich
+      self.xt_BNEZ(XT_T0, 0);
       self.xt_ILL();
-      self.xt_patchBRI12(bLen, 9, self.codeLen);
+      self.xt_patchBRI12(bLen, 5, self.codeLen);
       return;
     }
 
@@ -1083,6 +981,108 @@ pub type EmitXtensa = class {
         exit(1);
       }
     }
+  }
+
+  // ------------------------------------------------------------------
+  // #4026: 64-Bit-Bausteine
+  // ------------------------------------------------------------------
+
+  // Ein 32-Bit-Muster (untere Haelfte von v) laden.
+  fn xt_li32(ar: int64, v: int64) {
+    var w: int64 := v & 0xFFFFFFFF;
+    if (w & 0x80000000) != 0 { w := w - 4294967296; }
+    self.xt_li(ar, w);
+  }
+
+  // RRI8-Sprung bzw. J nachtragen; die Weite wird nicht gezaehlt.
+  fn xt_hier8(off: int64) {
+    var d: int64 := self.codeLen - (off + 4);
+    if d < 0 - 128 || d > 127 { self.xt_voll("interner Sprung jenseits von 8 Bit"c); }
+    poke8(self.codeBuf + off + 2, d & 0xFF);
+  }
+  fn xt_hierJ(off: int64) {
+    var d: int64 := self.codeLen - (off + 4);
+    self.xt_poke3(off, ((d & 3) << 6) | 6, (d >> 2) & 0xFF, (d >> 10) & 0xFF);
+  }
+
+  // (al:ah) += (bl:bh); al und bl verschiedene Register.
+  fn xt_add64(al: int64, ah: int64, bl: int64, bh: int64) {
+    self.xt_ADD(al, al, bl);
+    self.xt_ADD(ah, ah, bh);
+    self.xt_BGEU(al, bl, 3);       // kein Uebertrag
+    self.xt_ADDI(ah, ah, 1);
+  }
+  fn xt_sub64(al: int64, ah: int64, bl: int64, bh: int64) {
+    self.xt_SUB(ah, ah, bh);
+    self.xt_BGEU(al, bl, 3);       // kein Borgen
+    self.xt_ADDI(ah, ah, -1);
+    self.xt_SUB(al, al, bl);
+  }
+  fn xt_neg64(lo: int64, hi: int64) {
+    self.xt_NEG(hi, hi);
+    self.xt_BEQZ(lo, 3);           // 0 - lo borgt genau bei lo != 0
+    self.xt_ADDI(hi, hi, -1);
+    self.xt_NEG(lo, lo);
+  }
+
+  // a8 := (x < y) als 0/1.
+  fn xt_kleiner64(xl: int64, xh: int64, yl: int64, yh: int64, ohneVz: int64) {
+    self.xt_MOVI(XT_T0, 1);
+    var ja1: int64 := self.codeLen;
+    if ohneVz != 0 { self.xt_BLTU(xh, yh, 0); } else { self.xt_BLT(xh, yh, 0); }
+    var nein: int64 := self.codeLen;
+    if ohneVz != 0 { self.xt_BLTU(yh, xh, 0); } else { self.xt_BLT(yh, xh, 0); }
+    var ja2: int64 := self.codeLen;
+    self.xt_BLTU(xl, yl, 0);
+    self.xt_hier8(nein);
+    self.xt_MOVI(XT_T0, 0);
+    self.xt_hier8(ja1);
+    self.xt_hier8(ja2);
+  }
+
+  // Schieben von a2:a3 um a6 (mod 64, wie x86). Aendert a6, a7.
+  fn xt_shl64() {
+    self.xt_MOVI(XT_A7, 63); self.xt_AND(XT_A6, XT_A6, XT_A7);
+    self.xt_SSL(XT_A6);                      // SAR = 32 - (n & 31)
+    self.xt_MOVI(XT_A7, 32);
+    var gross: int64 := self.codeLen;
+    self.xt_BGEU(XT_A6, XT_A7, 0);
+    self.xt_SRC(XT_A3, XT_A3, XT_A2);
+    self.xt_SLL(XT_A2, XT_A2);
+    var ende: int64 := self.codeLen;
+    self.xt_J(0);
+    self.xt_hier8(gross);
+    self.xt_SLL(XT_A3, XT_A2);
+    self.xt_MOVI(XT_A2, 0);
+    self.xt_hierJ(ende);
+  }
+  fn xt_shr64(vz: int64) {
+    self.xt_MOVI(XT_A7, 63); self.xt_AND(XT_A6, XT_A6, XT_A7);
+    self.xt_SSR(XT_A6);                      // SAR = n & 31
+    self.xt_MOVI(XT_A7, 32);
+    var gross: int64 := self.codeLen;
+    self.xt_BGEU(XT_A6, XT_A7, 0);
+    self.xt_SRC(XT_A2, XT_A3, XT_A2);
+    if vz != 0 { self.xt_SRA(XT_A3, XT_A3); } else { self.xt_SRL(XT_A3, XT_A3); }
+    var ende: int64 := self.codeLen;
+    self.xt_J(0);
+    self.xt_hier8(gross);
+    if vz != 0 { self.xt_SRA(XT_A2, XT_A3); self.xt_SRAI(XT_A3, XT_A3, 31); }
+    else { self.xt_SRL(XT_A2, XT_A3); self.xt_MOVI(XT_A3, 0); }
+    self.xt_hierJ(ende);
+  }
+
+  // Feldzugriff: Basis in a8. Passt der Versatz nicht in den Befehl (oder
+  // braucht das obere Wort mehr als 255 Worte), wird er aufaddiert.
+  fn xt_feldAdr(off: int64, breite: int64): int64 {
+    var passt: bool := off >= 0 && off <= 250;
+    if breite == 2 && (off & 1) != 0 { passt := false; }
+    if breite != 1 && breite != 2 && off >= 0 && off <= 1012 && (off & 3) == 0 { passt := true; }
+    if breite == 4 && (off & 3) != 0 { passt := false; }
+    if passt { return off; }
+    self.xt_li(XT_T1, off);
+    self.xt_ADD(XT_T0, XT_T0, XT_T1);
+    return 0;
   }
 
   // --------------------------------------------------------------------------
@@ -1155,168 +1155,148 @@ pub type EmitXtensa = class {
     // 14 × 3 = 42 bytes ✓
   }
 
-  fn xt_emitPrintIntHelper() {
-    self.xt_ADDI(XT_SP, XT_SP, -24);
-    self.xt_S32I(XT_A0, XT_SP, 0);
-    self.xt_MOVI(XT_A3, 0);
-    self.xt_MOVI(XT_A5, 6);
-    self.xt_MOVI(XT_T0, 28);
-    self.xt_SSL(XT_T0);
-    self.xt_SLL(XT_A5, XT_A5);         // a5 = 0x60000000
-    self.xt_ADDI(XT_A4, XT_SP, 23);
-    self.xt_e3((7 << 4) | 6, 10, 0xA0); // MOVI a7, 10
-    self.xt_BGEZ(XT_RV, 6);             // 27: if a2>=0 → offset 36 (+6)
-    self.xt_NEG(XT_RV, XT_RV);
-    self.xt_MOVI(XT_A3, 1);
-    self.xt_MOVI(6, 0);                 // 36: .do_loop: quotient=0
-    self.xt_SUB(XT_T0, XT_RV, 7);      // 39: .div10_loop
-    self.xt_BLTZ(XT_T0, 9);             // 42: if a2<10 → 54 (+9)
-    self.xt_MOV(XT_RV, XT_T0);
-    self.xt_ADDI(6, 6, 1);
-    self.xt_BNEZ(XT_SP, -15);           // 51: → 39 (-15)
-    self.xt_ADDI(XT_RV, XT_RV, 0x30);  // 54: .div10_done
-    self.xt_S8I(XT_RV, XT_A4, 0);
-    self.xt_ADDI(XT_A4, XT_A4, -1);
-    self.xt_MOV(XT_RV, 6);
-    self.xt_BNEZ(XT_RV, -33);           // 66: → 36 (-33)
-    self.xt_BEQZ(XT_A3, 6);             // 69: if !neg → 78 (+6)
-    self.xt_MOVI(XT_T0, 0x2D);
-    self.xt_S8I(XT_T0, XT_A5, 0);
-    self.xt_ADDI(XT_A4, XT_A4, 1);     // 78: .skip_minus
-    self.xt_ADDI(6, XT_SP, 24);
-    self.xt_SUB(XT_T0, XT_A4, 6);      // 84: .print_loop
-    self.xt_BEQZ(XT_T0, 12);            // 87: if done → 102 (+12)
-    self.xt_L8UI(XT_T0, XT_A4, 0);
-    self.xt_S8I(XT_T0, XT_A5, 0);
-    self.xt_ADDI(XT_A4, XT_A4, 1);
-    self.xt_BNEZ(XT_SP, -18);           // 99: → 84 (-18)
-    self.xt_L32I(XT_A0, XT_SP, 0);     // 102: .print_done
-    self.xt_ADDI(XT_SP, XT_SP, 24);
-    self.xt_JX_A0();
-    // 37 × 3 = 111 bytes ✓
-  }
-
-  // #1789: vorzeichenbehaftete Division durch wiederholtes Abziehen mit
-  // Verdopplung (restoring division), 32 Schritte.
-  //
-  //   a6 = Dividend rein, Quotient raus
-  //   a7 = Divisor rein, Rest raus
-  //
-  // Benutzt a2..a5 als Kratzregister und rettet a0 auf den Stapel, weil CALL0
-  // die Rueckkehradresse dort ablegt und die Schleife selbst nicht ruft.
-  //
-  // Vorzeichen: es wird MIT BETRAEGEN gerechnet und am Ende korrigiert. Das
-  // Vorzeichen des Restes folgt dem Dividenden, wie bei / und % ueblich (und
-  // wie es der x86-Pfad tut — die beiden muessen uebereinstimmen, sonst rechnet
-  // dasselbe Programm je nach Ziel anders).
-  //
-  // Division durch 0 kommt hier nicht an: ir_lower stellt vor jede Division
-  // ein IRO_ASSERT_NOT_ZERO, und das ist seit #1789 umgesetzt.
-  // #1790: Multiplikation durch Verschieben und Addieren, 32 Schritte.
-  //
-  //   a6 = Faktor rein, Produkt raus
-  //   a7 = Faktor rein (wird verbraucht)
-  //
-  // Vorzeichen brauchen KEINE Sonderbehandlung: im Zweierkomplement ist das
-  // untere 32-Bit-Ergebnis fuer vorzeichenbehaftete und vorzeichenlose
-  // Multiplikation dasselbe. Das ist der Unterschied zur Division, wo mit
-  // Betraegen gerechnet und am Ende korrigiert werden muss.
+  // #1790/#4026: Multiplikation durch Verschieben und Addieren.
+  //   a2:a3 und a4:a5 rein (werden verbraucht), a6:a7 = Produkt (untere 64 Bit;
+  //   im Zweierkomplement fuer beide Vorzeichen dasselbe). Ruft nichts, a0 bleibt.
   fn xt_emitMulHelper() {
-    self.xt_ADDI(XT_SP, XT_SP, -16);
-    self.xt_S32I(XT_A0, XT_SP, 0);
-    self.xt_MOVI(XT_A4, 0);                  // a4 = Produkt
-    self.xt_MOVI(XT_T0, 32);                 // Zaehler
-    var mTop: int64 := self.codeLen;
-    // unterstes Bit von a7 gesetzt? → a6 aufaddieren
-    self.xt_MOVI(XT_T1, 1);
-    self.xt_AND(XT_T2, XT_A7, XT_T1);
-    var mKein: int64 := self.codeLen;
-    self.xt_BEQZ(XT_T2, 0);
-    self.xt_ADD(XT_A4, XT_A4, XT_A6);
-    self.xt_patchBEQZ(mKein, self.codeLen);
-    // a6 <<= 1, a7 >>= 1 (logisch)
-    self.xt_MOVI(XT_T1, 1);
-    self.xt_SSL(XT_T1);
-    self.xt_SLL(XT_A6, XT_A6);
-    self.xt_MOVI(XT_T1, 1);
-    self.xt_SSR(XT_T1);
-    self.xt_SRL(XT_A7, XT_A7);
-    self.xt_ADDI(XT_T0, XT_T0, -1);
-    var mEnde: int64 := self.codeLen;
+    self.xt_MOVI(XT_A6, 0);
+    self.xt_MOVI(XT_A7, 0);
+    var oben: int64 := self.codeLen;
+    self.xt_MOVI(XT_T0, 1);
+    self.xt_AND(XT_T0, XT_A4, XT_T0);
+    var kein: int64 := self.codeLen;
     self.xt_BEQZ(XT_T0, 0);
-    self.xt_J(mTop - (self.codeLen + 4));
-    self.xt_patchBEQZ(mEnde, self.codeLen);
-    self.xt_MOV(XT_A6, XT_A4);
-    self.xt_L32I(XT_A0, XT_SP, 0);
-    self.xt_ADDI(XT_SP, XT_SP, 16);
+    self.xt_add64(XT_A6, XT_A7, XT_A2, XT_A3);
+    self.xt_patchBEQZ(kein, self.codeLen);
+    self.xt_MOVI(XT_T0, 31);
+    self.xt_SSR(XT_T0);
+    self.xt_SRC(XT_A3, XT_A3, XT_A2);        // a3 = (a3 << 1) | (a2 >> 31)
+    self.xt_ADD(XT_A2, XT_A2, XT_A2);
+    self.xt_MOVI(XT_T0, 1);
+    self.xt_SSR(XT_T0);
+    self.xt_SRC(XT_A4, XT_A5, XT_A4);        // a4 = (a5:a4) >> 1
+    self.xt_SRL(XT_A5, XT_A5);
+    self.xt_OR(XT_T0, XT_A4, XT_A5);
+    var zurueck: int64 := self.codeLen;
+    self.xt_BNEZ(XT_T0, 0);
+    self.xt_patchBRI12(zurueck, 5, oben);
     self.xt_JX_A0();
   }
 
+  // #1789/#4026: Division ohne Vorzeichen, Schiebe- und Abziehverfahren.
+  //   a2:a3 Dividend -> Quotient, a4:a5 Teiler (bis 2^63), a6:a7 = Rest.
+  // Aendert a8, a9. Ruft nichts, a0 bleibt.
+  fn xt_emitUDivHelper() {
+    self.xt_MOVI(XT_A6, 0);
+    self.xt_MOVI(XT_A7, 0);
+    self.xt_MOVI(XT_T0, 64);
+    var oben: int64 := self.codeLen;
+    self.xt_MOVI(XT_T1, 31);
+    self.xt_SSR(XT_T1);
+    self.xt_SRC(XT_A7, XT_A7, XT_A6);        // Rest << 1 | oberstes Bit
+    self.xt_SRC(XT_A6, XT_A6, XT_A3);
+    self.xt_SRC(XT_A3, XT_A3, XT_A2);
+    self.xt_ADD(XT_A2, XT_A2, XT_A2);
+    var n1: int64 := self.codeLen;
+    self.xt_BLTU(XT_A7, XT_A5, 0);
+    var j1: int64 := self.codeLen;
+    self.xt_BLTU(XT_A5, XT_A7, 0);
+    var n2: int64 := self.codeLen;
+    self.xt_BLTU(XT_A6, XT_A4, 0);
+    self.xt_hier8(j1);
+    self.xt_sub64(XT_A6, XT_A7, XT_A4, XT_A5);
+    self.xt_ADDI(XT_A2, XT_A2, 1);
+    self.xt_hier8(n1);
+    self.xt_hier8(n2);
+    self.xt_ADDI(XT_T0, XT_T0, -1);
+    var zurueck: int64 := self.codeLen;
+    self.xt_BNEZ(XT_T0, 0);
+    self.xt_patchBRI12(zurueck, 5, oben);
+    self.xt_JX_A0();
+  }
+
+  // Mit Vorzeichen: Betraege teilen, dann Vorzeichen setzen. Der Rest folgt dem
+  // Dividenden (wie x86 und cm_emitSDiv).
   fn xt_emitDivHelper() {
     self.xt_ADDI(XT_SP, XT_SP, -16);
     self.xt_S32I(XT_A0, XT_SP, 0);
-    // a2 = Vorzeichen des Quotienten, a3 = Vorzeichen des Restes
-    self.xt_MOVI(XT_RV, 0);
-    self.xt_MOVI(XT_A3, 0);
-    // Dividend negativ? → Betrag, beide Vorzeichen merken
+    self.xt_MOVI(XT_T0, 0);                  // Bit 0: Quotient, Bit 1: Rest
     var vD: int64 := self.codeLen;
-    self.xt_BGEZ(XT_A6, 0);
-    self.xt_NEG(XT_A6, XT_A6);
-    self.xt_MOVI(XT_RV, 1);
-    self.xt_MOVI(XT_A3, 1);
+    self.xt_BGEZ(XT_A3, 0);
+    self.xt_neg64(XT_A2, XT_A3);
+    self.xt_MOVI(XT_T0, 3);
     self.xt_patchBRI12(vD, 13, self.codeLen);
-    // Divisor negativ? → Betrag, Quotientenvorzeichen kippen
     var vS: int64 := self.codeLen;
-    self.xt_BGEZ(XT_A7, 0);
-    self.xt_NEG(XT_A7, XT_A7);
-    self.xt_MOVI(XT_A4, 1);
-    self.xt_XOR(XT_RV, XT_RV, XT_A4);
+    self.xt_BGEZ(XT_A5, 0);
+    self.xt_neg64(XT_A4, XT_A5);
+    self.xt_MOVI(XT_T1, 1);
+    self.xt_XOR(XT_T0, XT_T0, XT_T1);
     self.xt_patchBRI12(vS, 13, self.codeLen);
-    // a4 = Quotient, a5 = Rest, Schleifenzaehler in a8 (T0)
-    self.xt_MOVI(XT_A4, 0);
-    self.xt_MOVI(XT_A5, 0);
-    self.xt_MOVI(XT_T0, 32);
-    var lTop: int64 := self.codeLen;
-    // Rest << 1 | oberstes Bit des Dividenden
+    self.xt_S32I(XT_T0, XT_SP, 1);
+    self.xt_callHelper(self.xt_udivOff);
+    self.xt_L32I(XT_T0, XT_SP, 1);
     self.xt_MOVI(XT_T1, 1);
-    self.xt_SSL(XT_T1);
-    self.xt_SLL(XT_A5, XT_A5);
-    self.xt_SLL(XT_A4, XT_A4);
-    self.xt_MOVI(XT_T1, 31);
-    self.xt_SSR(XT_T1);
-    self.xt_SRL(XT_T2, XT_A6);            // T2 = Dividend >> 31 (oberstes Bit)
-    self.xt_MOVI(XT_T1, 1);
-    self.xt_AND(XT_T2, XT_T2, XT_T1);
-    self.xt_OR(XT_A5, XT_A5, XT_T2);
-    self.xt_MOVI(XT_T1, 1);
-    self.xt_SSL(XT_T1);
-    self.xt_SLL(XT_A6, XT_A6);
-    // Rest >= Divisor? → abziehen, Quotientenbit setzen
-    self.xt_SUB(XT_T2, XT_A5, XT_A7);
-    var lKein: int64 := self.codeLen;
-    self.xt_BLTZ(XT_T2, 0);
-    self.xt_MOV(XT_A5, XT_T2);
-    self.xt_MOVI(XT_T1, 1);
-    self.xt_OR(XT_A4, XT_A4, XT_T1);
-    self.xt_patchBRI12(lKein, 9, self.codeLen);
-    self.xt_ADDI(XT_T0, XT_T0, -1);
-    var lEnde: int64 := self.codeLen;
-    self.xt_BEQZ(XT_T0, 0);
-    self.xt_J(lTop - (self.codeLen + 4));
-    self.xt_patchBEQZ(lEnde, self.codeLen);
-    // Vorzeichen setzen
+    self.xt_AND(XT_T1, XT_T0, XT_T1);
     var vQ: int64 := self.codeLen;
-    self.xt_BEQZ(XT_RV, 0);
-    self.xt_NEG(XT_A4, XT_A4);
+    self.xt_BEQZ(XT_T1, 0);
+    self.xt_neg64(XT_A2, XT_A3);
     self.xt_patchBEQZ(vQ, self.codeLen);
+    self.xt_MOVI(XT_T1, 2);
+    self.xt_AND(XT_T1, XT_T0, XT_T1);
     var vR: int64 := self.codeLen;
-    self.xt_BEQZ(XT_A3, 0);
-    self.xt_NEG(XT_A5, XT_A5);
+    self.xt_BEQZ(XT_T1, 0);
+    self.xt_neg64(XT_A6, XT_A7);
     self.xt_patchBEQZ(vR, self.codeLen);
-    self.xt_MOV(XT_A6, XT_A4);
-    self.xt_MOV(XT_A7, XT_A5);
     self.xt_L32I(XT_A0, XT_SP, 0);
     self.xt_ADDI(XT_SP, XT_SP, 16);
+    self.xt_JX_A0();
+  }
+
+  // #4026: int64 (a2:a3) als Dezimaltext. a14 = letztes Byte des Puffers
+  // (bekommt die NUL), Ergebnis a2 = erstes Zeichen. INT64_MIN stimmt, weil der
+  // Betrag vorzeichenlos geteilt wird.
+  fn xt_emitDezimalHelper() {
+    self.xt_ADDI(XT_SP, XT_SP, -16);
+    self.xt_S32I(XT_A0, XT_SP, 0);
+    self.xt_MOVI(XT_A15, 0);
+    var pos: int64 := self.codeLen;
+    self.xt_BGEZ(XT_A3, 0);
+    self.xt_neg64(XT_A2, XT_A3);
+    self.xt_MOVI(XT_A15, 1);
+    self.xt_patchBRI12(pos, 13, self.codeLen);
+    self.xt_MOVI(XT_T0, 0);
+    self.xt_S8I(XT_T0, XT_A14, 0);
+    var oben: int64 := self.codeLen;
+    self.xt_MOVI(XT_A4, 10);
+    self.xt_MOVI(XT_A5, 0);
+    self.xt_callHelper(self.xt_udivOff);
+    self.xt_ADDI(XT_A6, XT_A6, 48);
+    self.xt_ADDI(XT_A14, XT_A14, -1);
+    self.xt_S8I(XT_A6, XT_A14, 0);
+    self.xt_OR(XT_T0, XT_A2, XT_A3);
+    var zurueck: int64 := self.codeLen;
+    self.xt_BNEZ(XT_T0, 0);
+    self.xt_patchBRI12(zurueck, 5, oben);
+    var plus: int64 := self.codeLen;
+    self.xt_BEQZ(XT_A15, 0);
+    self.xt_MOVI(XT_T0, 45);                 // '-'
+    self.xt_ADDI(XT_A14, XT_A14, -1);
+    self.xt_S8I(XT_T0, XT_A14, 0);
+    self.xt_patchBEQZ(plus, self.codeLen);
+    self.xt_MOV(XT_A2, XT_A14);
+    self.xt_L32I(XT_A0, XT_SP, 0);
+    self.xt_ADDI(XT_SP, XT_SP, 16);
+    self.xt_JX_A0();
+  }
+
+  fn xt_emitPrintIntHelper() {
+    self.xt_ADDI(XT_SP, XT_SP, -48);
+    self.xt_S32I(XT_A0, XT_SP, 0);
+    self.xt_ADDI(XT_A14, XT_SP, 47);
+    self.xt_callHelper(self.xt_decOff);
+    self.xt_callHelper(self.xt_printstrOff);
+    self.xt_L32I(XT_A0, XT_SP, 0);
+    self.xt_ADDI(XT_SP, XT_SP, 48);
     self.xt_JX_A0();
   }
 
@@ -1327,93 +1307,27 @@ pub type EmitXtensa = class {
     self.xt_CALL0((ziel - aligned) >> 2);
   }
 
-  // #3157: IntToStr(n) — Eingang a2 = Wert, Ausgang a2 = Zeiger auf den
-  // NUL-terminierten Dezimaltext. Jeder Aufruf belegt einen frischen 16-Byte-
+  // #3157: IntToStr(n) — Eingang a2:a3 = Wert, Ausgang a2 = Zeiger auf den
+  // NUL-terminierten Dezimaltext. Jeder Aufruf belegt einen frischen 32-Byte-
   // Abschnitt des Bump-Blocks (XT_BUMP_BYTES); der Zaehler steht im Block selbst.
-  //
-  // Teilt mit dem Divisionshelfer, der T0..T2 und a2..a7 veraendert — darum
-  // liegt alles, was ueber einen Aufruf lebt, im Frame:
-  //   [0] a0   [4] Adresse des Zaehlworts   [8] Schreibzeiger   [12] Vorzeichen
-  //
-  // Ziffern rueckwaerts ab dem Ende des Abschnitts. Fuer negative Werte kommt die
-  // letzte Stelle zuerst, mit (-Rest) und dem Betrag des Quotienten weiter; so
-  // ist auch INT_MIN ohne Sonderfall richtig (-2147483648).
+  // Block voll -> ILL (laut, nicht still ein fremder Abschnitt).
   fn xt_emitIntToStrHelper() {
     self.xt_ADDI(XT_SP, XT_SP, -16);
     self.xt_S32I(XT_A0, XT_SP, 0);
-    // Zaehlwort lesen; Block voll -> ILL (laut, nicht still ein fremder Abschnitt)
-    self.xt_adresseNachT0(1, self.bumpIdx);
-    self.xt_S32I(XT_T0, XT_SP, 1);
-    self.xt_L32I(XT_T2, XT_T0, 0);                       // T2 = belegt
-    self.xt_li(XT_T1, XT_BUMP_BYTES - 16);
+    self.xt_adresseNachT0(1, self.bumpIdx);              // a8 = Zaehlwort
+    self.xt_L32I(XT_T2, XT_T0, 0);                       // a10 = belegt
+    self.xt_li(XT_T1, XT_BUMP_BYTES - 32);
     self.xt_SUB(XT_T1, XT_T1, XT_T2);
     var okOff: int64 := self.codeLen;
     self.xt_BGEZ(XT_T1, 0);
     self.xt_ILL();
     self.xt_patchBRI12(okOff, 13, self.codeLen);
-    self.xt_L32I(XT_T0, XT_SP, 1);
-    self.xt_L32I(XT_T2, XT_T0, 0);
-    self.xt_ADDI(XT_T1, XT_T2, 16);
-    self.xt_S32I(XT_T1, XT_T0, 0);                       // belegt += 16
-    // Schreibzeiger ans Ende des Abschnitts, NUL dort, dann einen zurueck
-    self.xt_ADDI(XT_T1, XT_T0, 4);
-    self.xt_ADD(XT_T1, XT_T1, XT_T2);
-    self.xt_ADDI(XT_T1, XT_T1, 15);
-    self.xt_MOVI(XT_T0, 0);
-    self.xt_S8I(XT_T0, XT_T1, 0);
-    self.xt_ADDI(XT_T1, XT_T1, -1);
-    self.xt_S32I(XT_T1, XT_SP, 2);
-    // Vorzeichen merken
-    self.xt_MOVI(XT_T0, 0);
-    self.xt_S32I(XT_T0, XT_SP, 3);
-    var posOff: int64 := self.codeLen;
-    self.xt_BGEZ(XT_RV, 0);
-    self.xt_MOVI(XT_T0, 1);
-    self.xt_S32I(XT_T0, XT_SP, 3);
-    self.xt_patchBRI12(posOff, 13, self.codeLen);
-    // Erste Stelle: a6 = Quotient, a7 = Rest (Divisionshelfer)
-    self.xt_MOV(XT_A6, XT_RV);
-    self.xt_MOVI(XT_A7, 10);
-    self.xt_callHelper(self.xt_divOff);
-    self.xt_L32I(XT_T0, XT_SP, 3);
-    var pOff: int64 := self.codeLen;
-    self.xt_BEQZ(XT_T0, 0);
-    self.xt_NEG(XT_A7, XT_A7);                           // negativ: Ziffer = -Rest
-    self.xt_NEG(XT_A6, XT_A6);                           //           Rest des Betrags = -Quotient
-    self.xt_patchBEQZ(pOff, self.codeLen);
-    self.xt_ADDI(XT_A7, XT_A7, 48);
-    self.xt_L32I(XT_T1, XT_SP, 2);
-    self.xt_S8I(XT_A7, XT_T1, 0);
-    self.xt_ADDI(XT_T1, XT_T1, -1);
-    self.xt_S32I(XT_T1, XT_SP, 2);
-    // Weitere Stellen, solange der Betrag nicht null ist
-    var endOff: int64 := self.codeLen;
-    self.xt_BEQZ(XT_A6, 0);
-    var top: int64 := self.codeLen;
-    self.xt_MOVI(XT_A7, 10);
-    self.xt_callHelper(self.xt_divOff);                  // a6 = Quotient, a7 = Rest >= 0
-    self.xt_ADDI(XT_A7, XT_A7, 48);
-    self.xt_L32I(XT_T1, XT_SP, 2);
-    self.xt_S8I(XT_A7, XT_T1, 0);
-    self.xt_ADDI(XT_T1, XT_T1, -1);
-    self.xt_S32I(XT_T1, XT_SP, 2);
-    var bOff: int64 := self.codeLen;
-    self.xt_BNEZ(XT_A6, 0);
-    self.xt_patchBRI12(bOff, 5, top);
-    self.xt_patchBEQZ(endOff, self.codeLen);
-    // Vorzeichen davor
-    self.xt_L32I(XT_T0, XT_SP, 3);
-    var nOff: int64 := self.codeLen;
-    self.xt_BEQZ(XT_T0, 0);
-    self.xt_MOVI(XT_T0, 45);                             // '-'
-    self.xt_L32I(XT_T1, XT_SP, 2);
-    self.xt_S8I(XT_T0, XT_T1, 0);
-    self.xt_ADDI(XT_T1, XT_T1, -1);
-    self.xt_S32I(XT_T1, XT_SP, 2);
-    self.xt_patchBEQZ(nOff, self.codeLen);
-    // Ergebnis: erste belegte Stelle
-    self.xt_L32I(XT_RV, XT_SP, 2);
-    self.xt_ADDI(XT_RV, XT_RV, 1);
+    self.xt_ADDI(XT_T1, XT_T2, 32);
+    self.xt_S32I(XT_T1, XT_T0, 0);                       // belegt += 32
+    self.xt_ADDI(XT_A14, XT_T0, 4);
+    self.xt_ADD(XT_A14, XT_A14, XT_T2);
+    self.xt_ADDI(XT_A14, XT_A14, 31);
+    self.xt_callHelper(self.xt_decOff);
     self.xt_L32I(XT_A0, XT_SP, 0);
     self.xt_ADDI(XT_SP, XT_SP, 16);
     self.xt_JX_A0();
@@ -1423,6 +1337,14 @@ pub type EmitXtensa = class {
     while (self.codeLen & 3) != 0 { self.xt_NOP(); }
     self.xt_printstrOff := self.codeLen;
     self.xt_emitPrintStrHelper();
+
+    while (self.codeLen & 3) != 0 { self.xt_NOP(); }
+    self.xt_udivOff := self.codeLen;
+    self.xt_emitUDivHelper();
+
+    while (self.codeLen & 3) != 0 { self.xt_NOP(); }
+    self.xt_decOff := self.codeLen;
+    self.xt_emitDezimalHelper();
 
     while (self.codeLen & 3) != 0 { self.xt_NOP(); }
     self.xt_printintOff := self.codeLen;
@@ -1451,23 +1373,27 @@ pub type EmitXtensa = class {
   fn emitBuiltinCall(id: int64, argBase: int64, dest: int64) {
     var sB: int64 := argBase;
     if sB < 0 { sB := 0; }
-    // Speicherzugriffe. Xtensa ist hier 32-bittig; peek64/poke64 arbeiten wie
-    // auf Cortex-M auf dem unteren Wort.
+    // Speicherzugriffe. peek8/16 erweitern mit Null, peek32 mit dem Vorzeichen
+    // (#2300, wie emit_arm64), peek64/poke64 beide Woerter (#4026). L32I/S32I
+    // verlangen ausgerichtete Adressen.
     if id == 200 || id == 208 || id == 201 || id == 202 {
       self.xt_loadSlot(sB);
-      if id == 200 { self.xt_L8UI(XT_T0, XT_T0, 0); }
-      if id == 208 { self.xt_L16UI(XT_T0, XT_T0, 0); }
-      if id == 201 || id == 202 { self.xt_L32I(XT_T0, XT_T0, 0); }
-      self.xt_storeSlot(dest);
+      if id == 200 { self.xt_L8UI(XT_A2, XT_T0, 0); }
+      if id == 208 { self.xt_L16UI(XT_A2, XT_T0, 0); }
+      if id == 201 || id == 202 { self.xt_L32I(XT_A2, XT_T0, 0); }
+      if id == 201 { self.xt_SRAI(XT_A3, XT_A2, 31); }
+      else if id == 202 { self.xt_L32I(XT_A3, XT_T0, 1); }
+      else { self.xt_MOVI(XT_A3, 0); }
+      self.xt_storeA(dest);
       return;
     }
     if id == 203 || id == 209 || id == 204 || id == 205 {
       self.xt_loadSlot(sB);
-      self.xt_MOV(XT_T2, XT_T0);           // T2 = Adresse
-      self.xt_loadSlot(sB + 1);            // T0 = Wert
-      if id == 203 { self.xt_S8I(XT_T0, XT_T2, 0); }
-      if id == 209 { self.xt_S16I(XT_T0, XT_T2, 0); }
-      if id == 204 || id == 205 { self.xt_S32I(XT_T0, XT_T2, 0); }
+      self.xt_loadPaar(XT_A2, XT_A3, sB + 1);   // Wert
+      if id == 203 { self.xt_S8I(XT_A2, XT_T0, 0); }
+      if id == 209 { self.xt_S16I(XT_A2, XT_T0, 0); }
+      if id == 204 || id == 205 { self.xt_S32I(XT_A2, XT_T0, 0); }
+      if id == 205 { self.xt_S32I(XT_A3, XT_T0, 1); }
       return;
     }
     // StrLen: Zeichen bis zur Null zaehlen. Braucht kein Betriebssystem und
@@ -1507,29 +1433,18 @@ pub type EmitXtensa = class {
     }
     // #3157: IntToStr(n) -> Zeiger auf den Dezimaltext im Bump-Block.
     if id == 16 {
-      self.xt_loadSlot(sB);
-      self.xt_MOV(XT_RV, XT_T0);
+      self.xt_loadA(sB);
       self.xt_callHelper(self.xt_intToStrOff);
-      self.xt_MOV(XT_T0, XT_RV);
+      self.xt_MOV(XT_T0, XT_A2);
       self.xt_storeSlot(dest);
       return;
     }
     if id == 1 {
-      // PrintStr: a2 = pchar from slot 0, call printstr helper
-      self.xt_loadSlot(0);                    // T0 (a8) = slot[0] = str ptr
-      self.xt_MOV(XT_RV, XT_T0);            // a2 = str ptr
-      var callPC: int64 := self.codeLen;
-      var aligned: int64 := (callPC + 4) & -4;
-      var off18: int64 := (self.xt_printstrOff - aligned) >> 2;
-      self.xt_CALL0(off18);                  // call printstr helper
+      self.xt_wort(XT_A2, self.xt_slotOff(sB), 0);   // a2 = str ptr
+      self.xt_callHelper(self.xt_printstrOff);
     } else if id == 2 {
-      // PrintInt: a2 = int32 from slot 0, call printint helper
-      self.xt_loadSlot(0);
-      self.xt_MOV(XT_RV, XT_T0);
-      var callPC2: int64 := self.codeLen;
-      var aligned2: int64 := (callPC2 + 4) & -4;
-      var off18_2: int64 := (self.xt_printintOff - aligned2) >> 2;
-      self.xt_CALL0(off18_2);               // call printint helper
+      self.xt_loadA(sB);
+      self.xt_callHelper(self.xt_printintOff);
     } else {
       // #1388: Hier stand ein Stummel, der 0 zurueckgab — fuer JEDEN nicht
       // aufgezaehlten Builtin, ohne ein Wort darueber. `peek8(p)` lieferte
@@ -1543,110 +1458,121 @@ pub type EmitXtensa = class {
       self._builtinUnsupportedXT(id);
     }
   }
-  // #2228: Bit-Rechenwerke (#2190, #2177) auf Xtensa.
-  //
-  // DARSTELLUNG: dieses Backend haelt jeden int64-Wert als EIN 32-Bit-Wort
-  // im Slot (xt_loadSlot/xt_storeSlot, L32I/S32I). Vergleiche (SUB+BLTZ),
-  // Division und PrintInt lesen das Wort vorzeichenbehaftet; der dargestellte
-  // int64-Wert ist also die Vorzeichenerweiterung des Wortes. Gerechnet wird
-  // genau unter dieser Annahme — fuer jeden Wert in [-2^31, 2^31) ist das
-  // Ergebnis dasselbe wie auf x86:
-  //
-  //   popcount(x) = popcount32(w) + (w < 0 ? 32 : 0)
-  //   clz(x)      = w < 0 ? 0 : 32 + clz32(w)          (clz(0) == 64)
-  //   ctz(x)      = w == 0 ? 64 : ctz32(w)
-  //   rotl32/rotr32: das Ergebniswort sind exakt die unteren 32 Bit des
-  //     x86-Ergebnisses. Ein Ergebnis >= 2^31 liest dieses Ziel — wie jede
-  //     solche Konstante — als negativ; mit Maske/Addition/XOR weiterrechnen
-  //     (Krypto) ist davon nicht betroffen.
-  //
-  // bswap64, rotl und rotr (64 Bit) haben KEIN darstellbares Ergebnis: die
-  // unteren 32 Bit des Ergebnisses kommen aus dem oberen Wort, das es hier
-  // nicht gibt. Sie werden laut abgewiesen statt still auf 32 Bit gerechnet.
-  //
-  // Nur Kernbefehle: NSAU (clz) gehoert zur NSA-Option, MULL zur Mul32-Option
-  // — beides hat der hier pruefbare qemu-Kern nicht sicher (vgl. #1790).
-  // clz32 entsteht deshalb als Binaersuche, popcount32 als SWAR ohne MUL,
-  // die Rotationen ueber den Trichterschieber SRC (Kern-ISA).
-  //
+  // #2228/#4026: Bit-Rechenwerke (#2190, #2177) auf Xtensa ueber beide
+  // Haelften. rotl32/rotr32 liefern das Ergebnis mit Null erweitert, wie x86.
+  // Nur Kernbefehle: NSAU gehoert zur NSA-Option, MULL zur Mul32-Option — clz32
+  // entsteht als Binaersuche, popcount32 als SWAR, Rotationen ueber SRC.
   // Dieselbe Rechnung steht in arm_cm_backend.lyx (cm_emitBitBuiltin) — die
   // beiden muessen uebereinstimmen.
+  fn xt_popcount32() {                          // a4 = popcount(a4); aendert a5, a6
+    self.xt_SRLI(XT_A5, XT_A4, 1);
+    self.xt_li(XT_A6, 0x55555555);
+    self.xt_AND(XT_A5, XT_A5, XT_A6);
+    self.xt_SUB(XT_A4, XT_A4, XT_A5);
+    self.xt_li(XT_A6, 0x33333333);
+    self.xt_SRLI(XT_A5, XT_A4, 2);
+    self.xt_AND(XT_A5, XT_A5, XT_A6);
+    self.xt_AND(XT_A4, XT_A4, XT_A6);
+    self.xt_ADD(XT_A4, XT_A4, XT_A5);
+    self.xt_SRLI(XT_A5, XT_A4, 4);
+    self.xt_ADD(XT_A4, XT_A4, XT_A5);
+    self.xt_li(XT_A6, 0x0F0F0F0F);
+    self.xt_AND(XT_A4, XT_A4, XT_A6);
+    self.xt_SRLI(XT_A5, XT_A4, 8);
+    self.xt_ADD(XT_A4, XT_A4, XT_A5);
+    self.xt_srl_k(XT_A5, XT_A4, 16);
+    self.xt_ADD(XT_A4, XT_A4, XT_A5);
+    self.xt_MOVI(XT_A6, 63);
+    self.xt_AND(XT_A4, XT_A4, XT_A6);
+  }
+
+  // ar := bswap32(as_); aendert a6, a7, a8.
+  fn xt_bswap32(ar: int64, as_: int64) {
+    self.xt_MOVI(XT_A6, 8);
+    self.xt_SSR(XT_A6);
+    self.xt_SRC(XT_A7, as_, as_);               // ror 8
+    self.xt_SSL(XT_A6);
+    self.xt_SRC(XT_T0, as_, as_);               // rol 8
+    self.xt_li(XT_A6, 0 - 16711936);            // 0xFF00FF00
+    self.xt_AND(XT_A7, XT_A7, XT_A6);
+    self.xt_li(XT_A6, 0x00FF00FF);
+    self.xt_AND(XT_T0, XT_T0, XT_A6);
+    self.xt_OR(ar, XT_A7, XT_T0);
+  }
+
   fn xt_emitBitBuiltin(id: int64, sB: int64, dest: int64) {
-    if id == 258 || id == 259 || id == 260 {
-      EPrintStr("error: xtensa: "c);
-      if id == 258 { EPrintStr("bswap64"c); }
-      if id == 259 { EPrintStr("rotl"c); }
-      if id == 260 { EPrintStr("rotr"c); }
-      EPrintStrLn(" braucht 64 Bit -- dieses Ziel haelt int64 als ein 32-Bit-Wort (#2228)."c);
-      EPrintStrLn("  Die unteren 32 Bit des Ergebnisses kaemen aus dem oberen Wort, das es"c);
-      EPrintStrLn("  hier nicht gibt; ein Ergebnis auf 32 Bit waere still falsch."c);
-      EPrintStrLn("  Fuer 32-Bit-Woerter: rotl32/rotr32."c);
-      exit(1);
-    }
-    self.xt_loadSlot(sB);
-    self.xt_MOV(XT_A3, XT_T0);                  // a3 = w
+    self.xt_loadA(sB);
     if id == 261 || id == 262 {
-      self.xt_loadSlot(sB + 1);                 // T0 = Weite
+      self.xt_wort(XT_T0, self.xt_slotOff(sB + 1), 0);   // Weite
       // SSL: SAR = 32 - (n & 31), SSR: SAR = n & 31 — die Weite mod 32
       // liefert der Befehl selbst, auch fuer negative n.
       if id == 261 { self.xt_SSL(XT_T0); } else { self.xt_SSR(XT_T0); }
-      self.xt_SRC(XT_T0, XT_A3, XT_A3);
+      self.xt_SRC(XT_T0, XT_A2, XT_A2);
       self.xt_storeSlot(dest);
       return;
     }
     if id == 255 {
-      // SWAR: Paare, Vierer, Achter, dann Bytesummen aufaddieren.
-      self.xt_MOV(XT_A4, XT_A3);
-      self.xt_SRLI(XT_A5, XT_A4, 1);
-      self.xt_li(XT_A6, 0x55555555);
-      self.xt_AND(XT_A5, XT_A5, XT_A6);
-      self.xt_SUB(XT_A4, XT_A4, XT_A5);
-      self.xt_li(XT_A6, 0x33333333);
-      self.xt_SRLI(XT_A5, XT_A4, 2);
-      self.xt_AND(XT_A5, XT_A5, XT_A6);
-      self.xt_AND(XT_A4, XT_A4, XT_A6);
-      self.xt_ADD(XT_A4, XT_A4, XT_A5);
-      self.xt_SRLI(XT_A5, XT_A4, 4);
-      self.xt_ADD(XT_A4, XT_A4, XT_A5);
-      self.xt_li(XT_A6, 0x0F0F0F0F);
-      self.xt_AND(XT_A4, XT_A4, XT_A6);
-      self.xt_SRLI(XT_A5, XT_A4, 8);
-      self.xt_ADD(XT_A4, XT_A4, XT_A5);
-      self.xt_srl_k(XT_A5, XT_A4, 16);
-      self.xt_ADD(XT_A4, XT_A4, XT_A5);
-      self.xt_MOVI(XT_A6, 63);
-      self.xt_AND(XT_A4, XT_A4, XT_A6);
-      // oberes Wort = Vorzeichenerweiterung: bei w < 0 32 weitere Bits.
-      self.xt_SRAI(XT_A5, XT_A3, 31);
-      self.xt_MOVI(XT_A6, 32);
-      self.xt_AND(XT_A5, XT_A5, XT_A6);
-      self.xt_ADD(XT_T0, XT_A4, XT_A5);
+      self.xt_MOV(XT_A4, XT_A2); self.xt_popcount32(); self.xt_MOV(XT_A7, XT_A4);
+      self.xt_MOV(XT_A4, XT_A3); self.xt_popcount32();
+      self.xt_ADD(XT_T0, XT_A4, XT_A7);
       self.xt_storeSlot(dest);
       return;
     }
     if id == 256 {
       self.xt_MOV(XT_A4, XT_A3);
-      self.xt_emitClz32();                      // a5 = clz32(a4)
-      var cNeg: int64 := self.codeLen;
-      self.xt_BLTZ(XT_A3, 0);                   // w < 0: oberes Wort voll Einsen → 0
+      self.xt_emitClz32();                      // a5 = clz32(hi)
+      var voll: int64 := self.codeLen;
+      self.xt_BNEZ(XT_A3, 0);
+      self.xt_MOV(XT_A4, XT_A2);
+      self.xt_emitClz32();
       self.xt_ADDI(XT_A5, XT_A5, 32);
-      self.xt_patchBRI12(cNeg, 9, self.codeLen);
+      self.xt_patchBRI12(voll, 5, self.codeLen);
       self.xt_MOV(XT_T0, XT_A5);
       self.xt_storeSlot(dest);
       return;
     }
-    // id == 257: ctz. Niedrigstes Bit isolieren (w & -w), dann 31 - clz32.
-    self.xt_NEG(XT_A4, XT_A3);
-    self.xt_AND(XT_A4, XT_A4, XT_A3);
-    self.xt_emitClz32();
-    self.xt_MOVI(XT_A4, 31);
-    self.xt_SUB(XT_A5, XT_A4, XT_A5);
-    var tNz: int64 := self.codeLen;
-    self.xt_BNEZ(XT_A3, 0);                     // w == 0 → ctz(0) == 64
-    self.xt_MOVI(XT_A5, 64);
-    self.xt_patchBRI12(tNz, 5, self.codeLen);
-    self.xt_MOV(XT_T0, XT_A5);
-    self.xt_storeSlot(dest);
+    if id == 257 {
+      // ctz: niedrigstes Bit der ersten nichtleeren Haelfte isolieren (w & -w),
+      // dann 31 - clz32; a7 = Grundwert 0 bzw. 32.
+      self.xt_MOVI(XT_A7, 0);
+      var unten: int64 := self.codeLen;
+      self.xt_BNEZ(XT_A2, 0);
+      self.xt_MOV(XT_A2, XT_A3);
+      self.xt_MOVI(XT_A7, 32);
+      self.xt_patchBRI12(unten, 5, self.codeLen);
+      self.xt_NEG(XT_A4, XT_A2);
+      self.xt_AND(XT_A4, XT_A4, XT_A2);
+      self.xt_emitClz32();
+      self.xt_MOVI(XT_A4, 31);
+      self.xt_SUB(XT_A5, XT_A4, XT_A5);
+      self.xt_ADD(XT_A5, XT_A5, XT_A7);
+      var nichtNull: int64 := self.codeLen;
+      self.xt_BNEZ(XT_A2, 0);                   // x == 0 → 64
+      self.xt_MOVI(XT_A5, 64);
+      self.xt_patchBRI12(nichtNull, 5, self.codeLen);
+      self.xt_MOV(XT_T0, XT_A5);
+      self.xt_storeSlot(dest);
+      return;
+    }
+    if id == 258 {
+      self.xt_bswap32(XT_A4, XT_A3);
+      self.xt_bswap32(XT_A5, XT_A2);
+      self.xt_storePaar(XT_A4, XT_A5, dest);
+      return;
+    }
+    // 259 rotl / 260 rotr (64 Bit): (x << n) | (x >>> -n), Weiten mod 64.
+    self.xt_wort(XT_A6, self.xt_slotOff(sB + 1), 0);
+    if id == 260 { self.xt_NEG(XT_A6, XT_A6); }
+    self.xt_shl64();
+    self.xt_MOV(XT_A4, XT_A2);
+    self.xt_MOV(XT_A5, XT_A3);
+    self.xt_loadA(sB);
+    self.xt_wort(XT_A6, self.xt_slotOff(sB + 1), 0);
+    if id == 259 { self.xt_NEG(XT_A6, XT_A6); }
+    self.xt_shr64(0);
+    self.xt_OR(XT_A2, XT_A2, XT_A4);
+    self.xt_OR(XT_A3, XT_A3, XT_A5);
+    self.xt_storeA(dest);
   }
 
   // #2228: a5 = clz32(a4), a4 und a6 werden verbraucht. Binaersuche ueber
@@ -1721,29 +1647,16 @@ pub type EmitXtensa = class {
     while li < 8192 { poke64(self.labelAddrs + li * 8, -1); li := li + 1; }
     self.calcStackFrame(funcId);
     self.emitPrologue();
-    // #1782: eingehende Argumentregister a2..a7 in die Param-Slots spillen.
-    // Ohne das las ein LOAD_LOCAL eines Parameters uninitialisierten Stapel.
-    // Die Parameter liegen hinter dem Kratzstreifen (IR_BARG_SLOTS), wie bei
-    // arm64 (#1388), riscv (#1740) und arm-cm (#1765).
+    // #1782: eingehende Argumente in die Param-Slots spillen -- #4026: alle
+    // liegen als Acht-Byte-Plaetze beim Aufrufer, hier ab [sp + Rahmen]
+    // (Gegenstueck: IRO_CALL). Die Parameter liegen hinter dem Kratzstreifen
+    // (IR_BARG_SLOTS), wie bei arm64 (#1388), riscv (#1740) und arm-cm (#1765).
     var pSpill: int64 := peek64(peek64(self.ir + 80) + funcId * 80 + 40);
     var pi: int64 := 0;
     while pi < pSpill {
-      if pi < 6 {
-        self.xt_MOV(XT_T0, XT_RV + pi);
-        self.xt_storeSlot(IR_BARG_SLOTS + pi);
-      } else {
-        // #2140: Parameter ab dem siebten liegen beim Aufrufer auf dem
-        // Stapel, 4-Byte-Plaetze ab dessen sp — hier [sp + Rahmen]. Bis
-        // 1.2.16A blieben diese Slots unbeschrieben (#1782: der Aufrufer
-        // meldete laut, der Callee verwarf still). Gegenstueck: IRO_CALL.
-        var pw: int64 := self.stackSize / 4 + (pi - 6);
-        if pw > 255 || IR_BARG_SLOTS + pi + 1 > 255 {
-          EPrintStrLn("error: xtensa: Parameter jenseits von 255 Worten -- L32I/S32I erreichen ihn nicht (#2140)."c);
-          exit(1);
-        }
-        self.xt_L32I(XT_T0, XT_SP, pw);
-        self.xt_storeSlot(IR_BARG_SLOTS + pi);
-      }
+      self.xt_wort(XT_A2, self.stackSize + pi * 8, 0);
+      self.xt_wort(XT_A3, self.stackSize + pi * 8 + 4, 0);
+      self.xt_storeA(IR_BARG_SLOTS + pi);
       pi := pi + 1;
     }
     var instrStart: int64 := self.getFuncInstrStart(funcId);
@@ -1758,9 +1671,18 @@ pub type EmitXtensa = class {
   // Public interface
   // --------------------------------------------------------------------------
 
+  // #4026: siehe IrErreichbare in src/ir.lyx -- wie EmitARM64.setLebend.
+  pub fn setLebend(buf: int64) { self.lebendBuf := buf; }
+  fn xt_lebt(funcId: int64): int64 {
+    if self.lebendBuf != 0 && peek8(self.lebendBuf + funcId) == 0 { return 0; }
+    return 1;
+  }
+
   pub fn init(irMod: int64) {
     self.xtMainOff  := 0 - 1;
-    self.wort32Merker := 0;
+    self.lebendBuf  := 0;
+    self.slotRecCur := 0;
+    self.spExtra    := 0;
     self.poolOff    := 0;
     self.poolCount  := 0;
     self.poolCap    := 0;
@@ -1893,9 +1815,7 @@ pub type EmitXtensa = class {
     // #1786: Der Literal-Pool steht ganz vorn, denn L32R liest nur
     // RUECKWAERTS. Seine Groesse muss also feststehen, bevor der erste Befehl
     // entsteht — sie wird vorher aus dem IR gezaehlt, statt sie zu schaetzen.
-    // #2239: Merker zuerst — sie brauchen eigene Pool-Eintraege.
-    self.wort32Merker := _irWort32Merker(self.ir);
-    self.bumpIdx := peek64(self.ir + 120);   // #3157: nach den Merkern ist die Zahl final
+    self.bumpIdx := peek64(self.ir + 120);
     self.poolCap := self.xt_zaehleGlobalZugriffe();
     self.poolOff := self.codeLen;
     var pz: int64 := 0;
@@ -1913,7 +1833,10 @@ pub type EmitXtensa = class {
     self.xt_emitHelpers();
     var n: int64 := self.getFuncCount();
     var i: int64 := 0;
-    while i < n { self.emitFunc(i); i := i + 1; }
+    while i < n {
+      if self.xt_lebt(i) != 0 { self.emitFunc(i); }
+      i := i + 1;
+    }
     // #1782: jetzt steht jede Funktionsadresse fest — offene Vorwaertsaufrufe
     // aufloesen.
     self.applyPatches();
@@ -1930,6 +1853,7 @@ pub type EmitXtensa = class {
       var gv: int64 := 0;
       if gBuf != 0 { gv := peek64(gBuf + gi * 8); }
       self.xt_e32(gv);
+      self.xt_e32(gv >> 32);
       gi := gi + 1;
     }
     // #3157: Bump-Block: Zaehlwort (belegte Bytes), danach der Puffer. Null-Initialisiert.
@@ -1946,7 +1870,7 @@ pub type EmitXtensa = class {
       var idx:   int64 := peek64(rec + 0);
       var bezug: int64 := peek64(rec + 8);
       var nummer: int64 := peek64(rec + 24);
-      self.xt_poke32at(self.poolOff + idx * 4, self.globDatOff + nummer * 4 - bezug);
+      self.xt_poke32at(self.poolOff + idx * 4, self.globDatOff + nummer * 8 - bezug);
       fi := fi + 1;
     }
     return self.codeLen;
@@ -1961,22 +1885,15 @@ pub type EmitXtensa = class {
     var nf:  int64 := self.getFuncCount();
     while fn2 < nf {
       var st: int64 := self.getFuncInstrStart(fn2);
-      var ct: int64 := self.getFuncInstrCount(fn2);
+      var ct: int64 := 0;
+      if self.xt_lebt(fn2) != 0 { ct := self.getFuncInstrCount(fn2); }
       var k:  int64 := 0;
       while k < ct {
         var o: int64 := self.getInstrOp(st + k);
         // #3157: `@g` braucht genau einen Pool-Eintrag (dieselbe Adressfolge).
         if o == IRO_LOAD_GLOBAL_ADDR { summe := summe + 1; }
         if o == IRO_CALL_BUILTIN && self.getInstrImmInt(st + k) == 16 { self.intToStrNoetig := 1; }
-        if o == IRO_LOAD_GLOBAL || o == IRO_STORE_GLOBAL {
-          summe := summe + 1;
-          // #2239: ein Zugriff auf ein Global mit Merker braucht einen zweiten
-          // Eintrag — dieselbe Unterscheidung wie im Zweig IRO_LOAD_GLOBAL /
-          // IRO_STORE_GLOBAL, die beiden muessen uebereinstimmen.
-          var gIdxZ: int64 := self.getInstrSrc1(st + k);
-          if o == IRO_STORE_GLOBAL { gIdxZ := self.getInstrDest(st + k); }
-          if _irWort32MerkerFuer(self.wort32Merker, gIdxZ) >= 0 { summe := summe + 1; }
-        }
+        if o == IRO_LOAD_GLOBAL || o == IRO_STORE_GLOBAL { summe := summe + 1; }
         k := k + 1;
       }
       fn2 := fn2 + 1;
