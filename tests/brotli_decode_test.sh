@@ -15,11 +15,9 @@
 #   gemeldet       — sauber als Fehler zurückgewiesen
 #   abgestürzt     — Signal
 #
-# Grün ist der Test nur, wenn nichts still falsch ist und nichts abstürzt.
-# GEMELDETE Frames sind ausdrücklich erlaubt: das statische Wörterbuch
-# (RFC 7932 §8) ist nicht umgesetzt, und ein Strom, der es braucht, MUSS als
-# Fehler zurückkommen statt geraten zu werden. Die Zahl wird ausgegeben, damit
-# sichtbar bleibt, wie groß diese Lücke ist.
+# Grün ist der Test nur, wenn jeder Referenzstrom korrekt herauskommt. Seit
+# #3923 ist auch das statische Wörterbuch (RFC 7932 §8) umgesetzt, ein
+# gemeldeter Strom ist damit ein Fehler.
 #
 # Dazu zwei Dinge, die der Frame-Zähler nicht abdeckt:
 #   * die Rundreise durch die eigene Kette (komprimieren, dann auspacken) —
@@ -114,8 +112,7 @@ for z in "$TMP"/*.br; do
   else wrong=$((wrong+1));                         echo "  STILL FALSCH $b"; fi
 done
 echo "Referenzstroeme: korrekt=$ok  still-falsch=$wrong  gemeldet=$err  abgestuerzt=$crash"
-echo "  (gemeldet = statisches Woerterbuch, RFC 7932 Abschnitt 8, nicht umgesetzt)"
-if [ "$wrong" -eq 0 ] && [ "$crash" -eq 0 ]; then
+if [ "$wrong" -eq 0 ] && [ "$crash" -eq 0 ] && [ "$err" -eq 0 ]; then
   echo "PASS Referenzstroeme"; PASS=$((PASS+1))
 else
   echo "FAIL Referenzstroeme"; FAIL=$((FAIL+1))
