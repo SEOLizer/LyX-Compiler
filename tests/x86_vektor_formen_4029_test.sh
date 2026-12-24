@@ -48,6 +48,10 @@ formen["int64sum"]  = ("", "int64", "var t: int64 := 5; " + F("t := t + a[i];") 
 formen["uint64sum"] = ("", "uint64", "var t: uint64 := 5; var i: int64 := 0; while (i < n) { %st := t + a[i]; i := i + 1; } c[0] := t;")
 for t in ("int32", "uint32"):
     formen[t + "mul"] = ("", t, F("c[i] := a[i] * b[i];"))
+for t in ("int16", "uint16", "int32", "uint32"):
+    formen[t + "mad"] = ("", t, F("c[i] := a[i] * b[i] + d[i];"))
+    formen[t + "msd"] = ("", t, F("c[i] := a[i] * b[i] - d[i];"))
+formen["int32madin"] = ("", "int32", F("c[i] := a[i] * b[i] + c[i];"))
 out = "import std.io;\n"
 main = []
 for name, (ann, t, loop) in formen.items():
@@ -63,7 +67,7 @@ for name, (ann, t, loop) in formen.items():
             else:
                 out += "    a[k] := (k * 7 - 90) as f64 * 0.1; b[k] := 1.0 / (k + 3) as f64; d[k] := (k - 17) as f64 / 7.0; c[k] := 0.5;\n"
         else:
-            out += "    a[k] := (k * 2654435761 - 90) as %s; b[k] := (k * 40503 + 0x7F7F7F7F7F7F) as %s; c[k] := 5 as %s;\n" % (t, t, t)
+            out += "    a[k] := (k * 2654435761 - 90) as %s; b[k] := (k * 40503 + 0x7F7F7F7F7F7F) as %s; c[k] := 5 as %s; d[k] := (k * 911 - 3000000000) as %s;\n" % (t, t, t, t)
         out += "    k := k + 1; }\n"
         out += "  " + (loop % sperre) + "\n"
         out += "  var h: int64 := 0; var j: int64 := 0; while (j < 40) {\n"
@@ -110,7 +114,7 @@ import sys
 z = open(sys.argv[1]).read().split("\n")
 z = [l for l in z if l]
 print(" ".join(sorted({z[i].split()[0] for i in range(0, len(z) - 1, 2) if z[i] != z[i+1]})), len(z))' "$T/x.txt")"
-  [ $rc = 0 ] && [ "$abw" = " 5986" ] && ok "Werte: 73 Formen x 41 Laengen bitgleich zur skalaren Fassung" || no "Werte" "rc=$rc $abw"
+  [ $rc = 0 ] && [ "$abw" = " 6724" ] && ok "Werte: 82 Formen x 41 Laengen bitgleich zur skalaren Fassung" || no "Werte" "rc=$rc $abw"
 else no "uebersetzt nicht" "$(grep -v '^ ' "$T/c.log" | tail -5)"; fi
 
 if "$LYXC" --std-path="$ROOT" -O2 --emit=obj "$T/e.lyx" -o "$T/e.o" > /dev/null 2>&1; then
@@ -120,7 +124,7 @@ if "$LYXC" --std-path="$ROOT" -O2 --emit=obj "$T/e.lyx" -o "$T/e.o" > /dev/null 
   for p in f32fma:mulpd f32fms:subpd f32sum:addpd f32dot:mulpd f32sdn:movhpd\|unpcklps f32down:divpd f32step:addpd \
            f64down:movhpd f64step:movhpd f64sdn:mulpd int8add:paddb uint8sub:psubb int16mul:pmullw int32add:paddd \
            uint32xor:pxor int64sub:psubq uint64add:paddq int16and:pand int8or:por glob:addpd glob:paddd bcon:mulpd bglob:mulpd \
-           int8copy:movdqu int16copy:movdqu int32copy:movdqu int64copy:movdqu int8fill:movdqu int16fill:punpcklqdq int32fill:movdqu int64fill:movdqu uint64fill:punpcklqdq int64sum:paddq uint64sum:paddq int32mul:pmuludq uint32mul:pmuludq; do
+           int8copy:movdqu int16copy:movdqu int32copy:movdqu int64copy:movdqu int8fill:movdqu int16fill:punpcklqdq int32fill:movdqu int64fill:movdqu uint64fill:punpcklqdq int64sum:paddq uint64sum:paddq int32mul:pmuludq uint32mul:pmuludq int16mad:pmullw uint16msd:psubw int32mad:pmuludq int32msd:psubd uint32mad:paddd; do
     f=${p%%:*}; i=${p#*:}
     [ "$(hat e_$f "$i")" -gt 0 ] || miss="$miss e_$f($i)"
     [ "$(hat r_$f "$i")" = 0 ] || miss="$miss r_$f($i!)"
