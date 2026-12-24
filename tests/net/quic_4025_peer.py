@@ -58,6 +58,44 @@ async def cids():
         melde("echo_danach", int(await echo(c, daten(1))))
 
 
+async def stroeme():
+    # 40 nacheinander und je 4 gleichzeitig: weit ueber die Anfangsgrenze 4.
+    async with connect("127.0.0.1", PORT, configuration=klient()) as c:
+        gut = 0
+        for k in range(10):
+            erg = await asyncio.gather(*(echo(c, daten(4 * k + j, 5000)) for j in range(4)))
+            gut += sum(erg)
+        melde("stroeme_gut", gut)
+
+
+async def abbruch():
+    # STOP_SENDING: der Server antwortet mit RESET_STREAM, der Platz wird frei.
+    from aioquic.quic.events import StreamReset
+    from aioquic.asyncio.protocol import QuicConnectionProtocol
+    resets = []
+
+    class P(QuicConnectionProtocol):
+        def quic_event_received(self, ev):
+            if isinstance(ev, StreamReset):
+                resets.append(ev.stream_id)
+            super().quic_event_received(ev)
+
+    async with connect("127.0.0.1", PORT, configuration=klient(), create_protocol=P) as c:
+        for k in range(12):
+            reader, writer = await c.create_stream()
+            sid = writer.get_extra_info("stream_id")
+            writer.write(daten(k, 5000))
+            c._quic.stop_stream(sid, 7)
+            writer.write_eof()
+            c.transmit()
+            for _ in range(200):
+                if sid in resets:
+                    break
+                await asyncio.sleep(0.02)
+        melde("resets", len(resets))
+        melde("echo_danach", int(await echo(c, daten(1))))
+
+
 async def main():
     try:
         async with asyncio.timeout(40):

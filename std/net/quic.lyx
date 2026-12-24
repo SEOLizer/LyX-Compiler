@@ -8,14 +8,15 @@
 // (tests/quic_3417_test.sh).
 //
 // Retry (Client-Seite, #3826): Token, Integritaetstag, retry_source_connection_id.
-// Eigene NEW_CONNECTION_ID; Uni- und bidirektionale Streams beider Seiten, Staukontrolle (RFC 9002),
+// Eigene NEW_CONNECTION_ID; MAX_STREAMS; Uni- und bidirektionale Streams beider
+// Seiten, Staukontrolle (RFC 9002),
 // Migration (QUICMigrate; der Server folgt einer neuen Quelladresse).
 //
 // Mehrere Verbindungen je Server-Socket: QUICListen, QUICListenerAccept,
 // QUICListenerClose; verteilt wird nach der Ziel-Verbindungs-ID.
 //
 // Nicht enthalten: Retry und 0-RTT als
-// Server, Versionsaushandlung, MAX_STREAMS, ECN,
+// Server, Versionsaushandlung, ECN,
 // Pacing, HTTP/3.
 //
 // Verwendung:
@@ -715,9 +716,9 @@ con Q_PUFFER:     int64 := 65536;   // Sende- und Empfangsring je Stream
 // werden verworfen (der Client wiederholt).
 con Q_VERB:       int64 := 64;
 con Q_STREAMS:    int64 := 20;      // Tabelle: Q_EIGEN + Q_EIGENUNI + 2 * Q_PEER
-con Q_EIGEN:      int64 := 8;       // hoechstens eigene bidirektionale Streams
-con Q_EIGENUNI:   int64 := 4;       // hoechstens eigene unidirektionale
-con Q_PEER:       int64 := 4;       // Streams der Gegenseite je Richtung (TP 8/9)
+con Q_EIGEN:      int64 := 8;       // gleichzeitig offene eigene bidirektionale Streams
+con Q_EIGENUNI:   int64 := 4;       // gleichzeitig offene eigene unidirektionale
+con Q_PEER:       int64 := 4;       // gleichzeitig offene der Gegenseite je Richtung (TP 8/9)
 con Q_GESENDET:   int64 := 128;     // Eintraege der Tabelle unbestaetigter Pakete
 con Q_DATAGRAMM:  int64 := 1200;
 con Q_STUECK:     int64 := 1100;    // Nutzdaten je CRYPTO-/STREAM-Frame
@@ -770,6 +771,10 @@ type QS = class {
   rxBuf: int64; rxDa: int64; rxGelesen: int64; rxEnde: int64; rxMax: int64; rxFinal: int64;
   reset: int64;
   dir: int64;          // 0 bidirektional, 1 nur senden (eigen uni), 2 nur lesen
+  // id == -1: Platz frei. gemeldet: von QUICAcceptStream herausgegeben.
+  gemeldet: int64;
+  abbruch: int64;      // Code eines STOP_SENDING, -1 = keines; dann geht RESET_STREAM
+  abbruchBest: int64;
 };
 
 // Server-Socket mit seinen Verbindungen; der Verteiler ordnet Datagramme nach
@@ -820,7 +825,8 @@ type QV = class {
   rolle: int64;        // 0 Client, 1 Server (unteres Bit der Stream-ID)
   nBidi: int64; nUni: int64;   // eigene Streams
   peerN: int64; uniN: int64;   // Streams der Gegenseite: bidi, uni
-  angenommen: int64;   // Tabellenplatz, ab dem QUICAcceptStream sucht
+  maxBidiHier: int64; maxUniHier: int64;   // unsere Grenze fuer ihre Streams
+  maxBidiNeu: int64; maxUniNeu: int64;     // MAX_STREAMS steht aus
   rxSumme: int64; rxGelesen: int64; rxMaxData: int64; fensterNeu: int64;
   zuletzt: int64; idleMs: int64; empfangenUm: int64;
   // RFC 9002
@@ -1305,7 +1311,7 @@ fn _qFenster(v: QV) {
   var i: int64 := 0;
   while (i < v.sN) {
     var s: QS := _qStream(v, i);
-    if (s.dir != 1) {
+    if (s.id >= 0 && s.dir != 1) {
       s.rxMax := s.rxGelesen + Q_PUFFER;
       poke8(f + p, QUIC_FRAME_MAX_STREAM_DATA); p += 1;
       p += QUICWriteVarint(f, p, s.id);
@@ -1373,6 +1379,7 @@ fn _qSpuelen(v: QV) {
     }
   }
   _qCidsAusgeben(v);
+  _qStroeme(v);
   _qFenster(v);
   l := 0;
   while (l < 3) {
@@ -1407,6 +1414,8 @@ fn _qNochmal(v: QV, i: int64) {
     }
     return;
   }
+  if (art == 7) { _qStreamGrenze(v, off); return; }
+  if (art == 8) { _qReset(v, si); return; }
   if (art != 2) { panic("QUIC: unbekannte Wiederholungsart"); }
   if (art == 2) {
     var s: QS := _qStream(v, si);
@@ -1777,6 +1786,7 @@ fn _qBestaetigt(v: QV, raum: int64, unten: int64, oben: int64) {
           if (v.cwnd < v.ssthresh) { v.cwnd := v.cwnd + by; }
           else { v.cwnd := v.cwnd + (Q_DATAGRAMM * by) / v.cwnd; }
         }
+        if (peek64(e + 24) == 8) { _qStream(v, peek64(e + 48)).abbruchBest := 1; }
         if (peek64(e + 24) == 2) {
           var s: QS := _qStream(v, peek64(e + 48));
           var o: int64 := peek64(e + 32);
@@ -1877,15 +1887,24 @@ fn _qCryptoLesen(v: QV, ebene: int64, b: int64, ende: int64, pos: int64): bool {
 
 // Tabellenplatz zur Stream-ID. Streams der Gegenseite entstehen beim ersten
 // Rahmen, samt allen mit kleinerer Nummer (RFC 9000 3.2). -1: eigene ID, die
-// wir nie geoeffnet haben (STREAM_STATE_ERROR); -2: ueber unserer Grenze.
+// wir nie geoeffnet haben (STREAM_STATE_ERROR); -2: ueber unserer Grenze; -3:
+// schon abgeschlossen (verspaetete Wiederholung, der Rahmen wird ueberlesen).
 fn _qSuche(v: QV, id: int64): int64 {
   var i: int64 := 0;
   while (i < v.sN) { if (_qStream(v, i).id == id) { return i; } i += 1; }
-  if ((id & 1) == v.rolle) { return 0 - 1; }
   var uni: bool := (id & 2) != 0;
-  if ((id >> 2) >= Q_PEER) { return 0 - 2; }
+  if ((id & 1) == v.rolle) {
+    var eigene: int64 := v.nBidi;
+    if (uni) { eigene := v.nUni; }
+    if ((id >> 2) < eigene) { return 0 - 3; }
+    return 0 - 1;
+  }
+  var grenze: int64 := v.maxBidiHier;
+  if (uni) { grenze := v.maxUniHier; }
+  if ((id >> 2) >= grenze) { return 0 - 2; }
   var hat: int64 := v.peerN;
   if (uni) { hat := v.uniN; }
+  if ((id >> 2) < hat) { return 0 - 3; }
   var k: int64 := 0 - 1;
   var dir: int64 := 0;
   if (uni) { dir := 2; }
@@ -1910,6 +1929,7 @@ fn _qStreamLesen(v: QV, typ: int64, b: int64, ende: int64, pos: int64): int64 {
   poke64(pos, peek64(pos) + n);
   var i: int64 := _qSuche(v, id);
   if (i == 0 - 2) { return QUIC_ERR_STREAM_LIMIT_ERROR; }
+  if (i == 0 - 3) { return 0; }
   if (i < 0) { return QUIC_ERR_STREAM_STATE_ERROR; }
   var s: QS := _qStream(v, i);
   if (s.dir == 1) { return QUIC_ERR_STREAM_STATE_ERROR; }
@@ -1960,8 +1980,21 @@ fn _qRahmen(v: QV, ebene: int64, b: int64, ende: int64) {
       gut := id4 >= 0 && c4 >= 0 && f4 >= 0;
       if (gut) {
         var i4: int64 := _qSuche(v, id4);
-        if (i4 < 0 || _qStream(v, i4).dir == 1) { _qProtokoll(v, QUIC_ERR_STREAM_STATE_ERROR); return; }
-        _qStream(v, i4).reset := 1;
+        if (i4 != 0 - 3) {
+          if (i4 == 0 - 2) { _qProtokoll(v, QUIC_ERR_STREAM_LIMIT_ERROR); return; }
+          if (i4 < 0 || _qStream(v, i4).dir == 1) { _qProtokoll(v, QUIC_ERR_STREAM_STATE_ERROR); return; }
+          var s4: QS := _qStream(v, i4);
+          if (f4 < s4.rxEnde || (s4.rxFinal >= 0 && f4 != s4.rxFinal)) { _qProtokoll(v, QUIC_ERR_FINAL_SIZE_ERROR); return; }
+          if (f4 > s4.rxMax) { _qProtokoll(v, QUIC_ERR_FLOW_CONTROL_ERROR); return; }
+          if (s4.reset == 0) {
+            // Die Endgroesse zaehlt zur Verbindungsgrenze; gelesen wird sie nie.
+            v.rxSumme := v.rxSumme + (f4 - s4.rxEnde);
+            v.rxGelesen := v.rxGelesen + (f4 - s4.rxGelesen);
+            v.fensterNeu := 1;
+            if (v.rxSumme > v.rxMaxData) { _qProtokoll(v, QUIC_ERR_FLOW_CONTROL_ERROR); return; }
+          }
+          s4.rxEnde := f4; s4.rxFinal := f4; s4.reset := 1;
+        }
       }
     } else if (typ == 5) {                       // STOP_SENDING
       var id5: int64 := _qLies(b, ende, @pos);
@@ -1969,9 +2002,15 @@ fn _qRahmen(v: QV, ebene: int64, b: int64, ende: int64) {
       gut := id5 >= 0 && c5 >= 0;
       if (gut) {
         var i5: int64 := _qSuche(v, id5);
-        if (i5 < 0 || _qStream(v, i5).dir == 2) { _qProtokoll(v, QUIC_ERR_STREAM_STATE_ERROR); return; }
-        var s5: QS := _qStream(v, i5);
-        s5.finSoll := 0; s5.txLen := s5.txSent;
+        if (i5 != 0 - 3) {
+          if (i5 == 0 - 2) { _qProtokoll(v, QUIC_ERR_STREAM_LIMIT_ERROR); return; }
+          if (i5 < 0 || _qStream(v, i5).dir == 2) { _qProtokoll(v, QUIC_ERR_STREAM_STATE_ERROR); return; }
+          var s5: QS := _qStream(v, i5);
+          if (s5.abbruch < 0 && s5.finBest == 0) {
+            s5.finSoll := 0; s5.txLen := s5.txSent; s5.abbruch := c5;
+            _qReset(v, i5);
+          }
+        }
       }
     } else if (typ == 6) {
       if (!_qCryptoLesen(v, ebene, b, ende, @pos)) { _qProtokoll(v, QUIC_ERR_CRYPTO_BUFFER_EXCEEDED); return; }
@@ -1994,9 +2033,12 @@ fn _qRahmen(v: QV, ebene: int64, b: int64, ende: int64) {
       gut := id11 >= 0 && m11 >= 0;
       if (gut) {
         var i11: int64 := _qSuche(v, id11);
-        if (i11 < 0 || _qStream(v, i11).dir == 2) { _qProtokoll(v, QUIC_ERR_STREAM_STATE_ERROR); return; }
-        var s11: QS := _qStream(v, i11);
-        if (m11 > s11.maxData) { s11.maxData := m11; }
+        if (i11 != 0 - 3) {
+          if (i11 == 0 - 2) { _qProtokoll(v, QUIC_ERR_STREAM_LIMIT_ERROR); return; }
+          if (i11 < 0 || _qStream(v, i11).dir == 2) { _qProtokoll(v, QUIC_ERR_STREAM_STATE_ERROR); return; }
+          var s11: QS := _qStream(v, i11);
+          if (m11 > s11.maxData) { s11.maxData := m11; }
+        }
       }
     } else if (typ == $12 || typ == $13) {
       var ms: int64 := _qLies(b, ende, @pos);
@@ -2448,17 +2490,85 @@ fn _qlRaeumen(q: QL) {
 // ── Aufbau und Abbau ───────────────────────────────────────────────────────
 
 fn _qStreamAnlegen(v: QV, id: int64, dir: int64): int64 {
-  if (v.sN >= Q_STREAMS) { return 0 - 1; }
-  var s: QS := new QS();
+  var k: int64 := 0;
+  while (k < v.sN && _qStream(v, k).id >= 0) { k += 1; }
+  var s: QS;
+  if (k < v.sN) { s := _qStream(v, k); }
+  else {
+    if (v.sN >= Q_STREAMS) { return 0 - 1; }
+    s := new QS();
+    s.txBuf := _qNull(Q_PUFFER); s.txBest := _qNull(Q_PUFFER);
+    s.rxBuf := _qNull(Q_PUFFER); s.rxDa := _qNull(Q_PUFFER);
+    poke64(v.s0 + v.sN * 8, s as int64);
+    v.sN := v.sN + 1;
+  }
   s.id := id; s.dir := dir;
-  s.txBuf := _qNull(Q_PUFFER); s.txBest := _qNull(Q_PUFFER); s.txAck := 0; s.txLen := 0; s.txSent := 0;
+  s.txAck := 0; s.txLen := 0; s.txSent := 0;
   s.finSoll := 0; s.finWeg := 0; s.finBest := 0;
   s.maxData := _qSendeGrenze(v, id);
-  s.rxBuf := _qNull(Q_PUFFER); s.rxDa := _qNull(Q_PUFFER); s.rxGelesen := 0; s.rxEnde := 0;
+  s.rxGelesen := 0; s.rxEnde := 0;
   s.rxMax := Q_PUFFER; s.rxFinal := 0 - 1; s.reset := 0;
-  poke64(v.s0 + v.sN * 8, s as int64);
-  v.sN := v.sN + 1;
-  return v.sN - 1;
+  s.gemeldet := 0; s.abbruch := 0 - 1; s.abbruchBest := 0;
+  return k;
+}
+
+// Platz freigeben, sobald beide Richtungen erledigt sind: gesendet samt FIN
+// bestaetigt (bzw. RESET_STREAM bestaetigt), gelesen bis zum Ende oder
+// abgebrochen. Fuer Streams der Gegenseite steigt damit MAX_STREAMS (4.6).
+fn _qStreamFrei(v: QV, k: int64) {
+  var s: QS := _qStream(v, k);
+  if (s.id < 0) { return; }
+  var gesendet: bool := s.dir == 2 || (s.finBest == 1 && s.txAck == s.txLen) || s.abbruchBest == 1;
+  var gelesen: bool := s.dir == 1 || s.reset == 1 || (s.rxFinal >= 0 && s.rxGelesen == s.rxFinal);
+  if (!gesendet || !gelesen) { return; }
+  // Ein nie abgeholter Stream der Gegenseite wartet auf QUICAcceptStream.
+  if ((s.id & 1) != v.rolle && s.gemeldet == 0) { return; }
+  var i: int64 := 0;
+  while (i < Q_GESENDET) {
+    var e: int64 := _qEintrag(v, i);
+    if (peek64(e) != 0 && peek64(e + 48) == k && (peek64(e + 24) == 2 || peek64(e + 24) == 8)) { _qLoesen(v, e); }
+    i += 1;
+  }
+  i := 0;
+  while (i < Q_PUFFER) { poke8(s.rxDa + i, 0); poke8(s.txBest + i, 0); i += 1; }
+  if ((s.id & 1) != v.rolle) {
+    if ((s.id & 2) != 0) { v.maxUniHier := v.maxUniHier + 1; v.maxUniNeu := 1; }
+    else { v.maxBidiHier := v.maxBidiHier + 1; v.maxBidiNeu := 1; }
+  }
+  s.id := 0 - 1; s.dir := 0;
+  s.txLen := 0; s.txSent := 0; s.finSoll := 0;
+}
+
+// MAX_STREAMS (19.11), bis zur Bestaetigung wiederholt.
+fn _qStreamGrenze(v: QV, uni: int64) {
+  var f: int64 := v.rahmen;
+  var wert: int64 := v.maxBidiHier;
+  if (uni == 1) { wert := v.maxUniHier; }
+  poke8(f, QUIC_FRAME_MAX_STREAMS_BIDI + uni);
+  var p: int64 := 1 + QUICWriteVarint(f, 1, wert);
+  var pn: int64 := _qSende(v, 2, f, p);
+  if (pn >= 0) { _qMerke(v, 2, pn, 7, uni, 0, 0, 0); }
+}
+
+// RESET_STREAM als Antwort auf STOP_SENDING (3.5), Endgroesse = Gesendetes.
+fn _qReset(v: QV, k: int64) {
+  var s: QS := _qStream(v, k);
+  var f: int64 := v.rahmen;
+  poke8(f, QUIC_FRAME_RESET_STREAM);
+  var p: int64 := 1 + QUICWriteVarint(f, 1, s.id);
+  p += QUICWriteVarint(f, p, s.abbruch);
+  p += QUICWriteVarint(f, p, s.txSent);
+  var pn: int64 := _qSende(v, 2, f, p);
+  if (pn >= 0) { _qMerke(v, 2, pn, 8, 0, 0, k, 0); }
+}
+
+// Erledigte Plaetze raeumen und neue Grenzen melden.
+fn _qStroeme(v: QV) {
+  if (v.tlsFertig == 0 || v.zu == 1) { return; }
+  var i: int64 := 0;
+  while (i < v.sN) { _qStreamFrei(v, i); i += 1; }
+  if (v.maxBidiNeu == 1) { v.maxBidiNeu := 0; _qStreamGrenze(v, 0); }
+  if (v.maxUniNeu == 1) { v.maxUniNeu := 0; _qStreamGrenze(v, 1); }
 }
 
 // Eigener Stream; dir 0 bidirektional, 1 unidirektional.
@@ -2467,7 +2577,15 @@ fn _qStreamNeu(v: QV, dir: int64): int64 {
   var max: int64 := v.maxStreamsPeer;
   var grenze: int64 := Q_EIGEN;
   if (dir == 1) { n := v.nUni; max := v.maxUniPeer; grenze := Q_EIGENUNI; }
-  if (n >= grenze || n >= max) { return 0 - 1; }
+  _qStroeme(v);
+  var offen: int64 := 0;
+  var i: int64 := 0;
+  while (i < v.sN) {
+    var s: QS := _qStream(v, i);
+    if (s.id >= 0 && (s.id & 1) == v.rolle && ((s.id >> 1) & 1) == dir) { offen += 1; }
+    i += 1;
+  }
+  if (offen >= grenze || n >= max) { return 0 - 1; }
   var k: int64 := _qStreamAnlegen(v, n * 4 + v.rolle + dir * 2, dir);
   if (k < 0) { return k; }
   if (dir == 1) { v.nUni := n + 1; } else { v.nBidi := n + 1; }
@@ -2504,7 +2622,7 @@ fn _qNeu(ip: int64, port: int64, cfg: int64, rolle: int64, odcid: int64, olen: i
   v.maxUniPeer := 0; v.maxSdUniPeer := 0; v.maxSdLokalPeer := 0;
   v.rolle := rolle;
   v.validiert := 1 - rolle; v.rxByte := 0; v.txByte := 0; v.vonIp := ip; v.vonPort := port;
-  v.altIp := ip; v.altPort := port; v.frageUm := 0; v.frageZahl := 0; v.nBidi := 0; v.nUni := 0; v.peerN := 0; v.uniN := 0; v.angenommen := 0;
+  v.altIp := ip; v.altPort := port; v.frageUm := 0; v.frageZahl := 0; v.nBidi := 0; v.nUni := 0; v.peerN := 0; v.uniN := 0; v.maxBidiHier := Q_PEER; v.maxUniHier := Q_PEER; v.maxBidiNeu := 0; v.maxUniNeu := 0;
   v.rxSumme := 0; v.rxGelesen := 0; v.rxMaxData := Q_MAXDATEN; v.fensterNeu := 0;
   v.zuletzt := NowMs();
   v.cwnd := Q_FENSTER0; v.imFlug := 0; v.ssthresh := $7FFFFFFFFFFF; v.erholungAb := 0;
@@ -2812,7 +2930,7 @@ fn _qStreamGriff(conn: QUICConn, si: int64): QUICStream {
   return stream;
 }
 
-// Neuer bidirektionaler Stream (hoechstens 8 eigene je Verbindung).
+// Neuer bidirektionaler Stream (hoechstens 8 eigene gleichzeitig).
 // state == 0: abgewiesen.
 pub fn QUICOpenStream(ref conn: QUICConn): QUICStream {
   if (conn.connected == 0) { return _qStreamLeer(); }
@@ -2830,18 +2948,25 @@ pub fn QUICOpenUniStream(ref conn: QUICConn): QUICStream {
 }
 
 // Naechster von der Gegenseite geoeffneter Stream (streamId & 2: nur Lesen).
-// Wartet hoechstens `ms`; state == 0: keiner da.
-// shortcut: je Richtung hoechstens 4 ueber die Lebensdauer (kein MAX_STREAMS);
-// wer HTTP/3-Anfragestroeme will, muss Plaetze freigeben und MAX_STREAMS senden.
+// Wartet hoechstens `ms`; state == 0: keiner da. Gleichzeitig offen sind je
+// Richtung hoechstens 4; fertig gelesene und beantwortete Streams geben ihren
+// Platz frei (MAX_STREAMS).
 pub fn QUICAcceptStream(conn: QUICConn, ms: int64): QUICStream {
   if (conn.connected == 0) { return _qStreamLeer(); }
   var v: QV := _qvon(conn.h);
   var bis: int64 := NowMs() + ms;
   while (true) {
-    while (v.angenommen < v.sN) {
-      var k: int64 := v.angenommen;
-      v.angenommen := k + 1;
-      if ((_qStream(v, k).id & 1) != v.rolle) { return _qStreamGriff(conn, k); }
+    var k: int64 := 0 - 1;
+    var i: int64 := 0;
+    while (i < v.sN) {
+      var s: QS := _qStream(v, i);
+      if (s.id >= 0 && s.gemeldet == 0 && (s.id & 1) != v.rolle
+          && (k < 0 || s.id < _qStream(v, k).id)) { k := i; }
+      i += 1;
+    }
+    if (k >= 0) {
+      _qStream(v, k).gemeldet := 1;
+      return _qStreamGriff(conn, k);
     }
     if (v.zu == 1 || NowMs() >= bis) { break; }
     _qPumpe(v, 10);
@@ -2851,7 +2976,7 @@ pub fn QUICAcceptStream(conn: QUICConn, ms: int64): QUICStream {
 
 // Griff auf Stream 0 einer mit QUICConnectFrueh aufgebauten Verbindung.
 pub fn QUICFruehStream(conn: QUICConn): QUICStream {
-  if (conn.connected == 0 || _qvon(conn.h).sN < 1) { return _qStreamLeer(); }
+  if (conn.connected == 0 || _qvon(conn.h).sN < 1 || _qStream(_qvon(conn.h), 0).id != 0) { return _qStreamLeer(); }
   return _qStreamGriff(conn, 0);
 }
 
@@ -2861,11 +2986,11 @@ pub fn QUICStreamWrite(ref stream: QUICStream, data: int64, len: int64): int64 {
   if (stream.state == 0) { return 0 - 1; }
   var v: QV := _qvon(stream.h);
   var s: QS := _qStream(v, stream.index);
-  if (s.finSoll == 1 || s.dir == 2) { return 0 - 1; }
+  if (s.id != stream.streamId || s.finSoll == 1 || s.dir == 2 || s.abbruch >= 0) { return 0 - 1; }
   var pos: int64 := 0;
   var bis: int64 := NowMs() + v.idleMs;
   while (pos < len) {
-    if (v.zu == 1 || NowMs() > bis) { return 0 - 1; }
+    if (v.zu == 1 || NowMs() > bis || s.id != stream.streamId || s.abbruch >= 0) { return 0 - 1; }
     var n: int64 := Q_PUFFER - (s.txLen - s.txAck);
     if (n > len - pos) { n := len - pos; }
     if (n > 0) { _qPuffern(v, stream.index, data + pos, n); pos += n; _qSpuelen(v); }
@@ -2874,7 +2999,7 @@ pub fn QUICStreamWrite(ref stream: QUICStream, data: int64, len: int64): int64 {
   _qPumpe(v, 0);
   // Wie ohne Staukontrolle: bei Rueckkehr ist alles auf dem Draht, was die
   // Flusskontrolle erlaubt -- sonst verwirft ein sofortiges Disconnect den Rest.
-  while (s.txSent < s.txLen && v.voll == 1 && v.zu == 0 && NowMs() < bis) { _qPumpe(v, 10); }
+  while (s.id == stream.streamId && s.txSent < s.txLen && v.voll == 1 && v.zu == 0 && NowMs() < bis) { _qPumpe(v, 10); }
   return len;
 }
 
@@ -2885,9 +3010,12 @@ pub fn QUICStreamRead(stream: QUICStream, buf: int64, bufsize: int64): int64 {
   if (stream.state == 0) { return 0 - 1; }
   var v: QV := _qvon(stream.h);
   var s: QS := _qStream(v, stream.index);
+  // Platz schon neu belegt oder frei: der Stream war zu Ende gelesen.
+  if (s.id != stream.streamId) { return 0 - 2; }
   if (s.dir == 1) { return 0 - 1; }
   var runde: int64 := 0;
   while (runde < 2) {
+    if (s.id != stream.streamId) { return 0 - 2; }
     var n: int64 := 0;
     while (n < bufsize && peek8(s.rxDa + ((s.rxGelesen + n) & (Q_PUFFER - 1))) != 0 && s.rxGelesen + n < s.rxEnde) {
       poke8(buf + n, peek8(s.rxBuf + ((s.rxGelesen + n) & (Q_PUFFER - 1))));
@@ -2897,6 +3025,7 @@ pub fn QUICStreamRead(stream: QUICStream, buf: int64, bufsize: int64): int64 {
     if (n > 0) {
       s.rxGelesen := s.rxGelesen + n;
       v.rxGelesen := v.rxGelesen + n;
+      if (s.rxGelesen == s.rxFinal) { _qStroeme(v); }
       if (s.rxMax - s.rxGelesen < Q_PUFFER / 2 || v.rxMaxData - v.rxGelesen < Q_MAXDATEN / 2) {
         v.fensterNeu := 1;
         _qSpuelen(v);
@@ -2916,7 +3045,7 @@ pub fn QUICStreamRead(stream: QUICStream, buf: int64, bufsize: int64): int64 {
 pub fn QUICCloseStream(stream: QUICStream) {
   if (stream.state == 0) { return; }
   var v: QV := _qvon(stream.h);
-  if (_qStream(v, stream.index).dir == 2) { return; }
+  if (_qStream(v, stream.index).id != stream.streamId || _qStream(v, stream.index).dir == 2) { return; }
   _qStream(v, stream.index).finSoll := 1;
   _qSpuelen(v);
 }

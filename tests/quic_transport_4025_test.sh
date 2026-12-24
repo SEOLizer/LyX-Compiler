@@ -29,8 +29,11 @@ PORT=$((20000 + RANDOM % 20000))
 
 server() { PORT=$((PORT+1)); : >"$TMP/s"; ( ulimit -v 4000000; timeout 60 "$TMP/p" s "$PORT" "$TMP" "$NOW" "$1" ) >"$TMP/s" 2>&1 & SRV=$!
   for _ in $(seq 50); do grep -q bereit "$TMP/s" 2>/dev/null && break; sleep 0.1; done; sleep 0.2; }
-lyxclient() { ( ulimit -v 4000000; timeout 60 "$TMP/p" c "$PORT" "$TMP" "$NOW" "$1" ) >"$TMP/c" 2>&1; }
+lyxclient() { ( ulimit -v 4000000; timeout 60 "$TMP/p" c "${2:-$PORT}" "$TMP" "$NOW" "$1" ) >"$TMP/c" 2>&1; }
 peer() { timeout 60 "$PY" -u "$ROOT/tests/net/quic_4025_peer.py" "$TMP" "$PORT" "$1" >"$TMP/c" 2>&1; }
+# proxy <modus>: Zwischenstation vor den laufenden Server; VPORT ist ihr Port.
+proxy() { : >"$TMP/x"; python3 -u "$ROOT/tests/net/quic_4025_proxy.py" "$PORT" "$1" >"$TMP/x" 2>&1 & PX=$!
+  VPORT=""; for _ in $(seq 50); do VPORT="$(sed -n 's/^PORT //p' "$TMP/x")"; [ -n "$VPORT" ] && break; sleep 0.1; done; }
 hat() { grep -q -- "$2" "$1" && ok "$3" || no "$3" "$(grep -v verworfen "$1" | tail -8 | tr '\n' ' ')"; }
 nz() { grep -c -- "$2" "$1"; }
 
@@ -59,5 +62,24 @@ if [ $AIO = 1 ]; then
   hat "$TMP/c" "^vorrat_danach 3$" "CIDs: zurueckgegebene IDs werden ersetzt"
   hat "$TMP/c" "^echo_danach 1" "CIDs: Verbindung laeuft danach bitgleich"
 fi
+
+# ── MAX_STREAMS ──
+server stroeme; lyxclient stroeme; wait $SRV
+hat "$TMP/c" "^stroeme_gut=100" "MAX_STREAMS: 100 bidirektionale Streams nacheinander bitgleich (Grenze 4)"
+hat "$TMP/c" "^uni_gut=30" "MAX_STREAMS: 30 unidirektionale Streams (Grenze 4)"
+hat "$TMP/s" "^uni=30" "MAX_STREAMS: Server hat alle 30 gelesen"
+hat "$TMP/c" "^rc_ende=-1" "MAX_STREAMS: keine Verletzung gemeldet"
+if [ $AIO = 1 ]; then
+  server stroeme; peer stroeme; wait $SRV
+  hat "$TMP/c" "^stroeme_gut 40" "MAX_STREAMS: aioquic oeffnet 40 Streams, je vier gleichzeitig"
+  server stroeme; peer abbruch; wait $SRV
+  hat "$TMP/c" "^resets 12" "STOP_SENDING: jeder mit RESET_STREAM beantwortet, Platz frei"
+  hat "$TMP/c" "^echo_danach 1" "STOP_SENDING: Verbindung laeuft danach"
+fi
+
+server stroeme; proxy verlust; lyxclient stroeme "$VPORT"; wait $SRV; kill $PX 2>/dev/null
+hat "$TMP/x" "^verworfen" "Verlust: die Zwischenstation hat wirklich verworfen"
+hat "$TMP/c" "^stroeme_gut=100" "Verlust: MAX_STREAMS wird wiederholt, 100 Streams bitgleich"
+hat "$TMP/c" "^uni_gut=30" "Verlust: 30 unidirektionale Streams"
 
 echo "--- $PASS PASS, $FAIL FAIL"; [ "$FAIL" -eq 0 ]
