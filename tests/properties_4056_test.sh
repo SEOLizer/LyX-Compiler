@@ -6,6 +6,7 @@
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
+. "$ROOT/tests/lib/qemu.sh"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); }
@@ -117,8 +118,8 @@ WANT_LOKAL="6 15 5 3 1 115 15 4 10 9 15 4 "
 
 lauf() { # name ziel std-wurzel quelle soll
   local q=""
-  case "$2" in arm64) q=qemu-aarch64 ;; riscv64) q=qemu-riscv64 ;; esac
-  if [ -n "$q" ] && ! command -v "$q" >/dev/null 2>&1; then echo "SKIP $1: $q fehlt"; return; fi
+  case "$2" in arm64) q="$QEMU_ARM64" ;; riscv64) q="$QEMU_RISCV64" ;; esac
+  if [ "$2" != x86 ] && [ -z "$q" ]; then echo "SKIP $1: qemu fuer $2 fehlt"; return; fi
   if ! (cd "$(dirname "$4")" && "$LYXC" --std-path="$3" ${q:+--target=$2} "$4" -o "$TMP/bin") >"$TMP/log" 2>&1; then
     nok "$1: uebersetzen"; grep -m3 -i error "$TMP/log"; return
   fi
