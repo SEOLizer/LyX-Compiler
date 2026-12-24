@@ -55,13 +55,21 @@ pub fn BitWriteBit(output: pchar, pos: int64, bit: int64): int64 {
     return pos + 1;
 }
 
-// Write multiple bits (LSB first)
+// Write multiple bits (LSB first), byteweise. #3563 gilt auch hier: die Bits
+// werden gesetzt ODER geloescht.
 pub fn BitWriteBits(output: pchar, pos: int64, value: int64, num_bits: int64): int64 {
-    var i: int64 := 0;
-    while (i < num_bits) {
-        var bit: int64 := (value >> i) & 1;
-        pos := BitWriteBit(output, pos, bit);
-        i += 1;
+    var o: int64 := output as int64;
+    while (num_bits > 0) {
+        var ab: int64 := pos & 7;
+        var k: int64 := 8 - ab;
+        if (k > num_bits) { k := num_bits; }
+        var maske: int64 := (1 << k) - 1;
+        var b: int64 := peek8(o + (pos >> 3));
+        b := (b & (255 - (maske << ab))) | ((value & maske) << ab);
+        poke8(o + (pos >> 3), b);
+        value := value >> k;
+        num_bits := num_bits - k;
+        pos := pos + k;
     }
     return pos;
 }
@@ -249,66 +257,6 @@ pub fn GetFixedDistCode(dist: int64): int64 {
 // DEFLATE Compress with LZ77 (Fixed Huffman)
 // ============================================================================
 
-// Encode a literal/length symbol with fixed Huffman (RFC 1951 §3.2.6).
-// Codes are bit-reversed before writing because DEFLATE packs LSB-first
-// but Huffman codes are defined MSB-first.
-fn EncodeLitLen(output: pchar, bit_pos: int64, symbol: int64): int64 {
-    var code: int64 := 0;
-    var bits: int64 := 0;
-    if (symbol <= 143) {
-        code := symbol + 48;        // codes 48..191 (8-bit)
-        bits := 8;
-    } else if (symbol <= 255) {
-        code := symbol - 144 + 400; // codes 400..511 (9-bit)
-        bits := 9;
-    } else if (symbol <= 279) {
-        code := symbol - 256;        // codes 0..23 (7-bit)
-        bits := 7;
-    } else {
-        code := symbol - 280 + 192;  // codes 192..199 (8-bit)
-        bits := 8;
-    }
-    return BitWriteBits(output, bit_pos, bitRev(code, bits), bits);
-}
-
-// Encode a distance code (RFC 1951 §3.2.5, Table 2).
-// In fixed DEFLATE, all distance codes are exactly 5 bits (codes 0-29),
-// bit-reversed before LSB-first emission. Extra bits are written separately.
-fn EncodeDist(output: pchar, bit_pos: int64, dist: int64): int64 {
-    var code: int64 := 0;
-    if (dist == 1) { code := 0; }
-    else if (dist == 2) { code := 1; }
-    else if (dist == 3) { code := 2; }
-    else if (dist == 4) { code := 3; }
-    else if (dist <= 6) { code := 4; }
-    else if (dist <= 8) { code := 5; }
-    else if (dist <= 12) { code := 6; }
-    else if (dist <= 16) { code := 7; }
-    else if (dist <= 24) { code := 8; }
-    else if (dist <= 32) { code := 9; }
-    else if (dist <= 48) { code := 10; }
-    else if (dist <= 64) { code := 11; }
-    else if (dist <= 96) { code := 12; }
-    else if (dist <= 128) { code := 13; }
-    else if (dist <= 192) { code := 14; }
-    else if (dist <= 256) { code := 15; }
-    else if (dist <= 384) { code := 16; }
-    else if (dist <= 512) { code := 17; }
-    else if (dist <= 768) { code := 18; }
-    else if (dist <= 1024) { code := 19; }
-    else if (dist <= 1536) { code := 20; }
-    else if (dist <= 2048) { code := 21; }
-    else if (dist <= 3072) { code := 22; }
-    else if (dist <= 4096) { code := 23; }
-    else if (dist <= 6144) { code := 24; }
-    else if (dist <= 8192) { code := 25; }
-    else if (dist <= 12288) { code := 26; }
-    else if (dist <= 16384) { code := 27; }
-    else if (dist <= 24576) { code := 28; }
-    else { code := 29; }
-    return BitWriteBits(output, bit_pos, bitRev(code, 5), 5);
-}
-
 // Get length code for LZ77 length (RFC 1951 §3.2.5, Table 1).
 fn GetLengthCode(len: int64): int64 {
     if (len == 3)  { return 257; }
@@ -349,161 +297,457 @@ fn _deflateLeer(output: pchar): int64 {
     return 2;
 }
 
-// Compress using LZ77 with fixed Huffman
-// Greedy LZ77 mit fixed Huffman (RFC 1951, BTYPE=01) — die EINZIGE
-// DEFLATE-Kompression der stdlib.
+// ---------------------------------------------------------------------------
+// DEFLATE-Kompression (RFC 1951) — die EINZIGE der stdlib (#1071, #3995).
 //
-// #1071: Die Vorgaengerfassung hatte zwei Defekte, die erst der direkte
-// Vergleich mit der zweiten, unabhaengigen Implementierung in
-// std/pdf/compress.lyx zutage foerderte:
-//
-//  1. Sie schrieb je 32768 Byte einen NEUEN Blockkopf, setzte das
-//     End-of-Block-Symbol 256 aber nur EINMAL ganz am Schluss. Ein Strom mit
-//     mehr als 32768 Byte Eingabe war damit ungueltig — jeder fremde Inflater
-//     bricht ab. Gemeldet wurde nichts: die Funktion lieferte eine plausible
-//     Bytezahl. Betroffen waren std/gzip.lyx und der ZIP-Writer.
-//  2. Die Suche verglich jede Position mit JEDER frueheren im Fenster, war
-//     also quadratisch: 20 kB Zufallsdaten brauchten 6,8 Sekunden statt 0,01.
-//
-// Jetzt: EIN Block ueber die gesamte Eingabe (RFC 1951 kennt keine
-// Blockgroessenschranke, die 32 KB sind das FENSTER) und eine Hashtabelle
-// ueber drei Bytes. Der Rumpf stammt aus std/pdf/compress.lyx, wo er sich
-// bewaehrt hatte; jene Datei ruft jetzt hierher.
+// LZ77 ueber Hashketten (Suchtiefe und lazy matching nach Level), je Block das
+// Kleinste aus stored, fixed und dynamic. Ein Block endet nach _DEF_TOKENS
+// Token oder bevor er 65535 Byte uebersteigt; damit bleibt jeder Block stored
+// darstellbar und ZlibCompressBound gilt.
+// ---------------------------------------------------------------------------
+con _DEF_TOKENS: int64 := 16384;
+
+// Codelaengen eines Huffman-Codes fuer freq[0..n-1] (32-Bit-Worte), hoechstens
+// `grenze` Bit. Mindestens zwei Symbole bekommen einen Code, damit der Code
+// vollstaendig ist. Zu tiefe Baeume: Haeufigkeiten halbieren und neu bauen.
+fn _defLens(freq: int64, n: int64, grenze: int64, lens: int64): void {
+    var used: int64 := 0;
+    var i: int64 := 0;
+    while (i < n) { if (peek32(freq + i * 4) > 0) { used += 1; } i += 1; }
+    i := 0;
+    while (used < 2) {
+        if (peek32(freq + i * 4) == 0) { poke32(freq + i * 4, 1); used += 1; }
+        i += 1;
+    }
+    var w: int64 := alloc(n * 2 * 8);
+    var par: int64 := alloc(n * 2 * 8);
+    var fertig: bool := false;
+    while (!fertig) {
+        i := 0;
+        while (i < n) {
+            poke64(w + i * 8, peek32(freq + i * 4));
+            poke64(par + i * 8, -1);
+            i += 1;
+        }
+        var knoten: int64 := n;
+        var rest: int64 := used;
+        while (rest > 1) {
+            var a: int64 := -1; var b: int64 := -1;
+            var wa: int64 := 0; var wb: int64 := 0;
+            i := 0;
+            while (i < knoten) {
+                var x: int64 := peek64(w + i * 8);
+                if (x > 0 && peek64(par + i * 8) < 0) {
+                    if (a < 0 || x < wa) { b := a; wb := wa; a := i; wa := x; }
+                    else if (b < 0 || x < wb) { b := i; wb := x; }
+                }
+                i += 1;
+            }
+            poke64(w + knoten * 8, wa + wb);
+            poke64(par + knoten * 8, -1);
+            poke64(par + a * 8, knoten);
+            poke64(par + b * 8, knoten);
+            knoten += 1;
+            rest -= 1;
+        }
+        fertig := true;
+        i := 0;
+        while (i < n) {
+            var d: int64 := 0;
+            var k: int64 := i;
+            while (peek64(par + k * 8) >= 0) { k := peek64(par + k * 8); d += 1; }
+            if (d > grenze) { fertig := false; }
+            poke32(lens + i * 4, d);
+            i += 1;
+        }
+        if (!fertig) {
+            i := 0;
+            while (i < n) {
+                var f: int64 := peek32(freq + i * 4);
+                if (f > 0) { poke32(freq + i * 4, (f + 1) >> 1); }
+                i += 1;
+            }
+        }
+    }
+    free(w, n * 2 * 8);
+    free(par, n * 2 * 8);
+}
+
+// Kanonische Codes (RFC 1951 §3.2.2), gleich bitverkehrt fuer LSB-first.
+fn _defCodes(lens: int64, n: int64, codes: int64): void {
+    var cnt: int64 := alloc(16 * 8);
+    var nxt: int64 := alloc(16 * 8);
+    var i: int64 := 0;
+    while (i < 16) { poke64(cnt + i * 8, 0); i += 1; }
+    i := 0;
+    while (i < n) {
+        var l: int64 := peek32(lens + i * 4);
+        poke64(cnt + l * 8, peek64(cnt + l * 8) + 1);
+        i += 1;
+    }
+    poke64(cnt, 0);
+    var code: int64 := 0;
+    i := 1;
+    while (i < 16) {
+        code := (code + peek64(cnt + (i - 1) * 8)) << 1;
+        poke64(nxt + i * 8, code);
+        i += 1;
+    }
+    i := 0;
+    while (i < n) {
+        var l2: int64 := peek32(lens + i * 4);
+        if (l2 > 0) {
+            var c: int64 := peek64(nxt + l2 * 8);
+            poke64(nxt + l2 * 8, c + 1);
+            poke32(codes + i * 4, bitRev(c, l2));
+        }
+        i += 1;
+    }
+    free(cnt, 16 * 8);
+    free(nxt, 16 * 8);
+}
+
+// Extrabits eines Laengensymbols 257..285 bzw. eines Distanzsymbols 0..29.
+fn _defLenExtra(sym: int64): int64 {
+    if (sym < 265 || sym == 285) { return 0; }
+    return (sym - 261) >> 2;
+}
+fn _defDistExtra(sym: int64): int64 {
+    if (sym < 4) { return 0; }
+    return (sym >> 1) - 1;
+}
+fn _defDistSym(dist: int64): int64 {
+    var d: int64 := dist - 1;
+    if (d < 4) { return d; }
+    var msb: int64 := 2;
+    while ((d >> (msb + 1)) != 0) { msb += 1; }
+    return 2 * msb + ((d >> (msb - 1)) & 1);
+}
+
+// Token eines Blocks mit den gegebenen Codes ausgeben, samt Endsymbol.
+fn _defSymbole(output: pchar, bp: int64, tok: int64, ntok: int64,
+               llen: int64, lcode: int64, dlen: int64, dcode: int64): int64 {
+    var i: int64 := 0;
+    while (i < ntok) {
+        var t: int64 := peek32(tok + i * 4);
+        if (t < 512) {
+            bp := BitWriteBits(output, bp, peek32(lcode + t * 4), peek32(llen + t * 4));
+        } else {
+            var len: int64 := t & 511;
+            var dist: int64 := t >> 9;
+            var ls: int64 := GetLengthCode(len);
+            bp := BitWriteBits(output, bp, peek32(lcode + ls * 4), peek32(llen + ls * 4));
+            var le: int64 := _defLenExtra(ls);
+            if (le > 0) {
+                var basis: int64 := ((4 + ((ls - 265) & 3)) << le) + 3;
+                bp := BitWriteBits(output, bp, len - basis, le);
+            }
+            var ds: int64 := _defDistSym(dist);
+            bp := BitWriteBits(output, bp, peek32(dcode + ds * 4), peek32(dlen + ds * 4));
+            var de: int64 := _defDistExtra(ds);
+            if (de > 0) {
+                bp := BitWriteBits(output, bp, dist - 1 - ((2 + (ds & 1)) << de), de);
+            }
+        }
+        i += 1;
+    }
+    return BitWriteBits(output, bp, peek32(lcode + 256 * 4), peek32(llen + 256 * 4));
+}
+
+// Einen Block in der kuerzesten der drei Formen schreiben. `w` ist der
+// Arbeitsbereich: je 320 Worte freq/lens/codes fuer Literale, Distanzen, CL.
+fn _defBlock(output: pchar, bp: int64, roh: int64, rohLen: int64,
+             tok: int64, ntok: int64, ende: int64, w: int64): int64 {
+    var lf: int64 := w;          var ll: int64 := w + 1280;  var lc: int64 := w + 2560;
+    var df: int64 := w + 3840;   var dl: int64 := w + 5120;  var dc: int64 := w + 6400;
+    var cf: int64 := w + 7680;   var cl: int64 := w + 8960;  var cc: int64 := w + 10240;
+    var seq: int64 := w + 11520; var rle: int64 := w + 12800; var order: int64 := w + 14080;
+
+    var i: int64 := 0;
+    while (i < 320) { poke32(lf + i * 4, 0); poke32(df + i * 4, 0); poke32(cf + i * 4, 0); i += 1; }
+    var extra: int64 := 0;
+    i := 0;
+    while (i < ntok) {
+        var t: int64 := peek32(tok + i * 4);
+        var ls: int64 := t;
+        if (t >= 512) {
+            ls := GetLengthCode(t & 511);
+            var ds: int64 := _defDistSym(t >> 9);
+            poke32(df + ds * 4, peek32(df + ds * 4) + 1);
+            extra += _defLenExtra(ls) + _defDistExtra(ds);
+        }
+        poke32(lf + ls * 4, peek32(lf + ls * 4) + 1);
+        i += 1;
+    }
+    poke32(lf + 256 * 4, 1);
+
+    // Kosten mit festem Code, vor _defLens (das Haeufigkeiten veraendert).
+    var fest: int64 := 3 + extra;
+    i := 0;
+    while (i < 286) {
+        var bits: int64 := 8;
+        if (i >= 144 && i < 256) { bits := 9; }
+        if (i >= 256 && i < 280) { bits := 7; }
+        fest += peek32(lf + i * 4) * bits;
+        i += 1;
+    }
+    var summeL: int64 := 0;
+    i := 0;
+    while (i < 30) { fest += peek32(df + i * 4) * 5; i += 1; }
+
+    // Dynamische Codes. Die Haeufigkeiten werden vorher gesichert (seq/rle
+    // sind noch frei), weil _defLens sie beim Begrenzen halbiert.
+    i := 0;
+    while (i < 286) { poke32(seq + i * 4, peek32(lf + i * 4)); i += 1; }
+    i := 0;
+    while (i < 30) { poke32(rle + i * 4, peek32(df + i * 4)); i += 1; }
+    _defLens(lf, 286, 15, ll);
+    _defLens(df, 30, 15, dl);
+    var dyn: int64 := 3 + 14 + extra;
+    i := 0;
+    while (i < 286) { dyn += peek32(seq + i * 4) * peek32(ll + i * 4); i += 1; }
+    i := 0;
+    while (i < 30) { dyn += peek32(rle + i * 4) * peek32(dl + i * 4); i += 1; }
+
+    var hlit: int64 := 286;
+    while (hlit > 257 && peek32(ll + (hlit - 1) * 4) == 0) { hlit -= 1; }
+    var hdist: int64 := 30;
+    while (hdist > 1 && peek32(dl + (hdist - 1) * 4) == 0) { hdist -= 1; }
+    var total: int64 := hlit + hdist;
+    i := 0;
+    while (i < hlit) { poke32(seq + i * 4, peek32(ll + i * 4)); i += 1; }
+    i := 0;
+    while (i < hdist) { poke32(seq + (hlit + i) * 4, peek32(dl + i * 4)); i += 1; }
+
+    // Laufkodierung der Codelaengen: rle-Wort = Symbol | (Extrawert << 8).
+    var nr: int64 := 0;
+    i := 0;
+    while (i < total) {
+        var v: int64 := peek32(seq + i * 4);
+        var k: int64 := 1;
+        while (i + k < total && peek32(seq + (i + k) * 4) == v) { k += 1; }
+        if (v == 0 && k >= 3) {
+            if (k > 138) { k := 138; }
+            if (k >= 11) { poke32(rle + nr * 4, 18 | ((k - 11) << 8)); }
+            else { poke32(rle + nr * 4, 17 | ((k - 3) << 8)); }
+            i += k;
+        } else if (v != 0 && k >= 4) {
+            if (k > 7) { k := 7; }
+            poke32(rle + nr * 4, v);
+            poke32(cf + v * 4, peek32(cf + v * 4) + 1);
+            nr += 1;
+            poke32(rle + nr * 4, 16 | ((k - 4) << 8));
+            i += k;
+        } else {
+            poke32(rle + nr * 4, v);
+            i += 1;
+        }
+        var s: int64 := peek32(rle + nr * 4) & 255;
+        poke32(cf + s * 4, peek32(cf + s * 4) + 1);
+        if (s == 16) { dyn += 2; }
+        if (s == 17) { dyn += 3; }
+        if (s == 18) { dyn += 7; }
+        nr += 1;
+    }
+    i := 0;
+    while (i < 19) { poke32(seq + i * 4, peek32(cf + i * 4)); i += 1; }
+    _defLens(cf, 19, 7, cl);
+    i := 0;
+    while (i < 19) { dyn += peek32(seq + i * 4) * peek32(cl + i * 4); i += 1; }
+
+    _defOrder(order);
+    var hclen: int64 := 19;
+    while (hclen > 4 && peek32(cl + peek32(order + (hclen - 1) * 4) * 4) == 0) { hclen -= 1; }
+    dyn += 3 * hclen;
+
+    var stored: int64 := 3 + ((8 - ((bp + 3) & 7)) & 7) + 32 + 8 * rohLen;
+
+    bp := BitWriteBits(output, bp, ende, 1);
+    if (stored <= fest && stored <= dyn) {
+        bp := BitWriteBits(output, bp, 0, 2);
+        bp := BitFlush(output, bp);
+        bp := BitWriteBits(output, bp, rohLen, 16);
+        bp := BitWriteBits(output, bp, rohLen ^ 65535, 16);
+        var o: int64 := (output as int64) + (bp >> 3);
+        i := 0;
+        while (i < rohLen) { poke8(o + i, peek8(roh + i)); i += 1; }
+        return bp + rohLen * 8;
+    }
+    if (fest <= dyn) {
+        bp := BitWriteBits(output, bp, 1, 2);
+        i := 0;
+        while (i < 288) {
+            var fl: int64 := 8;
+            if (i >= 144 && i < 256) { fl := 9; }
+            if (i >= 256 && i < 280) { fl := 7; }
+            poke32(ll + i * 4, fl);
+            i += 1;
+        }
+        _defCodes(ll, 288, lc);
+        i := 0;
+        while (i < 30) { poke32(dl + i * 4, 5); poke32(dc + i * 4, bitRev(i, 5)); i += 1; }
+    } else {
+        bp := BitWriteBits(output, bp, 2, 2);
+        _defCodes(ll, 286, lc);
+        _defCodes(dl, 30, dc);
+        _defCodes(cl, 19, cc);
+        bp := BitWriteBits(output, bp, hlit - 257, 5);
+        bp := BitWriteBits(output, bp, hdist - 1, 5);
+        bp := BitWriteBits(output, bp, hclen - 4, 4);
+        i := 0;
+        while (i < hclen) {
+            bp := BitWriteBits(output, bp, peek32(cl + peek32(order + i * 4) * 4), 3);
+            i += 1;
+        }
+        i := 0;
+        while (i < nr) {
+            var r: int64 := peek32(rle + i * 4);
+            var sy: int64 := r & 255;
+            bp := BitWriteBits(output, bp, peek32(cc + sy * 4), peek32(cl + sy * 4));
+            if (sy == 16) { bp := BitWriteBits(output, bp, r >> 8, 2); }
+            if (sy == 17) { bp := BitWriteBits(output, bp, r >> 8, 3); }
+            if (sy == 18) { bp := BitWriteBits(output, bp, r >> 8, 7); }
+            i += 1;
+        }
+    }
+    return _defSymbole(output, bp, tok, ntok, ll, lc, dl, dc);
+}
+
+// Reihenfolge der Code-Laengen-Codelaengen (RFC 1951 §3.2.7).
+fn _defOrder(o: int64): void {
+    poke32(o, 16);      poke32(o + 4, 17);  poke32(o + 8, 18);  poke32(o + 12, 0);
+    poke32(o + 16, 8);  poke32(o + 20, 7);  poke32(o + 24, 9);  poke32(o + 28, 6);
+    poke32(o + 32, 10); poke32(o + 36, 5);  poke32(o + 40, 11); poke32(o + 44, 4);
+    poke32(o + 48, 12); poke32(o + 52, 3);  poke32(o + 56, 13); poke32(o + 60, 2);
+    poke32(o + 64, 14); poke32(o + 68, 1);  poke32(o + 72, 15);
+}
+
+// Position in die Hashkette haengen; liefert den bisherigen Kettenkopf + 1.
+fn _defEinfuegen(inp: int64, pos: int64, head: int64, prev: int64): int64 {
+    var h: int64 := ((peek8(inp + pos) << 10) ^ (peek8(inp + pos + 1) << 5) ^ peek8(inp + pos + 2)) & 32767;
+    var alt: int64 := peek32(head + h * 4);
+    poke32(prev + (pos & 32767) * 4, alt);
+    poke32(head + h * 4, pos + 1);
+    return alt;
+}
+
+fn _deflateLevel(input: pchar, input_len: int64, output: pchar, level: int64): int64 {
+    // Suchtiefe, "gut genug", lazy bis zu dieser Trefferlaenge (wie zlib).
+    var kette: int64 := 128; var nett: int64 := 128; var lazy: int64 := 16;
+    if (level <= 1)      { kette := 4;    nett := 8;   lazy := 0; }
+    else if (level == 2) { kette := 8;    nett := 16;  lazy := 0; }
+    else if (level == 3) { kette := 32;   nett := 32;  lazy := 0; }
+    else if (level == 4) { kette := 32;   nett := 32;  lazy := 8; }
+    else if (level == 5) { kette := 64;   nett := 64;  lazy := 16; }
+    else if (level == 6) { kette := 128;  nett := 128; lazy := 16; }
+    else if (level == 7) { kette := 256;  nett := 128; lazy := 32; }
+    else if (level == 8) { kette := 1024; nett := 258; lazy := 128; }
+    else                 { kette := 4096; nett := 258; lazy := 258; }
+
+    var inp: int64 := input as int64;
+    var head: int64 := alloc(32768 * 4);
+    var prev: int64 := alloc(32768 * 4);
+    var tok: int64 := alloc(_DEF_TOKENS * 4);
+    var work: int64 := alloc(16384);
+    var i: int64 := 0;
+    while (i < 32768) { poke32(head + i * 4, 0); poke32(prev + i * 4, 0); i += 1; }
+
+    var bp: int64 := 0;
+    var ntok: int64 := 0;
+    var start: int64 := 0;    // erstes Byte des laufenden Blocks
+    var pos: int64 := 0;      // naechste noch nicht ausgegebene Position
+    var vLen: int64 := 0;     // zurueckgestellter Treffer bei pos - 1
+    var vDist: int64 := 0;
+    var offen: bool := false; // Byte pos - 1 steht noch aus
+    while (pos < input_len || offen) {
+        var mLen: int64 := 0;
+        var mDist: int64 := 0;
+        if (pos + MIN_MATCH <= input_len) {
+            var cand: int64 := _defEinfuegen(inp, pos, head, prev) - 1;
+            var max: int64 := input_len - pos;
+            if (max > MAX_MATCH) { max := MAX_MATCH; }
+            var tiefe: int64 := kette;
+            var best: int64 := MIN_MATCH - 1;
+            if (offen && vLen >= lazy) { tiefe := 0; }
+            while (cand >= 0 && pos - cand <= MAX_DISTANCE && tiefe > 0) {
+                if (peek8(inp + cand + best) == peek8(inp + pos + best)) {
+                    var m: int64 := 0;
+                    while (m < max && peek8(inp + cand + m) == peek8(inp + pos + m)) { m += 1; }
+                    if (m > best) {
+                        best := m;
+                        mLen := m;
+                        mDist := pos - cand;
+                        if (m >= nett || m >= max) { tiefe := 1; }
+                    }
+                }
+                var next: int64 := peek32(prev + (cand & 32767) * 4) - 1;
+                if (next >= cand) { next := -1; }
+                cand := next;
+                tiefe -= 1;
+            }
+            // Ein weit entfernter 3-Byte-Treffer kostet mehr als drei Literale.
+            if (mLen == 3 && mDist > 4096) { mLen := 0; }
+        }
+
+        var t: int64 := -1;
+        var schritt: int64 := 1;   // Positionen, die ab pos verbraucht werden
+        if (offen) {
+            if (vLen >= MIN_MATCH && mLen <= vLen) {
+                t := (vDist << 9) | vLen;
+                schritt := vLen - 1;
+                offen := false;
+            } else {
+                t := peek8(inp + pos - 1);
+                if (pos >= input_len) { offen := false; schritt := 0; }
+                else { vLen := mLen; vDist := mDist; }
+            }
+        } else if (lazy > 0) {
+            offen := true;
+            vLen := mLen;
+            vDist := mDist;
+        } else if (mLen >= MIN_MATCH) {
+            t := (mDist << 9) | mLen;
+            schritt := mLen;
+        } else {
+            t := peek8(inp + pos);
+        }
+
+        // Die uebersprungenen Positionen ebenfalls in die Ketten eintragen.
+        var k: int64 := 1;
+        while (k < schritt) {
+            if (pos + k + MIN_MATCH <= input_len) { _defEinfuegen(inp, pos + k, head, prev); }
+            k += 1;
+        }
+        pos += schritt;
+
+        if (t >= 0) {
+            poke32(tok + ntok * 4, t);
+            ntok += 1;
+            // Bis wohin die Token reichen: bei zurueckgestelltem Byte eins davor.
+            var bis: int64 := pos;
+            if (offen) { bis := pos - 1; }
+            if ((ntok == _DEF_TOKENS || bis - start > 65535 - MAX_MATCH) && bis < input_len) {
+                bp := _defBlock(output, bp, inp + start, bis - start, tok, ntok, 0, work);
+                ntok := 0;
+                start := bis;
+            }
+        }
+    }
+    bp := _defBlock(output, bp, inp + start, input_len - start, tok, ntok, 1, work);
+    bp := BitFlush(output, bp);
+
+    free(head, 32768 * 4);
+    free(prev, 32768 * 4);
+    free(tok, _DEF_TOKENS * 4);
+    free(work, 16384);
+    return (bp + 7) >> 3;
+}
+
+// DEFLATE mit Level 6. Der Ausgabepuffer braucht ZlibCompressBound(input_len).
 pub fn DeflateCompressLZ77(input: pchar, input_len: int64, output: pchar): int64 {
     if (input_len < 0) { return 0; }
     if (input_len == 0) { return _deflateLeer(output); }   // #3928
-
-    var bit_pos: int64 := 0;
-    // BFINAL=1, BTYPE=01 (fixed Huffman). BTYPE wird mit dem niederwertigen
-    // Bit zuerst geschrieben.
-    bit_pos := BitWriteBit(output, bit_pos, 1);
-    bit_pos := BitWriteBit(output, bit_pos, 1);
-    bit_pos := BitWriteBit(output, bit_pos, 0);
-
-    var htab: int64 := alloc(HASH_SIZE * 8);
-    var hi: int64 := 0;
-    while (hi < HASH_SIZE) { poke64(htab + hi * 8, 0 - 1); hi := hi + 1; }
-
-    var pos: int64 := 0;
-    while (pos < input_len) {
-        var match_len:  int64 := 0;
-        var match_dist: int64 := 0;
-
-        if (pos + MIN_MATCH <= input_len) {
-            var b0: int64 := StrCharAt(input, pos);
-            var b1: int64 := StrCharAt(input, pos + 1);
-            var b2: int64 := StrCharAt(input, pos + 2);
-            var h:  int64 := ((b0 * 31 + b1) * 31 + b2) & HASH_MASK;
-            var prev: int64 := peek64(htab + h * 8);
-            poke64(htab + h * 8, pos);
-            if (prev >= 0) {
-                var dist: int64 := pos - prev;
-                if (dist <= MAX_DISTANCE) {
-                    var maxLen: int64 := input_len - pos;
-                    if (maxLen > MAX_MATCH) { maxLen := MAX_MATCH; }
-                    var m: int64 := 0;
-                    var stop: int64 := 0;
-                    while ((m < maxLen) & (stop == 0)) {
-                        if (StrCharAt(input, prev + m) != StrCharAt(input, pos + m)) { stop := 1; }
-                        else { m := m + 1; }
-                    }
-                    if (m >= MIN_MATCH) { match_len := m; match_dist := dist; }
-                }
-            }
-        }
-
-        if (match_len >= MIN_MATCH) {
-                // Write length-distance pair
-                var len_code: int64 := GetLengthCode(match_len);
-                bit_pos := EncodeLitLen(output, bit_pos, len_code);
-                
-                // Write extra length bits (RFC 1951 Table 1; extra bits NOT reversed)
-                if (len_code >= 265 && len_code <= 284) {
-                    var extra_bits: int64 := 0;
-                    var base_len: int64 := 0;
-                    if (len_code <= 268) { extra_bits := 1; }
-                    else if (len_code <= 272) { extra_bits := 2; }
-                    else if (len_code <= 276) { extra_bits := 3; }
-                    else if (len_code <= 280) { extra_bits := 4; }
-                    else { extra_bits := 5; }
-                    if (len_code == 265) { base_len := 11; }
-                    else if (len_code == 266) { base_len := 13; }
-                    else if (len_code == 267) { base_len := 15; }
-                    else if (len_code == 268) { base_len := 17; }
-                    else if (len_code == 269) { base_len := 19; }
-                    else if (len_code == 270) { base_len := 23; }
-                    else if (len_code == 271) { base_len := 27; }
-                    else if (len_code == 272) { base_len := 31; }
-                    else if (len_code == 273) { base_len := 35; }
-                    else if (len_code == 274) { base_len := 43; }
-                    else if (len_code == 275) { base_len := 51; }
-                    else if (len_code == 276) { base_len := 59; }
-                    else if (len_code == 277) { base_len := 67; }
-                    else if (len_code == 278) { base_len := 83; }
-                    else if (len_code == 279) { base_len := 99; }
-                    else if (len_code == 280) { base_len := 115; }
-                    else if (len_code == 281) { base_len := 131; }
-                    else if (len_code == 282) { base_len := 163; }
-                    else if (len_code == 283) { base_len := 195; }
-                    else { base_len := 227; }
-                    bit_pos := BitWriteBits(output, bit_pos, match_len - base_len, extra_bits);
-                }
-                
-                // Write distance
-                bit_pos := EncodeDist(output, bit_pos, match_dist);
-                
-                // Write extra distance bits (RFC 1951 Table 2; extra bits NOT reversed)
-                var dbits: int64 := 0;
-                var dbase: int64 := match_dist;
-                if (match_dist <= 4) { dbits := 0; }
-                else if (match_dist <= 6)   { dbits := 1; dbase := 5; }
-                else if (match_dist <= 8)   { dbits := 1; dbase := 7; }
-                else if (match_dist <= 12)  { dbits := 2; dbase := 9; }
-                else if (match_dist <= 16)  { dbits := 2; dbase := 13; }
-                else if (match_dist <= 24)  { dbits := 3; dbase := 17; }
-                else if (match_dist <= 32)  { dbits := 3; dbase := 25; }
-                else if (match_dist <= 48)  { dbits := 4; dbase := 33; }
-                else if (match_dist <= 64)  { dbits := 4; dbase := 49; }
-                else if (match_dist <= 96)  { dbits := 5; dbase := 65; }
-                else if (match_dist <= 128) { dbits := 5; dbase := 97; }
-                else if (match_dist <= 192) { dbits := 6; dbase := 129; }
-                else if (match_dist <= 256) { dbits := 6; dbase := 193; }
-                else if (match_dist <= 384) { dbits := 7; dbase := 257; }
-                else if (match_dist <= 512) { dbits := 7; dbase := 385; }
-                else if (match_dist <= 768) { dbits := 8; dbase := 513; }
-                else if (match_dist <= 1024) { dbits := 8; dbase := 769; }
-                else if (match_dist <= 1536) { dbits := 9; dbase := 1025; }
-                else if (match_dist <= 2048) { dbits := 9; dbase := 1537; }
-                else if (match_dist <= 3072) { dbits := 10; dbase := 2049; }
-                else if (match_dist <= 4096) { dbits := 10; dbase := 3073; }
-                else if (match_dist <= 6144) { dbits := 11; dbase := 4097; }
-                else if (match_dist <= 8192) { dbits := 11; dbase := 6145; }
-                else if (match_dist <= 12288) { dbits := 12; dbase := 8193; }
-                else if (match_dist <= 16384) { dbits := 12; dbase := 12289; }
-                else if (match_dist <= 24576) { dbits := 13; dbase := 16385; }
-                else { dbits := 13; dbase := 24577; }
-                if (dbits > 0) {
-                    bit_pos := BitWriteBits(output, bit_pos, match_dist - dbase, dbits);
-                }
-                
-                pos += match_len;
-        } else {
-                // Write literal
-                var literal: int64 := StrCharAt(input, pos);
-                bit_pos := EncodeLitLen(output, bit_pos, literal);
-                pos += 1;
-        }
-    }
-
-    free(htab, HASH_SIZE * 8);
-
-    // End-of-Block. Genau EINMAL, weil es genau EINEN Block gibt.
-    bit_pos := EncodeLitLen(output, bit_pos, 256);
-    bit_pos := BitFlush(output, bit_pos);
-
-    var result: int64 := bit_pos + 7;
-    result := result / 8;
-    return result;
+    return _deflateLevel(input, input_len, output, Z_DEFAULT_COMPRESSION);
 }
 
 // ============================================================================
@@ -575,8 +819,13 @@ pub fn ZlibCompress(input: pchar, input_len: int64, output: pchar, level: int64)
     StrSetChar(output, pos, flg);
     pos += 1;
     
-    // Compress data using LZ77 — NACH dem 2-Byte-Header schreiben (sonst Clobber!)
-    var compressed: int64 := DeflateCompressLZ77(input, input_len, (output as int64 + pos) as pchar);
+    // Rumpf NACH dem 2-Byte-Header schreiben (sonst Clobber!). #3995: Level 0
+    // speichert, 1..9 komprimieren mit wachsender Suchtiefe.
+    var rumpf: pchar := (output as int64 + pos) as pchar;
+    var compressed: int64 := 0;
+    if (input_len == 0) { compressed := _deflateLeer(rumpf); }
+    else if (level == 0) { compressed := DeflateCompress(input, input_len, rumpf); }
+    else { compressed := _deflateLevel(input, input_len, rumpf, level); }
     pos += compressed;
     
     // Adler-32 checksum
@@ -602,7 +851,8 @@ pub fn ZlibCompressDefault(input: pchar, input_len: int64, output: pchar): int64
 // Get Compressed Size Estimate
 // ============================================================================
 
-// Obergrenze fuer DeflateCompressLZ77 (ein fixed-Huffman-Block, siehe oben):
+// Obergrenze fuer ZlibCompress (alle Level) und DeflateCompressLZ77. Kein Block
+// ist groesser als seine fixed-Huffman-Form:
 // Literale 144..255 kosten 9 Bit je Eingabebyte, jeder Treffer hoechstens 9 Bit
 // je Eingabebyte (Treffer mit 3 Byte: 7+5+13 = 25 Bit), dazu 3 Bit Blockkopf,
 // 7 Bit End-of-Block und 6 Byte zlib-Kopf/Adler. Die fruehere Formel rechnete
@@ -610,7 +860,13 @@ pub fn ZlibCompressDefault(input: pchar, input_len: int64, output: pchar): int64
 // niedrig: der Kompressor schrieb ueber den Puffer (rc 139 in PdfAddImage, #3440).
 // Gemessen: 3000000 Byte Zufall -> 3164075 Byte, Schranke alt 3000190.
 pub fn ZlibCompressBound(input_len: int64): int64 {
-    return (9 * input_len + 17) / 8 + 6;
+    var schranke: int64 := (9 * input_len + 17) / 8 + 6;
+    // #3995: Level 0 speichert: 5 Byte je angefangene 65535 Byte, 6 Byte Rahmen.
+    if (input_len > 0) {
+        var roh: int64 := input_len + 5 * (input_len / 65535 + 1) + 6;
+        if (roh > schranke) { return roh; }
+    }
+    return schranke;
 }
 
 // ============================================================================
