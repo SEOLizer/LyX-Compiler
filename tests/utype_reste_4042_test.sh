@@ -173,4 +173,24 @@ utype Km: L = 1000; utype Min: T = 60;
 con T0: Min := 2;
 fn main(): int64 { var l: Km := 6; var v: Ms := l / T0; PrintLn(v); var x: [2]Min; x[0] := 2; var w: Ms := l / x[0]; PrintLn(w); return 0; }' "50.000000 50.000000"
 
+laut "fAbs(a) + fAbs(s)" "$D"'
+fn main(): int64 { var a: M := 1; var s: Sek := 1; PrintLn(fAbs(a) + fAbs(s)); return 0; }' "verschiedener Dimension"
+laut "con + con verschiedener Dimension" "$D"'
+con C: M := 1;
+con T0: Sek := 1;
+fn main(): int64 { PrintLn(C + T0); return 0; }' "verschiedener Dimension"
+laut "Element + Element verschiedener Dimension" "$D"'
+fn main(): int64 { var xs: [2]M; var t: [2]Sek; PrintLn(xs[0] + t[0]); return 0; }' "verschiedener Dimension"
+laut "con < Element verschiedener Dimension" "$D"'
+con C: M := 1;
+fn main(): int64 { var t: [2]Sek; if (C < t[0]) { return 1; } return 0; }' "verschiedener Dimension"
+
+printf 'unit u.al;\npub type W = int64;\npub type S = pchar;\n' > "$TMP/u/al.lyx"
+wert "PrintLn eines Alias-Typs (lokal, verschachtelt, importiert)" "arm64 riscv64" 'import u.al;
+type V = int64;
+type V2 = V;
+type F = f64;
+fn gib(): V2 { return 8; }
+fn main(): int64 { var k: V := 3; PrintLn(k); var j: V2 := 4; PrintLn(j + 1); var w: W := 5; PrintLn(w); var s: S := "ho"c; PrintLn(s); var f: F := 1.5; PrintLn(f); PrintLn(gib()); return 0; }' "3 5 5 ho 1.500000 8"
+
 [ "$FAIL" = 0 ] && echo "ALL PASS" && exit 0; exit 1
