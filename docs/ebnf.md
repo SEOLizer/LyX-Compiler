@@ -1277,10 +1277,10 @@ stehen Typparameter wie bei `type Box<T>`; mindestens eine Variante braucht eine
 Nutzlast. Je Typargumentliste (`Opt<int64>`) entsteht eine eigene Instanz, ein
 eigener Typ. Die Instanzen teilen sich die Variantennamen; welche gemeint ist,
 sagt der Zieltyp: Deklaration, Zuweisung, `return`, Argument, Feld, Element,
-`push`, verschachtelte Nutzlast, sowie bei `==`, `switch` und `match` der Typ der
-Variable. Ohne Zieltyp (`var y := Some(1)`) ist es ein Fehler. Argumente
-importierter Methoden und Konstruktoren haben keinen Zieltyp: den Wert erst in
-eine Variable legen.
+`push`, verschachtelte Nutzlast, bei `switch` und `match` der Typ der Variable,
+bei `==` und `!=` der Typ der anderen Seite. Argumente importierter Methoden und
+Konstruktoren haben den Zieltyp aus der Signatur. Ohne Zieltyp
+(`var y := Some(1)`) ist es ein Fehler.
 
 **Nutzlast (#3164).** Traegt mindestens eine Variante eine Typliste, ist das
 Enum eine Tagged Union. Ein Wert entsteht durch `Ok(41)`, `E.Ok(41)`, `Nix`
@@ -1300,9 +1300,15 @@ belegt. Regeln:
 * Ausgewertet wird mit `match` (Abschnitt 14). Das Subjekt ist eine Variable,
   ein Parameter oder eine Bindung, die als dieses Enum deklariert ist.
 * Ein `var` ohne Typangabe bekommt den Enum-Typ seines Startwerts (#4015).
-* `==`/`!=` (#3840): zwischen einer als dieses Enum deklarierten Variable und
-  einer Variante OHNE Nutzlast; verglichen wird die Marke. Ebenso `switch` ueber
-  eine solche Variable mit Varianten als `case` (ohne Bindung).
+* `==`/`!=` (#4015) vergleichen WERTE desselben Enums (Variable, Feld, Element,
+  Aufrufergebnis, Erzeugung): erst die Variantenmarke, dann die Felder. `pchar`
+  nach Zeicheninhalt, verschachtelte Nutzlast-Enums rekursiv, `f64` nach IEEE
+  754 (`NaN != NaN`, `-0.0 == 0.0`), alles uebrige nach dem 8-Byte-Wert. Eine
+  Erzeugung als Operand (`e == Ok(1)`) fordert dabei einen Block an, der nicht
+  freigegeben wird. In einer generischen Funktion `fn f<T>(a: T, b: T)`
+  vergleicht `a == b` wie bei `pchar` nur das Maschinenwort.
+* `switch` ueber eine als dieses Enum deklarierte Variable nimmt Varianten als
+  `case` (ohne Bindung, #3840).
 * Eine Variante passt nur in eine Variable ihres Enums (Deklaration und
   Zuweisung); sonst Fehler. Freigegeben wird nur bei ausgeschriebenem Typ und
   ohne `@redundant`.
@@ -1311,8 +1317,8 @@ belegt. Regeln:
   unit-intern. Eine `.lyu` traegt die Nutzlast nicht: `--compile-unit` weist ein
   `pub` Nutzlast-Enum ab. Eine Unit mit `pub`
   Nutzlast-Enum laesst sich nicht unter einem Alias importieren (Fehler).
-* Nicht umgesetzt und als Fehler gemeldet: andere Vergleiche mit einer
-  Variante und Vergleiche zweier Werte (auch Feld, Element, Aufrufergebnis).
+* Als Fehler gemeldet: `<`, `<=`, `>`, `>=` auf Enum-Werten, der Vergleich
+  zweier verschiedener Enums und der Vergleich mit etwas anderem.
 * Ein nie zugewiesenes Feld vom Typ eines solchen Enums ist 0; ein `match`
   darauf endet mit einem Speicherzugriffsfehler.
 

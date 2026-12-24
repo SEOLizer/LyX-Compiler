@@ -151,12 +151,9 @@ meldet int-muster "nur seine Varianten" "$M match e { case 1 => {} case _ => {} 
 meldet blankes-bindemuster "nur seine Varianten" "$M match e { case x => {} } return 0; }"
 meldet leere-bindung "Bindungsname" "$M match e { case Ok() => {} case _ => {} } return 0; }"
 meldet komma-am-ende "Bindungsname" "$M match e { case Ok(v,) => {} case _ => {} } return 0; }"
-meldet vergleich "zwischen einer als dieses Enum" "$M if (e < Nix) { return 1; } return 0; }"
-meldet vergleich-werte "gegen eine Variante ohne Nutzlast" "$M var f: E := Nix; if (e == f) { return 1; } return 0; }"
-meldet vergleich-nutzlast "zwischen einer als dieses Enum" "$M if (e == Ok(1)) { return 1; } return 0; }"
-# #4015: `var x := Nix` hat den Typ E; zwei Werte bleiben unvergleichbar.
-meldet vergleich-ohne-typ "gegen eine Variante ohne Nutzlast" "$M var x := Nix; var f: E := Nix; if (x == f) { return 1; } return 0; }"
-meldet vergleich-element "zwischen einer als dieses Enum" "$M var a: array<E>; push(a, Nix); if (a[0] == Nix) { return 1; } return 0; }"
+meldet vergleich "keine Ordnung" "$M if (e < Nix) { return 1; } return 0; }"
+# #4015: `==`/`!=` vergleichen Werte (Nachweis: enum_generisch_4015_test.sh).
+meldet vergleich-zahl "nur zwei Werte desselben Enums" "$M if (e == 0) { return 1; } return 0; }"
 meldet switch-element "nur ueber eine als dieses Enum" "$M var a: array<E>; push(a, Nix); switch (a[0]) { case Nix: { return 1; } } return 0; }"
 meldet switch-klammern "nur eine Variante" "$M switch (e) { case Ok(1): { return 1; } } return 0; }"
 meldet stellenzahl "falsche Anzahl" "fn main(): int64 { var e: E := Ok(1, 2); return 0; }"
