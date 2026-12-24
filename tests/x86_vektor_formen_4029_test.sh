@@ -120,5 +120,11 @@ if "$LYXC" --std-path="$ROOT" -O2 --emit=obj "$T/e.lyx" -o "$T/e.o" > /dev/null 
   [ -z "$miss" ] && ok "Vektorbefehle in den erkannten Formen, keine in den Referenzen" || no "Befehle" "$miss"
 else no "obj" "uebersetzt nicht"; fi
 
+# @redundant liest per Mehrheit: eine solche Schranke bleibt skalar.
+printf '%s\n' '@redundant var GN: int64 := 20;' 'var GB: [40]f64; var GC: [40]f64;' \
+  'fn l(): void { var i: int64 := 0; while (i < GN) { GC[i] := GB[i] + GB[i]; i := i + 1; } }' 'fn main(): int64 { l(); return 0; }' > "$T/r.lyx"
+"$LYXC" --std-path="$ROOT" -O2 --compile-profile="$T/r.json" --compile-profile-level=detailed "$T/r.lyx" -o "$T/r" > /dev/null 2>&1
+[ -x "$T/r" ] && ! grep -q '"outcome":"applied"' "$T/r.json" && ok "@redundant-Schranke bleibt skalar" || no "@redundant" "vektorisiert oder nicht uebersetzt"
+
 echo "---- $PASS PASS, $FAIL FAIL"
 [ $FAIL = 0 ]
