@@ -2582,6 +2582,9 @@ pub type IRLower = class {
   // einen Satz liefern (nicht auspacken). clVdSatz: Entscheidung der gerade
   // gesenkten Variablendeklaration (fuer _clVarMerken).
   clSatzKontext: int64; clVdSatz: int64;
+  irRufIn:   int64;   // #4042: indirekter Aufruf+1, dessen Parametertypen gerade gelten
+  irRufArg0: int64;   // #4042: dessen erstes Argument (+1) und fn-Typknoten
+  irRufTyp:  int64;
   clPlatzAktiv: int64;   // #3171: Knoten+1, dessen Laden gerade gesenkt wird
   // #2133: Verzeichnis der Deklarationen mit Funktionstyp-Rueckgabe ueber
   // alle Module (_clDeclFnWert), gebaut je Importstand.
@@ -4373,10 +4376,44 @@ self.irAliasRuf := 0;
     }
   }
 
+  // #4042: fn(..)-Knoten eines Aufrufs ueber einen Funktionswert, sonst -1.
+  // Dieselbe Frage wie cg_rufFnTyp (x86) -- die beiden muessen uebereinstimmen.
+  fn _rufFnTyp(nd: int64): int64 {
+    var k: int64 := self.nodeKind(nd);
+    var t: int64 := 0 - 1;
+    if k == NK_CALL_PTR { t := self._exprTypeNode(self.nodeC0(nd)); }
+    else if k == NK_CALL && self.nodeIVal(nd) == 0 { t := self._localTypeNode(self.nodeSVal(nd), self.nodeSLen(nd)); }
+    else if k == NK_CALL && self.nodeIVal(nd) == 1 && self.nodeC0(nd) >= 0 {
+      var cd: int64 := self._typeNodeToDecl(self._exprTypeNode(self.nodeC0(nd)));
+      if cd >= 0 { t := self._fieldTypeNodeIn(cd, self.nodeSVal(nd), self.nodeSLen(nd)); }
+    }
+    if t >= 0 && self.nodeKind(t) == NK_TYPE_NAME {
+      var d: int64 := self._findTypeDecl(self.nodeSVal(t), self.nodeSLen(t));
+      if d >= 0 { t := self.nodeC0(d); }
+    }
+    if t >= 0 && self.nodeKind(t) == NK_FN_PTR { return t; }
+    return 0 - 1;
+  }
+
   fn lowerExpr(expr: int64): int64 {
     // Invalid node
     if (expr < 0) { 
       return self.allocTemp();  // Allocate temp anyway for safety
+    }
+    // #4042: fuer die Dauer des indirekten Aufrufs die Parametertypen merken.
+    if (self.nodeKind(expr) == NK_CALL || self.nodeKind(expr) == NK_CALL_PTR) && self.irRufIn != expr + 1 {
+      var rft: int64 := self._rufFnTyp(expr);
+      if rft >= 0 {
+        var rIn: int64 := self.irRufIn; var rA: int64 := self.irRufArg0; var rT: int64 := self.irRufTyp;
+        self.irRufIn := expr + 1;
+        var a0: int64 := self.nodeC1(expr);
+        if self.nodeKind(expr) == NK_CALL && self.nodeIVal(expr) == 0 { a0 := self.nodeC0(expr); }
+        self.irRufArg0 := a0 + 1;
+        self.irRufTyp := rft;
+        var rr: int64 := self.lowerExpr(expr);
+        self.irRufIn := rIn; self.irRufArg0 := rA; self.irRufTyp := rT;
+        return rr;
+      }
     }
     if self.nodeKind(expr) == NK_FIELD && (self.nodeIVal(expr) & 4) != 0 && self.irMapFeldNi != expr + 1 {
       var mfAlt: int64 := self.irMapFeldNi;
@@ -4970,7 +5007,7 @@ self.irAliasRuf := 0;
     // (9223372036854775807), ebenso `f() + f()`, `k.Get() + 1.0` ging nur,
     // weil der RECHTE Operand ein Literal war. Die Herkuenfte zaehlt
     // _f64Herkunft auf.
-    if k == NK_CALL || k == NK_FIELD { return self._f64Herkunft(expr); }
+    if k == NK_CALL || k == NK_FIELD || k == NK_CALL_PTR { return self._f64Herkunft(expr); }
     // WP-SIMD: Element einer parallel-Array<f32> wird als f64 geladen (cvtss2sd) → f64-Ausdruck.
     //
     // #2247: ABER nur bei einer Gleitkomma-Ablage. Ein Element aus
@@ -6802,6 +6839,9 @@ self.irAliasRuf := 0;
     self.irExFnMask := 0;
     var gm: int64 := self.irExGleitMask;
     self.irExGleitMask := 0;
+    // #4042: Ruf ueber einen Funktionswert -- Ganzzahl an f64-Parameter wandeln.
+    var pt: int64 := 0 - 1;
+    if decl < 0 && arg0 >= 0 && self.irRufArg0 == arg0 + 1 { pt := self.nodeC0(self.irRufTyp); }
     var argc: int64 := 0;
     var a: int64 := arg0;
     while a >= 0 { argc := argc + 1; a := self.nodeNext(a); }
@@ -6887,6 +6927,15 @@ self.irAliasRuf := 0;
         } else {
           t := self._irImportVorgabe(dx, m, gl, np, nl);
         }
+      }
+      if pt >= 0 && a >= 0 {
+        if self.nodeKind(pt) == NK_TYPE_NAME && self._istGleitTypName(self.nodeSVal(pt), self.nodeSLen(pt)) != 0
+           && self._istGanzzahlAusdruck(a) != 0 {
+          var gw: int64 := self.allocTemp();
+          self.irAddInstrDirect(IRO_ITOF, gw, t, -1, 0);
+          t := gw;
+        }
+        pt := self.nodeNext(pt);
       }
       self.irAddInstrDirect(IRO_STORE_LOCAL, base + start + i, t, -1, 0);
       i := i + 1;
@@ -28318,6 +28367,12 @@ self.irAliasRuf := 0;
       var etn: int64 := self._arrElemTyp(ebt);
       if etn >= 0 { return etn; }
       return 0 - 1;
+    }
+
+    // #4042: Ruf ueber einen Funktionswert (Feld, berechneter Zeiger).
+    if k == NK_CALL_PTR || (k == NK_CALL && self.nodeIVal(nd) == 1) {
+      var vt: int64 := self._rufFnTyp(nd);
+      if vt >= 0 { return self.nodeC1(vt); }
     }
 
     // Aufruf: Methodenaufruf (iVal == 1) oder freie Funktion.

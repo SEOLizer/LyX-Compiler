@@ -275,7 +275,7 @@ fn main(): int64 { return f2(); }' "Array-Element"
 laut "Typargument im Rumpf einer importierten Unit" 'import u.a3;
 fn main(): int64 { return f3(); }' "Typargument"
 
-wert "f64-Argumente durch fn-Typ (Local, Alias, Modulvariable, Parameter)" "x86" 'type F = fn(f64): f64;
+wert "f64-Argumente durch fn-Typ (Local, Alias, Modulvariable, Parameter)" "x86 arm64 riscv64" 'type F = fn(f64): f64;
 type G = fn(f64, f64, f64, f64, f64, f64, f64, f64): f64;
 fn d(x: f64): f64 { return x + 0.5; }
 fn acht(a: f64, b: f64, c: f64, d2: f64, e: f64, f: f64, g: f64, h: f64): f64 { return a + h; }
@@ -386,5 +386,24 @@ wert "ein Faktor: Funktionswert bleibt frei" "x86" 'dim L;
 utype M: L = 1;
 fn d(x: M): M { return x; }
 fn main(): int64 { var f := d; PrintLn(f(2)); var g: fn(M): M := null; if (g != null) { return 1; } var l := fn(x: M): M { return x; }; return 0; }' "2"
+
+wert "f64-Argumente ueber Feld und Array-Element" "x86" 'type F = fn(f64): f64;
+type St = struct { f: fn(f64): f64; g: F; };
+type K = class { f: F; t: [2]F; };
+fn d(x: f64): f64 { return x + 0.5; }
+var gt: [2]F;
+fn main(): int64 {
+  var s: St; s.f := d; s.g := d; PrintLn(s.f(3)); PrintLn(s.g(4));
+  var a: [1]fn(f64): f64; a[0] := d; PrintLn(a[0](4));
+  var b: [2]F; b[1] := d; PrintLn(b[1](5)); gt[0] := d; PrintLn(gt[0](6));
+  var k: K := new K(); k.f := d; k.t[1] := d; PrintLn(k.f(7)); PrintLn(k.t[1](8));
+  return 0;
+}' "3.500000 4.500000 4.500000 5.500000 6.500000 7.500000 8.500000"
+wert "f64-Argumente ueber Feld (Struct, Alias, Klasse)" "arm64 riscv64" 'type F = fn(f64): f64;
+type St = struct { f: fn(f64): f64; g: F; };
+type K = class { f: F; t: [2]F; };
+fn d(x: f64): f64 { return x + 0.5; }
+var gt: [2]F;
+fn main(): int64 { var s: St; s.f := d; s.g := d; PrintLn(s.f(3)); PrintLn(s.g(4)); var k: K := new K(); k.f := d; PrintLn(k.f(7)); return 0; }' "3.500000 4.500000 7.500000"
 
 [ "$FAIL" = 0 ] && echo "ALL PASS" && exit 0; exit 1
