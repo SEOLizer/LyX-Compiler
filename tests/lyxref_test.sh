@@ -80,7 +80,11 @@ fall "uint64-Element vergleichen rechnet vorzeichenlos" 1 '' 'fn main(): int64 {
 # Ein Rechenausdruck bleibt ohne Urteil: dort legt keine Quelle das Vorzeichen fest.
 fall "uint64-Rechnung teilen ohne Regel" 120 "$M: Vorzeichen" 'fn main(): int64 { var u: uint64 := 0 - 1; var v: uint64 := 0; PrintInt((u + v) / 2); return 0; }'
 fall "for ueber eine Map mit zwei Eintraegen: Reihenfolge nicht zugesichert" 120 "$M" 'fn main(): int64 { var m: Map<int64,int64> := {1: 2, 3: 4}; for k, v in m { PrintLn(k); } return 0; }'
-fall "overflow_check(true) ohne Urteil" 120 "$M: Direktive" 'fn main(): int64 { @overflow_check(true); return 0; }'
+fall "overflow_check(true): kein Ueberlauf, Urteil (#4031)" 6 '' 'fn main(): int64 { @overflow_check(true); var a: int64 := 3; return a * 2; }'
+fall "overflow_check(true): Ueberlauf ohne Urteil" 120 "$M: Ueberlauf" 'fn main(): int64 { @overflow_check(true); var a: int64 := 9223372036854775807; var b: int64 := a + 1; return 0; }'
+fall "open ausserhalb des Arbeitsverzeichnisses" 120 "$M: open ausserhalb" 'fn main(): int64 { return open("/etc/passwd"c, 0, 0); }'
+fall "open mit .." 120 "$M: open ausserhalb" 'fn main(): int64 { return open("a/../../x"c, 0, 0); }'
+fall "fremder Deskriptor" 120 "$M: Deskriptor" 'fn main(): int64 { return close(1); }'
 fall "Aufruf in der Schleifengrenze" 120 "$M: Aufruf" 'fn g(): int64 { return 2; } fn main(): int64 { for i := 0 to g() { } return 0; }'
 fall "Schleifengrenze aendert sich" 120 "$M: Schleifengrenze" 'fn main(): int64 { var n: int64 := 2; for i := 0 to n { n := 5; } return 0; }'
 fall "Division durch null" 136 '' 'fn main(): int64 { var n: int64 := 0; return 7 / n; }'
