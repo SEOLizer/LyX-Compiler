@@ -199,7 +199,7 @@ snd_pcm_open(hp, "hw:0", 0, 0);
 
 ### Fixed-Point & Interpolation
 - `Lerp64(a, b, t_permille: int64): int64` - Linear interpolation (t: 0-1000)
-- `Map64(val, in_min, in_max, out_min, out_max: int64): int64` - Rescale value
+- `Map64(val, in_min, in_max, out_min, out_max: int64): int64` - Rescale value; 128-bit intermediate, saturates (#4055)
 - `Hypot64(x, y: int64): int64` - √(x² + y²) with overflow protection
 
 ### Fixed-Point Trigonometry
