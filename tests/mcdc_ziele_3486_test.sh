@@ -124,7 +124,7 @@ for t in $ZIELE; do
 done
 
 # Ziele ohne Datei-Laufzeit bleiben laut abgewiesen
-for t in lyxos arm-cm4; do
+for t in macos-arm64; do
   if "$LYXC" --std-path="$ROOT" --target="$t" --mcdc-laufzeit p.lyx -o x.bin >x.log 2>&1; then no "$t-laut" "ohne Fehler"
   elif grep -q 'mcdc-laufzeit ist nur' x.log; then ok "$t-laut"; else no "$t-laut" "$(head -c 160 x.log)"; fi
 done
