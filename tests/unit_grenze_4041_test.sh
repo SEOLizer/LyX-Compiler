@@ -36,6 +36,8 @@ type P = class extends P0 { s: F; k: Kk;
 type J = class implements I { fn v(): int64 { return 77; } };
 pub fn mkP(): A { return new P() as A; }
 pub fn mkI(): I { return new J(); }
+pub type R0 = class extends A { };
+pub fn mkR0(): A { return new R0() as A; }
 LYX
 cat > "$TMP/s/e.lyx" <<'LYX'
 unit e;
@@ -50,6 +52,9 @@ pub con F: f64 := -1.5;
 con H: f64 := 0.5;
 pub con G: f64 := 2.0 * 1.25;
 pub con L: f64 := (G + 1) / H - F;
+con D: f64 := 3;
+pub con X: f64 := D / 2 + 0.5;
+pub con M: f64 := -F;
 pub type T = class { fn t(a: int64): [int64, int64] { return (a, a + 1); } };
 pub fn paar(a: int64): [int64, int64] { return (a, a * 2); }
 LYX
@@ -63,13 +68,14 @@ fn main(): int64 {
   PrintLn(virt(mkP())); PrintLn(virt(mkQ())); PrintLn(virt(new P() as A)); PrintLn(ruf(mkI()));
   var j: J := new J(); j.x := 5; PrintLn(j.x);
   var p: A := mkP(); PrintLn(p.w(1));
-  PrintLn(F); PrintLn(G); PrintLn(L); PrintLn(K); PrintLn(B); PrintLn(C); if K == E.Gruen { PrintLn(1); }
+  PrintLn(F); PrintLn(G); PrintLn(L); PrintLn(X); PrintLn(M); PrintLn(K); PrintLn(B); PrintLn(C); if K == E.Gruen { PrintLn(1); }
+  PrintLn(virt(mkR0()));
   var t: T := new T(); var q, r := t.t(5); PrintLn(q); PrintLn(r);
   var s, u := paar(7); PrintLn(s); PrintLn(u);
   return 0;
 }
 LYX
-W="1000 2000 3000 77 5 1000 -1.500000 2.500000 8.500000 1 true 120 1 5 6 7 14"
+W="1000 2000 3000 77 5 1000 -1.500000 2.500000 8.500000 2.000000 1.500000 1 true 120 1 11 5 6 7 14"
 for t in arm64 riscv64; do
   q="$QEMU_ARM64"; [ $t = riscv64 ] && q="$QEMU_RISCV64"
   mkdir "$TMP/$t"; cp "$TMP"/s/*.lyx "$TMP/$t/"
