@@ -217,6 +217,8 @@ nicht benutzbar.
 
 | Wort | wird Syntax, wenn | Stelle im Parser |
 |---|---|---|
+| `property` | im Klassenrumpf, gefolgt von einem Bezeichner (#4056); `property: T;` bleibt ein Feld | Klassenzweig, `_isSoftKw(cur, "property") && TokKind(cur+1) == TK_IDENT` |
+| `read`, `write` | in einer `property`-Deklaration hinter dem Typ (#4056) | `_parsePropertyDecl` |
 | `asm` | in Anweisungsposition und das naechste Token ist `{` | `ParseStmt`, `_isSoftKw(… "asm") && Peek2() == TK_LBRACE` |
 | `delete` | in Anweisungsposition, gefolgt von einem Bezeichner und `[` (#2831) | `ParseStmt`, `_isSoftKw(… "delete") && TokKind(cur+1) == TK_IDENT && TokKind(cur+2) == TK_LBRACK` |
 | `defer` | in Anweisungsposition, gefolgt von etwas, das eine Anweisung beginnen kann | `ParseStmt` |
@@ -1212,7 +1214,19 @@ DefaultMethod       = [ WcetAttr ] "fn" Ident "(" [ ParamList ] ")" [ ":" Return
    still 0 (#1133). *)
 
 ClassMember         = FieldDecl
-                    | MethodDecl ;
+                    | MethodDecl
+                    | PropertyDecl ;
+
+(* #4056: Zugriff ueber den Eigenschaftsnamen. Mindestens `read` oder `write`;
+   beide nennen ein Feld oder eine Methode der Klasse oder einer Basis. *)
+PropertyDecl        = [ MemberVisibility ]
+                      "property"
+                      Ident
+                      ":"
+                      Type
+                      [ "read" Ident ]
+                      [ "write" Ident ]
+                      ";" ;
 
 (* #3577: `static` an einem Feld gibt es nicht: der Parser weist es ab
    (Abschnitt 20.1). Die Form steht hier nicht mehr in der Grammatik. *)
@@ -1244,6 +1258,35 @@ MemberVisibility    = "private"
 (* `public` ist eine gleichwertige Schreibweise zu `pub` -- an Funktionen wie
    an Klassenmitgliedern (#1104). *)
 ```
+
+### Properties (#4056)
+
+```lyx
+type THund = class {
+  private FFarbe: int64;
+  private fn SetFarbe(value: int64) {
+    if (self.FFarbe != value) { self.FFarbe := value; }
+  }
+  pub property Farbe: int64 read FFarbe write SetFarbe;
+};
+```
+
+`h.Farbe := 3` ruft `SetFarbe(3)` auf. `h.Farbe` liest `FFarbe`.
+
+- Ein Getter hat die Form `fn G(): T`, ein Setter die Form `fn S(value: T)`.
+  Ein Feld als Accessor hat den Typ `T`. Statische Methoden sind nicht erlaubt.
+- Ohne `write` ist die Property nur lesbar, ohne `read` nur schreibbar.
+  Der jeweils andere Zugriff ist ein Uebersetzungsfehler.
+- `h.Farbe += 1` und `h.Farbe++` lesen und schreiben. `h` wird einmal ausgewertet.
+- Auch `self.Farbe` geht ueber die Property. Im Setter selbst schreiben Sie
+  `self.FFarbe`, sonst ruft sich der Setter endlos auf.
+- Properties werden vererbt. Ein `virtual`-Getter oder -Setter wird virtuell aufgerufen.
+- Ein Feld oder eine Methode darf den Namen einer Property nicht wiederholen,
+  auch nicht in einer abgeleiteten Klasse.
+- Nicht erlaubt sind `@h.Farbe`, `h.Farbe()` und `THund.Farbe`.
+- Nicht erlaubt ist `?.`, wenn ein Getter oder Setter dahintersteht.
+- Nicht erlaubt ist das Schreiben in das Struct-Ergebnis eines Getters (`h.Pos.x := 1`).
+- Nicht enthalten sind indizierte Properties, `default`, `static` und Properties in Interfaces.
 
 ---
 
