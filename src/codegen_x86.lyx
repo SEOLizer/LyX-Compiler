@@ -1021,9 +1021,19 @@ pub type Codegen = class {
   // Local variable table
   locals:     int64;
   localCount: int64;
-  localKonst: int64;   // #3852: je Local [0]=1 konstant, [8]=Wert
+  // #4029: Datenfluss ueber int64/bool-Locals (ersetzt die "nie neu geschrieben"-Regel
+  // aus #3852). kfBuf: je 40 Byte Name, Laenge, bekannt, Wert, Zahl der Deklarationen.
+  // kfRes: je 16 Byte if-Knoten, Wert der Bedingung.
+  kfBuf: int64;
+  kfN: int64;
+  dfCap: int64;
+  kfRes: int64;
+  kfRn: int64;
+  kfRcap: int64;
+  kfOk: int64;
+  curFnNode: int64;
   curFnBody:  int64;   // #3852: Rumpf der laufenden Funktion, -1 = unbekannt
-  konstLok:   int64;   // #3852: 1 = cg_foldConstRoh darf konstante Locals lesen
+  konstLok:   int64;   // #3852: 1 = cg_foldConstRoh liest den Stand aus kfBuf (#4029)
   // #3852: geschriebene / per @ genommene Namen des Rumpfs, einmal je Funktion
   // gesammelt (je Abfrage den Rumpf abzulaufen war quadratisch).
   anOk:       int64;
@@ -1336,7 +1346,7 @@ pub type Codegen = class {
   dfNodes:  int64;
   dfSlots:  int64;
   dfCount:  int64;
-  dfCap:    int64;
+  kfCap:        int64;
   dfReplay: int64;   // 1 = wir emittieren gerade einen aufgeschobenen Aufruf
 
   // #1006: Stand des defer-Puffers beim Eintritt in den Rumpf der innersten
@@ -2710,9 +2720,6 @@ pub type Codegen = class {
       var simdw: int64 := alloc(nc);        // #2199
       memcpy(simdw, self.localSimdBytes, self.localCount);
       self.localSimdBytes := simdw;
-      var kb: int64 := alloc(nc * 16);          // #3852
-      memcpy(kb, self.localKonst, self.localCount * 16);
-      self.localKonst := kb;
       var fpb: int64 := alloc(nc);
       i := 0;
       memcpy(fpb, self.localIsFnPtr, self.localCount);
@@ -2758,7 +2765,6 @@ pub type Codegen = class {
     poke8(self.localIsRedundant  + self.localCount, 0);  // WP-3.1
     poke8(self.localIsSimd       + self.localCount, 0);  // WP-GPU-01
     poke8(self.localIsFnPtr      + self.localCount, 0);  // #1003
-    poke64(self.localKonst + self.localCount * 16, 0);   // #3852
     poke8(self.localFnPtrF64     + self.localCount, 0);  // #1565
     poke8(self.localFnRetSatz    + self.localCount, 0);  // #2143
     poke64(self.localFnRetStruct + self.localCount * 8, 0);  // #3603
@@ -6969,13 +6975,17 @@ pub type Codegen = class {
     if (k == CGN_IDENT) {
       var nm: pchar := self.cg_nsval(ni);
       var nl: int64 := self.cg_nslen(ni);
-      if (self.cg_findLocal(nm, nl) != 0) {   // local var: nur konstante, nur in cg_genIf (#3852)
-        if (self.konstLok == 0) { return 0; }
-        var kli: int64 := self.cg_findLocalIdx(nm, nl);
-        if (kli < 0 || peek64(self.localKonst + kli * 16) == 0) { return 0; }
-        self.foldBuf := peek64(self.localKonst + kli * 16 + 8);
-        return 1;
+      if (self.konstLok != 0) {   // #4029: im Datenfluss gilt der Stand an dieser Stelle
+        var de: int64 := self.cg_kfSuch(nm, nl);
+        if (de >= 0) {
+          if (peek64(de + 16) == 0) { return 0; }
+          self.foldBuf := peek64(de + 24);
+          return 1;
+        }
+        // Ein in dieser Funktion vergebener Name ist nicht die gleichnamige Konstante.
+        if (self.cg_hasConVal(nm, nl) != 0 && self.cg_kfVergeben(nm, nl) != 0) { return 0; }
       }
+      if (self.cg_findLocal(nm, nl) != 0) { return 0; }
       if (self.cg_hasConVal(nm, nl) == 0) { return 0; }  // not in con-table
       // #1652: Eine ZEICHENKETTEN-Konstante hat hier keinen Wert zu holen.
       // Die Faltung rechnet ganzzahlig; auf `con C: pchar := "CON"` gab sie
@@ -13977,6 +13987,8 @@ pub type Codegen = class {
     // (drei Eintraege ohne Bindung, Knoten -1 trifft kein echtes Local).
     self.rgDeclCount := 0;
     self.curFnBody := self.cg_nc2(fni);   // #3852
+    self.curFnNode := fni;                // #4029
+    self.kfOk := 0;
     self.anOk := 0;
     var rgSc: int64 := self.cg_regScan(self.cg_nc2(fni));
     self.cg_tmrUpgradeCheck(self.cg_nc2(fni));   // #2909
@@ -32469,7 +32481,6 @@ pub type Codegen = class {
       var off: int64 := self.cg_addLocal(name, nlen);
       if (k == CGN_VAR_DECL) { self.cg_rlBinde(ni, off); }   // #2114
       var localIdx: int64 := self.localCount - 1;
-      self.cg_merkeKonst(ni, localIdx);   // #3852
       // Track type for OOP local lookup (child0 = type node, NK_TYPE_NAME = 60)
       var typeNode: int64 := self.cg_nc0(ni);
       poke64(self.localFnTyp + localIdx * 8, typeNode);   // #4042: auch `[N]fn(..)`
@@ -35857,12 +35868,10 @@ pub type Codegen = class {
     if (gefaltet == 0 && self.optLevel == 0 && self.cg_zielBedingung(condNi) != 0) {
       gefaltet := self.cg_foldConst(condNi);   // #3868: Zielwahl auch bei -O0
     }
-    // #3852 (#3153 auf x86): nie neu geschriebene int64/bool-Locals mit konstantem
-    // Anfangswert machen die Bedingung fest. Nur die Verzweigung faellt weg.
+    // #4029 (#3153 auf x86): Bedingung, deren Locals an dieser Stelle feststehen
+    // (Datenfluss ueber die Funktion). Nur die Verzweigung faellt weg.
     if (gefaltet == 0 && self.cg_astOptErlaubt(1) != 0) {
-      self.konstLok := 1;
-      gefaltet := self.cg_foldConstRoh(condNi);
-      self.konstLok := 0;
+      gefaltet := self.cg_kfErgebnis(ni);
     }
     if (gefaltet != 0) {
       if (self.foldBuf != 0) {
@@ -35967,27 +35976,246 @@ pub type Codegen = class {
     return 0;
   }
 
-  // var x: int64|bool := <konstant>, nirgends in der Funktion neu geschrieben.
-  fn cg_merkeKonst(ni: int64, idx: int64) {
-    if (self.cg_nkind(ni) != CGN_VAR_DECL || self.cg_nival(ni) != 0) { return; }   // Flags: @volatile, @redundant
-    if (self.cg_astOptErlaubt(1) == 0) { return; }
-    var t: int64 := self.cg_nc0(ni);
-    var init: int64 := self.cg_nc1(ni);
-    if (t < 0 || init < 0 || self.cg_nkind(t) != 60) { return; }
+  // #4029: Datenfluss ueber die int64/bool-Locals der laufenden Funktion, einmal
+  // je Funktion beim ersten `if`. Verfolgt wird nur, was GENAU EINMAL deklariert,
+  // nie per @ genommen und nie in einem defer geschrieben wird; asm, Closure und
+  // verschachtelte fn schalten ab (cg_fnName). if: beide Zweige, Schnitt; ist die
+  // Bedingung fest, nur der laufende Zweig. Schleife und jede andere Anweisung:
+  // was darin geschrieben wird, ist davor und danach unbekannt.
+  fn cg_kfSuch(nm: pchar, nl: int64): int64 {
+    var i: int64 := 0;
+    while (i < self.kfN) {
+      var e: int64 := self.kfBuf + i * 40;
+      if (peek64(e + 8) == nl && self.cg_seq(peek64(e) as pchar, nl, nm, nl)) { return e; }
+      i += 1;
+    }
+    return 0 - 1;
+  }
+
+  fn cg_kfVergeben(nm: pchar, nl: int64): int64 {
+    var f: int64 := self.curFnNode;
+    return (self.cg_nameGeschrieben(self.cg_nc0(f), nm, nl, 1) != 0 || self.cg_nameGeschrieben(self.cg_nc1(f), nm, nl, 1) != 0
+            || self.cg_nameGeschrieben(self.cg_nc2(f), nm, nl, 1) != 0 || self.cg_nameGeschrieben(self.cg_nc3(f), nm, nl, 1) != 0) as int64;
+  }
+
+  // Ist n eine int64/bool-Deklaration ohne @volatile/@redundant mit Startwert?
+  fn cg_kfKandidat(n: int64): int64 {
+    if (self.cg_nkind(n) != CGN_VAR_DECL || self.cg_nival(n) != 0) { return 0; }
+    var t: int64 := self.cg_nc0(n);
+    if (t < 0 || self.cg_nc1(n) < 0 || self.cg_nkind(t) != 60) { return 0; }
     var tl: int64 := self.cg_nslen(t);
     var tp: pchar := self.cg_nsval(t);
-    var ok: int64 := 0;
-    if (tl == 5 && self.cg_seq(tp, tl, "int64"c, 5)) { ok := 1; }
-    if (tl == 4 && self.cg_seq(tp, tl, "bool"c, 4)) { ok := 1; }
-    if (ok == 0) { return; }
-    self.konstLok := 1;
-    var r: int64 := self.cg_foldConstRoh(init);
-    self.konstLok := 0;
-    if (r == 0) { return; }
-    var v: int64 := self.foldBuf;
-    if (self.cg_fnName(self.cg_nsval(ni), self.cg_nslen(ni), 1) != 0) { return; }
-    poke64(self.localKonst + idx * 16, 1);
-    poke64(self.localKonst + idx * 16 + 8, v);
+    return ((tl == 5 && self.cg_seq(tp, tl, "int64"c, 5)) || (tl == 4 && self.cg_seq(tp, tl, "bool"c, 4))) as int64;
+  }
+
+  // Kandidaten eintragen: [32] = 0 verfolgbar (noch ungezaehlt).
+  fn cg_kfSammle(n: int64) {
+    var c: int64 := n;
+    while (c >= 0) {
+      if (self.cg_kfKandidat(c) != 0 && self.cg_kfSuch(self.cg_nsval(c), self.cg_nslen(c)) < 0) {
+        if (self.kfN == self.kfCap) {
+          var cap: int64 := self.kfCap * 2 + 32;
+          var neu: int64 := alloc(cap * 40);
+          if (self.kfN > 0) { memcpy(neu, self.kfBuf, self.kfN * 40); free(self.kfBuf, self.kfCap * 40); }
+          self.kfBuf := neu;
+          self.kfCap := cap;
+        }
+        var e: int64 := self.kfBuf + self.kfN * 40;
+        poke64(e, self.cg_nsval(c) as int64);
+        poke64(e + 8, self.cg_nslen(c));
+        poke64(e + 16, 0);
+        poke64(e + 24, 0);
+        poke64(e + 32, 0);
+        self.kfN += 1;
+      }
+      self.cg_kfSammle(self.cg_nc0(c));
+      self.cg_kfSammle(self.cg_nc1(c));
+      self.cg_kfSammle(self.cg_nc2(c));
+      self.cg_kfSammle(self.cg_nc3(c));
+      c := self.cg_nnext(c);
+    }
+  }
+
+  // Je Eintrag zaehlen, wie oft der Name vergeben wird; in einem defer
+  // geschrieben = nie verfolgen.
+  fn cg_kfZaehl(n: int64, inDefer: int64) {
+    var c: int64 := n;
+    while (c >= 0) {
+      var k: int64 := self.cg_nkind(c);
+      if (k != CGN_IDENT && self.cg_nslen(c) > 0) {
+        var e: int64 := self.cg_kfSuch(self.cg_nsval(c), self.cg_nslen(c));
+        if (e >= 0) { poke64(e + 32, peek64(e + 32) + 1); }
+      }
+      if (inDefer != 0 && k == CGN_ASSIGN) {
+        var z: int64 := self.cg_nc0(c);
+        if (z >= 0 && self.cg_nkind(z) == CGN_IDENT) {
+          var d: int64 := self.cg_kfSuch(self.cg_nsval(z), self.cg_nslen(z));
+          if (d >= 0) { poke64(d + 32, peek64(d + 32) + 2); }
+        }
+      }
+      var id: int64 := inDefer;
+      if (k == CGN_DEFER) { id := 1; }
+      self.cg_kfZaehl(self.cg_nc0(c), id);
+      self.cg_kfZaehl(self.cg_nc1(c), id);
+      self.cg_kfZaehl(self.cg_nc2(c), id);
+      self.cg_kfZaehl(self.cg_nc3(c), id);
+      c := self.cg_nnext(c);
+    }
+  }
+
+  fn cg_kfSetze(nm: pchar, nl: int64, ausdruck: int64) {
+    var e: int64 := self.cg_kfSuch(nm, nl);
+    if (e < 0) { return; }
+    var bekannt: int64 := 0;
+    if (ausdruck >= 0 && peek64(e + 32) == 1 && self.cg_fnName(nm, nl, 2) == 0) {
+      self.konstLok := 1;
+      bekannt := self.cg_foldConstRoh(ausdruck);
+      self.konstLok := 0;
+    }
+    poke64(e + 16, bekannt);
+    if (bekannt != 0) { poke64(e + 24, self.foldBuf); }
+  }
+
+  // Alles, was im Teilbaum (samt Geschwistern ab n) geschrieben wird, ist unbekannt.
+  fn cg_kfToete(n: int64) {
+    var c: int64 := n;
+    while (c >= 0) {
+      if (self.cg_nkind(c) == CGN_ASSIGN) { self.cg_kfUnbekannt(self.cg_nc0(c)); }
+      self.cg_kfToete(self.cg_nc0(c));
+      self.cg_kfToete(self.cg_nc1(c));
+      self.cg_kfToete(self.cg_nc2(c));
+      self.cg_kfToete(self.cg_nc3(c));
+      c := self.cg_nnext(c);
+    }
+  }
+
+  fn cg_kfUnbekannt(ziel: int64) {
+    if (ziel < 0 || self.cg_nkind(ziel) != CGN_IDENT) { return; }
+    var e: int64 := self.cg_kfSuch(self.cg_nsval(ziel), self.cg_nslen(ziel));
+    if (e >= 0) { poke64(e + 16, 0); }
+  }
+
+  fn cg_kfStand(): int64 {
+    var b: int64 := alloc(self.kfN * 16 + 8);
+    var i: int64 := 0;
+    while (i < self.kfN) { memcpy(b + i * 16, self.kfBuf + i * 40 + 16, 16); i += 1; }
+    return b;
+  }
+
+  fn cg_kfZurueck(b: int64) {
+    var i: int64 := 0;
+    while (i < self.kfN) { memcpy(self.kfBuf + i * 40 + 16, b + i * 16, 16); i += 1; }
+  }
+
+  // Zusammenfluss: bekannt nur, was in beiden Staenden denselben Wert hat.
+  fn cg_kfSchnitt(b: int64) {
+    var i: int64 := 0;
+    while (i < self.kfN) {
+      var e: int64 := self.kfBuf + i * 40;
+      if (peek64(e + 16) != 0 && (peek64(b + i * 16) == 0 || peek64(b + i * 16 + 8) != peek64(e + 24))) { poke64(e + 16, 0); }
+      i += 1;
+    }
+  }
+
+  fn cg_kfMerke(ni: int64, wert: int64) {
+    if (self.kfRn == self.kfRcap) {
+      var cap: int64 := self.kfRcap * 2 + 16;
+      var neu: int64 := alloc(cap * 16);
+      if (self.kfRn > 0) { memcpy(neu, self.kfRes, self.kfRn * 16); free(self.kfRes, self.kfRcap * 16); }
+      self.kfRes := neu;
+      self.kfRcap := cap;
+    }
+    poke64(self.kfRes + self.kfRn * 16, ni);
+    poke64(self.kfRes + self.kfRn * 16 + 8, wert);
+    self.kfRn += 1;
+  }
+
+  // Eine Anweisung. 1 = dahinter geht es nicht weiter (return/break/continue ...).
+  fn cg_kfAnw(n: int64): int64 {
+    if (n < 0) { return 0; }
+    var k: int64 := self.cg_nkind(n);
+    if (k == CGN_BLOCK) {
+      var c: int64 := self.cg_nc0(n);
+      while (c >= 0) {
+        if (self.cg_kfAnw(c) != 0) { return 1; }   // Rest unerreichbar: nichts merken
+        c := self.cg_nnext(c);
+      }
+      return 0;
+    }
+    if (k == CGN_VAR_DECL) { self.cg_kfSetze(self.cg_nsval(n), self.cg_nslen(n), self.cg_nc1(n)); return 0; }
+    if (k == CGN_ASSIGN) {
+      var z: int64 := self.cg_nc0(n);
+      if (z >= 0 && self.cg_nkind(z) == CGN_IDENT) { self.cg_kfSetze(self.cg_nsval(z), self.cg_nslen(z), self.cg_nc1(n)); }
+      return 0;
+    }
+    if (k == CGN_IF) {
+      self.konstLok := 1;
+      var fest: int64 := self.cg_foldConstRoh(self.cg_nc0(n));
+      self.konstLok := 0;
+      if (fest != 0) {
+        var w: int64 := (self.foldBuf != 0) as int64;
+        self.cg_kfMerke(n, w);
+        if (w != 0) { return self.cg_kfAnw(self.cg_nc1(n)); }
+        return self.cg_kfAnw(self.cg_nc2(n));
+      }
+      var vor: int64 := self.cg_kfStand();
+      var t1: int64 := self.cg_kfAnw(self.cg_nc1(n));
+      var nachThen: int64 := self.cg_kfStand();
+      self.cg_kfZurueck(vor);
+      var t2: int64 := self.cg_kfAnw(self.cg_nc2(n));
+      if (t1 == 0) {
+        if (t2 != 0) { self.cg_kfZurueck(nachThen); }
+        else         { self.cg_kfSchnitt(nachThen); }
+      }
+      free(vor, self.kfN * 16 + 8);
+      free(nachThen, self.kfN * 16 + 8);
+      return (t1 != 0 && t2 != 0) as int64;
+    }
+    if (k == CGN_RETURN || k == CGN_BREAK || k == CGN_CONTINUE || k == CGN_PANIC || k == CGN_THROW) { return 1; }
+    // Alles andere (Schleife, match, switch, try, defer, Aufruf): erst alles
+    // Geschriebene vergessen -- das ist zugleich der Stand am Schleifenkopf und
+    // nach einem break. Nur in Schleifenruempfe wird hineingesehen.
+    self.cg_kfToete(self.cg_nc0(n));
+    self.cg_kfToete(self.cg_nc1(n));
+    self.cg_kfToete(self.cg_nc2(n));
+    self.cg_kfToete(self.cg_nc3(n));
+    if (k == CGN_WHILE || k == CGN_FOR || k == CGN_FOR_C || k == CGN_FOR_RANGE || k == CGN_REPEAT_UNTIL) {
+      var kopf: int64 := self.cg_kfStand();
+      var rumpf: int64 := self.cg_nc1(n);                        // while
+      if (k == CGN_FOR || k == CGN_FOR_RANGE) { rumpf := self.cg_nc2(n); }
+      if (k == CGN_FOR_C) { rumpf := self.cg_nc3(n); }
+      if (k == CGN_REPEAT_UNTIL) { rumpf := self.cg_nc0(n); }
+      self.cg_kfAnw(rumpf);
+      self.cg_kfZurueck(kopf);
+      free(kopf, self.kfN * 16 + 8);
+    }
+    return 0;
+  }
+
+  // Wert der Bedingung des if-Knotens ni nach dem Datenfluss: 1 und foldBuf, sonst 0.
+  fn cg_kfErgebnis(ni: int64): int64 {
+    if (self.kfOk == 0) {
+      self.kfOk := 1;
+      self.kfN := 0;
+      self.kfRn := 0;
+      self.cg_kfSammle(self.curFnBody);
+      if (self.kfN > 0) {
+        self.cg_kfZaehl(self.cg_nc0(self.curFnNode), 0);
+        self.cg_kfZaehl(self.cg_nc1(self.curFnNode), 0);
+        self.cg_kfZaehl(self.cg_nc2(self.curFnNode), 0);
+        self.cg_kfZaehl(self.cg_nc3(self.curFnNode), 0);
+      }
+      self.cg_kfAnw(self.curFnBody);
+    }
+    var i: int64 := 0;
+    while (i < self.kfRn) {
+      if (peek64(self.kfRes + i * 16) == ni) {
+        self.foldBuf := peek64(self.kfRes + i * 16 + 8);
+        return 1;
+      }
+      i += 1;
+    }
+    return 0;
   }
 
   fn cg_hatSchleife(n: int64): int64 {
@@ -47368,7 +47596,8 @@ pub type Codegen = class {
     self.localIsSimd      := alloc(self.localCap);
     self.localSimdBytes   := alloc(self.localCap);   // #2199
     self.localIsFnPtr     := alloc(self.localCap);
-    self.localKonst       := alloc(self.localCap * 16);   // #3852
+    self.kfBuf := 0; self.kfN := 0; self.kfCap := 0; self.kfRes := 0; self.kfRn := 0; self.kfRcap := 0;   // #4029
+    self.kfOk := 0; self.curFnNode := 0 - 1;
     self.curFnBody := 0 - 1;
     self.anOk := 0;
     self.konstLok  := 0;
