@@ -53,6 +53,12 @@ var sc_proxyActive: int64 := 0;
 // sonst baut sendto/sendmsg am Proxy vorbei eine Verbindung auf.
 var sc_tfoSperre: int64 := 0;
 pub fn seccomp_set_tfo_sperre(on: int64): void { sc_tfoSperre := on; }
+// #4023: tcp.bind eingeschraenkt -> listen nur ueber den Proxy.
+var sc_listenSperre: int64 := 0;
+pub fn seccomp_set_listen_sperre(on: int64): void { sc_listenSperre := on; }
+// #4023: udp.connect eingeschraenkt -> keine Zieladresse am Proxy vorbei.
+var sc_udpSperre: int64 := 0;
+pub fn seccomp_set_udp_sperre(on: int64): void { sc_udpSperre := on; }
 
 pub fn seccomp_set_proxy(on: int64): void {
   sc_proxyActive := on;
@@ -571,6 +577,45 @@ fn sc_deny_flag(buf: int64, n: int64, nr: int64, off: int64, bit: int64): int64 
   return n;
 }
 
+// #4023: `nr` mit dem Wert `val` im Argument (Offset off) mit `ret` beantworten.
+//   JEQ nr ?:+4 | LD arg | JEQ val ?:+1 | RET ret | LD nr
+fn sc_ret_arg(buf: int64, n: int64, nr: int64, off: int64, val: int64, ret: int64): int64 {
+  sc_emit(buf, n, SC_JMP_JEQ_K, 0, 4, nr);   n := n + 1;
+  sc_emit(buf, n, SC_LD_ABS_W,  0, 0, off);  n := n + 1;
+  sc_emit(buf, n, SC_JMP_JEQ_K, 0, 1, val);  n := n + 1;
+  sc_emit(buf, n, SC_RET_K,     0, 0, ret);  n := n + 1;
+  sc_emit(buf, n, SC_LD_ABS_W,  0, 0, SC_OFF_NR); n := n + 1;
+  return n;
+}
+
+// #4023: Bei eingeschraenktem udp.connect darf kein Senden eine Adresse nennen.
+// Einzige Ausnahme ist sendmsg zum Proxy (fd 1019). Damit dort nichts anderes
+// liegen kann, antworten close(1019) und dup2/dup3 auf 1019 mit EBADF.
+fn sc_udp_sperre(buf: int64, n: int64): int64 {
+  var ebadf: int64 := 0x00050000 | 9;                     // SECCOMP_RET_ERRNO
+  n := sc_ret_arg(buf, n, SC_SYS_CLOSE, SC_OFF_ARG0, 1019, ebadf);
+  n := sc_ret_arg(buf, n, SC_SYS_DUP2,  SC_OFF_ARG1, 1019, ebadf);
+  n := sc_ret_arg(buf, n, SC_SYS_DUP3,  SC_OFF_ARG1, 1019, ebadf);
+  // sendto: beide Haelften des Adresszeigers (args[4]) muessen 0 sein
+  sc_emit(buf, n, SC_JMP_JEQ_K, 0, 6, SC_SYS_SENDTO); n := n + 1;
+  sc_emit(buf, n, SC_LD_ABS_W,  0, 0, 48);            n := n + 1;
+  sc_emit(buf, n, SC_JMP_JEQ_K, 0, 2, 0);             n := n + 1;
+  sc_emit(buf, n, SC_LD_ABS_W,  0, 0, 52);            n := n + 1;
+  sc_emit(buf, n, SC_JMP_JEQ_K, 1, 0, 0);             n := n + 1;
+  sc_emit(buf, n, SC_RET_K,     0, 0, sc_deny());     n := n + 1;
+  sc_emit(buf, n, SC_LD_ABS_W,  0, 0, SC_OFF_NR);     n := n + 1;
+  // sendmsg: nur fd 1019
+  sc_emit(buf, n, SC_JMP_JEQ_K, 0, 4, SC_SYS_SENDMSG); n := n + 1;
+  sc_emit(buf, n, SC_LD_ABS_W,  0, 0, SC_OFF_ARG0);    n := n + 1;
+  sc_emit(buf, n, SC_JMP_JEQ_K, 1, 0, 1019);           n := n + 1;
+  sc_emit(buf, n, SC_RET_K,     0, 0, sc_deny());      n := n + 1;
+  sc_emit(buf, n, SC_LD_ABS_W,  0, 0, SC_OFF_NR);      n := n + 1;
+  // sendmmsg
+  sc_emit(buf, n, SC_JMP_JEQ_K, 0, 1, 307);            n := n + 1;
+  sc_emit(buf, n, SC_RET_K,     0, 0, sc_deny());      n := n + 1;
+  return n;
+}
+
 // #3890: ioctl nur fuer Kommandos EINES Typs (_IOC-Byte 1) erlauben.
 //   JEQ ioctl ?:+5 | LD arg1 | AND 0xFF00 | JEQ typ<<8 ?:+1 | RET ALLOW | LD nr
 fn sc_allow_ioctl_typ(buf: int64, n: int64, typ: int64): int64 {
@@ -617,6 +662,12 @@ pub fn seccomp_build_filter(capBuf: int64, capCount: int64, bpfBuf: int64): int6
     n := sc_deny_flag(bpfBuf, n, SC_SYS_SENDMSG, 32, 0x20000000);   // args[2]
     n := sc_deny_flag(bpfBuf, n, 307, 40, 0x20000000);              // sendmmsg args[3]
   }
+
+  if sc_listenSperre != 0 {   // #4023
+    sc_emit(bpfBuf, n, SC_JMP_JEQ_K, 0, 1, SC_SYS_LISTEN); n := n + 1;
+    sc_emit(bpfBuf, n, SC_RET_K, 0, 0, sc_deny());         n := n + 1;
+  }
+  if sc_udpSperre != 0 { n := sc_udp_sperre(bpfBuf, n); }
 
   // ---- Implizite Syscalls (immer erlaubt) --------------------------------
   n := sc_allow_nr(bpfBuf, n, SC_SYS_EXIT_GROUP);  // exit_group

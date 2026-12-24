@@ -27977,7 +27977,11 @@ pub type Codegen = class {
       }
     } else if (self.cg_seq(fname, fnlen, "sys_listen", 10)) {
       // listen(sockfd, backlog): int64 -- sys_listen = 50
-      self.cg_movRaxImm(50); self.cg_e8(0x0F); self.cg_e8(0x05);
+      if (self.lcbsProxyEnabled != 0 && self.lcbsCompatMode == 0 && (px_restr_bits() & 2) != 0) {
+        self.cg_emitProxyCall(6);   // #4023: tcp.bind eingeschraenkt -> der Proxy prueft
+      } else {
+        self.cg_movRaxImm(50); self.cg_e8(0x0F); self.cg_e8(0x05);
+      }
     } else if (self.cg_seq(fname, fnlen, "sys_setsockopt", 14)) {
       // setsockopt(sockfd,level,optname,optval,optlen): int64 -- sys_setsockopt = 54
       self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xCA);  // mov r10, rcx (arg3)
@@ -28024,7 +28028,11 @@ pub type Codegen = class {
       // sys_send/sys_recv seit #1192; wer sechs uebergibt, behaelt seine.
       if (argc < 5) { self.cg_e8(0x4D); self.cg_e8(0x31); self.cg_e8(0xC0); }  // xor r8, r8
       if (argc < 6) { self.cg_e8(0x4D); self.cg_e8(0x31); self.cg_e8(0xC9); }  // xor r9, r9
-      self.cg_movRaxImm(44); self.cg_e8(0x0F); self.cg_e8(0x05);
+      if (self.lcbsProxyEnabled != 0 && self.lcbsCompatMode == 0 && (px_restr_bits() & 8) != 0) {
+        self.cg_emitSendtoGeprueft();   // #4023
+      } else {
+        self.cg_movRaxImm(44); self.cg_e8(0x0F); self.cg_e8(0x05);
+      }
     } else if (self.cg_seq(fname, fnlen, "sys_recvfrom", 12)) {
       // recvfrom(fd, buf, len, flags, addr, addrlen): int64 -- sys_recvfrom = 45
       // #1192: dasselbe Bild wie bei sendto.
@@ -45714,9 +45722,9 @@ pub type Codegen = class {
                   poke64(fsBase + 16, 0);
                   self.lcbsFsArgCount += 1;
                 } else {
-                  // Mehr Pfade als Plaetze: lieber die breite Regel behalten,
-                  // als einen genannten Pfad stillschweigend fallen zu lassen.
-                  self.lcbsFsRootMask := self.lcbsFsRootMask | landlock_allowed_for_cap(cid);
+                  // #4023: die breite "/"-Regel hiesse, path: still nicht durchzusetzen
+                  EPrintStrLn("FEHLER: @capabilities: mehr als 32 fs-path:-Angaben"c);
+                  exit(1);
                 }
               }
             }
@@ -46152,6 +46160,37 @@ pub type Codegen = class {
     }
   }
 
+  // #4023: sendto unter udp.connect(port:/host:). Der Filter sperrt jede
+  // Zieladresse; eine genannte Adresse geht darum als connect an den Proxy (er
+  // prueft sie, abgewiesen = -EACCES) und danach wird ohne Adresse gesendet.
+  // Folge: der Socket bleibt mit dieser Gegenstelle verbunden.
+  // shortcut: connect+send ist nicht atomar -- zwei Threads, die sich EINEN
+  // Socket fuer verschiedene (erlaubte) Ziele teilen, koennen vertauschen.
+  fn cg_emitSendtoGeprueft(): void {
+    self.cg_e8(0x4D); self.cg_e8(0x85); self.cg_e8(0xC0);    // test r8, r8
+    self.cg_e8(0x0F); self.cg_e8(0x84);                      // jz SENDEN
+    var jDirekt: int64 := self.codeLen; self.cg_e32(0);
+    self.cg_e8(0x57); self.cg_e8(0x56); self.cg_e8(0x52);    // push rdi, rsi, rdx
+    self.cg_e8(0x41); self.cg_e8(0x52);                      // push r10
+    self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0xC6);    // mov rsi, r8
+    self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0xCA);    // mov rdx, r9
+    self.cg_emitProxyCall(2);
+    self.cg_e8(0x41); self.cg_e8(0x5A);                      // pop r10
+    self.cg_e8(0x5A); self.cg_e8(0x5E); self.cg_e8(0x5F);    // pop rdx, rsi, rdi
+    // -EISCONN (-106): verbundener TCP-Socket, die Adresse zaehlt dort nicht
+    self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xF8); self.cg_e8(0x96);   // cmp rax, -106
+    self.cg_e8(0x74); self.cg_e8(0x09);                      // je SENDEN
+    self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);    // test rax, rax
+    self.cg_e8(0x0F); self.cg_e8(0x88);                      // js ENDE (rax = -errno)
+    var jEnde: int64 := self.codeLen; self.cg_e32(0);
+    // SENDEN:
+    poke32(self.code + jDirekt, self.codeLen - jDirekt - 4);
+    self.cg_e8(0x4D); self.cg_e8(0x31); self.cg_e8(0xC0);    // xor r8, r8
+    self.cg_e8(0x4D); self.cg_e8(0x31); self.cg_e8(0xC9);    // xor r9, r9
+    self.cg_movRaxImm(44); self.cg_e8(0x0F); self.cg_e8(0x05);
+    poke32(self.code + jEnde, self.codeLen - jEnde - 4);
+  }
+
   // Zwei Werte in EINER Deklaration: welcher gilt, waere geraten.
   fn _capDoppelt(): void {
     EPrintStrLn("FEHLER: @capabilities: port oder host doppelt in einer Deklaration -- je Ziel eine eigene Deklaration"c);
@@ -46167,13 +46206,15 @@ pub type Codegen = class {
   fn cg_computeRestrict(astHead: int64): void {
     px_restrict_reset();
     seccomp_set_tfo_sperre(0);
+    seccomp_set_listen_sperre(0);
+    seccomp_set_udp_sperre(0);
     if self.lcbsProxyEnabled == 0 { return; }
     if self.lcbsCompatMode != 0 { return; }
-    var offen: int64 := 0;    // Bit je Operation (0 tcp.connect, 1 tcp.bind, 2 udp.bind)
+    var offen: int64 := 0;    // Bit je Operation (0 tcp.connect, 1 tcp.bind, 2 udp.bind, 3 udp.connect)
     var eng:   int64 := 0;
     var execOffen: int64 := 0;
     var execEng:   int64 := 0;
-    var ip: int64 := alloc(16);
+    var ip: int64 := alloc(40);
     var ni: int64 := astHead;
     while ni >= 0 {
       var capDecl: int64 := 0 - 1;
@@ -46187,11 +46228,13 @@ pub type Codegen = class {
         if cid == 16 { op := 0; }
         if cid == 15 { op := 1; }
         if cid == 17 { op := 2; }
+        if cid == 18 { op := 3; }
         if op >= 0 || cid == 26 {
           var lo: int64 := 0 - 1;
           var hi: int64 := 0 - 1;
-          var addr: int64 := 0;
-          var amask: int64 := 0;
+          var fam: int64 := 0;
+          var w: int64 := 0;
+          while w < 5 { poke64(ip + w * 8, 0); w += 1; }
           var pfad: int64 := 0 - 1;
           var arg: int64 := self.cg_nc0(capDecl);
           while arg >= 0 {
@@ -46206,10 +46249,8 @@ pub type Codegen = class {
               if self.cg_nival(val) > 0 { lo := self.cg_nival(val); hi := lo; }
             }
             if self.cg_seq(key, klen, "host"c, 4) != 0 && (vk == CGN_LIT_STR || vk == 113) {
-              if px_ipv4((self.pSrc as int64 + self.cg_nsoff(val)) as pchar, self.cg_nslen(val), ip) != 0 {
-                if amask != 0 { self._capDoppelt(); }
-                addr := peek64(ip); amask := peek64(ip + 8);
-              }
+              if fam != 0 { self._capDoppelt(); }
+              fam := px_ip((self.pSrc as int64 + self.cg_nsoff(val)) as pchar, self.cg_nslen(val), ip);
               if vk == 113 && self.cg_nival(val) > 0 {
                 if lo >= 0 { self._capDoppelt(); }
                 lo := self.cg_nival(val); hi := lo;
@@ -46227,12 +46268,12 @@ pub type Codegen = class {
                 exit(1);
               }
             }
-          } else if lo < 0 && amask == 0 {
+          } else if lo < 0 && fam == 0 {
             offen := offen | (1 << op);
           } else {
             eng := eng | (1 << op);
             if lo < 0 { lo := 0; hi := 65535; }
-            if px_add_rule(op, lo, hi, addr, amask) == 0 {
+            if px_add_rule(op, lo, hi, ip) == 0 {
               EPrintStrLn("FEHLER: @capabilities: mehr als 32 port/host-Einschraenkungen"c);
               exit(1);
             }
@@ -46242,8 +46283,19 @@ pub type Codegen = class {
       }
       ni := self.cg_nnext(ni);
     }
-    free(ip, 16);
-    var bits: int64 := eng & (offen ^ 7);
+    free(ip, 40);
+    var bits: int64 := eng & (offen ^ 15);
+    // #4023: udp.connect laesst sich nur einschraenken, wenn keine andere
+    // Capability sendto mit Zieladresse braucht.
+    var ui: int64 := 0;
+    while ui < self.lcbsCapCount {
+      var uid: int64 := peek64(self.lcbsCapBuf + ui * 8);
+      if (bits & 8) != 0 && (uid == 17 || uid == 19 || uid == 20) {
+        bits := bits & 7;
+        EPrintStrLn("warning: port:/host: an network.udp.connect wird NICHT durchgesetzt -- network.udp.bind, network.unix oder network.raw erlauben Senden an jede Adresse (#4023)"c);
+      }
+      ui += 1;
+    }
     px_restrict_ops(bits);
     px_restrict_exec(execEng & (execOffen ^ 1));
     // fs.exec gibt execveat im Hauptprozess frei -- am Proxy vorbei. Die
@@ -46256,6 +46308,8 @@ pub type Codegen = class {
       ci += 1;
     }
     seccomp_set_tfo_sperre(bits & 1);
+    seccomp_set_listen_sperre(bits & 2);
+    seccomp_set_udp_sperre(bits & 8);
   }
 
   // WP-R11: Generiert Proxy-BPF in Datensektion + reserviert proxy_fd-Slot.
@@ -46310,7 +46364,12 @@ pub type Codegen = class {
   // #3336: Aufrufstelle fuer sys_socket/sys_connect/sys_bind, wenn ein Proxy
   // existiert. Eingang wie beim Systemaufruf (rdi, rsi, rdx); op = Proxy-Operation.
   fn cg_emitProxyCall(op: int64) {
-    if (op == 1) {
+    if (op == 6) {   // #4023: listen(fd, backlog)
+      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xF2);  // mov rdx, rsi   (a2 = backlog)
+      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xFE);  // mov rsi, rdi   (a1 = fd)
+      self.cg_e8(0x31); self.cg_e8(0xC9);                    // xor ecx, ecx
+      self.cg_e8(0x4D); self.cg_e8(0x31); self.cg_e8(0xC9);  // xor r9, r9
+    } else if (op == 1) {
       self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xD1);  // mov rcx, rdx   (a3)
       self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xF2);  // mov rdx, rsi   (a2)
       self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xFE);  // mov rsi, rdi   (a1)
@@ -46404,6 +46463,27 @@ pub type Codegen = class {
     poke32(self.code + jSkip1, self.codeLen - jSkip1 - 4);
     poke32(self.code + jSkip2, self.codeLen - jSkip2 - 4);
     self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC4); self.cg_e8(0x10);  // add rsp, 16
+  }
+
+  // #4023: Eine fs-Capability OHNE path: gibt ihre Rechte ueber "/" frei. Was
+  // davon auch ein path: traegt, ist nicht beschraenkt (fs.read(path:) neben
+  // fs.exec: Lesen bleibt ueberall offen).
+  fn cg_warnFsUeberdeckt(): void {
+    if self.lcbsCompatMode != 0 { return; }
+    var i: int64 := 0;
+    while i < self.lcbsFsArgCount {
+      var offen: int64 := self.lcbsFsRootMask & landlock_allowed_for_cap(peek64(self.lcbsFsArgBuf + i * 24));
+      // Bit 3 = LANDLOCK_ACCESS_FS_READ_DIR, das fast jede fs-Capability mitbringt
+      if offen == 8 {
+        EPrintStrLn("warning: fs path: beschraenkt das Auflisten von Verzeichnissen NICHT -- eine fs-Capability ohne path: erlaubt es ueberall (#4023)"c);
+        return;
+      }
+      if offen != 0 {
+        EPrintStrLn("warning: fs path: wird NICHT vollstaendig durchgesetzt -- eine fs-Capability ohne path: (z. B. fs.exec) gibt dieselben Rechte ueberall frei (#4023)"c);
+        return;
+      }
+      i += 1;
+    }
   }
 
   // WP-R10: Berechnet Landlock-Bitmasks nach cg_collectCaps().
@@ -46995,6 +47075,7 @@ pub type Codegen = class {
     self.cg_computeProxy();        // WP-R11: Proxy-Bedarf bestimmen
     self.cg_computeRestrict(head); // #3890: port/host/process.exec(path:)
     self.cg_computeLandlock();     // WP-R10: Landlock-Bitmasks
+    self.cg_warnFsUeberdeckt();    // #4023
     self.cg_genCompatWarnSection(); // WP-25.2: Compat-Warnung in Datensektion
     self.cg_genProxyBpfSection();  // WP-R11: Proxy-BPF + proxy_fd-Slot in Datensektion
     // #1878: VOR dem BPF — der Filter muss wissen, ob ein Sweep kommt, sonst
