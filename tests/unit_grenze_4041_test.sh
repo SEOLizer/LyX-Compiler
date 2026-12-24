@@ -46,6 +46,7 @@ pub enum E { Rot, Gruen, Blau }
 pub con K: E := E.Gruen;
 pub con B: bool := true;
 pub con C: char := 'x';
+pub con F: f64 := -1.5;
 pub type T = class { fn t(a: int64): [int64, int64] { return (a, a + 1); } };
 pub fn paar(a: int64): [int64, int64] { return (a, a * 2); }
 LYX
@@ -59,13 +60,13 @@ fn main(): int64 {
   PrintLn(virt(mkP())); PrintLn(virt(mkQ())); PrintLn(virt(new P() as A)); PrintLn(ruf(mkI()));
   var j: J := new J(); j.x := 5; PrintLn(j.x);
   var p: A := mkP(); PrintLn(p.w(1));
-  PrintLn(K); PrintLn(B); PrintLn(C); if K == E.Gruen { PrintLn(1); }
+  PrintLn(F); PrintLn(K); PrintLn(B); PrintLn(C); if K == E.Gruen { PrintLn(1); }
   var t: T := new T(); var q, r := t.t(5); PrintLn(q); PrintLn(r);
   var s, u := paar(7); PrintLn(s); PrintLn(u);
   return 0;
 }
 LYX
-W="1000 2000 3000 77 5 1000 1 true 120 1 5 6 7 14"
+W="1000 2000 3000 77 5 1000 -1.500000 1 true 120 1 5 6 7 14"
 for t in arm64 riscv64; do
   q="$QEMU_ARM64"; [ $t = riscv64 ] && q="$QEMU_RISCV64"
   mkdir "$TMP/$t"; cp "$TMP"/s/*.lyx "$TMP/$t/"
@@ -77,6 +78,20 @@ for t in arm64 riscv64; do
   o="$(cd "$TMP/$t" && timeout 20 "$q" ./p | tr '\n' ' ')"
   [ "${o% }" = "$W" ] && pass "$t: .lyu" || fail "$t: [$o] $(grep -iE 'error|lyxc:' "$TMP/c.log" | head -3)"
 done
+# Als Quelle: private Klasse OHNE eigene Methoden, gleichnamig im Programm --
+# die Basis verteilte in den Rumpf der Klasse des Programms (5 5 statt 11 5).
+# Nicht als .lyu und nicht x86-64: dort bricht schon der Uebersetzer ab.
+mkdir "$TMP/q"; cp "$TMP/s/a.lyx" "$TMP/q/"
+printf 'unit r;\nimport a;\ntype R = class extends A { };\npub fn mkR(): A { return new R() as A; }\n' > "$TMP/q/r.lyx"
+printf 'import a;\nimport r;\ntype R = class extends A { override fn w(k: int64): int64 { return 5; } };\nfn main(): int64 { PrintLn(virt(mkR())); PrintLn(virt(new R() as A)); return 0; }\n' > "$TMP/q/m.lyx"
+for t in arm64 riscv64; do
+  q="$QEMU_ARM64"; [ $t = riscv64 ] && q="$QEMU_RISCV64"
+  (cd "$TMP/q" && "$LYXC" m.lyx --target=$t -I . --std-path="$ROOT" -o p) > "$TMP/c.log" 2>&1
+  o="$(cd "$TMP/q" && timeout 20 "$q" ./p | tr '\n' ' ')"
+  [ "${o% }" = "11 5" ] && pass "$t: methodenlose private Klasse" || fail "$t: [$o] $(grep -iE 'error|lyxc:' "$TMP/c.log" | head -3)"
+  rm -f "$TMP/q/p"
+done
+
 # x86-64: Konstanten mit Typ aus einer .lyu mit Objektcode
 mkdir "$TMP/x"
 printf 'unit k;\npub enum E { Rot, Gruen, Blau }\npub con K: E := E.Gruen;\npub con B: bool := true;\npub con C: char := '"'x'"';\npub fn f(): int64 { return 1; }\n' > "$TMP/x/k.lyx"
