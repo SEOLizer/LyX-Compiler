@@ -46,4 +46,18 @@ if [ $AIO = 1 ]; then
   hat "$TMP/s" "^peer=0" "mehrfach: drei fehlerfreie CONNECTION_CLOSE"
 fi
 
+# ── Eigene Verbindungs-IDs (NEW_CONNECTION_ID / RETIRE_CONNECTION_ID) ──
+server wandern; lyxclient wandern; wait $SRV
+hat "$TMP/c" "^mig1=1" "CIDs: Lyx-Client wandert am Lyx-Server"
+hat "$TMP/c" "^mig2=1" "CIDs: zweiter Wechsel (ID nachgeliefert)"
+hat "$TMP/c" "^echo2=1" "CIDs: 100000 Byte bitgleich danach"
+hat "$TMP/s" "^echos=3" "CIDs: Server hat alle drei Stroeme bedient"
+if [ $AIO = 1 ]; then
+  server cids; peer cids; wait $SRV
+  hat "$TMP/c" "^vorrat 3$" "CIDs: aioquic bekommt drei Ersatz-IDs"
+  hat "$TMP/c" "^verschieden 9" "CIDs: acht Wechsel auf immer neue IDs"
+  hat "$TMP/c" "^vorrat_danach 3$" "CIDs: zurueckgegebene IDs werden ersetzt"
+  hat "$TMP/c" "^echo_danach 1" "CIDs: Verbindung laeuft danach bitgleich"
+fi
+
 echo "--- $PASS PASS, $FAIL FAIL"; [ "$FAIL" -eq 0 ]
