@@ -185,6 +185,11 @@ srv_ssl() { # sigs (lyx) -> s_client-Protokoll in $d/cli.txt
 }
 
 # ── Rangfolge: RSA-Schluessel, drei PSS-Verfahren ────────────────────────
+# #4053: RSA-4096 signiert 512 Byte; die alte Schranke 480 brach den Handschlag ab.
+d="$TMP/rsa4096"; pki "$d" "rsa:4096" || { echo "FAIL openssl rsa4096"; exit 1; }
+srv_ssl ""
+pruefe "RSA-4096: Server signiert, Handschlag steht" "$([ "$(digest "$d/cli.txt")" = SHA256 ] && echo 1 || echo 0)"
+
 d="$TMP/rsa"; pki "$d" "rsa:2048" || { echo "FAIL openssl rsa"; exit 1; }
 srv_ssl ""
 pruefe "Vorgabe: Server signiert mit SHA256" "$([ "$(digest "$d/cli.txt")" = SHA256 ] && echo 1 || echo 0)"

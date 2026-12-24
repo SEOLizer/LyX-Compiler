@@ -43,4 +43,48 @@ LYXEOF
 out="$(ulimit -v 2000000; timeout 60 "$TMP/p")"; rc=$?
 echo "$out"
 [ "$rc" = 0 ] && [ "$out" = "falsch=0" ] || { echo "FAIL: rc=$rc"; exit 1; }
+
+# #4053: eine lange Suche haelt andere nicht auf. Gemessen wird die REIHENFOLGE:
+# 200 kurze Suchen sind fertig, bevor die lange es ist (mit dem Schloss nie).
+cat > "$TMP/q.lyx" <<'LYXEOF'
+import std.alloc;
+import std.io;
+import std.thread;
+import std.regex;
+
+var gestartet: int64 := 0;
+var fertig: int64 := 0;
+
+fn lang(idx: int64): int64 {
+  var n: int64 := 32000000;
+  var t: int64 := alloc(n + 1);
+  var i: int64 := 0;
+  while (i < n) { poke8(t + i, 97); i += 1; }
+  poke8(t + n, 0);
+  atomic_fetch_add(@gestartet, 1);
+  var r: int64 := RegexSearch("(x|y)*z"c, t as pchar);
+  atomic_fetch_add(@fertig, 1);
+  return r;
+}
+
+pub fn main(): int64 {
+  var a: Thread := ThreadCreate(lang as int64, 0);
+  while (atomic_load(@gestartet) == 0) { cpu_pause(); }
+  var w: int64 := 0;
+  while (w < 2000000) { cpu_pause(); w += 1; }
+  var i: int64 := 0;
+  var falsch: int64 := 0;
+  while (i < 200) { if (RegexSearch("b+c"c, "aabbc"c) != 2) { falsch += 1; } i += 1; }
+  var waehrend: int64 := 0;
+  if (atomic_load(@fertig) == 0) { waehrend := 1; }
+  PrintStr("waehrenddessen="c); PrintInt(waehrend);
+  PrintStr(" falsch="c); PrintInt(falsch); PrintStr("\n"c);
+  ThreadJoin(a);
+  return 0;
+}
+LYXEOF
+"$LYXC" "$TMP/q.lyx" --std-path="$ROOT" -o "$TMP/q" > "$TMP/c.log" 2>&1 || { cat "$TMP/c.log"; echo "FAIL: Uebersetzung (lang/kurz)"; exit 1; }
+out="$(ulimit -v 2000000; timeout 60 "$TMP/q")"; rc=$?
+echo "$out"
+[ "$rc" = 0 ] && [ "$out" = "waehrenddessen=1 falsch=0" ] || { echo "FAIL: rc=$rc"; exit 1; }
 echo "PASS"

@@ -11,10 +11,15 @@ TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 cd "$ROOT"
 
 cat > "$TMP/fake.c" <<'CEOF'
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 static int rc(const char *f) { const char *w = getenv("FAKE_FAIL"); return w && !strcmp(w, f) ? -22 : 1; }
-int snd_pcm_open(void **h, const char *d, int s, int m) { *h = (void *)1; return 0; }
+int snd_pcm_open(void **h, const char *d, int s, int m) {
+  *h = (void *)1;
+  if (getenv("FAKE_NAME")) { fprintf(stderr, "[%s]\n", d); return strcmp(d, "weg") ? 0 : -19; }
+  return 0;
+}
 int snd_pcm_close(void *h) { return 0; }
 int snd_pcm_hw_params_malloc(void **p) { *p = (void *)1; return rc("malloc"); }
 void snd_pcm_hw_params_free(void *p) {}
@@ -55,4 +60,21 @@ pruef ""       "0 1 64 0"
 for s in malloc any access format rate channels params; do pruef "$s" "-1 1 64 0"; done
 pruef prepare  "0 -22 64 0"
 pruef writei   "0 1 -32 0"
+# #4053: AudioOpen reicht sein Argument an snd_pcm_open durch.
+cat > "$TMP/d.lyx" <<'LYXEOF'
+import std.io;
+import std.audio.playback;
+
+pub fn main(): int64 {
+  PrintInt(AudioOpen("hw:7,1"c)); PrintStr(" "c);
+  PrintInt(AudioOpen("weg"c)); PrintStr(" "c);
+  PrintInt(AudioOpen(""c)); PrintStr(" "c);
+  PrintInt(AudioOpen(0 as pchar)); PrintStr("\n"c);
+  return 0;
+}
+LYXEOF
+"$LYXC" "$TMP/d.lyx" --std-path="$ROOT" -o "$TMP/d" > "$TMP/c.log" 2>&1 || { cat "$TMP/c.log"; echo "FAIL: Uebersetzung AudioOpen"; exit 1; }
+ist="$(ulimit -v 3000000; FAKE_NAME=1 LD_LIBRARY_PATH="$TMP" timeout 30 "$TMP/d" 2>&1 | tr '\n' ' ')"
+soll="[hw:7,1] 1 [weg] 0 [default] 1 [default] 1 "
+if [ "$ist" = "$soll" ]; then echo "PASS AudioOpen(device)"; else echo "FAIL AudioOpen(device): '$ist' statt '$soll'"; FEHLER=1; fi
 exit $FEHLER

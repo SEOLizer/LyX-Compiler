@@ -55,6 +55,13 @@ pub fn main(): int64 {
   while (i < 300) { poke8(lang + i, 97); i := i + 1; }
   poke8(lang + 300, 0);
   Z(Parse(lang as pchar, b));
+  // #4053: IPv6-Hosts werden geklammert, andere nicht; beides zurueckgelesen.
+  T(URLBuild("http"c, "::1"c, 8080, "/x"c, ""c, ""c));
+  T(URLBuild("http"c, "[fe80::1]"c, 0, ""c, ""c, ""c));
+  T(URLBuild("http"c, "h.de"c, 81, ""c, ""c, ""c));
+  Z(Build("https"c, "2001:db8::2"c, 443, "/y"c, b)); T(b);
+  T(GetHostname(URLBuild("http"c, "::1"c, 8080, "/x"c, ""c, ""c)));
+  Z(GetPort(URLBuild("http"c, "::1"c, 8080, "/x"c, ""c, ""c)));
   return 0;
 }
 LYXEOF
@@ -99,6 +106,13 @@ soll="$(cat <<'SOLL'
 [https]
 [h.com]
 0
+[http://[::1]:8080/x]
+[http://[fe80::1]]
+[http://h.de:81]
+27
+[https://[2001:db8::2]:443/y]
+[::1]
+8080
 SOLL
 )"
 [ "$rc" = 0 ] && [ "$out" = "$soll" ] || { diff <(echo "$soll") <(echo "$out"); echo "FAIL: rc=$rc"; exit 1; }
