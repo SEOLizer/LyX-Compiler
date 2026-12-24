@@ -256,4 +256,23 @@ utype S: T = 1;
 fn f(a: M): S { return a; }
 fn main(): int64 { return 0; }' "Dimensionsgrenzen"
 
+wert "Zwei Namen mit gleichem Faktor bleiben zuweisbar" "x86" 'dim L;
+utype M: L = 1;
+utype Me: L = 1;
+fn main(): int64 { var xs: [2]M; var ys: [2]Me; xs[0] := 4; ys := xs; PrintLn(ys[0]); return 0; }' "4.000000"
+printf 'unit u.ds;\npub dim L;\npub dim T;\npub utype M: L = 1;\npub utype Km: L = 1000;\npub utype S: T = 1;\n' > "$TMP/u/ds.lyx"
+printf 'unit u.a1;\nimport u.ds;\npub fn sumK(a: [2]Km): Km { return a[0] + a[1]; }\npub fn retK(): [2]Km { var r: [2]Km; return r; }\n' > "$TMP/u/a1.lyx"
+printf 'unit u.a2;\nimport u.ds;\npub fn f2(): int64 { var xs: [2]M; var ys: [2]Km; ys := xs; return 0; }\n' > "$TMP/u/a2.lyx"
+printf 'unit u.a3;\nimport u.ds;\nfn conv<A, B>(a: A): B { return a; }\npub fn f3(): int64 { var m: M := 2; var s: S := conv<M, S>(m); return 0; }\n' > "$TMP/u/a3.lyx"
+laut "gemischte Arrays ueber die Unit-Grenze: Argument" 'import u.ds;
+import u.a1;
+fn main(): int64 { var xs: [2]M; PrintLn(sumK(xs)); return 0; }' "Array-Element"
+laut "gemischte Arrays ueber die Unit-Grenze: Rueckgabe" 'import u.ds;
+import u.a1;
+fn main(): int64 { var xs: [2]M := retK(); return 0; }' "Array-Element"
+laut "gemischte Arrays im Rumpf einer importierten Unit" 'import u.a2;
+fn main(): int64 { return f2(); }' "Array-Element"
+laut "Typargument im Rumpf einer importierten Unit" 'import u.a3;
+fn main(): int64 { return f3(); }' "Typargument"
+
 [ "$FAIL" = 0 ] && echo "ALL PASS" && exit 0; exit 1
