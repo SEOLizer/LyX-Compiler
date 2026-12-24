@@ -82,4 +82,26 @@ hat "$TMP/x" "^verworfen" "Verlust: die Zwischenstation hat wirklich verworfen"
 hat "$TMP/c" "^stroeme_gut=100" "Verlust: MAX_STREAMS wird wiederholt, 100 Streams bitgleich"
 hat "$TMP/c" "^uni_gut=30" "Verlust: 30 unidirektionale Streams"
 
+# ── Pfadpruefung (RFC 9000 8.2, 9) ──
+# Nur pruefende Rahmen vom neuen Port: genau EINE Antwort dorthin (PATH_RESPONSE,
+# aufgefuellt), kein Wechsel -- ein wechselnder Server schickt zusaetzlich seine
+# eigene PATH_CHALLENGE. Nach der aktiven Migration sendet er an eine neue ID.
+server wandern; proxy probe; lyxclient wandern "$VPORT"; kill $SRV $PX 2>/dev/null; wait $SRV 2>/dev/null
+P1="$(grep '^srv 1 .* gesperrt' "$TMP/x" | awk '{print $3}' | tr '\n' ' ')"
+[ "$(echo $P1 | wc -w)" = 1 ] && [ "${P1%% *}" -ge 1200 ] && ok "Probe: genau eine aufgefuellte Antwort auf dem neuen Pfad" || no "Probe: Antworten auf dem neuen Pfad" "'$P1' $(grep -c . "$TMP/x")"
+hat "$TMP/c" "^mig1=1" "Probe: die Migration gelingt trotzdem"
+hat "$TMP/c" "^echo2=1" "Probe: Daten danach bitgleich"
+ID0="$(grep '^srv 0 ' "$TMP/x" | awk '{print $4}' | tail -1)"
+ID1="$(grep '^srv 1 ' "$TMP/x" | awk '{print $4}' | tail -1)"
+[ -n "$ID1" ] && [ "$ID0" != "$ID1" ] && ok "Migration: der Server wechselt selbst die Verbindungs-ID" || no "Migration: Server-DCID" "$ID0 $ID1"
+# NAT-Umbindung unter einem winzigen Paket: die erste Pruefung passt nur
+# unaufgefuellt in die 3x-Grenze, also folgt eine zweite mit 1200 Byte.
+server klein; proxy rebind; lyxclient klein "$VPORT"; wait $SRV; kill $PX 2>/dev/null
+hat "$TMP/x" "^umgebunden [0-9][0-9]$" "MTU: Umbindung unter einem Paket unter 100 Byte"
+K="$(grep '^srv 1 ' "$TMP/x" | awk '{print $3}' | head -1)"
+[ -n "$K" ] && [ "$K" -lt 400 ] && ok "MTU: erste Pruefung unaufgefuellt ($K Byte)" || no "MTU: erste Pruefung" "'$K'"
+grep '^srv 1 ' "$TMP/x" | awk '$3>=1200{f=1} END{exit !f}' && ok "MTU: zweite Pruefung mit 1200 Byte" || no "MTU: keine 1200-Byte-Pruefung" "$(grep '^srv 1' "$TMP/x" | head | tr '\n' ' ')"
+hat "$TMP/c" "^gut=2" "MTU: Daten auf dem neuen Pfad"
+hat "$TMP/s" "^rc_ende=0\|^peer=0" "MTU: Verbindung fehlerfrei beendet"
+
 echo "--- $PASS PASS, $FAIL FAIL"; [ "$FAIL" -eq 0 ]

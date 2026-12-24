@@ -1,7 +1,12 @@
 # UDP-Zwischenstation zu tests/quic_transport_4025_test.sh (#4025).
 # Aufruf: quic_4025_proxy.py <zielport> <modus>. Meldet "PORT n"; laeuft, bis
-# er beendet wird. Modi: verlust (jedes 7. Datagramm je Richtung faellt weg).
-import socket, select, sys
+# er beendet wird. Modi:
+#   verlust  jedes 7. Datagramm je Richtung faellt weg
+#   probe    jeder neue Client-Port bekommt eine eigene Server-Seite; nach seinem
+#            ersten Datagramm sind 700 ms lang alle weiteren gesperrt
+#   rebind   nach einer Pause von 300 ms wechselt einmal die Server-Seite (NAT)
+# Meldet je Server-Datagramm mit kurzem Kopf: "srv <pfad> <byte> <dcid>".
+import socket, select, sys, time
 
 ZIEL, MODUS = ("127.0.0.1", int(sys.argv[1])), sys.argv[2]
 
@@ -10,23 +15,54 @@ def melde(*a):
     print(*a, flush=True)
 
 
-vorn = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-vorn.bind(("127.0.0.1", 0))
-hinten = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-hinten.bind(("127.0.0.1", 0))
+
+
+def neu():
+    x = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    x.bind(("127.0.0.1", 0))
+    return x
+
+
+vorn = neu()
+pfade = [neu()]          # Server-Seiten; Index = Pfadnummer
+ports = {}               # Client-Port -> Pfad
 melde("PORT", vorn.getsockname()[1])
 klient, n = None, [0, 0]
+sperre, zuletzt, gewechselt = {}, 0.0, False
 while True:
-    for s in select.select([vorn, hinten], [], [], 60)[0]:
+    for s in select.select([vorn] + pfade, [], [], 60)[0]:
         daten, von = s.recvfrom(65535)
         r = 0 if s is vorn else 1
-        if r == 0:
-            klient = von
         n[r] += 1
+        jetzt = time.monotonic()
         if MODUS == "verlust" and n[r] % 7 == 3:
             melde("verworfen", r)
             continue
         if r == 0:
-            hinten.sendto(daten, ZIEL)
+            klient = von
+            if von not in ports:
+                if ports and MODUS == "probe":
+                    pfade.append(neu())
+                    sperre[len(pfade) - 1] = jetzt + 0.7
+                    ports[von] = len(pfade) - 1
+                    melde("neuer_pfad", ports[von], len(daten))
+                    pfade[ports[von]].sendto(daten, ZIEL)
+                    continue
+                ports[von] = len(pfade) - 1
+            if MODUS == "rebind" and not gewechselt and zuletzt and jetzt - zuletzt > 0.3:
+                gewechselt = True
+                pfade.append(neu())
+                ports[von] = len(pfade) - 1
+                melde("umgebunden", len(daten))
+            zuletzt = jetzt
+            k = ports[von]
+            if jetzt < sperre.get(k, 0):
+                continue
+            pfade[k].sendto(daten, ZIEL)
         elif klient:
-            vorn.sendto(daten, klient)
+            k = pfade.index(s)
+            if not daten[0] & 0x80:
+                melde("srv", k, len(daten), daten[1:9].hex(), "gesperrt" if jetzt < sperre.get(k, 0) else "")
+            zuletzt = jetzt
+            ziele = [p for p, i in ports.items() if i == k]
+            vorn.sendto(daten, ziele[-1] if ziele else klient)

@@ -803,6 +803,11 @@ type QV = class {
   validiert: int64; rxByte: int64; txByte: int64; vonIp: int64; vonPort: int64;
   altIp: int64; altPort: int64;        // letzte gepruefte Adresse (9.3.2)
   frageUm: int64; frageZahl: int64;    // laufende PATH_CHALLENGE des Servers
+  // 0 keine, 1 Adresspruefung, 2 MTU-Nachpruefung; klein: ging unaufgefuellt
+  frageArt: int64; frageKlein: int64;
+  pfadCid: int64;      // eigene ID, an die die Pakete des aktuellen Pfads gingen
+  nichtProbe: int64;   // das laufende Paket hat mehr als pruefende Rahmen (9.1)
+  dgGroesse: int64;    // Groesse des laufenden Datagramms
   dcidFest: int64;     // Antwort-SCID uebernommen
   tp: int64; tpLen: int64;
   peerTp: int64; peerTpGelesen: int64;
@@ -1253,8 +1258,9 @@ fn _qEigeneWeg(v: QV, seq: int64): int64 {
   return 0;
 }
 
-// Auf die gemerkte ID mit der kleinsten Nummer wechseln und die alte
-// zurueckgeben. false: kein Vorrat.
+// Auf die gemerkte ID mit der kleinsten Nummer wechseln. false: kein Vorrat.
+// Die alte Nummer meldet der Aufrufer ab (_qRetire) -- RETIRE_CONNECTION_ID ist
+// kein pruefender Rahmen und darf einer Pfadprobe nicht vorausgehen.
 fn _qCidWechseln(v: QV): bool {
   var k: int64 := 0 - 1;
   var i: int64 := 0;
@@ -1264,12 +1270,10 @@ fn _qCidWechseln(v: QV): bool {
   }
   if (k < 0) { return false; }
   var e: int64 := _qCid(v, k);
-  var alt: int64 := v.dcidSeq;
   v.dcidSeq := peek64(e + 8);
   v.dcidLen := peek64(e + 16);
   _qKopie(v.dcid, e + 24, v.dcidLen);
   poke64(e, 0);
-  _qRetire(v, alt);
   return true;
 }
 
@@ -1295,7 +1299,11 @@ fn _qNeueCid(v: QV, seq: int64, ret: int64, cid: int64, len: int64): int64 {
       _qKopie(z + 24, cid, len);
     }
   }
-  if (v.dcidSeq < v.cidWeg && !_qCidWechseln(v)) { return QUIC_ERR_PROTOCOL_VIOLATION; }
+  if (v.dcidSeq < v.cidWeg) {
+    var alt: int64 := v.dcidSeq;
+    if (!_qCidWechseln(v)) { return QUIC_ERR_PROTOCOL_VIOLATION; }
+    _qRetire(v, alt);
+  }
   return 0;
 }
 
@@ -1482,9 +1490,9 @@ fn _qZeit(v: QV) {
   while (l < 3) { _qVerluste(v, l); l += 1; }
   // Offene Pfadpruefung wiederholen; nach sechs Versuchen zurueck zur letzten
   // geprueften Adresse (9.3.2).
-  if (v.rolle == 1 && v.validiert == 0 && v.bestaetigt == 1
+  if (v.rolle == 1 && v.frageArt != 0
       && jetzt - v.frageUm >= (_qPtoBasis(v) << (v.frageZahl / 2))) {
-    if (v.frageZahl >= 6) { v.ip := v.altIp; v.port := v.altPort; v.validiert := 1; }
+    if (v.frageZahl >= 6) { v.ip := v.altIp; v.port := v.altPort; v.validiert := 1; v.frageArt := 0; }
     else { _qPfadFragen(v); }
   }
   var pto: int64 := _qPtoBasis(v) << v.ptoZahl;
@@ -1970,6 +1978,7 @@ fn _qRahmen(v: QV, ebene: int64, b: int64, ende: int64) {
       _qProtokoll(v, QUIC_ERR_PROTOCOL_VIOLATION); return;
     }
     if (typ != 0 && typ != 2 && typ != 3 && typ != $1C && typ != $1D) { elicit := true; }
+    if (typ != 0 && typ != $18 && typ != $1A && typ != $1B) { v.nichtProbe := 1; }
     if (typ == 0 || typ == 1) {
     } else if (typ == 2 || typ == 3) {
       gut := _qAckLesen(v, raum, b, ende, @pos, typ == 3);
@@ -2076,14 +2085,27 @@ fn _qRahmen(v: QV, ebene: int64, b: int64, ende: int64) {
         poke8(f, QUIC_FRAME_PATH_RESPONSE);
         _qKopie(f + 1, b + pos, 8);
         // b ist der Puffer von _qPumpe, nicht v.klar, das _qSende beschreibt.
-        v.auffuellen := 1;
+        // Die Antwort geht an die Adresse der Frage (8.2.2), auch wenn der Pfad
+        // noch nicht gewechselt ist; aufgefuellt nur innerhalb der 3x-Grenze.
+        if (v.dgGroesse * 3 >= Q_DATAGRAMM) { v.auffuellen := 1; }
+        var zip: int64 := v.ip;
+        var zport: int64 := v.port;
+        if (v.rolle == 1) { v.ip := v.vonIp; v.port := v.vonPort; }
         _qSende(v, 2, f, 9);
+        v.ip := zip; v.port := zport;
         pos += 8;
       }
     } else if (typ == $1B) {                     // PATH_RESPONSE
       gut := pos + 8 <= ende;
       if (gut) {
-        if (CTMemEqual(b + pos, v.frage, 8) == -1) { v.pfadOk := 1; v.validiert := 1; }
+        if (CTMemEqual(b + pos, v.frage, 8) == -1) {
+          v.pfadOk := 1; v.validiert := 1;
+          // Unaufgefuellt gefragt: der Pfad muss noch 1200 Byte belegen (8.2.1).
+          if (v.frageArt == 1 && v.frageKlein == 1) {
+            v.frageArt := 2; v.frageZahl := 0;
+            _qPfadFragen(v);
+          } else { v.frageArt := 0; }
+        }
         pos += 8;
       }
     } else if (typ == $1C || typ == $1D) {
@@ -2201,14 +2223,16 @@ fn _qPfadFragen(v: QV) {
   var f: int64 := v.rahmen;
   poke8(f, QUIC_FRAME_PATH_CHALLENGE);
   _qKopie(f + 1, v.frage, 8);
+  v.frageKlein := 0;
+  if (!_qBudget(v)) { v.frageKlein := 1; }
   v.auffuellen := 1;
   _qSende(v, 2, f, 9);
   v.frageUm := NowMs();
   v.frageZahl := v.frageZahl + 1;
 }
 
-// shortcut: es wird auf jedes neuere Paket umgeschaltet, nicht erst auf ein
-// nicht pruefendes (9.2); bei NAT-Umbindung ist das dasselbe.
+// Neuester, nicht nur pruefender Paket von anderer Adresse (9.3): dorthin
+// senden und den Pfad pruefen.
 fn _qPfadWechsel(v: QV, empfangen: int64) {
   if (v.validiert == 1) { v.altIp := v.ip; v.altPort := v.port; }
   v.frageZahl := 0;
@@ -2216,7 +2240,16 @@ fn _qPfadWechsel(v: QV, empfangen: int64) {
   v.validiert := 0; v.rxByte := empfangen; v.txByte := 0;
   v.cwnd := Q_FENSTER0; v.ssthresh := $7FFFFFFFFFFF; v.erholungAb := NowMs();
   v.srtt := 0; v.rttvar := 0; v.minRtt := 0; v.letzteRtt := 0; v.ptoZahl := 0;
+  // Die Gegenseite hat die ID gewechselt (aktive Migration): dann auch wir,
+  // sonst verknuepft unsere alte beide Pfade (9.5). Umbindung: ID bleibt.
+  var alt: int64 := 0 - 1;
+  if (v.rxCid != v.pfadCid) {
+    var seq: int64 := v.dcidSeq;
+    if (_qCidWechseln(v)) { alt := seq; }
+  }
+  v.frageArt := 1;
   _qPfadFragen(v);
+  if (alt >= 0) { _qRetire(v, alt); }
 }
 
 // Ein Paket ab b (ende = Datagrammende). Rueckgabe: Laenge des Pakets im
@@ -2316,26 +2349,27 @@ fn _qPaket(v: QV, b: int64, ende: int64, klar: int64): int64 {
     v.phaseAb := pn;
   }
   if (QUICReplayCheck(r.replay, pn) != 1) { return total; }
-  if (v.rolle == 1) {
-    if (ebene == 1) { v.validiert := 1; _qInitialAblegen(v); }
-    // Neue Quelladresse mit hoechster Paketnummer: dem Client folgen und den
-    // Pfad pruefen (9.3); bis zur Antwort gilt wieder die 3x-Grenze.
-    if (ebene == 2 && v.bestaetigt == 1 && pn > r.groesste
-        && (v.vonIp != v.ip || v.vonPort != v.port)) { _qPfadWechsel(v, total); }
-  }
-  if (pn > r.groesste) { r.groesste := pn; }
+  if (v.rolle == 1 && ebene == 1) { v.validiert := 1; _qInitialAblegen(v); }
+  var neueste: bool := pn > r.groesste;
+  if (neueste) { r.groesste := pn; }
   v.empfangenUm := NowMs();
   if (ebene != 2 && v.dcidFest == 0) {
     _qKopie(v.dcid, scidPos, scidLen);
     v.dcidLen := scidLen;
     v.dcidFest := 1;
   }
+  v.nichtProbe := 0;
   _qRahmen(v, ebene, klar, ct);
+  // Erst nach den Rahmen: ein nur pruefendes Paket wechselt den Pfad nicht (9.2).
+  if (v.rolle == 1 && ebene == 2 && neueste && v.nichtProbe == 1) {
+    if (v.bestaetigt == 1 && (v.vonIp != v.ip || v.vonPort != v.port)) { _qPfadWechsel(v, total); }
+    v.pfadCid := v.rxCid;
+  }
   return total;
 }
 
 fn _qDatagramm(v: QV, dg: int64, n: int64, von: int64, vport: int64, klar: int64) {
-  v.vonIp := von; v.vonPort := vport;
+  v.vonIp := von; v.vonPort := vport; v.dgGroesse := n;
   if (v.rolle == 1) {
     // Initial-Datagramme unter 1200 Byte verwerfen (14.1).
     if ((peek8(dg) & $F0) == $C0 && n < Q_DATAGRAMM) { return; }
@@ -2622,7 +2656,7 @@ fn _qNeu(ip: int64, port: int64, cfg: int64, rolle: int64, odcid: int64, olen: i
   v.maxUniPeer := 0; v.maxSdUniPeer := 0; v.maxSdLokalPeer := 0;
   v.rolle := rolle;
   v.validiert := 1 - rolle; v.rxByte := 0; v.txByte := 0; v.vonIp := ip; v.vonPort := port;
-  v.altIp := ip; v.altPort := port; v.frageUm := 0; v.frageZahl := 0; v.nBidi := 0; v.nUni := 0; v.peerN := 0; v.uniN := 0; v.maxBidiHier := Q_PEER; v.maxUniHier := Q_PEER; v.maxBidiNeu := 0; v.maxUniNeu := 0;
+  v.altIp := ip; v.altPort := port; v.frageUm := 0; v.frageZahl := 0; v.frageArt := 0; v.frageKlein := 0; v.pfadCid := 0; v.nichtProbe := 0; v.dgGroesse := 0; v.nBidi := 0; v.nUni := 0; v.peerN := 0; v.uniN := 0; v.maxBidiHier := Q_PEER; v.maxUniHier := Q_PEER; v.maxBidiNeu := 0; v.maxUniNeu := 0;
   v.rxSumme := 0; v.rxGelesen := 0; v.rxMaxData := Q_MAXDATEN; v.fensterNeu := 0;
   v.zuletzt := NowMs();
   v.cwnd := Q_FENSTER0; v.imFlug := 0; v.ssthresh := $7FFFFFFFFFFF; v.erholungAb := 0;
@@ -3062,6 +3096,7 @@ pub fn QUICMigrate(conn: QUICConn, zeitMs: int64): bool {
   var sock: UDPSocket := UDPSocketNew();
   if (sock.fd < 0) { return false; }
   var alt: int64 := v.fd;
+  var altSeq: int64 := v.dcidSeq;
   v.fd := sock.fd;
   if (!_qCidWechseln(v)) {
     v.fd := alt;
@@ -3071,6 +3106,7 @@ pub fn QUICMigrate(conn: QUICConn, zeitMs: int64): bool {
   v.pfadOk := 0;
   var bis: int64 := NowMs() + zeitMs;
   var wieder: int64 := 0;
+  var proben: int64 := 0;
   while (v.pfadOk == 0 && v.zu == 0 && NowMs() < bis) {
     if (NowMs() >= wieder) {
       // Jede Probe mit neuen Daten (8.2.1).
@@ -3079,7 +3115,16 @@ pub fn QUICMigrate(conn: QUICConn, zeitMs: int64): bool {
       poke8(f, QUIC_FRAME_PATH_CHALLENGE);
       _qKopie(f + 1, v.frage, 8);
       v.auffuellen := 1;
-      _qSende(v, 2, f, 9);
+      // Erst nur pruefen (9.1), ohne ACK. Bleibt die Antwort aus, mit PING
+      // wandern: manche Gegenstellen (aioquic) antworten erst auf ein nicht
+      // pruefendes Paket.
+      var ack: int64 := v.r2.ackOffen;
+      var fl: int64 := 9;
+      if (proben == 0) { v.r2.ackOffen := 0; }
+      else { poke8(f + 9, QUIC_FRAME_PING); fl := 10; }
+      _qSende(v, 2, f, fl);
+      if (proben == 0) { v.r2.ackOffen := ack; }
+      proben += 1;
       wieder := NowMs() + _qPtoBasis(v);
     }
     _qPumpe(v, 10);
@@ -3089,10 +3134,12 @@ pub fn QUICMigrate(conn: QUICConn, zeitMs: int64): bool {
     tot.fd := v.fd;
     v.fd := alt;
     UDPSocketClose(tot);
+    _qRetire(v, altSeq);
     return false;
   }
   tot.fd := alt;
   UDPSocketClose(tot);
+  _qRetire(v, altSeq);
   // Neuer Pfad: Fenster und Laufzeit von vorn (9.4).
   v.cwnd := Q_FENSTER0; v.ssthresh := $7FFFFFFFFFFF; v.erholungAb := NowMs();
   v.srtt := 0; v.rttvar := 0; v.minRtt := 0; v.letzteRtt := 0; v.ptoZahl := 0;
