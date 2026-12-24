@@ -24,14 +24,13 @@ if command -v as >/dev/null 2>&1; then
   [ -n "$soll" ] && [ "$ist" = "$soll" ] && ok "Bytes = as(Quelle)" || nok "Bytes weichen von der Quelle ab"
 else echo "SKIP Byte-Vergleich (as fehlt)"; fi
 
-# hardware.usb allein erlaubt den Syscall open nicht (SIGSYS, eigener Defekt);
-# die fs-Rechte mit path: bringen ihn mit, ohne /dev/bus/usb zu oeffnen.
-FS='fs.read(path: "/sys"), fs.write(path: "/sys")'
+# Vorangestellte fs-Rechte; leer = hardware.usb allein (gibt open selbst frei).
+FS=''
 
 # bau <name> <capabilities> <rumpf>
 bau() {
   printf 'import std.alloc;\n@capabilities([%s, system.exit])\nfn offen(p: pchar, f: int64): int64 { var fd: int64 := sys_open(p, f, 0); if fd >= 0 { var c: int64 := sys_close(fd); return 1; } return 0; }\nfn main(): int64 {\n%s\n}\n' \
-    "$FS, $2" "$3" > "$TMP/$1.lyx"
+    "$FS$2" "$3" > "$TMP/$1.lyx"
   "$LYXC" --std-path=. "$TMP/$1.lyx" -o "$TMP/$1" > "$TMP/$1.log" 2>&1 || { nok "$1 uebersetzt nicht: $(grep -i error "$TMP/$1.log" | head -1)"; return 1; }
 }
 
@@ -70,9 +69,9 @@ if command -v bwrap >/dev/null 2>&1 && mkdir -p "$TMP/bus" && im_baum true 2>/de
   grep -q "NICHT durchgesetzt" "$TMP/gm.log" && ok "Vereinigung mit nacktem hardware.usb gemeldet" || nok "Vereinigung ohne Meldung"
   bau fr 'hardware.usb(vendor: 0xaaaa), fs.read' "$RUMPF" && { grep -q "NICHT vollstaendig" "$TMP/fr.log" && ok "nacktes fs.read gemeldet" || nok "nacktes fs.read ohne Meldung"; }
 
-  FS='fs.read(path: "/dev"), fs.write(path: "/sys")'
+  FS='fs.read(path: "/dev"), fs.write(path: "/sys"), '
   bau fd 'hardware.usb(vendor: 0xaaaa)' "$RUMPF" && { grep -q "ueber / oder /dev" "$TMP/fd.log" && ok "fs-path ueber /dev gemeldet" || nok "fs-path ueber /dev ohne Meldung"; }
-  FS='fs.read(path: "/sys"), fs.write(path: "/sys")'
+  FS=''
 
   # Spaeter gestecktes Geraet: Knoten entsteht NACH dem Start, bleibt gesperrt.
   bau hp 'hardware.usb(vendor: 0xaaaa)' '  var z: int64 := offen("/dev/bus/usb/001/006"c, 0);

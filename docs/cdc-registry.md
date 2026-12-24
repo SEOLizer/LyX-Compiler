@@ -93,8 +93,6 @@ Für `vendor:` und `product:` an `hardware.usb` gilt:
 - Mehrere Angaben vereinigen sich. Ein `hardware.usb` ohne Angabe öffnet ganz `/dev/bus/usb`, der Compiler meldet das.
 - Zugelassen sind nur Geräte, die beim Programmstart vorhanden sind. Ein später gestecktes oder neu gestecktes Gerät bleibt gesperrt.
 - Eine `fs.*`-Capability ohne `path:` oder mit `path:` über `/` oder `/dev` öffnet die Knoten trotzdem. Der Compiler meldet das.
-- `hardware.usb` allein erlaubt den Systemaufruf `open` nicht. Das Programm braucht dafür eine `fs.*`-Capability, zum Beispiel `fs.read(path: "/sys")`.
-- Ohne Landlock bricht das Programm beim Start ab.
 
 Nachweis: `tests/usb_filter_4023_test.sh`.
 
@@ -102,6 +100,14 @@ Landlock kann Ports seit ABI 4 beschränken (Messrechner: ABI 8), aber nur für 
 Den Verbindungsaufbau führt der Proxy aus. Deshalb prüft der Proxy.
 
 Die `/`-Regel trägt neben einem `path:` nur noch die Rechte der `fs.*`-Namen ohne `path:`.
+
+### Hardware-Rechte und `open`
+
+`hardware.gpio`, `hardware.i2c`, `hardware.spi` und `hardware.usb` erlauben `open`, `read` und `close`.
+Landlock begrenzt den Zugriff auf den Gerätepfad.
+`O_CREAT` braucht weiter `fs.create`, `O_TRUNC` braucht `fs.write`.
+Ohne Landlock bricht das Programm beim Start ab.
+`hardware.block` nennt keinen Gerätepfad und erlaubt `open` nicht. Der Compiler meldet das.
 
 ### Hardware-Regeln hängen am Gerät des Laufs
 
@@ -144,10 +150,10 @@ Landlock der Grundlinie: handled=WRITE_FILE+READ_FILE, Regeln=-; lyxos-CAPS=0x0.
 | 18 | `network.udp.connect` | - | close, sendto, recvfrom, sendmsg, recvmsg, shutdown, getsockname, getpeername, socketpair, setsockopt, getsockopt, recvmmsg, sendmmsg | - | ja | 0x4 | host: Proxy, port: Proxy |
 | 19 | `network.unix` | - | close, socket [bedingt(arg0=0x1)], connect, accept, sendto, recvfrom, sendmsg, recvmsg, shutdown, bind, listen, getsockname, getpeername, socketpair, setsockopt, getsockopt, accept4, recvmmsg, sendmmsg | - | - | 0x4 | host: ohne Wirkung, port: ohne Wirkung |
 | 20 | `network.raw` | - | socket [bedingt(arg0=0x2&arg1=0x3 oder arg0=0x11&arg1=0x3)] | - | - | 0x4 | host: ohne Wirkung, port: ohne Wirkung |
-| 21 | `hardware.gpio` | - | ioctl [bedingt(arg1=0xb400)] | /dev/gpiochip0:(fehlt, keine Regel) | - | 0x100 | pin: ohne Wirkung |
-| 22 | `hardware.i2c` | - | ioctl [bedingt(arg1=0x700)] | /dev/i2c-0:EXECUTE+WRITE_FILE+READ_FILE | - | 0x100 | bus: Landlock |
-| 23 | `hardware.spi` | - | ioctl [bedingt(arg1=0x6b00)] | /dev/spidev0.0:(fehlt, keine Regel) | - | 0x100 | bus: Landlock, cs: Landlock |
-| 24 | `hardware.usb` | - | ioctl [bedingt(arg1=0x5500)] | /dev/bus/usb:EXECUTE+WRITE_FILE+READ_FILE+READ_DIR | - | 0x100 | vendor: Landlock, product: Landlock |
+| 21 | `hardware.gpio` | - | read, open [bedingt(arg1=0x0/0x1/0x2/0x3/0x9/0xb/0xc/0xd)], close, ioctl [bedingt(arg1=0xb400)], openat [bedingt(arg2=0x0/0x1/0x2/0x3/0x9/0xb/0xc/0xd)] | /dev/gpiochip0:(fehlt, keine Regel) | - | 0x100 | pin: ohne Wirkung |
+| 22 | `hardware.i2c` | - | read, open [bedingt(arg1=0x0/0x1/0x2/0x3/0x9/0xb/0xc/0xd)], close, ioctl [bedingt(arg1=0x700)], openat [bedingt(arg2=0x0/0x1/0x2/0x3/0x9/0xb/0xc/0xd)] | /dev/i2c-0:EXECUTE+WRITE_FILE+READ_FILE | - | 0x100 | bus: Landlock |
+| 23 | `hardware.spi` | - | read, open [bedingt(arg1=0x0/0x1/0x2/0x3/0x9/0xb/0xc/0xd)], close, ioctl [bedingt(arg1=0x6b00)], openat [bedingt(arg2=0x0/0x1/0x2/0x3/0x9/0xb/0xc/0xd)] | /dev/spidev0.0:(fehlt, keine Regel) | - | 0x100 | bus: Landlock, cs: Landlock |
+| 24 | `hardware.usb` | - | read, open [bedingt(arg1=0x0/0x1/0x2/0x3/0x9/0xb/0xc/0xd)], close, ioctl [bedingt(arg1=0x5500)], openat [bedingt(arg2=0x0/0x1/0x2/0x3/0x9/0xb/0xc/0xd)] | /dev/bus/usb:EXECUTE+WRITE_FILE+READ_FILE+READ_DIR | - | 0x100 | vendor: Landlock, product: Landlock |
 | 25 | `process.fork` | - | clone, fork, wait4 | - | - | 0x8 | - |
 | 26 | `process.exec` | - | close, sendmsg, recvmsg | - | ja | 0x8 | path: Proxy |
 | 27 | `process.signal` | - | rt_sigprocmask, kill, sigaltstack, tgkill | - | - | 0 (Warnung) | - |
