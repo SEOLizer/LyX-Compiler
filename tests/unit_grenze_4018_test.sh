@@ -29,6 +29,10 @@ pub type Fe = struct { v: [3]int32; s: pchar; };
 pub type Base = class { x: int64; nm: pchar; fn Create(v: int64) { self.x := v; } };
 pub enum E { Rot, Gruen, Blau }
 pub var two: [2][2]int64;
+pub type V = struct { a: int64; b: int64; };
+pub var gv: array<V>;
+pub fn setzV() { var v: V; v.a := 51; v.b := 52; push(gv, v); }
+pub fn lesV(): int64 { return gv[1].b; }
 pub var h: H;
 pub var ps: pchar;
 pub var m: Map<int64, int64>;
@@ -90,11 +94,15 @@ fn main(): int64 {
     PrintLn(priv());
     var z: Z := new Z();
     PrintLn(abst(z as Ab));
+    // Array<Struct> der Unit: beide Seiten muessen die Elemente inline fuehren.
+    setzV(); PrintLn(gv[0].b);
+    var w: V; w.a := 61; w.b := 62; push(gv, w); PrintLn(lesV());
+    for v in gv { PrintLn(v.a); }
     PrintLn(runter(d as A));
     return 0;
 }
 LYX
-SOLL=$'3\n20\n4\n98\n121\n101\n11\n-5\n115\n6\n5\n-2\n32\n42\n1\n2\n7023\n7\n30\n12345678\n1\n3\n11\n0\n11\n55\ninvalid cast'
+SOLL=$'3\n20\n4\n98\n121\n101\n11\n-5\n115\n6\n5\n-2\n32\n42\n1\n2\n7023\n7\n30\n12345678\n1\n3\n11\n0\n11\n55\n52\n62\n51\n61\ninvalid cast'
 
 # Nur mit Quell-Import: Enum-Konstante der Unit (in einer .lyu ohne Typ).
 cat > "$TMP/s/kk.lyx" <<'LYX'
@@ -117,7 +125,7 @@ lauf() { # name verzeichnis datei soll target qemu
 # x86-64 indiziert kein Aufrufergebnis (#2131, laut): dort ohne die zwei Zeilen.
 mkdir "$TMP/x"; cp "$TMP"/s/*.lyx "$TMP/x/"
 sed -i '/x := a8()\[1\]/d; /x := dyn()\[1\]/d' "$TMP/x/m.lyx"
-lauf x86_64 "$TMP/x" m.lyx $'3\n20\n4\n98\n121\n101\n11\n-5\n115\n6\n5\n42\n1\n2\n7023\n7\n30\n12345678\n1\n3\n11\n0\n11\n55\ninvalid cast' "" ""
+lauf x86_64 "$TMP/x" m.lyx $'3\n20\n4\n98\n121\n101\n11\n-5\n115\n6\n5\n42\n1\n2\n7023\n7\n30\n12345678\n1\n3\n11\n0\n11\n55\n52\n62\n51\n61\ninvalid cast' "" ""
 
 for z in "arm64:${QEMU_ARM64:-qemu-fehlt}" "riscv64:${QEMU_RISCV64:-qemu-fehlt}"; do
     t="${z%:*}"; q="${z#*:}"
