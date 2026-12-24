@@ -4,9 +4,9 @@
 # der Kopien aendert. Aufgezaehlt: Operation (Schreiben, Lesen, Sweep) x Behandler (liest,
 # schreibt 3, Sweep) x --tmr-pruefbits x vorab gekippte Kopie (keine, A, B, C). Bei hoechstens
 # einer gekippten Kopie darf ein Schreibzugriff des Behandlers nicht verloren gehen.
-# Zwei offene Faelle fehlen hier (docs/speicherregionen-2908.md, Abschnitt 9): ohne Pruefbits
-# ein unterbrochenes Schreiben bei gekippter Kopie mit lesendem Behandler oder Sweep (Abbruch
-# 1/1/1), mit Pruefbits zwei gekippte Kopien und ein Schreiben waehrend der Heilung.
+# #4044: auch die beiden frueher offenen Faelle. Ein Schreibzugriff ersetzt eine gekippte
+# Kopie vorab (sonst Abbruch 1/1/1 beim lesenden Behandler); die CRC-Heilung zweier Kopien
+# nutzt cmpxchg (sonst ging der Schreibzugriff des Behandlers verloren).
 # Vor dem Fix rot: VerifyIntegrity und der CRC-Voter schrieben alle drei Kopien zurueck.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
@@ -21,9 +21,9 @@ for bits in ohne mit; do
     case $op in schreiben) OP='g := 2;';; lesen) OP='x := g;';; sweep) OP='VerifyIntegrity();';; esac
     for beh in lesen schreiben sweep; do
       case $beh in lesen) HB='y := g;';; schreiben) HB='g := 3;';; sweep) HB='VerifyIntegrity();';; esac
-      for kipp in nein A B C; do
-        [ $op = schreiben ] && [ $kipp != nein ] && [ $bits = ohne ] && [ $beh != schreiben ] && continue   # offen, s. Kopf
-        case $kipp in nein) KP="";; A) KP='poke64(@g, 9);';; B) KP='poke64(@g + 4096, 9);';; C) KP='poke64(@g + 8192, 9);';; esac
+      for kipp in nein A B C AB; do
+        [ $kipp = AB ] && [ $bits = ohne ] && continue   # zwei gekippte Kopien heilt nur der CRC
+        case $kipp in nein) KP="";; A) KP='poke64(@g, 9);';; B) KP='poke64(@g + 4096, 9);';; C) KP='poke64(@g + 8192, 9);';; AB) KP='poke64(@g, 9); poke64(@g + 4096, 7);';; esac
         # Erlaubter Endwert: schreibt der Behandler, gilt 3 (beim unterbrochenen Schreiben auch 2).
         soll="1"; [ $op = schreiben ] && soll="2"
         [ $beh = schreiben ] && { soll="3"; [ $op = schreiben ] && soll="2|3"; }

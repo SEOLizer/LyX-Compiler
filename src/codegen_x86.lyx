@@ -3385,8 +3385,40 @@ pub type Codegen = class {
   }
 
   // #1141: Schreibzugriff — alle drei Kopien.
+  // #4044: VOR einem Schreibzugriff auf eine @redundant-Modulvariable eine gekippte Kopie
+  // aus der Mehrheit ersetzen. Sonst stehen mitten im Schreiben (A neu, B gekippt, C alt)
+  // drei verschiedene Werte, und ein lesender Signalbehandler bricht ab. Ohne Mehrheit
+  // bleibt alles stehen (der Schreibzugriff ersetzt ohnehin alle Kopien), gezaehlt wird
+  // nicht. rax (der Wert) bleibt. Dieselbe Rechnung wie _redVorheilen in ir_lower.lyx.
+  fn cg_emitTmrVorheilen(doff: int64) {
+    var b: int64 := doff + CG_TMR_STRIDE;
+    var c: int64 := doff + 2 * CG_TMR_STRIDE;
+    self.cg_e8(0x52); self.cg_e8(0x51);                                        // push rdx, rcx
+    self.cg_tmrLdQ(2, 1, doff);                                                // rdx = A
+    self.cg_tmrLdQ(1, 1, b);                                                   // rcx = B
+    self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xCA);                      // cmp rdx,rcx
+    var jNe: int64 := self.cg_tmrJcc32(0x85);
+    self.cg_e8(0x48); self.cg_e8(0x3B); self.cg_tmrMemDisp(2, 1, c);           // cmp rdx,[C]
+    var jOk: int64 := self.cg_tmrJcc32(0x84);
+    self.cg_tmrStQ(2, 1, c);                                                   // A==B: C ersetzen
+    var j1: int64 := self.cg_tmrJmp32();
+    self.cg_tmrPatch32(jNe, self.codeLen);
+    self.cg_e8(0x48); self.cg_e8(0x3B); self.cg_tmrMemDisp(1, 1, c);           // cmp rcx,[C]
+    var jBC: int64 := self.cg_tmrJcc32(0x85);
+    self.cg_tmrStQ(1, 1, doff);                                                // B==C: A ersetzen
+    var j2: int64 := self.cg_tmrJmp32();
+    self.cg_tmrPatch32(jBC, self.codeLen);
+    self.cg_e8(0x48); self.cg_e8(0x3B); self.cg_tmrMemDisp(2, 1, c);           // cmp rdx,[C]
+    var j3: int64 := self.cg_tmrJcc32(0x85);
+    self.cg_tmrStQ(2, 1, b);                                                   // A==C: B ersetzen
+    self.cg_tmrPatch32(jOk, self.codeLen); self.cg_tmrPatch32(j1, self.codeLen);
+    self.cg_tmrPatch32(j2, self.codeLen); self.cg_tmrPatch32(j3, self.codeLen);
+    self.cg_e8(0x59); self.cg_e8(0x5A);                                        // pop rcx, rdx
+  }
+
   fn cg_emitGlobalWrite(name: pchar, nlen: int64, doff: int64) {
     if (self.cg_isGlobalRedundant(self.cg_findGlobalIdx(name, nlen)) != 0) {
+      self.cg_emitTmrVorheilen(doff);                             // #4044
       if (self.tmrPruefbits != 0) { self.cg_emitTmrWriteCrc(1, doff, CG_TMR_STRIDE, doff + 8); self.tmrWriteTriple += 1; return; }   // #2922
       self.cg_storeRaxGlobal(doff);
       self.cg_storeRaxGlobal(doff + CG_TMR_STRIDE);
@@ -3610,6 +3642,35 @@ pub type Codegen = class {
     self.cg_tmrLdQ(0, isG, base);
   }
 
+  // #4044: 1/1/1-Heilung aus der gueltigen Kopie k. Bei Modulvariablen ersetzt cmpxchg
+  // eine Kopie nur, solange sie noch den gelesenen Wert traegt: schreibt ein
+  // Signalbehandler waehrend der Heilung, bleibt sein Wert stehen. Ergebnis in rax,
+  // Rueckgabe: Sprung zum gemeinsamen Ende.
+  fn cg_emitTmrHeilZwei(isG: int64, base: int64, stride: int64, k: int64, zdoff: int64): int64 {
+    self.cg_tmrLdQ(0, isG, base);                                              // rax = A
+    if (k != 0) { self.cg_e8(0x50); }                                          // (A merken)
+    self.cg_e8(0x57);                                                          // push rdi
+    self.cg_tmrLdQ(7, isG, base + k * stride);                                 // rdi = gueltige Kopie
+    var i: int64 := 0;
+    while (i < 3) {
+      if (i != k) {
+        if (isG == 0) { self.cg_tmrStQ(7, isG, base + i * stride); }
+        else {
+          if (i == 0) { self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x44); self.cg_e8(0x24); self.cg_e8(0x08); }   // rax = gemerktes A
+          else if (i == 1) { self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xD0); }   // mov rax,rdx
+          else { self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC8); }               // mov rax,rcx
+          self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xB1); self.cg_tmrMemDisp(7, isG, base + i * stride);   // cmpxchg [m],rdi
+        }
+      }
+      i += 1;
+    }
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xF8);                      // mov rax,rdi
+    self.cg_e8(0x5F);                                                          // pop rdi
+    if (k != 0) { self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC4); self.cg_e8(0x08); }   // add rsp,8
+    if (zdoff >= 0) { self.cg_emitTmrZaehlen(zdoff); }
+    return self.cg_tmrJmp32();
+  }
+
   // #2922: Lesen mit Pruefbits. Mehrheit wie cg_emitTmrRead; liegen alle drei
   // verschieden vor, nimmt der Voter die erste Kopie mit gueltigem CRC (heilt
   // die anderen). Keine gueltige: Abbruch wie #2912. Geschrieben wird nur die
@@ -3641,6 +3702,15 @@ pub type Codegen = class {
       if (k == 2) { pk2 := self.cg_tmrJcc32(0x84); }
       k += 1;
     }
+    // #4044: ein Schreiben des Signalbehandlers WAEHREND der CRC-Pruefung aendert Wert und
+    // CRC-Byte zwischen Laden und Vergleich -- dann sind scheinbar alle drei ungueltig.
+    // Neu lesen, wenn B oder C inzwischen anders sind (rax ist hier verbraucht).
+    if (isG != 0) {
+      self.cg_e8(0x48); self.cg_e8(0x3B); self.cg_tmrMemDisp(2, 1, base + stride);       // cmp rdx,[B]
+      self.cg_tmrPatch32(self.cg_tmrJcc32(0x85), top);
+      self.cg_e8(0x48); self.cg_e8(0x3B); self.cg_tmrMemDisp(1, 1, base + 2 * stride);   // cmp rcx,[C]
+      self.cg_tmrPatch32(self.cg_tmrJcc32(0x85), top);
+    }
     var msg: pchar := "lyxc: TMR ohne Mehrheit, alle drei Kopien verschieden\n"c;
     var msgOff: int64 := self.dataLen;
     var mi: int64 := 0;
@@ -3648,23 +3718,15 @@ pub type Codegen = class {
     self.cg_edata(0);
     self.cg_emitLeaRdiData(msgOff);
     self.cg_emitPanicBody();
-    // Gueltige Kopie k: die beiden anderen ueberschreiben
+    // Gueltige Kopie k: die beiden anderen ueberschreiben. rax/rdx/rcx = A/B/C wie
+    // gelesen (CrcCall erhaelt rdx und rcx, A wird nach den CRC-Rufen neu geladen).
     var jCrc: int64 := 0; var jCrc2: int64 := 0; var jCrc3: int64 := 0;
     self.cg_tmrPatch32(pk0, self.codeLen);
-    self.cg_tmrLdQ(0, isG, base);
-    self.cg_tmrStQ(0, isG, base + stride); self.cg_tmrStQ(0, isG, base + 2 * stride);
-    if (zdoff >= 0) { self.cg_emitTmrZaehlen(zdoff); }
-    jCrc := self.cg_tmrJmp32();
+    jCrc := self.cg_emitTmrHeilZwei(isG, base, stride, 0, zdoff);
     self.cg_tmrPatch32(pk1, self.codeLen);
-    self.cg_tmrLdQ(0, isG, base + stride);
-    self.cg_tmrStQ(0, isG, base); self.cg_tmrStQ(0, isG, base + 2 * stride);
-    if (zdoff >= 0) { self.cg_emitTmrZaehlen(zdoff); }
-    jCrc2 := self.cg_tmrJmp32();
+    jCrc2 := self.cg_emitTmrHeilZwei(isG, base, stride, 1, zdoff);
     self.cg_tmrPatch32(pk2, self.codeLen);
-    self.cg_tmrLdQ(0, isG, base + 2 * stride);
-    self.cg_tmrStQ(0, isG, base); self.cg_tmrStQ(0, isG, base + stride);
-    if (zdoff >= 0) { self.cg_emitTmrZaehlen(zdoff); }
-    jCrc3 := self.cg_tmrJmp32();
+    jCrc3 := self.cg_emitTmrHeilZwei(isG, base, stride, 2, zdoff);
     // a_eq_b: A==B -- C gleich? sonst C heilen
     self.cg_tmrPatch32(jAB, self.codeLen);
     self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC8);                      // cmp rax,rcx
@@ -26662,15 +26724,10 @@ pub type Codegen = class {
       self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xF2); self.cg_e8(0x01);   // xor rdx, 1
       self.cg_tmrStQ(2, 1, fo);                       // mov [Zelle], rdx
     }
-    // #3879: rax am Ende = Zahl der abweichenden Zellen (fuer `handler=`). Der Zaehlerstand
-    // davor liegt auf dem Stack. Der Zaehler selbst ist gemeinsam: zaehlt ein Unterbrecher
-    // waehrend dieses move eine Abweichung, ruft auch dieser move den Handler (LNF-04).
-    if (spHart == 0) {
-      self.cg_e8(0xFF); self.cg_e8(0x35);                   // push qword [rip+Zaehler]
-      var vp: int64 := self.codeLen;
-      self.cg_e32(0);
-      self.cg_addPatch(vp, self.cg_moveZaehler(), 0, CG_PATCH_STR);
-    }
+    // #3879: rax am Ende = Zahl der abweichenden Zellen (fuer `handler=`). #4044: gezaehlt
+    // wird je move auf dem Stack; die Differenz des gemeinsamen Zaehlers schloesse die
+    // Abweichungen eines Unterbrechers ein (wie mvS in ir_lower.lyx).
+    if (spHart == 0) { self.cg_e8(0x6A); self.cg_e8(0x00); }   // push 0
     var z: int64 := 0;
     while (z < zellen) {
       self.cg_tmrLdQ(2, 1, doff + z * CG_TMR_STRIDE);  // mov rdx,[Zelle z]
@@ -26679,7 +26736,8 @@ pub type Codegen = class {
         self.cg_e8(0x74); self.cg_e8(0x02);           // je +2
         self.cg_e8(0x0F); self.cg_e8(0x0B);           // ud2
       } else {
-        self.cg_e8(0x74); self.cg_e8(0x07);           // je +7
+        self.cg_e8(0x74); self.cg_e8(0x0B);           // je +11
+        self.cg_e8(0x48); self.cg_e8(0xFF); self.cg_e8(0x04); self.cg_e8(0x24);   // inc qword [rsp]
         self.cg_e8(0x48); self.cg_e8(0xFF); self.cg_e8(0x05);   // inc qword [rip+Zaehler]
         var ip: int64 := self.codeLen;
         self.cg_e32(0);
@@ -26688,21 +26746,12 @@ pub type Codegen = class {
       z += 1;
     }
     if (spHart == 0) {
-      self.cg_moveRip(0x8B, 0x05, self.cg_moveZaehler());   // mov rax,[zaehler]
-      self.cg_e8(0x48); self.cg_e8(0x2B); self.cg_e8(0x04); self.cg_e8(0x24);   // sub rax,[rsp]
-      self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC4); self.cg_e8(0x08);   // add rsp,8
+      self.cg_e8(0x58);                                     // pop rax
     } else {
       self.cg_e8(0x31); self.cg_e8(0xC0);                   // xor eax,eax (sonst haette der Trap gegriffen)
     }
   }
 
-  // REX.W <op> modrm(rip+disp32) auf eine Datenzelle.
-  fn cg_moveRip(op: int64, modrm: int64, dataOff: int64) {
-    self.cg_e8(0x48); self.cg_e8(op); self.cg_e8(modrm);
-    var ip: int64 := self.codeLen;
-    self.cg_e32(0);
-    self.cg_addPatch(ip, dataOff, 0, CG_PATCH_STR);
-  }
 
   // #3287 Repro 3: is_tmr(x) und tmr_upgrade(x) meinen die Variable als GANZES, nicht
   // ihren Wert. Sie laufen darum VOR dem allgemeinen Argumentweg von cg_genCall: der
