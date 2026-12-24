@@ -93,6 +93,8 @@ fn main(): int64 {
   PrintLn(IntToStr(LFDGetNodeIntVal(LFDGetNodeChild(l2, 1))));
 
   // #1395: eine zu kleine Zielgroesse schneidet ab und terminiert trotzdem
+  // `r` stammt vom ersten Lauf und ist seit dem zweiten ungueltig: neu parsen.
+  r := LFDParseString("form \"Titel\" { }"c);
   var klein: int64 := alloc(4);
   var n: int64 := LFDCopyNodeText(r, klein, 4);   // "Titel" passt nicht in 4
   PrintStr("abgeschnitten="); PrintStr(IntToStr(n));
