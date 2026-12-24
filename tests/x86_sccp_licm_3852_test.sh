@@ -101,6 +101,31 @@ fn geschachtelt(n: int64, a: int64, b: int64): int64 {
   }
   return s;
 }
+// #4029: aeussere Schleife, uint64 mit hohem Bit, f64, schmale Breiten, bool.
+fn aussen(n: int64, a: int64, b: int64): int64 {
+  var s: int64 := 0; var i: int64 := 0;
+  while (i < n) {
+    var j: int64 := 0;
+    while (j < n) { s := s + j; j := j + 1; }
+    s := s + a * b; i := i + 1;
+  }
+  return s;
+}
+fn hoch(n: int64, a: int64): uint64 {
+  var u: uint64 := (a - 9) as uint64; var s: uint64 := 0 as uint64;
+  for i := 0 to n do { s := s + (u * 3) / 7 + (u * 5) % 11 + (u >> 3) * 3; if ((u * 3) > (100 as uint64)) { s := s + (1 as uint64); } }
+  return s;
+}
+fn gleit(n: int64, a: int64, b: int64): int64 {
+  var x: f64 := a as f64 * 0.1; var y: f64 := b as f64 / 3.0; var s: f64 := 0.0;
+  for i := 0 to n do { s := s + x * y / (y * y + 1.0) + (i as f64) * x; }
+  return (s * 1000.0) as int64;
+}
+fn schmal(n: int64, a: int64, b: int64): int64 {
+  var p: int32 := a as int32; var q: int8 := b as int8; var w: uint16 := (a * 700) as uint16; var s: int64 := 0;
+  for i := 0 to n do { s := s + p * q + w * w * p; }
+  return s;
+}
 fn schatten(x: int64): int64 {
   var m: int64 := 1;
   var r: int64 := 0;
@@ -125,6 +150,7 @@ fn main(): int64 {
         h := h * 31 + inv(n, a, b) + var_(n, a, b) * 3 + zeig(n, a, b) * 5 + teil(n, a) * 7;
         h := h * 31 + tvar(n, a, 0 - 3) + (u(n, a as uint64, b as uint64) as int64);
         h := h * 31 + fuer(n, a, b) + geschachtelt(n % 8, a, b);
+        h := h * 31 + aussen(n % 9, a, b) + (hoch(n % 9, a) as int64) * 3 + gleit(n % 9, a, b) * 5 + schmal(n % 9, a, b) * 7;
         z := z + 1;
       }
       y := y + 1;
@@ -175,8 +201,28 @@ for f in var_ zeig; do
   [ "$(imul_in_schleife $f)" -gt 0 ] && ok "$f: b aendert sich, a*b bleibt" || no "$f" "faelschlich gehoben"
 done
 [ "$(imul_in_schleife teil)" = 0 ] && ok "teil: Division/Modulo durch Konstante gehoben" || no "teil" "$(imul_in_schleife teil)"
-[ "$(imul_in_schleife u)" -gt 0 ] && ok "u: uint64-Rechnung bleibt (Typ ginge verloren)" || no "u" "gehoben"
+[ "$(imul_in_schleife u)" = 0 ] && ok "u: uint64-Rechnung gehoben, Typ bleibt (#4029)" || no "u" "nicht gehoben"
 rumpf tvar | grep -q idiv && ok "tvar: Division durch Variable bleibt" || no "tvar" "idiv fehlt"
+# #4029: a*b der AEUSSEREN Schleife steht davor (kein imul zwischen Sprungziel und Ruecksprung).
+imul_gesamt_in_schleifen() {
+  rumpf "$1" | python3 -I -c '
+import re,sys
+L=[]
+for l in sys.stdin:
+    m=re.match(r"^\s*([0-9a-f]+):\t(\S+)\s*(.*)",l)
+    if m: L.append((int(m.group(1),16),m.group(2),m.group(3)))
+drin=set()
+for a,mn,op in L:
+    if mn=="jmp":
+        t=int(op.split()[0],16)
+        if t<a: drin.update(x[0] for x in L if t<=x[0]<=a and x[1]=="imul")
+print(len(drin))
+'
+}
+[ "$(imul_gesamt_in_schleifen aussen)" = 0 ] && ok "aussen: a*b vor der aeusseren Schleife" || no "aussen" "$(imul_gesamt_in_schleifen aussen)"
+for f in gleit schmal; do
+  [ "$(rumpf $f | grep -cE 'mulsd|imul')" -gt 0 ] && ok "$f: Rechnung vorhanden" || no "$f" "leer"
+done
 # Teiler 0 bei n = 0 darf nichts abbrechen
 printf 'fn t(n: int64, a: int64, d: int64): int64 { var s: int64 := 0; var i: int64 := 0; while (i < n) { s := s + a / d; i := i + 1; } return s; }\nfn main(): int64 { return t(0, 5, 0) + 3; }\n' > "$TMP/z.lyx"
 "$LYXC" -O2 "$TMP/z.lyx" -o "$TMP/z" > /dev/null 2>&1; "$TMP/z"; r=$?
