@@ -75,4 +75,29 @@ LYX
 ziele_lauf "$TMP/g.lyx" --std-path="$ROOT" -I "$TMP"
 pruefe "Unit-Rumpf und importierte Klasse" "12 12 46 7.000000 19 58 26 2.500000 15 18 16 2.500000 25 34 34 5.000000"
 
+# Vorgaben importierter Parameter nach einer Wandlung (int an f64), Ganzzahl-
+# Vorgabe an f64; geordneter Aufruf im Argument eines geordneten Aufrufs.
+cat > "$TMP/uw.lyx" <<'LYX'
+unit uw;
+pub type W = class {
+  fn Create(a: int64 = 1, c: f64 = 2) { PrintLn(a); PrintLn(c); }
+  fn k(a: f64, b: int64 = 6) { PrintLn(a); PrintLn(b); }
+  fn c(a: int64, c: f64 = 1) { PrintLn(a); PrintLn(c); }
+};
+LYX
+printf 'import uw;\nfn main(): int64 { var u: W := new W(); u.k(3); u.c(5); var v: W := new W(4); return 0; }\n' > "$TMP/w.lyx"
+ziele_lauf "$TMP/w.lyx" --std-path="$ROOT" -I "$TMP"
+pruefe "importierte Vorgaben mit Wandlung" "1 2.000000 3.000000 6 5 1.000000 4 2.000000"
+cat > "$TMP/o.lyx" <<'LYX'
+type C = class {
+  virtual fn g(a: int64 = 1, b: int64 = 2): int64 { return a * 10 + b; }
+  fn t(x: int64 = 5, y: int64 = 3, z: int64 = 4) { PrintLn(x); PrintLn(y); PrintLn(z); }
+};
+fn fr(x: int64 = 5, y: int64 = 3, z: int64 = 4) { PrintLn(x); PrintLn(y); PrintLn(z); }
+fn gg(a: int64 = 1, b: int64 = 2): int64 { var i: int64 := 0; while i < 1 { i := i + 1; } return a * 10 + b; }
+fn main(): int64 { var c: C := new C(); c.t(x: c.g(b: 1), z: 9); fr(x: gg(b: 1), z: 9); return 0; }
+LYX
+ziele_lauf "$TMP/o.lyx" --std-path="$ROOT"
+pruefe "Luecke im Argument einer Luecke" "11 3 9 11 3 9"
+
 [ "$FAIL" = 0 ] && echo "ALL PASS" && exit 0; exit 1
