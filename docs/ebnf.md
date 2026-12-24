@@ -1096,7 +1096,7 @@ ClosureType         = "closure" "(" [ FnPtrParams ] ")" [ ":" Type ] ;
    (`obj.Methode`) als closure-Wert -- Deklaration, Zuweisung, Feld, Element,
    Argument, Rueckgabe -- ruft die Methode wie `obj.Methode(..)`: virtuell, ueber
    einen Interface-Typ, geerbt und importiert, auf x86-64, arm64 und riscv64
-   (#3895, #4027). LyxOS weist den closure-Wert ab.
+   (#3895, #4027). Ebenso auf LyxOS (#4038, auf dem Kern unter QEMU gemessen).
 
    LEBENSDAUER: die Umgebung liegt auf dem Heap, sie ueberlebt die Funktion,
    die sie angelegt hat. Niemand gibt sie frei. EINFANGEN bleibt by value. *)

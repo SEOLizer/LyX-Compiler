@@ -215,5 +215,14 @@ for ziel in x86_64 arm64 riscv64; do
   [ $rc = 0 ] && [ "$ist" = 800000000 ] || fail "$ziel v2 rc=$rc '$ist'"
 done
 
+# LyxOS: closure-Wert aus Methodenreferenz wird uebersetzt (Wirkung nur auf dem Kern
+# messbar: tools/lyxos_lyxc_version.sh mit LYX_LBF).
+cat > "$TMP/y.lyx" <<'LYX'
+type B = class { k: int64; fn v(x: int64): int64 { return x + self.k; } };
+fn rc(m: closure(int64): int64): int64 { return m(1); }
+fn main(): int64 { var a: B := new B(); a.k := 10; return rc(a.v); }
+LYX
+(cd "$TMP" && "$LYXC" y.lyx --std-path="$ROOT" --target=lyxos -o y.lbf > y.log 2>&1) || fail "lyxos: $(grep -m2 -i error "$TMP/y.log")"
+
 [ $FAIL = 0 ] && echo "PASS: Methodenreferenzen (#4038)"
 exit $FAIL
