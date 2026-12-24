@@ -166,4 +166,35 @@ server retry
 kill $SRV 2>/dev/null; wait $SRV 2>/dev/null
 hat "$TMP/s" "^angenommen=1" "Retry: openssl s_client -quic kommt durch"
 
+# ── 0-RTT als Server (RFC 9001 4.6) ──
+fruehfall() { # servermodus name
+  server $1; lyxclient frueh; wait $SRV
+  hat "$TMP/c" "^sitzung=256" "$2: Sitzung exportiert"
+  hat "$TMP/c" "^zustand2=2" "$2: 0-RTT angenommen (Client)"
+  hat "$TMP/s" "^verbindung2 frueh=1 byte=5000" "$2: 5000 Byte kamen als fruehe Daten an"
+  hat "$TMP/c" "^echo2=1" "$2: bitgleich"
+  hat "$TMP/c" "^zustand3=3" "$2: wiederholtes Ticket abgelehnt"
+  hat "$TMP/s" "^verbindung3 frueh=0 byte=5000" "$2: Wiederholung kommt NICHT als fruehe Daten an"
+  hat "$TMP/c" "^echo3=1" "$2: Daten in 1-RTT nachgesendet"
+}
+fruehfall frueh "0-RTT"
+fruehfall fruehretry "0-RTT mit Retry"
+hat "$TMP/s" "^verbindung1 frueh=0 byte=5000" "0-RTT: erste Verbindung ohne fruehe Daten"
+if [ $AIO = 1 ]; then
+  server frueh; peer frueh; wait $SRV
+  hat "$TMP/c" "^tickets [1-9][0-9]* 4294967295" "0-RTT aioquic: Ticket mit max_early_data 0xffffffff"
+  hat "$TMP/c" "^angenommen2 1" "0-RTT aioquic: angenommen"
+  hat "$TMP/s" "^verbindung2 frueh=1 byte=5000" "0-RTT aioquic: als fruehe Daten angekommen"
+  hat "$TMP/c" "^echo2 1" "0-RTT aioquic: bitgleich"
+  hat "$TMP/c" "^angenommen3 0" "0-RTT aioquic: wiederholtes Ticket abgelehnt"
+  hat "$TMP/s" "^verbindung3 frueh=0 byte=5000" "0-RTT aioquic: Wiederholung nicht als fruehe Daten"
+fi
+
+if [ $AIO = 1 ]; then
+  server frueh; peer fruehv2; wait $SRV
+  hat "$TMP/c" "^wieder2 0" "Tickets: aus Version 1 nicht in Version 2 angenommen (voller Handschlag)"
+  hat "$TMP/c" "^echo2 1" "Tickets: die v2-Verbindung laeuft trotzdem"
+  hat "$TMP/c" "^wieder3 1" "Tickets: in Version 1 angenommen (Gegenprobe)"
+fi
+
 echo "--- $PASS PASS, $FAIL FAIL"; [ "$FAIL" -eq 0 ]

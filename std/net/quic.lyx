@@ -20,7 +20,9 @@
 //
 // Retry als Server: QUICListenerRetry.
 //
-// Nicht enthalten: 0-RTT als Server, ECN,
+// 0-RTT als Server: siehe QUICListen und QUICStreamFrueh.
+//
+// Nicht enthalten: ECN,
 // Pacing, HTTP/3.
 //
 // Verwendung:
@@ -812,6 +814,7 @@ type QS = class {
   gemeldet: int64;
   abbruch: int64;      // Code eines STOP_SENDING, -1 = keines; dann geht RESET_STREAM
   abbruchBest: int64;
+  frueh: int64;        // Server: Daten dieses Streams kamen (auch) in 0-RTT
 };
 
 // Server-Socket mit seinen Verbindungen; der Verteiler ordnet Datagramme nach
@@ -899,6 +902,7 @@ type QV = class {
   auffuellen: int64;   // naechstes Datagramm auf 1200 Byte (8.2)
   peerCode: int64; tlsAlert: int64;
   fruehZustand: int64; // 0 nicht angeboten, 1 laeuft, 2 angenommen, 3 abgelehnt
+  inFrueh: int64;      // das laufende Paket ist 0-RTT
   mAlt: int64; mStream: int64; mStreams: int64;   // gemerkte Grenzen (0-RTT)
   paket: int64; klar: int64; rahmen: int64;       // Kratzpuffer
   tlsAus: int64;                                   // Ausgabe von std.net.tls13
@@ -1635,7 +1639,7 @@ fn _qProtokoll(v: QV, code: int64) {
 
 fn _qSchluesselAusTls(v: QV, stufe: int64, senden: bool): QSchluessel {
   var suite: int64 := TlsSuite(v.tls);
-  if (stufe == 3) { suite := TlsTicketSuite(v.tls); }
+  if (stufe == 3 && v.rolle == 0) { suite := TlsTicketSuite(v.tls); }
   var k: QSchluessel := _qsNeu(suite);
   // 0-RTT bleibt in der Version des ersten Initial (RFC 9369 4.1).
   k.version := v.version;
@@ -1761,6 +1765,9 @@ fn _qTpLesen(v: QV): bool {
   if (!odcid || !isc || maxData < 0 || maxSD < 0 || maxS < 0 || maxSDL < 0 || maxSDU < 0) { return false; }
   // Angenommenes 0-RTT: die Gegenseite darf die Grenzen nicht senken (7.4.1).
   if (v.fruehZustand == 2 && (maxData < v.mAlt || maxSD < v.mStream || maxS < v.mStreams)) { return false; }
+  // Fuer die Sitzung zaehlen die Anfangswerte der Transportparameter, nicht
+  // die spaeter erhoehten Grenzen (7.4.1).
+  v.mAlt := maxData; v.mStream := maxSD; v.mStreams := maxS;
   v.maxDataPeer := maxData;
   v.maxStreamDataPeer := maxSD;
   v.maxStreamsPeer := maxS;
@@ -1845,6 +1852,7 @@ fn _qVersionWaehlen(v: QV, ch: int64, len: int64) {
 // Lesen bleiben, bis der Client folgt.
 fn _qVersionSetzen(v: QV, version: int64) {
   v.version := version;
+  TlsQuicVersion(v.tls, version);
   _qSchreib32(v.tp + v.viPos, version);
   v.altLesen := v.e0.lesen;
   _qsFrei(v.e0.schreiben);
@@ -1901,6 +1909,10 @@ fn _qTls(v: QV) {
     }
     if (rc < 0) { _qTlsFehler(v); return; }
 
+    if (v.rolle == 1 && v.fruehZustand == 0 && v.tlsFertig == 0 && TlsFruehAngenommen(v.tls) == 1) {
+      v.e3.lesen := _qSchluesselAusTls(v, 3, false);
+      v.fruehZustand := 2;
+    }
     if ((v.e1.lesen as int64) == 0 && TlsQuicLeseStufe(v.tls) >= 1 && v.tlsFertig == 0) {
       v.e1.lesen := _qSchluesselAusTls(v, 1, false);
       v.e1.schreiben := _qSchluesselAusTls(v, 1, true);
@@ -1911,6 +1923,9 @@ fn _qTls(v: QV) {
       v.e2.lesen := _qSchluesselAusTls(v, 2, false);
       v.e2.schreiben := _qSchluesselAusTls(v, 2, true);
       _qsFrei(v.e3.schreiben); v.e3.schreiben := 0 as QSchluessel;
+      // shortcut: nachzuegelnde 0-RTT-Pakete werden verworfen statt 3 PTO lang
+      // gelesen; der Client wiederholt sie in 1-RTT.
+      _qsFrei(v.e3.lesen); v.e3.lesen := 0 as QSchluessel;
       if (v.fruehZustand == 1) {
         if (TlsFruehAngenommen(v.tls) == 1) { v.fruehZustand := 2; }
         else { v.fruehZustand := 3; _qFruehVerworfen(v); }
@@ -2133,6 +2148,7 @@ fn _qStreamLesen(v: QV, typ: int64, b: int64, ende: int64, pos: int64): int64 {
     s.rxEnde := bis;
     if (v.rxSumme > v.rxMaxData) { return QUIC_ERR_FLOW_CONTROL_ERROR; }
   }
+  if (v.inFrueh == 1) { s.frueh := 1; }
   var k: int64 := 0;
   while (k < n) {
     if (off + k >= s.rxGelesen) {
@@ -2154,7 +2170,11 @@ fn _qRahmen(v: QV, ebene: int64, b: int64, ende: int64) {
     var typ: int64 := _qLies(b, ende, @pos);
     var gut: bool := true;
     if (typ < 0) { _qProtokoll(v, QUIC_ERR_FRAME_ENCODING_ERROR); return; }
-    if (ebene != 2 && typ != 0 && typ != 1 && typ != 2 && typ != 3 && typ != 6 && typ != $1C) {
+    if (ebene == 3) {
+      if (typ == 2 || typ == 3 || typ == 6 || typ == 7 || typ == $19 || typ == $1B || typ == $1E) {
+        _qProtokoll(v, QUIC_ERR_PROTOCOL_VIOLATION); return;
+      }
+    } else if (ebene != 2 && typ != 0 && typ != 1 && typ != 2 && typ != 3 && typ != 6 && typ != $1C) {
       _qProtokoll(v, QUIC_ERR_PROTOCOL_VIOLATION); return;
     }
     if (typ != 0 && typ != 2 && typ != 3 && typ != $1C && typ != $1D) { elicit := true; }
@@ -2478,8 +2498,9 @@ fn _qPaket(v: QV, b: int64, ende: int64, klar: int64): int64 {
       _qRetry(v, b, ende, p, scidPos, scidLen);
       return 0;
     }
-    if (typ == 1) { return 0; }                  // 0-RTT sendet nur der Client
+    if (typ == 1 && v.rolle == 0) { return 0; }  // 0-RTT sendet nur der Client
     ebene := 0;
+    if (typ == 1) { ebene := 3; }
     if (typ == 2) { ebene := 1; }
     if (ebene == 0) {
       var tl: int64 := _qLies(b, ende, @p);
@@ -2555,12 +2576,14 @@ fn _qPaket(v: QV, b: int64, ende: int64, klar: int64): int64 {
   var neueste: bool := pn > r.groesste;
   if (neueste) { r.groesste := pn; }
   v.empfangenUm := NowMs();
-  if (ebene != 2 && v.dcidFest == 0) {
+  if (ebene < 2 && v.dcidFest == 0) {
     _qKopie(v.dcid, scidPos, scidLen);
     v.dcidLen := scidLen;
     v.dcidFest := 1;
   }
   v.nichtProbe := 0;
+  v.inFrueh := 0;
+  if (ebene == 3) { v.inFrueh := 1; }
   _qRahmen(v, ebene, klar, ct);
   // Erst nach den Rahmen: ein nur pruefendes Paket wechselt den Pfad nicht (9.2).
   if (v.rolle == 1 && ebene == 2 && neueste && v.nichtProbe == 1) {
@@ -2868,7 +2891,7 @@ fn _qStreamAnlegen(v: QV, id: int64, dir: int64): int64 {
   s.maxData := _qSendeGrenze(v, id);
   s.rxGelesen := 0; s.rxEnde := 0;
   s.rxMax := Q_PUFFER; s.rxFinal := 0 - 1; s.reset := 0;
-  s.gemeldet := 0; s.abbruch := 0 - 1; s.abbruchBest := 0;
+  s.gemeldet := 0; s.abbruch := 0 - 1; s.abbruchBest := 0; s.frueh := 0;
   return k;
 }
 
@@ -2995,7 +3018,7 @@ fn _qNeu(ip: int64, port: int64, cfg: int64, rolle: int64, odcid: int64, olen: i
   v.eigen := _qNull(Q_EIGENCID * Q_ECID); v.cidNaechste := 1; v.peerCidGrenze := 2; v.rxCid := 0;
   v.cids := _qNull(Q_CIDS * Q_CID + 8); v.dcidSeq := 0; v.cidWeg := 0; v.keinWandern := 0;
   v.frage := _qNull(8); v.pfadOk := 0; v.auffuellen := 0; v.idleMs := 30000; v.empfangenUm := v.zuletzt;
-  v.peerCode := 0 - 1; v.tlsAlert := 0 - 1; v.fruehZustand := 0;
+  v.peerCode := 0 - 1; v.tlsAlert := 0 - 1; v.fruehZustand := 0; v.inFrueh := 0;
   v.mAlt := 0; v.mStream := 0; v.mStreams := 0;
   v.token := 0; v.tokenLen := 0; v.retryScid := 0; v.retryLen := 0; v.retryDa := 0;
   v.paket := _qNull(2048); v.klar := _qNull(2048); v.rahmen := _qNull(2048); v.tlsAus := _qNull(Q_TLSAUS);
@@ -3059,6 +3082,7 @@ fn _qNeu(ip: int64, port: int64, cfg: int64, rolle: int64, odcid: int64, olen: i
   _qSchreib32(t + p + 8, andere);
   v.tpLen := p + 12;
   if (!TlsQuicEin(v.tls, v.tp, v.tpLen, v.peerTp, 1024)) { _qFehler(v, QUIC_CONN_ERR_TLS); return v; }
+  TlsQuicVersion(v.tls, version);
 
   var c: QSchluessel := _qInitialSchluessel(version, v.erstDcid, v.erstLen, 1);
   var s: QSchluessel := _qInitialSchluessel(version, v.erstDcid, v.erstLen, 0);
@@ -3200,7 +3224,9 @@ fn _qlLeer(rc: int64): QUICListener {
 
 // cfg: std.net.tls_config (Rolle Server) mit Kette, ALPN (Pflicht) und Uhrzeit;
 // die Vorgabe muss so lange gelten wie der Socket.
-// shortcut: kein 0-RTT.
+// 0-RTT nimmt der Server an, wenn cfg Ticketschluessel, TlsConfigFrueheDaten
+// UND TlsConfigWiederholungsschutz traegt (nur Version 1 stellt dann nutzbare
+// Sitzungen aus); siehe QUICStreamFrueh.
 pub fn QUICListen(ip: int64, port: int64, cfg: int64): QUICListener {
   if (cfg == 0 || TlsCfgRolle(cfg) != 1 || TlsCfgAlpnLen(cfg) <= 0 || !TlsCfgErlaubt13(cfg)) {
     return _qlLeer(QUIC_CONN_ERR_KEIN_HANDSHAKE);
@@ -3287,13 +3313,16 @@ pub fn QUICSitzungExport(conn: QUICConn, out: int64, cap: int64): int64 {
   if (conn.h == 0) { return 0; }
   var v: QV := _qvon(conn.h);
   if (v.tls == 0 || TlsTicketDa(v.tls) == 0 || cap < 400) { return 0; }
+  // QUICConnectFrueh setzt in Version 1 an; ein Ticket gilt nur in seiner
+  // Version (RFC 9369 6).
+  if (v.version != QUIC_VERSION_1) { return 0; }
   var tl: int64 := TlsTicketRoh(v.tls, out + 80, 128);
   var hl: int64 := TlsTicketPsk(v.tls, out + 208, 48);
   if (tl == 0 || hl == 0) { return 0; }
   poke64(out, tl); poke64(out + 8, hl); poke64(out + 16, TlsTicketSuite(v.tls));
   poke64(out + 24, TlsTicketAgeAdd(v.tls)); poke64(out + 32, TlsTicketZeit(v.tls));
   poke64(out + 40, TlsTicketFruehMax(v.tls));
-  poke64(out + 48, v.maxDataPeer); poke64(out + 56, v.maxStreamDataPeer); poke64(out + 64, v.maxStreamsPeer);
+  poke64(out + 48, v.mAlt); poke64(out + 56, v.mStream); poke64(out + 64, v.mStreams);
   poke64(out + 72, 1);                 // Fassung
   return 256;
 }
@@ -3339,7 +3368,15 @@ pub fn QUICConnectFrueh(ip: int64, port: int64, cfg: int64, sitzung: int64, sitz
   return conn;
 }
 
-// 0 nicht angeboten, 2 angenommen, 3 abgelehnt.
+// Server: kamen Daten dieses Streams in 0-RTT? Solche Daten kann ein Angreifer
+// wiederholt haben (RFC 9001 9.2) -- nicht wiederholbare Anfragen ablehnen.
+pub fn QUICStreamFrueh(stream: QUICStream): bool {
+  if (stream.state == 0) { return false; }
+  var s: QS := _qStream(_qvon(stream.h), stream.index);
+  return s.id == stream.streamId && s.frueh == 1;
+}
+
+// 0 nicht angeboten, 2 angenommen, 3 abgelehnt (Server: 0 auch bei Ablehnung).
 pub fn QUICFruehZustand(conn: QUICConn): int64 {
   if (conn.h == 0) { return 0; }
   return _qvon(conn.h).fruehZustand;

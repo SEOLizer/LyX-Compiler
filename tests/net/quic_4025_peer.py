@@ -168,6 +168,43 @@ async def cids_einmal():
         melde("echo", int(await echo(c, daten(0))))
 
 
+async def frueh():
+    # Erst voller Handschlag (Ticket), dann 0-RTT mit diesem Ticket, dann
+    # dasselbe Ticket noch einmal.
+    tickets = []
+    async with connect("127.0.0.1", PORT, configuration=klient(),
+                       session_ticket_handler=tickets.append) as c:
+        melde("echo1", int(await echo(c, daten(0, 5000))))
+        await asyncio.sleep(0.3)
+    melde("tickets", len(tickets), tickets[0].max_early_data_size if tickets else 0)
+    for k in (2, 3):
+        cfg = klient()
+        cfg.session_ticket = tickets[0]
+        async with connect("127.0.0.1", PORT, configuration=cfg, wait_connected=False) as c:
+            reader, writer = await c.create_stream()
+            writer.write(daten(0, 5000))
+            writer.write_eof()
+            r = await asyncio.wait_for(reader.read(), 15)
+            melde("echo%d" % k, int(r == daten(0, 5000)))
+            melde("angenommen%d" % k, int(c._quic.tls.early_data_accepted))
+
+
+async def fruehv2():
+    # Ticket aus Version 1: in Version 2 darf der Server es nicht annehmen
+    # (RFC 9369 6), in Version 1 schon (Gegenprobe).
+    tickets = []
+    async with connect("127.0.0.1", PORT, configuration=klient(),
+                       session_ticket_handler=tickets.append) as c:
+        melde("echo1", int(await echo(c, daten(0, 5000))))
+        await asyncio.sleep(0.3)
+    for k, v in ((2, V2), (3, V1)):
+        cfg = klient(original_version=v, supported_versions=[v])
+        cfg.session_ticket = tickets[0]
+        async with connect("127.0.0.1", PORT, configuration=cfg) as c:
+            melde("echo%d" % k, int(await echo(c, daten(0, 5000))))
+            melde("wieder%d" % k, int(c._quic.tls.session_resumed))
+
+
 async def main():
     try:
         async with asyncio.timeout(40):
