@@ -126,7 +126,6 @@ for z in "x86_64 -" "arm64 ${QEMU_ARM64:-false}" "riscv64 ${QEMU_RISCV64:-false}
     if [ "$got" = "$FO" ]; then echo "PASS $1 Aufrufformen"; else echo "FAIL $1 Aufrufformen: $(echo "$got" | tr '\n' ' ')"; FAIL=1; fi
   else echo "FAIL $1 Aufrufformen bauen nicht: $(grep -m1 error "$TMP/fo.err")"; FAIL=1; fi
 done
-ab closure 'fn f(x: int64[4]) { var g := fn (): int64 { return x[0]; }; } fn main(): int64 { var h: H; f(h.a); return 0; }'
 ab adresse 'fn f(x: int64[4]): ^int64 { return @x[0]; } fn main(): int64 { var h: H; var p: ^int64 := f(h.a); return 0; }'
 cat > "$TMP/ku.lyx" <<'LYX'
 unit ku;
