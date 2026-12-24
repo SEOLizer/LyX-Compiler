@@ -98,7 +98,6 @@ Alle Prüfungen laufen in sema (`_srPruefen`) und damit vor dem Codegen.
 | Quelle nach dem move oder in `defer`/Abschluss genannt | `move: die Quelle ist nach dem move ungueltig (moved-out)` |
 | anderes Ziel (arm-cm, Windows-ARM64 und weitere) | `region und move sind auf diesem Ziel nicht umgesetzt` |
 | `@redundant` in einer Region auf lyxos, wasm32 | `@redundant ist auf diesem Ziel nicht umgesetzt` |
-| `@redundant` ohne Region auf den IR-Zielen | `globale @redundant ist ... nicht umgesetzt` |
 | `--tmr-sweep=schleife` mit `@redundant` in einer Region, arm64 und riscv64 | `--tmr-sweep=schleife prueft auf diesem Ziel keine @redundant-Modulvariablen` |
 | mehr als 64 `@redundant`-Variablen in Regionen, arm64 und riscv64 | `zu viele @redundant-Variablen in Regionen` |
 

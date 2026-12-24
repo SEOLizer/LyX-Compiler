@@ -435,8 +435,6 @@ abg ir.arm-cm-import-abgewiesen arm_cm 'import ru2908;
 fn main(): int64 { return hole(); }' "auf diesem Ziel nicht umgesetzt"
 abg ir.redundant-wasm32 wasm32 '@redundant var t: int64 region SRAM := 1;
 fn main(): int64 { return 0; }' "@redundant ist auf diesem Ziel nicht umgesetzt"
-abg ir.redundant-ohne-region linux-arm64 '@redundant var t: int64 := 1;
-fn main(): int64 { return 0; }' "globale @redundant"
 
 echo "speicherregionen_2908: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" = 0 ]

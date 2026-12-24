@@ -84,4 +84,17 @@ fn main(): int64 { var a: Km := 2; var p: ^Km := @a; var s: Sek := p^; return 0;
 wert "PrintLn mit p^ links in der Rechnung" "x86 arm64 riscv64" 'fn main(): int64 { var i: int64 := 2; var p: ^int64 := @i; PrintLn(p^ + 1); PrintLn(p^ * p^ - 1); PrintLn(-p^); var f: f64 := 1.5; var r: ^f64 := @f; PrintLn(r^ + 1.0); var x: ^uint8 := (@i) as ^uint8; PrintLn(x^ - 3); PrintLn((i as int32) + 1); return 0; }' \
   "3 3 -2 2.500000 -1 3"
 
+# globales @redundant: eine verfaelschte Kopie wird ueberstimmt (A, B bei +4096, C bei +8192)
+wert "globales @redundant ueberstimmt eine Kopie" "x86 arm64 riscv64" '@redundant var g: int64 := 5;
+@redundant var h: int64;
+var tmr_korrigiert_zaehler: int64 := 0;
+fn lies(): int64 { return g; }
+fn main(): int64 { PrintLn(g); PrintLn(h); g := 7; g += 1; PrintLn(lies()); var a: int64 := (@g) as int64; poke64(a, 99); PrintLn(g); poke64(a + 4096, 99); PrintLn(lies()); poke64(a + 8192, 99); PrintLn(g); PrintLn(peek64(a + 8192)); h := 3; poke64(((@h) as int64) + 4096, 1); PrintLn(h); PrintLn(tmr_korrigiert_zaehler); return 0; }' "5 0 8 8 8 8 8 3 4"
+printf 'unit u.r;\n@redundant pub var rg: int64 := 11;\npub fn kaputt() { poke64(((@rg) as int64) + 4096, 0); }\n' > "$TMP/u/r.lyx"
+wert "globales @redundant ueber Units" "x86 arm64 riscv64" 'import u.r;
+@redundant var m: int64 := 2;
+fn main(): int64 { kaputt(); PrintLn(rg); PrintLn(m); rg := m + 1; PrintLn(rg); return 0; }' "11 2 3"
+wert "globales @redundant ohne Mehrheit" "x86 arm64 riscv64" '@redundant var g: int64 := 5;
+fn main(): int64 { var a: int64 := (@g) as int64; poke64(a, 1); poke64(a + 4096, 2); PrintLn(g); return 0; }' "lyxc: TMR ohne Mehrheit, alle drei Kopien verschieden"
+
 [ "$FAIL" = 0 ] && echo "ALL PASS" && exit 0; exit 1

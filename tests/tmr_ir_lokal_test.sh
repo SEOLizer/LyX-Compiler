@@ -46,10 +46,7 @@ ziel() {
 ziel arm64 arm64 "$QEMU_ARM64"
 ziel riscv riscv64 "$QEMU_RISCV64"
 
-# Ablehnungen bleiben laut: globales @redundant und --verify-tmr auf IR-Zielen
-printf 'import src.std.io;\n@redundant var g: int64 := 4;\nfn main(): int64 {\n  PrintLn(g);\n  return 0;\n}\n' > "$TMP/g.lyx"
-if "$LYXC" --std-path="$ROOT" --target=arm64 "$TMP/g.lyx" -o "$TMP/g.bin" >/dev/null 2>"$TMP/g.err"; then no "global-abgelehnt" "ohne Fehler uebersetzt"; else
-  grep -q "globale @redundant" "$TMP/g.err" && ok "global-abgelehnt" || no "global-abgelehnt" "keine Meldung: $(head -c 120 "$TMP/g.err")"; fi
+# Globales @redundant laeuft seit #4042 (Werte: utype_reste_4042_test.sh); --verify-tmr bleibt abgelehnt
 printf 'import src.std.io;\nfn main(): int64 {\n  @redundant var k: int64 := 11;\n  PrintLn(k);\n  return 0;\n}\n' > "$TMP/vt.lyx"
 if "$LYXC" --std-path="$ROOT" --target=arm64 --verify-tmr "$TMP/vt.lyx" -o "$TMP/vt.bin" >/dev/null 2>"$TMP/vt.err"; then no "verify-tmr-abgelehnt" "ohne Fehler"; else
   grep -q "verify-tmr" "$TMP/vt.err" && ok "verify-tmr-abgelehnt" || no "verify-tmr-abgelehnt" "keine Meldung"; fi
