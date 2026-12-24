@@ -973,10 +973,14 @@ FixedArrayType      = "[" ConstExpr "]" Type
    brauchen dieselbe Elementzahl, hoechstens 512, und duerfen nur aus Namen,
    Feldern und Index mit Name oder Zahl bestehen. Ein Literal, das aus dem
    Ziel liest, und ein ganzes [N][M]T werden gemeldet. Zwei lokale Arrays
-   (`var q: int64[4] := a`) teilen sich weiter die Elemente.
+   (`var q: int64[4] := a`) teilen sich weiter die Elemente. Die
+   Wertkopie eines Structs kopiert auch die Elemente seiner `[N]Struct`-Felder
+   (#4040); Elemente von Klassentyp bleiben Referenzen.
 
-   `T[][]` ist ein dynamisches Array aus dynamischen Arrays. x86-64 indiziert
-   das innere Array nur fuer `int64` (#4017). *)
+   `T[][]` ist ein dynamisches Array aus dynamischen Arrays, fuer jede
+   Elementart (#4040). `len`, Index, `push` und `pop` wirken auch auf `g[i]`;
+   `push(g[i], x)` schreibt den neuen Zeiger nach `g[i]` zurueck und wertet `g`
+   und `i` einmal aus. *)
 
 TensorType          = "Tensor" "[" IntLiteral { "," IntLiteral } "," TensorElemType "]" ;
 
