@@ -180,4 +180,16 @@ fn main(): int64 {
 E
 pruef rest "11254"
 
+# append(g[i], x) wie push; `T[][]` in einer importierten Unit
+cat > "$TMP/ap.lyx" <<'E'
+fn main(): int64 { var g: f64[][]; var r: f64[]; push(r, 1.5); push(g, r); append(g[0], 2.5); PrintInt(len(g[0])); var s: f64 := 0.0; for v in g[0] { s := s + v; } PrintInt((s*10.0) as int64); return 0; }
+E
+pruef ap "240"
+cat > "$TMP/uu.lyx" <<'E'
+unit uu;
+pub fn t(): int64 { var g: f64[][]; var r: f64[]; push(r, 1.5); push(g, r); push(g[0], 2.0); return ((g[0][0] + g[0][1]) * 10.0) as int64; }
+E
+printf 'import uu;\nfn main(): int64 { PrintInt(t()); return 0; }\n' > "$TMP/um.lyx"
+( cd "$TMP" && pruef um "35"; exit $FAIL ) || FAIL=1
+
 exit $FAIL
