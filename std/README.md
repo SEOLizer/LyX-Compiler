@@ -1459,7 +1459,7 @@ YAML parser and generator for configuration files.
 - `GetKeys(doc, path, output: pchar, max_count: int64): int64` - Schluessel der Abbildung unter `path` (0 oder "" = oberste Ebene), als aufeinanderfolgende NUL-Zeichenketten; Anzahl, 0 bei fehlendem Pfad, YAML_FEHLER bei Skalar/Folge am Pfad (#3368)
 
 ### Setters
-- `SetString(doc, path, value: pchar): void` - Set string
+- `SetString(doc, path, value: pchar): bool` - Setzt einen Text und zitiert ihn bei Bedarf. `false`: abgelehnt, das Dokument bleibt unverändert.
 - `SetInt(doc, path: pchar, value: int64): void` - Set integer
 
 ### Serialization
@@ -1490,7 +1490,7 @@ INI file parser and writer for configuration files.
 - `GetFloat(doc, section, key: pchar, default: f64): f64` - Float value
 
 ### Setters
-- `SetString(doc, section, key, value: pchar): void` - Set string
+- `SetString(doc, section, key, value: pchar): bool` - Setzt einen Text. `false`: Der Text käme beim Lesen nicht gleich zurück, das Dokument bleibt unverändert.
 - `SetInt(doc, section, key: pchar, value: int64): void` - Set integer
 
 ### Writing
