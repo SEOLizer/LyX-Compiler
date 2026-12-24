@@ -108,6 +108,29 @@ fn main(): int64 {
   return 0;
 }'
 
+lauf "#3947: Rundlauf DatetimeFromYmd 1900-2100" \
+'73414 0' "$KOPF"'
+fn main(): int64 {
+  var n: int64 := 0; var abw: int64 := 0; var y: int64 := 1900;
+  while (y <= 2100) {
+    var m: int64 := 1;
+    while (m <= 12) {
+      var d: int64 := 1;
+      while (d <= DaysInMonth(y, m)) {
+        var t: int64 := D(y, m, d);
+        if (YearOf(t) != y || MonthOf(t) != m || DayOf(t) != d) { abw := abw + 1; }
+        var e: int64 := t + 86399;
+        if (YearOf(e) != y || MonthOf(e) != m || DayOf(e) != d) { abw := abw + 1; }
+        n := n + 1; d := d + 1;
+      }
+      m := m + 1;
+    }
+    y := y + 1;
+  }
+  PrintInt(n); PrintStr(" "); PrintInt(abw); PrintStr("\n");
+  return 0;
+}'
+
 # ── #3945 ─────────────────────────────────────────────────────────────────
 P="$KOPF"'
 fn iso(t: pchar): void { var r: int64 := alloc(8); var k: int64 := ParseIso(t, r); aus(k, peek64(r)); }
@@ -139,7 +162,10 @@ F
 F
 F
 123000
-F' "$P"'
+F
+F
+F
+123045' "$P"'
 fn main(): int64 {
   iso("2024-01-01T12:00:00Z"c);
   iso("2024-01-01T12:00:00+02:00"c);
@@ -163,6 +189,9 @@ fn main(): int64 {
   dat("2024-01-011234"c);
   zeit("12:30"c);
   zeit("1x:30"c);
+  zeit("12:30x"c);
+  zeit("12:30:5"c);
+  zeit("12:30:45"c);
   return 0;
 }'
 
