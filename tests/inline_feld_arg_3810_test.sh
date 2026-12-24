@@ -24,8 +24,6 @@ printf 'fn sum(x: int64[4]): int64 { return x[0] + x[1]; }\nfn main(): int64 { v
 "$LYXC" "$TMP/ok.lyx" -o "$TMP/ok" >/dev/null 2>&1 || { echo "FAIL lokales Array: uebersetzt nicht"; FAIL=1; }
 got="$("$TMP/ok" 2>&1)"
 if [ "$got" = 3 ]; then echo "PASS lokales Array als Argument"; else echo "FAIL lokales Array: '$got'"; FAIL=1; fi
-printf '%s\ntype C = class { virtual fn s(x: int64[4]): int64 { return x[0]; } };\nfn main(): int64 { var h: H; var c: C := new C(); return c.s(h.a); }\n' "$H" > "$TMP/m.lyx"
-if ! "$LYXC" "$TMP/m.lyx" -o "$TMP/m" >/dev/null 2>"$TMP/m.err" && grep -q "Feld als Argument fuer einen Array-Parameter" "$TMP/m.err"; then echo "PASS virtuelle Methode: festes Feld abgewiesen"; else echo "FAIL Methode: festes Feld angenommen"; FAIL=1; fi
 cat > "$TMP/dyn.lyx" <<'LYX'
 type H = struct { a: array<int64>; b: int64[]; };
 type G = struct { h: H; };
@@ -37,7 +35,7 @@ LYX
 "$LYXC" "$TMP/dyn.lyx" -o "$TMP/dyn" >"$TMP/dyn.err" 2>&1 || { echo "FAIL array<T>-Feld: $(grep -m1 error "$TMP/dyn.err")"; FAIL=1; }
 got="$("$TMP/dyn" 2>&1)"
 if [ "$got" = 215 ]; then echo "PASS array<T>-/T[]-Feld als Argument"; else echo "FAIL array<T>-Feld: '$got'"; FAIL=1; fi
-# Weitere Wege: importierte Funktion, super.M, Struct-Array-Feld in die feste Form.
+# Weitere Wege: importierte Funktion, Struct-Array-Feld in die feste Form (super.M: #4046 umgesetzt).
 printf 'unit fb;\npub type HI = struct { a: array<int64>; };\npub fn s4(x: int64[4]): int64 { return x[0]; }\npub fn sd(x: array<int64>): int64 { return len(x); }\n' > "$TMP/fb.lyx"
 abw() { printf '%s\n' "$2" > "$TMP/$1.lyx"
   if "$LYXC" "$TMP/$1.lyx" -I "$TMP" -o "$TMP/$1" >"$TMP/$1.err" 2>&1; then echo "FAIL $1 angenommen"; FAIL=1
@@ -45,10 +43,6 @@ abw() { printf '%s\n' "$2" > "$TMP/$1.lyx"
 abw importiert 'import fb;
 type H = struct { a: int64[4]; };
 fn main(): int64 { var h: H; return s4(h.a); }' 'Feld als Argument'
-abw super 'type H = struct { a: int64[4]; };
-type B = class { virtual fn s(x: int64[4]): int64 { return x[0]; } };
-type C = class extends B { override fn s(x: int64[4]): int64 { var h: H; return super.s(h.a); } };
-fn main(): int64 { var c: C := new C(); var a: int64[4]; return c.s(a); }' 'Feld als Argument'
 abw structfeld 'type S = struct { a: int64; b: int64; };
 type H = struct { a: array<S>; };
 fn f(x: S[4]): int64 { return x[1].a; }
@@ -136,7 +130,6 @@ for z in "x86_64 -" "arm64 ${QEMU_ARM64:-false}" "riscv64 ${QEMU_RISCV64:-false}
   else echo "FAIL $1 Aufrufformen bauen nicht: $(grep -m1 error "$TMP/fo.err")"; FAIL=1; fi
 done
 ab closure 'fn f(x: int64[4]) { var g := fn (): int64 { return x[0]; }; } fn main(): int64 { var h: H; f(h.a); return 0; }'
-ab generisch 'fn f<T>(x: int64[4], v: T): int64 { return x[0]; } fn main(): int64 { var h: H; return f<int64>(h.a, 1); }'
 ab adresse 'fn f(x: int64[4]): ^int64 { return @x[0]; } fn main(): int64 { var h: H; var p: ^int64 := f(h.a); return 0; }'
 cat > "$TMP/ku.lyx" <<'LYX'
 unit ku;

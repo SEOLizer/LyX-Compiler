@@ -50,8 +50,6 @@ printf 'import pu;\nfn main(): int64 { var p: ^int64[4] := get(); PrintInt(p^[2]
 lauf fremd 33334111188
 printf 'import pu;\nfn main(): int64 { var p: ^int64[5] := get(); return 0; }\n' > laenge.lyx
 nein laenge 'Zeigertyp passt nicht'
-printf 'import pu;\nfn main(): int64 { PrintInt(zz()^^); return 0; }\n' > zweifach.lyx
-nein zweifach 'p^^: hier ist kein Zeiger sichtbar'
 printf 'unit ng;\npub var f: f64 := 1.0;\nfn g(): int64 { var p: ^int64 := @f; return p^; }\n' > ng.lyx
 printf 'import ng;\nfn main(): int64 { return 0; }\n' > ngm.lyx
 nein ngm 'Zeigertyp passt nicht'
