@@ -49,6 +49,22 @@ std.yaml: Set abgelehnt, Schluessel nicht schreibbar (#3921)
 std.yaml: Set abgelehnt, Dokument wuerde zu gross (#3921)
 neu"
 
+aus "yaml: Set auf Abbildung/Folge wird abgelehnt, Dokument unveraendert" 'import std.alloc;
+import std.string;
+import std.yaml;
+fn D(doc: pchar) {
+  var d: int64 := ParseString(doc);
+  var ok: bool := SetString(d, "s", "neu");
+  SetInt(d, "s", 7);
+  if (!ok && StrEquals(d as pchar, doc)) { PrintStr("+"); } else { PrintStr("-"); PrintStr(d as pchar); }
+}
+fn main(): int64 {
+  D("s:\n  - a\n  - b\nz: 2\n"c); D("s:\n- a\n- b\nz: 2\n"c); D("s:\n  k: 1\nz: 2\n"c);
+  var d: int64 := ParseString("s:\nz: 2\n"c);
+  if (SetString(d, "s", "leer")) { PrintStr(GetString(d, "s", "DFLT")); }
+  PrintStr("\n"); return 0;
+}' "$(for i in 1 2 3 4 5 6; do printf 'std.yaml: Set abgelehnt, der Schluessel traegt eine Abbildung oder Folge (#3921)\n'; [ $((i % 2)) = 0 ] && printf '+'; done; printf 'leer')"
+
 aus "ini: Rundlauf oder sichtbare Ablehnung, keine neue Sektion" 'import std.alloc;
 import std.string;
 import std.ini;
