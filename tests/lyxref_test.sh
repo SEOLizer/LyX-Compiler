@@ -14,6 +14,11 @@ PASS=0; FAIL=0
 ok() { echo "PASS $1"; PASS=$((PASS+1)); }
 no() { echo "FAIL $1"; FAIL=$((FAIL+1)); }
 
+# #4031: ein langsamer Bau darf nicht an der engen Frist der lyxc_guard scheitern.
+printf '#!/bin/sh\nsleep 2\n' > "$TMP/traege"; chmod +x "$TMP/traege"
+if (unset _LYXC_GUARD_ACTIVE; LYXC="$TMP/traege"; LYXC_TIMEOUT=1; . "$ROOT/tests/lib/lyxc_guard.sh"; LYXC_TIMEOUT=1 lyxref_bauen "$TMP/traege.aus") >/dev/null 2>&1
+then ok "Bau-Frist ueber der lyxc_guard-Vorgabe"; else no "Bau-Frist ueber der lyxc_guard-Vorgabe"; fi
+
 [ -n "$QEMU_ARM64" ] || { echo "FAIL qemu: arm64 wird gebraucht"; exit 1; }
 lyxref_bauen "$TMP/x86" || exit 1
 lyxref_bauen "$TMP/arm64" --target=arm64 || exit 1
