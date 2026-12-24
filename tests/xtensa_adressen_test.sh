@@ -159,29 +159,28 @@ else
 fi
 
 # Bitgleichheit: ein Programm OHNE IntToStr und ohne @-Adresse ergibt dasselbe
-# esp32-Abbild wie vor #3157 (sha256 vom Seed-Compiler gemessen). Die neuen
+# esp32-Abbild wie der gemessene Stand (sha256, zuletzt neu nach #4026: int64
+# als Registerpaar). Die neuen
 # Helfer und der Bump-Block kommen nur dazu, wenn das Modul sie braucht.
 printf '%s' 'fn main(): int64 { var a: int64 := 20; var b: int64 := 22; return a + b; }' > "$TMP/ohne.lyx"
 if (cd "$ROOT" && timeout 200 "$LYXC" --std-path="$ROOT" "$TMP/ohne.lyx" --target=esp32 -o "$TMP/ohne.elf" >/dev/null 2>&1) \
-   && [ "$(sha256sum "$TMP/ohne.elf" | cut -c1-64)" = "daf2de0e58ee53075e8f19220312ade026b354aa5dbae8d8d5a2f5be55c86997" ]; then
+   && [ "$(sha256sum "$TMP/ohne.elf" | cut -c1-64)" = "dde6538ccab31733d4ca83cf83a561ec3d55a40c4096f14ceae4b287e41e03bb" ]; then
   echo "PASS abbild_ohne_intts_unveraendert"; PASS=$((PASS+1))
 else
   echo "FAIL abbild_ohne_intts_unveraendert: Abbild weicht vom Seed-Stand ab"; FAIL=$((FAIL+1))
 fi
 
-# Laut statt still: `@g` auf ein Global, dessen Anfangswert nicht in ein Wort
-# passt (Merker, #2239), wird abgewiesen — ein Schreibzugriff ueber den Zeiger
-# setzte den Merker nicht, das Programm braeche spaeter falsch mit ILL ab.
-# p wird GELESEN (return p): eine nie gelesene Variable raeumt deadCodeElimination
-# seit #3145 samt ihrer Adressbildung ab, und mit ihr die Abweisung -- der Test
-# durfte nicht davon abhaengen, dass die tote Zuweisung stehen bleibt.
-printf '%s' 'var g: int64 := 5000000000; fn main(): int64 { var p: int64 := @g; return p; }' > "$TMP/m.lyx"
-if (cd "$ROOT" && timeout 200 "$LYXC" --std-path="$ROOT" "$TMP/m.lyx" --target=esp32 -o "$TMP/m.elf" >"$TMP/m.log" 2>&1); then
-  echo "FAIL global_merker_laut: @g auf 64-Bit-Global wurde still uebersetzt"; FAIL=$((FAIL+1))
-elif grep -q "#3157" "$TMP/m.log"; then
-  echo "PASS global_merker_laut"; PASS=$((PASS+1))
+# #4026: Globals sind acht Byte breit, `@g` zeigt auf den vollen Wert (vorher
+# Merker #2239, `@g` abgewiesen). Zwei Globals hintereinander: der Schreibzugriff
+# ueber den Zeiger darf den Nachbarn nicht treffen.
+printf '%s' 'var g: int64 := 5000000000; var h: int64 := 6000000000; fn main(): int64 { var p: int64 := @g; if (peek64(p) != 5000000000) { return 1; } poke64(p, 7000000000); if (g != 7000000000 || h != 6000000000) { return 2; } return 7; }' > "$TMP/m.lyx"
+if ! (cd "$ROOT" && timeout 200 "$LYXC" --std-path="$ROOT" "$TMP/m.lyx" --target=esp32 -o "$TMP/m.elf" >"$TMP/m.log" 2>&1); then
+  echo "FAIL global_64bit: uebersetzt nicht: $(head -1 "$TMP/m.log")"; FAIL=$((FAIL+1))
+elif [ -z "$QEMU_XTENSA" ]; then echo "PASS global_64bit uebersetzt"; PASS=$((PASS+1))
 else
-  echo "FAIL global_merker_laut: Abbruch ohne Verweis auf #3157: $(head -1 "$TMP/m.log")"; FAIL=$((FAIL+1))
+  python3 "$ROOT/tests/lib/xtensa_huelle.py" "$TMP/m.elf" "$TMP/m.run" >/dev/null
+  timeout 60 "$QEMU_XTENSA" "$TMP/m.run" >/dev/null 2>&1; rc=$?
+  if [ "$rc" -eq 7 ]; then echo "PASS global_64bit"; PASS=$((PASS+1)); else echo "FAIL global_64bit: rc=$rc erwartet 7"; FAIL=$((FAIL+1)); fi
 fi
 
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"

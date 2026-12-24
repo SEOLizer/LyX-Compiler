@@ -40,7 +40,7 @@ if bau --std-path="$ROOT" pf.lyx --target=arm-cm4 -o pf.arm; then
   else echo "HINWEIS: qemu-system-arm fehlt"; fi
 else rot "arm-cm4 uebersetzt"; fi
 sed 's/ exit(0);//' "$TMP/pf.lyx" > "$TMP/pfx.lyx"    # xtensa hat kein exit()
-xt() {  # abbild: UART-Ausgabe unter qemu-xtensa
+xt() {  # abbild: UART-Ausgabe im Emulator
   python3 "$ROOT/tests/lib/xtensa_huelle.py" "$1" "$1.run" >/dev/null && timeout 120 python3 "$ROOT/tests/lib/xtensa_uart.py" "$QEMU_XTENSA" "$1.run"
 }
 if bau --std-path="$ROOT" pfx.lyx --target=esp32 -o pf.xt; then

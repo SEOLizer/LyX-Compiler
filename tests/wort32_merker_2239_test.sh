@@ -2,21 +2,10 @@
 # tests/wort32_merker_2239_test.sh — 64-Bit-Anfangswerte auf esp32/arm-cm werden
 # nicht mehr still gekuerzt gelesen (#2239).
 #
-# Auf beiden 32-Bit-Zielen ist int64 ein Wort. Konstanten IM CODE, die nicht
-# hineinpassen, werden seit #2149/#2237 laut abgewiesen; die ANFANGSWERTE von
-# Modulvariablen und `con` liefen aber gekuerzt durch: HashFNV1a64("abc")
-# lieferte auf esp32 still einen falschen Wert (FNV_OFFSET_BASIS_64).
-#
-# Jetzt traegt jedes solche Global ein Merkerwort; Schreiben setzt es, Lesen
-# bei ungesetztem Merker bricht ab (esp32 ILL -> SIGILL, arm-cm BKPT ->
-# Lockup). Ein Abbruch beim Uebersetzen waere zu weit: `import std.hash` muss
-# fuer DJB2 benutzbar bleiben (siehe arm_cm_konstanten_2237_test.sh).
-#
-# Beide Seiten:
-#   - Lesen einer nicht darstellbaren `con` bricht ab (vorher: Wert 7, also
-#     weitergerechnet mit gekuerztem Hash);
-#   - DJB2 aus derselben Unit, eine erst beschriebene Variable, eine nie
-#     gelesene und eine Grenz-Konstante (2^32-1) laufen normal.
+# #2239 trug fuer solche Globals ein Merkerwort und brach beim Lesen ab. Seit
+# #4026 ist int64 auf esp32/arm-cm ein Registerpaar und jedes Global acht Byte
+# breit: der VOLLE Anfangswert muss ankommen, bei `con` wie bei `var`.
+# HashFNV1a64 ("abc") braucht dafuer Konstanten UND Rechnung in 64 Bit.
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
@@ -50,7 +39,7 @@ esp() { # name quelle erwarteter_rc
 esp djb2   'import std.hash;
 fn main(): int64 { var d: int64 := HashDJB2("abc"); return d & 127; }' 11
 esp fnv    'import std.hash;
-fn main(): int64 { var h: int64 := HashFNV1a64("abc"); return 7; }' 132
+fn main(): int64 { if (HashFNV1a64("abc") != 0 - 1792535898324117685) { return 1; } return 7; }' 7
 esp gesetzt 'var g: int64 := 6833185961996073490;
 fn main(): int64 { g := 77; return g; }' 77
 esp ungelesen 'var g: int64 := 6833185961996073490;
@@ -58,7 +47,9 @@ fn main(): int64 { return 9; }' 9
 esp grenze 'con M: int64 := 4294967295;
 fn main(): int64 { return M & 127; }' 127
 esp con64  'con K: int64 := 6833185961996073490;
-fn main(): int64 { var k: int64 := K; return k + 5; }' 132
+fn main(): int64 { var k: int64 := K; if (k + 5 != 6833185961996073495) { return 1; } return 7; }' 7
+esp varwert 'var g: int64 := 6833185961996073490;
+fn main(): int64 { if (g != 6833185961996073490) { return 1; } return 7; }' 7
 
 # --- arm-cm4: Semihosting-Ausgabe; der Halt beendet die Ausgabe -------------
 cm() { # name quelle erwartete_ausgabe
@@ -77,10 +68,12 @@ import std.hash;
 fn main(): int64 {
   var d: int64 := HashDJB2("abc");
   PrintInt(d & 255); PrintLn(""c);
-  var h: int64 := HashFNV1a64("abc");
-  PrintLn("nach dem Lesen"c);
+  PrintInt(HashFNV1a64("abc")); PrintLn(""c);
   return 0;
-}' "139"
+}' "139 -1792535898324117685"
+cm varwert 'import std.io;
+var g: int64 := 6833185961996073490;
+fn main(): int64 { PrintInt(g); PrintLn(""c); return 0; }' "6833185961996073490"
 cm gesetzt 'import std.io;
 var g: int64 := 6833185961996073490;
 fn main(): int64 { g := 77; PrintInt(g); PrintLn(""c); return 0; }' "77"
