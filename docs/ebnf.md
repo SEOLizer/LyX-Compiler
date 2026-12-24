@@ -642,10 +642,11 @@ RegionKlausel       = "region" Ident ;
    Bezeichner folgen kann. Zulaessig: ganzzahlige Typen, bool, f64 und f32, auch
    mit `@redundant` (alle drei Zellen liegen dann in der Region). Abgewiesen,
    jeweils zur Uebersetzungszeit: kein Zielprofil, unbekannte Region,
-   schreibgeschuetzte Region (`ro`: dort liegt keine Variable), ein
-   anderer Typ, `@redundant(register)`, eine lokale Variable, ein anderes Ziel
-   als x86-64, arm64, riscv64, lyxos und wasm32; `@redundant` in der Region
-   gibt es nur auf x86-64, arm64 und riscv64. Ein Zielprofil ist eine Textdatei: `region NAME size=BYTES
+   ein anderer Typ, `@redundant(register)`, eine lokale Variable, ein anderes Ziel
+   als x86-64, arm64, riscv64, lyxos und wasm32. `ro` (#4021): nur mit
+   konstantem Anfangswert und ohne `@redundant`; jede Zuweisung wird
+   abgewiesen; x86-64/Linux schuetzt die Seiten zusaetzlich per mprotect.
+   Ein Zielprofil ist eine Textdatei: `region NAME size=BYTES
    [rw|ro]`, `fault flag|hard` und `handler=NAME` (nicht zusammen mit `fault
    hard`), `#` beginnt einen Kommentar. Entwurf: docs/speicherregionen-2908.md. *)
 

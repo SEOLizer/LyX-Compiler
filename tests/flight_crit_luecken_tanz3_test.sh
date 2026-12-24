@@ -256,18 +256,18 @@ fn main(): int64 {
 LYX
 # IR-Voter: @redundant-LOCALS sind auf arm64 umgesetzt (Voter in ir_lower) -- die
 # Luecke ist geschlossen, also wird hier das Erzeugnis geprueft, nicht die Ablehnung.
-# Die Ablehnung bleibt fuer lyxos (noch ohne Voter).
+# lyxos hat ihn seit #4021 ebenfalls; die Ablehnung bleibt fuer arm-cm4 (ohne Voter).
 uebersetze "$TMP/p.lyx" "--target=arm64" > /dev/null
 if [ "$UBRC" -eq 0 ] && [ -f "$TMP/a.bin" ]; then
   ok "IR-Voter: @redundant-Local auf --target=arm64 uebersetzt"
 else
   no "IR-Voter: @redundant-Local auf --target=arm64 uebersetzt" "rc=$UBRC, $(grep -im1 error "$TMP/ub.log" | cut -c1-70)"
 fi
-uebersetze "$TMP/p.lyx" "--target=lyxos" > /dev/null
+uebersetze "$TMP/p.lyx" "--target=arm-cm4" > /dev/null
 if [ "$UBRC" -ne 0 ] && grep -qi "@redundant ist auf diesem Ziel nicht umgesetzt" "$TMP/ub.log"; then
-  ok "#2913: @redundant auf --target=lyxos wird abgewiesen"
+  ok "#2913: @redundant auf --target=arm-cm4 wird abgewiesen"
 else
-  no "#2913: @redundant auf --target=lyxos wird abgewiesen" "rc=$UBRC, $(grep -im1 error "$TMP/ub.log" | cut -c1-70)"
+  no "#2913: @redundant auf --target=arm-cm4 wird abgewiesen" "rc=$UBRC, $(grep -im1 error "$TMP/ub.log" | cut -c1-70)"
 fi
 uebersetze "$TMP/p.lyx" "--target=linux" > /dev/null
 if [ "$UBRC" -eq 0 ]; then ok "#2913: @redundant auf x86-64 uebersetzt weiterhin"

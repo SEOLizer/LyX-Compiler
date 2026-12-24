@@ -80,8 +80,8 @@ lauf schleife-mit-pruefbits "--tmr-sweep=schleife --tmr-pruefbits" "$Q1" "5 11 1
 
 # Schalter auf einem IR-Ziel: laut abbrechen, kein Erzeugnis
 printf 'import src.std.io;\nfn main(): int64 {\n  return 0;\n}\n' > "$TMP/a.lyx"
-if "$LYXC" --std-path="$ROOT" --target=lyxos --tmr-sweep=schleife "$TMP/a.lyx" -o "$TMP/a.bin" >/dev/null 2>"$TMP/a.err"; then no "lyxos-abgelehnt" "ohne Fehler"; else
-  grep -q "tmr-sweep=schleife" "$TMP/a.err" && ok "lyxos-abgelehnt" || no "lyxos-abgelehnt" "keine Meldung"; fi
+if "$LYXC" --std-path="$ROOT" --target=arm-cm4 --tmr-sweep=schleife "$TMP/a.lyx" -o "$TMP/a.bin" >/dev/null 2>"$TMP/a.err"; then no "arm-cm4-abgelehnt" "ohne Fehler"; else
+  grep -q "tmr-sweep=schleife" "$TMP/a.err" && ok "arm-cm4-abgelehnt" || no "arm-cm4-abgelehnt" "keine Meldung"; fi
 
 echo "---"
 echo "$PASS PASS, $FAIL FAIL"
