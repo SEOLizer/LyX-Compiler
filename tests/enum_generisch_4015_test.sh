@@ -122,5 +122,17 @@ for z in 'var s: S; if (s.e == s.f) {}' 'var k: K := new K(); if (k.M() == k.M()
   meldet "import $z" "$V" "import iu; fn main(): int64 { $z return 0; }"
 done
 
+# Importierte Methode und Konstruktor: Zieltyp und Identitaet aus der Signatur.
+cat > "$TMP/hu.lyx" <<'EOT'
+unit hu;
+pub enum Zw<T> { Ja(T), Leer }
+pub type H = class { w: int64;
+  fn Create(o: Zw<int64>) { match o { case Ja(v) => { self.w := v; } case Leer => {} } }
+  fn Set(o: Zw<int64>) { match o { case Ja(v) => { PrintInt(v); } case Leer => {} } } };
+EOT
+printf 'import hu;\nfn main(): int64 { var h: H := new H(Ja(7)); PrintInt(h.w); h.Set(Ja(8)); return 0; }\n' > "$TMP/h.lyx"
+lauf methode h.lyx "78"
+meldet methode-instanz "anderer benannter Typ" 'import hu; fn main(): int64 { var b: Zw<pchar> := Ja("x"c); var h: H := new H(Leer); h.Set(b); return 0; }'
+
 echo "$PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
