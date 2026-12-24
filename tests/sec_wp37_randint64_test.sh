@@ -260,14 +260,14 @@ if [ $EC -eq 0 ]; then _pass 15; else _fail 15 "RandU32() low-16-Bits alle 0 (4 
 # ── D: Implementierungscheck — kein silent-0-Return mehr ─────────────────────
 
 # Test 16: rand.lyx enthält exit(1) im RandInt64-Bereich
-if grep -A15 "pub fn RandInt64" "$RAND_LYX" 2>/dev/null | grep -q "exit(1)"; then
+if grep -A15 "pub fn RandInt64" "$RAND_LYX" 2>/dev/null | grep >/dev/null -c "exit(1)"; then
   _pass 16
 else
   _fail 16 "exit(1) fehlt in RandInt64-Body ($RAND_LYX)"
 fi
 
 # Test 17: Altes silent-0-Muster entfernt — kein "var v: int64 := 0;" in RandInt64
-if grep -A15 "pub fn RandInt64" "$RAND_LYX" 2>/dev/null | grep -q "var v.*:=.*0"; then
+if grep -A15 "pub fn RandInt64" "$RAND_LYX" 2>/dev/null | grep >/dev/null -c "var v.*:=.*0"; then
   _fail 17 "Altes silent-0-Muster noch vorhanden in RandInt64 ($RAND_LYX)"
 else
   _pass 17
@@ -281,7 +281,7 @@ else
 fi
 
 # Test 19: RandInt64-Body prüft rc != 8 (Fehlererkennungs-Pattern)
-if grep -A15 "pub fn RandInt64" "$RAND_LYX" 2>/dev/null | grep -q "rc != 8"; then
+if grep -A15 "pub fn RandInt64" "$RAND_LYX" 2>/dev/null | grep >/dev/null -c "rc != 8"; then
   _pass 19
 else
   _fail 19 "Fehlercheck 'rc != 8' fehlt in RandInt64 ($RAND_LYX)"

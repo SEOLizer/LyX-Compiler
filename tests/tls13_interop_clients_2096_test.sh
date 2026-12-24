@@ -558,7 +558,7 @@ warteAufAlle() {
 warteAufPort() {     # port, max-sekunden
   local port="$1" grenze="$2" i=0
   while [ "$i" -lt "$((grenze * 10))" ]; do
-    ss -ltn 2>/dev/null | grep -q ":$port " && return 0
+    ss -ltn 2>/dev/null | grep >/dev/null -c ":$port " && return 0
     sleep 0.1
     i=$((i+1))
   done
@@ -567,7 +567,7 @@ warteAufPort() {     # port, max-sekunden
 
 PORT=18560
 freierPort() {
-  while ss -ltn 2>/dev/null | grep -q ":$PORT "; do PORT=$((PORT+1)); done
+  while ss -ltn 2>/dev/null | grep >/dev/null -c ":$PORT "; do PORT=$((PORT+1)); done
   echo "$PORT"
 }
 

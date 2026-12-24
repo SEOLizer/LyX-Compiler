@@ -1,5 +1,7 @@
 // std/thread.lyx
-// Native Linux threading via clone(2) + futex(2), no libpthread dependency.
+// Native Linux threading via clone(2) + futex(2), no libpthread dependency in
+// statically linked programs. Dynamically linked ones (any extern call, --shared)
+// start threads with pthread_create, see #4010 below.
 //
 // Thread creation:  sys_clone(CLONE_VM|...) — shares address space.
 //                   Child calls the function via _indirect_call_1(func, arg).
@@ -94,6 +96,70 @@ var g_tls_key_count: int64 := 0;
 // Tabelle laeuft unter diesem Schloss.
 var g_tls_lock:      int64 := 0;
 
+// ── Dynamisch gelinkte Programme: Threads ueber pthread (#4010) ──────────────
+//
+// Ein per clone() gestarteter Thread ohne CLONE_SETTLS teilt sich den TLS des
+// Hauptthreads -- und damit malloc-tcache, Arena und errno der C-Bibliothek; die
+// libc haelt den Prozess zudem weiter fuer einfaedig. Ist das Erzeugnis dynamisch
+// gelinkt, setzt der Compiler _thrDyn auf 1, und der Thread entsteht ueber
+// pthread_create. Statische Programme bleiben beim clone-Weg und statisch: Funktionen
+// mit dem Praefix _lyxNurDyn machen ein Erzeugnis nicht dynamisch (in --emit=obj und
+// auf Android sind sie ein Rumpf, der 0 liefert = "nicht verfuegbar").
+pub var _thrDyn: int64;
+
+extern fn pthread_create(thread: int64, attr: int64, start: fn(int64): int64, arg: int64): int32 link "libc.so.6";
+extern fn pthread_join(thread: int64, retval: int64): int32 link "libc.so.6";
+extern fn pthread_attr_init(attr: int64): int32 link "libc.so.6";
+extern fn pthread_attr_setstack(attr: int64, stack: int64, size: int64): int32 link "libc.so.6";
+extern fn pthread_attr_destroy(attr: int64): int32 link "libc.so.6";
+
+// glibc verlangt PTHREAD_STACK_MIN (16 KiB, aarch64 128 KiB) und legt den TLS
+// aller Bibliotheken in den uebergebenen Stack.
+con THREAD_PTHREAD_STACK_MIN: int64 := 131072;
+
+// Startfunktion des pthread. b: [0] func [8] arg [16] TID-Slot [24] uebernommen
+// [32] tid [40] Stackbasis
+pub fn _thrLibcStart(b: int64): int64 {
+  var f: int64 := peek64(b);
+  var g: int64 := peek64(b + 8);
+  var slot: int64 := peek64(b + 16);
+  var tid: int64 := sys_gettid();
+  poke32(slot, tid as int32);
+  poke64(b + 32, tid);
+  // Hier und nicht im Elternteil: der Thread kann beendet sein, bevor jener laeuft.
+  _thrAnmelden(tid, peek64(b + 40), slot);
+  var u: int64 := atomic_store(b + 24, 1);   // ab hier gehoert b dem Elternteil
+  _indirect_call_1(f, g);
+  poke32(slot, 0);
+  return 0;
+}
+
+// 1 = gestartet, <0 = Fehler von pthread, 0 = in diesem Erzeugnis nicht verfuegbar.
+fn _lyxNurDynStart(b: int64, stack: int64, groesse: int64): int64 {
+  @if (TARGET_LINUX != 0 && (TARGET_IS_X86_64 != 0 || TARGET_IS_ARM64 != 0 || TARGET_IS_RISCV64 != 0)) {
+    var attr: int64 := alloc(128);   // pthread_attr_t: 56 bzw. 64 Byte
+    if (attr == 0) { return -12; }
+    var r: int64 := pthread_attr_init(attr) as int64;
+    if (r == 0) { r := pthread_attr_setstack(attr, stack, groesse) as int64; }
+    if (r == 0) { r := pthread_create(peek64(b + 16) + 8, attr, _thrLibcStart, b) as int64; }
+    var d: int64 := pthread_attr_destroy(attr) as int64;
+    AllocFreigeben(attr, 128);
+    if (r != 0) { return 0 - r; }
+    while (atomic_load(b + 24) == 0) { }
+    return 1;
+  } @else {
+    return 0;
+  }
+}
+
+fn _lyxNurDynJoin(pt: int64): int64 {
+  @if (TARGET_LINUX != 0 && (TARGET_IS_X86_64 != 0 || TARGET_IS_ARM64 != 0 || TARGET_IS_RISCV64 != 0)) {
+    return pthread_join(pt, 0) as int64;
+  } @else {
+    return 0;
+  }
+}
+
 // ============================================================================
 // futex(2) operations
 // ============================================================================
@@ -170,31 +236,32 @@ pub var _thrCtl: int64;
 // Paar steckt im Thread-Wert selbst, ein feldweise nachgebauter Thread bleibt
 // also verbindbar.
 var g_thr_lock: int64;
-var g_thr_offen: int64;      // Paare [tid, stack]; tid 0 = leerer Platz
+var g_thr_offen: int64;      // [tid, stack, TID-Slot (pthread-Weg)]; tid 0 = leerer Platz
 var g_thr_plaetze: int64;
 var g_thr_lueckenhaft: int64;   // 1 = ein Thread liess sich nicht vormerken
 
-fn _thrAnmelden(tid: int64, stack: int64): void {
+fn _thrAnmelden(tid: int64, stack: int64, slot: int64): void {
   while (atomic_cas(@g_thr_lock, 0, 1) != 0) { }
   var i: int64 := 0;
-  while (i < g_thr_plaetze && peek64(g_thr_offen + i * 16) != 0) { i += 1; }
+  while (i < g_thr_plaetze && peek64(g_thr_offen + i * 24) != 0) { i += 1; }
   if (i >= g_thr_plaetze) {
     var neu: int64 := g_thr_plaetze * 2;
     if (neu == 0) { neu := 64; }
-    var feld: int64 := mmap(0, neu * 16, MMAP_PROT_RW, MMAP_ANON, -1, 0);
+    var feld: int64 := mmap(0, neu * 24, MMAP_PROT_RW, MMAP_ANON, -1, 0);
     if (feld <= 0) {
       g_thr_lueckenhaft := 1;
       var u0: int64 := atomic_store(@g_thr_lock, 0);
       return;
     }
     var j: int64 := 0;
-    while (j < g_thr_plaetze * 2) { poke64(feld + j * 8, peek64(g_thr_offen + j * 8)); j += 1; }
-    if (g_thr_offen != 0) { munmap(g_thr_offen, g_thr_plaetze * 16); }
+    while (j < g_thr_plaetze * 3) { poke64(feld + j * 8, peek64(g_thr_offen + j * 8)); j += 1; }
+    if (g_thr_offen != 0) { munmap(g_thr_offen, g_thr_plaetze * 24); }
     g_thr_offen := feld;
     g_thr_plaetze := neu;
   }
-  poke64(g_thr_offen + i * 16, tid);
-  poke64(g_thr_offen + i * 16 + 8, stack);
+  poke64(g_thr_offen + i * 24, tid);
+  poke64(g_thr_offen + i * 24 + 8, stack);
+  poke64(g_thr_offen + i * 24 + 16, slot);
   var u1: int64 := atomic_store(@g_thr_lock, 0);
 }
 
@@ -204,8 +271,8 @@ fn _thrAbmelden(tid: int64, stack: int64): int64 {
   var i: int64 := 0;
   var war: int64 := g_thr_lueckenhaft;
   while (i < g_thr_plaetze) {
-    if (peek64(g_thr_offen + i * 16) == tid && peek64(g_thr_offen + i * 16 + 8) == stack) {
-      poke64(g_thr_offen + i * 16, 0);
+    if (peek64(g_thr_offen + i * 24) == tid && peek64(g_thr_offen + i * 24 + 8) == stack) {
+      poke64(g_thr_offen + i * 24, 0);
       war := 1;
       break;
     }
@@ -213,6 +280,20 @@ fn _thrAbmelden(tid: int64, stack: int64): int64 {
   }
   var u: int64 := atomic_store(@g_thr_lock, 0);
   return war;
+}
+
+// #4010: pthread_exit endet per sys_exit an _thrLibcStart vorbei; den TID-Slot
+// nullt dort sonst niemand (den Kernel-Zeiger fuehrt die libc selbst).
+fn _thrSlotNullen(tid: int64): void {
+  while (atomic_cas(@g_thr_lock, 0, 1) != 0) { }
+  var i: int64 := 0;
+  while (i < g_thr_plaetze) {
+    if (peek64(g_thr_offen + i * 24) == tid && peek64(g_thr_offen + i * 24 + 16) != 0) {
+      poke32(peek64(g_thr_offen + i * 24 + 16), 0);
+    }
+    i += 1;
+  }
+  var u: int64 := atomic_store(@g_thr_lock, 0);
 }
 
 fn _thrCtlEnsure(): int64 {
@@ -298,12 +379,6 @@ pub fn ThreadCreateMitStack(func: int64, arg: int64, stackBytes: int64): Thread 
   var ctl: int64 := _thrCtlEnsure();
   if (ctl == 0) { return t; }
 
-  // Spawns serialisieren: der Handoff-Block ist prozessweit einer.
-  while (atomic_cas(ctl + 24, 0, 1) != 0) { }
-  poke64(ctl, func);
-  poke64(ctl + 8, arg);
-  var resetTaken: int64 := atomic_store(ctl + 16, 0);
-
   // Groesse normieren: aufrunden, Untergrenze, dann Waechterseite dazu.
   var nutz: int64 := stackBytes;
   if (nutz < THREAD_STACK_MIN) { nutz := THREAD_STACK_MIN; }
@@ -315,10 +390,7 @@ pub fn ThreadCreateMitStack(func: int64, arg: int64, stackBytes: int64): Thread 
   // wird gleich auf PROT_NONE umgewidmet -- das darf kein Block sein, den der
   // Kleinspeicher-Pool mit anderen teilt.
   var childStack: int64 := mmap(0, gesamt, MMAP_PROT_RW, MMAP_ANON, -1, 0);
-  if (childStack <= 0) {
-    var ul1: int64 := atomic_store(ctl + 24, 0);
-    return t;
-  }
+  if (childStack <= 0) { return t; }
   // Waechterseite: dieselbe Stelle mit PROT_NONE neu abbilden. MAP_FIXED ist
   // hier sicher -- der Bereich gehoert zu der Abbildung, die gerade entstand.
   var w: int64 := mmap(childStack, THREAD_GUARD_SIZE, THREAD_PROT_NONE, THREAD_MMAP_FIXED, -1, 0);
@@ -326,18 +398,34 @@ pub fn ThreadCreateMitStack(func: int64, arg: int64, stackBytes: int64): Thread 
     // Ohne Waechter wird NICHT weitergemacht: eine Zusage, die manchmal gilt,
     // ist keine. Lieber kein Thread als stille Korruption bei Ueberlauf.
     munmap(childStack, gesamt);
-    var ulw: int64 := atomic_store(ctl + 24, 0);
     return t;
   }
 
   // TID slot: kernel writes the TID here on start and zeroes it on exit.
-  var tidSlot: int64 := alloc(8);
+  // [0] TID (futex-Wort), [8] pthread_t (0 = clone-Thread)
+  var tidSlot: int64 := alloc(16);
   if (tidSlot == 0) {
     munmap(childStack, gesamt);
-    var ul2: int64 := atomic_store(ctl + 24, 0);
     return t;
   }
   poke32(tidSlot, 0);
+  poke64(tidSlot + 8, 0);
+
+  // #4010: dynamisch gelinkt -> pthread_create, eigener Handoff-Block je Thread.
+  if (_thrDyn != 0) {
+    if (nutz < THREAD_PTHREAD_STACK_MIN) {
+      // der schon angelegte Stack ist zu klein fuer die libc
+      munmap(childStack, gesamt);
+      return _thrMitLibc(func, arg, THREAD_PTHREAD_STACK_MIN, tidSlot);
+    }
+    return _thrLibcStarten(func, arg, childStack, gesamt, tidSlot);
+  }
+
+  // Spawns serialisieren: der Handoff-Block ist prozessweit einer.
+  while (atomic_cas(ctl + 24, 0, 1) != 0) { }
+  poke64(ctl, func);
+  poke64(ctl + 8, arg);
+  var resetTaken: int64 := atomic_store(ctl + 16, 0);
 
   var stackTop: int64 := childStack + gesamt;
 
@@ -351,7 +439,7 @@ pub fn ThreadCreateMitStack(func: int64, arg: int64, stackBytes: int64): Thread 
   var tid: int64 := _thrCloneSplit(sys_clone(THREAD_FLAGS, stackTop, tidSlot, tidSlot, 0));
 
   if (tid < 0) {
-    free(tidSlot, 8);
+    AllocFreigeben(tidSlot, 16);
     munmap(childStack, gesamt);
     var ul3: int64 := atomic_store(ctl + 24, 0);
     return t;
@@ -366,7 +454,56 @@ pub fn ThreadCreateMitStack(func: int64, arg: int64, stackBytes: int64): Thread 
   t.tid    := tid;
   t.stack  := childStack;
   t.stackBytes := gesamt;   // #3009: Join gibt genau diese Groesse zurueck
-  _thrAnmelden(tid, childStack);
+  _thrAnmelden(tid, childStack, tidSlot);
+  return t;
+}
+
+// Groesse war fuer die libc zu klein: neuen Stack mit Waechterseite anlegen.
+fn _thrMitLibc(func: int64, arg: int64, nutz: int64, tidSlot: int64): Thread {
+  var t: Thread;
+  t.handle := 0;
+  t.tid := 0;
+  t.stack := 0;
+  t.stackBytes := 0;
+  var gesamt: int64 := nutz + THREAD_GUARD_SIZE;
+  var s: int64 := mmap(0, gesamt, MMAP_PROT_RW, MMAP_ANON, -1, 0);
+  if (s <= 0) { AllocFreigeben(tidSlot, 16); return t; }
+  if (mmap(s, THREAD_GUARD_SIZE, THREAD_PROT_NONE, THREAD_MMAP_FIXED, -1, 0) <= 0) {
+    munmap(s, gesamt);
+    AllocFreigeben(tidSlot, 16);
+    return t;
+  }
+  return _thrLibcStarten(func, arg, s, gesamt, tidSlot);
+}
+
+fn _thrLibcStarten(func: int64, arg: int64, childStack: int64, gesamt: int64, tidSlot: int64): Thread {
+  var t: Thread;
+  t.handle := 0;
+  t.tid := 0;
+  t.stack := 0;
+  t.stackBytes := 0;
+  var b: int64 := alloc(48);
+  var r: int64 := 0;
+  if (b != 0) {
+    poke64(b, func);
+    poke64(b + 8, arg);
+    poke64(b + 16, tidSlot);
+    poke64(b + 24, 0);
+    poke64(b + 40, childStack);
+    r := _lyxNurDynStart(b, childStack + THREAD_GUARD_SIZE, gesamt - THREAD_GUARD_SIZE);
+  }
+  if (r != 1) {
+    // Kein Rueckfall auf clone: der waere genau der Fehler aus #4010.
+    if (b != 0) { AllocFreigeben(b, 48); }
+    AllocFreigeben(tidSlot, 16);
+    munmap(childStack, gesamt);
+    return t;
+  }
+  t.tid := peek64(b + 32);
+  AllocFreigeben(b, 48);
+  t.handle := tidSlot;
+  t.stack := childStack;
+  t.stackBytes := gesamt;
   return t;
 }
 
@@ -404,16 +541,21 @@ pub fn ThreadJoin(t: Thread): void {
   if (_thrAbmelden(t.tid, t.stack) == 0) { return; }
   // futex_wait returns EAGAIN immediately if *tidSlot already changed;
   // the while loop handles both spurious wakeups and the already-exited case.
-  var cur: int64 := peek32(t.handle);
-  while (cur != 0) {
-    sys_futex(t.handle, FUTEX_WAIT, cur, 0, 0, 0);
-    cur := peek32(t.handle);
+  if (peek64(t.handle + 8) != 0) {
+    // #4010: die libc raeumt ihren Thread erst beim Join ab.
+    var jr: int64 := _lyxNurDynJoin(peek64(t.handle + 8));
+  } else {
+    var cur: int64 := peek32(t.handle);
+    while (cur != 0) {
+      sys_futex(t.handle, FUTEX_WAIT, cur, 0, 0, 0);
+      cur := peek32(t.handle);
+    }
   }
   // #3006: Slot nullen, BEVOR er freigegeben wird. Danach ist der Speicher
   // wieder vergebbar, und ein ThreadIsRunning auf denselben (kopierten) Thread
   // soll "laeuft nicht" sagen -- nicht den Inhalt des naechsten Benutzers.
   poke32(t.handle, 0);
-  free(t.handle, 8);
+  AllocFreigeben(t.handle, 16);
 
   // #3009: TLS-Slot dieses Threads freigeben. Ohne das war der Deckel von 64
   // Slots nicht "64 gleichzeitig", sondern "64 im ganzen Prozessleben" --
@@ -463,7 +605,7 @@ pub fn MutexNew(): Mutex {
 
 // MutexFree: releases the mutex memory.
 pub fn MutexFree(m: Mutex): void {
-  if (m.ptr != 0) { free(m.ptr, 8); }
+  if (m.ptr != 0) { AllocFreigeben(m.ptr, 8); }
 }
 
 // MutexLock: acquires the mutex, sleeping via futex when contended.
@@ -513,7 +655,7 @@ pub fn CondNew(): Cond {
 
 // CondFree: releases the condition variable memory.
 pub fn CondFree(c: Cond): void {
-  if (c.ptr != 0) { free(c.ptr, 8); }
+  if (c.ptr != 0) { AllocFreigeben(c.ptr, 8); }
 }
 
 // CondWait: releases mutex, waits for a signal, reacquires mutex.
@@ -551,7 +693,7 @@ pub fn SharedMemCreate(size: int64): SharedMem {
 }
 
 pub fn SharedMemFree(mem: SharedMem): void {
-  if (mem.data != 0) { free(mem.data, mem.size); }
+  if (mem.data != 0) { AllocFreigeben(mem.data, mem.size); }
 }
 
 // ============================================================================
@@ -576,7 +718,7 @@ pub fn AtomicNew(initial: int64): Atomic {
 }
 
 pub fn AtomicFree(a: Atomic): void {
-  if (a.ptr != 0) { free(a.ptr, 8); }
+  if (a.ptr != 0) { AllocFreigeben(a.ptr, 8); }
 }
 
 pub fn AtomicLoad(a: Atomic): int64 {
@@ -917,7 +1059,7 @@ pub fn Futex2Requeue(fromAddr: int64, toAddr: int64, flags: int64,
   } else {
     r := sys_futex_requeue(params, 0, nrWake, nrRequeue);
   }
-  free(params, 48);
+  AllocFreigeben(params, 48);
   return r;
 }
 
@@ -1069,6 +1211,7 @@ pub fn pthread_getspecific(key: int64): int64 {
 // alle Threads beendet — wer die beiden verwechselt, beendet aus Versehen das
 // ganze Programm.
 pub fn pthread_exit(code: int64): void {
+  if (_thrDyn != 0) { _thrSlotNullen(sys_gettid()); }
   sys_exit(code);
 }
 

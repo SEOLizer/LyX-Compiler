@@ -97,7 +97,7 @@ case "$gespeichert" in
       ok "der Debug-Abschnitt nennt den Pfad relativ zur Bibliothekswurzel" ;;
   *)  nok "Debug-Abschnitt nennt '$gespeichert', erwartet 'std/url.lyx' am Anfang" ;;
 esac
-if strings "$TMP/d2.lyu" | grep -q "^/"; then
+if strings "$TMP/d2.lyu" | grep >/dev/null -c "^/"; then
   nok "im Erzeugnis steht ein absoluter Pfad: $(strings "$TMP/d2.lyu" | grep -m1 '^/')"
 else
   ok "kein absoluter Pfad im Erzeugnis"

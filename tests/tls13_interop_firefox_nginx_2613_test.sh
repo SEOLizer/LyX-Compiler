@@ -91,13 +91,13 @@ done
 
 PORT="${INTEROP_2613_PORT:-18974}"
 freierPort() {
-  while ss -ltn 2>/dev/null | grep -q ":$PORT "; do PORT=$((PORT+1)); done
+  while ss -ltn 2>/dev/null | grep >/dev/null -c ":$PORT "; do PORT=$((PORT+1)); done
   echo "$PORT"
 }
 warteAufPort() {   # port, sekunden
   local p="$1" g="$2" i=0
   while [ "$i" -lt "$((g * 10))" ]; do
-    ss -ltn 2>/dev/null | grep -q ":$p " && return 0
+    ss -ltn 2>/dev/null | grep >/dev/null -c ":$p " && return 0
     sleep 0.1; i=$((i+1))
   done
   return 1
@@ -113,7 +113,7 @@ elif ! command -v firefox >/dev/null 2>&1; then
   echo "SKIP Firefox: nicht im Pfad"
 else
   # Ein Snap kommt an /tmp nicht heran -> Profil unter $HOME.
-  if [ -d /snap/firefox ] || readlink -f "$(command -v firefox)" | grep -q '^/snap/'; then
+  if [ -d /snap/firefox ] || readlink -f "$(command -v firefox)" | grep >/dev/null -c '^/snap/'; then
     # NICHT versteckt: gemessen, dass ein Snap ein Profil unter ~/.<name>
     # nicht lesen kann. Firefox faellt dann auf das STANDARDprofil zurueck und
     # meldet "Firefox is already running" — der Lauf sieht dann wie ein
@@ -165,7 +165,7 @@ else
     certutil -N -d "sql:$PROF" --empty-password > "$TMP/certutil.log" 2>&1
     certutil -A -d "sql:$PROF" -n aurum-2613-ca -t "CT,," \
       -i "$TMP/certs/ca.pem" >> "$TMP/certutil.log" 2>&1
-    if ! certutil -L -d "sql:$PROF" 2>/dev/null | grep -q 'aurum-2613-ca'; then
+    if ! certutil -L -d "sql:$PROF" 2>/dev/null | grep >/dev/null -c 'aurum-2613-ca'; then
       no "Test-CA in der NSS-Datenbank" "$(tail -2 "$TMP/certutil.log" | tr '\n' ' ')"
     else
       ok "Test-CA steht in der NSS-Datenbank (certutil -L)"
@@ -350,9 +350,9 @@ NGEOF
       aus="$(timeout 60 "$TMP/cli2613" "$NPORT" "$TMP/certs/ca.pem" 2>&1)"
       rc=$?
       fehlend=""
-      printf '%s' "$aus" | grep -q 'handschlag-fertig suite' || fehlend="$fehlend handschlag"
-      printf '%s' "$aus" | grep -q 'nginx fuer Lyx'          || fehlend="$fehlend nutzdaten"
-      printf '%s' "$aus" | grep -q '200 OK'                  || fehlend="$fehlend status"
+      printf '%s' "$aus" | grep >/dev/null -c 'handschlag-fertig suite' || fehlend="$fehlend handschlag"
+      printf '%s' "$aus" | grep >/dev/null -c 'nginx fuer Lyx'          || fehlend="$fehlend nutzdaten"
+      printf '%s' "$aus" | grep >/dev/null -c '200 OK'                  || fehlend="$fehlend status"
       if [ "$rc" -eq 0 ] && [ -z "$fehlend" ]; then
         ok "unser Client -> nginx: Handschlag, Kette geprueft, Rumpf gelesen"
       else
@@ -362,7 +362,7 @@ NGEOF
       # (b) Gegenprobe: FREMDE Wurzel -> muss abweisen
       aus2="$(timeout 60 "$TMP/cli2613" "$NPORT" "$TMP/certs/fremd.pem" 2>&1)"
       rc2=$?
-      if [ "$rc2" -ne 0 ] && ! printf '%s' "$aus2" | grep -q 'nginx fuer Lyx'; then
+      if [ "$rc2" -ne 0 ] && ! printf '%s' "$aus2" | grep >/dev/null -c 'nginx fuer Lyx'; then
         ok "Gegenprobe: mit fremder Wurzel weist unser Client nginx ab (rc=$rc2)"
       else
         no "Gegenprobe fremde Wurzel" "rc=$rc2 und Rumpf gelesen — die Kettenpruefung greift nicht: $(printf '%s' "$aus2" | tr '\n' ' ' | head -c 220)"

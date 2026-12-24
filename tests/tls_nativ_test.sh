@@ -232,7 +232,7 @@ sleep 0.3
     "$TMP/certs/key.pem" "$TMP/certs/ca.pem" N=0 still > "$TMP/srv.log" 2>&1 & )
 bereit=0
 for i in $(seq 1 60); do
-  if ss -ltn 2>/dev/null | grep -q ":$PORT "; then bereit=1; break; fi
+  if ss -ltn 2>/dev/null | grep >/dev/null -c ":$PORT "; then bereit=1; break; fi
   sleep 0.1
 done
 if [ "$bereit" != 1 ]; then echo "FAIL: Server lauscht nicht auf $PORT"; exit 1; fi

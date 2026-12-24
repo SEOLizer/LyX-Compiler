@@ -216,7 +216,7 @@ else
   out="$(cd "$TMP" && ulimit -v 4000000 && timeout 300 ./p 2>&1)"; lauf=$?
   echo "$out" | sed 's/^/  | /'
   [ "$lauf" -eq 0 ] && ok "Lauf rc 0" || nok "Lauf rc $lauf"
-  echo "$out" | grep -q '^ERGEBNIS OK$' && ok "alle Vergleiche gegen den x86-64-Wert gleich" \
+  echo "$out" | grep >/dev/null -c '^ERGEBNIS OK$' && ok "alle Vergleiche gegen den x86-64-Wert gleich" \
     || nok "Abweichungen gegen den nativen Wert"
 fi
 

@@ -221,7 +221,7 @@ fn main(): int64 { return labs(-9); }
 EOF
 if ( cd "$TMP/w" && timeout 300 "$LYXC" --std-path="$ROOT" --target=arm64 haupt.lyx -o ffi.bin ) >"$TMP/ffi.log" 2>&1; then
   if [ "$(strings -a "$TMP/w/ffi.bin" 2>/dev/null | grep -E '^lib.*\.so' | tr '\n' ' ')" = "libc.so.6 " ] \
-     && strings -a "$TMP/w/ffi.bin" | grep -qx "labs"; then
+     && strings -a "$TMP/w/ffi.bin" | grep >/dev/null -cx "labs"; then
     ok "importierte extern fn: genau 'libc.so.6' und das Symbol 'labs' stehen im Erzeugnis"
   else
     nok "uebersetzt, aber im Erzeugnis steht [$(strings -a "$TMP/w/ffi.bin" | grep -E '\.so' | tr '\n' ' ')] — falsche Quelle gelesen?"
@@ -250,8 +250,8 @@ extern fn labs(i: int64): int64 link "libc.so.6";
 fn main(): int64 { return labs(-9); }
 EOF
 if ( cd "$ROOT" && timeout 300 "$LYXC" --std-path="$ROOT" --target=arm64 "$TMP/anno.lyx" -o "$TMP/anno.bin" ) >"$TMP/anno.log" 2>&1; then
-  if readelf -lW "$TMP/anno.bin" 2>/dev/null | grep -q 'INTERP' \
-     && readelf -dW "$TMP/anno.bin" 2>/dev/null | grep -q 'libc.so.6'; then
+  if readelf -lW "$TMP/anno.bin" 2>/dev/null | grep >/dev/null -c 'INTERP' \
+     && readelf -dW "$TMP/anno.bin" 2>/dev/null | grep >/dev/null -c 'libc.so.6'; then
     ok "arm64: annotierte extern fn ergibt ein dynamisches Erzeugnis (INTERP + NEEDED libc.so.6)"
   else
     nok "arm64: annotierte extern fn uebersetzt, aber das Erzeugnis ist STATISCH — leere Funktion statt FFI"
@@ -265,7 +265,7 @@ fi
 # der erste Zweig und prueft dann das Erzeugnis.
 rm -f "$TMP/anno_rv.bin"
 if ( cd "$ROOT" && timeout 300 "$LYXC" --std-path="$ROOT" --target=riscv "$TMP/anno.lyx" -o "$TMP/anno_rv.bin" ) >"$TMP/anno.log" 2>&1; then
-  if readelf -dW "$TMP/anno_rv.bin" 2>/dev/null | grep -q 'libc.so.6'; then
+  if readelf -dW "$TMP/anno_rv.bin" 2>/dev/null | grep >/dev/null -c 'libc.so.6'; then
     ok "riscv: annotierte extern fn ergibt ein dynamisches Erzeugnis"
   else
     nok "riscv: annotierte extern fn ging durch, Erzeugnis ohne NEEDED — leere Funktion statt FFI"

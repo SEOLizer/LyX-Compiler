@@ -177,7 +177,7 @@ EOF
 
 if baue "$TMP/lib.lyx" "$TMP/w/lib.so" --target=x86_64 --shared --debug; then
   ph="$(readelf -lW "$TMP/w/lib.so" 2>&1)"
-  if echo "$ph" | grep -q "GNU_EH_FRAME"; then ok "PT_GNU_EH_FRAME vorhanden"; else nok "PT_GNU_EH_FRAME fehlt"; fi
+  if echo "$ph" | grep >/dev/null -c "GNU_EH_FRAME"; then ok "PT_GNU_EH_FRAME vorhanden"; else nok "PT_GNU_EH_FRAME fehlt"; fi
   fr="$(readelf --debug-dump=frames "$TMP/w/lib.so" 2>&1)"
   nfde=$(echo "$fr" | grep -c " FDE cie=")
   # Die Zahl der Eintraege direkt aus .eh_frame_hdr lesen, nicht aus der
@@ -205,13 +205,13 @@ for i in range(shnum):
         break
 PY
 )
-  if [ "$nfde" -ge 8 ] && [ $((ntab)) -eq "$nfde" ] && ! echo "$fr" | grep -qiE "warn|error|fehler"; then
+  if [ "$nfde" -ge 8 ] && [ $((ntab)) -eq "$nfde" ] && ! echo "$fr" | grep >/dev/null -ciE "warn|error|fehler"; then
     ok ".eh_frame lesbar: $nfde FDE, Suchtabelle $((ntab)) Eintraege, keine Warnung"
   else nok ".eh_frame: $nfde FDE, Suchtabelle '${ntab}', Warnungen: $(echo "$fr" | grep -ciE 'warn|error')"; fi
   aus="$(cd "$TMP/w" && LD_LIBRARY_PATH="$TMP/w" timeout 60 ./host "$TMP/w/lib.so" 2>&1)"; rc=$?
   # eingang(5): hostcb 10, tiefste 11, Schritt 12, mitte 13, eingang 14
   zeile="$(echo "$aus" | sed -n 2p)"
-  if [ "$rc" = "0" ] && echo "$aus" | grep -q "^eingang=14$" && echo "$zeile" | grep -q "| so=5 main=1$"; then
+  if [ "$rc" = "0" ] && echo "$aus" | grep >/dev/null -c "^eingang=14$" && echo "$zeile" | grep >/dev/null -c "| so=5 main=1$"; then
     ok "Rueckruf: backtrace() wickelt ueber 5 Rahmen der .so bis main ab [$zeile]"
   else nok "Rueckruf: rc=$rc [$(echo "$aus" | tr '\n' ' ')] statt eingang=14 / so=5 main=1"; fi
   pr="$(echo "$aus" | sed -n 's/.*proben=\([0-9]*\) bis_main=\([0-9]*\).*/\1 \2/p')"
@@ -220,7 +220,7 @@ PY
     ok "Stichproben: alle $p1 Proben im Lyx-Code wickeln bis main ab"
   else nok "Stichproben: [$pr] (Proben im Lyx-Code / davon bis main)"; fi
   # 2: dieselben Rahmen ueber DWARF benannt
-  if readelf -SW "$TMP/w/lib.so" | grep -q "\.debug_info"; then
+  if readelf -SW "$TMP/w/lib.so" | grep >/dev/null -c "\.debug_info"; then
     readelf --debug-dump=info "$TMP/w/lib.so" > "$TMP/info.txt" 2>&1
     offs="$(echo "$zeile" | sed 's/|.*//')"
     # shellcheck disable=SC2086
@@ -234,7 +234,7 @@ else nok "lib.so uebersetzt nicht ($(fehlertext))"; fi
 # Gegenseite: ohne --debug keine DWARF-Abschnitte, .eh_frame trotzdem
 if baue "$TMP/lib.lyx" "$TMP/w/nodbg.so" --target=x86_64 --shared; then
   s="$(readelf -SW "$TMP/w/nodbg.so")"
-  if ! echo "$s" | grep -q "\.debug_" && echo "$s" | grep -q "\.eh_frame "; then ok "ohne --debug: kein DWARF, aber .eh_frame"
+  if ! echo "$s" | grep >/dev/null -c "\.debug_" && echo "$s" | grep >/dev/null -c "\.eh_frame "; then ok "ohne --debug: kein DWARF, aber .eh_frame"
   else nok "ohne --debug: Abschnitte stimmen nicht"; fi
 else nok "nodbg.so uebersetzt nicht ($(fehlertext))"; fi
 
@@ -479,7 +479,7 @@ elif baue "$TMP/jni.lyx" "$TMP/w/jni.so" --target=x86_64 --shared; then
   r="$(timeout 10 "$TMP/w/jni" "$TMP/w/jni.so" "$n1" "$n2" "$n3" 2>&1)"
   [ "$r" = "123" ] && ok "JNI-Namen maskiert und rufbar: $n1 $n2 $n3" || nok "JNI-Namen: [$r]"
   syms="$(readelf --dyn-syms -W "$TMP/w/jni.so" | awk '{print $8}' | grep '^Java_' | sort | tr '\n' ' ')"
-  if ! echo "$syms" | grep -qE 'ab_c|\$|na_me'; then ok "keine unmaskierten Namen exportiert"
+  if ! echo "$syms" | grep >/dev/null -cE 'ab_c|\$|na_me'; then ok "keine unmaskierten Namen exportiert"
   else nok "unmaskierte Namen exportiert: $syms"; fi
 else nok "jni.so uebersetzt nicht ($(fehlertext))"; fi
 

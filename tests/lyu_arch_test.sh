@@ -91,7 +91,7 @@ rm -f "$TMP/lib/lib.lyu"
 baue x86_64
 rm -f "$TMP/b"
 aus="$( cd "$TMP" && $LYXC --target=arm64 --std-path="$ROOT" -I "$TMP/lib" m.lyx -o "$TMP/b" 2>&1 )"
-if echo "$aus" | grep -q "Modul nicht gefunden"; then
+if echo "$aus" | grep >/dev/null -c "Modul nicht gefunden"; then
   ok "arm64 nimmt die x86_64-Ablage nicht, sondern meldet"
 else
   nok "arm64 meldete nicht — '$(echo "$aus" | grep -i error | head -1)'"

@@ -119,8 +119,8 @@ done
 
 # Private Variable steht nicht im Anhang, die oeffentlichen schon.
 info="$( cd "$ROOT" && "$LYXC" --unit-info "$TMP/pfad/demo/u.lyu" 2>&1 )"
-if echo "$info" | grep -q "Farbe Rot=0 Gruen=5 Blau=6" && echo "$info" | grep -qP "^    uZahl\t" \
-   && ! echo "$info" | grep -qP "^    uPriv\t"; then
+if echo "$info" | grep >/dev/null -c "Farbe Rot=0 Gruen=5 Blau=6" && echo "$info" | grep >/dev/null -cP "^    uZahl\t" \
+   && ! echo "$info" | grep >/dev/null -cP "^    uPriv\t"; then
   ok "--unit-info: Enum-Varianten mit Werten, oeffentliche Modulvariablen, keine private"
 else nok "--unit-info: Anhang unvollstaendig: $(echo "$info" | grep -A2 'Enums\|Modulvar' | head -4)"; fi
 

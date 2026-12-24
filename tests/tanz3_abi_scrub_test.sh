@@ -81,12 +81,14 @@ done
 [ "$fehlt" -eq 0 ] && pr ok "364..373 haben eine Argumentzahl" \
   || pr no "$fehlt der zehn neuen Nummern fehlen in syscall-argc.txt"
 
-echo "--- #2477: die Wiedereintrittssperre steht im Handler ---"
+echo "--- #2477/#4013: Durchgaenge koennen sich nicht stapeln ---"
 # Struktur, damit ein Rueckfall auffaellt; die WIRKUNG steht darunter.
-if grep -q 'cg_e8(0x83); self.cg_e8(0x7F); self.cg_e8(0x30)' "$ROOT/src/codegen_x86.lyx"; then
-  pr ok "Handler prueft den Merker bei [rdi+48]"
+# Seit #4013 ist der Zeitgeber einmalig und wird in `main` UND am Ende jedes
+# Durchgangs gestellt; der fruehere Merker im Handler entfiel.
+if [ "$(grep -c 'self.cg_scrubEmitTimer()' "$ROOT/src/codegen_x86.lyx")" -ge 2 ]; then
+  pr ok "Zeitgeber wird in main und im Handler gestellt"
 else
-  pr no "keine Merkerpruefung im Scrub-Handler -- stapelt wieder?"
+  pr no "Zeitgeber wird nicht an beiden Stellen gestellt -- stapelt wieder?"
 fi
 
 echo "--- #2477: ein kurzes Intervall bremst, es blockiert nicht ---"

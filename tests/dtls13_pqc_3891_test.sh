@@ -8,7 +8,7 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"
-if ! openssl list -signature-algorithms 2>/dev/null | grep -qi 'ML-DSA-65'; then
+if ! openssl list -signature-algorithms 2>/dev/null | grep >/dev/null -ci 'ML-DSA-65'; then
   echo "SKIP openssl ohne ML-DSA ($(openssl version 2>/dev/null))"; exit 0
 fi
 TMP="$(mktemp -d)"; trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$TMP"' EXIT

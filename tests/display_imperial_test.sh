@@ -48,7 +48,7 @@ out() { # name, quelltext, erwartete ausgabe
 rejects() { # name, quelltext, erwartete meldung
   printf '%s\n' "$2" > "$TMP/c.lyx"; rm -f "$TMP/c"
   got=$( cd "$ROOT" && lyxc_run --std-path="$ROOT" "$TMP/c.lyx" -o "$TMP/c" 2>&1 )
-  if ! echo "$got" | grep -q "$3"; then
+  if ! echo "$got" | grep >/dev/null -c "$3"; then
     echo "FAIL $1: nicht abgewiesen — '$(echo "$got" | grep -iE 'error' | head -1)'"; FAIL=$((FAIL+1)); return
   fi
   if [ -f "$TMP/c" ]; then

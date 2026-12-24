@@ -106,7 +106,7 @@ EOF
   if ( cd "$ROOT" && "$LYXCA" --debug "$TMP/heiss.lyx" -o "$TMP/heiss" ) >/dev/null 2>&1; then
     python3 -I "$ROOT/tools/stichprobe.py" --intervall 0.01 --top 3 "$TMP/heiss" >"$TMP/sp.log" 2>&1
     # Die Schleife steckt in heiss — dort muss der groesste Anteil liegen.
-    if grep -A1 "^Selbstzeit" "$TMP/sp.log" | grep -q "heiss"; then ok "tools/stichprobe.py: heisse Funktion erkannt"
+    if grep -A1 "^Selbstzeit" "$TMP/sp.log" | grep >/dev/null -c "heiss"; then ok "tools/stichprobe.py: heisse Funktion erkannt"
     else nok "tools/stichprobe.py: $(head -6 "$TMP/sp.log" | tr '\n' ' ')"; fi
   else nok "stichprobe: Testprogramm uebersetzt nicht"; fi
 else

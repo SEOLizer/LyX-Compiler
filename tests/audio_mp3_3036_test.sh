@@ -83,7 +83,7 @@ EOF
       zeile="$(grep "^$n=" "$TMP/codes.out")"
       if [ -z "$zeile" ]; then
         nok "$n wird ausgegeben" "keine Zeile"
-      elif echo "$zeile" | grep -q "unknown error code"; then
+      elif echo "$zeile" | grep >/dev/null -c "unknown error code"; then
         nok "$n ist ein Code, den libmpg123 kennt" "$zeile"
       else
         ok "$n ist ein Code, den libmpg123 kennt ($zeile)"
@@ -98,7 +98,7 @@ EOF
       || nok "NEW_FORMAT ist -11" "$(grep '^NEW_FORMAT=' "$TMP/codes.out")"
     # Gegenseite.
     for f in frueher_NEED_MORE frueher_NEW_FORMAT; do
-      if grep "^$f=" "$TMP/codes.out" | grep -q "unknown error code"; then
+      if grep "^$f=" "$TMP/codes.out" | grep >/dev/null -c "unknown error code"; then
         ok "$f ist von libmpg123 als unbekannt gemeldet"
       else
         nok "$f ist von libmpg123 als unbekannt gemeldet" "$(grep "^$f=" "$TMP/codes.out")"

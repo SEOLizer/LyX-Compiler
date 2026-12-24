@@ -319,7 +319,7 @@ if lauf hvr; then
   [ "$hvr" = "-14" ] \
     && pr ok "#2704 Typ 3 gibt den eigenen Wert -14" \
     || pr no "#2704 Typ 3 gibt '$hvr', erwartet -14 (ohne den Fix: 0, also angenommen)"
-  if printf '%s' "$(wert hvr HVRTEXT)" | grep -q "DTLS 1.2"; then
+  if printf '%s' "$(wert hvr HVRTEXT)" | grep >/dev/null -c "DTLS 1.2"; then
     pr ok "#2704 der Text nennt DTLS 1.2 und HelloVerifyRequest"
   else
     pr no "#2704 der Text sagt es nicht: '$(wert hvr HVRTEXT)'"

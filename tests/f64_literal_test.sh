@@ -74,7 +74,7 @@ PY
   if diff -q "$TMP/ist.txt" "$TMP/soll.txt" >/dev/null; then
     ok "$anzahl Literale bitgleich mit python struct.pack"
   else
-    abw="$(paste "$TMP/ist.txt" "$TMP/soll.txt" | awk '$1!=$2{print NR": "$1" statt "$2}' | head -3 | tr '\n' ' ')"
+    abw="$(paste "$TMP/ist.txt" "$TMP/soll.txt" | awk '($1 "")!=($2 ""){print NR": "$1" statt "$2}' | head -3 | tr '\n' ' ')"
     no "$anzahl Literale bitgleich mit python struct.pack" "$abw"
   fi
 else

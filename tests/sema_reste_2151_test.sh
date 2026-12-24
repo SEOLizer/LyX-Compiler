@@ -129,7 +129,7 @@ EOF
 if baue "$TMP/gen/haupt.lyx" "$TMP/g"; then nok "Box<Unbekannt>: uebersetzt"
 else
   # Die Meldung muss an der NENNUNG stehen (haupt.lyx, ohne Unit-Praefix, Zeile 3).
-  if grep -E "^sema error \(line 3\): unbekannter Typ als Typargument" "$TMP/g.log" | grep -q "Unbekannt"; then
+  if grep -E "^sema error \(line 3\): unbekannter Typ als Typargument" "$TMP/g.log" | grep >/dev/null -c "Unbekannt"; then
     ok "Box<Unbekannt>: an der Nennung gemeldet"
   else nok "Box<Unbekannt>: $(grep -m2 -iE 'error' "$TMP/g.log" | tr '\n' ' ')"; fi
 fi

@@ -39,7 +39,8 @@ for spec in "1:rc4:RC4" "2:aes128:AES128" "3:aes256:AES256"; do
   res="$(python3 -I "$PR" "$f" benutzer "$alg" $MARKEN 2>&1)"; rc=$?
   [ $rc -eq 0 ] && ok "$name: jeder Strom und jede Zeichenkette entschluesselt, alle Marken da ($(echo "$res" | grep -c '^OK') Pruefungen)" || no "$name Pruefer" "$(echo "$res" | grep -v '^OK' | head -8)"
   # Beide Seiten: im Erzeugnis steht keine Marke im Klartext (RC4/AES: Bytefolgen zufaellig, Marken lang genug).
-  rest="$(grep -a -o "XQ[A-Z]\{4,\}[A-Za-z.]*" "$f" | sort -u | grep -v '^XQRADIOWERT$' | tr '\n' ' ')"
+  # Exakt die bekannten Marken suchen: ein Muster wie XQ[A-Z]{4,} trifft gelegentlich Chiffratbytes.
+  rest="$(grep -a -o -F "$(printf '%s\n' $MARKEN XQANHANGINHALT XQTEXT | grep -i xq)" "$f" | sort -u | tr '\n' ' ')"
   [ -z "$rest" ] && ok "$name: keine Marke im Klartext der Datei (ausser dem Namen /XQRADIOWERT)" || no "$name Klartext" "$rest"
   [ "$(pdftotext -upw benutzer "$f" - 2>&1 | head -1)" = "XQTEXT Seite" ] && ok "$name: poppler liest den Seitentext" || no "$name poppler"
 done

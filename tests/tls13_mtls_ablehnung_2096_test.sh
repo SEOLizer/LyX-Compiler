@@ -71,10 +71,10 @@ done
 # Gegenprobe am ERZEUGNIS: das EKU-Zertifikat muss wirklich serverAuth
 # tragen und nicht clientAuth. Ein Test gegen ein falsch erzeugtes
 # Zertifikat wuerde aus dem richtigen Grund gruen und waere wertlos.
-if ! openssl x509 -in "$C/clieku.pem" -noout -text | grep -q "TLS Web Server Authentication"; then
+if ! openssl x509 -in "$C/clieku.pem" -noout -text | grep >/dev/null -c "TLS Web Server Authentication"; then
   echo "FAIL Vorbedingung: clieku.pem traegt kein serverAuth"; exit 1
 fi
-if openssl x509 -in "$C/clieku.pem" -noout -text | grep -q "TLS Web Client Authentication"; then
+if openssl x509 -in "$C/clieku.pem" -noout -text | grep >/dev/null -c "TLS Web Client Authentication"; then
   echo "FAIL Vorbedingung: clieku.pem traegt clientAuth, der Fall waere keiner"; exit 1
 fi
 

@@ -102,7 +102,7 @@ fn main(): int64 { var r: f64 := pow(2.0, 5.0); return r as int64; }
 LYX
 if baue "$TMP/pow.lyx" "$TMP/pow.exe"; then
   AUS="$(python3 "$TMP/pe.py" "$TMP/pow.exe" 2>&1)"
-  if echo "$AUS" | grep -q "^msvcrt.dll .*\bpow\b"; then
+  if echo "$AUS" | grep >/dev/null -c "^msvcrt.dll .*\bpow\b"; then
     ok "pow steht als Import in msvcrt.dll"
   else
     nok "pow nicht in msvcrt.dll: $(echo "$AUS" | grep msvcrt)"
@@ -110,12 +110,12 @@ if baue "$TMP/pow.lyx" "$TMP/pow.exe"; then
   # Der Aufruf im Benutzercode muss genau den Platz von pow treffen. Ein
   # Treffer auf irgendeinen Platz waere auch von einer falschen Rechnung
   # erfuellt -- deshalb wird der NAME am Platz verlangt.
-  if echo "$AUS" | grep -qE "^RUF 0x[0-9a-f]+ pow$"; then
+  if echo "$AUS" | grep >/dev/null -cE "^RUF 0x[0-9a-f]+ pow$"; then
     ok "Aufrufstelle trifft den IAT-Platz von pow"
   else
     nok "kein Aufruf auf pow: $(echo "$AUS" | grep '^RUF' | tr '\n' ' ')"
   fi
-  if echo "$AUS" | grep -q UNAUSGERICHTET; then
+  if echo "$AUS" | grep >/dev/null -c UNAUSGERICHTET; then
     nok "Thunk-Feld nicht auf 8-Byte-Grenze: $(echo "$AUS" | grep UNAUSGERICHTET)"
   else
     ok "alle Thunk-Felder 8-Byte-ausgerichtet"
@@ -136,17 +136,17 @@ fn main(): int64 { return SSL_library_init(); }
 LYX
 if baue "$TMP/ssl.lyx" "$TMP/ssl.exe"; then
   AUS="$(python3 "$TMP/pe.py" "$TMP/ssl.exe" 2>&1)"
-  if echo "$AUS" | grep -q "^libssl-3-arm64.dll SSL_library_init$"; then
+  if echo "$AUS" | grep >/dev/null -c "^libssl-3-arm64.dll SSL_library_init$"; then
     ok "neue DLL als eigener Importdeskriptor"
   else
     nok "libssl fehlt: $(echo "$AUS" | grep -i ssl)"
   fi
-  if echo "$AUS" | grep -qE "^RUF 0x[0-9a-f]+ SSL_library_init$"; then
+  if echo "$AUS" | grep >/dev/null -cE "^RUF 0x[0-9a-f]+ SSL_library_init$"; then
     ok "Aufruf trifft den Platz in der neuen DLL"
   else
     nok "Aufruf trifft die neue DLL nicht"
   fi
-  if echo "$AUS" | grep -q UNAUSGERICHTET; then
+  if echo "$AUS" | grep >/dev/null -c UNAUSGERICHTET; then
     nok "fuenf DLLs: Thunk-Feld unausgerichtet (#2795)"
   else
     ok "fuenf DLLs: Ausrichtung haelt"
@@ -166,13 +166,13 @@ fn main(): int64 { return socket(2, 1, 0); }
 LYX
 if baue "$TMP/sock.lyx" "$TMP/sock.exe"; then
   AUS="$(python3 "$TMP/pe.py" "$TMP/sock.exe" 2>&1)"
-  if echo "$AUS" | grep -q "^WS2_32.DLL socket$"; then
+  if echo "$AUS" | grep >/dev/null -c "^WS2_32.DLL socket$"; then
     ok "socket kommt aus WS2_32.DLL"
   else
     nok "socket nicht aus ws2_32: $(echo "$AUS" | grep -iE 'ws2|socket')"
   fi
   # Gegenseite: es darf NICHT zusaetzlich in msvcrt stehen.
-  if echo "$AUS" | grep "^msvcrt.dll" | grep -q socket; then
+  if echo "$AUS" | grep "^msvcrt.dll" | grep >/dev/null -c socket; then
     nok "socket steht auch in msvcrt.dll"
   else
     ok "socket steht nicht in msvcrt.dll"
@@ -201,7 +201,7 @@ if baue "$TMP/swin.lyx" "$TMP/swin.exe"; then
   Z="$(echo "$AUS" | grep '^WS2_32.DLL')"
   FEHLT=""
   for f in WSAStartup socket closesocket; do
-    echo "$Z" | grep -q "\b$f\b" || FEHLT="$FEHLT $f"
+    echo "$Z" | grep >/dev/null -c "\b$f\b" || FEHLT="$FEHLT $f"
   done
   if [ -z "$FEHLT" ]; then
     ok "std.net.socket_win: WSAStartup, socket, closesocket aus WS2_32.DLL"

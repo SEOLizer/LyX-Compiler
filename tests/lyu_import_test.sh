@@ -54,12 +54,12 @@ fi
 # Signaturtabelle. Wer SymTypeId dafuer nimmt, schreibt ueberall "void" — so
 # stand es in jeder .lyu, auch in std/math.lyu.
 info="$( cd "$ROOT" && timeout 60 "$LYXC" --unit-info "$TMP/demo/mathe.lyu" 2>&1 )"
-if printf '%s' "$info" | grep -qE "fn[[:space:]]+Verdoppeln[[:space:]]+int64"; then
+if printf '%s' "$info" | grep >/dev/null -cE "fn[[:space:]]+Verdoppeln[[:space:]]+int64"; then
     ok "--unit-info nennt den Rueckgabetyp int64"
 else
     nok "--unit-info: Verdoppeln nicht als int64 ($(printf '%s' "$info" | grep Verdoppeln))"
 fi
-if printf '%s' "$info" | grep -qE "fn[[:space:]]+Name[[:space:]]+pchar"; then
+if printf '%s' "$info" | grep >/dev/null -cE "fn[[:space:]]+Name[[:space:]]+pchar"; then
     ok "--unit-info nennt den Rueckgabetyp pchar"
 else
     nok "--unit-info: Name nicht als pchar ($(printf '%s' "$info" | grep Name))"

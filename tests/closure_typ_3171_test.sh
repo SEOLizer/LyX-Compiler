@@ -223,27 +223,23 @@ for t in arm64 riscv64; do
   done
 done
 printf 'type B = class { virtual fn get(x: int64): int64 { return x + 1; } };\ntype D = class extends B { override fn get(x: int64): int64 { return x + 100; } };\nfn ap(g: closure(int64): int64): int64 { return g(2); }\nfn main(): int64 { var b: B := new D(); PrintInt(ap(b.get)); return 0; }\n' > "$TMP/mrx.lyx"
-(cd "$TMP" && "$LYXC" mrx.lyx --std-path="$ROOT" -o mrx > mrx.log 2>&1) && [ "$(timeout 20 "$TMP/mrx")" = 102 ] \
-  || fail "virtuelle Methodenreferenz x86: nicht die Methode des Objekts"
-for t in arm64 riscv64; do
-  if (cd "$TMP" && "$LYXC" mrx.lyx --std-path="$ROOT" --target=$t -o mrx_$t > mrx_$t.log 2>&1); then fail "$t: virtuelle Methodenreferenz angenommen"
-  elif ! grep -q "virtuelle Methode" "$TMP/mrx_$t.log"; then fail "$t: andere Meldung: $(head -3 "$TMP/mrx_$t.log")"; fi
-done
-
-# #3895: was der Weiterleiter nicht kann, wird abgewiesen (vorher Muell bzw. SIGSEGV im Erzeugnis).
+# #4027: virtuell, Interface und `var f := o.get` auf allen drei Zielen; der Methodenzeiger
+# bindet wie der closure-Wert die Methode des Objekts (vorher statisch bzw. abgewiesen).
 printf 'type I = interface { fn get(x: int64): int64; };\ntype D = class implements I { fn get(x: int64): int64 { return x + 100; } };\nfn ap(g: closure(int64): int64): int64 { return g(2); }\nfn main(): int64 { var i: I := new D(); PrintInt(ap(i.get)); return 0; }\n' > "$TMP/mri.lyx"
 printf 'type B = class { fn get(x: int64): int64 { return x + 1; } };\nfn main(): int64 { var b: B := new B(); var f := b.get; PrintInt(f(2)); return 0; }\n' > "$TMP/mru.lyx"
-for t in arm64 riscv64; do
-  for f in "mri:ein Interface" "mru:ohne Typangabe"; do
+printf 'type B = class { virtual fn get(x: int64): int64 { return x + 1; } };\ntype D = class extends B { override fn get(x: int64): int64 { return x + 100; } };\ntype H = class { c: closure(int64): int64; };\nfn main(): int64 { var b: B := new D(); var h: H := new H(); var f: closure(int64): int64 := b.get; PrintInt(f(2)); PrintStr(" "); h.c := b.get; PrintInt(h.c(2)); PrintStr(" "); f := b.get; PrintInt(f(2)); PrintStr(" "); var z := b.get; PrintInt(z(2)); return 0; }\n' > "$TMP/mrc.lyx"
+for t in x86_64 arm64 riscv64; do
+  q=""; z=""
+  [ $t = arm64 ] && { q="${QEMU_ARM64:-qemu-fehlt}"; z=--target=arm64; }
+  [ $t = riscv64 ] && { q="${QEMU_RISCV64:-qemu-fehlt}"; z=--target=riscv64; }
+  [ -z "$q" ] || command -v "$q" >/dev/null || { echo "SKIP Methodenreferenz $t: qemu fehlt"; continue; }
+  for f in "mrx:102" "mri:102" "mru:3" "mrc:102 102 102 102"; do
     n="${f%%:*}"
-    if (cd "$TMP" && "$LYXC" $n.lyx --std-path="$ROOT" --target=$t -o ${n}_$t > ${n}_$t.log 2>&1); then fail "$t: $n angenommen"
-    elif ! grep -q "${f#*:}" "$TMP/${n}_$t.log"; then fail "$t $n: andere Meldung: $(head -3 "$TMP/${n}_$t.log")"; fi
+    (cd "$TMP" && "$LYXC" $n.lyx --std-path="$ROOT" $z -o ${n}_$t > ${n}_$t.log 2>&1) && ist="$(timeout 20 $q "$TMP/${n}_$t")" && [ "$ist" = "${f#*:}" ] \
+      || fail "$t Methodenreferenz $n: '${ist:-}' $(grep -im2 error "$TMP/${n}_$t.log")"
+    ist=""
   done
 done
-# virtuell, x86: closure-Variable und -Feld binden das Objekt; der Methodenzeiger bleibt statisch wie bisher.
-printf 'type B = class { virtual fn get(x: int64): int64 { return x + 1; } };\ntype D = class extends B { override fn get(x: int64): int64 { return x + 100; } };\ntype H = class { c: closure(int64): int64; };\nfn main(): int64 { var b: B := new D(); var h: H := new H(); var f: closure(int64): int64 := b.get; PrintInt(f(2)); PrintStr(" "); h.c := b.get; PrintInt(h.c(2)); PrintStr(" "); f := b.get; PrintInt(f(2)); PrintStr(" "); var z := b.get; PrintInt(z(2)); return 0; }\n' > "$TMP/mrc.lyx"
-(cd "$TMP" && "$LYXC" mrc.lyx --std-path="$ROOT" -o mrc > mrc.log 2>&1) && ist="$(timeout 20 "$TMP/mrc")" && [ "$ist" = "102 102 102 3" ] \
-  || fail "virtuelle Methodenreferenz als closure/Zeiger: '${ist:-}' $(grep -im2 error "$TMP/mrc.log")"
 
 # Speicher: 600000 Uebergaben blanker Funktionen duerfen nicht je einen Satz
 # belegen (ein Merkplatz je Stelle). Ohne ihn braucht der Lauf ueber 2 GB.

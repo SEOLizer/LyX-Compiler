@@ -312,14 +312,14 @@ else
 fi
 
 # Test 18: SecureZero nutzt KEIN explicit_bzero
-if grep -A6 "pub fn SecureZero" "$CT_LYX" 2>/dev/null | grep -q "explicit_bzero"; then
+if grep -A6 "pub fn SecureZero" "$CT_LYX" 2>/dev/null | grep >/dev/null -c "explicit_bzero"; then
   _fail 18 "SecureZero nutzt noch explicit_bzero in $CT_LYX"
 else
   _pass 18
 fi
 
 # Test 19: SecureZero nutzt die poke8-Compiler-Barriere (WP-36, DSE-fest)
-if grep -A6 "pub fn SecureZero" "$CT_LYX" 2>/dev/null | grep -q "poke8(ptr"; then
+if grep -A6 "pub fn SecureZero" "$CT_LYX" 2>/dev/null | grep >/dev/null -c "poke8(ptr"; then
   _pass 19
 else
   _fail 19 "SecureZero hat keine poke8-Barriere in $CT_LYX"

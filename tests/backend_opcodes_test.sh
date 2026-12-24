@@ -180,11 +180,11 @@ lauf "ohne redundante Variablen liefert die Pruefung 0" 'import std.io;
 var normal: int64;
 fn main(): int64 { normal := 5; PrintLn(IntToStr(VerifyIntegrity())); return 0; }' "0"
 
-# Der Weg, nicht nur das Ergebnis: die Pruefung MUSS alle drei Kopien lesen und
-# den Mehrheitswert bilden. Belegt wird das an den Bytes — `setne r8b`
-# (41 0F 95 C0) und `cmove rcx, rdx` (48 0F 44 CA) stehen genau dafuer. Ein
-# Groessenvergleich taugt hier nicht: die ELF-Datei ist seitenweise aufgefuellt,
-# der Zuwachs verschwindet in der Auffuellung.
+# Der Weg, nicht nur das Ergebnis: die Pruefung MUSS alle drei Kopien lesen.
+# Seit #4022 vergleicht der Sweep je Variable A mit B und A mit C
+# (`cmp rax,rdx; setne dl; or r9b,dl`, 48 39 D0 0F 95 C2 41 08 D1) und laesst
+# nur eine abweichende Variable durch den Voter. Ein Groessenvergleich taugt
+# hier nicht: die ELF-Datei ist seitenweise aufgefuellt.
 printf 'import std.io;\n@redundant var a: int64;\n@redundant var b: int64;\nfn main(): int64 { a := 1; b := 2; return 0; }\n' > "$TMP/ohne.lyx"
 printf 'import std.io;\n@redundant var a: int64;\n@redundant var b: int64;\nfn main(): int64 { a := 1; b := 2; return VerifyIntegrity(); }\n' > "$TMP/mit.lyx"
 "$LYXC" --std-path="$ROOT" "$TMP/ohne.lyx" -o "$TMP/ohne" >/dev/null 2>&1
@@ -192,16 +192,16 @@ printf 'import std.io;\n@redundant var a: int64;\n@redundant var b: int64;\nfn m
 if [ -f "$TMP/ohne" ] && [ -f "$TMP/mit" ]; then
   hexmit="$(od -An -tx1 "$TMP/mit"  | tr -d ' \n')"
   hexohne="$(od -An -tx1 "$TMP/ohne" | tr -d ' \n')"
-  # Je Variable EIN `setne r8b` (A!=B), ein `setne r9b` (B!=C) und ein cmove.
-  n_setne=$(printf '%s' "$hexmit" | grep -o '410f95c0' | wc -l)
-  n_cmove=$(printf '%s' "$hexmit" | grep -o '480f44ca' | wc -l)
-  if [ "$n_setne" -ge 2 ] && [ "$n_cmove" -ge 2 ]; then
-    ok "der Aufruf erzeugt Pruefcode fuer beide Variablen ($n_setne setne, $n_cmove cmove)"
+  # Je Variable zwei Vergleiche (A/B und A/C).
+  muster='4839d00f95c24108d1'
+  n_cmp=$(printf '%s' "$hexmit" | grep -o "$muster" | wc -l)
+  if [ "$n_cmp" -ge 4 ]; then
+    ok "der Aufruf erzeugt Pruefcode fuer beide Variablen ($n_cmp Vergleiche)"
   else
-    no "der Aufruf erzeugt Pruefcode fuer beide Variablen" "$n_setne setne, $n_cmove cmove — erwartet je >=2 (eine Variable ohne Pruefung?)"
+    no "der Aufruf erzeugt Pruefcode fuer beide Variablen" "$n_cmp Vergleiche, erwartet >=4 (eine Variable ohne Pruefung?)"
   fi
-  if printf '%s' "$hexohne" | grep -q '480f44ca'; then
-    no "ohne den Aufruf steht kein Pruefcode im Binary" "cmove auch ohne VerifyIntegrity vorhanden"
+  if printf '%s' "$hexohne" | grep -q "$muster"; then
+    no "ohne den Aufruf steht kein Pruefcode im Binary" "Vergleichsfolge auch ohne VerifyIntegrity vorhanden"
   else
     ok "ohne den Aufruf steht kein Pruefcode im Binary"
   fi

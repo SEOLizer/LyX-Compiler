@@ -24,8 +24,8 @@ printf 'fn sum(x: int64[4]): int64 { return x[0] + x[1]; }\nfn main(): int64 { v
 "$LYXC" "$TMP/ok.lyx" -o "$TMP/ok" >/dev/null 2>&1 || { echo "FAIL lokales Array: uebersetzt nicht"; FAIL=1; }
 got="$("$TMP/ok" 2>&1)"
 if [ "$got" = 3 ]; then echo "PASS lokales Array als Argument"; else echo "FAIL lokales Array: '$got'"; FAIL=1; fi
-printf '%s\ntype C = class { fn s(x: int64[4]): int64 { return x[0]; } };\nfn main(): int64 { var h: H; var c: C := new C(); return c.s(h.a); }\n' "$H" > "$TMP/m.lyx"
-if ! "$LYXC" "$TMP/m.lyx" -o "$TMP/m" >/dev/null 2>"$TMP/m.err" && grep -q "Feld als Argument fuer einen Array-Parameter" "$TMP/m.err"; then echo "PASS Methode: festes Feld abgewiesen"; else echo "FAIL Methode: festes Feld angenommen"; FAIL=1; fi
+printf '%s\ntype C = class { virtual fn s(x: int64[4]): int64 { return x[0]; } };\nfn main(): int64 { var h: H; var c: C := new C(); return c.s(h.a); }\n' "$H" > "$TMP/m.lyx"
+if ! "$LYXC" "$TMP/m.lyx" -o "$TMP/m" >/dev/null 2>"$TMP/m.err" && grep -q "Feld als Argument fuer einen Array-Parameter" "$TMP/m.err"; then echo "PASS virtuelle Methode: festes Feld abgewiesen"; else echo "FAIL Methode: festes Feld angenommen"; FAIL=1; fi
 cat > "$TMP/dyn.lyx" <<'LYX'
 type H = struct { a: array<int64>; b: int64[]; };
 type G = struct { h: H; };
@@ -98,7 +98,7 @@ ab() { printf '%s\n' "type H = struct { a: int64[4]; };" "$2" > "$TMP/$1.lyx"
 ab global 'var g: int64[4]; fn f(x: int64[4]) { g := x; } fn main(): int64 { var h: H; f(h.a); return 0; }'
 ab zurueck 'fn f(x: int64[4]): int64[4] { return x; } fn main(): int64 { var h: H; var y: int64[4] := f(h.a); return 0; }'
 ab liste 'fn f(x: int64[4]) { var l: array<int64[4]>; push(l, x); } fn main(): int64 { var h: H; f(h.a); return 0; }'
-ab gobj 'var gh: H; fn f(x: int64[4]) { x[0] := 1; } fn main(): int64 { f(gh.a); return 0; }'
+ab gobj 'var gh: H; fn f(x: int64[4]) { x[0] := gh.n; } fn main(): int64 { f(gh.a); return 0; }'
 ab doppelt 'fn f(x: int64[4], y: int64[4]) { x[0] := y[0]; } fn main(): int64 { var h: H; f(h.a, h.a); return 0; }'
 ab objekt 'fn f(x: int64[4], h: H) { x[0] := 1; } fn main(): int64 { var h: H; f(h.a, h); return 0; }'
 # Aufrufformen (f64, Struct, Tupel, while-Bedingung), len/.len/Rechnung in der Funktion; wer

@@ -2815,6 +2815,9 @@ pub type Parser = class {
         self.Advance();
         var an: int64 := self._alloc(NK_TYPE_ARRAY, ti);
         self._sc0(an, n);
+        // #4017: `int64[][]` -- ohne die Rekursion blieb das zweite `[]` als
+        // eigene Anweisung stehen und der Typ war still `int64[]`.
+        if (self.Check(TK_LBRACK) != 0 && self.Peek2() == TK_RBRACK) { return self._parseArrayTypeSuffix(an, ti); }
         return self._markNullable(an);
       } else {
         var sizeExpr: int64 := self.ParseExpr();
@@ -3897,13 +3900,20 @@ pub type Parser = class {
           continue;
         }
         var nx: int64 := self.TokKind(self.cur + 1);
+        if (nx == TK_BITXOR) {   // #4032: `^^` ohne bekannten Typ (z.B. ^^T aus anderer Unit)
+          self._err("p^^: hier ist kein Zeiger sichtbar -- erst an eine ^^T-Variable binden (`var q: ^^T := f();`)"c);
+          self.Advance(); self.Advance();
+          continue;
+        }
         // #3878: fuer ein Ziel aus einer anderen Unit zaehlen auch Folgezeichen, mit denen kein
         // Ausdruck beginnen kann (`p^ + 1`); `-` bleibt XOR (`x ^ -1`).
         var offenFolgt: int64 := 0;
         if (self.zeigerOffenOk != 0 && (nx == TK_PLUS || nx == TK_STAR || nx == TK_SLASH || nx == TK_PERCENT || nx == TK_EQ2
             || nx == TK_NEQ || nx == TK_LT || nx == TK_LE || nx == TK_GT || nx == TK_GE || nx == TK_AND || nx == TK_OR
             || nx == TK_RBRACK)) { offenFolgt := 1; }
-        if (nx == TK_SEMI || nx == TK_RPAREN || nx == TK_COMMA || nx == TK_ASSIGN || nx == TK_DOT || offenFolgt != 0) {
+        // #4032: `^[` ist immer die Dereferenz eines ^T[N] -- XOR mit einem Array-Literal
+        // hat keine Bedeutung, uebersetzte aber still zu Muell.
+        if (nx == TK_SEMI || nx == TK_RPAREN || nx == TK_COMMA || nx == TK_ASSIGN || nx == TK_DOT || nx == TK_LBRACK || offenFolgt != 0) {
           if (self.zeigerOffenOk != 0) {
             var ot: int64 := self.cur;
             self.Advance();
@@ -3913,6 +3923,14 @@ pub type Parser = class {
             var zt: int64 := self._alloc(NK_TYPE_NAME, ot);
             self._pzSynth(zt, "?"c);
             if (self.Check(TK_DOT) == 0) { self._siv(zt, 2); }   // Struct-Ziel ginge nur vor `.`
+            if (self.Check(TK_LBRACK) != 0) {   // #4032: ^T[N], Name und Laenge fuellt sema
+              self._siv(zt, 0);
+              var zg: int64 := self._alloc(NK_LIT_INT, ot);
+              var za: int64 := self._alloc(NK_TYPE_ARRAY_FIXED, ot);
+              self._sc0(za, zt);
+              self._sc1(za, zg);
+              zt := za;
+            }
             base := self._alloc(NK_CAST, ot);
             self._sc0(base, pk);
             self._sc1(base, zt);
@@ -5163,8 +5181,11 @@ pub type Parser = class {
     if (k == TK_CO)     { return self.ParseLetDecl(0); }
     if (k == TK_CON)    { return self.ParseConDecl(0); }
     if (k == TK_STATIC) { return self.ParseStaticDecl(0); }  // WP-BC-60
-    if (k == TK_IDENT && self._isSoftKw(ti, "delete"c) != 0 && self.TokKind(ti + 1) == TK_IDENT
-        && self.TokKind(ti + 2) == TK_LBRACK) { return self._parseDelete(); }   // #2831
+    if (k == TK_IDENT && self._isSoftKw(ti, "delete"c) != 0 && self.TokKind(ti + 1) == TK_IDENT) {
+      var dp: int64 := ti + 2;   // #4032: `delete o.m[k]` -- Punktkette vor dem Index
+      while (self.TokKind(dp) == TK_DOT && self.TokKind(dp + 1) == TK_IDENT) { dp += 2; }
+      if (self.TokKind(dp) == TK_LBRACK) { return self._parseDelete(); }   // #2831
+    }
     // #2908: `move x to g;` -- weiches Wort, nur mit zwei Bezeichnern und `to` dazwischen
     // (`move(x)` und `move := 1` bleiben, was sie waren). Wird zum Aufruf des
     // Pseudo-Builtins __lyx_move(x, g); Pruefung in sema, Code im Codegen.
@@ -6476,14 +6497,16 @@ pub type Parser = class {
     var ti: int64 := self.cur;
     self.Advance();
     var mTok: int64 := self.cur;
-    self.Expect(TK_IDENT);
-    self.Expect(TK_LBRACK);
-    var key: int64 := self.ParseExpr();
-    self.Expect(TK_RBRACK);
+    // #4032: `delete o.m[k]` -- der ganze Ausdruck, sein letzter Index ist der Schluessel.
+    var ix: int64 := self.ParseExpr();
     self.Match(TK_SEMI);
-    var tn: int64 := self._deklTyp(mTok);
-    if (self._istTyp(tn, "Map"c, 3) == 0 || self.NChild0(tn) < 0) {
-      self._err("delete m[k]: m muss eine zuvor in dieser Datei deklarierte Variable vom Typ Map<K,V> sein (#2831)"c);
+    var basis: int64 := 0 - 1;
+    var key: int64 := 0 - 1;
+    if (ix >= 0 && self.NKind(ix) == NK_INDEX) { basis := self.NChild0(ix); key := self.NChild1(ix); }
+    var tn: int64 := 0 - 1;
+    if (basis >= 0) { tn := self._sammlTyp(basis); }
+    if (tn < 0 || self._istTyp(tn, "Map"c, 3) == 0 || self.NChild0(tn) < 0) {
+      self._err("delete m[k]: m muss eine Variable oder ein Feld vom Typ Map<K,V> sein, deren Typ diese Datei vorher nennt (#2831, #4032)"c);
       return self._alloc(NK_BLOCK, ti);
     }
     self.mapopsNoetig := 1;
@@ -6494,7 +6517,8 @@ pub type Parser = class {
     var str: int64 := self._istTyp(self.NChild0(tn), "pchar"c, 5);
     var kz: int64 := self._synCast(ti, self._synBereich(NK_IDENT, ti, mTok - 1, mTok),
                                    self._synKnotenName(NK_TYPE_NAME, ti, "int64"c));
-    var ruf: int64 := self._synRuf(ti, "_lyx_map_delete"c, self._synMapZahl(ti, mTok), kz, self._synZahl(ti, str));
+    var mz: int64 := self._synCast(ti, basis, self._synKnotenName(NK_TYPE_NAME, ti, "int64"c));
+    var ruf: int64 := self._synRuf(ti, "_lyx_map_delete"c, mz, kz, self._synZahl(ti, str));
     var st: int64 := self._alloc(NK_EXPR_STMT, ti);
     self._sc0(st, ruf);
     self._sn(dk, st);
@@ -7577,6 +7601,16 @@ pub type Parser = class {
     self.Expect(TK_ASSIGN);
     self._sc1(n, self.ParseExpr());
     self.Match(TK_SEMI);
+    // #4019: Elementtypen der Tupelrueckgabe merken, sonst ist `a^` unbekannt
+    // (sema: _tupelZeigerElem -- die beiden muessen uebereinstimmen).
+    var rt: int64 := self._pzTypVon(self.NChild1(n));
+    if (rt >= 0 && self.NKind(rt) == NK_TYPE_TUPLE) {
+      var e1: int64 := self.NChild0(rt);
+      if (e1 >= 0) {
+        self._pzMerke(n, e1);
+        if (self.NNext(e1) >= 0) { self._pzMerke(second, self.NNext(e1)); }
+      }
+    }
     return n;
   }
 

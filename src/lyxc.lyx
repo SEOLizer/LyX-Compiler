@@ -64,6 +64,7 @@ import src.lyu_reader;
 import src.crypto.lic_types;
 import src.crypto.lic_parse;
 import src.crypto.lic_derive;
+import src.crypto.lic_hmac;   // #4020: SHA-256 fuer die Mach-O-Signatur
 import src.crypto.lic_secret;
 import src.crypto.lic_base64;
 import src.lic_build_flags;
@@ -2765,7 +2766,7 @@ pub type CompilerConfig = class {
     if StrCmp(arg, "--version"c) == 0 {
       PrintStr("lyxc"c);
       PrintStr(" "c);
-      PrintStrLn("1.3.12A"c);
+      PrintStrLn("1.3.13A"c);
       PrintStr("Build: "c);
       PrintStrLn("bootstrap"c);
       self.exitCode := 0;
@@ -2787,7 +2788,7 @@ pub type CompilerConfig = class {
       PrintStr("  Name: "c);
       PrintStrLn("lyxc"c);
       PrintStr("  Version: "c);
-      PrintStrLn("1.3.12A"c);
+      PrintStrLn("1.3.13A"c);
       PrintStr("  Build: "c);
       PrintStrLn("bootstrap"c);
       PrintStr("  Target: "c);
@@ -3182,7 +3183,7 @@ pub type CompilerConfig = class {
   }
 
   fn printHelp(): void {
-    PrintStrLn("lyxc 1.3.12A (bootstrap)");
+    PrintStrLn("lyxc 1.3.13A (bootstrap)");
     PrintStrLn("Copyright (c) 2026 Andreas Roene. All rights reserved.");
     PrintStrLn("");
     PrintStrLn("Verwendung: lyxc <datei.lyx> [-o <ausgabe>] [--target=TARGET] [--arch=ARCH]");
@@ -3768,7 +3769,15 @@ pub type CompilerConfig = class {
             self.exitCode := 2;
             return self.exitCode;
           }
-          self.targetCpuMaske := self.targetCpuMaske | acM;
+          // #4020: eine .lyu ist eine importierte Unit (#3894). Mit eigener Maske
+          // fror sie TARGET_HAS_* = 1 ein, das Programm sagt aber nichts zu.
+          if self.compileUnit {
+            if (acM & (0 - 1 - self.targetCpuMaske)) != 0 {
+              EPrintStrLn("lyxc: Warnung: @cpu in einer .lyu wirkt auf diesem Ziel nicht (TARGET_HAS_* bleibt 0); --target-cpu setzen (#4020)."c);
+            }
+          } else {
+            self.targetCpuMaske := self.targetCpuMaske | acM;
+          }
         }
         acNi += 1;
       }
@@ -4128,6 +4137,25 @@ pub type CompilerConfig = class {
       WcetUnit(pcNodes(wcU), pcSrc(wcU) as int64, pcHead(wcU));
       wcU += 1;
     }
+    // #4020: `@cpu` einer importierten Unit zaehlt auf dem IR-Weg nicht (#3894,
+    // ebnf.md). Ohne Meldung liefe dort still der Grundbestand-Zweig.
+    var acuFam: int64 := CpuMerkmalFamilieFuerZiel(self.target);
+    if acuFam != 0 && self.target != LYX_TC_X86_64 && self.target != LYX_TC_MACOS_X86_64 && self.target != LYX_TC_WINDOWS_X86_64 {
+      var acuFehlt: int64 := CpuMerkmalFamilienMaske(acuFam) & (0 - 1 - self.targetCpuMaske);
+      var acuU: int64 := 0;
+      while acuU < pcAnz {
+        var acuNi: int64 := 0;
+        while acuNi < pcNodeCount(acuU) {
+          var acuB: int64 := pcNodes(acuU) + acuNi * PARSER_NODE_SIZE;
+          if peek64(acuB) == NK_AT_CPU && ((peek64(acuB + NODE_OFF_IVAL) >> 8) & acuFehlt) != 0 {
+            EPrintStrLn("lyxc: Warnung: @cpu in einer importierten Unit wirkt auf diesem Ziel nicht (TARGET_HAS_* bleibt 0); --target-cpu setzen (#4020)."c);
+            acuNi := pcNodeCount(acuU);
+            acuU := pcAnz;
+          } else { acuNi += 1; }
+        }
+        acuU += 1;
+      }
+    }
     wcU := 0;
     while wcU < GvAnzahl() {
       var wcSatz: int64 := GvSatz(wcU);
@@ -4453,7 +4481,7 @@ pub type CompilerConfig = class {
       // #2783: den eigenen Stand in die .lyu schreiben. Das Literal wird von
       // tools/next_version.sh mitgepflegt (dessen sed ersetzt JEDES "<ver>"c
       // in dieser Datei), steht also nicht als fuenfte lebende Stelle daneben.
-      lyw.LywErzeuger("1.3.12A"c, StrLen("1.3.12A"c));
+      lyw.LywErzeuger("1.3.13A"c, StrLen("1.3.13A"c));
       lyw.Serialize(inputFile, sema, self._lyuArchFuerZiel());
       var lyuPath: pchar;
       if outputFile != 0 as pchar {
@@ -4720,6 +4748,7 @@ pub type CompilerConfig = class {
         }
         cg.sharedLib := 1;
       }
+      if self.target == LYX_TC_ANDROID_X86_64 { cg.androidZiel := 1; }   // #4010
       // #1389: VOR Init — Init emittiert am Ende die Handler mit den festen
       // Offsets, und genau zwei davon haengen an diesem Schalter.
       if self.kernelMode != 0 { cg.kernelMode := 1; }
@@ -5158,6 +5187,9 @@ pub type CompilerConfig = class {
     }
     lower.lowerModule(astRoot);
     lower.mcdcAbschluss();
+    var dynSo: int64 := 0;
+    if (self.outputType == OUTPUT_TYPE_SHARED_LIB) { dynSo := 1; }
+    lower.dynEntscheiden(dynSo);   // #4009/#4010
     self._passEnd("ir-lowering"c, _t5i);
     if self.timeTrace != 0 as pchar {   // #2174
       var zi: pchar := StrConcat(self._zlKv("tregFind_aufrufe"c, lower.zlTfA), ","c);
@@ -5575,8 +5607,8 @@ pub type CompilerConfig = class {
         poke8(dynBuf + 32, 0x08); poke8(dynBuf + 33, 0x01); poke8(dynBuf + 34, 0x40); poke8(dynBuf + 35, 0xF9);
         // BLR x8 = 0xD63F0100
         poke8(dynBuf + 36, 0x00); poke8(dynBuf + 37, 0x01); poke8(dynBuf + 38, 0x3F); poke8(dynBuf + 39, 0xD6);
-        // MOVZ x8, #93 = 0xD2800BA8 (fallback exit)
-        poke8(dynBuf + 40, 0xA8); poke8(dynBuf + 41, 0x0B); poke8(dynBuf + 42, 0x80); poke8(dynBuf + 43, 0xD2);
+        // MOVZ x8, #94 = 0xD2800BC8 (exit_group, #4027: 93 beendet nur den Faden)
+        poke8(dynBuf + 40, 0xC8); poke8(dynBuf + 41, 0x0B); poke8(dynBuf + 42, 0x80); poke8(dynBuf + 43, 0xD2);
         // SVC #0 = 0xD4000001
         poke8(dynBuf + 44, 0x01); poke8(dynBuf + 45, 0x00); poke8(dynBuf + 46, 0x00); poke8(dynBuf + 47, 0xD4);
         // Literal (Offset 48): ADRESSE des GOT-Platzes, setzt writeELFExecDynamic
@@ -5592,7 +5624,7 @@ pub type CompilerConfig = class {
       // _start (offset  0): LDR x0, [sp]     — argc from Linux AArch64 ABI stack → x0
       // _start (offset  4): ADD x1, sp, #8   — argv pointer → x1
       // _start (offset  8): BL main           — main at offset 20, imm26 delta = 3
-      // _start (offset 12): MOVZ x8, #93     — SYS_EXIT fallback
+      // _start (offset 12): MOVZ x8, #94     — exit_group (#4027)
       // _start (offset 16): SVC #0
       // main   (offset 20): IR-emitted function code
       self.codeStubOff := 20;
@@ -5648,8 +5680,8 @@ pub type CompilerConfig = class {
       }
       poke8(newBuf + 8,  asBlImm & 0xFF);        poke8(newBuf + 9,  (asBlImm >> 8) & 0xFF);
       poke8(newBuf + 10, (asBlImm >> 16) & 0xFF); poke8(newBuf + 11, 0x94);
-      // MOVZ x8, #93 = 0xD2800BA8
-      poke8(newBuf + 12, 0xA8); poke8(newBuf + 13, 0x0B);
+      // MOVZ x8, #94 = 0xD2800BC8
+      poke8(newBuf + 12, 0xC8); poke8(newBuf + 13, 0x0B);
       poke8(newBuf + 14, 0x80); poke8(newBuf + 15, 0xD2);
       // SVC #0 = 0xD4000001
       poke8(newBuf + 16, 0x01); poke8(newBuf + 17, 0x00);
@@ -7851,29 +7883,74 @@ pub type CompilerConfig = class {
     return 1 as bool;
   }
   
+  // Big-Endian-Wort: Codesignaturen sind big-endian, der Rest der Datei nicht.
+  fn _be32(p: int64, v: int64) {
+    poke8(p, (v >> 24) & 255); poke8(p + 1, (v >> 16) & 255);
+    poke8(p + 2, (v >> 8) & 255); poke8(p + 3, v & 255);
+  }
+
+  // #4020: Ad-hoc-Signatur (SuperBlob mit einem CodeDirectory 0x20400,
+  // SHA-256 je 4096 Byte). Apple Silicon startet unsignierten Code nicht.
+  // Aufbau: xnu osfmk/kern/cs_blobs.h.
+  fn _machoSignieren(buf: int64, sigOff: int64, slots: int64, sigLen: int64, textSize: int64) {
+    var sb: int64 := buf + sigOff;
+    self._be32(sb, 0xFADE0CC0);              // CSMAGIC_EMBEDDED_SIGNATURE
+    self._be32(sb + 4, sigLen);
+    self._be32(sb + 8, 1);                   // ein Blob
+    self._be32(sb + 12, 0);                  // CSSLOT_CODEDIRECTORY
+    self._be32(sb + 16, 20);
+    var cd: int64 := sb + 20;
+    self._be32(cd, 0xFADE0C02);              // CSMAGIC_CODEDIRECTORY
+    self._be32(cd + 4, sigLen - 20);
+    self._be32(cd + 8, 0x20400);             // Version
+    self._be32(cd + 12, 0x20002);            // adhoc | linker-signed
+    self._be32(cd + 16, 92);                 // hashOffset
+    self._be32(cd + 20, 88);                 // identOffset
+    self._be32(cd + 28, slots);              // nCodeSlots
+    self._be32(cd + 32, sigOff);             // codeLimit
+    poke8(cd + 36, 32);                      // hashSize
+    poke8(cd + 37, 2);                       // SHA-256
+    poke8(cd + 39, 12);                      // Seitengroesse 2^12
+    self._be32(cd + 76, textSize);           // execSegLimit (untere Haelfte)
+    self._be32(cd + 84, 1);                  // execSegFlags: Hauptprogramm
+    memcpy(cd + 88, "lyx"c as int64, 3);     // identifier (NUL steht schon)
+    var i: int64 := 0;
+    while i < slots {
+      var n: int64 := sigOff - i * 4096;
+      if n > 4096 { n := 4096; }
+      lic_sha256(buf + i * 4096, n, cd + 92 + i * 32);
+      i += 1;
+    }
+  }
+
   fn writeMachO(path: pchar, code: int64, size: int64): bool {
     // macOS ARM64 Mach-O binary layout (Apple Silicon, 16KB pages):
     //   Mach-O header (32 bytes)
     //   LC_SEGMENT_64 __PAGEZERO (72 bytes, 0 sections)
     //   LC_SEGMENT_64 __TEXT     (72+80=152 bytes, 1 section)
-    //   LC_MAIN                  (24 bytes)
+    //   LC_SEGMENT_64 __LINKEDIT, LC_SYMTAB, LC_DYSYMTAB (leer), #4020
+    //   LC_LOAD_DYLINKER, LC_BUILD_VERSION, LC_MAIN, LC_LOAD_DYLIB libSystem
+    //   LC_CODE_SIGNATURE: Ad-hoc-Signatur (_machoSignieren)
     //   Zeros to page boundary P
     //   Code section (size bytes)
     //   #3808: __DATA (nur macos-arm64 mit Daten): Modulvariablen + Literale,
     //   eigenes RW-Segment ab der naechsten 16-KiB-Grenze
+    //   #4020: __LINKEDIT ab der naechsten 16-KiB-Grenze danach. Ohne Mac
+    //   nicht gestartet; belegt ist die Datei (tests/macho_signatur_4020_test.sh).
     //
     // Page size: ARM64 macOS uses 0x4000 (16KB).
 
     var pageSize: int64 := 0x4000;
-    var numCmds: int64 := 3;
+    var numCmds: int64 := 10;
     var segPZSize: int64 := 72;
     var segTextSize: int64 := 152;
     var lcMainSize: int64 := 24;
-    var totalCmdSz: int64 := segPZSize + segTextSize + lcMainSize;  // 248
-    var H: int64 := 32 + totalCmdSz;   // 280
-    var P: int64 := pageSize;  // H=280 < 16KB so P = one page = 0x4000
+    // LINKEDIT 72, SYMTAB 24, DYSYMTAB 80, DYLINKER 32, BUILD_VERSION 24,
+    // LOAD_DYLIB 56, CODE_SIGNATURE 16
+    var totalCmdSz: int64 := segPZSize + segTextSize + lcMainSize + 304;  // 552
+    var P: int64 := pageSize;  // Kopf < 16KB, also eine Seite = 0x4000
     var textBase: int64 := 0x100000000;
-    var textVMSz: int64 := P + size;
+    var textVMSz: int64 := (P + size + pageSize - 1) & -pageSize;
 
     var gblSize: int64 := 0;
     var litLen: int64 := 0;
@@ -7885,15 +7962,18 @@ pub type CompilerConfig = class {
     var dataOff: int64 := 0;
     var dataVM: int64 := 0;
     if dataSize > 0 {
-      numCmds := 4;
+      numCmds := 11;
       totalCmdSz := totalCmdSz + 152;
-      textVMSz := (textVMSz + pageSize - 1) & -pageSize;
       dataOff := textVMSz;
       dataVM := (dataSize + pageSize - 1) & -pageSize;
     }
 
-    var outCap: int64 := P + size;
-    if dataSize > 0 { outCap := dataOff + dataVM; }
+    var linkOff: int64 := textVMSz;
+    if dataSize > 0 { linkOff := dataOff + dataVM; }
+    var sigOff: int64 := linkOff + 16;     // davor: 8 Byte leere Stringtabelle
+    var sigSlots: int64 := (sigOff + 4095) / 4096;
+    var sigLen: int64 := 20 + 88 + 4 + sigSlots * 32;
+    var outCap: int64 := sigOff + sigLen;
     var outBuf: int64 := alloc(outCap);
 
     // Zero buffer
@@ -7917,7 +7997,7 @@ pub type CompilerConfig = class {
     poke32(outBuf + off, 2); off := off + 4;           // MH_EXECUTE
     poke32(outBuf + off, numCmds); off := off + 4;
     poke32(outBuf + off, totalCmdSz); off := off + 4;
-    poke32(outBuf + off, 0x00200001); off := off + 4;  // MH_NOUNDEFS|MH_PIE
+    poke32(outBuf + off, 0x00200085); off := off + 4;  // MH_PIE|TWOLEVEL|DYLDLINK|NOUNDEFS
     poke32(outBuf + off, 0); off := off + 4;           // reserved
 
     // --- LC_SEGMENT_64 __PAGEZERO (72 bytes) ---
@@ -7994,6 +8074,16 @@ pub type CompilerConfig = class {
       off += 24;                                                 // reloff..reserved3 (genullt)
     }
 
+    // #4020: __LINKEDIT, Symboltabellen, dyld, libSystem (mit macos-x86_64 geteilt)
+    MachoLaderKommandos(outBuf, off, textBase, linkOff, outCap - linkOff, pageSize);
+    off := off + MACHO_LADER_BYTES;
+    poke8(outBuf + linkOff, 32);
+
+    // --- LC_CODE_SIGNATURE (16 bytes) ---
+    poke32(outBuf + off, 0x1D); poke32(outBuf + off + 4, 16);
+    poke32(outBuf + off + 8, sigOff); poke32(outBuf + off + 12, sigLen);
+    off := off + 16;
+
     // --- LC_MAIN (24 bytes) ---
     poke32(outBuf + off, 0x80000028); off := off + 4;  // LC_MAIN
     poke32(outBuf + off, 24); off := off + 4;          // cmdsize
@@ -8028,6 +8118,9 @@ pub type CompilerConfig = class {
         i += 1;
       }
     }
+
+    // #4020: zuletzt, ueber die fertigen Bytes [0, sigOff).
+    self._machoSignieren(outBuf, sigOff, sigSlots, sigLen, textVMSz);
 
     // Write to file
     var fd: int64 := open(path, 577, 493);
@@ -9139,7 +9232,7 @@ pub type CompilerConfig = class {
     j := StrConcat(j, ",\"compiler\":{"c);
     // tools/next_version.sh ersetzt jedes Literal "x.y.zS"c in dieser Datei
     // global; diese Stelle wird also mitgezogen und driftet nicht weg.
-    j := StrConcat(j, self._cpTxt("version"c, "1.3.12A"c));
+    j := StrConcat(j, self._cpTxt("version"c, "1.3.13A"c));
     j := StrConcat(j, ","c);
     j := StrConcat(j, self._cpFehlt("commit"c, "NO_COMMIT_IN_BINARY"c));
     j := StrConcat(j, ","c);
@@ -10229,7 +10322,7 @@ pub fn main(argc: int64, argv: pchar): int64 {
 
   // Print version banner unless suppressed with --quiet
   if not cfg.quiet {
-    PrintStr("lyxc 1.3.12A -- Copyright (c) 2026 Andreas Roene. All rights reserved.\n"c);
+    PrintStr("lyxc 1.3.13A -- Copyright (c) 2026 Andreas Roene. All rights reserved.\n"c);
   }
 
   // WP-BC-50: --unit-info <file> — read .lyu file, print metadata, exit

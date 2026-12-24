@@ -1462,7 +1462,7 @@ fn CriticalUpdate(): int64 { return 0; }
 |-----------|-------|-----------|
 | `mode` | `software_lockstep` | Der Rückgabeausdruck wird zweimal gerechnet und vor dem `ret` verglichen; bei Abweichung Abbruch mit **133** |
 | `mode` | `scrubbed` | SIGALRM-Zeitgeber prüft periodisch die **geladenen** Codeseiten gegen dreifach abgelegte CRC32-Referenzhashes; Abbruch **135** (Codeseite) bzw. **136** (keine Mehrheit unter den drei Kopien) |
-| `interval` | 1…3600000 ms | Sweep-Intervall, nur bei `scrubbed`. Fehlt es, gilt **1000 ms** |
+| `interval` | 1…3600000 ms | Pause zwischen zwei Sweeps, nur bei `scrubbed`; zählt als Wanduhrzeit ab dem Ende eines Durchgangs. Fehlt es, gilt **1000 ms** |
 
 ### Semantische Regeln
 

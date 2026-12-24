@@ -93,7 +93,7 @@ fi
 # 2) Der Test muss diskriminieren: in mindestens zwei Faellen unterscheidet
 #    sich die eine Rundung von `a*b + c`. Ohne diese Pruefung waere der Test
 #    oben auch von einer Multiplikation plus Addition erfuellt.
-anders=$(printf '%s\n' "$out" | awk '$1=="Z" && $3!=$5 {n++} END{print n+0}')
+anders=$(printf '%s\n' "$out" | awk '$1=="Z" && ($3 "")!=($5 "") {n++} END{print n+0}')
 if [ "$anders" -ge 2 ]; then
   pr ok "$anders Faelle unterscheiden sich von a*b + c (Test diskriminiert)"
 else

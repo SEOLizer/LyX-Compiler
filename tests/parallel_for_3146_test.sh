@@ -2,9 +2,9 @@
 # tests/parallel_for_3146_test.sh — #3146: `parallel for` auf std.rt.
 #
 # Gemessen: bitgleich zur seriellen Schleife (Modulfeld, Local-Feld, atomare
-# Summe, leerer Bereich). Gegenseite: was still verloren ginge oder den Rumpf
-# verlaesst, weist die Uebersetzung ab. arm64/riscv64: std.rt startet dort
-# nicht — Abbruch mit Meldung.
+# Summe, leerer Bereich), auf x86_64, arm64 und riscv64 (#4027; bis dahin brach
+# das Programm dort mit "nicht startbar" ab bzw. endete nicht). Gegenseite: was
+# still verloren ginge oder den Rumpf verlaesst, weist die Uebersetzung ab.
 set -uo pipefail
 ulimit -c 0
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -48,8 +48,7 @@ for ziel in arm64 riscv64; do
   command -v "$q" >/dev/null || { echo "SKIP: $q fehlt"; continue; }
   (cd "$TMP" && "$LYXC" p.lyx --std-path="$ROOT" --target=$ziel -o p_$ziel > p_$ziel.log 2>&1) || { fail "$ziel uebersetzt nicht"; continue; }
   ist="$(timeout 60 "$q" "$TMP/p_$ziel" 2>&1)"; rc=$?
-  # Entweder richtig gerechnet oder laut abgebrochen — nie still nichts.
-  { [ $rc = 0 ] && [ "$ist" = "0 49995000 49995007" ]; } || { [ $rc = 1 ] && case "$ist" in *"nicht startbar"*) true;; *) false;; esac; } || fail "$ziel rc=$rc '$ist'"
+  [ $rc = 0 ] && [ "$ist" = "0 49995000 49995007" ] || fail "$ziel rc=$rc '$ist'"
 done
 
 : parallel.ungueltig

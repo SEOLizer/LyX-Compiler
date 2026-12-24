@@ -24,7 +24,7 @@ case_run() {
   # PrintF64 schliesst mit Zeilenumbruch ab: Ausgabe zu einer Zeile zusammenziehen.
   local flat
   flat="$(tr '\n' ' ' < "$T/$name.out" | tr -s ' ' | sed 's/^ //; s/ $//')"
-  if [ -n "$want_out" ] && ! printf '%s\n' "$flat" | grep -Eq -- "$want_out"; then
+  if [ -n "$want_out" ] && ! printf '%s\n' "$flat" | grep >/dev/null -Ec -- "$want_out"; then
     echo "FAIL $name: Ausgabe passt nicht zu '$want_out' (war: $flat)"; FAILS=$((FAILS+1)); return
   fi
 }

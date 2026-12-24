@@ -112,6 +112,46 @@ con MACOS_CODE_BASE:      int64 := 4294971392; // 0x100001000
 // MacosX86Backend
 // ============================================================================
 
+// #4020: die Ladekommandos, ohne die dyld ein LC_MAIN-Programm nicht startet:
+// __LINKEDIT, LC_SYMTAB, LC_DYSYMTAB, LC_LOAD_DYLINKER, LC_BUILD_VERSION,
+// LC_LOAD_DYLIB libSystem. Beide Mach-O-Schreiber (hier und lyxc.writeMachO)
+// nehmen diese Funktion. `buf + off` muss genullt sein. Die 8 Byte
+// Stringtabelle am Dateioffset linkOff schreibt der Aufrufer selbst.
+pub con MACHO_LADER_KMDS:  int64 := 6;
+pub con MACHO_LADER_BYTES: int64 := 288;
+
+pub fn MachoLaderKommandos(buf: int64, off: int64, textBase: int64, linkOff: int64,
+                           linkLen: int64, pageSize: int64) {
+  var p: int64 := buf + off;
+  poke32(p, 0x19); poke32(p + 4, 72);                 // LC_SEGMENT_64 __LINKEDIT
+  memcpy(p + 8, "__LINKEDIT"c as int64, 10);
+  poke64(p + 24, textBase + linkOff);
+  poke64(p + 32, (linkLen + pageSize - 1) & -pageSize);
+  poke64(p + 40, linkOff);
+  poke64(p + 48, linkLen);
+  poke32(p + 56, 1); poke32(p + 60, 1);               // nur lesbar
+  p := p + 72;
+  poke32(p, 2); poke32(p + 4, 24);                    // LC_SYMTAB: keine Symbole
+  poke32(p + 8, linkOff);
+  poke32(p + 16, linkOff); poke32(p + 20, 8);         // leere Stringtabelle
+  p := p + 24;
+  poke32(p, 0xB); poke32(p + 4, 80);                  // LC_DYSYMTAB: alles 0
+  p := p + 80;
+  poke32(p, 0xE); poke32(p + 4, 32);                  // LC_LOAD_DYLINKER
+  poke32(p + 8, 12);
+  memcpy(p + 12, "/usr/lib/dyld"c as int64, 13);
+  p := p + 32;
+  poke32(p, 0x32); poke32(p + 4, 24);                 // LC_BUILD_VERSION
+  poke32(p + 8, 1);                                   // PLATFORM_MACOS
+  poke32(p + 12, 0x000B0000); poke32(p + 16, 0x000B0000);   // minos, sdk 11.0
+  p := p + 24;
+  poke32(p, 0xC); poke32(p + 4, 56);                  // LC_LOAD_DYLIB
+  poke32(p + 8, 24);                                  // Name ab Kommandoanfang
+  poke32(p + 12, 2);                                  // timestamp
+  poke32(p + 16, 0x05000000); poke32(p + 20, 0x00010000);   // current, compat
+  memcpy(p + 24, "/usr/lib/libSystem.B.dylib"c as int64, 26);
+}
+
 pub type MacosX86Backend = class {
 
   // Patched code buffer (macOS helpers + copied user functions)
@@ -979,16 +1019,18 @@ pub type MacosX86Backend = class {
     var segPZSize:   int64 := 72;          // LC_SEGMENT_64 __PAGEZERO (no sections)
     var segTextSize: int64 := 152;         // LC_SEGMENT_64 __TEXT + 1 section (72+80)
     var lcMainSize:  int64 := 24;          // LC_MAIN
-    var numCmds:     int64 := 3;
-    var totalCmdSz:  int64 := segPZSize + segTextSize + lcMainSize;  // 248
-    var H:           int64 := 32 + totalCmdSz;                       // 280
+    var numCmds:     int64 := 3 + MACHO_LADER_KMDS;
+    var totalCmdSz:  int64 := segPZSize + segTextSize + lcMainSize + MACHO_LADER_BYTES;
+    var H:           int64 := 32 + totalCmdSz;
 
     // Page-align to get code offset P
     var P: int64 := (H + MACOS_PAGE_SIZE - 1) & ~(MACOS_PAGE_SIZE - 1);  // 4096
 
     // #3335: die Syscall-Stubs stehen hinter den Daten (siehe mxb_site)
     self.mxb_stubsAnlegen(codeSize + cgDataLen);
-    var textVMSz: int64 := P + codeSize + cgDataLen + self.wlen;  // WP-D1: include data section
+    var textEnd: int64 := P + codeSize + cgDataLen + self.wlen;  // WP-D1: include data section
+    // #4020: __LINKEDIT beginnt auf der naechsten Seite
+    var textVMSz: int64 := (textEnd + MACOS_PAGE_SIZE - 1) & ~(MACOS_PAGE_SIZE - 1);
 
     // ---- Mach-O header (32 bytes) ----
     self.mxb_oe32(MACOS_MH_MAGIC_64);
@@ -997,7 +1039,7 @@ pub type MacosX86Backend = class {
     self.mxb_oe32(MACOS_MH_EXECUTE);
     self.mxb_oe32(numCmds);
     self.mxb_oe32(totalCmdSz);
-    self.mxb_oe32(MACOS_MH_NOUNDEFS | MACOS_MH_PIE);
+    self.mxb_oe32(MACOS_MH_NOUNDEFS | MACOS_MH_PIE | 0x84);   // #4020: DYLDLINK|TWOLEVEL
     self.mxb_oe32(0);  // reserved
 
     // ---- LC_SEGMENT_64 __PAGEZERO (72 bytes) ----
@@ -1038,6 +1080,15 @@ pub type MacosX86Backend = class {
     self.mxb_oe32(MACOS_S_ATTR_PURE_INSTR);      // flags
     self.mxb_oe32(0); self.mxb_oe32(0); self.mxb_oe32(0);  // reserved1/2/3
 
+    // ---- #4020: __LINKEDIT, dyld, libSystem ----
+    var kmd: int64 := alloc(MACHO_LADER_BYTES);
+    var k: int64 := 0;
+    while (k < MACHO_LADER_BYTES) { poke8(kmd + k, 0); k := k + 1; }
+    MachoLaderKommandos(kmd, 0, MACOS_TEXT_BASE, textVMSz, 8, MACOS_PAGE_SIZE);
+    k := 0;
+    while (k < MACHO_LADER_BYTES) { self.mxb_oe8(peek8(kmd + k)); k := k + 1; }
+    free(kmd, MACHO_LADER_BYTES);
+
     // ---- LC_MAIN (24 bytes) ----
     self.mxb_oe32(MACOS_LC_MAIN);
     self.mxb_oe32(24);
@@ -1068,6 +1119,11 @@ pub type MacosX86Backend = class {
       self.mxb_oe8(peek8(self.wbuf + i));
       i := i + 1;
     }
+
+    // ---- #4020: __LINKEDIT: 8 Byte leere Stringtabelle ----
+    self.mxb_oZeros(textVMSz - self.outLen);
+    self.mxb_oe8(32);
+    self.mxb_oZeros(7);
 
     // ---- Write to file (O_WRONLY|O_CREAT|O_TRUNC=577, mode 0755=493) ----
     EmitWriteFile(path, self.out, self.outLen);   // #1682

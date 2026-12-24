@@ -201,7 +201,7 @@ fi
 # FileReadAll gibt null → lyxc: "Cannot read input file"
 _sparse 15 268435457 "$TMP/huge.lyx"
 OUT15=$("$LYXC" "$TMP/huge.lyx" -o "$TMP/huge_bin" 2>&1) || true
-if [ $? -ne 0 ] || ! echo "$OUT15" | grep -qE "Cannot read|Cannot open|error"; then
+if [ $? -ne 0 ] || ! echo "$OUT15" | grep >/dev/null -cE "Cannot read|Cannot open|error"; then
   : # The command failed (expected) - $? will be non-zero from the || true
 fi
 # Re-check: does file-too-large cause compiler failure?
@@ -212,7 +212,7 @@ else
 fi
 
 # Test 16: Fehlermeldung enthält "Cannot read" oder "256-MB-Limit"
-if echo "$OUT15" | grep -qE "Cannot read|256-MB-Limit"; then
+if echo "$OUT15" | grep >/dev/null -cE "Cannot read|256-MB-Limit"; then
   _pass 16
 else
   _fail 16 "Fehlermeldung fehlt in: $OUT15"
@@ -226,7 +226,7 @@ import fatunit;
 fn main(): int64 { return 0; }
 LYXEOF
 OUT17=$("$LYXC" "$TMP/import_fat.lyx" -I "$TMP" -o "$TMP/import_fat_bin" 2>&1) || true
-if echo "$OUT17" | grep -q "256-MB-Limit"; then
+if echo "$OUT17" | grep >/dev/null -c "256-MB-Limit"; then
   _pass 17
 else
   _fail 17 "Import einer >256-MB-.lyu-Datei sollte '256-MB-Limit' Fehler ausgeben. Out: $OUT17"

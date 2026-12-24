@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
 # tests/utype_ir_3894_test.sh -- #3894: Einheitentypen auf arm64/riscv64. Bis
 # dahin lagen sie als Ganzzahl ohne Umrechnung (`Km` nach `M`: 2 statt 2000).
-# Gemessen werden WERTE, x86-64 gegen beide IR-Ziele. Wo x86 selbst falsch
-# rechnet (unaeres Minus, Zuweisung an Modulvariable, Startwert einer
-# Modulvariablen/`con`), wird nur der IR-Wert verlangt -- der x86-Fehler ist
-# kein Erwartungswert. Nicht umgesetzte Wege muessen laut abweisen.
+# Gemessen werden WERTE, x86-64 gegen beide IR-Ziele (x86 selbst: #4011,
+# tests/utype_x86_4011_test.sh). Nicht umgesetzte Wege muessen laut abweisen.
 set -uo pipefail
 ulimit -c 0
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -37,10 +35,10 @@ fn main(): int64 { var s: S; var a: Km := 2; s.d := a; PrintLn(s.d); s.e := s.d;
   "2000.000000 2.000000 2000.000000 2000.000000" "$ALLE"
 gleich "abgeleitete Groesse" 'dim T; utype H: T = 3600; dim V = L / T; utype Mps: V = 1;
 fn main(): int64 { var s: Km := 36; var t: H := 1; var v: Mps := s / t; PrintLn(v); return 0; }' "10.000000" "$ALLE"
-gleich "unaeres Minus" 'fn main(): int64 { var a: Km := 2; var n: M := -a; PrintLn(n); return 0; }' "-2000.000000" "$IR"
+gleich "unaeres Minus" 'fn main(): int64 { var a: Km := 2; var n: M := -a; PrintLn(n); return 0; }' "-2000.000000" "$ALLE"
 gleich "Modulvariable und con" 'var g: M := 3; var k: Km := 2; var h: M := k; con C: Km := 2; var hc: M := C;
 fn main(): int64 { PrintLn(g); PrintLn(h); g := k; PrintLn(g); g += k; PrintLn(g); PrintLn(hc); var m: M := C; PrintLn(m); return 0; }' \
-  "3.000000 2000.000000 2000.000000 4000.000000 2000.000000 2000.000000" "$IR"
+  "3.000000 2000.000000 2000.000000 4000.000000 2000.000000 2000.000000" "$ALLE"
 
 gleich "@redundant und verschachteltes Feld" 'type S = struct { d: M; }; type T = struct { s: S; };
 fn main(): int64 { var t: T; var a: Km := 2; t.s.d := a; PrintLn(t.s.d); @redundant var m: M := a; PrintLn(m); return 0; }' "2000.000000 2000.000000" "$ALLE"
@@ -56,7 +54,7 @@ fn t(): (M, int64) { return (calc(), 1); }
 fn main(): int64 { g(calc()); PrintLn(r()); var xs: [2]M; xs[0] := calc(); PrintLn(xs[0]); var a, b := t(); PrintLn(a);
   var c: C := new C(calc()); PrintLn(c.v); c.f(calc()); var d: C := new D(3); d.f(1); return 0; }' > "$TMP/f1.lyx"
 ziele_lauf "$TMP/f1.lyx"
-for z in $IR; do eval "o=\$OUT_$z"; w="7.000000 7.000000 7.000000 7.000000 7.000000 7.000000 7.000000"; [ "$(echo $o)" = "$w" ] && pass "$z: Faktor 1 mit Ganzzahlausdruck" || fail "$z: Faktor 1 [$(echo $o)]"; done
+for z in $ALLE; do eval "o=\$OUT_$z"; w="7.000000 7.000000 7.000000 7.000000 7.000000 7.000000 7.000000"; [ "$(echo $o)" = "$w" ] && pass "$z: Faktor 1 mit Ganzzahlausdruck" || fail "$z: Faktor 1 [$(echo $o)]"; done
 
 # Importierte utype, Struct und Klasse; std.units neben eigenem `V` und `<K>`.
 mkdir -p "$TMP/u"
@@ -83,7 +81,7 @@ printf '%s\n' "$W" 'type S = struct { p: P; };' 'fn main(): int64 { var s: S; va
 for t in arm64 riscv64; do
   q="$QEMU_ARM64"; [ $t = riscv64 ] && q="$QEMU_RISCV64"
   "$LYXC" "$TMP/r.lyx" --target=$t -o "$TMP/r.$t" > "$TMP/l" 2>&1; o="$("$q" "$TMP/r.$t" 2>&1)"; rc=$?
-  [ $rc != 0 ] && echo "$o" | grep -q "unit value out of range" && ! echo "$o" | grep -q weiter && pass "$t: range bricht ab" || fail "$t: range rc $rc [$o]"
+  [ $rc != 0 ] && echo "$o" | grep >/dev/null -c "unit value out of range" && ! echo "$o" | grep >/dev/null -c weiter && pass "$t: range bricht ab" || fail "$t: range rc $rc [$o]"
 done
 
 # Nicht umgesetzt: laut, kein Erzeugnis.

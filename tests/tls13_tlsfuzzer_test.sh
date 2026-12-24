@@ -169,7 +169,7 @@ while read -r skript soll art; do
       "$TMP/certs/key.pem" x N=0 still $schalter > "$TMP/srv_$skript.log" 2>&1 & )
   bereit=0
   for i in $(seq 1 60); do
-    if ss -ltn 2>/dev/null | grep -q ":$PORT "; then bereit=1; break; fi
+    if ss -ltn 2>/dev/null | grep >/dev/null -c ":$PORT "; then bereit=1; break; fi
     sleep 0.1
   done
   if [ "$bereit" != 1 ]; then
