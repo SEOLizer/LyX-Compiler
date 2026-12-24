@@ -2,6 +2,14 @@
 
 ## Unveröffentlicht (develop)
 
+### BEHOBEN — `@capabilities`: Tonausgabe ueber ALSA "default" ist deklarierbar (#3901)
+
+`process.sched` gibt zusaetzlich `sched_getparam`, `sched_getscheduler`,
+`sched_get_priority_min/max` frei, `system.tty` zusaetzlich `ioctl(TCGETS2)`,
+`fs.create` zusaetzlich das Versiegeln eines `memfd`. `getresuid` und
+`getresgid` sind immer erlaubt. Die noetige Rechtemenge steht in
+`docs/capabilities.md`. `audio.play` gibt weiterhin keinen Syscall frei.
+
 ### GEÄNDERT — `std.regex`: eine Maschine für beide APIs (#3915, #3980, #3981, #4007)
 
 Muster-API und kompilierte API laufen jetzt über dieselbe Maschine. Gruppen

@@ -83,7 +83,7 @@ Diese Capabilities sind in jedem Lyx-Programm automatisch aktiv:
 | Capability | Beschreibung |
 |-----------|-------------|
 | `system.time` | Systemzeit lesen **und warten** (`clock_gettime`, `nanosleep`, `clock_nanosleep`) |
-| `system.tty` | Terminal einstellen — `ioctl` nur mit `TCGETS`/`TCSETS`/`TCSETSW`/`TCSETSF`/`TIOCGWINSZ`/`TIOCSWINSZ` |
+| `system.tty` | Terminal einstellen — `ioctl` nur mit `TCGETS`/`TCGETS2`/`TCSETS`/`TCSETSW`/`TCSETSF`/`TIOCGWINSZ`/`TIOCSWINSZ` |
 | `system.env` | Umgebungsvariablen lesen (Compile-Zeit-Filter) |
 | `system.rand` | Kryptographisch sichere Zufallszahlen |
 | `system.unsafe.format_string` | Format-String-Funktionen (printf etc.) |
@@ -94,7 +94,7 @@ Diese Capabilities sind in jedem Lyx-Programm automatisch aktiv:
 |-----------|-------------|
 | `fs.read` | Dateien und Verzeichnisse lesen |
 | `fs.write` | In Dateien schreiben |
-| `fs.create` | Neue Dateien und Verzeichnisse anlegen |
+| `fs.create` | Neue Dateien und Verzeichnisse anlegen, `memfd_create` samt Versiegeln |
 | `fs.delete` | Dateien und Verzeichnisse löschen |
 | `fs.meta` | Metadaten lesen (stat, Verzeichnislisting) |
 | `fs.perm` | Zugriffsrechte und Eigentümer ändern (chmod, chown) |
@@ -131,7 +131,7 @@ Zwei Festlegungen, die sich nicht aus der Tabelle ergeben:
 Immer erlaubt, ohne Capability: `exit_group`, `exit`, `brk`, `mmap(anon)`,
 `munmap`, `write`, `prctl`, `prlimit64`, `futex`, Signal-Rueckkehr,
 `getrandom` (Stack-Canary) sowie ein Basissatz harmloser Introspektion —
-`getpid`, `gettid`, `getppid`, `getuid`, `geteuid`, `getgid`, `getegid`. Diese
+`getpid`, `gettid`, `getppid`, `getuid`, `geteuid`, `getgid`, `getegid`, `getresuid`, `getresgid`. Diese
 geben Auskunft ueber den eigenen Prozess und beruehren nichts ausserhalb davon;
 ohne sie ist eine extern gelinkte Bibliothek nicht benutzbar (OpenSSL ruft
 `getpid` beim Init). `clock_gettime` gehoert bewusst NICHT dazu — dafuer gibt
@@ -291,9 +291,23 @@ Standardausgabe".
 
 Mit `process.exec` startet ein Helferprozess (Proxy) die Programme; der Hauptprozess selbst darf kein `execve` ausführen (#3386, Linux x86-64). `std.os.exec`, `std.process.run`, `spawn`, `shell` und `SpawnWithPipes` gehen darüber. Der Proxy läuft dabei **ohne Filter**, weil ein Filter an jedes gestartete Programm vererbt würde und es sonst beim ersten verbotenen Systemaufruf beendet. Folge: Die Rechte der gestarteten Programme sind nicht durch `@capabilities` begrenzt. Eine Begrenzung von Host und Port (`network.tcp.connect(host:, port:)`) wird zur Laufzeit nicht durchgesetzt, Offen: Issue #3386.
 | `process.signal` | Signale an andere Prozesse senden (`kill`, `tgkill`); die eigene Signalmaske braucht es nicht, dafür reicht `io.wait` (#2111) |
-| `process.sched` | Prozess-Priorität ändern |
+| `process.sched` | Prozess-Priorität ändern und Planung abfragen |
 
 ---
+
+### Tonausgabe ueber das ALSA-Standardgeraet (#3901)
+
+`audio.play` gibt auf Linux keinen Syscall frei (#1873). Wer mit
+`std.audio.playback` ueber das Standardgeraet abspielt, deklariert die Rechte,
+die das ALSA-Plugin braucht. Gemessen mit dem PipeWire-Plugin unter Linux x86-64
+(Stille ueber `AudioPlayPCM`):
+
+`fs.read`, `fs.write`, `fs.meta`, `fs.create`, `io.wait`, `network.unix`,
+`process.sched`, `process.fork`, `system.tty`, `memory.lock`.
+
+Ein anderes Plugin kann andere Aufrufe verlangen; `--seccomp-trap` und `strace -f`
+nennen den abgewiesenen. Das ist eine weite Rechtemenge. Wer sie nicht vergeben
+will, legt die Tonausgabe in einen eigenen Prozess ohne `@capabilities`.
 
 ## 4. Capability-Argumente
 
