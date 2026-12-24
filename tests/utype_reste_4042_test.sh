@@ -121,4 +121,42 @@ fn main(): int64 { var a: Km := -2.5; var m: M := fAbs(a); PrintLn(m); m := fFlo
 laut "fAbs in andere Dimension" "$H"'
 fn main(): int64 { var a: Km := -2; var s: Sek := fAbs(a); return 0; }' "Dimensionsgrenzen"
 
+D='dim L; dim T; dim V = L / T;
+utype M: L = 1;
+utype Sek: T = 1;
+utype Ms: V = 1;'
+wert "Weg / con-Zeit ist eine Geschwindigkeit" "x86 arm64 riscv64" "$D"'
+con T0: Sek := 2;
+fn main(): int64 { var l: M := 10; var v: Ms := l / T0; PrintLn(v); return 0; }' "5.000000"
+laut "Weg / con-Zeit ist keine Laenge" "$D"'
+con T0: Sek := 2;
+fn main(): int64 { var l: M := 10; var m: M := l / T0; return 0; }' "Dimensionsgrenzen"
+laut "Weg / Element-Zeit ist keine Laenge" "$D"'
+fn main(): int64 { var l: M := 10; var t: [2]Sek; t[0] := 2; var m: M := l / t[0]; return 0; }' "Dimensionsgrenzen"
+wert "fAbs an f64 bleibt gueltig" "x86 arm64 riscv64" "$H"'
+fn main(): int64 { var a: Km := -2; var x: f64 := fAbs(a); PrintLn(x); PrintLn(fAbs(a) + 1.0); return 0; }' "2.000000 3.000000"
+wert "p^ := v prueft wraps; @p^; ^K2 und ^Km" "x86 arm64 riscv64" "$H"'
+type K2 = Km; utype W: L = 1 wraps 0..99;
+fn main(): int64 { var w: W := 1; var p: ^W := @w; p^ := 362; PrintLn(w); var i: int64 := 105; p^ := i; PrintLn(w); var a: Km := 2; var q: ^K2 := @a; var r: ^Km := @q^; PrintLn(r^); return 0; }' \
+  "62.000000 5.000000 2.000000"
+wert "p^ := v prueft range" "x86 arm64 riscv64" "$H"'
+utype G: L = 1 range 0..9;
+fn main(): int64 { var g: G := 1; var q: ^G := @g; var i: int64 := 105; q^ := i; return 0; }' "unit value out of range"
+wert "globales @redundant: @align, Laufzeit-Startwert, f64" "x86 arm64 riscv64" 'fn calc(): int64 { return 6; }
+var z: int8 := 1;
+@align(64) @redundant var g: int64 := 4;
+@redundant var h: int64 := calc();
+@redundant var f: f64 := 2.5;
+fn main(): int64 { var r: int64 := ((@g) as int64) % 64; PrintLn(r); PrintLn(h); PrintLn(f); return 0; }' "0 6 2.500000"
+printf 'unit u.s;\n' > "$TMP/u/s.lyx"; for i in $(seq 1 40); do echo "@redundant pub var v$i: int64 := $i;"; done >> "$TMP/u/s.lyx"
+printf 'unit u.s2;\nimport u.s;\npub fn x(): int64 { return v40; }\n' > "$TMP/u/s2.lyx"
+wert "40 globale @redundant, ueber zwei Wege importiert" "x86 arm64 riscv64" 'import u.s;
+import u.s2;
+fn main(): int64 { PrintLn(x()); v1 := 9; PrintLn(v1); return 0; }' "40 9"
+laut "globales @redundant-Array" '@redundant var q: [4]int64;
+fn main(): int64 { return 0; }' "Aggregate"
+wert "eigener Alias V neben std.units, auch als fn-Typ" "x86" 'import std.units;
+type V = int64;
+fn main(): int64 { var f: fn(V): V := null; var k: V := 3; PrintLn(k); return 0; }' "3"
+
 [ "$FAIL" = 0 ] && echo "ALL PASS" && exit 0; exit 1

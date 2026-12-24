@@ -99,7 +99,7 @@ Alle Prüfungen laufen in sema (`_srPruefen`) und damit vor dem Codegen.
 | anderes Ziel (arm-cm, Windows-ARM64 und weitere) | `region und move sind auf diesem Ziel nicht umgesetzt` |
 | `@redundant` in einer Region auf lyxos, wasm32 | `@redundant ist auf diesem Ziel nicht umgesetzt` |
 | `--tmr-sweep=schleife` mit `@redundant` in einer Region, arm64 und riscv64 | `--tmr-sweep=schleife prueft auf diesem Ziel keine @redundant-Modulvariablen` |
-| mehr als 64 `@redundant`-Variablen in Regionen, arm64 und riscv64 | `zu viele @redundant-Variablen in Regionen` |
+| mehr als 64 `@redundant`-Variablen in Regionen und auf Modulebene zusammen, arm64 und riscv64 | `zu viele @redundant-Variablen in Regionen und auf Modulebene` |
 
 Platzbedarf je Variable: 8 Byte; mit `@redundant` 8200 Byte (Zelle A plus zwei
 Zellen im Abstand `CG_TMR_STRIDE` = 4096). Die Zahl steht zweimal
