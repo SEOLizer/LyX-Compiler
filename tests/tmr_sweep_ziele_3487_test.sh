@@ -130,8 +130,8 @@ for t in lyxos wasm32 linux-arm64 linux-riscv64; do
   esac
 done
 
-# arm-cm4 hat kein @redundant: bleibt laut abgewiesen
-for t in arm-cm4; do
+# macos-arm64 hat kein @redundant: bleibt laut abgewiesen
+for t in macos-arm64; do
   if "$LYXC" --std-path="$ROOT" --target="$t" --tmr-sweep=schleife "$TMP/c.lyx" -o "$TMP/x.bin" >"$TMP/x.log" 2>&1; then no "$t-laut" "ohne Fehler"
   elif grep -q 'tmr-sweep=schleife ist nur' "$TMP/x.log"; then ok "$t-laut"; else no "$t-laut" "$(head -c 160 "$TMP/x.log")"; fi
 done
