@@ -499,6 +499,8 @@ pub type Sema = class {
   schmalOffen: int64;  // #3811: Ausdruecke mit schmalem Array, die ein passendes Ziel brauchen
   schmalOk:    int64;  // #3811: die mit geprueftem Ziel
   utArrMix:    int64;  // #4042: 1 = zwei Einheiten einer Dimension sind Array-Element
+  utInst:      int64;  // #4042: Liste (_listeAn) der zu pruefenden Instanzen mit Einheit
+  astKopf:     int64;  // #4042: erste Deklaration der Wurzel-Unit
   fnPtrTab:   int64;   // #2813: Ziel-Kennung der ^T-Parameter/-Rueckgabe je Signatur (Unit-Grenze)
   fnPtrCnt:   int64;
   fnPtrCap:   int64;
@@ -7409,6 +7411,14 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       if (d >= 0 && self.sn_kind(d) == SNK_CON_DECL) { return self._utypeDeclOfTypeNode(self.sn_c0(d)); }
       return 0 - 1;
     }
+    if (k == SNK_CALL && self.sn_iVal(ni) == 2) {   // #4042: `id<Km>(x)` liefert Km
+      var gd: int64 := self._genDecl(ni);
+      if (gd < 0) { return 0 - 1; }
+      var rt: int64 := self.sn_c1(gd);
+      var gta: int64 := self._genTypArg(ni, gd, rt);
+      if (gta >= 0) { rt := gta; }
+      return self._utypeDeclOfTypeNode(rt);
+    }
     // Ein gewoehnliches `as` bleibt der Fluchtweg; nur `p^` (iVal 2) traegt den Typ.
     if (k == SNK_CAST && self.sn_iVal(ni) != 2) { return 0 - 1; }
     var tn: int64 := self._nlTypVon(ni);
@@ -10137,6 +10147,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
           if (typeArgs >= 0) {
             // This is a generic call - resolve type arguments and check instantiation
             self._resolveGenericCall(nm, nl, typeArgs);
+            self._utGenerikArgs(ni);   // #4042
           }
           // WP-ARITY: Argument-Anzahl gegen Deklaration prüfen. Nur einfache User-/Extern-
           // Funktionen (SYM_FUNC), nicht-variadisch, nicht-generisch. Builtins (SYM_BUILTIN,
@@ -12735,6 +12746,11 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       }
       self._nlWert(self.curFnRetNode, self.sn_c0(ni), "Rueckgabe: der Wert kann null sein, der Rueckgabetyp ist nicht nullbar (#2830)"c);
       // #1135: der zurueckgegebene Wert muss zum Rueckgabetyp passen.
+      // #4042: `return` prueft die Dimension wie eine Zuweisung an den Rueckgabetyp.
+      if (self.sn_c0(ni) >= 0 && self.curFnRetNode >= 0
+          && self._utypeHandleKnown(self._utypeDeclOfTypeNode(self.curFnRetNode)) != 0) {
+        self._checkUtypeAssign(self.curFnRetNode, self.sn_c0(ni), self.sn_c0(ni));
+      }
       if (self.sn_c0(ni) >= 0 && self.curFnRetType != TY_UNKNOWN) {
         var retT: int64 := self._inferExprType(self.sn_c0(ni));
         // #2151: `return nichts();` in einer Funktion MIT Rueckgabewert. In
@@ -16047,6 +16063,137 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     return 0 - 1;
   }
 
+  // #4042: Deklaration eines lokalen generischen Aufrufs `f<Km>(..)`, sonst -1.
+  fn _genDecl(callNi: int64): int64 {
+    var si: int64 := self.Lookup(self.sn_sVal(callNi), self.sn_sLen(callNi));
+    if (si < 0) { return 0 - 1; }
+    var d: int64 := self.SymNodeIdx(si);
+    if (d < 0 || self.sn_kind(d) != SNK_FUNC_DECL) { return 0 - 1; }
+    return d;
+  }
+
+  // Typargument, das im Aufruf fuer den Typnamen typeNi der Signatur steht; sonst -1.
+  fn _genTypArg(callNi: int64, fd: int64, typeNi: int64): int64 {
+    if (typeNi < 0 || self.sn_kind(typeNi) != SNK_TYPE_NAME) { return 0 - 1; }
+    var tp: int64 := self.sn_c3(fd);
+    var ta: int64 := self.sn_c2(callNi);
+    while (tp >= 0 && ta >= 0) {
+      if (self.sn_sLen(tp) == self.sn_sLen(typeNi) && self._strNEq(self.sn_sVal(tp), self.sn_sLen(tp), self.sn_sVal(typeNi), self.sn_sLen(typeNi))) { return ta; }
+      tp := self.sn_next(tp);
+      ta := self.sn_next(ta);
+    }
+    return 0 - 1;
+  }
+
+  // Instanz mit Einheit merken: ihr Rumpf wird mit ersetztem T noch einmal
+  // geprueft. Eintrag: [fd, n, (Name, Laenge) je Typargument].
+  fn _utInstanzMerken(callNi: int64, fd: int64) {
+    var n: int64 := 0; var einheit: int64 := 0;
+    var ta: int64 := self.sn_c2(callNi);
+    while (ta >= 0) {
+      if (self._utypeHandleKnown(self._utypeDeclOfTypeNode(ta)) != 0) { einheit := 1; }
+      n += 1;
+      ta := self.sn_next(ta);
+    }
+    if (einheit == 0) { return; }
+    var e: int64 := alloc(16 + n * 16);
+    poke64(e, fd); poke64(e + 8, n);
+    ta := self.sn_c2(callNi);
+    var i: int64 := 0;
+    while (ta >= 0) {
+      poke64(e + 16 + i * 16, self.sn_sVal(ta) as int64);
+      poke64(e + 24 + i * 16, self.sn_sLen(ta));
+      i += 1;
+      ta := self.sn_next(ta);
+    }
+    var k: int64 := 0;
+    while (self.utInst != 0 && k < peek64(self.utInst)) {   // schon gemerkt?
+      var o: int64 := peek64(self.utInst + 16 + k * 8);
+      if (peek64(o) == fd && peek64(o + 8) == n) {
+        var gleich: int64 := 1;
+        var j: int64 := 0;
+        while (j < n) {
+          if (self._strNEq(peek64(o + 16 + j * 16) as pchar, peek64(o + 24 + j * 16),
+                           peek64(e + 16 + j * 16) as pchar, peek64(e + 24 + j * 16)) == 0
+              || peek64(o + 24 + j * 16) != peek64(e + 24 + j * 16)) { gleich := 0; }
+          j += 1;
+        }
+        if (gleich != 0) { return; }
+      }
+      k += 1;
+    }
+    self.utInst := self._listeAn(self.utInst, e);
+  }
+
+  // Die Liste waechst beim Pruefen (`f<T>` ruft `g<T>`); die Namen sind endlich.
+  fn _utInstanzenPruefen() {
+    var k: int64 := 0;
+    while (self.utInst != 0 && k < peek64(self.utInst)) {
+      var e: int64 := peek64(self.utInst + 16 + k * 8);
+      var fd: int64 := peek64(e);
+      var n: int64 := peek64(e + 8);
+      var ende: int64 := self.pNodeCount;
+      var d: int64 := self.astKopf;
+      while (d >= 0) {
+        if (d > fd && d < ende) { ende := d; }
+        d := self.sn_next(d);
+      }
+      // T -> Argument an jedem schlichten Typnamen, dieselbe Ersetzung wie cg_genPatch.
+      var alt: int64 := alloc((ende - fd) * 24);
+      var an: int64 := 0;
+      var x: int64 := fd + 1;
+      while (x < ende) {
+        if (self.sn_kind(x) == SNK_TYPE_NAME && self.sn_c0(x) < 0 && self.sn_c1(x) < 0) {
+          var tp: int64 := self.sn_c3(fd);
+          var i: int64 := 0;
+          while (tp >= 0 && i < n) {
+            if (self.sn_sLen(tp) == self.sn_sLen(x) && self._strNEq(self.sn_sVal(tp), self.sn_sLen(tp), self.sn_sVal(x), self.sn_sLen(x))) {
+              poke64(alt + an * 24, x);
+              poke64(alt + an * 24 + 8, self.sn_sVal(x) as int64);
+              poke64(alt + an * 24 + 16, self.sn_sLen(x));
+              an += 1;
+              self.sn_set_sVal(x, peek64(e + 16 + i * 16) as pchar, peek64(e + 24 + i * 16));
+              break;
+            }
+            tp := self.sn_next(tp);
+            i += 1;
+          }
+        }
+        x += 1;
+      }
+      var fehlerVor: int64 := self.errorCount;
+      self.memoEpoche += 1;   // die Antworten je Knoten haengen an T
+      self._checkFuncDecl(fd);
+      while (an > 0) {
+        an -= 1;
+        self.sn_set_sVal(peek64(alt + an * 24), peek64(alt + an * 24 + 8) as pchar, peek64(alt + an * 24 + 16));
+      }
+      self.memoEpoche += 1;
+      if (self.errorCount != fehlerVor) {
+        EPrintStr("  (beim Pruefen der Instanz mit Einheit von '"c);
+        sys_write(2, self.sn_sVal(fd), self.sn_sLen(fd));
+        EPrintStrLn("')"c);
+        return;
+      }
+      k += 1;
+    }
+  }
+
+  // Ein Argument an `x: T` mit T = Einheit gilt wie eine Zuweisung an diese Einheit.
+  fn _utGenerikArgs(callNi: int64) {
+    var fd: int64 := self._genDecl(callNi);
+    if (fd < 0) { return; }
+    self._utInstanzMerken(callNi, fd);
+    var par: int64 := self.sn_c0(fd);
+    var arg: int64 := self.sn_c0(callNi);
+    while (par >= 0 && arg >= 0) {
+      var ta: int64 := self._genTypArg(callNi, fd, self.sn_c0(par));
+      if (ta >= 0 && self._utypeHandleKnown(self._utypeDeclOfTypeNode(ta)) != 0) { self._checkUtypeAssign(ta, arg, callNi); }
+      par := self.sn_next(par);
+      arg := self.sn_next(arg);
+    }
+  }
+
   // WP-2.1: Resolve generic function call with type arguments.
   // e.g., max[int64](3, 7) → instantiate max with T=int64 → max__int64
   fn _resolveGenericCall(fnName: pchar, fnLen: int64, typeArgsNi: int64) {
@@ -18459,7 +18606,10 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self._aliasMitglieder();                 // #3843
     self.privEnforce := 1;
     self._utArrMixSuchen();                  // #4042
+    self.utInst := 0;
+    self.astKopf := head;
     self.Pass2(head);
+    self._utInstanzenPruefen();              // #4042
     self.privEnforce := 0;
     if (self.kompiliereUnit != 0) {          // #4046: Angaben fuer die .lyu
       var fpd: int64 := head;

@@ -221,5 +221,39 @@ for st in 'var ss: [2]S; var zs: [2]M := ss;' 'var zs: [2]M; var s: S := 1; zs[0
   laut "Array ueber Dimensionsgrenzen: $st" "$A"'
 fn main(): int64 { '"$st"' return 0; }' "Einheit|Dimensionsgrenzen"
 done
+G="$H"'
+utype S: T = 1;
+fn id<T2>(x: T2): T2 { var y: T2 := x; return y; }
+fn ueber<T3>(x: T3): T3 { return id<T3>(x); }'
+wert "Einheit als Typargument rechnet Argument und Ergebnis um" "x86" "$G"'
+fn main(): int64 { var m: M := 2500; var a: Km := 3; var k: Km := id<Km>(m); PrintLn(k); var b: M := id<M>(a); PrintLn(b); var x: M := id<Km>(m) + m; PrintLn(x); var c: M := ueber<Km>(m); PrintLn(c); return 0; }' \
+  "2.500000 3000.000000 5000.000000 2500.000000"
+laut "Typargument: Ergebnis ueber Dimensionsgrenzen" "$G"'
+fn main(): int64 { var m: M := 2; var s: S := id<M>(m); return 0; }' "Dimensionsgrenzen"
+laut "Typargument: Argument ueber Dimensionsgrenzen" "$G"'
+fn main(): int64 { var s: S := 2; var m: M := id<M>(s); return 0; }' "Dimensionsgrenzen"
+printf 'unit u.g;\npub fn gid<T>(x: T): T { return x; }\n' > "$TMP/u/g.lyx"
+laut "Einheit als Typargument einer importierten Funktion" 'import u.g;
+'"$H"'
+fn main(): int64 { var m: M := 2; var k: Km := gid<Km>(m); return 0; }' "Typargument"
+
+
+I="$G"'
+fn add<A, B>(a: A, b: B): A { return a + b; }
+fn conv<A, B>(a: A): B { return a; }
+fn nest<A, B>(a: A): B { return conv<A, B>(a); }
+fn plus<T4>(x: T4): T4 { return x + 1; }
+fn loc<T4>(x: T4): S { var z: S := x; return z; }'
+wert "Instanz mit zwei Einheiten einer Dimension" "x86" "$I"'
+fn main(): int64 { var m: M := 2500; var b: Km := 3; PrintLn(add<M, Km>(m, b)); var k: Km := conv<M, Km>(m); PrintLn(k); return 0; }' \
+  "5500.000000 2.500000"
+for st in 'var s: S := conv<M, S>(m);' 'var s: S := nest<M, S>(m);' 'var x: int64 := conv<M, int64>(m);' 'var s: S := 1; PrintLn(add<M, S>(m, s));' 'var y: M := plus<M>(m);' 'var s: S := loc<M>(m);'; do
+  laut "Instanzrumpf wird geprueft: $st" "$I"'
+fn main(): int64 { var m: M := 2; '"$st"' return 0; }' "Dimension|Einheit"
+done
+laut "return ueber Dimensionsgrenzen" "$H"'
+utype S: T = 1;
+fn f(a: M): S { return a; }
+fn main(): int64 { return 0; }' "Dimensionsgrenzen"
 
 [ "$FAIL" = 0 ] && echo "ALL PASS" && exit 0; exit 1
