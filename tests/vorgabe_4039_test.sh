@@ -135,4 +135,13 @@ printf 'fn t(a: f64 = 1.5, s: pchar = "x"c, z: int64 = 2) { PrintLn(a); PrintLn(
 ziele_lauf "$TMP/ok.lyx" --std-path="$ROOT"
 pruefe "passende Typen ueber eine Luecke" "1.500000 x 5 1.500000 q 2 1 r"
 
+# Unit nur als .lyu: Vorgaben kennt der IR-Aufruf nicht -- vorher still Muell.
+mkdir "$TMP/v"
+printf 'unit vl;\npub type W = class { fn k(a: int64 = 1, e: pchar = "x"c) { PrintLn(a); PrintLn(e); } };\n' > "$TMP/v/vl.lyx"
+(cd "$TMP/v" && "$LYXC" vl.lyx --compile-unit --target=arm64 --std-path="$ROOT" -o vl.lyu) > "$TMP/n.log" 2>&1; rm "$TMP/v/vl.lyx"
+printf 'import vl;\nfn main(): int64 { var w: W := new W(); w.k(2); return 0; }\n' > "$TMP/v/m.lyx"
+if (cd "$TMP/v" && "$LYXC" m.lyx --target=arm64 -I . --std-path="$ROOT" -o p) > "$TMP/n.log" 2>&1; then echo "FAIL .lyu ohne Quelle: angenommen"; FAIL=1
+elif grep -q "aus einer .lyu ohne Quelle" "$TMP/n.log"; then echo "PASS .lyu ohne Quelle weist fehlende Argumente ab"
+else echo "FAIL .lyu ohne Quelle: $(grep -m1 -i error "$TMP/n.log")"; FAIL=1; fi
+
 [ "$FAIL" = 0 ] && echo "ALL PASS" && exit 0; exit 1
