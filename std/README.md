@@ -1338,7 +1338,7 @@ Buffer utilities for efficient byte processing.
 URL parser and builder for web applications.
 
 ### Parsing
-- `Parse(url: pchar): int64` - Parse URL (returns handle)
+- `Parse(url, result: pchar, resultLen: int64): int64` - scheme at `result+0`, host at `result+URL_PARSE_HOST`, port (int64) at `result+URL_PARSE_PORT`; `result` needs `URL_PARSE_SIZE` (520) bytes, otherwise returns 0 and writes nothing
 - `GetScheme(url: pchar): pchar` - Protocol (http, https, etc.)
 - `GetHost(url: pchar): pchar` - Domain
 - `GetPort(url: pchar): int64` - Port number
