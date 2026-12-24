@@ -231,8 +231,11 @@ und ohne Hook, Trap, die Ablage auf arm64, riscv64 (qemu), wasm32 (node) und lyx
   `cmpxchg` und lässt den Wert eines Behandlers stehen (x86-64). Der Test misst beide
   Fälle.
 
-  Offen: Liest der Behandler mitten in einem Schreibzugriff, zählt er eine Heilung, obwohl
-  keine Zelle verfälscht war. `MoveFehler()` ist ein gemeinsamer Zähler; der Rückgabewert
+  Während eines Schreibzugriffs steht hinter Kopie A eine Marke. Ein Behandler, der dann
+  liest oder `VerifyIntegrity()` ruft, heilt und zählt nicht
+  (`tests/tmr_zaehlung_unterbrechung_4044_test.sh`, x86-64).
+
+  Offen: `MoveFehler()` ist ein gemeinsamer Zähler; der Rückgabewert
   eines `move` zählt nur seine eigenen Abweichungen. Mehrere Threads, die dieselbe
   Variable gleichzeitig schreiben, sind nicht zugesichert. Auf arm64 und riscv64 ist
   keine Unterbrechung gemessen. Behandler aus `std.signals` kehren auf beiden Zielen

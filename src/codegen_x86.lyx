@@ -3116,6 +3116,11 @@ pub type Codegen = class {
     self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xD0);        // cmp rax,rdx
     self.cg_e8(0x0F); self.cg_e8(0x95); self.cg_e8(0xC2);        // setne dl
     self.cg_e8(0x41); self.cg_e8(0x08); self.cg_e8(0xD1);        // or r9b, dl
+    // #4044: mitten in einem Schreibzugriff nicht abweichend (er ersetzt alle Kopien).
+    self.cg_e8(0x8A); self.cg_tmrMemDisp(2, 1, viOff + 11);      // mov dl,[rip+m]
+    self.cg_e8(0x84); self.cg_e8(0xD2);                          // test dl,dl
+    self.cg_e8(0x74); self.cg_e8(0x03);                          // jz +3
+    self.cg_e8(0x45); self.cg_e8(0x31); self.cg_e8(0xC9);        // xor r9d,r9d
   }
 
   // Sweep ueber alle globalen @redundant-Variablen. Nur eine abweichende Variable (Wert
@@ -3283,6 +3288,41 @@ pub type Codegen = class {
     return peek64(self.globalVars + zi * 24 + CG_GLOBAL_OFF_DOFF);
   }
 
+  // #4044: Byte hinter Kopie A einer @redundant-Modulvariable (CRC: +8..+10), ungleich 0,
+  // solange ein Schreibzugriff laeuft. inc/dec sind je EIN Befehl, verschachtelte
+  // Schreibzugriffe eines Signalbehandlers heben sich auf. Gegenstueck: _redStore in ir_lower.
+  fn cg_emitTmrMarke(doff: int64, op: int64) {
+    self.cg_e8(0xFE); self.cg_tmrMemDisp(op, 1, doff + 11);      // op 0 = inc, 1 = dec byte [rip+m]
+  }
+
+  // Heilen (rax nach loc) und Zaehlen nur ausserhalb eines Schreibzugriffs: ein Behandler,
+  // der mitten darin liest, sieht alte und neue Kopien nebeneinander. Das ist keine
+  // Verfaelschung, und eine zurueckgeschriebene alte Kopie saehe danach wie eine aus.
+  fn cg_emitTmrHeil(isG: int64, loc: int64, doff: int64, zdoff: int64) {
+    var j: int64 := 0 - 1;
+    if (isG != 0) {
+      self.cg_e8(0x44); self.cg_e8(0x8A); self.cg_tmrMemDisp(3, 1, doff + 11);   // mov r11b,[rip+m]
+      self.cg_e8(0x45); self.cg_e8(0x84); self.cg_e8(0xDB);      // test r11b,r11b
+      self.cg_e8(0x75); j := self.codeLen; self.cg_e8(0);        // jnz dahinter
+    }
+    self.cg_tmrStQ(0, isG, loc);
+    self.cg_emitTmrZaehlen(zdoff);
+    if (j >= 0) { cg_patchRel8(self.code, j, self.codeLen); }
+  }
+
+  fn cg_emitTmrZaehlenG(zdoff: int64, doff: int64) {
+    if (zdoff < 0) { return; }
+    self.cg_e8(0x44); self.cg_e8(0x8A); self.cg_tmrMemDisp(3, 1, doff + 11);   // mov r11b,[rip+m]
+    self.cg_e8(0x45); self.cg_e8(0x84); self.cg_e8(0xDB);        // test r11b,r11b
+    self.cg_e8(0x75); var j: int64 := self.codeLen; self.cg_e8(0);   // jnz ueber das Zaehlen
+    self.cg_emitTmrZaehlen(zdoff);
+    cg_patchRel8(self.code, j, self.codeLen);
+  }
+
+  fn cg_emitTmrZaehlenOrt(isG: int64, zdoff: int64, base: int64) {
+    if (isG != 0) { self.cg_emitTmrZaehlenG(zdoff, base); } else { self.cg_emitTmrZaehlen(zdoff); }
+  }
+
   // #2914: eine Heilung zaehlen, gesaettigt bei int64-Maximum (`jo` laesst den
   // alten Wert stehen). Nur im Heilzweig, nie im Normalpfad. Benutzt r11; rax
   // (der Mehrheitswert) bleibt unberuehrt.
@@ -3320,27 +3360,15 @@ pub type Codegen = class {
     self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC8);   // cmp rax,rcx
     self.cg_e8(0x74); jAC := self.codeLen; self.cg_e8(0);    // je a_eq_c
     self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xD0);   // mov rax,rdx
-    // mov [rip+A],rax   (Minderheit heilen)
-    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x05);
-    var hA: int64 := self.codeLen; self.cg_e32(0);
-    self.cg_addPatch(hA, doff, 0, CG_PATCH_STR);
-    self.cg_emitTmrZaehlen(zdoff);
+    self.cg_emitTmrHeil(1, doff, doff, zdoff);   // Minderheit heilen
     self.cg_e8(0xEB); jD := self.codeLen; self.cg_e8(0);    // jmp done
     cg_patchRel8(self.code, jAB, self.codeLen);             // a_eq_b:
     self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC8);   // cmp rax,rcx
     self.cg_e8(0x74); jE := self.codeLen; self.cg_e8(0);     // je done
-    // mov [rip+C],rax
-    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x05);
-    var hC: int64 := self.codeLen; self.cg_e32(0);
-    self.cg_addPatch(hC, doff + 2 * CG_TMR_STRIDE, 0, CG_PATCH_STR);
-    self.cg_emitTmrZaehlen(zdoff);
+    self.cg_emitTmrHeil(1, doff + 2 * CG_TMR_STRIDE, doff, zdoff);   // Minderheit heilen
     self.cg_e8(0xEB); jF := self.codeLen; self.cg_e8(0);    // jmp done
     cg_patchRel8(self.code, jAC, self.codeLen);             // a_eq_c:
-    // mov [rip+B],rax
-    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x05);
-    var hB: int64 := self.codeLen; self.cg_e32(0);
-    self.cg_addPatch(hB, doff + CG_TMR_STRIDE, 0, CG_PATCH_STR);
-    self.cg_emitTmrZaehlen(zdoff);
+    self.cg_emitTmrHeil(1, doff + CG_TMR_STRIDE, doff, zdoff);   // Minderheit heilen
     // done
     cg_patchRel8(self.code, jD, self.codeLen);
     cg_patchRel8(self.code, jE, self.codeLen);
@@ -3420,10 +3448,14 @@ pub type Codegen = class {
   fn cg_emitGlobalWrite(name: pchar, nlen: int64, doff: int64) {
     if (self.cg_isGlobalRedundant(self.cg_findGlobalIdx(name, nlen)) != 0) {
       self.cg_emitTmrVorheilen(doff);                             // #4044
-      if (self.tmrPruefbits != 0) { self.cg_emitTmrWriteCrc(1, doff, CG_TMR_STRIDE, doff + 8); self.tmrWriteTriple += 1; return; }   // #2922
-      self.cg_storeRaxGlobal(doff);
-      self.cg_storeRaxGlobal(doff + CG_TMR_STRIDE);
-      self.cg_storeRaxGlobal(doff + 2 * CG_TMR_STRIDE);
+      self.cg_emitTmrMarke(doff, 0);
+      if (self.tmrPruefbits != 0) { self.cg_emitTmrWriteCrc(1, doff, CG_TMR_STRIDE, doff + 8); }   // #2922
+      else {
+        self.cg_storeRaxGlobal(doff);
+        self.cg_storeRaxGlobal(doff + CG_TMR_STRIDE);
+        self.cg_storeRaxGlobal(doff + 2 * CG_TMR_STRIDE);
+      }
+      self.cg_emitTmrMarke(doff, 1);
       self.tmrWriteTriple += 1;
       return;
     }
@@ -3668,7 +3700,7 @@ pub type Codegen = class {
     self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xF8);                      // mov rax,rdi
     self.cg_e8(0x5F);                                                          // pop rdi
     if (k != 0) { self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC4); self.cg_e8(0x08); }   // add rsp,8
-    if (zdoff >= 0) { self.cg_emitTmrZaehlen(zdoff); }
+    self.cg_emitTmrZaehlenOrt(isG, zdoff, base);
     return self.cg_tmrJmp32();
   }
 
@@ -3732,19 +3764,16 @@ pub type Codegen = class {
     self.cg_tmrPatch32(jAB, self.codeLen);
     self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC8);                      // cmp rax,rcx
     var jGleich: int64 := self.cg_tmrJcc32(0x84);
-    self.cg_tmrStQ(0, isG, base + 2 * stride);
-    if (zdoff >= 0) { self.cg_emitTmrZaehlen(zdoff); }
+    self.cg_emitTmrHeil(isG, base + 2 * stride, base, zdoff);
     var jCrc4: int64 := self.cg_tmrJmp32();
     // A==C, B verschieden: rax=A bleibt, B heilen
     self.cg_tmrPatch32(jAC, self.codeLen);
-    self.cg_tmrStQ(0, isG, base + stride);
-    if (zdoff >= 0) { self.cg_emitTmrZaehlen(zdoff); }
+    self.cg_emitTmrHeil(isG, base + stride, base, zdoff);
     var jCrc5: int64 := self.cg_tmrJmp32();
     // B==C, A verschieden: rax=B
     self.cg_tmrPatch32(jBC, self.codeLen);
     self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xD0);                      // mov rax,rdx
-    self.cg_tmrStQ(0, isG, base);
-    if (zdoff >= 0) { self.cg_emitTmrZaehlen(zdoff); }
+    self.cg_emitTmrHeil(isG, base, base, zdoff);
     // CRC-Bytes: nur falsche schreiben, und nur solange A noch den gewaehlten Wert traegt
     var st: int64 := self.codeLen;
     self.cg_tmrPatch32(jCrc, st); self.cg_tmrPatch32(jCrc2, st); self.cg_tmrPatch32(jCrc3, st);
