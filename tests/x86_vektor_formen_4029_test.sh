@@ -35,6 +35,12 @@ for t in ("int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint6
 for t in ("int16", "uint16"):
     formen["%smul" % t] = ("", t, F("c[i] := a[i] * b[i];"))
 
+# Ziel == Quelle (in place)
+formen["f32inpl"] = ("", "f32", "for i := n - 1 downto 0 do { %sc[i] := c[i] + a[i]; }")
+formen["f64inpl"] = ("", "f64", "var i: int64 := 0; while (i < n) { %sc[i] := a[i] * c[i] + d[i]; i := i + 3; }")
+formen["intinpl"] = ("", "int32", F("c[i] := c[i] + a[i];"))
+# `i > MaxInt` laeuft nie; der Zuschlag der Schranke darf nicht ueberlaufen
+formen["wmax"]    = ("", "f64", "var i: int64 := n - 1; while (i > 9223372036854775807) { %sc[i] := a[i] + b[i]; i := i - 1; }")
 out = "import std.io;\n"
 main = []
 for name, (ann, t, loop) in formen.items():
@@ -97,7 +103,7 @@ import sys
 z = open(sys.argv[1]).read().split("\n")
 z = [l for l in z if l]
 print(" ".join(sorted({z[i].split()[0] for i in range(0, len(z) - 1, 2) if z[i] != z[i+1]})), len(z))' "$T/x.txt")"
-  [ $rc = 0 ] && [ "$abw" = " 4510" ] && ok "Werte: 55 Formen x 41 Laengen bitgleich zur skalaren Fassung" || no "Werte" "rc=$rc $abw"
+  [ $rc = 0 ] && [ "$abw" = " 4838" ] && ok "Werte: 59 Formen x 41 Laengen bitgleich zur skalaren Fassung" || no "Werte" "rc=$rc $abw"
 else no "uebersetzt nicht" "$(grep -v '^ ' "$T/c.log" | tail -5)"; fi
 
 if "$LYXC" --std-path="$ROOT" -O2 --emit=obj "$T/e.lyx" -o "$T/e.o" > /dev/null 2>&1; then

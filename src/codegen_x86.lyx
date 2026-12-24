@@ -36072,7 +36072,7 @@ pub type Codegen = class {
     var e: int64 := self.cg_kfSuch(nm, nl);
     if (e < 0) { return; }
     var bekannt: int64 := 0;
-    if (ausdruck >= 0 && peek64(e + 32) == 1 && self.cg_fnName(nm, nl, 2) == 0) {
+    if (ausdruck >= 0 && peek64(e + 32) == 1 && self.cg_fnName(nm, nl, 2) == 0 && self.anTmr == 0) {
       self.konstLok := 1;
       bekannt := self.cg_foldConstRoh(ausdruck);
       self.konstLok := 0;
@@ -36147,13 +36147,21 @@ pub type Codegen = class {
       }
       return 0;
     }
-    if (k == CGN_VAR_DECL) { self.cg_kfSetze(self.cg_nsval(n), self.cg_nslen(n), self.cg_nc1(n)); return 0; }
+    // Ein Ausdruck kann selbst zuweisen (match-Arm mit Block): erst vergessen.
+    if (k == CGN_VAR_DECL) {
+      self.cg_kfToete(self.cg_nc1(n));
+      self.cg_kfSetze(self.cg_nsval(n), self.cg_nslen(n), self.cg_nc1(n));
+      return 0;
+    }
     if (k == CGN_ASSIGN) {
+      self.cg_kfToete(self.cg_nc0(n));
+      self.cg_kfToete(self.cg_nc1(n));
       var z: int64 := self.cg_nc0(n);
       if (z >= 0 && self.cg_nkind(z) == CGN_IDENT) { self.cg_kfSetze(self.cg_nsval(z), self.cg_nslen(z), self.cg_nc1(n)); }
       return 0;
     }
     if (k == CGN_IF) {
+      self.cg_kfToete(self.cg_nc0(n));
       self.konstLok := 1;
       var fest: int64 := self.cg_foldConstRoh(self.cg_nc0(n));
       self.konstLok := 0;
@@ -36375,7 +36383,8 @@ pub type Codegen = class {
           fertig := 1;
         }
       }
-      if (fertig == 0 && k != CGN_AT_DIRECTIVE) {
+      // Closure/innere fn haben einen eigenen Rahmen.
+      if (fertig == 0 && k != CGN_AT_DIRECTIVE && k != CGN_CLOSURE && k != CGN_FUNC_DECL) {
         self.cg_licmLauf(self.cg_nc0(c), cond, body, xn, xl);
         self.cg_licmLauf(self.cg_nc1(c), cond, body, xn, xl);
         self.cg_licmLauf(self.cg_nc2(c), cond, body, xn, xl);
@@ -37694,168 +37703,220 @@ pub type Codegen = class {
     while (vkI < StrLen(vkHex)) { self.cg_e8(vlibmByte(vkHex, vkI)); vkI := vkI + 2; }
   }
 
-  // #3866/#3811/#4029: zwei Elemente je Runde ueber einen Stapelpuffer, in der
-  // REIHENFOLGE DER SCHLEIFE (i und i+d; d < 0 = downto). Traegt: dichte f32-Felder,
-  // step/downto und f32 a*b+c ohne FMA. Alles rechnet in f64 wie die skalare
-  // Fassung (f32 weiten, am Ende einmal verengen), darum bitgleich; nur die
-  // Summen ordnen um (@fp_reassoc, hier 2 Bahnen).
-  // Vor jeder Runde wird neu geprueft: weniger als zwei Elemente, i < 0 oder
-  // Ueberlappung -> raus, den Rest macht die unveraenderte skalare Schleife.
+  // #3866/#3811/#4029: zwei Elemente je Runde in der REIHENFOLGE DER SCHLEIFE
+  // (i und i+d; d < 0 = downto). Traegt step/downto, f32 a*b+c ohne FMA und die
+  // Kerne auf f32-Feldern. Alles rechnet in f64 wie die skalare Fassung (f32
+  // weiten, am Ende einmal verengen), darum bitgleich; nur die Summen ordnen um
+  // (@fp_reassoc, hier 2 Bahnen). Zu wenig Elemente, i < 0 oder Ueberlappung ->
+  // raus, den Rest macht die unveraenderte skalare Schleife.
   fn cg_vfStreuEmit(kasten: int64) {
-    var op: int64 := peek64(kasten + 96);        // Kern (vlibm), 0 = keiner
-    var zwei: int64 := (op >= 6) as int64;
-    var arr: int64 := peek64(kasten + 112);
-    var breite: int64 := peek64(kasten + 40);
-    var bop: int64 := peek64(kasten + 48);
-    var op2: int64 := peek64(kasten + 88);
-    var iOff: int64 := peek64(kasten + 32);
+    if (peek64(kasten + 96) != 0) { self.cg_vfStreuKern(kasten); }
+    else { self.cg_vfStreuOp(kasten); }
+  }
+
+  // r10 = Schranke, r9 = i, r8 = i+d; Ausstieg, wenn kein ganzes Paar mehr da ist.
+  // Die Flickstellen kommen nach raus[nr..]; Ergebnis ist das neue nr.
+  fn cg_vfStreuKopf(kasten: int64, raus: int64, nr: int64): int64 {
     var d: int64 := peek64(kasten + 136);
-    var aOff: int64 := peek64(kasten);
-    var bOff: int64 := peek64(kasten + 8);
-    var cOff: int64 := peek64(kasten + 16);
-    var dOff: int64 := peek64(kasten + 24);
-    var wa: int64 := 8;
-    var wb: int64 := 8;
-    var wc: int64 := 8;
-    var wd: int64 := 8;
-    if (op != 0) {
-      // Kern: die Breite steht je Feld in den Array-Bits.
-      if ((arr & 16) != 0) { wa := 4; }
-      if ((arr & 32) != 0) { wb := 4; }
-      if ((arr & 64) != 0) { wc := 4; }
-    } else {
-      wa := breite; wb := breite; wc := breite; wd := breite;
-    }
-    var summe: int64 := (cOff == 0) as int64;
-    var raus: int64 := alloc(64);
-    var nr: int64 := 0;
-    var ende: int64 := 0;
-    // -0.0 ist das neutrale Element: auch ein Vorlauf ohne Runde laesst s unveraendert.
-    if (summe != 0) {
-      self.cg_vfRR(1, 0x76, 3, 3);                                                 // pcmpeqd xmm3, xmm3
-      self.cg_e8(0x66); self.cg_e8(0x0F); self.cg_e8(0x73); self.cg_e8(0xF3); self.cg_e8(0x3F);  // psllq xmm3, 63
-    }
-    var top: int64 := self.codeLen;
     self.cg_vfLadeN(kasten);
+    // #4029: `i > n` mit n = MaxInt liefe ueber und hiesse abwaerts "immer weiter".
+    if (d < 0 && peek64(kasten + 128) != 0) {
+      self.cg_e8(0x0F); self.cg_e8(0x80); poke64(raus + nr * 8, self.codeLen); nr += 1; self.cg_e32(0);   // jo raus
+    }
     self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xC2);                          // mov r10, rax
-    self.cg_loadRax(iOff);
+    self.cg_loadRax(peek64(kasten + 32));
     self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xC1);                          // mov r9, rax
-    self.cg_e8(0x4D); self.cg_e8(0x8D); self.cg_e8(0x81); self.cg_e32(d);          // lea r8, [r9+d]
     self.cg_e8(0x4D); self.cg_e8(0x85); self.cg_e8(0xC9);                          // test r9, r9
     self.cg_e8(0x0F); self.cg_e8(0x88); poke64(raus + nr * 8, self.codeLen); nr += 1; self.cg_e32(0);
+    return nr;
+  }
+
+  fn cg_vfStreuPaar(d: int64, raus: int64, nr: int64): int64 {
+    self.cg_e8(0x4D); self.cg_e8(0x8D); self.cg_e8(0x81); self.cg_e32(d);          // lea r8, [r9+d]
     if (d < 0) {
       self.cg_e8(0x4D); self.cg_e8(0x85); self.cg_e8(0xC0);                        // test r8, r8
       self.cg_e8(0x0F); self.cg_e8(0x88); poke64(raus + nr * 8, self.codeLen); nr += 1; self.cg_e32(0);
     }
     self.cg_e8(0x4D); self.cg_e8(0x39); self.cg_e8(0xD0);                          // cmp r8, r10
     self.cg_e8(0x0F);
-    if (d > 0) { self.cg_e8(0x8D); } else { self.cg_e8(0x8C); }                    // jge / jl raus
+    if (d > 0) { self.cg_e8(0x8D); } else { self.cg_e8(0x8C); }                    // jge / jl
     poke64(raus + nr * 8, self.codeLen); nr += 1; self.cg_e32(0);
-    if (summe == 0) {
-      // r10 = Zahl der beruehrbaren Elemente ab 0: n (aufwaerts) bzw. i+1.
-      if (d < 0) { self.cg_e8(0x4D); self.cg_e8(0x8D); self.cg_e8(0x51); self.cg_e8(1); }   // lea r10, [r9+1]
-      poke64(raus + nr * 8, self.cg_vtDisjunkt(kasten, 0, arr & 1, wa, wc)); nr += 1;
-      if (bOff != 0) { poke64(raus + nr * 8, self.cg_vtDisjunkt(kasten, 8, arr & 2, wb, wc)); nr += 1; }
-      if (dOff != 0) { poke64(raus + nr * 8, self.cg_vtDisjunkt(kasten, 24, arr & 8, wd, wc)); nr += 1; }
+    return nr;
+  }
+
+  // Ueberlappung Ziel gegen jede Quelle. r9 = i (bei d < 0 die obere Grenze).
+  fn cg_vfStreuGetrennt(kasten: int64, wa: int64, wb: int64, wc: int64, wd: int64, raus: int64, nr: int64): int64 {
+    var arr: int64 := peek64(kasten + 112);
+    // r10 = Zahl der beruehrbaren Elemente ab 0: n (aufwaerts) bzw. i+1.
+    if (peek64(kasten + 136) < 0) { self.cg_e8(0x4D); self.cg_e8(0x8D); self.cg_e8(0x51); self.cg_e8(1); }   // lea r10, [r9+1]
+    poke64(raus + nr * 8, self.cg_vtDisjunkt(kasten, 0, arr & 1, wa, wc)); nr += 1;
+    if (peek64(kasten + 8) != 0) { poke64(raus + nr * 8, self.cg_vtDisjunkt(kasten, 8, arr & 2, wb, wc)); nr += 1; }
+    if (peek64(kasten + 24) != 0) { poke64(raus + nr * 8, self.cg_vtDisjunkt(kasten, 24, arr & 8, wd, wc)); nr += 1; }
+    return nr;
+  }
+
+  fn cg_vfFlicken(raus: int64, von: int64, bis: int64) {
+    while (von < bis) {
+      var p: int64 := peek64(raus + von * 8);
+      poke32(self.code + p, self.codeLen - p - 4);
+      von += 1;
     }
+  }
+
+  // Ohne Kern und ohne Rumpfaufruf aendert die Schleife weder Basen noch
+  // Schranke: alles steht einmal davor, in Registern (rdi=a, rsi=b, rdx=c, rcx=d).
+  fn cg_vfStreuOp(kasten: int64) {
+    var breite: int64 := peek64(kasten + 40);
+    var bop: int64 := peek64(kasten + 48);
+    var op2: int64 := peek64(kasten + 88);
+    var d: int64 := peek64(kasten + 136);
+    var arr: int64 := peek64(kasten + 112);
+    var bOff: int64 := peek64(kasten + 8);
+    var cOff: int64 := peek64(kasten + 16);
+    var dOff: int64 := peek64(kasten + 24);
+    var summe: int64 := (cOff == 0) as int64;
+    var raus: int64 := alloc(64);
+    // -0.0 ist das neutrale Element: auch ein Vorlauf ohne Runde laesst s unveraendert.
+    if (summe != 0) {
+      self.cg_vfRR(1, 0x76, 3, 3);                                                 // pcmpeqd xmm3, xmm3
+      self.cg_e8(0x66); self.cg_e8(0x0F); self.cg_e8(0x73); self.cg_e8(0xF3); self.cg_e8(0x3F);  // psllq xmm3, 63
+    }
+    var nr: int64 := self.cg_vfStreuKopf(kasten, raus, 0);
+    if (summe == 0) {
+      nr := self.cg_vfStreuGetrennt(kasten, breite, breite, breite, breite, raus, nr);
+      self.cg_vfLadeN(kasten);
+      self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xC2);                        // mov r10, rax
+      self.cg_vfLadeBasis(cOff, arr & 4); self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC2);   // mov rdx, rax
+    }
+    self.cg_vfLadeBasis(peek64(kasten), arr & 1); self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC7);   // mov rdi, rax
+    if (bOff != 0) { self.cg_vfLadeBasis(bOff, arr & 2); self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC6); }   // mov rsi, rax
+    if (dOff != 0) { self.cg_vfLadeBasis(dOff, arr & 8); self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC1); }   // mov rcx, rax
+    var vor: int64 := nr;
+    var top: int64 := self.codeLen;
+    nr := self.cg_vfStreuPaar(d, raus, nr);
+    self.cg_vfSammeln(7, breite, 0);
+    if (bOff != 0) { self.cg_vfSammeln(6, breite, 1); }
+    if (dOff != 0) { self.cg_vfSammeln(1, breite, 2); }
+    if (summe != 0) {
+      if (bOff != 0) { self.cg_vfRR(1, 0x59, 0, 1); }                              // mulpd
+      self.cg_vfRR(1, 0x58, 3, 0);                                                 // addpd xmm3, xmm0
+    } else {
+      var opc: int64 := 0x58;
+      if (bop == CGT_MINUS) { opc := 0x5C; }
+      if (bop == CGT_STAR)  { opc := 0x59; }
+      if (bop == CGT_SLASH) { opc := 0x5E; }
+      self.cg_vfRR(1, opc, 0, 1);
+      if (op2 == CGT_PLUS)  { self.cg_vfRR(1, 0x58, 0, 2); }
+      if (op2 == CGT_MINUS) { self.cg_vfRR(1, 0x5C, 0, 2); }
+      self.cg_vfStreuen(2, breite);
+    }
+    self.cg_e8(0x49); self.cg_e8(0x81); self.cg_e8(0xC1); self.cg_e32(2 * d);      // add r9, 2d
+    self.cg_e8(0xE9); self.cg_e32(top - self.codeLen - 4);                         // jmp top
+    self.cg_vfFlicken(raus, vor, nr);
+    self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0xC8);                          // mov rax, r9
+    self.cg_storeRax(peek64(kasten + 32));
+    self.cg_vfFlicken(raus, 0, vor);
+    free(raus, 64);
+    if (summe != 0) { self.cg_vfSummeAb(peek64(kasten + 80)); }
+    if (self.cpDecAktiv != 0) {
+      if (summe != 0) { self._cpDecAdd("VF_APPLIED_SUM"c, 1); }
+      else { self._cpDecAdd("VECTOR_APPLIED_ALIAS_CHECKED_AT_RUNTIME"c, 1); }
+    }
+  }
+
+  // vlibm-Kern ueber einen Stapelpuffer. Je Runde wird neu geprueft, weil ein
+  // Sonderfall im Paar ein Element mit dem Rumpf der Schleife rechnet.
+  fn cg_vfStreuKern(kasten: int64) {
+    var op: int64 := peek64(kasten + 96);
+    var zwei: int64 := (op >= 6) as int64;
+    var arr: int64 := peek64(kasten + 112);
+    var iOff: int64 := peek64(kasten + 32);
+    var d: int64 := peek64(kasten + 136);
+    // Die Breite steht je Feld in den Array-Bits.
+    var wa: int64 := 8;
+    var wb: int64 := 8;
+    var wc: int64 := 8;
+    if ((arr & 16) != 0) { wa := 4; }
+    if ((arr & 32) != 0) { wb := 4; }
+    if ((arr & 64) != 0) { wc := 4; }
+    var raus: int64 := alloc(64);
+    var top: int64 := self.codeLen;
+    var nr: int64 := self.cg_vfStreuKopf(kasten, raus, 0);
+    nr := self.cg_vfStreuPaar(d, raus, nr);
+    nr := self.cg_vfStreuGetrennt(kasten, wa, wb, wc, 8, raus, nr);
     self.cg_e8(0x4D); self.cg_e8(0x8D); self.cg_e8(0x81); self.cg_e32(d);          // lea r8, [r9+d] (Disjunkt aendert r8)
     self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xEC); self.cg_e8(48);          // sub rsp, 48
-    var j5: int64 := 0 - 1;
-    if (op != 0) {
-      self.cg_vfSammeln(aOff, arr & 1, wa, 0);
-      self.cg_e8(0x66); self.cg_e8(0x0F); self.cg_e8(0x11); self.cg_e8(0x04); self.cg_e8(0x24);   // movupd [rsp], xmm0
-      if (zwei != 0) {
-        self.cg_vfSammeln(bOff, arr & 2, wb, 0);
-        self.cg_e8(0x66); self.cg_e8(0x0F); self.cg_e8(0x11); self.cg_e8(0x44); self.cg_e8(0x24); self.cg_e8(16);   // movupd [rsp+16], xmm0
-      }
-      self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xE7);                        // mov rdi, rsp
-      if (zwei != 0) {
-        self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x74); self.cg_e8(0x24); self.cg_e8(16);   // lea rsi, [rsp+16]
-        self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x54); self.cg_e8(0x24); self.cg_e8(32);   // lea rdx, [rsp+32]
-        self.cg_e8(0xB9); self.cg_e32(2);                                          // mov ecx, 2
-      } else {
-        self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x74); self.cg_e8(0x24); self.cg_e8(32);   // lea rsi, [rsp+32]
-        self.cg_e8(0xBA); self.cg_e32(2);                                          // mov edx, 2
-        self.cg_e8(0xB9); self.cg_e32(op - 1);                                     // mov ecx, 0 sin / 1 cos
-      }
-      self.cg_vtKern(op);
-      self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);                        // test rax, rax
-      self.cg_e8(0x0F); self.cg_e8(0x84);                                          // jz sonder
-      j5 := self.codeLen; self.cg_e32(0);
-      self.cg_e8(0x4D); self.cg_e8(0x8D); self.cg_e8(0x81); self.cg_e32(d);        // lea r8, [r9+d] (Kern aendert r8)
-      self.cg_e8(0x66); self.cg_e8(0x0F); self.cg_e8(0x10); self.cg_e8(0x44); self.cg_e8(0x24); self.cg_e8(32);   // movupd xmm0, [rsp+32]
+    self.cg_vfLadeBasis(peek64(kasten), arr & 1);
+    self.cg_vfSammeln(0, wa, 0);
+    self.cg_e8(0x66); self.cg_e8(0x0F); self.cg_e8(0x11); self.cg_e8(0x04); self.cg_e8(0x24);   // movupd [rsp], xmm0
+    if (zwei != 0) {
+      self.cg_vfLadeBasis(peek64(kasten + 8), arr & 2);
+      self.cg_vfSammeln(0, wb, 0);
+      self.cg_e8(0x66); self.cg_e8(0x0F); self.cg_e8(0x11); self.cg_e8(0x44); self.cg_e8(0x24); self.cg_e8(16);   // movupd [rsp+16], xmm0
+    }
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xE7);                          // mov rdi, rsp
+    if (zwei != 0) {
+      self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x74); self.cg_e8(0x24); self.cg_e8(16);   // lea rsi, [rsp+16]
+      self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x54); self.cg_e8(0x24); self.cg_e8(32);   // lea rdx, [rsp+32]
+      self.cg_e8(0xB9); self.cg_e32(2);                                            // mov ecx, 2
     } else {
-      self.cg_vfSammeln(aOff, arr & 1, wa, 0);
-      if (bOff != 0) { self.cg_vfSammeln(bOff, arr & 2, wb, 1); }
-      if (dOff != 0) { self.cg_vfSammeln(dOff, arr & 8, wd, 2); }
-      if (summe != 0) {
-        if (bOff != 0) { self.cg_vfRR(1, 0x59, 0, 1); }                            // mulpd
-        self.cg_vfRR(1, 0x58, 3, 0);                                               // addpd xmm3, xmm0
-      } else {
-        var opc: int64 := 0x58;
-        if (bop == CGT_MINUS) { opc := 0x5C; }
-        if (bop == CGT_STAR)  { opc := 0x59; }
-        if (bop == CGT_SLASH) { opc := 0x5E; }
-        self.cg_vfRR(1, opc, 0, 1);
-        if (op2 == CGT_PLUS)  { self.cg_vfRR(1, 0x58, 0, 2); }
-        if (op2 == CGT_MINUS) { self.cg_vfRR(1, 0x5C, 0, 2); }
-      }
+      self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x74); self.cg_e8(0x24); self.cg_e8(32);   // lea rsi, [rsp+32]
+      self.cg_e8(0xBA); self.cg_e32(2);                                            // mov edx, 2
+      self.cg_e8(0xB9); self.cg_e32(op - 1);                                       // mov ecx, 0 sin / 1 cos
     }
-    if (summe == 0) {
-      self.cg_vfLadeBasis(cOff, arr & 4);
-      if (wc == 4) {
-        self.cg_vfRR(1, 0x5A, 0, 0);                                               // cvtpd2ps xmm0, xmm0
-        self.cg_e8(0xF3); self.cg_e8(0x42); self.cg_e8(0x0F); self.cg_e8(0x11); self.cg_e8(0x04); self.cg_e8(0x88);  // movss [rax+r9*4], xmm0
-        self.cg_e8(0x0F); self.cg_e8(0xC6); self.cg_e8(0xC0); self.cg_e8(1);       // shufps xmm0, xmm0, 1
-        self.cg_e8(0xF3); self.cg_e8(0x42); self.cg_e8(0x0F); self.cg_e8(0x11); self.cg_e8(0x04); self.cg_e8(0x80);  // movss [rax+r8*4], xmm0
-      } else {
-        self.cg_e8(0xF2); self.cg_e8(0x42); self.cg_e8(0x0F); self.cg_e8(0x11); self.cg_e8(0x04); self.cg_e8(0xC8);  // movsd [rax+r9*8], xmm0
-        self.cg_e8(0x66); self.cg_e8(0x42); self.cg_e8(0x0F); self.cg_e8(0x17); self.cg_e8(0x04); self.cg_e8(0xC0);  // movhpd [rax+r8*8], xmm0
-      }
-    }
+    self.cg_vtKern(op);
+    self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);                          // test rax, rax
+    self.cg_e8(0x0F); self.cg_e8(0x84);                                            // jz sonder
+    var j5: int64 := self.codeLen; self.cg_e32(0);
+    self.cg_e8(0x4D); self.cg_e8(0x8D); self.cg_e8(0x81); self.cg_e32(d);          // lea r8, [r9+d] (Kern aendert r8)
+    self.cg_e8(0x66); self.cg_e8(0x0F); self.cg_e8(0x10); self.cg_e8(0x44); self.cg_e8(0x24); self.cg_e8(32);   // movupd xmm0, [rsp+32]
+    self.cg_vfLadeBasis(peek64(kasten + 16), arr & 4);
+    self.cg_vfStreuen(0, wc);
     self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC4); self.cg_e8(48);          // add rsp, 48
     self.cg_e8(0x49); self.cg_e8(0x81); self.cg_e8(0xC1); self.cg_e32(2 * d);      // add r9, 2d
     self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0xC8);                          // mov rax, r9
     self.cg_storeRax(iOff);
     self.cg_e8(0xE9); self.cg_e32(top - self.codeLen - 4);                         // jmp top
-    if (j5 >= 0) {
-      // Sonderfall im Paar: ein Element mit dem Rumpf, dann von vorn.
-      poke32(self.code + j5, self.codeLen - j5 - 4);
-      self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC4); self.cg_e8(48);        // add rsp, 48
-      self.cg_genBlock(peek64(kasten + 104));
-      if (peek64(kasten + 120) != 0) {   // for: der Schritt steht nicht im Rumpf
-        self.cg_loadRax(iOff);
-        self.cg_e8(0x48); self.cg_e8(0x05); self.cg_e32(d);                        // add rax, d
-        self.cg_storeRax(iOff);
-      }
-      self.cg_e8(0xE9); self.cg_e32(top - self.codeLen - 4);                       // jmp top
+    // Sonderfall im Paar: ein Element mit dem Rumpf, dann von vorn.
+    poke32(self.code + j5, self.codeLen - j5 - 4);
+    self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC4); self.cg_e8(48);          // add rsp, 48
+    self.cg_genBlock(peek64(kasten + 104));
+    if (peek64(kasten + 120) != 0) {   // for: der Schritt steht nicht im Rumpf
+      self.cg_loadRax(iOff);
+      self.cg_e8(0x48); self.cg_e8(0x05); self.cg_e32(d);                          // add rax, d
+      self.cg_storeRax(iOff);
     }
-    while (ende < nr) {
-      var p: int64 := peek64(raus + ende * 8);
-      poke32(self.code + p, self.codeLen - p - 4);
-      ende += 1;
-    }
+    self.cg_e8(0xE9); self.cg_e32(top - self.codeLen - 4);                         // jmp top
+    self.cg_vfFlicken(raus, 0, nr);
     free(raus, 64);
-    if (summe != 0) { self.cg_vfSummeAb(peek64(kasten + 80)); }
-    if (self.cpDecAktiv != 0) {
-      if (op != 0) { self._cpDecAdd("VT_APPLIED"c, 1); }
-      else if (summe != 0) { self._cpDecAdd("VF_APPLIED_SUM"c, 1); }
-      else { self._cpDecAdd("VECTOR_APPLIED_ALIAS_CHECKED_AT_RUNTIME"c, 1); }
-    }
+    if (self.cpDecAktiv != 0) { self._cpDecAdd("VT_APPLIED"c, 1); }
   }
 
-  // Elemente r9 und r8 eines Feldes als zwei f64 nach xmm<reg> (xmm7 als Kratzer).
-  fn cg_vfSammeln(off: int64, isArr: int64, w: int64, reg: int64) {
-    self.cg_vfLadeBasis(off, isArr);
+  // Elemente r9 und r8 ab Register basis (0 rax, 1 rcx, 2 rdx, 6 rsi, 7 rdi)
+  // als zwei f64 nach xmm<reg> (xmm7 als Kratzer).
+  fn cg_vfSammeln(basis: int64, w: int64, reg: int64) {
     var m: int64 := 0x04 | (reg << 3);
     if (w == 4) {
-      self.cg_e8(0xF3); self.cg_e8(0x42); self.cg_e8(0x0F); self.cg_e8(0x10); self.cg_e8(m); self.cg_e8(0x88);   // movss xmm, [rax+r9*4]
-      self.cg_e8(0xF3); self.cg_e8(0x42); self.cg_e8(0x0F); self.cg_e8(0x10); self.cg_e8(0x3C); self.cg_e8(0x80);   // movss xmm7, [rax+r8*4]
+      self.cg_e8(0xF3); self.cg_e8(0x42); self.cg_e8(0x0F); self.cg_e8(0x10); self.cg_e8(m); self.cg_e8(0x88 | basis);   // movss xmm, [b+r9*4]
+      self.cg_e8(0xF3); self.cg_e8(0x42); self.cg_e8(0x0F); self.cg_e8(0x10); self.cg_e8(0x3C); self.cg_e8(0x80 | basis);   // movss xmm7, [b+r8*4]
       self.cg_vfRR(0, 0x14, reg, 7);                                               // unpcklps
       self.cg_vfRR(0, 0x5A, reg, reg);                                             // cvtps2pd
     } else {
-      self.cg_e8(0xF2); self.cg_e8(0x42); self.cg_e8(0x0F); self.cg_e8(0x10); self.cg_e8(m); self.cg_e8(0xC8);   // movsd xmm, [rax+r9*8]
-      self.cg_e8(0x66); self.cg_e8(0x42); self.cg_e8(0x0F); self.cg_e8(0x16); self.cg_e8(m); self.cg_e8(0xC0);   // movhpd xmm, [rax+r8*8]
+      self.cg_e8(0xF2); self.cg_e8(0x42); self.cg_e8(0x0F); self.cg_e8(0x10); self.cg_e8(m); self.cg_e8(0xC8 | basis);   // movsd xmm, [b+r9*8]
+      self.cg_e8(0x66); self.cg_e8(0x42); self.cg_e8(0x0F); self.cg_e8(0x16); self.cg_e8(m); self.cg_e8(0xC0 | basis);   // movhpd xmm, [b+r8*8]
+    }
+  }
+
+  // xmm0 (zwei f64) nach Element r9 und r8 ab Register basis; w = 4 verengt.
+  fn cg_vfStreuen(basis: int64, w: int64) {
+    if (w == 4) {
+      self.cg_vfRR(1, 0x5A, 0, 0);                                                 // cvtpd2ps xmm0, xmm0
+      self.cg_e8(0xF3); self.cg_e8(0x42); self.cg_e8(0x0F); self.cg_e8(0x11); self.cg_e8(0x04); self.cg_e8(0x88 | basis);  // movss [b+r9*4], xmm0
+      self.cg_e8(0x0F); self.cg_e8(0xC6); self.cg_e8(0xC0); self.cg_e8(1);         // shufps xmm0, xmm0, 1
+      self.cg_e8(0xF3); self.cg_e8(0x42); self.cg_e8(0x0F); self.cg_e8(0x11); self.cg_e8(0x04); self.cg_e8(0x80 | basis);  // movss [b+r8*4], xmm0
+    } else {
+      self.cg_e8(0xF2); self.cg_e8(0x42); self.cg_e8(0x0F); self.cg_e8(0x11); self.cg_e8(0x04); self.cg_e8(0xC8 | basis);  // movsd [b+r9*8], xmm0
+      self.cg_e8(0x66); self.cg_e8(0x42); self.cg_e8(0x0F); self.cg_e8(0x17); self.cg_e8(0x04); self.cg_e8(0xC0 | basis);  // movhpd [b+r8*8], xmm0
     }
   }
 

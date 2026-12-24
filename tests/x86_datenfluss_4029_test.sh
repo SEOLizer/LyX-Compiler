@@ -124,12 +124,20 @@ fn offen_param(x: int64, m: int64): int64 {
   if (q == 1) { return x + 1; }
   return x * 1000;
 }
+fn offen_matcharm(x: int64): int64 {
+  var m: int64 := 1;
+  var q: int64 := match x { case 1 => { m := 2; 5 } case _ => 7 };
+  var r: int64 := 0;
+  if (m == 1) { r := x + q; } else { r := x * 1000; }
+  return r;
+}
 fn main(): int64 {
   var h: int64 := 0; var x: int64 := 0;
   while (x < 9) {
     h := h * 31 + fest_neu(x) + fest_beide(x) * 3 + fest_ausstieg(x) * 5 + fest_toter_zweig(x) * 7 + fest_im_rumpf(x) * 11 + fest_verbund(x) * 13;
     h := h * 31 + offen_zweig(x) + offen_schleife(x) * 3 + offen_nach_schleife(x) * 5 + offen_for(x) * 7 + offen_match(x) * 11;
     h := h * 31 + offen_defer_hilf(x) + offen_adr(x) * 3 + offen_name(x) * 5 + offen_schatten(x) * 7 + offen_param(x, x - 4) * 11;
+    h := h * 31 + offen_matcharm(x);
     x := x + 1;
   }
   PrintInt(h); PrintLn();
@@ -150,7 +158,7 @@ tausend() { rumpf "$1" | grep -cE '0x3e8'; }
 for f in fest_neu fest_beide fest_ausstieg fest_toter_zweig fest_im_rumpf fest_verbund; do
   [ "$(rumpf $f | wc -l)" -gt 0 ] && [ "$(tausend $f)" = 0 ] && ok "$f: toter Zweig weg" || no "$f" "Zweig noch da ($(tausend $f))"
 done
-for f in offen_zweig offen_schleife offen_nach_schleife offen_for offen_match offen_defer_hilf offen_adr offen_name offen_schatten offen_param; do
+for f in offen_zweig offen_schleife offen_nach_schleife offen_for offen_match offen_defer_hilf offen_adr offen_name offen_schatten offen_param offen_matcharm; do
   [ "$(tausend $f)" -gt 0 ] && ok "$f: beide Zweige bleiben" || no "$f" "Zweig weg"
 done
 echo "---- $PASS PASS, $FAIL FAIL"

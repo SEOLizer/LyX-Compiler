@@ -126,6 +126,15 @@ fn schmal(n: int64, a: int64, b: int64): int64 {
   for i := 0 to n do { s := s + p * q + w * w * p; }
   return s;
 }
+// Literalrechnung in einer Closure im Schleifenrumpf gehoert in DEREN Rahmen.
+fn abschluss(n: int64): int64 {
+  var s: f64 := 0.0;
+  for i := 0 to n do {
+    var f: fn(int64): f64 := fn(x: int64): f64 { var y: f64 := 2.0 * 3.0 + 1.0; return y; };
+    s := s + f(i);
+  }
+  return (s * 10.0) as int64;
+}
 fn schatten(x: int64): int64 {
   var m: int64 := 1;
   var r: int64 := 0;
@@ -150,7 +159,7 @@ fn main(): int64 {
         h := h * 31 + inv(n, a, b) + var_(n, a, b) * 3 + zeig(n, a, b) * 5 + teil(n, a) * 7;
         h := h * 31 + tvar(n, a, 0 - 3) + (u(n, a as uint64, b as uint64) as int64);
         h := h * 31 + fuer(n, a, b) + geschachtelt(n % 8, a, b);
-        h := h * 31 + aussen(n % 9, a, b) + (hoch(n % 9, a) as int64) * 3 + gleit(n % 9, a, b) * 5 + schmal(n % 9, a, b) * 7;
+        h := h * 31 + aussen(n % 9, a, b) + (hoch(n % 9, a) as int64) * 3 + gleit(n % 9, a, b) * 5 + schmal(n % 9, a, b) * 7 + abschluss(n % 9);
         z := z + 1;
       }
       y := y + 1;
