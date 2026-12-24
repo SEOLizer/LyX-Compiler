@@ -1107,6 +1107,7 @@ pub type Codegen = class {
   externData:      int64;
   externDataCount: int64;
   externDataCap:   int64;
+  roSchutz:        int64;   // #4021: 1 = Linux-Programm, ro-Regionen per mprotect schuetzbar
   objMode:         int64;   // WSP-07: 1 = ET_REL-Objekt (--emit=obj); extern "asm" nur hier erlaubt
   // #1389: 1 = freistehendes Ziel (--target=lyxos-kernel). Unter dem erzeugten
   // Code laeuft KEIN Linux; jeder `syscall` trifft ins Leere. Betrifft die
@@ -4423,6 +4424,45 @@ pub type Codegen = class {
     }
   }
 
+  // #4021: den Block der Region anlegen (einmal). Eine ro-Region belegt ganze Seiten,
+  // sonst traefe der Schreibschutz die Nachbarn.
+  fn cg_regionAnlegen(ri: int64) {
+    if (SpBase(ri) >= 0) { return; }
+    while ((self.dataLen & 4095) != 0) { self.cg_edata(0); }
+    var n: int64 := SpGroesse(ri);
+    if (SpSchreibgeschuetzt(ri) != 0) { n := (n + 4095) / 4096 * 4096; }
+    SpSetBase(ri, self.cg_reserveData(n));
+  }
+
+  // #4021: mprotect(PROT_READ) fuer jede ro-Region, am Anfang von main VOR Proxy,
+  // Landlock und seccomp (der Filter liesse mprotect nicht durch). Die Werte stehen
+  // schon im Abbild. Scheitert der Aufruf, bricht das Programm ab.
+  fn cg_emitRoSchutz() {
+    if (self.roSchutz == 0 || spAktiv == 0) { return; }
+    var ri: int64 := 0;
+    while (ri < spAnz) {
+      if (SpSchreibgeschuetzt(ri) != 0) {
+        self.cg_regionAnlegen(ri);
+        self.cg_emitLeaRdiData(SpBase(ri));
+        self.cg_e8(0xBE); self.cg_e32((SpGroesse(ri) + 4095) / 4096 * 4096);   // mov esi, laenge
+        self.cg_e8(0xBA); self.cg_e32(1);                                      // mov edx, PROT_READ
+        self.cg_e8(0xB8); self.cg_e32(10);                                     // mov eax, mprotect
+        self.cg_e8(0x0F); self.cg_e8(0x05);                                    // syscall
+        self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);                  // test rax,rax
+        var jOk: int64 := self.cg_tmrJcc32(0x84);
+        var msg: pchar := "lyxc: ro-Region: mprotect fehlgeschlagen\n"c;
+        var msgOff: int64 := self.dataLen;
+        var i: int64 := 0;
+        while (peek8(msg + i) != 0) { self.cg_edata(peek8(msg + i)); i += 1; }
+        self.cg_edata(0);
+        self.cg_emitLeaRdiData(msgOff);
+        self.cg_emitPanicBody();
+        self.cg_tmrPatch32(jOk, self.codeLen);
+      }
+      ri += 1;
+    }
+  }
+
   // #2908: Platz fuer die Modulvariable cur in ihrer Region. Die Region wird beim ersten Mal
   // als zusammenhaengender Block der Profilgroesse im Datenbereich angelegt, auf eine Seite
   // ausgerichtet (der Datenbereich beginnt auf einer Seitengrenze, also stimmt
@@ -4443,11 +4483,17 @@ pub type Codegen = class {
     }
     var bytes: int64 := SP_SLOT_BYTES;
     if ((self.cg_nival(cur) & 4) != 0) { bytes := 8 + 2 * CG_TMR_STRIDE; }
-    if (SpBase(ri) < 0) {
-      while ((self.dataLen & 4095) != 0) { self.cg_edata(0); }
-      var rb: int64 := self.cg_reserveData(SpGroesse(ri));
-      SpSetBase(ri, rb);
+    if (SpSchreibgeschuetzt(ri) != 0) {
+      // #4021: ohne Seitenschutz waere `ro` nur die sema-Pruefung -- laut abweisen; der
+      // Wert muss im Abbild stehen (Laufzeit-Anfangswerte weist cg_miVormerkenBlk ab).
+      if (self.roSchutz == 0) {
+        EPrintStr("error: region: Variablen in ro-Regionen brauchen ein Linux-Programm (nicht --shared, --emit=obj, macOS, Windows, Kernel), Variable '"c);
+        sys_write(2, self.cg_nsval(cur) as int64, self.cg_nslen(cur));
+        EPrintStrLn("' (#4021)"c);
+        exit(1);
+      }
     }
+    self.cg_regionAnlegen(ri);
     var off: int64 := SpCgBelegen(ri, bytes);
     if (off < 0) {
       EPrintStr("error: region: kein Platz mehr in der Region, Variable '"c);
@@ -42214,6 +42260,7 @@ pub type Codegen = class {
     if fnlen == 4 {
       if StrCharAt(fname, 0) == 109 && StrCharAt(fname, 1) == 97 &&
          StrCharAt(fname, 2) == 105 && StrCharAt(fname, 3) == 110 {
+        self.cg_emitRoSchutz();     // #4021: vor jedem Filter
         self.cg_emitCompatWarn();   // WP-25.2: Laufzeit-Warnung wenn Compat-Modus (noop sonst)
         if self.lcbsEnabled != 0 {
           // #2945: Die Grenzen der drei Installationsbloecke werden hier
@@ -50658,6 +50705,16 @@ pub type Codegen = class {
   }
 
   fn cg_miVormerkenBlk(decl: int64, blk: int64) {
+    // #4021: ein Laufzeit-Anfangswert schriebe in die gesperrte ro-Seite.
+    if (spAktiv != 0 && self.cg_nkind(decl) == CGN_VAR_DECL && self.cg_nc2(decl) >= 0) {
+      var roR: int64 := SpFinde(self.cg_nsval(self.cg_nc2(decl)), self.cg_nslen(self.cg_nc2(decl)));
+      if (roR >= 0 && SpSchreibgeschuetzt(roR) != 0) {
+        EPrintStr("error: region: eine Variable in einer ro-Region braucht einen konstanten Anfangswert, Variable '"c);
+        sys_write(2, self.cg_nsval(decl) as int64, self.cg_nslen(decl));
+        EPrintStrLn("' (#4021)"c);
+        exit(1);
+      }
+    }
     if (self.miMainFertig != 0 && self.miMainRuft == 0 && self.sharedLib == 0) {
       // main ist schon erzeugt und ruft die Anfangswerte nicht: das geht nur,
       // wenn die Unit erst HINTER main eingelesen wird. Laut, statt den Wert

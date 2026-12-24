@@ -83,7 +83,11 @@ Alle Prüfungen laufen in sema (`_srPruefen`) und damit vor dem Codegen.
 |---|---|
 | `region` ohne Zielprofil | `region: ohne Zielprofil mit Speicherregionen` |
 | Region nicht im Profil | `region: unbekannte Region im Zielprofil` |
-| Region `ro` | `region: die Region ist schreibgeschuetzt (ro)` |
+| Zuweisung an eine Variable in einer `ro`-Region | `region: die Region ist schreibgeschuetzt (ro), Zuweisung abgewiesen` |
+| `ro`-Variable ohne konstanten Anfangswert | `region: eine Variable in einer ro-Region braucht einen konstanten Anfangswert` |
+| `@redundant` in einer `ro`-Region | `region: @redundant in einer ro-Region geht nicht` |
+| `ro`-Variable bei `--shared`, `--emit=obj`, macOS, Windows, Kernel | `region: Variablen in ro-Regionen brauchen ein Linux-Programm` |
+| `move` in eine `ro`-Region | `move: die Region des Ziels ist schreibgeschuetzt (ro)` |
 | Typ kein Ganzzahltyp, `bool`, `f64`, `f32`; auch Array | `region: nur ganzzahlige Typen, bool, f64 und f32` |
 | Region voll | `region: kein Platz mehr in der Region` |
 | `region` an lokaler Variable | `region: nur an Modulvariablen zulaessig` |
@@ -97,7 +101,6 @@ Alle Prüfungen laufen in sema (`_srPruefen`) und damit vor dem Codegen.
 | `@q` auf die Quelle | `move: die Quelle wird mit @ angesprochen` |
 | Quelle nach dem move oder in `defer`/Abschluss genannt | `move: die Quelle ist nach dem move ungueltig (moved-out)` |
 | anderes Ziel (arm-cm, Windows-ARM64 und weitere) | `region und move sind auf diesem Ziel nicht umgesetzt` |
-| `@redundant` in einer Region auf lyxos, wasm32 | `@redundant ist auf diesem Ziel nicht umgesetzt` |
 | `--tmr-sweep=schleife` mit `@redundant` in einer Region, arm64 und riscv64 | `--tmr-sweep=schleife prueft auf diesem Ziel keine @redundant-Modulvariablen` |
 | mehr als 64 `@redundant`-Variablen in Regionen und auf Modulebene zusammen, arm64 und riscv64 | `zu viele @redundant-Variablen in Regionen und auf Modulebene` |
 
@@ -113,14 +116,21 @@ nullgefüllten Block der Profilgröße im Datenbereich an, auf eine Seite
 ausgerichtet. Variablen belegen Platz in Deklarationsreihenfolge. Daher gilt
 `Adresse & 0xFFF == Offset in der Region`; der Test misst das (`g`: 0, `t`: 8).
 Eine Variable ohne `region` liegt außerhalb. Die Region wird **nicht** in einen
-eigenen Abschnitt gelegt und nicht mit `mprotect` geschützt: `ro` ist eine
-Prüfung des Compilers, kein MMU-Schutz.
+eigenen Abschnitt gelegt.
+
+**`ro` (#4021).** Eine `ro`-Region nimmt globale Skalare mit konstantem
+Anfangswert auf (Literal, `con`, Rechnung daraus). Der Wert steht im Abbild.
+Jede Zuweisung ist ein Compilerfehler, auch aus einer anderen Unit. Ein
+Linux-Programm für x86-64 schützt die Region beim Start zusätzlich mit
+`mprotect` (vor dem seccomp-Filter): Ein `poke64` über die Adresse bricht mit
+SIGSEGV ab. Die Region belegt dafür ganze Seiten. Auf den IR-Zielen ist `ro`
+nur die Prüfung des Compilers, kein MMU-Schutz.
 
 **IR-Ziele (#3879).** `ir_lower` legt je Region einen Block der Profilgröße in den
 Modulvariablen an, ab einer Seitengrenze; es gibt je Region genau einen Block, auch
 über Units hinweg. Die Reihenfolge der Variablen verschiedener Units in der Region
 ist nicht zugesichert. Auf arm64 und riscv64 gibt es dort auch `@redundant`
-(drei Zellen im Abstand 4096, derselbe Voter wie bei lokalen Variablen). Die Grenze
+(drei Zellen im Abstand 4096, derselbe Voter wie bei lokalen Variablen), ebenso auf lyxos und wasm32 (#4021). Die Grenze
 je Region ist dort 1048576 Byte. Auf lyxos beginnt der Datenblock nicht auf einer
 Seite: Dort gelten nur die Abstände, nicht `Adresse & 0xFFF`. Eine Region in einer
 `.lyu` wird auf diesen Zielen abgewiesen.
@@ -177,8 +187,9 @@ zulässt.
 | Punkt | Stand |
 |---|---|
 | LF-01 Verschieben in Region | erledigt für Modulvariablen; x86-64, arm64, riscv64, lyxos, wasm32 |
+| `ro` | erledigt für globale Skalare mit konstantem Anfangswert (#4021) |
 | LF-02 `@redundant` nachträglich | bestand: `tmr_upgrade` (#2909) |
-| LF-03 kombiniert | erledigt auf x86-64, arm64, riscv64: Ziel mit `region` und `@redundant`, `move` schreibt alle Kopien |
+| LF-03 kombiniert | erledigt auf x86-64, arm64, riscv64, lyxos, wasm32: Ziel mit `region` und `@redundant`, `move` schreibt alle Kopien |
 | LF-04 Quelle ungültig | erledigt für Parameter, Lokale und zulässige Modulvariablen |
 | LF-05 Mismatch-Verhalten | erledigt für `move`: Zähler, Handler oder Trap |
 | LF-06 Typ-/Attributanpassung | teilweise: gleicher skalarer Typ wird verlangt; kein neues Typattribut |
@@ -202,8 +213,6 @@ und ohne Hook, Trap, die Ablage auf arm64, riscv64 (qemu), wasm32 (node) und lyx
   Zeilen 746–764), xtensa über einen Literal-Pool. Lösungsweg: zuerst 4-Byte-Zellen
   und `int64` in Paaren für die Regionsablage, dann eine Basis je Region in der
   Adressrechnung. Auf Linux wäre `base=` nur mit `MAP_FIXED` ehrlich.
-- **`@redundant` in einer Region auf lyxos und wasm32:** Diese Ziele haben gar kein
-  `@redundant`, auch nicht für lokale Variablen (#1141).
 - **Lokale Variablen in einer Region:** Rekursion bräuchte je Region einen Stapel zur
   Laufzeit und eine zweite Adressform für jeden Zugriff auf eine Lokale. Allein
   `src/codegen_x86.lyx` hat 74 Aufrufe von `cg_findLocalIdx`.
@@ -211,10 +220,7 @@ und ohne Hook, Trap, die Ablage auf arm64, riscv64 (qemu), wasm32 (node) und lyx
   Hauptdurchlauf; die Region verlegt heute nur den 8-Byte-Platz. `src/codegen_x86.lyx`
   nennt `globalIsArray` an 29 Stellen, `src/ir_lower.lyx` braucht dieselbe
   Verlegung.
-- **MMU-Schutz für `ro`:** In einer `ro`-Region liegt heute nie eine Variable; ein
-  Schutz hätte nichts zu schützen. **Offene Entscheidung:** Darf `ro` Variablen mit
-  festem Anfangswert aufnehmen? Dann folgen Schreibverbot in sema und `mprotect`
-  beim Start.
+- **MMU-Schutz für `ro` auf den IR-Zielen:** Dort fehlt ein `mprotect` beim Start.
 - **LNF-04, Unterbrechung (#4022):** Auf x86-64 überlebt der Schreibzugriff eines
   Signalbehandlers die Unterbrechung eines Schreibens, Lesens oder Sweeps derselben
   `@redundant`-Modulvariable. Ein Lesen schreibt nur die abweichende Zelle. Ein Sweep fasst

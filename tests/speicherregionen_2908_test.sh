@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tests/speicherregionen_2908_test.sh -- Speicherregionen und `move x to g;` (#2908, LF-01, LF-03).
 # Geprueft wird die WIRKUNG am Erzeugnis, beide Seiten:
-#   (ro-Region: dort liegt keine Variable; `let` gibt es auf Modulebene nicht)
+#   (ro-Region: nur mit konstantem Anfangswert, siehe speicherregionen_ro_4021_test.sh)
 #   - Ablage: Adresse & 0xFFF der Variablen = von Hand gerechneter Offset in der Region
 #     (g: 0, t: 8 -- die TMR-Variable belegt danach 8200 Byte --, h in der Region KLEIN: 0);
 #     eine Variable ohne `region` liegt AUSSERHALB der Region (Abstand zur Regionsbasis);
@@ -16,7 +16,7 @@
 #     lyxos ueber den lokalen LBF-Lader (nur Ganzzahl, ohne Ausgabe); `handler=NAME`;
 #     move in Zweig/Schleife, Quelle global, f64/f32 -- je mit Gegenfall, der abgewiesen wird.
 # NICHT abgedeckt (Rest, siehe docs/speicherregionen-2908.md): feste Hardware-Adressen
-# (base=), @redundant in Regionen auf lyxos/wasm32, lokale Variablen/Aggregate in Regionen.
+# (base=), lokale Variablen/Aggregate in Regionen.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"
@@ -131,8 +131,8 @@ fn main(): int64 {
 }' "4"
 
 # Ablehnungen (Gegenform steht oben bzw. unten: dieselbe Quelle ohne den Fehler uebersetzt).
-nein abw.ro-region p.txt 'var r: int64 region ROM := 1;
-fn main(): int64 { return 0; }' "schreibgeschuetzt (ro)"
+nein abw.ro-region p.txt 'var r: int64 region ROM;
+fn main(): int64 { return 0; }' "konstanten Anfangswert"
 nein abw.region-voll p.txt 'var r: int64 region KLEIN := 1; @redundant var s: int64 region KLEIN := 2;
 fn main(): int64 { return 0; }' "kein Platz"
 lauf abw.region-passt p.txt "" 'import src.std.io;
@@ -397,6 +397,33 @@ for z in "linux env" "linux-arm64 ${QEMU_ARM64:-qemu-fehlt}" "linux-riscv64 ${QE
     [ "$got" = "$soll" ] && ok "ir.tmr.$1$m" || no "ir.tmr.$1$m" "got='$got' want='$soll' $(grep -h error "$TMP/tmr.err" | head -1)"
   done
 done
+# #4021: dasselbe auf wasm32 (node) und lyxos (LBF-Lader, Rueckgabewert 72+10+8=90; mit Hook 140).
+if [ -n "$NODE" ]; then
+  for m in "" --move-fault; do
+    f=0; b=77; [ -n "$m" ] && { f=1; b=76; }
+    "$LYXC" --std-path="$ROOT" --target=wasm32 --speicherprofil="$TMP/p.txt" $m "$TMP/tmr.lyx" -o "$TMP/tmr" >"$TMP/tmr.err" 2>&1
+    got="$("$NODE" "$TMP/wirt.mjs" "$TMP/tmr" main 2>/dev/null)"; soll="2 8 77 $b 77 $f 77 77 9 1 0 "
+    [ "$got" = "$soll" ] && ok "ir.tmr.wasm32$m" || no "ir.tmr.wasm32$m" "got='$got' want='$soll'"
+  done
+fi
+printf 'var g: int64 region SRAM := 1;
+@redundant var t: int64 region SRAM := 2;
+fn lok(): int64 { @redundant var k: int64 := 10; poke64(@k, 99); return k; }
+fn main(): int64 {
+  var s: int64 := t;
+  var y: int64 := 70; move y to t;
+  s := s + MoveFehler() * 50;
+  poke64(@t + 4096, 5);
+  s := s + t;
+  if (peek64(@t + 4096) != 70) { return 1; }
+  return s + lok() + (@t - @g);
+}\n' > "$TMP/lx.lyx"
+for m in "" --move-fault; do
+  soll=90; [ -n "$m" ] && soll=140
+  "$LYXC" --std-path="$ROOT" --target=lyxos --speicherprofil="$TMP/p.txt" $m "$TMP/lx.lyx" -o "$TMP/lx.lbf" >"$TMP/lx.err" 2>&1
+  ( ulimit -c 0; timeout 20 "$TMP/lr" >/dev/null 2>&1 ) 2>/dev/null; rc=$?
+  [ "$rc" = "$soll" ] && ok "ir.tmr.lyxos$m" || no "ir.tmr.lyxos$m" "rc=$rc want $soll"
+done
 
 # EIN Block je Region auch ueber Units: Abstand unter 4096, und die Belegung zaehlt gemeinsam.
 printf 'unit ra2908;\nvar u: int64 region KLEIN := 5;\npub fn wo(): int64 { return @u; }\n' > "$TMP/ra2908.lyx"
@@ -417,7 +444,7 @@ unit_nein() {
   else grep -q -- "$4" "$TMP/m4.err" && ok "$1" || no "$1" "keine Meldung '$4': $(grep -h error "$TMP/m4.err" | head -1)"; fi
 }
 unit_nein unit.quelle-nach-move 'var g: int64 region SRAM := 1;' 'var x: int64 := 2; move x to g; return x;' "nach dem move ungueltig"
-unit_nein unit.ro 'var g: int64 region ROM := 3;' 'return g;' "schreibgeschuetzt (ro)"
+unit_nein unit.ro 'var g: int64 region ROM := 3;' 'g := 1; return g;' "schreibgeschuetzt (ro)"
 unit_nein unit.array 'var g: [4]int64 region SRAM;' 'return 0;' "nur ganzzahlige Typen"
 unit_nein unit.typ 'var g: int32 region SRAM := 1;' 'var x: int64 := 2; move x to g; return g;' "denselben ausdruecklich"
 
@@ -433,8 +460,6 @@ fn main(): int64 { return g; }' "auf diesem Ziel nicht umgesetzt"
 printf 'unit ru2908;\nvar u: int64 region SRAM := 5;\npub fn hole(): int64 { return u; }\n' > "$TMP/ru2908.lyx"
 abg ir.arm-cm-import-abgewiesen arm_cm 'import ru2908;
 fn main(): int64 { return hole(); }' "auf diesem Ziel nicht umgesetzt"
-abg ir.redundant-wasm32 wasm32 '@redundant var t: int64 region SRAM := 1;
-fn main(): int64 { return 0; }' "@redundant ist auf diesem Ziel nicht umgesetzt"
 
 echo "speicherregionen_2908: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" = 0 ]
