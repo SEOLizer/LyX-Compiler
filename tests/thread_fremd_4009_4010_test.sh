@@ -12,6 +12,7 @@ cd "$(dirname "$0")/.."
 LYXC="${LYXC:-./lyxc}"
 LYXC_ROH="$(realpath "$LYXC")"   # fuer die Laeufe aus einem anderen Verzeichnis
 _g="tests/lib/lyxc_guard.sh"; [ -f "$_g" ] && . "$_g"   # #1294
+. tests/lib/qemu.sh
 
 PASS=0; FAIL=0
 ok()  { echo "PASS $1"; PASS=$((PASS+1)); }
@@ -236,10 +237,10 @@ pruefe() {
   for ziel in x86_64 arm64 riscv64; do
     q=""; z=""
     case "$ziel" in
-      arm64)   command -v qemu-aarch64 >/dev/null && [ -d /usr/aarch64-linux-gnu ] || { echo "SKIP $n $ziel"; continue; }
-               q="qemu-aarch64 -L /usr/aarch64-linux-gnu"; z="--target=arm64" ;;
-      riscv64) command -v qemu-riscv64 >/dev/null && [ -d /usr/riscv64-linux-gnu ] || { echo "SKIP $n $ziel"; continue; }
-               q="qemu-riscv64 -L /usr/riscv64-linux-gnu"; z="--target=riscv64" ;;
+      arm64)   [ -n "$QEMU_ARM64" ] && [ -d /usr/aarch64-linux-gnu ] || { echo "SKIP $n $ziel"; continue; }
+               q="$QEMU_ARM64 -L /usr/aarch64-linux-gnu"; z="--target=arm64" ;;
+      riscv64) [ -n "$QEMU_RISCV64" ] && [ -d /usr/riscv64-linux-gnu ] || { echo "SKIP $n $ziel"; continue; }
+               q="$QEMU_RISCV64 -L /usr/riscv64-linux-gnu"; z="--target=riscv64" ;;
     esac
     # seccomp (@capabilities) gibt es nur auf x86-64
     case "$n" in cap*) [ "$ziel" = x86_64 ] || continue ;; esac
@@ -288,10 +289,10 @@ else echo "SKIP shared (gcc fehlt)"; fi
 for ziel in x86_64 arm64 riscv64; do
   q=""; z="--with-objcode"
   case "$ziel" in
-    arm64)   command -v qemu-aarch64 >/dev/null && [ -d /usr/aarch64-linux-gnu ] || { echo "SKIP lyu $ziel"; continue; }
-             q="qemu-aarch64 -L /usr/aarch64-linux-gnu"; z="--target=arm64" ;;
-    riscv64) command -v qemu-riscv64 >/dev/null && [ -d /usr/riscv64-linux-gnu ] || { echo "SKIP lyu $ziel"; continue; }
-             q="qemu-riscv64 -L /usr/riscv64-linux-gnu"; z="--target=riscv64" ;;
+    arm64)   [ -n "$QEMU_ARM64" ] && [ -d /usr/aarch64-linux-gnu ] || { echo "SKIP lyu $ziel"; continue; }
+             q="$QEMU_ARM64 -L /usr/aarch64-linux-gnu"; z="--target=arm64" ;;
+    riscv64) [ -n "$QEMU_RISCV64" ] && [ -d /usr/riscv64-linux-gnu ] || { echo "SKIP lyu $ziel"; continue; }
+             q="$QEMU_RISCV64 -L /usr/riscv64-linux-gnu"; z="--target=riscv64" ;;
   esac
   d="$TMP/lyu-$ziel"; mkdir -p "$d"; cp -r std "$d/"; cp "$TMP/libc.lyx" "$TMP/statisch.lyx" "$TMP/leben.lyx" "$d/"
   lc="$LYXC_ROH"
