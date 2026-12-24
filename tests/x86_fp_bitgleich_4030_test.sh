@@ -4,7 +4,8 @@
 # die skalare Fassung, auch bei NaN-Nutzlasten, sNaN, Inf, -0.0 und Subnormalen
 # (Zeiger und Arrays, f64 und f32). Der Maschinencode ist NICHT derselbe, und die
 # Summen ordnen nur unter @fp_reassoc um. Dazu: die x86-64-Ziele Linux, win64 und
-# macosx64 tragen die gepackte Reduktion; arm64/riscv64 rechnen skalar (#2875).
+# macosx64 tragen die gepackte Reduktion. arm64/riscv64 gehen den IR-Weg, den
+# diese Erkennung nicht erreicht (#2875); das prueft dieser Test nicht.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$ROOT/tests/lib/lyxc_guard.sh"; . "$_g"
