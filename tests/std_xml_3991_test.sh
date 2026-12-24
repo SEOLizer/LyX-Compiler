@@ -12,11 +12,11 @@ fn V(s: pchar) { if (IsValid(s)) { PrintStr("t"); } else { PrintStr("f"); } }
 fn main(): int64 {
   V("<a\nx=\"1\"></a>"c); V("<a\tx=\"1\">t</a>"c); V("<a></a\n>"c); V("<a/><!-- c > d -->"c);
   V("<!DOCTYPE a [<!ELEMENT a EMPTY> <!-- ]> -->]><a/>"c); V("<a x=\"1\"></a>"c); V("<a x=\"1>2\"></a>"c);
-  V("<a><![CDATA[</b>]]></a>"c); V("<?xml version=\"1.0\"?><a/>"c);
+  V("<a><![CDATA[</b>]]></a>"c); V("<a x = \"b/>c\"></a>"c); V("<?xml version=\"1.0\"?><a/>"c);
   PrintStr(" ");
   V("<a><b></a></b>"c); V("<a>"c); V("<a/><b/>"c); V("<a/>x"c); V("<a></a x>"c); V("<a/><!-- c"c); V("<![CDATA[x]]><a/>"c); V("<!DOCTYPE a [<!ELEMENT a EMPTY>"c); V("x<a/>"c);
   PrintStr("\n"); return 0;
-}' "ttttttttt fffffffff"
+}' "tttttttttt fffffffff"
 
 aus "CountElements, XMLToArray, WriteElement" 'import std.alloc;
 import std.string;
