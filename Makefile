@@ -402,6 +402,7 @@ install-data:
 	@mkdir -p $(SHARE_DST)
 	cp share/pci.ids $(SHARE_DST)/pci.ids
 	cp share/pci.ids.LICENSE $(SHARE_DST)/pci.ids.LICENSE
+	cp std/brotli_dict.LICENSE $(SHARE_DST)/brotli_dict.LICENSE
 
 install-bin: lyxc
 	@echo "Installiere lyxc -> $(BIN_DST)/"
