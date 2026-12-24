@@ -160,7 +160,7 @@ meldet teilbereich-push "push/pop auf das durchlaufene Array" "$H var v: array<i
 meldet feld-neu "nicht neu zugewiesen" "$H for x in h.a { var q: array<int64>; h.a := q; } return 0; }"
 meldet fester-index "Basis oder Index" "$H var t: [2][2]int64; for x in t[i] { i := 1; } return 0; }"
 meldet map-wachsen "sonst kann die Map wachsen" "$H for k, v in h.m { h.m[9] := 1; } return 0; }"
-meldet fest-aus-aufruf "Ergebnis [N]T" "$H for x in mk() { } return 0; }"
+# `for x in mk()` mit Ergebnis [N]T geht seit #4016: tests/sammlung_import_4016_test.sh.
 meldet kein-array "Array vom Typ T[N]" "$H for x in i { } return 0; }"
 meldet unbekannt "undefined symbol 'nixda'" 'import b;
 fn main(): int64 { for x in nixda { } return 0; }'

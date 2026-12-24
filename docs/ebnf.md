@@ -1593,14 +1593,13 @@ MoveStmt            = "move" Ident "to" Ident [ ";" ] ;
    Modulvariable, Feld (`self.items`, `o.a.b`, auch geerbt), Element
    (`rows[i]`), Aufruf- oder Methodenergebnis, Teilbereich `a[lo..hi]` (ohne
    Ansicht-Kopie, Grenzen EINSCHLIESSLICH, beide beim Eintritt festgehalten).
-   Ihr Typ muss in DIESER Datei VOR der Schleife stehen (auch Typaliase und
-   Funktionsergebnisse). Aus importierten Units gehen nur blanke Namen: eine
-   `pub` Modulvariable (Array oder Map; eine importierte Map stuerzt auf
-   arm64/riscv64 noch beim Lesen ab, unabhaengig von der Schleife) und ein `pub` Array-Alias. Nicht
-   umgesetzt und gemeldet: Felder und Funktionsergebnisse importierter Typen,
-   Felder generischer Klassen, importierte mehrdimensionale Arrays, ein
-   Aufruf mit Ergebnis `[N]T`. Mehrdimensional `[N][M]T`: x ist eine Zeile
-   `[M]T` (Kopie); mehr als zwei Dimensionen gibt es nicht.
+   Ihr Typ steht in DIESER Datei VOR der Schleife oder -- seit #4016 -- in
+   einer importierten Unit (`pub`): Felder, Methoden- und Funktionsergebnisse
+   importierter Typen, Felder und Ergebnisse generischer Klassen, importierte
+   mehrdimensionale Arrays, Aufruf mit Ergebnis `[N]T`. Eine importierte Map
+   stuerzt auf arm64/riscv64 noch beim Lesen ab, unabhaengig von der Schleife.
+   Ist der Typ nicht bestimmbar, ist das ein Fehler. Mehrdimensional
+   `[N][M]T`: x ist eine Zeile `[M]T` (Kopie).
 
    EINMAL. Ein Aufruf in S laeuft genau einmal. Ein dynamisches Array aus Feld,
    Element oder Aufruf wird beim Eintritt als Verweis festgehalten. Ein festes
