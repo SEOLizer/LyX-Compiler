@@ -257,6 +257,19 @@ fn main(): int64 {
   I(b, 0, IRO_CONST_INT, 0, N, N, 5);
   P("divEinTeiler"c, tv.vergleiche(m, TV_P_TOT, "f"c, a, 5, b, 1));
 
+  // #4031: memset (216) ohne immFloat hat drei Argumente; die Aenderung des
+  // dritten muss auffallen
+  I(a, 0, IRO_CONST_INT, 30, N, N, 4096);
+  I(a, 1, IRO_CONST_INT, 31, N, N, 0);
+  I(a, 2, IRO_CONST_INT, 32, N, N, 8);
+  I(a, 3, IRO_CALL_BUILTIN, 20, 30, N, 216);
+  I(b, 0, IRO_CONST_INT, 30, N, N, 4096);
+  I(b, 1, IRO_CONST_INT, 31, N, N, 0);
+  I(b, 2, IRO_CONST_INT, 32, N, N, 16);
+  I(b, 3, IRO_CALL_BUILTIN, 20, 30, N, 216);
+  P("memsetGleich"c, tv.vergleiche(m, TV_P_CSE, "f"c, a, 4, a, 4));
+  P("memsetLaenge"c, tv.vergleiche(m, TV_P_CSE, "f"c, a, 4, b, 4));
+
   // 18-22: #3875 Builtin-Argumente. Arg-Slots 0 und 1 (Stelligkeit 2 = immFloat 3):
   // gleiche Id und Reihenfolge, aber geaendertes oder vertauschtes Argument.
   I(a, 0, IRO_CONST_INT, 0, N, N, 11);
@@ -350,6 +363,8 @@ else
   chk zweig 0 "Verzweigung gegen vorzeichenlosen Vergleich"
   chk zweigBewiesen 1 "ueber Spruenge bewiesen"
   chk divEinTeiler 1 "Abbruch bei genau einem Teiler wird gefunden"
+  chk memsetGleich 0 "memset hat eine Stelligkeit"
+  chk memsetLaenge 1 "und sein drittes Argument zaehlt"
   chk bltGleich 0 "gleiche Builtin-Argumente werden durchgelassen (#3875)"
   chk bltArgAnders 1 "geaendertes Builtin-Argument bei gleicher Id wird gemeldet (#3875)"
   chk bltArgTausch 1 "vertauschte Builtin-Argumente werden gemeldet (#3875)"
