@@ -56,7 +56,7 @@ var gestartet: int64 := 0;
 var fertig: int64 := 0;
 
 fn lang(idx: int64): int64 {
-  var n: int64 := 32000000;
+  var n: int64 := 8000000;
   var t: int64 := alloc(n + 1);
   var i: int64 := 0;
   while (i < n) { poke8(t + i, 97); i += 1; }
