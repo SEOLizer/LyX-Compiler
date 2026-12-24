@@ -65,6 +65,10 @@ poke poke.rw r 2
 
 nein zuweisung 'var a: int64 region ROM := 1;
 fn main(): int64 { a := 2; return a; }' "schreibgeschuetzt (ro), Zuweisung"
+nein zuweisung.asm-out 'var a: int64 region ROM := 1;
+fn main(): int64 { asm { "rdtsc" : out("rax", a) } return 0; }' "schreibgeschuetzt (ro)"
+nein zuweisung.inkrement 'var a: int64 region ROM := 1;
+fn main(): int64 { a++; return 0; }' "schreibgeschuetzt (ro)"
 nein zuweisung.verbund 'var a: int64 region ROM := 1;
 fn main(): int64 { a += 2; return a; }' "schreibgeschuetzt (ro)"
 nein zuweisung.innen 'var a: int64 region ROM := 1;
@@ -83,6 +87,13 @@ nein redundant '@redundant var a: int64 region ROM := 1;
 fn main(): int64 { return a; }' "@redundant in einer ro-Region"
 nein obj 'var a: int64 region ROM := 1;
 fn main(): int64 { return a; }' "brauchen ein Linux-Programm" --emit=obj
+
+# mprotect am Anfang von main darf argc/argv nicht zerstoeren.
+if bau argv linux 'var a: int64 region ROM := 1;
+fn main(argc: int64, argv: int64): int64 { return argc * 10 + a + (peek8(peek64(argv)) > 0) as int64; }'; then
+  "$TMP/argv" x y; rc=$?
+  [ $rc = 32 ] && ok argv || no argv "rc=$rc soll 32"
+else no argv "$(grep -h error "$TMP/argv.err" | head -1)"; fi
 
 # Filter: mprotect laeuft VOR seccomp, das Programm startet und liest.
 if bau caps linux 'import src.std.io;

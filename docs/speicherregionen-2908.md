@@ -101,7 +101,6 @@ Alle Prüfungen laufen in sema (`_srPruefen`) und damit vor dem Codegen.
 | `@q` auf die Quelle | `move: die Quelle wird mit @ angesprochen` |
 | Quelle nach dem move oder in `defer`/Abschluss genannt | `move: die Quelle ist nach dem move ungueltig (moved-out)` |
 | anderes Ziel (arm-cm, Windows-ARM64 und weitere) | `region und move sind auf diesem Ziel nicht umgesetzt` |
-| `--tmr-sweep=schleife` mit `@redundant` in einer Region, arm64 und riscv64 | `--tmr-sweep=schleife prueft auf diesem Ziel keine @redundant-Modulvariablen` |
 | mehr als 64 `@redundant`-Variablen in Regionen und auf Modulebene zusammen, arm64 und riscv64 | `zu viele @redundant-Variablen in Regionen und auf Modulebene` |
 
 Platzbedarf je Variable: 8 Byte; mit `@redundant` 8200 Byte (Zelle A plus zwei
@@ -199,7 +198,7 @@ zulässt.
 
 ## 8. Prüfung
 
-`tests/speicherregionen_2908_test.sh` (88 Fälle) misst am Erzeugnis: Offsets,
+`tests/speicherregionen_2908_test.sh` (92 Fälle); `tests/speicherregionen_ro_4021_test.sh` misst `ro` misst am Erzeugnis: Offsets,
 Abstand, drei Zellen, Überstimmen einer verfälschten Kopie, Zähler und Handler mit
 und ohne Hook, Trap, die Ablage auf arm64, riscv64 (qemu), wasm32 (node) und lyxos
 (lokaler LBF-Lader, nur Ganzzahl), jede Abweisung mit zulässiger Gegenform.
