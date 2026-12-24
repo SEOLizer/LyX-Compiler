@@ -23,6 +23,8 @@ for name, bit, h in [
     schreib(name + ".gut", m)
     m[bit // 8] ^= 1 << (bit % 8)
     schreib(name + ".kaputt", m)
+    if name == "seq_text1":   # reserviertes Bit im Modusbyte der Sequenzen
+        r = bytearray.fromhex(h); r[77] ^= 2; schreib("modus.kaputt", r)
 kopf = bytes.fromhex("28b52ffd0000")
 def block(p): return kopf + (1 | 2 << 1 | len(p) << 3).to_bytes(3, "little") + bytes(p)
 # keine Literale, 1 Sequenz, drei FSE-Tabellen -- und dann ist der Block zu Ende
