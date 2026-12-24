@@ -23,10 +23,12 @@ MINDEST=30
 
 # lauf ZIEL PROGRAMM [Schalter] -> $TMP/out, $TMP/err, rc
 lauf() {
-  local ziel="$1" emu=""; shift
-  [ "$ziel" = arm64 ] && emu="$QEMU_ARM64"
+  local ziel="$1" emu="" frist=20; shift
+  # arm64 = Interpreter unter qemu: 3563 (zwei ZlibCompress, seit #3995) braucht
+  # dort 22-30 s bei Last 6 auf 8 Kernen, nativ 2 s.
+  [ "$ziel" = arm64 ] && { emu="$QEMU_ARM64"; frist=90; }
   (cd "$TMP" && ulimit -c 0 && ulimit -v 4000000 && ulimit -f 20000 &&
-    exec timeout 20 $emu "$TMP/$ziel" "$@" </dev/null >"$TMP/out" 2>"$TMP/err") 2>/dev/null
+    exec timeout $frist $emu "$TMP/$ziel" "$@" </dev/null >"$TMP/out" 2>"$TMP/err") 2>/dev/null
 }
 
 for ziel in x86 arm64; do
