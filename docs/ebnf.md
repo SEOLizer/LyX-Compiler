@@ -1050,6 +1050,10 @@ TupleType           = "(" Type "," Type ")" ;
        btn.on_click := form.Handle;   // bindet form als self
        btn.on_click(rcv)
 
+   Gebunden wird die Methode, die `form.Handle(..)` an dieser Stelle riefe:
+   bei `virtual`/`override` und ueber einen Interface-Typ die des Objekts
+   (#4027; bis dahin band x86-64 die der statischen Klasse).
+
    Der Typ darf inline geschrieben werden (`var f: fn(int64): int64 := g;`) --
    als lokale Variable, als Parameter und als Feld. Bis 1.0.11B stuerzte der
    AUFRUF eines inline geschriebenen fn-Zeigers ab, weil der Aufrufpfad ihn nur
@@ -1081,8 +1085,9 @@ ClosureType         = "closure" "(" [ FnPtrParams ] ")" [ ":" Type ] ;
    Parameter eines Lambdas oder einer generischen Funktion, Methoden
    importierter Klassen, die Funktion selbst als Wert. Eine Methodenreferenz
    (`obj.Methode`) als closure-Wert -- Deklaration, Zuweisung, Feld, Element,
-   Argument, Rueckgabe -- bindet auf x86-64 virtuelle Methoden ueber die VMT des
-   Objekts; arm64/riscv64 nehmen nur nicht-virtuelle Methoden eigener Klassen (#3895).
+   Argument, Rueckgabe -- ruft die Methode wie `obj.Methode(..)`: virtuell, ueber
+   einen Interface-Typ, geerbt und importiert, auf x86-64, arm64 und riscv64
+   (#3895, #4027). LyxOS weist den closure-Wert ab.
 
    LEBENSDAUER: die Umgebung liegt auf dem Heap, sie ueberlebt die Funktion,
    die sie angelegt hat. Niemand gibt sie frei. EINFANGEN bleibt by value. *)
@@ -1504,8 +1509,9 @@ ParallelForStmt     = "parallel" "for" Ident ":=" Expr "to" Expr [ "do" ] Block 
    abgewiesen: Schreiben (`:=`, `+=`, `++`), `@`, `push`/`pop` auf ein
    aeusseres Local sowie `return`, `break`, `continue`, `throw`, die den Rumpf
    verlassen. Modulvariablen (ueber die atomic-Builtins) und Elemente/Felder sind geteilt.
-   Kein `downto`, kein `step`. std.rt traegt nur x86-64; anderswo bricht das
-   Programm mit Meldung ab. *)
+   Kein `downto`, kein `step`. Laeuft auf x86-64, arm64 und riscv64 (Linux,
+   #4027). Startet der Pool nicht (z. B. Cache-Zeilenlaenge weder ueber CPUID
+   noch ueber sysfs bestimmbar), bricht das Programm mit Meldung ab. *)
 
 ScopeStmt           = "scope" Ident Block ;
 SpawnStmt           = "spawn" Expr [ ";" ] ;
