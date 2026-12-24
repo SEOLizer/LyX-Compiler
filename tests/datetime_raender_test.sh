@@ -108,5 +108,112 @@ fn main(): int64 {
   return 0;
 }'
 
+# ── #3945 ─────────────────────────────────────────────────────────────────
+P="$KOPF"'
+fn iso(t: pchar): void { var r: int64 := alloc(8); var k: int64 := ParseIso(t, r); aus(k, peek64(r)); }
+fn rfc(t: pchar): void { var r: int64 := alloc(8); var k: int64 := ParseRfc2822(t, r); aus(k, peek64(r)); }
+fn flex(t: pchar): void { var r: int64 := alloc(8); var k: int64 := ParseFlexible(t, r); aus(k, peek64(r)); }
+fn dat(t: pchar): void { var a: int64 := alloc(8); var b: int64 := alloc(8); var c: int64 := alloc(8); aus(ParseDate(t, a, b, c), peek64(a) * 10000 + peek64(b) * 100 + peek64(c)); }
+fn zeit(t: pchar): void { var a: int64 := alloc(8); var b: int64 := alloc(8); var c: int64 := alloc(8); aus(ParseTime(t, a, b, c), peek64(a) * 10000 + peek64(b) * 100 + peek64(c)); }
+fn aus(k: int64, v: int64): void { if (k == 1) { z(v); } else { PrintStr("F\n"); } }'
+
+lauf "#3945: ParseIso mit Versatz, Kalender und Rest" \
+'1704110400
+1704103200
+1704130200
+1704103200
+1704110400
+1704110400
+F
+F
+F
+F
+F
+F
+F
+F
+20240101
+20240229
+F
+F
+F
+F
+123000
+F' "$P"'
+fn main(): int64 {
+  iso("2024-01-01T12:00:00Z"c);
+  iso("2024-01-01T12:00:00+02:00"c);
+  iso("2024-01-01T12:00:00-0530"c);
+  iso("2024-01-01T12:00:00.123456+02:00"c);
+  iso("2024-01-01T12:00:00"c);
+  iso("2024-01-01T12:00:00.5Z"c);
+  iso("2024-01-01T12:00:00garbage"c);
+  iso("2023-02-30T00:00:00Z"c);
+  iso("20x4-01-01T00:00:00Z"c);
+  iso("2024-0:-01T00:00:00Z"c);
+  iso("2024-01-01T00:00:-1Z"c);
+  iso("2024-01-01T12:00:00+2:00"c);
+  iso("2024-01-01T12:00:00+02:00x"c);
+  iso("2024-01-01T12:00:00."c);
+  dat("2024-01-01T10"c);
+  dat("2024-02-29"c);
+  dat("2023-02-30"c);
+  dat("2023-02-29"c);
+  dat("abcd-01-01"c);
+  dat("2024-01-011234"c);
+  zeit("12:30"c);
+  zeit("1x:30"c);
+  return 0;
+}'
+
+lauf "#3945: ParseRfc2822 und ParseFlexible" \
+'1705347000
+1705347000
+1705357800
+1705329000
+1705329000
+1705329000
+1705329000
+1704465000
+1705329000
+F
+F
+F
+F
+F
+F
+1723852800
+1723903200
+F
+F
+F
+F
+F' "$P"'
+fn main(): int64 {
+  rfc("Mon, 15 Jan 2024 14:30:00 -0500"c);
+  rfc("Mon, 15 Jan 2024 14:30:00 EST"c);
+  rfc("Mon, 15 Jan 2024 14:30:00 PST"c);
+  rfc("Mon, 15 Jan 2024 14:30:00 +0000"c);
+  rfc("Mon, 15 Jan 2024 14:30:00 GMT"c);
+  rfc("Mon, 15 Jan 2024 14:30:00 +0000 (UTC)"c);
+  rfc("Mon, 15 JAN 2024 14:30:00"c);
+  rfc("Fri, 5 Jan 2024 14:30:00 +0000"c);
+  rfc("Mon, 15 Jan 2024 14:30:00 UT"c);
+  rfc("Thu, 15 Fxx 2024 14:30:00 +0000"c);
+  rfc("Sat, 31 Feb 2024 14:30:00 +0000"c);
+  rfc("Mon, 15 Jan 2024 14:30:00 XYZ"c);
+  rfc("Mon, 15 Jan 2024 14:30:00 +00"c);
+  rfc("Mon, 15 Jan 2024 14:30:00 +0000 junk"c);
+  rfc("Mon, 1x Jan 2024 14:30:00 +0000"c);
+  flex("17.08.2024"c);
+  flex("17.08.2024 14:00"c);
+  flex("31.02.2024"c);
+  flex("17.08.2026 25:00"c);
+  flex("17.08.2026 1x:00"c);
+  flex("2023-02-30"c);
+  flex("2024-01-01T12:00:00garbage"c);
+  return 0;
+}'
+
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
