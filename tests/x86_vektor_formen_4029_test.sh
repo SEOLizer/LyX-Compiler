@@ -126,6 +126,49 @@ if "$LYXC" --std-path="$ROOT" -O2 --emit=obj "$T/e.lyx" -o "$T/e.o" > /dev/null 
   [ -z "$miss" ] && ok "Vektorbefehle in den erkannten Formen, keine in den Referenzen" || no "Befehle" "$miss"
 else no "obj" "uebersetzt nicht"; fi
 
+# Rohe Zeiger mit Teilueberlappung bei downto/step, und Raender der Zaehlung.
+# e_* (erkannt) gegen r_* (Fuellanweisung sperrt die Erkennung): gleiche Bytes.
+python3 -I - "$T/u.lyx" <<'PY'
+import sys
+def fn(name, kopf, rumpf, sperre):
+    return "fn %s(a: int64, b: int64, c: int64, d: int64, n: int64, m: int64) {\n  %s%s { %s }\n}\n" % (name, sperre, kopf, rumpf)
+A = "pokef64(c + i*8, peekf64(a + i*8) + peekf64(b + i*8));"
+M = "poke32f(c + i*4, peek32f(a + i*4) * peek32f(b + i*4) + peek32f(d + i*4));"
+F = "pokef64(c + i*8, peekf64(a + i*8) * peekf64(b + i*8) - peekf64(d + i*8));"
+forms = {
+ "down": ("var i: int64 := n - 1; ", "while (i >= 0)", A + " i := i - 1;"),
+ "step": ("var i: int64 := 0; ", "while (i < n)", F + " i := i + 3;"),
+ "fdn":  ("var i: int64 := n - 1; ", "while (i >= 0)", M + " i := i - 1;"),
+ "gtm":  ("var i: int64 := n - 1; ", "while (i > m)", A + " i := i - 1;"),
+ "gtk":  ("var i: int64 := n - 1; ", "while (i > m - 1)", A + " i := i - 1;"),
+ "hoch": ("var i: int64 := m; ", "while (i < n)", F + " i := i + 2;"),
+ "hfma": ("var i: int64 := m; ", "while (i < n)", M + " i := i + 1;"),
+}
+out = "import std.alloc;\nimport std.io;\n"
+for n, (vor, k, r) in forms.items():
+    out += fn("e_" + n, k, r, vor) + fn("r_" + n, k, r.replace(" i := i ", " var nix: int64 := 0; i := i "), vor)
+out += "fn neu(): int64 { var p: int64 := alloc(1024); var k: int64 := 0; while (k < 128) { pokef64(p + k*8, (k * 7 - 90) as f64 * 0.25); k := k + 1; } return p; }\n"
+out += "fn gleich(x: int64, y: int64): int64 { var k: int64 := 0; while (k < 128) { if (peek64(x + k*8) != peek64(y + k*8)) { return 0; } k := k + 1; } return 1; }\n"
+out += "fn main(): int64 {\n  var f: int64 := 0; var max: int64 := 9223372036854775807; var min: int64 := 0 - max - 1;\n"
+rufe = []
+for n in ("down", "step", "fdn"):
+    for ziel in (512, 8, 264, 776, 16, 4):
+        for nn in (0, 1, 2, 7, 20):
+            rufe.append((n, ziel, str(nn), "0"))
+rufe += [("gtm", 512, "20", "max"), ("gtk", 512, "20", "min"), ("gtk", 512, "20", "0"), ("gtm", 512, "20", "3"),
+         ("hoch", 512, "20", "max"), ("hoch", 512, "max", "max"), ("hfma", 512, "20", "max")]
+for n, ziel, nn, m in rufe:
+    e = "e_%s(x, x+256, x+%d, x+768, %s, %s)" % (n, ziel, nn, m)
+    r = "r_%s(y, y+256, y+%d, y+768, %s, %s)" % (n, ziel, nn, m)
+    out += '  { var x: int64 := neu(); var y: int64 := neu(); %s; %s; if (gleich(x, y) == 0) { f := f + 1; PrintStr("%s %d %s %s\\n"c); } }\n' % (e, r, n, ziel, nn, m)
+out += "  PrintInt(f); PrintLn(); return 0;\n}\n"
+open(sys.argv[1], "w").write(out)
+PY
+if "$LYXC" --std-path="$ROOT" -O2 "$T/u.lyx" -o "$T/u" > "$T/u.log" 2>&1; then
+  r="$("$T/u" 2>&1)"; rc=$?
+  [ $rc = 0 ] && [ "$r" = 0 ] && ok "Teilueberlappung und Zaehlraender wie skalar" || no "Ueberlappung/Rand" "rc=$rc $(echo "$r" | head -5 | tr '\n' ';')"
+else no "u.lyx" "uebersetzt nicht: $(head -3 "$T/u.log")"; fi
+
 # @redundant liest per Mehrheit: eine solche Schranke bleibt skalar.
 printf '%s\n' '@redundant var GN: int64 := 20;' 'var GB: [40]f64; var GC: [40]f64;' \
   'fn l(): void { var i: int64 := 0; while (i < GN) { GC[i] := GB[i] + GB[i]; i := i + 1; } }' 'fn main(): int64 { l(); return 0; }' > "$T/r.lyx"
