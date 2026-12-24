@@ -496,4 +496,18 @@ fn plain(x: f64): f64 { return x; }
 type C = class implements I { fn Ruf(x: F) {} };
 fn main(): int64 { var i: I := new C(); i.Ruf(plain); return 0; }' "nicht dieselben Einheiten"
 
+cat > "$TMP/u/fa.lyx" <<'EOT'
+unit u.fa;
+pub type F = fn(f64): f64;
+pub type St = struct { f: fn(f64): f64; };
+fn d(x: f64): f64 { return x + 0.5; }
+var g: F;
+fn q(f: F): f64 { return f(7); }
+pub fn p1(): f64 { return q(d); }
+pub fn p2(): f64 { g := d; return g(3); }
+pub fn p3(): f64 { var s: St; s.f := d; return s.f(4); }
+EOT
+wert "f64 ueber fn-Alias, Modulvariable und Feld im Rumpf einer Unit" "x86 arm64 riscv64" 'import u.fa;
+fn main(): int64 { PrintLn(p1()); PrintLn(p2()); PrintLn(p3()); return 0; }' "7.500000 3.500000 4.500000"
+
 [ "$FAIL" = 0 ] && echo "ALL PASS" && exit 0; exit 1
