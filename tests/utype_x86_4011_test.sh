@@ -114,6 +114,6 @@ laut "match mit int- und f64-Zweig" 'fn main(): int64 { var i: int64 := 2; var m
 laut "Funktion als Wert" 'fn d(x: M): M { return x; } fn main(): int64 { var f := d; return 0; }'
 laut "Typargument" 'fn id<T>(x: T): T { return x; } fn main(): int64 { var a: Km := 2; var m: M := id<Km>(a); return 0; }'
 laut "Closure-Parameter" 'fn main(): int64 { var f := fn(x: M): int64 { return 1; }; return 0; }'
-laut "Einheit durch Builtin verloren" 'fn main(): int64 { var a: Km := 2; var m: M := fAbs(a); return 0; }'
+laut "Einheit durch Builtin verloren" 'fn main(): int64 { var a: Km := 2; var m: M := peekf64(@a); return 0; }'
 
 [ "$FAIL" = 0 ] && echo "ALL PASS" && exit 0; exit 1

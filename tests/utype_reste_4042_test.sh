@@ -115,4 +115,10 @@ laut "importierter Alias in andere Dimension" 'import u.al;
 import u.am;
 fn main(): int64 { var a: K2 := 2; var s: Sek := a; return 0; }' "Dimensionsgrenzen"
 
+wert "fAbs/fFloor/fCeil/fRound behalten die Einheit" "x86 arm64 riscv64" "$H"'
+fn main(): int64 { var a: Km := -2.5; var m: M := fAbs(a); PrintLn(m); m := fFloor(a); PrintLn(m); m := fCeil(a); PrintLn(m); m := fRound(fAbs(a)); PrintLn(m); return 0; }' \
+  "2500.000000 -3000.000000 -2000.000000 2000.000000"
+laut "fAbs in andere Dimension" "$H"'
+fn main(): int64 { var a: Km := -2; var s: Sek := fAbs(a); return 0; }' "Dimensionsgrenzen"
+
 [ "$FAIL" = 0 ] && echo "ALL PASS" && exit 0; exit 1
