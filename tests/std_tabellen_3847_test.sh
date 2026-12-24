@@ -234,7 +234,7 @@ def feld(datei, name):
 tab = {
   "SHA-256 K (64)":   blob(feld("crypto/sha256.lyx", "_sha256KW")),
   "SHA-512 K (160)":  blob(feld("crypto/sha512.lyx", "_s512KW")),
-  "CRC32 (256)":      blob(feld("zlib.lyx", "_zlibCrcKonst")),
+  "CRC32 (256)":      blob(feld("crc32_kern.lyx", "_zlibCrcKonst")),
 }
 rev = lambda i: ((i & 1) << 3) | ((i & 2) << 1) | ((i & 4) >> 1) | ((i & 8) >> 3)
 # #3863: die AES-S-Box liegt als 256 ZUSAMMENHAENGENDE Byte (Zeichenkettenliteral) im Abbild,
@@ -260,8 +260,8 @@ def crc(n):
     c = n
     for _ in range(8): c = (c >> 1) ^ 0xEDB88320 if c & 1 else c >> 1
     return c
-assert feld("zlib.lyx", "_zlibCrcKonst") == [crc(n) for n in range(256)], "CRC32-Tabelle weicht von der Rechnung ab"
-assert feld("crypto/sha256.lyx", "_sha256KW")[63] == 0xc67178f2 and feld("zlib.lyx", "_zlibCrcKonst")[255] == 0x2d02ef8d
+assert feld("crc32_kern.lyx", "_zlibCrcKonst") == [crc(n) for n in range(256)], "CRC32-Tabelle weicht von der Rechnung ab"
+assert feld("crypto/sha256.lyx", "_sha256KW")[63] == 0xc67178f2 and feld("crc32_kern.lyx", "_zlibCrcKonst")[255] == 0x2d02ef8d
 assert feld("crypto/sha512.lyx", "_s512KW")[159] == 0x4a475817
 for pfad in sys.argv[2:]:
     d = open(pfad, "rb").read()
