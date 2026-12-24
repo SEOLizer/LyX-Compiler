@@ -109,12 +109,13 @@ pub type W = class {
   fn m(a: int64, b: f64 = 1, c: int64 = 3) { PrintLn(a); PrintLn(b); PrintLn(c); }
   static fn s(a: int64 = 1, b: int64 = 2) { PrintLn(a * 10 + b); }
   fn p(a: int64 = 1, t: pchar = "x"c) { PrintLn(t); }
+  fn q(a: int64 = 1, b: int64 = 2, c: int64 = 3, d: int64 = 4, e: int64 = 5, f: int64 = 6, h: pchar = "h7"c) { PrintLn(f); PrintLn(h); }
 };
 pub type V = class extends W { };
 LYX
-printf 'import ul;\nfn main(): int64 { var w: W := new W(c: 7); w.k(b: 9); w.k(d: 6, a: 4); w.m(c: 8, a: 2); w.m(a: 2, b: 5); var v: V := new V(); v.k(b: 3); W.s(b: 9); return 0; }\n' > "$TMP/l.lyx"
+printf 'import ul;\nfn main(): int64 { var w: W := new W(c: 7); w.p(); w.p(t: "y"c); w.q(c: 1); w.k(b: 9); w.k(d: 6, a: 4); w.m(c: 8, a: 2); w.m(a: 2, b: 5); var v: V := new V(); v.k(b: 3); W.s(b: 9); return 0; }\n' > "$TMP/l.lyx"
 ziele_lauf "$TMP/l.lyx" --std-path="$ROOT" -I "$TMP"
-pruefe "Luecken an importierten Methoden" "1 7.000000 1 9.000000 4 4 2.500000 6 2 1.000000 8 2 5.000000 3 1 2.000000 1 3.000000 4 19"
+pruefe "Luecken an importierten Methoden" "1 7.000000 x y 6 h7 1 9.000000 4 4 2.500000 6 2 1.000000 8 2 5.000000 3 1 2.000000 1 3.000000 4 19"
 # Pflichtparameter in der Luecke bleibt ein Fehler; Typen werden an lokalen
 # Methoden und ueber eine Luecke nach NAMEN geprueft.
 weist() { # name, meldung, quelle
@@ -125,6 +126,8 @@ weist() { # name, meldung, quelle
 }
 weist "Pflichtparameter fehlt (importiert)" "Parameter ohne Argument" 'import ul; fn main(): int64 { var w: W := new W(); w.m(c: 2); return 0; }'
 weist "importiert, Name ueber Luecke" "falschem Typ" 'import ul; fn main(): int64 { var w: W := new W(); w.p(t: 5); return 0; }'
+weist "static einer lokalen Klasse" "falschem Typ" 'type C = class { static fn t(s: pchar) { } }; fn main(): int64 { C.t(5); return 0; }'
+weist "fremdes Struct an lokaler Methode" "anderer benannter Typ" 'type S = struct { q: int64; }; type U = struct { s: pchar; }; type C = class { fn u(v: S) { } }; fn main(): int64 { var c: C := new C(); var v: U; c.u(v); return 0; }'
 weist "pchar-Parameter einer lokalen Methode" "falschem Typ" 'type C = class { fn t(a: int64, s: pchar) { PrintLn(s); } }; fn main(): int64 { var c: C := new C(); c.t(1, 5); return 0; }'
 weist "pchar-Parameter eines Konstruktors" "falschem Typ" 'type C = class { fn Create(s: pchar) { PrintLn(s); } }; fn main(): int64 { var c: C := new C(5); return 0; }'
 weist "freie Funktion, Name ueber Luecke" "Argument" 'fn t(a: int64 = 1, s: pchar = "x"c) { PrintLn(s); } fn main(): int64 { t(s: 5); return 0; }'
