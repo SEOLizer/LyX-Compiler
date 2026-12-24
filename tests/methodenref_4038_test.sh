@@ -88,10 +88,14 @@ LYX
 SOLL="60 60 60 60 60 60 60 60 60 60 60 60 60 60 60 60 60 60 60 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 453 453 453 453 453 453 453 453 453 453 453 453 453 453 453 453 453 453 453 7 7 7 7 7 7 7 7 7 7 7 7 7 7 7 7 7 7 7 60 60 60 1 175 285 "
 # `var u := o.M` nimmt auf x86 danach weiter eine blanke Funktion oder ein Lambda auf.
 cat > "$TMP/v.lyx" <<'LYX'
+type TM = method(int64): int64;
+type H = class { f: TM; };
+var gm: TM;
 type B = class { fn g(x: int64): int64 { return 40 + x; } };
 fn plus(x: int64): int64 { return x + 1000; }
 fn main(): int64 { var b: B := new B(); var u := b.g; PrintInt(u(1)); u := plus; PrintInt(u(1));
-  u := fn(x: int64): int64 { return x + 9; }; PrintInt(u(1)); return 0; }
+  u := fn(x: int64): int64 { return x + 9; }; PrintInt(u(1));
+  var h: H := new H(); gm := plus; h.f := plus; PrintInt(gm(2)); PrintInt(h.f(3)); return 0; }
 LYX
 
 for ziel in x86_64 arm64 riscv64; do
@@ -105,18 +109,21 @@ for ziel in x86_64 arm64 riscv64; do
   [ $rc = 0 ] && [ "$ist" = "$SOLL" ] || fail "$ziel rc=$rc '$ist'"
 done
 (cd "$TMP" && "$LYXC" v.lyx --std-path="$ROOT" -o v > v.log 2>&1) || fail "u uebersetzt nicht"
-ist="$(cd "$TMP" && timeout 60 ./v 2>&1)"; [ "$ist" = "41100110" ] || fail "u := plus/lambda '$ist'"
+ist="$(cd "$TMP" && timeout 60 ./v 2>&1)"; [ "$ist" = "4110011010021003" ] || fail "u := plus/lambda '$ist'"
 
 # Ein fn(..)-Ziel traegt keinen Empfaenger; closure(..) nimmt ihn (Gegenseite).
 mkdir -p "$TMP/u"
-echo 'pub fn rf(m: fn(int64): int64): int64 { return m(1); }' > "$TMP/u/rf.lyx"
+printf 'pub fn rf(m: fn(int64): int64): int64 { return m(1); }\npub type C = class { fn cm(m: fn(int64): int64): int64 { return m(1); } };\n' > "$TMP/u/rf.lyx"
 H='type TM = method(int64): int64;
+type G = class { m: TM; };
+type L = class { fn cm(m: fn(int64): int64): int64 { return m(1); } };
 type F = fn(int64): int64;
 type B = class { fn g(x: int64): int64 { return 40 + x; } };
 type H = class { f: fn(int64): int64; };
 fn lf(m: fn(int64): int64): int64 { return m(1); }
 fn rc(m: closure(int64): int64): int64 { return m(1); }
-fn plus(x: int64): int64 { return x; }'
+fn plus(x: int64): int64 { return x; }
+fn gib(b: B): TM { var o := b.g; return o; }'
 n=0
 while IFS= read -r rumpf; do
   n=$((n+1))
@@ -131,6 +138,9 @@ var f: fn(int64): int64 := t;
 var f: F := u;
 var f: fn(int64): int64 := plus; f := t;
 var h: H := new H(); h.f := t;
+var g: G := new G(); g.m := t; PrintInt(lf(g.m));
+PrintInt(lf(gib(b)));
+var l: L := new L(); PrintInt(l.cm(t));
 ZEILEN
 printf 'import u.rf;\n%s\nfn main(): int64 { var b: B := new B(); var t: TM := b.g; return rf(t); }\n' "$H" > "$TMP/i.lyx"
 if (cd "$TMP" && "$LYXC" i.lyx --std-path="$ROOT" -o i > i.log 2>&1); then fail "importiertes fn(..) angenommen"
@@ -138,6 +148,10 @@ elif ! grep -q "Methodenzeiger als Argument" "$TMP/i.log"; then fail "import: $(
 printf '%s\nfn main(): int64 { var b: B := new B(); var t: TM := b.g; var u := b.g; PrintInt(rc(t)); PrintInt(rc(u)); return 0; }\n' "$H" > "$TMP/c.lyx"
 (cd "$TMP" && "$LYXC" c.lyx --std-path="$ROOT" -o c > c.log 2>&1) || fail "closure(..) abgewiesen: $(grep -m2 -i error "$TMP/c.log")"
 ist="$(cd "$TMP" && timeout 60 ./c 2>&1)"; [ "$ist" = "4141" ] || fail "closure(..) '$ist'"
+
+printf 'import u.rf;\n%s\nfn main(): int64 { var b: B := new B(); var t: TM := b.g; var c: C := new C(); return c.cm(t); }\n' "$H" > "$TMP/k.lyx"
+if (cd "$TMP" && "$LYXC" k.lyx --std-path="$ROOT" -o k > k.log 2>&1); then fail "importierte Methode mit fn(..) angenommen"
+elif ! grep -q "Methodenzeiger als Argument" "$TMP/k.log"; then fail "importierte Methode: $(grep -m2 -i error "$TMP/k.log")"; fi
 
 # Wechselnde Empfaenger an EINER Stelle: wiederkehrende Paare belegen nur einmal
 # (vorher je Wechsel ein Satz: 4 Mio. Wechsel = ueber 60 MB). Auch als closure-Wert,
@@ -166,6 +180,39 @@ for ziel in x86_64 arm64 riscv64; do
   [ $rc = 0 ] && [ "$ist" = 8000101 ] || fail "$ziel w rc=$rc '$ist'"
   kb="$(tail -1 "$TMP/kb")"
   [ "$kb" -lt 40000 ] || fail "$ziel w: $kb kB (Satz je Empfaengerwechsel)"
+done
+
+# Mehr verschiedene Paare als die Tabelle Plaetze hat (4096): jede Referenz trifft ihr
+# eigenes Objekt -- ueber Sondieren und den Weg "Tabelle voll". Zwei Durchgaenge.
+cat > "$TMP/v2.lyx" <<'LYX'
+type TM = method(int64): int64;
+type B = class { k: int64; fn v(x: int64): int64 { return x + self.k; } };
+type H = class { m: TM; c: int64; };
+fn rc(m: closure(int64): int64): int64 { return m(0); }
+fn main(): int64 {
+  var h: H[20000]; var o: B[20000]; var i: int64 := 0;
+  while (i < 20000) { var n: B := new B(); n.k := i; o[i] := n; var e: H := new H(); h[i] := e; i := i + 1; }
+  var s: int64 := 0; var runde: int64 := 0;
+  while (runde < 2) {
+    i := 0;
+    while (i < 20000) { var r: B := o[i]; var e: H := h[i]; e.m := r.v; s := s + rc(r.v); i := i + 1; }
+    i := 0;
+    while (i < 20000) { var e: H := h[i]; s := s + e.m(1); i := i + 1; }
+    runde := runde + 1;
+  }
+  PrintInt(s);
+  return 0;
+}
+LYX
+for ziel in x86_64 arm64 riscv64; do
+  q=""; z=""
+  [ $ziel = arm64 ] && { q="${QEMU_ARM64:-qemu-fehlt}"; z=--target=arm64; }
+  [ $ziel = riscv64 ] && { q="${QEMU_RISCV64:-qemu-fehlt}"; z=--target=riscv64; }
+  [ -z "$q" ] || command -v "$q" >/dev/null || continue
+  (cd "$TMP" && "$LYXC" v2.lyx --std-path="$ROOT" $z -o g_$ziel > g_$ziel.log 2>&1) \
+    || { fail "$ziel v2 uebersetzt nicht: $(grep -m2 -i error "$TMP/g_$ziel.log")"; continue; }
+  ist="$(cd "$TMP" && timeout 120 $q ./g_$ziel 2>&1)"; rc=$?
+  [ $rc = 0 ] && [ "$ist" = 800000000 ] || fail "$ziel v2 rc=$rc '$ist'"
 done
 
 [ $FAIL = 0 ] && echo "PASS: Methodenreferenzen (#4038)"
