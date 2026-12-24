@@ -358,6 +358,7 @@ fn zsFSEBuild(probs: int64, numProbs: int64, AL: int64): int64 {
 // Returns AL (accuracy log) on success, or -1 on error.
 fn zsReadFSEProbs(zb: int64, maxSym: int64, probs: int64): int64 {
     var AL: int64 := zsBitReadBits(zb, 4) + 5;
+    if (AL > 9) { return -1; }   // RFC 8878: hoechstens 9 (LL/ML), 8 (OFF), 6 (Gewichte)
     var tableSize: int64 := 1 << AL;
     var remaining: int64 := tableSize + 1;
     var threshold: int64 := tableSize;
@@ -408,6 +409,8 @@ fn zsReadFSEProbs(zb: int64, maxSym: int64, probs: int64): int64 {
             else { prev0 := 0; }
         }
     }
+    // #3922: die Wahrscheinlichkeiten muessen die Tabelle genau fuellen.
+    if (remaining != 1) { return -1; }
     return AL;
 }
 
@@ -700,8 +703,8 @@ fn zsReadHuffWeights(br: int64, ptr: int64, weights: int64): int64 {
         var b: int64 := 0;
         while (b < byteCount) {
             var bv: int64 := zsbrReadU8(br);
-            if (s < numSyms) { poke64(weights + s * 8, bv & 0xF); s := s + 1; }
             if (s < numSyms) { poke64(weights + s * 8, (bv >> 4) & 0xF); s := s + 1; }
+            if (s < numSyms) { poke64(weights + s * 8, bv & 0xF); s := s + 1; }
             b += 1;
         }
         return numSyms;
@@ -822,6 +825,7 @@ fn zsHuffFromWeights(weights: int64, numSyms: int64): int64 {
     var s: int64 := 0;
     while (s < numSyms) {
         var w: int64 := peek64(weights + s * 8);
+        if (w > 11) { return t; }
         if (w > 0) { total := total + (1 << (w - 1)); }
         s += 1;
     }
@@ -1076,7 +1080,7 @@ fn zsXxh64(ptr: int64, len: int64): int64 {
 
 // Returns litBuf (heap pointer, caller must free) and litLen via outLen pointer.
 // litBuf is 0 on error.
-fn zsReadLiterals(br: int64, blockPtr: int64, outLen: int64): int64 {
+fn zsReadLiterals(ctx: int64, br: int64, blockPtr: int64, outLen: int64): int64 {
     var hdr0: int64 := zsbrReadU8(br);
     var ltype: int64 := hdr0 & 3;           // bits[1:0]
     var szFmt: int64 := (hdr0 >> 2) & 3;   // bits[3:2]
@@ -1171,9 +1175,8 @@ fn zsReadLiterals(br: int64, blockPtr: int64, outLen: int64): int64 {
     var nStreams: int64 := 4;
     if (szFmt == 0) { nStreams := 1; }
 
-    // Read Huffman tree (if type=2) or reuse (type=3)
-    // We build a local tree here; for Treeless we'd need the ctx, but to keep ≤6 params
-    // we always build a new tree (type 3 = Treeless means reuse, which we handle by error)
+    // Huffman-Baum lesen (Typ 2) oder den des letzten Typ-2-Blocks desselben
+    // Frames wiederverwenden (Typ 3, Treeless). #3922: er lebt im Kontext.
     var htree: int64 := 0;
     if (ltype == 2) {
         var wbr: int64 := zsbrNew(litPtr, compSize);
@@ -1181,6 +1184,7 @@ fn zsReadLiterals(br: int64, blockPtr: int64, outLen: int64): int64 {
         var nw: int64 := zsReadHuffWeights(wbr, litPtr, weights);
         var hdrConsumed: int64 := zsbrPos(wbr);
         free(wbr, 24);
+        // nw <= 0 heisst: kein Baum (zsHuffFromWeights liefert dann leer).
         htree := zsHuffFromWeights(weights, nw);
         free(weights, 256 * 8);
         // #1027: nw kommt aus dem Bitstrom; oberhalb von 255 laeuft schon das
@@ -1209,11 +1213,11 @@ fn zsReadLiterals(br: int64, blockPtr: int64, outLen: int64): int64 {
         // die Sequenzen wurden ab der falschen Stelle gelesen. Die Sektionsgroesse
         // bleibt jetzt unangetastet; huffSize ist nur die Groesse des Bitstroms.
         huffSize := compSize - hdrConsumed;
+        zsHuffFree(peek64(ctx + 80));
+        poke64(ctx + 80, htree);
     } else {
-        // Treeless: would need previous tree; return error (not supported in this block)
-        poke64(outLen, 0);
-        zsbrSkip(br, compSize);
-        return 0;
+        htree := peek64(ctx + 80);
+        if (htree == 0) { poke64(outLen, 0); zsbrSkip(br, compSize); return 0; }
     }
 
     // Decompress Huffman literals
@@ -1236,7 +1240,7 @@ fn zsReadLiterals(br: int64, blockPtr: int64, outLen: int64): int64 {
         // 4-stream interleaved Huffman (jump table = 6 bytes)
         // jump table: stream 1 size (LE16), stream 2 size (LE16), stream 3 size (LE16)
         if (huffSize < 6) {
-            zsHuffFree(htree); free(litBuf, regenSize + 1);
+            free(litBuf, regenSize + 1);
             poke64(outLen, 0); zsbrSkip(br, compSize); return 0;
         }
         var s1len: int64 := (peek8(litPtr) & 0xFF) | ((peek8(litPtr + 1) & 0xFF) << 8);
@@ -1246,7 +1250,7 @@ fn zsReadLiterals(br: int64, blockPtr: int64, outLen: int64): int64 {
         // #1027: Die drei Laengen stehen unkontrolliert im Bitstrom. Ergeben sie
         // zusammen mehr als der Block hergibt, zeigen p2..p4 hinter den Puffer.
         if (s4len <= 0) {
-            zsHuffFree(htree); free(litBuf, regenSize + 1);
+            free(litBuf, regenSize + 1);
             poke64(outLen, 0); zsbrSkip(br, compSize); return 0;
         }
 
@@ -1285,7 +1289,6 @@ fn zsReadLiterals(br: int64, blockPtr: int64, outLen: int64): int64 {
         free(rbr1, 32); free(rbr2, 32); free(rbr3, 32); free(rbr4, 32);
     }
 
-    zsHuffFree(htree);
     zsbrSkip(br, compSize);
     return litBuf;
 }
@@ -1330,7 +1333,9 @@ fn zsGetSeqTable(ctx: int64, zb: int64, mode: int64, which: int64): int64 {
         if (which == 2) { maxSym := 28; }
         var probs: int64 := alloc((maxSym + 1) * 8);
         var AL: int64 := zsReadFSEProbs(zb, maxSym, probs);
-        var tab: int64 := zsFSEBuild(probs, maxSym + 1, AL);
+        zsBitSkipToByte(zb);
+        var tab: int64 := 0;
+        if (AL >= 0) { tab := zsFSEBuild(probs, maxSym + 1, AL); }
         free(probs, (maxSym + 1) * 8);
         zsFSEFree(peek64(ctx + tabField));
         poke64(ctx + tabField, tab);
@@ -1487,7 +1492,7 @@ fn zsDecompressCompressed(ctx: int64, blkPtr: int64, blkLen: int64): void {
     // --- Literals section ---
     var litLenOut: int64 := alloc(8);
     poke64(litLenOut, 0);
-    var litBuf: int64 := zsReadLiterals(br, blkPtr, litLenOut);
+    var litBuf: int64 := zsReadLiterals(ctx, br, blkPtr, litLenOut);
     var litLen: int64 := peek64(litLenOut);
     free(litLenOut, 8);
 
@@ -1539,8 +1544,6 @@ fn zsDecompressCompressed(ctx: int64, blkPtr: int64, blkLen: int64): void {
     zsGetSeqTable(ctx, zb, llMode,  0);
     zsGetSeqTable(ctx, zb, offMode, 2);
     zsGetSeqTable(ctx, zb, mlMode,  1);
-    // #1027: ebenso hier — die drei Sequenztabellen enden an einer Bytegrenze.
-    zsBitSkipToByte(zb);
     var tabBytesUsed: int64 := zsBitBytePos(zb);
     free(zb, 24);
 
