@@ -510,4 +510,28 @@ EOT
 wert "f64 ueber fn-Alias, Modulvariable und Feld im Rumpf einer Unit" "x86 arm64 riscv64" 'import u.fa;
 fn main(): int64 { PrintLn(p1()); PrintLn(p2()); PrintLn(p3()); return 0; }' "7.500000 3.500000 4.500000"
 
+FW='dim L;
+utype M: L = 1;
+utype Km: L = 1000;
+type F = fn(Km): M;
+fn d(x: Km): M { return x; }
+'
+laut "Funktionswert ungeprueft b1" "$FW"'
+fn main(): int64 { var k: M := 3000; var a: [2]F; a[0] := d; var b := a; var m: M := b[0](k); PrintLn(m); return 0; }' "an ein Ziel ohne Typ"
+laut "Funktionswert ungeprueft b3" "$FW"'
+type C = class { fn Create(x: fn(f64): f64) { PrintLn(x(3000.0)); } };
+type St = struct { f: F; };
+fn main(): int64 { var s: St; s.f := d; var c: C := new C(s.f); return 0; }' "ohne passenden fn-Typ"
+laut "Funktionswert ungeprueft b8" "$FW"'
+type St = struct { f: F; };
+fn main(): int64 { var s: St; s.f := d; var i: int64 := 1; var g: fn(f64): f64 := match i { case 1 => s.f case _ => s.f }; PrintLn(g(3000.0)); return 0; }' "ohne passenden fn-Typ"
+laut "Funktionswert ungeprueft b9" "$FW"'
+type St = struct { f: F; };
+fn main(): int64 { var s: St; s.f := d; var mp: Map<int64, int64>; mp[1] := s.f; return 0; }' "nicht dieselben Einheiten"
+wert "null am fn-Typ mit Einheit" "x86" "$FW"'
+type St = struct { f: F; };
+fn main(): int64 { var f: F := null; var s: St; s.f := null; if (f != null) { return 1; } f := d; PrintLn(f(3000)); return 0; }' "3000000.000000"
+wert "for-in ueber [N]fn mit Einheit" "x86" "$FW"'
+fn main(): int64 { var k: M := 3000; var a: [2]F := [d, d]; for g in a { var m: M := g(k); PrintLn(m); } return 0; }' "3000.000000 3000.000000"
+
 [ "$FAIL" = 0 ] && echo "ALL PASS" && exit 0; exit 1
