@@ -229,5 +229,21 @@ for f in 'CET-1 3600' 'EST5 -18000' 'IST-5:30 19800' '<+0330>-3:30 12600' '<-03>
 $off" "$Z" "$tz"
 done
 
+# ── #3997 ─────────────────────────────────────────────────────────────────
+lauf "#3997: US- und suedamerikanische Zonenkuerzel" \
+'-18000 -14400 -18000 -25200 -21600 -25200 -32400 -36000
+-10800 -10800 -14400 -14400 -14400 -18000 -18000
+3600 -28800 28800 46800
+F F F' "$KOPF"'
+fn k(c: pchar): void { if (ZoneCodeKnown(c)) { var t: TimeZone := ZoneByCode(c); PrintInt(t.offset_seconds); } else { PrintStr("F"); } }
+fn w(c: pchar): void { k(c); PrintStr(" "); }
+fn main(): int64 {
+  w("EST"c); w("EDT"c); w("CDT"c); w("MST"c); w("MDT"c); w("PDT"c); w("AKST"c); k("HST"c); PrintStr("\n");
+  w("BRT"c); w("ART"c); w("CLT"c); w("BOT"c); w("VET"c); w("COT"c); k("PET"c); PrintStr("\n");
+  w("CET"c); w("PST"c); w("CST"c); k("NZDT"c); PrintStr("\n");
+  w("ES"c); w("ESTX"c); k("XYZ"c); PrintStr("\n");
+  return 0;
+}'
+
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
