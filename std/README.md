@@ -1108,6 +1108,13 @@ Binary serialization for Lyx data structures.
 - `isWhitespace(c: int64): bool` - Whitespace?
 
 ### Regex Operations
+
+Syntax: `. ^ $ | ( ) (?: )`, `* + ? {n} {n,} {,m} {n,m}` (with trailing `?` lazy),
+`[..] [^..]`, `\d \w \s \D \W \S \b \B \n \r \t \f \v`, `\` before punctuation.
+Anything else is an error: `REGEX_ERR_PATTERN` (-2), `RegexCompile` returns 0.
+`REGEX_ERR_LIMIT` (-3): text too large for the visited set (splits × length ≥ 2^31).
+One search at a time per process: the engine state is global.
+
 - `RegexMatch(pattern, text: pchar): bool` - Match search in text
 - `RegexSearch(pattern, text: pchar): int64` - First position or -1
 - `RegexReplace(pattern, text, replacement: pchar): int64` - Count replacements
