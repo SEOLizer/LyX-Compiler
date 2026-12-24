@@ -1488,7 +1488,7 @@ fn _yamlSetNested(doc: int64, path: pchar, value_str: pchar): int64 {
         var vi: int64 := 0;
         while (vi < vlen && out < BUF - 1) { poke8(tmp + out, StrCharAt(value_str, vi)); out := out + 1; vi := vi + 1; }
         if (out < BUF - 1) { poke8(tmp + out, 10); out := out + 1; }
-        var rest: int64 := _yamlNextLine(content, line, clen);
+        var rest: int64 := _yamlWertEnde(content, clen, line, vstart);
         while (rest < clen && out < BUF - 1) { poke8(tmp + out, StrCharAt(content, rest)); out := out + 1; rest := rest + 1; }
     } else {
         // #2972: Hier wurden die fehlenden Ebenen IMMER an das Dokumentende
@@ -1595,44 +1595,144 @@ fn _yamlSetNested(doc: int64, path: pchar, value_str: pchar): int64 {
     return 1;
 }
 
+// Anfang der Zeile hinter dem Wert, der auf der Zeile `line` bei v beginnt --
+// samt Fortsetzungs- und Blockzeilen (#3921). Ohne Wert auf der Zeile bleibt
+// der Block darunter (eine Abbildung) stehen.
+fn _yamlWertEnde(content: pchar, clen: int64, line: int64, v: int64): int64 {
+    var p: int64 := _yamlNextLine(content, line, clen);
+    v := _yamlSkipProps(content, clen, v, false);
+    var c: int64 := StrCharAt(content, v);
+    if (c == 0 || c == 10 || c == 13 || c == 35) { return p; }
+    if (c == 91 || c == 123) {
+        var zu: int64 := _yamlFlowClose(content, clen, v);
+        if (zu >= 0) { return _yamlNextLine(content, zu, clen); }
+    }
+    var block: bool := c == 124 || c == 62;
+    var keyInd: int64 := _yamlIndentAt(content, line, clen);
+    var ende: int64 := p;
+    while (p < clen) {
+        var ind: int64 := _yamlIndentAt(content, p, clen);
+        var a: int64 := StrCharAt(content, p + ind);
+        if (a == 10 || a == 13 || a == 0) { p := _yamlNextLine(content, p, clen); continue; }
+        if (ind <= keyInd) { break; }
+        p := _yamlNextLine(content, p, clen);
+        if (block || a != 35) { ende := p; }
+    }
+    return ende;
+}
+
+// Wert eines Schluessels in der Zeile `line` (Einrueckung schon bekannt).
+fn _yamlWertPos(content: pchar, clen: int64, colon: int64): int64 {
+    var v: int64 := colon + 1;
+    while (v < clen && (StrCharAt(content, v) == 32 || StrCharAt(content, v) == 9)) { v := v + 1; }
+    return v;
+}
+
+// Pfad so schreibbar, dass er wiedergefunden wird? (#3921)
+fn _yamlPfadGut(path: pchar): bool {
+    var n: int64 := StrLen(path);
+    if (n == 0) { return false; }
+    var i: int64 := 0;
+    var anfang: bool := true;
+    while (i < n) {
+        var c: int64 := StrCharAt(path, i);
+        var nx: int64 := StrCharAt(path, i + 1);
+        if (c == 10 || c == 13) { return false; }
+        if (anfang && (c == 32 || c == 9 || c == 46 || c == 35 || c == 34 || c == 39 || c == 45 || c == 63 || c == 91 || c == 123)) { return false; }
+        if (c == 58 && (nx == 32 || nx == 9 || nx == 46 || nx == 0)) { return false; }
+        if ((c == 32 || c == 9) && (nx == 35 || nx == 46 || nx == 0)) { return false; }
+        anfang := c == 46;
+        i := i + 1;
+    }
+    return !anfang;
+}
+
+// Muss der Wert zitiert werden, um unveraendert zurueckzukommen?
+fn _yamlZitatNoetig(v: pchar): bool {
+    var n: int64 := StrLen(v);
+    if (n == 0) { return true; }
+    if (StrEquals(v, "~"c) || StrEquals(v, "null"c) || StrEquals(v, "Null"c) || StrEquals(v, "NULL"c)) { return true; }
+    var a: int64 := StrCharAt(v, 0);
+    var e: int64 := StrCharAt(v, n - 1);
+    if (a == 32 || a == 9 || e == 32 || e == 9 || e == 58) { return true; }
+    if (a == 34 || a == 39 || a == 124 || a == 62 || a == 91 || a == 123 || a == 38 || a == 42 || a == 33 ||
+        a == 35 || a == 37 || a == 64 || a == 96) { return true; }
+    if ((a == 45 || a == 63 || a == 58) && (n == 1 || StrCharAt(v, 1) == 32)) { return true; }
+    var i: int64 := 0;
+    while (i < n) {
+        var c: int64 := StrCharAt(v, i) & 255;
+        if (c < 32) { return true; }
+        if (c == 58 && StrCharAt(v, i + 1) == 32) { return true; }
+        if (c == 32 && StrCharAt(v, i + 1) == 35) { return true; }
+        i := i + 1;
+    }
+    return false;
+}
+
+// "..." mit Escapes nach out (mindestens 4 * StrLen(v) + 3 Byte).
+fn _yamlZitiere(v: pchar, out: int64) {
+    var hex: pchar := "0123456789abcdef"c;
+    var w: int64 := 0;
+    poke8(out, 34); w := 1;
+    var i: int64 := 0;
+    while (StrCharAt(v, i) != 0) {
+        var c: int64 := StrCharAt(v, i) & 255;
+        var esc: int64 := 0;
+        if (c == 34 || c == 92) { esc := c; }
+        else if (c == 10) { esc := 110; }
+        else if (c == 13) { esc := 114; }
+        else if (c == 9) { esc := 116; }
+        if (esc != 0) { poke8(out + w, 92); poke8(out + w + 1, esc); w := w + 2; }
+        else if (c < 32) {
+            poke8(out + w, 92); poke8(out + w + 1, 120);
+            poke8(out + w + 2, StrCharAt(hex, c >> 4)); poke8(out + w + 3, StrCharAt(hex, c & 15));
+            w := w + 4;
+        }
+        else { poke8(out + w, c); w := w + 1; }
+        i := i + 1;
+    }
+    poke8(out + w, 34);
+    poke8(out + w + 1, 0);
+}
+
 // Internal: replace or append "path: value_str\n" in the doc buffer.
 // The doc buffer is assumed to be 65536 bytes (from LoadFile/ParseString).
-fn _yamlSetKey(doc: int64, path: pchar, value_str: pchar): void {
-    if (!_yamlDokOk(doc) || path == 0 || value_str == 0) { return; }
+fn _yamlSetKey(doc: int64, path: pchar, value_str: pchar): bool {
+    if (!_yamlDokOk(doc) || path == 0 || value_str == 0) { return false; }
+    if (!_yamlPfadGut(path)) {
+        EPrintStr("std.yaml: Set abgelehnt, Schluessel nicht schreibbar (#3921)\n");
+        return false;
+    }
+    // Beide Schreibwege kuerzen an der Puffergrenze -- also vorher abweisen.
+    var segs: int64 := 1;
+    var j: int64 := 0;
+    while (StrCharAt(path, j) != 0) { if (StrCharAt(path, j) == 46) { segs := segs + 1; } j := j + 1; }
+    if (StrLen(doc as pchar) + StrLen(value_str) + j + segs * segs + 4 * segs + 8 >= 65536) {
+        EPrintStr("std.yaml: Set abgelehnt, Dokument wuerde zu gross (#3921)\n");
+        return false;
+    }
     // #1312: Bei einem Pfad mit Punkt legte der Weg unten einen Schluessel
     // WOERTLICH dieses Namens an ("server.host: …" auf oberster Ebene), statt in
     // die Struktur zu schreiben. Ein anschliessendes Get fand weiterhin den
     // alten Wert — die Aenderung war also spurlos verpufft, ohne Meldung.
-    if (_yamlSetNested(doc, path, value_str) != 0) { return; }
+    if (_yamlSetNested(doc, path, value_str) != 0) { return true; }
     var content: pchar := doc as pchar;
     var clen: int64 := StrLen(content);
     var plen: int64 := StrLen(path);
     var vlen: int64 := StrLen(value_str);
     var BUF: int64 := 65536;
     var tmp: int64 := alloc(BUF);
-    if (tmp == 0) { return; }
+    if (tmp == 0) { return false; }
     var out: int64 := 0;
     var pos: int64 := 0;
     var found: bool := false;
     while (pos < clen) {
         var c0: int64 := StrCharAt(content, pos);
-        var isMatch: bool := false;
+        var colon: int64 := 0 - 1;
         if (c0 != 32 && c0 != 9 && c0 != 35 && c0 != 10 && c0 != 13 && c0 != 0 && !found) {
-            var pi: int64 := 0;
-            var ok: bool := true;
-            while (pi < plen && ok) {
-                if (StrCharAt(content, pos + pi) != StrCharAt(path, pi)) { ok := false; }
-                else { pi := pi + 1; }
-            }
-            if (ok) {
-                var after: int64 := pos + plen;
-                while (StrCharAt(content, after) == 32 || StrCharAt(content, after) == 9) {
-                    after += 1;
-                }
-                if (StrCharAt(content, after) == 58) { isMatch := true; }
-            }
+            colon := _yamlKeyColon(content, clen, pos, path, 0, plen);
         }
-        if (isMatch) {
+        if (colon >= 0) {
             found := true;
             var ki: int64 := 0;
             while (ki < plen && out < BUF - 1) {
@@ -1645,12 +1745,7 @@ fn _yamlSetKey(doc: int64, path: pchar, value_str: pchar): void {
                 poke8(tmp + out, StrCharAt(value_str, vi)); out := out + 1; vi := vi + 1;
             }
             if (out < BUF - 1) { poke8(tmp + out, 10); out := out + 1; }
-            while (pos < clen && StrCharAt(content, pos) != 10 && StrCharAt(content, pos) != 13) {
-                pos += 1;
-            }
-            while (pos < clen && (StrCharAt(content, pos) == 10 || StrCharAt(content, pos) == 13)) {
-                pos += 1;
-            }
+            pos := _yamlWertEnde(content, clen, pos, _yamlWertPos(content, clen, colon));
         } else {
             while (pos < clen && StrCharAt(content, pos) != 10 && StrCharAt(content, pos) != 13) {
                 if (out < BUF - 1) { poke8(tmp + out, StrCharAt(content, pos)); out := out + 1; }
@@ -1679,11 +1774,21 @@ fn _yamlSetKey(doc: int64, path: pchar, value_str: pchar): void {
     var i: int64 := 0;
     while (i <= out) { poke8(doc + i, peek8(tmp + i)); i := i + 1; }
     free(tmp, BUF);
+    return true;
 }
 
-// Set string value
-pub fn SetString(doc: int64, path: pchar, value: pchar): void {
-    _yamlSetKey(doc, path, value);
+// Set string value. Noetigenfalls zitiert ("..."), damit GetString denselben
+// Text liefert (#3921). false: abgelehnt, das Dokument ist unveraendert.
+pub fn SetString(doc: int64, path: pchar, value: pchar): bool {
+    if (value == 0) { return false; }
+    if (!_yamlZitatNoetig(value)) { return _yamlSetKey(doc, path, value); }
+    var cap: int64 := 4 * StrLen(value) + 3;
+    var buf: int64 := alloc(cap);
+    if (buf == 0) { return false; }
+    _yamlZitiere(value, buf);
+    var ok: bool := _yamlSetKey(doc, path, buf as pchar);
+    free(buf, cap);
+    return ok;
 }
 
 // Set integer value
@@ -1757,30 +1862,13 @@ pub fn DeleteKey(doc: int64, path: pchar): bool {
     var found: bool := false;
     while (pos < clen) {
         var c0: int64 := StrCharAt(content, pos);
-        var isMatch: bool := false;
+        var colon: int64 := 0 - 1;
         if (c0 != 32 && c0 != 9 && c0 != 35 && c0 != 10 && c0 != 13 && c0 != 0) {
-            var pi: int64 := 0;
-            var ok: bool := true;
-            while (pi < plen && ok) {
-                if (StrCharAt(content, pos + pi) != StrCharAt(path, pi)) { ok := false; }
-                else { pi := pi + 1; }
-            }
-            if (ok) {
-                var after: int64 := pos + plen;
-                while (StrCharAt(content, after) == 32 || StrCharAt(content, after) == 9) {
-                    after += 1;
-                }
-                if (StrCharAt(content, after) == 58) { isMatch := true; }
-            }
+            colon := _yamlKeyColon(content, clen, pos, path, 0, plen);
         }
-        if (isMatch) {
+        if (colon >= 0) {
             found := true;
-            while (pos < clen && StrCharAt(content, pos) != 10 && StrCharAt(content, pos) != 13) {
-                pos += 1;
-            }
-            while (pos < clen && (StrCharAt(content, pos) == 10 || StrCharAt(content, pos) == 13)) {
-                pos += 1;
-            }
+            pos := _yamlWertEnde(content, clen, pos, _yamlWertPos(content, clen, colon));
         } else {
             while (pos < clen && StrCharAt(content, pos) != 10 && StrCharAt(content, pos) != 13) {
                 if (out < BUF - 1) { poke8(tmp + out, StrCharAt(content, pos)); out := out + 1; }
