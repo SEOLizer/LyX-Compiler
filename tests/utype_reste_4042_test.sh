@@ -97,4 +97,22 @@ fn main(): int64 { kaputt(); PrintLn(rg); PrintLn(m); rg := m + 1; PrintLn(rg); 
 wert "globales @redundant ohne Mehrheit" "x86 arm64 riscv64" '@redundant var g: int64 := 5;
 fn main(): int64 { var a: int64 := (@g) as int64; poke64(a, 1); poke64(a + 4096, 2); PrintLn(g); return 0; }' "lyxc: TMR ohne Mehrheit, alle drei Kopien verschieden"
 
+# Alias auf utype, auch als Kette
+wert "Alias auf utype" "x86 arm64 riscv64" "$H"'
+type K2 = Km; type K3 = K2; con C: K2 := 2;
+fn main(): int64 { var a: K2 := 2; var b: K3 := a; var m: M := b; PrintLn(m); m := C + a; PrintLn(m); var k: Km := a; PrintLn(k); return 0; }' "2000.000000 4000.000000 2.000000"
+wert "Alias als Parameter und Rueckgabe" "x86" "$H"'
+type K2 = Km; fn f(x: K2): K2 { PrintLn(x); return x; }
+fn main(): int64 { var m: M := 3000; var r: M := f(m); PrintLn(r); return 0; }' "3.000000 3000.000000"
+laut "Alias in andere Dimension" "$H"'
+type K2 = Km; fn main(): int64 { var a: K2 := 2; var s: Sek := a; return 0; }' "Dimensionsgrenzen"
+printf 'unit u.al;\npub dim L; pub dim T;\npub utype M: L = 1;\npub utype Km: L = 1000;\npub utype Sek: T = 1;\n' > "$TMP/u/al.lyx"
+printf 'unit u.am;\nimport u.al;\npub type K2 = Km;\n' > "$TMP/u/am.lyx"
+wert "Alias auf utype ueber Units" "x86 arm64 riscv64" 'import u.al;
+import u.am;
+fn main(): int64 { var a: K2 := 2; var m: M := a; PrintLn(m); return 0; }' "2000.000000"
+laut "importierter Alias in andere Dimension" 'import u.al;
+import u.am;
+fn main(): int64 { var a: K2 := 2; var s: Sek := a; return 0; }' "Dimensionsgrenzen"
+
 [ "$FAIL" = 0 ] && echo "ALL PASS" && exit 0; exit 1
