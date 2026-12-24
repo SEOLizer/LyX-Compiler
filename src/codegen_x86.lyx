@@ -505,6 +505,7 @@ con CG_TMR_SWEEP_PERIOD:   int64 := 1024;
 con CG_MCDC_ARENA:         int64 := 1048576;   // 1 MiB: je Entscheidung 72 Byte Mindestblock
 con CG_MCDC_HDR:           int64 := 64;
 con CG_MCDC_NAME:          int64 := 47;
+con CG_MCDC_MAX_BED:       int64 := 255;   // #4028: 511 Zeilenbits = 8 Woerter; wie in ir_lower und lyxc
 
 // Constant table entry (24 bytes: namePtr + nameLen + value)
 con CG_CON_SZ:          int64 := 24;
@@ -35463,7 +35464,7 @@ pub type Codegen = class {
     var have: int64 := peek64(self.mcdcBlkOf + mcId * 8);
     if (have != 0) { return have; }
     // #3486: bis 8 Bedingungen Bitmap, darueber Zeilenliste (Anzahl, Ueberlauf, 256 Zeilen).
-    var nbytes: int64 := 2064;
+    var nbytes: int64 := 16 + 256 * 8 * ((2 * n + 64) / 64);   // #4028: Zeile = W Woerter
     if (n <= 8) { nbytes := (1 << (2 * n + 1)) / 8; if (nbytes < 8) { nbytes := 8; } }
     // #3289 Punkt 1: hinter der Bitmap die n Bedingungsnamen, die Blocklaenge auf 8 aufgerundet.
     var nameLen: int64 := self.cg_mcdcNamen(condNi, n, 0 - 1);
@@ -35491,16 +35492,26 @@ pub type Codegen = class {
 
   // Bedingungsblatt i: Wert liegt in rax (von cg_genExpr). Setzt im Akkumulator die
   // Bits "ausgewertet" (1 << i) und, wenn wahr, "wahr" (1 << (n + i)). rax bleibt.
-  fn cg_emitMcdcLeaf(i: int64) {
-    self.cg_e8(0x4C); self.cg_e8(0x8B); self.cg_e8(0x9D); self.cg_e32(self.mcdcScr);   // mov r11,[rbp+scr]
-    self.cg_emitBtsR11(i);                                                           // E
-    self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);                             // test rax,rax
-    self.cg_e8(0x74); self.cg_e8(0x05);                                               // jz +5
-    self.cg_emitBtsR11(self.mcdcNv + i);                                             // V
-    self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0x9D); self.cg_e32(self.mcdcScr);   // mov [rbp+scr],r11
+  // #4028: Bit `bit` im Zeilen-Akkumulator setzen. Bis 31 Bedingungen ein Wort (r11 traegt
+  // es), darueber mehrere Woerter im Rahmen: bts qword [rbp+scr+wort*8], bit%64.
+  fn cg_emitMcdcBit(bit: int64) {
+    if (self.mcdcNv <= 31) { self.cg_emitBtsR11(bit); return; }
+    self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xBA); self.cg_e8(0xAD);
+    self.cg_e32(self.mcdcScr + bit / 64 * 8); self.cg_e8(bit % 64);
   }
 
-  // bts r11, imm8 (#3486: ein or mit imm32 reicht ab Bit 31 nicht mehr).
+  fn cg_emitMcdcLeaf(i: int64) {
+    var ein: int64 := (self.mcdcNv <= 31) as int64;
+    if (ein != 0) { self.cg_e8(0x4C); self.cg_e8(0x8B); self.cg_e8(0x9D); self.cg_e32(self.mcdcScr); }   // mov r11,[rbp+scr]
+    self.cg_emitMcdcBit(i);                                                          // E
+    self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);                             // test rax,rax
+    self.cg_e8(0x74);                                                                 // jz hinter V
+    var j: int64 := self.codeLen; self.cg_e8(0);
+    self.cg_emitMcdcBit(self.mcdcNv + i);                                            // V
+    cg_patchRel8(self.code, j, self.codeLen);
+    if (ein != 0) { self.cg_e8(0x4C); self.cg_e8(0x89); self.cg_e8(0x9D); self.cg_e32(self.mcdcScr); }   // mov [rbp+scr],r11
+  }
+
   fn cg_emitBtsR11(bit: int64) {
     self.cg_e8(0x49); self.cg_e8(0x0F); self.cg_e8(0xBA); self.cg_e8(0xEB); self.cg_e8(bit);
   }
@@ -35537,7 +35548,50 @@ pub type Codegen = class {
   }
 
   // Zeile sichern: Akkumulator + R (Ergebnis 1 -> Bit 2n) in die Bitmap bei blk setzen.
+  // #4028: Zeile aus W Woertern (n > 31) in die Liste eintragen, falls neu. Aufbau wie
+  // cg_emitMcdcListe, Zeilenabstand W*8; der Vergleich laeuft ueber repe cmpsq.
+  fn cg_emitMcdcListeW(blk: int64, w: int64) {
+    self.cg_e8(0x51); self.cg_e8(0x52); self.cg_e8(0x56); self.cg_e8(0x57);           // push rcx,rdx,rsi,rdi
+    self.cg_e8(0xFC);                                                                  // cld
+    self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x15);                             // lea rdx,[rip+liste]
+    var pb: int64 := self.codeLen; self.cg_e32(0);
+    self.cg_addPatch(pb, blk, 0, CG_PATCH_STR);
+    self.cg_e8(0x45); self.cg_e8(0x31); self.cg_e8(0xDB);                             // xor r11d,r11d
+    var lTop: int64 := self.codeLen;
+    self.cg_e8(0x4C); self.cg_e8(0x3B); self.cg_e8(0x1A);                             // cmp r11,[rdx]
+    var jNeu: int64 := self.cg_tmrJcc32(0x83);                                        // jae NEU
+    self.cg_e8(0x49); self.cg_e8(0x6B); self.cg_e8(0xC3); self.cg_e8(w * 8);          // imul rax,r11,W*8
+    self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x74); self.cg_e8(0x02); self.cg_e8(0x10);   // lea rsi,[rdx+rax+16]
+    self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0xBD); self.cg_e32(self.mcdcScr);  // lea rdi,[rbp+scr]
+    self.cg_e8(0xB9); self.cg_e32(w);                                                  // mov ecx,W
+    self.cg_e8(0xF3); self.cg_e8(0x48); self.cg_e8(0xA7);                             // repe cmpsq
+    var jGleich: int64 := self.cg_tmrJcc32(0x84);                                     // je ENDE
+    self.cg_e8(0x49); self.cg_e8(0xFF); self.cg_e8(0xC3);                             // inc r11
+    var jt: int64 := self.cg_tmrJmp32();
+    self.cg_tmrPatch32(jt, lTop);
+    self.cg_tmrPatch32(jNeu, self.codeLen);
+    self.cg_e8(0x49); self.cg_e8(0x81); self.cg_e8(0xFB); self.cg_e32(256);           // cmp r11,256
+    var jVoll: int64 := self.cg_tmrJcc32(0x83);                                       // jae VOLL
+    self.cg_e8(0x49); self.cg_e8(0x6B); self.cg_e8(0xC3); self.cg_e8(w * 8);          // imul rax,r11,W*8
+    self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x7C); self.cg_e8(0x02); self.cg_e8(0x10);   // lea rdi,[rdx+rax+16]
+    self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0xB5); self.cg_e32(self.mcdcScr);  // lea rsi,[rbp+scr]
+    self.cg_e8(0xB9); self.cg_e32(w);                                                  // mov ecx,W
+    self.cg_e8(0xF3); self.cg_e8(0x48); self.cg_e8(0xA5);                             // rep movsq
+    self.cg_e8(0x48); self.cg_e8(0xFF); self.cg_e8(0x02);                             // inc qword [rdx]
+    var jf: int64 := self.cg_tmrJmp32();
+    self.cg_tmrPatch32(jVoll, self.codeLen);
+    self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0x42); self.cg_e8(0x08); self.cg_e32(1);    // mov qword [rdx+8],1
+    self.cg_tmrPatch32(jGleich, self.codeLen);
+    self.cg_tmrPatch32(jf, self.codeLen);
+    self.cg_e8(0x5F); self.cg_e8(0x5E); self.cg_e8(0x5A); self.cg_e8(0x59);           // pop rdi,rsi,rdx,rcx
+  }
+
   fn cg_emitMcdcRec(blk: int64, ergebnis: int64) {
+    if (self.mcdcNv > 31) {
+      if (ergebnis != 0) { self.cg_emitMcdcBit(2 * self.mcdcNv); }                    // R
+      self.cg_emitMcdcListeW(blk, (2 * self.mcdcNv + 64) / 64);
+      return;
+    }
     self.cg_e8(0x4C); self.cg_e8(0x8B); self.cg_e8(0x9D); self.cg_e32(self.mcdcScr);   // mov r11,[rbp+scr]
     if (ergebnis != 0) {
       self.cg_emitBtsR11(2 * self.mcdcNv);                                            // R
@@ -35582,7 +35636,15 @@ pub type Codegen = class {
     self.cg_emitMcdcInc(mcId * 16);
     var blk: int64 := self.cg_mcdcBitmapOf(mcId, nL, self.cg_mcdcLine(condNi), condNi);
     var scr: int64 := self.cg_addLocal("__lyx_mcdc"c, 10);
-    self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0x85); self.cg_e32(scr); self.cg_e32(0);   // mov qword [rbp+scr],0
+    // #4028: n > 31 braucht W Woerter; die weiteren liegen UNTER dem ersten (aufsteigend ab scr).
+    var mcW: int64 := (2 * nL + 64) / 64;
+    self.frameSize += 8 * (mcW - 1);
+    scr := scr - 8 * (mcW - 1);
+    var mcI: int64 := 0;
+    while (mcI < mcW) {
+      self.cg_e8(0x48); self.cg_e8(0xC7); self.cg_e8(0x85); self.cg_e32(scr + 8 * mcI); self.cg_e32(0);   // mov qword [rbp+scr],0
+      mcI += 1;
+    }
     self.mcdcScr := scr;
     self.mcdcNv := nL;
     self.mcdcLeafNext := 0;
@@ -35769,10 +35831,10 @@ pub type Codegen = class {
     if (mcZaehlt != 0 && self.cg_mcdcInHelfer() != 0) { mcZaehlt := 0; }
     if (mcZaehlt != 0) {   // #2943 Teil 2: Paarabdeckung bis 8 Bedingungen (Bitmap 2^(2n+1) Bit)
       var nBed: int64 := self.cg_mcdcLeaves(condNi);
-      if (nBed <= 31) { self.cg_genIfMcdc(ni); return; }   // Zeilenbits 2n+1 <= 63
+      if (nBed <= CG_MCDC_MAX_BED) { self.cg_genIfMcdc(ni); return; }
       EPrintStr("warning: --mcdc-laufzeit: if-Entscheidung mit "c);
       self.cg_eprintInt(nBed);
-      EPrintStrLn(" Bedingungen (mehr als 31): nur der Zaehler, keine Paarabdeckung"c);
+      EPrintStrLn(" Bedingungen (mehr als 255): nur der Zaehler, keine Paarabdeckung"c);
     }
     // #2943: Entscheidungszaehler (--mcdc-laufzeit): Auswertungen vor der Bedingung,
     // wahre Ergebnisse am Anfang des Then-Zweigs. Der Konstanten-Zweig oben zaehlt nicht.

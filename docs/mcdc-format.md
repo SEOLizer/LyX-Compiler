@@ -27,21 +27,21 @@ Jeder Block (ab Arena-Offset 8, lückenlos, Ende bei `blen == 0`):
 |---|---|---|
 | 0 | u32 | Entscheidungs-Nummer (0..8191), in Erzeugungsreihenfolge |
 | 4 | u32 | Quellzeile der Entscheidung |
-| 8 | u32 | `n` = Zahl der Bedingungen (1..31) |
+| 8 | u32 | `n` = Zahl der Bedingungen (1..255) |
 | 12 | u32 | `blen` = 64 + Bitmapgröße + Namensbereich, auf ein Vielfaches von 8 aufgerundet |
 | 16 | 48 Byte | Funktionsname, NUL-terminiert |
 | 64 | Bitmapgröße | Bitmap |
 | 64 + Bitmapgröße | Rest bis `blen` | Namensbereich: `n` NUL-terminierte Bedingungsnamen in Auswertungsreihenfolge, dann Füllnullen |
 
 Bitmapgröße: `max(8, 2^(2n+1) / 8)` Byte für `n` bis 8. Ab 9 Bedingungen steht an ihrer Stelle eine
-Zeilenliste von 2064 Byte: u64 Anzahl, u64 Überlaufmarke, 256 Zeilen zu je u64. Der Namensbereich ist neu (#3289). Ein Block ohne ihn
+Zeilenliste von 16 + 2048·W Byte: u64 Anzahl, u64 Überlaufmarke, 256 Zeilen zu je W u64. W ist die Zahl der Wörter je Zeile, aufgerundet (2n+1)/64: bis 31 Bedingungen 1 (Liste 2064 Byte), bei 255 Bedingungen 8. Der Namensbereich ist neu (#3289). Ein Block ohne ihn
 (`blen == 64 + Bitmapgröße`, Dateien älterer Übersetzer) bleibt lesbar; der Bericht nennt dann keine Namen.
 Ein Name ist der aus dem Syntaxbaum zurückgerechnete Quelltext der Bedingung, höchstens 39 Zeichen
 (länger: gekürzt auf `..` am Ende). Nicht darstellbare Teile erscheinen als `..`; verschachtelte
 Rechnungen stehen in Klammern, weil der Baum Quellklammern nicht kennt. Der Reservierungsbereich der Arena ist 1 MiB;
 läuft er voll, bricht der Übersetzer des Programms mit Fehler ab (kein stiller Verlust).
 Ist die Liste voll, setzt das Programm die Überlaufmarke. Der Bericht meldet dann
-`Zeilenliste voll`. Entscheidungen mit mehr als 31 Bedingungen erhalten keinen Block;
+`Zeilenliste voll`. Entscheidungen mit mehr als 255 Bedingungen erhalten keinen Block;
 der Übersetzer warnt.
 
 `arm64` und `riscv64` schreiben seit #3529 denselben Namensbereich wie x86-64. Die vom Übersetzer
@@ -55,6 +55,8 @@ Bit `b` der Bitmap gesetzt (oder `b` als Eintrag der Zeilenliste) bedeutet: es g
 - Bit `i` (0 <= i < n): Bedingung `i` wurde **ausgewertet**;
 - Bit `n + i`: Bedingung `i` hatte den Wert **wahr** (nur sinnvoll, wenn Bit `i` gesetzt ist);
 - Bit `2n`: das **Ergebnis** der Entscheidung war wahr.
+
+Ab 32 Bedingungen belegt eine Zeile W Wörter: Bit `b` steht im Wort `b / 64` an der Stelle `b % 64`. Leser, die nur `n <= 31` kennen, weisen einen solchen Block ab.
 
 Die Bedingungen zählen in Auswertungsreihenfolge (links nach rechts über `&&` und `||`).
 `&&`/`||` werden mit Kurzschluss ausgewertet; eine nicht ausgewertete Bedingung hat kein E-Bit.
@@ -85,7 +87,7 @@ Eine Bedingung ist **abgedeckt**, wenn ein solches Paar existiert. Sonst meldet 
   Bedingungen zählt die Zeile des ersten Blattes.
 - Ab 9 Bedingungen hält die Liste höchstens 256 verschiedene Zeilen je Lauf, der Bericht
   höchstens 4096 je Entscheidung.
-- Entscheidungen mit mehr als 31 Bedingungen: keine Paarabdeckung, nur der Zähler
+- Entscheidungen mit mehr als 255 Bedingungen: keine Paarabdeckung, nur der Zähler
   (Warnung beim Übersetzen).
 - Ein Lauf, der über einen Stack-Canary-Abbruch, einen TMR-Abbruch oder ein Signal (SIGSEGV,
   SIGSYS) endet, schreibt keinen Dump: der Programmzustand ist dort nicht vertrauenswürdig.

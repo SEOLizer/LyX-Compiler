@@ -3303,7 +3303,7 @@ self.irAliasRuf := 0;
       if (peek64(self._mcMap + i * 32) == key) { return self._mcMap + i * 32; }
       i += 1;
     }
-    var nbytes: int64 := 2064;                       // n > 8: Anzahl, Ueberlauf, 256 Zeilen
+    var nbytes: int64 := 16 + 256 * 8 * ((2 * n + 64) / 64);   // n > 8: Anzahl, Ueberlauf, 256 Zeilen zu W Woertern
     if (n <= 8) { nbytes := (1 << (2 * n + 1)) / 8; if (nbytes < 8) { nbytes := 8; } }
     // #3529: hinter der Bitmap die n Bedingungsnamen, Blocklaenge auf 8 aufgerundet.
     var cond: int64 := self.nodeC0(stmt);
@@ -3334,7 +3334,7 @@ self.irAliasRuf := 0;
     return e;
   }
 
-  // Nummer einer Entscheidung ohne Block (mehr als 31 Bedingungen), einmal je Anweisung.
+  // Nummer einer Entscheidung ohne Block (mehr als 255 Bedingungen), einmal je Anweisung.
   fn _mcNummerOhneBlock(stmt: int64): int64 {
     var key: int64 := self.nodeOff(stmt);
     var i: int64 := 0;
@@ -3354,6 +3354,7 @@ self.irAliasRuf := 0;
   }
 
   // Bedingung mit Kurzschluss auswerten; acc sammelt je Blatt "ausgewertet" und "wahr".
+  // acc zeigt auf die Slot-Nummern der W Zeilenwoerter (#4028).
   fn _mcVal(node: int64, acc: int64, res: int64, leaf: int64, n: int64): int64 {
     if (self.nodeKind(node) == NK_BINOP && (self.nodeIVal(node) == 85 || self.nodeIVal(node) == 86)) {
       var lEnd: int64 := self.genLabel();
@@ -3368,20 +3369,40 @@ self.irAliasRuf := 0;
     }
     var v: int64 := self._t1Rechnung(IRO_CMP_NEQ, self.lowerExpr(node), self._konst(0));
     self.irAddInstrDirect(IRO_STORE_LOCAL, res, v, -1, 0);
-    var a: int64 := self.allocTemp();
-    self.irAddInstrDirect(IRO_LOAD_LOCAL, a, acc, -1, 0);
-    a := self._t1Rechnung(IRO_OR, a, self._konst(1 << leaf));
-    a := self._t1Rechnung(IRO_OR, a, self._t1Rechnung(IRO_MUL, v, self._konst(1 << (n + leaf))));
-    self.irAddInstrDirect(IRO_STORE_LOCAL, acc, a, -1, 0);
+    self._mcOder(acc, leaf, self._konst(1));
+    self._mcOder(acc, n + leaf, v);
     return leaf + 1;
+  }
+
+  // Zeilenbit `bit` := Zeilenbit | v (v ist 0 oder 1).
+  fn _mcOder(acc: int64, bit: int64, v: int64) {
+    var slot: int64 := peek64(acc + bit / 64 * 8);
+    var a: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_LOAD_LOCAL, a, slot, -1, 0);
+    a := self._t1Rechnung(IRO_OR, a, self._t1Rechnung(IRO_MUL, v, self._konst(1 << (bit % 64))));
+    self.irAddInstrDirect(IRO_STORE_LOCAL, slot, a, -1, 0);
   }
 
   fn _mcZeile(e: int64, acc: int64, ergebnis: int64) {
     var n: int64 := peek64(e + 24);
-    var a: int64 := self.allocTemp();
-    self.irAddInstrDirect(IRO_LOAD_LOCAL, a, acc, -1, 0);
-    if (ergebnis != 0) { a := self._t1Rechnung(IRO_OR, a, self._konst(1 << (2 * n))); }
-    self._mcRuf("__lyx_mcdc_rec"c, 14, self._konst(peek64(e + 16)), a, self._konst(n), 3);
+    var w: int64 := (2 * n + 64) / 64;
+    if (w == 1) {
+      var a: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_LOAD_LOCAL, a, peek64(acc), -1, 0);
+      // Das Ergebnisbit haengt am Zweig: in eine Kopie, nicht in den Akkumulator.
+      if (ergebnis != 0) { a := self._t1Rechnung(IRO_OR, a, self._konst(1 << (2 * n))); }
+      self._mcRuf("__lyx_mcdc_rec"c, 14, self._konst(peek64(e + 16)), a, self._konst(n), 3);
+      return;
+    }
+    var i: int64 := 0;
+    while (i < w) {
+      var x: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_LOAD_LOCAL, x, peek64(acc + i * 8), -1, 0);
+      if (ergebnis != 0 && i == 2 * n / 64) { x := self._t1Rechnung(IRO_OR, x, self._konst(1 << (2 * n % 64))); }
+      self._mcRuf("__lyx_mcdc_wort"c, 15, self._konst(i), x, 0, 2);
+      i += 1;
+    }
+    self._mcRuf("__lyx_mcdc_recw"c, 15, self._konst(peek64(e + 16)), self._konst(w), 0, 2);
   }
 
   fn _mcZaehl(off: int64) {
@@ -3395,19 +3416,26 @@ self.irAliasRuf := 0;
     var id: int64 := 0;
     var acc: int64 := 0 - 1;
     var res: int64 := self.allocTemp();
-    if (n <= 31) {
+    if (n <= 255) {   // CG_MCDC_MAX_BED
       e := self._mcBlock(stmt, n);
       id := peek64(e + 8);
       self._mcZaehl(id * 16);
-      acc := self.allocTemp();
-      self.irAddInstrDirect(IRO_STORE_LOCAL, acc, self._konst(0), -1, 0);
+      var mcW: int64 := (2 * n + 64) / 64;
+      acc := alloc(8 * 8);
+      var mcI: int64 := 0;
+      while (mcI < mcW) {
+        var mcS: int64 := self.allocTemp();
+        poke64(acc + mcI * 8, mcS);
+        self.irAddInstrDirect(IRO_STORE_LOCAL, mcS, self._konst(0), -1, 0);
+        mcI += 1;
+      }
       self._mcVal(cond, acc, res, 0, n);
     } else {
       // #3529: wie x86 (cg_genIf) zaehlt die Entscheidung mit eigener Nummer, nur ohne
       // Paarabdeckung (Zeilenbits 2n+1 <= 63). Die Nummer MUSS verbraucht werden, sonst
       // verschieben sich McdcAuswertungen/McdcWahr aller folgenden Entscheidungen gegen x86.
       id := self._mcNummerOhneBlock(stmt);
-      EPrintStrLn("warning: --mcdc-laufzeit: if-Entscheidung mit mehr als 31 Bedingungen: nur der Zaehler, keine Paarabdeckung"c);
+      EPrintStrLn("warning: --mcdc-laufzeit: if-Entscheidung mit mehr als 255 Bedingungen: nur der Zaehler, keine Paarabdeckung"c);
       self._mcZaehl(id * 16);
       self.irAddInstrDirect(IRO_STORE_LOCAL, res, self.lowerExpr(cond), -1, 0);
     }
