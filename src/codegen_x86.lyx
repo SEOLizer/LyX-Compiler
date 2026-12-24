@@ -1786,6 +1786,8 @@ pub type Codegen = class {
   localFnRetStruct:  int64;
   localFnTyp:        int64;  // #4042: fn(..)-Typknoten des Locals, -1 = keiner oder per Alias
   cgFnTyp:           int64;  // #4042: fn-Typknoten des gerade gerufenen Werts, -1 = unbekannt
+  utFnOk:            int64;  // #4042: je Wurzelknoten 1 = Funktionswert gegen seinen fn-Typ geprueft
+  utFnOkN:           int64;
   foldBuf:          int64;  // WP-10g: scratch for cg_tryFold constant-folding results
 
   // Temporary buffer tracking (BUG-02: prevent mmap leaks)
@@ -9141,7 +9143,9 @@ pub type Codegen = class {
     while (cur >= 0) {
       var wert: int64 := cur;
       if (pt >= 0) {
-        if (self.cg_nkind(pt) == 60 && self.cg_isFloatTypeName(self.cg_nsval(pt), self.cg_nslen(pt)) != 0
+        var pu: int64 := self.cg_utPlatz(pt);
+        if (pu >= 0) { wert := self.cg_utKnoten(cur, pu); }
+        else if (self.cg_nkind(pt) == 60 && self.cg_isFloatTypeName(self.cg_nsval(pt), self.cg_nslen(pt)) != 0
             && self.cg_istSicherGanz(cur) != 0) {
           wert := self.cg_castKnoten(cur, pt);
         }
@@ -18645,6 +18649,144 @@ pub type Codegen = class {
   // #4011: utype mit Grenzen oder neben anderen Faktoren darf nur dort stehen,
   // wo umgerechnet wird. fn-Typ, Typargument, Alias, Closure-Parameter: laut -- wie
   // _utStellenPruefen (ir_lower), dort zusaetzlich Parameter/Rueckgabe.
+  // Einheit eines Platzes im fn-Typ; ein eigener `type V = ..` verdeckt die utype V.
+  fn cg_utPlatz(t: int64): int64 {
+    var u: int64 := self.cg_utypeOfTypeNode(t);
+    if (u >= 0 && self.cg_hatTypDecl(self.topLevelHead, self.cg_nsval(t), self.cg_nslen(t)) != 0
+        && self.cg_utIstAlias(self.cg_nsval(t), self.cg_nslen(t)) == 0) { return 0 - 1; }
+    return u;
+  }
+
+  // #4042: nennt die Signatur (fn-Typknoten, Funktion oder Lambda) eine Einheit?
+  // `deklParams` = die Kette in c0 sind Parameterknoten (Typ in deren c0), sonst Typknoten.
+  fn cg_utSigHatUt(n: int64, deklParams: int64): int64 {
+    if (self.cg_utPlatz(self.cg_nc1(n)) >= 0) { return 1; }
+    var p: int64 := self.cg_nc0(n);
+    while (p >= 0) {
+      var t: int64 := p;
+      if (deklParams != 0) { t := self.cg_nc0(p); }
+      if (self.cg_utPlatz(t) >= 0) { return 1; }
+      p := self.cg_nnext(p);
+    }
+    return 0;
+  }
+
+  fn cg_utFnOkIst(ni: int64): int64 {
+    if (self.pNodes != self.cgMainNodes || ni < 0 || ni >= self.utFnOkN) { return 0; }
+    return peek8(self.utFnOk + ni);
+  }
+
+  // #4042: Der Wert `quelle` fliesst in ein Ziel vom fn-Typ `ziel` (-1 = kein
+  // fn-Typ). Nennt eine Seite Einheiten, muessen beide je Platz DIESELBE Einheit
+  // tragen: gewandelt wird nur am Aufruf, nach dem fn-Typ.
+  fn cg_utFnFluss(ziel: int64, quelle: int64) {
+    if (self.utypeCount == 0 || quelle < 0) { return; }
+    var q: int64 := 0 - 1;
+    var qDekl: int64 := 1;
+    var k: int64 := self.cg_nkind(quelle);
+    if (k == CGN_CLOSURE) { q := quelle; }
+    else if (k == CGN_IDENT) {
+      var nm: pchar := self.cg_nsval(quelle);
+      var nl: int64 := self.cg_nslen(quelle);
+      q := self.cg_fnTypVonName(nm, nl);
+      if (q >= 0) { qDekl := 0; }
+      else if (self.cg_findLocalIdx(nm, nl) < 0 && self.cg_findGlobalIdx(nm, nl) < 0) { q := self.cg_tlErsteFunc(nm, nl); }
+    }
+    var zu: int64 := 0;
+    if (ziel >= 0) { zu := self.cg_utSigHatUt(ziel, 0); }
+    var qu: int64 := 0;
+    if (q >= 0) { qu := self.cg_utSigHatUt(q, qDekl); }
+    if (zu == 0 && qu == 0) { return; }
+    var gleich: int64 := 0;
+    if (ziel >= 0 && q >= 0 && self.cg_utPlatz(self.cg_nc1(ziel)) == self.cg_utPlatz(self.cg_nc1(q))) {
+      var a: int64 := self.cg_nc0(ziel);
+      var b: int64 := self.cg_nc0(q);
+      gleich := 1;
+      while (a >= 0 && b >= 0) {
+        var bt: int64 := b;
+        if (qDekl != 0) { bt := self.cg_nc0(b); }
+        if (self.cg_utPlatz(a) != self.cg_utPlatz(bt)) { gleich := 0; }
+        a := self.cg_nnext(a);
+        b := self.cg_nnext(b);
+      }
+      if (a >= 0 || b >= 0) { gleich := 0; }
+    }
+    if (gleich == 0) { self.cg_utFehler("Funktionswert und fn-Typ haben nicht dieselben Einheiten"c); }
+    if (self.pNodes == self.cgMainNodes && quelle < self.utFnOkN) { poke8(self.utFnOk + quelle, 1); }
+  }
+
+  // #4042: In einem fn-Typ darf eine Einheit stehen, wo jeder Fluss in ihn
+  // geprueft wird: Typ eines Locals, Parameter einer freien Funktion oder eines
+  // Lambdas, Alias dieser Datei. Modulvariable, Feld, Element, Rueckgabe: nein.
+  fn cg_utFnStellen(erlaubt: int64, aliasOk: int64) {
+    var global: int64 := alloc(self.pNodeCount + 8);
+    var cur: int64 := self.cgMainHead;
+    while (cur >= 0) {
+      poke8(global + cur, 1);
+      if (self.cg_nkind(cur) == CGN_FUNC_DECL) {
+        var p: int64 := self.cg_nc0(cur);
+        var hat: int64 := 0;
+        while (p >= 0) {
+          self.cg_utFnTypErlauben(erlaubt, aliasOk, self.cg_nc0(p));
+          var zt: int64 := self.cg_fnTypKnoten(self.cg_nc0(p));
+          if (zt >= 0 && self.cg_utSigHatUt(zt, 0) != 0) { hat := 1; }
+          p := self.cg_nnext(p);
+        }
+        // `x.f(..)` ordnet seine Argumente an cg_utFnFluss vorbei.
+        if (hat != 0) {
+          var c: int64 := 0;
+          while (c < self.pNodeCount) {
+            if (self.cg_nkind(c) == CGN_CALL && self.cg_nival(c) == 1
+                && self.cg_seq(self.cg_nsval(c), self.cg_nslen(c), self.cg_nsval(cur), self.cg_nslen(cur)) != 0) {
+              self.cg_utFehler("Methodenform einer Funktion mit fn-Typ-Parameter mit Einheit"c);
+            }
+            c += 1;
+          }
+        }
+      }
+      if (self.cg_nkind(cur) == CGN_TYPE_DECL) {
+        var z: int64 := self.cg_nc0(cur);
+        if (z >= 0 && self.cg_nkind(z) == CGN_FN_PTR_NODE) { self.cg_utFnInneres(erlaubt, z); }
+      }
+      cur := self.cg_nnext(cur);
+    }
+    var k: int64 := 0;
+    while (k < self.pNodeCount) {
+      if (self.cg_nkind(k) == CGN_VAR_DECL && peek8(global + k) == 0) { self.cg_utFnTypErlauben(erlaubt, aliasOk, self.cg_nc0(k)); }
+      if (self.cg_nkind(k) == CGN_CLOSURE) {
+        var lp: int64 := self.cg_nc0(k);
+        while (lp >= 0) {
+          var lt: int64 := self.cg_nc0(lp);
+          if (lt >= 0 && self.cg_utypeOfTypeNode(lt) >= 0) { poke8(erlaubt + lt, 1); }
+          self.cg_utFnTypErlauben(erlaubt, aliasOk, lt);
+          lp := self.cg_nnext(lp);
+        }
+        var lr: int64 := self.cg_nc1(k);
+        if (lr >= 0 && self.cg_utypeOfTypeNode(lr) >= 0) { poke8(erlaubt + lr, 1); }
+      }
+      k += 1;
+    }
+    free(global, self.pNodeCount + 8);
+  }
+
+  // Die Einheiten-Namen direkt in einem fn-Typ (geschachtelte fn-Typen nicht).
+  fn cg_utFnInneres(erlaubt: int64, t: int64) {
+    var p: int64 := self.cg_nc0(t);
+    while (p >= 0) {
+      if (self.cg_utypeOfTypeNode(p) >= 0) { poke8(erlaubt + p, 1); }
+      p := self.cg_nnext(p);
+    }
+    var r: int64 := self.cg_nc1(t);
+    if (r >= 0 && self.cg_utypeOfTypeNode(r) >= 0) { poke8(erlaubt + r, 1); }
+  }
+
+  // Typknoten t an erlaubter Stelle: inline-fn-Typ oder Alias darauf.
+  fn cg_utFnTypErlauben(erlaubt: int64, aliasOk: int64, t: int64) {
+    if (t < 0) { return; }
+    if (self.cg_nkind(t) == CGN_FN_PTR_NODE) { self.cg_utFnInneres(erlaubt, t); }
+    else if (self.cg_fnTypKnoten(t) >= 0) { poke8(aliasOk + t, 1); }
+  }
+
   fn cg_utStellenPruefen() {
     var erlaubt: int64 := alloc(self.pNodeCount + 8);
     var k: int64 := 0;
@@ -18714,8 +18856,20 @@ pub type Codegen = class {
       k += 1;
     }
     var mehr: int64 := self.cg_utMehr();
+    if (self.pNodes == self.cgMainNodes) {
+      self.utFnOkN := self.pNodeCount;
+      self.utFnOk := alloc(self.pNodeCount + 8);
+    }
+    // Eigene Liste fuer Aliasnamen: oben gelten var-, con- und Feldtypen pauschal als erlaubt.
+    var aliasOk: int64 := alloc(self.pNodeCount + 8);
+    if (self.pNodes == self.cgMainNodes) { self.cg_utFnStellen(erlaubt, aliasOk); }
     k := 0;
     while (k < self.pNodeCount) {
+      // #4042: ein Alias auf einen fn-Typ mit Einheiten ausserhalb der geprueften Stellen.
+      if (mehr != 0 && self.cg_nkind(k) == 60 && peek8(aliasOk + k) == 0) {
+        var at: int64 := self.cg_fnTypKnoten(k);
+        if (at >= 0 && self.cg_utSigHatUt(at, 0) != 0) { self.cg_utFehler("fn-Typ-Alias mit Einheiten an dieser Stelle"c); }
+      }
       if (self.cg_nkind(k) == 60 && peek8(erlaubt + k) == 0) {
         var u: int64 := self.cg_findUtype(self.cg_nsval(k), self.cg_nslen(k));
         if (u >= 0 && (mehr != 0 || (peek64(self.utypes + u * 72 + 56) & 1) != 0)
@@ -18730,6 +18884,7 @@ pub type Codegen = class {
       k += 1;
     }
     free(erlaubt, self.pNodeCount + 8);
+    free(aliasOk, self.pNodeCount + 8);
   }
 
   // #4042: nennt der generische Aufruf eine Einheit, und ist die Funktion aus dieser Datei?
@@ -18973,6 +19128,11 @@ pub type Codegen = class {
     if (ni < 0) { return 0 - 1; }
     var k: int64 := self.cg_nkind(ni);
     if (k == CGN_IDENT) { return self.cg_utypeOfName(self.cg_nsval(ni), self.cg_nslen(ni)); }
+    // #4042: Ruf ueber einen Funktionswert -- Einheit des Ergebnisses steht am fn-Typ.
+    if (k == CGN_CALL && self.cg_nival(ni) == 0) {
+      var rt: int64 := self.cg_fnTypVonName(self.cg_nsval(ni), self.cg_nslen(ni));
+      if (rt >= 0) { return self.cg_utPlatz(self.cg_nc1(rt)); }
+    }
     // #4011: `-a` behaelt die Einheit.
     if (k == CGN_UNOP && self.cg_nival(ni) == CGT_MINUS) { return self.cg_utypeOfExpr(self.cg_nc0(ni)); }
     if (k == CGN_INDEX) { return self.cg_utypeOfElem(self.cg_nc0(ni)); }
@@ -22167,6 +22327,10 @@ pub type Codegen = class {
       self.cg_addPatch(patchPos, dataOff, 0, CG_PATCH_STR);
 
     } else if (k == CGN_IDENT) {
+      if (self.utypeCount > 0 && self.cg_utFnOkIst(ni) == 0) {   // #4042
+        var ift: int64 := self.cg_fnTypVonName(self.cg_nsval(ni), self.cg_nslen(ni));
+        if (ift >= 0 && self.cg_utSigHatUt(ift, 0) != 0) { self.cg_utFehler("Funktionswert mit Einheiten an ein Ziel ohne passenden fn-Typ"c); }
+      }
       var name: pchar := self.cg_nsval(ni);
       var nlen: int64 := self.cg_nslen(ni);
       // #2044: eine innere Funktion als WERT (`var f: fn(int64): int64 :=
@@ -23352,6 +23516,9 @@ pub type Codegen = class {
       }
 
     } else if (k == CGN_CLOSURE) {
+      if (self.utypeCount > 0 && self.cg_utFnOkIst(ni) == 0 && self.cg_utSigHatUt(ni, 1) != 0) {   // #4042
+        self.cg_utFehler("Lambda mit Einheiten an ein Ziel ohne passenden fn-Typ"c);
+      }
       // WP-02: anonymous closure: fn(params): rettype { body }
       // c0=params, c1=rettype, c2=body
       // Emits inner function inline (with jmp-around), then builds heap {fnPtr,envPtr}.
@@ -24996,6 +25163,12 @@ pub type Codegen = class {
         var av: int64 := peek64(buf + i * 8);
         var pt: int64 := self.cg_nc0(kn);
         var pu: int64 := self.cg_utypeOfTypeNode(pt);   // #4011: in die Einheit des Parameters
+        if (self.utypeCount > 0 && av >= 0) {   // #4042: Funktionswert an fn-Parameter
+          var zt: int64 := self.cg_fnTypKnoten(pt);
+          var fa: int64 := av;
+          if (self.cg_nkind(av) == CGN_NAMED_ARG) { fa := self.cg_nc0(av); }
+          if (zt >= 0) { self.cg_utFnFluss(zt, fa); }
+        }
         // #4042: `x: T` im Aufruf `f<Km>(..)` hat die Einheit des Typarguments.
         if (pu < 0 && self.utGenNi >= 0 && pt >= 0) {
           var tp: int64 := self.cg_nc3(defFuncNi);
@@ -31753,6 +31926,7 @@ pub type Codegen = class {
       // Startwert als Satz, auch `var h := plus;`.
       var vdInit: int64 := self.cg_nc1(ni);
       var vdSatz: int64 := 0;
+      if (self.utypeCount > 0) { self.cg_utFnFluss(self.cg_fnTypKnoten(typeNode), vdInit); }   // #4042
       // #3208: `var ok := a > b;` ist ein bool, auch ohne Typangabe.
       if (typeNode < 0 && vdInit >= 0 && self.cg_isBoolExpr(vdInit) != 0) {
         self.cg_setLocalType(localIdx, "bool"c, 4);
@@ -32474,6 +32648,10 @@ pub type Codegen = class {
       }
 
     } else if (k == CGN_ASSIGN) {
+      if (self.utypeCount > 0 && self.cg_nkind(self.cg_nc0(ni)) == CGN_IDENT) {   // #4042
+        var al: int64 := self.cg_nc0(ni);
+        self.cg_utFnFluss(self.cg_fnTypVonName(self.cg_nsval(al), self.cg_nslen(al)), self.cg_nc1(ni));
+      }
       // #3840: neuen Wert bauen, dann den alten Block zurueckgeben.
       if (self.cg_istEnumFrei(self.cg_nc1(ni))) {
         var zl: int64 := self.cg_nc0(ni);
@@ -46338,6 +46516,8 @@ pub type Codegen = class {
     self.localFnRetStruct := alloc(self.localCap * 8);   // #3603
     self.localFnTyp       := alloc(self.localCap * 8);   // #4042
     self.cgFnTyp          := 0 - 1;
+    self.utFnOk           := 0;
+    self.utFnOkN          := 0;
 
     // BUG-02: Temporary buffer tracking (prevent mmap leaks)
     self.tempBufCap   := 64;
@@ -49517,7 +49697,7 @@ pub type Codegen = class {
   // Huelle (#3552/#3554), sonst der Lyx-Eintrag wie bisher.
   fn cg_emitFuncRef(ni: int64, name: pchar, nlen: int64) {
     // #4011: als Wert gerufen liefe der Ruf an der Umrechnung vorbei.
-    if (self.utypeCount > 0 && self.cg_findDefault(name, nlen, CG_UT_MARKE + 2) >= 0) {
+    if (self.utypeCount > 0 && self.cg_utFnOkIst(ni) == 0 && self.cg_findDefault(name, nlen, CG_UT_MARKE + 2) >= 0) {
       self.cg_utFehler("Funktion mit utype in der Signatur als Funktionswert"c);
     }
     if (self.cg_cbIstKnoten(ni) != 0) { self.cg_cbAdresse(name, nlen); }

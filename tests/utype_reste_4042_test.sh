@@ -294,4 +294,86 @@ fn main(): int64 {
 }
 ' "3.500000 4.500000 5.500000 7.000000 7.500000 8.500000 9.000000 18.000000"
 
+# ---- fn-Typ, Funktion als Wert, Lambda-Parameter mit Einheiten
+wert "Einheiten am fn-Typ: Wandlung am Aufruf" "x86" 'dim L; dim T;
+utype M: L = 1;
+utype Km: L = 1000;
+type F = fn(Km): M;
+fn d(x: Km): M { return x; }
+fn m(x: M): M { return x + x; }
+fn neun(a: Km, b: Km, c: Km, d2: Km, e: Km, f: Km, g: Km, h: Km): M { return a + h; }
+fn p(f: fn(Km): M, k: M): M { return f(k); }
+fn pa(f: F): M { var k: M := 4000; return f(k); }
+fn main(): int64 {
+  var f: fn(Km): M := d;
+  var g: F := d;
+  var h: fn(Km, Km, Km, Km, Km, Km, Km, Km): M := neun;
+  var k: M := 2000;
+  PrintLn(f(k)); PrintLn(g(k)); PrintLn(p(d, k)); PrintLn(pa(d));
+  var mm: fn(M): M := m; var km: Km := 1;
+  PrintLn(mm(mm(km))); PrintLn(h(k,k,k,k,k,k,k,k));
+  var r: Km := f(k); PrintLn(r);
+  PrintLn(f(k) + km);
+  var l: fn(Km): M := fn(x: Km): M { return x; };
+  PrintLn(l(k));
+  var z: int64 := 7;
+  var cl: closure(Km): M := fn(x: Km): M { if (z > 0) { return x; } return x; };
+  PrintLn(cl(k));
+  var w: fn(Km): M := g; PrintLn(w(k));
+  f := d; PrintLn(f(5));
+  return 0;
+}' "2000.000000 2000.000000 2000.000000 4000.000000 4000.000000 4000.000000 2.000000 3000.000000 2000.000000 2000.000000 2000.000000 5000.000000"
+wert "gefangener Funktionswert mit Einheit" "x86" 'dim L; dim T;
+utype M: L = 1;
+utype Km: L = 1000;
+fn d(x: Km): M { return x; }
+fn plain(x: f64): f64 { return x; }
+fn main(): int64 { var f: fn(Km): M := d; var k: M := 3000; var g: closure(): int64 := fn(): int64 { PrintLn(f(k)); return 0; }; g(); return 0; }' "3000.000000"
+FH='dim L; dim T;
+utype M: L = 1;
+utype Km: L = 1000;
+utype S: T = 1;
+type F = fn(Km): M;
+fn d(x: Km): M { return x; }
+fn plain(x: f64): f64 { return x; }'
+laut "fn-Typ: fn main(): int64 { var f: fn(M): M := d; return 0;" "$FH"'
+fn main(): int64 { var f: fn(M): M := d; return 0; }' "nicht dieselben Einheiten"
+laut "fn-Typ: fn main(): int64 { var f: fn(Km): M := plain; retu" "$FH"'
+fn main(): int64 { var f: fn(Km): M := plain; return 0; }' "nicht dieselben Einheiten"
+laut "fn-Typ: fn main(): int64 { var f: fn(f64): f64 := d; retur" "$FH"'
+fn main(): int64 { var f: fn(f64): f64 := d; return 0; }' "nicht dieselben Einheiten"
+laut "fn-Typ: fn main(): int64 { var f := d; return 0; }" "$FH"'
+fn main(): int64 { var f := d; return 0; }' "nicht dieselben Einheiten"
+laut "fn-Typ: fn main(): int64 { var f: F := d; var g: fn(M): M " "$FH"'
+fn main(): int64 { var f: F := d; var g: fn(M): M := f; return 0; }' "nicht dieselben Einheiten"
+laut "fn-Typ: fn main(): int64 { var f: F := d; f := plain; retu" "$FH"'
+fn main(): int64 { var f: F := d; f := plain; return 0; }' "nicht dieselben Einheiten"
+laut "fn-Typ: fn p(f: F): int64 { return 0; }" "$FH"'
+fn p(f: F): int64 { return 0; }
+fn main(): int64 { return p(plain); }' "nicht dieselben Einheiten"
+laut "fn-Typ: fn p(a: int64): int64 { PrintLn(a); return 0; }" "$FH"'
+fn p(a: int64): int64 { PrintLn(a); return 0; }
+fn main(): int64 { return p(d); }' "als Funktionswert"
+laut "fn-Typ: fn p(a: int64, f: F): int64 { return 0; }" "$FH"'
+fn p(a: int64, f: F): int64 { return 0; }
+fn main(): int64 { var k: int64 := 0; return k.p(plain); }' "Methodenform"
+laut "fn-Typ: var g: F;" "$FH"'
+var g: F;
+fn main(): int64 { return 0; }' "an dieser Stelle"
+laut "fn-Typ: type St = struct { f: F; };" "$FH"'
+type St = struct { f: F; };
+fn main(): int64 { return 0; }' "an dieser Stelle"
+laut "fn-Typ: fn r(): F { return d; }" "$FH"'
+fn r(): F { return d; }
+fn main(): int64 { return 0; }' "an dieser Stelle"
+laut "fn-Typ: fn main(): int64 { var a: [2]F; return 0; }" "$FH"'
+fn main(): int64 { var a: [2]F; return 0; }' "an dieser Stelle"
+laut "fn-Typ: var g: fn(Km): M;" "$FH"'
+var g: fn(Km): M;
+fn main(): int64 { return 0; }' "fn-Typ"
+laut "fn-Typ: fn main(): int64 { var f: F := d; var s: S := 1; v" "$FH"'
+fn main(): int64 { var f: F := d; var s: S := 1; var m: M := f(s); return 0; }' "Dimensionsgrenzen"
+laut "fn-Typ: fn main(): int64 { var f: F := d; var m: S := f(1)" "$FH"'
+fn main(): int64 { var f: F := d; var m: S := f(1); return 0; }' "Dimensionsgrenzen"
+
 [ "$FAIL" = 0 ] && echo "ALL PASS" && exit 0; exit 1
