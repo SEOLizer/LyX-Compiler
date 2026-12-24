@@ -207,7 +207,8 @@ lyxref/modul|tests/lyxref_modul_test.sh
 emi|tests/emi_test.sh
 kombi|tests/kombi_test.sh
 kombi/bekannt|tests/kombi_test.sh
-kombi/einheiten|tests/kombi_test.sh"
+kombi/einheiten|tests/kombi_test.sh
+archiv|tests/archiv_lesen_3905_test.sh"
 
 covered_dirs=""
 # Aussage 5: die Laeuferlisten zaehlen nur, solange ihr Laeufer gefahren wird.
