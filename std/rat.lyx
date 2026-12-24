@@ -8,6 +8,7 @@ unit std.rat;
 
 import std.math;
 import std.i128;
+import std.libm;
 
 // ── Was diese Einheit zusichert ──────────────────────────────────────────────
 //
@@ -73,13 +74,14 @@ fn _i64min(): int64 { return (0 - 9223372036854775807) - 1; }
 //   96..111  RatFormatDecimal (Produkt)
 //   112..127 RatFormatDecimal (Quotient)
 //   128..135 RatFormatDecimal (Rest)
+//   144..215 _addBreit (Summanden, Summe, Quotient, Rest)
 //
 // Das Ergebnis jeder Funktion bleibt dadurch unveraendert — es entfaellt nur
 // das Holen und Zurueckgeben des Speichers.
 var _buf: int64 := 0;
 
 fn _scratch(): int64 {
-  if (_buf == 0) { _buf := alloc(144); }
+  if (_buf == 0) { _buf := alloc(224); }
   return _buf;
 }
 
@@ -224,9 +226,35 @@ pub fn RatAdd(a: Rat, b: Rat): Rat {
   var n1: int64 := _mulChk(a.num, bd);
   var n2: int64 := _mulChk(b.num, a.den / g);
   var num: int64 := _addChk(n1, n2);
-  if (_ovf != 0) { return _nar(); }
+  if (_ovf != 0) { return _addBreit(a, b, g); }
   // Nach der Addition kann der Zaehler noch einen Faktor von g enthalten
   // (1/6 + 1/3 = 3/6 = 1/2), deshalb hier erneut kuerzen.
+  return RatNew(num, den);
+}
+
+// #3962: Zwischenzaehler ueber int64 hinaus. In 128 Bit summieren und ERST
+// kuerzen (der gemeinsame Faktor steckt in g), dann auf int64 pruefen.
+fn _addBreit(a: Rat, b: Rat, g: int64): Rat {
+  var n1: int64 := _scratch() + 144;
+  var n2: int64 := _scratch() + 160;
+  var s: int64 := _scratch() + 176;
+  var q: int64 := _scratch() + 192;
+  var rem: int64 := _scratch() + 208;
+  var bd: int64 := b.den / g;
+  I128Mul64S(a.num, bd, n1);
+  I128Mul64S(b.num, a.den / g, n2);
+  I128Add(n1, n2, s);
+  var neg: bool := I128IsNeg(s);
+  I128Abs(s, s);
+  I128DivRemU64(s, g, q, rem);
+  var g2: int64 := GCD(peek64(rem), g);
+  I128DivRemU64(s, g2, q, rem);
+  if (I128Hi(q) != 0 || I128Lo(q) < 0) { return _nar(); }
+  var num: int64 := I128Lo(q);
+  _ovf := 0;
+  var den: int64 := _mulChk(a.den / g2, bd);
+  if (_ovf != 0) { return _nar(); }
+  if (neg) { num := 0 - num; }
   return RatNew(num, den);
 }
 
@@ -414,16 +442,33 @@ pub fn RatFrac(a: Rat): Rat {
 
 // ── Umwandlung nach und von f64 ──────────────────────────────────────────────
 
-// Ganzteil und Rest getrennt umwandeln. Die naive Form (num as f64)/(den as f64)
-// rundet bei Zaehlern ueber 2^53 zweimal — einmal in jeder Konvertierung, dann
-// noch in der Division. Ueber den Rest bleibt der Fehler auf eine Rundung
-// beschraenkt, solange der Ganzteil selbst exakt darstellbar ist.
+// #3962: GENAU EINE Rundung (Haelfte zur geraden). Jede Umwandlung einzeln
+// wuerde Zaehler, Nenner und Summe getrennt runden. Deshalb: Quotient binaer
+// auf 55 Bit dividieren, alles darunter als Haftbit, einmal nach f64, skalieren.
 pub fn RatToF64(a: Rat): f64 {
-  if (a.den == 0) { return 0.0; }
-  var q: int64 := a.num / a.den;
-  var r: int64 := a.num % a.den;
-  if (r == 0) { return q as f64; }
-  return (q as f64) + ((r as f64) / (a.den as f64));
+  if (a.den == 0 || a.num == 0) { return 0.0; }
+  var n: int64 := a.num;
+  if (n < 0) { n := 0 - n; }
+  var d: int64 := a.den;
+  var q: int64 := n / d;
+  var r: int64 := n % d;
+  var e: int64 := 0;
+  var haft: int64 := 0;
+  while (q >= 36028797018963968) {          // 2^55
+    haft := haft | (q & 1);
+    q := q >> 1;
+    e := e + 1;
+  }
+  while (q < 18014398509481984) {           // 2^54
+    q := q << 1;
+    e := e - 1;
+    if (r >= d - r) { r := r - (d - r); q := q | 1; }   // 2r >= d, ohne Ueberlauf
+    else { r := r + r; }
+  }
+  if (r != 0 || haft != 0) { q := q | 1; }
+  var f: f64 := lmLdexp(q as f64, e);
+  if (a.num < 0) { return 0.0 - f; }
+  return f;
 }
 
 // Exakte Darstellung eines f64 als Bruch — jeder endliche f64 IST rational,
@@ -487,73 +532,65 @@ pub fn RatFromF64Exact(x: f64): Rat {
 //   RatFromF64(pi, 10)   = 22/7
 //   RatFromF64(pi, 100)  = 311/99
 //   RatFromF64(pi, 1000) = 355/113
+//
+// #3962: x wird als EXAKTER Bruch m / 2^s entwickelt; die fruehere Entwicklung
+// in f64 verstaerkte ihre Rundungsfehler mit jedem Schritt. Ab |x| >= 2^63: NaR.
 pub fn RatFromF64(x: f64, maxDen: int64): Rat {
   if (x != x || maxDen < 1) { return _nar(); }
   var neg: bool := x < 0.0;
   var v: f64 := x;
   if (neg) { v := 0.0 - v; }
   if (v > 9223372036854775000.0) { return _nar(); }
-  // Zaehler und Nenner der letzten beiden Naeherungsbrueche
-  var h1: int64 := 1;
-  var h0: int64 := 0;
-  var k1: int64 := 0;
-  var k0: int64 := 1;
-  var b: f64 := v;
-  var running: bool := true;
-  var steps: int64 := 0;
-  while (running && steps < 64) {
-    var fl: f64 := FloorF64(b);
-    if (fl > 9223372036854775000.0) {
-      running := false;
-    } else {
-      var ai: int64 := fl as int64;
-      var rest: f64 := b - fl;
-      // Passt der naechste Nenner noch? Die Frage vor der Multiplikation
-      // stellen, sonst laeuft genau die Rechnung ueber, die den Abbruch
-      // ausloesen sollte.
-      var tooBig: bool := false;
-      if (k1 > 0) {
-        var room: int64 := (maxDen - k0) / k1;
-        if (ai > room) { tooBig := true; }
-      }
-      if (tooBig) {
-        // Bei einem f64 als Eingabe liegt der Rest-Nenner nicht vor, mit dem
-        // das exakte Kriterium arbeitet. Hier entscheidet deshalb der direkte
-        // Fehlervergleich der beiden Kandidaten — bei Gleichstand gewinnt der
-        // kleinere Nenner. Beide Wege liefern dieselbe Antwort; dieser kostet
-        // nur zwei Divisionen mehr.
-        var t: int64 := (maxDen - k0) / k1;
-        if (t > 0) {
-          _ovf := 0;
-          var hs: int64 := _addChk(_mulChk(t, h1), h0);
-          var ks: int64 := _addChk(_mulChk(t, k1), k0);
-          if (_ovf == 0) {
-            var eConv: f64 := v - ((h1 as f64) / (k1 as f64));
-            var eSemi: f64 := v - ((hs as f64) / (ks as f64));
-            if (eConv < 0.0) { eConv := 0.0 - eConv; }
-            if (eSemi < 0.0) { eSemi := 0.0 - eSemi; }
-            if (eSemi < eConv) { h1 := hs; k1 := ks; }
-          }
-        }
-        running := false;
-      } else {
-        _ovf := 0;
-        var h2: int64 := _addChk(_mulChk(ai, h1), h0);
-        var k2: int64 := _addChk(_mulChk(ai, k1), k0);
-        if (_ovf != 0) {
-          running := false;
-        } else {
-          h0 := h1; h1 := h2;
-          k0 := k1; k1 := k2;
-          if (rest == 0.0) { running := false; } else { b := 1.0 / rest; }
-        }
-      }
-    }
-    steps := steps + 1;
+  // Unter 2^-64 liegt x naeher an 0 als an jedem 1/k mit k <= INT64_MAX.
+  if (v < 0.000000000000000000054210108624275221700372640043497) { return _raw(0, 1); }
+  var s: int64 := 0;
+  while (v != FloorF64(v)) { v := v * 2.0; s := s + 1; }
+  var m: int64 := v as int64;
+  if (neg) { m := 0 - m; }
+  if (s == 0) { return _raw(m, 1); }
+  if (s <= 62) { return RatApprox(RatNew(m, 1 << s), maxDen); }
+  return _approxKlein(m, s, maxDen);
+}
+
+// x = m / 2^s mit s >= 63, also |x| < 2^-10: nur der erste Entwicklungsschritt
+// (2^s geteilt durch |m|) braucht mehr als 64 Bit.
+fn _approxKlein(m: int64, s: int64, maxDen: int64): Rat {
+  var am: int64 := m;
+  if (am < 0) { am := 0 - am; }
+  var a1: int64 := 0;
+  var r: int64 := 1;                          // fuehrende 1 von 2^s
+  if (r >= am) { r := 0; a1 := 1; }
+  var gross: bool := false;
+  var i: int64 := 0;
+  while (i < s) {
+    r := r << 1;                              // r < am < 2^53
+    if (a1 >= 4611686018427387904) { gross := true; }
+    a1 := a1 << 1;
+    if (r >= am) { r := r - am; a1 := a1 | 1; }
+    i := i + 1;
   }
-  if (k1 == 0) { return _nar(); }
-  if (neg) { h1 := 0 - h1; }
-  return RatNew(h1, k1);
+  var hi: int64 := 0;
+  var lo: int64 := 0;
+  if (s >= 64) { hi := 1 << (s - 64); } else { lo := 1 << s; }
+  var z: int64 := 1;
+  if (m < 0) { z := 0 - 1; }
+  if (gross || a1 > maxDen) {
+    // 0/1 gegen den Semikonvergenten 1/maxDen: 2*|m|*maxDen gegen 2^s
+    if (_konvergenteGewinnt(am, maxDen, hi, lo)) { return _raw(0, 1); }
+    return _raw(z, maxDen);
+  }
+  return _approx(am, r, 1, 0, a1, 1, maxDen, hi, lo, m < 0);
+}
+
+// 2*q*ks <= Ausgangsnenner (128 Bit, hi:lo)?
+fn _konvergenteGewinnt(q: int64, ks: int64, denHi: int64, denLo: int64): bool {
+  var lhs: int64 := _scratch() + 48;
+  var dbl: int64 := _scratch() + 64;
+  var rhs: int64 := _scratch() + 80;
+  I128Mul64U(q, ks, lhs);
+  I128Shl(lhs, 1, dbl);
+  I128Set(rhs, denHi, denLo);
+  return I128CmpU(dbl, rhs) <= 0;
 }
 
 // Dasselbe fuer einen Bruch, der schon exakt ist. Nuetzlich, um einen ueber
@@ -566,11 +603,19 @@ pub fn RatApprox(a: Rat, maxDen: int64): Rat {
   var neg: bool := a.num < 0;
   var p: int64 := a.num;
   if (neg) { p := 0 - p; }
-  var q: int64 := a.den;
-  var h1: int64 := 1;
-  var h0: int64 := 0;
-  var k1: int64 := 0;
-  var k0: int64 := 1;
+  return _approx(p, a.den, 1, 0, 0, 1, maxDen, 0, a.den, neg);
+}
+
+// Kettenbruch ab dem Stand p/q mit den letzten beiden Naeherungsbruechen
+// h1/k1 und h0/k0. denHi:denLo ist der Nenner des Ausgangsbruchs.
+fn _approx(pIn: int64, qIn: int64, h1In: int64, h0In: int64, k1In: int64, k0In: int64,
+           maxDen: int64, denHi: int64, denLo: int64, neg: bool): Rat {
+  var p: int64 := pIn;
+  var q: int64 := qIn;
+  var h1: int64 := h1In;
+  var h0: int64 := h0In;
+  var k1: int64 := k1In;
+  var k0: int64 := k0In;
   var running: bool := true;
   while (running && q != 0) {
     var ai: int64 := p / q;
@@ -589,13 +634,7 @@ pub fn RatApprox(a: Rat, maxDen: int64): Rat {
         if (_ovf == 0) {
           // 2*q*ks gegen den Ausgangsnenner. Das Produkt reicht bis knapp an
           // 2^127 heran und wird deshalb in 128 Bit gebildet.
-          var lhs: int64 := _scratch() + 48;
-          var dbl: int64 := _scratch() + 64;
-          var rhs: int64 := _scratch() + 80;
-          I128Mul64U(q, ks, lhs);
-          I128Shl(lhs, 1, dbl);
-          I128SetU64(rhs, a.den);
-          var convWins: bool := I128CmpU(dbl, rhs) <= 0;
+          var convWins: bool := _konvergenteGewinnt(q, ks, denHi, denLo);
           if (!convWins) { h1 := hs; k1 := ks; }
         }
       }
