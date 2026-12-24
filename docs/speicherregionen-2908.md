@@ -88,7 +88,13 @@ Alle Prüfungen laufen in sema (`_srPruefen`) und damit vor dem Codegen.
 | `@redundant` in einer `ro`-Region | `region: @redundant in einer ro-Region geht nicht` |
 | `ro`-Variable bei `--shared`, `--emit=obj`, macOS, Windows, Kernel | `region: Variablen in ro-Regionen brauchen ein Linux-Programm` |
 | `move` in eine `ro`-Region | `move: die Region des Ziels ist schreibgeschuetzt (ro)` |
-| Typ kein Ganzzahltyp, `bool`, `f64`, `f32`; auch Array | `region: nur ganzzahlige Typen, bool, f64 und f32` |
+| Typ weder Ganzzahltyp, `bool`, `f64`, `f32` noch festes Array oder Struct (Klasse, dynamisches Array, Map) | `region: nur ganzzahlige Typen, bool, f64, f32, feste Arrays und Structs` |
+| Aggregat in einer `ro`-Region | `region: eine ro-Region nimmt nur Skalare auf` |
+| Zuweisung an ein Aggregat als Ganzes | `region: ein Aggregat in einer Region wird nur feld- oder elementweise beschrieben` |
+| Aggregat mit `@redundant` | `region: @redundant ist fuer Aggregate nicht umgesetzt` |
+| `[N][M]T` oder Array aus Structs mit Startwert | `... keinen Anfangswert` |
+| Struct mit Laufzeit-Startwert | `... Anfangswert` |
+| `move` in ein Aggregat | `move: das Ziel muss ein einzelner Wert sein, kein Aggregat` |
 | Region voll | `region: kein Platz mehr in der Region` |
 | `region` an lokaler Variable | `region: nur an Modulvariablen zulaessig` |
 | `move` in Ausdruck, match, try, repeat oder Abschluss | `move: nur als Anweisung in einem Block` |
@@ -103,10 +109,16 @@ Alle Prüfungen laufen in sema (`_srPruefen`) und damit vor dem Codegen.
 | anderes Ziel (arm-cm, Windows-ARM64 und weitere) | `region und move sind auf diesem Ziel nicht umgesetzt` |
 | mehr als 64 `@redundant`-Variablen in Regionen und auf Modulebene zusammen, arm64 und riscv64 | `zu viele @redundant-Variablen in Regionen und auf Modulebene` |
 
-Platzbedarf je Variable: 8 Byte; mit `@redundant` 8200 Byte (Zelle A plus zwei
+Platzbedarf je Skalar: 8 Byte; mit `@redundant` 8200 Byte (Zelle A plus zwei
 Zellen im Abstand `CG_TMR_STRIDE` = 4096). Die Zahl steht zweimal
 (`SP_TMR_BYTES` in `src/speicherprofil.lyx`, `cg_regionPlatz` im Codegen); die
 beiden müssen übereinstimmen.
+
+**Aggregate (#4021).** Feste Arrays `[N]T`, `[N][M]T` und Structs liegen mit ihren
+Bytes in der Region (Kopf und Elemente, bei `[N]Struct` auch die Objekte). Der
+8-Byte-Zeiger der Variablen liegt außerhalb. Was eine Referenz im Aggregat bezeichnet
+(Zeichenkette, Objekt, dynamisches Array), liegt nicht in der Region. Ein Überlauf
+fällt erst im Codegen auf.
 
 ## 5. Erzeugnis
 
@@ -198,7 +210,7 @@ zulässt.
 
 ## 8. Prüfung
 
-`tests/speicherregionen_2908_test.sh` (92 Fälle); `tests/speicherregionen_ro_4021_test.sh` misst `ro` misst am Erzeugnis: Offsets,
+`tests/speicherregionen_2908_test.sh` (91 Fälle); `tests/speicherregionen_agg_4021_test.sh` misst die Lage der Aggregate; `tests/speicherregionen_ro_4021_test.sh` misst `ro` misst am Erzeugnis: Offsets,
 Abstand, drei Zellen, Überstimmen einer verfälschten Kopie, Zähler und Handler mit
 und ohne Hook, Trap, die Ablage auf arm64, riscv64 (qemu), wasm32 (node) und lyxos
 (lokaler LBF-Lader, nur Ganzzahl), jede Abweisung mit zulässiger Gegenform.
@@ -215,10 +227,6 @@ und ohne Hook, Trap, die Ablage auf arm64, riscv64 (qemu), wasm32 (node) und lyx
 - **Lokale Variablen in einer Region:** Rekursion bräuchte je Region einen Stapel zur
   Laufzeit und eine zweite Adressform für jeden Zugriff auf eine Lokale. Allein
   `src/codegen_x86.lyx` hat 74 Aufrufe von `cg_findLocalIdx`.
-- **Aggregate** in Regionen: Arrays und Strukturen bekommen ihren Block im
-  Hauptdurchlauf; die Region verlegt heute nur den 8-Byte-Platz. `src/codegen_x86.lyx`
-  nennt `globalIsArray` an 29 Stellen, `src/ir_lower.lyx` braucht dieselbe
-  Verlegung.
 - **MMU-Schutz für `ro` auf den IR-Zielen:** Dort fehlt ein `mprotect` beim Start.
 - **LNF-04, Unterbrechung (#4022):** Auf x86-64 überlebt der Schreibzugriff eines
   Signalbehandlers die Unterbrechung eines Schreibens, Lesens oder Sweeps derselben

@@ -639,7 +639,8 @@ RegionKlausel       = "region" Ident ;
 (* #2908: `region NAME` legt eine MODULVARIABLE in die benannte Speicherregion
    des Zielprofils (--speicherprofil=DATEI). `region` ist ein weiches Wort: es
    steht nur hinter dem Typ einer `var`/`let`-Deklaration, wo sonst nie ein
-   Bezeichner folgen kann. Zulaessig: ganzzahlige Typen, bool, f64 und f32, auch
+   Bezeichner folgen kann. Zulaessig: feste Arrays und Structs (#4021, ohne
+   @redundant) sowie ganzzahlige Typen, bool, f64 und f32, diese auch
    mit `@redundant` (alle drei Zellen liegen dann in der Region). Abgewiesen,
    jeweils zur Uebersetzungszeit: kein Zielprofil, unbekannte Region,
    ein anderer Typ, `@redundant(register)`, eine lokale Variable, ein anderes Ziel

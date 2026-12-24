@@ -142,7 +142,7 @@ nein abw.unbekannte-region p.txt 'var r: int64 region NIRGENDS := 1;
 fn main(): int64 { return 0; }' "unbekannte Region"
 nein abw.ohne-profil "" 'var r: int64 region SRAM := 1;
 fn main(): int64 { return 0; }' "ohne Zielprofil"
-nein abw.array p.txt 'var r: [4]int64 region SRAM;
+nein abw.array p.txt 'var r: array<int64> region SRAM;
 fn main(): int64 { return 0; }' "nur ganzzahlige Typen"
 nein abw.lokale-region p.txt 'fn main(): int64 { var x: int64 region SRAM := 1; return 0; }' "nur an Modulvariablen"
 nein abw.quelle-nach-move p.txt 'var g: int64 region SRAM := 1;
@@ -445,7 +445,7 @@ unit_nein() {
 }
 unit_nein unit.quelle-nach-move 'var g: int64 region SRAM := 1;' 'var x: int64 := 2; move x to g; return x;' "nach dem move ungueltig"
 unit_nein unit.ro 'var g: int64 region ROM := 3;' 'g := 1; return g;' "schreibgeschuetzt (ro)"
-unit_nein unit.array 'var g: [4]int64 region SRAM;' 'return 0;' "nur ganzzahlige Typen"
+unit_nein unit.array 'var g: array<int64> region SRAM;' 'return 0;' "nur ganzzahlige Typen"
 unit_nein unit.typ 'var g: int32 region SRAM := 1;' 'var x: int64 := 2; move x to g; return g;' "denselben ausdruecklich"
 
 # Nicht umgesetzte Ziele: laut abgewiesen.

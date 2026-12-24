@@ -14722,6 +14722,13 @@ self.irAliasRuf := 0;
   // #3879: Platz in Region ri, EIN Block je Region fuer das ganze Programm (auch ueber
   // Units), ab einer Seitengrenze, wie cg_regionPlatz auf x86. Liefert den Index der Zelle A.
   fn _regionPlatz(ri: int64, tmr: bool): int64 {
+    var bytes: int64 := SP_SLOT_BYTES;
+    if tmr { bytes := SP_TMR_BYTES; }
+    return self._regionBytes(ri, bytes);
+  }
+
+  // #4021: `bytes` (auf 8 gerundet) in Region ri; liefert den Index der ersten Zelle.
+  fn _regionBytes(ri: int64, bytes: int64): int64 {
     var r: int64 := self._regTab + ri * 16;   // [Basisindex + 1, belegte Byte]
     if peek64(r) == 0 {
       if SpGroesse(ri) > IR_REGION_MAX {
@@ -14735,8 +14742,7 @@ self.irAliasRuf := 0;
       poke64(r, self.globalNameCnt + 1);
       self._leerePlaetze((SpGroesse(ri) + 7) / 8);
     }
-    var bytes: int64 := SP_SLOT_BYTES;
-    if tmr { bytes := SP_TMR_BYTES; }
+    bytes := (bytes + 7) / 8 * 8;
     var off: int64 := peek64(r + 8);
     if off + bytes > SpGroesse(ri) {
       EPrintStrLn("error: region: kein Platz mehr in der Region (#2908)"c);
@@ -15199,7 +15205,11 @@ self.irAliasRuf := 0;
   // Objekte liegen in EINEM zusammenhaengenden, genullten Block (Arena bzw.
   // mmap), die Slots werden in einer Laufzeitschleife gesetzt. p = Kopfzeiger.
   fn _arrFrischeObjekte(p: int64, n: int64, sz: int64) {
-    var blk: int64 := self._arenaAlloc(n * sz);
+    self._arrObjekteIn(p, n, sz, self._arenaAlloc(n * sz));
+  }
+
+  // Die n Objekte liegen in blk; Slot i von p zeigt auf Objekt i.
+  fn _arrObjekteIn(p: int64, n: int64, sz: int64, blk: int64) {
     var b16: int64 := self._t1Rechnung(IRO_ADD, p, self._konst(16));
     var iS: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_STORE_LOCAL, iS, self._konst(0), -1, 0);
@@ -21682,7 +21692,20 @@ self.irAliasRuf := 0;
         }
         // #3879: Platz in der Region VOR dem Namenssatz (kann den Block anhaengen).
         var ggZelle: int64 := 0 - 1;
-        if ggReg < spAnz { ggZelle := self._regionPlatz(ggReg, (self.nodeIVal(ggCur) & 4) != 0); }
+        if ggReg < spAnz && self._regionAgg(ggCur) == 0 {
+          var ggRt: int64 := self.nodeC0(ggCur);
+          if ggRt < 0 || self.nodeKind(ggRt) != NK_TYPE_NAME || SpSkalarName(self.nodeSVal(ggRt), self.nodeSLen(ggRt)) == 0 {
+            EPrintStr("lyxc: region: nur ganzzahlige Typen, bool, f64, f32, feste Arrays und Structs, Variable '"c);
+            sys_write(2, self.nodeSVal(ggCur) as int64, self.nodeSLen(ggCur));
+            EPrintStrLn("' (#4021)"c);
+            exit(1);
+          }
+        }
+        // #4021: ein Aggregat behaelt seinen Zeigerplatz; die Bytes legt _modInitEinheit
+        // in die Region.
+        if ggReg < spAnz {
+          if self._regionAgg(ggCur) == 0 { ggZelle := self._regionPlatz(ggReg, (self.nodeIVal(ggCur) & 4) != 0); }
+        }
         else if ggTmr && ggSchon < 0 { ggZelle := self._redGPlatz((self.nodeIVal(ggCur) >> 8) & 0xFFFFFF); }
         var ggStrOff:  int64 := self.irAddString(ggNamePtr, ggNameLen);
         self._globalNamePlatz();
@@ -22215,6 +22238,7 @@ self.irAliasRuf := 0;
       if self._istMapName(ty) != 0 { return 3; }
     }
     if self.nodeKind(ty) == NK_TYPE_ARRAY_FIXED {
+      if self.nodeC2(d) >= 0 && self._regionFeldZahl(ty) > 0 { return 2; }   // #4021
       var szN: int64 := self.nodeC1(ty);
       if szN >= 0 && self.nodeKind(szN) == NK_LIT_INT {
         if self.nodeIVal(szN) > 0 { return 2; }
@@ -22297,6 +22321,42 @@ self.irAliasRuf := 0;
   // Deklarationsreihenfolge. Gerufen am Ende von lowerModule — mit den
   // Knotentabellen, der Unit-Kennung und dem Privatverzeichnis DIESER Unit,
   // die Namen loesen also auf wie in einer ihrer Funktionen.
+  // #4021: 1 = festes Array, 2 = Struct, 0 = einzelner Wert. Alles andere mit
+  // `region` wird laut abgewiesen (Referenztyp: nur der Zeiger laege in der Region).
+  fn _regionAgg(d: int64): int64 {
+    var ty: int64 := self.nodeC0(d);
+    if ty < 0 { return 0; }
+    if self.nodeKind(ty) == NK_TYPE_ARRAY_FIXED { return 1; }
+    if self.nodeKind(ty) != NK_TYPE_NAME { return 0; }
+    var sd: int64 := self._typeNodeToDecl(ty);
+    if sd >= 0 {
+      if (self.nodeIVal(sd) & 16) != 0 || self.nodeKind(sd) == NK_STRUCT_DECL { return 2; }
+    } else if self._strukGroesseVonTyp(ty) > 0 { return 2; }
+    return 0;
+  }
+
+  // #4021: Adresse eines neuen Blocks von `bytes` Byte in der Region von d.
+  fn _regionAdr(d: int64, bytes: int64): int64 {
+    var z: int64 := self._regionBytes(self._regionNr(d), bytes);
+    var a: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_LOAD_GLOBAL_ADDR, a, z, -1, 0);
+    return a;
+  }
+
+  // #4021: Elementzahl eines festen Arrays `[N]T` / `[N][M]T` (Groessen als
+  // Konstantenausdruck); -1 = nicht bestimmbar.
+  fn _regionFeldZahl(ty: int64): int64 {
+    var n: int64 := 1;
+    var t: int64 := ty;
+    while t >= 0 && self.nodeKind(t) == NK_TYPE_ARRAY_FIXED {
+      var z: int64 := self.nodeC1(t);
+      if z < 0 || self._constFaltbar(z) == 0 || self._constWert(z) <= 0 { return 0 - 1; }
+      n := n * self._constWert(z);
+      t := self.nodeC0(t);
+    }
+    return n;
+  }
+
   fn _modInitEinheit(decls: int64) {
     var hat: int64 := 0;
     var d: int64 := decls;
@@ -22395,6 +22455,19 @@ self.irAliasRuf := 0;
           exit(1);
         }
         var wert: int64 := 0 - 1;
+        var reg: int64 := 0;
+        // Elementzahl vorab: auch eine `con`-Groesse, sonst bliebe der Zeiger 0.
+        var rN: int64 := 0 - 1;
+        if self.nodeC2(d) >= 0 && self.nodeKind(d) == NK_VAR_DECL { reg := self._regionAgg(d); }
+        if reg == 1 { rN := self._regionFeldZahl(self.nodeC0(d)); }
+        var rStr: int64 := 0;
+        if reg == 1 { rStr := self._wertStructBytes(self._inlLeafTyp(self.nodeC0(d))); }
+        if reg != 0 && art != 2 && (art != 1 || reg != 1 || self.nodeKind(self.nodeC1(d)) != NK_ARRAY_LIT || rN < 0 || rStr > 0) {
+          EPrintStr("lyxc: region: ein Aggregat in einer Region braucht keinen Anfangswert oder ein Array-Literal, Variable '"c);
+          sys_write(2, self.nodeSVal(d) as int64, self.nodeSLen(d));
+          EPrintStrLn("' (#4021)"c);
+          exit(1);
+        }
         if art == 3 {
           wert := self._mapNeu(16);
         } else if art == 1 {
@@ -22403,6 +22476,14 @@ self.irAliasRuf := 0;
           // hielt 300 statt 44. Dieselbe Kuerzung wie beim Local.
           wert := self._schmalKuerzen(wert, self.nodeC0(d));
           wert := self._utAblage(wert, self.nodeC1(d), self._tnGleit(self.nodeC0(d)), self._utFindTn(self.nodeC0(d)));   // #2160/#3894
+          if reg != 0 {
+            // Das Literal entsteht wie ohne Region und wird in den Block kopiert.
+            var lty: int64 := self.nodeC0(d);
+            var lb: int64 := 16 + (rN * self._elemSchritt(self._inlLeafTyp(lty)) + 7) / 8 * 8;
+            var ziel: int64 := self._regionAdr(d, lb);
+            self._structKopieNach(ziel, wert, lb);
+            wert := ziel;
+          }
         } else {
           var ty: int64 := self.nodeC0(d);
           var gr: int64 := 0;
@@ -22414,6 +22495,7 @@ self.irAliasRuf := 0;
             if gEt >= 0 && self.nodeKind(gEt) == NK_TYPE_ARRAY_FIXED {   // #3530: flach, N*M
               gN := gN * self.nodeIVal(self.nodeC1(gEt));
             }
+            if reg != 0 { gN := rN; }
             var gLf: int64 := self._inlLeafTyp(ty);
             gr := gN * 8;
             if self._wertStructBytes(gLf) == 0 { gr := (gN * self._elemSchritt(gLf) + 7) / 8 * 8; }
@@ -22427,20 +22509,29 @@ self.irAliasRuf := 0;
             // eine Ausrichtung gilt den Elementen (p+16).
             var gRes: int64 := 16;
             if ausr > 16 { gRes := ausr; }
-            var grT: int64 := self.allocTemp();
-            self.irAddInstrDirect(IRO_CONST_INT, grT, -1, -1, gRes + gr);
-            var gQ: int64 := self.allocTemp();
-            self.irAddInstrDirect(IRO_ALLOC, gQ, grT, -1, ausr);
-            var gV: int64 := self.allocTemp();
-            self.irAddInstrDirect(IRO_CONST_INT, gV, -1, -1, gRes - 16);
-            wert := self.allocTemp();
-            self.irAddInstrDirect(IRO_ADD, wert, gQ, gV, 0);
+            if reg != 0 {
+              wert := self._regionAdr(d, 16 + gr);
+            } else {
+              var grT: int64 := self.allocTemp();
+              self.irAddInstrDirect(IRO_CONST_INT, grT, -1, -1, gRes + gr);
+              var gQ: int64 := self.allocTemp();
+              self.irAddInstrDirect(IRO_ALLOC, gQ, grT, -1, ausr);
+              var gV: int64 := self.allocTemp();
+              self.irAddInstrDirect(IRO_CONST_INT, gV, -1, -1, gRes - 16);
+              wert := self.allocTemp();
+              self.irAddInstrDirect(IRO_ADD, wert, gQ, gV, 0);
+            }
             self._arrKopfSchreiben(wert, gN);
             // #3355: Struct-Elemente -- je Slot ein Objekt, wie beim Local (#3272).
             var gEt2: int64 := self.nodeC0(ty);
             if gEt2 >= 0 && self.nodeKind(gEt2) == NK_TYPE_ARRAY_FIXED { gEt2 := self.nodeC0(gEt2); }
             var gEs: int64 := self._wertStructBytes(gEt2);
-            if gEs > 0 { self._arrFrischeObjekte(wert, gN, gEs); }
+            if gEs > 0 {
+              if reg != 0 { self._arrObjekteIn(wert, gN, gEs, self._regionAdr(d, gN * gEs)); }   // #4021
+              else { self._arrFrischeObjekte(wert, gN, gEs); }
+            }
+          } else if reg != 0 {
+            wert := self._regionAdr(d, gr);
           } else {
             var grT2: int64 := self.allocTemp();
             self.irAddInstrDirect(IRO_CONST_INT, grT2, -1, -1, gr);
