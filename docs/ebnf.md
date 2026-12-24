@@ -636,7 +636,9 @@ VarDecl             = [ Visibility ]
 
 RegionKlausel       = "region" Ident ;
 
-(* #2908: `region NAME` legt eine MODULVARIABLE in die benannte Speicherregion
+(* #2908: `region NAME` legt eine MODULVARIABLE (#4021: auch eine lokale
+   Variable in main oder in privaten, nicht wiedereintretbaren Funktionen)
+   in die benannte Speicherregion
    des Zielprofils (--speicherprofil=DATEI). `region` ist ein weiches Wort: es
    steht nur hinter dem Typ einer `var`/`let`-Deklaration, wo sonst nie ein
    Bezeichner folgen kann. Zulaessig: feste Arrays und Structs (#4021, ohne

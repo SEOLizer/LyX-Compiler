@@ -144,7 +144,8 @@ nein abw.ohne-profil "" 'var r: int64 region SRAM := 1;
 fn main(): int64 { return 0; }' "ohne Zielprofil"
 nein abw.array p.txt 'var r: array<int64> region SRAM;
 fn main(): int64 { return 0; }' "nur ganzzahlige Typen"
-nein abw.lokale-region p.txt 'fn main(): int64 { var x: int64 region SRAM := 1; return 0; }' "nur an Modulvariablen"
+nein abw.lokale-region p.txt 'fn f(k: int64): int64 { var x: int64 region SRAM := 1; if (k > 0) { return f(k - 1); } return x; }
+fn main(): int64 { return f(1); }' "zweites Mal"
 nein abw.quelle-nach-move p.txt 'var g: int64 region SRAM := 1;
 fn main(): int64 { var x: int64 := 1; move x to g; return x; }' "nach dem move ungueltig"
 nein abw.quelle-zuweisung-nach-move p.txt 'var g: int64 region SRAM := 1;

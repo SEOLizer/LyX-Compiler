@@ -12489,7 +12489,181 @@ pub type Parser = class {
     return decl;
   }
 
+  // ---- #4021: `var x: T region R := e;` in einem Funktionsrumpf ----
+  // Die Variable wird zu einer privaten Modulvariablen in der Region, die Deklaration zur
+  // Zuweisung an derselben Stelle; Codegen und sema sehen nur diese Form. Das ist nur dann
+  // dasselbe wie eine lokale Variable, wenn die Funktion nie zweimal zugleich laeuft. Darum:
+  // main, oder eine private freie Funktion, deren Aufrufer alle direkt, frei und
+  // rekursionsfrei bis main sind. Der Name ist ausserhalb des eigenen Blocks frei.
+  // Was nicht in eine freie Funktion faellt (Methode, verschachtelt), weist sema ab.
+
+  // Nennungen (IDENT/CALL) von nm unter n samt Geschwistern. art 0 = beide, 1 = nur Werte
+  // (IDENT), 2 = nur Aufrufe.
+  fn _rlZaehle(n: int64, nm: pchar, nl: int64, art: int64): int64 {
+    var c: int64 := n;
+    var z: int64 := 0;
+    while (c >= 0) {
+      var k: int64 := self.NKind(c);
+      if (k == NK_AT_DIRECTIVE) { c := self.NNext(c); continue; }   // c0 ist ein Wert
+      if (((k == NK_IDENT && art != 2) || (k == NK_CALL && art != 1)) && self._rlName(c, nm, nl) != 0) { z += 1; }
+      z += self._rlZaehle(self.NChild0(c), nm, nl, art) + self._rlZaehle(self.NChild1(c), nm, nl, art);
+      z += self._rlZaehle(self.NChild2(c), nm, nl, art) + self._rlZaehle(self.NChild3(c), nm, nl, art);
+      c := self.NNext(c);
+    }
+    return z;
+  }
+
+  fn _rlName(n: int64, nm: pchar, nl: int64): int64 {
+    if (self.NSLen(n) != nl) { return 0; }
+    var i: int64 := 0;
+    while (i < nl) {
+      if (peek8(self.NSVal(n) + i) != peek8(nm + i)) { return 0; }
+      i += 1;
+    }
+    return 1;
+  }
+
+  // Kann f ein zweites Mal betreten werden? 0 = nein (belegt), 1 = nicht belegbar.
+  // weg haelt die Aufrufkette zur Zykluserkennung.
+  fn _rlWiedereintritt(head: int64, f: int64, weg: int64, tief: int64): int64 {
+    var nm: pchar := self.NSVal(f);
+    var nl: int64 := self.NSLen(f);
+    var istMain: int64 := 0;
+    if (nl == 4 && peek8(nm) == 109 && peek8(nm + 1) == 97 && peek8(nm + 2) == 105 && peek8(nm + 3) == 110) { istMain := 1; }
+    if (self._rlZaehle(head, nm, nl, 1) != 0) { return 1; }        // Funktion als Wert
+    var alle: int64 := self._rlZaehle(head, nm, nl, 2);
+    if (istMain != 0) { if (alle != 0) { return 1; } return 0; }
+    if (self.NIsPub(f) != 0 || alle == 0 || tief >= 32) { return 1; }
+    var i: int64 := 0;
+    while (i < tief) { if (peek64(weg + i * 8) == f) { return 1; } i += 1; }
+    poke64(weg + tief * 8, f);
+    var gesehen: int64 := 0;
+    var g: int64 := head;
+    while (g >= 0) {
+      if (self.NKind(g) == NK_FUNC_DECL) {
+        var hier: int64 := self._rlZaehle(self.NChild2(g), nm, nl, 2);
+        if (hier != 0) {
+          gesehen += hier;
+          if (self._rlEingebettet(self.NChild2(g)) != 0) { return 1; }
+          if (self._rlWiedereintritt(head, g, weg, tief + 1) != 0) { return 1; }
+        }
+      }
+      g := self.NNext(g);
+    }
+    if (gesehen != alle) { return 1; }   // Aufruf aus Methode oder Modulinitialisierung
+    return 0;
+  }
+
+  // Enthaelt der Rumpf Abschluesse oder verschachtelte Funktionen (spaeter gerufen)?
+  fn _rlEingebettet(n: int64): int64 {
+    var c: int64 := n;
+    while (c >= 0) {
+      var k: int64 := self.NKind(c);
+      if (k == NK_AT_DIRECTIVE) { c := self.NNext(c); continue; }
+      if (k == NK_CLOSURE || k == NK_FUNC_DECL) { return 1; }
+      if (self._rlEingebettet(self.NChild0(c)) != 0 || self._rlEingebettet(self.NChild1(c)) != 0
+          || self._rlEingebettet(self.NChild2(c)) != 0 || self._rlEingebettet(self.NChild3(c)) != 0) { return 1; }
+      c := self.NNext(c);
+    }
+    return 0;
+  }
+
+  fn _rlFehler(d: int64, warum: pchar) {
+    if (self.hadError != 0) { return; }
+    self.hadError := 1;
+    EPrintStr("Parse error at line "c);
+    EPrintInt(self.TokLine(self.NTokIdx(d)));
+    EPrintStr(": region an der lokalen Variablen '"c);
+    sys_write(2, self.NSVal(d) as int64, self.NSLen(d));
+    EPrintStr("': "c);
+    EPrintStr(warum);
+    EPrintStr(" (#4021)\n"c);
+  }
+
+  // Anweisungsketten unter n (Funktion f) absuchen. Liefert die neue Kopfkette des Programms.
+  fn _rlSuche(head: int64, f: int64, n: int64): int64 {
+    var c: int64 := n;
+    while (c >= 0) {
+      var k: int64 := self.NKind(c);
+      if (k == NK_AT_DIRECTIVE || k == NK_FUNC_DECL || k == NK_CLOSURE) { c := self.NNext(c); continue; }
+      if (k == NK_VAR_DECL && self.NChild2(c) >= 0) { head := self._rlHeben(head, f, c); }
+      else {
+        head := self._rlSuche(head, f, self.NChild0(c));
+        head := self._rlSuche(head, f, self.NChild1(c));
+        head := self._rlSuche(head, f, self.NChild2(c));
+        head := self._rlSuche(head, f, self.NChild3(c));
+      }
+      c := self.NNext(c);
+    }
+    return head;
+  }
+
+  fn _rlHeben(head: int64, f: int64, d: int64): int64 {
+    var nm: pchar := self.NSVal(d);
+    var nl: int64 := self.NSLen(d);
+    var ty: int64 := self.NChild0(d);
+    var ini: int64 := self.NChild1(d);
+    if (ty < 0 || self.NKind(ty) != NK_TYPE_NAME || SpSkalarName(self.NSVal(ty), self.NSLen(ty)) == 0) {
+      self._rlFehler(d, "nur einzelne Werte (Ganzzahl, bool, f64, f32) mit ausdruecklichem Typ"c); return head;
+    }
+    if (ini < 0) { self._rlFehler(d, "braucht einen Anfangswert"c); return head; }
+    var weg: int64 := alloc(32 * 8);
+    var wieder: int64 := self._rlWiedereintritt(head, f, weg, 0);
+    free(weg, 32 * 8);
+    if (wieder != 0) {
+      self._rlFehler(d, "die Funktion kann ein zweites Mal betreten werden (Rekursion, Funktionszeiger, pub, Methode, ungerufen) -- erlaubt sind main und private Funktionen, die nur direkt von dort aus erreicht werden"c);
+      return head;
+    }
+    // Der Name gehoert allein diesem Block ab der Deklaration.
+    var innen: int64 := self._rlZaehle(self.NNext(d), nm, nl, 0);
+    var doppelt: int64 := 0;
+    var g: int64 := head;
+    var vorF: int64 := 0 - 1;
+    var v: int64 := 0 - 1;
+    while (g >= 0) {
+      if (self._rlName(g, nm, nl) != 0 && self.NKind(g) != NK_IMPORT) { doppelt := 1; }
+      if (g == f) { vorF := v; }
+      v := g;
+      g := self.NNext(g);
+    }
+    if (doppelt != 0 || self._rlZaehle(head, nm, nl, 0) != innen) {
+      self._rlFehler(d, "der Name muss in der Datei frei sein und darf nur hinter der Deklaration in ihrem Block stehen"c);
+      return head;
+    }
+    var m: int64 := self._alloc(NK_VAR_DECL, self.NTokIdx(d));
+    self._ssv(m, peek64(self._noff(d) + NODE_OFF_SVAL), nl);
+    self._sc0(m, ty);
+    self._sc2(m, self.NChild2(d));
+    self._siv(m, self.NIVal(d));
+    var id: int64 := self._alloc(NK_IDENT, self.NTokIdx(d));
+    self._ssv(id, peek64(self._noff(d) + NODE_OFF_SVAL), nl);
+    poke64(self._noff(d), NK_ASSIGN);
+    self._sc0(d, id);
+    self._sc1(d, ini);
+    self._sc2(d, 0 - 1);
+    self._siv(d, 0);
+    self._sn(m, f);
+    if (vorF < 0) { return m; }
+    self._sn(vorF, m);
+    return head;
+  }
+
+  fn _regionLokale(head: int64): int64 {
+    var f: int64 := head;
+    while (f >= 0 && self.hadError == 0) {
+      if (self.NKind(f) == NK_FUNC_DECL) { head := self._rlSuche(head, f, self.NChild2(f)); }
+      f := self.NNext(f);
+    }
+    return head;
+  }
+
   fn Parse(): int64 {
+    var h: int64 := self._parseDatei();
+    if (spAktiv != 0 && self.hadError == 0) { h := self._regionLokale(h); }
+    return h;
+  }
+
+  fn _parseDatei(): int64 {
     if (self.lyuDekl != 0) { pKetteOeffentlichAn(); }   // #3534
     _gtIdNext := _gtIdNext + 1;   // #3160: Kennung dieses Parsers
     self.gtId := _gtIdNext;

@@ -96,7 +96,10 @@ Alle Prüfungen laufen in sema (`_srPruefen`) und damit vor dem Codegen.
 | Struct mit Laufzeit-Startwert | `... Anfangswert` |
 | `move` in ein Aggregat | `move: das Ziel muss ein einzelner Wert sein, kein Aggregat` |
 | Region voll | `region: kein Platz mehr in der Region` |
-| `region` an lokaler Variable | `region: nur an Modulvariablen zulaessig` |
+| `region` an lokaler Variable einer Funktion, die ein zweites Mal betreten werden kann | `... die Funktion kann ein zweites Mal betreten werden` |
+| lokale Variable mit `region`: Name anderswo in der Datei benutzt oder vergeben | `... der Name muss in der Datei frei sein` |
+| lokale Variable mit `region` ohne Anfangswert oder als Aggregat | `... braucht einen Anfangswert`, `... nur einzelne Werte` |
+| `region` an lokaler Variable einer Methode oder verschachtelten Funktion | `region: nur an Modulvariablen zulaessig` |
 | `move` in Ausdruck, match, try, repeat oder Abschluss | `move: nur als Anweisung in einem Block` |
 | Schleife zwischen Deklaration der Quelle und `move` | `move: in einer Schleife` |
 | Quelle in einer Schleife ohne Anfangswert deklariert | `... braucht dort einen Anfangswert` |
@@ -136,6 +139,13 @@ Linux-Programm für x86-64 schützt die Region beim Start zusätzlich mit
 `mprotect` (vor dem seccomp-Filter): Ein `poke64` über die Adresse bricht mit
 SIGSEGV ab. Die Region belegt dafür ganze Seiten. Auf den IR-Zielen ist `ro`
 nur die Prüfung des Compilers, kein MMU-Schutz.
+
+**Lokale Variablen (#4021).** Eine lokale Variable mit `region` wird zu einer privaten
+Modulvariablen in der Region; an der Stelle der Deklaration steht eine Zuweisung. Das
+entspricht einer lokalen Variablen nur, wenn die Funktion nie zweimal zugleich läuft.
+Zulässig sind deshalb `main` und private freie Funktionen, deren Aufrufer alle direkt
+und ohne Rekursion bis `main` führen. Der Parser prüft das je Datei
+(`tests/speicherregionen_lokal_4021_test.sh`).
 
 **IR-Ziele (#3879).** `ir_lower` legt je Region einen Block der Profilgröße in den
 Modulvariablen an, ab einer Seitengrenze; es gibt je Region genau einen Block, auch
@@ -224,9 +234,10 @@ und ohne Hook, Trap, die Ablage auf arm64, riscv64 (qemu), wasm32 (node) und lyx
   Zeilen 746–764), xtensa über einen Literal-Pool. Lösungsweg: zuerst 4-Byte-Zellen
   und `int64` in Paaren für die Regionsablage, dann eine Basis je Region in der
   Adressrechnung. Auf Linux wäre `base=` nur mit `MAP_FIXED` ehrlich.
-- **Lokale Variablen in einer Region:** Rekursion bräuchte je Region einen Stapel zur
-  Laufzeit und eine zweite Adressform für jeden Zugriff auf eine Lokale. Allein
-  `src/codegen_x86.lyx` hat 74 Aufrufe von `cg_findLocalIdx`.
+- **Lokale Variablen in rekursiven Funktionen und Methoden, lokale Aggregate:** Sie
+  brauchen je Region einen Stapel zur Laufzeit (je Thread einen) und eine zweite
+  Adressform für jeden Zugriff. Das ist eine Sprachentscheidung: Was gilt bei
+  Rekursion, Threads und `throw`?
 - **MMU-Schutz für `ro` auf den IR-Zielen:** Dort fehlt ein `mprotect` beim Start.
 - **LNF-04, Unterbrechung (#4022):** Auf x86-64 überlebt der Schreibzugriff eines
   Signalbehandlers die Unterbrechung eines Schreibens, Lesens oder Sweeps derselben
