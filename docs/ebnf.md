@@ -428,7 +428,13 @@ FuncAttr            = EnergyAttr
    step/downto auch f32 nur 2). @fp_contract
    erlaubt, a*b+c bzw. a*b-c mit EINER Rundung zu rechnen (#2895, nur mit
    CPU-Zusage `fma`). Die Zusagen sind Erlaubnisse: arm64/riscv64 nutzen sie
-   nicht und rechnen strikt. *)
+   nicht und rechnen strikt.
+   #4030, gemessen (tests/x86_fp_bitgleich_4030_test.sh): x86-64 vektorisiert
+   elementweise Schleifen auch ohne Annotation. "Bitgleich" gilt fuer die WERTE
+   (auch NaN-Nutzlasten), nicht fuer den Maschinencode. Summen bleiben ohne
+   @fp_reassoc skalar; mit ihm darf das Ergebnis anders gerundet sein. Die
+   Reduktion gibt es auf allen x86-64-Zielen mit AST-Codegen (Linux, win64,
+   macosx64), nicht auf den IR-Zielen (#2875). *)
 FpAttr              = ( "@fp_reassoc" | "@fp_contract" ) "(" BoolLiteral ")" ;
 
 EnergyAttr          = "@energy" "(" IntLiteral ")" [ ";" ] ;
