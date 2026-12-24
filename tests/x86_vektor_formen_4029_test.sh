@@ -72,6 +72,16 @@ for tag, sperre in (("e", ""), ("r", "var nix: int64 := 0; ")):
     out += "  var h: int64 := 0; var j: int64 := 0; while (j < 40) { var v: f64 := GC[j]; h := h * 31 + peek64(@v) + (GK[j] as int64); j := j + 1; }\n"
     out += "  PrintInt(h); PrintLn();\n}\n"
 main.append("glob")
+# Schranke: con bzw. globales int64 (Lauflaenge steht im Global GN)
+out += "con KB: int64 := 29;\nvar GN: int64 := 0;\nvar BA: [40]f64; var BC: [40]f64; var BD: [40]f64;\n"
+for tag, sperre in (("e", ""), ("r", "var nix: int64 := 0; ")):
+    for nm, bound in (("bcon", "KB"), ("bglob", "GN")):
+        out += "fn %s_%s(n: int64): void {\n  GN := n;\n" % (tag, nm)
+        out += "  var k: int64 := 0; while (k < 40) { BA[k] := k as f64 * 0.1; BC[k] := 0.25; k := k + 1; }\n"
+        out += "  var i: int64 := 0; while (i < %s) { %sBC[i] := BA[i] * BA[i]; i := i + 1; }\n" % (bound, sperre)
+        out += "  var h: int64 := 0; var j: int64 := 0; while (j < 40) { var v: f64 := BC[j]; h := h * 31 + peek64(@v); j := j + 1; }\n"
+        out += "  PrintInt(h); PrintLn();\n}\n"
+main += ["bcon", "bglob"]
 out += "fn main(): int64 {\n  var n: int64 := 0; while (n <= 40) {\n"
 for m in main:
     out += "    Print(\"%s \"c); e_%s(n); Print(\"%s \"c); r_%s(n);\n" % (m, m, m, m)
@@ -87,7 +97,7 @@ import sys
 z = open(sys.argv[1]).read().split("\n")
 z = [l for l in z if l]
 print(" ".join(sorted({z[i].split()[0] for i in range(0, len(z) - 1, 2) if z[i] != z[i+1]})), len(z))' "$T/x.txt")"
-  [ $rc = 0 ] && [ "$abw" = " 4346" ] && ok "Werte: 53 Formen x 41 Laengen bitgleich zur skalaren Fassung" || no "Werte" "rc=$rc $abw"
+  [ $rc = 0 ] && [ "$abw" = " 4510" ] && ok "Werte: 55 Formen x 41 Laengen bitgleich zur skalaren Fassung" || no "Werte" "rc=$rc $abw"
 else no "uebersetzt nicht" "$(grep -v '^ ' "$T/c.log" | tail -5)"; fi
 
 if "$LYXC" --std-path="$ROOT" -O2 --emit=obj "$T/e.lyx" -o "$T/e.o" > /dev/null 2>&1; then
@@ -96,7 +106,7 @@ if "$LYXC" --std-path="$ROOT" -O2 --emit=obj "$T/e.lyx" -o "$T/e.o" > /dev/null 
   miss=""
   for p in f32fma:mulpd f32fms:subpd f32sum:addpd f32dot:mulpd f32sdn:movhpd\|unpcklps f32down:divpd f32step:addpd \
            f64down:movhpd f64step:movhpd f64sdn:mulpd int8add:paddb uint8sub:psubb int16mul:pmullw int32add:paddd \
-           uint32xor:pxor int64sub:psubq uint64add:paddq int16and:pand int8or:por glob:addpd glob:paddd; do
+           uint32xor:pxor int64sub:psubq uint64add:paddq int16and:pand int8or:por glob:addpd glob:paddd bcon:mulpd bglob:mulpd; do
     f=${p%%:*}; i=${p#*:}
     [ "$(hat e_$f "$i")" -gt 0 ] || miss="$miss e_$f($i)"
     [ "$(hat r_$f "$i")" = 0 ] || miss="$miss r_$f($i!)"
