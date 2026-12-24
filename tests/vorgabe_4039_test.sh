@@ -100,4 +100,36 @@ LYX
 ziele_lauf "$TMP/o.lyx" --std-path="$ROOT"
 pruefe "Luecke im Argument einer Luecke" "11 3 9 11 3 9"
 
+# #4039(c): Luecken an importierten Methoden und Konstruktoren.
+cat > "$TMP/ul.lyx" <<'LYX'
+unit ul;
+pub type W = class {
+  fn Create(a: int64 = 1, c: f64 = 2) { PrintLn(a); PrintLn(c); }
+  fn k(a: int64 = 1, b: f64 = 2.5, d: int64 = 4) { PrintLn(a); PrintLn(b); PrintLn(d); }
+  fn m(a: int64, b: f64 = 1, c: int64 = 3) { PrintLn(a); PrintLn(b); PrintLn(c); }
+  static fn s(a: int64 = 1, b: int64 = 2) { PrintLn(a * 10 + b); }
+  fn p(a: int64 = 1, t: pchar = "x"c) { PrintLn(t); }
+};
+pub type V = class extends W { };
+LYX
+printf 'import ul;\nfn main(): int64 { var w: W := new W(c: 7); w.k(b: 9); w.k(d: 6, a: 4); w.m(c: 8, a: 2); w.m(a: 2, b: 5); var v: V := new V(); v.k(b: 3); W.s(b: 9); return 0; }\n' > "$TMP/l.lyx"
+ziele_lauf "$TMP/l.lyx" --std-path="$ROOT" -I "$TMP"
+pruefe "Luecken an importierten Methoden" "1 7.000000 1 9.000000 4 4 2.500000 6 2 1.000000 8 2 5.000000 3 1 2.000000 1 3.000000 4 19"
+# Pflichtparameter in der Luecke bleibt ein Fehler; Typen werden an lokalen
+# Methoden und ueber eine Luecke nach NAMEN geprueft.
+weist() { # name, meldung, quelle
+  printf '%s\n' "$3" > "$TMP/n.lyx"
+  if "$LYXC" "$TMP/n.lyx" --std-path="$ROOT" -I "$TMP" -o "$TMP/n" > "$TMP/n.log" 2>&1; then echo "FAIL $1: angenommen"; FAIL=1
+  elif grep -qF -- "$2" "$TMP/n.log"; then echo "PASS $1"
+  else echo "FAIL $1: $(grep -m1 -i error "$TMP/n.log")"; FAIL=1; fi
+}
+weist "Pflichtparameter fehlt (importiert)" "Parameter ohne Argument" 'import ul; fn main(): int64 { var w: W := new W(); w.m(c: 2); return 0; }'
+weist "importiert, Name ueber Luecke" "falschem Typ" 'import ul; fn main(): int64 { var w: W := new W(); w.p(t: 5); return 0; }'
+weist "pchar-Parameter einer lokalen Methode" "falschem Typ" 'type C = class { fn t(a: int64, s: pchar) { PrintLn(s); } }; fn main(): int64 { var c: C := new C(); c.t(1, 5); return 0; }'
+weist "pchar-Parameter eines Konstruktors" "falschem Typ" 'type C = class { fn Create(s: pchar) { PrintLn(s); } }; fn main(): int64 { var c: C := new C(5); return 0; }'
+weist "freie Funktion, Name ueber Luecke" "Argument" 'fn t(a: int64 = 1, s: pchar = "x"c) { PrintLn(s); } fn main(): int64 { t(s: 5); return 0; }'
+printf 'fn t(a: f64 = 1.5, s: pchar = "x"c, z: int64 = 2) { PrintLn(a); PrintLn(s); PrintLn(z); }\ntype C = class { fn t(a: int64 = 1, s: pchar = "y"c) { PrintLn(a); PrintLn(s); } };\nfn main(): int64 { t(z: 5); t(s: "q"c); var c: C := new C(); c.t(s: "r"c); return 0; }\n' > "$TMP/ok.lyx"
+ziele_lauf "$TMP/ok.lyx" --std-path="$ROOT"
+pruefe "passende Typen ueber eine Luecke" "1.500000 x 5 1.500000 q 2 1 r"
+
 [ "$FAIL" = 0 ] && echo "ALL PASS" && exit 0; exit 1
