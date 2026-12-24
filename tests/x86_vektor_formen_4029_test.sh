@@ -46,6 +46,8 @@ for t in ("int8", "int16", "int32", "int64", "uint64"):
     formen[t + "fill"] = ("", t, F("c[i] := 77;"))
 formen["int64sum"]  = ("", "int64", "var t: int64 := 5; " + F("t := t + a[i];") + " c[0] := t;")
 formen["uint64sum"] = ("", "uint64", "var t: uint64 := 5; var i: int64 := 0; while (i < n) { %st := t + a[i]; i := i + 1; } c[0] := t;")
+for t in ("int32", "uint32"):
+    formen[t + "mul"] = ("", t, F("c[i] := a[i] * b[i];"))
 out = "import std.io;\n"
 main = []
 for name, (ann, t, loop) in formen.items():
@@ -108,7 +110,7 @@ import sys
 z = open(sys.argv[1]).read().split("\n")
 z = [l for l in z if l]
 print(" ".join(sorted({z[i].split()[0] for i in range(0, len(z) - 1, 2) if z[i] != z[i+1]})), len(z))' "$T/x.txt")"
-  [ $rc = 0 ] && [ "$abw" = " 5822" ] && ok "Werte: 71 Formen x 41 Laengen bitgleich zur skalaren Fassung" || no "Werte" "rc=$rc $abw"
+  [ $rc = 0 ] && [ "$abw" = " 5986" ] && ok "Werte: 73 Formen x 41 Laengen bitgleich zur skalaren Fassung" || no "Werte" "rc=$rc $abw"
 else no "uebersetzt nicht" "$(grep -v '^ ' "$T/c.log" | tail -5)"; fi
 
 if "$LYXC" --std-path="$ROOT" -O2 --emit=obj "$T/e.lyx" -o "$T/e.o" > /dev/null 2>&1; then
@@ -118,7 +120,7 @@ if "$LYXC" --std-path="$ROOT" -O2 --emit=obj "$T/e.lyx" -o "$T/e.o" > /dev/null 
   for p in f32fma:mulpd f32fms:subpd f32sum:addpd f32dot:mulpd f32sdn:movhpd\|unpcklps f32down:divpd f32step:addpd \
            f64down:movhpd f64step:movhpd f64sdn:mulpd int8add:paddb uint8sub:psubb int16mul:pmullw int32add:paddd \
            uint32xor:pxor int64sub:psubq uint64add:paddq int16and:pand int8or:por glob:addpd glob:paddd bcon:mulpd bglob:mulpd \
-           int8copy:movdqu int16copy:movdqu int32copy:movdqu int64copy:movdqu int8fill:movdqu int16fill:punpcklqdq int32fill:movdqu int64fill:movdqu uint64fill:punpcklqdq int64sum:paddq uint64sum:paddq; do
+           int8copy:movdqu int16copy:movdqu int32copy:movdqu int64copy:movdqu int8fill:movdqu int16fill:punpcklqdq int32fill:movdqu int64fill:movdqu uint64fill:punpcklqdq int64sum:paddq uint64sum:paddq int32mul:pmuludq uint32mul:pmuludq; do
     f=${p%%:*}; i=${p#*:}
     [ "$(hat e_$f "$i")" -gt 0 ] || miss="$miss e_$f($i)"
     [ "$(hat r_$f "$i")" = 0 ] || miss="$miss r_$f($i!)"
