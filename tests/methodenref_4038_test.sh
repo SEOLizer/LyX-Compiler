@@ -117,6 +117,9 @@ printf 'pub fn rf(m: fn(int64): int64): int64 { return m(1); }\npub type C = cla
 H='type TM = method(int64): int64;
 type G = class { m: TM; };
 type L = class { fn cm(m: fn(int64): int64): int64 { return m(1); } };
+type A = class { g: G; };
+type G2 = class extends G { z: int64; };
+type O = class { t: TM; fn gibM(): TM { return self.t; } };
 type F = fn(int64): int64;
 type B = class { fn g(x: int64): int64 { return 40 + x; } };
 type H = class { f: fn(int64): int64; };
@@ -141,7 +144,13 @@ var h: H := new H(); h.f := t;
 var g: G := new G(); g.m := t; PrintInt(lf(g.m));
 PrintInt(lf(gib(b)));
 var l: L := new L(); PrintInt(l.cm(t));
+var a: A := new A(); var ag: G := new G(); a.g := ag; ag.m := t; PrintInt(lf(a.g.m));
+var g2: G2 := new G2(); g2.m := t; PrintInt(lf(g2.m));
+var o: O := new O(); o.t := t; PrintInt(lf(o.gibM()));
 ZEILEN
+printf '%s\ntype S = class { m: TM; fn go(): int64 { return lf(self.m); } };\nfn main(): int64 { return 0; }\n' "$H" > "$TMP/s.lyx"
+if (cd "$TMP" && "$LYXC" s.lyx --std-path="$ROOT" -o s > s.log 2>&1); then fail "lf(self.m) angenommen"
+elif ! grep -q "Methodenzeiger als Argument" "$TMP/s.log"; then fail "self.m: $(grep -m2 -i error "$TMP/s.log")"; fi
 printf 'import u.rf;\n%s\nfn main(): int64 { var b: B := new B(); var t: TM := b.g; return rf(t); }\n' "$H" > "$TMP/i.lyx"
 if (cd "$TMP" && "$LYXC" i.lyx --std-path="$ROOT" -o i > i.log 2>&1); then fail "importiertes fn(..) angenommen"
 elif ! grep -q "Methodenzeiger als Argument" "$TMP/i.log"; then fail "import: $(grep -m2 -i error "$TMP/i.log")"; fi
