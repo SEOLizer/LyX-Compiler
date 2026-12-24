@@ -23,6 +23,8 @@ for name, bit, h in [
     schreib(name + ".gut", m)
     m[bit // 8] ^= 1 << (bit % 8)
     schreib(name + ".kaputt", m)
+    if name == "huff_skew19":   # Sequenzenzahl im letzten Byte 0 -> 0x80 (abgeschnitten)
+        r = bytearray.fromhex(h); r[137] ^= 128; schreib("seqzahl.kaputt", r)
     if name == "seq_text1":   # reserviertes Bit im Modusbyte der Sequenzen
         r = bytearray.fromhex(h); r[77] ^= 2; schreib("modus.kaputt", r)
 kopf = bytes.fromhex("28b52ffd0000")
