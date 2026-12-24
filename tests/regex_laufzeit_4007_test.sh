@@ -59,5 +59,5 @@ LYXEOF
 "$LYXC" "$TMP/p.lyx" --std-path="$ROOT" -o "$TMP/p" > "$TMP/c.log" 2>&1 || { cat "$TMP/c.log"; echo "FAIL: Uebersetzung"; exit 1; }
 out="$(ulimit -v 1000000; timeout 60 "$TMP/p")"; rc=$?
 echo "$out"
-echo "$out" | grep -qx OK || { echo "FAIL: rc=$rc"; exit 1; }
+grep -qx OK <<<"$out" || { echo "FAIL: rc=$rc"; exit 1; }
 echo "PASS"
