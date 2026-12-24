@@ -154,6 +154,7 @@ forms = {
  "gtk":  ("var i: int64 := n - 1; ", "while (i > m - 1)", A + " i := i - 1;"),
  "hoch": ("var i: int64 := m; ", "while (i < n)", F + " i := i + 2;"),
  "hfma": ("var i: int64 := m; ", "while (i < n)", M + " i := i + 1;"),
+ "uab":  ("var i: uint64 := 19; ", "while (i > m)", A + " i := i - 1;"),
 }
 out = "import std.alloc;\nimport std.io;\n"
 for n, (vor, k, r) in forms.items():
@@ -167,7 +168,8 @@ for n in ("down", "step", "fdn"):
         for nn in (0, 1, 2, 7, 20):
             rufe.append((n, ziel, str(nn), "0"))
 rufe += [("gtm", 512, "20", "max"), ("gtk", 512, "20", "min"), ("gtk", 512, "20", "0"), ("gtm", 512, "20", "3"),
-         ("hoch", 512, "20", "max"), ("hoch", 512, "max", "max"), ("hfma", 512, "20", "max")]
+         ("hoch", 512, "20", "max"), ("hoch", 512, "max", "max"), ("hfma", 512, "20", "max"),
+         ("uab", 512, "20", "0 - 1")]
 for n, ziel, nn, m in rufe:
     e = "e_%s(x, x+256, x+%d, x+768, %s, %s)" % (n, ziel, nn, m)
     r = "r_%s(y, y+256, y+%d, y+768, %s, %s)" % (n, ziel, nn, m)

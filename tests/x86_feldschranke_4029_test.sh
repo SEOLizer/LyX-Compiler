@@ -14,8 +14,8 @@ python3 -I - "$T/k.lyx" <<'PY'
 import sys
 kopf = """import std.io;
 import std.alloc;
-type K = class { x: int64; n: int64; lo: int64;
-  fn Create() { self.x := 0; self.n := 0; self.lo := 0; } };
+type K = class { x: int64; n: int64; lo: int64; f: f64;
+  fn Create() { self.x := 0; self.n := 0; self.lo := 0; self.f := 7.0; } };
 """
 forms = {
  "lt":  "var i: int64 := 0; while (i < o.n) { %sc[i] := a[i] + b[i]; i := i + 1; }",
@@ -36,7 +36,12 @@ for name, loop in forms.items():
 # Ein Ziel als roher Zeiger kann das Feld selbst treffen: dort bleibt es skalar.
 for tag, sperre in (("e", ""), ("r", "var nix: int64 := 0; ")):
     out += "fn %s_alias(o: K, a: int64, c: int64): void { var i: int64 := 0; while (i < o.n) { %spokef64(c + i*8, peekf64(a + i*8) + peekf64(a + i*8)); i := i + 1; } PrintInt(i); PrintLn(); }\n" % (tag, sperre)
-out += "fn main(): int64 {\n  var o: K := new K();\n"
+# Eine f64-Schranke (Feld wie Local) ist keine Ganzzahl: skalar.
+for tag, sperre in (("e", ""), ("r", "var nix: int64 := 0; ")):
+    for n, par, sch in (("ffeld", "o: K", "o.f"), ("flocal", "m: f64", "m")):
+        out += "@fp_reassoc(true)\nfn %s_%s(%s): void { var a: [40]f64; var s: f64 := 0.0; var k: int64 := 0; while (k < 40) { a[k] := 1.0; k := k + 1; }\n" % (tag, n, par)
+        out += "  var i: int64 := 0; while (i < %s) { %ss := s + a[i]; i := i + 1; } PrintInt((s as int64) * 100 + i); PrintLn(); }\n" % (sch, sperre)
+out += "fn main(): int64 {\n  var o: K := new K();\n  e_ffeld(o); r_ffeld(o); e_flocal(7.0); r_flocal(7.0);\n"
 for nn in (0, 1, 2, 3, 7, 16, 39):
     out += "  o.n := %d; o.lo := %d;\n" % (nn, nn)
     for n in main:
@@ -48,7 +53,7 @@ PY
 if "$LYXC" --std-path="$ROOT" -O2 "$T/k.lyx" -o "$T/k" > "$T/log" 2>&1; then
   "$T/k" > "$T/x" 2>&1; rc=$?
   abw="$(python3 -I -c 'import sys; z=open(sys.argv[1]).read().split(); print(sum(z[i]!=z[i+1] for i in range(0,len(z)-1,2)), len(z))' "$T/x")"
-  [ $rc = 0 ] && [ "$abw" = "0 72" ] && ok "Werte wie skalar (5 Formen x 7 Laengen, Alias)" || no "Werte" "rc=$rc $abw"
+  [ $rc = 0 ] && [ "$abw" = "0 76" ] && ok "Werte wie skalar (5 Formen x 7 Laengen, Alias)" || no "Werte" "rc=$rc $abw"
 else no "k.lyx" "$(head -3 "$T/log")"; fi
 if "$LYXC" --std-path="$ROOT" -O2 --emit=obj "$T/k.lyx" -o "$T/k.o" > /dev/null 2>&1; then
   objdump -d --no-show-raw-insn "$T/k.o" > "$T/dis"
