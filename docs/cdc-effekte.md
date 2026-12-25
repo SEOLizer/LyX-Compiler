@@ -21,7 +21,7 @@ den seccomp-Filter (`seccomp_gen.lyx`, gemessen über `tools/cap_inventur.py`).
 | Aufruf | Bewertung |
 |---|---|
 | `open`, `sys_open` | Flags konstant (Literal, `con`, `\|`, parameterlose Funktion mit konstanten Rückgaben): `fs.read`/`fs.write`/`fs.create` nach Zugriffsart, `O_CREAT`, `O_TRUNC`. Sonst alle drei. |
-| `mmap` | `memory.mmap`; `fs.write` bei beschreibbarer `MAP_SHARED`-Dateiabbildung; `unbekannt` bei Schreiben und Ausführen zugleich oder unbekanntem `prot`. |
+| `mmap` | `memory.mmap`; `fs.write` bei beschreibbarer `MAP_SHARED`-Dateiabbildung; `unbekannt` bei `PROT_EXEC` oder unbekanntem `prot`. |
 | `write` & Co. | Deskriptor konstant 1 oder 2: `konsole`. Sonst `fs.write`. |
 | `read` & Co. | Deskriptor konstant 0: kein Effekt. Sonst `fs.read`. |
 | `sys_socket` | Netzrechte nach Domäne und Art; unbekannt: alle `network.*`. |
@@ -52,8 +52,8 @@ bereits, was emittiert wird. Ein vierter Graph ist nicht entstanden.
 E ist die Vereinigung der direkten Effekte aller erreichbaren Rümpfe. Rekursion und
 lange Ketten brauchen deshalb keinen eigenen Fixpunkt.
 
-**Wurzeln:** `main`; jede Funktion mit Annotation; Modulvariablen, Konstanten und
-`@if`-Inhalte auf oberster Ebene; Feldvorgaben; bei `--compile-unit`, `--shared` und
+**Wurzeln:** `main`; jede Funktion mit Annotation; Konstanten, `@if`-Inhalte und
+Anfangswerte mit Wirkung auf oberster Ebene; Feldvorgaben; bei `--compile-unit`, `--shared` und
 `--emit=obj` jede `pub`-Funktion. Ein Funktionsname als Wert (Thread-Einstieg,
 Callback) macht die Funktion erreichbar.
 
@@ -68,14 +68,14 @@ Callback) macht die Funktion erreichbar.
 
 E enthält `unbekannt`, und der Bericht nennt Herkunft und Pfad, bei:
 
-- Aufruf einer `extern fn` (auch dynamisches Laden über `dlopen`)
+- Aufruf einer `extern fn` (ein direktes `dlopen` weist `lyxc` schon als gesperrtes FFI-Symbol ab)
 - Aufruf über Funktionszeiger, Callback-Parameter, Funktionsfeld oder berechneten Zeiger
 - virtueller oder Interface-Aufruf (entschieden am Methodennamen: heißt irgendwo eine
   Methode `virtual`, `override`, `abstract` oder steht im Interface, gilt jeder
   Methodenaufruf dieses Namens als offen)
 - Inline-Assembler
 - unbekanntes Ziel, etwa eine Funktion nur aus einer `.lyu`
-- `mmap` mit Schreiben und Ausführen zugleich (JIT, selbstmodifizierender Code)
+- `mmap` mit `PROT_EXEC` (JIT, nachgeladener Code)
 
 `UNPROVEN` ist hier ein Analyseergebnis. Ob es den Build bricht, bestimmt das
 Profil (#3669, #3672).
@@ -84,8 +84,9 @@ Profil (#3669, #3672).
 
 Das Entfernen bleibt Opt-in über `--gc-functions`; ohne den Schalter ist das
 Erzeugnis unverändert. Entfernt werden freie Funktionen samt ihren
-Zeichenkettenliteralen. Methoden und VMTs bleiben (Stufe 2). Modulvariablen
-bleiben im Datenbereich. Ein erreichbarer Aufruf wird nie entfernt: Fehlte der
+Zeichenkettenliteralen. Methoden und VMTs bleiben (Stufe 2). Eine Modulvariable
+fällt weg, wenn ihr Anlegen ohne Wirkung ist und kein erreichbarer Rumpf sie
+nennt; beim Bibliotheks- und Objektbau bleibt sie. Ein erreichbarer Aufruf wird nie entfernt: Fehlte der
 Rumpf doch, bricht der Build mit `undefined function` ab.
 
 ## Artefaktprüfung (#3675)

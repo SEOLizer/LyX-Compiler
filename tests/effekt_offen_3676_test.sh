@@ -64,6 +64,27 @@ LYX
 fall jit_nein UNPROVEN "Builtin ohne bestimmten Effekt (JIT/W+X, ioctl, ...) 'mmap'" <<'LYX'
 fn main(): int64 { var p: int64 := mmap(0, 4096, 7, 34, 0 - 1, 0); return 0; }
 LYX
+fall nachladen_nein UNPROVEN "Builtin ohne bestimmten Effekt (JIT/W+X, ioctl, ...) 'mmap'" <<'LYX'
+fn main(): int64 { var p: int64 := mmap(0, 4096, 5, 2, 3, 0); return 0; }
+LYX
+# Direktes dlopen ist gar nicht baubar (FFI-Sperrliste), also laut statt PASS.
+printf '@cap(system.exit)\nextern fn dlopen(p: pchar, f: int64): int64 link "libc.so.6";\nfn main(): int64 { return dlopen("x.so"c, 1); }\n' > dl.lyx
+if ! timeout 120 "$LYXC" dl.lyx --std-path="$ROOT" --effects -o dl > dl.eff 2>&1 && grep -q 'FFI-Blacklist' dl.eff; then
+  echo "PASS dlopen: Build abgewiesen"; else echo "FAIL dlopen: $(tail -3 dl.eff)"; FAIL=1; fi
+# Echter Thread-Einstieg der stdlib: Effekt des Einstiegs zaehlt, Aufruf offen.
+fall thread_nein UNPROVEN "Aufruf ueber Funktionszeiger/Callback '_indirect_call_1'" <<'LYX'
+import std.thread;
+fn arbeit(a: int64): int64 { return sys_unlink("x"c); }
+fn main(): int64 { var t: Thread := ThreadCreate(arbeit as int64, 0); ThreadJoin(t); return 0; }
+LYX
+if grep -q 'fs.delete: main .*arbeit' thread_nein.eff; then echo "PASS thread: fs.delete ueber den Einstieg"; else echo "FAIL thread: fs.delete fehlt"; FAIL=1; fi
+# Unit nur als .lyu: Ziel unbekannt.
+mkdir lyu; printf 'unit nurlyu;\npub fn L(): int64 { return sys_unlink("x"c); }\n' > lyu/nurlyu.lyx
+( cd lyu && timeout 120 "$LYXC" nurlyu.lyx --std-path="$ROOT" --compile-unit -o nurlyu.lyu >/dev/null 2>&1 && rm nurlyu.lyx )
+printf 'import nurlyu;\nfn main(): int64 { return L(); }\n' > lyu/ly.lyx
+( cd lyu && timeout 120 "$LYXC" ly.lyx -I . --std-path="$ROOT" --effects -o ly > ly.eff 2>&1 )
+if grep -q "UNPROVEN unbekanntes Ziel 'L'" lyu/ly.eff && grep -q '^Effektergebnis: UNPROVEN' lyu/ly.eff; then
+  echo "PASS lyu: unbekanntes Ziel"; else echo "FAIL lyu: $(tail -4 lyu/ly.eff)"; FAIL=1; fi
 fall jit_ja PASS <<'LYX'
 fn main(): int64 { var p: int64 := mmap(0, 4096, 3, 34, 0 - 1, 0); return 0; }
 LYX
