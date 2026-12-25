@@ -521,7 +521,7 @@ fn main(): int64 { var k: M := 3000; var a: [2]F; a[0] := d; var b := a; var m: 
 laut "Funktionswert ungeprueft b3" "$FW"'
 type C = class { fn Create(x: fn(f64): f64) { PrintLn(x(3000.0)); } };
 type St = struct { f: F; };
-fn main(): int64 { var s: St; s.f := d; var c: C := new C(s.f); return 0; }' "ohne passenden fn-Typ"
+fn main(): int64 { var s: St; s.f := d; var c: C := new C(s.f); return 0; }' "nicht dieselben Einheiten"
 laut "Funktionswert ungeprueft b8" "$FW"'
 type St = struct { f: F; };
 fn main(): int64 { var s: St; s.f := d; var i: int64 := 1; var g: fn(f64): f64 := match i { case 1 => s.f case _ => s.f }; PrintLn(g(3000.0)); return 0; }' "ohne passenden fn-Typ"
