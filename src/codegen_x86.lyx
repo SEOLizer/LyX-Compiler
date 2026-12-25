@@ -926,6 +926,14 @@ fn cg_zlJetztNs(): int64 {
   return r;
 }
 
+// #4082: f16 (art 1) / bf16 (art 2) zur Uebersetzungszeit -- derselbe Block wie
+// zur Laufzeit (erst f32, dann 16 Bit).
+fn cg_f16Runden(bits: int64, art: int64): int64 {
+  var x: f64 := cg_bitsAlsF64(bits);
+  if (art == 2) { return cg_f64AlsBits(bf16_to_f32(f32_to_bf16(x))); }
+  return cg_f64AlsBits(f16_to_f32(f32_to_f16(x)));
+}
+
 // #3786: f64-Bitmuster auf f32-Genauigkeit gerundet (fuer die Faltung).
 fn cg_f32Runden(bits: int64): int64 {
   var p: int64 := alloc(8);
@@ -6789,7 +6797,7 @@ pub type Codegen = class {
         var fb: int64 := cv;
         if (quelleF == 0) { fb := cg_f64AlsBits(cv as f64); }
         // #3786: wie zur Laufzeit auf f32 runden.
-        if (ctn2 >= 0 && self.cg_isF32TypeName(self.cg_nsval(ctn2), self.cg_nslen(ctn2), 0) != 0) { fb := cg_f32Runden(fb); }
+        if (ctn2 >= 0) { fb := self.cg_gleitRunden(fb, self.cg_speicherArt(self.cg_nsval(ctn2), self.cg_nslen(ctn2))); }
         return fb;
       }
       // #3520: auf die Breite des Ziels kuerzen wie zur Laufzeit --
@@ -10617,9 +10625,6 @@ pub type Codegen = class {
     self.wertAliasCount += 1;
   }
 
-  // #3786: f32 beim Namen oder ueber eine Alias-Kette -- dort rundet `as`.
-  // Dieselbe Frage wie _istF32TypName in ir_lower; die beiden muessen
-  // uebereinstimmen.
   // #2887: 1 = f16, 2 = bf16, 0 = anderer Typname. Dieselbe Abgrenzung wie
   // IRLower._f16Art -- die beiden muessen uebereinstimmen.
   fn cg_f16Art(tp: pchar, tl: int64): int64 {
@@ -10728,16 +10733,6 @@ pub type Codegen = class {
           self.cg_e8(0x7E); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x09); self.cg_e8(0xD0);
       }
     }
-  }
-
-  fn cg_isF32TypeName(tp: pchar, tln: int64, tiefe: int64): int64 {
-    if (self.cg_seq(tp, tln, "f32"c, 3) != 0) { return 1; }
-    var ai: int64 := self.cg_aliasIdx(tp, tln);
-    if (ai >= 0 && tiefe < 16) {
-      var ab: int64 := self.wertAliasList + ai * 32;
-      return self.cg_isF32TypeName(peek64(ab + 16) as pchar, peek64(ab + 24), tiefe + 1);
-    }
-    return 0;
   }
 
   // #4074: ist `name` der Typ `ziel`, auch ueber `type X = ...`-Ketten? Wie cg_isFloatTypeName.
@@ -20284,7 +20279,8 @@ pub type Codegen = class {
   // (`+`, `-`, `*`) -- die Zuweisung eines breiteren Werts ist eine Kuerzung,
   // kein Ueberlauf.
   fn cg_narrowMussPruefen(kind: int64, rhsNi: int64): int64 {
-    if (kind == 0 || self.overflowCheckEnabled == 0 || rhsNi < 0) { return 0; }
+    // #4082: Gleitkomma (8..10) rundet, das ist kein Ueberlauf.
+    if (kind == 0 || kind > 6 || self.overflowCheckEnabled == 0 || rhsNi < 0) { return 0; }
     if (self.cg_nkind(rhsNi) != CGN_BINOP) { return 0; }
     var op: int64 := self.cg_nival(rhsNi);
     if (op == CGT_PLUS || op == CGT_MINUS || op == CGT_STAR) { return 1; }
@@ -20365,7 +20361,19 @@ pub type Codegen = class {
       self.cg_e8(0x48); self.cg_e8(0x63); self.cg_e8(0xC0);                     // movsxd rax, eax
     } else if (kind == 6) {
       self.cg_e8(0x89); self.cg_e8(0xC0);                                       // mov eax, eax
+    } else if (kind == 8) {
+      self.cg_emitF32Runden();
+    } else if (kind == 9 || kind == 10) {   // gepackte Tupelarten (> 15) bleiben unberuehrt
+      self.cg_emitF16Runden(kind - 8);   // #4082: 9 f16, 10 bf16
     }
+  }
+
+  // #3786/#4082: double-Bits in rax auf f32-Genauigkeit (klobbert xmm0).
+  fn cg_emitF32Runden() {
+    self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x6E); self.cg_e8(0xC0);  // movq xmm0, rax
+    self.cg_e8(0xF2); self.cg_e8(0x0F); self.cg_e8(0x5A); self.cg_e8(0xC0);                   // cvtsd2ss
+    self.cg_e8(0xF3); self.cg_e8(0x0F); self.cg_e8(0x5A); self.cg_e8(0xC0);                   // cvtss2sd
+    self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x7E); self.cg_e8(0xC0);  // movq rax, xmm0
   }
 
   // #3565: Grenzen des Zieltyps fuer die Gleitkomma-Sattigung. Dieselben Grenzen wie
@@ -20419,10 +20427,43 @@ pub type Codegen = class {
     return v;
   }
 
+  // #4082: Art, auf die beim SPEICHERN gebracht wird: 1..6 wie cg_narrowKindOf,
+  // dazu 8 f32, 9 f16, 10 bf16 (Zaehlung wie cg_elemArtName). cg_narrowKindOf
+  // selbst bleibt ganzzahlig (Klemmen, Elementarten). Dieselbe Abgrenzung wie
+  // IRLower._schmalKuerzen -- die beiden muessen uebereinstimmen.
+  fn cg_speicherArt(tname: pchar, tlen: int64): int64 {
+    var k: int64 := self.cg_narrowKindOf(tname, tlen);
+    if (k != 0 || tlen <= 0) { return k; }
+    return self.cg_gleitArtName(tname, tlen, 0);
+  }
+
+  // #4082: 8 f32, 9 f16, 10 bf16, auch ueber eine Alias-Kette (`type H = f16`);
+  // cg_f16Art selbst bleibt woertlich, das Layout haengt daran. Wie
+  // IRLower._gleitArtName -- die beiden muessen uebereinstimmen.
+  fn cg_gleitArtName(tp: pchar, tl: int64, tiefe: int64): int64 {
+    if (self.cg_seq(tp, tl, "f32"c, 3) != 0) { return 8; }
+    var f: int64 := self.cg_f16Art(tp, tl);
+    if (f != 0) { return 8 + f; }
+    var ai: int64 := self.cg_aliasIdx(tp, tl);
+    if (ai >= 0 && tiefe < 16) {
+      var ab: int64 := self.wertAliasList + ai * 32;
+      return self.cg_gleitArtName(peek64(ab + 16) as pchar, peek64(ab + 24), tiefe + 1);
+    }
+    return 0;
+  }
+
+  // #4082: dieselbe Rundung zur Uebersetzungszeit fuer f64-Bits; andere Arten
+  // bleiben unveraendert.
+  fn cg_gleitRunden(bits: int64, kind: int64): int64 {
+    if (kind == 8) { return cg_f32Runden(bits); }
+    if (kind == 9 || kind == 10) { return cg_f16Runden(bits, kind - 8); }
+    return bits;
+  }
+
   fn cg_narrowKindOfTypeNode(typeNode: int64): int64 {
     if (typeNode < 0) { return 0; }
     if (self.cg_nkind(typeNode) != 60) { return 0; }
-    return self.cg_narrowKindOf(self.cg_nsval(typeNode), self.cg_nslen(typeNode));
+    return self.cg_speicherArt(self.cg_nsval(typeNode), self.cg_nslen(typeNode));
   }
 
   // #3548: Breite des Rueckgabetyps fuer den Rumpf. Ein Tupel traegt ZWEI
@@ -20436,9 +20477,9 @@ pub type Codegen = class {
       var rK0: int64 := 0;
       var rK1: int64 := 0;
       if (rE0 >= 0) {
-        rK0 := self.cg_narrowKindOf(self.cg_nsval(rE0), self.cg_nslen(rE0));
+        rK0 := self.cg_speicherArt(self.cg_nsval(rE0), self.cg_nslen(rE0));
         var rE1: int64 := self.cg_nnext(rE0);
-        if (rE1 >= 0) { rK1 := self.cg_narrowKindOf(self.cg_nsval(rE1), self.cg_nslen(rE1)); }
+        if (rE1 >= 0) { rK1 := self.cg_speicherArt(self.cg_nsval(rE1), self.cg_nslen(rE1)); }
       }
       return rK0 + 16 * rK1;
     }
@@ -20449,20 +20490,20 @@ pub type Codegen = class {
   // global. Ohne den globalen Zweig bliebe `var g: int8` der eine Weg, auf
   // dem die Breite weiter durchfiele.
   fn cg_narrowKindOfVar(name: pchar, nameLen: int64): int64 {
-    var lidx: int64 := self.cg_findLocalIdx(name, nameLen);
+    var lidx: int64 := self.cg_typIdx(name, nameLen);   // #4082: auch erfasste Variablen
     if (lidx >= 0) {
       var tb: int64 := self.localTypes + lidx * CG_LOCTYPE_SZ;
       var tp: pchar := peek64(tb) as pchar;
       var tl: int64 := peek64(tb + CG_LOCTYPE_OFF_LEN);
       if (tp == 0 as pchar || tl <= 0) { return 0; }
-      return self.cg_narrowKindOf(tp, tl);
+      return self.cg_speicherArt(tp, tl);
     }
     var gidx: int64 := self.cg_findGlobalIdx(name, nameLen);
     if (gidx >= 0) {
       var gp: pchar := peek64(self.globalTypeNames + gidx * 16) as pchar;
       var gl: int64 := peek64(self.globalTypeNames + gidx * 16 + 8);
       if (gp == 0 as pchar || gl <= 0) { return 0; }
-      return self.cg_narrowKindOf(gp, gl);
+      return self.cg_speicherArt(gp, gl);
     }
     return 0;
   }
@@ -24173,14 +24214,9 @@ pub type Codegen = class {
           self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x7E); self.cg_e8(0xC0);
         }
         // #3786: `x as f32` rundet auf f32-Genauigkeit (intern weiter f64).
-        if (self.cg_isF32TypeName(tname, tlen, 0) != 0) {
-          self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x6E); self.cg_e8(0xC0);  // movq xmm0, rax
-          self.cg_e8(0xF2); self.cg_e8(0x0F); self.cg_e8(0x5A); self.cg_e8(0xC0);                   // cvtsd2ss
-          self.cg_e8(0xF3); self.cg_e8(0x0F); self.cg_e8(0x5A); self.cg_e8(0xC0);                   // cvtss2sd
-          self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x7E); self.cg_e8(0xC0);  // movq rax, xmm0
-        }
-        // #2887: `x as f16` / `x as bf16` rundet auf 16 Bit (intern weiter f64).
-        if (self.cg_f16Art(tname, tlen) != 0) { self.cg_emitF16Runden(self.cg_f16Art(tname, tlen)); }
+        var castArt: int64 := self.cg_gleitArtName(tname, tlen, 0);
+        if (castArt != 0) { self.cg_emitNarrowRax(castArt); }
+        // #2887: `x as f16` / `x as bf16` ebenso auf 16 Bit (oben, auch ueber Alias).
         // #1963: Ein Cast zwischen zwei EINHEITEN derselben Dimension ist eine
         // UMRECHNUNG, keine Umdeutung — `a as Km` meint dieselbe Strecke in
         // einer anderen Einheit. Ohne diese Stelle blieb der Zahlenwert
@@ -24496,6 +24532,13 @@ pub type Codegen = class {
         }
         cparamIdx += 1;
         cparam := self.cg_nnext(cparam);
+      }
+      // #4082: auch Lambda-Parameter auf ihre Breite -- wie freie Funktion und
+      // Methode; erst nach ALLEN Spills (klobbert rax).
+      var ngP: int64 := closureParams;
+      while (ngP >= 0) {
+        self.cg_narrowLocalSlot(self.cg_findLocal(self.cg_nsval(ngP), self.cg_nslen(ngP)), self.cg_nc0(ngP));
+        ngP := self.cg_nnext(ngP);
       }
 
       // 10. Generate inner function body
@@ -26699,7 +26742,7 @@ pub type Codegen = class {
         // von der ersten abweicht.
         var ptyp: int64 := peek64(e + CG_INL_OFF_PTYP);
         if (ptyp >= 0 && ers >= 0
-            && self.cg_narrowKindOf(self.cg_nsval(ptyp), self.cg_nslen(ptyp)) != 0) {
+            && self.cg_speicherArt(self.cg_nsval(ptyp), self.cg_nslen(ptyp)) != 0) {
           var cst: int64 := self.cg_neuerKnoten();
           var coff: int64 := self.cg_noff(cst);
           poke64(coff + CG_OFF_KIND, CGN_CAST);
@@ -27092,8 +27135,8 @@ pub type Codegen = class {
     // (tests/int_width_test.sh, 'Rueckgabe kuerzt'). Dieselbe Stelle wie
     // oben: cg_emitNarrowRax ueber cg_narrowKindOf.
     if (retNi >= 0) {
-      self.cg_emitNarrowStore(self.cg_narrowKindOf(self.cg_nsval(retNi),
-                                                   self.cg_nslen(retNi)), ex);
+      self.cg_emitNarrowStore(self.cg_speicherArt(self.cg_nsval(retNi),
+                                                  self.cg_nslen(retNi)), ex);
     }
     return 1;
   }
@@ -33748,9 +33791,6 @@ pub type Codegen = class {
         var nlen: int64 := self.cg_nslen(lhs);
         // #1097: Zuweisung an eine Variable vom Bereichstyp.
         self.cg_emitRangeCheck(self.cg_rangeOfLocal(name, nlen), "Zuweisung"c);
-        // #1151: Zuweisung an eine schmale Variable — lokal, global oder in
-        // der Closure-Umgebung; alle drei Wege liegen hinter dieser Stelle.
-        self.cg_emitNarrowStore(self.cg_narrowKindOfVar(name, nlen), rhs);
         // #1110: in die Einheit der Zielvariablen umrechnen, dann die Grenzen.
         var utDst2: int64 := self.cg_utypeOfName(name, nlen);   // #4011: auch Modulvariable
         // #1955: dieselbe Angleichung wie bei der Deklaration (#1502, Zeile
@@ -33770,6 +33810,10 @@ pub type Codegen = class {
         if (utDst2 < 0 && self.cg_isF64Expr(lhs) != 0 && self.cg_istSicherGanz(rhs) != 0) {
           self.cg_emitRaxIntToF64();
         }
+        // #1151: Zuweisung an eine schmale Variable — lokal, global oder in
+        // der Closure-Umgebung; alle drei Wege liegen hinter dieser Stelle.
+        self.cg_emitNarrowStore(self.cg_narrowKindOfVar(name, nlen), rhs);
+        // #4082: hinter der Wandlung -- Ganzzahlbits zu runden gaebe 0.
         self.cg_emitUtypeConvExpr(utDst2, rhs);
         self.cg_emitUtypeRange(utDst2);
         var off: int64 := self.cg_findLocal(name, nlen);
@@ -33895,6 +33939,7 @@ pub type Codegen = class {
         // die drei Stellen muessen uebereinstimmen. Danach die Umrechnung, wie
         // ueberall: die Einheit des Feldes ist das Ziel.
         var utFld: int64 := 0 - 1;
+        var fArt: int64 := 0;   // #4082: f32/f16/bf16-Feld, auch ueber Alias (8 Byte)
         if (classIdx >= 0) {
           var fbx: int64 := alloc(8);
           var ftn: pchar := self.cg_fieldTypeNameIn(classIdx, fieldName, fieldLen, fbx);
@@ -33902,6 +33947,7 @@ pub type Codegen = class {
           free(fbx, 8);
           if (ftn != 0 as pchar && ftnL > 0) {
             utFld := self.cg_findUtype(ftn, ftnL);
+            fArt := self.cg_speicherArt(ftn, ftnL);
             // #2160: Feld vom Typ f64/f32 (oder Alias) — dieselbe Angleichung
             // wie bei der Deklaration, ohne Einheitenumrechnung.
             if (utFld < 0 && self.cg_isFloatTypeName(ftn, ftnL) != 0
@@ -33915,6 +33961,7 @@ pub type Codegen = class {
           self.cg_emitUtypeConvExpr(utFld, rhs);
           self.cg_emitUtypeRange(utFld);
         }
+        if (fArt > 6) { self.cg_emitNarrowRax(fArt); }   // #4082: hinter der Wandlung
         self.cg_pushRax();
         self.cg_genExpr(obj);
         var foff: int64 := -1;
@@ -37940,6 +37987,8 @@ pub type Codegen = class {
         arrBits := 1;
       } else {
       if (self.cg_isF64Expr(self.cg_nc0(s1)) == 0) { return self._vmNein("VF_ACC_NOT_F64"c); }
+      // #4082: ein f32-/f16-Akkumulator rundet in JEDEM Schritt; die Teilsummen tun das nicht.
+      if (self.cg_narrowKindOfVar(self.cg_nsval(self.cg_nc0(s1)), self.cg_nslen(self.cg_nc0(s1))) != 0) { return self._vmNein("VF_ACC_NOT_F64"c); }
       aOff := self.cg_vfBasis(glied, iOff, breite);
       arrBits := arrBits | self.vfArr;
       if (aOff == 0 || aOff == sOff) { return self._vmNein("VF_LOAD_NOT_PLAIN"c); }
@@ -46945,6 +46994,8 @@ pub type Codegen = class {
               if (conZt >= 0 && self.cg_nkind(conZt) == 60
                   && self.cg_isFloatTypeName(self.cg_nsval(conZt), self.cg_nslen(conZt)) != 0
                   && self.cg_istF64Konstante(initNode) == 0) { conWert := cg_f64AlsBits(conWert as f64); }
+              var conArt: int64 := self.cg_narrowKindOfTypeNode(conZt);   // #4082
+              if (conArt > 6) { conWert := self.cg_gleitRunden(conWert, conArt); }
               var conUt: int64 := self.cg_utypeOfTypeNode(conZt);   // #4011
               if (conUt >= 0 && runde == 0) { self.cg_addDefault(self.cg_nsval(cur), self.cg_nslen(cur), CG_UT_MARKE, 3, conUt, 0); }
               self.cg_addCon(self.cg_nsval(cur), self.cg_nslen(cur), conWert);
@@ -46955,6 +47006,7 @@ pub type Codegen = class {
               if (conTy >= 0 && self.cg_nkind(conTy) == 60
                   && self.cg_isFloatTypeName(self.cg_nsval(conTy), self.cg_nslen(conTy)) != 0) { conF64 := 1; }
               if (self.cg_nkind(initNode) == CGN_LIT_FLOAT) { conF64 := 1; }
+              if (conZt < 0 && self.cg_istF64Konstante(initNode) != 0) { conF64 := 1; }   // #4082: `con C := x as f32`
               if (conF64 != 0) {
                 var ci: int64 := self.cg_findConIdx(self.cg_nsval(cur), self.cg_nslen(cur));
                 if (ci >= 0) { poke8(self.conIsF64 + ci, 1); }
@@ -47622,6 +47674,8 @@ pub type Codegen = class {
             if (gtNode >= 0 && self.cg_nkind(gtNode) == 60
                 && self.cg_isFloatTypeName(self.cg_nsval(gtNode), self.cg_nslen(gtNode)) != 0
                 && self.cg_istF64Konstante(initNode) == 0) { gInit := cg_f64AlsBits(gRaw as f64); }
+            var gArt: int64 := self.cg_narrowKindOfTypeNode(gtNode);   // #4082: nach der Wandlung
+            if (gArt > 6) { gInit := self.cg_gleitRunden(gInit, gArt); }
             poke64(self.data + doff, gInit);
             if (gInit != 0 && gRedundant == 0 && self.cg_miUnitWurzel() != 0) { self.cg_miVormerken(cur); }   // Slot im Objektabbild
             // Alle drei Kopien tragen den Anfangswert — sonst waere die Mehrheit

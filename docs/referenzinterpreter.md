@@ -164,8 +164,9 @@ nichts. Jede andere Unit bleibt rc 120.
 Der Rechenweg ist eigenständig: Gleitkommawerte sind 64-Bit-Muster, gerechnet wird auf
 Ganzzahlen (Rundung zur nächsten, bei Gleichstand zur geraden Mantisse; subnormal,
 unendlich, NaN, -0.0). Der Text kommt aus derselben Rechnung wie `FloatToStr`, Schritt für
-Schritt mit diesen Rechenwegen. Quelle für `f32`: ohne `as f32` rundet nichts, der Wert wird
-als `f64` geführt (`ebnf.md` §20, #1127); `as f32` rundet auf 24 Bit (#3786). Quelle für `f as T`:
+Schritt mit diesen Rechenwegen. Quelle für `f32`: `as f32` (#3786) und jedes
+Speichern in eine Stelle vom Typ `f32` (#4082) runden auf 24 Bit; Rechnungen laufen in `f64`
+(`ebnf.md` §20, #1127). `f16` und `bf16` kennt der Interpreter nicht. Quelle für `f as T`:
 Sättigung auf den Zieltyp, NaN gleich 0 (#3565). NaN-Bitmuster gibt der Interpreter nie
 preis (jedes Ziel liefert andere). Gemessen mit `tests/lyxref_f64_test.sh`: Zufallsmuster,
 Sonderwerte, Literale, Umwandlungen und Text gegen x86-64 (-O0, -O2), arm64 und riscv64.
@@ -208,8 +209,8 @@ Neu unterstützt. Die Sollwerte sind gegen x86-64, arm64 und riscv64 gemessen
 - Interfaces, `static fn`, Operatormethoden (statisch gebunden), `Get` für `a[i]`.
 - `defer` mit Block; `catch` mit den Typen `int64` und `pchar`.
 - `f32` als Feld eines Structs oder einer Klasse. Die Zuweisung rundet auf 32 Bit.
-  `ebnf.md` legt das nicht fest; gemessen auf den drei Zielen. Feldelemente
-  runden nicht.
+  Seit #4082 runden auch Locals, Parameter, Rückgaben und Feldelemente
+  (`ebnf.md` §20).
 - Felder fester Länge in Structs, als Parameter und Ergebnis; Struct-Feld als
   Argument mit Kopie und Rückschreiben (#3810).
 - `Map<K,V>` mit ganzzahligem Schlüssel: Literal, `m[k]`, `k in m`, `len`,

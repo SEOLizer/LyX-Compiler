@@ -1519,6 +1519,20 @@ fn _irIstGanzzahlTyp(tp: pchar, tl: int64): int64 {
   return 0;
 }
 
+// #4082: f64-Bits auf die Gleitkommaart (_gleitArt) runden, zur
+// Uebersetzungszeit. Wie cg_gleitRunden (x86) -- die beiden muessen uebereinstimmen.
+fn _irGleitRundenKonst(bits: int64, art: int64): int64 {
+  if (art == 0) { return bits; }
+  var x: f64 := _irBitsAlsF64(bits);
+  if (art == 9) { return _irF64AlsBits(f16_to_f32(f32_to_f16(x))); }
+  if (art == 10) { return _irF64AlsBits(bf16_to_f32(f32_to_bf16(x))); }
+  var p: int64 := alloc(8);
+  poke32f(p, x);
+  var r: f64 := peek32f(p);
+  free(p, 8);
+  return _irF64AlsBits(r);
+}
+
 // #2139: schmale Ganzzahltypen. Dieselbe Zuordnung wie cg_narrowKindOf in
 // codegen_x86.lyx (#1151) — die beiden muessen uebereinstimmen:
 //   1 int8/i8, 2 uint8/u8, 3 int16/i16, 4 uint16/u16, 5 int32/i32,
@@ -5830,11 +5844,13 @@ self.irAliasRuf := 0;
     return r;
   }
 
-  // #3786: f32 beim Namen oder ueber eine Alias-Kette -- dort rundet `as`.
-  // Dieselbe Frage wie cg_isF32TypeName auf x86.
-  fn _istF32TypName(p: pchar, l: int64, tiefe: int64): int64 {
+  // #3786/#4082: 8 f32, 9 f16, 10 bf16, 0 sonst -- beim Namen oder ueber eine
+  // Alias-Kette. Dieselbe Frage wie cg_gleitArtName auf x86.
+  fn _gleitArtName(p: pchar, l: int64, tiefe: int64): int64 {
     if p == 0 as pchar || l <= 0 { return 0; }
-    if self.seq(p, l, "f32", 3) { return 1; }
+    if self.seq(p, l, "f32", 3) { return 8; }
+    var f: int64 := self._f16Art(p, l);
+    if f != 0 { return 8 + f; }
     if tiefe >= 16 || self._artVonTypname(p, l) >= 0 { return 0; }
     var g: int64 := self._tregFind(p, l);
     if g < 0 { return 0; }
@@ -5846,7 +5862,7 @@ self.irAliasRuf := 0;
     var r: int64 := 0;
     if (self.nodeIVal(td) & 2) != 0 {
       var z: int64 := self.nodeC0(td);
-      if z >= 0 && self.nodeKind(z) == NK_TYPE_NAME { r := self._istF32TypName(self.nodeSVal(z), self.nodeSLen(z), tiefe + 1); }
+      if z >= 0 && self.nodeKind(z) == NK_TYPE_NAME { r := self._gleitArtName(self.nodeSVal(z), self.nodeSLen(z), tiefe + 1); }
     }
     self.src := sS; self.nodes := sN; self.nodeCount := sC;
     return r;
@@ -5989,11 +6005,17 @@ self.irAliasRuf := 0;
       if ct >= 0 && self.nodeKind(ct) == NK_TYPE_NAME {
         if self._istGleitTypName(self.nodeSVal(ct), self.nodeSLen(ct)) != 0 { istF := 1; }
       }
-      if ct < 0 && self.nodeKind(self.nodeC1(cd)) == NK_LIT_FLOAT { istF := 1; }
+      // #4082: auch `con C := 0.1 as f32` (x86: cg_istF64Konstante).
+      if ct < 0 && (self.nodeKind(self.nodeC1(cd)) == NK_LIT_FLOAT
+          || (self.nodeKind(self.nodeC1(cd)) == NK_CAST && self._tnGleit(self.nodeC1(self.nodeC1(cd))) != 0)) { istF := 1; }
       if istF == 0 { return 0; }
       // #4019: eine f64-Konstante mit ganzzahligem Wert ist auch faltbar.
       if self._f64Faltbar(self.nodeC1(cd)) != 0 { return 1; }
       return self._constFaltbar(self.nodeC1(cd));
+    }
+    if k == NK_CAST {   // #4082
+      if self._tnGleit(self.nodeC1(nd)) == 0 { return 0; }
+      return self._f64Faltbar(self.nodeC0(nd));
     }
     if k == NK_UNOP {
       if self.nodeIVal(nd) != 71 { return 0; }
@@ -6011,11 +6033,14 @@ self.irAliasRuf := 0;
   // #2139: Der gefaltete Wert als IEEE-Bits. Nur nach _f64Faltbar(nd) == 1.
   fn _f64Wert(nd: int64): int64 {
     var k: int64 := self.nodeKind(nd);
+    if k == NK_CAST { return _irGleitRundenKonst(self._f64Wert(self.nodeC0(nd)), self._gleitArt(self.nodeC1(nd))); }
     if k == NK_LIT_FLOAT { return self._parseFloatBits(self.nodeSVal(nd), self.nodeSLen(nd)); }
     if k == NK_IDENT {
-      var ci: int64 := self.nodeC1(self._conIdentDecl(nd));
-      if self._f64Faltbar(ci) != 0 { return self._f64Wert(ci); }
-      return _irF64AlsBits(self._constWert(ci) as f64);
+      var cd: int64 := self._conIdentDecl(nd);
+      var ci: int64 := self.nodeC1(cd);
+      var cArt: int64 := self._gleitArt(self.nodeC0(cd));   // #4082: deklarierte Breite
+      if self._f64Faltbar(ci) != 0 { return _irGleitRundenKonst(self._f64Wert(ci), cArt); }
+      return _irGleitRundenKonst(_irF64AlsBits(self._constWert(ci) as f64), cArt);
     }
     // Vorzeichenbit kippen statt `0 - bits` (#1803/#2129).
     if k == NK_UNOP { return self._f64Wert(self.nodeC0(nd)) ^ (1 << 63); }
@@ -6128,11 +6153,41 @@ self.irAliasRuf := 0;
     return t;
   }
 
+  // #4082: 8 f32, 9 f16, 10 bf16, 0 kein schmales Gleitkomma -- wie
+  // cg_speicherArt auf x86, die beiden muessen uebereinstimmen.
+  fn _gleitArt(tn: int64): int64 {
+    if tn < 0 || self.nodeKind(tn) != NK_TYPE_NAME { return 0; }
+    return self._gleitArtName(self.nodeSVal(tn), self.nodeSLen(tn), 0);
+  }
+
+  // #4082: f64-Wert `t` auf die Breite des Typs `tn` runden (#3786/#2887);
+  // gebraucht von `as` und von jeder Speicherstelle. Die Ganzzahlwandlung muss
+  // DAVOR liegen.
+  fn _gleitRunden(t: int64, tn: int64): int64 {
+    var art: int64 := self._gleitArt(tn);
+    if art == 0 || t < 0 { return t; }
+    if art > 8 { return self._f16WertLesen(art - 8, self._f16WertSchreiben(art - 8, t)); }
+    // #3806: arm-cm (4) und xtensa (5) haben 32-Bit-Plaetze und kein
+    // Gleitkomma -- die Rundung liefe als Durchreichen still ins Leere.
+    if self.irArchCode == 4 || self.irArchCode == 5 {
+      EPrintStrLn("lyxc: f32 kann auf arm-cm und xtensa nicht gerundet werden (kein Gleitkommabackend, #3806)."c);
+      exit(1);
+    }
+    var bits: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_F64_ZU_F32, bits, t, -1, 0);
+    var rund: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_F32_ZU_F64, rund, bits, -1, 0);
+    return rund;
+  }
+
   fn _schmalKuerzen(t: int64, tn: int64): int64 {
     if t < 0 || tn < 0 { return t; }
     if self.nodeKind(tn) != NK_TYPE_NAME { return t; }
     var art: int64 := _irSchmalArt(self.nodeSVal(tn), self.nodeSLen(tn));
-    if art == 0 { return self._bereichPruefen(t, tn); }
+    if art == 0 {
+      if self._gleitArt(tn) != 0 { return self._gleitRunden(t, tn); }
+      return self._bereichPruefen(t, tn);
+    }
     var mT: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_CONST_INT, mT, -1, -1, _irSchmalMaske(art));
     var r: int64 := self.allocTemp();
@@ -17307,24 +17362,7 @@ self.irAliasRuf := 0;
       if utD >= 0 && self._utOhne(self.nodeC0(expr)) == 0 { return self._utUmrechnen(src, utD, self.nodeC0(expr)); }
       // #3786: `x as f32` rundet auf f32-Genauigkeit (intern weiter f64).
       var tnG: int64 := self._genSubst(tt);
-      // #2887: `x as f16` / `x as bf16` rundet auf 16 Bit (intern weiter f64) -- dieselbe
-      // Rechnung wie cg_emitF16Runden auf x86.
-      var tnF16: int64 := self._f16Art(self.nodeSVal(tnG), self.nodeSLen(tnG));
-      if tnF16 != 0 { return self._f16WertLesen(tnF16, self._f16WertSchreiben(tnF16, src)); }
-      if self._istF32TypName(self.nodeSVal(tnG), self.nodeSLen(tnG), 0) != 0 {
-        // #3806: arm-cm (4) und xtensa (5) haben 32-Bit-Plaetze und kein
-        // Gleitkomma -- die Rundung liefe als Durchreichen still ins Leere.
-        if self.irArchCode == 4 || self.irArchCode == 5 {
-          EPrintStrLn("lyxc: `as f32` kann auf arm-cm und xtensa nicht runden (kein Gleitkommabackend, #3806)."c);
-          exit(1);
-        }
-        var bits: int64 := self.allocTemp();
-        self.irAddInstrDirect(IRO_F64_ZU_F32, bits, src, -1, 0);
-        var rund: int64 := self.allocTemp();
-        self.irAddInstrDirect(IRO_F32_ZU_F64, rund, bits, -1, 0);
-        return rund;
-      }
-      return src;   // f64 → f64
+      return self._gleitRunden(src, tnG);
     }
     // #2139: `x as int8` kuerzt auf die Breite — wie cg_emitNarrowRax im
     // x86-Cast (#1151). Bis 1.2.16A reichte der IR-Weg den Wert unveraendert
@@ -17875,8 +17913,8 @@ self.irAliasRuf := 0;
         // #2139: auf die deklarierte Breite kuerzen, bevor der Wert im
         // 64-Bit-Slot landet (x86: cg_emitNarrowRax, #1151).
         _irOvfSchmal(self, vdTemp, self._genSubst(self.nodeC0(stmt)), vdInit);   // #3359
-        vdTemp := self._schmalKuerzen(vdTemp, self._genSubst(self.nodeC0(stmt)));
         vdTemp := self._utAblage(vdTemp, vdInit, self._tnGleit(self._genSubst(self.nodeC0(stmt))), self._utFindTn(self.nodeC0(stmt)));   // #2160/#3894
+        vdTemp := self._schmalKuerzen(vdTemp, self._genSubst(self.nodeC0(stmt)));   // #4082: nach der Wandlung
         // #2147: `var q: Pt := p` legt eine KOPIE an (x86: #1351). Nicht bei
         // einem Cast (`puffer as S` liest den Speicher als S) und nicht bei
         // `new` (frischer Speicher) — dieselben Ausnahmen wie auf x86.
@@ -19015,8 +19053,8 @@ self.irAliasRuf := 0;
         if (tyE >= 0) {
           tyE := self._genSubst(tyE);
           _irOvfSchmal(self, elV, tyE, el);   // #3359, wie beim Einzelwert
-          elV := self._schmalKuerzen(elV, tyE);
           if self._utGleit(tyE) != 0 { elV := self._nachGleit(elV, el, 1); }   // #3894
+          elV := self._schmalKuerzen(elV, tyE);
         }
       }
       poke64(vals + i * 8, elV);
@@ -19826,10 +19864,10 @@ self.irAliasRuf := 0;
         // bis 1.2.16C lieferte `fn(x: int64): int8 { return x; }` 300 statt 44.
         if self.curFunc >= 0 && (self.nodeKind(self.curFunc) == NK_FUNC_DECL || self.nodeKind(self.curFunc) == NK_CLOSURE) {
           _irOvfSchmal(self, retTemp, self._genSubst(self.nodeC1(self.curFunc)), retVal);   // #3359
-          retTemp := self._schmalKuerzen(retTemp, self._genSubst(self.nodeC1(self.curFunc)));
           // #2160: `return 2500;` in einer Funktion mit Gleitkomma-Rueckgabe —
           // wie cg_retToF64 auf x86 (#2004); die beiden muessen uebereinstimmen.
           retTemp := self._nachGleit(retTemp, retVal, self._tnGleit(self._genSubst(self.nodeC1(self.curFunc))));
+          retTemp := self._schmalKuerzen(retTemp, self._genSubst(self.nodeC1(self.curFunc)));   // #4082
         }
         // #3544: Ein Wertstruct geht als Zeiger auf seinen Satz zurueck. Stehen
         // noch defers aus, veraendern sie den Satz nach dem return -- der Aufrufer
@@ -19953,8 +19991,8 @@ self.irAliasRuf := 0;
           // Erfassung oder Modulvariable; _localTypeNode kennt alle vier
           // (wie cg_narrowKindOfVar auf x86, #1151).
           _irOvfSchmal(self, valTemp, self._localTypeNode(idName, idLen), val);   // #3359
-          valTemp := self._schmalKuerzen(valTemp, self._localTypeNode(idName, idLen));
           valTemp := self._utAblage(valTemp, val, self._isF64Expr(target), self._utVon(target));   // #2160/#3894
+          valTemp := self._schmalKuerzen(valTemp, self._localTypeNode(idName, idLen));   // #4082: nach der Wandlung
           // #2147: `q := p` bei einem Wert-Struct kopiert den INHALT in den
           // Speicher, den q schon hat (x86: cg_emitStructKopieNach, #1351) —
           // statt q auf p umzubiegen. Ein Cast oder `new` rechts ist keine
@@ -20119,6 +20157,9 @@ self.irAliasRuf := 0;
             var afS: int64 := self.allocTemp();
             self.irAddInstrDirect(IRO_F64_ZU_F32, afS, valTemp, -1, 0);   // #2160
             valTemp := afS;
+          } else {
+            // #4082: ein Feld vom Alias-Typ (`type F = f32`) belegt acht Byte.
+            valTemp := self._gleitRunden(valTemp, self._genSubst(self._exprTypeNode(target)));
           }
           self.letzteFeldArt := afArt;
           // #2815: @big_endian-Feld SCHREIBEN -- Bytes vor dem Speichern
@@ -21075,7 +21116,7 @@ self.irAliasRuf := 0;
       if self.nodeKind(npP) == NK_PARAM {
         var npTy: int64 := self._genSubst(self.nodeC0(npP));
         if npTy >= 0 && self.nodeKind(npTy) == NK_TYPE_NAME
-           && _irSchmalArt(self.nodeSVal(npTy), self.nodeSLen(npTy)) != 0 {
+           && (_irSchmalArt(self.nodeSVal(npTy), self.nodeSLen(npTy)) != 0 || self._gleitArt(npTy) != 0) {
           var npSl: int64 := IR_BARG_SLOTS + npI + self.methodParamBase;
           var npT: int64 := self.allocTemp();
           self.irAddInstrDirect(IRO_LOAD_LOCAL, npT, npSl, -1, 0);
@@ -21879,6 +21920,7 @@ self.irAliasRuf := 0;
               if self._f64Faltbar(ggInitNode) != 0 { ggInit := self._f64Wert(ggInitNode); }
               else { ggInit := _irF64AlsBits(ggInit as f64); }
             }
+            ggInit := _irGleitRundenKonst(ggInit, self._gleitArt(self.nodeC0(ggCur)));   // #4082
             // #2139: auf die deklarierte Breite kuerzen, wie cg_narrowConst
             // beim x86-Startwert (#1151). Nur bei `var` — eine `con` wird
             // beim Lesen gefaltet (_constWert), wie auf x86.
@@ -21897,6 +21939,7 @@ self.irAliasRuf := 0;
             // (#1801 Literal, #2139 Ausdruck).
             var ggIstF64: int64 := 0;
             if self.nodeKind(ggInitNode) == NK_LIT_FLOAT { ggIstF64 := 1; }
+            if self.nodeKind(ggInitNode) == NK_CAST && self._tnGleit(self.nodeC1(ggInitNode)) != 0 { ggIstF64 := 1; }   // #4082
             var ggTy: int64 := self.nodeC0(ggCur);
             if ggTy >= 0 {
               if self.nodeKind(ggTy) == NK_TYPE_NAME {
@@ -21916,7 +21959,7 @@ self.irAliasRuf := 0;
             // _irFaltF64). Was sich nicht falten laesst, bekommt seinen Wert
             // zur Laufzeit (_modVarLaufzeit, #2123) — auch bei `con`.
             if ggIstF64 != 0 {
-              if self._f64Faltbar(ggInitNode) != 0 { ggInit := self._f64Wert(ggInitNode); }
+              if self._f64Faltbar(ggInitNode) != 0 { ggInit := _irGleitRundenKonst(self._f64Wert(ggInitNode), self._gleitArt(ggTy)); }
             }
             // #2019: `con S: pchar := "…"` — eine Konstante mit ZEICHENKETTE
             // als Anfangswert. Der Falter rechnet ganzzahlig; eine
@@ -22806,8 +22849,8 @@ self.irAliasRuf := 0;
           wert := self.lowerExpr(self.nodeC1(d));
           // #2139: auf die deklarierte Breite — `var e8: int8 := f() * 60`
           // hielt 300 statt 44. Dieselbe Kuerzung wie beim Local.
-          wert := self._schmalKuerzen(wert, self.nodeC0(d));
           wert := self._utAblage(wert, self.nodeC1(d), self._tnGleit(self.nodeC0(d)), self._utFindTn(self.nodeC0(d)));   // #2160/#3894
+          wert := self._schmalKuerzen(wert, self.nodeC0(d));   // #4082: nach der Wandlung
           if reg != 0 {
             // Das Literal entsteht wie ohne Region und wird in den Block kopiert.
             var lty: int64 := self.nodeC0(d);
@@ -29709,6 +29752,21 @@ self.irAliasRuf := 0;
     self.clEnvSlot := env;
 
     if node >= 0 {
+      // #4082: Lambda-Parameter auf ihre Breite, wie im lowerFunc-Prolog (x86:
+      // cg_narrowLocalSlot). Parameter i liegt in Slot IR_BARG_SLOTS + i.
+      var lp: int64 := self.nodeC0(node);
+      var li: int64 := 0;
+      while lp >= 0 {
+        var lpTy: int64 := self._genSubst(self.nodeC0(lp));
+        if lpTy >= 0 && self.nodeKind(lpTy) == NK_TYPE_NAME
+           && (_irSchmalArt(self.nodeSVal(lpTy), self.nodeSLen(lpTy)) != 0 || self._gleitArt(lpTy) != 0) {
+          var lpT: int64 := self.allocTemp();
+          self.irAddInstrDirect(IRO_LOAD_LOCAL, lpT, IR_BARG_SLOTS + li, -1, 0);
+          self.irAddInstrDirect(IRO_STORE_LOCAL, IR_BARG_SLOTS + li, self._schmalKuerzen(lpT, lpTy), -1, 0);
+        }
+        li := li + 1;
+        lp := self.nodeNext(lp);
+      }
       var body: int64 := self.nodeC2(node);
       if body >= 0 { self.lowerBlock(body); }
     } else if node == 0 - 2 {
