@@ -69,5 +69,21 @@ if command -v qemu-system-arm >/dev/null 2>&1; then
   "$LYXC" --std-path="$ROOT" --speicherprofil=p.txt --target=arm-cm4 t.lyx -o t.elf >cc 2>&1 && no sram "uebersetzt" || { grep -q "7168" cc && ok arm-cm-sram-voll-laut || no sram "$(head -c 160 cc)"; }
 fi
 
+# #4026 (Nachtrag 4de9d9567), beide Teile.
+if command -v qemu-system-arm >/dev/null 2>&1; then
+  lauf() { (timeout 8 qemu-system-arm -M olimex-stm32-h405 -nographic -semihosting -kernel "$1" 2>&1) 2>/dev/null | grep -v "^qemu" | tr -d '\r' | paste -sd,; }
+  # SYS_OPEN scheitert (Zielpfad ist ein Verzeichnis): die -1 muss als negativ ankommen.
+  mkdir sf.elf.mcdc
+  "$LYXC" --std-path="$ROOT" --target=arm-cm4 --mcdc-laufzeit m.lyx -o sf.elf >cc 2>&1
+  got="$(lauf sf.elf)"
+  case "$got" in *"nicht geschrieben (SYS_OPEN)"*) ok semihosting-fehler-negativ ;; *) no semihosting-vorzeichen "Ausgabe '$got'" ;; esac
+  # Die PrintFloat-Laufzeit wird nicht vermessen: der Bericht zaehlt nur die eigene Entscheidung.
+  printf 'fn main(): int64 { var a: int64 := 1; if (a == 1 && a < 2) { PrintFloat(2.5); PrintLn(""c); } exit(0); return 0; }\n' > pf.lyx
+  "$LYXC" --std-path="$ROOT" --target=arm-cm4 --mcdc-laufzeit pf.lyx -o pf.elf >cc 2>&1
+  got="$(lauf pf.elf)"
+  "$LYXC" --mcdc-bericht=pf.txt pf.elf.mcdc >r 2>&1
+  [ "$got" = "2.500000" ] && [ "$(grep -c '^Entscheidung #' pf.txt)" = 1 ] && grep -q '(main)' pf.txt && ok printfloat-nicht-vermessen || no printfloat-vermessen "'$got' $(cat pf.txt | head -8 | paste -sd' ')"
+fi
+
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
