@@ -4758,6 +4758,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
         if (sdTxt == 0) {
           self._sema_parseLyuSyms(lyuSrc, lyuSize, sdR, 0);
           self._sema_lyuEnums(lyuSrc, lyuSize);   // #2142
+          self.feldLyu := 1;   // #4046
           return;
         }
         self._sema_parseLyuSyms(lyuSrc, lyuSize, sdR, 1);
@@ -4765,6 +4766,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
         src := sdTxt as pchar;
         semaAusLyu := 1;
         pcLyuGesehen := 1;   // #3824
+        self.feldLyu := 1;   // #4046
       }
     }
     if (src == 0 as pchar) {
@@ -10263,11 +10265,22 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
         // #3810: Methodenargumente (c1) wie bei der freien Funktion -- vorher SIGSEGV.
         var mcKl: int64 := self._nlKlasse(recv);
         // #4032: importierte Methode oder Funktionswert im Feld eines importierten Typs.
-        // #4046: auch ein importiertes Interface (steht nicht in nlTab) -- vorher SIGSEGV.
+        // #4046: Methoden importierter Klassen und Interfaces werden an ALLEN Ruempfen des
+        // Namens geprueft (nur in einer Programmuebersetzung sind alle sichtbar).
         if (mcKl < 0 && recv >= 0) {
           var rtn: int64 := self._nlTypVon(recv);
-          if (self.sn_kind(recv) == SNK_CALL || rtn <= -2 || (rtn >= 0 && self.sn_kind(rtn) == SNK_TYPE_NAME)
-              || self._nlImpMitglied(recv, ni, 1) >= 0 || self._nlImpMitglied(recv, ni, 0) >= 0) {
+          var imp1: bool := self._nlImpMitglied(recv, ni, 1) >= 0;
+          var imp0: bool := !imp1 && self._nlImpMitglied(recv, ni, 0) >= 0;
+          if (!imp1 && !imp0 && rtn >= 0 && self.sn_kind(rtn) == SNK_TYPE_NAME) {
+            imp1 := self._feldIfaceImport(self.sn_sVal(rtn), self.sn_sLen(rtn), self.sn_sVal(ni), self.sn_sLen(ni));
+          }
+          if (!imp1 && !imp0 && rtn == 0 - 1 && self.sn_kind(recv) == SNK_CALL && self.sn_iVal(recv) == 0) {
+            imp1 := self._feldIfaceErgebnis(self.sn_sVal(recv), self.sn_sLen(recv), self.sn_sVal(ni), self.sn_sLen(ni));
+          }
+          if (imp1 && self.kompiliereUnit == 0 && self.unitTiefe == 0) {
+            self._pruefeFeldArgsMethode(self.sn_c1(ni), recv, self.sn_sVal(ni), self.sn_sLen(ni));
+          } else if (imp1 || imp0 || self.sn_kind(recv) == SNK_CALL || rtn <= -2
+              || (rtn >= 0 && self.sn_kind(rtn) == SNK_TYPE_NAME)) {
             self._pruefeFeldArgsIndirekt(self.sn_c1(ni));
           }
         }
@@ -16308,6 +16321,10 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   pub feldSchreibt: int64;   // #3810: die gepruefte Funktion weist p[i] zu
   sichTab: int64; sichN: int64;   // #4046: von _fluchtFrei freigegebene Knoten
   impFeld: int64;   // #4046: Angaben zum Parameter der gerade geprueften importierten Funktion
+  // #4046: Methodenruempfe importierter Units je Array-Parameter (48 Byte: Typ, Typlaenge,
+  // Name, Namenslaenge, Parameterindex | Art<<32, Angabe aus _feldRumpf). Art 1 = Interface-Kopf.
+  fmTab: int64; fmN: int64; fmCap: int64;
+  feldLyu: int64;   // 1 = eine Unit liegt nur als .lyu vor, ihre Ruempfe sind unsichtbar
 
   // #3810: 1 = die Funktion benutzt den Array-Parameter NUR als `p[i]`, len(p)/p.len oder
   // reicht ihn an eine Funktion weiter, fuer die dasselbe gilt. Alles andere koennte den
@@ -16472,26 +16489,34 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   // #4046: Angaben ueber die Unit-Grenze. Am NK_PARAM (iVal): FELDARG_LESEN/SCHREIBEN --
   // der Rumpf vertraegt die Kopie eines Array-Felds. lyu_writer legt sie als Bit 4/5 des
   // Parameter-Flagbytes ab, der Reader gibt sie als `@feldarg`/`@feldarg_w` zurueck.
+  // Angabe zum Array-Parameter `pm` mit Rumpf `body`: Laenge | Elementtyp<<16 |
+  // schreibt<<32 | vertraegt-kein-Rueckschreiben<<33; 0 = nicht fest oder nicht nur p[i].
+  fn _feldRumpf(body: int64, pm: int64): int64 {
+    var pt: int64 := self.sn_c0(pm);
+    var n: int64 := self._feldLaenge(pt);
+    if (body < 0 || n <= 0 || self.sn_c0(pt) < 0) { return 0; }
+    self.feldSchreibt := 0;
+    self._sichLeeren();
+    if (self._nurIndiziert(body, self.sn_sVal(pm), self.sn_sLen(pm), 0, 0) == 0) { return 0; }
+    var w: int64 := self.feldSchreibt;
+    if (self.fsTab == 0) { self.fsTab := alloc(64 * 8); }
+    self.fsN := 0;
+    // Feldname des Aufrufers unbekannt (fl -1): jedes Feldschreiben zaehlt.
+    var st: int64 := 0;
+    if (StrLen(self._feldStoert(body, ""c, 0 - 1, ""c, 0, 1)) != 0) { st := 1; }
+    return n | (self.ResolveType(self.sn_c0(pt)) << 16) | (w << 32) | (st << 33);
+  }
+
   fn _feldParamMarken(fd: int64) {
     var pm: int64 := self.sn_c0(fd);
     var body: int64 := self.sn_c2(fd);
     while (pm >= 0) {
-      var pt: int64 := self.sn_c0(pm);
       if (body >= 0) {
         var iv: int64 := self.sn_iVal(pm) & (0 - 1 - FELDARG_LESEN - FELDARG_SCHREIBEN);
-        if (self._feldLaenge(pt) > 0 && self.sn_c3(fd) < 0) {
-          self.feldSchreibt := 0;
-          self._sichLeeren();
-          if (self._nurIndiziert(body, self.sn_sVal(pm), self.sn_sLen(pm), 0, 0) != 0) {
-            var gut: int64 := 1;
-            if (self.feldSchreibt != 0) {
-              if (self.fsTab == 0) { self.fsTab := alloc(64 * 8); }
-              self.fsN := 0;
-              // Feldname des Aufrufers unbekannt (fl -1): jedes Feldschreiben zaehlt.
-              if (StrLen(self._feldStoert(body, ""c, 0 - 1, ""c, 0, 1)) != 0) { gut := 0; }
-            }
-            if (gut != 0) { iv := iv | FELDARG_LESEN | (self.feldSchreibt * FELDARG_SCHREIBEN); }
-          }
+        if (self.sn_c3(fd) < 0) {
+          var c: int64 := self._feldRumpf(body, pm);
+          var w: int64 := (c >> 32) & 1;
+          if (c != 0 && (w == 0 || ((c >> 33) & 1) == 0)) { iv := iv | FELDARG_LESEN | (w * FELDARG_SCHREIBEN); }
         }
         self.sn_set_iVal(pm, iv);
       }
@@ -16499,11 +16524,148 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     }
   }
 
+  fn _feldMethodenEintrag(tn: int64, m: int64, idx: int64, art: int64, code: int64) {
+    if (self.fmN >= self.fmCap) {
+      var nc: int64 := self.fmCap * 2;
+      if (nc < 64) { nc := 64; }
+      var nb: int64 := alloc(nc * 48);
+      memcpy(nb, self.fmTab, self.fmN * 48);
+      self.fmTab := nb;
+      self.fmCap := nc;
+    }
+    var b: int64 := self.fmTab + self.fmN * 48;
+    poke64(b, self._fldKopie(self.sn_sVal(tn), self.sn_sLen(tn)));
+    poke64(b + 8, self.sn_sLen(tn));
+    poke64(b + 16, self._fldKopie(self.sn_sVal(m), self.sn_sLen(m)));
+    poke64(b + 24, self.sn_sLen(m));
+    poke64(b + 32, idx | (art << 32));
+    poke64(b + 40, code);
+    self.fmN += 1;
+  }
+
+  // Alle Methoden eines Typs einer importierten Unit (auch private, auch Default-Methoden).
+  fn _feldSigsMethoden(d: int64) {
+    var iface: int64 := (self.sn_iVal(d) >> 5) & 1;
+    var m: int64 := self.sn_c1(d);
+    while (m >= 0) {
+      if (self.sn_kind(m) == SNK_FUNC_DECL) {
+        var pm: int64 := self.sn_c0(m);
+        var i: int64 := 0;
+        while (pm >= 0) {
+          var pt: int64 := self.sn_c0(pm);
+          if (pt >= 0 && (self.sn_kind(pt) == SNK_TYPE_ARRAY || self.sn_kind(pt) == 101)) {
+            if (iface != 0) { self._feldMethodenEintrag(d, m, i, 1, 0); }
+            if (self.sn_c2(m) >= 0) { self._feldMethodenEintrag(d, m, i, 0, self._feldRumpf(self.sn_c2(m), pm)); }
+          }
+          pm := self.sn_next(pm);
+          i += 1;
+        }
+      }
+      m := self.sn_next(m);
+    }
+  }
+
+  fn _feldIfaceImport(tnm: pchar, tnl: int64, nm: pchar, nl: int64): bool {
+    var i: int64 := 0;
+    while (i < self.fmN) {
+      var b: int64 := self.fmTab + i * 48;
+      if ((peek64(b + 32) >> 32) == 1 && self._strNEq(peek64(b) as pchar, peek64(b + 8), tnm, tnl) != 0
+          && self._strNEq(peek64(b + 16) as pchar, peek64(b + 24), nm, nl) != 0) { return true; }
+      i += 1;
+    }
+    return false;
+  }
+
+  // 1 = jede importierte freie Funktion `fn` liefert ein importiertes Interface mit `nm`.
+  fn _feldIfaceErgebnis(fnm: pchar, fnl: int64, nm: pchar, nl: int64): bool {
+    var i: int64 := 0;
+    var ja: bool := false;
+    while (i < self.fmN) {
+      var b: int64 := self.fmTab + i * 48;
+      if ((peek64(b + 32) >> 32) == 2 && self._strNEq(peek64(b + 16) as pchar, peek64(b + 24), fnm, fnl) != 0) {
+        if (!self._feldIfaceImport(peek64(b) as pchar, peek64(b + 8), nm, nl)) { return false; }
+        ja := true;
+      }
+      i += 1;
+    }
+    return ja;
+  }
+
+  // Zwei Ruempfe zusammen: Laenge/Elementtyp gleich (sonst 0), schreibt/stoert verodert.
+  fn _feldMisch(agg: int64, c: int64): int64 {
+    if (agg == 0 - 1) { return c; }
+    if (agg == 0 || c == 0 || (agg & 0xFFFFFFFF) != (c & 0xFFFFFFFF)) { return 0; }
+    return agg | c;
+  }
+
+  // #4046: Methode, deren Ruempfe in Units liegen koennen (importiertes Interface oder
+  // importierte Klasse). Gilt fuer JEDEN Rumpf dieses Namens, importiert und lokal.
+  fn _pruefeFeldArgsMethode(args: int64, recv: int64, nm: pchar, nl: int64) {
+    var a: int64 := args;
+    var idx: int64 := 0;
+    while (a >= 0) {
+      var ft: int64 := 0 - 1;
+      if (self.sn_kind(a) == SNK_FIELD) { ft := self._nlTypVon(a); }
+      if (ft >= 0 && self.sn_kind(ft) == 101) {
+        var agg: int64 := 0 - 1;
+        var i: int64 := 0;
+        while (i < self.fmN) {
+          var b: int64 := self.fmTab + i * 48;
+          if (peek64(b + 32) == idx && self._strNEq(peek64(b + 16) as pchar, peek64(b + 24), nm, nl) != 0) {
+            agg := self._feldMisch(agg, peek64(b + 40));
+          }
+          i += 1;
+        }
+        var d: int64 := 0;
+        while (d < self.pNodeCount) {
+          if (self.sn_kind(d) == SNK_TYPE_DECL) {
+            var m: int64 := self.sn_c1(d);
+            while (m >= 0) {
+              if (self.sn_kind(m) == SNK_FUNC_DECL && self.sn_c2(m) >= 0
+                  && self._strNEq(self.sn_sVal(m), self.sn_sLen(m), nm, nl) != 0) {
+                var pm: int64 := self.sn_c0(m);
+                var j: int64 := 0;
+                while (pm >= 0 && j < idx) { pm := self.sn_next(pm); j += 1; }
+                if (pm >= 0) {
+                  var pt: int64 := self.sn_c0(pm);
+                  if (pt >= 0 && (self.sn_kind(pt) == SNK_TYPE_ARRAY || self.sn_kind(pt) == 101)) {
+                    agg := self._feldMisch(agg, self._feldRumpf(self.sn_c2(m), pm));
+                  }
+                }
+              }
+              m := self.sn_next(m);
+            }
+          }
+          d += 1;
+        }
+        var grund: pchar := ""c;
+        if (self.feldLyu != 0) { grund := "eine Unit liegt nur als .lyu vor, ihre Methodenruempfe sind unsichtbar"c; }
+        else if (agg <= 0) { grund := "nicht jeder Methodenrumpf dieses Namens benutzt den Parameter nur als p[i]/len(p) mit derselben Form T[N]"c; }
+        else if (((agg >> 32) & 1) != 0 && ((agg >> 33) & 1) != 0) {
+          grund := "eine Fassung weist p[i] zu und eine greift auf anderem Weg auf das Feld zu"c;
+        } else {
+          self.impFeld := agg & 0x1FFFFFFFF;
+          grund := self._feldKopieGrund(args, a, 0 - 1, 0 - 1, ft, recv);
+        }
+        if (StrLen(grund) != 0) {
+          self._errorNodeName("Feld als Argument fuer einen Array-Parameter wird nicht uebergeben: das Array liegt inline im Struct. Ueber eine lokale Array-Variable uebergeben --", a, grund, StrLen(grund));
+        }
+      } else if (ft <= 0 - 2 && (self._impBits(ft) & (1 << 40)) != 0) {
+        self._errorNode("Feld als Argument fuer einen Array-Parameter wird nicht uebergeben: Felder in importierten Units sind noch nicht umgesetzt -- ueber eine lokale Array-Variable uebergeben (#4046)"c, a);
+      }
+      a := self.sn_next(a);
+      idx += 1;
+    }
+  }
+
   // Nach Pass1 einer importierten Unit: Angaben je Parameter zur Signaturzeile legen.
   fn _feldSigsImport(head: int64) {
     var d: int64 := head;
     while (d >= 0) {
+      if (self.sn_kind(d) == SNK_TYPE_DECL) { self._feldSigsMethoden(d); }
       if (self.sn_kind(d) == SNK_FUNC_DECL) {
+        var rt: int64 := self.sn_c1(d);   // Art 2: Rueckgabetyp, fuer `mk().s(h.a)`
+        if (rt >= 0 && self.sn_kind(rt) == SNK_TYPE_NAME) { self._feldMethodenEintrag(rt, d, 0, 2, 0); }
         var sgi: int64 := self.fnSigCount - 1;
         while (sgi >= 0 && self._strNEq(peek64(self.fnSigTab + sgi * 64) as pchar, peek64(self.fnSigTab + sgi * 64 + 8),
                                         self.sn_sVal(d), self.sn_sLen(d)) == 0) { sgi -= 1; }
@@ -16717,7 +16879,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     while (iface && i < self.nlTabN) {
       var b: int64 := self.nlTab + i * 64;
       if (((peek64(b + 32) >> 3) & 1) == 1 && self._strNEq(peek64(b + 16) as pchar, peek64(b + 24), nm, nl) != 0) {
-        self._pruefeFeldArrayArgs(args, fd, 0, recv);
+        self._pruefeFeldArgsMethode(args, recv, nm, nl);
         return;
       }
       i += 1;
@@ -19445,7 +19607,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self.nutzN      := 0;
     self.nutzCap    := 0;
     self.nutzE := 0; self.nutzEN := 0; self.nutzECap := 0; self.nutzGen := 0;   // #3840
-    self.symNutz := 0; self.symNutzCap := 0; self.nutzUmbau := 0; self.kompiliereUnit := 0;
+    self.symNutz := 0; self.symNutzCap := 0; self.nutzUmbau := 0; self.kompiliereUnit := 0; self.fmTab := 0; self.fmN := 0; self.fmCap := 0; self.feldLyu := 0;
     self.prTab := 0; self.prN := 0; self.prCap := 0; self.prProps := 0;
     self.pMuTab     := 0;
     self.pMuCount   := 0;
