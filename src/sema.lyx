@@ -145,6 +145,10 @@ con SNK_WHILE:       int64 := 22;
 con SNK_RETURN:      int64 := 23;
 con SNK_EXPR_STMT:   int64 := 24;
 con SNK_ASSIGN:      int64 := 25;
+con SNK_PROPERTY_DECL: int64 := 144;   // #4056: NK_PROPERTY_DECL
+con PROP_MAX_TIEFE:    int64 := 2000;
+con PROP_GEMELDET:     int64 := 78;
+con PROP_FELD:         int64 := 77;    // ISPUB-Marke: Name stammt aus read/write
 con SNK_FOR:         int64 := 26;
 con SNK_SWITCH:      int64 := 27;
 con SNK_CASE:        int64 := 28;
@@ -366,6 +370,8 @@ pub type Sema = class {
   nutzECap: int64;
   symNutz: int64;     // Symbol -> enumId+1 (ENUM, VAR) bzw. Mitglied+1 (CON)
   symNutzCap: int64;
+  prTab: int64; prN: int64; prCap: int64; prProps: int64;   // #4056
+  prKlasse: pchar; prKlasseLen: int64;
   nutzUmbau: int64;   // zaehlt Umschreibungen; eine Unit mit solchen nimmt das Backend aus dem Cache
   kompiliereUnit: int64;   // 1 = --compile-unit (eine .lyu traegt keine Nutzlast)
   nutzN:   int64;
@@ -9632,6 +9638,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     var k: int64    := self.sn_kind(ni);
     var name: pchar := self.sn_sVal(ni);
     var nlen: int64 := self.sn_sLen(ni);
+    if (k == SNK_TYPE_DECL) { self._propMerke(ni); }   // #4056
     if (k == SNK_FUNC_DECL) {
       // #3878: Rueckgabe `^T` einer importierten freien Funktion.
       if (self.istImportPass1 != 0 && self._nlZeigerZiel(self.sn_c1(ni)) >= 0 && peek64(self.sn_off(ni) + NODE_OFF_ISPUB) != 0) {
@@ -9915,6 +9922,8 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   }
 
   fn _checkExpr(ni: int64) {
+    // #4056: Ausdruecke, die keine Anweisung einleitet (Argumente, match-Arme).
+    if (self.prProps != 0) { self._propAusdruck(ni, 0); }
     // #2276: Obergrenze wie in _hasReturnChain — c3 einer `extern fn` ist kein Index.
     if (ni < 0 || ni >= self.pNodeCount) { return; }
     var k: int64 := self.sn_kind(ni);
@@ -10556,7 +10565,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
           if (StrCharAt(baseName, 0) == 115 && StrCharAt(baseName, 1) == 101 &&
               StrCharAt(baseName, 2) == 108 && StrCharAt(baseName, 3) == 102) { isSelf := 1; }
         }
-        if (isSelf == 0) {
+        if (isSelf == 0 && peek64(self.sn_off(ni) + NODE_OFF_ISPUB) != PROP_FELD) {
           // Non-self field access: find field in declaring class, check private
           var fldName: pchar := self.sn_sVal(ni);
           var fldLen:  int64 := self.sn_sLen(ni);
@@ -11172,6 +11181,516 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     var c: int64 := self.sn_c0(d);
     if (c >= 0 && self.sn_kind(c) != 7) { return -1; }
     return d;
+  }
+
+  // ── #4056: Properties ──────────────────────────────────────────────────
+  //
+  // `h.P` wird HIER in den Feldzugriff bzw. Methodenaufruf umgeschrieben; die
+  // Backends sehen keine Property. Die Mitgliedertabelle ist namensbasiert und
+  // damit fuer eigene und importierte Klassen dieselbe (auch aus .lyu).
+  // Eintrag 96 Byte: {cls, clsLen, name, nameLen, art|sicht<<8, typ, a, b, c, d,
+  //                   TY-Kennung, nicht-nullbar} (die letzten zwei nur Art 3).
+  //   Art 0 Klassenkopf: a/b = Elternname.  1 Feld.
+  //   Art 2 Methode: a = Parameterzahl | static<<32, b = Typ des 1. Parameters.
+  //   Art 3 Property: a/b = read-Name, c/d = write-Name.
+
+  fn _propTypHash(tn: int64, tiefe: int64): int64 {
+    if (tn < 0 || tn >= self.pNodeCount || tiefe > 8) { return 0; }
+    var h: int64 := self.sn_kind(tn) * 1000003 + self.sn_iVal(tn);
+    var s: pchar := self.sn_sVal(tn);
+    var i: int64 := 0;
+    while (i < self.sn_sLen(tn)) { h := h * 31 + StrCharAt(s, i); i += 1; }
+    var c: int64 := self.sn_c0(tn);
+    while (c >= 0 && c < self.pNodeCount) { h := h * 131 + self._propTypHash(c, tiefe + 1); c := self.sn_next(c); }
+    c := self.sn_c1(tn);
+    if (c >= 0 && c < self.pNodeCount) { h := h * 137 + self._propTypHash(c, tiefe + 1); }
+    return h;
+  }
+
+  fn _propEintrag(cls: pchar, cl: int64, nm: pchar, nl: int64, art: int64, typ: int64): int64 {
+    if (self.prN >= self.prCap) {
+      var neu: int64 := self.prCap * 2 + 64;
+      var p: int64 := alloc(neu * 96);
+      if (self.prN > 0) { memcpy(p, self.prTab, self.prN * 96); }
+      self.prTab := p;
+      self.prCap := neu;
+    }
+    var b: int64 := self.prTab + self.prN * 96;
+    poke64(b, cls as int64); poke64(b + 8, cl);
+    poke64(b + 16, nm as int64); poke64(b + 24, nl);
+    poke64(b + 32, art); poke64(b + 40, typ);
+    poke64(b + 48, 0); poke64(b + 56, 0); poke64(b + 64, 0); poke64(b + 72, 0);
+    poke64(b + 80, 0); poke64(b + 88, 0);
+    self.prN += 1;
+    return b;
+  }
+
+  fn _propMerke(ni: int64) {
+    var cls: pchar := self.sn_sVal(ni);
+    var cl: int64 := self.sn_sLen(ni);
+    var kopf: int64 := self._propEintrag(cls, cl, ""c, 0, 0, 0);
+    var par: int64 := self.sn_c2(ni);
+    if (par >= 0 && par < self.pNodeCount && self.sn_kind(par) == SNK_TYPE_NAME) {
+      poke64(kopf + 48, self.sn_sVal(par) as int64); poke64(kopf + 56, self.sn_sLen(par));
+    }
+    var f: int64 := self.sn_c0(ni);
+    while (f >= 0 && self.sn_kind(f) == SNK_FIELD_DECL) {
+      self._propEintrag(cls, cl, self.sn_sVal(f), self.sn_sLen(f), 1, self._propTypHash(self.sn_c0(f), 0));
+      f := self.sn_next(f);
+    }
+    var m: int64 := self.sn_c1(ni);
+    while (m >= 0) {
+      if (self.sn_kind(m) == SNK_FUNC_DECL) {
+        var e: int64 := self._propEintrag(cls, cl, self.sn_sVal(m), self.sn_sLen(m), 2, self._propTypHash(self.sn_c1(m), 0));
+        var p: int64 := self.sn_c0(m);
+        var anz: int64 := 0;
+        if (p >= 0) { poke64(e + 56, self._propTypHash(self.sn_c0(p), 0)); }
+        while (p >= 0) { anz += 1; p := self.sn_next(p); }
+        poke64(e + 48, anz | (((self.sn_iVal(m) >> 6) & 1) << 32));
+      } else if (self.sn_kind(m) == SNK_PROPERTY_DECL) {
+        var q: int64 := self._propEintrag(cls, cl, self.sn_sVal(m), self.sn_sLen(m),
+                                          3 | (((self.sn_iVal(m) >> 4) & 3) << 8), self._propTypHash(self.sn_c0(m), 0));
+        var r: int64 := self.sn_c1(m);
+        if (r >= 0) { poke64(q + 48, self.sn_sVal(r) as int64); poke64(q + 56, self.sn_sLen(r)); }
+        var w: int64 := self.sn_c2(m);
+        if (w >= 0) { poke64(q + 64, self.sn_sVal(w) as int64); poke64(q + 72, self.sn_sLen(w)); }
+        self.prProps += 1;
+      }
+      m := self.sn_next(m);
+    }
+  }
+
+  // Mitglied `nm` der Klasse `cls` oder einer Basis; 0 = keines.
+  fn _propMitglied(cls: pchar, cl: int64, nm: pchar, nl: int64): int64 {
+    var tiefe: int64 := 0;
+    while (cl > 0 && tiefe < 32) {
+      var par: int64 := 0;
+      var parL: int64 := 0;
+      var i: int64 := 0;
+      while (i < self.prN) {
+        var b: int64 := self.prTab + i * 96;
+        if (peek64(b + 8) == cl && self._strNEq(peek64(b) as pchar, cl, cls, cl) != 0) {
+          if ((peek64(b + 32) & 255) == 0) { par := peek64(b + 48); parL := peek64(b + 56); }
+          else if (peek64(b + 24) == nl && self._strNEq(peek64(b + 16) as pchar, nl, nm, nl) != 0) { return b; }
+        }
+        i += 1;
+      }
+      cls := par as pchar;
+      cl := parL;
+      tiefe += 1;
+    }
+    return 0;
+  }
+
+  // 1 = `cls` ist `basis` oder davon abgeleitet.
+  fn _propErbtVon(cls: pchar, cl: int64, basis: pchar, bl: int64): int64 {
+    var tiefe: int64 := 0;
+    while (cl > 0 && tiefe < 32) {
+      if (cl == bl && self._strNEq(cls, cl, basis, bl) != 0) { return 1; }
+      var par: int64 := 0;
+      var parL: int64 := 0;
+      var i: int64 := 0;
+      while (i < self.prN) {
+        var b: int64 := self.prTab + i * 96;
+        if ((peek64(b + 32) & 255) == 0 && peek64(b + 8) == cl && self._strNEq(peek64(b) as pchar, cl, cls, cl) != 0) {
+          par := peek64(b + 48); parL := peek64(b + 56);
+        }
+        i += 1;
+      }
+      cls := par as pchar;
+      cl := parL;
+      tiefe += 1;
+    }
+    return 0;
+  }
+
+  fn _propIstName(nm: pchar, nl: int64): int64 {
+    var i: int64 := 0;
+    while (i < self.prN) {
+      var b: int64 := self.prTab + i * 96;
+      if ((peek64(b + 32) & 255) == 3 && peek64(b + 24) == nl && self._strNEq(peek64(b + 16) as pchar, nl, nm, nl) != 0) { return 1; }
+      i += 1;
+    }
+    return 0;
+  }
+
+  // Deklarationspruefung einer Klasse (Wurzel und Import).
+  fn _propPruefen(ni: int64) {
+    if (self.prProps == 0) { return; }
+    var cls: pchar := self.sn_sVal(ni);
+    var cl: int64 := self.sn_sLen(ni);
+    var par: pchar := ""c;
+    var parL: int64 := 0;
+    var pn: int64 := self.sn_c2(ni);
+    if (pn >= 0 && self.sn_kind(pn) == SNK_TYPE_NAME) { par := self.sn_sVal(pn); parL := self.sn_sLen(pn); }
+    // Ein Feld oder eine Methode darf keine geerbte Property verdecken.
+    var liste: int64 := 0;
+    while (liste < 2) {
+      var x: int64 := self.sn_c0(ni);
+      if (liste == 1) { x := self.sn_c1(ni); }
+      while (x >= 0) {
+        if (self.sn_kind(x) == SNK_FIELD_DECL || self.sn_kind(x) == SNK_FUNC_DECL) {
+          var g: int64 := self._propMitglied(par, parL, self.sn_sVal(x), self.sn_sLen(x));
+          if (g != 0 && (peek64(g + 32) & 255) == 3) {
+            self._errorNodeName("Name ist schon eine geerbte property (#4056)", x, self.sn_sVal(x), self.sn_sLen(x));
+          }
+        }
+        x := self.sn_next(x);
+      }
+      liste += 1;
+    }
+    var p: int64 := self.sn_c1(ni);
+    while (p >= 0) {
+      if (self.sn_kind(p) == SNK_PROPERTY_DECL) {
+        var nm: pchar := self.sn_sVal(p);
+        var nl: int64 := self.sn_sLen(p);
+        var doppelt: int64 := 0;
+        var f: int64 := self.sn_c0(ni);
+        while (f >= 0) {
+          if (self.sn_sLen(f) == nl && self._strNEq(self.sn_sVal(f), nl, nm, nl) != 0) { doppelt := 1; }
+          f := self.sn_next(f);
+        }
+        var m: int64 := self.sn_c1(ni);
+        while (m >= 0) {
+          if (m != p && (self.sn_kind(m) == SNK_FUNC_DECL || self.sn_kind(m) == SNK_PROPERTY_DECL)
+              && self.sn_sLen(m) == nl && self._strNEq(self.sn_sVal(m), nl, nm, nl) != 0) { doppelt := 1; }
+          m := self.sn_next(m);
+        }
+        if (self._propMitglied(par, parL, nm, nl) != 0) { doppelt := 1; }
+        if (doppelt != 0) { self._errorNodeName("property: Name ist in der Klasse oder einer Basis schon vergeben (#4056)", p, nm, nl); }
+        if (self.sn_c0(p) >= 0) { self.ResolveType(self.sn_c0(p)); }
+        if (self.sn_c1(p) < 0 && self.sn_c2(p) < 0) {
+          self._errorNodeName("property braucht read oder write (#4056)", p, nm, nl);
+        }
+        var typ: int64 := self._propTypHash(self.sn_c0(p), 0);
+        var pe: int64 := self._propMitglied(cls, cl, nm, nl);
+        if (pe != 0 && (peek64(pe + 32) & 255) == 3 && self.sn_c0(p) >= 0) {
+          poke64(pe + 80, self.ResolveType(self.sn_c0(p)));
+          poke64(pe + 88, self._nlZielNonNull(self.sn_c0(p)));
+        }
+        self._propAccPruefen(p, self.sn_c1(p), cls, cl, typ, 0);
+        self._propAccPruefen(p, self.sn_c2(p), cls, cl, typ, 1);
+      }
+      p := self.sn_next(p);
+    }
+  }
+
+  fn _propAccPruefen(p: int64, acc: int64, cls: pchar, cl: int64, typ: int64, schreibt: int64) {
+    if (acc < 0) { return; }
+    var an: pchar := self.sn_sVal(acc);
+    var al: int64 := self.sn_sLen(acc);
+    var e: int64 := self._propMitglied(cls, cl, an, al);
+    var art: int64 := 0;
+    if (e != 0) { art := peek64(e + 32) & 255; }
+    if (art != 1 && art != 2) {
+      self._errorNodeName("property: read/write nennt weder Feld noch Methode der Klasse (#4056)", acc, an, al);
+      return;
+    }
+    var passt: int64 := 1;
+    if (art == 1) {
+      if (peek64(e + 40) != typ) { passt := 0; }
+    } else {
+      // Getter `fn(): T`, Setter `fn(value: T)`, nie statisch.
+      if (peek64(e + 48) != schreibt) { passt := 0; }
+      else if (schreibt == 0 && peek64(e + 40) != typ) { passt := 0; }
+      else if (schreibt == 1 && peek64(e + 56) != typ) { passt := 0; }
+    }
+    if (passt == 0) {
+      self._errorNodeName("property: Typ oder Signatur des Accessors passt nicht -- Getter fn(): T, Setter fn(value: T), Feld T (#4056)", acc, an, al);
+    }
+  }
+
+  // Klasse des Empfaengers als Name (prKlasse/prKlasseLen); 0 = unbekannt.
+  fn _propKlasse(r: int64, tiefe: int64): int64 {
+    if (r < 0 || tiefe > 8) { return 0; }
+    var k: int64 := self.sn_kind(r);
+    if (k == SNK_NOT_NULL) { return self._propKlasse(self.sn_c0(r), tiefe + 1); }
+    var d: int64 := 0 - 1;
+    if (k == SNK_IDENT && self._nlIstSelf(r) != 0) { d := self.curClassNi; }
+    if (d >= 0) { self.prKlasse := self.sn_sVal(d); self.prKlasseLen := self.sn_sLen(d); return 1; }
+    if (k == SNK_NEW) { self.prKlasse := self.sn_sVal(r); self.prKlasseLen := self.sn_sLen(r); return 1; }
+    var tn: int64 := self._nlTypVon(r);
+    if (tn <= -2) {
+      var b: int64 := self.nlTab + (0 - tn - 2) * 64;
+      self.prKlasse := peek64(b + 40) as pchar; self.prKlasseLen := peek64(b + 48);
+      return peek64(b + 48) > 0;
+    }
+    if (tn >= 0 && self.sn_kind(tn) == SNK_TYPE_NAME) {
+      self.prKlasse := self.sn_sVal(tn); self.prKlasseLen := self.sn_sLen(tn);
+      return 1;
+    }
+    // `var h := new T();` ohne Typangabe.
+    if (k == SNK_IDENT) {
+      var si: int64 := self.Lookup(self.sn_sVal(r), self.sn_sLen(r));
+      if (si >= 0) {
+        var vd: int64 := self.SymNodeIdx(si);
+        if (vd >= 0 && vd < self.pNodeCount && self.sn_kind(vd) == SNK_VAR_DECL) { return self._propKlasse(self.sn_c1(vd), tiefe + 1); }
+      }
+    }
+    return 0;
+  }
+
+  // Eintrag der Property, die der Feldzugriff `ni` meint; 0 = gewoehnlicher
+  // Zugriff (oder schon gemeldet).
+  fn _propMelde(ni: int64, msg: pchar) {
+    poke64(self.sn_off(ni) + NODE_OFF_ISPUB, PROP_GEMELDET);
+    self._errorNodeName(msg, ni, self.sn_sVal(ni), self.sn_sLen(ni));
+  }
+
+  fn _propVon(ni: int64): int64 {
+    if (peek64(self.sn_off(ni) + NODE_OFF_ISPUB) == PROP_GEMELDET) { return 0; }
+    var r: int64 := self.sn_c0(ni);
+    var nm: pchar := self.sn_sVal(ni);
+    var nl: int64 := self.sn_sLen(ni);
+    if (r < 0 || self._propIstName(nm, nl) == 0) { return 0; }
+    if (self.sn_kind(r) == SNK_IDENT && self._nlIstSelf(r) == 0) {
+      var si: int64 := self.Lookup(self.sn_sVal(r), self.sn_sLen(r));
+      if (si < 0) { return 0; }
+      var sk: int64 := self.SymKind(si);
+      if (sk == SYM_TYPE) {
+        var t: int64 := self._propMitglied(self.sn_sVal(r), self.sn_sLen(r), nm, nl);
+        if (t != 0 && (peek64(t + 32) & 255) == 3) {
+          self._propMelde(ni, "property nur an einem Objekt, nicht am Typnamen (#4056)");
+        }
+        return 0;
+      }
+      if (sk != SYM_VAR && sk != SYM_PARAM && sk != SYM_CON) { return 0; }   // Unit-Alias, Enum
+    }
+    if (self._propKlasse(r, 0) == 0) {
+      self._propMelde(ni, "Typ des Empfaengers nicht bestimmbar, der Name ist eine property -- Objekt erst in eine typisierte Variable legen (#4056)");
+      return 0;
+    }
+    var e: int64 := self._propMitglied(self.prKlasse, self.prKlasseLen, nm, nl);
+    if (e == 0 || (peek64(e + 32) & 255) != 3) { return 0; }
+    var sicht: int64 := peek64(e + 32) >> 8;
+    if (sicht >= 2) {
+      var darf: int64 := 0;
+      if (self.curClassNi >= 0) {
+        var c: pchar := self.sn_sVal(self.curClassNi);
+        var ln: int64 := self.sn_sLen(self.curClassNi);
+        var eig: pchar := peek64(e) as pchar;
+        var el: int64 := peek64(e + 8);
+        if (sicht == 2) { if (ln == el && self._strNEq(c, ln, eig, el) != 0) { darf := 1; } }
+        else { darf := self._propErbtVon(c, ln, eig, el); }
+      }
+      if (darf == 0) { self._propMelde(ni, "property ist nicht sichtbar (private/protected) (#4056)"); }
+    }
+    return e;
+  }
+
+  fn _propName(ni: int64, p: int64, l: int64) {
+    self.sn_set_sVal(ni, p as pchar, l);
+  }
+
+  // Lesezugriff `r.P` umschreiben. Feld: nur der Name; Getter: Methodenaufruf.
+  fn _propLesen(ni: int64) {
+    var e: int64 := self._propVon(ni);
+    if (e == 0) { return; }
+    var rl: int64 := peek64(e + 56);
+    if (rl == 0) {
+      self._propMelde(ni, "property ist nur schreibbar (kein read) (#4056)");
+      return;
+    }
+    var rn: int64 := peek64(e + 48);
+    var z: int64 := self._propMitglied(self.prKlasse, self.prKlasseLen, rn as pchar, rl);
+    if (z == 0) { return; }   // an der Deklaration gemeldet
+    if ((peek64(z + 32) & 255) == 1) {
+      self._propName(ni, rn, rl);
+      poke64(self.sn_off(ni) + NODE_OFF_ISPUB, PROP_FELD);
+    } else {
+      if ((self.sn_iVal(ni) & 1) != 0) {
+        self._propMelde(ni, "`?.` auf eine property mit Getter-Methode wird nicht unterstuetzt (#4056)");
+        return;
+      }
+      self.sn_set_kind(ni, SNK_CALL);
+      self.sn_set_iVal(ni, 1);
+      self.sn_set_c1(ni, 0 - 1);
+      self._propName(ni, rn, rl);
+    }
+    self.nutzUmbau += 1;
+  }
+
+  // Alle Lesezugriffe eines Ausdrucks, Empfaenger zuerst -- BEVOR die
+  // Typpruefung den Ausdruck ansieht.
+  fn _propAusdruck(ni: int64, tiefe: int64) {
+    if (ni < 0 || ni >= self.pNodeCount || tiefe > PROP_MAX_TIEFE) { return; }
+    var k: int64 := self.sn_kind(ni);
+    if (k == SNK_FIELD) {
+      self._propAusdruck(self.sn_c0(ni), tiefe + 1);
+      self._propLesen(ni);
+    } else if (k == SNK_CALL) {
+      if (self.sn_iVal(ni) == 1) {
+        self._propAusdruck(self.sn_c0(ni), tiefe + 1);
+        self._propKeinAufruf(ni);
+        self._propKette(self.sn_c1(ni), tiefe);
+      } else {
+        self._propKette(self.sn_c0(ni), tiefe);
+      }
+    } else if (k == SNK_BINOP || k == SNK_INDEX || k == SNK_NULL_COAL) {
+      self._propAusdruck(self.sn_c0(ni), tiefe + 1);
+      self._propAusdruck(self.sn_c1(ni), tiefe + 1);
+    } else if (k == SNK_UNOP) {
+      var c: int64 := self.sn_c0(ni);
+      if (self.sn_iVal(ni) == TK_AT && c >= 0 && self.sn_kind(c) == SNK_FIELD) {
+        self._propAusdruck(self.sn_c0(c), tiefe + 1);
+        if (self._propVon(c) != 0) { self._errorNode("`@` auf eine property: sie hat keine Adresse (#4056)"c, ni); }
+      } else {
+        self._propAusdruck(c, tiefe + 1);
+      }
+    } else if (k == SNK_CAST || k == SNK_NOT_NULL) {
+      self._propAusdruck(self.sn_c0(ni), tiefe + 1);
+    }
+  }
+
+  fn _propKette(a: int64, tiefe: int64) {
+    while (a >= 0 && a < self.pNodeCount) {
+      self._propAusdruck(a, tiefe + 1);
+      a := self.sn_next(a);
+    }
+  }
+
+  fn _propKeinAufruf(ni: int64) {
+    var nm: pchar := self.sn_sVal(ni);
+    var nl: int64 := self.sn_sLen(ni);
+    if (peek64(self.sn_off(ni) + NODE_OFF_ISPUB) == PROP_GEMELDET) { return; }
+    if (self._propIstName(nm, nl) == 0 || self._propKlasse(self.sn_c0(ni), 0) == 0) { return; }
+    var e: int64 := self._propMitglied(self.prKlasse, self.prKlasseLen, nm, nl);
+    if (e != 0 && (peek64(e + 32) & 255) == 3) {
+      self._propMelde(ni, "property ist nicht aufrufbar -- ohne Klammern schreiben (#4056)");
+    }
+  }
+
+  // Kommt beim erneuten Lesen dasselbe Objekt ohne Nebenwirkung heraus?
+  fn _propRein(r: int64): int64 {
+    var k: int64 := self.sn_kind(r);
+    if (k == SNK_IDENT) { return 1; }
+    if (k == SNK_FIELD || k == SNK_NOT_NULL) { return self._propRein(self.sn_c0(r)); }
+    if (k == SNK_INDEX) {
+      var ik: int64 := self.sn_kind(self.sn_c1(r));
+      if (ik != SNK_IDENT && ik != SNK_LIT_INT_CAP) { return 0; }
+      return self._propRein(self.sn_c0(r));
+    }
+    return 0;
+  }
+
+  fn _propKlon(ni: int64): int64 {
+    var neu: int64 := self._neuerKnoten(self.sn_kind(ni), self.sn_tokIdx(ni));
+    memcpy(self.sn_off(neu), self.sn_off(ni), SEMA_NODE_SIZE);
+    self.sn_set_next(neu, 0 - 1);
+    return neu;
+  }
+
+  // `r.P := v`, `r.P += v`, `r.P++`.
+  fn _propZuweisung(ni: int64) {
+    var z: int64 := self.sn_c0(ni);
+    if (z < 0 || self.sn_kind(z) != SNK_FIELD) { self._propAusdruck(z, 0); self._propAusdruck(self.sn_c1(ni), 0); return; }
+    var r: int64 := self.sn_c0(z);
+    self._propAusdruck(r, 0);
+    var verbund: int64 := self.sn_iVal(ni) == ASSIGN_VERBUND;
+    if (!verbund) { self._propAusdruck(self.sn_c1(ni), 0); }
+    // `h.Pos.x := 1` mit Getter auf ein Struct schriebe in eine Kopie.
+    if (r >= 0 && self.sn_kind(r) == SNK_CALL && self.sn_iVal(r) == 1) {
+      var rt: int64 := self._nlTypVon(r);
+      if (rt >= 0 && self.sn_kind(rt) == SNK_TYPE_NAME && self._klsIstReferenz(self.sn_sVal(rt), self.sn_sLen(rt)) == 0) {
+        var sd: int64 := self._nlDeklVonName(self.sn_sVal(rt), self.sn_sLen(rt));
+        if (sd >= 0 && (self.sn_iVal(sd) & STRUCT_FLAG_ISSTRUCT) != 0) {
+          self._errorNode("Schreiben in das Struct-Ergebnis eines property-Getters aendert nur eine Kopie (#4056)"c, ni);
+        }
+      }
+    }
+    var e: int64 := self._propVon(z);
+    if (e == 0) {
+      if (verbund) { self._propAusdruck(self.sn_c1(ni), 0); }
+      return;
+    }
+    var nm: pchar := self.sn_sVal(z);
+    var nl: int64 := self.sn_sLen(z);
+    var wl: int64 := peek64(e + 72);
+    var wn: int64 := peek64(e + 64);
+    if (wl == 0) {
+      self._propMelde(z, "property ist nur lesbar (kein write) (#4056)");
+      return;
+    }
+    if (verbund && peek64(e + 56) == 0) {
+      self._propMelde(z, "property ist nur schreibbar (kein read) (#4056)");
+      return;
+    }
+    var w: int64 := self._propMitglied(self.prKlasse, self.prKlasseLen, wn as pchar, wl);
+    if (w == 0) { return; }
+    var setter: int64 := (peek64(w + 32) & 255) == 2;
+    if (verbund) {
+      var rhs: int64 := self.sn_c1(ni);
+      if (rhs < 0 || self.sn_kind(rhs) != SNK_BINOP) { return; }
+      if (self._propRein(r) == 0) { self._propHeben(ni, z); return; }
+      // Ziel und linker Operand sind DERSELBE Knoten (#3515) -- trennen.
+      var lesen: int64 := self._propKlon(z);
+      self.sn_set_c0(rhs, lesen);
+      self.sn_set_iVal(ni, 0);
+      self._propLesen(lesen);
+      self._propAusdruck(self.sn_c1(rhs), 0);
+      self.nutzUmbau += 1;
+    }
+    if (!setter) {
+      self._propName(z, wn, wl);
+      poke64(self.sn_off(z) + NODE_OFF_ISPUB, PROP_FELD);
+      self.nutzUmbau += 1;
+      return;
+    }
+    if ((self.sn_iVal(z) & 1) != 0) {
+      self._propMelde(z, "`?.` auf eine property mit Setter-Methode wird nicht unterstuetzt (#4056)");
+      return;
+    }
+    var wert: int64 := self.sn_c1(ni);
+    // Der Methodenaufruf prueft seine Argumente nicht -- die Zuweisung an eine
+    // property muss so streng sein wie die an ein Feld.
+    var want: int64 := peek64(e + 80);
+    var got: int64 := self._inferExprType(wert);
+    if (self._typeMismatch(want, got, wert) != 0) { self._errType("Zuweisung"c, ni, want, got); }
+    else { self._checkIntKonstBereich(want, wert, wert); }
+    if (peek64(e + 88) != 0 && self._nlNullbar(wert) != 0) {
+      self._errorNode("Zuweisung: der Wert kann null sein, die property ist nicht nullbar (`T?`) (#4056)"c, ni);
+    }
+    self.sn_set_next(wert, 0 - 1);
+    self.sn_set_kind(z, SNK_CALL);
+    self.sn_set_iVal(z, 1);
+    self.sn_set_c1(z, wert);
+    self._propName(z, wn, wl);
+    self.sn_set_kind(ni, SNK_EXPR_STMT);
+    self.sn_set_iVal(ni, 0);
+    self.sn_set_c1(ni, 0 - 1);
+    self.nutzUmbau += 1;
+  }
+
+  // Verbundzuweisung mit Empfaenger, der nur einmal laufen darf:
+  // `{ var __prN: Klasse := r; __prN.P := __prN.P op v; }`
+  fn _propHeben(ni: int64, z: int64) {
+    var tok: int64 := self.sn_tokIdx(ni);
+    var name: pchar := StrConcat("__pr"c, IntToStr(ni));
+    var nl: int64 := StrLen(name);
+    var typ: int64 := self._neuerKnoten(SNK_TYPE_NAME, tok);
+    self.sn_set_sVal(typ, self.prKlasse, self.prKlasseLen);
+    var vd: int64 := self._neuerKnoten(SNK_VAR_DECL, tok);
+    self.sn_set_sVal(vd, name, nl);
+    self.sn_set_c0(vd, typ);
+    self.sn_set_c1(vd, self.sn_c0(z));
+    var id: int64 := self._neuerKnoten(SNK_IDENT, tok);
+    self.sn_set_sVal(id, name, nl);
+    self.sn_set_c0(z, id);
+    var zu: int64 := self._propKlon(ni);
+    self.sn_set_next(vd, zu);
+    self.sn_set_kind(ni, SNK_BLOCK);
+    self.sn_set_iVal(ni, 0);
+    self.sn_set_c0(ni, vd);
+    self.sn_set_c1(ni, 0 - 1);
+    self.nutzUmbau += 1;
+  }
+
+  // Einstieg je Anweisung: ihre eigenen Ausdruecke, nicht die Unterbloecke.
+  fn _propAnweisung(ni: int64) {
+    var k: int64 := self.sn_kind(ni);
+    if (k == SNK_ASSIGN) { self._propZuweisung(ni); }
+    else if (k == SNK_VAR_DECL) { self._propAusdruck(self.sn_c1(ni), 0); }
+    else if (k == SNK_EXPR_STMT || k == SNK_RETURN || k == SNK_IF || k == SNK_WHILE) { self._propAusdruck(self.sn_c0(ni), 0); }
   }
 
   fn _nlKlasse(ni: int64): int64 {
@@ -12462,6 +12981,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
   fn _checkStmtKern(ni: int64) {
     // #2276: Obergrenze wie in _hasReturnChain — c3 einer `extern fn` ist kein Index.
     if (ni < 0 || ni >= self.pNodeCount) { return; }
+    if (self.prProps != 0) { self._propAnweisung(ni); }   // #4056: vor jeder Typpruefung
     if (self.sn_kind(ni) == SNK_VAR_DECL || self.sn_kind(ni) == SNK_ASSIGN) { self._fixKopie(ni); }   // #4017
     var k: int64 := self.sn_kind(ni);
 
@@ -17244,6 +17764,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
       if (aliasedType >= 0) {
         self.ResolveType(aliasedType);
       }
+      self._propPruefen(ni);   // #4056
       // WP-BC-22: set class context for visibility checks
       var prevClassNi: int64 := self.curClassNi;
       if (self.sn_c1(ni) >= 0) { self.curClassNi := ni; }
@@ -18487,6 +19008,7 @@ curFnRetNode: int64;   // #3167: Typknoten des Rueckgabetyps (-1 ausserhalb)
     self.nutzCap    := 0;
     self.nutzE := 0; self.nutzEN := 0; self.nutzECap := 0; self.nutzGen := 0;   // #3840
     self.symNutz := 0; self.symNutzCap := 0; self.nutzUmbau := 0; self.kompiliereUnit := 0;
+    self.prTab := 0; self.prN := 0; self.prCap := 0; self.prProps := 0;
     self.pMuTab     := 0;
     self.pMuCount   := 0;
     self.lyuDeklTiefe := 0;
