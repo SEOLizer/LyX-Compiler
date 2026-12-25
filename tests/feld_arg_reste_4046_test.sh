@@ -79,6 +79,23 @@ for art in direkt erbt; do
   printf 'import iu;\n%s\ntype I = interface { fn s(x: int64[4]): int64; };\ntype L = class implements I { fn s(x: int64[4]): int64 { return x[0]; } };\n%s\nfn main(): int64 { var h: H; var i: I := new %s(); return i.s(h.a); }\n' "$H" "$E" $N > "$TMP/im_$art.lyx"
   ( cd "$TMP" && nein im_$art 'alle in dieser'; exit $FAIL ) || FAIL=1
 done
+# Empfaenger vom IMPORTIERTEN Interface-Typ (Rumpf privat oder transitiv): vorher rc 139.
+printf 'unit pv;\ntype P = class implements Q { fn s(x: int64[4]): int64 { x[0] := 99; return 1; } };\npub type Q = interface { fn s(x: int64[4]): int64; };\npub fn mk(): Q { return new P(); }\n' > "$TMP/pv.lyx"
+printf 'unit tv;\nimport iu;\npub type Q = interface { fn s(x: int64[4]): int64; };\npub fn mk(): Q { return new K(); }\n' > "$TMP/tv.lyx"
+for u in pv tv; do
+  n=0
+  for ruf in 'var q: Q := mk(); return q.s(h.a);' 'return mk().s(h.a);'; do
+    n=$((n+1))
+    printf 'import %s;\n%s\nfn main(): int64 { var h: H; %s }\n' $u "$H" "$ruf" > "$TMP/${u}_q$n.lyx"
+    ( cd "$TMP" && nein ${u}_q$n 'nicht geprueft'; exit $FAIL ) || FAIL=1
+  done
+  # lokales Interface mit eigener, harmloser Klasse: die unsichtbare bleibt ein Grund
+  printf 'import %s;\n%s\ntype I = interface { fn s(x: int64[4]): int64; };\ntype L = class implements I { fn s(x: int64[4]): int64 { return x[0]; } };\nfn main(): int64 { var h: H; var i: I := mk(); return i.s(h.a); }\n' $u "$H" > "$TMP/${u}_i.lyx"
+  ( cd "$TMP" && nein ${u}_i 'alle in dieser'; exit $FAIL ) || FAIL=1
+done
+# ^int64 auf ein Skalarfeld ueber ein Interface (keine Kopie noetig): lesen und schreiben.
+printf 'type H = struct { n: int64; m: int64; };\ntype I = interface { fn r(p: ^int64): int64; fn w(p: ^int64): int64; };\ntype C = class implements I { fn r(p: ^int64): int64 { return p^; } fn w(p: ^int64): int64 { p^ := 8; return 0; } };\nfn main(): int64 { var h: H; h.n := 3; h.m := 4; var i: I := new C(); PrintInt(i.r(@h.n)); i.w(@h.m); PrintInt(h.m); return 0; }\n' > "$TMP/zg.lyx"
+pruef zg 38
 # `f()^^` aus einer anderen Unit: lesen, schreiben, f64, Struct-Ziel
 cat > "$TMP/pu.lyx" <<'LYX'
 unit pu;
