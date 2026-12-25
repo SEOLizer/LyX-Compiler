@@ -92,14 +92,34 @@ laut() { # name, quelle
     [ $rc != 0 ] && grep -q "#3894" "$TMP/l" && [ ! -e "$TMP/n.$t" ] && pass "$t weist ab: $1" || fail "$t: $1 rc $rc"
   done
 }
-# Freie Funktionen: Parameter/Rueckgabe rechnet der IR-Weg um (utype_ir_sig_4042_test.sh).
-laut "Methodenparameter" 'type K = class { fn f(x: M): int64 { return x as int64; } }; fn main(): int64 { var a: Km := 2; var k: K := new K(); return k.f(a); }'
-laut "Methodenrueckgabe" 'type K = class { fn f(): M { var a: Km := 2; return a; } }; fn main(): int64 { var k: K := new K(); var m: M := k.f(); return 0; }'
-laut "Array-Element" 'fn main(): int64 { var a: Km := 2; var xs: [3]M; xs[0] := a; return 0; }'
-laut "Tupel" 'fn f(): (M, int64) { var a: Km := 2; return (a, 1); } fn main(): int64 { var p, q := f(); return 0; }'
-laut "Typargument" 'fn id<T>(x: T): T { return x; } fn main(): int64 { var a: Km := 2; var m: M := id<Km>(a); return 0; }'
+# #4042: Methoden/Konstruktor, Elemente, Tupel, Typargument, fn-Typ -- WERTE je Ziel.
+gleich "Methode, virtuell, Konstruktor, Interface" 'type K = class { v: M; fn Create(x: M) { self.v := x; } fn mm(x: M): int64 { return x as int64; } virtual fn vm(x: M): int64 { return x as int64; } fn hol(): Km { return 3 as Km; } };
+type I = interface { fn q(x: M): int64; }; type Q = class implements I { fn q(x: M): int64 { return x as int64; } };
+fn main(): int64 { var a: Km := 2; var k: K := new K(a); PrintLn(k.v as int64); PrintLn(k.mm(a)); PrintLn(k.vm(a)); var m: M := k.hol(); PrintLn(m as int64); var i: I := new Q(); PrintLn(i.q(a)); return 0; }' \
+  "2000 2000 2000 3000 2000" "$ALLE"
+gleich "Array-Element: schreiben, push, Literal, global, Feld, 2D" 'con CK: Km := 3; var k: Km := 4; var g: [2]M; var gc: [2]M := [CK, 1]; var gd: [2]M := [k, 1];
+type S = struct { a: [2]M; };
+fn f(a: [2]M): int64 { return a[1] as int64; }
+fn main(): int64 { var a: Km := 2; var xs: [2]M; xs[0] := a; PrintLn(xs[0] as int64); var ys: [2]M := [a, 7]; PrintLn(ys[0] as int64); g[0] := a; PrintLn(g[0] as int64); PrintLn(gc[0] as int64); PrintLn(gd[0] as int64); var q: Km := xs[0]; PrintLn(q as int64); var d: array<M>; d.push(a); PrintLn(d[0] as int64); var s: S; s.a[1] := a; PrintLn(s.a[1] as int64); xs[1] := a; PrintLn(f(xs)); var z: [2][2]M; z[1][1] := a; PrintLn(z[1][1] as int64); xs[0] += a; PrintLn(xs[0] as int64); return 0; }' \
+  "2000 2000 2000 3000 4000 2 2000 2000 2000 2000 4000" "$ALLE"
+gleich "Tupel" 'fn t(): (M, Km) { var a: Km := 2; return (a, 500 as M); }
+fn main(): int64 { var p, r := t(); PrintLn(p as int64); PrintLn(r); var q: Km := p; PrintLn(q); return 0; }' "2000 0.500000 2.000000" "$ALLE"
+gleich "Typargument" 'fn gib<T>(x: T): int64 { var t: T := x; return t as int64; } fn idf<T>(x: T): T { return x; }
+fn main(): int64 { var a: Km := 2; PrintLn(gib<M>(a)); PrintLn(gib<Km>(a)); var m: M := idf<Km>(a); PrintLn(m as int64); PrintLn(gib<M>(5)); return 0; }' \
+  "2000 2 2000 5" "$ALLE"
+gleich "fn-Typ: Local, Parameter, Zuweisung, Rueckgabe" 'fn d(x: M): M { return x; } fn e(x: M): Km { return x; }
+fn app(f: fn(M): M, v: Km): int64 { var r: M := f(v); return r as int64; }
+fn main(): int64 { var a: Km := 2; var f: fn(M): M := d; var r: M := f(a); PrintLn(r as int64); r := f(3); PrintLn(r as int64); PrintLn(app(d, a)); PrintLn(app(f, a)); var g: fn(M): Km := e; var k: Km := g(a); PrintLn(k as int64); f := d; var h: fn(M): M := f; r := h(a); PrintLn(r as int64); return 0; }' \
+  "2000 3 2000 2000 2 2000" "$ALLE"
+
 laut "match-Wert unbekannter Art" 'fn main(): int64 { var i: int64 := 1; var n: M := match i { case 1 => 2.5 case _ => 1.5 }; return 0; }'
 laut "Einheit durch Builtin verloren" 'fn main(): int64 { var a: Km := 2; var m: M := peekf64(@a); return 0; }'
+laut "Funktionswert ohne passenden fn-Typ" 'fn d(x: M): M { return x; } fn main(): int64 { var f := d; return 0; }'
+laut "fn-Typ mit anderer Einheit" 'fn d(x: M): M { return x; } fn main(): int64 { var f: fn(Km): M := d; return 0; }'
+laut "fn-Variable an ungeprueftem Ziel" 'fn d(x: M): M { return x; } fn main(): int64 { var f: fn(M): M := d; var g := f; return 0; }'
+laut "gleichnamige Methoden verschiedener Einheit" 'type K = class { fn m(x: M): int64 { return 1; } }; type J = class { fn m(x: Km): int64 { return 1; } }; fn main(): int64 { return 0; }'
+laut "Methodenwert" 'type K = class { fn m(x: M): int64 { return 1; } }; fn main(): int64 { var k: K := new K(); var f := k.m; return 0; }'
+laut "fn-Feld mit Einheit" 'type S = struct { h: fn(M): M; }; fn main(): int64 { return 0; }'
 mkdir -p "$TMP/u"
 printf 'unit u.einh;\npub dim L;\npub utype M: L = 1;\npub utype Km: L = 1000;\n' > "$TMP/u/einh.lyx"
 printf 'unit u.glob;\nimport u.einh;\npub var gm: Km := 2;\n' > "$TMP/u/glob.lyx"
