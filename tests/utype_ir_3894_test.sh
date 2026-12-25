@@ -125,6 +125,16 @@ fn main(): int64 { var a: Km := 2; var f: fn(M): M := d; var k: K := new K(); Pr
 ziele_lauf "$TMP/kn.lyx" --std-path="$ROOT" -I "$TMP"
 for z in $ALLE; do eval "o=\$OUT_$z"; [ "$(echo $o)" = "4 2000 2000 2 2" ] && pass "$z: gleiche Namen, Deklaration zaehlt" || fail "$z: Namen [$(echo $o)]"; done
 
+gleich "for-in und pop" 'fn main(): int64 { var xs: [2]Km; xs[0] := 2; xs[1] := 2; var a: M := 0; for x in xs { a := x; PrintLn(a as int64); } var d: array<Km>; var k: Km := 2; d.push(k); d.push(k); a := pop(d); PrintLn(a as int64); a := d.pop(); PrintLn(a as int64); return 0; }' \
+  "2000 2000 2000 2000" "$ALLE"
+
+# Importierte Signaturen: Funktion, Methode, Struct-/Klassenfeld, Array, Tupel.
+printf 'unit u.z;\nimport u.e5;\npub type S = struct { a: [2]Km; k: Km; };\npub type G = class { a: [2]Km; fn get(): Km { return 2 as Km; } };\npub fn ff(x: M): int64 { return x as int64; }\npub fn gk(): Km { return 2 as Km; }\npub fn arr(x: [2]Km): int64 { return x[0] as int64; }\npub fn tup(): (M, int64) { var a: Km := 2; return (a, 1); }\npub fn mk(): [2]Km { var a: [2]Km; a[0] := 2; return a; }\n' > "$TMP/u/z.lyx"
+printf '%s\n' 'import u.e5;' 'import u.z;' 'fn main(): int64 { var a: Km := 2; PrintLn(ff(a)); var m: M := gk(); PrintLn(m as int64); var s: S; s.a[0] := a; var n: M := s.a[0]; PrintLn(n as int64); s.k := gk(); n := s.k; PrintLn(n as int64);
+  var g: G := new G(); g.a[0] := a; n := g.a[0]; PrintLn(n as int64); n := g.get(); PrintLn(n as int64); var t: [2]Km; t[0] := a; PrintLn(arr(t)); g.a[1] := t[0]; n := g.a[1]; PrintLn(n as int64); var p, q := tup(); PrintLn(p as int64); var r: [2]Km := mk(); n := r[0]; PrintLn(n as int64); return 0; }' > "$TMP/x.lyx"
+ziele_lauf "$TMP/x.lyx" --std-path="$ROOT" -I "$TMP"
+for z in $ALLE; do eval "o=\$OUT_$z"; [ "$(echo $o)" = "2000 2000 2000 2000 2000 2000 2 2000 2000 2000" ] && pass "$z: importierte Signaturen" || fail "$z: importierte Signaturen [$(echo $o)]"; done
+
 # `var` ohne Typ verlaere die Einheit: abgewiesen wie `var y := x` (alle Ziele).
 for q in 'xs[0]' 'g()' 'k.h()' 's.k'; do
   printf '%s\n' "$H" 'type K = class { fn h(): Km { return 2 as Km; } }; type S = struct { k: Km; }; fn g(): Km { return 2 as Km; }' \
@@ -151,6 +161,11 @@ done
 # wasm32: Umrechnung am Rueckgabewert (FloatToStr gibt es dort nicht).
 NODE="$(command -v node || command -v nodejs)"
 [ -n "$NODE" ] || { echo "FAIL node fehlt -- NICHT gemessen"; exit 1; }
+printf '%s\n' "$H" 'type K = class { fn m(x: M): int64 { return x as int64; } }; fn t(): (M, int64) { var a: Km := 2; return (a, 1); }' \
+  'fn main(): int64 { var a: Km := 2; var k: K := new K(); var xs: [2]M; xs[0] := a; var p, q := t(); return k.m(a) + (xs[0] as int64) * 10 + (p as int64) * 100 ; }' > "$TMP/wm.lyx"
+"$LYXC" "$TMP/wm.lyx" --std-path="$ROOT" --target=wasm32 -o "$TMP/wm.wasm" > "$TMP/l" 2>&1
+o="$(cd "$TMP" && "$NODE" -e 'const m=new WebAssembly.Module(require("fs").readFileSync("wm.wasm"));console.log(String(new WebAssembly.Instance(m,{env:{write(){},random(){return 0},exit(){}}}).exports.main()))' 2>&1)"
+[ "$o" = 222000 ] && pass "wasm32: Methode, Element, Tupel (222000; fn-Werte kennt wasm32 nicht)" || fail "wasm32 Stellen: [$o] $(head -c 200 "$TMP/l")"
 printf '%s\n' "$H" 'utype W: L = 1 wraps 0..99;' 'var g: Km := 2;' 'fn main(): int64 { var a: Km := 2; var b: M := a; var c: M := g + b; var i: int64 := 362; var w: W := i as W; return (c as int64) + (w as int64); }' > "$TMP/ws.lyx"
 "$LYXC" "$TMP/ws.lyx" --std-path="$ROOT" --target=wasm32 -o "$TMP/ws.wasm" > "$TMP/l" 2>&1
 o="$(cd "$TMP" && "$NODE" -e 'const m=new WebAssembly.Module(require("fs").readFileSync("ws.wasm"));console.log(String(new WebAssembly.Instance(m,{env:{write(){},random(){return 0},exit(){}}}).exports.main()))' 2>&1)"
