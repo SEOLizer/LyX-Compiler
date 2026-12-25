@@ -269,7 +269,7 @@ var v: int64 := c.get();                // Instance: instance.method()
 - ✅ **Classes mit Vererbung**: `class extends BaseClass` Syntax für OOP mit Single Inheritance
 - ✅ **Heap-Allokation**: `new ClassName()` allokiert Klasseninstanzen auf dem Heap
 - ✅ **Konstruktoren mit Argumenten**: `new ClassName(args)` ruft `Create`-Methode auf
-- ✅ **Destruktoren**: `dispose expr` ruft `Destroy()` auf und gibt Speicher frei
+- ✅ **Destruktoren**: `dispose expr` ruft `Destroy()` auf und gibt Speicher frei; ist `Destroy` `virtual`, bestimmt die Laufzeitklasse die Fassung (#4069), sonst der statische Typ
   (nach 1.3.5G #3203, erweitert #3387): ein Objekt einer Klasse (Bezeichner, Cast, Feld `dispose self.next`,
   Index `dispose liste[i]`, Aufruf `dispose Hole()`) geht in eine Freiliste seiner Groessenklasse; `new` holt es
   dort wieder heraus, GENULLT. Auf x86-64 sind das 16..512 Byte genau, darueber die Zweierpotenzen bis 1 MiB
