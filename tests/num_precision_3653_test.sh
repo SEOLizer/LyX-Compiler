@@ -60,6 +60,22 @@ if bau "$TMP/z.lyx" "$TMP/z"; then
   "$TMP/z" a b c > "$TMP/o" 2>&1; rc=$?; [ $rc -ne 3 ] && grep -q "Bereichstyp" "$TMP/o" && ok "Bereichspruefung greift" || no "Bereich" "rc=$rc $(cat "$TMP/o")"
 else no "Bau z" "$(grep -i error "$TMP/log" | head -3)"; fi
 
+# MXCSR verstellt (RC=abwaerts, FTZ, DAZ): Abbruch statt ungepruefter Wert.
+for p in "16256 1 Rundung-abwaerts" "40832 1 FTZ" "8128 1 DAZ" "8064 0 Vorgabe"; do
+  set -- $p
+  cat > "$TMP/m.lyx" <<EOL
+@accuracy(abs: 1.0)
+@numeric(mode: precision, bits: 53)
+fn f(a: int8): f64 { var x: num := a as num; return x as f64; }
+fn main(): int64 { mxcsr_set($1); var y: f64 := f(1); return 3; }
+EOL
+  if bau "$TMP/m.lyx" "$TMP/m"; then
+    "$TMP/m" > "$TMP/o" 2>&1; rc=$?
+    if [ $2 = 1 ]; then [ $rc -ne 3 ] && grep -q MXCSR "$TMP/o" && ok "MXCSR $3 bricht ab" || no "MXCSR $3" "rc=$rc"
+    else [ $rc -eq 3 ] && ok "MXCSR $3 laeuft" || no "MXCSR $3" "rc=$rc $(cat "$TMP/o")"; fi
+  else no "Bau MXCSR" "$(grep -i error "$TMP/log" | head -3)"; fi
+done
+
 # Andere Profile bleiben NUM005.
 prog '@numeric(mode: precision, bits: 24)' 3 'f[4]' p24; bau "$TMP/p24.lyx" "$TMP/x"; grep -qF NUM003 "$TMP/log" && ok "p24 weiter abgewiesen" || no "p24"
 printf '%s\n' '@accuracy(abs: 0.01)' '@numeric(mode: adaptive, bits: 24, max_bits: 53)' 'fn f(a: int8): f64 { var x: num := a as num; return x as f64; }' 'fn main(): int64 { return 0; }' > "$TMP/a.lyx"

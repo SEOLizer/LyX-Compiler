@@ -28,7 +28,8 @@ weist() {
 Q="$A"$'\n'"$P"$'\n'"$F"$'\n'"$MAIN"
 for z in --target=arm64 --target=riscv64 --target=arm_cm --target=esp32 --target=macos-x86_64 --target=macos-arm64 \
          --target=win64 --target=lyxos --target=lyxos-kernel --target=stablehlo \
-         --emit=obj --emit=lbf --shared --lint-only --mcdc; do
+         --target=wasm32 --target=android-arm64 --target=android-x86_64 --target=windows-arm64 \
+         --emit=obj --emit=lbf --shared --lint-only --mcdc --dump-ir --dump-cfg --validate-ir --provenance; do
   weist "Ziel $z" "NUM005" "$Q" "$z"
 done
 weist "--compile-unit" "NUM005" "unit f;"$'\n'"pub $A $P $F" --compile-unit
@@ -45,7 +46,7 @@ weist "Attribut energy in der Kette" "@energy" "$A"$'\n''@energy(2)'$'\n'"$P"$'\
 attr critical    '@critical'
 weist "Attribut nach pub" "@wcet" "$A"$'\n'"$P"$'\n'"pub @wcet(4) $F"$'\n'"$MAIN"
 weist "integrity der Unit" "@integrity" "@integrity(mode: software_lockstep)"$'\n'"unit f;"$'\n'"$A"$'\n'"$P"$'\n'"$F"$'\n'"$MAIN"
-weist "@redundant an num-Variable" "NUM00" "$A"$'\n'"$P"$'\n'"fn d(raw: int64): f64 { @redundant var x: num := raw as num; return x as f64; }"$'\n'"$MAIN"
+weist "@redundant an num-Variable" "NUM005" "$A"$'\n'"$P"$'\n'"fn d(raw: int8): f64 { @redundant var x: num := raw as num; return x as f64; }"$'\n'"$MAIN"
 
 # Ohne num: unberuehrt.
 printf '%s\n' '@wcet(4) fn d(): int64 { return 3; }' 'fn main(): int64 { return d(); }' > "$TMP/g.lyx"

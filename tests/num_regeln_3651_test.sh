@@ -60,6 +60,12 @@ nein "Zufall/Uhr"       "$X var y: num := Random(); return y as f64;"
 lauf "$H"$'\n'"fn d(raw: Raw): int64 { var x: num := raw as num; return x as f64; }"$'\n'"$M"
 grep -qF NUM006 "$TMP/log" && ok "Rueckgabetyp nicht f64" || no "Rueckgabetyp nicht f64" "$(head -3 "$TMP/log")"
 
+# Parameterliste: sema sieht diese Funktionen nicht.
+for q in "q: Blah" "raw: Raw" "q: pchar"; do
+  lauf "$H"$'\n'"fn d(raw: Raw, $q): f64 { var x: num := raw as num; return x as f64; }"$'\n'"$M"
+  [ $RC -ne 0 ] && [ ! -e "$TMP/f.out" ] && grep -qF NUM006 "$TMP/log" && ok "Parameter $q" || no "Parameter $q" "rc=$RC"
+done
+
 # Eingabebereich.
 bereich() { lauf "$2"; grep -qF NUM004 "$TMP/log" && [ $RC -ne 0 ] && ok "$1" || no "$1" "$(head -3 "$TMP/log")"; }
 F='fn d(raw: T): f64 { var x: num := raw as num; return x as f64; }'
