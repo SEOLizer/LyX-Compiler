@@ -32,7 +32,7 @@ geht() {
 }
 
 ACC='@accuracy(abs: 0.000001, rel: 0.0)'
-F='fn d(raw: int32): f64 { var x: num := raw as num; return (x / 10) as f64; }'
+F='fn d(raw: int8): f64 { var x: num := raw as num; return (x / 10) as f64; }'
 P='@numeric(mode: precision, bits: 53)'
 
 # Ohne Profil NUM001, mit Profil NUM005 — nie angenommen.

@@ -21,7 +21,7 @@ hat()   { grep -qF -- "$2" "$TMP/log" && ok "$1" || no "$1" "fehlt '$2': $(head 
 nicht() { grep -qF -- "$2" "$TMP/log" && no "$1" "unerwartet '$2'" || ok "$1"; }
 
 MAIN='fn main(): int64 { return 0; }'
-F='fn d(raw: int64): f64 { var x: num := raw as num; return (x / 10) as f64; }'
+F='fn d(raw: int8): f64 { var x: num := raw as num; return (x / 10) as f64; }'
 A='@accuracy(abs: 0.000001)'
 P24='@numeric(mode: precision, bits: 24)'
 P53='@numeric(mode: precision, bits: 53)'

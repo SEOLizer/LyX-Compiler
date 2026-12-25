@@ -524,6 +524,14 @@ NumericDirective    = NumericAttr ";" ;
    Parameter in der Rechnung brauchen einen Ganzzahltyp oder einen Bereichstyp
    derselben Unit (sonst NUM004); `wraps` und importierte Typen haben keinen. *)
 
+(* #3652: Nachweis vor der Codeerzeugung. Eine erfolgreiche Rueckgabe erfuellt
+   |r - y| <= A + R*|y| (y = exakter Wert). NUM002 Eingabe/Literal passt nicht
+   ins Format, NUM003 Gegenbeispiel, NUM004 nicht entscheidbar (keine Aussage
+   ueber die Erfuellbarkeit). Bis 200000 Eingaben wird jede gerechnet, darueber
+   gilt eine Intervallschranke, sonst Stichproben. --numeric-report gibt
+   Profil, Bereich, Toleranz, Nachweisweg, bewiesene Schranke, Messwert und
+   Laufzeitpruefungen aus (auf stderr). *)
+
 (* #3403: Linterwarnungen an der Stelle unterdruecken. Steht vor einer
    Deklaration (Funktion, Methode, verschachtelte Funktion, Variable) ODER vor
    einer Anweisung (if, while, for, Block, ...) und gilt fuer genau diese Stelle
