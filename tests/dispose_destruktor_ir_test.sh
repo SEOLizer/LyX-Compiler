@@ -307,41 +307,66 @@ EOF
 alle_ziele "Parameter einer importierten Klasse" "par2059.lyx" 31 "$TMP/m"
 
 echo
-echo "--- alle Ziele binden GLEICH (virtueller Destruktor ueber Basisreferenz) ---"
+echo "--- #4069: virtueller Destruktor bindet nach der LAUFZEITklasse ---"
 #
-# x86 bindet den Destruktor statisch am Typ des Ausdrucks; der IR-Weg tut
-# jetzt dasselbe. Ob ein virtuell deklarierter Destruktor ueber eine
-# Basisreferenz die Fassung der Ableitung rufen SOLLTE, ist eine Sprachfrage
-# und hier nicht entschieden. Festgehalten wird nur, dass die Ziele nicht
-# auseinanderlaufen: dasselbe Programm, derselbe Rueckgabewert.
+# Vor dem Fix rief `dispose` die Fassung des statischen Typs: rc 6 statt 103.
 cat > "$TMP/virt.lyx" <<'EOF'
 unit main;
-var gSpur: int64 := 0;
-type Basis = class { v: int64;
-  pub virtual fn Destroy() { gSpur := 3; } };
-type Abl = class extends Basis { w: int64;
-  pub override fn Destroy() { gSpur := 5; } };
+var z: int64 := 0;
+type K = class { w: int64; virtual fn Destroy() { z := z + self.w; } };
+type K2 = class extends K { x: int64; override fn Destroy() { z := z + 100; } };
 fn main(): int64 {
-  var b: Basis := new Abl();
-  dispose b;
-  return gSpur;
+  var k: K := new K2(); k.w := 3; dispose k;
+  var k0: K := new K(); k0.w := 3; dispose k0;
+  return z;
 }
 EOF
-lauf x86_64 "$TMP/virt.lyx" "$ROOT"; vx="$RC"
-if [ "$vx" = "B" ]; then
-  # Die Schreibweise wird nicht ueberall angenommen; dann gibt es nichts zu
-  # vergleichen, und das ist kein Befund dieses Tests.
-  echo "HINWEIS virtueller Destruktor uebersetzt auf x86_64 nicht ($(grep -m1 -E '^lyxc:|error' "$TMP/bl.log")) — Vergleich entfaellt"
-else
-  for ziel in arm64 riscv; do
-    lauf "$ziel" "$TMP/virt.lyx" "$ROOT"
-    case "$RC" in
-      Q) nok "virtueller Destruktor [$ziel]: qemu fehlt — NICHT gemessen" ;;
-      "$vx") ok "virtueller Destruktor: $ziel bindet wie x86_64 (rc=$RC)" ;;
-      *) nok "virtueller Destruktor: $ziel liefert $RC, x86_64 liefert $vx — die Ziele laufen auseinander" ;;
-    esac
-  done
-fi
+alle_ziele "virtuell ueber Basisreferenz" "$TMP/virt.lyx" 103
+
+# Drei Stufen, die mittlere ohne eigene Fassung; Operand ist Parameter und Feld.
+cat > "$TMP/virt3.lyx" <<'EOF'
+unit main;
+var z: int64 := 0;
+type A = class { virtual fn Destroy() { z := z + 1; } };
+type B = class extends A { override fn Destroy() { z := z + 10; } };
+type C = class extends B { };
+type D = class extends C { override fn Destroy() { z := z + 100; } };
+type H = class { k: A; };
+fn weg(a: A) { dispose a; }
+fn main(): int64 {
+  weg(new C());
+  var h: H := new H(); h.k := new D(); dispose h.k;
+  weg(new A());
+  return z;
+}
+EOF
+alle_ziele "Stufen, Parameter und Feld" "$TMP/virt3.lyx" 111
+
+# Klassen aus einer importierten Unit.
+mkdir -p "$TMP/v"
+cat > "$TMP/v/vdinge.lyx" <<'EOF'
+unit vdinge;
+pub var spur: int64 := 0;
+pub type Basis = class { pub virtual fn Destroy() { spur := 3; } };
+pub type Abl = class extends Basis { pub override fn Destroy() { spur := 5; } };
+pub fn mach(): Basis { return new Abl(); }
+pub fn lies(): int64 { return spur; }
+EOF
+cat > "$TMP/v/m.lyx" <<'EOF'
+import vdinge;
+fn main(): int64 { var b: Basis := mach(); dispose b; return lies(); }
+EOF
+alle_ziele "virtuell aus importierter Unit" "m.lyx" 5 "$TMP/v"
+
+# Gegenseite: ohne `virtual` bleibt es beim statischen Typ.
+cat > "$TMP/stat.lyx" <<'EOF'
+unit main;
+var z: int64 := 0;
+type K = class { w: int64; fn Destroy() { z := 3; } };
+type K2 = class extends K { fn Destroy() { z := 5; } };
+fn main(): int64 { var k: K := new K2(); dispose k; return z; }
+EOF
+alle_ziele "nicht virtuell bindet statisch" "$TMP/stat.lyx" 3
 
 echo
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
