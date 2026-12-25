@@ -34,7 +34,10 @@ pub con NF_NPAR:     int64 := 56;
 pub con NF_ERGEBNIS: int64 := 64;   // Operationsindex des Rueckgabewerts
 pub con NF_PARAMS:   int64 := 72;   // je NP_SZ
 pub con NF_OPS:      int64 := 584;  // je NO_SZ
-pub con NF_SZ:       int64 := 8776;
+pub con NF_ABSB:     int64 := 16968;  // Toleranz abs als binary64, abgerundet (#3656)
+pub con NF_RELB:     int64 := 16976;
+pub con NF_REST:     int64 := 16984;  // 1: exakter Resttest |b*r - a| moeglich
+pub con NF_SZ:       int64 := 16992;
 
 // Parameter
 pub con NP_NODE:     int64 := 0;
@@ -49,7 +52,11 @@ pub con NO_ART:  int64 := 0;
 pub con NO_A:    int64 := 8;
 pub con NO_B:    int64 := 16;
 pub con NO_NODE: int64 := 24;
-pub con NO_SZ:   int64 := 32;
+pub con NO_K24:  int64 := 32;   // Literal, auf 24 Bit gerundet (binary64-Bits)
+pub con NO_KLO:  int64 := 40;   // Einschliessung des exakten Literals (#3656)
+pub con NO_KHI:  int64 := 48;
+pub con NO_KEXAKT: int64 := 56;
+pub con NO_SZ:   int64 := 64;
 
 var _p: Parser;
 var _fn: int64 := 0;       // Satz der laufenden Funktion
@@ -913,6 +920,11 @@ fn _nachweis(): int64 {
   var kn: int64 := peek64(_fn + NF_NODE);
   _arPos := 0;
   _nbUeber := 0;
+  // #3657 adaptiv: nachgewiesen wird die 53-Bit-Stufe; ein Gegenbeispiel zaehlt
+  // nur, wenn auch die 24-Bit-Stufe den exakten Wert verfehlt. Ob die
+  // Laufzeitpruefung ihn dann anerkennt, entscheidet die Laufzeit (panic).
+  var adaptiv: bool := (prof & 255) == 2;
+  if (adaptiv) { prof := NUM_P53; }
   if (_eingabenPruefen(prof) != 0) { return 1; }
   var abs: int64 := _qTol(peek64(_fn + NF_ABSTOK));
   var rel: int64 := _qTol(peek64(_fn + NF_RELTOK));
@@ -975,6 +987,16 @@ fn _nachweis(): int64 {
         while (j < npar) { poke64(maxW + j * 8, peek64(_werte + j * 8)); j := j + 1; }
       }
     }
+    if (schlecht != 0 && adaptiv) {
+      _arPos := merk;
+      _nbUeber := 0;
+      if (_auswerten(NUM_P24) == 0) {
+        var z24: int64 := peek64(_fn + NF_ERGEBNIS);
+        var y24: int64 := peek64(_ex + z24 * 8);
+        if (qCmp(qAbs(qSub(peek64(_ro + z24 * 8), y24)), qAdd(abs, qMul(rel, qAbs(y24)))) <= 0) { schlecht := 0; }
+      }
+      if (_nbUeber != 0) { _meld("NUM004"c, kn, "Zahlen wachsen ueber die Analyse hinaus"c); return 1; }
+    }
     if (schlecht != 0) {
       if (aussen == 0) {
         erstArt := schlecht;
@@ -1016,7 +1038,7 @@ fn _nachweis(): int64 {
     if (voll) { EPrintStr(" Eingaben (alle gerechnet)\n"c); } else { EPrintStr(" Stichproben\n"c); }
     return 1;
   }
-  if (!voll && !bewiesen) {
+  if (!voll && !bewiesen && !adaptiv) {
     _meld("NUM004"c, kn, "Analyse reicht nicht aus: die statische Schranke belegt den Vertrag nicht und kein Gegenbeispiel wurde gefunden -- keine Aussage, ob er erfuellbar ist"c);
     EPrintStr("  Profil: "c); _meldeProfil(_fn); EPrintStr("; Eingaberaum groesser als "c); EPrintInt(NUM_ERSCHOEPFEND); EPrintStr("\n"c);
     return 1;
@@ -1024,7 +1046,9 @@ fn _nachweis(): int64 {
   if (numBericht != 0) {
     _arPos := merk;
     EPrintStr("== numeric-report: "c); NumNameAus(kn); EPrintStr(" (Zeile "c); EPrintInt(NumZeile(kn)); EPrintStr(")\n"c);
-    EPrintStr("Profil: "c); _meldeProfil(_fn); EPrintStr("\nZiel: linux-x86_64\nStufen: 1\n"c);
+    EPrintStr("Profil: "c); _meldeProfil(_fn); EPrintStr("\nZiel: linux-x86_64\nStufen: "c);
+    if (adaptiv) { EPrintStr("2 (24, dann 53 Bit; jede Rueckgabe zur Laufzeit geprueft, sonst panic NUM_ACCURACY_UNPROVEN)\n"c); }
+    else { EPrintStr("1\n"c); }
     if ((prof & 255) == 3) { EPrintStr("Rundung: round_even je Eingabe, Mul und Div auf 2^-"c); EPrintInt(prof >> 16); EPrintStr(", int32\n"c); }
     else { EPrintStr("Rundung: IEEE, zur naechsten, bei Gleichstand gerade, "c); EPrintInt((prof >> 8) & 255); EPrintStr(" Bit, je Grundoperation einmal\n"c); }
     var b: int64 := 0;
@@ -1097,21 +1121,77 @@ fn _bits64(r: int64): int64 {
 }
 
 // Je Literal den Maschinenwert in NO_B ablegen: binary64-Bits bzw. k bei fixed.
+// Dazu (#3656) der 24-Bit-Wert, die Einschliessung des exakten Literals und
+// die abgerundete Toleranz fuer die Laufzeitpruefung.
+con NUM_P53: int64 := 13569;              // 1 | (53 << 8)
+con NUM_P24: int64 := 6145;               // 1 | (24 << 8)
+con NUM_INF_BITS: int64 := 9218868437227405312;
+
+// binary64-Bits des groessten darstellbaren Werts <= q (bzw. >= q bei auf=1).
+fn _rand(q: int64, auf: int64): int64 {
+  var c: int64 := NumRunde(NUM_P53, q);
+  if (c == 0) { return NUM_INF_BITS; }
+  var d: int64 := qCmp(c, q);
+  var b: int64 := _bits64(c);
+  if (d == 0 || (auf != 0 && d > 0) || (auf == 0 && d < 0)) { return b; }
+  if (qSg(c) == 0) { if (auf != 0) { return 1; } return -9223372036854775807; }
+  if ((qSg(c) > 0) == (auf != 0)) { return b + 1; }
+  return b - 1;
+}
+
+// Ganzzahl mit hoechstens 29 signifikanten Bits (Resttest: b*r bleibt exakt).
+fn _restTeiler(o: int64): bool {
+  if (peek64(o + NO_ART) == NOP_PARAM) { return true; }   // Laufzeit prueft den Betrag
+  _arPos := 0;
+  var q: int64 := _qLit(peek64(o + NO_NODE));
+  return nbBits(qN(q)) == 1 && nbBits(qZ(q)) <= 29 && qSg(q) != 0;
+}
+
+fn _exaktBlatt(o: int64): bool {
+  var art: int64 := peek64(o + NO_ART);
+  if (art == NOP_PARAM) { return true; }
+  return art == NOP_KONST && peek64(o + NO_KEXAKT) != 0;
+}
+
 fn _konstanten(prof: int64) {
   var i: int64 := 0;
   while (i < peek64(_fn + NF_NOPS)) {
     if (peek64(_o(i) + NO_ART) == NOP_KONST) {
-      _arPos := 0;
-      var r: int64 := NumRunde(prof, _qLit(peek64(_o(i) + NO_NODE)));
+      var node: int64 := peek64(_o(i) + NO_NODE);
       var w: int64 := 0;
+      _arPos := 0;
       if ((prof & 255) == 3) {
-        if (qSg(r) != 0) { w := nbQuot(nbShl(qZ(r), prof >> 16), qN(r)); if (qSg(r) < 0) { w := 0 - w; } }
+        var rf: int64 := NumRunde(prof, _qLit(node));
+        if (qSg(rf) != 0) { w := nbQuot(nbShl(qZ(rf), prof >> 16), qN(rf)); if (qSg(rf) < 0) { w := 0 - w; } }
       } else {
-        w := _bits64(r);
+        var p: int64 := prof;
+        if ((prof & 255) == 2) { p := NUM_P53; }
+        w := _bits64(NumRunde(p, _qLit(node)));
+        _arPos := 0;
+        var k24: int64 := NumRunde(NUM_P24, _qLit(node));
+        if (k24 == 0) { poke64(_o(i) + NO_K24, NUM_INF_BITS); } else { poke64(_o(i) + NO_K24, _bits64(k24)); }
+        _arPos := 0;
+        var q: int64 := _qLit(node);
+        poke64(_o(i) + NO_KLO, _rand(q, 0));
+        poke64(_o(i) + NO_KHI, _rand(q, 1));
+        var ex: int64 := 0;
+        if (peek64(_o(i) + NO_KLO) == peek64(_o(i) + NO_KHI)) { ex := 1; }
+        poke64(_o(i) + NO_KEXAKT, ex);
       }
       poke64(_o(i) + NO_B, w);
     }
     i := i + 1;
+  }
+  _arPos := 0;
+  poke64(_fn + NF_ABSB, _rand(_qTol(peek64(_fn + NF_ABSTOK)), 0));
+  _arPos := 0;
+  poke64(_fn + NF_RELB, _rand(_qTol(peek64(_fn + NF_RELTOK)), 0));
+  var z: int64 := _o(peek64(_fn + NF_ERGEBNIS));
+  poke64(_fn + NF_REST, 0);
+  if (peek64(z + NO_ART) == NOP_DIV) {
+    var a: int64 := _o(peek64(z + NO_A));
+    var b: int64 := _o(peek64(z + NO_B));
+    if (_exaktBlatt(a) && _exaktBlatt(b) && _restTeiler(b)) { poke64(_fn + NF_REST, 1); }
   }
 }
 
@@ -1147,9 +1227,8 @@ pub fn NumPruefen(p: Parser, wurzel: int64): int64 {
         _meld("NUM004"c, peek64(f + NF_NODE), "ohne @accuracy gibt es keinen Vertrag, den der Nachweis pruefen koennte"c);
         return 1;
       }
-      // adaptiv: noch keine Analyse und kein Weg -- gleich NUM005.
       var prof: int64 := peek64(f + NF_PROF);
-      if ((prof & 255) != 2 && _nachweis() != 0) { return 1; }
+      if (_nachweis() != 0) { return 1; }
       // Freigabe ZULETZT: erst NUM006, Bereich und Nachweis, dann der Zielpfad.
       if (NumProfilFrei(prof) == 0) {
         _meld("NUM005"c, peek64(f + NF_NODE), "der Zielpfad unterstuetzt num/@accuracy/@numeric noch nicht"c);
