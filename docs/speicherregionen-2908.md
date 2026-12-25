@@ -240,6 +240,8 @@ und ohne Hook, Trap, die Ablage auf arm64, riscv64 (qemu), wasm32 (node) und lyx
 - **`move` und ein schreibender Signalbehandler:** `move` liest das Ziel nach dem Schreiben
   zurück. Schreibt ein Behandler dazwischen dasselbe Ziel, zählt das als Abweichung; mit
   `fault hard` endet das Programm (x86-64, mit und ohne `@redundant`, unter gdb gemessen).
+  Das ist die Festlegung (#4044): Ein schreibender Behandler während `move` zählt wie jede
+  Abweichung. Nachweis: `tests/move_behandler_4044_test.sh`.
 - **Structs auf arm-cm und xtensa ohne `base=`:** abgewiesen. Die Zelle hat dort 4 Byte, das
   Layout rechnet mit 8. Lösungsweg: 8-Byte-Schritt auch ohne `base=`; dann belegt jede Region
   ihre volle Größe im 8-KB-SRAM.
