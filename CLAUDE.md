@@ -269,6 +269,16 @@ auch, wenn der Bedarf mitten in einer Codeänderung auffällt. Der Skill
 verlangt: nur belegte Aussagen, Prüfung mit `check_documentation.py`, ehrlicher
 Freigabestatus. Regelquelle KTD 0.2 ist ein Arbeitsentwurf, keine Norm.
 
+## Sprachentscheidungen
+
+**Ein Typ verhält sich an jeder Speicherstelle gleich** (Nutzerentscheidung
+2026-12-25). Lokal, global, Parameter, Rückgabe, Feld und Array-Element folgen
+derselben Regel. Stellt sich die Wahl „konsistent machen“ oder „Ausnahme
+stehen lassen und abweisen“, gewinnt die konsistente Regel, auch bei größerem
+Umbau. Die Änderung bekommt ein eigenes Issue mit Bestandsprüfung, weil sie
+Ergebnisse still ändern kann. Anlass: `f32`-Variablen halten `f64`-Genauigkeit,
+Felder runden.
+
 ## Umfang
 
 Vollständig implementieren — **keine Stubs**. Was den Rahmen sprengt, wird
