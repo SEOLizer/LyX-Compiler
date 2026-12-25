@@ -496,8 +496,13 @@ MustUseAttr         = "@must_use" ;
    KEIN Rechenweg ist freigegeben: jede Verwendung wird abgewiesen
    (NUM001 ohne Profil, sonst NUM005). Beide nur an einer freien Funktion der
    obersten Ebene, vor oder nach `pub`. `NumericAttr ";"` ist die Direktive der
-   Unit und steht vor der ersten Funktion (nicht nach `pub`). Rangfolge:
-   Funktion vor Unit. abs und rel: endlich, nichtnegativ, mindestens eines
+   Unit und steht vor der ersten Funktion (nicht nach `pub`). Rangfolge
+   (#3649): Funktion vor Unit vor Kommandozeile (--numeric-mode,
+   --numeric-precision, --numeric-max-precision, --numeric-fixed-width,
+   --numeric-fraction-bits), immer das ganze Profil. Unvollstaendige oder
+   widerspruechliche Schalter sind NUM001. Weicht eine Funktion oder Unit von
+   der Kommandozeile ab, meldet der Lauf die Herkunft; erreicht ein
+   CLI-Modus oder eine Unit-Direktive keine Funktion, warnt er. abs und rel: endlich, nichtnegativ, mindestens eines
    positiv; kein Schluessel doppelt. *)
 AccuracyAttr        = "@accuracy" "(" AccuracyParam [ "," AccuracyParam ] [ "," ] ")" ;
 AccuracyParam       = ( "abs" | "rel" ) ":" ( IntLiteral | FloatLiteral ) ;
